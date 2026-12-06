@@ -13,6 +13,7 @@ import {
   type AppleHealthDailyMetricInputV2, type AppleHealthImportJobStatus, type AppleHealthSleepSegmentInput,
   type AppleHealthTimeseriesSample, type AppleHealthWorkoutHrSeries, type AppleHealthWorkoutInputV2,
 } from "@kulo/protocol";
+import { untilAborted } from "./apple-health-schema.js";
 
 export interface AppleHealthImportLimits {
   maxUploadBytes: number; maxDecompressedBytes: number; ratioThresholdBytes: number; maxCompressionRatio: number;
@@ -27,12 +28,9 @@ const DEFAULTS: AppleHealthImportLimits = {
 type PublishCounts = Required<Pick<AppleHealthImportJobStatus, "importedDays" | "importedWorkouts" | "importedSleepNights">>;
 export type StagedHealthRow =
   | { domain: "daily"; row: AppleHealthDailyMetricInputV2 & { earliestSampleMs?: number } }
-  | { domain: "sleep"; row: AppleHealthSleepSegmentInput }
-  | { domain: "workouts"; row: AppleHealthWorkoutInputV2 }
-  | { domain: "body"; row: AppleHealthBodySampleInputV2 }
-  | { domain: "timeseries"; row: AppleHealthTimeseriesSample }
-  | { domain: "workout_hr"; row: AppleHealthWorkoutHrSeries }
-  | { domain: "activity_summary"; row: AppleHealthActivitySummaryInput }
+  | { domain: "sleep"; row: AppleHealthSleepSegmentInput } | { domain: "workouts"; row: AppleHealthWorkoutInputV2 }
+  | { domain: "body"; row: AppleHealthBodySampleInputV2 } | { domain: "timeseries"; row: AppleHealthTimeseriesSample }
+  | { domain: "workout_hr"; row: AppleHealthWorkoutHrSeries } | { domain: "activity_summary"; row: AppleHealthActivitySummaryInput }
   | { domain: "characteristics"; row: AppleHealthCharacteristicsInput };
 
 const STAGED_DOMAINS: ReadonlySet<string> = new Set([
@@ -81,16 +79,14 @@ export interface HealthImportWorkerInput {
   metrics: typeof APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2;
   bodyMetrics: typeof APPLE_HEALTH_BODY_METRIC_DEFINITIONS_V2;
 }
-export type HealthImportWorkerMessage =
-  | { type: "progress"; count: number } | { type: "complete" } | { type: "error"; message: string };
+export type HealthImportWorkerMessage = { type: "progress"; count: number } | { type: "complete" } | { type: "error"; message: string };
 
 export class AppleHealthImportError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
-
-const cancelled = () => new AppleHealthImportError(409, "health_import_cancelled", "Apple Health import cancelled.");
-const tooLarge = () => new AppleHealthImportError(413, "health_import_too_large", "The export exceeds the input size limit.");
-const invalidPath = () => new AppleHealthImportError(400, "invalid_health_import_path", "Choose a regular export file outside Hub state and identity directories.");
+const impErr = (status: number, code: string, message: string) => new AppleHealthImportError(status, code, message);
+const cancelled = () => impErr(409, "health_import_cancelled", "Apple Health import cancelled.");
+const invalidPath = () => impErr(400, "invalid_health_import_path", "Choose a regular export file outside Hub state and identity directories.");
 const isEnoent = (err: unknown) => (err as NodeJS.ErrnoException)?.code === "ENOENT";
 
 async function privateDir(dir: string) {
@@ -124,14 +120,16 @@ async function openLocal(filePath: string, protectedRoots: string[]) {
 
 async function stageStream(source: Readable, target: string, limit: number, signal: AbortSignal) {
   signal.throwIfAborted();
-  if (source.destroyed || source.readableAborted) throw new AppleHealthImportError(400, "health_upload_interrupted", "The upload was interrupted.");
+  if (source.destroyed || source.readableAborted) throw impErr(400, "health_upload_interrupted", "The upload was interrupted.");
   let bytes = 0;
-  const counter = new Transform({ transform(c: Buffer, _e, next) { next((bytes += c.length) > limit ? tooLarge() : null, c); } });
+  const counter = new Transform({
+    transform(c: Buffer, _e, next) { next((bytes += c.length) > limit ? impErr(413, "health_import_too_large", "The export exceeds the input size limit.") : null, c); },
+  });
   const bridge = new PassThrough(), forward = (err: Error) => bridge.destroy(err);
   source.on("error", forward).pipe(bridge);
   try {
     await pipeline(bridge, counter, createWriteStream(target, { flags: "wx", mode: 0o600 }), { signal });
-    if (!bytes) throw new AppleHealthImportError(400, "empty_health_export", "The export is empty.");
+    if (!bytes) throw impErr(400, "empty_health_export", "The export is empty.");
   } finally {
     source.unpipe(bridge); source.off("error", forward);
     if (!source.destroyed) source.resume();
@@ -140,21 +138,21 @@ async function stageStream(source: Readable, target: string, limit: number, sign
 
 async function parseInWorker(data: HealthImportWorkerInput, signal: AbortSignal, progress: (count: number) => void) {
   signal.throwIfAborted();
-  const worker = new Worker(new URL("./apple-health-import-worker" + (import.meta.url.endsWith(".ts") ? ".ts" : ".js"), import.meta.url), { workerData: data, execArgv: [] });
-  let onAbort = () => {};
+  const worker = new Worker(
+    new URL("./apple-health-import-worker" + (import.meta.url.endsWith(".ts") ? ".ts" : ".js"), import.meta.url),
+    { workerData: data, execArgv: [] },
+  );
   try {
-    await new Promise<void>((resolve, reject) => {
-      onAbort = () => reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
+    await untilAborted(new Promise<void>((resolve, reject) => {
       worker.on("message", (ev: HealthImportWorkerMessage) => {
         if (ev.type === "progress") progress(ev.count);
         else if (ev.type === "complete") resolve();
-        else reject(new AppleHealthImportError(400, "invalid_health_export", ev.message));
+        else reject(impErr(400, "invalid_health_export", ev.message));
       });
       worker.once("error", () => reject(new Error("The Apple Health import worker failed.")));
       worker.once("exit", () => reject(new Error("The Apple Health import worker stopped.")));
-    });
-  } finally { signal.removeEventListener("abort", onAbort); await worker.terminate(); }
+    }), signal);
+  } finally { await worker.terminate(); }
 }
 
 type Stager = (input: string, signal: AbortSignal) => Promise<void>;
@@ -178,10 +176,8 @@ export class AppleHealthImportManager {
   start(): Promise<void> { return this.#started ??= this.#sweep(); }
   get(jobId: string): AppleHealthImportJobStatus | undefined { const j = this.#jobs.get(jobId); return j && { ...j }; }
   latest(): AppleHealthImportJobStatus | undefined { return this.#latestId ? this.get(this.#latestId) : undefined; }
-  upload(stream: Readable, filename = ""): Promise<AppleHealthImportJobStatus> {
-    return this.#submit(filename, (input, signal) => stageStream(stream, input, this.#limits.maxUploadBytes, signal));
-  }
-  local(filePath: string): Promise<AppleHealthImportJobStatus> {
+  upload(stream: Readable, filename = "") { return this.#submit(filename, (input, signal) => stageStream(stream, input, this.#limits.maxUploadBytes, signal)); }
+  local(filePath: string) {
     return this.#submit(filePath, async (input, signal) => {
       const { stateDir, identityDir, getIdentityDir } = this.#options;
       const file = await openLocal(filePath, [stateDir, identityDir, getIdentityDir?.()].filter((d): d is string => Boolean(d)));
@@ -200,34 +196,30 @@ export class AppleHealthImportManager {
     await rm(this.#root, { recursive: true, force: true });
   }
 
-  async #submit(filename: string, stage: Stager): Promise<AppleHealthImportJobStatus> {
-    if (this.#closed || this.#active) throw new AppleHealthImportError(409, "health_import_unavailable", "Another import is active or the Hub is closing.");
+  #submit(filename: string, stage: Stager): Promise<AppleHealthImportJobStatus> {
+    if (this.#closed || this.#active) return Promise.reject(impErr(409, "health_import_unavailable", "Another import is active or the Hub is closing."));
     const clearState = this.#options.getClearState(), jobId = randomUUID(), now = Date.now();
-    const job: AppleHealthImportJobStatus = { jobId, status: "queued", startedAt: now, updatedAt: now };
-    const controller = new AbortController();
+    const job: AppleHealthImportJobStatus = { jobId, status: "queued", startedAt: now, updatedAt: now }, controller = new AbortController();
     this.#jobs.set(jobId, job);
     if (this.#jobs.size > 32) this.#jobs.delete(this.#jobs.keys().next().value!);
     this.#latestId = jobId;
-    let accept!: (j: AppleHealthImportJobStatus) => void, reject!: (e: Error) => void;
-    const admitted = new Promise<AppleHealthImportJobStatus>((ok, fail) => { accept = ok; reject = fail; });
-    this.#active = { id: jobId, controller, done: this.#run(job, filename, controller, clearState, stage, accept, reject) };
-    return admitted;
+    return new Promise<AppleHealthImportJobStatus>((accept, reject) => {
+      this.#active = { id: jobId, controller, done: this.#run(job, filename, controller, clearState, stage, accept, reject) };
+    });
   }
 
-  async #run(job: AppleHealthImportJobStatus, filename: string, controller: AbortController,
+  async #run(
+    job: AppleHealthImportJobStatus, filename: string, controller: AbortController,
     clearState: { clearEpoch: number; clearedAt: number }, stage: Stager,
-    accept: (j: AppleHealthImportJobStatus) => void, reject: (e: Error) => void) {
+    accept: (j: AppleHealthImportJobStatus) => void, reject: (e: Error) => void,
+  ) {
     const dir = path.join(this.#root, job.jobId), { signal } = controller;
-    const timer = setTimeout(() => controller.abort(
-      new AppleHealthImportError(408, "health_import_timeout", "The Apple Health import timed out."),
-    ), this.#limits.timeoutMs).unref();
+    const timer = setTimeout(() => controller.abort(impErr(408, "health_import_timeout", "The Apple Health import timed out.")), this.#limits.timeoutMs).unref();
     let outcome: AppleHealthImportJobStatus["status"] = "failed", failure: Error | undefined, created = false;
     try {
-      await this.start();
-      signal.throwIfAborted();
+      await this.start(); signal.throwIfAborted();
       for (const d of [this.#options.stateDir, path.dirname(this.#root), this.#root]) await privateDir(d);
-      await mkdir(dir, { mode: 0o700 });
-      created = true;
+      await mkdir(dir, { mode: 0o700 }); created = true;
       let input = path.join(dir, /\.zip$/i.test(filename) ? "input.zip" : "input.xml");
       await stage(input, signal);
       const fh = await open(input), prefix = Buffer.alloc(4);
@@ -266,9 +258,7 @@ export class AppleHealthImportManager {
   async cancelAll(): Promise<void> {
     const active = this.#active;
     active?.controller.abort(cancelled());
-    await active?.done;
-    await this.start();
-    await this.#sweep();
+    await active?.done; await this.start(); await this.#sweep();
     const startedAt = active && this.#jobs.get(active.id)?.startedAt;
     this.#jobs.clear(); this.#latestId = undefined;
     if (active) {

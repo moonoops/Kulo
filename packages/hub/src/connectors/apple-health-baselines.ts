@@ -1,4 +1,4 @@
-import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import {
   APPLE_HEALTH_ALL_CATEGORIES, APPLE_HEALTH_BASELINE_METRICS, APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2,
   AppleHealthBaselinesSchema, HealthProfileObjectiveSchema, HealthProfileSubjectiveSchema,
@@ -6,22 +6,16 @@ import {
   type AppleHealthBaselineEntry, type AppleHealthBaselines, type AppleHealthBaselineMetric,
   type AppleHealthDailyMetricKeyV2, type HealthProfileObjective,
 } from "@kulo/protocol";
-import { excludedSet, groupBy, inHealthTransaction, placeholders, upsertSql } from "./apple-health-schema.js";
+import {
+  ACTIVITY_SUMMARY_COLS, DAILY_SOURCE_ORDER_SQL, DAY_MS, dayStr, excludedSet, groupBy, inHealthTransaction,
+  placeholders, readLatestBodyMetrics, rows, shiftLocalDate, upsertSql,
+} from "./apple-health-schema.js";
 
-const DAY_MS = 86_400_000, TAU = 2 * Math.PI;
+export { DAILY_SOURCE_ORDER_SQL, shiftLocalDate };
+
+const TAU = 2 * Math.PI;
 const wrap = (n: number, m: number) => ((n % m) + m) % m;
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(n, hi));
-
-export function shiftLocalDate(localDate: string, deltaDays: number): string {
-  const ms = Date.parse(`${localDate}T00:00:00Z`);
-  if (!/^\d{4}-\d\d-\d\d$/.test(localDate) || !Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== localDate || !Number.isInteger(deltaDays)) {
-    throw new RangeError("Invalid local date");
-  }
-  const shifted = new Date(ms + deltaDays * DAY_MS).toISOString().split("T")[0]!;
-  if (shifted.length !== 10) throw new RangeError("Date outside four-digit year range");
-  return shifted;
-}
-
 const datesEndingAt = (date: string, n: number) => Array.from({ length: n }, (_, i) => shiftLocalDate(date, -i));
 const offsets = new Map<string, Intl.DateTimeFormat>();
 
@@ -96,9 +90,10 @@ export function extractPrimarySleepCluster(segments: readonly SleepSegment[]): S
   let best: SleepCluster | null = null;
   for (const c of clusters) {
     c.midpointMs = Math.round((c.startMs + c.endMs) / 2);
-    if (c.totalAsleepSec >= 10_800 && (
-      !best || c.totalAsleepSec > best.totalAsleepSec || (c.totalAsleepSec === best.totalAsleepSec && dist(c) < dist(best))
-    )) best = c;
+    if (
+      c.totalAsleepSec >= 10_800
+      && (!best || c.totalAsleepSec > best.totalAsleepSec || (c.totalAsleepSec === best.totalAsleepSec && dist(c) < dist(best)))
+    ) best = c;
   }
   return best;
 }
@@ -124,8 +119,10 @@ export function getNightMidpointMinutes(segments: readonly SleepSegment[], night
   return cl ? getLocalMinuteOfDay(cl.midpointMs, cl.timezone) : segments.length ? null : coldMidpoint(night);
 }
 
-const NON_CARDIO = ["traditional_strength_training", "functional_strength_training", "strength_training", "weight_training",
-  "core_training", "flexibility", "mind_and_body", "yoga", "pilates"];
+const NON_CARDIO = [
+  "traditional_strength_training", "functional_strength_training", "strength_training",
+  "weight_training", "core_training", "flexibility", "mind_and_body", "yoga", "pilates",
+];
 export const isCardioActivity = (activityType: string): boolean => !NON_CARDIO.includes(activityType);
 
 type HrPoint = { offsetSec: number; hrBpm: number };
@@ -156,19 +153,21 @@ export function computeAcwrFromDailyLoads(dailyLoads: ReadonlyMap<string, number
   }
   if (opts.earliestObservedDate && opts.earliestObservedDate <= targetDate) first = opts.earliestObservedDate;
   const coverage = first ? (Date.parse(targetDate) - Date.parse(first)) / DAY_MS + 1 : 0;
-  const valid = chronic > 0 && coverage >= opts.minCoverageDays && activeDays28d >= (opts.minActiveDays28d ?? 0) && weeks.size >= (opts.minActiveWeeks28d ?? 0);
-  return { acwr: valid ? (acute / 7) / (chronic / 28) : null, acute7d: first ? acute / 7 : null, chronic28d: first ? chronic / 28 : null, activeDays28d };
+  const valid = chronic > 0
+    && coverage >= opts.minCoverageDays
+    && activeDays28d >= (opts.minActiveDays28d ?? 0)
+    && weeks.size >= (opts.minActiveWeeks28d ?? 0);
+  return {
+    acwr: valid ? (acute / 7) / (chronic / 28) : null,
+    acute7d: first ? acute / 7 : null,
+    chronic28d: first ? chronic / 28 : null,
+    activeDays28d,
+  };
 }
 
 type Category = AppleHealthAllCategory;
 type Metric = AppleHealthBaselineMetric;
 type Entry = AppleHealthBaselineEntry;
-const rows = <T>(db: DatabaseSync, sql: string, ...p: SQLInputValue[]): T[] => db.prepare(sql).all(...p) as T[];
-
-export const DAILY_SOURCE_ORDER_SQL = [
-  "CASE priority_kind WHEN 'watch' THEN 4 WHEN 'iphone' THEN 3 WHEN 'mac_import' THEN 2 WHEN 'ipad' THEN 1 ELSE 0 END DESC",
-  "COALESCE(sample_count, 0) DESC, updated_at DESC, source_device_id ASC",
-].join(", ");
 export const BASELINE_CATEGORY: Record<Metric, Category> = {
   rhr: "heart", hrv_ln: "heart", resp_rate: "vitals", wrist_temp: "vitals",
   sleep_dur: "sleep", sleep_midpoint: "sleep", cardio_acwr: "workouts", strength_acwr: "workouts",
@@ -180,7 +179,7 @@ type Night = NightInterval & {
 };
 type Day = { values: Map<string, number>; timezone?: string; night?: Night };
 
-function loadDays(db: DatabaseSync, from: string, to: string, categories: readonly Category[]) {
+export function loadHealthDays(db: DatabaseSync, from: string, to: string, categories: readonly Category[]) {
   const days = new Map<string, Day>();
   const day = (d: string) => { let v = days.get(d); if (!v) days.set(d, (v = { values: new Map() })); return v; };
   type Daily = {
@@ -207,7 +206,12 @@ function loadDays(db: DatabaseSync, from: string, to: string, categories: readon
     if (vitals) for (const [k, v] of [["respiratory_rate_rpm", n.resp], ["spo2_pct", n.spo2], ["sleeping_wrist_temp_c", n.temp]] as const) {
       if (v !== null && !d.values.has(k)) d.values.set(k, v);
     }
-    if (sleep) { d.night = n; d.values.set("sleep_dur", n.totalAsleepSec / 60); const mid = coldMidpoint(n); if (mid !== null) d.values.set("sleep_midpoint", mid); }
+    if (sleep) {
+      d.night = n;
+      d.values.set("sleep_dur", n.totalAsleepSec / 60);
+      const mid = coldMidpoint(n);
+      if (mid !== null) d.values.set("sleep_midpoint", mid);
+    }
     if (n.timezone) d.timezone = n.timezone;
   }
   if (sleep) {
@@ -249,13 +253,16 @@ function loadCardio(db: DatabaseSync, from: string, to: string, heart = true, bo
     : [];
   const first = db.prepare(
     `SELECT MIN(local_date) d FROM health_workouts WHERE duration_sec>0 AND activity_type NOT IN (${placeholders(NON_CARDIO.length)})`,
-  ).get(...NON_CARDIO)?.d;
+  ).get(...NON_CARDIO)?.d as string | null;
   const birthYear = body && heart
-    ? db.prepare("SELECT birth_year FROM health_characteristics WHERE birth_year IS NOT NULL ORDER BY updated_at DESC,source_device_id LIMIT 1").get()?.birth_year
+    ? db.prepare("SELECT birth_year FROM health_characteristics WHERE birth_year IS NOT NULL ORDER BY updated_at DESC,source_device_id LIMIT 1")
+      .get()?.birth_year as number | undefined
     : undefined;
   return {
-    workouts: groupBy(workouts, (w) => w.date), curves: groupBy(points, (p) => p.id), dailyHr: groupBy(points, (p) => p.date),
-    first: first as string | null, birthYear: birthYear as number | undefined, heart,
+    workouts: groupBy(workouts, (w) => w.date),
+    curves: groupBy(points, (p) => p.id),
+    dailyHr: groupBy(points, (p) => p.date),
+    first, birthYear, heart,
   };
 }
 
@@ -265,8 +272,10 @@ function loadStrength(db: DatabaseSync, from: string, to: string) {
     ELSE SUM(CASE WHEN t.completed=1 AND t.set_type!='warmup' THEN COALESCE(t.rpe,s.rpe,7.5) ELSE 0 END) END load
     FROM health_training_sessions s LEFT JOIN health_training_exercises e ON e.session_id=s.id LEFT JOIN health_training_sets t ON t.exercise_id=e.id
     WHERE s.local_date BETWEEN ? AND ? AND COALESCE(s.fusion_method,'')!='mirror_dedup' GROUP BY s.id) GROUP BY date`, from, to);
-  const first = db.prepare("SELECT MIN(local_date) d FROM health_training_sessions WHERE COALESCE(fusion_method,'')!='mirror_dedup'").get()?.d;
-  return { loads: new Map(strength.map((r) => [r.date, r.load])), first: first as string | null };
+  const first = db
+    .prepare("SELECT MIN(local_date) d FROM health_training_sessions WHERE COALESCE(fusion_method,'')!='mirror_dedup'")
+    .get()?.d as string | null;
+  return { loads: new Map(strength.map((r) => [r.date, r.load])), first };
 }
 
 const estimatedPeak = (tr: ReturnType<typeof loadCardio>, win: string[], year: number) =>
@@ -275,7 +284,8 @@ const estimatedPeak = (tr: ReturnType<typeof loadCardio>, win: string[], year: n
 
 function cardioRatio(tr: ReturnType<typeof loadCardio>, date: string, win: string[], rhr: number) {
   const year = Number(date.slice(0, 4));
-  const maxHr = (tr.heart ? estimatedPeak(tr, win, year) : undefined) ?? (tr.birthYear === undefined ? 190 : 208 - 0.7 * clamp(year - tr.birthYear, 10, 110));
+  const maxHr = (tr.heart ? estimatedPeak(tr, win, year) : undefined)
+    ?? (tr.birthYear === undefined ? 190 : 208 - 0.7 * clamp(year - tr.birthYear, 10, 110));
   const cardio = new Map<string, number>();
   for (const d of win.slice(0, 28)) for (const w of tr.workouts.get(d) ?? []) {
     const load = computeWorkoutCardioLoad(w, tr.curves.get(w.id) ?? [], rhr, maxHr);
@@ -302,7 +312,8 @@ function rolling(metric: keyof typeof FLOORS, prior: (Day | undefined)[], today?
   };
 }
 
-const hasData = (e: Pick<Entry, "valueToday" | "mean7d" | "mean30d" | "mean90d">) => [e.valueToday, e.mean7d, e.mean30d, e.mean90d].some((x) => x !== null);
+const hasData = (e: Pick<Entry, "valueToday" | "mean7d" | "mean30d" | "mean90d">) =>
+  [e.valueToday, e.mean7d, e.mean30d, e.mean90d].some((x) => x !== null);
 const BASELINE_UP = "value_today,mean_7d,mean_30d,sd_30d,mean_90d,sd_90d,z_score_30d,valid_days_30d,tz_grace_active,computed_at";
 const BASELINE_UPSERT = upsertSql("health_baselines", `local_date,metric,${BASELINE_UP}`, "local_date,metric", excludedSet(BASELINE_UP));
 
@@ -313,12 +324,11 @@ export function recomputeBaselinesForDates(db: DatabaseSync, localDates: readonl
   if (!Number.isSafeInteger(now) || now < 0) throw new RangeError("Invalid baseline timestamp");
   return inHealthTransaction(db, () => {
     const from = shiftLocalDate(recomputedDates[0]!, -90), to = recomputedDates.at(-1)!;
-    const days = loadDays(db, from, to, APPLE_HEALTH_ALL_CATEGORIES), grace = graceDates(days, recomputedDates);
+    const days = loadHealthDays(db, from, to, APPLE_HEALTH_ALL_CATEGORIES), grace = graceDates(days, recomputedDates);
     const cardio = loadCardio(db, from, to), strength = loadStrength(db, from, to);
     const upsert = db.prepare(BASELINE_UPSERT), remove = db.prepare("DELETE FROM health_baselines WHERE local_date=?");
     for (const date of recomputedDates) {
-      const dates = datesEndingAt(date, 91), prior = dates.slice(1).map((d) => days.get(d));
-      const rhr = rolling("rhr", prior, days.get(date));
+      const dates = datesEndingAt(date, 91), prior = dates.slice(1).map((d) => days.get(d)), rhr = rolling("rhr", prior, days.get(date));
       const ratios = {
         cardio_acwr: cardioRatio(cardio, date, dates.slice(0, 90), rhr.mean30d ?? rhr.valueToday ?? 60),
         strength_acwr: computeAcwrFromDailyLoads(strength.loads, date, {
@@ -330,7 +340,10 @@ export function recomputeBaselinesForDates(db: DatabaseSync, localDates: readonl
         : { metric, ...(metric === "rhr" ? rhr : rolling(metric, prior, days.get(date))) });
       if (!entries.some(hasData)) { remove.run(date); deletedDates.push(date); continue; }
       for (const e of entries) {
-        upsert.run(date, e.metric, e.valueToday, e.mean7d, e.mean30d, e.sd30d, e.mean90d, e.sd90d, e.zScore30d, e.validDays30d, Number(grace.has(date)), now);
+        upsert.run(
+          date, e.metric, e.valueToday, e.mean7d, e.mean30d, e.sd30d,
+          e.mean90d, e.sd90d, e.zScore30d, e.validDays30d, Number(grace.has(date)), now,
+        );
       }
       upsertedRows += entries.length;
     }
@@ -345,7 +358,7 @@ const ENTRY_COLS = [
 type EntryRow = Omit<Entry, "tzGraceActive"> & { tzGraceActive: number };
 const resolveDate = (db: DatabaseSync, asOf?: string) => {
   const latest = asOf ?? db.prepare("SELECT MAX(local_date) d FROM health_baselines").get()?.d;
-  return latest == null ? new Date().toISOString().slice(0, 10) : shiftLocalDate(String(latest), 0);
+  return latest == null ? dayStr(Date.now()) : shiftLocalDate(String(latest), 0);
 };
 const readEntries = (db: DatabaseSync, from: string, to: string, metrics: readonly Metric[] = APPLE_HEALTH_BASELINE_METRICS): Entry[] =>
   metrics.length
@@ -361,18 +374,18 @@ export interface HealthRecoveryAssessment {
 }
 
 function breach(e: Pick<Entry, "metric" | "valueToday" | "mean30d" | "validDays30d" | "zScore30d">): boolean {
-  const v = e.valueToday, z = e.zScore30d;
+  const { metric: m, valueToday: v, mean30d: mo, validDays30d: n, zScore30d: z } = e;
   if (v === null) return false;
-  if (e.metric === "cardio_acwr" || e.metric === "strength_acwr") return v > 1.5;
-  if (e.metric === "sleep_dur") return v < 360 || (e.validDays30d >= 7 && e.mean30d !== null && v < e.mean30d - 60);
-  if (e.validDays30d < 7 || z === null) return false;
-  if (e.metric === "rhr") return z >= 1.5 && e.mean30d !== null && v - e.mean30d >= 4;
-  if (e.metric === "hrv_ln") return z <= -1.5;
-  return (e.metric === "resp_rate" || e.metric === "wrist_temp") && z >= 1.8;
+  if (m === "cardio_acwr" || m === "strength_acwr") return v > 1.5;
+  if (m === "sleep_dur") return v < 360 || (n >= 7 && mo !== null && v < mo - 60);
+  if (n < 7 || z === null) return false;
+  return m === "rhr" ? z >= 1.5 && mo !== null && v - mo >= 4 : m === "hrv_ln" ? z <= -1.5 : (m === "resp_rate" || m === "wrist_temp") && z >= 1.8;
 }
 
-function assessEntries(db: DatabaseSync, date: string, today: Entry[], tzGraceActive = today.some((e) => e.tzGraceActive),
-  projectCardio?: (d: string) => number | null): HealthRecoveryAssessment {
+function assessEntries(
+  db: DatabaseSync, date: string, today: Entry[], tzGraceActive = today.some((e) => e.tzGraceActive),
+  projectCardio?: (d: string) => number | null,
+): HealthRecoveryAssessment {
   const history = db.prepare(`SELECT ${ENTRY_COLS} FROM health_baselines WHERE metric=? AND local_date<? ORDER BY local_date DESC`);
   const anomalies: AppleHealthBaselineAnomaly[] = [];
   for (const e of today) {
@@ -405,7 +418,10 @@ function assessEntries(db: DatabaseSync, date: string, today: Entry[], tzGraceAc
 export const assessHealthRecovery = (db: DatabaseSync, asOfDate?: string, allowedMetrics?: readonly Metric[]): HealthRecoveryAssessment =>
   inHealthTransaction(db, () => { const d = resolveDate(db, asOfDate); return assessEntries(db, d, readEntries(db, d, d, allowedMetrics)); }, true);
 
-export function queryHealthBaselines(db: DatabaseSync, opts: { asOfDate?: string; metrics?: readonly Metric[]; days?: number } = {}): AppleHealthBaselines {
+export function queryHealthBaselines(
+  db: DatabaseSync,
+  opts: { asOfDate?: string; metrics?: readonly Metric[]; days?: number } = {},
+): AppleHealthBaselines {
   return inHealthTransaction(db, () => {
     const asOfDate = resolveDate(db, opts.asOfDate), days = opts.days ?? 1;
     if (!Number.isInteger(days) || days < 1) throw new RangeError("Invalid baseline day count");
@@ -415,115 +431,62 @@ export function queryHealthBaselines(db: DatabaseSync, opts: { asOfDate?: string
   }, true);
 }
 
-function digestCalibration(db: DatabaseSync, allowed: Set<Category>) {
-  let cache: { from: string; to: string; cardio: ReturnType<typeof loadCardio>; days: Map<string, Day> } | undefined;
-  const sources = (date: string) => {
-    if (!cache || date < cache.from || date > cache.to) {
-      const from = shiftLocalDate(date, -27), heart = allowed.has("heart");
-      cache = {
-        from, to: date, cardio: loadCardio(db, shiftLocalDate(from, -89), date, heart, allowed.has("body")),
-        days: heart ? loadDays(db, shiftLocalDate(from, -30), date, ["heart"]) : new Map(),
-      };
-    }
-    return cache;
-  };
-  return {
-    ratio(date: string) {
-      const { days, cardio } = sources(date), win = datesEndingAt(date, 90);
-      const rhr = computeLinearRollingStats(win.slice(1, 31).flatMap((d) => days.get(d)?.values.get("resting_heart_rate_bpm") ?? []), 0).mean
-        ?? days.get(date)?.values.get("resting_heart_rate_bpm") ?? 60;
-      return cardioRatio(cardio, date, win, rhr);
-    },
-    maxHr: (date: string) => estimatedPeak(sources(date).cardio, datesEndingAt(date, 90), Number(date.slice(0, 4))),
-  };
-}
-
-function digestProfile(db: DatabaseSync, allowed: Set<Category>, ageFreeMaxHr: () => number | undefined) {
-  const row = db.prepare("SELECT subjective_json,objective_json FROM health_profile WHERE id=1").get();
-  const obj = HealthProfileObjectiveSchema.parse({ recomputedAt: 0, ...JSON.parse(String(row?.objective_json ?? "{}")) });
-  const sub = HealthProfileSubjectiveSchema.parse({
-    goals: [], injuries: [], preferredActivities: [], customNotes: [],
-    ...JSON.parse(String(row?.subjective_json ?? "{}")),
-  });
-  if (allowed.has("heart") && !allowed.has("body") && obj.estimatedMaxHrBpm !== undefined) obj.estimatedMaxHrBpm = ageFreeMaxHr();
-  const fields = {
-    body: ["birthYear", "biologicalSex", "latestWeightKg", "latestHeightCm", "latestBmi", "latestBodyFatPct"],
-    heart: ["estimatedMaxHrBpm", "rhrBaseline30d", "hrvBaseline30d"], sleep: ["sleepMidpointBaseline30d"],
-    workouts: ["weeklyCardioMinutesAvg4w", "weeklyHardSetsByMuscle4w", "keyLiftE1rmKg"],
-  } as const;
-  const objective: Partial<Omit<HealthProfileObjective, "recomputedAt">> = Object.fromEntries(
-    Object.entries(fields).filter(([c]) => allowed.has(c as Category)).flatMap(([, keys]) => keys.flatMap((k) => (obj[k] === undefined ? [] : [[k, obj[k]]]))),
-  );
-  const subjective = {
-    ...(allowed.size === APPLE_HEALTH_ALL_CATEGORIES.length ? {
-      activeGoals: sub.goals.filter((g) => g.status === "active"), activeInjuries: sub.injuries.filter((i) => i.status !== "resolved"),
-      preferredActivities: sub.preferredActivities, ...(sub.trainingSplit === undefined ? {} : { trainingSplit: sub.trainingSplit }),
-    } : {}),
-    ...(allowed.has("sleep") && sub.sleepPreference ? { sleepPreference: sub.sleepPreference } : {}),
-  };
-  return { objective, subjective };
-}
-
-function bodyToday(db: DatabaseSync, date: string) {
-  const body = new Map(rows<{ metric: string; value: number }>(db, `SELECT metric,value FROM (
-    SELECT metric,value,ROW_NUMBER() OVER(PARTITION BY metric ORDER BY measured_at_ms DESC,hk_uuid DESC) rank
-    FROM health_body_samples WHERE local_date=?) WHERE rank=1`, date).map((r) => [r.metric, r.value]));
-  const weightKg = body.get("body_mass_kg") ?? null, heightCm = body.get("height_cm") ?? null;
-  return {
-    weightKg, heightCm, bodyFatPct: body.get("body_fat_pct") ?? null, leanBodyMassKg: body.get("lean_body_mass_kg") ?? null,
-    bmi: body.get("bmi") ?? (weightKg !== null && heightCm !== null && heightCm > 0 ? Math.round(10 * weightKg / (heightCm / 100) ** 2) / 10 : null),
-  };
-}
-
-type Rings = Omit<AppleHealthActivitySummaryInput, "localDate" | "computedAt">;
-function activityRings(db: DatabaseSync, date: string): Rings | null {
-  const ring = db.prepare(`SELECT move_mode moveMode, active_energy_kcal activeEnergyKcal, active_energy_goal activeEnergyGoal,
-    move_time_min moveTimeMin, move_time_goal moveTimeGoal, exercise_min exerciseMin, exercise_goal exerciseGoal,
-    stand_hours standHours, stand_goal standGoal, is_paused isPaused
-    FROM health_activity_summaries WHERE local_date=? ORDER BY computed_at DESC,source_device_id LIMIT 1`).get(date) as
-    | (Omit<Rings, "isPaused"> & { isPaused: number }) | undefined;
-  return ring ? { ...ring, isPaused: Boolean(ring.isPaused) } : null;
-}
-
 const pickVals = <M extends Record<string, string>>(val: (k: string) => number | null, spec: M) =>
   Object.fromEntries(Object.entries(spec).map(([out, k]) => [out, val(k)])) as { [K in keyof M]: number | null };
 
-const ACTIVITY_FIELDS = {
-  steps: "steps", activeEnergyKcal: "active_energy_kcal", basalEnergyKcal: "basal_energy_kcal",
-  distanceWalkingRunningM: "distance_walking_running_m", flightsClimbed: "flights_climbed",
-  exerciseMin: "exercise_minutes", standMin: "stand_minutes",
+const DIGEST_FIELDS = {
+  activity: {
+    steps: "steps", activeEnergyKcal: "active_energy_kcal", basalEnergyKcal: "basal_energy_kcal",
+    distanceWalkingRunningM: "distance_walking_running_m", flightsClimbed: "flights_climbed",
+    exerciseMin: "exercise_minutes", standMin: "stand_minutes",
+  },
+  heart: {
+    rhrBpm: "resting_heart_rate_bpm", hrvMs: "hrv_sdnn_ms", vo2Max: "vo2_max",
+    avgHrBpm: "heart_rate_bpm", walkingAvgHrBpm: "walking_heart_rate_avg_bpm", hrRecovery1mBpm: "hr_recovery_1m_bpm",
+  },
+  vitals: {
+    respRate: "respiratory_rate_rpm", spo2Pct: "spo2_pct",
+    bpSystolicMmhg: "bp_systolic_mmhg", bpDiastolicMmhg: "bp_diastolic_mmhg", bloodGlucoseMgDl: "blood_glucose_mg_dl",
+  },
+  lifestyle: {
+    daylightMin: "daylight_minutes", mindfulMin: "mindful_minutes", waterMl: "dietary_water_ml", stateOfMind: "state_of_mind_valence",
+  },
 } as const;
-const HEART_FIELDS = {
-  rhrBpm: "resting_heart_rate_bpm", hrvMs: "hrv_sdnn_ms", vo2Max: "vo2_max",
-  avgHrBpm: "heart_rate_bpm", walkingAvgHrBpm: "walking_heart_rate_avg_bpm", hrRecovery1mBpm: "hr_recovery_1m_bpm",
-} as const;
-const LIFESTYLE_FIELDS = {
-  daylightMin: "daylight_minutes", mindfulMin: "mindful_minutes", waterMl: "dietary_water_ml", stateOfMind: "state_of_mind_valence",
+const PROFILE_FIELDS = {
+  body: ["birthYear", "biologicalSex", "latestWeightKg", "latestHeightCm", "latestBmi", "latestBodyFatPct"],
+  heart: ["estimatedMaxHrBpm", "rhrBaseline30d", "hrvBaseline30d"], sleep: ["sleepMidpointBaseline30d"],
+  workouts: ["weeklyCardioMinutesAvg4w", "weeklyHardSetsByMuscle4w", "keyLiftE1rmKg"],
 } as const;
 
+type Rings = Omit<AppleHealthActivitySummaryInput, "localDate" | "computedAt">;
 type DigestWorkout = {
   localDate: string; activityType: string; durationSec: number;
   activeEnergyKcal: number | null; distanceM: number | null; avgHrBpm?: number | null; maxHrBpm?: number | null;
 };
+
 export function buildDailyHealthDigest(db: DatabaseSync, date: string, allowedCategories: readonly Category[]) {
   const allowed = new Set(allowedCategories.filter((c) => APPLE_HEALTH_ALL_CATEGORIES.includes(c)));
   return inHealthTransaction(db, () => {
-    const days = loadDays(db, shiftLocalDate(date, -30), date, [...allowed]), day = days.get(date), night = day?.night;
+    const days = loadHealthDays(db, shiftLocalDate(date, -30), date, [...allowed]), day = days.get(date), night = day?.night;
     const val = (k: string) => day?.values.get(k) ?? null;
-    const prior = (k: string, n: number) => Array.from(
-      { length: n }, (_, i) => days.get(shiftLocalDate(date, -i - 1))?.values.get(k),
-    ).filter((v) => v !== undefined);
+    const prior = (k: string, n: number) => datesEndingAt(shiftLocalDate(date, -1), n).flatMap((d) => days.get(d)?.values.get(k) ?? []);
     const temp = val("sleeping_wrist_temp_c"), med = computeMedian(prior("sleeping_wrist_temp_c", 30)), mid = val("sleep_midpoint");
+    const ring = allowed.has("activity")
+      ? db.prepare(`SELECT ${ACTIVITY_SUMMARY_COLS} FROM health_activity_summaries WHERE local_date=? ORDER BY computed_at DESC,source_device_id LIMIT 1`)
+        .get(date) as (Omit<Rings, "isPaused"> & { isPaused: number }) | undefined
+      : undefined;
+    const body = allowed.has("body") ? readLatestBodyMetrics(db, "=", date) : undefined;
     const today = {
-      ...(allowed.has("activity") && { activity: { ...pickVals(val, ACTIVITY_FIELDS), rings: activityRings(db, date) } }),
-      ...(allowed.has("heart") && { heart: pickVals(val, HEART_FIELDS) }),
+      ...(allowed.has("activity") && {
+        activity: { ...pickVals(val, DIGEST_FIELDS.activity), rings: ring ? { ...ring, isPaused: Boolean(ring.isPaused) } : null },
+      }),
+      ...(allowed.has("heart") && { heart: pickVals(val, DIGEST_FIELDS.heart) }),
       ...(allowed.has("vitals") && {
         vitals: {
-          respRate: val("respiratory_rate_rpm"), spo2Pct: val("spo2_pct"),
+          ...pickVals(val, DIGEST_FIELDS.vitals),
           spo2Avg7d: computeLinearRollingStats(prior("spo2_pct", 7), 0).mean,
           spo2Avg30d: computeLinearRollingStats(prior("spo2_pct", 30), 0).mean,
           wristTempC: temp, wristTempMedian30d: med, wristTempDeltaC: temp !== null && med !== null ? temp - med : null,
-          bpSystolicMmhg: val("bp_systolic_mmhg"), bpDiastolicMmhg: val("bp_diastolic_mmhg"), bloodGlucoseMgDl: val("blood_glucose_mg_dl"),
         },
       }),
       ...(allowed.has("sleep") && {
@@ -533,18 +496,56 @@ export function buildDailyHealthDigest(db: DatabaseSync, date: string, allowedCa
           efficiencyPct: night?.efficiencyPct ?? null, midpointLocalTime: mid === null ? null : formatMinutesAsLocalTime(mid),
         },
       }),
-      ...(allowed.has("body") && { body: bodyToday(db, date) }),
-      ...(allowed.has("lifestyle") && { lifestyle: pickVals(val, LIFESTYLE_FIELDS) }),
+      ...(body && {
+        body: {
+          weightKg: body.weightKg ?? null, heightCm: body.heightCm ?? null,
+          bodyFatPct: body.bodyFatPct ?? null, leanBodyMassKg: body.leanBodyMassKg ?? null, bmi: body.bmi ?? null,
+        },
+      }),
+      ...(allowed.has("lifestyle") && { lifestyle: pickVals(val, DIGEST_FIELDS.lifestyle) }),
+    };
+
+    let calCache: { from: string; to: string; cardio: ReturnType<typeof loadCardio>; days: Map<string, Day> } | undefined;
+    const calSrc = (d: string) => {
+      if (!calCache || d < calCache.from || d > calCache.to) {
+        const from = shiftLocalDate(d, -27), heart = allowed.has("heart");
+        calCache = {
+          from, to: d, cardio: loadCardio(db, shiftLocalDate(from, -89), d, heart, allowed.has("body")),
+          days: heart ? loadHealthDays(db, shiftLocalDate(from, -30), d, ["heart"]) : new Map(),
+        };
+      }
+      return calCache;
+    };
+    const proj = allowed.has("heart") && allowed.has("body") ? undefined : (d: string) => {
+      const { days: hd, cardio } = calSrc(d), win = datesEndingAt(d, 90);
+      const rhr = computeLinearRollingStats(win.slice(1, 31).flatMap((x) => hd.get(x)?.values.get("resting_heart_rate_bpm") ?? []), 0).mean
+        ?? hd.get(d)?.values.get("resting_heart_rate_bpm") ?? 60;
+      return cardioRatio(cardio, d, win, rhr);
     };
     const metrics = APPLE_HEALTH_BASELINE_METRICS.filter((m) => allowed.has(BASELINE_CATEGORY[m]));
-    const cal = digestCalibration(db, allowed), proj = allowed.has("heart") && allowed.has("body") ? undefined : cal.ratio;
-    const selected = readEntries(db, date, date, metrics).filter(hasData).map((e) =>
-      (e.metric === "cardio_acwr" && e.valueToday !== null && proj ? { ...e, valueToday: proj(date) } : e),
-    );
-    const tzGraceActive = allowed.size === APPLE_HEALTH_ALL_CATEGORIES.length ? selected.some((e) => e.tzGraceActive) : graceDates(days, [date]).has(date);
+    const selected = readEntries(db, date, date, metrics).filter(hasData)
+      .map((e) => (e.metric === "cardio_acwr" && e.valueToday !== null && proj ? { ...e, valueToday: proj(date) } : e));
+    const tzGraceActive = allowed.size === APPLE_HEALTH_ALL_CATEGORIES.length
+      ? selected.some((e) => e.tzGraceActive)
+      : graceDates(days, [date]).has(date);
     const entries = selected.map(({ computedAt, ...e }) => ({
       ...e, tzGraceActive, delta7d: difference(e.metric, e.valueToday, e.mean7d), delta30d: difference(e.metric, e.valueToday, e.mean30d),
     }));
+
+    const pRow = db.prepare("SELECT subjective_json,objective_json FROM health_profile WHERE id=1").get();
+    const obj = HealthProfileObjectiveSchema.parse({ recomputedAt: 0, ...JSON.parse(String(pRow?.objective_json ?? "{}")) });
+    const sub = HealthProfileSubjectiveSchema.parse({
+      goals: [], injuries: [], preferredActivities: [], customNotes: [],
+      ...JSON.parse(String(pRow?.subjective_json ?? "{}")),
+    });
+    if (allowed.has("heart") && !allowed.has("body") && obj.estimatedMaxHrBpm !== undefined) {
+      obj.estimatedMaxHrBpm = estimatedPeak(calSrc(date).cardio, datesEndingAt(date, 90), Number(date.slice(0, 4)));
+    }
+    const objective: Partial<Omit<HealthProfileObjective, "recomputedAt">> = Object.fromEntries(
+      Object.entries(PROFILE_FIELDS)
+        .filter(([c]) => allowed.has(c as Category))
+        .flatMap(([, ks]) => ks.flatMap((k) => (obj[k] === undefined ? [] : [[k, obj[k]]]))),
+    );
     const recentWorkouts = allowed.has("workouts")
       ? rows<DigestWorkout>(db, `SELECT local_date localDate, activity_type activityType, duration_sec durationSec,
           active_energy_kcal activeEnergyKcal, distance_m distanceM${allowed.has("heart") ? ",avg_hr_bpm avgHrBpm,max_hr_bpm maxHrBpm" : ""}
@@ -555,7 +556,16 @@ export function buildDailyHealthDigest(db: DatabaseSync, date: string, allowedCa
       date, allowedCategories: [...allowed], today,
       baselines: { entries, recovery: assessEntries(db, date, selected, tzGraceActive, proj) },
       ...(recentWorkouts && { recentWorkouts }),
-      profile: digestProfile(db, allowed, () => cal.maxHr(date)),
+      profile: {
+        objective,
+        subjective: {
+          ...(allowed.size === APPLE_HEALTH_ALL_CATEGORIES.length ? {
+            activeGoals: sub.goals.filter((g) => g.status === "active"), activeInjuries: sub.injuries.filter((i) => i.status !== "resolved"),
+            preferredActivities: sub.preferredActivities, ...(sub.trainingSplit === undefined ? {} : { trainingSplit: sub.trainingSplit }),
+          } : {}),
+          ...(allowed.has("sleep") && sub.sleepPreference ? { sleepPreference: sub.sleepPreference } : {}),
+        },
+      },
     };
   }, true);
 }

@@ -45,13 +45,15 @@ export function createHubHealthConfigPersistence(harness: Harness) {
 type HubXunjiOptions = Omit<XunjiConnectorOptions, "store" | "getClearEpoch" | "isEnabled" | "isWorkoutsAllowed">;
 const AUTH_STATES = new Set(["unconfigured", "ok", "reauth_required", "origin_mismatch"]);
 
-function connectorSyncState(rec: TrainingSyncStateRecord | null): XunjiSyncStateRecord | undefined {
+function toConnectorSyncState(rec: TrainingSyncStateRecord | null): XunjiSyncStateRecord | undefined {
   if (!rec) return undefined;
   const cfg = rec.config ?? {}, counts = cfg.schemaDriftCounts, auth = cfg.authStatus;
   const authStatus = typeof auth === "string" && AUTH_STATES.has(auth)
     ? auth as NonNullable<XunjiSyncStateRecord["config"]>["authStatus"]
     : rec.vaultRef ? "ok" : "unconfigured";
-  const persisted = isRecord(counts) ? Object.entries(counts).filter((p): p is [string, number] => Number.isSafeInteger(p[1]) && (p[1] as number) > 0) : [];
+  const persisted = isRecord(counts)
+    ? Object.entries(counts).filter((p): p is [string, number] => Number.isSafeInteger(p[1]) && (p[1] as number) > 0)
+    : [];
   return {
     enabled: rec.enabled, vaultRef: rec.vaultRef ?? undefined, boundOrigin: rec.boundOrigin ?? undefined,
     lastSyncedDate: rec.lastSyncedDate ?? undefined, lastSyncAt: rec.lastSyncAt ?? undefined, lastError: rec.lastError ?? undefined,
@@ -73,7 +75,7 @@ export function createHubXunjiConnector(appleHealth: AppleHealthService, options
     isEnabled: () => !appleHealth.isDegraded() && appleHealth.getConfig().enabled && appleHealth.getExtConfig().sourceState === "receiving",
     isWorkoutsAllowed: () => appleHealth.getEffectiveAllowedCategories().includes("workouts"),
     store: {
-      readSyncState() { readEpoch = getClearEpoch(); return connectorSyncState(appleHealth.readXunjiSyncState()); },
+      readSyncState() { readEpoch = getClearEpoch(); return toConnectorSyncState(appleHealth.readXunjiSyncState()); },
       async writeSyncState(s) {
         if (!s.vaultRef && !s.lastError && !s.config?.baseUrl && !appleHealth.readXunjiSyncState()) return;
         await appleHealth.writeXunjiSyncState({
@@ -89,30 +91,30 @@ export function createHubXunjiConnector(appleHealth: AppleHealthService, options
 }
 
 type TrainingUploads = Pick<KuloUploadStore, "getUpload" | "readUploadBytes">;
-const trainingUploadResolver = (uploads: TrainingUploads): NonNullable<HealthTrainingExtractManagerOptions["resolveAsset"]> =>
-  (assetId, signal) => {
-    signal.throwIfAborted();
-    const u = uploads.getUpload(assetId);
-    if (!u || u.record.internalOnly || u.record.kind !== "image" || u.record.size > TRAINING_EXTRACT_MAX_IMAGE_BYTES) return null;
-    const mimeType = TRAINING_EXTRACT_ALLOWED_MIMES.find((m) => m === u.record.mimeType);
-    return mimeType ? { mimeType, data: uploads.readUploadBytes(u).toString("base64") } : null;
-  };
-
 type HubAppleHealthOptions = Omit<AppleHealthServiceOptions, "saveConfig" | "saveExtConfig" | "saveConfigs">
   & Pick<HubXunjiOptions, "rememberSecrets" | "redact"> & {
     vault?: HubXunjiOptions["vault"]; xunjiOptions?: Omit<HubXunjiOptions, "vault" | "canWrite" | "rememberSecrets" | "redact">;
     ambientModel?: Pick<AmbientModelService, "completeZeroToolMultimodalJson">;
-    uploads?: TrainingUploads; resolveExtractAsset?: HealthTrainingExtractManagerOptions["resolveAsset"];
-    isAssistantCloudCapped?: () => boolean;
+    uploads?: TrainingUploads; resolveExtractAsset?: HealthTrainingExtractManagerOptions["resolveAsset"]; isAssistantCloudCapped?: () => boolean;
   };
 
 export function createHubAppleHealthService(harness: Harness, options: HubAppleHealthOptions) {
-  const { vault, rememberSecrets, redact, xunjiOptions, ambientModel, uploads, resolveExtractAsset, isAssistantCloudCapped, ...serviceOptions } = options;
+  const {
+    vault, rememberSecrets, redact, xunjiOptions, ambientModel,
+    uploads, resolveExtractAsset, isAssistantCloudCapped, ...serviceOptions
+  } = options;
   const service = new AppleHealthService({ ...serviceOptions, ...createHubHealthConfigPersistence(harness) });
   if (ambientModel) {
+    const uploadResolver: HealthTrainingExtractManagerOptions["resolveAsset"] | undefined = uploads && ((assetId, signal) => {
+      signal.throwIfAborted();
+      const u = uploads.getUpload(assetId);
+      if (!u || u.record.internalOnly || u.record.kind !== "image" || u.record.size > TRAINING_EXTRACT_MAX_IMAGE_BYTES) return null;
+      const mimeType = TRAINING_EXTRACT_ALLOWED_MIMES.find((m) => m === u.record.mimeType);
+      return mimeType ? { mimeType, data: uploads.readUploadBytes(u).toString("base64") } : null;
+    });
     service.attachTrainingExtractor(new HealthTrainingExtractManager({
       completeMultimodalJson: (input) => ambientModel.completeZeroToolMultimodalJson(input),
-      resolveAsset: resolveExtractAsset ?? (uploads && trainingUploadResolver(uploads)), now: serviceOptions.now,
+      resolveAsset: resolveExtractAsset ?? uploadResolver, now: serviceOptions.now,
     }), { canSendToModel: () => ({ allowed: true, allowCloudFallback: !(isAssistantCloudCapped?.() ?? false) }) });
   }
   if (vault) {
@@ -166,16 +168,16 @@ export function createHubHealthExtensions(deps: HubHealthExtensionDeps) {
     },
   } satisfies typeof def);
   return {
-    mainCheckins, orchestratorExtensions,
+    mainCheckins,
+    orchestratorExtensions,
     registryExtensions: [...orchestratorExtensions, defineExtension({ ...mainCheckins.extension, tasks: [guardedTask] })],
   };
 }
 
-interface StoreEventLog extends HealthEventLogPort { reset(): void; flush(): Promise<void>; }
+interface StoreEventLog extends HealthEventLogPort { reset(): void; flush(): Promise<void> }
 
 export function createSqliteStoreHealthEventLogPort(appleHealth: AppleHealthService): StoreEventLog {
-  const { store } = appleHealth;
-  const publishing = new Map<string, { epoch: number; revision: number }>(), pending = new Set<Promise<void>>();
+  const { store } = appleHealth, publishing = new Map<string, { epoch: number; revision: number }>(), pending = new Set<Promise<void>>();
   return {
     isEpochCurrent: (epoch) => !appleHealth.isDegraded() && store.getClearState().clearEpoch <= epoch,
     hasDelivered(eventKey, minRevision) {
@@ -190,12 +192,14 @@ export function createSqliteStoreHealthEventLogPort(appleHealth: AppleHealthServ
       if (prior && prior.epoch === entry.clearEpoch && prior.revision >= entry.notifiedRevision) return;
       const receipt = { epoch: entry.clearEpoch, revision: entry.notifiedRevision };
       publishing.set(entry.eventKey, receipt);
-      const write = store.withWriteTransaction((db) => createSqliteHealthEventLogPort(() => db).recordDelivered(entry), { expectedClearEpoch: entry.clearEpoch })
+      const write = store
+        .withWriteTransaction((db) => createSqliteHealthEventLogPort(() => db).recordDelivered(entry), { expectedClearEpoch: entry.clearEpoch })
         .catch((err: unknown) => {
           if (!(err instanceof AppleHealthStoreError && err.body.error === "clear_epoch_mismatch")) {
             console.warn("[AppleHealth] Could not persist a watch notification receipt.");
           }
-        }).finally(() => { if (publishing.get(entry.eventKey) === receipt) publishing.delete(entry.eventKey); pending.delete(write); });
+        })
+        .finally(() => { if (publishing.get(entry.eventKey) === receipt) publishing.delete(entry.eventKey); pending.delete(write); });
       pending.add(write);
     },
     reset: () => publishing.clear(),
@@ -220,9 +224,9 @@ export function bindHubHealthWatchBridge(deps: {
   const unsubscribe = appleHealth.onCommit((events, summary) => {
     if (summary.kind === "clear") { eventLog.reset(); return; }
     if (summary.suppressProactiveEvents || summary.isBackfill || appleHealth.isDegraded()) return;
-    return Promise.all(
-      events.map((e) => deliver(e).catch(() => console.warn("[AppleHealth] Could not deliver a committed watch event."))),
-    ).then(() => eventLog.flush());
+    return Promise
+      .all(events.map((e) => deliver(e).catch(() => console.warn("[AppleHealth] Could not deliver a committed watch event."))))
+      .then(() => eventLog.flush());
   });
   return { bridge, async close() { await appleHealth.drainPostCommit(); unsubscribe(); await eventLog.flush(); } };
 }

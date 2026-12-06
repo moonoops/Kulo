@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { HealthWorkoutFusionRequestSchema, type HealthWorkoutFusionRequest, type TrainingCategory, type TrainingFusionMethod } from "@kulo/protocol";
-import { inHealthTransaction, withHealthReceipt } from "./apple-health-schema.js";
+import { HealthBodyError, IN_JSON, inHealthTransaction, upsertSql, validated, withHealthReceipt } from "./apple-health-schema.js";
 import {
   hasActivityTitleConflict, inferMuscleGroupsFromText, isActivityCompatibleForFusion, isSupportWorkoutForSession,
   matchesThirdPartySourceName, normalizeActivitySlug, normalizeExerciseName,
@@ -18,11 +18,9 @@ export interface ManualWorkoutFusionResult extends WorkoutFusionResult {
     ok: true; action: "workout_fusion"; contentRevision: number; updatedAt: number;
   };
 }
-export class WorkoutFusionError extends Error {
-  constructor(readonly status: 400 | 404 | 409, readonly body: { error: string; message?: string }) {
-    super(body.message ?? body.error);
-    this.name = "WorkoutFusionError";
-  }
+export class WorkoutFusionError extends HealthBodyError<{ error: string; message?: string }> {
+  override name = "WorkoutFusionError";
+  constructor(status: 400 | 404 | 409, body: { error: string; message?: string }) { super(status, body); }
 }
 
 type Meta = Record<string, unknown>;
@@ -37,7 +35,6 @@ export function readFusionAudit(meta: Meta | null): Audit {
     updatedAt: typeof v?.updatedAt === "number" ? v.updatedAt : 0,
   };
 }
-
 export function mergeUserRawMetaPreservingAudit(previous: Meta | null, replacement: Meta | null | undefined): Meta | null {
   if (replacement === undefined) return previous;
   const { _fusionAudit, ...user } = replacement ?? {};
@@ -79,88 +76,78 @@ type Node = Session & {
 };
 
 const HOUR = 3_600_000, UNTIMED = "(start_ms IS NULL OR end_ms IS NULL OR end_ms<=start_ms)";
-const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const cmpId = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const sessions = (db: DatabaseSync, where: string, ...v: SQLInputValue[]) =>
-  db.prepare(`SELECT id,canonical_session_id canonical,fused_workout_hk_uuid primaryId,fusion_method method,
-    fusion_confidence confidence,local_date date,start_ms startMs,end_ms endMs,source,title,category,
-    raw_meta_json raw,created_at created,content_revision revision
+  db.prepare(`SELECT id,canonical_session_id canonical,fused_workout_hk_uuid primaryId,fusion_method method,fusion_confidence confidence,
+    local_date date,start_ms startMs,end_ms endMs,source,title,category,raw_meta_json raw,created_at created,content_revision revision
     FROM health_training_sessions WHERE ${where}`).all(...v) as Session[];
 const workouts = (db: DatabaseSync, where: string, ...v: SQLInputValue[]) =>
-  db.prepare(`SELECT hk_uuid id,local_date date,start_ms startMs,end_ms endMs,
-    activity_type activity,source_name sourceName,metadata_json raw
+  db.prepare(`SELECT hk_uuid id,local_date date,start_ms startMs,end_ms endMs,activity_type activity,source_name sourceName,metadata_json raw
     FROM health_workouts WHERE ${where}`).all(...v) as Workout[];
-const sessionOrThrow = (db: DatabaseSync, id: string) => {
-  const s = sessions(db, "id=?", id)[0];
-  if (!s) throw new WorkoutFusionError(404, { error: "training_session_not_found" });
-  return s;
-};
-const workoutOrThrow = (db: DatabaseSync, id: string) => {
-  const w = workouts(db, "hk_uuid=?", id)[0];
-  if (!w) throw new WorkoutFusionError(404, { error: "workout_not_found" });
-  return w;
-};
+const requireOne = <T>(rows: T[], error: string): T => { if (!rows[0]) throw new WorkoutFusionError(404, { error }); return rows[0]; };
 const links = (db: DatabaseSync, id: string) =>
-  db.prepare(`SELECT workout_hk_uuid id,fusion_method method,iou_score score
-    FROM health_training_workout_links WHERE session_id=? ORDER BY workout_hk_uuid`)
+  db.prepare("SELECT workout_hk_uuid id,fusion_method method,iou_score score FROM health_training_workout_links WHERE session_id=? ORDER BY workout_hk_uuid")
     .all(id) as Pick<Link, "id" | "method" | "score">[];
-const isTimed = (s: Session): s is Session & { startMs: number; endMs: number } => s.startMs !== null && s.endMs !== null && validInterval(s.startMs, s.endMs);
+const isTimed = (s: Session): s is Session & { startMs: number; endMs: number } =>
+  s.startMs !== null && s.endMs !== null && validInterval(s.startMs, s.endMs);
+const LINK_UPSERT = upsertSql(
+  "health_training_workout_links", "session_id,workout_hk_uuid,iou_score,fusion_method,created_at",
+  "session_id,workout_hk_uuid", "iou_score=excluded.iou_score,fusion_method=excluded.fusion_method",
+);
+const writeLink = (db: DatabaseSync, sid: string, l: Link, now: number) => db.prepare(LINK_UPSERT).run(sid, l.id, l.score, l.method, now);
 
 function loadNode(db: DatabaseSync, s: Session): Node {
   const timed = isTimed(s);
-  const candidates = workouts(
-    db,
-    `(${timed ? "end_ms>=? AND start_ms<=?" : "local_date=?"}) OR hk_uuid=?
-      OR hk_uuid IN (SELECT workout_hk_uuid FROM health_training_workout_links WHERE session_id=?)`,
-    ...(timed ? [s.startMs - HOUR, s.endMs + HOUR] : [s.date]), s.primaryId, s.id,
-  );
+  const candidates = workouts(db, `(${timed ? "end_ms>=? AND start_ms<=?" : "local_date=?"}) OR hk_uuid=?
+    OR hk_uuid IN (SELECT workout_hk_uuid FROM health_training_workout_links WHERE session_id=?)`,
+    ...(timed ? [s.startMs - HOUR, s.endMs + HOUR] : [s.date]), s.primaryId, s.id);
   const meta: Meta | null = JSON.parse(s.raw ?? "null"), audit = readFusionAudit(meta), previous = links(db, s.id);
   const manual = previous.filter((l) => l.method === "manual");
   const pin = manual.find((l) => l.id === audit.manualPrimaryWorkout || (!audit.manualPrimaryWorkout && l.id === s.primaryId))?.id;
   const names = new Set<string>(), muscles = new Set<string>(inferMuscleGroupsFromText(s.title ?? ""));
   let sets = 0, completed = 0, measures = 0;
   for (const ex of db.prepare(`SELECT e.raw_name,e.canonical_name,e.muscle_group,COUNT(t.id) sets,SUM(t.completed) completed,
-    SUM((t.weight_kg IS NOT NULL)+(t.reps IS NOT NULL)+(t.duration_sec IS NOT NULL)+(t.distance_m IS NOT NULL)+(t.rpe IS NOT NULL)+(t.rir IS NOT NULL)) measures
+    SUM(
+      (t.weight_kg IS NOT NULL) + (t.reps IS NOT NULL) + (t.duration_sec IS NOT NULL)
+      + (t.distance_m IS NOT NULL) + (t.rpe IS NOT NULL) + (t.rir IS NOT NULL)
+    ) measures
     FROM health_training_exercises e LEFT JOIN health_training_sets t ON t.exercise_id=e.id WHERE e.session_id=? GROUP BY e.id`).all(s.id)) {
     const name = ex.canonical_name ?? normalizeExerciseName(String(ex.raw_name)).canonicalName;
     if (name) names.add(normalizeActivitySlug(String(name)));
     if (ex.muscle_group) muscles.add(String(ex.muscle_group));
     sets += Number(ex.sets); completed += Number(ex.completed); measures += Number(ex.measures);
   }
-  const hints = ["sourceName", "originApp", "mirroredFrom", "sourceApp"].map((k) => meta?.[k]).filter((v): v is string => typeof v === "string" && !!v.trim());
+  const hints = ["sourceName", "originApp", "mirroredFrom", "sourceApp"]
+    .map((k) => meta?.[k])
+    .filter((v): v is string => typeof v === "string" && !!v.trim());
   return {
     ...s, candidates, previous, audit, pin, names, muscles, sets, completed, measures, hints,
     blocked: new Set(audit.manualUnlinkedWorkouts), manualSecondary: new Set(manual.filter((l) => l.id !== pin).map((l) => l.id)),
   };
 }
 
-function neighborhood(db: DatabaseSync, pendingSessions: Session[], pendingWorkouts: Workout[]) {
-  const nodes: Node[] = [], seenS = new Set(pendingSessions.map((s) => s.id)), seenW = new Set(pendingWorkouts.map((w) => w.id));
+function neighborhood(db: DatabaseSync, pendingS: Session[], pendingW: Workout[]) {
+  const nodes: Node[] = [], seenS = new Set(pendingS.map((s) => s.id)), seenW = new Set(pendingW.map((w) => w.id));
   const push = <T extends { id: string }>(rows: T[], pending: T[], seen: Set<string>) => {
     for (const r of rows) if (!seen.has(r.id)) { seen.add(r.id); pending.push(r); }
   };
-  while (pendingSessions.length || pendingWorkouts.length) {
-    const s = pendingSessions.pop();
+  while (pendingS.length || pendingW.length) {
+    const s = pendingS.pop();
     if (s) {
       const node = loadNode(db, s);
       nodes.push(node);
-      push(node.candidates, pendingWorkouts, seenW);
-      push(sessions(db, "canonical_session_id=? OR (end_ms>? AND start_ms<?)", s.canonical, s.startMs, s.endMs), pendingSessions, seenS);
+      push(node.candidates, pendingW, seenW);
+      push(sessions(db, "canonical_session_id=? OR (end_ms>? AND start_ms<?)", s.canonical, s.startMs, s.endMs), pendingS, seenS);
     } else {
-      const w = pendingWorkouts.pop()!;
-      push(
-        sessions(
-          db,
-          `(NOT ${UNTIMED} AND end_ms>=? AND start_ms<=?) OR (${UNTIMED} AND local_date=?)
-            OR fused_workout_hk_uuid=? OR id IN (SELECT session_id FROM health_training_workout_links WHERE workout_hk_uuid=?)`,
-          w.startMs - HOUR, w.endMs + HOUR, w.date, w.id, w.id,
-        ),
-        pendingSessions, seenS,
-      );
+      const w = pendingW.pop()!;
+      push(sessions(db, `(NOT ${UNTIMED} AND end_ms>=? AND start_ms<=?) OR (${UNTIMED} AND local_date=?)
+        OR fused_workout_hk_uuid=? OR id IN (SELECT session_id FROM health_training_workout_links WHERE workout_hk_uuid=?)`,
+        w.startMs - HOUR, w.endMs + HOUR, w.date, w.id, w.id), pendingS, seenS);
     }
   }
   return nodes.sort((a, b) =>
     b.completed - a.completed || b.sets - a.sets || b.measures - a.measures
-    || b.names.size - a.names.size || a.created - b.created || compareIds(a.id, b.id),
+    || b.names.size - a.names.size || a.created - b.created || cmpId(a.id, b.id),
   );
 }
 
@@ -183,7 +170,9 @@ type Plan = { links: Link[]; confidence: number | null };
 type Hit = Workout & { score: number; inside: number; similarity: number; delta: number };
 const bestHit = (hits: Hit[]) => {
   const max = hits.reduce((m, h) => Math.max(m, h.score), 0);
-  return hits.filter((h) => max - h.score <= 0.02 + Number.EPSILON).sort((a, b) => b.similarity - a.similarity || a.delta - b.delta || compareIds(a.id, b.id))[0];
+  return hits
+    .filter((h) => max - h.score <= 0.02 + Number.EPSILON)
+    .sort((a, b) => b.similarity - a.similarity || a.delta - b.delta || cmpId(a.id, b.id))[0];
 };
 
 function timedPlan(s: Node & { startMs: number; endMs: number }, available: Workout[]): Plan {
@@ -202,14 +191,13 @@ function timedPlan(s: Node & { startMs: number; endMs: number }, available: Work
   const segs = originals.filter((w) => w.inside >= 0.5), union = (ws: Hit[]) => computeMultiIntervalIoU(s.startMs, s.endMs, ws);
   const segScore = union(segs), bestSingle = anchors.reduce((m, w) => Math.max(m, w.score), 0), primary = bestHit(segs.filter(mayAnchor));
   if (primary && segs.length > 1 && segScore >= 0.45 && (bestSingle < 0.45 || segScore - bestSingle >= 0.05 - Number.EPSILON)) {
-    selected = [primary, ...segs.filter((w) => w !== primary)];
-    confidence = segScore;
+    selected = [primary, ...segs.filter((w) => w !== primary)]; confidence = segScore;
   }
   if (!selected.length) return { links: [], confidence: null };
   const support = new Set<string>();
   for (const w of hits
     .filter((w) => w.inside >= 0.6 && isSupportWorkoutForSession(s.category, w.activity))
-    .sort((a, b) => b.score - a.score || compareIds(a.id, b.id))) {
+    .sort((a, b) => b.score - a.score || cmpId(a.id, b.id))) {
     if (selected.includes(w) || mirrors.includes(w)) continue;
     const next = union([...selected, w]);
     if (next > confidence) { selected.push(w); support.add(w.id); confidence = next; }
@@ -227,27 +215,24 @@ function timedPlan(s: Node & { startMs: number; endMs: number }, available: Work
 function planFor(s: Node, roots: Node[], allowed: (id: string) => boolean): Plan {
   const available = s.candidates.filter((w) => !s.blocked.has(w.id) && allowed(w.id));
   if (isTimed(s)) return timedPlan(s, available);
-  const sameDay = s.candidates.filter((w) =>
-    w.date === s.date && !s.manualSecondary.has(w.id)
-    && !s.audit.manualUnlinkedWorkouts.includes(w.id) && isActivityCompatibleForFusion(s.category, w.activity),
-  );
+  const sameDay = s.candidates.filter((w) => w.date === s.date && !s.manualSecondary.has(w.id)
+    && !s.audit.manualUnlinkedWorkouts.includes(w.id) && isActivityCompatibleForFusion(s.category, w.activity));
   const w = sameDay[0], none: Plan = { links: [], confidence: null };
   if (sameDay.length !== 1 || !w || !available.includes(w) || s.pin || hasActivityTitleConflict(s.category, s.title, w.activity)) return none;
-  const competitor = roots.some((n) =>
-    n !== s && !isTimed(n) && n.date === s.date && !n.pin
-    && !n.audit.manualUnlinkedWorkouts.includes(w.id) && isActivityCompatibleForFusion(n.category, w.activity),
-  );
-  if (competitor) return none;
+  if (roots.some((n) => n !== s && !isTimed(n) && n.date === s.date && !n.pin
+    && !n.audit.manualUnlinkedWorkouts.includes(w.id) && isActivityCompatibleForFusion(n.category, w.activity))) return none;
   const meta: Meta | null = JSON.parse(w.raw ?? "null");
   const hints = ["title", "name", "muscleGroup", "muscleGroups", "notes"].flatMap((k) => meta?.[k] ?? []);
   const muscles = inferMuscleGroupsFromText([w.activity, ...hints.filter((v) => typeof v === "string")].join(" "));
-  if (muscles.length && s.muscles.size && !muscles.some((m) => s.muscles.has(m))) return none;
-  return { links: [{ id: w.id, score: 0.5, method: "same_day_window" }], confidence: 0.5 };
+  return muscles.length && s.muscles.size && !muscles.some((m) => s.muscles.has(m)) ? none
+    : { links: [{ id: w.id, score: 0.5, method: "same_day_window" }], confidence: 0.5 };
 }
 
 function winningPlans(roots: Node[]) {
-  for (const owner of roots) for (const l of owner.previous.filter((x) => x.method === "manual")) {
-    for (const n of roots) if (n !== owner) n.blocked.add(l.id);
+  for (const owner of roots) {
+    for (const l of owner.previous.filter((x) => x.method === "manual")) {
+      for (const n of roots) if (n !== owner) n.blocked.add(l.id);
+    }
   }
   const prio = (l: Link) => (l.support ? 0 : l.method === "mirror_dedup" ? 2 : l.method === "same_day_window" ? 4 : 6) + l.score;
   const plans = new Map<Node, Plan>(), pending = new Set(roots), reserved = new Set<string>();
@@ -270,17 +255,11 @@ function winningPlans(roots: Node[]) {
     const viable = uncontested.filter((p) => p.plan.links.length);
     const choices = viable.length ? viable : proposals.filter((p) => p.plan.links.length);
     const winner = choices.sort((a, b) => prio(b.plan.links[0]!) - prio(a.plan.links[0]!) || b.plan.confidence! - a.plan.confidence!)[0]!;
-    plans.set(winner.n, winner.plan);
-    pending.delete(winner.n);
+    plans.set(winner.n, winner.plan); pending.delete(winner.n);
     for (const l of winner.plan.links) reserved.add(l.id);
   }
   return plans;
 }
-
-const writeLink = (db: DatabaseSync, sessionId: string, l: Link, now: number) =>
-  db.prepare(`INSERT INTO health_training_workout_links(session_id,workout_hk_uuid,iou_score,fusion_method,created_at) VALUES(?,?,?,?,?)
-    ON CONFLICT(session_id,workout_hk_uuid) DO UPDATE SET iou_score=excluded.iou_score,fusion_method=excluded.fusion_method`)
-    .run(sessionId, l.id, l.score, l.method, now);
 
 function reconcile(db: DatabaseSync, seed: Session[], incoming: Workout[], now: number, adoptFor?: string) {
   if (!Number.isSafeInteger(now) || now < 0) throw new WorkoutFusionError(400, { error: "invalid_fusion_timestamp" });
@@ -294,7 +273,9 @@ function reconcile(db: DatabaseSync, seed: Session[], incoming: Workout[], now: 
     for (const old of s.previous) if (!desired.some((l) => l.id === old.id)) {
       db.prepare("DELETE FROM health_training_workout_links WHERE session_id=? AND workout_hk_uuid=?").run(s.id, old.id);
     }
-    for (const l of desired) if (!s.previous.some((p) => p.id === l.id && p.method === l.method && p.score === l.score)) writeLink(db, s.id, l, now);
+    for (const l of desired) {
+      if (!s.previous.some((p) => p.id === l.id && p.method === l.method && p.score === l.score)) writeLink(db, s.id, l, now);
+    }
     const method = mirror ? "mirror_dedup" : primary?.method ?? null;
     const confidence = mirror
       ? computeSymmetricIoU(s.startMs!, s.endMs!, mirror.startMs!, mirror.endMs!)
@@ -311,7 +292,9 @@ function reconcile(db: DatabaseSync, seed: Session[], incoming: Workout[], now: 
     }
     const primaryId = primary?.id ?? null;
     if (s.canonical !== canonical || s.primaryId !== primaryId || s.method !== method || s.confidence !== confidence) {
-      db.prepare("UPDATE health_training_sessions SET canonical_session_id=?,fused_workout_hk_uuid=?,fusion_method=?,fusion_confidence=?,updated_at=? WHERE id=?")
+      db.prepare(
+        "UPDATE health_training_sessions SET canonical_session_id=?,fused_workout_hk_uuid=?,fusion_method=?,fusion_confidence=?,updated_at=? WHERE id=?",
+      )
         .run(canonical, primaryId, method, confidence, now, s.id);
     }
     const ids = desired.map((l) => l.id).filter((id) => id !== primaryId).sort();
@@ -324,11 +307,14 @@ function reconcile(db: DatabaseSync, seed: Session[], incoming: Workout[], now: 
 }
 
 export const fuseTrainingSessionWithWorkouts = (db: DatabaseSync, sessionId: string, now = Date.now()): WorkoutFusionResult =>
-  inHealthTransaction(db, () => reconcile(db, [sessionOrThrow(db, sessionId)], [], now, sessionId).get(sessionId)!);
+  inHealthTransaction(
+    db,
+    () => reconcile(db, [requireOne(sessions(db, "id=?", sessionId), "training_session_not_found")], [], now, sessionId).get(sessionId)!,
+  );
 
 export function fuseWorkoutWithTrainingSessions(db: DatabaseSync, workoutHkUuid: string, now = Date.now()) {
   return inHealthTransaction(db, () => {
-    const results = [...reconcile(db, [], [workoutOrThrow(db, workoutHkUuid)], now).values()];
+    const results = [...reconcile(db, [], [requireOne(workouts(db, "hk_uuid=?", workoutHkUuid), "workout_not_found")], now).values()];
     const fused = results.filter((r) => r.linkedWorkoutUuids.includes(workoutHkUuid))
       .sort((a, b) => Number(b.fusedWorkoutHkUuid === workoutHkUuid) - Number(a.fusedWorkoutHkUuid === workoutHkUuid));
     return { workoutHkUuid, fusedSessionIds: fused.map((r) => r.sessionId), canonicalSessionId: fused[0]?.canonicalSessionId ?? null, results };
@@ -339,23 +325,24 @@ export function recalculateFusionAfterSessionDelete(
   db: DatabaseSync, affectedWorkoutUuids: readonly string[], siblingCanonicalId: string | null, now = Date.now(),
 ): void {
   inHealthTransaction(db, () => {
-    const siblings = sessions(db, "canonical_session_id=?", siblingCanonicalId);
-    const released = [...new Set(affectedWorkoutUuids)].flatMap((id) => workouts(db, "hk_uuid=?", id));
-    reconcile(db, siblings, released, now);
+    reconcile(db, sessions(db, "canonical_session_id=?", siblingCanonicalId),
+      [...new Set(affectedWorkoutUuids)].flatMap((id) => workouts(db, "hk_uuid=?", id)), now);
   });
 }
 
 export function setManualWorkoutFusion(db: DatabaseSync, request: HealthWorkoutFusionRequest, now = Date.now()): ManualWorkoutFusionResult {
-  const parsed = HealthWorkoutFusionRequestSchema.safeParse(request);
-  if (!parsed.success) throw new WorkoutFusionError(400, { error: "invalid_workout_fusion_request", message: parsed.error.message });
-  const { action, sessionId, workoutHkUuid: id, role, idempotencyKey: key } = parsed.data;
+  const { action, sessionId, workoutHkUuid: id, role, idempotencyKey: key } = validated(
+    HealthWorkoutFusionRequestSchema.safeParse(request), (message) => new WorkoutFusionError(400, { error: "invalid_workout_fusion_request", message }),
+  );
   return inHealthTransaction(db, () => {
     let computed: WorkoutFusionResult | undefined;
     const { replayed, result: receipt } = withHealthReceipt<ManualWorkoutFusionResult["receipt"]>(db, {
       key, action: "workout_fusion", payload: [sessionId, id, action, role ?? null], now,
       onConflict: () => { throw new WorkoutFusionError(409, { error: "idempotency_payload_mismatch" }); },
     }, () => {
-      const s = sessionOrThrow(db, sessionId), w = workoutOrThrow(db, id), meta: Meta | null = JSON.parse(s.raw ?? "null"), audit = readFusionAudit(meta);
+      const s = requireOne(sessions(db, "id=?", sessionId), "training_session_not_found");
+      const w = requireOne(workouts(db, "hk_uuid=?", id), "workout_not_found");
+      const meta: Meta | null = JSON.parse(s.raw ?? "null"), audit = readFusionAudit(meta);
       const linked = new Set(audit.manualLinkedWorkouts), unlinked = new Set(audit.manualUnlinkedWorkouts);
       if (action === "link") {
         linked.add(id); unlinked.delete(id);
@@ -376,17 +363,16 @@ export function setManualWorkoutFusion(db: DatabaseSync, request: HealthWorkoutF
       saveAudit();
       if (action === "unlink" && s.canonical === id) db.prepare("UPDATE health_training_sessions SET canonical_session_id=id WHERE id=?").run(s.id);
       const remaining = action === "unlink" && s.primaryId === id ? links(db, s.id) : [];
-      const rematch = () => reconcile(db, [sessionOrThrow(db, s.id)], [w], now, s.id).get(s.id)!;
+      const rematch = () => reconcile(db, [requireOne(sessions(db, "id=?", s.id), "training_session_not_found")], [w], now, s.id).get(s.id)!;
       let state = rematch();
       if (remaining.length && !remaining.some((l) => l.id === state.fusedWorkoutHkUuid)) {
-        const compat = new Set(workouts(db, "hk_uuid IN (SELECT value FROM json_each(?))", JSON.stringify(remaining.map((l) => l.id)))
+        const compat = new Set(workouts(db, `hk_uuid IN ${IN_JSON}`, JSON.stringify(remaining.map((l) => l.id)))
           .filter((o) => isActivityCompatibleForFusion(s.category, o.activity)).map((o) => o.id));
         const next = remaining.sort((a, b) => Number(b.method === "manual") - Number(a.method === "manual")
-          || Number(compat.has(b.id)) - Number(compat.has(a.id)) || b.score - a.score || compareIds(a.id, b.id))[0]!;
+          || Number(compat.has(b.id)) - Number(compat.has(a.id)) || b.score - a.score || cmpId(a.id, b.id))[0]!;
         audit.manualPrimaryWorkout = next.id; linked.add(next.id);
         writeLink(db, s.id, { ...next, method: "manual" }, now);
-        saveAudit();
-        state = rematch();
+        saveAudit(); state = rematch();
       } else if (remaining.length && state.fusionMethod === "manual" && state.fusedWorkoutHkUuid) {
         audit.manualPrimaryWorkout = state.fusedWorkoutHkUuid; saveAudit();
       }

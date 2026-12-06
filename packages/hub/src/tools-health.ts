@@ -59,18 +59,20 @@ const envelope = (payload: Record<string, unknown>) => ({ ...HEALTH_TOOL_PRIVACY
 const textOut = (text: string) => [{ type: "text" as const, text }];
 export const healthToolResult = (payload: Record<string, unknown>, isError = false) =>
   ({ output: textOut(JSON.stringify(envelope(payload))), ...(isError ? { isError: true } : {}) });
+export const healthErr = (reason: string, message?: string) => healthToolResult(message ? { reason, message } : { reason }, true);
 
 export function healthToolUnavailable(host: HealthToolAccessPort) {
-  if (host.isDegraded?.()) return healthToolResult({ reason: "health_subsystem_degraded", message: "The health subsystem is currently unavailable." }, true);
+  if (host.isDegraded?.()) return healthErr("health_subsystem_degraded", "The health subsystem is currently unavailable.");
   const { enabled, aiAccessEnabled } = host.getConfig();
   if (!enabled || !aiAccessEnabled) {
     return healthToolResult({ enabled, aiAccessEnabled, reason: enabled ? "ai_access_disabled" : "health_source_disabled", setupHint: SETUP_HINT });
   }
 }
-export const healthDataCleared = () => healthToolResult({ reason: "health_data_cleared", message: "Health data was cleared and is no longer available." });
+export const healthDataCleared = () =>
+  healthToolResult({ reason: "health_data_cleared", message: "Health data was cleared and is no longer available." });
 export const healthToolTurnStart = (messages: readonly Message[]): number =>
   messages.findLastIndex((m) => m.role === "user" || (m.role === "assistant" && !m.content.some((b) => b.type === "toolCall"))) + 1;
-const mainChatOnly = () => healthToolResult({ reason: "main_chat_required", message: "Apple Health is available in the main chat." }, true);
+const mainChatOnly = () => healthErr("main_chat_required", "Apple Health is available in the main chat.");
 
 function boundedRead<T extends { coverage: unknown }>(data: T) {
   const full = envelope({ ...data });
@@ -80,10 +82,9 @@ function boundedRead<T extends { coverage: unknown }>(data: T) {
       if (!Array.isArray(val)) return val;
       longest = Math.max(longest, val.length);
       if (val.length <= limit) return val;
-      if (limit >= 2 && (key === "points" || key === "hrSeries")) {
-        return Array.from({ length: limit }, (_, i) => val[Math.round(i * (val.length - 1) / (limit - 1))]);
-      }
-      return val.slice(0, limit);
+      return limit >= 2 && (key === "points" || key === "hrSeries")
+        ? Array.from({ length: limit }, (_, i) => val[Math.round(i * (val.length - 1) / (limit - 1))])
+        : val.slice(0, limit);
     });
     if (Buffer.byteLength(json) <= HEALTH_TOOL_LIMITS.maxBytes) return { output: textOut(json) };
     if (!longest || limit === 0) return healthToolResult({ reason: "result_too_large", truncated: true, message: "Try a smaller date window." }, true);
@@ -95,32 +96,42 @@ const isBaselineMetric = (m: string): m is AppleHealthBaselineMetric => APPLE_HE
 
 function read(host: HealthReadPort, args: Static<typeof parameters>) {
   switch (args.action) {
-    case "status": { const { enabled, aiAccessEnabled } = host.getConfig(); return boundedRead({ coverage: host.getCoverage(), enabled, aiAccessEnabled }); }
-    case "profile_get": return boundedRead({ coverage: host.getCoverage(), profile: host.getProfile({ includeRevisions: true, includeRevisionSnapshots: false }) });
+    case "status": {
+      const { enabled, aiAccessEnabled } = host.getConfig();
+      return boundedRead({ coverage: host.getCoverage(), enabled, aiAccessEnabled });
+    }
+    case "profile_get":
+      return boundedRead({
+        coverage: host.getCoverage(),
+        profile: host.getProfile({ includeRevisions: true, includeRevisionSnapshots: false }),
+      });
     case "baselines": return boundedRead({
       coverage: host.getCoverage(),
       baselines: host.getBaselines({
-        asOfDate: args.date, days: args.days,
+        asOfDate: args.date,
+        days: args.days,
         ...(args.metric && isBaselineMetric(args.metric) ? { metrics: [args.metric] } : {}),
       }),
     });
     case "digest": return boundedRead({ coverage: host.getCoverage(), digest: host.getDigest(args.date) });
-    case "training_logs": return boundedRead({ coverage: host.getCoverage(), training: host.queryTrainingLogs({
-      fromDate: args.from_date, toDate: args.to_date ?? args.date, days: args.days, source: args.source,
-      category: args.category, muscleGroup: args.muscle_group, exercise: args.exercise, includeSets: args.include_sets, limit: args.limit,
-    }) });
+    case "training_logs": return boundedRead({
+      coverage: host.getCoverage(),
+      training: host.queryTrainingLogs({
+        fromDate: args.from_date, toDate: args.to_date ?? args.date, days: args.days, source: args.source,
+        category: args.category, muscleGroup: args.muscle_group, exercise: args.exercise, includeSets: args.include_sets, limit: args.limit,
+      }),
+    });
     default: {
       const data = host.query(args.action, {
         date: args.date, days: args.days, metric: args.metric, activityType: args.activity_type,
         workoutId: args.workout_id, includeSegments: args.include_segments, maxPoints: args.max_points, limit: args.limit,
       });
       if (args.action === "workout_detail" && args.workout_id && "workout" in data && data.workout && host.getTrainingSessionsForWorkout) {
-        const sessions = "trainingSessions" in data ? data.trainingSessions : undefined;
-        const needsHydration = !Array.isArray(sessions) || sessions.some((s) =>
-          !Array.isArray(s.workoutLinks) || !Array.isArray(s.exercises)
-          || s.exercises.some((e: { sets?: unknown }) => !Array.isArray(e.sets)),
-        );
-        if (needsHydration) {
+        const s = "trainingSessions" in data ? data.trainingSessions : undefined;
+        if (
+          !Array.isArray(s)
+          || s.some((x) => !Array.isArray(x.workoutLinks) || !Array.isArray(x.exercises) || x.exercises.some((e: { sets?: unknown }) => !Array.isArray(e.sets)))
+        ) {
           return boundedRead({ ...data, trainingSessions: host.getTrainingSessionsForWorkout(args.workout_id) });
         }
       }
@@ -137,7 +148,7 @@ function executeQuery(host: HealthReadPort, args: Static<typeof parameters>, rec
     const { clearEpoch } = host.getClearState();
     if (receiptEpoch !== undefined && clearEpoch !== receiptEpoch) return healthDataCleared();
     return { ...read(host, args), details: { ...HEALTH_TOOL_PRIVACY, mode: "read", clearEpoch } };
-  } catch { return healthToolResult({ reason: "health_query_failed", message: "The Hub could not read the requested health data." }, true); }
+  } catch { return healthErr("health_query_failed", "The Hub could not read the requested health data."); }
 }
 
 export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
@@ -149,24 +160,22 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
       execute: async (args, api, context) => {
         const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
         if (!allowed || isSettings) return mainChatOnly();
-        if (!validArguments(args)) return healthToolResult({ reason: "invalid_health_query" }, true);
-        return executeQuery(getHealth(), args);
+        return validArguments(args) ? executeQuery(getHealth(), args) : healthErr("invalid_health_query");
       },
     })],
     hooks: [
       hook(ToolTask, {
         afterTool: (call, reply, api) => {
           if (call.name !== TOOL_NAME) return;
-          if (reply.isError) {
-            return reply.diagnostics?.some((d) => d.code === "invalid_arguments")
-              ? healthToolResult({ reason: "invalid_health_query" }, true) : undefined;
-          }
+          if (reply.isError) return reply.diagnostics?.some((d) => d.code === "invalid_arguments") ? healthErr("invalid_health_query") : undefined;
           const r = reply.details;
           if (!isRecord(r) || r.dataSource !== HEALTH_TOOL_PRIVACY.dataSource) return;
           return {
             output: [],
             details: {
-              ...HEALTH_TOOL_PRIVACY, mode: "read", conversationId: Number(api.conversationId),
+              ...HEALTH_TOOL_PRIVACY,
+              mode: "read",
+              conversationId: Number(api.conversationId),
               ...(typeof r.clearEpoch === "number" ? { clearEpoch: r.clearEpoch } : {}),
             },
           };
@@ -175,8 +184,7 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
       hook(GenerationTask, {
         beforeRequest: async ({ messages }, api, context) => {
           const start = healthToolTurnStart(messages), queries = new Map<string, Static<typeof parameters>>();
-          for (const msg of messages.slice(start)) {
-            if (msg.role !== "assistant") continue;
+          for (const msg of messages.slice(start)) if (msg.role === "assistant") {
             for (const b of msg.content) {
               if (b.type === "toolCall" && b.name === TOOL_NAME && validArguments(b.arguments) && READ_ACTIONS_SET.has(b.arguments.action)) {
                 queries.set(b.id, b.arguments);
@@ -194,8 +202,9 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
               }
               const args = queries.get(msg.toolCallId);
               if (!args || (r.clearEpoch !== undefined && typeof r.clearEpoch !== "number")) return msg;
-              const epoch = (r.clearEpoch as number | undefined) ?? (r.mode === "read" ? null : 0);
-              const res = allowed && !isSettings ? executeQuery(getHealth(), args, epoch) : mainChatOnly();
+              const res = allowed && !isSettings
+                ? executeQuery(getHealth(), args, (r.clearEpoch as number | undefined) ?? (r.mode === "read" ? null : 0))
+                : mainChatOnly();
               return { ...msg, content: res.output ?? [], isError: res.isError ?? false };
             }),
           };

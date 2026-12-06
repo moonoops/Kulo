@@ -7,6 +7,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { SerialQueue } from "../core/json-store.js";
 import { isRecord, readNonEmptyString } from "../core/validation.js";
 import { isPrivateOrReservedIp, stripBrackets } from "../net-policy.js";
+import { dayStr, formatWallClock, shiftLocalDate, solveWallClock, untilAborted } from "./apple-health-schema.js";
 
 /** Candidate official contract: POST /api_trains_for_llm_v2 with { schema_version: "train_open_api_v2", date: "YYYY-MM-DD" }. */
 export const XUNJI_DEFAULT_BASE_URL = "https://trains.xunjiapp.cn";
@@ -188,10 +189,8 @@ const SET_TYPES: Record<string, XunjiSetType> = {
 
 const badData = (): never => { throw fail("xunji_parse_error"); };
 const truth = (v: unknown) => v === true || v === 1 || v === "1" || v === "true";
-const dayStr = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const offsetOf = (v: unknown) => readNonEmptyString(v)?.match(/(Z|[+-]\d\d:?\d\d)$/i)?.[1];
 const normZone = (v: string) => (/^z$/i.test(v) ? "UTC" : v.replace(/^([+-]\d\d)(\d\d)$/, "$1:$2"));
-const shiftDay = (day: string, d: number) => dayStr(Date.parse(`${day}T00:00:00Z`) + d * 86_400_000);
 
 function parseNum(v: unknown, scale = 1): number | undefined {
   if (v == null || v === "") return undefined;
@@ -215,20 +214,6 @@ function readAliased<K extends string>(raw: unknown, aliases: Record<K, string>,
   return out;
 }
 
-let clockFmt: { zone: string; fmt: Intl.DateTimeFormat } | undefined;
-function wallClock(ms: number, zone: string) {
-  if (clockFmt?.zone !== zone) {
-    clockFmt = {
-      zone,
-      fmt: new Intl.DateTimeFormat("sv-SE", {
-        timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit",
-        hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3, hourCycle: "h23",
-      }),
-    };
-  }
-  return clockFmt.fmt.format(ms).replace(" ", "T").replace(",", ".");
-}
-
 function parseTimestamp(raw: unknown, millis: unknown, day: string, zone: string) {
   if (raw == null || millis != null) return parseNum(millis);
   if (typeof raw === "number" || /^\d{10,13}$/.test(readNonEmptyString(raw) ?? "")) return parseNum(raw, Number(raw) < 1e11 ? 1000 : 1);
@@ -239,12 +224,7 @@ function parseTimestamp(raw: unknown, millis: unknown, day: string, zone: string
   const explicit = offsetOf(text), nominal = Date.parse(text + (explicit ? "" : text.length === 10 ? "T00:00:00Z" : "Z"));
   if (!Number.isFinite(nominal)) return badData();
   if (explicit) return nominal;
-  for (let i = 0, guess = nominal; i < 4; i++) {
-    const delta = nominal - Date.parse(`${wallClock(guess, zone)}Z`);
-    if (!delta) return guess;
-    guess += delta;
-  }
-  return badData();
+  return solveWallClock(nominal, zone) ?? badData();
 }
 
 function dayRows(payload: unknown, nested = false): unknown[] {
@@ -292,7 +272,7 @@ export function parseXunjiDayResponse(rawPayload: unknown, opts: { localDate: st
       const s = readAliased(raw, SESSION_FIELDS, "session", schemaDriftWarnings);
       const localDate = validDay(s.date ?? opts.localDate);
       const zone = normZone(readNonEmptyString(s.zone) ?? offsetOf(s.start) ?? offsetOf(s.end) ?? opts.sourceTimezone ?? opts.fallbackTimezone ?? "UTC");
-      wallClock(0, zone);
+      formatWallClock(0, zone);
       const exercises = Array.isArray(s.exercises) ? s.exercises : badData();
       const body = {
         localDate, timezone: zone, startMs: parseTimestamp(s.start, s.startMs, localDate, zone), endMs: parseTimestamp(s.end, s.endMs, localDate, zone),
@@ -317,14 +297,8 @@ const freshState = (): XunjiSyncStateRecord => ({
 });
 const skipped = (reason: string) => ({ ok: false as const, skipped: true as const, reason });
 
-function interruptible<T>(signal: AbortSignal, op: () => Promise<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(fail(signal.reason?.name === "TimeoutError" ? "xunji_timeout" : "xunji_aborted"));
-    if (signal.aborted) return abort();
-    signal.addEventListener("abort", abort, { once: true });
-    op().then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
-}
+const interruptible = <T>(signal: AbortSignal, op: () => Promise<T>): Promise<T> =>
+  untilAborted(op(), signal, () => fail(signal.reason?.name === "TimeoutError" ? "xunji_timeout" : "xunji_aborted"));
 
 function parseRetryAfterMs(headers: http.IncomingHttpHeaders | undefined, now: number) {
   const val = String(Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === "retry-after")?.[1] ?? "").trim();
@@ -460,12 +434,12 @@ export class XunjiConnector {
     if (this.#clean(baseUrl) !== baseUrl) throw fail("xunji_invalid_url");
     const zone = normZone(inp?.timezone ?? st.config?.timezone ?? this.#opts.sourceTimezone ?? "UTC");
     let today: string;
-    try { today = wallClock(this.#now(), zone).slice(0, 10); } catch { return badData(); }
+    try { today = formatWallClock(this.#now(), zone).slice(0, 10); } catch { return badData(); }
     const backfillDays = this.#opts.backfillDays ?? st.config?.backfillDays ?? 30;
     const config = { ...st.config, baseUrl, timezone: zone, backfillDays };
     if (disabling) { if (!this.#live(job)) throw fail("xunji_aborted"); await this.#persist({ ...st, enabled: false, config }); return skipped("disabled"); }
     if (!cred || !/^[!-~]+$/.test(cred.apiKey)) throw fail("xunji_missing_credentials");
-    const next = st.lastSyncedDate && shiftDay(st.lastSyncedDate, 1);
+    const next = st.lastSyncedDate && shiftLocalDate(st.lastSyncedDate, 1);
     const date = job.date ??= (job.mode === "poll" && next && next < today ? next : today);
     const quota = this.#quota(cred.apiKey);
     if (job.mode === "onDemand" && !attempt) {
@@ -543,7 +517,7 @@ export class XunjiConnector {
     setImmediate(async () => {
       try {
         for (let i = 1; i < days && !task.signal.aborted; i++) {
-          if (!(await this.#run({ mode: "backfill", date: shiftDay(anchor, -i), signal: task.signal, epoch })).ok) break;
+          if (!(await this.#run({ mode: "backfill", date: shiftLocalDate(anchor, -i), signal: task.signal, epoch })).ok) break;
         }
       } catch (e) { if (!task.signal.aborted) this.#state.lastError = safeErr(e).message; }
       finally { if (this.#backfill === task) this.#backfill = undefined; }

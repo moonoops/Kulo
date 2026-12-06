@@ -369,15 +369,16 @@ function parseActivitySummary(a: Attributes, clearedAt: number): AppleHealthActi
   const dayStart = Date.parse(`${localDate}T00:00:00Z`);
   if (!Number.isFinite(dayStart) || dayStart < clearedAt || new Date(dayStart).toISOString().slice(0, 10) !== localDate) return;
   const ring = (f: string, u: string, shared?: string) => quantity(a[f], a[f + "Unit"] ?? shared ?? u, u);
-  const activeEnergyKcal = ring("activeEnergyBurned", "kcal"), activeEnergyGoal = ring("activeEnergyBurnedGoal", "kcal", a.activeEnergyBurnedUnit);
-  const moveTimeMin = ring("appleMoveTime", "min"), moveTimeGoal = ring("appleMoveTimeGoal", "min", a.appleMoveTimeUnit);
+  const pair = (f: string, u: string) => [ring(f, u), ring(`${f}Goal`, u, a[`${f}Unit`])] as const;
+  const [activeEnergyKcal, activeEnergyGoal] = pair("activeEnergyBurned", "kcal");
+  const [moveTimeMin, moveTimeGoal] = pair("appleMoveTime", "min");
+  const [exerciseMin, exerciseGoal] = pair("appleExerciseTime", "min");
+  const [standHours, standGoal] = pair("appleStandHours", "hr");
   const mode = (a.activityMoveMode ?? a.moveMode)?.replace(/^HKActivityMoveMode/i, "").replaceAll("_", "").toLowerCase();
   const moveOnly = activeEnergyKcal === undefined && activeEnergyGoal === undefined && (moveTimeMin !== undefined || moveTimeGoal !== undefined);
   return {
     localDate, moveMode: mode === "applemovetime" || mode === "2" || (!mode && moveOnly) ? "apple_move_time" : "active_energy",
-    activeEnergyKcal, activeEnergyGoal, moveTimeMin, moveTimeGoal,
-    exerciseMin: ring("appleExerciseTime", "min"), exerciseGoal: ring("appleExerciseTimeGoal", "min", a.appleExerciseTimeUnit),
-    standHours: ring("appleStandHours", "hr"), standGoal: ring("appleStandHoursGoal", "hr", a.appleStandHoursUnit),
+    activeEnergyKcal, activeEnergyGoal, moveTimeMin, moveTimeGoal, exerciseMin, exerciseGoal, standHours, standGoal,
     isPaused: /^(?:true|1|yes)$/i.test(a.isPaused ?? ""), computedAt: Date.now(),
   };
 }
@@ -442,30 +443,24 @@ class ExportRows {
       this.#entry = { name, depth, attrs, stats: {} };
       return;
     }
-    if (!this.#entry || depth !== this.#entry.depth + 1) return;
+    const e = this.#entry;
+    if (!e || depth !== e.depth + 1) return;
     if (name === "MetadataEntry") {
       const k = attrs.key, v = attrs.value;
-      if (k === "HKTimeZone" && v) this.#entry.metadataZone = v;
-      else if (k === "HKIndoorWorkout") this.#entry.indoor = v === "1" || v === "true";
-      else if (k === "HKElevationAscended") this.#entry.stats.elevationGainM = measurement(v, "m");
-      else if (k === "HKMetadataKeyHeartRateEventThreshold" || k === "HKHeartRateEventThreshold") {
-        this.#entry.thresholdBpm = measurement(v, "bpm", "bpm");
-      }
+      if (k === "HKTimeZone" && v) e.metadataZone = v;
+      else if (k === "HKIndoorWorkout") e.indoor = v === "1" || v === "true";
+      else if (k === "HKElevationAscended") e.stats.elevationGainM = measurement(v, "m");
+      else if (k === "HKMetadataKeyHeartRateEventThreshold" || k === "HKHeartRateEventThreshold") e.thresholdBpm = measurement(v, "bpm", "bpm");
       return;
     }
-    if (name !== "WorkoutStatistics" || this.#entry.name !== "Workout") return;
-    const stats = this.#entry.stats, q = attrs.type?.replace(/^HKQuantityTypeIdentifier/, "") ?? "";
+    if (name !== "WorkoutStatistics" || e.name !== "Workout") return;
+    const stats = e.stats, q = attrs.type?.replace(/^HKQuantityTypeIdentifier/, "") ?? "";
     if (Object.hasOwn(DYNAMIC_STATS, q)) {
       const [field, unit] = DYNAMIC_STATS[q as keyof typeof DYNAMIC_STATS], val = quantity(attrs.average, attrs.unit, unit);
       if (val !== undefined) stats[field] = val;
     } else if (q === "ActiveEnergyBurned") stats.activeEnergyKcal = quantity(attrs.sum, attrs.unit, "kcal");
-    else if (q.startsWith("Distance")) {
-      const dist = quantity(attrs.sum, attrs.unit, "m");
-      if (dist !== undefined) stats.distanceM = (stats.distanceM ?? 0) + dist;
-    } else if (q === "HeartRate") {
-      stats.avgHrBpm = quantity(attrs.average, attrs.unit, "bpm");
-      stats.maxHrBpm = quantity(attrs.maximum, attrs.unit, "bpm");
-    }
+    else if (q.startsWith("Distance")) { const dist = quantity(attrs.sum, attrs.unit, "m"); if (dist !== undefined) stats.distanceM = (stats.distanceM ?? 0) + dist; }
+    else if (q === "HeartRate") { stats.avgHrBpm = quantity(attrs.average, attrs.unit, "bpm"); stats.maxHrBpm = quantity(attrs.maximum, attrs.unit, "bpm"); }
   }
 
   leave(name: string, depth: number) {

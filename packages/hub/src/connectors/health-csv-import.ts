@@ -5,6 +5,7 @@ import {
   type TrainingFileImportError, type TrainingSourceApp,
 } from "@kulo/protocol";
 import { isRecord } from "../core/validation.js";
+import { dayStr, formatWallClock, solveWallClock } from "./apple-health-schema.js";
 import { normalizeExerciseName, resolveWeightKg } from "./health-activity-taxonomy.js";
 
 export const TRAINING_IMPORT_MAX_BYTES = 10 * 1024 * 1024;
@@ -18,7 +19,10 @@ export interface ParseTrainingImportFileInput {
   content: string | Uint8Array; filename?: string; format?: TrainingImportFormat; source?: TrainingSourceApp; defaultTimezone?: string;
 }
 export interface ParsedTrainingImportSession {
-  externalId: string; session: HealthTrainingSessionInput; sourceRowStart: number; sourceRowEnd: number;
+  externalId: string;
+  session: HealthTrainingSessionInput;
+  sourceRowStart: number;
+  sourceRowEnd: number;
 }
 export interface ParseTrainingImportFileResult {
   importId: string; format: TrainingImportFormat; detectedPreset: TrainingImportPreset; source: TrainingSourceApp;
@@ -34,14 +38,17 @@ type EmitSession = (session: Session, start: number, end: number) => void;
 const MAX_EXERCISES = 100, MAX_SETS = 200;
 
 class FieldIssue extends Error { constructor(readonly field: string, readonly code: string, message: string) { super(message); } }
-const invalid = (field: string, code = "invalid_value", message = `Invalid value for ${field}.`): never => { throw new FieldIssue(field, code, message); };
-
-type Checked<T> = { success: true; data: T } | { success: false; error: { issues: { path: PropertyKey[]; message: string }[] } };
-function checked<T>(res: Checked<T>, field: string): T {
+const invalid = (field: string, code = "invalid_value", message = `Invalid value for ${field}.`): never => {
+  throw new FieldIssue(field, code, message);
+};
+const checked = <T>(
+  res: { success: true; data: T } | { success: false; error: { issues: { path: PropertyKey[]; message: string }[] } },
+  field: string,
+): T => {
   if (res.success) return res.data;
   const issue = res.error.issues[0]!;
   return invalid(issue.path.join(".") || field, `invalid_${field}`, issue.message);
-}
+};
 function collect<T>(res: ParseTrainingImportFileResult, row: number, fn: () => T, prefix = ""): T | undefined {
   try { return fn(); }
   catch (err) {
@@ -49,22 +56,11 @@ function collect<T>(res: ParseTrainingImportFileResult, row: number, fn: () => T
     res.errors.push(TrainingFileImportErrorSchema.parse({ row, field: prefix + err.field, code: err.code, message: err.message.slice(0, 500) }));
   }
 }
-const limitRows = (count: number) => {
-  if (count > TRAINING_IMPORT_MAX_ROWS) {
+const limitRows = (n: number) => {
+  if (n > TRAINING_IMPORT_MAX_ROWS) {
     throw new HealthCsvImportError(413, "training_import_row_limit_exceeded", "Too many training records.");
   }
 };
-
-function delimiter(header: string): string {
-  let quoted = false, commas = 0, semis = 0;
-  for (const c of header) {
-    if (c === '"') quoted = !quoted;
-    else if (!quoted && c === "\n") break;
-    else if (!quoted && c === ",") commas++;
-    else if (!quoted && c === ";") semis++;
-  }
-  return semis > commas ? ";" : ",";
-}
 
 const key = (v: string) => v.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 const ALIASES = new Map<string, string>();
@@ -85,8 +81,14 @@ for (const [field, names] of Object.entries({
 })) for (const name of names.split(" ")) ALIASES.set(key(name), field);
 
 function csvRecords(text: string): CsvTable {
-  const sep = delimiter(text.trimStart()), table: CsvTable = { headers: new Set(), rows: [] }, cols = new Map<number, string>();
-  let line = 1, start = 1, cellStart = 0, col = 0, width = 0, quoted = false, closed = false, escaped = false, values: Fields = {}, error: string | undefined;
+  let quoted = false, commas = 0, semis = 0;
+  for (const c of text.trimStart()) {
+    if (c === '"') quoted = !quoted; else if (!quoted && c === "\n") break;
+    else if (!quoted && c === ",") commas++; else if (!quoted && c === ";") semis++;
+  }
+  const sep = semis > commas ? ";" : ",", table: CsvTable = { headers: new Set(), rows: [] }, cols = new Map<number, string>();
+  let line = 1, start = 1, cellStart = 0, col = 0, width = 0, closed = false, escaped = false, values: Fields = {}, error: string | undefined;
+  quoted = false;
   const finishCell = (end: number) => {
     const field = cols.get(col);
     if (!table.header || field) {
@@ -107,11 +109,9 @@ function csvRecords(text: string): CsvTable {
     else if (c === "\n" || c === undefined) {
       if (col || text.slice(cellStart, i).trim()) {
         finishCell(i);
-        if (quoted) error = "csv_unterminated_quote";
-        else if (table.header && col > width) error ??= "csv_column_count";
+        if (quoted) error = "csv_unterminated_quote"; else if (table.header && col > width) error ??= "csv_column_count";
         const row = { start, end: line, fields: values, error };
-        if (!table.header) { table.header = row; width = col; }
-        else { limitRows(table.rows.length + 1); table.rows.push(row); }
+        if (!table.header) { table.header = row; width = col; } else { limitRows(table.rows.length + 1); table.rows.push(row); }
       }
       start = ++line; cellStart = i + 1; col = 0; values = {}; error = undefined;
     } else if (c === '"' && i === cellStart) quoted = true;
@@ -123,10 +123,7 @@ function csvRecords(text: string): CsvTable {
 function readFields(value: unknown, scope: string): Fields {
   if (!isRecord(value)) return invalid(scope);
   const out: Fields = {};
-  for (const [name, v] of Object.entries(value)) {
-    const f = ALIASES.get(key(name));
-    if (f && v != null && v !== "") out[f] = v;
-  }
+  for (const [name, v] of Object.entries(value)) { const f = ALIASES.get(key(name)); if (f && v != null && v !== "") out[f] = v; }
   return out;
 }
 
@@ -151,61 +148,52 @@ function parseDuration(v: unknown, scale: number, field: string) {
 }
 
 const MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
-function dateReader() {
-  let prevZone: string | undefined, clock: Intl.DateTimeFormat;
-  return (val: unknown, field: string, zone: string): { day: string; ms?: number } => {
-    if (zone !== prevZone) {
-      try {
-        clock = new Intl.DateTimeFormat("sv-SE", {
-          timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit",
-          hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3, hourCycle: "h23",
-        });
-      } catch (err) { if (err instanceof RangeError) return invalid("timezone"); throw err; }
-      prevZone = zone;
-    }
-    const wall = (ms: number) => clock.format(ms).replace(" ", "T").replace(",", ".");
-    const bad = (): never => invalid(field, "invalid_date", `Invalid date or time for ${field}.`);
-    if (typeof val === "number" || (typeof val === "string" && /^\d{10,13}$/.test(val))) {
-      const ms = Number(val);
-      return Number.isSafeInteger(ms) && ms >= 0 && ms <= 8.64e15 ? { day: wall(ms).slice(0, 10), ms } : bad();
-    }
-    if (typeof val !== "string") return bad();
-    let iso = val.trim();
-    const named = /^(?:(\d{1,2}) ([A-Za-z]{3})|([A-Za-z]{3}) (\d{1,2}),) (\d{4}),? (.+)$/.exec(iso);
-    if (named) {
-      const mo = MONTHS.indexOf((named[2] ?? named[3])!.toLowerCase()) + 1;
-      iso = `${named[5]}-${String(mo).padStart(2, "0")}-${(named[1] ?? named[4])!.padStart(2, "0")}T${named[6]}`;
-    }
-    const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d\d:?\d\d)?)?$/i.exec(iso);
-    if (!m) return bad();
-    const day = `${m[1]}-${m[2]!.padStart(2, "0")}-${m[3]!.padStart(2, "0")}`;
-    const time = `${(m[4] ?? "0").padStart(2, "0")}:${m[5] ?? "00"}:${m[6] ?? "00"}.${(m[7] ?? "").slice(0, 3).padEnd(3, "0")}`;
-    const nominal = Date.parse(`${day}T${time}Z`);
-    if (!Number.isFinite(nominal) || new Date(nominal).toISOString().slice(0, 10) !== day) return bad();
-    if (!m[4]) return { day };
-    if (m[8]) { const ms = Date.parse(`${day}T${time}${m[8]}`); return Number.isFinite(ms) ? { day: wall(ms).slice(0, 10), ms } : bad(); }
-    for (let i = 0, ms = nominal; i < 4; i++) {
-      const delta = nominal - Date.parse(`${wall(ms)}Z`);
-      if (!delta) return { day, ms };
-      ms += delta;
-    }
-    return bad();
+function readDate(val: unknown, field: string, zone: string): { day: string; ms?: number } {
+  const wall = (ms: number) => {
+    try { return formatWallClock(ms, zone); }
+    catch (err) { if (err instanceof RangeError) return invalid("timezone"); throw err; }
   };
+  wall(0);
+  const bad = (): never => invalid(field, "invalid_date", `Invalid date or time for ${field}.`);
+  if (typeof val === "number" || (typeof val === "string" && /^\d{10,13}$/.test(val))) {
+    const ms = Number(val);
+    return Number.isSafeInteger(ms) && ms >= 0 && ms <= 8.64e15 ? { day: wall(ms).slice(0, 10), ms } : bad();
+  }
+  if (typeof val !== "string") return bad();
+  let iso = val.trim();
+  const named = /^(?:(\d{1,2}) ([A-Za-z]{3})|([A-Za-z]{3}) (\d{1,2}),) (\d{4}),? (.+)$/.exec(iso);
+  if (named) {
+    const mo = MONTHS.indexOf((named[2] ?? named[3])!.toLowerCase()) + 1;
+    iso = `${named[5]}-${String(mo).padStart(2, "0")}-${(named[1] ?? named[4])!.padStart(2, "0")}T${named[6]}`;
+  }
+  const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d\d:?\d\d)?)?$/i.exec(iso);
+  if (!m) return bad();
+  const day = `${m[1]}-${m[2]!.padStart(2, "0")}-${m[3]!.padStart(2, "0")}`;
+  const time = `${(m[4] ?? "0").padStart(2, "0")}:${m[5] ?? "00"}:${m[6] ?? "00"}.${(m[7] ?? "").slice(0, 3).padEnd(3, "0")}`;
+  const nominal = Date.parse(`${day}T${time}Z`);
+  if (!Number.isFinite(nominal) || dayStr(nominal) !== day) return bad();
+  if (!m[4]) return { day };
+  if (m[8]) { const ms = Date.parse(`${day}T${time}${m[8]}`); return Number.isFinite(ms) ? { day: wall(ms).slice(0, 10), ms } : bad(); }
+  const solved = solveWallClock(nominal, zone);
+  return solved === undefined ? bad() : { day, ms: solved };
 }
 
 const CAT_LABELS: Record<string, string> = {
   力量: "strength", 力量训练: "strength", 有氧: "cardio", 有氧训练: "cardio",
   高强度间歇: "hiit", 灵活性: "mobility", 体育: "sport", 其他: "other",
 };
-const SET_TYPES: Record<string, string> = { w: "warmup", d: "dropset", f: "failure", normal: "working", 正式: "working", 热身: "warmup", 力竭: "failure", 递减: "dropset" };
+const SET_TYPES: Record<string, string> = {
+  w: "warmup", d: "dropset", f: "failure", normal: "working",
+  正式: "working", 热身: "warmup", 力竭: "failure", 递减: "dropset",
+};
 const WEIGHT_WITH_UNIT = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))?\s*(kgs?|lbs?|pounds?|公斤|千克|磅|bw|bodyweight|自重|徒手)$/i;
 
-function sessionFields(r: Fields, source: TrainingSourceApp, defaultZone: string, read: ReturnType<typeof dateReader>, csv: boolean): Session {
+function sessionFields(r: Fields, source: TrainingSourceApp, defaultZone: string, csv: boolean): Session {
   const zone = r.timezone ?? defaultZone;
   if (typeof zone !== "string" || !zone.trim()) return invalid("timezone");
-  const date = r.date == null ? undefined : read(r.date, "date", zone);
-  const start = r.start == null ? date : read(r.start, "startMs", zone);
-  const end = r.end == null ? undefined : read(r.end, "endMs", zone);
+  const date = r.date == null ? undefined : readDate(r.date, "date", zone);
+  const start = r.start == null ? date : readDate(r.start, "startMs", zone);
+  const end = r.end == null ? undefined : readDate(r.end, "endMs", zone);
   const localDate = date?.day ?? start?.day ?? invalid("date", "invalid_date", "A workout date is required.");
   if (start && end && (start.ms != null && end.ms != null ? end.ms < start.ms : end.day < start.day)) return invalid("endMs", "invalid_interval");
   const elapsed = start?.ms != null && end?.ms != null ? Math.round((end.ms - start.ms) / 1000) : undefined;
@@ -214,8 +202,7 @@ function sessionFields(r: Fields, source: TrainingSourceApp, defaultZone: string
   return checked(HealthTrainingSessionInputSchema.safeParse({
     source, localDate, timezone: zone, startMs: start?.ms, endMs: end?.ms, durationSec: durationSec ?? elapsed,
     title: r.title ?? r.name, notes: r.workoutNotes ?? (csv ? undefined : r.notes),
-    category: typeof cat === "string" && Object.hasOwn(CAT_LABELS, cat) ? CAT_LABELS[cat] : cat,
-    rpe: csv ? undefined : parseNumber(r.rpe, "rpe"),
+    category: typeof cat === "string" && Object.hasOwn(CAT_LABELS, cat) ? CAT_LABELS[cat] : cat, rpe: csv ? undefined : parseNumber(r.rpe, "rpe"),
   }), "session");
 }
 
@@ -231,22 +218,22 @@ function exerciseFields(r: Fields): Exercise {
   }), "exercise");
 }
 
-function weightFields(r: Fields) {
+function setFields(r: Fields, index: number, strong = false) {
   const original = r.inputWeight ?? r.weightLbs ?? r.weight, raw = original ?? r.weightKg;
   const tok = typeof raw === "string" ? WEIGHT_WITH_UNIT.exec(raw.trim()) : null;
   const unit = tok?.[2] ?? (r.inputWeight == null && r.weightLbs != null ? "lb" : r.unit) ?? "kg";
   if (typeof unit !== "string") return invalid("inputUnit");
   const u = unit.trim().toLowerCase();
-  const inputUnit = /^(lbs?|pounds?|磅)$/.test(u) ? "lb" : /^(kgs?|公斤|千克)$/.test(u) ? "kg" : /^(bw|bodyweight|自重|徒手)$/.test(u) ? "bw" : invalid("inputUnit");
+  const inputUnit = /^(lbs?|pounds?|磅)$/.test(u)
+    ? "lb"
+    : /^(kgs?|公斤|千克)$/.test(u)
+      ? "kg"
+      : /^(bw|bodyweight|自重|徒手)$/.test(u) ? "bw" : invalid("inputUnit");
   if (tok && !tok[1] && inputUnit !== "bw") return invalid("weight", "invalid_number");
   const amount = parseNumber(tok ? tok[1] : raw, "weight");
   const explicitKg = original != null || !tok ? parseNumber(r.weightKg, "weightKg") : undefined;
   const inputWeight = original == null && !tok && inputUnit !== "kg" ? undefined : amount;
   const kg = resolveWeightKg(explicitKg, inputWeight, inputUnit);
-  return { weightKg: kg == null ? null : Math.round(kg * 100) / 100, inputWeight, inputUnit };
-}
-
-function setFields(r: Fields, index: number, strong = false) {
   const order = String(r.setOrder ?? "").toLowerCase(), marked = /^[wdf]$/.test(order);
   const orderNum = marked ? undefined : parseNumber(r.setOrder, "setOrder");
   if (orderNum != null && !Number.isSafeInteger(orderNum)) return invalid("setOrder");
@@ -255,7 +242,7 @@ function setFields(r: Fields, index: number, strong = false) {
   const comp = String(r.completed ?? true).toLowerCase();
   const completed = /^(true|yes|1|是|完成)$/.test(comp) ? true : /^(false|no|0|否|未完成)$/.test(comp) ? false : invalid("completed");
   return checked(HealthTrainingSetInputSchema.safeParse({
-    ...weightFields(r), completed,
+    weightKg: kg == null ? null : Math.round(kg * 100) / 100, inputWeight, inputUnit, completed,
     setIndex: parseNumber(r.setIndex, "setIndex") ?? (strong || orderNum == null ? index : Math.max(0, orderNum - 1)),
     setType: Object.hasOwn(SET_TYPES, type) ? SET_TYPES[type] : type, reps: parseNumber(r.reps, "reps"),
     durationSec: parseDuration(r.seconds, 1, "durationSec"),
@@ -274,17 +261,14 @@ export function computeDeterministicTrainingExternalId(session: HealthTrainingSe
       return [s.setIndex ?? i, s.setType ?? "working", kg == null ? null : Math.round(kg * 100) / 100, s.inputUnit === "bw",
         s.reps ?? null, s.durationSec ?? null, s.distanceM ?? null, s.rpe ?? null, s.rir ?? null, s.completed ?? true] as const;
     }).sort((a, b) => a[0] - b[0]);
-    return [
-      ex.orderIndex ?? idx,
-      normText(ex.canonicalName ?? normalizeExerciseName(ex.rawName).canonicalName ?? ex.rawName),
-      ex.supersetGroup ?? null, sets,
-    ] as const;
+    const exName = ex.canonicalName ?? normalizeExerciseName(ex.rawName).canonicalName ?? ex.rawName;
+    return [ex.orderIndex ?? idx, normText(exName), ex.supersetGroup ?? null, sets] as const;
   }).sort((a, b) => a[0] - b[0]);
-  const key = JSON.stringify([
+  const payload = [
     session.source, session.localDate, normText(session.title ?? ""),
     session.startMs ?? null, session.durationSec ?? null, exercises,
-  ]);
-  return `imp_${digest(key)}`;
+  ];
+  return `imp_${digest(JSON.stringify(payload))}`;
 }
 
 const CSV_ERRORS: Record<string, string> = {
@@ -292,15 +276,17 @@ const CSV_ERRORS: Record<string, string> = {
 };
 
 function parseCsv(res: ParseTrainingImportFileResult, table: CsvTable, zone: string, emit: EmitSession) {
-  if (table.header?.error) { collect(res, table.header.start, () => invalid("csv", table.header!.error!, CSV_ERRORS[table.header!.error!])); return; }
-  const read = dateReader();
+  if (table.header?.error) {
+    collect(res, table.header.start, () => invalid("csv", table.header!.error!, CSV_ERRORS[table.header!.error!]));
+    return;
+  }
   type GroupedEx = { value: Exercise; notes: Set<string> };
   const groups = new Map<string, { session: Session; start: number; end: number; exercises: Map<string, GroupedEx> }>();
   for (const row of table.rows) collect(res, row.start, () => {
     if (row.error) return invalid("csv", row.error, CSV_ERRORS[row.error]);
     const r = row.fields;
     if ([r.setOrder, r.rawName].some((v) => typeof v === "string" && v.toLowerCase() === "rest timer")) return;
-    const session = sessionFields(r, res.source, zone, read, true), ex = exerciseFields(r);
+    const session = sessionFields(r, res.source, zone, true), ex = exerciseFields(r);
     const gk = JSON.stringify([session.localDate, session.startMs, session.title, session.durationSec]);
     const grp = groups.get(gk) ?? { session, start: row.start, end: row.end, exercises: new Map<string, GroupedEx>() };
     const ek = JSON.stringify([normText(ex.rawName), ex.supersetGroup]), cur = grp.exercises.get(ek);
@@ -323,17 +309,22 @@ function parseCsv(res: ParseTrainingImportFileResult, table: CsvTable, zone: str
 function parseJson(res: ParseTrainingImportFileResult, text: string, zone: string, emit: EmitSession) {
   let doc: unknown;
   try { doc = JSON.parse(text); }
-  catch (err) { if (!(err instanceof SyntaxError)) throw err; throw new HealthCsvImportError(400, "invalid_training_json", "Malformed training JSON."); }
+  catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    throw new HealthCsvImportError(400, "invalid_training_json", "Malformed training JSON.");
+  }
   let records: unknown[] = [doc];
   if (Array.isArray(doc)) records = doc;
   else if (isRecord(doc)) {
     const k = ["sessions", "workouts", "trains"].find((n) => Object.hasOwn(doc, n));
-    if (k) { if (!Array.isArray(doc[k])) throw new HealthCsvImportError(400, "invalid_training_json", "Expected an array of sessions."); records = doc[k]; }
+    if (k) {
+      if (!Array.isArray(doc[k])) throw new HealthCsvImportError(400, "invalid_training_json", "Expected an array of sessions.");
+      records = doc[k];
+    }
   }
   limitRows(records.length); res.totalRows = records.length;
-  const read = dateReader();
   records.forEach((rec, i) => collect(res, i + 1, () => {
-    const r = readFields(rec, "session"), session = sessionFields(r, res.source, zone, read, false), exs = r.exercises ?? [];
+    const r = readFields(rec, "session"), session = sessionFields(r, res.source, zone, false), exs = r.exercises ?? [];
     if (!Array.isArray(exs)) return invalid("exercises");
     if (exs.length > MAX_EXERCISES) return invalid("exercises", "too_many_exercises");
     exs.forEach((raw: unknown, j: number) => collect(res, i + 1, () => {
@@ -357,7 +348,8 @@ export function parseTrainingImportFile(input: ParseTrainingImportFileInput): Pa
   }
   const bytes = typeof input.content === "string" ? Buffer.byteLength(input.content) : input.content.byteLength;
   if (bytes > TRAINING_IMPORT_MAX_BYTES) throw new HealthCsvImportError(413, "training_import_file_too_large", "Training import exceeds 10 MiB.");
-  const text = (typeof input.content === "string" ? input.content : new TextDecoder().decode(input.content)).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const rawText = typeof input.content === "string" ? input.content : new TextDecoder().decode(input.content);
+  const text = rawText.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   const ext = /\.(csv|json)$/i.exec(input.filename ?? "")?.[1]?.toLowerCase();
   const format = input.format ?? ext ?? (/^[{\[]/.test(text.trimStart()) ? "json" : "csv");
   if (format !== "csv" && format !== "json") throw new HealthCsvImportError(400, "invalid_training_format", "Expected CSV or JSON.");
@@ -375,10 +367,8 @@ export function parseTrainingImportFile(input: ParseTrainingImportFileInput): Pa
     const base = computeDeterministicTrainingExternalId(data), n = (occ.get(base) ?? 0) + 1;
     const externalId = n === 1 ? base : `${base}#${n}`;
     const session = checked(HealthTrainingSessionInputSchema.safeParse({ ...data, externalId }), "session");
-    occ.set(base, n);
-    result.sessions.push({ externalId, session, sourceRowStart, sourceRowEnd });
+    occ.set(base, n); result.sessions.push({ externalId, session, sourceRowStart, sourceRowEnd });
   });
-  if (table) parseCsv(result, table, input.defaultTimezone ?? "UTC", emit);
-  else parseJson(result, text, input.defaultTimezone ?? "UTC", emit);
+  if (table) parseCsv(result, table, input.defaultTimezone ?? "UTC", emit); else parseJson(result, text, input.defaultTimezone ?? "UTC", emit);
   return result;
 }

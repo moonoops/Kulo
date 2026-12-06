@@ -17,7 +17,8 @@ import { SerialQueue } from "../core/json-store.js";
 import { runSqliteTransaction } from "../core/sqlite-db.js";
 import {
   APPLE_HEALTH_SCHEMA_VERSION_V1, APPLE_HEALTH_SCHEMA_VERSION_V2, APPLE_HEALTH_V1_TO_V2_ALTER_COLUMNS,
-  AppleHealthSchemaVersionError, excludedSet, initHealthSchemaV2, migrateHealthSchemaV1ToV2, upsertSql, withHealthReceipt,
+  AppleHealthSchemaVersionError, DAY_MS, dayStr, deleteBy, excludedSet, groupBy, initHealthSchemaV2,
+  migrateHealthSchemaV1ToV2, upsertSql, withHealthReceipt,
 } from "./apple-health-schema.js";
 import { healthImportCounts, visitHealthImportRows } from "./apple-health-import.js";
 import {
@@ -28,16 +29,19 @@ import {
 
 export { AppleHealthSchemaVersionError, AppleHealthStoreError, type AppleHealthCoverage, type AppleHealthQueryAction, type AppleHealthQueryOptions };
 
-const DAY = 86_400_000;
 export const APPLE_HEALTH_EXPORT_SOURCE_ID = "apple-health-export";
 const PRAGMAS = "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON;";
 const PRIORITY = { ios: "iphone", ipados: "ipad", watch: "watch", mac_import: "mac_import" } as const;
 const SAMPLE_TABLES = {
-  sleep: "health_sleep_segments", workouts: "health_workouts", body: "health_body_samples", timeseries: "health_timeseries_samples",
+  sleep: "health_sleep_segments", workouts: "health_workouts",
+  body: "health_body_samples", timeseries: "health_timeseries_samples",
 } as const;
 const WORKOUT_EXT = Object.keys(APPLE_HEALTH_V1_TO_V2_ALTER_COLUMNS.health_workouts);
 
-const SLEEP_NIGHT_UP = "sleep_start_ms,sleep_end_ms,time_in_bed_sec,total_asleep_sec,core_sec,deep_sec,rem_sec,unspecified_asleep_sec,awake_sec,efficiency_pct";
+const SLEEP_NIGHT_UP = [
+  "sleep_start_ms,sleep_end_ms,time_in_bed_sec,total_asleep_sec,core_sec",
+  "deep_sec,rem_sec,unspecified_asleep_sec,awake_sec,efficiency_pct",
+].join(",");
 const DAILY_UP = "sum_value,avg_value,min_value,max_value,latest_value,sample_count,timezone,source_kind,priority_kind,computed_at,updated_at";
 const DAILY_COLS = `local_date,metric,source_device_id,category,unit,${DAILY_UP.replace(",computed_at", ",source_origin,computed_at")}`;
 const WORKOUT_BASE_UP = [
@@ -51,20 +55,34 @@ const ACT_UP = [
 ].join(",");
 const SLEEP_SEG_COLS = "hk_uuid,local_wake_date,start_ms,end_ms,stage,timezone,source_name,source_bundle_id,source_device_id,source_origin";
 const BODY_COLS = "hk_uuid,local_date,metric,value,unit,measured_at_ms,timezone,source_name,content_fingerprint,source_device_id,source_origin";
+const SRC_COLS = [
+  "source_device_id,device_name,source_kind,platform_version,timezone",
+  "enabled_categories,last_synced_at,device_model,metric_coverage_json,collector_version",
+].join(",");
+const DAILY_KEY = "local_date=? AND metric=? AND source_device_id=?";
+const TS_KEY = "source_device_id=? AND metric=? AND local_date=?";
+const SAMPLE_SRC = "health_sample_sources WHERE domain=? AND hk_uuid=?";
+const coalesceExcl = (tbl: string, cols: readonly string[]) => cols.map((c) => `${c}=COALESCE(excluded.${c},${tbl}.${c})`).join(",");
 const SQL = {
   sleepNight: upsertSql("health_sleep_nights", `local_wake_date,${SLEEP_NIGHT_UP},primary_timezone`, "local_wake_date",
-    `${excludedSet(SLEEP_NIGHT_UP)},primary_timezone=COALESCE(excluded.primary_timezone,health_sleep_nights.primary_timezone)`),
+    `${excludedSet(SLEEP_NIGHT_UP)},${coalesceExcl("health_sleep_nights", ["primary_timezone"])}`),
   dailyTomb: upsertSql("health_daily_tombstones", "local_date,metric,source_device_id,computed_at", "local_date,metric,source_device_id",
     "computed_at=MAX(computed_at,excluded.computed_at)"),
   daily: upsertSql("health_daily_metrics", DAILY_COLS, "local_date,metric,source_device_id", excludedSet(DAILY_UP), "excluded.computed_at>=computed_at"),
   workout: upsertSql("health_workouts", `hk_uuid,${WORKOUT_BASE_UP},${WORKOUT_EXT.join(",")}`, "hk_uuid",
-    `${excludedSet(WORKOUT_BASE_UP)},${WORKOUT_EXT.map((c) => `${c}=COALESCE(excluded.${c},health_workouts.${c})`).join(",")}`),
+    `${excludedSet(WORKOUT_BASE_UP)},${coalesceExcl("health_workouts", WORKOUT_EXT)}`),
   tsTomb: upsertSql("health_timeseries_tombstones", "source_device_id,metric,local_date,deleted_at", "source_device_id,metric,local_date",
     "deleted_at=MAX(deleted_at,excluded.deleted_at)"),
   ts: upsertSql("health_timeseries_samples", `source_device_id,metric,local_date,bucket_start_ms,resolution_sec,${TS_UP}`,
     "source_device_id,metric,local_date,bucket_start_ms,resolution_sec", excludedSet(TS_UP), "excluded.computed_at>=health_timeseries_samples.computed_at"),
   act: upsertSql("health_activity_summaries", `source_device_id,local_date,${ACT_UP}`, "source_device_id,local_date",
     excludedSet(ACT_UP), "excluded.computed_at>=health_activity_summaries.computed_at"),
+  source: upsertSql("health_sources", SRC_COLS, "source_device_id", [
+    "device_name=COALESCE(?,health_sources.device_name),source_kind=excluded.source_kind",
+    coalesceExcl("health_sources", ["platform_version", "timezone", "device_model", "metric_coverage_json"]),
+    "enabled_categories=excluded.enabled_categories,last_synced_at=excluded.last_synced_at",
+    "collector_version=CASE WHEN ? IS NOT NULL THEN excluded.collector_version ELSE health_sources.collector_version END",
+  ].join(",")),
 };
 
 export type AppleHealthIngestPolicy = AppleHealthOwnerConfig & { extAllowedCategories?: readonly AppleHealthExtCategory[] };
@@ -123,6 +141,7 @@ function checkEpoch(db: DatabaseSync, expected?: number): ClearState {
   }
   return { clearEpoch, clearedAt };
 }
+const epochOrZero = (db?: DatabaseSync): ClearState => (db ? checkEpoch(db) : { clearEpoch: 0, clearedAt: 0 });
 const enabledConfig = (getConfig: ReadConfig) => {
   const cfg = getConfig();
   if (!cfg.enabled) throw new AppleHealthStoreError(409, { error: "health_source_disabled" });
@@ -134,9 +153,6 @@ function regularFile(file: string): boolean {
   return stat !== undefined;
 }
 const fingerprint = (...parts: (string | number)[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-const deleteBy = (db: DatabaseSync, tables: readonly string[], col: string, val: string) => {
-  for (const t of tables) db.prepare(`DELETE FROM ${t} WHERE ${col}`).run(val);
-};
 
 function persistNightOwners(db: DatabaseSync, predicate: "=?" | "<?", date: string): void {
   db.prepare(`INSERT OR IGNORE INTO health_sleep_night_sources (local_wake_date,source_device_id)
@@ -169,15 +185,17 @@ class HealthWriter {
   readonly #prepared = new Map<string, StatementSync>();
   readonly #origin: "apple-health-export" | "healthkit";
 
-  constructor(readonly db: DatabaseSync, readonly id: string, readonly kind: AppleHealthSourceKind,
-    config: AppleHealthIngestPolicy, readonly cutoff: number, readonly now: number, readonly timezone?: string) {
+  constructor(
+    readonly db: DatabaseSync, readonly id: string, readonly kind: AppleHealthSourceKind,
+    config: AppleHealthIngestPolicy, readonly cutoff: number, readonly now: number, readonly timezone?: string,
+  ) {
     this.allowed = allowedCategories(config);
     this.#origin = kind === "mac_import" ? "apple-health-export" : "healthkit";
   }
 
   stmt(sql: string): StatementSync {
     let s = this.#prepared.get(sql);
-    if (!s) { s = this.db.prepare(sql); this.#prepared.set(sql, s); }
+    if (!s) this.#prepared.set(sql, (s = this.db.prepare(sql)));
     return s;
   }
   #allowed(category: AppleHealthAllCategory, ts: number): boolean {
@@ -210,12 +228,10 @@ class HealthWriter {
     const key = [row.localDate, row.metric, this.id];
     if (row.empty) {
       this.stmt(SQL.dailyTomb).run(...key, row.computedAt);
-      this.stmt("DELETE FROM health_daily_metrics WHERE local_date=? AND metric=? AND source_device_id=? AND computed_at<=?").run(...key, row.computedAt);
+      this.stmt(`DELETE FROM health_daily_metrics WHERE ${DAILY_KEY} AND computed_at<=?`).run(...key, row.computedAt);
     } else {
-      if (this.stmt(
-        "SELECT 1 FROM health_daily_tombstones WHERE local_date=? AND metric=? AND source_device_id=? AND computed_at>=?",
-      ).get(...key, row.computedAt)) return;
-      this.stmt("DELETE FROM health_daily_tombstones WHERE local_date=? AND metric=? AND source_device_id=?").run(...key);
+      if (this.stmt(`SELECT 1 FROM health_daily_tombstones WHERE ${DAILY_KEY} AND computed_at>=?`).get(...key, row.computedAt)) return;
+      this.stmt(`DELETE FROM health_daily_tombstones WHERE ${DAILY_KEY}`).run(...key);
       this.stmt(SQL.daily).run(...key, row.category, row.unit, row.sum ?? null, row.avg ?? null, row.min ?? null,
         row.max ?? null, row.latest ?? null, row.sampleCount ?? null, row.timezone, this.kind, PRIORITY[this.kind], this.#origin, row.computedAt, this.now);
     }
@@ -238,7 +254,6 @@ class HealthWriter {
     const owner = this.stmt(`SELECT source_device_id FROM ${table} WHERE hk_uuid=?`).get(uuid);
     return !owner || owner.source_device_id === this.id || (domain === "workouts" && owner.source_device_id === APPLE_HEALTH_EXPORT_SOURCE_ID);
   }
-
   #releaseNightOwner(date: string, owner: string): void {
     this.stmt(`DELETE FROM health_sleep_night_sources WHERE local_wake_date=? AND source_device_id=? AND NOT EXISTS (
       SELECT 1 FROM health_sleep_segments s LEFT JOIN health_sample_sources o ON o.hk_uuid=s.hk_uuid AND o.domain='sleep'
@@ -311,54 +326,44 @@ class HealthWriter {
     if (!this.#allowed(timeseriesDefinition(row.metric).category, row.clearedAt)) return;
     const key = [this.id, row.metric, row.localDate, row.clearedAt];
     this.stmt(SQL.tsTomb).run(...key);
-    this.stmt("DELETE FROM health_timeseries_samples WHERE source_device_id=? AND metric=? AND local_date=? AND resolution_sec>0 AND computed_at<=?").run(...key);
+    this.stmt(`DELETE FROM health_timeseries_samples WHERE ${TS_KEY} AND resolution_sec>0 AND computed_at<=?`).run(...key);
     this.#markDate(row.localDate); this.accepted.timeseriesClearedDays++;
   }
 
   timeseries(rows: AppleHealthTimeseriesSample[]): void {
-    const groups = new Map<string, AppleHealthTimeseriesSample[]>();
+    const bucketed: AppleHealthTimeseriesSample[] = [];
     for (const row of rows) {
       if (!this.#allowed(timeseriesDefinition(row.metric).category, Math.min(row.bucketStartMs, row.computedAt))) continue;
-      if (row.resolutionSec === 0) {
-        if (!row.hkUuid?.trim()) continue;
-        const owns = this.#claim("timeseries", row.hkUuid);
-        const old = this.stmt("SELECT * FROM health_timeseries_samples WHERE hk_uuid=?").get(row.hkUuid);
-        const writable = owns && (!old || Number(old.computed_at) <= row.computedAt);
-        const slot = writable ? [row.metric, row.localDate, row.bucketStartMs] : [old!.metric!, old!.local_date!, old!.bucket_start_ms!];
-        const conflict = this.stmt(`SELECT 1 FROM health_timeseries_samples t WHERE t.metric=? AND t.local_date=? AND t.bucket_start_ms=?
-          AND t.resolution_sec=0 AND t.hk_uuid<>? AND EXISTS (SELECT 1 FROM health_sample_sources owner WHERE owner.domain='timeseries'
-          AND owner.hk_uuid=? AND (owner.source_device_id=t.source_device_id OR EXISTS (SELECT 1 FROM health_sample_sources other
-          WHERE other.domain='timeseries' AND other.hk_uuid=t.hk_uuid AND other.source_device_id=owner.source_device_id))) LIMIT 1`);
-        if (conflict.get(...slot, row.hkUuid, row.hkUuid)) throw new AppleHealthStoreError(409, { error: "timeseries_sample_conflict" });
-        if (!writable) continue;
-        if (old && (old.bucket_start_ms !== row.bucketStartMs || old.metric !== row.metric || old.local_date !== row.localDate)) {
-          this.stmt("DELETE FROM health_timeseries_samples WHERE hk_uuid=?").run(row.hkUuid);
-          this.#markDate(String(old.local_date));
-        }
-        this.#putPoint(row);
-      } else {
-        const k = `${row.metric}/${row.localDate}`, g = groups.get(k);
-        if (g) g.push(row); else groups.set(k, [row]);
+      if (row.resolutionSec !== 0) { bucketed.push(row); continue; }
+      if (!row.hkUuid?.trim()) continue;
+      const owns = this.#claim("timeseries", row.hkUuid);
+      const old = this.stmt("SELECT * FROM health_timeseries_samples WHERE hk_uuid=?").get(row.hkUuid);
+      const writable = owns && (!old || Number(old.computed_at) <= row.computedAt);
+      const slot = writable ? [row.metric, row.localDate, row.bucketStartMs] : [old!.metric!, old!.local_date!, old!.bucket_start_ms!];
+      const conflict = this.stmt(`SELECT 1 FROM health_timeseries_samples t WHERE t.metric=? AND t.local_date=? AND t.bucket_start_ms=?
+        AND t.resolution_sec=0 AND t.hk_uuid<>? AND EXISTS (SELECT 1 FROM health_sample_sources owner WHERE owner.domain='timeseries'
+        AND owner.hk_uuid=? AND (owner.source_device_id=t.source_device_id OR EXISTS (SELECT 1 FROM health_sample_sources other
+        WHERE other.domain='timeseries' AND other.hk_uuid=t.hk_uuid AND other.source_device_id=owner.source_device_id))) LIMIT 1`);
+      if (conflict.get(...slot, row.hkUuid, row.hkUuid)) throw new AppleHealthStoreError(409, { error: "timeseries_sample_conflict" });
+      if (!writable) continue;
+      if (old && (old.bucket_start_ms !== row.bucketStartMs || old.metric !== row.metric || old.local_date !== row.localDate)) {
+        this.stmt("DELETE FROM health_timeseries_samples WHERE hk_uuid=?").run(row.hkUuid);
       }
+      this.#putPoint(row);
     }
-    for (const group of groups.values()) {
+    for (const group of groupBy(bucketed, (r) => `${r.metric}\0${r.localDate}`).values()) {
       const { metric, localDate } = group[0]!, key = [this.id, metric, localDate], newest = Math.max(...group.map((r) => r.computedAt));
-      const tomb = this.stmt("SELECT deleted_at FROM health_timeseries_tombstones WHERE source_device_id=? AND metric=? AND local_date=?").get(...key);
-      const existing = this.stmt(
-        "SELECT MAX(computed_at) t FROM health_timeseries_samples WHERE source_device_id=? AND metric=? AND local_date=? AND resolution_sec>0",
-      ).get(...key);
+      const tomb = this.stmt(`SELECT deleted_at FROM health_timeseries_tombstones WHERE ${TS_KEY}`).get(...key);
+      const existing = this.stmt(`SELECT MAX(computed_at) t FROM health_timeseries_samples WHERE ${TS_KEY} AND resolution_sec>0`).get(...key);
       const deletedAt = Number(tomb?.deleted_at ?? -1), existingMax = Number(existing?.t ?? -1);
       if (deletedAt >= newest || existingMax > newest) continue;
       if (existingMax >= 0 && existingMax < newest) {
-        this.stmt(
-          "DELETE FROM health_timeseries_samples WHERE source_device_id=? AND metric=? AND local_date=? AND resolution_sec>0 AND computed_at<?",
-        ).run(...key, newest);
+        this.stmt(`DELETE FROM health_timeseries_samples WHERE ${TS_KEY} AND resolution_sec>0 AND computed_at<?`).run(...key, newest);
       }
-      if (tomb) this.stmt("DELETE FROM health_timeseries_tombstones WHERE source_device_id=? AND metric=? AND local_date=? AND deleted_at<?").run(...key, newest);
+      if (tomb) this.stmt(`DELETE FROM health_timeseries_tombstones WHERE ${TS_KEY} AND deleted_at<?`).run(...key, newest);
       for (const row of group) if (row.computedAt > deletedAt && row.computedAt >= existingMax) this.#putPoint(row);
     }
   }
-
   #putPoint(row: AppleHealthTimeseriesSample): void {
     const changed = this.stmt(SQL.ts).run(this.id, row.metric, row.localDate, row.bucketStartMs, row.resolutionSec, row.hkUuid ?? null,
       row.valAvg ?? null, row.valMin ?? null, row.valMax ?? null, row.sampleCount ?? 1, row.unit, row.timezone, row.computedAt, JSON.stringify(row.meta) ?? null);
@@ -401,14 +406,13 @@ class HealthWriter {
       const tbl = domain === "daily" ? "health_daily_metrics" : "health_activity_summaries";
       const n = Number(this.stmt(`DELETE FROM ${tbl} WHERE source_device_id=? AND local_date=?`).run(this.id, localDate).changes);
       if (n) this.#markDate(localDate);
-      this.accepted.deleted += n;
-      return;
+      this.accepted.deleted += n; return;
     }
     if (domain === "cardio_event") domain = "timeseries";
-    if (!this.stmt("DELETE FROM health_sample_sources WHERE domain=? AND hk_uuid=? AND source_device_id=?").run(domain, hkUuid, this.id).changes) return;
+    if (!this.stmt(`DELETE FROM ${SAMPLE_SRC} AND source_device_id=?`).run(domain, hkUuid, this.id).changes) return;
     const table = SAMPLE_TABLES[domain], dateCol = domain === "sleep" ? "local_wake_date" : "local_date";
     const old = this.stmt(`SELECT ${dateCol} date FROM ${table} WHERE hk_uuid=?`).get(hkUuid);
-    const next = this.stmt("SELECT MIN(source_device_id) owner FROM health_sample_sources WHERE domain=? AND hk_uuid=?").get(domain, hkUuid);
+    const next = this.stmt(`SELECT MIN(source_device_id) owner FROM ${SAMPLE_SRC}`).get(domain, hkUuid);
     if (next?.owner) this.stmt(`UPDATE ${table} SET source_device_id=? WHERE hk_uuid=? AND source_device_id=?`).run(next.owner, hkUuid, this.id);
     else this.stmt(`DELETE FROM ${table} WHERE hk_uuid=?`).run(hkUuid);
     if (old) {
@@ -427,22 +431,16 @@ class HealthWriter {
   >): void {
     const prev = info.enabledCategories ? undefined : this.stmt("SELECT enabled_categories FROM health_sources WHERE source_device_id=?").get(this.id);
     const reported: AppleHealthAllCategory[] = info.enabledCategories ?? (prev ? JSON.parse(String(prev.enabled_categories)) : []);
-    this.stmt(`INSERT INTO health_sources (source_device_id,device_name,source_kind,platform_version,timezone,enabled_categories,last_synced_at,
-      device_model,metric_coverage_json,collector_version) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_device_id) DO UPDATE SET
-      device_name=COALESCE(?,health_sources.device_name),source_kind=excluded.source_kind,
-      platform_version=COALESCE(excluded.platform_version,health_sources.platform_version),
-      timezone=COALESCE(excluded.timezone,health_sources.timezone),enabled_categories=excluded.enabled_categories,last_synced_at=excluded.last_synced_at,
-      device_model=COALESCE(excluded.device_model,health_sources.device_model),
-      metric_coverage_json=COALESCE(excluded.metric_coverage_json,health_sources.metric_coverage_json),
-      collector_version=CASE WHEN ? IS NOT NULL THEN excluded.collector_version ELSE health_sources.collector_version END`)
-      .run(this.id, info.deviceName ?? this.id, this.kind, info.platformVersion ?? null, info.timezone ?? null,
-        JSON.stringify(reported.filter((c) => this.allowed.includes(c))), this.now, info.deviceModel ?? null,
-        JSON.stringify(info.metricCoverage) ?? null, info.collectorVersion ?? 1, info.deviceName ?? null, info.collectorVersion ?? null);
+    this.stmt(SQL.source).run(
+      this.id, info.deviceName ?? this.id, this.kind, info.platformVersion ?? null, info.timezone ?? null,
+      JSON.stringify(reported.filter((c) => this.allowed.includes(c))), this.now, info.deviceModel ?? null,
+      JSON.stringify(info.metricCoverage) ?? null, info.collectorVersion ?? 1, info.deviceName ?? null, info.collectorVersion ?? null,
+    );
     this.accepted.metricCoverageUpdated = info.metricCoverage?.length ?? 0;
   }
 }
 
-const cutoffDate = (now: number, days: number) => new Date(now - days * DAY).toISOString().slice(0, 10);
+const cutoffDate = (now: number, days: number) => dayStr(now - days * DAY_MS);
 const totalChanges = (db: DatabaseSync) => Number(db.prepare("SELECT total_changes() n").get()!.n);
 const removeOrphans = (db: DatabaseSync, ...domains: SampleDomain[]) => {
   for (const d of domains) {
@@ -452,29 +450,28 @@ const removeOrphans = (db: DatabaseSync, ...domains: SampleDomain[]) => {
   }
 };
 
-function pruneHotRows(db: DatabaseSync, hotDays: number, now: number): number {
-  if (hotDays <= 0) return 0;
-  const date = cutoffDate(now, hotDays), before = totalChanges(db);
-  for (const r of db.prepare(`SELECT DISTINCT s.local_wake_date FROM health_sleep_segments s WHERE s.local_wake_date<?
-    AND NOT EXISTS (SELECT 1 FROM health_sleep_nights n WHERE n.local_wake_date=s.local_wake_date)`).all(date)) recomputeNight(db, String(r.local_wake_date));
-  persistNightOwners(db, "<?", date);
-  db.prepare("DELETE FROM health_sleep_segments WHERE local_wake_date<?").run(date);
-  deleteBy(db, ["health_timeseries_samples", "health_timeseries_tombstones", "health_workout_hr_samples"], "local_date<?", date);
-  removeOrphans(db, "sleep", "timeseries");
-  db.prepare("DELETE FROM health_write_receipts WHERE created_at<?").run(now - hotDays * DAY);
-  return totalChanges(db) - before;
-}
-
-function pruneColdRows(db: DatabaseSync, retentionDays: number, now: number): number {
-  if (retentionDays <= 0) return 0;
-  const date = cutoffDate(now, retentionDays), before = totalChanges(db);
-  deleteBy(db, [
-    "health_daily_metrics", "health_daily_tombstones", "health_workouts",
-    "health_body_samples", "health_activity_summaries", "health_baselines",
-  ], "local_date<?", date);
-  deleteBy(db, ["health_sleep_nights", "health_sleep_night_sources"], "local_wake_date<?", date);
-  removeOrphans(db, "workouts", "body");
-  db.prepare("DELETE FROM health_sync_batches WHERE received_at<?").run(now - retentionDays * DAY);
+function pruneData(db: DatabaseSync, retentionDays: number, hotDays: number, now: number): number {
+  const before = totalChanges(db);
+  if (hotDays > 0) {
+    const hot = cutoffDate(now, hotDays);
+    for (const r of db.prepare(`SELECT DISTINCT s.local_wake_date FROM health_sleep_segments s WHERE s.local_wake_date<?
+      AND NOT EXISTS (SELECT 1 FROM health_sleep_nights n WHERE n.local_wake_date=s.local_wake_date)`).all(hot)) recomputeNight(db, String(r.local_wake_date));
+    persistNightOwners(db, "<?", hot);
+    deleteBy(db, ["health_sleep_segments"], "local_wake_date<?", hot);
+    deleteBy(db, ["health_timeseries_samples", "health_timeseries_tombstones", "health_workout_hr_samples"], "local_date<?", hot);
+    removeOrphans(db, "sleep", "timeseries");
+    db.prepare("DELETE FROM health_write_receipts WHERE created_at<?").run(now - hotDays * DAY_MS);
+  }
+  if (retentionDays > 0) {
+    const cold = cutoffDate(now, retentionDays);
+    deleteBy(db, [
+      "health_daily_metrics", "health_daily_tombstones", "health_workouts",
+      "health_body_samples", "health_activity_summaries", "health_baselines",
+    ], "local_date<?", cold);
+    deleteBy(db, ["health_sleep_nights", "health_sleep_night_sources"], "local_wake_date<?", cold);
+    removeOrphans(db, "workouts", "body");
+    db.prepare("DELETE FROM health_sync_batches WHERE received_at<?").run(now - retentionDays * DAY_MS);
+  }
   return totalChanges(db) - before;
 }
 
@@ -530,8 +527,7 @@ export class AppleHealthStore {
         initHealthSchemaV2(db);
       }
       getMeta(db);
-      if (!readOnly) return (this.#db = db);
-      return this.#configured ? (this.#reader = db) : db;
+      return !readOnly ? (this.#db = db) : this.#configured ? (this.#reader = db) : db;
     } catch (err) { db.close(); throw err; }
   }
 
@@ -557,21 +553,18 @@ export class AppleHealthStore {
   withReadDb<T>(work: (db: DatabaseSync | undefined, schemaVersion: number) => T): T {
     if (this.#closed) throw new Error("Apple Health store is closed.");
     const db = this.#open(false, true);
-    try { return work(db, db ? getMeta(db).schemaVersion : 0); }
-    finally { if (db !== this.#reader) db?.close(); }
+    try { return work(db, db ? getMeta(db).schemaVersion : 0); } finally { if (db !== this.#reader) db?.close(); }
   }
-  getClearState(): ClearState { return this.withReadDb((db) => (db ? checkEpoch(db) : { clearEpoch: 0, clearedAt: 0 })); }
+  getClearState(): ClearState { return this.withReadDb((db) => epochOrZero(db)); }
   getClusterMeta(): (Meta & { sha256?: string }) | undefined { return this.withReadDb((db) => (db ? { ...getMeta(db), sha256: this.#backupSha } : undefined)); }
-  getStatus(config: AppleHealthOwnerConfig): AppleHealthOwnerStatus {
-    return this.withReadDb((db) => statusFor(db, config, db ? checkEpoch(db) : { clearEpoch: 0, clearedAt: 0 }));
-  }
+  getStatus(config: AppleHealthOwnerConfig): AppleHealthOwnerStatus { return this.withReadDb((db) => statusFor(db, config, epochOrZero(db))); }
   getCoverage(categories: readonly AppleHealthAllCategory[]): AppleHealthCoverage { return this.withReadDb((db) => coverageFor(db, categories)); }
   getSyncState(sourceDeviceId: string, config: AppleHealthOwnerConfig): AppleHealthSourceSyncState {
     return this.withReadDb((db) => {
       const row = db?.prepare("SELECT last_synced_at FROM health_sources WHERE source_device_id=?").get(sourceDeviceId);
       return {
         sourceDeviceId, enabled: config.enabled, allowedCategories: config.allowedCategories, retentionDays: config.retentionDays,
-        ...(db ? checkEpoch(db) : { clearEpoch: 0, clearedAt: 0 }), lastSyncedAt: row ? Number(row.last_synced_at) : undefined,
+        ...epochOrZero(db), lastSyncedAt: row ? Number(row.last_synced_at) : undefined,
       };
     });
   }
@@ -614,8 +607,7 @@ export class AppleHealthStore {
           w.source(batch);
           db.prepare("INSERT INTO health_sync_batches (clear_epoch,source_device_id,batch_id,content_hash,received_at) VALUES (?,?,?,?,?)")
             .run(state.clearEpoch, sourceDeviceId, batch.batchId, batch.contentHash, now);
-          pruneHotRows(db, APPLE_HEALTH_HOT_TIMESERIES_DAYS, now);
-          pruneColdRows(db, config.retentionDays, now);
+          pruneData(db, config.retentionDays, APPLE_HEALTH_HOT_TIMESERIES_DAYS, now);
           summary = w.summary("ingest", state.clearEpoch, !!v2?.isBackfill);
         }
         const base = {
@@ -641,17 +633,15 @@ export class AppleHealthStore {
         db.exec("BEGIN IMMEDIATE");
         const config = enabledConfig(getConfig), { clearedAt } = checkEpoch(db, clearEpoch);
         const w = new HealthWriter(db, APPLE_HEALTH_EXPORT_SOURCE_ID, "mac_import", config, clearedAt, Date.now());
-        await visitHealthImportRows(stagedPath, ({ domain, row }) => {
-          switch (domain) {
-            case "daily": return w.daily(row, row.earliestSampleMs);
-            case "sleep": return w.sleep(row);
-            case "workouts": return w.workout(row);
-            case "body": return w.body(row);
-            case "timeseries": return w.timeseries([row]);
-            case "workout_hr": return w.workoutHr(row);
-            case "activity_summary": return w.activity(row);
-            case "characteristics": return w.characteristics(row);
-          }
+        await visitHealthImportRows(stagedPath, (item) => {
+          if (item.domain === "daily") w.daily(item.row, item.row.earliestSampleMs);
+          else if (item.domain === "sleep") w.sleep(item.row);
+          else if (item.domain === "workouts") w.workout(item.row);
+          else if (item.domain === "body") w.body(item.row);
+          else if (item.domain === "timeseries") w.timeseries([item.row]);
+          else if (item.domain === "workout_hr") w.workoutHr(item.row);
+          else if (item.domain === "activity_summary") w.activity(item.row);
+          else w.characteristics(item.row);
         }, signal);
         let processed = 0;
         for (const night of w.nights) {
@@ -663,13 +653,11 @@ export class AppleHealthStore {
         signal?.throwIfAborted();
         w.source({ deviceName: "Apple Health export", enabledCategories: w.allowed });
         const now = Date.now();
-        pruneHotRows(db, APPLE_HEALTH_HOT_TIMESERIES_DAYS, now);
-        pruneColdRows(db, current.retentionDays, now);
-        const floor = current.retentionDays > 0 ? cutoffDate(now, current.retentionDays) : "";
+        pruneData(db, current.retentionDays, APPLE_HEALTH_HOT_TIMESERIES_DAYS, now);
         db.exec("COMMIT");
         this.#changed();
         this.#onCommit?.(w.summary("import", clearEpoch, true));
-        return healthImportCounts(w.dates, w.nights, floor);
+        return healthImportCounts(w.dates, w.nights, current.retentionDays > 0 ? cutoffDate(now, current.retentionDays) : "");
       } catch (err) { if (db.isTransaction) db.exec("ROLLBACK"); throw err; }
     });
   }
@@ -680,8 +668,7 @@ export class AppleHealthStore {
       if (!db) return;
       this.#ensureV2(db);
       const removed = runSqliteTransaction(db, () => {
-        const before = totalChanges(db);
-        const { hotSleepDates, ...affected } = sourceSampleDates(db, sourceDeviceId);
+        const before = totalChanges(db), { hotSleepDates, ...affected } = sourceSampleDates(db, sourceDeviceId);
         const summary = { ...commitSummary("delete_source", checkEpoch(db).clearEpoch, sourceDeviceId), ...affected };
         db.prepare("DELETE FROM health_sample_sources WHERE source_device_id=?").run(sourceDeviceId);
         for (const [domain, table] of Object.entries(SAMPLE_TABLES)) {
@@ -711,8 +698,7 @@ export class AppleHealthStore {
       const db = this.#open(false);
       if (!db) return 0;
       this.#ensureV2(db);
-      const now = Date.now();
-      const changed = runSqliteTransaction(db, () => pruneHotRows(db, hotDays, now) + pruneColdRows(db, retentionDays, now));
+      const changed = runSqliteTransaction(db, () => pruneData(db, retentionDays, hotDays, Date.now()));
       if (changed) this.#changed();
       if (this.#needsPhysicalCleanup) this.#runPhysicalCleanup(db);
       return changed;
@@ -742,8 +728,7 @@ export class AppleHealthStore {
       if (!checkpoint()) return false;
       db.exec("VACUUM");
       if (!checkpoint()) return false;
-      this.#needsPhysicalCleanup = false;
-      return true;
+      return !(this.#needsPhysicalCleanup = false);
     } catch (err) {
       if ([5, 6, 7, 9, 13].includes(Number((err as { errcode?: number }).errcode) & 255)) return false;
       throw err;
@@ -765,8 +750,10 @@ export class AppleHealthStore {
   withWriteTransaction<T>(work: (db: DatabaseSync, ctx: WriteContext) => T, opts: { expectedClearEpoch?: number; markChanged?: boolean } = {}): Promise<T> {
     return this.#write(opts.expectedClearEpoch, work, () => { if (opts.markChanged !== false) this.#changed(); });
   }
-  executeIdempotentWrite<T>(params: { idempotencyKey: string; action: string; payload: unknown; expectedClearEpoch?: number },
-    work: (db: DatabaseSync, ctx: WriteContext) => T): Promise<{ replayed: boolean; result: T }> {
+  executeIdempotentWrite<T>(
+    params: { idempotencyKey: string; action: string; payload: unknown; expectedClearEpoch?: number },
+    work: (db: DatabaseSync, ctx: WriteContext) => T,
+  ): Promise<{ replayed: boolean; result: T }> {
     return this.#write(params.expectedClearEpoch, (db, ctx) => withHealthReceipt(db, {
       key: params.idempotencyKey, action: params.action, payload: params.payload, now: ctx.now,
       onConflict: () => {
@@ -798,7 +785,6 @@ export class AppleHealthStore {
       return true;
     });
   }
-
   async close(): Promise<void> {
     this.#closed = true; await this.#queue.drain();
     this.#reader?.close(); this.#db?.close(); this.#db = undefined;
