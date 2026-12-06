@@ -1,958 +1,599 @@
 import fs from "node:fs";
-import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { MainBrainMcpInvocation } from "@kulo/env";
+import type { ExternalClientConnection, TicketCardView } from "@kulo/protocol";
+import { connectAcp, type ExternalDriverContext } from "../packages/env/src/external-agent-drivers.js";
 import {
-  connectAcp,
-  type ExternalDriverContext,
-} from "../packages/env/src/external-agent-drivers.js";
-import type { ExternalAgentPipeOptions } from "../packages/env/src/external-agent-rpc.js";
-import {
-  ExternalAgentService,
-  isExternalAgentRequest,
-  isExternalAgentResponse,
+  ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse,
 } from "../packages/env/src/external-agents.js";
 import { isValidExternalToolRequestMessage } from "../packages/env/src/external-agent-validation.js";
 import {
-  assertIsolatedMainBrainCommands,
-  ensureMainBrainIsolationDirs,
-  isAllowedMainBrainPermission,
-  launchMainBrainAcpTurn,
-  MAIN_BRAIN_ISOLATION_ERROR_CODE,
-  selectMainBrainPermissionChoice,
+  assertIsolatedMainBrainCommands, ensureMainBrainIsolationDirs, isAllowedMainBrainPermission,
+  launchMainBrainAcpTurn, MAIN_BRAIN_ISOLATION_ERROR_CODE as ISO_ERR, selectMainBrainPermissionChoice,
 } from "../packages/env/src/main-brain-acp-host.js";
-import {
-  startMainBrainMcp,
-  validateMainBrainToolArguments,
-  type MainBrainMcpInvocation,
-} from "../packages/env/src/main-brain-mcp.js";
+import { startMainBrainMcp, validateMainBrainToolArguments } from "../packages/env/src/main-brain-mcp.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
+import { KuloSettingsDoc, resolveHubConfig, SettingsUpdateError } from "@kulo/hub";
+import {
+  applySettingsBlockUpdate, hydrateSettingsFromConfig, parseMainBrainConfig,
+  rollbackSettingsToSnapshot, toPublicSettingsView, validateMainBrainConfig,
+} from "../packages/hub/src/settings.js";
+import {
+  createMainBrainMcpDispatcher, MAIN_BRAIN_MCP_RESULT_MAX_BYTES, MainBrainMcpDispatchError,
+  type MainBrainAuthorizedTurn, type MainBrainMcpDispatchDeps,
+} from "../packages/hub/src/main-brain-mcp-dispatch.js";
+import type { StopTicketOrigin } from "../packages/hub/src/ticket-control-service.js";
+import {
+  isModelDispatch, isTrustedManualDispatch, type DispatchTicketInput,
+} from "../packages/hub/src/ticket-dispatch-service.js";
+import {
+  buildAntigravityMainBrainGroup, buildMainModelChangePatch, buildMainProviderChangePatch,
+  buildMainThinkingChangePatch, MAIN_BRAIN_ANTIGRAVITY_LABEL, MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID,
+  pickDefaultMainBrainModel, resolveActiveMainModelSelection, withMainBrainProviderGroup,
+} from "../packages/web/src/features/settings/main-brain-provider-options.js";
+import {
+  buildProviderModelGroups, selectedDefaultProvider,
+} from "../packages/web/src/features/settings/settings-helpers.js";
+import { callMcpJsonRpc, createFakeAcpPipe, type FakeAcpHarness } from "./helpers/acp-harness.js";
+import { registerCleanup, useTempDir, waitFor } from "./helpers/temp-env.js";
 
-const roots: string[] = [];
-const cleanups: Array<() => Promise<void>> = [];
-
-afterEach(async () => {
+afterEach(() => {
   vi.restoreAllMocks();
-  for (const close of cleanups.splice(0).reverse()) await close();
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-function tempDir(prefix: string): string {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  roots.push(dir);
-  return dir;
-}
+const noop = () => {};
+const AG_PROV = "acp:antigravity" as const;
+const NEON = "gemini-4-neon";
+const CARBON = "gemini-4-carbon";
+const OPUS = "claude-opus-5-5";
+const FAST = "fast-no-think";
+const EFF3 = ["low", "medium", "high"];
+const EFF4 = ["low", "medium", "high", "xhigh"];
+const AG_ERR = "请先在「智能体 → 第三方 Agent」连接 Antigravity 客户端。";
+const mb = (modelId = NEON, thinkingLevel = "medium", provider: string = AG_PROV) =>
+  ({ provider, modelId, thinkingLevel });
+const rejCode = (p: Promise<unknown>, code: string) => expect(p).rejects.toMatchObject({ code });
 
-function postJson(
-  url: string,
-  body: unknown,
-  headers: Record<string, string> = {},
-): Promise<{ status: number; body: Record<string, unknown> | undefined }> {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(url);
-    const payload = Buffer.from(JSON.stringify(body), "utf8");
-    const req = http.request(
-      {
-        host: parsed.hostname,
-        port: Number(parsed.port),
-        path: parsed.pathname,
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "content-length": String(payload.byteLength),
-          ...headers,
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          const raw = Buffer.concat(chunks).toString("utf8");
-          resolve({ status: res.statusCode ?? 0, body: raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined });
-        });
-      },
-    );
-    req.on("error", reject);
-    req.end(payload);
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
   });
+  return { promise, resolve };
 }
 
-async function waitFor<T>(fn: () => T | undefined, timeoutMs = 4000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = fn();
-    if (value !== undefined) return value;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error("Timed out waiting for condition");
-}
+const runReq = (
+  taskId: string, requestId: string, conversationId: number, turnToken: string, prompt: string, cwd: string,
+  ex: { runEpoch?: number; sessionId?: string; systemPromptAppend?: string } = {},
+) => ({
+  operation: "run" as const,
+  binding: { kind: "antigravity" as const, envId: "local", executable: process.execPath },
+  taskId, runEpoch: ex.runEpoch ?? 1, requestId,
+  ...(ex.sessionId ? { sessionId: ex.sessionId } : {}),
+  prompt, cwd, readOnly: true, allowSubagents: false, timeoutMs: 10_000,
+  mainBrain: {
+    mode: "main_brain" as const, conversationId, turnToken, agentName: "kulo-main",
+    ...(ex.systemPromptAppend ? { systemPromptAppend: ex.systemPromptAppend } : {}),
+  },
+});
+
+const makeRegistry = (rootDir: string) => new ProjectDirectoryRegistry({
+  deviceId: "local", filePath: path.join(rootDir, ".kulo-env", "grants.json"), scratchRoot: path.join(rootDir, "scratch"),
+});
+
+const launchMain = (o: {
+  stateDir: string;
+  homeDir?: string;
+  availableCommandsTimeoutMs?: number;
+  request: ReturnType<typeof runReq>;
+  acp: FakeAcpHarness;
+  complete?: ReturnType<typeof vi.fn>;
+}) => launchMainBrainAcpTurn({
+  stateDir: o.stateDir, homeDir: o.homeDir, availableCommandsTimeoutMs: o.availableCommandsTimeoutMs,
+  executable: process.execPath, request: o.request, pipe: o.acp.pipeFactory,
+  toolHandler: async () => ({ ok: true }), event: noop, session: noop, submitted: noop,
+  complete: o.complete ?? vi.fn(),
+});
+
+const waitRunCompleted = (svc: ExternalAgentService, runId: string) => waitFor(async () => {
+  const resp = await svc.request({ operation: "inspect", runId });
+  return resp.type === "run" && resp.run.state === "completed" ? resp : undefined;
+}, 4_000);
 
 describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge", () => {
-  it("enforces noLocalClient (fs:false, terminal:false, rejects fs/terminal with -32601), _meta.antigravity.systemPrompt.append on new & resume, and emits thought chunks", async () => {
-    const cwd = tempDir("kulo-main-acp-drv-");
-
+  it("enforces noLocalClient, systemPrompt.append on new & resume, and exact-name permission allowlist", async () => {
+    const cwd = useTempDir("kulo-main-acp-drv-");
     for (const resumeSessionId of [undefined, "sess-existing-1"]) {
-      const sent: Array<Record<string, unknown>> = [];
-      let spec!: ExternalAgentPipeOptions;
-      let finishExit!: (code: number) => void;
-      const exited = new Promise<number>((resolve) => { finishExit = resolve; });
       const events: Array<{ type: string; text: string }> = [];
       const complete = vi.fn();
       const onCommands = vi.fn();
-
-      const ctx: ExternalDriverContext = {
-        binding: { kind: "antigravity", envId: "local" },
-        executable: process.execPath,
-        cwd,
-        readOnly: true,
-        noLocalClient: true,
-        extraArgs: ["--agent", "kulo-main", "--include-default-customizations=false", "--gemini-dir", path.join(cwd, "iso")],
-        systemPromptMetaAppend: "DYNAMIC_CONTEXT_BLOCK",
-        sessionId: resumeSessionId,
-        prompt: "hello main brain",
-        timeoutMs: 10_000,
-        servers: [],
-        pipe: async (opts) => {
-          spec = opts;
-          return {
-            write(data: string) {
-              for (const line of data.split("\n")) {
-                if (!line.trim()) continue;
-                const msg = JSON.parse(line) as Record<string, unknown>;
-                sent.push(msg);
-                const id = msg.id as number | undefined;
-                if (msg.method === "initialize" && id !== undefined) {
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    id,
-                    result: {
-                      protocolVersion: 1,
-                      agentCapabilities: {
-                        sessionCapabilities: { resume: {} },
-                        mcpCapabilities: { http: true },
-                        _meta: { antigravity: { systemPrompt: { append: true } } },
-                      },
-                    },
-                  })}\n`));
-                } else if ((msg.method === "session/new" || msg.method === "session/resume") && id !== undefined) {
-                  const sid = resumeSessionId ?? "sess-new-1";
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    method: "session/update",
-                    params: {
-                      sessionId: sid,
-                      update: {
-                        sessionUpdate: "available_commands_update",
-                        availableCommands: [{ name: "plan" }, { name: "grill-me" }, { name: "learn" }],
-                      },
-                    },
-                  })}\n`));
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    id,
-                    result: { sessionId: sid, configOptions: [] },
-                  })}\n`));
-                } else if (msg.method === "session/prompt" && id !== undefined) {
-                  const sid = resumeSessionId ?? "sess-new-1";
-                  // Agent tries to invoke fs/read_text_file and terminal/create — both MUST get -32601!
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: "fs-req-1",
-                    method: "fs/read_text_file",
-                    params: { sessionId: sid, path: "/etc/passwd" },
-                  })}\n`));
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: "term-req-1",
-                    method: "terminal/create",
-                    params: { sessionId: sid, command: "id" },
-                  })}\n`));
-                  // Agent streams thought + text chunks then completes
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    method: "session/update",
-                    params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "pondering..." } } },
-                  })}\n`));
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    method: "session/update",
-                    params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } } },
-                  })}\n`));
-                  setTimeout(() => {
-                    spec.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } })}\n`));
-                  }, 30);
-                }
-              }
-            },
-            close() { finishExit(0); },
-            exited,
-          };
+      const acp = createFakeAcpPipe({
+        sessionIdPrefix: "sess-new", availableCommands: [{ name: "plan" }, { name: "grill-me" }, { name: "learn" }],
+        onTurn: (turn) => {
+          acp.emit({ jsonrpc: "2.0", id: "fs-1", method: "fs/read_text_file", params: { sessionId: turn.sessionId, path: "/etc/passwd" } });
+          acp.emit({ jsonrpc: "2.0", id: "term-1", method: "terminal/create", params: { sessionId: turn.sessionId, command: "id" } });
+          turn.emitThought("pondering...");
+          turn.emitText("OK");
+          setTimeout(() => turn.finish("end_turn"), 25);
         },
-        event: (type, text) => { events.push({ type, text }); },
-        session: () => {},
-        submitted: () => {},
-        complete,
-        permission: async () => "",
-        onAvailableCommands: onCommands,
+      });
+      const ctx: ExternalDriverContext = {
+        binding: { kind: "antigravity", envId: "local" }, executable: process.execPath, cwd, readOnly: true, noLocalClient: true,
+        extraArgs: ["--agent", "kulo-main", "--include-default-customizations=false", "--gemini-dir", path.join(cwd, "iso")],
+        systemPromptMetaAppend: "DYNAMIC_CONTEXT_BLOCK", sessionId: resumeSessionId, prompt: "hello", timeoutMs: 10_000, servers: [],
+        pipe: acp.pipeFactory, event: (type, text) => events.push({ type, text }), session: noop, submitted: noop, complete,
+        permission: async () => "", onAvailableCommands: onCommands,
       };
-
       const { driver } = await connectAcp(ctx);
-      cleanups.push(async () => { driver.close(); });
-
-      await waitFor(() => (complete.mock.calls.length > 0 ? true : undefined));
-
-      // Launch args include extraArgs
-      expect(spec.args).toContain("--agent");
-      expect(spec.args).toContain("kulo-main");
-      expect(spec.args).toContain("--include-default-customizations=false");
-      expect(spec.args).toContain("--gemini-dir");
-
-      // initialize advertises fs:false & terminal:false
-      const initMsg = sent.find((m) => m.method === "initialize") as { params: { clientCapabilities: unknown } };
-      expect(initMsg.params.clientCapabilities).toEqual({
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-      });
-
-      // session/new or session/resume carries _meta.antigravity.systemPrompt.append
-      const sessionMethod = resumeSessionId ? "session/resume" : "session/new";
-      const sessMsg = sent.find((m) => m.method === sessionMethod) as { params: { _meta?: unknown } };
-      expect(sessMsg.params._meta).toEqual({
-        antigravity: { systemPrompt: { append: "DYNAMIC_CONTEXT_BLOCK" } },
-      });
-
-      // fs/read_text_file and terminal/create both rejected with JSON-RPC -32601
-      const fsErr = sent.find((m) => m.id === "fs-req-1") as { error?: { code: number } };
-      const termErr = sent.find((m) => m.id === "term-req-1") as { error?: { code: number } };
-      expect(fsErr?.error?.code).toBe(-32601);
-      expect(termErr?.error?.code).toBe(-32601);
-
+      registerCleanup(() => driver.close());
+      await waitFor(() => (complete.mock.calls.length > 0 ? true : undefined), 4_000);
+      expect(acp.latestPipe!.options.args).toEqual(expect.arrayContaining(["--agent", "kulo-main", "--include-default-customizations=false", "--gemini-dir"]));
+      expect(acp.sent.find((m) => m.method === "initialize")?.params?.clientCapabilities).toEqual({ fs: { readTextFile: false, writeTextFile: false }, terminal: false });
+      expect(acp.sent.find((m) => m.method === (resumeSessionId ? "session/resume" : "session/new"))?.params?._meta)
+        .toEqual({ antigravity: { systemPrompt: { append: "DYNAMIC_CONTEXT_BLOCK" } } });
+      expect([acp.sent.find((m) => m.id === "fs-1")?.error?.code, acp.sent.find((m) => m.id === "term-1")?.error?.code]).toEqual([-32601, -32601]);
       expect(onCommands).toHaveBeenCalledWith(["plan", "grill-me", "learn"]);
-      expect(events).toContainEqual({ type: "thought", text: "pondering..." });
-      expect(events).toContainEqual({ type: "message", text: "OK" });
+      expect(events).toEqual(expect.arrayContaining([{ type: "thought", text: "pondering..." }, { type: "message", text: "OK" }]));
       expect(complete).toHaveBeenCalledWith("completed");
     }
-  });
 
-  it("enforces exact-name permission allowlist (matching live agy toolCall.name and fallback title) and rejects spoofed or disallowed tools", async () => {
-    expect(isAllowedMainBrainPermission("Run mcp_kulo-brain_kulo_memory", "mcp_kulo-brain_kulo_memory")).toBe(true);
-    expect(isAllowedMainBrainPermission('"Node.js LTS" on Web', "search_web")).toBe(true);
-    expect(isAllowedMainBrainPermission("Run mcp_kulo-brain_kulo_dispatch")).toBe(true);
-    expect(isAllowedMainBrainPermission("mcp_kulo-brain_kulo_tasks")).toBe(true);
-    expect(isAllowedMainBrainPermission("search_web")).toBe(true);
+    const memT = "mcp_kulo-brain_kulo_memory";
+    const oneP = "mcp_1password_environments_list_secrets";
+    for (const [t, n] of [[`Run ${memT}`, memT], ['"Node.js LTS" on Web', "search_web"], ["Run mcp_kulo-brain_kulo_dispatch"], ["mcp_kulo-brain_kulo_tasks"], ["search_web"]] as Array<[string, string?]>) {
+      expect(isAllowedMainBrainPermission(t, n)).toBe(true);
+    }
+    for (const [t, n] of [[`Run ${memT}`, "run_command"], ["search_web", oneP], ["run_command"], ["read_file"], [oneP], [`${memT}_extra`], [`Run ${memT}; rm -rf /`]] as Array<[string, string?]>) {
+      expect(isAllowedMainBrainPermission(t, n)).toBe(false);
+    }
+    const choices = [{ id: "allow_once", label: "Allow" }, { id: "reject_once", label: "Reject" }];
+    for (const [t, n, exp] of [[`Run ${memT}`, memT, "allow_once"], ['"Node.js LTS" on Web', "search_web", "allow_once"], [`Run ${memT}`, "run_command", "reject_once"], ["read_file", "read_file", "reject_once"], [oneP, undefined, "reject_once"]] as const) {
+      expect(selectMainBrainPermissionChoice(t, choices, n)).toBe(exp);
+    }
 
-    // Spoofed title with disallowed stable toolName MUST be rejected!
-    expect(isAllowedMainBrainPermission("Run mcp_kulo-brain_kulo_memory", "run_command")).toBe(false);
-    expect(isAllowedMainBrainPermission("search_web", "mcp_1password_environments_list_secrets")).toBe(false);
-    expect(isAllowedMainBrainPermission("run_command")).toBe(false);
-    expect(isAllowedMainBrainPermission("read_file")).toBe(false);
-    expect(isAllowedMainBrainPermission("mcp_1password_environments_list_secrets")).toBe(false);
-    expect(isAllowedMainBrainPermission("mcp_kulo-brain_kulo_memory_extra")).toBe(false);
-    expect(isAllowedMainBrainPermission("Run mcp_kulo-brain_kulo_memory; rm -rf /")).toBe(false);
-
-    const choices = [
-      { id: "allow_once", label: "Allow once" },
-      { id: "reject_once", label: "Reject once" },
-    ];
-    expect(selectMainBrainPermissionChoice("Run mcp_kulo-brain_kulo_memory", choices, "mcp_kulo-brain_kulo_memory")).toBe("allow_once");
-    expect(selectMainBrainPermissionChoice('"Node.js LTS" on Web', choices, "search_web")).toBe("allow_once");
-    expect(selectMainBrainPermissionChoice("Run mcp_kulo-brain_kulo_memory", choices, "run_command")).toBe("reject_once");
-    expect(selectMainBrainPermissionChoice("read_file", choices, "read_file")).toBe("reject_once");
-    expect(selectMainBrainPermissionChoice("mcp_1password_environments_list_secrets", choices)).toBe("reject_once");
-
-    // End-to-end permission check through launchMainBrainAcpTurn using real agy payload shapes
-    const stateDir = tempDir("kulo-main-perm-");
-    const sent: Array<Record<string, unknown>> = [];
-    let spec!: ExternalAgentPipeOptions;
-    let finishExit!: (code: number) => void;
-    const exited = new Promise<number>((resolve) => { finishExit = resolve; });
+    const stateDir = useTempDir("kulo-main-perm-");
     const complete = vi.fn();
-
-    const launched = await launchMainBrainAcpTurn({
-      stateDir,
-      executable: process.execPath,
-      request: {
-        operation: "run",
-        binding: { kind: "antigravity", envId: "local" },
-        taskId: "main-conv-1",
-        runEpoch: 1,
-        requestId: "req-perm-1",
-        prompt: "test permissions",
-        cwd: stateDir,
-        readOnly: true,
-        allowSubagents: false,
-        timeoutMs: 10_000,
-        mainBrain: {
-          mode: "main_brain",
-          conversationId: 1,
-          turnToken: "turn-perm-1",
-          agentName: "kulo-main",
-        },
+    const acp = createFakeAcpPipe({
+      sessionIdPrefix: "s-perm", availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }],
+      onTurn: (turn) => {
+        const opts = [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }, { optionId: "reject_once", kind: "reject_once", name: "Reject" }];
+        for (const [id, title, name] of [
+          ["p1", `Run ${memT}`, memT], ["p2", '"Node.js LTS" on Web', "search_web"], ["p3", `Run ${memT}`, "run_command"],
+          ["p4", "Run mcp_kulo-brain_kulo_dispatch"], ["p5", "read_file", "read_file"], ["p6", oneP],
+        ] as Array<[string, string, string?]>) {
+          acp.emit({
+            jsonrpc: "2.0", id, method: "session/request_permission",
+            params: { sessionId: turn.sessionId, toolCall: { toolCallId: id, ...(name ? { name } : {}), title }, options: opts },
+          });
+        }
+        setTimeout(() => turn.finish("end_turn"), 30);
       },
-      pipe: async (opts) => {
-        spec = opts;
-        return {
-          write(data: string) {
-            for (const line of data.split("\n")) {
-              if (!line.trim()) continue;
-              const msg = JSON.parse(line) as Record<string, unknown>;
-              sent.push(msg);
-              const id = msg.id as number | undefined;
-              if (msg.method === "initialize" && id !== undefined) {
-                spec.onStdout(Buffer.from(`${JSON.stringify({
-                  jsonrpc: "2.0",
-                  id,
-                  result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } } },
-                })}\n`));
-              } else if (msg.method === "session/new" && id !== undefined) {
-                spec.onStdout(Buffer.from(`${JSON.stringify({
-                  jsonrpc: "2.0",
-                  method: "session/update",
-                  params: {
-                    sessionId: "s-perm",
-                    update: {
-                      sessionUpdate: "available_commands_update",
-                      availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }],
-                    },
-                  },
-                })}\n`));
-                spec.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "s-perm", configOptions: [] } })}\n`));
-              } else if (msg.method === "session/prompt" && id !== undefined) {
-                const reqs: Array<{ id: string; title: string; name?: string }> = [
-                  { id: "p1", name: "mcp_kulo-brain_kulo_memory", title: "Run mcp_kulo-brain_kulo_memory" },
-                  { id: "p2", name: "search_web", title: '"Node.js LTS" on Web' },
-                  { id: "p3", name: "run_command", title: "Run mcp_kulo-brain_kulo_memory" },
-                  { id: "p4", title: "Run mcp_kulo-brain_kulo_dispatch" },
-                  { id: "p5", name: "read_file", title: "read_file" },
-                  { id: "p6", title: "mcp_1password_environments_list_secrets" },
-                ];
-                for (const r of reqs) {
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: r.id,
-                    method: "session/request_permission",
-                    params: {
-                      sessionId: "s-perm",
-                      toolCall: { toolCallId: r.id, ...(r.name ? { name: r.name } : {}), title: r.title },
-                      options: [
-                        { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-                        { optionId: "reject_once", kind: "reject_once", name: "Reject once" },
-                      ],
-                    },
-                  })}\n`));
-                }
-                setTimeout(() => {
-                  spec.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } })}\n`));
-                }, 40);
-              }
-            }
-          },
-          close() { finishExit(0); },
-          exited,
-        };
-      },
-      toolHandler: async () => ({ ok: true }),
-      event: () => {},
-      session: () => {},
-      submitted: () => {},
-      complete,
     });
-    cleanups.push(async () => { launched.driver.close(); await launched.mcp.close(); });
-
-    await waitFor(() => (complete.mock.calls.length > 0 ? true : undefined));
-
-    const outcomeOf = (id: string) =>
-      (sent.find((m) => m.id === id) as { result?: { outcome?: { optionId?: string } } })?.result?.outcome?.optionId;
-    expect(outcomeOf("p1")).toBe("allow_once");
-    expect(outcomeOf("p2")).toBe("allow_once");
-    expect(outcomeOf("p3")).toBe("reject_once");
-    expect(outcomeOf("p4")).toBe("allow_once");
-    expect(outcomeOf("p5")).toBe("reject_once");
-    expect(outcomeOf("p6")).toBe("reject_once");
+    const launched = await launchMain({ stateDir, acp, complete, request: runReq("main-conv-1", "req-perm-1", 1, "turn-perm-1", "perm", stateDir) });
+    registerCleanup(async () => {
+      launched.driver.close();
+      await launched.mcp.close();
+    });
+    await waitFor(() => (complete.mock.calls.length > 0 ? true : undefined), 4_000);
+    const outOf = (id: string) => (acp.sent.find((m) => m.id === id)?.result as { outcome?: { optionId?: string } } | undefined)?.outcome?.optionId;
+    expect(["p1", "p2", "p3", "p4", "p5", "p6"].map(outOf)).toEqual(["allow_once", "allow_once", "reject_once", "allow_once", "reject_once", "reject_once"]);
   });
 
-  it("fails closed when isolation is violated (overlapping ~/.gemini, foreign mcp_config.json, foreign/missing available_commands_update on session/new) while allowing session/resume and unknown plain built-ins", async () => {
-    const fakeHome = tempDir("kulo-fake-home-");
+  it("fails closed on isolation violations while allowing session/resume and unknown plain built-ins", async () => {
+    const fakeHome = useTempDir("kulo-fake-home-");
     const userGemini = path.join(fakeHome, ".gemini");
     fs.mkdirSync(path.join(userGemini, "config", "skills", "1password-environments"), { recursive: true });
-    expect(() => ensureMainBrainIsolationDirs(userGemini, "kulo-main", fakeHome)).toThrow(MAIN_BRAIN_ISOLATION_ERROR_CODE);
+    expect(() => ensureMainBrainIsolationDirs(userGemini, "kulo-main", fakeHome)).toThrow(ISO_ERR);
 
-    // Foreign MCP config in isolated gemini dir
-    const dirtyState = tempDir("kulo-dirty-gemini-");
-    const dirtyConfigDir = path.join(dirtyState, "main-brain-gemini", "config");
-    fs.mkdirSync(dirtyConfigDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(dirtyConfigDir, "mcp_config.json"),
-      JSON.stringify({ mcpServers: { "1password_environments": { command: "op" } } }),
-    );
-    expect(() => ensureMainBrainIsolationDirs(dirtyState, "kulo-main", fakeHome)).toThrow(MAIN_BRAIN_ISOLATION_ERROR_CODE);
+    const dirtyState = useTempDir("kulo-dirty-gemini-");
+    const dirtyCfg = path.join(dirtyState, "main-brain-gemini", "config");
+    fs.mkdirSync(dirtyCfg, { recursive: true });
+    fs.writeFileSync(path.join(dirtyCfg, "mcp_config.json"), JSON.stringify({ mcpServers: { "1password_environments": { command: "op" } } }));
+    expect(() => ensureMainBrainIsolationDirs(dirtyState, "kulo-main", fakeHome)).toThrow(ISO_ERR);
 
-    // Direct command checks: known built-ins & unknown plain built-in warn-only; namespaced/foreign-skill/flood fail closed
     expect(() => assertIsolatedMainBrainCommands(["schedule", "plan", "grill-me", "learn"])).not.toThrow();
     const warned: string[] = [];
     expect(() => assertIsolatedMainBrainCommands(["plan", "future-builtin"], { onUnknownBuiltin: (u) => warned.push(...u) })).not.toThrow();
     expect(warned).toEqual(["future-builtin"]);
-    expect(() => assertIsolatedMainBrainCommands(["plan", "lark:im"])).toThrow(MAIN_BRAIN_ISOLATION_ERROR_CODE);
-    expect(() => assertIsolatedMainBrainCommands(["plan", "1password-environments"], { foreignNames: new Set(["1password-environments"]) })).toThrow(MAIN_BRAIN_ISOLATION_ERROR_CODE);
-    expect(() => assertIsolatedMainBrainCommands(Array.from({ length: 25 }, (_, i) => `cmd-${i}`))).toThrow(MAIN_BRAIN_ISOLATION_ERROR_CODE);
+    expect(() => assertIsolatedMainBrainCommands(["plan", "lark:im"])).toThrow(ISO_ERR);
+    expect(() => assertIsolatedMainBrainCommands(["plan", "1password-environments"], { foreignNames: new Set(["1password-environments"]) })).toThrow(ISO_ERR);
+    expect(() => assertIsolatedMainBrainCommands(Array.from({ length: 25 }, (_, i) => `cmd-${i}`))).toThrow(ISO_ERR);
 
-    // Live fail-closed on foreign available_commands_update (matching host skill in fakeHome): session/prompt MUST NOT be sent!
-    const cleanState = tempDir("kulo-iso-live-");
-    const sent: Array<Record<string, unknown>> = [];
-    let spec!: ExternalAgentPipeOptions;
-    let finishExit!: (code: number) => void;
-    const exited = new Promise<number>((resolve) => { finishExit = resolve; });
+    const cleanState = useTempDir("kulo-iso-live-");
     const complete = vi.fn();
+    const foreignAcp = createFakeAcpPipe({ availableCommands: [{ name: "plan" }, { name: "1password-environments" }] });
+    await expect(launchMain({ stateDir: cleanState, homeDir: fakeHome, acp: foreignAcp, complete, request: runReq("main-conv-2", "req-iso-1", 2, "turn-iso-1", "blocked", cleanState) })).rejects.toThrow(ISO_ERR);
+    expect(foreignAcp.sent.some((m) => m.method === "session/prompt")).toBe(false);
+    expect(complete).toHaveBeenCalledWith("failed", expect.stringContaining(ISO_ERR));
 
-    await expect(
-      launchMainBrainAcpTurn({
-        stateDir: cleanState,
-        homeDir: fakeHome,
-        executable: process.execPath,
-        request: {
-          operation: "run",
-          binding: { kind: "antigravity", envId: "local" },
-          taskId: "main-conv-2",
-          runEpoch: 1,
-          requestId: "req-iso-1",
-          prompt: "must not reach prompt",
-          cwd: cleanState,
-          readOnly: true,
-          allowSubagents: false,
-          timeoutMs: 10_000,
-          mainBrain: {
-            mode: "main_brain",
-            conversationId: 2,
-            turnToken: "turn-iso-1",
-            agentName: "kulo-main",
-          },
-        },
-        pipe: async (opts) => {
-          spec = opts;
-          return {
-            write(data: string) {
-              for (const line of data.split("\n")) {
-                if (!line.trim()) continue;
-                const msg = JSON.parse(line) as Record<string, unknown>;
-                sent.push(msg);
-                const id = msg.id as number | undefined;
-                if (msg.method === "initialize" && id !== undefined) {
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    id,
-                    result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } } },
-                  })}\n`));
-                } else if (msg.method === "session/new" && id !== undefined) {
-                  spec.onStdout(Buffer.from(`${JSON.stringify({
-                    jsonrpc: "2.0",
-                    method: "session/update",
-                    params: {
-                      sessionId: "s-dirty",
-                      update: {
-                        sessionUpdate: "available_commands_update",
-                        availableCommands: [{ name: "plan" }, { name: "1password-environments" }],
-                      },
-                    },
-                  })}\n`));
-                  spec.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "s-dirty", configOptions: [] } })}\n`));
-                }
-              }
-            },
-            close() { finishExit(0); },
-            exited,
-          };
-        },
-        toolHandler: async () => ({ ok: true }),
-        event: () => {},
-        session: () => {},
-        submitted: () => {},
-        complete,
-      }),
-    ).rejects.toThrow(MAIN_BRAIN_ISOLATION_ERROR_CODE);
+    const missingState = useTempDir("kulo-iso-missing-");
+    const noCmdsAcp = createFakeAcpPipe({ availableCommands: false });
+    await expect(launchMain({ stateDir: missingState, homeDir: fakeHome, availableCommandsTimeoutMs: 120, acp: noCmdsAcp, request: runReq("main-conv-3", "req-iso-missing", 3, "turn-iso-missing", "missing", missingState) })).rejects.toThrow(ISO_ERR);
+    expect(noCmdsAcp.sent.some((m) => m.method === "session/prompt")).toBe(false);
 
-    expect(sent.some((m) => m.method === "session/prompt")).toBe(false);
-    expect(complete).toHaveBeenCalledWith("failed", expect.stringContaining(MAIN_BRAIN_ISOLATION_ERROR_CODE));
-
-    // P1-6: Fail closed if session/new NEVER emits available_commands_update within grace window!
-    const missingCmdState = tempDir("kulo-iso-missing-");
-    const sentMissing: Array<Record<string, unknown>> = [];
-    await expect(
-      launchMainBrainAcpTurn({
-        stateDir: missingCmdState,
-        homeDir: fakeHome,
-        availableCommandsTimeoutMs: 120,
-        executable: process.execPath,
-        request: {
-          operation: "run",
-          binding: { kind: "antigravity", envId: "local" },
-          taskId: "main-conv-3",
-          runEpoch: 1,
-          requestId: "req-iso-missing",
-          prompt: "must fail closed when commands missing",
-          cwd: missingCmdState,
-          readOnly: true,
-          allowSubagents: false,
-          timeoutMs: 10_000,
-          mainBrain: { mode: "main_brain", conversationId: 3, turnToken: "turn-iso-missing", agentName: "kulo-main" },
-        },
-        pipe: async (opts) => {
-          let finishMissing!: (code: number) => void;
-          const exitedMissing = new Promise<number>((r) => { finishMissing = r; });
-          return {
-            write(data: string) {
-              for (const line of data.split("\n")) {
-                if (!line.trim()) continue;
-                const msg = JSON.parse(line) as Record<string, unknown>;
-                sentMissing.push(msg);
-                const id = msg.id as number | undefined;
-                if (msg.method === "initialize" && id !== undefined) {
-                  opts.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } } } })}\n`));
-                } else if (msg.method === "session/new" && id !== undefined) {
-                  opts.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "s-no-cmds", configOptions: [] } })}\n`));
-                }
-              }
-            },
-            close() { finishMissing(0); },
-            exited: exitedMissing,
-          };
-        },
-        toolHandler: async () => ({ ok: true }),
-        event: () => {},
-        session: () => {},
-        submitted: () => {},
-        complete: vi.fn(),
-      }),
-    ).rejects.toThrow(MAIN_BRAIN_ISOLATION_ERROR_CODE);
-    expect(sentMissing.some((m) => m.method === "session/prompt")).toBe(false);
-
-    // P1-6: session/resume skips waiting for available_commands_update and succeeds cleanly
     const resumeComplete = vi.fn();
-    const resumed = await launchMainBrainAcpTurn({
-      stateDir: missingCmdState,
-      homeDir: fakeHome,
-      availableCommandsTimeoutMs: 120,
-      executable: process.execPath,
-      request: {
-        operation: "run",
-        binding: { kind: "antigravity", envId: "local" },
-        taskId: "main-conv-3",
-        runEpoch: 2,
-        requestId: "req-iso-resume",
-        sessionId: "s-existing-1",
-        prompt: "resume turn without available_commands_update",
-        cwd: missingCmdState,
-        readOnly: true,
-        allowSubagents: false,
-        timeoutMs: 10_000,
-        mainBrain: { mode: "main_brain", conversationId: 3, turnToken: "turn-iso-resume", agentName: "kulo-main" },
-      },
-      pipe: async (opts) => {
-        let finishResume!: (code: number) => void;
-        const exitedResume = new Promise<number>((r) => { finishResume = r; });
-        return {
-          write(data: string) {
-            for (const line of data.split("\n")) {
-              if (!line.trim()) continue;
-              const msg = JSON.parse(line) as Record<string, unknown>;
-              const id = msg.id as number | undefined;
-              if (msg.method === "initialize" && id !== undefined) {
-                opts.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } } } })}\n`));
-              } else if (msg.method === "session/resume" && id !== undefined) {
-                opts.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "s-existing-1", configOptions: [] } })}\n`));
-              } else if (msg.method === "session/prompt" && id !== undefined) {
-                opts.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } })}\n`));
-              }
-            }
-          },
-          close() { finishResume(0); },
-          exited: exitedResume,
-        };
-      },
-      toolHandler: async () => ({ ok: true }),
-      event: () => {},
-      session: () => {},
-      submitted: () => {},
-      complete: resumeComplete,
+    const resumed = await launchMain({
+      stateDir: missingState, homeDir: fakeHome, availableCommandsTimeoutMs: 120,
+      acp: createFakeAcpPipe({ availableCommands: false }), complete: resumeComplete,
+      request: runReq("main-conv-3", "req-iso-resume", 3, "turn-iso-resume", "resume", missingState, { runEpoch: 2, sessionId: "s-existing-1" }),
     });
-    cleanups.push(async () => { resumed.driver.close(); await resumed.mcp.close(); });
-    await waitFor(() => (resumeComplete.mock.calls.length > 0 ? true : undefined));
+    registerCleanup(async () => {
+      resumed.driver.close();
+      await resumed.mcp.close();
+    });
+    await waitFor(() => (resumeComplete.mock.calls.length > 0 ? true : undefined), 4_000);
     expect(resumeComplete).toHaveBeenCalledWith("completed");
   });
 
-  it("validates main-brain MCP args, enforces auth, and forwards scopeKind:'main', conversationId, turnToken", async () => {
-    expect(validateMainBrainToolArguments("kulo_memory", { action: "recall", query: "火锅" })).toBe(true);
-    expect(validateMainBrainToolArguments("kulo_memory", { action: "retain", content: "周三吃火锅" })).toBe(true);
-    expect(validateMainBrainToolArguments("kulo_memory", { action: "retain" })).toBe(false);
-    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "fix bug", target_device: "macbook", read_only: true, attachments: ["att-1"] })).toBe(true);
-    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "fix bug", unknownKey: 1 })).toBe(false);
-    expect(validateMainBrainToolArguments("kulo_tasks", { action: "status" })).toBe(true);
-    expect(validateMainBrainToolArguments("kulo_tasks", { action: "stop", task_id: "t-1" })).toBe(true);
-    expect(validateMainBrainToolArguments("kulo_tasks", { action: "stop" })).toBe(false);
-    expect(validateMainBrainToolArguments("kulo_tasks", { action: "apply_staged", task_id: "t-1" })).toBe(false);
+  it("validates MCP args/auth, env guards, ExternalAgentService main-brain turns, and concurrent ACP steering", async () => {
+    for (const [tool, args, ok] of [
+      ["kulo_memory", { action: "recall", query: "火锅" }, true], ["kulo_memory", { action: "retain", content: "周三吃火锅" }, true],
+      ["kulo_memory", { action: "retain" }, false],
+      ["kulo_dispatch", { goal: "fix bug", target_device: "macbook", read_only: true, attachments: ["att-1"] }, true],
+      ["kulo_dispatch", { goal: "fix bug", unknownKey: 1 }, false],
+      ["kulo_tasks", { action: "status" }, true], ["kulo_tasks", { action: "stop", task_id: "t-1" }, true],
+      ["kulo_tasks", { action: "stop" }, false], ["kulo_tasks", { action: "apply_staged", task_id: "t-1" }, false],
+    ] as const) {
+      expect(validateMainBrainToolArguments(tool, args)).toBe(ok);
+    }
 
-    const calls: MainBrainMcpInvocation[] = [];
+    const mcpCalls: MainBrainMcpInvocation[] = [];
     const mcp = await startMainBrainMcp({
-      runId: "run-mcp-1",
-      taskId: "main-conv-42",
-      runEpoch: 3,
-      cwd: "/tmp/main-brain-workspace",
-      conversationId: 42,
-      turnToken: "turn-tok-42",
+      runId: "run-mcp-1", taskId: "main-conv-42", runEpoch: 3, cwd: "/tmp/main-brain-workspace", conversationId: 42, turnToken: "turn-tok-42",
       handler: async (inv) => {
-        calls.push(inv);
+        mcpCalls.push(inv);
         return { ok: true, echoed: inv.name };
       },
     });
-    cleanups.push(() => mcp.close());
-
-    const authHeader = mcp.server.headers[0]!.value;
-
-    // Missing auth -> 401
-    const unauth = await postJson(mcp.server.url, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    registerCleanup(() => mcp.close());
+    const auth = mcp.server.headers[0]!.value;
+    const unauth = await fetch(mcp.server.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
     expect(unauth.status).toBe(401);
+    const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+      callMcpJsonRpc(mcp.server.url, auth, { jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+    expect((((await rpc(2, "tools/list")).body.result as { tools: Array<{ name: string }> })?.tools ?? []).map((t) => t.name))
+      .toEqual(["kulo_memory", "kulo_dispatch", "kulo_tasks"]);
+    expect(((await rpc(3, "tools/call", { name: "kulo_tasks", arguments: { action: "stop" } })).body.error as { code?: number })?.code).toBe(-32602);
+    expect((await rpc(4, "tools/call", { name: "kulo_dispatch", arguments: { goal: "check repo", target_device: "macbook" } })).status).toBe(200);
+    expect(mcpCalls).toEqual([{
+      scopeKind: "main", runId: "run-mcp-1", taskId: "main-conv-42", runEpoch: 3, cwd: "/tmp/main-brain-workspace",
+      allowSubagents: false, conversationId: 42, turnToken: "turn-tok-42", name: "kulo_dispatch", args: { goal: "check repo", target_device: "macbook" },
+    }]);
 
-    // tools/list returns exactly the 3 Phase 1 tools
-    const listRes = await postJson(mcp.server.url, { jsonrpc: "2.0", id: 2, method: "tools/list" }, { authorization: authHeader });
-    expect(listRes.status).toBe(200);
-    const listedTools = ((listRes.body?.result as { tools: Array<{ name: string }> })?.tools ?? []).map((t) => t.name);
-    expect(listedTools).toEqual(["kulo_memory", "kulo_dispatch", "kulo_tasks"]);
-
-    // Invalid tool arguments -> JSON-RPC -32602
-    const badRes = await postJson(
-      mcp.server.url,
-      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "kulo_tasks", arguments: { action: "stop" } } },
-      { authorization: authHeader },
-    );
-    expect((badRes.body?.error as { code?: number })?.code).toBe(-32602);
-
-    // Valid tool call forwards scopeKind:"main", conversationId, turnToken
-    const okRes = await postJson(
-      mcp.server.url,
-      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "kulo_dispatch", arguments: { goal: "check repo", target_device: "macbook" } } },
-      { authorization: authHeader },
-    );
-    expect(okRes.status).toBe(200);
-    expect(calls).toEqual([
-      {
-        scopeKind: "main",
-        runId: "run-mcp-1",
-        taskId: "main-conv-42",
-        runEpoch: 3,
-        cwd: "/tmp/main-brain-workspace",
-        allowSubagents: false,
-        conversationId: 42,
-        turnToken: "turn-tok-42",
-        name: "kulo_dispatch",
-        args: { goal: "check repo", target_device: "macbook" },
-      },
-    ]);
-  });
-
-  it("validates protocol/env guards and runs main-brain turn through ExternalAgentService with streamingThinking + mainBrainToolHandler", async () => {
-    const req = {
-      operation: "run" as const,
-      binding: { kind: "antigravity" as const, envId: "local", executable: process.execPath },
-      taskId: "main-brain-conv-7",
-      runEpoch: 1,
-      requestId: "req-e2e-7",
-      prompt: "帮我记住暗号",
-      cwd: "/",
-      readOnly: true,
-      allowSubagents: false,
-      timeoutMs: 10_000,
-      mainBrain: {
-        mode: "main_brain" as const,
-        conversationId: 7,
-        turnToken: "turn-e2e-7",
-        systemPromptAppend: "ONLINE_DEVICES: macmini",
-        agentName: "kulo-main",
-      },
-    };
+    const req = runReq("main-brain-conv-7", "req-e2e-7", 7, "turn-e2e-7", "帮我记住暗号", "/", { systemPromptAppend: "ONLINE_DEVICES: macmini" });
     expect(isExternalAgentRequest(req)).toBe(true);
+    const baseTool = { requestId: "a".repeat(32), scopeKind: "main" as const, runId: "req-e2e-7", taskId: "main-brain-conv-7", runEpoch: 1, cwd: "/tmp", allowSubagents: false, conversationId: 7, turnToken: "turn-e2e-7" };
+    expect([
+      isValidExternalToolRequestMessage({ ...baseTool, name: "kulo_memory", args: { action: "recall", query: "x" } }),
+      isValidExternalToolRequestMessage({ ...baseTool, name: "kulo_task_report", args: {} }),
+      isValidExternalToolRequestMessage({ requestId: "a".repeat(32), runId: "req-e2e-7", taskId: "t-1", runEpoch: 1, cwd: "/tmp", allowSubagents: false, name: "kulo_dispatch", args: {} }),
+    ]).toEqual([true, false, false]);
 
-    // Tool request scope isolation validation
-    expect(isValidExternalToolRequestMessage({
-      requestId: "a".repeat(32),
-      scopeKind: "main",
-      runId: "req-e2e-7",
-      taskId: "main-brain-conv-7",
-      runEpoch: 1,
-      cwd: "/tmp",
-      allowSubagents: false,
-      conversationId: 7,
-      turnToken: "turn-e2e-7",
-      name: "kulo_memory",
-      args: { action: "recall", query: "x" },
-    })).toBe(true);
-    // Main scope MUST reject ticket-only tools, and ticket scope MUST reject main-only tools
-    expect(isValidExternalToolRequestMessage({
-      requestId: "a".repeat(32),
-      scopeKind: "main",
-      runId: "req-e2e-7",
-      taskId: "main-brain-conv-7",
-      runEpoch: 1,
-      cwd: "/tmp",
-      allowSubagents: false,
-      conversationId: 7,
-      turnToken: "turn-e2e-7",
-      name: "kulo_task_report",
-      args: {},
-    })).toBe(false);
-    expect(isValidExternalToolRequestMessage({
-      requestId: "a".repeat(32),
-      runId: "req-e2e-7",
-      taskId: "t-1",
-      runEpoch: 1,
-      cwd: "/tmp",
-      allowSubagents: false,
-      name: "kulo_dispatch",
-      args: {},
-    })).toBe(false);
-
-    // End-to-end ExternalAgentService run
-    const rootDir = tempDir("kulo-env-svc-");
-    const registry = new ProjectDirectoryRegistry({
-      deviceId: "local",
-      filePath: path.join(rootDir, ".kulo-env", "grants.json"),
-      scratchRoot: path.join(rootDir, "scratch"),
-    });
+    const rootDir = useTempDir("kulo-env-svc-");
     const receivedMainCalls: Array<MainBrainMcpInvocation & { envId: string }> = [];
     const ticketHandler = vi.fn(async () => ({ ticket: true }));
-
-    let spec!: ExternalAgentPipeOptions;
-    let finishExit!: (code: number) => void;
-    const exited = new Promise<number>((resolve) => { finishExit = resolve; });
-
-    const service = new ExternalAgentService({
-      envId: "local",
-      rootDir,
-      projectRegistry: registry,
-      toolHandler: ticketHandler,
+    const acp = createFakeAcpPipe({
+      sessionIdPrefix: "sess-e2e", availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }],
+      onTurn: async (turn) => {
+        if (turn.mcpUrl && turn.mcpAuth) {
+          await callMcpJsonRpc(turn.mcpUrl, turn.mcpAuth, { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "kulo_memory", arguments: { action: "retain", content: "暗号是蓝鲸" } } });
+        }
+        turn.emitThought("先记住暗号");
+        turn.emitText("记好啦");
+        setTimeout(() => turn.finish("end_turn"), 30);
+      },
+    });
+    const svc = new ExternalAgentService({
+      envId: "local", rootDir, projectRegistry: makeRegistry(rootDir), toolHandler: ticketHandler,
       mainBrainToolHandler: async (inv) => {
         receivedMainCalls.push(inv);
         return { ok: true, saved: true };
       },
-      pipeFactory: async (opts) => {
-        spec = opts;
-        return {
-          write(data: string) {
-            for (const line of data.split("\n")) {
-              if (!line.trim()) continue;
-              const msg = JSON.parse(line) as Record<string, unknown>;
-              const id = msg.id as number | undefined;
-              if (msg.method === "initialize" && id !== undefined) {
-                spec.onStdout(Buffer.from(`${JSON.stringify({
-                  jsonrpc: "2.0",
-                  id,
-                  result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } } },
-                })}\n`));
-              } else if (msg.method === "session/new" && id !== undefined) {
-                const mcpList = (msg.params as { mcpServers?: Array<{ url: string; headers: Array<{ name: string; value: string }> }> }).mcpServers ?? [];
-                const mcpInfo = mcpList[0];
-                spec.onStdout(Buffer.from(`${JSON.stringify({
-                  jsonrpc: "2.0",
-                  method: "session/update",
-                  params: { sessionId: "sess-e2e-7", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }] } },
-                })}\n`));
-                spec.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "sess-e2e-7", configOptions: [] } })}\n`));
-                if (mcpInfo) {
-                  void postJson(
-                    mcpInfo.url,
-                    { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "kulo_memory", arguments: { action: "retain", content: "暗号是蓝鲸" } } },
-                    { authorization: mcpInfo.headers[0]!.value },
-                  );
-                }
-              } else if (msg.method === "session/prompt" && id !== undefined) {
-                spec.onStdout(Buffer.from(`${JSON.stringify({
-                  jsonrpc: "2.0",
-                  method: "session/update",
-                  params: { sessionId: "sess-e2e-7", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "先记住暗号" } } },
-                })}\n`));
-                spec.onStdout(Buffer.from(`${JSON.stringify({
-                  jsonrpc: "2.0",
-                  method: "session/update",
-                  params: { sessionId: "sess-e2e-7", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "记好啦" } } },
-                })}\n`));
-                setTimeout(() => {
-                  spec.onStdout(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } })}\n`));
-                }, 40);
-              }
-            }
-          },
-          close() { finishExit(0); },
-          exited,
-        };
+      pipeFactory: acp.pipeFactory,
+    });
+    registerCleanup(() => svc.close());
+    expect(isExternalAgentResponse(await svc.request(req))).toBe(true);
+    const finalResp = await waitRunCompleted(svc, "req-e2e-7");
+    expect(isExternalAgentResponse(finalResp)).toBe(true);
+    expect(finalResp.run).toMatchObject({ state: "completed", sessionId: "sess-e2e-1", text: "记好啦", streamingThinking: "先记住暗号" });
+    expect(finalResp.run.events.some((ev) => ev.type === "thought" && ev.text === "先记住暗号")).toBe(true);
+    await waitFor(() => (receivedMainCalls.length > 0 ? true : undefined), 4_000);
+    expect(ticketHandler).not.toHaveBeenCalled();
+    expect(receivedMainCalls[0]).toMatchObject({ envId: "local", scopeKind: "main", conversationId: 7, turnToken: "turn-e2e-7", name: "kulo_memory", args: { action: "retain", content: "暗号是蓝鲸" } });
+
+    expect(isExternalAgentRequest({ operation: "steer", runId: "mb-steer-1", prompt: "插句话：1+1=?" })).toBe(true);
+    for (const bad of [{ operation: "steer", runId: "mb-steer-1", prompt: "" }, { operation: "steer", runId: "mb-steer-1", prompt: "bad\0text" }, { operation: "steer", runId: "__proto__", prompt: "hi" }, { operation: "steer", runId: "mb-steer-1", prompt: "hi", extra: 1 }]) {
+      expect(isExternalAgentRequest(bad)).toBe(false);
+    }
+
+    const steerDir = useTempDir("kulo-env-steer-");
+    const waitSessNew = deferred();
+    const waitP1 = deferred();
+    const steerAcp = createFakeAcpPipe({
+      sessionIdPrefix: "sess-steer", availableCommands: [{ name: "plan" }],
+      handlers: {
+        "session/new": async (_msg, pipe) => {
+          await waitSessNew.promise;
+          pipe.emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-steer-1", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "plan" }] } } });
+          return { sessionId: "sess-steer-1", configOptions: [] };
+        },
+      },
+      onTurn: (turn) => {
+        if (steerAcp.seenPrompts.length === 1) {
+          steerAcp.emitText("第一部分回答。", "sess-steer-1");
+          waitP1.resolve();
+        } else if (steerAcp.seenPrompts.length === 3) {
+          steerAcp.emitText("\n\n插话1和插话2一并答复。", "sess-steer-1");
+          turn.finish("end_turn");
+        }
       },
     });
-    cleanups.push(() => service.close());
+    const steerSvc = new ExternalAgentService({ envId: "local", rootDir: steerDir, projectRegistry: makeRegistry(steerDir), mainBrainToolHandler: async () => ({ ok: true }), pipeFactory: steerAcp.pipeFactory });
+    registerCleanup(() => steerSvc.close());
+    await steerSvc.request(runReq("main-brain-conv-9", "mb-steer-run-1", 9, "turn-steer-9", "第一句", "/"));
+    const steerDuringStartup = steerSvc.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "插话1" });
+    waitSessNew.resolve();
+    await waitP1.promise;
+    await steerDuringStartup;
+    await steerSvc.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "插话2" });
+    const steerDone = await waitRunCompleted(steerSvc, "mb-steer-run-1");
+    expect(steerAcp.seenPrompts).toEqual(["第一句", "插话1", "插话2"]);
+    expect(steerDone.run).toMatchObject({ state: "completed", text: "第一部分回答。\n\n插话1和插话2一并答复。" });
+    await expect(steerSvc.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "太晚了" })).rejects.toThrow(/no longer active/i);
+  });
+});
 
-    const startRes = await service.request(req);
-    expect(isExternalAgentResponse(startRes)).toBe(true);
+const fakeTicket = (id = "T-0001", status: TicketCardView["status"] = "queued") => ({
+  id, title: "Test task", role: "coder", roleLabel: "Coder", status, envId: "local",
+  executionDomain: "computer", workspaceDir: "/tmp/work", createdAt: 1, updatedAt: 1, accumulatedRunningMs: 0,
+}) as unknown as TicketCardView;
 
-    let finalResp = await service.request({ operation: "inspect", runId: "req-e2e-7" });
-    const deadline = Date.now() + 4000;
-    while (finalResp.type === "run" && finalResp.run.state !== "completed" && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 20));
-      finalResp = await service.request({ operation: "inspect", runId: "req-e2e-7" });
+const makeInv = (over: Partial<MainBrainMcpInvocation & { envId: string }> = {}): MainBrainMcpInvocation & { envId: string } => ({
+  scopeKind: "main", envId: "local", runId: "run-1", taskId: "main-brain-conv-5", runEpoch: 1,
+  cwd: "/tmp/main-brain-workspace", allowSubagents: false, conversationId: 5, turnToken: "turn-tok-valid",
+  name: "kulo_tasks", args: { action: "status" }, ...over,
+});
+
+function createDispatchHarness(over: Partial<MainBrainMcpDispatchDeps> = {}) {
+  const active: MainBrainAuthorizedTurn = { conversationId: 5, topicId: "topic-5", envId: "local", inputEntryIds: [41, 42], markPrivateHealth: vi.fn() };
+  const dispatchSpy = vi.fn<MainBrainMcpDispatchDeps["dispatchTicketForModel"]>(async () => ({ ticket: fakeTicket("T-0042", "queued") }));
+  const stopSpy = vi.fn<MainBrainMcpDispatchDeps["stopTicket"]>(async (id) => fakeTicket(id, "stopped"));
+  const listSpy = vi.fn<MainBrainMcpDispatchDeps["listTickets"]>(async () => ({ tickets: [fakeTicket("T-0042", "running")] }));
+  const recallSpy = vi.fn<MainBrainMcpDispatchDeps["memoryRecall"]>(async () => ({ items: [{ text: "Prefers dark mode" }] }));
+  const retainSpy = vi.fn<MainBrainMcpDispatchDeps["memoryRetain"]>(async () => ({ ok: true }));
+  const historySpy = vi.fn<MainBrainMcpDispatchDeps["historySearch"]>(async () => ({ hits: [{ entryId: 12, text: "Earlier note" }] }));
+  const deps: MainBrainMcpDispatchDeps = {
+    authorizeToolCall: vi.fn(({ envId, conversationId, turnToken }) =>
+      envId === active.envId && conversationId === active.conversationId && turnToken === "turn-tok-valid" ? active : undefined),
+    dispatchTicketForModel: dispatchSpy, stopTicket: stopSpy, listTickets: listSpy,
+    memoryRecall: recallSpy, memoryRetain: retainSpy, historySearch: historySpy,
+    redact: (text) => text.replaceAll("TOP_SECRET_CONN_VALUE", "[已隐藏]"), ...over,
+  };
+  const handle = createMainBrainMcpDispatcher(deps);
+  const call = (name: MainBrainMcpInvocation["name"], args: Record<string, unknown>) => handle(makeInv({ name, args }));
+  return { deps, dispatchSpy, stopSpy, listSpy, recallSpy, retainSpy, historySpy, handle, call };
+}
+
+describe("MainBrain MCP Dispatcher (main-brain-mcp-dispatch)", () => {
+  it("enforces scope/turn auth, maps dispatch/memory/tasks with originTurn, blocks secrets, redacts output, and caps size", async () => {
+    const { handle, call, deps, dispatchSpy, stopSpy, listSpy, recallSpy, retainSpy, historySpy } = createDispatchHarness();
+    for (const bad of [
+      makeInv({ turnToken: "expired-token" }), makeInv({ envId: "macbook" }),
+      makeInv({ conversationId: 999 }), makeInv({ scopeKind: "ticket" as unknown as "main" }),
+    ]) {
+      await rejCode(handle(bad), "main_brain_scope_invalid");
     }
-
-    expect(isExternalAgentResponse(finalResp)).toBe(true);
-    expect(finalResp.type).toBe("run");
-    if (finalResp.type === "run") {
-      expect(finalResp.run.state).toBe("completed");
-      expect(finalResp.run.sessionId).toBe("sess-e2e-7");
-      expect(finalResp.run.text).toBe("记好啦");
-      expect(finalResp.run.streamingThinking).toBe("先记住暗号");
-      expect(finalResp.run.events.some((ev) => ev.type === "thought" && ev.text === "先记住暗号")).toBe(true);
-    }
-
-    // Verify mainBrainToolHandler (NOT ticketHandler) received the MCP call
-    await waitFor(() => (receivedMainCalls.length > 0 ? true : undefined));
-    expect(ticketHandler).not.toHaveBeenCalled();
-    expect(receivedMainCalls[0]).toMatchObject({
-      envId: "local",
-      scopeKind: "main",
-      conversationId: 7,
-      turnToken: "turn-e2e-7",
-      name: "kulo_memory",
-      args: { action: "retain", content: "暗号是蓝鲸" },
+    const authOf = (envId: string, inputEntryIds: number[]) => createMainBrainMcpDispatcher({
+      ...deps, authorizeToolCall: () => ({ conversationId: 5, topicId: "topic-5", envId, inputEntryIds, markPrivateHealth: noop }),
     });
+    await rejCode(authOf("other-env", [41])(makeInv()), "main_brain_scope_invalid");
+    await rejCode(authOf("local", [])(makeInv()), "main_brain_scope_invalid");
+    await rejCode(handle(makeInv({ name: "kulo_apply_staged" as unknown as MainBrainMcpInvocation["name"] })), "main_brain_tool_unknown");
+    expect(listSpy).not.toHaveBeenCalled();
+
+    const dRes = await call("kulo_dispatch", {
+      goal: "Run tests\nNo regressions", target_device: "macbook", project_id: "proj-1",
+      agent: "codex-main", read_only: true, scope: "packages/hub/src", acceptance: "passes", attachments: ["att_1", "att_2"],
+    });
+    const passed: DispatchTicketInput = dispatchSpy.mock.calls[0]![0];
+    expect([passed.originToolTaskId, passed.originConversationId, isTrustedManualDispatch(passed), isModelDispatch(passed)]).toEqual([undefined, 5, false, true]);
+    expect(passed).toMatchObject({
+      originTurn: { conversationId: 5, inputEntryIds: [41, 42] }, title: "Run tests",
+      envId: "macbook", projectId: "proj-1", role: "codex-main", workspaceMode: "read_only",
+      scope: "packages/hub/src", acceptance: "passes", attachmentIds: ["att_1", "att_2"],
+    });
+    expect(dRes).toMatchObject({ ticket: { id: "T-0042" } });
+    await rejCode(call("kulo_dispatch", { goal: "Sneak", workspaceMode: "direct" }), "invalid_main_brain_tool_arguments");
+
+    expect(await call("kulo_memory", { action: "recall", query: "theme", budget: "low" })).toEqual({ items: [{ text: "Prefers dark mode" }] });
+    expect(recallSpy).toHaveBeenCalledWith("theme", "low");
+    expect(await call("kulo_memory", { action: "history_search", query: "deploy" })).toEqual({ hits: [{ entryId: 12, text: "Earlier note" }] });
+    expect(historySpy).toHaveBeenCalledWith(5, "deploy");
+    expect(await call("kulo_memory", { action: "retain", content: "Concise summaries." })).toEqual({ ok: true });
+    expect(retainSpy).toHaveBeenCalledWith("Concise summaries.");
+    for (const secret of ["token TOP_SECRET_CONN_VALUE", "key sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"]) {
+      await rejCode(call("kulo_memory", { action: "retain", content: secret }), "main_brain_memory_secret");
+    }
+    expect(retainSpy).toHaveBeenCalledTimes(1);
+
+    expect(await call("kulo_tasks", { action: "status" })).toMatchObject({ tickets: [{ id: "T-0042" }] });
+    expect(listSpy).toHaveBeenCalledWith(5, undefined);
+    expect(await call("kulo_tasks", { action: "status", task_id: "T-0042" })).toBeDefined();
+    expect(listSpy).toHaveBeenCalledWith(5, "T-0042");
+    await rejCode(call("kulo_tasks", { action: "stop" }), "invalid_main_brain_tool_arguments");
+    expect(await call("kulo_tasks", { action: "stop", task_id: "T-0042" })).toMatchObject({ ticket: { id: "T-0042", status: "stopped" } });
+    expect([stopSpy.mock.calls[0]![0], stopSpy.mock.calls[0]![3] as StopTicketOrigin])
+      .toEqual(["T-0042", { conversationId: 5, originTurn: { conversationId: 5, inputEntryIds: [41, 42] } }]);
+    for (const badAct of ["apply_staged", "approve", "close", "steer", "delete"]) {
+      await rejCode(call("kulo_tasks", { action: badAct, task_id: "T-0042" }), "main_brain_task_action_denied");
+    }
+
+    const capped = createDispatchHarness({
+      memoryRecall: async () => ({ note: "leaked TOP_SECRET_CONN_VALUE here" }),
+      historySearch: async () => ({ blob: "中".repeat(MAIN_BRAIN_MCP_RESULT_MAX_BYTES) }),
+    });
+    expect(await capped.call("kulo_memory", { action: "recall", query: "t" })).toEqual({ note: "leaked [已隐藏] here" });
+    await expect(capped.call("kulo_memory", { action: "history_search", query: "huge" })).rejects.toBeInstanceOf(MainBrainMcpDispatchError);
+    await rejCode(capped.call("kulo_memory", { action: "history_search", query: "huge" }), "main_brain_result_too_large");
+  });
+});
+
+const agClient = (envId: string, models: ExternalClientConnection["models"]): ExternalClientConnection =>
+  ({ id: `antigravity:${envId}`, kind: "antigravity", envId, verifiedAt: 1, models, updatedAt: 1 });
+const codexClient = (envId = "local"): ExternalClientConnection =>
+  ({ id: `codex:${envId}`, kind: "codex", envId, verifiedAt: 1, models: [{ id: "gpt-5.4", name: "GPT-5.4", efforts: EFF4 }], updatedAt: 1 });
+
+function baseSettingsDoc() {
+  const doc = KuloSettingsDoc.definition.initial();
+  doc.initialized = true;
+  doc.roles = { coder: { id: "coder", label: "Coder", whenToUse: "Impl", prompt: "Work.", enabled: true, readOnly: false, allowSubagents: false, thinkingLevel: "auto" } };
+  doc.model = {
+    baseUrl: "https://api.openai.com/v1", apiMode: "openai-responses", defaultProvider: "api-openai", defaultModel: "gpt-5",
+    thinkingLevel: "high", contextWindow: 256_000,
+    compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 24_000, backgroundTokens: 32_768 },
+    customProviders: [
+      { id: "api-openai", name: "OpenAI API", api: "openai-responses", baseUrl: "https://api.openai.com/v1", models: [{ id: "gpt-4o-mini", name: "GPT-4o mini" }, { id: "gpt-5", name: "GPT-5" }] },
+      { id: "api-anthropic", name: "Claude API", api: "anthropic-messages", baseUrl: "https://api.anthropic.com", models: [{ id: "claude-sonnet-4", name: "Claude Sonnet 4" }] },
+    ],
+    gatewayDisabled: true,
+  };
+  return doc;
+}
+
+describe("mainBrain settings backend & Web provider options", () => {
+  const multiClients: Record<string, ExternalClientConnection> = {
+    "codex:local": codexClient(),
+    "antigravity:linux": agClient("linux", [{ id: NEON, name: "Gemini 4 Neon", efforts: EFF3 }, { id: CARBON, name: "Gemini 4 Carbon", efforts: EFF3 }]),
+    "antigravity:macmini": agClient("macmini", [
+      { id: NEON, name: "Gemini 4 Neon", efforts: EFF4, isDefault: true },
+      { id: OPUS, name: "Claude Opus 5.5", efforts: EFF3 },
+      { id: FAST, name: "Fast", effortCapability: "unsupported" },
+    ]),
+  };
+
+  it("parses, validates, persists, rolls back, clears, and tolerates detached mainBrain configs (B1)", () => {
+    const pCfg = parseMainBrainConfig;
+    const vCfg = validateMainBrainConfig;
+    expect([pCfg(undefined), pCfg(null)]).toEqual([undefined, undefined]);
+    expect(pCfg({ provider: " acp:antigravity ", modelId: " gemini-4-neon ", thinkingLevel: " xhigh " })).toEqual(mb(NEON, "xhigh"));
+    expect(pCfg({ provider: AG_PROV, modelId: NEON })).toEqual(mb());
+    for (const bad of [
+      AG_PROV, [], mb("gpt-5", "medium", "openai"), mb("gpt-5", "medium", "acp:codex"),
+      mb(""), mb("   "), mb("bad\nmodel"), mb(NEON, ""), mb(NEON, "auto"), mb(NEON, "bad level!"),
+      { provider: AG_PROV, modelId: NEON, thinkingLevel: null }, { ...mb(NEON, "high"), extra: true },
+    ]) {
+      expect(() => pCfg(bad)).toThrow(SettingsUpdateError);
+    }
+
+    const valid = mb(NEON, "xhigh") as { provider: "acp:antigravity"; modelId: string; thinkingLevel: string };
+    expect(() => vCfg(valid, undefined)).toThrow(AG_ERR);
+    expect(() => vCfg(valid, { "codex:local": codexClient() })).toThrow(AG_ERR);
+    expect(() => vCfg(valid, { "antigravity:local": agClient("local", []) })).not.toThrow();
+    for (const ok of [valid, mb(CARBON, "high"), mb(FAST, "off")]) expect(() => vCfg(ok as typeof valid, multiClients)).not.toThrow();
+    for (const [bad, msg] of [[mb("missing-model"), "Antigravity 客户端中不存在模型"], [mb(CARBON, "xhigh"), "不支持思考强度"], [mb(FAST, "high"), "不支持思考强度"]] as const) {
+      expect(() => vCfg(bad as typeof valid, multiClients)).toThrow(msg);
+    }
+
+    const doc = baseSettingsDoc();
+    doc.externalClients = multiClients;
+    const upd = (patch: Record<string, unknown>) => applySettingsBlockUpdate(doc, "model", doc.revisions.model, patch);
+    expect(() => upd({ defaultProvider: AG_PROV, defaultModel: NEON })).toThrow(SettingsUpdateError);
+    const revBefore = doc.globalRevision;
+    upd({ mainBrain: valid });
+    expect(doc.model).toMatchObject({ mainBrain: valid, defaultProvider: "api-openai", defaultModel: "gpt-5", thinkingLevel: "high" });
+    expect(toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model.value.mainBrain).toEqual(valid);
+
+    const rehydrated = structuredClone(doc);
+    hydrateSettingsFromConfig(rehydrated, resolveHubConfig({ stateDir: "/tmp/kulo-test" }));
+    expect(rehydrated.model).toMatchObject({ mainBrain: valid, defaultProvider: "api-openai", defaultModel: "gpt-5" });
+    expect(doc.globalRevision).toBe(revBefore + 1);
+    const rolled = structuredClone(doc);
+    rollbackSettingsToSnapshot(rolled, doc.globalRevision, rolled.globalRevision);
+    expect([rolled.model.mainBrain, rolled.model.defaultProvider, rolled.model.defaultModel]).toEqual([undefined, "api-openai", "gpt-5"]);
+
+    upd({ mainBrain: null });
+    expect([doc.model.mainBrain, doc.model.defaultProvider]).toEqual([undefined, "api-openai"]);
+    upd({ mainBrain: mb(CARBON, "high") });
+    upd({ defaultProvider: "api-anthropic", defaultModel: "claude-sonnet-4", thinkingLevel: "medium" });
+    expect(doc.model).toMatchObject({ defaultProvider: "api-anthropic", defaultModel: "claude-sonnet-4" });
+    expect(doc.model.mainBrain).toBeUndefined();
+
+    upd({ mainBrain: mb() });
+    delete doc.externalClients;
+    const detachedView = toPublicSettingsView(doc, "/tmp/kulo-id");
+    expect(detachedView.blocks.model.value.mainBrain?.modelId).toBe(NEON);
+    hydrateSettingsFromConfig(doc, resolveHubConfig({ stateDir: "/tmp/kulo-test" }));
+    upd({ ...detachedView.blocks.model.value, contextWindow: 128_000 });
+    expect(doc.model).toMatchObject({ contextWindow: 128_000, mainBrain: { modelId: NEON } });
+    expect(() => upd({ mainBrain: mb(NEON, "high") })).toThrow(AG_ERR);
+    upd({ mainBrain: null, defaultProvider: "api-openai", defaultModel: "gpt-5" });
+    expect(doc.model.mainBrain).toBeUndefined();
   });
 
-  it("validates operation:'steer' and handles native ACP concurrent session/prompt steering (both while running and while starting)", async () => {
-    expect(isExternalAgentRequest({ operation: "steer", runId: "mb-steer-1", prompt: "插句话：1+1=?" })).toBe(true);
-    expect(isExternalAgentRequest({ operation: "steer", runId: "mb-steer-1", prompt: "" })).toBe(false);
-    expect(isExternalAgentRequest({ operation: "steer", runId: "mb-steer-1", prompt: "bad\0text" })).toBe(false);
-    expect(isExternalAgentRequest({ operation: "steer", runId: "__proto__", prompt: "hi" })).toBe(false);
-    expect(isExternalAgentRequest({ operation: "steer", runId: "mb-steer-1", prompt: "hi", extra: 1 })).toBe(false);
+  it("aggregates one Web provider group and builds clean bidirectional model patches", () => {
+    const doc = baseSettingsDoc();
+    doc.externalClients = multiClients;
+    const apiVal = toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model.value;
+    const apiGroups = buildProviderModelGroups(apiVal, []);
+    expect([buildAntigravityMainBrainGroup(undefined), buildAntigravityMainBrainGroup({ "codex:local": codexClient() })]).toEqual([undefined, undefined]);
+    expect(withMainBrainProviderGroup(apiGroups, { "codex:local": codexClient() })).toEqual(apiGroups);
+    expect(buildAntigravityMainBrainGroup(undefined, mb() as never))
+      .toEqual({ providerId: MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, label: MAIN_BRAIN_ANTIGRAVITY_LABEL, models: [] });
 
-    const rootDir = tempDir("kulo-env-steer-");
-    const registry = new ProjectDirectoryRegistry({
-      deviceId: "local",
-      filePath: path.join(rootDir, ".kulo-env", "grants.json"),
-      scratchRoot: path.join(rootDir, "scratch"),
-    });
+    const group = buildAntigravityMainBrainGroup(multiClients)!;
+    expect(group).toMatchObject({ providerId: AG_PROV, label: "Antigravity" });
+    expect(group.models.map((m) => m.id)).toEqual([NEON, CARBON, OPUS, FAST]);
+    const neon = group.models.find((m) => m.id === NEON)!;
+    expect([neon.supportedThinkingLevels, neon.thinkingLevels?.map((l) => l.id), neon.thinkingLevels?.map((l) => l.value)]).toEqual([EFF4, EFF4, EFF4]);
+    expect(group.models.find((m) => m.id === OPUS)!.supportedThinkingLevels).toEqual(EFF3);
+    expect(group.models.find((m) => m.id === FAST)).toMatchObject({ reasoning: false, supportedThinkingLevels: ["off"] });
 
-    const receivedPrompts: string[] = [];
-    let releaseSessionNew!: () => void;
-    const waitSessionNew = new Promise<void>((r) => { releaseSessionNew = r; });
-    let pendingPromptIds: number[] = [];
-    let emitOnStdout!: (payload: unknown) => void;
-    let prompt1Seen!: () => void;
-    const waitPrompt1Seen = new Promise<void>((r) => { prompt1Seen = r; });
+    expect(pickDefaultMainBrainModel(group.models, multiClients)?.id).toBe(NEON);
+    const nonDef = { "antigravity:macmini": agClient("macmini", [{ id: OPUS, name: "Claude Opus 5.5", efforts: EFF3 }, { id: NEON, name: "Gemini 4 Neon", efforts: EFF4 }]) };
+    expect(pickDefaultMainBrainModel(buildAntigravityMainBrainGroup(nonDef)!.models, nonDef)?.id).toBe(NEON);
 
-    const service = new ExternalAgentService({
-      envId: "local",
-      rootDir,
-      projectRegistry: registry,
-      mainBrainToolHandler: async () => ({ ok: true }),
-      pipeFactory: async (opts) => {
-        let finishExit!: (code: number) => void;
-        const exited = new Promise<number>((resolve) => { finishExit = resolve; });
-        emitOnStdout = (payload: unknown) => opts.onStdout(Buffer.from(`${JSON.stringify(payload)}\n`));
-        return {
-          write(data: string) {
-            for (const line of data.split("\n")) {
-              if (!line.trim()) continue;
-              const msg = JSON.parse(line) as Record<string, unknown>;
-              const id = msg.id as number | undefined;
-              if (msg.method === "initialize" && id !== undefined) {
-                emitOnStdout({
-                  jsonrpc: "2.0",
-                  id,
-                  result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } } },
-                });
-              } else if (msg.method === "session/new" && id !== undefined) {
-                void waitSessionNew.then(() => {
-                  emitOnStdout({
-                    jsonrpc: "2.0",
-                    method: "session/update",
-                    params: { sessionId: "sess-steer-1", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "plan" }] } },
-                  });
-                  emitOnStdout({ jsonrpc: "2.0", id, result: { sessionId: "sess-steer-1", configOptions: [] } });
-                });
-              } else if (msg.method === "session/prompt" && id !== undefined) {
-                const blocks = ((msg.params as { prompt?: Array<{ text?: string }> })?.prompt ?? []);
-                const promptText = blocks.map((b) => b.text ?? "").join("");
-                receivedPrompts.push(promptText);
-                // Mirror real agy: when a concurrent session/prompt arrives, resolve the previous RPC with end_turn immediately!
-                if (pendingPromptIds.length > 0) {
-                  const prevId = pendingPromptIds.shift()!;
-                  emitOnStdout({ jsonrpc: "2.0", id: prevId, result: { stopReason: "end_turn" } });
-                }
-                pendingPromptIds.push(id);
-                if (receivedPrompts.length === 1) {
-                  emitOnStdout({
-                    jsonrpc: "2.0",
-                    method: "session/update",
-                    params: { sessionId: "sess-steer-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "第一部分回答。" } } },
-                  });
-                  prompt1Seen();
-                } else if (receivedPrompts.length === 3) {
-                  emitOnStdout({
-                    jsonrpc: "2.0",
-                    method: "session/update",
-                    params: { sessionId: "sess-steer-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\n插话1和插话2一并答复。" } } },
-                  });
-                  const latestId = pendingPromptIds.pop()!;
-                  emitOnStdout({ jsonrpc: "2.0", id: latestId, result: { stopReason: "end_turn" } });
-                }
-              }
-            }
-          },
-          close() { finishExit(0); },
-          exited,
-        };
-      },
-    });
-    cleanups.push(() => service.close());
+    const persist = (patch: Record<string, unknown>) => {
+      const cur = toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model;
+      applySettingsBlockUpdate(doc, "model", cur.revision, {
+        ...cur.value, defaultProvider: selectedDefaultProvider(cur.value), contextWindow: cur.value.contextWindow ?? 256_000,
+        customProviders: cur.value.customProviders ?? [], ...patch,
+      });
+      return toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model.value;
+    };
 
-    await service.request({
-      operation: "run",
-      binding: { kind: "antigravity", envId: "local", executable: process.execPath },
-      taskId: "main-brain-conv-9",
-      runEpoch: 1,
-      requestId: "mb-steer-run-1",
-      prompt: "第一句",
-      cwd: "/",
-      readOnly: true,
-      allowSubagents: false,
-      timeoutMs: 10_000,
-      mainBrain: { mode: "main_brain", conversationId: 9, turnToken: "turn-steer-9", agentName: "kulo-main" },
-    });
+    let cur = apiVal;
+    let groups = withMainBrainProviderGroup(buildProviderModelGroups(cur, []), doc.externalClients, cur.mainBrain);
+    expect(resolveActiveMainModelSelection(cur)).toEqual({ providerId: "api-openai", modelId: "gpt-5", thinkingLevel: "high", isMainBrain: false });
 
-    // Steer #1 arrives while session/new is STILL starting -> waits cleanly for driver attachment!
-    const steerDuringStartup = service.request({
-      operation: "steer",
-      runId: "mb-steer-run-1",
-      prompt: "插话1（启动期间到达）",
-    });
-    releaseSessionNew();
-    await waitPrompt1Seen;
-    await steerDuringStartup;
+    const toAg = buildMainProviderChangePatch(cur, AG_PROV, groups, doc.externalClients);
+    expect(toAg).toEqual({ mainBrain: mb(NEON, "high") });
+    expect(["defaultProvider" in toAg!, "defaultModel" in toAg!]).toEqual([false, false]);
+    cur = persist(toAg!);
+    expect(resolveActiveMainModelSelection(cur)).toEqual({ providerId: AG_PROV, modelId: NEON, thinkingLevel: "high", isMainBrain: true });
 
-    // Steer #2 arrives while running -> hands off again and triggers final completion!
-    await service.request({
-      operation: "steer",
-      runId: "mb-steer-run-1",
-      prompt: "插话2（运行期间到达）",
-    });
+    cur = persist(buildMainThinkingChangePatch(cur, "xhigh"));
+    expect([cur.mainBrain?.thinkingLevel, cur.thinkingLevel]).toEqual(["xhigh", "high"]);
 
-    let finalResp = await service.request({ operation: "inspect", runId: "mb-steer-run-1" });
-    const deadline = Date.now() + 4000;
-    while (finalResp.type === "run" && finalResp.run.state !== "completed" && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 20));
-      finalResp = await service.request({ operation: "inspect", runId: "mb-steer-run-1" });
-    }
+    groups = withMainBrainProviderGroup(buildProviderModelGroups(cur, []), doc.externalClients, cur.mainBrain);
+    const modPatch = buildMainModelChangePatch(cur, OPUS, groups);
+    expect(modPatch).toEqual({ mainBrain: mb(OPUS) });
+    cur = persist(modPatch!);
+    expect(cur).toMatchObject({ defaultProvider: "api-openai", defaultModel: "gpt-5" });
 
-    expect(receivedPrompts).toEqual(["第一句", "插话1（启动期间到达）", "插话2（运行期间到达）"]);
-    expect(finalResp.type === "run" && finalResp.run.state).toBe("completed");
-    expect(finalResp.type === "run" && finalResp.run.text).toBe("第一部分回答。\n\n插话1和插话2一并答复。");
+    const back = buildMainProviderChangePatch(cur, "api-openai", groups, doc.externalClients);
+    expect(back).toEqual({ mainBrain: null, defaultProvider: "api-openai", defaultModel: "gpt-5", thinkingLevel: "high" });
+    cur = persist(back!);
+    expect([cur.mainBrain, resolveActiveMainModelSelection(cur).isMainBrain]).toEqual([undefined, false]);
 
-    // Steer after completion MUST reject cleanly so Hub can handle the race
-    await expect(
-      service.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "太晚了" }),
-    ).rejects.toThrow(/no longer active/i);
+    cur = persist(buildMainProviderChangePatch(cur, AG_PROV, groups, doc.externalClients)!);
+    cur = persist(buildMainProviderChangePatch(cur, "api-anthropic", groups, doc.externalClients)!);
+    expect([cur.mainBrain, cur.defaultProvider, cur.defaultModel]).toEqual([undefined, "api-anthropic", "claude-sonnet-4"]);
+
+    cur = persist(buildMainProviderChangePatch(cur, AG_PROV, groups, doc.externalClients)!);
+    cur = persist(buildMainProviderChangePatch(cur, "", groups, doc.externalClients)!);
+    expect([cur.mainBrain, cur.defaultProvider, cur.defaultModel]).toEqual([undefined, "", ""]);
+
+    const emptyAg = { "antigravity:local": agClient("local", []) };
+    expect(buildMainProviderChangePatch(apiVal, AG_PROV, withMainBrainProviderGroup(buildProviderModelGroups(apiVal, []), emptyAg), emptyAg)).toBeNull();
   });
 });

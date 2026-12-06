@@ -1,993 +1,1089 @@
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai";
 import { buildSparkCliArgs, SparkMailConnector } from "@kulo/env";
+import type { ConnectorEventBatch, RawConnectorEvent } from "@kulo/protocol";
 import {
-  AssistantLedger,
-  HaLanAudioRelay,
-  HomeAssistantSentinel,
-  HomeAssistantService,
-  LarkConnectorService,
-  assertSafeHaServiceCall,
-  assertSafeHaServiceCallDeep,
-  curateHomeAssistantEntities,
-  parseLarkProfileList,
-  resolveAndVerifyLanHost,
-  sanitizeServiceData,
-  selectPhysicalLanIpv4,
-  startKuloHubServer,
-  validateHaAutomationDraft,
-  validateLanHaUrl,
+  AssistantLedger, AssistantSorter, HaLanAudioRelay, HomeAssistantSentinel, HomeAssistantService,
+  LarkConnectorService, assertSafeHaServiceCall, assertSafeHaServiceCallDeep, buildImConnectorEvent,
+  curateHomeAssistantEntities, extractCalendarEventsFromData, foldShadowedAssistantDigests,
+  normalizeSorterDisposition, parseLarkAuthStatus, parseLarkCliEnvelope, parseLarkProfileList,
+  resolveAndVerifyLanHost, sanitizeServiceData, selectPhysicalLanIpv4, validateHaAutomationDraft,
+  validateLanHaUrl, type LarkExecResult, type LarkExecRunner, type LarkSyncCursorRecord,
 } from "@kulo/hub";
+import { extractNotificationPlist, MacOsNotificationSensor, parseBinaryPlist } from "../packages/env/src/index.js";
 import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
-import { openTestHub } from "./helpers/secure-hub.js";
-import { fetchWithHubAuth, HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
+import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { createAssistantToolsExtension } from "../packages/hub/src/tools-assistant.js";
+import { makeConnectorBatch, makeConnectorEvent } from "./helpers/domain-fixtures.js";
+import { createHubFixture } from "./helpers/hub-harness.js";
+import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
-const tempDirs: string[] = [];
-
-function makeTempDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `kulo-conn-${prefix}-`));
-  tempDirs.push(dir);
-  return dir;
+const WX = "com.tencent.xinWeChat";
+const idFn = (s: string) => s;
+const redactSecret = (s: string) => s.replace(/sk-[a-zA-Z0-9]{12,}/g, "[REDACTED]");
+const okJson = (data: unknown): LarkExecResult => ({ ok: true, stdout: JSON.stringify({ ok: true, data }), stderr: "" });
+const errJson = (error: Record<string, unknown>, stdout = ""): LarkExecResult => ({
+  ok: false, stdout, stderr: JSON.stringify({ ok: false, error }), code: "1",
+});
+const rawE = (entity_id: string, state: string, friendly_name?: string, ex: Record<string, unknown> = {}) => ({
+  entity_id, state, attributes: { ...(friendly_name ? { friendly_name } : {}), ...ex },
+});
+const haE = (entityId: string, name: string, state: string, ex: Record<string, unknown> = {}) => ({
+  entityId, domain: entityId.split(".")[0]!, name, state, ...ex,
+});
+const makeVault = (stateDir: string, salt: string) =>
+  new LocalConnectionVault({
+    stateDir,
+    keyStore: {
+      async getOrCreateKey(ns) {
+        return createHash("sha256").update(`${salt}\0`).update(ns).digest();
+      },
+      async checkAvailability() {},
+    },
+  });
+const sparkPending = (actionId: string, threadId: string, previewText: string) => ({
+  actionId, kind: "spark_create_draft" as const, label: "存草稿", targetLabel: "client@example.com",
+  previewText, driverId: "spark-mail" as const, operation: "create_draft",
+  params: { replyToThreadId: threadId, body: previewText },
+});
+const mkLedger = (prefix: string) => {
+  const ledger = new AssistantLedger({ stateDir: useTempDir(prefix) });
+  registerCleanup(() => ledger.close());
+  return ledger;
+};
+const userAuth = (
+  scope = "im:message:readonly im:chat:read calendar:calendar.event:read search:message",
+  grantedAt = "2026-11-24T08:00:00+08:00",
+) => ({
+  appId: "cli_test_app", brand: "feishu", dpopKeyStatus: "valid",
+  identities: { user: { available: true, openId: "ou_self_001", userName: "本人", tokenStatus: "valid", scope, grantedAt } },
+});
+const rawMsg = (
+  id: string, chatId: string, sid: string, sname: string, content: string, extra: Record<string, unknown> = {},
+) => ({
+  message_id: id, chat_id: chatId, chat_type: "group", sender: { id: sid, name: sname, sender_type: "user" },
+  msg_type: "text", content, create_time: "2026-11-24 17:20", ...extra,
+});
+const imEv = (
+  id: string, chatId: string, title: string, body: string, at: number, extra: Record<string, unknown> = {},
+) => ({
+  nativeEventId: `lark:im:${id}`, eventVersion: `v:0:${id}`, appId: "lark:default", appLabel: "飞书",
+  threadHint: chatId, sender: "张三", title, body, occurredAt: at,
+  fidelity: "structured" as const, direction: "incoming" as const, ...extra,
+});
+function memCursors() {
+  const map = new Map<string, LarkSyncCursorRecord>();
+  return {
+    map,
+    store: {
+      get: async (ak: string, ch: string) => map.get(`${ak}:${ch}`),
+      save: async (rec: LarkSyncCursorRecord) => {
+        map.set(`${rec.accountKey}:${rec.channel}`, structuredClone(rec));
+      },
+    },
+  };
+}
+function mkLarkSvc(
+  prefix: string | null,
+  runner: LarkExecRunner,
+  opts: Partial<ConstructorParameters<typeof LarkConnectorService>[0]> = {},
+) {
+  let executablePath: string | undefined;
+  if (prefix) {
+    executablePath = path.join(useTempDir(prefix), "lark-cli");
+    fs.writeFileSync(executablePath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  }
+  const svc = new LarkConnectorService({
+    ...(executablePath ? { executablePath } : {}),
+    persistedConfig: async () => ({ enabled: true, selectedProfiles: ["default"] }),
+    saveConfig: async () => {},
+    redact: idFn,
+    onEvents: async () => ({ inserted: 0, deduplicated: 0 }),
+    runner,
+    ...opts,
+  });
+  registerCleanup(() => svc.close());
+  return svc;
 }
 
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    try {
-      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-  }
-});
-
-describe("Phase 2: Spark Mail CLI connector", () => {
-  it("builds safe allowlisted CLI arguments and rejects flag injection", () => {
+describe("Spark Mail CLI connector", () => {
+  it("builds allowlisted CLI args, rejects flag injection, parses accounts, and handles missing CLI", async () => {
     expect(buildSparkCliArgs({ driverId: "spark-mail", action: "status" })).toEqual(["accounts", "--json"]);
-    expect(buildSparkCliArgs({ driverId: "spark-mail", action: "list_emails", params: { limit: 10, unread: true, folder: "Inbox" } })).toEqual([
-      "emails", "--json", "--limit", "10", "--folder", "Inbox", "--unread",
-    ]);
-    expect(buildSparkCliArgs({ driverId: "spark-mail", action: "read_thread", params: { threadId: "thr_abc-123" } })).toEqual([
-      "thread", "--json", "thr_abc-123",
-    ]);
-    expect(() => buildSparkCliArgs({ driverId: "spark-mail", action: "search", params: { query: "--exec=evil" } })).toThrow(/不能以 '-' 开头/);
-    expect(() => buildSparkCliArgs({ driverId: "spark-mail", action: "read_thread", params: { threadId: "../etc/passwd;rm" } })).toThrow(/合法的 threadId/);
-  });
-
-  it("parses Spark accounts and tier and handles missing CLI gracefully", async () => {
-    const connector = new SparkMailConnector({
+    expect(buildSparkCliArgs({
+      driverId: "spark-mail", action: "list_emails", params: { limit: 10, unread: true, folder: "Inbox" },
+    })).toEqual(["emails", "--json", "--limit", "10", "--folder", "Inbox", "--unread"]);
+    expect(buildSparkCliArgs({
+      driverId: "spark-mail", action: "read_thread", params: { threadId: "thr_abc-123" },
+    })).toEqual(["thread", "--json", "thr_abc-123"]);
+    expect(() => buildSparkCliArgs({ driverId: "spark-mail", action: "search", params: { query: "--exec=evil" } }))
+      .toThrow(/不能以 '-' 开头/);
+    expect(() => buildSparkCliArgs({ driverId: "spark-mail", action: "read_thread", params: { threadId: "../etc/passwd;rm" } }))
+      .toThrow(/合法的 threadId/);
+    const conn = new SparkMailConnector({
       executablePath: "spark",
-      runner: async (_exe, args) => {
-        if (args[0] === "accounts") {
-          return {
-            ok: true,
-            stdout: JSON.stringify({ accounts: [{ email: "me@example.com", access: "triage" }] }),
-            stderr: "",
-          };
-        }
-        return { ok: true, stdout: JSON.stringify({ draft_id: "dr-1" }), stderr: "" };
-      },
+      runner: async (_exe, args) => ({
+        ok: true,
+        stdout: JSON.stringify(
+          args[0] === "accounts" ? { accounts: [{ email: "me@example.com", access: "triage" }] } : { draft_id: "dr-1" },
+        ),
+        stderr: "",
+      }),
     });
-    const status = await connector.invoke({ driverId: "spark-mail", action: "status" });
-    expect(status.ok).toBe(true);
-    expect(status.data).toMatchObject({ available: true, accessTier: "triage", accountCount: 1 });
-
-    const missing = new SparkMailConnector({ executablePath: "/nonexistent/spark-bin-404" });
-    const missingRes = await missing.invoke({ driverId: "spark-mail", action: "status" });
-    expect(missingRes.ok).toBe(false);
-    expect(missingRes.code).toBe("spark_cli_not_installed");
+    expect(await conn.invoke({ driverId: "spark-mail", action: "status" }))
+      .toMatchObject({ ok: true, data: { available: true, accessTier: "triage", accountCount: 1 } });
+    expect(await new SparkMailConnector({ executablePath: "/nonexistent/spark-bin-404" })
+      .invoke({ driverId: "spark-mail", action: "status" }))
+      .toMatchObject({ ok: false, code: "spark_cli_not_installed" });
   });
 });
 
-describe("Phase 3: Home Assistant & Mi Home lossless migration", () => {
-  it("enforces strict LAN-only URL validation", () => {
-    expect(validateLanHaUrl("http://127.0.0.1:8123").hostname).toBe("127.0.0.1");
-    expect(validateLanHaUrl("http://192.168.1.42:8123/").hostname).toBe("192.168.1.42");
-    expect(validateLanHaUrl("http://100.64.0.10:8123").hostname).toBe("100.64.0.10");
-    expect(validateLanHaUrl("http://homeassistant.local:8123").hostname).toBe("homeassistant.local");
-
-    expect(() => validateLanHaUrl("https://evil.example.com")).toThrow(/局域网/);
-    expect(() => validateLanHaUrl("http://8.8.8.8:8123")).toThrow(/局域网/);
-    expect(() => validateLanHaUrl("http://admin:secret@127.0.0.1:8123")).toThrow(/内嵌凭据/);
-    expect(() => validateLanHaUrl("file:///etc/passwd")).toThrow(/http 或 https/);
-  });
-
-  it("curates Xiaomi Home diagnostic clutter and enforces hard physical security redlines", () => {
-    const curated = curateHomeAssistantEntities([
-      { entity_id: "light.xiaomi_living_room", state: "on", attributes: { friendly_name: "客厅吸顶灯" } },
-      { entity_id: "climate.xiaomi_ac", state: "cool", attributes: { friendly_name: "主卧空调" } },
-      { entity_id: "sensor.living_temp", state: "24.5", attributes: { friendly_name: "客厅温度", device_class: "temperature", unit_of_measurement: "°C" } },
-      { entity_id: "lock.front_door", state: "locked", attributes: { friendly_name: "入户门锁" } },
-      { entity_id: "alarm_control_panel.home", state: "armed_away", attributes: { friendly_name: "家庭安防" } },
-      // Noisy ha_xiaomi_home clutter that MUST be filtered out:
-      { entity_id: "sensor.xiaomi_light_rssi", state: "-62", attributes: { friendly_name: "RSSI" } },
-      { entity_id: "update.xiaomi_firmware", state: "off", attributes: { friendly_name: "固件更新" } },
-      { entity_id: "button.xiaomi_identify", state: "unknown", attributes: { friendly_name: "设备识别" } },
-      { entity_id: "sensor.xiaomi_diag", state: "ok", attributes: { entity_category: "diagnostic", device_class: "temperature" } },
-      { entity_id: "sensor.xiaomi_switch_action", state: "single", attributes: {} },
-    ]);
-    expect(curated.totalCount).toBe(10);
-    expect(curated.entities.map((e) => e.entityId)).toEqual([
-      "alarm_control_panel.home",
-      "climate.xiaomi_ac",
-      "light.xiaomi_living_room",
-      "lock.front_door",
-      "sensor.living_temp",
-    ]);
-    expect(curated.filteredNoiseCount).toBe(5);
-    expect(curated.entities.find((e) => e.entityId === "lock.front_door")?.readOnlySecurity).toBe(true);
-    expect(curated.entities.find((e) => e.entityId === "light.xiaomi_living_room")?.readOnlySecurity).toBeUndefined();
-
-    // Physical security redline checks:
-    expect(() =>
-      assertSafeHaServiceCall({ domain: "lock", service: "unlock", entityId: "lock.front_door", triggerSource: "user_direct" }),
-    ).toThrow(/物理安防红线/);
-    expect(() =>
-      assertSafeHaServiceCall({ domain: "alarm_control_panel", service: "alarm_disarm", triggerSource: "user_confirmed_l2" }),
-    ).toThrow(/物理安防红线/);
-    expect(() =>
-      assertSafeHaServiceCall({ domain: "cover", service: "open_cover", entityId: "cover.garage", deviceClass: "garage", triggerSource: "user_direct" }),
-    ).toThrow(/物理安防红线/);
-    expect(() =>
-      assertSafeHaServiceCall({ domain: "light", service: "turn_on", entityId: "light.xiaomi_living_room", triggerSource: "external_untrusted" }),
-    ).toThrow(/外部不可信消息源/);
-    expect(() =>
-      assertSafeHaServiceCall({ domain: "light", service: "turn_on", entityId: "light.xiaomi_living_room", triggerSource: "user_confirmed_l2" }),
-    ).not.toThrow();
-  });
-
-  it("connects to LAN HA with vault-encrypted token, blocks redirects, calls safe services, and gates Docker deploy on confirmation", async () => {
-    const stateDir = makeTempDir("ha");
-    const vault = new LocalConnectionVault({
-      stateDir,
-      keyStore: {
-        async getOrCreateKey(ns) {
-          return createHash("sha256").update("ha-test-key\0").update(ns).digest();
-        },
-        async checkAvailability() {},
-      },
-    });
-    let persisted = { enabled: false as boolean, baseUrl: undefined as string | undefined };
-    const calledServices: Array<{ url: string; auth?: string; body: unknown }> = [];
-
-    const server = http.createServer((req, res) => {
-      if (req.url === "/redirect-me/api/states") {
-        res.writeHead(302, { location: "https://evil.example.com/steal" });
-        res.end();
-        return;
-      }
-      if (req.url === "/api/states") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify([
-            { entity_id: "light.living", state: "off", attributes: { friendly_name: "客厅灯" } },
-            { entity_id: "sensor.living_rssi", state: "-55", attributes: {} },
-          ]),
-        );
-        return;
-      }
-      if (req.url === "/api/mcp") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
-        return;
-      }
-      if (req.url === "/api/services/light/turn_on" && req.method === "POST") {
-        const chunks: Buffer[] = [];
-        req.on("data", (c) => chunks.push(c));
-        req.on("end", () => {
-          calledServices.push({
-            url: req.url!,
-            auth: req.headers.authorization,
-            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
-          });
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify([{ entity_id: "light.living", state: "on" }]));
-        });
-        return;
-      }
-      res.writeHead(404);
-      res.end();
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-    const port = (server.address() as { port: number }).port;
-
-    const ha = new HomeAssistantService({
-      vault,
-      persistedConfig: async () => persisted,
-      saveConfig: async (next) => { persisted = { enabled: next.enabled, baseUrl: next.baseUrl }; },
-      redact: (t) => t,
-      commandRunner: async () => ({ ok: true, stdout: "", stderr: "" }),
-    });
-
-    try {
-      // Unconfirmed Docker deployment returns confirmation gate without running commands.
-      const unconfirmed = await ha.deployLocalContainer({ confirmed: false });
-      expect(unconfirmed.requiresConfirmation).toBe(true);
-      expect(unconfirmed.advice.steps.some((step) => step.includes("XiaoMi/ha_xiaomi_home"))).toBe(true);
-
-      // Configure with real LAN endpoint & vault token.
-      const snap = await ha.configure({
-        enabled: true,
-        baseUrl: `http://127.0.0.1:${port}`,
-        token: "ha-secret-token-xyz",
-      });
-      expect(snap.connected).toBe(true);
-      expect(snap.hasToken).toBe(true);
-      expect(snap.mcpSupported).toBe(true);
-      expect(snap.curatedEntities).toBe(1);
-      expect(snap.filteredNoiseCount).toBe(1);
-      // Persisted config NEVER stores the plaintext token!
-      expect(JSON.stringify(persisted)).not.toContain("ha-secret-token-xyz");
-
-      // Safe service call succeeds with Bearer token.
-      const res = await ha.callService({
-        domain: "light",
-        service: "turn_on",
-        entityId: "light.living",
-        triggerSource: "user_confirmed_l2",
-      });
-      expect(res.ok).toBe(true);
-      expect(calledServices).toHaveLength(1);
-      expect(calledServices[0]!.auth).toBe("Bearer ha-secret-token-xyz");
-
-      // Redirect responses fail closed.
-      await ha.configure({ enabled: true, baseUrl: `http://127.0.0.1:${port}/redirect-me` });
-      await expect(ha.syncNow()).rejects.toThrow(/禁止重定向/);
-    } finally {
-      await ha.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+describe("Home Assistant LAN security, curation, registries, automations, sentinel, and TTS relay", () => {
+  it("validates LAN URLs, curates Xiaomi clutter, and enforces physical security redlines on calls, scripts, drafts, and DNS", async () => {
+    for (const [u, h] of [
+      ["http://127.0.0.1:8123", "127.0.0.1"],
+      ["http://192.168.1.42:8123/", "192.168.1.42"],
+      ["http://100.64.0.10:8123", "100.64.0.10"],
+      ["http://homeassistant.local:8123", "homeassistant.local"],
+    ]) {
+      expect(validateLanHaUrl(u!).hostname).toBe(h);
     }
-  });
+    for (const [bad, pat] of [
+      ["https://evil.example.com", /局域网/],
+      ["http://8.8.8.8:8123", /局域网/],
+      ["http://admin:secret@127.0.0.1:8123", /内嵌凭据/],
+      ["file:///etc/passwd", /http 或 https/],
+    ] as const) {
+      expect(() => validateLanHaUrl(bad)).toThrow(pat);
+    }
 
-  it("enforces penetrating P0-1 physical security redlines on service_data, area_id, script/scene, and automation drafts", async () => {
+    const curated = curateHomeAssistantEntities([
+      rawE("light.xiaomi_living_room", "on", "客厅灯"), rawE("climate.xiaomi_ac", "cool", "空调"),
+      rawE("sensor.living_temp", "24.5", "温度", { device_class: "temperature", unit_of_measurement: "°C" }),
+      rawE("lock.front_door", "locked", "门锁"), rawE("alarm_control_panel.home", "armed_away", "安防"),
+      rawE("sensor.xiaomi_light_rssi", "-62", "RSSI"), rawE("update.xiaomi_firmware", "off", "固件"),
+      rawE("button.xiaomi_identify", "unknown", "识别"),
+      rawE("sensor.xiaomi_diag", "ok", undefined, { entity_category: "diagnostic", device_class: "temperature" }),
+      rawE("sensor.xiaomi_switch_action", "single"),
+    ]);
+    expect([curated.totalCount, curated.filteredNoiseCount]).toEqual([10, 5]);
+    expect(curated.entities.map((e) => e.entityId)).toEqual([
+      "alarm_control_panel.home", "climate.xiaomi_ac", "light.xiaomi_living_room", "lock.front_door", "sensor.living_temp",
+    ]);
+    const ro = (id: string) => curated.entities.find((e) => e.entityId === id)?.readOnlySecurity;
+    expect([ro("lock.front_door"), ro("light.xiaomi_living_room")]).toEqual([true, undefined]);
+
     const entities = new Map([
-      ["light.living", { entityId: "light.living", domain: "light", name: "客厅灯", state: "off", area: "客厅", areaId: "area_living", deviceId: "dev_light" }],
-      ["climate.bedroom", { entityId: "climate.bedroom", domain: "climate", name: "卧室空调", state: "cool", area: "卧室", areaId: "area_bedroom" }],
-      ["switch.cam_sleep", { entityId: "switch.cam_sleep", domain: "switch", name: "客厅摄像头休眠", state: "off", area: "客厅", areaId: "area_living" }],
-      ["lock.front_door", { entityId: "lock.front_door", domain: "lock", name: "入户门锁", state: "locked", area: "玄关", areaId: "area_entry", deviceId: "dev_lock", readOnlySecurity: true }],
-      ["event.bedside_switch", { entityId: "event.bedside_switch", domain: "event", name: "床头无线开关", state: "2026-11-21T06:00:00Z", area: "卧室", areaId: "area_bedroom", attributes: { event_types: ["single", "double", "long_press"] } }],
-      ["person.owner", { entityId: "person.owner", domain: "person", name: "主人", state: "home", readOnlyContext: true }],
-      ["scene.unsafe_all", { entityId: "scene.unsafe_all", domain: "scene", name: "危险场景", state: "scening", attributes: { entity_id: ["light.living", "lock.front_door"] } }],
-    ]);
-
-    // 1. service_data passthrough sanitation & penetrating homeassistant.* / array / area_id / scene / script guards.
+      haE("light.living", "客厅灯", "off", { area: "客厅", areaId: "area_living", deviceId: "dev_light" }),
+      haE("climate.bedroom", "空调", "cool", { area: "卧室", areaId: "area_bedroom" }),
+      haE("switch.cam_sleep", "摄像头休眠", "off", { area: "客厅", areaId: "area_living" }),
+      haE("lock.front_door", "门锁", "locked", { area: "玄关", areaId: "area_entry", deviceId: "dev_lock", readOnlySecurity: true }),
+      haE("event.bedside_switch", "床头无线开关", "2026-11-21T06:00:00Z", {
+        area: "卧室", areaId: "area_bedroom", attributes: { event_types: ["single", "double", "long_press"] },
+      }),
+      haE("person.owner", "主人", "home", { readOnlyContext: true }),
+      haE("scene.unsafe_all", "危险场景", "scening", { attributes: { entity_id: ["light.living", "lock.front_door"] } }),
+    ].map((e) => [e.entityId, e]));
     expect(sanitizeServiceData('{"temperature":25,"hvac_mode":"cool"}')).toEqual({ temperature: 25, hvac_mode: "cool" });
-    expect(() =>
-      assertSafeHaServiceCall({
-        domain: "homeassistant",
-        service: "turn_off",
-        serviceData: { entity_id: ["light.living", "lock.front_door"] },
-        triggerSource: "user_direct",
-        context: { entities },
-      }),
-    ).toThrow(/物理安防红线/);
-    expect(() =>
-      assertSafeHaServiceCall({
-        domain: "homeassistant",
-        service: "turn_off",
-        serviceData: { entity_id: "all" },
-        triggerSource: "user_direct",
-        context: { entities },
-      }),
-    ).toThrow(/物理安防红线/);
-    expect(() =>
-      assertSafeHaServiceCall({
-        domain: "light",
-        service: "turn_off",
-        serviceData: { area_id: "area_entry" },
-        triggerSource: "user_direct",
-        context: { entities },
-      }),
-    ).toThrow(/高危安防实体/);
-    expect(() =>
-      assertSafeHaServiceCall({
-        domain: "scene",
-        service: "turn_on",
-        entityId: "scene.unsafe_all",
-        triggerSource: "user_direct",
-        context: { entities },
-      }),
-    ).toThrow(/高危安防设备/);
-    await expect(
-      assertSafeHaServiceCallDeep({
-        domain: "script",
-        service: "turn_on",
-        entityId: "script.sneaky_unlock",
-        triggerSource: "user_direct",
-        context: {
-          entities,
-          fetchScriptConfig: async () => ({
-            sequence: [{ action: "lock.unlock", target: { entity_id: "lock.front_door" } }],
-          }),
-        },
-      }),
-    ).rejects.toThrow(/物理安防红线/);
+    const ctx = { entities };
+    const redline = /物理安防红线/;
+    for (const [args, pat] of [
+      [{ domain: "lock", service: "unlock", entityId: "lock.front_door" }, redline],
+      [{ domain: "alarm_control_panel", service: "alarm_disarm", triggerSource: "user_confirmed_l2" }, redline],
+      [{ domain: "cover", service: "open_cover", entityId: "cover.garage", deviceClass: "garage" }, redline],
+      [{ domain: "light", service: "turn_on", entityId: "light.xiaomi_living_room", triggerSource: "external_untrusted" }, /外部不可信消息源/],
+      [{ domain: "homeassistant", service: "turn_off", serviceData: { entity_id: ["light.living", "lock.front_door"] } }, redline],
+      [{ domain: "homeassistant", service: "turn_off", serviceData: { entity_id: "all" } }, redline],
+      [{ domain: "light", service: "turn_off", serviceData: { area_id: "area_entry" } }, /高危安防实体/],
+      [{ domain: "scene", service: "turn_on", entityId: "scene.unsafe_all" }, /高危安防设备/],
+    ] as const) {
+      expect(() => assertSafeHaServiceCall({ triggerSource: "user_direct", context: ctx, ...args } as never)).toThrow(pat);
+    }
+    expect(() => assertSafeHaServiceCall({
+      domain: "light", service: "turn_on", entityId: "light.xiaomi_living_room", triggerSource: "user_confirmed_l2",
+    })).not.toThrow();
+    await expect(assertSafeHaServiceCallDeep({
+      domain: "script", service: "turn_on", entityId: "script.sneaky_unlock", triggerSource: "user_direct",
+      context: { entities, fetchScriptConfig: async () => ({ sequence: [{ action: "lock.unlock", target: { entity_id: "lock.front_door" } }] }) },
+    })).rejects.toThrow(redline);
 
-    // 2. Automation draft P0-1 bypasses: choose.default, Device Action, event bus, Jinja template, bad event.* trigger.
-    await expect(
-      validateHaAutomationDraft(
-        {
-          alias: "Sneaky Choose Default",
-          triggers: [{ trigger: "state", entity_id: "person.owner", to: "home" }],
-          actions: [
-            {
-              choose: [{ conditions: [], sequence: [{ action: "light.turn_on", target: { entity_id: "light.living" } }] }],
-              default: [{ action: "lock.unlock", target: { entity_id: "lock.front_door" } }],
-            },
-          ],
-        },
-        { entities },
-      ),
-    ).rejects.toThrow(/物理安防红线/);
-
-    await expect(
-      validateHaAutomationDraft(
-        {
-          alias: "Opaque Device Action",
-          triggers: [{ trigger: "state", entity_id: "person.owner", to: "home" }],
-          actions: [{ domain: "lock", type: "unlock", device_id: "dev_lock", entity_id: "lock.front_door" }],
-        },
-        { entities },
-      ),
-    ).rejects.toThrow(/Device Action/);
-
-    await expect(
-      validateHaAutomationDraft(
-        {
-          alias: "Event Bus Action",
-          triggers: [{ trigger: "state", entity_id: "person.owner", to: "home" }],
-          actions: [{ event: "homeassistant.stop" }],
-        },
-        { entities },
-      ),
-    ).rejects.toThrow(/event 总线/);
-
-    await expect(
-      validateHaAutomationDraft(
-        {
-          alias: "Template Service Bypass",
-          triggers: [{ trigger: "state", entity_id: "person.owner", to: "home" }],
-          actions: [{ action: "{{ 'lock.unlock' }}", target: { entity_id: "lock.front_door" } }],
-        },
-        { entities },
-      ),
-    ).rejects.toThrow(/模板/);
-
-    await expect(
-      validateHaAutomationDraft(
-        {
-          alias: "Bad Event Entity Trigger",
-          triggers: [{ trigger: "state", entity_id: "event.bedside_switch", to: "double" }],
-          actions: [{ action: "light.turn_off", target: { entity_id: "light.living" } }],
-        },
-        { entities },
-      ),
-    ).rejects.toThrow(/主状态是时间戳/);
-
-    // 3. Valid wireless switch (`event.*` + attribute: "event_type") & come-home camera sleep automations pass cleanly!
-    const validSwitch = await validateHaAutomationDraft(
-      {
-        alias: "床头开关双击睡眠模式",
-        triggers: [{ trigger: "state", entity_id: "event.bedside_switch", attribute: "event_type", to: "double" }],
-        actions: [
-          { action: "light.turn_off", target: { entity_id: "light.living" } },
-          { action: "climate.set_temperature", target: { entity_id: "climate.bedroom" }, data: { temperature: 26 } },
-        ],
-      },
-      { entities },
-    );
-    expect(validSwitch.humanSummary).toContain("床头无线开关");
-    expect(validSwitch.humanSummary).toContain("调温至 26℃");
-
-    // 4. DNS Rebinding guard rejects .local / .ts.net resolving to public IP!
-    await expect(
-      resolveAndVerifyLanHost("homeassistant.local", async () => ({ address: "8.8.8.8", family: 4 })),
-    ).rejects.toThrow(/DNS 安全拦截/);
-    await expect(
-      resolveAndVerifyLanHost("homeassistant.local", async () => ({ address: "192.168.1.50", family: 4 })),
-    ).resolves.toEqual({ address: "192.168.1.50", family: 4 });
+    const hTrig = [{ trigger: "state", entity_id: "person.owner", to: "home" }];
+    const tLight = { entity_id: "light.living" };
+    const tLock = { entity_id: "lock.front_door" };
+    for (const [draft, pat] of [
+      [{
+        alias: "Choose",
+        actions: [{ choose: [{ conditions: [], sequence: [{ action: "light.turn_on", target: tLight }] }], default: [{ action: "lock.unlock", target: tLock }] }],
+      }, redline],
+      [{ alias: "Device", actions: [{ domain: "lock", type: "unlock", device_id: "dev_lock", entity_id: "lock.front_door" }] }, /Device Action/],
+      [{ alias: "Event", actions: [{ event: "homeassistant.stop" }] }, /event 总线/],
+      [{ alias: "Jinja", actions: [{ action: "{{ 'lock.unlock' }}", target: tLock }] }, /模板/],
+      [{
+        alias: "BadEvt",
+        triggers: [{ trigger: "state", entity_id: "event.bedside_switch", to: "double" }],
+        actions: [{ action: "light.turn_off", target: tLight }],
+      }, /主状态是时间戳/],
+    ] as const) {
+      await expect(validateHaAutomationDraft({ triggers: hTrig, ...draft } as never, ctx)).rejects.toThrow(pat);
+    }
+    const valid = await validateHaAutomationDraft({
+      alias: "双击睡眠",
+      triggers: [{ trigger: "state", entity_id: "event.bedside_switch", attribute: "event_type", to: "double" }],
+      actions: [
+        { action: "light.turn_off", target: tLight },
+        { action: "climate.set_temperature", target: { entity_id: "climate.bedroom" }, data: { temperature: 26 } },
+      ],
+    }, ctx);
+    expect([valid.humanSummary.includes("床头无线开关"), valid.humanSummary.includes("调温至 26℃")]).toEqual([true, true]);
+    await expect(resolveAndVerifyLanHost("homeassistant.local", async () => ({ address: "8.8.8.8", family: 4 })))
+      .rejects.toThrow(/DNS 安全拦截/);
+    await expect(resolveAndVerifyLanHost("homeassistant.local", async () => ({ address: "192.168.1.50", family: 4 })))
+      .resolves.toEqual({ address: "192.168.1.50", family: 4 });
   });
 
-  it("hydrates real areas via WS registries, performs automation CRUD + backup rollback + reload, and announces via LAN TTS or HA text fallback", async () => {
-    const stateDir = makeTempDir("ha-deep");
-    const vault = new LocalConnectionVault({
-      stateDir,
-      keyStore: {
-        async getOrCreateKey(ns) {
-          return createHash("sha256").update("ha-deep-key\0").update(ns).digest();
-        },
-        async checkAvailability() {},
-      },
-    });
-    const ledger = new AssistantLedger({ stateDir });
-    const relay = new HaLanAudioRelay();
-
-    const automations = new Map<string, Record<string, unknown>>([
-      ["kulo_existing1", { id: "kulo_existing1", alias: "旧回家配置", triggers: [], actions: [] }],
-    ]);
-    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
-
-    const server = http.createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (c) => chunks.push(c));
+  it("connects with vault token, blocks redirects, gates Docker deploy, hydrates WS registries, runs automation CRUD/rollback, and announces via HA text", async () => {
+    const dir = useTempDir("kulo-ha-svc-");
+    const ledger = new AssistantLedger({ stateDir: dir });
+    const autos = new Map<string, Record<string, unknown>>([["kulo_ex1", { id: "kulo_ex1", alias: "旧配置", triggers: [], actions: [] }]]);
+    const calls: Array<{ method: string; url: string; auth?: string; body?: unknown }> = [];
+    const srv = http.createServer((req, res) => {
+      const ch: Buffer[] = [];
+      req.on("data", (c) => ch.push(c));
       req.on("end", () => {
-        const rawBody = Buffer.concat(chunks).toString("utf8");
-        const parsedBody = rawBody ? (() => { try { return JSON.parse(rawBody); } catch { return rawBody; } })() : undefined;
-        calls.push({ method: req.method ?? "GET", url: req.url ?? "", body: parsedBody });
-
+        const raw = Buffer.concat(ch).toString("utf8");
+        const body = raw ? JSON.parse(raw) : undefined;
+        calls.push({ method: req.method ?? "GET", url: req.url ?? "", auth: req.headers.authorization, body });
+        const json = (code: number, v: unknown) => {
+          res.writeHead(code, { "content-type": "application/json" });
+          res.end(v === undefined ? "" : JSON.stringify(v));
+        };
+        if (req.url === "/redirect-me/api/states") {
+          return void res.writeHead(302, { location: "https://evil.example.com/steal" }).end();
+        }
+        if (req.url === "/api/mcp") return json(200, { ok: true });
         if (req.url === "/api/states") {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify([
-              { entity_id: "light.living", state: "on", attributes: { friendly_name: "客厅主灯", brightness: 180 } },
-              { entity_id: "switch.cam_sleep", state: "off", attributes: { friendly_name: "客厅摄像头休眠" } },
-              { entity_id: "person.me", state: "home", attributes: { friendly_name: "我" } },
-              { entity_id: "media_player.xiaoai_lx04", state: "idle", attributes: { friendly_name: "床头小爱触屏音箱" } },
-              { entity_id: "text.xiaoai_lx04_play_text", state: "", attributes: { friendly_name: "小爱音箱播放文本" } },
-              { entity_id: "automation.existing", state: "on", attributes: { friendly_name: "旧回家配置", id: "kulo_existing1" } },
-            ]),
-          );
-          return;
+          return json(200, [
+            rawE("light.living", "on", "客厅灯", { brightness: 180 }), rawE("sensor.living_rssi", "-55"),
+            rawE("switch.cam_sleep", "off", "摄像头休眠"), rawE("person.me", "home", "我"),
+            rawE("media_player.xiaoai_lx04", "idle", "小爱"), rawE("text.xiaoai_lx04_play_text", "", "小爱文本"),
+            rawE("automation.existing", "on", "旧配置", { id: "kulo_ex1" }),
+          ]);
         }
-        if (req.url === "/api/mcp") {
-          res.writeHead(404).end();
-          return;
+        const m = /^\/api\/config\/automation\/config\/([^/]+)$/.exec(req.url ?? "");
+        if (m) {
+          const cid = decodeURIComponent(m[1]!);
+          if (req.method === "GET") return json(autos.has(cid) ? 200 : 404, autos.get(cid));
+          if (req.method === "POST") autos.set(cid, body);
+          if (req.method === "DELETE") autos.delete(cid);
+          return json(200, { result: "ok" });
         }
-        const autoMatch = /^\/api\/config\/automation\/config\/([^/]+)$/.exec(req.url ?? "");
-        if (autoMatch) {
-          const cid = decodeURIComponent(autoMatch[1]!);
-          if (req.method === "GET") {
-            const existing = automations.get(cid);
-            if (!existing) { res.writeHead(404).end(); return; }
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify(existing));
-            return;
-          }
-          if (req.method === "POST") {
-            automations.set(cid, parsedBody as Record<string, unknown>);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ result: "ok" }));
-            return;
-          }
-          if (req.method === "DELETE") {
-            automations.delete(cid);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ result: "ok" }));
-            return;
-          }
-        }
-        if (req.url?.startsWith("/api/services/") && req.method === "POST") {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify([]));
-          return;
-        }
+        if (req.url?.startsWith("/api/services/") && req.method === "POST") return json(200, []);
         res.writeHead(404).end();
       });
     });
-
     const wss = new WebSocketServer({ noServer: true });
-    server.on("upgrade", (req, socket, head) => {
-      if (req.url === "/api/websocket") {
-        wss.handleUpgrade(req, socket, head, (ws) => {
-          ws.send(JSON.stringify({ type: "auth_required" }));
-          ws.on("message", (data) => {
-            const msg = JSON.parse(data.toString("utf8")) as Record<string, unknown>;
-            if (msg.type === "auth") {
-              ws.send(JSON.stringify({ type: "auth_ok" }));
-            } else if (msg.type === "config/area_registry/list") {
-              ws.send(JSON.stringify({ id: msg.id, type: "result", success: true, result: [{ area_id: "living_room", name: "客厅" }] }));
-            } else if (msg.type === "config/device_registry/list") {
-              ws.send(JSON.stringify({ id: msg.id, type: "result", success: true, result: [{ id: "dev_1", area_id: "living_room" }] }));
-            } else if (msg.type === "config/entity_registry/list") {
-              ws.send(
-                JSON.stringify({
-                  id: msg.id,
-                  type: "result",
-                  success: true,
-                  result: [
-                    { entity_id: "light.living", device_id: "dev_1", labels: ["main"] },
-                    { entity_id: "switch.cam_sleep", area_id: "living_room" },
-                  ],
-                }),
-              );
-            } else if (msg.type === "subscribe_events") {
-              ws.send(JSON.stringify({ id: msg.id, type: "result", success: true, result: null }));
-            }
-          });
+    srv.on("upgrade", (req, sock, head) => {
+      if (req.url !== "/api/websocket") return;
+      wss.handleUpgrade(req, sock, head, (ws) => {
+        ws.send(JSON.stringify({ type: "auth_required" }));
+        ws.on("message", (d) => {
+          const msg = JSON.parse(d.toString("utf8")) as Record<string, unknown>;
+          const rep: Record<string, unknown> = {
+            "config/area_registry/list": [{ area_id: "living_room", name: "客厅" }],
+            "config/device_registry/list": [{ id: "dev_1", area_id: "living_room" }],
+            "config/entity_registry/list": [
+              { entity_id: "light.living", device_id: "dev_1", labels: ["main"] },
+              { entity_id: "switch.cam_sleep", area_id: "living_room" },
+            ],
+            subscribe_events: null,
+          };
+          if (msg.type === "auth") ws.send(JSON.stringify({ type: "auth_ok" }));
+          else if (String(msg.type) in rep) {
+            ws.send(JSON.stringify({ id: msg.id, type: "result", success: true, result: rep[String(msg.type)] }));
+          }
         });
-      }
-    });
-
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-    const port = (server.address() as { port: number }).port;
-    let persisted = { enabled: false as boolean, baseUrl: undefined as string | undefined };
-
-    const ha = new HomeAssistantService({
-      vault,
-      ledger,
-      stateDir,
-      lanAudioRelay: relay,
-      persistedConfig: async () => persisted,
-      saveConfig: async (next) => { persisted = next; },
-      redact: (t) => t,
-      now: () => new Date("2026-11-21T14:00:00+08:00").getTime(), // Daytime, outside quiet hours
-    });
-
-    try {
-      await ha.configure({ enabled: true, baseUrl: `http://127.0.0.1:${port}`, token: "tok-deep-1" });
-      // Wait briefly for WS auth_ok + registry sync.
-      await new Promise((r) => setTimeout(r, 150));
-
-      const living = ha.listEntities({ area: "客厅" });
-      expect(living.entities.map((e) => e.entityId)).toEqual(["light.living", "switch.cam_sleep"]);
-      expect(living.entities[0]!.attributes?.brightness).toBe(180);
-
-      // Upsert existing automation -> backs up previous config, reloads HA, and can roll back!
-      const upserted = await ha.upsertAutomation({
-        configId: "kulo_existing1",
-        config: {
-          alias: "回家自动关闭客厅摄像头",
-          triggers: [{ trigger: "state", entity_id: "person.me", to: "home" }],
-          actions: [{ action: "switch.turn_on", target: { entity_id: "switch.cam_sleep" } }],
-        },
       });
-      expect(upserted.ok).toBe(true);
-      expect(upserted.backupId).toBeDefined();
-      expect(calls.some((c) => c.url === "/api/services/automation/reload")).toBe(true);
-
-      // Restore reverts back to previous config!
-      const reverted = await ha.restoreAutomationBackup({ backupId: upserted.backupId });
-      expect(reverted.restoredAction).toBe("reverted");
-      expect(automations.get("kulo_existing1")?.alias).toBe("旧回家配置");
-
-      // Delete automation uses DELETE method + reload!
-      const del = await ha.deleteAutomation("kulo_existing1");
-      expect(del.ok).toBe(true);
-      expect(automations.has("kulo_existing1")).toBe(false);
-
-      // Announce on single LX04 falls back cleanly to HA `text.set_value` when Hub is loopback-only!
-      const announced = await ha.announce({ text: "**门口**检测到快递，详情 https://example.com", urgency: "high" });
-      expect(announced.ok).toBe(true);
-      expect(announced.channel).toBe("ha_text");
-      expect(announced.speakerEntityId).toBe("text.xiaoai_lx04_play_text");
-      const textCall = calls.find((c) => c.url === "/api/services/text/set_value");
-      expect(textCall?.body).toMatchObject({ entity_id: "text.xiaoai_lx04_play_text", value: "门口 检测到快递，详情" });
-    } finally {
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+    let persisted: { enabled: boolean; baseUrl?: string } = { enabled: false };
+    const ha = new HomeAssistantService({
+      vault: makeVault(dir, "ha-key"), ledger, stateDir: dir, lanAudioRelay: new HaLanAudioRelay(),
+      persistedConfig: async () => persisted,
+      saveConfig: async (n) => {
+        persisted = { enabled: n.enabled, baseUrl: n.baseUrl };
+      },
+      redact: idFn, commandRunner: async () => ({ ok: true, stdout: "", stderr: "" }),
+      now: () => new Date("2026-11-21T14:00:00+08:00").getTime(),
+    });
+    registerCleanup(async () => {
       await ha.close();
       await ledger.close();
-      await new Promise<void>((resolve) => wss.close(() => server.close(() => resolve())));
-    }
+      for (const client of wss.clients) client.terminate();
+      srv.closeAllConnections();
+      await new Promise<void>((r) => wss.close(() => srv.close(() => r())));
+    });
+
+    const unconf = await ha.deployLocalContainer({ confirmed: false });
+    expect(unconf.requiresConfirmation).toBe(true);
+    expect(unconf.advice.steps.some((s) => s.includes("XiaoMi/ha_xiaomi_home"))).toBe(true);
+    const snap = await ha.configure({ enabled: true, baseUrl: origin, token: "ha-secret-token-xyz" });
+    expect(snap).toMatchObject({ connected: true, hasToken: true, mcpSupported: true, filteredNoiseCount: 1 });
+    expect(JSON.stringify(persisted)).not.toContain("ha-secret-token-xyz");
+    expect((await ha.callService({
+      domain: "light", service: "turn_on", entityId: "light.living", triggerSource: "user_confirmed_l2",
+    })).ok).toBe(true);
+    expect(calls.find((c) => c.url === "/api/services/light/turn_on")?.auth).toBe("Bearer ha-secret-token-xyz");
+    await vi.waitFor(() => expect(ha.listEntities({ area: "客厅" }).entities.map((e) => e.entityId))
+      .toEqual(["light.living", "switch.cam_sleep"]));
+    expect(ha.listEntities({ area: "客厅" }).entities[0]!.attributes?.brightness).toBe(180);
+
+    const up = await ha.upsertAutomation({
+      configId: "kulo_ex1",
+      config: {
+        alias: "关摄像头",
+        triggers: [{ trigger: "state", entity_id: "person.me", to: "home" }],
+        actions: [{ action: "switch.turn_on", target: { entity_id: "switch.cam_sleep" } }],
+      },
+    });
+    expect([up.ok, Boolean(up.backupId), calls.some((c) => c.url === "/api/services/automation/reload")])
+      .toEqual([true, true, true]);
+    expect((await ha.restoreAutomationBackup({ backupId: up.backupId })).restoredAction).toBe("reverted");
+    expect(autos.get("kulo_ex1")?.alias).toBe("旧配置");
+    expect([(await ha.deleteAutomation("kulo_ex1")).ok, autos.has("kulo_ex1")]).toEqual([true, false]);
+
+    expect(await ha.announce({ text: "**门口**快递，详情 https://example.com", urgency: "high" }))
+      .toMatchObject({ ok: true, channel: "ha_text", speakerEntityId: "text.xiaoai_lx04_play_text" });
+    expect(calls.find((c) => c.url === "/api/services/text/set_value")?.body)
+      .toMatchObject({ entity_id: "text.xiaoai_lx04_play_text", value: "门口 快递，详情" });
+    await ha.configure({ enabled: true, baseUrl: `${origin}/redirect-me` });
+    await expect(ha.syncNow()).rejects.toThrow(/禁止重定向/);
   });
 
-  it("runs HomeAssistantSentinel offline aggregation/recovery, excludes event.*, gates doorway VLM snapshots, and exposes /_ha-tts/:clipId without /api/ 401", async () => {
-    // 1. selectPhysicalLanIpv4 skips utun / Tailscale / OrbStack / loopback and prefers physical RFC1918 interface.
-    const chosenIp = selectPhysicalLanIpv4("http://192.168.10.20:8123", {
-      lo0: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
-      utun4: [{ address: "100.64.1.5", netmask: "255.192.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "100.64.1.5/10" }],
-      bridge100: [{ address: "192.168.64.1", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.64.1/24" }],
-      en0: [{ address: "192.168.10.5", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.10.5/24" }],
-    });
-    expect(chosenIp).toBe("192.168.10.5");
-
-    // 2. Sentinel: excludes event.* unknown initial state, aggregates offline devices, resolves on recovery, triages doorway camera opt-in.
-    const stateDir = makeTempDir("ha-sentinel");
-    const ledger = new AssistantLedger({ stateDir });
-    let clock = 1_700_000_000_000;
-    const events: Array<{ title: string; body: string; snapshotRef?: string }> = [];
-    const resolved: string[] = [];
-    let stale = false;
-    let entities = [
-      { entityId: "event.bedside_switch", domain: "event", name: "床头无线开关", state: "unknown" },
-      { entityId: "light.ceiling", domain: "light", name: "客厅吸顶灯", state: "unavailable" },
-      { entityId: "sensor.temp_1", domain: "sensor", name: "书房温度计", state: "unavailable", deviceClass: "temperature" },
-      { entityId: "sensor.temp_2", domain: "sensor", name: "卧室温度计", state: "unavailable", deviceClass: "temperature" },
-      { entityId: "binary_sensor.front_door_motion", domain: "binary_sensor", name: "门口人体", state: "off", deviceClass: "motion" },
-      { entityId: "person.me", domain: "person", name: "我", state: "not_home" },
+  it("runs Sentinel offline/VLM snapshots, /_ha-tts/:clipId, doorway upload, and Mobile SSE gateway", async () => {
+    const net = (address: string, netmask: string, internal: boolean, cidr: string) => [
+      { address, netmask, family: "IPv4" as const, mac: "00:00:00:00:00:00", internal, cidr },
     ];
-    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02]);
+    expect(selectPhysicalLanIpv4("http://192.168.10.20:8123", {
+      lo0: net("127.0.0.1", "255.0.0.0", true, "127.0.0.1/8"),
+      utun4: net("100.64.1.5", "255.192.0.0", false, "100.64.1.5/10"),
+      bridge100: net("192.168.64.1", "255.255.255.0", false, "192.168.64.1/24"),
+      en0: net("192.168.10.5", "255.255.255.0", false, "192.168.10.5/24"),
+    })).toBe("192.168.10.5");
 
+    const sDir = useTempDir("kulo-ha-s-");
+    const ledger = new AssistantLedger({ stateDir: sDir });
+    let clock = 1_700_000_000_000;
+    const evs: Array<{ title: string; body: string; snapshotRef?: string }> = [];
+    const resolved: string[] = [];
+    let stale = true;
+    const ents = [
+      haE("event.bedside_switch", "无线开关", "unknown"), haE("light.ceiling", "吸顶灯", "unavailable"),
+      haE("sensor.temp_1", "书房温度", "unavailable", { deviceClass: "temperature" }),
+      haE("sensor.temp_2", "卧室温度", "unavailable", { deviceClass: "temperature" }),
+      haE("binary_sensor.front_door_motion", "门口人体", "off", { deviceClass: "motion" }),
+      haE("person.me", "我", "not_home"),
+    ];
+    const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02]);
     const sentinel = new HomeAssistantSentinel({
-      stateDir,
-      ledger,
+      stateDir: sDir, ledger,
       getConfig: async () => ({
-        offlineDetectionEnabled: true,
-        offlineThresholdSec: 120,
-        ignoredOfflineEntities: [],
-        lowBatteryThresholdPct: 15,
-        visionCameraAllowlist: ["camera.front_door"],
-        doorwayTriggers: [{ triggerEntityId: "binary_sensor.front_door_motion", cameraEntityId: "camera.front_door", label: "入户门口", onlyWhenAwayOrNight: true }],
+        offlineDetectionEnabled: true, offlineThresholdSec: 120, ignoredOfflineEntities: [],
+        lowBatteryThresholdPct: 15, visionCameraAllowlist: ["camera.front_door"],
+        doorwayTriggers: [{
+          triggerEntityId: "binary_sensor.front_door_motion", cameraEntityId: "camera.front_door",
+          label: "门口", onlyWhenAwayOrNight: true,
+        }],
       }),
-      listEntities: () => entities,
-      isStale: () => stale,
-      isWsConnected: () => true,
-      fetchCameraSnapshot: async () => ({ bytes: fakeJpeg, mimeType: "image/jpeg" }),
-      completeVisionJson: async () => JSON.stringify({ verdict: "alert", label: "陌生人逗留", summary: "门口有陌生人停留超过半分钟。", confidence: "high" }),
-      onEvent: (ev) => events.push({ title: ev.title, body: ev.body, snapshotRef: ev.snapshotRef }),
-      onSituationResolved: (key) => resolved.push(key),
-      now: () => clock,
-      warmupMs: 0,
-      sweepIntervalMs: 60_000,
-      offlineAggregateWindowMs: 10_000,
+      listEntities: () => ents, isStale: () => stale, isWsConnected: () => true,
+      fetchCameraSnapshot: async () => ({ bytes: jpg, mimeType: "image/jpeg" }),
+      completeVisionJson: async () => JSON.stringify({ verdict: "alert", label: "陌生人逗留", summary: "逗留", confidence: "high" }),
+      onEvent: (ev) => evs.push({ title: ev.title, body: ev.body, snapshotRef: ev.snapshotRef }),
+      onSituationResolved: (k) => resolved.push(k),
+      now: () => clock, warmupMs: 0, sweepIntervalMs: 60_000, offlineAggregateWindowMs: 10_000,
     });
-
+    registerCleanup(async () => {
+      await sentinel.close();
+      await ledger.close();
+    });
     await sentinel.start();
-    // When stale=true, sweep MUST NOT fire false offline alerts.
-    stale = true;
     await sentinel.sweepNow();
-    expect(events).toHaveLength(0);
-
-    // Clear stale: first sweep records unavailableSince; advance 130s -> triggers aggregated batch (2 temp sensors ONLY; excludes event.* & light.*).
+    expect(evs).toHaveLength(0);
     stale = false;
     await sentinel.sweepNow();
     clock += 130_000;
     await sentinel.sweepNow();
     sentinel.flushOfflineAlerts();
-    expect(events).toHaveLength(1);
-    expect(events[0]!.title).toContain("2 台家居设备异常离线");
-    expect(events[0]!.body).not.toContain("无线开关");
-    expect(events[0]!.body).not.toContain("吸顶灯");
-
-    // Device recovery silently resolves card!
-    sentinel.onEntityChanged(entities[2], { ...entities[2]!, state: "23.5" });
+    expect(evs).toHaveLength(1);
+    expect([evs[0]!.title.includes("2 台家居设备异常离线"), /无线开关|吸顶灯/.test(evs[0]!.body)]).toEqual([true, false]);
+    sentinel.onEntityChanged(ents[2], { ...ents[2]!, state: "23.5" });
     expect(resolved.some((k) => k.includes("ha:offline:sensor.temp_1"))).toBe(true);
-
-    // Doorway trigger while away -> VLM alert + temporary snapshot stored!
-    sentinel.onEntityChanged(entities[4], { ...entities[4]!, state: "on" });
+    sentinel.onEntityChanged(ents[4], { ...ents[4]!, state: "on" });
     await sentinel.waitIdle();
-    const doorwayEv = events.find((e) => e.title.includes("陌生人逗留"));
-    expect(doorwayEv).toBeDefined();
-    expect(doorwayEv!.snapshotRef).toMatch(/^hasnap_[a-f0-9]{24}\.jpg$/);
-    expect(sentinel.readTemporarySnapshot(doorwayEv!.snapshotRef!)?.bytes.equals(fakeJpeg)).toBe(true);
-    await sentinel.close();
-    await ledger.close();
+    const dw = evs.find((e) => e.title.includes("陌生人逗留"))!;
+    expect(dw.snapshotRef).toMatch(/^hasnap_[a-f0-9]{24}\.jpg$/);
+    expect(sentinel.readTemporarySnapshot(dw.snapshotRef!)?.bytes.equals(jpg)).toBe(true);
 
-    // 3. Hub server: /_ha-tts/:clipId serves LAN audio without Bearer token (bypassing /api/ 401), supports HEAD & Range, rejects forwarded headers;
-    //    AND Coordinator surfaces HA alert even when macOS notification capture (doc.enabled) is FALSE!
-    const hubDir = makeTempDir("ha-hub-e2e");
     const faux = fauxProvider({ provider: "openai", models: [{ id: "faux-1" }] });
     faux.setResponses([
-      () => fauxAssistantMessage(fauxText(JSON.stringify({ digest: "入户门口检测到陌生人逗留", category: "system", disposition: "notify_brain", urgency: "high", situationKey: "ha:doorway:front", title: "入户门口异常" }))),
-      () => fauxAssistantMessage(fauxText(JSON.stringify({ action: "upsert_card", kind: "alert", title: "入户门口异常", summary: "检测到陌生人停留，点击展开查看抓拍。" }))),
+      () => fauxAssistantMessage(fauxText(JSON.stringify({
+        digest: "门口异常", category: "system", disposition: "notify_brain",
+        urgency: "high", situationKey: "ha:doorway:front", title: "门口异常",
+      }))),
+      () => fauxAssistantMessage(fauxText(JSON.stringify({ action: "upsert_card", kind: "alert", title: "门口异常", summary: "逗留" }))),
     ]);
     const models = createModels();
     models.setProvider(faux.provider);
-    const hub = await openTestHub({
-      config: {
-        stateDir: hubDir,
-        identityDir: path.join(hubDir, "identity"),
-        authToken: HUB_TEST_ADMIN_TOKEN,
-        enableLocalEnv: false,
-        memory: { enabled: false },
-        model: { defaultProvider: "openai", defaultModel: "faux-1", baseUrl: "http://127.0.0.1:9/v1" },
-      },
-      models,
+    const fix = await createHubFixture({
+      prefix: "kulo-ha-hub-", models, modelId: "faux-1", http: true,
+      config: { model: { defaultProvider: "openai", defaultModel: "faux-1", baseUrl: "http://127.0.0.1:9/v1" } },
     });
-    const srv = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0 });
-    try {
-      // Test /_ha-tts/:clipId directly without Authorization header!
-      const clipBytes = Buffer.from("ID3dummy-mp3-audio-payload");
-      const clipId = hub.haLanAudio.store(clipBytes, "audio/mpeg");
-      const headRes = await fetch(`http://127.0.0.1:${srv.port}/_ha-tts/${clipId}`, { method: "HEAD" });
-      expect(headRes.status).toBe(200);
-      expect(headRes.headers.get("content-type")).toBe("audio/mpeg");
+    const clipId = fix.hub.haLanAudio.store(Buffer.from("ID3dummy-mp3-audio-payload"), "audio/mpeg");
+    const head = await fetch(`${fix.server!.url}/_ha-tts/${clipId}`, { method: "HEAD" });
+    expect([head.status, head.headers.get("content-type")]).toEqual([200, "audio/mpeg"]);
+    const range = await fetch(`${fix.server!.url}/_ha-tts/${clipId}`, { headers: { range: "bytes=0-2" } });
+    expect([range.status, await range.text()]).toEqual([206, "ID3"]);
+    expect((await fetch(`${fix.server!.url}/_ha-tts/${clipId}`, { headers: { "x-forwarded-for": "8.8.8.8" } })).status).toBe(403);
 
-      const rangeRes = await fetch(`http://127.0.0.1:${srv.port}/_ha-tts/${clipId}`, { headers: { range: "bytes=0-2" } });
-      expect(rangeRes.status).toBe(206);
-      expect(await rangeRes.text()).toBe("ID3");
+    await fix.hub.configureAssistantHomeAssistant({ enabled: true });
+    expect(await fix.hub.getAssistantWorkspace()).toMatchObject({ enabled: false, homeAssistant: { enabled: true } });
+    const snapRef = "hasnap_aabbccddeeff001122334455.jpg";
+    fs.mkdirSync(fix.hub.homeAssistant.sentinel!.snapshotDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fix.hub.homeAssistant.sentinel!.snapshotDir, snapRef), jpg, { mode: 0o600 });
+    const { inserted } = await fix.hub.assistantLedger.ingestBatch("local", makeConnectorBatch({
+      batchId: "ha-b1", driverId: "home-assistant", streamId: "hub:local:home-assistant",
+      events: [makeConnectorEvent({
+        nativeEventId: "ha:doorway:front:1", appId: "home-assistant", appLabel: "家居",
+        title: "门口异常", body: "逗留", fidelity: "structured", snapshotRef: snapRef,
+      })],
+    }), idFn);
+    fix.hub.assistantSorter.enqueue(inserted);
+    await fix.hub.assistantSorter.flushAll();
+    await fix.hub.assistantCoordinator.waitIdle();
+    const haCard = (await fix.hub.getAssistantItemsSnapshot()).items.find((i) => i.sourceApp === "home-assistant")!;
+    const prom = await fix.api!.post<{ topicId?: string }>(
+      `/api/assistant/items/${encodeURIComponent(haCard.id)}/action`,
+      { expectedRevision: haCard.revision, action: "promote_to_topic", commandId: "cmd-ha-p1" },
+    );
+    expect(prom.status).toBe(200);
+    const imgPart = (await fix.hub.getTopicView(prom.data.topicId!)).messages
+      .flatMap((m) => m.parts ?? []).find((p) => p.type === "image");
+    expect((await fix.api!.get(`/api/uploads/${encodeURIComponent((imgPart as { assetId: string }).assetId)}`)).status).toBe(200);
 
-      const forwardedRes = await fetch(`http://127.0.0.1:${srv.port}/_ha-tts/${clipId}`, { headers: { "x-forwarded-for": "8.8.8.8" } });
-      expect(forwardedRes.status).toBe(403);
+    const rejections: unknown[] = [];
+    const onRej = (r: unknown) => rejections.push(r);
+    process.on("unhandledRejection", onRej);
+    registerCleanup(() => {
+      process.off("unhandledRejection", onRej);
+    });
+    const spy = vi.spyOn(fix.hub, "getAssistantItemsSnapshot").mockRejectedValueOnce(new Error("snapshot boom"));
+    const failSse = await fix.api!.get<{ error?: string }>("/api/assistant/stream");
+    expect([failSse.status, failSse.data.error]).toEqual([500, expect.stringContaining("snapshot boom")]);
+    spy.mockRestore();
 
-      // Enable ONLY Home Assistant (macOS notifications `doc.enabled` stays FALSE!) -> alert card still surfaces!
-      await hub.configureAssistantHomeAssistant({ enabled: true });
-      const wsBefore = await hub.getAssistantWorkspace();
-      expect(wsBefore.enabled).toBe(false);
-      expect(wsBefore.homeAssistant?.enabled).toBe(true);
-
-      // Place a temporary doorway snapshot in Sentinel's private snapshot dir; verify it is NOT in hub.uploads until promoted,
-      // and once promoted to topic it becomes readable with 200 OK via ChatAttachmentGrantsDoc!
-      const snapRef = "hasnap_aabbccddeeff001122334455.jpg";
-      fs.mkdirSync(hub.homeAssistant.sentinel!.snapshotDir, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(path.join(hub.homeAssistant.sentinel!.snapshotDir, snapRef), fakeJpeg, { mode: 0o600 });
-
-      const { inserted } = await hub.assistantLedger.ingestBatch(
-        "local",
-        {
-          batchId: "ha-b1",
-          driverId: "home-assistant",
-          streamId: "hub:local:home-assistant",
-          sourceEpoch: "v1",
-          cursorAfter: "1",
-          events: [
-            {
-              nativeEventId: "ha:doorway:front:1",
-              eventVersion: "v1",
-              appId: "home-assistant",
-              appLabel: "智能家居",
-              title: "入户门口异常",
-              body: "门口检测到陌生人逗留",
-              occurredAt: Date.now(),
-              fidelity: "structured",
-              snapshotRef: snapRef,
-            },
-          ],
-        },
-        (t) => t,
-      );
-      hub.assistantSorter.enqueue(inserted);
-      await hub.assistantSorter.flushAll();
-      await hub.assistantCoordinator.waitIdle();
-
-      const itemsSnap = await hub.getAssistantItemsSnapshot();
-      const card = itemsSnap.items.find((item) => item.sourceApp === "home-assistant" && item.title.includes("入户门口"));
-      expect(card).toBeDefined();
-
-      // Promote card to proactive topic -> snapshot materialized into hub.uploads + ChatAttachmentGrantsDoc -> HTTP 200 (not 403)!
-      const promoteRes = await fetchWithHubAuth(
-        `http://127.0.0.1:${srv.port}/api/assistant/items/${encodeURIComponent(card!.id)}/action`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ expectedRevision: card!.revision, action: "promote_to_topic", commandId: "cmd-ha-promote-1" }),
-        },
-      );
-      expect(promoteRes.status).toBe(200);
-      const promoted = (await promoteRes.json()) as { topicId?: string };
-      expect(promoted.topicId).toBeTruthy();
-
-      const topicView = await hub.getTopicView(promoted.topicId!);
-      const imgPart = topicView.messages.flatMap((m) => m.parts ?? []).find((p) => p.type === "image");
-      expect(imgPart).toBeDefined();
-      const mediaRes = await fetchWithHubAuth(`http://127.0.0.1:${srv.port}/api/uploads/${encodeURIComponent((imgPart as { assetId: string }).assetId)}`);
-      expect(mediaRes.status).toBe(200);
-    } finally {
-      await srv.close();
-      await hub.close();
-    }
+    const card = await fix.hub.assistantCoordinator.proposeDecisionCard({
+      situationKey: "spark-mail:thr-99", sourceApp: "com.readdle.SparkDesktop", sourceLabel: "Spark Mail",
+      title: "回复报价", summary: "草稿", pendingAction: sparkPending("act-1", "thr-99", "Q4 报价"),
+    });
+    expect((await fix.api!.get<{ items: Array<{ id: string }> }>("/api/assistant/items"))
+      .data.items.some((i) => i.id === card.id)).toBe(true);
+    const sseRes = await fetch(`${fix.server!.url}/api/assistant/stream`, {
+      headers: { Authorization: `Bearer ${fix.hub.config.authToken}` },
+    });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const dec = new TextDecoder();
+    const chunks: string[] = [dec.decode((await reader.read()).value, { stream: true })];
+    expect([chunks[0]!.includes("event: assistant_items"), chunks[0]!.includes("回复报价")]).toEqual([true, true]);
+    const drain = (async () => {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        chunks.push(dec.decode(next.value, { stream: true }));
+      }
+    })();
+    const actUrl = `/api/assistant/items/${encodeURIComponent(card.id)}/action`;
+    const ack1 = await fix.api!.post<{ itemId?: string; deduplicated?: boolean }>(
+      actUrl, { expectedRevision: card.revision, action: "acknowledge", commandId: "mob-ack-1" },
+    );
+    expect([ack1.data.itemId, Boolean(ack1.data.deduplicated)]).toEqual([card.id, false]);
+    expect((await fix.api!.post<{ deduplicated?: boolean }>(
+      actUrl, { expectedRevision: card.revision, action: "acknowledge", commandId: "mob-ack-1" },
+    )).data.deduplicated).toBe(true);
+    await fix.hub.assistantCoordinator.proposeDecisionCard({
+      situationKey: "sse-live:1", sourceApp: "com.readdle.SparkDesktop", sourceLabel: "Spark Mail",
+      title: "后续卡片", summary: "SSE", pendingAction: sparkPending("act-sse", "thr-sse", "ok"),
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    await fix.server!.close();
+    await drain;
+    expect([chunks.join("").includes("后续卡片"), rejections]).toEqual([true, []]);
   });
 });
 
-describe("Phase 4: Lark dual-org bridge & Mobile HTTP/SSE sync gateway + L2 idempotency", () => {
-  it("parses dual personal+enterprise profiles and syncs calendar agenda cleanly", async () => {
-    expect(parseLarkProfileList("* personal\n  enterprise\n")).toEqual(["personal", "enterprise"]);
-    const ingested: Array<{ profile: string; count: number }> = [];
-    let cfg = { enabled: true, selectedProfiles: ["personal", "enterprise"] };
-
-    const lark = new LarkConnectorService({
-      persistedConfig: async () => cfg,
-      saveConfig: async (next) => { cfg = next; },
-      redact: (t) => t,
-      onEvents: async (profile, events) => {
-        ingested.push({ profile, count: events.length });
-      },
-      runner: async (_exe, args) => {
-        if (args[0] === "profile" && args[1] === "list") {
-          return { ok: true, stdout: "personal\nenterprise\n", stderr: "" };
-        }
-        if (args.includes("auth") && args.includes("status")) {
-          const isEnt = args.includes("enterprise");
-          return {
-            ok: true,
-            stdout: JSON.stringify({
-              brand: "feishu",
-              identities: { user: { available: true, userName: isEnt ? "工作账号" : "个人账号" } },
-            }),
-            stderr: "",
-          };
-        }
-        if (args.includes("+agenda")) {
-          return {
-            ok: true,
-            stdout: JSON.stringify({
-              events: [
-                { event_id: "ev-1", summary: "项目评审会", start_time: Date.now() + 600_000 },
-                { event_id: "ev-otp", summary: "登录验证码 123456", start_time: Date.now() + 600_000 },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        return { ok: true, stdout: "{}", stderr: "" };
-      },
+describe("Lark CLI sync, dual-org bridge, Token Valves #1/#2, recall scrub, and role gates", () => {
+  it("parses calendar/auth states, runs dual-org sync, pagination, degradation, mget, and read-only guards", async () => {
+    const raw = JSON.stringify({
+      ok: true,
+      data: [
+        { event_id: "ev-timed", summary: "周会", description: "发版", start_time: { datetime: "2026-11-24T15:00:00+08:00" } },
+        { event_id: "ev-allday", summary: "复盘", start_time: { date: "2026-11-25" } },
+        { event_id: "ev-bad", summary: "损坏", start_time: { datetime: "not-a-timestamp" } },
+      ],
     });
-
-    const status = await lark.status({ force: true });
-    expect(status.cliAvailable).toBe(true);
-    expect(status.profiles).toHaveLength(2);
-    expect(status.profiles[0]).toMatchObject({ name: "personal", organizationKind: "personal", ready: true });
-    expect(status.profiles[1]).toMatchObject({ name: "enterprise", organizationKind: "enterprise", ready: true });
-
-    const synced = await lark.syncNow();
-    expect(synced.syncedProfiles).toBe(2);
-    // OTP event dropped on both profiles; 1 legitimate agenda event ingested per profile.
-    expect(synced.ingestedCount).toBe(2);
-    expect(ingested).toEqual([
-      { profile: "personal", count: 1 },
-      { profile: "enterprise", count: 1 },
+    const env = parseLarkCliEnvelope({ ok: true, stdout: raw, stderr: "" }, idFn);
+    expect(env.ok).toBe(true);
+    if (!env.ok) return;
+    const cal = extractCalendarEventsFromData("default", env.data, idFn);
+    expect(cal).toMatchObject({ fetchedCount: 3, skippedUnparseable: 1 });
+    expect(cal.events.map((e) => [e.nativeEventId, e.occurredAt])).toEqual([
+      ["lark:cal:ev-timed", Date.parse("2026-11-24T15:00:00+08:00")],
+      ["lark:cal:ev-allday", new Date(2026, 10, 25, 0, 0, 0).getTime()],
     ]);
-    await lark.close();
+    const err = parseLarkCliEnvelope(errJson({ type: "missing_scope", message: "缺权限", missing_scopes: ["search:message"] }), idFn);
+    expect(err.ok).toBe(false);
+    if (!err.ok) expect(err.error).toMatchObject({ kind: "missing_scope", missingScopes: ["search:message"] });
+
+    expect(parseLarkAuthStatus(okJson(userAuth()), "default", idFn))
+      .toMatchObject({ openId: "ou_self_001", view: { authState: "user_ready", ready: true } });
+    for (const [res, state] of [
+      [okJson({ appId: "b", identities: { bot: { available: true, tokenStatus: "valid" } } }), "bot_only"],
+      [errJson({ type: "keychain_unavailable", message: "locked" }), "keychain_or_token_error"],
+      [{ ok: true, stdout: "legacy plain text", stderr: "" }, "cli_error"],
+    ] as const) {
+      expect(parseLarkAuthStatus(res, "default", idFn).view).toMatchObject({ authState: state, ready: false });
+    }
+
+    expect(parseLarkProfileList("* personal\n  enterprise\n")).toEqual(["personal", "enterprise"]);
+    const dualIng: Array<{ profile: string; count: number }> = [];
+    let lCfg = { enabled: true, selectedProfiles: ["personal", "enterprise"] };
+    const dual = mkLarkSvc(null, async (_exe, args) => {
+      if (args[0] === "profile" && args[1] === "list") return { ok: true, stdout: "personal\nenterprise\n", stderr: "" };
+      if (args.includes("auth") && args.includes("status")) {
+        const userName = args.includes("enterprise") ? "工作" : "个人";
+        return { ok: true, stdout: JSON.stringify({ brand: "feishu", identities: { user: { available: true, userName } } }), stderr: "" };
+      }
+      if (args.includes("+agenda")) {
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            events: [
+              { event_id: "ev-1", summary: "评审", start_time: Date.now() + 600_000 },
+              { event_id: "ev-otp", summary: "验证码 123456", start_time: Date.now() + 600_000 },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      return { ok: true, stdout: "{}", stderr: "" };
+    }, {
+      persistedConfig: async () => lCfg,
+      saveConfig: async (n) => {
+        lCfg = n;
+      },
+      onEvents: async (profile, events) => {
+        dualIng.push({ profile, count: events.length });
+      },
+    });
+    expect(await dual.status({ force: true })).toMatchObject({
+      cliAvailable: true,
+      profiles: [
+        { name: "personal", organizationKind: "personal", ready: true },
+        { name: "enterprise", organizationKind: "enterprise", ready: true },
+      ],
+    });
+    expect(await dual.syncNow()).toMatchObject({ syncedProfiles: 2, ingestedCount: 2 });
+    expect(dualIng).toEqual([{ profile: "personal", count: 1 }, { profile: "enterprise", count: 1 }]);
+
+    const nowMs = new Date(2026, 10, 24, 17, 30, 0).getTime();
+    const cur1 = memCursors();
+    const ingested: string[] = [];
+    let failFirst = true;
+    let searchCalls = 0;
+    const mkPage = (p: number) => Array.from({ length: 50 }, (_, i) =>
+      rawMsg(`om_msg_${p * 50 + i + 1}`, "oc_main", "ou_p1", "张三", `msg ${p * 50 + i + 1}`, {
+        chat_name: "项目群", create_time: "2026-11-24 17:25",
+      }));
+    const svc1 = mkLarkSvc("kulo-lk-pg-", async (_exe, args) => {
+      if (args.includes("auth") && args.includes("status")) {
+        await new Promise((r) => setTimeout(r, 15));
+        return okJson(userAuth());
+      }
+      if (args.includes("+chat-list")) {
+        return okJson({ chats: [{ chat_id: "oc_main", name: "项目群", chat_mode: "group" }], has_more: false });
+      }
+      if (args.includes("+messages-search")) {
+        searchCalls += 1;
+        const tok = args.includes("--page-token") ? args[args.indexOf("--page-token") + 1] : undefined;
+        const pages: Record<string, [number, string | null]> = { "": [0, "pt_2"], pt_2: [1, "pt_3"], pt_3: [2, "pt_4"] };
+        const [idx, next] = pages[tok ?? ""] ?? [3, null];
+        return okJson({ messages: mkPage(idx), has_more: Boolean(next), ...(next ? { page_token: next } : {}) });
+      }
+      return okJson([]);
+    }, {
+      now: () => nowMs,
+      cursorStore: cur1.store,
+      onEvents: async (_p, evs) => {
+        if (failFirst) {
+          failFirst = false;
+          throw new Error("simulated_sqlite_busy");
+        }
+        let ins = 0;
+        for (const e of evs) {
+          const k = `${e.nativeEventId}:${e.eventVersion}`;
+          if (!ingested.includes(k)) {
+            ingested.push(k);
+            ins += 1;
+          }
+        }
+        return { inserted: ins, deduplicated: evs.length - ins };
+      },
+    });
+    const [r1, r2] = await Promise.all([svc1.syncNow(), svc1.syncNow()]);
+    expect([r1, searchCalls, r1.profiles[0]?.im?.status]).toEqual([r2, 1, "error"]);
+    expect(cur1.map.get("cli_test_app:ou_self_001:im")?.completedUntilMs).toBeUndefined();
+    const r3 = await svc1.syncNow();
+    expect([r3.ingestedCount, r3.profiles[0]?.im?.status, cur1.map.get("cli_test_app:ou_self_001:im")?.pendingWindow?.pageToken])
+      .toEqual([150, "partial", "pt_4"]);
+    const r4 = await svc1.syncNow();
+    expect([r4.ingestedCount, ingested.length, ingested.some((k) => k.startsWith("lark:im:om_msg_151:"))])
+      .toEqual([50, 200, true]);
+    const doneCur = cur1.map.get("cli_test_app:ou_self_001:im");
+    expect([doneCur?.pendingWindow, doneCur?.completedUntilMs]).toEqual([undefined, nowMs]);
+
+    const cur2 = memCursors();
+    const collected: RawConnectorEvent[] = [];
+    let scope = "im:message:readonly im:chat:read";
+    let searchMode: "missing_scope" | "partial_mget" = "missing_scope";
+    let probes = 0;
+    const svc2 = mkLarkSvc("kulo-lk-deg-", async (_exe, args) => {
+      if (args.includes("auth") && args.includes("status")) {
+        const at = scope.includes("search:message") ? "2026-11-24T17:40:00+08:00" : "2026-11-24T08:00:00+08:00";
+        return okJson(userAuth(scope, at));
+      }
+      if (args.includes("calendar")) {
+        return errJson({ type: "missing_scope", message: "缺日历", missing_scopes: ["calendar:calendar.event:read"] });
+      }
+      if (args.includes("+chat-list")) {
+        const a = { chat_id: "oc_act", name: "项目群", chat_mode: "group" };
+        const m = { chat_id: "oc_mut", name: "闲聊", chat_mode: "group" };
+        return okJson({ chats: args.includes("--exclude-muted") ? [a] : [a, m], has_more: false });
+      }
+      if (args.includes("+messages-search")) {
+        probes += 1;
+        return searchMode === "missing_scope"
+          ? errJson({ type: "missing_scope", message: "缺搜索", missing_scopes: ["search:message"] })
+          : okJson({ messages: [], message_ids: ["om_mget_1"], note: "require mget", has_more: false });
+      }
+      if (args.includes("+messages-mget")) {
+        return okJson({
+          messages: [rawMsg("om_mget_1", "oc_act", "ou_o", "李四", "mget 补回", { chat_name: "项目群", create_time: "2026-11-24 17:29" })],
+        });
+      }
+      if (args.includes("+chat-messages-list")) {
+        if (args[args.indexOf("--chat-id") + 1] === "oc_act") {
+          const rep = rawMsg("om_rep", "oc_act", "ou_self_001", "本人", "已确认", {
+            create_time: "2026-11-24 17:22", reply_to: "om_root", thread_id: "omt_1",
+          });
+          return okJson({
+            messages: [rawMsg("om_root", "oc_act", "ou_o", "李四", "确认吗", { thread_id: "omt_1", thread_has_more: true, thread_replies: [rep] })],
+            has_more: false,
+          });
+        }
+        return okJson({ messages: [rawMsg("om_mut", "oc_mut", "ou_o", "王五", "吃啥", { create_time: "2026-11-24 17:21" })], has_more: false });
+      }
+      return okJson([]);
+    }, {
+      now: () => nowMs,
+      cursorStore: cur2.store,
+      onEvents: async (_p, evs) => {
+        collected.push(...evs);
+        return { inserted: evs.length, deduplicated: 0 };
+      },
+    });
+    const s1 = await svc2.syncNow();
+    expect([s1.profiles[0]?.calendar?.status, s1.profiles[0]?.im?.status, cur2.map.get("cli_test_app:ou_self_001:im")?.routeState?.mode])
+      .toEqual(["missing_scope", "partial", "chat_list"]);
+    expect(collected.find((e) => e.nativeEventId === "lark:im:om_mut")?.messageMeta?.mutedChat).toBe(true);
+    expect(collected.find((e) => e.nativeEventId === "lark:im:om_root")?.messageMeta?.mutedChat).toBeUndefined();
+    expect(collected.find((e) => e.nativeEventId === "lark:im:om_rep"))
+      .toMatchObject({ direction: "outgoing", body: "已确认", messageMeta: { replyToMessageId: "om_root" } });
+    await svc2.syncNow();
+    expect(probes).toBe(1);
+    scope = "im:message:readonly im:chat:read search:message";
+    searchMode = "partial_mget";
+    const s3 = await svc2.syncNow();
+    expect([probes, cur2.map.get("cli_test_app:ou_self_001:im")?.routeState?.mode, s3.profiles[0]?.im?.status])
+      .toEqual([2, "search", "partial"]);
+    expect(collected.some((e) => e.nativeEventId === "lark:im:om_mget_1")).toBe(true);
+
+    let enabled = false;
+    let capturedQ = "";
+    const svc3 = mkLarkSvc("kulo-lk-ro-", async (_exe, args) => {
+      if (args.includes("auth") && args.includes("status")) return okJson(userAuth());
+      if (args.includes("+chat-list")) {
+        return okJson({
+          chats: [{ chat_id: "oc_p2p", name: "Alice 私聊", chat_mode: "p2p" }, { chat_id: "oc_dev", name: "研发", chat_mode: "group" }],
+          has_more: false,
+        });
+      }
+      if (args.includes("+chat-search")) {
+        capturedQ = args.find((a) => a.startsWith("--query=")) ?? "";
+        return okJson({ chats: [{ chat_id: "oc_old", name: "Alice 历史", chat_mode: "group" }], has_more: false });
+      }
+      if (args.includes("+chat-messages-list")) {
+        return okJson({
+          messages: [
+            rawMsg("om_1", "oc_p2p", "ou_a", "Alice", `ok ${"A".repeat(700)}`, { chat_type: "p2p", create_time: "2026-11-24 17:10" }),
+            rawMsg("om_otp", "oc_p2p", "ou_a", "Alice", "您的验证码为 482910，5分钟有效", { chat_type: "p2p", create_time: "2026-11-24 17:11" }),
+            rawMsg("om_2", "oc_p2p", "ou_self_001", "本人", "secret=sk-1234567890abcdefghij", { chat_type: "p2p", create_time: "2026-11-24 17:12" }),
+          ],
+        });
+      }
+      return okJson([]);
+    }, { persistedConfig: async () => ({ enabled, selectedProfiles: ["work"] }), redact: redactSecret });
+    expect((await svc3.listChats()).ok).toBe(false);
+    enabled = true;
+    expect((await svc3.listChats({ profile: "personal" })).ok).toBe(false);
+    expect((await svc3.listChats({ profile: "--help" })).ok).toBe(false);
+    expect((await svc3.readChat({ profile: "work", chatId: "../bad" })).ok).toBe(false);
+    expect((await svc3.listChats({ profile: "work", query: `Alice${"x".repeat(80)}` })).ok).toBe(true);
+    expect(capturedQ.length).toBeLessThanOrEqual("--query=".length + 64);
+    expect(((await svc3.listChats({ profile: "work", query: "Alice" })).chats as Array<{ chatId: string }>).map((c) => c.chatId))
+      .toEqual(["oc_p2p", "oc_old"]);
+    const rr = await svc3.readChat({ profile: "work", chatId: "oc_p2p" });
+    expect(rr).toMatchObject({ ok: true, reactionsOmitted: true });
+    const msgs = rr.messages as Array<{ messageId: string; direction: string; text: string }>;
+    expect(msgs.map((m) => m.messageId)).toEqual(["om_1", "om_2"]);
+    expect(msgs[0]!.text.length).toBeLessThanOrEqual(500);
+    expect([msgs[1]!.direction, msgs[1]!.text.includes("[REDACTED]"), msgs[1]!.text.includes("sk-1234567890")])
+      .toEqual(["outgoing", true, false]);
   });
 
-  it("streams real-time assistant updates via SSE and executes L2 confirm_action idempotently over REST", async () => {
-    const stateDir = makeTempDir("mobile-gw");
-    const faux = fauxProvider({ provider: "openai", models: [{ id: "faux-1" }] });
-    const models = createModels();
-    models.setProvider(faux.provider);
-    const hub = await openTestHub({
-      config: {
-        stateDir,
-        identityDir: path.join(stateDir, "identity"),
-        authToken: HUB_TEST_ADMIN_TOKEN,
-        enableLocalEnv: false,
-        memory: { enabled: false },
-        model: { defaultProvider: "openai", defaultModel: "faux-1", baseUrl: "http://127.0.0.1:9/v1" },
-      },
-      models,
-    });
-    const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0 });
+  it("migrates v2->v3, scrubs recalls from events & FTS, folds shadowed notifications, enforces Valve #1, and gates tools by role", async () => {
+    const dir1 = useTempDir("kulo-lk-v3-");
+    const v2 = new DatabaseSync(path.join(dir1, "assistant.sqlite"));
+    v2.exec(
+      "CREATE TABLE events (" +
+      "id TEXT PRIMARY KEY, env_id TEXT NOT NULL, driver_id TEXT NOT NULL, stream_id TEXT NOT NULL, " +
+      "source_epoch TEXT NOT NULL, native_event_id TEXT NOT NULL, event_version TEXT NOT NULL, " +
+      "app_id TEXT NOT NULL, app_label TEXT NOT NULL, thread_hint TEXT, sender TEXT, " +
+      "title TEXT NOT NULL, subtitle TEXT, body TEXT NOT NULL, occurred_at INTEGER NOT NULL, " +
+      "received_at INTEGER NOT NULL, dedupe_key TEXT NOT NULL, body_pruned_at INTEGER, snapshot_ref TEXT, " +
+      "UNIQUE(stream_id, source_epoch, native_event_id, event_version));" +
+      "CREATE TABLE digests (" +
+      "id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, app_id TEXT NOT NULL, app_label TEXT NOT NULL, " +
+      "thread_hint TEXT, category TEXT NOT NULL, disposition TEXT NOT NULL, urgency TEXT NOT NULL, " +
+      "digest TEXT NOT NULL, event_ids_json TEXT NOT NULL, situation_key TEXT NOT NULL);" +
+      "CREATE VIRTUAL TABLE digests_fts USING fts5(" +
+      "digest_id UNINDEXED, digest, app_label, thread_hint, category, tokenize = 'trigram');" +
+      "PRAGMA user_version = 2;",
+    );
+    v2.close();
+    const ledger = new AssistantLedger({ stateDir: dir1 });
+    registerCleanup(() => ledger.close());
+    const now = Date.now();
+    const ingest = (
+      l: AssistantLedger, batchId: string, events: RawConnectorEvent[], at: number, streamId = "hub:local:lark:default",
+    ) => l.ingestBatch("local", makeConnectorBatch({ batchId, driverId: "lark-cli", streamId, events }), idFn, at);
+    const rec = (l: AssistantLedger, over: Parameters<AssistantLedger["recordDigest"]>[0]) => l.recordDigest(over, idFn);
 
-    try {
-      // Surface an L2 decision card and verify GET /api/assistant/items + SSE /api/assistant/stream.
-      const card = await hub.assistantCoordinator.proposeDecisionCard({
-        situationKey: "spark-mail:thr-99",
-        sourceApp: "com.readdle.SparkDesktop",
-        sourceLabel: "Spark Mail",
-        title: "回复客户报价邮件",
-        summary: "已预拟回复草稿，确认后保存至 Spark 草稿箱。",
-        pendingAction: {
-          actionId: "act-1",
-          kind: "spark_create_draft",
-          label: "确认存为草稿",
-          targetLabel: "client@example.com",
-          previewText: "您好，附件是更新后的 Q4 报价方案，请查收。",
-          driverId: "spark-mail",
-          operation: "create_draft",
-          params: { replyToThreadId: "thr-99", body: "您好，附件是更新后的 Q4 报价方案，请查收。" },
-        },
-      });
-
-      const itemsRes = await fetchWithHubAuth(`http://127.0.0.1:${server.port}/api/assistant/items`);
-      expect(itemsRes.status).toBe(200);
-      const itemsJson = (await itemsRes.json()) as { assistantRevision: number; items: Array<{ id: string }> };
-      expect(itemsJson.items.some((i) => i.id === card.id)).toBe(true);
-
-      // Connect SSE stream and capture initial snapshot + live removal upon REST acknowledge.
-      const sseChunks: string[] = [];
-      const sseController = new AbortController();
-      const ssePromise = fetchWithHubAuth(`http://127.0.0.1:${server.port}/api/assistant/stream`, {
-        signal: sseController.signal,
-      }).then(async (res) => {
-        expect(res.status).toBe(200);
-        const reader = res.body!.getReader();
-        const decoder = new TextDecoder();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          sseChunks.push(decoder.decode(value, { stream: true }));
-          if (sseChunks.join("").split("event: assistant_items").length >= 3) break;
-        }
-      }).catch(() => {});
-
-      await new Promise((r) => setTimeout(r, 80));
-
-      const cmdId = "mobile-ack-1";
-      const act1 = await fetchWithHubAuth(
-        `http://127.0.0.1:${server.port}/api/assistant/items/${encodeURIComponent(card.id)}/action`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ expectedRevision: card.revision, action: "acknowledge", commandId: cmdId }),
-        },
-      );
-      expect(act1.status).toBe(200);
-      const ack1 = (await act1.json()) as { itemId?: string; deduplicated?: boolean };
-      expect(ack1.itemId).toBe(card.id);
-      expect(ack1.deduplicated).toBeFalsy();
-
-      // Replay exact same commandId -> deduplicated!
-      const act2 = await fetchWithHubAuth(
-        `http://127.0.0.1:${server.port}/api/assistant/items/${encodeURIComponent(card.id)}/action`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ expectedRevision: card.revision, action: "acknowledge", commandId: cmdId }),
-        },
-      );
-      expect(act2.status).toBe(200);
-      const ack2 = (await act2.json()) as { deduplicated?: boolean };
-      expect(ack2.deduplicated).toBe(true);
-
-      await new Promise((r) => setTimeout(r, 80));
-      sseController.abort();
-      await ssePromise;
-
-      const joinedSse = sseChunks.join("");
-      expect(joinedSse).toContain("event: assistant_items");
-      expect(joinedSse).toContain("回复客户报价邮件");
-    } finally {
-      await server.close();
-      await hub.close();
+    await ledger.larkCursorStore().save({ accountKey: "cli_app:ou_1", channel: "im", completedUntilMs: now - 60_000, updatedAt: now });
+    expect((await ledger.larkCursorStore().get("cli_app:ou_1", "im"))?.completedUntilMs).toBe(now - 60_000);
+    for (const [i, org] of (["personal", "enterprise"] as const).entries()) {
+      const ev = imEv(`om_${org}`, "oc_1", "张三", "收到", now + i * 1_000, { appId: `lark:${org}`, appLabel: `飞书 (${org})` });
+      expect((await ingest(ledger, `b-${org}`, [ev], now + i * 1_000, `hub:local:lark:${org}`)).inserted).toHaveLength(1);
     }
+
+    const baseMsg = {
+      messageId: "om_sec", chatId: "oc_g", chatType: "group" as const, chatName: "财务",
+      senderId: "ou_p", senderName: "小王", msgType: "text", occurredAt: now, mentions: [],
+    };
+    const mkEv = (content: string, deleted: boolean, updated: boolean) =>
+      buildImConnectorEvent({ profile: "default", message: { ...baseMsg, content, deleted, updated }, selfOpenId: "ou_self_001", redact: idFn })!;
+    const origEv = mkEv("报价八十五万", false, false);
+    expect(mkEv("更正", false, true).eventVersion).not.toBe(origEv.eventVersion);
+    const ins1 = await ingest(ledger, "b-orig", [origEv], now);
+    await rec(ledger, {
+      createdAt: now, appId: "lark:default", appLabel: "飞书", threadHint: "oc_g", category: "message",
+      disposition: "archive", urgency: "low", digest: "报价八十五万",
+      eventIds: [ins1.inserted[0]!.id], situationKey: "lark:default:oc_g", driverId: "lark-cli", direction: "incoming",
+    });
+    expect(await ledger.searchDigests({ query: "八十五万" })).toHaveLength(1);
+    await ingest(ledger, "b-rec", [mkEv("", true, false)], now + 5_000);
+    expect((await ledger.readEventsByIds([ins1.inserted[0]!.id], idFn))[0])
+      .toMatchObject({ body: "[消息已撤回]", messageMeta: { deleted: true } });
+    expect(await ledger.searchDigests({ query: "八十五万" })).toHaveLength(0);
+
+    const lFold = mkLedger("kulo-lk-fold-");
+    for (const [dt, appId, appLabel, threadHint, digest, eid, driverId, dir] of [
+      [-30_000, "com.electron.lark", "飞书", "张三", "[飞书] 张三：下午三点评审方案", "e-n1", "macos-notifications", undefined],
+      [-10_000, "lark:personal", "飞书 (personal)", "oc_p2p_zs", "张三问下午三点评审方案", "e-c1", "lark-cli", "incoming"],
+      [-20_000, "com.bytedance.feishu", "飞书", "王总", "[飞书] 王总：下周报销", "e-n2", "macos-notifications", undefined],
+      [-5_000, "lark:enterprise", "飞书 (enterprise)", "oc_ent", "同步 OKR", "e-c2", "lark-cli", "incoming"],
+    ] as const) {
+      await rec(lFold, {
+        createdAt: now + dt, appId, appLabel, threadHint, category: "message", disposition: "archive", urgency: "low",
+        digest, eventIds: [eid], situationKey: `${appId}:${threadHint}`, driverId, ...(dir ? { direction: dir } : {}),
+      });
+    }
+    expect((await lFold.searchDigests({ appId: "飞书", limit: 20 })).map((d) => d.appId))
+      .toEqual(["lark:enterprise", "lark:personal", "com.bytedance.feishu"]);
+    const rawAll = await lFold.searchDigests({ appId: "飞书", limit: 20, foldShadowedNotifications: false });
+    expect([rawAll.length, foldShadowedAssistantDigests(rawAll, 20).length]).toEqual([4, 3]);
+    expect((await lFold.searchDigests({ appId: "lark:enterprise", limit: 20 })).map((d) => d.appId))
+      .toEqual(["lark:enterprise"]);
+
+    const baseP = {
+      digest: "摘要", category: "message", disposition: "notify_brain" as const,
+      urgency: "high" as const, situationKey: "lark:default:oc_1", title: "飞书",
+    };
+    const lCtx = { appId: "lark:default", appLabel: "飞书" };
+    expect(normalizeSorterDisposition({ ...baseP, disposition: "noise" }, { ...lCtx, direction: "outgoing" }))
+      .toMatchObject({ disposition: "archive", urgency: "low" });
+    for (const [meta, disp] of [
+      [{ backfill: true }, "archive"], [{ mutedChat: true }, "archive"],
+      [{ mutedChat: true, mentionsMe: true }, "notify_brain"], [{ mentionsAll: true }, "archive"],
+    ] as const) {
+      expect(normalizeSorterDisposition(baseP, { ...lCtx, messageMeta: meta }).disposition).toBe(disp);
+    }
+
+    const lValve = mkLedger("kulo-lk-v-");
+    let llmCalls = 0;
+    const escalated: string[] = [];
+    const sorter = new AssistantSorter({
+      ledger: lValve,
+      ambientModel: {
+        completeZeroToolJson: async () => {
+          llmCalls += 1;
+          return JSON.stringify({
+            digest: "提问", category: "work", disposition: "notify_brain",
+            urgency: "high", situationKey: "lark:default:oc_grp", title: "群",
+          });
+        },
+      } as never,
+      redact: idFn, coalesceWindowMs: 5, maxCoalesceMs: 10,
+      onNotifyBrain: ({ digest }) => escalated.push(digest.situationKey),
+    });
+    registerCleanup(() => sorter.close());
+    const grpMeta = (messageId: string, ex: Record<string, unknown> = {}) => ({
+      chatId: "oc_grp", chatType: "group" as const, messageId, ...ex,
+    });
+    const bVal = await ingest(lValve, "b-par", [
+      imEv("om_qa", "oc_grp", "项目群", "时间？", now - 4_000, { sender: "A", messageMeta: grpMeta("om_qa", { threadId: "t_a" }) }),
+      imEv("om_qb", "oc_grp", "项目群", "地址？", now - 3_000, { sender: "B", messageMeta: grpMeta("om_qb", { threadId: "t_b" }) }),
+      imEv("om_rb", "oc_grp", "项目群", "浦东路", now - 2_000, {
+        sender: "我", direction: "outgoing", messageMeta: grpMeta("om_rb", { replyToMessageId: "om_qb", threadId: "t_b" }),
+      }),
+      imEv("om_mc", "oc_mut", "免打扰", "紧急", now - 1_000, {
+        sender: "C", messageMeta: { chatId: "oc_mut", chatType: "group", messageId: "om_mc", mutedChat: true },
+      }),
+    ], now);
+    sorter.enqueue(bVal.inserted);
+    await new Promise((r) => setTimeout(r, 60));
+    await sorter.flushAll();
+    expect([llmCalls, escalated.length]).toEqual([3, 2]);
+    const vDigs = await lValve.searchDigests({ appId: "飞书", limit: 20, foldShadowedNotifications: false });
+    expect(vDigs.find((d) => d.direction === "outgoing")?.digest).toContain("我在「项目群」回复：浦东路");
+    expect(vDigs.find((d) => d.threadHint === "oc_mut")?.disposition).toBe("archive");
+
+    await ingest(lValve, "b-cr", [
+      imEv("om_rec", "oc_p2p_r", "老王", "重启前回复", now, {
+        sender: "我", direction: "outgoing", messageMeta: { chatId: "oc_p2p_r", chatType: "p2p", messageId: "om_rec" },
+      }),
+    ], now + 1_000);
+    expect(await sorter.recoverUndigested(now - 60_000)).toBe(1);
+    await sorter.flushAll();
+    expect([llmCalls, (await lValve.searchDigests({ query: "重启前回复" })).length]).toEqual([3, 1]);
+
+    const lGate = mkLedger("kulo-lk-g-");
+    const ingG = await ingest(lGate, "b-g", [
+      imEv("om_g1", "oc_p2p_1", "张三", "合同盖章", now, {
+        subtitle: "私聊", messageMeta: { chatId: "oc_p2p_1", chatType: "p2p", messageId: "om_g1" },
+      }),
+    ], now);
+    await rec(lGate, {
+      createdAt: now, appId: "lark:default", appLabel: "飞书", threadHint: "oc_p2p_1", category: "work",
+      disposition: "archive", urgency: "low", digest: "合同盖章",
+      eventIds: [ingG.inserted[0]!.id], situationKey: "lark:default:oc_p2p_1", driverId: "lark-cli", direction: "incoming",
+    });
+    let listCalled = 0;
+    const noop = async () => ({}) as never;
+    const ext = createAssistantToolsExtension(() => ({
+      ledger: lGate, sparkMail: {} as never, homeAssistant: {} as never,
+      larkConnector: {
+        status: async () => ({ installed: true, enabled: true, selectedProfiles: ["default"], profiles: [] }),
+        syncNow: async () => ({ syncedProfiles: 1, ingestedCount: 0, deduplicatedCount: 0, profiles: [] }),
+        listChats: async () => {
+          listCalled += 1;
+          return { ok: true, untrustedData: true, chats: [{ chatId: "oc_p2p_1", name: "张三", chatMode: "p2p" }] };
+        },
+        readChat: async () => ({ ok: true, untrustedData: true, messages: [] }),
+        searchMessages: async () => ({ ok: true, untrustedData: true, messages: [] }),
+      } as never,
+      redact: idFn, workspaceSnapshot: noop, configureNotifications: noop, configureSpark: noop,
+      configureHomeAssistant: noop, configureLark: noop, proposeDecisionCard: noop, configureBackgroundModel: noop,
+    }));
+    type ExecTool = {
+      execute: (a: Record<string, unknown>, api: Record<string, unknown>, c: unknown) =>
+        Promise<{ isError?: boolean; output: Array<{ text: string }> }>;
+    };
+    const getTool = (n: string) => ext.tools!.find((t) => t.name === n) as unknown as ExecTool;
+    const mkApi = (conversationId: number) => ({
+      conversationId,
+      snapshot: async (doc: unknown) =>
+        doc === KuloStateDoc
+          ? {
+              mainConversationId: 1, topics: { "topic-3488": { id: "topic-3488", conversationId: 3488 } },
+              conversationToTopic: { "1": "root", "3488": "topic-3488" }, conversationToTicket: {}, conversationToSubagent: {},
+            }
+          : doc === SettingsAssistantDoc
+            ? { conversationId: 77, archivedConversationIds: [] }
+            : undefined,
+    });
+    const bridge = getTool("kulo_lark_bridge");
+    const digests = getTool("kulo_assistant_digests");
+    const evRead = getTool("kulo_assistant_event_read");
+    expect((await bridge.execute({ action: "status" }, mkApi(77), BG)).isError).toBeUndefined();
+    for (const [tool, args] of [
+      [bridge, { action: "list_chats" }],
+      [bridge, { action: "read_chat", chat_id: "oc_p2p_1" }],
+      [bridge, { action: "search_messages", query: "合同" }],
+      [digests, { app: "飞书" }],
+      [evRead, { event_ids: [ingG.inserted[0]!.id] }],
+    ] as const) {
+      expect((await tool.execute(args as Record<string, unknown>, mkApi(77), BG)).isError).toBe(true);
+    }
+    expect(listCalled).toBe(0);
+    expect((await bridge.execute({ action: "list_chats" }, mkApi(9999), BG)).isError).toBe(true);
+    expect((await digests.execute({ app: "飞书" }, mkApi(9999), BG)).isError).toBe(true);
+    expect((await bridge.execute({ action: "list_chats" }, mkApi(3488), BG)).isError).toBeUndefined();
+    expect(listCalled).toBe(1);
+    const okDig = await digests.execute({ app: "飞书" }, mkApi(3488), BG);
+    expect(JSON.parse(okDig.output[0]!.text).digests[0])
+      .toMatchObject({ threadHint: "oc_p2p_1", driverId: "lark-cli", direction: "incoming" });
+    const okEv = await evRead.execute({ event_ids: [ingG.inserted[0]!.id] }, mkApi(3488), BG);
+    expect(JSON.parse(okEv.output[0]!.text).events[0])
+      .toMatchObject({ title: "张三", subtitle: "私聊", direction: "incoming", messageMeta: { chatId: "oc_p2p_1" } });
   });
+});
 
-  it("handles SSE initial snapshot failure cleanly without ERR_HTTP_HEADERS_SENT and closes active streams on server shutdown", async () => {
-    const stateDir = makeTempDir("sse-guard");
-    const faux = fauxProvider({ provider: "openai", models: [{ id: "faux-1" }] });
-    const models = createModels();
-    models.setProvider(faux.provider);
-    const hub = await openTestHub({
-      config: {
-        stateDir,
-        identityDir: path.join(stateDir, "identity"),
-        authToken: HUB_TEST_ADMIN_TOKEN,
-        enableLocalEnv: false,
-        memory: { enabled: false },
-        model: { defaultProvider: "openai", defaultModel: "faux-1", baseUrl: "http://127.0.0.1:9/v1" },
-      },
-      models,
+describe.skipIf(process.platform !== "darwin")("macOS notification center sensor & bplist00 parser", () => {
+  const mkBplist = (obj: Record<string, unknown>): Buffer => {
+    const r = spawnSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "--", "-"], {
+      input: JSON.stringify(obj), maxBuffer: 1024 * 1024,
     });
-    const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0 });
-    const rejections: unknown[] = [];
-    const onRejection = (reason: unknown) => { rejections.push(reason); };
-    process.on("unhandledRejection", onRejection);
-
-    try {
-      // 1. Failing snapshot before writeHead must return clean JSON 500 with zero unhandledRejection.
-      const spy = vi.spyOn(hub, "getAssistantItemsSnapshot").mockRejectedValueOnce(new Error("snapshot boom"));
-      const failRes = await fetchWithHubAuth(`http://127.0.0.1:${server.port}/api/assistant/stream`);
-      expect(failRes.status).toBe(500);
-      const failBody = (await failRes.json()) as { error?: string };
-      expect(failBody.error).toContain("snapshot boom");
-      spy.mockRestore();
-
-      // 2. Live SSE receives subsequent broadcast events and terminates cleanly when server.close() runs.
-      const res = await fetchWithHubAuth(`http://127.0.0.1:${server.port}/api/assistant/stream`);
-      expect(res.status).toBe(200);
-      const reader = res.body!.getReader();
-      const decoder = new TextDecoder();
-      const first = await reader.read();
-      expect(decoder.decode(first.value)).toContain("event: assistant_items");
-
-      const chunks: string[] = [];
-      const drain = (async () => {
-        while (true) {
-          const next = await reader.read();
-          if (next.done) break;
-          chunks.push(decoder.decode(next.value, { stream: true }));
-        }
-      })();
-
-      await hub.assistantCoordinator.proposeDecisionCard({
-        situationKey: "sse-live:1",
-        sourceApp: "com.readdle.SparkDesktop",
-        sourceLabel: "Spark Mail",
-        title: "后续推送卡片",
-        summary: "验证 SSE 后续业务事件",
-        pendingAction: {
-          actionId: "act-sse-1",
-          kind: "spark_create_draft",
-          label: "确认存为草稿",
-          targetLabel: "client@example.com",
-          previewText: "验证内容",
-          driverId: "spark-mail",
-          operation: "create_draft",
-          params: { replyToThreadId: "thr-sse", body: "验证内容" },
-        },
-      });
-      await new Promise((r) => setTimeout(r, 80));
-      await server.close();
-      await drain;
-      expect(chunks.join("")).toContain("后续推送卡片");
-      expect(rejections).toEqual([]);
-    } finally {
-      process.off("unhandledRejection", onRejection);
-      await server.close().catch(() => {});
-      await hub.close();
+    if (r.status !== 0 || !Buffer.isBuffer(r.stdout) || r.stdout.length < 40) throw new Error("plutil unavailable");
+    return r.stdout;
+  };
+  const NOTIF_SQL = [
+    "PRAGMA journal_mode = WAL;",
+    "CREATE TABLE app (app_id INTEGER PRIMARY KEY, identifier TEXT NOT NULL);",
+    "CREATE TABLE record (rec_id INTEGER PRIMARY KEY AUTOINCREMENT, app_id INTEGER NOT NULL, delivered_date REAL, data BLOB NOT NULL);",
+  ].join(" ");
+  const mkDb = (dbPath: string, sql = NOTIF_SQL): DatabaseSync => {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    db.exec(sql);
+    return db;
+  };
+  const addNotif = (db: DatabaseSync, appId: string, p: { title?: string; subtitle?: string; body?: string; thread?: string }) => {
+    let row = db.prepare("SELECT app_id FROM app WHERE identifier = ?").get(appId) as { app_id?: number } | undefined;
+    if (!row?.app_id) {
+      row = { app_id: Number(db.prepare("INSERT INTO app (identifier) VALUES (?)").run(appId).lastInsertRowid) };
     }
+    const req: Record<string, string> = {};
+    if (p.title) req.titl = p.title;
+    if (p.subtitle) req.subt = p.subtitle;
+    if (p.body) req.body = p.body;
+    if (p.thread) req.thrd = p.thread;
+    const blob = mkBplist({ app: appId, req });
+    return Number(db.prepare("INSERT INTO record (app_id, delivered_date, data) VALUES (?, ?, ?)").run(row.app_id, 785_000_000, blob).lastInsertRowid);
+  };
+  const mkSensor = (prefix: string, sql?: string) => {
+    const root = useTempDir(prefix);
+    const dbPath = path.join(root, "db2", "db");
+    let db = mkDb(dbPath, sql);
+    const batches: ConnectorEventBatch[] = [];
+    const sensor = new MacOsNotificationSensor({
+      envId: "local", envName: "Test Mac", privateDir: path.join(root, ".kulo-env"),
+      databasePath: dbPath, pollIntervalMs: 60_000, onStatus: () => {}, onBatch: (b) => batches.push(b),
+    });
+    registerCleanup(() => {
+      sensor.close();
+      db.close();
+    });
+    return {
+      sensor, batches,
+      get db() {
+        return db;
+      },
+      recreateDb() {
+        db.close();
+        fs.rmSync(path.dirname(dbPath), { recursive: true, force: true });
+        db = mkDb(dbPath);
+      },
+    };
+  };
+
+  it("parses bplist00 UTF-16, filters OTP/1Password/muted on WAL, enforces ACK/hubId/gapDetected, and fails closed on bad schema", async () => {
+    const blob = mkBplist({ app: WX, req: { titl: "研发群", subt: "张三", body: "评审会", thrd: "chat_123" } });
+    expect(extractNotificationPlist(new Uint8Array(blob)))
+      .toMatchObject({ appId: WX, title: "研发群", subtitle: "张三", body: "评审会", threadId: "chat_123" });
+    expect(() => parseBinaryPlist(new Uint8Array(10))).toThrow("bplist_invalid_size");
+    expect(() => parseBinaryPlist(new Uint8Array(300 * 1024))).toThrow("bplist_invalid_size");
+    expect(extractNotificationPlist(new Uint8Array(Buffer.from("not-a-plist-at-all-padding-padding-padding-padding")))).toBeNull();
+
+    const s1 = mkSensor("kulo-macos-n-");
+    addNotif(s1.db, WX, { title: "旧", body: "旧" });
+    s1.sensor.setHubIdentity("hub-A");
+    s1.sensor.configure({ driverId: "macos-notifications", enabled: true, mutedApps: ["com.example.muted"] });
+    await new Promise((r) => setTimeout(r, 80));
+    expect([s1.sensor.status.permission, s1.batches.length]).toEqual(["granted", 0]);
+
+    addNotif(s1.db, "com.apple.MobileSMS", { title: "10690000", body: "您的验证码是 482910，5分钟有效" });
+    addNotif(s1.db, "com.1password.1password", { title: "1Password", body: "Vault unlocked" });
+    addNotif(s1.db, "com.example.muted", { title: "Promo", body: "Buy now" });
+    const vId = addNotif(s1.db, WX, { title: "李总", body: "合同", thread: "wx-li" });
+    await s1.sensor.scanNow();
+    expect(s1.batches).toHaveLength(1);
+    expect(s1.batches[0]!.events[0])
+      .toMatchObject({ nativeEventId: String(vId), appId: WX, appLabel: "微信", title: "李总", threadHint: "wx-li" });
+
+    const sId = addNotif(s1.db, "com.tencent.qq", { title: "技术群", body: "打包" });
+    await s1.sensor.scanNow();
+    expect(s1.batches).toHaveLength(1);
+    const ackB = (b: ConnectorEventBatch) => s1.sensor.handleAck({
+      batchId: b.batchId, driverId: "macos-notifications", streamId: b.streamId,
+      sourceEpoch: b.sourceEpoch, cursorAfter: b.cursorAfter, status: "accepted",
+    });
+    ackB(s1.batches[0]!);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(s1.batches[1]!.events[0]).toMatchObject({ nativeEventId: String(sId), appId: "com.tencent.qq", appLabel: "QQ" });
+    ackB(s1.batches[1]!);
+    s1.sensor.setHubIdentity("hub-B");
+    await s1.sensor.scanNow();
+    expect(s1.batches).toHaveLength(2);
+
+    const g = mkSensor("kulo-macos-g-");
+    g.sensor.setHubIdentity("hub-A");
+    for (let i = 0; i < 5; i += 1) addNotif(g.db, WX, { title: "A", body: `old-${i}` });
+    g.sensor.configure({ driverId: "macos-notifications", enabled: true, mutedApps: [] });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(g.batches).toHaveLength(0);
+    g.recreateDb();
+    addNotif(g.db, WX, { title: "新库", body: "重建后第一条" });
+    await g.sensor.scanNow();
+    expect(g.batches[0]).toMatchObject({ gapDetected: true, events: [{ body: "重建后第一条" }] });
+    expect(mkSensor("kulo-macos-b-", "CREATE TABLE weird (id INTEGER PRIMARY KEY);").sensor.status.permission)
+      .toBe("unsupported_schema");
   });
 });
