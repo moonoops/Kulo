@@ -1,255 +1,136 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Button, Chip, Label, Spinner, Switch } from "@heroui/react";
-import { redactSecrets, type BuiltinMemoryStateView } from "@kulo/protocol";
+import type { BuiltinMemoryStateView as State } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
+import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { BUILTIN_MEMORY_CHANGED_EVENT, builtinMemoryApi, publishBuiltinMemoryState } from "./builtin-memory-api";
+import { formatRedactedError, generateClientId } from "../../lib/async-hooks";
+import { builtinMemoryApi, publishBuiltinMemoryState, subscribeBuiltinMemoryState } from "./builtin-memory-api";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
+import { actionBtn, statusChip, useDirtyEffect, useKeyedAction } from "./settings-shared-utils";
 
-const DEFAULT_BUILTIN_MEMORY_STATE: BuiltinMemoryStateView = {
-  enabled: true,
-  revision: 1,
-  clearTargetEpoch: 0,
-  appliedClearEpoch: 0,
-  engineEpoch: 1,
-  clearedAt: null,
-  supersededByHindsight: false,
+const DEF: State = {
+  enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null, supersededByHindsight: false,
 };
+type LoadStatus = "ready" | "loading" | "error" | "forbidden";
 
-function newOperationId(): string {
-  return `bm-clear-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
-}
-
-export function BuiltinMemorySection({
-  connected = true,
-  hindsightEnabled = false,
-  initialState,
-  onBusyChange,
-}: {
-  connected?: boolean;
-  hindsightEnabled?: boolean;
-  initialState?: BuiltinMemoryStateView;
-  onBusyChange?: (busy: boolean) => void;
+export function BuiltinMemorySection({ connected = true, hindsightEnabled = false, initialState, onBusyChange }: {
+  connected?: boolean; hindsightEnabled?: boolean; initialState?: State; onBusyChange?: (busy: boolean) => void;
 }) {
   useI18n();
-  const [state, setState] = useState<BuiltinMemoryStateView>(
-    () => initialState ?? { ...DEFAULT_BUILTIN_MEMORY_STATE, supersededByHindsight: hindsightEnabled },
-  );
-  const [loadStatus, setLoadStatus] = useState<"ready" | "loading" | "error" | "forbidden">(
-    () => (initialState ? "ready" : "loading"),
-  );
-  const [pending, setPending] = useState<"enabled" | "clear" | null>(null);
-  const [error, setError] = useState<string>();
-  const [clearedNotice, setClearedNotice] = useState(false);
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const clearOpIdRef = useRef<string | null>(null);
-  const switchRef = useRef<HTMLElement>(null);
-  const clearButtonRef = useRef<HTMLButtonElement>(null);
-  const restoreFocusRef = useRef<"switch" | "clear" | null>(null);
-  const busy = pending !== null;
+  const [ui, setUi] = useState<{ state: State; status: LoadStatus; cleared: boolean; confirmOp: string | null }>(() => ({
+    state: initialState ?? { ...DEF, supersededByHindsight: hindsightEnabled },
+    status: initialState ? "ready" : "loading", cleared: false, confirmOp: null,
+  }));
+  const patchUi = (p: Partial<typeof ui>) => setUi((u) => ({ ...u, ...p }));
+  const act = useKeyedAction();
+  const focusRef = useRef<HTMLElement | null>(null);
+  const busy = Boolean(act.busy);
   useSettingsPending(busy);
-
-  useEffect(() => {
-    onBusyChange?.(busy);
-    return () => onBusyChange?.(false);
-  }, [busy, onBusyChange]);
-
-  const refreshState = useCallback(async (signal?: AbortSignal) => {
+  useDirtyEffect(busy, onBusyChange);
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     try {
-      const next = await builtinMemoryApi.getState(signal);
-      setState(next);
-      setLoadStatus("ready");
-      setError(undefined);
-    } catch (cause) {
+      const state = await builtinMemoryApi.getState(signal);
+      setUi((u) => ({ ...u, state, status: "ready" }));
+      act.setError(undefined);
+    } catch (c) {
       if (signal?.aborted) return;
-      setLoadStatus(cause instanceof KuloApiError && cause.status === 403 ? "forbidden" : "error");
-      setError(redactSecrets(cause instanceof Error ? cause.message : t("读取内置记忆状态失败", "Failed to load built-in memory state")));
+      setUi((u) => ({ ...u, status: c instanceof KuloApiError && c.status === 403 ? "forbidden" : "error" }));
+      act.setError(formatRedactedError(c, t("读取内置记忆状态失败", "Failed to load built-in memory state")));
     }
-  }, []);
-
+  }, [act.setError]);
   useEffect(() => {
     if (!connected || initialState) return;
-    const controller = new AbortController();
-    void refreshState(controller.signal);
-    return () => controller.abort();
-  }, [connected, hindsightEnabled, initialState, refreshState]);
-
+    const ctrl = new AbortController();
+    void refresh(ctrl.signal);
+    return () => ctrl.abort();
+  }, [connected, hindsightEnabled, initialState, refresh]);
+  useEffect(() => subscribeBuiltinMemoryState((next) => setUi((u) => ({
+    ...u, status: "ready",
+    state: next.revision >= u.state.revision || next.supersededByHindsight !== u.state.supersededByHindsight ? next : u.state,
+  }))), []);
   useEffect(() => {
-    const onChanged = (event: Event) => {
-      const next = (event as CustomEvent<BuiltinMemoryStateView>).detail;
-      if (next && typeof next.revision === "number") {
-        setState((cur) => (next.revision >= cur.revision || next.supersededByHindsight !== cur.supersededByHindsight ? next : cur));
-        setLoadStatus("ready");
-      }
-    };
-    window.addEventListener(BUILTIN_MEMORY_CHANGED_EVENT, onChanged);
-    return () => window.removeEventListener(BUILTIN_MEMORY_CHANGED_EVENT, onChanged);
-  }, []);
-
-  useEffect(() => {
-    if (!busy && restoreFocusRef.current) {
-      const target = restoreFocusRef.current;
-      restoreFocusRef.current = null;
-      if (document.activeElement === document.body) {
-        if (target === "switch") switchRef.current?.querySelector<HTMLElement>('[role="switch"]')?.focus();
-        else clearButtonRef.current?.focus();
-      }
-    }
+    if (busy || !focusRef.current || document.activeElement !== document.body) return;
+    focusRef.current.focus();
+    focusRef.current = null;
   }, [busy]);
 
-  const controlsReady = loadStatus === "ready";
-  const superseded = controlsReady ? state.supersededByHindsight : hindsightEnabled;
-  const effectiveEnabled = controlsReady && state.enabled && !superseded && !state.blocked;
-
-  const handleToggle = async (nextEnabled: boolean) => {
-    if (busy || !connected || !controlsReady || superseded) return;
-    restoreFocusRef.current = switchRef.current?.contains(document.activeElement) ? "switch" : null;
-    setPending("enabled");
-    setError(undefined);
-    setClearedNotice(false);
-    try {
-      const updated = await builtinMemoryApi.setEnabled({
-        enabled: nextEnabled,
-        expectedRevision: state.revision,
-      });
-      setState(updated);
+  const { state, status, cleared, confirmOp } = ui;
+  const ready = status === "ready";
+  const superseded = ready ? state.supersededByHindsight : hindsightEnabled;
+  const active = ready && state.enabled && !superseded && !state.blocked;
+  const locked = !connected || !ready || busy;
+  const mutate = (kind: "enabled" | "clear", task: () => Promise<State>, fb: string, done?: () => void) =>
+    void act.run(kind, async () => {
+      const updated = await task();
+      patchUi({ state: updated });
       publishBuiltinMemoryState(updated);
-    } catch (cause) {
-      if (cause instanceof KuloApiError && cause.status === 409) {
-        await refreshState();
-      }
-      setError(redactSecrets(cause instanceof Error ? cause.message : t("更新内置记忆开关失败", "Failed to update built-in memory setting")));
-    } finally {
-      setPending(null);
-    }
-  };
-
-  const openClearConfirm = () => {
-    if (busy || !connected || !controlsReady) return;
-    clearOpIdRef.current = newOperationId();
-    setError(undefined);
-    setClearedNotice(false);
-    setConfirmOpen(true);
-  };
-
-  const handleClearConfirm = async () => {
-    if (busy || !connected || !controlsReady) return;
-    restoreFocusRef.current = "clear";
-    setPending("clear");
-    setError(undefined);
-    const operationId = clearOpIdRef.current ?? newOperationId();
-    clearOpIdRef.current = operationId;
-    try {
-      const updated = await builtinMemoryApi.clear({
-        confirm: true,
-        expectedEpoch: state.clearTargetEpoch,
-        operationId,
-      });
-      setState(updated);
-      publishBuiltinMemoryState(updated);
-      clearOpIdRef.current = null;
-      setConfirmOpen(false);
-      setClearedNotice(true);
-    } catch (cause) {
-      if (cause instanceof KuloApiError && cause.status === 409) {
-        await refreshState();
-        clearOpIdRef.current = null;
-        setConfirmOpen(false);
-      }
-      setError(redactSecrets(cause instanceof Error ? cause.message : t("清空内置记忆失败", "Failed to clear built-in memory")));
-    } finally {
-      setPending(null);
-    }
-  };
-
-  const statusChip = superseded
-    ? <Chip size="sm" variant="soft">{t("由 Hindsight 接管", "Managed by Hindsight")}</Chip>
-    : loadStatus === "loading"
-      ? undefined
-      : loadStatus === "forbidden" || loadStatus === "error" || state.blocked
-        ? <Chip size="sm" variant="soft" color="warning">{t("暂不可用", "Unavailable")}</Chip>
-        : <Chip size="sm" variant="soft" color={effectiveEnabled ? "success" : "default"}>{effectiveEnabled ? t("已启用", "Enabled") : t("未启用", "Disabled")}</Chip>;
-
+      done?.();
+    }, {
+      onError: (_, c) => {
+        if (c instanceof KuloApiError && c.status === 409) {
+          void refresh();
+          if (kind === "clear") patchUi({ confirmOp: null });
+        }
+        act.setError(formatRedactedError(c, fb));
+      },
+    });
+  const badge = superseded ? statusChip(t("由 Hindsight 接管", "Managed by Hindsight"))
+    : status === "loading" ? undefined
+      : !ready || state.blocked ? statusChip(t("暂不可用", "Unavailable"), "warning")
+        : statusChip(active ? t("已启用", "Enabled") : t("未启用", "Disabled"), active ? "success" : "default");
+  const captureFocus = () => { focusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
+  const clearLabel = t("清空内置记忆", "Clear built-in memory");
+  const clearDesc = t(
+    "将永久清空个人及项目共享的内置长期记忆。聊天记录、近期工作、身份约定、协作关系及外部 Hindsight 服务会保留。",
+    "Permanently clears personal and shared project built-in long-term memory. "
+      + "Chat history, recent work, identity agreement, working relationship, and external Hindsight services will be kept.",
+  );
   return (
     <div className="kulo-settings-form gap-4" aria-busy={busy || undefined}>
-      <SettingsSection title={t("内置记忆", "Built-in memory")} status={statusChip}>
+      <SettingsSection title={t("内置记忆", "Built-in memory")} status={badge}>
         <SettingsList label={t("内置记忆选项", "Built-in memory options")}>
-          <Switch
-            ref={switchRef as never}
-            className="w-full"
-            aria-label={t("启用内置记忆", "Enable built-in memory")}
-            isSelected={controlsReady && state.enabled}
-            isDisabled={!connected || !controlsReady || busy || superseded}
-            onChange={(next) => void handleToggle(next)}
-          >
-            <Switch.Content className="kulo-settings-row kulo-settings-row--toggle">
-              <div className="flex min-w-0 items-center gap-2">
-                <Label className="text-sm font-normal text-foreground">{t("启用内置记忆", "Enable built-in memory")}</Label>
-                {pending === "enabled" && <Spinner size="sm" aria-label={t("保存内置记忆状态", "Saving built-in memory state")} />}
-              </div>
-              <Switch.Control className="justify-self-end"><Switch.Thumb /></Switch.Control>
-            </Switch.Content>
-          </Switch>
+          <SwitchRow
+            label={t("启用内置记忆", "Enable built-in memory")} ariaLabel={t("启用内置记忆", "Enable built-in memory")}
+            isSelected={ready && state.enabled} isDisabled={locked || superseded} isPending={act.busy === "enabled"}
+            onChange={(enabled) => {
+              if (locked || superseded) return;
+              captureFocus();
+              patchUi({ cleared: false });
+              mutate("enabled", () => builtinMemoryApi.setEnabled({ enabled, expectedRevision: state.revision }),
+                t("更新内置记忆开关失败", "Failed to update built-in memory setting"));
+            }}
+          />
           <div className="kulo-settings-row kulo-settings-row--toggle">
             <span className="kulo-field-label text-sm font-normal text-foreground">{t("本地长期记忆", "Local long-term memory")}</span>
-            <Button
-              ref={clearButtonRef}
-              type="button"
-              size="sm"
-              variant="secondary"
-              className="justify-self-end"
-              isDisabled={!connected || !controlsReady || busy}
-              isPending={pending === "clear"}
-              onPress={openClearConfirm}
-            >
-              {t("清空内置记忆", "Clear built-in memory")}
-            </Button>
+            <div className="justify-self-end">
+              {actionBtn(clearLabel, () => {
+                if (locked) return;
+                captureFocus();
+                act.setError(undefined);
+                patchUi({ cleared: false, confirmOp: generateClientId("bm-clear") });
+              }, { variant: "secondary", isDisabled: locked, isPending: act.busy === "clear" })}
+            </div>
           </div>
         </SettingsList>
       </SettingsSection>
-
-      {!confirmOpen && error && (
-        <Alert status="danger" role="alert" className="rounded-2xl p-3">
-          <Alert.Content className="flex-1 break-words text-sm">{error}</Alert.Content>
-        </Alert>
-      )}
-      {!error && clearedNotice && (
-        <Alert status="success" role="status" className="rounded-2xl p-3">
-          <Alert.Content className="text-sm">{t("内置记忆已清空", "Built-in memory cleared")}</Alert.Content>
-        </Alert>
-      )}
-
+      {!confirmOp && act.error && <StatusAlert status="danger">{act.error}</StatusAlert>}
+      {!act.error && cleared && <StatusAlert status="success" role="status">{t("内置记忆已清空", "Built-in memory cleared")}</StatusAlert>}
       <ConfirmDialog
-        open={confirmOpen}
-        title={t("清空内置记忆？", "Clear built-in memory?")}
-        description={(
-          <div className="flex flex-col gap-3">
-            <p className="m-0">
-              {t(
-                "将永久清空个人及项目共享的内置长期记忆。聊天记录、近期工作、身份约定、协作关系及外部 Hindsight 服务会保留。",
-                "Permanently clears personal and shared project built-in long-term memory. Chat history, recent work, identity agreement, working relationship, and external Hindsight services will be kept.",
-              )}
-            </p>
-            {error && (
-              <Alert status="danger" role="alert" className="rounded-2xl p-3">
-                <Alert.Content className="flex-1 break-words text-sm">{error}</Alert.Content>
-              </Alert>
-            )}
-          </div>
-        )}
-        confirmLabel={t("清空内置记忆", "Clear built-in memory")}
-        status="danger"
-        isPending={pending === "clear"}
+        open={confirmOp !== null} status="danger" isPending={act.busy === "clear"}
+        title={t("清空内置记忆？", "Clear built-in memory?")} confirmLabel={clearLabel}
+        description={<div className="flex flex-col gap-3"><p className="m-0">{clearDesc}</p>{act.error && <StatusAlert status="danger">{act.error}</StatusAlert>}</div>}
         onCancel={() => {
-          if (pending !== "clear") {
-            clearOpIdRef.current = null;
-            setError(undefined);
-            setConfirmOpen(false);
-          }
+          if (act.busy === "clear") return;
+          act.setError(undefined);
+          patchUi({ confirmOp: null });
         }}
-        onConfirm={() => void handleClearConfirm()}
+        onConfirm={() => {
+          if (locked || !confirmOp) return;
+          mutate("clear", () => builtinMemoryApi.clear({ confirm: true, expectedEpoch: state.clearTargetEpoch, operationId: confirmOp }),
+            t("清空内置记忆失败", "Failed to clear built-in memory"), () => patchUi({ confirmOp: null, cleared: true }));
+        }}
       />
     </div>
   );

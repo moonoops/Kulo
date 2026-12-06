@@ -1,335 +1,286 @@
-import { getLanguage, translate as t, useI18n } from "../../kulo-i18n";
-import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Spinner, toast } from "@heroui/react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Button, Spinner, toast } from "@heroui/react";
 import { QRCodeSVG } from "qrcode.react";
-import { CONNECTION_ROUTE_PRIORITY, type DeviceInterconnectionView, type DiscoverableRelayCandidate, type MobileConnectionCandidate, type MobileInvitation } from "@kulo/protocol";
+import { CONNECTION_ROUTE_PRIORITY } from "@kulo/protocol";
+import type * as P from "@kulo/protocol";
 import { deviceDisplayKind } from "../../components/device-identity";
-import { KuloApiError } from "../../kulo-api";
+import { StatusAlert } from "../../components/ui-primitives";
 import { KuloIcon } from "../../kulo-icon";
+import { translate as t, useI18n } from "../../kulo-i18n";
+import { usePolling } from "../../lib/async-hooks";
+import { errText, isIgnorableCancel, isPrimaryDevice, mobileDeviceApi, validUntil, type MobileHostConnection } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
-import { mobileDeviceApi, type MobileHostConnection } from "./device-api";
 import { PublicAccessModal } from "./public-access-modal";
-import "./mobile-pairing-panel.css";
+import { actionBtn, focusLater } from "./settings-shared-utils";
 
-type InvitationApi = { create(): Promise<MobileInvitation>; cancel(id: string): Promise<void> };
-
-function hasRelay(candidates: MobileConnectionCandidate[], id: string): boolean {
-  return candidates.some(candidate => candidate.route === "relay" && candidate.relayNodeId === id);
-}
-
-// The Hub may trim candidates to fit the QR code after publishing the connection snapshot.
-function invitationIncludesRelay(invitation: MobileInvitation, id: string): boolean {
+const hasRelay = (cs: P.MobileConnectionCandidate[], id: string) => cs.some((c) => c.route === "relay" && c.relayNodeId === id);
+function includesRelay(inv: P.MobileInvitation, id: string): boolean {
   try {
-    const data = new URL(invitation.qrValue).searchParams.get("data");
-    if (!data) return false;
-    const payload = JSON.parse(atob(data.replaceAll("-", "+").replaceAll("_", "/")));
-    return Array.isArray(payload.candidates) && hasRelay(payload.candidates, id);
+    const data = new URL(inv.qrValue).searchParams.get("data");
+    const p = data && JSON.parse(atob(data.replaceAll("-", "+").replaceAll("_", "/")));
+    return Array.isArray(p?.candidates) && hasRelay(p.candidates, id);
   } catch { return false; }
 }
-
 export class MobileInvitationCleanupError extends Error {
   constructor() { super(t("取消手机配对失败，请稍后重试。", "Failed to cancel phone pairing. Try again later.")); }
 }
-
-/** A create response can arrive after its tab closes, so it still needs revocation. */
 export class MobileInvitationSession {
-  #current?: MobileInvitation;
-  #disposed = false;
-  #pending?: Promise<MobileInvitation | undefined>;
-  constructor(private readonly api: InvitationApi) {}
-
-  async #cancel(id: string): Promise<void> {
-    try { await this.api.cancel(id); }
-    catch (error) {
-      if (!(error instanceof KuloApiError && (error.status === 404 || error.status === 410))) {
-        throw new MobileInvitationCleanupError();
-      }
-    }
+  #cur?: P.MobileInvitation;
+  #dead = false;
+  #pending?: Promise<P.MobileInvitation | undefined>;
+  constructor(private readonly api: { create(): Promise<P.MobileInvitation>; cancel(id: string): Promise<void> }) {}
+  async #revoke() {
+    const cur = this.#cur;
+    if (!cur) return;
+    try { await this.api.cancel(cur.id); }
+    catch (e) { if (!isIgnorableCancel(e)) throw new MobileInvitationCleanupError(); }
+    if (this.#cur?.id === cur.id) this.#cur = undefined;
   }
-
-  async #revokeCurrent(): Promise<void> {
-    if (!this.#current) return;
-    const current = this.#current;
-    await this.#cancel(current.id);
-    if (this.#current?.id === current.id) this.#current = undefined;
-  }
-
-  generate(requiredRelayId?: string): Promise<MobileInvitation | undefined> {
+  generate(relayId?: string): Promise<P.MobileInvitation | undefined> {
     if (this.#pending) return this.#pending;
-    const pending = this.#generate(requiredRelayId);
-    this.#pending = pending;
-    const clear = () => { if (this.#pending === pending) this.#pending = undefined; };
-    void pending.then(clear, clear);
-    return pending;
+    const p = this.#run(relayId).finally(() => { if (this.#pending === p) this.#pending = undefined; });
+    return (this.#pending = p);
   }
-
-  async #generate(requiredRelayId?: string): Promise<MobileInvitation | undefined> {
-    await this.#revokeCurrent();
-    if (this.#disposed) return;
-    // Do not abort this POST: its response identifies the invitation to revoke.
-    const next = await this.api.create();
-    this.#current = next;
-    if (this.#disposed || (requiredRelayId && !invitationIncludesRelay(next, requiredRelayId))) {
-      await this.#revokeCurrent();
-      if (!this.#disposed) throw new Error(t("新二维码未包含该中继，请重试。", "The new code does not include this relay. Try again."));
+  async #run(relayId?: string) {
+    await this.#revoke();
+    if (this.#dead) return;
+    const next = (this.#cur = await this.api.create());
+    if (this.#dead || (relayId && !includesRelay(next, relayId))) {
+      await this.#revoke();
+      if (!this.#dead) throw new Error(t("新二维码未包含该中继，请重试。", "The new code does not include this relay. Try again."));
       return;
     }
     return next;
   }
-
-  async dispose(): Promise<void> {
-    this.#disposed = true;
-    await this.#revokeCurrent();
+  async dispose() {
+    this.#dead = true;
+    await this.#revoke();
   }
 }
-
 export function validatedTailscaleLoginURL(raw: string): string {
-  let url: URL;
-  try { url = new URL(raw); } catch { throw new Error(t("主机尚未准备好 Tailscale 登录，请重试。", "The host is not ready for Tailscale sign-in. Try again.")); }
-  if (url.protocol !== "https:" || url.username || url.password || url.port ||
-      !(url.hostname === "tailscale.com" || url.hostname.endsWith(".tailscale.com"))) {
+  let u: URL;
+  try { u = new URL(raw); }
+  catch { throw new Error(t("主机尚未准备好 Tailscale 登录，请重试。", "The host is not ready for Tailscale sign-in. Try again.")); }
+  if (u.protocol !== "https:" || u.username || u.password || u.port || !/(?:^|\.)tailscale\.com$/.test(u.hostname)) {
     throw new Error(t("Tailscale 登录地址无效。", "Invalid Tailscale sign-in URL."));
   }
-  return url.href;
+  return u.href;
 }
-
-function tailscaleLabel(connection: MobileHostConnection): string {
-  const { state, mode } = connection.tailscale;
-  if (state === "Running") return mode === "system" ? t("已复用主机 Tailscale", "Using the host's existing Tailscale connection") : t("主机 Tailscale 在线", "Host Tailscale is online");
-  if (state === "NeedsLogin") return t("主机需要登录 Tailscale", "Host Tailscale sign-in required");
-  if (state === "NeedsMachineAuth") return t("等待批准主机 Tailscale 节点", "Waiting for host Tailscale node approval");
-  if (state === "Starting" || state === "NoState") return t("正在准备主机 Tailscale", "Preparing host Tailscale");
-  return t("主机远程连接尚未就绪", "Host remote connection is not ready");
-}
-
-function readableError(error: unknown, fallback: string): string {
-  return error instanceof Error ? error.message : fallback;
-}
-
-function routeSummary(connection: MobileHostConnection, view: DeviceInterconnectionView): string {
-  const routes: Array<{ route: MobileConnectionCandidate["route"]; label: string }> = connection.candidates.map(candidate => {
-    switch (candidate.route) {
-      case "lan": return { route: "lan", label: t("局域网", "LAN") };
-      case "public": return { route: "public", label: t("公网直连", "Public direct") };
-      case "p2p": return { route: "p2p", label: t("P2P 直连", "P2P direct") };
-      case "tailscale": return { route: "tailscale", label: "Tailscale" };
-      case "relay": {
-        const name = candidate.relayNodeName || view.devices.find(device => device.id === candidate.relayNodeId)?.name;
-        return { route: "relay", label: name ? t(`公网中继（${name}）`, `Public relay (${name})`) : t("公网中继", "Public relay") };
-      }
-    }
-  });
-  if (connection.cloudP2PPolicy?.enabled && !routes.some(item => item.route === "p2p")) {
-    routes.push({ route: "p2p", label: t("P2P 直连", "P2P direct") });
+const TS_MAP: Record<string, readonly [string, string]> = {
+  NeedsLogin: ["主机需要登录 Tailscale", "Host Tailscale sign-in required"],
+  NeedsMachineAuth: ["等待批准主机 Tailscale 节点", "Waiting for host Tailscale node approval"],
+  Starting: ["正在准备主机 Tailscale", "Preparing host Tailscale"],
+  NoState: ["正在准备主机 Tailscale", "Preparing host Tailscale"],
+};
+function tsLabel({ tailscale: { state, mode } }: MobileHostConnection) {
+  if (state === "Running") {
+    return mode === "system"
+      ? t("已复用主机 Tailscale", "Using the host's existing Tailscale connection")
+      : t("主机 Tailscale 在线", "Host Tailscale is online");
   }
-  const labels = routes
-    .sort((a, b) => CONNECTION_ROUTE_PRIORITY[a.route] - CONNECTION_ROUTE_PRIORITY[b.route])
-    .map(item => item.label);
-  return [...new Set(labels)].join(" · ");
+  return TS_MAP[state] ? t(...TS_MAP[state]) : t("主机远程连接尚未就绪", "Host remote connection is not ready");
 }
+function routeSummary(conn: MobileHostConnection, view: P.DeviceInterconnectionView): string {
+  const names = { lan: t("局域网", "LAN"), public: t("公网直连", "Public direct"), p2p: t("P2P 直连", "P2P direct"), tailscale: "Tailscale" };
+  const routes = conn.candidates.map((c) => {
+    if (c.route !== "relay") return { route: c.route, label: names[c.route] };
+    const name = c.relayNodeName || view.devices.find((d) => d.id === c.relayNodeId)?.name;
+    return { route: "relay" as const, label: name ? t(`公网中继（${name}）`, `Public relay (${name})`) : t("公网中继", "Public relay") };
+  });
+  if (conn.cloudP2PPolicy?.enabled && !routes.some((r) => r.route === "p2p")) routes.push({ route: "p2p", label: names.p2p });
+  return [...new Set(routes.sort((a, b) => CONNECTION_ROUTE_PRIORITY[a.route] - CONNECTION_ROUTE_PRIORITY[b.route]).map((r) => r.label))].join(" · ");
+}
+const STATUS_CLS = "flex flex-wrap items-center justify-center gap-2 text-xs text-muted";
+const ROW_CLS = "flex flex-wrap justify-center gap-2";
+const QR_CLS = "flex w-[min(100%,280px)] justify-center self-center overflow-hidden rounded-xl border border-border bg-white [&_svg]:block [&_svg]:h-auto [&_svg]:w-full";
+const statusLine = (label: string, extra?: ReactNode) => <div className={STATUS_CLS} role="status"><Spinner size="sm" />{label}{extra}</div>;
+const secBtn = (label: ReactNode, onPress: () => void, o?: { isDisabled?: boolean; isPending?: boolean }) => actionBtn(label, onPress, { variant: "secondary", ...o });
 
 export function MobilePairingPanel({ view, onInvitation, onRefresh, refreshTrigger = 0 }: {
-  view: DeviceInterconnectionView;
-  onInvitation: (deviceId: string) => void;
-  onRefresh: () => Promise<void>;
-  refreshTrigger?: number;
+  view: P.DeviceInterconnectionView; onInvitation: (id: string) => void; onRefresh: () => Promise<void>; refreshTrigger?: number;
 }) {
   useI18n();
-  const [connection, setConnection] = useState<MobileHostConnection>();
-  const [editingRelay, setEditingRelay] = useState<{ deviceId: string; candidate?: DiscoverableRelayCandidate }>();
-  const [requiredRelayId, setRequiredRelayId] = useState<string>();
-  const [invitation, setInvitation] = useState<MobileInvitation>();
-  const [busy, setBusy] = useState(true);
-  const [loginBusy, setLoginBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  const [pollError, setPollError] = useState<string>();
+  const [st, setSt] = useState<{
+    conn?: MobileHostConnection; inv?: P.MobileInvitation; edit?: { id: string; cand?: P.DiscoverableRelayCandidate };
+    reqRelay?: string; busy: boolean; loginBusy: boolean; err?: string; pollErr?: string;
+  }>({ busy: true, loginBusy: false });
   const [now, setNow] = useState(Date.now());
-  const active = useRef(false);
-  const session = useRef<MobileInvitationSession | null>(null);
-  const statusAbort = useRef<AbortController | null>(null);
-  const loginAbort = useRef<AbortController | null>(null);
-  const routeStatus = useRef<HTMLSpanElement>(null);
-  const target = view.devices.find((device) => device.id === invitation?.deviceId);
-  const paired = !!target && target.status !== "pending";
-  const expired = !!invitation && now >= invitation.expiresAt && !paired;
+  const { conn, inv, edit, reqRelay, busy, loginBusy, err, pollErr } = st;
+  const upd = (p: Partial<typeof st>) => setSt((c) => ({ ...c, ...p }));
+  const routeEl = useRef<HTMLSpanElement>(null);
+  const findDev = (id?: string) => view.devices.find((d) => d.id === id);
+  const target = findDev(inv?.deviceId);
+  const paired = Boolean(target && target.status !== "pending");
+  const expired = Boolean(inv) && now >= inv!.expiresAt && !paired;
   const owner = Boolean(view.canManagePublicAccess || (view.canManageHub ?? view.role === "hub"));
-  const callbacks = useRef({ onInvitation, onRefresh, paired });
-  callbacks.current = { onInvitation, onRefresh, paired };
-  const discoverable = connection?.discoverableRelays?.length ? connection.discoverableRelays : view.discoverableRelays;
-  const relay = Boolean(view.canManagePublicAccess) && discoverable?.find(candidate => view.devices.some(device =>
-    device.id === candidate.deviceId && device.kind !== "local" && device.clusterRole !== "primary" &&
-    deviceDisplayKind(device) === "computer" && !device.publicAccess?.enabled));
-  const editingDevice = editingRelay && view.devices.find(device => device.id === editingRelay.deviceId);
-  const relayStatus = view.devices.find(device => device.id === requiredRelayId)?.publicAccessStatus;
-  const unreachable = relayStatus?.state === "unreachable";
-  const summary = connection && routeSummary(connection, view);
-  const appliedRefreshTrigger = useRef(refreshTrigger);
+  const r = useRef({
+    active: false, session: null as MobileInvitationSession | null, statusAc: null as AbortController | null,
+    loginAc: null as AbortController | null, appliedRev: refreshTrigger, onInvitation, onRefresh, paired,
+  }).current;
+  Object.assign(r, { onInvitation, onRefresh, paired });
+  const isLive = (cur: MobileInvitationSession | null) => Boolean(cur && r.active && r.session === cur);
+
+  const discoverable = conn?.discoverableRelays?.length ? conn.discoverableRelays : view.discoverableRelays;
+  const relay = Boolean(view.canManagePublicAccess) && discoverable?.find((c) => view.devices.some((d) =>
+    d.id === c.deviceId && !isPrimaryDevice(d) && deviceDisplayKind(d) === "computer" && !d.publicAccess?.enabled,
+  ));
+  const editDev = findDev(edit?.id);
+  const relaySt = findDev(reqRelay)?.publicAccessStatus;
+  const unreachable = relaySt?.state === "unreachable";
+  const summary = conn && routeSummary(conn, view);
 
   const generate = async (relayId?: string) => {
-    const current = session.current;
-    if (!current || !active.current) return;
-    const isCurrent = () => active.current && session.current === current;
-    setBusy(true);
-    if (!relayId) setInvitation(undefined);
-    setError(undefined);
+    const cur = r.session;
+    if (!isLive(cur)) return;
+    upd({ busy: true, err: undefined, ...(!relayId && { inv: undefined }) });
     try {
-      statusAbort.current?.abort();
-      const controller = new AbortController();
-      statusAbort.current = controller;
-      if (relayId) await callbacks.current.onRefresh();
-      if (!isCurrent() || controller.signal.aborted) return;
-      const status = await mobileDeviceApi.connection(controller.signal);
-      if (!isCurrent() || controller.signal.aborted) return;
-      setConnection(status);
-      setPollError(undefined);
-      if (relayId && (callbacks.current.paired || !hasRelay(status.candidates, relayId))) return;
-      const next = await current.generate(relayId);
-      if (!next || !isCurrent()) return;
-      setInvitation(next);
-      setRequiredRelayId(undefined);
+      r.statusAc?.abort();
+      const ctrl = (r.statusAc = new AbortController());
+      const alive = () => isLive(cur) && !ctrl.signal.aborted;
+      if (relayId) await r.onRefresh();
+      if (!alive()) return;
+      const nextConn = await mobileDeviceApi.connection(ctrl.signal);
+      if (!alive()) return;
+      upd({ conn: nextConn, pollErr: undefined });
+      if (relayId && (r.paired || !hasRelay(nextConn.candidates, relayId))) return;
+      const next = await cur!.generate(relayId);
+      if (!next || !isLive(cur)) return;
+      upd({ inv: next, reqRelay: undefined });
       setNow(Date.now());
-      callbacks.current.onInvitation(next.deviceId);
-      await callbacks.current.onRefresh();
-    } catch (cause) {
-      if (isCurrent()) setError(readableError(cause, t("准备手机配对失败。", "Failed to prepare phone pairing.")));
-      else if (cause instanceof MobileInvitationCleanupError) toast.danger(cause.message);
-    } finally {
-      if (isCurrent()) setBusy(false);
-    }
+      r.onInvitation(next.deviceId);
+      await r.onRefresh();
+    } catch (c) {
+      if (isLive(cur)) upd({ err: errText(c, t("准备手机配对失败。", "Failed to prepare phone pairing.")) });
+      else if (c instanceof MobileInvitationCleanupError) toast.danger(c.message);
+    } finally { if (isLive(cur)) upd({ busy: false }); }
   };
 
   useEffect(() => {
-    if (!owner) { setBusy(false); return; }
-    active.current = true;
-    const current = new MobileInvitationSession({ create: mobileDeviceApi.invite, cancel: mobileDeviceApi.cancelInvite });
-    session.current = current;
-    void generate(requiredRelayId);
+    if (!owner) return upd({ busy: false });
+    r.active = true;
+    const cur = (r.session = new MobileInvitationSession({ create: mobileDeviceApi.invite, cancel: mobileDeviceApi.cancelInvite }));
+    void generate(reqRelay);
     return () => {
-      active.current = false;
-      statusAbort.current?.abort();
-      loginAbort.current?.abort();
-      void current.dispose().catch((cause: unknown) => toast.danger(readableError(cause, t("取消手机配对失败。", "Failed to cancel phone pairing."))));
+      r.active = false;
+      r.statusAc?.abort();
+      r.loginAc?.abort();
+      void cur.dispose().catch((c: unknown) => toast.danger(errText(c, t("取消手机配对失败。", "Failed to cancel phone pairing."))));
     };
   }, [owner]);
-
   useEffect(() => {
-    if (!owner || busy || callbacks.current.paired || refreshTrigger === appliedRefreshTrigger.current) return;
+    if (!owner || busy || r.paired || refreshTrigger === r.appliedRev) return;
     const timer = window.setTimeout(() => {
-      if (!active.current || callbacks.current.paired) return;
-      appliedRefreshTrigger.current = refreshTrigger;
-      void generate(requiredRelayId);
+      if (!r.active || r.paired) return;
+      r.appliedRev = refreshTrigger;
+      void generate(reqRelay);
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [owner, busy, refreshTrigger, requiredRelayId]);
+  }, [owner, busy, refreshTrigger, reqRelay]);
 
-  useEffect(() => {
-    if (!owner || busy) return;
-    let running = false;
-    let pollController: AbortController | undefined;
-    const current = session.current;
-    const timer = window.setInterval(() => {
-      if (running || !active.current) return;
-      running = true;
-      const controller = new AbortController();
-      pollController = controller;
-      void mobileDeviceApi.connection(controller.signal).then((status) => {
-        if (active.current && session.current === current && !controller.signal.aborted) {
-          setConnection(status);
-          setPollError(undefined);
-          if (requiredRelayId && !callbacks.current.paired && !error && hasRelay(status.candidates, requiredRelayId)) void generate(requiredRelayId);
-        }
-      }).catch((cause: unknown) => {
-        if (active.current && session.current === current && !controller.signal.aborted) setPollError(readableError(cause, t("读取主机连接状态失败。", "Failed to load host connection status.")));
-      }).finally(() => { running = false; });
-    }, 3_000);
-    return () => { window.clearInterval(timer); pollController?.abort(); };
-  }, [owner, busy, requiredRelayId, error]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, []);
+  usePolling(async () => {
+    const cur = r.session;
+    if (!isLive(cur)) return;
+    try {
+      const nextConn = await mobileDeviceApi.connection();
+      if (!isLive(cur)) return;
+      upd({ conn: nextConn, pollErr: undefined });
+      if (reqRelay && !r.paired && !err && hasRelay(nextConn.candidates, reqRelay)) void generate(reqRelay);
+    } catch (c) {
+      if (isLive(cur)) upd({ pollErr: errText(c, t("读取主机连接状态失败。", "Failed to load host connection status.")) });
+    }
+  }, 3_000, { enabled: owner && !busy, pauseWhenHidden: false });
+  usePolling(() => setNow(Date.now()), 1_000, { pauseWhenHidden: false });
 
   const login = async () => {
     if (loginBusy) return;
     const popup = window.open("about:blank", "_blank");
-    if (!popup) { setError(t("请允许浏览器弹出登录窗口后重试。", "Allow the sign-in popup in your browser, then try again.")); return; }
+    if (!popup) return upd({ err: t("请允许浏览器弹出登录窗口后重试。", "Allow the sign-in popup in your browser, then try again.") });
     popup.opener = null;
-    setLoginBusy(true);
-    setError(undefined);
-    const controller = new AbortController();
-    loginAbort.current = controller;
+    upd({ loginBusy: true, err: undefined });
+    const ctrl = (r.loginAc = new AbortController());
     try {
-      const result = await mobileDeviceApi.login(controller.signal);
-      if (!active.current || controller.signal.aborted) { popup.close(); return; }
-      popup.location.replace(validatedTailscaleLoginURL(result.authURL));
-    } catch (cause) {
+      const { authURL } = await mobileDeviceApi.login(ctrl.signal);
+      if (!r.active || ctrl.signal.aborted) return popup.close();
+      popup.location.replace(validatedTailscaleLoginURL(authURL));
+    } catch (c) {
       popup.close();
-      if (active.current && !controller.signal.aborted) setError(readableError(cause, t("打开 Tailscale 登录失败。", "Failed to open Tailscale sign-in.")));
-    } finally {
-      if (active.current) setLoginBusy(false);
-    }
+      if (r.active && !ctrl.signal.aborted) upd({ err: errText(c, t("打开 Tailscale 登录失败。", "Failed to open Tailscale sign-in.")) });
+    } finally { if (r.active) upd({ loginBusy: false }); }
   };
+  if (!owner) return <StatusAlert status="warning" title={t("请在主机上添加手机", "Add a phone from the host device")} />;
+  const copyQr = () => void copyDeviceText(inv!.qrValue).then(
+    () => toast.success(t("配对链接已复制", "Pairing link copied")),
+    (c) => upd({ err: errText(c, t("复制配对链接失败。", "Failed to copy pairing link.")) }),
+  );
+  const needGen = expired || !inv;
 
-  const copy = async () => {
-    if (!invitation || expired || paired || requiredRelayId) return;
-    try { await copyDeviceText(invitation.qrValue); toast.success(t("配对链接已复制", "Pairing link copied")); }
-    catch (cause) { setError(readableError(cause, t("复制配对链接失败。", "Failed to copy pairing link."))); }
-  };
-
-  if (!owner) return <Alert status="warning"><Alert.Indicator /><Alert.Content><Alert.Title>{t("请在主机上添加手机", "Add a phone from the host device")}</Alert.Title></Alert.Content></Alert>;
-
-  return <div className="kulo-mobile-pairing">
-    {(error || pollError) && <Alert status="danger"><Alert.Indicator /><Alert.Content><Alert.Title>{error ?? pollError}</Alert.Title></Alert.Content>
-      <Button variant="tertiary" size="sm" isDisabled={busy} onPress={() => void generate(requiredRelayId)}>{t("重试", "Retry")}</Button>
-    </Alert>}
-    {busy && <div className="kulo-mobile-pairing-status" role="status"><Spinner size="sm" />{t("正在准备手机配对", "Preparing phone pairing")}</div>}
-    {!busy && invitation && !requiredRelayId && !expired && !paired && <>
-      <div className="kulo-mobile-pairing-qr" role="img" aria-label={t("用 Kulo 手机 App 扫描配对二维码", "Scan the pairing code with the Kulo mobile app")}>
-        <QRCodeSVG value={invitation.qrValue} size={280} level="M" marginSize={4} title={t("Kulo 手机配对二维码", "Kulo phone pairing QR code")} />
-      </div>
-      <div className="kulo-mobile-pairing-status" role="status"><Spinner size="sm" />{t("等待手机扫码", "Waiting for phone to scan")}<span>{t(`${new Date(invitation.expiresAt).toLocaleTimeString(getLanguage(), { hour: "2-digit", minute: "2-digit" })} 前有效`, `Valid until ${new Date(invitation.expiresAt).toLocaleTimeString(getLanguage(), { hour: "2-digit", minute: "2-digit" })}`)}</span></div>
-    </>}
-    {paired && <div className="kulo-mobile-pairing-status" role="status"><Spinner size="sm" />{t("已配对，等待手机连接", "Paired; waiting for phone connection")}</div>}
-    {expired && !requiredRelayId && <Alert status="warning"><Alert.Indicator /><Alert.Content><Alert.Title>{t("二维码已过期", "QR code expired")}</Alert.Title></Alert.Content></Alert>}
-    {requiredRelayId && !paired && !busy && <>
-      {unreachable ? <Alert status="warning" role="alert"><Alert.Indicator /><Alert.Content>
-        <Alert.Title>{t("公网不可达", "Public access unreachable")}</Alert.Title>
-        {relayStatus.error && <Alert.Description>{relayStatus.error}</Alert.Description>}
-      </Alert.Content></Alert> : !error && <div role="status" className="kulo-mobile-pairing-status">{t("等待公网中继就绪", "Waiting for the public relay")}</div>}
-      <div className="kulo-mobile-pairing-actions">
-        {unreachable && view.canManagePublicAccess && <Button size="sm" variant="secondary" onPress={() => setEditingRelay({ deviceId: requiredRelayId })}>
-          {t("修改公网设置", "Edit public access settings")}
-        </Button>}
-        <Button size="sm" variant="secondary" onPress={() => { setRequiredRelayId(undefined); void generate(undefined); }}>
-          {unreachable ? t("继续生成二维码", "Generate QR code anyway") : t("直接生成二维码", "Generate QR code now")}
-        </Button>
-      </div>
-    </>}
-    {(connection || relay) && <div className="kulo-mobile-pairing-network">
-      {connection && <span ref={routeStatus} role="status" tabIndex={-1}>{summary || tailscaleLabel(connection)}</span>}
-      {summary && connection?.tailscale.state === "NeedsMachineAuth" && <span>{tailscaleLabel(connection)}</span>}
-      {relay && !paired && !requiredRelayId && <Button size="sm" variant="secondary" isDisabled={busy} onPress={() => setEditingRelay({ deviceId: relay.deviceId, candidate: relay })}>
-        {t(`启用「${relay.name}」公网中继`, `Enable public relay on ${relay.name}`)}
-      </Button>}
-      {connection && (connection.tailscale.loginAvailable || connection.tailscale.state === "NeedsLogin") &&
-        <Button size="sm" variant="secondary" isPending={loginBusy} isDisabled={busy || loginBusy} onPress={() => void login()}>{t("登录 Tailscale", "Sign in to Tailscale")}</Button>}
-    </div>}
-    {view.canManagePublicAccess && editingRelay && editingDevice && <PublicAccessModal device={editingDevice} view={view} candidate={editingRelay.candidate}
-      onClose={() => setEditingRelay(undefined)} onSaved={next => {
-        const config = next.devices.find(device => device.id === editingRelay.deviceId)?.publicAccess;
-        const claimed = next.devices.some(device => device.id === invitation?.deviceId && device.status !== "pending");
-        if (config?.enabled && config.allowRelay !== false && !claimed) {
-          requestAnimationFrame(() => routeStatus.current?.focus({ preventScroll: true }));
-          setRequiredRelayId(editingRelay.deviceId);
-          void generate(editingRelay.deviceId);
-        } else {
-          void callbacks.current.onRefresh().catch(cause => setPollError(readableError(cause, t("读取设备失败", "Failed to load devices"))));
-        }
-      }} />}
-    {!busy && !paired && !requiredRelayId && <div className="kulo-mobile-pairing-actions">
-      <Button size="sm" variant={expired || !invitation ? "primary" : "tertiary"} onPress={() => void generate()}><KuloIcon name="refresh" size={14} />{expired || !invitation ? t("生成二维码", "Generate QR code") : t("刷新二维码", "Refresh QR code")}</Button>
-      {invitation && !expired && <Button size="sm" variant="secondary" onPress={() => void copy()}><KuloIcon name="copy" size={14} />{t("复制配对链接", "Copy pairing link")}</Button>}
-    </div>}
-  </div>;
+  return (
+    <div className="flex min-w-0 flex-col gap-4">
+      {(err || pollErr) && (
+        <StatusAlert
+          status="danger" title={err ?? pollErr}
+          action={<Button variant="tertiary" size="sm" isDisabled={busy} onPress={() => void generate(reqRelay)}>{t("重试", "Retry")}</Button>}
+        />
+      )}
+      {busy && statusLine(t("正在准备手机配对", "Preparing phone pairing"))}
+      {!busy && inv && !reqRelay && !expired && !paired && (
+        <>
+          <div className={QR_CLS} role="img" aria-label={t("用 Kulo 手机 App 扫描配对二维码", "Scan the pairing code with the Kulo mobile app")}>
+            <QRCodeSVG value={inv.qrValue} size={280} level="M" marginSize={4} title={t("Kulo 手机配对二维码", "Kulo phone pairing QR code")} />
+          </div>
+          {statusLine(t("等待手机扫码", "Waiting for phone to scan"), <span className="whitespace-nowrap">{validUntil(inv.expiresAt)}</span>)}
+        </>
+      )}
+      {paired && statusLine(t("已配对，等待手机连接", "Paired; waiting for phone connection"))}
+      {expired && !reqRelay && <StatusAlert status="warning" title={t("二维码已过期", "QR code expired")} />}
+      {reqRelay && !paired && !busy && (
+        <>
+          {unreachable ? <StatusAlert status="warning" title={t("公网不可达", "Public access unreachable")}>{relaySt?.error}</StatusAlert>
+            : !err && <div role="status" className={STATUS_CLS}>{t("等待公网中继就绪", "Waiting for the public relay")}</div>}
+          <div className={ROW_CLS}>
+            {unreachable && view.canManagePublicAccess && secBtn(t("修改公网设置", "Edit public access settings"), () => upd({ edit: { id: reqRelay } }))}
+            {secBtn(unreachable ? t("继续生成二维码", "Generate QR code anyway") : t("直接生成二维码", "Generate QR code now"), () => {
+              upd({ reqRelay: undefined });
+              void generate(undefined);
+            })}
+          </div>
+        </>
+      )}
+      {(conn || relay) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+          {conn && <span ref={routeEl} role="status" tabIndex={-1}>{summary || tsLabel(conn)}</span>}
+          {summary && conn?.tailscale.state === "NeedsMachineAuth" && <span>{tsLabel(conn)}</span>}
+          {relay && !paired && !reqRelay && secBtn(
+            t(`启用「${relay.name}」公网中继`, `Enable public relay on ${relay.name}`),
+            () => upd({ edit: { id: relay.deviceId, cand: relay } }), { isDisabled: busy },
+          )}
+          {conn && (conn.tailscale.loginAvailable || conn.tailscale.state === "NeedsLogin") && secBtn(
+            t("登录 Tailscale", "Sign in to Tailscale"), () => void login(), { isPending: loginBusy, isDisabled: busy || loginBusy },
+          )}
+        </div>
+      )}
+      {view.canManagePublicAccess && edit && editDev && (
+        <PublicAccessModal
+          device={editDev} view={view} candidate={edit.cand} onClose={() => upd({ edit: undefined })}
+          onSaved={(next) => {
+            const cfg = next.devices.find((d) => d.id === edit.id)?.publicAccess;
+            const claimed = next.devices.some((d) => d.id === inv?.deviceId && d.status !== "pending");
+            if (cfg?.enabled && cfg.allowRelay !== false && !claimed) {
+              focusLater(() => routeEl.current?.focus({ preventScroll: true }));
+              upd({ reqRelay: edit.id });
+              void generate(edit.id);
+            } else void r.onRefresh().catch((c) => upd({ pollErr: errText(c, t("读取设备失败", "Failed to load devices")) }));
+          }}
+        />
+      )}
+      {!busy && !paired && !reqRelay && (
+        <div className={ROW_CLS}>
+          <Button size="sm" variant={needGen ? "primary" : "tertiary"} onPress={() => void generate()}>
+            <KuloIcon name="refresh" size={14} />{needGen ? t("生成二维码", "Generate QR code") : t("刷新二维码", "Refresh QR code")}
+          </Button>
+          {inv && !expired && secBtn(<><KuloIcon name="copy" size={14} />{t("复制配对链接", "Copy pairing link")}</>, copyQr)}
+        </div>
+      )}
+    </div>
+  );
 }

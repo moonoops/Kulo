@@ -1,213 +1,149 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { Alert, Button, Disclosure, Input, Label, Modal, Switch, TextField, toast } from "@heroui/react";
-import {
-  DEFAULT_PUBLIC_ACCESS_PORT,
-  validateNodePublicAccessConfig,
-  type DeviceInterconnectionView,
-  type DiscoverableRelayCandidate,
-  type InterconnectedDevice,
-  type PublicAccessRuntimeStatus,
-} from "@kulo/protocol";
+import { useEffect, useId, useState } from "react";
+import { Disclosure, Modal, toast } from "@heroui/react";
+import { DEFAULT_PUBLIC_ACCESS_PORT, validateNodePublicAccessConfig } from "@kulo/protocol";
+import type * as P from "@kulo/protocol";
+import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { deviceApi } from "./device-api";
-
-export function publicAccessBadge(
-  status: PublicAccessRuntimeStatus | undefined,
-  isPrimary: boolean,
-): { label: string; color: "success" | "warning" | "default" | "danger" } | undefined {
-  switch (status?.state) {
-    case "ready":
-      return { label: isPrimary ? t("公网直连", "Public direct") : t("公网中继", "Public relay"), color: "success" };
-    case "unverified_local":
-      return { label: t("公网待实测", "Awaiting external verification"), color: "warning" };
-    case "starting":
-    case "verifying":
-      return { label: t("公网检查中", "Checking public access"), color: "default" };
-    case "unreachable":
-      return { label: t("公网不可达", "Public access unreachable"), color: "danger" };
-  }
-}
+import { deviceApi, errText, guardImeEnter, isPrimaryDevice } from "./device-api";
+import { actionBtn, FormField, modalFooter, onSubmitForm, useKeyedAction } from "./settings-shared-utils";
 
 type Action = "save" | "verify";
-
-function parsePort(value: string): number {
-  const digits = value.trim();
-  return /^\d+$/.test(digits) ? Number(digits) : Number.NaN;
-}
-
-const validationMessages: Record<string, string> = {
+const parsePort = (v: string) => (/^\d+$/.test(v.trim()) ? Number(v.trim()) : Number.NaN);
+const VALID_EN: Record<string, string> = {
   "公网监听端口无效。": "Enter a valid listening port.",
   "公网映射端口无效。": "Enter a valid external port.",
   "请输入公网 IP 地址或完整域名。": "Enter a public IP address or a fully qualified domain name.",
 };
-
+const BADGES: Record<string, readonly [string, string, "warning" | "default" | "danger"]> = {
+  unverified_local: ["公网待实测", "Awaiting external verification", "warning"],
+  starting: ["公网检查中", "Checking public access", "default"],
+  unreachable: ["公网不可达", "Public access unreachable", "danger"],
+};
+export function publicAccessBadge(st: P.PublicAccessRuntimeStatus | undefined, primary: boolean) {
+  if (st?.state === "ready") return { label: primary ? t("公网直连", "Public direct") : t("公网中继", "Public relay"), color: "success" as const };
+  const b = st && BADGES[st.state === "verifying" ? "starting" : st.state];
+  return b ? { label: t(b[0], b[1]), color: b[2] } : undefined;
+}
 export function PublicAccessModal({ device, view, candidate, onClose, onSaved }: {
-  device: InterconnectedDevice;
-  view: DeviceInterconnectionView;
-  candidate?: DiscoverableRelayCandidate;
-  onClose(): void;
-  onSaved(updated: DeviceInterconnectionView): void;
+  device: P.InterconnectedDevice; view: P.DeviceInterconnectionView; candidate?: P.DiscoverableRelayCandidate;
+  onClose(): void; onSaved(updated: P.DeviceInterconnectionView): void;
 }) {
   useI18n();
   const formId = useId();
-  const isPrimary = device.kind === "local" || device.clusterRole === "primary";
-  const showRelayOption = isPrimary && (
-    view.devices.some((item) => item.clusterRole === "standby") ||
-    (view.primaryNodeId === device.id && device.id !== "local")
-  );
+  const primary = isPrimaryDevice(device);
   const saved = device.publicAccess;
-  const savedEnabled = !!saved?.enabled && (isPrimary || saved.allowRelay !== false);
-  // A demoted host can keep direct access for its next promotion while its relay is off.
-  const directOnly = !isPrimary && saved?.enabled === true && saved.allowRelay === false;
-  const detected = candidate ?? view.discoverableRelays?.find((item) => item.deviceId === device.id);
-  const defaultPort = detected?.defaultPort ?? DEFAULT_PUBLIC_ACCESS_PORT;
-  const [enabled, setEnabled] = useState(!!candidate || savedEnabled);
-  const [host, setHost] = useState(saved?.customHost ?? "");
-  const [port, setPort] = useState(String(saved?.port ?? defaultPort));
-  const [externalPort, setExternalPort] = useState(saved?.externalPort?.toString() ?? "");
-  const [allowRelay, setAllowRelay] = useState(saved?.allowRelay === true);
+  const savedOn = Boolean(saved?.enabled) && (primary || saved?.allowRelay !== false);
+  const directOnly = !primary && saved?.enabled === true && saved.allowRelay === false;
+  const det = candidate ?? view.discoverableRelays?.find((i) => i.deviceId === device.id);
+  const defPort = det?.defaultPort ?? DEFAULT_PUBLIC_ACCESS_PORT;
+  const [f, setF] = useState({
+    enabled: Boolean(candidate) || savedOn, host: saved?.customHost ?? "",
+    port: String(saved?.port ?? defPort), ext: saved?.externalPort?.toString() ?? "", allowRelay: saved?.allowRelay === true,
+  });
   const [status, setStatus] = useState(device.publicAccessStatus);
-  const [error, setError] = useState<{ message: string; retry?: Action }>();
-  const [pending, setPending] = useState<Action>();
-  const active = useRef<Action | undefined>(undefined);
-  useEffect(() => () => { active.current = undefined; }, []);
+  const [retry, setRetry] = useState<Action>();
+  const act = useKeyedAction();
+  const busy = Boolean(act.busy);
+  const { enabled, host, port, ext, allowRelay } = f;
+  const set = <K extends keyof typeof f>(k: K) => (v: (typeof f)[K]) => setF((c) => ({ ...c, [k]: v }));
   useEffect(() => { setStatus(device.publicAccessStatus); }, [device.publicAccessStatus]);
 
-  const title = isPrimary ? t("公网直连设置", "Public direct access settings") : t("公网中继设置", "Public relay settings");
-  // Enabled SSH relays leave the discovery list. Their automatic address remains in the runtime origin.
-  const autoOrigin = !saved?.customHost && status?.effectiveOrigin;
-  const autoHost = status?.detectedPublicIps?.[0] ?? detected?.detectedPublicIps[0] ?? detected?.sshHost ??
-    (autoOrigin && URL.canParse(autoOrigin) ? new URL(autoOrigin).hostname : undefined);
-  const badge = publicAccessBadge(status, isPrimary);
-  const busy = !!pending;
-  const showStatus = savedEnabled && enabled;
-  const runtimeError = showStatus && status?.state === "unreachable" ? status.error : undefined;
-  const alertMessage = error?.message ?? runtimeError;
-  const retry = error?.retry;
-  const config = validateNodePublicAccessConfig({
-    enabled: enabled || directOnly,
-    port: parsePort(port),
+  const title = primary ? t("公网直连设置", "Public direct access settings") : t("公网中继设置", "Public relay settings");
+  const showRelay = primary && (view.devices.some((i) => i.clusterRole === "standby") || (view.primaryNodeId === device.id && device.id !== "local"));
+  const origin = !saved?.customHost && status?.effectiveOrigin;
+  const autoHost = status?.detectedPublicIps?.[0] ?? det?.detectedPublicIps[0] ?? det?.sshHost
+    ?? (origin && URL.canParse(origin) ? new URL(origin).hostname : undefined);
+  const cfg = validateNodePublicAccessConfig({
+    enabled: enabled || directOnly, port: parsePort(port),
     ...(host.trim() && { customHost: host.trim() }),
-    ...(externalPort.trim() && { externalPort: parsePort(externalPort) }),
-    allowRelay: isPrimary ? allowRelay : enabled,
+    ...(ext.trim() && { externalPort: parsePort(ext) }),
+    allowRelay: primary ? allowRelay : enabled,
   });
-  const sameEndpoint = config.ok && saved && config.config.port === saved.port &&
-    config.config.customHost === saved.customHost && config.config.externalPort === saved.externalPort;
+  const sameEp = cfg.ok && saved && cfg.config.port === saved.port
+    && cfg.config.customHost === saved.customHost && cfg.config.externalPort === saved.externalPort;
+  const showSt = savedOn && enabled;
+  const alertMsg = act.error ?? (showSt && status?.state === "unreachable" ? status.error : undefined);
 
-  async function run(action: Action) {
-    if (active.current || !view.canManagePublicAccess) return;
-    if (action === "save" && !config.ok) {
-      setError({ message: t(config.error, validationMessages[config.error] ?? "Invalid public access settings.") });
-      return;
-    }
-    active.current = action;
-    setPending(action);
-    setError(undefined);
-    let updated: DeviceInterconnectionView | undefined;
-    try {
+  const run = (action: Action) => {
+    if (!view.canManagePublicAccess) return;
+    setRetry(undefined);
+    if (action === "save" && !cfg.ok) return act.setError(t(cfg.error, VALID_EN[cfg.error] ?? "Invalid public access settings."));
+    const fb = action === "save" ? t("保存公网设置失败。", "Could not save public access settings.") : t("检测公网连接失败。", "Could not check public access.");
+    void act.run(action, async () => {
       if (action === "verify") {
-        const result = await deviceApi.verifyPublicAccess(device.id);
-        if (active.current === action) setStatus(result);
-      } else if (config.ok) {
-        updated = await deviceApi.setPublicAccess(device.id, config.config);
+        const res = await deviceApi.verifyPublicAccess(device.id);
+        if (act.mounted.current) setStatus(res);
+      } else if (cfg.ok) {
+        const updated = await deviceApi.setPublicAccess(device.id, cfg.config);
+        if (!act.mounted.current) return;
+        toast.success(t("公网设置已保存", "Public access settings saved"));
+        onSaved(updated);
+        onClose();
       }
-    } catch (cause) {
-      if (active.current === action) {
-        const fallback = action === "save"
-          ? t("保存公网设置失败。", "Could not save public access settings.")
-          : t("检测公网连接失败。", "Could not check public access.");
-        setError({ message: cause instanceof Error ? cause.message : fallback, retry: action });
-      }
-    } finally {
-      if (active.current === action) {
-        active.current = undefined;
-        setPending(undefined);
-        if (updated) {
-          toast.success(t("公网设置已保存", "Public access settings saved"));
-          onSaved(updated);
-          onClose();
-        }
-      }
-    }
-  }
-
+    }, {
+      onError: (_m, c) => {
+        act.setError(errText(c, fb));
+        setRetry(action);
+      },
+    });
+  };
   if (!view.canManagePublicAccess) return null;
+  const ff = (k: "host" | "port" | "ext", label: string, ph?: string, num?: boolean) => (
+    <FormField
+      label={label} value={f[k]} onChange={set(k)} isDisabled={busy}
+      placeholder={ph} inputMode={num ? "numeric" : undefined} spellCheck={num ? undefined : false}
+    />
+  );
+  const sw = (k: "enabled" | "allowRelay", label: string) => (
+    <SwitchRow layout="form" label={label} isSelected={f[k]} onChange={set(k)} isDisabled={busy} />
+  );
+  const stLabel = publicAccessBadge(status, primary)?.label
+    ?? (status?.state === "disabled" ? t("公网已停用", "Public access disabled") : t("尚未检测", "Not checked yet"));
+  const verifyLabel = act.busy === "verify" ? t("检测中…", "Checking…") : t("重新检测", "Re-check");
+  const saveLabel = act.busy === "save" ? t("保存中…", "Saving…") : t("保存", "Save");
   return (
-    <Modal.Backdrop isOpen isDismissable={!busy} isKeyboardDismissDisabled={busy}
-      onOpenChange={(open) => { if (!open && !active.current) onClose(); }}>
+    <Modal.Backdrop
+      isOpen isDismissable={!busy} isKeyboardDismissDisabled={busy}
+      onOpenChange={(o) => { if (!o && !act.lockRef.current) onClose(); }}
+    >
       <Modal.Container placement="center" size="md" scroll="inside">
-        {/* The pairing panel can nest this dialog inside Add Device, which owns a separate dialog ID. */}
         <Modal.Dialog slot={null} aria-label={title}>
           <Modal.Header>
             <Modal.Heading>{title}</Modal.Heading>
             <Modal.CloseTrigger aria-label={t("关闭", "Close")} isDisabled={busy} />
           </Modal.Header>
           <Modal.Body>
-            <form id={formId} className="kulo-form-stack" noValidate autoComplete="off"
-              onSubmit={(event) => { event.preventDefault(); void run("save"); }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
-              }}
-              onChange={() => setError(undefined)}
+            <form
+              id={formId} className="kulo-form-stack" noValidate autoComplete="off"
+              onSubmit={onSubmitForm(() => run("save"))} onKeyDown={guardImeEnter} onChange={() => act.setError(undefined)}
             >
-              <Switch isSelected={enabled} onChange={setEnabled} isDisabled={busy}>
-                <Switch.Content className="kulo-form-toggle">
-                  <Label>{isPrimary ? t("启用公网直连", "Enable public direct access") : t("启用公网中继", "Enable public relay")}</Label>
-                  <Switch.Control><Switch.Thumb /></Switch.Control>
-                </Switch.Content>
-              </Switch>
-              <TextField className="kulo-form-field" variant="secondary" value={host} onChange={setHost} isDisabled={busy}>
-                <Label>{t("公网地址或域名", "Public address or domain")}</Label>
-                <Input placeholder={autoHost ?? t("自动检测", "Detect automatically")} autoCapitalize="off" autoCorrect="off" spellCheck={false} />
-              </TextField>
+              {sw("enabled", primary ? t("启用公网直连", "Enable public direct access") : t("启用公网中继", "Enable public relay"))}
+              {ff("host", t("公网地址或域名", "Public address or domain"), autoHost ?? t("自动检测", "Detect automatically"))}
               <div className="kulo-form-grid kulo-form-grid--pair">
-                <TextField className="kulo-form-field" variant="secondary" value={port} onChange={setPort} isDisabled={busy}>
-                  <Label>{t("监听端口", "Listening port")}</Label>
-                  <Input inputMode="numeric" />
-                </TextField>
-                <TextField className="kulo-form-field" variant="secondary" value={externalPort} onChange={setExternalPort} isDisabled={busy}>
-                  <Label>{t("外部端口", "External port")}</Label>
-                  <Input inputMode="numeric" placeholder={port.trim() || String(defaultPort)} />
-                </TextField>
+                {ff("port", t("监听端口", "Listening port"), undefined, true)}
+                {ff("ext", t("外部端口", "External port"), port.trim() || String(defPort), true)}
               </div>
-              {showRelayOption && (
+              {showRelay && (
                 <Disclosure>
                   <Disclosure.Heading><Disclosure.Trigger>{t("高级设置", "Advanced settings")}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
-                  <Disclosure.Content><Disclosure.Body>
-                    <Switch isSelected={allowRelay} onChange={setAllowRelay} isDisabled={busy}>
-                      <Switch.Content className="kulo-form-toggle">
-                        <Label>{t("降级后允许中继", "Allow relay after demotion")}</Label>
-                        <Switch.Control><Switch.Thumb /></Switch.Control>
-                      </Switch.Content>
-                    </Switch>
-                  </Disclosure.Body></Disclosure.Content>
+                  <Disclosure.Content><Disclosure.Body>{sw("allowRelay", t("降级后允许中继", "Allow relay after demotion"))}</Disclosure.Body></Disclosure.Content>
                 </Disclosure>
               )}
-              {showStatus && (
+              {showSt && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span role="status">{badge?.label ?? (status?.state === "disabled"
-                    ? t("公网已停用", "Public access disabled") : t("尚未检测", "Not checked yet"))}</span>
-                  <Button type="button" size="sm" variant="secondary" isPending={pending === "verify"} isDisabled={busy || !sameEndpoint}
-                    onPress={() => void run("verify")}>
-                    {pending === "verify" ? t("检测中…", "Checking…") : t("重新检测", "Re-check")}
-                  </Button>
+                  <span role="status">{stLabel}</span>
+                  {actionBtn(verifyLabel, () => run("verify"), { variant: "secondary", isPending: act.busy === "verify", isDisabled: busy || !sameEp })}
                 </div>
               )}
-              {alertMessage && (
-                <Alert status="danger" role="alert">
-                  <Alert.Indicator /><Alert.Content><Alert.Title>{alertMessage}</Alert.Title></Alert.Content>
-                  {retry && <Button type="button" size="sm" variant="tertiary" isDisabled={busy}
-                    onPress={() => void run(retry)}>{t("重试", "Retry")}</Button>}
-                </Alert>
+              {alertMsg && (
+                <StatusAlert
+                  status="danger" title={alertMsg}
+                  action={retry && actionBtn(t("重试", "Retry"), () => run(retry), { isDisabled: busy })}
+                />
               )}
             </form>
           </Modal.Body>
-          <Modal.Footer>
-            <Button variant="tertiary" isDisabled={busy} onPress={onClose}>{t("取消", "Cancel")}</Button>
-            <Button type="submit" form={formId} variant="primary" isPending={pending === "save"} isDisabled={busy}>
-              {pending === "save" ? t("保存中…", "Saving…") : t("保存", "Save")}
-            </Button>
-          </Modal.Footer>
+          <Modal.Footer>{modalFooter({ formId, busy, pending: act.busy === "save", onCancel: onClose, confirmLabel: saveLabel })}</Modal.Footer>
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>

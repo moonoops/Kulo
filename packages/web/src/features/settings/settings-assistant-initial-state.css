@@ -1,31 +1,15 @@
 .kulo-settings-assistant-intro {
-  display: flex;
-  min-height: 200px;
-  height: 55%;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--kulo-control-gap);
-  padding: var(--kulo-space-6);
-  text-align: center;
+  display: flex; min-height: 200px; height: 55%; flex-direction: column;
+  align-items: center; justify-content: center; gap: var(--kulo-control-gap); padding: var(--kulo-space-6); text-align: center;
 }
 
 .kulo-settings-assistant-suggestions {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--kulo-control-gap);
+  display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--kulo-control-gap);
 }
 
 .kulo-settings-assistant-suggestion {
-  justify-content: flex-start;
-  height: auto;
-  min-height: var(--kulo-control-height-compact);
-  max-width: 100%;
-  padding-block: var(--kulo-space-1);
-  white-space: normal;
-  text-align: start;
+  justify-content: flex-start; height: auto; min-height: var(--kulo-control-height-compact);
+  max-width: 100%; padding-block: var(--kulo-space-1); white-space: normal; text-align: start;
 }
 
 @media (pointer: coarse) {

@@ -1,56 +1,41 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { settingsSaveActivity } from "./settings-save-activity";
+import { settingsSaveActivity as act } from "./settings-save-activity";
 
-type NavigationIntent = { action: () => void; onCancelled?: () => void };
+type Intent = { action: () => void; onCancelled?: () => void };
 
-/** Blur commits finish before navigation decides whether a draft still needs confirmation. */
 export function useSettingsNavigation(dirty: boolean, active = true) {
-  const saving = useSyncExternalStore(settingsSaveActivity.subscribe, settingsSaveActivity.getSnapshot, settingsSaveActivity.getServerSnapshot);
-  const [waiting, setWaiting] = useState<NavigationIntent | null>(null);
-  const [confirmation, setConfirmation] = useState<NavigationIntent | null>(null);
-  const waitingRef = useRef(waiting);
-  const confirmationRef = useRef(confirmation);
-  const status = useRef({ dirty, active });
-  status.current = { dirty, active };
-
-  const navigate = useCallback((action: () => void, onCancelled?: () => void) => {
-    waitingRef.current?.onCancelled?.();
-    confirmationRef.current?.onCancelled?.();
-    confirmationRef.current = null;
-    setConfirmation(null);
-    const intent = { action, onCancelled };
-    waitingRef.current = intent;
-    setWaiting(intent);
+  const saving = useSyncExternalStore(act.subscribe, act.getSnapshot, act.getServerSnapshot);
+  const [waiting, setWaiting] = useState<Intent | null>(null);
+  const [confirm, setConfirm] = useState<Intent | null>(null);
+  const ref = useRef({ waiting, confirm, dirty, active });
+  Object.assign(ref.current, { dirty, active });
+  const resolve = useCallback((run: boolean) => {
+    const cur = ref.current.confirm;
+    ref.current.confirm = null;
+    setConfirm(null);
+    (run ? cur?.action : cur?.onCancelled)?.();
   }, []);
-
+  const navigate = useCallback((action: () => void, onCancelled?: () => void) => {
+    ref.current.waiting?.onCancelled?.();
+    resolve(false);
+    const intent = { action, onCancelled };
+    ref.current.waiting = intent;
+    setWaiting(intent);
+  }, [resolve]);
   useEffect(() => {
     if (!waiting || saving) return;
-    // Child editors may report dirty through more than one parent effect.
     const timer = setTimeout(() => {
-      if (waitingRef.current !== waiting || settingsSaveActivity.getSnapshot()) return;
-      waitingRef.current = null;
+      if (ref.current.waiting !== waiting || act.getSnapshot()) return;
+      ref.current.waiting = null;
       setWaiting(null);
-      if (status.current.active && status.current.dirty) {
-        confirmationRef.current = waiting;
-        setConfirmation(waiting);
-      } else waiting.action();
+      if (!ref.current.active || !ref.current.dirty) return waiting.action();
+      ref.current.confirm = waiting;
+      setConfirm(waiting);
     }, 0);
     return () => clearTimeout(timer);
   }, [waiting, saving, dirty, active]);
-
-  const cancel = useCallback(() => {
-    const intent = confirmationRef.current;
-    confirmationRef.current = null;
-    setConfirmation(null);
-    intent?.onCancelled?.();
-  }, []);
-
-  const discard = useCallback(() => {
-    const intent = confirmationRef.current;
-    confirmationRef.current = null;
-    setConfirmation(null);
-    intent?.action();
-  }, []);
-
-  return { navigate, needsConfirmation: Boolean(confirmation), cancel, discard, saving };
+  return {
+    navigate, needsConfirmation: Boolean(confirm), saving,
+    cancel: useCallback(() => resolve(false), [resolve]), discard: useCallback(() => resolve(true), [resolve]),
+  };
 }

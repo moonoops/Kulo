@@ -2,18 +2,12 @@ import type { ExecutorSlotsConfig, KuloSettingsView } from "@kulo/protocol";
 import { KuloApiError } from "../../kulo-api";
 
 export type ExecutorSetting = Exclude<keyof ExecutorSlotsConfig, "hostActionPermission">;
-
-export function executorSettingValue<K extends ExecutorSetting>(value: ExecutorSlotsConfig, key: K): ExecutorSlotsConfig[K] {
-  switch (key) {
-    case "maxSubagentsPerTicket": return (value[key] ?? 4) as ExecutorSlotsConfig[K];
-    case "watchdogMinutes": return (value[key] ?? 5) as ExecutorSlotsConfig[K];
-    case "completedTaskDisplayHours": return (value[key] === undefined ? 3 : value[key]) as ExecutorSlotsConfig[K];
-    case "autoArchiveEnabled": return (value[key] ?? true) as ExecutorSlotsConfig[K];
-    case "autoArchiveDays": return (value[key] ?? 7) as ExecutorSlotsConfig[K];
-    case "executionTrustMode": return (value[key] ?? "sandboxed") as ExecutorSlotsConfig[K];
-    default: return value[key];
-  }
-}
+const DEFAULTS: Partial<ExecutorSlotsConfig> = {
+  maxSubagentsPerTicket: 4, watchdogMinutes: 5, completedTaskDisplayHours: 3,
+  autoArchiveEnabled: true, autoArchiveDays: 7, executionTrustMode: "sandboxed",
+};
+export const executorSettingValue = <K extends ExecutorSetting>(v: ExecutorSlotsConfig, k: K): ExecutorSlotsConfig[K] =>
+  (v[k] === undefined ? DEFAULTS[k] : v[k]) as ExecutorSlotsConfig[K];
 
 export class ExecutorSettingConflict extends Error {
   constructor() {
@@ -22,56 +16,47 @@ export class ExecutorSettingConflict extends Error {
   }
 }
 
-/** Each queued change merges into the saved block, never another field's unfinished input. */
 export class ExecutorSettingWriter {
-  #current: KuloSettingsView;
+  #cur: KuloSettingsView;
   #tail: Promise<unknown> = Promise.resolve();
   #blocked = false;
-
-  constructor(settings: KuloSettingsView, private readonly save: (revision: number, value: ExecutorSlotsConfig) => Promise<{ settings: KuloSettingsView }>) {
-    this.#current = settings;
+  constructor(
+    settings: KuloSettingsView,
+    private readonly save: (rev: number, val: ExecutorSlotsConfig) => Promise<{ settings: KuloSettingsView }>,
+  ) { this.#cur = settings; }
+  get snapshot() { return this.#cur; }
+  get blocked() { return this.#blocked; }
+  #fail(): never {
+    this.#blocked = true;
+    throw new ExecutorSettingConflict();
   }
-
-  get snapshot(): KuloSettingsView { return this.#current; }
-  get blocked(): boolean { return this.#blocked; }
-
-  accept(settings: KuloSettingsView): void {
-    const revision = settings.blocks.executor.revision;
-    const currentRevision = this.#current.blocks.executor.revision;
-    if (revision > currentRevision || revision === currentRevision && settings.globalRevision > this.#current.globalRevision) this.#current = settings;
+  accept(next: KuloSettingsView): void {
+    const rev = next.blocks.executor.revision;
+    const cur = this.#cur.blocks.executor.revision;
+    if (rev > cur || (rev === cur && next.globalRevision > this.#cur.globalRevision)) this.#cur = next;
   }
-
-  reload(settings: KuloSettingsView): void {
-    this.accept(settings);
+  reload(next: KuloSettingsView): void {
+    this.accept(next);
     this.#blocked = false;
   }
-
-  commit<K extends ExecutorSetting>(key: K, value: ExecutorSlotsConfig[K], expected = executorSettingValue(this.#current.blocks.executor.value, key)): Promise<KuloSettingsView> {
+  commit<K extends ExecutorSetting>(
+    key: K, value: ExecutorSlotsConfig[K], expected = executorSettingValue(this.#cur.blocks.executor.value, key),
+  ): Promise<KuloSettingsView> {
     const run = async () => {
       if (this.#blocked) throw new ExecutorSettingConflict();
-      const block = this.#current.blocks.executor;
-      const saved = executorSettingValue(block.value, key);
-      if (Object.is(saved, value)) return this.#current;
-      if (!Object.is(saved, expected)) {
-        this.#blocked = true;
-        throw new ExecutorSettingConflict();
-      }
+      const { revision, value: cur } = this.#cur.blocks.executor;
+      const saved = executorSettingValue(cur, key);
+      if (Object.is(saved, value)) return this.#cur;
+      if (!Object.is(saved, expected)) this.#fail();
       try {
-        const result = await this.save(block.revision, { ...block.value, [key]: value });
-        this.accept(result.settings);
-        if (!Object.is(executorSettingValue(this.#current.blocks.executor.value, key), value)) {
-          this.#blocked = true;
-          throw new ExecutorSettingConflict();
-        }
-        return this.#current;
-      } catch (error) {
-        if (error instanceof KuloApiError && error.status === 409) this.#blocked = true;
-        throw error;
+        this.accept((await this.save(revision, { ...cur, [key]: value })).settings);
+        if (!Object.is(executorSettingValue(this.#cur.blocks.executor.value, key), value)) this.#fail();
+        return this.#cur;
+      } catch (err) {
+        if (err instanceof KuloApiError && err.status === 409) this.#blocked = true;
+        throw err;
       }
     };
-    const result = this.#tail.then(run, run);
-    // The caller receives the original rejection; later independent changes can still be queued.
-    this.#tail = result;
-    return result;
+    return (this.#tail = this.#tail.then(run, run));
   }
 }

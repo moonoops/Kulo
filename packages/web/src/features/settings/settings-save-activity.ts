@@ -6,22 +6,22 @@ export function createSettingsSaveActivity() {
   return {
     getSnapshot: () => pending.size > 0,
     getServerSnapshot: () => false,
-    subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    subscribe(fn: () => void) {
+      listeners.add(fn);
+      return () => void listeners.delete(fn);
+    },
     setPending(key: symbol, active: boolean) {
-      const wasPending = pending.size > 0;
-      if (active) pending.add(key); else pending.delete(key);
-      if (wasPending !== (pending.size > 0)) for (const listener of listeners) listener();
+      const was = pending.size > 0;
+      pending[active ? "add" : "delete"](key);
+      if (was !== (pending.size > 0)) listeners.forEach((fn) => fn());
     },
   };
 }
-
 export const settingsSaveActivity = createSettingsSaveActivity();
-
-/** Register writes before the next navigation event, including blur-triggered commits. */
 export function useSettingsPending(pending: boolean) {
   const key = useRef(Symbol("settings-save"));
   useLayoutEffect(() => {
     settingsSaveActivity.setPending(key.current, pending);
-    return () => { settingsSaveActivity.setPending(key.current, false); };
+    return () => settingsSaveActivity.setPending(key.current, false);
   }, [pending]);
 }

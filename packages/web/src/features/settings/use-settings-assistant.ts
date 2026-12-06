@@ -1,401 +1,330 @@
-import { translate as t, useI18n } from "../../kulo-i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  ChatDisplayItem,
-  ClientToHubMessage,
-  SettingsAssistantAction,
-  SettingsAssistantAppearance,
-  SettingsAssistantContext,
-  SettingsAssistantDecision,
-  SettingsAssistantModule,
-  SettingsAssistantSnapshot,
-  SetupInputRequest,
+import {
+  redactSensitiveText,
+  type ChatDisplayItem, type ClientToHubMessage, type SettingsAssistantAction as Act,
+  type SettingsAssistantAppearance as AppMode, type SettingsAssistantContext as Ctx,
+  type SettingsAssistantDecision as Decision, type SettingsAssistantModule as Mod,
+  type SettingsAssistantSnapshot as Snap, type SetupInputRequest,
 } from "@kulo/protocol";
-import { redactSensitiveText } from "@kulo/protocol";
 import { KuloWsDisconnectedError, type KuloWsAckResult } from "../../kulo-api";
 import { getAppearanceCustomization, setAppearanceCustomization, useKuloAppearance } from "../../kulo-appearance";
 import { useTopicAttachments, type DraftAttachment } from "../../kulo-composer";
+import { translate as t, useI18n } from "../../kulo-i18n";
+import { generateClientId } from "../../lib/async-hooks";
+import { deviceApi, waitForDeviceRole } from "./device-api";
 import { canExecuteSettingsClientAction, resolveSettingsAppearanceUndo, type SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import { advanceSettingsAssistantPageScope } from "./settings-assistant-page-scope";
-import { deviceApi, waitForDeviceRole } from "./device-api";
 
-type SendMessage = Extract<ClientToHubMessage, { type: "settings.assistant.send" }>;
+type SendMsg = Extract<ClientToHubMessage, { type: "settings.assistant.send" }>;
 type Navigate = (entry: SettingsAssistantEntryIntent) => Promise<void>;
-type ConversationChange = { type: "settings.assistant.new" } | { type: "settings.assistant.select" | "settings.assistant.delete"; topicId: string };
-const ATTACHMENT_DRAFT_KEY = "settings-assistant";
+type ConvChange = { type: "settings.assistant.new" } | { type: "settings.assistant.select" | "settings.assistant.delete"; topicId: string };
+const DRAFT_KEY = "kulo:settings-assistant-draft";
+const CLIENT_KEY = "kulo:settings-assistant-client";
+const ATT_KEY = "settings-assistant";
+const errText = (err: unknown, fb: string) => (err instanceof Error ? err.message : fb);
+const eqJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const isDisc = (e: unknown) => e instanceof KuloWsDisconnectedError;
+const uploadedOf = (list: readonly DraftAttachment[]) => list.flatMap((i) => (i.attachment ? [i.attachment] : []));
+const guard = (bad: boolean, zh: string, en: string) => { if (bad) throw new Error(t(zh, en)); };
 
 export function readSettingsAssistantDraft(): string {
   try {
-    const raw = localStorage.getItem("kulo:settings-assistant-draft") ?? "";
-    const safe = redactSensitiveText(raw);
-    localStorage.removeItem("kulo:settings-assistant-draft");
+    const safe = redactSensitiveText(localStorage.getItem(DRAFT_KEY) ?? "");
+    localStorage.removeItem(DRAFT_KEY);
     return safe;
-  }
-  catch { return ""; }
+  } catch { return ""; }
 }
-
-export function clearSettingsAssistantDraftStorage(): void {
-  localStorage.removeItem("kulo:settings-assistant-draft");
-}
-
+export const clearSettingsAssistantDraftStorage = (): void => localStorage.removeItem(DRAFT_KEY);
 function readClientId(): string {
-  const fresh = `settings-${globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2)}`;
+  const fresh = generateClientId("settings");
   try {
-    const stored = sessionStorage.getItem("kulo:settings-assistant-client");
+    const stored = sessionStorage.getItem(CLIENT_KEY);
     if (stored) return stored;
-    sessionStorage.setItem("kulo:settings-assistant-client", fresh);
-  } catch { /* The in-memory ID still isolates this tab when storage is unavailable. */ }
+    sessionStorage.setItem(CLIENT_KEY, fresh);
+  } catch { /* in-memory fallback */ }
   return fresh;
 }
 
 export interface SettingsAssistantControls {
-  draft: string;
-  setDraft: (value: string) => void;
-  attachments: readonly DraftAttachment[];
-  enqueueFiles: (files: FileList | File[]) => void;
-  removeAttachment: (localId: string) => void;
-  retryAttachment: (localId: string) => void;
-  cancelAttachment: (localId: string) => void;
-  restoreInput: (message: ChatDisplayItem) => void;
-  clientId: string;
-  appearance: SettingsAssistantAppearance;
-  sending: boolean;
-  switchingConversation: boolean;
-  pendingActionId: string | null;
-  unconfirmedSend: boolean;
-  localAppearance: { appearance: SettingsAssistantAppearance; previous: SettingsAssistantAppearance } | null;
-  send: (content?: string, target?: SettingsAssistantContext["target"] | null) => Promise<void>;
-  target?: SettingsAssistantContext["target"];
-  focusRequest?: number;
-  clearTarget?: () => void;
+  draft: string; setDraft: (value: string) => void; attachments: readonly DraftAttachment[];
+  enqueueFiles: (files: FileList | File[]) => void; removeAttachment: (localId: string) => void;
+  retryAttachment: (localId: string) => void; cancelAttachment: (localId: string) => void;
+  restoreInput: (message: ChatDisplayItem) => void; clientId: string; appearance: AppMode;
+  sending: boolean; switchingConversation: boolean; pendingActionId: string | null; unconfirmedSend: boolean;
+  localAppearance: { appearance: AppMode; previous: AppMode } | null;
+  send: (content?: string, target?: Ctx["target"] | null) => Promise<void>;
+  target?: Ctx["target"]; focusRequest?: number; clearTarget?: () => void;
   sendSetupCompletion?: (request: SetupInputRequest) => Promise<"sent" | "busy" | "failed">;
   setupCompletion?: { request: SetupInputRequest; sending: boolean; error?: string } | null;
-  retrySend: () => Promise<void>;
-  subscribe: () => Promise<void>;
-  abort: () => Promise<void>;
-  createConversation: () => Promise<boolean>;
-  selectConversation: (topicId: string) => Promise<boolean>;
+  retrySend: () => Promise<void>; subscribe: () => Promise<void>; abort: () => Promise<void>;
+  createConversation: () => Promise<boolean>; selectConversation: (topicId: string) => Promise<boolean>;
   deleteConversation: (topicId: string) => Promise<boolean>;
-  decide: (action: SettingsAssistantAction, decision: SettingsAssistantDecision) => Promise<boolean>;
-  navigate: Navigate;
-  changeAppearance: (mode: SettingsAssistantAppearance) => void;
-  undoLocalAppearance: () => void;
+  decide: (action: Act, decision: Decision) => Promise<boolean>; navigate: Navigate;
+  changeAppearance: (mode: AppMode) => void; undoLocalAppearance: () => void;
 }
 
 export function useSettingsAssistant({
-  enabled, module, target, focusRequest, onClearTarget, hasUnsavedChanges, connected, snapshot, sendWs, sendWsWithAck, setError, onNavigate,
+  enabled, module, target, focusRequest, onClearTarget, hasUnsavedChanges, connected,
+  snapshot, sendWs, sendWsWithAck, setError, onNavigate,
 }: {
-  enabled: boolean;
-  module: SettingsAssistantModule;
-  target?: SettingsAssistantContext["target"];
-  focusRequest?: number;
-  onClearTarget?: () => void;
-  hasUnsavedChanges: boolean;
-  connected: boolean;
-  snapshot: SettingsAssistantSnapshot;
-  sendWs: (message: ClientToHubMessage) => boolean;
-  sendWsWithAck: (message: ClientToHubMessage, timeoutMs?: number) => Promise<KuloWsAckResult>;
-  setError: (error: string | null) => void;
-  onNavigate: Navigate;
+  enabled: boolean; module: Mod; target?: Ctx["target"]; focusRequest?: number; onClearTarget?: () => void;
+  hasUnsavedChanges: boolean; connected: boolean; snapshot: Snap;
+  sendWs: (m: ClientToHubMessage) => boolean; sendWsWithAck: (m: ClientToHubMessage, ms?: number) => Promise<KuloWsAckResult>;
+  setError: (error: string | null) => void; onNavigate: Navigate;
 }): SettingsAssistantControls {
   useI18n();
   const [draft, setDraft] = useState(readSettingsAssistantDraft);
-  const attachmentDraft = useTopicAttachments();
-  const attachments = attachmentDraft.getAttachments(ATTACHMENT_DRAFT_KEY);
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
-  const { enqueueFiles, removeAttachment, retryAttachment, cancelAttachment, restoreAttachments } = attachmentDraft;
+  const att = useTopicAttachments();
+  const attachments = att.getAttachments(ATT_KEY);
   const [clientId] = useState(readClientId);
   const { mode: appearance, setMode, customization: appearanceCustomization } = useKuloAppearance();
-  const appearanceRef = useRef(appearance);
-  appearanceRef.current = appearance;
-  const [sending, setSending] = useState(false);
-  const [switchingConversation, setSwitchingConversation] = useState(false);
-  const [pendingActionId, setPendingActionId] = useState<string | null>(null);
-  const [unconfirmedSend, setUnconfirmedSend] = useState(false);
+  const [op, setOp] = useState({ sending: false, switching: false, pendingActionId: null as string | null, unconfirmed: false });
+  const patchOp = (p: Partial<typeof op>) => setOp((s) => ({ ...s, ...p }));
   const [localAppearance, setLocalAppearance] = useState<SettingsAssistantControls["localAppearance"]>(null);
   const [setupCompletion, setSetupCompletion] = useState<SettingsAssistantControls["setupCompletion"]>(null);
-  const pendingSendRef = useRef<SendMessage | null>(null);
-  const clientActionsRef = useRef(new Set<string>());
-  const subscribedRef = useRef(false);
-  const pageScopeRef = useRef({ active: enabled, module, generation: Date.now() });
-  const pageRegistrationRef = useRef(0);
-  pageScopeRef.current = advanceSettingsAssistantPageScope(pageScopeRef.current, enabled, module);
-  const pageGeneration = pageScopeRef.current.generation;
-  const navigateRef = useRef(onNavigate);
-  navigateRef.current = onNavigate;
-  const context = useMemo<SettingsAssistantContext>(() => ({
-    module, active: enabled, pageGeneration, hasUnsavedChanges, appearance, appearanceCustomization, clientId, ...(target ? { target } : {}),
+  const stateRef = useRef({
+    pendingSend: null as SendMsg | null, clientActions: new Set<string>(), subscribed: false,
+    pageScope: { active: enabled, module, generation: Date.now() }, pageReg: 0,
+  });
+  const sr = stateRef.current;
+  sr.pageScope = advanceSettingsAssistantPageScope(sr.pageScope, enabled, module);
+  const pageGeneration = sr.pageScope.generation;
+  const context = useMemo<Ctx>(() => ({
+    module, active: enabled, pageGeneration, hasUnsavedChanges, appearance,
+    appearanceCustomization, clientId, ...(target ? { target } : {}),
   }), [module, enabled, pageGeneration, target, hasUnsavedChanges, appearance, appearanceCustomization, clientId]);
-  const contextRef = useRef(context);
-  contextRef.current = context;
-  const availabilityRef = useRef({ connected, sending: sending || switchingConversation, busy: snapshot.live.busy });
-  availabilityRef.current = { connected, sending: sending || switchingConversation, busy: snapshot.live.busy };
+  const latest = useRef({ attachments, appearance, onNavigate, context, connected, sending: false, busy: false, sendWsWithAck });
+  latest.current = { attachments, appearance, onNavigate, context, connected, sending: op.sending || op.switching, busy: snapshot.live.busy, sendWsWithAck };
+  const fail = (err: unknown, fb: string) => setError(errText(err, fb));
 
   useEffect(() => {
     try { clearSettingsAssistantDraftStorage(); }
-    catch { /* Drafts remain available in this app session. */ }
+    catch { /* ignore */ }
   }, [draft]);
-
   useEffect(() => {
     setLocalAppearance(null);
     setSetupCompletion(null);
-    clientActionsRef.current.clear();
+    stateRef.current.clientActions.clear();
   }, [snapshot.topicId]);
-
   const subscribe = useCallback(async () => {
     if (!connected) return;
-    subscribedRef.current = true;
+    stateRef.current.subscribed = true;
     try {
-      await sendWsWithAck({ type: "settings.assistant.subscribe", context: contextRef.current }, 8000);
-      if (!pendingSendRef.current) setError(null);
-    } catch (error) {
-      setError(error instanceof Error ? error.message : t("加载设置对话失败", "Failed to load settings conversation"));
-    }
+      await sendWsWithAck({ type: "settings.assistant.subscribe", context: latest.current.context }, 8000);
+      if (!stateRef.current.pendingSend) setError(null);
+    } catch (err) { fail(err, t("加载设置对话失败", "Failed to load settings conversation")); }
   }, [connected, sendWsWithAck, setError]);
-
+  useEffect(() => { if (enabled || stateRef.current.subscribed) void subscribe(); }, [enabled, subscribe]);
   useEffect(() => {
-    if (enabled || subscribedRef.current) void subscribe();
-  }, [enabled, subscribe]);
-
-  useEffect(() => {
-    if (connected && (subscribedRef.current || !enabled)) sendWs({ type: "settings.assistant.context", context });
+    if (connected && (stateRef.current.subscribed || !enabled)) sendWs({ type: "settings.assistant.context", context });
   }, [context, connected, enabled, sendWs]);
-
   useEffect(() => {
-    const registration = ++pageRegistrationRef.current;
+    const reg = ++stateRef.current.pageReg;
     return () => queueMicrotask(() => {
-      if (registration === pageRegistrationRef.current && subscribedRef.current) {
-        sendWs({ type: "settings.assistant.context", context: { ...contextRef.current, active: false, pageGeneration: pageScopeRef.current.generation + 1 } });
+      if (reg === stateRef.current.pageReg && stateRef.current.subscribed) {
+        sendWs({
+          type: "settings.assistant.context",
+          context: { ...latest.current.context, active: false, pageGeneration: stateRef.current.pageScope.generation + 1 },
+        });
       }
     });
   }, [sendWs]);
 
-  const dispatch = useCallback(async (message: SendMessage) => {
-    setSending(true);
+  const dispatch = async (message: SendMsg) => {
+    patchOp({ sending: true });
     setError(null);
     try {
       await sendWsWithAck(message);
-      setDraft((current) => current.trim() === message.content ? "" : current);
-      const sentIds = new Set(message.attachments?.map((item) => item.id));
-      for (const item of attachmentsRef.current) {
-        if (item.attachment && sentIds.has(item.attachment.id)) removeAttachment(ATTACHMENT_DRAFT_KEY, item.localId);
+      setDraft((cur) => (cur.trim() === message.content ? "" : cur));
+      const sentIds = new Set(message.attachments?.map((i) => i.id));
+      for (const item of latest.current.attachments) {
+        if (item.attachment && sentIds.has(item.attachment.id)) att.removeAttachment(ATT_KEY, item.localId);
       }
-      pendingSendRef.current = null;
-      setUnconfirmedSend(false);
-      setSetupCompletion((current) => message.requestId === `settings-input-completed-${current?.request.id}` ? null : current);
+      sr.pendingSend = null;
+      patchOp({ unconfirmed: false });
+      setSetupCompletion((cur) => (message.requestId === `settings-input-completed-${cur?.request.id}` ? null : cur));
       return true;
-    } catch (error) {
-      const unknown = error instanceof KuloWsDisconnectedError;
-      setUnconfirmedSend(unknown);
-      if (!unknown) pendingSendRef.current = null;
-      setError(unknown ? t("消息接收状态待确认，草稿已保留。", "Message receipt is unconfirmed. Your draft is preserved.") : error instanceof Error ? error.message : t("发送失败", "Failed to send"));
+    } catch (err) {
+      const unknown = isDisc(err);
+      patchOp({ unconfirmed: unknown });
+      if (!unknown) sr.pendingSend = null;
+      setError(unknown ? t("消息接收状态待确认，草稿已保留。", "Message receipt is unconfirmed. Your draft is preserved.") : errText(err, t("发送失败", "Failed to send")));
       return false;
-    } finally {
-      setSending(false);
-    }
-  }, [sendWsWithAck, setError, removeAttachment]);
-
-  const send = useCallback(async (content?: string, selectedTarget?: SettingsAssistantContext["target"] | null) => {
+    } finally { patchOp({ sending: false }); }
+  };
+  const sendMsg = (msg: SendMsg) => {
+    sr.pendingSend = msg;
+    return dispatch(msg);
+  };
+  const send = async (content?: string, selectedTarget?: Ctx["target"] | null) => {
     const text = (content ?? draft).trim();
-    // Shortcuts and setup follow-ups must not consume attachments in the user's draft.
-    const files = content === undefined ? attachmentsRef.current : [];
-    if (files.some((item) => item.status !== "ready" || !item.attachment)) return;
-    const uploaded = files.flatMap((item) => item.attachment ? [item.attachment] : []);
-    if ((!text && !uploaded.length) || sending || switchingConversation || snapshot.live.busy || pendingSendRef.current) return;
-    if (!connected) { setError(t("与中枢连接已断开，草稿已保留。", "Disconnected from the hub. Your draft is preserved.")); return; }
-    const message: SendMessage = {
-      type: "settings.assistant.send", content: text,
-      expectedTopicId: snapshot.topicId,
-      ...(uploaded.length ? { attachments: uploaded } : {}),
-      context: selectedTarget === undefined ? contextRef.current : { ...contextRef.current, target: selectedTarget ?? undefined },
-      requestId: `settings-send-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`,
-    };
-    // A shortcut is an explicit message too; preserve it if acceptance fails.
-    if (content !== undefined && content !== draft) setDraft((current) => current.trim() ? current : text);
-    pendingSendRef.current = message;
-    await dispatch(message);
-  }, [draft, sending, switchingConversation, snapshot.topicId, snapshot.live.busy, connected, dispatch, setError]);
-
-  const restoreInput = useCallback((message: ChatDisplayItem) => {
-    setDraft(message.text);
-    const existingIds = new Set(attachmentsRef.current.flatMap((item) => item.attachment ? [item.attachment.id] : []));
-    restoreAttachments(ATTACHMENT_DRAFT_KEY, (message.attachments ?? []).filter((item) => !existingIds.has(item.id)).map((attachment) => ({
-      localId: `settings-restore-${attachment.id}`, status: "ready", name: attachment.name,
-      mimeType: attachment.mimeType, size: attachment.size, kind: attachment.kind, attachment,
-    })));
-  }, [restoreAttachments]);
-
-  const sendSetupCompletion = useCallback(async (request: SetupInputRequest): Promise<"sent" | "busy" | "failed"> => {
-    setSetupCompletion({ request, sending: false });
-    // Credential submission can finish after the assistant or connection changes.
-    const available = availabilityRef.current;
-    if (available.sending || available.busy || pendingSendRef.current) return "busy";
-    if (!available.connected) return "failed";
-    setSetupCompletion({ request, sending: true });
-    const message: SendMessage = {
-      type: "settings.assistant.send",
-      expectedTopicId: snapshot.topicId,
-      content: request.kind === "secret" ? "密钥已保存，请继续配置这项能力。" : "主 Chrome 的 Flow 标签页已连接，请继续配置这项能力。",
-      context: { ...contextRef.current, module: "capabilities", target: { kind: "capability", id: request.capabilityId } },
-      requestId: `settings-input-completed-${request.id}`,
-    };
-    pendingSendRef.current = message;
-    const sent = await dispatch(message);
-    if (!sent) setSetupCompletion((current) => current?.request.id === request.id ? { request, sending: false, error: t("继续配置未完成，请重试。", "Setup did not finish. Try again.") } : current);
-    return sent ? "sent" : "failed";
-  }, [dispatch, snapshot.topicId]);
-
-  const retrySend = useCallback(async () => {
-    if (!connected || sending || !pendingSendRef.current) return;
-    await dispatch({
-      ...pendingSendRef.current,
-      context: {
-        ...pendingSendRef.current.context,
-        hasUnsavedChanges: contextRef.current.hasUnsavedChanges,
-        appearance: contextRef.current.appearance,
-        appearanceCustomization: contextRef.current.appearanceCustomization,
-        active: contextRef.current.active,
-        pageGeneration: contextRef.current.pageGeneration,
-      },
+    const files = content === undefined ? latest.current.attachments : [];
+    if (files.some((i) => i.status !== "ready" || !i.attachment)) return;
+    const uploaded = uploadedOf(files);
+    if ((!text && !uploaded.length) || op.sending || op.switching || snapshot.live.busy || sr.pendingSend) return;
+    if (!connected) return setError(t("与中枢连接已断开，草稿已保留。", "Disconnected from the hub. Your draft is preserved."));
+    if (content !== undefined && content !== draft) setDraft((cur) => (cur.trim() ? cur : text));
+    await sendMsg({
+      type: "settings.assistant.send", content: text, expectedTopicId: snapshot.topicId, ...(uploaded.length ? { attachments: uploaded } : {}),
+      context: selectedTarget === undefined ? latest.current.context : { ...latest.current.context, target: selectedTarget ?? undefined },
+      requestId: generateClientId("settings-send"),
     });
-  }, [connected, sending, dispatch]);
-
-  const abort = useCallback(async () => {
-    setError(null);
-    try {
-      await sendWsWithAck({ type: "settings.assistant.abort", expectedTopicId: snapshot.topicId });
-    } catch (error) {
-      setError(error instanceof Error ? error.message : t("操作失败", "Operation failed"));
+  };
+  const restoreInput = (message: ChatDisplayItem) => {
+    setDraft(message.text);
+    const existing = new Set(uploadedOf(latest.current.attachments).map((a) => a.id));
+    att.restoreAttachments(ATT_KEY, (message.attachments ?? []).filter((i) => !existing.has(i.id)).map((a) => ({
+      localId: `settings-restore-${a.id}`, status: "ready", name: a.name, mimeType: a.mimeType, size: a.size, kind: a.kind, attachment: a,
+    })));
+  };
+  const sendSetupCompletion = async (request: SetupInputRequest): Promise<"sent" | "busy" | "failed"> => {
+    setSetupCompletion({ request, sending: false });
+    const l = latest.current;
+    if (l.sending || l.busy || sr.pendingSend) return "busy";
+    if (!l.connected) return "failed";
+    setSetupCompletion({ request, sending: true });
+    const sent = await sendMsg({
+      type: "settings.assistant.send", expectedTopicId: snapshot.topicId,
+      content: request.kind === "secret" ? "密钥已保存，请继续配置这项能力。" : "主 Chrome 的 Flow 标签页已连接，请继续配置这项能力。",
+      context: { ...l.context, module: "capabilities", target: { kind: "capability", id: request.capabilityId } },
+      requestId: `settings-input-completed-${request.id}`,
+    });
+    if (!sent) {
+      setSetupCompletion((cur) => (cur?.request.id === request.id
+        ? { request, sending: false, error: t("继续配置未完成，请重试。", "Setup did not finish. Try again.") } : cur));
     }
-  }, [sendWsWithAck, setError, snapshot.topicId]);
-
-  const changeConversation = useCallback(async (change: ConversationChange) => {
-    if (!connected || switchingConversation || sending || snapshot.live.busy || pendingActionId || pendingSendRef.current) return false;
-    setSwitchingConversation(true);
+    return sent ? "sent" : "failed";
+  };
+  const retrySend = async () => {
+    const p = sr.pendingSend;
+    if (!connected || op.sending || !p) return;
+    const { hasUnsavedChanges: d, appearance: a, appearanceCustomization: c, active, pageGeneration: g } = latest.current.context;
+    await dispatch({ ...p, context: { ...p.context, hasUnsavedChanges: d, appearance: a, appearanceCustomization: c, active, pageGeneration: g } });
+  };
+  const abort = async () => {
+    setError(null);
+    try { await sendWsWithAck({ type: "settings.assistant.abort", expectedTopicId: snapshot.topicId }); }
+    catch (err) { fail(err, t("操作失败", "Operation failed")); }
+  };
+  const changeConv = async (change: ConvChange) => {
+    if (!connected || op.switching || op.sending || snapshot.live.busy || op.pendingActionId || sr.pendingSend) return false;
+    patchOp({ switching: true });
     setError(null);
     try {
       await sendWsWithAck({ ...change, expectedTopicId: snapshot.topicId });
       if (change.type !== "settings.assistant.delete" || change.topicId === snapshot.topicId) onClearTarget?.();
       return true;
-    } catch (error) {
-      setError(error instanceof Error ? error.message : change.type === "settings.assistant.delete" ? t("删除设置对话失败", "Failed to delete settings conversation") : t("切换设置对话失败", "Failed to switch settings conversation"));
+    } catch (err) {
+      fail(err, change.type === "settings.assistant.delete"
+        ? t("删除设置对话失败", "Failed to delete settings conversation") : t("切换设置对话失败", "Failed to switch settings conversation"));
       return false;
-    } finally {
-      setSwitchingConversation(false);
-    }
-  }, [connected, switchingConversation, sending, snapshot.topicId, snapshot.live.busy, pendingActionId, sendWsWithAck, setError, onClearTarget]);
+    } finally { patchOp({ switching: false }); }
+  };
+  const ackAction = (actionId: string, decision: Decision, err?: string) => latest.current.sendWsWithAck({
+    type: "settings.assistant.action", actionId, decision, clientId, expectedTopicId: snapshot.topicId, ...(err ? { error: err } : {}),
+  });
 
-  const decide = useCallback(async (action: SettingsAssistantAction, decision: SettingsAssistantDecision): Promise<boolean> => {
-    if (pendingActionId) return false;
-    setPendingActionId(action.id); setError(null);
-    let appearanceUndo: { before: SettingsAssistantAppearance; after: SettingsAssistantAppearance } | undefined;
-    let customizationUndo: { before: SettingsAssistantContext["appearanceCustomization"]; after: SettingsAssistantContext["appearanceCustomization"] } | undefined;
+  const decide = async (action: Act, decision: Decision): Promise<boolean> => {
+    if (op.pendingActionId) return false;
+    patchOp({ pendingActionId: action.id });
+    setError(null);
+    let appUndo: [AppMode, AppMode] | undefined;
+    let customUndo: [Ctx["appearanceCustomization"], Ctx["appearanceCustomization"]] | undefined;
     try {
       if (action.kind === "appearance-customization") {
-        if (action.clientId !== clientId) throw new Error(t("请在发起定制的窗口操作。", "Use the window where this customization was requested."));
-        const current = getAppearanceCustomization();
+        guard(action.clientId !== clientId, "请在发起定制的窗口操作。", "Use the window where this customization was requested.");
+        const cur = getAppearanceCustomization();
+        const prevC = action.previousCustomization ?? null;
         if (decision === "undo") {
-          if (JSON.stringify(current) !== JSON.stringify(action.customization) && JSON.stringify(current) !== JSON.stringify(action.previousCustomization ?? null)) throw new Error(t("外观已再次修改，请重新生成方案。", "Appearance changed again. Generate a new proposal."));
-          customizationUndo = { before: current, after: action.previousCustomization ?? null };
-          setAppearanceCustomization(action.previousCustomization ?? null);
-        } else if (decision === "client-applied" && JSON.stringify(current) !== JSON.stringify(action.customization)) {
-          throw new Error(t("当前外观与待确认方案不同，请重新生成方案。", "The current appearance differs from this proposal. Generate a new proposal."));
+          guard(!eqJson(cur, action.customization) && !eqJson(cur, prevC), "外观已再次修改，请重新生成方案。", "Appearance changed again. Generate a new proposal.");
+          customUndo = [cur, prevC];
+          setAppearanceCustomization(prevC);
+        } else {
+          guard(decision === "client-applied" && !eqJson(cur, action.customization),
+            "当前外观与待确认方案不同，请重新生成方案。", "The current appearance differs from this proposal. Generate a new proposal.");
         }
       }
       if (action.kind === "appearance" && decision === "undo") {
-        const previous = resolveSettingsAppearanceUndo(action, appearance, clientId);
-        if (appearance !== previous) {
-          appearanceUndo = { before: appearance, after: previous };
-          appearanceRef.current = previous;
-          setMode(previous);
+        const prev = resolveSettingsAppearanceUndo(action, appearance, clientId);
+        if (appearance !== prev) {
+          appUndo = [appearance, prev];
+          latest.current.appearance = prev;
+          setMode(prev);
         }
       }
       if (action.clientOperation && decision === "confirm") {
-        if (action.clientId && action.clientId !== clientId) {
-          throw new Error(t("请在发起请求的客户端窗口操作。", "Confirm this action in the client window where it was requested."));
-        }
-        try {
-          await sendWsWithAck({ type: "settings.assistant.action", actionId: action.id, decision, clientId, expectedTopicId: snapshot.topicId });
-        } catch (ackError) {
-          if (action.clientOperation !== "join-device" || !(ackError instanceof KuloWsDisconnectedError)) throw ackError;
-        }
+        guard(Boolean(action.clientId && action.clientId !== clientId),
+          "请在发起请求的客户端窗口操作。", "Confirm this action in the client window where it was requested.");
+        try { await ackAction(action.id, decision); }
+        catch (ackErr) { if (action.clientOperation !== "join-device" || !isDisc(ackErr)) throw ackErr; }
         if (action.clientOperation === "join-device") await waitForDeviceRole(action.id, "joined");
         else await deviceApi.leave();
         return true;
       }
-      await sendWsWithAck({ type: "settings.assistant.action", actionId: action.id, decision, clientId, expectedTopicId: snapshot.topicId });
+      await ackAction(action.id, decision);
       return true;
-    } catch (error) {
-      if (customizationUndo && !(error instanceof KuloWsDisconnectedError) && JSON.stringify(getAppearanceCustomization()) === JSON.stringify(customizationUndo.after)) setAppearanceCustomization(customizationUndo.before ?? null);
-      if (appearanceUndo && !(error instanceof KuloWsDisconnectedError) && appearanceRef.current === appearanceUndo.after) {
-        appearanceRef.current = appearanceUndo.before;
-        setMode(appearanceUndo.before);
+    } catch (err) {
+      if (customUndo && !isDisc(err) && eqJson(getAppearanceCustomization(), customUndo[1])) setAppearanceCustomization(customUndo[0] ?? null);
+      if (appUndo && !isDisc(err) && latest.current.appearance === appUndo[1]) {
+        latest.current.appearance = appUndo[0];
+        setMode(appUndo[0]);
       }
-      setError(action.kind === "appearance" && decision === "undo" && error instanceof KuloWsDisconnectedError
-        ? t("当前窗口已撤销外观修改，结果同步待确认，请重连后再次点击撤销。", "Appearance changes were undone in this window. Reconnect and click Undo again to confirm synchronization.")
-        : error instanceof Error ? error.message : t("执行设置操作失败", "Failed to apply settings action"));
+      setError(action.kind === "appearance" && decision === "undo" && isDisc(err)
+        ? t("当前窗口已撤销外观修改，结果同步待确认，请重连后再次点击撤销。",
+            "Appearance changes were undone in this window. Reconnect and click Undo again to confirm synchronization.")
+        : errText(err, t("执行设置操作失败", "Failed to apply settings action")));
       return false;
-    } finally { setPendingActionId(null); }
-  }, [pendingActionId, clientId, appearance, setMode, sendWsWithAck, setError, snapshot.topicId]);
+    } finally { patchOp({ pendingActionId: null }); }
+  };
 
   useEffect(() => {
     if (!connected) return;
     for (const action of snapshot.actions) {
-      if (!canExecuteSettingsClientAction(action, clientId) || clientActionsRef.current.has(action.id)) continue;
+      if (!canExecuteSettingsClientAction(action, clientId) || stateRef.current.clientActions.has(action.id)) continue;
       if (action.kind === "navigate" && !enabled && !action.fromMainChat) continue;
-      clientActionsRef.current.add(action.id);
+      stateRef.current.clientActions.add(action.id);
       void (async () => {
         let failure: string | undefined;
         try {
           if (action.kind === "appearance") {
-            if (!action.appearance) throw new Error(t("缺少外观模式。", "Appearance mode missing."));
-            // Reloaded actions must not undo a more recent manual preference.
-            if (appearance !== action.appearance && appearance !== action.previousAppearance) throw new Error(t("外观已再次修改，请重新提出设置要求。", "Appearance changed again. Submit a new settings request."));
-            setMode(action.appearance);
+            guard(!action.appearance, "缺少外观模式。", "Appearance mode missing.");
+            guard(appearance !== action.appearance && appearance !== action.previousAppearance,
+              "外观已再次修改，请重新提出设置要求。", "Appearance changed again. Submit a new settings request.");
+            setMode(action.appearance!);
           } else {
-            if (!action.module) throw new Error(t("缺少目标设置页。", "Target settings page missing."));
-            await navigateRef.current({ id: action.id, module: action.module, intent: action.intent });
+            guard(!action.module, "缺少目标设置页。", "Target settings page missing.");
+            await latest.current.onNavigate({ id: action.id, module: action.module!, intent: action.intent });
           }
-        } catch (error) { failure = error instanceof Error ? error.message : t("执行浏览器操作失败", "Browser action failed"); }
+        } catch (err) { failure = errText(err, t("执行浏览器操作失败", "Browser action failed")); }
         try {
-          await sendWsWithAck({
-            type: "settings.assistant.action", actionId: action.id, clientId,
-            expectedTopicId: snapshot.topicId,
-            decision: failure ? "client-failed" : "client-applied", ...(failure ? { error: failure } : {}),
-          });
+          await ackAction(action.id, failure ? "client-failed" : "client-applied", failure);
           if (failure) setError(failure);
-        } catch (error) {
-          clientActionsRef.current.delete(action.id);
-          setError(error instanceof Error ? error.message : t("操作结果同步失败，请重连后重试。", "Failed to synchronize the result. Reconnect and try again."));
+        } catch (err) {
+          stateRef.current.clientActions.delete(action.id);
+          fail(err, t("操作结果同步失败，请重连后重试。", "Failed to synchronize the result. Reconnect and try again."));
         }
       })();
     }
-  }, [snapshot.actions, snapshot.topicId, connected, enabled, clientId, appearance, setMode, sendWsWithAck, setError]);
-
-  const changeAppearance = useCallback((next: SettingsAssistantAppearance) => {
-    setLocalAppearance({ appearance: next, previous: appearance }); setMode(next);
-  }, [appearance, setMode]);
-  const undoLocalAppearance = useCallback(() => {
-    if (!localAppearance) return;
-    if (appearance !== localAppearance.appearance) { setError(t("外观已再次修改，请直接选择需要的模式。", "Appearance changed again. Select the mode you want.")); return; }
-    setMode(localAppearance.previous); setLocalAppearance(null);
-  }, [localAppearance, appearance, setMode, setError]);
+  }, [snapshot.actions, snapshot.topicId, connected, enabled, clientId, appearance, setMode, setError]);
 
   return {
-    draft, setDraft, attachments,
-    enqueueFiles: (files) => enqueueFiles(ATTACHMENT_DRAFT_KEY, files),
-    removeAttachment: (id) => removeAttachment(ATTACHMENT_DRAFT_KEY, id),
-    retryAttachment: (id) => retryAttachment(ATTACHMENT_DRAFT_KEY, id),
-    cancelAttachment: (id) => cancelAttachment(ATTACHMENT_DRAFT_KEY, id),
-    restoreInput,
-    clientId, appearance, sending, switchingConversation, pendingActionId, unconfirmedSend, localAppearance, target, focusRequest, clearTarget: onClearTarget,
-    send, retrySend, subscribe, abort,
-    createConversation: () => changeConversation({ type: "settings.assistant.new" }),
-    selectConversation: (topicId) => changeConversation({ type: "settings.assistant.select", topicId }),
-    deleteConversation: (topicId) => changeConversation({ type: "settings.assistant.delete", topicId }),
-    sendSetupCompletion,
-    setupCompletion,
-    decide, navigate: onNavigate, changeAppearance, undoLocalAppearance,
+    draft, setDraft, attachments, restoreInput, clientId, appearance, localAppearance, target, focusRequest,
+    sending: op.sending, switchingConversation: op.switching, pendingActionId: op.pendingActionId, unconfirmedSend: op.unconfirmed,
+    clearTarget: onClearTarget, send, retrySend, subscribe, abort, sendSetupCompletion, setupCompletion, decide, navigate: onNavigate,
+    enqueueFiles: (files) => att.enqueueFiles(ATT_KEY, files), removeAttachment: (id) => att.removeAttachment(ATT_KEY, id),
+    retryAttachment: (id) => att.retryAttachment(ATT_KEY, id), cancelAttachment: (id) => att.cancelAttachment(ATT_KEY, id),
+    createConversation: () => changeConv({ type: "settings.assistant.new" }),
+    selectConversation: (topicId) => changeConv({ type: "settings.assistant.select", topicId }),
+    deleteConversation: (topicId) => changeConv({ type: "settings.assistant.delete", topicId }),
+    changeAppearance: (next) => {
+      setLocalAppearance({ appearance: next, previous: appearance });
+      setMode(next);
+    },
+    undoLocalAppearance: () => {
+      if (!localAppearance) return;
+      if (appearance !== localAppearance.appearance) return setError(t("外观已再次修改，请直接选择需要的模式。", "Appearance changed again. Select the mode you want."));
+      setMode(localAppearance.previous);
+      setLocalAppearance(null);
+    },
   };
 }

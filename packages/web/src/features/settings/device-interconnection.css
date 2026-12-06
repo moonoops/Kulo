@@ -1,53 +1,11 @@
 @reference "../../kulo.css";
 
-.kulo-device-root {
-  min-width: 0;
-}
-
-.kulo-device-toggle,
-.kulo-device-address-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--kulo-space-4);
-}
-
-.kulo-device-toggle {
-  padding-block: var(--kulo-space-1) 0;
-}
-
 .kulo-device-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: stretch;
   gap: var(--kulo-space-4);
   min-width: 0;
-}
-
-.kulo-device-card {
-  min-width: 0;
-  gap: var(--kulo-space-4);
-  padding: var(--kulo-space-4);
-  border: 1px solid var(--kulo-card-edge);
-  border-radius: var(--kulo-card-radius);
-  box-shadow: none;
-}
-
-.kulo-device-card-header {
-  display: flex;
-  flex-direction: column;
-  gap: var(--kulo-space-3);
-}
-
-.kulo-device-card-role {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--kulo-space-3);
-  min-height: 24px;
-  color: var(--muted);
-  font-size: var(--kulo-text-caption);
-  line-height: var(--kulo-leading-caption);
 }
 
 .kulo-device-card-identity {
@@ -70,26 +28,9 @@
   -webkit-line-clamp: 2;
 }
 
-.kulo-device-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--kulo-space-1);
-}
-
-.kulo-device-icon {
-  display: grid;
-  width: 36px;
-  height: 36px;
-  flex-shrink: 0;
-  place-items: center;
-  border-radius: 10px;
-  background: var(--surface);
-  color: var(--muted);
-}
-
 .kulo-device-specs {
   display: grid;
-  grid-template-columns: 1.1fr 1.1fr .65fr;
+  grid-template-columns: 1.1fr 1.1fr 0.65fr;
   gap: var(--kulo-space-3);
   margin: 0;
 }
@@ -108,62 +49,6 @@
   overflow-wrap: anywhere;
 }
 
-.kulo-device-card-network {
-  margin-top: auto;
-  padding-top: var(--kulo-space-3);
-  border-top: 1px solid var(--separator);
-}
-
-.kulo-device-network {
-  display: flex;
-  width: 100%;
-  min-width: 0;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  column-gap: var(--kulo-space-2);
-  row-gap: var(--kulo-space-1);
-}
-
-.kulo-device-address-preview {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--kulo-space-1) var(--kulo-space-4);
-}
-
-.kulo-device-ip {
-  color: var(--muted);
-  font-size: var(--kulo-text-caption);
-  line-height: var(--kulo-leading-caption);
-  overflow-wrap: anywhere;
-}
-
-.kulo-device-address-trigger {
-  height: var(--kulo-control-height-compact);
-  min-height: var(--kulo-control-height-compact);
-  margin-left: auto;
-  padding-inline: var(--kulo-space-2);
-  font-size: var(--kulo-text-body);
-  line-height: var(--kulo-leading-body);
-}
-
-.kulo-device-address-popover {
-  width: min(360px, calc(100vw - 24px));
-}
-
-.kulo-device-address-dialog {
-  display: flex;
-  max-height: inherit;
-  flex-direction: column;
-}
-
-.kulo-device-address-heading {
-  flex-shrink: 0;
-  padding-bottom: var(--kulo-space-3);
-}
-
 .kulo-device-address-scroll {
   @apply scrollbar;
   min-height: 0;
@@ -172,92 +57,12 @@
   overscroll-behavior: contain;
 }
 
-.kulo-device-address-group + .kulo-device-address-group {
-  margin-top: var(--kulo-form-gap);
-}
-
-.kulo-device-address-group h4 {
-  margin-bottom: var(--kulo-space-1);
-}
-
-.kulo-device-address-item {
-  display: flex;
-  align-items: center;
-  gap: var(--kulo-control-gap);
-  padding-block: var(--kulo-space-1);
-}
-
-.kulo-device-address-item code {
-  min-width: 0;
-  flex: 1;
-  font-size: var(--kulo-text-caption);
-  line-height: var(--kulo-leading-caption);
-  overflow-wrap: anywhere;
-}
-
-.kulo-device-status {
-  gap: var(--kulo-space-1);
-  padding-inline: var(--kulo-space-2);
-  white-space: nowrap;
-}
-
-.kulo-device-status-dot {
-  width: 5px;
-  height: 5px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.kulo-device-add-card {
-  min-width: 0;
-  min-height: 180px;
-  padding: var(--kulo-space-4);
-  border: 1px dashed var(--border);
-  border-radius: var(--kulo-card-radius);
-  box-shadow: none;
-}
-
-.kulo-device-add-content {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-  gap: var(--kulo-space-3);
-}
-
-.kulo-device-empty-icon {
-  color: var(--muted);
-}
-
-.kulo-device-loading {
-  display: flex;
-  flex-direction: column;
-  gap: var(--kulo-space-6);
-}
-
 @container kulo-settings (max-width: 639px) {
-  .kulo-device-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  .kulo-device-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @container kulo-settings (max-width: 360px) {
-  .kulo-device-card {
-    padding: var(--kulo-space-4);
-  }
-
-  .kulo-device-card-identity:not([data-device-kind="watchos"]) {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-
-  .kulo-device-card-identity:not([data-device-kind="watchos"]) .kulo-device-icon {
-    display: none;
-  }
-
-  .kulo-device-specs {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: var(--kulo-form-gap);
-  }
-
+  .kulo-device-card-identity:not([data-device-kind="watchos"]) { grid-template-columns: minmax(0, 1fr) auto; }
+  .kulo-device-card-identity:not([data-device-kind="watchos"]) .kulo-device-icon { display: none; }
+  .kulo-device-specs { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--kulo-form-gap); }
 }

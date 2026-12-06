@@ -1,882 +1,456 @@
-import { useI18n, translate } from "../../kulo-i18n";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Alert, Button, Chip, Label, ListBox, Select, Spinner, Switch } from "@heroui/react";
+import { Button, Spinner } from "@heroui/react";
 import {
-  defaultVoicesForAdapter,
-  redactSensitiveText,
-  type KuloSettingsView,
-  type VoiceSnapshot,
-  type VoiceSpeed,
+  defaultVoicesForAdapter as defVoices, type KuloSettingsView, type ModelProtocolAdapter as Adapter,
+  type VoiceLiveProvider as LiveProv, type VoiceSettingsInput as Inp, type VoiceSnapshot as Snap,
+  type VoiceSpeed, type VoiceTtsProvider as TtsProv,
 } from "@kulo/protocol";
-import { SettingsSaveBar, SettingsSection } from "./settings-layout";
-import { useVoiceWorkspace } from "../voice/voice-context";
-import { voiceApi } from "../voice/voice-api";
-import { VoiceIcon } from "../voice/voice-icons";
-import { pauseOtherMedia } from "../chat/media-message";
+import { SelectField, StatusAlert, type SelectOption } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
-import { useProviderCatalog } from "./use-provider-catalog";
-import {
-  buildConfiguredModelsForPurpose,
-  type ConfiguredPurposeModelOption,
-} from "./settings-helpers";
-import {
-  acceptVoiceSettings,
-  createVoiceSettingsEditor,
-  discardVoiceSettingsScope,
-  selectCallModelOption,
-  selectTtsModelOption,
-  voiceAsrSourceInput,
-  voiceFormDirty,
-  voiceSettingsInput,
-  voiceToggleInput,
-  type CallDraft,
-  type TtsDraft,
-  type VoiceFormScope,
-  type VoiceSettingsDraft,
-  type VoiceSettingsEditorState,
-  type VoiceToggleScope,
-} from "./voice-settings-model";
-import { useSettingsPending } from "./settings-save-activity";
+import { translate as t, useI18n } from "../../kulo-i18n";
+import { pauseOtherMedia } from "../chat/media-message";
+import { voiceApi } from "../voice/voice-api";
+import { useVoiceWorkspace } from "../voice/voice-context";
+import { VoiceIcon } from "../voice/voice-icons";
 import "../voice/voice.css";
+import { buildConfiguredModelsForPurpose as buildModels, type ConfiguredPurposeModelOption as Opt } from "./settings-helpers";
+import { SettingsSaveBar, SettingsSection } from "./settings-layout";
+import { useSettingsPending } from "./settings-save-activity";
+import { actionBtn as btn, loadingRow, onSubmitForm as onForm, srSwitch, statusChip as chip, useDirtyEffect, useKeyedAction as useAct } from "./settings-shared-utils";
+import { useProviderCatalog } from "./use-provider-catalog";
 
-export {
-  selectCallModelOption,
-  selectTtsModelOption,
-  voiceAsrSourceInput,
-  voiceSettingsDraft,
-  voiceSettingsInput,
-} from "./voice-settings-model";
-export type { VoiceSettingsDraft } from "./voice-settings-model";
+export type VoiceFormScope = "tts" | "call";
+export type VoiceToggleScope = "asr" | VoiceFormScope;
+export interface CallDraft { provider?: LiveProv; providerId?: string; modelId: string; voice: string }
+export interface TtsDraft extends Omit<CallDraft, "provider"> { provider?: TtsProv; speed: VoiceSpeed }
+export interface VoiceSettingsDraft { tts: TtsDraft; call: CallDraft }
+export interface VoiceSettingsEditorState { base: Snap; draft: VoiceSettingsDraft; conflicts: Record<VoiceFormScope, boolean> }
+type Scope = VoiceFormScope;
+type TScope = VoiceToggleScope;
+type Prev = { ctrl: AbortController; audio?: HTMLAudioElement; url?: string };
+type ModProps = { settings?: KuloSettingsView | null; disabled?: boolean; onDirtyChange?: (d: boolean) => void; onOpenModels?: () => void };
 
 const LEGACY_KEY = "__legacy__";
-const LOCAL_ASR_KEY = "__local__";
+const LOCAL_ASR = "__local__";
+const ADAPTERS: Record<Scope, Partial<Record<string, Adapter>>> = {
+  tts: { gemini: "gemini-tts", "fish-audio": "fish-tts", openai: "openai-speech", "minimax-cn": "minimax-t2a", "minimax-global": "minimax-t2a" },
+  call: { openai: "openai-realtime", gemini: "gemini-live", vertex: "gemini-live" },
+};
+const LOCAL_ASR_LBL: Record<Snap["asr"]["status"], readonly [string, string]> = {
+  unprepared: ["待准备", "Not prepared"], preparing: ["准备中", "Preparing"],
+  ready: ["本地可用", "Ready locally"], error: ["准备失败", "Preparation failed"],
+};
+const CALL_LBL: Record<Snap["call"]["status"], readonly [string, string]> = {
+  ready: ["通话可用", "Calls ready"], error: ["连接失败", "Connection failed"], unverified: ["待验证", "Unverified"],
+};
+const SEC_TEXT: Record<Scope, ReadonlyArray<readonly [string, string]>> = {
+  tts: [
+    ["语音合成", "Speech synthesis"], ["语音合成配置", "Speech synthesis configuration"], ["启用语音合成", "Enable speech synthesis"],
+    ["添加 TTS 模型", "Add TTS model"], ["TTS 模型", "TTS model"], ["合成音色", "Voice"],
+  ],
+  call: [
+    ["通话", "Calls"], ["通话配置", "Call configuration"], ["启用通话", "Enable calls"],
+    ["添加 Live 模型", "Add Live model"], ["Live 模型", "Live model"], ["通话音色", "Call voice"],
+  ],
+};
+const mKey = (pid?: string, mid?: string) => (pid && mid ? `${pid}::${mid}` : "");
+const defined = <T extends object>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => v)) as Partial<T>;
+const voiceStatus = (on: boolean, cred: boolean, ready: string) => (!on ? t("已关闭", "Off") : cred ? ready : t("待连接", "Not connected"));
+const statusColor = (on: boolean, ok: boolean, err?: boolean) => (on && ok ? "success" : on && err ? "danger" : "default");
 
-function fallbackTtsVoices(draft: TtsDraft): string[] {
-  if (draft.provider === "gemini") return defaultVoicesForAdapter("gemini-tts");
-  if (draft.provider === "fish-audio") return defaultVoicesForAdapter("fish-tts");
-  if (draft.provider === "openai") return defaultVoicesForAdapter("openai-speech");
-  if (draft.provider === "minimax-cn" || draft.provider === "minimax-global") return defaultVoicesForAdapter("minimax-t2a");
-  return [];
-}
-
-function fallbackCallVoices(draft: CallDraft): string[] {
-  if (draft.provider === "openai") return defaultVoicesForAdapter("openai-realtime");
-  if (draft.provider === "gemini" || draft.provider === "vertex") return defaultVoicesForAdapter("gemini-live");
-  return [];
-}
-
-function VoiceSelect({
-  label,
-  value,
-  choices,
-  onChange,
-  disabled,
-  placeholder,
-}: {
-  label: string;
-  value: string | null;
-  choices: Record<string, string>;
-  onChange: (value: string) => void;
-  disabled?: boolean;
-  placeholder?: string;
-}) {
-  return (
-    <Select
-      variant="secondary"
-      className="kulo-form-field"
-      value={value}
-      placeholder={placeholder}
-      fullWidth
-      isDisabled={disabled}
-      onChange={(next) => {
-        if (next !== null && Object.hasOwn(choices, String(next))) onChange(String(next));
-      }}
-    >
-      <Label>{label}</Label>
-      <Select.Trigger>
-        <Select.Value />
-        <Select.Indicator />
-      </Select.Trigger>
-      <Select.Popover>
-        <ListBox>
-          {Object.entries(choices).map(([id, text]) => (
-            <ListBox.Item key={id} id={id} textValue={text}>
-              {text}
-              <ListBox.ItemIndicator />
-            </ListBox.Item>
-          ))}
-        </ListBox>
-      </Select.Popover>
-    </Select>
-  );
-}
-
-function EnableSwitch({
-  label,
-  enabled,
-  onChange,
-  disabled,
-  busy,
-  pending,
-}: {
-  label: string;
-  enabled: boolean;
-  onChange: (value: boolean) => void;
-  disabled?: boolean;
-  busy?: boolean;
-  pending?: boolean;
-}) {
-  return (
-    <div className="flex items-center gap-2">
-      {pending && <Spinner size="sm" aria-label={translate("正在保存", "Saving")} />}
-      <Switch isSelected={enabled} onChange={onChange} isReadOnly={busy} isDisabled={disabled}>
-        <Switch.Content>
-          <Label className="sr-only">{label}</Label>
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
-        </Switch.Content>
-      </Switch>
-    </div>
-  );
-}
-
-export function voiceTtsStatusLabel(snapshot: VoiceSnapshot): string {
-  if (!snapshot.tts.enabled) return translate("已关闭", "Off");
-  return snapshot.tts.hasCredential ? translate("已配置", "Configured") : translate("待连接", "Not connected");
-}
-
-interface VoiceSettingsFieldsProps {
-  snapshot: VoiceSnapshot;
-  draft: VoiceSettingsDraft;
-  ttsModels?: readonly ConfiguredPurposeModelOption[];
-  liveModels?: readonly ConfiguredPurposeModelOption[];
-  onChange: (next: VoiceSettingsDraft) => void;
-  onToggle: (scope: VoiceFormScope, enabled: boolean) => void;
-  onSubmit?: (scope: VoiceFormScope) => void;
-  onOpenModels?: () => void;
-  disabled?: boolean;
-  busy?: boolean;
-  switching?: VoiceFormScope;
-  togglesDisabled?: boolean;
-  ttsStatus?: ReactNode;
-  callStatus?: ReactNode;
-  ttsAction?: ReactNode;
-  callAction?: ReactNode;
-  ttsFeedback?: ReactNode;
-  callFeedback?: ReactNode;
-  ttsFooter?: ReactNode;
-  callFooter?: ReactNode;
-}
-
-export function VoiceSettingsFields({
-  snapshot,
-  draft,
-  ttsModels = [],
-  liveModels = [],
-  onChange,
-  onToggle,
-  onSubmit,
-  onOpenModels,
-  disabled = false,
-  busy = false,
-  switching,
-  togglesDisabled = disabled,
-  ttsStatus,
-  callStatus,
-  ttsAction,
-  callAction,
-  ttsFeedback,
-  callFeedback,
-  ttsFooter,
-  callFooter,
-}: VoiceSettingsFieldsProps) {
-  const { t } = useI18n();
-  const SPEED_LABELS: Record<VoiceSpeed, string> = {
-    slow: t("慢", "Slow"),
-    normal: t("自然", "Natural"),
-    fast: t("快", "Fast"),
+export const ttsProviderForAdapter = (ad?: Adapter, preset?: string): TtsProv =>
+  ad === "gemini-tts" ? "gemini" : ad === "fish-tts" ? "fish-audio"
+    : ad === "minimax-t2a" ? (preset === "minimax" ? "minimax-global" : "minimax-cn") : "openai";
+export const liveProviderForAdapter = (ad?: Adapter): LiveProv =>
+  ad === "gemini-live" ? "gemini" : ad === "vertex-live" ? "vertex" : "openai";
+const pickFields = <T extends { provider?: unknown; providerId?: string; modelId: string; voice: string }>(s: T) => ({
+  ...defined({ provider: s.provider, providerId: s.providerId }), modelId: s.modelId, voice: s.voice,
+});
+export const voiceSettingsDraft = (s: Snap): VoiceSettingsDraft => ({
+  tts: { ...pickFields(s.tts), speed: s.tts.speed } as TtsDraft, call: pickFields(s.call) as CallDraft,
+});
+function scopePayload(snap: Snap, sc: Scope, enabled: boolean, src: TtsDraft | CallDraft): Inp {
+  const pid = src.providerId !== undefined ? { providerId: src.providerId } : snap[sc].providerId ? { providerId: "" } : {};
+  const body = {
+    enabled, ...defined({ provider: src.provider }), ...pid, modelId: src.modelId.trim(),
+    voice: src.voice.trim(), ...(sc === "tts" ? { speed: (src as TtsDraft).speed } : {}),
   };
+  return { expectedRevision: snap.revision, [sc]: body } as Inp;
+}
+export const voiceSettingsInput = (d: VoiceSettingsDraft, s: Snap, sc: Scope): Inp => scopePayload(s, sc, s[sc].enabled, d[sc]);
+export function voiceToggleInput(s: Snap, sc: TScope, enabled: boolean): Inp {
+  if (sc !== "asr") return scopePayload(s, sc, enabled, voiceSettingsDraft(s)[sc]);
+  const { source, providerId, modelId } = s.asr;
+  return { expectedRevision: s.revision, asr: { enabled, ...defined({ source, providerId, modelId }) } };
+}
+export const voiceAsrSourceInput = (s: Snap, opt?: Pick<Opt, "providerId" | "modelId">): Inp => ({
+  expectedRevision: s.revision,
+  asr: opt
+    ? { enabled: s.asr.enabled, source: "provider", providerId: opt.providerId, modelId: opt.modelId }
+    : { enabled: s.asr.enabled, source: "local", providerId: "", modelId: "" },
+});
+export function voiceFormDirty(d: VoiceSettingsDraft, s: Snap, sc: Scope): boolean {
+  const a = d[sc];
+  const b = s[sc];
+  return (a.providerId ?? "") !== (b.providerId ?? "") || a.provider !== b.provider
+    || a.modelId !== b.modelId || a.voice !== b.voice || (sc === "tts" && d.tts.speed !== s.tts.speed);
+}
+export const createVoiceSettingsEditor = (s: Snap): VoiceSettingsEditorState => ({ base: s, draft: voiceSettingsDraft(s), conflicts: { tts: false, call: false } });
+export function acceptVoiceSettings(ed: VoiceSettingsEditorState, next: Snap, own?: { expectedRevision: number; savedScope?: Scope }): VoiceSettingsEditorState {
+  if (next.revision < ed.base.revision) return ed;
+  const fresh = voiceSettingsDraft(next);
+  const ext = next.revision !== ed.base.revision && own?.expectedRevision !== ed.base.revision;
+  const dirty = (k: Scope) => voiceFormDirty(ed.draft, ed.base, k);
+  const keep = (k: Scope) => dirty(k) && own?.savedScope !== k;
+  const conf = (k: Scope) => own?.savedScope !== k && (ed.conflicts[k] || (ext && dirty(k)));
+  return {
+    base: next,
+    draft: { tts: keep("tts") ? ed.draft.tts : fresh.tts, call: keep("call") ? ed.draft.call : fresh.call },
+    conflicts: { tts: conf("tts"), call: conf("call") },
+  };
+}
+export function discardVoiceSettingsScope(ed: VoiceSettingsEditorState, snap: Snap, sc: Scope): VoiceSettingsEditorState {
+  const next = acceptVoiceSettings(ed, snap);
+  return { ...next, draft: { ...next.draft, [sc]: voiceSettingsDraft(next.base)[sc] }, conflicts: { ...next.conflicts, [sc]: false } };
+}
+const applyModel = <T extends { voice: string }, P>(d: T, o: Pick<Opt, "providerId" | "modelId" | "voices">, provider: P) => ({
+  ...d, provider, providerId: o.providerId, modelId: o.modelId, voice: o.voices.includes(d.voice) ? d.voice : (o.voices[0] ?? d.voice),
+});
+export const selectTtsModelOption = (d: TtsDraft, o: Pick<Opt, "providerId" | "modelId" | "protocolAdapter" | "preset" | "voices">): TtsDraft =>
+  applyModel(d, o, ttsProviderForAdapter(o.protocolAdapter, o.preset));
+export const selectCallModelOption = (d: CallDraft, o: Pick<Opt, "providerId" | "modelId" | "protocolAdapter" | "voices">): CallDraft =>
+  applyModel(d, o, liveProviderForAdapter(o.protocolAdapter));
+export const voiceTtsStatusLabel = (s: Snap): string => voiceStatus(s.tts.enabled, s.tts.hasCredential, t("已配置", "Configured"));
 
-  const selectedTtsKey = draft.tts.providerId && draft.tts.modelId
-    ? `${draft.tts.providerId}::${draft.tts.modelId}`
-    : draft.tts.modelId
-      ? LEGACY_KEY
-      : null;
-  const matchedTtsOption = selectedTtsKey ? ttsModels.find((opt) => opt.selectionKey === selectedTtsKey) : undefined;
-  const ttsChoices: Record<string, string> = {};
-  for (const opt of ttsModels) ttsChoices[opt.selectionKey] = opt.label;
-  if (!matchedTtsOption && draft.tts.modelId && (draft.tts.providerId || snapshot.tts.hasCredential)) {
-    const legacyKey = draft.tts.providerId ? `${draft.tts.providerId}::${draft.tts.modelId}` : LEGACY_KEY;
-    ttsChoices[legacyKey] = draft.tts.providerId ? `${draft.tts.modelId} · ${draft.tts.providerId}` : draft.tts.modelId;
-  }
-  const activeTtsKey = selectedTtsKey && Object.hasOwn(ttsChoices, selectedTtsKey) ? selectedTtsKey : null;
-  const hasSelectedTtsModel = activeTtsKey !== null;
-  const ttsVoiceList = matchedTtsOption?.voices.length
-    ? matchedTtsOption.voices
-    : hasSelectedTtsModel
-      ? fallbackTtsVoices(draft.tts)
-      : [];
-  const ttsVoiceChoices = Object.fromEntries(
-    [...new Set([...ttsVoiceList, ...(hasSelectedTtsModel ? [draft.tts.voice] : [])])].filter(Boolean).map((v) => [
-      v,
-      v === "default" ? t("默认音色", "Default") : v,
-    ]),
-  );
-  const activeTtsVoice = hasSelectedTtsModel && draft.tts.voice && Object.hasOwn(ttsVoiceChoices, draft.tts.voice) ? draft.tts.voice : null;
+function modelOpts(models: readonly Opt[], extraKey: string | null, extraLabel: string, head?: SelectOption): SelectOption[] {
+  const opts: SelectOption[] = [...(head ? [head] : []), ...models.map((o) => ({ value: o.selectionKey, label: o.label }))];
+  if (extraKey && !opts.some((o) => o.value === extraKey)) opts.push({ value: extraKey, label: extraLabel });
+  return opts;
+}
+function choiceState(d: { providerId?: string; modelId: string; voice: string }, hasCred: boolean, models: readonly Opt[], fallback: string[], fmt: (v: string) => string = (v) => v) {
+  const key = mKey(d.providerId, d.modelId) || (d.modelId ? LEGACY_KEY : null);
+  const hit = key ? models.find((o) => o.selectionKey === key) : undefined;
+  const keepLegacy = !hit && d.modelId && (d.providerId || hasCred) ? key : null;
+  const opts = modelOpts(models, keepLegacy, d.providerId ? `${d.modelId} · ${d.providerId}` : d.modelId);
+  const activeKey = key && opts.some((o) => o.value === key) ? key : null;
+  const raw = hit?.voices.length ? hit.voices : activeKey ? fallback : [];
+  const voices: SelectOption[] = [...new Set([...raw, ...(activeKey ? [d.voice] : [])])].filter(Boolean).map((v) => ({ value: v, label: fmt(v) }));
+  return { opts, activeKey, voices, activeVoice: activeKey && voices.some((o) => o.value === d.voice) ? d.voice : null };
+}
+const enableSwitch = (label: string, on: boolean, onChange: (v: boolean) => void, o: { disabled?: boolean; busy?: boolean; pending?: boolean }) => (
+  <div className="flex items-center gap-2">
+    {o.pending && <Spinner size="sm" aria-label={t("正在保存", "Saving")} />}
+    {srSwitch({ label, isSelected: on, onChange, isReadOnly: o.busy, isDisabled: o.disabled })}
+  </div>
+);
 
-  const selectedCallKey = draft.call.providerId && draft.call.modelId
-    ? `${draft.call.providerId}::${draft.call.modelId}`
-    : draft.call.modelId
-      ? LEGACY_KEY
-      : null;
-  const matchedCallOption = selectedCallKey ? liveModels.find((opt) => opt.selectionKey === selectedCallKey) : undefined;
-  const callChoices: Record<string, string> = {};
-  for (const opt of liveModels) callChoices[opt.selectionKey] = opt.label;
-  if (!matchedCallOption && draft.call.modelId && (draft.call.providerId || snapshot.call.hasCredential)) {
-    const legacyKey = draft.call.providerId ? `${draft.call.providerId}::${draft.call.modelId}` : LEGACY_KEY;
-    callChoices[legacyKey] = draft.call.providerId ? `${draft.call.modelId} · ${draft.call.providerId}` : draft.call.modelId;
-  }
-  const activeCallKey = selectedCallKey && Object.hasOwn(callChoices, selectedCallKey) ? selectedCallKey : null;
-  const hasSelectedCallModel = activeCallKey !== null;
-  const callVoiceList = matchedCallOption?.voices.length
-    ? matchedCallOption.voices
-    : hasSelectedCallModel
-      ? fallbackCallVoices(draft.call)
-      : [];
-  const callVoiceChoices = Object.fromEntries(
-    [...new Set([...callVoiceList, ...(hasSelectedCallModel ? [draft.call.voice] : [])])].filter(Boolean).map((v) => [v, v]),
-  );
-  const activeCallVoice = hasSelectedCallModel && draft.call.voice && Object.hasOwn(callVoiceChoices, draft.call.voice) ? draft.call.voice : null;
-  const unselectedPlaceholder = t("未选择", "Not selected");
-
+export function VoiceSettingsFields(p: {
+  snapshot: Snap; draft: VoiceSettingsDraft; ttsModels?: readonly Opt[]; liveModels?: readonly Opt[];
+  onChange: (n: VoiceSettingsDraft) => void; onToggle: (sc: Scope, on: boolean) => void; onSubmit?: (sc: Scope) => void;
+  onOpenModels?: () => void; disabled?: boolean; busy?: boolean; switching?: Scope; togglesDisabled?: boolean;
+} & Partial<Record<`${Scope}${"Status" | "Action" | "Feedback" | "Footer"}`, ReactNode>>) {
+  useI18n();
+  const { snapshot: snap, draft, onChange, onToggle, disabled = false, busy = false, togglesDisabled = disabled } = p;
+  const none = t("未选择", "Not selected");
+  const speeds: SelectOption<VoiceSpeed>[] = [
+    { value: "slow", label: t("慢", "Slow") }, { value: "normal", label: t("自然", "Natural") }, { value: "fast", label: t("快", "Fast") },
+  ];
   return (
     <>
-      <SettingsSection
-        title={t("语音合成", "Speech synthesis")}
-        status={ttsStatus}
-        action={
+      {(["tts", "call"] as const).map((sc) => {
+        const isTts = sc === "tts";
+        const cur = snap[sc];
+        const curD = draft[sc];
+        const models = (isTts ? p.ttsModels : p.liveModels) ?? [];
+        const ad = ADAPTERS[sc][curD.provider ?? ""];
+        const ch = choiceState(curD, cur.hasCredential, models, ad ? defVoices(ad) : [], isTts ? (v) => (v === "default" ? t("默认音色", "Default") : v) : undefined);
+        const [title, formLbl, swLbl, addLbl, modLbl, vLbl] = SEC_TEXT[sc].map(([z, e]) => t(z, e));
+        const slot = (k: "Status" | "Action" | "Feedback" | "Footer") => p[`${sc}${k}`];
+        const setDraft = (patch: Partial<TtsDraft> | Partial<CallDraft>) => onChange({ ...draft, [sc]: { ...curD, ...patch } });
+        const vSel = (
+          <SelectField
+            label={vLbl} value={ch.activeVoice} options={ch.voices} placeholder={none}
+            isDisabled={disabled || !ch.activeKey || !ch.voices.length} onChange={(voice) => setDraft({ voice })}
+          />
+        );
+        const headAct = (
           <div className="kulo-voice-settings-header-actions">
-            {ttsModels.length === 0 && onOpenModels && (
-              <Button size="sm" variant="ghost" isDisabled={disabled} onPress={onOpenModels}>
-                {t("添加 TTS 模型", "Add TTS model")}
-              </Button>
-            )}
-            {ttsAction}
-            <EnableSwitch
-              label={t("启用语音合成", "Enable speech synthesis")}
-              enabled={snapshot.tts.enabled}
-              onChange={(enabled) => onToggle("tts", enabled)}
-              disabled={togglesDisabled || (!snapshot.tts.enabled && !snapshot.tts.modelId)}
-              busy={busy}
-              pending={switching === "tts"}
-            />
+            {!models.length && p.onOpenModels && btn(addLbl, p.onOpenModels, { isDisabled: disabled })}
+            {slot("Action")}
+            {enableSwitch(swLbl!, cur.enabled, (on) => onToggle(sc, on), { disabled: togglesDisabled || (!cur.enabled && !cur.modelId), busy, pending: p.switching === sc })}
           </div>
-        }
-      >
-        {ttsFeedback}
-        <form
-          className="kulo-form-stack"
-          aria-label={t("语音合成配置", "Speech synthesis configuration")}
-          onSubmit={(event) => {
-            event.preventDefault();
-            onSubmit?.("tts");
-          }}
-        >
-          <div className="kulo-form-grid" inert={busy || undefined}>
-            <VoiceSelect
-              label={t("TTS 模型", "TTS model")}
-              value={activeTtsKey}
-              choices={ttsChoices}
-              placeholder={unselectedPlaceholder}
-              disabled={disabled || Object.keys(ttsChoices).length === 0}
-              onChange={(key) => {
-                const chosen = ttsModels.find((opt) => opt.selectionKey === key);
-                if (chosen) onChange({ ...draft, tts: selectTtsModelOption(draft.tts, chosen) });
-              }}
-            />
-            <div className="kulo-form-grid">
-              <VoiceSelect
-                label={t("合成音色", "Voice")}
-                value={activeTtsVoice}
-                choices={ttsVoiceChoices}
-                placeholder={unselectedPlaceholder}
-                disabled={disabled || !hasSelectedTtsModel || Object.keys(ttsVoiceChoices).length === 0}
-                onChange={(voice) => onChange({ ...draft, tts: { ...draft.tts, voice } })}
-              />
-              <VoiceSelect
-                label={t("语速", "Speaking rate")}
-                value={draft.tts.speed}
-                choices={SPEED_LABELS}
-                disabled={disabled}
-                onChange={(speed) => onChange({ ...draft, tts: { ...draft.tts, speed: speed as VoiceSpeed } })}
-              />
-            </div>
-          </div>
-          {ttsFooter}
-        </form>
-      </SettingsSection>
-
-      <SettingsSection
-        title={t("通话", "Calls")}
-        status={callStatus}
-        action={
-          <div className="kulo-voice-settings-header-actions">
-            {liveModels.length === 0 && onOpenModels && (
-              <Button size="sm" variant="ghost" isDisabled={disabled} onPress={onOpenModels}>
-                {t("添加 Live 模型", "Add Live model")}
-              </Button>
-            )}
-            {callAction}
-            <EnableSwitch
-              label={t("启用通话", "Enable calls")}
-              enabled={snapshot.call.enabled}
-              onChange={(enabled) => onToggle("call", enabled)}
-              disabled={togglesDisabled || (!snapshot.call.enabled && !snapshot.call.modelId)}
-              busy={busy}
-              pending={switching === "call"}
-            />
-          </div>
-        }
-      >
-        {callFeedback}
-        <form
-          className="kulo-form-stack"
-          aria-label={t("通话配置", "Call configuration")}
-          onSubmit={(event) => {
-            event.preventDefault();
-            onSubmit?.("call");
-          }}
-        >
-          <div className="kulo-form-grid" inert={busy || undefined}>
-            <VoiceSelect
-              label={t("Live 模型", "Live model")}
-              value={activeCallKey}
-              choices={callChoices}
-              placeholder={unselectedPlaceholder}
-              disabled={disabled || Object.keys(callChoices).length === 0}
-              onChange={(key) => {
-                const chosen = liveModels.find((opt) => opt.selectionKey === key);
-                if (chosen) onChange({ ...draft, call: selectCallModelOption(draft.call, chosen) });
-              }}
-            />
-            <VoiceSelect
-              label={t("通话音色", "Call voice")}
-              value={activeCallVoice}
-              choices={callVoiceChoices}
-              placeholder={unselectedPlaceholder}
-              disabled={disabled || !hasSelectedCallModel || Object.keys(callVoiceChoices).length === 0}
-              onChange={(voice) => onChange({ ...draft, call: { ...draft.call, voice } })}
-            />
-          </div>
-          {callFooter}
-        </form>
-      </SettingsSection>
+        );
+        return (
+          <SettingsSection key={sc} title={title!} status={slot("Status")} action={headAct}>
+            {slot("Feedback")}
+            <form className="kulo-form-stack" aria-label={formLbl} onSubmit={onForm(() => p.onSubmit?.(sc))}>
+              <div className="kulo-form-grid" inert={busy || undefined}>
+                <SelectField
+                  label={modLbl} value={ch.activeKey} options={ch.opts} placeholder={none} isDisabled={disabled || !ch.opts.length}
+                  onChange={(key) => {
+                    const o = models.find((i) => i.selectionKey === key);
+                    if (o) onChange({ ...draft, [sc]: isTts ? selectTtsModelOption(draft.tts, o) : selectCallModelOption(draft.call, o) });
+                  }}
+                />
+                {isTts ? (
+                  <div className="kulo-form-grid">
+                    {vSel}
+                    <SelectField label={t("语速", "Speaking rate")} value={draft.tts.speed} options={speeds} isDisabled={disabled} onChange={(speed) => setDraft({ speed })} />
+                  </div>
+                ) : vSel}
+              </div>
+              {slot("Footer")}
+            </form>
+          </SettingsSection>
+        );
+      })}
     </>
   );
 }
 
-function VoiceSettingsEditor({
-  snapshot,
-  settings,
-  disabled,
-  onDirtyChange,
-  onOpenModels,
-}: {
-  snapshot: VoiceSnapshot;
-  settings?: KuloSettingsView | null;
-  disabled: boolean;
-  onDirtyChange?: (dirty: boolean) => void;
-  onOpenModels?: () => void;
-}) {
-  const { t } = useI18n();
-  const workspace = useVoiceWorkspace()!;
+function VoiceSettingsEditor({ snapshot, settings, disabled = false, onDirtyChange, onOpenModels }: ModProps & { snapshot: Snap }) {
+  useI18n();
+  const ws = useVoiceWorkspace()!;
+  const act = useAct(t("语音设置操作失败", "Voice settings action failed"));
+  const m = act.mounted;
   const { providers } = useProviderCatalog(settings ?? null);
-  const modelValue = settings?.blocks.model.value;
-  const hasGatewayKey = Boolean(settings?.blocks.model.hasApiKey);
-
-  const asrModels = useMemo(
-    () => (modelValue ? buildConfiguredModelsForPurpose(modelValue, providers, "asr", hasGatewayKey) : []),
-    [modelValue, providers, hasGatewayKey],
+  const mv = settings?.blocks.model.value;
+  const gk = !!settings?.blocks.model.hasApiKey;
+  const [asrModels, ttsModels, liveModels] = useMemo(
+    () => (["asr", "tts", "live"] as const).map((p) => (mv ? buildModels(mv, providers, p, gk) : [])),
+    [mv, providers, gk],
   );
-  const ttsModels = useMemo(
-    () => (modelValue ? buildConfiguredModelsForPurpose(modelValue, providers, "tts", hasGatewayKey) : []),
-    [modelValue, providers, hasGatewayKey],
-  );
-  const liveModels = useMemo(
-    () => (modelValue ? buildConfiguredModelsForPurpose(modelValue, providers, "live", hasGatewayKey) : []),
-    [modelValue, providers, hasGatewayKey],
-  );
-
-  const [editor, setEditor] = useState(() => createVoiceSettingsEditor(snapshot));
-  const editorRef = useRef(editor);
-  editorRef.current = editor;
-  const [busy, setBusy] = useState<{ kind: "toggle" | "save" | "prepare" | "probe" | "preview" | "asr-source"; scope: VoiceToggleScope }>();
-  const busyRef = useRef(false);
-  const [errors, setErrors] = useState<Partial<Record<VoiceToggleScope, { message: string; retryEnabled?: boolean }>>>({});
+  const [ed, setEd] = useState(() => createVoiceSettingsEditor(snapshot));
+  const edRef = useRef(ed);
+  edRef.current = ed;
+  const [errs, setErrs] = useState<Partial<Record<TScope, { msg: string; retry?: boolean }>>>({});
   const [previewing, setPreviewing] = useState(false);
-  const preview = useRef<{ controller: AbortController; audio?: HTMLAudioElement; url?: string } | null>(null);
-  const mounted = useRef(true);
-  const { base, draft, conflicts } = editor;
-  const saved = snapshot.revision >= base.revision ? snapshot : base;
-  const ttsDirty = voiceFormDirty(draft, base, "tts");
-  const callDirty = voiceFormDirty(draft, base, "call");
-  const dirty = ttsDirty || callDirty;
-  const blocked = disabled || Boolean(busy);
-  useSettingsPending(busy?.kind === "toggle" || busy?.kind === "save" || busy?.kind === "asr-source");
-  const updateEditor = (update: (current: VoiceSettingsEditorState) => VoiceSettingsEditorState) => {
-    const next = update(editorRef.current);
-    editorRef.current = next;
-    if (mounted.current) setEditor(next);
+  const prevRef = useRef<Prev | null>(null);
+  const [bKind, bScope] = act.busy?.split(":") ?? [];
+  const busy = !!act.busy;
+  const dis = (k: string, extra?: boolean) => disabled || !!(act.busy && bKind !== k) || !!extra;
+  const { draft, conflicts } = ed;
+  const latest = () => (snapshot.revision >= edRef.current.base.revision ? snapshot : edRef.current.base);
+  const saved = latest();
+  const { asr, tts, call } = saved;
+  const callOn = ws.call.active;
+  const recOn = ws.recordingActive;
+  const isDirty = (sc: Scope, e = edRef.current) => voiceFormDirty(e.draft, e.base, sc);
+  const dirty = { tts: isDirty("tts", ed), call: isDirty("call", ed) };
+  useSettingsPending(bKind === "toggle" || bKind === "save" || bKind === "asr-source");
+  useDirtyEffect(dirty.tts || dirty.call, onDirtyChange);
+
+  const updEd = (fn: (cur: VoiceSettingsEditorState) => VoiceSettingsEditorState) => {
+    const next = fn(edRef.current);
+    edRef.current = next;
+    if (m.current) setEd(next);
   };
-  const latestSnapshot = () => (snapshot.revision >= editorRef.current.base.revision ? snapshot : editorRef.current.base);
-  const clearError = (scope: VoiceToggleScope) => setErrors((previous) => ({ ...previous, [scope]: undefined }));
-  const report = (failure: unknown) =>
-    redactSensitiveText(failure instanceof Error ? failure.message : t("语音设置操作失败", "Voice settings action failed"));
-  useEffect(() => {
-    updateEditor((current) => acceptVoiceSettings(current, snapshot));
-  }, [snapshot]);
-  useEffect(() => {
-    onDirtyChange?.(dirty);
-    return () => onDirtyChange?.(false);
-  }, [dirty, onDirtyChange]);
+  const clrErr = (sc: TScope) => setErrs((p) => ({ ...p, [sc]: undefined }));
+  const locked = (sc: TScope) => disabled || act.lockRef.current || (sc === "asr" ? recOn : callOn);
   const stopPreview = () => {
-    const active = preview.current;
-    preview.current = null;
-    active?.controller.abort();
-    if (active?.audio) {
-      active.audio.onended = null;
-      active.audio.onerror = null;
-      active.audio.pause();
-      active.audio.removeAttribute("src");
-      active.audio.load();
+    const c = prevRef.current;
+    prevRef.current = null;
+    c?.ctrl.abort();
+    if (c?.audio) {
+      c.audio.onended = c.audio.onerror = null;
+      c.audio.pause();
+      c.audio.removeAttribute("src");
+      c.audio.load();
     }
-    if (active?.url) URL.revokeObjectURL(active.url);
-    if (mounted.current) setPreviewing(false);
+    if (c?.url) URL.revokeObjectURL(c.url);
+    if (m.current) setPreviewing(false);
   };
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
+  useEffect(() => { updEd((c) => acceptVoiceSettings(c, snapshot)); }, [snapshot]);
+  useEffect(() => stopPreview, [snapshot.revision]);
+
+  const runOp = (kind: string, sc: TScope, work: () => Promise<void>, retry?: boolean) =>
+    void act.run(`${kind}:${sc}`, async () => {
+      clrErr(sc);
+      await work();
+    }, {
+      keepError: true,
+      onError: (msg, cause) => {
+        setErrs((p) => ({ ...p, [sc]: { msg, retry } }));
+        if (cause instanceof KuloApiError && cause.code === "voice_revision_conflict") {
+          if (sc !== "asr" && isDirty(sc)) updEd((c) => ({ ...c, conflicts: { ...c.conflicts, [sc]: true } }));
+          void ws.refresh();
+        }
+        if (kind === "preview") stopPreview();
+      },
+    });
+  const runSnap = (kind: string, sc: TScope, load: () => Promise<Snap>, own?: { expectedRevision: number; savedScope?: Scope }, retry?: boolean) =>
+    runOp(kind, sc, async () => {
+      const next = await load();
+      updEd((p) => acceptVoiceSettings(p, next, own));
+    }, retry);
+
+  const toggle = (sc: TScope, on: boolean) => {
+    if (locked(sc)) return;
+    const cur = latest();
+    if (cur[sc].enabled === on) return clrErr(sc);
+    stopPreview();
+    runSnap("toggle", sc, () => ws.save(voiceToggleInput(cur, sc, on)), { expectedRevision: cur.revision }, on);
+  };
+  const changeAsr = (key: string) => {
+    if (locked("asr")) return;
+    const cur = latest();
+    const chosen = key === LOCAL_ASR ? undefined : asrModels!.find((o) => o.selectionKey === key);
+    const curKey = cur.asr.source === "provider" ? mKey(cur.asr.providerId, cur.asr.modelId) || LOCAL_ASR : LOCAL_ASR;
+    if ((!chosen && key !== LOCAL_ASR) || key === curKey) return;
+    runSnap("asr-source", "asr", () => ws.save(voiceAsrSourceInput(cur, chosen)), { expectedRevision: cur.revision });
+  };
+  const save = (sc: Scope) => {
+    const cur = edRef.current;
+    if (locked(sc) || cur.conflicts[sc] || !isDirty(sc, cur)) return;
+    if (latest().revision !== cur.base.revision) return updEd((p) => acceptVoiceSettings(p, latest()));
+    stopPreview();
+    runSnap("save", sc, () => ws.save(voiceSettingsInput(cur.draft, cur.base, sc)), { expectedRevision: cur.base.revision, savedScope: sc });
+  };
+  const discard = (sc: Scope) => {
+    if (act.lockRef.current) return;
+    stopPreview();
+    updEd((c) => discardVoiceSettingsScope(c, latest(), sc));
+    clrErr(sc);
+  };
+  const runCheck = (kind: "prepare" | "probe") => {
+    const sc: TScope = kind === "prepare" ? "asr" : "call";
+    if (locked(sc) || (sc === "call" && isDirty("call"))) return;
+    runSnap(kind, sc, () => (kind === "prepare" ? ws.prepare() : ws.probe()));
+  };
+  const runPreview = () => {
+    if (previewing) return stopPreview();
+    if (locked("tts") || isDirty("tts")) return;
+    runOp("preview", "tts", async () => {
+      if (!latest().tts.hasCredential) throw new Error(t("请先连接所选 TTS 模型的服务密钥", "Connect an API key for the selected TTS model first"));
       stopPreview();
-    };
-  }, []);
-  useEffect(() => {
-    stopPreview();
-  }, [snapshot.revision]);
-  const begin = (kind: NonNullable<typeof busy>["kind"], scope: VoiceToggleScope) => {
-    busyRef.current = true;
-    setBusy({ kind, scope });
-    clearError(scope);
-  };
-  const finish = () => {
-    busyRef.current = false;
-    if (mounted.current) setBusy(undefined);
-  };
-  const failure = async (scope: VoiceToggleScope, cause: unknown, retryEnabled?: boolean) => {
-    if (!mounted.current) return;
-    setErrors((previous) => ({ ...previous, [scope]: { message: report(cause), retryEnabled } }));
-    if (cause instanceof KuloApiError && cause.code === "voice_revision_conflict") {
-      if (scope !== "asr" && voiceFormDirty(editorRef.current.draft, editorRef.current.base, scope)) {
-        updateEditor((current) => ({ ...current, conflicts: { ...current.conflicts, [scope]: true } }));
-      }
-      await workspace.refresh();
-    }
-  };
-  const toggle = async (scope: VoiceToggleScope, enabled: boolean) => {
-    if (disabled || busyRef.current || (scope === "asr" ? workspace.recordingActive : workspace.call.active)) return;
-    const current = latestSnapshot();
-    if (current[scope].enabled === enabled) {
-      clearError(scope);
-      return;
-    }
-    stopPreview();
-    begin("toggle", scope);
-    try {
-      const next = await workspace.save(voiceToggleInput(current, scope, enabled));
-      if (mounted.current) updateEditor((previous) => acceptVoiceSettings(previous, next, { expectedRevision: current.revision }));
-    } catch (cause) {
-      await failure(scope, cause, enabled);
-    } finally {
-      finish();
-    }
-  };
-  const changeAsrSource = async (selectionKey: string) => {
-    if (disabled || busyRef.current || workspace.recordingActive) return;
-    const current = latestSnapshot();
-    const chosen = selectionKey === LOCAL_ASR_KEY ? undefined : asrModels.find((opt) => opt.selectionKey === selectionKey);
-    if (!chosen && selectionKey !== LOCAL_ASR_KEY) return;
-    const currentKey = current.asr.source === "provider" && current.asr.providerId && current.asr.modelId
-      ? `${current.asr.providerId}::${current.asr.modelId}`
-      : LOCAL_ASR_KEY;
-    if (selectionKey === currentKey) return;
-    begin("asr-source", "asr");
-    try {
-      const next = await workspace.save(voiceAsrSourceInput(current, chosen));
-      if (mounted.current) updateEditor((previous) => acceptVoiceSettings(previous, next, { expectedRevision: current.revision }));
-    } catch (cause) {
-      await failure("asr", cause);
-    } finally {
-      finish();
-    }
-  };
-  const save = async (scope: VoiceFormScope) => {
-    const current = editorRef.current;
-    if (disabled || busyRef.current || workspace.call.active || current.conflicts[scope] || !voiceFormDirty(current.draft, current.base, scope)) return;
-    if (latestSnapshot().revision !== current.base.revision) {
-      updateEditor((previous) => acceptVoiceSettings(previous, latestSnapshot()));
-      return;
-    }
-    stopPreview();
-    begin("save", scope);
-    try {
-      const input = voiceSettingsInput(current.draft, current.base, scope);
-      const next = await workspace.save(input);
-      if (mounted.current) updateEditor((previous) => acceptVoiceSettings(previous, next, { expectedRevision: current.base.revision, savedScope: scope }));
-    } catch (cause) {
-      await failure(scope, cause);
-    } finally {
-      finish();
-    }
-  };
-  const discard = (scope: VoiceFormScope) => {
-    if (busyRef.current) return;
-    stopPreview();
-    updateEditor((current) => discardVoiceSettingsScope(current, latestSnapshot(), scope));
-    clearError(scope);
-  };
-  const action = async (kind: "prepare" | "probe" | "preview") => {
-    if (kind === "preview" && previewing) {
-      stopPreview();
-      return;
-    }
-    const scope = kind === "prepare" ? "asr" : kind === "probe" ? "call" : "tts";
-    if (disabled || busyRef.current || (scope !== "asr" && (workspace.call.active || voiceFormDirty(editorRef.current.draft, editorRef.current.base, scope)))) return;
-    begin(kind, scope);
-    try {
-      if (kind === "prepare" || kind === "probe") {
-        const next = kind === "prepare" ? await workspace.prepare() : await workspace.probe();
-        if (mounted.current) updateEditor((current) => acceptVoiceSettings(current, next));
-        return;
-      }
-      if (!latestSnapshot().tts.hasCredential) throw new Error(t("请先连接所选 TTS 模型的服务密钥", "Connect an API key for the selected TTS model first"));
-      stopPreview();
-      const current = { controller: new AbortController(), audio: undefined as HTMLAudioElement | undefined, url: undefined as string | undefined };
-      preview.current = current;
-      const blob = await voiceApi.synthesize(
-        t("你好，我是 Kulo。我们可以开始聊了。", "Hello, I'm Kulo. Let's have a chat."),
-        workspace.clientId,
-        current.controller.signal,
-        true,
-      );
-      if (!mounted.current || preview.current !== current) return;
-      current.url = URL.createObjectURL(blob);
-      current.audio = new Audio(current.url);
-      current.audio.onended = stopPreview;
-      current.audio.onerror = () => {
-        if (mounted.current) setErrors((previous) => ({ ...previous, tts: { message: t("试听语音无法播放", "Unable to play the voice preview") } }));
+      const c: Prev = { ctrl: new AbortController() };
+      prevRef.current = c;
+      const blob = await voiceApi.synthesize(t("你好，我是 Kulo。我们可以开始聊了。", "Hello, I'm Kulo. Let's have a chat."), ws.clientId, c.ctrl.signal, true);
+      if (!m.current || prevRef.current !== c) return;
+      c.url = URL.createObjectURL(blob);
+      const audio = new Audio(c.url);
+      c.audio = audio;
+      audio.onended = stopPreview;
+      audio.onerror = () => {
+        if (m.current) setErrs((p) => ({ ...p, tts: { msg: t("试听语音无法播放", "Unable to play the voice preview") } }));
         stopPreview();
       };
-      pauseOtherMedia(current.audio);
-      await current.audio.play();
-      if (mounted.current) setPreviewing(true);
-    } catch (cause) {
-      await failure(scope, cause);
-      if (kind === "preview") stopPreview();
-    } finally {
-      finish();
-    }
+      pauseOtherMedia(audio);
+      await audio.play();
+      if (m.current) setPreviewing(true);
+    });
   };
-  const feedback = (scope: VoiceToggleScope) => {
-    const error = errors[scope];
-    const conflict = scope !== "asr" && conflicts[scope];
-    const retryEnabled = error?.retryEnabled;
-    if (!error && !conflict) return null;
+
+  const feedback = (sc: TScope, extra?: string) => {
+    const err = errs[sc];
+    const conf = sc !== "asr" && conflicts[sc];
+    if (!err && !conf && !extra) return null;
+    const actBtns = (
+      <>
+        {err?.retry !== undefined && btn(t("重试", "Retry"), () => toggle(sc, err.retry!), { variant: "secondary", isDisabled: disabled || busy || (sc === "asr" ? recOn : callOn) })}
+        {sc !== "asr" && conf && btn(t("载入最新配置", "Load latest configuration"), () => discard(sc), { variant: "secondary", isDisabled: busy })}
+      </>
+    );
     return (
-      <Alert status={conflict ? "warning" : "danger"} role="alert">
-        <Alert.Content>{error?.message ?? t("配置已更新", "Configuration changed")}</Alert.Content>
-        {retryEnabled !== undefined && (
-          <Button
-            size="sm"
-            variant="secondary"
-            isDisabled={blocked || (scope === "asr" ? workspace.recordingActive : workspace.call.active)}
-            onPress={() => {
-              void toggle(scope, retryEnabled);
-            }}
-          >
-            {t("重试", "Retry")}
-          </Button>
-        )}
-        {scope !== "asr" && conflict && (
-          <Button size="sm" variant="secondary" isDisabled={Boolean(busy)} onPress={() => discard(scope)}>
-            {t("载入最新配置", "Load latest configuration")}
-          </Button>
-        )}
-      </Alert>
+      <>
+        {extra && <p className="text-sm text-danger" role="alert">{extra}</p>}
+        {(err || conf) && <StatusAlert status={conf ? "warning" : "danger"} action={actBtns}>{err?.msg ?? t("配置已更新", "Configuration changed")}</StatusAlert>}
+      </>
     );
   };
-  const footer = (scope: VoiceFormScope) => (
+  const footer = (sc: Scope) => (
     <SettingsSaveBar
-      scopeLabel={scope === "tts" ? t("语音合成配置", "Speech configuration") : t("通话配置", "Call configuration")}
-      dirty={scope === "tts" ? ttsDirty : callDirty}
-      busy={Boolean(busy)}
-      saving={busy?.kind === "save" && busy.scope === scope}
-      disabled={disabled || workspace.call.active || conflicts[scope]}
-      onDiscard={() => discard(scope)}
-      onSave={() => {
-        void save(scope);
-      }}
+      scopeLabel={sc === "tts" ? t("语音合成配置", "Speech configuration") : t("通话配置", "Call configuration")}
+      dirty={dirty[sc]} busy={busy} saving={bKind === "save" && bScope === sc}
+      disabled={disabled || callOn || conflicts[sc]} onDiscard={() => discard(sc)} onSave={() => save(sc)}
     />
   );
 
-  const isCloudAsr = saved.asr.source === "provider";
-  const asrLabel = !saved.asr.enabled
-    ? t("已关闭", "Off")
-    : isCloudAsr
-      ? saved.asr.hasCredential !== false
-        ? t("云端可用", "Cloud ready")
-        : t("待连接", "Not connected")
-      : {
-          unprepared: t("待准备", "Not prepared"),
-          preparing: t("准备中", "Preparing"),
-          ready: t("本地可用", "Ready locally"),
-          error: t("准备失败", "Preparation failed"),
-        }[saved.asr.status];
-
-  const asrChoices: Record<string, string> = {
-    [LOCAL_ASR_KEY]: t("本机离线 · SenseVoice", "Local offline · SenseVoice"),
-  };
-  for (const opt of asrModels) asrChoices[opt.selectionKey] = opt.label;
-  const savedAsrKey = isCloudAsr && saved.asr.providerId && saved.asr.modelId
-    ? `${saved.asr.providerId}::${saved.asr.modelId}`
-    : LOCAL_ASR_KEY;
-  if (savedAsrKey !== LOCAL_ASR_KEY && !Object.hasOwn(asrChoices, savedAsrKey)) {
-    asrChoices[savedAsrKey] = `${saved.asr.modelId} · ${saved.asr.providerId}`;
-  }
-
-  const callLabel = !saved.call.enabled
-    ? t("已关闭", "Off")
-    : !saved.call.hasCredential
-      ? t("待连接", "Not connected")
-      : saved.call.status === "ready"
-        ? t("通话可用", "Calls ready")
-        : saved.call.status === "error"
-          ? t("连接失败", "Connection failed")
-          : t("待验证", "Unverified");
+  const cloudAsr = asr.source === "provider";
+  const asrLbl = cloudAsr
+    ? voiceStatus(asr.enabled, asr.hasCredential !== false, t("云端可用", "Cloud ready"))
+    : asr.enabled ? t(...LOCAL_ASR_LBL[asr.status]) : t("已关闭", "Off");
+  const asrKey = (cloudAsr && mKey(asr.providerId, asr.modelId)) || LOCAL_ASR;
+  const asrOpts = modelOpts(
+    asrModels!, asrKey !== LOCAL_ASR ? asrKey : null, `${asr.modelId} · ${asr.providerId}`,
+    { value: LOCAL_ASR, label: t("本机离线 · SenseVoice", "Local offline · SenseVoice") },
+  );
+  const callLbl = voiceStatus(call.enabled, call.hasCredential, t(...CALL_LBL[call.status]));
+  const asrPct = !cloudAsr && asr.enabled && asr.status === "preparing" && asr.progress !== undefined ? ` ${Math.round(asr.progress <= 1 ? asr.progress * 100 : asr.progress)}%` : "";
+  const asrColor = statusColor(asr.enabled, asr.status === "ready" && (!cloudAsr || asr.hasCredential !== false));
+  const callColor = statusColor(call.enabled, call.hasCredential && call.status === "ready", call.status === "error");
+  const prepErr = asr.status === "error";
+  const prevBusy = bKind === "preview";
+  const probing = bKind === "probe";
+  const asrAct = (
+    <div className="kulo-voice-settings-header-actions">
+      {!cloudAsr && asr.enabled && (asr.status === "unprepared" || prepErr) && btn(
+        prepErr ? t("重试", "Retry") : t("准备本地模型", "Prepare local model"), () => runCheck("prepare"),
+        { isDisabled: dis("prepare", recOn), isPending: bKind === "prepare" },
+      )}
+      {enableSwitch(t("语音转文本", "Speech to text"), asr.enabled, (v) => toggle("asr", v), {
+        disabled: disabled || recOn, busy, pending: (bKind === "toggle" || bKind === "asr-source") && bScope === "asr",
+      })}
+    </div>
+  );
+  const ttsAct = btn(
+    <>{prevBusy ? <Spinner size="sm" color="current" /> : <VoiceIcon name="speaker" size={17} />}{previewing ? t("停止试听", "Stop preview") : t("试听音色", "Preview voice")}</>,
+    runPreview, { isDisabled: dis("preview", callOn || dirty.tts || !tts.hasCredential), isPending: prevBusy },
+  );
+  const callAct = (
+    <Button
+      size="sm" variant="ghost" className="relative" aria-label={t("测试通话", "Test call")}
+      isDisabled={dis("probe", callOn || dirty.call || !call.hasCredential)} isPending={probing} onPress={() => runCheck("probe")}
+    >
+      <span className={probing ? "invisible" : undefined}>{t("测试通话", "Test call")}</span>
+      {probing && <Spinner size="sm" color="current" className="absolute" aria-label={t("正在测试通话", "Testing call")} />}
+    </Button>
+  );
 
   return (
-    <div className="kulo-voice-settings" aria-busy={Boolean(busy) || undefined}>
+    <div className="kulo-voice-settings" aria-busy={busy || undefined}>
       <SettingsSection
-        title={t("语音转文本", "Speech to text")}
-        status={
-          <>
-            <Chip size="sm" variant="soft" color={saved.asr.enabled && saved.asr.status === "ready" && (!isCloudAsr || saved.asr.hasCredential !== false) ? "success" : "default"}>
-              {asrLabel}
-              {!isCloudAsr && saved.asr.enabled && saved.asr.status === "preparing" && saved.asr.progress !== undefined
-                ? ` ${Math.round(saved.asr.progress <= 1 ? saved.asr.progress * 100 : saved.asr.progress)}%`
-                : ""}
-            </Chip>
-            {!isCloudAsr && saved.asr.enabled && saved.asr.status === "preparing" && <Spinner size="sm" />}
-          </>
-        }
-        action={
-          <div className="kulo-voice-settings-header-actions">
-            {!isCloudAsr && saved.asr.enabled && (saved.asr.status === "unprepared" || saved.asr.status === "error") && (
-              <Button
-                size="sm"
-                variant="ghost"
-                isDisabled={disabled || Boolean(busy && busy.kind !== "prepare") || workspace.recordingActive}
-                isPending={busy?.kind === "prepare"}
-                onPress={() => {
-                  void action("prepare");
-                }}
-              >
-                {saved.asr.status === "error" ? t("重试", "Retry") : t("准备本地模型", "Prepare local model")}
-              </Button>
-            )}
-            <EnableSwitch
-              label={t("语音转文本", "Speech to text")}
-              enabled={saved.asr.enabled}
-              disabled={disabled || workspace.recordingActive}
-              busy={Boolean(busy)}
-              pending={(busy?.kind === "toggle" || busy?.kind === "asr-source") && busy.scope === "asr"}
-              onChange={(enabled) => {
-                void toggle("asr", enabled);
-              }}
-            />
-          </div>
-        }
+        title={t("语音转文本", "Speech to text")} action={asrAct}
+        status={<>{chip(`${asrLbl}${asrPct}`, asrColor)}{!cloudAsr && asr.enabled && asr.status === "preparing" && <Spinner size="sm" />}</>}
       >
-        {(asrModels.length > 0 || isCloudAsr) && (
-          <div className="kulo-form-grid" inert={Boolean(busy) || undefined}>
-            <VoiceSelect
-              label={t("识别模型", "Recognition model")}
-              value={savedAsrKey}
-              choices={asrChoices}
-              disabled={disabled || workspace.recordingActive}
-              onChange={(key) => {
-                void changeAsrSource(key);
-              }}
-            />
+        {(asrModels!.length > 0 || cloudAsr) && (
+          <div className="kulo-form-grid" inert={busy || undefined}>
+            <SelectField label={t("识别模型", "Recognition model")} value={asrKey} options={asrOpts} isDisabled={disabled || recOn} onChange={changeAsr} />
           </div>
         )}
-        {saved.asr.enabled && saved.asr.error && (
-          <p className="text-sm text-danger" role="alert">
-            {saved.asr.error}
-          </p>
-        )}
-        {feedback("asr")}
+        {feedback("asr", asr.enabled ? asr.error : undefined)}
       </SettingsSection>
-
       <VoiceSettingsFields
-        snapshot={saved}
-        draft={draft}
-        ttsModels={ttsModels}
-        liveModels={liveModels}
-        onOpenModels={onOpenModels}
+        snapshot={saved} draft={draft} ttsModels={ttsModels} liveModels={liveModels} onOpenModels={onOpenModels}
+        onToggle={toggle} onSubmit={save} disabled={disabled} togglesDisabled={disabled || callOn} busy={busy}
+        switching={bKind === "toggle" && bScope !== "asr" ? (bScope as Scope) : undefined}
         onChange={(next) => {
-          if (busyRef.current) return;
+          if (act.lockRef.current) return;
           stopPreview();
-          if (next.tts !== draft.tts) clearError("tts");
-          if (next.call !== draft.call) clearError("call");
-          updateEditor((current) => ({ ...current, draft: next }));
+          if (next.tts !== draft.tts) clrErr("tts");
+          if (next.call !== draft.call) clrErr("call");
+          updEd((c) => ({ ...c, draft: next }));
         }}
-        onToggle={(scope, enabled) => {
-          void toggle(scope, enabled);
-        }}
-        onSubmit={(scope) => {
-          void save(scope);
-        }}
-        disabled={disabled}
-        togglesDisabled={disabled || workspace.call.active}
-        busy={Boolean(busy)}
-        switching={busy?.kind === "toggle" && busy.scope !== "asr" ? busy.scope : undefined}
-        ttsStatus={<Chip size="sm" variant="soft">{voiceTtsStatusLabel(saved)}</Chip>}
-        callStatus={
-          <Chip
-            size="sm"
-            variant="soft"
-            color={
-              saved.call.enabled && saved.call.hasCredential && saved.call.status === "ready"
-                ? "success"
-                : saved.call.enabled && saved.call.status === "error"
-                  ? "danger"
-                  : "default"
-            }
-          >
-            {callLabel}
-          </Chip>
-        }
-        ttsAction={
-          <Button
-            size="sm"
-            variant="ghost"
-            isDisabled={disabled || Boolean(busy && busy.kind !== "preview") || workspace.call.active || ttsDirty || !saved.tts.hasCredential}
-            isPending={busy?.kind === "preview"}
-            onPress={() => {
-              void action("preview");
-            }}
-          >
-            {busy?.kind === "preview" ? <Spinner size="sm" color="current" /> : <VoiceIcon name="speaker" size={17} />}
-            {previewing ? t("停止试听", "Stop preview") : t("试听音色", "Preview voice")}
-          </Button>
-        }
-        callAction={
-          <Button
-            size="sm"
-            variant="ghost"
-            className="relative"
-            aria-label={t("测试通话", "Test call")}
-            isDisabled={disabled || Boolean(busy && busy.kind !== "probe") || workspace.call.active || callDirty || !saved.call.hasCredential}
-            isPending={busy?.kind === "probe"}
-            onPress={() => {
-              void action("probe");
-            }}
-          >
-            <span className={busy?.kind === "probe" ? "invisible" : undefined}>{t("测试通话", "Test call")}</span>
-            {busy?.kind === "probe" && <Spinner size="sm" color="current" className="absolute" aria-label={t("正在测试通话", "Testing call")} />}
-          </Button>
-        }
-        ttsFeedback={feedback("tts")}
-        callFeedback={
-          <>
-            {saved.call.error && (
-              <p className="text-sm text-danger" role="alert">
-                {saved.call.error}
-              </p>
-            )}
-            {feedback("call")}
-          </>
-        }
-        ttsFooter={footer("tts")}
-        callFooter={footer("call")}
+        ttsStatus={chip(voiceTtsStatusLabel(saved))} callStatus={chip(callLbl, callColor)}
+        ttsAction={ttsAct} callAction={callAct} ttsFeedback={feedback("tts")}
+        callFeedback={feedback("call", call.error)} ttsFooter={footer("tts")} callFooter={footer("call")}
       />
     </div>
   );
 }
 
-export function VoiceModule({
-  connected,
-  settings,
-  disabled = false,
-  onDirtyChange,
-  onOpenModels,
-}: {
-  connected: boolean;
-  settings?: KuloSettingsView | null;
-  disabled?: boolean;
-  onDirtyChange?: (dirty: boolean) => void;
-  onOpenModels?: () => void;
-}) {
-  const { t } = useI18n();
-  const workspace = useVoiceWorkspace();
-  if (!workspace) return <p className="text-sm text-muted" role="status">{t("语音配置正在加载", "Loading voice settings")}</p>;
-  if (!workspace.snapshot) {
-    return workspace.error ? (
-      <Alert status="danger">
-        <Alert.Content>{workspace.error}</Alert.Content>
-        <Button
-          variant="secondary"
-          size="sm"
-          isDisabled={!connected || workspace.loading}
-          onPress={() => {
-            void workspace.refresh();
-          }}
-        >
-          {t("重试", "Retry")}
-        </Button>
-      </Alert>
-    ) : (
-      <div className="flex items-center gap-2 text-sm text-muted" role="status">
-        <Spinner size="sm" />
-        {t("加载中…", "Loading…")}
-      </div>
-    );
-  }
+export function VoiceModule({ connected, settings, disabled = false, onDirtyChange, onOpenModels }: ModProps & { connected: boolean }) {
+  useI18n();
+  const ws = useVoiceWorkspace();
+  if (!ws) return <p className="text-sm text-muted" role="status">{t("语音配置正在加载", "Loading voice settings")}</p>;
+  const err = ws.error && (
+    <StatusAlert status="danger" action={btn(t("重试", "Retry"), () => void ws.refresh(), { variant: "secondary", isDisabled: !connected || ws.loading })}>{ws.error}</StatusAlert>
+  );
+  if (!ws.snapshot) return err || loadingRow(t("加载中…", "Loading…"));
   return (
     <>
-      {workspace.error && (
-        <Alert status="danger">
-          <Alert.Content>{workspace.error}</Alert.Content>
-          <Button
-            variant="secondary"
-            size="sm"
-            isDisabled={!connected || workspace.loading}
-            onPress={() => {
-              void workspace.refresh();
-            }}
-          >
-            {t("重试", "Retry")}
-          </Button>
-        </Alert>
-      )}
-      <VoiceSettingsEditor
-        snapshot={workspace.snapshot}
-        settings={settings}
-        disabled={!connected || disabled}
-        onDirtyChange={onDirtyChange}
-        onOpenModels={onOpenModels}
-      />
+      {err}
+      <VoiceSettingsEditor snapshot={ws.snapshot} settings={settings} disabled={!connected || disabled} onDirtyChange={onDirtyChange} onOpenModels={onOpenModels} />
     </>
   );
 }

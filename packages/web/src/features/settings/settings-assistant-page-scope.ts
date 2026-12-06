@@ -1,17 +1,10 @@
 import type { SettingsAssistantModule } from "@kulo/protocol";
 
 export interface SettingsAssistantPageScope {
-  active: boolean;
-  module: SettingsAssistantModule;
-  generation: number;
+  active: boolean; module: SettingsAssistantModule; generation: number;
 }
 
-export function advanceSettingsAssistantPageScope(
-  previous: SettingsAssistantPageScope,
-  active: boolean,
-  module: SettingsAssistantModule,
-): SettingsAssistantPageScope {
-  return previous.active === active && previous.module === module
-    ? previous
-    : { active, module, generation: previous.generation + 1 };
-}
+export const advanceSettingsAssistantPageScope = (
+  prev: SettingsAssistantPageScope, active: boolean, module: SettingsAssistantModule,
+): SettingsAssistantPageScope =>
+  prev.active === active && prev.module === module ? prev : { active, module, generation: prev.generation + 1 };

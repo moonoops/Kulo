@@ -1,34 +1,29 @@
 import type { ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
 
 export interface RecentWorkSource {
-  tickets: readonly TicketCardView[];
-  topics: readonly TopicSummary[];
-  projects: readonly Pick<ProjectView, "id">[];
+  tickets: readonly TicketCardView[]; topics: readonly TopicSummary[]; projects: readonly Pick<ProjectView, "id">[];
 }
+const WAIT = new Set(["waiting", "blocked", "pausing"]);
+const DONE = new Set(["ready", "failed", "stopped"]);
+const byId = ([a]: readonly [string, ...unknown[]], [b]: readonly [string, ...unknown[]]) => a.localeCompare(b);
 
-/** Ignore progress, heartbeat timestamps, and display ordering in existing Hub pushes. */
-export function recentWorkUpdateKey(source: RecentWorkSource, topicId = "root"): string {
-  const topicIds = new Set([topicId]);
-  const projectIds = new Set<string>();
-  const tickets = source.tickets.filter((ticket) => ticket.status !== "closed").map((ticket) => {
-    if (ticket.originTopicId) topicIds.add(ticket.originTopicId);
-    if (ticket.projectId) projectIds.add(ticket.projectId);
-    const waiting = ["waiting", "blocked", "pausing"].includes(ticket.status);
-    const result = ["ready", "failed", "stopped"].includes(ticket.status);
+export function recentWorkUpdateKey({ tickets, topics, projects }: RecentWorkSource, topicId = "root"): string {
+  const tids = new Set([topicId]);
+  const pids = new Set<string>();
+  const ts = tickets.filter((x) => x.status !== "closed").map((x) => {
+    if (x.originTopicId) tids.add(x.originTopicId);
+    if (x.projectId) pids.add(x.projectId);
+    const r = x.latestReport;
+    const w = WAIT.has(x.status) ? x.waiting?.detail ?? r?.question ?? (r?.state === "blocked" ? r.summary : undefined) : undefined;
+    const d = DONE.has(x.status);
     return [
-      ticket.id, ticket.title, ticket.status, ticket.projectId, ticket.originTopicId, ticket.createdAt,
-      waiting ? ticket.waiting?.detail ?? ticket.latestReport?.question ??
-        (ticket.latestReport?.state === "blocked" ? ticket.latestReport.summary : undefined) : undefined,
-      result ? ticket.latestReport?.summary : undefined,
-      result ? ticket.latestReport?.at ?? ticket.completedAt ?? ticket.createdAt : undefined,
-      ticket.status === "stopped" ? ticket.stoppedReason : undefined,
+      x.id, x.title, x.status, x.projectId, x.originTopicId, x.createdAt, w, d ? r?.summary : undefined,
+      d ? r?.at ?? x.completedAt ?? x.createdAt : undefined, x.status === "stopped" ? x.stoppedReason : undefined,
     ] as const;
-  }).sort(([a], [b]) => a.localeCompare(b));
-  const topics = source.topics.filter((topic) => topicIds.has(topic.id)).map((topic) => {
-    if (topic.projectId) projectIds.add(topic.projectId);
-    return [topic.id, topic.projectId, Boolean(topic.archived), topic.deletedAt !== undefined] as const;
-  })
-    .sort(([a], [b]) => a.localeCompare(b));
-  const projects = source.projects.filter((project) => projectIds.has(project.id)).map((project) => project.id).sort();
-  return JSON.stringify([tickets, topics, projects]);
+  }).sort(byId);
+  const tps = topics.filter((x) => tids.has(x.id)).map((x) => {
+    if (x.projectId) pids.add(x.projectId);
+    return [x.id, x.projectId, Boolean(x.archived), x.deletedAt !== undefined] as const;
+  }).sort(byId);
+  return JSON.stringify([ts, tps, projects.filter((p) => pids.has(p.id)).map((p) => p.id).sort()]);
 }

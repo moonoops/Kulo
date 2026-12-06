@@ -1,304 +1,295 @@
-import { translate as t, useI18n } from "../../kulo-i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Alert, Button, Checkbox, Chip, Disclosure, Input, Label, Spinner, Switch, TextField } from "@heroui/react";
-import { redactSecrets, type HindsightAccessMode, type HindsightProbeResult, type MemoryConnectionUpdateRequest, type MemoryServiceSnapshot, type ProviderCatalogItem, type KuloSettingsView } from "@kulo/protocol";
+import { Button, Disclosure, Input, Label, Spinner, Switch, TextField } from "@heroui/react";
+import {
+  redactSecrets, type HindsightAccessMode, type HindsightProbeResult, type KuloSettingsView,
+  type MemoryConnectionUpdateRequest, type MemoryServiceSnapshot as Snap, type ProviderCatalogItem,
+} from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
+import { SecretField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
+import { translate as t, useI18n } from "../../kulo-i18n";
+import { formatRedactedError, generateClientId, usePolling } from "../../lib/async-hooks";
 import { BuiltinMemorySection } from "./builtin-memory-section";
 import { safeSetupInputError } from "./capability-setup-inputs";
-import { SettingsList, SettingsSaveBar, SettingsSection } from "./settings-layout";
-import { MemoryServerList } from "./memory-server-list";
 import { MemoryModelFields } from "./memory-model-fields";
 import {
-  buildMemoryServicePrefillPrompt,
-  formatEmbeddingsModelLabel,
-  formatRerankerModelLabel,
-  formatUnderstandingModelLabel,
-  initialMemoryModelsDraft,
-  kuloMemoryConnections,
-  memoryModelsEqual,
-  type MemoryModelsDraft,
-} from "./memory-service-models";
-import {
-  MEMORY_CONNECTION_FOCUS_EVENT,
-  MEMORY_SERVICE_CHANGED_EVENT,
-  publishMemoryService,
-  requestMemoryAssistantPrefill,
-  requestMemoryService,
-  takePendingMemoryConnectionFocus,
+  fetchMemoryProviders, memoryEvents, publishMemoryService,
+  requestMemoryAssistantPrefill, requestMemoryService, takePendingMemoryConnectionFocus,
 } from "./memory-service-events";
+import {
+  buildMemoryServicePrefillPrompt, formatEmbeddingsModelLabel, formatRerankerModelLabel,
+  formatUnderstandingModelLabel, initialMemoryModelsDraft, kuloMemoryConnections, type MemoryModelsDraft,
+} from "./memory-service-models";
+import { SettingsList, SettingsSaveBar, SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
+import { actionBtn, checkItem, FormField, focusLater, onSubmitForm, statusChip, useDirtyEffect, useKeyedAction } from "./settings-shared-utils";
 
 type MemoryBlock = KuloSettingsView["blocks"]["memory"];
-type MemoryConnectionAction = "probe" | "save" | "reload" | "enabled" | "knowledge";
-const newPanelId = (prefix: string) => `${prefix}-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+type MemAction = "probe" | "save" | "reload" | "enabled" | "knowledge";
+const INCOMPLETE = new Set(["failed", "installing", "verifying"]);
+const connEq = (a: MemoryConnectionDraft, b: MemoryConnectionDraft) => JSON.stringify({ ...a, enabled: b.enabled }) === JSON.stringify(b);
+const fmtErr = (c: unknown, zh: string, en: string) => formatRedactedError(c, t(zh, en));
 
 export interface MemoryConnectionDraft {
-  enabled: boolean;
-  endpoint: string;
-  endpoints: string[];
-  accessMode: HindsightAccessMode;
-  privateBank: string;
-  sharedBank: string;
-  routerApiKey: string;
-  workerApiKey: string;
-  clearRouterApiKey: boolean;
-  clearWorkerApiKey: boolean;
+  enabled: boolean; endpoint: string; endpoints: string[]; accessMode: HindsightAccessMode;
+  privateBank: string; sharedBank: string; routerApiKey: string; workerApiKey: string;
+  clearRouterApiKey: boolean; clearWorkerApiKey: boolean;
 }
 export interface MemoryConnectionEditor {
-  revision: number;
-  base: MemoryConnectionDraft;
-  draft: MemoryConnectionDraft;
-  conflict: boolean;
+  revision: number; base: MemoryConnectionDraft; draft: MemoryConnectionDraft; conflict: boolean;
 }
-
 export function memoryConnectionEditor(block: MemoryBlock): MemoryConnectionEditor {
-  const value = block.value;
+  const v = block.value;
   const draft: MemoryConnectionDraft = {
-    enabled: value.enabled, endpoint: value.endpoint, endpoints: [...value.endpoints], accessMode: value.accessMode ?? "kulo",
-    privateBank: value.banks.private, sharedBank: value.banks.shared,
+    enabled: v.enabled, endpoint: v.endpoint, endpoints: [...v.endpoints], accessMode: v.accessMode ?? "kulo",
+    privateBank: v.banks.private, sharedBank: v.banks.shared,
     routerApiKey: "", workerApiKey: "", clearRouterApiKey: false, clearWorkerApiKey: false,
   };
   return { revision: block.revision, base: draft, draft, conflict: false };
 }
-export function memoryConnectionDirty(editor: MemoryConnectionEditor): boolean {
-  return JSON.stringify({ ...editor.draft, enabled: editor.base.enabled }) !== JSON.stringify(editor.base);
+export const memoryConnectionDirty = (e: MemoryConnectionEditor) => !connEq(e.draft, e.base);
+export const reconcileMemoryConnection = (e: MemoryConnectionEditor, block: MemoryBlock): MemoryConnectionEditor =>
+  block.revision <= e.revision ? e : memoryConnectionDirty(e) ? { ...e, conflict: true } : memoryConnectionEditor(block);
+export function acknowledgeMemoryEnabled(e: MemoryConnectionEditor, block: MemoryBlock, expectedRev: number): MemoryConnectionEditor {
+  if (e.conflict || e.revision !== expectedRev || block.revision !== expectedRev + 1) return reconcileMemoryConnection(e, block);
+  if (!connEq(memoryConnectionEditor(block).base, e.base)) return reconcileMemoryConnection(e, block);
+  const { enabled } = block.value;
+  return { ...e, revision: block.revision, base: { ...e.base, enabled }, draft: { ...e.draft, enabled } };
 }
-export function reconcileMemoryConnection(editor: MemoryConnectionEditor, block: MemoryBlock): MemoryConnectionEditor {
-  if (block.revision <= editor.revision) return editor;
-  return memoryConnectionDirty(editor) ? { ...editor, conflict: true } : memoryConnectionEditor(block);
-}
-export function acknowledgeMemoryEnabled(editor: MemoryConnectionEditor, block: MemoryBlock, expectedRevision: number): MemoryConnectionEditor {
-  // Only our acknowledged flag mutation can advance a dirty draft's revision.
-  // An unrelated revision may include secret changes that public fields cannot reveal.
-  if (editor.conflict || editor.revision !== expectedRevision || block.revision !== expectedRevision + 1) return reconcileMemoryConnection(editor, block);
-  const saved = memoryConnectionEditor(block);
-  if (JSON.stringify({ ...saved.base, enabled: editor.base.enabled }) !== JSON.stringify(editor.base)) return reconcileMemoryConnection(editor, block);
-  return { ...editor, revision: block.revision, base: { ...editor.base, enabled: block.value.enabled }, draft: { ...editor.draft, enabled: block.value.enabled } };
-}
-export function setSavedMemoryEnabled(block: MemoryBlock, enabled: boolean): Promise<MemoryServiceSnapshot> {
-  // This endpoint reads the saved connection on the server; connection drafts and keys never cross this boundary.
-  return kuloRest.setMemoryEnabled({ enabled, expectedRevision: block.revision });
-}
-export function setSavedMemoryKnowledgeGuidance(block: MemoryBlock, enabled: boolean): Promise<MemoryServiceSnapshot> {
-  return kuloRest.setMemoryKnowledgeGuidance({ enabled, expectedRevision: block.revision });
-}
-export function createMemoryConnectionRequest(draft: MemoryConnectionDraft, expectedRevision: number): MemoryConnectionUpdateRequest {
+export const setSavedMemoryEnabled = (block: MemoryBlock, enabled: boolean) =>
+  kuloRest.setMemoryEnabled({ enabled, expectedRevision: block.revision });
+export const setSavedMemoryKnowledgeGuidance = (block: MemoryBlock, enabled: boolean) =>
+  kuloRest.setMemoryKnowledgeGuidance({ enabled, expectedRevision: block.revision });
+export function createMemoryConnectionRequest(d: MemoryConnectionDraft, expectedRevision: number): MemoryConnectionUpdateRequest {
+  const routerApiKey = d.routerApiKey.trim();
+  const workerApiKey = d.workerApiKey.trim();
   return {
-    expectedRevision, enabled: draft.enabled,
-    connection: { endpoint: draft.endpoint.trim(), endpoints: draft.endpoints.map((value) => value.trim()).filter(Boolean), accessMode: draft.accessMode,
-      banks: { private: draft.privateBank.trim(), shared: draft.sharedBank.trim() } },
-    ...(draft.routerApiKey.trim() ? { routerApiKey: draft.routerApiKey.trim() } : {}),
-    ...(draft.workerApiKey.trim() && draft.accessMode !== "private-only" ? { workerApiKey: draft.workerApiKey.trim() } : {}),
-    ...(draft.clearRouterApiKey ? { clearRouterApiKey: true } : {}),
-    ...(draft.clearWorkerApiKey ? { clearWorkerApiKey: true } : {}),
+    expectedRevision, enabled: d.enabled,
+    connection: {
+      endpoint: d.endpoint.trim(), endpoints: d.endpoints.map((v) => v.trim()).filter(Boolean),
+      accessMode: d.accessMode, banks: { private: d.privateBank.trim(), shared: d.sharedBank.trim() },
+    },
+    ...(routerApiKey ? { routerApiKey } : {}), ...(workerApiKey && d.accessMode !== "private-only" ? { workerApiKey } : {}),
+    ...(d.clearRouterApiKey ? { clearRouterApiKey: true } : {}), ...(d.clearWorkerApiKey ? { clearWorkerApiKey: true } : {}),
   };
 }
-
-function sameOrigins(draft: MemoryConnectionDraft, saved: MemoryBlock["value"]): boolean {
-  const origins = (values: string[]) => [...new Set(values.map((value) => new URL(value.trim()).origin))].sort().join("\n");
-  try { return origins([draft.endpoint, ...draft.endpoints.filter((value) => value.trim())]) === origins([saved.endpoint, ...saved.endpoints]); }
+function sameOrigins(d: MemoryConnectionDraft, saved: MemoryBlock["value"]): boolean {
+  const norm = (list: string[]) => [...new Set(list.map((v) => new URL(v.trim()).origin))].sort().join("\n");
+  try { return norm([d.endpoint, ...d.endpoints.filter((v) => v.trim())]) === norm([saved.endpoint, ...saved.endpoints]); }
   catch { return false; }
 }
-function ConnectionSecret({ label, value, saved, clear, disabled, onChange, onClear }: {
-  label: string; value: string; saved: boolean; clear: boolean; disabled: boolean; onChange: (value: string) => void; onClear: () => void;
-}) {
-  useI18n();
-  return <div className="kulo-field-action-row">
-    <TextField variant="secondary" type="password" value={value} onChange={onChange} isDisabled={disabled || clear} maxLength={8192} fullWidth className="kulo-form-field flex-1">
-      <Label className="text-sm font-medium">{label}</Label>
-      <Input className="kulo-field-action-input" autoComplete="new-password" spellCheck={false} placeholder={clear ? t("保存后清除", "Cleared when saved") : saved ? t("已保存，留空保留", "Saved; leave blank to keep") : t("输入密钥", "Enter API key")} />
-    </TextField>
-    {(saved || clear) && <Button type="button" size="sm" variant="tertiary" className="kulo-field-action-button" isDisabled={disabled} onPress={onClear}>{clear ? t("撤销清除", "Undo clear") : t("清除", "Clear")}</Button>}
-  </div>;
+
+export interface MemoryConnectionFormProps {
+  settings: KuloSettingsView; snapshot: Snap | null; providers?: ProviderCatalogItem[];
+  editor: MemoryConnectionEditor; modelsDraft?: MemoryModelsDraft; modelsError?: string; modelsBusy?: boolean;
+  activeStage?: string; savedMemory?: MemoryBlock; pending?: MemAction; loading?: boolean; connected?: boolean;
+  error?: string; enabledError?: string; probe?: HindsightProbeResult; headingLevel?: 2 | 3;
+  onChange: (draft: MemoryConnectionDraft) => void; onModelsChange?: (draft: MemoryModelsDraft) => void;
+  onLocalDeploy?: () => void; onLocalConfigure?: () => void; onLocalUninstall?: () => void;
+  onSave: (event: FormEvent<HTMLFormElement>) => void; onEnabledChange: (enabled: boolean) => void;
+  onEnabledRetry?: () => void; onKnowledgeGuidanceChange?: (enabled: boolean) => void;
+  onProbe: () => void; onDiscard: () => void; onReload: () => void; onRetry?: () => void;
 }
 
-export function MemoryConnectionForm({
-  settings,
-  savedMemory = settings.blocks.memory,
-  snapshot,
-  providers,
-  editor,
-  modelsDraft,
-  modelsError,
-  modelsBusy = false,
-  activeStage,
-  pending,
-  loading = false,
-  connected = true,
-  error,
-  enabledError,
-  probe,
-  headingLevel = 2,
-  onChange,
-  onModelsChange,
-  onLocalDeploy,
-  onLocalConfigure,
-  onLocalUninstall,
-  onEnabledChange,
-  onEnabledRetry,
-  onKnowledgeGuidanceChange,
-  onSave,
-  onProbe,
-  onDiscard,
-  onReload,
-  onRetry,
-}: {
-  settings: KuloSettingsView;
-  snapshot: MemoryServiceSnapshot | null;
-  providers?: ProviderCatalogItem[];
-  editor: MemoryConnectionEditor;
-  modelsDraft?: MemoryModelsDraft;
-  modelsError?: string;
-  modelsBusy?: boolean;
-  activeStage?: string;
-  savedMemory?: MemoryBlock;
-  pending?: MemoryConnectionAction;
-  loading?: boolean;
-  connected?: boolean;
-  error?: string;
-  enabledError?: string;
-  probe?: HindsightProbeResult;
-  headingLevel?: 2 | 3;
-  onChange: (draft: MemoryConnectionDraft) => void;
-  onModelsChange?: (draft: MemoryModelsDraft) => void;
-  onLocalDeploy?: () => void;
-  onLocalConfigure?: () => void;
-  onLocalUninstall?: () => void;
-  onSave: (event: FormEvent<HTMLFormElement>) => void;
-  onEnabledChange: (enabled: boolean) => void;
-  onEnabledRetry?: () => void;
-  onKnowledgeGuidanceChange?: (enabled: boolean) => void;
-  onProbe: () => void;
-  onDiscard: () => void;
-  onReload: () => void;
-  onRetry?: () => void;
-}) {
+export function MemoryConnectionForm(p: MemoryConnectionFormProps) {
   useI18n();
+  const { settings, snapshot, editor, pending, onChange } = p;
+  const saved = p.savedMemory ?? settings.blocks.memory;
+  const connected = p.connected ?? true;
+  const level = p.headingLevel ?? 2;
   const { draft } = editor;
-  const enabledControlRef = useRef<HTMLDivElement>(null);
-  const knowledgeControlRef = useRef<HTMLElement>(null);
-  const restoreEnabledFocus = useRef(false);
-  const restoreKnowledgeFocus = useRef(false);
+  const patchDraft = (patch: Partial<MemoryConnectionDraft>) => onChange({ ...draft, ...patch });
+  const focusRef = useRef<HTMLElement | null>(null);
   const busy = Boolean(pending);
-  const dirty = memoryConnectionDirty(editor);
-  const running = snapshot?.jobs.some((job) => job.status === "running") ?? false;
-  const disabled = !connected || running;
-  const reusable = sameOrigins(draft, savedMemory.value);
-  const activeConnection = snapshot && snapshot.revision >= savedMemory.revision ? snapshot.connection : savedMemory.value;
-  const enabled = activeConnection.enabled;
-  const knowledgeGuidanceEnabled = Boolean(activeConnection.knowledgeGuidanceEnabled);
-  const kuloConnections = useMemo(() => kuloMemoryConnections(settings, providers), [settings, providers]);
-  const effectiveModelsDraft = useMemo(
-    () => modelsDraft ?? initialMemoryModelsDraft(snapshot ?? undefined, settings, providers),
-    [modelsDraft, snapshot, settings, providers],
+  const disabled = !connected || (snapshot?.jobs.some((j) => j.status === "running") ?? false);
+  const reusable = sameOrigins(draft, saved.value);
+  const activeConn = snapshot && snapshot.revision >= saved.revision ? snapshot.connection : saved.value;
+  const enabled = activeConn.enabled;
+  const conns = useMemo(() => kuloMemoryConnections(settings, p.providers), [settings, p.providers]);
+  const models = useMemo(
+    () => p.modelsDraft ?? initialMemoryModelsDraft(snapshot ?? undefined, settings, p.providers),
+    [p.modelsDraft, snapshot, settings, p.providers],
   );
-  const localPhase = snapshot?.phase;
-  const isFailedInstall = localPhase === "failed";
-  const isInProgressInstall = localPhase === "installing" || localPhase === "verifying";
-  const hasManagedInstall = Boolean(snapshot?.installed) || isFailedInstall || isInProgressInstall;
-  const isReadyInstall = Boolean(snapshot?.installed) && !isFailedInstall && !isInProgressInstall;
-  const showLocalService = snapshot?.platform !== "win32" || hasManagedInstall;
-  const localStatusLabel = isFailedInstall
-    ? t("部署失败", "Deployment failed")
-    : localPhase === "installing"
-      ? t("部署中", "Deploying")
-      : localPhase === "verifying"
-        ? t("验证中", "Verifying")
-        : snapshot?.running
-          ? t("运行中", "Running")
-          : t("已停止", "Stopped");
+  const phase = snapshot?.phase;
+  const isFailed = phase === "failed";
+  const isInst = phase === "installing" || phase === "verifying";
+  const hasInstall = Boolean(snapshot?.installed) || isFailed || isInst;
+  const isReady = Boolean(snapshot?.installed) && !isFailed && !isInst;
+  const statusLabel = isFailed ? t("部署失败", "Deployment failed")
+    : phase === "installing" ? t("部署中", "Deploying")
+      : phase === "verifying" ? t("验证中", "Verifying")
+        : snapshot?.running ? t("运行中", "Running") : t("已停止", "Stopped");
+  const addrs = [draft.endpoint, ...draft.endpoints];
+  const setAddrs = (next: string[]) => patchDraft({ endpoint: next[0] ?? "", endpoints: next.slice(1) });
   useEffect(() => {
-    if (!pending && restoreEnabledFocus.current) {
-      restoreEnabledFocus.current = false;
-      if (document.activeElement === document.body) enabledControlRef.current?.querySelector<HTMLElement>('[role="switch"]')?.focus();
-    }
-    if (!pending && restoreKnowledgeFocus.current) {
-      restoreKnowledgeFocus.current = false;
-      if (document.activeElement === document.body) knowledgeControlRef.current?.querySelector<HTMLElement>('[role="switch"]')?.focus();
-    }
+    if (pending || !focusRef.current || document.activeElement !== document.body) return;
+    focusRef.current.focus();
+    focusRef.current = null;
   }, [pending]);
-  const change = <K extends keyof MemoryConnectionDraft>(key: K, value: MemoryConnectionDraft[K]) => onChange({ ...draft, [key]: value });
-  return <div className="kulo-settings-form gap-7" aria-busy={busy || undefined}>
-    <div inert={busy || undefined}>
-      <SettingsSection headingLevel={headingLevel} title={t("长期记忆", "Long-term memory")} status={<Chip size="sm" variant="soft" color={enabled ? "success" : "default"}>{enabled ? t("已启用", "Enabled") : t("未启用", "Disabled")}</Chip>} action={
-        <div ref={enabledControlRef} className="flex items-center gap-2">{pending === "enabled" && <Spinner size="sm" aria-label={t("保存启用状态", "Saving enabled state")} />}<Switch aria-label={t("启用长期记忆", "Enable long-term memory")} isSelected={enabled} isDisabled={disabled} onChange={(next) => { restoreEnabledFocus.current = enabledControlRef.current?.contains(document.activeElement) ?? false; onEnabledChange(next); }}><Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content></Switch></div>
-      }>
-        <SettingsList label={t("长期记忆选项", "Long-term memory options")}>
-          <Switch
-            ref={knowledgeControlRef as never}
-            className="w-full"
-            aria-label={t("启用知识整理指引", "Enable knowledge organization guide")}
-            isSelected={enabled && knowledgeGuidanceEnabled}
-            isDisabled={disabled || !enabled || !onKnowledgeGuidanceChange}
-            onChange={(next) => {
-              restoreKnowledgeFocus.current = knowledgeControlRef.current?.contains(document.activeElement) ?? false;
-              onKnowledgeGuidanceChange?.(next);
-            }}
-          >
-            <Switch.Content className="kulo-settings-row kulo-settings-row--toggle">
-              <div className="flex min-w-0 items-center gap-2">
-                <Label className="text-sm font-normal text-foreground">{t("知识整理指引", "Knowledge organization guide")}</Label>
-                {pending === "knowledge" && <Spinner size="sm" aria-label={t("保存知识整理指引", "Saving knowledge guide state")} />}
+  const track = (fn?: (v: boolean) => void) => (v: boolean) => {
+    focusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    fn?.(v);
+  };
+  const retryBtn = (fn?: () => void, isDisabled = busy) => fn && actionBtn(t("重试", "Retry"), fn, { variant: "secondary", isDisabled });
+  const localBtn = (
+    show: boolean, variant: "secondary" | "danger", label: string, fn: (() => void) | undefined,
+    op: "deploy" | "configure" | "uninstall", isPending?: boolean,
+  ) => show && (
+    <Button
+      type="button" variant={variant} isPending={isPending} isDisabled={disabled || Boolean(p.modelsBusy)}
+      onPress={() => (fn ? fn() : requestMemoryService(op))}
+    >
+      {label}
+    </Button>
+  );
+  const details = isReady && snapshot ? [
+    snapshot.model && [t("理解模型", "Understanding model"), formatUnderstandingModelLabel(snapshot.model, conns)],
+    snapshot.embeddings && [t("向量模型", "Embedding model"), formatEmbeddingsModelLabel(snapshot.embeddings)],
+    snapshot.reranker && [t("重排模型", "Rerank model"), formatRerankerModelLabel(snapshot.reranker)],
+  ].filter((x): x is [string, string] => Boolean(x)) : [];
+  const secrets = [
+    [t("密钥", "API key"), "routerApiKey", "clearRouterApiKey", reusable && saved.hasRouterApiKey],
+    [t("公开目录密钥", "Public directory API key"), "workerApiKey", "clearWorkerApiKey", reusable && saved.hasWorkerApiKey],
+  ] as const;
+  const banks = [[t("隐私记忆库名", "Private memory bank"), "privateBank"], [t("共享记忆库名", "Shared memory bank"), "sharedBank"]] as const;
+
+  return (
+    <div className="kulo-settings-form gap-7" aria-busy={busy || undefined}>
+      <div inert={busy || undefined}>
+        <SettingsSection
+          headingLevel={level} title={t("长期记忆", "Long-term memory")}
+          status={statusChip(enabled ? t("已启用", "Enabled") : t("未启用", "Disabled"), enabled ? "success" : "default")}
+          action={
+            <div className="flex items-center gap-2">
+              {pending === "enabled" && <Spinner size="sm" aria-label={t("保存启用状态", "Saving enabled state")} />}
+              <Switch aria-label={t("启用长期记忆", "Enable long-term memory")} isSelected={enabled} isDisabled={disabled} onChange={track(p.onEnabledChange)}>
+                <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
+              </Switch>
+            </div>
+          }
+        >
+          <SettingsList label={t("长期记忆选项", "Long-term memory options")}>
+            <SwitchRow
+              label={t("知识整理指引", "Knowledge organization guide")} ariaLabel={t("启用知识整理指引", "Enable knowledge organization guide")}
+              isSelected={enabled && Boolean(activeConn.knowledgeGuidanceEnabled)} isDisabled={disabled || !enabled || !p.onKnowledgeGuidanceChange}
+              isPending={pending === "knowledge"} onChange={track(p.onKnowledgeGuidanceChange)}
+            />
+          </SettingsList>
+        </SettingsSection>
+      </div>
+      {p.enabledError && <StatusAlert status="danger" action={retryBtn(p.onEnabledRetry, busy || !connected)}>{p.enabledError}</StatusAlert>}
+      <form className="kulo-settings-form gap-4" aria-label={t("长期记忆连接设置", "Long-term memory connection settings")} onSubmit={p.onSave}>
+        <div inert={busy || undefined}>
+          <SettingsSection headingLevel={level} title={t("连接配置", "Connection settings")}>
+            <div className="kulo-form-stack">
+              <div className="kulo-form-stack" role="group" aria-label={t("Hindsight 地址", "Hindsight URLs")}>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-sm font-medium text-foreground">{t("Hindsight 地址", "Hindsight URLs")}</span>
+                  <Button type="button" variant="tertiary" size="sm" isDisabled={disabled || addrs.length >= 9} onPress={() => setAddrs([...addrs, ""])}>
+                    {t("添加备用地址", "Add backup URL")}
+                  </Button>
+                </div>
+                {addrs.map((addr, i) => (
+                  <div key={i} className="kulo-field-action-row">
+                    <TextField
+                      isRequired type="url" value={addr} isDisabled={disabled} fullWidth variant="secondary"
+                      className="kulo-form-field flex-1" onChange={(v) => setAddrs(addrs.map((a, idx) => (idx === i ? v : a)))}
+                    >
+                      <Label className="text-muted">{i === 0 ? t("主地址", "Primary URL") : t(`备用地址 ${i}`, `Backup URL ${i}`)}</Label>
+                      <Input className="kulo-field-action-input" placeholder="http://127.0.0.1:8888" spellCheck={false} />
+                    </TextField>
+                    {i > 0 && (
+                      <Button
+                        type="button" variant="tertiary" size="sm" className="kulo-field-action-button" isDisabled={disabled}
+                        aria-label={t(`删除备用地址 ${i}`, `Delete backup URL ${i}`)} onPress={() => setAddrs(addrs.filter((_, idx) => idx !== i))}
+                      >{t("删除", "Delete")}</Button>
+                    )}
+                  </div>
+                ))}
               </div>
-              <Switch.Control className="justify-self-end"><Switch.Thumb /></Switch.Control>
-            </Switch.Content>
-          </Switch>
-        </SettingsList>
-      </SettingsSection>
-    </div>
-    {enabledError && <Alert status="danger" role="alert" className="rounded-2xl p-3"><Alert.Content className="flex-1 break-words text-sm">{enabledError}</Alert.Content>{onEnabledRetry && <Button type="button" size="sm" variant="secondary" isDisabled={busy || !connected} onPress={onEnabledRetry}>{t("重试", "Retry")}</Button>}</Alert>}
-    <form className="kulo-settings-form gap-4" aria-label={t("长期记忆连接设置", "Long-term memory connection settings")} onSubmit={onSave}>
-    <div inert={busy || undefined}>
-    <SettingsSection headingLevel={headingLevel} title={t("连接配置", "Connection settings")}>
-      <div className="kulo-form-stack">
-        <MemoryServerList addresses={[draft.endpoint, ...draft.endpoints]} disabled={disabled}
-          onChange={([endpoint, ...endpoints]) => onChange({ ...draft, endpoint, endpoints })} />
-        <div className="kulo-form-grid">
-          <ConnectionSecret label={t("密钥", "API key")} value={draft.routerApiKey} saved={reusable && savedMemory.hasRouterApiKey} clear={draft.clearRouterApiKey} disabled={disabled} onChange={(value) => change("routerApiKey", value)} onClear={() => onChange({ ...draft, routerApiKey: "", clearRouterApiKey: !draft.clearRouterApiKey })} />
-          <ConnectionSecret label={t("公开目录密钥", "Public directory API key")} value={draft.workerApiKey} saved={reusable && savedMemory.hasWorkerApiKey} clear={draft.clearWorkerApiKey} disabled={disabled} onChange={(value) => change("workerApiKey", value)} onClear={() => onChange({ ...draft, workerApiKey: "", clearWorkerApiKey: !draft.clearWorkerApiKey })} />
+              <div className="kulo-form-grid">
+                {secrets.map(([label, k, ck, hasSaved]) => (
+                  <SecretField
+                    key={k} label={label} value={draft[k]} hasSaved={hasSaved} cleared={draft[ck]} isDisabled={disabled}
+                    autoComplete="new-password" placeholder={t("输入密钥", "Enter API key")} onChange={(v) => patchDraft({ [k]: v, [ck]: false })}
+                    onClear={() => patchDraft({ [k]: "", [ck]: true })} onUndoClear={() => patchDraft({ [ck]: false })}
+                  />
+                ))}
+              </div>
+              <div className="kulo-form-grid">
+                {banks.map(([label, k]) => (
+                  <FormField key={k} label={label} value={draft[k]} onChange={(v) => patchDraft({ [k]: v })} isRequired isDisabled={disabled} spellCheck={false} />
+                ))}
+              </div>
+            </div>
+          </SettingsSection>
         </div>
-        <div className="kulo-form-grid">
-          <TextField variant="secondary" className="kulo-form-field" value={draft.privateBank} onChange={(value) => change("privateBank", value)} isRequired isDisabled={disabled} fullWidth><Label className="text-sm font-medium">{t("隐私记忆库名", "Private memory bank")}</Label><Input spellCheck={false} /></TextField>
-          <TextField variant="secondary" className="kulo-form-field" value={draft.sharedBank} onChange={(value) => change("sharedBank", value)} isRequired isDisabled={disabled} fullWidth><Label className="text-sm font-medium">{t("共享记忆库名", "Shared memory bank")}</Label><Input spellCheck={false} /></TextField>
+        {editor.conflict && (
+          <StatusAlert status="warning" action={actionBtn(t("加载最新配置", "Load latest settings"), p.onReload, { variant: "secondary", isDisabled: busy })}>
+            {t("连接配置已更新，当前草稿尚未保存。", "Connection settings changed. Your draft has not been saved.")}
+          </StatusAlert>
+        )}
+        <div className="flex min-w-0 flex-col gap-3">
+          <div className="kulo-settings-actions">
+            <Button
+              type="button" size="sm" variant="ghost" className="relative" aria-label={t("测试连接", "Test connection")}
+              isDisabled={disabled || editor.conflict || (busy && pending !== "probe")} isPending={pending === "probe"} onPress={p.onProbe}
+            >
+              <span className={pending === "probe" ? "invisible" : undefined}>{t("测试连接", "Test connection")}</span>
+              {pending === "probe" && <Spinner size="sm" color="current" className="absolute" aria-label={t("正在测试连接", "Testing connection")} />}
+            </Button>
+            {p.loading && <Spinner size="sm" aria-label={t("读取记忆服务", "Loading memory service")} />}
+          </div>
+          {p.error && <StatusAlert status="danger" action={retryBtn(p.onRetry)}>{p.error}</StatusAlert>}
+          {!p.error && p.probe && (
+            <StatusAlert status="success" role="status">
+              {p.probe.isolationVerified
+                ? t("连接与权限隔离检查通过", "Connection and access isolation verified")
+                : t("主脑私库连接正常", "Private memory bank connected")}
+            </StatusAlert>
+          )}
         </div>
-      </div>
-    </SettingsSection>
+        <SettingsSaveBar
+          dirty={memoryConnectionDirty(editor)} busy={busy} saving={pending === "save"} disabled={disabled || editor.conflict}
+          onDiscard={p.onDiscard} stateLabel={t("连接配置未保存", "Connection settings unsaved")}
+          saveLabel={saved.value.enabled ? t("验证并保存", "Verify and save") : t("保存连接配置", "Save connection settings")}
+        />
+      </form>
+      {(snapshot?.platform !== "win32" || hasInstall) && (
+        <div inert={busy || undefined}>
+          <SettingsSection headingLevel={level} title={t("本机服务", "Local service")}>
+            {hasInstall && snapshot && (
+              <dl className="mb-5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-5 gap-y-3 text-sm">
+                <dt className="text-muted">{t("部署设备", "Deployment device")}</dt>
+                <dd className="break-words">{snapshot.deviceName}</dd>
+                <dt className="text-muted">{t("服务状态", "Service status")}</dt>
+                <dd className={isFailed ? "text-danger" : undefined}>{statusLabel}{isReady && snapshot.version ? ` · ${snapshot.version}` : ""}</dd>
+                {details.map(([k, v]) => <div key={k} className="contents"><dt className="text-muted">{k}</dt><dd className="break-all">{v}</dd></div>)}
+              </dl>
+            )}
+            <MemoryModelFields
+              draft={models} connections={conns} disabled={disabled || Boolean(p.modelsBusy)} layout="settings"
+              hasError={Boolean(p.modelsError)} onChange={(next) => p.onModelsChange?.(next)}
+            />
+            {p.modelsError && <StatusAlert status="danger" className="mt-4">{p.modelsError}</StatusAlert>}
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              {localBtn(!hasInstall || isFailed, "secondary",
+                isFailed ? t("重新部署", "Retry deployment") : t("在本机配置 Hindsight", "Set up Hindsight locally"), p.onLocalDeploy, "deploy")}
+              {localBtn(isReady, "secondary", t("配置本机模型", "Configure local model"), p.onLocalConfigure, "configure")}
+              {localBtn(hasInstall, "danger",
+                isReady ? t("卸载本机服务", "Uninstall local service") : t("清理未完成安装", "Clean up incomplete install"),
+                p.onLocalUninstall, "uninstall", p.modelsBusy)}
+              {p.activeStage && (
+                <div className="flex items-center gap-2 text-xs text-muted" role="status">
+                  <Spinner size="sm" aria-label={t("记忆服务处理中", "Memory service is processing")} /><span>{p.activeStage}</span>
+                </div>
+              )}
+            </div>
+          </SettingsSection>
+        </div>
+      )}
     </div>
-    {editor.conflict && <Alert status="warning" role="alert" className="rounded-2xl p-3"><Alert.Content className="flex-1 text-sm">{t("连接配置已更新，当前草稿尚未保存。", "Connection settings changed. Your draft has not been saved.")}</Alert.Content><Button type="button" size="sm" variant="secondary" isDisabled={busy} onPress={onReload}>{t("加载最新配置", "Load latest settings")}</Button></Alert>}
-    <div className="flex min-w-0 flex-col gap-3">
-      <div className="kulo-settings-actions"><Button type="button" size="sm" variant="ghost" className="relative" aria-label={t("测试连接", "Test connection")} isDisabled={disabled || editor.conflict || busy && pending !== "probe"} isPending={pending === "probe"} onPress={onProbe}><span className={pending === "probe" ? "invisible" : undefined}>{t("测试连接", "Test connection")}</span>{pending === "probe" && <Spinner size="sm" color="current" className="absolute" aria-label={t("正在测试连接", "Testing connection")} />}</Button>{loading && <Spinner size="sm" aria-label={t("读取记忆服务", "Loading memory service")} />}</div>
-      {error && <Alert status="danger" role="alert" className="rounded-2xl p-3"><Alert.Content className="flex-1 break-words text-sm">{error}</Alert.Content>{onRetry && <Button type="button" size="sm" variant="secondary" isDisabled={busy} onPress={onRetry}>{t("重试", "Retry")}</Button>}</Alert>}
-      {!error && probe && <Alert status="success" role="status" className="rounded-2xl p-3"><Alert.Content className="text-sm">{probe.isolationVerified ? t("连接与权限隔离检查通过", "Connection and access isolation verified") : t("主脑私库连接正常", "Private memory bank connected")}</Alert.Content></Alert>}
-    </div>
-    <SettingsSaveBar dirty={dirty} busy={busy} saving={pending === "save"} disabled={disabled || editor.conflict} onDiscard={onDiscard} stateLabel={t("连接配置未保存", "Connection settings unsaved")} saveLabel={savedMemory.value.enabled ? t("验证并保存", "Verify and save") : t("保存连接配置", "Save connection settings")} />
-    </form>
-    {showLocalService && <div inert={busy || undefined}>
-    <SettingsSection headingLevel={headingLevel} title={t("本机服务", "Local service")}>
-      {hasManagedInstall && snapshot && <dl className="mb-5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-5 gap-y-3 text-sm">
-        <dt className="text-muted">{t("部署设备", "Deployment device")}</dt><dd className="break-words">{snapshot.deviceName}</dd>
-        <dt className="text-muted">{t("服务状态", "Service status")}</dt><dd className={isFailedInstall ? "text-danger" : undefined}>{localStatusLabel}{isReadyInstall && snapshot.version ? ` · ${snapshot.version}` : ""}</dd>
-        {isReadyInstall && snapshot.model && <><dt className="text-muted">{t("理解模型", "Understanding model")}</dt><dd className="break-all">{formatUnderstandingModelLabel(snapshot.model, kuloConnections)}</dd></>}
-        {isReadyInstall && snapshot.embeddings && <><dt className="text-muted">{t("向量模型", "Embedding model")}</dt><dd className="break-all">{formatEmbeddingsModelLabel(snapshot.embeddings)}</dd></>}
-        {isReadyInstall && snapshot.reranker && <><dt className="text-muted">{t("重排模型", "Rerank model")}</dt><dd className="break-all">{formatRerankerModelLabel(snapshot.reranker)}</dd></>}
-      </dl>}
-      <MemoryModelFields
-        draft={effectiveModelsDraft}
-        connections={kuloConnections}
-        disabled={disabled || modelsBusy}
-        layout="settings"
-        onChange={(next) => onModelsChange?.(next)}
-      />
-      {modelsError && <Alert status="danger" role="alert" className="mt-4 rounded-2xl p-3"><Alert.Content className="flex-1 break-words text-sm">{modelsError}</Alert.Content></Alert>}
-      <div className="mt-4 flex flex-wrap items-center gap-2">
-        {(!hasManagedInstall || isFailedInstall) && <Button type="button" variant="secondary" isDisabled={disabled || modelsBusy} onPress={() => onLocalDeploy ? onLocalDeploy() : requestMemoryService("deploy")}>{isFailedInstall ? t("重新部署", "Retry deployment") : t("在本机配置 Hindsight", "Set up Hindsight locally")}</Button>}
-        {isReadyInstall && <Button type="button" variant="secondary" isDisabled={disabled || modelsBusy} onPress={() => onLocalConfigure ? onLocalConfigure() : requestMemoryService("configure")}>{t("配置本机模型", "Configure local model")}</Button>}
-        {hasManagedInstall && <Button type="button" variant="danger" isPending={modelsBusy} isDisabled={disabled || modelsBusy} onPress={() => onLocalUninstall ? onLocalUninstall() : requestMemoryService("uninstall")}>{isReadyInstall ? t("卸载本机服务", "Uninstall local service") : t("清理未完成安装", "Clean up incomplete install")}</Button>}
-        {activeStage && <div className="flex items-center gap-2 text-xs text-muted" role="status"><Spinner size="sm" aria-label={t("记忆服务处理中", "Memory service is processing")} /><span>{activeStage}</span></div>}
-      </div>
-    </SettingsSection>
-    </div>}
-  </div>;
+  );
 }
 
 export function MemoryServicePanel({ settings, connected = true, onSettingsUpdated, onDirtyChange, onBusyChange }: {
@@ -306,376 +297,254 @@ export function MemoryServicePanel({ settings, connected = true, onSettingsUpdat
   onDirtyChange?: (dirty: boolean) => void; onBusyChange?: (busy: boolean) => void;
 }) {
   useI18n();
-  const panelClientId = useRef(newPanelId("memory-panel")).current;
-  const [snapshot, setSnapshot] = useState<MemoryServiceSnapshot | null>(null);
-  const [providers, setProviders] = useState<ProviderCatalogItem[]>();
-  const [savedMemory, setSavedMemory] = useState(settings.blocks.memory);
-  const savedMemoryRef = useRef(savedMemory);
-  const [editor, setEditor] = useState(() => memoryConnectionEditor(settings.blocks.memory));
-  const [modelsBase, setModelsBase] = useState<MemoryModelsDraft>(() => initialMemoryModelsDraft(undefined, settings));
-  const [modelsDraft, setModelsDraft] = useState<MemoryModelsDraft>(() => initialMemoryModelsDraft(undefined, settings));
-  const modelsDirtyRef = useRef(false);
-  const [modelsBusy, setModelsBusy] = useState(false);
-  const [modelsError, setModelsError] = useState<string>();
-  const [uninstallOpen, setUninstallOpen] = useState(false);
-  const [uninstallDeleteData, setUninstallDeleteData] = useState(false);
-  const [activeUninstallJobId, setActiveUninstallJobId] = useState<string | null>(null);
-  const activeUninstallJobIdRef = useRef<string | null>(null);
-  activeUninstallJobIdRef.current = activeUninstallJobId;
-  const [loading, setLoading] = useState(false);
-  const [pending, setPending] = useState<MemoryConnectionAction>();
+  const clientId = useRef(generateClientId("memory-panel")).current;
+  const act = useKeyedAction();
+  const pending = act.busy as MemAction | undefined;
+  const [svc, setSvc] = useState<{ snap: Snap | null; providers?: ProviderCatalogItem[]; loading: boolean }>({ snap: null, loading: false });
+  const [savedMem, setSavedMem] = useState(settings.blocks.memory);
+  const [conn, setConn] = useState<{
+    editor: MemoryConnectionEditor; error?: string; loadError?: string; probe?: HindsightProbeResult;
+  }>(() => ({ editor: memoryConnectionEditor(settings.blocks.memory) }));
+  const [local, setLocal] = useState<{ draft: MemoryModelsDraft; dirty: boolean; busy: boolean; error?: string }>(() => ({
+    draft: initialMemoryModelsDraft(undefined, settings), dirty: false, busy: false,
+  }));
+  const [uninstall, setUninstall] = useState({ open: false, deleteData: false, jobId: null as string | null });
   const [builtinBusy, setBuiltinBusy] = useState(false);
-  const [hindsightExpanded, setHindsightExpanded] = useState(() => Boolean(settings.blocks.memory.value.enabled));
-  const pendingRef = useRef(false);
-  const busy = Boolean(pending) || modelsBusy || builtinBusy;
-  useSettingsPending(pending === "save" || pending === "enabled" || pending === "knowledge" || modelsBusy);
-  const [error, setError] = useState<string>();
-  const [enabledError, setEnabledError] = useState<string>();
-  const [enabledRetry, setEnabledRetry] = useState<{ kind: "enabled" | "knowledge"; enabled: boolean; revision: number } | "sync">();
-  const [loadError, setLoadError] = useState<string>();
-  const [probe, setProbe] = useState<HindsightProbeResult>();
-  const [refresh, setRefresh] = useState(0);
+  const [expanded, setExpanded] = useState(() => Boolean(settings.blocks.memory.value.enabled));
+  const [enabledErr, setEnabledErr] = useState<{
+    msg: string; retry: { kind: "enabled" | "knowledge"; enabled: boolean; rev: number } | "sync";
+  }>();
+  const [tick, setTick] = useState(0);
   const formRef = useRef<HTMLDivElement>(null);
-  const lastSucceededJobRef = useRef<string | undefined>(undefined);
-  const lastSyncedRevisionRef = useRef(settings.blocks.memory.revision);
-  const dirty = memoryConnectionDirty(editor);
-  const modelsDirty = !memoryModelsEqual(modelsDraft, modelsBase);
-  modelsDirtyRef.current = modelsDirty;
+  const ref = useRef({
+    saved: savedMem, settings, providers: svc.providers, onUpdated: onSettingsUpdated,
+    uninstallId: null as string | null, lastOk: undefined as string | undefined, lastRev: settings.blocks.memory.revision,
+  });
+  Object.assign(ref.current, { settings, providers: svc.providers, onUpdated: onSettingsUpdated, uninstallId: uninstall.jobId });
+  const patchSvc = useCallback((p: Partial<typeof svc>) => setSvc((s) => ({ ...s, ...p })), []);
+  const patchConn = useCallback((p: Partial<typeof conn>) => setConn((c) => ({ ...c, ...p })), []);
+  const patchLocal = useCallback((p: Partial<typeof local>) => setLocal((l) => ({ ...l, ...p })), []);
+  const patchUn = useCallback((p: Partial<typeof uninstall>) => setUninstall((u) => ({ ...u, ...p })), []);
+  const busy = Boolean(pending) || local.busy || builtinBusy;
+  const bump = () => setTick((v) => v + 1);
+  const loadErr = (c: unknown) => fmtErr(c, "读取配置失败", "Failed to load settings");
+  useSettingsPending(pending === "save" || pending === "enabled" || pending === "knowledge" || local.busy);
+  useDirtyEffect(memoryConnectionDirty(conn.editor), onDirtyChange);
+  useDirtyEffect(busy, onBusyChange);
 
-  const rememberMemory = useCallback((block: MemoryBlock) => {
-    if (block.revision < savedMemoryRef.current.revision) return;
-    savedMemoryRef.current = block;
-    setSavedMemory(block);
+  const remember = useCallback((block: MemoryBlock) => {
+    if (block.revision < ref.current.saved.revision) return;
+    ref.current.saved = block;
+    setSavedMem(block);
   }, []);
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
-  const providersRef = useRef(providers);
-  providersRef.current = providers;
-  const onSettingsUpdatedRef = useRef(onSettingsUpdated);
-  onSettingsUpdatedRef.current = onSettingsUpdated;
+  const syncHub = useCallback(async (hardReset = false) => {
+    const latest = await kuloRest.getSettings();
+    remember(latest.blocks.memory);
+    setConn((c) => (hardReset
+      ? { editor: memoryConnectionEditor(latest.blocks.memory) }
+      : { ...c, editor: reconcileMemoryConnection(c.editor, latest.blocks.memory) }));
+    ref.current.onUpdated(latest);
+    setEnabledErr(undefined);
+  }, [remember]);
+  useEffect(() => {
+    remember(settings.blocks.memory);
+    setConn((c) => ({ ...c, editor: reconcileMemoryConnection(c.editor, settings.blocks.memory), probe: undefined }));
+  }, [settings.blocks.memory.revision, remember]);
 
-  const syncModelsFrom = useCallback((nextSnapshot: MemoryServiceSnapshot | null, nextProviders?: ProviderCatalogItem[]) => {
-    const computed = initialMemoryModelsDraft(nextSnapshot ?? undefined, settingsRef.current, nextProviders ?? providersRef.current);
-    setModelsBase(computed);
-    if (!modelsDirtyRef.current) setModelsDraft(computed);
-  }, []);
-
-  useEffect(() => { rememberMemory(settings.blocks.memory); setEditor((current) => reconcileMemoryConnection(current, settings.blocks.memory)); setProbe(undefined); }, [settings.blocks.memory.revision, rememberMemory]);
-  useEffect(() => { onDirtyChange?.(dirty); return () => onDirtyChange?.(false); }, [dirty, onDirtyChange]);
-  useEffect(() => { onBusyChange?.(busy); return () => onBusyChange?.(false); }, [busy, onBusyChange]);
-
-  const applyPanelSnapshot = useCallback((next: MemoryServiceSnapshot, nextProviders?: ProviderCatalogItem[]) => {
-    setSnapshot((current) => current && current.revision > next.revision ? current : next);
-    setLoadError(undefined);
-    syncModelsFrom(next, nextProviders);
-    const uninstallId = activeUninstallJobIdRef.current;
-    if (uninstallId) {
-      const uninstallJob = next.jobs.find((job) => job.id === uninstallId);
-      if (!uninstallJob || uninstallJob.status === "succeeded" || uninstallJob.status === "rejected") {
-        activeUninstallJobIdRef.current = null;
-        setActiveUninstallJobId(null);
-      } else if (uninstallJob.status === "failed") {
-        activeUninstallJobIdRef.current = null;
-        setActiveUninstallJobId(null);
-        setModelsError(redactSecrets(uninstallJob.error ?? t("卸载未完成，请重试。", "Uninstall did not finish. Try again.")));
+  const applySnap = useCallback((next: Snap, catalog?: ProviderCatalogItem[]) => {
+    const r = ref.current;
+    setSvc((s) => ({ ...s, snap: s.snap && s.snap.revision > next.revision ? s.snap : next, ...(catalog ? { providers: catalog } : {}) }));
+    patchConn({ loadError: undefined });
+    const computed = initialMemoryModelsDraft(next, r.settings, catalog ?? r.providers);
+    setLocal((l) => (l.dirty ? l : { ...l, draft: computed }));
+    if (r.uninstallId) {
+      const j = next.jobs.find((i) => i.id === r.uninstallId);
+      if (!j || ["succeeded", "rejected", "failed"].includes(j.status)) {
+        r.uninstallId = null;
+        patchUn({ jobId: null });
+        if (j?.status === "failed") patchLocal({ error: redactSecrets(j.error ?? t("卸载未完成，请重试。", "Uninstall did not finish. Try again.")) });
       }
     }
-    const succeeded = next.jobs.findLast((job) => job.status === "succeeded");
-    const hasNewSucceeded = Boolean(succeeded && succeeded.id !== lastSucceededJobRef.current);
-    const hasNewRevision = next.revision > Math.max(savedMemoryRef.current.revision, lastSyncedRevisionRef.current);
-    if (hasNewSucceeded || hasNewRevision) {
-      if (succeeded) lastSucceededJobRef.current = succeeded.id;
-      lastSyncedRevisionRef.current = Math.max(lastSyncedRevisionRef.current, next.revision);
-      void kuloRest.getSettings().then((latest) => {
-        rememberMemory(latest.blocks.memory);
-        setEditor((current) => reconcileMemoryConnection(current, latest.blocks.memory));
-        onSettingsUpdatedRef.current(latest);
-      }).catch(() => {});
+    const ok = next.jobs.findLast((j) => j.status === "succeeded");
+    if ((ok && ok.id !== r.lastOk) || next.revision > Math.max(r.saved.revision, r.lastRev)) {
+      if (ok) r.lastOk = ok.id;
+      r.lastRev = Math.max(r.lastRev, next.revision);
+      void syncHub().catch(() => {});
     }
-  }, [rememberMemory, syncModelsFrom]);
+  }, [syncHub, patchConn, patchLocal, patchUn]);
 
   useEffect(() => {
     if (!connected) return;
     let alive = true;
-    setLoading(true);
-    void Promise.all([
-      kuloRest.getMemoryService(panelClientId),
-      kuloRest.listProviders().then((res) => res.providers).catch(() => undefined),
-    ]).then(([next, catalog]) => {
+    patchSvc({ loading: true });
+    void Promise.all([kuloRest.getMemoryService(clientId), fetchMemoryProviders()]).then(([next, cat]) => {
       if (!alive) return;
-      if (catalog) {
-        providersRef.current = catalog;
-        setProviders(catalog);
-      }
-      applyPanelSnapshot(next, catalog);
-    }, (cause) => {
-      if (alive) setLoadError(redactSecrets(cause instanceof Error ? cause.message : t("读取服务失败", "Failed to load service")));
-    }).finally(() => {
-      if (alive) setLoading(false);
-    });
+      if (cat) ref.current.providers = cat;
+      applySnap(next, cat);
+    }, (c) => { if (alive) patchConn({ loadError: fmtErr(c, "读取服务失败", "Failed to load service") }); })
+      .finally(() => { if (alive) patchSvc({ loading: false }); });
     return () => { alive = false; };
-  }, [connected, settings.blocks.memory.revision, settings.blocks.model.revision, refresh, panelClientId, applyPanelSnapshot]);
+  }, [connected, settings.blocks.memory.revision, settings.blocks.model.revision, tick, clientId, applySnap, patchSvc, patchConn]);
 
-  const activeUninstallJob = activeUninstallJobId
-    ? snapshot?.jobs.find((job) => job.id === activeUninstallJobId && job.status === "running")
-    : undefined;
-  const hasPanelPendingWork = Boolean(activeUninstallJob) || (snapshot?.jobs.some((job) => job.clientId === panelClientId && job.status === "running") ?? false);
+  const activeUn = uninstall.jobId ? svc.snap?.jobs.find((j) => j.id === uninstall.jobId && j.status === "running") : undefined;
+  const hasWork = Boolean(activeUn) || (svc.snap?.jobs.some((j) => j.clientId === clientId && j.status === "running") ?? false);
+  usePolling(() => kuloRest.getMemoryService(clientId).then((n) => applySnap(n)).catch(() => {}), 1_500, { enabled: connected && hasWork, pauseWhenHidden: false });
   useEffect(() => {
-    if (!connected || !hasPanelPendingWork) return;
-    let alive = true;
-    const timer = setInterval(() => {
-      void kuloRest.getMemoryService(panelClientId).then((next) => {
-        if (alive) applyPanelSnapshot(next);
-      }).catch(() => {});
-    }, 1500);
-    return () => { alive = false; clearInterval(timer); };
-  }, [connected, hasPanelPendingWork, panelClientId, applyPanelSnapshot]);
-
+    if (savedMem.value.enabled || svc.snap?.installed || INCOMPLETE.has(svc.snap?.phase ?? "")) setExpanded(true);
+  }, [savedMem.value.enabled, svc.snap?.installed, svc.snap?.phase]);
   useEffect(() => {
-    if (savedMemory.value.enabled || snapshot?.installed || snapshot?.phase === "failed" || snapshot?.phase === "installing" || snapshot?.phase === "verifying") {
-      setHindsightExpanded(true);
-    }
-  }, [savedMemory.value.enabled, snapshot?.installed, snapshot?.phase]);
-
-  useEffect(() => {
-    const changed = (event: Event) => {
-      const next = (event as CustomEvent<MemoryServiceSnapshot>).detail;
-      applyPanelSnapshot(next);
-    };
     const focus = () => {
       takePendingMemoryConnectionFocus();
-      setHindsightExpanded(true);
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          const urlInput = formRef.current?.querySelector<HTMLInputElement>('input[type="url"]');
-          (urlInput ?? formRef.current)?.scrollIntoView({ block: "center" });
-          urlInput?.focus();
-        });
-      });
+      setExpanded(true);
+      focusLater(() => focusLater(() => {
+        const el = formRef.current?.querySelector<HTMLInputElement>('input[type="url"]');
+        (el ?? formRef.current)?.scrollIntoView({ block: "center" });
+        el?.focus();
+      }));
     };
     if (takePendingMemoryConnectionFocus()) focus();
-    window.addEventListener(MEMORY_SERVICE_CHANGED_EVENT, changed);
-    window.addEventListener(MEMORY_CONNECTION_FOCUS_EVENT, focus);
-    return () => { window.removeEventListener(MEMORY_SERVICE_CHANGED_EVENT, changed); window.removeEventListener(MEMORY_CONNECTION_FOCUS_EVENT, focus); };
-  }, [applyPanelSnapshot]);
+    const offChanged = memoryEvents.on("changed", (n) => applySnap(n));
+    const offFocus = memoryEvents.on("focus", focus);
+    return () => {
+      offChanged();
+      offFocus();
+    };
+  }, [applySnap]);
 
-  const reset = (next?: KuloSettingsView) => { if (next) { rememberMemory(next.blocks.memory); setEnabledError(undefined); setEnabledRetry(undefined); } setEditor(memoryConnectionEditor(next?.blocks.memory ?? savedMemoryRef.current)); setError(undefined); setProbe(undefined); };
-  const syncEnabled = async () => {
-    const latest = await kuloRest.getSettings();
-    rememberMemory(latest.blocks.memory);
-    setEditor((current) => reconcileMemoryConnection(current, latest.blocks.memory));
-    onSettingsUpdated(latest);
-    setEnabledError(undefined);
-    setEnabledRetry(undefined);
-    setRefresh((value) => value + 1);
-  };
-  const toggleEnabled = async (enabled: boolean) => {
-    if (pendingRef.current || !connected || snapshot?.jobs.some((job) => job.status === "running")) return;
-    pendingRef.current = true;
-    setPending("enabled");
-    const saved = savedMemoryRef.current;
-    let committed = false;
-    try {
-      const service = await setSavedMemoryEnabled(saved, enabled);
-      committed = true;
-      const next = { ...saved, revision: service.revision, value: service.connection };
-      rememberMemory(next);
-      setEditor((current) => acknowledgeMemoryEnabled(current, next, saved.revision));
-      setSnapshot(service);
-      setLoadError(undefined);
-      publishMemoryService(service);
-      await syncEnabled();
-    } catch (cause) {
-      const message = redactSecrets(cause instanceof Error ? cause.message : t("更新启用状态失败", "Failed to update enabled state"));
-      setEnabledError(committed ? t(`启用状态已更新，读取最新配置失败：${message}`, `Enabled state updated; failed to load settings: ${message}`) : message);
-      setEnabledRetry(committed || cause instanceof KuloApiError && cause.code === "memory_revision_conflict" ? "sync" : { kind: "enabled", enabled, revision: saved.revision });
-    } finally { pendingRef.current = false; setPending(undefined); }
-  };
-  const toggleKnowledgeGuidance = async (enabled: boolean) => {
-    if (pendingRef.current || !connected || snapshot?.jobs.some((job) => job.status === "running")) return;
-    pendingRef.current = true;
-    setPending("knowledge");
-    const saved = savedMemoryRef.current;
-    let committed = false;
-    try {
-      const service = await setSavedMemoryKnowledgeGuidance(saved, enabled);
-      committed = true;
-      const next = { ...saved, revision: service.revision, value: service.connection };
-      rememberMemory(next);
-      setEditor((current) => acknowledgeMemoryEnabled(current, next, saved.revision));
-      setSnapshot(service);
-      setLoadError(undefined);
-      publishMemoryService(service);
-      await syncEnabled();
-    } catch (cause) {
-      const message = redactSecrets(cause instanceof Error ? cause.message : t("更新知识整理指引失败", "Failed to update knowledge guide setting"));
-      setEnabledError(committed ? t(`设置已更新，读取最新配置失败：${message}`, `Setting updated; failed to load settings: ${message}`) : message);
-      setEnabledRetry(committed || cause instanceof KuloApiError && cause.code === "memory_revision_conflict" ? "sync" : { kind: "knowledge", enabled, revision: saved.revision });
-    } finally { pendingRef.current = false; setPending(undefined); }
-  };
-  const retryEnabled = async () => {
-    if (!enabledRetry) return;
-    if (enabledRetry !== "sync" && enabledRetry.revision === savedMemoryRef.current.revision) {
-      if (enabledRetry.kind === "knowledge") await toggleKnowledgeGuidance(enabledRetry.enabled);
-      else await toggleEnabled(enabledRetry.enabled);
-      return;
-    }
-    if (pendingRef.current || !connected) return;
-    pendingRef.current = true;
-    setPending("enabled");
-    try { await syncEnabled(); }
-    catch (cause) { setEnabledError(redactSecrets(cause instanceof Error ? cause.message : t("读取配置失败", "Failed to load settings"))); }
-    finally { pendingRef.current = false; setPending(undefined); }
-  };
-  const reload = async () => {
-    if (pendingRef.current || !connected) return;
-    pendingRef.current = true;
-    setPending("reload");
-    try { const latest = await kuloRest.getSettings(); reset(latest); onSettingsUpdated(latest); setRefresh((value) => value + 1); }
-    catch (cause) { setError(redactSecrets(cause instanceof Error ? cause.message : t("读取配置失败", "Failed to load settings"))); }
-    finally { pendingRef.current = false; setPending(undefined); }
-  };
-  const submit = async (probeOnly: boolean) => {
-    if (pendingRef.current || !connected || editor.conflict) return;
-    pendingRef.current = true;
-    setPending(probeOnly ? "probe" : "save");
-    const draft = { ...editor.draft, enabled: savedMemoryRef.current.value.enabled };
-    try {
-      const request = createMemoryConnectionRequest(draft, editor.revision);
-      const result = probeOnly ? await kuloRest.probeMemoryConnection(request) : await kuloRest.saveMemoryConnection(request);
-      setSnapshot(result.service);
-      setLoadError(undefined);
-      setError(undefined);
-      if (!probeOnly) { reset(result.settings); onSettingsUpdated(result.settings); publishMemoryService(result.service); }
-      setProbe(result.probe);
-    } catch (cause) {
-      let message = safeSetupInputError(cause, draft.routerApiKey);
-      if (draft.workerApiKey) message = message.split(draft.workerApiKey).join(t("[已隐藏]", "[redacted]"));
-      setError(message);
-      setProbe(undefined);
-    } finally { pendingRef.current = false; setPending(undefined); }
-  };
-  const prefillLocalOperation = (operation: "deploy" | "configure") => {
-    if (modelsBusy || !connected) return;
-    setModelsError(undefined);
-    try {
-      const prompt = buildMemoryServicePrefillPrompt({
-        operation,
-        retry: operation === "deploy" && snapshot?.phase === "failed",
-        deviceName: snapshot?.deviceName,
-        draft: modelsDraft,
-        connections: kuloMemoryConnections(settings, providers),
-      });
-      requestMemoryAssistantPrefill(prompt);
-    } catch (cause) {
-      setModelsError(redactSecrets(cause instanceof Error ? cause.message : t("请检查本机模型配置。", "Check the local model settings.")));
-    }
-  };
-  const uninstallLocalService = async (deleteData: boolean) => {
-    if (modelsBusy || !connected) return;
-    setModelsBusy(true);
-    setModelsError(undefined);
-    try {
-      const current = snapshot ?? await kuloRest.getMemoryService(panelClientId);
-      const commandId = newPanelId("memory");
-      const next = await kuloRest.prepareMemoryService({
-        commandId,
-        clientId: panelClientId,
-        expectedRevision: current.revision,
-        operation: "uninstall",
-        deleteData,
-      });
-      setUninstallOpen(false);
-      setUninstallDeleteData(false);
-      const created = next.jobs.find((job) => job.id === commandId);
-      if (created && created.status === "awaiting-confirmation") {
-        activeUninstallJobIdRef.current = created.id;
-        setActiveUninstallJobId(created.id);
-        const decided = await kuloRest.decideMemoryService(created.id, { clientId: panelClientId, decision: "confirm" });
-        applyPanelSnapshot(decided);
-        publishMemoryService(decided);
-        return;
+  const run = (op: MemAction, fn: () => Promise<void>) => { if (connected) void act.run(op, fn, { onError: () => {} }); };
+  const toggleFlag = (kind: "enabled" | "knowledge", val: boolean) => {
+    if (svc.snap?.jobs.some((j) => j.status === "running")) return;
+    run(kind, async () => {
+      const saved = ref.current.saved;
+      let committed = false;
+      try {
+        const s = kind === "enabled" ? await setSavedMemoryEnabled(saved, val) : await setSavedMemoryKnowledgeGuidance(saved, val);
+        committed = true;
+        const nextBlock = { ...saved, revision: s.revision, value: s.connection };
+        remember(nextBlock);
+        setConn((c) => ({ ...c, editor: acknowledgeMemoryEnabled(c.editor, nextBlock, saved.revision), loadError: undefined }));
+        patchSvc({ snap: s });
+        publishMemoryService(s);
+        await syncHub();
+        bump();
+      } catch (c) {
+        const msg = kind === "enabled" ? fmtErr(c, "更新启用状态失败", "Failed to update enabled state")
+          : fmtErr(c, "更新知识整理指引失败", "Failed to update knowledge guide setting");
+        const isConflict = c instanceof KuloApiError && c.code === "memory_revision_conflict";
+        setEnabledErr({
+          msg: committed ? t(`设置已更新，读取最新配置失败：${msg}`, `Setting updated; failed to load settings: ${msg}`) : msg,
+          retry: committed || isConflict ? "sync" : { kind, enabled: val, rev: saved.revision },
+        });
       }
-      applyPanelSnapshot(next);
-      publishMemoryService(next);
-    } catch (cause) {
-      setModelsError(redactSecrets(cause instanceof Error ? cause.message : t("准备操作失败", "Failed to prepare operation")));
-    } finally {
-      setModelsBusy(false);
-    }
+    });
   };
-
-  const isIncompleteInstall = snapshot?.phase === "failed" || snapshot?.phase === "installing" || snapshot?.phase === "verifying";
-
-  return <div ref={formRef} className="kulo-settings-form gap-7">
-    <BuiltinMemorySection
-      connected={connected}
-      hindsightEnabled={savedMemory.value.enabled}
-      onBusyChange={setBuiltinBusy}
-    />
-    <Disclosure isExpanded={hindsightExpanded} onExpandedChange={setHindsightExpanded} className="min-w-0">
-      <Disclosure.Heading level={2}>
-        <Disclosure.Trigger className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-xl py-2 text-left">
-          <span className="kulo-section-title">{t("Hindsight 记忆服务（高级）", "Hindsight memory service (Advanced)")}</span>
-          <Disclosure.Indicator />
-        </Disclosure.Trigger>
-      </Disclosure.Heading>
-      <Disclosure.Content>
-        <Disclosure.Body className="pt-4">
-          <MemoryConnectionForm
-            headingLevel={3}
-            settings={settings}
-            savedMemory={savedMemory}
-            snapshot={snapshot}
-            providers={providers}
-            editor={editor}
-            modelsDraft={modelsDraft}
-            modelsError={modelsError}
-            modelsBusy={modelsBusy}
-            activeStage={activeUninstallJob?.stage}
-            pending={pending}
-            loading={loading}
-            connected={connected}
-            error={error ?? loadError}
-            enabledError={enabledError}
-            probe={probe}
-            onEnabledChange={(enabled) => void toggleEnabled(enabled)}
-            onEnabledRetry={enabledRetry ? () => void retryEnabled() : undefined}
-            onKnowledgeGuidanceChange={(enabled) => void toggleKnowledgeGuidance(enabled)}
-            onChange={(draft) => { setEditor((current) => ({ ...current, draft })); setError(undefined); setProbe(undefined); }}
-            onModelsChange={(next) => { setModelsDraft(next); setModelsError(undefined); }}
-            onLocalDeploy={() => prefillLocalOperation("deploy")}
-            onLocalConfigure={() => prefillLocalOperation("configure")}
-            onLocalUninstall={() => { setUninstallDeleteData(false); setUninstallOpen(true); }}
-            onSave={(event) => { event.preventDefault(); void submit(false); }}
-            onProbe={() => void submit(true)}
-            onDiscard={() => reset()}
-            onReload={() => void reload()}
-            onRetry={!error && loadError ? () => setRefresh((value) => value + 1) : undefined}
-          />
-        </Disclosure.Body>
-      </Disclosure.Content>
-    </Disclosure>
-    <ConfirmDialog
-      open={uninstallOpen}
-      title={isIncompleteInstall ? t("清理未完成的本机 Hindsight 安装？", "Clean up incomplete local Hindsight install?") : t("卸载本机 Hindsight？", "Uninstall local Hindsight?")}
-      description={
-        <div className="space-y-3">
-          {snapshot?.deviceName && <p>{snapshot.deviceName}</p>}
-          <Checkbox isSelected={uninstallDeleteData} onChange={setUninstallDeleteData} isDisabled={modelsBusy}>
-            <Checkbox.Content>
-              <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
-              {t("同时删除记忆数据", "Also delete memory data")}
-            </Checkbox.Content>
-          </Checkbox>
-        </div>
+  const submit = (probeOnly: boolean) => {
+    if (conn.editor.conflict) return;
+    run(probeOnly ? "probe" : "save", async () => {
+      const draft = { ...conn.editor.draft, enabled: ref.current.saved.value.enabled };
+      try {
+        const req = createMemoryConnectionRequest(draft, conn.editor.revision);
+        const res = probeOnly ? await kuloRest.probeMemoryConnection(req) : await kuloRest.saveMemoryConnection(req);
+        patchSvc({ snap: res.service });
+        if (!probeOnly) {
+          remember(res.settings.blocks.memory);
+          setEnabledErr(undefined);
+          onSettingsUpdated(res.settings);
+          publishMemoryService(res.service);
+        }
+        setConn((c) => ({ editor: probeOnly ? c.editor : memoryConnectionEditor(res.settings.blocks.memory), probe: res.probe }));
+      } catch (c) {
+        let msg = safeSetupInputError(c, draft.routerApiKey);
+        if (draft.workerApiKey) msg = msg.split(draft.workerApiKey).join(t("[已隐藏]", "[redacted]"));
+        patchConn({ error: msg, probe: undefined });
       }
-      confirmLabel={isIncompleteInstall
-        ? (uninstallDeleteData ? t("清理并删除数据", "Clean up and delete data") : t("清理并保留数据", "Clean up and keep data"))
-        : (uninstallDeleteData ? t("卸载并删除数据", "Uninstall and delete data") : t("卸载并保留数据", "Uninstall and keep data"))}
-      isPending={modelsBusy}
-      onCancel={() => { if (!modelsBusy) setUninstallOpen(false); }}
-      onConfirm={() => void uninstallLocalService(uninstallDeleteData)}
-    />
-  </div>;
+    });
+  };
+  const prefillLocal = (operation: "deploy" | "configure") => {
+    if (local.busy || !connected) return;
+    patchLocal({ error: undefined });
+    try {
+      requestMemoryAssistantPrefill(buildMemoryServicePrefillPrompt({
+        operation, retry: operation === "deploy" && svc.snap?.phase === "failed",
+        deviceName: svc.snap?.deviceName, draft: local.draft, connections: kuloMemoryConnections(settings, svc.providers),
+      }));
+    } catch (c) { patchLocal({ error: fmtErr(c, "请检查本机模型配置。", "Check the local model settings.") }); }
+  };
+  const uninstallLocal = async (deleteData: boolean) => {
+    if (local.busy || !connected) return;
+    patchLocal({ busy: true, error: undefined });
+    try {
+      const cur = svc.snap ?? await kuloRest.getMemoryService(clientId);
+      const commandId = generateClientId("memory");
+      const next = await kuloRest.prepareMemoryService({ commandId, clientId, expectedRevision: cur.revision, operation: "uninstall", deleteData });
+      const created = next.jobs.find((j) => j.id === commandId);
+      const finalSnap = created?.status === "awaiting-confirmation"
+        ? await kuloRest.decideMemoryService(created.id, { clientId, decision: "confirm" }) : next;
+      const nextJobId = created?.status === "awaiting-confirmation" ? created.id : null;
+      ref.current.uninstallId = nextJobId;
+      setUninstall({ open: false, deleteData: false, jobId: nextJobId });
+      applySnap(finalSnap);
+      publishMemoryService(finalSnap);
+    } catch (c) { patchLocal({ error: fmtErr(c, "准备操作失败", "Failed to prepare operation") }); }
+    finally { patchLocal({ busy: false }); }
+  };
+  const isIncomplete = INCOMPLETE.has(svc.snap?.phase ?? "");
+  const confirmLabel = isIncomplete
+    ? (uninstall.deleteData ? t("清理并删除数据", "Clean up and delete data") : t("清理并保留数据", "Clean up and keep data"))
+    : (uninstall.deleteData ? t("卸载并删除数据", "Uninstall and delete data") : t("卸载并保留数据", "Uninstall and keep data"));
+
+  return (
+    <div ref={formRef} className="kulo-settings-form gap-7">
+      <BuiltinMemorySection connected={connected} hindsightEnabled={savedMem.value.enabled} onBusyChange={setBuiltinBusy} />
+      <Disclosure isExpanded={expanded} onExpandedChange={setExpanded} className="min-w-0">
+        <Disclosure.Heading level={2}>
+          <Disclosure.Trigger className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-xl py-2 text-left">
+            <span className="kulo-section-title">{t("Hindsight 记忆服务（高级）", "Hindsight memory service (Advanced)")}</span>
+            <Disclosure.Indicator />
+          </Disclosure.Trigger>
+        </Disclosure.Heading>
+        <Disclosure.Content>
+          <Disclosure.Body className="pt-4">
+            <MemoryConnectionForm
+              headingLevel={3} settings={settings} savedMemory={savedMem} snapshot={svc.snap} providers={svc.providers}
+              editor={conn.editor} modelsDraft={local.draft} modelsError={local.error} modelsBusy={local.busy}
+              activeStage={activeUn?.stage} pending={pending} loading={svc.loading} connected={connected}
+              error={conn.error ?? conn.loadError} enabledError={enabledErr?.msg} probe={conn.probe}
+              onEnabledChange={(v) => toggleFlag("enabled", v)} onKnowledgeGuidanceChange={(v) => toggleFlag("knowledge", v)}
+              onEnabledRetry={enabledErr ? () => {
+                if (enabledErr.retry !== "sync" && enabledErr.retry.rev === ref.current.saved.revision) {
+                  return toggleFlag(enabledErr.retry.kind, enabledErr.retry.enabled);
+                }
+                run("enabled", () => syncHub().then(bump, (c) => setEnabledErr({ msg: loadErr(c), retry: "sync" })));
+              } : undefined}
+              onChange={(draft) => setConn((c) => ({ ...c, editor: { ...c.editor, draft }, error: undefined, probe: undefined }))}
+              onModelsChange={(draft) => patchLocal({ draft, dirty: true, error: undefined })}
+              onLocalDeploy={() => prefillLocal("deploy")} onLocalConfigure={() => prefillLocal("configure")}
+              onLocalUninstall={() => patchUn({ open: true, deleteData: false })}
+              onSave={onSubmitForm(() => submit(false))} onProbe={() => submit(true)}
+              onDiscard={() => setConn({ editor: memoryConnectionEditor(ref.current.saved) })}
+              onReload={() => run("reload", () => syncHub(true).then(bump, (c) => patchConn({ error: loadErr(c) })))}
+              onRetry={!conn.error && conn.loadError ? bump : undefined}
+            />
+          </Disclosure.Body>
+        </Disclosure.Content>
+      </Disclosure>
+      <ConfirmDialog
+        open={uninstall.open} isPending={local.busy} confirmLabel={confirmLabel}
+        title={isIncomplete
+          ? t("清理未完成的本机 Hindsight 安装？", "Clean up incomplete local Hindsight install?")
+          : t("卸载本机 Hindsight？", "Uninstall local Hindsight?")}
+        description={
+          <div className="space-y-3">
+            {svc.snap?.deviceName && <p>{svc.snap.deviceName}</p>}
+            {checkItem({
+              isSelected: uninstall.deleteData, isDisabled: local.busy, onChange: (deleteData) => patchUn({ deleteData }),
+              children: t("同时删除记忆数据", "Also delete memory data"),
+            })}
+          </div>
+        }
+        onCancel={() => { if (!local.busy) patchUn({ open: false }); }} onConfirm={() => void uninstallLocal(uninstall.deleteData)}
+      />
+    </div>
+  );
 }

@@ -1,49 +1,34 @@
-import type { MemoryServiceOperation, MemoryServiceSnapshot } from "@kulo/protocol";
+import type { MemoryServiceOperation as Op, MemoryServiceSnapshot } from "@kulo/protocol";
+import { kuloRest } from "../../kulo-api";
+import { createMiniEventBus } from "../../lib/async-hooks";
 
-export const MEMORY_SERVICE_INTENT_EVENT = "kulo:memory-service-intent";
-export const MEMORY_ASSISTANT_PREFILL_EVENT = "kulo:memory-assistant-prefill";
-export const MEMORY_SERVICE_CHANGED_EVENT = "kulo:memory-service-changed";
-export const MEMORY_CONNECTION_FOCUS_EVENT = "kulo:memory-connection-focus";
-export type MemoryDialogueOperation = Extract<MemoryServiceOperation, "deploy" | "configure" | "uninstall">;
-export const isMemoryDialogueOperation = (operation: MemoryServiceOperation): operation is MemoryDialogueOperation => ["deploy", "configure", "uninstall"].includes(operation);
-let pendingIntent: MemoryServiceOperation | null = null;
-let pendingPrefill: string | null = null;
-let pendingConnectionFocus = false;
+export type MemoryDialogueOperation = Extract<Op, "deploy" | "configure" | "uninstall">;
+export const isMemoryDialogueOperation = (op: Op): op is MemoryDialogueOperation =>
+  op === "deploy" || op === "configure" || op === "uninstall";
 
-export function requestMemoryService(operation: MemoryServiceOperation): void {
-  if (!isMemoryDialogueOperation(operation)) { requestMemoryConnectionFocus(); return; }
-  pendingIntent = operation;
-  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(MEMORY_SERVICE_INTENT_EVENT, { detail: operation }));
+export const memoryEvents = createMiniEventBus<{
+  intent: Op; prefill: string; changed: MemoryServiceSnapshot; focus: undefined;
+}>();
+
+const slot = { intent: null as Op | null, prefill: null as string | null, focus: false };
+function take<K extends keyof typeof slot>(key: K, reset: (typeof slot)[K]) {
+  const val = slot[key];
+  slot[key] = reset;
+  return val;
+}
+function push<K extends "intent" | "prefill" | "focus">(
+  key: K, val: (typeof slot)[K], payload: K extends "focus" ? undefined : (typeof slot)[K],
+) {
+  slot[key] = val;
+  memoryEvents.emit(key, payload as never);
 }
 
-export function requestMemoryAssistantPrefill(draft: string): void {
-  pendingPrefill = draft;
-  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(MEMORY_ASSISTANT_PREFILL_EVENT, { detail: draft }));
-}
-
-export function takeMemoryAssistantPrefill(): string | null {
-  const draft = pendingPrefill;
-  pendingPrefill = null;
-  return draft;
-}
-
-export function requestMemoryConnectionFocus(): void {
-  pendingConnectionFocus = true;
-  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(MEMORY_CONNECTION_FOCUS_EVENT));
-}
-
-export function takePendingMemoryConnectionFocus(): boolean {
-  const value = pendingConnectionFocus;
-  pendingConnectionFocus = false;
-  return value;
-}
-
-export function takeMemoryServiceIntent(): MemoryServiceOperation | null {
-  const operation = pendingIntent;
-  pendingIntent = null;
-  return operation;
-}
-
-export function publishMemoryService(snapshot: MemoryServiceSnapshot): void {
-  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(MEMORY_SERVICE_CHANGED_EVENT, { detail: snapshot }));
-}
+export const requestMemoryConnectionFocus = () => push("focus", true, undefined);
+export const requestMemoryAssistantPrefill = (draft: string) => push("prefill", draft, draft);
+export const requestMemoryService = (op: Op) =>
+  isMemoryDialogueOperation(op) ? push("intent", op, op) : requestMemoryConnectionFocus();
+export const takeMemoryAssistantPrefill = () => take("prefill", null);
+export const takePendingMemoryConnectionFocus = () => take("focus", false);
+export const takeMemoryServiceIntent = () => take("intent", null);
+export const publishMemoryService = (s: MemoryServiceSnapshot) => memoryEvents.emit("changed", s);
+export const fetchMemoryProviders = () => kuloRest.listProviders().then((r) => r.providers).catch(() => undefined);

@@ -1,258 +1,190 @@
-import { useEffect, useRef, useState } from "react";
-import { Alert, AlertDialog, Button, Label, ListBox, Popover, ProgressBar, Select, Switch } from "@heroui/react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ProgressBar } from "@heroui/react";
 import type { CompletedTaskDisplayHours, ExecutionTrustMode, ExecutorSlotsConfig, KuloSettingsView, SlotSummary } from "@kulo/protocol";
+import { ConfirmDialog } from "../../components/confirm-dialog";
+import { SelectField, StatusAlert, SwitchRow, type SelectOption } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
-import { KuloIcon } from "../../kulo-icon";
 import { ExecutorSettingConflict, ExecutorSettingWriter, executorSettingValue, type ExecutorSetting } from "./executor-setting-writer";
+import { HelpTip } from "./model-selection-fields";
 import { SettingsList, SettingsNumberField, SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
+import { actionBtn, focusLater, useDirtyEffect } from "./settings-shared-utils";
 
-type NumberSetting = "maxConcurrentWorkers" | "maxSubagentsPerTicket" | "watchdogMinutes" | "autoArchiveDays";
-type NumberDraft = { value: number; base: number };
-type NumberDrafts = Partial<Record<NumberSetting, NumberDraft>>;
-type SaveFailure = { value: ExecutorSlotsConfig[ExecutorSetting]; message: string; conflict: boolean };
+type NumKey = "maxConcurrentWorkers" | "maxSubagentsPerTicket" | "watchdogMinutes" | "autoArchiveDays";
+type NumDraft = { value: number; base: number };
+type Failure = { value: ExecutorSlotsConfig[ExecutorSetting]; message: string; conflict: boolean };
 
-const numberRanges: Record<NumberSetting, { min: number; max: number }> = {
-  maxConcurrentWorkers: { min: 1, max: 16 },
-  maxSubagentsPerTicket: { min: 1, max: 8 },
-  watchdogMinutes: { min: 0, max: 60 },
-  autoArchiveDays: { min: 1, max: 3650 },
+const RANGES: Record<NumKey, readonly [number, number]> = {
+  maxConcurrentWorkers: [1, 16], maxSubagentsPerTicket: [1, 8], watchdogMinutes: [0, 60], autoArchiveDays: [1, 3650],
 };
+const LABELS: Record<ExecutorSetting, readonly [string, string]> = {
+  paused: ["接收新任务", "Accept new tasks"], executionTrustMode: ["执行权限", "Execution permission"],
+  maxConcurrentWorkers: ["并发智能体上限", "Concurrent agent limit"], maxSubagentsPerTicket: ["并发子智能体上限", "Concurrent subagent limit"],
+  watchdogMinutes: ["超时检查", "Inactivity check"], completedTaskDisplayHours: ["已完成任务显示时长", "Show completed tasks for"],
+  autoArchiveEnabled: ["自动归档", "Auto-archive"], autoArchiveDays: ["未活动超过", "Inactive for more than"],
+};
+const TRUST_SPECS: ReadonlyArray<readonly [ExecutionTrustMode, string, string]> = [["trusted", "本机信任", "Trusted host"], ["sandboxed", "隔离沙箱", "Sandboxed"]];
+const DISPLAY_SPECS: ReadonlyArray<readonly [string, CompletedTaskDisplayHours, string, string]> = [
+  ["1", 1, "1 小时", "1 hour"], ["3", 3, "3 小时", "3 hours"], ["6", 6, "6 小时", "6 hours"], ["always", null, "一直显示", "Always show"],
+];
+const isNum = (k: ExecutorSetting): k is NumKey => k in RANGES;
+const validNum = (k: NumKey, v: number) => Number.isInteger(v) && v >= RANGES[k][0] && v <= RANGES[k][1];
+const omit = <T extends object, K extends keyof T>(o: T, k: K): T => {
+  const { [k]: _, ...rest } = o;
+  return rest as T;
+};
+const tip = (label: string, text: string) => <HelpTip inSwitch label={label} text={text} />;
 
-function isNumberSetting(key: ExecutorSetting): key is NumberSetting {
-  return key in numberRanges;
+function useSelectFocus(ready: boolean) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const armed = useRef(false);
+  useEffect(() => {
+    if (!ready || !armed.current) return;
+    armed.current = false;
+    if (typeof document !== "undefined" && document.activeElement === document.body && !triggerRef.current?.disabled) {
+      triggerRef.current?.focus({ preventScroll: true });
+    }
+  }, [ready]);
+  const capture = () => {
+    const el = typeof document === "undefined" ? null : document.activeElement;
+    armed.current = Boolean(el && (el === triggerRef.current || popoverRef.current?.contains(el)));
+  };
+  return { triggerRef, popoverRef, capture };
 }
 
-function validNumber(key: NumberSetting, value: number): boolean {
-  const { min, max } = numberRanges[key];
-  return Number.isInteger(value) && value >= min && value <= max;
-}
-
-export function ConcurrencyModule({
-  settings,
-  slots,
-  onSettingsUpdated,
-  onDirtyChange,
-}: {
-  settings: KuloSettingsView;
-  slots?: SlotSummary;
-  onSettingsUpdated: (next: KuloSettingsView) => void;
-  onDirtyChange?: (dirty: boolean) => void;
+export function ConcurrencyModule({ settings, slots, onSettingsUpdated, onDirtyChange }: {
+  settings: KuloSettingsView; slots?: SlotSummary; onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { t } = useI18n();
-  const [writer] = useState(() => new ExecutorSettingWriter(settings, (revision, value) => kuloRest.saveSettingsBlock("executor", revision, value)));
+  const [writer] = useState(() => new ExecutorSettingWriter(settings, (rev, val) => kuloRest.saveSettingsBlock("executor", rev, val)));
   writer.accept(settings);
   const exec = writer.snapshot.blocks.executor;
-  const [drafts, setDrafts] = useState<NumberDrafts>({});
+  const savedOf = <K extends ExecutorSetting>(k: K) => executorSettingValue(writer.snapshot.blocks.executor.value, k);
+  const lbl = (k: ExecutorSetting) => t(LABELS[k][0], LABELS[k][1]);
+  const [drafts, setDraftsState] = useState<Partial<Record<NumKey, NumDraft>>>({});
   const draftsRef = useRef(drafts);
-  const [pending, setPending] = useState<Partial<Record<ExecutorSetting, boolean>>>({});
+  const [pending, setPendingState] = useState<Partial<Record<ExecutorSetting, boolean>>>({});
   const pendingRef = useRef(pending);
   const [targets, setTargets] = useState<Partial<ExecutorSlotsConfig>>({});
-  const [failures, setFailures] = useState<Partial<Record<ExecutorSetting, SaveFailure>>>({});
-  const [reloading, setReloading] = useState(false);
-  const [reloadError, setReloadError] = useState<string>();
-  const displayTrigger = useRef<HTMLButtonElement>(null);
-  const displayPopover = useRef<HTMLDivElement>(null);
-  const restoreDisplayFocus = useRef(false);
-  const trustModeTrigger = useRef<HTMLButtonElement>(null);
-  const trustModePopover = useRef<HTMLDivElement>(null);
-  const restoreTrustModeFocus = useRef(false);
-  const [confirmTrustedOpen, setConfirmTrustedOpen] = useState(false);
-  const busy = reloading || Object.values(pending).some(Boolean);
+  const [failures, setFailures] = useState<Partial<Record<ExecutorSetting, Failure>>>({});
+  const [reload, setReload] = useState<{ busy: boolean; err?: string }>({ busy: false });
+  const [confirmTrusted, setConfirmTrusted] = useState(false);
+  const displayFocus = useSelectFocus(!pending.completedTaskDisplayHours);
+  const trustFocus = useSelectFocus(!pending.executionTrustMode && !confirmTrusted);
+
+  const busy = reload.busy || Object.keys(pending).length > 0;
   useSettingsPending(busy);
+  const trustMode: ExecutionTrustMode = targets.executionTrustMode ?? (savedOf("executionTrustMode") ?? "sandboxed");
+  const autoArchive = savedOf("autoArchiveEnabled") !== false;
+  const displayHours = targets.completedTaskDisplayHours === undefined ? savedOf("completedTaskDisplayHours") : targets.completedTaskDisplayHours;
+  useDirtyEffect((Object.entries(drafts) as [NumKey, NumDraft][]).some(([k, d]) => !Object.is(d.value, savedOf(k))), onDirtyChange);
 
-  const labels: Record<ExecutorSetting, string> = {
-    paused: t("接收新任务", "Accept new tasks"),
-    executionTrustMode: t("执行权限", "Execution permission"),
-    maxConcurrentWorkers: t("并发智能体上限", "Concurrent agent limit"),
-    maxSubagentsPerTicket: t("并发子智能体上限", "Concurrent subagent limit"),
-    watchdogMinutes: t("超时检查", "Inactivity check"),
-    completedTaskDisplayHours: t("已完成任务显示时长", "Show completed tasks for"),
-    autoArchiveEnabled: t("自动归档", "Auto-archive"),
-    autoArchiveDays: t("未活动超过", "Inactive for more than"),
-  };
-  const executionTrustModeOptions: ReadonlyArray<{ value: ExecutionTrustMode; label: string }> = [
-    { value: "trusted", label: t("本机信任", "Trusted host") },
-    { value: "sandboxed", label: t("隔离沙箱", "Sandboxed") },
-  ];
-  const executionTrustMode: ExecutionTrustMode = targets.executionTrustMode ?? (executorSettingValue(exec.value, "executionTrustMode") ?? "sandboxed");
-  const completedDisplayOptions: ReadonlyArray<{ value: string; hours: CompletedTaskDisplayHours; label: string }> = [
-    { value: "1", hours: 1, label: t("1 小时", "1 hour") },
-    { value: "3", hours: 3, label: t("3 小时", "3 hours") },
-    { value: "6", hours: 6, label: t("6 小时", "6 hours") },
-    { value: "always", hours: null, label: t("一直显示", "Always show") },
-  ];
-  const autoArchiveEnabled = executorSettingValue(exec.value, "autoArchiveEnabled") !== false;
-  const completedTaskDisplayHours = targets.completedTaskDisplayHours === undefined
-    ? executorSettingValue(exec.value, "completedTaskDisplayHours")
-    : targets.completedTaskDisplayHours;
-  const dirty = (Object.entries(drafts) as [NumberSetting, NumberDraft][]).some(([key, draft]) => !Object.is(draft.value, executorSettingValue(exec.value, key)));
-
-  useEffect(() => {
-    onDirtyChange?.(dirty);
-    return () => onDirtyChange?.(false);
-  }, [dirty, onDirtyChange]);
-
-  useEffect(() => {
-    if (pending.completedTaskDisplayHours || !restoreDisplayFocus.current) return;
-    restoreDisplayFocus.current = false;
-    if (typeof document !== "undefined" && document.activeElement === document.body && !displayTrigger.current?.disabled) {
-      displayTrigger.current?.focus({ preventScroll: true });
-    }
-  }, [pending.completedTaskDisplayHours]);
-
-  useEffect(() => {
-    if (pending.executionTrustMode || confirmTrustedOpen || !restoreTrustModeFocus.current) return;
-    restoreTrustModeFocus.current = false;
-    if (typeof document !== "undefined" && document.activeElement === document.body && !trustModeTrigger.current?.disabled) {
-      trustModeTrigger.current?.focus({ preventScroll: true });
-    }
-  }, [pending.executionTrustMode, confirmTrustedOpen]);
-
-  function replaceDrafts(next: NumberDrafts) {
+  const setDrafts = (next: Partial<Record<NumKey, NumDraft>>) => {
     draftsRef.current = next;
-    setDrafts(next);
-  }
+    setDraftsState(next);
+  };
+  const setPending = (next: Partial<Record<ExecutorSetting, boolean>>) => {
+    pendingRef.current = next;
+    setPendingState(next);
+  };
+  const discardNum = (k: NumKey) => {
+    setDrafts(omit(draftsRef.current, k));
+    setFailures((cur) => omit(cur, k));
+  };
+  useEffect(() => { if (!autoArchive) discardNum("autoArchiveDays"); }, [autoArchive]);
 
-  function clearFailure(key: ExecutorSetting) {
-    setFailures((current) => {
-      const next = { ...current };
-      delete next[key];
-      return next;
-    });
-  }
-
-  function discardNumber(key: NumberSetting) {
-    const next = { ...draftsRef.current };
-    delete next[key];
-    replaceDrafts(next);
-    clearFailure(key);
-  }
-
-  // A disabled policy has no editable interval; cancel it only after the saved switch is off.
-  useEffect(() => {
-    if (!autoArchiveEnabled) discardNumber("autoArchiveDays");
-  }, [autoArchiveEnabled]);
-
-  function changeNumber(key: NumberSetting, value: number) {
-    const next = { ...draftsRef.current };
-    const saved = executorSettingValue(writer.snapshot.blocks.executor.value, key) as number;
-    if (Object.is(value, saved)) delete next[key];
-    else next[key] = { value, base: next[key]?.base ?? saved };
-    replaceDrafts(next);
-    clearFailure(key);
-  }
+  const changeNum = (k: NumKey, value: number) => {
+    const saved = savedOf(k) as number;
+    setDrafts(Object.is(value, saved) ? omit(draftsRef.current, k) : { ...draftsRef.current, [k]: { value, base: draftsRef.current[k]?.base ?? saved } });
+    setFailures((cur) => omit(cur, k));
+  };
 
   async function saveSetting<K extends ExecutorSetting>(key: K, value: ExecutorSlotsConfig[K], expected?: ExecutorSlotsConfig[K]) {
     if (pendingRef.current[key]) return;
-    pendingRef.current = { ...pendingRef.current, [key]: true };
-    setPending(pendingRef.current);
-    if (!isNumberSetting(key)) setTargets((current) => ({ ...current, [key]: value }));
-    clearFailure(key);
+    setPending({ ...pendingRef.current, [key]: true });
+    if (!isNum(key)) setTargets((cur) => ({ ...cur, [key]: value }));
+    setFailures((cur) => omit(cur, key));
     try {
       const latest = await writer.commit(key, value, expected);
-      if (isNumberSetting(key)) {
-        const next = { ...draftsRef.current };
-        if (Object.is(next[key]?.value, value)) delete next[key];
-        else if (next[key]) next[key] = { ...next[key], base: executorSettingValue(latest.blocks.executor.value, key) as number };
-        replaceDrafts(next);
+      if (isNum(key)) {
+        const cur = draftsRef.current[key];
+        setDrafts(Object.is(cur?.value, value) ? omit(draftsRef.current, key)
+          : cur ? { ...draftsRef.current, [key]: { ...cur, base: executorSettingValue(latest.blocks.executor.value, key) as number } } : draftsRef.current);
       }
-      if (key === "autoArchiveEnabled" && value === false) discardNumber("autoArchiveDays");
+      if (key === "autoArchiveEnabled" && value === false) discardNum("autoArchiveDays");
       onSettingsUpdated(latest);
-    } catch (error) {
-      const conflict = error instanceof ExecutorSettingConflict || error instanceof KuloApiError && error.status === 409;
-      setFailures((current) => ({
-        ...current,
-        [key]: {
-          value,
-          conflict,
-          message: conflict
-            ? t("配置已被其他会话修改，本地输入已保留。", "Settings changed in another session. Your input has been kept.")
-            : error instanceof Error ? error.message : t("保存失败", "Failed to save"),
-        },
-      }));
+    } catch (err) {
+      const conflict = err instanceof ExecutorSettingConflict || (err instanceof KuloApiError && err.status === 409);
+      const message = conflict ? t("配置已被其他会话修改，本地输入已保留。", "Settings changed elsewhere. Input kept.")
+        : err instanceof Error ? err.message : t("保存失败", "Failed to save");
+      setFailures((cur) => ({ ...cur, [key]: { value, conflict, message } }));
     } finally {
-      pendingRef.current = { ...pendingRef.current, [key]: false };
-      setPending(pendingRef.current);
-      setTargets((current) => {
-        const next = { ...current };
-        delete next[key];
-        return next;
-      });
+      setPending(omit(pendingRef.current, key));
+      setTargets((cur) => omit(cur, key));
     }
   }
 
-  function commitNumber(key: NumberSetting, value: number, retry = false) {
-    // Blur can run before a recovery button's press; it must not restart a failed save.
-    if (
-      writer.blocked ||
-      (!retry && failures[key]) ||
-      !validNumber(key, value) ||
-      (key === "autoArchiveDays" && !autoArchiveEnabled)
-    ) return;
-    const draft = draftsRef.current[key];
-    if (!draft) return;
-    return saveSetting(key, value, draft.base);
-  }
+  const commitNum = (k: NumKey, value: number, retry = false) => {
+    if (writer.blocked || (!retry && failures[k]) || !validNum(k, value) || (k === "autoArchiveDays" && !autoArchive)) return;
+    const draft = draftsRef.current[k];
+    if (draft) return saveSetting(k, value, draft.base);
+  };
 
   async function reloadLatest() {
     if (busy) return;
-    setReloading(true);
-    setReloadError(undefined);
+    setReload({ busy: true });
     try {
       writer.reload(await kuloRest.getSettings());
-      const latest = writer.snapshot;
-      const next = { ...draftsRef.current };
-      for (const key of Object.keys(next) as NumberSetting[]) {
-        if (key === "autoArchiveDays" && executorSettingValue(latest.blocks.executor.value, "autoArchiveEnabled") === false) delete next[key];
-        else if (next[key]) next[key] = { ...next[key], base: executorSettingValue(latest.blocks.executor.value, key) as number };
-      }
-      replaceDrafts(next);
-      setFailures((current) => {
-        const nextFailures = { ...current };
-        for (const key of Object.keys(nextFailures) as ExecutorSetting[]) {
-          const failure = nextFailures[key];
-          if (key === "autoArchiveDays" && executorSettingValue(latest.blocks.executor.value, "autoArchiveEnabled") === false) delete nextFailures[key];
-          else if (failure) nextFailures[key] = {
-            ...failure,
-            conflict: false,
-            message: t("已加载最新配置，请确认后重试。", "Latest settings loaded. Review your value before retrying."),
-          };
-        }
-        return nextFailures;
-      });
-      onSettingsUpdated(latest);
-    } catch (error) {
-      setReloadError(error instanceof Error ? error.message : t("同步最新设置失败", "Failed to sync the latest settings"));
-    } finally {
-      setReloading(false);
+      const keep = (k: string) => !(k === "autoArchiveDays" && savedOf("autoArchiveEnabled") === false);
+      const remap = <V,>(o: Partial<Record<ExecutorSetting, V>>, fn: (k: ExecutorSetting, v: V) => V) =>
+        Object.fromEntries((Object.entries(o) as [ExecutorSetting, V][]).filter(([k]) => keep(k)).map(([k, v]) => [k, fn(k, v)]));
+      setDrafts(remap(draftsRef.current, (k, d) => ({ ...d, base: savedOf(k) as number })));
+      const msg = t("已加载最新配置，请确认后重试。", "Latest settings loaded. Review before retrying.");
+      setFailures((cur) => remap(cur, (_, f) => ({ ...f, conflict: false, message: msg })));
+      onSettingsUpdated(writer.snapshot);
+      setReload({ busy: false });
+    } catch (err) {
+      setReload({ busy: false, err: err instanceof Error ? err.message : t("同步最新设置失败", "Failed to sync latest settings") });
     }
   }
 
-  function numberProps(key: NumberSetting) {
-    const value = drafts[key]?.value ?? executorSettingValue(exec.value, key) as number;
-    const { min, max } = numberRanges[key];
-    const invalid = Boolean(drafts[key]) && !validNumber(key, value);
-    return {
-      label: labels[key],
-      value,
-      onChange: (next: number) => changeNumber(key, next),
-      onCommit: (next: number) => commitNumber(key, next),
-      minValue: min,
-      maxValue: max,
-      step: 1,
-      isPending: Boolean(pending[key]),
-      isInvalid: invalid,
-      errorMessage: invalid ? t(`请输入 ${min} 至 ${max} 的整数`, `Enter a whole number from ${min} to ${max}`) : undefined,
-    };
-  }
+  const numField = (k: NumKey, unit: string, extra?: { labelAction?: ReactNode; isDisabled?: boolean }) => {
+    const value = drafts[k]?.value ?? (savedOf(k) as number);
+    const [min, max] = RANGES[k];
+    const invalid = Boolean(drafts[k]) && !validNum(k, value);
+    return (
+      <SettingsNumberField
+        key={k} label={lbl(k)} value={value} minValue={min} maxValue={max} step={1} unit={unit}
+        isPending={Boolean(pending[k])} isInvalid={invalid} isDisabled={extra?.isDisabled} labelAction={extra?.labelAction}
+        onChange={(n) => changeNum(k, n)} onCommit={(n) => commitNum(k, n)}
+        errorMessage={invalid ? t(`请输入 ${min} 至 ${max} 的整数`, `Enter an integer from ${min} to ${max}`) : undefined}
+      />
+    );
+  };
+  const swRow = (k: "paused" | "autoArchiveEnabled", selected: boolean, onChange: (v: boolean) => void) => (
+    <SwitchRow
+      label={lbl(k)} isSelected={selected} onChange={onChange}
+      isReadOnly={Boolean(pending[k])} isDisabled={writer.blocked} isPending={Boolean(pending[k])}
+    />
+  );
+  const selRow = <T extends string>(
+    k: "executionTrustMode" | "completedTaskDisplayHours", value: T, options: readonly SelectOption<T>[],
+    focus: ReturnType<typeof useSelectFocus>, onChange: (v: T) => void, labelAction?: ReactNode,
+  ) => (
+    <SelectField
+      layout="settings" choice label={lbl(k)} value={value} options={options} labelAction={labelAction}
+      isPending={Boolean(pending[k])} isDisabled={Boolean(pending[k]) || writer.blocked}
+      triggerRef={focus.triggerRef} popoverRef={focus.popoverRef} onChange={onChange}
+    />
+  );
 
-  const savingLabel = <span role="status" className="text-xs text-muted">{t("保存中…", "Saving…")}</span>;
   const used = slots?.used ?? 0;
   const max = slots?.max ?? exec.value.maxConcurrentWorkers;
   const queued = slots?.queuedCount ?? 0;
-  const pct = max > 0 ? Math.min(100, Math.round((used / max) * 100)) : 0;
+  const trustOpts = TRUST_SPECS.map(([value, zh, en]) => ({ value, label: t(zh, en) }));
+  const displayOpts = DISPLAY_SPECS.map(([value, , zh, en]) => ({ value, label: t(zh, en) }));
 
   return (
     <div className="kulo-settings-form" aria-busy={busy}>
@@ -260,226 +192,83 @@ export function ConcurrencyModule({
         title={t("运行状态", "Runtime status")}
         action={
           <span className="text-sm tabular-nums text-muted" role="status">
-            {slots ? used + " / " + max + t(" 运行中", " Running") : t("等待运行状态", "Waiting for runtime status")}
-            {queued > 0 ? " · " + queued + t(" 排队", " Queued") : ""}
+            {slots ? `${used} / ${max}${t(" 运行中", " Running")}` : t("等待运行状态", "Waiting for status")}{queued > 0 ? ` · ${queued}${t(" 排队", " Queued")}` : ""}
           </span>
         }
       >
         {slots && (
-          <ProgressBar aria-label={t("智能体并发占用", "Active agents")} value={pct} size="sm" className="w-full">
+          <ProgressBar aria-label={t("智能体并发占用", "Active agents")} value={max > 0 ? Math.min(100, Math.round((used / max) * 100)) : 0} size="sm" className="w-full">
             <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
           </ProgressBar>
         )}
       </SettingsSection>
-
       <SettingsSection title={t("运行策略", "Runtime policy")}>
         <SettingsList label={t("运行策略", "Runtime policy")}>
-          <Switch
-            isSelected={!(targets.paused ?? exec.value.paused)}
-            onChange={(active) => void saveSetting("paused", !active)}
-            isReadOnly={Boolean(pending.paused)}
-            isDisabled={writer.blocked}
-            className="w-full"
-          >
-            <Switch.Content className="kulo-settings-row kulo-settings-row--toggle">
-              <div className="flex min-w-0 items-center gap-2">
-                <Label className="text-sm font-normal text-foreground">{labels.paused}</Label>
-                {pending.paused && savingLabel}
-              </div>
-              <Switch.Control className="justify-self-end"><Switch.Thumb /></Switch.Control>
-            </Switch.Content>
-          </Switch>
-
-          <Select
-            variant="secondary"
-            value={executionTrustMode}
-            onChange={(value) => {
-              const option = executionTrustModeOptions.find((entry) => entry.value === value);
-              if (!option || option.value === executionTrustMode) return;
-              const focused = typeof document === "undefined" ? null : document.activeElement;
-              restoreTrustModeFocus.current = Boolean(
-                focused && (focused === trustModeTrigger.current || trustModePopover.current?.contains(focused)),
-              );
-              if (option.value === "trusted" && executionTrustMode === "sandboxed") {
-                setConfirmTrustedOpen(true);
-                return;
-              }
-              void saveSetting("executionTrustMode", option.value);
-            }}
-            isDisabled={Boolean(pending.executionTrustMode) || writer.blocked}
-            className="kulo-settings-row kulo-settings-row--choice"
-          >
-            <div className="kulo-field-label">
-              <Label className="text-sm font-normal text-foreground">{labels.executionTrustMode}</Label>
-              <Popover>
-                <Button type="button" slot={null} isIconOnly size="sm" variant="ghost" aria-label={t("执行权限说明", "About execution permissions")}>
-                  <KuloIcon name="help" size={14} />
-                </Button>
-                <Popover.Content placement="top" className="max-w-[min(320px,calc(100vw-24px))] motion-reduce:animate-none">
-                  <Popover.Dialog aria-label={t("执行权限说明", "About execution permissions")} className="text-sm outline-none">
-                    {t(
-                      "本机信任模式直接使用当前用户环境、本地命令行与系统钥匙串执行任务，作用于本机及已配对兼容设备；隔离沙箱模式仅限授权目录并隔离宿主凭据。",
-                      "Trusted host mode runs with your user environment, local CLIs, and system keychain across this device and compatible paired devices; Sandboxed mode isolates host credentials to authorized directories.",
-                    )}
-                  </Popover.Dialog>
-                </Popover.Content>
-              </Popover>
-              {pending.executionTrustMode && savingLabel}
-            </div>
-            <Select.Trigger ref={trustModeTrigger}><Select.Value /><Select.Indicator /></Select.Trigger>
-            <Select.Popover ref={trustModePopover} className="motion-reduce:animate-none">
-              <ListBox>
-                {executionTrustModeOptions.map((option) => (
-                  <ListBox.Item key={option.value} id={option.value} textValue={option.label}>
-                    {option.label}<ListBox.ItemIndicator />
-                  </ListBox.Item>
-                ))}
-              </ListBox>
-            </Select.Popover>
-          </Select>
-
-          <SettingsNumberField {...numberProps("maxConcurrentWorkers")} unit={t("个", "")} />
-          <SettingsNumberField {...numberProps("maxSubagentsPerTicket")} unit={t("个", "")} />
-          <SettingsNumberField
-            {...numberProps("watchdogMinutes")}
-            unit={t("分钟", "minutes")}
-            labelAction={
-              <Popover>
-                <Button type="button" slot={null} isIconOnly size="sm" variant="ghost" aria-label={t("超时检查说明", "About inactivity checks")}>
-                  <KuloIcon name="help" size={14} />
-                </Button>
-                <Popover.Content placement="top" className="max-w-[min(300px,calc(100vw-24px))] motion-reduce:animate-none">
-                  <Popover.Dialog aria-label={t("超时检查说明", "About inactivity checks")} className="text-sm outline-none">
-                    {t("智能体持续一段时间没有新进展时，主智能体会主动检查任务状态。0 表示关闭。", "The main agent checks task status after a period without progress. Set to 0 to disable.")}
-                  </Popover.Dialog>
-                </Popover.Content>
-              </Popover>
-            }
-          />
-          <Select
-            variant="secondary"
-            value={completedTaskDisplayHours === null ? "always" : String(completedTaskDisplayHours)}
-            onChange={(value) => {
-              const option = completedDisplayOptions.find((entry) => entry.value === value);
-              if (option) {
-                const focused = typeof document === "undefined" ? null : document.activeElement;
-                restoreDisplayFocus.current = Boolean(focused && (focused === displayTrigger.current || displayPopover.current?.contains(focused)));
-                void saveSetting("completedTaskDisplayHours", option.hours);
-              }
-            }}
-            isDisabled={Boolean(pending.completedTaskDisplayHours) || writer.blocked}
-            className="kulo-settings-row kulo-settings-row--choice"
-          >
-            <Label className="text-sm text-foreground">
-              {labels.completedTaskDisplayHours}
-              {pending.completedTaskDisplayHours && savingLabel}
-            </Label>
-            <Select.Trigger ref={displayTrigger}><Select.Value /><Select.Indicator /></Select.Trigger>
-            <Select.Popover ref={displayPopover} className="motion-reduce:animate-none">
-              <ListBox>
-                {completedDisplayOptions.map((option) => (
-                  <ListBox.Item key={option.value} id={option.value} textValue={option.label}>
-                    {option.label}<ListBox.ItemIndicator />
-                  </ListBox.Item>
-                ))}
-              </ListBox>
-            </Select.Popover>
-          </Select>
-          <Switch
-            isSelected={targets.autoArchiveEnabled ?? autoArchiveEnabled}
-            onChange={(enabled) => void saveSetting("autoArchiveEnabled", enabled)}
-            isReadOnly={Boolean(pending.autoArchiveEnabled)}
-            isDisabled={writer.blocked}
-            className="w-full"
-          >
-            <Switch.Content className="kulo-settings-row kulo-settings-row--toggle">
-              <div className="flex min-w-0 items-center gap-2">
-                <Label className="text-sm font-normal text-foreground">{labels.autoArchiveEnabled}</Label>
-                {pending.autoArchiveEnabled && savingLabel}
-              </div>
-              <Switch.Control className="justify-self-end"><Switch.Thumb /></Switch.Control>
-            </Switch.Content>
-          </Switch>
-          {autoArchiveEnabled && <SettingsNumberField {...numberProps("autoArchiveDays")} unit={t("天", "days")} isDisabled={Boolean(pending.autoArchiveEnabled)} />}
+          {swRow("paused", !(targets.paused ?? exec.value.paused), (a) => void saveSetting("paused", !a))}
+          {selRow("executionTrustMode", trustMode, trustOpts, trustFocus, (next) => {
+            if (next === trustMode) return;
+            trustFocus.capture();
+            if (next === "trusted" && trustMode === "sandboxed") setConfirmTrusted(true);
+            else void saveSetting("executionTrustMode", next);
+          }, tip(t("执行权限说明", "About execution permissions"),
+            t("本机信任直接使用用户环境、本地命令行与系统钥匙串；隔离沙箱仅限授权目录并隔离凭据。", "Trusted host uses native environment and keychain; Sandboxed isolates credentials.")))}
+          {numField("maxConcurrentWorkers", t("个", ""))}
+          {numField("maxSubagentsPerTicket", t("个", ""))}
+          {numField("watchdogMinutes", t("分钟", "minutes"), {
+            labelAction: tip(
+              t("超时检查说明", "About inactivity checks"),
+              t("智能体持续无进展时主智能体主动检查状态，0 表示关闭。", "Main agent checks task status after inactivity. 0 disables."),
+            ),
+          })}
+          {selRow("completedTaskDisplayHours", displayHours === null ? "always" : String(displayHours), displayOpts, displayFocus, (v) => {
+            const spec = DISPLAY_SPECS.find(([k]) => k === v);
+            if (!spec) return;
+            displayFocus.capture();
+            void saveSetting("completedTaskDisplayHours", spec[1]);
+          })}
+          {swRow("autoArchiveEnabled", targets.autoArchiveEnabled ?? autoArchive, (e) => void saveSetting("autoArchiveEnabled", e))}
+          {autoArchive && numField("autoArchiveDays", t("天", "days"), { isDisabled: Boolean(pending.autoArchiveEnabled) })}
         </SettingsList>
       </SettingsSection>
-
       {writer.blocked && (
-        <Alert status="warning">
-          <Alert.Indicator />
-          <Alert.Content className="text-sm">{reloadError ?? t("运行配置已更新，请加载最新版本后重试。", "Runtime settings changed. Load the latest version before retrying.")}</Alert.Content>
-          <Button size="sm" variant="secondary" isPending={reloading} isDisabled={busy && !reloading} onPress={() => void reloadLatest()}>
-            {t("加载最新版本", "Load latest version")}
-          </Button>
-        </Alert>
+        <StatusAlert
+          status="warning"
+          action={actionBtn(t("加载最新版本", "Load latest version"), () => void reloadLatest(), {
+            variant: "secondary", isPending: reload.busy, isDisabled: busy && !reload.busy,
+          })}
+        >
+          {reload.err ?? t("运行配置已更新，请加载最新版本后重试。", "Runtime settings changed. Load the latest version first.")}
+        </StatusAlert>
       )}
-      {(Object.entries(failures) as [ExecutorSetting, SaveFailure][]).map(([key, failure]) => (
-        <Alert key={key} status={failure.conflict ? "warning" : "danger"}>
-          <Alert.Indicator />
-          <Alert.Content className="text-sm">{labels[key]} · {failure.message}</Alert.Content>
+      {(Object.entries(failures) as [ExecutorSetting, Failure][]).map(([k, f]) => (
+        <StatusAlert key={k} status={f.conflict ? "warning" : "danger"} action={
           <div className="flex items-center gap-2">
-            {!writer.blocked && <Button size="sm" variant="secondary" isDisabled={Boolean(pending[key])} onPress={() => {
-              if (isNumberSetting(key)) void commitNumber(key, draftsRef.current[key]?.value ?? failure.value as number, true);
-              else void saveSetting<ExecutorSetting>(key, failure.value);
-            }}>{t("重试", "Retry")}</Button>}
-            {isNumberSetting(key) && <Button size="sm" variant="tertiary" isDisabled={Boolean(pending[key])} onPress={() => discardNumber(key)}>{t("放弃", "Discard")}</Button>}
+            {!writer.blocked && actionBtn(t("重试", "Retry"), () => {
+              if (isNum(k)) void commitNum(k, draftsRef.current[k]?.value ?? (f.value as number), true);
+              else void saveSetting<ExecutorSetting>(k, f.value);
+            }, { variant: "secondary", isDisabled: Boolean(pending[k]) })}
+            {isNum(k) && actionBtn(t("放弃", "Discard"), () => discardNum(k), { isDisabled: Boolean(pending[k]) })}
           </div>
-        </Alert>
+        }>
+          {lbl(k)} · {f.message}
+        </StatusAlert>
       ))}
-
-      <AlertDialog
-        isOpen={confirmTrustedOpen}
-        onOpenChange={(open) => {
-          if (!open && !pending.executionTrustMode) {
-            setConfirmTrustedOpen(false);
-            if (trustModeTrigger.current && !trustModeTrigger.current.disabled && typeof requestAnimationFrame === "function") {
-              requestAnimationFrame(() => trustModeTrigger.current?.focus({ preventScroll: true }));
-            }
-          }
+      <ConfirmDialog
+        open={confirmTrusted} status="warning" isKeyboardDismissDisabled={false} title={t("切换为本机信任模式？", "Switch to Trusted host mode?")}
+        description={t(
+          "开启后任务可直接使用用户环境、本地工具与系统钥匙串，仅保护 Kulo 核心状态与凭据库，随时可切回隔离沙箱。",
+          "Tasks use your user environment, local CLIs, and keychain while Kulo's vault stays protected. Switch back anytime.",
+        )}
+        confirmLabel={t("切换为本机信任", "Switch to Trusted host")} isPending={Boolean(pending.executionTrustMode)}
+        onCancel={() => {
+          setConfirmTrusted(false);
+          focusLater(() => { if (!trustFocus.triggerRef.current?.disabled) trustFocus.triggerRef.current?.focus({ preventScroll: true }); });
         }}
-      >
-        <AlertDialog.Backdrop isDismissable={!pending.executionTrustMode} isKeyboardDismissDisabled={Boolean(pending.executionTrustMode)}>
-          <AlertDialog.Container placement="center" size="sm">
-            <AlertDialog.Dialog>
-              <AlertDialog.Header>
-                <AlertDialog.Heading>{t("切换为本机信任模式？", "Switch to Trusted host mode?")}</AlertDialog.Heading>
-              </AlertDialog.Header>
-              <AlertDialog.Body>
-                <p className="text-sm text-muted">
-                  {t(
-                    "开启后，本机及已配对兼容设备上的任务可直接使用当前用户环境、本地工具与系统钥匙串，仅保护 Kulo 核心状态与凭据库。随时可切回隔离沙箱。",
-                    "Tasks on this device and compatible paired devices will run with your native user environment, local CLIs, and system keychain while Kulo's core state and vault remain protected. You can switch back to Sandboxed mode at any time.",
-                  )}
-                </p>
-              </AlertDialog.Body>
-              <AlertDialog.Footer>
-                <Button
-                  variant="tertiary"
-                  isDisabled={Boolean(pending.executionTrustMode)}
-                  onPress={() => {
-                    setConfirmTrustedOpen(false);
-                    if (trustModeTrigger.current && !trustModeTrigger.current.disabled && typeof requestAnimationFrame === "function") {
-                      requestAnimationFrame(() => trustModeTrigger.current?.focus({ preventScroll: true }));
-                    }
-                  }}
-                >
-                  {t("取消", "Cancel")}
-                </Button>
-                <Button
-                  variant="primary"
-                  isPending={Boolean(pending.executionTrustMode)}
-                  onPress={() => {
-                    setConfirmTrustedOpen(false);
-                    void saveSetting("executionTrustMode", "trusted");
-                  }}
-                >
-                  {t("切换为本机信任", "Switch to Trusted host")}
-                </Button>
-              </AlertDialog.Footer>
-            </AlertDialog.Dialog>
-          </AlertDialog.Container>
-        </AlertDialog.Backdrop>
-      </AlertDialog>
+        onConfirm={() => {
+          setConfirmTrusted(false);
+          void saveSetting("executionTrustMode", "trusted");
+        }}
+      />
     </div>
   );
 }

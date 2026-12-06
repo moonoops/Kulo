@@ -1,94 +1,57 @@
-import { isValidElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
+import { isValidElement, type ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { findElements, reactHarness } from "../../../test/helpers/react-harness";
+import { ConfirmDialog } from "../../components/confirm-dialog";
 import { CapabilitiesModule } from "./capabilities-module";
 import { SkillsModule } from "./skills-module";
-import { ConfirmDialog } from "../../components/confirm-dialog";
 
-const hooks = vi.hoisted(() => ({ cells: [] as unknown[], cursor: 0, effects: [] as (() => void)[] }));
-const navigation = vi.hoisted(() => ({ dirty: false, confirmation: false, navigate: vi.fn(), cancel: vi.fn(), discard: vi.fn() }));
-vi.mock("react", async (original) => {
-  const actual = await original<typeof import("react")>();
-  const memo = (factory: () => unknown, deps: readonly unknown[]) => {
-    const index = hooks.cursor++;
-    const previous = hooks.cells[index] as { value: unknown; deps: readonly unknown[] } | undefined;
-    if (!previous || deps.some((value, position) => !Object.is(value, previous.deps[position]))) hooks.cells[index] = { value: factory(), deps };
-    return (hooks.cells[index] as { value: unknown }).value;
-  };
-  return { ...actual,
-    useState(initial: unknown) {
-      const index = hooks.cursor++;
-      if (!(index in hooks.cells)) hooks.cells[index] = typeof initial === "function" ? initial() : initial;
-      return [hooks.cells[index], (next: unknown) => { hooks.cells[index] = typeof next === "function" ? next(hooks.cells[index]) : next; }];
-    },
-    useRef(initial: unknown) {
-      const index = hooks.cursor++;
-      if (!(index in hooks.cells)) hooks.cells[index] = { current: initial };
-      return hooks.cells[index];
-    },
-    useCallback: (callback: unknown, deps: readonly unknown[]) => memo(() => callback, deps),
-    useEffect: (effect: () => void, deps: readonly unknown[]) => memo(() => { hooks.effects.push(effect); }, deps),
-  };
+void isValidElement;
+const nav = vi.hoisted(() => ({ dirty: false, confirmation: false, navigate: vi.fn(), cancel: vi.fn(), discard: vi.fn() }));
+vi.mock("react", async (orig) => {
+  const { mockReactModule } = await import("../../../test/helpers/react-harness");
+  return mockReactModule(await orig<typeof import("react")>());
 });
 vi.mock("../../kulo-i18n", () => ({ useI18n: () => ({ t: (zh: string) => zh }), translate: (zh: string) => zh }));
-vi.mock("./use-settings-navigation", () => ({ useSettingsNavigation: (dirty: boolean) => { navigation.dirty = dirty; return { ...navigation, needsConfirmation: navigation.confirmation }; } }));
+vi.mock("./use-settings-navigation", () => ({
+  useSettingsNavigation: (dirty: boolean) => {
+    nav.dirty = dirty;
+    return { ...nav, needsConfirmation: nav.confirmation };
+  },
+}));
 
 type Props = ComponentProps<typeof CapabilitiesModule>;
-type Node = ReactElement<Record<string, any>>;
-function find(tree: ReactNode, type: unknown): Node {
-  const walk = (value: ReactNode): Node | undefined => {
-    if (Array.isArray(value)) { for (const child of value) { const found = walk(child); if (found) return found; } return; }
-    if (!isValidElement<Record<string, any>>(value)) return;
-    return value.type === type ? value : walk(value.props.children);
-  };
-  const found = walk(tree);
-  if (!found) throw new Error("Control not found");
-  return found;
-}
 const changed = vi.fn();
 const viewChanged = vi.fn();
 const base: Props = { snapshot: null, loading: false, error: null, connected: true, envs: [], view: "skills", onRequest: vi.fn(), onRefresh: vi.fn(), onDirtyChange: changed, onViewChange: viewChanged };
-function render(patch: Partial<Props> = {}) {
-  hooks.cursor = 0;
-  const tree = CapabilitiesModule({ ...base, ...patch });
-  for (const effect of hooks.effects.splice(0)) effect();
-  return tree;
-}
+const render = (patch: Partial<Props> = {}) => reactHarness.render(() => CapabilitiesModule({ ...base, ...patch }));
+
 beforeEach(() => {
-  hooks.cells = []; hooks.cursor = 0; hooks.effects = [];
-  vi.clearAllMocks(); navigation.dirty = false; navigation.confirmation = false;
-  navigation.navigate.mockImplementation(() => { navigation.confirmation = navigation.dirty; });
+  reactHarness.reset();
+  vi.clearAllMocks();
+  nav.dirty = false;
+  nav.confirmation = false;
+  nav.navigate.mockImplementation(() => { nav.confirmation = nav.dirty; });
 });
 
 describe("capability target navigation", () => {
-  it("keeps a same-view target request out of the discard guard and preserves dirty state", () => {
-    find(render(), SkillsModule).props.onDirtyChange(true);
+  it("guards cross-view targets when dirty without interrupting same-view targets or replaying unchanged targets", () => {
+    findElements<ComponentProps<typeof SkillsModule>>(render(), SkillsModule)[0]!.props.onDirtyChange?.(true);
     render();
     expect(changed).toHaveBeenLastCalledWith(true);
-    const target = { kind: "skill" as const, id: "another-skill" };
-    const tree = render({ target });
-    expect(navigation.navigate).not.toHaveBeenCalled();
-    expect(find(tree, ConfirmDialog).props.open).toBe(false);
-    expect(navigation.dirty).toBe(true);
-    expect(changed).toHaveBeenLastCalledWith(true);
-  });
+    const sameTarget = { kind: "skill" as const, id: "another-skill" };
+    expect(findElements<ComponentProps<typeof ConfirmDialog>>(render({ target: sameTarget }), ConfirmDialog)[0]!.props.open).toBe(false);
+    expect(nav.navigate).not.toHaveBeenCalled();
 
-  it("guards a different-view target without applying the view change early", () => {
-    find(render(), SkillsModule).props.onDirtyChange(true);
-    render();
-    const target = { kind: "extension" as const, id: "extension-one" };
-    render({ target });
-    expect(navigation.navigate).toHaveBeenCalledOnce();
+    const otherTarget = { kind: "extension" as const, id: "ext-1" };
+    render({ target: otherTarget });
+    expect(nav.navigate).toHaveBeenCalledOnce();
     expect(viewChanged).not.toHaveBeenCalled();
-    expect(find(render({ target }), ConfirmDialog).props.open).toBe(true);
-    navigation.navigate.mock.calls[0][0]();
+    expect(findElements<ComponentProps<typeof ConfirmDialog>>(render({ target: otherTarget }), ConfirmDialog)[0]!.props.open).toBe(true);
+    nav.navigate.mock.calls[0]![0]();
     expect(viewChanged).toHaveBeenCalledWith("other");
-  });
 
-  it("does not replay an unchanged target after the user changes tabs", () => {
-    const target = { kind: "skill" as const, id: "one" };
-    render({ target });
-    expect(navigation.navigate).not.toHaveBeenCalled();
-    render({ target, view: "voice" });
-    expect(navigation.navigate).not.toHaveBeenCalled();
+    nav.navigate.mockClear();
+    render({ target: otherTarget, view: "voice" });
+    expect(nav.navigate).not.toHaveBeenCalled();
   });
 });

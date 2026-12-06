@@ -1,219 +1,243 @@
-import { useRef, useState } from "react";
-import { Alert, Button, Chip, Dropdown, Label, Modal, Separator, Skeleton, Spinner, Table, TextArea, TextField } from "@heroui/react";
-import { DEFAULT_IMAGE_TEST_PROMPT, redactSensitiveText, type CapabilitiesWorkspaceSnapshot, type CapabilityRecord, type MediaJob, type SettingsAssistantContext } from "@kulo/protocol";
-import { kuloRest } from "../../kulo-api";
-import { useI18n } from "../../kulo-i18n";
+import { useId, useRef, useState, type ReactNode, type Ref } from "react";
+import { Button, Dropdown, Separator, Spinner, Table } from "@heroui/react";
+import {
+  DEFAULT_IMAGE_TEST_PROMPT as TEST_PROMPT, redactSensitiveText as redact,
+  type CapabilitiesWorkspaceSnapshot as Ws, type CapabilityRecord as Cap, type MediaJob, type SettingsAssistantContext as Ctx,
+} from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
+import { AppModal, SettingsTable, StatusAlert } from "../../components/ui-primitives";
+import { kuloRest as api } from "../../kulo-api";
 import { AttachmentLightbox, type PreviewableImage } from "../../kulo-composer";
+import { translate as t, useI18n } from "../../kulo-i18n";
 import { MediaMessage } from "../chat/media-message";
-import { imageActionError, imageCommandId } from "./image-provider-picker";
-import { capabilityStatusColor, capabilityStatusLabel, getAddImagePrompt, getImageRoutingPrompt } from "./capability-views";
+import { capabilityStatusColor as statusColor, capabilityStatusLabel as statusLabel, getAddImagePrompt, getImageRoutingPrompt } from "./capability-views";
+import { Note, imageActionError, imageCommandId } from "./image-provider-picker";
 import { SettingsList, SettingsSection } from "./settings-layout";
+import {
+  actionBtn as btn, bindMapRef, cellCls, emptyTableState as emptyState, focusLater,
+  FormField, modalFooter as mFooter, onSubmitForm as onForm, statusChip as chip, TableCols, useKeyedAction as useAct,
+} from "./settings-shared-utils";
 
-const ACTIVE_TEST_STATUSES = new Set<MediaJob["status"]>(["queued", "submitting", "running", "collecting"]);
+type Target = Ctx["target"];
+type ReqFn = (target?: NonNullable<Target>, prompt?: string) => void;
+const ACTIVE_TEST = new Set<MediaJob["status"]>(["queued", "submitting", "running", "collecting"]);
+const JOB_STATUS: Partial<Record<MediaJob["status"], readonly [string, string]>> = {
+  completed: ["生成完成", "Generation completed"], failed: ["生成失败", "Generation failed"],
+  needs_reconciliation: ["提交结果待核实", "Submission requires verification"],
+  needs_user: ["需要处理", "Needs attention"], stopped: ["已停止", "Stopped"], collecting: ["正在保存图片", "Saving images"],
+};
+const INIT_TEST: { cap?: Cap; prompt: string; id?: string; snap?: MediaJob; err?: string } = { prompt: TEST_PROMPT };
 
-export function ImageTestModal({
-  capability,
-  prompt,
-  onPromptChange,
-  job,
-  error,
-  submitting,
-  disabled,
-  onSubmit,
-  onClose,
-  onPreviewImage,
-}: {
-  capability?: CapabilityRecord;
-  prompt: string;
-  onPromptChange: (value: string) => void;
-  job?: MediaJob;
-  error?: string;
-  submitting: boolean;
-  disabled: boolean;
-  onSubmit: () => void;
-  onClose: () => void;
-  onPreviewImage: (image: PreviewableImage) => void;
+export function CapRow(p: {
+  cap: Cap; sub: string; err?: string; detail: string; extra?: ReactNode;
+  target?: Target; disabled: boolean; btnRef?: Ref<HTMLButtonElement>; onRequest: ReqFn; more?: ReactNode;
 }) {
-  const { t } = useI18n();
-  const running = Boolean(job && ACTIVE_TEST_STATUSES.has(job.status));
-  const statusText = (status: MediaJob["status"]) =>
-    status === "completed" ? t("生成完成", "Generation completed")
-      : status === "failed" ? t("生成失败", "Generation failed")
-        : status === "needs_reconciliation" ? t("提交结果待核实", "Submission requires verification")
-          : status === "needs_user" ? t("需要处理", "Needs attention")
-            : status === "stopped" ? t("已停止", "Stopped")
-              : status === "collecting" ? t("正在保存图片", "Saving images")
-                : t("生成中", "Generating");
-  return <Modal isOpen={Boolean(capability)} onOpenChange={(open) => { if (!open) onClose(); }}>
-    <Modal.Backdrop isOpen={Boolean(capability)} isDismissable={!submitting} isKeyboardDismissDisabled={submitting} onOpenChange={(open) => { if (!open) onClose(); }}>
-      <Modal.Container size="md" placement="center" scroll="inside">
-        <Modal.Dialog aria-label={capability ? t(`试生成 · ${capability.name}`, `Test · ${capability.name}`) : t("试生成", "Test generation")}>
-          {capability && <form className="contents" onSubmit={(event) => { event.preventDefault(); onSubmit(); }}>
-            <Modal.Header>
-              <Modal.Heading>{t(`试生成 · ${capability.name}`, `Test · ${capability.name}`)}</Modal.Heading>
-              <Modal.CloseTrigger aria-label={t("关闭", "Close")} isDisabled={submitting} />
-            </Modal.Header>
-            <Modal.Body className="kulo-form-stack">
-              <TextField className="kulo-form-field" variant="secondary" fullWidth value={prompt} onChange={onPromptChange} isDisabled={submitting || running}>
-                <Label>{t("提示词", "Prompt")}</Label>
-                <TextArea className="scrollbar min-h-24" rows={3} />
-              </TextField>
-              {error && <Alert status="danger" role="alert"><Alert.Content><Alert.Description>{error}</Alert.Description></Alert.Content></Alert>}
-              {job && <div className="flex min-w-0 flex-col gap-3" aria-label={t("图像测试结果", "Image test result")}>
-                <div className="flex items-center gap-2 text-sm" role="status">
-                  {running && <Spinner size="sm" aria-label={t("生成中", "Generating")} />}
-                  <span>{statusText(job.status)}</span>
-                </div>
-                {job.error && <p className="break-words text-xs text-danger" role="alert">{redactSensitiveText(job.error)}</p>}
-                {job.assets.map((asset) => <MediaMessage key={asset.id} asset={asset} onPreviewImage={onPreviewImage} />)}
-              </div>}
-            </Modal.Body>
-            <Modal.Footer>
-              <Button variant="tertiary" isDisabled={submitting} onPress={onClose}>{t("关闭", "Close")}</Button>
-              <Button type="submit" variant="primary" isPending={submitting || running} isDisabled={disabled || submitting || running || !capability.enabled}>{job ? t("重新生成", "Generate again") : t("开始生成", "Generate")}</Button>
-            </Modal.Footer>
-          </form>}
-        </Modal.Dialog>
-      </Modal.Container>
-    </Modal.Backdrop>
-  </Modal>;
+  const { cap } = p;
+  const selected = p.target?.kind === "capability" && p.target.id === cap.id;
+  return (
+    <Table.Row id={cap.id} textValue={cap.name}>
+      <Table.Cell className={cellCls("primary")}>
+        <div className="kulo-settings-table-stack">
+          <span className="kulo-item-title">{cap.name}</span>
+          <span className="kulo-item-description">{p.sub}</span>
+          {p.err && <Note tone="danger">{p.err}</Note>}
+        </div>
+      </Table.Cell>
+      <Table.Cell className={cellCls("detail")}><span className="break-words text-sm">{p.detail}</span></Table.Cell>
+      {p.extra}
+      <Table.Cell className={cellCls("status")}>
+        <div className="kulo-settings-table-stack">
+          {chip(statusLabel(cap), statusColor(cap))}
+          {cap.isDefault && <span className="kulo-item-description kulo-settings-table-status-note">{t("默认", "Default")}</span>}
+        </div>
+      </Table.Cell>
+      <Table.Cell className={cellCls("actions")}>
+        <div className="kulo-settings-table-action-group">
+          {btn(t("管理", "Manage"), () => p.onRequest({ kind: "capability", id: cap.id }), {
+            btnRef: p.btnRef, variant: selected ? "secondary" : "ghost",
+            ariaLabel: t(`管理${cap.name}`, `Manage ${cap.name}`), ariaPressed: selected, isDisabled: p.disabled,
+          })}
+          {p.more}
+        </div>
+      </Table.Cell>
+    </Table.Row>
+  );
 }
 
-export function ImageCapabilitiesPanel({ workspace, clientId, connected, disabled = false, loading, error, target, onRequest, onRefresh, onOpenModels }: {
-  workspace: CapabilitiesWorkspaceSnapshot | null;
-  clientId: string;
-  connected: boolean;
-  disabled?: boolean;
-  loading: boolean;
-  error: string | null;
-  target?: SettingsAssistantContext["target"];
-  onRequest: (target?: NonNullable<SettingsAssistantContext["target"]>, prompt?: string) => void;
-  onRefresh: () => void;
-  onOpenModels?: () => void;
+export function ImageTestModal(p: {
+  capability?: Cap; prompt: string; onPromptChange: (v: string) => void; job?: MediaJob; error?: string;
+  submitting: boolean; disabled: boolean; onSubmit: () => void; onClose: () => void; onPreviewImage: (img: PreviewableImage) => void;
 }) {
-  const { t } = useI18n();
-  const [busy, setBusy] = useState<string>();
-  const [actionError, setActionError] = useState<string>();
-  const [removeTarget, setRemoveTarget] = useState<CapabilityRecord>();
-  const [testTarget, setTestTarget] = useState<CapabilityRecord>();
-  const [testPrompt, setTestPrompt] = useState(DEFAULT_IMAGE_TEST_PROMPT);
-  const [testJobId, setTestJobId] = useState<string>();
-  const [testJobSnapshot, setTestJobSnapshot] = useState<MediaJob>();
-  const [testError, setTestError] = useState<string>();
-  const [previewImage, setPreviewImage] = useState<PreviewableImage | null>(null);
-  const actionLock = useRef(false);
-  const addButton = useRef<HTMLButtonElement>(null);
-  const manageButtons = useRef(new Map<string, HTMLButtonElement>());
-  const blocked = !connected || disabled || Boolean(busy);
-  const accept = () => { setActionError(undefined); onRefresh(); };
-  const execute = async (operation: string, action: () => Promise<unknown>) => {
-    if (blocked || actionLock.current) return;
-    actionLock.current = true; setBusy(operation); setActionError(undefined);
-    try { await action(); accept(); }
-    catch (cause) { setActionError(imageActionError(cause)); }
-    finally { actionLock.current = false; setBusy(undefined); }
-  };
-  const confirmRemove = async () => {
-    if (!removeTarget) return;
-    const chosen = removeTarget;
-    await execute(`remove:${chosen.id}`, async () => {
-      await kuloRest.deleteImageCapability(chosen.id, chosen.revision, imageCommandId("remove"));
-      setRemoveTarget(undefined);
-      requestAnimationFrame(() => (manageButtons.current.get(chosen.id) ?? addButton.current)?.focus());
-    });
-  };
-  const records = workspace?.capabilities.filter((capability) => capability.kind === "image") ?? [];
-  const enabledRecords = records.filter((capability) => capability.enabled);
-  const activeTestCapability = testTarget ? records.find((item) => item.id === testTarget.id) ?? testTarget : undefined;
-  const activeTestJob = (testJobId ? workspace?.jobs.find((job) => job.id === testJobId) : undefined) ?? testJobSnapshot;
-  const testSubmitting = Boolean(activeTestCapability && busy === `test:${activeTestCapability.id}`);
-  const openTest = (capability: CapabilityRecord) => {
-    setTestTarget(capability);
-    setTestPrompt(t(DEFAULT_IMAGE_TEST_PROMPT, "A cat eating an ice cream cone"));
-    setTestJobId(undefined);
-    setTestJobSnapshot(undefined);
-    setTestError(undefined);
-  };
+  useI18n();
+  const { capability: cap, job } = p;
+  const formId = useId();
+  const running = !!(job && ACTIVE_TEST.has(job.status));
+  const busy = p.submitting || running;
+  const title = cap ? t(`试生成 · ${cap.name}`, `Test · ${cap.name}`) : t("试生成", "Test generation");
+  const footer = cap && mFooter({
+    cancelLabel: t("关闭", "Close"), confirmLabel: job ? t("重新生成", "Generate again") : t("开始生成", "Generate"),
+    formId, busy: p.submitting, pending: busy, confirmDisabled: p.disabled || busy || !cap.enabled, onCancel: p.onClose,
+  });
+  return (
+    <AppModal open={!!cap} onClose={p.onClose} busy={p.submitting} size="md" title={title} bodyClassName="kulo-form-stack" footer={footer}>
+      {cap && (
+        <form id={formId} className="kulo-form-stack" onSubmit={onForm(p.onSubmit)}>
+          <FormField label={t("提示词", "Prompt")} value={p.prompt} onChange={p.onPromptChange} isDisabled={busy} multiline rows={3} inputClassName="min-h-24" />
+          {p.error && <StatusAlert status="danger">{p.error}</StatusAlert>}
+          {job && (
+            <div className="flex min-w-0 flex-col gap-3" aria-label={t("图像测试结果", "Image test result")}>
+              <div className="flex items-center gap-2 text-sm" role="status">
+                {running && <Spinner size="sm" aria-label={t("生成中", "Generating")} />}
+                <span>{t(...(JOB_STATUS[job.status] ?? ["生成中", "Generating"]))}</span>
+              </div>
+              {job.error && <Note tone="danger" alert>{redact(job.error)}</Note>}
+              {job.assets.map((a) => <MediaMessage key={a.id} asset={a} onPreviewImage={p.onPreviewImage} />)}
+            </div>
+          )}
+        </form>
+      )}
+    </AppModal>
+  );
+}
+
+export function ImageCapabilitiesPanel(p: {
+  workspace: Ws | null; clientId: string; connected: boolean; disabled?: boolean; loading: boolean;
+  error: string | null; target?: Target; onRequest: ReqFn; onRefresh: () => void; onOpenModels?: () => void;
+}) {
+  useI18n();
+  const { workspace: ws, clientId: cid, connected, disabled = false, target, onRequest, onRefresh } = p;
+  const act = useAct();
+  const [rmTarget, setRmTarget] = useState<Cap>();
+  const [test, setTest] = useState(INIT_TEST);
+  const [preview, setPreview] = useState<PreviewableImage | null>(null);
+  const addRef = useRef<HTMLButtonElement>(null);
+  const rowRefs = useRef(new Map<string, HTMLButtonElement>());
+  const blocked = !connected || disabled || !!act.busy;
+  const patchTest = (ch: Partial<typeof INIT_TEST>) => setTest((c) => ({ ...c, ...ch }));
+  const exec = (op: string, fn: () => Promise<unknown>, onError?: (m: string) => void) => !blocked && act.run(op, async () => {
+    await fn();
+    onRefresh();
+  }, onError ? { keepError: true, onError } : undefined);
+
+  const records = ws?.capabilities.filter((c) => c.kind === "image") ?? [];
+  const activeCap = test.cap ? records.find((i) => i.id === test.cap!.id) ?? test.cap : undefined;
+  const activeJob = (test.id ? ws?.jobs.find((j) => j.id === test.id) : undefined) ?? test.snap;
+  const testBusy = !!(activeCap && act.busy === `test:${activeCap.id}`);
+  const focusRow = (id?: string) => focusLater(() => (id ? rowRefs.current.get(id) ?? addRef.current : addRef.current)?.focus());
   const closeTest = () => {
-    if (testSubmitting) return;
-    const id = testTarget?.id;
-    setTestTarget(undefined);
-    setTestJobId(undefined);
-    setTestJobSnapshot(undefined);
-    setTestError(undefined);
-    requestAnimationFrame(() => (id ? manageButtons.current.get(id) ?? addButton.current : addButton.current)?.focus());
+    if (testBusy) return;
+    const id = test.cap?.id;
+    setTest(INIT_TEST);
+    focusRow(id);
   };
-  const submitTest = async () => {
-    if (!activeTestCapability || blocked || actionLock.current) return;
-    actionLock.current = true;
-    setBusy(`test:${activeTestCapability.id}`);
-    setTestError(undefined);
-    try {
-      const trimmed = testPrompt.trim();
-      const job = await kuloRest.testImageCapability(activeTestCapability.id, {
-        clientId,
-        commandId: imageCommandId("test"),
-        ...(trimmed ? { prompt: trimmed } : {}),
-      });
-      setTestJobId(job.id);
-      setTestJobSnapshot(job);
-      onRefresh();
-    } catch (cause) {
-      setTestError(imageActionError(cause));
-    } finally {
-      actionLock.current = false;
-      setBusy(undefined);
-    }
+  const submitTest = () => {
+    if (!activeCap) return;
+    patchTest({ err: undefined });
+    void exec(`test:${activeCap.id}`, async () => {
+      const pr = test.prompt.trim();
+      const job = await api.testImageCapability(activeCap.id, { clientId: cid, commandId: imageCommandId("test"), ...(pr ? { prompt: pr } : {}) });
+      patchTest({ id: job.id, snap: job });
+    }, (err) => patchTest({ err }));
   };
-  return <div className="flex min-w-0 flex-col gap-6">
-    <SettingsSection title={t("图像模型", "Image models")} action={<div className="flex items-center gap-2">{onOpenModels && <Button variant="ghost" size="sm" isDisabled={blocked} onPress={onOpenModels}>{t("模型设置", "Model settings")}</Button>}<Button ref={addButton} variant="secondary" size="sm" isDisabled={blocked} onPress={() => onRequest(undefined, getAddImagePrompt())}>{t("添加图像模型", "Add image model")}</Button></div>}>
-      {actionError && <Alert status="danger"><Alert.Content><Alert.Description>{actionError}</Alert.Description></Alert.Content></Alert>}
-      <Table variant="secondary" className="kulo-settings-table kulo-capabilities-table"><Table.ScrollContainer className="kulo-settings-table-scroll"><Table.Content aria-label={t("图像模型列表", "Image models")} selectionMode="none" keyboardNavigationBehavior="tab" className="kulo-settings-table-content kulo-settings-table-content--wide">
-        <Table.Header><Table.Column id="model" isRowHeader className="kulo-settings-table-column kulo-settings-table-primary">{t("模型", "Model")}</Table.Column><Table.Column id="connection" className="kulo-settings-table-column kulo-settings-table-detail">{t("服务连接", "Connection")}</Table.Column><Table.Column id="capabilities" className="kulo-settings-table-column kulo-settings-table-capabilities">{t("能力", "Capabilities")}</Table.Column><Table.Column id="status" className="kulo-settings-table-column kulo-settings-table-status">{t("状态", "Status")}</Table.Column><Table.Column id="actions" className="kulo-settings-table-column kulo-settings-table-actions">{t("操作", "Actions")}</Table.Column></Table.Header>
-        <Table.Body renderEmptyState={() => <div className="kulo-table-empty-state">{workspace ? t("尚未添加图像模型", "No image models added") : error || !connected ? t("暂时无法读取", "Unable to load") : loading ? <span role="status" aria-label={t("加载中", "Loading")} className="flex gap-4"><Skeleton animationType="none" className="h-3 w-32" /><Skeleton animationType="none" className="h-3 w-16" /></span> : t("等待连接", "Waiting for connection")}</div>}>
-          {records.map((capability) => {
-            const connection = workspace?.connections.find((item) => item.id === capability.connectionId);
-            const selected = target?.kind === "capability" && target.id === capability.id;
-            const actions = capability.supportsEdit ? t("生图 · 编辑", "Generate · Edit") : t("生图", "Generate");
-            const formats = capability.formats.map((format) => format.toUpperCase()).join(" · ");
-            return <Table.Row key={capability.id} id={capability.id} textValue={capability.name}><Table.Cell className="kulo-settings-table-cell kulo-settings-table-primary"><div className="kulo-settings-table-stack"><span className="kulo-item-title">{capability.name}</span><span className="kulo-item-description">{capability.modelId}</span>{capability.error && <p role="status" className="break-words text-xs text-danger">{imageActionError(new Error(capability.error))}</p>}</div></Table.Cell>
-              <Table.Cell className="kulo-settings-table-cell kulo-settings-table-detail"><span className="break-words text-sm">{workspace?.imageSetup?.providers.find((provider) => provider.id === connection?.credentialProviderId)?.name ?? connection?.name ?? "—"}</span></Table.Cell>
-              <Table.Cell className="kulo-settings-table-cell kulo-settings-table-capabilities"><div className="kulo-settings-table-stack"><span className="text-sm">{actions}</span>{formats && <span className="kulo-item-description">{formats}</span>}</div></Table.Cell>
-              <Table.Cell className="kulo-settings-table-cell kulo-settings-table-status"><div className="kulo-settings-table-stack"><Chip size="sm" variant="soft" className="shrink-0 whitespace-nowrap" color={capabilityStatusColor(capability)}>{capabilityStatusLabel(capability)}</Chip>{capability.isDefault && <span className="kulo-item-description kulo-settings-table-status-note">{t("默认", "Default")}</span>}</div></Table.Cell>
-              <Table.Cell className="kulo-settings-table-cell kulo-settings-table-actions"><div className="kulo-settings-table-action-group"><Button ref={(node) => { if (node) manageButtons.current.set(capability.id, node); else manageButtons.current.delete(capability.id); }} variant={selected ? "secondary" : "ghost"} size="sm" aria-label={t(`管理${capability.name}`, `Manage ${capability.name}`)} aria-pressed={selected} isDisabled={blocked} onPress={() => onRequest({ kind: "capability", id: capability.id })}>{t("管理", "Manage")}</Button><Dropdown><Button variant="ghost" size="sm" aria-label={t(`${capability.name}的更多操作`, `More actions for ${capability.name}`)} isDisabled={blocked}>{t("更多", "More")}</Button><Dropdown.Popover><Dropdown.Menu aria-label={t(`${capability.name}的操作`, `Actions for ${capability.name}`)} onAction={(key) => {
-                if (key === "test") openTest(capability);
-                if (key === "approve") void execute(`approve:${capability.id}`, () => kuloRest.patchImageCapability(capability.id, { allowTaskGeneration: !capability.allowTaskGeneration, expectedRevision: capability.revision, commandId: imageCommandId("approve") }));
-                if (key === "default") void execute(`default:${capability.id}`, () => kuloRest.patchImageCapability(capability.id, { isDefault: true, expectedRevision: capability.revision, commandId: imageCommandId("default") }));
-                if (key === "toggle") void execute(`toggle:${capability.id}`, () => kuloRest.patchImageCapability(capability.id, { enabled: !capability.enabled, expectedRevision: capability.revision, commandId: imageCommandId("toggle") }));
-                if (key === "remove") setRemoveTarget(capability);
-              }}><Dropdown.Item id="test" isDisabled={!capability.enabled} textValue={t("试生成", "Test generation")}>{t("试生成", "Test generation")}</Dropdown.Item><Dropdown.Item id="approve" isDisabled={!capability.enabled} textValue={capability.allowTaskGeneration ? t("取消自动生图", "Revoke task generation") : t("允许任务生图", "Allow task generation")}>{capability.allowTaskGeneration ? t("取消自动生图", "Revoke task generation") : t("允许任务生图", "Allow task generation")}</Dropdown.Item><Dropdown.Item id="default" isDisabled={capability.isDefault || !capability.enabled} textValue={t("设为默认", "Set as default")}>{t("设为默认", "Set as default")}</Dropdown.Item><Dropdown.Item id="toggle" textValue={capability.enabled ? t("停用", "Disable") : t("启用", "Enable")}>{capability.enabled ? t("停用", "Disable") : t("启用", "Enable")}</Dropdown.Item><Separator /><Dropdown.Item id="remove" textValue={t("移除", "Remove")}>{t("移除", "Remove")}</Dropdown.Item></Dropdown.Menu></Dropdown.Popover></Dropdown></div></Table.Cell>
-            </Table.Row>;
+  const onMenu = (cap: Cap, key: string) => {
+    if (key === "test") return setTest({ cap, prompt: t(TEST_PROMPT, "A cat eating an ice cream cone") });
+    if (key === "remove") return setRmTarget(cap);
+    const patch = key === "approve" ? { allowTaskGeneration: !cap.allowTaskGeneration } : key === "default" ? { isDefault: true } : { enabled: !cap.enabled };
+    void exec(`${key}:${cap.id}`, () => api.patchImageCapability(cap.id, { ...patch, expectedRevision: cap.revision, commandId: imageCommandId(key) }));
+  };
+  const headAct = (
+    <div className="flex items-center gap-2">
+      {p.onOpenModels && btn(t("模型设置", "Model settings"), p.onOpenModels, { isDisabled: blocked })}
+      {btn(t("添加图像模型", "Add image model"), () => onRequest(undefined, getAddImagePrompt()), { variant: "secondary", btnRef: addRef, isDisabled: blocked })}
+    </div>
+  );
+
+  return (
+    <div className="flex min-w-0 flex-col gap-6">
+      <SettingsSection title={t("图像模型", "Image models")} action={headAct}>
+        {act.error && <StatusAlert status="danger">{act.error}</StatusAlert>}
+        <SettingsTable
+          ariaLabel={t("图像模型列表", "Image models")} className="kulo-capabilities-table" wide
+          emptyState={emptyState({ hasData: !!ws, connected, loading: p.loading, error: p.error, emptyLabel: t("尚未添加图像模型", "No image models added") })}
+          columns={(
+            <TableCols cols={[
+              ["model", t("模型", "Model"), "primary", true], ["connection", t("服务连接", "Connection"), "detail"],
+              ["capabilities", t("能力", "Capabilities"), "capabilities"], ["status", t("状态", "Status"), "status"], ["actions", t("操作", "Actions"), "actions"],
+            ]} />
+          )}
+        >
+          {records.map((cap) => {
+            const conn = ws?.connections.find((i) => i.id === cap.connectionId);
+            const fmts = cap.formats.map((f) => f.toUpperCase()).join(" · ");
+            const detail = ws?.imageSetup?.providers.find((x) => x.id === conn?.credentialProviderId)?.name ?? conn?.name ?? "—";
+            const off = !cap.enabled;
+            const items: Array<[string, string, boolean?]> = [
+              ["test", t("试生成", "Test generation"), off],
+              ["approve", cap.allowTaskGeneration ? t("取消自动生图", "Revoke task generation") : t("允许任务生图", "Allow task generation"), off],
+              ["default", t("设为默认", "Set as default"), cap.isDefault || off],
+              ["toggle", off ? t("启用", "Enable") : t("停用", "Disable")],
+            ];
+            return (
+              <CapRow
+                key={cap.id} cap={cap} sub={cap.modelId} detail={detail} target={target}
+                err={cap.error ? imageActionError(new Error(cap.error)) : undefined}
+                disabled={blocked} btnRef={bindMapRef(rowRefs, cap.id)} onRequest={onRequest}
+                extra={(
+                  <Table.Cell className={cellCls("capabilities")}>
+                    <div className="kulo-settings-table-stack">
+                      <span className="text-sm">{cap.supportsEdit ? t("生图 · 编辑", "Generate · Edit") : t("生图", "Generate")}</span>
+                      {fmts && <span className="kulo-item-description">{fmts}</span>}
+                    </div>
+                  </Table.Cell>
+                )}
+                more={(
+                  <Dropdown>
+                    <Button variant="ghost" size="sm" aria-label={t(`${cap.name}的更多操作`, `More actions for ${cap.name}`)} isDisabled={blocked}>{t("更多", "More")}</Button>
+                    <Dropdown.Popover>
+                      <Dropdown.Menu aria-label={t(`${cap.name}的操作`, `Actions for ${cap.name}`)} onAction={(k) => onMenu(cap, String(k))}>
+                        {items.map(([id, lbl, dis]) => <Dropdown.Item key={id} id={id} isDisabled={dis} textValue={lbl}>{lbl}</Dropdown.Item>)}
+                        <Separator />
+                        <Dropdown.Item id="remove" textValue={t("移除", "Remove")}>{t("移除", "Remove")}</Dropdown.Item>
+                      </Dropdown.Menu>
+                    </Dropdown.Popover>
+                  </Dropdown>
+                )}
+              />
+            );
           })}
-        </Table.Body>
-      </Table.Content></Table.ScrollContainer></Table>
-    </SettingsSection>
-    {enabledRecords.length > 1 && <SettingsSection title={t("调用规则", "Selection rules")}>
-      <SettingsList label={t("图像模型调用规则", "Image model routing")}>
-        <div className="kulo-settings-list-row flex-wrap justify-between">
-          <span className="kulo-item-title">{workspace?.imageRouting?.mode === "default" ? t("优先使用默认图像模型", "Prefer the default image model") : t("按任务自动选择图像模型", "Choose an image model for each task")}</span>
-          <Button size="sm" variant="secondary" isDisabled={blocked} onPress={() => onRequest(undefined, getImageRoutingPrompt())}>{t("修改规则", "Edit rules")}</Button>
-        </div>
-      </SettingsList>
-    </SettingsSection>}
-    <ImageTestModal
-      capability={activeTestCapability}
-      prompt={testPrompt}
-      onPromptChange={setTestPrompt}
-      job={activeTestJob}
-      error={testError}
-      submitting={testSubmitting}
-      disabled={!connected || disabled}
-      onSubmit={() => void submitTest()}
-      onClose={closeTest}
-      onPreviewImage={setPreviewImage}
-    />
-    <AttachmentLightbox image={previewImage} onClose={() => setPreviewImage(null)} />
-    <ConfirmDialog open={Boolean(removeTarget)} title={t("移除图像模型？", "Remove image model?")} description={removeTarget?.name} confirmLabel={t("移除", "Remove")} status="danger" isPending={Boolean(busy)} onCancel={() => setRemoveTarget(undefined)} onConfirm={() => void confirmRemove()} />
-  </div>;
+        </SettingsTable>
+      </SettingsSection>
+      {records.filter((c) => c.enabled).length > 1 && (
+        <SettingsSection title={t("调用规则", "Selection rules")}>
+          <SettingsList label={t("图像模型调用规则", "Image model routing")}>
+            <div className="kulo-settings-list-row flex-wrap justify-between">
+              <span className="kulo-item-title">
+                {ws?.imageRouting?.mode === "default" ? t("优先使用默认图像模型", "Prefer the default image model") : t("按任务自动选择图像模型", "Choose an image model for each task")}
+              </span>
+              {btn(t("修改规则", "Edit rules"), () => onRequest(undefined, getImageRoutingPrompt()), { variant: "secondary", isDisabled: blocked })}
+            </div>
+          </SettingsList>
+        </SettingsSection>
+      )}
+      <ImageTestModal
+        capability={activeCap} prompt={test.prompt} job={activeJob} error={test.err} submitting={testBusy}
+        disabled={!connected || disabled} onPromptChange={(prompt) => patchTest({ prompt })}
+        onSubmit={submitTest} onClose={closeTest} onPreviewImage={setPreview}
+      />
+      <AttachmentLightbox image={preview} onClose={() => setPreview(null)} />
+      <ConfirmDialog
+        open={!!rmTarget} title={t("移除图像模型？", "Remove image model?")} description={rmTarget?.name}
+        confirmLabel={t("移除", "Remove")} status="danger" isPending={!!act.busy} onCancel={() => setRmTarget(undefined)}
+        onConfirm={() => {
+          if (!rmTarget) return;
+          const cap = rmTarget;
+          void exec(`remove:${cap.id}`, async () => {
+            await api.deleteImageCapability(cap.id, cap.revision, imageCommandId("remove"));
+            setRmTarget(undefined);
+            focusRow(cap.id);
+          });
+        }}
+      />
+    </div>
+  );
 }

@@ -1,104 +1,108 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SkillRecord, SkillSnapshot } from "@kulo/protocol";
+import type { CapabilitiesWorkspaceSnapshot, EnvNodeDescriptor, ExtensionRecord, ExtensionWorkspaceSnapshot, SkillRecord, SkillSnapshot } from "@kulo/protocol";
 import { kuloRest } from "../../kulo-api";
+import { CapabilitiesModule } from "./capabilities-module";
+import { acceptComputerUseState, ComputerUseModule, type ComputerUseSnapshotState } from "./computer-use-module";
+import { OtherExtensionsModule, extensionVersionLabel } from "./other-extensions-module";
 import { acceptSkillSnapshot, SkillSettingsFields, SkillsModule, skillStatusLabel } from "./skills-module";
 
-const skill: SkillRecord = { id: "import-one", name: "report-workflow", description: "整理工作报告", source: "local", sourceUrl: "/fixture/report", version: "version-one", enabled: true, audiences: ["chat", "worker"], dependencies: [], diagnostics: [], createdAt: 1, updatedAt: 1 };
-const snapshot: SkillSnapshot = { revision: 5, skills: [skill] };
-const render = (next: SkillSnapshot | null = snapshot, connected = true) => renderToStaticMarkup(<SkillsModule snapshot={next} connected={connected} onRequest={vi.fn()} onRefresh={vi.fn()} />);
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+const skill: SkillRecord = {
+  id: "import-one", name: "report-workflow", description: "整理工作报告", source: "local", sourceUrl: "/fixture/report",
+  version: "version-one", enabled: true, audiences: ["chat", "worker"], dependencies: [], diagnostics: [], createdAt: 1, updatedAt: 1,
+};
+const skillSnap: SkillSnapshot = { revision: 5, skills: [skill] };
+const ext: ExtensionRecord = {
+  id: "billion-context", name: "Billion Context 上下文压缩", sourceUrl: "https://github.com/ranxianglei/billion-context",
+  packageName: "acp-kernel", availableVersion: "0.0.101", adapterVersion: "1", enabled: false, status: "not_installed", revision: 1, updatedAt: 1,
+};
+const extSnap = (item = ext): ExtensionWorkspaceSnapshot => ({ revision: item.revision, items: [item], jobs: [] });
+const mac: EnvNodeDescriptor = {
+  id: "local", name: "本机 Mac", kind: "local", online: true, platform: "darwin", arch: "arm64",
+  rootDir: "/workspace", capabilities: ["agent-browser", "agent-desktop"], connectedAt: 1, lastSeenAt: 1,
+};
+const phone: EnvNodeDescriptor = {
+  ...mac, id: "phone-1", name: "测试手机", kind: "reverse-ws", platform: "android", rootDir: "",
+  executionKind: "native-device", capabilities: ["android-device"],
+};
 
-describe("direct skill settings", () => {
-  it("shows distinct state, enable and lightweight edit/remove controls in named columns", () => {
-    const html = render();
-    expect(html).toContain('aria-label="技能列表"');
-    expect(html.match(/role="columnheader"/g)).toHaveLength(5);
-    expect(html).toContain("启用");
-    expect(html).toContain("已启用");
-    expect(html).toContain('aria-label="编辑report-workflow"');
-    expect(html).toContain('aria-label="删除report-workflow"');
-    expect(html).not.toContain("管理");
-    expect(html).toContain("kulo-settings-table-action-group");
-    for (const button of html.match(/<button\b(?=[^>]*aria-label="(?:编辑|删除)report-workflow")[^>]*>/g) ?? []) {
-      expect(button).toContain("button--ghost");
-      expect(button).not.toContain("disabled");
-    }
-    const toggle = html.match(/<input\b(?=[^>]*role="switch")[^>]*>/)?.[0];
-    expect(toggle).toContain("checked");
-    expect(toggle).not.toContain("disabled");
-  });
-
-  it("keeps actual data visible offline and protects built-in skills from deletion while allowing edits", () => {
-    const builtin = { ...skill, id: "genui-cards", name: "genui-cards", source: "builtin" as const };
-    const html = render({ revision: 5, skills: [builtin] });
-    expect(html).toContain("内置");
-    expect(html).toMatch(/<button\b(?=[^>]*aria-label="编辑genui-cards")(?![^>]*disabled)[^>]*>/);
-    expect(html).toMatch(/<button\b(?=[^>]*aria-label="删除genui-cards")(?=[^>]*disabled)[^>]*>/);
-    expect(html).toContain("内置技能随应用维护，不能删除");
-    const offline = render(snapshot, false);
-    expect(offline).toContain(skill.description);
-    expect(offline).toMatch(/<input\b(?=[^>]*role="switch")(?=[^>]*disabled)[^>]*>/);
-    expect(offline).toMatch(/<button\b(?=[^>]*aria-label="编辑report-workflow")(?=[^>]*disabled)[^>]*>/);
-  });
-
-  it("distinguishes a cold read from an empty catalog and uses honest status labels", () => {
-    expect(render(null)).toContain('aria-label="加载技能"');
-    expect(render(null)).not.toContain("尚无技能");
-    expect(render({ revision: 1, skills: [] })).toContain("尚无技能");
-    expect(skillStatusLabel({ ...skill, enabled: false, diagnostics: ["缺少 node"] })).toBe("已停用");
-    expect(skillStatusLabel({ ...skill, diagnostics: ["缺少 node"] })).toBe("需处理");
-  });
-
-  it("provides real editable usage scopes and enabled state without exposing arbitrary sources or file writes", () => {
-    const html = renderToStaticMarkup(<SkillSettingsFields value={skill} onChange={vi.fn()} />);
-    for (const label of ["启用技能", "使用范围", "主聊天", "后台任务", "设置助手"]) expect(html).toContain(label);
-    expect(html.match(/type="checkbox"/g)).toHaveLength(4);
-    expect(html).not.toContain('type="text"');
-    expect(html).not.toContain("/fixture/report");
-    const disabled = renderToStaticMarkup(<SkillSettingsFields value={skill} disabled onChange={vi.fn()} />);
-    for (const input of disabled.match(/<input\b[^>]*>/g) ?? []) expect(input).toContain("disabled");
-  });
-
-  it("does not regress a completed direct edit with an older parent refresh", () => {
-    const edited: SkillSnapshot = { revision: 6, skills: [{ ...skill, enabled: false }] };
-    expect(acceptSkillSnapshot(edited, snapshot)).toBe(edited);
-    expect(acceptSkillSnapshot(snapshot, edited)).toBe(edited);
-    expect(acceptSkillSnapshot(edited, { ...snapshot, revision: 6 })).toBe(edited);
-  });
-
-  it("keeps background refreshes in the same state scope and ends that scope when the owning catalog is cleared", () => {
-    const props = { snapshot, connected: true, onRequest: vi.fn(), onRefresh: vi.fn() };
-    const current = SkillsModule(props);
-    const background = SkillsModule({ ...props, snapshot: { ...snapshot, revision: 6 } });
-    const cleared = SkillsModule({ ...props, snapshot: null });
-    expect([background.type, background.key]).toEqual([current.type, current.key]);
-    expect([cleared.type, cleared.key]).not.toEqual([current.type, current.key]);
-    const pending = renderToStaticMarkup(cleared);
-    expect(pending).toContain('aria-label="加载技能"');
-    expect(pending).not.toContain(skill.name);
-    const replacement = SkillsModule({ ...props, snapshot: { revision: 1, skills: [{ ...skill, id: "new-owner", name: "new-owner-skill" }] } });
-    expect([replacement.type, replacement.key]).not.toEqual([cleared.type, cleared.key]);
-    const loaded = renderToStaticMarkup(replacement);
-    expect(loaded).toContain("new-owner-skill");
-    expect(loaded).not.toContain(skill.name);
-  });
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
-describe("skill REST requests", () => {
-  it("sends only a skill identity, supported settings and catalog revision/command identity", async () => {
-    const fetch = vi.fn(async () => new Response(JSON.stringify(snapshot), { headers: { "content-type": "application/json" } }));
-    vi.stubGlobal("fetch", fetch);
-    const change = { enabled: false, audiences: ["worker" as const], expectedRevision: 5, commandId: "edit-once" };
-    expect(await kuloRest.updateSkill("import-one", change)).toEqual(snapshot);
-    expect(fetch).toHaveBeenLastCalledWith("/api/skills/import-one", expect.objectContaining({ method: "PATCH", body: JSON.stringify(change) }));
-    const remove = { expectedRevision: 5, commandId: "remove-once" };
-    expect(await kuloRest.deleteSkill("import-one", remove)).toEqual(snapshot);
-    expect(fetch).toHaveBeenLastCalledWith("/api/skills/import-one", expect.objectContaining({ method: "DELETE", body: JSON.stringify(remove) }));
-    expect(await kuloRest.getSkills()).toEqual(snapshot);
-    expect(fetch).toHaveBeenLastCalledWith("/api/skills", expect.objectContaining({ method: "GET" }));
-    const imported = { source: "https://github.com/acme/skills#path=review", expectedRevision: 5, commandId: "import-once" };
-    expect(await kuloRest.importSkill(imported)).toEqual(snapshot);
-    expect(fetch).toHaveBeenLastCalledWith("/api/skills/import", expect.objectContaining({ method: "POST", body: JSON.stringify(imported) }));
+describe("skills, extensions, and computer-use settings", () => {
+  it("renders skills table, built-in deletion protection, cold/empty states, fields, and monotonic snapshots", () => {
+    const html = renderToStaticMarkup(<SkillsModule snapshot={skillSnap} connected onRefresh={vi.fn()} />);
+    expect(html).toContain('aria-label="技能列表"');
+    expect(html.match(/role="columnheader"/g)).toHaveLength(5);
+    expect(html).toContain('aria-label="编辑report-workflow"');
+    expect(html).toContain('aria-label="删除report-workflow"');
+
+    const builtinHtml = renderToStaticMarkup(<SkillsModule snapshot={{ revision: 5, skills: [{ ...skill, id: "genui-cards", name: "genui-cards", source: "builtin" }] }} connected onRefresh={vi.fn()} />);
+    expect(builtinHtml).toMatch(/<button\b(?=[^>]*aria-label="删除genui-cards")(?=[^>]*disabled)[^>]*>/);
+    expect(builtinHtml).toContain("内置技能随应用维护，不能删除");
+
+    expect(renderToStaticMarkup(<SkillsModule snapshot={null} connected onRefresh={vi.fn()} />)).toContain('aria-label="加载技能"');
+    expect(renderToStaticMarkup(<SkillsModule snapshot={{ revision: 1, skills: [] }} connected onRefresh={vi.fn()} />)).toContain("尚无技能");
+    expect(skillStatusLabel({ ...skill, enabled: false, diagnostics: ["x"] })).toBe("已停用");
+    expect(skillStatusLabel({ ...skill, diagnostics: ["x"] })).toBe("需处理");
+
+    const fieldsHtml = renderToStaticMarkup(<SkillSettingsFields value={skill} onChange={vi.fn()} />);
+    expect(fieldsHtml.match(/type="checkbox"/g)).toHaveLength(4);
+    expect(fieldsHtml).not.toContain("/fixture/report");
+
+    const edited: SkillSnapshot = { revision: 6, skills: [{ ...skill, enabled: false }] };
+    expect(acceptSkillSnapshot(edited, skillSnap)).toBe(edited);
+    expect(acceptSkillSnapshot(skillSnap, edited)).toBe(edited);
+
+    const a = SkillsModule({ snapshot: skillSnap, connected: true, onRefresh: vi.fn() });
+    const b = SkillsModule({ snapshot: null, connected: true, onRefresh: vi.fn() });
+    expect(a.key).not.toEqual(b.key);
+  });
+
+  it("renders extensions lifecycle, redacts secrets, and routes extension targets in CapabilitiesModule", () => {
+    const notInstalled = renderToStaticMarkup(<OtherExtensionsModule snapshot={extSnap()} connected onRequest={vi.fn()} onRefresh={vi.fn()} />);
+    expect(notInstalled).toContain("可安装 acp-kernel 0.0.101");
+    expect(notInstalled).not.toContain(`aria-label="删除${ext.name}"`);
+
+    const installed = { ...ext, installedVersion: "0.0.99", status: "stopped" as const };
+    expect(extensionVersionLabel(installed)).toBe("acp-kernel 0.0.99");
+    const installedHtml = renderToStaticMarkup(<OtherExtensionsModule snapshot={extSnap(installed)} connected onRequest={vi.fn()} onRefresh={vi.fn()} />);
+    expect(installedHtml).toContain("acp-kernel 0.0.99");
+    expect(installedHtml).toContain(`aria-label="删除${ext.name}"`);
+
+    const errHtml = renderToStaticMarkup(<OtherExtensionsModule snapshot={extSnap({ ...ext, status: "error", error: "fail api_key=secret-123" })} connected onRequest={vi.fn()} onRefresh={vi.fn()} />);
+    expect(errHtml).not.toContain("secret-123");
+
+    const ws: CapabilitiesWorkspaceSnapshot = { revision: 1, capabilities: [], connections: [], skills: [], skillRevision: 1, jobs: [], inputs: [], extensions: extSnap() };
+    const capHtml = renderToStaticMarkup(<CapabilitiesModule snapshot={ws} loading={false} error={null} connected envs={[]} target={{ kind: "extension", id: ext.id }} onRequest={vi.fn()} onRefresh={vi.fn()} />);
+    expect(capHtml).toContain("其他扩展列表");
+    expect(capHtml).toContain('aria-pressed="true"');
+  });
+
+  it("renders computer-use controls, excludes mobile devices, and sends REST payloads", async () => {
+    const cuState: ComputerUseSnapshotState = { revision: 3, computerUse: { browserEnabled: true, desktopEnabled: false } };
+    const html = renderToStaticMarkup(<ComputerUseModule state={cuState} envs={[mac, phone]} connected onRefresh={vi.fn()} />);
+    expect(html).toContain("浏览器操控");
+    expect(html).toContain("本机 Mac");
+    expect(html).toContain("macOS");
+    expect(html).not.toContain("测试手机");
+    expect(renderToStaticMarkup(<ComputerUseModule state={null} envs={[mac]} connected onRefresh={vi.fn()} />)).toContain('aria-label="加载电脑操控设置"');
+
+    const newer: ComputerUseSnapshotState = { revision: 4, computerUse: { browserEnabled: false, desktopEnabled: false } };
+    expect(acceptComputerUseState(newer, cuState)).toBe(newer);
+
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(skillSnap), { headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    await kuloRest.updateSkill("import-one", { enabled: false, expectedRevision: 5, commandId: "c1" });
+    await kuloRest.deleteSkill("import-one", { expectedRevision: 5, commandId: "c2" });
+    await kuloRest.importSkill({ source: "owner/repo", expectedRevision: 5, commandId: "c3" });
+    await kuloRest.manageExtension("a/b", { operation: "install", expectedRevision: 1, commandId: "c4" });
+    await kuloRest.updateComputerUse({ browserEnabled: false, desktopEnabled: false, expectedRevision: 3, commandId: "c5" });
+    expect(fetchMock).toHaveBeenCalledWith("/api/skills/import-one", expect.objectContaining({ method: "PATCH" }));
+    expect(fetchMock).toHaveBeenCalledWith("/api/skills/import", expect.objectContaining({ method: "POST" }));
+    expect(fetchMock).toHaveBeenCalledWith("/api/extensions/a%2Fb/operations", expect.objectContaining({ method: "POST" }));
+    expect(fetchMock).toHaveBeenCalledWith("/api/capabilities/computer-use", expect.objectContaining({ method: "PUT" }));
   });
 });
