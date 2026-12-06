@@ -33,23 +33,16 @@ export function resolveKeyboardShortcut(event: ShortcutKeyLike, options: { platf
 
 export function isElementHiddenOrInert(element: Element): boolean {
   if (element.closest('[inert], [data-inert="true"], [hidden], [aria-hidden="true"]')) return true;
-  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
-    const style = window.getComputedStyle(element);
-    if (style.display === "none" || style.visibility === "hidden") return true;
-  }
-  return false;
+  if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") return false;
+  const style = window.getComputedStyle(element);
+  return style.display === "none" || style.visibility === "hidden";
 }
-
 export function hasBlockingOverlay(doc: Document | null | undefined = typeof document === "undefined" ? null : document, options?: { allowSelector?: string }): boolean {
   if (!doc) return false;
-  for (const node of doc.querySelectorAll(OVERLAY_SELECTOR)) {
-    if (isElementHiddenOrInert(node)) continue;
-    if (options?.allowSelector && (node.matches(options.allowSelector) || node.closest(options.allowSelector))) continue;
-    return true;
-  }
-  return false;
+  return Array.from(doc.querySelectorAll(OVERLAY_SELECTOR)).some(
+    (node) => !isElementHiddenOrInert(node) && (!options?.allowSelector || (!node.matches(options.allowSelector) && !node.closest(options.allowSelector))),
+  );
 }
-
 export function isEditableKeyboardTarget(target: EventTarget | null): target is HTMLElement {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
@@ -58,7 +51,6 @@ export function isEditableKeyboardTarget(target: EventTarget | null): target is 
   const role = target.getAttribute("role");
   return role === "textbox" || role === "combobox";
 }
-
 export function hasNonEmptyTextSelection(
   win: Window | null | undefined = typeof window === "undefined" ? null : window,
   doc: Document | null | undefined = typeof document === "undefined" ? null : document,
@@ -82,14 +74,10 @@ export function ShortcutSaveProvider({ children }: { children: ReactNode }) {
         return () => { entriesRef.current = entriesRef.current.filter((item) => item.id !== entry.id); };
       },
       trigger() {
-        for (let i = entriesRef.current.length - 1; i >= 0; i--) {
-          const entry = entriesRef.current[i]!;
-          if (entry.isActive()) {
-            entry.save();
-            return true;
-          }
-        }
-        return false;
+        const active = entriesRef.current.findLast((entry) => entry.isActive());
+        if (!active) return false;
+        active.save();
+        return true;
       },
     };
   }
@@ -109,5 +97,4 @@ export function useRegisterShortcutSave(containerRef: RefObject<HTMLElement | nu
     save: () => latestRef.current.onSave(),
   }), [registry, containerRef]);
 }
-
 export const useShortcutSaveTrigger = (): (() => boolean) => useContext(ShortcutSaveContext).trigger;

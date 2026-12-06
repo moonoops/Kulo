@@ -1,188 +1,180 @@
-import { memo, useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Dropdown, Input, Label, Separator, Tooltip } from "@heroui/react";
 import type { TopicSummary } from "@kulo/protocol";
+import { ConfirmDialog } from "../../components/confirm-dialog";
+import { StatusAlert } from "../../components/ui-primitives";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
+import type { KuloIconName } from "../../kulo-icons";
 import { KuloThinkingIndicator } from "../chat/thinking-indicator";
 import { localizeNeutralHealthSummary } from "../notifications/session-notification-format";
+import { focusEl, raf, type TopicActivityState, type TopicNotificationCounts } from "./use-topic-activity";
 
-export const localizeTopicPreview = (preview: string | undefined, translateFn?: (zh: string, en: string) => string) =>
-  localizeNeutralHealthSummary(preview, translateFn);
-
-export type TopicRowActivity = { running: boolean; queued: boolean; unread: boolean };
-
+export { focusEl, raf };
+export const localizeTopicPreview = localizeNeutralHealthSummary;
+export const icon = (name: KuloIconName, size = 16, cls?: string | true, filled?: boolean) => (
+  <KuloIcon name={name} size={size} className={cls === true ? "shrink-0 text-muted" : cls} filled={filled} />
+);
+export const navMenuItem = (id: string, label: string, lead?: ReactNode, text = label) => (
+  <Dropdown.Item id={id} textValue={text} className="kulo-navigation-menu-item">{lead}<Label className="kulo-navigation-menu-label">{label}</Label></Dropdown.Item>
+);
+export function ErrAlert(p: { msg?: ReactNode; title?: ReactNode; cls?: string; retry?: () => void; v?: "ghost" | "secondary" | "tertiary" }) {
+  const { t } = useI18n();
+  const act = p.retry && <Button size="sm" variant={p.v ?? "ghost"} onPress={p.retry}>{t("重试", "Retry")}</Button>;
+  return <StatusAlert status="danger" title={p.title} className={p.cls} action={act}>{p.msg}</StatusAlert>;
+}
+export function ModalActions(p: { busy: boolean; pending?: boolean; ok: boolean; label: string; onCancel: () => void; onSubmit: () => void }) {
+  const { t } = useI18n();
+  return <><Button variant="tertiary" isDisabled={p.busy} onPress={p.onCancel}>{t("取消", "Cancel")}</Button>
+    <Button isPending={p.pending ?? p.busy} isDisabled={!p.ok} onPress={p.onSubmit}>{p.label}</Button></>;
+}
+export function DeleteConfirmDialog(p: {
+  open: boolean; title: string; body: string; stop: boolean; confirmLabel: string;
+  busy: boolean; error?: string | null; onCancel: () => void; onConfirm: () => void; onCloseComplete?: () => void;
+}) {
+  const { t } = useI18n();
+  const extra = p.stop ? t("关联的未结束任务将取消。", "Unfinished tasks will be cancelled.") : "";
+  const desc = p.open ? <div className="flex flex-col gap-2"><span>{p.body}{extra}</span>{p.error && <span role="alert" className="text-danger">{p.error}</span>}</div> : undefined;
+  return (
+    <ConfirmDialog open={p.open} title={p.title} status="danger" isPending={p.busy} description={desc}
+      confirmLabel={p.stop ? t("停止任务并删除", "Stop tasks and delete") : p.confirmLabel} onCancel={p.onCancel} onConfirm={p.onConfirm} onCloseComplete={p.onCloseComplete} />
+  );
+}
+export type TopicRowActivity = TopicActivityState;
+export type TopicPatch = { title?: string; pinned?: boolean; archived?: boolean };
 export interface TopicRowProps {
   topic: TopicSummary; selected: boolean; attentionCount: number; failureCount?: number;
-  onSelect: (topicId: string) => void;
-  onPatch: (patch: { title?: string; pinned?: boolean; archived?: boolean }, topic: TopicSummary) => void;
-  onRequestDelete: (topic: TopicSummary) => void;
-  layout?: "topic" | "project"; activity?: TopicRowActivity;
+  onSelect: (topicId: string) => void; onPatch: (patch: TopicPatch, topic: TopicSummary) => void;
+  onRequestDelete: (topic: TopicSummary) => void; layout?: "topic" | "project"; activity?: TopicRowActivity;
 }
-
+export const topicRows = (
+  items: readonly TopicSummary[], notices: ReadonlyMap<string, TopicNotificationCounts>, act: Readonly<Record<string, TopicRowActivity>>,
+  selId: string, cbs: Pick<TopicRowProps, "onSelect" | "onPatch" | "onRequestDelete">, layout?: "topic" | "project",
+) => items.map((tp) => (
+  <TopicRow key={tp.id} layout={layout} topic={tp} selected={tp.id === selId} activity={act[tp.id]}
+    attentionCount={notices.get(tp.id)?.attentionCount ?? 0} failureCount={notices.get(tp.id)?.failureCount ?? 0} {...cbs} />
+));
+const QuickBtn = (p: { l: string; tip: string; ic: KuloIconName; pr?: boolean; off: boolean; on: () => void }) => (
+  <Tooltip delay={350} closeDelay={0} isDisabled={p.off}>
+    <Button isIconOnly size="sm" variant="ghost" className="kulo-topic-action kulo-topic-quick-action" aria-label={p.l} aria-pressed={p.pr} onPress={p.on}>{icon(p.ic)}</Button>
+    <Tooltip.Content placement="top">{p.tip}</Tooltip.Content>
+  </Tooltip>
+);
 const areTopicRowPropsEqual = (a: TopicRowProps, b: TopicRowProps) =>
-  a.topic === b.topic && a.selected === b.selected && a.attentionCount === b.attentionCount
-  && (a.failureCount ?? 0) === (b.failureCount ?? 0) && (a.layout ?? "topic") === (b.layout ?? "topic")
-  && a.onSelect === b.onSelect && a.onPatch === b.onPatch && a.onRequestDelete === b.onRequestDelete
-  && (a.activity === b.activity || (
-    Boolean(a.activity?.running) === Boolean(b.activity?.running)
-    && Boolean(a.activity?.queued) === Boolean(b.activity?.queued)
-    && Boolean(a.activity?.unread) === Boolean(b.activity?.unread)
-  ));
+  a.topic === b.topic && a.selected === b.selected && a.attentionCount === b.attentionCount && (a.failureCount ?? 0) === (b.failureCount ?? 0)
+  && (a.layout ?? "topic") === (b.layout ?? "topic") && a.onSelect === b.onSelect && a.onPatch === b.onPatch && a.onRequestDelete === b.onRequestDelete
+  && (a.activity === b.activity || (!!a.activity?.running === !!b.activity?.running && !!a.activity?.queued === !!b.activity?.queued && !!a.activity?.unread === !!b.activity?.unread));
 
 export const TopicRow = memo(function TopicRow({
-  topic, selected, attentionCount, failureCount = 0, onSelect, onPatch, onRequestDelete, layout = "topic", activity,
+  topic, selected, attentionCount: attn, failureCount: fail = 0, onSelect, onPatch, onRequestDelete, layout = "topic", activity: a,
 }: TopicRowProps) {
   const { t } = useI18n();
   const statusId = useId();
-  const [renaming, setRenaming] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [renameText, setRenameText] = useState(topic.title);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const selectionRef = useRef<HTMLButtonElement>(null);
-  const restoreSelectionFocus = useRef(false);
-  const renameComposingRef = useRef(false);
+  const [ren, setRen] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [txt, setTxt] = useState(topic.title);
+  const inRef = useRef<HTMLInputElement>(null);
+  const selRef = useRef<HTMLButtonElement>(null);
+  const refoc = useRef(false);
+  const comp = useRef(false);
 
-  const localizedTitle = localizeTopicPreview(topic.title, t);
-  const title = localizedTitle || t("新对话", "New conversation");
-  const pinLabel = topic.pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin");
-  const archiveLabel = topic.archived ? t("恢复话题", "Restore topic") : t("归档", "Archive");
-  const menuLabel = t(`${localizedTitle || "话题"}操作`, `${localizedTitle || "Topic"} actions`);
-
+  const loc = localizeTopicPreview(topic.title, t);
+  const ttl = loc || t("新对话", "New conversation");
+  const pin = topic.pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin");
+  const arch = topic.archived ? t("恢复话题", "Restore topic") : t("归档", "Archive");
+  const mLbl = t(`${loc || "话题"}操作`, `${loc || "Topic"} actions`);
   useLayoutEffect(() => {
-    if (!renaming) return;
-    setRenameText(topic.title);
-    requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
+    if (!ren) return;
+    setTxt(topic.title);
+    return raf(() => {
+      inRef.current?.focus();
+      inRef.current?.select();
     });
-  }, [renaming, topic.title]);
-
+  }, [ren, topic.title]);
   useLayoutEffect(() => {
-    if (renaming || !restoreSelectionFocus.current) return;
-    restoreSelectionFocus.current = false;
-    const frame = requestAnimationFrame(() => selectionRef.current?.focus({ preventScroll: true }));
-    return () => cancelAnimationFrame(frame);
-  }, [renaming]);
-
-  const finishRename = (commit: boolean, returnFocus = false) => {
-    renameComposingRef.current = false;
-    const val = renameText.trim();
-    if (returnFocus) restoreSelectionFocus.current = true;
-    setRenaming(false);
-    if (commit && val && val !== topic.title) onPatch({ title: val }, topic);
+    if (ren || !refoc.current) return;
+    refoc.current = false;
+    return raf(() => focusEl(selRef.current));
+  }, [ren]);
+  const done = (ok: boolean, focus = false) => {
+    comp.current = false;
+    const v = txt.trim();
+    if (focus) refoc.current = true;
+    setRen(false);
+    if (ok && v && v !== topic.title) onPatch({ title: v }, topic);
   };
-
-  const status = [
-    activity?.running ? t("正在处理", "Processing") : activity?.queued ? t("排队中", "Queued") : undefined,
-    failureCount > 0 ? t(`${failureCount} 项执行失败`, `${failureCount} failed`) : undefined,
-    activity?.unread ? t("有新进度", "New progress") : undefined,
-    attentionCount > 0 ? t(`${attentionCount} 项待处理`, `${attentionCount} need attention`) : undefined,
+  const st = [
+    a?.running ? t("正在处理", "Processing") : a?.queued ? t("排队中", "Queued") : "",
+    fail > 0 ? t(`${fail} 项执行失败`, `${fail} failed`) : "",
+    a?.unread ? t("有新进度", "New progress") : "",
+    attn > 0 ? t(`${attn} 项待处理`, `${attn} need attention`) : "",
   ].filter(Boolean).join("，");
-  const notice = failureCount > 0 ? "failed" : attentionCount > 0 ? "attention" : activity?.unread ? "unread" : undefined;
-
-  const onMenuAction = (key: unknown) => {
-    if (key === "rename") setRenaming(true);
-    else if (key === "pin") onPatch({ pinned: !topic.pinned }, topic);
-    else if (key === "archive") onPatch({ archived: !topic.archived }, topic);
-    else if (key === "delete") onRequestDelete(topic);
+  const nt = fail > 0 ? "failed" : attn > 0 ? "attention" : a?.unread ? "unread" : undefined;
+  const archIc: KuloIconName = topic.archived ? "unarchive" : "archive";
+  const acts: Record<string, () => void> = {
+    rename: () => setRen(true), pin: () => onPatch({ pinned: !topic.pinned }, topic),
+    archive: () => onPatch({ archived: !topic.archived }, topic), delete: () => onRequestDelete(topic),
   };
-
-  return (
-    <div
-      data-topic-layout={layout} data-topic-id={topic.id} data-selected={selected || undefined}
-      data-renaming={renaming || undefined} data-menu-open={menuOpen || undefined}
-      data-pinned={topic.pinned || undefined} data-action-count={topic.master ? 2 : 3}
-      className="kulo-navigation-row kulo-topic-row"
-      onDoubleClick={(e) => {
-        if (renaming || (e.target instanceof Element && e.target.closest(".kulo-topic-action-bar"))) return;
-        setRenaming(true);
-      }}
-      onContextMenu={(e) => {
-        if (renaming) return;
-        e.preventDefault();
-        setMenuOpen(true);
-      }}
-    >
-      {renaming ? (
-        <div className="flex min-w-0 flex-1 items-center px-1">
-          <Input
-            variant="primary" ref={inputRef} value={renameText} maxLength={120} className="kulo-topic-rename min-w-0 flex-1"
-            aria-label={layout === "project" ? t("重命名会话", "Rename conversation") : t("重命名话题", "Rename topic")}
-            onChange={(e) => setRenameText(e.target.value)} onClick={(e) => e.stopPropagation()} onBlur={() => finishRename(true)}
-            onCompositionStart={() => { renameComposingRef.current = true; }}
-            onCompositionEnd={() => { renameComposingRef.current = false; }}
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (e.nativeEvent.isComposing || renameComposingRef.current || e.keyCode === 229) return;
-              if (e.key === "Enter" || e.key === "Escape") {
-                e.preventDefault();
-                finishRename(e.key === "Enter", true);
-              }
-            }}
-          />
-        </div>
-      ) : (
-        <>
-          <Button ref={selectionRef} variant="ghost" className="kulo-topic-select" aria-label={title} aria-describedby={status ? statusId : undefined} aria-current={selected ? "page" : undefined} onPress={() => onSelect(topic.id)}>
-            <span className="kulo-topic-label">
-              <span className="min-w-0 truncate" title={title}>{title}</span>
-              {topic.pinned && <KuloIcon name="pin" size={12} className="kulo-topic-pinned shrink-0 text-muted" />}
-            </span>
-            <span id={status ? statusId : undefined} role={status ? "img" : undefined} aria-label={status || undefined} title={status || undefined} aria-hidden={status ? undefined : true} className="kulo-topic-state">
-              <span className="kulo-topic-state-slot" data-state-slot="execution" aria-hidden="true">
-                {activity?.running ? <KuloThinkingIndicator size="compact" decorative /> : activity?.queued ? <KuloIcon name="schedule" size={12} /> : null}
-              </span>
-              <span className="kulo-topic-state-slot" data-state-slot="notice" data-notice={notice} aria-hidden="true">
-                {notice === "failed" ? <KuloIcon name="error" size={12} className="kulo-topic-failure" />
-                  : notice === "attention" ? <span className="kulo-topic-attention">{attentionCount > 9 ? "9+" : attentionCount}</span>
-                  : notice === "unread" ? <span className="kulo-topic-unread" /> : null}
-              </span>
-            </span>
-          </Button>
-          <div className="kulo-topic-action-bar">
-            <Tooltip delay={350} closeDelay={0} isDisabled={menuOpen}>
-              <Button type="button" isIconOnly size="sm" variant="ghost" className="kulo-topic-action kulo-topic-quick-action" aria-label={topic.pinned ? t(`取消置顶：${title}`, `Unpin: ${title}`) : t(`置顶：${title}`, `Pin: ${title}`)} aria-pressed={Boolean(topic.pinned)} onPress={() => onPatch({ pinned: !topic.pinned }, topic)}>
-                <KuloIcon name="pin" size={16} />
-              </Button>
-              <Tooltip.Content placement="top">{pinLabel}</Tooltip.Content>
-            </Tooltip>
-            {!topic.master && (
-              <Tooltip delay={350} closeDelay={0} isDisabled={menuOpen}>
-                <Button type="button" isIconOnly size="sm" variant="ghost" className="kulo-topic-action kulo-topic-quick-action" aria-label={topic.archived ? t(`恢复话题：${title}`, `Restore topic: ${title}`) : t(`归档：${title}`, `Archive: ${title}`)} onPress={() => onPatch({ archived: !topic.archived }, topic)}>
-                  <KuloIcon name={topic.archived ? "unarchive" : "archive"} size={16} />
-                </Button>
-                <Tooltip.Content placement="top">{archiveLabel}</Tooltip.Content>
-              </Tooltip>
-            )}
-            <Dropdown isOpen={menuOpen} onOpenChange={setMenuOpen}>
-              <Button type="button" isIconOnly size="sm" variant="ghost" aria-label={menuLabel} className="kulo-topic-action kulo-topic-actions">
-                <KuloIcon name="more" size={16} />
-              </Button>
-              <Dropdown.Popover placement="bottom end">
-                <Dropdown.Menu className="kulo-navigation-menu" aria-label={menuLabel} onAction={onMenuAction}>
-                  <Dropdown.Item id="rename" textValue={t("重命名", "Rename")} className="kulo-navigation-menu-item">
-                    <KuloIcon name="edit" size={16} /><Label className="kulo-navigation-menu-label">{t("重命名", "Rename")}</Label>
-                  </Dropdown.Item>
-                  <Dropdown.Item id="pin" textValue={pinLabel} className="kulo-navigation-menu-item">
-                    <KuloIcon name="pin" size={16} /><Label className="kulo-navigation-menu-label">{pinLabel}</Label>
-                  </Dropdown.Item>
-                  {!topic.master && (
-                    <>
-                      <Dropdown.Item id="archive" textValue={archiveLabel} className="kulo-navigation-menu-item">
-                        <KuloIcon name={topic.archived ? "unarchive" : "archive"} size={16} /><Label className="kulo-navigation-menu-label">{archiveLabel}</Label>
-                      </Dropdown.Item>
-                      <Separator />
-                      <Dropdown.Item id="delete" textValue={t("删除", "Delete")} className="kulo-navigation-menu-item">
-                        <KuloIcon name="delete" size={16} /><Label className="kulo-navigation-menu-label">{t("删除", "Delete")}</Label>
-                      </Dropdown.Item>
-                    </>
-                  )}
-                </Dropdown.Menu>
-              </Dropdown.Popover>
-            </Dropdown>
-          </div>
-        </>
-      )}
+  const notice = nt === "failed" ? icon("error", 12, "kulo-topic-failure")
+    : nt === "attention" ? <span className="kulo-topic-attention">{attn > 9 ? "9+" : attn}</span>
+    : nt === "unread" ? <span className="kulo-topic-unread" /> : null;
+  const menu = (
+    <Dropdown isOpen={open} onOpenChange={setOpen}>
+      <Button isIconOnly size="sm" variant="ghost" aria-label={mLbl} className="kulo-topic-action kulo-topic-actions">{icon("more")}</Button>
+      <Dropdown.Popover placement="bottom end">
+        <Dropdown.Menu className="kulo-navigation-menu" aria-label={mLbl} onAction={(k) => acts[String(k)]?.()}>
+          {navMenuItem("rename", t("重命名", "Rename"), icon("edit"))}
+          {navMenuItem("pin", pin, icon("pin"))}
+          {!topic.master && navMenuItem("archive", arch, icon(archIc))}
+          {!topic.master && <Separator />}
+          {!topic.master && navMenuItem("delete", t("删除", "Delete"), <KuloIcon name="delete" size={16} />)}
+        </Dropdown.Menu>
+      </Dropdown.Popover>
+    </Dropdown>
+  );
+  const body = ren ? (
+    <div className="flex min-w-0 flex-1 items-center px-1">
+      <Input variant="primary" ref={inRef} value={txt} maxLength={120} className="kulo-topic-rename min-w-0 flex-1"
+        aria-label={layout === "project" ? t("重命名会话", "Rename conversation") : t("重命名话题", "Rename topic")}
+        onChange={(e) => setTxt(e.target.value)} onClick={(e) => e.stopPropagation()} onBlur={() => done(true)}
+        onCompositionStart={() => { comp.current = true; }} onCompositionEnd={() => { comp.current = false; }}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.nativeEvent.isComposing || comp.current || e.keyCode === 229) return;
+          if (e.key === "Enter" || e.key === "Escape") {
+            e.preventDefault();
+            done(e.key === "Enter", true);
+          }
+        }} />
     </div>
+  ) : (
+    <>
+      <Button ref={selRef} variant="ghost" className="kulo-topic-select" aria-label={ttl} aria-describedby={st ? statusId : undefined}
+        aria-current={selected ? "page" : undefined} onPress={() => onSelect(topic.id)}>
+        <span className="kulo-topic-label"><span className="min-w-0 truncate" title={ttl}>{ttl}</span>{topic.pinned && icon("pin", 12, "kulo-topic-pinned shrink-0 text-muted")}</span>
+        <span id={st ? statusId : undefined} role={st ? "img" : undefined} aria-label={st || undefined} title={st || undefined} aria-hidden={!st || undefined} className="kulo-topic-state">
+          <span className="kulo-topic-state-slot" data-state-slot="execution" aria-hidden="true">
+            {a?.running ? <KuloThinkingIndicator size="compact" decorative /> : a?.queued ? icon("schedule", 12) : null}
+          </span>
+          <span className="kulo-topic-state-slot" data-state-slot="notice" data-notice={nt} aria-hidden="true">{notice}</span>
+        </span>
+      </Button>
+      <div className="kulo-topic-action-bar">
+        <QuickBtn ic="pin" tip={pin} pr={!!topic.pinned} off={open} l={t(`${pin}：${ttl}`, `${pin}: ${ttl}`)} on={acts.pin!} />
+        {!topic.master && <QuickBtn ic={archIc} tip={arch} off={open} l={t(`${arch}：${ttl}`, `${arch}: ${ttl}`)} on={acts.archive!} />}
+        {menu}
+      </div>
+    </>
+  );
+  return (
+    <div data-topic-layout={layout} data-topic-id={topic.id} data-selected={selected || undefined} data-renaming={ren || undefined}
+      data-menu-open={open || undefined} data-pinned={topic.pinned || undefined} data-action-count={topic.master ? 2 : 3}
+      className="kulo-navigation-row kulo-topic-row"
+      onDoubleClick={(e) => { if (!ren && !(e.target instanceof Element && e.target.closest(".kulo-topic-action-bar"))) setRen(true); }}
+      onContextMenu={(e) => {
+        if (ren) return;
+        e.preventDefault();
+        setOpen(true);
+      }}>{body}</div>
   );
 }, areTopicRowPropsEqual);

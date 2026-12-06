@@ -5,218 +5,185 @@ import type * as P from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
 import { apiRequest } from "../../kulo-api-rest";
 import { useI18n } from "../../kulo-i18n";
+import { formatRedactedError } from "../../lib/async-hooks";
 import "./genui.css";
 
-const DEFAULT_HEIGHT = 280;
-const MIN_HEIGHT = 160;
-const MAX_HEIGHT = 640;
-
+type Sess = P.McpAppViewSession;
+type Res = P.McpAppResourcePayload;
+type Sig = AbortSignal;
+const DEFAULT_H = 280;
+const API = "/api/mcp-apps/";
+const N = "ui/notifications/";
+const IDLE = { ld: false, err: null as string | null, s: null as Sess | null, r: null as Res | null, h: DEFAULT_H };
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 export interface McpAppFrameApi {
-  getConfig(signal?: AbortSignal): Promise<P.McpAppSandboxConfig>;
-  createView(body: P.McpAppCreateViewRequest, signal?: AbortSignal): Promise<{ view: P.McpAppViewSession }>;
-  readResource(body: P.McpAppReadResourceRequest, signal?: AbortSignal): Promise<{ resource: P.McpAppResourcePayload }>;
-  callTool(body: P.McpAppToolCallRequest, signal?: AbortSignal): Promise<{ call: P.McpAppToolCallResponse }>;
+  getConfig(signal?: Sig): Promise<P.McpAppSandboxConfig>;
+  createView(body: P.McpAppCreateViewRequest, signal?: Sig): Promise<{ view: Sess }>;
+  readResource(body: P.McpAppReadResourceRequest, signal?: Sig): Promise<{ resource: Res }>;
+  callTool(body: P.McpAppToolCallRequest, signal?: Sig): Promise<{ call: P.McpAppToolCallResponse }>;
   closeView(viewId: string): Promise<{ closed: boolean }>;
 }
-
+const postApi = <T,>(path: string, body: unknown, signal?: Sig) => apiRequest<T>(`${API}${path}`, { method: "POST", body, signal });
+const closeView = (api: Pick<McpAppFrameApi, "closeView">, id?: string) => { if (id) void api.closeView(id).catch(() => undefined); };
 export const mcpAppRestApi: McpAppFrameApi = {
-  getConfig: (signal) => apiRequest<P.McpAppSandboxConfig>("/api/mcp-apps/config", { signal }),
-  createView: (body, signal) => apiRequest<{ view: P.McpAppViewSession }>("/api/mcp-apps/views", { method: "POST", body, signal }),
-  readResource: (body, signal) => apiRequest<{ resource: P.McpAppResourcePayload }>("/api/mcp-apps/resource", { method: "POST", body, signal }),
-  callTool: (body, signal) => apiRequest<{ call: P.McpAppToolCallResponse }>("/api/mcp-apps/call", { method: "POST", body, signal }),
-  closeView: (viewId) => apiRequest<{ closed: boolean }>(`/api/mcp-apps/views/${encodeURIComponent(viewId)}`, { method: "DELETE" }),
+  getConfig: (signal) => apiRequest(`${API}config`, { signal }),
+  createView: (body, signal) => postApi("views", body, signal),
+  readResource: (body, signal) => postApi("resource", body, signal),
+  callTool: (body, signal) => postApi("call", body, signal),
+  closeView: (id) => apiRequest(`${API}views/${encodeURIComponent(id)}`, { method: "DELETE" }),
 };
-
-const listeners = new Set<() => void>();
-let activeFrameKey: string | null = null;
-const setActiveFrameKey = (next: string | null) => {
-  if (activeFrameKey === next) return;
-  activeFrameKey = next;
-  for (const fn of listeners) fn();
+const ls = new Set<() => void>();
+let curKey: string | null = null;
+const setKey = (next: string | null) => {
+  if (curKey === next) return;
+  curKey = next;
+  ls.forEach((fn) => fn());
 };
 export const activeMcpAppFrameManager = {
-  getActiveKey: () => activeFrameKey,
-  activate: (key: string) => setActiveFrameKey(key),
-  deactivate: (key: string) => { if (activeFrameKey === key) setActiveFrameKey(null); },
-  deactivateAll: () => setActiveFrameKey(null),
+  getActiveKey: () => curKey, activate: (k: string) => setKey(k),
+  deactivate: (k: string) => { if (curKey === k) setKey(null); }, deactivateAll: () => setKey(null),
   subscribe: (fn: () => void) => {
-    listeners.add(fn);
-    return () => { listeners.delete(fn); };
+    ls.add(fn);
+    return () => { ls.delete(fn); };
   },
 };
-
-export function isValidCrossOriginSandboxUrl(sandboxUrl: string, sandboxOrigin: string, hostOrigin = typeof window !== "undefined" ? window.location?.origin : undefined): boolean {
+const mgr = activeMcpAppFrameManager;
+export function isValidCrossOriginSandboxUrl(sandboxUrl: string, sandboxOrigin: string, hostOrigin = typeof window < "u" ? window.location?.origin : undefined) {
   try {
-    const url = new URL(sandboxUrl);
-    const origin = new URL(sandboxOrigin);
-    return (url.protocol === "http:" || url.protocol === "https:") && url.origin === origin.origin && !url.search && !url.hash && (!hostOrigin || url.origin !== hostOrigin);
+    const u = new URL(sandboxUrl);
+    return (u.protocol === "http:" || u.protocol === "https:") && u.origin === new URL(sandboxOrigin).origin && !u.search && !u.hash && (!hostOrigin || u.origin !== hostOrigin);
   } catch { return false; }
 }
-
-export const clampMcpAppFrameHeight = (value: unknown) =>
-  typeof value === "number" && Number.isFinite(value) ? Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Math.round(value))) : DEFAULT_HEIGHT;
-
+export const clampMcpAppFrameHeight = (v: unknown) =>
+  typeof v === "number" && Number.isFinite(v) ? Math.max(160, Math.min(640, Math.round(v))) : DEFAULT_H;
 export interface McpAppHostMessageHandlerOptions {
-  session: P.McpAppViewSession; resource: P.McpAppResourcePayload; api: Pick<McpAppFrameApi, "callTool">;
+  session: Sess; resource: Res; api: Pick<McpAppFrameApi, "callTool">;
   getTargetWindow: () => { postMessage(message: unknown, targetOrigin: string): void } | null | undefined;
   isSessionStillActive: () => boolean; onResize: (height: number) => void; formatCallError?: (cause: unknown) => string;
 }
-
-export function createMcpAppHostMessageHandler(options: McpAppHostMessageHandlerOptions) {
-  const { session, resource, api, getTargetWindow, isSessionStillActive, onResize } = options;
-  let resourceSent = false;
-  let toolResultSent = false;
-  const post = (payload: Record<string, unknown>) => getTargetWindow()?.postMessage({ jsonrpc: "2.0", ...payload }, session.sandboxOrigin);
-
-  return (event: Pick<MessageEvent, "origin" | "source" | "data">) => {
-    const target = getTargetWindow();
-    if (event.origin !== session.sandboxOrigin || !target || event.source !== target) return;
-    const msg = event.data as { jsonrpc?: unknown; id?: string | number; method?: unknown; params?: Record<string, unknown> } | null;
-    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return;
-
-    if (msg.method === "ui/notifications/sandbox-proxy-ready") {
-      if (resourceSent) return;
-      resourceSent = true;
-      return post({ method: "ui/notifications/sandbox-resource-ready", params: { html: resource.html, ...(resource.csp ? { csp: resource.csp } : {}) } });
-    }
-    if (msg.method === "ui/initialize" && msg.id !== undefined) {
-      return post({
-        id: msg.id,
-        result: { protocolVersion: MCP_APP_PROTOCOL_VERSION, hostInfo: { name: "Kulo", version: KULO_VERSION }, hostCapabilities: { serverTools: {} }, hostContext: { displayMode: "inline", availableDisplayModes: ["inline"] } },
-      });
-    }
-    if (msg.method === "ui/notifications/initialized") {
-      if (!toolResultSent && session.initialToolResult) {
-        toolResultSent = true;
-        post({ method: "ui/notifications/tool-result", params: session.initialToolResult });
+export function createMcpAppHostMessageHandler({ session: s, resource: r, api, getTargetWindow: getWin, isSessionStillActive: isAlive, onResize, formatCallError: fmtErr }: McpAppHostMessageHandlerOptions) {
+  const sent = { r: false, t: false };
+  const post = (p: Record<string, unknown>) => getWin()?.postMessage({ jsonrpc: "2.0", ...p }, s.sandboxOrigin);
+  return (ev: Pick<MessageEvent, "origin" | "source" | "data">) => {
+    const win = getWin();
+    const m = ev.data;
+    if (ev.origin !== s.sandboxOrigin || !win || ev.source !== win || !isObj(m) || m.jsonrpc !== "2.0" || typeof m.method !== "string") return;
+    const { id, method: md, params } = m as { id?: string | number; method: string; params?: Record<string, unknown> };
+    const err = (code: number, message: string) => post({ id, error: { code, message } });
+    if (md === `${N}sandbox-proxy-ready`) {
+      if (!sent.r) {
+        sent.r = true;
+        post({ method: `${N}sandbox-resource-ready`, params: { html: r.html, ...(r.csp && { csp: r.csp }) } });
       }
-      return;
-    }
-    if (msg.method === "ui/notifications/size-changed") return onResize(clampMcpAppFrameHeight(msg.params?.height));
-    if (msg.method === "tools/call" && msg.id !== undefined) {
-      const callId = msg.id;
-      const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
-      const raw = msg.params?.arguments;
-      const args = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
-      void api.callTool({ viewId: session.viewId, toolName, ...(args ? { arguments: args } : {}) }).then(
-        ({ call }) => { if (isSessionStillActive()) post({ id: callId, result: call.result }); },
-        (cause: unknown) => {
-          if (!isSessionStillActive()) return;
-          const rawMsg = options.formatCallError ? options.formatCallError(cause) : cause instanceof Error ? cause.message : "Read-only tool call failed";
-          post({ id: callId, error: { code: -32000, message: redactSensitiveText(rawMsg) } });
-        },
+    } else if (md === "ui/initialize" && id !== undefined) {
+      post({ id, result: { protocolVersion: MCP_APP_PROTOCOL_VERSION, hostInfo: { name: "Kulo", version: KULO_VERSION }, hostCapabilities: { serverTools: {} }, hostContext: { displayMode: "inline", availableDisplayModes: ["inline"] } } });
+    } else if (md === `${N}initialized`) {
+      if (!sent.t && s.initialToolResult) {
+        sent.t = true;
+        post({ method: `${N}tool-result`, params: s.initialToolResult });
+      }
+    } else if (md === `${N}size-changed`) onResize(clampMcpAppFrameHeight(params?.height));
+    else if (md === "tools/call" && id !== undefined) {
+      const a = params?.arguments;
+      void api.callTool({ viewId: s.viewId, toolName: typeof params?.name === "string" ? params.name : "", ...(isObj(a) && { arguments: a }) }).then(
+        ({ call }) => { if (isAlive()) post({ id, result: call.result }); },
+        (c: unknown) => { if (isAlive()) err(-32000, fmtErr ? redactSensitiveText(fmtErr(c)) : formatRedactedError(c, "Read-only tool call failed")); },
       );
-      return;
-    }
-    if (msg.id !== undefined) post({ id: msg.id, error: { code: -32601, message: "Method not supported in read-only inline MCP App" } });
+    } else if (id !== undefined) err(-32601, "Method not supported in read-only inline MCP App");
   };
 }
-
 export interface McpAppFrameProps {
   partId: string; mcpApp: P.McpAppInlineMeta; fallbackText: string; connected?: boolean; conversationKey?: string; api?: McpAppFrameApi;
 }
-
-export function McpAppFrame({ partId, mcpApp, fallbackText, connected = true, conversationKey = "root", api = mcpAppRestApi }: McpAppFrameProps) {
+export function McpAppFrame({ partId, mcpApp, fallbackText: fb, connected = true, conversationKey = "root", api = mcpAppRestApi }: McpAppFrameProps) {
   const { t } = useI18n();
-  const frameKey = `${conversationKey}:${partId}`;
-  const isActive = useSyncExternalStore(activeMcpAppFrameManager.subscribe, activeMcpAppFrameManager.getActiveKey, () => null) === frameKey;
-  const [viewState, setViewState] = useState<{ loading: boolean; error: string | null; session: P.McpAppViewSession | null; resource: P.McpAppResourcePayload | null }>({ loading: false, error: null, session: null, resource: null });
-  const [frameHeight, setFrameHeight] = useState(DEFAULT_HEIGHT);
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const sessionRef = useRef<P.McpAppViewSession | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-
-  const teardown = useCallback((nextError?: string | null) => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    const current = sessionRef.current;
-    sessionRef.current = null;
-    setViewState((prev) => ({ loading: false, error: nextError === undefined ? prev.error : nextError, session: null, resource: null }));
-    if (current) void api.closeView(current.viewId).catch(() => undefined);
+  const { connectionId, connectionName: name, resourceUri, toolName, title: ttl, resultRef, connectionRevision: expectedRevision } = mcpApp;
+  const key = `${conversationKey}:${partId}`;
+  const active = useSyncExternalStore(mgr.subscribe, mgr.getActiveKey, () => null) === key;
+  const [{ ld, err, s: sess, r: res, h }, setSt] = useState(IDLE);
+  const fRef = useRef<HTMLIFrameElement | null>(null);
+  const ctl = useRef<{ s: Sess | null; a: AbortController | null }>({ s: null, a: null });
+  const teardown = useCallback((e?: string | null) => {
+    const cur = ctl.current;
+    cur.a?.abort();
+    ctl.current = { s: null, a: null };
+    setSt((p) => ({ ...IDLE, err: e === undefined ? p.err : e }));
+    closeView(api, cur.s?.viewId);
   }, [api]);
-
   useEffect(() => () => {
-    activeMcpAppFrameManager.deactivate(frameKey);
+    mgr.deactivate(key);
     teardown();
-  }, [frameKey, teardown]);
-
+  }, [key, teardown]);
   useEffect(() => {
-    if (!isActive || !connected) {
-      if (isActive) activeMcpAppFrameManager.deactivate(frameKey);
+    if (!active || !connected) {
+      if (active) mgr.deactivate(key);
       teardown();
       return;
     }
-    let alive = true;
     const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    setViewState({ loading: true, error: null, session: null, resource: null });
-    setFrameHeight(DEFAULT_HEIGHT);
-
+    const sig = ctrl.signal;
+    ctl.current.a = ctrl;
+    setSt({ ...IDLE, ld: true });
     void (async () => {
       try {
-        const { view } = await api.createView({
-          connectionId: mcpApp.connectionId, resourceUri: mcpApp.resourceUri, toolName: mcpApp.toolName,
-          ...(mcpApp.title ? { title: mcpApp.title } : {}), ...(mcpApp.resultRef ? { resultRef: mcpApp.resultRef } : {}),
-          expectedRevision: mcpApp.connectionRevision,
-        }, ctrl.signal);
-        if (!alive || ctrl.signal.aborted) return void api.closeView(view.viewId).catch(() => undefined);
+        const { view } = await api.createView({ connectionId, resourceUri, toolName, ...(ttl && { title: ttl }), ...(resultRef && { resultRef }), expectedRevision }, sig);
+        if (sig.aborted) return closeView(api, view.viewId);
         if (!isValidCrossOriginSandboxUrl(view.sandboxUrl, view.sandboxOrigin)) {
-          void api.closeView(view.viewId).catch(() => undefined);
+          closeView(api, view.viewId);
           throw new Error(t("沙箱代理地址不是有效的异源回环地址。", "Sandbox proxy URL is not a valid cross-origin address."));
         }
-        sessionRef.current = view;
-        const { resource } = await api.readResource({ viewId: view.viewId, uri: view.resourceUri }, ctrl.signal);
-        if (!alive || ctrl.signal.aborted) return void api.closeView(view.viewId).catch(() => undefined);
-        setViewState({ loading: false, error: null, session: view, resource });
-      } catch (cause) {
-        if (alive && !ctrl.signal.aborted) teardown(redactSensitiveText(cause instanceof Error ? cause.message : t("无法加载只读视图", "Unable to load read-only view")));
+        ctl.current.s = view;
+        const { resource } = await api.readResource({ viewId: view.viewId, uri: view.resourceUri }, sig);
+        if (sig.aborted) return closeView(api, view.viewId);
+        setSt((p) => ({ ...p, ld: false, err: null, s: view, r: resource }));
+      } catch (c) {
+        if (!sig.aborted) teardown(formatRedactedError(c, t("无法加载只读视图", "Unable to load read-only view")));
       }
     })();
-
-    return () => {
-      alive = false;
-      ctrl.abort();
-    };
-  }, [isActive, connected, frameKey, mcpApp, api, t, teardown]);
-
+    return () => ctrl.abort();
+  }, [active, connected, key, mcpApp, api, t, teardown]);
   useEffect(() => {
-    const { session, resource } = viewState;
-    if (!isActive || !session || !resource) return;
-    const handleMessage = createMcpAppHostMessageHandler({
-      session, resource, api, getTargetWindow: () => iframeRef.current?.contentWindow,
-      isSessionStillActive: () => sessionRef.current?.viewId === session.viewId, onResize: setFrameHeight,
-      formatCallError: (cause) => (cause instanceof Error ? cause.message : t("只读工具调用失败", "Read-only tool call failed")),
+    if (!active || !sess || !res) return;
+    const onMsg = createMcpAppHostMessageHandler({
+      session: sess, resource: res, api, getTargetWindow: () => fRef.current?.contentWindow,
+      isSessionStillActive: () => ctl.current.s?.viewId === sess.viewId,
+      onResize: (nh) => setSt((p) => ({ ...p, h: nh })),
+      formatCallError: (c) => (c instanceof Error ? c.message : t("只读工具调用失败", "Read-only tool call failed")),
     });
-    window.addEventListener("message", handleMessage);
-    return () => window.removeEventListener("message", handleMessage);
-  }, [isActive, viewState.session, viewState.resource, api, t]);
-
-  const displayTitle = mcpApp.title?.trim() || mcpApp.toolName;
-  const toggleView = () => {
-    setViewState((prev) => ({ ...prev, error: null }));
-    if (isActive) {
-      activeMcpAppFrameManager.deactivate(frameKey);
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [active, sess, res, api, t]);
+  const title = ttl?.trim() || toolName;
+  const label = `${name} · ${title}`;
+  const toggle = () => {
+    setSt((p) => ({ ...p, err: null }));
+    if (active) {
+      mgr.deactivate(key);
       teardown(null);
-    } else if (connected) activeMcpAppFrameManager.activate(frameKey);
+    } else if (connected) mgr.activate(key);
   };
-
   return (
-    <Card className="kulo-mcp-app-card" aria-label={`${mcpApp.connectionName} · ${displayTitle}`}>
+    <Card className="kulo-mcp-app-card" aria-label={label}>
       <Card.Header className="flex flex-row flex-wrap items-center gap-2 p-0">
         <div className="flex min-w-0 flex-1 items-baseline gap-2">
-          <Card.Title className="min-w-0 shrink text-sm font-semibold break-words">{mcpApp.connectionName}</Card.Title>
-          <span className="min-w-0 flex-1 truncate text-xs text-muted">{displayTitle}</span>
+          <Card.Title className="min-w-0 shrink text-sm font-semibold break-words">{name}</Card.Title>
+          <span className="min-w-0 flex-1 truncate text-xs text-muted">{title}</span>
         </div>
         <Chip size="sm" variant="soft">{t("只读", "Read-only")}</Chip>
-        <Button size="sm" variant={isActive ? "ghost" : "secondary"} isDisabled={!isActive && !connected} aria-label={isActive ? t(`收起 ${mcpApp.connectionName} 视图`, `Collapse ${mcpApp.connectionName} view`) : t(`展开 ${mcpApp.connectionName} 视图`, `Open ${mcpApp.connectionName} view`)} onPress={toggleView}>
-          {isActive ? t("收起", "Collapse") : t("展开视图", "Open view")}
+        <Button size="sm" variant={active ? "ghost" : "secondary"} isDisabled={!active && !connected} aria-label={t(`${active ? "收起" : "展开"} ${name} 视图`, `${active ? "Collapse" : "Open"} ${name} view`)} onPress={toggle}>
+          {active ? t("收起", "Collapse") : t("展开视图", "Open view")}
         </Button>
       </Card.Header>
-      {viewState.error && <Card.Content className="min-w-0 gap-3"><StatusAlert status="danger">{viewState.error}</StatusAlert>{fallbackText && <p className="kulo-genui-fallback">{fallbackText}</p>}</Card.Content>}
-      {isActive && viewState.loading && <Card.Content className="min-w-0 gap-3"><div className="flex items-center gap-2 text-xs text-muted" role="status"><Spinner size="sm" /><span>{t("正在加载只读视图…", "Loading read-only view…")}</span></div></Card.Content>}
-      {isActive && viewState.session && viewState.resource && (
+      {(err || (active && ld)) && (
+        <Card.Content className="min-w-0 gap-3">
+          {err && <StatusAlert status="danger">{err}</StatusAlert>}
+          {err && fb && <p className="whitespace-pre-wrap wrap-anywhere text-sm text-muted">{fb}</p>}
+          {active && ld && <div className="flex items-center gap-2 text-xs text-muted" role="status"><Spinner size="sm" /><span>{t("正在加载只读视图…", "Loading read-only view…")}</span></div>}
+        </Card.Content>
+      )}
+      {active && sess && res && (
         <Card.Content className="min-w-0 p-0">
-          <iframe ref={iframeRef} className="kulo-mcp-app-iframe" src={viewState.session.sandboxUrl} sandbox="allow-scripts allow-same-origin" referrerPolicy="no-referrer" title={`${mcpApp.connectionName} · ${displayTitle}`} style={{ height: `${frameHeight}px` }} />
+          <iframe ref={fRef} className="w-full min-w-0 rounded-xl border border-border bg-surface" src={sess.sandboxUrl} sandbox="allow-scripts allow-same-origin" referrerPolicy="no-referrer" title={label} style={{ height: `${h}px` }} />
         </Card.Content>
       )}
     </Card>

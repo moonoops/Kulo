@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type * as P from "@kulo/protocol";
 import { taskIsRecovering } from "../tasks/task-model";
 
@@ -7,178 +7,111 @@ export type SeenTopicActivity = { assistant: number | null; settled: number | nu
 export type SeenTopicActivities = Record<string, SeenTopicActivity>;
 export type TopicNotificationCounts = { failureCount: number; attentionCount: number };
 export const EMPTY_TOPIC_NOTIFICATIONS: TopicNotificationCounts = { failureCount: 0, attentionCount: 0 };
-
+type ActivityInput = { topics: readonly P.TopicSummary[]; tickets: readonly P.TicketCardView[]; topicActivities: Readonly<Record<string, P.TopicActivity>> };
 const SEEN_KEY = "kulo:topics:seen-activity";
-const EMPTY_TICKETS: readonly P.TicketCardView[] = [];
-const PROGRESS_STATUSES = new Set(["ready", "failed", "blocked", "waiting", "stopped"]);
-const INFLIGHT_STATUSES = new Set(["queued", "running", "pausing"]);
-
-const isTicketFailure = (tk: P.TicketCardView) => tk.status === "failed" && !taskIsRecovering(tk);
-const isTicketAttention = (tk: P.TicketCardView) => Boolean(
-  tk.cleanupPending || tk.status === "blocked" || (tk.status === "waiting" && (tk.waiting?.reason === "user" || tk.waiting?.reason === "quota")),
-);
-
-export function indexTopicNotifications(tickets: readonly P.TicketCardView[]): Map<string, TopicNotificationCounts> {
-  const counts = new Map<string, TopicNotificationCounts>();
-  for (const tk of tickets) {
-    const failure = isTicketFailure(tk);
-    const attention = isTicketAttention(tk);
-    if (!failure && !attention) continue;
-    const key = tk.originTopicId ?? "root";
-    const entry = counts.get(key) ?? { failureCount: 0, attentionCount: 0 };
-    if (failure) entry.failureCount++;
-    if (attention) entry.attentionCount++;
-    counts.set(key, entry);
-  }
-  return counts;
+const PROG = new Set(["ready", "failed", "blocked", "waiting", "stopped"]);
+const INFLIGHT = new Set(["queued", "running", "pausing"]);
+export const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+export const focusEl = (el?: (Element & { focus?: (o?: FocusOptions) => void }) | HTMLElement | null, onlyBody?: boolean) => {
+  if (!onlyBody || document.activeElement === document.body) el?.focus?.({ preventScroll: true });
+};
+export const isRunningTask = (tk: P.TicketCardView) => tk.status === "running" || tk.status === "pausing" || taskIsRecovering(tk);
+const isInt = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
+const isVis = () => typeof document !== "undefined" && document.visibilityState === "visible" && document.hasFocus();
+const tkTok = (tk: P.TicketCardView) => JSON.stringify([tk.status, tk.latestReport?.at ?? null, tk.waiting?.reason ?? null, !!tk.cleanupPending]);
+export function raf(fn: () => void) {
+  if (typeof requestAnimationFrame !== "function") return () => {};
+  const id = requestAnimationFrame(fn);
+  return () => { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id); };
 }
-
-export const topicNotifications = (tickets: readonly P.TicketCardView[], topicId: string): TopicNotificationCounts =>
+export function groupBy<T>(items: readonly T[], keyOf: (item: T) => string | undefined) {
+  const m = new Map<string, T[]>();
+  for (const x of items) {
+    const k = keyOf(x);
+    if (k) (m.get(k) ?? m.set(k, []).get(k)!).push(x);
+  }
+  return m;
+}
+export function readStorage(key: string): unknown {
+  try { return JSON.parse(localStorage.getItem(key) ?? "null"); } catch { return null; }
+}
+export function writeStorage(key: string, val: unknown) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch { /* unavailable */ }
+}
+export function indexTopicNotifications(tickets: readonly P.TicketCardView[]) {
+  const m = new Map<string, TopicNotificationCounts>();
+  for (const tk of tickets) {
+    const fail = tk.status === "failed" && !taskIsRecovering(tk);
+    const attn = !!(tk.cleanupPending || tk.status === "blocked" || (tk.status === "waiting" && (tk.waiting?.reason === "user" || tk.waiting?.reason === "quota")));
+    if (!fail && !attn) continue;
+    const k = tk.originTopicId ?? "root";
+    const c = m.get(k) ?? { failureCount: 0, attentionCount: 0 };
+    if (fail) c.failureCount++;
+    if (attn) c.attentionCount++;
+    m.set(k, c);
+  }
+  return m;
+}
+export const topicNotifications = (tickets: readonly P.TicketCardView[], topicId: string) =>
   indexTopicNotifications(tickets).get(topicId) ?? { failureCount: 0, attentionCount: 0 };
-
-const isNonNegInt = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
-
 export function parseSeenTopicActivities(value: string | null): SeenTopicActivities {
   if (!value) return {};
   try {
-    const parsed: unknown = JSON.parse(value);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, SeenTopicActivity] => {
-      const item = entry[1];
-      return Boolean(
-        item && typeof item === "object" && !Array.isArray(item)
-        && (item.assistant === null || isNonNegInt(item.assistant))
-        && (item.settled === null || isNonNegInt(item.settled))
-        && (item.unread === undefined || typeof item.unread === "boolean")
-        && (item.proactiveSeq === undefined || isNonNegInt(item.proactiveSeq))
-        && item.tasks && typeof item.tasks === "object" && !Array.isArray(item.tasks)
-        && Object.values(item.tasks).every((token) => typeof token === "string"),
-      );
-    }));
-  } catch {
-    return {};
-  }
+    const raw: unknown = JSON.parse(value);
+    if (!isObj(raw)) return {};
+    return Object.fromEntries(Object.entries(raw).filter((e): e is [string, SeenTopicActivity] =>
+      isObj(e[1]) && (e[1].assistant === null || isInt(e[1].assistant)) && (e[1].settled === null || isInt(e[1].settled))
+      && (e[1].unread === undefined || typeof e[1].unread === "boolean") && (e[1].proactiveSeq === undefined || isInt(e[1].proactiveSeq))
+      && isObj(e[1].tasks) && Object.values(e[1].tasks).every((s) => typeof s === "string"),
+    ));
+  } catch { return {}; }
 }
-
-const taskToken = (tk: P.TicketCardView) => JSON.stringify([tk.status, tk.latestReport?.at ?? null, tk.waiting?.reason ?? null, Boolean(tk.cleanupPending)]);
-
-export function reconcileTopicActivity({ topics, tickets, topicActivities, seen, readableTopicId }: {
-  topics: readonly P.TopicSummary[]; tickets: readonly P.TicketCardView[];
-  topicActivities: Readonly<Record<string, P.TopicActivity>>; seen: SeenTopicActivities; readableTopicId?: string;
-}): { seen: SeenTopicActivities; states: Record<string, TopicActivityState> } {
-  if (!topics.length) return { seen, states: {} };
-  const byTopic = new Map<string, P.TicketCardView[]>();
-  for (const tk of tickets) {
-    const key = tk.originTopicId ?? "root";
-    const list = byTopic.get(key);
-    if (list) list.push(tk);
-    else byTopic.set(key, [tk]);
-  }
-  const nextSeen: SeenTopicActivities = {};
+export function reconcileTopicActivity({ topics, tickets, topicActivities: acts, seen, readableTopicId: readId }: ActivityInput & { seen: SeenTopicActivities; readableTopicId?: string }) {
+  if (!topics.length) return { seen, states: {} as Record<string, TopicActivityState> };
+  const byTp = groupBy(tickets, (tk) => tk.originTopicId ?? "root");
+  const next: SeenTopicActivities = {};
   const states: Record<string, TopicActivityState> = {};
-  for (const topic of topics) {
-    if (topic.deletedAt) continue;
-    const activity = topicActivities[topic.id];
-    const assoc = byTopic.get(topic.id) ?? EMPTY_TICKETS;
-    const tasks = Object.fromEntries(assoc.map((tk) => [tk.id, taskToken(tk)]));
-    const prev = seen[topic.id];
-    const assistant = activity ? (activity.lastAssistantMessageId ?? 0) : (prev?.assistant ?? null);
-    const settled = activity && !activity.busy ? assistant : (prev?.settled ?? (activity ? assistant : null));
-    const proactiveSeq = topic.origin === "proactive" ? (topic.proactiveSeq ?? 1) : undefined;
-    const baseline: SeenTopicActivity = { assistant, settled, tasks, unread: false, ...(proactiveSeq !== undefined ? { proactiveSeq } : {}) };
-    let unread = false;
-    if (prev) {
-      const newAsst = activity && prev.assistant !== null && assistant !== null && assistant > prev.assistant;
-      const doneReply = activity && !activity.busy && prev.settled !== null && settled !== null && settled > prev.settled;
-      const taskProg = assoc.some((tk) => (prev.tasks[tk.id] !== undefined ? prev.tasks[tk.id] !== tasks[tk.id] : Boolean(tk.latestReport || PROGRESS_STATUSES.has(tk.status))));
-      const proactiveBump = proactiveSeq !== undefined && proactiveSeq > (prev.proactiveSeq ?? 0);
-      unread = Boolean(prev.unread || newAsst || doneReply || taskProg || proactiveBump);
-      const tracked = { ...prev.tasks };
-      for (const tk of assoc) if (!(tk.id in tracked) && !tk.latestReport && INFLIGHT_STATUSES.has(tk.status)) tracked[tk.id] = tasks[tk.id]!;
-      const nextPro = prev.proactiveSeq !== undefined ? { proactiveSeq: prev.proactiveSeq } : proactiveSeq !== undefined ? { proactiveSeq: 0 } : {};
-      nextSeen[topic.id] = readableTopicId === topic.id
-        ? baseline
-        : { assistant: prev.assistant === null ? assistant : prev.assistant, settled: prev.settled === null ? settled : prev.settled, tasks: tracked, unread, ...nextPro };
-    } else if (proactiveSeq !== undefined && readableTopicId !== topic.id) {
-      unread = true;
-      nextSeen[topic.id] = { assistant, settled, tasks, unread: true, proactiveSeq: 0 };
-    } else {
-      nextSeen[topic.id] = baseline;
-    }
-    states[topic.id] = {
-      running: Boolean(activity?.busy || assoc.some((tk) => tk.status === "running" || tk.status === "pausing" || taskIsRecovering(tk))),
-      queued: Boolean(activity?.queuedCount || assoc.some((tk) => tk.status === "queued")),
-      unread: readableTopicId === topic.id ? false : unread,
-    };
+  for (const tp of topics) {
+    if (tp.deletedAt) continue;
+    const act = acts[tp.id];
+    const list = byTp.get(tp.id) ?? [];
+    const tasks = Object.fromEntries(list.map((tk) => [tk.id, tkTok(tk)]));
+    const prev = seen[tp.id];
+    const asst = act ? (act.lastAssistantMessageId ?? 0) : (prev?.assistant ?? null);
+    const setl = act && !act.busy ? asst : (prev?.settled ?? (act ? asst : null));
+    const pro = tp.origin === "proactive" ? (tp.proactiveSeq ?? 1) : undefined;
+    const unread = readId === tp.id ? false : prev
+      ? !!(prev.unread || (act && prev.assistant !== null && asst !== null && asst > prev.assistant)
+        || (act && !act.busy && prev.settled !== null && setl !== null && setl > prev.settled)
+        || list.some((tk) => (prev.tasks[tk.id] !== undefined ? prev.tasks[tk.id] !== tasks[tk.id] : !!(tk.latestReport || PROG.has(tk.status))))
+        || (pro !== undefined && pro > (prev.proactiveSeq ?? 0)))
+      : pro !== undefined;
+    const b = readId === tp.id ? undefined : prev;
+    const tracked = b ? { ...b.tasks } : tasks;
+    if (b) for (const tk of list) if (!(tk.id in tracked) && !tk.latestReport && INFLIGHT.has(tk.status)) tracked[tk.id] = tasks[tk.id]!;
+    const pSeq = b?.proactiveSeq ?? (pro !== undefined ? (b || unread ? 0 : pro) : undefined);
+    next[tp.id] = { assistant: b?.assistant ?? asst, settled: b?.settled ?? setl, tasks: tracked, unread, ...(pSeq !== undefined ? { proactiveSeq: pSeq } : {}) };
+    states[tp.id] = { running: !!(act?.busy || list.some(isRunningTask)), queued: !!(act?.queuedCount || list.some((tk) => tk.status === "queued")), unread };
   }
-  return { seen: nextSeen, states };
+  return { seen: next, states };
 }
-
-const isVisible = () => typeof document !== "undefined" && document.visibilityState === "visible" && document.hasFocus();
-
-function seenActivitiesEqual(a: SeenTopicActivities, b: SeenTopicActivities): boolean {
-  if (a === b) return true;
-  const keys = Object.keys(a);
-  if (keys.length !== Object.keys(b).length) return false;
-  return keys.every((k) => {
-    const l = a[k];
-    const r = b[k];
-    if (!l || !r || l.assistant !== r.assistant || l.settled !== r.settled || l.unread !== r.unread || l.proactiveSeq !== r.proactiveSeq) return false;
-    const tks = Object.keys(l.tasks);
-    return tks.length === Object.keys(r.tasks).length && tks.every((tk) => l.tasks[tk] === r.tasks[tk]);
-  });
-}
-
-export function useTopicActivity({ topics, tickets, topicActivities, activeTopicId, viewingConversation }: {
-  topics: readonly P.TopicSummary[]; tickets: readonly P.TicketCardView[];
-  topicActivities: Readonly<Record<string, P.TopicActivity>>; activeTopicId: string; viewingConversation: boolean;
-}) {
-  const [seen, setSeen] = useState(() => {
-    try { return parseSeenTopicActivities(localStorage.getItem(SEEN_KEY)); } catch { return {}; }
-  });
-  const [visible, setVisible] = useState(isVisible);
-  const prevRef = useRef<Record<string, TopicActivityState>>({});
-
+export function useTopicActivity({ topics, tickets, topicActivities, activeTopicId, viewingConversation }: ActivityInput & { activeTopicId: string; viewingConversation: boolean }) {
+  const [seen, setSeen] = useState(() => { try { return parseSeenTopicActivities(localStorage.getItem(SEEN_KEY)); } catch { return {}; } });
+  const [vis, setVis] = useState(isVis);
   useEffect(() => {
-    const update = () => setVisible(isVisible());
-    document.addEventListener("visibilitychange", update);
-    window.addEventListener("focus", update);
-    window.addEventListener("blur", update);
-    return () => {
-      document.removeEventListener("visibilitychange", update);
-      window.removeEventListener("focus", update);
-      window.removeEventListener("blur", update);
-    };
+    const upd = () => setVis(isVis());
+    const evs: Array<[EventTarget, string]> = [[document, "visibilitychange"], [window, "focus"], [window, "blur"]];
+    for (const [el, ev] of evs) el.addEventListener(ev, upd);
+    return () => { for (const [el, ev] of evs) el.removeEventListener(ev, upd); };
   }, []);
-
-  const result = useMemo(
-    () => reconcileTopicActivity({ topics, tickets, topicActivities, seen, readableTopicId: visible && viewingConversation ? activeTopicId : undefined }),
-    [topics, tickets, topicActivities, seen, visible, viewingConversation, activeTopicId],
+  const res = useMemo(
+    () => reconcileTopicActivity({ topics, tickets, topicActivities, seen, readableTopicId: vis && viewingConversation ? activeTopicId : undefined }),
+    [topics, tickets, topicActivities, seen, vis, viewingConversation, activeTopicId],
   );
-
   useEffect(() => {
-    if (seenActivitiesEqual(result.seen, seen)) return;
-    setSeen(result.seen);
-    try { localStorage.setItem(SEEN_KEY, JSON.stringify(result.seen)); } catch { /* ignore */ }
-  }, [result.seen, seen]);
-
-  return useMemo(() => {
-    const prev = prevRef.current;
-    const next = result.states;
-    const keys = Object.keys(next);
-    let changed = keys.length !== Object.keys(prev).length;
-    const stable: Record<string, TopicActivityState> = {};
-    for (const id of keys) {
-      const p = prev[id];
-      const n = next[id]!;
-      if (p && p.running === n.running && p.queued === n.queued && p.unread === n.unread) stable[id] = p;
-      else {
-        stable[id] = n;
-        changed = true;
-      }
-    }
-    if (!changed) return prev;
-    prevRef.current = stable;
-    return stable;
-  }, [result.states]);
+    if (res.seen === seen || JSON.stringify(res.seen) === JSON.stringify(seen)) return;
+    setSeen(res.seen);
+    writeStorage(SEEN_KEY, res.seen);
+  }, [res.seen, seen]);
+  return res.states;
 }

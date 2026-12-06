@@ -1,9 +1,6 @@
 class KuloVoiceCapture extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.frame = new Float32Array(1024);
-    this.offset = 0;
-  }
+  frame = new Float32Array(1024);
+  offset = 0;
   process(inputs) {
     const channels = inputs[0];
     if (!channels?.length) return true;

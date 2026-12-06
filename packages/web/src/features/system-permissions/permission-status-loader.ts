@@ -7,30 +7,24 @@ export interface PermissionStatusSnapshot {
   microphoneChecking: boolean; desktopChecking: boolean; checking: boolean;
 }
 
-const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
-
 export class PermissionStatusLoader {
   private state: PermissionStatusSnapshot = { microphone: null, desktop: null, microphoneError: null, desktopError: null, microphoneChecking: false, desktopChecking: false, checking: false };
   private readonly listeners = new Set<() => void>();
   private gens = { desktop: 0, microphone: 0 };
-  private controller?: AbortController;
+  private ctrl?: AbortController;
   private target?: { envId: string; available: boolean; error: string | null };
   private disposed = false;
-
-  constructor(private readonly readMicrophone = readMicrophonePermission, private readonly readDesktop = readDesktopPermissions) {}
-
+  constructor(private readonly readMic = readMicrophonePermission, private readonly readDesk = readDesktopPermissions) {}
   getSnapshot = () => this.state;
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
   };
-
   private publish(change: Partial<PermissionStatusSnapshot>) {
     this.state = { ...this.state, ...change };
     this.state.checking = this.state.microphoneChecking || this.state.desktopChecking;
-    for (const listener of this.listeners) listener();
+    for (const fn of this.listeners) fn();
   }
-
   private async runSlot<K extends "desktop" | "microphone">(slot: K, load: () => Promise<PermissionStatusSnapshot[K]>) {
     const gen = ++this.gens[slot];
     const active = () => !this.disposed && gen === this.gens[slot];
@@ -38,13 +32,10 @@ export class PermissionStatusLoader {
     try {
       const value = await load();
       if (active()) this.publish({ [slot]: value } as Partial<PermissionStatusSnapshot>);
-    } catch (cause) {
-      if (active()) this.publish({ [slot]: null, [`${slot}Error`]: errorText(cause) } as Partial<PermissionStatusSnapshot>);
-    } finally {
-      if (active()) this.publish({ [`${slot}Checking`]: false } as Partial<PermissionStatusSnapshot>);
-    }
+    } catch (e) {
+      if (active()) this.publish({ [slot]: null, [`${slot}Error`]: e instanceof Error ? e.message : String(e) } as Partial<PermissionStatusSnapshot>);
+    } finally { if (active()) this.publish({ [`${slot}Checking`]: false } as Partial<PermissionStatusSnapshot>); }
   }
-
   configure(envId: string, available: boolean, error: string | null) {
     if (!this.disposed && envId === this.target?.envId && available === this.target?.available && error === this.target?.error) return;
     this.disposed = false;
@@ -52,34 +43,27 @@ export class PermissionStatusLoader {
     this.publish({ desktop: null, desktopError: error });
     void this.refresh();
   }
-
   async refresh(): Promise<PermissionStatusSnapshot> {
     if (!this.disposed) await Promise.all([this.refreshMicrophone(), this.refreshDesktop()]);
     return this.state;
   }
-
   async refreshDesktop() {
     if (this.disposed) return;
-    this.controller?.abort();
+    this.ctrl?.abort();
     const ctrl = new AbortController();
-    this.controller = ctrl;
+    this.ctrl = ctrl;
     if (!this.target?.available) {
       this.gens.desktop++;
       return this.publish({ desktopChecking: false, desktopError: this.target?.error ?? null });
     }
-    const { envId } = this.target;
-    await this.runSlot("desktop", () => this.readDesktop(envId, ctrl.signal));
+    await this.runSlot("desktop", () => this.readDesk(this.target!.envId, ctrl.signal));
   }
-
-  async refreshMicrophone() {
-    if (!this.disposed) await this.runSlot("microphone", () => this.readMicrophone());
-  }
-
+  async refreshMicrophone() { if (!this.disposed) await this.runSlot("microphone", () => this.readMic()); }
   dispose() {
     this.disposed = true;
     this.gens.desktop++;
     this.gens.microphone++;
-    this.controller?.abort();
+    this.ctrl?.abort();
     this.listeners.clear();
   }
 }

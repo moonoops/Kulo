@@ -7,193 +7,140 @@ export interface AgentTerminalEntry {
   id: string; text: string; tone: "info" | "thinking" | "tool" | "output" | "done" | "error";
   outcome?: "completed" | "failed" | "stopped" | "closed"; eventId?: string; eventAt?: number;
 }
-type Settlement = { outcome: NonNullable<AgentTerminalEntry["outcome"]>; eventId?: string; eventAt?: number };
-
+type Tone = AgentTerminalEntry["tone"];
+type Settle = { outcome: NonNullable<AgentTerminalEntry["outcome"]>; eventId?: string; eventAt?: number };
+type ToolRec = { name: string; ended: boolean; output?: string; outId?: string };
 export interface AgentTerminalState {
-  topicId: string; entries: readonly AgentTerminalEntry[]; sequence: number;
-  messagesSeen: readonly number[]; messagesLoaded: boolean; liveLoaded: boolean; busy: boolean;
-  stage?: string; stageEntryId?: string;
-  tools: Record<string, { name: string; ended: boolean; order: number; output?: string; outputEntryId?: string }>;
-  activeToolIds: readonly string[]; latestReplyId?: number; settledReplyId?: number;
-  failure?: string; thinking?: string; replying?: boolean; retry?: string; ticketsSeen?: Record<string, string>;
+  topicId: string; entries: readonly AgentTerminalEntry[]; tools: Record<string, ToolRec>;
+  n: number; busy: boolean; at: readonly string[]; ms?: readonly number[];
+  sg?: string; si?: string; lr?: number; sr?: number; fl?: string; th?: string;
+  rp?: boolean; rt?: string; ts?: Record<string, string>;
 }
+const ACTIVE_TK = new Set<P.TicketStatus>(["queued", "running", "pausing", "waiting", "blocked"]);
+const TK_OUT: Partial<Record<P.TicketStatus, Settle["outcome"]>> = { ready: "completed", failed: "failed", stopped: "stopped", closed: "closed" };
+const compact = (v: string, n = 100) => v.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(-n);
+const same = (a: unknown, b: unknown) => a === b || (typeof a === "object" && a !== null && JSON.stringify(a) === JSON.stringify(b));
+const fmt = (zh: string, en: string, v: string) => t(`${zh} · ${compact(v)}`, `${en} · ${compact(v)}`);
 
-const ACTIVE_TICKET_STATUS = new Set<P.TicketStatus>(["queued", "running", "pausing", "waiting", "blocked"]);
-const TICKET_OUTCOME: Partial<Record<P.TicketStatus, NonNullable<AgentTerminalEntry["outcome"]>>> = { ready: "completed", failed: "failed", stopped: "stopped", closed: "closed" };
-const compact = (v: string, len = 100) => v.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(-len);
-const arraysEqual = <T,>(a: readonly T[], b: readonly T[]) => a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
-const recordsEqual = (a: Record<string, string> | undefined, b: Record<string, string>) =>
-  Boolean(a) && Object.keys(a!).length === Object.keys(b).length && Object.keys(a!).every((k) => a![k] === b[k]);
-
-export function updateAgentTerminal(previous: AgentTerminalState | null, update: {
+export function updateAgentTerminal(prev: AgentTerminalState | null, { topicId, messages, live, tickets }: {
   topicId: string; messages?: readonly P.ChatDisplayItem[]; live?: P.LiveStreamState; tickets?: readonly P.TicketCardView[];
 }): AgentTerminalState {
-  const initial = !previous || previous.topicId !== update.topicId;
-  const state: AgentTerminalState = initial
-    ? { topicId: update.topicId, entries: [], sequence: 0, messagesSeen: [], messagesLoaded: false, liveLoaded: false, busy: false, tools: {}, activeToolIds: [] }
-    : { ...previous };
-  let changed = initial;
-  let toolsCloned = initial;
-  let toolsMutated = false;
-
-  const set = <K extends keyof AgentTerminalState>(key: K, val: AgentTerminalState[K]) => {
-    if (state[key] === val) return;
-    state[key] = val;
-    changed = true;
-  };
-  const mutableTools = () => {
-    if (!toolsCloned) {
-      state.tools = { ...state.tools };
-      toolsCloned = true;
+  const init = !prev || prev.topicId !== topicId;
+  const s: AgentTerminalState = init ? { topicId, entries: [], tools: {}, n: 0, busy: false, at: [] } : { ...prev };
+  let ch = init;
+  let tMut = false;
+  const patch = (n: Partial<AgentTerminalState>) => {
+    for (const [k, v] of Object.entries(n) as [keyof AgentTerminalState, never][]) if (!same(s[k], v)) {
+      s[k] = v;
+      ch = true;
     }
-    toolsMutated = true;
-    changed = true;
-    return state.tools;
   };
-  const settled = (id: string, s?: Settlement) => (s ? { outcome: s.outcome, eventId: s.eventId ?? `${id}:${s.outcome}`, eventAt: s.eventAt ?? Date.now() } : {});
-  const append = (text: string, tone: AgentTerminalEntry["tone"], s?: Settlement): string => {
-    const id = `${state.topicId}:${++state.sequence}`;
-    state.entries = [...state.entries, { id, text, tone, ...settled(id, s) }].slice(-80);
-    changed = true;
+  const setTool = (id: string, val: ToolRec) => {
+    if (!tMut && !init) s.tools = { ...s.tools };
+    delete s.tools[id];
+    s.tools[id] = val;
+    ch = tMut = true;
+  };
+  const put = (text: string, tone: Tone, key?: string, st?: Settle, repId?: string) => {
+    const cid = key !== undefined ? (s.sg === key ? s.si : undefined) : repId;
+    const cur = cid ? s.entries.find((e) => e.id === cid) : undefined;
+    const id = cur?.id ?? `${topicId}:${++s.n}`;
+    const next: AgentTerminalEntry = { id, text, tone, ...(st ? { outcome: st.outcome, eventId: st.eventId ?? `${id}:${st.outcome}`, eventAt: st.eventAt ?? Date.now() } : {}) };
+    if (!cur || cur.text !== text || cur.tone !== tone || cur.outcome !== next.outcome || cur.eventId !== next.eventId) {
+      s.entries = cur ? s.entries.map((e) => (e.id === id ? next : e)) : [...s.entries, next].slice(-80);
+      ch = true;
+    }
+    if (key !== undefined) patch({ sg: key, si: id });
     return id;
   };
-  const stage = (key: string, text: string, tone: AgentTerminalEntry["tone"], s?: Settlement) => {
-    const cur = state.stage === key ? state.entries.find((e) => e.id === state.stageEntryId) : undefined;
-    if (cur) {
-      const same = s ? cur.outcome === s.outcome && cur.eventId === (s.eventId ?? `${cur.id}:${s.outcome}`) : cur.outcome === undefined;
-      if (cur.text === text && cur.tone === tone && same) return;
-      state.entries = state.entries.map((e) => (e.id === state.stageEntryId ? { ...e, text, tone, ...settled(e.id, s) } : e));
-      changed = true;
-      return;
-    }
-    state.stageEntryId = append(text, tone, s);
-    state.stage = key;
-    changed = true;
+  const addTool = (id: string, name: string) => {
+    if (s.tools[id]) return;
+    put(fmt("调用工具", "Tool call", name), "tool", `t:${id}`);
+    setTool(id, { name, ended: false });
   };
-  const tool = (callId: string, name: string) => {
-    if (state.tools[callId]) return;
-    stage(`tool:${callId}`, t(`调用工具 · ${compact(name)}`, `Tool call · ${compact(name)}`), "tool");
-    mutableTools()[callId] = { name, ended: false, order: state.sequence };
-  };
-
-  if (update.live?.busy && !state.busy) {
-    append(t("开始执行", "Started execution"), "info");
-    set("stage", undefined);
-    set("failure", undefined);
-    set("thinking", undefined);
-    set("replying", false);
+  const repLbl = t("生成回复", "Generating reply");
+  if (live?.busy && !s.busy) {
+    put(t("开始执行", "Started execution"), "info");
+    patch({ sg: undefined, fl: undefined, th: undefined, rp: false });
   }
-
-  if (update.messages) {
-    const seen = new Set(state.messagesSeen);
-    const lastUser = update.messages.findLastIndex((m) => m.role === "user");
-    const recent = state.messagesLoaded ? update.messages : update.messages.slice(lastUser >= 0 ? lastUser : -1);
-    for (const msg of recent) {
-      if (seen.has(msg.id) || msg.role !== "assistant") continue;
-      if (msg.thinking && msg.thinking !== state.thinking) {
-        stage(`message-thinking:${msg.id}`, t(`思考中 · ${compact(msg.thinking)}`, `Thinking · ${compact(msg.thinking)}`), "thinking");
-        set("thinking", msg.thinking);
+  if (messages) {
+    const seen = new Set(s.ms);
+    const lu = messages.findLastIndex((m) => m.role === "user");
+    for (const m of s.ms ? messages : messages.slice(lu >= 0 ? lu : -1)) {
+      if (seen.has(m.id) || m.role !== "assistant") continue;
+      if (m.thinking && m.thinking !== s.th) {
+        put(fmt("思考中", "Thinking", m.thinking), "thinking", `mt:${m.id}`);
+        patch({ th: m.thinking });
       }
-      for (const call of msg.toolCalls ?? []) tool(call.id, call.name);
-      if (msg.text.trim()) {
-        set("latestReplyId", msg.id);
-        set("failure", undefined);
-        stage(`message-reply:${msg.id}`, t("生成回复", "Generating reply"), "output");
+      for (const c of m.toolCalls ?? []) addTool(c.id, c.name);
+      if (m.text.trim()) {
+        patch({ lr: m.id, fl: undefined });
+        put(repLbl, "output", `mr:${m.id}`);
       }
     }
-    const nextSeen = update.messages.map((m) => m.id).slice(-200);
-    if (!arraysEqual(state.messagesSeen, nextSeen)) set("messagesSeen", nextSeen);
-    set("messagesLoaded", true);
+    patch({ ms: messages.map((m) => m.id).slice(-200) });
   }
-
-  if (update.live) {
-    const { live } = update;
-    if (live.retrying) {
-      const retry = `${live.retrying.attempt}:${live.retrying.at}`;
-      if (state.retry !== retry) {
-        stage(`retry:${retry}`, t(`重试 · 第 ${live.retrying.attempt} 次`, `Retry · Attempt ${live.retrying.attempt}`), "info");
-        set("retry", retry);
-      }
+  if (live) {
+    const rt = live.retrying ? `${live.retrying.attempt}:${live.retrying.at}` : undefined;
+    if (rt && s.rt !== rt) {
+      put(t(`重试 · 第 ${live.retrying!.attempt} 次`, `Retry · Attempt ${live.retrying!.attempt}`), "info", `r:${rt}`);
+      patch({ rt });
     }
-    if (live.streamingThinking && live.streamingThinking !== state.thinking) {
-      stage("thinking", t(`思考中 · ${compact(live.streamingThinking)}`, `Thinking · ${compact(live.streamingThinking)}`), "thinking");
-    } else if (!live.streamingThinking && live.busy && !live.activeTools.length && !live.streamingText && !live.retrying) {
-      stage("thinking", t("思考中", "Thinking"), "thinking");
-    }
+    if (live.streamingThinking && live.streamingThinking !== s.th) put(fmt("思考中", "Thinking", live.streamingThinking), "thinking", "tk");
+    else if (!live.streamingThinking && live.busy && !live.activeTools.length && !live.streamingText && !live.retrying) put(t("思考中", "Thinking"), "thinking", "tk");
     for (const a of live.activeTools) {
-      tool(a.callId, a.name);
-      const output = a.outputTail && compact(a.outputTail);
-      if (output && state.tools[a.callId]!.output !== output) {
-        const prior = state.tools[a.callId]!;
-        let outputEntryId = prior.outputEntryId;
-        const text = t(`工具输出 · ${output}`, `Tool output · ${output}`);
-        if (outputEntryId && state.entries.some((e) => e.id === outputEntryId)) {
-          state.entries = state.entries.map((e) => (e.id === outputEntryId ? { ...e, text } : e));
-          changed = true;
-        } else outputEntryId = append(text, "output");
-        mutableTools()[a.callId] = { ...prior, output, outputEntryId, order: state.sequence };
-      }
+      addTool(a.callId, a.name);
+      const out = a.outputTail && compact(a.outputTail);
+      const pr = s.tools[a.callId]!;
+      if (out && pr.output !== out) setTool(a.callId, { ...pr, output: out, outId: put(fmt("工具输出", "Tool output", out), "output", undefined, undefined, pr.outId) });
     }
-    const activeIds = new Set(live.activeTools.map((a) => a.callId));
-    for (const callId of live.busy ? state.activeToolIds : Object.keys(state.tools)) {
-      const ended = state.tools[callId];
-      if (ended && !ended.ended && !activeIds.has(callId)) {
-        stage(`tool-end:${callId}`, t(`调用结束 · ${compact(ended.name)}`, `Tool finished · ${compact(ended.name)}`), "tool");
-        mutableTools()[callId] = { ...ended, ended: true, order: state.sequence };
-      }
+    const aIds = new Set(live.activeTools.map((a) => a.callId));
+    for (const id of live.busy ? s.at : Object.keys(s.tools)) {
+      const te = s.tools[id];
+      if (!te || te.ended || aIds.has(id)) continue;
+      put(fmt("调用结束", "Tool finished", te.name), "tool", `te:${id}`);
+      setTool(id, { ...te, ended: true });
     }
-    const nextActive = [...activeIds];
-    if (!arraysEqual(state.activeToolIds, nextActive)) set("activeToolIds", nextActive);
-    if (live.streamingText && !state.replying) stage("reply", t("生成回复", "Generating reply"), "output");
+    if (live.streamingText && !s.rp) put(repLbl, "output", "rp");
     if (!live.busy) {
       if (live.runFailure) {
         const sig = JSON.stringify(live.runFailure);
-        if (sig !== state.failure) {
-          const err = describeLocalizedKuloError(live.runFailure);
-          const label = err.isUserAbort ? t("已停止", "Stopped") : t(`执行失败 · ${compact(err.title)}`, `Execution failed · ${compact(err.title)}`);
-          stage("settled", label, err.isUserAbort ? "info" : "error", { outcome: err.isUserAbort ? "stopped" : "failed" });
-          set("failure", sig);
+        if (sig !== s.fl) {
+          const e = describeLocalizedKuloError(live.runFailure);
+          put(e.isUserAbort ? t("已停止", "Stopped") : fmt("执行失败", "Execution failed", e.title), e.isUserAbort ? "info" : "error", "st", { outcome: e.isUserAbort ? "stopped" : "failed" });
+          patch({ fl: sig });
         }
-        set("settledReplyId", state.latestReplyId);
-      } else if (!state.failure && (state.busy || (state.latestReplyId !== undefined && state.latestReplyId !== state.settledReplyId))) {
-        stage("settled", t("执行完成", "Execution completed"), "done", { outcome: "completed" });
-        set("settledReplyId", state.latestReplyId);
+        patch({ sr: s.lr });
+      } else if (!s.fl && (s.busy || (s.lr !== undefined && s.lr !== s.sr))) {
+        put(t("执行完成", "Execution completed"), "done", "st", { outcome: "completed" });
+        patch({ sr: s.lr });
       }
     }
-    set("busy", live.busy);
-    set("thinking", live.streamingThinking);
-    set("replying", Boolean(live.streamingText));
-    set("liveLoaded", true);
+    patch({ at: [...aIds], busy: live.busy, th: live.streamingThinking, rp: !!live.streamingText });
   }
-
-  if (update.tickets) {
-    const matching = update.tickets.filter((tk) => (tk.originTopicId ?? "root") === update.topicId);
-    const sigs = Object.fromEntries(matching.map((tk) => [tk.id, JSON.stringify([tk.status, taskStatusLabel(tk), taskSummary(tk), tk.latestReport?.at ?? null, tk.stoppedReason ?? null])]));
-    const shown = state.ticketsSeen
-      ? matching.filter((tk) => state.ticketsSeen![tk.id] !== sigs[tk.id])
-      : [
-          ...matching.filter((tk) => ACTIVE_TICKET_STATUS.has(tk.status)).sort((a, b) => a.updatedAt - b.updatedAt).slice(-5),
-          ...matching.filter((tk) => Boolean(TICKET_OUTCOME[tk.status])).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 1),
-        ].sort((a, b) => a.updatedAt - b.updatedAt);
+  if (tickets) {
+    const match = tickets.filter((tk) => (tk.originTopicId ?? "root") === topicId);
+    const sigs = Object.fromEntries(match.map((tk) => [tk.id, JSON.stringify([tk.status, taskStatusLabel(tk), taskSummary(tk), tk.latestReport?.at ?? null, tk.stoppedReason ?? null])]));
+    const asc = (a: P.TicketCardView, b: P.TicketCardView) => a.updatedAt - b.updatedAt;
+    const shown = s.ts ? match.filter((tk) => s.ts![tk.id] !== sigs[tk.id]) : [
+      ...match.filter((tk) => ACTIVE_TK.has(tk.status)).sort(asc).slice(-5),
+      ...match.filter((tk) => tk.status in TK_OUT).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 1),
+    ].sort(asc);
     for (const tk of shown) {
-      const summary = taskSummary(tk);
-      const outcome = TICKET_OUTCOME[tk.status];
-      const eventAt = tk.status === "ready" ? (tk.completedAt ?? tk.latestReport?.at ?? tk.updatedAt) : tk.updatedAt;
-      append(
-        `${taskStatusLabel(tk)} · ${compact(summary === tk.title ? tk.title : `${tk.title} · ${summary}`)}`,
-        tk.status === "failed" ? "error" : tk.status === "ready" ? "done" : "info",
-        outcome ? { outcome, eventAt, eventId: `ticket:${tk.id}:${outcome}:${eventAt}` } : undefined,
-      );
+      const { status: st, title } = tk;
+      const sum = taskSummary(tk);
+      const out = TK_OUT[st];
+      const at = st === "ready" ? (tk.completedAt ?? tk.latestReport?.at ?? tk.updatedAt) : tk.updatedAt;
+      put(`${taskStatusLabel(tk)} · ${compact(sum === title ? title : `${title} · ${sum}`)}`, st === "failed" ? "error" : st === "ready" ? "done" : "info", undefined,
+        out ? { outcome: out, eventAt: at, eventId: `ticket:${tk.id}:${out}:${at}` } : undefined);
     }
-    if (!recordsEqual(state.ticketsSeen, sigs)) set("ticketsSeen", sigs);
+    patch({ ts: sigs });
   }
-
-  if (!changed) return previous!;
-  if (toolsMutated) {
-    const active = new Set(state.activeToolIds);
-    const entries = Object.entries(state.tools);
-    const inactive = entries.filter(([id]) => !active.has(id));
-    if (inactive.length > 80) state.tools = Object.fromEntries([...inactive.sort((a, b) => b[1].order - a[1].order).slice(0, 80), ...entries.filter(([id]) => active.has(id))]);
+  if (!ch) return prev!;
+  if (tMut) {
+    const list = Object.entries(s.tools);
+    const inact = list.filter(([id]) => !s.at.includes(id));
+    if (inact.length > 80) s.tools = Object.fromEntries([...inact.slice(-80), ...list.filter(([id]) => s.at.includes(id))]);
   }
-  return state;
+  return s;
 }

@@ -3,6 +3,7 @@ import { toast } from "@heroui/react";
 import type { ClusterClientSummary, ClusterFailoverCandidate, ClusterLocalStatusView } from "@kulo/protocol";
 import { KuloApiError } from "../../kulo-api";
 import { translate as t } from "../../kulo-i18n";
+import { usePolling } from "../../lib/async-hooks";
 import { deviceApi } from "../settings/device-api";
 
 export type ClusterConfirmState =
@@ -17,48 +18,40 @@ export function useClusterFailover({ connected, cluster, onRoleChanged }: {
   const [confirm, setConfirm] = useState<ClusterConfirmState | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [dismissedFailbackKey, setDismissedFailbackKey] = useState<string | null>(null);
-  const inFlightRef = useRef<AbortController | null>(null);
-
-  const shouldPollOffline = !connected;
-  const shouldPollFailback = Boolean(connected && cluster && cluster.primaryNodeId !== cluster.preferredPrimaryNodeId);
+  const inFlight = useRef<AbortController | null>(null);
+  const pollOffline = !connected;
+  const pollFailback = Boolean(connected && cluster && cluster.primaryNodeId !== cluster.preferredPrimaryNodeId);
 
   const refresh = useCallback(async () => {
-    if (inFlightRef.current && !inFlightRef.current.signal.aborted) return;
+    if (inFlight.current && !inFlight.current.signal.aborted) return;
     const ctrl = new AbortController();
-    inFlightRef.current = ctrl;
+    inFlight.current = ctrl;
     try {
       const next = await deviceApi.clusterStatus(ctrl.signal);
       if (!ctrl.signal.aborted) setStatus(next);
     } catch { /* best-effort probe */ }
-    finally { if (inFlightRef.current === ctrl) inFlightRef.current = null; }
+    finally { if (inFlight.current === ctrl) inFlight.current = null; }
   }, []);
 
   useEffect(() => {
     void refresh();
-    if (!shouldPollOffline && !shouldPollFailback) return;
-    const timer = window.setInterval(() => void refresh(), shouldPollOffline ? 2_500 : 8_000);
-    return () => {
-      window.clearInterval(timer);
-      inFlightRef.current?.abort();
-    };
-  }, [refresh, shouldPollOffline, shouldPollFailback, cluster?.epoch, cluster?.primaryNodeId]);
+    return () => { inFlight.current?.abort(); };
+  }, [refresh, pollOffline, pollFailback, cluster?.epoch, cluster?.primaryNodeId]);
+  usePolling(refresh, pollOffline ? 2_500 : 8_000, { enabled: pollOffline || pollFailback, pauseWhenHidden: false });
 
-  const promotable = (status?.failoverOffer?.candidates ?? []).filter((c) => c.reachable && c.canPromote);
-  const hasFailoverOffer = Boolean(!connected && status?.failoverOffer && promotable.length > 0);
-  const failbackOffer = status?.failbackOffer;
-  const failbackKey = failbackOffer && status ? `${status.epoch}:${failbackOffer.preferredPrimaryNodeId}` : null;
-  const hasFailbackOffer = Boolean(connected && failbackOffer?.ready && failbackKey && failbackKey !== dismissedFailbackKey);
+  const hasFailoverOffer = Boolean(!connected && status?.failoverOffer?.candidates.some((c) => c.reachable && c.canPromote));
+  const failback = status?.failbackOffer;
+  const failbackKey = failback && status ? `${status.epoch}:${failback.preferredPrimaryNodeId}` : null;
+  const hasFailbackOffer = Boolean(connected && failback?.ready && failbackKey && failbackKey !== dismissedFailbackKey);
   const hasConflictNotice = Boolean(connected && status?.conflictBackupNotice);
   const hasBanner = hasFailoverOffer || hasFailbackOffer || hasConflictNotice;
 
-  const requestPromote = useCallback((candidate: ClusterFailoverCandidate) => {
+  const openConfirm = useCallback((next: ClusterConfirmState) => {
     setConfirmError(null);
-    setConfirm({ kind: "failover", candidate });
+    setConfirm(next);
   }, []);
-  const requestHandover = useCallback((targetNodeId: string, targetName: string) => {
-    setConfirmError(null);
-    setConfirm({ kind: "handover", targetNodeId, targetName, force: false });
-  }, []);
+  const requestPromote = useCallback((candidate: ClusterFailoverCandidate) => openConfirm({ kind: "failover", candidate }), [openConfirm]);
+  const requestHandover = useCallback((targetNodeId: string, targetName: string) => openConfirm({ kind: "handover", targetNodeId, targetName, force: false }), [openConfirm]);
   const cancelConfirm = useCallback(() => {
     if (busy) return;
     setConfirm(null);
@@ -78,14 +71,9 @@ export function useClusterFailover({ connected, cluster, onRoleChanged }: {
       await refresh();
       await onRoleChanged?.();
     } catch (err) {
-      if (confirm.kind === "handover" && !confirm.force && err instanceof KuloApiError && err.code === "handover_busy") {
-        setConfirm({ ...confirm, force: true });
-      } else {
-        setConfirmError(err instanceof Error ? err.message : t("切换主机失败，请重试。", "Failed to switch host. Please retry."));
-      }
-    } finally {
-      setBusy(false);
-    }
+      if (confirm.kind === "handover" && !confirm.force && err instanceof KuloApiError && err.code === "handover_busy") setConfirm({ ...confirm, force: true });
+      else setConfirmError(err instanceof Error ? err.message : t("切换主机失败，请重试。", "Failed to switch host. Please retry."));
+    } finally { setBusy(false); }
   }, [busy, confirm, onRoleChanged, refresh]);
 
   const dismissFailback = useCallback(() => { if (failbackKey) setDismissedFailbackKey(failbackKey); }, [failbackKey]);

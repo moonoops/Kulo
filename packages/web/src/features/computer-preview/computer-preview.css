@@ -1,60 +1,11 @@
-@reference "../../kulo.css";
-
-.kulo-task-preview-body:not([hidden]) {
-  display: flex;
-  flex-direction: column;
-  gap: var(--kulo-space-2);
-  padding: 0 var(--kulo-space-3) var(--kulo-space-2);
-}
-.kulo-task-preview-viewport {
-  aspect-ratio: 16 / 10;
-  max-height: 176px;
-  border-radius: 10px;
-  transition: border-color 150ms ease;
-}
 .kulo-task-preview-viewport[data-zoomable="true"] { cursor: zoom-in; }
 .kulo-task-preview-viewport[data-zoomable="true"]:hover {
   border-color: color-mix(in oklab, var(--foreground) 28%, var(--border));
 }
-.kulo-task-preview-zoom-button {
-  position: absolute;
-  top: var(--kulo-space-2);
-  inset-inline-end: var(--kulo-space-2);
-  z-index: 2;
-  backdrop-filter: blur(8px);
-}
-.kulo-task-preview-orphan-head {
-  padding: var(--kulo-space-2) var(--kulo-space-2) var(--kulo-space-2) var(--kulo-list-padding-inline);
-}
-.kulo-task-preview-orphan-head > .kulo-task-title { flex: 1; }
-.kulo-computer-preview-sessions {
-  @apply scrollbar;
-}
-.kulo-task-preview > .kulo-computer-preview-feedback {
-  padding: 0 var(--kulo-space-3) var(--kulo-space-3);
-}
-.kulo-computer-preview-feedback > span {
-  flex: 1 1 120px;
-  min-width: 0;
-}
-.kulo-computer-preview-modal-dialog {
-  max-width: 1200px;
-  gap: var(--kulo-form-gap);
-  padding: var(--kulo-space-4);
-}
-.kulo-computer-preview-modal-stage[data-interactive="true"] {
-  cursor: pointer;
-  border-color: var(--accent);
-}
-.kulo-computer-preview-modal-stage[data-interactive="true"]:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
+.kulo-computer-preview-modal-stage[data-interactive="true"] { cursor: pointer; border-color: var(--accent); }
+.kulo-computer-preview-modal-stage[data-interactive="true"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .kulo-preview-titlebar-trigger { flex: none; }
 @media (pointer: coarse) {
   .kulo-computer-preview-modal-actions .button { min-height: 44px; min-width: 44px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .kulo-task-preview-viewport { transition: none; }
 }
 :root[data-reduce-motion="true"] .kulo-task-preview-viewport { transition: none; }

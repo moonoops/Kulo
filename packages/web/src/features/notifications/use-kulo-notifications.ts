@@ -3,10 +3,10 @@ import type { MainSessionNotificationEvent, TopicSummary } from "@kulo/protocol"
 import { useNotificationPreferences } from "./notification-preferences";
 import { formatMainSessionNotification } from "./session-notification-format";
 
-const TITLE_BADGE_PREFIX = /^(?:\((?:\d+|99\+)\)|•)\s+/;
+const TITLE_BADGE_RE = /^(?:\((?:\d+|99\+)\)|•)\s+/;
 export interface BrowserBadgeController { set(count: number | boolean): void; getCount(): number; isActive(): boolean; dispose(): void }
 
-function rememberBounded(set: Set<string>, id: string): boolean {
+function remember(set: Set<string>, id: string): boolean {
   if (set.has(id)) return false;
   set.add(id);
   if (set.size > 200) set.delete(set.values().next().value!);
@@ -15,28 +15,27 @@ function rememberBounded(set: Set<string>, id: string): boolean {
 
 export function createBrowserBadgeController(): BrowserBadgeController {
   let count = 0;
-  let originalHref: string | null = null;
+  let origHref: string | null = null;
   let badgedHref: string | null = null;
   let rendering = false;
-  const findIcon = () => (typeof document === "undefined" ? null : document.querySelector<HTMLLinkElement>('link[rel="icon"], link[rel="shortcut icon"]'));
-  const applyFavicon = (show: boolean) => {
-    const link = findIcon();
+  const icon = () => (typeof document === "undefined" ? null : document.querySelector<HTMLLinkElement>('link[rel="icon"], link[rel="shortcut icon"]'));
+  const applyIcon = (show: boolean) => {
+    const link = icon();
     if (!link) return;
-    if (originalHref === null) originalHref = link.getAttribute("href") ?? "/favicon-32.png";
-    if (!show) return void (link.getAttribute("href") !== originalHref && link.setAttribute("href", originalHref));
+    origHref ??= link.getAttribute("href") ?? "/favicon-32.png";
+    if (!show) return void (link.getAttribute("href") !== origHref && link.setAttribute("href", origHref));
     if (badgedHref) return link.setAttribute("href", badgedHref);
     if (rendering || typeof Image === "undefined" || typeof document === "undefined") return;
     rendering = true;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
+    const img = Object.assign(new Image(), { crossOrigin: "anonymous" });
     img.onload = () => {
       rendering = false;
       try {
-        const canvas = Object.assign(document.createElement("canvas"), { width: 32, height: 32 });
-        const ctx = canvas.getContext("2d");
+        const c = Object.assign(document.createElement("canvas"), { width: 32, height: 32 });
+        const ctx = c.getContext("2d");
         if (!ctx) return;
         ctx.drawImage(img, 0, 0, 32, 32);
-        const dot = (r: number, op: GlobalCompositeOperation, fill?: string) => {
+        for (const [r, op, fill] of [[7.2, "destination-out"], [5.5, "source-over", "#FF3B30"]] as const) {
           ctx.save();
           ctx.globalCompositeOperation = op;
           if (fill) ctx.fillStyle = fill;
@@ -44,150 +43,136 @@ export function createBrowserBadgeController(): BrowserBadgeController {
           ctx.arc(25, 7, r, 0, Math.PI * 2);
           ctx.fill();
           ctx.restore();
-        };
-        dot(7.2, "destination-out");
-        dot(5.5, "source-over", "#FF3B30");
-        badgedHref = canvas.toDataURL("image/png");
-        if (count > 0) findIcon()?.setAttribute("href", badgedHref);
+        }
+        badgedHref = c.toDataURL("image/png");
+        if (count > 0) icon()?.setAttribute("href", badgedHref);
       } catch { /* restricted canvas */ }
     };
     img.onerror = () => { rendering = false; };
-    img.src = originalHref;
+    img.src = origHref;
   };
   const apply = (n: number) => {
     count = n;
     if (typeof document !== "undefined") {
-      const base = (document.title || "Kulo").replace(TITLE_BADGE_PREFIX, "");
-      const next = n > 0 ? `(${n > 99 ? "99+" : n}) ${base}` : base;
+      const next = (n > 0 ? `(${n > 99 ? "99+" : n}) ` : "") + (document.title || "Kulo").replace(TITLE_BADGE_RE, "");
       if (document.title !== next) document.title = next;
     }
-    applyFavicon(n > 0);
+    applyIcon(n > 0);
   };
   return {
     set(next) {
-      const normalized = typeof next === "boolean" ? (next ? 1 : 0) : Number.isFinite(next) && next > 0 ? Math.min(9999, Math.floor(next)) : 0;
-      if (normalized !== count) apply(normalized);
+      const n = typeof next === "boolean" ? (next ? 1 : 0) : Number.isFinite(next) && next > 0 ? Math.min(9999, Math.floor(next)) : 0;
+      if (n !== count) apply(n);
     },
-    getCount: () => count,
-    isActive: () => count > 0,
-    dispose: () => apply(0),
+    getCount: () => count, isActive: () => count > 0, dispose: () => apply(0),
   };
 }
 
-let sharedChannel: BroadcastChannel | null | undefined;
-const claimedEvents = new Set<string>();
-let lastChimeAt = -Infinity;
+let channel: BroadcastChannel | null | undefined;
+const claimed = new Set<string>();
+let lastChime = -Infinity;
 
 function getChannel(): BroadcastChannel | null {
-  if (sharedChannel !== undefined) return sharedChannel;
-  if (typeof BroadcastChannel === "undefined") return (sharedChannel = null);
+  if (channel !== undefined) return channel;
+  if (typeof BroadcastChannel === "undefined") return (channel = null);
   try {
     const ch = new BroadcastChannel("kulo:notifications");
     ch.addEventListener("message", (e: MessageEvent<unknown>) => {
-      if (e.data && typeof e.data === "object" && !Array.isArray(e.data) && typeof (e.data as { eventId?: unknown }).eventId === "string") {
-        rememberBounded(claimedEvents, (e.data as { eventId: string }).eventId);
-      }
+      const id = e.data && typeof e.data === "object" && !Array.isArray(e.data) ? (e.data as { eventId?: unknown }).eventId : undefined;
+      if (typeof id === "string") remember(claimed, id);
     });
-    return (sharedChannel = ch);
-  } catch { return (sharedChannel = null); }
+    return (channel = ch);
+  } catch { return (channel = null); }
 }
 
 function playChime() {
   const now = Date.now();
-  if (now - lastChimeAt < 3_000 || typeof AudioContext === "undefined") return;
+  if (now - lastChime < 3_000 || typeof AudioContext === "undefined") return;
   try {
     const ctx = new AudioContext();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(660, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.09);
-    gain.gain.setValueAtTime(0.001, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.08, ctx.currentTime + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.18);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
+    const t0 = ctx.currentTime;
+    const osc = Object.assign(ctx.createOscillator(), { type: "sine" as OscillatorType });
+    const g = ctx.createGain();
+    osc.frequency.setValueAtTime(660, t0);
+    osc.frequency.exponentialRampToValueAtTime(880, t0 + 0.09);
+    g.gain.setValueAtTime(0.001, t0);
+    g.gain.exponentialRampToValueAtTime(0.08, t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.18);
+    osc.connect(g).connect(ctx.destination);
     osc.start();
-    osc.stop(ctx.currentTime + 0.2);
+    osc.stop(t0 + 0.2);
     osc.onended = () => { void ctx.close().catch(() => {}); };
-    lastChimeAt = now;
+    lastChime = now;
   } catch { /* autoplay blocked */ }
 }
 
 function deliverBrowserNotification(
-  payload: { title: string; body?: string; topicId?: string; eventId?: string; dedupeKey?: string },
-  options: { sound: boolean; force?: boolean; onOpen?: (topicId: string) => void },
+  p: { title: string; body?: string; topicId?: string; eventId?: string; dedupeKey?: string },
+  opts: { sound: boolean; force?: boolean; onOpen?: (topicId: string) => void },
 ): boolean {
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
-  if (!options.force && payload.eventId) {
-    if (!rememberBounded(claimedEvents, payload.eventId)) return false;
-    getChannel()?.postMessage({ eventId: payload.eventId });
+  if (!opts.force && p.eventId) {
+    if (!remember(claimed, p.eventId)) return false;
+    getChannel()?.postMessage({ eventId: p.eventId });
   }
   try {
-    const n = new Notification(payload.title, { ...(payload.body ? { body: payload.body } : {}), ...(payload.dedupeKey ? { tag: payload.dedupeKey } : {}), silent: !options.sound });
+    const n = new Notification(p.title, { ...(p.body ? { body: p.body } : {}), ...(p.dedupeKey ? { tag: p.dedupeKey } : {}), silent: !opts.sound });
     n.onclick = () => {
       window.focus();
-      if (payload.topicId) options.onOpen?.(payload.topicId);
+      if (p.topicId) opts.onOpen?.(p.topicId);
       n.close();
     };
-    if (options.sound) playChime();
+    if (opts.sound) playChime();
     return true;
   } catch { return false; }
 }
 
-const isWindowBackgrounded = () => typeof document !== "undefined" && (document.hidden || !document.hasFocus());
+const isBg = () => typeof document !== "undefined" && (document.hidden || !document.hasFocus());
 
 export function useKuloNotifications({ subscribeNotification, topics, agentName, onOpenTopic }: {
   subscribeNotification: (listener: (event: MainSessionNotificationEvent) => void) => () => void;
   topics: readonly TopicSummary[]; agentName: string; onOpenTopic: (topicId: string) => void;
 }): void {
   const { preferences, isDesktop } = useNotificationPreferences();
-  const latestRef = useRef({ preferences, topics, agentName, onOpenTopic });
-  latestRef.current = { preferences, topics, agentName, onOpenTopic };
-  const stateRef = useRef({ badge: null as BrowserBadgeController | null, unread: 0, counted: new Set<string>() });
-
+  const latest = useRef({ preferences, topics, agentName, onOpenTopic });
+  latest.current = { preferences, topics, agentName, onOpenTopic };
+  const st = useRef({ badge: null as BrowserBadgeController | null, unread: 0, counted: new Set<string>() });
+  const pushBadge = (n: number) => (isDesktop ? void window.kuloDesktop?.setBadge?.(n).catch((e: unknown) => { if (n > 0) console.warn("[KuloNotify] Desktop badge update failed", e); }) : st.current.badge?.set(n));
+  const clearBadge = () => {
+    st.current.unread = 0;
+    pushBadge(0);
+  };
   useEffect(() => {
-    const browserBadge = isDesktop ? null : createBrowserBadgeController();
-    stateRef.current.badge = browserBadge;
-    const pushBadge = (n: number) => (isDesktop ? void window.kuloDesktop?.setBadge?.(n).catch((e: unknown) => { if (n > 0) console.warn("[KuloNotify] Desktop badge update failed", e); }) : browserBadge?.set(n));
-    const clearBadge = () => {
-      stateRef.current.unread = 0;
-      pushBadge(0);
-    };
-    const openTopic = (topicId: string) => {
+    const badge = isDesktop ? null : createBrowserBadgeController();
+    st.current.badge = badge;
+    const open = (id: string) => {
       clearBadge();
-      latestRef.current.onOpenTopic(topicId);
+      latest.current.onOpenTopic(id);
     };
-    const onActive = () => { if (!isWindowBackgrounded()) clearBadge(); };
+    const onActive = () => { if (!isBg()) clearBadge(); };
     window.addEventListener("focus", onActive);
     document.addEventListener("visibilitychange", onActive);
-    const unsubDesktop = window.kuloDesktop?.onNotificationOpen?.(({ topicId }) => openTopic(topicId));
-    const unsubHub = subscribeNotification((event) => {
-      const bg = isWindowBackgrounded();
-      const breakthrough = event.breakthroughForeground === true;
-      if (!bg && !breakthrough) return;
-      const { preferences: prefs, topics: curTopics, agentName: name } = latestRef.current;
-      const formatted = formatMainSessionNotification(event, { topics: curTopics, agentName: name });
-      if (bg && prefs.badge && rememberBounded(stateRef.current.counted, event.id)) pushBadge(++stateRef.current.unread);
-      if (!prefs.enabled && !breakthrough) return;
-      if (isDesktop) void window.kuloDesktop?.notify?.(formatted).catch((err: unknown) => console.warn("[KuloNotify] Desktop notification failed", err));
-      else deliverBrowserNotification(formatted, { sound: prefs.sound || formatted.soundOverride === true, force: breakthrough, onOpen: openTopic });
+    const unsubDesk = window.kuloDesktop?.onNotificationOpen?.(({ topicId }) => open(topicId));
+    const unsubHub = subscribeNotification((ev) => {
+      const bg = isBg();
+      const force = ev.breakthroughForeground === true;
+      if (!bg && !force) return;
+      const { preferences: prefs, topics: tps, agentName: name } = latest.current;
+      const msg = formatMainSessionNotification(ev, { topics: tps, agentName: name });
+      if (bg && prefs.badge && remember(st.current.counted, ev.id)) pushBadge(++st.current.unread);
+      if (!prefs.enabled && !force) return;
+      if (isDesktop) void window.kuloDesktop?.notify?.(msg).catch((e: unknown) => console.warn("[KuloNotify] Desktop notification failed", e));
+      else deliverBrowserNotification(msg, { sound: prefs.sound || msg.soundOverride === true, force, onOpen: open });
     });
     return () => {
       unsubHub();
-      unsubDesktop?.();
+      unsubDesk?.();
       window.removeEventListener("focus", onActive);
       document.removeEventListener("visibilitychange", onActive);
-      browserBadge?.dispose();
-      stateRef.current.badge = null;
-      stateRef.current.unread = 0;
+      badge?.dispose();
+      st.current.badge = null;
+      st.current.unread = 0;
     };
   }, [isDesktop, subscribeNotification]);
-
-  useEffect(() => {
-    if (preferences.badge) return;
-    stateRef.current.unread = 0;
-    if (isDesktop) void window.kuloDesktop?.setBadge?.(0).catch(() => {});
-    else stateRef.current.badge?.set(0);
-  }, [isDesktop, preferences.badge]);
+  useEffect(() => { if (!preferences.badge) clearBadge(); }, [isDesktop, preferences.badge]);
 }

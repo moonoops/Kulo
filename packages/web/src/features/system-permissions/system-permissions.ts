@@ -38,8 +38,7 @@ export async function readMicrophonePermission(): Promise<P.SystemPermissionStat
   if (!navigator.permissions?.query) return observed();
   try {
     const status = await navigator.permissions.query({ name: "microphone" as PermissionName });
-    const state = status.state === "prompt" ? "not-determined" : status.state === "granted" && observedMicrophoneAccess === false ? "unknown" : status.state;
-    return { kind: "microphone", state };
+    return { kind: "microphone", state: status.state === "prompt" ? "not-determined" : status.state === "granted" && observedMicrophoneAccess === false ? "unknown" : status.state };
   } catch (cause) {
     if (cause instanceof TypeError || (cause instanceof DOMException && cause.name === "NotSupportedError")) return observed();
     throw cause;
@@ -60,9 +59,7 @@ export async function authorizeMicrophone(): Promise<P.SystemPermissionStatus> {
   } catch (cause) {
     noteMicrophoneAccess(false);
     throw cause;
-  } finally {
-    stream?.getTracks().forEach((track) => track.stop());
-  }
+  } finally { stream?.getTracks().forEach((track) => track.stop()); }
 }
 
 async function fetchDesktopPermissions(path: string, init: Parameters<typeof apiRequest>[1]): Promise<P.DesktopSystemPermissions> {
@@ -75,26 +72,21 @@ export const readDesktopPermissions = (envId: string, signal?: AbortSignal) => f
 export const guideDesktopPermissions = (envId: string, kind: "accessibility" | "screen", signal?: AbortSignal) =>
   fetchDesktopPermissions(`/api/envs/${encodeURIComponent(envId)}/system-permissions/guide`, { method: "POST", body: { kind }, signal });
 
-const isRemoteErr = (err: unknown) => Boolean(err && typeof err === "object" && "code" in err && err.code === "connection_permission_settings_remote");
-
 export async function openNativeAppPermissionSettings(kind: P.NativeAppPermissionKind, options: { localHost?: boolean } = {}): Promise<"opened" | "remote"> {
   if (options.localHost !== true) return "remote";
   const desktop = desktopSystemPermissionBridge();
-  const openViaHub = () => apiRequest<{ ok: true }>("/api/connections/permission-settings", { method: "POST", body: { kind } });
   let desktopErr: unknown;
   if (desktop) {
     try {
       await desktop.openSettings(kind);
       return "opened";
-    } catch (err) {
-      desktopErr = err;
-    }
+    } catch (err) { desktopErr = err; }
   }
   try {
-    await openViaHub();
+    await apiRequest<{ ok: true }>("/api/connections/permission-settings", { method: "POST", body: { kind } });
     return "opened";
   } catch (err) {
-    if (isRemoteErr(err)) return "remote";
+    if (err && typeof err === "object" && "code" in err && err.code === "connection_permission_settings_remote") return "remote";
     throw desktopErr ?? err;
   }
 }

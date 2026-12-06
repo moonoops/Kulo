@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { redactSecrets, type VoiceSettingsInput, type VoiceSnapshot } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
+import { useAbortableResource, usePolling } from "../../lib/async-hooks";
 import { pauseOtherMedia } from "../chat/media-message";
 import { useVoiceCall } from "./use-voice-call";
 import { voiceApi } from "./voice-api";
@@ -18,7 +19,6 @@ export interface VoiceWorkspace {
 
 const VoiceContext = createContext<VoiceWorkspace | null>(null);
 const errText = (err: unknown, fallback: string) => redactSecrets(err instanceof Error ? err.message : fallback);
-
 export function useVoiceWorkspace(): VoiceWorkspace | null {
   useI18n();
   return useContext(VoiceContext);
@@ -29,152 +29,120 @@ export function VoiceProvider({ children, connected, clientId, updateVersion = 0
 }) {
   useI18n();
   const [snapshot, setSnapshot] = useState<VoiceSnapshot | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [speech, setSpeech] = useState<VoiceSpeechState | null>(null);
   const [recordingActive, setRecordingActive] = useState(false);
-  const stateRef = useRef({ gen: 0, ctrl: null as AbortController | null, mounted: true });
-  const speaking = useRef<{ key: string; config: string; controller: AbortController; audio?: HTMLAudioElement } | null>(null);
-  const cachedSpeech = useRef(new Map<string, { text: string; url: string }>());
+  const ref = useRef({
+    mounted: true,
+    speaking: null as { key: string; config: string; ctrl: AbortController; audio?: HTMLAudioElement } | null,
+    cache: new Map<string, { text: string; url: string }>(),
+  });
 
-  const clearAudioCache = () => {
-    for (const c of cachedSpeech.current.values()) URL.revokeObjectURL(c.url);
-    cachedSpeech.current.clear();
+  const clearCache = () => {
+    for (const c of ref.current.cache.values()) URL.revokeObjectURL(c.url);
+    ref.current.cache.clear();
   };
   const accept = useCallback((next: VoiceSnapshot) => {
-    if (stateRef.current.mounted) setSnapshot((prev) => (prev && prev.revision > next.revision ? prev : next));
+    if (ref.current.mounted) setSnapshot((prev) => (prev && prev.revision > next.revision ? prev : next));
     return next;
   }, []);
   const stopSpeech = useCallback(() => {
-    const cur = speaking.current;
-    speaking.current = null;
-    cur?.controller.abort();
+    const cur = ref.current.speaking;
+    ref.current.speaking = null;
+    cur?.ctrl.abort();
     if (cur?.audio) {
       cur.audio.pause();
       cur.audio.onended = cur.audio.onerror = null;
       cur.audio.removeAttribute("src");
       cur.audio.load();
     }
-    if (stateRef.current.mounted) setSpeech(null);
+    if (ref.current.mounted) setSpeech(null);
   }, []);
 
   const rawCall = useVoiceCall(clientId, stopSpeech);
   const call = useMemo(() => ({ ...rawCall }), [rawCall.call, rawCall.active, rawCall.start, rawCall.hangup, rawCall.toggleMute, rawCall.toggleCaptions, rawCall.minimize, rawCall.expand]);
-  const ttsFingerprint = snapshot ? voiceTtsFingerprint(snapshot) : "";
-
+  const fp = snapshot ? voiceTtsFingerprint(snapshot) : "";
+  const res = useAbortableResource(voiceApi.get, [updateVersion], {
+    enabled: connected, keepPreviousOnReload: true, fallbackError: tr("语音配置加载失败", "Unable to load voice settings"), onSuccess: accept,
+  });
+  const refresh = useCallback(async () => { await res.reload(); }, [res.reload]);
   useEffect(() => {
     stopSpeech();
-    clearAudioCache();
-  }, [ttsFingerprint, stopSpeech]);
+    clearCache();
+  }, [fp, stopSpeech]);
   useEffect(() => { if (incoming) accept(incoming); }, [incoming, accept]);
-
-  const refresh = useCallback(async () => {
-    const id = ++stateRef.current.gen;
-    stateRef.current.ctrl?.abort();
-    const ctrl = new AbortController();
-    stateRef.current.ctrl = ctrl;
-    setLoading(true);
-    try {
-      const next = await voiceApi.get(ctrl.signal);
-      if (id === stateRef.current.gen && !ctrl.signal.aborted) {
-        accept(next);
-        setError(null);
-      }
-    } catch (err) {
-      if (id === stateRef.current.gen && !ctrl.signal.aborted && stateRef.current.mounted) setError(errText(err, tr("语音配置加载失败", "Unable to load voice settings")));
-    } finally {
-      if (id === stateRef.current.gen && stateRef.current.mounted) setLoading(false);
-    }
-  }, [accept]);
-
   useEffect(() => {
     if (!connected) return;
-    void refresh();
-    const onVis = () => { if (document.visibilityState === "visible") void refresh(); };
+    const onVis = () => { if (document.visibilityState === "visible") void res.reload(); };
     document.addEventListener("visibilitychange", onVis);
-    return () => {
-      stateRef.current.gen++;
-      stateRef.current.ctrl?.abort();
-      document.removeEventListener("visibilitychange", onVis);
-    };
-  }, [connected, updateVersion, refresh]);
-
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [connected, res.reload]);
+  usePolling(res.reload, 2000, { enabled: connected && snapshot?.asr.status === "preparing", pauseWhenHidden: false });
   useEffect(() => {
-    if (!connected || snapshot?.asr.status !== "preparing") return;
-    const timer = setTimeout(() => void refresh(), 2000);
-    return () => clearTimeout(timer);
-  }, [connected, snapshot, refresh]);
-
-  useEffect(() => {
-    stateRef.current.mounted = true;
+    ref.current.mounted = true;
     return () => {
-      stateRef.current.mounted = false;
-      stateRef.current.gen++;
-      stateRef.current.ctrl?.abort();
+      ref.current.mounted = false;
       stopSpeech();
-      clearAudioCache();
+      clearCache();
     };
   }, [stopSpeech]);
-
   const save = useCallback(async (input: VoiceSettingsInput) => {
     const next = accept(await voiceApi.save(input));
-    setError(null);
+    res.setError(null);
     return next;
-  }, [accept]);
+  }, [accept, res.setError]);
   const prepare = useCallback(async () => accept(await voiceApi.prepare()), [accept]);
   const probe = useCallback(async () => accept(await voiceApi.probe()), [accept]);
 
   const speak = useCallback(async (text: string, key: string) => {
-    const playElem = async (entry: NonNullable<typeof speaking.current>, audio: HTMLAudioElement, fallback: string) => {
+    const playFail = tr("语音无法播放，请重试", "Unable to play audio. Please retry.");
+    const synthFail = tr("语音合成失败，请重试", "Speech synthesis failed. Please retry.");
+    const playElem = async (entry: NonNullable<typeof ref.current.speaking>, audio: HTMLAudioElement, fallback: string) => {
       try {
         pauseOtherMedia(audio);
         await audio.play();
-        if (speaking.current === entry) setSpeech({ key, phase: "playing" });
+        if (ref.current.speaking === entry) setSpeech({ key, phase: "playing" });
       } catch (err) {
-        if (speaking.current !== entry || entry.controller.signal.aborted) return;
+        if (ref.current.speaking !== entry || entry.ctrl.signal.aborted) return;
         const msg = err instanceof DOMException && err.name === "NotAllowedError" ? tr("请再点一次播放", "Click play again") : errText(err, fallback);
         setSpeech({ key, phase: "error", error: msg });
       }
     };
-
-    const prev = speaking.current;
-    if (prev?.key === key && prev.config === ttsFingerprint && prev.audio?.src) {
-      return playElem(prev, prev.audio, tr("语音无法播放，请重试", "Unable to play audio. Please retry."));
-    }
+    const prev = ref.current.speaking;
+    if (prev?.key === key && prev.config === fp && prev.audio?.src) return playElem(prev, prev.audio, playFail);
     stopSpeech();
     if (!snapshot?.tts.enabled || !snapshot.tts.hasCredential) throw new Error(tr("请先启用语音合成", "Enable speech synthesis first"));
     if (call.active) throw new Error(tr("请在通话结束后朗读消息", "Wait until the call ends to read messages aloud"));
-    const cur = { key, config: ttsFingerprint, controller: new AbortController(), audio: undefined as HTMLAudioElement | undefined };
-    speaking.current = cur;
+    const cur = { key, config: fp, ctrl: new AbortController(), audio: undefined as HTMLAudioElement | undefined };
+    ref.current.speaking = cur;
     setSpeech({ key, phase: "loading" });
     try {
-      const cacheKey = `${ttsFingerprint}:${key}`;
-      let cached = cachedSpeech.current.get(cacheKey);
+      const ck = `${fp}:${key}`;
+      let cached = ref.current.cache.get(ck);
       if (!cached || cached.text !== text) {
         if (cached) URL.revokeObjectURL(cached.url);
-        const blob = await voiceApi.synthesize(text, clientId, cur.controller.signal);
-        if (speaking.current !== cur || cur.controller.signal.aborted) return;
+        const blob = await voiceApi.synthesize(text, clientId, cur.ctrl.signal);
+        if (ref.current.speaking !== cur || cur.ctrl.signal.aborted) return;
         cached = { text, url: URL.createObjectURL(blob) };
-        cachedSpeech.current.set(cacheKey, cached);
-        if (cachedSpeech.current.size > 8) {
-          const oldest = cachedSpeech.current.keys().next().value!;
-          URL.revokeObjectURL(cachedSpeech.current.get(oldest)!.url);
-          cachedSpeech.current.delete(oldest);
+        ref.current.cache.set(ck, cached);
+        if (ref.current.cache.size > 8) {
+          const old = ref.current.cache.keys().next().value!;
+          URL.revokeObjectURL(ref.current.cache.get(old)!.url);
+          ref.current.cache.delete(old);
         }
       }
       const audio = new Audio(cached.url);
       cur.audio = audio;
-      audio.onended = () => { if (speaking.current === cur) stopSpeech(); };
-      audio.onerror = () => { if (speaking.current === cur) setSpeech({ key, phase: "error", error: tr("语音无法播放，请重试", "Unable to play audio. Please retry.") }); };
-      await playElem(cur, audio, tr("语音合成失败，请重试", "Speech synthesis failed. Please retry."));
+      audio.onended = () => { if (ref.current.speaking === cur) stopSpeech(); };
+      audio.onerror = () => { if (ref.current.speaking === cur) setSpeech({ key, phase: "error", error: playFail }); };
+      await playElem(cur, audio, synthFail);
     } catch (err) {
-      if (speaking.current === cur && !cur.controller.signal.aborted) setSpeech({ key, phase: "error", error: errText(err, tr("语音合成失败，请重试", "Speech synthesis failed. Please retry.")) });
+      if (ref.current.speaking === cur && !cur.ctrl.signal.aborted) setSpeech({ key, phase: "error", error: errText(err, synthFail) });
     }
-  }, [call.active, clientId, snapshot?.tts.enabled, snapshot?.tts.hasCredential, ttsFingerprint, stopSpeech]);
+  }, [call.active, clientId, snapshot?.tts.enabled, snapshot?.tts.hasCredential, fp, stopSpeech]);
 
   const value = useMemo<VoiceWorkspace>(
-    () => ({ clientId, connected, snapshot, loading, error, refresh, save, prepare, probe, call, recordingActive, setRecordingActive, speech, speak, stopSpeech }),
-    [clientId, connected, snapshot, loading, error, refresh, save, prepare, probe, call, recordingActive, speech, speak, stopSpeech],
+    () => ({ clientId, connected, snapshot, loading: res.loading, error: res.error, refresh, save, prepare, probe, call, recordingActive, setRecordingActive, speech, speak, stopSpeech }),
+    [clientId, connected, snapshot, res.loading, res.error, refresh, save, prepare, probe, call, recordingActive, speech, speak, stopSpeech],
   );
   return <VoiceContext.Provider value={value}>{children}</VoiceContext.Provider>;
 }

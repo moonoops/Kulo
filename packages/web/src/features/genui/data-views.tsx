@@ -1,256 +1,201 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Button, Checkbox, Modal, Pagination, SearchField, Table, type Selection } from "@heroui/react";
+import { useEffect, useId, useMemo, useRef, useState, type ComponentPropsWithoutRef as CP } from "react";
+import { Button, Checkbox, Pagination, SearchField, Table } from "@heroui/react";
 import { getUiTableRowIds, type UiValue } from "@kulo/protocol";
-import { translate as tr, useI18n } from "../../kulo-i18n";
+import { AppModal } from "../../components/ui-primitives";
+import { useI18n } from "../../kulo-i18n";
 
 export type DataColumn = { key: string; label: string };
 export type DataRow = Record<string, string | number | boolean | null>;
 export type TableSort = { column: string | number; direction: "ascending" | "descending" };
 export type KeyedTableRow = { id: string; data: DataRow; sourceIndex: number };
 export type TableSelectionMode = "single" | "multiple";
-type TableSelection = { mode: TableSelectionMode; value: UiValue | undefined; onChange: (value: UiValue) => void; isDisabled?: boolean; error?: string };
-type BodySelection = { mode: TableSelectionMode; selectedKeys: Set<string>; onChange: (selection: Selection) => void; isDisabled?: boolean; error?: string };
-
+type Mode = TableSelectionMode;
+type TableSel = { mode: Mode; value: UiValue | undefined; onChange: (v: UiValue) => void; isDisabled?: boolean; error?: string };
 const PAGE_SIZE = 8;
-
-function csvCell(value: DataRow[string] | undefined): string {
-  let text = value === null || value === undefined ? "" : String(value);
-  if (typeof value === "string" && (/^[\s\u0000-\u001f\u007f\u200b\ufeff]*[=+\-@＝＋－＠]/u.test(text) || /^[\t\r\n]/u.test(text))) text = `\t${text}`;
-  return `"${text.replaceAll('"', '""')}"`;
+const CTRL = "kulo-genui-control";
+const COL = "flex min-w-0 flex-col gap-2";
+const ROW = "flex items-center justify-between gap-3";
+const csvCell = (v: DataRow[string] | undefined) => {
+  const s = v == null ? "" : String(v);
+  return `"${(typeof v === "string" && /^([\s\u0000-\u001f\u007f\u200b\ufeff]*[=+\-@＝＋－＠]|[\t\r\n])/u.test(s) ? `\t${s}` : s).replaceAll('"', '""')}"`;
+};
+export function buildTableCsv(columns: readonly DataColumn[], rows: readonly DataRow[]) {
+  const keys = new Set(columns.map((c) => c.key));
+  const full = [...columns, ...[...new Set(rows.flatMap(Object.keys))].filter((k) => !keys.has(k)).map((k) => ({ key: k, label: k }))];
+  return [full.map((c) => csvCell(c.label)).join(","), ...rows.map((r) => full.map((c) => csvCell(r[c.key])).join(","))].join("\r\n") + "\r\n";
 }
-
-export function buildTableCsv(columns: readonly DataColumn[], rows: readonly DataRow[]): string {
-  const names = new Set(columns.map((c) => c.key));
-  const full = [...columns];
-  for (const row of rows) for (const key of Object.keys(row)) if (!names.has(key)) {
-    names.add(key);
-    full.push({ key, label: key });
-  }
-  return [full.map((c) => csvCell(c.label)).join(","), ...rows.map((row) => full.map((c) => csvCell(row[c.key])).join(","))].join("\r\n") + "\r\n";
-}
-
 export const tableCsvFileName = (caption?: string) =>
   `${(caption || "数据表").replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "_").trim().replace(/^\.+/u, "").trim().slice(0, 80) || "数据表"}.csv`;
-
-export const displayTableValue = (value: DataRow[string] | undefined) =>
-  value === null || value === undefined ? "—" : typeof value === "boolean" ? (value ? "是" : "否") : String(value);
-
-export function keyedTableRows(rows: DataRow[], rowKey?: string): KeyedTableRow[] {
-  const ids = getUiTableRowIds({ rows, rowKey });
-  return rows.map((data, sourceIndex) => ({ id: ids[sourceIndex]!, data, sourceIndex }));
+export const displayTableValue = (v: DataRow[string] | undefined) => (v == null ? "—" : typeof v === "boolean" ? (v ? "是" : "否") : String(v));
+const dv = displayTableValue;
+const lc = (v: DataRow[string] | undefined) => dv(v).toLocaleLowerCase("zh-CN");
+export const keyedTableRows = (rows: DataRow[], rowKey?: string): KeyedTableRow[] =>
+  getUiTableRowIds({ rows, rowKey }).map((id, sourceIndex) => ({ id, data: rows[sourceIndex]!, sourceIndex }));
+export function tableView(rows: KeyedTableRow[], cols: DataColumn[], query: string, sort: TableSort | undefined, page: number, size: number) {
+  const q = lc(query.trim());
+  const filt = query.trim() ? rows.filter(({ data }) => cols.some((c) => lc(data[c.key]).includes(q))) : rows;
+  const ord = sort ? [...filt].sort((a, b) => {
+    const [l, r] = [a.data[sort.column], b.data[sort.column]];
+    return (sort.direction === "ascending" ? 1 : -1) * (typeof l === "number" && typeof r === "number" ? l - r : dv(l).localeCompare(dv(r), "zh-CN", { numeric: true }));
+  }) : filt;
+  const pageCount = Math.max(1, Math.ceil(ord.length / size));
+  const cur = Math.min(Math.max(1, page), pageCount);
+  return { rows: ord.slice((cur - 1) * size, cur * size), total: ord.length, page: cur, pageCount };
 }
-
-export function tableView(rows: KeyedTableRow[], columns: DataColumn[], query: string, sort: TableSort | undefined, page: number, pageSize: number) {
-  const term = query.trim().toLocaleLowerCase("zh-CN");
-  const filtered = term ? rows.filter(({ data }) => columns.some((c) => displayTableValue(data[c.key]).toLocaleLowerCase("zh-CN").includes(term))) : rows;
-  const ordered = sort
-    ? [...filtered].sort((a, b) => {
-        const l = a.data[sort.column];
-        const r = b.data[sort.column];
-        const diff = typeof l === "number" && typeof r === "number" ? l - r : displayTableValue(l).localeCompare(displayTableValue(r), "zh-CN", { numeric: true });
-        return (sort.direction === "ascending" ? 1 : -1) * diff;
-      })
-    : filtered;
-  const pageCount = Math.max(1, Math.ceil(ordered.length / pageSize));
-  const current = Math.min(Math.max(1, page), pageCount);
-  return { rows: ordered.slice((current - 1) * pageSize, current * pageSize), total: ordered.length, page: current, pageCount };
+export function selectedTableIds(v: UiValue | undefined, mode: Mode, ids: readonly string[]) {
+  const sel = new Set(mode === "multiple" ? (Array.isArray(v) ? v : []) : typeof v === "string" ? [v] : []);
+  return ids.filter((id) => sel.has(id));
 }
-
-export function selectedTableIds(value: UiValue | undefined, mode: TableSelectionMode, sourceIds: readonly string[]): string[] {
-  const selected = new Set(mode === "multiple" ? (Array.isArray(value) ? value : []) : typeof value === "string" ? [value] : []);
-  return sourceIds.filter((id) => selected.has(id));
-}
-
-export function tableSelectionValue(
-  selection: "all" | ReadonlySet<string | number>, mode: TableSelectionMode,
-  sourceIds: readonly string[], visibleIds: readonly string[], previous: UiValue | undefined,
-): string | string[] | null {
-  const ids = selection === "all" ? [...visibleIds] : [...selection].map(String);
-  const known = new Set(sourceIds);
+export function tableSelectionValue(sel: "all" | ReadonlySet<string | number>, mode: Mode, srcIds: readonly string[], visIds: readonly string[], prev: UiValue | undefined): string | string[] | null {
+  const ids = sel === "all" ? [...visIds] : [...sel].map(String);
+  const known = new Set(srcIds);
   if (ids.some((id) => !known.has(id))) throw new Error("Table selection contains an unknown row ID");
   if (mode === "single") {
     if (ids.length > 1) throw new Error("Single-selection tables accept one row ID");
     return ids[0] ?? null;
   }
-  const visible = new Set(visibleIds);
-  const next = new Set([...selectedTableIds(previous, mode, sourceIds).filter((id) => !visible.has(id)), ...ids]);
-  return sourceIds.filter((id) => next.has(id));
+  const vis = new Set(visIds);
+  const next = new Set([...selectedTableIds(prev, mode, srcIds).filter((id) => !vis.has(id)), ...ids]);
+  return srcIds.filter((id) => next.has(id));
 }
-
-const SelCheck = (p: { ariaLabel: string; isDisabled?: boolean; variant?: "secondary" }) => (
-  <Checkbox slot="selection" variant={p.variant} aria-label={p.ariaLabel} isDisabled={p.isDisabled}>
+const CtrlBtn = ({ variant = "ghost", ...p }: CP<typeof Button>) => <Button size="sm" variant={variant} className={CTRL} {...p} />;
+const SelCheck = (p: { label: string; disabled?: boolean; variant?: "secondary" }) => (
+  <Checkbox slot="selection" variant={p.variant} aria-label={p.label} isDisabled={p.disabled}>
     <Checkbox.Content className="kulo-genui-table-check"><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>
   </Checkbox>
 );
-
-function TableBody(p: { columns: DataColumn[]; rows: KeyedTableRow[]; caption?: string; sort?: TableSort; onSortChange: (sort: TableSort) => void; selection?: BodySelection }) {
-  useI18n();
-  const errorId = useId();
-  return (
-    <>
-      <Table className="min-w-0 max-w-full" variant="secondary">
-        <Table.ScrollContainer>
+export function DataTable({ columns: cols, rows, caption, rowKey, selection: sel }: { columns: DataColumn[]; rows: DataRow[]; caption?: string; rowKey?: string; selection?: TableSel }) {
+  const { t } = useI18n();
+  const baseId = useId();
+  const [st, setSt] = useState<{ sort?: TableSort; q: string; p: number; open: boolean; err?: string }>({ q: "", p: 1, open: false });
+  const dl = useRef<string>(undefined);
+  const patch = (u: Partial<typeof st>) => setSt((s) => ({ ...s, ...u }));
+  const revoke = () => { if (dl.current) URL.revokeObjectURL(dl.current); };
+  const src = useMemo(() => keyedTableRows(rows, rowKey), [rows, rowKey]);
+  const sIds = src.map((r) => r.id);
+  const view = useMemo(() => tableView(src, cols, st.q, st.sort, st.p, PAGE_SIZE), [src, cols, st.q, st.sort, st.p]);
+  const vIds = view.rows.map((r) => r.id);
+  const pick = sel ? selectedTableIds(sel.value, sel.mode, sIds) : [];
+  const keys = sel ? new Set(pick.filter((id) => vIds.includes(id))) : undefined;
+  useEffect(() => revoke, []);
+  const exportCsv = () => {
+    patch({ err: undefined });
+    try {
+      revoke();
+      const url = (dl.current = URL.createObjectURL(new Blob(["\ufeff", buildTableCsv(cols, rows)], { type: "text/csv;charset=utf-8" })));
+      const a = Object.assign(document.createElement("a"), { href: url, download: tableCsvFileName(caption) });
+      document.body.append(a);
+      try { a.click(); } finally { a.remove(); }
+    } catch { patch({ err: t("导出失败，请重试", "Export failed. Please retry.") }); }
+  };
+  const [zhN, enN] = [caption || "数据表", caption || "data table"];
+  const title = t(zhN, caption || "Data table");
+  const paged = rows.length > PAGE_SIZE;
+  const errEl = st.err && <p className="text-sm text-danger" role="alert">{st.err}</p>;
+  const renderTable = (v: "primary" | "secondary") => {
+    const eid = `${baseId}-${v}`;
+    return (
+      <div className={COL}>
+        {paged && (
+          <SearchField className="kulo-context-field" aria-label={t("筛选表格", "Filter table")} value={st.q} variant={v} onChange={(q) => patch({ q, p: 1 })} onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            e.stopPropagation();
+          }}>
+            <SearchField.Group><SearchField.SearchIcon /><SearchField.Input placeholder={t("筛选", "Filter")} /><SearchField.ClearButton className={CTRL} /></SearchField.Group>
+          </SearchField>
+        )}
+        <Table className="min-w-0 max-w-full" variant="secondary"><Table.ScrollContainer>
           <Table.Content
-            aria-label={p.caption || tr("数据表", "Data table")} sortDescriptor={p.sort} onSortChange={p.onSortChange}
-            selectionMode={p.selection?.mode ?? "none"} selectionBehavior="toggle" selectedKeys={p.selection?.selectedKeys}
-            onSelectionChange={p.selection?.onChange} disabledKeys={p.selection?.isDisabled ? p.rows.map((r) => r.id) : undefined}
-            disabledBehavior="selection" aria-invalid={p.selection?.error ? true : undefined} aria-describedby={p.selection?.error ? errorId : undefined}
+            aria-label={title} sortDescriptor={st.sort} onSortChange={(sort) => patch({ sort, p: 1 })}
+            selectionMode={sel?.mode ?? "none"} selectionBehavior="toggle" selectedKeys={keys}
+            onSelectionChange={sel ? (n) => { if (!sel.isDisabled) sel.onChange(tableSelectionValue(n, sel.mode, sIds, vIds, sel.value)); } : undefined}
+            disabledKeys={sel?.isDisabled ? vIds : undefined} disabledBehavior="selection"
+            aria-invalid={sel?.error ? true : undefined} aria-describedby={sel?.error ? eid : undefined}
           >
             <Table.Header>
-              {p.selection && (
-                <Table.Column id="__kulo-selection" className="whitespace-nowrap" textValue={tr("选择", "Select")}>
-                  {p.selection.mode === "multiple" ? <SelCheck ariaLabel={tr("选择本页全部行", "Select all rows on this page")} isDisabled={p.selection.isDisabled || !p.rows.length} /> : <span>{tr("选择", "Select")}</span>}
+              {sel && (
+                <Table.Column id="__kulo-selection" className="whitespace-nowrap" textValue={t("选择", "Select")}>
+                  {sel.mode === "multiple" ? <SelCheck label={t("选择本页全部行", "Select all rows on this page")} disabled={sel.isDisabled || !view.rows.length} /> : <span>{t("选择", "Select")}</span>}
                 </Table.Column>
               )}
-              {p.columns.map((col, idx) => <Table.Column key={col.key} id={col.key} isRowHeader={idx === 0} allowsSorting className="whitespace-nowrap">{col.label}</Table.Column>)}
+              {cols.map((c, i) => <Table.Column key={c.key} id={c.key} isRowHeader={i === 0} allowsSorting className="whitespace-nowrap">{c.label}</Table.Column>)}
             </Table.Header>
-            <Table.Body renderEmptyState={() => <span className="text-xs text-muted">{tr("暂无数据", "No data")}</span>}>
-              {p.rows.map((row) => {
-                const first = displayTableValue(row.data[p.columns[0]!.key]);
+            <Table.Body renderEmptyState={() => <span className="text-xs text-muted">{t("暂无数据", "No data")}</span>}>
+              {view.rows.map((r) => {
+                const f = dv(r.data[cols[0]!.key]);
                 return (
-                  <Table.Row key={row.id} id={row.id} textValue={first}>
-                    {p.selection && <Table.Cell><SelCheck variant="secondary" ariaLabel={tr(`选择${first}`, `Select ${first}`)} isDisabled={p.selection.isDisabled} /></Table.Cell>}
-                    {p.columns.map((col) => <Table.Cell key={col.key}>{displayTableValue(row.data[col.key])}</Table.Cell>)}
+                  <Table.Row key={r.id} id={r.id} textValue={f}>
+                    {sel && <Table.Cell><SelCheck variant="secondary" label={t(`选择${f}`, `Select ${f}`)} disabled={sel.isDisabled} /></Table.Cell>}
+                    {cols.map((c) => <Table.Cell key={c.key}>{dv(r.data[c.key])}</Table.Cell>)}
                   </Table.Row>
                 );
               })}
             </Table.Body>
           </Table.Content>
-        </Table.ScrollContainer>
-      </Table>
-      {p.selection?.error && <p id={errorId} className="m-0 text-sm text-danger">{p.selection.error}</p>}
-    </>
-  );
-}
-
-export function DataTable(props: { columns: DataColumn[]; rows: DataRow[]; caption?: string; rowKey?: string; selection?: TableSelection }) {
-  useI18n();
-  const [sort, setSort] = useState<TableSort>();
-  const [query, setQuery] = useState("");
-  const [page, setPage] = useState(1);
-  const [exportError, setExportError] = useState<string>();
-  const downloadUrl = useRef<string | undefined>(undefined);
-  const source = useMemo(() => keyedTableRows(props.rows, props.rowKey), [props.rows, props.rowKey]);
-  const sourceIds = source.map((r) => r.id);
-  const view = useMemo(() => tableView(source, props.columns, query, sort, page, PAGE_SIZE), [source, props.columns, query, sort, page]);
-  const visibleIds = view.rows.map((r) => r.id);
-  const selected = props.selection ? selectedTableIds(props.selection.value, props.selection.mode, sourceIds) : [];
-  const selection: BodySelection | undefined = props.selection ? {
-    mode: props.selection.mode, selectedKeys: new Set(selected.filter((id) => visibleIds.includes(id))),
-    isDisabled: props.selection.isDisabled, error: props.selection.error,
-    onChange: (next) => { if (props.selection && !props.selection.isDisabled) props.selection.onChange(tableSelectionValue(next, props.selection.mode, sourceIds, visibleIds, props.selection.value)); },
-  } : undefined;
-
-  useEffect(() => () => { if (downloadUrl.current) URL.revokeObjectURL(downloadUrl.current); }, []);
-
-  const exportCsv = () => {
-    setExportError(undefined);
-    try {
-      if (downloadUrl.current) URL.revokeObjectURL(downloadUrl.current);
-      const url = URL.createObjectURL(new Blob(["\ufeff", buildTableCsv(props.columns, props.rows)], { type: "text/csv;charset=utf-8" }));
-      downloadUrl.current = url;
-      const link = Object.assign(document.createElement("a"), { href: url, download: tableCsvFileName(props.caption) });
-      document.body.append(link);
-      try { link.click(); } finally { link.remove(); }
-    } catch {
-      setExportError(tr("导出失败，请重试", "Export failed. Please retry."));
-    }
+        </Table.ScrollContainer></Table>
+        {sel?.error && <p id={eid} className="text-sm text-danger">{sel.error}</p>}
+        {paged && (
+          <Pagination size="sm" aria-label={t("表格分页", "Table pagination")}>
+            <Pagination.Summary>{view.total} {t("项 · ", "items · ")}{view.page} / {view.pageCount}</Pagination.Summary>
+            <Pagination.Content>
+              <Pagination.Item><Pagination.Previous className={CTRL} isDisabled={view.page === 1} onPress={() => patch({ p: view.page - 1 })} aria-label={t("上一页", "Previous page")}><Pagination.PreviousIcon /></Pagination.Previous></Pagination.Item>
+              <Pagination.Item><Pagination.Next className={CTRL} isDisabled={view.page === view.pageCount} onPress={() => patch({ p: view.page + 1 })} aria-label={t("下一页", "Next page")}><Pagination.NextIcon /></Pagination.Next></Pagination.Item>
+            </Pagination.Content>
+          </Pagination>
+        )}
+      </div>
+    );
   };
-
-  const handleSearch = (next: string) => {
-    setQuery(next);
-    setPage(1);
-  };
-  const handleSort = (next: TableSort) => {
-    setSort(next);
-    setPage(1);
-  };
-
-  const renderTable = (searchVariant: "primary" | "secondary") => (
-    <div className="flex min-w-0 flex-col gap-2">
-      {props.rows.length > PAGE_SIZE && (
-        <SearchField
-          className="kulo-context-field" aria-label={tr("筛选表格", "Filter table")} value={query} variant={searchVariant} onChange={handleSearch}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              e.stopPropagation();
-            }
-          }}
-        >
-          <SearchField.Group><SearchField.SearchIcon /><SearchField.Input placeholder={tr("筛选", "Filter")} /><SearchField.ClearButton className="kulo-genui-control" /></SearchField.Group>
-        </SearchField>
-      )}
-      <TableBody {...props} rows={view.rows} sort={sort} onSortChange={handleSort} selection={selection} />
-      {props.rows.length > PAGE_SIZE && (
-        <Pagination size="sm" aria-label={tr("表格分页", "Table pagination")}>
-          <Pagination.Summary>{view.total} {tr("项 · ", "items · ")}{view.page} / {view.pageCount}</Pagination.Summary>
-          <Pagination.Content>
-            <Pagination.Item><Pagination.Previous className="kulo-genui-control" isDisabled={view.page === 1} onPress={() => setPage(view.page - 1)} aria-label={tr("上一页", "Previous page")}><Pagination.PreviousIcon /></Pagination.Previous></Pagination.Item>
-            <Pagination.Item><Pagination.Next className="kulo-genui-control" isDisabled={view.page === view.pageCount} onPress={() => setPage(view.page + 1)} aria-label={tr("下一页", "Next page")}><Pagination.NextIcon /></Pagination.Next></Pagination.Item>
-          </Pagination.Content>
-        </Pagination>
-      )}
-    </div>
-  );
-
   return (
-    <div className="flex min-w-0 flex-col gap-2">
-      <div className="flex items-center justify-between gap-3">
-        {props.caption && <span className="text-sm text-muted">{props.caption}</span>}
-        {selected.length > 0 && <span className="text-sm text-muted" role="status">{tr("已选 ", "Selected ")}{selected.length}</span>}
+    <div className={COL}>
+      <div className={ROW}>
+        {caption && <span className="text-sm text-muted">{caption}</span>}
+        {pick.length > 0 && <span className="text-sm text-muted" role="status">{t("已选 ", "Selected ")}{pick.length}</span>}
         <div className="ms-auto flex items-center gap-2">
-          <Button size="sm" variant="ghost" className="kulo-genui-control" aria-label={tr(`导出${props.caption || "数据表"} CSV`, `Export ${props.caption || "data table"} as CSV`)} onPress={exportCsv}>{tr("导出", "Export")}</Button>
-          <Modal>
-            <Button size="sm" variant="ghost" className="kulo-genui-control" aria-label={tr(`展开${props.caption || "数据表"}`, `Expand ${props.caption || "data table"}`)}>{tr("展开", "Expand")}</Button>
-            <Modal.Backdrop>
-              <Modal.Container size="cover" scroll="inside">
-                <Modal.Dialog className="kulo-genui-table-dialog">
-                  <Modal.CloseTrigger className="kulo-genui-control" />
-                  <Modal.Header><Modal.Heading>{props.caption || tr("数据表", "Data table")}</Modal.Heading></Modal.Header>
-                  <Modal.Body>{renderTable("secondary")}{exportError && <p className="m-0 text-sm text-danger" role="alert">{exportError}</p>}</Modal.Body>
-                  <Modal.Footer><Button size="sm" variant="secondary" className="kulo-genui-control" onPress={exportCsv}>{tr("导出 CSV", "Export CSV")}</Button></Modal.Footer>
-                </Modal.Dialog>
-              </Modal.Container>
-            </Modal.Backdrop>
-          </Modal>
+          <CtrlBtn aria-label={t(`导出${zhN} CSV`, `Export ${enN} as CSV`)} onPress={exportCsv}>{t("导出", "Export")}</CtrlBtn>
+          <CtrlBtn aria-label={t(`展开${zhN}`, `Expand ${enN}`)} onPress={() => patch({ open: true })}>{t("展开", "Expand")}</CtrlBtn>
         </div>
       </div>
       {renderTable("primary")}
-      {exportError && <p className="m-0 text-sm text-danger" role="alert">{exportError}</p>}
+      {errEl}
+      <AppModal open={st.open} onClose={() => patch({ open: false })} title={title} size="full" dialogClassName="kulo-genui-table-dialog" footer={<CtrlBtn variant="secondary" onPress={exportCsv}>{t("导出 CSV", "Export CSV")}</CtrlBtn>}>
+        {st.open && renderTable("secondary")}{errEl}
+      </AppModal>
     </div>
   );
 }
-
 export function DataChart({ type, data, label }: { type: "bar" | "line"; data: { label: string; value: number }[]; label?: string }) {
-  useI18n();
-  const [showData, setShowData] = useState(false);
-  const low = Math.min(0, ...data.map((d) => d.value));
-  const high = Math.max(1, ...data.map((d) => d.value));
-  const y = (v: number) => 12 + ((high - v) / (high - low || 1)) * 126;
+  const { t } = useI18n();
+  const [raw, setRaw] = useState(false);
+  const vals = data.map((d) => d.value);
+  const [lo, hi] = [Math.min(0, ...vals), Math.max(1, ...vals)];
+  const y = (v: number) => 12 + ((hi - v) / (hi - lo || 1)) * 126;
+  const y0 = y(0);
   const step = 480 / Math.max(data.length, 1);
-  const title = label || tr("图表", "Chart");
-
+  const pts = data.map((d, i) => [step * (i + 0.5), y(d.value), d] as const);
+  const title = label || t("图表", "Chart");
   return (
-    <figure className="m-0 flex min-w-0 flex-col gap-2">
-      <figcaption className="flex items-center justify-between gap-3">
+    <figure className={COL}>
+      <figcaption className={ROW}>
         <span className="text-sm text-muted">{title}</span>
-        <Button size="sm" variant="ghost" className="kulo-genui-control" onPress={() => setShowData((v) => !v)} aria-pressed={showData}>{showData ? tr("查看图表", "View chart") : tr("查看数据", "View data")}</Button>
+        <CtrlBtn onPress={() => setRaw((v) => !v)} aria-pressed={raw}>{raw ? t("查看图表", "View chart") : t("查看数据", "View data")}</CtrlBtn>
       </figcaption>
-      {showData ? (
-        <DataTable columns={[{ key: "label", label: tr("项目", "Item") }, { key: "value", label: tr("数值", "Value") }]} rows={data} />
-      ) : (
+      {raw ? <DataTable columns={[{ key: "label", label: t("项目", "Item") }, { key: "value", label: t("数值", "Value") }]} rows={data} /> : (
         <>
           <svg viewBox="0 0 480 150" className="h-auto max-h-[180px] w-full text-accent" role="img" aria-label={title}>
             <title>{title}</title>
-            <line x1="0" x2={480} y1={y(0)} y2={y(0)} className="kulo-genui-chart-baseline" />
-            {type === "line" && <polyline points={data.map((d, i) => `${step * (i + 0.5)},${y(d.value)}`).join(" ")} fill="none" stroke="currentColor" strokeWidth="2.5" />}
-            {data.map((item, i) => type === "bar"
-              ? <rect key={i} x={step * i + step * 0.22} y={Math.min(y(item.value), y(0))} width={step * 0.56} height={Math.max(1, Math.abs(y(item.value) - y(0)))} rx="3" fill="currentColor"><title>{`${item.label}：${item.value}`}</title></rect>
-              : <circle key={i} cx={step * (i + 0.5)} cy={y(item.value)} r="3.5" fill="currentColor"><title>{`${item.label}：${item.value}`}</title></circle>)}
+            <line x1="0" x2={480} y1={y0} y2={y0} stroke="var(--border)" strokeWidth="1" />
+            {type === "line" && <polyline points={pts.map(([cx, cy]) => `${cx},${cy}`).join(" ")} fill="none" stroke="currentColor" strokeWidth="2.5" />}
+            {pts.map(([cx, cy, d], i) => {
+              const tip = <title>{`${d.label}：${d.value}`}</title>;
+              return type === "bar"
+                ? <rect key={i} x={cx - step * 0.28} y={Math.min(cy, y0)} width={step * 0.56} height={Math.max(1, Math.abs(cy - y0))} rx="3" fill="currentColor">{tip}</rect>
+                : <circle key={i} cx={cx} cy={cy} r="3.5" fill="currentColor">{tip}</circle>;
+            })}
           </svg>
           <div className="flex gap-1 text-xs text-muted" aria-hidden="true">
-            {data.map((item, i) => <span key={i} className="min-w-0 flex-1 truncate text-center">{item.label}</span>)}
+            {data.map((d, i) => <span key={i} className="min-w-0 flex-1 truncate text-center">{d.label}</span>)}
           </div>
         </>
       )}
