@@ -3,7 +3,6 @@ import { basename, join, resolve } from "node:path";
 import * as P from "@kulo/protocol";
 import * as E from "@kulo/env";
 import { LocalConnectionVault, createStandbyVaultNamespace, type ConnectionSecretFields, type ConnectionVaultKeyStore } from "./connection-vault.js";
-import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import { StandbyReplicator } from "./cluster-sync.js";
 import * as S from "./cluster-sync-extras.js";
@@ -54,8 +53,8 @@ interface TransitionLog {
 }
 
 function fail(msg: string): never { throw new Error(msg); }
-const writeJson = (f: string, v: unknown) => writeJsonFileAtomic(f, v, { mode: 0o600, pretty: true });
-const readSafe = <V>(f: string) => readJsonFile<V | undefined>(f, { noFollow: true, onCorrupt: () => undefined }) ?? null;
+const writeJson = S.writeSyncJson;
+const readSafe = <V>(f: string) => S.readSafeJson<V>(f) ?? null;
 const readDevs = (f: string) => { const p = readSafe<DevicesFileLite>(f); return p?.version === 1 && typeof p.hubId === "string" && Array.isArray(p.devices) ? p : null; };
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
 

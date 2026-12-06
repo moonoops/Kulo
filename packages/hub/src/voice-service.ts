@@ -16,7 +16,6 @@ import {
   prepareSpeechText, synthesizeVoice, type VoiceSynthesisOutput,
 } from "./voice-tts.js";
 
-const ORIGIN_ENV = "KULO_API_KEY_ORIGIN";
 const CALL_ORIGINS: Readonly<Record<VoiceLiveProvider, string>> = {
   openai: "https://api.openai.com", gemini: "https://generativelanguage.googleapis.com", vertex: "https://aiplatform.googleapis.com",
 };
@@ -96,6 +95,9 @@ export class KuloVoiceService {
   constructor(options: KuloVoiceOptions) { this.#opts = options; }
   #now = () => this.#opts.now?.() ?? Date.now();
   async #state(): Promise<Readonly<KuloVoiceState>> { return (await this.#opts.harness.snapshot(KuloVoiceDoc, BACKGROUND_CONTEXT)) ?? initState(); }
+  #commit<T>(fn: (d: KuloVoiceState & JsonObject) => T | Promise<T>) {
+    return this.#opts.harness.commit(async (tx) => fn(await tx.doc(KuloVoiceDoc)), BACKGROUND_CONTEXT);
+  }
   async #changed() { if (!this.#closed) await this.#opts.onChanged?.(); }
   #bgPrep() { void this.prepareAsr().catch(() => undefined); }
   #resolve = (pid?: string, mid = "") => (pid ? this.#opts.resolveModel?.(pid, mid) : Promise.resolve(undefined));
@@ -103,14 +105,14 @@ export class KuloVoiceService {
   async #cleanup() {
     for (const ref of Object.keys((await this.#state()).cleanup)) {
       await this.#opts.credentials.delete(ref);
-      await this.#opts.harness.commit(async (tx) => { delete (await tx.doc(KuloVoiceDoc)).cleanup[ref]; }, BACKGROUND_CONTEXT);
+      await this.#commit((d) => { delete d.cleanup[ref]; });
     }
   }
 
   async #key(st: StoredCred, origin: string) {
     if (!st.credentialRef || st.credentialOrigin !== origin) return undefined;
-    const c = await this.#opts.credentials.read(st.credentialRef);
-    return c?.type === "api_key" && c.env?.[ORIGIN_ENV] === origin && c.key?.trim() ? c.key : undefined;
+    const cred = await this.#opts.credentials.read(st.credentialRef);
+    return cred?.type === "api_key" && cred.env?.KULO_API_KEY_ORIGIN === origin && cred.key?.trim() ? cred.key : undefined;
   }
 
   async #resolveActive<P extends string>(label: string, cfg: { provider?: P; providerId?: string; modelId: string } & StoredCred, origins: Readonly<Record<P, string>>) {
@@ -132,13 +134,12 @@ export class KuloVoiceService {
       await this.#cleanup();
       const p = await this.#opts.harness.snapshot(KuloVoiceDoc, BACKGROUND_CONTEXT);
       if (p && !p.defaultsMigratedV2) {
-        await this.#opts.harness.commit(async (tx) => {
-          const d = await tx.doc(KuloVoiceDoc);
+        await this.#commit((d) => {
           if (d.defaultsMigratedV2) return;
           if (!d.tts.providerId && !d.tts.credentialRef && !d.tts.enabled) d.tts = { ...DEF_TTS, speed: d.tts.speed ?? "normal" };
           if (!d.call.providerId && !d.call.credentialRef && !d.call.enabled) d.call = { ...DEF_CALL };
           d.defaultsMigratedV2 = true;
-        }, BACKGROUND_CONTEXT);
+        });
       }
     });
     const st = await this.#state();
@@ -159,13 +160,13 @@ export class KuloVoiceService {
     await this.#q.run(async () => {
       const pre = nextFor(await this.#state());
       if (!pre.resetAsr && !pre.tts && !pre.call) return;
-      await this.#opts.harness.commit(async (tx) => {
-        const d = await tx.doc(KuloVoiceDoc), u = nextFor(d);
+      await this.#commit((d) => {
+        const u = nextFor(d);
         if (u.resetAsr) { delete d.asrSource; delete d.asrProviderId; delete d.asrModelId; }
         if (u.tts) d.tts = u.tts;
         if (u.call) d.call = u.call;
         if (u.resetAsr || u.tts || u.call) { d.revision++; changed = true; }
-      }, BACKGROUND_CONTEXT);
+      });
     });
     if (changed) await this.#changed();
     return changed;
@@ -279,18 +280,14 @@ export class KuloVoiceService {
         if (before.call.error !== undefined) call.error = before.call.error;
       }
       if (writes.length) {
-        await this.#opts.harness.commit(async (tx) => {
-          const d = await tx.doc(KuloVoiceDoc);
-          for (const w of writes) d.cleanup[w.ref] = true;
-        }, BACKGROUND_CONTEXT);
+        await this.#commit((d) => { for (const w of writes) d.cleanup[w.ref] = true; });
       }
       try {
         for (const w of writes) {
-          try { await this.#opts.credentials.modify(w.ref, async () => ({ type: "api_key", key: w.key, env: { [ORIGIN_ENV]: w.origin } })); }
+          try { await this.#opts.credentials.modify(w.ref, async () => ({ type: "api_key", key: w.key, env: { KULO_API_KEY_ORIGIN: w.origin } })); }
           catch { fail(500, "voice_credential_write_failed", "未能保存语音 API Key，请重试。"); }
         }
-        await this.#opts.harness.commit(async (tx) => {
-          const d = await tx.doc(KuloVoiceDoc);
+        await this.#commit((d) => {
           if (d.revision !== raw.expectedRevision) fail(409, "voice_revision_conflict", "语音设置已更新，请刷新后重试。");
           for (const [old, n] of [[d.tts, tts], [d.call, call]] as const) {
             if (old.credentialRef && old.credentialRef !== n.credentialRef) d.cleanup[old.credentialRef] = true;
@@ -303,7 +300,7 @@ export class KuloVoiceService {
           }
           d.tts = cloneDoc(tts); d.call = cloneDoc(call); d.revision++;
           prepare = d.asrEnabled && d.asrSource !== "provider" && (!before.asrEnabled || before.asrSource === "provider");
-        }, BACKGROUND_CONTEXT);
+        });
       } finally { await this.#cleanup(); }
     });
     await this.#changed();
@@ -386,13 +383,12 @@ export class KuloVoiceService {
     catch (e) { if (sig?.aborted) throw sig.reason ?? new DOMException("Aborted", "AbortError"); error = safeErr(e, [cfg.apiKey]); }
     let changed = false;
     await this.#q.run(async () => {
-      await this.#opts.harness.commit(async (tx) => {
-        const d = await tx.doc(KuloVoiceDoc);
+      await this.#commit((d) => {
         if (id !== this.#probeId || callIdOf(d.call) !== callIdOf(before)) return;
         d.call.status = error ? "error" : "ready"; d.call.lastCheckedAt = this.#now();
         if (error) d.call.error = error; else delete d.call.error;
         changed = true;
-      }, BACKGROUND_CONTEXT);
+      });
     });
     if (changed) await this.#changed();
     return this.snapshot();

@@ -12,6 +12,7 @@ import { XunjiConnectorError } from "../connectors/xunji-connector.js";
 import { KuloHttpError } from "../core/errors.js";
 import { readRawBody } from "../core/http-router.js";
 import { compact } from "../core/validation.js";
+import { isDesktopOwnerAuth } from "./authority.js";
 import {
   assertAllowedKeys, assertHttpSameOrigin, createHubRouter, decodeUriParam,
   jsonResponse, parseSchema, qNum, qStr, runHubRouter,
@@ -52,8 +53,7 @@ function assertDesktopOwner(c: HubHttpRouteContext): void {
   if (["PUT", "POST", "PATCH", "DELETE"].includes(c.req.method ?? "")) {
     assertHttpSameOrigin(c, { code: "health_origin_required", message: "请在 Kulo 中管理 Apple 健康。" });
   }
-  const a = c.authority;
-  if (!a.hasOwnerHubControl || a.isSshPrincipal || a.isMobilePrincipal || a.authSource !== "bearer" || c.parsedUrl.searchParams.has("token")) {
+  if (!isDesktopOwnerAuth(c.authority, c.parsedUrl)) {
     hErr(403, "health_owner_required", "请通过受信任的桌面端或主机管理 Apple 健康。");
   }
 }
@@ -347,7 +347,7 @@ const router = createHubRouter<HealthCtx>([
       workoutId: qStr(c, "workoutId") ?? qStr(c, "id"), sourceDeviceId: qStr(c, "sourceDeviceId"),
       maxPoints: qNum(c, "maxPoints"), limit: qNum(c, "limit"),
     })],
-], { allow405: true });
+], { allow405: true, on405: { error: "method_not_allowed" } });
 
 export async function handleHealthRoutes(ctx: HubHttpRouteContext): Promise<boolean> {
   const path = ctx.pathname.slice(ROOT.length);
@@ -365,10 +365,7 @@ export async function handleHealthRoutes(ctx: HubHttpRouteContext): Promise<bool
         principal = { actor: "owner_web" };
       }
     } else assertDesktopOwner(ctx);
-    const healthCtx: HealthCtx = {
-      ...ctx, pathname: path, sourceId, principal,
-      sendJson: (res, status, payload) => ctx.sendJson(res, status, status === 405 ? { error: "method_not_allowed" } : payload),
-    };
+    const healthCtx: HealthCtx = { ...ctx, pathname: path, sourceId, principal };
     if (!await runHubRouter(router, healthCtx)) ctx.sendJson(ctx.res, 404, { error: "health_route_not_found" });
   } catch (error) {
     if (BODY_ERRS.some((C) => error instanceof C)) ctx.sendJson(ctx.res, (error as AppleHealthStoreError).status, (error as AppleHealthStoreError).body);

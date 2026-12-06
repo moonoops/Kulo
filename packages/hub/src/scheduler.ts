@@ -98,7 +98,7 @@ function normalizeDeps(init: WorkerTicketTaskInit): WorkerTicketTaskDependencies
   };
 }
 
-function applyCapDefer(t: P.TicketRecord, capDefer: number, now: number) {
+export function applyCapDefer(t: P.TicketRecord, capDefer: number, now = Date.now()) {
   t.schedule!.nextRunAt = capDefer;
   t.waiting = { reason: "time", since: now, until: capDefer, detail: "已达后台用量上限，推迟至额度重置后继续" };
   t.updatedAt = now;

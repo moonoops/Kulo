@@ -42,7 +42,7 @@ export function assertDesktopOrHostOwner({ authority: a, parsedUrl }: BasePushCt
   if (!isDesktopOwnerAuth(a, parsedUrl)) throw devErr("请使用受信任的桌面端或主机管理推送。", 403, "device_owner_control_required");
 }
 
-function assertPushActor(ctx: BasePushCtx, owner: boolean, requireMobile?: (req: IncomingMessage) => void, secureMsg?: string): boolean {
+const pushGuard = (ctx: BasePushCtx, owner: boolean, requireMobile?: (req: IncomingMessage) => void, secureMsg?: string): boolean => {
   if (owner) assertDesktopOrHostOwner(ctx);
   else {
     requireMobile!(ctx.req);
@@ -54,6 +54,22 @@ function assertPushActor(ctx: BasePushCtx, owner: boolean, requireMobile?: (req:
   const canManage = owner && ctx.authority.hasSecureOwnerTransport;
   if (owner && ctx.req.method !== "GET" && secureMsg && !canManage) throw devErr(secureMsg, 403, "apns_secure_transport_required");
   return canManage;
+};
+
+async function runGroup<T extends BasePushCtx & HubRouterBase>(
+  ctx: BasePushCtx, re: RegExp, router: HubRouterHandle<T>,
+  Err: new (...a: never[]) => { status: number; code: string; message: string }, makeCtx: (id: string) => T,
+): Promise<boolean> {
+  if (!re.test(ctx.pathname)) return false;
+  noStore(ctx.res);
+  if (!ctx.authority.principalId) throw devErr("请使用有效的认证凭据。", 401, "unauthorized");
+  try {
+    return await runHubRouter(router, makeCtx(ctx.authority.principalId));
+  } catch (error) {
+    if (!(error instanceof Err)) throw error;
+    ctx.sendJson(ctx.res, error.status, { code: error.code, error: error.message });
+    return true;
+  }
 }
 
 function decodePushId(raw: string, ok: (id: string) => boolean, code: string, msg: string): string {
@@ -85,72 +101,54 @@ async function readPushBody(
   return body;
 }
 
-async function runPushGroup<T extends BasePushCtx & HubRouterBase>(
-  ctx: BasePushCtx, re: RegExp, router: HubRouterHandle<T>,
-  Err: new (...a: never[]) => { status: number; code: string; message: string }, makeCtx: (id: string) => T,
-): Promise<boolean> {
-  if (!re.test(ctx.pathname)) return false;
-  noStore(ctx.res);
-  if (!ctx.authority.principalId) throw devErr("请使用有效的认证凭据。", 401, "unauthorized");
-  try {
-    return await runHubRouter(router, makeCtx(ctx.authority.principalId));
-  } catch (error) {
-    if (!(error instanceof Err)) throw error;
-    ctx.sendJson(ctx.res, error.status, { code: error.code, error: error.message });
-    return true;
-  }
-}
-
 type ApnsCtx = BasePushCtx & { deps: ApnsRouteDeps; deviceId: string };
 const apnsBad = () => devErr("推送请求参数无效。", 400, "invalid_apns_request");
 const apnsView = (rt: ApnsRouteDeps["runtime"], canManage: boolean) => P.ApnsPushConfigViewSchema.parse(
   rt.store.getConfigView(canManage, (id) => ({ online: rt.isDeviceOnline(id), foreground: rt.isDeviceActivelyForeground(id) }), rt.getDeviceRouteLabel?.bind(rt)),
 );
 const pushRoute = (rt: ApnsRouteDeps["runtime"], id: string) => rt.getDeviceRouteLabel?.(id) === "pushRelay" ? ("pushRelay" as const) : ("none" as const);
-const apnsRoute = (
-  method: HttpMethod, p: string | RegExp, owner: boolean | ((c: ApnsCtx) => boolean),
+const apns = (
+  method: HttpMethod, p: string | RegExp, ownerOpt: boolean | ((c: ApnsCtx) => boolean),
   run: (c: HubRouteCtx<ApnsCtx>, s: { rt: ApnsRouteDeps["runtime"]; body: Record<string, unknown>; canManage: boolean; owner: boolean }) => unknown,
 ): RouteRow<ApnsCtx> => [method, p, async (c) => {
-  const isOwner = typeof owner === "function" ? owner(c) : owner;
-  const canManage = assertPushActor(c, isOwner, c.deps.requireMobileConnector, "请在主机上或通过加密连接管理推送密钥。");
+  const owner = typeof ownerOpt === "function" ? ownerOpt(c) : ownerOpt;
+  const canManage = pushGuard(c, owner, c.deps.requireMobileConnector, "请在主机上或通过加密连接管理推送密钥。");
   const body = await readPushBody(c, c.deps.runtime.ready, "apns_request_too_large", "推送请求超过大小限制。");
-  return run(c, { rt: c.deps.runtime, body, canManage, owner: isOwner });
+  return run(c, { rt: c.deps.runtime, body, canManage, owner });
 }];
 
-const MP = "/api/mobile/push";
-const P2P = "/api/mobile/cloud/p2p";
-const CH = "/api/push/channels";
+const MP = "/api/mobile/push", P2P = "/api/mobile/cloud/p2p", CH = "/api/push/channels";
 const apnsRouter = createHubRouter<ApnsCtx>([
-  apnsRoute("GET", `${MP}/config`, true, async (_c, { rt, canManage }) => {
+  apns("GET", `${MP}/config`, true, async (_c, { rt, canManage }) => {
     if (!rt.store.getConfigView(canManage).vaultAvailable) await rt.reloadFromDisk();
     return apnsView(rt, canManage);
   }),
-  apnsRoute("PUT", `${MP}/config`, true, async (c, { rt, body, canManage }) => {
+  apns("PUT", `${MP}/config`, true, async (c, { rt, body, canManage }) => {
     await rt.store.saveConfig(parseSchema(P.ApnsPushConfigV2UpdateRequestSchema, body, apnsBad));
     await c.deps.onConfigUpdated?.();
     return apnsView(rt, canManage);
   }),
-  apnsRoute("DELETE", /^\/api\/mobile\/push\/devices\/([^/]*)$/, true, async (c, { rt, canManage }) => {
+  apns("DELETE", /^\/api\/mobile\/push\/devices\/([^/]*)$/, true, async (c, { rt, canManage }) => {
     const id = decodePushId(c.match![1]!, (v) => P.ApnsRouteIdSchema.safeParse(v).success, "invalid_apns_request", "设备编号无效。");
     await rt.store.removeDevice(id);
     rt.onPushRegistrationRemoved?.(id);
     return apnsView(rt, canManage);
   }),
-  apnsRoute("POST", `${MP}/register`, false, async (c, { rt, body }) => {
+  apns("POST", `${MP}/register`, false, async (c, { rt, body }) => {
     const v2 = c.req.headers["x-kulo-push-protocol"] === "2" || ["pushRelay", "e2ee", "resetE2ee"].some((k) => Object.hasOwn(body, k));
     const input = parseSchema(v2 ? P.MobilePushRegisterV2WireRequestSchema : P.MobilePushRegisterWireRequestSchema, body, apnsBad);
     return P.MobilePushRegisterResponseSchema.parse(await rt.store.registerDevice(c.deviceId, input, { protocolVersion: v2 ? 2 : 1 }, v2 ? () => pushRoute(rt, c.deviceId) : undefined));
   }),
-  apnsRoute("DELETE", `${MP}/register`, false, async (c, { rt }) => {
+  apns("DELETE", `${MP}/register`, false, async (c, { rt }) => {
     await rt.store.removeDevice(c.deviceId);
     rt.onPushRegistrationRemoved?.(c.deviceId);
     return { ok: true };
   }),
-  apnsRoute("GET", `${MP}/status`, false, (c, { rt }) => {
+  apns("GET", `${MP}/status`, false, (c, { rt }) => {
     const v2 = c.req.headers["x-kulo-push-protocol"] === "2";
     return P.MobilePushStatusViewSchema.parse(rt.store.getStatus(c.deviceId, { protocolVersion: v2 ? 2 : 1, activeRoute: v2 ? pushRoute(rt, c.deviceId) : undefined }));
   }),
-  apnsRoute("POST", `${MP}/test`, (c) => !c.authority.isMobilePrincipal, async (c, { rt, body, owner }) => {
+  apns("POST", `${MP}/test`, (c) => !c.authority.isMobilePrincipal, async (c, { rt, body, owner }) => {
     const input = parseSchema(P.ApnsTestPushRequestSchema, body, apnsBad);
     if (!owner) {
       input.deviceId = c.deviceId;
@@ -159,51 +157,47 @@ const apnsRouter = createHubRouter<ApnsCtx>([
       if ((reqs.get(c.deviceId) ?? 0) > now) throw devErr("请在十秒后再发送测试推送。", 429, "push_test_rate_limited");
       const expiry = now + 10_000;
       reqs.set(c.deviceId, expiry);
-      setTimeout(() => {
-        if (reqs.get(c.deviceId) === expiry) reqs.delete(c.deviceId);
-      }, 10_000).unref();
+      setTimeout(() => { if (reqs.get(c.deviceId) === expiry) reqs.delete(c.deviceId); }, 10_000).unref();
     }
     return P.ApnsTestPushResponseSchema.parse(await rt.sendTestPush(input));
   }),
-  apnsRoute("POST", `${MP}/live-activity`, false, async (c, { rt, body }) => {
+  apns("POST", `${MP}/live-activity`, false, async (c, { rt, body }) => {
     await rt.store.registerLiveActivity(c.deviceId, parseSchema(P.MobileLiveActivityRegisterRequestSchema, body, apnsBad));
     return { ok: true };
   }),
-  apnsRoute("DELETE", /^\/api\/mobile\/push\/live-activity\/([^/]+)$/, false, async (c, { rt }) => {
+  apns("DELETE", /^\/api\/mobile\/push\/live-activity\/([^/]+)$/, false, async (c, { rt }) => {
     await rt.store.removeLiveActivity(c.deviceId, decodePushId(c.match![1]!, (v) => P.ApnsRouteIdSchema.safeParse(v).success, "invalid_apns_request", "任务编号无效。"));
     return { ok: true };
   }),
 ], { allow405: true });
 
 export const handleApnsRoutes = (ctx: BasePushCtx, deps: ApnsRouteDeps): Promise<boolean> =>
-  runPushGroup(ctx, /^\/api\/mobile\/push\/(?:config|register|status|test|live-activity(?:\/[^/]+)?|devices\/[^/]*)$/, apnsRouter, ApnsStoreError, (deviceId) => ({ ...ctx, deps, deviceId }));
+  runGroup(ctx, /^\/api\/mobile\/push\/(?:config|register|status|test|live-activity(?:\/[^/]+)?|devices\/[^/]*)$/, apnsRouter, ApnsStoreError, (deviceId) => ({ ...ctx, deps, deviceId }));
 
 type CloudP2pCtx = BasePushCtx & { deps: CloudP2pRouteDeps; deviceId: string };
 const p2pBad = (msg: string) => () => devErr(msg, 400, "invalid_cloud_p2p_request");
-const p2pRoute = (
+const p2p = (
   method: HttpMethod, p: string, owner: boolean,
   run: (c: HubRouteCtx<CloudP2pCtx>, coord: CloudP2pRouteDeps["coordinator"], body: Record<string, unknown>) => unknown,
 ): RouteRow<CloudP2pCtx> => [method, p, async (c) => {
-  assertPushActor(c, owner, c.deps.requireMobileConnector, "请在主机上或通过加密连接管理官方服务配置。");
-  const body = await readPushBody(c, c.deps.coordinator.ready, "cloud_p2p_request_too_large", "请求超过大小限制。", { skipGet: true });
-  return run(c, c.deps.coordinator, body);
+  pushGuard(c, owner, c.deps.requireMobileConnector, "请在主机上或通过加密连接管理官方服务配置。");
+  return run(c, c.deps.coordinator, await readPushBody(c, c.deps.coordinator.ready, "cloud_p2p_request_too_large", "请求超过大小限制。", { skipGet: true }));
 }];
 
 const cloudP2pRouter = createHubRouter<CloudP2pCtx>([
-  p2pRoute("GET", `${P2P}/config`, true, async (c, coord) => {
+  p2p("GET", `${P2P}/config`, true, async (c, coord) => {
     if (!coord.store.vaultAvailable) await coord.reloadFromDisk();
     return P.CloudP2pViewSchema.parse(coord.getView(c.authority.hasSecureOwnerTransport));
   }),
-  p2pRoute("PUT", `${P2P}/config`, true, async (_c, coord, body) =>
+  p2p("PUT", `${P2P}/config`, true, async (_c, coord, body) =>
     P.CloudP2pViewSchema.parse(await coord.setEnabled(parseSchema(P.CloudP2pConfigUpdateRequestSchema, body, p2pBad("P2P 远程直连配置无效。")).enabled))),
-  p2pRoute("POST", `${P2P}/voucher`, false, async (c, coord) =>
-    P.MobileCloudP2pVoucherResponseSchema.parse(await coord.issueVoucher(c.deviceId))),
-  p2pRoute("POST", `${P2P}/grant`, false, async (c, coord, body) =>
+  p2p("POST", `${P2P}/voucher`, false, async (c, coord) => P.MobileCloudP2pVoucherResponseSchema.parse(await coord.issueVoucher(c.deviceId))),
+  p2p("POST", `${P2P}/grant`, false, async (c, coord, body) =>
     P.MobileCloudP2pGrantResponseSchema.parse(await coord.saveMobileGrant(c.deviceId, parseSchema(P.MobileCloudP2pGrantRequestSchema, body, p2pBad("P2P 凭证参数无效。"))))),
 ], { allow405: true });
 
 export const handleCloudP2pRoutes = (ctx: CloudP2pRouteContext, deps: CloudP2pRouteDeps): Promise<boolean> =>
-  runPushGroup(ctx, /^\/api\/mobile\/cloud\/p2p\/(?:config|voucher|grant)$/, cloudP2pRouter, CloudP2pStoreError, (deviceId) => ({ ...ctx, deps, deviceId }));
+  runGroup(ctx, /^\/api\/mobile\/cloud\/p2p\/(?:config|voucher|grant)$/, cloudP2pRouter, CloudP2pStoreError, (deviceId) => ({ ...ctx, deps, deviceId }));
 
 type ChannelCtx = PushChannelRouteContext & { deps: PushChannelRouteDeps };
 const chBad = () => new PushChannelStoreError(400, "invalid_push_channel", "推送通道参数无效。");
@@ -216,7 +210,7 @@ function channelWithSecret(result: { channel: P.PushChannelView; signingSecret?:
   return { channel, signingSecret: result.signingSecret };
 }
 
-const chRoute = (
+const ch = (
   method: HttpMethod, p: string | RegExp, write: boolean, empty: boolean,
   run: (c: HubRouteCtx<ChannelCtx>, s: { rt: PushChannelRouteDeps["runtime"]; body: Record<string, unknown>; canManage: boolean; id?: string }) => unknown,
 ): RouteRow<ChannelCtx> => [method, p, async (c) => {
@@ -230,27 +224,27 @@ const chRoute = (
 }];
 
 const channelRouter = createHubRouter<ChannelCtx>([
-  chRoute("GET", CH, false, true, async (_c, { rt, canManage }) => {
+  ch("GET", CH, false, true, async (_c, { rt, canManage }) => {
     if (!rt.store.vaultAvailable) await rt.reloadFromDisk();
     return { canManagePushCredentials: canManage, vaultAvailable: rt.store.vaultAvailable, channels: parseSchema(PUBLIC_CHANNELS, rt.store.listViews(), chRespBad) };
   }),
-  chRoute("POST", CH, true, false, async (_c, { rt, body }) =>
+  ch("POST", CH, true, false, async (_c, { rt, body }) =>
     jsonResponse(201, channelWithSecret(await rt.store.createChannel(parseSchema(P.PushChannelCreateRequestSchema, body, chBad))))),
-  chRoute("POST", `${CH}/test-preview`, true, false, async (_c, { rt, body }) =>
+  ch("POST", `${CH}/test-preview`, true, false, async (_c, { rt, body }) =>
     parseSchema(P.PushChannelTestResponseSchema, await rt.sendTestPreview(parseSchema(P.PushChannelCreateRequestSchema, body, chBad)), chRespBad)),
-  chRoute("PATCH", /^\/api\/push\/channels\/(?!test-preview$)([^/]*)$/, true, false, async (_c, { rt, body, id }) => ({
+  ch("PATCH", /^\/api\/push\/channels\/(?!test-preview$)([^/]*)$/, true, false, async (_c, { rt, body, id }) => ({
     channel: parseSchema(P.PushChannelViewSchema, await rt.store.updateChannel(id!, parseSchema(P.PushChannelUpdateRequestSchema, body, chBad)), chRespBad),
   })),
-  chRoute("DELETE", /^\/api\/push\/channels\/(?!test-preview$)([^/]*)$/, true, true, async (_c, { rt, id }) => {
+  ch("DELETE", /^\/api\/push\/channels\/(?!test-preview$)([^/]*)$/, true, true, async (_c, { rt, id }) => {
     await rt.store.deleteChannel(id!);
     rt.onChannelDeleted(id!);
     return { ok: true };
   }),
-  chRoute("POST", /^\/api\/push\/channels\/([^/]*)\/(test|rotate-secret)$/, true, true, async (c, { rt, id }) =>
+  ch("POST", /^\/api\/push\/channels\/([^/]*)\/(test|rotate-secret)$/, true, true, async (c, { rt, id }) =>
     c.match![2] === "test"
       ? parseSchema(P.PushChannelTestResponseSchema, await rt.sendTest(id!), chRespBad)
       : channelWithSecret(await rt.store.rotateWebhookSecret(id!), true)),
 ], { allow405: true });
 
 export const handlePushChannelRoutes = (ctx: PushChannelRouteContext, deps: PushChannelRouteDeps): Promise<boolean> =>
-  runPushGroup(ctx, /^\/api\/push\/channels(?:\/[^/]*(?:\/(?:test|rotate-secret))?)?$/, channelRouter, PushChannelStoreError, () => ({ ...ctx, deps }));
+  runGroup(ctx, /^\/api\/push\/channels(?:\/[^/]*(?:\/(?:test|rotate-secret))?)?$/, channelRouter, PushChannelStoreError, () => ({ ...ctx, deps }));

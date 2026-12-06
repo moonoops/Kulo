@@ -4,7 +4,7 @@ import { compact } from "../core/validation.js";
 import type { KuloHub } from "../hub.js";
 import { ProjectError } from "../projects.js";
 import { topicActivity } from "../topic-activity.js";
-import { SSE_HEADERS } from "./context.js";
+import { SSE_HEADERS, sseEventFrame, writeSseChunk } from "./context.js";
 
 const REPLAY_FRAMES = 128;
 const REPLAY_BYTES = 2 * 1024 * 1024;
@@ -29,7 +29,6 @@ export type PublishClientSnapshot = (
   options?: { fallbackToRoot?: boolean; isCurrent?: () => boolean },
 ) => Promise<void>;
 export const unavailableClientTopic = (error: unknown): boolean => error instanceof ProjectError && UNAVAILABLE.has(error.code);
-const sseEvent = (id: number, event: string, data: string): string => `id: ${id}\nevent: ${event}\ndata: ${data}\n\n`;
 const clearEntries = (c: Channel) => {
   c.entries = [];
   c.bytes = 0;
@@ -103,22 +102,13 @@ export class ClientEventStream {
     return id;
   }
   #write(client: Client, text: string): void {
-    const { res } = client;
-    if (!res.destroyed && !res.writableEnded && res.writableLength <= MAX_QUEUED) {
-      try {
-        res.write(text);
-        return;
-      } catch (error) {
-        res.destroy(error instanceof Error ? error : undefined);
-      }
-    } else if (!res.destroyed) res.destroy();
-    client.dispose();
+    if (!writeSseChunk(client.res, text, MAX_QUEUED)) client.dispose();
   }
   #publish(ch: Channel, value: Payload): void {
     if (!ch.ready && !GLOBAL.has(value.name)) return;
     const id = this.#append(ch, value);
     if (!ch.ready) return;
-    const frame = sseEvent(id, value.name, value.data);
+    const frame = sseEventFrame(value.name, value.data, id);
     for (const client of ch.clients) this.#write(client, frame);
   }
   #publishMatching(name: EventName, encode: () => string, matches: (c: Channel) => boolean): void {
@@ -196,7 +186,7 @@ export class ClientEventStream {
             client.channel = prev;
             prev.clients.add(client);
             this.#start(client);
-            for (const e of prev.entries.slice(idx + 1)) if (e.payload) this.#write(client, sseEvent(e.id, e.payload.name, e.payload.data));
+            for (const e of prev.entries.slice(idx + 1)) if (e.payload) this.#write(client, sseEventFrame(e.payload.name, e.payload.data, e.id));
           });
         } catch (error) {
           if (!unavailableClientTopic(error)) throw error;
@@ -212,7 +202,7 @@ export class ClientEventStream {
         clearEntries(ch);
         Object.assign(ch, { topicId: snapshot.activeTopicId, conversationId: snapshot.activeConversationId, ready: true });
         this.#start(client);
-        this.#write(client, sseEvent(this.#append(ch), "hub.snapshot", JSON.stringify(snapshot)));
+        this.#write(client, sseEventFrame("hub.snapshot", JSON.stringify(snapshot), this.#append(ch)));
         for (const e of pending) if (e.payload) this.#publish(ch, e.payload);
       }, { fallbackToRoot: true, isCurrent });
     } catch (error) {

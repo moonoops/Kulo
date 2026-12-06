@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -17,6 +17,7 @@ import {
   downloadImageOutput, generateImage, imageParameters, validateImageParameters,
   type ImageOutput, type MediaInput,
 } from "./media-adapters.js";
+import { clonePlain as clone, sha256Json } from "./provider-connections.js";
 import { KuloUploadStore, MAX_MESSAGE_UPLOAD_BYTES, MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES } from "./uploads.js";
 
 export interface MediaCapabilities {
@@ -59,7 +60,6 @@ function check(cond: unknown, status: number, code: string, message: string): as
   if (!cond) throw new MediaJobError(status, code, message);
 }
 
-const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 const ctx = BACKGROUND_CONTEXT;
 const own = <T>(rec: Readonly<Record<string, T>> | undefined, key: string): T | undefined => (rec && Object.hasOwn(rec, key) ? rec[key] : undefined);
 const ACTIVE = new Set<MediaJob["status"]>(["queued", "submitting", "running", "collecting"]);
@@ -81,24 +81,17 @@ const opKey = (req: MediaJobRequest): string => JSON.stringify([
   req.operationId,
 ]);
 
-function canonicalize(v: unknown): unknown {
-  if (Array.isArray(v)) return v.map(canonicalize);
-  if (!v || typeof v !== "object") return v;
-  return Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)).map(([k, i]) => [k, canonicalize(i)]));
-}
-
 function fingerprint(req: MediaJobRequest): string {
   const s = req.source;
   const source = s.setupClientId ? { setupClientId: s.setupClientId, topicId: s.topicId }
     : s.ticketId ? { ticketId: s.ticketId, topicId: s.topicId, projectId: s.projectId }
     : { conversationId: s.conversationId, topicId: s.topicId, projectId: s.projectId };
-  return createHash("sha256").update(JSON.stringify(compact({
+  return sha256Json(compact({
     capabilityId: req.capabilityId ?? null, kind: req.kind, prompt: req.prompt.trim(),
     inputAssetIds: req.inputAssetIds ?? [], format: req.format ?? null, aspectRatio: req.aspectRatio ?? null,
     quality: req.quality ?? null, durationSeconds: req.durationSeconds ?? null, count: req.count ?? 1, source,
-    parameters: req.parameters !== undefined ? canonicalize(req.parameters) : undefined,
-    intent: req.intent, preference: req.preference, setupClientId: s.setupClientId,
-  }))).digest("hex");
+    parameters: req.parameters, intent: req.intent, preference: req.preference, setupClientId: s.setupClientId,
+  }));
 }
 
 const safeError = (err: unknown) =>

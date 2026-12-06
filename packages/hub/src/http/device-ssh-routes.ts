@@ -84,17 +84,14 @@ const sshJobRouter = createHubRouter<SshJobCtx>([
   })],
   ["POST", /^\/api\/devices\/ssh\/jobs\/([^/]+)\/cancel$/, cancelJob],
   ["DELETE", /^\/api\/devices\/ssh\/jobs\/([^/]+)$/, cancelJob],
-], { allow405: true });
+], { allow405: true, on405: { error: "此 SSH 任务接口不支持该操作。", code: "device_ssh_method_not_allowed" } });
 
 export async function handleDeviceSshJobRoutes(
   ctx: HubHttpRouteContext, deps: { sshJobs?: DeviceSshJobManager; assertDeviceManageControl: (msg: string, code?: string) => void },
 ): Promise<boolean> {
   if (!deps.sshJobs || !/^\/api\/devices\/ssh\/jobs(?:\/[^/]+(?:\/cancel)?)?$/.test(ctx.pathname)) return false;
   noStore(ctx.res);
-  return runHubRouter(sshJobRouter, {
-    ...ctx, sshJobs: deps.sshJobs, assertDeviceManageControl: deps.assertDeviceManageControl,
-    sendJson: (res, status, payload) => ctx.sendJson(res, status, status === 405 ? { error: "此 SSH 任务接口不支持该操作。", code: "device_ssh_method_not_allowed" } : payload),
-  });
+  return runHubRouter(sshJobRouter, { ...ctx, sshJobs: deps.sshJobs, assertDeviceManageControl: deps.assertDeviceManageControl });
 }
 
 export function createDeviceSshRuntime(deps: {

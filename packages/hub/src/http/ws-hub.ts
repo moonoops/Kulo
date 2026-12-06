@@ -16,7 +16,7 @@ import {
 } from "./client-commands.js";
 import { ClientEventStream, createClientSnapshotPublisher } from "./client-event-stream.js";
 import type { createClusterServerRuntime, HubServerState } from "./cluster-server.js";
-import { SSE_HEADERS, type HubHttpRouteContext } from "./context.js";
+import { SSE_HEADERS, sseEventFrame, writeSseChunk, type HubHttpRouteContext } from "./context.js";
 
 type MsgOf<T extends P.HubToClientMessage["type"]> = Extract<P.HubToClientMessage, { type: T }>;
 interface ClientMeta {
@@ -65,18 +65,12 @@ export function createHubWsHub(
     assistantSse.delete(res);
   };
   const writeSse = (res: http.ServerResponse, frame: string) => {
-    if (!res.writableEnded && !res.destroyed) {
-      try {
-        res.write(frame);
-        return;
-      } catch {
-        res.destroy();
-      }
+    if (!writeSseChunk(res, frame)) {
+      dropSse(res);
     }
-    dropSse(res);
   };
   const sendSse = (event: string, data: unknown) => {
-    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    const frame = sseEventFrame(event, JSON.stringify(data));
     for (const res of assistantSse.keys()) writeSse(res, frame);
   };
   const bc = (msg: P.HubToClientMessage) => {
@@ -348,7 +342,7 @@ export function createHubWsHub(
       res.writeHead(200, SSE_HEADERS);
       assistantSse.set(res, setInterval(() => writeSse(res, ": keepalive\n\n"), 20_000).unref());
       res.once("close", () => dropSse(res));
-      writeSse(res, `event: assistant_items\ndata: ${JSON.stringify(initial)}\n\n`);
+      writeSse(res, sseEventFrame("assistant_items", JSON.stringify(initial)));
       return true;
     },
     handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer) {

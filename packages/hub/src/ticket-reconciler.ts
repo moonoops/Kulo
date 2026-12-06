@@ -25,7 +25,7 @@ import { formatConnectionRequestMessage, formatWorkerRelayMessage } from "./prom
 import { formatWorkerInitialPrompt } from "./prompts/worker.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import { RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
-import type { createWorkerTicketTask } from "./scheduler.js";
+import { applyCapDefer, type createWorkerTicketTask } from "./scheduler.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
 import { resolveEffectiveIdentityDir } from "./settings.js";
 import * as S from "./state.js";
@@ -353,10 +353,7 @@ export class TicketReconciler {
       const defer = this.scheduledWakeDeferUntil(t, now);
       if (defer != null && defer > now) {
         await this.#editTicket(ticketId, ctx, (live) => {
-          if (live.runEpoch !== t.runEpoch || live.status !== "waiting" || !live.schedule) return;
-          live.schedule.nextRunAt = defer;
-          live.waiting = { reason: "time", since: Date.now(), until: defer, detail: "已达后台用量上限，推迟至额度重置后继续" };
-          live.updatedAt = Date.now();
+          if (live.runEpoch === t.runEpoch && live.status === "waiting" && live.schedule) applyCapDefer(live, defer);
         });
         await runtimeGates.broadcastTickets(ctx);
         return;

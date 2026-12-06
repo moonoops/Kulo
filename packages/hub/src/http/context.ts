@@ -75,16 +75,17 @@ function wrapRow<TBase extends HubRouterBase>(fn: (c: HubRouteCtx<TBase>) => unk
 
 export function createHubRouter<TBase extends HubRouterBase = HubHttpRouteContext>(
   rows: readonly RouteRow<TBase>[],
-  { allow405 = false, ...rest }: Omit<HttpRouterOptions, "sendJson"> & { allow405?: boolean } = {},
+  { allow405 = false, on405, ...rest }: Omit<HttpRouterOptions, "sendJson"> & { allow405?: boolean; on405?: Record<string, string> } = {},
 ): HubRouterHandle<TBase> {
   const make = () => new HttpRouter<TBase>({
     onError: (e) => { throw e; },
     ...rest,
     sendJson: (res, status, payload, headers) => {
+      const out = status === 405 && on405 ? on405 : payload;
       const fn = senders.get(res);
-      if (!fn) return sendJson(res, status, payload, headers);
+      if (!fn) return sendJson(res, status, out, headers);
       if (headers && typeof res.setHeader === "function") for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
-      fn(res, status, payload, ...(headers ? [headers] : []));
+      fn(res, status, out, ...(headers ? [headers] : []));
     },
   });
   const byMethod = new Map<HttpMethod | "*", HttpRouter<TBase>>();
@@ -99,6 +100,22 @@ export function createHubRouter<TBase extends HubRouterBase = HubHttpRouteContex
   return allow405
     ? (byMethod.get("*") ?? make())
     : { handle: (c) => byMethod.get((c.req.method ?? "GET").toUpperCase() as HttpMethod)?.handle(c) ?? Promise.resolve(false) };
+}
+
+export const sseEventFrame = (event: string, data: string, id?: number): string =>
+  `${id !== undefined ? `id: ${id}\n` : ""}event: ${event}\ndata: ${data}\n\n`;
+export function writeSseChunk(res: ServerResponse, chunk: string, maxQueued?: number): boolean {
+  if (res.destroyed || res.writableEnded || (maxQueued !== undefined && res.writableLength > maxQueued)) {
+    !res.destroyed && res.destroy();
+    return false;
+  }
+  try {
+    res.write(chunk);
+    return true;
+  } catch (error) {
+    res.destroy(error instanceof Error ? error : undefined);
+    return false;
+  }
 }
 
 export async function runHubRouter<TBase extends HubRouterBase>(router: HubRouterHandle<TBase>, ctx: TBase): Promise<boolean> {

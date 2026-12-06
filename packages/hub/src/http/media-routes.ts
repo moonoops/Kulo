@@ -165,11 +165,11 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
     }
     return s.principalId;
   };
+  const reqAuth = (p: string | undefined) => (!p || !active(p) ? upErr("Unauthorized", 401) : p);
   const handleSession = (req: IncomingMessage, res: ServerResponse, url: URL): void => {
     const bearerUrl = new URL(url);
     bearerUrl.searchParams.delete("token");
-    const principal = /^Bearer\s+\S+$/i.test(req.headers.authorization ?? "") ? options.authenticate(req, bearerUrl) : undefined;
-    if (!principal || !active(principal)) upErr("Unauthorized", 401);
+    const principal = reqAuth(/^Bearer\s+\S+$/i.test(req.headers.authorization ?? "") ? options.authenticate(req, bearerUrl) : undefined);
     const reqOrigin = resolveHttpRequestOrigin(req, options.isMobileConnector?.(req) === true);
     const origin = req.headers.origin;
     if (origin && (origin !== reqOrigin || URL.parse(origin)?.origin !== origin)) upErr("无效的资源会话来源", 403);
@@ -182,8 +182,7 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
     sendMediaJson(res, 200, { expiresAt, limits: MEDIA_UPLOAD_LIMITS });
   };
   const handleUpload = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
-    const principal = options.authenticate(req, url);
-    if (!principal || !active(principal)) upErr("Unauthorized", 401);
+    const principal = reqAuth(options.authenticate(req, url));
     const uploadId = req.headers["x-upload-id"];
     if (uploadId !== undefined && (typeof uploadId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(uploadId))) upErr("无效的上传标识");
     const idempotencyKey = uploadId === undefined ? undefined : `upload:${JSON.stringify([principal, uploadId])}`;
@@ -228,9 +227,7 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
     });
   };
   const handleRead = async (req: IncomingMessage, res: ServerResponse, url: URL, rawId: string, sub?: string): Promise<void> => {
-    const rawPrincipal = options.authenticate(req, url) ?? fromCookie(req);
-    const principal = rawPrincipal && active(rawPrincipal) ? rawPrincipal : undefined;
-    if (!principal) upErr("Unauthorized", 401);
+    const principal = reqAuth(options.authenticate(req, url) ?? fromCookie(req));
     const loaded = options.uploads.getUpload(decodeUriParam(rawId, () => new UploadError("无效的资源标识", 400)));
     if (!loaded) upErr("Attachment not found", 404);
     if (loaded.record.internalOnly) upErr("内部资源不可直接访问", 403);

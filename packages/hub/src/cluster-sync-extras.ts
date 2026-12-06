@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { DatabaseSync, backup as sqliteBackup } from "node:sqlite";
 import * as E from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { getOrCreateClusterKek, runWithClusterKeyLock, type ConnectionSecretFields, type ConnectionVaultKeyStore } from "./connection-vault.js";
 import { KuloHttpError } from "./core/errors.js";
 import { readJsonFile, writeFileAtomic, writeJsonFileAtomic } from "./core/json-store.js";
-import { checkSqliteQuick } from "./core/sqlite-db.js";
+import { SqliteDb } from "./core/sqlite-db.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isAllowedLegacyHubUrl } from "./device-helpers.js";
 
@@ -100,8 +99,9 @@ export const rmf = (p: string) => fs.rmSync(p, { force: true });
 export const isTrustedSshKnownHostsPath = (rel: string) => KNOWN_HOSTS_REL.test(rel);
 export const shouldSkipTempFile = (n: string) => n.endsWith(".tmp") || n.endsWith(".part") || n.endsWith(".lock") || n === ".DS_Store";
 export const shouldSkipUploadEntry = (n: string) => shouldSkipTempFile(n) || n === "drafts" || n === ".incomplete";
-const readNoFollow = <T>(file: string) => readJsonFile<T>(file, { noFollow: true });
-const readSafeJson = <T>(file: string) => readJsonFile<T | undefined>(file, { noFollow: true, onCorrupt: () => undefined });
+export const readNoFollow = <T>(file: string) => readJsonFile<T>(file, { noFollow: true });
+export const readSafeJson = <T>(file: string) => readJsonFile<T | undefined>(file, { noFollow: true, onCorrupt: () => undefined });
+export const writeSyncJson = (file: string, value: unknown) => writeJsonFileAtomic(file, value, { mode: 0o600, pretty: true });
 const findHealth = <T extends { name: string }>(dbs: readonly T[]) => dbs.find((d) => d.name === HEALTH_DB);
 export function linkOrCopyFile(s: string, d: string) {
   try { fs.linkSync(s, d); }
@@ -112,8 +112,8 @@ export function withFd<T>(file: string, flags: fs.OpenMode, fn: (fd: number) => 
   try { return fn(fd); }
   finally { fs.closeSync(fd); }
 }
-function withReadOnlySqlite<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+function withReadOnlySqlite<T>(filePath: string, fn: (db: SqliteDb) => T): T {
+  const db = new SqliteDb({ filePath, readOnly: true, foreignKeys: false, rejectSymlink: false });
   try { return fn(db); }
   finally { ignore(() => db.close()); }
 }
@@ -320,7 +320,7 @@ export async function fetchAndDecryptEnvelope(
 }
 export function verifySqliteQuickCheck(filePath: string, errorPrefix?: string) {
   withReadOnlySqlite(filePath, (db) => {
-    const res = checkSqliteQuick(db);
+    const res = db.quickCheck();
     if (!res.ok) fail(errorPrefix ? `${errorPrefix}${basename(filePath)}` : `SQLite quick_check failed: ${res.messages[0] ?? "unknown"}`);
   });
 }
@@ -336,11 +336,10 @@ export async function backupSnapshotSqlite(src: string, dst: string): Promise<bo
   const st = lstat(src);
   if (!st) return false;
   if (!st.isFile()) fail("数据库备份源必须为普通文件。");
-  const db = new DatabaseSync(src, { readOnly: true });
+  const db = new SqliteDb({ filePath: src, readOnly: true, foreignKeys: false });
   try {
     fs.closeSync(fs.openSync(dst, "wx", 0o600));
-    db.exec("PRAGMA busy_timeout = 5000");
-    await sqliteBackup(db, dst, { rate: 256 });
+    await db.backupTo(dst, { rate: 256 });
     return true;
   } finally { ignore(() => db.close()); }
 }
