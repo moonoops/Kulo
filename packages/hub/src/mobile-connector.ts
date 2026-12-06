@@ -1,489 +1,346 @@
 import fs from "node:fs";
 import net from "node:net";
-import path from "node:path";
+import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { CLOUD_P2P_SYNTHETIC_ORIGIN, type MobileConnectionCandidate } from "@kulo/protocol";
-import { DeviceConnectionError } from "./device-helpers.js";
+import { cloneJson } from "./core/json-store.js";
+import { compact, isRecord } from "./core/validation.js";
+import { DeviceConnectionError, isPort } from "./device-helpers.js";
 import { buildAugmentedHostPath } from "./host-path.js";
 
 export interface MobileConnectorP2pStatus {
-  enabled: boolean;
-  state: string;
-  roomConnected?: boolean;
-  pairingConnected?: boolean;
-  activeSessions?: number;
-  staleClusterEpoch?: boolean;
-  error?: string;
+  enabled: boolean; state: string; roomConnected?: boolean; pairingConnected?: boolean;
+  activeSessions?: number; staleClusterEpoch?: boolean; error?: string;
 }
-
 export interface MobileConnectorCloudP2pConfig {
-  enabled: boolean;
-  signalOrigin: string;
-  roomId?: string;
-  hubSignalToken?: string;
-  clusterEpoch?: number;
-  roomPrivateKey?: string;
-  hubProof?: string;
+  enabled: boolean; signalOrigin: string; roomId?: string; hubSignalToken?: string;
+  clusterEpoch?: number; roomPrivateKey?: string; hubProof?: string;
   pairingSession?: { sessionId: string; hubPairingToken: string; expiresAt: number };
 }
-
 export interface MobileConnectorStatus {
-  hubId: string;
-  spkiSHA256: string;
-  boundPort?: number;
-  candidates: MobileConnectionCandidate[];
+  hubId: string; spkiSHA256: string; boundPort?: number; candidates: MobileConnectionCandidate[];
   tailscale: { mode: "system" | "embedded" | "unavailable"; state: string; loginAvailable: boolean };
   p2p?: MobileConnectorP2pStatus;
 }
-
 export interface MobileConnectorOptions {
-  binaryPath?: string;
-  listen?: string;
-  /** An explicit verified system-node list; omission discovers the local CLI. */
-  systemTailscaleOrigins?: string[];
-  enableTailscale?: boolean;
+  binaryPath?: string; listen?: string; systemTailscaleOrigins?: string[]; enableTailscale?: boolean;
 }
 
-type Pending = { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
+type Pending = { resolve(v: unknown): void; reject(e: Error): void; timer: ReturnType<typeof setTimeout> };
+const STOPPED = "connector_stopped";
+const unavail = (code: string) => new DeviceConnectionError("手机安全连接暂不可用，请检查连接器后重试。", 503, code);
+const validPort = (v: unknown) => (isPort(v) ? v : undefined);
+const portFromListen = (s: string) => validPort(Number(/:(\d+)$/.exec(s)?.[1]));
 
-function unavailable(code: string): DeviceConnectionError {
-  return new DeviceConnectionError("手机安全连接暂不可用，请检查连接器后重试。", 503, code);
-}
+const pickPort = () => new Promise<number | undefined>((res, rej) => {
+  const srv = net.createServer((s) => s.destroy());
+  srv.once("error", rej).listen(0, "0.0.0.0", () => {
+    const a = srv.address(), p = a && typeof a === "object" ? validPort(a.port) : undefined;
+    srv.close((e) => (e ? rej(e) : res(p)));
+  });
+}).catch(() => undefined);
 
-function listenerPort(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65535 ? value : undefined;
-}
+const tailnetIp = (v: unknown): v is string => typeof v === "string" && (
+  (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:\d{1,3})\.(?:\d{1,3})$/.test(v) && v.split(".").every((p) => Number(p) <= 255)) ||
+  /^fd7a:115c:a1e0:[\da-f:]+$/i.test(v)
+);
 
-function portFromListenAddress(listen: string): number | undefined {
-  return listenerPort(Number(/:(\d+)$/.exec(listen)?.[1]));
-}
-
-function pickListenerPort(): Promise<number | undefined> {
-  return new Promise<number | undefined>((resolve, reject) => {
-    const probe = net.createServer((socket) => socket.destroy());
-    probe.once("error", reject);
-    probe.listen(0, "0.0.0.0", () => {
-      const address = probe.address();
-      const port = address && typeof address === "object" ? listenerPort(address.port) : undefined;
-      probe.close((error) => error ? reject(error) : resolve(port));
-    });
-  }).catch(() => undefined); // The Go process can still allocate its own port when the Hub cannot bind.
-}
-
-function tailnetIp(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  if (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:\d{1,3})\.(?:\d{1,3})$/.test(value)) {
-    return value.split(".").every((part) => Number(part) <= 255);
-  }
-  return /^fd7a:115c:a1e0:[\da-f:]+$/i.test(value);
-}
-
-/** Read the existing daemon; this never runs up/login or modifies its preferences. */
 export async function discoverSystemTailscale(): Promise<{ known: boolean; origins: string[] }> {
-  const commands = process.platform === "darwin"
-    ? ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"]
-    : process.platform === "win32"
-      ? [path.win32.join(process.env.ProgramFiles ?? "C:\\Program Files", "Tailscale", "tailscale.exe"), "tailscale.exe", "tailscale"]
+  const cmds = process.platform === "darwin" ? ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"]
+    : process.platform === "win32" ? [win32.join(process.env.ProgramFiles ?? "C:\\Program Files", "Tailscale", "tailscale.exe"), "tailscale.exe", "tailscale"]
       : ["tailscale"];
-  for (const command of commands) {
-    const result = await new Promise<string | undefined>((resolve) => {
-      execFile(command, ["status", "--json"], { timeout: 3_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: { ...process.env, PATH: buildAugmentedHostPath() } },
-        (error, stdout) => resolve(error ? undefined : stdout));
+  for (const cmd of cmds) {
+    const out = await new Promise<string | undefined>((r) => {
+      execFile(cmd, ["status", "--json"], { timeout: 3_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: { ...process.env, PATH: buildAugmentedHostPath() } }, (e, s) => r(e ? undefined : s));
     });
-    if (!result) continue;
-    let status: { BackendState?: unknown; TailscaleIPs?: unknown };
-    try { status = JSON.parse(result); } catch { continue; }
-    if (typeof status.BackendState !== "string") continue;
-    if (status.BackendState !== "Running") return { known: true, origins: [] };
-    if (!Array.isArray(status.TailscaleIPs)) continue;
-    const ips = status.TailscaleIPs.filter(tailnetIp);
+    if (!out) continue;
+    let st: { BackendState?: unknown; TailscaleIPs?: unknown };
+    try { st = JSON.parse(out); } catch { continue; }
+    if (typeof st.BackendState !== "string") continue;
+    if (st.BackendState !== "Running") return { known: true, origins: [] };
+    const ips = Array.isArray(st.TailscaleIPs) ? st.TailscaleIPs.filter(tailnetIp) : [];
     if (ips.length) return { known: true, origins: ips.map((ip) => `https://${ip.includes(":") ? `[${ip}]` : ip}`) };
   }
   return { known: false, origins: [] };
 }
 
-/** Owns only the bundled process and its private IPC, never the system daemon. */
 export class MobileConnector {
   readonly token = randomBytes(32).toString("base64url");
   readonly #pending = new Map<string, Pending>();
-  readonly #options: MobileConnectorOptions;
-  readonly #stateDir: string;
-  readonly #listenerFile: string;
+  readonly #o: MobileConnectorOptions;
+  readonly #dir: string;
+  readonly #portFile: string;
   readonly #hubId: string;
   readonly #upstream: () => Promise<string>;
-  readonly #onUnexpectedExit?: () => void;
-  readonly #onEndpointsChanged?: (status: MobileConnectorStatus) => void;
+  readonly #onExit?: () => void;
+  readonly #onChange?: (s: MobileConnectorStatus) => void;
   #child?: ChildProcessWithoutNullStreams;
-  #initializing?: Promise<MobileConnectorStatus>;
+  #init?: Promise<MobileConnectorStatus>;
   #stopping?: Promise<void>;
   #status?: MobileConnectorStatus;
-  #activeListener?: { selectedPort?: number; publishedEndpoints?: string };
-  #authURL = "";
-  #closed = false;
-  #abortingStart = false;
-  #generation = 0;
-  #sequence = 0;
-  #systemOrigins: string[] = [];
-  #systemCheckedAt = 0;
-  #systemRefresh?: Promise<void>;
-  #desiredCloudP2p?: MobileConnectorCloudP2pConfig;
+  #listener?: { port?: number; pub?: string };
+  #authURL = ""; #closed = false; #aborting = false; #gen = 0; #seq = 0;
+  #sysOrigins: string[] = []; #sysAt = 0; #sysFlight?: Promise<void>;
+  #p2p?: MobileConnectorCloudP2pConfig;
 
-  constructor(input: {
+  constructor(i: {
     stateDir: string; hubId: string; upstream: () => Promise<string>; options?: MobileConnectorOptions;
-    onUnexpectedExit?: () => void; onEndpointsChanged?: (status: MobileConnectorStatus) => void;
+    onUnexpectedExit?: () => void; onEndpointsChanged?: (s: MobileConnectorStatus) => void;
   }) {
-    this.#stateDir = path.join(input.stateDir, "mobile-connect");
-    this.#listenerFile = path.join(this.#stateDir, "listener.json");
-    this.#hubId = input.hubId;
-    this.#upstream = input.upstream;
-    this.#options = input.options ?? {};
-    this.#onUnexpectedExit = input.onUnexpectedExit;
-    this.#onEndpointsChanged = input.onEndpointsChanged;
+    this.#dir = join(i.stateDir, "mobile-connect");
+    this.#portFile = join(this.#dir, "listener.json");
+    this.#hubId = i.hubId; this.#upstream = i.upstream; this.#o = i.options ?? {};
+    this.#onExit = i.onUnexpectedExit; this.#onChange = i.onEndpointsChanged;
   }
 
-  get localListenPort(): number | undefined {
+  get localListenPort() {
     if (this.#status?.boundPort !== undefined) return this.#status.boundPort;
-    const listen = this.#options.listen;
-    const port = listen === undefined ? this.#readListenerPort() : portFromListenAddress(listen);
-    return port ?? this.#lanCandidatePort();
+    return (this.#o.listen === undefined ? this.#readPort() : portFromListen(this.#o.listen)) ?? this.#lanPort();
   }
-
-  /** Relay streams can use only an address belonging to the currently running child. */
-  get activeListenPort(): number | undefined {
-    if (!this.#activeListener || !this.#child || this.#child.exitCode !== null || this.#child.signalCode) return undefined;
-    return this.#status?.boundPort ?? this.#activeListener.selectedPort ?? this.#lanCandidatePort();
+  get activeListenPort() {
+    if (!this.#listener || !this.#child || this.#child.exitCode !== null || this.#child.signalCode) return;
+    return this.#status?.boundPort ?? this.#listener.port ?? this.#lanPort();
   }
+  get activeStatus() { return this.#listener && this.#status ? cloneJson(this.#status) : undefined; }
+  get desiredCloudP2pConfig() { return this.#p2p && cloneJson(this.#p2p); }
+  routeForOrigin(origin: string) { return origin === CLOUD_P2P_SYNTHETIC_ORIGIN ? "p2p" : this.#status?.candidates.find((c) => c.origin === origin)?.route; }
 
-  /** Registration must also work on LAN-only Hubs without starting a TLS listener. */
-  get activeStatus(): MobileConnectorStatus | undefined {
-    return this.#activeListener && this.#status ? structuredClone(this.#status) : undefined;
-  }
-
-  routeForOrigin(origin: string): MobileConnectionCandidate["route"] | undefined {
-    if (origin === CLOUD_P2P_SYNTHETIC_ORIGIN) return "p2p";
-    return this.#status?.candidates.find(candidate => candidate.origin === origin)?.route;
-  }
-
-  get desiredCloudP2pConfig(): MobileConnectorCloudP2pConfig | undefined {
-    return this.#desiredCloudP2p ? structuredClone(this.#desiredCloudP2p) : undefined;
-  }
-
-  async configureCloudP2P(config: MobileConnectorCloudP2pConfig): Promise<MobileConnectorStatus | undefined> {
-    this.#desiredCloudP2p = structuredClone(config);
-    if (this.#closed || this.#stopping || !this.#child || !this.#status) return undefined;
-    const generation = this.#generation;
-    await this.#requestStatus(generation, "configureCloudP2P", this.#desiredCloudP2p);
-    this.#checkGeneration(generation);
-    return this.#status ? structuredClone(this.#status) : undefined;
+  async configureCloudP2P(cfg: MobileConnectorCloudP2pConfig) {
+    this.#p2p = cloneJson(cfg);
+    if (this.#closed || this.#stopping || !this.#child || !this.#status) return;
+    const gen = this.#gen;
+    await this.#req(gen, "configureCloudP2P", this.#p2p);
+    this.#check(gen);
+    return this.#status && cloneJson(this.#status);
   }
 
   async status(): Promise<MobileConnectorStatus> {
-    const generation = this.#generation;
+    const gen = this.#gen;
     await this.ensure();
-    await this.#refreshSystemNode(generation);
-    await this.#requestStatus(generation, "status");
-    this.#checkGeneration(generation);
-    if (!this.#status) throw unavailable("connector_invalid_status");
-    this.#saveListenerPort(this.activeListenPort);
-    return structuredClone(this.#status);
+    await this.#refreshSys(gen);
+    await this.#req(gen, "status");
+    this.#check(gen);
+    if (!this.#status) throw unavail("connector_invalid_status");
+    this.#savePort(this.activeListenPort);
+    return cloneJson(this.#status);
   }
 
   ensure(): Promise<MobileConnectorStatus> {
-    if (this.#closed) return Promise.reject(unavailable("connector_closed"));
-    if (this.#initializing) return this.#initializing;
-    if (!this.#stopping && this.#child && this.#status) return Promise.resolve(structuredClone(this.#status));
-    const starting = this.#start();
-    this.#initializing = starting;
-    void starting.finally(() => { if (this.#initializing === starting) this.#initializing = undefined; }).catch(() => {});
-    return starting;
+    if (this.#closed) return Promise.reject(unavail("connector_closed"));
+    if (this.#init) return this.#init;
+    if (!this.#stopping && this.#child && this.#status) return Promise.resolve(cloneJson(this.#status));
+    const p = this.#start();
+    this.#init = p;
+    void p.finally(() => { if (this.#init === p) this.#init = undefined; }).catch(() => {});
+    return p;
   }
 
   async login(): Promise<string> {
-    const generation = this.#generation;
+    const gen = this.#gen;
     await this.ensure();
-    await this.#requestStatus(generation, "beginLogin");
-    for (let attempt = 0; attempt < 40; attempt++) {
-      this.#checkGeneration(generation);
+    await this.#req(gen, "beginLogin");
+    for (let i = 0; i < 40; i++) {
+      this.#check(gen);
       if (this.#authURL) return this.#authURL;
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      await this.#requestStatus(generation, "status");
+      await new Promise((r) => setTimeout(r, 250));
+      await this.#req(gen, "status");
     }
     throw new DeviceConnectionError("登录链接仍在准备，请重试。", 503, "tailscale_login_pending");
   }
 
-  async stop(): Promise<void> {
-    this.#generation++;
-    this.#initializing = undefined;
-    if (this.#stopping) {
-      await this.#stopping;
-      return;
-    }
-    const child = this.#child;
-    this.#status = undefined;
-    this.#activeListener = undefined;
-    this.#authURL = "";
-    const stopping = (async () => {
-      if (child) {
-        try { await this.#rpc("stop", undefined, 2_000); } catch { /* The owned process is killed below if IPC is already gone. */ }
-        if (child.exitCode === null) child.kill("SIGTERM");
-        if (child.exitCode === null && child.signalCode === null) await new Promise<void>((resolve) => {
-          const timeout = setTimeout(() => { child.kill("SIGKILL"); resolve(); }, 3_000);
-          child.once("exit", () => { clearTimeout(timeout); resolve(); });
-        });
-      }
-      this.#failPending(unavailable(this.#closed ? "connector_closed" : "connector_stopped"));
-      if (this.#child === child) this.#child = undefined;
-    })();
-    this.#stopping = stopping;
-    try {
-      await stopping;
-    } finally {
-      if (this.#stopping === stopping) this.#stopping = undefined;
-    }
-  }
+  #clear() { this.#status = undefined; this.#listener = undefined; this.#authURL = ""; }
+  #stopErr() { return unavail(this.#closed ? "connector_closed" : STOPPED); }
+  #check(gen: number) { if (this.#closed || this.#gen !== gen) throw this.#stopErr(); }
 
-  async close(): Promise<void> {
-    this.#closed = true;
-    await this.stop();
-  }
-
-  #checkGeneration(generation: number): void {
-    if (this.#closed || this.#generation !== generation) {
-      throw unavailable(this.#closed ? "connector_closed" : "connector_stopped");
-    }
-  }
-
-  async #start(): Promise<MobileConnectorStatus> {
-    const generation = this.#generation;
-    if (this.#stopping) await this.#stopping;
-    this.#checkGeneration(generation);
-    const executable = this.#options.binaryPath ?? process.env.KULO_CONNECTOR_PATH?.trim() ??
-      fileURLToPath(new URL(`../native/kulo-connector-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
-    if (!fs.existsSync(executable)) {
-      throw new DeviceConnectionError("手机连接器尚未构建，请运行 Kulo-mobile 的阶段 2 构建。", 503, "connector_not_built");
-    }
-    const upstream = await this.#upstream();
-    const systemTailscaleOrigins = this.#options.systemTailscaleOrigins ?? (await discoverSystemTailscale()).origins;
-    this.#checkGeneration(generation);
-    this.#systemOrigins = systemTailscaleOrigins;
-    this.#systemCheckedAt = Date.now();
-    const selectedPort = this.#options.listen === undefined ? await this.#prepareListenerPort() : portFromListenAddress(this.#options.listen);
-    const listen = this.#options.listen ?? `0.0.0.0:${selectedPort ?? 0}`;
-    this.#checkGeneration(generation);
-    const child = spawn(executable, ["--stdio"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-    this.#child = child;
-    // stderr is drained without forwarding raw upstream diagnostics or enrollment URLs.
-    child.stderr.resume();
-    child.stdin.on("error", () => this.#processEnded(child));
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    lines.on("line", (line) => {
-      if (line.length > 128 * 1024) { child.kill(); return; }
-      let message: { id?: string; ok?: boolean; result?: unknown; error?: unknown; event?: string; data?: unknown };
-      try { message = JSON.parse(line); } catch { child.kill(); return; }
-      if (message.event === "state") {
-        if (this.#child === child && this.#generation === generation) this.#acceptStatus(message.data);
-        return;
-      }
-      if (!message.id) return;
-      const pending = this.#pending.get(message.id);
-      if (!pending) return;
-      this.#pending.delete(message.id);
-      clearTimeout(pending.timer);
-      if (message.ok) pending.resolve(message.result);
-      else pending.reject(unavailable("connector_request_failed"));
-    });
-    child.once("error", () => this.#processEnded(child));
-    child.once("exit", () => { lines.close(); this.#processEnded(child); });
-    try {
-      await this.#requestStatus(generation, "start", { upstream, hubId: this.#hubId, stateDir: this.#stateDir,
-        connectorToken: this.token, listen, systemTailscaleOrigins });
-      if (this.#options.enableTailscale !== false) {
-        await this.#requestStatus(generation, "ensureTailscale");
-      }
-      if (this.#desiredCloudP2p?.enabled) {
-        try { await this.#requestStatus(generation, "configureCloudP2P", this.#desiredCloudP2p); }
-        catch (error) {
-          if (this.#closed || this.#generation !== generation) throw error;
-          // Legacy connector binaries without configureCloudP2P still serve LAN/Tailscale.
+  async stop() {
+    this.#gen++; this.#init = undefined;
+    if (this.#stopping) { await this.#stopping; return; }
+    const ch = this.#child;
+    this.#clear();
+    const p = (async () => {
+      if (ch) {
+        try { await this.#rpc("stop", undefined, 2_000); } catch { /* kill below */ }
+        if (ch.exitCode === null) ch.kill("SIGTERM");
+        if (ch.exitCode === null && ch.signalCode === null) {
+          await new Promise<void>((r) => { const t = setTimeout(() => { ch.kill("SIGKILL"); r(); }, 3_000); ch.once("exit", () => { clearTimeout(t); r(); }); });
         }
       }
-      this.#checkGeneration(generation);
-      if (!this.#status) throw unavailable("connector_invalid_status");
-      this.#saveListenerPort(selectedPort);
-      this.#activeListener = { selectedPort };
-      this.#publishEndpoints(this.#status);
-      return structuredClone(this.#status);
-    } catch (error) {
-      this.#abortingStart = true;
-      try {
-        if (child.exitCode === null && child.signalCode === null) child.kill();
-        this.#processEnded(child);
-      } finally {
-        this.#abortingStart = false;
+      this.#failAll(this.#stopErr());
+      if (this.#child === ch) this.#child = undefined;
+    })();
+    this.#stopping = p;
+    try { await p; } finally { if (this.#stopping === p) this.#stopping = undefined; }
+  }
+
+  async close() { this.#closed = true; await this.stop(); }
+
+  async #start(): Promise<MobileConnectorStatus> {
+    const gen = this.#gen;
+    if (this.#stopping) await this.#stopping;
+    this.#check(gen);
+    const exe = this.#o.binaryPath ?? process.env.KULO_CONNECTOR_PATH?.trim() ??
+      fileURLToPath(new URL(`../native/kulo-connector-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
+    if (!fs.existsSync(exe)) throw new DeviceConnectionError("手机连接器尚未构建，请运行 Kulo-mobile 的阶段 2 构建。", 503, "connector_not_built");
+    const upstream = await this.#upstream();
+    const systemTailscaleOrigins = this.#o.systemTailscaleOrigins ?? (await discoverSystemTailscale()).origins;
+    this.#check(gen);
+    this.#sysOrigins = systemTailscaleOrigins; this.#sysAt = Date.now();
+    const port = this.#o.listen === undefined ? (this.#readPort() ?? await pickPort()) : portFromListen(this.#o.listen);
+    const listen = this.#o.listen ?? `0.0.0.0:${port ?? 0}`;
+    this.#check(gen);
+
+    const ch = spawn(exe, ["--stdio"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    this.#child = ch; ch.stderr.resume();
+    ch.stdin.on("error", () => this.#ended(ch));
+    const lines = createInterface({ input: ch.stdout, crlfDelay: Infinity });
+    lines.on("line", (line) => {
+      if (line.length > 128 * 1024) { ch.kill(); return; }
+      let msg: { id?: string; ok?: boolean; result?: unknown; event?: string; data?: unknown };
+      try { msg = JSON.parse(line); } catch { ch.kill(); return; }
+      if (msg.event === "state") { if (this.#child === ch && this.#gen === gen) this.#accept(msg.data); return; }
+      const p = msg.id ? this.#pending.get(msg.id) : undefined;
+      if (!p) return;
+      this.#pending.delete(msg.id!); clearTimeout(p.timer);
+      if (msg.ok) p.resolve(msg.result); else p.reject(unavail("connector_request_failed"));
+    });
+    ch.once("error", () => this.#ended(ch)).once("exit", () => { lines.close(); this.#ended(ch); });
+    try {
+      await this.#req(gen, "start", { upstream, hubId: this.#hubId, stateDir: this.#dir, connectorToken: this.token, listen, systemTailscaleOrigins });
+      if (this.#o.enableTailscale !== false) await this.#req(gen, "ensureTailscale");
+      if (this.#p2p?.enabled) {
+        try { await this.#req(gen, "configureCloudP2P", this.#p2p); }
+        catch (e) { if (this.#closed || this.#gen !== gen) throw e; }
       }
-      throw error;
+      this.#check(gen);
+      if (!this.#status) throw unavail("connector_invalid_status");
+      this.#savePort(port); this.#listener = { port }; this.#publish(this.#status);
+      return cloneJson(this.#status);
+    } catch (e) {
+      this.#aborting = true;
+      try { if (ch.exitCode === null && ch.signalCode === null) ch.kill(); this.#ended(ch); } finally { this.#aborting = false; }
+      throw e;
     }
   }
 
-  #processEnded(child: ChildProcessWithoutNullStreams): void {
-    if (this.#child !== child) return;
-    const interrupted = !this.#closed && !this.#stopping && !this.#abortingStart;
-    const unexpected = interrupted && this.#status !== undefined;
-    if (interrupted) this.#generation++;
-    this.#child = undefined;
-    this.#status = undefined;
-    this.#activeListener = undefined;
-    this.#authURL = "";
-    this.#failPending(unavailable(this.#closed ? "connector_closed" : "connector_stopped"));
-    if (unexpected) this.#onUnexpectedExit?.();
+  #ended(ch: ChildProcessWithoutNullStreams) {
+    if (this.#child !== ch) return;
+    const inter = !this.#closed && !this.#stopping && !this.#aborting, unexp = inter && this.#status !== undefined;
+    if (inter) this.#gen++;
+    this.#child = undefined; this.#clear(); this.#failAll(this.#stopErr());
+    if (unexp) this.#onExit?.();
   }
 
-  #readListenerPort(): number | undefined {
+  #readPort(): number | undefined {
     try {
-      const directory = fs.lstatSync(this.#stateDir, { throwIfNoEntry: false });
-      if (!directory) return undefined;
-      if (!directory.isDirectory()) throw new Error("Invalid listener state");
-      const file = fs.lstatSync(this.#listenerFile, { throwIfNoEntry: false });
-      if (!file) return undefined;
-      if (!file.isFile()) throw new Error("Invalid listener state");
-      const port = listenerPort(JSON.parse(fs.readFileSync(this.#listenerFile, "utf8")).port);
-      if (port === undefined) throw new Error("Invalid listener state");
-      return port;
-    } catch { throw unavailable("connector_listener_state_invalid"); }
+      const dir = fs.lstatSync(this.#dir, { throwIfNoEntry: false });
+      if (!dir) return;
+      if (!dir.isDirectory()) throw 0;
+      const file = fs.lstatSync(this.#portFile, { throwIfNoEntry: false });
+      if (!file) return;
+      const p = file.isFile() ? validPort(JSON.parse(fs.readFileSync(this.#portFile, "utf8")).port) : undefined;
+      if (p === undefined) throw 0;
+      return p;
+    } catch { throw unavail("connector_listener_state_invalid"); }
   }
 
-  async #prepareListenerPort(): Promise<number | undefined> {
-    return this.#readListenerPort() ?? pickListenerPort();
-  }
-
-  #persistListenerPort(port: number): number {
-    const saved = this.#readListenerPort();
+  #persistPort(port: number): number {
+    const saved = this.#readPort();
     if (saved !== undefined) return saved;
-    fs.mkdirSync(this.#stateDir, { mode: 0o700, recursive: true });
-    const temporary = `${this.#listenerFile}.${randomBytes(8).toString("hex")}.tmp`;
-    const fd = fs.openSync(temporary, "wx", 0o600);
-    try {
-      fs.writeFileSync(fd, JSON.stringify({ port }));
-      // Publish a complete file without replacing a concurrent starter's choice.
-      fs.linkSync(temporary, this.#listenerFile);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const existing = this.#readListenerPort();
-      if (existing === undefined) throw error;
-      return existing;
-    } finally {
-      fs.closeSync(fd);
-      fs.unlinkSync(temporary);
-    }
+    fs.mkdirSync(this.#dir, { mode: 0o700, recursive: true });
+    const tmp = `${this.#portFile}.${randomBytes(8).toString("hex")}.tmp`, fd = fs.openSync(tmp, "wx", 0o600);
+    try { fs.writeFileSync(fd, JSON.stringify({ port })); fs.linkSync(tmp, this.#portFile); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      const ex = this.#readPort();
+      if (ex === undefined) throw e;
+      return ex;
+    } finally { fs.closeSync(fd); fs.unlinkSync(tmp); }
     return port;
   }
 
-  #lanCandidatePort(): number | undefined {
-    const candidate = this.#status?.candidates.find((entry) => entry.route === "lan");
-    return candidate ? listenerPort(Number(new URL(candidate.origin).port || 443)) : undefined;
+  #lanPort() { const c = this.#status?.candidates.find((e) => e.route === "lan"); return c ? validPort(Number(new URL(c.origin).port || 443)) : undefined; }
+  #savePort(selected?: number) {
+    if (this.#o.listen !== undefined) return;
+    const p = this.#status?.boundPort ?? selected ?? this.#lanPort();
+    if (p !== undefined && this.#persistPort(p) !== p) throw unavail("connector_listener_changed");
   }
 
-  #saveListenerPort(selectedPort?: number): void {
-    if (this.#options.listen !== undefined) return;
-    const port = this.#status?.boundPort ?? selectedPort ?? this.#lanCandidatePort();
-    if (port !== undefined && this.#persistListenerPort(port) !== port) throw unavailable("connector_listener_changed");
+  #publish(s: MobileConnectorStatus) {
+    if (!this.#listener || !this.#onChange) return;
+    const key = JSON.stringify([s.boundPort, s.spkiSHA256, [...new Set(s.candidates.map(({ route, origin }) => `${route} ${origin}`))].sort()]);
+    if (this.#listener.pub === key) return;
+    this.#listener.pub = key; this.#onChange(cloneJson(s));
   }
 
-  #publishEndpoints(status: MobileConnectorStatus): void {
-    if (!this.#activeListener || !this.#onEndpointsChanged) return;
-    const candidates = [...new Set(status.candidates.map(({ route, origin }) => `${route} ${origin}`))].sort();
-    const endpoints = JSON.stringify([status.boundPort, status.spkiSHA256, candidates]);
-    if (this.#activeListener.publishedEndpoints === endpoints) return;
-    this.#activeListener.publishedEndpoints = endpoints;
-    this.#onEndpointsChanged(structuredClone(status));
-  }
-
-  async #refreshSystemNode(generation: number): Promise<void> {
-    if (this.#options.enableTailscale === false || this.#options.systemTailscaleOrigins !== undefined) return;
-    if (this.#systemRefresh) return this.#systemRefresh;
-    if (Date.now() - this.#systemCheckedAt < 15_000) return;
-    this.#systemCheckedAt = Date.now();
-    const refresh = (async () => {
+  async #refreshSys(gen: number) {
+    if (this.#o.enableTailscale === false || this.#o.systemTailscaleOrigins !== undefined) return;
+    if (this.#sysFlight) return this.#sysFlight;
+    if (Date.now() - this.#sysAt < 15_000) return;
+    this.#sysAt = Date.now();
+    const p = (async () => {
       const { known, origins } = await discoverSystemTailscale();
-      // Only a confirmed stopped/logged-out state clears an already advertised system node.
-      if (!known || JSON.stringify(origins) === JSON.stringify(this.#systemOrigins)) return;
-      await this.#requestStatus(generation, "ensureTailscale", { systemTailscaleOrigins: origins });
-      this.#systemOrigins = origins;
+      if (!known || JSON.stringify(origins) === JSON.stringify(this.#sysOrigins)) return;
+      await this.#req(gen, "ensureTailscale", { systemTailscaleOrigins: origins });
+      this.#sysOrigins = origins;
     })();
-    this.#systemRefresh = refresh;
-    try { await refresh; } finally { if (this.#systemRefresh === refresh) this.#systemRefresh = undefined; }
+    this.#sysFlight = p;
+    try { await p; } finally { if (this.#sysFlight === p) this.#sysFlight = undefined; }
   }
 
-  #failPending(error: Error): void {
-    for (const pending of this.#pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
-    this.#pending.clear();
-  }
+  #failAll(err: Error) { for (const p of this.#pending.values()) { clearTimeout(p.timer); p.reject(err); } this.#pending.clear(); }
 
-  #rpc(op: string, params?: unknown, timeout = 10_000): Promise<unknown> {
-    const child = this.#child;
-    if (!child || child.exitCode !== null || child.stdin.destroyed) return Promise.reject(unavailable("connector_stopped"));
+  #rpc(op: string, params?: unknown, timeout = 10_000) {
+    const ch = this.#child;
+    if (!ch || ch.exitCode !== null || ch.stdin.destroyed) return Promise.reject(unavail(STOPPED));
     return new Promise((resolve, reject) => {
-      const id = String(++this.#sequence);
-      const timer = setTimeout(() => { this.#pending.delete(id); reject(unavailable("connector_timeout")); }, timeout);
+      const id = String(++this.#seq);
+      const timer = setTimeout(() => { this.#pending.delete(id); reject(unavail("connector_timeout")); }, timeout);
       this.#pending.set(id, { resolve, reject, timer });
-      child.stdin.write(JSON.stringify({ id, op, params }) + "\n", (error) => {
-        if (!error) return;
-        const pending = this.#pending.get(id);
-        if (!pending) return;
-        this.#pending.delete(id); clearTimeout(timer); reject(unavailable("connector_stopped"));
+      ch.stdin.write(`${JSON.stringify({ id, op, params })}\n`, (err) => {
+        if (err && this.#pending.delete(id)) { clearTimeout(timer); reject(unavail(STOPPED)); }
       });
     });
   }
 
-  async #requestStatus(generation: number, op: string, params?: unknown): Promise<void> {
-    this.#checkGeneration(generation);
-    const status = await this.#rpc(op, params);
-    this.#checkGeneration(generation);
-    this.#acceptStatus(status);
-  }
+  async #req(gen: number, op: string, params?: unknown) { this.#check(gen); const s = await this.#rpc(op, params); this.#check(gen); this.#accept(s); }
 
-  #acceptStatus(value: unknown): void {
-    if (!value || typeof value !== "object") return;
-    const input = value as MobileConnectorStatus & { authURL?: unknown };
-    if (input.hubId !== this.#hubId || typeof input.spkiSHA256 !== "string" || !/^[a-f0-9]{64}$/.test(input.spkiSHA256) || !Array.isArray(input.candidates) ||
-      input.candidates.length > 32 || !input.tailscale || !["system", "embedded", "unavailable"].includes(input.tailscale.mode) ||
-      typeof input.tailscale.state !== "string" || typeof input.tailscale.loginAvailable !== "boolean") return;
+  #accept(v: unknown) {
+    if (!isRecord(v)) return;
+    const i = v as unknown as MobileConnectorStatus & { authURL?: unknown };
+    if (i.hubId !== this.#hubId || typeof i.spkiSHA256 !== "string" || !/^[a-f0-9]{64}$/.test(i.spkiSHA256) ||
+        !Array.isArray(i.candidates) || i.candidates.length > 32 || !i.tailscale ||
+        !["system", "embedded", "unavailable"].includes(i.tailscale.mode) ||
+        typeof i.tailscale.state !== "string" || typeof i.tailscale.loginAvailable !== "boolean") return;
     const candidates: MobileConnectionCandidate[] = [];
-    for (const candidate of input.candidates) {
-      if (!candidate || !["lan", "p2p", "tailscale"].includes(candidate.route) || typeof candidate.origin !== "string") return;
-      let origin: URL;
-      try { origin = new URL(candidate.origin); } catch { return; }
-      if (origin.protocol !== "https:" || origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) return;
-      candidates.push({ route: candidate.route, origin: origin.origin });
+    for (const c of i.candidates) {
+      if (!c || !["lan", "p2p", "tailscale"].includes(c.route) || typeof c.origin !== "string") return;
+      let u: URL;
+      try { u = new URL(c.origin); } catch { return; }
+      if (u.protocol !== "https:" || u.username || u.password || u.pathname !== "/" || u.search || u.hash) return;
+      candidates.push({ route: c.route, origin: u.origin });
     }
-    if (this.#status && this.#status.spkiSHA256 !== input.spkiSHA256) return;
-    const boundPort = listenerPort(input.boundPort) ?? this.#status?.boundPort;
-    const rawP2p = input.p2p;
-    const p2p: MobileConnectorP2pStatus | undefined = rawP2p && typeof rawP2p === "object" &&
-      typeof rawP2p.enabled === "boolean" && typeof rawP2p.state === "string"
-      ? {
-          enabled: rawP2p.enabled,
-          state: rawP2p.state,
-          ...(typeof rawP2p.roomConnected === "boolean" ? { roomConnected: rawP2p.roomConnected } : {}),
-          ...(typeof rawP2p.pairingConnected === "boolean" ? { pairingConnected: rawP2p.pairingConnected } : {}),
-          ...(typeof rawP2p.activeSessions === "number" && Number.isInteger(rawP2p.activeSessions) ? { activeSessions: rawP2p.activeSessions } : {}),
-          ...(typeof rawP2p.staleClusterEpoch === "boolean" ? { staleClusterEpoch: rawP2p.staleClusterEpoch } : {}),
-          ...(typeof rawP2p.error === "string" ? { error: rawP2p.error } : {}),
-        }
-      : undefined;
-    this.#status = { hubId: this.#hubId, spkiSHA256: input.spkiSHA256, candidates, tailscale: { ...input.tailscale },
-      ...(boundPort !== undefined && { boundPort }), ...(p2p && { p2p }) };
+    if (this.#status && this.#status.spkiSHA256 !== i.spkiSHA256) return;
+    const r = i.p2p;
+    const p2p: MobileConnectorP2pStatus | undefined = isRecord(r) && typeof r.enabled === "boolean" && typeof r.state === "string"
+      ? compact({
+          enabled: r.enabled, state: r.state,
+          roomConnected: typeof r.roomConnected === "boolean" ? r.roomConnected : undefined,
+          pairingConnected: typeof r.pairingConnected === "boolean" ? r.pairingConnected : undefined,
+          activeSessions: typeof r.activeSessions === "number" && Number.isInteger(r.activeSessions) ? r.activeSessions : undefined,
+          staleClusterEpoch: typeof r.staleClusterEpoch === "boolean" ? r.staleClusterEpoch : undefined,
+          error: typeof r.error === "string" ? r.error : undefined,
+        }) : undefined;
+    this.#status = compact({ hubId: this.#hubId, spkiSHA256: i.spkiSHA256, candidates, tailscale: { ...i.tailscale }, boundPort: validPort(i.boundPort) ?? this.#status?.boundPort, p2p });
     this.#authURL = "";
-    if (typeof input.authURL === "string") {
+    if (typeof i.authURL === "string") {
       try {
-        const url = new URL(input.authURL);
-        if (url.protocol === "https:" && !url.username && !url.password &&
-          (url.hostname === "tailscale.com" || url.hostname.endsWith(".tailscale.com"))) this.#authURL = url.href;
-      } catch { /* Only the fixed official login origin is accepted. */ }
+        const u = new URL(i.authURL);
+        if (u.protocol === "https:" && !u.username && !u.password && (u.hostname === "tailscale.com" || u.hostname.endsWith(".tailscale.com"))) this.#authURL = u.href;
+      } catch { /* ignore */ }
     }
-    this.#publishEndpoints(this.#status);
+    this.#publish(this.#status);
   }
 }

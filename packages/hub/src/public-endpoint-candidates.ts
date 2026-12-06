@@ -1,136 +1,92 @@
 import { BlockList, isIP } from "node:net";
 import os from "node:os";
-import {
-  classifyIpAddress, CONNECTION_ROUTE_PRIORITY, isDisallowedPublicPort, isPeerConnectionEndpoint,
-  isValidClusterOrigin, isValidSpkiSha256, validatePublicHost,
-  type ClusterTopology, type EnvNodeDescriptor, type InterconnectedDevice, type MobileClusterHubInfo,
-  type MobileConnectionCandidate, type NodePublicAccessConfig, type RelayDirectTarget,
-} from "@kulo/protocol";
+import * as P from "@kulo/protocol";
+import { stripBrackets } from "./net-policy.js";
 
-export function publicHost(value: unknown): string | undefined {
-  const checked = validatePublicHost(value);
-  return checked.ok ? checked.host : undefined;
+type Cand = P.MobileConnectionCandidate;
+export const publicHost = (v: unknown) => { const c = P.validatePublicHost(v); return c.ok ? c.host : undefined; };
+export const publicIps = (addrs: readonly string[] = []) =>
+  [...new Set(addrs.flatMap((a) => { const c = P.validatePublicHost(a); return c.ok && c.kind !== "domain" ? [c.host] : []; }))].sort();
+export const publicOrigin = (h: string, p: number) => new URL(`https://${h.includes(":") ? `[${h}]` : h}:${p}`).origin;
+
+export function configuredPublicOrigins(cfg: P.NodePublicAccessConfig | undefined, detected: (string | undefined)[]) {
+  const port = cfg?.externalPort ?? cfg?.port;
+  if (!cfg || port === undefined || P.isDisallowedPublicPort(port)) return [];
+  return [...new Set((cfg.customHost !== undefined ? [cfg.customHost] : detected).flatMap((r) => { const h = publicHost(r); return h ? [publicOrigin(h, port)] : []; }))];
 }
 
-export function publicIps(addresses: readonly string[] = []): string[] {
-  return [...new Set(addresses.flatMap(address => {
-    const checked = validatePublicHost(address);
-    return checked.ok && checked.kind !== "domain" ? [checked.host] : [];
-  }))].sort();
-}
-
-export function publicOrigin(host: string, port: number): string {
-  return new URL(`https://${host.includes(":") ? `[${host}]` : host}:${port}`).origin;
-}
-
-export function configuredPublicOrigins(config: NodePublicAccessConfig | undefined, detectedHosts: (string | undefined)[]): string[] {
-  if (!config || isDisallowedPublicPort(config.externalPort ?? config.port)) return [];
-  const hosts = config.customHost !== undefined ? [config.customHost] : detectedHosts;
-  return [...new Set(hosts.flatMap(raw => {
-    const host = publicHost(raw);
-    return host ? [publicOrigin(host, config.externalPort ?? config.port)] : [];
-  }))];
-}
-
-export function orderedCandidates(entries: MobileConnectionCandidate[]): MobileConnectionCandidate[] {
+export function orderedCandidates(entries: Cand[]): Cand[] {
   const seen = new Set<string>();
-  return entries.map(c => ({ ...c, tlsPinned: c.tlsPinned ?? true, priority: CONNECTION_ROUTE_PRIORITY[c.route] }))
-    .sort((a, b) => a.priority - b.priority || a.origin.localeCompare(b.origin, "en") ||
-      (a.relayNodeId ?? "").localeCompare(b.relayNodeId ?? "", "en")).filter(c => {
-      const key = `${c.route}\0${c.origin}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+  return entries
+    .map((c) => ({ ...c, tlsPinned: c.tlsPinned ?? true, priority: P.CONNECTION_ROUTE_PRIORITY[c.route] }))
+    .sort((a, b) => a.priority - b.priority || a.origin.localeCompare(b.origin, "en") || (a.relayNodeId ?? "").localeCompare(b.relayNodeId ?? "", "en"))
+    .filter((c) => { const k = `${c.route}\0${c.origin}`; return !seen.has(k) && (seen.add(k), true); });
 }
 
-export function isDirectMobileEndpoint(value: unknown): value is MobileConnectionCandidate {
-  return isPeerConnectionEndpoint(value) && (value.route === "lan" || value.route === "tailscale") &&
-    value.origin.startsWith("https://") && value.tlsPinned !== false;
-}
+export const isDirectMobileEndpoint = (v: unknown): v is Cand =>
+  P.isPeerConnectionEndpoint(v) && (v.route === "lan" || v.route === "tailscale") && v.origin.startsWith("https://") && v.tlsPinned !== false;
 
-function tlsCandidatesFromUrls(urls: readonly string[], includeLegacyPublic: boolean): MobileConnectionCandidate[] {
-  return urls.flatMap<MobileConnectionCandidate>(origin => {
-    if (!isValidClusterOrigin(origin) || !origin.startsWith("https://")) return [];
-    const url = new URL(origin), host = url.hostname.replace(/^\[|\]$/gu, "");
-    const route = host.endsWith(".ts.net") ? "tailscale" : classifyIpAddress(host);
-    if (route === "lan" || route === "tailscale") return [{ route, origin }];
-    if (/\.(?:local|lan|internal|home\.arpa)$/u.test(host)) return [{ route: "lan", origin }];
-    return includeLegacyPublic && publicHost(host) && !isDisallowedPublicPort(Number(url.port || 443)) ? [{ route: "public", origin }] : [];
+function tlsFromUrls(urls: readonly string[], legacyPub: boolean): Cand[] {
+  return urls.flatMap<Cand>((origin) => {
+    if (!P.isValidClusterOrigin(origin) || !origin.startsWith("https://")) return [];
+    const u = new URL(origin), h = stripBrackets(u.hostname), r = h.endsWith(".ts.net") ? "tailscale" : P.classifyIpAddress(h);
+    if (r === "lan" || r === "tailscale") return [{ route: r, origin }];
+    if (/\.(?:local|lan|internal|home\.arpa)$/u.test(h)) return [{ route: "lan", origin }];
+    return legacyPub && publicHost(h) && !P.isDisallowedPublicPort(Number(u.port || 443)) ? [{ route: "public", origin }] : [];
   });
 }
 
-export function standbyEndpoints(
-  config: NodePublicAccessConfig | undefined, detectedHosts: string[], urls: readonly string[],
-  mobileDirectEndpoints: readonly MobileConnectionCandidate[] = [],
-): MobileConnectionCandidate[] {
-  const external = config?.enabled ? configuredPublicOrigins(config, detectedHosts) : [];
-  // The peer's ordinary listenPort serves HTTP. Only known TLS origins can supply LAN or Tailscale ports.
-  return clusterEndpointCandidates([...mobileDirectEndpoints.filter(isDirectMobileEndpoint), ...tlsCandidatesFromUrls(urls, !config),
-    ...external.map(origin => ({ route: "public" as const, origin }))]);
+export function standbyEndpoints(cfg: P.NodePublicAccessConfig | undefined, detected: string[], urls: readonly string[], direct: readonly Cand[] = []) {
+  const ext = cfg?.enabled ? configuredPublicOrigins(cfg, detected) : [];
+  return clusterEndpointCandidates([...direct.filter(isDirectMobileEndpoint), ...tlsFromUrls(urls, !cfg), ...ext.map((origin) => ({ route: "public" as const, origin }))]);
 }
 
-/** The cluster wire format permits 64 origins. Preserve a way onto each available transport. */
-export function clusterEndpointCandidates(entries: MobileConnectionCandidate[]): MobileConnectionCandidate[] {
-  const ordered = orderedCandidates(entries);
-  if (ordered.length <= 64) return ordered;
-  const selected = new Set<MobileConnectionCandidate>();
-  for (const route of new Set(ordered.map(c => c.route))) selected.add(ordered.find(c => c.route === route)!);
-  for (const candidate of ordered) {
-    if (selected.size === 64) break;
-    selected.add(candidate);
-  }
-  return ordered.filter(c => selected.has(c));
+export function clusterEndpointCandidates(entries: Cand[]) {
+  const ord = orderedCandidates(entries);
+  if (ord.length <= 64) return ord;
+  const pick = new Set<Cand>();
+  for (const r of new Set(ord.map((c) => c.route))) pick.add(ord.find((c) => c.route === r)!);
+  for (const c of ord) { if (pick.size === 64) break; pick.add(c); }
+  return ord.filter((c) => pick.has(c));
 }
 
-export function directRelayTargets(candidates: MobileConnectionCandidate[]): RelayDirectTarget[] {
-  return orderedCandidates(candidates).flatMap(c => {
+export function directRelayTargets(cands: Cand[]): P.RelayDirectTarget[] {
+  return orderedCandidates(cands).flatMap((c) => {
     if (c.route !== "lan" && c.route !== "tailscale") return [];
-    const url = new URL(c.origin);
-    if (url.protocol !== "https:") return [];
-    return [{ transport: c.route, host: url.hostname.replace(/^\[|\]$/gu, ""), port: Number(url.port || 443) }];
+    const u = new URL(c.origin);
+    return u.protocol === "https:" ? [{ transport: c.route, host: stripBrackets(u.hostname), port: Number(u.port || 443) }] : [];
   }).sort((a, b) => Number(a.transport === "lan") - Number(b.transport === "lan"));
 }
 
-function sharesSubnet(first: readonly string[], second: readonly string[], interfaces: os.NetworkInterfaceInfo[]): boolean {
-  const networks = new BlockList();
-  for (const ip of first) {
-    const family = isIP(ip);
-    if (!family) continue;
-    const cidr = interfaces.find(entry => entry.address === ip)?.cidr;
-    let prefix = family === 4 ? 24 : 64;
-    if (cidr) prefix = Number(cidr.split("/")[1]);
-    else if (classifyIpAddress(ip) === "lan") {
-      // Without an interface mask, another address in the private allocation can still be on this LAN.
-      prefix = family === 6 ? 7 : ip.startsWith("10.") ? 8 : ip.startsWith("172.") ? 12 : 16;
-    }
-    networks.addSubnet(ip, prefix, family === 4 ? "ipv4" : "ipv6");
+function sharesSubnet(a: readonly string[], b: readonly string[], ifaces: os.NetworkInterfaceInfo[]) {
+  const bl = new BlockList();
+  for (const ip of a) {
+    const f = isIP(ip);
+    if (!f) continue;
+    const cidr = ifaces.find((e) => e.address === ip)?.cidr;
+    const pfx = cidr ? Number(cidr.split("/")[1]) : P.classifyIpAddress(ip) === "lan" ? (f === 6 ? 7 : ip.startsWith("10.") ? 8 : ip.startsWith("172.") ? 12 : 16) : (f === 4 ? 24 : 64);
+    bl.addSubnet(ip, pfx, f === 4 ? "ipv4" : "ipv6");
   }
-  return second.some(ip => isIP(ip) !== 0 && networks.check(ip, isIP(ip) === 4 ? "ipv4" : "ipv6"));
+  return b.some((ip) => isIP(ip) !== 0 && bl.check(ip, isIP(ip) === 4 ? "ipv4" : "ipv6"));
 }
 
-export function independentVantage(env: EnvNodeDescriptor, local: InterconnectedDevice, localPublicIps: string[], sshHost?: string): boolean {
-  const lan = (ips: readonly string[] = []) => ips.filter(ip => classifyIpAddress(ip) === "lan");
-  const localLan = lan(local.info?.ips), remoteLan = lan(env.info?.ips), peerPublic = publicIps(env.publicIps);
-  const interfaces = Object.values(os.networkInterfaces()).flatMap(entries => entries ?? []);
-  if (sharesSubnet(localLan, remoteLan, interfaces) || sharesSubnet(localPublicIps, peerPublic, interfaces)) return false;
-  return !!(sshHost || peerPublic.length || localLan.some(ip => remoteLan.some(other => isIP(ip) === isIP(other))));
+export function independentVantage(env: P.EnvNodeDescriptor, local: P.InterconnectedDevice, localPubIps: string[], sshHost?: string) {
+  const lan = (ips: readonly string[] = []) => ips.filter((ip) => P.classifyIpAddress(ip) === "lan");
+  const lLan = lan(local.info?.ips), rLan = lan(env.info?.ips), pPub = publicIps(env.publicIps);
+  const ifaces = Object.values(os.networkInterfaces()).flatMap((e) => e ?? []);
+  return !sharesSubnet(lLan, rLan, ifaces) && !sharesSubnet(localPubIps, pPub, ifaces) &&
+    Boolean(sshHost || pPub.length || lLan.some((ip) => rLan.some((o) => isIP(ip) === isIP(o))));
 }
 
-export function standbyMobileHubs(
-  topology: ClusterTopology | undefined, publicOrigins: ReadonlyMap<string, string[]>,
-): MobileClusterHubInfo[] {
-  return (topology?.hubs ?? []).flatMap(hub => {
-    const pin = isValidSpkiSha256(hub.mobile?.spkiSHA256) ? hub.mobile.spkiSHA256 : hub.spkiSHA256;
-    if (hub.role !== "standby" || !isValidSpkiSha256(pin)) return [];
-    const sharedIdentity = hub.spkiSHA256 === undefined || hub.spkiSHA256 === pin;
-    const declared = sharedIdentity ? [...(hub.endpoints ?? []), ...tlsCandidatesFromUrls(hub.urls, !hub.endpoints && !hub.mobile)] : [];
-    const external = publicOrigins.get(hub.nodeId);
-    const candidates = [...(hub.mobile?.spkiSHA256 === pin ? hub.mobile.candidates : []), ...declared]
-      .filter(e => isPeerConnectionEndpoint(e) && e.origin.startsWith("https://") && e.tlsPinned !== false &&
-        (external === undefined || e.route !== "public"));
-    if (external) candidates.push(...external.map(origin => ({ route: "public" as const, origin })));
-    return [{ nodeId: hub.nodeId, name: hub.name, role: hub.role, priority: hub.priority, spkiSHA256: pin,
-      candidates: orderedCandidates(candidates) }];
+export function standbyMobileHubs(topo: P.ClusterTopology | undefined, pubOrigins: ReadonlyMap<string, string[]>): P.MobileClusterHubInfo[] {
+  return (topo?.hubs ?? []).flatMap((h) => {
+    const pin = P.isValidSpkiSha256(h.mobile?.spkiSHA256) ? h.mobile.spkiSHA256 : h.spkiSHA256;
+    if (h.role !== "standby" || !P.isValidSpkiSha256(pin)) return [];
+    const decl = h.spkiSHA256 === undefined || h.spkiSHA256 === pin ? [...(h.endpoints ?? []), ...tlsFromUrls(h.urls, !h.endpoints && !h.mobile)] : [];
+    const ext = pubOrigins.get(h.nodeId);
+    const cands = [...(h.mobile?.spkiSHA256 === pin ? h.mobile.candidates : []), ...decl]
+      .filter((e) => P.isPeerConnectionEndpoint(e) && e.origin.startsWith("https://") && e.tlsPinned !== false && (ext === undefined || e.route !== "public"));
+    if (ext) cands.push(...ext.map((origin) => ({ route: "public" as const, origin })));
+    return [{ nodeId: h.nodeId, name: h.name, role: h.role, priority: h.priority, spkiSHA256: pin, candidates: orderedCandidates(cands) }];
   });
 }

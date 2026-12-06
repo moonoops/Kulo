@@ -1,505 +1,448 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import {
-  collectDevicePublicIps, probePublicEndpoint, type EnvManager, type PublicIngressManager, type PublicProbeTransport,
-} from "@kulo/env";
-import {
-  DEFAULT_PUBLIC_ACCESS_PORT, PUBLIC_RELAY_CAPABILITY, isValidSpkiSha256,
-  type ClusterTopology, type ConnectionRoute, type DeviceInterconnectionView, type DiscoverableRelayCandidate, type EnvNodeDescriptor,
-  type EnvPublicProbeResult, type EnvRelayStatusReport, type HubPublicProbeRequest, type HubRelayConfigDirective,
-  type InterconnectedDevice, type MobileConnectionMetadata, type MobilePublicProfile,
-  type PublicAccessRuntimeStatus, type PublicFirewallStatus,
-} from "@kulo/protocol";
+import type { IncomingMessage } from "node:http";
+import { connect } from "node:net";
+import type { Duplex } from "node:stream";
+import { collectDevicePublicIps, probePublicEndpoint, RelayMux, type EnvManager, type PublicIngressManager, type PublicProbeTransport, type RelayUpstream } from "@kulo/env";
+import * as P from "@kulo/protocol";
+import { WebSocketServer, type WebSocket } from "ws";
+import { cloneJson } from "./core/json-store.js";
+import { compact } from "./core/validation.js";
 import type { DeviceInterconnectionManager } from "./devices.js";
-import { DeviceConnectionError } from "./device-helpers.js";
+import { DeviceConnectionError, isPort } from "./device-helpers.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
 import type { MobileConnector, MobileConnectorStatus } from "./mobile-connector.js";
-import {
-  configuredPublicOrigins, directRelayTargets, independentVantage, isDirectMobileEndpoint,
-  orderedCandidates, publicHost, publicIps, standbyMobileHubs,
-} from "./public-endpoint-candidates.js";
+import * as C from "./public-endpoint-candidates.js";
+
 export { buildInvitationPayloadWithQrBudget } from "./mobile-pairing.js";
 
+type Dev = P.InterconnectedDevice;
+type View = P.DeviceInterconnectionView;
+type ConnSt = MobileConnectorStatus;
 export interface PublicEndpointOptions extends PublicProbeTransport {
   devices: Pick<DeviceInterconnectionManager, "enabled" | "hubId" | "localNodeId" | "clusterEpoch" |
     "primaryNodeId" | "preferredPrimaryNodeId" | "recordLocalMobileSpkiSHA256" | "publishMobileEndpointRevision" | "isActivePairedPrincipal">;
   env: Pick<EnvManager, "listEnvs" | "sendRelayConfig" | "requestPublicProbe">;
   connector: Pick<MobileConnector, "status" | "activeListenPort">;
-  ingress: Pick<PublicIngressManager, "setLocalHubTarget" | "clearLocalHubTarget" | "releaseIdleListener"> & {
-    readonly firewallStatus?: PublicFirewallStatus;
-  };
-  getDeviceView: () => DeviceInterconnectionView;
-  getClusterTopology?: () => ClusterTopology | undefined;
+  ingress: Pick<PublicIngressManager, "setLocalHubTarget" | "clearLocalHubTarget" | "releaseIdleListener"> & { readonly firewallStatus?: P.PublicFirewallStatus };
+  getDeviceView: () => View;
+  getClusterTopology?: () => P.ClusterTopology | undefined;
   getSshConnectionHost?: (connectionId: string) => string | undefined;
-  getLocalPublicIps?: () => string[];
-  now?: () => number;
+  getLocalPublicIps?: () => string[]; now?: () => number;
 }
-
-export interface PublicEndpointStatus extends PublicAccessRuntimeStatus { errorCode?: string }
-export type MobileEndpointMetadata = MobileConnectionMetadata & Required<Pick<MobilePublicProfile, "cluster" | "clusterHubs" | "endpointRevision">> & { version: 2; hubId: string };
-type MobileConnectorTransport = Pick<MobileConnectorStatus, "spkiSHA256" | "candidates">;
-
-interface NodeRuntime {
-  id: string;
-  configKey: string;
-  revision: number;
-  status: PublicEndpointStatus;
-  origins: string[];
-  listening: boolean;
-  excluded: Set<string>;
-  attempt: number;
-  syncAttempt: number;
-  nextProbe: number;
-  firewall?: PublicFirewallStatus;
-  flight?: Promise<PublicEndpointStatus>;
-  portSave?: PublicPortSave;
+export interface PublicEndpointStatus extends P.PublicAccessRuntimeStatus { errorCode?: string }
+export type MobileEndpointMetadata = P.MobileConnectionMetadata & Required<Pick<P.MobilePublicProfile, "cluster" | "clusterHubs" | "endpointRevision">> & { version: 2; hubId: string };
+export interface RelayHubBridgeOptions {
+  devices: Pick<DeviceInterconnectionManager, "enabled" | "authenticateEnv" | "isRevoked">;
+  isRelayAllowed(deviceId: string): boolean;
+  getLocalConnectorPort(): number | undefined;
 }
-interface PublicPortSave { fallback: () => Promise<void>; restore(): Promise<void>; restoring?: Promise<void> }
-type ProbeState = "ready" | "unreachable" | "unverified_local";
-type ProofResult = { state: ProbeState; origin: string; error?: string };
-interface LocalBinding { key: string; promise: Promise<void> }
-interface LocalSync { node: NodeRuntime; status?: MobileConnectorStatus }
-const RENEW_MS = 120_000, LEASE_MS = 300_000, BACKOFF_MS = 10_000;
+type Transport = Pick<ConnSt, "spkiSHA256" | "candidates">;
+interface PortSave { fallback: () => Promise<void>; restore(): Promise<void>; restoring?: Promise<void> }
+interface NodeRt {
+  id: string; key: string; rev: number; status: PublicEndpointStatus; origins: string[];
+  listening: boolean; excluded: Set<string>; attempt: number; syncAttempt: number; nextProbe: number;
+  fw?: P.PublicFirewallStatus; flight?: Promise<PublicEndpointStatus>; portSave?: PortSave;
+}
+type ProofResult = { state: "ready" | "unreachable" | "unverified_local"; origin: string; error?: string };
 
-function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+const UNREACH = "unreachable" as const;
+const UNVER = "unverified_local" as const;
+const DIS = "disabled" as const;
+const START = "starting" as const;
+const PORT_IN_USE = "public_port_in_use";
+const CONN_UNAVAIL = "connector_unavailable";
+const RELAY_ERR: Record<string, string> = { [PORT_IN_USE]: "中继公网监听端口已被占用。", backhaul_unavailable: "中继无法连接主脑。" };
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const isRelayEnv = (e?: P.EnvNodeDescriptor) => Boolean(e?.online && e.executionKind !== "native-device" && e.capabilities.includes(P.PUBLIC_RELAY_CAPABILITY));
 
-function formatUnreachableError(rawError: string, firewall?: PublicFirewallStatus, port?: number): string {
-  if (firewall?.state === "manual_required" && firewall.backend && port) {
-    return `${rawError}（节点无权限自动配置 ${firewall.backend}，请手动放行 ${port}/tcp）`;
-  }
-  if (firewall?.state === "error") {
-    return `${rawError}（自动配置本机防火墙失败${firewall.error ? `：${firewall.error}` : ""}）`;
-  }
-  return rawError;
+function fmtUnreachable(raw: string, fw?: P.PublicFirewallStatus, port?: number) {
+  if (fw?.state === "manual_required" && fw.backend && port) return `${raw}（节点无权限自动配置 ${fw.backend}，请手动放行 ${port}/tcp）`;
+  return fw?.state === "error" ? `${raw}（自动配置本机防火墙失败${fw.error ? `：${fw.error}` : ""}）` : raw;
 }
 
 export class PublicEndpointsService {
+  readonly #o: PublicEndpointOptions;
   readonly #key = randomBytes(32);
-  readonly #nodes = new Map<string, NodeRuntime>();
-  readonly #saves = new KeyedSerialQueue();
-  readonly #directives = new Map<string, HubRelayConfigDirective>();
-  readonly #lifetime = new AbortController();
+  readonly #n = new Map<string, NodeRt>();
+  readonly #sv = new KeyedSerialQueue();
+  readonly #d = new Map<string, P.HubRelayConfigDirective>();
+  readonly #life = new AbortController();
   readonly #now: () => number;
-  #revision: number;
-  #metadataChanged = false;
+  #rev: number; #changed = false; #closed = false;
   #timer?: NodeJS.Timeout;
-  #connectorFlight?: Promise<MobileConnectorStatus>;
-  #localBinding?: LocalBinding;
-  #pendingLocal?: { request: LocalSync; promise: Promise<void> };
-  #closed = false;
+  #cf?: Promise<ConnSt>;
+  #lb?: { key: string; promise: Promise<void> };
+  #pl?: { req: { node: NodeRt; status?: ConnSt }; promise: Promise<void> };
 
-  constructor(private readonly options: PublicEndpointOptions) {
-    this.#now = options.now ?? Date.now;
-    this.#revision = this.#now();
+  constructor(opts: PublicEndpointOptions) { this.#o = opts; this.#now = opts.now ?? Date.now; this.#rev = this.#now(); }
+
+  #status(s?: ConnSt) { return s ? Promise.resolve(s) : (this.#cf ??= this.#o.connector.status().finally(() => { this.#cf = undefined; })); }
+  #id(id: string) { return id === "local" ? this.#o.devices.localNodeId : id; }
+  #dev(id: string, v = this.#o.getDeviceView()) {
+    const d = v.devices.find((x) => x.id === this.#id(id));
+    if (!d) throw new DeviceConnectionError("找不到这个设备。", 404, "device_not_found");
+    return d;
   }
-
-  #status(status?: MobileConnectorStatus): Promise<MobileConnectorStatus> {
-    if (status) return Promise.resolve(status);
-    this.#connectorFlight ??= this.options.connector.status().finally(() => { this.#connectorFlight = undefined; });
-    return this.#connectorFlight;
+  #ips(d: Dev, e?: P.EnvNodeDescriptor) {
+    return C.publicIps(d.kind === "local" ? (this.#o.getLocalPublicIps ?? collectDevicePublicIps)() : e?.publicIps);
   }
+  #ssh(d: Dev) { return d.sshConnectionId ? C.publicHost(this.#o.getSshConnectionHost?.(d.sshConnectionId)) : undefined; }
 
-  #device(id: string, view = this.options.getDeviceView()): InterconnectedDevice {
-    const device = view.devices.find(d => d.id === (id === "local" ? this.options.devices.localNodeId : id));
-    if (!device) throw new DeviceConnectionError("找不到这个设备。", 404, "device_not_found");
-    return device;
-  }
-
-  #ips(device: InterconnectedDevice, env?: EnvNodeDescriptor): string[] {
-    return publicIps(device.kind === "local" ? (this.options.getLocalPublicIps ?? collectDevicePublicIps)() : env?.publicIps);
-  }
-
-  #ssh(device: InterconnectedDevice): string | undefined {
-    return device.sshConnectionId ? publicHost(this.options.getSshConnectionHost?.(device.sshConnectionId)) : undefined;
-  }
-
-  #node(device: InterconnectedDevice, envs = this.options.env.listEnvs()): NodeRuntime {
-    const ips = this.#ips(device, envs.find(e => e.id === device.id));
-    const config = device.publicAccess;
-    const enabled = !!config?.enabled && this.options.devices.enabled && !this.#closed &&
-      (device.kind === "local" || (config.allowRelay !== false && (!device.deviceKind || device.deviceKind === "computer")));
-    const origins = configuredPublicOrigins(config, config && !config.customHost ? [...ips, this.#ssh(device)] : []);
-    const configKey = JSON.stringify([enabled, config, origins]);
-    let node = this.#nodes.get(device.id);
-    if (node?.configKey !== configKey) {
-      const revision = ++this.#revision;
-      if (node && (config || node.origins.length || node.status.state !== "disabled")) this.#metadataChanged = true;
-      node = { id: device.id, configKey, revision, origins, listening: false, attempt: 0, syncAttempt: 0, nextProbe: 0, excluded: new Set(),
-        status: { state: enabled ? "starting" : "disabled", configRevision: revision, effectiveOrigin: origins[0] } };
-      this.#nodes.set(device.id, node);
+  #node(d: Dev, envs = this.#o.env.listEnvs()): NodeRt {
+    const ips = this.#ips(d, envs.find((e) => e.id === d.id)), cfg = d.publicAccess;
+    const on = Boolean(cfg?.enabled && this.#o.devices.enabled && !this.#closed &&
+      (d.kind === "local" || (cfg.allowRelay !== false && (!d.deviceKind || d.deviceKind === "computer"))));
+    const origins = C.configuredPublicOrigins(cfg, cfg && !cfg.customHost ? [...ips, this.#ssh(d)] : []);
+    const key = JSON.stringify([on, cfg, origins]);
+    let n = this.#n.get(d.id);
+    if (n?.key !== key) {
+      const rev = ++this.#rev;
+      if (n && (cfg || n.origins.length || n.status.state !== DIS)) this.#changed = true;
+      n = { id: d.id, key, rev, origins, listening: false, attempt: 0, syncAttempt: 0, nextProbe: 0, excluded: new Set(), status: { state: on ? START : DIS, configRevision: rev, effectiveOrigin: origins[0] } };
+      this.#n.set(d.id, n);
     }
-    node.status.detectedPublicIps = ips;
-    return node;
+    n.status.detectedPublicIps = ips;
+    return n;
   }
 
-  getNodeStatus(id: string, view?: DeviceInterconnectionView): PublicEndpointStatus {
-    const device = this.#device(id, view), node = this.#node(device);
-    if (device.kind !== "local" && node.status.state !== "disabled" && device.status !== "online") {
-      node.listening = false;
-      return { ...structuredClone(node.status), state: "unreachable", errorCode: "peer_offline", error: "节点当前离线。" };
+  #reset(n: NodeRt, timer = false) { n.listening = false; n.attempt++; n.flight = undefined; if (timer) n.nextProbe = 0; }
+
+  getNodeStatus(id: string, view?: View): PublicEndpointStatus {
+    const d = this.#dev(id, view), n = this.#node(d);
+    if (d.kind !== "local" && n.status.state !== DIS && d.status !== "online") {
+      n.listening = false;
+      return { ...cloneJson(n.status), state: UNREACH, errorCode: "peer_offline", error: "节点当前离线。" };
     }
-    return structuredClone(node.status);
+    return cloneJson(n.status);
   }
 
-  peekNodeStatus(id: string): PublicEndpointStatus | undefined {
-    const node = this.#nodes.get(id === "local" ? this.options.devices.localNodeId : id);
-    return node && structuredClone(node.status);
-  }
+  peekNodeStatus(id: string) { const n = this.#n.get(this.#id(id)); return n && cloneJson(n.status); }
+  withNodeSave(id: string, save: () => Promise<void>) { return this.#sv.enqueue(id, save); }
 
-  withNodeSave(id: string, save: () => Promise<void>): Promise<void> {
-    return this.#saves.enqueue(id, save);
-  }
-
-  // A relay can report its first bind after the HTTP response deadline.
-  watchPortSave(id: string, restore: (resumePrevious: () => void) => Promise<void>): PublicPortSave {
-    const fallback = this.#nodes.get(id)?.portSave?.fallback;
-    const node = this.#node(this.#device(id));
-    if (node.portSave) return node.portSave;
-    // Restore the preceding request first. If its bind was still pending, retain the last settled configuration.
-    const revert = () => restore(() => { if (fallback) this.watchPortSave(id, fallback); });
-    const save: PublicPortSave = { fallback: fallback ?? revert, restore: () => save.restoring ??= revert() };
-    if (!node.listening && node.status.state !== "disabled") node.portSave = save;
+  watchPortSave(id: string, restore: (resume: () => void) => Promise<void>): PortSave {
+    const fb = this.#n.get(id)?.portSave?.fallback, n = this.#node(this.#dev(id));
+    if (n.portSave) return n.portSave;
+    const rev = () => restore(() => { if (fb) this.watchPortSave(id, fb); });
+    const save: PortSave = { fallback: fb ?? rev, restore: () => (save.restoring ??= rev()) };
+    if (!n.listening && n.status.state !== DIS) n.portSave = save;
     return save;
   }
 
-  #portConflict(node: NodeRuntime): void {
-    const save = node.portSave;
-    node.portSave = undefined;
-    if (save) void save.restore().catch(error => console.error("Public port configuration rollback failed", message(error)));
+  #portConflict(n: NodeRt) {
+    const s = n.portSave; n.portSave = undefined;
+    if (s) void s.restore().catch((e) => console.error("Public port configuration rollback failed", errMsg(e)));
   }
 
-  discoverableRelays(view = this.options.getDeviceView()): DiscoverableRelayCandidate[] {
-    const envs = this.options.env.listEnvs();
-    return view.devices.flatMap(device => {
-      if (device.kind === "local" || !this.options.devices.isActivePairedPrincipal(device.id) ||
-          device.deviceKind && device.deviceKind !== "computer" || !device.publicRelayCapable ||
-          device.publicAccess?.enabled || (device.status !== "online" && !device.sshConnectionId)) return [];
-      const ips = this.#ips(device, envs.find(e => e.id === device.id)), sshHost = this.#ssh(device);
-      return ips.length || sshHost ? [{ deviceId: device.id, name: device.name, detectedPublicIps: ips,
-        ...(sshHost && { sshHost }), defaultPort: DEFAULT_PUBLIC_ACCESS_PORT }] : [];
+  discoverableRelays(v = this.#o.getDeviceView()): P.DiscoverableRelayCandidate[] {
+    const envs = this.#o.env.listEnvs();
+    return v.devices.flatMap((d) => {
+      if (d.kind === "local" || !this.#o.devices.isActivePairedPrincipal(d.id) || (d.deviceKind && d.deviceKind !== "computer") ||
+          !d.publicRelayCapable || d.publicAccess?.enabled || (d.status !== "online" && !d.sshConnectionId)) return [];
+      const ips = this.#ips(d, envs.find((e) => e.id === d.id)), sshHost = this.#ssh(d);
+      return ips.length || sshHost ? [compact({ deviceId: d.id, name: d.name, detectedPublicIps: ips, sshHost, defaultPort: P.DEFAULT_PUBLIC_ACCESS_PORT })] : [];
     });
   }
 
-  computeProbeProof(nonce: string, origin?: string): string | undefined {
+  computeProbeProof(nonce: string, origin?: string) {
     if (typeof nonce !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(nonce)) return;
-    return createHmac("sha256", this.#key).update([this.options.devices.hubId, nonce, origin ?? ""].join("\0")).digest("hex");
+    return createHmac("sha256", this.#key).update([this.#o.devices.hubId, nonce, origin ?? ""].join("\0")).digest("hex");
   }
 
-  #update(node: NodeRuntime, state: PublicEndpointStatus["state"], extra: Partial<PublicEndpointStatus> = {}): void {
-    const previous = node.status;
-    node.status = { state, configRevision: node.revision, detectedPublicIps: node.status.detectedPublicIps,
-      effectiveOrigin: node.origins[0], ...(state !== "disabled" && node.firewall ? { firewall: node.firewall } : {}), ...extra };
-    if (previous.state !== state || previous.effectiveOrigin !== node.status.effectiveOrigin ||
-        previous.errorCode !== node.status.errorCode || previous.error !== node.status.error ||
-        previous.verifiedAt !== node.status.verifiedAt) this.#metadataChanged = true;
+  #update(n: NodeRt, state: PublicEndpointStatus["state"], extra: Partial<PublicEndpointStatus> = {}) {
+    const p = n.status;
+    n.status = compact({ state, configRevision: n.rev, detectedPublicIps: p.detectedPublicIps, effectiveOrigin: n.origins[0], firewall: state !== DIS ? n.fw : undefined, ...extra });
+    const s = n.status;
+    if (p.state !== state || p.effectiveOrigin !== s.effectiveOrigin || p.errorCode !== s.errorCode || p.error !== s.error || p.verifiedAt !== s.verifiedAt) this.#changed = true;
   }
 
   verifyNodePublicAccess(id: string, { force = false }: { force?: boolean } = {}): Promise<PublicEndpointStatus> {
-    const view = this.options.getDeviceView(), device = this.#device(id, view), node = this.#node(device);
-    if (node.flight) return node.flight;
-    if (node.status.state === "disabled" || node.status.errorCode && !node.listening ||
-        !force && (node.status.state === "ready" || this.#now() < node.nextProbe)) return Promise.resolve(node.status);
-    const attempt = ++node.attempt;
-    this.#update(node, "verifying");
-    const check = async (): Promise<PublicEndpointStatus> => {
-      const results: ProofResult[] = [];
+    const view = this.#o.getDeviceView(), d = this.#dev(id, view), n = this.#node(d);
+    if (n.flight) return n.flight;
+    if (n.status.state === DIS || (n.status.errorCode && !n.listening) || (!force && (n.status.state === "ready" || this.#now() < n.nextProbe))) {
+      return Promise.resolve(n.status);
+    }
+    const attempt = ++n.attempt;
+    this.#update(n, "verifying");
+    const flight = (async (): Promise<PublicEndpointStatus> => {
+      const res: ProofResult[] = [];
       let failure = "没有可验证的公网地址。";
       try {
-        const connector = await this.#status();
-        for (const origin of node.origins) {
-          if (node.attempt !== attempt || this.#nodes.get(device.id) !== node || this.#closed) break;
-          results.push(await this.#probeOrigin(device, node, origin, connector.spkiSHA256, view));
+        const c = await this.#status();
+        for (const o of n.origins) {
+          if (n.attempt !== attempt || this.#n.get(d.id) !== n || this.#closed) break;
+          res.push(await this.#probe(d, n, o, c.spkiSHA256, view));
         }
-      } catch (error) { failure = message(error); }
-      if (this.#closed) return { state: "disabled" };
-      const currentDevice = this.options.getDeviceView().devices.find(d => d.id === device.id);
-      const current = currentDevice && this.#node(currentDevice);
-      if (!current || current !== node || node.attempt !== attempt) return current?.status ?? { state: "disabled" };
-      node.excluded = new Set(results.filter(r => r.state === "unreachable").map(r => r.origin));
-      const best = results.find(r => r.state === "ready") ?? results.find(r => r.state === "unverified_local") ?? results[0];
-      const state = best?.state ?? "unreachable";
-      const errorText = state === "unreachable"
-        ? formatUnreachableError(best?.error ?? failure, node.firewall, currentDevice.publicAccess?.port)
-        : best?.error ?? failure;
-      this.#update(node, state, { effectiveOrigin: best?.origin ?? node.origins[0],
-        ...(state === "ready" ? { verifiedAt: this.#now() } : { error: errorText }) });
-      if (state !== "ready") node.nextProbe = this.#now() + BACKOFF_MS;
-      return node.status;
-    };
-    const flight = check().finally(() => { if (node.flight === flight) node.flight = undefined; });
-    node.flight = flight;
-    return flight;
+      } catch (e) { failure = errMsg(e); }
+      if (this.#closed) return { state: DIS };
+      const curDev = this.#o.getDeviceView().devices.find((x) => x.id === d.id), cur = curDev && this.#node(curDev);
+      if (!cur || cur !== n || n.attempt !== attempt) return cur?.status ?? { state: DIS };
+      n.excluded = new Set(res.filter((r) => r.state === UNREACH).map((r) => r.origin));
+      const best = res.find((r) => r.state === "ready") ?? res.find((r) => r.state === UNVER) ?? res[0];
+      const state = best?.state ?? UNREACH;
+      const err = state === UNREACH ? fmtUnreachable(best?.error ?? failure, n.fw, curDev.publicAccess?.port) : (best?.error ?? failure);
+      this.#update(n, state, { effectiveOrigin: best?.origin ?? n.origins[0], ...(state === "ready" ? { verifiedAt: this.#now() } : { error: err }) });
+      if (state !== "ready") n.nextProbe = this.#now() + 10_000;
+      return n.status;
+    })().finally(() => { if (n.flight === flight) n.flight = undefined; });
+    return (n.flight = flight);
   }
 
-  async #probeOrigin(device: InterconnectedDevice, node: NodeRuntime, origin: string, pin: string, view: DeviceInterconnectionView): Promise<ProofResult> {
-    const request = (): HubPublicProbeRequest => ({ requestId: randomUUID(), configRevision: node.revision, origin,
-      expectedSpkiSHA256: pin, hubId: this.options.devices.hubId, probeNonce: randomBytes(24).toString("base64url"), timeoutMs: 5_000 });
-    const verifies = (q: HubPublicProbeRequest, r: EnvPublicProbeResult) => {
-      const expected = this.computeProbeProof(q.probeNonce, origin)!;
+  async #probe(d: Dev, n: NodeRt, origin: string, pin: string, view: View): Promise<ProofResult> {
+    const mkReq = (): P.HubPublicProbeRequest => ({
+      requestId: randomUUID(), configRevision: n.rev, origin, expectedSpkiSHA256: pin,
+      hubId: this.#o.devices.hubId, probeNonce: randomBytes(24).toString("base64url"), timeoutMs: 5_000,
+    });
+    const ok = (q: P.HubPublicProbeRequest, r: P.EnvPublicProbeResult) => {
+      const exp = this.computeProbeProof(q.probeNonce, origin)!;
       return r.ok && r.requestId === q.requestId && r.configRevision === q.configRevision && r.origin === origin &&
-        typeof r.proofHmac === "string" && /^[a-f0-9]{64}$/u.test(r.proofHmac) && timingSafeEqual(Buffer.from(expected), Buffer.from(r.proofHmac));
+        typeof r.proofHmac === "string" && /^[a-f0-9]{64}$/u.test(r.proofHmac) && timingSafeEqual(Buffer.from(exp), Buffer.from(r.proofHmac));
     };
     let error = "未取得公网入口的主脑证明。";
-    if (device.kind === "local") {
-      const peers = this.options.env.listEnvs().filter(e => e.online && e.kind !== "local" && e.id !== device.id &&
-        e.executionKind !== "native-device" && e.capabilities.includes(PUBLIC_RELAY_CAPABILITY)).map(env => {
-        const peer = view.devices.find(d => d.id === env.id);
-        return { env, external: independentVantage(env, device, node.status.detectedPublicIps ?? [], peer && this.#ssh(peer)) };
-      });
-      const peer = peers.find(p => p.external) ?? peers[0];
+    if (d.kind === "local") {
+      const peers = this.#o.env.listEnvs().filter((e) => e.kind !== "local" && e.id !== d.id && isRelayEnv(e))
+        .map((env) => ({ env, ext: C.independentVantage(env, d, n.status.detectedPublicIps ?? [], (() => { const p = view.devices.find((x) => x.id === env.id); return p && this.#ssh(p); })()) }));
+      const peer = peers.find((p) => p.ext) ?? peers[0];
       if (peer) {
-        const q = request();
+        const q = mkReq();
         try {
-          const r = await this.options.env.requestPublicProbe(peer.env.id, q);
-          if (verifies(q, r)) return { state: "ready", origin };
+          const r = await this.#o.env.requestPublicProbe(peer.env.id, q);
+          if (ok(q, r)) return { state: "ready", origin };
           if (r.requestId === q.requestId && r.configRevision === q.configRevision && r.origin === origin) {
             error = r.error ?? error;
-            if (peer.external) return { origin, state: "unreachable", error };
+            if (peer.ext) return { origin, state: UNREACH, error };
           }
-        } catch (cause) { error = message(cause); } // A disappearing vantage is not evidence against the endpoint.
+        } catch (e) { error = errMsg(e); }
       }
-      return { origin, state: "unverified_local", error: peer ? error : "等待外网验证。" };
+      return { origin, state: UNVER, error: peer ? error : "等待外网验证。" };
     }
-    const q = request();
-    const r = await probePublicEndpoint(q, this.#lifetime.signal, this.options);
-    if (verifies(q, r)) return { origin, state: "ready" };
-    return { origin, state: "unreachable", error: r.error ?? error };
+    const q = mkReq(), r = await probePublicEndpoint(q, this.#life.signal, this.#o);
+    return ok(q, r) ? { origin, state: "ready" } : { origin, state: UNREACH, error: r.error ?? error };
   }
 
-  noteExternalAuthenticatedTraffic(externalHost?: string): void {
+  noteExternalAuthenticatedTraffic(externalHost?: string) {
     if (!externalHost || this.#closed) return;
-    const node = this.#nodes.get(this.options.devices.localNodeId);
-    if (!this.options.devices.enabled || !node || node.status.state === "disabled" || node.status.errorCode) return;
+    const n = this.#n.get(this.#o.devices.localNodeId);
+    if (!this.#o.devices.enabled || !n || n.status.state === DIS || n.status.errorCode) return;
+    const auth = externalHost.replace(/^https:\/\//u, "");
+    if (/[\s/@\\?#]/u.test(auth) || auth.toLowerCase().split(":")[0] === "p2p.kulo.internal") return;
     let origin: string;
-    const authority = externalHost.replace(/^https:\/\//u, "");
-    if (/[\s/@\\?#]/u.test(authority) || authority.toLowerCase().split(":")[0] === "p2p.kulo.internal") return;
-    try { origin = new URL(`https://${authority}`).origin; }
-    catch (error) { if (error instanceof TypeError) return; throw error; }
-    if (!node.origins.includes(origin) || node.status.state === "ready" && node.status.effectiveOrigin === origin) return;
-    node.attempt++;
-    node.excluded.delete(origin);
-    this.#update(node, "ready", { effectiveOrigin: origin, verifiedAt: this.#now() });
+    try { origin = new URL(`https://${auth}`).origin; } catch (e) { if (e instanceof TypeError) return; throw e; }
+    if (!n.origins.includes(origin) || (n.status.state === "ready" && n.status.effectiveOrigin === origin)) return;
+    n.attempt++; n.excluded.delete(origin);
+    this.#update(n, "ready", { effectiveOrigin: origin, verifiedAt: this.#now() });
   }
 
-  /** Match the public host preserved by the TLS connector, including relay ingress. */
-  routeForOrigin(origin: string): Extract<ConnectionRoute, "public" | "relay"> | undefined {
-    for (const node of this.#nodes.values()) {
-      if (node.status.state !== "disabled" && node.origins.includes(origin)) {
-        return node.id === this.options.devices.localNodeId ? "public" : "relay";
-      }
-    }
+  routeForOrigin(origin: string): Extract<P.ConnectionRoute, "public" | "relay"> | undefined {
+    for (const n of this.#n.values()) if (n.status.state !== DIS && n.origins.includes(origin)) return n.id === this.#o.devices.localNodeId ? "public" : "relay";
   }
 
-  buildMobileMetadata(status: MobileConnectorTransport): MobileEndpointMetadata;
+  buildMobileMetadata(status: Transport): MobileEndpointMetadata;
   buildMobileMetadata(): Promise<MobileEndpointMetadata>;
-  buildMobileMetadata(status?: MobileConnectorTransport): MobileEndpointMetadata | Promise<MobileEndpointMetadata> {
-    if (!status) return this.#status().then(s => this.buildMobileMetadata(s));
-    const { devices } = this.options;
+  buildMobileMetadata(status?: Transport): MobileEndpointMetadata | Promise<MobileEndpointMetadata> {
+    if (!status) return this.#status().then((s) => this.buildMobileMetadata(s));
+    const { devices, env } = this.#o;
     devices.recordLocalMobileSpkiSHA256(status.spkiSHA256, status.candidates);
-    const view = this.options.getDeviceView(), envs = this.options.env.listEnvs();
-    const candidates = status.candidates.filter(isDirectMobileEndpoint);
-    const standbyPublicOrigins = new Map<string, string[]>();
-    const publicStates = [];
-    for (const device of view.devices) {
-      if (!device.publicAccess) continue;
-      const node = this.#node(device, envs);
-      const { state, effectiveOrigin, verifiedAt, error, errorCode } = node.status;
-      publicStates.push([device.id, node.configKey, state, effectiveOrigin, verifiedAt, error, errorCode]);
-      if (device.clusterRole === "standby") standbyPublicOrigins.set(device.id, device.publicAccess.enabled ? node.origins : []);
-      if (node.status.state === "unreachable" || node.status.state === "disabled") continue;
-      if (device.kind !== "local" && (!node.listening || device.status !== "online" ||
-          (this.#directives.get(device.id)?.leaseExpiresAt ?? 0) <= this.#now())) continue;
-      for (const origin of node.origins) if (!node.excluded.has(origin)) candidates.push(device.kind === "local" ? { route: "public", origin } :
-        { route: "relay", origin, relayNodeId: device.id, relayNodeName: device.name });
+    const view = this.#o.getDeviceView(), envs = env.listEnvs();
+    const cands = status.candidates.filter(C.isDirectMobileEndpoint), sbPub = new Map<string, string[]>(), pubStates: unknown[] = [];
+    for (const d of view.devices) {
+      if (!d.publicAccess) continue;
+      const n = this.#node(d, envs), { state, effectiveOrigin, verifiedAt, error, errorCode } = n.status;
+      pubStates.push([d.id, n.key, state, effectiveOrigin, verifiedAt, error, errorCode]);
+      if (d.clusterRole === "standby") sbPub.set(d.id, d.publicAccess.enabled ? n.origins : []);
+      if (state === UNREACH || state === DIS) continue;
+      if (d.kind !== "local" && (!n.listening || d.status !== "online" || (this.#d.get(d.id)?.leaseExpiresAt ?? 0) <= this.#now())) continue;
+      for (const origin of n.origins) if (!n.excluded.has(origin)) cands.push(d.kind === "local" ? { route: "public", origin } : { route: "relay", origin, relayNodeId: d.id, relayNodeName: d.name });
     }
-    const ordered = orderedCandidates(candidates);
+    const ordered = C.orderedCandidates(cands), topo = this.#o.getClusterTopology?.();
     const cluster = { epoch: devices.clusterEpoch, primaryNodeId: devices.primaryNodeId, preferredPrimaryNodeId: devices.preferredPrimaryNodeId };
-    const topology = this.options.getClusterTopology?.();
-    const clusterHubs = [{ nodeId: cluster.primaryNodeId, name: view.hubName, role: "primary" as const, priority: 0,
-      spkiSHA256: status.spkiSHA256, candidates: ordered }, ...standbyMobileHubs(topology, standbyPublicOrigins)];
-    // Topology timestamps and replica sync progress change independently of endpoint membership.
-    const members = topology?.hubs.map(h => [h.nodeId, h.name, h.role, h.priority, h.online]);
-    const digest = createHash("sha256").update(JSON.stringify([cluster, clusterHubs, members, publicStates])).digest("hex");
-    const endpointRevision = devices.publishMobileEndpointRevision(digest, this.#now(), this.#metadataChanged);
-    this.#metadataChanged = false;
-    return { version: 2, hubId: devices.hubId, hubName: view.hubName, spkiSHA256: status.spkiSHA256,
-      cluster, clusterHubs, candidates: ordered, endpointRevision };
+    const clusterHubs = [
+      { nodeId: cluster.primaryNodeId, name: view.hubName, role: "primary" as const, priority: 0, spkiSHA256: status.spkiSHA256, candidates: ordered },
+      ...C.standbyMobileHubs(topo, sbPub),
+    ];
+    const dig = createHash("sha256").update(JSON.stringify([cluster, clusterHubs, topo?.hubs.map((h) => [h.nodeId, h.name, h.role, h.priority, h.online]), pubStates])).digest("hex");
+    const endpointRevision = devices.publishMobileEndpointRevision(dig, this.#now(), this.#changed);
+    this.#changed = false;
+    return { version: 2, hubId: devices.hubId, hubName: view.hubName, spkiSHA256: status.spkiSHA256, cluster, clusterHubs, candidates: ordered, endpointRevision };
   }
 
-  #backgroundVerify(node: NodeRuntime, force = false): void {
-    void this.verifyNodePublicAccess(node.id, { force }).catch(error => {
-      if (this.#nodes.get(node.id) === node && !this.#closed) this.#update(node, "unreachable", { error: message(error) });
-    });
+  #bgVerify(n: NodeRt, force = false) {
+    void this.verifyNodePublicAccess(n.id, { force }).catch((e) => { if (this.#n.get(n.id) === n && !this.#closed) this.#update(n, UNREACH, { error: errMsg(e) }); });
   }
+  #clearLocal() { this.#pl = undefined; this.#lb = undefined; this.#o.ingress.clearLocalHubTarget(); }
 
-  #clearLocal(): void {
-    this.#pendingLocal = undefined;
-    this.#localBinding = undefined;
-    this.options.ingress.clearLocalHubTarget();
-  }
-
-  async syncLocalPublicIngress(status?: MobileConnectorStatus): Promise<void> {
-    const device = this.#device("local"), node = this.#node(device);
-    if (node.status.state === "disabled") {
-      this.#clearLocal();
-      return this.options.ingress.releaseIdleListener();
+  async syncLocalPublicIngress(status?: ConnSt) {
+    const d = this.#dev("local"), n = this.#node(d);
+    if (n.status.state === DIS) { this.#clearLocal(); return this.#o.ingress.releaseIdleListener(); }
+    const p = this.#pl;
+    if (p?.req.node === n && (!status || !p.req.status || (status.boundPort === p.req.status.boundPort && status.spkiSHA256 === p.req.status.spkiSHA256))) {
+      if (status) p.req.status = status;
+      return p.promise;
     }
-    const pending = this.#pendingLocal;
-    if (pending?.request.node === node && (!status || !pending.request.status ||
-        (status.boundPort === pending.request.status.boundPort && status.spkiSHA256 === pending.request.status.spkiSHA256))) {
-      if (status) pending.request.status = status;
-      return pending.promise;
-    }
-    const request = { node, status };
-    const promise = this.#installLocal(device, request).finally(() => {
-      if (this.#pendingLocal?.request === request) this.#pendingLocal = undefined;
-    });
-    this.#pendingLocal = { request, promise };
-    return promise;
+    const req = { node: n, status };
+    const promise = this.#installLocal(d, req).finally(() => { if (this.#pl?.req === req) this.#pl = undefined; });
+    return (this.#pl = { req, promise }).promise;
   }
 
-  async #installLocal(device: InterconnectedDevice, request: LocalSync): Promise<void> {
-    const { node } = request;
-    const syncAttempt = ++node.syncAttempt;
-    const current = () => !this.#closed && this.#nodes.get(device.id) === node && syncAttempt === node.syncAttempt;
-    let binding: LocalBinding | undefined;
+  async #installLocal(d: Dev, req: { node: NodeRt; status?: ConnSt }) {
+    const { node } = req, sa = ++node.syncAttempt, { connector, ingress } = this.#o;
+    const cur = () => !this.#closed && this.#n.get(d.id) === node && sa === node.syncAttempt;
+    let bind: { key: string; promise: Promise<void> } | undefined;
     try {
-      const observed = await this.#status(request.status);
-      const s = request.status ??= observed;
-      if (!current()) return;
-      const port = s.boundPort ?? this.options.connector.activeListenPort;
-      if (!port || !isValidSpkiSha256(s.spkiSHA256)) throw new DeviceConnectionError("手机连接器尚未提供监听端口或身份指纹。", 503, "connector_unavailable");
-      const listenPort = device.publicAccess!.port, key = JSON.stringify([listenPort, port, s.spkiSHA256]);
-      if (key !== this.#localBinding?.key) {
-        if (node.listening) {
-          node.listening = false; node.attempt++; node.flight = undefined; node.nextProbe = 0;
-          this.#update(node, "starting");
-        }
-        this.#localBinding = { key, promise: this.options.ingress.setLocalHubTarget({ port, expectedSpkiSHA256: s.spkiSHA256, listenPort }) };
+      const s = (req.status ??= await this.#status(req.status));
+      if (!cur()) return;
+      const port = s.boundPort ?? connector.activeListenPort;
+      if (!port || !P.isValidSpkiSha256(s.spkiSHA256)) throw new DeviceConnectionError("手机连接器尚未提供监听端口或身份指纹。", 503, CONN_UNAVAIL);
+      const listenPort = d.publicAccess!.port, key = JSON.stringify([listenPort, port, s.spkiSHA256]);
+      if (key !== this.#lb?.key) {
+        if (node.listening) { this.#reset(node, true); this.#update(node, START); }
+        this.#lb = { key, promise: ingress.setLocalHubTarget({ port, expectedSpkiSHA256: s.spkiSHA256, listenPort }) };
       }
-      binding = this.#localBinding;
-      await binding.promise;
-      if (!current() || this.#localBinding !== binding || node.listening) return;
-      node.firewall = this.options.ingress.firewallStatus;
-      if (node.firewall) node.status.firewall = node.firewall;
-      node.listening = true;
-      node.portSave = undefined;
-      if (node.status.errorCode) this.#update(node, "starting");
-      this.#backgroundVerify(node);
-    } catch (error) {
-      if (!current()) return;
-      if (binding && this.#localBinding && this.#localBinding !== binding) return;
-      if (binding === this.#localBinding) this.#localBinding = undefined;
-      node.listening = false;
-      node.attempt++;
-      node.flight = undefined;
-      const code = (error as NodeJS.ErrnoException)?.code;
-      const inUse = code === "EADDRINUSE" || code === "public_port_in_use";
-      const errorCode = inUse ? "public_port_in_use" : code ?? "local_ingress_error";
-      const detail = inUse ? "公网监听端口已被占用。" : message(error);
-      this.#update(node, "unreachable", { errorCode, error: detail });
+      await (bind = this.#lb).promise;
+      if (!cur() || this.#lb !== bind || node.listening) return;
+      if (ingress.firewallStatus) node.status.firewall = node.fw = ingress.firewallStatus;
+      node.listening = true; node.portSave = undefined;
+      if (node.status.errorCode) this.#update(node, START);
+      this.#bgVerify(node);
+    } catch (e) {
+      if (!cur() || (bind && this.#lb && this.#lb !== bind)) return;
+      if (bind === this.#lb) this.#lb = undefined;
+      this.#reset(node);
+      const code = (e as NodeJS.ErrnoException)?.code, inUse = code === "EADDRINUSE" || code === PORT_IN_USE;
+      const errorCode = inUse ? PORT_IN_USE : (code ?? "local_ingress_error"), detail = inUse ? "公网监听端口已被占用。" : errMsg(e);
+      this.#update(node, UNREACH, { errorCode, error: detail });
       if (inUse) this.#portConflict(node);
       throw new DeviceConnectionError(detail, inUse ? 409 : 503, errorCode);
     }
   }
 
-  disableRelayNode(id: string): void {
-    const node = this.#nodes.get(id);
-    if (node && node.status.state !== "disabled") { node.attempt++; this.#nodes.delete(id); }
-    const previous = this.#directives.get(id);
-    if (!previous) return;
-    const off = previous.enabled ? { ...previous, enabled: false, configRevision: ++this.#revision, leaseExpiresAt: this.#now() } : previous;
-    this.#directives.set(id, off);
-    if (this.options.env.sendRelayConfig(id, off)) this.#directives.delete(id);
-    if (![...this.#directives.values()].some(d => d.enabled)) { clearInterval(this.#timer); this.#timer = undefined; }
+  disableRelayNode(id: string) {
+    const n = this.#n.get(id);
+    if (n && n.status.state !== DIS) { n.attempt++; this.#n.delete(id); }
+    const prev = this.#d.get(id);
+    if (!prev) return;
+    const off = prev.enabled ? { ...prev, enabled: false, configRevision: ++this.#rev, leaseExpiresAt: this.#now() } : prev;
+    this.#d.set(id, off);
+    if (this.#o.env.sendRelayConfig(id, off)) this.#d.delete(id);
+    if (![...this.#d.values()].some((d) => d.enabled)) { clearInterval(this.#timer); this.#timer = undefined; }
   }
 
-  async syncRelayNode(id: string, status?: MobileConnectorStatus): Promise<void> {
-    const device = this.#device(id);
-    if (device.kind === "local") return;
-    const node = this.#node(device);
-    const syncAttempt = ++node.syncAttempt;
-    if (node.status.state === "disabled" || !device.publicRelayCapable) { this.disableRelayNode(id); return; }
-    if (device.status !== "online") { node.listening = false; return; }
-    let s: MobileConnectorStatus;
-    try { s = await this.#status(status); }
-    catch (error) {
-      if (this.#nodes.get(id) === node && syncAttempt === node.syncAttempt) this.#update(node, "unreachable", { error: message(error), errorCode: "connector_unavailable" });
-      throw error;
+  async syncRelayNode(id: string, status?: ConnSt) {
+    const d = this.#dev(id);
+    if (d.kind === "local") return;
+    const n = this.#node(d), sa = ++n.syncAttempt;
+    if (n.status.state === DIS || !d.publicRelayCapable) return this.disableRelayNode(id);
+    if (d.status !== "online") { n.listening = false; return; }
+    let s: ConnSt;
+    try { s = await this.#status(status); } catch (e) {
+      if (this.#n.get(id) === n && sa === n.syncAttempt) this.#update(n, UNREACH, { error: errMsg(e), errorCode: CONN_UNAVAIL });
+      throw e;
     }
-    if (this.#closed || this.#nodes.get(id) !== node || syncAttempt !== node.syncAttempt) return;
-    const previous = this.#directives.get(id), directTargets = directRelayTargets(s.candidates);
-    if (previous?.enabled && node.revision === previous.configRevision &&
-        (s.spkiSHA256 !== previous.expectedSpkiSHA256 || JSON.stringify(directTargets) !== JSON.stringify(previous.directTargets))) {
-      node.revision = ++this.#revision;
-      node.listening = false; node.attempt++; node.flight = undefined; node.nextProbe = 0;
-      this.#update(node, "starting");
+    if (this.#closed || this.#n.get(id) !== n || sa !== n.syncAttempt) return;
+    const prev = this.#d.get(id), directTargets = C.directRelayTargets(s.candidates);
+    if (prev?.enabled && n.rev === prev.configRevision && (s.spkiSHA256 !== prev.expectedSpkiSHA256 || JSON.stringify(directTargets) !== JSON.stringify(prev.directTargets))) {
+      n.rev = ++this.#rev; this.#reset(n, true); this.#update(n, START);
     }
-    const directive: HubRelayConfigDirective = { enabled: true, configRevision: node.revision, listenPort: device.publicAccess!.port,
-      hubId: this.options.devices.hubId, expectedSpkiSHA256: s.spkiSHA256, directTargets,
-      leaseExpiresAt: this.#now() + LEASE_MS, wsRelayPath: "/ws/relay", maxConnections: 64, maxPerIpConnections: 16 };
-    this.#directives.set(id, directive);
-    if (!this.options.env.sendRelayConfig(id, directive)) node.listening = false;
-    this.#timer ??= setInterval(() => { void this.syncAllRelays().catch(error => console.error("Public relay renewal failed", message(error))); }, RENEW_MS).unref();
+    const dir: P.HubRelayConfigDirective = {
+      enabled: true, configRevision: n.rev, listenPort: d.publicAccess!.port, hubId: this.#o.devices.hubId,
+      expectedSpkiSHA256: s.spkiSHA256, directTargets, leaseExpiresAt: this.#now() + 300_000,
+      wsRelayPath: "/ws/relay", maxConnections: 64, maxPerIpConnections: 16,
+    };
+    this.#d.set(id, dir);
+    if (!this.#o.env.sendRelayConfig(id, dir)) n.listening = false;
+    this.#timer ??= setInterval(() => { void this.syncAllRelays().catch((e) => console.error("Public relay renewal failed", errMsg(e))); }, 120_000).unref();
   }
 
-  onPeerRegistered(id: string): Promise<void> {
-    const local = this.#nodes.get(this.options.devices.localNodeId);
-    const env = this.options.env.listEnvs().find(e => e.id === id);
-    if (local?.status.state === "unverified_local" && env?.online && env.executionKind !== "native-device" &&
-        env.capabilities.includes(PUBLIC_RELAY_CAPABILITY)) this.#backgroundVerify(local, true);
-    const remote = this.#nodes.get(id);
-    if (id !== this.options.devices.localNodeId && remote && remote.status.state !== "disabled") {
-      remote.listening = false;
-      remote.nextProbe = 0;
-      if (remote.status.state !== "starting") this.#update(remote, "starting");
+  onPeerRegistered(id: string) {
+    const local = this.#n.get(this.#o.devices.localNodeId);
+    if (local?.status.state === UNVER && isRelayEnv(this.#o.env.listEnvs().find((e) => e.id === id))) this.#bgVerify(local, true);
+    const remote = this.#n.get(id);
+    if (id !== this.#o.devices.localNodeId && remote && remote.status.state !== DIS) {
+      remote.listening = false; remote.nextProbe = 0;
+      if (remote.status.state !== START) this.#update(remote, START);
     }
     return this.syncRelayNode(id);
   }
 
-  async syncAllRelays(status?: MobileConnectorStatus): Promise<void> {
+  async syncAllRelays(status?: ConnSt) {
     if (this.#closed) return;
-    const peers = this.options.getDeviceView().devices.filter(d => d.kind !== "local" && d.publicAccess?.enabled &&
-      d.publicAccess.allowRelay !== false && this.options.devices.enabled);
-    for (const id of this.#directives.keys()) if (!peers.some(device => device.id === id)) this.disableRelayNode(id);
-    await Promise.all(peers.map(device => this.syncRelayNode(device.id, status)));
+    const peers = this.#o.getDeviceView().devices.filter((d) => d.kind !== "local" && d.publicAccess?.enabled && d.publicAccess.allowRelay !== false && this.#o.devices.enabled);
+    for (const id of this.#d.keys()) if (!peers.some((d) => d.id === id)) this.disableRelayNode(id);
+    await Promise.all(peers.map((d) => this.syncRelayNode(d.id, status)));
   }
 
-  onRelayStatus(id: string, report: EnvRelayStatusReport): void {
-    const node = this.#nodes.get(id), directive = this.#directives.get(id);
-    if (this.#closed || !node || !directive?.enabled || report.configRevision !== node.revision ||
-        report.configRevision !== directive.configRevision || directive.leaseExpiresAt <= this.#now()) return;
-    if (report.state === "listening" && (report.listenPort === undefined || report.listenPort === directive.listenPort)) {
-      if (report.firewall) {
-        node.firewall = report.firewall;
-        node.status.firewall = report.firewall;
+  onRelayStatus(id: string, rep: P.EnvRelayStatusReport) {
+    const n = this.#n.get(id), dir = this.#d.get(id);
+    if (this.#closed || !n || !dir?.enabled || rep.configRevision !== n.rev || rep.configRevision !== dir.configRevision || dir.leaseExpiresAt <= this.#now()) return;
+    if (rep.state === "listening" && (rep.listenPort === undefined || rep.listenPort === dir.listenPort)) {
+      if (rep.firewall) n.status.firewall = n.fw = rep.firewall;
+      if (!n.listening) {
+        n.listening = true; n.portSave = undefined;
+        if (n.status.errorCode) { n.nextProbe = 0; this.#update(n, START); }
+        this.#bgVerify(n);
       }
-      if (!node.listening) {
-        node.listening = true;
-        node.portSave = undefined;
-        if (node.status.errorCode) { node.nextProbe = 0; this.#update(node, "starting"); }
-        this.#backgroundVerify(node);
-      }
-    } else {
-      node.listening = false;
-      node.attempt++;
-      node.flight = undefined;
-      const errorCode = report.errorCode ?? (report.state === "stopped" ? "relay_stopped" : "relay_error");
-      const error = errorCode === "public_port_in_use" ? "中继公网监听端口已被占用。" :
-        errorCode === "backhaul_unavailable" ? "中继无法连接主脑。" :
-        report.error ?? (report.state === "stopped" ? "中继监听已停止。" : "中继未在配置的端口监听。");
-      this.#update(node, "unreachable", { errorCode, error });
-      if (errorCode === "public_port_in_use") this.#portConflict(node);
-      else if (errorCode === "backhaul_unavailable" && report.listenPort === directive.listenPort) node.portSave = undefined;
+      return;
     }
+    this.#reset(n);
+    const errorCode = rep.errorCode ?? (rep.state === "stopped" ? "relay_stopped" : "relay_error");
+    const error = RELAY_ERR[errorCode] ?? rep.error ?? (rep.state === "stopped" ? "中继监听已停止。" : "中继未在配置的端口监听。");
+    this.#update(n, UNREACH, { errorCode, error });
+    if (errorCode === PORT_IN_USE) this.#portConflict(n);
+    else if (errorCode === "backhaul_unavailable" && rep.listenPort === dir.listenPort) n.portSave = undefined;
   }
 
-  async close(): Promise<void> {
+  async close() {
     if (this.#closed) return;
-    this.#closed = true;
-    this.#lifetime.abort();
-    clearInterval(this.#timer);
-    // A promoted peer may be taking over its existing listener. Its last lease expires independently.
-    this.#directives.clear();
-    this.#clearLocal();
+    this.#closed = true; this.#life.abort(); clearInterval(this.#timer);
+    this.#d.clear(); this.#clearLocal();
   }
+}
+
+interface RelaySession { epoch: string | number; ws: WebSocket; mux: RelayMux; streams: number }
+const rejectWs = (s: Duplex, status: "401 Unauthorized" | "403 Forbidden") => s.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => s.destroy());
+
+export class RelayHubBridge {
+  readonly #wss = new WebSocketServer({
+    noServer: true, clientTracking: false, maxPayload: 128 * 1024, perMessageDeflate: false,
+    handleProtocols: (ps) => ps.has(P.KULO_RELAY_SUBPROTOCOL) && P.KULO_RELAY_SUBPROTOCOL,
+  });
+  readonly #s = new Map<string, RelaySession>();
+  #gen = 0; #streams = 0; #closed = false;
+
+  constructor(private readonly o: RelayHubBridgeOptions) {}
+
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
+    const { devices } = this.o;
+    if (this.#closed || !devices.enabled) return rejectWs(socket, "403 Forbidden");
+    const tok = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1], id = tok && devices.authenticateEnv(tok);
+    if (!id) return rejectWs(socket, "401 Unauthorized");
+    const claimed = req.headers["x-kulo-device-id"], protos = req.headers["sec-websocket-protocol"]?.split(",").map((p) => p.trim());
+    if ((claimed !== undefined && claimed !== id) || !this.#allowed(id) || !protos?.includes(P.KULO_RELAY_SUBPROTOCOL)) return rejectWs(socket, "403 Forbidden");
+    this.#wss.handleUpgrade(req, socket, head, (ws) => {
+      this.disconnectDevice(id);
+      const h = req.headers["x-kulo-relay-epoch"], epoch = typeof h === "string" && h ? h : ++this.#gen;
+      const s: RelaySession = { epoch, ws, streams: 0, mux: new RelayMux(ws, () => this.#connect(id, s)) };
+      this.#s.set(id, s);
+      const drop = () => { s.mux.close(); const c = this.#s.get(id); if (c?.epoch === epoch && c.ws === ws) this.#s.delete(id); };
+      ws.on("error", drop).once("close", drop);
+    });
+  }
+
+  #allowed(id: string) { return this.o.devices.enabled && !this.o.devices.isRevoked(id) && this.o.isRelayAllowed(id); }
+
+  #connect(id: string, s: RelaySession): RelayUpstream {
+    if (!this.#allowed(id)) return { reason: 1 };
+    if (s.streams >= 64 || this.#streams >= 128) return { reason: 3 };
+    try {
+      const port = this.o.getLocalConnectorPort();
+      if (!isPort(port)) return { reason: 2 };
+      const socket = connect({ host: "127.0.0.1", port, allowHalfOpen: true });
+      s.streams++; this.#streams++;
+      return { socket, release: () => { s.streams--; this.#streams--; } };
+    } catch { return { reason: 2 }; }
+  }
+
+  hasConnectedRelays() { return [...this.#s.keys()].some((id) => this.isRelayConnected(id)); }
+  isRelayConnected(id: string) { const s = this.#s.get(id); return !!s && s.ws.readyState === s.ws.OPEN; }
+  disconnectDevice(id: string) { const s = this.#s.get(id); if (!s) return; this.#s.delete(id); s.mux.close(); s.ws.terminate(); }
+  close() { if (this.#closed) return; this.#closed = true; for (const id of this.#s.keys()) this.disconnectDevice(id); this.#wss.close(); }
 }

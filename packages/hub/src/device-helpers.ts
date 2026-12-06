@@ -1,155 +1,79 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import {
-  classifyIpAddress,
-  filterDeviceIps,
-  isDeviceSystemInfo,
-  isValidClusterOrigin,
-  type ClusterTopology,
-  type DevicePeerConfig,
-  type DeviceSystemInfo,
-} from "@kulo/protocol";
+import * as P from "@kulo/protocol";
+import { KuloHttpError } from "./core/errors.js";
+import { compact, isRecord } from "./core/validation.js";
 import { isCredentialDeviceSshRecord, type StoredDeviceSshRecord } from "./device-ssh.js";
-import { MobilePairingValidationError } from "./mobile-pairing.js";
+import { isLoopbackHost, stripBrackets } from "./net-policy.js";
 
-export class DeviceConnectionError extends Error {
-  constructor(message: string, readonly status = 400, readonly code = "device_connection_error") {
-    super(message);
-  }
+export class DeviceConnectionError extends KuloHttpError {
+  constructor(message: string, status = 400, code = "device_connection_error") { super(status, code, message); this.name = "DeviceConnectionError"; }
 }
+export function devErr(message: string, status = 400, code?: string): never { throw new DeviceConnectionError(message, status, code); }
 
+const CTRL = /[\x00-\x1f\x7f]/;
 export const NODE_ID_RE = /^[a-zA-Z0-9_-]{1,100}$/;
 export const BASE64URL_KEY_RE = /^[A-Za-z0-9_-]{32,256}$/;
-
-export function secret(): string { return randomBytes(32).toString("base64url"); }
-export function digest(value: string): string { return createHash("sha256").update(value).digest("hex"); }
-export function equalSecret(actual: string, expected: string): boolean {
-  const a = Buffer.from(actual), b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-export function addressPriority(ip: string): number {
-  return /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip)
-    ? 0
-    : /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)
-      ? 1
-      : ip.includes(":")
-        ? 3
-        : 2;
-}
+export const secret = () => randomBytes(32).toString("base64url");
+export const digest = (v: string) => createHash("sha256").update(v).digest("hex");
+export function equalSecret(a: string, b: string) { const l = Buffer.from(a), r = Buffer.from(b); return l.length === r.length && timingSafeEqual(l, r); }
+export const isPort = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 65_535;
+export const isSafePath = (v: unknown, ctrl = CTRL): v is string => typeof v === "string" && v.length <= 4096 && !ctrl.test(v);
+export const addressPriority = (ip: string) =>
+  /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) ? 0 : /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) ? 1 : ip.includes(":") ? 3 : 2;
 
 export function normalizedHubUrl(raw: unknown, allowLoopback = false): string {
-  if (typeof raw !== "string" || raw.length > 2048) throw new DeviceConnectionError("请输入有效的主脑地址。");
-  let url: URL;
-  try { url = new URL(raw); } catch { throw new DeviceConnectionError("请输入完整的主脑地址（http:// 或 https://）。"); }
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== "/" || url.port === "0") {
-    throw new DeviceConnectionError("主脑地址必须是没有凭证和路径的 HTTP 或 HTTPS 地址。");
+  if (typeof raw !== "string" || raw.length > 2048) devErr("请输入有效的主脑地址。");
+  let u: URL;
+  try { u = new URL(raw); } catch { devErr("请输入完整的主脑地址（http:// 或 https://）。"); }
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password || u.search || u.hash || u.pathname !== "/" || u.port === "0") {
+    devErr("主脑地址必须是没有凭证和路径的 HTTP 或 HTTPS 地址。");
   }
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  if (!allowLoopback && (host === "localhost" || host.endsWith(".localhost") || /^127\./.test(host) || ["::1", "0.0.0.0", "::"].includes(host) || /^::ffff:(?:127\.|7f)/.test(host))) {
-    throw new DeviceConnectionError("请选择其他设备能够访问的主脑地址。");
-  }
-  return url.origin;
+  const h = stripBrackets(u.hostname);
+  if (!allowLoopback && (isLoopbackHost(h) || h === "0.0.0.0" || h === "::" || /^::ffff:(?:127\.|7f)/.test(h))) devErr("请选择其他设备能够访问的主脑地址。");
+  return u.origin;
 }
 
-export function isAllowedLegacyHubUrl(raw: unknown): raw is string {
-  if (!isValidClusterOrigin(raw)) return false;
-  return raw.startsWith("https:") || classifyIpAddress(new URL(raw).hostname) !== "public";
-}
+export const isAllowedLegacyHubUrl = (raw: unknown): raw is string =>
+  P.isValidClusterOrigin(raw) && (raw.startsWith("https:") || P.classifyIpAddress(new URL(raw).hostname) !== "public");
 
 export function buildUrlsFromIps(ips: readonly string[], port: number): string[] {
   const urls: string[] = [];
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return urls;
-  for (const ip of [...filterDeviceIps(ips)].sort((a, b) => addressPriority(a) - addressPriority(b))) {
-    if (classifyIpAddress(ip) === "public") continue;
-    try {
-      const origin = normalizedHubUrl(`http://${ip.includes(":") ? `[${ip}]` : ip}:${port}`);
-      if (!urls.includes(origin)) urls.push(origin);
-    } catch {
-      // Skip non-shareable addresses
-    }
+  if (!isPort(port)) return urls;
+  for (const ip of [...P.filterDeviceIps(ips)].sort((a, b) => addressPriority(a) - addressPriority(b))) {
+    if (P.classifyIpAddress(ip) === "public") continue;
+    try { const o = normalizedHubUrl(`http://${ip.includes(":") ? `[${ip}]` : ip}:${port}`); if (!urls.includes(o)) urls.push(o); } catch {}
   }
   return urls;
 }
 
-export function resolveDeviceHubUrls(ips: readonly string[], port: number | undefined, storedUrls: readonly string[] = []): string[] {
+export function resolveDeviceHubUrls(ips: readonly string[], port: number | undefined, storedUrls: readonly string[] = []) {
   const stored = storedUrls.filter(isAllowedLegacyHubUrl);
-  if (port === undefined) return stored;
-  // Interface reports can refresh HTTP addresses, but do not describe explicit TLS listeners.
-  const secure = stored.filter((url) => url.startsWith("https:"));
-  return [...new Set([...buildUrlsFromIps(ips, port), ...secure])];
+  return port === undefined ? stored : [...new Set([...buildUrlsFromIps(ips, port), ...stored.filter((u) => u.startsWith("https:"))])];
 }
 
-export function peerConfig(
-  device: { id: string; name: string; envToken: string; clientToken: string; rootDir: string },
-  hubUrl: string,
-  hubId: string,
-  cluster?: ClusterTopology,
-  routes?: Pick<DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints">,
-): DevicePeerConfig {
-  return {
-    version: 1,
-    deviceId: device.id,
-    name: device.name,
-    hubUrl,
-    hubId,
-    ...routes,
-    envToken: device.envToken,
-    clientToken: device.clientToken,
-    rootDir: device.rootDir,
-    ...(cluster ? { cluster } : {}),
-  };
+export const peerConfig = (
+  d: { id: string; name: string; envToken: string; clientToken: string; rootDir: string },
+  hubUrl: string, hubId: string, cluster?: P.ClusterTopology, routes?: Pick<P.DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints">,
+): P.DevicePeerConfig => compact({ version: 1 as const, deviceId: d.id, name: d.name, hubUrl, hubId, ...routes, envToken: d.envToken, clientToken: d.clientToken, rootDir: d.rootDir, cluster });
+
+export function parseDeviceInfo(v: unknown): P.DeviceSystemInfo {
+  if (!P.isDeviceSystemInfo(v)) devErr("设备信息无效。");
+  return compact({ hostname: v.hostname, platform: v.platform, arch: v.arch, release: v.release, cpu: v.cpu, memoryBytes: v.memoryBytes, ips: P.filterDeviceIps(v.ips), model: v.model || undefined });
 }
 
-export function mobileInput<T>(parse: () => T): T {
-  try { return parse(); }
-  catch (error) {
-    if (error instanceof MobilePairingValidationError) throw new DeviceConnectionError(error.message, error.status, error.code);
-    throw error;
-  }
-}
-
-export function parseDeviceInfo(value: unknown): DeviceSystemInfo {
-  if (!isDeviceSystemInfo(value)) throw new DeviceConnectionError("设备信息无效。");
-  const info = value;
-  return {
-    hostname: info.hostname,
-    platform: info.platform,
-    arch: info.arch,
-    release: info.release,
-    cpu: info.cpu,
-    memoryBytes: info.memoryBytes,
-    ips: filterDeviceIps(info.ips),
-    ...(info.model ? { model: info.model } : {}),
-  };
-}
-
-export function isDeviceName(raw: unknown): raw is string {
-  return typeof raw === "string" && !!raw.trim() && raw.trim().length <= 100 && !/[\x00-\x1f\x7f]/.test(raw);
-}
-
-export function isLegacyEnvId(raw: unknown): raw is string {
-  return typeof raw === "string" && raw.length > 0 && raw.length <= 256 && raw === raw.trim() && raw !== "local" && !/[\x00-\x1f\x7f]/.test(raw);
-}
-
+export const isDeviceName = (v: unknown): v is string => typeof v === "string" && !!v.trim() && v.trim().length <= 100 && !CTRL.test(v);
+export const isLegacyEnvId = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && v === v.trim() && v !== "local" && !CTRL.test(v);
 export function deviceName(raw: unknown, fallback?: string): string {
   if ((raw === undefined || raw === "") && fallback !== undefined) return fallback;
-  if (!isDeviceName(raw)) throw new DeviceConnectionError("设备名称须为 1–100 个字符。");
+  if (!isDeviceName(raw)) devErr("设备名称须为 1–100 个字符。");
   return raw.trim();
 }
 
-/** Validates both credential-bound SSH device records and legacy target-based records on startup load. */
-export function isValidStoredDeviceSshRecord(value: unknown): value is StoredDeviceSshRecord {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const rec = value as Record<string, unknown>;
-  if (typeof rec.deviceId !== "string" || !NODE_ID_RE.test(rec.deviceId)) return false;
-  if (typeof rec.remotePort !== "number" || !Number.isInteger(rec.remotePort) || rec.remotePort < 1 || rec.remotePort > 65_535) return false;
-  if (typeof rec.remoteNodePath !== "string" || !rec.remoteNodePath || rec.remoteNodePath.length > 4096 || /[\x00-\x1f\x7f]/.test(rec.remoteNodePath)) return false;
-  if (rec.remoteShell !== undefined && rec.remoteShell !== "cmd" && rec.remoteShell !== "powershell" && rec.remoteShell !== "git-bash") return false;
-  if (isCredentialDeviceSshRecord(value)) {
-    if (rec.name !== undefined && !isDeviceName(rec.name)) return false;
-    if (rec.rootDir !== undefined && (typeof rec.rootDir !== "string" || rec.rootDir.length > 4096 || /[\x00-\x1f\x7f]/.test(rec.rootDir))) return false;
-    return true;
-  }
-  const target = rec.target;
-  return Boolean(target && typeof target === "object" && !Array.isArray(target) && typeof (target as { host?: unknown }).host === "string" && (target as { host: string }).host.length > 0);
+export function isValidStoredDeviceSshRecord(v: unknown): v is StoredDeviceSshRecord {
+  if (!isRecord(v)) return false;
+  const { deviceId, remotePort, remoteNodePath, remoteShell, name, rootDir, target } = v;
+  if (typeof deviceId !== "string" || !NODE_ID_RE.test(deviceId) || !isPort(remotePort) || !isSafePath(remoteNodePath) || !remoteNodePath) return false;
+  if (remoteShell !== undefined && !["cmd", "powershell", "git-bash"].includes(remoteShell as string)) return false;
+  if (isCredentialDeviceSshRecord(v)) return (name === undefined || isDeviceName(name)) && (rootDir === undefined || isSafePath(rootDir));
+  return isRecord(target) && typeof target.host === "string" && target.host.length > 0;
 }

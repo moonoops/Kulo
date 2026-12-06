@@ -1,1608 +1,627 @@
-/**
- * Warm-Standby Tiered Incremental Sync Engine (Phase 2).
- *
- * - Primary (`ClusterSyncService`):
- *   - Persists monotonically increasing `generation` & `vaultRevision` in `cluster-sync-meta.json`.
- *   - Debounced 15s (30s max) online SQLite backups when remote Standbys exist.
- *   - Compact 16-byte truncated SHA-256 per 4KB SQLite page (gzipped) for minimal delta transfers.
- *   - End-to-end authenticated encryption (`encryptClusterEnvelope`: Ed25519 + X25519 + AES-256-GCM)
- *     for every sync payload (manifest, SQLite pages, Tier 3 files, Vault, and Tier 4 upload chunks).
- *
- * - Standby (`StandbyReplicator`):
- *   - Pulls incremental SQLite pages, Tier 3 files, and Vault into `standby/staging/`,
- *     verifying full SHA-256 + `PRAGMA quick_check` + Vault atomic generation barrier before
- *     committing to `standby/replica/`.
- *   - If system Keychain is temporarily locked, stores the verified `vault-envelope.enc`
- *     alongside that generation so SQLite and Vault never diverge.
- *   - Background newest-first resumable `uploads/` sync (synchronously flushed on Planned Handover).
- */
-
 import fs from "node:fs";
-import path from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { DatabaseSync } from "node:sqlite";
 import type { BuiltinMemoryClusterMeta, ClusterSyncStatus } from "@kulo/protocol";
-import {
-  decryptKeyMaterialWithKek,
-  encryptClusterEnvelope,
-  encryptKeyMaterialWithKek,
-  generateClusterNodeKeyMaterial,
-  type ClusterEncryptedEnvelope,
-  type ClusterNodeKeyMaterial,
-} from "@kulo/env";
-import {
-  ConnectionVaultError,
-  LocalConnectionVault,
-  createStandbyVaultNamespace,
-  getOrCreateClusterKek,
-  runWithClusterKeyLock,
-  type ConnectionSecretFields,
-  type ConnectionVaultKeyStore,
-} from "./connection-vault.js";
-import {
-  CLUSTER_SYNC_EXTRA_SQLITE_DBS, CLUSTER_SYNC_SQLITE_DBS, CLUSTER_SYNC_SQLITE_SET,
-  SYNC_META_FILE, TIER3_FIXED_FILES, collectTrustedSshConnectionIds, collectTrustedSshKnownHostsFiles,
-  enforceConnectionRuntimePermissions, isSafeSyncRelativePath, isTrustedSshKnownHostsPath,
-  parseReplicaBuiltinMemoryMeta, shouldSkipTempFile, shouldSkipUploadEntry, verifyStagedManifestBuiltinMemory,
-  walkRegularFiles, type ClusterSyncSqliteDbName,
-} from "./cluster-sync-paths.js";
-import {
-  assertHealthClearFloor, backupExtraSqlite, backupSnapshotSqlite, buildSnapshotExtras,
-  collectSnapshotIdentityFiles, computeSqlitePageHashesAsync, linkOrCopyFile, manifestEnvelopeResource,
-  parseHealthClusterMeta, reuseSnapshotTier3Files, sha256File, validateSnapshotForStaging, verifyStagedHealthMeta,
-  type AppleHealthClusterMeta,
-} from "./cluster-sync-extras.js";
-import {
-  ClusterSyncHttpError,
-  fetchAndDecryptEnvelope,
-  fetchEncryptedJson,
-  type ClusterSyncRequestContext,
-  type ClusterSyncTransportConfig,
-} from "./cluster-sync-transport.js";
+import { encryptClusterEnvelope, type ClusterEncryptedEnvelope, type ClusterNodeKeyMaterial } from "@kulo/env";
+import { ConnectionVaultError, LocalConnectionVault, createStandbyVaultNamespace, type ConnectionSecretFields, type ConnectionVaultKeyStore } from "./connection-vault.js";
+import { SerialQueue, writeFileAtomic, writeJsonFileAtomic } from "./core/json-store.js";
+import { compact } from "./core/validation.js";
+import * as S from "./cluster-sync-extras.js";
 
-export { ClusterSyncHttpError, isSafeSyncRelativePath };
+export * from "./cluster-sync-extras.js";
+
 export const CLUSTER_SYNC_PAGE_SIZE = 4096;
 export const CLUSTER_SYNC_MAX_PAGES_PER_REQUEST = 512;
 export const CLUSTER_SYNC_UPLOAD_CHUNK_BYTES = 1024 * 1024;
-const PAGE_HASH_TRUNCATED_BYTES = 16;
+const PAGE_HASH_BYTES = 16;
 const SNAPSHOT_TTL_MS = 120_000;
-const MAX_RETAINED_SNAPSHOTS = 2;
 const STALE_STAGING_MS = 24 * 60 * 60 * 1000;
-const SNAPSHOT_ROOT_DIR = ".cluster-sync-snapshots";
+const LOCKED_VAULT_MSG = "系统密钥库已锁定，凭据待解锁写入。";
+const VAULT_FILE = "connection-vault.json";
+const ENV_FILE = "vault-envelope.enc";
+type DirtyKind = "sqlite" | "assistant" | "memory" | "vault" | "files" | "uploads";
+const ALL_DIRTY: readonly DirtyKind[] = ["sqlite", "assistant", "memory", "vault", "files", "uploads"];
+type VaultEntries = Array<{ ref: string; fields: ConnectionSecretFields }>;
+type UpCache = Map<string, { size: number; mtimeMs: number; sha256: string }>;
+type Manifest = S.ClusterSyncManifest;
+type RepState = S.StandbyReplicaState;
+type ReqCtx = S.ClusterSyncRequestContext;
+type Env = ClusterEncryptedEnvelope;
+interface RetainedSnap { generation: number; dir: string; manifest: Manifest; vaultEntries: VaultEntries; refCount: number; supersededAt?: number }
 
-export interface ClusterSyncMeta {
-  version: 1;
-  generation: number;
-  vaultRevision: number;
-}
-
-export interface ClusterSyncSqliteEntry {
-  name: ClusterSyncSqliteDbName;
-  size: number;
-  sha256: string;
-  pageSize: number;
-  pageCount: number;
-  pageHashesGzipBase64: string;
-}
-
-export interface ClusterSyncFileEntry {
-  path: string;
-  size: number;
-  sha256: string;
-  mtimeMs: number;
-}
-
-export interface ClusterSyncManifest {
-  version: 1;
-  hubId: string;
-  primaryNodeId: string;
-  clusterEpoch: number;
-  generation: number;
-  createdAt: number;
-  vaultRevision: number;
-  vaultCount: number;
-  sqlite: ClusterSyncSqliteEntry[];
-  files: ClusterSyncFileEntry[];
-  uploads: ClusterSyncFileEntry[];
-  requiredCapabilities?: string[];
-  requiredDbs?: ClusterSyncSqliteDbName[];
-  builtinMemoryMeta?: BuiltinMemoryClusterMeta;
-  healthMeta?: AppleHealthClusterMeta;
-}
-
-export interface ClusterSyncSqlitePagesResponse {
-  generation: number;
-  db: ClusterSyncSqliteDbName;
-  pageSize: number;
-  totalSize: number;
-  chunks: Array<{ page: number; dataBase64: string }>;
-}
-
-export interface ClusterSyncFileChunkResponse {
-  generation: number;
-  path: string;
-  offset: number;
-  totalSize: number;
-  sha256: string;
-  dataBase64: string;
-}
-
-export interface ClusterSyncVaultPayload {
-  version: 1;
-  generation: number;
-  vaultRevision: number;
-  entries: Array<{ ref: string; fields: ConnectionSecretFields }>;
-}
-
-export interface StandbyReplicaState {
-  version: 1;
-  hubId: string;
-  primaryNodeId: string;
-  epoch: number;
-  generation: number;
-  vaultRevision: number;
-  syncedAt: number;
-  pendingVaultEnvelope: boolean;
-  uploadsComplete: boolean;
-  builtinMemoryMeta?: BuiltinMemoryClusterMeta;
-  healthMeta?: AppleHealthClusterMeta;
-}
-
-export interface EnsureClusterKeysOptions {
-  dataDir: string;
-  hubStateDir: string;
-  standbyDir: string;
-  keyStore?: ConnectionVaultKeyStore;
-}
-
-function writeFileAtomic(filePath: string, content: Buffer | string, mode = 0o600): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.${randomBytes(8).toString("hex")}.tmp`;
-  try {
-    const fd = fs.openSync(tmp, "wx", mode);
-    try {
-      fs.writeFileSync(fd, content);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, filePath);
-    if (process.platform !== "win32") {
-      try { fs.chmodSync(filePath, mode); } catch { /* ignore */ }
-    }
-  } finally {
-    fs.rmSync(tmp, { force: true });
-  }
-}
-
-export async function ensureLocalClusterKeys(options: EnsureClusterKeysOptions): Promise<ClusterNodeKeyMaterial> {
-  const dataDir = path.resolve(options.dataDir);
-  const keyFile = path.join(path.resolve(options.standbyDir), "sync-key.enc");
-  const aadContext = `sync-key:${dataDir}`;
-  return runWithClusterKeyLock({ dataDir, hubStateDir: options.hubStateDir, keyStore: options.keyStore }, async () => {
-    const exists = fs.existsSync(keyFile);
-    const kek = await getOrCreateClusterKek({ dataDir, hubStateDir: options.hubStateDir, keyStore: options.keyStore, create: !exists });
-    try {
-      if (exists) {
-        const stat = fs.lstatSync(keyFile);
-        if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("节点同步密钥文件类型无效。");
-        return decryptKeyMaterialWithKek(fs.readFileSync(keyFile, "utf8"), kek, aadContext);
-      }
-      const generated = generateClusterNodeKeyMaterial();
-      writeFileAtomic(keyFile, encryptKeyMaterialWithKek(generated, kek, aadContext), 0o600);
-      return generated;
-    } finally { kek.fill(0); }
-  });
-}
-
-export function readSyncMeta(stateDir: string): ClusterSyncMeta {
-  const filePath = path.join(stateDir, SYNC_META_FILE);
-  if (!fs.existsSync(filePath)) {
-    return { version: 1, generation: 0, vaultRevision: 0 };
-  }
-  try {
-    const stat = fs.lstatSync(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      return { version: 1, generation: 0, vaultRevision: 0 };
-    }
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<ClusterSyncMeta>;
-    const generation = typeof parsed.generation === "number" && Number.isSafeInteger(parsed.generation) && parsed.generation >= 0
-      ? parsed.generation : 0;
-    const vaultRevision = typeof parsed.vaultRevision === "number" && Number.isSafeInteger(parsed.vaultRevision) && parsed.vaultRevision >= 0
-      ? parsed.vaultRevision : 0;
-    return { version: 1, generation, vaultRevision };
-  } catch {
-    return { version: 1, generation: 0, vaultRevision: 0 };
-  }
-}
-
-export function writeSyncMeta(stateDir: string, meta: ClusterSyncMeta): void {
-  writeFileAtomic(path.join(stateDir, SYNC_META_FILE), `${JSON.stringify(meta, null, 2)}\n`, 0o600);
-}
-
-// A lost cutoff may exceed every recorded number. Further snapshots cannot resolve that uncertainty.
-type HealthClearFloor = Pick<AppleHealthClusterMeta, "clearTargetEpoch" | "clearedAt"> & { unverified?: true };
-const HEALTH_CLEAR_FLOOR_FILE = "health-clear-floor.json";
-
-function validCutoff(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-export function readHealthClearFloor(standbyDir: string, hubId: string): (HealthClearFloor & { hubId: string }) | undefined {
-  const file = path.join(standbyDir, HEALTH_CLEAR_FLOOR_FILE);
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!stat) return undefined;
-  if (!stat.isFile()) throw new Error("备用健康数据清除底线文件无效。");
-  const content = fs.readFileSync(file, "utf8");
-  let saved;
-  try { saved = JSON.parse(content); } catch { throw new Error("备用健康数据清除底线文件无效。"); }
-  if (typeof saved?.hubId !== "string") throw new Error("备用健康数据清除底线无效。");
-  if (saved.hubId !== hubId) return undefined;
-  if (!validCutoff(saved.clearTargetEpoch) || !validCutoff(saved.clearedAt) || (saved.unverified !== undefined && saved.unverified !== true)) {
-    throw new Error("备用健康数据清除底线无效。");
-  }
-  return { hubId, clearTargetEpoch: saved.clearTargetEpoch, clearedAt: saved.clearedAt, ...(saved.unverified && { unverified: true }) };
-}
-
-export function advanceHealthClearFloor(standbyDir: string, hubId: string, ...observations: (HealthClearFloor | undefined)[]) {
-  const saved = readHealthClearFloor(standbyDir, hubId);
-  let floor = saved;
-  for (const observed of observations) {
-    if (!observed) continue;
-    if (!validCutoff(observed.clearTargetEpoch) || !validCutoff(observed.clearedAt)) throw new Error("健康数据清除底线无效。");
-    floor = { hubId, clearTargetEpoch: Math.max(floor?.clearTargetEpoch ?? 0, observed.clearTargetEpoch),
-      clearedAt: Math.max(floor?.clearedAt ?? 0, observed.clearedAt), ...((floor?.unverified || observed.unverified) && { unverified: true }) };
-  }
-  if (floor && (floor.clearTargetEpoch !== saved?.clearTargetEpoch || floor.clearedAt !== saved?.clearedAt || floor.unverified !== saved?.unverified)) {
-    writeFileAtomic(path.join(standbyDir, HEALTH_CLEAR_FLOOR_FILE), `${JSON.stringify(floor)}\n`);
-    if (process.platform !== "win32") {
-      const fd = fs.openSync(standbyDir, "r");
-      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    }
-  }
-  return floor;
-}
-
-export function assertRecordedHealthFloor(floor: HealthClearFloor | undefined, incoming: AppleHealthClusterMeta | undefined): void {
-  if (floor?.unverified) throw new Error("备用健康数据清除底线尚未验证。");
-  // The manifest comparator only consults the two cutoff fields of its lower bound.
-  if (floor) assertHealthClearFloor({ ...floor, appliedClearEpoch: floor.clearTargetEpoch, schemaVersion: incoming?.schemaVersion ?? 1 }, incoming);
-}
-
-export function readReplicaState(replicaDir: string): StandbyReplicaState | null {
-  const filePath = path.join(replicaDir, "replica-state.json");
-  if (!fs.existsSync(filePath)) return null;
-  try {
-    const stat = fs.lstatSync(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink()) return null;
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<StandbyReplicaState>;
-    if (
-      parsed.version !== 1 ||
-      typeof parsed.hubId !== "string" ||
-      typeof parsed.primaryNodeId !== "string" ||
-      typeof parsed.epoch !== "number" ||
-      typeof parsed.generation !== "number" ||
-      typeof parsed.vaultRevision !== "number" ||
-      typeof parsed.syncedAt !== "number"
-    ) {
-      return null;
-    }
-    const builtinMemoryMeta = parseReplicaBuiltinMemoryMeta(parsed.builtinMemoryMeta);
-    return {
-      version: 1,
-      hubId: parsed.hubId,
-      primaryNodeId: parsed.primaryNodeId,
-      epoch: parsed.epoch,
-      generation: parsed.generation,
-      vaultRevision: parsed.vaultRevision,
-      syncedAt: parsed.syncedAt,
-      pendingVaultEnvelope: Boolean(parsed.pendingVaultEnvelope),
-      uploadsComplete: Boolean(parsed.uploadsComplete),
-      ...(builtinMemoryMeta ? { builtinMemoryMeta } : {}),
-      ...(parsed.healthMeta !== undefined ? { healthMeta: parseHealthClusterMeta(parsed.healthMeta) } : {}),
-    };
-  } catch {
-    return null;
-  }
-}
-
-type ClusterSyncDirtyKind = "sqlite" | "assistant" | "memory" | "vault" | "files" | "uploads";
-const ALL_DIRTY_KINDS: readonly ClusterSyncDirtyKind[] = ["sqlite", "assistant", "memory", "vault", "files", "uploads"];
-
-function verifySqliteQuickCheck(filePath: string): void {
-  const db = new DatabaseSync(filePath, { readOnly: true });
-  try {
-    const row = db.prepare("PRAGMA quick_check").get() as { quick_check?: string } | undefined;
-    if (row?.quick_check !== "ok") {
-      throw new Error(`SQLite quick_check failed: ${String(row?.quick_check ?? "unknown")}`);
-    }
-  } finally {
-    db.close();
-  }
-}
-
-function safeResolveUnder(rootDir: string, relPath: string): string {
-  const resolvedRoot = path.resolve(rootDir);
-  const target = path.resolve(resolvedRoot, relPath);
-  if (target !== resolvedRoot && !target.startsWith(`${resolvedRoot}${path.sep}`)) {
-    throw new ClusterSyncHttpError(400, "invalid_sync_path", "同步文件路径越界。");
-  }
-  return target;
-}
-
-interface RetainedSnapshot {
-  generation: number;
-  dir: string;
-  manifest: ClusterSyncManifest;
-  vaultEntries: Array<{ ref: string; fields: ConnectionSecretFields }>;
-  refCount: number;
-  supersededAt?: number;
-}
+function fail(msg: string): never { throw new Error(msg); }
+function syncErr(status: number, code: string, msg: string): never { throw new S.ClusterSyncHttpError(status, code, msg); }
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const dbDirty = (db: S.ClusterSyncSqliteDbName): DirtyKind => db === "kulo.sqlite" ? "sqlite" : db === "assistant.sqlite" ? "assistant" : "memory";
+const sameHealth = (a?: S.AppleHealthClusterMeta, b?: S.AppleHealthClusterMeta) =>
+  a?.sha256 === b?.sha256 && a?.clearTargetEpoch === b?.clearTargetEpoch && a?.clearedAt === b?.clearedAt && a?.schemaVersion === b?.schemaVersion;
+const syncQs = (path: string, q: Record<string, string | number>) => `${path}?${new URLSearchParams(Object.entries(q).map(([k, v]): [string, string] => [k, String(v)]))}`;
 
 export interface ClusterSyncServiceOptions {
-  stateDir: string;
-  getHubId: () => string;
-  getPrimaryNodeId: () => string;
-  getClusterEpoch: () => number;
-  hasRemoteStandbys: () => boolean;
-  getEffectiveIdentityDir: () => string;
+  stateDir: string; getHubId: () => string; getPrimaryNodeId: () => string; getClusterEpoch: () => number;
+  hasRemoteStandbys: () => boolean; getEffectiveIdentityDir: () => string;
   backupAssistantLedger?: (destPath: string) => Promise<boolean>;
-  backupSqliteDb?: (name: Exclude<ClusterSyncSqliteDbName, "kulo.sqlite">, destPath: string) => Promise<boolean>;
+  backupSqliteDb?: (name: Exclude<S.ClusterSyncSqliteDbName, "kulo.sqlite">, destPath: string) => Promise<boolean>;
   getBuiltinMemoryMeta?: () => BuiltinMemoryClusterMeta | undefined;
-  getHealthMeta?: () => AppleHealthClusterMeta | undefined;
-  readVaultEntries: () => Promise<Array<{ ref: string; fields: ConnectionSecretFields }>>;
-  getSenderKeys: () => ClusterNodeKeyMaterial;
+  getHealthMeta?: () => S.AppleHealthClusterMeta | undefined;
+  readVaultEntries: () => Promise<VaultEntries>; getSenderKeys: () => ClusterNodeKeyMaterial;
   resolveStandbyPublicKey: (nodeId: string) => string | undefined;
   notifySyncAvailable: (generation: number, vaultRevision: number) => void;
-  debounceMs?: number;
-  maxDelayMs?: number;
+  debounceMs?: number; maxDelayMs?: number;
 }
 
 export class ClusterSyncService {
-  readonly #opts: ClusterSyncServiceOptions;
-  readonly #snapshotRoot: string;
-  readonly #debounceMs: number;
-  readonly #maxDelayMs: number;
-  readonly #snapshots = new Map<number, RetainedSnapshot>();
-  readonly #uploadHashCache = new Map<string, { size: number; mtimeMs: number; sha256: string }>();
-  readonly #dirtyKinds = new Set<ClusterSyncDirtyKind>();
-  #meta: ClusterSyncMeta;
-  #dirty = false;
-  #firstDirtyAt: number | null = null;
-  #debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  #maxDelayTimer: ReturnType<typeof setTimeout> | null = null;
-  #evictTimer: ReturnType<typeof setInterval> | null = null;
-  #buildChain: Promise<void> = Promise.resolve();
-  #closed = false;
+  readonly #o: ClusterSyncServiceOptions;
+  readonly #root: string;
+  readonly #debMs: number;
+  readonly #maxMs: number;
+  readonly #snaps = new Map<number, RetainedSnap>();
+  readonly #upCache: UpCache = new Map();
+  readonly #dk = new Set<DirtyKind>();
+  readonly #q = new SerialQueue();
+  readonly #ce = new Map<number, number>();
+  #meta: S.ClusterSyncMeta;
+  #dirty = false; #closed = false; #firstDirtyAt: number | null = null;
+  #debT: ReturnType<typeof setTimeout> | null = null;
+  #maxT: ReturnType<typeof setTimeout> | null = null;
+  #evT: ReturnType<typeof setInterval> | null = null;
 
-  constructor(options: ClusterSyncServiceOptions) {
-    this.#opts = options;
-    this.#snapshotRoot = path.join(path.resolve(options.stateDir), SNAPSHOT_ROOT_DIR);
-    this.#debounceMs = options.debounceMs ?? 15_000;
-    this.#maxDelayMs = options.maxDelayMs ?? 30_000;
-    this.#meta = readSyncMeta(options.stateDir);
-    this.#cleanupOrphanSnapshots();
+  constructor(opts: ClusterSyncServiceOptions) {
+    this.#o = opts;
+    this.#root = join(resolve(opts.stateDir), ".cluster-sync-snapshots");
+    this.#debMs = opts.debounceMs ?? 15_000;
+    this.#maxMs = opts.maxDelayMs ?? 30_000;
+    this.#meta = S.readSyncMeta(opts.stateDir);
+    try { S.rmrf(this.#root); } catch {}
   }
 
-  #generationClearEpochs = new Map<number, number>();
-  getClearEpochForGeneration(generation: number): number { return this.#generationClearEpochs.get(generation) ?? -1; }
-  get currentGeneration(): number {
-    return this.#meta.generation;
-  }
+  getClearEpochForGeneration(gen: number) { return this.#ce.get(gen) ?? -1; }
+  get currentGeneration() { return this.#meta.generation; }
+  get currentVaultRevision() { return this.#meta.vaultRevision; }
 
-  get currentVaultRevision(): number {
-    return this.#meta.vaultRevision;
-  }
-
-  start(): void {
+  start() {
     if (this.#closed) return;
-    if (!this.#evictTimer) {
-      this.#evictTimer = setInterval(() => this.#evictExpiredSnapshots(), 30_000);
-      this.#evictTimer.unref?.();
-    }
-    if (this.#opts.hasRemoteStandbys() && this.#snapshots.size === 0) {
-      void this.triggerBaseline().catch((error) => {
-        console.error("[ClusterSync] baseline snapshot failed:", error instanceof Error ? error.message : String(error));
-      });
-    }
+    if (!this.#evT) { this.#evT = setInterval(() => this.#evict(), 30_000); this.#evT.unref?.(); }
+    if (this.#o.hasRemoteStandbys() && !this.#snaps.size) void this.triggerBaseline().catch((e) => console.error("[ClusterSync] baseline snapshot failed:", errMsg(e)));
   }
 
-  markDirty(kind: ClusterSyncDirtyKind, options?: { immediate?: boolean }): void {
+  markDirty(kind: DirtyKind, opts?: { immediate?: boolean }) {
     if (this.#closed) return;
     if (kind === "vault") {
       this.#meta = { ...this.#meta, vaultRevision: this.#meta.vaultRevision + 1 };
-      try { writeSyncMeta(this.#opts.stateDir, this.#meta); } catch { /* Persist on next snapshot build */ }
+      try { S.writeSyncMeta(this.#o.stateDir, this.#meta); } catch {}
     }
-    this.#dirtyKinds.add(kind);
-    this.#dirty = true;
-    if (!this.#opts.hasRemoteStandbys()) return;
-    if (options?.immediate) { void this.#flush(false).catch((e) => console.error("[ClusterSync] immediate flush failed:", e instanceof Error ? e.message : String(e))); return; }
-    this.#scheduleDebouncedBuild();
+    this.#dk.add(kind); this.#dirty = true;
+    if (!this.#o.hasRemoteStandbys()) return;
+    if (opts?.immediate) { void this.#flush(false).catch((e) => console.error("[ClusterSync] immediate flush failed:", errMsg(e))); return; }
+    const now = Date.now();
+    this.#firstDirtyAt ??= now;
+    if (this.#debT) clearTimeout(this.#debT);
+    this.#debT = setTimeout(() => { this.#debT = null; void this.#runScheduled(); }, this.#debMs);
+    this.#debT.unref?.();
+    if (!this.#maxT) {
+      this.#maxT = setTimeout(() => { this.#maxT = null; void this.#runScheduled(); }, Math.max(0, this.#maxMs - (now - this.#firstDirtyAt)));
+      this.#maxT.unref?.();
+    }
   }
 
-  /** Called when a Standby is newly enabled or comes online and needs an immediate baseline (P1-3). */
-  async triggerBaseline(): Promise<ClusterSyncManifest | null> {
-    if (this.#closed || !this.#opts.hasRemoteStandbys()) return null;
-    if (this.#snapshots.size > 0 && !this.#dirty) {
-      const latest = this.#getLatestSnapshot();
-      if (latest) {
-        this.#opts.notifySyncAvailable(latest.generation, latest.manifest.vaultRevision);
-        return latest.manifest;
-      }
-    }
+  async triggerBaseline(): Promise<Manifest | null> {
+    if (this.#closed || !this.#o.hasRemoteStandbys()) return null;
+    const latest = !this.#dirty ? this.#latestSnap() : undefined;
+    if (latest) { this.#o.notifySyncAvailable(latest.generation, latest.manifest.vaultRevision); return latest.manifest; }
     return this.flushNow();
   }
 
-  flushNow(): Promise<ClusterSyncManifest> {
-    return this.#flush(true);
+  flushNow() { return this.#flush(true); }
+
+  #flush(allDirty: boolean) {
+    if (this.#closed) return Promise.reject(new S.ClusterSyncHttpError(503, "sync_service_closed", "同步服务正在关闭。"));
+    this.#clearTimers();
+    return this.#q.run(() => this.#buildSnapshot(allDirty));
   }
 
-  async #flush(allDirty: boolean): Promise<ClusterSyncManifest> {
-    if (this.#closed) throw new ClusterSyncHttpError(503, "sync_service_closed", "同步服务正在关闭。");
-    this.#clearScheduleTimers();
-    let built: ClusterSyncManifest | undefined;
-    const task = this.#buildChain.then(async () => { built = await this.#buildSnapshot(allDirty); });
-    this.#buildChain = task.then(() => undefined, () => undefined);
-    await task;
-    return built!;
-  }
-
-  async close(): Promise<void> {
+  async close() {
     if (this.#closed) return;
-    this.#closed = true;
-    this.#clearScheduleTimers();
-    if (this.#evictTimer) {
-      clearInterval(this.#evictTimer);
-      this.#evictTimer = null;
-    }
-    await this.#buildChain.catch(() => undefined);
-    for (const snap of this.#snapshots.values()) {
-      this.#zeroVaultEntries(snap.vaultEntries);
-      fs.rmSync(snap.dir, { recursive: true, force: true });
-    }
-    this.#snapshots.clear();
-    fs.rmSync(this.#snapshotRoot, { recursive: true, force: true });
+    this.#closed = true; this.#clearTimers();
+    if (this.#evT) { clearInterval(this.#evT); this.#evT = null; }
+    await this.#q.drain();
+    for (const s of this.#snaps.values()) { s.vaultEntries.length = 0; S.rmrf(s.dir); }
+    this.#snaps.clear(); S.rmrf(this.#root);
   }
 
-  async serveManifest(targetNodeId: string, requestNonce: string): Promise<ClusterEncryptedEnvelope> {
-    const pubKey = this.#requireStandbyPublicKey(targetNodeId);
-    let snap = this.#getLatestSnapshot();
-    if (!snap) {
-      await this.flushNow();
-      snap = this.#getLatestSnapshot();
-    }
-    if (!snap) {
-      throw new ClusterSyncHttpError(503, "sync_snapshot_unavailable", "同步快照尚未就绪。");
-    }
-    return this.#sealForStandby({
-      plaintext: Buffer.from(JSON.stringify(snap.manifest), "utf8"),
-      generation: snap.generation,
-      targetNodeId,
-      requestNonce,
-      resourceId: manifestEnvelopeResource(snap.manifest),
-      recipientX25519PublicKey: pubKey,
-    });
+  async serveManifest(nodeId: string, nonce: string): Promise<Env> {
+    const pub = this.#pubKey(nodeId);
+    let snap = this.#latestSnap();
+    if (!snap) { await this.flushNow(); snap = this.#latestSnap(); }
+    if (!snap) syncErr(503, "sync_snapshot_unavailable", "同步快照尚未就绪。");
+    return this.#seal(snap.generation, nodeId, nonce, S.manifestEnvelopeResource(snap.manifest), pub, snap.manifest);
   }
 
-  async serveSqlitePages(
-    targetNodeId: string,
-    requestNonce: string,
-    body: { generation?: unknown; db?: unknown; pages?: unknown },
-  ): Promise<ClusterEncryptedEnvelope> {
-    const pubKey = this.#requireStandbyPublicKey(targetNodeId);
-    const generation = typeof body.generation === "number" && Number.isSafeInteger(body.generation) ? body.generation : -1;
-    const dbName = typeof body.db === "string" && CLUSTER_SYNC_SQLITE_SET.has(body.db) ? (body.db as ClusterSyncSqliteDbName) : null;
-    if (!dbName || !Array.isArray(body.pages) || body.pages.length === 0 || body.pages.length > CLUSTER_SYNC_MAX_PAGES_PER_REQUEST) {
-      throw new ClusterSyncHttpError(400, "invalid_sqlite_pages_request", "无效的数据库增量页请求。");
+  async serveSqlitePages(nodeId: string, nonce: string, body: { generation?: unknown; db?: unknown; pages?: unknown }): Promise<Env> {
+    const pub = this.#pubKey(nodeId);
+    const gen = typeof body.generation === "number" && Number.isSafeInteger(body.generation) ? body.generation : -1;
+    const db = typeof body.db === "string" && S.CLUSTER_SYNC_SQLITE_SET.has(body.db) ? (body.db as S.ClusterSyncSqliteDbName) : null;
+    if (!db || !Array.isArray(body.pages) || !body.pages.length || body.pages.length > CLUSTER_SYNC_MAX_PAGES_PER_REQUEST) {
+      syncErr(400, "invalid_sqlite_pages_request", "无效的数据库增量页请求。");
     }
-    const pages: number[] = [];
-    for (const raw of body.pages) {
-      if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
-        throw new ClusterSyncHttpError(400, "invalid_sqlite_page_index", "无效的数据库页编号。");
-      }
-      pages.push(raw);
-    }
-
-    return this.#withSnapshot(generation, async (snap) => {
-      const entry = snap.manifest.sqlite.find((item) => item.name === dbName);
-      if (!entry) {
-        throw new ClusterSyncHttpError(404, "sqlite_db_not_found", "指定数据库不存在于当前快照中。");
-      }
-      const dbPath = path.join(snap.dir, dbName);
-      const chunks: Array<{ page: number; dataBase64: string }> = [];
-      const fd = fs.openSync(dbPath, "r");
+    const pages = body.pages.map((r) => (S.isNonNegInt(r) ? r : syncErr(400, "invalid_sqlite_page_index", "无效的数据库页编号。")));
+    return this.#withSnap(gen, async (snap) => {
+      const e = snap.manifest.sqlite.find((i) => i.name === db);
+      if (!e) syncErr(404, "sqlite_db_not_found", "指定数据库不存在于当前快照中。");
+      const chunks: Array<{ page: number; dataBase64: string }> = [], fd = fs.openSync(join(snap.dir, db), "r");
       try {
-        const buf = Buffer.allocUnsafe(entry.pageSize);
+        const buf = Buffer.allocUnsafe(e.pageSize);
         for (const page of pages) {
-          if (page >= entry.pageCount) {
-            throw new ClusterSyncHttpError(400, "sqlite_page_out_of_range", "请求的数据库页超出范围。");
-          }
-          const offset = page * entry.pageSize;
-          const len = Math.min(entry.pageSize, entry.size - offset);
-          const read = fs.readSync(fd, buf, 0, len, offset);
-          chunks.push({ page, dataBase64: buf.subarray(0, read).toString("base64") });
+          if (page >= e.pageCount) syncErr(400, "sqlite_page_out_of_range", "请求的数据库页超出范围。");
+          const off = page * e.pageSize, n = fs.readSync(fd, buf, 0, Math.min(e.pageSize, e.size - off), off);
+          chunks.push({ page, dataBase64: buf.subarray(0, n).toString("base64") });
         }
-      } finally {
-        fs.closeSync(fd);
+      } finally { fs.closeSync(fd); }
+      return this.#seal(snap.generation, nodeId, nonce, `sqlite-pages:${db}`, pub, {
+        generation: snap.generation, db, pageSize: e.pageSize, totalSize: e.size, chunks,
+      } satisfies S.ClusterSyncSqlitePagesResponse);
+    });
+  }
+
+  async serveFile(nodeId: string, nonce: string, q: { generation: number; relPath: string; offset?: number; length?: number }): Promise<Env> {
+    const pub = this.#pubKey(nodeId);
+    if (!S.isSafeSyncRelativePath(q.relPath)) syncErr(400, "invalid_sync_path", "同步文件路径无效。");
+    return this.#withSnap(q.generation, async (snap) => {
+      const isUp = q.relPath.startsWith("uploads/");
+      const entry = (isUp ? snap.manifest.uploads : snap.manifest.files).find((f) => f.path === q.relPath);
+      if (!entry) syncErr(404, "sync_file_not_found", "同步文件不存在于当前快照中。");
+      const abs = S.safeResolveUnder(isUp ? this.#o.stateDir : join(snap.dir, "files"), q.relPath), st = S.lstat(abs);
+      if (!st) syncErr(404, "sync_file_not_found", "同步文件已不存在。");
+      if (!st.isFile() || st.isSymbolicLink()) syncErr(403, "invalid_sync_file", "不允许同步符号链接或非普通文件。");
+      const off = q.offset ?? 0;
+      if (!S.isNonNegInt(off) || off > st.size) syncErr(416, "invalid_range", "文件偏移超出范围。");
+      const len = Math.max(0, Math.min(q.length ?? st.size - off, CLUSTER_SYNC_UPLOAD_CHUNK_BYTES, st.size - off));
+      const data = Buffer.allocUnsafe(len);
+      if (len > 0) {
+        const fd = fs.openSync(abs, "r");
+        try { if (fs.readSync(fd, data, 0, len, off) < len) syncErr(409, "file_changed_during_read", "同步文件读取期间发生变更。"); }
+        finally { fs.closeSync(fd); }
       }
-      const payload: ClusterSyncSqlitePagesResponse = {
-        generation: snap.generation,
-        db: dbName,
-        pageSize: entry.pageSize,
-        totalSize: entry.size,
-        chunks,
-      };
-      return this.#sealForStandby({
-        plaintext: Buffer.from(JSON.stringify(payload), "utf8"),
-        generation: snap.generation,
-        targetNodeId,
-        requestNonce,
-        resourceId: `sqlite-pages:${dbName}`,
-        recipientX25519PublicKey: pubKey,
+      return this.#seal(snap.generation, nodeId, nonce, `file:${q.relPath}:${off}`, pub, {
+        generation: snap.generation, path: q.relPath, offset: off, totalSize: st.size, sha256: entry.sha256, dataBase64: data.toString("base64"),
+      } satisfies S.ClusterSyncFileChunkResponse);
+    });
+  }
+
+  async serveVault(nodeId: string, nonce: string, gen: number): Promise<Env> {
+    const pub = this.#pubKey(nodeId);
+    return this.#withSnap(gen, async (snap) => this.#seal(snap.generation, nodeId, nonce, "vault", pub, {
+      version: 1, generation: snap.generation, vaultRevision: snap.manifest.vaultRevision, entries: snap.vaultEntries,
+    } satisfies S.ClusterSyncVaultPayload, true));
+  }
+
+  #pubKey(id: string) { return this.#o.resolveStandbyPublicKey(id) ?? syncErr(409, "standby_key_missing", "备用主机尚未上报加密公钥，请稍后重试。"); }
+
+  #seal(generation: number, targetNodeId: string, requestNonce: string, resourceId: string, recipientX25519PublicKey: string, payload: unknown, zero = false) {
+    const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+    try {
+      return encryptClusterEnvelope({
+        plaintext, hubId: this.#o.getHubId(), epoch: this.#o.getClusterEpoch(), generation,
+        senderNodeId: this.#o.getPrimaryNodeId(), targetNodeId, requestNonce, resourceId,
+        recipientX25519PublicKey, senderEd25519PrivateDerB64: this.#o.getSenderKeys().ed25519PrivateDerB64,
       });
-    });
+    } finally { if (zero) plaintext.fill(0); }
   }
 
-  async serveFile(
-    targetNodeId: string,
-    requestNonce: string,
-    query: { generation: number; relPath: string; offset?: number; length?: number },
-  ): Promise<ClusterEncryptedEnvelope> {
-    const pubKey = this.#requireStandbyPublicKey(targetNodeId);
-    if (!isSafeSyncRelativePath(query.relPath)) {
-      throw new ClusterSyncHttpError(400, "invalid_sync_path", "同步文件路径无效。");
-    }
-    return this.#withSnapshot(query.generation, async (snap) => {
-      const isUpload = query.relPath.startsWith("uploads/");
-      const manifestEntry = isUpload
-        ? snap.manifest.uploads.find((f) => f.path === query.relPath)
-        : snap.manifest.files.find((f) => f.path === query.relPath);
-      if (!manifestEntry) {
-        throw new ClusterSyncHttpError(404, "sync_file_not_found", "同步文件不存在于当前快照中。");
-      }
-      const absPath = isUpload
-        ? safeResolveUnder(this.#opts.stateDir, query.relPath)
-        : safeResolveUnder(path.join(snap.dir, "files"), query.relPath);
-      if (!fs.existsSync(absPath)) {
-        throw new ClusterSyncHttpError(404, "sync_file_not_found", "同步文件已不存在。");
-      }
-      const stat = fs.lstatSync(absPath);
-      if (!stat.isFile() || stat.isSymbolicLink()) {
-        throw new ClusterSyncHttpError(403, "invalid_sync_file", "不允许同步符号链接或非普通文件。");
-      }
-      const offset = query.offset ?? 0;
-      const requestedLength = query.length ?? Math.min(stat.size - offset, CLUSTER_SYNC_UPLOAD_CHUNK_BYTES);
-      if (!Number.isSafeInteger(offset) || offset < 0 || offset > stat.size) {
-        throw new ClusterSyncHttpError(416, "invalid_range", "文件偏移超出范围。");
-      }
-      const maxChunk = Math.max(0, Math.min(requestedLength, CLUSTER_SYNC_UPLOAD_CHUNK_BYTES, stat.size - offset));
-      const data = Buffer.allocUnsafe(maxChunk);
-      if (maxChunk > 0) {
-        const fd = fs.openSync(absPath, "r");
-        try {
-          const read = fs.readSync(fd, data, 0, maxChunk, offset);
-          if (read < maxChunk) {
-            throw new ClusterSyncHttpError(409, "file_changed_during_read", "同步文件读取期间发生变更。");
-          }
-        } finally {
-          fs.closeSync(fd);
-        }
-      }
-      const payload: ClusterSyncFileChunkResponse = {
-        generation: snap.generation,
-        path: query.relPath,
-        offset,
-        totalSize: stat.size,
-        sha256: manifestEntry.sha256,
-        dataBase64: data.toString("base64"),
-      };
-      return this.#sealForStandby({
-        plaintext: Buffer.from(JSON.stringify(payload), "utf8"),
-        generation: snap.generation,
-        targetNodeId,
-        requestNonce,
-        resourceId: `file:${query.relPath}:${offset}`,
-        recipientX25519PublicKey: pubKey,
-      });
-    });
-  }
-
-  async serveVault(
-    targetNodeId: string,
-    requestNonce: string,
-    generation: number,
-  ): Promise<ClusterEncryptedEnvelope> {
-    const pubKey = this.#requireStandbyPublicKey(targetNodeId);
-    return this.#withSnapshot(generation, async (snap) => {
-      const payload: ClusterSyncVaultPayload = {
-        version: 1,
-        generation: snap.generation,
-        vaultRevision: snap.manifest.vaultRevision,
-        entries: snap.vaultEntries,
-      };
-      const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
-      try {
-        return this.#sealForStandby({
-          plaintext,
-          generation: snap.generation,
-          targetNodeId,
-          requestNonce,
-          resourceId: "vault",
-          recipientX25519PublicKey: pubKey,
-        });
-      } finally {
-        plaintext.fill(0);
-      }
-    });
-  }
-
-  #requireStandbyPublicKey(nodeId: string): string {
-    const pubKey = this.#opts.resolveStandbyPublicKey(nodeId);
-    if (!pubKey) {
-      throw new ClusterSyncHttpError(409, "standby_key_missing", "备用主机尚未上报加密公钥，请稍后重试。");
-    }
-    return pubKey;
-  }
-
-  #sealForStandby(input: {
-    plaintext: Buffer;
-    generation: number;
-    targetNodeId: string;
-    requestNonce: string;
-    resourceId: string;
-    recipientX25519PublicKey: string;
-  }): ClusterEncryptedEnvelope {
-    const senderKeys = this.#opts.getSenderKeys();
-    return encryptClusterEnvelope({
-      plaintext: input.plaintext,
-      hubId: this.#opts.getHubId(),
-      epoch: this.#opts.getClusterEpoch(),
-      generation: input.generation,
-      senderNodeId: this.#opts.getPrimaryNodeId(),
-      targetNodeId: input.targetNodeId,
-      requestNonce: input.requestNonce,
-      resourceId: input.resourceId,
-      recipientX25519PublicKey: input.recipientX25519PublicKey,
-      senderEd25519PrivateDerB64: senderKeys.ed25519PrivateDerB64,
-    });
-  }
-
-  #scheduleDebouncedBuild(): void {
-    const now = Date.now();
-    if (this.#firstDirtyAt === null) {
-      this.#firstDirtyAt = now;
-    }
-    if (this.#debounceTimer) clearTimeout(this.#debounceTimer);
-    this.#debounceTimer = setTimeout(() => {
-      this.#debounceTimer = null;
-      void this.#runScheduledBuild();
-    }, this.#debounceMs);
-    this.#debounceTimer.unref?.();
-
-    if (!this.#maxDelayTimer) {
-      const remaining = Math.max(0, this.#maxDelayMs - (now - this.#firstDirtyAt));
-      this.#maxDelayTimer = setTimeout(() => {
-        this.#maxDelayTimer = null;
-        void this.#runScheduledBuild();
-      }, remaining);
-      this.#maxDelayTimer.unref?.();
-    }
-  }
-
-  #clearScheduleTimers(): void {
-    if (this.#debounceTimer) {
-      clearTimeout(this.#debounceTimer);
-      this.#debounceTimer = null;
-    }
-    if (this.#maxDelayTimer) {
-      clearTimeout(this.#maxDelayTimer);
-      this.#maxDelayTimer = null;
-    }
+  #clearTimers() {
+    if (this.#debT) { clearTimeout(this.#debT); this.#debT = null; }
+    if (this.#maxT) { clearTimeout(this.#maxT); this.#maxT = null; }
     this.#firstDirtyAt = null;
   }
 
-  async #runScheduledBuild(): Promise<void> {
-    if (this.#closed || !this.#dirty || !this.#opts.hasRemoteStandbys()) return;
-    this.#clearScheduleTimers();
-    const task = this.#buildChain.then(async () => {
-      if (this.#closed || !this.#dirty || !this.#opts.hasRemoteStandbys()) return;
-      await this.#buildSnapshot(false);
-    });
-    this.#buildChain = task.then(() => undefined, () => undefined);
-    await task.catch((error) => {
-      console.error("[ClusterSync] snapshot build failed:", error instanceof Error ? error.message : String(error));
-    });
+  async #runScheduled() {
+    if (this.#closed || !this.#dirty || !this.#o.hasRemoteStandbys()) return;
+    this.#clearTimers();
+    await this.#q.run(async () => {
+      if (!this.#closed && this.#dirty && this.#o.hasRemoteStandbys()) await this.#buildSnapshot(false);
+    }).catch((e) => console.error("[ClusterSync] snapshot build failed:", errMsg(e)));
   }
 
-  async #buildSnapshot(allDirty = true): Promise<ClusterSyncManifest> {
-    if (this.#closed) throw new ClusterSyncHttpError(503, "sync_service_closed", "同步服务正在关闭。");
-    const prevSnap = this.#getLatestSnapshot();
-    const consumedKinds = new Set(this.#dirtyKinds);
-    this.#dirtyKinds.clear();
-    this.#dirty = false;
-    if (!allDirty && prevSnap && consumedKinds.size === 0) return prevSnap.manifest;
-    const dirty = allDirty || !prevSnap ? null : consumedKinds;
-    const nextGeneration = this.#meta.generation + 1;
-    const nextMeta: ClusterSyncMeta = { version: 1, generation: nextGeneration, vaultRevision: this.#meta.vaultRevision };
-
-    fs.mkdirSync(this.#snapshotRoot, { recursive: true, mode: 0o700 });
-    const snapDir = path.join(this.#snapshotRoot, `gen-${nextGeneration}-${randomBytes(4).toString("hex")}`);
-    fs.mkdirSync(snapDir, { recursive: true, mode: 0o700 });
-    const filesSnapDir = path.join(snapDir, "files");
-    fs.mkdirSync(filesSnapDir, { recursive: true, mode: 0o700 });
-
+  async #buildSnapshot(allDirty = true): Promise<Manifest> {
+    if (this.#closed) syncErr(503, "sync_service_closed", "同步服务正在关闭。");
+    const o = this.#o, prev = this.#latestSnap(), consumed = new Set(this.#dk);
+    this.#dk.clear(); this.#dirty = false;
+    if (!allDirty && prev && !consumed.size) return prev.manifest;
+    const dirty = allDirty || !prev ? null : consumed;
+    const gen = this.#meta.generation + 1, nextMeta: S.ClusterSyncMeta = { version: 1, generation: gen, vaultRevision: this.#meta.vaultRevision };
+    const snapDir = join(this.#root, `gen-${gen}-${randomBytes(4).toString("hex")}`), filesDir = join(snapDir, "files");
+    S.mkdir700(filesDir);
     try {
-      // 1. Read Vault entries at the exact snapshot point-in-time (reuse clean copy when vault is unchanged).
-      const vaultEntries = !dirty || dirty.has("vault") ? await this.#opts.readVaultEntries() : [...prevSnap!.vaultEntries];
-
-      // 2. Online SQLite backups via node:sqlite `backup()` (hardlink clean DBs from previous snapshot).
-      const sqliteEntries: ClusterSyncSqliteEntry[] = [];
-      const pushSqlite = async (name: ClusterSyncSqliteDbName, dst: string) => {
-        const hashed = await computeSqlitePageHashesAsync(dst, CLUSTER_SYNC_PAGE_SIZE);
-        sqliteEntries.push({
-          name, size: hashed.size, sha256: hashed.sha256, pageSize: CLUSTER_SYNC_PAGE_SIZE,
-          pageCount: hashed.pageCount, pageHashesGzipBase64: gzipSync(hashed.pageHashes).toString("base64"),
-        });
-      };
-      const reuseSqlite = (name: ClusterSyncSqliteDbName, dst: string) => {
-        const prev = prevSnap!.manifest.sqlite.find((item) => item.name === name);
-        if (!prev) return;
-        linkOrCopyFile(path.join(prevSnap!.dir, name), dst);
-        sqliteEntries.push({ ...prev });
-      };
-      const primaryDb = path.join(snapDir, "kulo.sqlite");
-      if (!dirty || dirty.has("sqlite")) {
-        if (await backupSnapshotSqlite(path.join(this.#opts.stateDir, "kulo.sqlite"), primaryDb)) await pushSqlite("kulo.sqlite", primaryDb);
-      } else {
-        reuseSqlite("kulo.sqlite", primaryDb);
+      const vaultEntries = !dirty || dirty.has("vault") ? await o.readVaultEntries() : [...prev!.vaultEntries];
+      const sqlite: S.ClusterSyncSqliteEntry[] = [];
+      for (const db of S.CLUSTER_SYNC_SQLITE_DBS) {
+        const dst = join(snapDir, db);
+        if (dirty && !dirty.has(dbDirty(db))) {
+          const p = prev!.manifest.sqlite.find((i) => i.name === db);
+          if (p) { S.linkOrCopyFile(join(prev!.dir, db), dst); sqlite.push({ ...p }); }
+          continue;
+        }
+        const ok = db === "kulo.sqlite" ? await S.backupSnapshotSqlite(join(o.stateDir, db), dst) : await S.backupExtraSqlite(o, db, dst);
+        if (!ok) continue;
+        const h = await S.computeSqlitePageHashesAsync(dst, CLUSTER_SYNC_PAGE_SIZE);
+        sqlite.push({ name: db, size: h.size, sha256: h.sha256, pageSize: CLUSTER_SYNC_PAGE_SIZE, pageCount: h.pageCount, pageHashesGzipBase64: gzipSync(h.pageHashes).toString("base64") });
       }
-      for (const extraDb of CLUSTER_SYNC_EXTRA_SQLITE_DBS) {
-        const dst = path.join(snapDir, extraDb);
-        if (dirty && !dirty.has(extraDb === "assistant.sqlite" ? "assistant" : "memory")) { reuseSqlite(extraDb, dst); continue; }
-        if (await backupExtraSqlite(this.#opts, extraDb, dst)) await pushSqlite(extraDb, dst);
-      }
-
-      // 3. Tier 3 point-in-time files (hardlink clean files from previous snapshot; always write fresh sync meta).
-      const tier3Entries: ClusterSyncFileEntry[] = dirty && !dirty.has("files") && !dirty.has("vault")
-        ? reuseSnapshotTier3Files({
-            prevFilesDir: path.join(prevSnap!.dir, "files"),
-            filesSnapDir,
-            prevFiles: prevSnap!.manifest.files,
-            syncMetaFile: SYNC_META_FILE,
-            resolveFile: safeResolveUnder,
-            writeSyncMeta: () => writeSyncMeta(filesSnapDir, nextMeta),
-          })
-        : [];
-      if (!dirty || dirty.has("files") || dirty.has("vault")) {
-        const copyTier3 = (relPath: string, srcPath: string, mode?: number) => {
-          const dst = safeResolveUnder(filesSnapDir, relPath);
-          fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
-          fs.copyFileSync(srcPath, dst);
-          if (mode !== undefined) fs.chmodSync(dst, mode);
-          const info = sha256File(dst);
-          tier3Entries.push({ path: relPath, size: info.size, sha256: info.sha256, mtimeMs: info.mtimeMs });
-        };
-        for (const name of TIER3_FIXED_FILES) {
-          if (name === SYNC_META_FILE) {
-            writeSyncMeta(filesSnapDir, nextMeta);
-            const info = sha256File(safeResolveUnder(filesSnapDir, name));
-            tier3Entries.push({ path: name, size: info.size, sha256: info.sha256, mtimeMs: info.mtimeMs });
-            continue;
-          }
-          const src = path.join(this.#opts.stateDir, name);
-          if (fs.lstatSync(src, { throwIfNoEntry: false })?.isFile()) copyTier3(name, src);
-        }
-        for (const item of collectSnapshotIdentityFiles(this.#opts.getEffectiveIdentityDir(), this.#opts.stateDir, this.#snapshotRoot)) {
-          copyTier3(item.relPath, item.absPath);
-        }
-        for (const item of walkRegularFiles(path.join(this.#opts.stateDir, "skills"), "skills", { skipNames: shouldSkipTempFile })) {
-          copyTier3(item.relPath, item.absPath);
-        }
-        const trustedSshIds = collectTrustedSshConnectionIds(safeResolveUnder(filesSnapDir, "connections.json"));
-        for (const item of collectTrustedSshKnownHostsFiles(this.#opts.stateDir, trustedSshIds)) {
-          copyTier3(item.relPath, item.absPath, 0o600);
-        }
-      }
-
-      // 4. Tier 4 uploads/** manifest (reuse when clean; cached SHA-256, sorted newest first).
-      let uploadEntries: ClusterSyncFileEntry[];
-      if (dirty && !dirty.has("uploads")) {
-        uploadEntries = prevSnap!.manifest.uploads.map((u) => ({ ...u }));
-      } else {
-        const uploadsDir = path.join(this.#opts.stateDir, "uploads");
-        const uploadFiles = walkRegularFiles(uploadsDir, "uploads", { skipNames: shouldSkipUploadEntry });
-        const activeUploadKeys = new Set<string>();
-        uploadEntries = [];
-        for (const item of uploadFiles) {
-          activeUploadKeys.add(item.relPath);
-          const cached = this.#uploadHashCache.get(item.relPath);
-          let sha: string;
-          if (cached && cached.size === item.size && cached.mtimeMs === item.mtimeMs) {
-            sha = cached.sha256;
-          } else {
-            const info = sha256File(item.absPath);
-            sha = info.sha256;
-            this.#uploadHashCache.set(item.relPath, { size: info.size, mtimeMs: info.mtimeMs, sha256: sha });
-          }
-          uploadEntries.push({ path: item.relPath, size: item.size, sha256: sha, mtimeMs: item.mtimeMs });
-        }
-        for (const key of [...this.#uploadHashCache.keys()]) {
-          if (!activeUploadKeys.has(key)) this.#uploadHashCache.delete(key);
-        }
-        uploadEntries.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
-      }
-
-      const builtinMemoryMeta = this.#opts.getBuiltinMemoryMeta?.();
-      const manifest: ClusterSyncManifest = {
-        version: 1,
-        hubId: this.#opts.getHubId(),
-        primaryNodeId: this.#opts.getPrimaryNodeId(),
-        clusterEpoch: this.#opts.getClusterEpoch(),
-        generation: nextGeneration,
-        createdAt: Date.now(),
-        vaultRevision: nextMeta.vaultRevision,
-        vaultCount: vaultEntries.length,
-        sqlite: sqliteEntries,
-        files: tier3Entries,
-        uploads: uploadEntries,
-        ...buildSnapshotExtras(snapDir, sqliteEntries, tier3Entries, this.#opts.getHealthMeta),
-        ...(builtinMemoryMeta ? { builtinMemoryMeta } : {}),
-      };
-
-      // Publish the generation only after every backup succeeds, preserving concurrent vault writes.
-      const committed = { ...this.#meta, generation: nextGeneration };
-      writeSyncMeta(this.#opts.stateDir, committed);
-      this.#meta = committed;
-      const now = Date.now();
-      for (const existing of this.#snapshots.values()) {
-        if (existing.supersededAt === undefined) existing.supersededAt = now;
-      }
-      this.#snapshots.set(nextGeneration, {
-        generation: nextGeneration,
-        dir: snapDir,
-        manifest,
-        vaultEntries,
-        refCount: 0,
+      const files = dirty && !dirty.has("files") && !dirty.has("vault")
+        ? S.reuseSnapshotTier3Files({ prevFilesDir: join(prev!.dir, "files"), filesSnapDir: filesDir, prevFiles: prev!.manifest.files, syncMetaFile: S.SYNC_META_FILE, resolveFile: S.safeResolveUnder, writeSyncMeta: () => S.writeSyncMeta(filesDir, nextMeta) })
+        : this.#collectTier3(filesDir, nextMeta);
+      const uploads = dirty && !dirty.has("uploads") ? prev!.manifest.uploads.map((u) => ({ ...u })) : this.#collectUploads();
+      const manifest: Manifest = compact({
+        version: 1 as const, hubId: o.getHubId(), primaryNodeId: o.getPrimaryNodeId(),
+        clusterEpoch: o.getClusterEpoch(), generation: gen, createdAt: Date.now(),
+        vaultRevision: nextMeta.vaultRevision, vaultCount: vaultEntries.length, sqlite, files, uploads,
+        ...S.buildSnapshotExtras(snapDir, sqlite, files, o.getHealthMeta),
+        builtinMemoryMeta: o.getBuiltinMemoryMeta?.(),
       });
-      this.#generationClearEpochs.set(nextGeneration, manifest.builtinMemoryMeta?.appliedClearEpoch ?? 0);
-      if (this.#generationClearEpochs.size > 32) this.#generationClearEpochs.delete(this.#generationClearEpochs.keys().next().value!);
-      this.#evictExpiredSnapshots();
-      this.#opts.notifySyncAvailable(nextGeneration, nextMeta.vaultRevision);
+      S.writeSyncMeta(o.stateDir, (this.#meta = { ...this.#meta, generation: gen }));
+      const now = Date.now();
+      for (const s of this.#snaps.values()) s.supersededAt ??= now;
+      this.#snaps.set(gen, { generation: gen, dir: snapDir, manifest, vaultEntries, refCount: 0 });
+      this.#ce.set(gen, manifest.builtinMemoryMeta?.appliedClearEpoch ?? 0);
+      if (this.#ce.size > 32) this.#ce.delete(this.#ce.keys().next().value!);
+      this.#evict();
+      o.notifySyncAvailable(gen, nextMeta.vaultRevision);
       return manifest;
-    } catch (error) {
+    } catch (e) {
       this.#dirty = true;
-      for (const kind of allDirty || !prevSnap ? ALL_DIRTY_KINDS : consumedKinds) this.#dirtyKinds.add(kind);
-      fs.rmSync(snapDir, { recursive: true, force: true });
-      throw error;
+      for (const k of allDirty || !prev ? ALL_DIRTY : consumed) this.#dk.add(k);
+      S.rmrf(snapDir); throw e;
     }
   }
 
-  #getLatestSnapshot(): RetainedSnapshot | undefined {
-    let best: RetainedSnapshot | undefined;
-    for (const snap of this.#snapshots.values()) {
-      if (!best || snap.generation > best.generation) best = snap;
+  #collectTier3(filesDir: string, nextMeta: S.ClusterSyncMeta): S.ClusterSyncFileEntry[] {
+    const out: S.ClusterSyncFileEntry[] = [], sd = this.#o.stateDir;
+    const copy = (rel: string, src: string, mode?: number) => {
+      const dst = S.safeResolveUnder(filesDir, rel);
+      S.mkdir700(dirname(dst)); fs.copyFileSync(src, dst);
+      if (mode !== undefined) fs.chmodSync(dst, mode);
+      out.push({ path: rel, ...S.sha256File(dst) });
+    };
+    for (const n of S.TIER3_FIXED_FILES) {
+      if (n === S.SYNC_META_FILE) { S.writeSyncMeta(filesDir, nextMeta); out.push({ path: n, ...S.sha256File(S.safeResolveUnder(filesDir, n)) }); continue; }
+      const src = join(sd, n);
+      if (S.lstat(src)?.isFile()) copy(n, src);
     }
+    for (const i of S.collectSnapshotIdentityFiles(this.#o.getEffectiveIdentityDir(), sd, this.#root)) copy(i.relPath, i.absPath);
+    for (const i of S.walkRegularFiles(join(sd, "skills"), "skills", { skipNames: S.shouldSkipTempFile })) copy(i.relPath, i.absPath);
+    for (const i of S.collectTrustedSshKnownHostsFiles(sd, S.collectTrustedSshConnectionIds(S.safeResolveUnder(filesDir, "connections.json")))) copy(i.relPath, i.absPath, 0o600);
+    return out;
+  }
+
+  #collectUploads(): S.ClusterSyncFileEntry[] {
+    const active = new Set<string>(), out: S.ClusterSyncFileEntry[] = [];
+    for (const i of S.walkRegularFiles(join(this.#o.stateDir, "uploads"), "uploads", { skipNames: S.shouldSkipUploadEntry })) {
+      active.add(i.relPath);
+      out.push({ path: i.relPath, size: i.size, sha256: S.cachedSha256(this.#upCache, i.relPath, i.absPath, i.size, i.mtimeMs).sha256, mtimeMs: i.mtimeMs });
+    }
+    for (const k of this.#upCache.keys()) if (!active.has(k)) this.#upCache.delete(k);
+    return out.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
+  }
+
+  #latestSnap() {
+    let best: RetainedSnap | undefined;
+    for (const s of this.#snaps.values()) if (!best || s.generation > best.generation) best = s;
     return best;
   }
 
-  async #withSnapshot<T>(generation: number, fn: (snap: RetainedSnapshot) => Promise<T>): Promise<T> {
-    const snap = this.#snapshots.get(generation);
-    if (!snap) {
-      throw new ClusterSyncHttpError(410, "generation_expired", "请求的同步快照已过期，请重新获取清单。");
-    }
-    snap.refCount += 1;
-    try {
-      return await fn(snap);
-    } finally {
-      snap.refCount = Math.max(0, snap.refCount - 1);
-      this.#evictExpiredSnapshots();
-    }
+  async #withSnap<T>(gen: number, fn: (snap: RetainedSnap) => Promise<T>): Promise<T> {
+    const snap = this.#snaps.get(gen);
+    if (!snap) syncErr(410, "generation_expired", "请求的同步快照已过期，请重新获取清单。");
+    snap.refCount++;
+    try { return await fn(snap); } finally { snap.refCount = Math.max(0, snap.refCount - 1); this.#evict(); }
   }
 
-  #evictExpiredSnapshots(): void {
+  #evict() {
     const now = Date.now();
-    const sorted = [...this.#snapshots.values()].sort((a, b) => b.generation - a.generation);
-    for (let i = 0; i < sorted.length; i++) {
-      const snap = sorted[i]!;
-      if (snap.refCount > 0) continue;
-      const beyondCount = i >= MAX_RETAINED_SNAPSHOTS;
-      const expired = i >= 1 && snap.supersededAt !== undefined && now - snap.supersededAt > SNAPSHOT_TTL_MS;
-      if (beyondCount || expired) {
-        this.#snapshots.delete(snap.generation);
-        this.#zeroVaultEntries(snap.vaultEntries);
-        fs.rmSync(snap.dir, { recursive: true, force: true });
+    [...this.#snaps.values()].sort((a, b) => b.generation - a.generation).forEach((s, i) => {
+      if (!s.refCount && (i >= 2 || (i >= 1 && s.supersededAt !== undefined && now - s.supersededAt > SNAPSHOT_TTL_MS))) {
+        this.#snaps.delete(s.generation); s.vaultEntries.length = 0; S.rmrf(s.dir);
       }
-    }
-  }
-
-  #cleanupOrphanSnapshots(): void {
-    if (!fs.existsSync(this.#snapshotRoot)) return;
-    try {
-      fs.rmSync(this.#snapshotRoot, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup
-    }
-  }
-
-  #zeroVaultEntries(entries: Array<{ ref: string; fields: ConnectionSecretFields }>): void {
-    entries.length = 0;
+    });
   }
 }
 
-/* -------------------------------------------------------------------------- */
-/*  Standby Replicator                                                        */
-/* -------------------------------------------------------------------------- */
-
-export interface StandbyReplicatorConfig extends ClusterSyncTransportConfig {
-  dataDir: string;
-  hubStateDir: string;
-  standbyDir: string;
-  getPrimaryNodeId: () => string;
-  getPrimaryIdentityPublicKey: () => string | undefined;
-  getNodeKeys: () => Promise<ClusterNodeKeyMaterial>;
-  keyStore?: ConnectionVaultKeyStore;
-  onStatusChange?: (status: ClusterSyncStatus) => void;
-  onRevoked?: () => void;
-  pollIntervalMs?: number;
+export interface StandbyReplicatorConfig extends S.ClusterSyncTransportConfig {
+  dataDir: string; hubStateDir: string; standbyDir: string;
+  getPrimaryNodeId: () => string; getPrimaryIdentityPublicKey: () => string | undefined;
+  getNodeKeys: () => Promise<ClusterNodeKeyMaterial>; keyStore?: ConnectionVaultKeyStore;
+  onStatusChange?: (status: ClusterSyncStatus) => void; onRevoked?: () => void; pollIntervalMs?: number;
 }
 
 export class StandbyReplicator {
-  readonly #cfg: StandbyReplicatorConfig;
-  readonly #replicaDir: string;
-  readonly #stagingRoot: string;
-  readonly #stopController = new AbortController();
-  #running = false;
-  #stopped = false;
-  #pollTimer: ReturnType<typeof setInterval> | null = null;
-  #syncInFlight: Promise<StandbyReplicaState | null> | null = null;
-  #uploadInFlight: Promise<void> | null = null;
-  #pendingSync = false;
-  #lastStatus: ClusterSyncStatus = { state: "pending", syncedGeneration: 0 };
-  #lastManifest: ClusterSyncManifest | null = null;
-  readonly #uploadHashCache = new Map<string, { size: number; mtimeMs: number; sha256: string }>();
-  #lastSyncedUploadsKey: string | null = null;
+  readonly #c: StandbyReplicatorConfig;
+  readonly #rep: string;
+  readonly #stg: string;
+  readonly #ac = new AbortController();
+  readonly #upCache: UpCache = new Map();
+  #running = false; #stopped = false; #pending = false;
+  #pt: ReturnType<typeof setInterval> | null = null;
+  #sf: Promise<RepState | null> | null = null;
+  #uf: Promise<void> | null = null;
+  #st: ClusterSyncStatus = { state: "pending", syncedGeneration: 0 };
+  #upKey: string | null = null;
 
-  constructor(config: StandbyReplicatorConfig) {
-    this.#cfg = config;
-    this.#replicaDir = path.join(path.resolve(config.standbyDir), "replica");
-    this.#stagingRoot = path.join(path.resolve(config.standbyDir), "staging");
-    const existing = readReplicaState(this.#replicaDir);
-    if (existing) {
-      this.#lastStatus = {
-        state: existing.pendingVaultEnvelope ? "error" : "synced",
-        syncedGeneration: existing.generation,
-        syncedAt: existing.syncedAt,
-        ...(existing.pendingVaultEnvelope ? { vaultPending: true, error: "系统密钥库已锁定，凭据待解锁写入。" } : {}),
-      };
-    }
+  constructor(cfg: StandbyReplicatorConfig) {
+    this.#c = cfg;
+    this.#rep = join(resolve(cfg.standbyDir), "replica");
+    this.#stg = join(resolve(cfg.standbyDir), "staging");
+    const ex = S.readReplicaState(this.#rep);
+    if (ex) this.#st = this.#statusFrom(ex);
   }
 
-  get replicaDir(): string {
-    return this.#replicaDir;
+  get replicaDir() { return this.#rep; }
+  get status(): ClusterSyncStatus { return { ...this.#st }; }
+
+  #statusFrom(s: RepState, latestGeneration?: number, pendingUploadFiles?: number): ClusterSyncStatus {
+    return compact({
+      state: (s.pendingVaultEnvelope ? "error" : "synced") as ClusterSyncStatus["state"],
+      syncedGeneration: s.generation, latestGeneration, syncedAt: s.syncedAt, pendingUploadFiles,
+      vaultPending: s.pendingVaultEnvelope ? true : undefined, error: s.pendingVaultEnvelope ? LOCKED_VAULT_MSG : undefined,
+    });
   }
 
-  get status(): ClusterSyncStatus {
-    return { ...this.#lastStatus };
-  }
+  #writeState(s: RepState) { writeJsonFileAtomic(join(this.#rep, "replica-state.json"), s, { mode: 0o600, pretty: true }); }
+  #setStatus(s: ClusterSyncStatus) { this.#st = { ...s }; try { this.#c.onStatusChange?.({ ...s }); } catch {} }
 
-  start(): void {
+  start() {
     if (this.#running || this.#stopped) return;
     this.#running = true;
-    this.#cleanupStaleStaging();
-    const pollMs = this.#cfg.pollIntervalMs ?? 60_000;
-    this.#pollTimer = setInterval(() => {
-      void this.triggerSync();
-    }, pollMs);
-    this.#pollTimer.unref?.();
+    if (fs.existsSync(this.#stg)) {
+      const now = Date.now();
+      try {
+        for (const e of fs.readdirSync(this.#stg)) {
+          const full = join(this.#stg, e), st = S.lstat(full);
+          if (!st || now - st.mtimeMs > STALE_STAGING_MS || e.startsWith("gen-")) S.rmrf(full);
+        }
+      } catch {}
+    }
+    this.#pt = setInterval(() => { void this.triggerSync(); }, this.#c.pollIntervalMs ?? 60_000);
+    this.#pt.unref?.();
     void this.triggerSync();
   }
 
-  stop(): Promise<void> {
-    return this.#stop(true);
+  stop() { return this.#stop(true); }
+
+  async #stop(awaitSync: boolean) {
+    this.#stopped = true; this.#running = false; this.#ac.abort();
+    if (this.#pt) { clearInterval(this.#pt); this.#pt = null; }
+    if (awaitSync) await this.#sf?.catch(() => undefined);
+    await this.#uf?.catch(() => undefined);
   }
 
-  async #stop(awaitSync: boolean): Promise<void> {
-    this.#stopped = true;
-    this.#running = false;
-    this.#stopController.abort();
-    if (this.#pollTimer) {
-      clearInterval(this.#pollTimer);
-      this.#pollTimer = null;
-    }
-    if (awaitSync) await this.#syncInFlight?.catch(() => undefined);
-    await this.#uploadInFlight?.catch(() => undefined);
-  }
-
-  triggerSync(): Promise<StandbyReplicaState | null> {
+  triggerSync(): Promise<RepState | null> {
     if (this.#stopped) return Promise.resolve(null);
-    if (this.#syncInFlight) {
-      this.#pendingSync = true;
-      return this.#syncInFlight;
-    }
+    if (this.#sf) { this.#pending = true; return this.#sf; }
     const run = this.#performSync({ flushUploads: false }).finally(() => {
-      if (this.#syncInFlight === run) this.#syncInFlight = null;
-      if (this.#pendingSync && !this.#stopped) {
-        this.#pendingSync = false;
-        void this.triggerSync();
-      }
+      if (this.#sf === run) this.#sf = null;
+      if (this.#pending && !this.#stopped) { this.#pending = false; void this.triggerSync(); }
     });
-    this.#syncInFlight = run;
-    return run;
+    return (this.#sf = run);
   }
 
-  /**
-   * Synchronous catch-up used during Planned Handover (P0-10):
-   * guarantees both core SQLite/Vault/Tier3 generation >= `minGeneration` AND all `uploads/**`
-   * are fully replicated and SHA-256 verified before the Standby accepts promotion.
-   */
-  async syncForHandover(minGeneration: number): Promise<StandbyReplicaState> {
-    if (this.#stopped) throw new Error("备用主机同步器已停止。");
-    if (this.#syncInFlight) {
-      await this.#syncInFlight.catch(() => undefined);
-    }
-    const state = await this.#performSync({ flushUploads: true, minGeneration });
-    if (!state) {
-      throw new Error("切回前同步未能完成，请重试。");
-    }
-    if (state.generation < minGeneration) {
-      throw new Error(`同步代次落后（本地 ${state.generation} < 目标 ${minGeneration}）。`);
-    }
-    if (!state.uploadsComplete) {
-      throw new Error("附件同步未完成，无法无损切回。");
-    }
-    return state;
+  async syncForHandover(minGen: number): Promise<RepState> {
+    if (this.#stopped) fail("备用主机同步器已停止。");
+    await this.#sf?.catch(() => undefined);
+    const s = await this.#performSync({ flushUploads: true, minGen });
+    if (!s) fail("切回前同步未能完成，请重试。");
+    if (s.generation < minGen) fail(`同步代次落后（本地 ${s.generation} < 目标 ${minGen}）。`);
+    if (!s.uploadsComplete) fail("附件同步未完成，无法无损切回。");
+    return s;
   }
 
-  async wipeStandby(awaitSync = true): Promise<void> {
+  async wipeStandby(awaitSync = true) {
     await this.#stop(awaitSync);
-    this.#uploadHashCache.clear();
-    this.#lastSyncedUploadsKey = null;
-    const standbyDir = path.resolve(this.#cfg.standbyDir);
-    fs.rmSync(standbyDir, { recursive: true, force: true });
-    this.#updateStatus({ state: "pending", syncedGeneration: 0 });
+    this.#upCache.clear(); this.#upKey = null;
+    S.rmrf(resolve(this.#c.standbyDir));
+    this.#setStatus({ state: "pending", syncedGeneration: 0 });
   }
 
-  #updateStatus(status: ClusterSyncStatus): void {
-    this.#lastStatus = { ...status };
+  async #performSync(o: { flushUploads: boolean; minGen?: number }): Promise<RepState | null> {
+    const prev = S.readReplicaState(this.#rep), prevGen = prev?.generation ?? 0;
+    this.#setStatus(compact({ state: "syncing" as const, syncedGeneration: prevGen, syncedAt: prev?.syncedAt, pendingUploadFiles: this.#st.pendingUploadFiles }));
     try {
-      this.#cfg.onStatusChange?.({ ...status });
-    } catch {
-      // Ignore callback error
-    }
-  }
-
-  #cleanupStaleStaging(): void {
-    if (!fs.existsSync(this.#stagingRoot)) return;
-    const now = Date.now();
-    try {
-      for (const entry of fs.readdirSync(this.#stagingRoot)) {
-        const full = path.join(this.#stagingRoot, entry);
-        try {
-          const st = fs.lstatSync(full);
-          if (now - st.mtimeMs > STALE_STAGING_MS || entry.startsWith("gen-")) {
-            fs.rmSync(full, { recursive: true, force: true });
-          }
-        } catch {
-          fs.rmSync(full, { recursive: true, force: true });
+      const keys = await this.#c.getNodeKeys(), senderIdentityPub = this.#c.getPrimaryIdentityPublicKey();
+      if (!senderIdentityPub) fail("缺少主机身份公钥，无法验证同步通道。");
+      const ctx: ReqCtx = { config: this.#c, stopSignal: this.#ac.signal, keys, senderIdentityPub };
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const m = await S.fetchEncryptedJson<Manifest>(ctx, "GET", "/api/cluster/sync/manifest", undefined, "manifest");
+        S.validateSnapshotForStaging(m);
+        if (m.hubId !== this.#c.hubId) fail("同步清单集群标识不匹配。");
+        S.assertRecordedHealthFloor(S.advanceHealthClearFloor(this.#c.standbyDir, m.hubId, prev?.hubId === m.hubId ? prev.healthMeta : undefined), m.healthMeta);
+        if (m.clusterEpoch < this.#c.getClusterEpoch()) fail("拒绝低代次主机的过期同步清单。");
+        if (prev?.hubId === m.hubId && (m.clusterEpoch < prev.epoch || (m.clusterEpoch === prev.epoch && m.generation < prev.generation))) fail("拒绝回退到旧代次的同步快照。");
+        const synced = prev?.hubId === m.hubId && prev.epoch === m.clusterEpoch && prev.generation === m.generation &&
+          sameHealth(prev.healthMeta, m.healthMeta) && !prev.pendingVaultEnvelope && (o.minGen === undefined || prev.generation >= o.minGen);
+        let next: RepState;
+        if (synced) next = { ...prev };
+        else {
+          try { next = await this.#stageAndCommit(m, prev, ctx); }
+          catch (e) { if (e instanceof S.ClusterSyncHttpError && e.status === 410 && attempt < 2) continue; throw e; }
         }
-      }
-    } catch {
-      // Best-effort
-    }
-  }
-
-  async #performSync(options: { flushUploads: boolean; minGeneration?: number }): Promise<StandbyReplicaState | null> {
-    const prev = readReplicaState(this.#replicaDir);
-    const prevGen = prev?.generation ?? 0;
-    this.#updateStatus({
-      state: "syncing",
-      syncedGeneration: prevGen,
-      ...(prev?.syncedAt ? { syncedAt: prev.syncedAt } : {}),
-      ...(this.#lastStatus.pendingUploadFiles !== undefined ? { pendingUploadFiles: this.#lastStatus.pendingUploadFiles } : {}),
-    });
-
-    try {
-      const keys = await this.#cfg.getNodeKeys();
-      const senderIdentityPub = this.#cfg.getPrimaryIdentityPublicKey();
-      if (!senderIdentityPub) {
-        throw new Error("缺少主机身份公钥，无法验证同步通道。");
-      }
-      const requestContext: ClusterSyncRequestContext = {
-        config: this.#cfg,
-        stopSignal: this.#stopController.signal,
-        keys,
-        senderIdentityPub,
-      };
-
-      let attempts = 0;
-      while (attempts < 2) {
-        attempts += 1;
-        const manifest = await fetchEncryptedJson<ClusterSyncManifest>(
-          requestContext,
-          "GET",
-          "/api/cluster/sync/manifest",
-          undefined,
-          "manifest",
-        );
-        validateSnapshotForStaging(manifest);
-        this.#lastManifest = manifest;
-
-        const minEpoch = this.#cfg.getClusterEpoch();
-        if (manifest.hubId !== this.#cfg.hubId) {
-          throw new Error("同步清单集群标识不匹配。");
+        if (o.flushUploads) await this.#syncUploads(m, ctx);
+        const rem = this.#missingUploads(m);
+        this.#writeState((next = { ...next, uploadsComplete: rem === 0 }));
+        this.#setStatus(this.#statusFrom(next, m.generation, rem));
+        if (!o.flushUploads && rem > 0 && !this.#uf && !this.#stopped) {
+          this.#uf = this.#syncUploads(m, ctx).then(() => {
+            const left = this.#missingUploads(m), latest = S.readReplicaState(this.#rep);
+            if (latest?.generation === m.generation) this.#writeState({ ...latest, uploadsComplete: left === 0 });
+            this.#setStatus({ ...this.#st, pendingUploadFiles: left });
+          }).catch(() => undefined).finally(() => { this.#uf = null; });
         }
-        const floor = advanceHealthClearFloor(this.#cfg.standbyDir, manifest.hubId, prev?.hubId === manifest.hubId ? prev.healthMeta : undefined);
-        assertRecordedHealthFloor(floor, manifest.healthMeta);
-        if (manifest.clusterEpoch < minEpoch) {
-          throw new Error("拒绝低代次主机的过期同步清单。");
-        }
-        if (
-          prev &&
-          prev.hubId === manifest.hubId &&
-          (manifest.clusterEpoch < prev.epoch ||
-            (manifest.clusterEpoch === prev.epoch && manifest.generation < prev.generation))
-        ) {
-          throw new Error("拒绝回退到旧代次的同步快照。");
-        }
-
-        const coreAlreadySynced = Boolean(
-          prev &&
-          prev.hubId === manifest.hubId &&
-          prev.epoch === manifest.clusterEpoch &&
-          prev.generation === manifest.generation &&
-          prev.healthMeta?.sha256 === manifest.healthMeta?.sha256 &&
-          prev.healthMeta?.clearTargetEpoch === manifest.healthMeta?.clearTargetEpoch &&
-          prev.healthMeta?.clearedAt === manifest.healthMeta?.clearedAt &&
-          prev.healthMeta?.schemaVersion === manifest.healthMeta?.schemaVersion &&
-          !prev.pendingVaultEnvelope &&
-          (options.minGeneration === undefined || prev.generation >= options.minGeneration),
-        );
-
-        let nextState: StandbyReplicaState;
-        if (coreAlreadySynced && prev) {
-          nextState = { ...prev };
-        } else {
-          try {
-            nextState = await this.#stageAndCommitCore(manifest, prev, requestContext);
-          } catch (error) {
-            if (error instanceof ClusterSyncHttpError && error.status === 410 && attempts < 2) {
-              continue;
-            }
-            throw error;
-          }
-        }
-
-        const missingUploads = this.#countMissingUploads(manifest);
-        if (options.flushUploads) {
-          await this.#syncUploads(manifest, requestContext);
-          const remaining = this.#countMissingUploads(manifest);
-          nextState = { ...nextState, uploadsComplete: remaining === 0 };
-          writeFileAtomic(path.join(this.#replicaDir, "replica-state.json"), `${JSON.stringify(nextState, null, 2)}\n`, 0o600);
-          this.#updateStatus({
-            state: nextState.pendingVaultEnvelope ? "error" : "synced",
-            syncedGeneration: nextState.generation,
-            latestGeneration: manifest.generation,
-            syncedAt: nextState.syncedAt,
-            pendingUploadFiles: remaining,
-            ...(nextState.pendingVaultEnvelope ? { vaultPending: true, error: "系统密钥库已锁定，凭据待解锁写入。" } : {}),
-          });
-        } else {
-          nextState = { ...nextState, uploadsComplete: missingUploads === 0 };
-          writeFileAtomic(path.join(this.#replicaDir, "replica-state.json"), `${JSON.stringify(nextState, null, 2)}\n`, 0o600);
-          this.#updateStatus({
-            state: nextState.pendingVaultEnvelope ? "error" : "synced",
-            syncedGeneration: nextState.generation,
-            latestGeneration: manifest.generation,
-            syncedAt: nextState.syncedAt,
-            pendingUploadFiles: missingUploads,
-            ...(nextState.pendingVaultEnvelope ? { vaultPending: true, error: "系统密钥库已锁定，凭据待解锁写入。" } : {}),
-          });
-          if (missingUploads > 0 && !this.#uploadInFlight && !this.#stopped) {
-            this.#uploadInFlight = this.#syncUploads(manifest, requestContext)
-              .then(() => {
-                const rem = this.#countMissingUploads(manifest);
-                const latest = readReplicaState(this.#replicaDir);
-                if (latest && latest.generation === manifest.generation) {
-                  const updated: StandbyReplicaState = { ...latest, uploadsComplete: rem === 0 };
-                  writeFileAtomic(path.join(this.#replicaDir, "replica-state.json"), `${JSON.stringify(updated, null, 2)}\n`, 0o600);
-                }
-                this.#updateStatus({
-                  ...this.#lastStatus,
-                  pendingUploadFiles: rem,
-                });
-              })
-              .catch(() => {
-                // Background uploads retry on next cycle
-              })
-              .finally(() => {
-                this.#uploadInFlight = null;
-              });
-          }
-        }
-        return nextState;
+        return next;
       }
       return null;
-    } catch (error) {
-      if (error instanceof ClusterSyncHttpError && error.status === 403 && error.code === "standby_revoked") {
-        await this.wipeStandby(false);
-        this.#cfg.onRevoked?.();
-        return null;
+    } catch (e) {
+      if (e instanceof S.ClusterSyncHttpError && e.status === 403 && e.code === "standby_revoked") {
+        await this.wipeStandby(false); this.#c.onRevoked?.(); return null;
       }
-      const message = error instanceof Error ? error.message : String(error);
-      this.#updateStatus({
-        state: "error",
-        syncedGeneration: prevGen,
-        ...(prev?.syncedAt ? { syncedAt: prev.syncedAt } : {}),
-        error: message,
-      });
+      this.#setStatus(compact({ state: "error" as const, syncedGeneration: prevGen, syncedAt: prev?.syncedAt, error: errMsg(e) }));
       return null;
     }
   }
 
-  async #stageAndCommitCore(
-    manifest: ClusterSyncManifest,
-    prev: StandbyReplicaState | null,
-    requestContext: ClusterSyncRequestContext,
-  ): Promise<StandbyReplicaState> {
-    fs.mkdirSync(this.#stagingRoot, { recursive: true, mode: 0o700 });
-    const stageDir = path.join(this.#stagingRoot, `gen-${manifest.generation}-${randomBytes(4).toString("hex")}`);
-    fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
-
+  async #stageAndCommit(m: Manifest, prev: RepState | null, ctx: ReqCtx): Promise<RepState> {
+    const rep = this.#rep, c = this.#c, stage = join(this.#stg, `gen-${m.generation}-${randomBytes(4).toString("hex")}`);
+    S.mkdir700(stage);
     try {
-      // 1. Reconstruct SQLite databases via page-level diff
-      for (const dbEntry of manifest.sqlite) {
-        const stagedDb = path.join(stageDir, dbEntry.name);
-        const existingDb = path.join(this.#replicaDir, dbEntry.name);
-        await this.#syncSqliteDatabase(manifest.generation, dbEntry, existingDb, stagedDb, requestContext);
-      }
-
-      // 2. Sync Tier 3 files
-      for (const fileEntry of manifest.files) {
-        if (!isSafeSyncRelativePath(fileEntry.path)) {
-          throw new Error(`同步清单包含非法路径：${fileEntry.path}`);
+      for (const db of m.sqlite) await this.#syncDb(m.generation, db, join(rep, db.name), join(stage, db.name), ctx);
+      for (const f of m.files) {
+        if (!S.isSafeSyncRelativePath(f.path)) fail(`同步清单包含非法路径：${f.path}`);
+        const dst = S.safeResolveUnder(stage, f.path), cur = S.safeResolveUnder(rep, f.path);
+        S.mkdir700(dirname(dst));
+        if (fs.existsSync(cur)) {
+          try { const ex = S.sha256File(cur); if (ex.size === f.size && ex.sha256 === f.sha256) { fs.copyFileSync(cur, dst); continue; } } catch {}
         }
-        const stagedFile = safeResolveUnder(stageDir, fileEntry.path);
-        fs.mkdirSync(path.dirname(stagedFile), { recursive: true, mode: 0o700 });
-        const existingFile = safeResolveUnder(this.#replicaDir, fileEntry.path);
-        if (fs.existsSync(existingFile)) {
-          try {
-            const existingInfo = sha256File(existingFile);
-            if (existingInfo.size === fileEntry.size && existingInfo.sha256 === fileEntry.sha256) {
-              fs.copyFileSync(existingFile, stagedFile);
-              continue;
-            }
-          } catch {
-            // Re-fetch cleanly
-          }
-        }
-        const qs = new URLSearchParams({ generation: String(manifest.generation), path: fileEntry.path });
-        const resp = await fetchEncryptedJson<ClusterSyncFileChunkResponse>(
-          requestContext,
-          "GET",
-          `/api/cluster/sync/file?${qs.toString()}`,
-          undefined,
-          `file:${fileEntry.path}:0`,
-        );
+        const resp = await S.fetchEncryptedJson<S.ClusterSyncFileChunkResponse>(ctx, "GET", syncQs("/api/cluster/sync/file", { generation: m.generation, path: f.path }), undefined, `file:${f.path}:0`);
         const content = Buffer.from(resp.dataBase64, "base64");
-        if (content.length !== fileEntry.size) {
-          throw new Error(`文件 ${fileEntry.path} 长度校验失败。`);
-        }
-        const actualSha = createHash("sha256").update(content).digest("hex");
-        if (actualSha !== fileEntry.sha256) {
-          throw new Error(`文件 ${fileEntry.path} 摘要校验失败。`);
-        }
-        writeFileAtomic(stagedFile, content, 0o600);
+        if (content.length !== f.size) fail(`文件 ${f.path} 长度校验失败。`);
+        if (createHash("sha256").update(content).digest("hex") !== f.sha256) fail(`文件 ${f.path} 摘要校验失败。`);
+        writeFileAtomic(dst, content, { mode: 0o600 });
       }
-
-      // 3. Vault Single-Generation Atomic Barrier (P0-6)
-      const needsVaultFetch =
-        !prev ||
-        prev.vaultRevision !== manifest.vaultRevision ||
-        prev.pendingVaultEnvelope ||
-        (!fs.existsSync(path.join(this.#replicaDir, "connection-vault.json")) && manifest.vaultCount > 0);
-
-      let pendingVaultEnvelope = false;
-      let vaultAction: "copy-existing" | "write-staged-vault" | "write-staged-envelope" = "copy-existing";
-      if (needsVaultFetch) {
-        const qs = new URLSearchParams({ generation: String(manifest.generation) });
-        const { envelope, plaintext } = await fetchAndDecryptEnvelope(
-          requestContext,
-          "GET",
-          `/api/cluster/sync/vault?${qs.toString()}`,
-          undefined,
-          "vault",
-        );
-        let payload: ClusterSyncVaultPayload;
-        try {
-          payload = JSON.parse(plaintext.toString("utf8")) as ClusterSyncVaultPayload;
-        } finally {
-          plaintext.fill(0);
-        }
-        if (payload.version !== 1 || payload.generation !== manifest.generation || !Array.isArray(payload.entries)) {
-          throw new Error("凭据同步数据格式无效。");
-        }
-        const stagedVault = new LocalConnectionVault({
-          stateDir: stageDir,
-          helperStateDir: this.#cfg.hubStateDir,
-          namespaceOverride: createStandbyVaultNamespace(this.#cfg.dataDir),
-          keyStore: this.#cfg.keyStore,
-        });
-        try {
-          await stagedVault.replaceAllEntries(payload.entries);
-          vaultAction = "write-staged-vault";
-        } catch (error) {
-          if (
-            error instanceof ConnectionVaultError &&
-            (error.code === "connection_vault_locked" || error.code === "connection_vault_unavailable")
-          ) {
-            // Keychain locked while screen asleep: atomically persist verified signed E2E envelope
-            // alongside this generation so SQLite never advances ahead of Vault (P0-6).
-            writeFileAtomic(path.join(stageDir, "vault-envelope.enc"), JSON.stringify(envelope), 0o600);
-            pendingVaultEnvelope = true;
-            vaultAction = "write-staged-envelope";
-          } else {
-            throw error;
-          }
+      const needVault = !prev || prev.vaultRevision !== m.vaultRevision || prev.pendingVaultEnvelope || (!fs.existsSync(join(rep, VAULT_FILE)) && m.vaultCount > 0);
+      let pendingVaultEnvelope = false, vAct: "copy" | "vault" | "env" = "copy";
+      if (needVault) {
+        const { envelope, plaintext } = await S.fetchAndDecryptEnvelope(ctx, "GET", syncQs("/api/cluster/sync/vault", { generation: m.generation }), undefined, "vault");
+        let p: S.ClusterSyncVaultPayload;
+        try { p = JSON.parse(plaintext.toString("utf8")) as S.ClusterSyncVaultPayload; } finally { plaintext.fill(0); }
+        if (p.version !== 1 || p.generation !== m.generation || !Array.isArray(p.entries)) fail("凭据同步数据格式无效。");
+        const vault = new LocalConnectionVault({ stateDir: stage, helperStateDir: c.hubStateDir, namespaceOverride: createStandbyVaultNamespace(c.dataDir), keyStore: c.keyStore });
+        try { await vault.replaceAllEntries(p.entries); vAct = "vault"; }
+        catch (e) {
+          if (e instanceof ConnectionVaultError && (e.code === "connection_vault_locked" || e.code === "connection_vault_unavailable")) {
+            writeFileAtomic(join(stage, ENV_FILE), JSON.stringify(envelope), { mode: 0o600 });
+            pendingVaultEnvelope = true; vAct = "env";
+          } else throw e;
         }
       }
-
-      // 4. Commit staged generation into `standby/replica/`
-      verifyStagedManifestBuiltinMemory(stageDir, manifest);
-      verifyStagedHealthMeta(stageDir, manifest.healthMeta);
-      // Persist the verified cutoff first. A crash during the following renames can only leave an older, fenced replica.
-      assertRecordedHealthFloor(readHealthClearFloor(this.#cfg.standbyDir, manifest.hubId), manifest.healthMeta);
-      advanceHealthClearFloor(this.#cfg.standbyDir, manifest.hubId, manifest.healthMeta);
-      fs.mkdirSync(this.#replicaDir, { recursive: true, mode: 0o700 });
-      const presentDbs = new Set(manifest.sqlite.map((s) => s.name));
-      for (const dbName of CLUSTER_SYNC_SQLITE_DBS) {
-        const dst = path.join(this.#replicaDir, dbName);
-        if (presentDbs.has(dbName)) fs.renameSync(path.join(stageDir, dbName), dst);
-        else fs.rmSync(dst, { force: true });
+      S.verifyStagedManifestBuiltinMemory(stage, m);
+      S.verifyStagedHealthMeta(stage, m.healthMeta);
+      S.assertRecordedHealthFloor(S.readHealthClearFloor(c.standbyDir, m.hubId), m.healthMeta);
+      S.advanceHealthClearFloor(c.standbyDir, m.hubId, m.healthMeta);
+      S.mkdir700(rep);
+      const dbs = new Set(m.sqlite.map((s) => s.name)), tier3 = new Set(m.files.map((f) => f.path));
+      for (const db of S.CLUSTER_SYNC_SQLITE_DBS) {
+        const dst = join(rep, db);
+        if (dbs.has(db)) fs.renameSync(join(stage, db), dst); else S.rmf(dst);
       }
-
-      const presentTier3 = new Set(manifest.files.map((f) => f.path));
-      for (const fileEntry of manifest.files) {
-        const src = safeResolveUnder(stageDir, fileEntry.path);
-        const dst = safeResolveUnder(this.#replicaDir, fileEntry.path);
-        fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
-        fs.renameSync(src, dst);
-        if (isTrustedSshKnownHostsPath(fileEntry.path)) fs.chmodSync(dst, 0o600);
+      for (const f of m.files) {
+        const dst = S.safeResolveUnder(rep, f.path);
+        S.mkdir700(dirname(dst)); fs.renameSync(S.safeResolveUnder(stage, f.path), dst);
+        if (S.isTrustedSshKnownHostsPath(f.path)) fs.chmodSync(dst, 0o600);
       }
-      // Prune deleted Tier 3 fixed files + identity/** + skills/** + connection-runtime/**
-      for (const fixed of TIER3_FIXED_FILES) {
-        if (!presentTier3.has(fixed)) {
-          fs.rmSync(path.join(this.#replicaDir, fixed), { force: true });
-        }
-      }
+      for (const fixed of S.TIER3_FIXED_FILES) if (!tier3.has(fixed)) S.rmf(join(rep, fixed));
       for (const sub of ["identity", "skills", "connection-runtime"] as const) {
-        const subDir = path.join(this.#replicaDir, sub);
-        for (const existing of walkRegularFiles(subDir, sub)) {
-          if (!presentTier3.has(existing.relPath)) {
-            fs.rmSync(existing.absPath, { force: true });
-          }
-        }
+        for (const ex of S.walkRegularFiles(join(rep, sub), sub)) if (!tier3.has(ex.relPath)) S.rmf(ex.absPath);
       }
-      enforceConnectionRuntimePermissions(this.#replicaDir);
-
-      const replicaVaultPath = path.join(this.#replicaDir, "connection-vault.json");
-      const replicaEnvelopePath = path.join(this.#replicaDir, "vault-envelope.enc");
-      if (vaultAction === "write-staged-vault") {
-        const stagedVaultPath = path.join(stageDir, "connection-vault.json");
-        if (fs.existsSync(stagedVaultPath)) {
-          fs.renameSync(stagedVaultPath, replicaVaultPath);
-        } else {
-          fs.rmSync(replicaVaultPath, { force: true });
-        }
-        fs.rmSync(replicaEnvelopePath, { force: true });
-      } else if (vaultAction === "write-staged-envelope") {
-        fs.renameSync(path.join(stageDir, "vault-envelope.enc"), replicaEnvelopePath);
-      }
-
-      const nextState: StandbyReplicaState = {
-        version: 1,
-        hubId: manifest.hubId,
-        primaryNodeId: manifest.primaryNodeId,
-        epoch: manifest.clusterEpoch,
-        generation: manifest.generation,
-        vaultRevision: manifest.vaultRevision,
-        syncedAt: Date.now(),
-        pendingVaultEnvelope,
-        uploadsComplete: this.#countMissingUploads(manifest) === 0,
-        ...(manifest.builtinMemoryMeta ? { builtinMemoryMeta: manifest.builtinMemoryMeta } : {}),
-        ...(manifest.healthMeta ? { healthMeta: manifest.healthMeta } : {}),
-      };
-      writeFileAtomic(path.join(this.#replicaDir, "replica-state.json"), `${JSON.stringify(nextState, null, 2)}\n`, 0o600);
-      return nextState;
-    } finally {
-      fs.rmSync(stageDir, { recursive: true, force: true });
-    }
+      S.enforceConnectionRuntimePermissions(rep);
+      const repVault = join(rep, VAULT_FILE), repEnv = join(rep, ENV_FILE);
+      if (vAct === "vault") {
+        const staged = join(stage, VAULT_FILE);
+        if (fs.existsSync(staged)) fs.renameSync(staged, repVault); else S.rmf(repVault);
+        S.rmf(repEnv);
+      } else if (vAct === "env") fs.renameSync(join(stage, ENV_FILE), repEnv);
+      const next: RepState = compact({
+        version: 1 as const, hubId: m.hubId, primaryNodeId: m.primaryNodeId, epoch: m.clusterEpoch,
+        generation: m.generation, vaultRevision: m.vaultRevision, syncedAt: Date.now(),
+        pendingVaultEnvelope, uploadsComplete: this.#missingUploads(m) === 0,
+        builtinMemoryMeta: m.builtinMemoryMeta, healthMeta: m.healthMeta,
+      });
+      this.#writeState(next);
+      return next;
+    } finally { S.rmrf(stage); }
   }
 
-  async #syncSqliteDatabase(
-    generation: number,
-    entry: ClusterSyncSqliteEntry,
-    existingPath: string,
-    stagedPath: string,
-    requestContext: ClusterSyncRequestContext,
-  ): Promise<void> {
-    const remoteHashes = gunzipSync(Buffer.from(entry.pageHashesGzipBase64, "base64"));
-    if (remoteHashes.length !== entry.pageCount * PAGE_HASH_TRUNCATED_BYTES) {
-      throw new Error(`数据库 ${entry.name} 页哈希长度异常。`);
-    }
-
-    let localHashes: Buffer | null = null;
-    let localPageCount = 0;
+  async #syncDb(generation: number, entry: S.ClusterSyncSqliteEntry, existingPath: string, stagedPath: string, ctx: ReqCtx) {
+    const { name, size, sha256, pageSize, pageCount } = entry;
+    const remote = gunzipSync(Buffer.from(entry.pageHashesGzipBase64, "base64"));
+    if (remote.length !== pageCount * PAGE_HASH_BYTES) fail(`数据库 ${name} 页哈希长度异常。`);
+    let localHashes: Buffer | null = null, localCount = 0;
     if (fs.existsSync(existingPath)) {
       try {
-        const local = await computeSqlitePageHashesAsync(existingPath, entry.pageSize);
-        if (local.size === entry.size && local.sha256 === entry.sha256) {
-          fs.copyFileSync(existingPath, stagedPath);
-          verifySqliteQuickCheck(stagedPath);
-          return;
-        }
+        const loc = await S.computeSqlitePageHashesAsync(existingPath, pageSize);
         fs.copyFileSync(existingPath, stagedPath);
-        localHashes = local.pageHashes;
-        localPageCount = local.pageCount;
-      } catch {
-        fs.rmSync(stagedPath, { force: true });
-      }
+        if (loc.size === size && loc.sha256 === sha256) { S.verifySqliteQuickCheck(stagedPath); return; }
+        localHashes = loc.pageHashes; localCount = loc.pageCount;
+      } catch { S.rmf(stagedPath); }
     }
-
-    const diffPages: number[] = [];
-    for (let page = 0; page < entry.pageCount; page++) {
-      const start = page * PAGE_HASH_TRUNCATED_BYTES;
-      const end = start + PAGE_HASH_TRUNCATED_BYTES;
-      if (
-        !localHashes ||
-        page >= localPageCount ||
-        !remoteHashes.subarray(start, end).equals(localHashes.subarray(start, end))
-      ) {
-        diffPages.push(page);
-      }
+    const diff: number[] = [];
+    for (let p = 0; p < pageCount; p++) {
+      const s = p * PAGE_HASH_BYTES;
+      if (!localHashes || p >= localCount || !remote.subarray(s, s + PAGE_HASH_BYTES).equals(localHashes.subarray(s, s + PAGE_HASH_BYTES))) diff.push(p);
     }
-
-    const applyPages = async (pagesToFetch: number[]): Promise<void> => {
-      if (!fs.existsSync(stagedPath)) {
-        fs.closeSync(fs.openSync(stagedPath, "w", 0o600));
-      }
+    const apply = async (pages: number[]) => {
+      if (!fs.existsSync(stagedPath)) fs.closeSync(fs.openSync(stagedPath, "w", 0o600));
       const fd = fs.openSync(stagedPath, "r+");
       try {
-        for (let i = 0; i < pagesToFetch.length; i += CLUSTER_SYNC_MAX_PAGES_PER_REQUEST) {
-          const batch = pagesToFetch.slice(i, i + CLUSTER_SYNC_MAX_PAGES_PER_REQUEST);
-          const resp = await fetchEncryptedJson<ClusterSyncSqlitePagesResponse>(
-            requestContext,
-            "POST",
-            "/api/cluster/sync/sqlite-pages",
-            { generation, db: entry.name, pages: batch },
-            `sqlite-pages:${entry.name}`,
-          );
-          for (const chunk of resp.chunks) {
-            const buf = Buffer.from(chunk.dataBase64, "base64");
-            fs.writeSync(fd, buf, 0, buf.length, chunk.page * entry.pageSize);
-          }
+        for (let i = 0; i < pages.length; i += CLUSTER_SYNC_MAX_PAGES_PER_REQUEST) {
+          const resp = await S.fetchEncryptedJson<S.ClusterSyncSqlitePagesResponse>(ctx, "POST", "/api/cluster/sync/sqlite-pages", { generation, db: name, pages: pages.slice(i, i + CLUSTER_SYNC_MAX_PAGES_PER_REQUEST) }, `sqlite-pages:${name}`);
+          for (const ch of resp.chunks) { const b = Buffer.from(ch.dataBase64, "base64"); fs.writeSync(fd, b, 0, b.length, ch.page * pageSize); }
         }
-        fs.ftruncateSync(fd, entry.size);
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
+        fs.ftruncateSync(fd, size); fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
     };
-
-    await applyPages(diffPages);
-    let actual = sha256File(stagedPath);
-    if (actual.size !== entry.size || actual.sha256 !== entry.sha256) {
-      // One full-page fallback rebuild before failing the generation.
-      fs.rmSync(stagedPath, { force: true });
-      const allPages = Array.from({ length: entry.pageCount }, (_, i) => i);
-      await applyPages(allPages);
-      actual = sha256File(stagedPath);
-      if (actual.size !== entry.size || actual.sha256 !== entry.sha256) {
-        throw new Error(`数据库 ${entry.name} 全量校验失败。`);
-      }
+    await apply(diff);
+    let actual = S.sha256File(stagedPath);
+    if (actual.size !== size || actual.sha256 !== sha256) {
+      S.rmf(stagedPath);
+      await apply(Array.from({ length: pageCount }, (_, i) => i));
+      actual = S.sha256File(stagedPath);
+      if (actual.size !== size || actual.sha256 !== sha256) fail(`数据库 ${name} 全量校验失败。`);
     }
-    verifySqliteQuickCheck(stagedPath);
+    S.verifySqliteQuickCheck(stagedPath);
   }
 
-  #countMissingUploads(manifest: ClusterSyncManifest): number {
-    let missing = 0;
-    for (const item of manifest.uploads) {
-      const target = safeResolveUnder(this.#replicaDir, item.path);
-      if (!fs.existsSync(target)) {
-        missing += 1;
-        continue;
-      }
-      try {
-        const st = fs.lstatSync(target);
-        if (!st.isFile() || st.size !== item.size) missing += 1;
-      } catch {
-        missing += 1;
-      }
-    }
-    return missing;
+  #missingUploads(m: Manifest) {
+    let n = 0;
+    for (const i of m.uploads) { const st = S.lstat(S.safeResolveUnder(this.#rep, i.path)); if (!st?.isFile() || st.size !== i.size) n++; }
+    return n;
   }
 
-  async #syncUploads(
-    manifest: ClusterSyncManifest,
-    requestContext: ClusterSyncRequestContext,
-  ): Promise<void> {
-    const uploadsKey = manifest.uploads.map((u) => `${u.path}:${u.size}:${u.sha256}`).join("\n");
-    if (this.#lastSyncedUploadsKey === uploadsKey && this.#countMissingUploads(manifest) === 0) return;
-    const present = new Set(manifest.uploads.map((u) => u.path));
-    // Prune deleted uploads
-    const uploadsRoot = path.join(this.#replicaDir, "uploads");
-    for (const existing of walkRegularFiles(uploadsRoot, "uploads", { skipNames: shouldSkipUploadEntry })) {
-      if (!present.has(existing.relPath)) {
-        fs.rmSync(existing.absPath, { force: true });
-        this.#uploadHashCache.delete(existing.relPath);
-      }
+  async #syncUploads(m: Manifest, ctx: ReqCtx) {
+    const key = m.uploads.map((u) => `${u.path}:${u.size}:${u.sha256}`).join("\n");
+    if (this.#upKey === key && !this.#missingUploads(m)) return;
+    const present = new Set(m.uploads.map((u) => u.path));
+    for (const ex of S.walkRegularFiles(join(this.#rep, "uploads"), "uploads", { skipNames: S.shouldSkipUploadEntry })) {
+      if (!present.has(ex.relPath)) { S.rmf(ex.absPath); this.#upCache.delete(ex.relPath); }
     }
-    for (const key of this.#uploadHashCache.keys()) {
-      if (!present.has(key)) this.#uploadHashCache.delete(key);
-    }
-
-    const queue = [...manifest.uploads];
-    const worker = async (): Promise<void> => {
-      while (queue.length > 0 && !this.#stopped) {
+    for (const k of this.#upCache.keys()) if (!present.has(k)) this.#upCache.delete(k);
+    const queue = [...m.uploads];
+    const worker = async () => {
+      while (queue.length && !this.#stopped) {
         const item = queue.shift()!;
-        if (!isSafeSyncRelativePath(item.path)) continue;
-        const dst = safeResolveUnder(this.#replicaDir, item.path);
-        const existingStat = fs.lstatSync(dst, { throwIfNoEntry: false });
-        if (existingStat?.isFile()) {
-          const mtimeMs = Math.floor(existingStat.mtimeMs);
-          const cached = this.#uploadHashCache.get(item.path);
-          if (cached && cached.size === existingStat.size && cached.mtimeMs === mtimeMs) {
-            if (cached.size === item.size && cached.sha256 === item.sha256) continue;
-          } else {
-            try {
-              const info = sha256File(dst);
-              this.#uploadHashCache.set(item.path, info);
-              if (info.size === item.size && info.sha256 === item.sha256) continue;
-            } catch { /* Re-download */ }
-          }
-        }
-        fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
-        const partFile = `${dst}.part`;
-        let offset = 0;
-        if (fs.existsSync(partFile)) {
+        if (!S.isSafeSyncRelativePath(item.path)) continue;
+        const dst = S.safeResolveUnder(this.#rep, item.path), st = S.lstat(dst);
+        if (st?.isFile()) {
           try {
-            const st = fs.lstatSync(partFile);
-            if (st.isFile() && !st.isSymbolicLink() && st.size <= item.size) offset = st.size;
-            else fs.rmSync(partFile, { force: true });
-          } catch { fs.rmSync(partFile, { force: true }); }
+            const info = S.cachedSha256(this.#upCache, item.path, dst, st.size, Math.floor(st.mtimeMs));
+            if (info.size === item.size && info.sha256 === item.sha256) continue;
+          } catch {}
         }
+        S.mkdir700(dirname(dst));
+        const part = `${dst}.part`, pst = S.lstat(part);
+        let offset = pst?.isFile() && !pst.isSymbolicLink() && pst.size <= item.size ? pst.size : (pst && S.rmf(part), 0);
         while (offset < item.size || (item.size === 0 && offset === 0)) {
           if (this.#stopped) return;
-          const length = Math.min(CLUSTER_SYNC_UPLOAD_CHUNK_BYTES, item.size - offset);
-          const qs = new URLSearchParams({
-            generation: String(manifest.generation), path: item.path, offset: String(offset), length: String(length),
-          });
-          const resp = await fetchEncryptedJson<ClusterSyncFileChunkResponse>(
-            requestContext, "GET", `/api/cluster/sync/file?${qs.toString()}`, undefined, `file:${item.path}:${offset}`,
-          );
-          const buf = Buffer.from(resp.dataBase64, "base64");
-          const fd = fs.openSync(partFile, offset === 0 ? "w" : "a", 0o600);
-          try {
-            if (buf.length > 0) fs.writeSync(fd, buf, 0, buf.length);
-            fs.fsyncSync(fd);
-          } finally { fs.closeSync(fd); }
+          const url = syncQs("/api/cluster/sync/file", { generation: m.generation, path: item.path, offset, length: Math.min(CLUSTER_SYNC_UPLOAD_CHUNK_BYTES, item.size - offset) });
+          const buf = Buffer.from((await S.fetchEncryptedJson<S.ClusterSyncFileChunkResponse>(ctx, "GET", url, undefined, `file:${item.path}:${offset}`)).dataBase64, "base64");
+          const fd = fs.openSync(part, offset === 0 ? "w" : "a", 0o600);
+          try { if (buf.length) fs.writeSync(fd, buf, 0, buf.length); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
           offset += buf.length;
           if (item.size === 0) break;
-          if (buf.length === 0) throw new Error(`附件 ${item.path} 下载中断。`);
+          if (!buf.length) fail(`附件 ${item.path} 下载中断。`);
         }
-        const verified = sha256File(partFile);
-        if (verified.size !== item.size || verified.sha256 !== item.sha256) {
-          fs.rmSync(partFile, { force: true });
-          throw new Error(`附件 ${item.path} 校验失败。`);
-        }
-        fs.renameSync(partFile, dst);
-        this.#uploadHashCache.set(item.path, verified);
+        const verified = S.sha256File(part);
+        if (verified.size !== item.size || verified.sha256 !== item.sha256) { S.rmf(part); fail(`附件 ${item.path} 校验失败。`); }
+        fs.renameSync(part, dst); this.#upCache.set(item.path, verified);
       }
     };
-
-    const concurrency = Math.min(2, Math.max(1, queue.length));
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    if (!this.#stopped) this.#lastSyncedUploadsKey = uploadsKey;
+    await Promise.all(Array.from({ length: Math.min(2, Math.max(1, queue.length)) }, worker));
+    if (!this.#stopped) this.#upKey = key;
   }
 }

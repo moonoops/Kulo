@@ -1,313 +1,170 @@
-import {
-  MOBILE_TOPIC_READ_LIMIT, MobilePresenceReportSchema,
-  type ClientPresenceState, type ConnectionRoute, type DeviceConnectionMode,
-  type MobileDevicePlatform, type MobilePresenceResponse, type MobileWatchLinkState,
-} from "@kulo/protocol";
-import { DeviceConnectionError } from "./device-helpers.js";
+import * as P from "@kulo/protocol";
+import { devErr } from "./device-helpers.js";
 
 export const MOBILE_PRESENCE_LEASE_MS = 120_000;
-const FOREGROUND_WINDOW_MS = 15_000;
-const directModes = {
+const LEASE = MOBILE_PRESENCE_LEASE_MS;
+const FG = "foreground" as const;
+const UNREACH = "unreachable" as const;
+const DIRECT_MODES: Record<P.ConnectionRoute, P.DeviceConnectionMode> = {
   lan: "direct-lan", tailscale: "direct-lan", public: "direct-public", p2p: "direct-public", relay: "direct-relay",
-} as const satisfies Record<ConnectionRoute, DeviceConnectionMode>;
-
-interface MobileIdentity {
-  platform: MobileDevicePlatform;
-  companionDeviceId?: string;
+};
+type Route = P.ConnectionRoute;
+type LinkState = "nearby" | "detached" | "unreachable";
+interface MobileIdentity { platform: P.MobileDevicePlatform; companionDeviceId?: string }
+interface ClientState { presence: P.ClientPresenceState; activeAt: number; visibleTopicId?: string; seq?: number; route?: Route }
+interface MobileRec {
+  conns: Set<ClientState>; lastSeenAt?: number; httpAt?: number; httpPres?: ClientState;
+  infRoute?: { route: Route; at: number }; repRoute?: { route: Route; at: number };
+  link?: { phoneId: string; state: LinkState; observedAt: number };
+  phoneRep?: { phoneId: string; ts: number };
 }
+export interface MobilePresenceView { online: boolean; foreground: boolean; visibleTopicId?: string; connectionMode?: P.DeviceConnectionMode; lastSeenAt?: number }
 
-interface ClientState {
-  presence: ClientPresenceState;
-  activeAt: number;
-  visibleTopicId?: string;
-  seq?: number;
-  route?: ConnectionRoute;
-}
+const fresh = (at: number | undefined, now: number) => at !== undefined && now < at + LEASE;
+const validTopic = (v: unknown): v is string => typeof v === "string" && /^[^\x00-\x20\x7f/\\]+$/u.test(v);
+const acceptSeq = (prev: ClientState | undefined, next: ClientState) => next.seq === undefined || prev?.seq === undefined || next.seq > prev.seq;
+function badLink(): never { devErr("只能上报本设备及已绑定 Apple Watch 的连接状态。", 403, "mobile_companion_mismatch"); }
 
-interface LinkEvidence {
-  phoneId: string;
-  state: "nearby" | "detached" | "unreachable";
-  observedAt: number;
-}
-
-interface MobileRecord {
-  connections: Set<ClientState>;
-  lastSeenAt?: number;
-  httpAt?: number;
-  httpPresence?: ClientState;
-  inferredRoute?: { route: ConnectionRoute; at: number };
-  reportedRoute?: { route: ConnectionRoute; at: number };
-  link?: LinkEvidence;
-  phoneReport?: { phoneId: string; timestamp: number };
-}
-
-export interface MobilePresenceView {
-  online: boolean;
-  foreground: boolean;
-  visibleTopicId?: string;
-  connectionMode?: DeviceConnectionMode;
-  lastSeenAt?: number;
-}
-
-type ReportResult = MobilePresenceResponse & { advancedTopicIds: string[]; readCursorDeviceIds: string[] };
-
-function fresh(at: number | undefined, now: number): boolean {
-  return at !== undefined && now < at + MOBILE_PRESENCE_LEASE_MS;
-}
-
-function validTopicId(value: unknown): value is string {
-  return typeof value === "string" && /^[^\x00-\x20\x7f/\\]+$/u.test(value);
-}
-
-function clientState(state: unknown, visibleTopicId: unknown, seq: unknown, now: number): ClientState {
-  if ((state !== "foreground" && state !== "background") ||
-      (visibleTopicId !== undefined && !validTopicId(visibleTopicId)) ||
-      (seq !== undefined && (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0))) {
-    throw new DeviceConnectionError("Invalid client presence.", 400, "invalid_presence");
-  }
-  return { presence: state, visibleTopicId: state === "foreground" ? visibleTopicId : undefined, seq, activeAt: now };
-}
-
-function acceptPresence(previous: ClientState | undefined, next: ClientState): boolean {
-  return next.seq === undefined || previous?.seq === undefined || next.seq > previous.seq;
-}
-
-function unauthorizedLink(): DeviceConnectionError {
-  return new DeviceConnectionError("只能上报本设备及已绑定 Apple Watch 的连接状态。", 403, "mobile_companion_mismatch");
+function clientState(st: unknown, topic: unknown, seq: unknown, now: number): ClientState {
+  if ((st !== FG && st !== "background") || (topic !== undefined && !validTopic(topic)) ||
+      (seq !== undefined && (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0))) devErr("Invalid client presence.", 400, "invalid_presence");
+  return { presence: st, visibleTopicId: st === FG ? topic : undefined, seq, activeAt: now };
 }
 
 export class MobilePresenceRegistry {
-  readonly #records = new Map<string, MobileRecord>();
-  readonly #cursors = new Map<string, Map<string, number>>();
+  readonly #r = new Map<string, MobileRec>();
+  readonly #c = new Map<string, Map<string, number>>();
 
   constructor(
-    private readonly identity: (id: string) => MobileIdentity | undefined,
+    private readonly idOf: (id: string) => MobileIdentity | undefined,
     private readonly deviceIds: () => Iterable<string>,
     private readonly now: () => number = () => Date.now(),
   ) {}
 
-  #record(id: string): MobileRecord {
-    let record = this.#records.get(id);
-    if (!record) {
-      record = { connections: new Set() };
-      this.#records.set(id, record);
-    }
-    return record;
+  #rec(id: string) { let r = this.#r.get(id); if (!r) this.#r.set(id, (r = { conns: new Set() })); return r; }
+  #reqId(id: string) { return this.idOf(id) ?? devErr("移动设备配对已失效。", 403, "mobile_pairing_required"); }
+  #phoneId(i: MobileIdentity) { const p = i.companionDeviceId; return i.platform === "watchos" && p && this.idOf(p)?.platform === "ios" ? p : undefined; }
+  #owner(id: string) { const i = this.idOf(id); return i ? (this.#phoneId(i) ?? id) : undefined; }
+  sharesCompanionGroup(a: string, b: string) { const o = this.#owner(a); return a !== b && o !== undefined && o === this.#owner(b); }
+  #watches(phoneId: string) {
+    return this.idOf(phoneId)?.platform !== "ios" ? []
+      : [...this.deviceIds()].filter((id) => { const i = this.idOf(id); return i?.platform === "watchos" && i.companionDeviceId === phoneId; });
   }
 
-  #requireIdentity(id: string): MobileIdentity {
-    const identity = this.identity(id);
-    if (!identity) throw new DeviceConnectionError("移动设备配对已失效。", 403, "mobile_pairing_required");
-    return identity;
-  }
-
-  #phoneId(identity: MobileIdentity): string | undefined {
-    const phoneId = identity.companionDeviceId;
-    return identity.platform === "watchos" && phoneId && this.identity(phoneId)?.platform === "ios" ? phoneId : undefined;
-  }
-
-  #cursorOwner(id: string): string | undefined {
-    const identity = this.identity(id);
-    return identity ? this.#phoneId(identity) ?? id : undefined;
-  }
-
-  sharesCompanionGroup(left: string, right: string): boolean {
-    const owner = this.#cursorOwner(left);
-    return left !== right && owner !== undefined && owner === this.#cursorOwner(right);
-  }
-
-  #watchIds(phoneId: string): string[] {
-    if (this.identity(phoneId)?.platform !== "ios") return [];
-    return Array.from(this.deviceIds()).filter((id) => {
-      const identity = this.identity(id);
-      return identity?.platform === "watchos" && identity.companionDeviceId === phoneId;
-    });
-  }
-
-  openConnection(id: string, initial: ClientPresenceState = "background", visibleTopicId?: string, route?: ConnectionRoute) {
-    this.#requireIdentity(id);
-    const now = this.now();
-    // The connection query names a requested topic before the initial snapshot selects one.
-    const state = clientState(initial, validTopicId(visibleTopicId) ? visibleTopicId : undefined, undefined, now);
-    state.route = route;
-    const record = this.#record(id);
-    record.connections.add(state);
-    record.lastSeenAt = now;
+  openConnection(id: string, init: P.ClientPresenceState = "background", topic?: string, route?: Route) {
+    this.#reqId(id);
+    const now = this.now(), st = clientState(init, validTopic(topic) ? topic : undefined, undefined, now);
+    st.route = route;
+    const rec = this.#rec(id);
+    rec.conns.add(st); rec.lastSeenAt = now;
     return {
-      activity: () => {
-        if (!record.connections.has(state)) return;
-        state.activeAt = record.lastSeenAt = this.now();
-      },
-      setPresence: (presence: unknown, topicId?: unknown, seq?: unknown): boolean => {
-        const next = clientState(presence, topicId, seq, this.now());
-        if (!record.connections.has(state) || !acceptPresence(state, next)) return false;
-        next.seq ??= state.seq;
-        Object.assign(state, next);
-        record.lastSeenAt = state.activeAt;
+      activity: () => { if (rec.conns.has(st)) st.activeAt = rec.lastSeenAt = this.now(); },
+      setPresence: (p: unknown, tid?: unknown, seq?: unknown) => {
+        const next = clientState(p, tid, seq, this.now());
+        if (!rec.conns.has(st) || !acceptSeq(st, next)) return false;
+        next.seq ??= st.seq; Object.assign(st, next); rec.lastSeenAt = st.activeAt;
         return true;
       },
-      close: () => { record.connections.delete(state); },
+      close: () => { rec.conns.delete(st); },
     };
   }
 
-  #touchHttp(record: MobileRecord, at: number, route?: ConnectionRoute): void {
-    record.httpAt = record.lastSeenAt = at;
-    if (route) record.inferredRoute = { route, at };
-  }
+  #touch(r: MobileRec, at: number, route?: Route) { r.httpAt = r.lastSeenAt = at; if (route) r.infRoute = { route, at }; }
+  recordActivity(id: string, route?: Route) { if (this.idOf(id)) this.#touch(this.#rec(id), this.now(), route); }
 
-  recordActivity(id: string, route?: ConnectionRoute): void {
-    if (this.identity(id)) this.#touchHttp(this.#record(id), this.now(), route);
-  }
-
-  setPresence(id: string, presence: unknown, visibleTopicId?: unknown, seq?: unknown, route?: ConnectionRoute): boolean {
-    this.#requireIdentity(id);
-    const at = this.now();
-    const next = clientState(presence, visibleTopicId, seq, at);
-    const record = this.#record(id);
-    this.#touchHttp(record, at, route);
-    const previous = fresh(record.httpPresence?.activeAt, at) ? record.httpPresence : undefined;
-    if (!acceptPresence(previous, next)) return false;
-    next.seq ??= previous?.seq;
-    record.httpPresence = next;
+  setPresence(id: string, p: unknown, topic?: unknown, seq?: unknown, route?: Route) {
+    this.#reqId(id);
+    const at = this.now(), next = clientState(p, topic, seq, at), rec = this.#rec(id);
+    this.#touch(rec, at, route);
+    const prev = fresh(rec.httpPres?.activeAt, at) ? rec.httpPres : undefined;
+    if (!acceptSeq(prev, next)) return false;
+    next.seq ??= prev?.seq; rec.httpPres = next;
     return true;
   }
 
-  #observeLink(watch: MobileRecord, phoneId: string, state: LinkEvidence["state"], at: number, resetDetached = false): void {
-    const prior = watch.link;
-    if (prior?.phoneId === phoneId) {
-      if (at < prior.observedAt) return;
-      // Losing WCSession reachability alone does not establish or refresh a Watch's independent path.
-      if (state === "unreachable" && prior.state === "detached" && !resetDetached) return;
-    }
-    watch.link = { phoneId, state, observedAt: at };
-    if (state === "nearby") watch.lastSeenAt = Math.max(watch.lastSeenAt ?? at, at);
+  #observeLink(w: MobileRec, phoneId: string, state: LinkState, at: number, reset = false) {
+    const p = w.link;
+    if (p?.phoneId === phoneId && (at < p.observedAt || (state === UNREACH && p.state === "detached" && !reset))) return;
+    w.link = { phoneId, state, observedAt: at };
+    if (state === "nearby") w.lastSeenAt = Math.max(w.lastSeenAt ?? at, at);
   }
 
-  #phoneReport(phoneId: string, link: MobileWatchLinkState, now: number, resetDetached: boolean): void {
-    const timestamp = link.updatedAt ?? now;
-    if (!fresh(timestamp, now) || timestamp > now + MOBILE_PRESENCE_LEASE_MS) return;
-    const watch = this.#record(link.watchDeviceId);
-    if (link.updatedAt !== undefined && watch.phoneReport?.phoneId === phoneId && timestamp <= watch.phoneReport.timestamp) return;
-    watch.phoneReport = { phoneId, timestamp };
-    const reachable = link.reachable && link.paired !== false && link.appInstalled !== false;
-    this.#observeLink(watch, phoneId, reachable ? "nearby" : "unreachable", Math.min(timestamp, now), resetDetached);
+  #phoneReport(phoneId: string, l: P.MobileWatchLinkState, now: number, reset: boolean) {
+    const ts = l.updatedAt ?? now;
+    if (!fresh(ts, now) || ts > now + LEASE) return;
+    const w = this.#rec(l.watchDeviceId);
+    if (l.updatedAt !== undefined && w.phoneRep?.phoneId === phoneId && ts <= w.phoneRep.ts) return;
+    w.phoneRep = { phoneId, ts };
+    this.#observeLink(w, phoneId, l.reachable && l.paired !== false && l.appInstalled !== false ? "nearby" : UNREACH, Math.min(ts, now), reset);
   }
 
-  report(id: string, input: unknown, inferredRoute?: ConnectionRoute): ReportResult {
-    const identity = this.#requireIdentity(id);
-    const parsed = MobilePresenceReportSchema.safeParse(input);
-    if (!parsed.success) throw new DeviceConnectionError("移动设备在线状态格式无效。", 400, "invalid_presence");
-    const report = parsed.data;
-    const watchLink = report.watchLinkState;
-    if (watchLink) {
-      const watch = this.identity(watchLink.watchDeviceId);
-      if (identity.platform !== "ios" || !watch || this.#phoneId(watch) !== id) throw unauthorizedLink();
+  report(id: string, input: unknown, inferredRoute?: Route): P.MobilePresenceResponse & { advancedTopicIds: string[]; readCursorDeviceIds: string[] } {
+    const ident = this.#reqId(id), parsed = P.MobilePresenceReportSchema.safeParse(input);
+    if (!parsed.success) devErr("移动设备在线状态格式无效。", 400, "invalid_presence");
+    const r = parsed.data, wl = r.watchLinkState;
+    if (wl) { const w = this.idOf(wl.watchDeviceId); if (ident.platform !== "ios" || !w || this.#phoneId(w) !== id) badLink(); }
+    if ((r.detachedDirect === true || r.companionLink) && ident.platform !== "watchos") badLink();
+    let relinkId: string | undefined;
+    if (ident.platform === "ios" && !wl && r.detachedDirect === false) {
+      const ws = this.#watches(id);
+      if (ws.length > 1) devErr("请选择要更新连接状态的 Apple Watch。", 400, "mobile_companion_ambiguous");
+      relinkId = ws[0];
     }
-    if ((report.detachedDirect === true || report.companionLink) && identity.platform !== "watchos") throw unauthorizedLink();
-    let relinkWatchId: string | undefined;
-    if (identity.platform === "ios" && !watchLink && report.detachedDirect === false) {
-      const watches = this.#watchIds(id);
-      if (watches.length > 1) throw new DeviceConnectionError("请选择要更新连接状态的 Apple Watch。", 400, "mobile_companion_ambiguous");
-      relinkWatchId = watches[0];
-    }
-
-    const now = this.now();
-    const record = this.#record(id);
-    this.#touchHttp(record, now, inferredRoute);
-    if (report.transportRoute) record.reportedRoute = { route: report.transportRoute, at: now };
-    if (report.presence) {
-      const priorSeq = fresh(record.httpPresence?.activeAt, now) ? record.httpPresence?.seq : undefined;
-      record.httpPresence = clientState(report.presence, report.visibleTopicId ?? undefined, priorSeq, now);
-    } else if (report.visibleTopicId !== undefined && record.httpPresence?.presence === "foreground") {
-      record.httpPresence.visibleTopicId = report.visibleTopicId ?? undefined;
-    }
-    const phoneId = this.#phoneId(identity);
+    const now = this.now(), rec = this.#rec(id);
+    this.#touch(rec, now, inferredRoute);
+    if (r.transportRoute) rec.repRoute = { route: r.transportRoute, at: now };
+    if (r.presence) rec.httpPres = clientState(r.presence, r.visibleTopicId ?? undefined, fresh(rec.httpPres?.activeAt, now) ? rec.httpPres?.seq : undefined, now);
+    else if (r.visibleTopicId !== undefined && rec.httpPres?.presence === FG) rec.httpPres.visibleTopicId = r.visibleTopicId ?? undefined;
+    const phoneId = this.#phoneId(ident);
     if (phoneId) {
-      if (report.detachedDirect === true) this.#observeLink(record, phoneId, "detached", now);
-      else if (report.companionLink?.phoneReachable === false) this.#observeLink(record, phoneId, "unreachable", now, report.detachedDirect === false);
-      else if (report.companionLink || report.detachedDirect === false) this.#observeLink(record, phoneId, "nearby", now);
+      if (r.detachedDirect === true) this.#observeLink(rec, phoneId, "detached", now);
+      else if (r.companionLink?.phoneReachable === false) this.#observeLink(rec, phoneId, UNREACH, now, r.detachedDirect === false);
+      else if (r.companionLink || r.detachedDirect === false) this.#observeLink(rec, phoneId, "nearby", now);
     }
-    if (watchLink) this.#phoneReport(id, watchLink, now, report.detachedDirect === false);
-    if (relinkWatchId) this.#observeLink(this.#record(relinkWatchId), id, "nearby", now);
-
-    const owner = phoneId ?? id;
-    const advancedTopicIds = this.#mergeCursors(owner, report.topicReadAt, now);
-    const readCursorDeviceIds = advancedTopicIds.length ? [owner, ...this.#watchIds(owner)] : [];
-    return { ok: true, topicReadAt: this.readCursors(id), advancedTopicIds, readCursorDeviceIds };
+    if (wl) this.#phoneReport(id, wl, now, r.detachedDirect === false);
+    if (relinkId) this.#observeLink(this.#rec(relinkId), id, "nearby", now);
+    const owner = phoneId ?? id, advancedTopicIds = this.#mergeCursors(owner, r.topicReadAt, now);
+    return { ok: true, topicReadAt: this.readCursors(id), advancedTopicIds, readCursorDeviceIds: advancedTopicIds.length ? [owner, ...this.#watches(owner)] : [] };
   }
 
-  #mergeCursors(owner: string, update: Record<string, number> | undefined, receivedAt: number): string[] {
+  #mergeCursors(owner: string, update: Record<string, number> | undefined, at: number) {
     if (!update) return [];
-    const cursors = this.#cursors.get(owner) ?? new Map<string, number>();
-    const advanced: string[] = [];
-    for (const [topicId, value] of Object.entries(update)) {
-      // A clock ahead of the Hub cannot establish a read of future notifications. Ignoring
-      // that entry also keeps a repeated heartbeat from advancing it to each new receipt time.
-      if (value > receivedAt || value <= (cursors.get(topicId) ?? 0)) continue;
-      cursors.set(topicId, value);
-      advanced.push(topicId);
+    const cur = this.#c.get(owner) ?? new Map<string, number>(), adv: string[] = [];
+    for (const [tid, val] of Object.entries(update)) if (val <= at && val > (cur.get(tid) ?? 0)) { cur.set(tid, val); adv.push(tid); }
+    if (cur.size > P.MOBILE_TOPIC_READ_LIMIT) {
+      for (const [id] of [...cur].sort(([aId, a], [bId, b]) => b - a || aId.localeCompare(bId)).slice(P.MOBILE_TOPIC_READ_LIMIT)) cur.delete(id);
     }
-    if (cursors.size > MOBILE_TOPIC_READ_LIMIT) {
-      const newest = [...cursors].sort(([idA, a], [idB, b]) => b - a || idA.localeCompare(idB));
-      for (const [id] of newest.slice(MOBILE_TOPIC_READ_LIMIT)) cursors.delete(id);
-    }
-    if (advanced.length) this.#cursors.set(owner, cursors);
-    return advanced.filter((id) => cursors.has(id));
+    if (adv.length) this.#c.set(owner, cur);
+    return adv.filter((id) => cur.has(id));
   }
 
-  readCursors(id: string): Record<string, number> {
-    const owner = this.#cursorOwner(id);
-    return Object.fromEntries(owner ? this.#cursors.get(owner) ?? [] : []);
-  }
-
-  topicReadAt(id: string, topicId: string): number | undefined {
-    const owner = this.#cursorOwner(id);
-    return owner ? this.#cursors.get(owner)?.get(topicId) : undefined;
-  }
-
-  isWatchConfirmedDetached(watchId: string, phoneId: string, now = this.now()): boolean {
-    const identity = this.identity(watchId);
-    const link = this.#records.get(watchId)?.link;
-    return !!identity && this.#phoneId(identity) === phoneId && link?.phoneId === phoneId &&
-      link.state === "detached" && fresh(link.observedAt, now);
+  readCursors(id: string): Record<string, number> { const o = this.#owner(id); return Object.fromEntries(o ? (this.#c.get(o) ?? []) : []); }
+  topicReadAt(id: string, topicId: string) { const o = this.#owner(id); return o ? this.#c.get(o)?.get(topicId) : undefined; }
+  isWatchConfirmedDetached(watchId: string, phoneId: string, now = this.now()) {
+    const i = this.idOf(watchId), l = this.#r.get(watchId)?.link;
+    return !!i && this.#phoneId(i) === phoneId && l?.phoneId === phoneId && l.state === "detached" && fresh(l.observedAt, now);
   }
 
   view(id: string, now = this.now()): MobilePresenceView | undefined {
-    const identity = this.identity(id);
-    const record = this.#records.get(id);
-    if (!identity || !record) return;
-    const linked = record.link?.state === "nearby" && record.link.phoneId === this.#phoneId(identity) && fresh(record.link.observedAt, now);
-    const online = linked || record.connections.size > 0 || fresh(record.httpAt, now);
-    let foreground: ClientState | undefined;
-    let inferred = fresh(record.inferredRoute?.at, now) ? record.inferredRoute : undefined;
-    for (const state of [record.httpPresence, ...record.connections]) {
-      if (!state) continue;
-      if (state.route && (!inferred || state.activeAt >= inferred.at)) inferred = { route: state.route, at: state.activeAt };
-      if (state.presence === "foreground" && now - state.activeAt < FOREGROUND_WINDOW_MS &&
-          (!foreground || state.activeAt >= foreground.activeAt)) foreground = state;
+    const i = this.idOf(id), rec = this.#r.get(id);
+    if (!i || !rec) return;
+    const linked = rec.link?.state === "nearby" && rec.link.phoneId === this.#phoneId(i) && fresh(rec.link.observedAt, now);
+    const online = linked || rec.conns.size > 0 || fresh(rec.httpAt, now);
+    let fg: ClientState | undefined, inf = fresh(rec.infRoute?.at, now) ? rec.infRoute : undefined;
+    for (const s of [rec.httpPres, ...rec.conns]) {
+      if (!s) continue;
+      if (s.route && (!inf || s.activeAt >= inf.at)) inf = { route: s.route, at: s.activeAt };
+      if (s.presence === FG && now - s.activeAt < 15_000 && (!fg || s.activeAt >= fg.activeAt)) fg = s;
     }
-    const route = fresh(record.reportedRoute?.at, now) ? record.reportedRoute?.route : inferred?.route;
-    const connectionMode = linked ? "companion-relay" : online && route ? directModes[route] : undefined;
-    return { online, foreground: !!foreground, visibleTopicId: foreground?.visibleTopicId, connectionMode, lastSeenAt: record.lastSeenAt };
+    const route = fresh(rec.repRoute?.at, now) ? rec.repRoute?.route : inf?.route;
+    return { online, foreground: !!fg, visibleTopicId: fg?.visibleTopicId, connectionMode: linked ? "companion-relay" : online && route ? DIRECT_MODES[route] : undefined, lastSeenAt: rec.lastSeenAt };
   }
 
-  isOnline(id: string): boolean { return this.view(id)?.online === true; }
-
-  isActivelyForeground(id: string, now = this.now()): boolean { return this.view(id, now)?.foreground === true; }
-
-  remove(id: string): void {
-    this.#records.get(id)?.connections.clear();
-    this.#records.delete(id);
-    this.#cursors.delete(id);
-    for (const record of this.#records.values()) {
-      if (record.link?.phoneId === id) delete record.link;
-      if (record.phoneReport?.phoneId === id) delete record.phoneReport;
-    }
+  isOnline(id: string) { return this.view(id)?.online === true; }
+  isActivelyForeground(id: string, now = this.now()) { return this.view(id, now)?.foreground === true; }
+  remove(id: string) {
+    this.#r.get(id)?.conns.clear(); this.#r.delete(id); this.#c.delete(id);
+    for (const r of this.#r.values()) { if (r.link?.phoneId === id) delete r.link; if (r.phoneRep?.phoneId === id) delete r.phoneRep; }
   }
-
-  reset(): void {
-    for (const record of this.#records.values()) record.connections.clear();
-    this.#records.clear();
-    this.#cursors.clear();
-  }
+  reset() { for (const r of this.#r.values()) r.conns.clear(); this.#r.clear(); this.#c.clear(); }
 }
