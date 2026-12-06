@@ -9,7 +9,8 @@ import {
   type XunjiConnectorOptions, type XunjiSyncStateRecord, type XunjiSyncStorePort,
   type XunjiTransport, type XunjiVaultPort,
 } from "../packages/hub/src/connectors/xunji-connector.js";
-import { registerCleanup } from "./helpers/temp-env.js";
+import { listenServer } from "./helpers/net-ws-harness.js";
+import { createDeferred as deferred, registerCleanup } from "./helpers/temp-env.js";
 
 const KEY = "xjllm_synthetic-test-credential-1234";
 const CANARY = "fixture-private-value-must-stay-out-of-diagnostics";
@@ -21,14 +22,6 @@ type Commit = Parameters<XunjiSyncStorePort["commitSessions"]>[0];
 const jsonResp = (payload: unknown, status = 200) => ({ status, body: JSON.stringify(payload) });
 const okResp = () => jsonResp({ trains: [] });
 const reqDate = (r: Req): string => JSON.parse(r.body).date;
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  const promise = new Promise<T>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 
 afterEach(() => {
   vi.useRealTimers();
@@ -92,26 +85,8 @@ function expectSafe(val: unknown, secret = KEY) {
   expect([secret, "xjllm_", CANARY].some((frag) => txt.includes(frag))).toBe(false);
 }
 
-async function startRawServer(handler: http.RequestListener) {
-  const server = http.createServer(handler);
-  await new Promise<void>((res, rej) => {
-    server.once("error", rej);
-    server.listen(0, "127.0.0.1", () => {
-      server.off("error", rej);
-      res();
-    });
-  });
-  registerCleanup(
-    () =>
-      new Promise<void>((res) => {
-        server.closeAllConnections();
-        server.close(() => res());
-      }),
-  );
-  const addr = server.address();
-  if (!addr || typeof addr === "string") throw new Error("Expected loopback TCP listener");
-  return `http://xunji-fixture.invalid:${addr.port}`;
-}
+const startRawServer = async (handler: http.RequestListener) =>
+  `http://xunji-fixture.invalid:${await listenServer(http.createServer(handler))}`;
 
 function socketFixture(opts: Partial<XunjiConnectorOptions> = {}) {
   const dns = vi.fn(async () => ({ address: "127.0.0.1", family: 4 as const }));

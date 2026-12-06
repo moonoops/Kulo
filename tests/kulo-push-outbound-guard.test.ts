@@ -16,8 +16,10 @@ import {
   type PushOutboundGuardOptions, type PushOutboundHttpRequest,
 } from "../packages/hub/src/push-outbound-guard.js";
 import { mentionsHealth, PushPrivacyTracker, type PushPrivacyPort } from "../packages/hub/src/push-privacy.js";
-import { createMockHttpServer } from "./helpers/net-ws-harness.js";
-import { registerCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
+import { makeTicketCard, makeTopicSummary } from "./helpers/domain-fixtures.js";
+import { createMockHttpServer, listenServer } from "./helpers/net-ws-harness.js";
+import { PUSH_EPOCH as epoch } from "./helpers/push-harness.js";
+import { createDeferred, readJson, stubEnv, useTempDir } from "./helpers/temp-env.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -37,20 +39,6 @@ const rec = (address: string) => ({ address, family: net.isIP(address) });
 const post = (url: string, ov: Partial<PushOutboundHttpRequest> = {}): PushOutboundHttpRequest => ({
   url, method: "POST", headers: { "content-type": "text/plain" }, body: "通知", timeoutMs: 2500, ...ov,
 });
-
-async function listen(srv: net.Server): Promise<number> {
-  const socks = new Set<net.Socket>();
-  srv.on("connection", (s) => {
-    socks.add(s);
-    s.once("close", () => socks.delete(s));
-  });
-  await new Promise<void>((res, rej) => srv.once("error", rej).listen(0, "127.0.0.1", () => res()));
-  registerCleanup(() => new Promise<void>((res, rej) => {
-    srv.close((e) => (e ? rej(e) : res()));
-    for (const s of socks) s.destroy();
-  }));
-  return (srv.address() as net.AddressInfo).port;
-}
 
 const setProxy = (port: number) => stubEnv({
   http_proxy: undefined, https_proxy: undefined, all_proxy: undefined, ALL_PROXY: undefined,
@@ -147,8 +135,8 @@ describe("push outbound address policy and target validation", () => {
 
     let ports = new Set<number>();
     let ips = new Set<string>();
-    const q = Promise.withResolvers<void>();
-    const ans = Promise.withResolvers<ReturnType<typeof rec>[]>();
+    const q = createDeferred();
+    const ans = createDeferred<ReturnType<typeof rec>[]>();
     const dynLookup = vi.fn(async () => {
       q.resolve();
       return ans.promise;
@@ -176,8 +164,8 @@ describe("push outbound address policy and target validation", () => {
     expect(await proxySend(post(`https://${host}/`))).toMatchObject({ ok: false, code: "transport_error" });
     expect(resolveProxy).toHaveBeenCalledOnce();
 
-    const q2 = Promise.withResolvers<void>();
-    const a2 = Promise.withResolvers<ReturnType<typeof rec>[]>();
+    const q2 = createDeferred();
+    const a2 = createDeferred<ReturnType<typeof rec>[]>();
     const stallLookup = vi.fn().mockImplementationOnce(() => a2.promise).mockImplementationOnce(() => {
       q2.resolve();
       return a2.promise;
@@ -211,7 +199,7 @@ describe("push outbound HTTP/TLS/CONNECT transport", () => {
       proxyHits++;
       c.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
     });
-    setProxy(await listen(deadProxy));
+    setProxy(await listenServer(deadProxy));
     const target = post(`http://${host}:${srv.port}/events?q=one`, { headers: { hOsT: "wrong.example.test" } });
     const prev = net.getDefaultAutoSelectFamily();
     try {
@@ -232,7 +220,7 @@ describe("push outbound HTTP/TLS/CONNECT transport", () => {
     expect(proxyHits).toBe(0);
 
     const tlsSeen: Array<{ sni: string | false | null; host?: string; path?: string }> = [];
-    const tlsPort = await listen(https.createServer(id, (req, res) => {
+    const tlsPort = await listenServer(https.createServer(id, (req, res) => {
       tlsSeen.push({ sni: (req.socket as TLSSocket).servername, host: req.headers.host, path: req.url });
       res.end("ok");
     }));
@@ -261,7 +249,7 @@ describe("push outbound HTTP/TLS/CONNECT transport", () => {
       up.on("error", () => client.destroy());
       client.on("error", () => up.destroy()).once("close", () => up.destroy());
     });
-    setProxy(await listen(proxy));
+    setProxy(await listenServer(proxy));
     for (const addr of [pubV4, pubV6]) {
       const lookup = vi.fn().mockResolvedValueOnce([rec(addr)]).mockResolvedValue([rec("169.254.169.254")]);
       const send = createPushOutboundRequester(opts({ lookup, tlsOptions: { ca: id.cert } }));
@@ -271,14 +259,14 @@ describe("push outbound HTTP/TLS/CONNECT transport", () => {
     expect(tunnels).toEqual(auths.map((a) => ({ target: a, host: a })));
     expect(tlsSeen).toEqual(Array(2).fill({ sni: host, host: `${host}:${extPort}`, path: "/send?test=1" }));
 
-    const conn = Promise.withResolvers<void>();
-    const closed = Promise.withResolvers<void>();
+    const conn = createDeferred();
+    const closed = createDeferred();
     const stall = http.createServer();
     stall.on("connect", (_q, s) => {
       conn.resolve();
       s.once("close", () => closed.resolve()).once("end", () => s.end()).resume();
     });
-    setProxy(await listen(stall));
+    setProxy(await listenServer(stall));
     const p = createPushOutboundRequester(opts({ lookup: async () => [rec(pubV4)] }))(post(`https://${host}:9443/`, { timeoutMs: 750 }));
     await conn.promise;
     expect(await p).toMatchObject({ ok: false, code: "timeout" });
@@ -288,8 +276,8 @@ describe("push outbound HTTP/TLS/CONNECT transport", () => {
   it("blocks 3xx redirects, enforces 64KiB/UTF-8 caps, bounds stalled body, and strips error bodies", async () => {
     const cap = 64 * 1024;
     const seen: string[] = [];
-    const closed = Promise.withResolvers<void>();
-    const port = await listen(http.createServer((req, res) => {
+    const closed = createDeferred();
+    const port = await listenServer(http.createServer((req, res) => {
       const u = req.url!;
       if (u.startsWith("/r/")) {
         seen.push(u.slice(2));
@@ -341,14 +329,10 @@ describe("push outbound HTTP/TLS/CONNECT transport", () => {
   }, 5000);
 });
 
-const epoch = 1_800_000_000_000;
 const pFile = "push-privacy-state.json";
 const pState = (privateTopicIds: string[], privateTicketIds: string[]) => ({ version: 1, privateTopicIds, privateTicketIds, updatedAt: epoch });
-const pTopic = (id: string, x: Partial<TopicSummary> = {}): TopicSummary => ({ id, conversationId: 1, title: "Build", createdAt: epoch, updatedAt: epoch, ...x });
-const pTicket = (id: string, x: Partial<TicketCardView> = {}): TicketCardView => ({
-  id, title: "Build", role: "builder", roleLabel: "Builder", status: "running",
-  envId: "local", workspaceDir: "/work", createdAt: epoch, updatedAt: epoch, ...x,
-});
+const pTopic = (id: string, x: Partial<TopicSummary> = {}) => makeTopicSummary(id, { title: "Build", createdAt: epoch, updatedAt: epoch, ...x });
+const pTicket = (id: string, x: Partial<TicketCardView> = {}) => makeTicketCard(id, "running", { title: "Build", createdAt: epoch, updatedAt: epoch, ...x });
 type HCall = NonNullable<ChatDisplayItem["toolCalls"]>[number];
 const hCall = (x: Partial<HCall> = {}): HCall => ({ id: "call-1", name: "read", argsSummary: "", ...x });
 
@@ -357,7 +341,7 @@ function privFix(maxEntries?: number) {
   const onPersist = vi.fn();
   const options = { stateDir, maxEntries, now: () => epoch, onPersist };
   const file = path.join(stateDir, pFile);
-  const read = () => JSON.parse(fs.readFileSync(file, "utf8")) as { privateTopicIds: string[]; privateTicketIds: string[] };
+  const read = () => readJson<{ privateTopicIds: string[]; privateTicketIds: string[] }>(file);
   return { t: new PushPrivacyTracker(options), file, options, onPersist, read };
 }
 

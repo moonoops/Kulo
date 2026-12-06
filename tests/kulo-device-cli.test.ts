@@ -4,14 +4,16 @@ import { once } from "node:events";
 import fs from "node:fs";
 import type http from "node:http";
 import { createRequire } from "node:module";
+import type os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import WebSocket, { WebSocketServer } from "ws";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import * as envMod from "@kulo/env";
 import {
-  extractDeviceJoinMatches as extractJoins, formatDeviceChatInvitation as fmtInvite,
-  formatDeviceInstallerInstructions as fmtInst, mayContainDeviceInvitation as mayInvite,
+  extractDeviceJoinMatches as extractJoins, filterDeviceIps,
+  formatDeviceChatInvitation as fmtInvite, formatDeviceInstallerInstructions as fmtInst,
+  mayContainDeviceInvitation as mayInvite, normalizeDeviceIp,
   parseDeviceJoinInput as parseJoin, parseStandaloneDeviceInvitation as parseSolo,
   redactDeviceInvitationText as redactInvite, SENSITIVE_TEXT_REDACTION as REDACT,
   type DeviceSystemInfo, type EnvNodeDescriptor,
@@ -20,30 +22,54 @@ import {
   findRunningDevicePeer, resolveChatConnection, runJoinedDeviceCommand as runCli,
   type DeviceLaunchDependencies,
 } from "../packages/cli/src/device-launch.js";
-import { DeviceConnectionError, DeviceInterconnectionManager } from "../packages/hub/src/devices.js";
+import {
+  createDeviceIpCollector as mkCol, fallbackNetworkInterfaces as fbIfs,
+  parseDarwinNetworkInterfaces as parseDar, parseLinuxNetworkInterfaces as parseLin,
+  parseWindowsNetworkInterfaces as parseWin, selectDeviceNetworkIps as selIps,
+} from "../packages/env/src/device-network.js";
+import { DeviceConnectionError, DeviceInterconnectionManager, parseDeviceInfo } from "../packages/hub/src/devices.js";
+import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
+import {
+  fetchVertexPublicModels as fetchV, parseVertexModelLifecycle as parseLife,
+  parseVertexPreviewModels as parsePrev, vertexPreviewDocumentUrls as prevUrls,
+} from "../packages/hub/src/vertex-public-catalog.js";
 import { makeEnvDescriptor, makePeerConfig } from "./helpers/domain-fixtures.js";
 import { createHubApiClient } from "./helpers/hub-harness.js";
-import { createMockHttpServer } from "./helpers/net-ws-harness.js";
-import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
+import { connectWsClient, createMockHttpServer, waitWsClosed } from "./helpers/net-ws-harness.js";
+import { readJson, registerCleanup, stubEnv, useTempDir, writeJson } from "./helpers/temp-env.js";
+import {
+  vertexLifecycleHtml as lifeHtml, vertexPreviewDetailHtml as detHtml,
+  vertexPreviewOverviewHtml as ovHtml, vertexPublicCatalogDocuments as catDocs,
+} from "./helpers/vertex-public-catalog.js";
 
+const L = "http://127.0.0.1:7788";
+const j = path.join;
 const cfg = makePeerConfig({
   deviceId: "joined-laptop", name: "Laptop", hubUrl: "https://main.example",
   envToken: "test-execution-only", clientToken: "test-device-client",
   rootDir: "/tmp/kulo-workspace", localPort: undefined,
 });
-const sysInfo: DeviceSystemInfo = {
-  hostname: "System-Mac.local", platform: "darwin", arch: "arm64",
-  release: "t", cpu: "t", memoryBytes: 8e9, ips: ["10.0.0.5"],
-};
+const devInfo = (ips: string[], hostname = "test-mac"): DeviceSystemInfo =>
+  ({ hostname, platform: "darwin", arch: "arm64", release: "t", cpu: "t", memoryBytes: 8e9, ips });
+const sysInfo = devInfo(["10.0.0.5"], "System-Mac.local");
 const sha = (v: string) => createHash("sha256").update(v).digest("hex");
-const desc = (id: string, name: string, kind: EnvNodeDescriptor["kind"] = "reverse-ws") =>
-  makeEnvDescriptor({ id, name, kind, platform: "darwin", arch: "arm64", rootDir: "/tmp", capabilities: ["fs"] });
-afterEach(() => vi.restoreAllMocks());
+const nCalls = (fn: unknown) => vi.mocked(fn as (...a: never[]) => unknown).mock.calls.length;
+const desc = (
+  id: string,
+  name: string,
+  kind: EnvNodeDescriptor["kind"] = "reverse-ws",
+  extra: Partial<EnvNodeDescriptor> = {},
+) => makeEnvDescriptor({ id, name, kind, platform: "darwin", arch: "arm64", rootDir: "/tmp", capabilities: ["fs"], ...extra });
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 const mkDeps = (over: Partial<DeviceLaunchDependencies> = {}): DeviceLaunchDependencies => ({
   readConfig: vi.fn(() => ({ ...cfg })), stage: vi.fn(async () => ({ ...cfg })), activate: vi.fn(),
   findRunning: vi.fn(async () => null), confirmRunning: vi.fn(async () => {}),
-  start: vi.fn(async () => ({ url: "http://127.0.0.1:7788", close: vi.fn(async () => {}) })),
+  start: vi.fn(async () => ({ url: L, close: vi.fn(async () => {}) })),
   runTui: vi.fn(async () => {}), openBrowser: vi.fn(async () => {}),
   registerShutdown: vi.fn(() => vi.fn()), log: vi.fn(), ...over,
 });
@@ -53,17 +79,19 @@ function nameFix(opts: envMod.EnvManagerOptions = {}) {
   const dir = useTempDir("kulo-names-");
   const env = new envMod.EnvManager({
     enableLocal: false, localRootDir: dir,
-    projectGrantFile: path.join(dir, "env-private", "project-grants.json"), ...opts,
+    projectGrantFile: j(dir, "env-private", "project-grants.json"), ...opts,
   });
   registerCleanup(() => env.close());
   const reopen = (e = env) => new DeviceInterconnectionManager(dir, e);
   const mgr = reopen();
-  const file = path.join(dir, "devices.json");
-  const view = (id = "local", m = mgr) => m.view(7788, "http://127.0.0.1:7788", id);
+  const file = j(dir, "devices.json");
+  const view = (id = "local", m = mgr) => m.view(7788, L, id);
   const devName = (id: string, m = mgr) => view("local", m).devices.find((d) => d.id === id)?.name;
   const envName = (id: string, e = env) => e.getEnvDescriptor(id)?.name;
-  const saved = () => JSON.parse(fs.readFileSync(file, "utf8"));
-  return { dir, env, mgr, reopen, view, devName, envName, saved, file };
+  const saved = () => readJson<Record<string, any>>(file);
+  const hasLeg = (id: string) => Object.hasOwn(saved().legacyNames ?? {}, id);
+  const isRev = (id: string) => Boolean(saved().revokedIds?.includes(id));
+  return { dir, env, mgr, reopen, view, devName, envName, saved, hasLeg, isRev, file };
 }
 
 async function startWsEnv(env: envMod.EnvManager) {
@@ -76,16 +104,10 @@ async function startWsEnv(env: envMod.EnvManager) {
     wss.close(() => r());
   }));
   return async (envId: string, token: string, name: string) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`);
-    await once(ws, "open");
-    registerCleanup(() => ws.terminate());
-    const reg = once(ws, "message");
-    ws.send(JSON.stringify({
-      type: "env.register", envId, token, name,
-      platform: "darwin", arch: "arm64", rootDir: "/tmp", capabilities: ["fs", "bash"],
-    }));
-    await reg;
-    return ws;
+    const cli = await connectWsClient(`ws://127.0.0.1:${srv.port}`);
+    cli.send({ type: "env.register", envId, token, name, platform: "darwin", arch: "arm64", rootDir: "/tmp", capabilities: ["fs", "bash"] });
+    await cli.nextJson();
+    return cli.ws;
   };
 }
 
@@ -95,7 +117,7 @@ describe("joined device CLI", () => {
     const d = mkDeps();
     if (!(await runCli("dev", ["--no-tui"], true, d))) openHub();
     expect(d.start).toHaveBeenCalledWith(cfg, undefined);
-    expect([openHub.mock.calls.length, vi.mocked(d.readConfig).mock.calls.length, vi.mocked(d.runTui).mock.calls.length]).toEqual([0, 1, 0]);
+    expect([nCalls(openHub), nCalls(d.readConfig), nCalls(d.runTui)]).toEqual([0, 1, 0]);
 
     const dErr = mkDeps({ start: vi.fn().mockRejectedValue(new Error("主脑不可达")) });
     await expect(async () => {
@@ -109,34 +131,33 @@ describe("joined device CLI", () => {
     const opts = vi.mocked(dTui.runTui).mock.calls[0]![0];
     await opts.onExit?.();
     await opts.onExit?.();
-    expect([opts.wsUrl, opts.authToken, close.mock.calls.length]).toEqual(["ws://127.0.0.1:17792/ws/client", undefined, 1]);
+    expect([opts.wsUrl, opts.authToken, nCalls(close)]).toEqual(["ws://127.0.0.1:17792/ws/client", undefined, 1]);
 
-    const dOpen = mkDeps({ findRunning: vi.fn(async () => ({ url: "http://127.0.0.1:7788" })) });
+    const dOpen = mkDeps({ findRunning: vi.fn(async () => ({ url: L })) });
     await runCli("open", [], false, dOpen);
-    expect(dOpen.openBrowser).toHaveBeenCalledWith("http://127.0.0.1:7788");
-    expect([vi.mocked(dOpen.start).mock.calls.length, vi.mocked(dOpen.registerShutdown).mock.calls.length]).toEqual([0, 0]);
+    expect(dOpen.openBrowser).toHaveBeenCalledWith(L);
+    expect([nCalls(dOpen.start), nCalls(dOpen.registerShutdown)]).toEqual([0, 0]);
 
     const dJoin = mkDeps({ readConfig: vi.fn(() => null) });
     await runCli("join", ["--hub", cfg.hubUrl, "--invite", "one-use-test", "--root", "~/Projects", "--no-open"], false, dJoin);
     expect(dJoin.stage).toHaveBeenCalledWith({ hubUrl: cfg.hubUrl, inviteToken: "one-use-test", rootDir: "~/Projects" });
     expect([
       vi.mocked(dJoin.activate).mock.calls[0]?.[0], vi.mocked(dJoin.start).mock.calls[0],
-      vi.mocked(dJoin.openBrowser).mock.calls.length, vi.mocked(dJoin.log).mock.calls.flat().join("\n").includes("one-use-test"),
+      nCalls(dJoin.openBrowser), vi.mocked(dJoin.log).mock.calls.flat().join("\n").includes("one-use-test"),
     ]).toEqual([cfg, [cfg, undefined], 0, false]);
 
-    const busy = mkDeps({ findRunning: vi.fn(async () => ({ url: "http://127.0.0.1:7788" })) });
+    const busy = mkDeps({ findRunning: vi.fn(async () => ({ url: L })) });
     await expect(runCli("join", ["--hub", cfg.hubUrl, "--invite", "x"], false, busy)).rejects.toThrow("请先退出客户端");
-    expect([vi.mocked(busy.stage).mock.calls.length, vi.mocked(busy.start).mock.calls.length]).toEqual([0, 0]);
+    expect([nCalls(busy.stage), nCalls(busy.start)]).toEqual([0, 0]);
 
     const off = mkDeps({
-      readConfig: vi.fn(() => null), findRunning: vi.fn(async () => ({ url: "http://127.0.0.1:7788" })),
+      readConfig: vi.fn(() => null), findRunning: vi.fn(async () => ({ url: L })),
       confirmRunning: vi.fn().mockRejectedValue(new Error("offline")),
     });
     await expect(runCli("join", ["--hub", cfg.hubUrl, "--invite", "s"], false, off)).rejects.toThrow("offline");
     expect(off.activate).not.toHaveBeenCalled();
     vi.mocked(off.readConfig).mockReturnValue(cfg);
-    expect([await runCli("open", [], false, off), vi.mocked(off.openBrowser).mock.calls.length, vi.mocked(off.confirmRunning).mock.calls.length])
-      .toEqual([true, 1, 1]);
+    expect([await runCli("open", [], false, off), nCalls(off.openBrowser), nCalls(off.confirmRunning)]).toEqual([true, 1, 1]);
 
     const fail = mkDeps({ runTui: vi.fn().mockRejectedValue(new Error(`err: ${cfg.clientToken}`)) });
     await expect(runCli("dev", [], true, fail)).rejects.toThrow("[已隐藏]");
@@ -146,7 +167,7 @@ describe("joined device CLI", () => {
     const read = vi.fn(() => cfg);
     expect([
       t1.wsUrl, t1.authToken, t1.wsUrl.includes(cfg.clientToken),
-      resolveChatConnection(["--url", "wss://other.example/ws/client"], {}, read).authToken, read.mock.calls.length,
+      resolveChatConnection(["--url", "wss://other.example/ws/client"], {}, read).authToken, nCalls(read),
       resolveChatConnection(["--token=chosen-client"], {}, () => cfg).authToken,
     ]).toEqual(["wss://main.example/ws/client", cfg.clientToken, false, undefined, 0, "chosen-client"]);
   });
@@ -154,25 +175,21 @@ describe("joined device CLI", () => {
   it.each([
     ["hub", [], true], ["dev", ["--standalone"], true], ["dev", [], false],
   ] as const)("standalone/unpaired %s (%j) skips paired launch", async (cmd, args, throws) => {
-    const readConfig = throws ? vi.fn(() => {
-      throw new Error("bad");
-    }) : vi.fn(() => null);
+    const readConfig = throws ? vi.fn(() => { throw new Error("bad"); }) : vi.fn(() => null);
     const d = mkDeps({ readConfig });
-    expect([await runCli(cmd, args, false, d), throws ? readConfig.mock.calls.length : 0, vi.mocked(d.start).mock.calls.length])
-      .toEqual([false, 0, 0]);
+    expect([await runCli(cmd, args, false, d), throws ? nCalls(readConfig) : 0, nCalls(d.start)]).toEqual([false, 0, 0]);
   });
 
   it("keeps CLI pairing retryable across a busy port, rejoins, and detects older listeners", async () => {
     const dir = useTempDir("kulo-cli-join-");
-    const cfgPath = path.join(dir, "peer", "connection.json");
-    const localTok = "test-cli-admin-credential";
-    let hubUrl = "";
-    let pairs = 0;
+    const cfgPath = j(dir, "peer", "connection.json");
+    const localTok = "test-cli-admin-cred";
+    let [hubUrl, pairs] = ["", 0];
     let topics: http.ServerResponse | undefined;
     const remote = await createMockHttpServer((req) => {
       if (req.pathname === "/api/devices/pair") {
         pairs++;
-        return { ...cfg, hubUrl, rootDir: path.join(dir, "workspace") };
+        return { ...cfg, hubUrl, rootDir: j(dir, "workspace") };
       }
       if (req.pathname === "/api/topics") {
         topics = req.res;
@@ -203,7 +220,7 @@ describe("joined device CLI", () => {
     ].join("\n");
     const runJoin = (invite: string) => {
       const args = ["--import", loader, "--input-type=module", "-e", script, "join", "--hub", hubUrl, "--invite", invite, "--port", String(port), "--no-open"];
-      const env = { ...process.env, KULO_PEER_CONFIG: cfgPath, KULO_STATE_DIR: path.join(dir, "state"), KULO_AUTH_TOKEN: localTok };
+      const env = { ...process.env, KULO_PEER_CONFIG: cfgPath, KULO_STATE_DIR: j(dir, "state"), KULO_AUTH_TOKEN: localTok };
       const child = spawn(process.execPath, args, { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] });
       const exited = once(child, "exit");
       let out = "";
@@ -217,17 +234,20 @@ describe("joined device CLI", () => {
       });
       return { exited, out: () => out };
     };
+    const releaseTopics = async (proc: ReturnType<typeof runJoin>) => {
+      await vi.waitFor(() => expect(topics, proc.out()).toBeDefined(), { timeout: 10_000 });
+      expect(fs.existsSync(cfgPath)).toBe(false);
+      topics!.writeHead(200).end('{"items":[]}');
+      topics = undefined;
+    };
 
-    const inv = "test-one-use-command-line-invitation";
+    const inv = "test-one-use-cli-invitation";
     const blocked = runJoin(inv);
     expect([(await blocked.exited)[0], fs.existsSync(cfgPath), pairs], blocked.out()).toEqual([1, false, 1]);
     await busy.close();
 
     const owner = runJoin(inv);
-    await vi.waitFor(() => expect(topics, owner.out()).toBeDefined(), { timeout: 10_000 });
-    expect(fs.existsSync(cfgPath)).toBe(false);
-    topics!.writeHead(200).end('{"items":[]}');
-    topics = undefined;
+    await releaseTopics(owner);
     await vi.waitFor(() => expect(fs.existsSync(cfgPath)).toBe(true));
     expect(pairs).toBe(1);
 
@@ -237,10 +257,8 @@ describe("joined device CLI", () => {
     await vi.waitFor(async () => expect((await api.get(`/api/devices/role-transition?id=${leave.data.id}`)).data).toMatchObject({ status: "ready" }), { timeout: 10_000 });
     expect(fs.existsSync(cfgPath)).toBe(false);
 
-    const second = runJoin("test-separate-command-line-invitation");
-    await vi.waitFor(() => expect(topics, second.out()).toBeDefined(), { timeout: 10_000 });
-    expect(fs.existsSync(cfgPath)).toBe(false);
-    topics!.writeHead(200).end('{"items":[]}');
+    const second = runJoin("test-separate-cli-invitation");
+    await releaseTopics(second);
     expect([(await second.exited)[0], pairs, fs.existsSync(cfgPath), second.out().includes(localTok)], second.out()).toEqual([0, 2, true, false]);
 
     let st: { deviceId: string; hubUrl: string; error?: string } = { deviceId: cfg.deviceId, hubUrl: cfg.hubUrl };
@@ -263,6 +281,7 @@ describe("joined device CLI", () => {
 
 describe("device display names", () => {
   it("syncs local/paired/legacy aliases across reconnect/reload and validates defaults, __proto__, and corrupt state", async () => {
+    const [BAD_NAME, BAD_ID, CORRUPT, PN] = ["设备名称须为 1–100 个字符。", "设备标识无效。", "设备互联配置已损坏", "项目中的主脑"];
     const onCh = vi.fn();
     const d = nameFix({ enableLocal: true, localName: "Physical", onChange: onCh });
     await d.env.start();
@@ -270,48 +289,47 @@ describe("device display names", () => {
     expect([d.view().hubName, d.devName("local"), d.saved().localName, d.view("local", d.reopen()).hubName, d.saved().version])
       .toEqual(["Physical", "Physical", undefined, "Physical", 1]);
     const listSpy = vi.spyOn(d.env, "listEnvs");
-    listSpy.mockReturnValue([desc("local", "Local (System-Mac.local)", "local")]);
-    expect(d.view().hubName).toBe(sysInfo.hostname);
-    listSpy.mockReturnValue([desc("local", "Studio Mac", "local")]);
-    expect(d.view().hubName).toBe("Studio Mac");
+    for (const [raw, exp] of [["Local (System-Mac.local)", sysInfo.hostname], ["Studio Mac", "Studio Mac"]] as const) {
+      listSpy.mockReturnValue([desc("local", raw, "local")]);
+      expect(d.view().hubName).toBe(exp);
+    }
     listSpy.mockRestore();
 
     const hubId = d.view().hubId;
-    d.mgr.rename("local", "  项目中的主脑  ");
+    d.mgr.rename("local", `  ${PN}  `);
     expect([d.env.getEnvDescriptor("local"), d.env.listEnvs()[0]?.name, onCh.mock.lastCall?.[0][0]?.name])
-      .toEqual([{ ...phys, name: "项目中的主脑" }, "项目中的主脑", "项目中的主脑"]);
-    expect(d.view()).toMatchObject({ enabled: false, hubName: "项目中的主脑", devices: [{ id: "local", name: "项目中的主脑" }] });
+      .toEqual([{ ...phys, name: PN }, PN, PN]);
+    expect(d.view()).toMatchObject({ enabled: false, hubName: PN, devices: [{ id: "local", name: PN }] });
     onCh.mockClear();
-    d.env.setDeviceDisplayName("local", "项目中的主脑");
+    d.env.setDeviceDisplayName("local", PN);
     expect(onCh).not.toHaveBeenCalled();
     d.env.setDeviceDisplayName("local", undefined);
     expect([d.envName("local"), onCh.mock.lastCall?.[0][0]?.name]).toEqual([phys.name, phys.name]);
     d.reopen();
-    expect(d.envName("local")).toBe("项目中的主脑");
+    expect(d.envName("local")).toBe(PN);
 
     for (const bad of [undefined, null, 42, true, "", "   ", "name\n", "name\u0000", "name\u007f", "a".repeat(101)]) {
-      expect(() => d.mgr.rename("local", bad)).toThrow("设备名称须为 1–100 个字符。");
+      expect(() => d.mgr.rename("local", bad)).toThrow(BAD_NAME);
     }
-    expect([d.view().hubName, d.saved().localName]).toEqual(["项目中的主脑", "项目中的主脑"]);
+    expect([d.view().hubName, d.saved().localName]).toEqual([PN, PN]);
 
     d.mgr.setEnabled(true);
-    expect(d.view("device-peer")).toMatchObject({ role: "joined", currentDeviceId: "device-peer", hubName: "项目中的主脑" });
+    expect(d.view("device-peer")).toMatchObject({ role: "joined", currentDeviceId: "device-peer", hubName: PN });
     const p2 = d.mgr.pair({
       inviteToken: d.mgr.createInvitation({ hubUrl: "http://10.0.0.5:7788" }).inviteToken,
       info: { ...sysInfo, hostname: "Remote-Mac.local" },
     });
     expect(d.devName(p2.deviceId)).toBe("Remote-Mac.local");
     d.mgr.rename(p2.deviceId, "  远程开发机  ");
-    expect(() => d.mgr.rename(p2.deviceId, "")).toThrow("设备名称须为 1–100 个字符。");
+    expect(() => d.mgr.rename(p2.deviceId, "")).toThrow(BAD_NAME);
     const rEn = d.reopen();
     expect([d.mgr.authenticateClient(p2.clientToken), d.devName(p2.deviceId, rEn), rEn.authenticateClient(p2.clientToken)])
       .toEqual([p2.deviceId, "远程开发机", p2.deviceId]);
     d.mgr.setEnabled(false);
-    expect(d.view("local", d.reopen())).toMatchObject({ hubId, enabled: false, hubName: "项目中的主脑" });
-    expect([d.saved().localName, sysInfo.hostname]).toEqual(["项目中的主脑", "System-Mac.local"]);
+    expect(d.view("local", d.reopen())).toMatchObject({ hubId, enabled: false, hubName: PN });
+    expect([d.saved().localName, sysInfo.hostname]).toEqual([PN, "System-Mac.local"]);
 
-    const legId = "legacy.mac.local";
-    const legTok = "test-device-name-legacy-credential";
+    const [legId, legTok] = ["legacy.mac.local", "test-device-name-legacy-cred"];
     const onCh2 = vi.fn();
     const f = nameFix({ envTokens: { [legId]: legTok }, onChange: onCh2 });
     f.mgr.setEnabled(true);
@@ -327,7 +345,7 @@ describe("device display names", () => {
     f.mgr.rename(legId, "旧开发机");
     expect([f.env.listEnvs().map((e) => e.name), onCh2.mock.lastCall?.[0].find((e: EnvNodeDescriptor) => e.id === legId)?.name])
       .toEqual([["配对开发机", "旧开发机"], "旧开发机"]);
-    const closed = once(node, "close");
+    const closed = waitWsClosed(node);
     node.close();
     await closed;
     await vi.waitFor(() => expect(f.env.getEnvDescriptor(paired.deviceId)?.online).toBe(false));
@@ -345,7 +363,7 @@ describe("device display names", () => {
     onCh2.mockClear();
     f.env.setDeviceDisplayName(paired.deviceId, undefined);
     f.env.setDeviceDisplayName(legId, undefined);
-    expect([f.env.getEnvDescriptor(paired.deviceId), onCh2.mock.calls.length, f.envName(legId)]).toEqual([undefined, 1, "Raw legacy"]);
+    expect([f.env.getEnvDescriptor(paired.deviceId), nCalls(onCh2), f.envName(legId)]).toEqual([undefined, 1, "Raw legacy"]);
 
     const f2 = nameFix();
     const credSpy = vi.spyOn(f2.env, "setDeviceCredential");
@@ -354,12 +372,12 @@ describe("device display names", () => {
     const l2 = vi.spyOn(f2.env, "listEnvs").mockReturnValue([desc("legacy-env", "Def"), desc("__proto__", "Def")]);
     f2.mgr.rename("legacy-env", "  旧开发机  ");
     f2.mgr.rename("__proto__", "Prototype Env");
-    expect([f2.devName("legacy-env"), f2.devName("__proto__"), Object.hasOwn(f2.saved().legacyNames, "__proto__"), f2.saved().devices, credSpy.mock.calls.length])
+    expect([f2.devName("legacy-env"), f2.devName("__proto__"), f2.hasLeg("__proto__"), f2.saved().devices, nCalls(credSpy)])
       .toEqual(["旧开发机", "Prototype Env", true, [], 0]);
     const r1 = f2.reopen();
-    expect([f2.devName("legacy-env", r1), credSpy.mock.calls.length]).toEqual(["旧开发机", 0]);
+    expect([f2.devName("legacy-env", r1), nCalls(credSpy)]).toEqual(["旧开发机", 0]);
     r1.remove("legacy-env");
-    expect(Object.hasOwn(f2.saved().legacyNames, "legacy-env")).toBe(false);
+    expect(f2.hasLeg("legacy-env")).toBe(false);
 
     for (const id of ["macbook.local", "ssh:macbook@home", "macbook:22@home.local"]) {
       l2.mockReturnValue([desc(id, "Def")]);
@@ -367,32 +385,30 @@ describe("device display names", () => {
       const r = f2.reopen();
       expect([f2.devName(id, r), f2.saved().devices, f2.saved().legacyNames[id]]).toEqual(["我的设备", [], "我的设备"]);
       r.remove(id);
-      expect([Object.hasOwn(f2.saved().legacyNames, id), f2.saved().revokedIds.includes(id)]).toEqual([false, true]);
+      expect([f2.hasLeg(id), f2.isRev(id)]).toEqual([false, true]);
     }
 
     l2.mockReturnValue([desc("known.mac.local", "Def"), desc("offline.mac.local", "Def")]);
     r1.remove("known.mac.local");
-    expect(() => r1.remove("unknown.mac.local")).toThrow("设备标识无效。");
+    expect(() => r1.remove("unknown.mac.local")).toThrow(BAD_ID);
     r1.rename("offline.mac.local", "我的设备");
     l2.mockReturnValue([]);
     f2.reopen().remove("offline.mac.local");
-    expect([
-      f2.saved().revokedIds.includes("known.mac.local"), f2.saved().revokedIds.includes("unknown.mac.local"),
-      Object.hasOwn(f2.saved().legacyNames, "offline.mac.local"), f2.saved().revokedIds.includes("offline.mac.local"),
-    ]).toEqual([true, false, false, true]);
+    expect([f2.isRev("known.mac.local"), f2.isRev("unknown.mac.local"), f2.hasLeg("offline.mac.local"), f2.isRev("offline.mac.local")])
+      .toEqual([true, false, false, true]);
 
     f2.mgr.rename("local", "a".repeat(100));
     expect(f2.view().hubName).toHaveLength(100);
     const base = f2.saved();
     for (const id of ["", " ", " trailing ", "line\nfeed", "control\u0000", "delete\u007f", "a".repeat(257)]) {
       l2.mockReturnValue([desc(id, "Def")]);
-      expect(() => f2.mgr.rename(id, "我的设备")).toThrow("设备标识无效。");
-      fs.writeFileSync(f2.file, JSON.stringify({ ...base, legacyNames: { [id]: "我的设备" } }));
-      expect(() => f2.reopen()).toThrow("设备互联配置已损坏");
+      expect(() => f2.mgr.rename(id, "我的设备")).toThrow(BAD_ID);
+      writeJson(f2.file, { ...base, legacyNames: { [id]: "我的设备" } });
+      expect(() => f2.reopen()).toThrow(CORRUPT);
     }
     for (const patch of [{ localName: "\n" }, { legacyNames: { invalid: "" } }]) {
-      fs.writeFileSync(f2.file, JSON.stringify({ ...base, ...patch }));
-      expect(() => f2.reopen()).toThrow("设备互联配置已损坏");
+      writeJson(f2.file, { ...base, ...patch });
+      expect(() => f2.reopen()).toThrow(CORRUPT);
     }
   });
 });
@@ -452,7 +468,7 @@ describe("chat invitations & credential privacy", () => {
     const ms = extractJoins(src);
     const rem = vi.fn();
     const safe = redactInvite(src, rem);
-    expect([ms.map((x) => src.slice(x.tokenStart, x.tokenEnd)), ms.every((x) => x.hubUrl === U), safe, new Set(rem.mock.calls[0]![0]), redactInvite(safe, rem), rem.mock.calls.length])
+    expect([ms.map((x) => src.slice(x.tokenStart, x.tokenEnd)), ms.every((x) => x.hubUrl === U), safe, new Set(rem.mock.calls[0]![0]), redactInvite(safe, rem), nCalls(rem)])
       .toEqual([[T, T, T, T2], true, src.replaceAll(T2, REDACT).replaceAll(T, REDACT), new Set([T, T2]), safe, 1]);
 
     for (const b of [nat.replace("KULO-JOIN/1", "KULO-JOIN/2"), nat.replace(U, `${U}/copied-path`), sh.replaceAll(U, "bad-target")]) {
@@ -460,24 +476,20 @@ describe("chat invitations & credential privacy", () => {
     }
     const rem2 = vi.fn();
     const blk = `接入信息\n  ${U} '${T}' \r\n结束`;
-    expect([redactInvite(blk, rem2), extractJoins(blk), rem2.mock.calls.length]).toEqual([blk.replace(T, REDACT), [], 1]);
+    expect([redactInvite(blk, rem2), extractJoins(blk), nCalls(rem2)]).toEqual([blk.replace(T, REDACT), [], 1]);
     for (const prose of [`查阅 ${U} ${T}`, `${U} ${T} 在文档中`, `${U}/path ${T}`, T, "普通消息"]) expect(redactInvite(prose, rem2)).toBe(prose);
     const large = `${"a".repeat(1_000_001)}\n> ${nat}`;
-    expect([rem2.mock.calls.length, redactInvite(large)]).toEqual([1, large.replace(T, REDACT)]);
+    expect([nCalls(rem2), redactInvite(large)]).toEqual([1, large.replace(T, REDACT)]);
   });
 });
 
 describe("one-time device pairing recovery", () => {
   it("recovers across dropped replies/Hub restart, expires recovery, and invalidates on remove/disable", async () => {
-    const dir = useTempDir("kulo-pair-rec-");
-    const env = new envMod.EnvManager({ enableLocal: false });
-    registerCleanup(() => env.close());
-    const reopen = () => new DeviceInterconnectionManager(dir, env);
-    let mgr = reopen();
+    const f = nameFix();
+    let mgr = f.mgr;
     mgr.setEnabled(true);
     let drop = 2;
-    const attempts: string[] = [];
-    const issued = new Set<string>();
+    const [attempts, issued] = [[] as string[], new Set<string>()];
     const srv = await createMockHttpServer((req) => {
       const body = req.json<Parameters<DeviceInterconnectionManager["pair"]>[0]>();
       attempts.push(sha(String(body.attemptKey)));
@@ -497,21 +509,21 @@ describe("one-time device pairing recovery", () => {
     });
 
     const { inviteToken } = mgr.createInvitation({ hubUrl: srv.url, allowLoopback: true });
-    const cfgPath = path.join(dir, "local", "connection.json");
+    const cfgPath = j(f.dir, "local", "connection.json");
     const join = () => envMod.installDevicePeer({ hubUrl: srv.url, inviteToken, configPath: cfgPath });
     await expect(join()).rejects.toThrow();
     const pending = `${cfgPath}.pending`;
-    const attemptFile = path.join(pending, fs.readdirSync(pending)[0]!);
-    const attemptKey = JSON.parse(fs.readFileSync(attemptFile, "utf8")) as string;
-    const savedHub = fs.readFileSync(path.join(dir, "devices.json"), "utf8");
+    const attemptFile = j(pending, fs.readdirSync(pending)[0]!);
+    const attemptKey = readJson<string>(attemptFile);
+    const savedHub = fs.readFileSync(f.file, "utf8");
     expect([
       attempts.length, envMod.readPeerConfig(cfgPath), sha(attemptKey) === attempts[0],
       (fs.statSync(attemptFile).mode & 0o077) === 0 || process.platform === "win32",
       savedHub.includes(attemptKey) || savedHub.includes(inviteToken),
     ]).toEqual([2, null, true, true, false]);
 
-    mgr = reopen();
-    await expect(envMod.installDevicePeer({ hubUrl: srv.url, inviteToken, configPath: path.join(dir, "other", "connection.json") })).rejects.toThrow();
+    mgr = f.reopen();
+    await expect(envMod.installDevicePeer({ hubUrl: srv.url, inviteToken, configPath: j(f.dir, "other", "connection.json") })).rejects.toThrow();
     expect(attempts[2]).not.toBe(attempts[0]);
     drop = 1;
     const res = await join();
@@ -519,30 +531,296 @@ describe("one-time device pairing recovery", () => {
       .toEqual([[attempts[0], attempts[0]], 1, res.deviceId, res.deviceId, false]);
 
     const issue = () => ({
-      inviteToken: mgr.createInvitation({ hubUrl: "http://127.0.0.1:7788", allowLoopback: true }).inviteToken,
+      inviteToken: mgr.createInvitation({ hubUrl: L, allowLoopback: true }).inviteToken,
       attemptKey: randomBytes(32).toString("hex"), info: envMod.collectDeviceSystemInfo(),
     });
-    const first = issue();
-    const leg = issue();
+    const [first, leg] = [issue(), issue()];
     expect(() => mgr.pair({ ...leg, attemptKey: "invalid" })).toThrow(DeviceConnectionError);
     mgr.pair({ ...leg, attemptKey: undefined });
-    expect(() => mgr.pair(leg)).toThrow(DeviceConnectionError);
-    expect(() => mgr.pair({ ...leg, attemptKey: undefined })).toThrow(DeviceConnectionError);
+    for (const bad of [leg, { ...leg, attemptKey: undefined }]) expect(() => mgr.pair(bad)).toThrow(DeviceConnectionError);
 
     mgr.pair(first);
     const time = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 24 * 60 * 60_000);
     expect(() => mgr.pair(first)).toThrow(DeviceConnectionError);
     time.mockRestore();
 
-    const rem = issue();
+    const [rem, dis] = [issue(), issue()];
     mgr.remove(mgr.pair(rem).deviceId);
-    expect(() => reopen().pair(rem)).toThrow(DeviceConnectionError);
+    expect(() => f.reopen().pair(rem)).toThrow(DeviceConnectionError);
 
-    const dis = issue();
     mgr.pair(dis);
     mgr.setEnabled(false);
     expect(() => mgr.pair(dis)).toThrow(DeviceConnectionError);
     mgr.setEnabled(true);
-    expect(() => reopen().pair(dis)).toThrow(DeviceConnectionError);
+    expect(() => f.reopen().pair(dis)).toThrow(DeviceConnectionError);
   });
+});
+
+describe("shareable device IP addresses & network collection", () => {
+  const [V, TS, ACT] = ["2001:db8:", "fd7a:115c:a1e0:", "status: active"];
+  const P2P = "8051<UP,POINTOPOINT,RUNNING,MULTICAST>";
+  const i4 = (ip: string, m = "0xffffff00") => `inet ${ip} netmask ${m}`;
+  const i6 = (ip: string, f = "autoconf secured", p = 64) => `inet6 ${ip} prefixlen ${p}${f ? ` ${f}` : ""}`;
+  const p2p4 = (ip: string, m = "0xffffffff") => `inet ${ip} --> ${ip} netmask ${m}`;
+  const darIf = (n: string, lns: string[], mtu = 1500, fl = "8863<UP,BROADCAST,RUNNING,MULTICAST>") =>
+    `${n}: flags=${fl} mtu ${mtu}\n${lns.map((l) => `  ${l}`).join("\n")}`;
+
+  const darwin = [
+    darIf("en0", [
+      i4("10.0.0.10"), i6("fe80::123%en0", "secured"), i6(`${V}10:1::99`, "autoconf temporary"),
+      i6(`${V}10:1::98`, "dynamic"), i6(`${V}10:1::10`), i6("fd00:db8:1::10"),
+      i6(`${V}10:2::10`, "deprecated"), i6(`${V}10:3::10`, "tentative"), ACT,
+    ]),
+    darIf("en8", [i4("10.0.0.20"), i6(`${V}10:1::20`), ACT]),
+    darIf("en9", [i4("192.168.9.10"), "status: inactive"]),
+    darIf("awdl0", [i6("fd00:db8:1::40", ""), ACT]),
+    darIf("utun4", [p2p4("198.18.0.1", "0xfffe0000"), i6("fd00:6152::1", "")], 4000, P2P),
+    darIf("utun5", [p2p4("100.100.1.10"), i6(`${TS}:10`, "", 48), i6("fe80::5%utun5", "")], 1280, P2P),
+    darIf("utun6", [p2p4("100.70.1.9")], 1280, P2P),
+  ].join("\n");
+
+  const ifAddr = (address: string): os.NetworkInterfaceInfo => {
+    const v6 = address.includes(":");
+    return {
+      address, netmask: "", family: v6 ? "IPv6" : "IPv4", mac: "00:00:00:00:00:00",
+      internal: false, cidr: `${address}/${v6 ? 64 : 24}`, ...(v6 ? { scopeid: 0 } : {}),
+    } as os.NetworkInterfaceInfo;
+  };
+  const ifMap = (m: Record<string, string[]>) =>
+    Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v.map(ifAddr)]));
+  const lk = (kind: string, x: Record<string, unknown> = {}) => ({ linkinfo: { info_kind: kind }, ...x });
+  const lin = (ifname: string, addr_info: unknown[] = [], x: Record<string, unknown> = {}) =>
+    ({ ifname, link_type: "ether", flags: ["UP", "LOWER_UP"], operstate: "UP", addr_info, ...x });
+  const linUp = (n: string, a: unknown[] = [], x: Record<string, unknown> = {}) =>
+    lin(n, a, { flags: ["UP"], operstate: undefined, ...x });
+  const la = (local: string, prefixlen = 64, x: Record<string, unknown> = {}) => ({ local, prefixlen, ...x });
+  const ad = (name: string, index: number, physical: boolean, up: boolean, description?: string) =>
+    ({ name, index, physical, up, ...(description ? { description } : {}) });
+  const wa = (index: number, address: string, x: Record<string, unknown> = {}) => ({
+    index, address, prefixLength: address.includes(":") ? 64 : 24,
+    state: "Preferred", suffixOrigin: "Manual", skipAsSource: false, ...x,
+  });
+
+  it("retains LAN/Tailscale IPv4 and global/ULA IPv6, deduplicates IPv6, and excludes non-shareable IPs", () => {
+    const ok = ["10.0.0.10", "172.16.3.4", "192.168.1.2", "100.100.1.10", `${V}10:1::1`, "fd00:db8:1::1", `${TS}:10`];
+    expect(ok.map(normalizeDeviceIp)).toEqual(ok);
+    expect(filterDeviceIps(["FD7A:115C:A1E0:0000:0000:0000:0000:0010", `${TS}:10`, "10.0.0.10", "10.0.0.10", "fe80::1"]))
+      .toEqual([`${TS}:10`, "10.0.0.10"]);
+    for (const ip of [
+      "127.0.0.1", "0.0.0.0", "169.254.1.2", "198.18.0.1", "198.19.255.1", "224.0.0.1",
+      "255.255.255.255", "256.1.1.1", "::", "::1", "fe80::1", "fe90::1", "febf::1",
+      "ff02::1", "fec0::1", "fe80::1%en0", "::ffff:127.0.0.1", "not-an-ip", "fd00:::1", "fd00::1/path",
+    ]) expect(normalizeDeviceIp(ip), ip).toBeUndefined();
+  });
+
+  it.each([
+    ["Darwin LAN+TS", darwin, ["10.0.0.10", `${V}10:1::10`, "fd00:db8:1::10", "10.0.0.20", `${V}10:1::20`, "100.100.1.10", `${TS}:10`]],
+    ["Darwin v6", darIf("en0", [i6(`${V}1::1`, "secured"), i6(`${V}2::1`, "detached"), i6(`${V}3::1`, "duplicated"), ACT]), [`${V}1::1`]],
+    ["Darwin bridge", [
+      darIf("en0", [ACT]),
+      darIf("bridge0", ["member: en0 flags=3<LEARNING,DISCOVER>", i4("192.168.20.1"), ACT]),
+      darIf("bridge100", ["member: vmenet0 flags=3<LEARNING,DISCOVER>", i4("192.168.64.1"), ACT]),
+    ].join("\n"), ["192.168.20.1"]],
+    ["Darwin temp v6", darIf("en0", [i6(`${V}1::1`, "autoconf temporary"), i6(`${V}1::2`, "autoconf temporary"), i6(`${V}1::3`, "autoconf secured deprecated"), ACT]), [`${V}1::1`]],
+  ] as const)("parses %s", (_l, raw, exp) => expect(selIps(parseDar(raw))).toEqual([...exp]));
+
+  it.each([
+    ["Linux flags+TS", [
+      lin("enp2s0", [
+        la("192.168.1.4", 24), la(`${V}1::4`, 64, { mngtmpaddr: true, flags: ["mngtmpaddr", "stable-privacy"] }),
+        la(`${V}1::5`, 64, { temporary: true }), la(`${V}2::4`, 64, { deprecated: true }),
+        la(`${V}3::4`, 64, { preferred_life_time: 0 }), la(`${V}4::4`, 64, { tentative: true }),
+        la(`${V}5::4`, 64, { dadfailed: true }), la("fd00:db8::4"),
+      ], { ifindex: 2 }),
+      linUp("docker0", [la("172.17.0.1", 16)]),
+      linUp("veth123", [la("10.1.0.2", 24)], lk("veth")),
+      linUp("wg0", [la("10.50.0.2", 24)], lk("wireguard", { link_type: "none" })),
+      lin("tailscale0", [la("100.100.1.4", 32), la(`${TS}:4`, 128)], { link_type: "none", flags: ["UP", "POINTOPOINT"], operstate: "UNKNOWN" }),
+      lin("eth9", [la("10.99.0.2", 24)], { flags: ["UP"], operstate: "DOWN" }),
+    ], ["192.168.1.4", `${V}1::4`, "fd00:db8::4", "100.100.1.4", `${TS}:4`]],
+    ["Linux phys bridge", [
+      linUp("br0", [la("192.168.20.1", 24)], lk("bridge", { ifindex: 5 })),
+      linUp("enp3s0", [], { master: "br0" }),
+      linUp("br1", [la("192.168.30.1", 24)], lk("bridge")),
+    ], ["192.168.20.1"]],
+    ["Linux container", [lin("eth0", [la("172.20.0.2", 16)], lk("veth")), lin("veth123", [la("172.20.0.1", 16)], lk("veth"))], ["172.20.0.2"]],
+    ["Linux VM bridge", [
+      lin("br0", [la("192.168.64.1", 24)], lk("bridge", { ifindex: 5 })),
+      lin("enp3s0", [], { flags: ["UP"], operstate: "DOWN", master: "br0" }),
+      lin("tap0", [], lk("tun", { master: "br0" })),
+      lin("veth123", [], lk("veth", { master: "br0" })),
+    ], []],
+  ] as const)("parses %s", (_l, data, exp) => expect(selIps(parseLin(JSON.stringify(data)))).toEqual([...exp]));
+
+  it("parses Windows, handles fallback/cache/errors, and filters device views", () => {
+    const tmp = {
+      adapters: [ad("Ethernet", 1, true, true)],
+      addresses: [wa(1, `${V}1::1`, { suffixOrigin: "Random" }), wa(1, `${V}1::2`, { suffixOrigin: "Random" })],
+    };
+    const full = {
+      adapters: [
+        ad("Wi-Fi", 5, true, true), ad("Ethernet 2", 6, true, false),
+        ad("vEthernet (Default Switch)", 7, false, true), ad("Tailscale", 8, false, true, "Tailscale Tunnel"),
+      ],
+      addresses: [
+        wa(5, "192.168.1.5", { suffixOrigin: "Dhcp" }), wa(5, `${V}1::5`, { suffixOrigin: "Link" }),
+        wa(5, `${V}1::6`, { suffixOrigin: "Random" }), wa(5, "fd00::5", { state: "Deprecated" }),
+        wa(5, "fd01::5", { skipAsSource: true }), wa(6, "10.0.0.6", { suffixOrigin: "Dhcp" }),
+        wa(7, "172.20.0.1"), wa(8, "100.100.1.5", { prefixLength: 32 }), wa(8, `${TS}:5`, { prefixLength: 128 }),
+      ],
+    };
+    const snap = ifMap({
+      en0: ["10.0.0.5", "fe80::1", `${V}1::5`, `${V}1::6`], awdl0: ["fd00::5"],
+      utun4: ["198.18.0.1"], utun5: ["100.100.1.5", `${TS}:5`], utun6: ["100.70.1.5"],
+    });
+    const fail = (code: string) => () => { throw Object.assign(new Error(code), { code }); };
+    const fb = mkCol({ platform: "darwin", interfaces: () => snap, run: vi.fn(fail("ENOENT")) });
+    const lFb = fbIfs("linux", ifMap({ eth0: ["10.0.0.2"], docker0: ["172.17.0.1"], tun0: ["10.50.0.2"] }));
+    expect([selIps(parseWin(JSON.stringify(tmp))), selIps(parseWin(JSON.stringify(full))), fb(), selIps(lFb)]).toEqual([
+      [`${V}1::1`], ["192.168.1.5", `${V}1::5`, "100.100.1.5", `${TS}:5`],
+      ["10.0.0.5", `${V}1::5`, "100.100.1.5", `${TS}:5`], ["10.0.0.2"],
+    ]);
+
+    let cur = ifMap({ en0: ["10.0.0.10"] });
+    let now = 1_000;
+    const run = vi.fn(() => darwin);
+    const cached = mkCol({ platform: "darwin", interfaces: () => cur, run, now: () => now });
+    cached().push("bad-caller-mutation");
+    expect([cached().includes("bad-caller-mutation"), nCalls(run)]).toEqual([false, 1]);
+    cur = ifMap({ en0: ["10.0.0.11"] });
+    cached();
+    now += 15_001;
+    cached();
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(() => mkCol({ platform: "linux", interfaces: () => ({}), run: () => "bad" })()).toThrow(SyntaxError);
+    expect(mkCol({ platform: "linux", interfaces: () => ifMap({ eth0: ["10.0.0.2"] }), run: fail("ETIMEDOUT") })()).toEqual(["10.0.0.2"]);
+
+    const collect = vi.spyOn(envMod, "collectDeviceSystemInfo").mockReturnValue(
+      devInfo(["10.0.0.10", "fd00:db8:1::1", `${V}10::1`, "100.100.1.10", `${TS}:1`]),
+    );
+    const env = new envMod.EnvManager({ enableLocal: false });
+    const mgr = new DeviceInterconnectionManager(useTempDir("kulo-net-view-"), env);
+    const vw = (o = L) => mgr.view(7788, o);
+    expect([vw().devices[0]?.info?.ips.length, vw().hubUrls]).toEqual([5, [
+      "http://10.0.0.10:7788", "http://100.100.1.10:7788",
+      "http://[fd00:db8:1::1]:7788", `http://[${V}10::1]:7788`, `http://[${TS}:1]:7788`,
+    ]]);
+    collect.mockReturnValue(devInfo(["192.168.2.20", "fd22::20"]));
+    expect([vw().devices[0]?.info?.ips, vw().hubUrls]).toEqual([["192.168.2.20", "fd22::20"], ["http://192.168.2.20:7788", "http://[fd22::20]:7788"]]);
+    collect.mockReturnValue(devInfo(["10.0.0.196"]));
+    expect([vw("http://198.18.0.1:7788").hubUrls, vw("not-a-url").hubUrls, vw("https://kulo.example.test").hubUrls])
+      .toEqual([["http://10.0.0.196:7788"], ["http://10.0.0.196:7788"], ["https://kulo.example.test", "http://10.0.0.196:7788"]]);
+
+    mgr.setEnabled(true);
+    const leg = devInfo(["10.23.0.8", "FE80::1", "198.18.0.1", "fd00::8", "fd00:0:0:0:0:0:0:8", "::1"]);
+    expect(parseDeviceInfo(leg).ips).toEqual(["10.23.0.8", "fd00::8"]);
+    const paired = mgr.pair({ inviteToken: mgr.createInvitation({ hubUrl: "http://10.0.0.196:7788" }).inviteToken, info: leg });
+    const list = vi.spyOn(env, "listEnvs").mockReturnValue([desc(paired.deviceId, paired.name, "reverse-ws", { rootDir: paired.rootDir, info: leg })]);
+    expect(vw().devices[1]?.info?.ips).toEqual(["10.23.0.8", "fd00::8"]);
+    const save = vi.spyOn(fs, "renameSync");
+    vw();
+    list.mockReturnValue([]);
+    expect([nCalls(save), vw().devices[1]?.info?.ips]).toEqual([0, ["10.23.0.8", "fd00::8"]]);
+    list.mockReturnValue([desc("legacy-env", "legacy", "reverse-ws", { platform: "linux", arch: "x64", info: devInfo(["192.168.1.5", "febf::1", "198.19.0.1"]) })]);
+    expect(vw().devices.find((d) => d.id === "legacy-env")?.info?.ips).toEqual(["192.168.1.5"]);
+  });
+});
+
+describe("Vertex public model directory", () => {
+  const now = new Date("2026-11-16T12:00:00Z");
+  const D = "https://docs.cloud.google.com";
+  const GM = "/gemini-enterprise-agent-platform/models/";
+  const htmlRes = (h: string, status = 200) => new Response(h, { status, headers: { "Content-Type": "text/html" } });
+  const sig = (ms = 2000) => AbortSignal.timeout(ms);
+  const proxyKeys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+  const ids = (...list: string[]) => list.map((id) => ({ id }));
+
+  beforeEach(() => stubEnv(Object.fromEntries([...proxyKeys, ...proxyKeys.map((k) => k.toLowerCase())].map((k) => [k, ""]))));
+
+  it("parses lifecycle/preview docs, merges safely, fails closed, and isolates credentials", async () => {
+    const parsed = parseLife(lifeHtml([
+      { id: "gemini-4-carbon" }, { id: "gemini-current", replacement: "gemini-not-published-replacement" },
+      { id: "gemini-expired", retired: "November 15, 2026" }, { id: "gemini-retired-today", retired: "November 16, 2026" },
+      { id: "gemini-lower-bound", retired: "November 1, 2026 or later" }, { id: "gemini-future", released: "November 17, 2026" },
+      ...ids("gemini-3.8-live", "gemini-3.8-flash-tts", "gemini-embedding-2", "gemini-omni-1.2-flash", "gemini-3.1-flash-image"),
+    ], ids("gemini-current", "gemini-retired-section")), now);
+    expect([parsed.models, [...parsed.retiredIds]]).toEqual([[
+      { id: "gemini-4-carbon" }, { id: "gemini-lower-bound" },
+      { id: "gemini-3.8-live", purpose: "live" }, { id: "gemini-3.8-flash-tts", purpose: "tts" },
+      { id: "gemini-3.1-flash-image", purpose: "image" },
+    ], ["gemini-expired", "gemini-retired-today", "gemini-current", "gemini-retired-section"]]);
+
+    const evil = [
+      `<a href="https://elsewhere.example${GM}gemini/evil">I</a>`,
+      `<a href="https://user:password@docs.cloud.google.com${GM}gemini/credentialed">I</a>`,
+      `<a href="javascript:alert(1)">I</a>`,
+    ].join("");
+    const ov = ovHtml(["3-1-pro", "3-1-pro#versions", "3-flash"]).replace("</div><h2>Gemma", `${evil}</div><h2>Gemma`);
+    expect(prevUrls(ov).map((u) => u.href)).toEqual([`${D}${GM}gemini/3-1-pro?hl=en`, `${D}${GM}gemini/3-flash?hl=en`]);
+    expect(() => prevUrls(ovHtml([]))).toThrow(/Preview/);
+    expect(() => prevUrls(ovHtml(Array.from({ length: 25 }, (_, i) => `future-${i}`)))).toThrow(/上限/);
+
+    const det = detHtml(["gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools*"], { contextWindow: 1_048_576, maxTokens: 65_536 });
+    expect([
+      parsePrev(det, now),
+      parsePrev(detHtml(["gemini-future-preview"], { released: "November 17, 2026" }), now),
+      parsePrev(detHtml(["gemini-omni-preview"]), now),
+    ]).toEqual([[
+      { id: "gemini-3.1-pro-preview", contextWindow: 1_048_576, maxTokens: 65_536 },
+      { id: "gemini-3.1-pro-preview-customtools", contextWindow: 1_048_576, maxTokens: 65_536 },
+    ], [], []]);
+    expect(() => parsePrev(det.replace("Model ID", "Unknown field"), now)).toThrow(/Model ID/);
+    expect(() => parsePrev(det.replaceAll("January 1, 2026", "recently"), now)).toThrow(/发布日期/);
+
+    const docs = catDocs(["gemini-4-carbon", "gemini-4-hydrogen"], ["gemini-public-preview", "gemini-expired-preview"]);
+    docs.set(`${GM}model-versions`, lifeHtml(ids("gemini-4-carbon", "gemini-4-hydrogen"), ids("gemini-expired-preview")));
+    const seen: string[] = [];
+    const merged = await fetchV(async (u) => {
+      seen.push(u.href);
+      const b = docs.get(u.pathname);
+      if (!b) throw new Error("Unexpected page");
+      return htmlRes(b);
+    }, sig());
+    expect([merged.map((m) => m.id), seen.length, seen.every((u) => u.startsWith(`${D}/`) && u.endsWith("?hl=en"))])
+      .toEqual([["gemini-4-carbon", "gemini-4-hydrogen", "gemini-public-preview"], 3, true]);
+
+    const basic = catDocs();
+    const cancelled = vi.fn();
+    for (const [fn, re, ms] of [
+      [(u: URL) => (u.pathname.endsWith("fixture-preview") ? htmlRes("Unavailable", 503) : htmlRes(basic.get(u.pathname)!)), /HTTP 503/, 2000],
+      [() => htmlRes("x".repeat(4 * 1024 * 1024 + 1)), /大小限制/, 2000],
+      [() => new Response("{}", { headers: { "Content-Type": "application/json" } }), /HTML/, 2000],
+      [() => new Response(new ReadableStream({ start() {}, cancel: cancelled }), { headers: { "Content-Type": "text/html" } }), /./, 40],
+    ] as const) await expect(fetchV(async (u) => fn(u), sig(ms))).rejects.toThrow(re);
+    expect(cancelled).toHaveBeenCalled();
+
+    let gen = 0;
+    const reqs: Array<{ url: URL; init: RequestInit }> = [];
+    const fetchMock = vi.fn(async (url: URL, init: RequestInit) => {
+      reqs.push({ url, init });
+      if (url.pathname.endsWith("model-versions")) gen++;
+      return htmlRes(catDocs([`gemini-new-${gen}`]).get(url.pathname)!);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const req = {
+      baseUrl: "https://aiplatform.googleapis.com/v1/projects/secret-project/locations/global",
+      api: "google-vertex" as const, apiKey: "dummy-should-not-leave", signal: sig(),
+    };
+    for (const exp of ["gemini-new-1", "gemini-new-2"]) expect((await fetchLiveProviderModels(req)).map((m) => m.id)).toContain(exp);
+    for (const { url, init } of reqs) {
+      const leak = /dummy-should-not-leave|secret-project|authorization|x-goog/i.test(JSON.stringify(init.headers));
+      expect([url.origin, leak]).toEqual([D, false]);
+      expect(init).toMatchObject({ cache: "no-store", redirect: "error" });
+    }
+    fetchMock.mockImplementation(async () => htmlRes("Unavailable", 503));
+    await expect(fetchLiveProviderModels(req)).rejects.toThrow("HTTP 503");
+  });
+
+  it.each([
+    "<table><tr><td>gemini-missing-body</td></tr></table>",
+    '<div class="devsite-article-body"><table></table></div>',
+    lifeHtml([{ id: "gemini-invalid-date", released: "recently" }]),
+    lifeHtml([{ id: "gemini-invalid-date", retired: "soon" }]),
+    lifeHtml([{ id: "gemini-no-longer-current", retired: "November 1, 2026" }]),
+  ])("fails on incomplete lifecycle HTML", (h) => expect(() => parseLife(h, now)).toThrow(/Google 官方/));
 });

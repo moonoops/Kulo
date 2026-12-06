@@ -1,7 +1,7 @@
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { EventEmitter } from "node:events";
-import type { AddressInfo } from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
@@ -11,16 +11,16 @@ import { collectDeviceSystemInfo } from "@kulo/env";
 import type { ChatDisplayItem, DeviceInvitation, DevicePeerConfig, LiveStreamState, VoiceCallEvent, VoiceCallSession } from "@kulo/protocol";
 import { makeConnection } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
-import { collectContextTools, createHubFixture, isOrchestratorContext, reportTurn, textTurn, toolResults, toolResultText, toolTurn } from "./helpers/hub-harness.js";
-import { connectWsClient } from "./helpers/net-ws-harness.js";
-import { registerCleanup, stubEnv } from "./helpers/temp-env.js";
+import { collectContextTools, createHubFixture, isOrchestratorContext, reportTurn, sendAndWait, textTurn, toolResults, toolResultText, toolTurn, waitForTicketStatus } from "./helpers/hub-harness.js";
+import { connectWsClient, listenServer } from "./helpers/net-ws-harness.js";
+import { createDeferred, registerCleanup, stubEnv } from "./helpers/temp-env.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { VoiceCallSummaryEntry, buildVoiceCallSummaryData, persistVoiceCallSummary, persistVoiceTranscript, resolveBoundVoiceConversation } from "../packages/hub/src/voice-call-summary.js";
 import { KuloVoiceCalls, type KuloVoiceCallsOptions, type VoiceCallScope, type VoiceCallSummaryInput } from "../packages/hub/src/voice-calls.js";
 import { openVoiceLive, type VoiceLiveOpenInput } from "../packages/hub/src/voice-live-adapters.js";
 import { VoiceTranscriptEntry } from "../packages/hub/src/voice-transcripts.js";
 
-class SockStub extends EventEmitter {
+class Sock extends EventEmitter {
   readyState = 1;
   bufferedAmount = 0;
   readonly sent: VoiceCallEvent[] = [];
@@ -34,138 +34,127 @@ class SockStub extends EventEmitter {
   input(v: unknown) {
     this.emit("message", Buffer.from(JSON.stringify(v)), false);
   }
-  ws() {
-    return this as unknown as WebSocket;
-  }
 }
 
+const KEY = "syn-vk";
+const GM = "gemini-3.8-live";
+const OA = "gpt-live-1.1";
 const IDLE: LiveStreamState = { busy: false, activeTools: [], queuedCount: 0 };
 const WAV16 = Buffer.concat([Buffer.from("UklGRqQMAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YYAMAAA=", "base64"), Buffer.alloc(3200)]);
-const ENV_OFF = {
-  KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "",
-  http_proxy: "", HTTP_PROXY: "", https_proxy: "", HTTPS_PROXY: "", all_proxy: "", ALL_PROXY: "", no_proxy: "", NO_PROXY: "",
-};
-const sc = (p: Partial<VoiceCallScope> = {}): VoiceCallScope => ({ topicId: "topic-one", principalId: "owner", clientId: "web-one", commandId: "start-one", ...p });
+const ENV_OFF = Object.fromEntries([
+  "KULO_API_KEY", "OPENAI_API_KEY", "KULO_AUTH_TOKEN", "KULO_ENV_TOKENS",
+  ...["HTTP", "HTTPS", "ALL", "NO"].flatMap((k) => [`${k}_PROXY`, `${k.toLowerCase()}_proxy`]),
+].map((k) => [k, ""]));
+const oc = (o: Record<string, unknown>) => expect.objectContaining(o);
+const wf = vi.waitFor;
+const js = JSON.stringify;
+const noop = () => {};
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const match = (a: unknown, b: unknown) => expect(a).toMatchObject(b as Record<string, unknown>);
+const sc = (p: Partial<VoiceCallScope> = {}): VoiceCallScope => ({ topicId: "t1", principalId: "u1", clientId: "w1", commandId: "s1", ...p });
 const msg = (id: number, text: string, extra: Partial<ChatDisplayItem> = {}): ChatDisplayItem => ({ id, role: "assistant", text, ...extra });
+const txE = (role: "user" | "assistant", text: string, id: string, final = true): VoiceCallEvent => ({ type: "transcript", role, text, id, final });
 const pcm = (n: number) => Buffer.alloc(n).toString("base64");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const rej = (p: Promise<unknown>, patch: Record<string, unknown>) => expect(p).rejects.toMatchObject(patch);
-const nCalls = (fn: { mock: { calls: unknown[] } }) => fn.mock.calls.length;
+const nC = (fn: { mock: { calls: unknown[] } }) => fn.mock.calls.length;
 const rUpd = (t: string) => `当前会话的后端更新：\n${t}`;
 const tUpd = (id: string, st: string, t: string) => `工单 ${id}（${st}）的更新：\n${t}`;
-const lastJson = (ctx: Parameters<typeof toolResults>[0], name: string) => JSON.parse(toolResultText(toolResults(ctx, name).at(-1)));
-const noLeak = (v: unknown, ...secrets: string[]) => {
-  const s = typeof v === "string" ? v : JSON.stringify(v);
-  for (const sec of secrets) expect(s).not.toContain(sec);
+const lastJ = (ctx: Parameters<typeof toolResults>[0], name: string) => JSON.parse(toolResultText(toolResults(ctx, name).at(-1)));
+const noLeak = (v: unknown, ...secs: string[]) => {
+  const s = typeof v === "string" ? v : js(v);
+  for (const sec of secs) expect(s).not.toContain(sec);
 };
-function defer<T = void>() {
-  let resolve!: (v: T) => void;
-  const promise = new Promise<T>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 
-function mkConn(rate = 16000, autoClose = true) {
-  const closed = defer();
+function mkConn(rate = 16000, auto = true) {
+  const closed = createDeferred();
   const conn = {
     inputSampleRate: rate, outputSampleRate: 24000, closed: closed.promise,
-    sendAudio: vi.fn(), setMuted: vi.fn(), sendTaskResult: vi.fn(),
-    sendContext: vi.fn(), sendNotification: vi.fn(),
+    sendAudio: vi.fn(), setMuted: vi.fn(), sendTaskResult: vi.fn(), sendContext: vi.fn(), sendNotification: vi.fn(),
     close: vi.fn(() => {
-      if (autoClose) closed.resolve();
+      if (auto) closed.resolve();
     }),
   };
   return { conn, resolveClosed: closed.resolve };
 }
 
-function callsFx(over: Partial<KuloVoiceCallsOptions> & {
+type OpenLive = NonNullable<KuloVoiceCallsOptions["openLive"]>;
+type CallsOver = Partial<KuloVoiceCallsOptions> & {
   provider?: "openai" | "gemini", baseUrl?: string, cid?: number,
   ticketId?: string, closeTimeoutMs?: number, realLive?: boolean,
-} = {}) {
+};
+function callsFx(over: CallsOver = {}) {
   const { conn } = mkConn();
-  let upstream!: Parameters<NonNullable<KuloVoiceCallsOptions["openLive"]>>[0];
-  const defOpen = vi.fn(async (opts) => {
-    upstream = opts;
-    return conn;
-  }) as NonNullable<KuloVoiceCallsOptions["openLive"]>;
+  let up!: Parameters<OpenLive>[0];
   const openLive = over.openLive ?? (over.realLive
     ? (i, o) => openVoiceLive(i, over.closeTimeoutMs ? { ...o, closeTimeoutMs: over.closeTimeoutMs } : o)
-    : defOpen);
+    : vi.fn(async (opts) => (up = opts, conn)) as OpenLive);
   const prov = over.provider ?? "gemini";
-  const config = {
-    provider: prov, ...(over.baseUrl ? { baseUrl: over.baseUrl } : {}),
-    modelId: prov === "openai" ? "gpt-live-1.1" : "gemini-3.8-live",
-    voice: prov === "openai" ? "marin" : "Kore", apiKey: "synthetic-key-private",
-  };
-  const order: string[] = [];
-  const tx: Array<{ event: Extract<VoiceCallEvent, { type: "transcript" }>, cid?: number }> = [];
-  const dels: Array<{ id: string, text: string, cid?: number }> = [];
-  const sums: VoiceCallSummaryInput[] = [];
+  const cfg = { provider: prov, ...(over.baseUrl ? { baseUrl: over.baseUrl } : {}), modelId: prov === "openai" ? OA : GM, voice: prov === "openai" ? "marin" : "Kore", apiKey: KEY };
+  const log = { order: [] as string[], tx: [] as Array<{ event: Extract<VoiceCallEvent, { type: "transcript" }>, cid?: number }>, dels: [] as Array<{ id: string, text: string, cid?: number }>, sums: [] as VoiceCallSummaryInput[] };
   const transcript = over.transcript ?? vi.fn(async (_t, event, _c, cid) => {
-    order.push(`transcript:${event.role}:${event.text}`);
-    tx.push({ event, cid });
+    log.order.push(`tx:${event.role}:${event.text}`);
+    log.tx.push({ event, cid });
     return true;
   });
-  const delegate = over.delegate ?? vi.fn(async ({ delegationId, text, conversationId }) => {
-    order.push(`delegate:${delegationId}:${text}`);
-    dels.push({ id: delegationId, text, cid: conversationId });
+  const delegate = over.delegate ?? vi.fn(async ({ delegationId: id, text, conversationId: cid }) => {
+    log.order.push(`del:${id}:${text}`);
+    log.dels.push({ id, text, cid });
     return over.ticketId ? { ticketId: over.ticketId } : undefined;
   });
   const summary = over.summary ?? (async (input: VoiceCallSummaryInput) => {
-    order.push(`summary:${input.callId}`);
-    sums.push(input);
+    log.order.push(`sum:${input.callId}`);
+    log.sums.push(input);
   });
   const mgr = new KuloVoiceCalls({
-    voice: { liveConfig: vi.fn(async () => ({ ...config })) },
-    context: vi.fn(async () => ({
-      history: [{ role: "assistant" as const, text: "旧回答" }],
-      instructions: "Reuse Kulo", messageIds: [1],
-      ...(over.cid !== undefined ? { conversationId: over.cid } : {}),
-    })),
+    voice: { liveConfig: vi.fn(async () => ({ ...cfg })) },
+    context: vi.fn(async () => ({ history: [{ role: "assistant" as const, text: "旧" }], instructions: "Reuse", messageIds: [1], ...(over.cid !== undefined ? { conversationId: over.cid } : {}) })),
     ...over, transcript, delegate, summary, openLive,
   });
   registerCleanup(() => mgr.close());
+  const cr = (p?: Partial<VoiceCallScope>) => mgr.create(sc(p));
+  const at = (id: string, p = "u1", sk = new Sock()) => mgr.attach(id, p, sk as unknown as WebSocket);
   const start = async (p: Partial<VoiceCallScope> = {}) => {
-    const session = await mgr.create(sc(p));
-    const sock = new SockStub();
-    await mgr.attach(session.id, p.principalId ?? "owner", sock.ws());
+    const session = await cr(p);
+    const sock = new Sock();
+    await at(session.id, p.principalId ?? "u1", sock);
     return { session, sock };
   };
-  const topic = (ms: ChatDisplayItem[], live: LiveStreamState = IDLE, id = "topic-one") => mgr.topicUpdated(id, ms, live);
-  const task = (tid: string, txt: string, st: string, id = "topic-one") => mgr.taskUpdated(id, tid, txt, st);
-  return { mgr, conn, openLive, transcript, delegate, config, start, topic, task, order, tx, dels, sums, up: () => upstream };
+  return {
+    mgr, conn, openLive, delegate, start, cr, at, ...log,
+    up: () => up,
+    notifs: () => conn.sendNotification.mock.calls,
+    active: (t = "root") => mgr.hasActiveOrPendingCallForTopic(t),
+    topic: (ms: ChatDisplayItem[], live: LiveStreamState = IDLE, id = "t1") => mgr.topicUpdated(id, ms, live),
+    task: (tid: string, txt: string, st: string, id = "t1") => mgr.taskUpdated(id, tid, txt, st),
+    emitTx: (role: "user" | "assistant", text: string, id: string, final = true) => up.onEvent(txE(role, text, id, final)),
+    del: (id: string, text: string) => up.onDelegate({ id, text }),
+    end: (id: string, p = "u1") => mgr.end(id, p),
+  };
 }
 
-async function startWs(mode: "openai" | "gemini", opts: {
-  ignoreStart?: boolean, hangClose?: boolean, delayMs?: number,
-  tail?: { delta: string, start_ms: number, end_ms: number },
-} = {}) {
-  const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
-  const state = {
-    received: [] as Record<string, unknown>[], ws: undefined as WebSocket | undefined,
-    closeCode: undefined as number | undefined, sawClose: false,
-  };
+type WsOpts = { ignoreStart?: boolean, hangClose?: boolean, delayMs?: number, tail?: { delta: string, start_ms: number, end_ms: number } };
+async function startWs(mode: "openai" | "gemini", opts: WsOpts = {}) {
+  const srv = http.createServer();
+  const wss = new WebSocketServer({ server: srv });
+  const state = { received: [] as Record<string, unknown>[], ws: undefined as WebSocket | undefined, closeCode: undefined as number | undefined, sawClose: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
   wss.on("connection", (sock) => {
     state.ws = sock;
     sock.on("message", (raw) => {
       const m = JSON.parse(raw.toString()) as Record<string, unknown>;
       state.received.push(m);
-      if (mode === "gemini") {
-        if (m.setup) sock.send(JSON.stringify({ setupComplete: {} }));
-        return;
-      }
-      if (m.type === "session.start" && !opts.ignoreStart) {
-        sock.send(JSON.stringify({ type: "session.started", session: { id: "live-oa" } }));
-      } else if (m.type === "session.close") {
+      if (mode === "gemini") return void (m.setup && sock.send(js({ setupComplete: {} })));
+      if (m.type === "session.start" && !opts.ignoreStart) sock.send(js({ type: "session.started", session: { id: "live-oa" } }));
+      else if (m.type === "session.close") {
         state.sawClose = true;
-        if (opts.hangClose) return;
-        timer = setTimeout(() => {
-          if (sock.readyState !== WebSocket.OPEN) return;
-          if (opts.tail) sock.send(JSON.stringify({ type: "session.input_transcript.delta", ...opts.tail }));
-          sock.send(JSON.stringify({ type: "session.closed" }));
-        }, opts.delayMs ?? 0);
+        if (!opts.hangClose) {
+          timer = setTimeout(() => {
+            if (sock.readyState !== WebSocket.OPEN) return;
+            if (opts.tail) sock.send(js({ type: "session.input_transcript.delta", ...opts.tail }));
+            sock.send(js({ type: "session.closed" }));
+          }, opts.delayMs ?? 0);
+        }
       }
     });
     sock.on("close", (code) => {
@@ -173,57 +162,49 @@ async function startWs(mode: "openai" | "gemini", opts: {
       if (timer) clearTimeout(timer);
     });
   });
-  await new Promise<void>((r) => wss.once("listening", r));
-  const { port } = wss.address() as AddressInfo;
-  registerCleanup(async () => {
-    for (const c of wss.clients) c.terminate();
-    await new Promise<void>((r) => wss.close(() => r()));
-  });
-  return { baseUrl: `http://127.0.0.1:${port}`, state, send: (p: unknown) => state.ws!.send(JSON.stringify(p)) };
+  const port = await listenServer(srv);
+  const send = (p: unknown) => state.ws!.send(js(p));
+  return {
+    baseUrl: `http://127.0.0.1:${port}`, state, send,
+    waitWs: () => wf(() => expect(state.ws).toBeDefined()),
+    delta: (delta: string, start_ms: number, end_ms: number) => send({ type: "session.input_transcript.delta", delta, start_ms, end_ms }),
+  };
 }
 
-async function hubFx(opts: {
-  localEnv?: boolean, autoClose?: boolean, http?: boolean,
-  openLive?: NonNullable<Parameters<typeof createHubFixture>[0]["hubInit"]>["voiceOpenLive"],
-} = {}) {
-  const asr = { status: () => ({ status: "ready" as const }), prepare: vi.fn(async () => {}), transcribe: vi.fn(async () => "请搜索资料并整理报表。"), close: vi.fn() };
+async function hubFx(opts: { localEnv?: boolean, autoClose?: boolean, http?: boolean, openLive?: OpenLive } = {}) {
+  const asr = { status: () => ({ status: "ready" as const }), prepare: vi.fn(async () => {}), transcribe: vi.fn(async () => "查报表"), close: vi.fn() };
   const { conn, resolveClosed } = mkConn(16000, opts.autoClose ?? true);
   let up: VoiceLiveOpenInput | undefined;
-  const openLive = vi.fn(async (i: VoiceLiveOpenInput) => {
-    up = i;
-    return conn;
-  });
-  const answer = vi.fn((_ctx?: unknown) => textTurn("任务已在当前会话处理。"));
+  const openLive = vi.fn(async (i: VoiceLiveOpenInput) => (up = i, conn));
+  const answer = vi.fn((_ctx?: unknown) => textTurn("已处理"));
   const f = await createHubFixture({
     prefix: "kulo-vh-", enableLocalEnv: opts.localEnv ?? false, http: opts.http ?? true,
-    respond: (ctx) => answer(ctx),
-    hubInit: { voiceAsr: asr, voiceOpenLive: opts.openLive ?? openLive },
+    respond: (ctx) => answer(ctx), hubInit: { voiceAsr: asr, voiceOpenLive: opts.openLive ?? openLive },
   });
   const enableCall = async (p: "gemini" | "openai" = "gemini") => f.hub.voice.configure({
     expectedRevision: (await f.hub.voice.snapshot()).revision,
-    call: p === "gemini"
-      ? { enabled: true, provider: p, modelId: "gemini-3.8-live", voice: "Kore", apiKey: "synthetic-official-key" }
-      : { enabled: true, provider: p, modelId: "gpt-live-1.1", voice: "marin", apiKey: "synthetic-live-key" },
+    call: { enabled: true, provider: p, modelId: p === "gemini" ? GM : OA, voice: p === "gemini" ? "Kore" : "marin", apiKey: KEY },
   });
   const connect = async (token = ADMIN) => {
-    const res = await f.api!.post<VoiceCallSession>("/api/voice/calls", { topicId: "root", clientId: "web", commandId: "create-call" }, { token });
-    expect(res.status).toBe(201);
+    const res = await f.api!.post<VoiceCallSession>("/api/voice/calls", { topicId: "root", clientId: "web", commandId: "c-call" }, { token });
+    eq(res.status, 201);
     const cli = await connectWsClient(`${f.server!.url}${res.data.wsPath}?token=${token}`, { headers: { origin: f.server!.url } });
-    await vi.waitFor(() => expect(up).toBeDefined());
+    await wf(() => expect(up).toBeDefined());
     return { ws: cli.ws, descriptor: res.data };
   };
   const attachLocal = async (commandId: string) => {
     const s = await f.hub.voiceCalls.create({ topicId: "root", principalId: "local", clientId: "w", commandId });
-    await f.hub.voiceCalls.attach(s.id, "local", new SockStub().ws());
+    await f.hub.voiceCalls.attach(s.id, "local", new Sock() as unknown as WebSocket);
     return s;
   };
-  const saveWav = (ownerId = "local", name = "语音.wav", presentation?: "voice") =>
+  const saveWav = (ownerId = "local", name = "v.wav", presentation?: "voice") =>
     f.hub.uploads.saveUpload({ bytes: WAV16, name, mimeType: "audio/wav", ownerId, ...(presentation ? { presentation } : {}) });
-  const waitTx = (callId: string) => vi.waitFor(async () => {
-    const es = (await f.hub.rootConversation.context(BG)).entries;
-    expect(es.some((e) => VoiceTranscriptEntry.is(e) && e.data.callId === callId)).toBe(true);
-  }, { timeout: 10_000 });
-  return { ...f, asr, answer, openLive, conn, resolveClosed, enableCall, connect, attachLocal, saveWav, waitTx, up: () => up! };
+  const root = () => f.hub.getTopicView("root");
+  const state = () => f.hub.harness.snapshot(KuloStateDoc, BG);
+  const ctx = () => f.hub.rootConversation.context(BG);
+  const emitTx = (role: "user" | "assistant", text: string, id: string) => up!.onEvent(txE(role, text, id));
+  const waitTx = (callId: string) => wf(async () => expect((await ctx()).entries.some((e) => VoiceTranscriptEntry.is(e) && e.data.callId === callId)).toBe(true), { timeout: 10_000 });
+  return { ...f, asr, answer, openLive, conn, resolveClosed, enableCall, connect, attachLocal, saveWav, root, state, ctx, emitTx, waitTx, up: () => up! };
 }
 
 beforeEach(() => {
@@ -237,81 +218,78 @@ afterEach(() => {
 });
 
 describe("Hub voice calls", () => {
-  it("deduplicates pending calls, binds principal, expires timeouts, and handles late opens and mute", async () => {
+  it("dedup, principal binding, timeout, late open, and mute", async () => {
     const f = callsFx();
-    const [a, b] = await Promise.all([f.mgr.create(sc()), f.mgr.create(sc())]);
-    expect(a).toEqual(b);
-    expect(a).toMatchObject({ wsPath: `/api/voice/calls/${a.id}/socket`, inputSampleRate: 16000, outputSampleRate: 24000 });
-    noLeak(a, f.config.apiKey);
+    const [a, b] = await Promise.all([f.cr(), f.cr()]);
+    eq(a, b);
+    match(a, { wsPath: `/api/voice/calls/${a.id}/socket`, inputSampleRate: 16000, outputSampleRate: 24000 });
+    noLeak(a, KEY);
     expect(f.openLive).not.toHaveBeenCalled();
-    await rej(f.mgr.create(sc({ commandId: "other" })), { code: "voice_call_active" });
-    await rej(f.mgr.create(sc({ topicId: "other" })), { code: "voice_call_command_conflict" });
-
-    const sock = new SockStub();
-    await rej(f.mgr.attach(a.id, "other", sock.ws()), { status: 403 });
+    await rej(f.cr({ commandId: "c2" }), { code: "voice_call_active" });
+    await rej(f.cr({ topicId: "t2" }), { code: "voice_call_command_conflict" });
+    const sock = new Sock();
+    await rej(f.at(a.id, "u2", sock), { status: 403 });
     expect(f.openLive).not.toHaveBeenCalled();
-    await f.mgr.attach(a.id, "owner", sock.ws());
-    await rej(f.mgr.attach(a.id, "owner", new SockStub().ws()), { code: "voice_call_attached" });
-    await rej(f.mgr.end(a.id, "other"), { status: 403 });
-    sock.input({ type: "mute", muted: true });
-    sock.input({ type: "audio", data: pcm(3200) });
-    expect([nCalls(f.conn.sendAudio), f.conn.setMuted.mock.calls.at(-1)]).toEqual([0, [true]]);
-    sock.input({ type: "mute", muted: false });
-    sock.input({ type: "audio", data: pcm(3200) });
-    expect([nCalls(f.conn.sendAudio), f.conn.setMuted.mock.calls.at(-1)]).toEqual([1, [false]]);
-    await f.mgr.end(a.id, "owner");
-    await f.mgr.end(a.id, "owner");
-    expect([nCalls(sock.close), nCalls(f.conn.close), sock.sent.at(-1)]).toEqual([1, 1, { type: "state", state: "ended" }]);
-    await rej(f.mgr.create(sc()), { status: 410 });
+    await f.at(a.id, "u1", sock);
+    await rej(f.at(a.id), { code: "voice_call_attached" });
+    await rej(f.end(a.id, "u2"), { status: 403 });
+    for (const [muted, sent] of [[true, 0], [false, 1]] as const) {
+      sock.input({ type: "mute", muted });
+      sock.input({ type: "audio", data: pcm(3200) });
+      eq([nC(f.conn.sendAudio), f.conn.setMuted.mock.calls.at(-1)], [sent, [muted]]);
+    }
+    await f.end(a.id);
+    await f.end(a.id);
+    eq([nC(sock.close), nC(f.conn.close), sock.sent.at(-1)], [1, 1, { type: "state", state: "ended" }]);
+    await rej(f.cr(), { status: 410 });
 
     vi.useFakeTimers();
     const exp = callsFx({ pendingTimeoutMs: 50 });
-    const s0 = await exp.mgr.create(sc());
+    const s0 = await exp.cr();
     await vi.advanceTimersByTimeAsync(51);
-    await rej(exp.mgr.attach(s0.id, "owner", new SockStub().ws()), { status: 410 });
+    await rej(exp.at(s0.id), { status: 410 });
     expect(exp.openLive).not.toHaveBeenCalled();
     vi.useRealTimers();
 
     for (const mode of ["hangup", "mute"] as const) {
-      const gate = defer<Awaited<ReturnType<NonNullable<KuloVoiceCallsOptions["openLive"]>>>>();
-      const fx = callsFx({ openLive: vi.fn(() => gate.promise) as NonNullable<KuloVoiceCallsOptions["openLive"]> });
-      const s = await fx.mgr.create(sc());
-      const sk = new SockStub();
-      const att = fx.mgr.attach(s.id, "owner", sk.ws());
-      await vi.waitFor(() => expect(fx.openLive).toHaveBeenCalledOnce());
-      if (mode === "hangup") {
-        await fx.mgr.end(s.id, "owner");
-      } else {
+      const gate = createDeferred<Awaited<ReturnType<OpenLive>>>();
+      const fx = callsFx({ openLive: vi.fn(() => gate.promise) as OpenLive });
+      const s = await fx.cr();
+      const sk = new Sock();
+      const att = fx.at(s.id, "u1", sk);
+      await wf(() => expect(fx.openLive).toHaveBeenCalledOnce());
+      if (mode === "hangup") await fx.end(s.id);
+      else {
         sk.input({ type: "audio", data: pcm(3200) });
         sk.input({ type: "mute", muted: true });
       }
       gate.resolve(fx.conn);
       await att;
-      expect(mode === "hangup" ? [nCalls(fx.conn.close), nCalls(sk.close)] : [nCalls(fx.conn.sendAudio), fx.conn.setMuted.mock.calls])
-        .toEqual(mode === "hangup" ? [1, 1] : [0, [[true]]]);
+      eq(
+        mode === "hangup" ? [nC(fx.conn.close), nC(sk.close)] : [nC(fx.conn.sendAudio), fx.conn.setMuted.mock.calls],
+        mode === "hangup" ? [1, 1] : [0, [[true]]],
+      );
     }
   });
 
   it.each([
-    { type: "audio", data: "not base64" },
-    { type: "audio", data: Buffer.from([1]).toString("base64") },
-    { type: "audio", data: "AA==", unexpected: true },
-    { type: "tool", data: "{}" },
+    { type: "audio", data: "not base64" }, { type: "audio", data: Buffer.from([1]).toString("base64") },
+    { type: "audio", data: "AA==", unexpected: true }, { type: "tool", data: "{}" },
     { type: "audio", data: "A".repeat(100_000) },
-  ])("rejects malformed client frame %#", async (input) => {
+  ])("rejects malformed frame %#", async (input) => {
     const f = callsFx();
     const { sock } = await f.start();
     sock.input(input);
-    expect([nCalls(f.conn.sendAudio), nCalls(f.conn.close)]).toEqual([0, 1]);
+    eq([nC(f.conn.sendAudio), nC(f.conn.close)], [0, 1]);
     expect(sock.sent).toContainEqual({ type: "error", code: "invalid_voice_audio", message: "语音数据格式无效。" });
   });
 
-  it("enforces rate limit, slow browser stop, transcript-first delegation, and write redaction", async () => {
+  it("rate limit, slow browser stop, transcript-first delegation, write redaction", async () => {
     const r = callsFx({ now: () => 1000 });
     const { sock: rs } = await r.start();
-    Array.from({ length: 5 }).forEach(() => rs.input({ type: "audio", data: pcm(32000) }));
+    for (let i = 0; i < 5; i++) rs.input({ type: "audio", data: pcm(32000) });
     expect(r.conn.sendAudio).toHaveBeenCalledTimes(4);
-    expect(rs.sent).toContainEqual(expect.objectContaining({ type: "error", code: "voice_audio_rate_exceeded" }));
+    expect(rs.sent).toContainEqual(oc({ type: "error", code: "voice_audio_rate_exceeded" }));
 
     const sl = callsFx();
     const { sock: ss } = await sl.start();
@@ -321,136 +299,123 @@ describe("Hub voice calls", () => {
 
     const ord = callsFx();
     const { session: os } = await ord.start();
-    ord.up().onEvent({ type: "transcript", role: "user", text: "搜索", final: false, id: "t1" });
-    expect(ord.order).toEqual([]);
-    const fin: VoiceCallEvent = { type: "transcript", role: "user", text: "搜索报表", final: true, id: "t1" };
-    ord.up().onEvent(fin);
-    ord.up().onEvent(fin);
-    await ord.up().onDelegate({ id: "d1", text: "搜索报表" });
-    await ord.up().onDelegate({ id: "d1", text: "搜索报表" });
-    await vi.waitFor(() => expect(ord.order).toEqual(["transcript:user:搜索报表", "delegate:d1:搜索报表"]));
-    await ord.mgr.end(os.id, "owner");
-    expect(ord.order.slice(0, 2)).toEqual(["transcript:user:搜索报表", "delegate:d1:搜索报表"]);
+    ord.emitTx("user", "搜", "t1", false);
+    eq(ord.order, []);
+    ord.emitTx("user", "查报表", "t1");
+    ord.emitTx("user", "查报表", "t1");
+    await ord.del("d1", "查报表");
+    await ord.del("d1", "查报表");
+    const want = ["tx:user:查报表", "del:d1:查报表"];
+    await wf(() => eq(ord.order, want));
+    await ord.end(os.id);
+    eq(ord.order.slice(0, 2), want);
 
-    const fail = callsFx({ transcript: async () => Promise.reject(new Error("synthetic-key-private")) });
+    const fail = callsFx({ transcript: async () => Promise.reject(new Error(KEY)) });
     const { sock: fsock } = await fail.start();
-    fail.up().onEvent({ type: "transcript", role: "assistant", text: "你好", final: true, id: "t2" });
-    await vi.waitFor(() => expect(fail.conn.close).toHaveBeenCalledOnce());
+    fail.emitTx("assistant", "hi", "t2");
+    await wf(() => expect(fail.conn.close).toHaveBeenCalledOnce());
     expect(fsock.sent).toContainEqual({ type: "error", code: "voice_history_failed", message: "保存通话记录失败，请重试。" });
-    noLeak(fsock.sent, fail.config.apiKey);
+    noLeak(fsock.sent, KEY);
   });
 
-  it("relays Router/task updates independently, speaks once on settle, and seeds task baselines", async () => {
+  it("relays Router/task updates, speaks once on settle, and seeds task baselines", async () => {
     const f = callsFx();
-    f.topic([msg(1, "旧回答")]);
+    f.topic([msg(1, "旧")]);
     const { session } = await f.start();
-    f.topic([msg(1, "旧回答"), msg(2, "普通聊天")]);
+    f.topic([msg(1, "旧"), msg(2, "聊")]);
     expect(f.conn.sendTaskResult).not.toHaveBeenCalled();
     f.conn.sendNotification.mockClear();
-    await f.up().onDelegate({ id: "d1", text: "生成报表" });
-    await vi.waitFor(() => expect(f.conn.sendTaskResult).toHaveBeenCalledOnce());
-    const ms = [msg(1, "旧回答"), msg(2, "普通聊天"), msg(3, "完整报表"), msg(4, "完整报表", { meta: { voiceCallId: session.id } })];
+    await f.del("d1", "报表");
+    await wf(() => expect(f.conn.sendTaskResult).toHaveBeenCalledOnce());
+    const ms = [msg(1, "旧"), msg(2, "聊"), msg(3, "报表"), msg(4, "报表", { meta: { voiceCallId: session.id } })];
     f.topic(ms);
     f.topic(ms);
-    expect(f.conn.sendNotification).toHaveBeenCalledExactlyOnceWith(rUpd("完整报表"), true);
+    expect(f.conn.sendNotification).toHaveBeenCalledExactlyOnceWith(rUpd("报表"), true);
     expect(f.conn.sendTaskResult).toHaveBeenCalledExactlyOnceWith("d1", expect.stringContaining("请求已提交"), true);
-    f.task("tk1", "其他会话", "ready", "other-topic");
-    f.task("tk1", "正在整理", "running");
-    f.task("tk1", "正在整理", "running");
-    expect([nCalls(f.conn.sendNotification), f.conn.sendNotification.mock.calls.at(-1)]).toEqual([2, [tUpd("tk1", "running", "正在整理"), false]]);
-    await f.mgr.end(session.id, "owner");
-    f.task("tk1", "全部完成", "ready");
-    expect(f.conn.sendNotification).toHaveBeenCalledTimes(2);
+    f.task("tk1", "他", "ready", "t2");
+    f.task("tk1", "整理", "running");
+    f.task("tk1", "整理", "running");
+    eq([f.notifs().length, f.notifs().at(-1)], [2, [tUpd("tk1", "running", "整理"), false]]);
+    await f.end(session.id);
+    f.task("tk1", "完", "ready");
+    expect(f.notifs()).toHaveLength(2);
 
     const ab = callsFx();
     await ab.start();
-    await ab.up().onDelegate({ id: "dA", text: "A" });
-    await ab.up().onDelegate({ id: "dB", text: "B" });
-    await vi.waitFor(() => expect(ab.conn.sendTaskResult).toHaveBeenCalledTimes(2));
-    ab.task("tkB", "B完", "ready");
-    ab.task("tkA", "A完", "ready");
-    ab.task("tkOld", "旧完", "ready");
-    ab.topic([msg(1, "旧回答"), msg(10, "旧工单结果")]);
-    expect(ab.conn.sendTaskResult.mock.calls.map((c) => [c[0], String(c[1]).includes("请求已提交")])).toEqual([["dA", true], ["dB", true]]);
-    expect(ab.conn.sendNotification.mock.calls).toEqual([
-      [tUpd("tkB", "ready", "B完"), true], [tUpd("tkA", "ready", "A完"), true],
-      [tUpd("tkOld", "ready", "旧完"), true], [rUpd("旧工单结果"), true],
+    for (const [id, t] of [["dA", "A"], ["dB", "B"]] as const) await ab.del(id, t);
+    await wf(() => expect(ab.conn.sendTaskResult).toHaveBeenCalledTimes(2));
+    for (const [id, txt] of [["tkB", "B"], ["tkA", "A"], ["tkOld", "O"]] as const) ab.task(id, txt, "ready");
+    ab.topic([msg(1, "旧"), msg(10, "旧果")]);
+    eq(ab.conn.sendTaskResult.mock.calls.map((c) => [c[0], String(c[1]).includes("请求已提交")]), [["dA", true], ["dB", true]]);
+    eq(ab.notifs(), [
+      [tUpd("tkB", "ready", "B"), true], [tUpd("tkA", "ready", "A"), true],
+      [tUpd("tkOld", "ready", "O"), true], [rUpd("旧果"), true],
     ]);
 
     const st = callsFx();
     await st.start();
-    const ma = [msg(1, "旧回答"), msg(2, "结果A")];
-    st.topic(ma, { ...IDLE, busy: true });
-    st.topic(ma, IDLE);
-    st.topic(ma, { ...IDLE, busy: true });
-    const mb = [...ma, msg(3, "结果B")];
-    st.topic(mb, { ...IDLE, busy: true });
-    st.topic(mb, IDLE);
-    expect(st.conn.sendNotification.mock.calls).toEqual([[rUpd("结果A"), false], [rUpd("结果A"), true], [rUpd("结果B"), false], [rUpd("结果B"), true]]);
+    const ma = [msg(1, "旧"), msg(2, "A")];
+    const mb = [...ma, msg(3, "B")];
+    const busy = { ...IDLE, busy: true };
+    for (const [m, lv] of [[ma, busy], [ma, IDLE], [ma, busy], [mb, busy], [mb, IDLE]] as const) st.topic(m, lv);
+    eq(st.notifs(), [[rUpd("A"), false], [rUpd("A"), true], [rUpd("B"), false], [rUpd("B"), true]]);
 
     let mgr!: KuloVoiceCalls;
     const seed = callsFx({
       context: async () => {
-        mgr.taskUpdated("topic-one", "cb-task", "早已生成", "ready");
+        mgr.taskUpdated("t1", "cb", "早", "ready");
         return { history: [], instructions: "Reuse", messageIds: [] };
       },
     });
     mgr = seed.mgr;
-    seed.task("old-done", "此前完成", "ready");
-    seed.task("old-run", "此前搜索", "running");
+    const initTasks = [["old-d", "前完", "ready"], ["old-r", "前搜", "running"]] as const;
+    for (const [id, t, s] of initTasks) seed.task(id, t, s);
     await seed.start();
-    seed.task("old-done", "此前完成", "ready");
-    seed.task("old-run", "此前搜索", "running");
-    seed.task("cb-task", "早已生成", "ready");
+    for (const [id, t, s] of [...initTasks, ["cb", "早", "ready"] as const]) seed.task(id, t, s);
     expect(seed.conn.sendNotification).not.toHaveBeenCalled();
-    seed.task("old-run", "已整理", "ready");
-    seed.task("old-done", "新增对比", "ready");
-    seed.task("cb-task", "已更新", "ready");
-    expect(seed.conn.sendNotification.mock.calls).toEqual([
-      [tUpd("old-run", "ready", "已整理"), true], [tUpd("old-done", "ready", "新增对比"), true], [tUpd("cb-task", "ready", "已更新"), true],
-    ]);
+    for (const [id, t] of [["old-r", "整"], ["old-d", "新"], ["cb", "更"]] as const) seed.task(id, t, "ready");
+    eq(seed.notifs(), [[tUpd("old-r", "ready", "整"), true], [tUpd("old-d", "ready", "新"), true], [tUpd("cb", "ready", "更"), true]]);
   });
 
   it.each([42, "router"] as const)("suppresses prior failure %s and announces new failure once", async (priorId) => {
     const prior: NonNullable<LiveStreamState["runFailure"]> = {
       ...(typeof priorId === "number" ? { taskId: priorId } : {}), reason: "model_error", detail: "Prior",
     };
+    const m0 = [msg(1, "旧")];
     let mgr!: KuloVoiceCalls;
-    const tx = vi.fn(async () => mgr.topicUpdated("topic-one", [msg(1, "旧回答")], { ...IDLE, runFailure: prior }));
+    const tx = vi.fn(async () => mgr.topicUpdated("t1", m0, { ...IDLE, runFailure: prior }));
     const f = callsFx({ transcript: tx, context: async () => ({ history: [], instructions: "Reuse", messageIds: [1], priorFailureTaskId: priorId }) });
     mgr = f.mgr;
     await f.start();
-    f.up().onEvent({ type: "transcript", role: "user", text: "你好", final: true, id: "g1" });
-    await vi.waitFor(() => expect(tx).toHaveBeenCalledOnce());
-    f.topic([msg(1, "旧回答")], { ...IDLE, runFailure: prior });
+    f.emitTx("user", "hi", "g1");
+    await wf(() => expect(tx).toHaveBeenCalledOnce());
+    f.topic(m0, { ...IDLE, runFailure: prior });
     expect(f.conn.sendNotification).not.toHaveBeenCalled();
-    f.topic([msg(1, "旧回答")], IDLE);
+    f.topic(m0, IDLE);
     const fresh = { ...IDLE, runFailure: { taskId: 99, reason: "model_error", detail: "New" } };
-    f.topic([msg(1, "旧回答")], fresh);
-    f.topic([msg(1, "旧回答")], fresh);
+    f.topic(m0, fresh);
+    f.topic(m0, fresh);
     expect(f.conn.sendNotification).toHaveBeenCalledExactlyOnceWith("当前会话处理遇到错误，详细信息已保留在聊天中。", true);
   });
 });
 
-describe("voice integration with the existing Hub", () => {
-  it("transcribes audio bubbles, caches transcripts, enforces ASR toggle and ownership", async () => {
+describe("Hub voice integration", () => {
+  it("audio bubbles, transcript cache, ASR toggle, and ownership", async () => {
     const f = await hubFx();
-    const asset = f.saveWav("local", "语音.wav", "voice");
-    await f.hub.sendUserMessage("", { topicId: "root", attachments: [asset], requestId: "a1", principalId: "local" });
-    await vi.waitFor(() => expect(f.answer).toHaveBeenCalled(), { timeout: 10_000 });
-    const um = (await f.hub.getTopicView("root")).messages.find((m) => m.role === "user")!;
-    expect([um.text, um.attachments?.[0]]).toEqual(["", expect.objectContaining({ id: asset.id, presentation: "voice", transcript: { text: "请搜索资料并整理报表。", status: "ready" } })]);
-    expect(JSON.stringify(f.answer.mock.calls)).toContain("请搜索资料并整理报表。");
-    expect((await f.api!.post("/api/voice/transcribe", { assetId: asset.id, topicId: "root" })).status).toBe(200);
-    expect(f.asr.transcribe).toHaveBeenCalledOnce();
+    const asset = f.saveWav("local", "v.wav", "voice");
+    await sendAndWait(f.hub, "", { topicId: "root", attachments: [asset], requestId: "a1", principalId: "local" });
+    expect(f.answer).toHaveBeenCalled();
+    const um = (await f.root()).messages.find((m) => m.role === "user")!;
+    eq([um.text, um.attachments?.[0]], ["", oc({ id: asset.id, presentation: "voice", transcript: { text: "查报表", status: "ready" } })]);
+    expect(js(f.answer.mock.calls)).toContain("查报表");
+    eq([(await f.api!.post("/api/voice/transcribe", { assetId: asset.id, topicId: "root" })).status, nC(f.asr.transcribe)], [200, 1]);
     await rej(f.hub.transcribeVoiceAsset(asset.id, { topicId: "missing", principalId: "local" }), { status: 404 });
 
-    const priv = f.saveWav("owner-one", "p.wav");
-    await f.hub.transcribeVoiceAsset(priv.id, { principalId: "owner-one" });
+    const priv = f.saveWav("u2", "p.wav");
+    await f.hub.transcribeVoiceAsset(priv.id, { principalId: "u2" });
     await rej(f.hub.transcribeVoiceAsset(priv.id, { principalId: "other" }), { status: 403 });
-
     await f.hub.voice.configure({ expectedRevision: 0, asr: { enabled: false } });
-    const blk = f.saveWav("local", "语音.wav", "voice");
+    const blk = f.saveWav("local", "v.wav", "voice");
     await rej(f.hub.sendUserMessage("", { attachments: [blk], principalId: "local" }), { code: "voice_asr_disabled" });
     expect(f.hub.uploads.getUpload(blk.id)).toBeTruthy();
   });
@@ -459,50 +424,40 @@ describe("voice integration with the existing Hub", () => {
     const f = await hubFx({ localEnv: true });
     await f.hub.voice.configure({
       expectedRevision: 0,
-      tts: {
-        enabled: true, provider: "minimax-cn", modelId: "speech-2.8-turbo",
-        voice: "male-qn-qingse", speed: "normal", apiKey: "synthetic-worker-key",
-      },
+      tts: { enabled: true, provider: "minimax-cn", modelId: "speech-2.8-turbo", voice: "male-qn-qingse", speed: "normal", apiKey: KEY },
     });
     const synth = vi.spyOn(f.hub.voice, "synthesize").mockResolvedValue({ bytes: WAV16, mimeType: "audio/wav" });
     let wPhase = 0;
     let rPhase = 0;
     const rcpts: Record<string, unknown> = {};
     const mainCtxs: unknown[] = [];
-    const rootAudio = async () =>
-      (await f.hub.getTopicView("root")).messages.flatMap((m) => m.parts ?? []).filter((p) => p.type === "audio");
+    const rootAudio = async () => (await f.root()).messages.flatMap((m) => m.parts ?? []).filter((p) => p.type === "audio");
     f.scripted!.setHandlers({
       respond: (ctx) => {
         if (isOrchestratorContext(ctx)) {
           mainCtxs.push(ctx);
-          return textTurn("语音待审核。");
+          return textTurn("待审");
         }
-        if (!collectContextTools(ctx).has("kulo_synthesize_speech")) {
-          return toolTurn("tool_search", { query: "kulo_synthesize_speech", limit: 3 });
-        }
-        if (++wPhase === 1) return toolTurn("kulo_synthesize_speech", { text: "请核对语音。" });
-        rcpts.speech = lastJson(ctx, "kulo_synthesize_speech");
-        return reportTurn("语音已暂存。");
+        if (!collectContextTools(ctx).has("kulo_synthesize_speech")) return toolTurn("tool_search", { query: "kulo_synthesize_speech", limit: 3 });
+        if (++wPhase === 1) return toolTurn("kulo_synthesize_speech", { text: "核对" });
+        rcpts.speech = lastJ(ctx, "kulo_synthesize_speech");
+        return reportTurn("暂存");
       },
     });
-    const ticket = await f.hub.dispatchTicket({
-      commandId: "wsr", title: "合成语音", goal: "合成语音审核", scope: "当前", role: "developer",
-    });
-    await vi.waitFor(async () => expect((await f.hub.inspectTicketDetail(ticket.id)).ticket.status).toBe("ready"), {
-      timeout: 12_000,
-    });
-    const staged = (await f.hub.harness.snapshot(KuloStateDoc, BG))!.workerArtifacts?.[ticket.id];
+    const ticket = await f.hub.dispatchTicket({ commandId: "wsr", title: "语音", goal: "合成", scope: "s", role: "developer" });
+    await waitForTicketStatus(f.hub, ticket.id, "ready", { timeoutMs: 12_000 });
+    const staged = (await f.state())!.workerArtifacts?.[ticket.id];
     expect(staged).toHaveLength(1);
     const asset = staged![0]!;
-    expect(rcpts.speech).toMatchObject({ status: "pending_review", assetId: asset.id, reused: false });
-    expect(asset).toMatchObject({ kind: "audio", presentation: "voice", mimeType: "audio/wav" });
+    match(rcpts.speech, { status: "pending_review", assetId: asset.id, reused: false });
+    match(asset, { kind: "audio", presentation: "voice", mimeType: "audio/wav" });
     const stored = f.hub.uploads.getUpload(asset.id)!;
-    expect(f.hub.uploads.readUploadBytes(stored)).toEqual(WAV16);
+    eq(f.hub.uploads.readUploadBytes(stored), WAV16);
     expect(stored.record.referenceScopes).toContain(`ticket:${ticket.id}`);
     expect(stored.record.referenceScopes).not.toContain(`conversation:${Number(f.hub.rootConversation.id)}`);
-    await vi.waitFor(async () => {
-      expect(mainCtxs.some((c) => JSON.stringify(c).includes(asset.id))).toBe(true);
-      expect((await f.hub.getTopicView("root")).live.busy).toBe(false);
+    await wf(async () => {
+      expect(mainCtxs.some((c) => js(c).includes(asset.id))).toBe(true);
+      expect((await f.root()).live.busy).toBe(false);
     }, { timeout: 10_000 });
     expect(await rootAudio()).toHaveLength(0);
 
@@ -510,165 +465,148 @@ describe("voice integration with the existing Hub", () => {
       respond: async (ctx) => {
         if (++rPhase === 1) return toolTurn("kulo_inspect_asset", { asset_id: asset.id });
         if (rPhase === 2) {
-          rcpts.inspect = lastJson(ctx, "kulo_inspect_asset");
+          rcpts.inspect = lastJ(ctx, "kulo_inspect_asset");
           rcpts.pre = (await rootAudio()).length;
           return toolTurn("kulo_publish_asset", { asset_id: asset.id });
         }
-        rcpts.pub = lastJson(ctx, "kulo_publish_asset");
-        return textTurn("已核对并发送。");
+        rcpts.pub = lastJ(ctx, "kulo_publish_asset");
+        return textTurn("已发");
       },
     });
-    await f.hub.sendUserMessage("核对待审核语音后发给我", { requestId: "rev-1" });
-    await vi.waitFor(async () => {
-      expect(rPhase).toBeGreaterThanOrEqual(3);
-      expect((await f.hub.getTopicView("root")).live.busy).toBe(false);
-    }, { timeout: 10_000 });
-    expect(rcpts.inspect).toMatchObject({
-      asset: { id: asset.id, kind: "audio" }, inspection: "metadata",
-      contentProvided: false, note: expect.stringContaining("未解码"),
-    });
-    expect(rcpts.pre).toBe(0);
-    expect(rcpts.pub).toMatchObject({ id: asset.id, status: "published" });
-    expect(await rootAudio()).toEqual([expect.objectContaining({ assetId: asset.id })]);
-    expect((await f.hub.harness.snapshot(KuloStateDoc, BG))?.workerArtifacts?.[ticket.id]).toEqual([]);
+    await sendAndWait(f.hub, "核对发送", { requestId: "rev-1" });
+    expect(rPhase).toBeGreaterThanOrEqual(3);
+    match(rcpts.inspect, { asset: { id: asset.id, kind: "audio" }, inspection: "metadata", contentProvided: false, note: expect.stringContaining("未解码") });
+    eq([rcpts.pre, rcpts.pub], [0, oc({ id: asset.id, status: "published" })]);
+    eq([await rootAudio(), (await f.state())?.workerArtifacts?.[ticket.id]], [[oc({ assetId: asset.id })], []]);
     const dl = await fetch(new URL(asset.url, f.server!.url), { headers: { authorization: `Bearer ${ADMIN}` } });
-    expect([dl.status, Buffer.from(await dl.arrayBuffer()).equals(WAV16), nCalls(synth)]).toEqual([200, true, 1]);
+    eq([dl.status, Buffer.from(await dl.arrayBuffer()).equals(WAV16), nC(synth)], [200, true, 1]);
   });
 
-  it("guards routes, seeds approved persona/hidden speech, delegates to Router, and suppresses old failures", async () => {
+  it("route guards, persona/hidden speech, Router delegate, and old failures", async () => {
     const f = await hubFx();
-    expect((await f.api!.get("/api/voice", { token: null })).status).toBe(401);
-    const badKeyPut = await f.api!.put("/api/voice", {
-      expectedRevision: 0,
-      call: { enabled: true, provider: "vertex", modelId: "gemini-3.8-live", voice: "Kore", apiKey: ADMIN },
-    });
-    expect(badKeyPut.status).toBe(400);
-    const idDoc = await f.hub.personality.readIdentity();
-    await f.hub.identityFiles.save({
-      file: "identity-agreement.md", expected: idDoc.version,
-      content: "你是 Kulo，用户的耐心同伴。", summary: "确认", dualSignConfirmed: true,
-    });
-    const rel = await f.hub.identityFiles.read("relationship.md");
-    await f.hub.updateRelationship({
-      expected: rel.version, content: "称呼用户小林。用户正在设计灯光项目。", summary: "背景",
-    });
-    await f.hub.personality.proposeIdentity("尚未确认的人设不应进入通话", "待审阅");
+    const api = f.api!;
+    eq((await api.get("/api/voice", { token: null })).status, 401);
+    eq((await api.put("/api/voice", { expectedRevision: 0, call: { enabled: true, provider: "vertex", modelId: GM, voice: "Kore", apiKey: ADMIN } })).status, 400);
+    await f.hub.identityFiles.save({ file: "identity-agreement.md", expected: (await f.hub.personality.readIdentity()).version, content: "Kulo同伴", summary: "ok", dualSignConfirmed: true });
+    await f.hub.updateRelationship({ expected: (await f.hub.identityFiles.read("relationship.md")).version, content: "用户小林", summary: "ok" });
+    await f.hub.personality.proposeIdentity("未确认人设", "draft");
     await f.hub.rootConversation.submit({
       type: "write",
       entry: {
         kind: VoiceTranscriptEntry.kind,
-        data: { callId: "prev-call", role: "user", text: "讨论客厅的灯光。", createdAt: Date.now() },
-        model: [{ role: "user", content: "[KULO_VOICE_CONTEXT: 用户在通话中说]\n讨论客厅的灯光。", timestamp: Date.now() }],
+        data: { callId: "prev", role: "user", text: "客厅灯", createdAt: Date.now() },
+        model: [{ role: "user", content: "[KULO_VOICE_CONTEXT: 用户在通话中说]\n客厅灯", timestamp: Date.now() }],
       },
     }, BG);
     await f.enableCall();
-    noLeak((await f.api!.get("/api/voice")).text, "synthetic-official-key");
-    const pend = await f.api!.post<VoiceCallSession>("/api/voice/calls", { topicId: "root", clientId: "b", commandId: "not-att" });
-    expect([nCalls(f.openLive), (await f.api!.del(`/api/voice/calls/${pend.data.id}`)).status]).toEqual([0, 200]);
+    noLeak((await api.get("/api/voice")).text, KEY);
+    const pend = await api.post<VoiceCallSession>("/api/voice/calls", { topicId: "root", clientId: "b", commandId: "na" });
+    eq([nC(f.openLive), (await api.del(`/api/voice/calls/${pend.data.id}`)).status], [0, 200]);
 
     const { descriptor } = await f.connect();
-    expect(f.up().instructions).toContain("用户的耐心同伴");
-    expect(f.up().instructions).toContain("称呼用户小林");
-    expect(f.up().instructions).not.toContain("尚未确认的人设");
-    expect(f.up().history).toContainEqual({ role: "user", text: "讨论客厅的灯光。" });
-    expect((await f.hub.getTopicView("root")).messages.some((m) => m.text.includes("客厅的灯光"))).toBe(false);
-    f.up().onEvent({ type: "transcript", role: "user", id: "u1", text: "查产品资料写报表。", final: true });
+    expect(f.up().instructions).toContain("Kulo同伴");
+    expect(f.up().instructions).toContain("用户小林");
+    expect(f.up().instructions).not.toContain("未确认人设");
+    expect(f.up().history).toContainEqual({ role: "user", text: "客厅灯" });
+    expect((await f.root()).messages.some((m) => m.text.includes("客厅灯"))).toBe(false);
+    f.emitTx("user", "查报表", "u1");
     await f.waitTx(descriptor.id);
-    expect([(await f.hub.getTopicView("root")).messages.some((m) => m.voiceCallId === descriptor.id), nCalls(f.answer)]).toEqual([false, 0]);
-    await f.up().onDelegate({ id: "d1", text: "查产品资料写报表。" });
-    await vi.waitFor(() => expect(f.conn.sendNotification).toHaveBeenCalledWith(expect.stringContaining("任务已在当前会话处理。"), true), { timeout: 10_000 });
-    expect((await f.hub.getTopicView("root")).messages.filter((m) => m.role === "user")).toHaveLength(0);
-    expect(JSON.stringify(f.answer.mock.calls)).toMatch(/kulo_dispatch[\s\S]*查产品资料写报表。|查产品资料写报表。[\s\S]*kulo_dispatch/);
+    eq([(await f.root()).messages.some((m) => m.voiceCallId === descriptor.id), nC(f.answer)], [false, 0]);
+    await f.up().onDelegate({ id: "d1", text: "查报表" });
+    await wf(() => expect(f.conn.sendNotification).toHaveBeenCalledWith(expect.stringContaining("已处理"), true), { timeout: 10_000 });
+    expect((await f.root()).messages.filter((m) => m.role === "user")).toHaveLength(0);
+    expect(js(f.answer.mock.calls)).toMatch(/kulo_dispatch[\s\S]*查报表|查报表[\s\S]*kulo_dispatch/);
     await f.hub.voiceCalls.end(descriptor.id, "local");
     expect(f.conn.close).toHaveBeenCalledOnce();
 
     const eh = await hubFx();
     eh.answer.mockImplementationOnce(() => fauxAssistantMessage("", { stopReason: "error", errorMessage: "unavailable" }));
-    await eh.hub.sendUserMessage("连接验证", { topicId: "root", requestId: "err-1" });
-    await vi.waitFor(async () => expect((await eh.hub.getTopicView("root")).live.runFailure).toBeDefined(), { timeout: 10_000 });
+    await eh.hub.sendUserMessage("v", { topicId: "root", requestId: "err-1" });
+    await wf(async () => expect((await eh.root()).live.runFailure).toBeDefined(), { timeout: 10_000 });
     await eh.enableCall();
     const { descriptor: ed } = await eh.connect();
-    eh.up().onEvent({ type: "transcript", role: "user", id: "u2", text: "继续聊。", final: true });
+    eh.emitTx("user", "聊", "u2");
     await eh.waitTx(ed.id);
     expect(eh.conn.sendNotification).not.toHaveBeenCalled();
   });
 
   it.each(["remove", "disable"])("closes paired device voice connection on %s", async (action) => {
     const f = await hubFx();
-    expect((await f.api!.patch("/api/devices", { enabled: true })).status).toBe(200);
-    const inv = await f.api!.post<DeviceInvitation>("/api/devices/invitations", { name: "语音设备", hubUrl: f.server!.url.replace("127.0.0.1", "10.23.0.7") });
+    const api = f.api!;
+    eq((await api.patch("/api/devices", { enabled: true })).status, 200);
+    const inv = await api.post<DeviceInvitation>("/api/devices/invitations", { name: "dev", hubUrl: f.server!.url.replace("127.0.0.1", "10.23.0.7") });
     const inviteToken = /'([A-Za-z0-9_-]+)'$/.exec(inv.data.command)?.[1];
-    expect([inv.status, Boolean(inviteToken)]).toEqual([201, true]);
-    const paired = (await f.api!.post<DevicePeerConfig>("/api/devices/pair", { inviteToken, info: collectDeviceSystemInfo() }, { token: null })).data;
+    eq([inv.status, Boolean(inviteToken)], [201, true]);
+    const paired = (await api.post<DevicePeerConfig>("/api/devices/pair", { inviteToken, info: collectDeviceSystemInfo() }, { token: null })).data;
     await f.enableCall();
     await f.connect(paired.clientToken);
-    const res = action === "remove" ? await f.api!.del(`/api/devices/${paired.deviceId}`) : await f.api!.patch("/api/devices", { enabled: false });
-    expect(res.status).toBe(200);
-    await vi.waitFor(() => expect(f.conn.close).toHaveBeenCalledOnce());
+    eq((action === "remove" ? await api.del(`/api/devices/${paired.deviceId}`) : await api.patch("/api/devices", { enabled: false })).status, 200);
+    await wf(() => expect(f.conn.close).toHaveBeenCalledOnce());
   });
 });
 
-describe("Stage 1 P1-4A: Voice hangup drain, session binding, redaction & summary card", () => {
-  it("drains OpenAI 1.5s tail delta + delegation in order and closes Gemini cleanly (1000)", async () => {
-    const oaSrv = await startWs("openai", { delayMs: 1500, tail: { delta: "最新库存报告", start_ms: 600, end_ms: 1200 } });
-    let clock = 10_000;
-    const oa = callsFx({ provider: "openai", baseUrl: oaSrv.baseUrl, cid: 42, realLive: true, now: () => clock, ticketId: "ticket-voice-1" });
-    const { session: s1 } = await oa.start({ topicId: "root", commandId: "cmd-oa" });
-    await vi.waitFor(() => expect(oaSrv.state.ws).toBeDefined());
-    oaSrv.send({ type: "session.input_transcript.delta", delta: "请查一下", start_ms: 100, end_ms: 500 });
-    oaSrv.send({ type: "session.delegation.created", offset_ms: 1200, delegation: { id: "del-1", target: "client", type: "delegation" } });
-    await sleep(30);
-    clock = 10_000 + 192_000;
-    const ending = oa.mgr.end(s1.id, "owner");
-    expect(oa.mgr.hasActiveOrPendingCallForTopic("root")).toBe(true);
-    await vi.waitFor(() => expect(oaSrv.state.received.some((m) => m.type === "session.close")).toBe(true));
-    await ending;
-    expect(oa.mgr.hasActiveOrPendingCallForTopic("root")).toBe(false);
-    await vi.waitFor(() => expect(oaSrv.state.closeCode).toBe(1000));
-    expect([oa.tx.length, oa.tx[0]!.cid, oa.tx[0]!.event.incomplete]).toEqual([1, 42, undefined]);
-    expect(oa.tx[0]!.event).toMatchObject({ type: "transcript", role: "user", text: "请查一下最新库存报告", final: true });
-    expect([oa.dels, oa.order]).toEqual([
-      [{ id: "del-1", text: "请查一下最新库存报告", cid: 42 }],
-      ["transcript:user:请查一下最新库存报告", "delegate:del-1:请查一下最新库存报告", `summary:${s1.id}`],
-    ]);
-    expect(oa.sums).toEqual([expect.objectContaining({ topicId: "root", conversationId: 42, callId: s1.id, durationMs: 192_000, turnCount: 1, delegatedTicketIds: ["ticket-voice-1"] })]);
+describe("Voice hangup drain, binding, redaction, summary", () => {
+  async function liveCase(mode: "openai" | "gemini", wsOpts: WsOpts, fxOpts: CallsOver, scope: Partial<VoiceCallScope>) {
+    const srv = await startWs(mode, wsOpts);
+    const fx = callsFx({ provider: mode, baseUrl: srv.baseUrl, realLive: true, ...fxOpts });
+    const { session } = await fx.start(scope);
+    await srv.waitWs();
+    return { srv, fx, session };
+  }
 
-    const gmSrv = await startWs("gemini");
-    const gm = callsFx({ provider: "gemini", baseUrl: gmSrv.baseUrl, cid: 77, realLive: true });
-    const { session: s2 } = await gm.start({ topicId: "topic-g", commandId: "cmd-gm" });
-    await vi.waitFor(() => expect(gmSrv.state.ws).toBeDefined());
-    gmSrv.send({ serverContent: { inputTranscription: { text: "帮我整理" } } });
-    gmSrv.send({ serverContent: { inputTranscription: { text: "今天的会议纪要" } } });
+  it("OpenAI 1.5s tail drain + delegation order and Gemini clean 1000 close", async () => {
+    let clock = 10_000;
+    const { srv: oaSrv, fx: oa, session: s1 } = await liveCase(
+      "openai", { delayMs: 1500, tail: { delta: "库存", start_ms: 600, end_ms: 1200 } },
+      { cid: 42, now: () => clock, ticketId: "tk1" }, { topicId: "root", commandId: "c1" },
+    );
+    oaSrv.delta("查", 100, 500);
+    oaSrv.send({ type: "session.delegation.created", offset_ms: 1200, delegation: { id: "d1", target: "client", type: "delegation" } });
+    await sleep(30);
+    clock = 202_000;
+    const ending = oa.end(s1.id);
+    expect(oa.active()).toBe(true);
+    await wf(() => expect(oaSrv.state.received.some((m) => m.type === "session.close")).toBe(true));
+    await ending;
+    expect(oa.active()).toBe(false);
+    await wf(() => eq(oaSrv.state.closeCode, 1000));
+    eq([oa.tx.length, oa.tx[0]!.cid, oa.tx[0]!.event.incomplete], [1, 42, undefined]);
+    match(oa.tx[0]!.event, { type: "transcript", role: "user", text: "查库存", final: true });
+    eq([oa.dels, oa.order], [[{ id: "d1", text: "查库存", cid: 42 }], ["tx:user:查库存", "del:d1:查库存", `sum:${s1.id}`]]);
+    eq(oa.sums, [oc({ topicId: "root", conversationId: 42, callId: s1.id, durationMs: 192_000, turnCount: 1, delegatedTicketIds: ["tk1"] })]);
+
+    const { srv: gmSrv, fx: gm, session: s2 } = await liveCase("gemini", {}, { cid: 77 }, { topicId: "tg", commandId: "c2" });
+    for (const text of ["整", "纪要"]) gmSrv.send({ serverContent: { inputTranscription: { text } } });
     await sleep(40);
-    await gm.mgr.end(s2.id, "owner");
-    await vi.waitFor(() => expect(gmSrv.state.closeCode).toBe(1000));
-    expect([gm.tx.length, gm.tx[0]!.event.incomplete, gm.tx[0]!.event]).toEqual([1, undefined, expect.objectContaining({ role: "user", text: "帮我整理今天的会议纪要", final: true })]);
-    expect(gm.sums).toEqual([expect.objectContaining({ callId: s2.id, conversationId: 77, turnCount: 1 })]);
+    await gm.end(s2.id);
+    await wf(() => eq(gmSrv.state.closeCode, 1000));
+    eq([gm.tx.length, gm.tx[0]!.event.incomplete], [1, undefined]);
+    match(gm.tx[0]!.event, { role: "user", text: "整纪要", final: true });
+    eq(gm.sums, [oc({ callId: s2.id, conversationId: 77, turnCount: 1 })]);
   });
 
-  it("aborts handshake cancellation fast and falls back after drain timeout with incomplete: true", async () => {
+  it("handshake cancel fast abort and drain timeout incomplete fallback", async () => {
     const hsSrv = await startWs("openai", { ignoreStart: true });
     const hs = callsFx({ provider: "openai", baseUrl: hsSrv.baseUrl, cid: 9, realLive: true, drainTimeoutMs: 3500 });
-    const hsSess = await hs.mgr.create(sc({ topicId: "root", commandId: "cmd-hs" }));
-    const att = hs.mgr.attach(hsSess.id, "owner", new SockStub().ws());
-    await vi.waitFor(() => expect(hsSrv.state.ws).toBeDefined());
+    const hsSess = await hs.cr({ topicId: "root", commandId: "c3" });
+    const att = hs.at(hsSess.id);
+    await hsSrv.waitWs();
     const t0 = Date.now();
-    await hs.mgr.end(hsSess.id, "owner");
+    await hs.end(hsSess.id);
     await att;
-    expect([Date.now() - t0 < 1000, hs.sums.length, hs.mgr.hasActiveOrPendingCallForTopic("root")]).toEqual([true, 0, false]);
-    await vi.waitFor(() => expect(hsSrv.state.closeCode).toBe(1006));
+    eq([Date.now() - t0 < 1000, hs.sums.length, hs.active()], [true, 0, false]);
+    await wf(() => eq(hsSrv.state.closeCode, 1006));
 
-    const hangSrv = await startWs("openai", { hangClose: true });
-    const hg = callsFx({ provider: "openai", baseUrl: hangSrv.baseUrl, cid: 12, realLive: true, closeTimeoutMs: 5000, drainTimeoutMs: 220 });
-    const { session: s1 } = await hg.start({ topicId: "root", commandId: "cmd-to" });
-    await vi.waitFor(() => expect(hangSrv.state.ws).toBeDefined());
-    hangSrv.send({ type: "session.input_transcript.delta", delta: "帮我删除那个", start_ms: 100, end_ms: 400 });
+    const { srv: hangSrv, fx: hg, session: s1 } = await liveCase(
+      "openai", { hangClose: true }, { cid: 12, closeTimeoutMs: 5000, drainTimeoutMs: 220 }, { topicId: "root", commandId: "c4" },
+    );
+    hangSrv.delta("删", 100, 400);
     await sleep(30);
-    await hg.mgr.end(s1.id, "owner");
+    await hg.end(s1.id);
     expect(hangSrv.state.sawClose).toBe(true);
-    await vi.waitFor(() => expect(hangSrv.state.closeCode).toBe(1006));
-    expect(hg.tx.map((t) => t.event)).toEqual([expect.objectContaining({ role: "user", text: "帮我删除那个", final: true, incomplete: true })]);
-    expect([Boolean(hg.tx[0]!.event.id), nCalls(hg.delegate)]).toEqual([true, 0]);
+    await wf(() => eq(hangSrv.state.closeCode, 1006));
+    eq(hg.tx.map((t) => t.event), [oc({ role: "user", text: "删", final: true, incomplete: true })]);
+    eq([Boolean(hg.tx[0]!.event.id), nC(hg.delegate)], [true, 0]);
 
     let sig: AbortSignal | undefined;
     let onEvt: ((e: VoiceCallEvent) => void) | undefined;
@@ -681,41 +619,40 @@ describe("Stage 1 P1-4A: Voice hangup drain, session binding, redaction & summar
         return hung;
       },
     });
-    const { session: s2 } = await mf.start({ topicId: "root", commandId: "c2" });
-    onEvt!({ type: "transcript", role: "user", id: "i99", text: "半句话还没说完", final: false });
-    const end2 = mf.mgr.end(s2.id, "owner");
+    const { session: s2 } = await mf.start({ topicId: "root", commandId: "c5" });
+    onEvt!(txE("user", "半句", "i99", false));
+    const end2 = mf.end(s2.id);
     expect(sig?.aborted).toBe(false);
     await end2;
-    expect(sig?.aborted).toBe(true);
-    expect(mf.tx.map((t) => t.event)).toEqual([{ type: "transcript", role: "user", id: "i99", text: "半句话还没说完", final: true, incomplete: true }]);
-    onEvt!({ type: "transcript", role: "user", id: "i100", text: "封口后迟到", final: true });
-    expect([mf.tx.length, nCalls(mf.delegate)]).toEqual([1, 0]);
+    eq([sig?.aborted, mf.tx.map((t) => t.event)], [true, [{ ...txE("user", "半句", "i99"), incomplete: true }]]);
+    onEvt!(txE("user", "迟到", "i100"));
+    eq([mf.tx.length, nC(mf.delegate)], [1, 0]);
   });
 
-  it("drains to SQLite on Hub shutdown and preserves immutable binding across archive and delete", async () => {
-    const srv = await startWs("openai", { delayMs: 300, tail: { delta: "明天上午九点开会", start_ms: 400, end_ms: 900 } });
+  it("SQLite shutdown drain and immutable binding across archive and delete", async () => {
+    const srv = await startWs("openai", { delayMs: 300, tail: { delta: "开会", start_ms: 400, end_ms: 900 } });
     const f = await hubFx({ http: false, openLive: (i, o) => openVoiceLive({ ...i, baseUrl: srv.baseUrl }, o) });
     await f.enableCall("openai");
-    const sess = await f.attachLocal("cmd-sd");
-    await vi.waitFor(() => expect(srv.state.ws).toBeDefined());
-    srv.send({ type: "session.input_transcript.delta", delta: "请记一下", start_ms: 0, end_ms: 350 });
+    const sess = await f.attachLocal("c6");
+    await srv.waitWs();
+    srv.delta("记", 0, 350);
     await sleep(30);
     const closing = f.hub.close();
-    await rej(f.hub.sendUserMessage("退出期"), { status: 503 });
+    await rej(f.hub.sendUserMessage("x"), { status: 503 });
     await rej(f.hub.voiceCalls.create({ topicId: "root", principalId: "local", clientId: "w2", commandId: "r" }), { status: 503 });
     await closing;
 
     const reopened = await createHubFixture({ config: { stateDir: f.stateDir, identityDir: f.identityDir } });
     const cv = await reopened.hub.rootConversation.context(BG);
-    expect(cv.entries.filter(VoiceTranscriptEntry.is).map((e) => e.data)).toEqual([expect.objectContaining({ callId: sess.id, role: "user", text: "请记一下明天上午九点开会" })]);
-    expect(cv.entries.filter(VoiceCallSummaryEntry.is).map((e) => e.data)).toEqual([expect.objectContaining({ callId: sess.id, turnCount: 1 })]);
-    expect(JSON.stringify(cv.messages)).not.toMatch(/语音通话|kulo\.voice\.summary/);
+    eq(cv.entries.filter(VoiceTranscriptEntry.is).map((e) => e.data), [oc({ callId: sess.id, role: "user", text: "记开会" })]);
+    eq(cv.entries.filter(VoiceCallSummaryEntry.is).map((e) => e.data), [oc({ callId: sess.id, turnCount: 1 })]);
+    expect(js(cv.messages)).not.toMatch(/语音通话|kulo\.voice\.summary/);
 
     const arc = await hubFx({ http: false, autoClose: false });
     await arc.enableCall("openai");
     const conv1Id = Number(arc.hub.rootConversation.id);
-    const as = await arc.attachLocal("cmd-arc");
-    arc.up().onEvent({ type: "transcript", role: "user", id: "u1", text: "归档前内容", final: true });
+    const as = await arc.attachLocal("c7");
+    arc.emitTx("user", "前", "u1");
     const ending = arc.hub.voiceCalls.end(as.id, "local");
     expect(arc.hub.voiceCalls.hasActiveOrPendingCallForTopic("root")).toBe(true);
     await rej(arc.hub.archiveMainConversation({ expectedConversationId: conv1Id }), { status: 409, code: "voice_call_active" });
@@ -727,61 +664,56 @@ describe("Stage 1 P1-4A: Voice hangup drain, session binding, redaction & summar
     if (!rot.archived) throw new Error("Expected archive");
     expect(rot.rootConversationId).not.toBe(conv1Id);
     const bound = await resolveBoundVoiceConversation(arc.hub.harness, conv1Id, true, BG);
-    expect(bound).toMatchObject({ conversationId: conv1Id, topicId: rot.archivedTopic.id });
+    match(bound, { conversationId: conv1Id, topicId: rot.archivedTopic.id });
     await persistVoiceTranscript({
-      target: bound!, callId: as.id,
-      event: { type: "transcript", role: "assistant", id: "late", text: "归档后仍绑定原会话", final: true },
-      processUserText: async (t) => t, redact: (t) => t, refreshConversation: () => {}, recordTopicActivity: () => {},
+      target: bound!, callId: as.id, event: txE("assistant", "后", "late"),
+      processUserText: async (t) => t, redact: (t) => t, refreshConversation: noop, recordTopicActivity: noop,
     });
-    const newRoot = await arc.hub.getTopicView("root");
-    expect([newRoot.conversationId, newRoot.messages.length]).toEqual([rot.rootConversationId, 0]);
-    const newEntries = (await (await arc.hub.harness.conversation(rot.rootConversationId as ConversationId, BG))!.context(BG)).entries;
+    const newRoot = await arc.root();
+    const newConv = (await arc.hub.harness.conversation(rot.rootConversationId as ConversationId, BG))!;
+    const newEntries = (await newConv.context(BG)).entries;
+    eq([newRoot.conversationId, newRoot.messages.length], [rot.rootConversationId, 0]);
     expect(newEntries.some((e) => VoiceTranscriptEntry.is(e) || VoiceCallSummaryEntry.is(e))).toBe(false);
-    expect((await arc.hub.getVoiceCallTranscript(rot.archivedTopic.id, as.id)).map((t) => t.text)).toEqual(["归档前内容", "归档后仍绑定原会话"]);
-    const tmp = await arc.hub.createTopic("待删会话");
+    eq((await arc.hub.getVoiceCallTranscript(rot.archivedTopic.id, as.id)).map((t) => t.text), ["前", "后"]);
+    const tmp = await arc.hub.createTopic("del");
     await arc.hub.deleteTopic(tmp.id);
     expect(await resolveBoundVoiceConversation(arc.hub.harness, tmp.conversationId, true, BG)).toBeUndefined();
   });
 
-  it("redacts sentinel and vault secrets across entries, summary, state, display item, and HTTP route", async () => {
+  it("redacts sentinel and vault secrets across storage, summary, and HTTP", async () => {
     const sKey = "sk-test-sentinel-1234567890abcdef123456";
     const vSec = "kulo-vault-secret-9876543210zyxwvut";
     const f = await hubFx();
     await f.hub.connectionManager.save(makeConnection({ name: "Vault", url: "https://api.example.test", secrets: { apiKey: vSec } }));
     await f.enableCall("openai");
-    const sess = await f.attachLocal("cmd-red");
-    f.up().onEvent({ type: "transcript", role: "assistant", id: "a1", text: `密钥 ${sKey} 与 ${vSec} 不应落盘`, final: true });
+    const sess = await f.attachLocal("c8");
+    f.emitTx("assistant", `${sKey} ${vSec}`, "a1");
     await f.hub.voiceCalls.end(sess.id, "local");
 
     const redact = (t: string) => f.hub.connectionManager.redact(t);
-    const sanitized = buildVoiceCallSummaryData({
+    const rootId = Number(f.hub.rootConversation.id);
+    noLeak(buildVoiceCallSummaryData({
       callId: `call-${sKey}-${vSec}`, durationMs: 65_000, turnCount: 2,
       delegatedTicketIds: [`tk-${sKey}`, `tk-${vSec}`], startedAt: 1000, endedAt: 66_000,
-    }, redact);
-    noLeak(sanitized, sKey, vSec);
+    }, redact), sKey, vSec);
 
-    const bound = await resolveBoundVoiceConversation(f.hub.harness, Number(f.hub.rootConversation.id), true, BG);
+    const bound = await resolveBoundVoiceConversation(f.hub.harness, rootId, true, BG);
     await expect(persistVoiceCallSummary({
-      harness: f.hub.harness, target: bound!, redact, refreshConversation: () => {},
-      input: {
-        topicId: "root", conversationId: Number(f.hub.rootConversation.id),
-        callId: `c-${sKey}`, startedAt: 1000, endedAt: 5000, durationMs: 4000,
-        turnCount: 1, delegatedTicketIds: [`t-${vSec}`], hadDelegations: false,
-      },
+      harness: f.hub.harness, target: bound!, redact, refreshConversation: noop,
+      input: { topicId: "root", conversationId: rootId, callId: `c-${sKey}`, startedAt: 1000, endedAt: 5000, durationMs: 4000, turnCount: 1, delegatedTicketIds: [`t-${vSec}`], hadDelegations: false },
     })).resolves.toBeUndefined();
 
-    const cv = await f.hub.rootConversation.context(BG);
+    const cv = await f.ctx();
+    const item = (await f.root()).messages.find((m) => m.voiceSummary?.callId === sess.id);
     expect(cv.entries.some((e) => VoiceCallSummaryEntry.is(e) && e.data.callId === sess.id)).toBe(true);
-    expect(JSON.stringify(cv.messages)).not.toContain("kulo.voice.summary");
-    const stateSnap = await f.hub.harness.snapshot(KuloStateDoc, BG);
-    const item = (await f.hub.getTopicView("root")).messages.find((m) => m.voiceSummary?.callId === sess.id);
-    expect([item?.role, item?.voiceSummary?.turnCount, item?.voiceSummary?.turns?.length]).toEqual(["system_note", 1, 1]);
-    for (const blob of [cv.entries, stateSnap, item]) noLeak(blob, sKey, vSec);
+    eq([item?.role, item?.voiceSummary?.turnCount, item?.voiceSummary?.turns?.length], ["system_note", 1, 1]);
+    expect(js(cv.messages)).not.toContain("kulo.voice.summary");
+    for (const blob of [cv.entries, await f.state(), item]) noLeak(blob, sKey, vSec);
 
     const route = `/api/voice/calls/${encodeURIComponent(sess.id)}/transcript?topicId=root`;
-    expect((await f.api!.get(route, { token: null })).status).toBe(401);
+    eq((await f.api!.get(route, { token: null })).status, 401);
     const res = await f.api!.get<{ callId: string, turns: Array<{ role: string, text: string }> }>(route);
-    expect([res.status, res.headers.get("cache-control"), res.data.callId, res.data.turns.length]).toEqual([200, "no-store", sess.id, 1]);
+    eq([res.status, res.headers.get("cache-control"), res.data.callId, res.data.turns.length], [200, "no-store", sess.id, 1]);
     noLeak(res.data.turns[0]!.text, sKey, vSec);
   });
 });

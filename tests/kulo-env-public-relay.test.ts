@@ -1,28 +1,14 @@
 import type { LookupAddress } from "node:dns";
 import { EventEmitter } from "node:events";
-import type { Socket } from "node:net";
 import type { NetworkInterfaceInfo } from "node:os";
 import { Duplex } from "node:stream";
-import {
-  KULO_RELAY_SUBPROTOCOL, PUBLIC_RELAY_CAPABILITY, RELAY_MAX_FRAME_PAYLOAD_BYTES as MAX_F,
-  RelayFrameType as F, decodeRelayFrame, decodeRelayUint32 as r32, encodeRelayFrame, encodeRelayUint32 as u32,
-  type DevicePeerConfig, type EnvRelayStatusReport, type EnvToHubControlMessage,
-  type HubPublicProbeRequest, type HubRelayConfigDirective, type HubToEnvControlMessage,
-  type RelayDirectTarget, type RelayFrame,
-} from "@kulo/protocol";
+import * as E from "@kulo/env";
+import * as P from "@kulo/protocol";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { probePublicEndpoint } from "../packages/env/src/agent-transport.js";
-import { EnvManager } from "../packages/env/src/bridge.js";
-import {
-  collectDevicePublicIps, fallbackNetworkInterfaces, hasSystemTailscaleInterface, selectDeviceNetworkIps,
-} from "../packages/env/src/device-network.js";
-import { createPeerEndpointSelector } from "../packages/env/src/endpoint-selector.js";
-import type { PinnedTlsOptions } from "../packages/env/src/pinned-tls.js";
-import { PublicIngressManager, type PublicIngressConnection } from "../packages/env/src/public-ingress.js";
-import { RelayMux } from "../packages/env/src/relay-mux.js";
-import { RelayServer } from "../packages/env/src/relay-server.js";
-import { registerCleanup } from "./helpers/temp-env.js";
+import { fallbackNetworkInterfaces, selectDeviceNetworkIps } from "../packages/env/src/device-network.js";
+import { makePeerConfig } from "./helpers/domain-fixtures.js";
+import { createDeferred, registerCleanup as clean } from "./helpers/temp-env.js";
 
 const { createServer, dialTunnel, dialTcp, probe, lookup, pinnedFetch } = vi.hoisted(() => ({
   createServer: vi.fn(), dialTunnel: vi.fn(), dialTcp: vi.fn(), probe: vi.fn(), lookup: vi.fn(), pinnedFetch: vi.fn(),
@@ -32,30 +18,38 @@ vi.mock("node:net", async (orig) => {
   return { ...net, default: net };
 });
 vi.mock("node:dns/promises", () => ({ lookup }));
-vi.mock("ws", () => ({
-  default: class {
-    static OPEN = 1;
-    static CLOSED = 3;
-    constructor() {
-      throw new Error("Unexpected WS");
-    }
-  },
-}));
-vi.mock("../packages/env/src/pinned-tls.js", () => ({
-  createPinnedWebSocket: dialTunnel, verifyPinnedTarget: probe, pinnedFetch,
-}));
+vi.mock("ws", () => ({ default: class { static OPEN = 1; static CLOSED = 3; constructor() { throw new Error("Unexpected WS"); } } }));
+vi.mock("../packages/env/src/pinned-tls.js", () => ({ createPinnedWebSocket: dialTunnel, verifyPinnedTarget: probe, pinnedFetch }));
 afterEach(() => {
   vi.resetAllMocks();
   vi.useRealTimers();
 });
 
-const hello = Buffer.from([0x16, 0x03, 0x03, 0x00, 0x08, 0x01]);
+const F = P.RelayFrameType;
+const [r32, u32, MAX_F] = [P.decodeRelayUint32, P.encodeRelayUint32, P.RELAY_MAX_FRAME_PAYLOAD_BYTES];
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const has = (a: unknown, b: object) => expect(a).toMatchObject(b);
+const waitIs = (fn: () => unknown, exp: unknown) => vi.waitFor(() => is(fn(), exp));
+const waitEq = (fn: () => unknown, exp: unknown) => vi.waitFor(() => eq(fn(), exp));
+const calls = (f: { mock: { calls: unknown[] } }) => f.mock.calls.length;
+const buf = (v: string | Uint8Array | number[]) => Buffer.from(v);
+const hello = buf([0x16, 0x03, 0x03, 0x00, 0x08, 0x01]);
 const win0 = 128 * 1024;
+const pin = "a".repeat(64);
 const turn = () => new Promise<void>((r) => setImmediate(r));
 const adv = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const at = async <T>(ms: number, fn: () => T) => {
+  await adv(ms);
+  return fn();
+};
+const afterTurn = async <T>(fn: () => T) => {
+  await turn();
+  return fn();
+};
 const outStr = (c: MemClient) => Buffer.concat(c.output).toString();
 const fakeClock = () => vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-const ifAddr = (address: string, internal = false): NetworkInterfaceInfo => ({
+const ifa = (address: string, internal = false) => ({
   address, internal, cidr: null, netmask: "", mac: "00:00:00:00:00:00",
   ...(address.includes(":") ? { family: "IPv6", scopeid: 0 } : { family: "IPv4" }),
 }) as NetworkInterfaceInfo;
@@ -71,44 +65,44 @@ class MemClient extends Duplex {
   }
   _read() {}
   _write(chunk: Buffer, _e: BufferEncoding, cb: () => void) {
-    this.output.push(Buffer.from(chunk));
+    this.output.push(buf(chunk));
     if (this.blockWrites) this.done = cb;
     else cb();
   }
   resumeWrites() {
-    this.blockWrites = false;
     const cb = this.done;
-    this.done = undefined;
+    [this.blockWrites, this.done] = [false, undefined];
     cb?.();
   }
+  feed(...chunks: Array<Buffer | null>) { for (const c of chunks) this.push(c); }
   setKeepAlive() { return this; }
   setTimeout() { return this; }
-  asSocket() { return this as unknown as Socket; }
 }
 
 class MemTunnel extends EventEmitter {
   readonly OPEN = WebSocket.OPEN;
-  readonly protocol = KULO_RELAY_SUBPROTOCOL;
+  readonly protocol = P.KULO_RELAY_SUBPROTOCOL;
   readyState: number = WebSocket.OPEN;
   bufferedAmount = 0;
-  readonly sent: RelayFrame[] = [];
-  send(bytes: Uint8Array, o?: { binary?: boolean; compress?: boolean } | (() => void), cb?: () => void) {
-    this.sent.push(decodeRelayFrame(Buffer.from(bytes)));
-    const done = typeof o === "function" ? o : cb;
+  readonly sent: P.RelayFrame[] = [];
+  send(bytes: Uint8Array, o?: unknown, cb?: () => void) {
+    this.sent.push(P.decodeRelayFrame(buf(bytes)));
+    const done = typeof o === "function" ? (o as () => void) : cb;
     if (done) queueMicrotask(done);
   }
-  rx(type: F, connId: number, payload: Uint8Array = Buffer.alloc(0)) {
-    this.emit("message", Buffer.from(encodeRelayFrame({ type, connId, payload })), true);
+  rx(type: P.RelayFrameType, connId: number, payload: Uint8Array = Buffer.alloc(0)) {
+    this.emit("message", buf(P.encodeRelayFrame({ type, connId, payload })), true);
   }
-  frames(type: F, connId?: number) {
-    return this.sent.filter((f) => f.type === type && (connId === undefined || f.connId === connId));
-  }
+  rxs(...items: Array<[P.RelayFrameType, number, Uint8Array?]>) { for (const [t, id, p] of items) this.rx(t, id, p); }
+  frames(type: P.RelayFrameType, connId?: number) { return this.sent.filter((f) => f.type === type && (connId === undefined || f.connId === connId)); }
+  cnt(type: P.RelayFrameType, connId?: number) { return this.frames(type, connId).length; }
+  rsts(connId: number) { return this.frames(F.RST, connId).map((f) => r32(f.payload)); }
   dataOf(connId?: number) { return Buffer.concat(this.frames(F.DATA, connId).map((f) => f.payload)); }
   openId(i = 0) {
     return vi.waitFor(() => {
       const o = this.frames(F.OPEN)[i];
       if (!o) throw new Error(`OPEN ${i}`);
-      expect(r32(o.payload)).toBe(win0);
+      is(r32(o.payload), win0);
       return o.connId;
     });
   }
@@ -128,269 +122,231 @@ class MemTunnel extends EventEmitter {
 class MemEnvWs extends EventEmitter {
   readonly OPEN = 1;
   readyState = 1;
-  readonly frames: HubToEnvControlMessage[] = [];
+  readonly frames: P.HubToEnvControlMessage[] = [];
   send(d: string) { this.frames.push(JSON.parse(d)); }
   close(code: number) {
     this.readyState = 3;
     this.emit("close", code);
   }
-  rx(m: EnvToHubControlMessage) { this.emit("message", Buffer.from(JSON.stringify(m)), false); }
+  rx(m: P.EnvToHubControlMessage) { this.emit("message", buf(JSON.stringify(m)), false); }
 }
 
 function mockListener() {
   let port = 0;
-  const server = Object.assign(new EventEmitter(), { listening: false });
-  const listen = vi.fn((o: { port: number }, ready: () => void) => {
-    port = o.port;
-    server.listening = true;
-    ready();
-    return server;
-  });
-  Object.assign(server, {
-    listen, address: () => ({ family: "IPv4", address: "0.0.0.0", port }),
+  const server = Object.assign(new EventEmitter(), {
+    listening: false,
+    address: () => ({ family: "IPv4", address: "0.0.0.0", port }),
     close(done?: () => void) {
       server.listening = false;
       server.emit("close");
       done?.();
     },
   });
+  const listen = vi.fn((o: { port: number }, ready: () => void) => {
+    [port, server.listening] = [o.port, true];
+    ready();
+    return server;
+  });
+  Object.assign(server, { listen });
   createServer.mockImplementation((_o, accept) => server.on("connection", accept));
   return { server, listen };
 }
 
 function muxFix() {
   const wire = new MemTunnel();
-  const mux = new RelayMux(wire as unknown as WebSocket);
-  registerCleanup(() => mux.close());
+  const mux = new E.RelayMux(wire as never);
+  clean(() => mux.close());
   const accept = (initialBuffer = hello) => {
-    const client = new MemClient();
-    const released = vi.fn();
-    let active = true;
-    const release = () => {
-      if (!client.closed || !active) return;
-      active = false;
-      released();
-    };
+    const [client, released] = [new MemClient(), vi.fn()];
+    let done = 0;
+    const release = () => { if (client.closed && !done++) released(); };
     client.once("close", release);
-    mux.accept({ clientSocket: client.asSocket(), initialBuffer, remoteKey: client.remoteAddress, release });
+    mux.accept({ clientSocket: client as never, initialBuffer, remoteKey: client.remoteAddress, release });
     return { client, released };
   };
   return { wire, mux, accept };
 }
 
-async function startRelay(directTargets: RelayDirectTarget[], leaseMs: number) {
+const mkRelayCfg = (over: Partial<P.HubRelayConfigDirective> = {}): P.HubRelayConfigDirective => ({
+  configRevision: 1, enabled: true, listenPort: 7790, hubId: "hub", expectedSpkiSHA256: pin,
+  leaseExpiresAt: Date.now() + 60_000, directTargets: [], wsRelayPath: "/ws/relay", maxConnections: 8, maxPerIpConnections: 4, ...over,
+});
+
+async function startRelay(directTargets: P.RelayDirectTarget[], leaseMs: number) {
   const { server, listen } = mockListener();
-  const ingress = new PublicIngressManager();
-  registerCleanup(() => ingress.stop());
-  const reports: EnvRelayStatusReport[] = [];
-  const pin = "a".repeat(64);
-  const relay = new RelayServer({
+  const ingress = new E.PublicIngressManager();
+  const reports: P.EnvRelayStatusReport[] = [];
+  const relay = new E.RelayServer({
     publicIngress: ingress, onStatusChange: (r) => reports.push(r),
     getWsRelayTarget: () => ({ url: "wss://hub.example.invalid/ws/relay", envToken: "test-env", deviceId: "env", spkiSHA256: pin }),
   });
-  registerCleanup(() => relay.close());
+  const stop = () => Promise.all([relay.close(), ingress.stop()]);
+  clean(stop);
   const leaseExpiresAt = Date.now() + leaseMs;
-  await relay.applyConfig({
-    configRevision: 1, enabled: true, listenPort: 7790, hubId: "hub", expectedSpkiSHA256: pin,
-    leaseExpiresAt, directTargets, wsRelayPath: "/ws/relay", maxConnections: 8, maxPerIpConnections: 4,
-  });
-  const dial = (buf = hello) => {
+  await relay.applyConfig(mkRelayCfg({ leaseExpiresAt, directTargets }));
+  const dial = (b = hello) => {
     const c = new MemClient();
     server.emit("connection", c);
-    c.push(buf);
+    c.push(b);
     return c;
   };
-  return { listen, ingress, relay, reports, leaseExpiresAt, dial };
+  return { listen, ingress, relay, reports, last: () => reports.at(-1), leaseExpiresAt, dial, stop };
 }
 
-describe("public ingress, relay mux, and relay server", () => {
-  it("discovers PPPoE IPs, handles split ClientHello/quota/EADDRINUSE/idle handoff", async () => {
+describe("public ingress, relay mux & relay server", () => {
+  it("discovers PPPoE IPs & handles ingress hello/quota/busy/handoff", async () => {
     const snap = {
-      eth0: [ifAddr("192.168.10.2"), ifAddr("127.0.0.1", true)],
-      ppp0: [ifAddr("8.8.8.8"), ifAddr("2606:4700:4700::1111"), ifAddr("100.72.0.2")],
-      tailscale0: [ifAddr("100.64.10.1"), ifAddr("fd7a:115c:a1e0::1")], utun4: [ifAddr("8.8.4.4")],
-      docker0: [ifAddr("1.1.1.1")], wg0: [ifAddr("1.0.0.1")], ppp1: [ifAddr("8.8.8.8"), ifAddr("9.9.9.9", true)],
+      eth0: [ifa("192.168.10.2"), ifa("127.0.0.1", true)],
+      ppp0: [ifa("8.8.8.8"), ifa("2606:4700:4700::1111"), ifa("100.72.0.2")],
+      tailscale0: [ifa("100.64.10.1"), ifa("fd7a:115c:a1e0::1")], utun4: [ifa("8.8.4.4")],
+      docker0: [ifa("1.1.1.1")], wg0: [ifa("1.0.0.1")], ppp1: [ifa("8.8.8.8"), ifa("9.9.9.9", true)],
     };
-    const noTs = {
-      eth0: snap.eth0, utun4: snap.utun4, ppp0: [ifAddr("100.128.0.1")],
-      lo: [ifAddr("100.64.10.1", true), ifAddr("fd7a:115c:a1e0::1", true)],
-    };
-    expect([
-      collectDevicePublicIps(snap), selectDeviceNetworkIps(fallbackNetworkInterfaces("linux", snap)),
-      hasSystemTailscaleInterface(noTs), hasSystemTailscaleInterface({ tailscale0: [ifAddr("100.64.10.1")] }),
-      hasSystemTailscaleInterface({ utun7: [ifAddr("fd7a:115c:a1e0::1")] }),
-    ]).toEqual([["8.8.8.8", "2606:4700:4700::1111"], ["192.168.10.2", "100.64.10.1", "fd7a:115c:a1e0::1"], false, true, true]);
+    const noTs = { eth0: snap.eth0, utun4: snap.utun4, ppp0: [ifa("100.128.0.1")], lo: [ifa("100.64.10.1", true), ifa("fd7a:115c:a1e0::1", true)] };
+    eq([
+      E.collectDevicePublicIps(snap), selectDeviceNetworkIps(fallbackNetworkInterfaces("linux", snap)),
+      E.hasSystemTailscaleInterface(noTs), E.hasSystemTailscaleInterface({ tailscale0: [ifa("100.64.10.1")] }),
+      E.hasSystemTailscaleInterface({ utun7: [ifa("fd7a:115c:a1e0::1")] }),
+    ], [["8.8.8.8", "2606:4700:4700::1111"], ["192.168.10.2", "100.64.10.1", "fd7a:115c:a1e0::1"], false, true, true]);
 
     const { server, listen } = mockListener();
-    const ing = new PublicIngressManager();
-    registerCleanup(() => ing.stop());
-    const [h1, h2] = [vi.fn<(i: PublicIngressConnection) => void>(), vi.fn<(i: PublicIngressConnection) => void>()];
+    const ing = new E.PublicIngressManager();
+    clean(() => ing.stop());
+    const [h1, h2] = [vi.fn<(i: E.PublicIngressConnection) => void>(), vi.fn<(i: E.PublicIngressConnection) => void>()];
     await ing.setRelayHandler(h1, { maxPerIpConnections: 1 });
-    expect(createServer).not.toHaveBeenCalled();
+    is(calls(createServer), 0);
     await ing.ensureListening(7790);
-    expect(listen.mock.calls[0]?.[0]).toMatchObject({ port: 7790 });
-
-    const push = (buf?: Buffer) => {
+    has(listen.mock.calls[0]?.[0], { port: 7790 });
+    const push = (b?: Buffer) => {
       const s = new MemClient();
       server.emit("connection", s);
-      if (buf) s.push(buf);
+      if (b) s.push(b);
       return s;
     };
-    const bad = push(Buffer.from("plain!"));
-    await vi.waitFor(() => expect(bad.destroyed).toBe(true));
-
+    const bad = push(buf("plain!"));
+    await waitIs(() => bad.destroyed, true);
     const c = push(hello.subarray(0, 3));
-    await turn();
-    expect([h1.mock.calls.length, push().destroyed]).toEqual([0, true]);
-
+    eq(await afterTurn(() => [calls(h1), push().destroyed]), [0, true]);
     await ing.setRelayHandler(h2);
-    const tail = Buffer.from("coalesced bytes");
+    const tail = buf("coalesced bytes");
     c.push(Buffer.concat([hello.subarray(3), tail]));
-    await vi.waitFor(() => expect(h2).toHaveBeenCalledOnce());
+    await waitIs(() => calls(h2), 1);
     const inc = h2.mock.calls[0]![0];
-    expect([h1.mock.calls.length, inc.clientSocket, inc.remoteKey, inc.initialBuffer, c.isPaused()])
-      .toEqual([0, c, "192.0.2.17", Buffer.concat([hello, tail]), true]);
-    c.push(Buffer.from("later"));
-    await turn();
-    expect([h2.mock.calls.length, c.read()]).toEqual([1, Buffer.from("later")]);
+    eq([calls(h1), inc.clientSocket, inc.remoteKey, inc.initialBuffer, c.isPaused()], [0, c, "192.0.2.17", Buffer.concat([hello, tail]), true]);
+    c.push(buf("later"));
+    eq(await afterTurn(() => [calls(h2), c.read()]), [1, buf("later")]);
     c.destroy();
-    await turn();
-    inc.release();
+    await afterTurn(() => inc.release());
 
     const busy = new EventEmitter();
-    createServer.mockReturnValueOnce(Object.assign(busy, {
-      listen: () => busy.emit("error", Object.assign(new Error("busy"), { code: "EADDRINUSE" })),
-    }));
+    createServer.mockReturnValueOnce(Object.assign(busy, { listen: () => busy.emit("error", Object.assign(new Error("busy"), { code: "EADDRINUSE" })) }));
     await expect(ing.setRelayHandler(vi.fn(), { listenPort: 7791 })).rejects.toMatchObject({ code: "public_port_in_use" });
-    expect(ing.listenPort).toBe(7790);
+    is(ing.listenPort, 7790);
     push(hello);
-    await vi.waitFor(() => expect(h2).toHaveBeenCalledTimes(2));
+    await waitIs(() => calls(h2), 2);
 
     const l2 = mockListener().listen;
-    const ing2 = new PublicIngressManager();
-    registerCleanup(() => ing2.stop());
+    const ing2 = new E.PublicIngressManager();
+    clean(() => ing2.stop());
     await ing2.releaseIdleListener();
-    expect(l2).not.toHaveBeenCalled();
-    await ing2.setLocalHubTarget({ port: 7791, listenPort: 7790, expectedSpkiSHA256: "a".repeat(64) });
+    is(calls(l2), 0);
+    await ing2.setLocalHubTarget({ port: 7791, listenPort: 7790, expectedSpkiSHA256: pin });
     await ing2.releaseIdleListener();
-    expect(ing2.mode).toBe("local-hub");
+    is(ing2.mode, "local-hub");
     ing2.clearLocalHubTarget();
     const relayFn = vi.fn();
-    const rel = ing2.releaseIdleListener();
-    const handoff = ing2.setRelayHandler(relayFn, { listenPort: 7790 });
+    const pair = Promise.all([ing2.releaseIdleListener(), ing2.setRelayHandler(relayFn, { listenPort: 7790 })]);
     ing2.clearLocalHubTarget();
-    await Promise.all([rel, handoff]);
+    await pair;
     await ing2.releaseIdleListener();
-    expect([ing2.ownsRelayHandler(relayFn), ing2.listenPort, l2.mock.calls.length]).toEqual([true, 7790, 1]);
+    eq([ing2.ownsRelayHandler(relayFn), ing2.listenPort, calls(l2)], [true, 7790, 1]);
     ing2.clearTarget(relayFn);
     await ing2.releaseIdleListener();
-    expect(ing2.isListening()).toBe(false);
+    is(ing2.isListening(), false);
   });
 
-  it("multiplexes streams with flow control, high-water priority, isolation, and timers", async () => {
-    const f1 = muxFix();
-    const init = Buffer.concat([hello, Buffer.from("already read")]);
-    const { client, released } = f1.accept(init);
+  it("multiplexes streams with flow control, priority & timers", async () => {
+    const { wire: w1, accept: a1 } = muxFix();
+    const init = Buffer.concat([hello, buf("already read")]);
+    const { client, released } = a1(init);
     const body = Buffer.alloc(win0 + 19, 0xd3);
     const all = Buffer.concat([init, body]);
-    client.push(body);
-    client.push(null);
-    const id = await f1.wire.openId();
-    expect(f1.wire.frames(F.DATA)).toHaveLength(0);
-    f1.wire.rx(F.OPEN_OK, id, u32(win0));
-    await vi.waitFor(() => expect(f1.wire.dataOf(id).length).toBe(win0));
-    expect([
-      f1.wire.dataOf(id).equals(all.subarray(0, win0)),
-      f1.wire.frames(F.DATA, id).every((f) => f.payload.length <= MAX_F),
-      f1.wire.frames(F.FIN, id).length,
-    ]).toEqual([true, true, 0]);
-    f1.wire.rx(F.WINDOW_UPDATE, id, u32(7));
-    await vi.waitFor(() => expect(f1.wire.dataOf(id).length).toBe(win0 + 7));
-    expect(f1.wire.frames(F.FIN, id)).toHaveLength(0);
-    f1.wire.rx(F.WINDOW_UPDATE, id, u32(all.length - win0 - 7));
-    await vi.waitFor(() => expect(f1.wire.frames(F.FIN, id)).toHaveLength(1));
-    expect([f1.wire.dataOf(id).equals(all), f1.wire.sent.at(-1)?.type]).toEqual([true, F.FIN]);
+    client.feed(body, null);
+    const id = await w1.openId();
+    is(w1.cnt(F.DATA), 0);
+    w1.rx(F.OPEN_OK, id, u32(win0));
+    await waitIs(() => w1.dataOf(id).length, win0);
+    eq([w1.dataOf(id).equals(all.subarray(0, win0)), w1.frames(F.DATA, id).every((f) => f.payload.length <= MAX_F), w1.cnt(F.FIN, id)], [true, true, 0]);
+    w1.rx(F.WINDOW_UPDATE, id, u32(7));
+    await waitIs(() => w1.dataOf(id).length, win0 + 7);
+    is(w1.cnt(F.FIN, id), 0);
+    w1.rx(F.WINDOW_UPDATE, id, u32(all.length - win0 - 7));
+    await waitIs(() => w1.cnt(F.FIN, id), 1);
+    eq([w1.dataOf(id).equals(all), w1.sent.at(-1)?.type], [true, F.FIN]);
     client.blockWrites = true;
-    f1.wire.rx(F.DATA, id, Buffer.from("last reply"));
-    f1.wire.rx(F.FIN, id);
-    await turn();
-    expect(client.destroyed).toBe(false);
+    w1.rxs([F.DATA, id, buf("last reply")], [F.FIN, id]);
+    is(await afterTurn(() => client.destroyed), false);
     client.resumeWrites();
-    await vi.waitFor(() => expect(released).toHaveBeenCalledOnce());
-    expect(outStr(client)).toBe("last reply");
+    await waitIs(() => calls(released), 1);
+    is(outStr(client), "last reply");
 
-    const f2 = muxFix();
-    f2.wire.bufferedAmount = 512 * 1024;
-    const [s1, s2] = [f2.accept(), f2.accept()];
-    const [a, b] = (await f2.wire.openOk(2)) as [number, number];
+    const { wire: w2, accept: a2 } = muxFix();
+    w2.bufferedAmount = 512 * 1024;
+    const [s1, s2] = [a2(), a2()];
+    const [a, b] = (await w2.openOk(2)) as [number, number];
     const bulk = Buffer.alloc(4 * MAX_F);
     s1.client.push(bulk);
-    s2.client.push(Buffer.from("small stream"));
-    f2.wire.rx(F.PING, 0, u32(77));
-    await vi.waitFor(() => expect(f2.wire.frames(F.PONG, 0).map((f) => r32(f.payload))).toEqual([77]));
-    expect(f2.wire.frames(F.DATA)).toHaveLength(0);
-    f2.wire.bufferedAmount = 0;
-    await vi.waitFor(() => expect(f2.wire.dataOf(a).length).toBe(hello.length + bulk.length));
-    const ord = f2.wire.frames(F.DATA).map((f) => f.connId);
-    expect([ord.indexOf(b) >= 0, ord.indexOf(b) < ord.lastIndexOf(a)]).toEqual([true, true]);
-    await vi.waitFor(() => expect(f2.wire.dataOf(b)).toEqual(Buffer.concat([hello, Buffer.from("small stream")])));
+    s2.client.push(buf("small stream"));
+    w2.rx(F.PING, 0, u32(77));
+    await waitEq(() => w2.frames(F.PONG, 0).map((f) => r32(f.payload)), [77]);
+    is(w2.cnt(F.DATA), 0);
+    w2.bufferedAmount = 0;
+    await waitIs(() => w2.dataOf(a).length, hello.length + bulk.length);
+    const ord = w2.frames(F.DATA).map((f) => f.connId);
+    eq([ord.indexOf(b) >= 0, ord.indexOf(b) < ord.lastIndexOf(a)], [true, true]);
+    await waitEq(() => w2.dataOf(b), Buffer.concat([hello, buf("small stream")]));
 
-    const f3 = muxFix();
-    const [slow, fast] = [f3.accept().client, f3.accept().client];
-    const [cA, cB] = (await f3.wire.openOk(2)) as [number, number];
-    const blk = Buffer.alloc(MAX_F, 0xab);
-    const one = Buffer.from("a");
-    f3.wire.rx(F.DATA, cA, one);
+    const { wire: w3, accept: a3 } = muxFix();
+    const [slow, fast] = [a3().client, a3().client];
+    const [cA, cB] = (await w3.openOk(2)) as [number, number];
+    const [blk, one] = [Buffer.alloc(MAX_F, 0xab), buf("a")];
+    w3.rx(F.DATA, cA, one);
     slow.blockWrites = true;
-    for (let i = 0; i < 2; i++) f3.wire.rx(F.DATA, cA, blk);
-    f3.wire.rx(F.DATA, cB, Buffer.from("independent"));
-    await vi.waitFor(() => expect(outStr(fast)).toBe("independent"));
-    expect(f3.wire.frames(F.WINDOW_UPDATE, cA)).toHaveLength(0);
-    for (let i = 2; i < 6; i++) f3.wire.rx(F.DATA, cA, blk);
-    const grants = () => f3.wire.frames(F.WINDOW_UPDATE, cA).map((f) => r32(f.payload));
-    expect(grants()).toEqual([1]);
+    w3.rxs([F.DATA, cA, blk], [F.DATA, cA, blk], [F.DATA, cB, buf("independent")]);
+    await waitIs(() => outStr(fast), "independent");
+    is(w3.cnt(F.WINDOW_UPDATE, cA), 0);
+    for (let i = 2; i < 6; i++) w3.rx(F.DATA, cA, blk);
+    const grants = () => w3.frames(F.WINDOW_UPDATE, cA).map((f) => r32(f.payload));
+    eq(grants(), [1]);
     slow.resumeWrites();
-    await vi.waitFor(() => expect(grants().reduce((s, n) => s + n, 0)).toBe(1 + 6 * blk.length));
-    expect(Buffer.concat(slow.output).equals(Buffer.concat([one, ...Array<Buffer>(6).fill(blk)]))).toBe(true);
+    await waitIs(() => grants().reduce((s, n) => s + n, 0), 1 + 6 * blk.length);
+    is(Buffer.concat(slow.output).equals(Buffer.concat([one, ...Array<Buffer>(6).fill(blk)])), true);
 
     fakeClock();
-    const f4 = muxFix();
-    const [openAt, waitC, halfC] = [Date.now() + 5_000, f4.accept().client, f4.accept().client];
-    const [tA, tB] = await Promise.all([f4.wire.openId(), f4.wire.openId(1)]);
-    f4.wire.rx(F.OPEN_OK, tB, u32(win0));
+    const { wire: w4, accept: a4 } = muxFix();
+    const [openAt, waitC, halfC] = [Date.now() + 5_000, a4().client, a4().client];
+    const [tA, tB] = await Promise.all([w4.openId(), w4.openId(1)]);
     const halfAt = Date.now() + 15_000;
-    f4.wire.rx(F.FIN, tB);
-    await adv(openAt - Date.now() - 1);
-    expect(waitC.destroyed).toBe(false);
-    await adv(1);
-    expect([waitC.destroyed, f4.wire.frames(F.RST, tA).map((f) => r32(f.payload))]).toEqual([true, [4]]);
-    f4.wire.rx(F.OPEN_OK, tA, u32(win0));
-    await adv(halfAt - Date.now() - 1);
-    expect(halfC.destroyed).toBe(false);
-    await adv(1);
-    expect([halfC.destroyed, f4.wire.frames(F.RST, tB).map((f) => r32(f.payload)), f4.wire.frames(F.DATA, tA).length, f4.wire.readyState])
-      .toEqual([true, [4], 0, WebSocket.OPEN]);
+    w4.rxs([F.OPEN_OK, tB, u32(win0)], [F.FIN, tB]);
+    is(await at(openAt - Date.now() - 1, () => waitC.destroyed), false);
+    eq(await at(1, () => [waitC.destroyed, w4.rsts(tA)]), [true, [4]]);
+    w4.rx(F.OPEN_OK, tA, u32(win0));
+    is(await at(halfAt - Date.now() - 1, () => halfC.destroyed), false);
+    eq(await at(1, () => [halfC.destroyed, w4.rsts(tB), w4.cnt(F.DATA, tA), w4.readyState]), [true, [4], 0, WebSocket.OPEN]);
 
-    const f5 = muxFix();
-    const [p1, p2] = [f5.accept(), f5.accept()];
-    const [x] = (await f5.wire.openOk(2)) as [number, number];
-    await adv(10_000);
-    f5.wire.rx(F.DATA, x, Buffer.from("active"));
-    await adv(19_999);
-    expect(f5.wire.frames(F.PING, 0)).toHaveLength(0);
-    await adv(1_001);
-    expect(f5.wire.frames(F.PING, 0)).toHaveLength(1);
-    await adv(13_000);
-    expect(p1.client.destroyed).toBe(false);
+    const { wire: w5, mux: m5, accept: a5 } = muxFix();
+    const [p1, p2] = [a5(), a5()];
+    const [x] = (await w5.openOk(2)) as [number, number];
+    await at(10_000, () => w5.rx(F.DATA, x, buf("active")));
+    is(await at(19_999, () => w5.cnt(F.PING, 0)), 0);
+    is(await at(1_001, () => w5.cnt(F.PING, 0)), 1);
+    is(await at(13_000, () => p1.client.destroyed), false);
     await adv(2_000);
-    await turn();
-    f5.mux.close();
-    f5.wire.close();
-    expect([p1.client.destroyed, p2.client.destroyed, p1.released.mock.calls.length, p2.released.mock.calls.length])
-      .toEqual([true, true, 1, 1]);
+    await afterTurn(() => m5.close());
+    w5.close();
+    eq([p1.client.destroyed, p2.client.destroyed, calls(p1.released), calls(p2.released)], [true, true, 1, 1]);
   });
 
-  it("transfers port on promotion, isolates epochs/leases, and falls back/recovers direct TCP", async () => {
+  it("handles promotion, epochs/leases & TCP fallback/recovery", async () => {
     const wire = new MemTunnel();
     dialTunnel.mockReturnValue(wire);
     const r1 = await startRelay([], 60_000);
@@ -399,32 +355,27 @@ describe("public ingress, relay mux, and relay server", () => {
     const target = { port: 8443, listenPort: 7790, expectedSpkiSHA256: "b".repeat(64) };
     probe.mockRejectedValueOnce(new Error("Wrong SPKI"));
     await expect(r1.ingress.setLocalHubTarget(target)).rejects.toThrow("Wrong SPKI");
-    expect(r1.ingress.mode).toBe("relay");
-    let okTls!: () => void;
-    probe.mockImplementationOnce(() => new Promise<void>((r) => (okTls = r)));
+    is(r1.ingress.mode, "relay");
+    const okTls = createDeferred();
+    probe.mockReturnValueOnce(okTls.promise);
     const inst = r1.ingress.setLocalHubTarget(target);
-    await turn();
-    const c = r1.dial();
+    const c = await afterTurn(() => r1.dial());
     await wire.openOk();
-    expect(c.destroyed).toBe(false);
-    okTls();
+    is(c.destroyed, false);
+    okTls.resolve();
     await inst;
     expect(probe).toHaveBeenCalledWith({ host: "127.0.0.1", port: 8443 }, target.expectedSpkiSHA256, expect.any(AbortSignal));
-    expect([r1.ingress.mode, r1.ingress.listenPort, r1.listen.mock.calls.length, wire.readyState, c.destroyed])
-      .toEqual(["local-hub", 7790, 1, WebSocket.CLOSED, true]);
-    await r1.relay.close();
-    await r1.ingress.stop();
+    eq([r1.ingress.mode, r1.ingress.listenPort, calls(r1.listen), wire.readyState, c.destroyed], ["local-hub", 7790, 1, WebSocket.CLOSED, true]);
+    await r1.stop();
 
     fakeClock();
     dialTunnel.mockReset().mockReturnValue(new MemTunnel());
     const r2 = await startRelay([], 3_000);
     await r2.relay.handOffToHub();
-    await adv(3_001);
-    expect([r2.ingress.mode, r2.ingress.isListening(), r2.dial().destroyed]).toEqual(["stopped", true, true]);
+    eq(await at(3_001, () => [r2.ingress.mode, r2.ingress.isListening(), r2.dial().destroyed]), ["stopped", true, true]);
     await r2.ingress.setLocalHubTarget(target);
-    expect([r2.ingress.mode, r2.listen.mock.calls.length]).toEqual(["local-hub", 1]);
-    await r2.relay.close();
-    await r2.ingress.stop();
+    eq([r2.ingress.mode, calls(r2.listen)], ["local-hub", 1]);
+    await r2.stop();
 
     const [old, next] = [new MemTunnel(), new MemTunnel()];
     dialTunnel.mockReset().mockReturnValueOnce(old).mockReturnValueOnce(next);
@@ -433,27 +384,22 @@ describe("public ingress, relay mux, and relay server", () => {
     const c1 = r3.dial();
     const [a] = (await old.openOk()) as [number];
     old.close();
-    await turn();
-    expect(c1.destroyed).toBe(true);
-    await adv(1_000);
-    const epochs = dialTunnel.mock.calls.map(([, o]) => new Headers(o.headers).get("x-kulo-relay-epoch"));
-    expect([dialTunnel.mock.calls.length, Boolean(epochs[0]), Boolean(epochs[1]), epochs[1] !== epochs[0]])
-      .toEqual([2, true, true, true]);
+    is(await afterTurn(() => c1.destroyed), true);
+    const epochs = await at(1_000, () => dialTunnel.mock.calls.map(([, o]) => new Headers(o.headers).get("x-kulo-relay-epoch")));
+    eq([calls(dialTunnel), Boolean(epochs[0]), Boolean(epochs[1]), epochs[1] !== epochs[0]], [2, true, true, true]);
     next.emit("open");
     const c2 = r3.dial();
     const [b] = (await next.openOk()) as [number];
     old.rx(F.RST, a, u32(2));
-    next.rx(F.DATA, b, Buffer.from("new epoch"));
-    expect([b, outStr(c2)]).toEqual([a, "new epoch"]);
-    expect(r3.reports.at(-1)).toMatchObject({ state: "listening", backhaulMode: "ws-relay", activeConnections: 1 });
+    next.rx(F.DATA, b, buf("new epoch"));
+    eq([b, outStr(c2)], [a, "new epoch"]);
+    has(r3.last()!, { state: "listening", backhaulMode: "ws-relay", activeConnections: 1 });
     await adv(r3.leaseExpiresAt - Date.now());
-    await turn();
-    expect(r3.reports.at(-1)).toMatchObject({ state: "stopped", activeConnections: 1 });
-    expect([r3.dial().destroyed, c2.destroyed]).toEqual([true, false]);
-    next.rx(F.DATA, b, Buffer.from(" tail"));
-    expect(outStr(c2)).toBe("new epoch tail");
-    await adv(15_000);
-    expect([c2.destroyed, r3.ingress.isListening(), r3.reports.at(-1)?.activeConnections]).toEqual([true, false, 0]);
+    has(await afterTurn(() => r3.last()!), { state: "stopped", activeConnections: 1 });
+    eq([r3.dial().destroyed, c2.destroyed], [true, false]);
+    next.rx(F.DATA, b, buf(" tail"));
+    is(outStr(c2), "new epoch tail");
+    eq(await at(15_000, () => [c2.destroyed, r3.ingress.isListening(), r3.last()?.activeConnections]), [true, false, 0]);
     await r3.relay.close();
 
     const w4 = new MemTunnel();
@@ -463,155 +409,141 @@ describe("public ingress, relay mux, and relay server", () => {
     dialTcp.mockImplementation(() => {
       const s = new MemClient();
       up.push(s);
-      return s.asSocket();
+      return s;
     });
     const hub = { host: "192.168.10.2", port: 8443, transport: "lan" as const };
     const r4 = await startRelay([hub], 90_000);
-    expect(probe.mock.calls[0]?.slice(0, 2)).toEqual([expect.objectContaining({ host: hub.host, port: hub.port }), "a".repeat(64)]);
+    eq(probe.mock.calls[0]?.slice(0, 2), [expect.objectContaining({ host: hub.host, port: hub.port }), pin]);
     const failDial = async () => {
       const i = up.length;
       r4.dial();
-      await turn();
-      up[i]!.emit("error", new Error("fail"));
+      await afterTurn(() => up[i]!.emit("error", new Error("fail")));
       await turn();
     };
     await failDial();
-    expect(r4.reports.at(-1)?.backhaulMode).toBe("direct-tcp");
+    is(r4.last()?.backhaulMode, "direct-tcp");
     const recAt = Date.now() + 30_000;
     await failDial();
     w4.emit("open");
-    expect([dialTunnel.mock.calls.length, r4.reports.at(-1)?.backhaulMode]).toEqual([1, "ws-relay"]);
+    eq([calls(dialTunnel), r4.last()?.backhaulMode], [1, "ws-relay"]);
     await w4.openOk(2);
-    await vi.waitFor(() => expect(w4.frames(F.DATA).map((f) => Buffer.from(f.payload))).toEqual([hello, hello]));
-    expect(up.every((s) => s.output.length === 0)).toBe(true);
-
-    await adv(recAt - Date.now());
-    expect([probe.mock.calls.length, r4.reports.at(-1)?.backhaulMode]).toEqual([2, "direct-tcp"]);
+    await waitEq(() => w4.frames(F.DATA).map((f) => buf(f.payload)), [hello, hello]);
+    is(up.every((s) => s.output.length === 0), true);
+    eq(await at(recAt - Date.now(), () => [calls(probe), r4.last()?.backhaulMode]), [2, "direct-tcp"]);
     const pfx = Buffer.concat([hello, Buffer.alloc(MAX_F - hello.length)]);
     const cli = r4.dial(pfx);
-    await turn();
-    const rec = up[2]!;
+    const rec = await afterTurn(() => up[2]!);
     rec.blockWrites = true;
-    const later = Buffer.from("after ClientHello");
+    const later = buf("after ClientHello");
     cli.push(later);
     rec.emit("connect");
-    await turn();
-    expect([rec.output, cli.readableLength]).toEqual([[pfx], later.length]);
+    eq(await afterTurn(() => [rec.output, cli.readableLength]), [[pfx], later.length]);
     rec.resumeWrites();
-    await turn();
-    expect(Buffer.concat(rec.output).equals(Buffer.concat([pfx, later]))).toBe(true);
+    is(await afterTurn(() => Buffer.concat(rec.output).equals(Buffer.concat([pfx, later]))), true);
   });
 });
 
 describe("public endpoint probe & EnvManager relay control", () => {
-  const req: HubPublicProbeRequest = {
-    requestId: "probe-1", configRevision: 2, hubId: "primary", origin: "https://edge.example:7790",
-    probeNonce: "test-challenge", expectedSpkiSHA256: "ab".repeat(32), timeoutMs: 5_000,
+  const spki = "ab".repeat(32);
+  const req: P.HubPublicProbeRequest = {
+    requestId: "probe-1", configRevision: 2, hubId: "primary",
+    origin: "https://edge.example:7790", probeNonce: "test-challenge", expectedSpkiSHA256: spki, timeoutMs: 5_000,
   };
-  const regEnv = (mgr: EnvManager, envId: string, publicIps: string[] = []): MemEnvWs => {
+  const regEnv = (mgr: E.EnvManager, envId: string, publicIps: string[] = []): MemEnvWs => {
     const ws = new MemEnvWs();
-    mgr.handleEnvWebSocket(ws as unknown as WebSocket);
-    ws.rx({
-      type: "env.register", envId, token: `test-${envId}`, name: envId, rootDir: "/work",
-      platform: "linux", arch: "x64", capabilities: [PUBLIC_RELAY_CAPABILITY], publicIps,
-    });
+    mgr.handleEnvWebSocket(ws as never);
+    ws.rx({ type: "env.register", envId, token: `test-${envId}`, name: envId, rootDir: "/work", platform: "linux", arch: "x64", capabilities: [P.PUBLIC_RELAY_CAPABILITY], publicIps });
     return ws;
   };
 
-  it("pins vetted DNS IP, blocks private/timeout DNS, excludes self-relay, and binds EnvManager probes", async () => {
-    const sel: LookupAddress = { address: "2606:4700::1111", family: 6 };
-    lookup.mockResolvedValue([sel, { address: "203.0.113.7", family: 4 }]);
-    pinnedFetch.mockImplementation(async (url: URL, init: RequestInit, policy: PinnedTlsOptions) => {
+  it("pins DNS, blocks bad/timeout probes & binds EnvManager", async () => {
+    const [sel, ipv4]: LookupAddress[] = [{ address: "2606:4700::1111", family: 6 }, { address: "203.0.113.7", family: 4 }];
+    lookup.mockResolvedValue([sel, ipv4]);
+    pinnedFetch.mockImplementation(async (url: URL, init: RequestInit, policy: E.PinnedTlsOptions) => {
       const h = new Headers(init.headers);
       const dial = vi.fn();
       policy.lookup!("edge.example", {}, dial);
       policy.lookup!("edge.example", { all: true }, dial);
-      expect([url.href, h.get("X-Kulo-Hub-Id"), h.get("X-Kulo-Probe-Nonce"), policy.expectedSpkiSHA256])
-        .toEqual(["https://edge.example:7790/api/mobile/info", req.hubId, req.probeNonce, req.expectedSpkiSHA256]);
+      eq([url.href, h.get("X-Kulo-Hub-Id"), h.get("X-Kulo-Probe-Nonce"), policy.expectedSpkiSHA256], [
+        "https://edge.example:7790/api/mobile/info", req.hubId, req.probeNonce, spki,
+      ]);
       expect(dial).toHaveBeenNthCalledWith(1, null, sel.address, sel.family);
       expect(dial).toHaveBeenNthCalledWith(2, null, [sel]);
       return Response.json({ hubId: req.hubId, proofHmac: "challenge-proof" });
     });
-    expect(await probePublicEndpoint(req)).toMatchObject({
+    has(await E.probePublicEndpoint(req), {
       requestId: req.requestId, configRevision: req.configRevision, origin: req.origin,
       ok: true, proofHmac: "challenge-proof", resolvedIp: sel.address, addressFamily: "ipv6", rttMs: expect.any(Number),
     });
     expect(lookup).toHaveBeenCalledExactlyOnceWith("edge.example", { all: true, verbatim: true });
 
+    const badErr = { ok: false, error: expect.any(String) };
+    for (const body of [{ hubId: "another", proofHmac: "challenge-proof" }, { hubId: "primary" }]) {
+      lookup.mockResolvedValue([ipv4]);
+      pinnedFetch.mockResolvedValue(Response.json(body));
+      has(await E.probePublicEndpoint(req), badErr);
+    }
     pinnedFetch.mockClear();
-    lookup.mockResolvedValue([{ address: "203.0.113.7", family: 4 }, { address: "::ffff:127.0.0.1", family: 6 }]);
-    expect([await probePublicEndpoint(req), pinnedFetch.mock.calls.length])
-      .toEqual([expect.objectContaining({ ok: false, error: expect.any(String) }), 0]);
+    lookup.mockResolvedValue([ipv4, { address: "::ffff:127.0.0.1", family: 6 }]);
+    eq([await E.probePublicEndpoint(req), calls(pinnedFetch)], [expect.objectContaining(badErr), 0]);
 
     vi.useFakeTimers();
-    let finish!: (rows: LookupAddress[]) => void;
-    lookup.mockReturnValue(new Promise<LookupAddress[]>((r) => (finish = r)));
-    const timed = probePublicEndpoint(req);
-    await adv(req.timeoutMs);
-    expect(await timed).toMatchObject({ ok: false, error: expect.any(String) });
-    finish([{ address: "203.0.113.7", family: 4 }]);
+    const dnsDef = createDeferred<LookupAddress[]>();
+    lookup.mockReturnValue(dnsDef.promise);
+    const timed = E.probePublicEndpoint(req);
+    has(await at(req.timeoutMs, () => timed), badErr);
+    dnsDef.resolve([ipv4]);
     await Promise.resolve();
-    expect(pinnedFetch).not.toHaveBeenCalled();
+    is(calls(pinnedFetch), 0);
 
     const [self, alt] = ["https://self.example:7790", "https://other.example:7790"];
     const selfRelay = { route: "relay" as const, origin: self, relayNodeId: "node" };
-    const cfg: DevicePeerConfig = {
-      version: 1, deviceId: "node", name: "Node", hubUrl: self, rootDir: "/workspace", clientToken: "", envToken: "",
+    const cfg = makePeerConfig({
+      deviceId: "node", name: "Node", hubUrl: self, rootDir: "/workspace", clientToken: "", envToken: "",
       cluster: {
         version: 1, hubId: "group", primaryNodeId: "hub", preferredPrimaryNodeId: "hub", epoch: 1, updatedAt: 0,
-        hubs: [{ nodeId: "hub", name: "Primary", role: "primary", priority: 1, online: true, urls: [self], mobile: { spkiSHA256: req.expectedSpkiSHA256, candidates: [selfRelay] } }],
+        hubs: [{ nodeId: "hub", name: "Primary", role: "primary", priority: 1, online: true, urls: [self], mobile: { spkiSHA256: spki, candidates: [selfRelay] } }],
       },
-    };
-    const eps = createPeerEndpointSelector({ config: cfg, activeHub: new URL(self) });
-    expect([eps.relayControlTarget(), eps.currentPrimaryUrls()]).toEqual([undefined, []]);
-    cfg.hubEndpoints = [selfRelay, { route: "relay", origin: alt, relayNodeId: "other" }];
-    cfg.hubSpkiSHA256 = req.expectedSpkiSHA256;
-    expect([eps.relayControlTarget(), eps.currentPrimaryUrls()]).toEqual([{ origin: alt, spkiSHA256: req.expectedSpkiSHA256 }, [alt]]);
+    });
+    const eps = E.createPeerEndpointSelector({ config: cfg, activeHub: new URL(self) });
+    eq([eps.relayControlTarget(), eps.currentPrimaryUrls()], [undefined, []]);
+    [cfg.hubEndpoints, cfg.hubSpkiSHA256] = [[selfRelay, { route: "relay", origin: alt, relayNodeId: "other" }], spki];
+    eq([eps.relayControlTarget(), eps.currentPrimaryUrls()], [{ origin: alt, spkiSHA256: spki }, [alt]]);
 
-    const mgr = new EnvManager({ hubId: req.hubId, envTokens: { target: "test-target", other: "test-other" } });
-    registerCleanup(() => mgr.close());
-    const rc: HubRelayConfigDirective = {
-      configRevision: req.configRevision, enabled: true, listenPort: 7790, hubId: req.hubId,
-      expectedSpkiSHA256: req.expectedSpkiSHA256, leaseExpiresAt: Date.now() + 300_000,
-      directTargets: [], wsRelayPath: "/ws/relay", maxConnections: 8, maxPerIpConnections: 2,
-    };
-    const meta = { hubSpkiSHA256: req.expectedSpkiSHA256, hubEndpoints: [{ route: "relay" as const, origin: req.origin, relayNodeId: "target" }], relayConfig: rc };
+    const mgr = new E.EnvManager({ hubId: req.hubId, envTokens: { target: "test-target", other: "test-other" } });
+    clean(() => mgr.close());
+    const rc = mkRelayCfg({ configRevision: req.configRevision, hubId: req.hubId, expectedSpkiSHA256: spki, leaseExpiresAt: Date.now() + 300_000, maxPerIpConnections: 2 });
+    const meta = { hubSpkiSHA256: spki, hubEndpoints: [{ route: "relay" as const, origin: req.origin, relayNodeId: "target" }], relayConfig: rc };
     const onSt = vi.fn();
     mgr.setClusterHandlers({ getRegistrationPayload: () => meta, onRelayStatus: onSt });
     const ips = Array.from({ length: 129 }, (_, i) => `8.8.8.${i + 1}`);
     const [target, other] = [regEnv(mgr, "target", ips), regEnv(mgr, "other")];
-    expect([mgr.getEnvDescriptor("target")?.publicIps, target.frames[0], mgr.sendRelayConfig("target", rc), target.frames.at(-1)])
-      .toEqual([ips, expect.objectContaining({ type: "hub.registered", hubId: req.hubId, ...meta }), true, { type: "hub.relay_config", ...rc }]);
+    eq([mgr.getEnvDescriptor("target")?.publicIps, target.frames[0], mgr.sendRelayConfig("target", rc), target.frames.at(-1)], [
+      ips, expect.objectContaining({ type: "hub.registered", hubId: req.hubId, ...meta }), true, { type: "hub.relay_config", ...rc },
+    ]);
     const obs = { configRevision: 1, state: "listening" as const, activeConnections: 0 };
     target.rx({ type: "env.relay_status", ...obs });
     expect(onSt).toHaveBeenCalledExactlyOnceWith("target", obs);
 
     const p = mgr.requestPublicProbe("target", req);
-    expect(target.frames.at(-1)).toEqual({ type: "hub.public_probe", ...req });
+    eq(target.frames.at(-1), { type: "hub.public_probe", ...req });
     const res = { requestId: req.requestId, configRevision: req.configRevision, origin: req.origin, ok: true, proofHmac: "proof" };
     const reply = { type: "env.public_probe_result" as const, ...res };
     other.rx({ ...reply, proofHmac: "wrong-peer" });
-    for (const bad of [{ requestId: "other-id" }, { configRevision: 99 }, { origin: "https://other.example" }]) {
-      target.rx({ ...reply, ...bad });
-    }
+    for (const bad of [{ requestId: "other-id" }, { configRevision: 99 }, { origin: "https://other.example" }]) target.rx({ ...reply, ...bad });
     target.rx(reply);
     await expect(p).resolves.toEqual(res);
 
-    const exp = expect(mgr.requestPublicProbe("target", { ...req, timeoutMs: 43 })).rejects.toThrow(/timed out/i);
-    await adv(43);
-    await exp;
-    const rep = expect(mgr.requestPublicProbe("target", req)).rejects.toThrow(/replaced/i);
+    const probeRej = (re: RegExp, over: Partial<P.HubPublicProbeRequest> = {}) =>
+      expect(mgr.requestPublicProbe("target", { ...req, ...over })).rejects.toThrow(re);
+    const exp = probeRej(/timed out/i, { timeoutMs: 43 });
+    await at(43, () => exp);
+    const rep = probeRej(/replaced/i);
     const cur = regEnv(mgr, "target");
     await rep;
-    const disc = expect(mgr.requestPublicProbe("target", req)).rejects.toThrow(/disconnected/i);
+    const disc = probeRej(/disconnected/i);
     cur.close(1000);
     await disc;
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it.each([{ hubId: "another", proofHmac: "challenge-proof" }, { hubId: "primary" }])("rejects invalid probe body %j", async (body) => {
-    lookup.mockResolvedValue([{ address: "203.0.113.7", family: 4 }]);
-    pinnedFetch.mockResolvedValue(Response.json(body));
-    expect(await probePublicEndpoint(req)).toMatchObject({ ok: false, error: expect.any(String) });
+    is(vi.getTimerCount(), 0);
   });
 });

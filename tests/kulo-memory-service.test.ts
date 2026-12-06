@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels, type Credential, type CredentialStore, type TranscriptContext } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, type Credential, type CredentialStore, type TranscriptContext } from "@earendil-works/pi-ai";
 import { convertMessages } from "@earendil-works/pi-ai/api/openai-completions";
 import { Harness, MemoryStorage, createRegistry, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -11,8 +11,9 @@ import type {
   HindsightMemoryConfig, HindsightProbeResult, MemoryConnectionUpdateRequest,
   MemoryServicePrepareRequest, MemoryServiceSnapshot, TicketRecord,
 } from "@kulo/protocol";
+import { MEMORY_LLM_BRIDGE_FILENAME, MEMORY_LLM_BRIDGE_OWNER, MEMORY_LLM_BRIDGE_PATH } from "@kulo/hub";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
-import { executeHindsightTool, memoryDocumentId, probeHindsightConnection } from "../packages/hub/src/hindsight.js";
+import { executeHindsightTool, memoryDocumentId, probeHindsightConnection, resolveHindsightToken } from "../packages/hub/src/hindsight.js";
 import {
   diagnoseHindsightStartupFailure, HindsightLocalService, HindsightServiceError, type HindsightProcessRunner,
 } from "../packages/hub/src/hindsight-service.js";
@@ -22,15 +23,16 @@ import {
   KuloMemoryService, MemoryServiceDoc, createMemoryServiceExtension, type LocalMemoryExecutor,
 } from "../packages/hub/src/memory-service.js";
 import {
-  KuloSettingsDoc, SettingsUpdateError, applySettingsBlockUpdate,
-  hydrateSettingsFromConfig, toPublicSettingsView, type KuloDurableSettings,
+  KuloSettingsDoc, SettingsUpdateError, applySettingsBlockUpdate, hydrateSettingsFromConfig,
+  normalizeMemoryConfig, rollbackSettingsToSnapshot, toPublicSettingsView, type KuloDurableSettings,
 } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
+import { makeHindsightConfig } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createHubFixture, createScriptedModels, textTurn, toolTurn } from "./helpers/hub-harness.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
-import { registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
+import { createDeferred as deferred, registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
 
 const BG = BACKGROUND_CONTEXT;
 const ROUTER = "router-mem-" + "r".repeat(40);
@@ -53,14 +55,6 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 
 async function hsFx(opts: {
   pending?: boolean;
@@ -426,18 +420,36 @@ describe("Kulo-owned HindsightLocalService & host path", () => {
   });
 });
 
-async function mockHsApi(opts: { loseFirst?: boolean; scoped?: boolean } = {}) {
+type UpstreamFailure = { status: number; path: string; role?: string; method?: string };
+type PageEntry = { id: string; name: string; source_query: string; tags: string[]; body: string };
+
+async function mockHsApi(opts: {
+  loseFirst?: boolean; scoped?: boolean; privateStatus?: number; policy?: boolean;
+  failure?: UpstreamFailure; step6?: boolean; staticRecall?: boolean;
+} = {}) {
   type Item = { content: string; tags: string[]; document_id: string };
   const retained = new Map<string, Item>();
   const writes: Array<Record<string, unknown>> = [];
   const reads: Array<Record<string, unknown>> = [];
+  const requests: Array<{ path: string; role: string; method: string }> = [];
+  const pages = new Map<string, PageEntry>();
+  const invalidated: Array<{ memoryId: string; body: Record<string, unknown> }> = [];
+  const mentalModels = new Map([
+    ["mm-alpha", { id: "mm-alpha", name: "Alpha Model", source_query: "Alpha", content: "Alpha summary", tags: ["project:proj-alpha"] }],
+    ["mm-beta", { id: "mm-beta", name: "Beta Model", source_query: "Beta", content: "Beta summary", tags: ["project:proj-beta"] }],
+  ]);
   const st = { done: false, lost: false, accepts: true };
   const srv = await createMockHttpServer((req) => {
     const tok = req.headers.authorization?.replace("Bearer ", "");
-    const role = !st.accepts ? "anon" : tok === ROUTER ? "router" : tok === WORKER ? "worker" : tok === READ_K ? "read" : "anon";
-    if (role === "anon") return { status: 401, body: {} };
+    const role = !st.accepts ? "anonymous" : tok === ROUTER ? "router" : tok === WORKER ? "worker" : tok === READ_K ? "reader" : "anonymous";
+    requests.push({ path: req.pathname, role, method: req.method });
+    const f = opts.failure;
+    if (f && req.pathname === f.path && (!f.role || role === f.role) && (!f.method || req.method === f.method)) {
+      return { status: f.status, body: {} };
+    }
+    if (role === "anonymous") return { status: 401, body: {} };
     if (req.pathname === "/v1/kulo/access") {
-      if (opts.scoped) return { status: 404, body: {} };
+      if (opts.scoped || opts.policy === false) return { status: 404, body: {} };
       return {
         status: 200,
         body: {
@@ -451,12 +463,29 @@ async function mockHsApi(opts: { loseFirst?: boolean; scoped?: boolean } = {}) {
     }
     if (req.pathname === "/v1/version") return { status: 200, body: { version: "1.2.1" } };
     const shared = req.pathname.includes("/shared-bank/");
-    if ((!shared && role !== "router") || (shared && opts.scoped && role === "router")) return { status: 403, body: {} };
-    if (shared && req.method === "POST" && role !== "worker" && !req.pathname.endsWith("/recall")) return { status: 403, body: {} };
+    const sharedPost = shared && req.method === "POST" && !req.pathname.endsWith("/recall") && !req.pathname.endsWith("/reflect");
+    if (opts.scoped && !shared && role === "reader") return { status: 403, body: {} };
+    if (opts.scoped && shared && role === "router") return { status: 403, body: {} };
+    if (opts.scoped && sharedPost && role === "reader") return { status: 403, body: {} };
+    if (!shared && role === "worker") return { status: opts.privateStatus ?? 403, body: {} };
+    if (!shared && role !== "router") return { status: 403, body: {} };
+    if (sharedPost && role !== "worker") return { status: 403, body: {} };
     if (req.pathname.endsWith("/documents")) return { status: 200, body: { items: [] } };
+    const b = req.text ? req.json<Record<string, unknown>>() : {};
     if (req.pathname.endsWith("/memories/recall")) {
-      const b = req.json<Record<string, unknown>>();
       reads.push(b);
+      if (opts.step6) {
+        return {
+          status: 200,
+          body: {
+            results: [{ id: "m-1", text: "windowed fact", type: "world", document_id: "d-1", tags: b.tags ?? [], chunk_id: "c-1" }],
+            chunks: { "c-1": { text: "verbatim source chunk" } },
+          },
+        };
+      }
+      if (opts.staticRecall) {
+        return { status: 200, body: { results: [{ text: role === "router" ? "private-canary" : "shared-fact" }] } };
+      }
       const tags = (b.tags ?? []) as string[];
       const results = [...retained.values()]
         .filter((x) => tags.every((t) => x.tags.includes(t)))
@@ -464,10 +493,10 @@ async function mockHsApi(opts: { loseFirst?: boolean; scoped?: boolean } = {}) {
       return { status: 200, body: { results } };
     }
     if (req.pathname.endsWith("/memories") && req.method === "POST") {
-      const b = req.json<Record<string, unknown>>();
+      if (opts.staticRecall && !opts.step6) return { status: 404, body: {} };
       writes.push(b);
       const id = String(b.operation_id);
-      if (!retained.has(id)) retained.set(id, (b.items as Item[])[0]!);
+      if (Array.isArray(b.items) && !retained.has(id)) retained.set(id, (b.items as Item[])[0]!);
       if (opts.loseFirst && !st.lost) {
         st.lost = true;
         req.raw.socket.destroy();
@@ -478,14 +507,43 @@ async function mockHsApi(opts: { loseFirst?: boolean; scoped?: boolean } = {}) {
     if (req.pathname.includes("/operations/")) {
       return { status: 200, body: { operation_id: req.pathname.split("/").at(-1), status: st.done ? "completed" : "processing" } };
     }
+    if (!opts.step6) return { status: 404, body: {} };
+    const tail = decodeURIComponent(req.pathname.split("/").at(-1)!);
+    if (/\/private-bank\/memories\/[^/]+$/.test(req.pathname) && req.method === "PATCH") {
+      invalidated.push({ memoryId: tail, body: b });
+      return { id: tail, state: b.state };
+    }
+    if (req.pathname.endsWith("/pages") && req.method === "POST") {
+      const id = `page-${pages.size + 1}`;
+      const entry: PageEntry = {
+        id, name: String(b.name), source_query: String(b.source_query),
+        tags: Array.isArray(b.tags) ? (b.tags as string[]) : [], body: `Synthesized ${String(b.name)}`,
+      };
+      pages.set(id, entry);
+      return { status: 201, body: entry };
+    }
+    if (/\/pages\/nodes\/[^/]+$/.test(req.pathname) && req.method === "PATCH") {
+      const existing = pages.get(tail);
+      if (!existing) return { status: 404, body: {} };
+      if (typeof b.name === "string") existing.name = b.name;
+      if (Array.isArray(b.tags)) existing.tags = b.tags as string[];
+      return { status: 200, body: existing };
+    }
+    if (/\/pages\/[^/]+$/.test(req.pathname) && req.method === "GET" && !req.pathname.endsWith("/pages/tree") && !req.pathname.endsWith("/pages/search")) {
+      const existing = pages.get(tail);
+      return existing ? { status: 200, body: existing } : { status: 404, body: {} };
+    }
+    if (req.pathname.endsWith("/mental-models") && req.method === "GET") return { items: [...mentalModels.values()] };
+    if (req.pathname.endsWith("/mental-models") && req.method === "POST") {
+      return { status: 201, body: { id: "mm-priv-1", name: b.name, source_query: b.source_query } };
+    }
+    if (/\/mental-models\/[^/]+$/.test(req.pathname) && req.method === "GET") {
+      return mentalModels.get(tail) ?? { status: 404, body: {} };
+    }
     return { status: 404, body: {} };
   });
-  const config: HindsightMemoryConfig = {
-    enabled: true, endpoint: srv.url, endpoints: [], caCertPem: "", routerApiKey: ROUTER, workerApiKey: WORKER,
-    routerApiKeyEnv: "", workerApiKeyEnv: "", authFile: "", autoAttachTopLevelRouters: false,
-    banks: { private: "private-bank", shared: "shared-bank" },
-  };
-  return { srv, config, writes, reads, retained, st };
+  const config = makeHindsightConfig(srv.url, { routerApiKey: ROUTER, workerApiKey: WORKER });
+  return { srv, endpoint: srv.origin, config, writes, reads, retained, st, requests, pages, invalidated };
 }
 
 async function lifeApp(config: HindsightMemoryConfig, storage: Storage = new MemoryStorage()) {
@@ -1072,5 +1130,317 @@ describe("KuloMemoryService direct connection, custody & HTTP management", () =>
     expect((await post("/connection", { expectedRevision: rn, enabled: true, connection: other, routerApiKey: "" })).status).toBe(400);
     expect((await post("/connection", { expectedRevision: rn, enabled: true, connection: other, routerApiKey: HUB_TEST_ADMIN_TOKEN })).status).toBe(400);
     expect(up.srv.requests).toHaveLength(r0);
+  });
+});
+
+const WORKER_CALLER = { role: "worker" as const, conversationId: "worker", ticketId: "T-1" };
+const ROUTER_CALLER = { role: "router" as const, conversationId: "root" };
+const secMem = (patch: Partial<HindsightMemoryConfig> = {}): HindsightMemoryConfig => makeHindsightConfig("http://127.0.0.1:9", {
+  routerApiKey: ROUTER, workerApiKey: WORKER,
+  routerApiKeyEnv: "KULO_MEMORY_TEST_ROUTER", workerApiKeyEnv: "KULO_MEMORY_TEST_WORKER", ...patch,
+});
+const secSettings = (value = secMem()): KuloDurableSettings => ({
+  initialized: true, rolesMigratedV2: true, rolesMigratedV3: true, globalRevision: 1,
+  revisions: { presentation: 1, executor: 1, roles: 1, model: 1, identity: 1, memory: 1 },
+  presentation: { agentName: "Kulo", workbenchName: "Table" },
+  executor: { paused: false, maxConcurrentWorkers: 1, maxSubagentsPerTicket: 1, watchdogMinutes: 0 },
+  roles: {},
+  model: { baseUrl: "http://127.0.0.1:9/v1", apiMode: "openai-completions", defaultModel: "", thinkingLevel: "off", customProviders: [] },
+  identity: { directory: "", directoryRevision: 1 },
+  memory: value, expression: null, snapshots: [],
+});
+const upstream = (opts: Omit<Parameters<typeof mockHsApi>[0], "staticRecall"> = {}) =>
+  mockHsApi({ staticRecall: true, ...opts });
+const secRecall = (
+  config: HindsightMemoryConfig,
+  caller: typeof WORKER_CALLER | typeof ROUTER_CALLER = WORKER_CALLER,
+  bank: "private" | "shared" = "shared",
+) => executeHindsightTool({ toolName: "hindsight_recall", args: { query: "fact" }, config, caller, bank });
+const hasRecall = (reqs: Array<{ path: string }>) => reqs.some((r) => r.path.endsWith("/memories/recall"));
+
+describe("separate memory credentials", () => {
+  it("migrates legacy keys to Router only, clears identities cleanly, and rejects identical or cross-origin credentials", () => {
+    stubEnv({ KULO_HINDSIGHT_API_KEY: ROUTER });
+    const legacy = secMem();
+    delete legacy.routerApiKey;
+    delete legacy.workerApiKey;
+    const raw = { ...legacy, apiKey: ROUTER, apiKeyEnv: "KULO_LEGACY_TEST_MEMORY" };
+    const normalized = normalizeMemoryConfig(raw);
+    expect([resolveHindsightToken(normalized, "router"), resolveHindsightToken(normalized, "worker")]).toEqual([ROUTER, undefined]);
+    const view = JSON.stringify(toPublicSettingsView(secSettings(raw), "/test/identity"));
+    for (const bad of [ROUTER, WORKER, '"apiKey"']) expect(view).not.toContain(bad);
+
+    stubEnv({ KULO_MEMORY_TEST_WORKER: WORKER });
+    const doc1 = secSettings();
+    applySettingsBlockUpdate(doc1, "memory", 1, {
+      ...doc1.memory, enabled: false, routerApiKey: "", workerApiKey: "", clearWorkerApiKey: true,
+    });
+    expect([resolveHindsightToken(doc1.memory, "worker"), resolveHindsightToken(doc1.memory, "router")]).toEqual([undefined, ROUTER]);
+    hydrateSettingsFromConfig(doc1, resolveHubConfig({ memory: secMem() }));
+    expect([resolveHindsightToken(doc1.memory, "worker"), toPublicSettingsView(doc1, "/test/identity").blocks.memory.hasWorkerApiKey])
+      .toEqual([undefined, false]);
+
+    const doc2 = secSettings();
+    const pub2 = toPublicSettingsView(doc2, "/test/identity").blocks.memory.value;
+    applySettingsBlockUpdate(doc2, "memory", 1, { ...pub2, banks: { private: "private-bank", shared: "shared-bank" } });
+    expect([doc2.memory.routerApiKey, doc2.memory.workerApiKey]).toEqual([ROUTER, WORKER]);
+    expect(() => applySettingsBlockUpdate(doc2, "memory", 2, { ...doc2.memory, workerApiKey: ROUTER })).toThrow("必须不同");
+    expect(doc2.revisions.memory).toBe(2);
+  });
+
+  it("blocks cross-origin credential forwarding, startup hydration, and settings rollback revival", () => {
+    stubEnv({ KULO_MEMORY_TEST_ROUTER: ROUTER, KULO_MEMORY_TEST_WORKER: WORKER });
+    const doc1 = secSettings();
+    const payload = toPublicSettingsView(doc1, "/test/identity").blocks.memory.value;
+    expect(() => applySettingsBlockUpdate(doc1, "memory", 1, { ...payload, endpoint: "http://127.0.0.1:10" })).toThrow("重新填写");
+    expect(doc1.memory.endpoint).toBe("http://127.0.0.1:9");
+    applySettingsBlockUpdate(doc1, "memory", 1, { ...payload, enabled: false, endpoint: "http://127.0.0.1:10" });
+    expect([resolveHindsightToken(doc1.memory, "router"), resolveHindsightToken(doc1.memory, "worker")]).toEqual([undefined, undefined]);
+
+    const savedRouter = "saved-origin-router-key-00000000000001";
+    const doc2 = secSettings(secMem({ routerApiKey: savedRouter, workerApiKey: undefined }));
+    hydrateSettingsFromConfig(
+      doc2,
+      resolveHubConfig({ memory: secMem({ endpoint: "http://127.0.0.1:10", routerApiKey: undefined, workerApiKey: undefined }) }),
+    );
+    expect([resolveHindsightToken(doc2.memory, "router"), resolveHindsightToken(doc2.memory, "worker"), doc2.memory.endpoint])
+      .toEqual([savedRouter, undefined, "http://127.0.0.1:9"]);
+
+    const doc3 = secSettings(secMem({ routerApiKey: undefined, workerApiKey: undefined }));
+    applySettingsBlockUpdate(doc3, "presentation", 1, { agentName: "Changed", workbenchName: "Table" });
+    rollbackSettingsToSnapshot(doc3, 2, 2, secMem({ endpoint: "http://127.0.0.1:10" }));
+    expect([resolveHindsightToken(doc3.memory, "router"), resolveHindsightToken(doc3.memory, "worker")]).toEqual([undefined, undefined]);
+  });
+});
+
+describe("verified Hindsight endpoints", () => {
+  it.each([500, 503, 429])("falls back on a temporary policy response without weakening full probe (%i)", async (status) => {
+    const primary = await upstream({ failure: { path: "/v1/kulo/access", status } });
+    const backup = await upstream();
+    const cfg = secMem({ endpoint: primary.endpoint, endpoints: [backup.endpoint] });
+    expect(await probeHindsightConnection(cfg)).toMatchObject({ healthy: false, isolationVerified: false, activeEndpoint: backup.endpoint });
+    const read = await secRecall(cfg);
+    expect([read.isError, hasRecall(primary.requests), hasRecall(backup.requests)]).toEqual([undefined, false, true]);
+    expect(read.text).toContain("shared-fact");
+  });
+
+  it.each([
+    ["kulo", "worker", "shared", "/v1/default/banks/private-bank/documents", "worker"],
+    ["scoped", "worker", "shared", "/v1/default/banks/shared-bank/documents", "worker"],
+    ["scoped", "worker", "shared", "/v1/default/banks/private-bank/documents", "worker"],
+    ["scoped", "worker", "shared", "/v1/default/banks/private-bank/memories", "worker"],
+    ["scoped", "router", "private", "/v1/default/banks/shared-bank/memories", "reader"],
+    ["private-only", "router", "private", "/v1/default/banks/private-bank/documents", "router"],
+    ["private-only", "router", "private", "/v1/default/banks/private-bank/documents", "anonymous"],
+  ] as const)("falls back when %s/%s verification is 503 at %s", async (mode, role, bank, failPath, failRole) => {
+    const primary = await upstream({ scoped: mode === "scoped", failure: { path: failPath, role: failRole, status: 503 } });
+    const backup = await upstream({ scoped: mode === "scoped" });
+    const cfg = secMem({ accessMode: mode, endpoint: primary.endpoint, endpoints: [backup.endpoint], sharedReadApiKey: READ_K });
+    const read = await secRecall(cfg, role === "worker" ? WORKER_CALLER : ROUTER_CALLER, bank);
+    expect([read.isError, hasRecall(primary.requests), hasRecall(backup.requests)]).toEqual([undefined, false, true]);
+    expect(read.text).toContain(role === "worker" ? "shared-fact" : "private-canary");
+  });
+
+  it.each([401, 403, 404, 200])("does not hide an invalid primary policy by falling back (%i)", async (status) => {
+    const primary = await upstream({ failure: { path: "/v1/kulo/access", status } });
+    const backup = await upstream();
+    const res = await secRecall(secMem({ endpoint: primary.endpoint, endpoints: [backup.endpoint] }));
+    expect([res.isError, backup.requests.length]).toEqual([true, 0]);
+    expect(res.text).toContain(status === 401 || status === 403 ? "AUTH" : "ISOLATION_UNVERIFIED");
+  });
+
+  it.each(["scoped", "private-only"] as const)("does not treat failed expected denial as outage in %s mode", async (mode) => {
+    const role = mode === "scoped" ? "worker" : "anonymous";
+    const primary = await upstream({ scoped: mode === "scoped", failure: { path: "/v1/default/banks/private-bank/documents", role, status: 200 } });
+    const backup = await upstream({ scoped: mode === "scoped" });
+    const cfg = secMem({ accessMode: mode, endpoint: primary.endpoint, endpoints: [backup.endpoint], sharedReadApiKey: READ_K });
+    const res = await secRecall(cfg, mode === "scoped" ? WORKER_CALLER : ROUTER_CALLER, mode === "scoped" ? "shared" : "private");
+    expect([res.isError, backup.requests.length]).toEqual([true, 0]);
+    expect(res.text).toContain("ISOLATION_UNVERIFIED");
+  });
+
+  it.each(["kulo", "scoped", "private-only"] as const)("keeps writes and operation receipts on primary in %s mode", async (mode) => {
+    const bank = mode === "private-only" ? "private" : "shared";
+    const caller = bank === "private" ? ROUTER_CALLER : WORKER_CALLER;
+    for (const kind of ["write", "receipt"] as const) {
+      const target = `/v1/default/banks/${bank}-bank/${kind === "write" ? "memories" : "operations/original-operation"}`;
+      const primary = await upstream({ scoped: mode === "scoped", failure: { path: target, status: 503 } });
+      const backup = await upstream({ scoped: mode === "scoped" });
+      const cfg = secMem({ accessMode: mode, endpoint: primary.endpoint, endpoints: [backup.endpoint], sharedReadApiKey: READ_K });
+      const req = kind === "write"
+        ? { toolName: "hindsight_ingest_document" as const, args: { title: "verified work", content: "The shared cache was verified." } }
+        : { toolName: "hindsight_get_operation" as const, args: { operation_id: "original-operation" } };
+      const res = await executeHindsightTool({ ...req, config: cfg, caller, bank });
+      expect([res.isError, primary.requests.at(-1)?.path, backup.requests.length]).toEqual([true, target, 0]);
+      expect(res.text).toContain("UPSTREAM");
+    }
+  });
+
+  it("verifies per-identity keys, blocks missing/forbidden/unverified servers, and rejects bad bank mappings", async () => {
+    const api = await upstream();
+    const cfg = secMem({ endpoint: api.endpoint });
+    expect(await probeHindsightConnection(cfg)).toMatchObject({
+      healthy: true, isolationVerified: true, workerPrivateDenied: true, routerSharedWriteDenied: true,
+    });
+    const shared = await secRecall(cfg, WORKER_CALLER, "shared");
+    const priv = await secRecall(cfg, ROUTER_CALLER, "private");
+    expect([shared.isError, priv.isError]).toEqual([undefined, undefined]);
+    expect([shared.text.includes("shared-fact"), priv.text.includes("private-canary")]).toEqual([true, true]);
+    expect(api.requests.filter((r) => r.path.endsWith("/memories/recall"))).toEqual([
+      { path: "/v1/default/banks/shared-bank/memories/recall", role: "worker", method: "POST" },
+      { path: "/v1/default/banks/private-bank/memories/recall", role: "router", method: "POST" },
+    ]);
+
+    for (const privateStatus of [200, 404]) {
+      const lax = await upstream({ privateStatus });
+      const laxCfg = secMem({ endpoint: lax.endpoint });
+      expect(await probeHindsightConnection(laxCfg)).toMatchObject({ healthy: false, isolationVerified: false });
+      const res = await secRecall(laxCfg);
+      expect([res.isError, hasRecall(lax.requests)]).toEqual([true, false]);
+      expect(res.text).toContain("ISOLATION_UNVERIFIED");
+    }
+
+    const fresh = await upstream();
+    expect((await secRecall(secMem({ endpoint: fresh.endpoint, workerApiKey: undefined, workerApiKeyEnv: "" }))).text).toContain("AUTH");
+    expect((await secRecall(secMem({ endpoint: fresh.endpoint }), WORKER_CALLER, "private")).text).toContain("FORBIDDEN");
+    expect(fresh.requests).toHaveLength(0);
+
+    const p503 = await upstream({ failure: { path: "/v1/kulo/access", status: 503 } });
+    const unverified = await upstream({ policy: false });
+    const failRes = await secRecall(secMem({ endpoint: p503.endpoint, endpoints: [unverified.endpoint] }));
+    expect([failRes.isError, hasRecall(unverified.requests)]).toEqual([true, false]);
+    expect(failRes.text).toContain("ISOLATION_UNVERIFIED");
+
+    expect(await probeHindsightConnection(secMem({ endpoint: fresh.endpoint, endpoints: [unverified.endpoint] }))).toMatchObject({
+      healthy: false, isolationVerified: false,
+    });
+    const swapped = await secRecall(secMem({ endpoint: fresh.endpoint, banks: { private: "shared-bank", shared: "private-bank" } }));
+    expect(swapped.text).toContain("ISOLATION_UNVERIFIED");
+    expect([hasRecall(fresh.requests), hasRecall(unverified.requests)]).toEqual([false, false]);
+  });
+
+  it("times out a server that sends policy headers but never finishes the JSON body", async () => {
+    const stalled = await createMockHttpServer((req) => {
+      req.res.writeHead(200, { "Content-Type": "application/json" });
+      req.res.write('{"policyVersion":1,');
+      return new Promise(() => {});
+    });
+    const startedAt = Date.now();
+    const res = await probeHindsightConnection(secMem({ endpoint: stalled.origin }));
+    expect(res.healthy).toBe(false);
+    expect(res.endpoints[0]?.detail).toContain("TIMEOUT");
+    expect(Date.now() - startedAt).toBeLessThan(7_000);
+  });
+
+  it("enforces Step 6 Hindsight 1.2.1 retain/recall, project tag ownership on shared pages, and Router-only private curation", async () => {
+    const srv = await upstream({ step6: true });
+    const cfg = secMem({ endpoint: srv.endpoint });
+    const wAlpha = { role: "worker" as const, conversationId: "w-a", ticketId: "T-A", projectId: "proj-alpha", sourceId: "src-a" };
+    const wBeta = { role: "worker" as const, conversationId: "w-b", ticketId: "T-B", projectId: "proj-beta", sourceId: "src-b" };
+    type Tool = Parameters<typeof executeHindsightTool>[0]["toolName"];
+    const run = (toolName: Tool, args: Record<string, unknown>, caller: typeof ROUTER_CALLER | typeof wAlpha, bank: "private" | "shared") =>
+      executeHindsightTool({ toolName, args, config: cfg, caller, bank });
+
+    const recalled = await run("hindsight_recall", {
+      query: "windowed", temporal_window: { start: "2026-01-01T00:00:00Z", end: "2026-12-31T23:59:59Z" }, include_chunks: true,
+    }, ROUTER_CALLER, "private");
+    expect(recalled.isError).toBeUndefined();
+    expect(srv.reads[0]).toMatchObject({
+      temporal_window: { start: "2026-01-01T00:00:00.000Z", end: "2026-12-31T23:59:59.000Z" }, include: { chunks: {} },
+    });
+    expect(JSON.parse(recalled.text).chunks).toMatchObject({ "c-1": { text: "verbatim source chunk" } });
+
+    const retained = await run("hindsight_retain", { title: "Alpha Convention", content: "Use strict Zod validation." }, wAlpha, "shared");
+    expect(retained.isError).toBeUndefined();
+    expect(JSON.parse(retained.text)).toMatchObject({ accepted: true, bank: "shared" });
+
+    const created = await run("hindsight_create_page", { name: "Alpha Spec", source_query: "Summarize Alpha architecture" }, wAlpha, "shared");
+    expect(created.isError).toBeUndefined();
+    const alphaPageId = (JSON.parse(created.text) as { page_id: string }).page_id;
+
+    const denied: Array<[Tool, Record<string, unknown>, typeof ROUTER_CALLER | typeof wAlpha, "private" | "shared", string]> = [
+      ["hindsight_get_page", { page_id: alphaPageId }, wBeta, "shared", "FORBIDDEN"],
+      ["hindsight_update_page_node", { node_id: alphaPageId, name: "Hijacked by Beta" }, wBeta, "shared", "FORBIDDEN"],
+      ["hindsight_get_page", { page_id: "export" }, wAlpha, "shared", "INVALID_ARGUMENTS"],
+      ["hindsight_invalidate_memory", { memory_id: "m-1", reason: "wrong" }, wAlpha, "shared", "FORBIDDEN"],
+      ["hindsight_invalidate_memory", { memory_id: "m-1", reason: "wrong" }, ROUTER_CALLER, "shared", "FORBIDDEN"],
+      ["hindsight_create_mental_model", { name: "Illegal", source_query: "q" }, wAlpha, "shared", "FORBIDDEN"],
+      ["hindsight_get_mental_model", { mental_model_id: "mm-beta" }, wAlpha, "shared", "FORBIDDEN"],
+    ];
+    for (const [tool, args, caller, bank, code] of denied) {
+      const res = await run(tool, args, caller, bank);
+      expect(res.isError).toBe(true);
+      expect(res.text).toContain(code);
+    }
+    expect(srv.pages.get(alphaPageId)?.name).toBe("Alpha Spec");
+    expect((await run("hindsight_update_page_node", { node_id: alphaPageId, name: "Alpha Spec v2" }, wAlpha, "shared")).isError).toBeUndefined();
+    expect([srv.pages.get(alphaPageId)?.name, srv.pages.get(alphaPageId)?.tags.includes("project:proj-alpha")]).toEqual(["Alpha Spec v2", true]);
+    expect((await run("hindsight_invalidate_memory", { memory_id: "m-priv-1", reason: "Superseded preference" }, ROUTER_CALLER, "private")).isError).toBeUndefined();
+    expect(srv.invalidated).toEqual([{ memoryId: "m-priv-1", body: { state: "invalidated", reason: "Superseded preference" } }]);
+
+    const routerMm = await run("hindsight_create_mental_model", { name: "User Working Style", source_query: "Summarize collaboration preferences" }, ROUTER_CALLER, "private");
+    expect([routerMm.isError, JSON.parse(routerMm.text)]).toEqual([undefined, expect.objectContaining({ id: "mm-priv-1", bank: "private" })]);
+    const alphaModels = JSON.parse((await run("hindsight_list_mental_models", {}, wAlpha, "shared")).text) as { items: Array<{ id: string }> };
+    expect(alphaModels.items.map((i) => i.id)).toEqual(["mm-alpha"]);
+  });
+});
+
+describe("Kulo Hub loopback memory LLM bridge", () => {
+  const bridgeFixture = (reply: ReturnType<typeof fauxAssistantMessage>) => createHubFixture({
+    prefix: "kulo-memory-bridge-", provider: "api-vertex", modelId: "gemini-3.8-flash", http: true,
+    scripted: { models: [{ id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", reasoning: true }], fallback: reply },
+    config: {
+      envTokens: { node: "node-bridge-token" }, workerEnvIds: ["node"], enableLocalEnv: false,
+      model: { defaultProvider: "api-vertex", defaultModel: "gemini-3.8-flash", apiKey: "" },
+    },
+  });
+  const postBridge = (url: string, body: unknown, headers: Record<string, string>) => fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
+  });
+
+  it("publishes private loopback descriptor, enforces token/proxy isolation, and returns structured errors", async () => {
+    const { stateDir, server } = await bridgeFixture(
+      fauxAssistantMessage([{ type: "thinking", thinking: "hidden" }, { type: "text", text: '{"facts":["hello"]}' }]),
+    );
+    const descPath = path.join(stateDir, MEMORY_LLM_BRIDGE_FILENAME);
+    expect(fs.statSync(descPath).mode & 0o777).toBe(0o600);
+    const desc = JSON.parse(fs.readFileSync(descPath, "utf8")) as { owner: string; url: string; token: string };
+    expect([desc.owner, desc.url, desc.token.length >= 64, desc.token !== HUB_TEST_ADMIN_TOKEN])
+      .toEqual([MEMORY_LLM_BRIDGE_OWNER, `http://127.0.0.1:${server!.port}${MEMORY_LLM_BRIDGE_PATH}`, true, true]);
+
+    const payload = {
+      providerId: "api-vertex", modelId: "gemini-3.8-flash", maxCompletionTokens: 512,
+      messages: [{ role: "system", content: "Extract facts." }, { role: "user", content: "I use Vertex AI." }],
+      responseSchema: {
+        name: "Facts", strict: true,
+        schema: { type: "object", properties: { facts: { type: "array", items: { type: "string" } } }, required: ["facts"] },
+      },
+    };
+    const badHeaders: Array<Record<string, string>> = [
+      {}, { Authorization: `Bearer ${HUB_TEST_ADMIN_TOKEN}` }, { Authorization: "Bearer node-bridge-token" },
+      { Authorization: `Bearer ${desc.token}`, "x-kulo-connector": "spoof" },
+      { Authorization: `Bearer ${desc.token}`, "x-moco-connector": "spoof" },
+    ];
+    for (const h of badHeaders) expect((await postBridge(desc.url, payload, h)).status).toBe(401);
+    const auth = { Authorization: `Bearer ${desc.token}` };
+    expect((await postBridge(desc.url, { ...payload, apiKey: "forbidden" }, auth)).status).toBe(400);
+
+    const ok = await postBridge(desc.url, payload, auth);
+    expect([ok.status, await ok.json()]).toEqual([200, expect.objectContaining({
+      text: '{"facts":["hello"]}', stopReason: "stop", provider: "api-vertex", model: "gemini-3.8-flash",
+    })]);
+    await server!.close();
+    expect(fs.existsSync(descPath)).toBe(false);
+
+    const errFix = await bridgeFixture(
+      fauxAssistantMessage("403 Unauthorized: API key not valid", { stopReason: "error", errorMessage: "403 Unauthorized: API key not valid" }),
+    );
+    const errDesc = JSON.parse(fs.readFileSync(path.join(errFix.stateDir, MEMORY_LLM_BRIDGE_FILENAME), "utf8")) as { url: string; token: string };
+    const errAuth = { Authorization: `Bearer ${errDesc.token}` };
+    const missing = await postBridge(errDesc.url, { providerId: "api-vertex", modelId: "no-such-model", messages: [{ role: "user", content: "hi" }] }, errAuth);
+    expect([missing.status, (await missing.json() as { error: { code: string } }).error.code]).toEqual([404, "model_not_found"]);
+    const authErr = await postBridge(errDesc.url, { providerId: "api-vertex", modelId: "gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] }, errAuth);
+    expect([authErr.status, (await authErr.json() as { error: { code: string; retryable: boolean } }).error])
+      .toEqual([403, expect.objectContaining({ code: "auth", retryable: false })]);
   });
 });

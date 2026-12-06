@@ -7,7 +7,6 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { duplexPair, type Duplex } from "node:stream";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
@@ -15,7 +14,9 @@ import type WebSocket from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { openProcess, RemoteExecutionEnv } from "@earendil-works/pi-env";
 import { createPinnedWebSocket, EnvManager, pinnedFetch, PublicIngressManager, readClusterMembership, RelayServer, startDevicePeer } from "@kulo/env";
-import { applyReplicaForPromotion, createStandbyHostBridge, resolveClusterPaths, type ConnectionVaultKeyStore } from "@kulo/hub";
+import { applyReplicaForPromotion, createStandbyHostBridge, resolveClusterPaths } from "@kulo/hub";
+import * as P from "@kulo/protocol";
+import * as R from "@kulo/push-relay";
 import {
   PushE2eeEnvelopeSchema, PushE2eeInnerPayloadSchema, PushE2eeVectorsSchema, PushRelayCollapseIdSchema,
   fitsApnsPayloadBudget, parseDeviceJoinInput, type ClusterTopology, type DeviceInterconnectionView,
@@ -34,20 +35,22 @@ import {
   estimateRelayApnsBytes as estBytes, fitEncryptedInnerPayload as fitInner, randomBlindCollapseId,
 } from "../packages/hub/src/apns-e2ee.js";
 import { ApnsRelaySender, type ApnsRelaySendInput } from "../packages/hub/src/apns-relay-sender.js";
-import { createApnsRuntime, type PushAlertInput } from "../packages/hub/src/apns-runtime.js";
+import type { PushAlertInput } from "../packages/hub/src/apns-runtime.js";
 import { buildDemotedPeerConfig, ensureStandbyTlsIdentity, resolveClusterTlsIdentityFile } from "../packages/hub/src/cluster-tls-identity.js";
-import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
 import type { DeviceState, StoredDevice } from "../packages/hub/src/device-cluster-state.js";
 import { DeviceInterconnectionManager } from "../packages/hub/src/devices.js";
 import { orderedCandidates } from "../packages/hub/src/public-endpoint-candidates.js";
 import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
 import { PushChannelsStore } from "../packages/hub/src/push-channels-store.js";
 import { PushCoordinator } from "../packages/hub/src/push-coordinator.js";
-import { PushPrivacyTracker } from "../packages/hub/src/push-privacy.js";
-import { makePeerConfig } from "./helpers/domain-fixtures.js";
+import { makePeerConfig, MemoryKeyStore } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
-import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
+import { listenServer } from "./helpers/net-ws-harness.js";
+import { createNativePushFixture } from "./helpers/push-harness.js";
+import {
+  createDeferred as gate, readJson, registerCleanup, TINY_PNG, useTempDir, withSqliteDb, writeJson as wrJson,
+} from "./helpers/temp-env.js";
 
 const vecs: PushE2eeVectors = JSON.parse(fs.readFileSync(new URL("../packages/protocol/fixtures/push-e2ee-vectors.json", import.meta.url), "utf8"));
 PushE2eeVectorsSchema.parse(vecs);
@@ -57,11 +60,14 @@ type Alert = Exclude<PushE2eeInnerPayload, { kind: "sync_hint" }>;
 type Sent = { ok: true; label: string };
 type Ex = { req: http.IncomingMessage; res: http.ServerResponse; body: string };
 type HPaths = ReturnType<typeof resolveClusterPaths>;
+type Contract<T = unknown> = readonly [
+  { parse(x: unknown): T; safeParse(x: unknown): { success: boolean } },
+  (x: unknown) => R.PushRelayValidation<T>,
+];
 
 const sent = (label: string): Sent => ({ ok: true, label });
 const fail = (reason: string, extra: Record<string, unknown> = {}) => ({ ok: false, reason, ...extra });
 const tick = () => new Promise<void>((r) => setImmediate(r));
-const gate = <T = void>() => Promise.withResolvers<T>();
 const ok200 = { ok: true, status: 200, apnsId: "4dde8670-07f4-4a37-b27e-042804a73f65" };
 const rTok = "kpr1.fixture." + Buffer.alloc(48, 1).toString("base64url");
 const connFile = process.env.KULO_CONNECTOR_PATH?.trim() ?? fileURLToPath(
@@ -96,26 +102,6 @@ const flip = (enc: string) => {
   return b.toString("base64url");
 };
 
-async function listen(srv: net.Server, port = 0, host = "127.0.0.1") {
-  const socks = new Set<net.Socket>();
-  srv.on("connection", (s) => {
-    socks.add(s);
-    s.once("close", () => socks.delete(s));
-  });
-  await new Promise<void>((res, rej) => {
-    srv.once("error", rej);
-    srv.listen(port, host, () => {
-      srv.off("error", rej);
-      res();
-    });
-  });
-  registerCleanup(async () => {
-    for (const s of socks) s.destroy();
-    if (srv.listening) await closeSrv(srv);
-  });
-  return (srv.address() as net.AddressInfo).port;
-}
-
 function reply(res: http.ServerResponse, status: number, body: object | string, headers?: http.OutgoingHttpHeaders) {
   res.writeHead(status, { "content-type": "application/json", ...headers });
   res.end(typeof body === "string" ? body : JSON.stringify(body));
@@ -134,8 +120,8 @@ async function relay(handle: (ex: Ex, i: number) => void = ({ res }) => reply(re
       handle(ex, deliveries.length);
     });
   });
-  const assigned = await listen(srv, port);
-  return { origin: "https://127.0.0.1:" + assigned, port: assigned, deliveries };
+  const assigned = await listenServer(srv, port);
+  return { origin: `https://127.0.0.1:${assigned}`, port: assigned, deliveries };
 }
 
 function relayCli(opts: ConstructorParameters<typeof ApnsRelaySender>[0] = {}) {
@@ -298,6 +284,8 @@ describe("blind APNs envelopes & dispatch queue", () => {
       fitsApns: v.fitsApns, fitsInner: v.fitsInner, fitsEnvelope: v.fitsEnvelope,
     });
     expect(estBytes(outer, enc)).toBe(v.apnsBytes);
+    expect([P.apnsPayloadByteLength(apns), R.fitsApnsPayloadBudget(apns)]).toEqual([v.apnsBytes, v.fitsApns]);
+    const wire = reqFor(v);
     if (v.fitsInner && v.fitsEnvelope) {
       expect(encInner(innerJson, pushKey, aad, enc.iv)).toEqual(enc);
       expect(decJson(enc, pushKey, aad)).toBe(innerJson);
@@ -307,6 +295,166 @@ describe("blind APNs envelopes & dispatch queue", () => {
       errCode(() => encInner(innerJson, pushKey, aad, enc.iv), "PayloadTooLarge");
       expect(() => decJson(enc, pushKey, aad)).toThrow();
     }
+    if (!v.fitsEnvelope) {
+      expect([R.validatePushRelayEncryptedEnvelope(enc).ok, R.validatePushRelaySendRequest(wire).ok]).toEqual([false, false]);
+      expect(() => R.buildApnsPushPayload(wire)).toThrow(/^invalid_request$/);
+    } else {
+      expect(R.validatePushRelayEncryptedEnvelope(enc)).toStrictEqual({ ok: true, value: enc });
+      const parsed = R.validatePushRelaySendRequest(wire);
+      expect(parsed.ok).toBe(true);
+      if (!v.fitsApns) expect(() => R.buildApnsPushPayload(wire)).toThrow(/^payload_too_large$/);
+      else expect(Buffer.from(JSON.stringify(R.buildApnsPushPayload(wire)), "utf8")).toEqual(Buffer.from(JSON.stringify(apns), "utf8"));
+    }
+  });
+
+  it("enforces Hub/relay wire contract agreement, invalid vector rejection, and Apache-2.0 package contract", async () => {
+    const C = {
+      send: [P.PushRelaySendRequestSchema, R.validatePushRelaySendRequest],
+      enc: [P.PushE2eeEnvelopeSchema, R.validatePushRelayEncryptedEnvelope],
+      res: [P.PushRelaySendResponseSchema, R.validatePushRelaySendResponse],
+      attest: [P.PushRelayAttestRequestSchema, R.validatePushRelayAttestRequest],
+      assert: [P.PushRelayAssertRequestSchema, R.validatePushRelayAssertRequest],
+      attRes: [P.PushRelayAttestResponseSchema, R.validatePushRelayAttestResponse],
+      asrRes: [P.PushRelayAssertResponseSchema, R.validatePushRelayAssertResponse],
+      revoke: [P.PushRelayRevokeRequestSchema, R.validatePushRelayRevokeRequest],
+      revRes: [P.PushRelayRevokeResponseSchema, R.validatePushRelayRevokeResponse],
+      err: [P.PushRelayErrorResponseSchema, R.validatePushRelayErrorResponse],
+    } as const;
+    const b64u = (n: number, f = 0) => Buffer.alloc(n, f).toString("base64url");
+    const clone = (x: unknown) => JSON.parse(JSON.stringify(x));
+    const roundTrip = <T>([s, v]: Contract<T>, w: unknown): T => {
+      expect(v(clone(s.parse(w)))).toStrictEqual({ ok: true, value: w });
+      const out = v(w);
+      if (!out.ok) throw new Error(JSON.stringify(out.error));
+      expect(s.parse(clone(out.value))).toStrictEqual(w);
+      return out.value;
+    };
+    const rejectBoth = ([s, v]: Contract, w: unknown) => expect([s.safeParse(w).success, v(w).ok]).toEqual([false, false]);
+    const tok = `kpr1.fixture.${b64u(29, 0xfb)}`;
+    const cid0 = `hub.h.${"89abcdef".repeat(6)}`;
+    const nid0 = "BDA2CF10-B3F1-4F68-B789-4BB531DC7454";
+    const base = { relayToken: tok, collapseIdHash: cid0, notificationId: nid0 };
+    const bg = { ...base, pushType: "e2ee_background" } as const;
+    const al = { ...base, pushType: "e2ee_alert", locale: "zh", urgent: true, category: "KULO_PROACTIVE_PUSH" } as const;
+    const env = { alg: "A256GCM", kid: "fixture_key-1", kv: 1, iv: b64u(12, 0xfb), ct: b64u(16) } as const;
+    const grant = { relayToken: tok, expiresAt: 1_900_000_000_123, grantGeneration: 3 };
+    const keyId = Buffer.alloc(32, 0xfb).toString("base64");
+    const regs = [
+      { challenge: b64u(16, 0xfb), kind: "device", env: "sandbox", platform: "ios", bundleId: "io.kulo.app", apnsToken: "fe".repeat(32) },
+      { challenge: b64u(128, 0xff), kind: "device", env: "production", platform: "watchos", bundleId: "io.kulo.app.watchkitapp", apnsToken: "10".repeat(128) },
+    ] as const;
+    const proof = Buffer.from([251, 255]).toString("base64url");
+    const okR = { ok: true, status: 200, apnsId: "ab807856-8f8e-1423-1544-001122334455" };
+    const unreg = { ...okR, ok: false, status: 410, reason: "Unregistered", timestamp: 1_800_000_000_137 };
+    const validMsgs: Array<[Contract, object]> = [
+      [C.enc, env], [C.send, al], [C.send, { ...al, enc: env, badge: 0, expiration: 0 }],
+      [C.send, bg], [C.send, { ...bg, enc: { ...env, v: 1 }, expiration: 1_800_000_017 }],
+      [C.res, okR], [C.res, unreg], [C.res, { ok: false, status: 429, reason: "TooManyRequests", retryAfterMs: 2500 }],
+      [C.attRes, grant], [C.asrRes, grant], [C.revoke, { relayToken: tok }],
+      [C.revRes, { ok: true }], [C.err, { ok: false, code: "rate_limited", retryAfterMs: 3500 }],
+      ...regs.flatMap((d): Array<[Contract, object]> => [
+        [C.attest, { ...d, keyId, attestationObject: proof }], [C.assert, { ...d, keyId, assertion: proof }],
+      ]),
+    ];
+    for (const [c, w] of validMsgs) {
+      roundTrip(c, w);
+      rejectBoth(c, { ...w, topicId: "private-topic" });
+    }
+    for (const d of regs) {
+      const exp = Buffer.from(["kulo.app-attest.v1", d.challenge, "device", d.env, d.platform, d.bundleId, d.apnsToken].join("\0"), "utf8");
+      const p = P.PushRelayClientDataSchema.parse(d);
+      expect([Buffer.from(P.buildPushRelayClientData(p)), Buffer.from(R.buildCanonicalClientData(p))]).toEqual([exp, exp]);
+    }
+    for (const len of [1, 65_536]) {
+      roundTrip(C.attest, { ...regs[0], keyId, attestationObject: b64u(len, 0xfb) });
+      roundTrip(C.assert, { ...regs[0], keyId, assertion: b64u(len, 0xfb) });
+    }
+    roundTrip(C.revoke, { relayToken: `kpr1.${"k".repeat(64)}.${b64u(4096)}` });
+    const kulo = { v: 2, id: nid0, cid: cid0 };
+    for (const [locale, body] of [["zh", "你有一条新通知。"], ["en", "You have a new notification."]] as const) {
+      expect(R.buildApnsPushPayload(roundTrip(C.send, { ...al, locale, urgent: false }))).toStrictEqual({
+        aps: { alert: { title: "Kulo", body }, category: al.category, sound: "default", "interruption-level": "active", "mutable-content": 0 },
+        kulo,
+      });
+    }
+    expect(R.buildApnsPushPayload(roundTrip(C.send, bg))).toStrictEqual({ aps: { "content-available": 1 }, kulo });
+    const sealed = b64u(29);
+    for (const w of [
+      null, [], base, { ...bg, pushType: "liveactivity" }, { ...al, title: "p" }, { ...al, body: "p" },
+      { ...bg, clearedTopicId: "t" }, { ...bg, badge: 1 }, { ...bg, pushType: "e2ee_alert" }, { ...al, locale: "de" },
+      { ...al, urgent: 1 }, { ...al, category: "CUSTOM" }, { ...al, badge: 100 }, { ...al, badge: -1 },
+      { ...al, badge: 0.5 }, { ...bg, expiration: -1 }, { ...bg, expiration: Number.MAX_SAFE_INTEGER + 1 },
+      { ...bg, collapseIdHash: "hub.topic-123" }, { ...bg, collapseIdHash: `hub.h.${"AB".repeat(24)}` },
+      { ...bg, collapseIdHash: cid0.slice(0, -1) }, { ...bg, notificationId: "notification-1" },
+      { ...bg, notificationId: "BDA2CF10-B3F1-7F68-B789-4BB531DC7454" },
+      { ...bg, notificationId: "BDA2CF10-B3F1-4F68-7789-4BB531DC7454" }, { ...al, relayToken: "invalid" },
+    ]) rejectBoth(C.send, w);
+    for (const f of [
+      { b: "p" }, { pushKey: "p" }, { v: 2 }, { alg: "A128GCM" }, { kid: "" }, { kid: "a".repeat(129) },
+      { kv: 0 }, { kv: 1.5 }, { iv: b64u(11) }, { iv: `${env.iv}=` }, { ct: b64u(15) },
+      { ct: `${"A".repeat(21)}B` }, { ct: "A".repeat(25) }, { ct: `${env.ct}==` }, { ct: b64u(2701) },
+    ]) {
+      const bad = { ...env, ...f };
+      for (const [c, w] of [[C.enc, bad], [C.send, { ...al, enc: bad }], [C.send, { ...bg, enc: bad }]] as const) rejectBoth(c, w);
+    }
+    for (const f of [
+      { kind: "liveactivity" }, { env: "development" }, { platform: "other" }, { bundleId: "io.kulo.app.watchkitapp" },
+      { bundleId: "other.app" }, { apnsToken: "AF".repeat(32) }, { apnsToken: "af".repeat(31) }, { apnsToken: "af".repeat(129) },
+      { apnsToken: "a".repeat(65) }, { apnsToken: "xy".repeat(32) }, { challenge: b64u(15) }, { challenge: b64u(129) },
+      { challenge: `${"A".repeat(21)}B` }, { keyId: keyId.slice(0, -1) }, { keyId: `${"A".repeat(42)}B=` }, { keyId: `${b64u(32, 0xfb)}=` },
+    ]) {
+      rejectBoth(C.attest, { ...regs[0], keyId, ...f, attestationObject: proof });
+      rejectBoth(C.assert, { ...regs[0], keyId, ...f, assertion: proof });
+    }
+    const w1 = { ...regs[1], keyId };
+    for (const [c, p] of [
+      [C.attest, { ...w1, bundleId: "io.kulo.app", attestationObject: proof }],
+      [C.assert, { ...w1, bundleId: "io.kulo.app", assertion: proof }],
+      [C.attest, { ...w1, assertion: proof }], [C.assert, { ...w1, attestationObject: proof }],
+      [C.res, { ...okR, ok: false }], [C.res, { ...unreg, ok: true }], [C.revoke, {}], [C.revRes, { ok: false }],
+    ] as const) rejectBoth(c, p);
+    for (const bad of ["", "_x", "/w==", b64u(65_537)]) {
+      rejectBoth(C.attest, { ...regs[0], keyId, attestationObject: bad });
+      rejectBoth(C.assert, { ...regs[0], keyId, assertion: bad });
+    }
+    for (const bad of [
+      `kpr2.seal.${sealed}`, `kpr1..${sealed}`, `kpr1.${"k".repeat(65)}.${sealed}`, `${tok}.extra`,
+      `kpr1.seal.${b64u(28)}`, `kpr1.seal.${b64u(4097)}`, `kpr1.seal.${sealed}=`, `kpr1.seal.${sealed.slice(0, -1)}B`,
+    ]) {
+      for (const [c, p] of [[C.send, { ...bg, relayToken: bad }], [C.revoke, { relayToken: bad }], [C.attRes, { ...grant, relayToken: bad }], [C.asrRes, { ...grant, relayToken: bad }]] as const) {
+        rejectBoth(c, p);
+      }
+    }
+    for (const f of [{ status: 99 }, { status: 600 }, { status: 199.5 }, { apnsId: "not-an-apple-id" }, { reason: "arbitrary reason text" }, { timestamp: -1 }, { retryAfterMs: 0.5 }]) {
+      rejectBoth(C.res, { ...unreg, ...f });
+    }
+    for (const c of [C.attRes, C.asrRes]) {
+      for (const f of [{ expiresAt: -1 }, { grantGeneration: 0 }]) rejectBoth(c, { ...grant, ...f });
+    }
+    for (const f of [{ ok: true }, { code: "BadRequest" }, { code: "a".repeat(65) }, { retryAfterMs: -1 }]) {
+      rejectBoth(C.err, { ok: false, code: "bad_request", ...f });
+    }
+    expect([
+      P.MAX_RELAY_INNER_PLAINTEXT_BYTES, P.MAX_RELAY_ENC_CT_B64URL_CHARS,
+      P.MAX_RELAY_ENC_CT_DECODED_BYTES, R.MAX_RELAY_ENC_CT_DECODED_BYTES, P.APNS_MAX_PAYLOAD_BYTES, R.APNS_MAX_PAYLOAD_BYTES,
+    ]).toEqual([2684, 3600, 2700, 2700, 4096, 4096]);
+    for (const v of vecs.collapseCases) {
+      const cid = await P.blindCollapseId(v.kind, v.rawId, pushKey);
+      expect(R.buildApnsPushPayload(roundTrip(C.send, { ...bg, collapseIdHash: cid }))).toMatchObject({ kulo: { cid: v.expected } });
+    }
+    const checkApache = (dir: string, allowEdge: boolean) => {
+      const baseUrl = new URL(`../packages/${dir}/`, import.meta.url);
+      const pkg = JSON.parse(fs.readFileSync(new URL("package.json", baseUrl), "utf8"));
+      const lic = fs.readFileSync(new URL("LICENSE", baseUrl), "utf8");
+      expect([pkg.license, /Apache License\s+Version 2\.0, January 2004/.test(lic), lic.includes("END OF TERMS AND CONDITIONS")]).toEqual(["Apache-2.0", true, true]);
+      expect(Object.keys({ ...pkg.dependencies, ...pkg.peerDependencies, ...pkg.optionalDependencies })).toEqual([]);
+      const kuloDev = Object.keys(pkg.devDependencies ?? {}).filter((n) => n.startsWith("@kulo/"));
+      expect(allowEdge ? kuloDev.every((n) => n === "@kulo/edge-core") : kuloDev.length === 0).toBe(true);
+      return { pkg, kuloDev };
+    };
+    const rPkg = checkApache("push-relay", true);
+    expect([rPkg.pkg.name, rPkg.pkg.bundledDependencies ?? rPkg.pkg.bundleDependencies ?? []]).toEqual(["@kulo/push-relay", []]);
+    if (rPkg.kuloDev.includes("@kulo/edge-core")) checkApache("edge-core", false);
   });
 
   it("enforces concurrency, superseding, FIFO eviction, limits, suppression, redaction", async () => {
@@ -463,7 +611,7 @@ describe("blind HTTPS relay sender", () => {
       loopN++;
       reply(res, 200, ok200);
     }));
-    await sendEq(relayCli({ endpointOverride: "http://127.0.0.1:" + await listen(hSrv), allowInsecureEndpointForTest: true }), rIn("https://r.invalid"), ok200);
+    await sendEq(relayCli({ endpointOverride: "http://127.0.0.1:" + await listenServer(hSrv), allowInsecureEndpointForTest: true }), rIn("https://r.invalid"), ok200);
     expect(loopN).toBe(1);
 
     const errHub = await relay(({ res }, i) => {
@@ -520,7 +668,7 @@ describe("blind HTTPS relay sender", () => {
         if (!authorized) return void sock.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
         fwdTunnel(sock, head, hub.port);
       });
-      const port = await listen(proxy);
+      const port = await listenServer(proxy);
       const inp = rIn(hub.origin, { proxyUrl: `${scheme}://u:p%3Aw@127.0.0.1:${port}` });
       await sendEq(relayCli(), inp, ok200);
       await sendEq(relayCli(), { ...inp, proxyUrl: `${scheme}://127.0.0.1:${port}` }, fail("ProxyAuthenticationRequired"));
@@ -540,7 +688,7 @@ describe("blind HTTPS relay sender", () => {
     });
     const pW: number[] = [];
     const pCli = relayCli({ sleep: recSleep(pW) });
-    const pIn = rIn(pHub.origin, { proxyUrl: "http://127.0.0.1:" + await listen(rProxy) });
+    const pIn = rIn(pHub.origin, { proxyUrl: "http://127.0.0.1:" + await listenServer(rProxy) });
     await sendEq(pCli, pIn, fail("ProxyConnectFailed"));
     expect(pHub.deliveries).toHaveLength(0);
     await sendEq(pCli, pIn, ok200);
@@ -655,7 +803,7 @@ describe("blind HTTPS relay sender", () => {
     for (const fault of ["timeout", "disconnect"] as const) {
       const arr = [gate(), gate(), gate()];
       let conns = 0;
-      const port = await listen(net.createServer((s) => {
+      const port = await listenServer(net.createServer((s) => {
         arr[conns++]?.resolve();
         if (fault === "disconnect") s.destroy();
       }));
@@ -676,7 +824,7 @@ describe("blind HTTPS relay sender", () => {
     }
 
     const resv = net.createServer();
-    const port = await listen(resv);
+    const port = await listenServer(resv);
     await closeSrv(resv);
     const w: number[] = [];
     let deliv = 0;
@@ -717,28 +865,19 @@ describe("blind HTTPS relay sender", () => {
       return origConn({ ...opts, socket: cSock });
     });
     for (const k of ["KEY_ID", "TEAM_ID", "PRIVATE_KEY_PEM", "PRIVATE_KEY_PATH"]) vi.stubEnv("KULO_APNS_" + k, undefined);
-    const stateDir = useTempDir("kulo-rcpt-");
-    const localVault = new LocalConnectionVault({ stateDir, keyStore: { getOrCreateKey: async () => Buffer.alloc(32, 7) } });
-    const connectionManager = { localVault, rememberSecrets: vi.fn(), redact: (t: string) => t };
     const sleep = vi.fn(async () => {});
     const relaySender = relayCli({ endpointOverride: "https://localhost", sleep });
     const send = vi.spyOn(relaySender, "send");
-    const apnsRuntime = createApnsRuntime({
-      stateDir, hubId: "hub", connectionManager, relaySender,
-      devices: { enabled: true, isMobilePrincipal: (id) => id === "p" },
-      isHandoverBarrierActive: () => false, getCurrentTicketBoard: () => ({ tickets: [] }),
-      listTopics: async () => [], getSettings: () => ({ blocks: { presentation: { value: { agentName: "Kulo" } } } }),
+    const fx = await createNativePushFixture({
+      hubId: "hub", epoch: Date.now(), initialMobs: ["p"], relayOrigin: P.KULO_OFFICIAL_PUSH_RELAY_ORIGIN, relaySender, on: true,
     });
-    registerCleanup(() => apnsRuntime.close());
-    await apnsRuntime.ready;
-    await apnsRuntime.store.saveConfig({ pushRelayEnabled: true });
+    const { stateDir, cm: connectionManager, runtime: apnsRuntime, privacy } = fx;
     await apnsRuntime.store.registerDevice("p", {
       apnsToken: "ab".repeat(32), bundleId: "io.kulo.app", environment: "sandbox",
       pushRelay: { origin: apnsRuntime.store.relayStore.relayOrigin, relayToken: rTok, expiresAt: Date.now() + 30 * 86_400_000, grantGeneration: 1 },
       e2ee: { kid: "k", keyVersion: 1, pushKeyB64Url: vecs.pushKeyB64Url },
     }, { protocolVersion: 2 });
 
-    const privacy = new PushPrivacyTracker({ stateDir });
     const store = new PushChannelsStore({ stateDir, connectionManager });
     const fallback = vi.fn<PushChannelOutboundRequester>(async () => ({ ok: true, status: 200, bodyText: "" }));
     const channelsRuntime = new PushChannelsRuntime({
@@ -768,23 +907,14 @@ describe("blind HTTPS relay sender", () => {
   });
 });
 
-const keyStore = (dir: string): ConnectionVaultKeyStore => ({
-  async checkAvailability() {},
-  async getOrCreateKey(ns) {
-    return createHash("sha256").update(dir).update("\0").update(ns).digest();
-  },
-});
+const keyStore = (dir: string) => new MemoryKeyStore(`${dir}\0`);
 const jsonReq = (method: string, body?: unknown, token?: string): RequestInit => ({
   method,
   headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body !== undefined && { "content-type": "application/json" }) },
   ...(body !== undefined && { body: JSON.stringify(body) }),
   signal: AbortSignal.timeout(8_000),
 });
-const wrJson = (file: string, data: unknown) => {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
-};
-const readDev = (p: HPaths): DeviceState => JSON.parse(fs.readFileSync(j(p.hubStateDir, "devices.json"), "utf8"));
+const readDev = (p: HPaths): DeviceState => readJson<DeviceState>(p.hubStateDir, "devices.json");
 const cDev = (id: string): StoredDevice => ({
   kind: "reverse-ws", id, name: id, rootDir: "/work", pairedAt: 1,
   envToken: randomUUID(), clientToken: randomUUID(), syncToken: randomUUID(), standby: true,
@@ -802,12 +932,9 @@ function writeRep(paths: HPaths, state: DeviceState) {
     version: 1, hubId: state.hubId, primaryNodeId: state.primaryNodeId, epoch: state.clusterEpoch,
     generation: 1, vaultRevision: 0, syncedAt: Date.now(), uploadsComplete: true, pendingVaultEnvelope: false,
   });
-  const db = new DatabaseSync(j(rep, "kulo.sqlite"));
-  try {
+  withSqliteDb(j(rep, "kulo.sqlite"), (db) => {
     db.exec("CREATE TABLE replica_marker (id INTEGER PRIMARY KEY)");
-  } finally {
-    db.close();
-  }
+  });
 }
 function mkDiskId(file: string) {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
@@ -889,8 +1016,13 @@ async function openEnvWs(m: MobEntry) {
 }
 async function holdPort(requested = 0) {
   const blk = net.createServer();
-  const port = await listen(blk, requested, "0.0.0.0");
-  return { port, release: async () => { if (blk.listening) await closeSrv(blk); } };
+  const port = await listenServer(blk, requested, "0.0.0.0");
+  return {
+    port,
+    release: async () => {
+      if (blk.listening) await closeSrv(blk);
+    },
+  };
 }
 
 describe("public routing, endpoint selection & cluster TLS failover", () => {
@@ -1111,10 +1243,9 @@ describe("public routing, endpoint selection & cluster TLS failover", () => {
     expect(stableTok).not.toBe(oldTok);
     expect(peer.authToken).toBe(stableTok);
 
-    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=", "base64");
-    const img = f.hub.uploads.saveUpload({ name: "p.png", mimeType: "image/png", bytes: png, ownerId: boot.deviceId });
+    const img = f.hub.uploads.saveUpload({ name: "p.png", mimeType: "image/png", bytes: TINY_PNG, ownerId: boot.deviceId });
     const cookie = (await api("/api/media/session", jsonReq("POST", undefined, oldTok))).headers.get("set-cookie")?.split(";")[0]!;
-    const readImg = async () => expect(Buffer.from(await (await api(`/api/uploads/${img.id}`, { headers: { cookie }, signal: AbortSignal.timeout(8_000) })).arrayBuffer())).toEqual(png);
+    const readImg = async () => expect(Buffer.from(await (await api(`/api/uploads/${img.id}`, { headers: { cookie }, signal: AbortSignal.timeout(8_000) })).arrayBuffer())).toEqual(TINY_PNG);
     await readImg();
 
     const lan = new URL(f.server.url).origin;

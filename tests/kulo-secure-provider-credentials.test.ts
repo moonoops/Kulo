@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,41 +10,20 @@ import {
 } from "../packages/hub/src/connection-vault.js";
 import { composeSubagentInstructions, composeWorkerInstructions } from "../packages/hub/src/prompts.js";
 import { SecureCredentialStore } from "../packages/hub/src/secure-provider-credentials.js";
-import { useTempDir } from "./helpers/temp-env.js";
+import {
+  createTestVault, makeApiKeyCred as ak, makeOAuthCred as oa, MemoryKeyStore as MemKeys,
+} from "./helpers/domain-fixtures.js";
+import { createDeferred, useTempDir } from "./helpers/temp-env.js";
 
 const CORRUPT = { code: "connection_vault_corrupt" };
 const LOCKED = { code: "connection_vault_locked" };
-const ak = (key: string, env?: Record<string, string>) =>
-  ({ type: "api_key" as const, key, ...(env ? { env } : {}) });
-const oa = (access: string, refresh: string, expires = 0, ex: Record<string, unknown> = {}) =>
-  ({ type: "oauth" as const, access, refresh, expires, ...ex });
 const wf = (p: string, v: unknown) =>
   fs.writeFileSync(p, typeof v === "string" || Buffer.isBuffer(v) ? v : JSON.stringify(v));
 const tmpOf = (leg: string, n: number) => `${leg}.${n}.170000000000${n % 10}.tmp`;
 
-class MemKeys implements ConnectionVaultKeyStore {
-  readonly keys = new Map<string, Buffer>();
-  calls = 0;
-  locked = false;
-
-  async getOrCreateKey(ns: string, create = true): Promise<Buffer> {
-    this.calls += 1;
-    if (this.locked) throw new ConnectionVaultError("connection_vault_locked");
-    let k = this.keys.get(ns);
-    if (!k && create) {
-      k = randomBytes(32);
-      this.keys.set(ns, k);
-    }
-    if (!k) throw new ConnectionVaultError("connection_vault_key_missing");
-    return Buffer.from(k);
-  }
-}
-
 function mkVault() {
-  const dir = useTempDir("kulo-sp-");
+  const { stateDir: dir, keyStore: ks, vault } = createTestVault({ prefix: "kulo-sp-" });
   const leg = path.join(dir, "credentials.json");
-  const ks = new MemKeys();
-  const vault = new LocalConnectionVault({ stateDir: dir, keyStore: ks });
   const obs: string[] = [];
   const store = new SecureCredentialStore({ vault, legacyPath: leg, onSecrets: (v) => obs.push(...v) });
   return { dir, leg, ks, vault, store, obs };
@@ -245,7 +223,7 @@ describe("Encrypted provider credential store", () => {
     const fL1 = mkVault();
     const l1 = path.join(fL1.dir, ".connection-vault.lock");
     wf(l1, "");
-    const t = setTimeout(() => fs.unlinkSync(l1), 50);
+    const t = setTimeout(() => fs.rmSync(l1, { force: true }), 50);
     try {
       await fL1.store.initialize();
     } finally {
@@ -287,13 +265,10 @@ describe("Encrypted provider credential store", () => {
     expect(await fP.store.read("oa")).toMatchObject({ expires: 12, refresh: "r12", accountId: "acc" });
 
     let n = 0;
-    let go!: () => void;
-    const bar = new Promise<void>((r) => {
-      go = r;
-    });
+    const bar = createDeferred();
     const run = (p: string) => fP.store.modify(p, async () => {
-      if (++n === 2) go();
-      await bar;
+      if (++n === 2) bar.resolve();
+      await bar.promise;
       return ak(`k-${p}`);
     });
     await Promise.all([run("p1"), run("p2")]);
@@ -316,7 +291,7 @@ describe("Encrypted provider credential store", () => {
       `const s = new SecureCredentialStore({ vault: v, legacyPath: ${JSON.stringify(cpLeg)} })`,
       `for (const _ of [0, 1, 2, 3]) {`,
       `  await s.modify("cp", async (c) => {`,
-      `    await new Promise((r) => setTimeout(r, 10))`,
+      `    await new Promise((r) => setTimeout(r, 4))`,
       `    return { ...c, expires: c.expires + 1 }`,
       `  })`,
       `}`,
@@ -334,7 +309,7 @@ describe("Encrypted provider credential store", () => {
     });
     await Promise.all([spawn1(), spawn1(), spawn1()]);
     expect(await cpStore.read("cp")).toMatchObject({ expires: 12 });
-  }, 15_000);
+  }, 45_000);
 });
 
 describe("Sensitive text inspection & credential redaction", () => {

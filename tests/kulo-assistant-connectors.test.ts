@@ -2,12 +2,10 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai";
 import { buildSparkCliArgs, SparkMailConnector } from "@kulo/env";
 import type { ConnectorEventBatch, RawConnectorEvent } from "@kulo/protocol";
 import {
@@ -19,13 +17,13 @@ import {
   validateLanHaUrl, type LarkExecResult, type LarkExecRunner, type LarkSyncCursorRecord,
 } from "@kulo/hub";
 import { extractNotificationPlist, MacOsNotificationSensor, parseBinaryPlist } from "../packages/env/src/index.js";
-import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { createAssistantToolsExtension } from "../packages/hub/src/tools-assistant.js";
-import { makeConnectorBatch, makeConnectorEvent } from "./helpers/domain-fixtures.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
-import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
+import { createTestVault, makeConnectorBatch, makeConnectorEvent } from "./helpers/domain-fixtures.js";
+import { createHubFixture, textTurn } from "./helpers/hub-harness.js";
+import { listenServer } from "./helpers/net-ws-harness.js";
+import { makeExecutable, registerCleanup, useTempDir, withSqliteDb } from "./helpers/temp-env.js";
 
 const WX = "com.tencent.xinWeChat";
 const idFn = (s: string) => s;
@@ -40,16 +38,7 @@ const rawE = (entity_id: string, state: string, friendly_name?: string, ex: Reco
 const haE = (entityId: string, name: string, state: string, ex: Record<string, unknown> = {}) => ({
   entityId, domain: entityId.split(".")[0]!, name, state, ...ex,
 });
-const makeVault = (stateDir: string, salt: string) =>
-  new LocalConnectionVault({
-    stateDir,
-    keyStore: {
-      async getOrCreateKey(ns) {
-        return createHash("sha256").update(`${salt}\0`).update(ns).digest();
-      },
-      async checkAvailability() {},
-    },
-  });
+const makeVault = (stateDir: string, seed: string) => createTestVault({ stateDir, seed }).vault;
 const sparkPending = (actionId: string, threadId: string, previewText: string) => ({
   actionId, kind: "spark_create_draft" as const, label: "存草稿", targetLabel: "client@example.com",
   previewText, driverId: "spark-mail" as const, operation: "create_draft",
@@ -97,11 +86,7 @@ function mkLarkSvc(
   runner: LarkExecRunner,
   opts: Partial<ConstructorParameters<typeof LarkConnectorService>[0]> = {},
 ) {
-  let executablePath: string | undefined;
-  if (prefix) {
-    executablePath = path.join(useTempDir(prefix), "lark-cli");
-    fs.writeFileSync(executablePath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-  }
+  const executablePath = prefix ? makeExecutable(useTempDir(prefix), "lark-cli") : undefined;
   const svc = new LarkConnectorService({
     ...(executablePath ? { executablePath } : {}),
     persistedConfig: async () => ({ enabled: true, selectedProfiles: ["default"] }),
@@ -312,8 +297,7 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
         });
       });
     });
-    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
-    const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+    const origin = `http://127.0.0.1:${await listenServer(srv)}`;
     let persisted: { enabled: boolean; baseUrl?: string } = { enabled: false };
     const ha = new HomeAssistantService({
       vault: makeVault(dir, "ha-key"), ledger, stateDir: dir, lanAudioRelay: new HaLanAudioRelay(),
@@ -328,8 +312,7 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
       await ha.close();
       await ledger.close();
       for (const client of wss.clients) client.terminate();
-      srv.closeAllConnections();
-      await new Promise<void>((r) => wss.close(() => srv.close(() => r())));
+      await new Promise<void>((r) => wss.close(() => r()));
     });
 
     const unconf = await ha.deployLocalContainer({ confirmed: false });
@@ -432,19 +415,16 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
     expect(dw.snapshotRef).toMatch(/^hasnap_[a-f0-9]{24}\.jpg$/);
     expect(sentinel.readTemporarySnapshot(dw.snapshotRef!)?.bytes.equals(jpg)).toBe(true);
 
-    const faux = fauxProvider({ provider: "openai", models: [{ id: "faux-1" }] });
-    faux.setResponses([
-      () => fauxAssistantMessage(fauxText(JSON.stringify({
-        digest: "门口异常", category: "system", disposition: "notify_brain",
-        urgency: "high", situationKey: "ha:doorway:front", title: "门口异常",
-      }))),
-      () => fauxAssistantMessage(fauxText(JSON.stringify({ action: "upsert_card", kind: "alert", title: "门口异常", summary: "逗留" }))),
-    ]);
-    const models = createModels();
-    models.setProvider(faux.provider);
     const fix = await createHubFixture({
-      prefix: "kulo-ha-hub-", models, modelId: "faux-1", http: true,
+      prefix: "kulo-ha-hub-", provider: "openai", modelId: "faux-1", http: true,
       config: { model: { defaultProvider: "openai", defaultModel: "faux-1", baseUrl: "http://127.0.0.1:9/v1" } },
+      fallback: [
+        () => textTurn(JSON.stringify({
+          digest: "门口异常", category: "system", disposition: "notify_brain",
+          urgency: "high", situationKey: "ha:doorway:front", title: "门口异常",
+        })),
+        () => textTurn(JSON.stringify({ action: "upsert_card", kind: "alert", title: "门口异常", summary: "逗留" })),
+      ],
     });
     const clipId = fix.hub.haLanAudio.store(Buffer.from("ID3dummy-mp3-audio-payload"), "audio/mpeg");
     const head = await fetch(`${fix.server!.url}/_ha-tts/${clipId}`, { method: "HEAD" });
@@ -770,24 +750,24 @@ describe("Lark CLI sync, dual-org bridge, Token Valves #1/#2, recall scrub, and 
 
   it("migrates v2->v3, scrubs recalls from events & FTS, folds shadowed notifications, enforces Valve #1, and gates tools by role", async () => {
     const dir1 = useTempDir("kulo-lk-v3-");
-    const v2 = new DatabaseSync(path.join(dir1, "assistant.sqlite"));
-    v2.exec(
-      "CREATE TABLE events (" +
-      "id TEXT PRIMARY KEY, env_id TEXT NOT NULL, driver_id TEXT NOT NULL, stream_id TEXT NOT NULL, " +
-      "source_epoch TEXT NOT NULL, native_event_id TEXT NOT NULL, event_version TEXT NOT NULL, " +
-      "app_id TEXT NOT NULL, app_label TEXT NOT NULL, thread_hint TEXT, sender TEXT, " +
-      "title TEXT NOT NULL, subtitle TEXT, body TEXT NOT NULL, occurred_at INTEGER NOT NULL, " +
-      "received_at INTEGER NOT NULL, dedupe_key TEXT NOT NULL, body_pruned_at INTEGER, snapshot_ref TEXT, " +
-      "UNIQUE(stream_id, source_epoch, native_event_id, event_version));" +
-      "CREATE TABLE digests (" +
-      "id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, app_id TEXT NOT NULL, app_label TEXT NOT NULL, " +
-      "thread_hint TEXT, category TEXT NOT NULL, disposition TEXT NOT NULL, urgency TEXT NOT NULL, " +
-      "digest TEXT NOT NULL, event_ids_json TEXT NOT NULL, situation_key TEXT NOT NULL);" +
-      "CREATE VIRTUAL TABLE digests_fts USING fts5(" +
-      "digest_id UNINDEXED, digest, app_label, thread_hint, category, tokenize = 'trigram');" +
-      "PRAGMA user_version = 2;",
-    );
-    v2.close();
+    withSqliteDb(path.join(dir1, "assistant.sqlite"), (v2) => {
+      v2.exec(
+        "CREATE TABLE events (" +
+        "id TEXT PRIMARY KEY, env_id TEXT NOT NULL, driver_id TEXT NOT NULL, stream_id TEXT NOT NULL, " +
+        "source_epoch TEXT NOT NULL, native_event_id TEXT NOT NULL, event_version TEXT NOT NULL, " +
+        "app_id TEXT NOT NULL, app_label TEXT NOT NULL, thread_hint TEXT, sender TEXT, " +
+        "title TEXT NOT NULL, subtitle TEXT, body TEXT NOT NULL, occurred_at INTEGER NOT NULL, " +
+        "received_at INTEGER NOT NULL, dedupe_key TEXT NOT NULL, body_pruned_at INTEGER, snapshot_ref TEXT, " +
+        "UNIQUE(stream_id, source_epoch, native_event_id, event_version));" +
+        "CREATE TABLE digests (" +
+        "id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, app_id TEXT NOT NULL, app_label TEXT NOT NULL, " +
+        "thread_hint TEXT, category TEXT NOT NULL, disposition TEXT NOT NULL, urgency TEXT NOT NULL, " +
+        "digest TEXT NOT NULL, event_ids_json TEXT NOT NULL, situation_key TEXT NOT NULL);" +
+        "CREATE VIRTUAL TABLE digests_fts USING fts5(" +
+        "digest_id UNINDEXED, digest, app_label, thread_hint, category, tokenize = 'trigram');" +
+        "PRAGMA user_version = 2;",
+      );
+    });
     const ledger = new AssistantLedger({ stateDir: dir1 });
     registerCleanup(() => ledger.close());
     const now = Date.now();

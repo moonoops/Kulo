@@ -1,8 +1,7 @@
-import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import {
-  createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type TranscriptContext,
+  createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
   AssistantEntry, createRegistry, Harness, InboxDoc, MemoryStorage, UserEntry,
@@ -22,9 +21,9 @@ import {
 import { AssistantEchoSuppressor } from "../packages/hub/src/assistant-echo.js";
 import { makeAssistantEvent, makeConnectorBatch, makeConnectorEvent } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
+import { createHubFixture, textTurn as txt, toolTurn as call } from "./helpers/hub-harness.js";
 import { connectWsClient, createMockHttpServer, type TestWsClient } from "./helpers/net-ws-harness.js";
-import { registerCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
+import { registerCleanup, stubEnv, useTempDir, withSqliteDb } from "./helpers/temp-env.js";
 
 const LARK = "com.electron.lark";
 const MAIL = "com.apple.mail";
@@ -33,10 +32,7 @@ const HA = "home-assistant";
 const DISMISS = "/api/assistant/items/dismiss";
 const idFn = (t: string) => t;
 const redactSecret = (v: string) => v.replace(/sk-[a-zA-Z0-9]{12,}/g, "[REDACTED]");
-const jsonMsg = (o: unknown) => fauxAssistantMessage(fauxText(JSON.stringify(o)));
-const txt = (s: string) => fauxAssistantMessage([fauxText(s)]);
-const call = (n: string, a: Record<string, unknown>) =>
-  fauxAssistantMessage([fauxToolCall(n, a)], { stopReason: "toolUse" });
+const jsonMsg = (o: unknown) => txt(JSON.stringify(o));
 const sortMsg = (digest: string, situationKey: string, title: string, ex: Record<string, unknown> = {}) =>
   jsonMsg({ digest, category: "work", disposition: "notify_brain", urgency: "high", situationKey, title, ...ex });
 const cardMsg = (kind: string, title: string, summary: string) =>
@@ -192,13 +188,13 @@ describe("AssistantLedger & AmbientModelService", () => {
     expect(await ledger.searchDigests({ query: "开会" })).toHaveLength(1);
     await ledger.close();
 
-    const rawDb = new DatabaseSync(ledger.dbPath);
-    expect((rawDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(3);
-    const tables = (rawDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
-      .map((r) => r.name);
-    expect(tables).toEqual(expect.arrayContaining(["ha_sentinel_state", "ha_automation_backups", "lark_sync_cursors"]));
-    rawDb.exec("PRAGMA user_version = 99");
-    rawDb.close();
+    withSqliteDb(ledger.dbPath, (rawDb) => {
+      expect((rawDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(3);
+      const tables = (rawDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
+        .map((r) => r.name);
+      expect(tables).toEqual(expect.arrayContaining(["ha_sentinel_state", "ha_automation_backups", "lark_sync_cursors"]));
+      rawDb.exec("PRAGMA user_version = 99");
+    });
     const future = new AssistantLedger({ stateDir });
     registerCleanup(() => future.close());
     await expect(future.searchDigests({ query: "开会" })).rejects.toThrow(/unsupported assistant\.sqlite schema version 99/i);

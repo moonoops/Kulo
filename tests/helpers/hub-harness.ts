@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall,
   type AssistantMessage, type FauxModelDefinition, type FauxProviderState,
@@ -7,38 +8,59 @@ import {
   type ToolResultMessage, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
-  resolveHubConfig, startKuloHubServer,
+  KuloStateDoc, resolveHubConfig, startKuloHubServer,
   type KuloHub, type KuloHubConfigOverrides, type KuloHubInitOptions,
   type KuloHubServer, type KuloHubServerOptions,
 } from "@kulo/hub";
+import type { ExecutionTrustMode, TicketCardView } from "@kulo/protocol";
 import { HUB_TEST_ADMIN_TOKEN } from "./hub-auth.js";
 import { openTestHub } from "./secure-hub.js";
-import { autoCleanup, useTempDir } from "./temp-env.js";
+import { routeSettingsTitleRequests } from "./settings-title-provider.js";
+import { autoCleanup, useTempDir, waitFor } from "./temp-env.js";
 
 export type ScriptedRole = "orchestrator" | "worker" | "ambient";
 export type ScriptedReply = AssistantMessage | string;
 export interface ScriptedCall {
-  role: ScriptedRole; index: number; model: Model<string>;
-  options: SimpleStreamOptions | undefined; state: FauxProviderState;
+  role: ScriptedRole;
+  index: number;
+  model: Model<string>;
+  options: SimpleStreamOptions | undefined;
+  state: FauxProviderState;
 }
 export type ScriptedFn = (ctx: TranscriptContext, call: ScriptedCall) => ScriptedReply | Promise<ScriptedReply>;
 export type ScriptedHandler = ScriptedReply | ScriptedFn | Array<ScriptedReply | ScriptedFn>;
 export interface ScriptedHandlers {
-  orchestrator?: ScriptedHandler; worker?: ScriptedHandler;
-  ambient?: ScriptedHandler; fallback?: ScriptedHandler; respond?: ScriptedFn;
+  orchestrator?: ScriptedHandler;
+  worker?: ScriptedHandler;
+  ambient?: ScriptedHandler;
+  fallback?: ScriptedHandler;
+  respond?: ScriptedFn;
 }
 export interface ScriptedModelsOptions extends ScriptedHandlers {
-  provider?: string; modelId?: string; models?: FauxModelDefinition[];
+  provider?: string;
+  modelId?: string;
+  models?: FauxModelDefinition[];
+  withTitleRouter?: boolean;
 }
 export interface HubApiRequestOptions {
-  body?: unknown; binary?: Uint8Array; token?: string | null; headers?: Record<string, string>;
+  body?: unknown;
+  binary?: Uint8Array;
+  token?: string | null;
+  headers?: Record<string, string>;
 }
 export interface HubFixtureOptions extends ScriptedHandlers {
-  prefix?: string; provider?: string; modelId?: string; models?: Models;
-  scripted?: ScriptedModelsOptions; authToken?: string; enableLocalEnv?: boolean;
+  prefix?: string;
+  provider?: string;
+  modelId?: string;
+  models?: Models;
+  scripted?: ScriptedModelsOptions;
+  withTitleRouter?: boolean;
+  authToken?: string;
+  enableLocalEnv?: boolean;
   config?: KuloHubConfigOverrides;
   hubInit?: Omit<KuloHubInitOptions, "config" | "models" | "providerId">;
-  http?: boolean | KuloHubServerOptions; autoCleanup?: boolean;
+  http?: boolean | KuloHubServerOptions;
+  autoCleanup?: boolean;
 }
 
 export function collectContextTools(ctx: TranscriptContext): Set<string> {
@@ -53,14 +75,42 @@ export function collectContextTools(ctx: TranscriptContext): Set<string> {
   return names;
 }
 
-export const isOrchestratorContext = (ctx: TranscriptContext): boolean => collectContextTools(ctx).has("kulo_dispatch");
-export const isAmbientContext = (ctx: TranscriptContext): boolean => collectContextTools(ctx).size === 0;
-export const isWorkerContext = (ctx: TranscriptContext): boolean => !isOrchestratorContext(ctx) && !isAmbientContext(ctx);
+export const isOrchestratorContext = (ctx: TranscriptContext): boolean =>
+  collectContextTools(ctx).has("kulo_dispatch");
+export const isAmbientContext = (ctx: TranscriptContext): boolean =>
+  collectContextTools(ctx).size === 0;
+export const isWorkerContext = (ctx: TranscriptContext): boolean =>
+  !isOrchestratorContext(ctx) && !isAmbientContext(ctx);
 
 export function contentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  return content.map((p) => (p && typeof p === "object" && "text" in p && typeof p.text === "string" ? p.text : "")).join("");
+  return content
+    .map((p) => (p && typeof p === "object" && "text" in p && typeof p.text === "string" ? p.text : ""))
+    .join("");
+}
+
+export function extractSystemText(ctx: TranscriptContext): string {
+  const head = typeof ctx.systemPrompt === "string" ? ctx.systemPrompt : "";
+  const rest = ctx.messages
+    .filter((m) => m.role === "system")
+    .flatMap((m) => {
+      const text = "content" in m
+        ? (typeof m.content === "string" ? m.content : JSON.stringify(m.content))
+        : "";
+      const sections = "sections" in m && m.sections && typeof m.sections === "object"
+        ? Object.values(m.sections).filter((v): v is string => typeof v === "string")
+        : [];
+      return [text, ...sections];
+    });
+  return [head, ...rest].join("\n");
+}
+
+export function extractSkillCatalog(ctx: TranscriptContext): string {
+  const entries = ctx.messages.flatMap((m) =>
+    m.role === "system" && m.sections?.kulo_skills ? [m.sections.kulo_skills] : [],
+  );
+  return entries.at(-1) ?? "";
 }
 
 export function lastUserText(ctx: TranscriptContext): string {
@@ -77,7 +127,10 @@ export const allUserText = (ctx: TranscriptContext): string =>
 export function toolResults(ctx: TranscriptContext, toolName?: string): ToolResultMessage[] {
   let idx = -1;
   for (let i = ctx.messages.length - 1; i >= 0; i -= 1) {
-    if (ctx.messages[i]?.role === "user") { idx = i; break; }
+    if (ctx.messages[i]?.role === "user") {
+      idx = i;
+      break;
+    }
   }
   return ctx.messages.slice(idx + 1).filter(
     (m): m is ToolResultMessage => m.role === "toolResult" && (!toolName || m.toolName === toolName),
@@ -85,38 +138,53 @@ export function toolResults(ctx: TranscriptContext, toolName?: string): ToolResu
 }
 
 export const allToolResults = (ctx: TranscriptContext, toolName?: string): ToolResultMessage[] =>
-  ctx.messages.filter((m): m is ToolResultMessage => m.role === "toolResult" && (!toolName || m.toolName === toolName));
+  ctx.messages.filter(
+    (m): m is ToolResultMessage => m.role === "toolResult" && (!toolName || m.toolName === toolName),
+  );
 
-export const toolResultText = (res: ToolResultMessage | undefined): string => (res ? contentText(res.content) : "");
+export const toolResultText = (res: ToolResultMessage | undefined): string =>
+  (res ? contentText(res.content) : "");
+
+export const allToolResultsText = (ctx: TranscriptContext, toolName?: string): string =>
+  allToolResults(ctx, toolName).map((m) => JSON.stringify(m.content)).join("\n");
 
 export const textTurn = (text: string, options?: Parameters<typeof fauxAssistantMessage>[1]): AssistantMessage =>
   fauxAssistantMessage([fauxText(text)], options);
 
 export const toolTurn = (name: string, args: Record<string, unknown> = {}, id?: string): AssistantMessage =>
-  fauxAssistantMessage([fauxToolCall(name, args as ToolCall["arguments"], id ? { id } : undefined)], { stopReason: "toolUse" });
+  fauxAssistantMessage(
+    [fauxToolCall(name, args as ToolCall["arguments"], id ? { id } : undefined)],
+    { stopReason: "toolUse" },
+  );
 
 export const reportTurn = (summary = "Done", extra: Record<string, unknown> = {}): AssistantMessage =>
   toolTurn("kulo_report", { state: "ready", summary, ...extra });
 
-const toMsg = (reply: ScriptedReply): AssistantMessage => (typeof reply === "string" ? textTurn(reply) : reply);
+const toMsg = (reply: ScriptedReply): AssistantMessage =>
+  (typeof reply === "string" ? textTurn(reply) : reply);
 
 export function createScriptedModels(options: ScriptedModelsOptions = {}) {
   const providerId = options.provider ?? "openai";
   const modelId = options.modelId ?? options.models?.[0]?.id ?? "test-model";
   const faux = fauxProvider({ provider: providerId, models: options.models ?? [{ id: modelId }] });
   const models = createModels();
-  models.setProvider(faux.provider);
+  models.setProvider(options.withTitleRouter ? routeSettingsTitleRequests(faux) : faux.provider);
   const calls: Array<{ role: ScriptedRole; ctx: TranscriptContext; modelId: string }> = [];
   const counts: Record<ScriptedRole, number> = { orchestrator: 0, worker: 0, ambient: 0 };
   let handlers: ScriptedHandlers = { ...options };
 
   const dispatch = async (
-    ctx: TranscriptContext, streamOpts: SimpleStreamOptions | undefined,
-    state: FauxProviderState, model: Model<string>,
+    ctx: TranscriptContext,
+    streamOpts: SimpleStreamOptions | undefined,
+    state: FauxProviderState,
+    model: Model<string>,
   ): Promise<AssistantMessage> => {
-    if (faux.getPendingResponseCount() < 4) faux.appendResponses([dispatch, dispatch, dispatch, dispatch]);
+    if (faux.getPendingResponseCount() < 4) {
+      faux.appendResponses([dispatch, dispatch, dispatch, dispatch]);
+    }
     const role: ScriptedRole = isOrchestratorContext(ctx)
-      ? "orchestrator" : isAmbientContext(ctx) ? "ambient" : "worker";
+      ? "orchestrator"
+      : isAmbientContext(ctx) ? "ambient" : "worker";
     const index = counts[role]++;
     calls.push({ role, ctx, modelId: model.id });
     const call: ScriptedCall = { role, index, model, options: streamOpts, state };
@@ -124,12 +192,17 @@ export function createScriptedModels(options: ScriptedModelsOptions = {}) {
     const h = handlers[role] ?? handlers.fallback;
     if (h === undefined) return textTurn("ok");
     const step = Array.isArray(h) ? h[Math.min(index, Math.max(0, h.length - 1))] : h;
-    return step === undefined ? textTurn("ok") : toMsg(typeof step === "function" ? await step(ctx, call) : step);
+    if (step === undefined) return textTurn("ok");
+    return toMsg(typeof step === "function" ? await step(ctx, call) : step);
   };
 
   faux.setResponses([dispatch, dispatch, dispatch, dispatch, dispatch, dispatch]);
   return {
-    models, faux, providerId, modelId, calls,
+    models,
+    faux,
+    providerId,
+    modelId,
+    calls,
     setHandlers(next: ScriptedHandlers) {
       handlers = { ...next };
       counts.orchestrator = counts.worker = counts.ambient = 0;
@@ -140,18 +213,27 @@ export function createScriptedModels(options: ScriptedModelsOptions = {}) {
 export function createHubApiClient(baseUrl: string, defaultToken = HUB_TEST_ADMIN_TOKEN) {
   const request = async <T = unknown>(method: string, pathname: string, opts: HubApiRequestOptions = {}) => {
     const token = opts.token === undefined ? defaultToken : opts.token;
+    const contentHeader = opts.binary
+      ? { "content-type": "application/octet-stream" }
+      : opts.body !== undefined ? { "content-type": "application/json" } : {};
     const headers: Record<string, string> = {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(opts.binary ? { "content-type": "application/octet-stream" }
-        : opts.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...contentHeader,
       ...opts.headers,
     };
-    const body = opts.binary ? new Uint8Array(opts.binary)
+    const body = opts.binary
+      ? new Uint8Array(opts.binary)
       : opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
     const response = await fetch(new URL(pathname, baseUrl), { method, headers, body });
     const text = await response.text();
     let data: unknown = undefined;
-    if (text) { try { data = JSON.parse(text); } catch { data = text; } }
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
     return { status: response.status, ok: response.ok, headers: response.headers, data: data as T, text, response };
   };
   type Opts = Omit<HubApiRequestOptions, "body">;
@@ -173,9 +255,14 @@ export async function createHubFixture(options: HubFixtureOptions = {}) {
   fs.mkdirSync(localEnvRoot, { recursive: true });
 
   const scripted = options.models ? undefined : createScriptedModels({
-    provider: options.provider, modelId: options.modelId,
-    orchestrator: options.orchestrator, worker: options.worker,
-    ambient: options.ambient, fallback: options.fallback, respond: options.respond,
+    provider: options.provider,
+    modelId: options.modelId,
+    withTitleRouter: options.withTitleRouter,
+    orchestrator: options.orchestrator,
+    worker: options.worker,
+    ambient: options.ambient,
+    fallback: options.fallback,
+    respond: options.respond,
     ...options.scripted,
   });
   const models = options.models ?? scripted!.models;
@@ -186,14 +273,26 @@ export async function createHubFixture(options: HubFixtureOptions = {}) {
     options.enableLocalEnv ?? options.config?.enableLocalEnv ?? Boolean(options.worker || options.scripted?.worker);
 
   const hub: KuloHub = await openTestHub({
-    ...options.hubInit, models, providerId,
+    ...options.hubInit,
+    models,
+    providerId,
     config: {
-      host: "127.0.0.1", authToken, envTokens: {}, watchdogMinutes: 0,
-      ...options.config, stateDir, identityDir, localEnvRoot, enableLocalEnv,
+      host: "127.0.0.1",
+      authToken,
+      envTokens: {},
+      watchdogMinutes: 0,
+      ...options.config,
+      stateDir,
+      identityDir,
+      localEnvRoot,
+      enableLocalEnv,
       memory: { ...resolveHubConfig({ stateDir }).memory, enabled: false, ...options.config?.memory },
       model: {
-        baseUrl: "http://127.0.0.1/v1", apiMode: "openai-completions",
-        defaultProvider: providerId, defaultModel: modelId, thinkingLevel: "off",
+        baseUrl: "http://127.0.0.1/v1",
+        apiMode: "openai-completions",
+        defaultProvider: providerId,
+        defaultModel: modelId,
+        thinkingLevel: "off",
         ...options.config?.model,
       },
     },
@@ -202,13 +301,20 @@ export async function createHubFixture(options: HubFixtureOptions = {}) {
   let server: KuloHubServer | undefined;
   let api: HubApiClient | undefined;
   const close = autoCleanup(async () => {
-    try { await server?.close(); } finally { await hub.close(); }
+    try {
+      await server?.close();
+    } finally {
+      await hub.close();
+    }
   }, options.autoCleanup !== false);
 
   const startHttpServer = async (serverOpts: KuloHubServerOptions = {}) => {
     if (!server) {
       server = await startKuloHubServer(hub, {
-        host: "127.0.0.1", port: 0, enableMcpAppSandboxProxy: false, ...serverOpts,
+        host: "127.0.0.1",
+        port: 0,
+        enableMcpAppSandboxProxy: false,
+        ...serverOpts,
       });
       api = createHubApiClient(server.url, authToken);
     }
@@ -217,12 +323,132 @@ export async function createHubFixture(options: HubFixtureOptions = {}) {
   if (options.http) await startHttpServer(typeof options.http === "object" ? options.http : {});
 
   return {
-    dir, stateDir, identityDir, localEnvRoot, hub, models, scripted,
-    get server() { return server; },
-    get api() { return api; },
+    dir,
+    stateDir,
+    identityDir,
+    localEnvRoot,
+    hub,
+    models,
+    scripted,
+    get server() {
+      return server;
+    },
+    get api() {
+      return api;
+    },
     startHttpServer,
     close,
   };
+}
+
+export async function sendAndWait(
+  hub: KuloHub,
+  text: string,
+  opts?: Parameters<KuloHub["sendUserMessage"]>[1],
+) {
+  return (await hub.sendUserMessage(text, opts)).wait(BACKGROUND_CONTEXT);
+}
+
+export function waitForTicketStatus(
+  hub: KuloHub,
+  ticketId: string,
+  status: TicketCardView["status"] = "ready",
+  opts: { timeoutMs?: number; runEpoch?: number; requireClean?: boolean } = {},
+) {
+  return waitFor(async () => {
+    const snap = await hub.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
+    const ticket = snap?.tickets[ticketId];
+    if (!ticket || ticket.status !== status) return false;
+    if (opts.runEpoch !== undefined && ticket.runEpoch !== opts.runEpoch) return false;
+    if (opts.requireClean && ticket.cleanupPending) return false;
+    return ticket;
+  }, opts.timeoutMs ?? 15_000);
+}
+
+export function waitForTopicSettled(
+  hub: KuloHub,
+  topicId = "root",
+  pred: (view: Awaited<ReturnType<KuloHub["getTopicView"]>>) => boolean = (v) =>
+    v.messages.some((m) => m.role === "assistant"),
+  timeoutMs = 15_000,
+) {
+  return waitFor(async () => {
+    const view = await hub.getTopicView(topicId);
+    return !view.live.busy && pred(view) ? view : false;
+  }, timeoutMs);
+}
+
+export async function setExecutionTrustMode(
+  hub: KuloHub,
+  mode: ExecutionTrustMode,
+  opts: { allowCoderSubagents?: boolean } = {},
+): Promise<void> {
+  const settings = hub.getSettingsView();
+  await hub.updateSettingsBlock(
+    "executor",
+    settings.blocks.executor.revision,
+    { ...settings.blocks.executor.value, executionTrustMode: mode },
+    BACKGROUND_CONTEXT,
+  );
+  if (opts.allowCoderSubagents) {
+    await hub.updateSettingsBlock(
+      "roles",
+      settings.blocks.roles.revision,
+      { ...settings.blocks.roles.value, coder: { ...settings.blocks.roles.value.coder!, allowSubagents: true } },
+      BACKGROUND_CONTEXT,
+    );
+  }
+}
+
+export async function createProjectAndDispatch(
+  hub: KuloHub,
+  projectDir: string,
+  opts: { tag?: string; role?: string; deviceId?: string; goal?: string; scope?: string } = {},
+) {
+  fs.mkdirSync(projectDir, { recursive: true });
+  const tag = opts.tag ?? "task";
+  const project = await hub.projects.create({
+    commandId: `p-${tag}`,
+    name: `Proj-${tag}`,
+    deviceId: opts.deviceId ?? "local",
+    workspaceDir: projectDir,
+  });
+  const card = await hub.dispatchTicket({
+    commandId: `t-${tag}`,
+    title: `Ticket ${tag}`,
+    goal: opts.goal ?? `Goal ${tag}`,
+    scope: opts.scope ?? "proj",
+    role: opts.role ?? "coder",
+    projectId: project.id,
+  });
+  return { projectDir, project, card };
+}
+
+export async function seedKuloTicket(
+  hub: KuloHub,
+  envId: string,
+  id = "T-SHARED",
+  extra: Record<string, unknown> = {},
+): Promise<void> {
+  await hub.harness.commit(async (tx) => {
+    const doc = await tx.doc(KuloStateDoc);
+    doc.tickets[id] = {
+      id,
+      commandId: `seed-${id}`,
+      title: "共享任务",
+      goal: "verify",
+      scope: "test",
+      role: "coder",
+      status: "blocked",
+      envId,
+      workspaceDir: "/test/workspace",
+      workerConversationId: Number(hub.rootConversation.id),
+      runEpoch: 1,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      ...extra,
+    } as never;
+  }, BACKGROUND_CONTEXT);
 }
 
 export type ScriptedModelsHandle = ReturnType<typeof createScriptedModels>;

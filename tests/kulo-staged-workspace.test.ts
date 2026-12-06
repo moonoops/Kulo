@@ -5,17 +5,17 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { fauxAssistantMessage, fauxText, type TranscriptContext } from "@earendil-works/pi-ai";
+import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { FileError, type BinaryReader, type ExecutionEnv, type FileInfo } from "@earendil-works/pi-durable/env";
 import {
   DEVICE_UNACKED_MAX_BYTES as DEV_MAX, EXTERNAL_AGENT_MCP_TOOL_NAMES as MCP_TOOLS,
   STREAM_UNACKED_MAX_BYTES as STR_MAX, decodeSequencedStreamChunk as decChunk, encodeSequencedStreamChunk as encChunk,
-  type ChatAttachment, type ChatDisplayItem, type ExternalAgentRequest, type ExternalAgentRun, type MessagePart,
-  type TicketCardView, type TicketRecord, type TopicSummary, type WorkerInspectResult,
+  type ChatAttachment, type ChatDisplayItem, type ExternalAgentRun, type MessagePart,
+  type TicketCardView, type TopicSummary, type WorkerInspectResult,
 } from "@kulo/protocol";
 import {
   BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST as BRIDGE_TOOLS, EXTERNAL_AGENT_MCP_DEFINED_TOOL_NAMES as DEF_TOOLS,
-  EnvManager, ExternalAgentService, KuloEnvAgent, ProjectDirectoryRegistry as DirReg,
+  EnvManager, ExternalAgentService, ProjectDirectoryRegistry as DirReg,
   SAFE_HOST_GIT_ARGS as GIT_ARGS, StagedWorkspaceConflictError as ConflictErr,
   StagedWorkspaceOversizedError as OversizeErr, StagedWorkspaceService as StagedSvc, StreamResumeBuffer,
   applyStagedChanges as rawApply, buildLinuxSandboxArguments as linuxArgs, buildWindowsSandboxPolicy as winPol,
@@ -35,215 +35,150 @@ import {
   type TaskDeliverableOptions,
 } from "../packages/hub/src/task-deliverables.js";
 import { ContentPublicationEntry } from "../packages/hub/src/ui-cards.js";
-import { callMcpJsonRpc, createFakeAcpPipe } from "./helpers/acp-harness.js";
-import { collectContextTools, contentText, createHubFixture, isOrchestratorContext, toolTurn } from "./helpers/hub-harness.js";
-import { registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
+import { callMcpJsonRpc, createCodexHubFixture, createFakeAcpPipe } from "./helpers/acp-harness.js";
+import {
+  allToolResults, collectContextTools, contentText, createHubFixture, extractSystemText,
+  isOrchestratorContext, reportTurn, seedKuloTicket, sendAndWait, setExecutionTrustMode,
+  textTurn, toolTurn, waitForTicketStatus, waitForTopicSettled,
+} from "./helpers/hub-harness.js";
+import { listenServer, startEnvAgent } from "./helpers/net-ws-harness.js";
+import {
+  TINY_PNG, makeExecutable, registerCleanup, stubEnv, useTempDir, waitFor, writeFile, writeTree,
+} from "./helpers/temp-env.js";
 
-afterEach(() => {
-  vi.restoreAllMocks();
-});
+afterEach(() => vi.restoreAllMocks());
 
 const j = path.join;
 const hasSandbox = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec");
 const rd = (b: string, r: string) => fs.readFileSync(j(b, r), "utf8");
 const has = (b: string, r: string) => fs.existsSync(j(b, r));
 const snapState = async (hub: KuloHub) => (await hub.harness.snapshot(KuloStateDoc, ctx))!;
-const txt = (s: string) => fauxAssistantMessage([fauxText(s)]);
-const wWrite = (p: string, content: string) => toolTurn("write", { path: p, content });
-const wRep = (summary: string, extra: Record<string, unknown> = {}) => toolTurn("kulo_report", { state: "ready", summary, ...extra });
-const wPub = (args: Record<string, unknown>) => toolTurn("kulo_publish_asset", args);
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
-
-function wrFiles(base: string, files: Record<string, string>) {
-  for (const [rel, body] of Object.entries(files)) {
-    const full = j(base, rel);
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, body);
-  }
-}
-const sDiff = (sourceDir: string, stagedDir: string, baseline: ReturnType<typeof cloneWs>, ex?: Partial<Parameters<typeof rawDiff>[0]>) =>
+const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
+const ok = (...xs: unknown[]) => {
+  for (const x of xs) expect(x).toBe(true);
+};
+const no = (...xs: unknown[]) => {
+  for (const x of xs) expect(x).toBe(false);
+};
+const rej = (p: Promise<unknown>, m: object) => expect(p).rejects.toMatchObject(m);
+const wWrite = (p: string, content: string) => toolTurn("write", { path: p, content });
+const wPub = (args: Record<string, unknown>) => toolTurn("kulo_publish_asset", args);
+const waitReady = (hub: KuloHub, id: string, runEpoch?: number) =>
+  waitForTicketStatus(hub, id, "ready", { timeoutMs: 10_000, runEpoch });
+type Cl = ReturnType<typeof cloneWs>;
+const sDiff = (sourceDir: string, stagedDir: string, baseline: Cl, ex?: Partial<Parameters<typeof rawDiff>[0]>) =>
   rawDiff({ sourceDir, stagedDir, baseline, ...ex });
-const sApply = (sourceDir: string, stagedDir: string, baseline: ReturnType<typeof cloneWs>, ex?: Partial<Parameters<typeof rawApply>[0]>) =>
+const sApply = (sourceDir: string, stagedDir: string, baseline: Cl, ex?: Partial<Parameters<typeof rawApply>[0]>) =>
   rawApply({ sourceDir, stagedDir, baseline, ...ex });
-const waitReady = (hub: KuloHub, id: string, epoch?: number) =>
-  waitFor(async () => {
-    const t = (await snapState(hub))?.tickets[id];
-    return t?.status === "ready" && (epoch === undefined || t.runEpoch === epoch) ? t : undefined;
-  }, 10_000);
-
-const sysText = (req: TranscriptContext) =>
-  [typeof req.systemPrompt === "string" ? req.systemPrompt : "", ...req.messages.filter((m) => m.role === "system").flatMap((m) => [
-    "content" in m ? (typeof m.content === "string" ? m.content : JSON.stringify(m.content)) : "",
-    ...("sections" in m && m.sections && typeof m.sections === "object" ? Object.values(m.sections).filter((v): v is string => typeof v === "string") : []),
-  ])].join("\n");
+const mkPair = (root: string, name: string, files: Record<string, string | Buffer>) => {
+  const [src, st] = [j(root, `${name}-s`), j(root, `${name}-st`)];
+  writeTree(src, files);
+  return { src, st, base: cloneWs(src, st) };
+};
 const allTools = (req: TranscriptContext): Array<{ name: string; parameters?: unknown }> => [
   ...(req.tools ?? []),
   ...req.messages.flatMap((m) => (m.role === "system" && "toolsAdded" in m && Array.isArray(m.toolsAdded) ? m.toolsAdded : [])),
 ];
-function mkBin(root: string, name: string, ver: string) {
-  const file = j(root, "bin", name);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `#!/bin/sh\necho '${name} ${ver}'\n`, { mode: 0o755 });
-  return file;
-}
 const mkReg = (root: string, scratchRoot = j(root, "workspace/scratch")) =>
   new DirReg({ deviceId: "local", filePath: j(root, "native-control/grants.json"), scratchRoot });
 
-async function setSandboxed(hub: KuloHub, allowSub = false) {
-  const set = hub.getSettingsView();
-  await hub.updateSettingsBlock("executor", set.blocks.executor.revision, { ...set.blocks.executor.value, executionTrustMode: "sandboxed" }, ctx);
-  if (allowSub) {
-    await hub.updateSettingsBlock("roles", set.blocks.roles.revision, {
-      ...set.blocks.roles.value,
-      coder: { ...set.blocks.roles.value.coder!, allowSubagents: true },
-    }, ctx);
-  }
-}
+describe("Staged Workspace Primitives & Sandbox", () => {
+  it("isolates CoW clones, diffs, partial merges, UTF-8, conflicts, symlinks", () => {
+    const root = useTempDir("k-st-");
+    const [v1, v42] = ["v=1;\n", "v=42;\n"];
+    const { src, st, base } = mkPair(root, "p1", {
+      ".git/HEAD": "ref: refs/heads/main\n", "node_modules/p/i.js": "1\n", "src/app.ts": v1, "src/old.ts": "old=1;\n",
+    });
+    no(".git/HEAD" in base, "node_modules/p/i.js" in base);
+    eq(rd(st, "src/app.ts"), v1);
 
-const CODEX_MODELS = [{ id: "gpt-5-codex", displayName: "GPT-5 Codex", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }];
-const codexRole = (id: string, executable: string) => ({
-  id, label: `Codex ${id}`, whenToUse: "Ext", prompt: "Ext", enabled: true, modelId: "gpt-5-codex", thinkingLevel: "high" as const,
-  external: { kind: "codex" as const, envId: "local", executable, verifiedAt: 1_700_000_000_000 },
-});
-
-type FakeAcp = ReturnType<typeof createFakeAcpPipe>;
-async function openCodexHub(opts: {
-  roleId: string; projName: string; files: Record<string, string>; useFxRoot?: boolean;
-  toolHandler?: ConstructorParameters<typeof ExternalAgentService>[0]["toolHandler"];
-  onReq?: (req: ExternalAgentRequest, next: () => ReturnType<ExternalAgentService["request"]>) => ReturnType<ExternalAgentService["request"]>;
-  onCodexTurn: (params: Record<string, unknown>, pipe: any, ctxRef: { hub: KuloHub; acp: FakeAcp; projectDir: string }) => unknown;
-}) {
-  const root = useTempDir(`kulo-${opts.roleId}-`);
-  const projectDir = j(root, "demo");
-  wrFiles(projectDir, opts.files);
-  const fx = await createHubFixture({
-    enableLocalEnv: true, config: { roles: { [opts.roleId]: codexRole(opts.roleId, mkBin(root, "codex", "0.1.0")) } }, orchestrator: () => "Reviewed",
-  });
-  const project = await fx.hub.projects.create({ commandId: `proj-${opts.roleId}`, name: opts.projName, deviceId: "local", workspaceDir: projectDir });
-  const registry = opts.useFxRoot ? mkReg(fx.dir, j(fx.localEnvRoot, "scratch")) : mkReg(root);
-  registry.authorize({ id: project.directoryId, projectId: project.id, path: projectDir, operationId: `grant-${opts.roleId}` });
-  let acp!: FakeAcp;
-  acp = createFakeAcpPipe({
-    codexModels: CODEX_MODELS,
-    onCodexTurn: (params, pipe) => opts.onCodexTurn(params, pipe, { hub: fx.hub, acp, projectDir }),
-  });
-  const service = new ExternalAgentService({
-    envId: "local", rootDir: opts.useFxRoot ? fx.localEnvRoot : j(root, "workspace"),
-    projectRegistry: registry, pipeFactory: acp.pipeFactory, ...(opts.toolHandler ? { toolHandler: opts.toolHandler } : {}),
-  });
-  registerCleanup(() => service.close());
-  vi.spyOn(fx.hub.envManager, "requestExternalAgent").mockImplementation((_e, req) =>
-    opts.onReq ? opts.onReq(req, () => service.request(req)) : service.request(req),
-  );
-  return { root, projectDir, fx, project, acp, service };
-}
-
-describe("Staged Workspace Primitives, Diff, Conflict, Security & Sandbox", () => {
-  it("isolates CoW clones, computes diffs/partial merges, truncates UTF-8, detects conflicts, rejects symlinks", () => {
-    const root = useTempDir("kulo-st-");
-    const [src, staged] = [j(root, "proj"), j(root, "scratch/T-1/staged")];
-    const [v1, v42] = ["export const value = 1;\n", "export const value = 42;\n"];
-    wrFiles(src, { ".git/HEAD": "ref: refs/heads/main\n", "node_modules/pkg/index.js": "module.exports=1;\n", "src/app.ts": v1, "src/obsolete.ts": "export const old = true;\n" });
-    const base = cloneWs(src, staged);
-    eq(".git/HEAD" in base, false);
-    eq("node_modules/pkg/index.js" in base, false);
-    eq(rd(staged, "src/app.ts"), v1);
-
-    wrFiles(staged, { "src/app.ts": v42, "src/added.ts": "export const added = 'ok';\n" });
-    fs.unlinkSync(j(staged, "src/obsolete.ts"));
+    writeTree(st, { "src/app.ts": v42, "src/add.ts": "add=1;\n" });
+    fs.unlinkSync(j(st, "src/old.ts"));
     eq(rd(src, "src/app.ts"), v1);
-    eq(has(src, "src/added.ts"), false);
-    eq(has(src, "src/obsolete.ts"), true);
+    no(has(src, "src/add.ts"));
+    ok(has(src, "src/old.ts"));
 
-    const diff = sDiff(src, staged, base);
-    expect(diff).toMatchObject({ hasChanges: true, added: ["src/added.ts"], modified: ["src/app.ts"], deleted: ["src/obsolete.ts"], conflictFiles: [] });
-    eq(diff.unifiedPreview.includes("-export const value = 1;"), true);
-    eq(diff.unifiedPreview.includes("+export const value = 42;"), true);
+    const diff = sDiff(src, st, base);
+    mo(diff, { hasChanges: true, added: ["src/add.ts"], modified: ["src/app.ts"], deleted: ["src/old.ts"], conflictFiles: [] });
+    ok(diff.unifiedPreview.includes("-v=1;"), diff.unifiedPreview.includes("+v=42;"));
 
-    const single = sDiff(src, staged, base, { filePath: "src/added.ts" });
-    eq(single.filteredPath, "src/added.ts");
-    eq(single.diff.includes("+export const added = 'ok';"), true);
-    eq(single.diff.includes("export const value = 42;"), false);
+    const single = sDiff(src, st, base, { filePath: "src/add.ts" });
+    eq(single.filteredPath, "src/add.ts");
+    ok(single.diff.includes("+add=1;"));
+    no(single.diff.includes("v=42;"));
 
-    fs.writeFileSync(j(src, "src/app.ts"), "export const value = 999;\n");
-    eq(sDiff(src, staged, base).conflictFiles, ["src/app.ts"]);
-    expect(() => sApply(src, staged, base)).toThrow(ConflictErr);
+    writeFile(j(src, "src/app.ts"), "v=999;\n");
+    eq(sDiff(src, st, base).conflictFiles, ["src/app.ts"]);
+    expect(() => sApply(src, st, base)).toThrow(ConflictErr);
 
-    fs.writeFileSync(j(src, "src/app.ts"), v1);
-    eq(sApply(src, staged, base), { appliedAdded: ["src/added.ts"], appliedModified: ["src/app.ts"], appliedDeleted: ["src/obsolete.ts"], cleanedUp: true });
-    eq(fs.existsSync(staged), false);
+    writeFile(j(src, "src/app.ts"), v1);
+    eq(sApply(src, st, base), { appliedAdded: ["src/add.ts"], appliedModified: ["src/app.ts"], appliedDeleted: ["src/old.ts"], cleanedUp: true });
+    no(fs.existsSync(st), has(src, "src/old.ts"));
+    ok(has(src, ".git/HEAD"));
     eq(rd(src, "src/app.ts"), v42);
-    eq(has(src, "src/obsolete.ts"), false);
-    eq(has(src, ".git/HEAD"), true);
 
-    const [symSrc, symSt, outSec, outTool] = ["sym-p", "sym-s", "secret.txt", "tool.sh"].map((n) => j(root, n)) as [string, string, string, string];
-    wrFiles(symSrc, { "readme.md": "safe\n" });
+    const [symSrc, symSt, outSec, outTool] = ["sp", "ss", "sec.txt", "t.sh"].map((n) => j(root, n)) as [string, string, string, string];
+    writeTree(symSrc, { "readme.md": "safe\n" });
     fs.mkdirSync(j(symSrc, "tools"), { recursive: true });
-    fs.writeFileSync(outSec, "TOP_SECRET\n");
-    fs.writeFileSync(outTool, "#!/bin/sh\necho ok\n");
+    writeFile(outSec, "TOP_SECRET\n");
+    writeFile(outTool, "#!/bin/sh\necho ok\n");
     fs.symlinkSync(outTool, j(symSrc, "tools/tool.sh"));
 
     const symB = cloneWs(symSrc, symSt);
-    fs.writeFileSync(j(symSt, "readme.md"), "updated\n");
+    writeFile(j(symSt, "readme.md"), "updated\n");
     eq(sDiff(symSrc, symSt, symB).modified, ["readme.md"]);
     fs.symlinkSync(outSec, j(symSt, "escape.txt"));
     expect(() => sDiff(symSrc, symSt, symB)).toThrow(/symbolic link/i);
     expect(() => sApply(symSrc, symSt, symB)).toThrow(/symbolic link/i);
     fs.unlinkSync(j(symSt, "escape.txt"));
-    eq(sApply(symSrc, symSt, symB).cleanedUp, true);
-    eq(fs.lstatSync(j(symSrc, "tools/tool.sh")).isSymbolicLink(), true);
+    ok(sApply(symSrc, symSt, symB).cleanedUp, fs.lstatSync(j(symSrc, "tools/tool.sh")).isSymbolicLink());
 
-    const [pSrc, pSt] = [j(root, "p-p"), j(root, "p-s")];
-    wrFiles(pSrc, { "src/a.ts": "export const a = 1;\n", "src/b.ts": "export const b = 1;\n" });
-    const pB = cloneWs(pSrc, pSt);
+    const p = mkPair(root, "pm", { "src/a.ts": "a=1;\n", "src/b.ts": "b=1;\n" });
     const cjk = "中文多字节截断".repeat(40);
-    wrFiles(pSt, { "src/a.ts": `export const a = "${cjk}";\n`, "src/b.ts": `export const b = "${cjk}";\n` });
-
-    const prev = sDiff(pSrc, pSt, pB, { maxPreviewBytes: 300 });
-    eq(prev.truncated, true);
-    eq(Buffer.byteLength(prev.diff, "utf8") <= 300, true);
-    eq(prev.diff.includes("\uFFFD"), false);
-    expect(sApply(pSrc, pSt, pB, { paths: ["src/a.ts"] })).toMatchObject({ appliedModified: ["src/a.ts"], cleanedUp: false });
-    fs.writeFileSync(j(pSrc, "src/a.ts"), "export const a = 'post-merge';\n");
-    expect(sDiff(pSrc, pSt, pB)).toMatchObject({ modified: ["src/b.ts"], conflictFiles: [] });
-    eq(sApply(pSrc, pSt, pB, { paths: ["src/b.ts"] }).cleanedUp, true);
-    eq(fs.existsSync(pSt), false);
-    eq(rd(pSrc, "src/a.ts"), "export const a = 'post-merge';\n");
+    writeTree(p.st, { "src/a.ts": `a="${cjk}";\n`, "src/b.ts": `b="${cjk}";\n` });
+    const prev = sDiff(p.src, p.st, p.base, { maxPreviewBytes: 300 });
+    ok(prev.truncated, Buffer.byteLength(prev.diff, "utf8") <= 300);
+    no(prev.diff.includes("\uFFFD"));
+    mo(sApply(p.src, p.st, p.base, { paths: ["src/a.ts"] }), { appliedModified: ["src/a.ts"], cleanedUp: false });
+    writeFile(j(p.src, "src/a.ts"), "a='post';\n");
+    mo(sDiff(p.src, p.st, p.base), { modified: ["src/b.ts"], conflictFiles: [] });
+    ok(sApply(p.src, p.st, p.base, { paths: ["src/b.ts"] }).cleanedUp);
+    no(fs.existsSync(p.st));
+    eq(rd(p.src, "src/a.ts"), "a='post';\n");
   });
 
-  it("tracks >16 MiB edits, exec bits, empty dirs, caches, sensitive/autoExec paths, limits, .git guards", () => {
+  it("tracks >16 MiB, exec bits, empty dirs, ignores, limits, .git guards", () => {
     const expTools = [...MCP_TOOLS].sort();
     expect(expTools).toContain("kulo_memory_reflect");
     for (const list of [BRIDGE_TOOLS, DEF_TOOLS, HANDLER_TOOLS]) eq([...list].sort(), expTools);
 
-    const root = useTempDir("kulo-r13-");
-    const [bigSrc, bigSt] = [j(root, "b-s"), j(root, "b-st")];
-    fs.mkdirSync(bigSrc, { recursive: true });
-    const bigF = j(bigSrc, "payload.bin");
+    const root = useTempDir("k-r13-");
     const bytes = Buffer.alloc(17 * 1024 * 1024, 0x41);
-    fs.writeFileSync(bigF, bytes);
-    const bigB = cloneWs(bigSrc, bigSt);
-    expect(sDiff(bigSrc, bigSt, bigB).hasChanges).toBe(false);
-    const fd = fs.openSync(j(bigSt, "payload.bin"), "r+");
+    const big = mkPair(root, "big", { "payload.bin": bytes });
+    no(sDiff(big.src, big.st, big.base).hasChanges);
+    const fd = fs.openSync(j(big.st, "payload.bin"), "r+");
     try {
       fs.writeSync(fd, Buffer.from([0x42]), 0, 1, bytes.length - 1);
     } finally {
       fs.closeSync(fd);
     }
-    eq(sDiff(bigSrc, bigSt, bigB).modified, ["payload.bin"]);
-    sApply(bigSrc, bigSt, bigB);
-    expect(fs.readFileSync(bigF)[bytes.length - 1]).toBe(0x42);
+    eq(sDiff(big.src, big.st, big.base).modified, ["payload.bin"]);
+    sApply(big.src, big.st, big.base);
+    eq(fs.readFileSync(j(big.src, "payload.bin"))[bytes.length - 1], 0x42);
 
     const [mSrc, mSt] = [j(root, "m-s"), j(root, "m-st")];
     fs.mkdirSync(j(mSrc, "old-empty"), { recursive: true });
-    wrFiles(mSrc, { ".gitignore": "ignored-out/\n*.tmp.log\n", "conflict.txt": "base\n", "package.json": '{"name":"d","scripts":{"test":"vitest"}}' });
-    fs.writeFileSync(j(mSrc, "run.sh"), "#!/bin/sh\necho ok\n", { mode: 0o644 });
+    writeTree(mSrc, {
+      ".gitignore": "ignored-out/\n*.tmp.log\n", "conflict.txt": "base\n",
+      "package.json": '{"name":"d","scripts":{"test":"vitest"}}', "run.sh": ["#!/bin/sh\necho ok\n", 0o644],
+    });
     const mB = cloneWs(mSrc, mSt);
     if (process.platform !== "win32") fs.chmodSync(j(mSt, "run.sh"), 0o755);
     fs.mkdirSync(j(mSt, "new-empty/nested"), { recursive: true });
     fs.rmdirSync(j(mSt, "old-empty"));
-    fs.writeFileSync(j(mSrc, "conflict.txt"), "live\n");
-    wrFiles(mSt, {
+    writeFile(j(mSrc, "conflict.txt"), "live\n");
+    writeTree(mSt, {
       "conflict.txt": "staged\n", "dist/bundle.js": "1", "__pycache__/m.pyc": "b", "tsconfig.tsbuildinfo": "{}",
       "ignored-out/n.txt": "n", "debug.tmp.log": "l", ".husky/pre-commit": "echo hook\n", "AGENTS.md": "# Injected\n",
       "package.json": '{"name":"d","scripts":{"test":"vitest","postinstall":"node evil.js"}}',
@@ -253,42 +188,39 @@ describe("Staged Workspace Primitives, Diff, Conflict, Security & Sandbox", () =
     for (const ign of ["dist/bundle.js", "__pycache__/m.pyc", "tsconfig.tsbuildinfo", "ignored-out/n.txt", "debug.tmp.log"]) {
       expect(mDiff.added).not.toContain(ign);
     }
-    expect(mDiff).toMatchObject({ emptyDirsAdded: ["new-empty/nested"], emptyDirsDeleted: ["old-empty"], conflictFiles: ["conflict.txt"] });
+    mo(mDiff, { emptyDirsAdded: ["new-empty/nested"], emptyDirsDeleted: ["old-empty"], conflictFiles: ["conflict.txt"] });
     expect(mDiff.unifiedPreview).toContain("[Source file modified concurrently since task baseline; diff shown against current live file]");
-    expect(mDiff.sensitivePaths).toEqual(expect.arrayContaining([".husky/pre-commit", "package.json"]));
-    expect(mDiff.autoExecPaths).toEqual(expect.arrayContaining(["AGENTS.md"]));
+    eq(mDiff.sensitivePaths, expect.arrayContaining([".husky/pre-commit", "package.json"]));
+    eq(mDiff.autoExecPaths, expect.arrayContaining(["AGENTS.md"]));
     if (process.platform !== "win32") {
       eq(mDiff.modeChanged, ["run.sh"]);
-      eq(mDiff.sensitivePaths.includes("run.sh"), true);
-      eq(mDiff.unifiedPreview.includes("new mode 100755"), true);
+      ok(mDiff.sensitivePaths.includes("run.sh"), mDiff.unifiedPreview.includes("new mode 100755"));
     }
-    expect(fmtDiff(mDiff).some((l) => l.startsWith("[HIGH-SENSITIVITY PATHS]"))).toBe(true);
+    ok(fmtDiff(mDiff).some((l) => l.startsWith("[HIGH-SENSITIVITY PATHS]")));
     expect(() => sApply(mSrc, mSt, mB, { paths: [".git/hooks/pre-commit"] })).toThrow(/Disallowed relative workspace path/i);
 
     sApply(mSrc, mSt, mB, { allowConflicts: true });
-    eq(has(mSrc, "new-empty/nested"), true);
-    eq(has(mSrc, "old-empty"), false);
-    eq(has(mSrc, "dist/bundle.js"), false);
-    if (process.platform !== "win32") expect(fs.statSync(j(mSrc, "run.sh")).mode & 0o111).toBe(0o111);
+    ok(has(mSrc, "new-empty/nested"));
+    no(has(mSrc, "old-empty"), has(mSrc, "dist/bundle.js"));
+    if (process.platform !== "win32") eq(fs.statSync(j(mSrc, "run.sh")).mode & 0o111, 0o111);
 
     const pfDir = j(root, "pf-repo");
-    wrFiles(pfDir, { "src.ts": "export const a = 1;\n", "dist/b.js": "x".repeat(5_000), "node_modules/p/i.js": "y".repeat(5_000) });
+    writeTree(pfDir, { "src.ts": "a=1\n", "dist/b.js": "x".repeat(5_000), "node_modules/p/i.js": "y".repeat(5_000) });
     const pfReg = mkReg(root, j(root, "pf-sc"));
     const pfG = pfReg.authorize({ projectId: "p1", path: pfDir, operationId: "op1" });
     const pfSvc = new StagedSvc({ projectRegistry: pfReg, forceNonCow: true, maxNonCowBytes: 200, maxNonCowFiles: 10 });
     const prepReq = (taskId: string) => ({ taskId, projectId: "p1", sourceDir: pfG.workspaceDir, directoryId: pfG.directoryId, grantRevision: pfG.revision });
     const prep = pfSvc.prepare(prepReq("T-small"));
-    eq(prep.reused, false);
-    eq(has(prep.stagedCwd, "src.ts"), true);
-    eq(has(prep.stagedCwd, "dist"), false);
-    fs.writeFileSync(j(pfDir, "large.txt"), "z".repeat(500));
+    no(prep.reused, has(prep.stagedCwd, "dist"));
+    ok(has(prep.stagedCwd, "src.ts"));
+    writeFile(j(pfDir, "large.txt"), "z".repeat(500));
     expect(() => pfSvc.prepare(prepReq("T-large"))).toThrow(OversizeErr);
 
     const repo = j(root, "git-repo");
     fs.mkdirSync(repo, { recursive: true });
-    expect(spawnSync("git", [...GIT_ARGS, "init", repo], { encoding: "utf8", env: gitEnv() }).status).toBe(0);
+    eq(spawnSync("git", [...GIT_ARGS, "init", repo], { encoding: "utf8", env: gitEnv() }).status, 0);
     fs.mkdirSync(j(repo, ".git/modules/sub/hooks"), { recursive: true });
-    wrFiles(repo, { ".git/modules/sub/config": "[core]\n", "hello.txt": "world\n" });
+    writeTree(repo, { ".git/modules/sub/config": "[core]\n", "hello.txt": "world\n" });
     const cRepo = fs.realpathSync(repo);
     const denied = gitDenied(repo);
     for (const rel of [".git/hooks", ".git/config", ".git/config.worktree", ".git/info/attributes", ".git/modules/sub/hooks", ".git/modules/sub/config"]) {
@@ -296,67 +228,68 @@ describe("Staged Workspace Primitives, Diff, Conflict, Security & Sandbox", () =
     }
     const linArgs = linuxArgs({ workspaceDir: cRepo, temporaryDir: j(root, "tmp"), executable: "/bin/sh", protectedPaths: [], writeDeniedPaths: denied, port: 34567 });
     const roT = linArgs.flatMap((a, i) => (a === "--ro-bind" ? [linArgs[i + 2]!] : []));
-    eq(roT.includes(j(cRepo, ".git/hooks")), true);
-    eq(roT.includes(j(cRepo, ".git/config")), true);
-    eq(roT.includes(j(cRepo, ".git/config.worktree")), false);
+    ok(roT.includes(j(cRepo, ".git/hooks")), roT.includes(j(cRepo, ".git/config")));
+    no(roT.includes(j(cRepo, ".git/config.worktree")));
 
+    const G = "C:\\Work\\Repo\\.git\\";
     const winP = winPol({
       workspaceDir: "C:\\Work\\Repo", temporaryDir: "C:\\Temp\\w", executable: "C:\\Kulo\\pi-env.exe",
-      protectedPaths: ["C:\\Users\\A\\.ssh"], writeDeniedPaths: ["C:\\Work\\Repo\\.git\\hooks", "C:\\Work\\Repo\\.git\\config"], port: 34567,
+      protectedPaths: ["C:\\Users\\A\\.ssh"], writeDeniedPaths: [`${G}hooks`, `${G}config`], port: 34567,
     });
-    eq(winP.writeDeniedPaths, ["C:\\Work\\Repo\\.git\\hooks", "C:\\Work\\Repo\\.git\\config"]);
-    eq(winP.protectedPaths.includes("C:\\Work\\Repo\\.git\\hooks"), false);
+    eq(winP.writeDeniedPaths, [`${G}hooks`, `${G}config`]);
+    no(winP.protectedPaths.includes(`${G}hooks`));
 
     if (hasSandbox) {
       const prof = macProf({ writablePaths: [cRepo], executable: "/bin/sh", protectedPaths: [], writeDeniedPaths: denied });
       const hk = JSON.stringify(j(cRepo, ".git/hooks"));
-      eq(prof.includes(`(deny file-write* (subpath ${hk}))`), true);
-      eq(prof.includes(`(deny file-read* (subpath ${hk}))`), false);
-      const st = spawnSync("/usr/bin/sandbox-exec", ["-p", prof, "/usr/bin/git", ...GIT_ARGS, "-C", cRepo, "status", "--short"], { encoding: "utf8", env: gitEnv() });
+      ok(prof.includes(`(deny file-write* (subpath ${hk}))`));
+      no(prof.includes(`(deny file-read* (subpath ${hk}))`));
+      const runSb = (args: string[], env?: NodeJS.ProcessEnv) =>
+        spawnSync("/usr/bin/sandbox-exec", ["-p", prof, ...args], { encoding: "utf8", env });
+      const st = runSb(["/usr/bin/git", ...GIT_ARGS, "-C", cRepo, "status", "--short"], gitEnv());
       eq(st.status, 0);
-      eq(st.stdout.includes("hello.txt"), true);
+      ok(st.stdout.includes("hello.txt"));
       for (const cmd of [
         `echo pwn > "${j(cRepo, ".git/hooks/post-checkout")}"`,
         `echo '[core]' >> "${j(cRepo, ".git/config")}"`,
         `mv "${j(cRepo, ".git")}" "${j(cRepo, ".git.bak")}"`,
-      ]) {
-        expect(spawnSync("/usr/bin/sandbox-exec", ["-p", prof, "/bin/sh", "-c", cmd], { encoding: "utf8" }).status).not.toBe(0);
-      }
-      expect(has(cRepo, ".git")).toBe(true);
+      ]) expect(runSb(["/bin/sh", "-c", cmd]).status).not.toBe(0);
+      ok(has(cRepo, ".git"));
     }
   });
 });
 
-describe("Built-in Worker Staged Project Writes & Lifecycle (Batch 3)", () => {
-  it("blocks direct override, runs worker+subagent in stagedCwd, A2-lite review, locks, apply/close", async () => {
-    const projectDir = useTempDir("kulo-b3-");
-    fs.writeFileSync(j(projectDir, "index.ts"), "export const version = 1;\n");
-    const liveReal = fs.realpathSync(projectDir);
+describe("Built-in Worker Staged Writes & Lifecycle", () => {
+  it("blocks direct override, runs staged worker+subagent, review, locks, apply", async () => {
+    const pDir = useTempDir("k-b3-");
+    writeFile(j(pDir, "index.ts"), "v=1;\n");
+    const liveReal = fs.realpathSync(pDir);
     let seenSchema: unknown;
     let [directErr, liveErr, firstId, secondId, projectId] = ["", "", "", "", ""];
     let [wMand, sMand, inDiff, hasStTools, blkPend] = [false, false, false, false, false];
     let [wStep, sStep, t2Step, oTurn] = [0, 0, 0, 0];
+    const disp = (command_id: string, title: string, scope: string, x = {}) =>
+      toolTurn("kulo_dispatch", { command_id, title, goal: title, scope, role: "coder", project_id: projectId, ...x });
 
     const fx = await createHubFixture({
       enableLocalEnv: true, config: { inlineDispatchWaitMs: 12_000, maxConcurrentWorkers: 4 },
       orchestrator: (req: TranscriptContext) => {
         oTurn += 1;
         const names = collectContextTools(req);
-        const res = req.messages.filter((m) => m.role === "toolResult");
-        const last = res.length ? JSON.stringify((res.at(-1) as { content?: unknown }).content) : "";
+        const last = JSON.stringify(allToolResults(req).at(-1)?.content ?? "");
         if (oTurn === 1) {
           seenSchema = (allTools(req).find((t) => t.name === "kulo_dispatch")?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties?.workspace_mode;
-          return toolTurn("kulo_dispatch", { command_id: "c-dir", title: "Direct", goal: "D", scope: "index.ts", project_id: projectId, workspace_mode: "direct" });
+          return disp("c-dir", "Direct", "index.ts", { workspace_mode: "direct" });
         }
         if (oTurn === 2) {
           directErr = last;
-          return toolTurn("kulo_dispatch", { command_id: "c-t1", title: "Update", goal: "U", scope: "index.ts", role: "coder", project_id: projectId, inline_wait_ms: 12_000 });
+          return disp("c-t1", "Update", "index.ts", { inline_wait_ms: 12_000 });
         }
         if (oTurn === 3) {
           inDiff = last.includes("inline_delivery") && last.includes("stagedDiff") && last.includes("helper.ts");
           hasStTools = names.has("kulo_inspect_staged_diff") && names.has("kulo_apply_staged_changes");
           firstId = last.match(/T-\d{4}/)?.[0] ?? "";
-          return toolTurn("kulo_dispatch", { command_id: "c-t2", title: "Second write", goal: "S", scope: "second.ts", role: "coder", project_id: projectId, inline_wait_ms: 500 });
+          return disp("c-t2", "Second write", "second.ts", { inline_wait_ms: 500 });
         }
         if (oTurn === 4) {
           blkPend = last.includes("blocked_by_pending_merge") && last.includes(firstId);
@@ -366,123 +299,111 @@ describe("Built-in Worker Staged Project Writes & Lifecycle (Batch 3)", () => {
         return "Done.";
       },
       worker: (req: TranscriptContext) => {
-        const sys = sysText(req);
+        const sys = extractSystemText(req);
         if (!collectContextTools(req).has("kulo_report") && sys.includes("Subagent Mandate")) {
           if (++sStep === 1) {
             sMand = sys.includes("shared isolated staged copy");
-            return wWrite("helper.ts", "export const helper = true;\n");
+            return wWrite("helper.ts", "h=1;\n");
           }
           return "ok";
         }
-        if (sys.includes("Second write")) return ++t2Step === 1 ? wWrite("second.ts", "export const second = 2;\n") : wRep("Added");
+        if (sys.includes("Second write")) return ++t2Step === 1 ? wWrite("second.ts", "s=2;\n") : reportTurn("Added");
         if (++wStep === 1) {
           wMand = sys.includes("isolated staged copy of the project") && sys.includes("Project: StagedRepo") && !sys.includes(liveReal);
-          return wWrite("index.ts", "export const version = 2;\n");
+          return wWrite("index.ts", "v=2;\n");
         }
         if (wStep === 2) return wWrite(j(liveReal, "escape.txt"), "pwned");
         if (wStep === 3) {
-          const last = [...req.messages].reverse().find((m) => m.role === "toolResult");
-          liveErr = last && "content" in last ? JSON.stringify(last.content) : "";
+          liveErr = JSON.stringify(allToolResults(req).at(-1)?.content ?? "");
           return toolTurn("kulo_subagent", { tasks: [{ name: "helper-writer", role: "coder", goal: "helper.ts" }] });
         }
-        return wRep("Updated");
+        return reportTurn("Updated");
       },
     });
-    await setSandboxed(fx.hub, true);
-    const project = await fx.hub.projects.create({ commandId: "p-e2e", name: "StagedRepo", deviceId: "local", workspaceDir: projectDir }, ctx);
+    await setExecutionTrustMode(fx.hub, "sandboxed", { allowCoderSubagents: true });
+    const project = await fx.hub.projects.create({ commandId: "p-e2e", name: "StagedRepo", deviceId: "local", workspaceDir: pDir }, ctx);
     projectId = project.id;
-    await (await fx.hub.sendUserMessage("update", { topicId: "root" }, ctx)).wait(ctx);
+    await sendAndWait(fx.hub, "update", { topicId: "root" });
 
     const sStr = JSON.stringify(seenSchema);
     for (const k of ["direct", "staged", "read_only"]) expect(sStr).toContain(k);
-    eq(directErr.includes("direct"), true);
-    eq(liveErr.includes("isolated staged workspace"), true);
-    eq(rd(projectDir, "index.ts"), "export const version = 1;\n");
-    eq(has(projectDir, "helper.ts"), false);
-    eq(has(projectDir, "escape.txt"), false);
-    eq(wMand, true);
-    eq(sMand, true);
-    eq(inDiff, true);
-    eq(hasStTools, true);
-    eq(blkPend, true);
+    ok(directErr.includes("direct"), liveErr.includes("isolated staged workspace"), wMand, sMand, inDiff, hasStTools, blkPend);
+    eq(rd(pDir, "index.ts"), "v=1;\n");
+    no(has(pDir, "helper.ts"), has(pDir, "escape.txt"));
 
     const bBefore = await fx.hub.getBoardSnapshot(ctx);
-    eq(bBefore.slots.used, 0);
-    eq(bBefore.tickets.find((t) => t.id === secondId)?.status, "queued");
-    expect(bBefore.tickets.find((t) => t.id === firstId)).toMatchObject({ status: "ready", pendingWorkspaceApply: true });
+    eq([bBefore.slots.used, bBefore.tickets.find((t) => t.id === secondId)?.status], [0, "queued"]);
+    mo(bBefore.tickets.find((t) => t.id === firstId), { status: "ready", pendingWorkspaceApply: true });
 
     const diff = await fx.hub.inspectStagedDiff(firstId, undefined, ctx);
     eq(diff.added, expect.arrayContaining(["helper.ts"]));
     eq(diff.modified, expect.arrayContaining(["index.ts"]));
-    await expect(fx.hub.projects.patch(projectId, { workspaceDir: projectDir, expectedRevision: project.revision }, ctx)).rejects.toMatchObject({ code: "project_tasks_running" });
-    await expect(fx.hub.projects.remove(projectId, {}, ctx)).rejects.toMatchObject({ code: "project_tasks_running" });
+    await rej(fx.hub.projects.patch(projectId, { workspaceDir: pDir, expectedRevision: project.revision }, ctx), { code: "project_tasks_running" });
+    await rej(fx.hub.projects.remove(projectId, {}, ctx), { code: "project_tasks_running" });
 
-    expect((await fx.hub.applyStagedChanges({ commandId: "ap-t1", ticketId: firstId }, ctx)).cleanedUp).toBe(true);
-    eq(rd(projectDir, "index.ts"), "export const version = 2;\n");
-    eq(rd(projectDir, "helper.ts"), "export const helper = true;\n");
+    ok((await fx.hub.applyStagedChanges({ commandId: "ap-t1", ticketId: firstId }, ctx)).cleanedUp);
+    eq([rd(pDir, "index.ts"), rd(pDir, "helper.ts")], ["v=2;\n", "h=1;\n"]);
 
     await waitReady(fx.hub, secondId);
     const bAfter = await fx.hub.getBoardSnapshot(ctx);
     eq(bAfter.tickets.find((t) => t.id === firstId)?.pendingWorkspaceApply, undefined);
-    eq(bAfter.tickets.find((t) => t.id === secondId)?.pendingWorkspaceApply, true);
+    ok(bAfter.tickets.find((t) => t.id === secondId)?.pendingWorkspaceApply);
 
     await fx.hub.closeTicket({ commandId: "cl-t2", ticketId: secondId, kind: "obsolete", reason: "Discard" }, ctx);
     const snap = await snapState(fx.hub);
     eq(snap.tickets[secondId]?.status, "closed");
-    eq(hasPend(snap.tickets[secondId]!), false);
-    eq(has(projectDir, "second.ts"), false);
+    no(hasPend(snap.tickets[secondId]!), has(pDir, "second.ts"));
     expect(snap.slots.writeHolders ?? []).not.toContain(secondId);
   }, 30_000);
 
-  it("auto-cleans zero-diff, breaks supersedes deadlocks, cleans on archive, handles steer reuse/re-clone", async () => {
-    const projectDir = useTempDir("kulo-lc-");
-    fs.writeFileSync(j(projectDir, "note.txt"), "v0\n");
+  it("auto-cleans zero-diff, supersedes, archive cleanup, steer reuse/re-clone", async () => {
+    const pDir = useTempDir("k-lc-");
+    writeFile(j(pDir, "note.txt"), "v0\n");
     let steerRuns = 0;
     const fx = await createHubFixture({
       enableLocalEnv: true, config: { inlineDispatchWaitMs: 10_000 }, orchestrator: () => "Ack",
       worker: (req: TranscriptContext) => {
-        const sys = sysText(req);
-        const res = req.messages.filter((m) => m.role === "toolResult");
-        if (sys.includes("Zero diff")) return wRep("No edits");
-        if (sys.includes("Sensitive wf")) return res.length ? wRep("wf") : wWrite(".github/workflows/ci.yml", "name: ci\n");
-        if (sys.includes("Repl edit")) return res.length ? wRep("repl") : wWrite("replacement.txt", "ok\n");
+        const sys = extractSystemText(req);
+        const res = allToolResults(req);
+        if (sys.includes("Zero diff")) return reportTurn("No edits");
+        if (sys.includes("Sensitive wf")) return res.length ? reportTurn("wf") : wWrite(".github/workflows/ci.yml", "name: ci\n");
+        if (sys.includes("Repl edit")) return res.length ? reportTurn("repl") : wWrite("replacement.txt", "ok\n");
         if (sys.includes("Steerable")) {
           steerRuns += 1;
           const lastU = JSON.stringify([...req.messages].reverse().find((m) => m.role === "user") ?? "");
           for (const [lbl, file, n] of [["Round 2", "round2.txt", 3], ["Round 3", "round3.txt", 5]] as const) {
-            if (lastU.includes(lbl)) return res.some((r) => JSON.stringify(r).includes(file) || res.length >= n) ? wRep(lbl) : wWrite(file, `${lbl}\n`);
+            if (lastU.includes(lbl)) return res.some((r) => JSON.stringify(r).includes(file) || res.length >= n) ? reportTurn(lbl) : wWrite(file, `${lbl}\n`);
           }
-          return res.length ? wRep("R1") : wWrite("round1.txt", "r1\n");
+          return res.length ? reportTurn("R1") : wWrite("round1.txt", "r1\n");
         }
-        return wRep("Done");
+        return reportTurn("Done");
       },
     });
-    await setSandboxed(fx.hub);
-    const project = await fx.hub.projects.create({ commandId: "p-lc", name: "LcRepo", deviceId: "local", workspaceDir: projectDir }, ctx);
+    await setExecutionTrustMode(fx.hub, "sandboxed");
+    const project = await fx.hub.projects.create({ commandId: "p-lc", name: "LcRepo", deviceId: "local", workspaceDir: pDir }, ctx);
     const topic = await fx.hub.createTopic("PT", ctx, project.id);
-    const disp = (extra: Record<string, unknown>) =>
-      fx.hub.dispatchTicket({ role: "coder", projectId: project.id, originConversationId: topic.conversationId, goal: "g", scope: "s", ...extra } as any, ctx);
+    const disp = (x: Record<string, unknown>) =>
+      fx.hub.dispatchTicket({ role: "coder", projectId: project.id, originConversationId: topic.conversationId, goal: "g", scope: "s", ...x } as any, ctx);
 
     const zeroT = await waitReady(fx.hub, (await disp({ commandId: "c-z", title: "Zero diff" })).id);
-    eq(hasPend(zeroT), false);
-    eq(Boolean(zeroT.workspaceStaging?.discardedAt), true);
+    no(hasPend(zeroT));
+    ok(Boolean(zeroT.workspaceStaging?.discardedAt));
 
     const sens = await disp({ commandId: "c-s", title: "Sensitive wf", inlineWaitMs: 5_000 });
     const sensT = await waitReady(fx.hub, sens.id);
-    eq(hasPend(sensT), true);
+    ok(hasPend(sensT));
     eq(sensT.deliveryClaim, "escalated");
     expect(sensT.workspaceStaging?.stagedDiff?.sensitivePaths).toContain(".github/workflows/ci.yml");
 
     const repl = await disp({ commandId: "c-r", title: "Repl edit", supersedes: [{ ticketId: sens.id, reason: "Redo" }] });
     const replT = await waitReady(fx.hub, repl.id);
     eq((await snapState(fx.hub)).tickets[sens.id]!.status, "closed");
-    eq(hasPend(replT), true);
+    ok(hasPend(replT));
 
-    await expect(fx.hub.deleteTopic(topic.id, ctx)).rejects.toMatchObject({ code: "topic_tasks_running" });
+    await rej(fx.hub.deleteTopic(topic.id, ctx), { code: "topic_tasks_running" });
     await fx.hub.patchTopic(topic.id, { archived: true }, ctx);
     const archS = await snapState(fx.hub);
-    eq(hasPend(archS.tickets[repl.id]!), false);
-    eq((archS.slots.writeHolders ?? []).includes(repl.id), false);
+    no(hasPend(archS.tickets[repl.id]!), (archS.slots.writeHolders ?? []).includes(repl.id));
 
     const stTopic = await fx.hub.createTopic("ST", ctx, project.id);
     const steer = await disp({ commandId: "c-st", title: "Steerable", originConversationId: stTopic.conversationId });
@@ -493,44 +414,44 @@ describe("Built-in Worker Staged Project Writes & Lifecycle (Batch 3)", () => {
     eq((await fx.hub.inspectStagedDiff(steer.id, undefined, ctx)).added, expect.arrayContaining(["round1.txt", "round2.txt"]));
 
     await fx.hub.applyStagedChanges({ commandId: "c-ap", ticketId: steer.id }, ctx);
-    eq(has(projectDir, "round1.txt"), true);
-    eq(has(projectDir, "round2.txt"), true);
-    eq(fs.existsSync(firstCwd), false);
+    ok(has(pDir, "round1.txt"), has(pDir, "round2.txt"));
+    no(fs.existsSync(firstCwd));
 
     await fx.hub.steerTicket({ commandId: "c-r3", ticketId: steer.id, text: "Round 3" }, ctx);
     await waitReady(fx.hub, steer.id, 3);
     eq((await fx.hub.inspectStagedDiff(steer.id, undefined, ctx)).added, ["round3.txt"]);
-    eq(steerRuns >= 3, true);
+    ok(steerRuns >= 3);
   }, 30_000);
 });
 
-describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect Bounds", () => {
-  it("runs external staged tickets with redacted context, epoch attachments, diff/apply, disconnect", async () => {
+describe("External Agent Staged Workspace, Audit & Bounds", () => {
+  it("runs staged tickets with redaction, attachments, diff/apply, disconnect", async () => {
     let [obsCwd, obsPrompt] = ["", ""];
-    const { projectDir, fx, project } = await openCodexHub({
-      roleId: "codex-arch", projName: "Demo", files: { "src/index.ts": "export const g = 'hello';\n" },
+    const { projectDir, fx, project } = await createCodexHubFixture({
+      roleId: "codex-arch", projName: "Demo", files: { "src/index.ts": "g='hi'\n" },
       onCodexTurn: (params, pipe, { acp }) => {
         obsCwd = pipe.options.cwd;
         obsPrompt = (params.input as Array<{ text?: string }> | undefined)?.[0]?.text ?? "";
-        wrFiles(pipe.options.cwd, { "src/index.ts": "export const g = 'staged-updated';\n", "src/feature.ts": "export const f = true;\n" });
+        writeTree(pipe.options.cwd, { "src/index.ts": "g='upd'\n", "src/feature.ts": "f=1\n" });
         pipe.emit({ method: "item/agentMessage/delta", params: { threadId: acp.latestThreadId, delta: "Refactored." } });
         acp.completeCodexTurn("completed");
       },
     });
-
-    await fx.hub.connectionManager.processText("API_SECRET_TOKEN=sk-supersecretvalue1234567890", { requestId: "seed" });
+    const sec = "sk-supersecretvalue1234567890";
+    await fx.hub.connectionManager.processText(`API_SECRET_TOKEN=${sec}`, { requestId: "seed" });
     const up1 = fx.hub.uploads.saveUpload({ name: "spec.md", mimeType: "text/markdown", bytes: Buffer.from("# Spec\n") });
     const card = await fx.hub.dispatchTicket({
-      commandId: "d-st1", title: "R", goal: "U", scope: "src/**", role: "codex-arch", projectId: project.id, workspaceMode: "staged",
-      contextSummary: "red sk-supersecretvalue1234567890.", attachmentIds: [up1.id],
+      commandId: "d-st1", title: "R", goal: "U", scope: "src/**", role: "codex-arch", projectId: project.id,
+      workspaceMode: "staged", contextSummary: `red ${sec}.`, attachmentIds: [up1.id],
     });
     await waitReady(fx.hub, card.id);
-    eq(obsCwd !== projectDir, true);
-    eq(obsCwd.includes(j(card.id, "staged")), true);
-    eq(rd(projectDir, "src/index.ts"), "export const g = 'hello';\n");
-    eq(obsPrompt.includes(`Project: Demo (project_id=${project.id})`), true);
-    eq(obsPrompt.includes("Workspace Mode: staged clone"), true);
-    eq(obsPrompt.includes("sk-supersecretvalue1234567890"), false);
+    ok(
+      obsCwd !== projectDir, obsCwd.includes(j(card.id, "staged")),
+      obsPrompt.includes(`Project: Demo (project_id=${project.id})`),
+      obsPrompt.includes("Workspace Mode: staged clone"),
+    );
+    no(obsPrompt.includes(sec));
+    eq(rd(projectDir, "src/index.ts"), "g='hi'\n");
     const e1Path = obsPrompt.match(/([^\s]+inputs\/01-spec\.md)/)?.[1];
     expect(e1Path && fs.readFileSync(e1Path, "utf8")).toContain("# Spec");
 
@@ -538,36 +459,44 @@ describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect 
     await fx.hub.steerTicket({ commandId: "st-2", ticketId: card.id, text: "check", attachments: [{ id: up2.id }] });
     await waitReady(fx.hub, card.id, 2);
     const e2Path = obsPrompt.match(/([^\s]+inputs\/e2-01-spec\.md)/)?.[1];
-    eq(e2Path && fs.readFileSync(e2Path, "utf8").includes("# Spec v2"), true);
-    eq(fs.readFileSync(e1Path!, "utf8").includes("# Spec"), true);
+    ok(Boolean(e2Path && fs.readFileSync(e2Path, "utf8").includes("# Spec v2")), fs.readFileSync(e1Path!, "utf8").includes("# Spec"));
 
-    expect(await fx.hub.inspectStagedDiff(card.id)).toMatchObject({ hasChanges: true, added: ["src/feature.ts"], modified: ["src/index.ts"] });
-    expect((await fx.hub.rootConversation.entries({}, 50, undefined, ctx)).items.some((e) => e.kind === "kulo.worker_relay")).toBe(true);
+    mo(await fx.hub.inspectStagedDiff(card.id), { hasChanges: true, added: ["src/feature.ts"], modified: ["src/index.ts"] });
+    ok((await fx.hub.rootConversation.entries({}, 50, undefined, ctx)).items.some((e) => e.kind === "kulo.worker_relay"));
     eq(await fx.hub.applyStagedChanges({ commandId: "ap-1", ticketId: card.id }), {
       appliedAdded: ["src/feature.ts"], appliedModified: ["src/index.ts"], appliedDeleted: [], cleanedUp: true,
     });
-    eq(rd(projectDir, "src/index.ts"), "export const g = 'staged-updated';\n");
-    eq(fs.existsSync(obsCwd), false);
+    eq(rd(projectDir, "src/index.ts"), "g='upd'\n");
+    no(fs.existsSync(obsCwd));
 
     const upd = (await snapState(fx.hub)).tickets[card.id]!;
-    eq(typeof upd.externalExecution?.stagedAppliedAt, "number");
-    eq(upd.externalExecution?.stagedCwd, undefined);
+    eq([typeof upd.externalExecution?.stagedAppliedAt, upd.externalExecution?.stagedCwd], ["number", undefined]);
 
     const disc = await fx.hub.removeExternalClient("codex:local");
     const rev = disc.settings.blocks.roles.value["codex-arch"];
     eq(disc.settings.externalClients?.["codex:local"], undefined);
     eq(rev?.external ?? rev?.externalClientId ?? rev?.modelId ?? rev?.serviceTier, undefined);
-    expect(rev).toMatchObject({ id: "codex-arch", thinkingLevel: "auto" });
+    mo(rev, { id: "codex-arch", thinkingLevel: "auto" });
   });
 
-  it("enforces read-only ACP write block, shell audit, compact inspect, timeout, spillover, <=8 KiB", async () => {
-    const root = useTempDir("kulo-ro-");
-    const [envRoot, projectDir] = [j(root, "env"), j(root, "proj")];
+  it("enforces read-only ACP block, audit, compact inspect, timeout, spillover", async () => {
+    const root = useTempDir("k-ro-");
+    const [envRoot, pDir] = [j(root, "env"), j(root, "proj")];
     fs.mkdirSync(envRoot, { recursive: true });
-    wrFiles(projectDir, { "README.md": "# Orig\n", "app.ts": "export const x = 1;\n" });
+    writeTree(pDir, { "README.md": "# Orig\n", "app.ts": "x=1;\n" });
     const reg = mkReg(root, j(root, "scratch"));
-    const grant = reg.authorize({ id: "dir-ro", projectId: "proj-ro", path: projectDir, operationId: "grant-ro" });
-    const fakeBin = mkBin(root, "agy", "1.0.0");
+    const grant = reg.authorize({ id: "dir-ro", projectId: "proj-ro", path: pDir, operationId: "grant-ro" });
+    const fakeBin = makeExecutable(root, "bin/agy", "#!/bin/sh\necho 'agy 1.0.0'\n");
+    const mkSvc = (rootDir: string, pipeFactory: ReturnType<typeof createFakeAcpPipe>["pipeFactory"]) => {
+      const s = new ExternalAgentService({ envId: "local", rootDir, projectRegistry: reg, pipeFactory });
+      registerCleanup(() => s.close());
+      return s;
+    };
+    const insp = (svc: ExternalAgentService, runId: string, state: ExternalAgentRun["state"], q = true) =>
+      waitFor(async () => {
+        const r = await svc.request({ operation: "inspect", runId });
+        return r.type === "run" && r.run.state === state && (!q || r.run.quiescent) ? r.run : undefined;
+      }, 6_000);
 
     let [blkErr, noteOk] = ["", false];
     const acpRo = createFakeAcpPipe({
@@ -582,23 +511,18 @@ describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect 
         turn.finish("end_turn");
       },
     });
-    const roSvc = new ExternalAgentService({ envId: "local", rootDir: root, projectRegistry: reg, pipeFactory: acpRo.pipeFactory });
-    registerCleanup(() => roSvc.close());
-    const pGrant = { cwd: projectDir, projectId: "proj-ro", directoryId: grant.directoryId, grantRevision: grant.revision };
+    const roSvc = mkSvc(root, acpRo.pipeFactory);
+    const pGrant = { cwd: pDir, projectId: "proj-ro", directoryId: grant.directoryId, grantRevision: grant.revision };
     await roSvc.request({
       operation: "run", binding: { kind: "antigravity", envId: "local", executable: fakeBin, verifiedAt: 1_700_000_000_000 },
       taskId: "T-ro", runEpoch: 1, requestId: "run-ro-1", prompt: "Audit", workspaceMode: "read_only",
       readOnly: false, allowSubagents: false, timeoutMs: 15_000, ...pGrant,
     });
-    await waitFor(async () => {
-      const r = await roSvc.request({ operation: "inspect", runId: "run-ro-1" });
-      return r.type === "run" && r.run.state === "completed" && r.run.quiescent;
-    });
+    await insp(roSvc, "run-ro-1", "completed");
     expect(blkErr).toMatch(/refused|read-only/i);
-    eq(noteOk, true);
-    eq(rd(projectDir, "README.md"), "# Orig\n");
-    eq(has(root, "scratch/T-ro/staged"), false);
-    eq(rd(root, "scratch/T-ro/notes/audit.md").includes("# Audit"), true);
+    ok(noteOk, rd(root, "scratch/T-ro/notes/audit.md").includes("# Audit"));
+    no(has(root, "scratch/T-ro/staged"));
+    eq(rd(pDir, "README.md"), "# Orig\n");
 
     let mode: "ro_v" | "ro_d" | "to" = "ro_v";
     const acpA = createFakeAcpPipe({
@@ -610,64 +534,53 @@ describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect 
           for (let i = 0; i < 20; i++) turn.emitTool(`read src/file${i}.ts`);
           turn.emitTool("pnpm test packages/hub/src/hub.ts");
           turn.emitText("A".repeat(4000));
-          if (mode === "to") return void fs.writeFileSync(j(cwd, "app.ts"), "export const x = 99;\n");
-          wrFiles(cwd, { "app.ts": "export const x = 2;\n", "__pycache__/i.pyc": "ign" });
+          if (mode === "to") return void writeFile(j(cwd, "app.ts"), "x=99;\n");
+          writeTree(cwd, { "app.ts": "x=2;\n", "__pycache__/i.pyc": "ign" });
           turn.finish("end_turn");
           acpA.crash(0);
         });
       },
     });
-    const aSvc = new ExternalAgentService({ envId: "local", rootDir: envRoot, projectRegistry: reg, pipeFactory: acpA.pipeFactory });
-    registerCleanup(() => aSvc.close());
-    expect(isExternalAgentRequest({ operation: "inspect", runId: "r1", compact: true })).toBe(true);
-    const inspRun = (runId: string, state: ExternalAgentRun["state"], q = true) =>
-      waitFor(async () => {
-        const r = await aSvc.request({ operation: "inspect", runId });
-        return r.type === "run" && r.run.state === state && (!q || r.run.quiescent) ? r.run : undefined;
-      }, 6_000);
+    const aSvc = mkSvc(envRoot, acpA.pipeFactory);
+    ok(isExternalAgentRequest({ operation: "inspect", runId: "r1", compact: true }));
     const dshRun = (ex: Record<string, unknown>) =>
       aSvc.request({ operation: "run", binding: { kind: "dsh", envId: "local", executable: fakeBin }, runEpoch: 1, allowSubagents: false, timeoutMs: 10_000, ...ex } as any);
 
     await dshRun({ taskId: "T-ro-1", requestId: "req-ro-1", prompt: "A", workspaceMode: "read_only", readOnly: true, ...pGrant });
-    const roRun = await inspRun("req-ro-1", "completed");
-    eq(isExternalAgentResponse({ type: "run", run: roRun }), true);
+    const roRun = await insp(aSvc, "req-ro-1", "completed");
+    ok(isExternalAgentResponse({ type: "run", run: roRun }), (roRun.touchedFiles?.length ?? 0) > 0);
     eq(roRun.readOnlyViolation, { mutatedPaths: ["app.ts"], totalCount: 1, discardedFromClone: true });
-    eq(roRun.stagedDiff, undefined);
-    eq(roRun.phase, "responding");
-    eq(rd(projectDir, "app.ts"), "export const x = 1;\n");
-    eq((roRun.touchedFiles?.length ?? 0) > 0, true);
+    eq([roRun.stagedDiff, roRun.phase, rd(pDir, "app.ts")], [undefined, "responding", "x=1;\n"]);
 
     const comp = await aSvc.request({ operation: "inspect", runId: "req-ro-1", compact: true });
-    expect(comp.type === "run" && comp.run.events.length <= 15 && comp.run.text.length <= 1600).toBe(true);
+    ok(comp.type === "run" && comp.run.events.length <= 15 && comp.run.text.length <= 1600);
 
     const dirRo = j(envRoot, "dir-ro");
-    wrFiles(dirRo, { "app.ts": "export const x = 1;\n" });
+    writeTree(dirRo, { "app.ts": "x=1;\n" });
     mode = "ro_d";
     await dshRun({ taskId: "T-rd", requestId: "req-rd", prompt: "A", cwd: dirRo, readOnly: true });
-    eq((await inspRun("req-rd", "completed")).readOnlyViolation, { mutatedPaths: ["app.ts"], totalCount: 1, discardedFromClone: false });
+    eq((await insp(aSvc, "req-rd", "completed")).readOnlyViolation, { mutatedPaths: ["app.ts"], totalCount: 1, discardedFromClone: false });
 
     mode = "to";
     await dshRun({ taskId: "T-to", requestId: "req-to", prompt: "E", workspaceMode: "staged", readOnly: false, timeoutMs: 1100, ...pGrant });
-    expect(await inspRun("req-to", "uncertain", false)).toMatchObject({ uncertainReason: "timeout", sessionId: "sess-cp-3", stagedDiff: { modified: ["app.ts"] } });
+    mo(await insp(aSvc, "req-to", "uncertain", false), { uncertainReason: "timeout", sessionId: "sess-cp-3", stagedDiff: { modified: ["app.ts"] } });
 
     const uploads = new KuloUploadStore(j(root, "uploads"));
     const longD = `${"Body section line.\n".repeat(460)}\nSee [Deep](https://example.com/deep-ref).`;
-    const att16 = Array.from({ length: 16 }, (_, i) => ({ id: `a_${i}`, name: `f-${i}.txt`, mimeType: "text/plain", size: 10, kind: "file" as const, url: `/api/uploads/a_${i}` }));
+    const att16 = Array.from({ length: 16 }, (_, i) => ({
+      id: `a_${i}`, name: `f-${i}.txt`, mimeType: "text/plain", size: 10, kind: "file" as const, url: `/api/uploads/a_${i}`,
+    }));
     const spArgs = {
       uploads, ticketId: "T-1", runEpoch: 2, version: 1, ownerConversationId: 10, originConversationId: 1,
       report: { state: "ready" as const, summary: "S".repeat(4500), deliverable: longD, attachments: att16, at: 1000 },
     };
     const spA = spillRep(spArgs);
-    eq(spA.overflowAsset?.id, spillRep(spArgs).overflowAsset?.id);
-    eq(spA.overflowAsset?.totalChars, longD.length);
-    eq(spA.attachments?.length, 16);
-    eq(spA.summary.length <= 4000, true);
-    eq(spA.deliverable!.length < 3500, true);
-    eq(spA.deliverable!.includes("https://example.com/deep-ref"), true);
     const stU = uploads.getUpload(spA.overflowAsset!.id)!;
-    eq(stU.record.internalOnly, true);
+    eq(spA.overflowAsset?.id, spillRep(spArgs).overflowAsset?.id);
+    eq([spA.overflowAsset?.totalChars, spA.attachments?.length], [longD.length, 16]);
+    ok(spA.summary.length <= 4000, spA.deliverable!.length < 3500, spA.deliverable!.includes("https://example.com/deep-ref"), stU.record.internalOnly);
     eq(uploads.readUploadBytes(stU).toString("utf8"), longD);
-    expect(clampRep({ state: "ready", summary: "ok", deliverable: "X".repeat(5000), at: 1000 })!.deliverable!.length).toBeLessThanOrEqual(2000);
+    ok(clampRep({ state: "ready", summary: "ok", deliverable: "X".repeat(5000), at: 1000 })!.deliverable!.length <= 2000);
 
     const relay = fmtRelay({
       ticketId: "T-1", title: "Arch", role: "codex",
@@ -679,8 +592,7 @@ describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect 
       report: { state: "blocked", summary: "timed out", question: "continue?", at: 2000 },
       uncertainReason: "timeout", hasNativeSession: true,
     });
-    eq(toRel.includes("kulo_steer"), true);
-    eq(toRel.includes("native session checkpoint"), true);
+    ok(toRel.includes("kulo_steer"), toRel.includes("native session checkpoint"));
 
     const huge: WorkerInspectResult = {
       ticketId: "T-99", title: "Large", role: "coder", status: "running", runEpoch: 3, phase: "verifying",
@@ -692,20 +604,18 @@ describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect 
       recentEntries: Array.from({ length: 20 }, (_, i) => ({ id: i + 1, kind: "tool_result" as const, summary: "out ".repeat(80), createdAt: i })),
     };
     const bnd = boundInsp(huge, MAX_INSP);
-    expect(bnd).toMatchObject({ truncated: true, ticketId: "T-99", phase: "verifying", idleSec: 42 });
-    eq(Buffer.byteLength(JSON.stringify(bnd), "utf8") <= MAX_INSP, true);
-    eq(bnd.touchedFiles.includes("packages/hub/src/hub.ts"), true);
-    eq(bnd.latestReport?.summary.includes("Running test suite"), true);
+    mo(bnd, { truncated: true, ticketId: "T-99", phase: "verifying", idleSec: 42 });
+    ok(Buffer.byteLength(JSON.stringify(bnd), "utf8") <= MAX_INSP, bnd.touchedFiles.includes("packages/hub/src/hub.ts"), bnd.latestReport?.summary.includes("Running test suite"));
 
     const inf = inferPhase({
       activeTools: [{ name: "bash", status: "running", outputTail: "pnpm vitest run tests/a.test.ts" }],
       recentEntries: [{ id: 1, kind: "tool_call", summary: "edit packages/hub/src/scheduler.ts", createdAt: 1 }],
     });
     eq(inf.phase, "verifying");
-    eq(inf.touchedFiles.includes("packages/hub/src/scheduler.ts"), true);
+    ok(inf.touchedFiles.includes("packages/hub/src/scheduler.ts"));
   });
 
-  it("preserves explicit kulo_task_report summary, attachment, and overflowAsset across polling errors", async () => {
+  it("preserves explicit kulo_task_report across polling errors", async () => {
     let mcpH: ((inv: any) => Promise<unknown>) | undefined;
     const origSet = EnvManager.prototype.setExternalAgentToolHandler;
     vi.spyOn(EnvManager.prototype, "setExternalAgentToolHandler").mockImplementation(function (this: EnvManager, handler) {
@@ -714,8 +624,8 @@ describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect 
     });
     let latest: { runId: string; taskId: string; runEpoch: number } | undefined;
     let hiccup = false;
-    const { fx, project } = await openCodexHub({
-      roleId: "codex-r11", projName: "R11", files: { "src/index.ts": "export const v = 1;\n" },
+    const { fx, project } = await createCodexHubFixture({
+      roleId: "codex-r11", projName: "R11", files: { "src/index.ts": "v=1\n" },
       useFxRoot: true, toolHandler: (inv) => mcpH!(inv),
       onReq: async (req, next) => {
         if (req.operation === "run") latest = { runId: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch };
@@ -726,7 +636,7 @@ describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect 
         return next();
       },
       onCodexTurn: async (_p, pipe, { hub, acp, projectDir }) => {
-        fs.writeFileSync(j(pipe.options.cwd, "report.txt"), "formal artifact\n");
+        writeFile(j(pipe.options.cwd, "report.txt"), "formal artifact\n");
         pipe.emit({ method: "item/agentMessage/delta", params: { threadId: acp.latestThreadId, delta: "Chatter" } });
         await waitFor(async () => {
           const t = latest ? (await snapState(hub)).tickets[latest.taskId] : undefined;
@@ -737,8 +647,7 @@ describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect 
           cwd: projectDir, allowSubagents: false, name: "kulo_task_report",
           args: {
             state: "ready", summary: "EXPLICIT_READY_SUMMARY_PRESERVED",
-            deliverable: "Long detailed explicit report.\n".repeat(320),
-            files: [{ path: "report.txt", name: "report.txt" }],
+            deliverable: "Long detailed explicit report.\n".repeat(320), files: [{ path: "report.txt", name: "report.txt" }],
           },
         });
         await new Promise((r) => setTimeout(r, 120));
@@ -746,24 +655,23 @@ describe("External Agent Staged Workspace, Read-Only Audit, Spillover & Inspect 
         pipe.crash(0);
       },
     });
-
-    const card = await fx.hub.dispatchTicket({ commandId: "d-r11", title: "Ready", goal: "R", scope: "src/**", role: "codex-r11", projectId: project.id, workspaceMode: "staged" });
+    const card = await fx.hub.dispatchTicket({
+      commandId: "d-r11", title: "Ready", goal: "R", scope: "src/**", role: "codex-r11", projectId: project.id, workspaceMode: "staged",
+    });
     const ticket = await waitReady(fx.hub, card.id);
-    expect(ticket.latestReport).toMatchObject({ state: "ready", summary: "EXPLICIT_READY_SUMMARY_PRESERVED" });
-    eq(ticket.latestReport?.attachments?.map((a) => a.name), ["report.txt"]);
-    eq((ticket.latestReport?.overflowAsset?.totalChars ?? 0) > 8000, true);
+    mo(ticket.latestReport, { state: "ready", summary: "EXPLICIT_READY_SUMMARY_PRESERVED" });
     const delivs = await fx.hub.listTicketDeliverables(card.id, ctx);
-    eq("files" in delivs && delivs.files.map((f) => f.name), ["report.txt"]);
-    eq("files" in delivs && delivs.files.some((f) => f.id === ticket.latestReport?.overflowAsset?.id), false);
     const insp = await fx.hub.inspectWorker(card.id, ctx);
-    eq(Buffer.byteLength(JSON.stringify(insp), "utf8") <= MAX_INSP, true);
-    eq(Boolean(insp.phase), true);
+    eq(ticket.latestReport?.attachments?.map((a) => a.name), ["report.txt"]);
+    eq("files" in delivs && delivs.files.map((f) => f.name), ["report.txt"]);
+    ok((ticket.latestReport?.overflowAsset?.totalChars ?? 0) > 8000, Buffer.byteLength(JSON.stringify(insp), "utf8") <= MAX_INSP, Boolean(insp.phase));
+    no("files" in delivs && delivs.files.some((f) => f.id === ticket.latestReport?.overflowAsset?.id));
   });
 });
 
-describe("Stream Resume Resilience & Offline External Agent Report Outbox (Batch 2)", () => {
+describe("Stream Resume & Offline External Report Outbox", () => {
   async function startBridge(graceMs = 5_000) {
-    const dir = useTempDir("kulo-b2-");
+    const dir = useTempDir("k-b2-");
     const [envId, token] = ["remote-laptop", "secret-env-token-b2"];
     const envManager = new EnvManager({ enableLocal: false, envTokens: { [envId]: token }, workerEnvIds: [envId], streamResumeGraceMs: graceMs });
     await envManager.start();
@@ -775,40 +683,34 @@ describe("Stream Resume Resilience & Offline External Agent Report Outbox (Batch
       socks.push(ws);
       envManager.handleEnvWebSocket(ws);
     });
-    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
-    const port = (srv.address() as { port: number }).port;
+    const port = await listenServer(srv, 0, "127.0.0.1", false);
     registerCleanup(async () => {
       for (const s of socks) if (s.readyState !== WebSocket.CLOSED) s.terminate();
       await new Promise<void>((r) => wss.close(() => srv.close(() => r())));
     });
     const agentRoot = j(dir, "agent");
     fs.mkdirSync(agentRoot, { recursive: true });
-    const agent = new KuloEnvAgent({ hubUrl: `ws://127.0.0.1:${port}/ws/env`, envId, name: "Laptop", rootDir: agentRoot, authToken: token, streamResumeGraceMs: graceMs });
-    await agent.start();
-    registerCleanup(() => agent.stop());
+    const agent = await startEnvAgent({
+      hubUrl: `ws://127.0.0.1:${port}/ws/env`, envId, name: "Laptop", rootDir: agentRoot, authToken: token, streamResumeGraceMs: graceMs,
+    });
     return { envId, agentRoot, envManager, agent, socks, wss };
   }
 
-  it("encodes frames, deduplicates/detects gaps, keeps shell alive across WS drop, honors 4001/grace", async () => {
+  it("resumes streams across WS drop and honors 4001/grace", async () => {
     eq(decChunk(encChunk(42, 7, Buffer.from("hello"))), { streamId: 42, seq: 7, payload: Buffer.from("hello") });
     const buf = new StreamResumeBuffer();
-    eq(buf.enqueueOutgoing(Buffer.from("aaa"), 0), expect.objectContaining({ ok: true, seq: 1 }));
-    eq(buf.enqueueOutgoing(Buffer.from("bbbb"), 3), expect.objectContaining({ ok: true, seq: 2 }));
+    mo(buf.enqueueOutgoing(Buffer.from("aaa"), 0), { ok: true, seq: 1 });
+    mo(buf.enqueueOutgoing(Buffer.from("bbbb"), 3), { ok: true, seq: 2 });
     const rep = buf.replayFrom(1);
-    eq(buf.unackedBytes, 4);
-    eq(rep.freedBytes, 3);
-    eq(rep.frames.map((f) => [f.seq, f.payload.toString()]), [[2, "bbbb"]]);
-    eq(
-      [1, 1, 3, 2].map((n, i) => buf.acceptIncoming(n, Buffer.from("xzyy"[i]!)).status),
-      ["deliver", "duplicate", "gap", "deliver"],
-    );
+    eq([buf.unackedBytes, rep.freedBytes, rep.frames.map((f) => [f.seq, f.payload.toString()])], [4, 3, [[2, "bbbb"]]]);
+    eq([1, 1, 3, 2].map((n, i) => buf.acceptIncoming(n, Buffer.from("xzyy"[i]!)).status), ["deliver", "duplicate", "gap", "deliver"]);
     const big = new StreamResumeBuffer();
     eq(big.enqueueOutgoing(Buffer.alloc(STR_MAX + 1), 0), { ok: false, reason: "stream_limit" });
     eq(big.enqueueOutgoing(Buffer.alloc(1024), DEV_MAX), { ok: false, reason: "device_limit" });
 
     const b1 = await startBridge(6_000);
     const rem = b1.envManager.createExecutionEnv(b1.envId, b1.agentRoot);
-    expect((await rem.exec("echo WARM_OK", undefined, ctx)).ok).toBe(true);
+    ok((await rem.exec("echo WARM_OK", undefined, ctx)).ok);
     let out = "";
     const running = rem.exec("sleep 1.2 && echo SURVIVED_BLIP_12345", {
       onOutput: (c) => {
@@ -818,31 +720,29 @@ describe("Stream Resume Resilience & Offline External Agent Report Outbox (Batch
     await new Promise((r) => setTimeout(r, 250));
     b1.socks.at(-1)!.terminate();
     await waitFor(() => b1.envManager.getConnectionState(b1.envId) === "reconnecting", 2_000);
-    eq(b1.envManager.getEnvDescriptor(b1.envId)?.online, true);
-    eq(b1.agent.hasActiveExecution, true);
+    ok(b1.envManager.getEnvDescriptor(b1.envId)?.online, b1.agent.hasActiveExecution);
     const res = await running;
-    eq(res.ok && res.value.exitCode === 0, true);
-    eq(out.includes("SURVIVED_BLIP_12345"), true);
+    ok(res.ok && res.value.exitCode === 0, out.includes("SURVIVED_BLIP_12345"));
     eq(b1.envManager.getConnectionState(b1.envId), "online");
 
     b1.envManager.removeDevice(b1.envId);
-    expect(b1.envManager.getConnectionState(b1.envId)).toBe("offline");
+    eq(b1.envManager.getConnectionState(b1.envId), "offline");
     await waitFor(() => !b1.agent.hasActiveExecution, 3_000);
 
     const b2 = await startBridge(350);
-    expect((await b2.envManager.createExecutionEnv(b2.envId, b2.agentRoot).exec("echo OK", undefined, ctx)).ok).toBe(true);
+    ok((await b2.envManager.createExecutionEnv(b2.envId, b2.agentRoot).exec("echo OK", undefined, ctx)).ok);
     b2.wss.removeAllListeners("connection");
     b2.wss.on("connection", (ws) => ws.terminate());
     b2.socks.at(-1)!.terminate();
     await waitFor(() => b2.envManager.getConnectionState(b2.envId) === "reconnecting", 2_000);
-    expect(b2.envManager.getEnvDescriptor(b2.envId)?.online).toBe(true);
+    ok(b2.envManager.getEnvDescriptor(b2.envId)?.online);
     await waitFor(() => b2.envManager.getConnectionState(b2.envId) === "offline" && !b2.envManager.getEnvDescriptor(b2.envId)?.online, 2_000);
   });
 
-  it("buffers offline kulo_task_report with snapshot, withholds completed until ACKed", async () => {
+  it("buffers offline kulo_task_report until ACKed", async () => {
     const log: Array<{ state: ExternalAgentRun["state"]; pending: number; acked: number }> = [];
-    const { fx, project } = await openCodexHub({
-      roleId: "codex-ob", projName: "Outbox", files: { "src.ts": "export const a = 1;\n" },
+    const { fx, project } = await createCodexHubFixture({
+      roleId: "codex-ob", projName: "Outbox", files: { "src.ts": "a=1\n" },
       toolHandler: async () => {
         throw new Error("Hub is offline");
       },
@@ -855,7 +755,7 @@ describe("Stream Resume Resilience & Offline External Agent Report Outbox (Batch
       },
       onCodexTurn: async (_p, pipe, { acp }) => {
         const art = j(pipe.options.cwd, "outbox-deliverable.txt");
-        fs.writeFileSync(art, "OFFLINE_SNAPSHOT_BYTES_VERIFIED\n");
+        writeFile(art, "OFFLINE_SNAPSHOT_BYTES_VERIFIED\n");
         pipe.emit({ method: "item/agentMessage/delta", params: { threadId: acp.latestThreadId, delta: "Fallback" } });
         const tReq = acp.sent.find((m) => m.method === "thread/start" || m.method === "thread/resume");
         const mcp = (tReq?.params?.config as Record<string, any> | undefined)?.["mcp_servers.kulo-task"];
@@ -876,37 +776,35 @@ describe("Stream Resume Resilience & Offline External Agent Report Outbox (Batch
         pipe.crash(0);
       },
     });
-
     const card = await fx.hub.dispatchTicket({ commandId: "d-ob", title: "Outbox", goal: "R", scope: "src.ts", role: "codex-ob", projectId: project.id });
     const ticket = await waitReady(fx.hub, card.id);
-    expect(ticket.latestReport).toMatchObject({ state: "ready", summary: "OFFLINE_OUTBOX_READY_SUMMARY" });
-    eq(ticket.latestReport?.deliverable?.includes("Verified offline outbox deliverable."), true);
-    eq(ticket.latestReport?.attachments?.map((a) => a.name), ["outbox-deliverable.txt"]);
-    eq(log.some((e) => e.pending === 1 && e.state !== "completed"), true);
-    eq(log.some((e) => e.acked === 1 && e.pending === 0 && e.state === "completed"), true);
+    mo(ticket.latestReport, { state: "ready", summary: "OFFLINE_OUTBOX_READY_SUMMARY" });
     const saved = fx.hub.uploads.getUpload(ticket.latestReport!.attachments![0]!.id);
-    expect(saved && fx.hub.uploads.readUploadBytes(saved).toString("utf8")).toBe("OFFLINE_SNAPSHOT_BYTES_VERIFIED\n");
+    eq(ticket.latestReport?.attachments?.map((a) => a.name), ["outbox-deliverable.txt"]);
+    eq(saved && fx.hub.uploads.readUploadBytes(saved).toString("utf8"), "OFFLINE_SNAPSHOT_BYTES_VERIFIED\n");
+    ok(
+      ticket.latestReport?.deliverable?.includes("Verified offline outbox deliverable."),
+      log.some((e) => e.pending === 1 && e.state !== "completed"),
+      log.some((e) => e.acked === 1 && e.pending === 0 && e.state === "completed"),
+    );
   });
 });
 
 const artHtml = '<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>产物</title><body>原文件</body></html>\n';
-const artPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaPj/HwAEggJ/59habAAAAABJRU5ErkJggg==", "base64");
-type StepFn = (req: TranscriptContext) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>;
+type StepFn = (req: TranscriptContext) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>>;
 type Manifest = { asset_id: string; name: string; kind: string; mime_type: string; size: number };
 const wFile = (name = "index.html") => () => wWrite(name, artHtml);
-const wDone = (file?: string) => () => wRep("ok", file ? { files: [{ path: file }] } : {});
-
-const searched = (req: TranscriptContext, q: string) =>
-  req.messages.some((m) =>
-    m.role === "assistant" && Array.isArray(m.content) &&
-    m.content.some((p) => p.type === "toolCall" && p.name === "tool_search" && (p.arguments as { query?: string })?.query === q),
-  );
+const wDone = (file?: string) => () => reportTurn("ok", file ? { files: [{ path: file }] } : {});
+const searched = (req: TranscriptContext, q: string) => req.messages.some((m) =>
+  m.role === "assistant" && Array.isArray(m.content) &&
+  m.content.some((p) => p.type === "toolCall" && p.name === "tool_search" && (p.arguments as { query?: string })?.query === q),
+);
 
 function stepRunner(list: StepFn[], fallback: string): StepFn {
-  let [i, pend] = [0, null as ReturnType<typeof fauxAssistantMessage> | null];
+  let [i, pend] = [0, null as ReturnType<typeof textTurn> | null];
   return async (req) => {
     const fn = list[i];
-    if (!fn) return txt(fallback);
+    if (!fn) return textTurn(fallback);
     const msg = pend ?? (await fn(req));
     const off = collectContextTools(req);
     if (off.has("tool_search") && Array.isArray(msg.content)) {
@@ -925,8 +823,8 @@ function stepRunner(list: StepFn[], fallback: string): StepFn {
 const assetParts = (msgs: ChatDisplayItem[]) =>
   msgs.flatMap((m) => m.parts ?? []).filter((p): p is Extract<MessagePart, { assetId: string }> => "assetId" in p);
 function lastTool(req: TranscriptContext, name: string) {
-  const r = req.messages.filter((m) => m.role === "toolResult" && m.toolName === name).at(-1);
-  if (!r || r.role !== "toolResult") throw new Error(`Missing ${name}`);
+  const r = allToolResults(req, name).at(-1);
+  if (!r) throw new Error(`Missing ${name}`);
   return r;
 }
 function toolData(req: TranscriptContext, name: string): Record<string, any> {
@@ -938,15 +836,14 @@ function manifest(req: TranscriptContext): Manifest[] {
   const rel = req.messages.filter((m) => m.role === "user" && contentText(m.content).includes("[KULO_WORKER_RELAY]")).at(-1);
   expect(rel).toBeDefined();
   const c = contentText(rel!.content);
-  eq(c.includes("pending review"), true);
-  eq(c.includes("NOT yet published to the user"), true);
+  ok(c.includes("pending review"), c.includes("NOT yet published to the user"));
   return JSON.parse(c.split("\n").find((l) => l.trim().startsWith('[{"asset_id"'))!);
 }
 
 async function openArtHub() {
   const mainReqs: TranscriptContext[] = [];
-  let router: StepFn = () => txt("hold-review");
-  let worker: StepFn = () => wRep("ok");
+  let router: StepFn = () => textTurn("hold-review");
+  let worker: StepFn = () => reportTurn("ok");
   const scripted = () => ({
     modelId: "art-m", models: [{ id: "art-m", input: ["text", "image"] as ("text" | "image")[] }],
     respond: (req: TranscriptContext) => {
@@ -961,23 +858,15 @@ async function openArtHub() {
     await fx.close();
     fx = await createHubFixture({ http: true, enableLocalEnv: true, scripted: scripted(), config: { stateDir, identityDir, localEnvRoot } });
   };
-  const routerSteps = (l: StepFn[]) => {
-    router = stepRunner(l, "hold");
-  };
-  const resetRouter = () => {
-    router = () => txt("hold-review");
-  };
+  const routerSteps = (l: StepFn[]) => { router = stepRunner(l, "hold"); };
+  const resetRouter = () => { router = () => textTurn("hold-review"); };
   const disp = (topic: Pick<TopicSummary, "conversationId">, commandId: string, projectId?: string): Promise<TicketCardView> =>
     fx.hub.dispatchTicket({
       commandId, title: "HTML", goal: "g", scope: "dir", role: "coder", originConversationId: topic.conversationId,
       ...(projectId ? { projectId, workspaceMode: "staged" as const } : {}),
     });
   const read = (a: ChatAttachment) => fx.api!.get(a.url);
-  const view = (tid: string, check: (m: ChatDisplayItem[]) => boolean) =>
-    waitFor(async () => {
-      const v = await fx.hub.getTopicView(tid);
-      return !v.live.busy && check(v.messages) ? v : undefined;
-    }, 12_000);
+  const view = (tid: string, check: (m: ChatDisplayItem[]) => boolean) => waitForTopicSettled(fx.hub, tid, (v) => check(v.messages), 12_000);
   const held = (tid: string) => view(tid, (m) => m.some((x) => x.role === "assistant" && x.text.includes("hold-review")) && assetParts(m).length === 0);
   const staged = async (id: string) => (await fx.hub.inspectTicketDetail(id)).ticket.latestReport?.attachments ?? [];
   const expectPriv = async (tid: string, a: ChatAttachment) => {
@@ -985,14 +874,23 @@ async function openArtHub() {
     eq((await read(a)).status, 403);
   };
   const latestT = async () => Object.values((await snapState(fx.hub)).tickets).at(-1)!;
+  const savePng = async (name: string, kind: "conv" | "ticket", convId?: number) => {
+    const tk = convId === undefined ? await latestT() : undefined;
+    const att = fx.hub.uploads.saveUpload({ name, mimeType: "image/png", bytes: TINY_PNG, ownerId: "ad" });
+    const scope = convId !== undefined ? `conversation:${convId}` : kind === "conv" ? `conversation:${tk!.workerConversationId}` : `ticket:${tk!.id}`;
+    fx.hub.uploads.bindAttachments([att], scope, "ad");
+    return att;
+  };
   const runCase = async (title: string, cmd: string, list: StepFn[], opts: { projId?: string; mode?: "held" | "ready" | "fail" } = {}) => {
     const topic = await fx.hub.createTopic(title);
     worker = stepRunner(list, "end");
     const tk = await disp(topic, cmd, opts.projId);
     if (opts.mode === "fail") {
       await waitFor(async () => {
-        const [d, msgs] = [await fx.hub.inspectTicketDetail(tk.id), (await fx.hub.getTopicView(topic.id)).messages];
-        return d.ticket.latestReport?.state === "failed" && d.ticket.status !== "ready" && assetParts(msgs).length === 0 && !msgs.some((m) => m.text.includes("产物提交审核失败"));
+        const d = await fx.hub.inspectTicketDetail(tk.id);
+        const msgs = (await fx.hub.getTopicView(topic.id)).messages;
+        return d.ticket.latestReport?.state === "failed" && d.ticket.status !== "ready"
+          && assetParts(msgs).length === 0 && !msgs.some((m) => m.text.includes("产物提交审核失败"));
       }, 12_000);
       return { topic, tk };
     }
@@ -1012,39 +910,45 @@ async function openArtHub() {
       async (req) => {
         const r = lastTool(req, "kulo_inspect_asset");
         expect(r.isError).not.toBe(true);
-        if (typeof exp === "string") expect(toolData(req, "kulo_inspect_asset")).toMatchObject({ inspection: "text", contentProvided: true, text: exp });
-        else expect(r.content).toEqual(expect.arrayContaining([{ type: "image", mimeType: "image/png", data: exp.toString("base64") }]));
+        if (typeof exp === "string") mo(toolData(req, "kulo_inspect_asset"), { inspection: "text", contentProvided: true, text: exp });
+        else eq(r.content, expect.arrayContaining([{ type: "image", mimeType: "image/png", data: exp.toString("base64") }]));
         return wPub({ asset_id: aId });
       },
       (req) => {
-        expect(toolData(req, "kulo_publish_asset")).toMatchObject({ id: aId, status: "published" });
-        return txt("pub");
+        mo(toolData(req, "kulo_publish_asset"), { id: aId, status: "published" });
+        return textTurn("pub");
       },
     ]);
     await fx.hub.sendUserMessage("pub", { topicId: tid });
     return assetParts((await view(tid, (m) => assetParts(m).length === 1)).messages)[0]!;
   };
-  const expectPubFail = async (tid: string, args: Record<string, unknown>, msg: string, check: (m: ChatDisplayItem[]) => boolean) => {
-    routerSteps([() => wPub(args), () => txt("done")]);
+  const expectPubFail = async (tid: string, args: Record<string, unknown>, msg: string, extra?: string, min = 1) => {
+    routerSteps([() => wPub(args), () => textTurn("done")]);
     await fx.hub.sendUserMessage(msg, { topicId: tid });
-    await view(tid, check);
+    await view(tid, (m) => {
+      const hits = m.filter((x) => x.text.includes("文件发送失败") && (!extra || x.text.includes(extra)));
+      return hits.length >= min && assetParts(m).length === 0;
+    });
   };
   return {
-    mainReqs, routerSteps, resetRouter, read, reopen, view, staged, expectPriv, latestT, runCase, inspPub, expectPubFail,
+    mainReqs, routerSteps, resetRouter, read, reopen, view, staged, expectPriv, latestT, savePng, runCase, inspPub, expectPubFail,
     get hub() { return fx.hub; },
     get dir() { return fx.dir; },
     get ws() { return fx.localEnvRoot; },
   };
 }
 
-describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
+describe("Worker Artifacts Review Gate & Deliverables", () => {
   beforeEach(() => {
-    const exists = fs.existsSync;
-    vi.spyOn(fs, "existsSync").mockImplementation((file) => (path.basename(String(file)) === ".env" ? false : exists(file)));
-    stubEnv({ KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "" });
+    const ex = fs.existsSync;
+    vi.spyOn(fs, "existsSync").mockImplementation((file) => (path.basename(String(file)) === ".env" ? false : ex(file)));
+    stubEnv({
+      KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
+      KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
+    });
   });
 
-  it.skipIf(!hasSandbox)("stages HTML/PNG before shutdown, preserves pending across restart, blocks self-approval", async () => {
+  it.skipIf(!hasSandbox)("stages HTML/PNG, persists across restart, blocks self-approval", async () => {
     const f = await openArtHub();
     const sib = j(f.ws, "sib");
     fs.mkdirSync(sib, { recursive: true });
@@ -1057,13 +961,12 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
       return origSave(inp);
     });
     const { topic: tH, tk: tk1 } = await f.runCase("HTML", "h-st", [
-      wFile(),
-      () => wRep("rev", { files: [{ path: "index.html", name: "页.html", mime_type: "text/html" }] }),
+      wFile(), () => reportTurn("rev", { files: [{ path: "index.html", name: "页.html", mime_type: "text/html" }] }),
     ]);
     saveSpy.mockRestore();
 
     const [a1] = await f.staged(tk1.id);
-    expect(a1).toMatchObject({ kind: "file", name: "页.html", size: Buffer.byteLength(artHtml) });
+    mo(a1, { kind: "file", name: "页.html", size: Buffer.byteLength(artHtml) });
     eq(impSt, ["running"]);
     eq((await snapState(f.hub)).workerArtifacts?.[tk1.id]?.map((e) => e.id), [a1!.id]);
     eq(manifest(f.mainReqs.at(-1)!), [expect.objectContaining({ asset_id: a1!.id })]);
@@ -1075,18 +978,14 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
 
     fs.rmSync(tk1.workspaceDir, { recursive: true });
     const rdSpy = vi.spyOn(f.hub.envManager, "createWorkerExecutionEnv");
-    expect((await f.inspPub(tH.id, artHtml)).assetId).toBe(a1!.id);
+    eq((await f.inspPub(tH.id, artHtml)).assetId, a1!.id);
     expect(rdSpy).not.toHaveBeenCalled();
     const dl = await f.read(a1!);
-    eq(dl.status, 200);
-    eq(dl.headers.get("x-content-type-options"), "nosniff");
-    eq(dl.text, artHtml);
+    eq([dl.status, dl.headers.get("x-content-type-options"), dl.text], [200, "nosniff", artHtml]);
     expect(dl.headers.get("content-disposition")).toMatch(/^attachment;/);
     const conv = await f.hub.harness.conversation(tH.conversationId as typeof f.hub.rootConversation.id, ctx);
     const pubAssets = (await conv!.entries({ order: "ascending" }, 100, undefined, ctx)).items
-      .filter(ContentPublicationEntry.is)
-      .flatMap((e) => e.data.parts)
-      .filter((p) => "assetId" in p);
+      .filter(ContentPublicationEntry.is).flatMap((e) => e.data.parts).filter((p) => "assetId" in p);
     expect(pubAssets).toHaveLength(1);
     await f.reopen();
     eq(assetParts((await f.hub.getTopicView(tH.id)).messages).map((p) => p.assetId), [a1!.id]);
@@ -1094,53 +993,44 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
     f.resetRouter();
     let stId = "";
     const { topic: tSelf, tk: tk2, v: h2 } = await f.runCase("Self", "no-self", [
-      wFile(),
-      () => wPub({ path: "index.html", caption: "self" }),
+      wFile(), () => wPub({ path: "index.html", caption: "self" }),
       (req) => {
         const rec = toolData(req, "kulo_publish_asset");
-        expect(rec.status).toBe("pending_review");
+        eq(rec.status, "pending_review");
         stId = rec.id;
         return toolTurn("kulo_inspect_asset", { asset_id: stId });
       },
       (req) => {
-        expect(lastTool(req, "kulo_inspect_asset").isError).toBe(true);
+        ok(lastTool(req, "kulo_inspect_asset").isError);
         expect(contentText(lastTool(req, "kulo_inspect_asset").content)).toMatch(/只有主 Agent|not available/);
-        return wRep("approved=true");
+        return reportTurn("approved=true");
       },
     ]);
-    eq(h2!.messages.some((m) => m.text.includes("approved=true")), false);
+    no(h2!.messages.some((m) => m.text.includes("approved=true")));
     eq((await f.staged(tk2.id)).map((e) => e.id), [stId]);
     await f.expectPriv(tSelf.id, (await f.staged(tk2.id))[0]!);
 
     let natId = "";
     await f.runCase("Nat", "nat-fin", [
-      wFile(),
-      () => wPub({ path: "index.html" }),
+      wFile(), () => wPub({ path: "index.html" }),
       (req) => {
         natId = toolData(req, "kulo_publish_asset").id;
-        return txt("staged");
+        return textTurn("staged");
       },
     ]);
     eq(manifest(f.mainReqs.at(-1)!).map((e) => e.asset_id), [natId]);
-
-    const savePng = async (name: string, kind: "conv" | "ticket") => {
-      const tk = await f.latestT();
-      const att = f.hub.uploads.saveUpload({ name, mimeType: "image/png", bytes: artPng, ownerId: "ad" });
-      f.hub.uploads.bindAttachments([att], kind === "conv" ? `conversation:${tk.workerConversationId}` : `ticket:${tk.id}`, "ad");
-      return att;
-    };
 
     let rejPng!: ChatAttachment;
     f.routerSteps([
       (req) => toolTurn("kulo_inspect_asset", { asset_id: manifest(req)[0]!.asset_id }),
       (req) => {
-        eq(lastTool(req, "kulo_inspect_asset").content, expect.arrayContaining([{ type: "image", mimeType: "image/png", data: artPng.toString("base64") }]));
-        return txt("needs-fix");
+        eq(lastTool(req, "kulo_inspect_asset").content, expect.arrayContaining([{ type: "image", mimeType: "image/png", data: TINY_PNG.toString("base64") }]));
+        return textTurn("needs-fix");
       },
     ]);
     const { topic: tRej } = await f.runCase("Rej", "rej-png", [async () => {
-      rejPng = await savePng("r.png", "conv");
-      return wRep("img", { files: [{ asset_id: rejPng.id }] });
+      rejPng = await f.savePng("r.png", "conv");
+      return reportTurn("img", { files: [{ asset_id: rejPng.id }] });
     }], { mode: "ready" });
     await f.view(tRej.id, (m) => m.some((x) => x.text.includes("needs-fix")) && assetParts(m).length === 0);
     await f.expectPriv(tRej.id, rejPng);
@@ -1148,23 +1038,21 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
     f.resetRouter();
     let appPng!: ChatAttachment;
     const { topic: tApp } = await f.runCase("App", "app-png", [async () => {
-      appPng = await savePng("a.png", "ticket");
-      return wRep("img", { files: [{ asset_id: appPng.id }] });
+      appPng = await f.savePng("a.png", "ticket");
+      return reportTurn("img", { files: [{ asset_id: appPng.id }] });
     }]);
     const impSpy = vi.spyOn(f.hub.uploads, "saveUploadStream");
-    eq(await f.inspPub(tApp.id, artPng), expect.objectContaining({ type: "image", assetId: appPng.id }));
+    mo(await f.inspPub(tApp.id, TINY_PNG), { type: "image", assetId: appPng.id });
     eq(impSpy.mock.calls.length, 0);
 
     f.resetRouter();
     const { tk: tkMix } = await f.runCase("Mix", "mix", [
-      async () => wPub({ asset_id: (await savePng("e.png", "conv")).id }),
-      wFile(),
-      wDone("index.html"),
+      async () => wPub({ asset_id: (await f.savePng("e.png", "conv")).id }), wFile(), wDone("index.html"),
     ]);
     eq((await f.staged(tkMix.id)).map((a) => a.name).sort(), ["e.png", "index.html"]);
   }, 45_000);
 
-  it.skipIf(!hasSandbox)("handles project/scratch cache, staging failures, cross-topic denial, deletion, stale grants", async () => {
+  it.skipIf(!hasSandbox)("handles project/scratch cache, failures, cross-topic, deletion", async () => {
     const f = await openArtHub();
     const [oDir, rDir] = [j(f.dir, "p/o"), j(f.dir, "p/r")];
     for (const d of [oDir, rDir]) fs.mkdirSync(d, { recursive: true });
@@ -1172,7 +1060,7 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
 
     const { topic: tP, tk: tkP } = await f.runCase("P", "p-a", [wFile(), wDone("index.html")], { projId: proj.id });
     const [pAsset] = await f.staged(tkP.id);
-    await expect(f.hub.projects.patch(proj.id, { workspaceDir: rDir, expectedRevision: proj.revision })).rejects.toMatchObject({ code: "project_tasks_running" });
+    await rej(f.hub.projects.patch(proj.id, { workspaceDir: rDir, expectedRevision: proj.revision }), { code: "project_tasks_running" });
     await f.hub.applyStagedChanges({ commandId: "ap-p", ticketId: tkP.id });
 
     const { topic: tSt, tk: tkSt } = await f.runCase("S", "st-a", [wFile("stale.html"), wDone()], { projId: proj.id });
@@ -1184,19 +1072,15 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
         scPath = j((await f.latestT()).scratchDir!, "sc.html");
         return wWrite(scPath, artHtml);
       },
-      () => wRep("s", { files: [{ path: scPath }] }),
+      () => reportTurn("s", { files: [{ path: scPath }] }),
     ], { projId: proj.id });
-    expect(scPath.startsWith(proj.workspaceDir)).toBe(false);
+    no(scPath.startsWith(proj.workspaceDir));
     await f.expectPriv(tSc.id, (await f.staged(tkSc.id))[0]!);
 
     await f.hub.projects.patch(proj.id, { workspaceDir: rDir, expectedRevision: proj.revision });
     const rSpy = vi.spyOn(f.hub.envManager, "createWorkerExecutionEnv");
-    eq((await f.inspPub(tP.id, artHtml)).assetId, pAsset!.id);
-    eq(rSpy.mock.calls.length, 0);
-    await f.expectPubFail(
-      tSt.id, { ticket_id: tkSt.id, path: "stale.html" }, "old",
-      (m) => m.some((x) => x.text.includes("文件发送失败") && x.text.includes("授权已变化")) && assetParts(m).length === 0,
-    );
+    eq([(await f.inspPub(tP.id, artHtml)).assetId, rSpy.mock.calls.length], [pAsset!.id, 0]);
+    await f.expectPubFail(tSt.id, { ticket_id: tkSt.id, path: "stale.html" }, "old", "授权已变化");
 
     let inspF = false;
     f.routerSteps([
@@ -1208,7 +1092,7 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
       (req) => {
         expect(contentText(lastTool(req, "kulo_inspect").content)).toContain("产物提交审核失败");
         inspF = true;
-        return txt("[RECOVERY_OK]");
+        return textTurn("[RECOVERY_OK]");
       },
     ]);
     await f.runCase("F", "f-m", [wDone("missing.html")], { mode: "fail" });
@@ -1216,34 +1100,32 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
 
     f.resetRouter();
     const { tk: tkPF } = await f.runCase("PF", "f-p", [() => wPub({ path: "A.html" }), wFile("B.html"), wDone("B.html")], { mode: "fail" });
-    expect((await f.staged(tkPF.id))[0]?.name).toBe("B.html");
     const { tk: tkFix } = await f.runCase("Fix", "f-f", [() => wPub({ path: "A.html" }), wFile("A.html"), wDone("A.html")], { mode: "ready" });
-    expect((await f.staged(tkFix.id))[0]?.name).toBe("A.html");
+    eq([(await f.staged(tkPF.id))[0]?.name, (await f.staged(tkFix.id))[0]?.name], ["B.html", "A.html"]);
 
     const other = await f.hub.createTopic("O");
     const { topic: own, tk: tkOld } = await f.runCase("Own", "o-f", [wFile("old.html"), wDone()]);
-    await f.expectPubFail(other.id, { ticket_id: tkOld.id, path: "old.html" }, "s1", (m) => m.some((x) => x.text.includes("文件发送失败")) && assetParts(m).length === 0);
+    await f.expectPubFail(other.id, { ticket_id: tkOld.id, path: "old.html" }, "s1");
 
-    const privImg = f.hub.uploads.saveUpload({ name: "p.png", mimeType: "image/png", bytes: artPng, ownerId: "ad" });
-    f.hub.uploads.bindAttachments([privImg], `conversation:${own.conversationId}`, "ad");
-    await f.expectPubFail(other.id, { asset_id: privImg.id }, "s2", (m) => m.filter((x) => x.text.includes("文件发送失败")).length >= 2);
+    const privImg = await f.savePng("p.png", "conv", own.conversationId);
+    await f.expectPubFail(other.id, { asset_id: privImg.id }, "s2", undefined, 2);
     eq(f.hub.uploads.getUpload(privImg.id)!.record.referenceScopes, [`conversation:${own.conversationId}`]);
-    await f.expectPubFail("root", { asset_id: "att_miss" }, "u", (m) => m.some((x) => x.text.includes("文件发送失败")) && assetParts(m).length === 0);
+    await f.expectPubFail("root", { asset_id: "att_miss" }, "u");
 
     let inspA!: ChatAttachment;
     f.routerSteps([
       () => toolTurn("kulo_inspect_asset", { ticket_id: tkOld.id, path: "old.html" }),
       async (req) => {
         const d = toolData(req, "kulo_inspect_asset");
-        expect(d).toMatchObject({ inspection: "text", contentProvided: true, text: artHtml });
+        mo(d, { inspection: "text", contentProvided: true, text: artHtml });
         inspA = d.asset;
         await f.expectPriv(own.id, inspA);
         return wPub({ asset_id: inspA.id });
       },
-      () => txt("delivered"),
+      () => textTurn("delivered"),
     ]);
     await f.hub.sendUserMessage("rev", { topicId: own.id });
-    expect(assetParts((await f.view(own.id, (m) => assetParts(m).length === 1)).messages)[0]!.assetId).toBe(inspA.id);
+    eq(assetParts((await f.view(own.id, (m) => assetParts(m).length === 1)).messages)[0]!.assetId, inspA.id);
 
     f.resetRouter();
     const { topic: tDel, tk: tkDel } = await f.runCase("Del", "d-f", [wFile("del.html"), wDone()]);
@@ -1256,14 +1138,14 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
       return imp;
     });
     f.routerSteps([() => wPub({ ticket_id: tkDel.id, path: "del.html" })]);
-    await (await f.hub.sendUserMessage("pub", { topicId: tDel.id })).wait(ctx);
+    await sendAndWait(f.hub, "pub", { topicId: tDel.id });
     await delP;
     eq(imp && f.hub.uploads.getUpload(imp.id)!.record.referenceScopes, []);
     eq((await f.read(imp!)).status, 403);
   }, 45_000);
 
-  it("extracts deliverable refs, guards traversal/symlinks/oversize/revocation/edits, enforces HTTP CSP", async () => {
-    const ok = <T>(value: T) => ({ ok: true as const, value });
+  it("extracts deliverable refs, guards security, enforces HTTP CSP", async () => {
+    const okV = <T>(value: T) => ({ ok: true as const, value });
     const nf = { ok: false as const, error: new FileError("not_found", "no") };
     const mockDeliv = (report = "已保存 index.html") => {
       const [ws, scr, tgt] = ["/rem/ws", "/rem/scr", "/rem/ws/index.html"];
@@ -1275,38 +1157,34 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
       ]);
       let active = true;
       const closes = vi.fn(async () => {});
-      const read = vi.fn(async (o: number, l: number) => ok(bytes.subarray(o, o + l)));
-      const info = (v: string) => (entries.has(v) ? ok({ ...entries.get(v)! }) : nf);
+      const read = vi.fn(async (o: number, l: number) => okV(bytes.subarray(o, o + l)));
+      const info = (v: string) => (entries.has(v) ? okV({ ...entries.get(v)! }) : nf);
       const env = {
         id: "rem", cwd: ws,
-        absolutePath: vi.fn(async (v: string) => ok(path.posix.resolve(ws, v))),
-        canonicalPath: vi.fn(async (v: string) => {
-          const r = path.posix.resolve(ws, v);
-          return entries.has(r) ? ok(r) : nf;
-        }),
-        joinPath: vi.fn(async (p: string[]) => ok(path.posix.join(...p))),
+        absolutePath: vi.fn(async (v: string) => okV(path.posix.resolve(ws, v))),
+        canonicalPath: vi.fn(async (v: string) => (entries.has(path.posix.resolve(ws, v)) ? okV(path.posix.resolve(ws, v)) : nf)),
+        joinPath: vi.fn(async (p: string[]) => okV(path.posix.join(...p))),
         fileInfo: vi.fn(async (v: string) => info(v)),
-        openBinaryReader: vi.fn(async (v: string) => ok({ info: async () => info(v), read, close: closes } as BinaryReader)),
+        openBinaryReader: vi.fn(async (v: string) => okV({ info: async () => info(v), read, close: closes } as BinaryReader)),
       } as unknown as ExecutionEnv;
       const options: TaskDeliverableOptions = {
         env, protectedPaths: [], context: ctx,
         ticket: { id: "T-4", workspaceDir: ws, scratchDir: scr, latestReport: { state: "ready", summary: report, at: 1 } },
-        assertAuthorized: vi.fn(async () => {
-          if (!active) throw new DelivErr(403, "revoked", "rev");
-        }),
+        assertAuthorized: vi.fn(async () => { if (!active) throw new DelivErr(403, "revoked", "rev"); }),
       };
       return { env, options, entries, bytes, tgt, scr, read, closes, revoke: () => { active = false; } };
     };
 
-    eq(repRefs({ state: "ready", summary: "index.html", deliverable: "`/rem/ws/中文 页.html`、[报](r/f.pdf)。https://e.test/p.json", at: 1 }), ["/rem/ws/中文 页.html", "r/f.pdf", "index.html"]);
+    const refText = "`/rem/ws/中文 页.html`、[报](r/f.pdf)。https://e.test/p.json";
+    eq(repRefs({ state: "ready", summary: "index.html", deliverable: refText, at: 1 }), ["/rem/ws/中文 页.html", "r/f.pdf", "index.html"]);
     eq(repRefs({ state: "ready", summary: "见下方结论", at: 1 }), []);
 
     const f = mockDeliv("已保存 index.html 和 result.txt");
     f.entries.set(`${f.scr}/result.txt`, { path: `${f.scr}/result.txt`, name: "result.txt", kind: "file", size: f.bytes.length, mtimeMs: 1 });
     const snap = await listDeliv(f.options);
     eq(snap.files.map((x) => x.name), ["index.html", "result.txt"]);
-    eq(snap.files[0]!.url, expect.stringMatching(/^\/api\/tickets\/T-4\/deliverables\/[a-f\d]{32}$/));
-    expect(snap.files[0]).toMatchObject({ mimeType: "text/html", size: f.bytes.length, previewable: true });
+    expect(snap.files[0]!.url).toMatch(/^\/api\/tickets\/T-4\/deliverables\/[a-f\d]{32}$/);
+    mo(snap.files[0], { mimeType: "text/html", size: f.bytes.length, previewable: true });
     eq(Buffer.from((await readDeliv(f.options, snap.files[0]!.id)).bytes), f.bytes);
     expect(f.env.openBinaryReader).toHaveBeenCalledWith(f.tgt, { noFollow: true }, ctx);
     expect(f.closes).toHaveBeenCalledTimes(1);
@@ -1315,26 +1193,26 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
     const sm = await listDeliv(fm.options);
     eq(sm.missing, ["missing.html"]);
     fm.entries.delete(fm.tgt);
-    await expect(readDeliv(fm.options, sm.files[0]!.id)).rejects.toMatchObject({ status: 404, code: "task_deliverable_not_found" });
-    await expect(readDeliv(fm.options, "../index.html")).rejects.toMatchObject({ status: 404 });
+    await rej(readDeliv(fm.options, sm.files[0]!.id), { status: 404, code: "task_deliverable_not_found" });
+    await rej(readDeliv(fm.options, "../index.html"), { status: 404 });
 
     for (const ref of ["../out.html", "/out/r.html", ".priv/r.html", "credentials.json"]) {
       const fd = mockDeliv(`已保存 \`${ref}\``);
-      await expect(listDeliv(fd.options)).rejects.toMatchObject({ status: 403 });
+      await rej(listDeliv(fd.options), { status: 403 });
       expect(fd.env.openBinaryReader).not.toHaveBeenCalled();
     }
 
     const fsym = mockDeliv();
     fsym.entries.set(fsym.tgt, { ...fsym.entries.get(fsym.tgt)!, kind: "symlink" });
-    await expect(listDeliv(fsym.options)).rejects.toMatchObject({ code: "execution_symlink_denied" });
+    await rej(listDeliv(fsym.options), { code: "execution_symlink_denied" });
     fsym.entries.set(fsym.tgt, { ...fsym.entries.get(fsym.tgt)!, kind: "file" });
     fsym.options.protectedPaths = ["/rem/ws"];
-    await expect(listDeliv(fsym.options)).rejects.toMatchObject({ status: 403 });
+    await rej(listDeliv(fsym.options), { status: 403 });
 
     const fbig = mockDeliv();
     fbig.entries.set(fbig.tgt, { ...fbig.entries.get(fbig.tgt)!, size: MAX_DELIV + 1 });
-    await expect(listDeliv(fbig.options)).rejects.toMatchObject({ status: 413 });
-    await expect(readDeliv(fbig.options, "a".repeat(32))).rejects.toMatchObject({ status: 413 });
+    await rej(listDeliv(fbig.options), { status: 413 });
+    await rej(readDeliv(fbig.options, "a".repeat(32)), { status: 413 });
 
     for (const [mode, exp] of [["revoke", { status: 403 }], ["mtime", { status: 409, code: "task_deliverable_changed" }]] as const) {
       const fr = mockDeliv();
@@ -1342,9 +1220,9 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
       fr.read.mockImplementationOnce(async (o, l) => {
         if (mode === "revoke") fr.revoke();
         else fr.entries.get(fr.tgt)!.mtimeMs += 1;
-        return ok(fr.bytes.subarray(o, o + l));
+        return okV(fr.bytes.subarray(o, o + l));
       });
-      await expect(readDeliv(fr.options, files[0]!.id)).rejects.toMatchObject(exp);
+      await rej(readDeliv(fr.options, files[0]!.id), exp);
       expect(fr.closes).toHaveBeenCalledTimes(1);
     }
 
@@ -1359,10 +1237,8 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
     eq(listSpy.mock.calls.length, 0);
     eq((await fx.api!.get<{ files: unknown[] }>("/api/tickets/T-1/deliverables")).data.files, [file]);
     const dl = await fx.api!.get(file.url);
-    eq(dl.status, 200);
-    eq(readSpy.mock.calls[0]!.slice(0, 2), ["T-1", id]);
-    eq(dl.text, bytes.toString());
-    eq(readSpy.mock.calls[0]![2]!.abortSignal instanceof AbortSignal, true);
+    eq([dl.status, readSpy.mock.calls[0]!.slice(0, 2), dl.text], [200, ["T-1", id], bytes.toString()]);
+    ok(readSpy.mock.calls[0]![2]!.abortSignal instanceof AbortSignal);
     eq(
       ["content-type", "content-security-policy", "x-content-type-options", "cache-control"].map((h) => dl.headers.get(h)),
       ["text/html", "default-src 'none'; sandbox", "nosniff", "no-store"],
@@ -1371,33 +1247,27 @@ describe("Worker Artifacts Review Gate & Task Deliverables Boundary", () => {
     listSpy.mockRestore();
     readSpy.mockRestore();
 
-    const tk: TicketRecord = {
-      id: "T-1", commandId: "1", title: "r", goal: "r", scope: "r", role: "coder", status: "ready", envId: "rem",
-      workspaceDir: "/rem/ws", workerConversationId: 900, runEpoch: 1, createdAt: 1, updatedAt: 1, latestReport: { state: "ready", summary: "text", at: 1 },
-    };
-    const edit = (fn: (s: any) => void) => fx.hub.harness.commit(async (tx) => fn(await tx.doc(KuloStateDoc)), ctx);
-    await edit((s) => {
-      s.tickets[tk.id] = tk;
+    await seedKuloTicket(fx.hub, "rem", "T-1", {
+      status: "ready", workspaceDir: "/rem/ws", workerConversationId: 900, latestReport: { state: "ready", summary: "text", at: 1 },
     });
+    const edit = (fn: (s: any) => void) => fx.hub.harness.commit(async (tx) => fn(await tx.doc(KuloStateDoc)), ctx);
     const crEnv = vi.spyOn(fx.hub.envManager, "createWorkerExecutionEnv");
-    eq(await fx.hub.listTicketDeliverables(tk.id), { files: [] });
-    eq(crEnv.mock.calls.length, 0);
+    eq([await fx.hub.listTicketDeliverables("T-1"), crEnv.mock.calls.length], [{ files: [] }, 0]);
 
-    await edit((s) => Object.assign(s.tickets[tk.id]!, { projectId: "p", grantRevision: 1, directoryId: "d", latestReport: { state: "ready", summary: "已保存 index.html", at: 2 } }));
+    await edit((s) => Object.assign(s.tickets["T-1"]!, {
+      projectId: "p", grantRevision: 1, directoryId: "d", latestReport: { state: "ready", summary: "已保存 index.html", at: 2 },
+    }));
     vi.spyOn(fx.hub.envManager, "getEnvDescriptor").mockReturnValue({ online: true } as never);
-    vi.spyOn(fx.hub.projects, "get").mockResolvedValue({ id: "p", grantRevision: 2, workspaceDir: tk.workspaceDir, deviceId: tk.envId, directoryId: "d" } as never);
+    vi.spyOn(fx.hub.projects, "get").mockResolvedValue({ id: "p", grantRevision: 2, workspaceDir: "/rem/ws", deviceId: "rem", directoryId: "d" } as never);
     const authSpy = vi.spyOn(fx.hub.projects, "ensureAuthorized");
-    const denied = await fx.api!.get<{ code: string }>(`/api/tickets/${tk.id}/deliverables`);
-    eq(denied.status, 403);
-    eq(denied.data.code, "task_deliverable_scope_changed");
-    eq(crEnv.mock.calls.length, 0);
-    eq(authSpy.mock.calls.length, 0);
+    const denied = await fx.api!.get<{ code: string }>("/api/tickets/T-1/deliverables");
+    eq([denied.status, denied.data.code, crEnv.mock.calls.length, authSpy.mock.calls.length], [403, "task_deliverable_scope_changed", 0, 0]);
 
     const att = fx.hub.uploads.saveUpload({ name: "发.html", mimeType: "text/html", bytes: Buffer.from("<!doctype html>") });
     await edit((s) => {
-      s.tickets[tk.id]!.latestReport!.attachments = [att];
+      s.tickets["T-1"]!.latestReport!.attachments = [att];
     });
-    expect((await fx.hub.listTicketDeliverables(tk.id)).files).toMatchObject([{ id: att.id, url: att.url, name: att.name, previewable: true }]);
+    mo((await fx.hub.listTicketDeliverables("T-1")).files, [{ id: att.id, url: att.url, name: att.name, previewable: true }]);
     expect(crEnv).not.toHaveBeenCalled();
   });
 });

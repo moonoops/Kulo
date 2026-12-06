@@ -1,36 +1,35 @@
-import { createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
-import { Socket } from "node:net";
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { TLSSocket } from "node:tls";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   ApnsPushConfigViewSchema, KULO_OFFICIAL_PUSH_RELAY_ORIGIN, MOBILE_HUB_CAPABILITIES,
-  MobilePushRegisterRequestSchema, PushE2eeInnerPayloadSchema, PushRelaySendRequestSchema,
+  MobilePushRegisterRequestSchema, PushRelaySendRequestSchema,
   type ApnsPushConfigView, type ApnsTestPushResponse, type HubToClientMessage, type MainSessionNotificationEvent,
   type MobileInvitation, type MobileInvitationData, type MobilePairingProfile, type MobilePushE2eeRegistration,
-  type MobilePushRegisterRequest, type MobilePushRelayRegistration, type MobilePushStatusView,
-  type PushRelaySendRequest, type TicketCardView, type TopicSummary,
+  type MobilePushRegisterRequest, type MobilePushStatusView, type PushRelaySendRequest,
+  type TicketCardView, type TopicSummary,
 } from "@kulo/protocol";
 import { buildRelayOuterApnsPayload } from "../packages/hub/src/apns-e2ee.js";
-import { ApnsRelaySender, type ApnsRelaySendInput, type ApnsRelaySendResult } from "../packages/hub/src/apns-relay-sender.js";
-import { createApnsRuntime, type ApnsRuntimeOptions } from "../packages/hub/src/apns-runtime.js";
+import { ApnsRelaySender, type ApnsRelaySendResult } from "../packages/hub/src/apns-relay-sender.js";
+import type { ApnsRuntimeOptions } from "../packages/hub/src/apns-runtime.js";
 import { ApnsStore } from "../packages/hub/src/apns-store.js";
-import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
-import { ConnectionVaultError } from "../packages/hub/src/connection-vault-errors.js";
-import { handleApnsRoutes } from "../packages/hub/src/http/apns-routes.js";
-import { resolveHubRequestAuthority } from "../packages/hub/src/http/authority.js";
+import type { ConnectionVaultError } from "../packages/hub/src/connection-vault-errors.js";
 import { MobileConnector, type MobileConnectorStatus } from "../packages/hub/src/mobile-connector.js";
-import { MobilePresenceRegistry } from "../packages/hub/src/mobile-presence.js";
+import {
+  createTestVault, makePairedPeer, makeTicketCard, makeTopicSummary, writeDevicesJson,
+} from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createHubFixture, type HubFixture } from "./helpers/hub-harness.js";
 import { connectWsClient } from "./helpers/net-ws-harness.js";
-import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
+import {
+  blindPushId as blindId, createNativePushFixture, invokeApnsRoute, makeApnsE2eeKey as e2eeKey,
+  makeApnsGrant, openPushPayload as openInner, PUSH_DAY_MS as dayMs,
+} from "./helpers/push-harness.js";
+import { createDeferred, readJson, useTempDir, writeJson } from "./helpers/temp-env.js";
 
 const epoch = 1_796_112_000_000;
-const dayMs = 86_400_000;
 const stdTok = "12".repeat(32);
 const secTok = "34".repeat(32);
 const repTok = "9a".repeat(32);
@@ -39,139 +38,62 @@ const watchBundle = "io.kulo.app.watchkitapp";
 const v2Hdr = { "x-kulo-push-protocol": "2" };
 const regUrl = new URL("../packages/protocol/fixtures/apns-register.json", import.meta.url);
 const regFix = MobilePushRegisterRequestSchema.parse(JSON.parse(fs.readFileSync(regUrl, "utf8")));
+const grant = (tag: string, gen = 1, exp = epoch + 90 * dayMs) =>
+  makeApnsGrant(tag, gen, KULO_OFFICIAL_PUSH_RELAY_ORIGIN, exp);
+const mkTicket = (id: string, status: TicketCardView["status"], x: Partial<TicketCardView> = {}) =>
+  makeTicketCard(id, status, { title: "Release review", createdAt: epoch, updatedAt: epoch, ...x });
+const mkTopic = (id: string, x: Partial<TopicSummary> = {}) =>
+  makeTopicSummary(id, { createdAt: epoch, updatedAt: epoch, ...x });
 
-const grant = (tag: string, gen = 1, exp = epoch + 90 * dayMs): MobilePushRelayRegistration => ({
-  origin: KULO_OFFICIAL_PUSH_RELAY_ORIGIN,
-  relayToken: "kpr1.rt." + createHash("sha384").update(`${tag}/${gen}`).digest("base64url"),
-  grantGeneration: gen, expiresAt: exp,
-});
-const e2eeKey = (tag: string, kv = 1): MobilePushE2eeRegistration => ({
-  kid: `kid-${tag}-${kv}`, keyVersion: kv,
-  pushKeyB64Url: createHash("sha256").update(`key/${tag}/${kv}`).digest("base64url"),
-});
-const blindId = (kind: "hub" | "blocked", rawId: string, key: MobilePushE2eeRegistration) => {
-  const k = hkdfSync("sha256", Buffer.from(key.pushKeyB64Url, "base64url"), "kulo.push.id.v1", "collapse", 32);
-  return `${kind}.h.${createHmac("sha256", Buffer.from(k)).update(`${kind}\0${rawId}`).digest("hex").slice(0, 48)}`;
-};
-function openInner(req: PushRelaySendRequest, key: MobilePushE2eeRegistration) {
-  const enc = req.enc!;
-  const sealed = Buffer.from(enc.ct, "base64url");
-  const dec = createDecipheriv("aes-256-gcm", Buffer.from(key.pushKeyB64Url, "base64url"), Buffer.from(enc.iv, "base64url"));
-  dec.setAAD(Buffer.from(["kulo.push.e2ee.v1", enc.kid, String(enc.kv), req.notificationId, req.collapseIdHash].join("\0")));
-  dec.setAuthTag(sealed.subarray(-16));
-  return PushE2eeInnerPayloadSchema.parse(JSON.parse(Buffer.concat([dec.update(sealed.subarray(0, -16)), dec.final()]).toString("utf8")));
-}
-const mkTicket = (id: string, status: TicketCardView["status"], x: Partial<TicketCardView> = {}): TicketCardView => ({
-  id, title: "Release review", role: "worker", roleLabel: "Worker", status,
-  envId: "local", workspaceDir: "/work", createdAt: epoch, updatedAt: epoch, ...x,
-});
-const mkTopic = (id: string, x: Partial<TopicSummary> = {}): TopicSummary => ({
-  id, conversationId: 1, title: "Design review", createdAt: epoch, updatedAt: epoch, ...x,
-});
-function testVault(stateDir: string, getErr: () => ConnectionVaultError["code"] | undefined = () => undefined) {
-  const chk = () => {
-    const code = getErr();
-    if (code) throw new ConnectionVaultError(code);
-  };
-  return new LocalConnectionVault({
-    stateDir,
-    keyStore: {
-      async getOrCreateKey(ns) {
-        chk();
-        return createHash("sha256").update(ns).update(stateDir).digest();
-      },
-      async checkAvailability() {
-        chk();
-      },
-    },
-  });
+function testVault(stateDir: string, getErr?: () => ConnectionVaultError["code"] | undefined) {
+  const { vault, keyStore } = createTestVault({ stateDir, seed: stateDir });
+  if (getErr) {
+    const baseCheck = keyStore.checkAvailability.bind(keyStore);
+    keyStore.checkAvailability = async () => {
+      keyStore.errorCode = getErr();
+      await baseCheck();
+    };
+  }
+  return vault;
 }
 
 async function rtHarness(init: { tickets?: TicketCardView[]; topics?: TopicSummary[]; sharesBadgeOwner?: ApnsRuntimeOptions["sharesBadgeOwner"] } = {}) {
-  const stateDir = useTempDir("kulo-runtime-apns-");
-  const vault = new Map<string, Record<string, string>>();
-  const relaySender = {
-    send: vi.fn(async (_i: ApnsRelaySendInput): Promise<ApnsRelaySendResult> => ({ ok: true, status: 200 })),
-    rotate: vi.fn(), close: vi.fn(),
-  };
-  const remember = new Set(["private-placeholder"]);
-  const regIds = new Set(["phone", "tablet"]);
-  const ids = new Map<string, { platform: "ios" | "watchos"; companionDeviceId?: string }>([
-    ["phone", { platform: "ios" }], ["tablet", { platform: "ios" }],
-  ]);
-  const clock = { now: epoch, barrier: false, ticketBoard: init.tickets ?? [], topicList: init.topics ?? [] };
-  const mobId = (id: string) => (regIds.has(id) ? ids.get(id) : undefined);
-  const mobilePresence = new MobilePresenceRegistry(mobId, () => [...regIds], () => clock.now);
-  const devices = {
-    enabled: true, isMobilePrincipal: (id: string) => regIds.has(id), mobileIdentity: mobId, mobilePresence,
-    chatMessageSource: (id: string) => ({ name: id === "phone" ? "My iPhone" : "My iPad" }),
-  };
   const onPersist = vi.fn();
-  let events!: Parameters<ApnsRuntimeOptions["subscribe"]>[0];
-  const runtime = createApnsRuntime({
-    stateDir, hubId: "studio", devices, relaySender, now: () => clock.now, isHandoverBarrierActive: () => clock.barrier,
-    sharesBadgeOwner: init.sharesBadgeOwner, onPersist,
-    getSettings: () => ({ blocks: { presentation: { value: { agentName: "Studio agent" } } } }),
-    connectionManager: {
-      localVault: {
-        ready: async () => ({ available: true }),
-        entries: async () => [...vault.entries()].map(([ref, fields]) => ({ ref, fields })),
-        get: async (r) => vault.get(r),
-        set: async (r, v) => { vault.set(r, v); },
-        delete: async (r) => { vault.delete(r); },
-      },
-      rememberSecrets: (vs) => vs.forEach((v) => remember.add(v)),
-      redact: (t) => Array.from(remember).reduce((s, v) => (v ? s.replaceAll(v, "[hidden]") : s), t),
-    },
-    getCurrentTicketBoard: () => ({ tickets: clock.ticketBoard }),
-    listTopics: async () => clock.topicList,
-    subscribe: (fn) => {
-      events = fn;
-      return vi.fn();
-    },
+  const fx = await createNativePushFixture({
+    hubId: "studio", epoch, relayOrigin: KULO_OFFICIAL_PUSH_RELAY_ORIGIN, agentName: "Studio agent",
+    initialMobs: ["phone", "tablet"], initialSecrets: ["private-placeholder"], redactMarker: "[hidden]",
+    tickets: init.tickets, topics: init.topics, sharesBadgeOwner: init.sharesBadgeOwner, onPersist,
+    subscribe: true, trackDispatch: true,
+    chatMessageSource: (id) => ({ name: id === "phone" ? "My iPhone" : "My iPad" }),
   });
-  registerCleanup(() => runtime.close());
-  await runtime.ready;
-  await runtime.store.saveConfig({ pushRelayEnabled: true });
-  const pending = new Set<Promise<unknown>>();
-  const orig = runtime.dispatchAlert.bind(runtime);
-  vi.spyOn(runtime, "dispatchAlert").mockImplementation((...args) => {
-    const p = orig(...args);
-    pending.add(p);
-    void p.finally(() => pending.delete(p));
-    return p;
-  });
-  const flush = async () => {
-    while (pending.size > 0) await Promise.all([...pending]);
-    await nextTurn();
-  };
+  await fx.runtime.store.saveConfig({ pushRelayEnabled: true });
   const keys = new Map<string, MobilePushE2eeRegistration>();
   const register = async (id = "phone", patch: Partial<MobilePushRegisterRequest> = {}) => {
     const g = patch.pushRelay === undefined ? grant(id) : patch.pushRelay;
     const k = patch.e2ee === undefined ? e2eeKey(id) : patch.e2ee;
     if (g && k) keys.set(g.relayToken, k);
-    return runtime.store.registerDevice(id, {
+    return fx.runtime.store.registerDevice(id, {
       apnsToken: id === "phone" ? stdTok : secTok, bundleId: "io.kulo.app", locale: "en",
       environment: "sandbox", pushRelay: g, e2ee: k, ...patch,
     }, { protocolVersion: 2 });
   };
   await register();
   const regWatch = async (id = "watch", apnsToken = watchTok, companionDeviceId = "phone") => {
-    regIds.add(id);
-    ids.set(id, { platform: "watchos", companionDeviceId });
+    fx.regIds.add(id);
+    fx.ids.set(id, { platform: "watchos", companionDeviceId });
     return register(id, { apnsToken, bundleId: watchBundle });
   };
   let seq = 0;
-  const notify = (x: Partial<MainSessionNotificationEvent> = {}) => events.onNotification({
-    id: "event-" + ++seq, kind: "reply_completed", topicId: "design",
-    topicTitle: "Design private-placeholder", summary: "Reply private-placeholder", createdAt: clock.now, ...x,
+  const notify = (x: Partial<MainSessionNotificationEvent> = {}) => fx.events.onNotification({
+    id: `event-${++seq}`, kind: "reply_completed", topicId: "design",
+    topicTitle: "Design private-placeholder", summary: "Reply private-placeholder", createdAt: fx.clock.now, ...x,
   });
   const send = async (x: Partial<MainSessionNotificationEvent> = {}) => {
     notify(x);
-    await flush();
+    await fx.flush();
   };
-  const cards = (...upsert: TicketCardView[]) => events.onTicketDelta({ upsert, removed: [] });
-  const inputs = () => relaySender.send.mock.calls.map(([i]) => i);
+  const cards = (...upsert: TicketCardView[]) => fx.events.onTicketDelta({ upsert, removed: [] });
+  const inputs = () => fx.relay.send.mock.calls.map(([i]) => i);
   const reqs = () => inputs().map((i) => PushRelaySendRequestSchema.parse(i.request));
   const toks = () => reqs().map((r) => r.relayToken);
   const open = (w: PushRelaySendRequest) => openInner(w, keys.get(w.relayToken)!);
@@ -180,10 +102,12 @@ async function rtHarness(init: { tickets?: TicketCardView[]; topics?: TopicSumma
     if (inner.kind === "sync_hint") throw new Error("Expected alert");
     return { wire, inner };
   });
-  const badge = (id = "phone") => runtime.store.getDeviceState(id).pendingBadgeCount;
+  const badge = (id = "phone") => fx.runtime.store.getDeviceState(id).pendingBadgeCount;
   return {
-    runtime, store: runtime.store, relaySender, register, regWatch, clock, notify, send, cards,
-    inputs, reqs, toks, open, alerts, flush, events, devices, onPersist, stateDir, regIds, ids, mobilePresence, badge,
+    runtime: fx.runtime, store: fx.runtime.store, relaySender: fx.relay, register, regWatch, clock: fx.clock,
+    notify, send, cards, inputs, reqs, toks, open, alerts, flush: fx.flush, events: fx.events,
+    devices: fx.devices, onPersist, stateDir: fx.stateDir, regIds: fx.regIds, ids: fx.ids,
+    mobilePresence: fx.presence, badge,
   };
 }
 
@@ -328,6 +252,7 @@ describe("Hub push routing", () => {
     h.notify({ id: "once", kind: "assistant_alert", dedupeKey: "situation:release" });
     h.events.onTopics([mkTopic("new", { origin: "proactive", situationId: "release" })]);
     h.notify({ id: "once", kind: "assistant_alert" });
+    await h.flush();
     h.cards(mkTicket("task", "waiting", { waiting: { since: epoch, reason: "user", detail: "private-placeholder" } }));
     h.cards(mkTicket("task", "failed", { recovery: { state: "recovering", attempts: 1, startedAt: epoch, deadlineAt: epoch + 100 } }));
     await h.flush();
@@ -448,10 +373,10 @@ describe("iPhone and Apple Watch notification routing", () => {
     expect(h.toks()).toEqual([grant("phone").relayToken]);
 
     const devFile = path.join(h.stateDir, "apns-devices.json");
-    const leg = JSON.parse(fs.readFileSync(devFile, "utf8"));
+    const leg = readJson<any>(devFile);
     delete leg.devices.phone.platform;
     leg.devices.watch.companionDeviceId = "tablet";
-    fs.writeFileSync(devFile, JSON.stringify(leg));
+    writeJson(devFile, leg);
     await h.runtime.reloadFromDisk();
     expect(h.store.getDevice("phone")).toMatchObject({ platform: "ios" });
     expect(h.store.getDevice("watch")).toMatchObject({ platform: "watchos", companionDeviceId: "phone" });
@@ -514,7 +439,7 @@ describe("iPhone and Apple Watch notification routing", () => {
 
     const c2 = await rtHarness();
     await c2.regWatch();
-    const firstHint = Promise.withResolvers<ApnsRelaySendResult>();
+    const firstHint = createDeferred<ApnsRelaySendResult>();
     let blocked = false;
     c2.relaySender.send.mockImplementation(async (inp) => {
       if (!blocked && inp.request.pushType === "e2ee_background") {
@@ -543,7 +468,7 @@ describe("iPhone and Apple Watch notification routing", () => {
 describe("APNs fencing, queue bounds, and store promotion", () => {
   it("fences handover/config rotation, bounds concurrency=2/queue=64, and reconciles promoted stores", async () => {
     const f = await rtHarness();
-    const old = Promise.withResolvers<ApnsRelaySendResult>();
+    const old = createDeferred<ApnsRelaySendResult>();
     f.relaySender.send.mockImplementationOnce(() => old.promise);
     const oldPush = f.runtime.sendTestPush({});
     await vi.waitFor(() => expect(f.inputs()).toHaveLength(1));
@@ -561,7 +486,7 @@ describe("APNs fencing, queue bounds, and store promotion", () => {
     const q = await rtHarness();
     let inflight = 0;
     let peak = 0;
-    const rel = Promise.withResolvers<void>();
+    const rel = createDeferred<void>();
     q.relaySender.send.mockImplementation(async () => {
       peak = Math.max(++inflight, peak);
       await rel.promise;
@@ -686,12 +611,9 @@ describe("APNs HTTP routes", () => {
     });
     delivered = vi.spyOn(ApnsRelaySender.prototype, "send").mockImplementation(async () => ({ ok: true, status: 200, apnsId: randomUUID() }));
     const stateDir = useTempDir("kulo-apns-routes-", { autoCleanup: false });
-    fs.writeFileSync(path.join(stateDir, "devices.json"), JSON.stringify({
-      version: 1, enabled: true, hubId,
-      devices: Object.entries(cToks).map(([id, clientToken]) => ({
-        id, name: id, kind: id === "ssh" ? "ssh" : "reverse-ws", rootDir: "", pairedAt: Date.now(), clientToken, envToken: randomUUID(),
-      })),
-    }), { mode: 0o600 });
+    const desktop = makePairedPeer("desktop", "desktop", { clientToken: cToks.desktop });
+    const ssh = makePairedPeer("ssh", "ssh", { clientToken: cToks.ssh });
+    writeDevicesJson(stateDir, [desktop, ssh], [], hubId);
     fx = await createHubFixture({ autoCleanup: false, http: true, config: { stateDir } });
   });
 
@@ -872,7 +794,7 @@ describe("APNs HTTP routes", () => {
       await c.close();
     }
     const orig = fx.hub.getFullClientSnapshot.bind(fx.hub);
-    const gate = Promise.withResolvers<void>();
+    const gate = createDeferred<void>();
     vi.spyOn(fx.hub, "getFullClientSnapshot").mockImplementationOnce(async (...a) => {
       await gate.promise;
       return orig(...a);
@@ -911,32 +833,13 @@ describe("APNs HTTP routes", () => {
       store: tStore, ready: tStore.ready, reloadFromDisk: () => tStore.reloadFromDisk(),
       isDeviceOnline: () => false, isDeviceActivelyForeground: () => false, sendTestPush: async () => ({ results: [] }),
     };
-    async function through(socket: Socket, method: string) {
-      Object.defineProperty(socket, "remoteAddress", { value: "192.0.2.2" });
-      try {
-        const parsedUrl = new URL("https://hub.test/api/mobile/push/config");
-        const r = new http.IncomingMessage(socket);
-        r.method = method;
-        r.headers = { host: parsedUrl.host, authorization: "Bearer " + HUB_TEST_ADMIN_TOKEN };
-        const authority = resolveHubRequestAuthority({ req: r, parsedUrl, hubAdminToken: HUB_TEST_ADMIN_TOKEN, devices: devs, requestOrigin: () => parsedUrl.origin });
-        expect(authority.hasOwnerHubControl).toBe(true);
-        let v: unknown;
-        await handleApnsRoutes({
-          req: r, res: new http.ServerResponse(r), authority, parsedUrl, pathname: parsedUrl.pathname,
-          readJsonObject: async () => ({ pushRelayEnabled: false }),
-          sendJson: (_, s, p) => {
-            expect(s).toBe(200);
-            v = p;
-          },
-        }, { runtime: rt, requireMobileConnector: () => { throw new Error("Unexpected"); }, mobileTestRequests: new Map() });
-        return v;
-      } finally {
-        socket.destroy();
-      }
-    }
-    expect(await through(new Socket(), "GET")).toMatchObject({ canManageApnsCredentials: false });
-    await expect(through(new Socket(), "PUT")).rejects.toMatchObject({ status: 403, code: "apns_secure_transport_required" });
-    expect(await through(new TLSSocket(new Socket(), { isServer: true }), "PUT")).toMatchObject({ canManageApnsCredentials: true });
+    const through = (tls: boolean, method: string) => invokeApnsRoute({
+      actor: "host", route: "config", method, data: { pushRelayEnabled: false },
+      remoteAddress: "192.0.2.2", tls, runtime: rt, devices: devs, testReqs: new Map(),
+    });
+    expect(await through(false, "GET")).toMatchObject({ status: 200, body: { canManageApnsCredentials: false } });
+    expect(await through(false, "PUT")).toMatchObject({ status: 403, body: { code: "apns_secure_transport_required" } });
+    expect(await through(true, "PUT")).toMatchObject({ status: 200, body: { canManageApnsCredentials: true } });
 
     const lDir = useTempDir("kulo-apns-lock-");
     const sv = testVault(lDir);

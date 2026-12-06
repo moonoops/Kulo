@@ -1,421 +1,308 @@
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { validateUiCardInput, type EnvNodeDescriptor } from "@kulo/protocol";
+import { validateUiCardInput as validCard, type EnvNodeDescriptor as EnvDesc } from "@kulo/protocol";
 import {
-  EnvManager, HostActionService, KuloEnvAgent,
-  buildHostMaintenanceSandboxProfile, defaultProtectedPaths, validateHostMaintenanceCommands,
+  EnvManager, HostActionService,
+  buildHostMaintenanceSandboxProfile as hostProf,
+  defaultProtectedPaths as defPriv,
+  validateHostMaintenanceCommands as checkCmds,
 } from "@kulo/env";
-import { KuloStateDoc } from "@kulo/hub";
-import { WebSocketServer } from "ws";
-import { buildHostActionConfirmCard, type PendingActionConfirmation } from "../packages/hub/src/action-confirmations.js";
-import { resolveHostActionTargetEnv } from "../packages/hub/src/env-routing-policy.js";
-import { executeApprovedHostAction } from "../packages/hub/src/host-action-execution.js";
-import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { KuloStateDoc, type KuloHub } from "@kulo/hub";
+import { buildHostActionConfirmCard as mkCard, type PendingActionConfirmation as PendingConf } from "../packages/hub/src/action-confirmations.js";
+import { resolveHostActionTargetEnv as resolveTarget } from "../packages/hub/src/env-routing-policy.js";
+import { executeApprovedHostAction as execApproved } from "../packages/hub/src/host-action-execution.js";
+import { makeEnvDescriptor as mkEnv } from "./helpers/domain-fixtures.js";
 import {
-  allUserText, collectContextTools, createHubFixture, lastUserText,
-  reportTurn, textTurn, toolResults, toolResultText, toolTurn, type ScriptedFn,
+  allUserText, collectContextTools as ctxTools, createHubFixture as openHub, lastUserText, reportTurn,
+  sendAndWait, textTurn, toolResults, toolResultText, toolTurn, waitForTicketStatus as waitStatus,
+  type ScriptedFn,
 } from "./helpers/hub-harness.js";
-import { registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
+import { createEnvWsHost as wsHost, startEnvAgent as startAgent } from "./helpers/net-ws-harness.js";
+import { registerCleanup as onClean, stubEnv, useTempDir as tmpDir, waitFor, writeTree } from "./helpers/temp-env.js";
 
 const ctx = BACKGROUND_CONTEXT;
+const j = path.join;
+const exists = (p: string) => fs.existsSync(p);
+const [HA, HAD, HAR] = ["kulo_host_action", "kulo_host_action_decide", "[KULO_HOST_ACTION_REQUEST]"];
 
-function hostActionWorker(opts: {
+type WorkerCfg = {
   summary: string; commands: string[]; cwd?: string; resumeMatch: string;
-  resumeSummary: string; onResumed?: () => void; onToolError?: (text: string) => void;
-}): ScriptedFn {
+  onResumed?: () => void; onToolError?: (text: string) => void;
+};
+
+function haWorker(o: WorkerCfg): ScriptedFn {
   return (tctx) => {
     if (toolResults(tctx, "kulo_report").length > 0) return textTurn("Done");
-    if (!collectContextTools(tctx).has("kulo_host_action")) {
-      return toolTurn("tool_search", { query: "kulo_host_action", limit: 3 });
+    if (!ctxTools(tctx).has(HA)) return toolTurn("tool_search", { query: HA, limit: 3 });
+    if (allUserText(tctx).includes(o.resumeMatch)) {
+      o.onResumed?.();
+      return reportTurn("Done");
     }
-    if (allUserText(tctx).includes(opts.resumeMatch)) {
-      opts.onResumed?.();
-      return reportTurn(opts.resumeSummary);
+    const ex = toolResults(tctx, HA);
+    if (o.onToolError && ex.length > 0) {
+      const err = toolResultText(ex[0]);
+      o.onToolError(err);
+      return toolTurn("kulo_report", { state: "failed", summary: err });
     }
-    const existing = toolResults(tctx, "kulo_host_action");
-    if (opts.onToolError && existing.length > 0) {
-      const errText = toolResultText(existing[0]);
-      opts.onToolError(errText);
-      return toolTurn("kulo_report", { state: "failed", summary: errText });
-    }
-    return toolTurn("kulo_host_action", {
-      action: "run", summary: opts.summary, commands: opts.commands, ...(opts.cwd ? { cwd: opts.cwd } : {}),
-    });
+    return toolTurn(HA, { action: "run", summary: o.summary, commands: o.commands, ...(o.cwd ? { cwd: o.cwd } : {}) });
   };
 }
 
-function makeHostService(root: string, protectedPaths: string[] = []) {
-  return new HostActionService({
-    controlRoot: path.join(root, "control"),
-    getProtectedPaths: () => protectedPaths,
-  });
-}
+const makeSvc = (root: string, protectedPaths: string[] = []) =>
+  new HostActionService({ controlRoot: j(root, "ctrl"), getProtectedPaths: () => protectedPaths });
 
-describe("Worker sandbox refinements & HostActionService", () => {
-  it("narrows ~/.config protection and blocks sudo/root/catastrophic maintenance commands", () => {
-    const fakeHome = "/tmp/kulo-fake-home-check";
-    const list = defaultProtectedPaths(fakeHome);
-    expect(list).not.toContain(path.join(fakeHome, ".config"));
+const waitCard = (hub: KuloHub, ticketId: string) =>
+  waitFor(async () => {
+    const t = (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[ticketId];
+    return t?.status === "waiting" && t.waiting?.reason === "user" && t.waiting.cardId ? t.waiting : undefined;
+  }, 15_000);
+
+describe("Worker sandbox & HostActionService", () => {
+  it("narrows ~/.config & blocks sudo/catastrophic commands", () => {
+    const home = "/tmp/fake-home";
+    const list = defPriv(home);
+    expect(list).not.toContain(j(home, ".config"));
     for (const rel of [".config/gh", ".config/gcloud", ".config/anthropic", ".ssh", ".aws"]) {
-      expect(list).toContain(path.join(fakeHome, rel));
+      expect(list).toContain(j(home, rel));
     }
-    expect(() => validateHostMaintenanceCommands(["brew uninstall hindsight"])).not.toThrow();
-    const blocked: Array<[string, RegExp]> = [
+    expect(() => checkCmds(["brew uninstall hindsight"])).not.toThrow();
+    for (const [cmd, pat] of [
       ["sudo brew uninstall hindsight", /sudo/],
       ["echo hi && doas rm -rf /tmp/x", /sudo/],
       ["osascript -e 'do shell script \"id\" with administrator privileges'", /sudo/],
       ["rm -rf /", /高危/],
       ["mkfs.ext4 /dev/sda1", /高危/],
-    ];
-    for (const [cmd, pattern] of blocked) {
-      expect(() => validateHostMaintenanceCommands([cmd])).toThrow(pattern);
-    }
+    ] as const) expect(() => checkCmds([cmd])).toThrow(pat);
   });
 
-  it.skipIf(process.platform !== "darwin")("exposes KULO_HOST_HOME while keeping HOME ephemeral and runs read-only diagnostics", async () => {
-    const stateDir = useTempDir("kulo-host-home-");
-    const rootDir = path.join(stateDir, "workspace");
+  it.skipIf(process.platform !== "darwin")("exposes KULO_HOST_HOME & runs diagnostics", async () => {
+    const stateDir = tmpDir();
+    const rootDir = j(stateDir, "ws");
     fs.mkdirSync(rootDir, { recursive: true });
-    const manager = new EnvManager({ localRootDir: rootDir, getProtectedPaths: () => [stateDir] });
-    await manager.start();
-    registerCleanup(() => manager.close());
-    const env = manager.createWorkerExecutionEnv("local", path.join(rootDir, "table", "T-0001"));
-    let output = "";
+    const mgr = new EnvManager({ localRootDir: rootDir, getProtectedPaths: () => [stateDir] });
+    await mgr.start();
+    onClean(() => mgr.close());
+    const env = mgr.createWorkerExecutionEnv("local", j(rootDir, "t", "T-1"));
+    let out = "";
     const res = await env.exec(
       ["/bin/bash", "-c", 'printf "HOME=%s\\nHOST=%s\\n" "$HOME" "$KULO_HOST_HOME"'],
-      { onOutput: (chunk) => { output += chunk; } },
-      ctx,
+      { onOutput: (c) => (out += c) }, ctx,
     );
-    expect(res.ok && res.value.exitCode === 0, output).toBe(true);
-    expect(output).toContain(`HOST=${os.homedir()}`);
-    expect(output).not.toContain(`HOME=${os.homedir()}\n`);
+    expect([res.ok && res.value.exitCode === 0, out.includes(`HOST=${os.homedir()}`), out.includes(`HOME=${os.homedir()}\n`)])
+      .toEqual([true, true, false]);
 
-    const root = useTempDir("kulo-host-inspect-");
-    const secretDir = path.join(root, "secret-vault");
-    const publicDir = path.join(root, "public-app");
-    fs.mkdirSync(secretDir, { recursive: true });
-    fs.mkdirSync(publicDir, { recursive: true });
-    fs.writeFileSync(path.join(secretDir, "token.txt"), "secret-canary");
-    fs.writeFileSync(path.join(publicDir, "marker.txt"), "public-ok");
-
-    const diag = await makeHostService(root, [secretDir]).execute({
+    const root = tmpDir();
+    const [sec, pub] = [j(root, "sec"), j(root, "pub")];
+    writeTree(root, { "sec/tok.txt": "canary", "pub/m.txt": "ok" });
+    const diag = await makeSvc(root, [sec]).execute({
       kind: "inspect", scope: "summary", filter: String(process.pid), limit: 20,
-      paths: [publicDir, secretDir, path.join(root, "missing-dir"), "~/.ssh"],
+      paths: [pub, sec, j(root, "miss"), "~/.ssh"],
     });
-    expect(diag.ok).toBe(true);
-    expect(diag.homeDir).toBe(os.homedir());
-    expect(diag.processes?.some((p) => p.pid === process.pid)).toBe(true);
+    expect([diag.ok, diag.homeDir, diag.processes?.some((p) => p.pid === process.pid)]).toEqual([true, os.homedir(), true]);
     expect(diag.paths).toEqual([
-      expect.objectContaining({ path: publicDir, status: "directory", entries: ["marker.txt"] }),
-      { path: secretDir, status: "denied" },
-      { path: path.join(root, "missing-dir"), status: "missing" },
+      expect.objectContaining({ path: pub, status: "directory", entries: ["m.txt"] }),
+      { path: sec, status: "denied" },
+      { path: j(root, "miss"), status: "missing" },
       { path: "~/.ssh", status: "denied" },
     ]);
   });
 
-  it.skipIf(process.platform !== "darwin")("runs host maintenance in Seatbelt sandbox: writes ordinary paths while denying secrets, renames, and env vars", async () => {
-    stubEnv({
-      KULO_AUTH_TOKEN: "hub-token-must-not-leak",
-      KULO_HINDSIGHT_ROUTER_API_KEY: "router-secret-must-not-leak",
-      SSH_AUTH_SOCK: "/tmp/kulo-test-ssh-agent.sock",
-    });
-    const root = useTempDir("kulo-host-maint-");
-    const targetDir = path.join(root, "hindsight-install");
-    const secretDir = path.join(root, "kulo-private-state");
-    fs.mkdirSync(targetDir, { recursive: true });
-    fs.mkdirSync(secretDir, { recursive: true });
-    fs.writeFileSync(path.join(targetDir, "old.txt"), "to-delete");
-    fs.writeFileSync(path.join(secretDir, "credentials.json"), "top-secret-sentinel");
-    const service = makeHostService(root, [secretDir]);
-
-    const okRun = await service.execute({
-      kind: "run", cwd: root,
-      commands: [`rm -rf ${JSON.stringify(targetDir)}`, `echo "cleaned" > ${JSON.stringify(path.join(root, "receipt.txt"))}`, "/usr/bin/env"],
-    });
-    expect(okRun.ok, JSON.stringify(okRun)).toBe(true);
-    expect(okRun.exitCode).toBe(0);
-    expect(okRun.steps).toHaveLength(3);
-    expect(fs.existsSync(targetDir)).toBe(false);
-    expect(fs.readFileSync(path.join(root, "receipt.txt"), "utf8").trim()).toBe("cleaned");
-    expect(okRun.stdout).not.toMatch(/hub-token-must-not-leak|router-secret-must-not-leak|SSH_AUTH_SOCK/);
-    expect(okRun.stdout).toContain(`HOME=${os.homedir()}`);
-
-    const secretRead = await service.execute({ kind: "run", cwd: root, commands: [`cat ${JSON.stringify(path.join(secretDir, "credentials.json"))}`] });
-    expect(secretRead.ok).toBe(false);
-    expect(secretRead.stdout).not.toContain("top-secret-sentinel");
-
-    const secretWrite = await service.execute({ kind: "run", cwd: root, commands: [`echo pwn > ${JSON.stringify(path.join(secretDir, "pwn.txt"))}`] });
-    expect(secretWrite.ok).toBe(false);
-    expect(fs.existsSync(path.join(secretDir, "pwn.txt"))).toBe(false);
-
-    const profile = buildHostMaintenanceSandboxProfile({ protectedPaths: [secretDir] });
-    const rename = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/mv", secretDir, path.join(root, "moved-secret")], { encoding: "utf8" });
-    expect(rename.status).not.toBe(0);
-    expect(fs.existsSync(secretDir)).toBe(true);
+  it.skipIf(process.platform !== "darwin")("runs Seatbelt maintenance denying secrets & renames", async () => {
+    stubEnv({ KULO_AUTH_TOKEN: "hub-leak", KULO_HINDSIGHT_ROUTER_API_KEY: "rt-leak", SSH_AUTH_SOCK: "/tmp/s.sock" });
+    const root = tmpDir();
+    const [tgt, sec] = [j(root, "inst"), j(root, "priv")];
+    writeTree(root, { "inst/old.txt": "del", "priv/credentials.json": "top-secret" });
+    const svc = makeSvc(root, [sec]);
+    const run = (commands: string[]) => svc.execute({ kind: "run", cwd: root, commands });
+    const ok = await run([`rm -rf ${JSON.stringify(tgt)}`, `echo "cleaned" > ${JSON.stringify(j(root, "r.txt"))}`, "/usr/bin/env"]);
+    expect([ok.ok, ok.exitCode, ok.steps?.length, exists(tgt), fs.readFileSync(j(root, "r.txt"), "utf8").trim()])
+      .toEqual([true, 0, 3, false, "cleaned"]);
+    expect(ok.stdout).not.toMatch(/hub-leak|rt-leak|SSH_AUTH_SOCK/);
+    expect(ok.stdout).toContain(`HOME=${os.homedir()}`);
+    const sRead = await run([`cat ${JSON.stringify(j(sec, "credentials.json"))}`]);
+    const sWrite = await run([`echo pwn > ${JSON.stringify(j(sec, "pwn.txt"))}`]);
+    expect([sRead.ok, sRead.stdout.includes("top-secret"), sWrite.ok, exists(j(sec, "pwn.txt"))]).toEqual([false, false, false, false]);
+    const prof = hostProf({ protectedPaths: [sec] });
+    const mv = spawnSync("/usr/bin/sandbox-exec", ["-p", prof, "/bin/mv", sec, j(root, "mv")], { encoding: "utf8" });
+    expect([mv.status !== 0, exists(sec)]).toEqual([true, true]);
   });
 
-  it("keeps supervised commands alive past stdin EOF and relays host actions over WebSocket", async () => {
-    const root = useTempDir("kulo-host-eof-");
-    const res = await makeHostService(root).execute({
+  it("survives stdin EOF & relays host actions over WS", async () => {
+    const root = tmpDir();
+    const res = await makeSvc(root).execute({
       kind: "run", cwd: root, timeoutMs: 15_000,
       commands: [`${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('survived-300ms'), 300)"`],
     });
-    expect(res.ok).toBe(true);
-    expect(res.steps?.[0]?.exitCode).toBe(0);
-    expect(res.stdout).toContain("survived-300ms");
-
+    expect([res.ok, res.steps?.[0]?.exitCode, res.stdout.includes("survived-300ms")]).toEqual([true, 0, true]);
     if (process.platform !== "darwin") return;
-    const envRoot = path.join(useTempDir("kulo-host-ws-"), "env");
+    const envRoot = j(tmpDir(), "env");
     fs.mkdirSync(envRoot, { recursive: true });
-    const manager = new EnvManager({ enableLocal: false, envTokens: { "mac-mini": "mac-mini-node-token" }, workerEnvIds: ["mac-mini"] });
-    await manager.start();
-    const server = http.createServer();
-    const wss = new WebSocketServer({ server });
-    wss.on("connection", (socket) => manager.handleEnvWebSocket(socket));
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}`;
-    const agent = new KuloEnvAgent({ hubUrl: url, envId: "mac-mini", rootDir: envRoot, authToken: "mac-mini-node-token", reconnect: false });
-    registerCleanup(async () => {
-      await agent.stop();
-      await manager.close();
-      await new Promise<void>((r) => wss.close(() => server.close(() => r())));
-    });
-    await agent.start();
-    expect(manager.getEnvDescriptor("mac-mini")?.capabilities).toContain("host-actions");
-    const inspect = await manager.requestHostAction("mac-mini", { kind: "inspect", scope: "processes", filter: "node", limit: 10 });
-    expect(inspect.ok).toBe(true);
-    expect(inspect.processes?.length).toBeGreaterThan(0);
+    const host = await wsHost({ "mac-mini": "tok" });
+    await startAgent({ hubUrl: host.url, envId: "mac-mini", rootDir: envRoot, authToken: "tok", reconnect: false });
+    expect(host.manager.getEnvDescriptor("mac-mini")?.capabilities).toContain("host-actions");
+    const insp = await host.manager.requestHostAction("mac-mini", { kind: "inspect", scope: "processes", filter: "node", limit: 10 });
+    expect([insp.ok, (insp.processes?.length ?? 0) > 0]).toEqual([true, true]);
   }, 20_000);
 });
 
-describe("Host action Main-Agent authority, smart judgment, escalation cards & chat settlement", () => {
-  it("builds a GenUI-valid host action confirmation card with Allow, Reject, and Manual Input", () => {
-    const built = buildHostActionConfirmCard({
-      envName: "Macmini.local", summary: "卸载并清理 hindsight",
-      commands: ["brew uninstall hindsight", "rm -rf ~/.hindsight"], cwd: "/Users/demo", reason: "涉及删除本地数据目录",
+describe("Host action authority, cards, settlement & routing", () => {
+  it("builds a GenUI-valid confirm card", () => {
+    const built = mkCard({
+      envName: "Mac", summary: "Uninstall",
+      commands: ["brew uninstall hindsight", "rm -rf ~/.hindsight"], cwd: "/Users/d", reason: "Deletes data",
     });
-    expect(() => validateUiCardInput(built.input)).not.toThrow();
+    expect(() => validCard(built.input)).not.toThrow();
     expect(built.logicalIds).toEqual(["confirm", "cancel", "manual"]);
   });
 
-  it.skipIf(process.platform !== "darwin")("lets Main Agent run directly, silently approve Workers, and blocks read-only roles", async () => {
-    const outsideDir = useTempDir("kulo-outside-target-");
-    const markerMain = path.join(outsideDir, "main-direct.txt");
-    const markerWorker = path.join(outsideDir, "worker-smart-approved.txt");
-    let scenario: "worker-approve" | "scout-readonly" = "worker-approve";
-    let readOnlyToolError = "";
-    let orchestratorSawRequest = false;
-
-    const { hub } = await createHubFixture({
-      prefix: "kulo-host-smart-", provider: "host-action-test", modelId: "host-model", enableLocalEnv: true,
-      worker: (tctx, call) => {
-        const cfg = scenario === "scout-readonly"
-          ? { summary: "试图写入", commands: ["echo nope"], resumeMatch: "主智能体已批准", resumeSummary: "done", onToolError: (e: string) => { readOnlyToolError = e; } }
-          : { summary: "写入外部测试标记", commands: [`echo ok > ${JSON.stringify(markerWorker)}`], cwd: outsideDir, resumeMatch: "主智能体已批准", resumeSummary: "Host maintenance completed after smart approval." };
-        return hostActionWorker(cfg)(tctx, call);
-      },
+  it.skipIf(process.platform !== "darwin")("handles direct, silent, read-only, card & denial flows", async () => {
+    const dir = tmpDir();
+    const [mMain, mSmart, mChat, mDeny] = ["main", "smart", "chat", "deny"].map((n) => j(dir, `${n}.txt`)) as [string, string, string, string];
+    type Mode = "smart" | "ro" | "chat" | "deny";
+    let mode: Mode = "smart";
+    let [roErr, sawReq, reqId, sawDenial] = ["", false, "", false];
+    const cfgs = (): Record<Mode, WorkerCfg> => ({
+      smart: { summary: "w", commands: [`echo ok > ${JSON.stringify(mSmart)}`], cwd: dir, resumeMatch: "主智能体已批准" },
+      ro: { summary: "r", commands: ["echo no"], resumeMatch: "主智能体已批准", onToolError: (e) => (roErr = e) },
+      chat: { summary: "c", commands: [`echo ok > ${JSON.stringify(mChat)}`], cwd: dir, resumeMatch: "已批准" },
+      deny: { summary: "d", commands: [`echo no > ${JSON.stringify(mDeny)}`], cwd: dir, resumeMatch: "用户拒绝了", onResumed: () => (sawDenial = true) },
+    });
+    const { hub } = await openHub({
+      enableLocalEnv: true,
+      worker: (tctx, call) => haWorker(cfgs()[mode])(tctx, call),
       orchestrator: (tctx) => {
         const text = lastUserText(tctx);
-        if (text.includes("[KULO_HOST_ACTION_REQUEST]")) {
-          orchestratorSawRequest = true;
-          if (toolResults(tctx, "kulo_host_action_decide").length > 0) return textTurn("[COORDINATOR_OK]");
-          return toolTurn("kulo_host_action_decide", { request_id: /Request ID:\s*(\S+)/.exec(text)![1]!, decision: "approve" });
+        const decided = toolResults(tctx, HAD).length > 0;
+        if (text.includes(HAR)) {
+          sawReq = true;
+          reqId = /Request ID:\s*(\S+)/.exec(text)![1]!;
+          if (decided) return textTurn(mode === "smart" ? "[COORDINATOR_OK]" : "confirm");
+          return toolTurn(HAD, mode === "smart" ? { request_id: reqId, decision: "approve" } : { request_id: reqId, decision: "ask_user", reason: "r" });
         }
         if (text.includes("主脑直接本机运维")) {
-          if (toolResults(tctx, "kulo_host_action").length > 0) return textTurn("主脑已直接完成本机操作。");
-          if (!collectContextTools(tctx).has("kulo_host_action")) return toolTurn("tool_search", { query: "kulo_host_action", limit: 3 });
-          return toolTurn("kulo_host_action", { action: "run", summary: "主脑直接创建测试文件", commands: [`echo main > ${JSON.stringify(markerMain)}`], cwd: outsideDir });
+          if (toolResults(tctx, HA).length > 0) return textTurn("ok");
+          if (!ctxTools(tctx).has(HA)) return toolTurn("tool_search", { query: HA, limit: 3 });
+          return toolTurn(HA, { action: "run", summary: "m", commands: [`echo main > ${JSON.stringify(mMain)}`], cwd: dir });
         }
-        return textTurn("已收到更新。");
+        if (text.includes("允许执行吧")) return decided ? textTurn("ok") : toolTurn(HAD, { request_id: reqId, decision: "approve" });
+        return textTurn("ok");
       },
     });
+    const disp = (commandId: string, role = "coder") =>
+      hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: dir, role, envId: "local" });
+    const cardsLen = async () => (await hub.uiCards.snapshot(Number(hub.rootConversation.id))).length;
 
-    await (await hub.sendUserMessage("主脑直接本机运维")).wait(ctx);
-    expect(fs.existsSync(markerMain)).toBe(true);
-    expect(await hub.uiCards.snapshot(Number(hub.rootConversation.id))).toHaveLength(0);
+    await sendAndWait(hub, "主脑直接本机运维");
+    expect([exists(mMain), await cardsLen()]).toEqual([true, 0]);
+    const t1 = await disp("ha-smart");
+    await waitStatus(hub, t1.id, "ready");
+    expect([sawReq, exists(mSmart), await cardsLen()]).toEqual([true, true, 0]);
+    const view = await hub.getTopicView("root");
+    expect([
+      view.messages.some((m) => m.text.includes(HAR) || m.text.includes("[COORDINATOR_OK]")),
+      (await hub.rootConversation.entries({}, 100, undefined, ctx)).items.some((e) => e.kind === "kulo.coordinator_event"),
+      ((await hub.harness.snapshot(KuloStateDoc, ctx))?.topics?.root?.lastMessagePreview ?? "").includes(HAR),
+    ]).toEqual([false, true, false]);
 
-    const t1 = await hub.dispatchTicket({ commandId: "host-smart-1", title: "外部目录运维", goal: "在工作区外创建标记文件", scope: outsideDir, role: "coder", envId: "local" });
-    await waitFor(async () => (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[t1.id]?.status === "ready", 15_000);
-    expect(orchestratorSawRequest).toBe(true);
-    expect(fs.existsSync(markerWorker)).toBe(true);
-    expect(await hub.uiCards.snapshot(Number(hub.rootConversation.id))).toHaveLength(0);
-    const rootView = await hub.getTopicView("root");
-    expect(rootView.messages.some((m) => m.text.includes("[KULO_HOST_ACTION_REQUEST]") || m.text.includes("[COORDINATOR_OK]"))).toBe(false);
-    expect((await hub.rootConversation.entries({}, 100, undefined, ctx)).items.some((e) => e.kind === "kulo.coordinator_event")).toBe(true);
-    expect((await hub.harness.snapshot(KuloStateDoc, ctx))?.topics?.root?.lastMessagePreview ?? "").not.toContain("[KULO_HOST_ACTION_REQUEST]");
+    mode = "ro";
+    await waitStatus(hub, (await disp("ha-ro", "scout")).id, "failed");
+    expect(roErr).toContain("只读");
 
-    scenario = "scout-readonly";
-    const t2 = await hub.dispatchTicket({ commandId: "host-scout-ro-1", title: "只读侦察测试", goal: "尝试只读角色执行 run", scope: outsideDir, role: "scout", envId: "local" });
-    await waitFor(async () => (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[t2.id]?.status === "failed", 15_000);
-    expect(readOnlyToolError).toContain("只读");
-  }, 30_000);
+    mode = "chat";
+    const t3 = await disp("ha-chat");
+    const w3 = await waitCard(hub, t3.id);
+    expect([w3.reason, w3.options?.map((o) => o.label), exists(mChat), (await hub.uiCards.get(w3.cardId!))?.status])
+      .toEqual(["user", ["允许", "拒绝"], false, "ready"]);
+    await sendAndWait(hub, "允许执行吧");
+    await waitStatus(hub, t3.id, "ready");
+    expect(exists(mChat)).toBe(true);
+    expect(await hub.uiCards.get(w3.cardId!)).toMatchObject({ status: "submitted", resultSummary: "已通过对话允许" });
 
-  it.skipIf(process.platform !== "darwin")("escalates risky Worker host action to card and settles on chat approval or card denial", async () => {
-    const outsideDir = useTempDir("kulo-outside-settle-");
-    const markerSettled = path.join(outsideDir, "settled-by-chat.txt");
-    let capturedRequestId = "";
-
-    const settleHub = (await createHubFixture({
-      prefix: "kulo-host-settle-", provider: "host-settle-test", modelId: "host-model", enableLocalEnv: true,
-      worker: hostActionWorker({
-        summary: "高风险清理操作", commands: [`echo chat-ok > ${JSON.stringify(markerSettled)}`],
-        cwd: outsideDir, resumeMatch: "已批准", resumeSummary: "Completed after chat settlement.",
-      }),
-      orchestrator: (tctx) => {
-        const text = lastUserText(tctx);
-        const decided = toolResults(tctx, "kulo_host_action_decide").length > 0;
-        if (text.includes("[KULO_HOST_ACTION_REQUEST]")) {
-          capturedRequestId = /Request ID:\s*(\S+)/.exec(text)![1]!;
-          return decided
-            ? textTurn("这项操作有一定风险，请在卡片确认或直接回复我。")
-            : toolTurn("kulo_host_action_decide", { request_id: capturedRequestId, decision: "ask_user", reason: "涉及外部目录写入" });
-        }
-        if (text.includes("允许执行吧")) {
-          return decided
-            ? textTurn("好的，已替你执行并恢复任务。")
-            : toolTurn("kulo_host_action_decide", { request_id: capturedRequestId, decision: "approve" });
-        }
-        return textTurn("任务已完成。");
-      },
-    })).hub;
-
-    const ticket = await settleHub.dispatchTicket({ commandId: "host-escalate-1", title: "风险清理任务", goal: "测试升级弹卡与对话收口", scope: outsideDir, role: "coder", envId: "local" });
-    const waiting = await waitFor(async () => {
-      const t = (await settleHub.harness.snapshot(KuloStateDoc, ctx))?.tickets[ticket.id];
-      return t?.status === "waiting" && t.waiting?.cardId ? t.waiting : undefined;
-    }, 15_000);
-    expect(waiting.reason).toBe("user");
-    expect(waiting.options?.map((o) => o.label)).toEqual(["允许", "拒绝"]);
-    expect(fs.existsSync(markerSettled)).toBe(false);
-    expect((await settleHub.uiCards.get(waiting.cardId!))?.status).toBe("ready");
-
-    await (await settleHub.sendUserMessage("允许执行吧")).wait(ctx);
-    await waitFor(async () => fs.existsSync(markerSettled) && (await settleHub.harness.snapshot(KuloStateDoc, ctx))?.tickets[ticket.id]?.status === "ready", 15_000);
-    const settledCard = await settleHub.uiCards.get(waiting.cardId!);
-    expect(settledCard?.status).toBe("submitted");
-    expect(settledCard?.resultSummary).toBe("已通过对话允许");
-
-    const denyDir = useTempDir("kulo-outside-deny-");
-    const markerDenied = path.join(denyDir, "must-not-exist.txt");
-    let workerSawDenial = false;
-    const denyHub = (await createHubFixture({
-      prefix: "kulo-host-deny-", provider: "host-deny-test", modelId: "host-model", enableLocalEnv: true,
-      worker: hostActionWorker({
-        summary: "清理测试文件", commands: [`echo bad > ${JSON.stringify(markerDenied)}`],
-        cwd: denyDir, resumeMatch: "用户拒绝了", resumeSummary: "User rejected host maintenance.",
-        onResumed: () => { workerSawDenial = true; },
-      }),
-      orchestrator: (tctx) => {
-        const text = lastUserText(tctx);
-        if (text.includes("[KULO_HOST_ACTION_REQUEST]") && toolResults(tctx, "kulo_host_action_decide").length === 0) {
-          return toolTurn("kulo_host_action_decide", { request_id: /Request ID:\s*(\S+)/.exec(text)![1]!, decision: "ask_user", reason: "请确认是否清理" });
-        }
-        return textTurn("已了解。");
-      },
-    })).hub;
-
-    const denyTicket = await denyHub.dispatchTicket({ commandId: "host-deny-1", title: "取消测试", goal: "测试用户拒绝本机操作", scope: denyDir, role: "coder", envId: "local" });
-    const denyCardId = await waitFor(async () => {
-      const t = (await denyHub.harness.snapshot(KuloStateDoc, ctx))?.tickets[denyTicket.id];
-      return t?.status === "waiting" && t.waiting?.reason === "user" ? t.waiting.cardId : undefined;
-    }, 15_000);
-    const denyCard = await denyHub.uiCards.get(denyCardId);
-    const cancelAction = denyCard!.actions.find((a) => a.label === "拒绝");
-    expect(cancelAction).toBeTruthy();
-    await denyHub.submitUiAction({ cardId: denyCard!.cardId, revision: denyCard!.revision, actionId: cancelAction!.id, values: {}, commandId: "deny-host-1" });
-    await waitFor(async () => (await denyHub.harness.snapshot(KuloStateDoc, ctx))?.tickets[denyTicket.id]?.status === "ready", 15_000);
-    expect(workerSawDenial).toBe(true);
-    expect(fs.existsSync(markerDenied)).toBe(false);
+    mode = "deny";
+    const t4 = await disp("ha-deny");
+    const card = (await hub.uiCards.get((await waitCard(hub, t4.id)).cardId!))!;
+    const cancel = card.actions.find((a) => a.label === "拒绝");
+    expect(cancel).toBeTruthy();
+    await hub.submitUiAction({ cardId: card.cardId, revision: card.revision, actionId: cancel!.id, values: {}, commandId: "d1" });
+    await waitStatus(hub, t4.id, "ready");
+    expect([sawDenial, exists(mDeny)]).toEqual([true, false]);
   }, 45_000);
 
-  it("enforces durable markDispatched -> markOutcome and abortSignal forwarding in executeApprovedHostAction", async () => {
-    const baseRecord: PendingActionConfirmation = {
-      id: "confirm-ha-1", fingerprint: "fp-1", status: "approved", effect: "none", actionMap: {}, createdAt: 1, updatedAt: 1,
-      payload: { kind: "host_action", ticketId: "T-0099", envId: "local", envName: "Local Mac", summary: "重启服务", commands: ["echo ok"] },
+  it("enforces durable markDispatched -> markOutcome & abortSignal", async () => {
+    const rec: PendingConf = {
+      id: "ha-1", fingerprint: "fp", status: "approved", effect: "none", actionMap: {}, createdAt: 1, updatedAt: 1,
+      payload: { kind: "host_action", ticketId: "T-99", envId: "local", envName: "Mac", summary: "restart", commands: ["echo ok"] },
     };
-    const runApproved = (opts: {
-      markDispatched: (id: string) => Promise<boolean>;
-      markOutcome?: (id: string, outcome: string) => Promise<boolean>;
-      requestHostAction: (envId: string, req: unknown, signal?: AbortSignal) => Promise<unknown>;
-      recordOutwardAction?: (tid: string, summary: string) => Promise<void>;
-      signal?: AbortSignal;
-    }) => executeApprovedHostAction(
+    const run = (
+      markDispatched: (id: string) => Promise<boolean>,
+      reqHost: (e: string, r: unknown, s?: AbortSignal) => Promise<unknown>,
+      o: { markOutcome?: (id: string, out: string) => Promise<boolean>; recOut?: (t: string, s: string) => Promise<void>; signal?: AbortSignal } = {},
+    ) => execApproved(
       {
-        actionConfirmations: { markDispatched: opts.markDispatched, markOutcome: opts.markOutcome ?? (async () => true) },
-        envManager: { requestHostAction: opts.requestHostAction as never },
-        redact: (s) => s,
-        recordOutwardAction: opts.recordOutwardAction ?? (async () => {}),
+        actionConfirmations: { markDispatched, markOutcome: o.markOutcome ?? (async () => true) },
+        envManager: { requestHostAction: reqHost as never },
+        redact: (s) => s, recordOutwardAction: o.recOut ?? (async () => {}),
       },
-      baseRecord,
-      { actorLabel: "用户", ...(opts.signal ? { context: { ...ctx, abortSignal: opts.signal } } : {}) },
+      rec,
+      { actorLabel: "用户", ...(o.signal ? { context: { ...ctx, abortSignal: o.signal } } : {}) },
     );
-
-    const events: string[] = [];
-    const controller = new AbortController();
-    let seenSignal: AbortSignal | undefined;
-    const okRes = await runApproved({
-      signal: controller.signal,
-      markDispatched: async (id) => {
-        events.push(`dispatched:${id}`);
-        return true;
-      },
-      markOutcome: async (id, o) => {
-        events.push(`outcome:${id}:${o}`);
-        return true;
-      },
-      recordOutwardAction: async (tid, s) => {
-        events.push(`outward:${tid}:${s}`);
-      },
-      requestHostAction: async (_e, _r, sig) => {
-        seenSignal = sig;
-        events.push("exec");
+    const evs: string[] = [];
+    const ctrl = new AbortController();
+    let seenSig: AbortSignal | undefined;
+    const okRes = await run(
+      async (id) => (evs.push(`d:${id}`), true),
+      async (_e, _r, sig) => {
+        seenSig = sig;
+        evs.push("exec");
         return { ok: true, kind: "run", steps: [] };
       },
-    });
-    expect(okRes.status).toBe("executed");
-    expect(seenSignal).toBe(controller.signal);
-    expect(events).toEqual(["dispatched:confirm-ha-1", "outward:T-0099:host_action:重启服务", "exec", "outcome:confirm-ha-1:confirmed"]);
-
-    const dupExec = vi.fn();
-    expect((await runApproved({ markDispatched: async () => false, requestHostAction: dupExec })).status).toBe("already_dispatched");
-    expect(dupExec).not.toHaveBeenCalled();
-
-    const outcomes: string[] = [];
-    const failRes = await runApproved({
-      markDispatched: async () => true,
-      markOutcome: async (_id, o) => {
-        outcomes.push(o);
-        return true;
+      {
+        signal: ctrl.signal,
+        markOutcome: async (id, out) => (evs.push(`o:${id}:${out}`), true),
+        recOut: async (t, s) => { evs.push(`w:${t}:${s}`); },
       },
-      requestHostAction: async () => { throw new Error("socket reset"); },
-    });
-    expect(failRes.status).toBe("failed");
-    expect(outcomes).toEqual(["unknown"]);
+    );
+    expect([okRes.status, seenSig, evs]).toEqual(["executed", ctrl.signal, ["d:ha-1", "w:T-99:host_action:restart", "exec", "o:ha-1:confirmed"]]);
+
+    const dup = vi.fn();
+    expect([(await run(async () => false, dup)).status, dup.mock.calls.length]).toEqual(["already_dispatched", 0]);
+
+    const outs: string[] = [];
+    const failRes = await run(
+      async () => true,
+      async () => { throw new Error("reset"); },
+      { markOutcome: async (_id, o) => (outs.push(o), true) },
+    );
+    expect([failRes.status, outs]).toEqual(["failed", ["unknown"]]);
   });
 
-  it("enforces six-tier host-action routing: explicit, project lock, multi-turn context, sender computer, offline guard, and phone fallback", () => {
-    const hubEnv = makeEnvDescriptor({ id: "local", name: "MacMini", rootDir: "/hub", platform: "darwin", arch: "arm64", capabilities: ["fs", "bash", "host-actions"] });
-    const mbOnline = makeEnvDescriptor({ id: "macbook", name: "MacBook", kind: "reverse-ws", rootDir: "/mb", platform: "darwin", arch: "arm64", capabilities: ["fs", "bash", "host-actions"] });
-    const mbOffline: EnvNodeDescriptor = { ...mbOnline, online: false };
-    const phoneEnv = makeEnvDescriptor({ id: "pixel", name: "K90Ultra", kind: "reverse-ws", rootDir: "", platform: "android", arch: "arm64", executionKind: "native-device", capabilities: ["android-native-v1"] });
-    const resolve = (envs: EnvNodeDescriptor[], overrides: Partial<Parameters<typeof resolveHostActionTargetEnv>[0]>) =>
-      resolveHostActionTargetEnv({ envs, getEnvDescriptor: (id) => envs.find((e) => e.id === id), localEnvId: "local", pickDefaultEnvId: () => "local", ...overrides });
-
-    const cases: Array<[EnvNodeDescriptor[], Partial<Parameters<typeof resolveHostActionTargetEnv>[0]>, Record<string, unknown>]> = [
-      [[hubEnv, mbOnline], { requestedEnvId: "local", sourceDeviceId: "macbook", currentText: "检查主机上的服务" }, { ok: true, envId: "local" }],
-      [[hubEnv, mbOnline], { projectDeviceId: "macbook", sourceDeviceId: "local", currentText: "检查进程" }, { ok: true, envId: "macbook" }],
-      [[hubEnv, mbOnline], { projectDeviceId: "macbook", sourceDeviceId: "local", currentText: "检查 MacMini 上的进程" }, { ok: false }],
-      [[hubEnv, mbOnline, phoneEnv], { sourceDeviceId: "pixel", currentText: "再看下内存占用", priorUserTurns: [{ text: "帮我查一下 MacBook 上的 Node 进程", sourceDeviceId: "pixel" }] }, { ok: true, envId: "macbook" }],
-      [[hubEnv, mbOffline, phoneEnv], { sourceDeviceId: "pixel", currentText: "再看下内存占用", priorUserTurns: [{ text: "帮我查一下 MacBook 上的 Node 进程", sourceDeviceId: "pixel" }] }, { ok: false, message: expect.stringContaining("当前离线") }],
-      [[hubEnv, mbOnline], { sourceDeviceId: "macbook", currentText: "查一下本机端口占用" }, { ok: true, envId: "macbook" }],
-      [[hubEnv, mbOffline], { sourceDeviceId: "macbook", currentText: "查一下本机端口占用" }, { ok: false, message: expect.stringContaining("执行通道离线") }],
-      [[hubEnv, mbOnline, phoneEnv], { sourceDeviceId: "pixel", currentText: "查一下后台服务运行状态" }, { ok: true, envId: "local", routedToHubFallback: true }],
+  it("enforces six-tier host-action routing", () => {
+    const caps = ["fs", "bash", "host-actions"];
+    const hub = mkEnv({ id: "local", name: "MacMini", rootDir: "/h", platform: "darwin", arch: "arm64", capabilities: caps });
+    const mb = mkEnv({ id: "macbook", name: "MacBook", kind: "reverse-ws", rootDir: "/m", platform: "darwin", arch: "arm64", capabilities: caps });
+    const mbOff: EnvDesc = { ...mb, online: false };
+    const ph = mkEnv({ id: "pixel", name: "K90", kind: "reverse-ws", rootDir: "", platform: "android", arch: "arm64", executionKind: "native-device", capabilities: ["android-native-v1"] });
+    const prior = [{ text: "帮我查一下 MacBook 上的 Node 进程", sourceDeviceId: "pixel" }];
+    const ok = (envId: string, extra = {}) => ({ ok: true, envId, ...extra });
+    const cases: Array<[EnvDesc[], string, string, Partial<Parameters<typeof resolveTarget>[0]>, Record<string, unknown>]> = [
+      [[hub, mb], "macbook", "检查主机服务", { requestedEnvId: "local" }, ok("local")],
+      [[hub, mb], "local", "检查进程", { projectDeviceId: "macbook" }, ok("macbook")],
+      [[hub, mb], "local", "检查 MacMini 进程", { projectDeviceId: "macbook" }, { ok: false }],
+      [[hub, mb, ph], "pixel", "再看下内存", { priorUserTurns: prior }, ok("macbook")],
+      [[hub, mbOff, ph], "pixel", "再看下内存", { priorUserTurns: prior }, { ok: false, message: expect.stringContaining("当前离线") }],
+      [[hub, mb], "macbook", "查一下本机端口", {}, ok("macbook")],
+      [[hub, mbOff], "macbook", "查一下本机端口", {}, { ok: false, message: expect.stringContaining("执行通道离线") }],
+      [[hub, mb, ph], "pixel", "查一下后台服务", {}, ok("local", { routedToHubFallback: true })],
     ];
-    for (const [envs, overrides, expected] of cases) expect(resolve(envs, overrides)).toMatchObject(expected);
+    for (const [envs, sourceDeviceId, currentText, over, exp] of cases) {
+      expect(resolveTarget({
+        envs, getEnvDescriptor: (id) => envs.find((e) => e.id === id),
+        localEnvId: "local", pickDefaultEnvId: () => "local", sourceDeviceId, currentText, ...over,
+      })).toMatchObject(exp);
+    }
   });
 });

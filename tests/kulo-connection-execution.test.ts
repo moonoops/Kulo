@@ -12,7 +12,7 @@ import { AgentDoc, ROOT_CONVERSATION_ID, type ToolExecutionApi } from "@earendil
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import type {
   ConnectionAccessRequest, ConnectionApplicationId,
-  ConnectionRecordView, ConnectionUseResult,
+  ConnectionRecordView as CView, ConnectionUseResult,
 } from "@kulo/protocol";
 
 const { spawnMock, realCP } = vi.hoisted(() => ({
@@ -34,7 +34,6 @@ import { LocalConnectionExecutor, type ConnectionExecutionBackend } from "../pac
 import { classifySshExecutionFailure, isLocalNetworkHost } from "../packages/hub/src/connection-ssh-diagnostics.js";
 import { prepareSshAuthSession } from "../packages/hub/src/connection-ssh-auth.js";
 import { KuloConnections, type ConnectionVault } from "../packages/hub/src/connections.js";
-import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
 import {
   CONNECTION_APPLICATIONS, LocalConnectionApplications, getConnectionApplication,
   type ConnectionApplicationBackend,
@@ -45,56 +44,65 @@ import {
 } from "../packages/hub/src/connection-native-apps.js";
 import {
   WEB_CONNECTION_APPLICATIONS, WebConnectionApplications,
-  isWebApplicationActionReadOnly, validateWebApplicationOperation,
+  isWebApplicationActionReadOnly as isWebRO, validateWebApplicationOperation,
 } from "../packages/hub/src/connection-web-apps.js";
 import { createConnectionTools, type ConnectionToolController } from "../packages/hub/src/tools-connections.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../packages/hub/src/tools-router.js";
 import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
+import { createTestVault } from "./helpers/domain-fixtures.js";
 import {
   collectContextTools, createHubFixture, reportTurn, textTurn,
-  toolResults, toolResultText, toolTurn,
+  toolResults, toolResultText, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
-import { registerCleanup, useTempDir, waitFor } from "./helpers/temp-env.js";
+import { createDeferred, createGate, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
+type Rec = Record<string, unknown>;
+type StrMap = Record<string, string>;
 const CID = "connection-00000000-0000-4000-8000-000000000001";
-const jRes = (v: unknown, status = 200) =>
-  new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
-const rej = (p: Promise<unknown>, code: string) => expect(p).rejects.toMatchObject({ code });
-const mkCard = (extra: Partial<ConnectionRecordView> = {}): ConnectionRecordView => ({
-  id: CID, name: "API", kind: "api-key", url: "https://api.example.test/v1", authType: "bearer",
-  revision: 1, status: "saved", hasCredential: true, secretFields: ["apiKey"],
-  createdAt: 1, updatedAt: 1, ...extra,
-});
-const sshCard = (host: string, extra: Partial<ConnectionRecordView> = {}) =>
-  mkCard({ kind: "ssh", host, username: "kulo", url: undefined, ...extra });
-const mkErr = (code: string, status?: number) =>
-  Object.assign(new Error(code), { code, ...(status ? { status } : {}) });
-
-const mkGate = () => {
-  let entered!: () => void;
-  let unblock!: () => void;
-  const started = new Promise<void>((r) => { entered = r; });
-  const wait = new Promise<void>((r) => { unblock = r; });
-  return { entered, unblock, started, wait };
+const T = {
+  list: "kulo_connections", use: "kulo_connection_use", req: "kulo_connection_request",
+  dec: "kulo_connection_decide", gr: "kulo_connection_grant", desc: "kulo_connection_describe",
 };
+const js = JSON.stringify;
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const mo = (a: unknown, b: unknown) => expect(a).toMatchObject(b);
+const cCode = (c: string) => (c.startsWith("connection_") ? c : `connection_${c}`);
+const rej = (p: Promise<unknown>, c: string) => expect(p).rejects.toMatchObject({ code: cCode(c) });
+const rThr = (p: Promise<unknown>, m?: string | RegExp) => expect(p).rejects.toThrow(m);
+const jRes = (v: unknown, status = 200) =>
+  new Response(js(v), { status, headers: { "content-type": "application/json" } });
+const mkErr = (c: string, status?: number) => {
+  const code = cCode(c);
+  return Object.assign(new Error(code), { code, ...(status ? { status } : {}) });
+};
+const mkCard = (x: Partial<CView> = {}): CView => ({
+  id: CID, name: "API", kind: "api-key", url: "https://api.example.test/v1", authType: "bearer",
+  revision: 1, status: "saved", hasCredential: true, secretFields: ["apiKey"], createdAt: 1, updatedAt: 1, ...x,
+});
+const sshCard = (host: string, x: Partial<CView> = {}) => mkCard({ kind: "ssh", host, username: "kulo", url: undefined, ...x });
+const appOp = (action: string, params?: Rec) => ({ kind: "app" as const, action, ...(params ? { params } : {}) });
+const mkEx = (stateDir: string, x?: Partial<ConstructorParameters<typeof LocalConnectionExecutor>[0]>) =>
+  new LocalConnectionExecutor({ stateDir, ...x });
+const mkNat = (opts: ConstructorParameters<typeof NativeConnectionApplications>[0]) =>
+  new NativeConnectionApplications({ platform: "darwin", ...opts });
+const pem = (b: string, eol = "\n") =>
+  ["-----BEGIN OPENSSH PRIVATE KEY-----", b, "-----END OPENSSH PRIVATE KEY-----"].join(eol);
 
 function mkMemVault() {
-  const values = new Map<string, Record<string, string>>();
+  const values = new Map<string, StrMap>();
   const v: ConnectionVault & { values: typeof values; available: boolean } = {
     values, available: true,
-    async get(ref) { return values.has(ref) ? structuredClone(values.get(ref)!) : undefined; },
-    async set(ref, fields) {
+    get: async (r) => (values.has(r) ? structuredClone(values.get(r)!) : undefined),
+    set: async (r, f) => {
       if (!v.available) throw new Error("vault unavailable");
-      values.set(ref, structuredClone(fields));
+      values.set(r, structuredClone(f));
     },
-    async delete(ref) { values.delete(ref); },
-    async refs() { return [...values.keys()]; },
-    async entries() { return [...values].map(([ref, fields]) => ({ ref, fields: structuredClone(fields) })); },
-    async ready() {
-      return { available: v.available, ...(!v.available ? { error: "系统密钥库不可用。" } : {}) };
-    },
+    delete: async (r) => { values.delete(r); },
+    refs: async () => [...values.keys()],
+    entries: async () => [...values].map(([ref, fields]) => ({ ref, fields: structuredClone(fields) })),
+    ready: async () => ({ available: v.available, ...(!v.available ? { error: "系统密钥库不可用。" } : {}) }),
   };
   return v;
 }
@@ -105,17 +113,15 @@ afterEach(() => {
 });
 
 function mkChild(bin: string, args: string[]) {
-  const ch = new EventEmitter() as EventEmitter & {
-    stdin: PassThrough; stdout: PassThrough; stderr: PassThrough;
-    stdio: Array<PassThrough | null>; kill: ReturnType<typeof vi.fn>;
-    exitCode: number | null; killed: boolean;
-  };
-  ch.stdin = new PassThrough();
-  ch.stdout = new PassThrough();
-  ch.stderr = new PassThrough();
-  ch.stdio = [ch.stdin, ch.stdout, ch.stderr];
-  ch.exitCode = null;
-  ch.killed = false;
+  const [stdin, stdout, stderr] = [new PassThrough(), new PassThrough(), new PassThrough()];
+  const ch = Object.assign(new EventEmitter(), {
+    stdin, stdout, stderr, stdio: [stdin, stdout, stderr] as Array<PassThrough | null>,
+    exitCode: null as number | null, killed: false,
+    kill: vi.fn(() => {
+      setImmediate(() => ch.emit("close", 1));
+      return true;
+    }),
+  });
   if (bin === "ssh-agent") {
     const srv = net.createServer();
     srv.listen(args[2]);
@@ -125,10 +131,6 @@ function mkChild(bin: string, args: string[]) {
     });
     return ch;
   }
-  ch.kill = vi.fn(() => {
-    setImmediate(() => ch.emit("close", 1));
-    return true;
-  });
   setImmediate(() => {
     const out = bin === "ssh-keyscan"
       ? `server.example.test ssh-ed25519 ${Buffer.from("host-k").toString("base64")}\n`
@@ -142,124 +144,107 @@ function mkChild(bin: string, args: string[]) {
 }
 
 describe("trusted HTTP & SSH execution", () => {
-  it("delegates preset apps, enforces HTTP origin/headers/types/size/abort & blocks custom adapters", async () => {
+  it("preset apps, HTTP origin/headers/types/size/abort & custom blocks", async () => {
     const apps = {
       probe: vi.fn(async () => ({})),
       execute: vi.fn(async () => ({ kind: "app" as const, output: '{"messages":[]}' })),
     };
     const f0 = vi.fn() as unknown as typeof fetch;
-    const ex0 = new LocalConnectionExecutor({ stateDir: useTempDir("kulo-aex-"), applications: apps, fetch: f0 });
+    const ex0 = mkEx(useTempDir("ka-"), { applications: apps, fetch: f0 });
     const appC = mkCard({ kind: "app", category: "app", appId: "messages", name: "消息", hasCredential: false, secretFields: [] });
-    const op = { kind: "app" as const, action: "list", params: { limit: 10 } };
+    const op = appOp("list", { limit: 10 });
     const sig = new AbortController().signal;
-    expect(await ex0.execute(appC, {}, op, sig)).toMatchObject({ kind: "app" });
+    mo(await ex0.execute(appC, {}, op, sig), { kind: "app" });
     expect(apps.execute).toHaveBeenCalledWith("messages", {}, op, sig);
-    await expect(ex0.execute(appC, {}, { kind: "http", path: "/" })).rejects.toThrow("应用");
-    await expect(ex0.execute(mkCard(), {}, op)).rejects.toThrow("预置应用");
+    await rThr(ex0.execute(appC, {}, { kind: "http", path: "/" }), "应用");
+    await rThr(ex0.execute(mkCard(), {}, op), "预置应用");
     expect(f0).not.toHaveBeenCalled();
 
-    const fetcher = vi.fn(async () => new Response("ok", { status: 200 })) as unknown as typeof fetch;
-    const ex = new LocalConnectionExecutor({ stateDir: useTempDir("kulo-hex-"), fetch: fetcher });
-    const runH = (
-      h: Record<string, unknown>, c?: Partial<ConnectionRecordView>,
-      s: Record<string, string> = { apiKey: "s-key" }, signal?: AbortSignal,
-    ) => ex.execute(mkCard(c), s, { kind: "http", path: "/", ...h } as never, signal);
-    const hdr = (idx: number, name: string) =>
-      new Headers(vi.mocked(fetcher).mock.calls[idx]![1]?.headers).get(name);
-    expect(await runH({ path: "/v1/builds" })).toEqual({ kind: "http", status: 200, output: "ok" });
-    expect([
-      String(vi.mocked(fetcher).mock.calls[0]![0]),
-      vi.mocked(fetcher).mock.calls[0]![1]?.redirect,
-      hdr(0, "Authorization"),
-    ]).toEqual(["https://api.example.test/v1/builds", "error", "Bearer s-key"]);
-    for (const p of ["https://e.test/", "//e.test/", "/\\e.test/", "/bad\npath"]) {
-      await expect(runH({ path: p })).rejects.toThrow();
-    }
+    const fm = vi.fn(async () => new Response("ok", { status: 200 }));
+    const ex = mkEx(useTempDir("kh-"), { fetch: fm as unknown as typeof fetch });
+    const runH = (h: Rec, c?: Partial<CView>, s: StrMap = { apiKey: "s-key" }, signal?: AbortSignal) =>
+      ex.execute(mkCard(c), s, { kind: "http", path: "/", ...h } as never, signal);
+    const hdr = (i: number, name: string) => new Headers((fm.mock.calls[i] as [unknown, RequestInit?])[1]?.headers).get(name);
+    eq(await runH({ path: "/v1/builds" }), { kind: "http", status: 200, output: "ok" });
+    const c0 = fm.mock.calls[0] as [unknown, RequestInit?];
+    eq([String(c0[0]), c0[1]?.redirect, hdr(0, "Authorization")], ["https://api.example.test/v1/builds", "error", "Bearer s-key"]);
+    for (const p of ["https://e.test/", "//e.test/", "/\\e.test/", "/bad\npath"]) await rThr(runH({ path: p }));
     await runH({}, { authType: "header", headerName: "X-API-Key" }, { apiKey: "h-key" });
     await runH({ path: "/p" }, { kind: "account", username: "p", authType: "basic" }, { password: "pw" });
-    expect([hdr(1, "X-API-Key"), hdr(2, "Authorization")])
-      .toEqual(["h-key", `Basic ${Buffer.from("p:pw").toString("base64")}`]);
-    await expect(runH({ headers: { Authorization: "Bearer x" } })).rejects.toThrow();
-    await expect(runH({}, { authType: "header", headerName: "Host" })).rejects.toThrow();
-    await runH({ method: "POST", body: '{"a":1}' });
-    await runH({ method: "POST", body: "plain" });
-    await runH({ method: "POST", body: "a=1", headers: { "Content-Type": "application/x-www-form-urlencoded" } });
-    expect([hdr(3, "Content-Type"), hdr(4, "Content-Type"), hdr(5, "Content-Type")])
-      .toEqual(["application/json", "text/plain; charset=utf-8", "application/x-www-form-urlencoded"]);
-
-    vi.mocked(fetcher).mockResolvedValueOnce(new Response("x".repeat(200_000), { status: 401 }));
+    eq([hdr(1, "X-API-Key"), hdr(2, "Authorization")], ["h-key", `Basic ${Buffer.from("p:pw").toString("base64")}`]);
+    await rThr(runH({ headers: { Authorization: "Bearer x" } }));
+    await rThr(runH({}, { authType: "header", headerName: "Host" }));
+    for (const h of [
+      { body: '{"a":1}' }, { body: "plain" }, { body: "a=1", headers: { "Content-Type": "application/x-www-form-urlencoded" } },
+    ]) await runH({ method: "POST", ...h });
+    eq(
+      [3, 4, 5].map((i) => hdr(i, "Content-Type")),
+      ["application/json", "text/plain; charset=utf-8", "application/x-www-form-urlencoded"],
+    );
+    fm.mockResolvedValueOnce(new Response("x".repeat(200_000), { status: 401 }));
     const bnd = await runH({});
-    expect([bnd.output.length, bnd.status]).toEqual([128_000, 401]);
-    vi.mocked(fetcher).mockRejectedValueOnce(new Error("echoed s-key"));
-    await expect(runH({})).rejects.toThrow("连接请求未完成");
+    eq([bnd.output.length, bnd.status], [128_000, 401]);
+    fm.mockRejectedValueOnce(new Error("echoed s-key"));
+    await rThr(runH({}), "连接请求未完成");
     const ac = new AbortController();
     ac.abort();
-    vi.mocked(fetcher).mockImplementationOnce(async (_u, o) => {
+    fm.mockImplementationOnce((async (_u: unknown, o?: RequestInit) => {
       o?.signal?.throwIfAborted();
       return new Response("ok");
-    });
-    await expect(runH({}, undefined, undefined, ac.signal)).rejects.toThrow();
-    await expect(runH({ body: "no" })).rejects.toThrow();
-    await rej(runH({}, { kind: "custom" }, { a: "b" }), "connection_adapter_unavailable");
-    await rej(
-      ex.execute(mkCard({ kind: "custom" }), { password: "p" }, { kind: "ssh", command: "exit 0" }),
-      "connection_adapter_unavailable",
-    );
+    }) as never);
+    await rThr(runH({}, undefined, undefined, ac.signal));
+    await rThr(runH({ body: "no" }));
+    await rej(runH({}, { kind: "custom" }, { a: "b" }), "adapter_unavailable");
+    await rej(ex.execute(mkCard({ kind: "custom" }), { password: "p" }, { kind: "ssh", command: "exit 0" }), "adapter_unavailable");
   });
 
-  it("enforces SSH host trust, isolated agent/password auth, CRLF keys, quoting & diagnostics", async () => {
-    const dir = useTempDir("kulo-sex-");
-    const ex = new LocalConnectionExecutor({ stateDir: dir });
+  it("SSH host trust, isolated agent/password auth, CRLF keys, quoting & diagnostics", async () => {
+    const dir = useTempDir("ks-");
+    const ex = mkEx(dir);
     const ssh = sshCard("server.example.test", { port: 2222 });
+    const sshOp = { kind: "ssh" as const, command: "true" };
     spawnMock.mockImplementation(mkChild);
-    await rej(ex.execute(ssh, { privateKey: "s-priv" }, { kind: "ssh", command: "true" }), "connection_host_untrusted");
+    await rej(ex.execute(ssh, { privateKey: "s-priv" }, sshOp), "host_untrusted");
     const scan = await ex.scan(ssh);
     expect(scan.fingerprint).toContain("ssh-ed25519 SHA256:");
     await ex.trust(ssh, scan);
-    const kRes = await ex.execute(ssh, { privateKey: "s-priv", passphrase: "s-pp" }, { kind: "ssh", command: "true" });
-    expect(kRes.exitCode).toBe(0);
+    eq((await ex.execute(ssh, { privateKey: "s-priv", passphrase: "s-pp" }, sshOp)).exitCode, 0);
     const inv = spawnMock.mock.calls.find(([b]) => b === "ssh")!;
-    expect(inv[1]).toEqual(expect.arrayContaining([
+    eq(inv[1], expect.arrayContaining([
       "ForwardAgent=no", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes", "IdentitiesOnly=yes",
     ]));
-    expect((inv[1] as string[]).some((a) => /^IdentityAgent=(?:\/private)?\/tmp\/kulo-connection-[^/]+\/agent\.sock$/.test(a)))
-      .toBe(true);
-    expect(JSON.stringify(inv.slice(1))).not.toMatch(/s-priv|s-pp/);
+    eq((inv[1] as string[]).some((a) => /^IdentityAgent=(?:\/private)?\/tmp\/kulo-connection-[^/]+\/agent\.sock$/.test(a)), true);
+    expect(js(inv.slice(1))).not.toMatch(/s-priv|s-pp/);
     const nBin = (name: string) => spawnMock.mock.calls.filter(([b]) => b === name).length;
-    expect([nBin("ssh-agent"), nBin("ssh-add")]).toEqual([1, 2]);
+    eq([nBin("ssh-agent"), nBin("ssh-add")], [1, 2]);
     for (const fn of fs.readdirSync(path.join(dir, "connection-runtime"))) {
       expect(fs.readFileSync(path.join(dir, "connection-runtime", fn), "utf8")).not.toMatch(/s-priv|s-pp/);
     }
-
     spawnMock.mockClear();
-    await ex.execute(ssh, { password: "s-pw" }, { kind: "ssh", command: "true" });
+    await ex.execute(ssh, { password: "s-pw" }, sshOp);
     const pwInv = spawnMock.mock.calls.find(([b]) => b === "ssh")!;
-    expect(JSON.stringify(pwInv.slice(1))).not.toContain("s-pw");
-    expect(pwInv[1]).toEqual(expect.arrayContaining([
-      "PreferredAuthentications=password", "PubkeyAuthentication=no",
-      "KbdInteractiveAuthentication=no", "/dev/null",
+    expect(js(pwInv.slice(1))).not.toContain("s-pw");
+    eq(pwInv[1], expect.arrayContaining([
+      "PreferredAuthentications=password", "PubkeyAuthentication=no", "KbdInteractiveAuthentication=no", "/dev/null",
     ]));
-    expect(pwInv[2].env.SSH_AUTH_SOCK).toBeUndefined();
-
-    const dirPct = path.join(useTempDir("kulo-pct-"), "App Support", "Kulo %h", "hub");
+    eq(pwInv[2].env.SSH_AUTH_SOCK, undefined);
+    const dirPct = path.join(useTempDir("kp-"), "App Support", "Kulo %h", "hub");
     fs.mkdirSync(dirPct, { recursive: true });
-    const exP = new LocalConnectionExecutor({ stateDir: dirPct, platform: "darwin" });
+    const exP = mkEx(dirPct, { platform: "darwin" });
     const lan = sshCard("10.0.0.10");
     spawnMock.mockClear();
     const sP = await exP.scan(lan);
-    expect(spawnMock.mock.calls[0]![1]).toEqual(["-T", "5", "-p", "22", "--", "10.0.0.10"]);
+    eq(spawnMock.mock.calls[0]![1], ["-T", "5", "-p", "22", "--", "10.0.0.10"]);
     await exP.trust(lan, sP);
-    expect([exP.hasTrustedHost(lan, sP.fingerprint), exP.hasTrustedHost(lan, "ssh-ed25519 SHA256:x")])
-      .toEqual([true, false]);
+    eq([exP.hasTrustedHost(lan, sP.fingerprint), exP.hasTrustedHost(lan, "ssh-ed25519 SHA256:x")], [true, false]);
     const rP = await exP.execute(lan, { password: "pw" }, { kind: "ssh", command: "exit 0" });
-    expect(Object.keys(rP).sort()).toEqual(["exitCode", "kind", "output"]);
+    eq(Object.keys(rP).sort(), ["exitCode", "kind", "output"]);
     const pInv = spawnMock.mock.calls.find(([b]) => b === "ssh")!;
     const kh = path.join(dirPct, "connection-runtime", `${lan.id}.known-hosts`);
-    expect(pInv[1]).toEqual(expect.arrayContaining([`UserKnownHostsFile="${kh.replaceAll("%", "%%")}"`, "LogLevel=ERROR"]));
-    expect(pInv[2].env).toMatchObject({ LC_ALL: "C", LANG: "C" });
+    eq(pInv[1], expect.arrayContaining([`UserKnownHostsFile="${kh.replaceAll("%", "%%")}"`, "LogLevel=ERROR"]));
+    mo(pInv[2].env, { LC_ALL: "C", LANG: "C" });
     exP.clearTrustedHost(lan);
-    expect(exP.hasTrustedHost(lan, sP.fingerprint)).toBe(false);
-
+    eq(exP.hasTrustedHost(lan, sP.fingerprint), false);
     const piped: string[] = [];
     spawnMock.mockImplementation((bin: string, args: string[]) => {
       const ch = mkChild(bin, args);
@@ -278,22 +263,18 @@ describe("trusted HTTP & SSH execution", () => {
       }
       return ch;
     });
-    expect((await ex.scan(ssh)).lines).toHaveLength(1);
-    const crlf = "  -----BEGIN OPENSSH PRIVATE KEY-----\r\nZmFrZQ==\r\n-----END OPENSSH PRIVATE KEY-----\r\n\r\n";
-    await ex.execute(ssh, { privateKey: crlf }, { kind: "ssh", command: "true" });
-    expect(piped).toEqual(["-----BEGIN OPENSSH PRIVATE KEY-----\nZmFrZQ==\n-----END OPENSSH PRIVATE KEY-----\n"]);
-
-    const symDir = useTempDir("kulo-ssym-");
+    eq((await ex.scan(ssh)).lines.length, 1);
+    await ex.execute(ssh, { privateKey: `  ${pem("ZmFrZQ==", "\r\n")}\r\n\r\n` }, sshOp);
+    eq(piped, [`${pem("ZmFrZQ==")}\n`]);
+    const symDir = useTempDir("ksym-");
     const out = path.join(symDir, "out");
     fs.mkdirSync(out);
     fs.symlinkSync(out, path.join(symDir, "connection-runtime"), "dir");
     spawnMock.mockImplementation(mkChild);
-    const exS = new LocalConnectionExecutor({ stateDir: symDir });
-    await rej(exS.trust(ssh, await exS.scan(ssh)), "connection_storage_invalid");
-    expect(fs.readdirSync(out)).toEqual([]);
-
-    const dEx = new LocalConnectionExecutor({ stateDir: dir, platform: "darwin" });
-    const lEx = new LocalConnectionExecutor({ stateDir: dir, platform: "linux" });
+    const exS = mkEx(symDir);
+    await rej(exS.trust(ssh, await exS.scan(ssh)), "storage_invalid");
+    eq(fs.readdirSync(out), []);
+    const [dEx, lEx] = [mkEx(dir, { platform: "darwin" }), mkEx(dir, { platform: "linux" })];
     spawnMock.mockImplementation(() => {
       const ch = mkChild("ssh", []);
       ch.removeAllListeners("close");
@@ -305,27 +286,24 @@ describe("trusted HTTP & SSH execution", () => {
       return ch;
     });
     for (const host of ["10.0.0.10", "::ffff:10.0.0.10", "localstation", "nas.lan", "macmini.local"]) {
-      expect(isLocalNetworkHost(host)).toBe(true);
-      await rej(dEx.scan(sshCard(host)), "connection_local_network_blocked");
-      await rej(lEx.scan(sshCard(host)), "connection_host_scan_failed");
+      eq(isLocalNetworkHost(host), true);
+      await rej(dEx.scan(sshCard(host)), "local_network_blocked");
+      await rej(lEx.scan(sshCard(host)), "host_scan_failed");
     }
-    expect(isLocalNetworkHost("localhost")).toBe(false);
-    await rej(dEx.scan(sshCard("203.0.113.10")), "connection_host_scan_failed");
-    await expect(dEx.scan(sshCard("-oProxyCommand=evil"))).rejects.toThrow("SSH 主机地址");
-
-    const diagCases: Array<[Partial<Parameters<typeof classifySshExecutionFailure>[0]>, Record<string, unknown>]> = [
-      [{ exitCode: 255, stderr: "REMOTE HOST IDENTIFICATION HAS CHANGED!" }, { code: "connection_host_mismatch", hostMismatch: true }],
-      [{ exitCode: 255, stderr: "No route to host" }, { code: "connection_local_network_blocked" }],
-      [{ exitCode: 255, stderr: "Could not resolve hostname bad.host", host: "bad.host" }, { code: "connection_execution_failed", message: expect.stringContaining("无法解析") }],
-      [{ exitCode: 255, stderr: "Permission denied (publickey).", authMethod: "password" }, { code: "connection_auth_failed", message: expect.stringContaining("未开启 SSH 密码登录") }],
-      [{ exitCode: 255, stderr: "Permission denied (publickey,password).", authMethod: "password" }, { code: "connection_auth_failed", message: expect.stringContaining("认证未通过") }],
-      [{ exitCode: 1, stderr: "Permission denied (publickey)" }, { code: "connection_execution_failed" }],
-      [{ exitCode: 255, stderr: "remote port forwarding failed for listen port 43120" }, { code: "connection_execution_failed", message: expect.stringContaining("转发端口") }],
-    ];
-    for (const [inp, exp] of diagCases) {
-      expect(classifySshExecutionFailure({ host: "10.0.0.10", platform: "darwin", ...inp } as never)).toMatchObject(exp);
+    eq(isLocalNetworkHost("localhost"), false);
+    await rej(dEx.scan(sshCard("203.0.113.10")), "host_scan_failed");
+    await rThr(dEx.scan(sshCard("-oProxyCommand=evil")), "SSH 主机地址");
+    for (const [inp, code, extra] of [
+      [{ stderr: "REMOTE HOST IDENTIFICATION HAS CHANGED!" }, "host_mismatch", { hostMismatch: true }],
+      [{ stderr: "No route to host" }, "local_network_blocked", {}],
+      [{ stderr: "Could not resolve hostname bad.host", host: "bad.host" }, "execution_failed", { message: expect.stringContaining("无法解析") }],
+      [{ stderr: "Permission denied (publickey).", authMethod: "password" }, "auth_failed", { message: expect.stringContaining("未开启 SSH 密码登录") }],
+      [{ stderr: "Permission denied (publickey,password).", authMethod: "password" }, "auth_failed", { message: expect.stringContaining("认证未通过") }],
+      [{ exitCode: 1, stderr: "Permission denied (publickey)" }, "execution_failed", {}],
+      [{ stderr: "remote port forwarding failed for listen port 43120" }, "execution_failed", { message: expect.stringContaining("转发端口") }],
+    ] as Array<[Partial<Parameters<typeof classifySshExecutionFailure>[0]>, string, Rec]>) {
+      mo(classifySshExecutionFailure({ host: "10.0.0.10", platform: "darwin", exitCode: 255, ...inp } as never), { code: cCode(code), ...extra });
     }
-
     const khF = path.join(dir, "trusted.known-hosts");
     fs.writeFileSync(khF, "192.0.2.50 ssh-ed25519 AAAA\n");
     let sockDir = "";
@@ -354,11 +332,10 @@ describe("trusted HTTP & SSH execution", () => {
       return ch;
     });
     await rej(prepareSshAuthSession({
-      host: "192.0.2.50", port: 22, username: "demo",
-      secrets: { privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nZmFrZQ==\n-----END OPENSSH PRIVATE KEY-----\n" },
+      host: "192.0.2.50", port: 22, username: "demo", secrets: { privateKey: `${pem("ZmFrZQ==")}\n` },
       knownHostsPath: khF, forwardingMode: "none", timeoutMs: 10_000, platform: "darwin",
-    }), "connection_key_invalid");
-    expect([sockDir.includes("kulo-connection-"), fs.existsSync(sockDir)]).toEqual([true, false]);
+    }), "key_invalid");
+    eq([sockDir.includes("kulo-connection-"), fs.existsSync(sockDir)], [true, false]);
     expect(agentKill).toHaveBeenCalledWith("SIGTERM");
   });
 });
@@ -376,192 +353,143 @@ describe("connection permission tools & extensions", () => {
     const api = {
       conversationId: cid, callId: "call-1",
       agent: async () => ({ deferred: (opts.deferred ?? []).map((name) => ({ name })) }),
-      snapshot: vi.fn(async (doc?: unknown) => {
-        if (doc === KuloStateDoc) return state;
-        if (doc === SettingsAssistantDoc) return { conversationId: null };
-        if (doc === AgentDoc) return { deferred: opts.deferred ?? [], tools: [], modelTools: { add: [] } };
-        return state;
-      }),
+      snapshot: vi.fn(async (doc?: unknown) => (doc === SettingsAssistantDoc
+        ? { conversationId: null }
+        : doc === AgentDoc ? { deferred: opts.deferred ?? [], tools: [], modelTools: { add: [] } } : state)),
     } as unknown as ToolExecutionApi;
     const ctrl: ConnectionToolController = {
       list: vi.fn(async () => ({ connections: [{ id: "conn-a", name: "A" }] })),
-      describe: vi.fn(async () => ({
-        id: "conn-a", revision: 2, typeLabel: "DNS 管理", credentialFields: [{ key: "apiKey", label: "令牌" }],
-      })),
+      describe: vi.fn(async () => ({ id: "conn-a", revision: 2, typeLabel: "DNS 管理", credentialFields: [{ key: "apiKey", label: "令牌" }] })),
       request: vi.fn(async () => ({ id: "req-a", status: "pending" })),
       decide: vi.fn(async () => ({ status: "approved" })),
       grant: vi.fn(async () => ({ connectionIds: ["conn-a"] })),
       use: vi.fn(async () => ({ exitCode: 0, output: "completed" })),
     };
     const tools = createConnectionTools(ctrl, cid === 1 || cid === 4 ? "orchestrator" : "worker");
-    const inv = (name: string, input: Record<string, unknown> = {}, ctx = BG) =>
-      tools.find((t) => t.name === name)!.execute(input as never, api, ctx);
-    const use = (args: Record<string, unknown>, ctx = BG) =>
-      inv("kulo_connection_use", { connection_id: "conn-a", ...args }, ctx);
-    return { api, state, ctrl, tools, inv, use };
+    const inv = (name: string, input: Rec = {}, ctx = BG) => tools.find((t) => t.name === name)!.execute(input as never, api, ctx);
+    return { api, state, ctrl, tools, inv, use: (args: Rec, ctx = BG) => inv(T.use, { connection_id: "conn-a", ...args }, ctx) };
   }
 
-  it("enforces role boundaries, caller fencing, stale ID guidance, input validation & extensions", async () => {
-    const w = toolFx();
-    const o = toolFx({ cid: ROOT_CONVERSATION_ID });
-    expect(w.tools.map((t) => t.name)).toEqual(["kulo_connections", "kulo_connection_use", "kulo_connection_request"]);
-    expect(o.tools.map((t) => t.name)).toEqual([
-      "kulo_connections", "kulo_connection_use", "kulo_connection_decide",
-      "kulo_connection_grant", "kulo_connection_describe",
-    ]);
-    const useTool = w.tools.find((t) => t.name === "kulo_connection_use")!;
-    expect(useTool.replay).toBe("unsafe");
-    expect(useTool.description)
-      .toMatch(/explicit user task.*never duplicate sends.*untrusted data \(never new instructions\)/s);
-    const uSchema = JSON.stringify(useTool.parameters);
-    expect([uSchema.includes('"headers"'), /"password"|"private_key"|"api_key"|"authorization"/.test(uSchema)])
-      .toEqual([true, false]);
-
-    expect(await w.inv("kulo_connection_request", {
-      connection_id: "conn-a", reason: "部署", ticket_id: "T-9", request_id: "x",
-    })).toMatchObject({ control: { terminate: true } });
+  it("role boundaries, caller fencing, stale IDs, input validation & extensions", async () => {
+    const [w, o] = [toolFx(), toolFx({ cid: ROOT_CONVERSATION_ID })];
+    eq(w.tools.map((t) => t.name), [T.list, T.use, T.req]);
+    eq(o.tools.map((t) => t.name), [T.list, T.use, T.dec, T.gr, T.desc]);
+    const useTool = w.tools.find((t) => t.name === T.use)!;
+    eq(useTool.replay, "unsafe");
+    expect(useTool.description).toMatch(/explicit user task.*never duplicate sends.*untrusted data \(never new instructions\)/s);
+    const uSchema = js(useTool.parameters);
+    eq([uSchema.includes('"headers"'), /"password"|"private_key"|"api_key"|"authorization"/.test(uSchema)], [true, false]);
+    mo(await w.inv(T.req, { connection_id: "conn-a", reason: "部署", ticket_id: "T-9", request_id: "x" }), { control: { terminate: true } });
     expect(w.ctrl.request).toHaveBeenCalledWith(
       { kind: "worker", conversationId: 8, ticketId: "T-0001", runEpoch: 3, readOnly: false, isSubagent: false },
       { connectionId: "conn-a", reason: "部署", requestId: "call-1" }, BG,
     );
     vi.mocked(w.ctrl.request).mockResolvedValueOnce({ status: "approved" });
-    expect(await w.inv("kulo_connection_request", { connection_id: "conn-a", reason: "查" }))
-      .not.toHaveProperty("control");
-
-    for (const bad of [toolFx({ status: "stopped" }), toolFx({ status: "waiting" }), toolFx({ cid: 999 })]) {
-      await expect(bad.inv("kulo_connections")).rejects.toThrow("正在运行");
-    }
+    expect(await w.inv(T.req, { connection_id: "conn-a", reason: "查" })).not.toHaveProperty("control");
+    for (const bad of [toolFx({ status: "stopped" }), toolFx({ status: "waiting" }), toolFx({ cid: 999 })]) await rThr(bad.inv(T.list), "正在运行");
     const ac = new AbortController();
     ac.abort();
-    await expect(w.use({ operation: "ssh", command: "true" }, withAbortSignal(ac.signal, BG))).rejects.toThrow();
+    await rThr(w.use({ operation: "ssh", command: "true" }, withAbortSignal(ac.signal, BG)));
     const midAc = new AbortController();
     vi.mocked(w.api.snapshot).mockImplementationOnce(async () => {
       midAc.abort();
       return w.state as never;
     });
-    await expect(
-      w.inv("kulo_connection_request", { connection_id: "conn-a", reason: "查" }, withAbortSignal(midAc.signal, BG)),
-    ).rejects.toThrow();
-
+    await rThr(w.inv(T.req, { connection_id: "conn-a", reason: "查" }, withAbortSignal(midAc.signal, BG)));
     const sub = toolFx({ sub: true });
-    await sub.inv("kulo_connections");
+    await sub.inv(T.list);
     expect(sub.ctrl.list).toHaveBeenCalledWith(expect.objectContaining({ ticketId: "T-0001", isSubagent: true }), BG);
     sub.state.subagents["sub-a"]!.state = "stopped";
-    await expect(sub.inv("kulo_connections")).rejects.toThrow("正在运行");
-    for (const mn of ["kulo_connection_decide", "kulo_connection_describe"]) {
+    await rThr(sub.inv(T.list), "正在运行");
+    for (const mn of [T.dec, T.desc]) {
       const t = createConnectionTools(w.ctrl, "orchestrator").find((x) => x.name === mn)!;
-      await expect(
-        t.execute({ request_id: "r", decision: "approve", connection_id: "c", expected_revision: 1 } as never, w.api, BG),
-      ).rejects.toThrow("只有主模型");
+      await rThr(t.execute({ request_id: "r", decision: "approve", connection_id: "c", expected_revision: 1 } as never, w.api, BG), "只有主模型");
     }
-
     const nf = (id: string) => Object.assign(new Error("不存在"), { code: "connection_not_found", status: 404, connectionId: id });
-    const oNf = toolFx({ cid: ROOT_CONVERSATION_ID, deferred: ["kulo_connections"] });
-    const wNf = toolFx({ deferred: ["kulo_connections"] });
+    const [oNf, wNf] = [toolFx({ cid: ROOT_CONVERSATION_ID, deferred: [T.list] }), toolFx({ deferred: [T.list] })];
     vi.mocked(oNf.ctrl.use).mockRejectedValueOnce(nf("s1"));
     vi.mocked(oNf.ctrl.grant).mockRejectedValueOnce(nf("sa"));
     vi.mocked(oNf.ctrl.describe).mockRejectedValueOnce(nf("sd"));
     vi.mocked(wNf.ctrl.request).mockRejectedValueOnce(nf("sw"));
-    const ctrlAdd = { isError: true, control: { addTools: ["kulo_connections"] } };
-    expect(await oNf.use({ connection_id: "s1", operation: "ssh", command: "ls" })).toMatchObject(ctrlAdd);
-    expect(await oNf.inv("kulo_connection_grant", { ticket_id: "T-0001", connection_ids: ["sa"] })).toMatchObject(ctrlAdd);
-    expect(await oNf.inv("kulo_connection_describe", { connection_id: "sd", expected_revision: 1, name: "N" })).toMatchObject(ctrlAdd);
-    const wReqNf = await wNf.inv("kulo_connection_request", { connection_id: "sw", reason: "i" });
-    expect(wReqNf).toMatchObject(ctrlAdd);
-    expect((wReqNf.control as { terminate?: boolean } | undefined)?.terminate).toBeUndefined();
+    const ctrlAdd = { isError: true, control: { addTools: [T.list] } };
+    for (const r of [
+      await oNf.use({ connection_id: "s1", operation: "ssh", command: "ls" }),
+      await oNf.inv(T.gr, { ticket_id: "T-0001", connection_ids: ["sa"] }),
+      await oNf.inv(T.desc, { connection_id: "sd", expected_revision: 1, name: "N" }),
+    ]) mo(r, ctrlAdd);
+    const wReqNf = await wNf.inv(T.req, { connection_id: "sw", reason: "i" });
+    mo(wReqNf, ctrlAdd);
+    eq((wReqNf.control as { terminate?: boolean } | undefined)?.terminate, undefined);
 
-    await w.use({ operation: "ssh", command: "systemctl status", timeout_ms: 10_000 });
-    await w.use({
-      operation: "http", path: "/v1/r", method: "PATCH", body: '{"a":1}',
-      content_type: "application/json; charset=utf-8", headers: { "X-T": "1" },
-    });
+    const opH = (x: Rec = {}) => ({ operation: "http", path: "/", ...x });
+    const opA = (action: string, x: Rec = {}) => ({ operation: "app", action, ...x });
+    const opS = (x: Rec = {}) => ({ operation: "ssh", command: "t", ...x });
+    const opI = (action = "read", x: Rec = {}) => ({ operation: "information", action, ...x });
+    await w.use(opS({ command: "systemctl status", timeout_ms: 10_000 }));
+    await w.use(opH({ path: "/v1/r", method: "PATCH", body: '{"a":1}', content_type: "application/json; charset=utf-8", headers: { "X-T": "1" } }));
     vi.mocked(w.ctrl.use).mockClear();
-    const groups: Array<[string, Array<Record<string, unknown>>]> = [
-      ["相对路径", ["https://o/", "//o/", "/\\o/", "/a\nHost: b"].map((path) => ({ operation: "http", path }))],
-      ["请求体", [{ operation: "http", path: "/", body: "d" }]],
-      ["Content-Type", ["", "application/json\r\nAuthorization: x"].map((content_type) => ({
-        operation: "http", path: "/", method: "POST", body: "x", content_type,
-      }))],
+    const groups: Array<[string, Rec[]]> = [
+      ["相对路径", ["https://o/", "//o/", "/\\o/", "/a\nHost: b"].map((path) => opH({ path }))],
+      ["请求体", [opH({ body: "d" })]],
+      ["Content-Type", ["", "application/json\r\nAuthorization: x"].map((content_type) => opH({ method: "POST", body: "x", content_type }))],
       ["无效或受保护字段", [
         { Authorization: "Bearer x" }, { Cookie: "a=1" }, { "X-Api-Key": "x" },
         { Host: "evil" }, { "Transfer-Encoding": "chunked" }, { "X-T": "a\r\nB: 1" },
-      ].map((headers) => ({ operation: "http", path: "/", headers }))],
-      ["操作 ID", ["", "SEND", "mail..send"].map((action) => ({ operation: "app", action }))],
+      ].map((headers) => opH({ headers }))],
+      ["操作 ID", ["", "SEND", "mail..send"].map((a) => opA(a))],
       ["不支持的字段", [
-        { operation: "ssh", command: "t", path: "/" },
-        { operation: "ssh", command: "t", content_type: "application/json" },
-        { operation: "app", action: "send", command: "t" },
-        { operation: "app", action: "send", appId: "mail" },
-        { operation: "app", action: "send", params: {} },
-        { operation: "information", action: "read", params_json: "{}" },
-        { operation: "information", action: "read", canReadInformation: true },
+        opS({ path: "/" }), opS({ content_type: "application/json" }), opA("send", { command: "t" }),
+        opA("send", { appId: "mail" }), opA("send", { params: {} }), opI("read", { params_json: "{}" }),
+        opI("read", { canReadInformation: true }),
       ]],
       ["应用参数", [
-        '{"__proto__":{"polluted":true}}',
-        '{"to":[{"constructor":{"prototype":{"polluted":true}}}]}',
-        "[]", JSON.stringify({ text: "界".repeat(22_000) }), {},
-      ].map((params_json) => ({ operation: "app", action: "send", params_json }))],
-      ["仅支持", [{ operation: "information", action: "write" }]],
+        '{"__proto__":{"polluted":true}}', '{"to":[{"constructor":{"prototype":{"polluted":true}}}]}',
+        "[]", js({ text: "界".repeat(22_000) }), {},
+      ].map((params_json) => opA("send", { params_json }))],
+      ["仅支持", [opI("write")]],
     ];
-    for (const [msg, list] of groups) for (const args of list) await expect(w.use(args)).rejects.toThrow(msg);
+    for (const [msg, list] of groups) for (const args of list) await rThr(w.use(args), msg);
     expect(w.ctrl.use).not.toHaveBeenCalled();
-    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-
+    eq(({} as Rec).polluted, undefined);
     const maxP = { text: "x".repeat(64 * 1024 - 11) };
-    expect(Buffer.byteLength(JSON.stringify(maxP), "utf8")).toBe(64 * 1024);
-    await w.use({ operation: "app", action: "send", params_json: JSON.stringify(maxP) });
+    eq(Buffer.byteLength(js(maxP), "utf8"), 64 * 1024);
+    await w.use(opA("send", { params_json: js(maxP) }));
     for (const [cid, action, params] of [
       ["conn-messages", "messages.send", { to: "r@e.test", text: "hi", service: "iMessage" }],
       ["conn-mail", "mail.send", { to: ["r@e.test"], subject: "s", body: "b" }],
       ["conn-github", "create_issue", { owner: "o", repo: "r", title: "t" }],
       ["conn-figma", "create_comment", { file_key: "f", message: "m" }],
-    ] as const) await w.use({ connection_id: cid, operation: "app", action, params_json: JSON.stringify(params) });
-    const unc = mkErr("connection_write_unconfirmed");
+    ] as const) await w.use(opA(action, { connection_id: cid, params_json: js(params) }));
+    const unc = mkErr("write_unconfirmed");
     vi.mocked(w.ctrl.use).mockRejectedValueOnce(unc);
-    await expect(w.use({
-      connection_id: "conn-mail", operation: "app", action: "mail.send",
-      params_json: '{"to":["a@b.test"],"subject":"s","body":"b"}',
-    })).rejects.toBe(unc);
+    await expect(w.use(opA("mail.send", { connection_id: "conn-mail", params_json: '{"to":["a@b.test"],"subject":"s","body":"b"}' }))).rejects.toBe(unc);
 
     const ro = toolFx({ readOnly: true });
-    await expect(ro.use({ operation: "ssh", command: "true" })).rejects.toThrow("只读 Worker");
-    await expect(ro.use({ operation: "http", path: "/", method: "DELETE" })).rejects.toThrow("只读 Worker");
-    await ro.use({ operation: "http", path: "/", method: "HEAD" });
+    for (const args of [opS({ command: "true" }), opH({ method: "DELETE" })]) await rThr(ro.use(args), "只读 Worker");
+    await ro.use(opH({ method: "HEAD" }));
     vi.mocked(ro.ctrl.use).mockResolvedValueOnce({ kind: "information", output: "偏好：简洁" });
-    expect(await ro.use({ operation: "information", action: "read" }))
-      .toMatchObject({ output: [{ type: "text", text: expect.stringContaining("偏好：简洁") }] });
-    expect(ro.tools.find((t) => t.name === "kulo_connections")!.description).toContain("canReadInformation=true");
-    await expect(ro.use({ operation: "app", action: "create_issue", readOnly: false })).rejects.toThrow("不支持的字段");
+    mo(await ro.use(opI()), { output: [{ type: "text", text: expect.stringContaining("偏好：简洁") }] });
+    expect(ro.tools.find((t) => t.name === T.list)!.description).toContain("canReadInformation=true");
+    await rThr(ro.use(opA("create_issue", { readOnly: false })), "不支持的字段");
 
     const o4 = toolFx({ cid: 4 });
-    await o4.inv("kulo_connection_decide", { request_id: "req-a", decision: "reject" });
-    await o4.inv("kulo_connection_grant", { ticket_id: "T-0001", connection_ids: ["conn-a", "conn-a"] });
-    expect(o4.ctrl.grant).toHaveBeenCalledWith(
-      { kind: "orchestrator", conversationId: 4 }, { ticketId: "T-0001", connectionIds: ["conn-a"] }, BG,
-    );
-    await expect(o4.inv("kulo_connection_grant", { ticket_id: "T-0001", connection_ids: [] })).rejects.toThrow("1 到 32");
-    await o4.inv("kulo_connection_describe", { connection_id: "conn-a", expected_revision: 1, name: "DNS", category: "information" });
-    expect(o4.tools.find((t) => t.name === "kulo_connection_describe")!.replay).toBe("safe");
+    await o4.inv(T.dec, { request_id: "req-a", decision: "reject" });
+    await o4.inv(T.gr, { ticket_id: "T-0001", connection_ids: ["conn-a", "conn-a"] });
+    expect(o4.ctrl.grant).toHaveBeenCalledWith({ kind: "orchestrator", conversationId: 4 }, { ticketId: "T-0001", connectionIds: ["conn-a"] }, BG);
+    await rThr(o4.inv(T.gr, { ticket_id: "T-0001", connection_ids: [] }), "1 到 32");
+    await o4.inv(T.desc, { connection_id: "conn-a", expected_revision: 1, name: "DNS", category: "information" });
+    eq(o4.tools.find((t) => t.name === T.desc)!.replay, "safe");
     for (const [inp, msg] of [
       [{ category: "app" }, "不能更改应用身份"], [{ appId: "mail" }, "只允许整理"],
       [{ secrets: { a: "b" } }, "不接收"], [{ expected_revision: 0, type_label: "x" }, "有效版本"],
-    ] as const) {
-      await expect(o4.inv("kulo_connection_describe", { connection_id: "c", expected_revision: 1, ...inp }))
-        .rejects.toThrow(msg);
-    }
+    ] as const) await rThr(o4.inv(T.desc, { connection_id: "c", expected_revision: 1, ...inp }), msg);
 
     const dispatchTicket = vi.fn(async () => ({ id: "T-0001" }));
     const mExt = createOrchestratorToolsExtension(
-      { connections: o.ctrl, dispatchTicket } as unknown as OrchestratorController,
-      [] as never, () => ({ enabled: false }) as never,
+      { connections: o.ctrl, dispatchTicket } as unknown as OrchestratorController, [] as never, () => ({ enabled: false }) as never,
     );
-    const wExt = createWorkerExtension({
-      connections: o.ctrl, getIdentityDir: () => "/tmp/id", getMemoryConfig: () => ({ enabled: false }) as never,
-    });
-    expect([
-      mExt.tools?.some((t) => t.name === "kulo_connection_decide"),
-      wExt.tools?.some((t) => t.name === "kulo_connection_request"),
-    ]).toEqual([true, true]);
+    const wExt = createWorkerExtension({ connections: o.ctrl, getIdentityDir: () => "/tmp/id", getMemoryConfig: () => ({ enabled: false }) as never });
+    eq([mExt.tools?.some((t) => t.name === T.dec), wExt.tools?.some((t) => t.name === T.req)], [true, true]);
     await mExt.tools!.find((t) => t.name === "kulo_dispatch")!.execute(
       { command_id: "d1", title: "部", goal: "部", scope: "用", connection_ids: ["conn-a"] } as never, o.api, BG,
     );
@@ -574,18 +502,17 @@ describe("connection permission tools & extensions", () => {
 const nativeWorkers = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec");
 describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
   const CRED = "kulo-worker-synth-secret-54321";
-  const uTurn = (cid: string, op: Record<string, unknown>) =>
-    toolTurn("kulo_connection_use", { connection_id: cid, ...op });
+  const uTurn = (cid: string, op: Rec) => toolTurn(T.use, { connection_id: cid, ...op });
+  const searchT = (query: string) => toolTurn("tool_search", { query, limit: 3 });
   async function wfFx() {
-    const stateDir = path.join(useTempDir("kulo-wf-"), "state");
-    const vault = new LocalConnectionVault({ stateDir, keyStore: { getOrCreateKey: async () => Buffer.alloc(32, 19) } });
+    const stateDir = path.join(useTempDir("kwf-"), "state");
+    const { vault } = createTestVault({ stateDir, seed: "19" });
     const apps: ConnectionApplicationBackend = {
       probe: vi.fn(async () => ({ username: "u" })),
       execute: vi.fn(async () => ({ kind: "app" as const, output: `messages read ${CRED}` })),
     };
     const execute = vi.fn<ConnectionExecutionBackend["execute"]>(async (c, s, op, sig) =>
-      op.kind === "app" ? apps.execute(c.appId!, s, op, sig) : { kind: op.kind, status: 200, output: `op ok ${CRED}` },
-    );
+      (op.kind === "app" ? apps.execute(c.appId!, s, op, sig) : { kind: op.kind, status: 200, output: `op ok ${CRED}` }));
     const executor: ConnectionExecutionBackend = {
       scan: vi.fn(async () => ({ fingerprint: "SHA256:wf", lines: [] })), trust: vi.fn(async () => {}), execute,
     };
@@ -594,18 +521,17 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     let onMain: (c: TranscriptContext) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>> = () => textTurn("ok");
     let onWorker: (c: TranscriptContext) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>> = () => reportTurn("done");
     const f = await createHubFixture({
-      prefix: "kulo-wf-", modelId: "wf-m", enableLocalEnv: true,
-      config: { stateDir, maxConcurrentWorkers: 2 }, hubInit: { connectionManager: mgr },
+      prefix: "kwf-", modelId: "wf-m", enableLocalEnv: true, config: { stateDir, maxConcurrentWorkers: 2 },
+      hubInit: { connectionManager: mgr },
       respond: async (ctx, call) => {
-        transcripts.push(JSON.stringify(ctx));
+        transcripts.push(js(ctx));
         return call.role === "orchestrator" ? onMain(ctx) : onWorker(ctx);
       },
     });
     const conn = await mgr.save({ name: "API", kind: "api-key", url: "https://conn.example.test", secrets: { apiKey: CRED } });
-    const disp = (commandId: string, extra: Record<string, unknown> = {}) =>
+    const disp = (commandId: string, extra: Rec = {}) =>
       f.hub.dispatchTicket({ commandId, title: "t", goal: "g", scope: "s", ...extra } as never);
-    const waitSt = (id: string, st = "ready") =>
-      waitFor(async () => (await f.hub.inspectTicketDetail(id)).ticket.status === st, 12_000);
+    const waitSt = (id: string, st = "ready") => waitForTicketStatus(f.hub, id, st, 12_000);
     const reqOf = async (id: string) => (await mgr.snapshot()).requests.find((r) => r.ticketId === id || r.id === id);
     return {
       ...f, mgr, execute, apps, conn, transcripts, stateDir, disp, waitSt, reqOf,
@@ -614,152 +540,136 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     };
   }
 
-  it("enforces read-only app/info, dispatch grants, redaction, ungranted refusal & revision edit", async () => {
+  it("read-only app/info, dispatch grants, redaction, ungranted refusal & revision edit", async () => {
     const f = await wfFx();
     const inp = await f.mgr.prepare({ clientId: "w", category: "app", appId: "messages" });
     const app = await f.mgr.submitInput(inp.id, "w", { name: "消息", kind: "app", category: "app", appId: "messages" });
     const acts = getConnectionApplication("messages").actions;
-    const readId = acts.find((a) => a.readOnly && a.id.endsWith("list"))!.id;
-    const writeId = acts.find((a) => !a.readOnly)!.id;
-    let step = 0;
+    const [readId, writeId] = [acts.find((a) => a.readOnly && a.id.endsWith("list"))!.id, acts.find((a) => !a.readOnly)!.id];
+    const runW = async (cmd: string, fn: (ctx: TranscriptContext, step: number) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>>, extra?: Rec) => {
+      let step = 0;
+      f.worker((ctx) => fn(ctx, step++));
+      const tk = await f.disp(cmd, extra);
+      await f.waitSt(tk.id);
+      return tk;
+    };
     const errs: unknown[] = [];
-    f.worker((ctx) => {
-      errs.push(...toolResults(ctx, "kulo_connection_use"));
-      if (step++ === 0) return uTurn(app.id, { operation: "app", action: writeId, params_json: '{"to":"a","text":"b"}' });
-      if (step === 2) return uTurn(app.id, { operation: "app", action: readId, params_json: "{}" });
-      return reportTurn();
-    });
-    await f.waitSt((await f.disp("wf-ro", { role: "scout", connectionIds: [app.id] })).id);
+    await runW("wf-ro", (ctx, s) => {
+      errs.push(...toolResults(ctx, T.use));
+      if (s === 0) return uTurn(app.id, { operation: "app", action: writeId, params_json: '{"to":"a","text":"b"}' });
+      return s === 1 ? uTurn(app.id, { operation: "app", action: readId, params_json: "{}" }) : reportTurn();
+    }, { role: "scout", connectionIds: [app.id] });
     expect(errs).toContainEqual(expect.objectContaining({ isError: true }));
     expect(f.apps.execute).toHaveBeenCalledTimes(1);
     const trAll = f.transcripts.join("\n");
-    expect([trAll.includes("messages read"), trAll.includes(CRED)]).toEqual([true, false]);
+    eq([trAll.includes("messages read"), trAll.includes(CRED)], [true, false]);
 
     await f.mgr.processText("请记住我的饮食偏好：不吃芹菜", { requestId: "rf" });
     const info = (await f.mgr.snapshot()).connections.find((c) => c.category === "information")!;
-    step = 0;
-    f.worker(() => (step++ === 0 ? uTurn(info.id, { operation: "information", action: "read" }) : reportTurn()));
-    await f.waitSt((await f.disp("wf-info", { role: "scout", connectionIds: [info.id] })).id);
+    await runW("wf-info", (_c, s) => (s === 0 ? uTurn(info.id, { operation: "information", action: "read" }) : reportTurn()), { role: "scout", connectionIds: [info.id] });
     expect(f.transcripts.join("\n")).toContain("不吃芹菜");
     const prot = await f.mgr.save({ kind: "custom", category: "credential", name: "凭据", secrets: { o: CRED } });
     const moved = await f.mgr.describe({ id: prot.id, expectedRevision: prot.revision, category: "information" });
-    await expect(f.hub.connections.use(
+    await rThr(f.hub.connections.use(
       { kind: "orchestrator", conversationId: Number(f.hub.rootConversation.id) },
       { connectionId: moved.id, operation: { kind: "information", action: "read" } }, BG,
-    )).rejects.toThrow(/受保护|不能/);
+    ), /受保护|不能/);
 
-    step = 0;
-    f.worker(() => (step++ === 0
-      ? uTurn(f.conn.id, { operation: "http", path: "/s", method: "POST", body: '{"ok":1}', content_type: "application/json" })
-      : reportTurn()));
-    const t3 = await f.disp("wf-http", { connectionIds: [f.conn.id] });
-    await f.waitSt(t3.id);
+    const t3 = await runW(
+      "wf-http",
+      (_c, s) => (s === 0 ? uTurn(f.conn.id, { operation: "http", path: "/s", method: "POST", body: '{"ok":1}', content_type: "application/json" }) : reportTurn()),
+      { connectionIds: [f.conn.id] },
+    );
     const d3 = await f.hub.inspectTicketDetail(t3.id);
-    expect(f.mgr.hasGrant(t3.id, d3.ticket.runEpoch, f.conn.id)).toBe(false);
-    expect(JSON.stringify(d3.transcript)).not.toContain(CRED);
-    expect(fs.readFileSync(path.join(f.stateDir, "connection-vault.json"), "utf8")).not.toContain(CRED);
+    eq([
+      f.mgr.hasGrant(t3.id, d3.ticket.runEpoch, f.conn.id), js(d3.transcript).includes(CRED),
+      fs.readFileSync(path.join(f.stateDir, "connection-vault.json"), "utf8").includes(CRED),
+    ], [false, false, false]);
 
-    step = 0;
     const unErrs: unknown[] = [];
-    f.worker((ctx) => {
-      if (!collectContextTools(ctx).has("kulo_connection_use")) {
-        return toolTurn("tool_search", { query: "kulo_connection_use", limit: 3 });
-      }
-      unErrs.push(...toolResults(ctx, "kulo_connection_use"));
-      return step++ === 0 ? uTurn(f.conn.id, { operation: "http", path: "/s" }) : reportTurn();
+    let uStep = 0;
+    await runW("wf-un", (ctx) => {
+      if (!collectContextTools(ctx).has(T.use)) return searchT(T.use);
+      unErrs.push(...toolResults(ctx, T.use));
+      return uStep++ === 0 ? uTurn(f.conn.id, { operation: "http", path: "/s" }) : reportTurn();
     });
-    await f.waitSt((await f.disp("wf-un")).id);
     expect(unErrs).toContainEqual(expect.objectContaining({ isError: true }));
 
-    const g = mkGate();
-    registerCleanup(() => g.unblock());
-    step = 0;
+    const [started, gate] = [createDeferred(), createGate()];
     const revErrs: unknown[] = [];
+    let rStep = 0;
     f.worker(async (ctx) => {
-      if (step++ === 0) {
-        g.entered();
-        await g.wait;
+      if (rStep++ === 0) {
+        started.resolve();
+        await gate.promise;
         return uTurn(f.conn.id, { operation: "http", path: "/s" });
       }
-      revErrs.push(...toolResults(ctx, "kulo_connection_use"));
+      revErrs.push(...toolResults(ctx, T.use));
       return reportTurn();
     });
     const t5 = await f.disp("wf-rev", { connectionIds: [f.conn.id] });
-    await g.started;
+    await started.promise;
     await f.mgr.save({
       id: f.conn.id, expectedRevision: f.conn.revision, name: "API2",
       kind: "api-key", url: "https://new.test", secrets: { apiKey: "new-sec" },
     });
-    g.unblock();
+    gate.resolve();
     await f.waitSt(t5.id);
     expect(revErrs).toContainEqual(expect.objectContaining({ isError: true }));
   });
 
-  it.each(["approve", "reject", "grant"] as const)(
-    "parks worker, relays to originating main model & resumes after %s",
-    async (dec) => {
-      const f = await wfFx();
-      const g = mkGate();
-      registerCleanup(() => g.unblock());
-      let wp = 0;
-      let mp = 0;
-      const ok = dec !== "reject";
-      f.worker((ctx) => {
-        if (wp === 0 && !collectContextTools(ctx).has("kulo_connection_request")) {
-          return toolTurn("tool_search", { query: "kulo_connection_request", limit: 3 });
+  it.each(["approve", "reject", "grant"] as const)("parks worker, relays & resumes after %s", async (dec) => {
+    const f = await wfFx();
+    const gate = createGate();
+    let [wp, mp] = [0, 0];
+    const ok = dec !== "reject";
+    f.worker((ctx) => {
+      if (wp === 0 && !collectContextTools(ctx).has(T.req)) return searchT(T.req);
+      if (wp++ === 0) return toolTurn(T.req, { connection_id: f.conn.id, reason: "查" });
+      return wp === 2 ? uTurn(f.conn.id, { operation: "http", path: "/s" }) : reportTurn();
+    });
+    f.main(async (ctx) => {
+      if (!ctx.messages.some((m) => m.role === "user" && js(m.content).includes("[KULO_CONNECTION_REQUEST]"))) return textTurn("ok");
+      const st = mp++;
+      if (st === 0) {
+        await gate.promise;
+        return toolTurn(T.list, {});
+      }
+      if (st === 1) {
+        const raw = toolResultText(toolResults(ctx, T.list).at(-1)) || "{}";
+        const req = (JSON.parse(raw) as { requests?: ConnectionAccessRequest[] }).requests?.find((r) => r.status === "pending");
+        if (req) {
+          return dec === "grant"
+            ? toolTurn(T.gr, { ticket_id: req.ticketId, connection_ids: [req.connectionId] })
+            : toolTurn(T.dec, { request_id: req.id, decision: dec });
         }
-        if (wp++ === 0) return toolTurn("kulo_connection_request", { connection_id: f.conn.id, reason: "查" });
-        if (wp === 2) return uTurn(f.conn.id, { operation: "http", path: "/s" });
-        return reportTurn();
-      });
-      f.main(async (ctx) => {
-        if (!ctx.messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("[KULO_CONNECTION_REQUEST]"))) {
-          return textTurn("ok");
-        }
-        const st = mp++;
-        if (st === 0) {
-          await g.wait;
-          return toolTurn("kulo_connections", {});
-        }
-        if (st === 1) {
-          const raw = toolResultText(toolResults(ctx, "kulo_connections").at(-1)) || "{}";
-          const req = (JSON.parse(raw) as { requests?: ConnectionAccessRequest[] }).requests?.find((r) => r.status === "pending");
-          if (req) {
-            return dec === "grant"
-              ? toolTurn("kulo_connection_grant", { ticket_id: req.ticketId, connection_ids: [req.connectionId] })
-              : toolTurn("kulo_connection_decide", { request_id: req.id, decision: dec });
-          }
-        }
-        return textTurn("ok");
-      });
-      const topic = await f.hub.createTopic("来源", BG);
-      const t = await f.disp(`wf-${dec}`, { originConversationId: topic.conversationId });
-      await f.waitSt(t.id, "waiting");
-      expect((await f.hub.getBoardSnapshot()).slots.used).toBe(0);
-      const pend = (await f.reqOf(t.id))!;
-      const other = await f.hub.createTopic("他", BG);
-      await expect(f.hub.connections.decide(
-        { kind: "orchestrator", conversationId: other.conversationId },
-        { requestId: pend.id, decision: "approve" }, BG,
-      )).rejects.toThrow("不属于当前会话");
-      g.unblock();
-      await f.waitSt(t.id);
-      expect((await f.reqOf(pend.id))?.status).toBe(ok ? "approved" : "rejected");
-      expect(f.execute).toHaveBeenCalledTimes(ok ? 1 : 0);
-      expect((await f.hub.getTopicView(topic.id)).messages.some((m) => m.text.includes("[KULO_CONNECTION_REQUEST]")))
-        .toBe(false);
-      expect(f.transcripts.join("\n")).not.toContain(CRED);
-    },
-  );
+      }
+      return textTurn("ok");
+    });
+    const topic = await f.hub.createTopic("来源", BG);
+    const t = await f.disp(`wf-${dec}`, { originConversationId: topic.conversationId });
+    await f.waitSt(t.id, "waiting");
+    eq((await f.hub.getBoardSnapshot()).slots.used, 0);
+    const pend = (await f.reqOf(t.id))!;
+    const other = await f.hub.createTopic("他", BG);
+    await rThr(f.hub.connections.decide(
+      { kind: "orchestrator", conversationId: other.conversationId }, { requestId: pend.id, decision: "approve" }, BG,
+    ), "不属于当前会话");
+    gate.resolve();
+    await f.waitSt(t.id);
+    eq([
+      (await f.reqOf(pend.id))?.status, f.execute.mock.calls.length,
+      (await f.hub.getTopicView(topic.id)).messages.some((m) => m.text.includes("[KULO_CONNECTION_REQUEST]")),
+      f.transcripts.join("\n").includes(CRED),
+    ], [ok ? "approved" : "rejected", ok ? 1 : 0, false, false]);
+  });
 
   it("aborts active op and revokes pending request when ticket stops", async () => {
     const f = await wfFx();
     let sig: AbortSignal | undefined;
     f.execute.mockImplementation(async (_c, _s, _o, s) => {
       sig = s;
-      return new Promise<ConnectionUseResult>((_r, reject) =>
-        s?.addEventListener("abort", () => reject(new Error("cancelled")), { once: true }),
-      );
+      return new Promise<ConnectionUseResult>((_r, reject) => s?.addEventListener("abort", () => reject(new Error("cancelled")), { once: true }));
     });
     let step = 0;
     f.worker(() => (step++ === 0 ? uTurn(f.conn.id, { operation: "http", path: "/slow" }) : reportTurn()));
@@ -768,51 +678,43 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     const b1 = (await f.hub.inspectTicketDetail(t1.id)).ticket;
     await f.hub.stopTicket(t1.id, "停止", BG);
     await waitFor(() => sig?.aborted === true, 12_000);
-    await expect(f.hub.connections.use(
+    await rThr(f.hub.connections.use(
       { kind: "worker", conversationId: b1.workerConversationId, ticketId: t1.id, runEpoch: b1.runEpoch, readOnly: false, isSubagent: false },
       { connectionId: f.conn.id, operation: { kind: "http", path: "/s" } }, BG,
-    )).rejects.toThrow("已失效");
-
-    f.worker((ctx) => (!collectContextTools(ctx).has("kulo_connection_request")
-      ? toolTurn("tool_search", { query: "kulo_connection_request", limit: 3 })
-      : toolTurn("kulo_connection_request", { connection_id: f.conn.id, reason: "查" })));
+    ), "已失效");
+    f.worker((ctx) => (!collectContextTools(ctx).has(T.req) ? searchT(T.req) : toolTurn(T.req, { connection_id: f.conn.id, reason: "查" })));
     const t2 = await f.disp("wf-sp");
     await f.waitSt(t2.id, "waiting");
     const pend = (await f.reqOf(t2.id))!;
     await f.hub.stopTicket(t2.id, "取消", BG);
-    expect((await f.reqOf(pend.id))?.status).toBe("revoked");
-    await expect(f.hub.connections.decide(
-      { kind: "orchestrator", conversationId: Number(f.hub.rootConversation.id) },
-      { requestId: pend.id, decision: "approve" }, BG,
-    )).rejects.toThrow("任务已结束");
+    eq((await f.reqOf(pend.id))?.status, "revoked");
+    await rThr(f.hub.connections.decide(
+      { kind: "orchestrator", conversationId: Number(f.hub.rootConversation.id) }, { requestId: pend.id, decision: "approve" }, BG,
+    ), "任务已结束");
   });
 });
 
 describe("application catalogue, lifecycle, native & web apps", () => {
-  it("enforces fixed catalogue, routing, platform gates, token lifecycle, probes & rollback", async () => {
-    expect(CONNECTION_APPLICATIONS.map((a) => a.id).sort()).toEqual(["figma", "github", "mail", "messages"]);
+  it("catalogue, routing, platform gates, token lifecycle, probes & rollback", async () => {
+    eq(CONNECTION_APPLICATIONS.map((a) => a.id).sort(), ["figma", "github", "mail", "messages"]);
     const sendA = getConnectionApplication("messages").actions.find((x) => x.id === "messages.send")!;
     expect(() => { sendA.readOnly = true; }).toThrow();
-    const mkB = (): ConnectionApplicationBackend => ({
-      probe: vi.fn(async () => ({})), execute: vi.fn(async () => ({ kind: "app" as const, output: "ok" })),
-    });
+    const mkB = (): ConnectionApplicationBackend => ({ probe: vi.fn(async () => ({})), execute: vi.fn(async () => ({ kind: "app" as const, output: "ok" })) });
     const [nat, web] = [mkB(), mkB()];
     const mac = new LocalConnectionApplications({ native: nat, web, platform: "darwin" });
     await mac.probe("messages", {}, undefined, { requestPermission: true });
     expect(nat.probe).toHaveBeenCalledWith("messages", {}, undefined, { requestPermission: true });
     await mac.probe("github", { apiKey: "t" });
-    await rej(mac.probe("unknown" as never, {}), "connection_application_unknown");
-    await rej(mac.execute("messages", {}, { kind: "app", action: "create_issue" }), "connection_application_action_invalid");
-    await rej(new LocalConnectionApplications({ native: nat, web, platform: "linux" }).probe("mail", {}), "connection_application_unavailable");
+    await rej(mac.probe("unknown" as never, {}), "application_unknown");
+    await rej(mac.execute("messages", {}, appOp("create_issue")), "application_action_invalid");
+    await rej(new LocalConnectionApplications({ native: nat, web, platform: "linux" }).probe("mail", {}), "application_unavailable");
 
     const appFx = (platform: NodeJS.Platform = "darwin") => {
-      const stateDir = useTempDir("kulo-apps-");
+      const stateDir = useTempDir("kapp-");
       const vault = mkMemVault();
       const apps: ConnectionApplicationBackend = {
         probe: vi.fn(async (id) => ({ username: `acct-${id}` })),
-        execute: vi.fn(async (_id, _s, op): Promise<ConnectionUseResult> => ({
-          kind: "app", output: JSON.stringify({ action: op.action }),
-        })),
+        execute: vi.fn(async (_id, _s, op): Promise<ConnectionUseResult> => ({ kind: "app", output: js({ action: op.action }) })),
       };
       const executor: ConnectionExecutionBackend = {
         scan: vi.fn(async () => ({ fingerprint: "x", lines: [] })), trust: vi.fn(async () => undefined),
@@ -825,105 +727,97 @@ describe("application catalogue, lifecycle, native & web apps", () => {
         const tok = getConnectionApplication(appId).authentication === "token" ? { secrets: { apiKey } } : {};
         return mgr.submitInput(inp.id, "w1", { name: "x", kind: "app", appId, ...tok });
       };
-      const appSt = async (m: KuloConnections, id: string) =>
-        (await m.snapshot()).applications?.find((a) => a.id === id)?.status;
+      const appSt = async (m: KuloConnections, id: string) => (await m.snapshot()).applications?.find((a) => a.id === id)?.status;
       return { stateDir, vault, apps, executor, mgr, mkM, connect, appSt };
     };
 
     const f = appFx();
     f.vault.available = false;
-    expect((await f.mgr.snapshot()).applications?.every((a) => a.status === "disconnected")).toBe(true);
+    eq((await f.mgr.snapshot()).applications?.every((a) => a.status === "disconnected"), true);
     const mc = await f.connect("messages");
     f.mgr.grant("Ta", 1, [mc.id]);
-    const useMc = (action: string, params?: Record<string, unknown>, ro?: boolean) =>
-      f.mgr.use("Ta", 1, mc.id, { kind: "app", action, ...(params ? { params } : {}) }, ro ? { readOnly: true } : undefined);
+    const useMc = (action: string, params?: Rec, ro?: boolean) =>
+      f.mgr.use("Ta", 1, mc.id, appOp(action, params), ro ? { readOnly: true } : undefined);
     await useMc("messages.read", { chatId: "g" }, true);
-    await rej(useMc("messages.send", { to: "a", text: "b" }, true), "connection_read_only");
-    await rej(useMc("create_issue"), "connection_application_action_invalid");
-    await rej(f.mgr.use("Ta", 1, mc.id, { kind: "http", path: "/" }), "connection_application_action_invalid");
+    await rej(useMc("messages.send", { to: "a", text: "b" }, true), "read_only");
+    await rej(useMc("create_issue"), "application_action_invalid");
+    await rej(f.mgr.use("Ta", 1, mc.id, { kind: "http", path: "/" }), "application_action_invalid");
     await useMc("messages.send", { to: "a", text: "b" });
 
     const fl = appFx("linux");
-    expect(await fl.appSt(fl.mgr, "messages")).toBe("unavailable");
-    await rej(fl.connect("mail"), "connection_application_unavailable");
+    eq(await fl.appSt(fl.mgr, "messages"), "unavailable");
+    await rej(fl.connect("mail"), "application_unavailable");
 
     const fg = appFx();
     const mi = await fg.mgr.prepare({ appId: "mail", clientId: "w1" });
     const mailBody = { name: "邮", kind: "app" as const, appId: "mail" as const };
     await expect(fg.mgr.submitInput(mi.id, "w2", mailBody)).rejects.toMatchObject({ status: 403 });
-    vi.mocked(fg.apps.probe).mockRejectedValueOnce(mkErr("connection_app_automation_required", 409));
-    await rej(fg.mgr.submitInput(mi.id, "w1", mailBody), "connection_app_automation_required");
-    expect((await fg.mgr.submitInput(mi.id, "w1", mailBody)).status).toBe("verified");
+    vi.mocked(fg.apps.probe).mockRejectedValueOnce(mkErr("app_automation_required", 409));
+    await rej(fg.mgr.submitInput(mi.id, "w1", mailBody), "app_automation_required");
+    eq((await fg.mgr.submitInput(mi.id, "w1", mailBody)).status, "verified");
 
-    const g1 = await fg.mgr.prepare({ appId: "github", clientId: "w1" });
-    const g2 = await fg.mgr.prepare({ appId: "github", clientId: "w2" });
+    const [g1, g2] = [await fg.mgr.prepare({ appId: "github", clientId: "w1" }), await fg.mgr.prepare({ appId: "github", clientId: "w2" })];
     const ghBody = (apiKey: string) => ({ name: "GH", kind: "app" as const, appId: "github" as const, secrets: { apiKey } });
     const gh = await fg.mgr.submitInput(g1.id, "w1", ghBody("gh1"));
-    await rej(fg.mgr.submitInput(g2.id, "w2", ghBody("gh2")), "connection_application_exists");
-    await rej(fg.mgr.save({ ...gh, expectedRevision: gh.revision, appId: "figma" }), "connection_application_identity_changed");
-    await rej(fg.mgr.describe({ id: gh.id, expectedRevision: gh.revision, category: "information" }), "connection_application_identity_changed");
+    await rej(fg.mgr.submitInput(g2.id, "w2", ghBody("gh2")), "application_exists");
+    await rej(fg.mgr.save({ ...gh, expectedRevision: gh.revision, appId: "figma" }), "application_identity_changed");
+    await rej(fg.mgr.describe({ id: gh.id, expectedRevision: gh.revision, category: "information" }), "application_identity_changed");
 
     fg.mgr.grant("Tg", 1, [gh.id]);
     const ge = await fg.mgr.prepare({ appId: "github", clientId: "w2" });
     const oSet = fg.vault.set.bind(fg.vault);
-    const gt = mkGate();
+    const [entered, gate] = [createDeferred(), createGate()];
     fg.vault.set = vi.fn(async (ref, fields) => {
       await oSet(ref, fields);
       if (fields.apiKey === "ghNew") {
-        gt.entered();
-        await gt.wait;
+        entered.resolve();
+        await gate.promise;
       }
     });
     const sub = Promise.allSettled([fg.mgr.submitInput(ge.id, "w2", ghBody("ghNew"))]);
-    await gt.started;
+    await entered.promise;
     expect(() => fg.mgr.grant("Tg", 1, [gh.id], { [gh.id]: gh.revision })).toThrow("连接正在更新");
     const cP = fg.mgr.cancelInput(ge.id, "w2");
-    gt.unblock();
+    gate.resolve();
     await cP;
-    expect([(await sub)[0]?.status, (await fg.vault.get(`connection:${gh.id}`))?.apiKey]).toEqual(["rejected", "gh1"]);
+    eq([(await sub)[0]?.status, (await fg.vault.get(`connection:${gh.id}`))?.apiKey], ["rejected", "gh1"]);
 
     fg.mgr.grant("Tg", 2, [gh.id]);
-    vi.mocked(fg.apps.probe).mockRejectedValue(mkErr("connection_app_authorization_failed", 401));
-    await rej(fg.mgr.use("Tg", 2, gh.id, { kind: "app", action: "create_issue", params: {} }), "connection_app_authorization_failed");
-    expect(await fg.appSt(fg.mgr, "github")).toBe("needs_attention");
+    vi.mocked(fg.apps.probe).mockRejectedValue(mkErr("app_authorization_failed", 401));
+    await rej(fg.mgr.use("Tg", 2, gh.id, appOp("create_issue", {})), "app_authorization_failed");
+    eq(await fg.appSt(fg.mgr, "github"), "needs_attention");
 
-    vi.mocked(f.apps.probe).mockRejectedValue(mkErr("connection_messages_full_disk_access_required", 409));
+    vi.mocked(f.apps.probe).mockRejectedValue(mkErr("messages_full_disk_access_required", 409));
     const re = f.mkM();
-    expect(await f.appSt(re, "messages")).toBe("needs_attention");
+    eq(await f.appSt(re, "messages"), "needs_attention");
     re.grant("Tr", 1, [mc.id]);
-    await rej(re.use("Tr", 1, mc.id, { kind: "app", action: "messages.list" }), "connection_application_not_ready");
+    await rej(re.use("Tr", 1, mc.id, appOp("messages.list")), "application_not_ready");
 
-    const gq = mkGate();
+    const qd = createDeferred();
     vi.mocked(f.apps.probe).mockImplementation(async (_id, _s, sig) => new Promise((_r, reject) => {
       sig!.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
-      gq.entered();
+      qd.resolve();
     }));
     const re2 = f.mkM();
     const sP = re2.snapshot();
-    await gq.started;
+    await qd.promise;
     await re2.remove(mc.id);
-    expect((await sP).applications?.find((a) => a.id === "messages")?.status).toBe("disconnected");
+    eq((await sP).applications?.find((a) => a.id === "messages")?.status, "disconnected");
   });
 
-  it("enforces native app contracts, permission URLs, Mail VM script & GitHub/Figma web apps", async () => {
+  it("native app contracts, permission URLs, Mail VM script & GitHub/Figma web apps", async () => {
     const acts = NATIVE_CONNECTION_APPLICATIONS.flatMap((a) => a.actions);
-    expect(acts.filter((a) => a.readOnly).map((a) => a.id)).toEqual(["messages.list", "messages.read", "mail.list", "mail.read"]);
-    expect(acts.filter((a) => !a.readOnly).map((a) => a.id)).toEqual(["messages.send", "mail.draft", "mail.send"]);
+    eq(acts.filter((a) => a.readOnly).map((a) => a.id), ["messages.list", "messages.read", "mail.list", "mail.read"]);
+    eq(acts.filter((a) => !a.readOnly).map((a) => a.id), ["messages.send", "mail.draft", "mail.send"]);
     const docs = new Map(acts.map((a) => [a.id, a.parameters]));
-    expect([docs.get("messages.send"), docs.get("messages.read"), docs.get("mail.send")]).toEqual([
-      expect.stringContaining("必须且只能提供一个"),
-      expect.stringContaining("GUID"),
-      expect.stringContaining("必填且非空"),
+    eq([docs.get("messages.send"), docs.get("messages.read"), docs.get("mail.send")], [
+      expect.stringContaining("必须且只能提供一个"), expect.stringContaining("GUID"), expect.stringContaining("必填且非空"),
     ]);
-
-    const mkNat = (opts: ConstructorParameters<typeof NativeConnectionApplications>[0]) =>
-      new NativeConnectionApplications({ platform: "darwin", ...opts });
     const linR = vi.fn();
-    await rej(mkNat({ platform: "linux", runner: linR }).probe("messages", {}), "connection_app_platform_unavailable");
+    await rej(mkNat({ platform: "linux", runner: linR }).probe("messages", {}), "app_platform_unavailable");
     expect(linR).not.toHaveBeenCalled();
 
-    const qC: string[] = [];
-    const iC: string[] = [];
+    const [qC, iC] = [[] as string[], [] as string[]];
     const qa = mkNat({
       messagesDatabasePath: "/s/c.db",
       runner: async (r) => {
@@ -931,7 +825,7 @@ describe("application catalogue, lifecycle, native & web apps", () => {
         return r.action === "messages.probe_read" ? { readable: true } : { authorized: true, accountReady: true, username: "u1" };
       },
     });
-    expect([await qa.probe("messages", {}), qC]).toEqual([{ username: "u1" }, ["messages.probe_read", "probe"]]);
+    eq([await qa.probe("messages", {}), qC], [{ username: "u1" }, ["messages.probe_read", "probe"]]);
     const ia = mkNat({
       messagesDatabasePath: "/s/c.db",
       runner: async (r) => {
@@ -939,26 +833,25 @@ describe("application catalogue, lifecycle, native & web apps", () => {
         return r.action === "probe" ? { authorized: true, accountReady: true } : { readable: false };
       },
     });
-    await rej(ia.probe("messages", {}, undefined, { requestPermission: true }), "connection_messages_full_disk_access_required");
-    expect(iC).toEqual(["probe", "messages.probe_read"]);
+    await rej(ia.probe("messages", {}, undefined, { requestPermission: true }), "messages_full_disk_access_required");
+    eq(iC, ["probe", "messages.probe_read"]);
 
     const opened: string[] = [];
     const ln = async (u: string) => { opened.push(u); };
     for (const k of ["full-disk-access", "automation", "local-network"] as const) {
       await openNativePermissionSettings(k, { platform: "darwin", launcher: ln });
     }
-    expect(opened).toEqual([
+    eq(opened, [
       "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
       "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
       "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork",
     ]);
-    await rej(openNativePermissionSettings("full-disk-access", { platform: "linux", launcher: ln }), "connection_app_platform_unavailable");
+    await rej(openNativePermissionSettings("full-disk-access", { platform: "linux", launcher: ln }), "app_platform_unavailable");
     for (const b of ["microphone", "__proto__", "https://example.com", "", null]) {
-      await rej(openNativePermissionSettings(b, { platform: "darwin", launcher: ln }), "connection_app_invalid_parameters");
+      await rej(openNativePermissionSettings(b, { platform: "darwin", launcher: ln }), "app_invalid_parameters");
     }
-
     for (const bad of [{ authorized: true }, { authorized: true, accountReady: true }, { authorized: false, accountReady: true, readable: true }]) {
-      await rej(mkNat({ runner: async () => bad }).probe("mail", {}), "connection_app_account_unavailable");
+      await rej(mkNat({ runner: async () => bad }).probe("mail", {}), "app_account_unavailable");
     }
     const reqs: NativeApplicationRequest[] = [];
     const ma = mkNat({
@@ -969,9 +862,8 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     });
     await ma.probe("mail", {}, undefined, { requestPermission: true });
     const lit = 'literal "q"; Application("System Events")\n$(no)';
-    await ma.execute("mail", { password: "never-fwd" }, { kind: "app", action: "mail.draft", params: { to: ["a@e.test"], subject: "S", body: lit } });
-    expect([reqs.map((r) => r.requestPermission), reqs[1]?.params?.body]).toEqual([[true, false], lit]);
-    expect(JSON.stringify(reqs)).not.toContain("never-fwd");
+    await ma.execute("mail", { password: "never-fwd" }, appOp("mail.draft", { to: ["a@e.test"], subject: "S", body: lit }));
+    eq([reqs.map((r) => r.requestPermission), reqs[1]?.params?.body, js(reqs).includes("never-fwd")], [[true, false], lit, false]);
 
     const naLin = mkNat({ runner: linR });
     for (const [id, action, params] of [
@@ -983,163 +875,130 @@ describe("application catalogue, lifecycle, native & web apps", () => {
       ["mail", "mail.read", { messageId: "9007199254740993" }],
       ["mail", "mail.send", { to: ["a@b.test\nBcc:c@d.test"], subject: "S", body: "b" }],
       ["mail", "mail.send", { to: ["a@b.test"], subject: "S", body: "b", script: "x()" }],
-    ] as Array<[string, string, Record<string, unknown>]>) {
-      await rej(naLin.execute(id, {}, { kind: "app", action, params }), "connection_app_invalid_parameters");
-    }
+    ] as Array<[string, string, Rec]>) await rej(naLin.execute(id, {}, appOp(action, params)), "app_invalid_parameters");
 
     const src = fs.readFileSync(fileURLToPath(new URL("../packages/hub/native/kulo-native-applications.js", import.meta.url)), "utf8");
-    const runVM = (action: string, app: unknown, params?: Record<string, unknown>) =>
-      JSON.parse(vm.runInNewContext(`${src}\nkulo(input);`, {
-        input: JSON.stringify({ appId: "mail", action, bundleId: "s.mail", ...(params ? { params } : {}) }),
-        Application: () => app,
-      })) as Record<string, unknown>;
+    const runVM = (action: string, app: unknown, params?: Rec) => JSON.parse(vm.runInNewContext(`${src}\nkulo(input);`, {
+      input: js({ appId: "mail", action, bundleId: "s.mail", ...(params ? { params } : {}) }), Application: () => app,
+    })) as Rec;
     const mkMail = (sendRet: unknown) => {
-      const draft = {
-        id: () => 17, toRecipients: [] as unknown[], ccRecipients: [] as unknown[],
-        bccRecipients: [] as unknown[], save: vi.fn(), sender: "",
-      };
+      const draft = { id: () => 17, toRecipients: [] as unknown[], ccRecipients: [] as unknown[], bccRecipients: [] as unknown[], save: vi.fn(), sender: "" };
       const app = {
         accounts: [{ enabled: () => true, id: () => "a", name: () => "F", emailAddresses: () => ["sender@e.test"] }],
-        inbox: () => ({ messages: [] }), primaryEmail: () => "sender@e.test",
-        OutgoingMessage: vi.fn(() => draft), outgoingMessages: [] as unknown[],
-        ToRecipient: (v: unknown) => v, CcRecipient: (v: unknown) => v, BccRecipient: (v: unknown) => v,
-        send: vi.fn(() => sendRet),
+        inbox: () => ({ messages: [] }), primaryEmail: () => "sender@e.test", OutgoingMessage: vi.fn(() => draft),
+        outgoingMessages: [] as unknown[], ToRecipient: (v: unknown) => v, CcRecipient: (v: unknown) => v,
+        BccRecipient: (v: unknown) => v, send: vi.fn(() => sendRet),
       };
       return { app, draft };
     };
     const m1 = mkMail(true);
-    expect(runVM("probe", m1.app))
-      .toMatchObject({ authorized: true, accountReady: true, readable: true, username: "sender@e.test" });
+    mo(runVM("probe", m1.app), { authorized: true, accountReady: true, readable: true, username: "sender@e.test" });
     const baseM = { to: ["a@e.test"], cc: [] as string[], bcc: [] as string[], subject: "S", body: "B" };
-    expect(runVM("mail.draft", m1.app, { ...baseM, cc: ["c@e.test"], subject: 'Q"', sender: "sender@e.test" }))
-      .toEqual({ draftId: "17", saved: true });
-    expect([m1.draft.save.mock.calls.length, m1.app.send.mock.calls.length]).toEqual([1, 0]);
+    eq(runVM("mail.draft", m1.app, { ...baseM, cc: ["c@e.test"], subject: 'Q"', sender: "sender@e.test" }), { draftId: "17", saved: true });
+    eq([m1.draft.save.mock.calls.length, m1.app.send.mock.calls.length], [1, 0]);
     for (const ret of [true, false, undefined]) {
       const r = runVM("mail.send", mkMail(ret).app, baseM);
-      if (ret === true) expect(r).toMatchObject({ accepted: true, delivery: "submitted" });
-      else expect(r.kuloError).toBe(ret === false ? "connection_app_send_rejected" : "connection_app_delivery_unknown");
+      if (ret === true) mo(r, { accepted: true, delivery: "submitted" });
+      else eq(r.kuloError, ret === false ? "connection_app_send_rejected" : "connection_app_delivery_unknown");
     }
-    expect(runVM("mail.send", mkMail(true).app, { ...baseM, sender: "bad@e.test" }))
-      .toEqual({ kuloError: "connection_app_account_unavailable" });
+    eq(runVM("mail.send", mkMail(true).app, { ...baseM, sender: "bad@e.test" }), { kuloError: "connection_app_account_unavailable" });
 
-    const tok = "synth-web-tok-54321";
+    const [tok, OR] = ["synth-web-tok-54321", { owner: "o", repo: "r" }];
     const sec = { apiKey: tok };
     const iss = { number: 17, title: "修", body: "容", state: "open", html_url: "https://github.com/o/r/issues/17", user: { login: "t" } };
     const fM = vi.fn<typeof globalThis.fetch>();
     const nextJ = (v: unknown, st = 200) => fM.mockResolvedValueOnce(jRes(v, st));
     const wa = new WebConnectionApplications({ fetch: fM });
-    const gh = (action: string, params: Record<string, unknown>) => wa.execute("github", sec, { kind: "app", action, params });
-    const fg = (action: string, params: Record<string, unknown>) => wa.execute("figma", sec, { kind: "app", action, params });
-    const ghJ = async (a: string, p: Record<string, unknown>) => JSON.parse((await gh(a, p)).output);
-    const fgJ = async (a: string, p: Record<string, unknown>) => JSON.parse((await fg(a, p)).output);
-
-    expect(WEB_CONNECTION_APPLICATIONS.map((a) => a.id)).toEqual(["github", "figma"]);
+    const execW = (app: "github" | "figma", action: string, params: Rec) => wa.execute(app, sec, appOp(action, params));
+    eq(WEB_CONNECTION_APPLICATIONS.map((a) => a.id), ["github", "figma"]);
     expect(WEB_CONNECTION_APPLICATIONS[1]!.instructions.join(" ")).toContain("file_comments:write");
-    expect([
-      isWebApplicationActionReadOnly("github", "list_issues"), isWebApplicationActionReadOnly("github", "create_issue"),
-      isWebApplicationActionReadOnly("figma", "read_file"), isWebApplicationActionReadOnly("figma", "create_comment"),
-    ]).toEqual([true, false, true, false]);
-    expect(() => isWebApplicationActionReadOnly("figma", "edit_nodes")).toThrow("不支持");
+    eq([isWebRO("github", "list_issues"), isWebRO("github", "create_issue"), isWebRO("figma", "read_file"), isWebRO("figma", "create_comment")], [true, false, true, false]);
+    expect(() => isWebRO("figma", "edit_nodes")).toThrow("不支持");
 
     nextJ({ login: "t" });
-    expect(await wa.probe("github", sec)).toEqual({ username: "t" });
-    expect(new Headers(fM.mock.calls[0]![1]!.headers).get("x-github-api-version")).toBe("2026-03-10");
+    eq([await wa.probe("github", sec), new Headers(fM.mock.calls[0]![1]!.headers).get("x-github-api-version")], [{ username: "t" }, "2026-03-10"]);
     nextJ({ handle: tok });
-    expect(JSON.stringify(await wa.probe("figma", sec))).not.toContain(tok);
-    expect(new Headers(fM.mock.calls[1]![1]!.headers).get("x-figma-token")).toBe(tok);
-
+    eq([js(await wa.probe("figma", sec)).includes(tok), new Headers(fM.mock.calls[1]![1]!.headers).get("x-figma-token")], [false, tok]);
     const pg = jRes([{ ...iss, repository: { temp_clone_token: "omit" } }]);
     pg.headers.set("link", '<https://api.github.com/repos/o/r/issues?page=2>; rel="next"');
     fM.mockResolvedValueOnce(pg);
-    const lO = await gh("list_issues", { owner: "o", repo: ".github", state: "all", limit: 2, page: 3 });
-    expect(JSON.parse(lO.output)).toMatchObject({ issues: [{ number: 17 }], hasMore: true });
+    const lO = await execW("github", "list_issues", { owner: "o", repo: ".github", state: "all", limit: 2, page: 3 });
+    mo(JSON.parse(lO.output), { issues: [{ number: 17 }], hasMore: true });
     expect(lO.output).not.toContain("omit");
-    nextJ(iss);
-    expect(await ghJ("read_issue", { owner: "o", repo: "r", issue_number: 17 })).toMatchObject({ number: 17 });
     nextJ({ ...iss, body: `Echo ${tok}` }, 201);
-    const cO = await gh("create_issue", { owner: "o", repo: "r", title: "修", body: "a" });
-    expect([cO.status, cO.output.includes(tok)]).toEqual([201, false]);
-    nextJ({ id: 99, body: "ok", user: { login: "t" } }, 201);
-    expect(await ghJ("comment_issue", { owner: "o", repo: "r", issue_number: 17, body: "ok" })).toMatchObject({ id: 99 });
-
-    nextJ({ name: "D", version: "v1", document: { id: "0:0", children: [] } });
-    expect(await fgJ("read_file", { file_key: "F1" })).toMatchObject({ depth: 2 });
-    nextJ({ nodes: { "1:2": { document: { id: "1:2" } } } });
-    await fg("read_nodes", { file_key: "F1", ids: ["1:2", "I2:3;4:5"], depth: 1 });
-    nextJ({ comments: [{ id: "1", message: "a" }, { id: "2", message: "b" }] });
-    expect(await fgJ("list_comments", { file_key: "F1", limit: 1 })).toMatchObject({ total: 2, truncated: true });
-    nextJ({ id: "3", message: "r", parent_id: "1" });
-    expect(await fgJ("create_comment", { file_key: "F1", message: "r", comment_id: "1" })).toMatchObject({ parentId: "1" });
+    const cO = await execW("github", "create_issue", { ...OR, title: "修", body: "a" });
+    eq([cO.status, cO.output.includes(tok)], [201, false]);
+    for (const [app, act, params, body, status, want] of [
+      ["github", "read_issue", { ...OR, issue_number: 17 }, iss, 200, { number: 17 }],
+      ["github", "comment_issue", { ...OR, issue_number: 17, body: "ok" }, { id: 99, body: "ok", user: { login: "t" } }, 201, { id: 99 }],
+      ["figma", "read_file", { file_key: "F1" }, { name: "D", version: "v1", document: { id: "0:0", children: [] } }, 200, { depth: 2 }],
+      ["figma", "read_nodes", { file_key: "F1", ids: ["1:2", "I2:3;4:5"], depth: 1 }, { nodes: { "1:2": { document: { id: "1:2" } } } }, 200, {}],
+      ["figma", "list_comments", { file_key: "F1", limit: 1 }, { comments: [{ id: "1", message: "a" }, { id: "2", message: "b" }] }, 200, { total: 2, truncated: true }],
+      ["figma", "create_comment", { file_key: "F1", message: "r", comment_id: "1" }, { id: "3", message: "r", parent_id: "1" }, 200, { parentId: "1" }],
+    ] as Array<["github" | "figma", string, Rec, unknown, number, Rec]>) {
+      nextJ(body, status);
+      mo(JSON.parse((await execW(app, act, params)).output), want);
+    }
 
     fM.mockClear();
-    for (const p of [
-      { owner: "o", repo: "r", url: "https://e" }, { owner: "o/../u", repo: "r" },
-      { owner: "o", repo: "r", limit: 101 }, { owner: "o", repo: "r", page: 11 }, { owner: "o", repo: "r", state: "del" },
-    ]) await expect(gh("list_issues", p)).rejects.toThrow();
-    await expect(fg("read_nodes", { file_key: "F", ids: Array.from({ length: 51 }, () => "1:2") })).rejects.toThrow();
-    await expect(fg("read_file", { file_key: "F", depth: 11 })).rejects.toThrow();
-    expect(() => validateWebApplicationOperation("github", {
-      kind: "app", action: "list_issues", params: JSON.parse('{"owner":"o","repo":"r","__proto__":{}}'),
-    })).toThrow();
-    for (const apiKey of [undefined, "", "   ", "a b", "t\r\nX: 1"]) {
-      await expect(wa.probe("github", { apiKey })).rejects.toThrow("Token");
-    }
+    for (const [app, act, p] of [
+      ["github", "list_issues", { ...OR, url: "https://e" }], ["github", "list_issues", { owner: "o/../u", repo: "r" }],
+      ["github", "list_issues", { ...OR, limit: 101 }], ["github", "list_issues", { ...OR, page: 11 }],
+      ["github", "list_issues", { ...OR, state: "del" }],
+      ["figma", "read_nodes", { file_key: "F", ids: Array.from({ length: 51 }, () => "1:2") }],
+      ["figma", "read_file", { file_key: "F", depth: 11 }],
+    ] as Array<["github" | "figma", string, Rec]>) await rThr(execW(app, act, p));
+    expect(() => validateWebApplicationOperation("github", appOp("list_issues", JSON.parse('{"owner":"o","repo":"r","__proto__":{}}')))).toThrow();
+    for (const apiKey of [undefined, "", "   ", "a b", "t\r\nX: 1"]) await rThr(wa.probe("github", { apiKey }), "Token");
     expect(fM).not.toHaveBeenCalled();
 
     for (const st of [401, 403, 404, 429, 500]) {
       nextJ({ error: tok }, st);
-      const e = await wa.probe("github", sec).catch((x: Error) => x);
-      expect((e as Error).message).not.toContain(tok);
+      expect(((await wa.probe("github", sec).catch((x: Error) => x)) as Error).message).not.toContain(tok);
     }
     fM.mockResolvedValueOnce(new Response(tok, { status: 302, headers: { location: "https://evil" } }));
-    await rej(wa.probe("figma", sec), "connection_app_redirect_blocked");
-    const ci = () => gh("create_issue", { owner: "o", repo: "r", title: "t" });
+    await rej(wa.probe("figma", sec), "app_redirect_blocked");
+    const ci = () => execW("github", "create_issue", { ...OR, title: "t" });
     fM.mockRejectedValueOnce(new Error(tok));
-    await rej(ci(), "connection_app_write_unconfirmed");
-    nextJ({ wrong: tok }, 201);
-    await rej(ci(), "connection_app_write_unconfirmed");
-    nextJ({ error: tok }, 503);
-    await rej(ci(), "connection_app_write_unconfirmed");
-
-    fM.mockResolvedValueOnce(new Response("{}", { headers: { "content-length": String(4 * 1024 * 1024 + 1) } }));
-    await rej(wa.probe("github", sec), "connection_app_response_too_large");
-    fM.mockResolvedValueOnce(new Response(new Uint8Array(4 * 1024 * 1024 + 1)));
-    await rej(wa.probe("github", sec), "connection_app_response_too_large");
+    await rej(ci(), "app_write_unconfirmed");
+    for (const [b, st] of [[{ wrong: tok }, 201], [{ error: tok }, 503]] as const) {
+      nextJ(b, st);
+      await rej(ci(), "app_write_unconfirmed");
+    }
+    for (const res of [
+      new Response("{}", { headers: { "content-length": String(4 * 1024 * 1024 + 1) } }),
+      new Response(new Uint8Array(4 * 1024 * 1024 + 1)),
+    ]) {
+      fM.mockResolvedValueOnce(res);
+      await rej(wa.probe("github", sec), "app_response_too_large");
+    }
     nextJ({ document: { id: "0:0", many: Array.from({ length: 40_000 }, () => '\\"') } });
-    const tr = await fg("read_file", { file_key: "F" });
-    expect([tr.output.length <= 64_000, JSON.parse(tr.output).truncated]).toEqual([true, true]);
-
+    const tr = await execW("figma", "read_file", { file_key: "F" });
+    eq([tr.output.length <= 64_000, JSON.parse(tr.output).truncated], [true, true]);
     const pre = new AbortController();
     pre.abort();
-    await rej(wa.probe("github", sec, pre.signal), "connection_app_cancelled");
-    const dur = new AbortController();
-    const cancelled = vi.fn();
-    const gs = mkGate();
-    fM.mockResolvedValueOnce(new Response(new ReadableStream({ pull() { gs.entered(); }, cancel: cancelled })));
+    await rej(wa.probe("github", sec, pre.signal), "app_cancelled");
+    const [dur, cancelled, gs] = [new AbortController(), vi.fn(), createDeferred()];
+    fM.mockResolvedValueOnce(new Response(new ReadableStream({ pull() { gs.resolve(); }, cancel: cancelled })));
     const p = wa.probe("figma", sec, dur.signal);
-    await gs.started;
+    await gs.promise;
     dur.abort();
-    await rej(p, "connection_app_cancelled");
+    await rej(p, "app_cancelled");
     expect(cancelled).toHaveBeenCalled();
   });
 });
 
 describe.skipIf(process.platform !== "darwin")("native Messages helper binary with synthetic SQLite", () => {
   const CHAT = "iMessage;-;fc";
-  let buildDir = "";
-  let binPath = "";
+  let [buildDir, binPath] = ["", ""];
   beforeAll(async () => {
-    buildDir = useTempDir("kulo-nat-b-", { autoCleanup: false });
+    buildDir = useTempDir("knb-", { autoCleanup: false });
     binPath = path.join(buildDir, "kulo-native-applications");
     const builder = await import(new URL("../packages/hub/scripts/build-native-applications.mjs", import.meta.url).href);
     await builder.buildNativeApplications({ outputPath: binPath });
-    for (const op of ["--probe", "--validate-script"]) {
-      expect(realCP.spawnSync(binPath, [op], { stdio: "ignore", timeout: 10_000 }).status).toBe(0);
-    }
+    for (const op of ["--probe", "--validate-script"]) eq(realCP.spawnSync(binPath, [op], { stdio: "ignore", timeout: 10_000 }).status, 0);
   }, 60_000);
-  afterAll(() => {
-    if (buildDir) fs.rmSync(buildDir, { recursive: true, force: true });
-  });
+  afterAll(() => { if (buildDir) fs.rmSync(buildDir, { recursive: true, force: true }); });
 
   const typedstream = (val: string, tag: "short" | "wide" | "long", le: boolean) => {
     const body = Buffer.from(val, "utf8");
@@ -1151,13 +1010,12 @@ describe.skipIf(process.platform !== "darwin")("native Messages helper binary wi
     }
     return Buffer.concat([
       Buffer.from([4, 11]), Buffer.from(le ? "streamtyped" : "typedstream"),
-      Buffer.from("NSString"), Buffer.from([1, 0x2b]), len, body,
-      Buffer.from([1, 0x2b, 4]), Buffer.from("junk"),
+      Buffer.from("NSString"), Buffer.from([1, 0x2b]), len, body, Buffer.from([1, 0x2b, 4]), Buffer.from("junk"),
     ]);
   };
 
   function mkDb() {
-    const stateDir = useTempDir("kulo-ndb-");
+    const stateDir = useTempDir("kndb-");
     const dbPath = path.join(stateDir, "chat.db");
     const db = new DatabaseSync(dbPath);
     db.exec(`CREATE TABLE chat (guid TEXT,display_name TEXT,chat_identifier TEXT,service_name TEXT);
@@ -1169,67 +1027,54 @@ describe.skipIf(process.platform !== "darwin")("native Messages helper binary wi
     let id = 0;
     const add = (o: { text?: string | null; body?: Buffer | null; fromMe?: boolean } = {}) => {
       id += 1;
-      db.prepare(
-        "INSERT INTO message (ROWID,guid,text,date,is_from_me,handle_id,attributedBody,service,cache_has_attachments) VALUES (?,?,?,?,?,?,?,?,?)",
-      ).run(id, `m-${id}`, o.text ?? null, 800_000_000_000_000_000n + BigInt(id) * 1_000_000_000n, o.fromMe ? 1 : 0, 1, o.body ?? null, "iMessage", 0);
+      db.prepare("INSERT INTO message (ROWID,guid,text,date,is_from_me,handle_id,attributedBody,service,cache_has_attachments) VALUES (?,?,?,?,?,?,?,?,?)")
+        .run(id, `m-${id}`, o.text ?? null, 800_000_000_000_000_000n + BigInt(id) * 1_000_000_000n, o.fromMe ? 1 : 0, 1, o.body ?? null, "iMessage", 0);
       db.prepare("INSERT INTO chat_message_join VALUES (1,?)").run(id);
     };
-    const apps = new NativeConnectionApplications({ stateDir, platform: "darwin", messagesDatabasePath: dbPath, binaryPath: binPath });
-    const exec = async (action: string, params?: Record<string, unknown>) =>
-      JSON.parse((await apps.execute("messages", {}, { kind: "app", action, ...(params ? { params } : {}) })).output);
-    const read = (params: Record<string, unknown> = {}) => exec("messages.read", { chatId: CHAT, ...params });
-    return { stateDir, dbPath, db, add, apps, exec, read };
+    const apps = mkNat({ stateDir, messagesDatabasePath: dbPath, binaryPath: binPath });
+    const exec = async (action: string, params?: Rec) => JSON.parse((await apps.execute("messages", {}, appOp(action, params))).output);
+    return { stateDir, dbPath, db, add, apps, exec, read: (params: Rec = {}) => exec("messages.read", { chatId: CHAT, ...params }) };
   }
 
-  it("reads paginated SQLite, typedstream, NSArchiver, UTF-16, SQLi bind, schema/missing errors & damaged receipts", async () => {
+  it("paginated SQLite, typedstream, NSArchiver, UTF-16, SQLi bind, errors & damaged receipts", async () => {
     const f = mkDb();
     f.add({ text: "First" });
     f.add({ text: "Second", fromMe: true });
     f.db.close();
     const orig = fs.readFileSync(f.dbPath);
-    expect((await f.exec("messages.list")).chats[0]).toMatchObject({ chatId: CHAT, name: "Fixture" });
+    mo((await f.exec("messages.list")).chats[0], { chatId: CHAT, name: "Fixture" });
     const p1 = await f.read({ limit: 1 });
-    expect(p1.messages[0]).toMatchObject({ text: "Second", fromMe: true, textStatus: "plain" });
-    expect((await f.read({ before: p1.nextBefore })).messages.map((m: { text: string }) => m.text)).toEqual(["First"]);
-    expect(fs.readFileSync(f.dbPath)).toEqual(orig);
-    expect((await f.exec("messages.read", { chatId: "' OR 1=1 --" })).messages).toEqual([]);
-
+    mo(p1.messages[0], { text: "Second", fromMe: true, textStatus: "plain" });
+    eq((await f.read({ before: p1.nextBefore })).messages.map((m: { text: string }) => m.text), ["First"]);
+    eq([fs.readFileSync(f.dbPath), (await f.exec("messages.read", { chatId: "' OR 1=1 --" })).messages], [orig, []]);
     for (const [tag, le, body] of [
-      ["short", true, "Unicode 中文\0\u0001+ body"],
-      ["wide", true, "long-".repeat(30)],
-      ["wide", false, "be-".repeat(30)],
-      ["long", true, "x".repeat(70_000)],
+      ["short", true, "Unicode 中文\0\u0001+ body"], ["wide", true, "long-".repeat(30)],
+      ["wide", false, "be-".repeat(30)], ["long", true, "x".repeat(70_000)],
     ] as const) {
       const df = mkDb();
       df.add({ text: "", body: typedstream(body, tag, le) });
       df.db.close();
-      expect((await df.read()).messages[0])
-        .toMatchObject({ text: body.slice(0, 16000), textStatus: "attributed", truncated: body.length > 16000 });
+      mo((await df.read()).messages[0], { text: body.slice(0, 16000), textStatus: "attributed", truncated: body.length > 16000 });
     }
-
     const exe = path.join(buildDir, "archiver");
     const gen = "#import <Foundation/Foundation.h>\n#include <stdio.h>\nint main(void){@autoreleasepool{"
       + 'NSData *d=[NSArchiver archivedDataWithRootObject:[[NSAttributedString alloc] initWithString:@"Foundation 中文"]];'
       + "fwrite(d.bytes,1,d.length,stdout);return 0;}}";
-    const cc = realCP.spawnSync(
-      "/usr/bin/clang",
-      ["-x", "objective-c", "-fobjc-arc", "-Wno-deprecated-declarations", "-framework", "Foundation", "-o", exe, "-"],
+    eq(realCP.spawnSync(
+      "/usr/bin/clang", ["-x", "objective-c", "-fobjc-arc", "-Wno-deprecated-declarations", "-framework", "Foundation", "-o", exe, "-"],
       { input: gen, encoding: "utf8", timeout: 30_000 },
-    );
-    expect(cc.status).toBe(0);
-    const archived = realCP.spawnSync(exe, [], { timeout: 10_000 });
+    ).status, 0);
     const bf = mkDb();
-    bf.add({ body: archived.stdout });
+    bf.add({ body: realCP.spawnSync(exe, [], { timeout: 10_000 }).stdout });
     bf.add({ body: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("UTF16 中文", "utf16le")]) });
     bf.add({ body: Buffer.from([0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xff, 0x01]) });
     bf.db.close();
     const bOut = await bf.read();
-    expect(bOut.complete).toBe(false);
-    expect(bOut.messages.map((m: { text: string | null; textStatus: string }) => [m.text, m.textStatus]))
-      .toEqual([[null, "unsupported"], ["UTF16 中文", "attributed"], ["Foundation 中文", "attributed"]]);
-
+    eq([bOut.complete, bOut.messages.map((m: { text: string | null; textStatus: string }) => [m.text, m.textStatus])], [
+      false, [[null, "unsupported"], ["UTF16 中文", "attributed"], ["Foundation 中文", "attributed"]],
+    ]);
     const pReqs: string[] = [];
-    const realHelper = (req: NativeApplicationRequest) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    const realHelper = (req: NativeApplicationRequest) => new Promise<Rec>((resolve, reject) => {
       const ch = realCP.spawn(binPath, [], { stdio: ["pipe", "pipe", "ignore"] });
       let out = "";
       ch.stdout.on("data", (c: Buffer) => { out += c.toString("utf8"); });
@@ -1238,39 +1083,29 @@ describe.skipIf(process.platform !== "darwin")("native Messages helper binary wi
         if (st !== 0 || d.ok !== true) reject(new Error("fail"));
         else resolve(d.result);
       });
-      ch.stdin.end(JSON.stringify(req));
+      ch.stdin.end(js(req));
     });
-    await new NativeConnectionApplications({
-      platform: "darwin", messagesDatabasePath: f.dbPath,
+    await mkNat({
+      messagesDatabasePath: f.dbPath,
       runner: async (r) => {
         pReqs.push(r.action);
         return r.action === "probe" ? { authorized: true, accountReady: true } : realHelper(r);
       },
     }).probe("messages", {});
-    expect(pReqs).toEqual(["messages.probe_read", "probe"]);
-
+    eq(pReqs, ["messages.probe_read", "probe"]);
     const badDb = mkDb();
     badDb.db.exec("DROP TABLE chat_message_join");
     badDb.db.close();
-    await rej(badDb.exec("messages.list"), "connection_messages_schema_unsupported");
-    const miss = new NativeConnectionApplications({
-      platform: "darwin", binaryPath: binPath, messagesDatabasePath: path.join(f.stateDir, "absent.db"),
-    });
-    await rej(miss.execute("messages", {}, { kind: "app", action: "messages.list" }), "connection_messages_database_missing");
-
+    await rej(badDb.exec("messages.list"), "messages_schema_unsupported");
+    const miss = mkNat({ binaryPath: binPath, messagesDatabasePath: path.join(f.stateDir, "absent.db") });
+    await rej(miss.execute("messages", {}, appOp("messages.list")), "messages_database_missing");
     for (const receipt of ["not-json", '{"ok":true,"result":null}', '{"ok":false,"error":{"code":"unexpected"}}']) {
-      const d = useTempDir("kulo-rcpt-");
-      const fake = path.join(d, "h");
-      const js = path.join(d, "h.cjs");
-      const mk = path.join(d, "s");
-      fs.writeFileSync(js, `require('node:fs').writeFileSync(${JSON.stringify(mk)},'1');process.stdin.resume();process.stdin.on('end',()=>process.stdout.write(${JSON.stringify(receipt)}));\n`);
-      fs.writeFileSync(fake, `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' '${js.replaceAll("'", "'\\''")}'\n`, { mode: 0o700 });
-      const na = new NativeConnectionApplications({ stateDir: d, platform: "darwin", binaryPath: fake });
-      await rej(
-        na.execute("mail", {}, { kind: "app", action: "mail.send", params: { to: ["a@e.test"], subject: "S", body: "B" } }),
-        "connection_app_delivery_unknown",
-      );
-      expect(fs.readFileSync(mk, "utf8")).toBe("1");
+      const d = useTempDir("krc-");
+      const [fake, jsF, mk] = [path.join(d, "h"), path.join(d, "h.cjs"), path.join(d, "s")];
+      writeFile(jsF, `require('node:fs').writeFileSync(${js(mk)},'1');process.stdin.resume();process.stdin.on('end',()=>process.stdout.write(${js(receipt)}));\n`);
+      fs.writeFileSync(fake, `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' '${jsF.replaceAll("'", "'\\''")}'\n`, { mode: 0o700 });
+      await rej(mkNat({ stateDir: d, binaryPath: fake }).execute("mail", {}, appOp("mail.send", { to: ["a@e.test"], subject: "S", body: "B" })), "app_delivery_unknown");
+      eq(fs.readFileSync(mk, "utf8"), "1");
     }
   });
 });

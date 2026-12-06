@@ -5,8 +5,9 @@ import { BACKGROUND_CONTEXT as ctx, withAbortSignal } from "@earendil-works/chor
 import { Harness, createRegistry, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { ChatAttachment, MediaJobSource, VoiceSettingsInput, VoiceSnapshot } from "@kulo/protocol";
+import { makeApiKeyCred } from "./helpers/domain-fixtures.js";
 import { createScriptedModels } from "./helpers/hub-harness.js";
-import { autoCleanup, registerCleanup, useTempDir } from "./helpers/temp-env.js";
+import { autoCleanup, createDeferred, registerCleanup, useTempDir, writeFile } from "./helpers/temp-env.js";
 import { FileCredentialStore } from "../packages/hub/src/providers.js";
 import { KuloVoiceDoc, KuloVoiceService, VoiceError, type KuloVoiceOptions, type VoiceAsrEngine } from "../packages/hub/src/voice-service.js";
 import { LocalVoiceAsr, type LocalVoiceAsrOptions, type LocalVoiceAsrStatus, type VoiceAsrProcessRunner } from "../packages/hub/src/voice-asr.js";
@@ -14,15 +15,13 @@ import { MAX_VOICE_TTS_TEXT, synthesizeVoice, type VoiceSynthesisConfig } from "
 import { createVoiceToolsExtension, KuloSpeechGenerationsDoc } from "../packages/hub/src/tools-voice.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 
-const KEY = "synthetic-voice-key";
+const KEY = "syn-k";
 const OA = "api-openai";
 const FA = "api-fish-audio";
-const BASE = "https://newapi.example.com/v1";
+const BASE = "https://n.test/v1";
 const FISH_URL = "https://api.fish.audio/v1/tts";
 const GEM_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
-const ASR_URL =
-  "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" +
-  "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2";
+const ASR_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2";
 const MP3 = Buffer.from([0x49, 0x44, 0x33, 0x04, 0, 0, 0, 0]);
 const WAV = Buffer.from("UklGRigAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQQAAAAAAAAA", "base64");
 const WAV_OUT = { bytes: WAV, mimeType: "audio/wav" as const };
@@ -33,23 +32,20 @@ const TTS = { ...TTS_CFG, enabled: true, apiKey: KEY } as const;
 const CALL = { enabled: true, provider: "openai", modelId: "gpt-live-1", voice: "marin", apiKey: KEY } as const;
 const WORKER = { ticketId: "T-0001", runEpoch: 1 };
 
+const oc = (o: Record<string, unknown>) => expect.objectContaining(o);
+const wf = vi.waitFor;
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const match = (a: unknown, b: unknown) => expect(a).toMatchObject(b as Record<string, unknown>);
 const jRes = (b: unknown, init?: ResponseInit) => new Response(JSON.stringify(b), { headers: { "content-type": "application/json" }, ...init });
 const miniRes = () => jRes({ base_resp: { status_code: 0 }, data: { audio: MP3.toString("hex") } });
 const mp3Res = () => new Response(MP3, { status: 200, headers: { "content-type": "audio/mpeg" } });
 const mkF = (fn: typeof fetch) => vi.fn<typeof fetch>(fn);
 const rej = (p: Promise<unknown>, patch: Record<string, unknown>) => expect(p).rejects.toMatchObject(patch);
-const rejCode = (p: Promise<unknown>, code: string, extra?: Record<string, unknown>) => rej(p, { code, ...extra });
+const rejC = (p: Promise<unknown>, code: string, extra?: Record<string, unknown>) => rej(p, { code, ...extra });
 const errOf = (p: Promise<unknown>) => p.catch((e: unknown) => e);
 const noKey = (v: unknown, s = KEY) => expect(typeof v === "string" ? v : JSON.stringify(v)).not.toContain(s);
-const asrEmpty = (d: string) => expect(fs.readdirSync(path.join(d, "voice", "asr"))).toEqual([]);
-const nCalls = (fn: { mock: { calls: unknown[] } }) => fn.mock.calls.length;
-const defer = () => {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-};
+const asrEmpty = (d: string) => eq(fs.readdirSync(path.join(d, "voice", "asr")), []);
+const nC = (fn: { mock: { calls: unknown[] } }) => fn.mock.calls.length;
 const abortable = (sig: AbortSignal, onStart: () => void) => {
   onStart();
   return new Promise<never>((_r, reject) => {
@@ -67,7 +63,7 @@ const mkRun = (text: string, onDec?: () => void): VoiceAsrProcessRunner => async
 
 afterEach(() => vi.restoreAllMocks());
 
-async function openHarness(dir: string) {
+async function openH(dir: string) {
   const { models, providerId, modelId } = createScriptedModels({ provider: "voice-test", modelId: "test" });
   const h = await Harness.open(await openNodeSqliteStorage(path.join(dir, "state.sqlite")), { models, registry: createRegistry() }, ctx);
   await h.root(ctx, { agent: { model: { provider: providerId, modelId } } });
@@ -76,36 +72,25 @@ async function openHarness(dir: string) {
 
 async function mkSvc(opts: Partial<KuloVoiceOptions> & { dir?: string, asr?: VoiceAsrEngine } = {}) {
   const dir = opts.dir ?? useTempDir("kulo-vs-");
-  const { h, close } = await openHarness(dir);
+  const { h, close } = await openH(dir);
   const creds = new FileCredentialStore(path.join(dir, "credentials.json"));
-  const asr = opts.asr ?? {
-    status: vi.fn(() => ({ status: "unprepared" as const })),
-    prepare: vi.fn(async () => undefined),
-    transcribe: vi.fn(async () => "识别结果。"),
-    close: vi.fn(),
-  };
+  const asr = opts.asr ?? { status: vi.fn(() => ({ status: "unprepared" as const })), prepare: vi.fn(async () => undefined), transcribe: vi.fn(async () => "ok"), close: vi.fn() };
   const probe = opts.probe ?? vi.fn(async () => undefined);
-  const svc = new KuloVoiceService({
-    harness: h, credentials: creds, asr, onChanged: vi.fn(), probe,
-    fetch: opts.fetch, resolveModel: opts.resolveModel, now: () => 1000,
-  });
+  const svc = new KuloVoiceService({ harness: h, credentials: creds, asr, onChanged: vi.fn(), probe, fetch: opts.fetch, resolveModel: opts.resolveModel, now: () => 1000 });
   await svc.initialize({ prepareAsr: false });
   const cfg = (rev: number, patch: Omit<VoiceSettingsInput, "expectedRevision">) => svc.configure({ expectedRevision: rev, ...patch });
-  return { dir, h, creds, asr, svc, probe, cfg, close };
+  return { dir, h, creds, asr, svc, probe, cfg, snap: () => svc.snapshot(), doc: () => h.snapshot(KuloVoiceDoc, ctx), close };
 }
 
 function mkAsr(opts: Partial<LocalVoiceAsrOptions> = {}, withAudio = false) {
   const dir = useTempDir("kulo-asr-");
   const statuses: LocalVoiceAsrStatus[] = [];
-  const svc = new LocalVoiceAsr({
-    stateDir: dir, ffmpegPath: withAudio ? "/test/ffmpeg" : process.execPath,
-    onStatus: (s) => statuses.push(s), ...opts,
-  });
+  const svc = new LocalVoiceAsr({ stateDir: dir, ffmpegPath: withAudio ? "/test/ffmpeg" : process.execPath, onStatus: (s) => statuses.push(s), ...opts });
   registerCleanup(() => svc.close());
   const audio = path.join(dir, "voice.webm");
   if (withAudio) {
     fs.mkdirSync(path.join(dir, "voice", "asr"), { recursive: true });
-    fs.writeFileSync(audio, "audio");
+    writeFile(audio, "audio");
     vi.spyOn(svc, "prepare").mockResolvedValue();
   }
   return { svc, dir, statuses, audio };
@@ -113,7 +98,7 @@ function mkAsr(opts: Partial<LocalVoiceAsrOptions> = {}, withAudio = false) {
 
 async function mkTools() {
   const dir = useTempDir("kulo-vt-");
-  const { h } = await openHarness(dir);
+  const { h } = await openH(dir);
   const up = new KuloUploadStore(path.join(dir, "uploads"));
   const src: MediaJobSource = { conversationId: 1, topicId: "root" };
   const set = { tts: { enabled: true, hasCredential: true } } as VoiceSnapshot;
@@ -128,46 +113,36 @@ async function mkTools() {
     if (!pubs.has(a.id)) pubs.set(a.id, { asset: structuredClone(a), source: structuredClone(s), callId: id });
   });
   const api = { conversationId: 1, callId: "vt-1", snapshot: h.snapshot.bind(h), commit: h.commit.bind(h) } as unknown as ToolExecutionApi;
-  const ext = () => createVoiceToolsExtension({
-    service: () => service, uploads: () => up, scope: async () => structuredClone(src), assertActive, publish: pub,
-  });
+  const ext = () => createVoiceToolsExtension({ service: () => service, uploads: () => up, scope: async () => structuredClone(src), assertActive, publish: pub });
   const init = ext();
-  const run = (text = "你好，Kulo。", sel = init, a = api, c = ctx) => sel.tools![0]!.execute({ text }, a, c);
-  const op = async () => Object.values((await h.snapshot(KuloSpeechGenerationsDoc, ctx))!.operations)[0]!;
-  const delay = (g = defer()) => {
-    synth.mockImplementationOnce(async () => {
-      await g.promise;
-      return WAV_OUT;
-    });
-    return g;
+  const run = (text = "hi", sel = init, a = api, c = ctx) => sel.tools![0]!.execute({ text }, a, c);
+  const onSynth = (fn: () => unknown) => synth.mockImplementationOnce(async () => (await fn(), WAV_OUT));
+  const delay = (g = createDeferred()) => (onSynth(() => g.promise), g);
+  return {
+    h, up, src, set, synth, assertActive, pub, pubs, api, ext, init, run, onSynth, delay,
+    replay: (a = api) => run(undefined, ext(), a),
+    doc: () => h.snapshot(KuloSpeechGenerationsDoc, ctx),
+    op: async () => Object.values((await h.snapshot(KuloSpeechGenerationsDoc, ctx))!.operations)[0]!,
+    revoke: () => {
+      ok = false;
+    },
+    counts: () => [nC(synth), nC(pub)],
   };
-  const revoke = () => {
-    ok = false;
-  };
-  return { h, up, src, set, synth, assertActive, pub, pubs, api, ext, init, run, op, delay, revoke };
 }
 
-describe("voice settings and capability isolation", () => {
-  it("defaults empty models, enforces selection, migrates defaults, and syncs bindings", async () => {
+describe("voice settings and isolation", () => {
+  it("defaults empty models, enforces selection, migrates, and syncs bindings", async () => {
     const f = await mkSvc();
-    const s0 = await f.svc.snapshot();
-    expect(s0).toMatchObject({
-      revision: 0, asr: { enabled: true, status: "unprepared" },
-      tts: { ...EMPTY, speed: "normal", hasCredential: false },
-      call: { ...EMPTY, hasCredential: false, status: "unverified" },
-    });
-    expect([s0.tts.provider, s0.call.provider, nCalls(f.asr.prepare)]).toEqual([undefined, undefined, 0]);
+    const s0 = await f.snap();
+    match(s0, { revision: 0, asr: { enabled: true, status: "unprepared" }, tts: { ...EMPTY, speed: "normal", hasCredential: false }, call: { ...EMPTY, hasCredential: false, status: "unverified" } });
+    eq([s0.tts.provider, s0.call.provider, nC(f.asr.prepare)], [undefined, undefined, 0]);
     await f.svc.initialize();
-    await vi.waitFor(() => expect(f.asr.prepare).toHaveBeenCalledTimes(1));
+    await wf(() => expect(f.asr.prepare).toHaveBeenCalledTimes(1));
 
     for (const p of [
-      f.cfg(0, { tts: { ...EMPTY, enabled: true, speed: "normal" } }),
-      f.cfg(0, { call: { ...EMPTY, enabled: true } }),
-      f.svc.synthesize("试听", undefined, { preview: true }),
-      f.svc.liveConfig({ allowDisabled: true }),
-    ]) {
-      await rejCode(p, "voice_model_required", { status: 409 });
-    }
+      f.cfg(0, { tts: { ...EMPTY, enabled: true, speed: "normal" } }), f.cfg(0, { call: { ...EMPTY, enabled: true } }),
+      f.svc.synthesize("a", undefined, { preview: true }), f.svc.liveConfig({ allowDisabled: true }),
+    ]) await rejC(p, "voice_model_required", { status: 409 });
 
     await f.h.commit(async (tx) => {
       const doc = await tx.doc(KuloVoiceDoc);
@@ -176,68 +151,65 @@ describe("voice settings and capability isolation", () => {
       doc.call = { enabled: false, provider: "openai", modelId: "gpt-live-1", voice: "marin", status: "unverified" };
     }, ctx);
     await f.svc.initialize({ prepareAsr: false });
-    const mig = await f.svc.snapshot();
-    expect(mig).toMatchObject({ tts: { ...EMPTY, speed: "fast" }, call: EMPTY });
-    expect([mig.tts.provider, mig.call.provider]).toEqual([undefined, undefined]);
+    const mig = await f.snap();
+    match(mig, { tts: { ...EMPTY, speed: "fast" }, call: EMPTY });
+    eq([mig.tts.provider, mig.call.provider], [undefined, undefined]);
 
     expect(await f.svc.syncProviderModels([
       { purpose: "tts", providerId: "api-u", modelId: "t0", protocolAdapter: "openai-speech", voices: ["echo"], authenticated: false },
       { purpose: "tts", providerId: "api-a", modelId: "t1", protocolAdapter: "openai-speech", voices: ["nova", "alloy"], authenticated: true },
       { purpose: "live", providerId: "api-a", modelId: "l1", protocolAdapter: "openai-realtime", voices: ["marin"], authenticated: true },
     ])).toBe(true);
-    expect(await f.svc.snapshot()).toMatchObject({
+    match(await f.snap(), {
       tts: { enabled: false, provider: "openai", providerId: "api-a", modelId: "t1", voice: "nova" },
       call: { enabled: false, provider: "openai", providerId: "api-a", modelId: "l1", voice: "marin" },
     });
     expect(await f.svc.syncProviderModels([])).toBe(true);
-    const cl = await f.svc.snapshot();
-    expect(cl).toMatchObject({ tts: EMPTY, call: EMPTY });
-    expect([cl.tts.providerId, cl.call.providerId]).toEqual([undefined, undefined]);
+    const cl = await f.snap();
+    match(cl, { tts: EMPTY, call: EMPTY });
+    eq([cl.tts.providerId, cl.call.providerId], [undefined, undefined]);
   });
 
-  it("persists without leaks across reopen, keeps blank-edit keys, and isolates origins", async () => {
+  it("persists without leaks across reopen, keeps blank-edit keys, isolates origins", async () => {
     const f = await mkSvc();
-    await f.creds.modify("api-google-vertex", async () => ({ type: "api_key", key: "main-key" }));
+    await f.creds.modify("api-google-vertex", async () => makeApiKeyCred("main-k"));
     const saved = await f.cfg(0, { tts: TTS, call: CALL });
-    expect(saved).toMatchObject({ revision: 1, tts: { hasCredential: true }, call: { hasCredential: true } });
+    match(saved, { revision: 1, tts: { hasCredential: true }, call: { hasCredential: true } });
     noKey(saved);
-    noKey(await f.h.snapshot(KuloVoiceDoc, ctx));
+    noKey(await f.doc());
     const live = { provider: "openai", modelId: "gpt-live-1", voice: "marin", apiKey: KEY };
-    expect(await f.svc.liveConfig()).toEqual(live);
+    eq(await f.svc.liveConfig(), live);
     await f.close();
 
     const r = await mkSvc({ dir: f.dir });
-    expect(await r.svc.snapshot()).toEqual(saved);
-    expect(await r.svc.liveConfig()).toEqual(live);
-    expect(await r.creds.read("api-google-vertex")).toMatchObject({ type: "api_key", key: "main-key" });
-    expect((await r.svc.probeCall()).call.status).toBe("ready");
-    const blank = await r.cfg(1, { call: { ...CALL, apiKey: "", enabled: false } });
-    expect(blank.call).toMatchObject({ enabled: false, hasCredential: true, status: "ready" });
-    await rejCode(r.cfg(1, { asr: { enabled: false } }), "voice_revision_conflict", { status: 409 });
-    await rejCode(r.svc.liveConfig(), "voice_call_disabled");
-    expect(await r.svc.liveConfig({ allowDisabled: true })).toMatchObject({ apiKey: KEY });
+    eq([await r.snap(), await r.svc.liveConfig()], [saved, live]);
+    match(await r.creds.read("api-google-vertex"), { type: "api_key", key: "main-k" });
+    eq((await r.svc.probeCall()).call.status, "ready");
+    match((await r.cfg(1, { call: { ...CALL, apiKey: "", enabled: false } })).call, { enabled: false, hasCredential: true, status: "ready" });
+    await rejC(r.cfg(1, { asr: { enabled: false } }), "voice_revision_conflict", { status: 409 });
+    await rejC(r.svc.liveConfig(), "voice_call_disabled");
+    match(await r.svc.liveConfig({ allowDisabled: true }), { apiKey: KEY });
 
     const vx = { ...CALL, provider: "vertex" as const, modelId: "gemini-3.8-live", voice: "Kore", apiKey: "" };
-    await rejCode(r.cfg(2, { call: vx }), "voice_credential_required");
-    expect((await r.svc.snapshot()).call.provider).toBe("openai");
-    const sw = await r.cfg(2, { call: { ...vx, enabled: false } });
-    expect(sw).toMatchObject({ call: { provider: "vertex", hasCredential: false, status: "unverified" }, tts: { hasCredential: true } });
+    await rejC(r.cfg(2, { call: vx }), "voice_credential_required");
+    eq((await r.snap()).call.provider, "openai");
+    match(await r.cfg(2, { call: { ...vx, enabled: false } }), { call: { provider: "vertex", hasCredential: false, status: "unverified" }, tts: { hasCredential: true } });
     expect(await r.creds.list()).toHaveLength(2);
-    await rejCode(r.svc.liveConfig({ allowDisabled: true }), "voice_credential_required");
+    await rejC(r.svc.liveConfig({ allowDisabled: true }), "voice_credential_required");
 
     const g = await mkSvc();
     await g.cfg(0, { call: CALL, tts: TTS });
-    const doc = (await g.h.snapshot(KuloVoiceDoc, ctx))!;
+    const doc = (await g.doc())!;
     for (const ref of [doc.tts.credentialRef!, doc.call.credentialRef!]) {
-      await g.creds.modify(ref, async () => ({ type: "api_key", key: KEY, env: { KULO_API_KEY_ORIGIN: "https://other.example" } }));
+      await g.creds.modify(ref, async () => makeApiKeyCred(KEY, { KULO_API_KEY_ORIGIN: "https://other.test" }));
     }
-    expect(await g.svc.snapshot()).toMatchObject({ tts: { hasCredential: false }, call: { hasCredential: false } });
-    await rejCode(g.svc.synthesize("hi"), "voice_credential_required");
-    await rejCode(g.svc.liveConfig(), "voice_credential_required");
+    match(await g.snap(), { tts: { hasCredential: false }, call: { hasCredential: false } });
+    await rejC(g.svc.synthesize("hi"), "voice_credential_required");
+    await rejC(g.svc.liveConfig(), "voice_credential_required");
     expect(g.probe).not.toHaveBeenCalled();
   });
 
-  it("validates inputs, rolls back write errors, serializes races, and gates ASR/TTS/probes", async () => {
+  it("validates inputs, rolls back errors, serializes races, gates ASR/TTS/probes", async () => {
     const f = await mkSvc({ fetch: mkF(async () => miniRes()) });
     const mod = vi.spyOn(f.creds, "modify");
     const bad: Array<[Omit<VoiceSettingsInput, "expectedRevision">, string]> = [
@@ -246,61 +218,61 @@ describe("voice settings and capability isolation", () => {
       [{ tts: { ...TTS, provider: "__proto__" as never } }, "invalid_voice_settings"],
       [{ call: { ...CALL, provider: ["gemini"] as never } }, "invalid_voice_settings"],
     ];
-    for (const [patch, code] of bad) await rejCode(f.cfg(0, patch), code);
+    for (const [patch, code] of bad) await rejC(f.cfg(0, patch), code);
     expect(mod).not.toHaveBeenCalled();
 
     mod.mockRejectedValueOnce(new Error(`write failed ${KEY}`));
     const wErr = await errOf(f.cfg(0, { asr: { enabled: false }, call: CALL }));
-    expect(wErr).toMatchObject({ code: "voice_credential_write_failed" });
+    match(wErr, { code: "voice_credential_write_failed" });
     noKey(String(wErr));
-    expect(await f.svc.snapshot()).toMatchObject({ revision: 0, asr: { enabled: true }, call: { enabled: false, hasCredential: false } });
-    expect((await f.h.snapshot(KuloVoiceDoc, ctx))?.cleanup).toEqual({});
+    match(await f.snap(), { revision: 0, asr: { enabled: true }, call: { enabled: false, hasCredential: false } });
+    eq((await f.doc())?.cleanup, {});
 
     const race = await Promise.allSettled([f.cfg(0, { call: CALL }), f.cfg(0, { tts: TTS })]);
-    expect([race[0]?.status, race[1]]).toEqual(["fulfilled", expect.objectContaining({ status: "rejected", reason: expect.objectContaining({ code: "voice_revision_conflict" }) })]);
-    expect(await f.creds.list()).toHaveLength(1);
+    eq([race[0]?.status, race[1], (await f.creds.list()).length], ["fulfilled", oc({ status: "rejected", reason: oc({ code: "voice_revision_conflict" }) }), 1]);
 
-    expect(await f.svc.transcribe("/managed/a.webm")).toBe("识别结果。");
+    eq(await f.svc.transcribe("/managed/a.webm"), "ok");
     expect(f.asr.transcribe).toHaveBeenCalledWith("/managed/a.webm", undefined);
     await f.cfg(1, { asr: { enabled: false } });
-    await rejCode(f.svc.transcribe("/managed/a.webm"), "voice_asr_disabled");
-    await rejCode(f.svc.prepareAsr(), "voice_asr_disabled");
-    await rejCode(f.svc.synthesize("hi"), "voice_tts_disabled");
+    for (const [p, c] of [
+      [f.svc.transcribe("/managed/a.webm"), "voice_asr_disabled"], [f.svc.prepareAsr(), "voice_asr_disabled"],
+      [f.svc.synthesize("hi"), "voice_tts_disabled"],
+    ] as const) await rejC(p, c);
     await f.cfg(2, { tts: { ...TTS, enabled: false } });
-    expect(await f.svc.synthesize("试听", undefined, { preview: true })).toMatchObject({ mimeType: "audio/mpeg" });
-    await rejCode(f.svc.synthesize("普通"), "voice_tts_disabled");
+    match(await f.svc.synthesize("a", undefined, { preview: true }), { mimeType: "audio/mpeg" });
+    await rejC(f.svc.synthesize("a"), "voice_tts_disabled");
     await f.cfg(3, { tts: TTS });
-    expect(await f.svc.synthesize("你好")).toMatchObject({ mimeType: "audio/mpeg" });
+    match(await f.svc.synthesize("a"), { mimeType: "audio/mpeg" });
 
     const fail = await mkSvc({
-      asr: { status: () => ({ status: "unprepared" }), prepare: async () => Promise.reject(new Error("模型准备失败")), transcribe: vi.fn(), close: vi.fn() },
+      asr: { status: () => ({ status: "unprepared" }), prepare: async () => Promise.reject(new Error("prep fail")), transcribe: vi.fn(), close: vi.fn() },
       probe: async () => Promise.reject(new Error(`rejected ${KEY}`)),
     });
-    await rejCode(fail.svc.prepareAsr(), "voice_asr_prepare_failed");
-    expect((await fail.svc.snapshot()).asr).toMatchObject({ status: "error", error: "模型准备失败" });
+    await rejC(fail.svc.prepareAsr(), "voice_asr_prepare_failed");
+    match((await fail.snap()).asr, { status: "error", error: "prep fail" });
     await fail.cfg(0, { call: { ...CALL, enabled: false } });
     const pr = await fail.svc.probeCall();
-    expect(pr).toMatchObject({ revision: 1, call: { status: "error", lastCheckedAt: 1000 } });
+    match(pr, { revision: 1, call: { status: "error", lastCheckedAt: 1000 } });
     noKey(pr.call.error);
-    noKey(await fail.h.snapshot(KuloVoiceDoc, ctx));
+    noKey(await fail.doc());
 
-    const gate = defer();
+    const gate = createDeferred();
     const probe = vi.fn(() => gate.promise);
     const sp = await mkSvc({ probe });
     await sp.cfg(0, { call: CALL });
     const chk = sp.svc.probeCall();
-    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
+    await wf(() => expect(probe).toHaveBeenCalledTimes(1));
     await sp.cfg(1, { call: { ...CALL, voice: "cedar", apiKey: "" } });
     gate.resolve();
-    expect((await chk).call).toMatchObject({ voice: "cedar", status: "unverified" });
+    match((await chk).call, { voice: "cedar", status: "unverified" });
   });
 
   it("resolves providerId-backed OpenAI ASR/TTS/Live and Fish Audio s3-pro-free", async () => {
     const sdkFetch = mkF(async (inp, init) => {
       const url = typeof inp === "string" ? inp : inp instanceof URL ? inp.href : inp.url;
-      expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${KEY}`);
+      eq(new Headers(init?.headers).get("authorization"), `Bearer ${KEY}`);
       if (url.endsWith("/audio/speech") || url === FISH_URL) return mp3Res();
-      return url.endsWith("/audio/transcriptions") ? jRes({ text: "SDK 转写成功" }) : new Response("404", { status: 404 });
+      return url.endsWith("/audio/transcriptions") ? jRes({ text: "sdk" }) : new Response("404", { status: 404 });
     });
     const probe = vi.fn(async () => undefined);
     const mk = (id: string, purpose: string, adapter: string, voices: string[]) => ({
@@ -315,110 +287,105 @@ describe("voice settings and capability isolation", () => {
     ]);
     const resolveModel = async (p: string, m: string) => map.get(`${p}::${m}`) as never;
     const f = await mkSvc({ fetch: sdkFetch, probe, resolveModel });
-    const saved = await f.cfg(0, {
+    match(await f.cfg(0, {
       asr: { enabled: true, source: "provider", providerId: OA, modelId: "gpt-4o-transcribe" },
       tts: { enabled: true, provider: "openai", providerId: OA, modelId: "gpt-4o-mini-tts", voice: "nova", speed: "fast" },
       call: { enabled: true, provider: "openai", providerId: OA, modelId: "gpt-4o-realtime-preview", voice: "marin" },
-    });
-    expect(saved).toMatchObject({
+    }), {
       asr: { source: "provider", status: "ready", hasCredential: true },
       tts: { modelId: "gpt-4o-mini-tts", voice: "nova", hasCredential: true },
       call: { modelId: "gpt-4o-realtime-preview", hasCredential: true },
     });
     const wavFile = path.join(f.dir, "t.wav");
-    fs.writeFileSync(wavFile, Buffer.from("RIFF....WAVEfmt "));
-    expect(await f.svc.transcribe(wavFile)).toBe("SDK 转写成功");
-    expect(await f.svc.synthesize("你好")).toEqual(MP3_OUT);
-    expect((await f.svc.probeCall()).call.status).toBe("ready");
-    expect(probe).toHaveBeenCalledWith(expect.objectContaining({
-      provider: "openai", baseUrl: BASE, modelId: "gpt-4o-realtime-preview", voice: "marin", apiKey: KEY,
-    }), expect.any(Object));
+    writeFile(wavFile, Buffer.from("RIFF....WAVEfmt "));
+    eq([await f.svc.transcribe(wavFile), await f.svc.synthesize("a"), (await f.svc.probeCall()).call.status], ["sdk", MP3_OUT, "ready"]);
+    expect(probe).toHaveBeenCalledWith(oc({ provider: "openai", baseUrl: BASE, modelId: "gpt-4o-realtime-preview", voice: "marin", apiKey: KEY }), expect.any(Object));
 
     const g = await mkSvc({ fetch: sdkFetch, resolveModel });
     const fishCfg = { provider: "fish-audio" as const, providerId: FA, modelId: "s3-pro-free", voice: "default" };
     await g.svc.syncProviderModels([{ purpose: "tts", providerId: FA, modelId: "s3-pro-free", protocolAdapter: "fish-tts", preset: "fish-audio", voices: ["default"], authenticated: true }]);
-    const bound = await g.svc.snapshot();
-    expect(bound.tts).toMatchObject({ ...fishCfg, hasCredential: true });
+    const bound = await g.snap();
+    match(bound.tts, { ...fishCfg, hasCredential: true });
     await g.cfg(bound.revision, { tts: { ...fishCfg, enabled: true, speed: "normal" } });
-    expect(await g.svc.synthesize("你好 Fish")).toEqual(MP3_OUT);
-    expect([sdkFetch.mock.calls.at(-1)?.[0], (sdkFetch.mock.calls.at(-1)?.[1] as RequestInit).headers]).toEqual([FISH_URL, expect.objectContaining({ model: "s3-pro-free" })]);
+    eq(await g.svc.synthesize("hi"), MP3_OUT);
+    const last = sdkFetch.mock.calls.at(-1)!;
+    eq([last[0], (last[1] as RequestInit).headers], [FISH_URL, oc({ model: "s3-pro-free" })]);
   });
 });
 
-describe("Hub local speech resource preparation and decoding", () => {
+describe("Hub local ASR", () => {
   it("deduplicates prepare, rejects incomplete model, and cancels on close", async () => {
     const fetcher = mkF(async () => new Response("down", { status: 503 }));
     const f = mkAsr({ fetch: fetcher });
-    expect(f.svc.status()).toEqual({ status: "unprepared" });
+    eq(f.svc.status(), { status: "unprepared" });
     const res = await Promise.allSettled([f.svc.prepare(), f.svc.prepare(), f.svc.prepare()]);
-    expect(res.every((r) => r.status === "rejected")).toBe(true);
-    expect([nCalls(fetcher), String(fetcher.mock.calls[0]?.[0])]).toEqual([1, ASR_URL]);
-    expect(f.svc.status()).toMatchObject({ status: "error", error: expect.stringContaining("下载失败") });
-    await rejCode(f.svc.prepare(), "asr_download_failed");
-    expect([nCalls(fetcher), f.statuses.some((s) => s.status === "ready")]).toEqual([2, false]);
+    eq([res.every((r) => r.status === "rejected"), nC(fetcher), String(fetcher.mock.calls[0]?.[0])], [true, 1, ASR_URL]);
+    match(f.svc.status(), { status: "error", error: expect.stringContaining("下载失败") });
+    await rejC(f.svc.prepare(), "asr_download_failed");
+    eq([nC(fetcher), f.statuses.some((s) => s.status === "ready")], [2, false]);
     asrEmpty(f.dir);
 
     const mDir = useTempDir("kulo-asrm-");
-    fs.writeFileSync(path.join(mDir, "model.int8.onnx"), "incomplete");
+    const mFile = path.join(mDir, "model.int8.onnx");
+    writeFile(mFile, "incomplete");
     const noop = vi.fn<typeof fetch>();
-    await rejCode(mkAsr({ modelDirectory: mDir, fetch: noop }).svc.prepare(), "asr_model_invalid");
-    expect([fs.readFileSync(path.join(mDir, "model.int8.onnx"), "utf8"), nCalls(noop)]).toEqual(["incomplete", 0]);
+    await rejC(mkAsr({ modelDirectory: mDir, fetch: noop }).svc.prepare(), "asr_model_invalid");
+    eq([fs.readFileSync(mFile, "utf8"), nC(noop)], ["incomplete", 0]);
 
-    const started = defer();
+    const started = createDeferred();
     const c = mkAsr({ fetch: (_u, o) => abortable(o!.signal!, started.resolve) });
-    const p = rejCode(c.svc.prepare(), "asr_closed");
+    const p = rejC(c.svc.prepare(), "asr_closed");
     await started.promise;
     c.svc.close();
     await p;
-    await rejCode(c.svc.prepare(), "asr_closed");
+    await rejC(c.svc.prepare(), "asr_closed");
   });
 
   it.each([
-    ["origin", () => new Response(null, { status: 302, headers: { location: "https://untrusted.example.test/m" } }), "asr_download_origin"],
+    ["origin", () => new Response(null, { status: 302, headers: { location: "https://untrusted.test/m" } }), "asr_download_origin"],
     ["size", () => new Response("big", { headers: { "Content-Length": "999999999" } }), "asr_download_size"],
     ["checksum", () => new Response("corrupt"), "asr_model_checksum"],
   ])("rejects bad download %s", async (_l, res, code) => {
     const run = vi.fn<VoiceAsrProcessRunner>();
     const f = mkAsr({ fetch: mkF(async () => res()), run });
-    await rejCode(f.svc.prepare(), code);
+    await rejC(f.svc.prepare(), code);
     expect(run).not.toHaveBeenCalled();
     asrEmpty(f.dir);
   });
 
   it("decodes locally, recovers, rejects empty audio, and cancels queued/active runs", async () => {
-    const run = vi.fn(mkRun("  请整理报表。  "));
+    const run = vi.fn(mkRun("  ok  "));
     const f = mkAsr({ run }, true);
-    await expect(f.svc.transcribe(f.audio)).resolves.toBe("请整理报表。");
-    expect(run.mock.calls[0]![1]).toEqual(expect.arrayContaining(["-protocol_whitelist", "file,pipe", "-ac", "1", "-ar", "16000", "-f", "f32le"]));
-    expect([run.mock.calls[1]![1][1], run.mock.calls[1]![2].native]).toEqual(["--transcribe", true]);
+    await expect(f.svc.transcribe(f.audio)).resolves.toBe("ok");
+    eq(run.mock.calls[0]![1], expect.arrayContaining(["-protocol_whitelist", "file,pipe", "-ac", "1", "-ar", "16000", "-f", "f32le"]));
+    eq([run.mock.calls[1]![1][1], run.mock.calls[1]![2].native], ["--transcribe", true]);
     asrEmpty(f.dir);
 
     let failOnce = true;
     const fl = mkAsr({
-      run: vi.fn(mkRun("重试成功", () => {
+      run: vi.fn(mkRun("ok2", () => {
         if (!failOnce) return;
         failOnce = false;
         throw new Error("private");
       })),
     }, true);
-    await rejCode(fl.svc.transcribe(fl.audio), "asr_decode_failed", { message: "这段语音无法解码，请重新录制后重试。" });
-    await expect(fl.svc.transcribe(fl.audio)).resolves.toBe("重试成功");
+    await rejC(fl.svc.transcribe(fl.audio), "asr_decode_failed", { message: "这段语音无法解码，请重新录制后重试。" });
+    await expect(fl.svc.transcribe(fl.audio)).resolves.toBe("ok2");
 
     const eRun = vi.fn(mkRun(""));
     const em = mkAsr({ run: eRun }, true);
-    await rejCode(em.svc.transcribe(em.audio), "asr_no_speech");
+    await rejC(em.svc.transcribe(em.audio), "asr_no_speech");
     fs.truncateSync(em.audio, 0);
-    await rejCode(em.svc.transcribe(em.audio), "asr_invalid_audio");
+    await rejC(em.svc.transcribe(em.audio), "asr_invalid_audio");
     expect(eRun).toHaveBeenCalledTimes(2);
     asrEmpty(em.dir);
 
-    const st = defer();
-    const gt = defer();
+    const [st, gt] = [createDeferred(), createDeferred()];
     const qRun = vi.fn<VoiceAsrProcessRunner>(async (c, a) => {
       if (c === "/test/ffmpeg") return mkRun("")(c, a, { signal: new AbortController().signal, native: false });
       st.resolve();
       await gt.promise;
-      return JSON.stringify({ text: "第一条" });
+      return JSON.stringify({ text: "t1" });
     });
     const q = mkAsr({ run: qRun }, true);
     const first = q.svc.transcribe(q.audio);
@@ -428,10 +395,9 @@ describe("Hub local speech resource preparation and decoding", () => {
     qc.abort();
     await qe;
     gt.resolve();
-    await expect(first).resolves.toBe("第一条");
-    expect(qRun).toHaveBeenCalledTimes(2);
+    eq([await first, nC(qRun)], ["t1", 2]);
 
-    const ds = defer();
+    const ds = createDeferred();
     const aRun = vi.fn<VoiceAsrProcessRunner>((_c, _a, o) => abortable(o.signal, ds.resolve));
     const a = mkAsr({ run: aRun }, true);
     const ac = new AbortController();
@@ -439,70 +405,64 @@ describe("Hub local speech resource preparation and decoding", () => {
     await ds.promise;
     ac.abort();
     await ae;
-    await vi.waitFor(() => asrEmpty(a.dir));
+    await wf(() => asrEmpty(a.dir));
     expect(aRun).toHaveBeenCalledTimes(1);
   });
 });
 
-describe("official voice synthesis adapters", () => {
+describe("official TTS adapters", () => {
   const refId = "933563129e564b19a115bedd57b7406a";
+  const auth = { Authorization: `Bearer ${KEY}` };
+  const miniRow = (provider: "minimax-cn" | "minimax-global", host: string) => [
+    provider, { ...TTS_CFG, provider, speed: "fast" as const }, "a", miniRes, MP3_OUT, `https://${host}/v1/t2a_v2`, auth,
+    { model: TTS_CFG.modelId, text: "a", stream: false, output_format: "hex", voice_setting: { voice_id: TTS_CFG.voice, speed: 1.2 }, audio_setting: { format: "mp3", channel: 1 } },
+  ] as const;
+  const fishRow = (label: string, modelId: string, voice: string, speed: "fast" | "slow", text: string, ex: { baseUrl?: string, headers?: Record<string, string>, body?: Record<string, unknown> } = {}) => [
+    label, { provider: "fish-audio" as const, protocolAdapter: "fish-tts" as const, modelId, voice, speed, ...(ex.baseUrl ? { baseUrl: ex.baseUrl } : {}) },
+    text, mp3Res, MP3_OUT, FISH_URL, { ...auth, model: modelId, ...ex.headers },
+    { text, format: "mp3", mp3_bitrate: 128, prosody: { speed: speed === "fast" ? 1.2 : 0.85, volume: 0 }, ...ex.body },
+  ] as const;
+  const gemRes = () => jRes({ steps: [{ type: "user_input", content: [{ type: "audio", data: "ignored" }] }, { type: "model_output", content: [{ type: "audio", data: WAV.toString("base64"), mime_type: "audio/wav" }] }] });
+  const gemBody = {
+    model: "gemini-3.8-flash-tts", response_format: { type: "audio", mime_type: "audio/wav" },
+    generation_config: { speech_config: [{ voice: "Kore" }] },
+    input: [{ type: "user_input", content: [{ type: "text", text: "c", annotations: [{ type: "speech_metadata", style: "Speak slowly and clearly." }] }] }],
+  };
   it.each([
-    [
-      "minimax-cn", { ...TTS_CFG, provider: "minimax-cn" as const, speed: "fast" as const }, "你好。",
-      miniRes, MP3_OUT, "https://api.minimax.cn/v1/t2a_v2", { Authorization: `Bearer ${KEY}` },
-      { model: TTS_CFG.modelId, text: "你好。", stream: false, output_format: "hex", voice_setting: { voice_id: TTS_CFG.voice, speed: 1.2 }, audio_setting: { format: "mp3", channel: 1 } },
-    ],
-    [
-      "minimax-global", { ...TTS_CFG, provider: "minimax-global" as const, speed: "fast" as const }, "你好。",
-      miniRes, MP3_OUT, "https://api.minimax.io/v1/t2a_v2", { Authorization: `Bearer ${KEY}` },
-      { model: TTS_CFG.modelId, text: "你好。", stream: false, output_format: "hex", voice_setting: { voice_id: TTS_CFG.voice, speed: 1.2 }, audio_setting: { format: "mp3", channel: 1 } },
-    ],
-    [
-      "gemini", { provider: "gemini" as const, modelId: "gemini-3.8-flash-tts", voice: "Kore", speed: "slow" as const }, "请慢一点。",
-      () => jRes({ steps: [{ type: "user_input", content: [{ type: "audio", data: "ignored" }] }, { type: "model_output", content: [{ type: "audio", data: WAV.toString("base64"), mime_type: "audio/wav" }] }] }),
-      WAV_OUT, GEM_URL, { "x-goog-api-key": KEY },
-      { model: "gemini-3.8-flash-tts", response_format: { type: "audio", mime_type: "audio/wav" }, generation_config: { speech_config: [{ voice: "Kore" }] }, input: [{ type: "user_input", content: [{ type: "text", text: "请慢一点。", annotations: [{ type: "speech_metadata", style: "Speak slowly and clearly." }] }] }] },
-    ],
-    [
-      "fish-free", { provider: "fish-audio" as const, protocolAdapter: "fish-tts" as const, modelId: "s3-pro-free", voice: "default", speed: "fast" as const }, "免费。",
-      mp3Res, MP3_OUT, FISH_URL, { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json", model: "s3-pro-free" },
-      { text: "免费。", format: "mp3", mp3_bitrate: 128, prosody: { speed: 1.2, volume: 0 } },
-    ],
-    [
-      "fish-pro", { provider: "fish-audio" as const, protocolAdapter: "fish-tts" as const, baseUrl: "https://api.fish.audio/v1", modelId: "s3-pro", voice: refId, speed: "slow" as const }, "自定义。",
-      mp3Res, MP3_OUT, FISH_URL, { Authorization: `Bearer ${KEY}`, model: "s3-pro" },
-      { text: "自定义。", format: "mp3", mp3_bitrate: 128, prosody: { speed: 0.85, volume: 0 }, reference_id: refId },
-    ],
-  ])("synthesizes via %s adapter", async (label, cfg, text, mkRes, out, url, headers, body) => {
+    miniRow("minimax-cn", "api.minimax.cn"),
+    miniRow("minimax-global", "api.minimax.io"),
+    ["gemini", { provider: "gemini" as const, modelId: "gemini-3.8-flash-tts", voice: "Kore", speed: "slow" as const }, "c", gemRes, WAV_OUT, GEM_URL, { "x-goog-api-key": KEY }, gemBody],
+    fishRow("fish-free", "s3-pro-free", "default", "fast", "a", { headers: { "Content-Type": "application/json" } }),
+    fishRow("fish-pro", "s3-pro", refId, "slow", "b", { baseUrl: "https://api.fish.audio/v1", body: { reference_id: refId } }),
+  ])("synthesizes via %s", async (label, cfg, text, mkRes, out, url, headers, body) => {
     const f = mkF(async () => mkRes());
-    expect(await synthesizeVoice(cfg, KEY, text, { fetch: f })).toEqual(out);
-    expect(f.mock.calls[0]?.[0]).toBe(url);
-    const req = f.mock.calls[0]?.[1] as RequestInit;
-    expect(req.redirect).toBe("error");
-    expect(req.headers).toMatchObject(headers);
+    eq(await synthesizeVoice(cfg, KEY, text, { fetch: f }), out);
+    const [reqUrl, req] = [f.mock.calls[0]?.[0], f.mock.calls[0]?.[1] as RequestInit];
+    eq([reqUrl, req.redirect], [url, "error"]);
+    match(req.headers, headers);
     if (label === "gemini") expect(req.headers).not.toHaveProperty("Authorization");
     const parsed = JSON.parse(String(req.body));
-    expect(parsed).toMatchObject(body);
-    if (label === "fish-free") expect(["reference_id" in parsed, "latency" in parsed]).toEqual([false, false]);
+    match(parsed, body);
+    if (label === "fish-free") eq(["reference_id" in parsed, "latency" in parsed], [false, false]);
   });
 
-  it("validates inputs, size bounds, redaction, 402/403 errors, timeouts, and abort", async () => {
+  it("validates inputs, size bounds, redaction, 402/403, timeout, and abort", async () => {
     const noop = vi.fn();
-    await rej(synthesizeVoice({ ...TTS_CFG, provider: "https://other.example" as never }, KEY, "hi", { fetch: noop }), { status: 400 });
-    await rejCode(synthesizeVoice(TTS_CFG, `${KEY}\nX: 1`, "hi", { fetch: noop }), "voice_tts_missing_credential");
-    await rejCode(synthesizeVoice(TTS_CFG, KEY, "x".repeat(MAX_VOICE_TTS_TEXT + 1), { fetch: noop }), "invalid_voice_tts_text");
+    await rej(synthesizeVoice({ ...TTS_CFG, provider: "https://other.test" as never }, KEY, "hi", { fetch: noop }), { status: 400 });
+    await rejC(synthesizeVoice(TTS_CFG, `${KEY}\nX: 1`, "hi", { fetch: noop }), "voice_tts_missing_credential");
+    await rejC(synthesizeVoice(TTS_CFG, KEY, "x".repeat(MAX_VOICE_TTS_TEXT + 1), { fetch: noop }), "invalid_voice_tts_text");
     expect(noop).not.toHaveBeenCalled();
 
     const run = (fn: typeof fetch, o = {}, cfg = TTS_CFG) => synthesizeVoice(cfg, KEY, "hi", { fetch: mkF(fn), ...o });
-    await rejCode(run(async () => new Response("x", { headers: { "content-length": String(100 * 1024 * 1024) } })), "voice_tts_response_too_large");
+    await rejC(run(async () => new Response("x", { headers: { "content-length": String(100 * 1024 * 1024) } })), "voice_tts_response_too_large");
     noKey(String(await errOf(run(async () => Promise.reject(new Error(`failed ${KEY}`))))));
-    await rejCode(run(async () => new Response(KEY, { status: 403 })), "voice_tts_provider_error", { message: "语音合成认证失败，请检查 API Key。" });
+    await rejC(run(async () => new Response(KEY, { status: 403 })), "voice_tts_provider_error", { message: "语音合成认证失败，请检查 API Key。" });
     const qErr = await errOf(run(async () => new Response(KEY, { status: 402 }), {}, { provider: "fish-audio", modelId: "s3-pro", voice: "default", speed: "normal" }));
-    expect(qErr).toMatchObject({ code: "voice_tts_provider_error", message: "语音合成额度不足，请检查账户余额或切换至免费模型。" });
+    match(qErr, { code: "voice_tts_provider_error", message: "语音合成额度不足，请检查账户余额或切换至免费模型。" });
     noKey(String(qErr));
 
     const stall = async () => new Response(new ReadableStream({ start() {} }));
-    await rejCode(run(stall, { timeoutMs: 10 }), "voice_tts_timeout");
+    await rejC(run(stall, { timeoutMs: 10 }), "voice_tts_timeout");
     const ctl = new AbortController();
     const pend = run(stall, { signal: ctl.signal });
     ctl.abort(new DOMException("Stopped", "AbortError"));
@@ -510,7 +470,7 @@ describe("official voice synthesis adapters", () => {
   });
 
   it.each([
-    [1008, MP3.toString("hex")], [0, "00f"], [0, "00gg"], [0, "00000000"], [0, "https://untrusted.example/audio"],
+    [1008, MP3.toString("hex")], [0, "00f"], [0, "00gg"], [0, "00000000"], [0, "https://untrusted.test/audio"],
   ] as const)("refuses malformed MiniMax body %#", async (code, audio) => {
     const f = mkF(async () => jRes({ base_resp: { status_code: code, status_msg: KEY }, data: { audio } }));
     const err = await errOf(synthesizeVoice(TTS_CFG, KEY, "hi", { fetch: f }));
@@ -521,54 +481,53 @@ describe("official voice synthesis adapters", () => {
 });
 
 describe("speech generation tool", () => {
-  it("publishes managed audio with callId, replays receipt, and deduplicates concurrent calls", async () => {
+  const idOf = (r: { details: unknown }) => (r.details as { assetId: string }).assetId;
+
+  it("publishes managed audio, replays receipt, and deduplicates concurrent calls", async () => {
     const f = await mkTools();
-    expect(f.init.tools?.map((t) => t.name)).toEqual(["kulo_synthesize_speech"]);
+    eq(f.init.tools?.map((t) => t.name), ["kulo_synthesize_speech"]);
     const api = { ...f.api, callId: "main-call" };
     const r1 = await f.run(undefined, f.init, api);
-    const { assetId } = r1.details as { assetId: string };
-    expect(r1.details).toMatchObject({ status: "published", reused: false });
-    expect(f.synth).toHaveBeenCalledWith("你好，Kulo。", undefined);
-    expect(f.pubs.get(assetId)).toMatchObject({ source: { conversationId: 1, topicId: "root" }, callId: api.callId });
+    const assetId = idOf(r1);
+    match(r1.details, { status: "published", reused: false });
+    expect(f.synth).toHaveBeenCalledWith("hi", undefined);
+    match(f.pubs.get(assetId), { source: { conversationId: 1, topicId: "root" }, callId: api.callId });
     const st = f.up.getUpload(assetId)!;
-    expect(f.up.readUploadBytes(st)).toEqual(WAV);
-    expect(st.record).toMatchObject({ ownerId: "agent:1", kind: "audio", mimeType: "audio/wav", presentation: "voice", referenceScopes: ["conversation:1"] });
+    eq(f.up.readUploadBytes(st), WAV);
+    match(st.record, { ownerId: "agent:1", kind: "audio", mimeType: "audio/wav", presentation: "voice", referenceScopes: ["conversation:1"] });
     expect(JSON.stringify(r1)).not.toMatch(/apiKey|credential|Authorization/);
     expect(f.assertActive.mock.calls.length).toBeGreaterThanOrEqual(4);
-    expect((await f.run(undefined, f.ext(), api)).details).toMatchObject({ status: "published", assetId, reused: true });
-    const metas = fs.readdirSync(f.up.dir).filter((n) => n.endsWith(".meta.json")).length;
-    expect([nCalls(f.pub), nCalls(f.synth), metas]).toEqual([1, 1, 1]);
+    match((await f.replay(api)).details, { status: "published", assetId, reused: true });
+    eq([...f.counts(), fs.readdirSync(f.up.dir).filter((n) => n.endsWith(".meta.json")).length], [1, 1, 1]);
 
     const g = await mkTools();
     const gt = g.delay();
     const [a, b] = [g.run(), g.run()];
-    await vi.waitFor(() => expect(g.synth).toHaveBeenCalledTimes(1));
+    await wf(() => expect(g.synth).toHaveBeenCalledTimes(1));
     gt.resolve();
     const [ra, rb] = await Promise.all([a, b]);
-    expect((ra.details as { assetId: string }).assetId).toBe((rb.details as { assetId: string }).assetId);
-    expect([rb.details, nCalls(g.pub)]).toEqual([expect.objectContaining({ reused: true }), 1]);
+    eq([idOf(ra), rb.details, nC(g.pub)], [idOf(rb), oc({ reused: true }), 1]);
   });
 
-  it("handles Worker pending_review, retries interrupted publish/commit, and refuses unknown calls", async () => {
+  it("Worker pending_review, interrupted publish/commit retries, and unknown calls", async () => {
     const f = await mkTools();
     Object.assign(f.src, WORKER);
-    const id = ((await f.run()).details as { assetId: string }).assetId;
-    expect(f.pubs.get(id)).toMatchObject({ source: WORKER, callId: f.api.callId });
-    expect((await f.run(undefined, f.ext())).details).toMatchObject({ status: "pending_review", assetId: id, reused: true });
-    expect([nCalls(f.synth), nCalls(f.pub)]).toEqual([1, 1]);
+    const id = idOf(await f.run());
+    match(f.pubs.get(id), { source: WORKER, callId: f.api.callId });
+    match((await f.replay()).details, { status: "pending_review", assetId: id, reused: true });
+    eq(f.counts(), [1, 1]);
 
     for (const worker of [false, true]) {
       const g = await mkTools();
       if (worker) Object.assign(g.src, WORKER);
       g.pub.mockRejectedValueOnce(new Error("interrupted"));
-      await rejCode(g.run(), "voice_speech_publication_failed");
+      await rejC(g.run(), "voice_speech_publication_failed");
       const before = await g.op();
-      expect(before).toMatchObject({ status: "generated", asset: { kind: "audio" } });
+      match(before, { status: "generated", asset: { kind: "audio" } });
       const want = worker ? "pending_review" : "published";
-      expect((await g.run(undefined, g.ext())).details).toMatchObject({ status: want, assetId: before.asset!.id, reused: true });
-      expect([(await g.op()).status, nCalls(g.synth), g.pubs.size]).toEqual([want, 1, 1]);
-      expect(g.up.readUploadBytes(g.up.getUpload(before.asset!.id)!)).toEqual(WAV);
-      expect(g.pub.mock.calls.map((c) => c[2])).toEqual([g.api.callId, g.api.callId]);
+      match((await g.replay()).details, { status: want, assetId: before.asset!.id, reused: true });
+      eq([(await g.op()).status, nC(g.synth), g.pubs.size], [want, 1, 1]);
+      eq([g.up.readUploadBytes(g.up.getUpload(before.asset!.id)!), g.pub.mock.calls.map((c) => c[2])], [WAV, [g.api.callId, g.api.callId]]);
     }
 
     const c = await mkTools();
@@ -578,15 +537,15 @@ describe("speech generation tool", () => {
       if (++n === 3) throw new Error("commit fail");
       return norm(...a);
     }) as ToolExecutionApi["commit"];
-    await rejCode(c.run(), "voice_speech_publication_failed");
-    expect((await c.run(undefined, c.ext())).details).toMatchObject({ status: "published", reused: true });
-    expect([nCalls(c.synth), c.pubs.size, c.pub.mock.calls.map((x) => x[2])]).toEqual([1, 1, [c.api.callId, c.api.callId]]);
+    await rejC(c.run(), "voice_speech_publication_failed");
+    match((await c.replay()).details, { status: "published", reused: true });
+    eq([nC(c.synth), c.pubs.size, c.pub.mock.calls.map((x) => x[2])], [1, 1, [c.api.callId, c.api.callId]]);
 
     const u = await mkTools();
     const gt = u.delay();
     const pend = u.run();
-    await vi.waitFor(() => expect(u.synth).toHaveBeenCalledTimes(1));
-    await rejCode(u.run(undefined, u.ext()), "voice_speech_submission_unknown");
+    await wf(() => expect(u.synth).toHaveBeenCalledTimes(1));
+    await rejC(u.replay(), "voice_speech_submission_unknown");
     expect(u.synth).toHaveBeenCalledTimes(1);
     gt.resolve();
     await pend;
@@ -601,47 +560,41 @@ describe("speech generation tool", () => {
   ])("blocks pre-flight %s without synthesizing", async (code, mutate) => {
     const f = await mkTools();
     mutate(f);
-    await rejCode(f.run(), code);
-    expect([nCalls(f.synth), nCalls(f.pub), await f.h.snapshot(KuloSpeechGenerationsDoc, ctx)]).toEqual([0, 0, undefined]);
+    await rejC(f.run(), code);
+    eq([...f.counts(), await f.doc()], [0, 0, undefined]);
   });
 
-  it("handles abort, mid-flight stop/disable, call conflict, missing asset, and secret redaction", async () => {
+  it("abort, mid-flight stop/disable, conflict, missing asset, and redaction", async () => {
     const ab = await mkTools();
     const ctl = new AbortController();
     ctl.abort();
     await expect(ab.run(undefined, ab.init, ab.api, withAbortSignal(ctl.signal, ctx))).rejects.toThrow();
-    expect([nCalls(ab.synth), nCalls(ab.pub)]).toEqual([0, 0]);
+    eq(ab.counts(), [0, 0]);
 
     const st = await mkTools();
     Object.assign(st.src, WORKER);
-    st.synth.mockImplementationOnce(async () => {
-      st.revoke();
-      return WAV_OUT;
-    });
-    await rejCode(st.run(), "voice_speech_scope_revoked");
-    expect([nCalls(st.pub), fs.existsSync(st.up.dir), (await st.op()).status]).toEqual([0, false, "failed"]);
+    st.onSynth(() => st.revoke());
+    await rejC(st.run(), "voice_speech_scope_revoked");
+    eq([nC(st.pub), fs.existsSync(st.up.dir), (await st.op()).status], [0, false, "failed"]);
 
     const dis = await mkTools();
-    dis.synth.mockImplementationOnce(async () => {
-      dis.set.tts.enabled = false;
-      return WAV_OUT;
-    });
-    await rejCode(dis.run(), "voice_tts_disabled");
+    dis.onSynth(() => (dis.set.tts.enabled = false));
+    await rejC(dis.run(), "voice_tts_disabled");
     expect(dis.pub).not.toHaveBeenCalled();
 
     const c = await mkTools();
     const r1 = await c.run();
-    await rejCode(c.run("other"), "voice_speech_call_conflict");
-    fs.unlinkSync(c.up.getUpload((r1.details as { assetId: string }).assetId)!.filePath);
-    await rejCode(c.run(), "voice_speech_asset_missing");
+    await rejC(c.run("other"), "voice_speech_call_conflict");
+    fs.unlinkSync(c.up.getUpload(idOf(r1))!.filePath);
+    await rejC(c.run(), "voice_speech_asset_missing");
     expect(c.synth).toHaveBeenCalledTimes(1);
 
     const lk = await mkTools();
-    const sec = "synthetic-provider-key";
+    const sec = "syn-prov-k";
     lk.synth.mockRejectedValueOnce(new Error(`network ${sec}`));
     noKey(String(await errOf(lk.run())), sec);
-    noKey(await lk.h.snapshot(KuloSpeechGenerationsDoc, ctx), sec);
-    await rejCode(lk.run(), "voice_speech_generation_failed");
+    noKey(await lk.doc(), sec);
+    await rejC(lk.run(), "voice_speech_generation_failed");
     expect(lk.synth).toHaveBeenCalledTimes(1);
   });
 });

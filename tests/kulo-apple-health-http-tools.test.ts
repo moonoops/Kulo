@@ -1,4 +1,4 @@
-import { createDecipheriv, randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { IncomingMessage, request as httpRequest } from "node:http";
@@ -19,22 +19,17 @@ import {
   type ToolHookCall, type ToolHooks, type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import {
-  CLUSTER_AUTH_HEADER, generateClusterNodeKeyMaterial, parseClusterAuthHeader,
-  verifyAndDecryptClusterEnvelope,
-} from "@kulo/env";
+import { verifyAndDecryptClusterEnvelope } from "@kulo/env";
 import {
   AppleHealthService, AssistantDoc, AssistantProactiveWakeService, CLUSTER_APNS_HEALTH_CAPABILITY,
-  ClusterSyncService, CoordinatorEventEntry, KuloStateDoc, KuloWorkingMemoryDoc, RecentWorkUpdateEntry,
-  SUPPORTED_STANDBY_SYNC_CAPABILITIES, StandbyReplicator, WorkerRelayEntry, buildContinuousFlushBatch,
-  classifyToolAction, createApnsRuntime, createHealthToolsExtension, createProactiveWakeBeforeToolHook,
+  CoordinatorEventEntry, KuloStateDoc, KuloWorkingMemoryDoc, RecentWorkUpdateEntry,
+  SUPPORTED_STANDBY_SYNC_CAPABILITIES, WorkerRelayEntry, buildContinuousFlushBatch,
+  classifyToolAction, createHealthToolsExtension, createProactiveWakeBeforeToolHook,
   finalizeToolActionMeta, readOnlyToolsForWakeSource, readReplicaState, sanitizeWatchRuleInput,
-  type ApnsRuntimeOptions, type ClusterSyncServiceOptions, type ExecuteProactiveWakeInput,
-  type ProactiveWakeHost,
+  type ExecuteProactiveWakeInput, type ProactiveWakeHost,
 } from "@kulo/hub";
 import * as P from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ApnsRelaySendInput } from "../packages/hub/src/apns-relay-sender.js";
 import { isGuardedAutonomousWakeEntry } from "../packages/hub/src/assistant-proactive-guard.js";
 import {
   NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as NEUTRAL_ZH,
@@ -75,10 +70,15 @@ import {
 import { createHealthWriteToolsExtension } from "../packages/hub/src/tools-health-write.js";
 import { formatMainSessionNotification } from "../packages/web/src/features/notifications/session-notification-format.js";
 import { getLanguage, setLanguage } from "../packages/web/src/kulo-i18n.js";
-import { makeHealthBatch, makeHealthBatchV2 } from "./helpers/domain-fixtures.js";
+import {
+  makeHealthBatch, makeHealthBatchV2, makePairedPeer, writeDevicesJson,
+} from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createHubFixture, toolTurn } from "./helpers/hub-harness.js";
-import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
+import {
+  createClusterSyncFixture, createNativePushFixture, makeApnsE2eeKey, makeApnsGrant, openPushPayload,
+} from "./helpers/push-harness.js";
+import { createDeferred as def, registerCleanup, TINY_PNG as PNG, useTempDir, withSqliteDb } from "./helpers/temp-env.js";
 
 const ROOT = "/api/assistant/health";
 const SYNC_URL = "/api/cluster/sync/";
@@ -94,10 +94,6 @@ const INJ = "CANARY_INJURY_SHOULDER_98123";
 const U_CAN = "PrivateXunjiFixture38472";
 const W_CAN = "PrivateTrainingFixture97283";
 const PUB = "OrdinaryChecklist799";
-const PNG = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=",
-  "base64",
-);
 const dayStr = (o = 0) => new Date(MID + o * DAY).toISOString().slice(0, 10);
 const disc = (q: string) => toolTurn("tool_search", { query: q, limit: 1 });
 const tRes = (ms: readonly Message[], id?: string) =>
@@ -117,23 +113,8 @@ const STATUS_SCHEMA = P.AppleHealthOwnerStatusSchema.extend({
   syncing: P.AppleHealthOwnerConfigSchema.shape.enabled.optional(),
 });
 
-function def<T>() {
-  let resolve!: (v: T) => void;
-  const promise = new Promise<T>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
-
 afterEach(() => {
   vi.restoreAllMocks();
-});
-
-const pairedPeer = (id: string, platform: "ios" | "watchos" | "android" | "desktop" | "ssh") => ({
-  id, name: id, kind: platform === "ssh" ? "ssh" : "reverse-ws", rootDir: "", pairedAt: Date.now(),
-  clientToken: randomUUID(), envToken: randomUUID(),
-  info: { platform, hostname: id, arch: "arm64", release: "26", cpu: "", memoryBytes: 0, ips: [] },
-  ...(["ios", "watchos", "android"].includes(platform) ? { mobile: { invitationId: randomUUID(), installationHash: "c".repeat(64) } } : {}),
 });
 
 type ReqOpts = {
@@ -154,14 +135,8 @@ type OpenOpts = {
   compaction?: boolean;
 };
 
-const seedDb = (fn: (db: DatabaseSync) => void) => (dir: string) => {
-  const db = new DatabaseSync(path.join(dir, "health.sqlite"));
-  try {
-    fn(db);
-  } finally {
-    db.close();
-  }
-};
+const seedDb = (fn: (db: DatabaseSync) => void) => (dir: string) =>
+  withSqliteDb(path.join(dir, "health.sqlite"), fn);
 
 async function openServer(opts: OpenOpts = {}) {
   const dir = useTempDir("kulo-health-http-");
@@ -169,14 +144,12 @@ async function openServer(opts: OpenOpts = {}) {
   fs.mkdirSync(stateDir, { mode: 0o700 });
   opts.prepare?.(stateDir);
   const peers = {
-    first: pairedPeer("device-first", "ios"), second: pairedPeer("device-second", "ios"),
-    watch: pairedPeer("device-watch", "watchos"), android: pairedPeer("device-android", "android"),
-    desktop: pairedPeer("device-desktop", "desktop"), ssh: pairedPeer("device-ssh", "ssh"),
-    revoked: pairedPeer("device-revoked", "ios"),
+    first: makePairedPeer("device-first", "ios"), second: makePairedPeer("device-second", "ios"),
+    watch: makePairedPeer("device-watch", "watchos"), android: makePairedPeer("device-android", "android"),
+    desktop: makePairedPeer("device-desktop", "desktop"), ssh: makePairedPeer("device-ssh", "ssh"),
+    revoked: makePairedPeer("device-revoked", "ios"),
   };
-  fs.writeFileSync(path.join(stateDir, "devices.json"), JSON.stringify({
-    version: 1, enabled: true, hubId: randomUUID(), devices: Object.values(peers), revokedIds: [peers.revoked.id],
-  }), { mode: 0o600 });
+  writeDevicesJson(stateDir, Object.values(peers), [peers.revoked.id]);
   let connHdr: string | undefined;
   const connSpy = vi.spyOn(MobileConnector.prototype, "ensure").mockImplementation(async function (this: MobileConnector) {
     connHdr = this.token;
@@ -307,51 +280,33 @@ async function checkHistoryFlush(s: Awaited<ReturnType<typeof openServer>>, conv
   expect((await s.hub.history.search(Number(conv.id), { query: pub })).matches.length).toBeGreaterThan(0);
   const privEnt = ents.find((e) => JSON.stringify(e).includes(secs[0]!));
   if (privEnt) await expect(s.hub.history.read(Number(conv.id), { entryId: Number(privEnt.id) })).rejects.toMatchObject({ status: 404 });
-  const idx = new DatabaseSync(path.join(s.stateDir, "conversation-history.sqlite"), { readOnly: true });
-  try {
+  for (const sec of secs) {
+    expect(JSON.stringify(fl.items)).not.toContain(sec);
+    expect((await s.hub.history.search(Number(conv.id), { query: sec })).matches).toEqual([]);
+  }
+  withSqliteDb(path.join(s.stateDir, "conversation-history.sqlite"), (idx) => {
     for (const sec of secs) {
-      expect(JSON.stringify(fl.items)).not.toContain(sec);
-      expect((await s.hub.history.search(Number(conv.id), { query: sec })).matches).toEqual([]);
       expect(idx.prepare("SELECT count(*) n FROM history_search WHERE history_search MATCH ?").get(`"${sec}"`)?.n).toBe(0);
       expect(idx.prepare("SELECT count(*) n FROM history_entries WHERE instr(normalized,?)>0").get(sec.toLowerCase())?.n).toBe(0);
     }
-  } finally {
-    idx.close();
-  }
+  }, true);
   return fl.items.find((i) => i.text === pub)!.entryId;
 }
 
 describe("Apple Health encrypted standby replication", () => {
-  const pKeys = generateClusterNodeKeyMaterial();
-  const sKeys = generateClusterNodeKeyMaterial();
-
-  function setupReplica() {
-    const stateDir = useTempDir("kulo-health-replica-");
-    const primary = (over: Partial<ClusterSyncServiceOptions> = {}) => {
-      const s = new ClusterSyncService({
-        stateDir, getHubId: () => "test-hub", getPrimaryNodeId: () => "primary", getClusterEpoch: () => 1,
-        hasRemoteStandbys: () => true, getEffectiveIdentityDir: () => path.join(stateDir, "identity"),
-        readVaultEntries: async () => [], getSenderKeys: () => pKeys,
-        resolveStandbyPublicKey: () => sKeys.x25519PublicKey, notifySyncAvailable: () => {}, ...over,
-      });
-      registerCleanup(() => s.close());
-      return s;
-    };
-    return { stateDir, primary };
-  }
-
   it("enforces APNs/health capabilities, backup retry, private staging, epoch abort, and failover clear floor", async () => {
-    const r = setupReplica();
-    const wr = (rel: string, val: string) => fs.writeFileSync(path.join(r.stateDir, rel), val);
+    const r = await createClusterSyncFixture({ hubId: "test-hub", syncToken: "pair" });
+    const rDir = r.primary.hubStateDir;
+    const wr = (rel: string, val: string) => fs.writeFileSync(path.join(rDir, rel), val);
     wr("apns-config.json", "{}");
     wr("apns-devices.json", "{}");
-    const cache = path.join(r.stateDir, "cache");
+    const cache = path.join(rDir, "cache");
     fs.mkdirSync(path.join(cache, "health-import", "active"), { recursive: true });
     wr("cache/apns-runtime-state.json", "{}");
     wr("cache/health-import/active/input.xml", "<HealthData/>");
 
     let failMode: "none" | "throw" | "missing" = "none";
-    const s1 = r.primary({
+    const s1 = r.createService({
       getEffectiveIdentityDir: () => cache,
       backupSqliteDb: async (n) => {
         if (n === "health.sqlite" && failMode === "throw") throw new Error("backup I/O");
@@ -370,66 +325,46 @@ describe("Apple Health encrypted standby replication", () => {
     expect(s1.currentGeneration).toBe(m.generation);
     failMode = "none";
     expect((await s1.triggerBaseline())?.generation).toBe(m.generation + 1);
+    vi.restoreAllMocks();
 
-    const r4 = setupReplica();
-    const src = path.join(r4.stateDir, "health.sqlite");
-    seedDb((d) => d.exec("PRAGMA journal_mode=WAL; CREATE TABLE sync_meta(id INTEGER PRIMARY KEY,clear_epoch INTEGER,applied_clear_epoch INTEGER,cleared_at INTEGER,schema_version INTEGER); INSERT INTO sync_meta VALUES(1,2,2,123456,1);"))(r4.stateDir);
+    const r4 = await createClusterSyncFixture({ hubId: "test-hub", syncToken: "pair" });
+    const r4Dir = r4.primary.hubStateDir;
+    const src = path.join(r4Dir, "health.sqlite");
+    seedDb((d) => d.exec("PRAGMA journal_mode=WAL; CREATE TABLE sync_meta(id INTEGER PRIMARY KEY,clear_epoch INTEGER,applied_clear_epoch INTEGER,cleared_at INTEGER,schema_version INTEGER); INSERT INTO sync_meta VALUES(1,2,2,123456,1);"))(r4Dir);
     const badMeta = { clearTargetEpoch: 3, appliedClearEpoch: 3, clearedAt: 234567, schemaVersion: 1 };
-    await expect(r4.primary({ getHealthMeta: () => badMeta }).flushNow()).rejects.toThrow(/清除状态/);
-    const svc = r4.primary();
-    const manifest = await svc.flushNow();
+    await expect(r4.createService({ getHealthMeta: () => badMeta }).flushNow()).rejects.toThrow(/清除状态/);
+    const manifest = await r4.service.flushNow();
     const meta = manifest.healthMeta!;
-    const env = await svc.serveManifest("standby", "legacy-manifest");
+    const env = await r4.service.serveManifest("standby", "legacy-manifest");
     expect(() => verifyAndDecryptClusterEnvelope({
       envelope: env, expectedHubId: "test-hub", expectedMinEpoch: 1, expectedTargetNodeId: "standby",
       expectedRequestNonce: "legacy-manifest", expectedResourceId: "manifest",
-      expectedSenderIdentityPublicKey: pKeys.ed25519PublicKey, recipientX25519PrivateDerB64: sKeys.x25519PrivateDerB64,
+      expectedSenderIdentityPublicKey: r4.pKeys.ed25519PublicKey, recipientX25519PrivateDerB64: r4.sKeys.x25519PrivateDerB64,
     })).toThrow(/信封头校验失败/);
     expect(() => validateSnapshotForStaging({ ...manifest, healthMeta: { ...meta, sha256: "0".repeat(64) } })).toThrow(/摘要/);
 
-    const reqs: string[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
-      const { pathname, searchParams } = new URL(String(url));
-      reqs.push(pathname);
-      const { nodeId, nonce } = parseClusterAuthHeader(new Headers(init?.headers).get(CLUSTER_AUTH_HEADER) ?? undefined)!;
-      const tail = pathname.slice(SYNC_URL.length);
-      const gen = Number(searchParams.get("generation"));
-      if (tail === "manifest") return Response.json(await svc.serveManifest(nodeId, nonce));
-      if (tail === "sqlite-pages") return Response.json(await svc.serveSqlitePages(nodeId, nonce, JSON.parse(String(init?.body))));
-      if (tail === "vault") return Response.json(await svc.serveVault(nodeId, nonce, gen));
-      if (tail === "file") return Response.json(await svc.serveFile(nodeId, nonce, { generation: gen, relPath: searchParams.get("path")! }));
-      throw new Error(`Unexpected ${pathname}`);
-    });
-    const peer = new StandbyReplicator({
-      dataDir: r4.stateDir, hubStateDir: path.join(r4.stateDir, "secondary"), standbyDir: path.join(r4.stateDir, "standby"),
-      hubId: "test-hub", nodeId: "standby", syncToken: "pair", getPrimaryUrl: () => "https://primary.invalid",
-      getPrimaryNodeId: () => "primary", getClusterEpoch: () => 1,
-      getPrimaryIdentityPublicKey: () => pKeys.ed25519PublicKey, getNodeKeys: async () => sKeys,
-    });
-    registerCleanup(() => peer.stop());
     const syncErr = async (pat: RegExp) => {
-      expect(await peer.triggerSync()).toBeNull();
-      expect(peer.status.error).toMatch(pat);
+      expect(await r4.peer.triggerSync()).toBeNull();
+      expect(r4.peer.status.error).toMatch(pat);
     };
-
     const oldPeer = vi.spyOn(SUPPORTED_STANDBY_SYNC_CAPABILITIES, "has").mockImplementation((c) => c === CLUSTER_BUILTIN_MEMORY_CAPABILITY);
     await syncErr(/不支持同步能力/);
-    expect(reqs).toEqual([`${SYNC_URL}manifest`]);
+    expect(r4.requests).toEqual([`${SYNC_URL}manifest`]);
     oldPeer.mockRestore();
 
     manifest.healthMeta = { ...meta, clearedAt: meta.clearedAt + 1 };
     await syncErr(/清除状态/);
     manifest.healthMeta = meta;
-    await peer.syncForHandover(manifest.generation);
-    expect(readReplicaState(peer.replicaDir)?.healthMeta).toEqual(meta);
+    await r4.peer.syncForHandover(manifest.generation);
+    expect(readReplicaState(r4.peer.replicaDir)?.healthMeta).toEqual(meta);
 
     for (const floor of [{ e: 1, c: meta.clearedAt }, { e: 3, c: meta.clearedAt - 1 }, undefined]) {
-      if (floor) seedDb((d) => d.prepare("UPDATE sync_meta SET clear_epoch=?,applied_clear_epoch=?,cleared_at=?").run(floor.e, floor.e, floor.c))(r4.stateDir);
+      if (floor) seedDb((d) => d.prepare("UPDATE sync_meta SET clear_epoch=?,applied_clear_epoch=?,cleared_at=?").run(floor.e, floor.e, floor.c))(r4Dir);
       else fs.rmSync(src);
-      await svc.flushNow();
-      reqs.length = 0;
+      await r4.service.flushNow();
+      r4.requests.length = 0;
       await syncErr(/清除记录/);
-      expect(reqs).toEqual([`${SYNC_URL}manifest`]);
+      expect(r4.requests).toEqual([`${SYNC_URL}manifest`]);
     }
   });
 });
@@ -1489,62 +1424,37 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
       setLanguage(pLang);
     }
 
-    const vlt = new Map<string, Record<string, string>>();
-    const reqs: ApnsRelaySendInput[] = [];
-    let hdl!: Parameters<ApnsRuntimeOptions["subscribe"]>[0];
-    const rt = createApnsRuntime({
-      stateDir: useTempDir("kulo-apns-p-"), hubId: "priv", now: () => EPOCH,
-      devices: { enabled: true, isMobilePrincipal: () => true },
-      subscribe: (h) => ((hdl = h), () => {}),
-      isHandoverBarrierActive: () => false, getCurrentTicketBoard: () => ({ tickets: [] }), listTopics: async () => [],
-      getSettings: () => ({ blocks: { presentation: { value: { agentName: "Agent" } } } }),
-      connectionManager: {
-        redact: (t) => t, rememberSecrets() {},
-        localVault: {
-          ready: async () => ({ available: true }), entries: async () => [...vlt.entries()].map(([ref, fields]) => ({ ref, fields })),
-          get: async (k) => vlt.get(k), set: async (k, v) => void vlt.set(k, v), delete: async (k) => void vlt.delete(k),
-        },
-      },
-      relaySender: { send: async (i) => (reqs.push(i), { ok: true, status: 200 }), rotate() {}, close() {} },
+    const pFx = await createNativePushFixture({
+      hubId: "priv", epoch: EPOCH, relayOrigin: P.KULO_OFFICIAL_PUSH_RELAY_ORIGIN, agentName: "Agent",
+      initialMobs: ["en", "zh"], subscribe: true, on: true, preview: "full",
     });
-    registerCleanup(() => rt.close());
-    await rt.ready;
-    await rt.store.saveConfig({ pushRelayEnabled: true, contentPreview: "full" });
-    const keys = new Map<string, Buffer>();
+    const keys = new Map<string, P.MobilePushE2eeRegistration>();
     for (const [locale, hex] of [["en", "12"], ["zh", "34"]] as const) {
-      const pk = randomBytes(32);
-      const tok = `kpr1.priv.${randomBytes(32).toString("base64url")}`;
-      keys.set(tok, pk);
-      await rt.store.registerDevice(locale, {
-        locale, bundleId: "io.kulo.app", environment: "sandbox", apnsToken: hex.repeat(32),
-        pushRelay: { origin: rt.store.relayStore.relayOrigin, relayToken: tok, grantGeneration: 1, expiresAt: EPOCH + 90 * DAY },
-        e2ee: { kid: `k-${locale}`, keyVersion: 1, pushKeyB64Url: pk.toString("base64url") },
+      const g = makeApnsGrant(locale, 1, P.KULO_OFFICIAL_PUSH_RELAY_ORIGIN, EPOCH + 90 * DAY);
+      const k = makeApnsE2eeKey(locale);
+      keys.set(g.relayToken, k);
+      await pFx.runtime.store.registerDevice(locale, {
+        locale, bundleId: "io.kulo.app", environment: "sandbox", apnsToken: hex.repeat(32), pushRelay: g, e2ee: k,
       }, { protocolVersion: 2 });
     }
-    const openE = (r: P.PushRelaySendRequest) => {
-      const e = r.enc!;
-      const sealed = Buffer.from(e.ct, "base64url");
-      const dec = createDecipheriv("aes-256-gcm", keys.get(r.relayToken)!, Buffer.from(e.iv, "base64url"));
-      dec.setAAD(Buffer.from(["kulo.push.e2ee.v1", e.kid, String(e.kv), r.notificationId, r.collapseIdHash].join("\0")));
-      dec.setAuthTag(sealed.subarray(-16));
-      const inner = P.PushE2eeInnerPayloadSchema.parse(JSON.parse(Buffer.concat([dec.update(sealed.subarray(0, -16)), dec.final()]).toString("utf8")));
-      if (inner.kind === "sync_hint") throw new Error("Expected alert");
-      return { title: inner.t, body: inner.b };
-    };
     const notify = async (id: string, p: Partial<P.MainSessionNotificationEvent> = {}) => {
-      const n0 = reqs.length;
-      hdl.onNotification({ id, topicId: "root", kind: "reply_completed", topicTitle: canary, summary: canary, createdAt: EPOCH, ...p });
-      await vi.waitFor(() => expect(reqs.length).toBeGreaterThanOrEqual(n0 + 2));
-      return reqs.slice(n0).map((x) => openE(x.request));
+      const n0 = pFx.relay.send.mock.calls.length;
+      pFx.events.onNotification({ id, topicId: "root", kind: "reply_completed", topicTitle: canary, summary: canary, createdAt: EPOCH, ...p });
+      await vi.waitFor(() => expect(pFx.relay.send.mock.calls.length).toBeGreaterThanOrEqual(n0 + 2));
+      return pFx.relay.send.mock.calls.slice(n0).map(([x]) => {
+        const inner = openPushPayload(x.request, keys.get(x.request.relayToken)!);
+        if (inner.kind === "sync_hint") throw new Error("Expected alert");
+        return { title: inner.t, body: inner.b };
+      });
     };
     expect(await notify("exp", { privateContext: true })).toEqual(expect.arrayContaining([
       { title: "Kulo", body: "New health & training update" }, { title: "Kulo", body: NEUTRAL_ZH },
     ]));
     const pv = [{ role: "user" as const, id: 1, text: "u" }, { role: "assistant" as const, id: 2, text: "", toolCalls: [{ name: WR, id: "1", argsSummary: "p" }] }];
-    hdl.onTopicView("root", pv, { busy: false, queuedCount: 0, activeTools: [] });
+    pFx.events.onTopicView("root", pv, { busy: false, queuedCount: 0, activeTools: [] });
     expect(await notify("inf")).toContainEqual({ title: "Kulo", body: "You have a new notification." });
-    hdl.onTopicView("root", [...pv, { role: "user", id: 3, text: "deploy" }], { busy: false, queuedCount: 0, activeTools: [] });
+    pFx.events.onTopicView("root", [...pv, { role: "user", id: 3, text: "deploy" }], { busy: false, queuedCount: 0, activeTools: [] });
     expect((await notify("ord", { topicTitle: "Deploy", summary: plain })).every((a) => a.title === "Agent" && a.body === plain)).toBe(true);
-    expect(JSON.stringify(reqs.map((r) => r.request))).not.toContain(canary);
+    expect(JSON.stringify(pFx.wires())).not.toContain(canary);
   });
 });

@@ -1,23 +1,19 @@
-import { createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
-import { Socket } from "node:net";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CLUSTER_AUTH_HEADER, ClusterNonceGuard, verifyAndDecryptClusterEnvelope } from "@kulo/env";
+import { verifyAndDecryptClusterEnvelope } from "@kulo/env";
 import {
   ApnsPushConfigViewSchema, DEFAULT_PUSH_RELAY_CONFIG, KULO_OFFICIAL_PUSH_RELAY_ORIGIN,
-  PushE2eeInnerPayloadSchema, PushRelaySendRequestSchema, notificationCollapseId,
-  type MobilePushE2eeRegistration, type MobilePushRegisterRequest, type MobilePushRelayRegistration, type PushRelaySendRequest,
+  notificationCollapseId, type MobilePushE2eeRegistration, type MobilePushRegisterRequest,
 } from "@kulo/protocol";
 import { buildPiEnvRegistration, PUSH_V2_SYNC_CAPABILITY } from "../packages/env/src/agent-transport.js";
 import { buildCoreStateProtectedPaths, createTrustedWorkerSession, KULO_CORE_STATE_SENSITIVE_NAMES } from "../packages/env/src/trusted-execution.js";
 import { buildRelayOuterApnsPayload } from "../packages/hub/src/apns-e2ee.js";
-import type { ApnsRelaySendInput, ApnsRelaySendResult } from "../packages/hub/src/apns-relay-sender.js";
+import type { ApnsRelaySendResult } from "../packages/hub/src/apns-relay-sender.js";
 import { ApnsRelayStore, apnsDeviceVaultRef, resolvePushRelayOrigin } from "../packages/hub/src/apns-relay-store.js";
-import { createApnsRuntime, type ApnsRuntimeOptions, type PushAlertInput } from "../packages/hub/src/apns-runtime.js";
-import { applyReplicaForPromotion, resolveClusterPaths } from "../packages/hub/src/cluster-lifecycle.js";
+import type { ApnsRuntimeOptions, PushAlertInput } from "../packages/hub/src/apns-runtime.js";
+import { applyReplicaForPromotion } from "../packages/hub/src/cluster-lifecycle.js";
 import {
   APNS_HEALTH_MANIFEST_RESOURCE, manifestEnvelopeResource, readApnsDevicesVersion, requiredSnapshotCapabilities,
 } from "../packages/hub/src/cluster-sync-extras.js";
@@ -25,31 +21,34 @@ import {
   clearStalePromotionFiles, CLUSTER_APNS_HEALTH_CAPABILITY, CLUSTER_PUSH_FILES, CLUSTER_PUSH_V2_CAPABILITY,
   SUPPORTED_STANDBY_SYNC_CAPABILITIES, verifyStagedManifestBuiltinMemory,
 } from "../packages/hub/src/cluster-sync-paths.js";
-import { ClusterSyncService, ensureLocalClusterKeys, readReplicaState, StandbyReplicator } from "../packages/hub/src/cluster-sync.js";
+import { readReplicaState } from "../packages/hub/src/cluster-sync.js";
 import {
-  ConnectionVaultError, createStandbyVaultNamespace, isOptionalPushVaultRef, LocalConnectionVault,
-  type ConnectionVaultKeyStore,
+  ConnectionVaultError, isOptionalPushVaultRef, LocalConnectionVault,
 } from "../packages/hub/src/connection-vault.js";
 import { KuloConnections } from "../packages/hub/src/connections.js";
-import { handleApnsRoutes } from "../packages/hub/src/http/apns-routes.js";
-import { resolveHubRequestAuthority } from "../packages/hub/src/http/authority.js";
-import { MobilePresenceRegistry } from "../packages/hub/src/mobile-presence.js";
 import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
 import { PushChannelsStore } from "../packages/hub/src/push-channels-store.js";
 import { PushCoordinator, type PushCoordinatorOptions } from "../packages/hub/src/push-coordinator.js";
 import { PushPrivacyTracker } from "../packages/hub/src/push-privacy.js";
 import { SecureCredentialStore } from "../packages/hub/src/secure-provider-credentials.js";
-import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
-import { registerCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
+import {
+  createTestVault, makeApiKeyCred, makeTicketCard,
+} from "./helpers/domain-fixtures.js";
+import {
+  blindPushId as blindId, createClusterSyncFixture as replFix, createNativePushFixture, makeApnsE2eeKey,
+  makeApnsGrant, makeApnsToken as apnsTok, makeNativePushReg, makeRandomE2eeKey as randKey,
+  openPushPayload as openPayload, PUSH_BAD_TOKEN as badTok, PUSH_DAY_MS as dayMs, PUSH_EPOCH as epoch,
+  PUSH_OK_SEND as okSend, storedE2eeKey as storedKey,
+} from "./helpers/push-harness.js";
+import {
+  createDeferred, readJson as readJsonFile, registerCleanup, stubEnv, useTempDir, withSqliteDb, writeJson as writeJsonFile,
+} from "./helpers/temp-env.js";
 
-const epoch = 1_800_000_000_000;
-const dayMs = 86_400_000;
 const hubId = "integration-private-hub";
 const relayOrig = "https://relay.example.test";
 const mobiles = ["phone", "watch", "tablet"] as const;
 type Mob = (typeof mobiles)[number];
 const mobIdx = (d: Mob) => mobiles.indexOf(d) + 1;
-const apnsTok = (b: number) => Buffer.alloc(32, b).toString("hex");
 const devId = "paired-phone";
 const retId = "paired-tablet";
 const devRef = "apns:device:paired-phone";
@@ -58,9 +57,17 @@ const relFile = "push-relay.json";
 const devFile = "apns-devices.json";
 const v2Files = [relFile, "push-channels.json", "push-privacy-state.json"];
 const pushCache = "cache/push-runtime-state.json";
-const badTok: ApnsRelaySendResult = { ok: false, status: 400, reason: "BadDeviceToken" };
-const okSend: ApnsRelaySendResult = { ok: true, status: 200 };
 const v2 = { protocolVersion: 2 as const };
+const readJson = (dir: string, rel: string) => readJsonFile<any>(dir, rel);
+const writeJson = (dir: string, rel: string, data: unknown) => writeJsonFile(path.join(dir, rel), data);
+const mkGrant = (d: Mob, gen = 1, exp = epoch + 90 * dayMs) => makeApnsGrant(d, gen, relayOrig, exp);
+const mkKey = (d: Mob, kv = 1, b = mobIdx(d) * 16 + kv) => makeApnsE2eeKey(`b${b}`, kv, `k-${b}`);
+const natReg = (d: Mob, p: Partial<MobilePushRegisterRequest> = {}) =>
+  makeNativePushReg(apnsTok(mobIdx(d)), { bundleId: d === "watch" ? "io.kulo.app.watchkitapp" : "io.kulo.app", ...p });
+const relReg = (d: Mob, p: Partial<MobilePushRegisterRequest> = {}) =>
+  natReg(d, { pushRelay: mkGrant(d), e2ee: mkKey(d), ...p });
+const mkTk = (id: string, status: "running" | "blocked" | "failed", t: number) =>
+  makeTicketCard(id, status, { createdAt: t, updatedAt: t });
 
 beforeEach(() => {
   stubEnv({
@@ -73,80 +80,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const mkGrant = (d: Mob, gen = 1, exp = epoch + 90 * dayMs): MobilePushRelayRegistration => ({
-  origin: relayOrig, grantGeneration: gen, expiresAt: exp,
-  relayToken: "kpr1.fixture." + createHash("sha384").update(`grant/${d}/${gen}`).digest("base64url"),
-});
-const mkKey = (d: Mob, kv = 1, b = mobIdx(d) * 16 + kv): MobilePushE2eeRegistration => ({
-  kid: "k-" + b, keyVersion: kv, pushKeyB64Url: createHash("sha256").update(`key/${b}`).digest("base64url"),
-});
-const natReg = (d: Mob, p: Partial<MobilePushRegisterRequest> = {}): MobilePushRegisterRequest => ({
-  apnsToken: apnsTok(mobIdx(d)), bundleId: d === "watch" ? "io.kulo.app.watchkitapp" : "io.kulo.app",
-  environment: "sandbox", locale: "en", ...p,
-});
-const relReg = (d: Mob, p: Partial<MobilePushRegisterRequest> = {}): MobilePushRegisterRequest =>
-  natReg(d, { pushRelay: mkGrant(d), e2ee: mkKey(d), ...p });
-const randKey = (kid = "first-kid", keyVersion = 1): MobilePushE2eeRegistration => ({
-  alg: "A256GCM", kid, keyVersion, pushKeyB64Url: randomBytes(32).toString("base64url"),
-});
-const storedKey = (k: MobilePushE2eeRegistration) => ({ pushKeySecret: k.pushKeyB64Url, kid: k.kid, keyVersion: String(k.keyVersion) });
-const readJson = (dir: string, rel: string) => JSON.parse(fs.readFileSync(path.join(dir, rel), "utf8"));
-const writeJson = (dir: string, rel: string, data: unknown) => {
-  const file = path.join(dir, rel);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
-};
-function openPayload(req: PushRelaySendRequest, key: MobilePushE2eeRegistration) {
-  if (!req.enc) throw new Error("Expected encrypted relay payload");
-  const sealed = Buffer.from(req.enc.ct, "base64url");
-  const dec = createDecipheriv("aes-256-gcm", Buffer.from(key.pushKeyB64Url, "base64url"), Buffer.from(req.enc.iv, "base64url"));
-  dec.setAAD(Buffer.from(["kulo.push.e2ee.v1", req.enc.kid, String(req.enc.kv), req.notificationId, req.collapseIdHash].join("\0")));
-  dec.setAuthTag(sealed.subarray(-16));
-  return PushE2eeInnerPayloadSchema.parse(JSON.parse(Buffer.concat([dec.update(sealed.subarray(0, -16)), dec.final()]).toString("utf8")));
-}
-const blindId = (kind: "hub" | "blocked", rawId: string, key: MobilePushE2eeRegistration) => {
-  const k = hkdfSync("sha256", Buffer.from(key.pushKeyB64Url, "base64url"), "kulo.push.id.v1", "collapse", 32);
-  return `${kind}.h.${createHmac("sha256", Buffer.from(k)).update(`${kind}\0${rawId}`).digest("hex").slice(0, 48)}`;
-};
-const mkTk = (id: string, status: "running" | "blocked" | "failed", t: number) => ({
-  id, title: id, role: "worker", roleLabel: "Worker", status,
-  envId: "local", workspaceDir: "/work", createdAt: t, updatedAt: t,
-});
-
-class MemKeyStore implements ConnectionVaultKeyStore {
-  private keys = new Map<string, Buffer>();
-  locked = false;
-  errorCode: ConnectionVaultError["code"] | undefined;
-  constructor(private seed?: string) {}
-  async checkAvailability() {
-    if (this.errorCode) throw new ConnectionVaultError(this.errorCode);
-    if (this.locked) throw new ConnectionVaultError("connection_vault_locked");
-  }
-  async getOrCreateKey(ns: string, create = true) {
-    await this.checkAvailability();
-    if (this.seed) return createHash("sha256").update(this.seed).update(ns).digest();
-    if (create && !this.keys.has(ns)) this.keys.set(ns, randomBytes(32));
-    const k = this.keys.get(ns);
-    if (!k) throw new ConnectionVaultError("connection_vault_key_missing");
-    return Buffer.from(k);
-  }
-}
-
-function vaultFix(stateDir = useTempDir("kulo-push-vault-")) {
-  const ks = new MemKeyStore();
-  const reopen = () => new LocalConnectionVault({ stateDir, keyStore: ks });
-  const vault = reopen();
-  let cur = vault;
-  const lv = {
-    ready: () => cur.ready(), entries: () => cur.entries(), storedRefs: () => cur.storedRefs(),
-    get: (r: string) => cur.get(r), set: (r: string, f: Record<string, string>) => cur.set(r, f), delete: (r: string) => cur.delete(r),
-  } satisfies NonNullable<ApnsRuntimeOptions["connectionManager"]["localVault"]>;
-  const lock = () => {
-    ks.locked = true;
-    cur = reopen();
-  };
-  const unlock = () => { ks.locked = false; };
-  return { stateDir, ks, reopen, vault, lv, lock, unlock };
+function vaultFix(stateDir?: string) {
+  const vf = createTestVault({ stateDir, prefix: "kulo-push-vault-" });
+  return { ...vf, ks: vf.keyStore, lv: vf.liveVault };
 }
 
 function relayFix(
@@ -156,117 +92,38 @@ function relayFix(
   const rememberSecrets = vi.fn<(vs: readonly string[]) => void>();
   const onPersist = vi.fn(opts.onPersist ?? (() => {}));
   const store = new ApnsRelayStore({
-    stateDir: path.dirname(vault.filePath), connectionManager: { localVault: vault, rememberSecrets }, env: {}, ...opts, onPersist,
+    stateDir: path.dirname(vault.filePath),
+    connectionManager: { localVault: vault, rememberSecrets },
+    env: {},
+    ...opts,
+    onPersist,
   });
   return { store, onPersist, rememberSecrets };
 }
 
-type NativeOpts = {
-  stateDir?: string; locked?: boolean; on?: boolean; devs?: Mob[]; preview?: "none" | "title" | "full";
-  localVault?: ApnsRuntimeOptions["connectionManager"]["localVault"]; relayStore?: ApnsRelayStore; extraMobs?: string[];
-};
+type NativeOpts = Omit<Parameters<typeof createNativePushFixture>[0], "hubId" | "relayOrigin" | "makeReg">;
 
 async function nativeFix(opts: NativeOpts = {}) {
-  const stateDir = opts.stateDir ?? useTempDir("kulo-push-int-");
-  const clock = { now: epoch };
-  const ks = new MemKeyStore(stateDir);
-  ks.locked = opts.locked === true;
-  const vault = new LocalConnectionVault({ stateDir, keyStore: ks });
-  const known = new Set<string>();
-  const cm = {
-    localVault: opts.localVault ?? vault,
-    rememberSecrets: (vs: readonly string[]) => vs.filter(Boolean).forEach((v) => known.add(v)),
-    redact: (s: string) => [...known].reduce((t, v) => t.replaceAll(v, "[redacted]"), s),
-  };
-  const relayStore = opts.relayStore ?? new ApnsRelayStore({ stateDir, relayOrigin: relayOrig, connectionManager: cm, now: () => clock.now });
-  const privacy = new PushPrivacyTracker({ stateDir, now: () => clock.now });
-  const allMobs = [...mobiles, ...(opts.extraMobs ?? [])];
-  const mobId = (id: string) => {
-    if (id === "watch") return { platform: "watchos" as const, companionDeviceId: "phone" };
-    return allMobs.includes(id) ? { platform: "ios" as const } : undefined;
-  };
-  const presence = new MobilePresenceRegistry(mobId, () => allMobs, () => clock.now);
-  const devices = {
-    enabled: true, localNodeId: "host", isLocalPrincipal: (id: string) => id === "host", isSshPrincipal: () => false,
-    isMobilePrincipal: (id: string) => !!mobId(id), isActivePairedPrincipal: (id: string) => !!mobId(id),
-    authenticateClient: (b: string | undefined) => allMobs.find((id) => b === id + "-test-client"),
-    mobileIdentity: mobId, mobilePresence: presence, listMobileDeviceIds: () => allMobs,
-  };
-  const relay = { rotate: vi.fn(), close: vi.fn(), send: vi.fn(async (_i: ApnsRelaySendInput): Promise<ApnsRelaySendResult> => okSend) };
-  const runtime = createApnsRuntime({
-    stateDir, hubId, devices, connectionManager: cm, relayStore, privacy, relaySender: relay, now: () => clock.now,
-    getCurrentTicketBoard: () => ({ tickets: [] }), listTopics: async () => [], isHandoverBarrierActive: () => false,
-    getSettings: () => ({ blocks: { presentation: { value: { agentName: "Kulo" } } } }),
+  const base = await createNativePushFixture({
+    ...opts,
+    hubId,
+    relayOrigin: relayOrig,
+    makeReg: (d) => relReg(d),
   });
-  registerCleanup(() => runtime.close());
-  await runtime.ready;
-  const testReqs = new Map<string, number>();
-  async function req(actor: Mob | "host", route: string, method = "GET", data: Record<string, unknown> = {}, useV2 = false) {
-    const socket = new Socket();
-    Object.defineProperty(socket, "remoteAddress", { value: "127.0.0.1" });
-    const url = new URL("/api/mobile/push/" + route, "https://hub.example.test");
-    const r = new http.IncomingMessage(socket);
-    r.method = method;
-    const tok = actor === "host" ? HUB_TEST_ADMIN_TOKEN : actor + "-test-client";
-    r.headers = { host: url.host, authorization: "Bearer " + tok, ...(useV2 ? { "x-kulo-push-protocol": "2" } : {}) };
-    const res = new http.ServerResponse(r);
-    const authority = resolveHubRequestAuthority({
-      req: r, parsedUrl: url, hubAdminToken: HUB_TEST_ADMIN_TOKEN,
-      devices, isMobileConnector: actor !== "host", requestOrigin: () => url.origin,
-    });
-    try {
-      let reply: { status: number; body: Record<string, unknown> } | undefined;
-      const handled = await handleApnsRoutes({
-        req: r, res, authority, parsedUrl: url, pathname: url.pathname, readJsonObject: async () => data,
-        sendJson: (_res, status, body) => { reply = { status, body: JSON.parse(JSON.stringify(body)) }; },
-      }, { runtime, mobileTestRequests: testReqs, requireMobileConnector: () => { expect(authority.isVerifiedMobileConnector).toBe(true); } });
-      expect(handled).toBe(true);
-      expect(res.getHeader("cache-control")).toContain("no-store");
-      return reply!;
-    } catch (e) {
-      if (e instanceof Error && "status" in e && typeof e.status === "number" && "code" in e) {
-        return { status: e.status, body: { code: e.code } as Record<string, unknown> };
-      }
-      throw e;
-    } finally {
-      socket.destroy();
-    }
-  }
-  async function ok(actor: Mob | "host", route: string, method = "GET", data: Record<string, unknown> = {}, useV2 = false) {
-    const r = await req(actor, route, method, data, useV2);
-    expect(r.status, String(r.body.code ?? route)).toBe(200);
-    return r.body;
-  }
-  const cfg = async (c?: Record<string, unknown>) => ApnsPushConfigViewSchema.parse(await ok("host", "config", c ? "PUT" : "GET", c));
-  const reg = (id: Mob, d = relReg(id)) => ok(id, "register", "POST", d);
-  const st = (id: Mob = "phone", useV2 = true) => ok(id, "status", "GET", {}, useV2);
-  let seq = 0;
-  const dispatch = (ov: Partial<PushAlertInput> = {}) => {
-    const eventId = "private-notice-" + ++seq;
-    return runtime.dispatchAlert({
-      eventId, category: "reply_completed", createdAt: clock.now, collapseId: notificationCollapseId("hub", eventId),
-      destination: { kind: "topic", hubId, topicId: "private-topic" }, ...ov,
-    });
-  };
   const hold = () => {
-    const sent = Promise.withResolvers<void>();
-    const res = Promise.withResolvers<ApnsRelaySendResult>();
-    relay.send.mockImplementationOnce(() => {
+    const sent = createDeferred<void>();
+    const res = createDeferred<ApnsRelaySendResult>();
+    base.relay.send.mockImplementationOnce(() => {
       sent.resolve();
       return res.promise;
     });
     return { sent: sent.promise, resolve: res.resolve };
   };
-  const wires = () => relay.send.mock.calls.map(([i]) => {
-    expect(i.relayOrigin).toBe(relayOrig);
-    return PushRelaySendRequestSchema.parse(i.request);
-  });
-  if (opts.on || opts.preview) await cfg({ ...(opts.on && { pushRelayEnabled: true }), ...(opts.preview && { contentPreview: opts.preview }) });
-  for (const id of opts.devs ?? []) await reg(id);
-  return {
-    runtime, store: runtime.store, stateDir, clock, ks, devices, cm, vault,
-    privacy, relayStore, presence, relay, req, ok, cfg, reg, st, dispatch, hold, wires,
+  const wires = () => {
+    for (const [i] of base.relay.send.mock.calls) expect(i.relayOrigin).toBe(relayOrig);
+    return base.wires();
   };
+  return { ...base, store: base.runtime.store, hold, wires };
 }
 
 describe("native push registration, policy, and ApnsRelayStore", () => {
@@ -743,8 +600,8 @@ describe("per-device E2EE delivery, lock degradation, and receipt fencing", () =
       await f.dispatch();
       expect(f.store.getDeviceState("phone").consecutiveBadTokenErrors).toBe(0);
     }
-    const both = Promise.withResolvers<void>();
-    const rec = Promise.withResolvers<ApnsRelaySendResult>();
+    const both = createDeferred();
+    const rec = createDeferred<ApnsRelaySendResult>();
     let n = 0;
     f.relay.send.mockImplementation(() => {
       if (++n === 2) both.resolve();
@@ -759,9 +616,9 @@ describe("per-device E2EE delivery, lock degradation, and receipt fencing", () =
     });
 
     const q = await nativeFix({ on: true, devs: ["phone"] });
-    const busy = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
-    const queued = Promise.withResolvers<void>();
+    const busy = createDeferred();
+    const resume = createDeferred();
+    const queued = createDeferred();
     const origSave = q.relayStore.saveDevicePushKey.bind(q.relayStore);
     const origClear = q.store.clearDevicePushRelay.bind(q.store);
     vi.spyOn(q.relayStore, "saveDevicePushKey").mockImplementationOnce(async (...a) => {
@@ -826,8 +683,8 @@ describe("per-device E2EE delivery, lock degradation, and receipt fencing", () =
   it.each(["before", "after"] as const)("fences grant renewal %s old 410 commit", async (when) => {
     const f = await nativeFix({ on: true, devs: ["phone"] });
     const orig = f.store.clearDevicePushRelay.bind(f.store);
-    const paused = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
+    const paused = createDeferred();
+    const resume = createDeferred();
     vi.spyOn(f.store, "clearDevicePushRelay").mockImplementationOnce(async (...a) => {
       const rm = when === "after" ? await orig(...a) : undefined;
       paused.resolve();
@@ -1019,8 +876,8 @@ describe("Hub alert arbitration", () => {
     "handles fallback deadline (%s) and late final failure", async (state) => {
       const twoDevs = state === "already delivered" || state === "already unknown";
       const h = await arbFix(25, { on: true, devs: twoDevs ? ["phone", "tablet"] : ["phone"] });
-      const started = Promise.withResolvers<void>();
-      const last = Promise.withResolvers<ApnsRelaySendResult>();
+      const started = createDeferred();
+      const last = createDeferred<ApnsRelaySendResult>();
       h.relay.send.mockImplementation((inp) => {
         if (inp.request.relayToken === mkGrant("phone").relayToken) {
           started.resolve();
@@ -1233,7 +1090,7 @@ describe("vault transitions, optional push startup, and secret redaction", () =>
       "push-channels:one", "health:one", "provider:one", "durable-secret:one", "connection:one",
     ];
     for (const r of reqRefs) expect(isOptionalPushVaultRef(r), r).toBe(false);
-    const apiCred = () => ({ type: "api_key" as const, key: randomUUID() });
+    const apiCred = () => makeApiKeyCred(randomUUID());
 
     for (const refs of [[devRef], [chRef], [devRef, chRef]]) {
       const vf = vaultFix();
@@ -1341,63 +1198,6 @@ describe("vault transitions, optional push startup, and secret redaction", () =>
     expect([connections.containsKnownSecret(pub), connections.redact(pub)]).toEqual([false, pub]);
   });
 });
-
-async function replFix({ overlapIdentity = false } = {}) {
-  const root = useTempDir("kulo-push-repl-");
-  const primary = resolveClusterPaths(path.join(root, "primary"));
-  const standby = resolveClusterPaths(path.join(root, "standby"));
-  const { ks: pKs, vault: pVault } = vaultFix(primary.hubStateDir);
-  const sKs = new MemKeyStore();
-  const [pKeys, sKeys] = await Promise.all([
-    ensureLocalClusterKeys({ ...primary, keyStore: pKs }),
-    ensureLocalClusterKeys({ ...standby, keyStore: sKs }),
-  ]);
-  const cHubId = randomUUID();
-  const syncTok = randomUUID();
-  const service = new ClusterSyncService({
-    stateDir: primary.hubStateDir, getHubId: () => cHubId, getClusterEpoch: () => 1,
-    getPrimaryNodeId: () => "primary", hasRemoteStandbys: () => true,
-    getEffectiveIdentityDir: () => (overlapIdentity ? primary.hubStateDir : path.join(primary.hubStateDir, "identity")),
-    readVaultEntries: () => pVault.entries(), getSenderKeys: () => pKeys,
-    resolveStandbyPublicKey: (id) => (id === "standby" ? sKeys.x25519PublicKey : undefined), notifySyncAvailable: () => {},
-  });
-  registerCleanup(() => service.close());
-  const peer = new StandbyReplicator({
-    ...standby, hubId: cHubId, nodeId: "standby", syncToken: syncTok, keyStore: sKs,
-    getPrimaryUrl: () => "https://primary.invalid", getPrimaryNodeId: () => "primary", getClusterEpoch: () => 1,
-    getPrimaryIdentityPublicKey: () => pKeys.ed25519PublicKey, getNodeKeys: async () => sKeys,
-  });
-  registerCleanup(() => peer.stop());
-  const requests: string[] = [];
-  const guard = new ClusterNonceGuard();
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-    const u = new URL(String(input));
-    const auth = guard.verifyAndConsume({
-      headerValue: new Headers(init?.headers).get(CLUSTER_AUTH_HEADER) ?? undefined, method: init?.method ?? "GET",
-      pathWithQuery: u.pathname + u.search, body: typeof init?.body === "string" ? init.body : undefined,
-      resolveSecret: (id) => (id === "standby" ? syncTok : undefined),
-    });
-    if (!auth.ok) throw new Error("Invalid cluster request: " + auth.reason);
-    requests.push(u.pathname);
-    const gen = Number(u.searchParams.get("generation"));
-    if (u.pathname === "/api/cluster/sync/manifest") return Response.json(await service.serveManifest(auth.nodeId, auth.nonce));
-    if (u.pathname === "/api/cluster/sync/vault") return Response.json(await service.serveVault(auth.nodeId, auth.nonce, gen));
-    if (u.pathname === "/api/cluster/sync/sqlite-pages") {
-      return Response.json(await service.serveSqlitePages(auth.nodeId, auth.nonce, JSON.parse(String(init?.body))));
-    }
-    if (u.pathname === "/api/cluster/sync/file") {
-      return Response.json(await service.serveFile(auth.nodeId, auth.nonce, {
-        generation: gen, relPath: u.searchParams.get("path")!, offset: Number(u.searchParams.get("offset")),
-        ...(u.searchParams.has("length") && { length: Number(u.searchParams.get("length")) }),
-      }));
-    }
-    throw new Error("Unexpected route: " + u.pathname);
-  });
-  const repVault = () => new LocalConnectionVault({
-    stateDir: peer.replicaDir, keyStore: sKs, namespaceOverride: createStandbyVaultNamespace(standby.dataDir),
-  });
-  return { root, primary, pKeys, pVault, standby, sKeys, sKs, cHubId, syncTok, service, peer, requests, repVault };
-}
 
 function simPreV2() {
   const sup = new Set([...SUPPORTED_STANDBY_SYNC_CAPABILITIES].filter((c) => c !== "push-v2"));
@@ -1541,12 +1341,9 @@ describe("push snapshot inventory, encrypted replication, standby promotion, and
     const r = await replFix();
     const src = r.primary.hubStateDir;
     const dstDir = r.standby.hubStateDir;
-    const db = new DatabaseSync(path.join(src, "kulo.sqlite"));
-    try {
+    withSqliteDb(path.join(src, "kulo.sqlite"), (db) => {
       db.exec("CREATE TABLE example(id INTEGER PRIMARY KEY)");
-    } finally {
-      db.close();
-    }
+    });
     writeJson(src, "devices.json", {
       version: 1, enabled: true, hubId: r.cHubId, localNodeId: "primary", primaryNodeId: "primary", clusterEpoch: 1,
       devices: [{ id: "primary", keys: r.pKeys }, { id: "standby", keys: r.sKeys }].map(({ id, keys }) => ({

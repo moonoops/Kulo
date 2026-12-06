@@ -34,9 +34,9 @@ import {
 import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
 import { MAX_WORKER_SHELL_TIMEOUT_SECONDS } from "../packages/hub/src/tools-worker.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
+import { createHubFixture, createScriptedModels, textTurn } from "./helpers/hub-harness.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
-import { registerCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
+import { registerCleanup, stubEnv, useTempDir, withSqliteDb } from "./helpers/temp-env.js";
 
 const ctx = BACKGROUND_CONTEXT;
 const secret = "sensitive-history-value-98451";
@@ -102,11 +102,11 @@ async function openConnections(stateDir: string, keyStore: { getOrCreateKey: () 
 }
 
 function seedRawSqlite(filename: string, rows: Array<[number, Record<string, unknown>]>) {
-  const db = new DatabaseSync(filename);
-  db.exec("CREATE TABLE entries (id INTEGER PRIMARY KEY, record TEXT NOT NULL)");
-  const insert = db.prepare("INSERT INTO entries VALUES (?, ?)");
-  for (const [id, rec] of rows) insert.run(id, JSON.stringify(rec));
-  db.close();
+  withSqliteDb(filename, (db) => {
+    db.exec("CREATE TABLE entries (id INTEGER PRIMARY KEY, record TEXT NOT NULL)");
+    const insert = db.prepare("INSERT INTO entries VALUES (?, ?)");
+    for (const [id, rec] of rows) insert.run(id, JSON.stringify(rec));
+  });
 }
 
 function copyBackup(root: string, src: string, name = "kulo-before-state-v2.sqlite"): string {
@@ -427,19 +427,22 @@ describe("credential-safe durable history", () => {
       if (sql === "PRAGMA wal_checkpoint(TRUNCATE)") throw new Error("interrupted WAL cleanup");
       return origPrep.call(this, sql);
     });
-    try { expect(() => new KuloConversationHistory({ stateDir: v1Dir, harness })).toThrow("interrupted WAL cleanup"); }
-    finally { stopWal.mockRestore(); }
-    const pending = new DatabaseSync(idxFile);
-    expect(pending.prepare("SELECT name FROM history_maintenance").get()).toBeUndefined();
-    pending.close();
+    try {
+      expect(() => new KuloConversationHistory({ stateDir: v1Dir, harness })).toThrow("interrupted WAL cleanup");
+    } finally {
+      stopWal.mockRestore();
+    }
+    withSqliteDb(idxFile, (pending) => {
+      expect(pending.prepare("SELECT name FROM history_maintenance").get()).toBeUndefined();
+    });
 
     await new KuloConversationHistory({ stateDir: v1Dir, harness }).close();
-    const cleaned = new DatabaseSync(idxFile);
-    expect(cleaned.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
-    expect(cleaned.prepare("SELECT name FROM history_maintenance").get()).toBeTruthy();
-    expect(cleaned.prepare("SELECT 1 FROM history_entries").get()).toBeUndefined();
-    expect(cleaned.prepare("SELECT 1 FROM history_cursors").get()).toBeUndefined();
-    cleaned.close();
+    withSqliteDb(idxFile, (cleaned) => {
+      expect(cleaned.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
+      expect(cleaned.prepare("SELECT name FROM history_maintenance").get()).toBeTruthy();
+      expect(cleaned.prepare("SELECT 1 FROM history_entries").get()).toBeUndefined();
+      expect(cleaned.prepare("SELECT 1 FROM history_cursors").get()).toBeUndefined();
+    });
     assertCleanFiles([idxFile], [token.toLowerCase()]);
 
     const corruptRoot = useTempDir("kulo-hist-corrupt-");
@@ -456,14 +459,19 @@ describe("credential-safe durable history", () => {
       if (sql === "VACUUM") throw new Error("interrupted compaction");
       return origExec.call(this, sql);
     });
-    try { await expect(scrubStoredConversationSecrets(vacRoot, redact)).rejects.toMatchObject({ code: "credential_history_unavailable" }); }
-    finally { failVac.mockRestore(); }
+    try {
+      await expect(scrubStoredConversationSecrets(vacRoot, redact)).rejects.toMatchObject({ code: "credential_history_unavailable" });
+    } finally {
+      failVac.mockRestore();
+    }
     expect(fs.existsSync(`${vacFile}.redaction-pending`)).toBe(true);
     const retrySpy = vi.spyOn(DatabaseSync.prototype, "exec");
     try {
       expect(await scrubStoredConversationSecrets(vacRoot, redact)).toEqual({ databases: 1, rows: 0 });
       expect(retrySpy.mock.calls.some(([sql]) => sql === "VACUUM")).toBe(true);
-    } finally { retrySpy.mockRestore(); }
+    } finally {
+      retrySpy.mockRestore();
+    }
     expect(fs.existsSync(`${vacFile}.redaction-pending`)).toBe(false);
 
     const tmpRoot = useTempDir("kulo-hist-tmp-");
@@ -473,9 +481,9 @@ describe("credential-safe durable history", () => {
     const leftV3 = copyBackup(tmpRoot, tmpFile, "kulo-before-state-v3.sqlite.91fdc9cd-501b-4c63-9d26-5c128c99ea41.tmp");
     expect(await scrubStoredConversationSecrets(tmpRoot, redact)).toEqual({ databases: 3, rows: 3 });
     assertCleanFiles([leftV2, leftV3], [secret]);
-    const verified = new DatabaseSync(leftV2, { readOnly: true });
-    expect((verified.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check).toBe("ok");
-    verified.close();
+    withSqliteDb(leftV2, (verified) => {
+      expect((verified.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check).toBe("ok");
+    }, true);
 
     const symRoot = useTempDir("kulo-hist-sym-");
     const extFile = path.join(useTempDir("kulo-hist-ext-"), "external.sqlite");
@@ -589,9 +597,7 @@ describe("credential-safe durable history", () => {
 
     const processUserText = vi.fn(async (text: string, requestId: string) => {
       for (const file of [filename, backupPath]) expect(hasBytes(file, values[0]!)).toBe(true);
-      const independent = new DatabaseSync(filename);
-      independent.exec("BEGIN EXCLUSIVE; COMMIT");
-      independent.close();
+      withSqliteDb(filename, (independent) => independent.exec("BEGIN EXCLUSIVE; COMMIT"));
       return manager.processText(text, { requestId });
     });
     await scrubStoredConversationSecrets(root, (t) => manager.redact(t), { processUserText });
@@ -778,9 +784,8 @@ describe("credential-safe durable history", () => {
     expect([storedMsg.content[1]!.data, storedMsg.content[2]!.data]).toEqual([largePng, collisionPng]);
     await imgH.close(ctx);
     expect((await scrubStoredConversationSecrets(stateDir, redactAll, { isKnownSecret })).rows).toBe(0);
-    const verifyDb = new DatabaseSync(dbFile, { readOnly: true });
-    registerCleanup(() => verifyDb.close());
-    const allStored = (verifyDb.prepare("SELECT record FROM entries").all() as Array<{ record: string }>).map((r) => r.record).join("\n");
+    const allStored = withSqliteDb(dbFile, (verifyDb) =>
+      (verifyDb.prepare("SELECT record FROM entries").all() as Array<{ record: string }>).map((r) => r.record).join("\n"), true);
     expect(allStored).toContain(largePng);
     expect(allStored).toContain(collisionPng);
     expect(allStored).not.toContain(secret);
@@ -920,13 +925,13 @@ describe("credential-safe durable history", () => {
     expect(onCompactionDeclined).not.toHaveBeenCalled();
 
     const seenCompact: unknown[] = [];
-    const cProvider = fauxProvider({ provider: "compact-proxy", models: [{ id: "m1" }] });
-    cProvider.setResponses([(input: TranscriptContext) => {
-      seenCompact.push(input.messages);
-      return fauxAssistantMessage([fauxText("ok")]);
-    }]);
-    const baseModels = createModels();
-    baseModels.setProvider(cProvider.provider);
+    const { models: baseModels } = createScriptedModels({
+      provider: "compact-proxy", modelId: "m1",
+      respond: (input) => {
+        seenCompact.push(input.messages);
+        return textTurn("ok");
+      },
+    });
     const wrapped = withKuloCompactionModels(baseModels, redactAll);
     await wrapped.completeSimple(wrapped.getModel("compact-proxy", "m1")!, {
       messages: [

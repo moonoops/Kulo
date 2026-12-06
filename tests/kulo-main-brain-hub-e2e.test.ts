@@ -23,9 +23,8 @@ import { callMcpJsonRpc, createFakeAcpPipe, type FakeAcpTurnContext } from "./he
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createHubFixture, textTurn } from "./helpers/hub-harness.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
-import { registerCleanup, stubEnv, waitFor } from "./helpers/temp-env.js";
+import { createDeferred as deferred, registerCleanup, stubEnv, TINY_PNG as PNG_1X1, waitFor } from "./helpers/temp-env.js";
 
-const PNG_1X1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64");
 const WAV_EMPTY = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=", "base64");
 const TS_DEVICE_RE = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: /m;
 const IPHONE = { deviceId: "device-iphone", name: "iPhone", kind: "ios" as const };
@@ -40,14 +39,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
 });
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 
 function saveVoice(hub: KuloHub, name: string, transcript: string, recordedDuration?: number) {
   const asset = hub.uploads.saveUpload({

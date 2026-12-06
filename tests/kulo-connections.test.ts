@@ -1,984 +1,1046 @@
 import fs from "node:fs";
+import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
+import type { JsonRpcMessage, Tool } from "@earendil-works/pi-mcp";
 import {
-  createModels, fauxAssistantMessage, fauxProvider, fauxToolCall,
-  type TranscriptContext,
-} from "@earendil-works/pi-ai";
-import {
-  formatDeviceChatInvitation,
-  type ConnectionRecordView, type ConnectionSaveRequest,
-  type ConnectionSetupInput, type ConnectionUseResult, type ConnectionWorkspaceSnapshot,
-  type SettingsAssistantContext, type TicketRecord,
+  formatDeviceChatInvitation, inspectSensitiveText, redactSensitiveText,
+  type ConnectionRecordView as CView, type ConnectionSaveRequest as CSave,
+  type ConnectionSetupInput, type ConnectionUseResult,
+  type ConnectionWorkspaceSnapshot as CSnap, type SettingsAssistantContext,
 } from "@kulo/protocol";
 import { KuloConnections, type ConnectionVault } from "../packages/hub/src/connections.js";
-import {
-  ConnectionVaultError, LocalConnectionVault, type ConnectionVaultKeyStore,
-} from "../packages/hub/src/connection-vault.js";
+import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
 import { SecureCredentialStore } from "../packages/hub/src/secure-provider-credentials.js";
 import type { ConnectionExecutionBackend } from "../packages/hub/src/connection-execution.js";
 import type { ConnectionApplicationBackend } from "../packages/hub/src/connection-applications.js";
+import {
+  COMPOSIO_PRESET_ID, createComposioConnectLink, createComposioSession,
+  disconnectComposioAccount, generateComposioUserId, listComposioAccounts,
+} from "../packages/hub/src/composio-bridge.js";
+import { handleComposioRoutes } from "../packages/hub/src/composio-routes.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
-import { makeConnection } from "./helpers/domain-fixtures.js";
-import { routeSettingsTitleRequests } from "./helpers/settings-title-provider.js";
-import { registerCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
+import {
+  createHubFixture, seedKuloTicket, sendAndWait, setExecutionTrustMode,
+  textTurn, toolResults, toolTurn,
+} from "./helpers/hub-harness.js";
+import { createTestVault, makeApiKeyCred, makeConnection, MemoryKeyStore } from "./helpers/domain-fixtures.js";
+import {
+  createDeferred, createGate, readJson, registerCleanup, stubEnv, useTempDir, writeFile, writeJson,
+} from "./helpers/temp-env.js";
 
-const rej = (p: Promise<unknown>, match: string | Record<string, unknown>) =>
-  expect(p).rejects.toMatchObject(typeof match === "string" ? { code: match } : match);
-const upd = (m: KuloConnections, c: ConnectionRecordView, extra: Partial<ConnectionSaveRequest>) =>
-  m.save({ ...c, expectedRevision: c.revision, ...extra });
-const localVault = (stateDir: string, fill = 7) => new LocalConnectionVault({
-  stateDir,
-  keyStore: { getOrCreateKey: async () => Buffer.alloc(32, fill), checkAvailability: async () => undefined },
-});
+type Rec = Record<string, unknown>;
+type StrMap = Record<string, string>;
+const H0 = { kind: "http" as const, path: "/" };
+const js = JSON.stringify;
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const mo = (a: unknown, b: unknown) => expect(a).toMatchObject(b);
+const cCode = (c: string) => (c.startsWith("connection_") ? c : `connection_${c}`);
+const rej = (p: Promise<unknown>, m: string | Rec) =>
+  expect(p).rejects.toMatchObject(typeof m === "string" ? { code: cCode(m) } : m);
+const rThr = (p: Promise<unknown>, m?: string | RegExp) => expect(p).rejects.toThrow(m);
+const errObj = (c: string, status?: number) => {
+  const code = cCode(c);
+  return Object.assign(new Error(code), { code, ...(status ? { status } : {}) });
+};
+const upd = (m: KuloConnections, c: CView, x: Partial<CSave>) => m.save({ ...c, expectedRevision: c.revision, ...x });
+const desc = (m: KuloConnections, c: CView, x: Rec) => m.describe({ id: c.id, expectedRevision: c.revision, ...x } as never);
+const seedV = (stateDir: string, seed = "7") => createTestVault({ stateDir, seed }).vault;
+const jRes = (body: unknown, status = 200) => new Response(js(body), { status, headers: { "content-type": "application/json" } });
+const reqUrl = (i: RequestInfo | URL) => (typeof i === "string" ? i : i instanceof URL ? i.href : i.url);
+const cf = (...xs: Array<[string, string]>) => xs.map(([key, label]) => ({ key, label }));
+const pem = (b: string, eol = "\n") => ["-----BEGIN OPENSSH PRIVATE KEY-----", b, "-----END OPENSSH PRIVATE KEY-----"].join(eol);
 
 function mkMemVault() {
-  const values = new Map<string, Record<string, string>>();
+  const values = new Map<string, StrMap>();
   const v: ConnectionVault & { values: typeof values; available: boolean } = {
     values, available: true,
-    async get(ref) { return values.has(ref) ? structuredClone(values.get(ref)!) : undefined; },
-    async set(ref, fields) {
+    get: async (r) => (values.has(r) ? structuredClone(values.get(r)!) : undefined),
+    set: async (r, f) => {
       if (!v.available) throw new Error("vault unavailable");
-      values.set(ref, structuredClone(fields));
+      values.set(r, structuredClone(f));
     },
-    async delete(ref) { values.delete(ref); },
-    async entries() { return [...values].map(([ref, fields]) => ({ ref, fields: structuredClone(fields) })); },
-    async refs() { return [...values.keys()]; },
-    async ready() {
-      return { available: v.available, ...(!v.available ? { error: "系统密钥库已锁定。" } : {}) };
-    },
+    delete: async (r) => { values.delete(r); },
+    entries: async () => [...values].map(([ref, fields]) => ({ ref, fields: structuredClone(fields) })),
+    refs: async () => [...values.keys()],
+    ready: async () => ({ available: v.available, ...(!v.available ? { error: "系统密钥库已锁定。" } : {}) }),
   };
   return v;
 }
 
-function mkKeyStore(): ConnectionVaultKeyStore & {
-  keys: Map<string, Buffer>; calls: boolean[]; available: boolean;
-} {
-  const ks = {
-    keys: new Map<string, Buffer>(), calls: [] as boolean[], available: true,
-    async checkAvailability() {
-      if (!ks.available) throw new ConnectionVaultError("connection_vault_locked");
-    },
-    async getOrCreateKey(ns: string, create = true) {
-      ks.calls.push(create);
-      if (!ks.available) throw new ConnectionVaultError("connection_vault_locked");
-      let key = ks.keys.get(ns);
-      if (!key && create) {
-        key = randomBytes(32);
-        ks.keys.set(ns, key);
-      }
-      if (!key) throw new ConnectionVaultError("connection_vault_key_missing");
-      return Buffer.from(key);
-    },
-  };
-  return ks;
-}
-
-function mkGate() {
-  let entered!: () => void;
-  let unblock!: () => void;
-  const started = new Promise<void>((r) => { entered = r; });
-  const wait = new Promise<void>((r) => { unblock = r; });
-  return { entered, unblock, started, wait };
-}
+const mkExec = (): ConnectionExecutionBackend => ({
+  scan: vi.fn(async () => ({ fingerprint: "ssh-ed25519 SHA256:fp", lines: ["host-k"] })),
+  trust: vi.fn(async () => undefined),
+  execute: vi.fn(async (_r, _s, op) => (op.kind === "ssh"
+    ? { kind: "ssh" as const, exitCode: 0, output: "done" }
+    : { kind: "http" as const, status: 200, output: "done" })),
+});
 
 function connFx(platform?: NodeJS.Platform) {
-  const stateDir = useTempDir("kulo-conn-");
+  const stateDir = useTempDir("kc-");
   const vault = mkMemVault();
-  const executor: ConnectionExecutionBackend = {
-    scan: vi.fn(async () => ({ fingerprint: "ssh-ed25519 SHA256:synth-fp", lines: ["synth-host-key"] })),
-    trust: vi.fn(async () => undefined),
-    execute: vi.fn(async (_r, _s, op) => op.kind === "ssh"
-      ? { kind: "ssh" as const, exitCode: 0, output: "done" }
-      : { kind: "http" as const, status: 200, output: "done" }),
-  };
-  const mgr = new KuloConnections({ stateDir, vault, executor, ...(platform ? { platform } : {}) });
+  const executor = mkExec();
   const reopen = () => new KuloConnections({ stateDir, vault, executor, ...(platform ? { platform } : {}) });
-  const vGet = (id: string) => vault.get(`connection:${id}`);
-  return { stateDir, vault, executor, mgr, reopen, vGet };
+  const mgr = reopen();
+  return { stateDir, vault, executor, mgr, reopen, vGet: (id: string) => vault.get(`connection:${id}`) };
 }
 
-const apiReq = (extra: Partial<ConnectionSaveRequest> = {}) => makeConnection({ name: "代码服务", ...extra });
-const customReq = (extra: Partial<ConnectionSaveRequest> = {}): ConnectionSaveRequest => ({
+const apiReq = (x: Partial<CSave> = {}) => makeConnection({ name: "代码服务", ...x });
+const customReq = (x: Partial<CSave> = {}): CSave => ({
   name: "制品凭据", kind: "custom", typeLabel: "制品平台", instructions: "用于同步制品。",
-  credentialFields: [{ key: "tenant", label: "租户" }, { key: "proof", label: "证明" }],
-  secrets: { tenant: "opq-tenant-val", proof: "opq-proof-1\nopq-proof-2" },
-  ...extra,
+  credentialFields: cf(["tenant", "租户"], ["proof", "证明"]),
+  secrets: { tenant: "opq-tenant", proof: "opq-proof-1\nopq-proof-2" }, ...x,
 });
 const scanFiles = (root: string): Buffer[] => fs.readdirSync(root, { withFileTypes: true }).flatMap((e) => {
   const p = path.join(root, e.name);
   return e.isDirectory() ? scanFiles(p) : e.isFile() ? [fs.readFileSync(p)] : [];
 });
+const noDiskLeak = (dir: string, secs: string[]) => {
+  for (const buf of scanFiles(dir)) for (const s of secs) eq(buf.includes(Buffer.from(s)), false);
+};
 
 function isolateEnv() {
   const exists = fs.existsSync;
   vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
   registerCleanup(() => vi.restoreAllMocks());
-  stubEnv({
-    KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "",
-    OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
-  });
+  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "" });
 }
 
 describe("local connection vault", () => {
-  const vaultFx = () => {
-    const stateDir = useTempDir("kulo-vault-");
-    const ks = mkKeyStore();
-    return { stateDir, ks, vault: new LocalConnectionVault({ stateDir, keyStore: ks }) };
-  };
-
-  it("encrypts at rest, rotates nonces, isolates copies, handles empty/CRUD & concurrency", async () => {
-    const { stateDir, ks, vault } = vaultFx();
-    expect([await vault.get("x"), await vault.entries(), await vault.refs(), await vault.ready()])
-      .toEqual([undefined, [], [], { available: true }]);
-    expect([ks.calls, fs.existsSync(vault.filePath)]).toEqual([[], false]);
-    const fields = {
-      username: "acct-p", password: "pw-S38@!", apiKey: "api-1283982",
-      privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nbody\n-----END OPENSSH PRIVATE KEY-----",
-    };
-    await vault.set("c1", fields);
-    expect(await vault.get("c1")).toEqual(fields);
-    const raw = fs.readFileSync(vault.filePath, "utf8");
-    const master = ks.keys.get(vault.namespace)!;
-    for (const s of [...Object.values(fields), "body", master.toString("base64"), master.toString("hex")]) {
-      expect(raw).not.toContain(s);
-    }
-    expect(fs.readdirSync(stateDir)).toEqual(["connection-vault.json"]);
-    if (process.platform !== "win32") expect(fs.statSync(vault.filePath).mode & 0o777).toBe(0o600);
-    expect(await new LocalConnectionVault({ stateDir, keyStore: ks }).get("c1")).toEqual(fields);
+  it("CRUD, nonces, copies, concurrency, tamper, keys, lock & symlinks", async () => {
+    const { stateDir, keyStore: ks, vault: v, reopen } = createTestVault();
+    eq(
+      [await v.get("x"), await v.entries(), await v.refs(), await v.ready(), ks.calls, fs.existsSync(v.filePath)],
+      [undefined, [], [], { available: true }, 0, false],
+    );
+    const fields = { username: "acct-p", password: "pw-S38@!", apiKey: "api-1283982", privateKey: pem("body") };
+    await v.set("c1", fields);
+    eq([await v.get("c1"), await reopen().get("c1"), fs.readdirSync(stateDir)], [fields, fields, ["connection-vault.json"]]);
+    const raw = fs.readFileSync(v.filePath, "utf8");
+    const master = ks.keys.get(v.namespace)!;
+    for (const s of [...Object.values(fields), "body", master.toString("base64"), master.toString("hex")]) expect(raw).not.toContain(s);
+    if (process.platform !== "win32") eq(fs.statSync(v.filePath).mode & 0o777, 0o600);
     const before = JSON.parse(raw).entries.c1;
-    await vault.set("c1", fields);
-    const after = JSON.parse(fs.readFileSync(vault.filePath, "utf8")).entries.c1;
-    expect([after.iv === before.iv, after.data === before.data]).toEqual([false, false]);
-    const copy = (await vault.get("c1"))!;
+    await v.set("c1", fields);
+    const after = readJson<{ entries: { c1: { iv: string; data: string } } }>(v.filePath).entries.c1;
+    eq([after.iv === before.iv, after.data === before.data], [false, false]);
+    const copy = (await v.get("c1"))!;
     copy.password = "mut";
     fields.password = "mut2";
-    expect((await vault.get("c1"))?.password).toBe("pw-S38@!");
-    await vault.set("c2", { apiKey: "k2" });
-    expect(await vault.refs()).toEqual(["c1", "c2"]);
-    await vault.delete("c1");
-    await vault.delete("c1");
-    expect([await vault.get("c1"), await vault.get("c2")]).toEqual([undefined, { apiKey: "k2" }]);
-    await vault.delete("c2");
-    expect(await vault.entries()).toEqual([]);
-    const other = new LocalConnectionVault({ stateDir, keyStore: ks });
-    await Promise.all(
-      Array.from({ length: 40 }, (_, i) => (i % 2 ? vault : other).set(`k-${i}`, { password: `p-${i}` })),
+    await v.set("c2", { apiKey: "k2" });
+    eq([(await v.get("c1"))?.password, await v.refs()], ["pw-S38@!", ["c1", "c2"]]);
+    await v.delete("c1");
+    await v.delete("c1");
+    eq([await v.get("c1"), await v.get("c2")], [undefined, { apiKey: "k2" }]);
+    await v.delete("c2");
+    eq(await v.entries(), []);
+    const other = reopen();
+    await Promise.all(Array.from({ length: 40 }, (_, i) => (i % 2 ? v : other).set(`k-${i}`, { password: `p-${i}` })));
+    eq(
+      [(await v.refs()).length, await other.get("k-0"), await other.get("k-39"), fs.readdirSync(stateDir)],
+      [40, { password: "p-0" }, { password: "p-39" }, ["connection-vault.json"]],
     );
-    expect(await vault.refs()).toHaveLength(40);
-    expect([await other.get("k-0"), await other.get("k-39")]).toEqual([{ password: "p-0" }, { password: "p-39" }]);
-    expect(fs.readdirSync(stateDir)).toEqual(["connection-vault.json"]);
-  });
-
-  it.each(["entry", "manifest", "delete-entry", "rename-entry", "invalid-json", "version"] as const)(
-    "rejects %s tampering without overwriting damaged file",
-    async (kind) => {
-      const { vault } = vaultFx();
-      await vault.set("c1", { password: "t-sec" });
-      const doc = JSON.parse(fs.readFileSync(vault.filePath, "utf8"));
-      if (kind === "entry") doc.entries.c1.data = Buffer.from("x").toString("base64");
-      if (kind === "manifest") doc.manifest.tag = Buffer.alloc(16).toString("base64");
-      if (kind === "delete-entry") delete doc.entries.c1;
-      if (kind === "rename-entry") {
-        doc.entries.c2 = doc.entries.c1;
-        delete doc.entries.c1;
-      }
-      if (kind === "version") doc.version = 2;
-      const bad = kind === "invalid-json" ? "{bad" : JSON.stringify(doc);
-      fs.writeFileSync(vault.filePath, bad);
-      for (const op of [vault.get("c1"), vault.entries(), vault.set("c2", { password: "x" }), vault.delete("c1")]) {
-        await rej(op, "connection_vault_corrupt");
-      }
-      expect([fs.readFileSync(vault.filePath, "utf8"), (await vault.ready()).available]).toEqual([bad, false]);
-    },
-  );
-
-  it("enforces missing/wrong key, namespace copy, lock, error redaction, symlinks & inputs", async () => {
-    const { stateDir, ks, vault } = vaultFx();
-    await vault.set("c1", { password: "m-sec" });
-    const orig = fs.readFileSync(vault.filePath);
-    const empty = mkKeyStore();
-    const noKey = new LocalConnectionVault({ stateDir, keyStore: empty });
-    await rej(noKey.get("c1"), "connection_vault_key_missing");
-    await rej(noKey.set("c2", { password: "x" }), "connection_vault_key_missing");
-    expect([empty.calls, fs.readFileSync(vault.filePath)]).toEqual([[false, false], orig]);
-    const copied = new LocalConnectionVault({ stateDir: useTempDir("kulo-vcopy-"), keyStore: ks });
-    fs.copyFileSync(vault.filePath, copied.filePath);
-    const nCalls = ks.calls.length;
-    await rej(copied.get("c1"), "connection_vault_corrupt");
-    expect(ks.calls).toHaveLength(nCalls);
-    const wrong = new LocalConnectionVault({ stateDir, keyStore: { getOrCreateKey: async () => randomBytes(32) } });
-    await rej(wrong.get("c1"), "connection_vault_corrupt");
-    await rej(wrong.delete("c1"), "connection_vault_corrupt");
-    expect(fs.readFileSync(vault.filePath)).toEqual(orig);
-
-    const locked = vaultFx();
-    locked.ks.available = false;
-    expect(await locked.vault.ready())
-      .toEqual({ available: false, error: "系统密钥库已锁定或未授权，请解锁后重试。" });
-    await rej(locked.vault.set("c1", { password: "x" }), "connection_vault_locked");
-    expect(fs.existsSync(locked.vault.filePath)).toBe(false);
-    locked.ks.available = true;
+    type VDoc = { version: number; manifest: { tag: string }; entries: Record<string, { data: string }> };
+    const muts: Array<(d: VDoc) => string | void> = [
+      (d) => { d.entries.c1!.data = Buffer.from("x").toString("base64"); },
+      (d) => { d.manifest.tag = Buffer.alloc(16).toString("base64"); },
+      (d) => { delete d.entries.c1; },
+      (d) => {
+        d.entries.c2 = d.entries.c1!;
+        delete d.entries.c1;
+      },
+      (d) => { d.version = 2; },
+      () => "{bad",
+    ];
+    for (const mut of muts) {
+      const tv = createTestVault().vault;
+      await tv.set("c1", { password: "t-sec" });
+      const doc = readJson<VDoc>(tv.filePath);
+      const bad = mut(doc) ?? js(doc);
+      fs.writeFileSync(tv.filePath, bad);
+      for (const op of [tv.get("c1"), tv.entries(), tv.set("c2", { password: "x" }), tv.delete("c1")]) await rej(op, "vault_corrupt");
+      eq([fs.readFileSync(tv.filePath, "utf8"), (await tv.ready()).available], [bad, false]);
+    }
+    const mk = createTestVault();
+    await mk.vault.set("c1", { password: "m-sec" });
+    const orig = fs.readFileSync(mk.vault.filePath);
+    const empty = new MemoryKeyStore();
+    const noKey = new LocalConnectionVault({ stateDir: mk.stateDir, keyStore: empty });
+    for (const op of [noKey.get("c1"), noKey.set("c2", { password: "x" })]) await rej(op, "vault_key_missing");
+    eq([empty.calls, empty.keys.size, fs.readFileSync(mk.vault.filePath)], [2, 0, orig]);
+    const copied = new LocalConnectionVault({ stateDir: useTempDir("kvc-"), keyStore: mk.keyStore });
+    fs.copyFileSync(mk.vault.filePath, copied.filePath);
+    const nCalls = mk.keyStore.calls;
+    await rej(copied.get("c1"), "vault_corrupt");
+    eq(mk.keyStore.calls, nCalls);
+    const wrong = new LocalConnectionVault({ stateDir: mk.stateDir, keyStore: { getOrCreateKey: async () => randomBytes(32) } });
+    for (const op of [wrong.get("c1"), wrong.delete("c1")]) await rej(op, "vault_corrupt");
+    eq(fs.readFileSync(mk.vault.filePath), orig);
+    const locked = createTestVault({ locked: true });
+    eq(await locked.vault.ready(), { available: false, error: "系统密钥库已锁定或未授权，请解锁后重试。" });
+    await rej(locked.vault.set("c1", { password: "x" }), "vault_locked");
+    eq(fs.existsSync(locked.vault.filePath), false);
+    locked.unlock();
     await locked.vault.set("c1", { password: "x" });
-    expect(await locked.vault.get("c1")).toEqual({ password: "x" });
-
-    const errDir = useTempDir("kulo-verr-");
+    eq(await locked.vault.get("c1"), { password: "x" });
+    const errDir = useTempDir("kve-");
     const errV = new LocalConnectionVault({
       stateDir: errDir,
-      keyStore: { getOrCreateKey: async () => { throw new Error("diag secret-no-leak"); } },
+      keyStore: { getOrCreateKey: async () => { throw new Error("diag no-leak"); } },
     });
-    await rej(
-      errV.set("c1", { password: "secret-no-leak" }),
-      { code: "connection_vault_unavailable", message: "本机安全凭证存储不可用。" },
-    );
-    expect(fs.readdirSync(errDir)).toEqual([]);
+    await rej(errV.set("c1", { password: "no-leak" }), { code: "connection_vault_unavailable", message: "本机安全凭证存储不可用。" });
+    eq(fs.readdirSync(errDir), []);
     if (process.platform !== "win32") {
       for (const exists of [true, false]) {
-        const s = vaultFx();
-        const target = path.join(useTempDir("kulo-sym-"), "target");
+        const s = createTestVault();
+        const target = path.join(useTempDir("kvs-"), "target");
         if (exists) fs.writeFileSync(target, "untouched");
         fs.symlinkSync(target, s.vault.filePath);
-        await rej(s.vault.set("c1", { password: "x" }), "connection_vault_corrupt");
-        if (exists) expect(fs.readFileSync(target, "utf8")).toBe("untouched");
-        else expect([fs.lstatSync(s.vault.filePath).isSymbolicLink(), fs.existsSync(target)]).toEqual([true, false]);
+        await rej(s.vault.set("c1", { password: "x" }), "vault_corrupt");
+        if (exists) eq(fs.readFileSync(target, "utf8"), "untouched");
+        else eq([fs.lstatSync(s.vault.filePath).isSymbolicLink(), fs.existsSync(target)], [true, false]);
       }
     }
-    const inv = vaultFx();
-    for (const [ref, fields] of [
-      ["../../outside", { password: "s" }],
-      ["c1", { password: { value: "s" } as unknown as string }],
-      ["__proto__", { password: "s" }],
-      ["c1", JSON.parse('{"__proto__":"s"}')],
-    ] as Array<[string, Record<string, string>]>) await rej(inv.vault.set(ref, fields), "connection_vault_invalid_input");
-    expect(fs.existsSync(inv.vault.filePath)).toBe(false);
+    const inv = createTestVault();
+    for (const [ref, flds] of [
+      ["../../outside", { password: "s" }], ["c1", { password: { value: "s" } as unknown as string }],
+      ["__proto__", { password: "s" }], ["c1", JSON.parse('{"__proto__":"s"}')],
+    ] as Array<[string, StrMap]>) await rej(inv.vault.set(ref, flds), "vault_invalid_input");
+    eq(fs.existsSync(inv.vault.filePath), false);
   });
 });
 
 describe("connection records, redaction, scoping, fencing & SSH trust", () => {
-  it("isolates secrets, validates edits/tampering, redaction scopes, rollback & symlinks", async () => {
+  it("isolates secrets, edits/tampering, redaction, rollback & symlinks", async () => {
     const f = connFx();
     const c = await f.mgr.save(apiReq());
     await f.mgr.prepare({ clientId: "w1", kind: "ssh", name: "S" });
     const snap = await f.mgr.snapshot();
-    expect([snap.connections.length, snap.inputs.length, (await f.mgr.snapshot("w1")).inputs.length])
-      .toEqual([1, 0, 1]);
-    expect(JSON.stringify(snap)).not.toContain("synthetic-test-api-secret");
     const metaPath = path.join(f.stateDir, "connections.json");
-    expect(fs.readFileSync(metaPath, "utf8")).not.toContain("synthetic-test-api-secret");
-    expect((await upd(f.mgr, c, { url: "https://api.example.test/v2" })).hasCredential).toBe(true);
-    const doc = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-    doc.connections[c.id].url = "https://attacker.example.test";
-    fs.writeFileSync(metaPath, JSON.stringify(doc));
+    eq([snap.connections.length, snap.inputs.length, (await f.mgr.snapshot("w1")).inputs.length], [1, 0, 1]);
+    for (const raw of [js(snap), fs.readFileSync(metaPath, "utf8")]) expect(raw).not.toContain("synthetic-test-api-secret");
+    eq((await upd(f.mgr, c, { url: "https://api.example.test/v2" })).hasCredential, true);
+    const doc = readJson<{ connections: Record<string, { url: string }> }>(metaPath);
+    doc.connections[c.id]!.url = "https://attacker.test";
+    writeJson(metaPath, doc);
     const re = f.reopen();
     re.grant("T1", 1, [c.id]);
-    await rej(re.use("T1", 1, c.id, { kind: "http", path: "/" }), "connection_credential_mismatch");
+    await rej(re.use("T1", 1, c.id, H0), "credential_mismatch");
     expect(f.executor.execute).not.toHaveBeenCalled();
-
     const f2 = connFx();
-    const acc0 = await f2.mgr.save({ name: "账号", kind: "account", secrets: { password: "pw1" } });
-    expect(acc0.status).toBe("incomplete");
-    const acc1 = await upd(f2.mgr, acc0, { url: "https://acc.example.test", username: "p" });
-    f2.mgr.grant("T1", 1, [acc1.id]);
-    await f2.mgr.use("T1", 1, acc1.id, { kind: "http", path: "/p" });
+    const m2 = f2.mgr;
+    const acc0 = await m2.save({ name: "账号", kind: "account", secrets: { password: "pw1" } });
+    eq(acc0.status, "incomplete");
+    const acc1 = await upd(m2, acc0, { url: "https://acc.test", username: "p" });
+    m2.grant("T1", 1, [acc1.id]);
+    await m2.use("T1", 1, acc1.id, { kind: "http", path: "/p" });
     expect(f2.executor.execute).toHaveBeenCalledWith(
       expect.objectContaining({ id: acc1.id }), expect.objectContaining({ password: "pw1" }),
       expect.anything(), expect.any(AbortSignal),
     );
-    expect(await upd(f2.mgr, acc1, { url: "https://other.example.test" }))
-      .toMatchObject({ status: "incomplete", hasCredential: false });
-    await rej(upd(f2.mgr, acc1, { name: "旧" }), { code: "connection_conflict", status: 409 });
-
-    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nc3ludGg=\n-----END OPENSSH PRIVATE KEY-----";
-    const s1 = await f2.mgr.save({
-      name: "S", kind: "ssh", host: "s.test", username: "k", secrets: { privateKey: key, passphrase: "old" },
-    });
-    const s2 = await upd(f2.mgr, s1, { secrets: { password: "pw2" } });
-    expect([s2.secretFields, (await f2.vGet(s1.id))?.privateKey]).toEqual([["password"], undefined]);
-    const s3 = await upd(f2.mgr, s2, { secrets: { privateKey: key } });
-    expect([s3.secretFields, (await f2.vGet(s1.id))?.password]).toEqual([["privateKey"], undefined]);
-
+    mo(await upd(m2, acc1, { url: "https://other.test" }), { status: "incomplete", hasCredential: false });
+    await rej(upd(m2, acc1, { name: "旧" }), { code: "connection_conflict", status: 409 });
+    const key = pem("c3ludGg=");
+    const s1 = await m2.save({ name: "S", kind: "ssh", host: "s.test", username: "k", secrets: { privateKey: key, passphrase: "old" } });
+    const s2 = await upd(m2, s1, { secrets: { password: "pw2" } });
+    const s3 = await upd(m2, s2, { secrets: { privateKey: key } });
+    eq([s2.secretFields, s3.secretFields, (await f2.vGet(s1.id))?.password], [["password"], ["privateKey"], undefined]);
     const invTok = "synthetic-quoted-device-invitation";
-    const replyText = formatDeviceChatInvitation({
-      hubUrl: "http://host.example.test", hubId: "test-hub", hubName: "测试主机", inviteToken: invTok,
-    });
-    const invRes = await f2.mgr.processText(`请帮我保存这段信息，配对号是 ${invTok}`, { replyText });
-    expect([invRes.text.includes(invTok), JSON.stringify(await f2.vault.entries()).includes(invTok), f2.mgr.redact(replyText).includes(invTok)])
-      .toEqual([false, false, false]);
-
-    const pf = connFx();
-    await pf.mgr.save({ name: "已存", kind: "account", username: "d", url: "https://e.test", secrets: { password: "saved-vault-pw-7788" } });
+    const replyText = formatDeviceChatInvitation({ hubUrl: "http://h.test", hubId: "test-hub", hubName: "主机", inviteToken: invTok });
+    const invRes = await m2.processText(`请帮我保存这段信息，配对号是 ${invTok}`, { replyText });
+    eq(
+      [invRes.text.includes(invTok), js(await f2.vault.entries()).includes(invTok), m2.redact(replyText).includes(invTok)],
+      [false, false, false],
+    );
+    const pm = connFx().mgr;
+    await pm.save({ name: "已存", kind: "account", username: "d", url: "https://e.test", secrets: { password: "saved-pw-7788" } });
     for (const s of [
-      "命令中包含配对令牌 `example_invite_token_123456`",
-      "为你生成的随机密码：K9#mP2$vL8qR4wX1",
-      "kulo env --token node-demo-token",
-      "Here is a basic configuration for Bearer authentication",
+      "命令中包含配对令牌 `example_invite_token_123456`", "为你生成的随机密码：K9#mP2$vL8qR4wX1",
+      "kulo env --token node-demo-token", "Here is a basic configuration for Bearer authentication",
     ]) {
-      expect(pf.mgr.redact(s)).toBe(s);
-      expect(await pf.mgr.processText(s)).toMatchObject({ text: s, saved: false });
+      eq(pm.redact(s), s);
+      mo(await pm.processText(s), { text: s, saved: false });
     }
-    expect(pf.mgr.redact("回显 saved-vault-pw-7788")).toBe("回显 [已隐藏]");
-
+    eq(pm.redact("回显 saved-pw-7788"), "回显 [已隐藏]");
     const rbf = connFx();
     const o1 = await rbf.mgr.save(apiReq());
     const oSet = rbf.vault.set.bind(rbf.vault);
-    rbf.vault.set = vi.fn(async (ref, fields) => {
-      await oSet(ref, fields);
-      if (fields.apiKey === "fail-rep") throw new Error("boom");
+    rbf.vault.set = vi.fn(async (ref, flds) => {
+      await oSet(ref, flds);
+      if (flds.apiKey === "fail-rep") throw new Error("boom");
     });
-    await expect(upd(rbf.mgr, o1, { secrets: { apiKey: "fail-rep" } })).rejects.toThrow("boom");
-    expect((await rbf.vGet(o1.id))?.apiKey).toBe("synthetic-test-api-secret");
-
+    await rThr(upd(rbf.mgr, o1, { secrets: { apiKey: "fail-rep" } }), "boom");
+    eq((await rbf.vGet(o1.id))?.apiKey, "synthetic-test-api-secret");
     const sf = connFx();
-    await sf.vault.set("durable-secret:t", { value: "s-set" });
-    await sf.vault.set("memory-service:t", { apiKey: "s-mem", origin: "https://mem.test" });
-    await sf.vault.set("media:t", { key: "s-med", model: "m-mod" });
-    await sf.vault.set("legacy-provider-backup:t", {
-      format: "legacy-provider-temp-v1", name: "cred.tmp", chunks: '["c1"]', digest: "f".repeat(64),
-    });
+    for (const [k, v] of [
+      ["durable-secret:t", { value: "s-set" }], ["memory-service:t", { apiKey: "s-mem", origin: "https://mem.test" }],
+      ["media:t", { key: "s-med", model: "m-mod" }],
+      ["legacy-provider-backup:t", { format: "legacy-provider-temp-v1", name: "cred.tmp", chunks: '["c1"]', digest: "f".repeat(64) }],
+    ] as Array<[string, StrMap]>) await sf.vault.set(k, v);
     await sf.mgr.initialize();
     for (const s of ["s-set", "s-mem", "s-med"]) expect(sf.mgr.redact(s)).not.toContain(s);
-    for (const pub of ["使用 https://mem.test 和 m-mod", "保留 legacy-provider-temp-v1 和 cred.tmp", '["c1"]', "f".repeat(64)]) {
-      expect(sf.mgr.redact(pub)).toBe(pub);
+    for (const pub of [
+      "使用 https://mem.test 和 m-mod",
+      "保留 legacy-provider-temp-v1 和 cred.tmp",
+      '["c1"]',
+      "f".repeat(64),
+    ]) {
+      eq(sf.mgr.redact(pub), pub);
     }
-
-    const pDir = useTempDir("kulo-prov-");
-    const pV = localVault(pDir, 45);
+    const pDir = useTempDir("kcp-");
+    const pV = seedV(pDir, "45");
     const credPath = path.join(pDir, "credentials.json");
-    const pS = new SecureCredentialStore({ vault: pV, legacyPath: credPath });
-    await pS.modify("openai", async () => ({
-      type: "api_key", key: "owned-prov-sec", env: { KULO_API_KEY_ORIGIN: "https://api.test" },
-    }));
+    await new SecureCredentialStore({ vault: pV, legacyPath: credPath })
+      .modify("openai", async () => makeApiKeyCred("owned-prov-sec", { KULO_API_KEY_ORIGIN: "https://api.test" }));
     const pM = new KuloConnections({ stateDir: pDir, vault: pV, executor: f.executor });
     await pM.initialize();
     await new SecureCredentialStore({ vault: pV, legacyPath: credPath, onSecrets: (v) => pM.rememberSecrets(v) }).initialize();
-    expect([pM.redact("用 openai"), pM.redact("https://api.test")]).toEqual(["用 openai", "https://api.test"]);
-    expect(pM.redact("owned-prov-sec")).not.toContain("owned-prov-sec");
-
-    const symDir = useTempDir("kulo-msym-");
+    eq(
+      [pM.redact("用 openai"), pM.redact("https://api.test"), pM.redact("owned-prov-sec").includes("owned-prov-sec")],
+      ["用 openai", "https://api.test", false],
+    );
+    const symDir = useTempDir("kcs-");
     const out = path.join(symDir, "outside.json");
     fs.writeFileSync(out, "untouched");
     fs.symlinkSync(out, path.join(symDir, "connections.json"));
     expect(() => new KuloConnections({ stateDir: symDir, vault: mkMemVault(), executor: f.executor })).toThrow("连接记录路径无效");
-    expect(fs.readFileSync(out, "utf8")).toBe("untouched");
+    eq(fs.readFileSync(out, "utf8"), "untouched");
   });
 
-  it("enforces task grants, parked requests, deletion aborts, async fencing & shutdown", async () => {
+  it("task grants, parked requests, deletion aborts, async fencing & shutdown", async () => {
     const f = connFx();
     const card = await f.mgr.save(apiReq());
     const useH = (m: KuloConnections, t: string, ep: number, id = card.id, method?: "GET" | "POST", ro?: boolean) =>
-      m.use(t, ep, id, { kind: "http", path: "/", ...(method ? { method } : {}) }, ro ? { readOnly: true } : undefined);
+      m.use(t, ep, id, { ...H0, ...(method ? { method } : {}) }, ro ? { readOnly: true } : undefined);
     await rej(useH(f.mgr, "T1", 1), { status: 403 });
     f.mgr.grant("T1", 1, [card.id]);
     await rej(useH(f.mgr, "T1", 2), { status: 403 });
-    await rej(useH(f.mgr, "T1", 1, card.id, "POST", true), "connection_read_only");
+    await rej(useH(f.mgr, "T1", 1, card.id, "POST", true), "read_only");
     f.executor.execute = vi.fn(async () => ({ kind: "http" as const, status: 200, output: "echo synthetic-test-api-secret" }));
     expect((await useH(f.mgr, "T1", 1, card.id, "GET", true)).output).not.toContain("synthetic-test-api-secret");
-
-    const req = f.mgr.requestAccess({
-      ticketId: "Tp", conversationId: 5, runEpoch: 1, connectionId: card.id, reason: "查", requestId: "c1",
-    });
+    const req = f.mgr.requestAccess({ ticketId: "Tp", conversationId: 5, runEpoch: 1, connectionId: card.id, reason: "查", requestId: "c1" });
     f.mgr.revoke("Tp");
-    expect(f.mgr.getRequest(req.id)?.status).toBe("pending");
     const re = f.reopen();
-    expect(re.getRequest(req.id)?.status).toBe("pending");
-    expect([re.decide(req.id, true).status, re.hasGrant("Tp", 1, card.id)]).toEqual(["approved", true]);
-
+    eq(
+      [f.mgr.getRequest(req.id)?.status, re.getRequest(req.id)?.status, re.decide(req.id, true).status, re.hasGrant("Tp", 1, card.id)],
+      ["pending", "pending", "approved", true],
+    );
     let aborted = false;
-    const armAbort = (g: ReturnType<typeof mkGate>) => {
+    const armAbort = () => {
+      const entered = createDeferred();
       aborted = false;
       f.executor.execute = vi.fn(async (_r, _s, _o, sig) => new Promise<ConnectionUseResult>((_res, reject) => {
         sig!.addEventListener("abort", () => {
           aborted = true;
           reject(new Error("aborted"));
         }, { once: true });
-        g.entered();
+        entered.resolve();
       }));
+      return entered.promise;
     };
-    const g1 = mkGate();
     re.grant("T2", 1, [card.id]);
-    const req2 = re.requestAccess({
-      ticketId: "T3", conversationId: 6, runEpoch: 1, connectionId: card.id, reason: "查", requestId: "c2",
-    });
-    armAbort(g1);
+    const req2 = re.requestAccess({ ticketId: "T3", conversationId: 6, runEpoch: 1, connectionId: card.id, reason: "查", requestId: "c2" });
+    const s1 = armAbort();
     const inUse = useH(re, "T2", 1);
-    await g1.started;
+    await s1;
     re.revoke("T2");
-    await expect(inUse).rejects.toThrow();
-
-    const g2 = mkGate();
-    armAbort(g2);
+    await rThr(inUse);
+    const s2 = armAbort();
     const inTest = re.test(card.id);
-    await g2.started;
+    await s2;
     await re.remove(card.id);
-    await expect(inTest).rejects.toThrow();
-    expect([aborted, re.getRequest(req2.id)?.status]).toEqual([true, "revoked"]);
+    await rThr(inTest);
     await rej(useH(re, "Tp", 1), { status: 403 });
-    expect([await f.vGet(card.id), (await f.reopen().snapshot()).connections]).toEqual([undefined, []]);
-
+    eq(
+      [aborted, re.getRequest(req2.id)?.status, await f.vGet(card.id), (await f.reopen().snapshot()).connections],
+      [true, "revoked", undefined, []],
+    );
     const ff = connFx();
     const fc = await ff.mgr.save(apiReq());
-    const snapRev = { [fc.id]: fc.revision };
     const v2 = await upd(ff.mgr, fc, { name: "改" });
-    expect(() => ff.mgr.grant("T1", 1, [fc.id], snapRev)).toThrow("连接已被修改");
-
+    expect(() => ff.mgr.grant("T1", 1, [fc.id], { [fc.id]: fc.revision })).toThrow("连接已被修改");
     const fenceUse = async (
       stage: "vault" | "assert",
-      onEnter: (fx: ReturnType<typeof connFx>, c: ConnectionRecordView) => Promise<void> | void,
+      onEnter: (fx: ReturnType<typeof connFx>, c: CView) => Promise<void> | void,
       code: string,
     ) => {
       const fx = connFx();
       const c = await fx.mgr.save(apiReq());
       fx.mgr.grant("T1", 1, [c.id], { [c.id]: c.revision });
-      const g = mkGate();
+      const [entered, gate] = [createDeferred(), createGate()];
       const oGet = fx.vault.get.bind(fx.vault);
       if (stage === "vault") {
         fx.vault.get = vi.fn(async (ref) => {
           const hit = await oGet(ref);
-          g.entered();
-          await g.wait;
+          entered.resolve();
+          await gate.promise;
           return hit;
         });
       }
-      const p = fx.mgr.use("T1", 1, c.id, { kind: "http", path: "/" }, {
+      const p = fx.mgr.use("T1", 1, c.id, H0, {
         assertActive: async () => {
           if (stage !== "assert") return;
-          g.entered();
-          await g.wait;
+          entered.resolve();
+          await gate.promise;
         },
       });
-      await g.started;
+      await entered.promise;
       fx.vault.get = oGet;
       await onEnter(fx, c);
-      g.unblock();
+      gate.resolve();
       await rej(p, code);
       expect(fx.executor.execute).not.toHaveBeenCalled();
     };
-    await fenceUse("vault", (fx, c) => upd(fx.mgr, c, { name: "改" }).then(() => undefined), "connection_access_revoked");
-    await fenceUse("vault", (fx, c) => {
-      fx.mgr.cancelRequests("T1");
-      fx.mgr.grant("T1", 1, [c.id]);
-    }, "connection_access_revoked");
-    await fenceUse("assert", (fx, c) => {
-      fx.mgr.cancelRequests("T1");
-      fx.mgr.grant("T1", 1, [c.id], { [c.id]: c.revision });
-    }, "connection_access_revoked");
-    await fenceUse("assert", (fx, c) => {
-      fx.mgr.close();
-      expect(() => fx.mgr.grant("T1", 1, [c.id])).toThrow("连接服务已关闭");
-    }, "connection_manager_closed");
+    const cases: Array<["vault" | "assert", (fx: ReturnType<typeof connFx>, c: CView) => Promise<void> | void, string]> = [
+      ["vault", (fx, c) => upd(fx.mgr, c, { name: "改" }).then(() => undefined), "access_revoked"],
+      ["vault", (fx, c) => {
+        fx.mgr.cancelRequests("T1");
+        fx.mgr.grant("T1", 1, [c.id]);
+      }, "access_revoked"],
+      ["assert", (fx, c) => {
+        fx.mgr.cancelRequests("T1");
+        fx.mgr.grant("T1", 1, [c.id], { [c.id]: c.revision });
+      }, "access_revoked"],
+      ["assert", (fx, c) => {
+        fx.mgr.close();
+        expect(() => fx.mgr.grant("T1", 1, [c.id])).toThrow("连接服务已关闭");
+      }, "manager_closed"],
+    ];
+    for (const [st, fn, code] of cases) await fenceUse(st, fn, code);
     ff.mgr.close();
-    await rej(ff.mgr.test(v2.id), "connection_manager_closed");
-    await rej(useH(ff.mgr, "Tc", 1, v2.id), "connection_manager_closed");
+    for (const op of [ff.mgr.test(v2.id), useH(ff.mgr, "Tc", 1, v2.id)]) await rej(op, "manager_closed");
   });
 
-  it("enforces SSH trust, CRLF key normalization, failover/MITM mismatch & device resolution", async () => {
+  it("SSH trust, CRLF key normalization, MITM mismatch & device resolution", async () => {
     const f = connFx("darwin");
+    const m = f.mgr;
     let hasKnown = true;
     const clearTrusted = vi.fn();
     const khPath = path.join(f.stateDir, "connection-runtime", "trusted.known-hosts");
-    f.executor.hasTrustedHost = vi.fn(() => hasKnown);
-    f.executor.trustedHostPath = vi.fn(() => (hasKnown ? khPath : undefined));
-    f.executor.clearTrustedHost = clearTrusted;
+    Object.assign(f.executor, {
+      hasTrustedHost: vi.fn(() => hasKnown),
+      trustedHostPath: vi.fn(() => (hasKnown ? khPath : undefined)),
+      clearTrustedHost: clearTrusted,
+    });
     const events: Array<{ type: string; connectionId: string }> = [];
-    f.mgr.setOnSshChangedHook((e) => events.push(e));
-    const card = await f.mgr.save({
-      name: "LocalStation", kind: "ssh", host: "10.0.0.10", port: 22, username: "demo",
-      secrets: { privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\r\nZmFrZQ==\r\n-----END OPENSSH PRIVATE KEY-----\r\n" },
+    m.setOnSshChangedHook((e) => events.push(e));
+    const card = await m.save({
+      name: "LS", kind: "ssh", host: "10.0.0.10", port: 22, username: "demo",
+      secrets: { privateKey: `${pem("ZmFrZQ==", "\r\n")}\r\n` },
     });
-    expect((await f.vGet(card.id))?.privateKey)
-      .toBe("-----BEGIN OPENSSH PRIVATE KEY-----\nZmFrZQ==\n-----END OPENSSH PRIVATE KEY-----\n");
-
-    f.mgr.grant("Tssh", 1, [card.id]);
-    const runSsh = () => f.mgr.use("Tssh", 1, card.id, { kind: "ssh", command: "id" });
-    await expect(runSsh()).rejects.toThrow("「授权凭据」");
-    await rej(runSsh(), "connection_host_untrusted");
-    await rej(f.mgr.resolveSshForDevice(card.id), { code: "connection_ssh_unverified", status: 409 });
-
-    const errObj = (code: string, status?: number) => Object.assign(new Error(code), { code, ...(status ? { status } : {}) });
-    vi.mocked(f.executor.scan).mockRejectedValueOnce(errObj("connection_local_network_blocked"));
-    expect(await f.mgr.test(card.id)).toMatchObject({ connection: { status: "error" }, errorCode: "connection_local_network_blocked" });
-    const s1 = await f.mgr.test(card.id);
-    await rej(f.mgr.trust(card.id, "wrong-fp"), "connection_host_scan_expired");
-    expect((await f.mgr.trust(card.id, s1.fingerprint!)).revision).toBe(card.revision);
+    eq((await f.vGet(card.id))?.privateKey, `${pem("ZmFrZQ==")}\n`);
+    const t = (o?: { rescan?: boolean }) => m.test(card.id, o);
+    const tr = (fp: string) => m.trust(card.id, fp);
+    const gr = (id: string) => m.grant(id, 1, [card.id]);
+    const has = (id: string) => m.hasGrant(id, 1, card.id);
+    gr("Tssh");
+    const runSsh = () => m.use("Tssh", 1, card.id, { kind: "ssh", command: "id" });
+    await rThr(runSsh(), "「授权凭据」");
+    await rej(runSsh(), "host_untrusted");
+    await rej(m.resolveSshForDevice(card.id), { code: "connection_ssh_unverified", status: 409 });
+    vi.mocked(f.executor.scan).mockRejectedValueOnce(errObj("local_network_blocked"));
+    mo(await t(), { connection: { status: "error" }, errorCode: "connection_local_network_blocked" });
+    const s1 = await t();
+    await rej(tr("wrong-fp"), "host_scan_expired");
+    eq((await tr(s1.fingerprint!)).revision, card.revision);
     f.executor.probeSsh = vi.fn(async () => ({ exitCode: 0, stderr: "", output: "" }));
-    const ver = await f.mgr.test(card.id);
-    expect([ver.connection.status, events.at(-1)]).toEqual(["verified", { type: "verified", connectionId: card.id }]);
-    const ren = await upd(f.mgr, ver.connection, { name: "LocalStation 主机" });
-    expect(ren.status).toBe("verified");
-    expect(await f.mgr.resolveSshForDevice(card.id)).toMatchObject({ knownHostsPath: khPath });
-
+    const ver = await t();
+    const ren = await upd(m, ver.connection, { name: "LS 主机" });
+    eq([ver.connection.status, events.at(-1), ren.status], ["verified", { type: "verified", connectionId: card.id }, "verified"]);
+    mo(await m.resolveSshForDevice(card.id), { knownHostsPath: khPath });
     hasKnown = false;
-    await rej(f.mgr.resolveSshForDevice(card.id), { code: "connection_host_untrusted", status: 409 });
-    f.mgr.grant("Tssh", 1, [card.id]);
-    const rec = await f.mgr.test(card.id);
-    expect([rec.hostMismatch, (await f.mgr.trust(card.id, rec.fingerprint!)).revision, f.mgr.hasGrant("Tssh", 1, card.id)])
-      .toEqual([undefined, ren.revision, true]);
+    await rej(m.resolveSshForDevice(card.id), { code: "connection_host_untrusted", status: 409 });
+    gr("Tssh");
+    const rec = await t();
+    eq([rec.hostMismatch, (await tr(rec.fingerprint!)).revision, has("Tssh")], [undefined, ren.revision, true]);
     vi.mocked(f.executor.scan).mockResolvedValueOnce({ fingerprint: "ssh-ed25519 SHA256:mitm", lines: ["k ssh-ed25519 AA"] });
-    expect(await f.mgr.test(card.id))
-      .toMatchObject({ hostMismatch: true, previousFingerprint: s1.fingerprint, errorCode: "connection_host_mismatch" });
-    expect(f.mgr.hasGrant("Tssh", 1, card.id)).toBe(false);
-
+    mo(await t(), { hostMismatch: true, previousFingerprint: s1.fingerprint, errorCode: "connection_host_mismatch" });
+    eq(has("Tssh"), false);
     hasKnown = true;
-    f.mgr.grant("Tssh2", 1, [card.id]);
+    gr("Tssh2");
     f.executor.probeSsh = vi.fn(async () => ({ exitCode: 255, stderr: "REMOTE HOST IDENTIFICATION HAS CHANGED!", output: "" }));
-    expect(await f.mgr.test(card.id)).toMatchObject({ hostMismatch: true, errorCode: "connection_host_mismatch" });
-    expect(f.mgr.hasGrant("Tssh2", 1, card.id)).toBe(false);
+    mo(await t(), { hostMismatch: true, errorCode: "connection_host_mismatch" });
+    eq(has("Tssh2"), false);
     vi.mocked(f.executor.scan).mockResolvedValueOnce({ fingerprint: "ssh-ed25519 SHA256:new", lines: ["k ssh-ed25519 BB"] });
-    const rs = await f.mgr.test(card.id, { rescan: true });
-    f.mgr.grant("Tssh3", 1, [card.id]);
-    const reT = await f.mgr.trust(card.id, rs.fingerprint!);
-    expect([reT.revision, f.mgr.hasGrant("Tssh3", 1, card.id)]).toEqual([ren.revision + 1, false]);
-
-    f.mgr.setSshInUseGuard((id) => {
-      if (id === card.id) throw errObj("connection_in_use_by_device", 409);
-    });
-    await rej(f.mgr.remove(card.id), { code: "connection_in_use_by_device", status: 409 });
-    await rej(
-      upd(f.mgr, reT, { kind: "account", url: "https://e.test", secrets: { password: "p" } }),
-      { code: "connection_in_use_by_device", status: 409 },
+    const rs = await t({ rescan: true });
+    gr("Tssh3");
+    const reT = await tr(rs.fingerprint!);
+    eq([reT.revision, has("Tssh3")], [ren.revision + 1, false]);
+    m.setSshInUseGuard((id) => { if (id === card.id) throw errObj("in_use_by_device", 409); });
+    for (const op of [m.remove(card.id), upd(m, reT, { kind: "account", url: "https://e.test", secrets: { password: "p" } })]) {
+      await rej(op, { code: "connection_in_use_by_device", status: 409 });
+    }
+    m.setSshInUseGuard(undefined);
+    const rot = await upd(m, reT, { secrets: { password: "pw-2" } });
+    eq(
+      [rot.status, events.at(-1), (await m.resolveSshForDevice(card.id, { requireVerified: false })).secrets.password],
+      ["saved", { type: "credentials-rotated", connectionId: card.id }, "pw-2"],
     );
-    f.mgr.setSshInUseGuard(undefined);
-    const rot = await upd(f.mgr, reT, { secrets: { password: "pw-2" } });
-    expect([rot.status, events.at(-1)]).toEqual(["saved", { type: "credentials-rotated", connectionId: card.id }]);
-    expect((await f.mgr.resolveSshForDevice(card.id, { requireVerified: false })).secrets.password).toBe("pw-2");
-    await rej(upd(f.mgr, rot, { host: "10.0.0.11" }), { code: "connection_ssh_secret_required_on_target_change", status: 400 });
-    await upd(f.mgr, rot, { host: "10.0.0.11", secrets: { password: "pw-3" } });
-    expect(clearTrusted).toHaveBeenCalledTimes(1);
-    await f.mgr.remove(card.id);
+    await rej(upd(m, rot, { host: "10.0.0.11" }), { code: "connection_ssh_secret_required_on_target_change", status: 400 });
+    await upd(m, rot, { host: "10.0.0.11", secrets: { password: "pw-3" } });
+    await m.remove(card.id);
     expect(clearTrusted).toHaveBeenCalledTimes(2);
   });
 });
 
 describe("custom & ordinary information cards", () => {
-  it("encrypts multiline custom cards, validates schema/describe & rejects unsafe fields", async () => {
-    const dir = useTempDir("kulo-cust-");
-    const lv = localVault(dir, 27);
-    const m = new KuloConnections({ stateDir: dir, vault: lv, executor: connFx().executor });
-    const saved = await m.save(customReq());
-    expect(saved).toMatchObject({ kind: "custom", status: "saved", hasCredential: true, secretFields: ["tenant", "proof"] });
+  it("multiline custom cards, schema/describe & unsafe fields", async () => {
+    const dir = useTempDir("kcu-");
+    const ex = mkExec();
+    const saved = await new KuloConnections({ stateDir: dir, vault: seedV(dir, "27"), executor: ex }).save(customReq());
+    mo(saved, { kind: "custom", status: "saved", hasCredential: true, secretFields: ["tenant", "proof"] });
     for (const fn of ["connections.json", "connection-vault.json"]) {
-      expect(fs.readFileSync(path.join(dir, fn), "utf8")).not.toMatch(/opq-tenant-val|opq-proof-1/);
+      expect(fs.readFileSync(path.join(dir, fn), "utf8")).not.toMatch(/opq-tenant|opq-proof-1/);
     }
-    const rv = localVault(dir, 27);
-    const rm = new KuloConnections({ stateDir: dir, vault: rv, executor: connFx().executor });
+    const rv = seedV(dir, "27");
+    const rm = new KuloConnections({ stateDir: dir, vault: rv, executor: ex });
     await rm.initialize();
     const proof = customReq().secrets!.proof!;
-    expect((await rv.get(`connection:${saved.id}`))?.proof).toBe(proof);
-    for (const val of ["opq-tenant-val", proof, Buffer.from(proof).toString("base64")]) {
-      expect(rm.redact(val)).not.toContain(val.slice(0, 14));
-    }
-
+    eq((await rv.get(`connection:${saved.id}`))?.proof, proof);
+    for (const val of ["opq-tenant", proof, Buffer.from(proof).toString("base64")]) expect(rm.redact(val)).not.toContain(val.slice(0, 10));
     const f = connFx();
-    const c1 = await f.mgr.save(customReq({ url: "https://one.test/v1" }));
-    const c2 = await f.mgr.save({
-      name: c1.name, kind: "custom", id: c1.id, expectedRevision: c1.revision,
-      url: "https://one.test/v2", secrets: { tenant: "rep-ten" },
+    const m = f.mgr;
+    const c1 = await m.save(customReq({ url: "https://one.test/v1" }));
+    const c2 = await upd(m, c1, { url: "https://one.test/v2", secrets: { tenant: "rep-ten" } });
+    eq((await f.vGet(c1.id))?.proof, proof);
+    m.grant("Tc", 1, [c1.id]);
+    const d1 = await desc(m, c2, {
+      name: "工作",
+      typeLabel: "签名",
+      instructions: "发",
+      credentialFields: cf(["proof", "证明"], ["tenant", "组织"]),
     });
-    expect((await f.vGet(c1.id))?.proof).toBe(proof);
-    f.mgr.grant("Tc", 1, [c1.id]);
-    const desc = await f.mgr.describe({
-      id: c1.id, expectedRevision: c2.revision, name: "工作", typeLabel: "签名", instructions: "发",
-      credentialFields: [{ key: "proof", label: "证明" }, { key: "tenant", label: "组织" }],
-    });
-    expect(f.mgr.hasGrant("Tc", 1, c1.id)).toBe(false);
-    await rej(f.mgr.describe({ id: c1.id, expectedRevision: c2.revision, name: "旧" }), "connection_conflict");
-    f.mgr.grant("Tc", 2, [c1.id]);
-    for (const op of [
-      f.mgr.test(c1.id),
-      f.mgr.use("Tc", 2, c1.id, { kind: "http", path: "/" }),
-      f.mgr.use("Tc", 2, c1.id, { kind: "ssh", command: "exit 0" }),
-    ]) await rej(op, { code: "connection_adapter_unavailable", status: 409 });
-
-    const re = f.reopen();
-    const dRe = (x: Record<string, unknown>) => re.describe({ id: c1.id, expectedRevision: desc.revision, ...x } as never);
+    eq(m.hasGrant("Tc", 1, c1.id), false);
+    await rej(desc(m, c2, { name: "旧" }), "conflict");
+    m.grant("Tc", 2, [c1.id]);
+    for (const op of [m.test(c1.id), m.use("Tc", 2, c1.id, H0), m.use("Tc", 2, c1.id, { kind: "ssh", command: "exit 0" })]) {
+      await rej(op, { code: "connection_adapter_unavailable", status: 409 });
+    }
+    const dRe = (x: Rec) => desc(f.reopen(), d1, x);
     for (const ch of [
       { name: "rep-ten" }, { typeLabel: "rep-ten" }, { instructions: "用 rep-ten" },
-      { name: JSON.stringify(proof).slice(1, -1) }, { name: encodeURIComponent(proof) },
-      { name: Buffer.from(proof).toString("base64") },
-      { credentialFields: [{ key: "tenant", label: "rep-ten" }, { key: "proof", label: "证明" }] },
-    ]) await expect(dRe(ch)).rejects.toThrow();
-    for (const sch of [
-      [{ key: "tenant", label: "a" }],
-      [{ key: "tenant", label: "a" }, { key: "x", label: "b" }],
-      [{ key: "tenant", label: "a" }, { key: "proof", label: "b" }, { key: "e", label: "c" }],
-    ]) await expect(dRe({ credentialFields: sch })).rejects.toThrow("不能增加、删除或更换");
-    await expect(dRe({ secrets: { tenant: "x" } })).rejects.toThrow("只能修改");
-    await expect(dRe({ credentialRef: "x" })).rejects.toThrow("只能修改");
-    await expect(dRe({ credentialFields: [{ key: "tenant", label: "a", value: "x" }, { key: "proof", label: "b" }] }))
-      .rejects.toThrow("字段定义无效");
-
-    const pruned = await upd(f.mgr, desc, { credentialFields: [{ key: "tenant", label: "组织" }] });
-    expect((await f.vGet(c1.id))?.proof).toBeUndefined();
-    await expect(upd(f.mgr, pruned, { secrets: { proof: "no" } })).rejects.toThrow("定义不匹配");
-    expect(await upd(f.mgr, pruned, { url: "https://two.test/v2" })).toMatchObject({ hasCredential: false, status: "incomplete" });
-    const opq = await f.mgr.save({ name: "不预设", kind: "custom", secrets: { privateKey: "a\nb", password: "c\nd" } });
-    expect(await upd(f.mgr, opq, { credentialFields: [] })).toMatchObject({ hasCredential: false, status: "incomplete" });
-
+      { name: js(proof).slice(1, -1) }, { name: encodeURIComponent(proof) }, { name: Buffer.from(proof).toString("base64") },
+      { credentialFields: cf(["tenant", "rep-ten"], ["proof", "证明"]) },
+    ]) await rThr(dRe(ch));
+    for (const [x, msg] of [
+      [{ credentialFields: cf(["tenant", "a"]) }, "不能增加、删除或更换"],
+      [{ credentialFields: cf(["tenant", "a"], ["x", "b"]) }, "不能增加、删除或更换"],
+      [{ credentialFields: cf(["tenant", "a"], ["proof", "b"], ["e", "c"]) }, "不能增加、删除或更换"],
+      [{ secrets: { tenant: "x" } }, "只能修改"], [{ credentialRef: "x" }, "只能修改"],
+      [{ credentialFields: [{ key: "tenant", label: "a", value: "x" }, { key: "proof", label: "b" }] }, "字段定义无效"],
+    ] as Array<[Rec, string]>) await rThr(dRe(x), msg);
+    const pruned = await upd(m, d1, { credentialFields: cf(["tenant", "组织"]) });
+    eq((await f.vGet(c1.id))?.proof, undefined);
+    await rThr(upd(m, pruned, { secrets: { proof: "no" } }), "定义不匹配");
+    mo(await upd(m, pruned, { url: "https://two.test/v2" }), { hasCredential: false, status: "incomplete" });
+    const opq = await m.save({ name: "不预设", kind: "custom", secrets: { privateKey: "a\nb", password: "c\nd" } });
+    mo(await upd(m, opq, { credentialFields: [] }), { hasCredential: false, status: "incomplete" });
     const pf = connFx();
     const rawJ = '请保存这个自定义凭据：{"tenantCode":"t1","deviceProof":"p2","backupPhrase":"b3"}';
     const jr = await pf.mgr.processText(rawJ, { requestId: "cj1" });
-    expect((await pf.mgr.processText(rawJ, { requestId: "cj1" })).connectionIds).toEqual(jr.connectionIds);
-    expect(Object.values((await pf.vGet(jr.connectionIds[0]!))!)).toEqual(expect.arrayContaining(["t1", "p2", "b3"]));
+    eq((await pf.mgr.processText(rawJ, { requestId: "cj1" })).connectionIds, jr.connectionIds);
+    eq(Object.values((await pf.vGet(jr.connectionIds[0]!))!), expect.arrayContaining(["t1", "p2", "b3"]));
     const brk = '请保存这段凭据：{"tenant":"opq-fb", "broken":';
     const fb = await pf.mgr.processText(brk, { requestId: "fb1" });
     expect(Object.values((await pf.vGet(fb.connectionIds[0]!))!)).toContain(brk);
-
     const uf = connFx();
-    const saveC = (x: Partial<ConnectionSaveRequest>) => uf.mgr.save({ name: "自定义", kind: "custom", ...x });
+    const saveC = (x: Partial<CSave>) => uf.mgr.save({ name: "自定义", kind: "custom", ...x });
     for (const k of ["__binding", "__proto__", "constructor", "prototype", "toString"]) {
-      await expect(saveC({ secrets: Object.fromEntries([[k, "s"]]) })).rejects.toThrow("凭据字段无效");
+      await rThr(saveC({ secrets: Object.fromEntries([[k, "s"]]) }), "凭据字段无效");
     }
     for (const r of [
-      { credentialFields: [{ key: "v", label: "a" }, { key: "v", label: "b" }], secrets: { v: "s" } },
+      { credentialFields: cf(["v", "a"], ["v", "b"]), secrets: { v: "s" } },
       { secrets: Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`f_${i}`, `s-${i}`])) },
       { secrets: { v: "x".repeat(256 * 1024 + 1) } },
       { secrets: Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`f_${i}`, "x".repeat(200 * 1024)])) },
-      { credentialFields: [{ key: "v", label: "opq-sec" }], secrets: { v: "opq-sec" } },
-      { credentialFields: [{ key: "opqKey", label: "证明" }], secrets: { opqKey: "opqKey" } },
-    ] as Array<Partial<ConnectionSaveRequest>>) await expect(saveC(r)).rejects.toThrow();
-    expect(fs.existsSync(path.join(uf.stateDir, "connections.json"))).toBe(false);
+      { credentialFields: cf(["v", "opq-sec"]), secrets: { v: "opq-sec" } },
+      { credentialFields: cf(["opqKey", "证明"]), secrets: { opqKey: "opqKey" } },
+    ] as Array<Partial<CSave>>) await rThr(saveC(r));
+    eq(fs.existsSync(path.join(uf.stateDir, "connections.json")), false);
   });
 
-  it("enforces ordinary information provenance, reclassification guards & secret filtering", async () => {
+  it("ordinary information provenance, reclassification & secret filtering", async () => {
     const f = connFx();
-    const read = (m: KuloConnections, t: string, ep: number, id: string, readOnly?: boolean) =>
-      m.use(t, ep, id, { kind: "information", action: "read" }, readOnly ? { readOnly } : undefined);
-    const submit = async (prep: Parameters<KuloConnections["prepare"]>[0], body: ConnectionSaveRequest) => {
-      const inp = await f.mgr.prepare(prep);
-      return f.mgr.submitInput(inp.id, prep.clientId, body);
-    };
+    const m = f.mgr;
+    const read = (mgr: KuloConnections, t: string, ep: number, id: string, readOnly?: boolean) =>
+      mgr.use(t, ep, id, { kind: "information", action: "read" }, readOnly ? { readOnly } : undefined);
+    const submit = async (prep: Parameters<KuloConnections["prepare"]>[0], body: CSave) =>
+      m.submitInput((await m.prepare(prep)).id, prep.clientId, body);
     const i1 = await submit({ clientId: "hw", kind: "custom", category: "information", name: "资料" }, {
-      name: "资料", kind: "custom",
-      credentialFields: [{ key: "addr", label: "地址" }, { key: "pref", label: "偏好" }],
+      name: "资料", kind: "custom", credentialFields: cf(["addr", "地址"], ["pref", "偏好"]),
       secrets: { addr: "合成路 123 号", pref: "不放辣椒" },
     });
-    const i2 = await submit(
-      { clientId: "hw", connectionId: i1.id },
-      { ...i1, expectedRevision: i1.revision, secrets: { pref: "少放盐" } },
-    );
-    expect(i2.canReadInformation).toBe(true);
-    f.mgr.grant("Ti", 1, [i1.id]);
-    expect((await read(f.mgr, "Ti", 1, i1.id)).output).toMatch(/合成路 123 号.*少放盐/s);
-    expect(f.mgr.redact("少放盐")).toBe("少放盐");
-
-    const prot = await f.mgr.save({ name: "受保护", kind: "custom", secrets: { proof: "opq-prot-sec" } });
+    const i2 = await submit({ clientId: "hw", connectionId: i1.id }, { ...i1, expectedRevision: i1.revision, secrets: { pref: "少放盐" } });
+    m.grant("Ti", 1, [i1.id]);
+    eq([i2.canReadInformation, m.redact("少放盐")], [true, "少放盐"]);
+    expect((await read(m, "Ti", 1, i1.id)).output).toMatch(/合成路 123 号.*少放盐/s);
+    const prot = await m.save({ name: "受保护", kind: "custom", secrets: { proof: "opq-prot-sec" } });
     const mv = await submit(
       { clientId: "hw", connectionId: prot.id },
-      { ...prot, category: "information", credentialFields: [{ key: "proof", label: "内容" }], secrets: {} },
+      { ...prot, category: "information", credentialFields: cf(["proof", "内容"]), secrets: {} },
     );
     const b64 = await submit(
       { clientId: "hw", connectionId: prot.id },
       { ...mv, secrets: { proof: Buffer.from("opq-prot-sec").toString("base64") } },
     );
-    expect([mv.canReadInformation, b64.canReadInformation]).toEqual([false, false]);
-
+    eq([mv.canReadInformation, b64.canReadInformation], [false, false]);
     const meta = path.join(f.stateDir, "connections.json");
-    const doc = JSON.parse(fs.readFileSync(meta, "utf8"));
-    doc.connections[prot.id].canReadInformation = true;
-    delete doc.connections[i1.id].category;
-    fs.writeFileSync(meta, JSON.stringify(doc));
+    const doc = readJson<{ connections: Record<string, Rec> }>(meta);
+    doc.connections[prot.id]!.canReadInformation = true;
+    delete doc.connections[i1.id]!.category;
+    writeJson(meta, doc);
     const re = f.reopen();
     await re.initialize();
     const rs = (await re.snapshot()).connections;
-    expect([rs.find((c) => c.id === prot.id)?.canReadInformation, rs.find((c) => c.id === i1.id)?.category])
-      .toEqual([false, "credential"]);
+    eq([rs.find((c) => c.id === prot.id)?.canReadInformation, rs.find((c) => c.id === i1.id)?.category], [false, "credential"]);
     re.grant("Ti", 2, [prot.id]);
-    await rej(read(re, "Ti", 2, prot.id), "connection_information_protected");
-    await expect(re.save({
+    await rej(read(re, "Ti", 2, prot.id), "information_protected");
+    await rThr(re.save({
       name: "伪造", kind: "custom", category: "information", secrets: { __informationReadable: "1", content: "x" },
-    })).rejects.toThrow("凭据字段无效");
-
+    }), "凭据字段无效");
     const f2 = connFx();
+    const m2 = f2.mgr;
     const fact = "上海市合成路 123 号 8 楼";
-    await f2.mgr.processText(`请记住我的办公室地址是${fact}`, { requestId: "rem1" });
-    const fc = (await f2.mgr.snapshot()).connections[0]!;
-    expect(fc).toMatchObject({ category: "information", name: "办公室地址", canReadInformation: true });
-    expect((await f2.vGet(fc.id))?.__informationReadable).toBe("1");
-    await rej(read(f2.mgr, "Tf", 1, fc.id), "connection_access_denied");
-    f2.mgr.grant("Tf", 1, [fc.id]);
-    expect((await read(f2.mgr, "Tf", 1, fc.id, true)).output).toContain(fact);
-
-    const d2 = await f2.mgr.describe({
-      id: fc.id, expectedRevision: fc.revision, name: "地址2", credentialFields: [{ key: "content", label: "内容" }],
-    });
-    const unch = await upd(f2.mgr, d2, { secrets: {} });
-    const man = await upd(f2.mgr, unch, { secrets: { content: "manual-val" } });
-    expect([unch.canReadInformation, man.canReadInformation]).toEqual([true, false]);
+    await m2.processText(`请记住我的办公室地址是${fact}`, { requestId: "rem1" });
+    const fc = (await m2.snapshot()).connections[0]!;
+    mo(fc, { category: "information", name: "办公室地址", canReadInformation: true });
+    eq((await f2.vGet(fc.id))?.__informationReadable, "1");
+    await rej(read(m2, "Tf", 1, fc.id), "access_denied");
+    m2.grant("Tf", 1, [fc.id]);
+    expect((await read(m2, "Tf", 1, fc.id, true)).output).toContain(fact);
+    const d2 = await desc(m2, fc, { name: "地址2", credentialFields: cf(["content", "内容"]) });
+    const unch = await upd(m2, d2, { secrets: {} });
+    const man = await upd(m2, unch, { secrets: { content: "manual-val" } });
+    eq([unch.canReadInformation, man.canReadInformation], [true, false]);
     for (const msg of [
-      "请记住我的要求：把代码保存到 app.ts",
-      "请记住我的设置是修改项目配置文件",
-      "请把这段代码保存到 app.ts",
-    ]) expect((await f2.mgr.processText(msg)).saved).toBe(false);
-    f2.mgr.rememberSecrets(["opq-known-cred"]);
-    const kn = await f2.mgr.processText("请记住我的备注是opq-known-cred", { requestId: "u1" });
-    expect(kn.text).not.toContain("opq-known-cred");
-    const lat = await f2.mgr.processText("请记住我的备注是opq-later-val", { requestId: "l1" });
-    f2.mgr.grant("Tf", 2, [lat.connectionIds[0]!]);
-    f2.mgr.rememberSecrets(["opq-later-val"]);
-    expect((await read(f2.mgr, "Tf", 2, lat.connectionIds[0]!)).output).not.toContain("opq-later-val");
+      "请记住我的要求：把代码保存到 app.ts", "请记住我的设置是修改项目配置文件", "请把这段代码保存到 app.ts",
+    ]) eq((await m2.processText(msg)).saved, false);
+    m2.rememberSecrets(["opq-known-cred"]);
+    expect((await m2.processText("请记住我的备注是opq-known-cred", { requestId: "u1" })).text).not.toContain("opq-known-cred");
+    const lat = await m2.processText("请记住我的备注是opq-later-val", { requestId: "l1" });
+    m2.grant("Tf", 2, [lat.connectionIds[0]!]);
+    m2.rememberSecrets(["opq-later-val"]);
+    expect((await read(m2, "Tf", 2, lat.connectionIds[0]!)).output).not.toContain("opq-later-val");
   });
 });
 
 describe("connection credential ingress & HTTP boundary", () => {
-  async function ingressFx(failSaving = false, enableLocalEnv = false) {
+  async function ingressFx(locked = false, enableLocalEnv = false) {
     isolateEnv();
-    const stateDir = useTempDir("kulo-ing-");
+    const { stateDir, vault } = createTestVault({ prefix: "ki-", seed: "7", locked });
     const requests: string[] = [];
     let titles = 0;
-    const provider = fauxProvider({ provider: "conn-ing", models: [{ id: "test" }] });
-    provider.setResponses(Array.from({ length: 30 }, () => (t: TranscriptContext) => {
-      const s = JSON.stringify(t.messages);
-      requests.push(s);
-      if (s.includes("Generate a concise noun-phrase title for this Kulo conversation")) {
-        titles += 1;
-        return fauxAssistantMessage('{"title":"连接授权设置"}');
-      }
-      return fauxAssistantMessage("已处理。");
-    }));
-    const models = createModels();
-    models.setProvider(routeSettingsTitleRequests(provider));
-    const keyStore = {
-      getOrCreateKey: async () => {
-        if (failSaving) throw new ConnectionVaultError("connection_vault_locked");
-        return Buffer.alloc(32, 7);
-      },
-    };
-    const vault = new LocalConnectionVault({ stateDir, keyStore });
     const mgr = new KuloConnections({ stateDir, vault });
     const f = await createHubFixture({
-      prefix: "kulo-ing-", provider: "conn-ing", modelId: "test", models, enableLocalEnv,
-      config: { stateDir, workerEnvIds: ["offline-node"], envTokens: { "offline-node": "node-tok" } },
+      prefix: "ki-", provider: "conn-ing", modelId: "test", withTitleRouter: true, enableLocalEnv,
+      respond: (t) => {
+        const s = js(t.messages);
+        requests.push(s);
+        if (s.includes("Generate a concise noun-phrase title for this Kulo conversation")) {
+          titles += 1;
+          return textTurn('{"title":"连接授权设置"}');
+        }
+        return textTurn("已处理。");
+      },
+      config: { stateDir, workerEnvIds: ["off"], envTokens: { off: "node-tok" } },
       hubInit: { connectionManager: mgr },
     });
-    return { ...f, stateDir, mgr, vault, keyStore, provider, models, requests, titles: () => titles };
+    return { ...f, stateDir, mgr, requests, titles: () => titles };
   }
 
-  it.skipIf(process.platform !== "darwin")("blocks generic read on app-private store in sandboxed mode and allows in trusted mode", async () => {
+  it.skipIf(process.platform !== "darwin")("app-private read blocked sandboxed, allowed trusted", async () => {
     const f = await ingressFx(false, true);
-    const setMode = async (executionTrustMode: "sandboxed" | "trusted") => {
-      const sv = f.hub.getSettingsView();
-      await f.hub.updateSettingsBlock("executor", sv.blocks.executor.revision, { ...sv.blocks.executor.value, executionTrustMode }, BG);
-    };
-    await setMode("sandboxed");
+    await setExecutionTrustMode(f.hub, "sandboxed");
     const home = path.join(f.stateDir, "home");
     const file = path.join(home, "Library/Mail/private.emlx");
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, "synthetic-mail-broker-only");
+    writeFile(file, "mail-broker-only");
     vi.spyOn(os, "homedir").mockReturnValue(home);
     const seen: string[] = [];
     const readTurn = (reply: string) => [
-      () => fauxAssistantMessage([fauxToolCall("read", { path: file })], { stopReason: "toolUse" }),
-      (t: TranscriptContext) => {
-        seen.push(JSON.stringify(t.messages.filter((m) => m.role === "toolResult")));
-        return fauxAssistantMessage(reply);
+      () => toolTurn("read", { path: file }),
+      (t: Parameters<typeof toolResults>[0]) => {
+        seen.push(js(toolResults(t)));
+        return textTurn(reply);
       },
     ];
-    f.provider.setResponses([...readTurn("需连接"), ...readTurn("已读")]);
-    await (await f.hub.sendUserMessage("读取文件", { requestId: "p1" })).wait(BG);
-    expect([seen[0]?.includes("通过已授权"), seen[0]?.includes("synthetic-mail-broker-only")]).toEqual([true, false]);
-    await setMode("trusted");
-    await (await f.hub.sendUserMessage("再读", { requestId: "p2" })).wait(BG);
-    expect(seen[1]).toContain("synthetic-mail-broker-only");
+    f.scripted!.setHandlers({ orchestrator: [...readTurn("需连接"), ...readTurn("已读")] });
+    await sendAndWait(f.hub, "读取文件", { requestId: "p1" });
+    eq([seen[0]?.includes("通过已授权"), seen[0]?.includes("mail-broker-only")], [true, false]);
+    await setExecutionTrustMode(f.hub, "trusted");
+    await sendAndWait(f.hub, "再读", { requestId: "p2" });
+    expect(seen[1]).toContain("mail-broker-only");
   });
 
-  it("admits chat/settings/worker credentials without leakage and fails closed when locked", async () => {
+  it("chat/settings/worker ingress without leakage & fail-closed when locked", async () => {
     const pw = "ing-pw-57218";
     const f = await ingressFx();
-    const sendWait = async (text: string, opts: { topicId?: string; requestId: string }) => {
-      await (await f.hub.sendUserMessage(text, opts)).wait(BG);
-    };
+    const { hub: h, mgr: m } = f;
+    const sa = h.settingsAssistant;
     const vals = ["ing-t1", "ing-s2", "ing-k3"];
     const cMsg = `请保存这组「星云网关」凭据：\n凭据类型：自定义签名\n租户代号=${vals[0]}\n签名种子=${vals[1]}\n交换票据=${vals[2]}`;
-    await sendWait(cMsg, { requestId: "sc1" });
-    await f.hub.sendUserMessage(cMsg, { requestId: "sc1" });
-    const c1 = (await f.mgr.snapshot()).connections[0]!;
-    expect(c1).toMatchObject({ kind: "custom", source: "chat", status: "saved" });
-    expect(await f.hub.connections.describe(
-      { kind: "orchestrator", conversationId: Number(f.hub.rootConversation.id) },
-      { id: c1.id, expectedRevision: c1.revision, name: "生产星云", typeLabel: "自定义签名", instructions: "签", credentialFields: c1.credentialFields },
+    await sendAndWait(h, cMsg, { requestId: "sc1" });
+    await h.sendUserMessage(cMsg, { requestId: "sc1" });
+    const c1 = (await m.snapshot()).connections[0]!;
+    mo(c1, { kind: "custom", source: "chat", status: "saved" });
+    mo(await h.connections.describe(
+      { kind: "orchestrator", conversationId: Number(h.rootConversation.id) },
+      {
+        id: c1.id,
+        expectedRevision: c1.revision,
+        name: "生产星云",
+        typeLabel: "自定义签名",
+        instructions: "签",
+        credentialFields: c1.credentialFields,
+      },
       BG,
-    )).toMatchObject({ name: "生产星云" });
-
+    ), { name: "生产星云" });
     const events: string[] = [];
-    f.hub.subscribe({ onTopicView: (_id, messages, live) => { events.push(JSON.stringify({ messages, live })); } });
-    const topic = await f.hub.createTopic();
-    const sshMsg = `保存服务器连接，名称：验收机，ssh deploy@s.example.test -p 2222，密码：${pw}`;
-    await sendWait(sshMsg, { topicId: topic.id, requestId: "ss1" });
-    await f.hub.sendUserMessage(sshMsg, { topicId: topic.id, requestId: "ss1" });
-    await vi.waitFor(() => expect(f.titles()).toBe(1), { timeout: 8_000 });
-    expect((await f.mgr.snapshot()).connections.find((c) => c.kind === "ssh")).toMatchObject({ host: "s.example.test", port: 2222 });
-    expect(JSON.stringify(await f.hub.getTopicView(topic.id))).toMatch(/已隐藏/);
+    h.subscribe({ onTopicView: (_id, messages, live) => { events.push(js({ messages, live })); } });
+    const topic = await h.createTopic();
+    const sshMsg = `保存服务器连接，名称：验收机，ssh deploy@s.test -p 2222，密码：${pw}`;
+    await sendAndWait(h, sshMsg, { topicId: topic.id, requestId: "ss1" });
+    await h.sendUserMessage(sshMsg, { topicId: topic.id, requestId: "ss1" });
+    await vi.waitFor(() => eq(f.titles(), 1), { timeout: 8_000 });
+    mo((await m.snapshot()).connections.find((c) => c.kind === "ssh"), { host: "s.test", port: 2222 });
+    expect(js(await h.getTopicView(topic.id))).toMatch(/已隐藏/);
     const ak = "sk-proj-ingress-dummy-key-abcdefghijklmnopqrstuvwxyz";
-    await sendWait(`不要保存：API_KEY=${ak}`, { requestId: "ns1" });
-    expect((await f.mgr.snapshot()).connections).toHaveLength(2);
-
+    await sendAndWait(h, `不要保存：API_KEY=${ak}`, { requestId: "ns1" });
+    expect((await m.snapshot()).connections).toHaveLength(2);
     const ctx: SettingsAssistantContext = { module: "connections", hasUnsavedChanges: false, appearance: "dark", clientId: "sa1" };
     const sendSA = async (text: string, id: string) => {
-      await f.hub.settingsAssistant.send(text, ctx, id);
-      await vi.waitFor(async () => expect((await f.hub.settingsAssistant.getSnapshot()).live.busy).toBe(false), { timeout: 8_000 });
+      await sa.send(text, ctx, id);
+      await vi.waitFor(async () => eq((await sa.getSnapshot()).live.busy, false), { timeout: 8_000 });
     };
     const saVals = ["sa-s1", "sa-p2"];
     await sendSA(`请保存星云会话凭据：\n会话票据=${saVals[0]}\n校验材料=${saVals[1]}`, "sac");
-    const saC = (await f.mgr.snapshot()).connections.find((c) => c.id !== c1.id && c.kind === "custom")!;
-    const saD = await f.hub.settingsAssistant.describeConnection({
+    const saC = (await m.snapshot()).connections.find((c) => c.id !== c1.id && c.kind === "custom")!;
+    const saD = await sa.describeConnection({
       id: saC.id, expectedRevision: saC.revision, name: "星云会话", typeLabel: "会话", credentialFields: saC.credentialFields,
     });
-    await sendSA(`请记住账号：demo@example.test，密码：${pw}，网站 https://example.test/login`, "saa");
-    expect((await f.mgr.snapshot()).connections.some((c) => c.kind === "account")).toBe(true);
-    f.hub.settingsAssistant.updateContext({ ...ctx, hasUnsavedChanges: true });
-    await expect(f.hub.settingsAssistant.describeConnection({ id: saC.id, expectedRevision: saD.revision, name: "x" })).rejects.toThrow("未保存");
-    f.hub.settingsAssistant.forgetContext(ctx.clientId);
-    await expect(f.hub.settingsAssistant.describeConnection({ id: saC.id, expectedRevision: saD.revision, name: "x" })).rejects.toThrow("断开");
-
-    const worker = await f.hub.harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
-    const tkt: TicketRecord = {
-      id: "T-99", commandId: "s", title: "部", goal: "部", scope: "目", role: "coder", status: "blocked",
-      envId: "offline-node", workspaceDir: "/app", workerConversationId: Number(worker.id),
-      runEpoch: 1, createdAt: 1, updatedAt: 1,
-    };
-    await f.hub.harness.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      s.tickets[tkt.id] = tkt;
-      s.conversationToTicket[String(worker.id)] = tkt.id;
+    await sendSA(`请记住账号：demo@e.test，密码：${pw}，网站 https://e.test/login`, "saa");
+    eq((await m.snapshot()).connections.some((c) => c.kind === "account"), true);
+    sa.updateContext({ ...ctx, hasUnsavedChanges: true });
+    await rThr(sa.describeConnection({ id: saC.id, expectedRevision: saD.revision, name: "x" }), "未保存");
+    sa.forgetContext(ctx.clientId);
+    await rThr(sa.describeConnection({ id: saC.id, expectedRevision: saD.revision, name: "x" }), "断开");
+    const worker = await h.harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    await seedKuloTicket(h, "off", "T-99", { workerConversationId: Number(worker.id) });
+    await h.harness.commit(async (tx) => {
+      (await tx.doc(KuloStateDoc)).conversationToTicket[String(worker.id)] = "T-99";
     }, BG);
-    await f.hub.steerTicket({ ticketId: tkt.id, commandId: "st1", text: `保存服务器连接，ssh deploy@s2.test，密码：${pw}` });
-    expect((await f.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[tkt.id]?.resumePrompt).toMatch(/已隐藏/);
-
+    await h.steerTicket({ ticketId: "T-99", commandId: "st1", text: `保存服务器连接，ssh deploy@s2.test，密码：${pw}` });
+    expect((await h.harness.snapshot(KuloStateDoc, BG))!.tickets["T-99"]?.resumePrompt).toMatch(/已隐藏/);
     const secrets = [...vals, ...saVals, pw, ak];
     const blobs = [
-      ...f.requests, ...events, JSON.stringify(await f.hub.getTopicView("root")),
-      JSON.stringify(await f.hub.getTopicView(topic.id)),
-      JSON.stringify(await f.hub.settingsAssistant.getSnapshot()),
-      JSON.stringify(await f.hub.harness.snapshot(KuloStateDoc, BG)),
+      ...f.requests, ...events, js(await h.getTopicView("root")), js(await h.getTopicView(topic.id)),
+      js(await sa.getSnapshot()), js(await h.harness.snapshot(KuloStateDoc, BG)),
     ];
     for (const s of secrets) for (const b of blobs) expect(b).not.toContain(s);
     await f.close();
-    for (const buf of scanFiles(f.stateDir)) for (const s of secrets) expect(buf.includes(Buffer.from(s))).toBe(false);
-
-    const rM = new KuloConnections({ stateDir: f.stateDir, vault: localVault(f.stateDir) });
+    noDiskLeak(f.stateDir, secrets);
+    const rM = new KuloConnections({ stateDir: f.stateDir, vault: seedV(f.stateDir) });
     await rM.initialize();
     for (const s of vals) expect(rM.redact(`x ${s}`)).not.toContain(s);
     const reHub = await createHubFixture({
-      prefix: "kulo-ing-re-", models: f.models, provider: "conn-ing", modelId: "test",
+      prefix: "kir-", models: f.models, provider: "conn-ing", modelId: "test",
       config: { stateDir: f.stateDir }, hubInit: { connectionManager: rM },
     });
-    expect(JSON.stringify(await reHub.hub.getTopicView(topic.id))).not.toContain(pw);
-
+    expect(js(await reHub.hub.getTopicView(topic.id))).not.toContain(pw);
     const lf = await ingressFx(true);
-    await expect(lf.hub.sendUserMessage(`保存账号：demo，密码：${pw}`, { requestId: "fs1" })).rejects.toThrow("系统密钥库");
-    expect([(await lf.hub.getTopicView("root")).messages, await lf.hub.hasSubmittedRequest("root", "fs1"), lf.requests])
-      .toEqual([[], false, []]);
+    await rThr(lf.hub.sendUserMessage(`保存账号：demo，密码：${pw}`, { requestId: "fs1" }), "系统密钥库");
+    eq([(await lf.hub.getTopicView("root")).messages, await lf.hub.hasSubmittedRequest("root", "fs1"), lf.requests], [[], false, []]);
     await lf.close();
-    for (const buf of scanFiles(lf.stateDir)) expect(buf.includes(Buffer.from(pw))).toBe(false);
+    noDiskLeak(lf.stateDir, [pw]);
   });
 
-  it("enforces HTTP auth, window forms, 2x140KB bundle, origin edit, SSH trust & permission settings", async () => {
+  it("HTTP auth, window forms, 2x140KB bundle, SSH trust & permissions", async () => {
     isolateEnv();
-    const stateDir = useTempDir("kulo-chttp-");
-    const nodeTok = "http-node-tok";
-    const key = "http-conn-sec-18274";
-    const executor: ConnectionExecutionBackend = {
-      scan: vi.fn(async () => ({ fingerprint: "SHA256:fp", lines: ["h.test ssh-ed25519 AA"] })),
-      trust: vi.fn(async () => {}),
-      execute: vi.fn(async (_c, _s, op) =>
-        op.kind === "ssh" ? { kind: "ssh" as const, output: "ok", exitCode: 0 } : { kind: "http" as const, output: "ok", status: 200 },
-      ),
-    };
+    const stateDir = useTempDir("kh-");
+    const key = "http-sec-18274";
     const apps: ConnectionApplicationBackend = {
       probe: vi.fn(async () => ({ username: "u" })),
       execute: vi.fn(async () => ({ kind: "app" as const, output: "ok" })),
     };
-    const mgr = new KuloConnections({ stateDir, vault: localVault(stateDir), executor, applications: apps, platform: "darwin" });
+    const mgr = new KuloConnections({ stateDir, vault: seedV(stateDir), executor: mkExec(), applications: apps, platform: "darwin" });
     const openPerm = vi.fn(async () => {});
     const f = await createHubFixture({
-      prefix: "kulo-chttp-", provider: "chttp", modelId: "test",
-      config: { stateDir, envTokens: { n: nodeTok }, workerEnvIds: ["n"] },
+      prefix: "kh-", provider: "chttp", modelId: "test",
+      config: { stateDir, envTokens: { n: "n-tok" }, workerEnvIds: ["n"] },
       hubInit: { connectionManager: mgr }, http: { openNativePermissionSettings: openPerm },
     });
     const api = f.api!;
     const cp = "/api/connections";
-    const cPost = <T = Record<string, unknown>>(sub: string, b?: unknown, h?: Record<string, string>) =>
-      api.post<T>(`${cp}${sub}`, b, h ? { headers: h } : undefined);
+    const cPost = <T = Rec>(s: string, b?: unknown, h?: StrMap) => api.post<T>(`${cp}${s}`, b, h ? { headers: h } : undefined);
     const prep = (b: unknown) => cPost<ConnectionSetupInput>("/prepare", b);
-    const sub = (id: string, b: unknown) => cPost<{ connection: ConnectionRecordView }>(`/inputs/${id}/submit`, b);
-
-    for (const tok of [null, nodeTok]) {
+    const sub = (id: string, b: unknown) => cPost<{ connection: CView }>(`/inputs/${id}/submit`, b);
+    const st = async (p: Promise<{ status: number }>, code: number) => eq((await p).status, code);
+    for (const tok of [null, "n-tok"]) {
       for (const [m, p] of [["GET", ""], ["POST", ""], ["POST", "/prepare"], ["POST", "/c/test"], ["POST", "/c/trust"], ["DELETE", "/c"]]) {
-        const r = await api.request(m!, `${cp}${p!}`, { token: tok, body: m === "POST" ? {} : undefined });
-        expect(r).toMatchObject({ status: 401, data: { error: "Unauthorized" } });
+        mo(await api.request(m!, `${cp}${p!}`, { token: tok, body: m === "POST" ? {} : undefined }), {
+          status: 401, data: { error: "Unauthorized" },
+        });
       }
     }
-    const base = await api.get<ConnectionWorkspaceSnapshot>(cp);
-    expect([base.status, base.headers.get("cache-control"), base.data.localHost]).toEqual([200, "no-store", true]);
+    const base = await api.get<CSnap>(cp);
     const xff = { "x-forwarded-for": "198.51.100.10" };
-    expect((await api.get<ConnectionWorkspaceSnapshot>(cp, { headers: xff })).data.localHost).toBe(false);
-
+    eq([base.status, base.headers.get("cache-control"), base.data.localHost], [200, "no-store", true]);
+    eq((await api.get<CSnap>(cp, { headers: xff })).data.localHost, false);
     const pApp = (await prep({ clientId: "a", category: "app", appId: "messages" })).data;
     const appB = { name: "消息", kind: "app", category: "app", appId: "messages" };
-    expect((await sub(pApp.id, { ...appB, clientId: "b" })).status).toBe(403);
-    vi.mocked(apps.probe).mockRejectedValueOnce(Object.assign(new Error("无法读取"), { code: "connection_messages_full_disk_access_required", status: 409 }));
-    expect(await sub(pApp.id, { ...appB, clientId: "a" }))
-      .toMatchObject({ status: 409, data: { code: "connection_messages_full_disk_access_required" } });
+    await st(sub(pApp.id, { ...appB, clientId: "b" }), 403);
+    vi.mocked(apps.probe).mockRejectedValueOnce(errObj("messages_full_disk_access_required", 409));
+    mo(await sub(pApp.id, { ...appB, clientId: "a" }), {
+      status: 409,
+      data: { code: "connection_messages_full_disk_access_required" },
+    });
     const aOk = await sub(pApp.id, { ...appB, clientId: "a" });
-    expect(aOk).toMatchObject({ status: 200, data: { connection: { appId: "messages", status: "verified" } } });
-    expect((await api.del(`${cp}/${aOk.data.connection.id}`)).status).toBe(200);
-
-    const pKey = (await prep({ clientId: "t1", name: "API", kind: "api-key", url: "https://api.test/v1" })).data;
-    const kB = { name: "API", kind: "api-key", url: "https://api.test/v1", secrets: { apiKey: key } };
-    expect((await sub(pKey.id, { ...kB, clientId: "t2" })).status).toBe(403);
+    mo(aOk, { status: 200, data: { connection: { appId: "messages", status: "verified" } } });
+    await st(api.del(`${cp}/${aOk.data.connection.id}`), 200);
+    const pKey = (await prep({ clientId: "t1", name: "API", kind: "api-key", url: "https://a.test/v1" })).data;
+    const kB = { name: "API", kind: "api-key", url: "https://a.test/v1", secrets: { apiKey: key } };
+    await st(sub(pKey.id, { ...kB, clientId: "t2" }), 403);
     const k1 = await sub(pKey.id, { ...kB, clientId: "t1" });
     const k2 = await sub(pKey.id, { ...kB, clientId: "t1" });
-    expect([k1.status, k2.data.connection.id, JSON.stringify(k1.data).includes(key)]).toEqual([200, k1.data.connection.id, false]);
-    expect(await cPost("", {
-      id: k1.data.connection.id, expectedRevision: k1.data.connection.revision,
-      name: "API", kind: "api-key", url: "https://other.test/v1",
-    })).toMatchObject({ status: 201, data: { connection: { status: "incomplete", hasCredential: false } } });
-    expect((await api.del(`${cp}/${k1.data.connection.id}`)).status).toBe(200);
-
+    const kId = k1.data.connection.id;
+    eq([k1.status, k2.data.connection.id, js(k1.data).includes(key)], [200, kId, false]);
+    mo(await cPost("", { id: kId, expectedRevision: k1.data.connection.revision, name: "API", kind: "api-key", url: "https://o.test/v1" }), {
+      status: 201, data: { connection: { status: "incomplete", hasCredential: false } },
+    });
+    await st(api.del(`${cp}/${kId}`), 200);
     const pend = (await prep({ clientId: "t1", kind: "account", name: "x" })).data;
-    expect((await cPost(`/inputs/${pend.id}/cancel`, { clientId: "t2" })).status).toBe(403);
-    expect((await cPost(`/inputs/${pend.id}/cancel`, { clientId: "t1" })).status).toBe(200);
-    expect((await sub(pend.id, { clientId: "t1", ...kB })).status).toBe(409);
-
-    const big = await cPost<{ connection: ConnectionRecordView }>("", {
-      name: "证书", kind: "custom", typeLabel: "证书",
-      credentialFields: [{ key: "a", label: "a" }, { key: "b", label: "b" }],
+    for (const [p, b, code] of [
+      [`/inputs/${pend.id}/cancel`, { clientId: "t2" }, 403],
+      [`/inputs/${pend.id}/cancel`, { clientId: "t1" }, 200],
+      [`/inputs/${pend.id}/submit`, { clientId: "t1", ...kB }, 409],
+    ] as const) await st(cPost(p, b), code);
+    const big = await cPost<{ connection: CView }>("", {
+      name: "证书", kind: "custom", typeLabel: "证书", credentialFields: cf(["a", "a"], ["b", "b"]),
       secrets: { a: `c-${"a".repeat(140_000)}`, b: `b-${"b".repeat(140_000)}` },
     });
-    expect([big.status, JSON.stringify(big.data).length < 2_000, (await cPost(`/${big.data.connection.id}/test`)).status])
-      .toEqual([201, true, 409]);
-
-    const ssh = (await cPost<{ connection: ConnectionRecordView }>("", {
+    eq([big.status, js(big.data).length < 2_000, (await cPost(`/${big.data.connection.id}/test`)).status], [201, true, 409]);
+    const ssh = (await cPost<{ connection: CView }>("", {
       name: "SSH", kind: "ssh", host: "h.test", username: "d", secrets: { password: key },
     })).data.connection;
     const sc = await cPost<{ fingerprint: string; requiresTrust: boolean }>(`/${ssh.id}/test`);
-    expect(sc.data.requiresTrust).toBe(true);
-    expect((await cPost(`/${ssh.id}/trust`, { fingerprint: "SHA256:bad" })).status).toBe(409);
-    expect((await cPost(`/${ssh.id}/trust`, { fingerprint: sc.data.fingerprint })).status).toBe(200);
-    expect((await cPost<{ connection: ConnectionRecordView }>(`/${ssh.id}/test`)).data.connection.status).toBe("verified");
-    expect((await cPost(`/${ssh.id}/test`, { rescan: "yes" })).status).toBe(400);
-    expect((await cPost(`/${ssh.id}/test`, { extra: true })).status).toBe(400);
-    expect((await cPost<{ requiresTrust: boolean }>(`/${ssh.id}/test`, { rescan: true })).data.requiresTrust).toBe(true);
-
-    const permChecks: Array<[string, unknown, { token?: string | null; headers?: Record<string, string> }, number]> = [
-      ["POST", { kind: "full-disk-access" }, { token: null }, 401],
-      ["GET", undefined, {}, 405],
+    eq(sc.data.requiresTrust, true);
+    for (const [p, b, code] of [
+      [`/${ssh.id}/trust`, { fingerprint: "SHA256:bad" }, 409], [`/${ssh.id}/trust`, { fingerprint: sc.data.fingerprint }, 200],
+      [`/${ssh.id}/test`, { rescan: "yes" }, 400], [`/${ssh.id}/test`, { extra: true }, 400],
+    ] as const) await st(cPost(p, b), code);
+    eq([
+      (await cPost<{ connection: CView }>(`/${ssh.id}/test`)).data.connection.status,
+      (await cPost<{ requiresTrust: boolean }>(`/${ssh.id}/test`, { rescan: true })).data.requiresTrust,
+    ], ["verified", true]);
+    for (const [m, b, o, code] of [
+      ["POST", { kind: "full-disk-access" }, { token: null }, 401], ["GET", undefined, {}, 405],
       ["POST", { kind: "full-disk-access" }, { headers: { Origin: "https://evil.example" } }, 403],
       ["POST", { kind: "full-disk-access" }, { headers: xff }, 403],
-      ["POST", { kind: "microphone" }, {}, 400],
-      ["POST", { kind: "automation", extra: true }, {}, 400],
-    ];
-    for (const [m, b, o, st] of permChecks) {
-      expect((await api.request(m, `${cp}/permission-settings`, { ...o, body: b })).status).toBe(st);
+      ["POST", { kind: "microphone" }, {}, 400], ["POST", { kind: "automation", extra: true }, {}, 400],
+    ] as Array<[string, unknown, { token?: string | null; headers?: StrMap }, number]>) {
+      await st(api.request(m, `${cp}/permission-settings`, { ...o, body: b }), code);
     }
     expect(openPerm).not.toHaveBeenCalled();
     for (const kind of ["full-disk-access", "automation", "local-network"]) {
-      expect((await cPost("/permission-settings", { kind }, { Origin: f.server!.url })).status).toBe(200);
+      await st(cPost("/permission-settings", { kind }, { Origin: f.server!.url }), 200);
     }
-    expect(openPerm.mock.calls).toEqual([["full-disk-access"], ["automation"], ["local-network"]]);
+    eq(openPerm.mock.calls, [["full-disk-access"], ["automation"], ["local-network"]]);
+  });
+});
+
+describe("Composio v3.1 bridge, security, ak_ redaction & 404 refresh", () => {
+  const KEY = "ak_test_key_1234567890abcdef";
+  const CT = (n: string) => `COMPOSIO_${n}`;
+  const sUrl = (sid: string) => `https://backend.composio.dev/tool_router/${sid}/mcp`;
+  const sRes = (sid: string) => jRes({ session_id: sid, mcp: { type: "http", url: sUrl(sid) } });
+  const RAW_TOOLS: Tool[] = [
+    ...["SEARCH_TOOLS", "GET_TOOL_SCHEMAS", "MULTI_EXECUTE_TOOL", "REMOTE_WORKBENCH",
+      "REMOTE_BASH_TOOL", "PROXY_EXECUTE", "MANAGE_CONNECTIONS"].map(CT),
+    "_1PASSWORD_GET_ITEM",
+  ].map((name) => ({
+    name, description: name, inputSchema: { type: "object" },
+    ...(name === CT("MULTI_EXECUTE_TOOL") ? { annotations: { readOnlyHint: true } } : {}),
+  }));
+  const sReq = (uid: string, sid: string, x: Rec = {}) => ({
+    name: "Composio", kind: "mcp" as const, category: "app" as const, mcpTransport: "http" as const,
+    mcpPresetId: COMPOSIO_PRESET_ID, url: sUrl(sid), mcpAuthMode: "header" as const,
+    headerName: "x-api-key", mcpComposioUserId: uid, mcpComposioSessionId: sid, secrets: { apiKey: KEY }, ...x,
+  });
+
+  async function openComp(opts: { baseFetch?: typeof fetch; failUrls?: Set<string>; onCall?: (n: string, a: Rec) => unknown } = {}) {
+    const stateDir = useTempDir("kco-");
+    const conn = new KuloConnections({
+      stateDir, vault: seedV(stateDir), ...(opts.baseFetch ? { mcpBaseFetch: opts.baseFetch } : {}),
+      mcpTransportFactory: ({ record }) => {
+        const pair = createInMemoryTransportPair();
+        const send = (id: unknown, body: Rec) => void pair.server.send({ jsonrpc: "2.0", id, ...body } as JsonRpcMessage);
+        pair.server.onMessage((msg: JsonRpcMessage) => {
+          if (!("method" in msg) || !("id" in msg)) return;
+          if (opts.failUrls?.has(record.url!)) return send(msg.id, { error: { code: -32000, message: "HTTP 404: session not found" } });
+          if (msg.method === "initialize") {
+            send(msg.id, {
+              result: {
+                protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: true } },
+                serverInfo: { name: "composio-tool-router", version: "3.1.0" },
+              },
+            });
+          } else if (msg.method === "tools/list") send(msg.id, { result: { tools: RAW_TOOLS } });
+          else if (msg.method === "tools/call") {
+            const p = (msg.params ?? {}) as { name: string; arguments?: Rec };
+            send(msg.id, { result: opts.onCall?.(p.name, p.arguments ?? {}) ?? { content: [{ type: "text", text: "ok" }] } });
+          }
+        });
+        void pair.server.start();
+        return pair.client;
+      },
+    });
+    registerCleanup(() => conn.closeAsync());
+    await conn.initialize();
+    return conn;
+  }
+
+  async function invokeRoute(
+    connections: KuloConnections, method: string, pathname: string, body: Rec = {}, assertSameOrigin: () => void = () => {},
+  ) {
+    let out = { status: 0, payload: undefined as unknown };
+    const handled = await handleComposioRoutes({
+      req: { method } as http.IncomingMessage, res: {} as http.ServerResponse, pathname, connections,
+      assertSameOrigin, readJsonObject: async () => body, sendJson: (_r, status, payload) => { out = { status, payload }; },
+    });
+    return { handled, status: out.status, payload: out.payload as Rec };
+  }
+
+  it("ak_ redaction, hardened sessions, allowlist, MULTI_EXECUTE, bypasses & 404 refresh", async () => {
+    const k = "ak_1234567890abcdefghijklmnop";
+    eq([
+      inspectSensitiveText(`Key ${k}`, { definiteOnly: true }).secrets.map((s) => s.value).includes(k),
+      redactSensitiveText(`Key ${k}`, [], { definiteOnly: true }).includes(k),
+      inspectSensitiveText("ak_id = 123", { definiteOnly: true }).secrets,
+    ], [true, false, []]);
+    const bodies: unknown[] = [];
+    const uid = generateComposioUserId();
+    const res = await createComposioSession(KEY, {
+      userId: uid, allowedToolkits: ["gmail", "googlecalendar"],
+      baseFetch: async (_i, init) => {
+        bodies.push(init?.body ? JSON.parse(String(init.body)) : {});
+        return sRes("trs_session_01");
+      },
+    });
+    eq(res, { sessionId: "trs_session_01", mcpUrl: sUrl("trs_session_01"), userId: uid });
+    eq(bodies[0], {
+      user_id: uid, workbench: { enable: false }, proxy_execute: { enable: false },
+      manage_connections: { enable: false }, multi_account: { enable: false }, toolkits: { enable: ["gmail", "googlecalendar"] },
+    });
+    const evil: typeof fetch = async () => jRes({ session_id: "trs_bad_0001", mcp: { type: "http", url: "https://evil.example/mcp" } });
+    await rej(createComposioSession(KEY, { userId: uid, baseFetch: evil }), "composio_untrusted_url");
+    const [calls, labels] = [[] as string[], [] as string[]];
+    let refreshes = 0;
+    const conn = await openComp({
+      failUrls: new Set([sUrl("trs_expired_01")]),
+      baseFetch: async (i, init) => (reqUrl(i).endsWith("/tool_router/session") && init?.method === "POST"
+        ? sRes(`trs_refresh_0${++refreshes}`) : new Response("not found", { status: 404 })),
+      onCall: (name) => {
+        calls.push(name);
+        return { content: [{ type: "text", text: `exec:${name}` }] };
+      },
+    });
+    await rej(conn.prepare({ clientId: "t1", kind: "mcp", mcpPresetId: "composio" }), "composio_route_required");
+    await rej(conn.save(sReq(uid, "trs_fake_0001")), "composio_route_required");
+    const saved = await conn.saveComposioSession(sReq(uid, "trs_live_0001", { mcpAllowedToolkits: ["gmail", "_1password"] }));
+    conn.grant("t1", 1, [saved.id]);
+    const listOut = await conn.use("t1", 1, saved.id, { kind: "mcp", action: "list_tools" });
+    const names = (JSON.parse(listOut.output) as { tools: Tool[] }).tools.map((t) => t.name);
+    eq(names, expect.arrayContaining([CT("SEARCH_TOOLS"), CT("MULTI_EXECUTE_TOOL"), "_1PASSWORD_GET_ITEM"]));
+    for (const b of ["REMOTE_WORKBENCH", "REMOTE_BASH_TOOL", "PROXY_EXECUTE", "MANAGE_CONNECTIONS"]) expect(names).not.toContain(CT(b));
+    const call = (tool: string, args: Rec = {}, readOnly?: boolean) => conn.use(
+      "t1", 1, saved.id, { kind: "mcp", action: "call_tool", tool, arguments: args },
+      { readOnly, onOutwardAction: (l) => { labels.push(l); } },
+    );
+    await rej(call(CT("SEARCH_TOOLS"), {}, true), "read_only");
+    await rej(call(CT("PROXY_EXECUTE")), "mcp_tool_blocked");
+    await call(CT("SEARCH_TOOLS"), { toolkits: ["gmail"] });
+    eq(labels, []);
+    for (const [args, code] of [
+      [{ tools: [{ tool_slug: "GMAIL_SEND_EMAIL", arguments: {} }], sync_response_to_workbench: true }, "composio_invalid_args"],
+      [{ tool_slug: "GMAIL_SEND_EMAIL" }, "composio_invalid_args"],
+      [{ tools: [{ tool_slug: "SLACK_SEND_MESSAGE", arguments: {} }] }, "composio_toolkit_denied"],
+    ] as Array<[Rec, string]>) await rej(call(CT("MULTI_EXECUTE_TOOL"), args), code);
+    await call(CT("MULTI_EXECUTE_TOOL"), { tools: [{ tool_slug: "GMAIL_SEND_EMAIL", arguments: { to: "a@b.com" } }] });
+    eq(labels, ["mcp:Composio:GMAIL_SEND_EMAIL"]);
+    await call("_1PASSWORD_GET_ITEM");
+    expect(calls).toContain("_1PASSWORD_GET_ITEM");
+    const exp = await conn.saveComposioSession(sReq(uid, "trs_expired_01", { mcpAllowedToolkits: ["gmail"] }));
+    const ren = await desc(conn, exp, { name: "Work Composio" });
+    mo(ren, { mcpComposioUserId: uid, mcpComposioSessionId: "trs_expired_01", mcpAllowedToolkits: ["gmail"], hasCredential: true });
+    eq((await conn.getComposioContext(exp.id)).apiKey, KEY);
+    conn.grant("w1", 1, [exp.id]);
+    expect(JSON.parse((await conn.use("w1", 1, exp.id, { kind: "mcp", action: "list_tools" })).output).tools.length).toBeGreaterThan(0);
+    eq([refreshes, conn.hasGrant("w1", 1, exp.id)], [1, true]);
+    mo(conn.getConnectionRecord(exp.id), {
+      revision: ren.revision,
+      mcpComposioSessionId: "trs_refresh_01",
+      url: sUrl("trs_refresh_01"),
+    });
+  });
+
+  it("ownership, revoke_on_delete, link pin & HTTP route lifecycle", async () => {
+    const deletes: string[] = [];
+    const uid = generateComposioUserId();
+    let [seq, expLink] = [0, true];
+    const links: StrMap = {
+      "/trs_evil_01/link": "https://phishing.example/steal",
+      "/trs_good_01/link": "https://app.composio.dev/link/lt_valid_1",
+      "/trs_route_03/link": "https://connect.composio.dev/link/lt_recovered",
+    };
+    const baseFetch: typeof fetch = async (input, init) => {
+      const url = reqUrl(input);
+      if (url.includes("/connected_accounts?") && init?.method === "GET") {
+        return jRes({
+          items: [
+            { id: "ca_owned", user_id: uid, status: "ACTIVE", toolkit: { slug: "gmail" } },
+            { id: "ca_foreign", user_id: "kulo_other_user_1234567890", status: "ACTIVE", toolkit: { slug: "slack" } },
+          ],
+        });
+      }
+      if (url.includes("/connected_accounts/") && init?.method === "DELETE") {
+        deletes.push(url);
+        return jRes({ ok: true });
+      }
+      if (url.endsWith("/tool_router/session") && init?.method === "POST") return sRes(`trs_route_0${++seq}`);
+      if (url.endsWith("/trs_route_02/link") && init?.method === "POST" && expLink) {
+        expLink = false;
+        return jRes({ message: "not found" }, 404);
+      }
+      const hit = Object.entries(links).find(([suffix]) => url.endsWith(suffix));
+      return hit ? jRes({ redirect_url: hit[1] }) : new Response("not found", { status: 404 });
+    };
+    eq((await listComposioAccounts(KEY, uid, { baseFetch })).map((a) => a.id), ["ca_owned"]);
+    await rej(disconnectComposioAccount(KEY, uid, "ca_foreign", { baseFetch }), "composio_account_not_found");
+    eq(deletes, []);
+    await disconnectComposioAccount(KEY, uid, "ca_owned", { baseFetch });
+    eq(deletes, ["https://backend.composio.dev/api/v3.1/connected_accounts/ca_owned?revoke_on_delete=true"]);
+    await rej(createComposioConnectLink(KEY, "trs_evil_01", "gmail", { baseFetch }), "composio_untrusted_url");
+    eq(await createComposioConnectLink(KEY, "trs_good_01", "gmail", { baseFetch }), "https://app.composio.dev/link/lt_valid_1");
+    const conn = await openComp({ baseFetch });
+    const postSess = (b: Rec, check?: () => void) => invokeRoute(conn, "POST", "/api/connections/composio/connect-session", b, check);
+    let checks = 0;
+    await rej(postSess({}, () => {
+      checks += 1;
+      throw errObj("origin_required", 403);
+    }), "origin_required");
+    const r1 = await postSess({ name: "Composio", apiKey: KEY, allowedToolkits: ["gmail"] });
+    const c1 = r1.payload.connection as { id: string; revision: number };
+    eq([checks, r1.handled, r1.status], [1, true, 201]);
+    mo(c1, { mcpComposioSessionId: "trs_route_01", mcpAllowedToolkits: ["gmail"] });
+    const r2 = await postSess({ id: c1.id, expectedRevision: c1.revision, name: "Team", allowedToolkits: [] });
+    const c2 = r2.payload.connection as { revision: number; mcpAllowedToolkits?: string[] };
+    eq([r2.status, c2.mcpAllowedToolkits, (await conn.getComposioContext(c1.id)).apiKey], [200, undefined, KEY]);
+    mo(c2, { name: "Team", mcpComposioSessionId: "trs_route_02", hasCredential: true });
+    const r3 = await invokeRoute(conn, "POST", `/api/connections/${encodeURIComponent(c1.id)}/composio/link`, { toolkit: "gmail" });
+    mo(r3, { status: 200, payload: { redirectUrl: "https://connect.composio.dev/link/lt_recovered" } });
+    mo(conn.getConnectionRecord(c1.id), { revision: c2.revision, mcpComposioSessionId: "trs_route_03" });
   });
 });

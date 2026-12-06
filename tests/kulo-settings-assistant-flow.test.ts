@@ -3,7 +3,7 @@ import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import {
-  createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall,
+  createModels, fauxAssistantMessage, fauxProvider, fauxToolCall,
   type FauxResponseFactory, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { defineEntry, type ConversationId } from "@earendil-works/pi-durable";
@@ -11,11 +11,11 @@ import * as P from "@kulo/protocol";
 import { KuloHub, KuloStateDoc, startKuloHubServer } from "@kulo/hub";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
-import { collectContextTools, contentText } from "./helpers/hub-harness.js";
+import { collectContextTools, contentText, textTurn as txt, toolTurn as call } from "./helpers/hub-harness.js";
 import { connectWsClient } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { routeSettingsTitleRequests } from "./helpers/settings-title-provider.js";
-import { registerCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
+import { createDeferred as deferred, registerCleanup, stubEnv, TINY_PNG as PNG, useTempDir, waitFor } from "./helpers/temp-env.js";
 
 const ctx: P.SettingsAssistantContext = {
   module: "workers", hasUnsavedChanges: false, appearance: "light", clientId: "flow-test-client",
@@ -26,9 +26,6 @@ const appCtx: P.SettingsAssistantContext = {
   hasUnsavedChanges: false, clientId: "appearance-owner",
 };
 const appCfg = { name: "阅读方案", fonts: { chat: "Georgia", code: "Menlo" } };
-const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=", "base64");
-const txt = (s: string) => fauxAssistantMessage([fauxText(s)]);
-const call = (n: string, a: Record<string, unknown>) => fauxAssistantMessage([fauxToolCall(n, a)], { stopReason: "toolUse" });
 const multi = (list: Array<[string, Record<string, unknown>]>) =>
   fauxAssistantMessage(list.map(([n, a]) => fauxToolCall(n, a)), { stopReason: "toolUse" });
 const toolNames = (c: TranscriptContext) => Array.from(collectContextTools(c));
@@ -43,14 +40,6 @@ const setBlk = async (h: KuloHub, blk: "model" | "executor", patch: Record<strin
   const b = h.getSettingsView().blocks[blk];
   await h.updateSettingsBlock(blk, b.revision, { ...b.value, ...patch });
 };
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 
 beforeEach(() => {
   const exists = fs.existsSync;
@@ -129,8 +118,7 @@ async function settled(hub: KuloHub, pred: (s: P.SettingsAssistantSnapshot) => b
 }
 
 const settledText = (hub: KuloHub, sub: string) => settled(hub, (s) => s.messages.some((m) => m.text.includes(sub)));
-const until = (check: () => boolean | Promise<boolean>) =>
-  vi.waitFor(async () => expect(await check()).toBe(true), { timeout: 8_000, interval: 20 });
+const until = (check: () => boolean | Promise<boolean>) => waitFor(check, { timeoutMs: 8_000, intervalMs: 20 });
 
 describe("settings assistant protocol flow, attachments, sessions, dispatch, and multi-device routing", () => {
   it("handles attachments, audio references, retries, and malformed/unauthorized rejections", async () => {

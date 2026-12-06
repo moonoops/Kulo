@@ -1,24 +1,26 @@
 import { once } from "node:events";
 import http from "node:http";
-import { Socket, type AddressInfo } from "node:net";
+import { Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { UserEntry, type ConversationId } from "@earendil-works/pi-durable";
 import { createPinnedWebSocket, pinnedFetch } from "@kulo/env";
 import type {
-  ClientHttpCommand, ClientHttpCommandSuccess, ClientHttpError,
-  ClientToHubMessage, HubToClientMessage, TicketRecord,
+  ClientHttpCommand as Cmd, ClientHttpCommandSuccess as CmdOk, ClientHttpError as CmdErr,
+  ClientToHubMessage as C2H, HubToClientMessage as Msg,
 } from "@kulo/protocol";
-import { dispatchClientCommand } from "../packages/hub/src/http/client-commands.js";
+import { dispatchClientCommand as dispatchCmd } from "../packages/hub/src/http/client-commands.js";
 import { ClientEventStream } from "../packages/hub/src/http/client-event-stream.js";
-import type { PublishClientSnapshot } from "../packages/hub/src/http/client-snapshot.js";
+import type { PublishClientSnapshot as PubSnap } from "../packages/hub/src/http/client-snapshot.js";
 import { ProjectError } from "../packages/hub/src/projects.js";
-import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { registerCleanup } from "./helpers/temp-env.js";
+import { seedKuloTicket as seedTicket } from "./helpers/hub-harness.js";
+import { listenServer as listen, waitWsClosed as waitClosed } from "./helpers/net-ws-harness.js";
+import { createGate, registerCleanup as onClean } from "./helpers/temp-env.js";
 import { hasWatchTestConnector, openWatchTestHub } from "./helpers/watch-hub.js";
 
-type WatchFixture = Awaited<ReturnType<typeof openWatchTestHub>>;
-type AckOrErr = Extract<HubToClientMessage, { type: "hub.ack" | "hub.error" }>;
+type WatchFx = Awaited<ReturnType<typeof openWatchTestHub>>;
+type AckOrErr = Extract<Msg, { type: "hub.ack" | "hub.error" }>;
+const [SNAP, ACK, READ, CMD] = ["hub.snapshot", "hub.ack", "hub.read_cursors", "/api/client/commands"] as const;
 const LIVE = { busy: false, queuedCount: 0, activeTools: [] };
 const SLOTS = { used: 0, max: 1, queuedCount: 0 };
 const VOICE = {
@@ -26,44 +28,40 @@ const VOICE = {
   tts: { enabled: false, voice: "", modelId: "", hasCredential: false, speed: "normal" },
   call: { enabled: false, voice: "", modelId: "", hasCredential: false, status: "unverified" },
 } as const;
-const CMD = "/api/client/commands";
+const match = (got: unknown, exp: object) => expect(got).toMatchObject(exp);
+const dup = <T extends object>(a: T) => ({ ...a, deduplicated: true });
 
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
-function makeGate() {
-  let open!: () => void;
-  const promise = new Promise<void>((r) => { open = r; });
-  return { open, promise };
-}
-
 function parseSse(raw: string) {
   const m = /^id: (\d+)\nevent: ([\w.]+)\ndata: (.+)$/su.exec(raw);
   if (!m) throw new Error("Invalid SSE event");
-  const message = JSON.parse(m[3]!) as HubToClientMessage;
-  expect(m[2]).toBe(message.type);
+  const message = JSON.parse(m[3]!) as Msg;
   const id = Number(m[1]);
-  expect(Number.isSafeInteger(id)).toBe(true);
+  expect([m[2], Number.isSafeInteger(id)]).toEqual([message.type, true]);
   return { id, message };
 }
 
 function readSse(res: Response, cancel: () => void) {
-  expect(res.status).toBe(200);
-  expect(res.headers.get("content-type")).toMatch(/^text\/event-stream\b/u);
-  expect(res.headers.get("cache-control")).toContain("no-store");
-  const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+  expect([
+    res.status,
+    /^text\/event-stream\b/u.test(res.headers.get("content-type") ?? ""),
+    res.headers.get("cache-control")?.includes("no-store"),
+  ]).toEqual([200, true, true]);
+  const rd = res.body!.pipeThrough(new TextDecoderStream()).getReader();
   let buf = "";
   const block = async (): Promise<string | undefined> => {
     for (;;) {
-      const end = buf.indexOf("\n\n");
-      if (end !== -1) {
-        const chunk = buf.slice(0, end);
-        buf = buf.slice(end + 2);
+      const i = buf.indexOf("\n\n");
+      if (i !== -1) {
+        const chunk = buf.slice(0, i);
+        buf = buf.slice(i + 2);
         return chunk;
       }
-      const next = await reader.read();
+      const next = await rd.read();
       if (next.done) return;
       buf += next.value;
     }
@@ -71,51 +69,43 @@ function readSse(res: Response, cancel: () => void) {
   const event = async () => {
     let raw = await block();
     while (raw?.startsWith(":")) raw = await block();
-    if (!raw) throw new Error("Event stream ended");
+    if (!raw) throw new Error("EOF");
     return parseSse(raw);
   };
-  const until = async <T extends HubToClientMessage["type"]>(
-    type: T, matches?: (msg: Extract<HubToClientMessage, { type: T }>) => boolean,
-  ) => {
+  const until = async <T extends Msg["type"]>(type: T, fn?: (m: Extract<Msg, { type: T }>) => boolean) => {
     for (;;) {
-      const item = await event();
-      if (item.message.type !== type) continue;
-      const msg = item.message as Extract<HubToClientMessage, { type: T }>;
-      if (!matches || matches(msg)) return { id: item.id, message: msg };
+      const ev = await event();
+      if (ev.message.type === type && (!fn || fn(ev.message as Extract<Msg, { type: T }>))) {
+        return ev as { id: number; message: Extract<Msg, { type: T }> };
+      }
     }
   };
-  registerCleanup(cancel);
+  onClean(cancel);
   return { block, event, until, close: cancel };
 }
 
 function makeJournal() {
   let privacy = 0;
-  const conversations = new Map([["root", 1], ["alpha", 2], ["beta", 3]]);
+  const convs = new Map([["root", 1], ["alpha", 2], ["beta", 3]]);
   const view = (topicId: string) => {
-    const cid = conversations.get(topicId);
-    if (!cid) throw new ProjectError(404, "topic_not_found", "Unknown test topic");
+    const cid = convs.get(topicId);
+    if (!cid) throw new ProjectError(404, "topic_not_found", "Unknown topic");
     return { topicId, conversationId: cid, live: LIVE, messages: [] };
   };
-  const snapshot = vi.fn<PublishClientSnapshot>(async (topicId, principalId, version, emit, opts) => {
+  const snapshot = vi.fn<PubSnap>(async (topicId, principalId, version, emit, opts) => {
     if (opts?.isCurrent?.() === false) return;
-    const t = view(conversations.has(topicId) ? topicId : "root");
+    const t = view(convs.has(topicId) ? topicId : "root");
     emit({
-      type: "hub.snapshot", activeTopicId: t.topicId, activeConversationId: t.conversationId,
+      type: SNAP, activeTopicId: t.topicId, activeConversationId: t.conversationId,
       deliveryIdentity: { hubId: "test", principalId }, selectionVersion: version,
       topics: [], messages: [], tickets: [], envs: [], slots: SLOTS, live: LIVE, topicReadAt: { [principalId]: 1 },
     });
   });
-  const stream = new ClientEventStream(
-    snapshot,
-    { publishCurrentTopicView: async (topic, pub) => { pub(view(topic)); } },
-    () => privacy,
-  );
-  registerCleanup(() => stream.close());
-  const emit = (msg: HubToClientMessage) => stream.broadcast(msg, JSON.stringify(msg));
-  const notify = (id: string) =>
-    emit({ type: "hub.notification", event: { id, kind: "reply_completed", topicId: "alpha", createdAt: 1 } });
-  const markPrivate = () => { privacy++; };
-  return { stream, snapshot, emit, notify, conversations, markPrivate };
+  const stream = new ClientEventStream(snapshot, { publishCurrentTopicView: async (topic, pub) => { pub(view(topic)); } }, () => privacy);
+  onClean(() => stream.close());
+  const emit = (msg: Msg) => stream.broadcast(msg, JSON.stringify(msg));
+  const notify = (id: string) => emit({ type: "hub.notification", event: { id, kind: "reply_completed", topicId: "alpha", createdAt: 1 } });
+  return { stream, snapshot, emit, notify, convs, markPrivate: () => { privacy++; } };
 }
 
 async function openJournalServer() {
@@ -123,96 +113,77 @@ async function openJournalServer() {
   const f = makeJournal();
   const server = http.createServer((req, res) => {
     const url = new URL(req.url!, "http://localhost");
-    const principal = String(req.headers["x-test-principal"]);
-    void f.stream.open(req, res, url, principal, () => {
+    void f.stream.open(req, res, url, String(req.headers["x-test-principal"]), () => {
       active++;
       return () => { active--; };
-    }).catch(() => {
-      res.writeHead(500);
-      res.end();
-    });
+    }).catch(() => res.writeHead(500).end());
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  registerCleanup(async () => {
-    f.stream.close();
-    server.closeAllConnections();
-    await new Promise<void>((r) => server.close(() => r()));
-  });
+  const port = await listen(server);
   const open = async (query = "", principal = "watch", since?: number) => {
     const ac = new AbortController();
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/events${query}`;
-    const res = await fetch(url, {
-      headers: { "x-test-principal": principal, ...(since && { "last-event-id": String(since) }) },
-      signal: ac.signal,
+    const res = await fetch(`http://127.0.0.1:${port}/events${query}`, {
+      headers: { "x-test-principal": principal, ...(since && { "last-event-id": String(since) }) }, signal: ac.signal,
     });
     return readSse(res, () => ac.abort());
   };
-  return { ...f, open, registered: () => active };
+  return { ...f, open, registered: () => active, firstEv: async (q = "", p = "watch", since?: number) => (await open(q, p, since)).event() };
 }
 
 async function openWatch(enableLocalEnv = false) {
   const f = await openWatchTestHub({ enableLocalEnv });
-  registerCleanup(f.close);
-  return f;
+  onClean(f.close);
+  const sub = async (msg: Cmd) => {
+    const res = await f.request(CMD, "POST", msg);
+    expect(res.status, JSON.parse(res.data).code).toBe(200);
+    return JSON.parse(res.data) as CmdOk;
+  };
+  const sync = (requestId?: string) => sub({ type: "state.sync", ...(requestId ? { requestId } : {}) });
+  const rej = async (msg: unknown, status: number, token?: string) => {
+    const res = await f.request(CMD, "POST", msg, token);
+    expect(res.status).toBe(status);
+    const parsed = JSON.parse(res.data) as CmdErr;
+    expect([parsed.error, typeof parsed.code]).toEqual([parsed.message, "string"]);
+    return parsed;
+  };
+  return { ...f, sub, sync, rej };
 }
 
-async function submitCmd(f: WatchFixture, msg: ClientHttpCommand): Promise<ClientHttpCommandSuccess> {
-  const res = await f.request(CMD, "POST", msg);
-  expect(res.status, JSON.parse(res.data).code).toBe(200);
-  return JSON.parse(res.data) as ClientHttpCommandSuccess;
-}
-
-async function rejectCmd(f: WatchFixture, msg: unknown, status: number, token?: string): Promise<ClientHttpError> {
-  const res = await f.request(CMD, "POST", msg, token);
-  expect(res.status).toBe(status);
-  const parsed = JSON.parse(res.data) as ClientHttpError;
-  expect(parsed.error).toEqual(parsed.message);
-  expect(parsed.code).toBeTypeOf("string");
-  return parsed;
-}
-
-async function openWatchWs(f: WatchFixture) {
+async function openWatchWs(f: WatchFx) {
   const url = new URL("/ws/client", f.origin);
   url.protocol = "wss:";
   const ws = createPinnedWebSocket(url, {
     expectedSpkiSHA256: f.watch.spkiSHA256,
     headers: { authorization: `Bearer ${f.watch.clientToken}` },
   });
-  const frames: HubToClientMessage[] = [];
+  const frames: Msg[] = [];
   ws.on("message", (raw) => frames.push(JSON.parse(raw.toString())));
   await once(ws, "open");
-  registerCleanup(async () => {
-    if (ws.readyState === ws.CLOSED) return;
-    const closed = once(ws, "close");
-    ws.close();
-    await closed;
+  onClean(() => {
+    if (ws.readyState !== ws.CLOSED) ws.close();
+    return waitClosed(ws);
   });
-  await vi.waitFor(() => expect(frames.some((fr) => fr.type === "hub.snapshot")).toBe(true), { timeout: 5_000 });
-  return async (msg: ClientToHubMessage) => {
-    const offset = frames.length;
+  await vi.waitFor(() => expect(frames.some((fr) => fr.type === SNAP)).toBe(true), { timeout: 5_000 });
+  return async (msg: C2H) => {
+    const off = frames.length;
     ws.send(JSON.stringify(msg));
     const id = "commandId" in msg ? msg.commandId : "requestId" in msg ? msg.requestId : undefined;
     return vi.waitUntil(
-      () => frames.slice(offset).find((fr): fr is AckOrErr =>
-        (fr.type === "hub.ack" || fr.type === "hub.error") && (fr.requestId === id || fr.commandId === id)),
+      () => frames.slice(off).find((fr): fr is AckOrErr =>
+        (fr.type === ACK || fr.type === "hub.error") && (fr.requestId === id || fr.commandId === id)),
       { timeout: 4_000, interval: 10 },
     );
   };
 }
 
-describe("client SSE journal & command authorization", () => {
-  it("queues updates behind snapshot, replays offline events, binds scope, and resets stale cursors", async () => {
-    // In-process reconnect replay
+describe("client SSE journal & command auth", () => {
+  it("replays offline events, binds scope & resets cursors", async () => {
     const j = makeJournal();
     const capture = async (cursor?: number) => {
       const req = new http.IncomingMessage(new Socket());
       if (cursor !== undefined) req.headers["last-event-id"] = String(cursor);
       const res = new http.ServerResponse(req);
       const frames: string[] = [];
-      vi.spyOn(res, "write").mockImplementation((c) => {
-        frames.push(String(c));
-        return true;
-      });
+      vi.spyOn(res, "write").mockImplementation((c) => (frames.push(String(c)), true));
       await j.stream.open(req, res, new URL("http://localhost/api/client/events"), "watch");
       return frames.map((fr) => parseSse(fr.trimEnd()));
     };
@@ -223,24 +194,21 @@ describe("client SSE journal & command authorization", () => {
       return baseJ(...args);
     });
     const init = await capture();
-    expect(init.map((fr) => fr.message)).toEqual([expect.objectContaining({ type: "hub.snapshot" }), change]);
+    expect(init.map((fr) => fr.message)).toEqual([expect.objectContaining({ type: SNAP }), change]);
     expect(init[1]!.id).toBeGreaterThan(init[0]!.id);
     j.stream.disconnect();
     const offline = { type: "hub.push_config_updated", updatedAt: 11, pushRelayEnabled: false } as const;
     j.emit(offline);
     const resumedJ = await capture(init[0]!.id);
     expect(resumedJ).toEqual([init[1], { id: expect.any(Number), message: offline }]);
-    expect(resumedJ[1]!.id).toBeGreaterThan(resumedJ[0]!.id);
-    expect(j.snapshot).toHaveBeenCalledTimes(1);
+    expect([resumedJ[1]!.id > resumedJ[0]!.id, j.snapshot.mock.calls.length]).toEqual([true, 1]);
 
-    // HTTP SSE replay, scope binding, and cursor resets
     const f = await openJournalServer();
-    const query = "?topic=alpha&ticketDeltas=1";
-    const first = await f.open(query);
-    const anchor = (await first.until("hub.snapshot")).id;
+    const qd = "?topic=alpha&ticketDeltas=1";
+    const first = await f.open(qd);
+    const anchor = (await first.until(SNAP)).id;
     first.close();
     await vi.waitFor(() => expect(f.registered()).toBe(0));
-
     f.emit({ type: "hub.messages", topicId: "beta", messages: [{ id: 3, role: "user", text: "other" }] });
     f.emit({ type: "hub.messages", topicId: "alpha", messages: [{ id: 1, role: "user", text: "selected" }] });
     f.emit({ type: "hub.live", topicId: "alpha", live: { ...LIVE, busy: true } });
@@ -248,120 +216,102 @@ describe("client SSE journal & command authorization", () => {
     f.stream.publishReadCursors("unrelated", { privateTopic: 8 });
     f.stream.publishReadCursors("watch", { alpha: 9 });
     f.notify("offline");
-
-    const resumed = await f.open(`${query}&lastEventId=4`, "watch", anchor);
+    const resumed = await f.open(`${qd}&lastEventId=4`, "watch", anchor);
     const frames = [];
     for (let n = 0; n < 5; n++) frames.push(await resumed.event());
-    expect(frames.map((item) => item.message.type)).toEqual(["hub.messages", "hub.live", "hub.voice", "hub.read_cursors", "hub.notification"]);
-    expect(frames[3]!.message).toEqual({ type: "hub.read_cursors", topicReadAt: { alpha: 9 } });
+    expect(frames.map((e) => e.message.type)).toEqual(["hub.messages", "hub.live", "hub.voice", READ, "hub.notification"]);
+    expect(frames[3]!.message).toEqual({ type: READ, topicReadAt: { alpha: 9 } });
     expect([anchor, ...frames.map((e) => e.id)].every((id, i, all) => i === 0 || id > all[i - 1]!)).toBe(true);
     expect(f.snapshot).toHaveBeenCalledTimes(1);
-    expect(await (await f.open(`${query}&Last-Event-ID=${frames[2]!.id}`)).event()).toEqual(frames[3]);
-
-    expect((await (await f.open(query, "peer", frames[3]!.id)).event()).message).toMatchObject({
-      type: "hub.snapshot", deliveryIdentity: { principalId: "peer" }, topicReadAt: { peer: 1 },
-    });
-    expect((await (await f.open(`?topic=beta&ticketDeltas=1&lastEventId=${anchor}`)).event()).message).toMatchObject({
-      type: "hub.snapshot", activeTopicId: "beta",
-    });
+    expect(await f.firstEv(`${qd}&Last-Event-ID=${frames[2]!.id}`)).toEqual(frames[3]);
+    match((await f.firstEv(qd, "peer", frames[3]!.id)).message, { type: SNAP, deliveryIdentity: { principalId: "peer" }, topicReadAt: { peer: 1 } });
+    match((await f.firstEv(`?topic=beta&ticketDeltas=1&lastEventId=${anchor}`)).message, { type: SNAP, activeTopicId: "beta" });
     const legacy = await f.open(`?topic=alpha&lastEventId=${anchor}`);
-    expect((await legacy.event()).message.type).toBe("hub.snapshot");
+    expect((await legacy.event()).message.type).toBe(SNAP);
     f.stream.broadcastTickets((inc) => JSON.stringify(inc
       ? { type: "hub.ticket_delta", previousRevision: 1, ticketRevision: 2, upsert: [], removed: [], slots: SLOTS }
       : { type: "hub.tickets", tickets: [], slots: SLOTS }));
-    expect((await legacy.event()).message.type).toBe("hub.tickets");
-    expect((await resumed.event()).message.type).toBe("hub.ticket_delta");
+    expect([(await legacy.event()).message.type, (await resumed.event()).message.type]).toEqual(["hub.tickets", "hub.ticket_delta"]);
 
     const q = "?topic=alpha";
     const base = await f.open(q);
     const baseId = (await base.event()).id;
     base.close();
     for (let n = 0; n < 140; n++) f.notify(String(n));
-    const reset = await (await f.open(q, "watch", baseId)).event();
-    expect(reset.message.type).toBe("hub.snapshot");
-    expect(reset.id).toBeGreaterThan(baseId);
-    f.notify("about to be private");
+    const nextReset = (since: number) => f.firstEv(q, "watch", since);
+    const reset = await nextReset(baseId);
+    expect([reset.message.type, reset.id > baseId]).toEqual([SNAP, true]);
+    f.notify("private");
     f.markPrivate();
-    const fresh = await (await f.open(q, "watch", reset.id)).event();
-    expect(fresh.message.type).toBe("hub.snapshot");
-    f.conversations.set("alpha", 7);
-    const changed = await (await f.open(q, "watch", fresh.id)).event();
-    expect(changed.message).toMatchObject({ type: "hub.snapshot", activeConversationId: 7 });
-    f.conversations.delete("alpha");
-    expect((await (await f.open(q, "watch", changed.id)).event()).message).toMatchObject({
-      type: "hub.snapshot", activeTopicId: "root",
-    });
+    const fresh = await nextReset(reset.id);
+    expect(fresh.message.type).toBe(SNAP);
+    f.convs.set("alpha", 7);
+    const changed = await nextReset(fresh.id);
+    match(changed.message, { type: SNAP, activeConversationId: 7 });
+    f.convs.delete("alpha");
+    match((await nextReset(changed.id)).message, { type: SNAP, activeTopicId: "root" });
   });
 
-  it("delivers in-flight notifications, sends 20s keepalives, releases on revoke/close, and guards revoked commands", async () => {
+  it("handles in-flight events, keepalives, revoke & auth", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const f = await openJournalServer();
-    const entered = makeGate();
-    const release = makeGate();
     const baseSnap = f.snapshot.getMockImplementation()!;
-    f.snapshot.mockImplementationOnce(async (...args) => {
-      entered.open();
-      await release.promise;
-      return baseSnap(...args);
-    });
+    const blockNext = () => {
+      const [entered, release] = [createGate(), createGate()];
+      f.snapshot.mockImplementationOnce(async (...args) => {
+        entered.resolve();
+        await release.promise;
+        return baseSnap(...args);
+      });
+      return { entered, release };
+    };
+    const g1 = blockNext();
     const opening = f.open("?topic=alpha");
-    await entered.promise;
+    await g1.entered.promise;
     f.notify("during-snapshot");
-    release.open();
+    g1.release.resolve();
     const ready = await opening;
-    const first = await ready.event();
-    const second = await ready.event();
-    expect(first.message.type).toBe("hub.snapshot");
-    expect(second.message).toMatchObject({ type: "hub.notification", event: { id: "during-snapshot" } });
-    expect(second.id).toBeGreaterThan(first.id);
+    const [first, second] = [await ready.event(), await ready.event()];
+    expect([first.message.type, second.id > first.id]).toEqual([SNAP, true]);
+    match(second.message, { type: "hub.notification", event: { id: "during-snapshot" } });
     vi.advanceTimersByTime(20_000);
     expect(await ready.block()).toBe(": keepalive");
-
     const peer = await f.open("?topic=alpha", "phone");
     await peer.event();
     f.stream.revoke((p) => p === "watch");
-    expect(await ready.block()).toBeUndefined();
-    expect(f.registered()).toBe(1);
+    expect([await ready.block(), f.registered()]).toEqual([undefined, 1]);
     f.stream.publishReadCursors("watch", { alpha: 77 });
     f.emit({ type: "hub.topics", topics: [] });
     expect((await peer.event()).message.type).toBe("hub.topics");
-
-    const resolving = makeGate();
-    const finish = makeGate();
-    f.snapshot.mockImplementationOnce(async (...args) => {
-      resolving.open();
-      await finish.promise;
-      return baseSnap(...args);
-    });
+    const g2 = blockNext();
     const pending = f.open().then(() => "opened", () => "closed");
-    await resolving.promise;
+    await g2.entered.promise;
     expect(f.registered()).toBe(2);
     f.stream.close();
-    finish.open();
-    expect(await pending).toBe("closed");
-    expect(await peer.block()).toBeUndefined();
-    expect(f.registered()).toBe(0);
-
-    // Delayed command auth recheck
+    g2.release.resolve();
+    expect([await pending, await peer.block(), f.registered()]).toEqual(["closed", undefined, 0]);
     const hub = { isHandoverBarrierActive: false, hasSubmittedRequest: vi.fn(), deliverClientMessage: vi.fn() };
     const devices = { isLocalPrincipal: () => false, isActivePairedPrincipal: () => false, chatMessageSource: vi.fn() };
-    const session = { principalId: "revoked", sourceDeviceKnown: true, selectedTopic: "root", selectTopic: vi.fn(), syncState: vi.fn(), onPresence: vi.fn() };
+    const session = {
+      principalId: "revoked", sourceDeviceKnown: true, selectedTopic: "root",
+      selectTopic: vi.fn(), syncState: vi.fn(), onPresence: vi.fn(),
+    };
     for (const msg of [{ type: "state.sync" }, { type: "chat.send", content: "stale" }] as const) {
-      await expect(dispatchClientCommand(hub, devices, session, msg)).rejects.toMatchObject({ status: 403 });
+      await expect(dispatchCmd(hub, devices, session, msg)).rejects.toMatchObject({ status: 403 });
     }
-    expect(session.syncState).not.toHaveBeenCalled();
-    expect(hub.deliverClientMessage).not.toHaveBeenCalled();
+    expect([session.syncState.mock.calls.length, hub.deliverClientMessage.mock.calls.length]).toEqual([0, 0]);
   });
 });
 
-describe.skipIf(!hasWatchTestConnector)("Watch TLS event stream and HTTPS client commands", () => {
-  it("streams topic/ticket/read events, resumes offline, and enforces HTTPS command limits & handover", async () => {
+describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => {
+  it("streams events, resumes offline & checks limits/handover", async () => {
     const f = await openWatch();
-    const topic = await f.hub.createTopic("Watch event transport");
+    const topic = await f.hub.createTopic("Watch transport");
+    const [T, DI] = [topic.id, { hubId: f.watch.hubId, principalId: f.watch.deviceId }];
     const openSse = async (deltas: boolean, cursor?: number) => {
       const ac = new AbortController();
       const url = new URL("/api/client/events", f.origin);
-      url.searchParams.set("topic", topic.id);
+      url.searchParams.set("topic", T);
       if (deltas) url.searchParams.set("ticketDeltas", "1");
       const res = await pinnedFetch(url, {
         headers: { authorization: `Bearer ${f.watch.clientToken}`, ...(cursor && { "Last-Event-ID": String(cursor) }) },
@@ -369,54 +319,42 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS event stream and HTTPS client
       }, { expectedSpkiSHA256: f.watch.spkiSHA256 });
       return readSse(res, () => ac.abort());
     };
-    const modern = await openSse(true);
-    const legacy = await openSse(false);
-    const snap = (await modern.until("hub.snapshot")).message;
-    expect(snap).toMatchObject({
-      activeTopicId: topic.id, activeConversationId: topic.conversationId,
-      deliveryIdentity: { hubId: f.watch.hubId, principalId: f.watch.deviceId }, topicReadAt: {},
-    });
-    await legacy.until("hub.snapshot");
+    const [modern, legacy] = [await openSse(true), await openSse(false)];
+    const snap = (await modern.until(SNAP)).message;
+    match(snap, { activeTopicId: T, activeConversationId: topic.conversationId, deliveryIdentity: DI, topicReadAt: {} });
+    await legacy.until(SNAP);
     await f.hub.harness.commit((tx) => tx.appendEntry(UserEntry, topic.conversationId as ConversationId, {
       model: [{ role: "user", content: "selected SSE message", timestamp: Date.now() }],
     }), BACKGROUND_CONTEXT);
-    await modern.until("hub.messages", (m) => m.topicId === topic.id && m.messages.some((i) => i.text === "selected SSE message"));
-
-    const ticket: TicketRecord = {
-      id: "sse-ticket", title: "SSE ticket", commandId: "sse-test", role: "coder", goal: "test", scope: "test",
-      status: "closed", envId: "local", workspaceDir: "", workerConversationId: 5, runEpoch: 1, createdAt: 1, updatedAt: 1,
-    };
-    await f.hub.harness.commit(async (tx) => { (await tx.doc(KuloStateDoc)).tickets[ticket.id] = ticket; }, BACKGROUND_CONTEXT);
-    const delta = await modern.until("hub.ticket_delta", (m) => m.upsert.some((t) => t.id === ticket.id));
-    const full = await legacy.until("hub.tickets", (m) => m.tickets.some((t) => t.id === ticket.id));
-    expect(delta.message.previousRevision).toBe(snap.ticketRevision);
-    expect(delta.message.upsert).toEqual(full.message.tickets);
+    await modern.until("hub.messages", (m) => m.topicId === T && m.messages.some((i) => i.text === "selected SSE message"));
+    await seedTicket(f.hub, "local", "sse-ticket", {
+      title: "SSE ticket", commandId: "sse-test", goal: "test", status: "closed",
+      workspaceDir: "", workerConversationId: 5, createdAt: 1, updatedAt: 1,
+    });
+    const delta = await modern.until("hub.ticket_delta", (m) => m.upsert.some((t) => t.id === "sse-ticket"));
+    const full = await legacy.until("hub.tickets", (m) => m.tickets.some((t) => t.id === "sse-ticket"));
+    expect([delta.message.previousRevision, delta.message.upsert]).toEqual([snap.ticketRevision, full.message.tickets]);
     modern.close();
     legacy.close();
-
     const readAt = Date.now();
-    expect((await f.request("/api/mobile/presence", "POST", { topicReadAt: { [topic.id]: readAt } }, f.phone.clientToken)).status).toBe(200);
-    const read = await (await openSse(true, delta.id)).until("hub.read_cursors", (m) => m.topicReadAt[topic.id] === readAt);
+    const postRead = (ts: number) => f.request("/api/mobile/presence", "POST", { topicReadAt: { [T]: ts } }, f.phone.clientToken);
+    expect((await postRead(readAt)).status).toBe(200);
+    const read = await (await openSse(true, delta.id)).until(READ, (m) => m.topicReadAt[T] === readAt);
     expect(read.id).toBeGreaterThan(delta.id);
-    expect((await (await openSse(false)).until("hub.snapshot")).message.topicReadAt).toMatchObject({ [topic.id]: readAt });
-
+    match((await (await openSse(false)).until(SNAP)).message.topicReadAt, { [T]: readAt });
     const caughtUp = await openSse(true, read.id);
-    expect((await f.request("/api/mobile/presence", "POST", { topicReadAt: { [topic.id]: readAt + 1 } }, f.phone.clientToken)).status).toBe(200);
-    expect((await caughtUp.event()).message).toEqual({ type: "hub.read_cursors", topicReadAt: { [topic.id]: readAt + 1 } });
-
-    // HTTPS commands: state.sync, topic.select, size bounds, validation, handover
-    const probe = await submitCmd(f, { type: "state.sync", requestId: "capability" });
-    expect(probe.ack).toEqual({ type: "hub.ack", action: "state.sync", requestId: "capability", topicId: "root" });
-    expect(probe.snapshot).toMatchObject({ type: "hub.snapshot", activeTopicId: "root", deliveryIdentity: { hubId: f.watch.hubId, principalId: f.watch.deviceId } });
-    expect(probe.events).toEqual([probe.snapshot, probe.ack]);
-    const sel = await submitCmd(f, { type: "topic.select", topicId: topic.id, selectionVersion: 4, requestId: "choose" });
-    expect(sel.snapshot).toMatchObject({ activeTopicId: topic.id, activeConversationId: topic.conversationId, selectionVersion: 4 });
-    expect(sel.events).toEqual([sel.snapshot, sel.ack]);
-    expect((await submitCmd(f, { type: "state.sync" })).snapshot?.activeTopicId).toBe("root");
-    expect(await rejectCmd(f, { type: "topic.select", topicId: "missing", requestId: "bad-topic" }, 404))
-      .toMatchObject({ code: "topic_not_found", topicId: "missing", requestId: "bad-topic", retryable: false });
-    expect(await rejectCmd(f, { type: "topic.select", topicId: topic.id, selectionVersion: -1 }, 400)).toMatchObject({ code: "invalid_topic_selection" });
-
+    expect((await postRead(readAt + 1)).status).toBe(200);
+    expect((await caughtUp.event()).message).toEqual({ type: READ, topicReadAt: { [T]: readAt + 1 } });
+    const probe = await f.sync("cap");
+    expect([probe.ack, probe.events]).toEqual([{ type: ACK, action: "state.sync", requestId: "cap", topicId: "root" }, [probe.snapshot, probe.ack]]);
+    match(probe.snapshot, { type: SNAP, activeTopicId: "root", deliveryIdentity: DI });
+    const sel = await f.sub({ type: "topic.select", topicId: T, selectionVersion: 4, requestId: "choose" });
+    match(sel.snapshot, { activeTopicId: T, activeConversationId: topic.conversationId, selectionVersion: 4 });
+    expect([sel.events, (await f.sync()).snapshot?.activeTopicId]).toEqual([[sel.snapshot, sel.ack], "root"]);
+    match(await f.rej({ type: "topic.select", topicId: "missing", requestId: "bad" }, 404), {
+      code: "topic_not_found", topicId: "missing", requestId: "bad", retryable: false,
+    });
+    match(await f.rej({ type: "topic.select", topicId: T, selectionVersion: -1 }, 400), { code: "invalid_topic_selection" });
     const fullSnap = f.hub.getFullClientSnapshot.bind(f.hub);
     const spy = vi.spyOn(f.hub, "getFullClientSnapshot");
     const mockSized = (bytes: number) => spy.mockImplementationOnce(async (...args) => {
@@ -426,89 +364,74 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS event stream and HTTPS client
     const midBytes = 4400 * 1024;
     mockSized(midBytes);
     const midRes = await f.request(CMD, "POST", { type: "state.sync", requestId: "large" });
-    expect(midRes.status).toBe(200);
-    expect(Buffer.byteLength(midRes.data)).toBeLessThan(8 * 1024 * 1024);
-    const midBody = JSON.parse(midRes.data) as ClientHttpCommandSuccess;
-    expect(Object.hasOwn(midBody, "snapshot")).toBe(false);
-    expect(midBody.events[0]?.type === "hub.snapshot" && midBody.events[0].topics[0]?.title.length).toBe(midBytes);
-    expect(midBody.events[1]).toEqual(midBody.ack);
+    const midBody = JSON.parse(midRes.data) as CmdOk;
+    expect([midRes.status, Buffer.byteLength(midRes.data) < 8 * 1024 * 1024, Object.hasOwn(midBody, "snapshot"), midBody.events[1]])
+      .toEqual([200, true, false, midBody.ack]);
+    expect(midBody.events[0]?.type === SNAP && midBody.events[0].topics[0]?.title.length).toBe(midBytes);
     mockSized(8 * 1024 * 1024);
-    const over = await submitCmd(f, { type: "state.sync", requestId: "oversized" });
+    const over = await f.sync("over");
     expect(over).toEqual({ ok: true, ack: over.ack, events: [over.ack] });
-
-    const pres = { type: "client.presence", state: "foreground", activeTopicId: "root", seq: 1, requestId: "presence" } as const;
-    expect((await submitCmd(f, pres)).ack).toMatchObject({ action: pres.type, requestId: "presence" });
-    for (const [payload, match] of [
+    const pres = { type: "client.presence", state: "foreground", activeTopicId: "root", seq: 1, requestId: "pres" } as const;
+    match((await f.sub(pres)).ack, { action: pres.type, requestId: "pres" });
+    for (const [payload, exp] of [
       [{ ...pres, state: "other" }, { code: "invalid_presence", retryable: false }],
-      [{ type: "chat.send", content: "bad target", targetDeviceId: 9 }, { code: "invalid_device_target" }],
-      [{ type: "settings.assistant.send", content: "hi", requestId: "ws-only" }, { code: "unsupported_action", action: "settings.assistant.send", requestId: "ws-only" }],
+      [{ type: "chat.send", content: "bad", targetDeviceId: 9 }, { code: "invalid_device_target" }],
+      [{ type: "settings.assistant.send", content: "hi", requestId: "ws" }, { code: "unsupported_action", action: "settings.assistant.send", requestId: "ws" }],
       [[], { code: "invalid_message" }],
-    ] as const) {
-      expect(await rejectCmd(f, payload, 400)).toMatchObject(match);
-    }
-
+    ] as const) match(await f.rej(payload, 400), exp);
     f.hub.beginHandoverBarrier();
     try {
-      expect((await submitCmd(f, { type: "state.sync", requestId: "still-readable" })).ack).toMatchObject({ requestId: "still-readable" });
-      expect((await submitCmd(f, { type: "chat.abort", requestId: "still-stoppable" })).ack).toMatchObject({ requestId: "still-stoppable" });
-      expect(await rejectCmd(f, { type: "chat.send", content: "pending", requestId: "retry-after-handover" }, 503))
-        .toMatchObject({ code: "cluster_handover_in_progress", retryable: true });
+      match((await f.sync("r1")).ack, { requestId: "r1" });
+      match((await f.sub({ type: "chat.abort", requestId: "r2" })).ack, { requestId: "r2" });
+      match(await f.rej({ type: "chat.send", content: "p", requestId: "r3" }, 503), { code: "cluster_handover_in_progress", retryable: true });
     } finally {
       f.hub.releaseHandoverBarrier();
     }
-
-    // Removing phone disconnects stream & clears companion cursors
     expect((await f.admin(`/api/devices/${f.phone.deviceId}`, "DELETE")).status).toBe(200);
     expect(await caughtUp.block()).toBeUndefined();
-    const restored = (await (await openSse(true, delta.id)).event()).message;
-    expect(restored).toMatchObject({ type: "hub.snapshot", deliveryIdentity: { principalId: f.watch.deviceId } });
-    expect(restored).toHaveProperty("topicReadAt", {});
+    match((await (await openSse(true, delta.id)).event()).message, { type: SNAP, deliveryIdentity: { principalId: f.watch.deviceId }, topicReadAt: {} });
   });
 
-  it("shares chat and ticket idempotency, conflict checks, and aborts across WSS and HTTPS", async () => {
+  it("shares idempotency, conflicts & aborts across WSS/HTTPS", async () => {
+    const CONF = "request_intent_conflict";
     const f = await openWatch(true);
     const sendWs = await openWatchWs(f);
-    const convId = Number(f.hub.rootConversation.id);
-    const chat = { type: "chat.send", content: "Watch message", topicId: "root", requestId: "watch-chat", expectedConversationId: convId } as const;
-    const first = await submitCmd(f, chat);
-    expect(first.ack).toMatchObject({
-      type: "hub.ack", action: "chat.send", requestId: chat.requestId, conversationId: convId,
+    const cid = Number(f.hub.rootConversation.id);
+    const chat = { type: "chat.send", content: "Watch msg", topicId: "root", requestId: "w-chat", expectedConversationId: cid } as const;
+    const first = await f.sub(chat);
+    match(first.ack, {
+      type: ACK, action: "chat.send", requestId: chat.requestId, conversationId: cid,
       submissionId: expect.any(Number), delivery: expect.stringMatching(/^(accepted|queued)$/),
     });
-    expect(first.events).toEqual([first.ack]);
-    expect(await sendWs(chat)).toEqual({ ...first.ack, deduplicated: true });
-    expect((await submitCmd(f, chat)).ack).toEqual({ ...first.ack, deduplicated: true });
-    const conflict = await rejectCmd(f, { ...chat, content: "changed" }, 409);
+    expect([first.events, await sendWs(chat), (await f.sub(chat)).ack]).toEqual([[first.ack], dup(first.ack), dup(first.ack)]);
+    const conflict = await f.rej({ ...chat, content: "changed" }, 409);
     const { error: _m, ...wsConflict } = conflict;
     expect(await sendWs({ ...chat, content: "changed" })).toEqual(wsConflict);
-    expect(conflict).toMatchObject({ action: "chat.send", requestId: chat.requestId, code: "request_intent_conflict", retryable: false });
-    expect(await rejectCmd(f, chat, 409, f.phone.clientToken)).toMatchObject({ code: "request_intent_conflict" });
-    expect(await rejectCmd(f, { ...chat, requestId: "stale", expectedConversationId: convId + 90 }, 409))
-      .toMatchObject({ code: "root_conversation_rotated", retryable: false });
-    const afterChat = await submitCmd(f, { type: "state.sync", requestId: "after-chat" });
+    match(conflict, { action: "chat.send", requestId: chat.requestId, code: CONF, retryable: false });
+    match(await f.rej(chat, 409, f.phone.clientToken), { code: CONF });
+    match(await f.rej({ ...chat, requestId: "stale", expectedConversationId: cid + 90 }, 409), { code: "root_conversation_rotated", retryable: false });
+    const afterChat = await f.sync("after");
     expect(afterChat.snapshot?.messages.filter((r) => r.requestId === chat.requestId && r.role === "user"))
       .toEqual([expect.objectContaining({ text: chat.content, sourceDeviceKind: "watchos" })]);
-    const abort = { type: "chat.abort", requestId: "watch-abort", topicId: "root", expectedConversationId: convId } as const;
-    expect((await submitCmd(f, abort)).ack).toMatchObject({ action: abort.type, conversationId: convId });
-    expect(await sendWs(abort)).toMatchObject({ action: abort.type, deduplicated: true });
-
-    const ticket = await f.hub.dispatchTicket({
-      commandId: "watch-dispatch", title: "Watch ticket", goal: "Wait", role: "coder",
+    const abort = { type: "chat.abort", requestId: "w-abort", topicId: "root", expectedConversationId: cid } as const;
+    match((await f.sub(abort)).ack, { action: abort.type, conversationId: cid });
+    match(await sendWs(abort), { action: abort.type, deduplicated: true });
+    const tk = await f.hub.dispatchTicket({
+      commandId: "w-disp", title: "Watch ticket", goal: "Wait", role: "coder",
       scope: f.hub.config.localEnvRoot ?? f.hub.config.stateDir, executeAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
-    await vi.waitFor(async () => expect((await f.hub.inspectTicketDetail(ticket.id)).ticket.waiting?.reason).toBe("time"), { timeout: 5_000 });
-    const steer = { type: "ticket.steer", ticketId: ticket.id, text: "Updated", commandId: "watch-steer" } as const;
+    const detail = async () => (await f.hub.inspectTicketDetail(tk.id)).ticket;
+    await vi.waitFor(async () => expect((await detail()).waiting?.reason).toBe("time"), { timeout: 5_000 });
+    const steer = { type: "ticket.steer", ticketId: tk.id, text: "Updated", commandId: "w-steer" } as const;
     const steerAck = await sendWs(steer);
-    expect(steerAck).toMatchObject({ type: "hub.ack", action: steer.type, ticketId: ticket.id, commandId: steer.commandId });
-    const afterSteer = await f.hub.inspectTicketDetail(ticket.id);
-    expect((await submitCmd(f, steer)).ack).toEqual({ ...steerAck, deduplicated: true });
-    expect((await f.hub.inspectTicketDetail(ticket.id)).ticket.runEpoch).toBe(afterSteer.ticket.runEpoch);
-    expect(await rejectCmd(f, { ...steer, text: "changed" }, 409)).toMatchObject({ code: "request_intent_conflict" });
-    expect(await sendWs({ type: "ticket.stop", ticketId: ticket.id, commandId: "ws-only-stop" })).toMatchObject({ type: "hub.ack", action: "ticket.stop" });
-    const closeCmd = { type: "ticket.close", ticketId: ticket.id, kind: "obsolete", reason: "Done", commandId: "watch-close" } as const;
-    const closed = await submitCmd(f, closeCmd);
-    expect(closed.ack).toMatchObject({ action: closeCmd.type, commandId: closeCmd.commandId });
-    expect(await sendWs(closeCmd)).toEqual({ ...closed.ack, deduplicated: true });
-    expect((await f.hub.inspectTicketDetail(ticket.id)).ticket.status).toBe("closed");
+    match(steerAck, { type: ACK, action: steer.type, ticketId: tk.id, commandId: steer.commandId });
+    const epoch = (await detail()).runEpoch;
+    expect([(await f.sub(steer)).ack, (await detail()).runEpoch]).toEqual([dup(steerAck), epoch]);
+    match(await f.rej({ ...steer, text: "changed" }, 409), { code: CONF });
+    match(await sendWs({ type: "ticket.stop", ticketId: tk.id, commandId: "ws-stop" }), { type: ACK, action: "ticket.stop" });
+    const closeCmd = { type: "ticket.close", ticketId: tk.id, kind: "obsolete", reason: "Done", commandId: "w-close" } as const;
+    const closed = await f.sub(closeCmd);
+    expect([closed.ack, await sendWs(closeCmd), (await detail()).status])
+      .toEqual([expect.objectContaining({ action: closeCmd.type, commandId: closeCmd.commandId }), dup(closed.ack), "closed"]);
   });
 });

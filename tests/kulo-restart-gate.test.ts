@@ -5,298 +5,267 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AssistantEntry, LiveDoc, type ConversationId } from "@earendil-works/pi-durable";
 import type { TicketRecord } from "@kulo/protocol";
 import {
-  BOOT_GATE_FILENAME, CRASH_LOOP_WINDOW_MS, KuloStateDoc, RESTART_GATE_CONTINUE_OPTION_ID,
-  RESTART_GATE_WAIT_TOKEN_PREFIX, evaluateTicketRestartAutoResume, isDeclaredReadOnlyTool,
-  recordBootStart, recordGracefulShutdown, resolveBootGateLocalNodeId,
+  BOOT_GATE_FILENAME as BG_FILE,
+  CRASH_LOOP_WINDOW_MS as CL_WIN,
+  KuloStateDoc,
+  RESTART_GATE_CONTINUE_OPTION_ID as CONT_ID,
+  RESTART_GATE_WAIT_TOKEN_PREFIX as WAIT_PFX,
+  evaluateTicketRestartAutoResume as evalResume,
+  isDeclaredReadOnlyTool as isRoTool,
+  recordBootStart, recordGracefulShutdown, resolveBootGateLocalNodeId as resolveNodeId,
   type KuloHub, type KuloHubConfigOverrides,
 } from "@kulo/hub";
 import { isSafeSyncRelativePath, TIER3_FIXED_FILES } from "../packages/hub/src/cluster-sync-paths.js";
 import { hasFailoverTrustGuard } from "../packages/hub/src/hub-kernel-ports.js";
 import { appendTicketOutwardAction } from "../packages/hub/src/task-recovery.js";
-import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import {
-  createScriptedModels, isOrchestratorContext, reportTurn, textTurn, toolTurn, type ScriptedFn,
+  createHubFixture, isOrchestratorContext as isOrch, reportTurn, textTurn, toolTurn,
+  waitForTicketStatus as waitStatus, type ScriptedFn,
 } from "./helpers/hub-harness.js";
-import { openTestHub } from "./helpers/secure-hub.js";
-import { registerCleanup, useTempDir, waitFor } from "./helpers/temp-env.js";
+import { createDeferred, createGate, readJson, useTempDir, waitFor, writeJson } from "./helpers/temp-env.js";
 
 const ctx = BACKGROUND_CONTEXT;
 const j = path.join;
-const td = () => useTempDir("kulo-rg-");
-const rj = (p: string) => JSON.parse(fs.readFileSync(p, "utf8"));
-const wj = (p: string, v: unknown) => fs.writeFileSync(p, JSON.stringify(v));
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 afterEach(() => vi.restoreAllMocks());
 
-const makeTicket = (over: Partial<TicketRecord> = {}): TicketRecord => ({
-  id: "T-0001", commandId: "cmd-1", title: "测试工单", goal: "检查文件状态", scope: "/tmp/project",
-  role: "scout", status: "running", envId: "local", workspaceDir: "/tmp/project", readOnly: true,
+const mkTicket = (over: Partial<TicketRecord> = {}): TicketRecord => ({
+  id: "T-0001", commandId: "c1", title: "T", goal: "g", scope: "/tmp/p",
+  role: "scout", status: "running", envId: "local", workspaceDir: "/tmp/p", readOnly: true,
   workerConversationId: 2, runEpoch: 1, createdAt: 1_000, updatedAt: 1_000, ...over,
 });
-
-const makeCfg = (root: string, over: KuloHubConfigOverrides = {}): KuloHubConfigOverrides => ({
-  stateDir: j(root, "hub-state"), localEnvRoot: j(root, "local-runtime"),
-  identityDir: j(root, "private-identity"), authToken: HUB_TEST_ADMIN_TOKEN,
-  maxConcurrentWorkers: 2, watchdogMinutes: 0, memory: { enabled: false } as KuloHubConfigOverrides["memory"],
-  model: { baseUrl: "http://127.0.0.1:9/v1", apiMode: "openai-completions", defaultModel: "gpt-4o", thinkingLevel: "off" },
-  ...over,
-});
-
-async function openHub(config: KuloHubConfigOverrides, respond: ScriptedFn): Promise<KuloHub> {
-  const { models } = createScriptedModels({ modelId: "gpt-4o", respond });
-  const hub = await openTestHub({ config, models });
-  registerCleanup(() => hub.close().catch(() => {}));
-  return hub;
-}
-
-const waitAbort = (sig?: AbortSignal) => new Promise<void>((res) => {
-  if (sig?.aborted) res();
-  else sig?.addEventListener("abort", () => res(), { once: true });
-});
-
-type TicketSpec = {
-  commandId: string;
-  title: string;
-  role: string;
-  readOnly: boolean;
-};
+const openHub = (root: string, respond: ScriptedFn, over: KuloHubConfigOverrides = {}) =>
+  createHubFixture({
+    modelId: "gpt-4o", enableLocalEnv: true, respond,
+    config: { stateDir: j(root, "s"), localEnvRoot: j(root, "w"), identityDir: j(root, "i"), maxConcurrentWorkers: 2, ...over },
+  });
+const waitAbort = (sig?: AbortSignal) => new Promise<void>((r) =>
+  (sig?.aborted ? r() : sig?.addEventListener("abort", () => r(), { once: true })),
+);
+const stateOf = async (hub: KuloHub) => (await hub.harness.snapshot(KuloStateDoc, ctx))!;
+const waitWait = (hub: KuloHub, id: string) => waitStatus(hub, id, "waiting", { timeoutMs: 10_000, requireClean: true });
+const bgFlags = (b: { wasGracefulRestart: boolean; crashLoopTripped: boolean; recentUnexpectedBoots: readonly number[] }) =>
+  [b.wasGracefulRestart, b.crashLoopTripped, b.recentUnexpectedBoots.length];
 
 async function dispatchAndClose(
-  cfg: KuloHubConfigOverrides,
-  spec: TicketSpec,
-  mutate?: (hub: KuloHub, id: string) => Promise<void>,
-): Promise<string> {
-  let started!: () => void;
-  const ready = new Promise<void>((r) => (started = r));
-  const hub = await openHub(cfg, async (req, call) => {
-    if (isOrchestratorContext(req)) return textTurn("ok");
-    started();
+  root: string, commandId: string,
+  opts: { over?: KuloHubConfigOverrides; mutate?: (hub: KuloHub, id: string) => Promise<void> } = {},
+) {
+  const started = createDeferred();
+  const fx = await openHub(root, async (req, call) => {
+    if (isOrch(req)) return textTurn("ok");
+    started.resolve();
     await waitAbort(call.options?.signal);
     return textTurn("aborted");
-  });
-  const card = await hub.dispatchTicket({ ...spec, goal: spec.title, scope: "工作区" });
-  await ready;
-  if (mutate) await mutate(hub, card.id);
-  await hub.close();
+  }, opts.over);
+  const card = await fx.hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: "ws", role: "scout", readOnly: true });
+  await started.promise;
+  if (opts.mutate) await opts.mutate(fx.hub, card.id);
+  await fx.close();
   return card.id;
 }
 
-const waitTicket = (hub: KuloHub, id: string, pred: (t: TicketRecord) => boolean) =>
-  waitFor(async () => {
-    const t = (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[id];
-    return t && pred(t) ? t : false;
-  }, 10_000);
-
-const isWait = (t: TicketRecord) => t.status === "waiting" && !t.cleanupPending;
-
-describe("boot-gate persistence and read-only auto-resume proof", () => {
-  it("persists graceful markers, rejects cross-node copies/symlinks, and enforces crash-loop window", () => {
-    expect([isSafeSyncRelativePath(BOOT_GATE_FILENAME), (TIER3_FIXED_FILES as readonly string[]).includes(BOOT_GATE_FILENAME)])
+describe("boot-gate persistence & read-only auto-resume proof", () => {
+  it("persists graceful markers, rejects cross-node/symlinks & enforces crash-loop", () => {
+    expect([isSafeSyncRelativePath(BG_FILE), (TIER3_FIXED_FILES as readonly string[]).includes(BG_FILE)])
       .toEqual([false, false]);
-    const dir = td();
+    const [dir, standby, loop] = [useTempDir(), useTempDir(), useTempDir()];
     const t0 = 1_700_000_000_000;
-    const readGate = (d: string) => rj(j(d, BOOT_GATE_FILENAME));
-    const b1 = recordBootStart(dir, "node-a", t0);
-    expect(b1).toMatchObject({ wasGracefulRestart: false, crashLoopTripped: false, recentUnexpectedBoots: [] });
+    const gp = (d: string) => j(d, BG_FILE);
+    const boot = (d: string, dt: number, node = "node-a") => recordBootStart(d, node, t0 + dt);
+
+    const b1 = boot(dir, 0);
+    expect(bgFlags(b1)).toEqual([false, false, 0]);
     recordGracefulShutdown(dir, "node-a", b1.bootId, t0 + 1_000);
-    expect(readGate(dir)).toMatchObject({ kind: "graceful", localNodeId: "node-a", bootId: b1.bootId });
-    const b2 = recordBootStart(dir, "node-a", t0 + 2_000);
-    expect(b2).toMatchObject({ wasGracefulRestart: true, crashLoopTripped: false });
-    expect(b2.bootId).not.toBe(b1.bootId);
-    expect(readGate(dir)).toMatchObject({ kind: "running", localNodeId: "node-a", bootId: b2.bootId });
-    expect(recordBootStart(dir, "node-a", t0 + 3_000)).toMatchObject({
-      wasGracefulRestart: false, crashLoopTripped: false, recentUnexpectedBoots: [t0 + 3_000],
-    });
-    const standby = td();
-    recordGracefulShutdown(dir, "node-primary-1", b2.bootId, t0 + 3_500);
-    fs.copyFileSync(j(dir, BOOT_GATE_FILENAME), j(standby, BOOT_GATE_FILENAME));
-    expect(recordBootStart(standby, "node-standby-2", t0 + 4_000)).toMatchObject({
-      wasGracefulRestart: false, localNodeId: "node-standby-2", crashLoopTripped: false,
-    });
-    wj(j(standby, "devices.json"), { version: 1, hubId: "h1", enabled: true, localNodeId: "node-standby-2", devices: [] });
-    expect([resolveBootGateLocalNodeId(standby), resolveBootGateLocalNodeId(standby, "node-explicit")])
-      .toEqual(["node-standby-2", "node-explicit"]);
-    const loop = td();
-    recordBootStart(loop, "node-a", t0);
-    expect(recordBootStart(loop, "node-a", t0 + 10_000)).toMatchObject({ wasGracefulRestart: false, crashLoopTripped: false });
-    const u2 = recordBootStart(loop, "node-a", t0 + 60_000);
-    expect(u2).toMatchObject({ wasGracefulRestart: false, crashLoopTripped: true });
-    expect(u2.recentUnexpectedBoots).toHaveLength(2);
-    const u3 = recordBootStart(loop, "node-a", t0 + 60_000 + CRASH_LOOP_WINDOW_MS + 1_000);
-    expect([u3.crashLoopTripped, u3.recentUnexpectedBoots.length]).toEqual([false, 1]);
-    const out = j(td(), "fake.json");
-    wj(out, { version: 1, kind: "graceful", localNodeId: "node-a", bootId: "b", at: t0 });
-    fs.rmSync(j(loop, BOOT_GATE_FILENAME), { force: true });
-    fs.symlinkSync(out, j(loop, BOOT_GATE_FILENAME));
-    expect(recordBootStart(loop, "node-a", t0 + 60_000 + CRASH_LOOP_WINDOW_MS + 5_000).wasGracefulRestart).toBe(false);
+    expect(readJson(gp(dir))).toMatchObject({ kind: "graceful", localNodeId: "node-a", bootId: b1.bootId });
+    const b2 = boot(dir, 2_000);
+    expect([bgFlags(b2), b2.bootId !== b1.bootId]).toEqual([[true, false, 0], true]);
+    expect(readJson(gp(dir))).toMatchObject({ kind: "running", localNodeId: "node-a", bootId: b2.bootId });
+    const b3 = boot(dir, 3_000);
+    expect([b3.wasGracefulRestart, b3.crashLoopTripped, b3.recentUnexpectedBoots]).toEqual([false, false, [t0 + 3_000]]);
+
+    recordGracefulShutdown(dir, "node-p1", b2.bootId, t0 + 3_500);
+    fs.copyFileSync(gp(dir), gp(standby));
+    const sb = boot(standby, 4_000, "node-s2");
+    expect([sb.wasGracefulRestart, sb.localNodeId, sb.crashLoopTripped]).toEqual([false, "node-s2", false]);
+    writeJson(j(standby, "devices.json"), { version: 1, hubId: "h1", enabled: true, localNodeId: "node-s2", devices: [] });
+    expect([resolveNodeId(standby), resolveNodeId(standby, "explicit")]).toEqual(["node-s2", "explicit"]);
+
+    boot(loop, 0);
+    const [u1, u2, u3] = [boot(loop, 10_000), boot(loop, 60_000), boot(loop, 60_000 + CL_WIN + 1_000)];
+    expect([bgFlags(u1), bgFlags(u2), bgFlags(u3)]).toEqual([[false, false, 1], [false, true, 2], [false, false, 1]]);
+
+    const out = j(useTempDir(), "fake.json");
+    writeJson(out, { version: 1, kind: "graceful", localNodeId: "node-a", bootId: "b", at: t0 });
+    fs.rmSync(gp(loop), { force: true });
+    fs.symlinkSync(out, gp(loop));
+    expect(boot(loop, 60_000 + CL_WIN + 5_000).wasGracefulRestart).toBe(false);
   });
 
-  it("enforces read-only tool whitelist and fails closed on every negative condition", () => {
+  it("enforces read-only whitelist & fails closed on every negative condition", () => {
     const base = {
-      ticket: makeTicket(), oldEpoch: 1, wasGracefulRestart: true, bootWasFailover: false, crashLoopTripped: false,
-      executedTools: ["read", "web_search", "kulo_skill_read"] as readonly string[], historyVerified: true, hasActiveSubagents: false,
+      ticket: mkTicket(), oldEpoch: 1, wasGracefulRestart: true, bootWasFailover: false,
+      crashLoopTripped: false, executedTools: ["read", "web_search", "kulo_skill_read"] as readonly string[],
+      historyVerified: true, hasActiveSubagents: false,
     };
-    expect(evaluateTicketRestartAutoResume(base)).toMatchObject({ action: "auto_resume", reasons: [] });
-    for (const ro of ["read", "web_fetch"]) expect(isDeclaredReadOnlyTool(ro)).toBe(true);
+    expect(evalResume(base)).toMatchObject({ action: "auto_resume", reasons: [] });
+    for (const ro of ["read", "web_fetch"]) expect(isRoTool(ro)).toBe(true);
     const unsafe = ["write", "edit", "bash", "kulo_browser", "kulo_desktop", "kulo_connection_use", "kulo_subagent"];
-    for (const t of unsafe) expect(isDeclaredReadOnlyTool(t)).toBe(false);
-    const negatives: Array<[Partial<typeof base>, string]> = [
-      [{ bootWasFailover: true }, "failover"], [{ crashLoopTripped: true }, "crash_loop"],
-      [{ wasGracefulRestart: false }, "unexpected_restart"], [{ ticket: makeTicket({ readOnly: false }) }, "not_read_only"],
-      [{ ticket: makeTicket({ deviceStateTouched: true }) }, "device_state_touched"],
-      [{ ticket: makeTicket({ outwardActions: [{ runEpoch: 1, kind: "connection", label: "http:POST api/send", at: 100 }] }) }, "outward_actions"],
-      [{ executedTools: undefined }, "unverified_history"], [{ hasActiveSubagents: true }, "active_subagents"],
+    for (const t of unsafe) expect(isRoTool(t)).toBe(false);
+    const negs: Array<[Partial<typeof base>, string]> = [
+      [{ bootWasFailover: true }, "failover"],
+      [{ crashLoopTripped: true }, "crash_loop"],
+      [{ wasGracefulRestart: false }, "unexpected_restart"],
+      [{ ticket: mkTicket({ readOnly: false }) }, "not_read_only"],
+      [{ ticket: mkTicket({ deviceStateTouched: true }) }, "device_state_touched"],
+      [{ ticket: mkTicket({ outwardActions: [{ runEpoch: 1, kind: "connection", label: "POST", at: 1 }] }) }, "outward_actions"],
+      [{ executedTools: undefined }, "unverified_history"],
+      [{ hasActiveSubagents: true }, "active_subagents"],
       ...unsafe.map((t): [Partial<typeof base>, string] => [{ executedTools: ["read", t] }, "non_read_only_tools"]),
     ];
-    for (const [patch, reason] of negatives) {
-      expect(evaluateTicketRestartAutoResume({ ...base, ...patch })).toMatchObject({
-        action: "require_user_review", reasons: expect.arrayContaining([reason]),
-      });
+    for (const [patch, reason] of negs) {
+      expect(evalResume({ ...base, ...patch })).toMatchObject({ action: "require_user_review", reasons: expect.arrayContaining([reason]) });
     }
   });
 });
 
-describe("Hub restart auto-resume safety gate integration", () => {
-  it("auto-resumes pure read-only tickets and blocks failover, outwardActions, and cross-node copies", async () => {
-    const posCfg = makeCfg(td());
-    const posId = await dispatchAndClose(posCfg, { commandId: "rg-pos", title: "只读检查", role: "scout", readOnly: true });
+describe("Hub restart auto-resume gate integration", () => {
+  it("auto-resumes read-only tickets & blocks failover, outwardActions & cross-node", async () => {
+    const posRoot = useTempDir();
+    const posId = await dispatchAndClose(posRoot, "rg-pos");
     let posOut = 0;
-    const posHub = await openHub(posCfg, async (req) => {
-      if (isOrchestratorContext(req)) return textTurn("ok");
+    const { hub: posHub } = await openHub(posRoot, async (req) => {
+      if (isOrch(req)) return textTurn("ok");
       posOut += 1;
-      return reportTurn("自动完成");
+      return reportTurn("done");
     });
-    expect(posHub.bootGate).toMatchObject({ wasGracefulRestart: true, bootWasFailover: false, crashLoopTripped: false });
-    await waitTicket(posHub, posId, (t) => t.status === "ready");
+    expect([posHub.bootGate.wasGracefulRestart, posHub.bootGate.bootWasFailover, posHub.bootGate.crashLoopTripped])
+      .toEqual([true, false, false]);
+    await waitStatus(posHub, posId, "ready", { timeoutMs: 10_000 });
     expect(posOut).toBe(1);
-    const verifyBlocked = async (cfg: KuloHubConfigOverrides, id: string, checkBoot: (h: KuloHub) => void) => {
+
+    const verifyBlocked = async (root: string, id: string, checkBoot: (h: KuloHub) => void, over?: KuloHubConfigOverrides) => {
       let calls = 0;
-      const hub = await openHub(cfg, async () => {
-        calls += 1;
-        return textTurn("NO");
-      });
+      const { hub } = await openHub(root, async () => ((calls += 1), textTurn("NO")), over);
       checkBoot(hub);
-      const t = await waitTicket(hub, id, isWait);
+      const t = await waitWait(hub, id);
       await pause(200);
-      expect(calls).toBe(0);
-      expect(t).toMatchObject({ status: "waiting", cleanupPending: false, waiting: { reason: "user" } });
+      expect([calls, t.status, t.cleanupPending, t.waiting?.reason]).toEqual([0, "waiting", false, "user"]);
       return t;
     };
-    const fCfg = makeCfg(td());
-    const fId = await dispatchAndClose(fCfg, { commandId: "rg-c1", title: "热备只读", role: "scout", readOnly: true });
-    wj(j(fCfg.stateDir!, "failover-trust-guard.json"), { reason: "failover", promotedAt: Date.now() });
-    expect(hasFailoverTrustGuard(fCfg.stateDir!)).toBe(true);
-    const ft = await verifyBlocked(fCfg, fId, (h) => {
-      expect([hasFailoverTrustGuard(fCfg.stateDir!), h.bootGate.bootWasFailover]).toEqual([false, true]);
-    });
+
+    const fRoot = useTempDir();
+    const fId = await dispatchAndClose(fRoot, "rg-c1");
+    writeJson(j(fRoot, "s", "failover-trust-guard.json"), { reason: "failover", promotedAt: Date.now() });
+    expect(hasFailoverTrustGuard(j(fRoot, "s"))).toBe(true);
+    const ft = await verifyBlocked(fRoot, fId, (h) =>
+      expect([hasFailoverTrustGuard(j(fRoot, "s")), h.bootGate.bootWasFailover]).toEqual([false, true]),
+    );
     expect(ft.waiting?.detail).toContain("故障接管");
-    const oCfg = makeCfg(td());
+
+    const oRoot = useTempDir();
     let oldEpoch = 0;
-    const oId = await dispatchAndClose(oCfg, { commandId: "rg-c2", title: "外部动作", role: "scout", readOnly: true }, async (h, tid) =>
-      h.harness.commit(async (tx) => {
+    const oId = await dispatchAndClose(oRoot, "rg-c2", {
+      mutate: (h, tid) => h.harness.commit(async (tx) => {
         const t = (await tx.doc(KuloStateDoc)).tickets[tid]!;
         oldEpoch = t.runEpoch;
         appendTicketOutwardAction(t, { runEpoch: oldEpoch, kind: "connection", label: "http:POST webhook/dispatch", at: Date.now() });
       }, ctx),
-    );
-    const ot = await verifyBlocked(oCfg, oId, (h) => expect(h.bootGate.wasGracefulRestart).toBe(true));
-    expect(ot.runEpoch).toBeGreaterThan(oldEpoch);
-    expect(ot.waiting?.waitToken).toBe(`${RESTART_GATE_WAIT_TOKEN_PREFIX}${oldEpoch}`);
-    expect(ot.waiting?.detail).toContain("http:POST webhook/dispatch");
-    const nRoot = td();
-    const pCfg = makeCfg(nRoot, { localEnvId: "node-primary-alpha" });
-    const nId = await dispatchAndClose(pCfg, { commandId: "rg-c4", title: "跨节点", role: "scout", readOnly: true }, async (h, tid) =>
-      h.harness.commit(async (tx) => {
-        (await tx.doc(KuloStateDoc)).tickets[tid]!.envId = "node-standby-beta";
-      }, ctx),
-    );
-    expect(rj(j(pCfg.stateDir!, BOOT_GATE_FILENAME))).toMatchObject({ kind: "graceful", localNodeId: "node-primary-alpha" });
-    await verifyBlocked(makeCfg(nRoot, { localEnvId: "node-standby-beta" }), nId, (h) =>
-      expect(h.bootGate).toMatchObject({ localNodeId: "node-standby-beta", wasGracefulRestart: false }),
-    );
+    });
+    const ot = await verifyBlocked(oRoot, oId, (h) => expect(h.bootGate.wasGracefulRestart).toBe(true));
+    expect([ot.runEpoch > oldEpoch, ot.waiting?.waitToken, ot.waiting?.detail?.includes("http:POST webhook/dispatch")])
+      .toEqual([true, `${WAIT_PFX}${oldEpoch}`, true]);
+
+    const nRoot = useTempDir();
+    const nId = await dispatchAndClose(nRoot, "rg-c4", {
+      over: { localEnvId: "node-p1" },
+      mutate: (h, tid) => h.harness.commit(async (tx) => { (await tx.doc(KuloStateDoc)).tickets[tid]!.envId = "node-s2"; }, ctx),
+    });
+    expect(readJson(nRoot, "s", BG_FILE)).toMatchObject({ kind: "graceful", localNodeId: "node-p1" });
+    await verifyBlocked(nRoot, nId, (h) =>
+      expect([h.bootGate.localNodeId, h.bootGate.wasGracefulRestart]).toEqual(["node-s2", false]),
+    { localEnvId: "node-s2" });
   });
 
-  it("blocks writable/browser tickets and deduplicates concurrent Continue clicks", async () => {
-    const cfg = makeCfg(td());
+  it("blocks writable/browser tickets & deduplicates concurrent Continue clicks", async () => {
+    const root = useTempDir();
     const seen = new Set<string>();
-    let both!: () => void;
-    const ready = new Promise<void>((r) => (both = r));
-    let hub = await openHub(cfg, async (req, call) => {
-      if (isOrchestratorContext(req)) return textTurn("ok");
+    const ready = createDeferred();
+    const fx1 = await openHub(root, async (req, call) => {
+      if (isOrch(req)) return textTurn("ok");
       const text = JSON.stringify(req.messages);
-      if (text.includes("写任务工单")) seen.add("w");
-      if (text.includes("浏览器工单")) seen.add("b");
-      if (seen.size === 2) both();
+      if (text.includes("w-job")) seen.add("w");
+      if (text.includes("b-job")) seen.add("b");
+      if (seen.size === 2) ready.resolve();
       await waitAbort(call.options?.signal);
       return textTurn("aborted");
     });
-    const wCard = await hub.dispatchTicket({ commandId: "rg-w", title: "写任务工单", goal: "改代码", scope: "工作区", role: "coder", readOnly: false });
-    const bCard = await hub.dispatchTicket({ commandId: "rg-b", title: "浏览器工单", goal: "浏览器", scope: "工作区", role: "scout", readOnly: true });
-    await ready;
-    const convId = (await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets[bCard.id]!.workerConversationId as ConversationId;
-    await hub.harness.commit(async (tx) => {
+    const wCard = await fx1.hub.dispatchTicket({ commandId: "rg-w", title: "w-job", goal: "g", scope: "ws", role: "coder", readOnly: false });
+    const bCard = await fx1.hub.dispatchTicket({ commandId: "rg-b", title: "b-job", goal: "g", scope: "ws", role: "scout", readOnly: true });
+    await ready.promise;
+    const convId = (await stateOf(fx1.hub)).tickets[bCard.id]!.workerConversationId as ConversationId;
+    await fx1.hub.harness.commit(async (tx) => {
       (await tx.doc(KuloStateDoc)).tickets[bCard.id]!.deviceStateTouched = true;
       await tx.appendEntry(AssistantEntry, convId, { model: [toolTurn("kulo_browser", { action: "click", ref: "@e1" })] });
     }, ctx);
-    await hub.close();
+    await fx1.close();
+
     let workerCalls = 0;
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    registerCleanup(() => release());
-    hub = await openHub(cfg, async (req) => {
-      if (isOrchestratorContext(req)) return textTurn("ok");
+    const gate = createGate();
+    const { hub } = await openHub(root, async (req) => {
+      if (isOrch(req)) return textTurn("ok");
       workerCalls += 1;
-      await gate;
-      return reportTurn("幂等继续完成");
+      await gate.promise;
+      return reportTurn("done");
     });
     expect(hub.bootGate.wasGracefulRestart).toBe(true);
-    const [w, b] = await Promise.all([waitTicket(hub, wCard.id, isWait), waitTicket(hub, bCard.id, isWait)]);
+    const [w, b] = await Promise.all([waitWait(hub, wCard.id), waitWait(hub, bCard.id)]);
     await pause(200);
-    expect([workerCalls, b.waiting?.reason]).toEqual([0, "user"]);
-    expect(b.waiting?.detail).toContain("浏览器");
-    expect(w.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX)).toBe(true);
-    const opt = w.waiting?.options?.find((o) => o.id === RESTART_GATE_CONTINUE_OPTION_ID);
+    expect([workerCalls, b.waiting?.reason, b.waiting?.detail?.includes("浏览器"), w.waiting?.waitToken?.startsWith(WAIT_PFX)])
+      .toEqual([0, "user", true, true]);
+    const opt = w.waiting?.options?.find((o) => o.id === CONT_ID);
     expect(opt).toBeDefined();
-    const steer = (commandId: string) =>
-      hub.deliverClientMessage({ type: "ticket.steer", ticketId: wCard.id, commandId, text: opt!.value!, decisionOptionId: RESTART_GATE_CONTINUE_OPTION_ID });
+    const steer = (commandId: string) => hub.deliverClientMessage({
+      type: "ticket.steer", ticketId: wCard.id, commandId, text: opt!.value!, decisionOptionId: CONT_ID,
+    });
     await Promise.all([steer("c-1"), steer("c-1"), steer("c-2")]);
     await waitFor(() => workerCalls === 1, 10_000);
     await steer("c-3");
-    release();
-    await waitTicket(hub, wCard.id, (t) => t.status === "ready");
+    gate.resolve();
+    await waitStatus(hub, wCard.id, "ready", { timeoutMs: 10_000 });
     await pause(150);
     expect(workerCalls).toBe(1);
   });
 
-  it("trips crash-loop fuse on main conversation, redacts sentinel secrets, and preserves externalExecution", async () => {
-    const cfg = makeCfg(td());
-    let started!: () => void;
-    const runStarted = new Promise<void>((r) => (started = r));
-    let hub = await openHub(cfg, async (_req, call) => {
-      started();
+  it("trips crash-loop fuse, redacts sentinel secrets & preserves externalExecution", async () => {
+    const root = useTempDir();
+    const runStarted = createDeferred();
+    const fx1 = await openHub(root, async (_req, call) => {
+      runStarted.resolve();
       await waitAbort(call.options?.signal);
       return textTurn("interrupted");
     });
-    void hub.sendUserMessage("请帮我分析日志", { requestId: "crash-loop-turn" });
-    await runStarted;
-    expect((await hub.harness.snapshot(LiveDoc, hub.rootConversation.id, ctx))?.run).toBeDefined();
-    const openaiSecret = "sk-test-sentinel-1234567890abcdefghijklmnop";
-    const vaultSecret = "kulo-vault-sentinel-secret-9988776655";
-    await hub.connectionManager.save({ kind: "api-key", name: "SentinelAPI", url: "https://api.example.com", authType: "bearer", secrets: { apiKey: vaultSecret } });
-    const dirty = makeTicket({
+    void fx1.hub.sendUserMessage("logs", { requestId: "cl-turn" });
+    await runStarted.promise;
+    expect((await fx1.hub.harness.snapshot(LiveDoc, fx1.hub.rootConversation.id, ctx))?.run).toBeDefined();
+
+    const [oaSec, vSec] = ["sk-test-sentinel-1234567890abcdefghijklmnop", "kulo-vault-sentinel-secret-9988776655"];
+    await fx1.hub.connectionManager.save({
+      kind: "api-key", name: "API", url: "https://api.example.com", authType: "bearer", secrets: { apiKey: vSec },
+    });
+    const dirty = mkTicket({
       id: "T-SENTINEL",
-      outwardActions: [{ runEpoch: 1, kind: "connection", label: `http:POST api/send key=${openaiSecret} tok=${vaultSecret}`, at: Date.now() }],
+      outwardActions: [{ runEpoch: 1, kind: "connection", label: `POST key=${oaSec} tok=${vSec}`, at: Date.now() }],
     });
-    const dec = evaluateTicketRestartAutoResume({
+    const dec = evalResume({
       ticket: dirty, oldEpoch: 1, wasGracefulRestart: true, bootWasFailover: false, crashLoopTripped: false,
-      executedTools: ["read"], historyVerified: true, redact: (t) => hub.connectionManager.redact(t),
+      executedTools: ["read"], historyVerified: true, redact: (t) => fx1.hub.connectionManager.redact(t),
     });
-    expect(dec.action).toBe("require_user_review");
-    expect(dec.waitingDetail).not.toContain(openaiSecret);
-    expect(dec.waitingDetail).not.toContain(vaultSecret);
-    await expect(hub.harness.commit(async (tx) => {
-      const state = await tx.doc(KuloStateDoc);
-      state.tickets["T-SENTINEL"] = {
+    expect([dec.action, dec.waitingDetail?.includes(oaSec), dec.waitingDetail?.includes(vSec)])
+      .toEqual(["require_user_review", false, false]);
+    await expect(fx1.hub.harness.commit(async (tx) => {
+      const s = await tx.doc(KuloStateDoc);
+      s.tickets["T-SENTINEL"] = {
         ...dirty, outwardActions: [], status: "waiting",
         waiting: {
           reason: "user", since: Date.now(), detail: dec.waitingDetail,
@@ -304,36 +273,32 @@ describe("Hub restart auto-resume safety gate integration", () => {
           options: dec.action === "require_user_review" ? dec.waitingOptions : undefined,
         },
       };
-      state.tickets["T-EXT-1"] = makeTicket({
+      s.tickets["T-EXT-1"] = mkTicket({
         id: "T-EXT-1", status: "running", readOnly: false, runEpoch: 3,
         externalExecution: {
           binding: { kind: "codex", envId: "local", capabilities: { resume: true, streaming: true } },
-          instructions: "check repo", runId: "kulo:external:T-EXT-1:3", sessionId: "sess-ext-1", allowSubagents: false,
+          instructions: "check", runId: "kulo:ext:T-EXT-1:3", sessionId: "sess-1", allowSubagents: false,
         },
       });
     }, ctx)).resolves.toBeUndefined();
-    expect((await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets["T-SENTINEL"]?.waiting?.detail).toBe(dec.waitingDetail);
-    await hub.close();
+    expect((await stateOf(fx1.hub)).tickets["T-SENTINEL"]?.waiting?.detail).toBe(dec.waitingDetail);
+    await fx1.close();
+
     const now = Date.now();
-    wj(j(cfg.stateDir!, BOOT_GATE_FILENAME), {
-      version: 1, kind: "running", localNodeId: "local", bootId: "crashed-1",
+    writeJson(j(root, "s", BG_FILE), {
+      version: 1, kind: "running", localNodeId: "local", bootId: "c1",
       startedAt: now - 30_000, at: now - 30_000, recentUnexpectedBoots: [now - 30_000],
     });
     let outbound = 0;
-    hub = await openHub(cfg, async () => {
-      outbound += 1;
-      return textTurn("手动重试后恢复");
-    });
-    expect(hub.bootGate).toMatchObject({ wasGracefulRestart: false, crashLoopTripped: true });
-    expect(hub.bootGate.recentUnexpectedBoots).toHaveLength(2);
+    const { hub } = await openHub(root, async () => ((outbound += 1), textTurn("ok")));
+    expect(bgFlags(hub.bootGate)).toEqual([false, true, 2]);
     await pause(200);
     expect(outbound).toBe(0);
     const live = await hub.harness.snapshot(LiveDoc, hub.rootConversation.id, ctx);
     expect([live?.run, live?.runFailure?.reason]).toEqual([undefined, "aborted"]);
-    const after = (await hub.harness.snapshot(KuloStateDoc, ctx))!;
+    const after = await stateOf(hub);
     expect(after.tickets["T-EXT-1"]).toMatchObject({ status: "running", runEpoch: 3 });
-    expect(after.tickets["T-EXT-1"]?.waiting).toBeUndefined();
-    expect(after.slots.holders).toContain("T-EXT-1");
+    expect([after.tickets["T-EXT-1"]?.waiting, after.slots.holders.includes("T-EXT-1")]).toEqual([undefined, true]);
     expect((await hub.retryTurn("root", "manual-retry")).retried).toBe(true);
     await hub.rootConversation.waitForIdle(ctx);
     expect(outbound).toBe(1);

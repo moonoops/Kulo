@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import type http from "node:http";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
@@ -40,8 +39,9 @@ import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { voiceHistory } from "../packages/hub/src/voice-context.js";
 import { KuloWorkingMemoryDoc, commitWorkingMemory } from "../packages/hub/src/working-memory.js";
+import { makeHindsightConfig } from "./helpers/domain-fixtures.js";
 import { createHubFixture, createScriptedModels, textTurn } from "./helpers/hub-harness.js";
-import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
+import { registerCleanup, useTempDir, withSqliteDb } from "./helpers/temp-env.js";
 
 const BG = BACKGROUND_CONTEXT;
 const ROUTER = { role: "router" as const, conversationId: "1" };
@@ -49,10 +49,8 @@ let seq = 0;
 type RetainIn = Parameters<BuiltinMemoryStore["retain"]>[0];
 type RecallIn = Parameters<BuiltinMemoryStore["recall"]>[1];
 
-const noHs = (): HindsightMemoryConfig => ({
-  enabled: false, endpoint: "http://127.0.0.1:8888", endpoints: [], caCertPem: "",
-  routerApiKeyEnv: "", workerApiKeyEnv: "", authFile: "",
-  autoAttachTopLevelRouters: false, banks: { private: "kulo-core", shared: "kulo-shared" },
+const noHs = (): HindsightMemoryConfig => makeHindsightConfig("http://127.0.0.1:8888", {
+  enabled: false, routerApiKey: undefined, workerApiKey: undefined, banks: { private: "kulo-core", shared: "kulo-shared" },
 });
 const openStore = (p = "kulo-mem-") => {
   const dir = useTempDir(p);
@@ -424,20 +422,20 @@ describe("ACP compatibility, forget/scrub, HTTP guards & cluster failover", () =
       "id,bank,scope_kind,project_id,topic_id,source,source_id,evidence_level,category,content,content_hash",
       "identifiers_text,tokens_text,status,durability,created_at,updated_at,last_accessed_at,access_count",
     ].join(",");
-    const db = new DatabaseSync(dbp);
-    db.prepare(
-      `INSERT INTO memories (${cols}) VALUES (`
-      + `'leak-1','private','global',NULL,NULL,'tool','sl1','user_decision','fact','${leakKey}','h','k','k','active','permanent',1,1,1,0)`,
-    ).run();
-    db.close();
+    withSqliteDb(dbp, (db) => {
+      db.prepare(
+        `INSERT INTO memories (${cols}) VALUES (`
+        + `'leak-1','private','global',NULL,NULL,'tool','sl1','user_decision','fact','${leakKey}','h','k','k','active','permanent',1,1,1,0)`,
+      ).run();
+    });
 
     const pend = path.join(dir, REDACT_FILE);
     const sc = await scrubBuiltinMemorySecrets(dir, (t) => t, { isKnownSecret: (t) => t.includes(leakKey) });
     expect([sc.deletedRows, fs.existsSync(pend)]).toEqual([2, false]);
-    const vdb = new DatabaseSync(dbp, { readOnly: true });
-    const leak = (vdb.prepare("SELECT COUNT(*) AS c FROM memories WHERE id='leak-1'").get() as { c: number }).c;
-    const fts = vdb.prepare("SELECT tokens_text FROM memories_fts").all() as Array<{ tokens_text: string }>;
-    vdb.close();
+    const [leak, fts] = withSqliteDb(dbp, (vdb) => [
+      (vdb.prepare("SELECT COUNT(*) AS c FROM memories WHERE id='leak-1'").get() as { c: number }).c,
+      vdb.prepare("SELECT tokens_text FROM memories_fts").all() as Array<{ tokens_text: string }>,
+    ] as const, true);
     expect([leak, fts.every((r) => !r.tokens_text.includes("sk")), fts.some((r) => r.tokens_text.includes("sqlite"))]).toEqual([0, true, true]);
     fs.writeFileSync(pend, "1\n");
     expect([(await scrubBuiltinMemorySecrets(dir, (s) => s)).deletedRows, fs.existsSync(pend)]).toEqual([0, false]);

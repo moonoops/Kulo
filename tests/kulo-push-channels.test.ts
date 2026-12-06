@@ -1,4 +1,4 @@
-import { createDecipheriv, createHash, createHmac, randomUUID } from "node:crypto";
+import { createDecipheriv, createHmac, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
@@ -9,8 +9,6 @@ import {
   type ApnsContentPreviewMode, type ApnsPushDestination, type PushChannelView,
   type BarkPushChannelConfig, type NtfyPushChannelConfig, type WebhookPushChannelConfig,
 } from "@kulo/protocol";
-import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
-import { ConnectionVaultError } from "../packages/hub/src/connection-vault-errors.js";
 import { DeviceConnectionError } from "../packages/hub/src/device-helpers.js";
 import { resolveHubRequestAuthority } from "../packages/hub/src/http/authority.js";
 import { handlePushChannelRoutes } from "../packages/hub/src/http/push-channels-routes.js";
@@ -19,7 +17,8 @@ import { buildNtfyRequest } from "../packages/hub/src/push-channel-adapters/ntfy
 import * as wh from "../packages/hub/src/push-channel-adapters/webhook.js";
 import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
 import { PushChannelsStore } from "../packages/hub/src/push-channels-store.js";
-import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
+import { createTestVault } from "./helpers/domain-fixtures.js";
+import { createDeferred, readJson, registerCleanup, useTempDir, writeJson } from "./helpers/temp-env.js";
 
 const nowMs = 1_700_000_000_000;
 const ttl = 300_000;
@@ -57,29 +56,26 @@ afterEach(() => {
 });
 
 function storeFix(stateDir = useTempDir("kulo-push-channels-")) {
-  const st = { now: nowMs, locked: false };
-  const chk = () => { if (st.locked) throw new ConnectionVaultError("connection_vault_locked"); };
-  const openVault = () => new LocalConnectionVault({
-    stateDir,
-    keyStore: {
-      async getOrCreateKey(ns) {
-        chk();
-        return createHash("sha256").update(stateDir).update(ns).digest();
-      },
-      async checkAvailability() { chk(); },
+  const vf = createTestVault({ stateDir, seed: stateDir });
+  const st = {
+    now: nowMs,
+    get locked() {
+      return vf.keyStore.locked;
     },
-  });
-  const vault = openVault();
+    set locked(v: boolean) {
+      vf.keyStore.locked = v;
+    },
+  };
   const rememberSecrets = vi.fn<(_: readonly string[]) => void>();
   const onPersist = vi.fn<(_: { vaultChanged: boolean }) => void>();
-  const opts = { stateDir, now: () => st.now, connectionManager: { localVault: vault, rememberSecrets }, onPersist };
+  const opts = { stateDir, now: () => st.now, connectionManager: { localVault: vf.vault, rememberSecrets }, onPersist };
   const store = new PushChannelsStore(opts);
-  const fields = (id: string) => opts.connectionManager.localVault.get("push-channel:" + id);
+  const fields = (id: string) => opts.connectionManager.localVault.get(`push-channel:${id}`);
   const lock = () => {
     st.locked = true;
-    opts.connectionManager.localVault = openVault();
+    opts.connectionManager.localVault = vf.reopen();
   };
-  return { stateDir, st, opts, store, vault, fields, lock, rememberSecrets, onPersist };
+  return { stateDir, st, opts, store, vault: vf.vault, fields, lock, rememberSecrets, onPersist };
 }
 
 function rtFix(
@@ -253,7 +249,7 @@ describe("channel metadata, Vault, and local delivery state", () => {
       expect(fs.statSync(file).mode & 0o777).toBe(0o600);
       noLeak(fs.readFileSync(file, "utf8"), leakList);
     }
-    expect(JSON.parse(fs.readFileSync(meta, "utf8")).version).toBe(1);
+    expect(readJson<any>(meta).version).toBe(1);
     expect(fs.readFileSync(meta, "utf8")).not.toMatch(/last(Success|Error)/);
     noLeak(JSON.stringify(views), [...secrets, "private-path", "fixture-query", ntfy.topic]);
     const cold = new PushChannelsStore(f.opts);
@@ -264,13 +260,13 @@ describe("channel metadata, Vault, and local delivery state", () => {
     await s.deleteChannel(n.id);
     expect([s.getView(n.id), await f.fields(n.id)]).toEqual([undefined, undefined]);
     expect(fs.readFileSync(cache, "utf8")).not.toContain(n.id);
-    fs.writeFileSync(cache, JSON.stringify({ version: 1, channels: { [n.id]: { lastErrorAt: nowMs } } }));
+    writeJson(cache, { version: 1, channels: { [n.id]: { lastErrorAt: nowMs } } });
     await cold.reloadFromDisk();
-    expect(JSON.parse(fs.readFileSync(cache, "utf8"))).toEqual({ version: 1, channels: {} });
+    expect(readJson(cache)).toEqual({ version: 1, channels: {} });
 
-    const doc = JSON.parse(fs.readFileSync(meta, "utf8"));
+    const doc = readJson<any>(meta);
     doc.channels[0].deviceKeySecret = "unexpected-fixture-field";
-    fs.writeFileSync(meta, JSON.stringify(doc));
+    writeJson(meta, doc);
     await expect(new PushChannelsStore(f.opts).ready).rejects.toMatchObject({ status: 500, code: "push_channels_state_invalid" });
   });
 
@@ -561,8 +557,8 @@ describe("privacy projection, dispatch policy, retries, and cancellation", () =>
   it.each(["handover", "expiry", "privacy", "target", "credential"] as const)("declines retry after %s changes", async (change) => {
     const f = rtFix();
     const { channel } = await f.store.createChannel(hook);
-    const hit = Promise.withResolvers<void>();
-    const rel = Promise.withResolvers<void>();
+    const hit = createDeferred<void>();
+    const rel = createDeferred<void>();
     f.request.mockImplementationOnce(async () => {
       hit.resolve();
       await rel.promise;
@@ -584,8 +580,8 @@ describe("privacy projection, dispatch policy, retries, and cancellation", () =>
   });
 
   it.each(["expired", "handover", "disabled"] as const)("rechecks queued work when %s", async (change) => {
-    const active = Promise.withResolvers<void>();
-    const rel = Promise.withResolvers<OutRes>();
+    const active = createDeferred<void>();
+    const rel = createDeferred<OutRes>();
     let n = 0;
     const f = rtFix(undefined, async () => {
       if (++n === 2) active.resolve();
@@ -606,8 +602,8 @@ describe("privacy projection, dispatch policy, retries, and cancellation", () =>
   });
 
   it("bounds concurrency/queue, isolates channels, aborts delete/close/timeout, and isolates preview keys", async () => {
-    const rel = Promise.withResolvers<void>();
-    const two = Promise.withResolvers<void>();
+    const rel = createDeferred<void>();
+    const two = createDeferred<void>();
     const seen: string[] = [];
     let act = 0;
     let peak = 0;
@@ -635,7 +631,7 @@ describe("privacy projection, dispatch policy, retries, and cancellation", () =>
     expect([(await Promise.all(qDels)).flat().filter((x) => x.ok).length, peak]).toEqual([34, 2]);
     expect(seen).toEqual(Array.from({ length: 35 }, (_, i) => "title-" + i).filter((t) => t !== "title-2"));
 
-    const gate = Promise.withResolvers<OutRes>();
+    const gate = createDeferred<OutRes>();
     const iso = rtFix(undefined, async (req) => (req.url === hook.url ? gate.promise : okOut()));
     const slow = (await iso.store.createChannel(hook)).channel;
     const fast = (await iso.store.createChannel(ntfy)).channel;
