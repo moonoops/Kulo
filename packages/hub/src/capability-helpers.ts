@@ -3,10 +3,13 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { CredentialStore } from "@earendil-works/pi-ai";
+import type { DocDefinition, DocToken, Harness, JsonObject, Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import { isKuloHttpError } from "./core/errors.js";
+import { KuloHttpError, isKuloHttpError } from "./core/errors.js";
 import { readBoundedResponseText } from "./core/http-client.js";
+import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 
 export const PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -80,13 +83,69 @@ export function canonicalJson(value: unknown, skipUndefined = true): string {
 }
 export const canonicalFingerprint = (v: unknown) => sha256(canonicalJson(v, true));
 
-export function assertAllowedKeys(v: unknown, allowed: ReadonlySet<string>, onFail: () => never): Record<string, unknown> {
-  if (!isRecord(v) || Object.keys(v).some((k) => !allowed.has(k))) onFail();
+export function raiseHttp(
+  status: number, code: string, msg: string, Ctor: new (s: number, c: string, m: string) => Error = KuloHttpError,
+): never {
+  throw new Ctor(status, code, msg);
+}
+export function checkHttp(
+  ok: unknown, status: number, code: string, msg: string, Ctor: new (s: number, c: string, m: string) => Error = KuloHttpError,
+): asserts ok {
+  if (!ok) throw new Ctor(status, code, msg);
+}
+export const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  isRecord(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
+export function hasUnsafeKeysDeep(root: unknown): boolean {
+  for (const stack: unknown[] = [root]; stack.length;) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    for (const [k, v] of Object.entries(node)) {
+      if (PROTO_KEYS.has(k)) return true;
+      stack.push(v);
+    }
+  }
+  return false;
+}
+export function parseSafeJsonObject(raw: unknown, maxBytes: number, onFail: () => never, checkProto = true): Record<string, unknown> {
+  if (typeof raw !== "string" || Buffer.byteLength(raw, "utf8") > maxBytes) onFail();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    onFail();
+  }
+  if (!isRecord(parsed) || (checkProto && hasUnsafeKeysDeep(parsed))) onFail();
+  return parsed;
+}
+export function checkInt(v: unknown, min: number, max: number, onFail: () => never, fallback?: number): number {
+  if (v === undefined && fallback !== undefined) return fallback;
+  if (!safeInt(v, min, max)) onFail();
+  return v as number;
+}
+export function assertAllowedKeys(
+  v: unknown, allowed: ReadonlySet<string>, onFail: () => never, requirePlain = false,
+): Record<string, unknown> {
+  if (!isRecord(v) || (requirePlain && !isPlainRecord(v)) || Object.keys(v).some((k) => !allowed.has(k))) onFail();
   return v;
 }
+export function boundedText(
+  v: unknown, max: number, onFail: () => never,
+  opts: { optional?: boolean; multiline?: boolean; trim?: boolean; utf8Bytes?: boolean; emptyUndefined?: boolean } = {},
+): string | undefined {
+  if (v === undefined || (opts.emptyUndefined && v === "")) {
+    if (opts.optional || opts.emptyUndefined) return undefined;
+    onFail();
+  }
+  const bad = opts.multiline ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/ : /[\x00-\x1f\x7f]/;
+  const len = typeof v === "string" ? (opts.utf8Bytes ? Buffer.byteLength(v, "utf8") : v.length) : max + 1;
+  if (typeof v !== "string" || len > max || bad.test(v)) onFail();
+  const trimmed = v.trim();
+  if (opts.emptyUndefined) return trimmed || undefined;
+  if (!trimmed && !opts.optional) onFail();
+  return opts.trim ? trimmed : v;
+}
 export function readSafeText(v: unknown, max: number, onFail: () => never): string {
-  if (typeof v !== "string" || !v.trim() || v.length > max || /[\x00-\x1f\x7f]/.test(v)) onFail();
-  return v.trim();
+  return boundedText(v, max, onFail, { trim: true })!;
 }
 export function readSafeId(v: unknown, max: number, onFail: () => never, re?: RegExp): string {
   const s = readSafeText(v, max, onFail);
@@ -159,13 +218,14 @@ export async function readCheckedJson(file: string, maxBytes: number, onInvalid:
   return JSON.parse(await fsp.readFile(file, "utf8"));
 }
 
-export async function writePrivateJsonAtomic(file: string, value: unknown, onInvalidDir: () => never): Promise<void> {
-  await ensurePrivateDir(path.dirname(file), onInvalidDir);
+export async function writePrivateAtomic(file: string, data: string | Uint8Array, onInvalidDir?: () => never): Promise<void> {
+  if (onInvalidDir) await ensurePrivateDir(path.dirname(file), onInvalidDir);
+  else await mkdirPrivate(path.dirname(file));
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
     const h = await fsp.open(tmp, "wx", 0o600);
     try {
-      await h.writeFile(JSON.stringify(value));
+      await h.writeFile(data);
       await h.sync();
     } finally {
       await h.close();
@@ -175,6 +235,9 @@ export async function writePrivateJsonAtomic(file: string, value: unknown, onInv
     await fsp.rm(tmp, { force: true });
   }
 }
+
+export const writePrivateJsonAtomic = (file: string, value: unknown, onInvalidDir: () => never): Promise<void> =>
+  writePrivateAtomic(file, JSON.stringify(value), onInvalidDir);
 
 export function readNoFollowFileSync(
   filePath: string,
@@ -309,6 +372,56 @@ export async function drainCredentialCleanup(
     }
     await clearOne(ref);
   }
+}
+
+export function combineAbortSignal(signal?: AbortSignal, timeoutMs?: number): AbortSignal | undefined {
+  const parts = [...(signal ? [signal] : []), ...(timeoutMs ? [AbortSignal.timeout(timeoutMs)] : [])];
+  return parts.length === 0 ? undefined : parts.length === 1 ? parts[0] : AbortSignal.any(parts);
+}
+
+export class AbortTracker<T> {
+  readonly #active = new Map<AbortController, T>();
+  async run<R>(meta: T, fn: (signal: AbortSignal) => Promise<R>, opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<R> {
+    const ctrl = new AbortController();
+    this.#active.set(ctrl, meta);
+    const sig = combineAbortSignal(ctrl.signal, opts.timeoutMs);
+    const combined = opts.signal ? AbortSignal.any([sig!, opts.signal]) : sig!;
+    try {
+      return await fn(combined);
+    } finally {
+      this.#active.delete(ctrl);
+    }
+  }
+  abortWhere(pred: (meta: T) => boolean): void {
+    for (const [ctrl, meta] of this.#active) {
+      if (pred(meta)) ctrl.abort();
+    }
+  }
+  abortAll(): void {
+    for (const ctrl of this.#active.keys()) ctrl.abort();
+  }
+}
+
+export function createDocStore<S extends JsonObject>(
+  harness: Harness,
+  doc: DocToken<S, DocDefinition<S>>,
+  onChanged?: () => void | Promise<void>,
+  queue = new SerialQueue(),
+) {
+  const snap = (): Promise<S | undefined> => harness.snapshot(doc as never, BACKGROUND_CONTEXT) as Promise<S | undefined>;
+  const commit = <R>(fn: (s: S, tx: Tx) => R | Promise<R>): Promise<R> =>
+    harness.commit(async (tx) => fn((await tx.doc(doc as never)) as S, tx), BACKGROUND_CONTEXT);
+  const runChanged = async <R>(work: () => Promise<R>): Promise<R> => {
+    const r = await queue.run(work);
+    await onChanged?.();
+    return r;
+  };
+  const commitChanged = async <R>(fn: (s: S, tx: Tx) => R | Promise<R>): Promise<R> => {
+    const r = await commit(fn);
+    await onChanged?.();
+    return r;
+  };
+  return { queue, snap, commit, runChanged, commitChanged };
 }
 
 export class InFlightDedupe<T> {

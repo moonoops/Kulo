@@ -4,6 +4,7 @@ import type {
   ConnectionRecordView, ConnectionSecrets, ConnectionTestResult,
   ConnectionUseOperation, ConnectionUseResult, ExecutionTrustMode,
 } from "@kulo/protocol";
+import { combineAbortSignal, raiseHttp } from "./capability-helpers.js";
 import { LocalConnectionApplications, type ConnectionApplicationBackend } from "./connection-applications.js";
 import { isSafeAuthHeader, validateConnectionUrl, type StoredConnection } from "./connection-fields.js";
 import {
@@ -11,12 +12,10 @@ import {
   classifySshScanFailure, computeSshKnownHostsFingerprint, formatSshHostFingerprints,
   prepareSshAuthSession, sshConnectionAlias, type SshCaptureResult,
 } from "./connection-ssh-auth.js";
-import { KuloHttpError } from "./core/errors.js";
 import { writeFileAtomic } from "./core/json-store.js";
 import { MAX_SAFE_HTTP_REDIRECTS, SAFE_HTTP_REDIRECT_STATUSES, isPrivateOrLoopbackHost, prepareSafeHttpRedirect } from "./net-policy.js";
 
-const MAX_OUTPUT = MAX_SSH_CAPTURE_OUTPUT;
-const MAX_KNOWN_HOSTS_BYTES = 64 * 1024;
+const MAX_OUTPUT = MAX_SSH_CAPTURE_OUTPUT, MAX_KNOWN_HOSTS_BYTES = 64 * 1024;
 const FORBIDDEN_CUSTOM_HEADERS = new Set([
   "authorization", "proxy-authorization", "cookie", "set-cookie", "host", "connection",
   "content-length", "transfer-encoding", "upgrade", "te", "trailer", "keep-alive", "proxy-connection",
@@ -41,7 +40,7 @@ export type SshOrHttpTestOutcome =
   | { kind: "probe-err"; message: string; errorCode: NonNullable<ConnectionTestResult["errorCode"]>; hostMismatch?: boolean };
 
 function fail(msg: string, code = "connection_execution_failed", status = 400): never {
-  throw new KuloHttpError(status, code, msg);
+  return raiseHttp(status, code, msg);
 }
 function check(cond: unknown, msg: string, code = "connection_execution_failed", status = 400): asserts cond {
   if (!cond) fail(msg, code, status);
@@ -75,8 +74,9 @@ export async function runSshOrHttpTest(args: {
     "请先补全连接信息和凭据。", "connection_incomplete", 409,
   );
   if (record.kind === "ssh" && (rescan || !record.trustedHostFingerprint || executor.hasTrustedHost?.(view, record.trustedHostFingerprint) === false)) {
-    try { return { kind: "scan-ok", scan: await executor.scan(view, signal) }; }
-    catch (error) {
+    try {
+      return { kind: "scan-ok", scan: await executor.scan(view, signal) };
+    } catch (error) {
       if (signal.aborted) throw error;
       const c = classifySshScanFailure({ error, host: record.host, platform });
       return { kind: "scan-err", message: c.message, errorCode: c.code };
@@ -90,23 +90,16 @@ export async function runSshOrHttpTest(args: {
   try {
     if (view.kind === "ssh" && executor.probeSsh) ({ exitCode, stderr, output } = await executor.probeSsh(view, secrets, signal));
     else {
-      const op: ConnectionUseOperation = view.kind === "ssh"
-        ? { kind: "ssh", command: "exit 0", timeoutMs: 15_000 }
-        : { kind: "http", path: new URL(view.url!).pathname, method: "GET" };
+      const op: ConnectionUseOperation = view.kind === "ssh" ? { kind: "ssh", command: "exit 0", timeoutMs: 15_000 } : { kind: "http", path: new URL(view.url!).pathname, method: "GET" };
       ({ exitCode, output, status } = await executor.execute(view, secrets, op, signal));
     }
   } catch (error) {
     if (signal.aborted) throw error;
     caught = error;
   }
-  if (!caught && (view.kind === "ssh" ? exitCode === 0 : Boolean(status && status >= 200 && status < 400))) {
-    return { kind: "probe-ok" };
-  }
+  if (!caught && (view.kind === "ssh" ? exitCode === 0 : Boolean(status && status >= 200 && status < 400))) return { kind: "probe-ok" };
   if (view.kind === "ssh") {
-    const d = classifySshExecutionFailure({
-      error: caught, exitCode, stderr, output, host: view.host,
-      authMethod: secrets.privateKey ? "private-key" : "password", platform,
-    });
+    const d = classifySshExecutionFailure({ error: caught, exitCode, stderr, output, host: view.host, authMethod: secrets.privateKey ? "private-key" : "password", platform });
     return { kind: "probe-err", message: d.message, errorCode: d.code, hostMismatch: d.hostMismatch };
   }
   return { kind: "probe-err", message: "连接测试未通过，请检查地址、网络和凭据。", errorCode: "connection_execution_failed" };
@@ -114,8 +107,7 @@ export async function runSshOrHttpTest(args: {
 
 /** Converts a non-passthrough SSH/HTTP test outcome into the persisted record patch + test result. */
 export function applySshOrHttpTestOutcome(
-  cur: StoredConnection,
-  outcome: Exclude<SshOrHttpTestOutcome, { kind: "passthrough" }>,
+  cur: StoredConnection, outcome: Exclude<SshOrHttpTestOutcome, { kind: "passthrough" }>,
   cb: { onMismatch: () => void; onScan: (scan: ConnectionHostScan) => void; onVerified: () => void },
 ): { updated: StoredConnection; result: Omit<ConnectionTestResult, "connection"> } {
   const now = Date.now();
@@ -125,10 +117,8 @@ export function applySshOrHttpTestOutcome(
     cb.onScan(outcome.scan);
     return {
       updated: {
-        ...cur, hostFingerprint: outcome.scan.fingerprint,
-        status: mismatch ? "error" : "incomplete",
-        error: mismatch ? "服务器指纹已变更，请核对后重新信任。" : "请确认服务器指纹。",
-        updatedAt: now,
+        ...cur, hostFingerprint: outcome.scan.fingerprint, status: mismatch ? "error" : "incomplete",
+        error: mismatch ? "服务器指纹已变更，请核对后重新信任。" : "请确认服务器指纹。", updatedAt: now,
       },
       result: {
         fingerprint: outcome.scan.fingerprint, requiresTrust: true,
@@ -150,11 +140,8 @@ export function applySshOrHttpTestOutcome(
 
 /** Authentication material travels over pipes into a dedicated native agent or private short-lived socket. */
 export class LocalConnectionExecutor implements ConnectionExecutionBackend {
-  readonly #directory: string;
-  readonly #fetch: typeof fetch;
-  readonly #applications: ConnectionApplicationBackend;
-  readonly #platform: NodeJS.Platform;
-  readonly #getTrustMode?: () => ExecutionTrustMode;
+  readonly #directory: string; readonly #fetch: typeof fetch; readonly #applications: ConnectionApplicationBackend;
+  readonly #platform: NodeJS.Platform; readonly #getTrustMode?: () => ExecutionTrustMode;
 
   constructor(options: {
     stateDir: string; fetch?: typeof fetch; applications?: ConnectionApplicationBackend;
@@ -168,10 +155,7 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
   }
 
   #prepare(): void {
-    check(
-      !fs.existsSync(this.#directory) || (!fs.lstatSync(this.#directory).isSymbolicLink() && fs.statSync(this.#directory).isDirectory()),
-      "连接运行目录无效。", "connection_storage_invalid",
-    );
+    check(!fs.existsSync(this.#directory) || (!fs.lstatSync(this.#directory).isSymbolicLink() && fs.statSync(this.#directory).isDirectory()), "连接运行目录无效。", "connection_storage_invalid");
     fs.mkdirSync(this.#directory, { recursive: true, mode: 0o700 });
     fs.chmodSync(this.#directory, 0o700);
   }
@@ -187,13 +171,14 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
       if (!stat.isFile() || stat.isSymbolicLink() || !stat.size || stat.size > MAX_KNOWN_HOSTS_BYTES) return false;
       const fp = computeSshKnownHostsFingerprint(fs.readFileSync(filePath, "utf8"), alias(c));
       return Boolean(fp && (!expectedFingerprint || fp === expectedFingerprint));
-    } catch { return false; }
+    } catch {
+      return false;
+    }
   }
-  trustedHostPath(c: ConnectionRecordView, expectedFingerprint?: string): string | undefined {
-    return this.hasTrustedHost(c, expectedFingerprint) ? this.#knownHosts(c) : undefined;
-  }
+  trustedHostPath = (c: ConnectionRecordView, expectedFingerprint?: string): string | undefined =>
+    this.hasTrustedHost(c, expectedFingerprint) ? this.#knownHosts(c) : undefined;
   clearTrustedHost(c: ConnectionRecordView): void {
-    if (c.kind === "ssh") { try { fs.rmSync(this.#knownHosts(c), { force: true }); } catch {} }
+    if (c.kind === "ssh") fs.rmSync(this.#knownHosts(c), { force: true });
   }
 
   async scan(c: ConnectionRecordView, signal?: AbortSignal): Promise<ConnectionHostScan> {
@@ -238,8 +223,7 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
   }
 
   async #executeSsh(c: ConnectionRecordView, secrets: ConnectionSecrets, op: Extract<ConnectionUseOperation, { kind: "ssh" }>, signal?: AbortSignal): Promise<SshCaptureResult> {
-    check(c.kind === "ssh" && c.host && c.username, "SSH 连接资料不完整。");
-    check(secrets.password || secrets.privateKey, "此连接缺少 SSH 登录凭据。");
+    check(c.kind === "ssh" && c.host && c.username && (secrets.password || secrets.privateKey), "SSH 连接资料或凭据不完整。");
     check(this.#platform !== "win32", "此环境暂不支持安全的 SSH 凭据注入。", "connection_ssh_platform_unavailable");
     check(op.command.trim() && op.command.length <= 32_000 && !op.command.includes("\0"), "SSH 命令无效。");
     const timeout = op.timeoutMs ?? 30_000;
@@ -250,8 +234,11 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
       host: c.host, port: c.port ?? 22, username: c.username, secrets, knownHostsPath,
       timeoutMs: timeout, forwardingMode: "none", platform: this.#platform, signal,
     });
-    try { return await captureSshProcess("ssh", [...session.args, op.command], { signal, timeoutMs: timeout, environment: session.environment }); }
-    finally { await session.cleanup(); }
+    try {
+      return await captureSshProcess("ssh", [...session.args, op.command], { signal, timeoutMs: timeout, environment: session.environment });
+    } finally {
+      await session.cleanup();
+    }
   }
 
   async #http(c: ConnectionRecordView, secrets: ConnectionSecrets, op: Extract<ConnectionUseOperation, { kind: "http" }>, signal?: AbortSignal): Promise<ConnectionUseResult> {
@@ -259,33 +246,26 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
     const trusted = this.#getTrustMode?.() === "trusted";
     const base = validateConnectionUrl(c.url, {
       allowPrivateHttp: trusted, blockedCode: "connection_http_blocked", restrictedCode: "connection_http_restricted",
-      strictMsg: "连接地址必须是无凭据的 HTTPS 地址。",
-      sandboxMsg: "当前处于隔离沙箱模式，不允许执行内网 HTTP 连接；请改用 HTTPS 或切回本机信任模式。",
+      strictMsg: "连接地址必须是无凭据的 HTTPS 地址。", sandboxMsg: "当前处于隔离沙箱模式，不允许执行内网 HTTP 连接；请改用 HTTPS 或切回本机信任模式。",
     });
     check(op.path.startsWith("/") && !op.path.startsWith("//") && !/[\x00-\x20\x7f\\]/.test(op.path) && op.path.length <= 4_096, "请求必须使用连接站点内的相对路径。");
-    const target = new URL(op.path, base);
+    const target = new URL(op.path, base), method = op.method ?? "GET";
     check(target.origin === base.origin && !target.username && !target.password, "连接凭据不能发送到其他站点。");
-    const method = op.method ?? "GET";
-    check(
-      ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(method)
-        && (op.body === undefined || (typeof op.body === "string" && op.body.length <= 64_000))
-        && !((method === "GET" || method === "HEAD") && op.body !== undefined),
-      "HTTP 请求参数无效。",
-    );
+    check(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(method) && (op.body === undefined || (typeof op.body === "string" && op.body.length <= 64_000)) && !((method === "GET" || method === "HEAD") && op.body !== undefined), "HTTP 请求参数无效。");
 
     const authHeaderName = c.authType === "header" ? (c.headerName ?? "X-API-Key") : undefined;
     const headers = new Headers({ Accept: "application/json, text/plain;q=0.9" });
     for (const [name, value] of Object.entries(op.headers ?? {})) {
       const lower = name.toLowerCase();
-      const ok = trusted
-        ? /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,80}$/.test(name) && !FORBIDDEN_CUSTOM_HEADERS.has(lower) && lower !== authHeaderName?.toLowerCase()
-        : /^(accept|content-type|if-match|if-none-match)$/i.test(name);
+      const ok = trusted ? /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,80}$/.test(name) && !FORBIDDEN_CUSTOM_HEADERS.has(lower) && lower !== authHeaderName?.toLowerCase() : /^(accept|content-type|if-match|if-none-match)$/i.test(name);
       check(ok && typeof value === "string" && value.length <= 1_024 && !/[\r\n]/.test(value), "请求头不在允许范围内。");
       headers.set(name, value);
     }
     if (op.body !== undefined && !headers.has("Content-Type")) {
       let isJson = false;
-      try { JSON.parse(op.body); isJson = true; } catch {}
+      try {
+        isJson = (JSON.parse(op.body), true);
+      } catch { /* text */ }
       headers.set("Content-Type", isJson ? "application/json" : "text/plain; charset=utf-8");
     }
     const authType = c.authType ?? (c.kind === "account" ? "basic" : "bearer");
@@ -301,12 +281,14 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
       headers.set("Authorization", `Bearer ${secrets.apiKey}`);
     }
 
-    const reqSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
+    const reqSignal = combineAbortSignal(signal, 30_000)!;
     let url = target, curMethod: string = method, curHeaders = headers, curBody: RequestInit["body"] = op.body, response: Response | undefined;
     for (let hop = 0; hop <= (trusted ? MAX_SAFE_HTTP_REDIRECTS : 0); hop++) {
       try {
         response = await this.#fetch(url, { method: curMethod, headers: curHeaders, body: curBody, redirect: trusted ? "manual" : "error", signal: reqSignal });
-      } catch { fail("连接请求未完成，请检查网络或授权状态。", "connection_http_failed"); }
+      } catch {
+        fail("连接请求未完成，请检查网络或授权状态。", "connection_http_failed");
+      }
       if (!trusted || !SAFE_HTTP_REDIRECT_STATUSES.has(response.status)) break;
       const location = response.headers.get("location");
       await response.body?.cancel().catch(() => undefined);
@@ -318,7 +300,6 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
       response = undefined;
     }
     check(response, "HTTP 重定向次数过多。", "connection_redirect_limit");
-
     const reader = response.body?.getReader(), chunks: Uint8Array[] = [];
     let size = 0;
     if (reader) {
@@ -327,9 +308,14 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
           const { done, value } = await reader.read();
           if (done) break;
           chunks.push(value.subarray(0, MAX_OUTPUT - size));
-          if ((size += value.byteLength) >= MAX_OUTPUT) { await reader.cancel(); break; }
+          if ((size += value.byteLength) >= MAX_OUTPUT) {
+            await reader.cancel();
+            break;
+          }
         }
-      } finally { reader.releaseLock(); }
+      } finally {
+        reader.releaseLock();
+      }
     }
     return { kind: "http", status: response.status, output: new TextDecoder().decode(Buffer.concat(chunks)) };
   }

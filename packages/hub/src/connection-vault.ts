@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import {
   ConnectionVaultError, VE, acquireVaultLockFile, aesGcmOpen, aesGcmSeal, assertPrivateVaultDir,
   buildVaultProcessEnv, checkVault, decodeBase64Strict, isVaultRecord, rethrowVault,
@@ -27,19 +27,22 @@ interface EncryptedEntry { iv: string; tag: string; data: string }
 interface VaultDocument { version: 1; namespace: string; entries: Record<string, EncryptedEntry>; manifest: { iv: string; tag: string } }
 
 const queues = new Map<string, Promise<void>>();
-const MAX_VAULT_BYTES = 32 * 1024 * 1024;
-const MAX_ENTRY_BYTES = 1024 * 1024;
+const MAX_VAULT_BYTES = 32 * 1024 * 1024, MAX_ENTRY_BYTES = 1024 * 1024;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const ownProp = (rec: object, k: string) => Object.hasOwn(rec, k);
 const ENV_KEYS = [
   "HOME", "SystemRoot", "SYSTEMROOT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
   "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 ];
-const sha256Ns = (prefix: string, dir: string): string => sha256Hex(prefix, path.resolve(dir));
+const sha256Ns = (prefix: string, dir: string) => sha256Hex(prefix, path.resolve(dir));
 const validRef = (ref: unknown): ref is string =>
   typeof ref === "string" && /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,199}$/.test(ref) && !UNSAFE_KEYS.has(ref);
-const decodeB64 = (value: unknown, size?: number): Buffer => decodeBase64Strict(value, MAX_ENTRY_BYTES * 2, size, VE.corrupt);
-const privateProcess = (command: string, args: string[], input?: string | Buffer, timeoutMs = 15_000) =>
-  runPrivateVaultProcess(command, args, { env: buildVaultProcessEnv(process.env, ENV_KEYS, true), input, timeoutMs });
+const decodeB64 = (value: unknown, size?: number) => decodeBase64Strict(value, MAX_ENTRY_BYTES * 2, size, VE.corrupt);
+const privateProcess = (cmd: string, args: string[], input?: string | Buffer, timeoutMs = 15_000) =>
+  runPrivateVaultProcess(cmd, args, { env: buildVaultProcessEnv(process.env, ENV_KEYS, true), input, timeoutMs });
+const b64Obj = (s: { iv: Buffer; tag: Buffer; data?: Buffer }) =>
+  s.data ? { iv: s.iv.toString("base64"), tag: s.tag.toString("base64"), data: s.data.toString("base64") }
+    : { iv: s.iv.toString("base64"), tag: s.tag.toString("base64") };
 
 function fieldsCopy(value: unknown): ConnectionSecretFields {
   checkVault(
@@ -56,7 +59,9 @@ async function readKeyFromStore(store: ConnectionVaultKeyStore, namespace: strin
     const key = await store.getOrCreateKey(namespace, create);
     checkVault(Buffer.isBuffer(key) && key.length === 32, VE.unavail);
     return Buffer.from(key);
-  } catch (err) { rethrowVault(err, VE.unavail); }
+  } catch (err) {
+    rethrowVault(err, VE.unavail);
+  }
 }
 
 class MacConnectionKeyStore implements ConnectionVaultKeyStore {
@@ -83,15 +88,16 @@ class MacConnectionKeyStore implements ConnectionVaultKeyStore {
               "-framework", "CoreFoundation", "-framework", "Security", "-o", tmp, "-",
             ], source, 30_000);
             checkVault(c.status === 0, VE.unavail);
-            const s = await privateProcess("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", "io.kulo.connection-vault-helper", tmp]);
-            checkVault(s.status === 0, VE.unavail);
+            checkVault((await privateProcess("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", "io.kulo.connection-vault-helper", tmp])).status === 0, VE.unavail);
           }
           fs.chmodSync(tmp, 0o500);
           fs.renameSync(tmp, helper);
-        } finally { fs.rmSync(tmp, { force: true }); }
+        } finally {
+          fs.rmSync(tmp, { force: true });
+        }
       }
-      const stat = fs.lstatSync(helper);
-      checkVault(stat.isFile() && !stat.isSymbolicLink() && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0, VE.unavail);
+      const st = fs.lstatSync(helper);
+      checkVault(st.isFile() && !st.isSymbolicLink() && (typeof process.getuid !== "function" || st.uid === process.getuid()) && (st.mode & 0o077) === 0, VE.unavail);
       return helper;
     })().catch((err: unknown) => {
       this.#prep = undefined;
@@ -147,7 +153,7 @@ public static class KuloVaultCredential {
   $req = [Console]::In.ReadToEnd() | ConvertFrom-Json
   if ($req.namespace -notmatch '^[a-f0-9]{64}$') { exit 12 }
   $key = [KuloVaultCredential]::Get([string]$req.namespace, [bool]$req.create)
-  [Console]::Out.Write([Convert]::ToBase64String($key)); [Array]::Clear($key, 0, $key.Length); exit 0
+  [Console]::Out.Write([Convert]::ToBase64String($key)); [Array.Clear($key, 0, $key.Length); exit 0
 } catch { exit 12 }
 `;
 
@@ -183,11 +189,17 @@ export function runWithLocalCredentialLock<T>(directory: string, operation: () =
     try {
       assertPrivateVaultDir(directory);
       release = await acquireVaultLockFile(lockPath, true);
-    } catch (err) { rethrowVault(err, VE.io); }
-    try { return await operation(); }
-    finally {
-      try { release(); }
-      catch { vaultErr(VE.io); }
+    } catch (err) {
+      rethrowVault(err, VE.io);
+    }
+    try {
+      return await operation();
+    } finally {
+      try {
+        release();
+      } catch {
+        vaultErr(VE.io);
+      }
     }
   });
 }
@@ -197,8 +209,7 @@ export const getOrCreateClusterKek = (options: {
   dataDir: string; hubStateDir: string; keyStore?: ConnectionVaultKeyStore; create?: boolean;
 }): Promise<Buffer> => readKeyFromStore(
   options.keyStore ?? systemKeyStore(path.resolve(options.hubStateDir), path.resolve(options.dataDir)),
-  sha256Ns("kulo-standby-kek-v1\0", options.dataDir),
-  options.create ?? true,
+  sha256Ns("kulo-standby-kek-v1\0", options.dataDir), options.create ?? true,
 );
 /** Serializes cluster sync-key check/generate/persist across processes and in-process callers. */
 export function runWithClusterKeyLock<T>(
@@ -225,10 +236,13 @@ export class LocalConnectionVault {
     this.#store = options.keyStore ?? systemKeyStore(path.resolve(options.helperStateDir ?? this.#stateDir));
   }
 
-  setOnChange(hook: (() => void) | undefined): void { this.#onChange = hook; }
+  setOnChange = (hook: (() => void) | undefined): void => void (this.#onChange = hook);
   async #run<T>(op: () => Promise<T>): Promise<T> {
-    try { return await runWithLocalCredentialLock(this.#stateDir, op); }
-    catch (err) { rethrowVault(err, VE.io); }
+    try {
+      return await runWithLocalCredentialLock(this.#stateDir, op);
+    } catch (err) {
+      rethrowVault(err, VE.io);
+    }
   }
   async #mutate(createIfMissing: boolean, fn: (doc: VaultDocument | undefined, key: Buffer) => Record<string, EncryptedEntry> | undefined): Promise<void> {
     let changed = false;
@@ -237,8 +251,7 @@ export class LocalConnectionVault {
       const nextEntries = loaded ? fn(loaded.doc, loaded.key) : undefined;
       if (!loaded || !nextEntries) return;
       const doc: VaultDocument = { version: 1, namespace: this.namespace, entries: nextEntries, manifest: { iv: "", tag: "" } };
-      const sealed = aesGcmSeal(loaded.key, this.#manifestData(doc), Buffer.alloc(0));
-      doc.manifest = { iv: sealed.iv.toString("base64"), tag: sealed.tag.toString("base64") };
+      doc.manifest = b64Obj(aesGcmSeal(loaded.key, this.#manifestData(doc), Buffer.alloc(0)));
       const serialized = JSON.stringify(doc);
       checkVault(Buffer.byteLength(serialized, "utf8") <= MAX_VAULT_BYTES, VE.input);
       writePrivateVaultFile(this.filePath, serialized);
@@ -265,12 +278,13 @@ export class LocalConnectionVault {
         decodeB64(entry.data);
       }
       return parsed as unknown as VaultDocument;
-    } catch (err) { rethrowVault(err, VE.corrupt); }
+    } catch (err) {
+      rethrowVault(err, VE.corrupt);
+    }
   }
-  #aad(ref: string): Buffer { return Buffer.from(`kulo-connection-vault-v1\0${this.namespace}\0${ref}`, "utf8"); }
-  #manifestData(doc: Pick<VaultDocument, "version" | "namespace" | "entries">): Buffer {
-    return Buffer.from(JSON.stringify([doc.version, doc.namespace, Object.keys(doc.entries).sort().map((ref) => [ref, doc.entries[ref]])]), "utf8");
-  }
+  #aad = (ref: string): Buffer => Buffer.from(`kulo-connection-vault-v1\0${this.namespace}\0${ref}`, "utf8");
+  #manifestData = (doc: Pick<VaultDocument, "version" | "namespace" | "entries">): Buffer =>
+    Buffer.from(JSON.stringify([doc.version, doc.namespace, Object.keys(doc.entries).sort().map((ref) => [ref, doc.entries[ref]])]), "utf8");
   async #loadValidated(createIfMissing: boolean): Promise<{ doc: VaultDocument | undefined; key: Buffer } | undefined> {
     const doc = this.#load();
     if (!doc && !createIfMissing) return undefined;
@@ -280,16 +294,15 @@ export class LocalConnectionVault {
   }
   #encrypt(ref: string, fields: ConnectionSecretFields, key: Buffer): EncryptedEntry {
     const plaintext = Buffer.from(JSON.stringify(fields), "utf8");
-    return withZeroed(plaintext, () => {
-      const s = aesGcmSeal(key, this.#aad(ref), plaintext);
-      return { iv: s.iv.toString("base64"), tag: s.tag.toString("base64"), data: s.data.toString("base64") };
-    });
+    return withZeroed(plaintext, () => b64Obj(aesGcmSeal(key, this.#aad(ref), plaintext)) as EncryptedEntry);
   }
   #decrypt(ref: string, entry: EncryptedEntry, key: Buffer): ConnectionSecretFields {
     try {
       const pt = aesGcmOpen(key, this.#aad(ref), decodeB64(entry.iv, 12), decodeB64(entry.tag, 16), decodeB64(entry.data));
       return withZeroed(pt, () => fieldsCopy(JSON.parse(pt.toString("utf8"))));
-    } catch { return vaultErr(VE.corrupt); }
+    } catch {
+      return vaultErr(VE.corrupt);
+    }
   }
 
   async ready(): Promise<{ available: boolean; error?: string }> {
@@ -306,7 +319,7 @@ export class LocalConnectionVault {
     checkVault(validRef(ref), VE.input);
     return this.#run(async () => {
       const loaded = await this.#loadValidated(false);
-      return loaded?.doc && Object.hasOwn(loaded.doc.entries, ref) ? this.#decrypt(ref, loaded.doc.entries[ref]!, loaded.key) : undefined;
+      return loaded?.doc && ownProp(loaded.doc.entries, ref) ? this.#decrypt(ref, loaded.doc.entries[ref]!, loaded.key) : undefined;
     });
   }
   entries(): Promise<Array<{ ref: string; fields: ConnectionSecretFields }>> {
@@ -315,9 +328,9 @@ export class LocalConnectionVault {
       return loaded?.doc ? Object.entries(loaded.doc.entries).map(([ref, entry]) => ({ ref, fields: this.#decrypt(ref, entry, loaded.key) })) : [];
     });
   }
-  refs(): Promise<string[]> { return this.entries().then((list) => list.map((e) => e.ref)); }
+  refs = (): Promise<string[]> => this.entries().then((list) => list.map((e) => e.ref));
   /** Structurally validated names only. Authenticated reads still go through refs(), entries() or get(). */
-  storedRefs(): Promise<string[]> { return this.#run(async () => Object.keys(this.#load()?.entries ?? {})); }
+  storedRefs = (): Promise<string[]> => this.#run(async () => Object.keys(this.#load()?.entries ?? {}));
   async set(ref: string, fields: ConnectionSecretFields): Promise<void> {
     checkVault(validRef(ref), VE.input);
     const safeFields = fieldsCopy(fields);
@@ -337,7 +350,7 @@ export class LocalConnectionVault {
   async delete(ref: string): Promise<void> {
     checkVault(validRef(ref), VE.input);
     await this.#mutate(false, (doc) => {
-      if (!doc || !Object.hasOwn(doc.entries, ref)) return undefined;
+      if (!doc || !ownProp(doc.entries, ref)) return undefined;
       delete doc.entries[ref];
       return doc.entries;
     });

@@ -1,15 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-durable";
 import type { CredentialStore } from "@earendil-works/pi-ai";
 import * as P from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
-import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import {
-  ORIGIN_ENV, assertAllowedKeys, canonicalFingerprint as fp, cloneDoc as clone,
-  drainCredentialCleanup, isGoogleImageAdapter, kset, matchCommandReceipt, normCapabilityUrl,
-  own, presetAllowsImageProfile, probeImageModelEndpoint, readBoundApiKey, readSafeId, readSafeText,
+  ORIGIN_ENV, assertAllowedKeys, canonicalFingerprint as fp, checkInt, cloneDoc as clone,
+  createDocStore, drainCredentialCleanup, isGoogleImageAdapter, kset, matchCommandReceipt, normCapabilityUrl,
+  own, presetAllowsImageProfile, probeImageModelEndpoint, raiseHttp, readBoundApiKey, readSafeId, readSafeText,
   resolveSyncedImageEntry, safeInt, selectMediaCandidate, validateCapabilityRouting,
   validateImageRoutingRules, validateImageRoutingShape, vals, type SyncedProviderImageSource,
 } from "./capability-helpers.js";
@@ -57,11 +55,9 @@ export interface RestoreCapabilityPreferencesInput {
   id: string; commandId: string; expectedRevision: number; expectedWorkspaceRevision: number;
   connectionId: string; modelId: string; values: CapabilityPreferenceValues;
 }
+
 function fail(status: number, code: string, msg: string): never {
-  throw new CapabilityError(status, code, msg);
-}
-function chk(ok: unknown, status: number, code: string, msg: string): asserts ok {
-  if (!ok) fail(status, code, msg);
+  return raiseHttp(status, code, msg, CapabilityError);
 }
 function bad(ok: unknown, code: string, msg: string): asserts ok {
   if (!ok) fail(400, code, msg);
@@ -71,11 +67,8 @@ function cfl(ok: unknown, code: string, msg: string): asserts ok {
 }
 const chkKeys = (v: unknown, k: ReadonlySet<string>, code: string, msg: string) => assertAllowedKeys(v, k, () => fail(400, code, msg));
 const text = (v: unknown, label: string, max = 256) => readSafeText(v, max, () => fail(400, IC, `${label}无效。`));
-const idOf = (v: unknown, label: string) => readSafeId(v, 256, () => fail(400, IC, `${label}无效。`));
-const capIdOf = (v: unknown) => idOf(v, "能力标识");
-const cmdIdOf = (v: unknown) => idOf(v, "操作标识");
-const cliIdOf = (v: unknown) => idOf(v, "客户端标识");
-const revOf = (v: unknown, min = 1, msg = "请先读取当前能力版本。") => safeInt(v, min) ? v : fail(400, "capability_revision_required", msg);
+const idOf = (v: unknown, label = "能力标识") => readSafeId(v, 256, () => fail(400, IC, `${label}无效。`));
+const revOf = (v: unknown, min = 1, msg = "请先读取当前能力版本。") => checkInt(v, min, Infinity, () => fail(400, "capability_revision_required", msg));
 const defRouting = (): P.ImageRoutingSettings => ({ mode: "auto", preference: "balanced", instructions: "", rules: [] });
 const defComputer = (): P.ComputerUseSettings => ({ browserEnabled: true, desktopEnabled: true });
 const reqCap = (s: Readonly<KuloCapabilitiesState> | undefined, id: string) => own(s?.capabilities, id) ?? fail(404, "capability_not_found", "能力不存在或已移除。");
@@ -86,35 +79,28 @@ const sortCaps = (caps: P.CapabilityRecord[]) => caps.sort((a, b) => a.createdAt
 const cc = <T extends object>(v: T) => clone(compact(v as unknown as Record<string, unknown>)) as unknown as T;
 const normUrl = (value: unknown, adapter: P.MediaAdapterId) =>
   normCapabilityUrl(value, adapter, () => fail(400, "invalid_capability_url", "请填写自定义服务地址。"), () => fail(400, "invalid_capability_url", "服务地址无效。"));
-const connSpec = (c: Pick<StoredConnection, "adapter" | "baseUrl" | "browserEnvId" | "profileRef" | "credentialProviderId" | "customAdapter">) => ({
-  adapter: c.adapter, baseUrl: c.baseUrl, browserEnvId: c.browserEnvId,
-  profileRef: c.profileRef, credentialProviderId: c.credentialProviderId, customAdapter: c.customAdapter,
-});
-
-function imgVal<T>(run: () => T): T {
+const connSpec = ({ adapter, baseUrl, browserEnvId, profileRef, credentialProviderId, customAdapter }: StoredConnection) =>
+  ({ adapter, baseUrl, browserEnvId, profileRef, credentialProviderId, customAdapter });
+const imgVal = <T>(run: () => T): T => {
   try {
     return run();
   } catch (e) {
     throw e instanceof CapabilityError ? e : new CapabilityError(400, II, e instanceof Error ? e.message : "图像配置无效。");
   }
-}
-
+};
 function clearErr(c: P.CapabilityRecord, force = false) {
   if (!force && c.status !== "error" && !c.error) return;
   c.status = "unverified";
   delete c.error;
 }
-
 function cancelInputs(s: KuloCapabilitiesState, capId: string) {
   for (const r of vals(s.inputs)) if (r.capabilityId === capId && r.status === "pending") r.status = "cancelled";
 }
-
 function dropCap(s: KuloCapabilitiesState, capId: string) {
   delete s.capabilities[capId];
   if (s.imageRouting) s.imageRouting.rules = s.imageRouting.rules.filter((r) => r.capabilityId !== capId);
   cancelInputs(s, capId);
 }
-
 function resetConnCaps(s: KuloCapabilitiesState, connId: string, now: number, force = false) {
   for (const c of vals(s.capabilities)) {
     if (c.connectionId !== connId) continue;
@@ -123,7 +109,6 @@ function resetConnCaps(s: KuloCapabilitiesState, connId: string, now: number, fo
     c.updatedAt = now;
   }
 }
-
 function readReceipt<K extends "capability" | "routing" | "computerUse">(
   s: Readonly<KuloCapabilitiesState> | undefined, cmd: string, sig: string, field?: K,
 ): NonNullable<CommandReceipt[K]> | true | undefined {
@@ -132,43 +117,36 @@ function readReceipt<K extends "capability" | "routing" | "computerUse">(
   if (field && !prior[field]) fail(409, "capability_command_conflict", "同一操作标识不能用于不同操作。");
   return field ? clone(prior[field]!) : true;
 }
-
-function buildCapRecord(
+const buildCapRecord = (
   fields: Pick<P.CapabilityRecord, "id" | "name" | "connectionId" | "modelId" | "kind" | "formats" | "supportsEdit"> & Partial<P.CapabilityRecord>,
   cur: P.CapabilityRecord | undefined, now: number, status: P.CapabilityStatus = "unverified",
-): P.CapabilityRecord {
-  return cc<P.CapabilityRecord>({
-    ...fields,
-    enabled: fields.enabled ?? cur?.enabled ?? true,
-    isDefault: fields.isDefault ?? cur?.isDefault ?? false,
-    allowTaskGeneration: fields.allowTaskGeneration ?? cur?.allowTaskGeneration ?? (fields.kind === "image"),
-    maxOutputs: fields.maxOutputs ?? cur?.maxOutputs ?? 1,
-    revision: (cur?.revision ?? 0) + 1, status, createdAt: cur?.createdAt ?? now, updatedAt: now,
-  });
-}
+): P.CapabilityRecord => cc<P.CapabilityRecord>({
+  ...fields,
+  enabled: fields.enabled ?? cur?.enabled ?? true,
+  isDefault: fields.isDefault ?? cur?.isDefault ?? false,
+  allowTaskGeneration: fields.allowTaskGeneration ?? cur?.allowTaskGeneration ?? (fields.kind === "image"),
+  maxOutputs: fields.maxOutputs ?? cur?.maxOutputs ?? 1,
+  revision: (cur?.revision ?? 0) + 1, status, createdAt: cur?.createdAt ?? now, updatedAt: now,
+});
 
 export class KuloCapabilities {
   readonly #o: KuloCapabilitiesOptions;
-  readonly #q = new SerialQueue();
+  readonly #store: ReturnType<typeof createDocStore<KuloCapabilitiesState & JsonObject>>;
   constructor(options: KuloCapabilitiesOptions) {
     this.#o = options;
+    this.#store = createDocStore<KuloCapabilitiesState & JsonObject>(options.harness, KuloCapabilitiesDoc, options.onChanged);
   }
 
   #now = () => this.#o.now?.() ?? Date.now();
   #changed = () => this.#o.onChanged?.();
-  #state = () => this.#o.harness.snapshot(KuloCapabilitiesDoc, BG);
-  #commit = <T>(fn: (s: KuloCapabilitiesState) => T | Promise<T>) =>
-    this.#o.harness.commit(async (tx) => fn(await tx.doc(KuloCapabilitiesDoc)), BG);
+  #state = () => this.#store.snap();
+  #commit = <T>(fn: (s: KuloCapabilitiesState) => T | Promise<T>) => this.#store.commit(fn);
   #env = (conn: StoredConnection) => this.#o.envs().find((e) => e.id === conn.browserEnvId);
-  async #runChanged<T>(work: () => Promise<T>): Promise<T> {
-    const r = await this.#q.run(work);
-    await this.#changed();
-    return r;
-  }
+  #runChanged = <T>(work: () => Promise<T>): Promise<T> => this.#store.runChanged(work);
   async #commitCmd<K extends "capability" | "routing" | "computerUse">(
     cmd: string, sig: string, field: K, fn: (s: KuloCapabilitiesState) => NonNullable<CommandReceipt[K]>, notify = false,
   ) {
-    const res = await this.#q.run(() => this.#commit((s) => {
+    const res = await this.#store.queue.run(() => this.#commit((s) => {
       const prior = readReceipt(s, cmd, sig, field);
       if (prior && prior !== true) return { value: prior, revision: s.revision };
       const value = clone(fn(s));
@@ -181,7 +159,7 @@ export class KuloCapabilities {
   }
 
   async initialize(): Promise<void> {
-    await this.#q.run(async () => {
+    await this.#store.queue.run(async () => {
       await this.#commit((s) => {
         let changed = false;
         const migrated = new Set<string>();
@@ -190,9 +168,7 @@ export class KuloCapabilities {
           conn.adapter = "vertex-image";
           try {
             conn.baseUrl = P.resolveVertexImageBaseUrl(conn.baseUrl);
-          } catch {
-            /* retain */
-          }
+          } catch { /* retain */ }
           conn.revision++;
           migrated.add(conn.id);
           changed = true;
@@ -238,24 +214,17 @@ export class KuloCapabilities {
   }
   async #capView(cap: P.CapabilityRecord, conn: StoredConnection): Promise<P.CapabilityRecord> {
     const res = clone(cap);
-    if (!res.enabled) {
-      res.status = "disabled";
-      delete res.error;
-      return res;
-    }
+    if (!res.enabled) return Object.assign(res, { status: "disabled" as const, error: undefined }), delete res.error, res;
     if (conn.adapter === "flow-browser") {
       const dev = this.#env(conn);
       if (!dev?.online) Object.assign(res, { status: "offline", error: MSG.offline });
       else if (!dev.capabilities.includes("flow-browser")) Object.assign(res, { status: "missing_dependency", error: MSG.noFlow });
-    } else if (conn.customAdapter?.auth.type !== "none" && !await this.#boundKey(conn)) {
-      Object.assign(res, { status: "needs_auth", error: MSG.needKey });
-    }
+    } else if (conn.customAdapter?.auth.type !== "none" && !await this.#boundKey(conn)) Object.assign(res, { status: "needs_auth", error: MSG.needKey });
     return res;
   }
   async #afterCap(saved: P.CapabilityRecord): Promise<P.CapabilityRecord> {
     await this.#changed();
-    const s = await this.#state();
-    const cur = own(s?.capabilities, saved.id);
+    const s = await this.#state(), cur = own(s?.capabilities, saved.id);
     return cur ? this.#capView(cur, reqConn(s, cur.connectionId)) : saved;
   }
   async snapshot(): Promise<P.CapabilitySnapshot> {
@@ -264,8 +233,7 @@ export class KuloCapabilities {
       revision: s?.revision ?? 0,
       connections: await Promise.all(vals(s?.connections).sort((a, b) => a.id.localeCompare(b.id)).map((c) => this.#connView(c))),
       capabilities: await Promise.all(sortCaps(vals(s?.capabilities)).map((c) => this.#capView(c, reqConn(s, c.connectionId)))),
-      imageRouting: clone(s?.imageRouting ?? defRouting()),
-      computerUse: clone(s?.computerUse ?? defComputer()),
+      imageRouting: clone(s?.imageRouting ?? defRouting()), computerUse: clone(s?.computerUse ?? defComputer()),
     };
   }
   #defaults(s: KuloCapabilitiesState, kind: P.MediaKind, preferred?: string) {
@@ -273,9 +241,7 @@ export class KuloCapabilities {
     const chosen = cands.find((c) => c.id === preferred) ?? cands.find((c) => c.isDefault) ?? cands[0];
     for (const c of vals(s.capabilities)) {
       if (c.kind === kind && c.isDefault !== (c.id === chosen?.id)) {
-        c.isDefault = c.id === chosen?.id;
-        c.revision++;
-        c.updatedAt = this.#now();
+        Object.assign(c, { isDefault: c.id === chosen?.id, revision: c.revision + 1, updatedAt: this.#now() });
       }
     }
   }
@@ -287,19 +253,16 @@ export class KuloCapabilities {
       if (c.credentialRef && !vals(s.connections).some((x) => x.credentialRef === c.credentialRef)) s.cleanup[c.credentialRef] = true;
     }
   }
-  #cleanup() {
-    return drainCredentialCleanup(
-      async () => Object.keys((await this.#state())?.cleanup ?? {}),
-      this.#o.credentials,
-      (ref) => this.#commit((s) => void delete s.cleanup[ref]),
-      () => fail(500, "capability_cleanup_pending", "旧凭证清理未完成，请重试。"),
-    );
-  }
+  #cleanup = () => drainCredentialCleanup(
+    async () => Object.keys((await this.#state())?.cleanup ?? {}),
+    this.#o.credentials, (ref) => this.#commit((s) => void delete s.cleanup[ref]),
+    () => fail(500, "capability_cleanup_pending", "旧凭证清理未完成，请重试。"),
+  );
 
   async configure(raw: P.CapabilityConfigurationInput): Promise<P.CapabilityRecord> {
-    const saved = await this.#q.run(async () => {
+    const saved = await this.#store.queue.run(async () => {
       chkKeys(raw, KEYS.cfg, IC, "配置包含不支持的字段，凭证必须使用保密输入。");
-      const cmd = cmdIdOf(raw.commandId), adapter = raw.adapter, isFlow = adapter === "flow-browser";
+      const cmd = idOf(raw.commandId, "操作标识"), adapter = raw.adapter, isFlow = adapter === "flow-browser";
       bad(ADAPTERS.includes(adapter), "unsupported_media_adapter", "尚未支持该媒体接口。");
       const name = text(raw.name, "能力名称", 100), supplied = text(raw.modelId, "模型标识", 200);
       const modelId = isGoogleImageAdapter(adapter) ? P.cleanGoogleImageModelId(supplied) : supplied;
@@ -308,45 +271,36 @@ export class KuloCapabilities {
       bad(raw.maxOutputs === undefined || safeInt(raw.maxOutputs, 1, 8), IC, "生成数量上限应为 1 至 8。");
       const sig = fp({ action: "configure", input: { ...raw, commandId: cmd, name, modelId } });
       const before = await this.#state(), prev = readReceipt(before, cmd, sig, "capability");
-      if (prev && prev !== true) {
-        await this.#cleanup();
-        return prev;
-      }
-      const old = raw.id !== undefined ? reqCap(before, capIdOf(raw.id)) : undefined;
+      if (prev && prev !== true) return (await this.#cleanup(), prev);
+      const old = raw.id !== undefined ? reqCap(before, idOf(raw.id)) : undefined;
       if (old) assertRev(old, revOf(raw.expectedRevision));
       else bad(raw.expectedRevision === undefined, IC, "新增能力不需要旧版本。");
       const oldConn = old ? reqConn(before, old.connectionId) : undefined, sameAd = oldConn?.adapter === adapter;
-      const guards: ReadonlyArray<readonly [boolean, string, string]> = [
+      ([
         [adapter === "openai-image" && /^dall-e-/i.test(modelId), "unsupported_media_model", "尚未接入 DALL-E 协议。"],
         [adapter !== "custom-image" && raw.customAdapter !== undefined, II, "只有自定义图像接口使用请求映射。"],
         [isFlow && (raw.imageProfile !== undefined || raw.defaults !== undefined), II, "Flow 视频不使用图像参数。"],
         [isFlow && (raw.baseUrl !== undefined || raw.credentialProviderId !== undefined), IC, "浏览器连接不使用 API 地址或密钥。"],
         [!isFlow && (raw.browserEnvId !== undefined || raw.profileRef !== undefined), IC, "API 连接不使用浏览器会话。"],
-      ];
-      guards.forEach(([cond, code, msg]) => bad(!cond, code, msg));
+      ] as const).forEach(([cond, code, msg]) => bad(!cond, code, msg));
       const sameModel = sameAd && old?.modelId === modelId, preset = P.getImageModelPreset(adapter, modelId);
       const profile = isFlow ? undefined : imgVal(() => P.validateImageModelProfile(
-        raw.imageProfile ?? (sameModel ? old!.imageProfile : undefined) ?? P.getImageModelProfile(adapter, modelId)
-          ?? fail(400, "image_profile_required", "此模型尚无图像能力声明。"),
+        raw.imageProfile ?? (sameModel ? old!.imageProfile : undefined) ?? preset?.profile
+          ?? P.getImageModelProfile(adapter, modelId) ?? fail(400, "image_profile_required", "此模型尚无图像能力声明。"),
       ));
       if (preset && profile) bad(presetAllowsImageProfile(profile, preset.profile), "invalid_image_profile", "模型声明超出预设支持能力。");
-      const defaults = profile
-        ? imgVal(() => P.normalizeImageGenerationParameters(raw.defaults ?? (sameModel ? old!.defaults : undefined) ?? preset?.defaults ?? {}, profile, adapter))
-        : undefined;
+      const defaults = profile ? imgVal(() => P.normalizeImageGenerationParameters(raw.defaults ?? (sameModel ? old!.defaults : undefined) ?? preset?.defaults ?? {}, profile, adapter)) : undefined;
       bad(!(defaults?.count !== undefined && defaults.count > (raw.maxOutputs ?? old?.maxOutputs ?? 1)), II, "默认图片数量超过输出上限。");
       const rawRt = raw.routing ?? old?.routing;
       if (rawRt !== undefined) validateCapabilityRouting(rawRt, (msg) => fail(400, IR, msg));
       const customAdapter = adapter === "custom-image" ? imgVal(() => P.validateCustomImageAdapter(raw.customAdapter ?? oldConn?.customAdapter!)) : undefined;
       bad(!(customAdapter && profile?.supportsEdit && !customAdapter.edit), II, "请补充参考图编辑接口。");
       const baseUrl = isFlow ? undefined : normUrl(raw.baseUrl ?? (sameAd ? oldConn.baseUrl : undefined), adapter);
-      const credProv = raw.credentialProviderId === null ? undefined
-        : raw.credentialProviderId !== undefined ? idOf(raw.credentialProviderId, "模型连接标识")
-        : sameAd ? oldConn.credentialProviderId : undefined;
+      const credProv = raw.credentialProviderId === null ? undefined : raw.credentialProviderId !== undefined ? idOf(raw.credentialProviderId, "模型连接标识") : sameAd ? oldConn.credentialProviderId : undefined;
       cfl(!credProv || await this.#o.resolveProviderApiKey?.(credProv, baseUrl!), "capability_provider_credential_unavailable", "模型连接无同源 API Key 可复用。");
       const browserEnvId = isFlow ? idOf(raw.browserEnvId ?? oldConn?.browserEnvId, "浏览器设备") : undefined;
       const exBr = isFlow ? vals(before?.connections).find((c) => c.adapter === adapter && c.browserEnvId === browserEnvId) : undefined;
-      const profileRef = isFlow
-        ? raw.profileRef ?? (sameAd && oldConn.browserEnvId === browserEnvId ? oldConn.profileRef : exBr?.profileRef) ?? `flow-${randomUUID()}` : undefined;
+      const profileRef = isFlow ? raw.profileRef ?? (sameAd && oldConn.browserEnvId === browserEnvId ? oldConn.profileRef : exBr?.profileRef) ?? `flow-${randomUUID()}` : undefined;
       bad(!profileRef || /^[A-Za-z0-9_-]{1,100}$/.test(profileRef), IC, "浏览器会话标识无效。");
       if (isFlow) this.#device({ id: "", name, adapter, browserEnvId, profileRef, revision: 1 });
       const baseSpec = { adapter, baseUrl, browserEnvId, profileRef, credentialProviderId: credProv, customAdapter };
@@ -354,8 +308,7 @@ export class KuloCapabilities {
       const connectionId = keepConn ? oldConn!.id : `media-${fp(raw.credentialProviderId === null ? { ...baseSpec, newCredentialCommand: cmd } : baseSpec).slice(0, 24)}`;
       const capId = old?.id ?? `cap-${randomUUID()}`;
       const meta: { kind: P.MediaKind; formats: P.MediaOutputFormat[]; supportsEdit: boolean } = isFlow
-        ? { kind: "video", formats: ["mp4"], supportsEdit: false }
-        : { kind: "image", formats: [...profile!.formats], supportsEdit: profile!.supportsEdit };
+        ? { kind: "video", formats: ["mp4"], supportsEdit: false } : { kind: "image", formats: [...profile!.formats], supportsEdit: profile!.supportsEdit };
       const now = this.#now(), routing = rawRt ? clone(rawRt) : undefined;
       const out = await this.#commit((s) => {
         const receipt = readReceipt(s, cmd, sig, "capability");
@@ -390,13 +343,11 @@ export class KuloCapabilities {
 
   async setEnabled(id: string, enabled: boolean, expectedRevision: number, commandId: string): Promise<P.CapabilityRecord> {
     bad(typeof enabled === "boolean", IC, "能力开关无效。");
-    const capId = capIdOf(id), cmd = cmdIdOf(commandId), expected = revOf(expectedRevision);
+    const capId = idOf(id), cmd = idOf(commandId, "操作标识"), expected = revOf(expectedRevision);
     const { value } = await this.#commitCmd(cmd, fp({ action: "set-enabled", capabilityId: capId, enabled, expected }), "capability", (s) => {
       const cap = reqCap(s, capId);
       assertRev(cap, expected);
-      cap.enabled = enabled;
-      cap.revision++;
-      cap.updatedAt = this.#now();
+      Object.assign(cap, { enabled, revision: cap.revision + 1, updatedAt: this.#now() });
       this.#defaults(s, cap.kind);
       cancelInputs(s, capId);
       return cap;
@@ -405,8 +356,7 @@ export class KuloCapabilities {
   }
 
   async restorePreferences(input: RestoreCapabilityPreferencesInput): Promise<P.CapabilityRecord> {
-    const id = capIdOf(input.id), cmd = cmdIdOf(input.commandId), expRev = revOf(input.expectedRevision);
-    const v = input.values;
+    const id = idOf(input.id), cmd = idOf(input.commandId, "操作标识"), expRev = revOf(input.expectedRevision), v = input.values;
     revOf(input.expectedWorkspaceRevision, 0, "请先读取能力目录版本。");
     chkKeys(v, KEYS.pref, IC, "恢复值无效。");
     bad(typeof v.enabled === "boolean" && typeof v.allowTaskGeneration === "boolean" && safeInt(v.maxOutputs, 1, 8), IC, "恢复值无效。");
@@ -427,16 +377,13 @@ export class KuloCapabilities {
 
   async remove(id: string, expectedRevision: number, commandId: string): Promise<P.CapabilitySnapshot> {
     await this.#runChanged(async () => {
-      const capId = capIdOf(id), cmd = cmdIdOf(commandId), expected = revOf(expectedRevision);
+      const capId = idOf(id), cmd = idOf(commandId, "操作标识"), expected = revOf(expectedRevision);
       const sig = fp({ action: "remove", capabilityId: capId, expected });
       await this.#commit((s) => {
         if (readReceipt(s, cmd, sig)) return;
         const cap = reqCap(s, capId);
         assertRev(cap, expected);
-        if (capId.startsWith("cap-model-")) {
-          if (!s.dismissedModelCapabilities) s.dismissedModelCapabilities = {};
-          s.dismissedModelCapabilities[capId] = fp({ connectionId: cap.connectionId, modelId: cap.modelId });
-        }
+        if (capId.startsWith("cap-model-")) (s.dismissedModelCapabilities ??= {})[capId] = fp({ connectionId: cap.connectionId, modelId: cap.modelId });
         dropCap(s, capId);
         this.#retireUnused(s);
         this.#defaults(s, cap.kind);
@@ -449,13 +396,10 @@ export class KuloCapabilities {
   }
 
   async requestInput(id: string, kind: "secret" | "browser", clientId: string): Promise<P.SetupInputRequest> {
-    const req = await this.#q.run(async () => {
-      const capId = capIdOf(id), client = cliIdOf(clientId);
+    const req = await this.#store.queue.run(async () => {
+      const capId = idOf(id), client = idOf(clientId, "客户端标识");
       bad(kind === "secret" || kind === "browser", IN, "不支持的配置输入。");
-      const s = await this.#state();
-      const cap = reqCap(s, capId);
-      const conn = reqConn(s, cap.connectionId);
-      const now = this.#now();
+      const s = await this.#state(), cap = reqCap(s, capId), conn = reqConn(s, cap.connectionId), now = this.#now();
       bad((conn.adapter === "flow-browser") === (kind === "browser"), IN, "输入方式与连接不匹配。");
       cfl(!(kind === "secret" && conn.credentialProviderId), "capability_credential_source_conflict", "请先选择使用独立新密钥。");
       if (kind === "browser") this.#device(conn);
@@ -469,8 +413,7 @@ export class KuloCapabilities {
         const inp = cc<StoredInput>({
           id: `input-${randomUUID()}`, kind, label: kind === "secret" ? "API Key" : "连接主 Chrome",
           clientId: client, capabilityId: capId, expectedRevision: cap.revision, connectionId: conn.id,
-          connectionRevision: conn.revision, origin: conn.origin, envId: conn.browserEnvId,
-          status: "pending", createdAt: now, expiresAt: now + 900_000,
+          connectionRevision: conn.revision, origin: conn.origin, envId: conn.browserEnvId, status: "pending", createdAt: now, expiresAt: now + 900_000,
         });
         d.inputs[inp.id] = inp;
         d.revision++;
@@ -491,20 +434,17 @@ export class KuloCapabilities {
 
   async listInputs(clientId?: string): Promise<P.SetupInputRequest[]> {
     if (!clientId) return [];
-    const client = cliIdOf(clientId), now = this.#now();
-    return vals((await this.#state())?.inputs)
-      .filter((i) => i.clientId === client)
-      .sort((a, b) => a.createdAt - b.createdAt)
+    const client = idOf(clientId, "客户端标识"), now = this.#now();
+    return vals((await this.#state())?.inputs).filter((i) => i.clientId === client).sort((a, b) => a.createdAt - b.createdAt)
       .map((i) => pubInput({ ...i, status: i.status === "pending" && i.expiresAt <= now ? "expired" : i.status }));
   }
 
   submitInput(inputId: string, clientId: string, values: { secret?: string; cancel?: boolean }): Promise<void> {
     return this.#runChanged(async () => {
-      const id = idOf(inputId, "输入请求标识"), client = cliIdOf(clientId);
+      const id = idOf(inputId, "输入请求标识"), client = idOf(clientId, "客户端标识");
       chkKeys(values, KEYS.input, IN, "配置输入无效。");
-      const s = await this.#state();
-      const req = own(s?.inputs, id) ?? fail(404, "capability_input_not_found", "输入请求不存在。");
-      chk(req.clientId === client, 403, "capability_input_forbidden", "该输入请求属于另一台浏览器。");
+      const s = await this.#state(), req = own(s?.inputs, id) ?? fail(404, "capability_input_not_found", "输入请求不存在。");
+      if (req.clientId !== client) fail(403, "capability_input_forbidden", "该输入请求属于另一台浏览器。");
       if (req.status === "completed") return;
       cfl(req.status === "pending" && req.expiresAt > this.#now(), "capability_input_expired", "配置输入已失效。");
       const match = (doc: Readonly<KuloCapabilitiesState> | undefined) => {
@@ -545,20 +485,19 @@ export class KuloCapabilities {
   }
 
   async #checkInternal(id: string, takeover = false): Promise<P.CapabilityRecord> {
-    const s = await this.#state(), cap = reqCap(s, capIdOf(id)), conn = reqConn(s, cap.connectionId);
+    const s = await this.#state(), cap = reqCap(s, idOf(id)), conn = reqConn(s, cap.connectionId);
     if (!cap.enabled) return this.#capView(cap, conn);
     let status: P.CapabilityStatus = "unverified", error: string | undefined;
     if (conn.adapter === "flow-browser") {
       try {
         this.#device(conn);
         const res = await this.#o.browser(conn.browserEnvId!, compact({ action: "check" as const, profileRef: conn.profileRef!, takeover: takeover || undefined }));
-        chk(res.profileRef === conn.profileRef, 502, "browser_profile_mismatch", "浏览器会话不匹配。");
+        if (res.profileRef !== conn.profileRef) fail(502, "browser_profile_mismatch", "浏览器会话不匹配。");
         status = res.status === "ready" ? "ready" : res.status === "needs_login" ? "needs_auth" : "unverified";
         if (status !== "ready") error = status === "needs_auth" ? "请在目标设备的主 Chrome 中连接 Flow 标签页。" : "Flow 会话需要检查。";
       } catch (e) {
         const c = e instanceof CapabilityError ? e.code : undefined;
-        [status, error] = c === "browser_device_offline" ? ["offline", MSG.offline]
-          : c === "browser_dependency_missing" ? ["missing_dependency", MSG.noFlow] : ["error", "未能检查 Flow 浏览器连接。"];
+        [status, error] = c === "browser_device_offline" ? ["offline", MSG.offline] : c === "browser_dependency_missing" ? ["missing_dependency", MSG.noFlow] : ["error", "未能检查 Flow 浏览器连接。"];
       }
     } else {
       const key = await this.#boundKey(conn);
@@ -585,46 +524,42 @@ export class KuloCapabilities {
   routingSettings = () => this.#state().then((s) => ({ settings: clone(s?.imageRouting ?? defRouting()), revision: s?.revision ?? 0 }));
 
   async configureComputerUse(input: P.ComputerUseConfigurationInput) {
-    const cmd = cmdIdOf(input?.commandId);
+    const cmd = idOf(input?.commandId, "操作标识");
     bad(safeInt(input?.expectedRevision) && typeof input.browserEnabled === "boolean" && typeof input.desktopEnabled === "boolean", "invalid_computer_use", "电脑操控开关参数无效。");
     const next: P.ComputerUseSettings = { browserEnabled: input.browserEnabled, desktopEnabled: input.desktopEnabled };
     const { value: computerUse, revision } = await this.#commitCmd(cmd, fp({ action: "computer-use", ...next, expectedRevision: input.expectedRevision }), "computerUse", (s) => {
       cfl(s.revision === input.expectedRevision, RC, "电脑操控配置已更新。");
-      s.computerUse = clone(next);
-      return s.computerUse;
+      return (s.computerUse = clone(next));
     }, true);
     return { computerUse, revision };
   }
 
   async configureRouting(input: P.ImageRoutingConfigurationInput) {
-    const cmd = cmdIdOf(input?.commandId), s = input?.settings;
+    const cmd = idOf(input?.commandId, "操作标识"), s = input?.settings;
     bad(safeInt(input?.expectedRevision), IR, "图像调用规则无效。");
     validateImageRoutingShape(s, (msg) => fail(400, IR, msg));
     const { value: settings, revision } = await this.#commitCmd(cmd, fp({ action: "image-routing", ...input }), "routing", (doc) => {
       cfl(doc.revision === input.expectedRevision, RC, "图像配置已更新。");
       validateImageRoutingRules(s.rules, (cid) => reqCap(doc, cid).kind === "image", (msg) => fail(400, IR, msg), (label) => fail(400, IC, `${label}无效。`));
-      doc.imageRouting = clone(s);
-      return doc.imageRouting;
+      return (doc.imageRouting = clone(s));
     }, true);
     return { settings, revision };
   }
 
-  markGenerated(id: string, expectedRevision: number): Promise<void> {
-    return this.#runChanged(() => this.#commit((s) => {
-      const c = own(s.capabilities, id);
-      if (!c || c.revision !== expectedRevision) return;
-      c.lastGeneratedAt = this.#now();
-      c.status = "ready";
-      delete c.error;
-      s.revision++;
-    }));
-  }
+  markGenerated = (id: string, expectedRevision: number): Promise<void> => this.#runChanged(() => this.#commit((s) => {
+    const c = own(s.capabilities, id);
+    if (!c || c.revision !== expectedRevision) return;
+    c.lastGeneratedAt = this.#now();
+    c.status = "ready";
+    delete c.error;
+    s.revision++;
+  }));
 
   async resolve(id: string | undefined, kind: P.MediaKind, format?: P.MediaOutputFormat, request?: Partial<P.MediaJobRequest>) {
     bad(kind === "image" || kind === "video", "invalid_media_kind", "生成类型无效。");
     let snap = await this.snapshot();
     const { chosen, fmt, selectionReason } = selectMediaCandidate(snap, id, kind, format, request);
-    chk(chosen, 404, "media_capability_missing", "尚未配置支持此请求的生成能力。");
+    if (!chosen) fail(404, "media_capability_missing", "尚未配置支持此请求的生成能力。");
     bad(chosen.kind === kind && (!fmt || chosen.formats.includes(fmt)), "unsupported_media_format", "不支持此类型或格式。");
     cfl(chosen.enabled, "media_capability_disabled", "此生成能力已停用。");
     if (snap.connections.find((c) => c.id === chosen.connectionId)?.adapter === "flow-browser") {
@@ -648,7 +583,7 @@ export class KuloCapabilities {
 
   async syncProviderImageModels(providers: readonly SyncedProviderImageSource[]): Promise<void> {
     let changed = false;
-    await this.#q.run(async () => {
+    await this.#store.queue.run(async () => {
       const desired = new Map<string, NonNullable<ReturnType<typeof resolveSyncedImageEntry>>>(), vertexUrls = new Map<string, { url: string; origin: string }>();
       for (const p of providers) {
         if (!p.id?.trim() || !p.baseUrl?.trim()) continue;
@@ -668,11 +603,9 @@ export class KuloCapabilities {
         for (const conn of vals(s.connections)) {
           const t = !conn.id.startsWith("media-model-") && conn.credentialProviderId && conn.baseUrl && P.isOfficialVertexBaseUrl(conn.baseUrl)
             ? vertexUrls.get(conn.credentialProviderId) : undefined;
-          if (!t || t.origin !== conn.origin) continue;
-          if (conn.adapter !== "gemini-image" && !(conn.adapter === "vertex-image" && conn.baseUrl !== t.url && /\/(?:v1|v1beta)$/i.test(conn.baseUrl!) && t.url.includes("/projects/"))) continue;
-          conn.adapter = "vertex-image";
-          conn.baseUrl = t.url;
-          conn.revision++;
+          if (!t || t.origin !== conn.origin || (conn.adapter !== "gemini-image" && !(conn.adapter === "vertex-image" && conn.baseUrl !== t.url && /\/(?:v1|v1beta)$/i.test(conn.baseUrl!) && t.url.includes("/projects/"))))
+            continue;
+          Object.assign(conn, { adapter: "vertex-image" as const, baseUrl: t.url, revision: conn.revision + 1 });
           resetConnCaps(s, conn.id, now);
           changed = true;
         }
@@ -686,8 +619,7 @@ export class KuloCapabilities {
           const dismissed = own(s.dismissedModelCapabilities, item.capabilityId);
           if (dismissed === fp({ connectionId: item.connectionId, modelId: item.modelId })) continue;
           if (dismissed && s.dismissedModelCapabilities) delete s.dismissedModelCapabilities[item.capabilityId];
-          const exConn = own(s.connections, item.connectionId);
-          const nextOrigin = new URL(item.baseUrl).origin;
+          const exConn = own(s.connections, item.connectionId), nextOrigin = new URL(item.baseUrl).origin;
           if (!exConn || exConn.name !== item.providerName || exConn.baseUrl !== item.baseUrl || exConn.origin !== nextOrigin) {
             s.connections[item.connectionId] = cc<StoredConnection>({
               id: item.connectionId, name: item.providerName, adapter: item.adapter, baseUrl: item.baseUrl,
@@ -702,8 +634,7 @@ export class KuloCapabilities {
             s.capabilities[item.capabilityId] = buildCapRecord({
               id: item.capabilityId, name: item.capabilityName, connectionId: item.connectionId, modelId: item.modelId,
               kind: "image", formats: [...item.profile.formats], supportsEdit: item.profile.supportsEdit,
-              imageProfile: item.profile, defaults: item.defaults, routing: cur?.routing,
-              lastGeneratedAt: sameConn ? cur?.lastGeneratedAt : undefined,
+              imageProfile: item.profile, defaults: item.defaults, routing: cur?.routing, lastGeneratedAt: sameConn ? cur?.lastGeneratedAt : undefined,
             }, cur, now, sameConn ? cur!.status : "unverified");
             changed = true;
           }

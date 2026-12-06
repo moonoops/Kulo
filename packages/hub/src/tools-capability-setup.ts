@@ -4,7 +4,7 @@ import { getOrThrow } from "@earendil-works/pi-durable/env";
 import { arr, num, oneOf, opt, str, type Properties } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import type { KuloCapabilities } from "./capabilities.js";
-import { kset, safeInt, vals } from "./capability-helpers.js";
+import { assertAllowedKeys, checkInt, kset, parseSafeJsonObject, safeInt, vals } from "./capability-helpers.js";
 import {
   defineJsonTool, jsonToolResult, optBool, optNum, optStr, optStrArr,
   rawToolResult, reqStr, safeJsonParse, strEnum, toolErrorResult, toolObj,
@@ -43,7 +43,10 @@ export interface AppearanceCustomizationHost {
 const CFG_KEYS = kset("id name adapter baseUrl modelId browserEnvId profileRef credentialProviderId enabled isDefault allowTaskGeneration maxOutputs imageProfile defaults routing customAdapter");
 const CUSTOM_IMG = {
   adapter: "custom-image",
-  imageProfile: { formats: ["png"], supportsEdit: false, maxReferences: 0, parameters: [{ key: "steps", label: "Steps", type: "number", minimum: 1, maximum: 100, default: 20 }] },
+  imageProfile: {
+    formats: ["png"], supportsEdit: false, maxReferences: 0,
+    parameters: [{ key: "steps", label: "Steps", type: "number", minimum: 1, maximum: 100, default: 20 }],
+  },
   defaults: { format: "png", count: 1, custom: { steps: 20 } },
   customAdapter: {
     auth: { type: "bearer" },
@@ -51,82 +54,77 @@ const CUSTOM_IMG = {
     response: { imagesPath: "data", base64Path: "b64_json" },
   },
   placeholders: ["{{model}}", "{{prompt}}", "{{references}}", "{{parameters.field}}", "{{parameters.custom.field}}"],
-  asyncPoll: { path: "jobs/{{jobId}}", idPath: "id", statusPath: "status", completeValues: ["completed"], failedValues: ["failed"], intervalMs: 5000 },
+  asyncPoll: {
+    path: "jobs/{{jobId}}", idPath: "id", statusPath: "status",
+    completeValues: ["completed"], failedValues: ["failed"], intervalMs: 5000,
+  },
   outputOrigins: "Optional HTTPS CDN origins (never forwards credentials).",
 };
-const IMG_IO = { input: "text, reference images", output: "image" };
 const ADAPTERS = [
-  { id: "openai-image", baseUrl: "https://api.openai.com/v1", ...IMG_IO },
-  { id: "gemini-image", baseUrl: "https://generativelanguage.googleapis.com/v1beta", ...IMG_IO },
-  { id: "vertex-image", baseUrl: "https://aiplatform.googleapis.com/v1", ...IMG_IO },
+  { id: "openai-image", baseUrl: "https://api.openai.com/v1", input: "text, reference images", output: "image" },
+  { id: "gemini-image", baseUrl: "https://generativelanguage.googleapis.com/v1beta", input: "text, reference images", output: "image" },
+  { id: "vertex-image", baseUrl: "https://aiplatform.googleapis.com/v1", input: "text, reference images", output: "image" },
   { id: "flow-browser", modelId: "auto", input: "text", output: "subscription web video", billing: "Flow membership credits only" },
 ];
 const LABELS = { remove: "移除能力", check: "检查能力连接", enable: "启用能力", disable: "停用能力" } as const;
-const prefs = ({ name, enabled, allowTaskGeneration, maxOutputs }: P.CapabilityRecord) => ({ name, enabled, allowTaskGeneration, maxOutputs });
-const defMap = (caps: P.CapabilityRecord[]) => Object.fromEntries([...caps].sort((a, b) => a.id.localeCompare(b.id)).map((c) => [c.id, c.isDefault]));
+const prefs = ({ name, enabled, allowTaskGeneration, maxOutputs }: P.CapabilityRecord) =>
+  ({ name, enabled, allowTaskGeneration, maxOutputs });
+const defMap = (caps: P.CapabilityRecord[]) =>
+  Object.fromEntries([...caps].sort((a, b) => a.id.localeCompare(b.id)).map((c) => [c.id, c.isDefault]));
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 async function withCtrl<T>(
-  api: Parameters<typeof resolveDeferredAddTools<Context>>[0], c: Context, names: readonly string[] | undefined, val: T, raw = false,
+  api: Parameters<typeof resolveDeferredAddTools<Context>>[0], c: Context, names: readonly string[] | undefined, val: T,
 ) {
   const addTools = names?.length ? await resolveDeferredAddTools(api, c, names) : [];
-  const res = jsonToolResult(val, addTools.length ? { control: { addTools } } : undefined);
-  return raw ? rawToolResult(res) : res;
+  return addTools.length ? rawToolResult(jsonToolResult(val, { control: { addTools } })) : val;
 }
 
 export function createCapabilitySetupExtension(get: () => SetupHost) {
   const ctx = () => get().settingsAssistant.capabilityContext();
   const snapDoc = () => get().harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
   const memUndo = async (id: string) => (await snapDoc())?.actions.find((a) => a.view.id === id)?.workspaceUndoBefore;
-  const obs = async () => {
-    const o = (await snapDoc())?.observedWorkspace;
-    if (!o) throw new Error("请先读取能力与技能目录再修改。");
-    return o;
-  };
+  const obs = async () => (await snapDoc())?.observedWorkspace ?? (() => {
+    throw new Error("请先读取能力与技能目录再修改。");
+  })();
   const act = (...args: Parameters<SettingsAssistant["workspaceAction"]>) => get().settingsAssistant.workspaceAction(...args);
 
-  const capUndo = async (id: string, expRev: number, cmdId: string): Promise<WorkspaceUndoSupport> => {
-    const [mem, snap] = await Promise.all([memUndo(cmdId), get().capabilities.snapshot()]);
-    const cap = snap.capabilities.find((c) => c.id === id), keep = mem?.kind === "capability" && mem.capability.id === id;
-    if (!keep && (!cap || cap.revision !== expRev)) throw new Error("能力已更新，请重新读取后修改。");
-    return {
-      before: keep ? mem : {
-        kind: "capability", defaults: defMap(snap.capabilities),
-        capability: { id, revision: cap!.revision, connectionId: cap!.connectionId, modelId: cap!.modelId, kind: cap!.kind, isDefault: cap!.isDefault, ...prefs(cap!) },
-      },
-      complete: async (before, value) => {
-        if (before.kind !== "capability" || !isRecord(value)) return undefined;
-        const ret = ("capability" in value ? value.capability : value) as P.CapabilityRecord;
-        const cur = await get().capabilities.snapshot(), saved = cur.capabilities.find((c) => c.id === before.capability.id);
-        const orig = prefs(before.capability as P.CapabilityRecord);
-        if (
-          !saved || ret.id !== saved.id || saved.revision !== ret.revision || saved.revision !== before.capability.revision + 1
-          || saved.connectionId !== before.capability.connectionId || saved.modelId !== before.capability.modelId
-          || !same(defMap(cur.capabilities), before.defaults) || same(prefs(saved), orig)
-        ) return undefined;
-        return { kind: "capability-restore", id: saved.id, commandId: "", expectedRevision: saved.revision, expectedWorkspaceRevision: cur.revision, connectionId: saved.connectionId, modelId: saved.modelId, values: orig };
-      },
-    };
-  };
-
-  const skillUndo = async (id: string, expRev: number, cmdId: string): Promise<WorkspaceUndoSupport | undefined> => {
-    const [mem, snap] = await Promise.all([memUndo(cmdId), get().skills.snapshot()]);
-    const sk = snap.skills.find((s) => s.id === id), keep = mem?.kind === "skill" && mem.id === id;
-    if (!keep) {
-      if (snap.revision !== expRev) throw new Error("Skill 目录已更新，请重新读取后修改。");
-      if (!sk) return undefined;
+  const makeUndo = async (
+    kind: "capability" | "skill", id: string, expRev: number, cmdId: string,
+  ): Promise<WorkspaceUndoSupport | undefined> => {
+    const mem = await memUndo(cmdId);
+    if (kind === "capability") {
+      const snap = await get().capabilities.snapshot(), cap = snap.capabilities.find((c) => c.id === id);
+      const keep = mem?.kind === "capability" && mem.capability.id === id;
+      if (!keep && (!cap || cap.revision !== expRev)) throw new Error("能力已更新，请重新读取后修改。");
+      return {
+        before: keep ? mem : { kind: "capability", defaults: defMap(snap.capabilities), capability: { id, revision: cap!.revision, connectionId: cap!.connectionId, modelId: cap!.modelId, kind: cap!.kind, isDefault: cap!.isDefault, ...prefs(cap!) } },
+        complete: async (before, value) => {
+          if (before.kind !== "capability" || !isRecord(value)) return undefined;
+          const ret = ("capability" in value ? value.capability : value) as P.CapabilityRecord;
+          const cur = await get().capabilities.snapshot(), saved = cur.capabilities.find((c) => c.id === before.capability.id), orig = prefs(before.capability as P.CapabilityRecord);
+          return !saved || ret.id !== saved.id || saved.revision !== ret.revision || saved.revision !== before.capability.revision + 1 || saved.connectionId !== before.capability.connectionId || saved.modelId !== before.capability.modelId || !same(defMap(cur.capabilities), before.defaults) || same(prefs(saved), orig)
+            ? undefined : { kind: "capability-restore", id: saved.id, commandId: "", expectedRevision: saved.revision, expectedWorkspaceRevision: cur.revision, connectionId: saved.connectionId, modelId: saved.modelId, values: orig };
+        },
+      };
     }
+    const snap = await get().skills.snapshot(), sk = snap.skills.find((s) => s.id === id), keep = mem?.kind === "skill" && mem.id === id;
+    if (!keep && snap.revision !== expRev) throw new Error("Skill 目录已更新，请重新读取后修改。");
+    if (!keep && !sk) return undefined;
     return {
       before: keep ? mem : { kind: "skill", id, enabled: sk!.enabled, version: sk!.version, audiences: [...sk!.audiences], catalogRevision: snap.revision },
       complete: async (before, value) => {
         if (before.kind !== "skill" || !isRecord(value) || value.revision !== before.catalogRevision + 1) return undefined;
         const cur = await get().skills.snapshot(), saved = cur.skills.find((s) => s.id === before.id);
-        if (!saved || cur.revision !== value.revision || saved.version !== before.version || !same(saved.audiences, before.audiences) || saved.enabled === before.enabled) return undefined;
-        return { kind: "skill-enabled", id: saved.id, commandId: "", expectedRevision: cur.revision, enabled: before.enabled };
+        return !saved || cur.revision !== value.revision || saved.version !== before.version || !same(saved.audiences, before.audiences) || saved.enabled === before.enabled
+          ? undefined : { kind: "skill-enabled", id: saved.id, commandId: "", expectedRevision: cur.revision, enabled: before.enabled };
       },
     };
   };
 
+  const failErr = (msg: string): never => {
+    throw new Error(msg);
+  };
   const readCatalog = async () => {
     const h = get(), snap = await h.getCapabilitiesSnapshot((await ctx()).clientId);
     await h.harness.commit(async (tx) => {
@@ -170,24 +168,21 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
       return get().skills.readSystemGuide("capability-setup");
     }, { tag: false })],
     tools: [
-      tool(
-        "kulo_capabilities_read",
-        "Read capabilities, connections, Skills, inputs, devices, projects, and `credentialProviders`.",
-        {},
-        async (_a, api, c) => withCtrl(api, c, [
-          "kulo_capability_manage", "kulo_capability_input", "kulo_skill_manage",
-          "kulo_image_models_discover", "kulo_image_models_import", "kulo_image_routing",
-        ], await readCatalog(), true),
-      ),
-      tool("kulo_capability_configure", "Add/update a media capability (`config` JSON, never raw keys; pass same-origin `credentialProviderId` or `null`).", { config: reqStr() },
+      tool("kulo_capabilities_read", "Read capabilities, connections, Skills, inputs, devices, projects, and `credentialProviders`.", {},
+        async (_a, api, c) => withCtrl(
+          api, c,
+          ["kulo_capability_manage", "kulo_capability_input", "kulo_skill_manage", "kulo_image_models_discover", "kulo_image_models_import", "kulo_image_routing"],
+          await readCatalog(),
+        )),
+      tool("kulo_capability_configure",
+        "Add/update media capability (`config` JSON; never raw keys; pass same-origin `credentialProviderId` or `null`).", { config: reqStr() },
         async ({ config }, api) => {
           await ctx();
-          if (config.length > 48_000) throw new Error("配置过长。");
-          const val = JSON.parse(config) as Record<string, unknown>;
-          if (!isRecord(val) || Object.keys(val).some((k) => !CFG_KEYS.has(k))) throw new Error("配置字段无效；凭证必须使用专用输入。");
+          const val = parseSafeJsonObject(config, 48_000, () => failErr("配置无效或过长。"), false);
+          assertAllowedKeys(val, CFG_KEYS, () => failErr("配置字段无效；凭证必须使用专用输入。"));
           const prev = await obs(), id = typeof val.id === "string" ? val.id : undefined;
           if (id && prev.capabilities[id] === undefined) throw new Error("请先读取目标能力。");
-          const undo = id ? await capUndo(id, prev.capabilities[id]!, api.callId) : undefined;
+          const undo = id ? await makeUndo("capability", id, prev.capabilities[id]!, api.callId) : undefined;
           const expectedRevision = undo?.before.kind === "capability" ? undo.before.capability.revision : id ? prev.capabilities[id] : undefined;
           return act(api.callId, id ? "更新能力" : "添加能力", [String(val.name ?? "能力")], async () => {
             const client = await ctx(), h = get();
@@ -198,37 +193,39 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
               });
               return h.imageConfiguration.saveDraft({ clientId: client.clientId, expectedRevision: draft.revision, commandId: api.callId });
             }
-            const saved = await h.capabilities.configure({ ...val, commandId: api.callId, ...(id ? { expectedRevision } : {}) } as P.CapabilityConfigurationInput);
-            const conn = await h.capabilities.connection(saved.connectionId);
-            const needs = conn.adapter === "flow-browser" ? saved.status !== "ready" : !conn.hasCredential;
-            const input = needs ? await h.capabilities.requestInput(saved.id, conn.adapter === "flow-browser" ? "browser" : "secret", client.clientId) : undefined;
+            const saved = await h.capabilities.configure({
+              ...val, commandId: api.callId, ...(id ? { expectedRevision } : {}),
+            } as P.CapabilityConfigurationInput);
+            const input = saved.status !== "ready" ? await h.capabilities.requestInput(saved.id, "browser", client.clientId) : undefined;
             return { capability: saved, ...(input ? { input } : {}) };
           }, undefined, undo);
         }),
-      tool("kulo_image_models_discover", "Discover candidate image models from reusable API connections. 关键词：探测图像模型 发现画图模型列表", { provider_ids: optStrArr() },
-        async ({ provider_ids }, api, c) => withCtrl(api, c, ["kulo_image_models_import"], await get().imageConfiguration.discover((await ctx()).clientId, provider_ids), true), true),
-      tool("kulo_image_models_import", "Import selected candidate image models. 关键词：导入生图模型 添加选中图片模型", { discovery_id: reqStr(), candidate_ids: arr(str()), allow_task_generation: optBool() },
+      tool("kulo_image_models_discover", "Discover candidate image models from reusable API connections. 关键词：探测图像模型 发现画图模型列表",
+        { provider_ids: optStrArr() },
+        async ({ provider_ids }, api, c) => withCtrl(api, c, ["kulo_image_models_import"], await get().imageConfiguration.discover((await ctx()).clientId, provider_ids)), true),
+      tool("kulo_image_models_import", "Import selected candidate image models. 关键词：导入生图模型 添加选中图片模型",
+        { discovery_id: reqStr(), candidate_ids: arr(str()), allow_task_generation: optBool() },
         async ({ discovery_id, candidate_ids, allow_task_generation }, api) => {
           const client = await ctx();
-          return act(api.callId, "添加图像模型", candidate_ids, () =>
-            get().imageConfiguration.importModels({ clientId: client.clientId, discoveryId: discovery_id, candidateIds: candidate_ids, commandId: api.callId, allowTaskGeneration: allow_task_generation }));
+          return act(api.callId, "添加图像模型", candidate_ids, () => get().imageConfiguration.importModels({
+            clientId: client.clientId, discoveryId: discovery_id, candidateIds: candidate_ids,
+            commandId: api.callId, allowTaskGeneration: allow_task_generation,
+          }));
         }, true),
-      tool("kulo_image_draft", "Update, save, or discard the shared UI image configuration draft.", { action: strEnum(["update", "save", "discard"]), config: optStr(), expected_revision: optNum() },
+      tool("kulo_image_draft", "Update, save, or discard shared UI image configuration draft.",
+        { action: strEnum(["update", "save", "discard"]), config: optStr(), expected_revision: optNum() },
         async ({ action, config, expected_revision }, api) => {
           const client = await ctx(), h = get(), expectedRevision = expected_revision ?? (await obs()).imageDraftRevision ?? 0;
           if (action === "update") {
-            if (!config || config.length > 48_000) throw new Error("请提供有效的图像配置草稿。");
-            const draft = await h.imageConfiguration.updateDraft({ clientId: client.clientId, config: JSON.parse(config) as P.ImageCapabilityConfiguration, expectedRevision });
+            const parsed = parseSafeJsonObject(config, 48_000, () => failErr("请提供有效的图像配置草稿。"), false) as unknown as P.ImageCapabilityConfiguration;
+            const draft = await h.imageConfiguration.updateDraft({ clientId: client.clientId, config: parsed, expectedRevision });
             await h.harness.commit(async (tx) => {
               const st = await tx.doc(SettingsAssistantDoc);
               if (st.observedWorkspace) st.observedWorkspace.imageDraftRevision = draft.revision;
             }, BACKGROUND_CONTEXT);
             return draft;
           }
-          if (action === "discard") {
-            await h.imageConfiguration.discardDraft(client.clientId, expectedRevision);
-            return { discarded: true };
-          }
+          if (action === "discard") return (await h.imageConfiguration.discardDraft(client.clientId, expectedRevision), { discarded: true });
           return act(api.callId, "保存图像配置", [], () => h.imageConfiguration.saveDraft({ clientId: client.clientId, expectedRevision, commandId: api.callId }));
         }),
       tool("kulo_image_routing", "Configure automatic multi-model image routing rules. 关键词：图像路由规则 多模型选型偏好", { settings: reqStr() },
@@ -236,34 +233,41 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
           await ctx();
           if (settings.length > 16_000) throw new Error("图像调用规则过长。");
           const view = await obs();
-          return act(api.callId, "修改图像调用规则", [], () =>
-            get().capabilities.configureRouting({ settings: JSON.parse(settings) as P.ImageRoutingSettings, expectedRevision: view.capabilityRevision, commandId: api.callId }));
+          return act(api.callId, "修改图像调用规则", [], () => get().capabilities.configureRouting({
+            settings: JSON.parse(settings) as P.ImageRoutingSettings,
+            expectedRevision: view.capabilityRevision, commandId: api.callId,
+          }));
         }, true),
-      tool("kulo_capability_manage", "Check, enable, disable, or propose removing a capability. 关键词：启用停用删除生图能力 测试连接", { id: reqStr(), action: strEnum(["check", "enable", "disable", "remove"]) },
+      tool("kulo_capability_manage", "Check, enable, disable, or propose removing a capability. 关键词：启用停用删除生图能力 测试连接",
+        { id: reqStr(), action: strEnum(["check", "enable", "disable", "remove"]) },
         async ({ id, action }, api) => {
           const client = await ctx(), rev = (await obs()).capabilities[id];
           if (rev === undefined) throw new Error("请先读取目标能力。");
-          const undo = action === "enable" || action === "disable" ? await capUndo(id, rev, api.callId) : undefined;
+          const undo = action === "enable" || action === "disable" ? await makeUndo("capability", id, rev, api.callId) : undefined;
           const expectedRevision = undo?.before.kind === "capability" ? undo.before.capability.revision : rev;
           return act(
             api.callId, LABELS[action as keyof typeof LABELS], [id],
             () => action === "check" ? get().capabilities.check(id, client.clientId) : get().capabilities.setEnabled(id, action === "enable", expectedRevision, api.callId),
-            action === "remove" ? { kind: "capability-remove", id, expectedRevision: rev, commandId: api.callId } : undefined, undo,
+            action === "remove" ? { kind: "capability-remove", id, expectedRevision: rev, commandId: api.callId } : undefined,
+            undo,
           );
         }, true),
-      tool("kulo_capability_input", "Request in-chat `secret` or `browser` Flow input. 关键词：输入能力密钥 登录Flow浏览器", { id: reqStr(), kind: strEnum(["secret", "browser"]) },
+      tool("kulo_capability_input", "Request in-chat `secret` or `browser` Flow input. 关键词：输入能力密钥 登录Flow浏览器",
+        { id: reqStr(), kind: strEnum(["secret", "browser"]) },
         async ({ id, kind }) => get().capabilities.requestInput(id, kind, (await ctx()).clientId), true),
       tool("kulo_skill_manage", "Manage Skills (`import`, `enable`, `disable`, `update`, `rollback`, `remove`). 关键词：导入管理技能 启用停用删除Skill",
         { action: strEnum(["import", "enable", "disable", "update", "rollback", "remove"]), id: optStr(), source: optStr(), audiences: opt(arr(oneOf(["settings", "chat", "worker"]))) },
         async (args, api) => {
           await ctx();
           const view = await obs();
-          const undo = (args.action === "enable" || args.action === "disable") && args.id && args.audiences === undefined ? await skillUndo(args.id, view.skillRevision, api.callId) : undefined;
+          const undo = (args.action === "enable" || args.action === "disable") && args.id && args.audiences === undefined
+            ? await makeUndo("skill", args.id, view.skillRevision, api.callId) : undefined;
           const expectedRevision = undo?.before.kind === "skill" ? undo.before.catalogRevision : view.skillRevision;
           return act(
             api.callId, "管理 Skill", [args.action, args.id ?? "导入 Skill"],
             () => get().skills.manage({ ...args, audiences: args.audiences as P.SkillAudience[] | undefined, expectedRevision, commandId: api.callId }),
-            args.action === "remove" && args.id ? { kind: "skill-remove", id: args.id, expectedRevision: view.skillRevision, commandId: api.callId } : undefined, undo,
+            args.action === "remove" && args.id ? { kind: "skill-remove", id: args.id, expectedRevision: view.skillRevision, commandId: api.callId } : undefined,
+            undo,
           );
         }, true),
     ],
@@ -301,9 +305,10 @@ function badCust(msg: string): never {
 }
 function parseCustReq(action: (typeof CUST_ACTIONS)[number], raw?: string): Record<string, unknown> {
   if (!Object.hasOwn(CUST_FIELDS, action) || (raw !== undefined && (typeof raw !== "string" || Buffer.byteLength(raw) > 2 * 1024 * 1024))) badCust("定制请求无效或过大。");
-  const val = safeJsonParse<unknown>(raw ?? "{}", () => badCust("定制参数必须是 JSON 对象。"));
-  const spec = CUST_FIELDS[action], allowed = new Set([...spec.req, ...(spec.opt ?? [])]);
-  if (!isRecord(val) || Object.keys(val).some((k) => !allowed.has(k))) badCust("定制参数包含无效字段。");
+  const spec = CUST_FIELDS[action], val = assertAllowedKeys(
+    safeJsonParse<unknown>(raw ?? "{}", () => badCust("定制参数必须是 JSON 对象。")),
+    new Set([...spec.req, ...(spec.opt ?? [])]), () => badCust("定制参数包含无效字段。"),
+  );
   for (const f of spec.req) {
     if (f === "content" && action === "write") {
       if (val[f] !== null && typeof val[f] !== "string") badCust("源码内容必须是文本，删除时使用 null。");
@@ -338,11 +343,11 @@ export const createCustomizationToolsExtension = (host: CustomizationToolsHost) 
         );
       },
     }),
-    defineTool({
+    defineJsonTool({
       name: "kulo_official_update", deferred: true, replay: "safe",
       description: "Stage an official Kulo release update from the host's configured trusted source while preserving validated customizations. 关键词：检查官方更新 升级软件版本 安装新版本",
       parameters: toolObj({}),
-      execute: async (_a, api) => jsonToolResult(await (await host.service()).installOfficial(undefined, await host.caller(api))),
+      execute: async (_a, api) => (await host.service()).installOfficial(undefined, await host.caller(api)),
     }),
   ],
 });
@@ -451,23 +456,26 @@ export function createSkillToolsExtension(opts: SkillToolsOptions) {
     name: "kulo-skills",
     sections: [section("kulo_skills", (api, ctx) => renderSkills(api, ctx))],
     tools: [
-      defineTool({
+      defineJsonTool({
         name: "kulo_skill_read", replay: "safe",
         description: "Read a Skill's `SKILL.md` (default) or bundled reference resource within the current Agent's audience and eligibility.",
         parameters: toolObj({ id: reqStr(), resource: optStr(), version: optStr() }),
-        execute: async (args, api, ctx) => {
-          const audience = await opts.audience(api), rt = await skillRuntime(opts, audience, args.id, api, ctx), res = args.resource ?? "SKILL.md";
-          const mount = audience === "worker" ? ["kulo_skill_materialize"] : audience === "chat" && args.id === "diagram-design" ? ["kulo_ui_diagram"] : [];
-          const addTools = mount.length ? await resolveDeferredAddTools(api, ctx, mount) : [];
-          try {
-            return { output: [{ type: "text" as const, text: await opts.get().read(args.id, res, audience, args.version, rt) }], ...(addTools.length ? { control: { addTools } } : {}) };
-          } catch (err) {
-            if (audience === "settings" && args.id !== "diagram-design" && err instanceof SkillError && err.status === 403) {
-              return { output: [{ type: "text" as const, text: await opts.get().read(args.id, res, "chat", args.version, await skillRuntime(opts, "chat", args.id, api, ctx)) }] };
-            }
-            throw err;
+      execute: async (args, api, ctx) => {
+        const audience = await opts.audience(api), rt = await skillRuntime(opts, audience, args.id, api, ctx), res = args.resource ?? "SKILL.md";
+        const mount = audience === "worker" ? ["kulo_skill_materialize"] : audience === "chat" && args.id === "diagram-design" ? ["kulo_ui_diagram"] : [];
+        const addTools = mount.length ? await resolveDeferredAddTools(api, ctx, mount) : [];
+        const ctrl = addTools.length ? { control: { addTools } } : undefined;
+        const textOut = async (aud: P.SkillAudience, runtime: SkillRuntimeContext | undefined, withCtrl = false) =>
+          rawToolResult({ output: [{ type: "text" as const, text: await opts.get().read(args.id, res, aud, args.version, runtime) }], ...(withCtrl ? ctrl : undefined) });
+        try {
+          return await textOut(audience, rt, true);
+        } catch (err) {
+          if (audience === "settings" && args.id !== "diagram-design" && err instanceof SkillError && err.status === 403) {
+            return await textOut("chat", await skillRuntime(opts, "chat", args.id, api, ctx));
           }
-        },
+          throw err;
+        }
+      },
       }),
       defineJsonTool({
         name: "kulo_skill_materialize", deferred: true, replay: "safe",
@@ -501,103 +509,55 @@ async function activeTopic(api: ToolExecutionApi, ctx: Context) {
 }
 
 export function createProjectToolsExtension(c: ProjectController) {
-  const tool = <Props extends Properties>(
-    name: string, replay: "safe" | "unsafe", description: string, props: Props,
-    exec: (args: any, ctx: Context, topicId?: string) => Promise<unknown>, opts?: { addTools?: readonly string[]; requireTopic?: boolean },
-  ) => defineTool({
-    name, replay, deferred: true, description, parameters: toolObj(props),
-    execute: async (args, api, ctx) => {
-      const auth = await activeTopic(api, ctx);
-      if (!auth.ok || (opts?.requireTopic && !auth.topicId)) return toolErrorResult("只有主脑可以管理项目和检索项目会话。");
-      try {
-        return await withCtrl(api, ctx, opts?.addTools, await exec(args, ctx, auth.topicId)) as ReturnType<typeof jsonToolResult>;
-      } catch (e) {
-        if (!(e instanceof ProjectError)) throw e;
-        return toolErrorResult({ error: e.message, code: e.code, details: e.details });
-      }
-    },
-  });
-
+  type Spec = readonly [
+    string, "safe" | "unsafe", string, Properties,
+    (args: any, ctx: Context, topicId?: string) => Promise<unknown>,
+    { addTools?: readonly string[]; requireTopic?: boolean }?,
+  ];
+  const specs: Spec[] = [
+    ["kulo_projects", "safe", "List projects, bound devices, workspaces, and availability (`include_deleted=true` to restore). 关键词：项目列表 查看项目 已归档项目 工作目录",
+      { include_deleted: optBool() }, (a, ctx) => c.listProjects(ctx, a.include_deleted),
+      { addTools: ["kulo_project_conversations", "kulo_project_history", "kulo_project_update", "kulo_project_create"] }],
+    ["kulo_project_conversations", "safe", "List conversations (`project_id`, `ordinary_only=true`, or omit both; `include_deleted=true` to restore). 关键词：对话列表 话题列表 项目会话 查看已删会话",
+      { project_id: optStr(), ordinary_only: optBool(), include_deleted: optBool() },
+      (a, ctx) => {
+        if (a.project_id && a.ordinary_only) throw new ProjectError(400, "invalid_project", "project_id 与 ordinary_only 不能同时设置。");
+        return c.listProjectTopics(a.project_id ?? (a.ordinary_only ? null : undefined), ctx, a.include_deleted);
+      }],
+    ["kulo_project_create", "safe", "Link or create a project directory on user request (explicit `device_id`/`workspace_dir`; reuse `command_id`). 关键词：新建项目 创建项目 关联目录 绑定工程",
+      { command_id: reqStr(), name: reqStr(), device_id: reqStr(), workspace_dir: reqStr(), create_directory: optBool() },
+      (a, ctx) => c.createProject({ commandId: a.command_id, name: a.name, deviceId: a.device_id, workspaceDir: a.workspace_dir, createDirectory: a.create_directory }, ctx)],
+    ["kulo_project_update", "unsafe", "Update project name, notes, or device/workspace binding (settle active tasks first). 关键词：修改项目 更新项目 备注 切换项目目录",
+      { project_id: reqStr(), expected_revision: num(), name: optStr(), notes: optStr(), device_id: optStr(), workspace_dir: optStr() },
+      (a, ctx) => c.patchProject(a.project_id, { expectedRevision: a.expected_revision, name: a.name, notes: a.notes, deviceId: a.device_id, workspaceDir: a.workspace_dir }, ctx)],
+    ["kulo_project_delete", "unsafe", "Soft-delete a project and its conversations (`stop_tasks=true` after user agrees; preserves disk). 关键词：删除项目 移除项目 归档项目",
+      { project_id: reqStr(), stop_tasks: optBool() }, (a, ctx) => c.deleteProject(a.project_id, { stopTasks: a.stop_tasks }, ctx)],
+    ["kulo_project_restore", "unsafe", "Restore a soft-deleted project and its hidden conversations. 关键词：恢复项目 还原已删除项目",
+      { project_id: reqStr() }, (a, ctx) => c.restoreProject(a.project_id, ctx)],
+    ["kulo_conversation_rename", "unsafe", "Rename the active conversation title on user request. 关键词：重命名对话 修改标题 话题改名 会话名称",
+      { title: str({ minLength: 1, maxLength: 120 }) },
+      async (a, ctx, topicId) => {
+        const t = a.title.trim();
+        if (!t) throw new ProjectError(400, "invalid_topic", "会话名称无效。");
+        return c.renameProjectTopic(topicId!, t, ctx);
+      }, { requireTopic: true }],
+    ["kulo_conversation_move", "unsafe", "Move `topic_id` to `project_id` or ungrouped topics when omitted (settle active tasks first). 关键词：移动对话 归入项目 移出项目 整理话题",
+      { topic_id: reqStr(), project_id: optStr() }, (a, ctx) => c.moveProjectTopic(a.topic_id, a.project_id || null, ctx)],
+    ["kulo_conversation_restore", "unsafe", "Restore a soft-deleted conversation (`topic_id`) without restarting old tasks. 关键词：恢复对话 还原话题 找回已删会话",
+      { topic_id: reqStr() }, (a, ctx) => c.restoreProjectTopic(a.topic_id, ctx)],
+    ["kulo_project_history", "safe", "Search messages across other active conversations in `project_id`. 关键词：项目历史检索 搜索项目聊天记录 跨话题查找",
+      { project_id: reqStr(), query: reqStr() }, (a, ctx) => c.searchProjectHistory(a.project_id, a.query, ctx)],
+  ];
   return defineExtension({
     name: "kulo-projects",
-    tools: [
-      tool(
-        "kulo_projects", "safe",
-        "List projects, bound devices, workspaces, and availability (`include_deleted=true` to find/restore deleted projects). "
-        + "关键词：项目列表 查看项目 已归档项目 工作目录",
-        { include_deleted: optBool() }, (a, ctx) => c.listProjects(ctx, a.include_deleted),
-        { addTools: ["kulo_project_conversations", "kulo_project_history", "kulo_project_update", "kulo_project_create"] },
-      ),
-      tool(
-        "kulo_project_conversations", "safe",
-        "List conversations (`project_id`, `ordinary_only=true`, or omit both for all; pass `include_deleted=true` before restoring). "
-        + "关键词：对话列表 话题列表 项目会话 查看已删会话",
-        { project_id: optStr(), ordinary_only: optBool(), include_deleted: optBool() },
-        (a, ctx) => {
-          if (a.project_id && a.ordinary_only) throw new ProjectError(400, "invalid_project", "project_id 与 ordinary_only 不能同时设置。");
-          return c.listProjectTopics(a.project_id ?? (a.ordinary_only ? null : undefined), ctx, a.include_deleted);
-        },
-      ),
-      tool(
-        "kulo_project_create", "safe",
-        "Link or create a project directory on explicit user request (`device_id` and `workspace_dir` must be explicit; reuse `command_id` on retry). "
-        + "关键词：新建项目 创建项目 关联目录 绑定工程",
-        { command_id: reqStr(), name: reqStr(), device_id: reqStr(), workspace_dir: reqStr(), create_directory: optBool() },
-        (a, ctx) => c.createProject({
-          commandId: a.command_id, name: a.name, deviceId: a.device_id,
-          workspaceDir: a.workspace_dir, createDirectory: a.create_directory,
-        }, ctx),
-      ),
-      tool(
-        "kulo_project_update", "unsafe",
-        "Update project name, notes, or explicitly requested device/workspace binding (settle unfinished tasks first). "
-        + "关键词：修改项目 更新项目 备注 切换项目目录",
-        { project_id: reqStr(), expected_revision: num(), name: optStr(), notes: optStr(), device_id: optStr(), workspace_dir: optStr() },
-        (a, ctx) => c.patchProject(a.project_id, {
-          expectedRevision: a.expected_revision, name: a.name, notes: a.notes,
-          deviceId: a.device_id, workspaceDir: a.workspace_dir,
-        }, ctx),
-      ),
-      tool(
-        "kulo_project_delete", "unsafe",
-        "Soft-delete a project and its conversations while preserving disk files (`stop_tasks=true` after user agrees). "
-        + "关键词：删除项目 移除项目 归档项目",
-        { project_id: reqStr(), stop_tasks: optBool() }, (a, ctx) => c.deleteProject(a.project_id, { stopTasks: a.stop_tasks }, ctx),
-      ),
-      tool(
-        "kulo_project_restore", "unsafe",
-        "Restore a soft-deleted project and conversations hidden with that deletion on explicit user request. "
-        + "关键词：恢复项目 还原已删除项目",
-        { project_id: reqStr() }, (a, ctx) => c.restoreProject(a.project_id, ctx),
-      ),
-      tool(
-        "kulo_conversation_rename", "unsafe",
-        "Rename the active conversation title on user request. 关键词：重命名对话 修改标题 话题改名 会话名称",
-        { title: str({ minLength: 1, maxLength: 120 }) },
-        async (a, ctx, topicId) => {
-          const t = a.title.trim();
-          if (!t) throw new ProjectError(400, "invalid_topic", "会话名称无效。");
-          return c.renameProjectTopic(topicId!, t, ctx);
-        }, { requireTopic: true },
-      ),
-      tool(
-        "kulo_conversation_move", "unsafe",
-        "Move a conversation (`topic_id`) to `project_id` or back to ungrouped topics when omitted (settle unfinished tasks first). "
-        + "关键词：移动对话 归入项目 移出项目 整理话题",
-        { topic_id: reqStr(), project_id: optStr() }, (a, ctx) => c.moveProjectTopic(a.topic_id, a.project_id || null, ctx),
-      ),
-      tool(
-        "kulo_conversation_restore", "unsafe",
-        "Restore a soft-deleted conversation (`topic_id`) without restarting old tasks. "
-        + "关键词：恢复对话 还原话题 找回已删会话",
-        { topic_id: reqStr() }, (a, ctx) => c.restoreProjectTopic(a.topic_id, ctx),
-      ),
-      tool(
-        "kulo_project_history", "safe",
-        "Search user/assistant messages across other active conversations in `project_id` on demand. "
-        + "关键词：项目历史检索 搜索项目聊天记录 跨话题查找",
-        { project_id: reqStr(), query: reqStr() }, (a, ctx) => c.searchProjectHistory(a.project_id, a.query, ctx),
-      ),
-    ],
+    tools: specs.map(([name, replay, description, props, exec, opts]) => defineJsonTool({
+      name, replay, deferred: true, description, parameters: toolObj(props),
+      guard: async (api, ctx) => {
+        const auth = await activeTopic(api, ctx);
+        return !auth.ok || (opts?.requireTopic && !auth.topicId) ? "只有主脑可以管理项目和检索项目会话。" : undefined;
+      },
+      catchError: (e) => e instanceof ProjectError ? toolErrorResult({ error: e.message, code: e.code, details: e.details }) : undefined,
+      execute: async (args, api, ctx) => withCtrl(api, ctx, opts?.addTools, await exec(args, ctx, (await activeTopic(api, ctx)).topicId)),
+    })),
   });
 }

@@ -8,8 +8,9 @@ import { validateReleaseManifest, verifyRelease, type RecoveryReleaseManifest } 
 import { isKuloHttpError } from "./core/errors.js";
 import { readBoundedResponseText } from "./core/http-client.js";
 import { isRecord } from "./core/validation.js";
+import { cleanupOwnedDirs } from "./archive-source-installer.js";
 import {
-  assertRegularDir, canonicalJson, isErrCode, isPidAlive, mkdirPrivate, own,
+  assertRegularDir, canonicalJson, combineAbortSignal, isErrCode, isPidAlive, mkdirPrivate, own,
   parseUrlNoAuth, readNoFollowFileSync, rmSafe, safeInt, writePrivateFile,
 } from "./capability-helpers.js";
 import {
@@ -20,9 +21,9 @@ import {
 export interface SignedCustomizationUpdate { formatVersion: 1; keyId: string; manifest: RecoveryReleaseManifest; signature: string }
 type WebStream = import("node:stream/web").ReadableStream<Uint8Array>;
 const MAX_DESC = 32 * 1024 * 1024;
-const err = (code: string, msg: string, status = 409): never => {
+function err(code: string, msg: string, status = 409): never {
   throw new CustomizationError(code, msg, status);
-};
+}
 const regDir = (dir: string, code: string, msg: string) => assertRegularDir(dir, () => err(code, msg));
 const verifyFull = (root: string, manifest: RecoveryReleaseManifest) => verifyRelease(root, manifest, { full: true });
 const reqKeys = (keys: Readonly<Record<string, string>>) => {
@@ -75,7 +76,8 @@ export async function fetchSignedCustomizationUpdate(opts: {
   reqKeys(opts.trustedKeys);
   const feed = parseUrlNoAuth(opts.feedUrl, () => err("update_feed_invalid", "官方更新地址无效。"), { httpsOnly: true, allowLocalHttp: opts.allowLocalFeed });
   const dlCtrl = new AbortController();
-  const signal = AbortSignal.any([dlCtrl.signal, AbortSignal.timeout(15 * 60_000), ...(opts.signal ? [opts.signal] : [])]);
+  const baseSig = combineAbortSignal(opts.signal, 15 * 60_000)!;
+  const signal = AbortSignal.any([dlCtrl.signal, baseSig]);
   const request = async (url: URL) => {
     if (url.origin !== feed.origin) err("update_origin_changed", "更新资源与可信来源不一致。");
     const res = await opts.fetch(url, { method: "GET", redirect: "error", credentials: "omit", signal, headers: { Accept: "application/octet-stream, application/json" } });
@@ -160,38 +162,23 @@ export async function fetchSignedCustomizationUpdate(opts: {
 export async function cleanupManagedCustomizationUpdates(opts: {
   inboxRoot: string; ownerId: string; packageName?: string;
 }): Promise<number> {
-  let entries;
   try {
     await regDir(opts.inboxRoot, "update_inbox_invalid", "更新目录不可用。");
-    entries = await fs.readdir(opts.inboxRoot, { withFileTypes: true });
   } catch (e) {
     if (isErrCode(e, "ENOENT")) return 0;
     throw e;
   }
-  let removed = 0;
-  for (const e of entries) {
-    if (
-      (opts.packageName && e.name !== opts.packageName) || !e.isDirectory() || e.isSymbolicLink()
-      || !/^(?:\.download-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|update-release_[a-f0-9]{24})$/.test(e.name)
-    ) continue;
-    const root = path.join(opts.inboxRoot, e.name);
-    let raw: unknown;
-    try {
-      raw = JSON.parse(readNoFollowFileSync(path.join(root, ".kulo-owned-download.json"), {
-        maxSize: 2000, checkOwner: true,
-        onBad: () => {
-          throw new SyntaxError("skip");
-        },
-      }).toString("utf8"));
-    } catch (e2) {
-      if (isErrCode(e2, "ENOENT", "ELOOP") || e2 instanceof SyntaxError) continue;
-      throw e2;
-    }
-    if (!isRecord(raw) || raw.formatVersion !== 1 || raw.ownerId !== opts.ownerId || !safeInt(raw.ownerPid, 1) || (raw.ownerPid !== process.pid && isPidAlive(raw.ownerPid))) continue;
-    await fs.rm(root, { recursive: true });
-    removed++;
-  }
-  return removed;
+  return cleanupOwnedDirs(
+    opts.inboxRoot,
+    /^(?:\.download-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|update-release_[a-f0-9]{24})$/,
+    ".kulo-owned-download.json",
+    (raw) => raw.formatVersion === 1 && raw.ownerId === opts.ownerId && safeInt(raw.ownerPid, 1)
+      && (raw.ownerPid === process.pid || !isPidAlive(raw.ownerPid)),
+    {
+      ignoreEnoentRoot: true, checkOwner: true,
+      filterName: opts.packageName ? (name) => name === opts.packageName : undefined,
+    },
+  );
 }
 
 export async function mergeCustomizationChanges(opts: {

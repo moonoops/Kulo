@@ -13,8 +13,8 @@ import {
   type ExecutionTrustMode, type McpAppResourceCsp, type McpAppViewToolResult, type McpToolSummary,
 } from "@kulo/protocol";
 import { buildSafeMcpDiscoveryEnv } from "@kulo/env";
+import { PROTO_KEYS, raiseHttp } from "./capability-helpers.js";
 import type { ConnectionVault } from "./connections.js";
-import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import { buildAugmentedHostPath } from "./host-path.js";
 import { createMcpFetch, validateMcpTargetUrl } from "./mcp-fetch.js";
@@ -22,22 +22,19 @@ import { McpOAuthRefreshLockManager, createKuloMcpAuthProvider, createVaultMcpOA
 import { COMPOSIO_PRESET_ID, evaluateComposioCall, filterComposioTools, isComposioSessionMissingError } from "./composio-bridge.js";
 import { isBlockedMcpEnvKey, isMcpAggregatorConnection, isNonPublicMcpUrl } from "./mcp-presets.js";
 
-const DEFAULT_IDLE_MS = 5 * 60_000;
-const CALL_TIMEOUT_MS = 30_000;
-const MAX_MSG_BYTES = 4 * 1024 * 1024;
-const MAX_STORED_TOOLS = 200;
-const MAX_LIST_TOOLS_BYTES = 32 * 1024;
-const MAX_INLINE_IMG_BYTES = 64 * 1024;
-const MAX_STRUCT_DEPTH = 10;
-const MAX_STRUCT_NODES = 2_048;
+const DEFAULT_IDLE_MS = 5 * 60_000, CALL_TIMEOUT_MS = 30_000, MAX_MSG_BYTES = 4 * 1024 * 1024, MAX_STORED_TOOLS = 200;
+const MAX_LIST_TOOLS_BYTES = 32 * 1024, MAX_INLINE_IMG_BYTES = 64 * 1024, MAX_STRUCT_DEPTH = 10, MAX_STRUCT_NODES = 2_048;
 const MAX_B64_HTML_BYTES = Math.ceil((MCP_APP_MAX_HTML_BYTES * 4) / 3) + 16;
-const UNSAFE_JSON_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const DISALLOWED_APP_TOOL_RE = /^(?:delete|remove|drop|destroy|write|create|update|patch|put|post|send|submit|execute|exec|run|mutate|modify|set|reset|clear|purge|revoke|approve|deploy|publish|install|uninstall)(?:[_\-./:]|$)/i;
 const SANDBOX_ENV_KEYS = ["LC_CTYPE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 const WIN32_ENV_KEYS = ["SystemRoot", "SYSTEMROOT", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP"];
 
-function fail(status: number, code: string, msg: string): never { throw new KuloHttpError(status, code, msg); }
-function check(cond: unknown, status: number, code: string, msg: string): asserts cond { if (!cond) fail(status, code, msg); }
+function fail(status: number, code: string, msg: string): never {
+  return raiseHttp(status, code, msg);
+}
+function check(cond: unknown, status: number, code: string, msg: string): asserts cond {
+  if (!cond) fail(status, code, msg);
+}
 const isAppsEnabled = (r: ConnectionRecordView): boolean => r.mcpAppsEnabled === true && !isMcpAggregatorConnection(r);
 
 export interface McpAppToolResultCapture {
@@ -78,16 +75,17 @@ export function sanitizeStructuredContentForView(raw: unknown, redact: (text: st
   if (raw === undefined) return undefined;
   let visited = 0, truncated = false;
   const clean = (s: string) => redact(redactSensitiveText(s));
+  const trunc = () => ((truncated = true), true);
   const walk = (value: unknown, depth: number): unknown => {
     if (value === null || typeof value === "boolean") return value;
     if (typeof value === "number") return Number.isFinite(value) ? value : null;
     if (typeof value === "string") return clean(value);
-    if (depth >= MAX_STRUCT_DEPTH || visited >= MAX_STRUCT_NODES) { truncated = true; return "[truncated]"; }
+    if (depth >= MAX_STRUCT_DEPTH || visited >= MAX_STRUCT_NODES) return trunc() ? "[truncated]" : "";
     visited += 1;
     if (Array.isArray(value)) {
       const out: unknown[] = [];
       for (const item of value) {
-        if (visited >= MAX_STRUCT_NODES) { truncated = true; break; }
+        if (visited >= MAX_STRUCT_NODES && trunc()) break;
         out.push(walk(item, depth + 1));
       }
       return out;
@@ -95,8 +93,8 @@ export function sanitizeStructuredContentForView(raw: unknown, redact: (text: st
     if (typeof value === "object") {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        if (UNSAFE_JSON_KEYS.has(k) || v === undefined) continue;
-        if (visited >= MAX_STRUCT_NODES) { truncated = true; break; }
+        if (PROTO_KEYS.has(k) || v === undefined) continue;
+        if (visited >= MAX_STRUCT_NODES && trunc()) break;
         out[clean(k)] = walk(v, depth + 1);
       }
       return out;
@@ -126,8 +124,7 @@ function sanitizeResourceCsp(meta: unknown): McpAppResourceCsp | undefined {
   const csp = isRecord(meta) && isRecord(meta.ui) && isRecord(meta.ui.csp) ? meta.ui.csp : undefined;
   if (!csp) return undefined;
   const cleanList = (raw: unknown) => {
-    if (!Array.isArray(raw)) return undefined;
-    const out = raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0 && v.length <= 256).slice(0, 16).map((v) => v.trim());
+    const out = Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string" && Boolean(v.trim()) && v.length <= 256).slice(0, 16).map((v) => v.trim()) : [];
     return out.length ? out : undefined;
   };
   const connectDomains = cleanList(csp.connectDomains), resourceDomains = cleanList(csp.resourceDomains);
@@ -144,10 +141,10 @@ function validateMcpAppResourceResult(uri: string, resource: ReadResourceResult,
     check(Buffer.byteLength(item.blob, "utf8") <= MAX_B64_HTML_BYTES, 413, "connection_mcp_app_resource_too_large", "MCP App 资源超过 2.5 MiB 上限。");
     rawHtml = Buffer.from(item.blob, "base64").toString("utf8");
   } else fail(400, "connection_mcp_app_resource_empty", "MCP App 资源缺少 HTML 内容。");
-  const overLimitMsg = "MCP App HTML 原文超过 2.5 MiB 硬上限。";
-  check(Buffer.byteLength(rawHtml, "utf8") <= MCP_APP_MAX_HTML_BYTES, 413, "connection_mcp_app_resource_too_large", overLimitMsg);
+  const over = "MCP App HTML 原文超过 2.5 MiB 硬上限。";
+  check(Buffer.byteLength(rawHtml, "utf8") <= MCP_APP_MAX_HTML_BYTES, 413, "connection_mcp_app_resource_too_large", over);
   const html = redact(rawHtml), byteLength = Buffer.byteLength(html, "utf8");
-  check(byteLength <= MCP_APP_MAX_HTML_BYTES, 413, "connection_mcp_app_resource_too_large", overLimitMsg);
+  check(byteLength <= MCP_APP_MAX_HTML_BYTES, 413, "connection_mcp_app_resource_too_large", over);
   return compact({ uri, mimeType: MCP_APP_RESOURCE_MIME_TYPE as typeof MCP_APP_RESOURCE_MIME_TYPE, html, byteLength, csp: sanitizeResourceCsp(item._meta ?? resource._meta) });
 }
 
@@ -192,12 +189,13 @@ export async function sanitizeMcpCallContent(blocks: readonly LlmContent[], reda
     if (b.type === "text") redacted.push({ type: "text", text: redact(b.text) });
     else if (b.type === "image") {
       const bytes = Buffer.byteLength(b.data, "utf8");
-      if (keptImages === 0 && bytes <= MAX_INLINE_IMG_BYTES) { keptImages++; redacted.push(b); }
-      else redacted.push({ type: "text", text: `[Image omitted: ${redact(b.mimeType || "image/*")}, ${bytes} bytes]` });
+      if (keptImages === 0 && bytes <= MAX_INLINE_IMG_BYTES) {
+        keptImages += 1;
+        redacted.push(b);
+      } else redacted.push({ type: "text", text: `[Image omitted: ${redact(b.mimeType || "image/*")}, ${bytes} bytes]` });
     }
   }
-  const limited = await limitMcpContent(redacted);
-  return limited.content.map((b) => (b.type === "text" ? { type: "text", text: redact(b.text) } : b));
+  return (await limitMcpContent(redacted)).content.map((b) => (b.type === "text" ? { type: "text", text: redact(b.text) } : b));
 }
 
 export class McpConnectionPool {
@@ -213,8 +211,8 @@ export class McpConnectionPool {
     this.#options = options;
     this.#idleMs = options.idleMs ?? DEFAULT_IDLE_MS;
   }
-  getChallenge(connectionId: string): OAuthChallenge | undefined { return this.#challenges.get(connectionId); }
-  clearChallenge(connectionId: string): void { this.#challenges.delete(connectionId); }
+  getChallenge = (connectionId: string): OAuthChallenge | undefined => this.#challenges.get(connectionId);
+  clearChallenge = (connectionId: string): void => void this.#challenges.delete(connectionId);
 
   #touchIdle(entry: PoolEntry): void {
     if (entry.idleTimer) clearTimeout(entry.idleTimer);
@@ -224,7 +222,8 @@ export class McpConnectionPool {
     entry.idleTimer.unref();
   }
   async #closeEntry(entry: PoolEntry): Promise<void> {
-    if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = undefined; }
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
     if (this.#entries.get(entry.connectionId) === entry) this.#entries.delete(entry.connectionId);
     entry.closing ??= (async () => {
       await entry.authProvider?.settled().catch(() => undefined);
@@ -232,9 +231,8 @@ export class McpConnectionPool {
     })();
     await entry.closing;
   }
-  #discoverySnapshot(serverName: string | undefined, tools: readonly Tool[]): McpDiscoverySnapshot {
-    return compact({ serverName, tools: summarizeMcpTools(tools, this.#options.redact), updatedAt: Date.now() });
-  }
+  #discoverySnapshot = (serverName: string | undefined, tools: readonly Tool[]): McpDiscoverySnapshot =>
+    compact({ serverName, tools: summarizeMcpTools(tools, this.#options.redact), updatedAt: Date.now() });
   #mapError(error: unknown): never {
     if (error instanceof McpOAuthAuthorizationRequiredError || error instanceof McpAuthRequiredError)
       fail(401, "connection_mcp_auth_required", "此 MCP 应用需要完成或重新进行 OAuth 授权。");
@@ -257,22 +255,19 @@ export class McpConnectionPool {
         onChallenge: (ch) => this.#challenges.set(record.id, ch),
       });
     }
-    if (this.#options.transportFactory)
-      return { transport: await this.#options.transportFactory({ record, secrets, openGetStream, authProvider }), authProvider };
-    if (record.mcpDisabled)
-      fail(409, "connection_mcp_disabled", "此 MCP 连接当前已禁用，请先在授权凭据中启用。");
+    if (this.#options.transportFactory) return { transport: await this.#options.transportFactory({ record, secrets, openGetStream, authProvider }), authProvider };
+    check(!record.mcpDisabled, 409, "connection_mcp_disabled", "此 MCP 连接当前已禁用，请先在授权凭据中启用。");
     if (record.mcpTransport === "http") {
-      if (!record.url) fail(400, "connection_mcp_invalid_config", "缺少远程 MCP 服务地址。");
+      check(record.url, 400, "connection_mcp_invalid_config", "缺少远程 MCP 服务地址。");
       const allowPrivateNetwork = trusted || isNonPublicMcpUrl(record.url);
       validateMcpTargetUrl(record.url, { allowPrivateNetwork, allowPrivateHttp: trusted });
       const headers: Record<string, string> = {}, authMode = record.mcpAuthMode ?? "oauth";
       let authHeaderName: string | undefined;
       if (authMode === "bearer") {
-        if (!secrets.apiKey) fail(409, "connection_credential_missing", "缺少 MCP 访问令牌。");
+        check(secrets.apiKey, 409, "connection_credential_missing", "缺少 MCP 访问令牌。");
         headers.Authorization = `Bearer ${secrets.apiKey}`;
-      }
-      else if (authMode === "header") {
-        if (!secrets.apiKey) fail(409, "connection_credential_missing", "缺少 MCP 认证请求头密钥。");
+      } else if (authMode === "header") {
+        check(secrets.apiKey, 409, "connection_credential_missing", "缺少 MCP 认证请求头密钥。");
         authHeaderName = record.headerName || "X-API-Key";
         headers[authHeaderName] = secrets.apiKey;
       }
@@ -286,7 +281,7 @@ export class McpConnectionPool {
       };
     }
     if (record.mcpTransport === "stdio") {
-      if (!record.mcpCommand) fail(400, "connection_mcp_invalid_config", "缺少本机 MCP 启动命令。");
+      check(record.mcpCommand, 400, "connection_mcp_invalid_config", "缺少本机 MCP 启动命令。");
       return {
         transport: new StdioTransport({
           command: record.mcpCommand, args: record.mcpArgs ?? [], ...(record.mcpCwd ? { cwd: record.mcpCwd } : {}),
@@ -313,7 +308,7 @@ export class McpConnectionPool {
       const tools = filterComposioTools(record, init.capabilities?.tools ? await client.listTools({ signal, timeoutMs: 20_000 }) : []);
       const serverName = init.serverInfo?.title || init.serverInfo?.name;
       const entry: PoolEntry = { connectionId: record.id, revision: record.revision, binding, isStdio: record.mcpTransport === "stdio", mcpAppsActive, client, authProvider, tools, toolsDirty: false, serverName };
-      client.onNotification("notifications/tools/list_changed", () => { entry.toolsDirty = true; });
+      client.onNotification("notifications/tools/list_changed", () => void (entry.toolsDirty = true));
       client.onClose(() => {
         if (entry.idleTimer) clearTimeout(entry.idleTimer);
         if (this.#entries.get(record.id) === entry) this.#entries.delete(record.id);
@@ -328,7 +323,7 @@ export class McpConnectionPool {
   }
 
   async #getOrConnect(record: ConnectionRecordView, secrets: ConnectionSecrets, binding: string, signal?: AbortSignal): Promise<PoolEntry> {
-    if (this.#closed) fail(503, "connection_manager_closed", "连接池已关闭。");
+    check(!this.#closed, 503, "connection_manager_closed", "连接池已关闭。");
     const existing = this.#entries.get(record.id);
     if (existing && existing.revision === record.revision && existing.binding === binding && existing.client.connectionState === "connected") {
       this.#touchIdle(existing);
@@ -346,7 +341,9 @@ export class McpConnectionPool {
         this.#entries.set(record.id, entry);
         this.#touchIdle(entry);
         return entry;
-      }).finally(() => { if (this.#connecting.get(record.id) === pending) this.#connecting.delete(record.id); });
+      }).finally(() => {
+        if (this.#connecting.get(record.id) === pending) this.#connecting.delete(record.id);
+      });
       this.#connecting.set(record.id, pending);
     }
     return pending;
@@ -364,12 +361,16 @@ export class McpConnectionPool {
   async #withComposioRetry<T>(record: ConnectionRecordView, binding: string, opts: { invalidateOnRetry?: boolean; mapErr?: boolean; signal?: AbortSignal }, run: (cur: ConnectionRecordView) => Promise<T>): Promise<T> {
     let current = record;
     for (let attempt = 0; attempt < 2; attempt++) {
-      try { return await run(current); }
-      catch (error) {
+      try {
+        return await run(current);
+      } catch (error) {
         if (attempt === 0 && current.mcpPresetId === COMPOSIO_PRESET_ID && isComposioSessionMissingError(error) && this.#options.onComposioSessionExpired) {
           if (opts.invalidateOnRetry) await this.invalidate(current.id);
           const refreshed = await this.#options.onComposioSessionExpired(current.id, binding, opts.signal, current.mcpComposioSessionId);
-          if (refreshed) { current = refreshed; continue; }
+          if (refreshed) {
+            current = refreshed;
+            continue;
+          }
         }
         if (opts.mapErr) this.#mapError(error);
         throw error;
@@ -379,8 +380,8 @@ export class McpConnectionPool {
   }
 
   /** Lightweight one-shot probe (openGetStream: false) for connection test & post-OAuth discovery. */
-  async test(record: ConnectionRecordView, secrets: ConnectionSecrets, binding: string, signal?: AbortSignal): Promise<McpDiscoverySnapshot> {
-    if (this.#closed) fail(503, "connection_manager_closed", "连接池已关闭。");
+  test(record: ConnectionRecordView, secrets: ConnectionSecrets, binding: string, signal?: AbortSignal): Promise<McpDiscoverySnapshot> {
+    check(!this.#closed, 503, "connection_manager_closed", "连接池已关闭。");
     return this.#withComposioRetry(record, binding, { signal }, async (current) => {
       const entry = await this.#openEntry(current, secrets, binding, false, signal);
       const snapshot = this.#discoverySnapshot(entry.serverName, entry.tools);
@@ -389,7 +390,7 @@ export class McpConnectionPool {
     });
   }
 
-  async execute(
+  execute(
     record: ConnectionRecordView, secrets: ConnectionSecrets, binding: string, operation: McpOperation,
     options: { readOnly?: boolean; signal?: AbortSignal; onOutwardAction?: (label: string) => void | Promise<void> } = {},
   ): Promise<McpExecuteResult> {
@@ -418,7 +419,10 @@ export class McpConnectionPool {
       check(!options.readOnly || isMcpToolReadOnly(target), 403, "connection_read_only", "只读任务不能调用非只读 MCP 工具（工具未明确声明 readOnlyHint=true 且非破坏性）。");
       if (!outwardRecorded) {
         const label = composioPolicy.forceOutwardLabel ?? (!composioPolicy.skipOutwardAction && !isMcpToolReadOnly(target) ? `mcp:${current.name}:${operation.tool}` : undefined);
-        if (label) { outwardRecorded = true; await options.onOutwardAction?.(label); }
+        if (label) {
+          outwardRecorded = true;
+          await options.onOutwardAction?.(label);
+        }
       }
       const rawResult = await entry.client.callTool(operation.tool, operation.arguments ?? {}, { signal: options.signal, timeoutMs: CALL_TIMEOUT_MS });
       this.#touchIdle(entry);
@@ -435,14 +439,16 @@ export class McpConnectionPool {
   }
 
   async #withAppEntry<T>(record: ConnectionRecordView, secrets: ConnectionSecrets, binding: string, signal: AbortSignal | undefined, fn: (entry: PoolEntry) => Promise<T>): Promise<T> {
-    if (!isAppsEnabled(record)) fail(403, "connection_mcp_apps_disabled", "该连接未启用只读内联 MCP App。");
+    check(isAppsEnabled(record), 403, "connection_mcp_apps_disabled", "该连接未启用只读内联 MCP App。");
     try {
       const entry = await this.#getOrConnect(record, secrets, binding, signal);
       this.#touchIdle(entry);
       const res = await fn(entry);
       this.#touchIdle(entry);
       return res;
-    } catch (error) { this.#mapError(error); }
+    } catch (error) {
+      this.#mapError(error);
+    }
   }
 
   readAppResource(record: ConnectionRecordView, secrets: ConnectionSecrets, binding: string, uri: string, signal?: AbortSignal): Promise<McpAppReadResourceOutput> {

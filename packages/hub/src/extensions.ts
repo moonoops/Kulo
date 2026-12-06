@@ -2,9 +2,11 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { defineDoc, defineExtension, defineTask, ROOT_CONVERSATION_ID, type Harness, type JsonObject, type TaskId } from "@earendil-works/pi-durable";
 import { redactSecrets, type ExtensionJob, type ExtensionOperationRequest, type ExtensionRecord, type ExtensionWorkspaceSnapshot } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
-import { SerialQueue } from "./core/json-store.js";
 import { asRecord, compact } from "./core/validation.js";
-import { assertAllowedKeys, cloneDoc as clone, isIdent, kset, matchCommandReceipt, own, parseUrlNoAuth, safeInt, sha256, vals } from "./capability-helpers.js";
+import {
+  assertAllowedKeys, cloneDoc as clone, combineAbortSignal, createDocStore,
+  isIdent, kset, matchCommandReceipt, own, parseUrlNoAuth, safeInt, sha256, vals,
+} from "./capability-helpers.js";
 import {
   BILLION_CONTEXT_ADAPTER_VERSION as AVER, BILLION_CONTEXT_KERNEL_VERSION as KVER,
   BILLION_CONTEXT_PACKAGE_SOURCE as SRC, ExtensionPackageError, inspectAvailableBillionContextPackage,
@@ -81,9 +83,8 @@ function parseExtSource(raw: string): { kind: "github" | "npm"; url: string; nam
 async function fetchMetaJson(url: string, opts: { signal?: AbortSignal; fetch?: typeof fetch }, optional = false) {
   const target = parseUrlNoAuth(url, invalidSrc, { httpsOnly: true, allowPort: false });
   if (target.hostname !== "api.github.com" && target.hostname !== "registry.npmjs.org") invalidSrc();
-  const timeout = AbortSignal.timeout(20_000);
   const init: RequestInit = {
-    method: "GET", signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+    method: "GET", signal: combineAbortSignal(opts.signal, 20_000),
     redirect: "error", credentials: "omit", headers: { Accept: "application/json", "User-Agent": "Kulo-Agent/0.3" },
   };
   const res = opts.fetch ? await opts.fetch(target, init) : await serviceApiFetch(target, init, { timeoutMs: 20_000, maxResponseBytes: 256_000 });
@@ -203,13 +204,14 @@ function bumpItem(doc: ExtensionsState, item: ExtensionRecord, patch: Partial<Ex
 export class KuloExtensions {
   readonly #o: KuloExtensionsOptions;
   readonly #pkgs: ExtensionPackageExecutor;
+  readonly #store: ReturnType<typeof createDocStore<ExtensionsState & JsonObject>>;
   readonly #ctrls = new Map<string, AbortController>();
   readonly #runs = new Map<string, Promise<void>>();
-  readonly #q = new SerialQueue();
   #closed = false;
 
   constructor(options: KuloExtensionsOptions) {
     this.#o = options;
+    this.#store = createDocStore<ExtensionsState & JsonObject>(options.harness, ExtensionsDoc, options.onChange);
     this.#pkgs = options.packages ?? {
       inspect: (o) => inspectAvailableBillionContextPackage(options.stateDir, o),
       install: (signal) => installBillionContextPackage({ stateDir: options.stateDir, signal }),
@@ -218,14 +220,9 @@ export class KuloExtensions {
     };
   }
   #now = () => this.#o.now?.() ?? Date.now();
-  #snap = () => this.#o.harness.snapshot(ExtensionsDoc, BG);
-  #commit = <T>(fn: (doc: ExtensionsState, tx: TxArg) => T | Promise<T>) =>
-    this.#o.harness.commit(async (tx) => fn(await tx.doc(ExtensionsDoc), tx), BG);
-  async #commitChanged<T>(fn: (doc: ExtensionsState, tx: TxArg) => T | Promise<T>): Promise<T> {
-    const r = await this.#commit(fn);
-    this.#o.onChange?.();
-    return r;
-  }
+  #snap = () => this.#store.snap();
+  #commit = <T>(fn: (doc: ExtensionsState, tx: TxArg) => T | Promise<T>) => this.#store.commit(fn);
+  #commitChanged = <T>(fn: (doc: ExtensionsState, tx: TxArg) => T | Promise<T>) => this.#store.commitChanged(fn);
 
   async loadPackage(): Promise<LoadedBillionContextPackage | null> {
     const includeBundled = !own((await this.#snap())?.removed, FOLDER);
@@ -281,7 +278,7 @@ export class KuloExtensions {
     if (id !== FOLDER) extFail(404, "extension_not_supported", "此项目尚未登记已验证的 Kulo 适配包，请先分析来源。");
     if (!(raw.operation in OP_STATUS) || !safeInt(raw.expectedRevision, 1)) extFail(400, BAD_REQ, "扩展操作或版本无效。");
     const fp = sha256(JSON.stringify([id, raw.operation, raw.expectedRevision, clientId]));
-    await this.#q.run(async () => {
+    await this.#store.queue.run(async () => {
       if (this.#closed) extFail(409, "extension_manager_closed", "中枢正在关闭，请稍后重试。");
       await this.#commitChanged(async (doc, tx) => {
         if (matchCommandReceipt(doc.jobs, commandId, fp, () => extFail(409, "extension_command_conflict", "操作标识已经用于其他扩展操作。"))) return;

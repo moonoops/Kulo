@@ -7,10 +7,10 @@ import type { SkillAudience, SkillRecord, SkillSnapshot } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
-import { fileMapDigest, mkdirPrivateSync, walkSyncSegments } from "./archive-source-installer.js";
+import { fileMapDigest, mkdirPrivateSync, removeOwnedPackageDir, verifyPackageFiles, walkSyncSegments, withPrivateStaging } from "./archive-source-installer.js";
 import {
-  assertRelPath, cloneDoc as clone, decodeUtf8, isContained, isErrCode, isHex64, isRegularDir, kset,
-  matchCommandReceipt, own, readNoFollowFileSync, readSafeId, safeInt, sha256 as digest, vals,
+  assertRelPath, cloneDoc as clone, createDocStore, decodeUtf8, isContained, isErrCode, isHex64, isRegularDir, kset,
+  matchCommandReceipt, own, raiseHttp, readNoFollowFileSync, readSafeId, safeInt, sha256 as digest, vals,
 } from "./capability-helpers.js";
 import {
   COMPUTER_ONLY_SKILLS, SKILL_AUDIENCES, SkillRuntimeError, detectReactWorkspace, isSkillApplicable,
@@ -66,19 +66,19 @@ export interface ManageSkillInput {
 }
 interface PreparedSkill { record: SkillRecord; files: Record<string, SkillFile>; manualOnly: boolean; commit?: string; created?: boolean }
 function fail(status: number, code: string, msg: string): never {
-  throw new SkillError(status, code, msg);
+  return raiseHttp(status, code, msg, SkillError);
 }
 function invalid(msg: string): never {
-  fail(400, "invalid_skill", msg);
+  return fail(400, "invalid_skill", msg);
 }
 function notFound(msg = "Skill 不存在。"): never {
-  fail(404, "skill_not_found", msg);
+  return fail(404, "skill_not_found", msg);
 }
 function revConflict(): never {
-  fail(409, "skill_revision_conflict", "Skill 目录已更新，请重新读取。");
+  return fail(409, "skill_revision_conflict", "Skill 目录已更新，请重新读取。");
 }
 function resChanged(msg: string): never {
-  fail(409, "skill_resource_changed", msg);
+  return fail(409, "skill_resource_changed", msg);
 }
 const chkAud = (a: SkillAudience) => {
   if (!SKILL_AUDIENCES.includes(a)) invalid("Skill 使用范围无效。");
@@ -137,12 +137,19 @@ function skillMetadata(dir: string, files: Record<string, SkillFile>, scope?: Sk
 export class KuloSkills {
   readonly #o: KuloSkillsOptions;
   readonly #root: string;
+  readonly #store: ReturnType<typeof createDocStore<KuloSkillsState & JsonObject>>;
   readonly #presets = new Map<string, SkillPreset>();
   #rootId: { dev: number; ino: number } | undefined;
 
   constructor(options: KuloSkillsOptions) {
     this.#o = options;
     this.#root = path.resolve(options.stateDir, "skills");
+    let q = queues.get(this.#root);
+    if (!q) {
+      q = new SerialQueue();
+      queues.set(this.#root, q);
+    }
+    this.#store = createDocStore<KuloSkillsState & JsonObject>(options.harness, KuloSkillsDoc, options.onChanged, q);
     const r = options.retention;
     if ((r?.maxVersionsPerSkill !== undefined && !safeInt(r.maxVersionsPerSkill, 3))
       || [r?.maxBytesPerSkill, r?.maxTotalBytes].some((v) => v !== undefined && !safeInt(v, 1))) {
@@ -150,17 +157,9 @@ export class KuloSkills {
     }
   }
 
-  #state = () => this.#o.harness.snapshot(KuloSkillsDoc, BACKGROUND_CONTEXT);
-  #commit = <T>(fn: (s: KuloSkillsState) => T | Promise<T>) =>
-    this.#o.harness.commit(async (tx) => fn(await tx.doc(KuloSkillsDoc)), BACKGROUND_CONTEXT);
-  #serial<T>(work: () => Promise<T>): Promise<T> {
-    let q = queues.get(this.#root);
-    if (!q) {
-      q = new SerialQueue();
-      queues.set(this.#root, q);
-    }
-    return q.run(work);
-  }
+  #state = () => this.#store.snap();
+  #commit = <T>(fn: (s: KuloSkillsState) => T | Promise<T>) => this.#store.commit(fn);
+  #serial = <T>(work: () => Promise<T>): Promise<T> => this.#store.queue.run(work);
   retainVersion(id: string, version: string): () => void {
     this.#dir(id, version);
     const key = `${this.#root}\0${vkey(id, version)}`;
@@ -199,14 +198,7 @@ export class KuloSkills {
     return fs.existsSync(adj) ? adj : fileURLToPath(new URL("../skills/", import.meta.url));
   }
   #isHidden = (rec: Pick<SkillRecord, "id" | "source">) => rec.source === "builtin" && Boolean(this.#presets.get(rec.id)?.hidden);
-  async #withStaging<T>(fn: (work: string) => T | Promise<T>): Promise<T> {
-    const w = fs.mkdtempSync(path.join(this.#root, ".staging-"));
-    try {
-      return await fn(w);
-    } finally {
-      fs.rmSync(w, { recursive: true, force: true });
-    }
-  }
+  #withStaging = <T>(fn: (work: string) => Promise<T>): Promise<T> => withPrivateStaging(this.#root, ".staging-", fn);
   #protectedVersions(s: KuloSkillsState): Set<string> {
     const set = new Set<string>(), prefix = `${this.#root}\0`;
     for (const [id, sk] of Object.entries(s.skills)) {
@@ -222,15 +214,11 @@ export class KuloSkills {
   }
   #verifiedSnapshot(id: string, version: string, files: Record<string, SkillFile>): boolean {
     this.#dir(id, version);
-    const target = walkSyncSegments(this.#root, ["packages", id, version], {
-      requireDir: true, allowMissing: true, onBad: () => invalid("Skill 快照目录无效。"),
-    });
-    if (!target) return false;
-    const chg = (): never => fail(409, "skill_snapshot_changed", "已有 Skill 快照发生变化，请移除损坏快照后重试。");
-    for (const [res, file] of Object.entries(files)) {
-      readNoFollow(walkSyncSegments(target, res.split("/"), { onBad: chg })!, { expectedSize: file.size, expectedHash: file.hash, onBad: chg });
-    }
-    return true;
+    return verifyPackageFiles(
+      this.#root, ["packages", id, version], files,
+      () => invalid("Skill 快照目录无效。"),
+      () => fail(409, "skill_snapshot_changed", "已有 Skill 快照发生变化，请移除损坏快照后重试。"),
+    );
   }
   #cmdId = (v: unknown) => readSafeId(v, 256, () => invalid("操作编号无效。"));
   async #afterMutation() {
@@ -239,42 +227,12 @@ export class KuloSkills {
     return this.snapshot();
   }
   #removeOwnedSnapshot(id: string, version: string, val: SkillVersion): boolean {
-    const root = fs.lstatSync(this.#root), target = this.#dir(id, version);
-    if (!isRegularDir(root) || !this.#rootId || root.dev !== this.#rootId.dev || root.ino !== this.#rootId.ino) return false;
-    if (!fs.existsSync(target)) {
-      try {
-        fs.lstatSync(target);
-        return false;
-      } catch (e) {
-        if (isErrCode(e, "ENOENT")) return true;
-        throw e;
-      }
-    }
-    try {
-      walkSyncSegments(this.#root, ["packages", id, version], { requireDir: true, onBad: () => invalid("bad") });
-    } catch {
-      return false;
-    }
-    const expected = new Map<string, "file" | "directory">();
-    for (const file of Object.keys(val.files)) {
-      expected.set(file, "file");
-      for (const parts = file.split("/"); parts.length > 1;) {
-        parts.pop();
-        expected.set(parts.join("/"), "directory");
-      }
-    }
-    const inspect = (dir: string, rel = ""): boolean => fs.readdirSync(dir, { withFileTypes: true }).every((e) => {
-      const res = rel ? `${rel}/${e.name}` : e.name, kind = expected.get(res);
-      return Boolean(kind && !e.isSymbolicLink() && (kind === "directory" ? e.isDirectory() && inspect(path.join(dir, e.name), res) : e.isFile()));
-    });
-    try {
-      if (!inspect(target) || !this.#verifiedSnapshot(id, version, val.files)) return false;
-    } catch (e) {
-      if (e instanceof SkillError) return false;
-      throw e;
-    }
-    fs.rmSync(target, { recursive: true });
-    return true;
+    this.#dir(id, version);
+    return removeOwnedPackageDir(
+      this.#root, this.#rootId, ["packages", id, version], val.files, (e) => e instanceof SkillError,
+      () => invalid("Skill 快照目录无效。"),
+      () => fail(409, "skill_snapshot_changed", "已有 Skill 快照发生变化，请移除损坏快照后重试。"),
+    );
   }
 
   #historyUsage(state: KuloSkillsState | undefined, prot: Set<string>, reserve?: { id: string; bytes: number }) {
@@ -296,10 +254,9 @@ export class KuloSkills {
     const prot = this.#protectedVersions(initial), p = this.#o.retention;
     const maxV = p?.maxVersionsPerSkill ?? 20, maxB = p?.maxBytesPerSkill ?? 64 * 1024 * 1024, maxTot = p?.maxTotalBytes ?? 256 * 1024 * 1024;
     const usage = this.#historyUsage(initial, prot, reserve);
-    const cands: Array<{ id: string; version: string; value: SkillVersion }> = [];
-    for (const [id, sk] of Object.entries(initial.skills)) {
-      for (const v of sk.order) if (!prot.has(vkey(id, v)) && sk.versions[v]) cands.push({ id, version: v, value: sk.versions[v]! });
-    }
+    const cands = Object.entries(initial.skills).flatMap(([id, sk]) =>
+      sk.order.filter((v) => !prot.has(vkey(id, v)) && sk.versions[v]).map((v) => ({ id, version: v, value: sk.versions[v]! })),
+    );
     const retiring = cands.sort((a, b) => a.value.record.updatedAt - b.value.record.updatedAt).filter((c) => {
       const t = usage.totals.get(c.id)!;
       if (t.versions <= maxV && t.bytes <= maxB && usage.unprotected <= 200 && usage.totalBytes <= maxTot) return false;
@@ -317,8 +274,7 @@ export class KuloSkills {
         for (const { id, version, value } of retiring) {
           const sk = s.skills[id]!;
           if (!sk.versions[version] || curProt.has(vkey(id, version))) continue;
-          if (!sk.retired) sk.retired = {};
-          sk.retired[version] = clone(value);
+          (sk.retired ??= {})[version] = clone(value);
           delete sk.versions[version];
           sk.order = sk.order.filter((x) => x !== version);
         }
@@ -333,17 +289,12 @@ export class KuloSkills {
         if (!sk.versions[v] && !protNow.has(vkey(id, v)) && this.#removeOwnedSnapshot(id, v, val)) removed.push({ id, version: v });
       }
     }
-    if (removed.length) {
-      await this.#commit((s) => {
-        for (const { id, version } of removed) delete s.skills[id]?.retired?.[version];
-      });
-    }
-    if (reserve) {
-      const latest = await this.#state(), post = this.#historyUsage(latest, latest ? this.#protectedVersions(latest) : new Set(), reserve);
-      const ownStat = post.totals.get(reserve.id) ?? { versions: 0, bytes: reserve.bytes, protectedCount: 0 };
-      if (post.totalBytes > maxTot || ownStat.bytes > maxB || post.unprotected > 200 || ownStat.versions - ownStat.protectedCount > Math.max(0, maxV - ownStat.protectedCount)) {
-        fail(409, "skill_history_full", "Skill 历史空间不足，当前版本和受保护历史已保留。");
-      }
+    if (removed.length) await this.#commit((s) => void removed.forEach(({ id, version }) => delete s.skills[id]?.retired?.[version]));
+    if (!reserve) return;
+    const latest = await this.#state(), post = this.#historyUsage(latest, latest ? this.#protectedVersions(latest) : new Set(), reserve);
+    const ownStat = post.totals.get(reserve.id) ?? { versions: 0, bytes: reserve.bytes, protectedCount: 0 };
+    if (post.totalBytes > maxTot || ownStat.bytes > maxB || post.unprotected > 200 || ownStat.versions - ownStat.protectedCount > Math.max(0, maxV - ownStat.protectedCount)) {
+      fail(409, "skill_history_full", "Skill 历史空间不足，当前版本和受保护历史已保留。");
     }
   }
   async #discardPrepared(p: PreparedSkill) {

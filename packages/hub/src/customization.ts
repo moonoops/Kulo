@@ -8,9 +8,11 @@ import {
 } from "@kulo/recovery";
 import { redactSecrets } from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
+import { pruneDirectoryEntries } from "./archive-source-installer.js";
 import {
-  ignoreEnoent, isAbsNonRoot, isCommitHex, isErrCode, isRegularFile, kset, mkdirPrivate, parseUrlNoAuth,
-  readCheckedJson, readNoFollowFileSync, rmSafe, safeInt, sha256, writePrivateFile, writePrivateJsonAtomic,
+  ignoreEnoent, isAbsNonRoot, isCommitHex, isErrCode, kset, mkdirPrivate, parseUrlNoAuth,
+  readCheckedJson, readNoFollowFileSync, rmSafe, safeInt, sha256, writePrivateAtomic,
+  writePrivateFile, writePrivateJsonAtomic,
 } from "./capability-helpers.js";
 import type { KuloHubConfig } from "./config.js";
 import {
@@ -293,15 +295,7 @@ export class KuloCustomizationService {
       const file = await customizationSourceFile(path.join(this.#work(session.id), "source"), relative, content !== null);
       assertCustomizationDataCompatibility(relative, await ignoreEnoent(fs.readFile(file, "utf8")) ?? null, content);
       if (content === null) await fs.rm(file);
-      else {
-        const tmp = `${file}.${randomUUID()}.tmp`;
-        try {
-          await writePrivateFile(tmp, content, true);
-          await fs.rename(tmp, file);
-        } finally {
-          await fs.rm(tmp, { force: true });
-        }
-      }
+      else await writePrivateAtomic(file, content);
       const changed = new Set(session.changedFiles ?? []);
       if ((content === null ? undefined : sha256(content)) === session.source.files[relative]) changed.delete(relative);
       else changed.add(relative);
@@ -333,10 +327,8 @@ export class KuloCustomizationService {
     delete session.error;
     await this.#save(session);
     await rmSafe(outputRoot);
-    const assertBase = (rel: RecoveryReleaseRecord | null | undefined) => {
-      if (!rel || rel.id !== session.baseReleaseId) err("customization_base_changed", "运行版本在验证期间已更新，请重新准备。");
-      return rel;
-    };
+    const assertBase = (rel: RecoveryReleaseRecord | null | undefined) => rel && rel.id === session.baseReleaseId
+      ? rel : err("customization_base_changed", "运行版本在验证期间已更新，请重新准备。");
     const st = await this.#o.recovery.inspect(), prepBase = assertBase(st.pending ?? st.current);
     const foundationId = baseReleaseId ?? prepBase.manifest.baseReleaseId ?? prepBase.id;
     const foundation = st.releases.find((r) => r.id === foundationId) ?? err("customization_base_missing", "定制基线制品已不可用，已保留当前运行版本。");
@@ -394,12 +386,9 @@ export class KuloCustomizationService {
   async installOfficial(packageName: string | undefined, caller: CustomizationCaller): Promise<unknown> {
     this.#authorize(caller, true);
     const dl = !packageName;
-    if (dl) {
-      if (!this.#o.updateFeedUrl || !this.#o.fetch || !this.#o.updateInboxRoot || !this.#o.runner)
-        err("official_updates_unconfigured", "当前安装包尚未配置可信官方更新来源。");
-    } else {
-      customizationIdentifier(packageName);
-      if (!this.#o.updateInboxRoot || !this.#o.runner) err("official_updates_unconfigured", "当前安装包尚未配置可信官方更新来源。");
+    if (!dl) customizationIdentifier(packageName);
+    if (!this.#o.updateInboxRoot || !this.#o.runner || (dl && (!this.#o.updateFeedUrl || !this.#o.fetch))) {
+      err("official_updates_unconfigured", "当前安装包尚未配置可信官方更新来源。");
     }
     return this.#exclusive(dl ? "official-download" : `official-${sha256(packageName!).slice(0, 24)}`, async (signal) => {
       let downloaded: string | undefined;
@@ -411,11 +400,9 @@ export class KuloCustomizationService {
           });
         }
         return this.#installOfficialPackage(downloaded ?? packageName!, caller, signal);
-      }, async () => {
-        if (downloaded) {
-          await cleanupManagedCustomizationUpdates({ inboxRoot: this.#o.updateInboxRoot!, ownerId: this.#downloadOwner(), packageName: downloaded });
-        }
-      });
+      }, () => downloaded
+        ? cleanupManagedCustomizationUpdates({ inboxRoot: this.#o.updateInboxRoot!, ownerId: this.#downloadOwner(), packageName: downloaded })
+        : Promise.resolve());
     });
   }
 
@@ -488,32 +475,16 @@ export class KuloCustomizationService {
     };
     await walk(path.join(root, "source"));
   }
-  async #pruneJsonDir(dir: string, pattern: RegExp, maxBytes: number, keep: (id: string) => boolean, countKept: boolean) {
-    const files = await ignoreEnoent(fs.readdir(dir));
-    const recs: { file: string; id: string; time: number; bytes: number }[] = [];
-    for (const file of files ?? []) {
-      if (!pattern.test(file)) continue;
-      const st = await fs.lstat(path.join(dir, file));
-      if (isRegularFile(st)) recs.push({ file, id: file.slice(0, -5), time: st.mtimeMs, bytes: st.size });
-    }
-    recs.sort((a, b) => b.time - a.time);
-    let count = 0, bytes = 0;
-    for (const r of recs) {
-      if (keep(r.id)) {
-        if (countKept) bytes += r.bytes;
-        continue;
-      }
-      if (++count > 200 || (bytes += r.bytes) > maxBytes || this.#now() - r.time > 90 * 86_400_000) {
-        await fs.unlink(path.join(dir, r.file));
-        bytes -= r.bytes;
-      }
-    }
-  }
   async #prune() {
     const st = await this.#o.recovery.inspect(), prot = new Set(st.protectedReleaseIds), activeId = await this.#activeId();
     const retained = new Set(st.releases.filter((r) => prot.has(r.id)).map((r) => r.manifest.customizationRevision).filter((v): v is string => Boolean(v)));
-    await this.#pruneJsonDir(path.join(this.#root, "revisions"), /^[a-f0-9]{64}\.json$/, 64 * 1024 * 1024, (id) => retained.has(id), true);
-    await this.#pruneJsonDir(path.join(this.#root, "sessions"), /^(?:custom|update)-[a-f0-9]{24}\.json$/, 4 * 1024 * 1024, (id) => id === activeId || id === this.#running?.id, false);
+    const now = this.#now(), maxAgeMs = 90 * 86_400_000;
+    await pruneDirectoryEntries(path.join(this.#root, "revisions"), /^[a-f0-9]{64}\.json$/, {
+      maxCount: 200, maxBytes: 64 * 1024 * 1024, maxAgeMs, now, keep: (id) => retained.has(id), countKept: true,
+    });
+    await pruneDirectoryEntries(path.join(this.#root, "sessions"), /^(?:custom|update)-[a-f0-9]{24}\.json$/, {
+      maxCount: 200, maxBytes: 4 * 1024 * 1024, maxAgeMs, now, keep: (id) => id === activeId || id === this.#running?.id,
+    });
   }
   async close(): Promise<void> {
     this.#closed = true;
@@ -560,9 +531,9 @@ function readHostMetadata(root: string, manifest: RecoveryReleaseManifest) {
   if (input.source !== undefined) {
     if (!isRecord(input.source) || typeof input.source.repositoryUrl !== "string" || !isCommitHex(input.source.commit) || typeof input.source.version !== "string" || !input.source.version.trim() || input.source.version.length > 80)
       throw new Error("官方源码配置不完整。");
-    const badRepo = (): never => {
+    function badRepo(): never {
       throw new Error("官方源码必须使用固定的公开 GitHub 仓库地址。");
-    };
+    }
     const url = parseUrlNoAuth(input.source.repositoryUrl, badRepo, { httpsOnly: true, allowPort: false });
     if (url.hostname !== "github.com" || !/^\/[\w.-]+\/[\w.-]+(?:\.git)?\/?$/.test(url.pathname)) badRepo();
     source = { repositoryUrl: url.href, commit: input.source.commit, version: input.source.version };

@@ -1,15 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import * as officialSkills from "skills";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
-import { buildIsolatedToolEnv, mkdirPrivateSync, onceClose } from "./archive-source-installer.js";
+import { buildIsolatedToolEnv, mkdirPrivateSync, onceClose, runManagedCommand } from "./archive-source-installer.js";
 import {
-  PROTO_KEYS, assertRelPath, isCommitHex, isContained, isRegularDir, killProcessTree, kset, readSafeText, safeInt,
+  PROTO_KEYS, assertRelPath, combineAbortSignal, isCommitHex, isContained, isRegularDir, kset, raiseHttp, readSafeText, safeInt,
 } from "./capability-helpers.js";
 
 export interface SkillSourceSpec {
@@ -32,7 +32,7 @@ export const SKILL_SENSITIVE = /^(?:credentials?(?:\.[^.]+)?|auth\.json|secrets?
 const BAD_API = kset("SKILLS_NO_VALID_SKILLS SKILLS_NO_MATCHING_SKILLS SKILLS_AMBIGUOUS_SKILL_SELECTOR SKILLS_DUPLICATE_SKILL_NAME SKILLS_SKILL_CONTAINS_SYMLINKS SKILLS_INVALID_OPTION_VALUE");
 
 function invalid(msg: string): never {
-  throw new SkillSourceError(400, "invalid_skill", msg);
+  return raiseHttp(400, "invalid_skill", msg, SkillSourceError);
 }
 const fail = (status: number, code: string, msg: string) => new SkillSourceError(status, code, msg);
 const sourcePath = (v: string) => assertRelPath(v, () => invalid("Skill 来源路径无效。"));
@@ -48,8 +48,7 @@ function decodeVal(v: string, msg = "Skill 来源参数编码无效。"): string
 export function parseSkillSource(input: string): SkillSourceSpec {
   const raw = readSafeText(input, 4096, () => invalid("Skill 来源无效。")).replace(/^git:/, "");
   if (raw.startsWith("project://")) {
-    const m = /^project:\/\/([^/?#]+)(\/[^?#]*)?$/.exec(raw);
-    if (!m) invalid("项目 Skill 来源无效。");
+    const m = /^project:\/\/([^/?#]+)(\/[^?#]*)?$/.exec(raw) ?? invalid("项目 Skill 来源无效。");
     const rel = decodeVal((m[2] ?? "").replace(/^\//, ""), "项目 Skill 来源无效。");
     if (rel) {
       const std = /^(?:\.agents|\.pi)\/skills\/(.+)$/.exec(rel);
@@ -77,8 +76,7 @@ export function parseSkillSource(input: string): SkillSourceSpec {
     invalid("Skill 来源地址无效。");
   }
   const rawPath = raw.split("#")[0]!.replace(/^https:\/\/[^/]+/i, "");
-  if (raw.includes("\\") || /%(?:2e|2f|5c)/i.test(rawPath) || rawPath.split("/").some((p) => p === "." || p === ".."))
-    invalid("Skill 来源路径无效。");
+  if (raw.includes("\\") || /%(?:2e|2f|5c)/i.test(rawPath) || rawPath.split("/").some((p) => p === "." || p === "..")) invalid("Skill 来源路径无效。");
   if (url.protocol !== "https:" || url.username || url.password || url.search || /%(?:2e|2f|5c)/i.test(url.pathname))
     invalid("Git Skill 来源需要不含凭证的 HTTPS 仓库地址。");
   if (url.pathname.split("/").some((p) => p === ".." || PROTO_KEYS.has(p))) invalid("Skill 来源路径无效。");
@@ -110,9 +108,7 @@ export function parseSkillSource(input: string): SkillSourceSpec {
   url.hash = "";
   const repo = url.toString().replace(/\/$/, "");
   const suffix = new URLSearchParams(compact({ ref, path: subpath }) as Record<string, string>);
-  const locator = skill
-    ? `${repo}#${ref ? encodeURIComponent(ref) : ""}@${encodeURIComponent(skill)}`
-    : `${repo}${suffix.size ? `#${suffix}` : ""}`;
+  const locator = skill ? `${repo}#${ref ? encodeURIComponent(ref) : ""}@${encodeURIComponent(skill)}` : `${repo}${suffix.size ? `#${suffix}` : ""}`;
   return compact({ kind: "git" as const, locator, input: repo, ref, subpath, skill });
 }
 
@@ -279,55 +275,55 @@ process.send({type:'validate',nonce:p.nonce,directory:dir},e=>{if(e)die();});awa
 try{report({type:'done',nonce:p.nonce,result:await(${installWithApi.toString()})(api,p.spec,p.work,validate,{fs,path,childProcess})});}
 catch(e){report({type:'error',nonce:p.nonce,code:typeof e?.code==='string'?e.code:'',status:typeof e?.status==='number'?e.status:502});}`;
 
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-      cwd: work, env: remoteEnv(work), shell: false, detached: process.platform !== "win32",
-      windowsHide: true, stdio: ["pipe", "pipe", "pipe", "ipc"],
+  const unavail = (m: string) => fail(502, "skill_source_unavailable", m);
+  const limitCtrl = new AbortController();
+  const signal = combineAbortSignal(opts.signal) ? AbortSignal.any([opts.signal!, limitCtrl.signal]) : limitCtrl.signal;
+  let result: StageResult | undefined, failure: unknown;
+  let runRes: Awaited<ReturnType<typeof runManagedCommand>>;
+  try {
+    runRes = await runManagedCommand(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: work, env: remoteEnv(work), stdin: JSON.stringify({ apiUrl, nonce, spec, work }),
+      signal, timeoutMs: opts.timeoutMs ?? 60_000, maxOutputBytes: 1024 * 1024, maxTailChars: 1024, ipc: true,
+      onOutputLimit: () => limitCtrl.abort(),
+      onMessage: (msg, child, stop) => {
+        const m = msg && typeof msg === "object"
+          ? msg as { nonce?: unknown; type?: unknown; directory?: unknown; result?: StageResult; code?: string; status?: number }
+          : undefined;
+        if (!m || m.nonce !== nonce || failure) {
+          failure ??= unavail("Skill 来源进程返回无效消息。");
+          return stop(failure);
+        }
+        if (m.type === "validate" && typeof m.directory === "string") {
+          const tmpRoot = path.join(work, "tmp");
+          if (m.directory === tmpRoot || !isContained(tmpRoot, m.directory)) {
+            failure = fail(400, "invalid_skill", "Skill 来源目录越界。");
+            return stop(failure);
+          }
+          void validate(m.directory).then(() => {
+            if (!failure && child.connected) child.send({ type: "approved", nonce });
+          }, (err) => {
+            failure = err;
+            stop(err);
+          });
+        } else if (m.type === "done" && m.result && typeof m.result.directory === "string" && isCommitHex(m.result.commit)) {
+          result = m.result;
+        } else if (m.type === "error") {
+          failure = sourceError(Object.assign(new Error("官方 Skill 来源处理失败。"), { code: m.code, status: m.status }), true);
+        } else {
+          failure = unavail("Skill 来源进程返回无效结果。");
+          stop(failure);
+        }
+      },
     });
-    const unavail = (m: string) => fail(502, "skill_source_unavailable", m);
-    let settled = false, result: StageResult | undefined, failure: unknown, diagBytes = 0;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", abort);
-      if (failure) reject(failure);
-      else if (result) resolve(result);
-      else reject(unavail("官方 Skill 来源进程未返回有效结果。"));
-    };
-    const stop = (err: unknown) => {
-      if (settled || failure) return;
-      failure = err;
-      if (child.pid) void killProcessTree(child.pid).catch(() => child.kill("SIGKILL"));
-    };
-    const abort = () => stop(fail(409, "skill_source_cancelled", "Skill 来源处理已取消。"));
-    const timer = setTimeout(() => stop(fail(504, "skill_source_timeout", "Skill 来源处理超时。")), opts.timeoutMs ?? 60_000);
-    timer.unref();
-    opts.signal?.addEventListener("abort", abort, { once: true });
-    if (opts.signal?.aborted) abort();
-    for (const s of [child.stdout!, child.stderr!])
-      s.on("data", (d: Buffer) => void ((diagBytes += d.length) > 1024 * 1024 && stop(unavail("Skill 来源进程输出超过上限。"))));
-    child.stdin!.on("error", () => {});
-    child.on("error", () => {
-      failure = unavail("无法启动官方 Skill 来源处理进程。");
-      finish();
-    });
-    child.on("message", (msg: unknown) => {
-      const m = msg && typeof msg === "object"
-        ? msg as { nonce?: unknown; type?: unknown; directory?: unknown; result?: StageResult; code?: string; status?: number }
-        : undefined;
-      if (!m || m.nonce !== nonce || settled || failure) return stop(unavail("Skill 来源进程返回无效消息。"));
-      if (m.type === "validate" && typeof m.directory === "string") {
-        const tmpRoot = path.join(work, "tmp");
-        if (m.directory === tmpRoot || !isContained(tmpRoot, m.directory)) return stop(fail(400, "invalid_skill", "Skill 来源目录越界。"));
-        void validate(m.directory).then(() => void (!failure && child.connected && child.send({ type: "approved", nonce })), stop);
-      } else if (m.type === "done" && m.result && typeof m.result.directory === "string" && isCommitHex(m.result.commit)) result = m.result;
-      else if (m.type === "error") failure = sourceError(Object.assign(new Error("官方 Skill 来源处理失败。"), { code: m.code, status: m.status }), true);
-      else stop(unavail("Skill 来源进程返回无效结果。"));
-    });
-    child.once("close", finish);
-    child.stdin!.end(JSON.stringify({ apiUrl, nonce, spec, work }));
-  });
+  } catch (e) {
+    throw failure ?? (e instanceof SkillSourceError ? e : unavail("无法启动官方 Skill 来源处理进程。"));
+  }
+  if (failure) throw failure;
+  if (runRes.overflow) throw unavail("Skill 来源进程输出超过上限。");
+  if (runRes.aborted) throw fail(409, "skill_source_cancelled", "Skill 来源处理已取消。");
+  if (runRes.timedOut) throw fail(504, "skill_source_timeout", "Skill 来源处理超时。");
+  if (!result) throw unavail("官方 Skill 来源进程未返回有效结果。");
+  return result;
 }
 
 export async function installSkillSource(
