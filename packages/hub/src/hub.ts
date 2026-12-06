@@ -181,7 +181,6 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   }
 
   probeMemory(sig?: AbortSignal) { return probeHindsightConnection(this._liveSettings.memory, sig); }
-  probeModel(draft?: P.ModelProbeRequest, sig?: AbortSignal) { return this._probeModel(draft, sig); }
   computeUsageStats(range: "today" | "7" | "30" = "today", c = BG) { return computeHubUsageStats(this, range, c); }
 
   async getRecentWork(tid = "root", c = BG): Promise<P.RecentWorkSnapshot> {
@@ -317,8 +316,6 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   refreshProviderModels(pid: string) {
     return this._requireProviderManager("Current Models instance does not manage provider credentials").refreshProvider(pid);
   }
-  discoverProviderModels(req: P.DiscoverModelsRequest) { return this._discoverProviderModels(req); }
-  resolveModelMetadata(req: P.ResolveModelMetadataRequest) { return this._resolveModelMetadata(req); }
   startProviderOAuth(pid: string) {
     return this._requireProviderManager("Current Models instance does not support OAuth login").startOAuthLogin(pid);
   }

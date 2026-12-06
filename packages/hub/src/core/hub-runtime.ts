@@ -795,13 +795,13 @@ export class HubRuntime {
     if (!this._rt.providerManager) throw new Error(msg);
     return this._rt.providerManager;
   }
-  _discoverProviderModels(req: P.DiscoverModelsRequest) {
+  discoverProviderModels(req: P.DiscoverModelsRequest) {
     return this._requireProviderManager("Current Models instance does not manage providers").discoverModels(req);
   }
-  _resolveModelMetadata(req: P.ResolveModelMetadataRequest) {
+  resolveModelMetadata(req: P.ResolveModelMetadataRequest) {
     return this._requireProviderManager("Current Models instance does not manage providers").resolveModelMetadata(req);
   }
-  async _probeModel(draft?: P.ModelProbeRequest, signal?: AbortSignal): Promise<P.ModelProbeResult> {
+  async probeModel(draft?: P.ModelProbeRequest, signal?: AbortSignal): Promise<P.ModelProbeResult> {
     const saved = normalizeModelConfig(this._liveSettings.model);
     const pid = draft?.providerId?.trim();
     if (!pid) return probeOpenAICompatibleGateway(saved, draft, signal);

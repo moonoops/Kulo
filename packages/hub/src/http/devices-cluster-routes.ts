@@ -481,7 +481,7 @@ const deviceRouter = createHubRouter<DeviceCtx>([
     requireMobileConnector(c.req);
     const id = c.currentDevice(c.req, c.parsedUrl);
     if (devices.mobileIdentity(id)?.platform === "watchos") devErr("Apple Watch 不支持执行设备连接。", 403, "mobile_env_unsupported");
-    const mode = c.body.mode ?? "replace";
+    const { mode = "replace" } = c.body;
     if (mode !== "staged" && mode !== "replace") devErr("手机连接租约模式无效。", 400, "invalid_request");
     devices.mobileProfile(id, publicEndpoints.buildMobileMetadata(await mobileConnector.status()), "hub-snapshot");
     if (c.res.destroyed || c.req.aborted) return;

@@ -352,7 +352,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     resolveProviderApiKey: (pid, url) => pm?.resolveProbeApiKey(pid, url) ?? Promise.resolve(undefined),
   });
   const imageConfiguration = new KuloImageConfiguration({
-    harness, capabilities, providers, discover: (req) => rt._discoverProviderModels(req), onChanged: bcastCaps,
+    harness, capabilities, providers, discover: (req) => rt.discoverProviderModels(req), onChanged: bcastCaps,
   });
 
   const commitAgentOp = async <T extends object>(
@@ -374,8 +374,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
 
   const modelConfiguration = new KuloModelConfiguration({
     harness, settings: settingsView, providers, redact, rememberSecrets: (v) => cm.rememberSecrets(v),
-    discover: (r) => rt._discoverProviderModels(r), probe: (r, s) => rt._probeModel(r, s),
-    resolveMetadata: (r) => rt._resolveModelMetadata(r), onChanged: bcastCaps,
+    discover: (r) => rt.discoverProviderModels(r), probe: (r, s) => rt.probeModel(r, s),
+    resolveMetadata: (r) => rt.resolveModelMetadata(r), onChanged: bcastCaps,
     hasSavedProviderKey: async (id, url) => Boolean(await pm?.resolveProbeApiKey(id, url)),
     saveProvider: async ({ provider, expectedSettingsRevision, defaultModelId, apiKey, operationKey, fingerprint, commit }) => {
       let prevCred: Credential | undefined;
@@ -582,7 +582,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
     deviceController: () => _rt.deviceController, joinStaging: ext.deviceJoinStaging,
     hasRunningLocalTasks: async () => Object.values((await harness.snapshot(KuloStateDoc, BG))?.tickets ?? {}).some(isTicketUnfinished),
-    resolveModelMetadata: (r) => rt._resolveModelMetadata(r),
+    resolveModelMetadata: (r) => rt.resolveModelMetadata(r),
     refreshModelMetadata: async (force) => pm ? pm.metadataRegistry.refresh({ force }) : { updated: false, fromCache: true, source: "bundled" },
     isOfficialNativeSearchAllowed: (pid) => pm?.isOfficialNativeSearchAllowed(pid) ?? false,
     tools: (ctx, exts) => rt._resolveExtensionsTools(exts ?? [], saSurface(ctx)),
