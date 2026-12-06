@@ -1,0 +1,438 @@
+import type http from "node:http";
+import type { Duplex } from "node:stream";
+import { URL } from "node:url";
+import { WebSocketServer, type WebSocket } from "ws";
+import type * as P from "@kulo/protocol";
+import type { ApnsPushRuntime } from "../apns-runtime.js";
+import { attachComputerPreviewSocket } from "../computer-preview-socket.js";
+import { compact } from "../core/validation.js";
+import type { KuloHub } from "../hub.js";
+import { ProjectError } from "../projects.js";
+import { topicActivity } from "../topic-activity.js";
+import { hasProxyForwardingHeaders, isDirectLocalHttpRequest, isSameOriginHttpRequest } from "./authority.js";
+import {
+  assertClientCommandAvailable, clientCommandAck, clientCommandError,
+  clientCommandReference, dispatchClientCommand, isSharedClientCommand, type ClientCommandReceipt,
+} from "./client-commands.js";
+import { ClientEventStream, createClientSnapshotPublisher } from "./client-event-stream.js";
+import type { createClusterServerRuntime, HubServerState } from "./cluster-server.js";
+import type { HubHttpRouteContext } from "./context.js";
+
+type MsgOf<T extends P.HubToClientMessage["type"]> = Extract<P.HubToClientMessage, { type: T }>;
+interface ClientMeta {
+  principal: string; manage?: boolean; deltas?: boolean; topic?: string; saId?: string; ticketId?: string; dispose?: () => void;
+}
+const DELIVER_ACTIONS = new Set(["ticket.retry", "ticket.stop", "schedule.stop", "schedule.delete", "assistant.item_action"]);
+const SSE_HEADERS = { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-store, must-revalidate", connection: "keep-alive", "x-accel-buffering": "no" };
+
+function rejectUpgrade(socket: Duplex, statusLine: string): void {
+  socket.write(`HTTP/1.1 ${statusLine}\r\n\r\n`);
+  socket.destroy();
+}
+const upgradeTo = (wss: WebSocketServer, req: http.IncomingMessage, socket: Duplex, head: Buffer) =>
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+
+export function createHubWsHub(
+  hub: KuloHub, cluster: ReturnType<typeof createClusterServerRuntime>, state: HubServerState,
+  getApns: () => Pick<ApnsPushRuntime, "onClientPresence" | "onSocketOpen" | "onSocketActivity" | "onSocketClose">,
+) {
+  const { devices, relayBridge, isMobileConnector, requestOrigin, transportRoute, requestAuthority } = cluster;
+  const clients = new Map<WebSocket, ClientMeta>();
+  const lastActivities = new Map<string, string>();
+  const voiceClients = new Map<WebSocket, { id: string; principal: string }>();
+  const assistantSse = new Map<http.ServerResponse, NodeJS.Timeout>();
+  let sseClosed = false;
+
+  const clientWss = new WebSocketServer({ noServer: true, perMessageDeflate: { serverNoContextTakeover: true, clientNoContextTakeover: true, threshold: 1024 } });
+  const envWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+  const probeWss = new WebSocketServer({ noServer: true, maxPayload: 2048 });
+  const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
+  const previewWss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+
+  const publishClientSnapshot = createClientSnapshotPublisher(
+    hub, () => devices.hubId, cluster.buildClusterClientSummary,
+    (id) => (devices.isMobilePrincipal(id) ? devices.mobilePresence.readCursors(id) : undefined),
+  );
+  const clientEvents = new ClientEventStream(publishClientSnapshot, hub, () => hub.connectionManager.redactionRevision);
+
+  const sendMatching = (encoded: string, pred: (m: ClientMeta) => boolean) => {
+    for (const [ws, m] of clients) if (ws.readyState === ws.OPEN && pred(m)) ws.send(encoded);
+  };
+  const hasTopicWs = () => {
+    for (const m of clients.values()) if (m.topic) return true;
+    return false;
+  };
+  const dropSse = (res: http.ServerResponse) => {
+    clearInterval(assistantSse.get(res));
+    assistantSse.delete(res);
+  };
+  const writeSse = (res: http.ServerResponse, frame: string) => {
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        res.write(frame);
+        return;
+      } catch {
+        res.destroy();
+      }
+    }
+    dropSse(res);
+  };
+  const sendSse = (event: string, data: unknown) => {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of assistantSse.keys()) writeSse(res, frame);
+  };
+  const bc = (msg: P.HubToClientMessage) => {
+    if (!hasTopicWs() && !clientEvents.hasChannels) return;
+    const encoded = JSON.stringify(msg);
+    sendMatching(encoded, (m) => Boolean(m.topic));
+    if (clientEvents.hasChannels) clientEvents.broadcast(msg, encoded);
+  };
+
+  const unsubscribeHub = hub.subscribe({
+    onVoice: (snapshot) => bc({ type: "hub.voice", snapshot }),
+    onCapabilities: (snapshot) => bc({ type: "hub.capabilities", snapshot: { ...snapshot, inputs: [] } }),
+    onBuiltinMemory: (s) => bc({ type: "hub.builtin_memory", state: s }),
+    onProjects: (projects) => bc({ type: "hub.projects", projects }),
+    onEnvs: (envs) => bc({ type: "hub.envs", envs }),
+    onExpression: (expression) => bc({ type: "hub.expression", expression }),
+    onSettings: (settings) => bc({ type: "hub.settings", settings }),
+    onSettingsAssistant: (snapshot) => sendMatching(JSON.stringify({ type: "hub.settings_assistant", snapshot }), (m) => Boolean(m.saId)),
+    onTicketDelta: (delta, snapshot) => {
+      if (!hasTopicWs() && !clientEvents.hasChannels) return;
+      let inc: string | undefined;
+      let full: string | undefined;
+      const encode = (d: boolean) => d
+        ? (inc ??= JSON.stringify({ type: "hub.ticket_delta", ...delta }))
+        : (full ??= JSON.stringify({ type: "hub.tickets", ...snapshot() }));
+      for (const [ws, m] of clients) if (ws.readyState === ws.OPEN && m.topic) ws.send(encode(Boolean(m.deltas)));
+      clientEvents.broadcastTickets(encode);
+    },
+    onUiCard: (card) => {
+      const encoded = JSON.stringify({ type: "hub.ui_card", card });
+      sendMatching(encoded, (m) => m.topic === card.topicId);
+      if (card.topicId?.startsWith("settings-")) sendMatching(encoded, (m) => Boolean(m.saId));
+    },
+    onTopicView: (topicId, messages, live, conversationId, viewOpts) => {
+      const activity = topicActivity(messages, live);
+      const sig = JSON.stringify(activity);
+      if (lastActivities.get(topicId) !== sig) {
+        lastActivities.set(topicId, sig);
+        bc({ type: "hub.topic_activity", topicId, activity });
+      }
+      const conv = conversationId === undefined ? {} : { conversationId };
+      const frames: Array<{ frame: MsgOf<"hub.messages"> | MsgOf<"hub.live">; data: string }> = [
+        ...(viewOpts?.messagesChanged === false ? [] : [{ frame: { type: "hub.messages" as const, topicId, ...conv, messages, historyBefore: hub.getTopicHistoryBefore(topicId) }, data: "" }]),
+        { frame: { type: "hub.live" as const, topicId, ...conv, live }, data: "" },
+      ];
+      for (const [ws, m] of clients) {
+        if (ws.readyState === ws.OPEN && m.topic === topicId) for (const item of frames) ws.send((item.data ||= JSON.stringify(item.frame)));
+      }
+      if (clientEvents.hasTopicChannel(topicId)) for (const item of frames) clientEvents.broadcast(item.frame, (item.data ||= JSON.stringify(item.frame)));
+    },
+    onNotification: (event) => {
+      bc({ type: "hub.notification", event });
+      if (event.kind === "assistant_alert" || event.urgency === "high" || event.urgency === "critical") sendSse("assistant_alert", { event });
+    },
+    onTopics: (topics) => {
+      const ids = new Set(topics.map((t) => t.id));
+      for (const id of lastActivities.keys()) if (!ids.has(id)) lastActivities.delete(id);
+      bc({ type: "hub.topics", topics });
+      const proactive = topics.filter((t) => t.origin === "proactive" && !t.deletedAt);
+      if (proactive.length) sendSse("proactive_topics", { topics: proactive });
+    },
+    onAssistantItems: (assistantRevision, items) => {
+      bc({ type: "hub.assistant_items", assistantRevision, items });
+      sendSse("assistant_items", { assistantRevision, items });
+    },
+    onTicketTelemetry: (t) => sendMatching(JSON.stringify(compact({
+      type: "hub.ticket_telemetry", ticketId: t.ticketId, runEpoch: t.runEpoch,
+      sessionId: t.sessionId || undefined, contextUsage: t.contextUsage, activeSessionMode: t.activeSessionMode,
+    })), (m) => m.ticketId === t.ticketId),
+  });
+
+  probeWss.on("connection", (ws) => {
+    const timer = setTimeout(() => ws.close(1000, "Probe timeout"), 10_000);
+    ws.once("message", (data, binary) => {
+      const bytes = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+      if (binary || bytes.byteLength > 1024) ws.close(1003, "Invalid probe");
+      else ws.send(bytes.toString());
+    }).once("close", () => clearTimeout(timer));
+  });
+  envWss.on("connection", (ws) => hub.envManager.handleEnvWebSocket(ws));
+
+  clientWss.on("connection", (ws, req) => {
+    const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const wsAuth = requestAuthority(req, parsedUrl);
+    const principal = wsAuth.principalId;
+    if (!principal) return ws.close(1008, "Unauthorized");
+    const initTopic = parsedUrl.searchParams.get("topic")?.trim() || "root";
+    const initVer = Number(parsedUrl.searchParams.get("selectionVersion"));
+    const meta: ClientMeta = {
+      principal, manage: wsAuth.canManageDevices, deltas: parsedUrl.searchParams.get("ticketDeltas") === "1",
+    };
+    clients.set(ws, meta);
+    let selection = { topicId: initTopic, version: Number.isSafeInteger(initVer) && initVer >= 0 ? initVer : 0 };
+    let initialized = false;
+    const sourceDeviceKnown = !devices.isLocalPrincipal(principal) || isDirectLocalHttpRequest(req);
+    const initPresence = parsedUrl.searchParams.get("presence") === "foreground" ? "foreground" : "background";
+    const mobileConn = wsAuth.isMobilePrincipal ? devices.mobilePresence.openConnection(principal, initPresence, initTopic, transportRoute(req)) : undefined;
+    const apns = getApns();
+    if (wsAuth.isMobilePrincipal) {
+      apns.onSocketOpen(ws, principal, initPresence);
+      const bump = () => {
+        mobileConn?.activity();
+        apns.onSocketActivity(ws);
+      };
+      ws.on("ping", bump).on("pong", bump).on("message", bump).once("close", () => {
+        mobileConn?.close();
+        apns.onSocketClose(ws);
+      });
+    }
+
+    const send = (msg: P.HubToClientMessage) => {
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
+    };
+    const redact = (m: string) => hub.connectionManager.redact(m);
+    const isCurrent = (sel: typeof selection) => sel === selection && ws.readyState === ws.OPEN && !state.closing;
+    let snapPromise: Promise<string | undefined> | undefined;
+    const sendSnapshot = () => (snapPromise ??= (async () => {
+      while (ws.readyState === ws.OPEN && !state.closing) {
+        const reqSel = selection;
+        let published: string | undefined;
+        await publishClientSnapshot(reqSel.topicId, principal, reqSel.version, (frame) => {
+          published = frame.activeTopicId;
+          if (reqSel.topicId !== published) selection = { ...reqSel, topicId: published };
+          meta.topic = published;
+          send(frame);
+        }, { fallbackToRoot: true, isCurrent: () => isCurrent(reqSel) });
+        if (published) return published;
+      }
+    })().finally(() => {
+      snapPromise = undefined;
+    }));
+
+    const selectTopic = async (msg: Extract<P.ClientToHubMessage, { type: "topic.select" }>) => {
+      if (msg.selectionVersion !== undefined && msg.selectionVersion < selection.version) return;
+      const reqSel = { topicId: msg.topicId, version: msg.selectionVersion ?? selection.version + 1 };
+      selection = reqSel;
+      try {
+        await hub.getTopicView(reqSel.topicId);
+        if (!isCurrent(reqSel)) return;
+        await hub.publishCurrentTopicView(reqSel.topicId, (v) => {
+          if (!isCurrent(reqSel)) return;
+          meta.topic = v.topicId;
+          send({ type: "hub.topic_activity", topicId: v.topicId, activity: topicActivity(v.messages, v.live) });
+          send({ type: "hub.messages", topicId: v.topicId, conversationId: v.conversationId, messages: v.messages, historyBefore: v.historyBefore, selectionVersion: reqSel.version });
+          send({ type: "hub.live", topicId: v.topicId, conversationId: v.conversationId, live: v.live, selectionVersion: reqSel.version });
+        });
+      } catch (error) {
+        if (!isCurrent(reqSel)) return;
+        selection = { ...reqSel, topicId: meta.topic ?? "root" };
+        throw error;
+      }
+    };
+    const noteTopicClient = (topicId: string) => {
+      if (meta.saId) hub.settingsAssistant.noteTopicClient(topicId, meta.saId);
+    };
+    const bindSa = (cid: string) => {
+      if (meta.saId && meta.saId !== cid) throw new Error("设置助手客户端标识不可更改。");
+      meta.saId = cid;
+    };
+    const reqSa = (expected?: string) => {
+      if (expected ? meta.saId !== expected : !meta.saId) throw new Error("请先连接设置助手。");
+    };
+
+    ws.on("message", async (raw) => {
+      if (ws.readyState !== ws.OPEN || state.closing) return;
+      let msg: P.ClientToHubMessage;
+      try {
+        msg = JSON.parse(raw.toString("utf8")) as P.ClientToHubMessage;
+      } catch {
+        return send({ type: "hub.error", code: "malformed_json", message: "Malformed JSON message" });
+      }
+      if (!msg || typeof msg !== "object" || typeof msg.type !== "string") {
+        return send({ type: "hub.error", code: "invalid_message", message: "Invalid WebSocket message envelope" });
+      }
+      let ref = clientCommandReference(msg);
+      const reqId = ref.requestId;
+      const ack = (receipt?: ClientCommandReceipt) => {
+        if (reqId || ref.commandId) send(clientCommandAck(ref, receipt));
+      };
+      try {
+        if (msg.type !== "client.presence" && !initialized) await firstSnapshot;
+        if (ws.readyState !== ws.OPEN || state.closing) return;
+        if (!meta.topic && !["state.sync", "client.ping", "client.presence"].includes(msg.type)) {
+          throw new ProjectError(503, "client_snapshot_unavailable", "中枢会话尚未就绪，请稍后重试。");
+        }
+        ref = clientCommandReference(msg, selection.topicId);
+        if (isSharedClientCommand(msg)) {
+          return ack(await dispatchClientCommand(hub, devices, {
+            principalId: principal, sourceDeviceKnown, selectedTopic: selection.topicId, selectTopic, syncState: sendSnapshot, noteTopicClient,
+            onPresence: (f) => {
+              apns.onClientPresence(ws, f.state, f.activeTopicId, f.seq);
+              mobileConn?.setPresence(f.state, f.activeTopicId, f.seq);
+            },
+          }, msg));
+        }
+        assertClientCommandAvailable(hub, msg.type);
+        const deviceId = meta.principal || devices.localNodeId;
+        const isLocalDisplay = wsAuth.isHubLocalDisplay;
+        const sa = hub.settingsAssistant;
+        let receipt: ClientCommandReceipt | undefined;
+        if (msg.type === "settings.assistant.subscribe" || msg.type === "settings.assistant.context") {
+          bindSa(msg.context.clientId);
+          sa.updateContext(msg.context, { isLocalDisplay, principalId: principal });
+          if (msg.type === "settings.assistant.subscribe") send(compact({ type: "hub.settings_assistant" as const, snapshot: await sa.getSnapshot(), requestId: reqId }));
+        } else if (msg.type === "settings.assistant.send") {
+          bindSa(msg.context.clientId);
+          await sa.send(msg.content, msg.context, reqId, msg.attachments, deviceId, msg.expectedTopicId, { isLocalDisplay });
+        } else if (msg.type === "settings.assistant.abort") await sa.abort(msg.expectedTopicId);
+        else if (msg.type === "settings.assistant.new") {
+          reqSa();
+          await sa.newConversation(msg.expectedTopicId, reqId);
+        } else if (msg.type === "settings.assistant.select" || msg.type === "settings.assistant.delete") {
+          reqSa();
+          if (msg.type === "settings.assistant.select") await sa.selectConversation(msg.topicId, msg.expectedTopicId, reqId);
+          else await sa.deleteConversation(msg.topicId, msg.expectedTopicId, reqId);
+        } else if (msg.type === "settings.assistant.action") {
+          reqSa(msg.clientId);
+          await sa.decide(msg.actionId, msg.decision, msg.clientId, msg.error, msg.expectedTopicId);
+        } else if (msg.type === "chat.retry") {
+          const targetTopic = msg.topicId || selection.topicId;
+          noteTopicClient(targetTopic);
+          receipt = await hub.deliverClientMessage({ ...msg, topicId: targetTopic }, deviceId);
+        } else if (msg.type === "ticket.inspect") {
+          meta.ticketId = msg.ticketId;
+          send({ type: "hub.ticket_detail", ...(await hub.inspectTicketDetail(msg.ticketId)) });
+          receipt = { ticketId: msg.ticketId };
+        } else if (DELIVER_ACTIONS.has(msg.type)) receipt = await hub.deliverClientMessage(msg as never, deviceId);
+        else if (msg.type !== "client.ping") throw Object.assign(new Error("当前中枢不支持此操作，请更新并重新启动中枢。"), { code: "unsupported_action" });
+        ack(receipt);
+      } catch (err) {
+        send(clientCommandError(err, redact, ref));
+      }
+    }).once("close", () => {
+      clients.delete(ws);
+      if (meta.saId && ![...clients.values()].some((m) => m.saId === meta.saId)) hub.settingsAssistant.forgetContext(meta.saId);
+    });
+
+    const firstSnapshot = sendSnapshot()
+      .catch((err: unknown) => send({
+        ...clientCommandError(err, redact, { action: "state.sync" }),
+        status: err instanceof Error && err.name === "SessionFailed" ? 503 : 500, retryable: true,
+      }))
+      .finally(() => {
+        initialized = true;
+      });
+  });
+
+  const closeMatching = async (pred: (principal: string) => boolean, code: number, reason: string) => {
+    await Promise.all([...voiceClients.values()].filter((c) => pred(c.principal)).map((c) => hub.voiceCalls.end(c.id, c.principal)));
+    for (const [ws, m] of clients) if (pred(m.principal)) ws.close(code, reason);
+    for (const ws of probeWss.clients) ws.close(code, reason);
+  };
+  const clearPreviews = () => {
+    for (const [ws, m] of clients) {
+      if (!m.dispose) continue;
+      m.dispose();
+      clients.delete(ws);
+      ws.terminate();
+    }
+  };
+
+  return {
+    clientEvents, publishClientSnapshot, broadcastToAllClients: bc,
+    broadcastSshJobUpdate: (job: P.DeviceSshOnboardingJob) => sendMatching(JSON.stringify({ type: "hub.device_ssh_job", job }), (m) => Boolean(m.manage)),
+    resolvePrincipalForClient: (clientId?: string) => (clientId && [...clients.values()].find((m) => m.saId === clientId)?.principal) || devices.localNodeId,
+    async handleAssistantStreamRoute({ pathname, req, res }: HubHttpRouteContext) {
+      if (pathname !== "/api/assistant/stream" || req.method !== "GET") return false;
+      res.setHeader("cache-control", "no-store");
+      const initial = await hub.getAssistantItemsSnapshot();
+      if (res.writableEnded || res.destroyed) return true;
+      if (sseClosed) {
+        res.end();
+        return true;
+      }
+      res.writeHead(200, SSE_HEADERS);
+      assistantSse.set(res, setInterval(() => writeSse(res, ": keepalive\n\n"), 20_000).unref());
+      res.once("close", () => dropSse(res));
+      writeSse(res, `event: assistant_items\ndata: ${JSON.stringify(initial)}\n\n`);
+      return true;
+    },
+    handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer) {
+      const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const { pathname } = parsedUrl;
+      if (pathname === "/ws/relay") return relayBridge.handleUpgrade(req, socket, head);
+      if (pathname === "/ws/env") return upgradeTo(envWss, req, socket, head);
+      if (pathname === "/ws/mobile-probe") {
+        const token = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
+        const role = parsedUrl.searchParams.get("role");
+        const id = role === "env" ? devices.authenticateEnv(token) : role === "client" ? devices.authenticateClient(token) : undefined;
+        return !isMobileConnector(req) || !devices.enabled || !id ? rejectUpgrade(socket, "401 Unauthorized") : upgradeTo(probeWss, req, socket, head);
+      }
+      const voiceRoute = /^\/api\/voice\/calls\/([^/]+)\/socket$/.exec(pathname);
+      if (!voiceRoute && pathname !== "/ws/client" && pathname !== "/ws/computer-preview") return rejectUpgrade(socket, "404 Not Found");
+      if (hasProxyForwardingHeaders(req, isMobileConnector(req))) return rejectUpgrade(socket, "403 Forbidden");
+      const principal = requestAuthority(req, parsedUrl).principalId;
+      if (!principal || !isSameOriginHttpRequest(req, requestOrigin)) return rejectUpgrade(socket, "401 Unauthorized");
+      if (pathname === "/ws/client") return upgradeTo(clientWss, req, socket, head);
+      if (voiceRoute) {
+        return voiceWss.handleUpgrade(req, socket, head, (ws) => {
+          const id = decodeURIComponent(voiceRoute[1]!);
+          voiceClients.set(ws, { id, principal });
+          ws.once("close", () => voiceClients.delete(ws));
+          void hub.voiceCalls.attach(id, principal, ws).catch((e: unknown) => {
+            if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "error", message: hub.connectionManager.redact(e instanceof Error ? e.message : "通话连接失败。") }));
+            ws.close(1011, "Voice connection failed");
+          });
+        });
+      }
+      if (state.closing) return rejectUpgrade(socket, "401 Unauthorized");
+      const topicId = parsedUrl.searchParams.get("topicId") ?? "root";
+      if (!topicId || topicId.length > 160 || /[\x00-\x20\x7f]/.test(topicId)) return rejectUpgrade(socket, "400 Bad Request");
+      if ([...clients.values()].filter((m) => m.dispose && m.principal === principal).length >= 4) return rejectUpgrade(socket, "429 Too Many Requests");
+      previewWss.handleUpgrade(req, socket, head, (ws) => {
+        const port = state.port;
+        const dispose = attachComputerPreviewSocket(ws, hub, topicId, {
+          isPrincipalActive: () => devices.isLocalPrincipal(principal) || (devices.enabled && devices.view(port, `http://localhost:${port}`).devices.some((d) => d.id === principal)),
+        });
+        clients.set(ws, { principal, dispose });
+        ws.once("close", () => {
+          dispose();
+          clients.delete(ws);
+        });
+      });
+    },
+    terminateAllForRebind() {
+      for (const wss of [clientWss, envWss, voiceWss, probeWss]) for (const c of wss.clients) c.terminate();
+      clientEvents.disconnect();
+      clearPreviews();
+    },
+    async revokeInterconnectionDisabled() {
+      clientEvents.revoke((id) => !devices.isLocalPrincipal(id));
+      await closeMatching((id) => !devices.isLocalPrincipal(id), 4003, "Device interconnection disabled");
+    },
+    revokeDevice: (id: string) => closeMatching((p) => p === id, 4001, "Device removed"),
+    closeStreams() {
+      unsubscribeHub();
+      sseClosed = true;
+      for (const res of assistantSse.keys()) {
+        dropSse(res);
+        res.end();
+      }
+      clientEvents.close();
+    },
+    closeSockets() {
+      for (const ws of clientWss.clients) {
+        try {
+          ws.close(1001, "Server closing");
+        } catch {
+          /* ignore */
+        }
+      }
+      clearPreviews();
+      for (const wss of [voiceWss, envWss, probeWss]) for (const ws of wss.clients) ws.terminate();
+      for (const wss of [clientWss, previewWss, voiceWss, envWss, probeWss]) wss.close();
+    },
+  };
+}

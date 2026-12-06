@@ -5,84 +5,69 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 export type ResponseEncoding = "br" | "gzip";
+interface StatStamp { ino: number; size: number; mtimeMs: number }
+interface AssetMeta extends StatStamp { canonicalFile: string; ext: string; mime: string; etag: string }
+interface HtmlEntry extends StatStamp { sandboxOrigin: string; csp: string; etag: string; raw: Buffer; br?: Buffer; gzip?: Buffer }
 
 const COMPRESS_THRESHOLD = 1024;
-const MAX_CACHED_ASSETS = 512;
-const MAX_CACHED_HTML = 16;
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
   ".mjs": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml",
-  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-  ".webp": "image/webp", ".woff2": "font/woff2", ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
+  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".woff2": "font/woff2", ".ico": "image/x-icon",
 };
-const COMPRESSIBLE_EXTS: ReadonlySet<string> = new Set([".html", ".js", ".mjs", ".css", ".json", ".svg"]);
-const SECURITY_HEADERS: http.OutgoingHttpHeaders = { "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" };
+const COMPRESSIBLE = new Set([".html", ".js", ".mjs", ".css", ".json", ".svg"]);
+const SEC_HEADERS: http.OutgoingHttpHeaders = { "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" };
 
-interface CachedAssetMeta {
-  canonicalFile: string; ext: string; mime: string; ino: number; size: number; mtimeMs: number; etag: string;
-}
-interface CachedHtmlEntry {
-  canonicalFile: string; ino: number; size: number; mtimeMs: number; sandboxOrigin: string;
-  csp: string; etag: string; raw: Buffer; br?: Buffer; gzip?: Buffer;
+export function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(header) ? header.join(", ") : header;
+  if (!raw) return false;
+  const target = etag.replace(/^W\//, "").trim();
+  return raw.split(",").some((p) => {
+    const c = p.trim();
+    return Boolean(c) && (c === "*" || c.replace(/^W\//, "").trim() === target);
+  });
 }
 
 export function selectContentEncoding(acceptEncoding: string | string[] | undefined): ResponseEncoding | null {
   const raw = Array.isArray(acceptEncoding) ? acceptEncoding.join(",") : acceptEncoding;
   if (!raw) return null;
-  let brQ = 0, gzipQ = 0;
+  let brQ = 0;
+  let gzipQ = 0;
   for (const part of raw.split(",")) {
     const [tokenRaw, ...params] = part.trim().toLowerCase().split(";");
     const token = tokenRaw?.trim();
     if (token !== "br" && token !== "gzip") continue;
-    let q = 1;
-    for (const p of params) {
-      const m = /^q\s*=\s*(\d(?:\.\d+)?)$/.exec(p.trim());
-      if (m) q = Number(m[1]);
-    }
+    const m = params.map((p) => /^q\s*=\s*(\d(?:\.\d+)?)$/.exec(p.trim())).find(Boolean);
+    const q = m ? Number(m[1]) : 1;
     if (token === "br") brQ = Math.max(brQ, q);
     else gzipQ = Math.max(gzipQ, q);
   }
   return brQ > 0 && brQ >= gzipQ ? "br" : gzipQ > 0 ? "gzip" : null;
 }
 
-function brotliOpts(sizeHint: number): zlib.BrotliOptions {
-  return {
-    params: {
-      [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
-      [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
-      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: sizeHint,
-    },
-  };
-}
+const brotliOpts = (sizeHint: number): zlib.BrotliOptions => ({
+  params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4, [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: sizeHint },
+});
+const compressSync = (raw: Buffer, enc: ResponseEncoding): Buffer =>
+  enc === "br" ? zlib.brotliCompressSync(raw, brotliOpts(raw.byteLength)) : zlib.gzipSync(raw, { level: 6 });
 
-function compressBufferSync(raw: Buffer, encoding: ResponseEncoding): Buffer {
-  return encoding === "br" ? zlib.brotliCompressSync(raw, brotliOpts(raw.byteLength)) : zlib.gzipSync(raw, { level: 6 });
-}
-
-function ifNoneMatchMatches(header: string | string[] | undefined, etag: string): boolean {
-  const raw = Array.isArray(header) ? header.join(",") : header;
-  if (!raw) return false;
-  const normalized = etag.replace(/^W\//, "");
-  return raw.split(",").some((part) => {
-    const token = part.trim();
-    return token === "*" || token === etag || token.replace(/^W\//, "") === normalized;
-  });
-}
-
-export function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
-  if (res.headersSent || res.writableEnded || res.destroyed) { if (!res.writableEnded && !res.destroyed) res.end(); return; }
+export function sendJson(res: http.ServerResponse, status: number, payload: unknown, extraHeaders?: Record<string, string>): void {
+  if (res.headersSent || res.writableEnded || res.destroyed) {
+    if (!res.writableEnded && !res.destroyed) res.end();
+    return;
+  }
   const serialized = JSON.stringify(payload);
   const raw = serialized === undefined ? Buffer.alloc(0) : Buffer.from(serialized, "utf8");
-  const headers: http.OutgoingHttpHeaders = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...SECURITY_HEADERS };
+  const headers: http.OutgoingHttpHeaders = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...SEC_HEADERS, ...extraHeaders };
   let body: Buffer = raw;
-  const skipCompress = res.req?.url?.startsWith("/api/cluster/sync/") ?? false;
-  if (!skipCompress && raw.byteLength > COMPRESS_THRESHOLD) {
+  if (!(res.req?.url?.startsWith("/api/cluster/sync/") ?? false) && raw.byteLength > COMPRESS_THRESHOLD) {
     headers.vary = "Accept-Encoding";
-    const encoding = selectContentEncoding(res.req?.headers["accept-encoding"]);
-    if (encoding) {
-      const compressed = compressBufferSync(raw, encoding);
-      if (compressed.byteLength < raw.byteLength) { body = compressed; headers["content-encoding"] = encoding; }
+    const enc = selectContentEncoding(res.req?.headers["accept-encoding"]);
+    const compressed = enc ? compressSync(raw, enc) : undefined;
+    if (enc && compressed && compressed.byteLength < raw.byteLength) {
+      body = compressed;
+      headers["content-encoding"] = enc;
     }
   }
   res.writeHead(status, { ...headers, "content-length": body.byteLength });
@@ -90,156 +75,145 @@ export function sendJson(res: http.ServerResponse, status: number, payload: unkn
 }
 
 export function webUiContentSecurityPolicy(html: string, mcpAppSandboxOrigin?: string): string {
-  const inlineHashes = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
-    .filter((match) => !/\bsrc\s*=/.test(match[1]!) && match[2]!.trim())
-    .map((match) => `'sha256-${createHash("sha256").update(match[2]!).digest("base64")}'`);
-  const frameSrc = mcpAppSandboxOrigin ? `frame-src 'self' about: ${mcpAppSandboxOrigin}` : "frame-src 'self' about:";
+  const hashes = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
+    .filter((m) => !/\bsrc\s*=/.test(m[1]!) && m[2]!.trim())
+    .map((m) => `'sha256-${createHash("sha256").update(m[2]!).digest("base64")}'`);
   return [
-    "default-src 'self'",
-    `script-src 'self' 'wasm-unsafe-eval'${inlineHashes.length ? ` ${inlineHashes.join(" ")}` : ""}`,
+    "default-src 'self'", `script-src 'self' 'wasm-unsafe-eval'${hashes.length ? ` ${hashes.join(" ")}` : ""}`,
     "script-src-attr 'none'", "style-src 'self' 'unsafe-inline'", "font-src 'self' data:",
     "img-src 'self' data: blob: https: http:", "media-src 'self' data: blob: https: http:",
-    "connect-src 'self' ws: wss:", "worker-src 'self' blob:", frameSrc,
+    "connect-src 'self' ws: wss:", "worker-src 'self' blob:",
+    `frame-src 'self' about:${mcpAppSandboxOrigin ? ` ${mcpAppSandboxOrigin}` : ""}`,
     "object-src 'none'", "base-uri 'none'", "form-action 'self'",
   ].join("; ");
 }
 
-function sendStreamError(res: http.ServerResponse): void {
-  if (!res.headersSent) {
-    res.writeHead(500, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...SECURITY_HEADERS });
-    res.end("Internal Server Error");
-  } else if (!res.destroyed) res.destroy();
-}
-
-export function streamStaticFile(filePath: string, res: http.ServerResponse, headers: http.OutgoingHttpHeaders): void {
+function pipeFile(filePath: string, res: http.ServerResponse, headers: http.OutgoingHttpHeaders, compress?: { enc: ResponseEncoding; size: number }): void {
   const stream = fs.createReadStream(filePath);
-  res.on("close", () => stream.destroy());
-  stream.once("open", () => { if (!res.headersSent) res.writeHead(200, headers); stream.pipe(res); });
-  stream.once("error", () => sendStreamError(res));
-}
-
-function streamCompressedStaticFile(
-  filePath: string, size: number, encoding: ResponseEncoding, res: http.ServerResponse, headers: http.OutgoingHttpHeaders,
-): void {
-  const stream = fs.createReadStream(filePath);
-  const compressor = encoding === "br" ? zlib.createBrotliCompress(brotliOpts(size)) : zlib.createGzip({ level: 6 });
-  const fail = () => { stream.destroy(); compressor.destroy(); sendStreamError(res); };
-  res.on("close", () => { stream.destroy(); compressor.destroy(); });
-  stream.once("open", () => {
-    if (!res.headersSent) res.writeHead(200, { ...headers, "content-encoding": encoding });
-    stream.pipe(compressor).pipe(res);
-  });
-  stream.once("error", fail);
-  compressor.once("error", fail);
-}
-
-export function createStaticAssetHandler(options: {
-  webDistDir: string;
-  getMcpAppSandboxOrigin: () => string | undefined;
-}): (pathname: string, req: http.IncomingMessage, res: http.ServerResponse) => boolean {
-  let cachedRoot: string | null = null;
-  const assetCache = new Map<string, CachedAssetMeta>();
-  const htmlCache = new Map<string, CachedHtmlEntry>();
-  const resetRoot = () => { cachedRoot = null; assetCache.clear(); htmlCache.clear(); };
-
-  const resolveRoot = (): { canonicalRoot: string; indexHtmlPath: string } | null => {
-    if (!cachedRoot) {
-      let realRoot: string;
-      try { realRoot = fs.realpathSync(options.webDistDir); } catch { return null; }
-      if (!fs.lstatSync(path.join(realRoot, "index.html"), { throwIfNoEntry: false })) return null;
-      cachedRoot = realRoot;
-    }
-    return { canonicalRoot: cachedRoot, indexHtmlPath: path.join(cachedRoot, "index.html") };
+  const comp = compress ? (compress.enc === "br" ? zlib.createBrotliCompress(brotliOpts(compress.size)) : zlib.createGzip({ level: 6 })) : undefined;
+  const destroy = () => {
+    stream.destroy();
+    comp?.destroy();
   };
+  const fail = () => {
+    destroy();
+    if (!res.headersSent) {
+      res.writeHead(500, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...SEC_HEADERS });
+      res.end("Internal Server Error");
+    } else if (!res.destroyed) res.destroy();
+  };
+  res.on("close", destroy);
+  stream.once("open", () => {
+    if (!res.headersSent) res.writeHead(200, compress ? { ...headers, "content-encoding": compress.enc } : headers);
+    (comp ? stream.pipe(comp) : stream).pipe(res);
+  }).once("error", fail);
+  comp?.once("error", fail);
+}
 
-  const resolveAsset = (pathname: string, canonicalRoot: string, indexHtmlPath: string): CachedAssetMeta | null => {
+export const streamStaticFile = (filePath: string, res: http.ServerResponse, headers: http.OutgoingHttpHeaders): void => pipeFile(filePath, res, headers);
+const sameStat = (a: StatStamp, b: StatStamp) => a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+const inside = (root: string, target: string) => {
+  const rel = path.relative(root, target);
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+};
+const safeRealpath = (p: string): string | null => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+};
+const putBounded = <K, V>(map: Map<K, V>, max: number, k: K, v: V) => {
+  if (map.size >= max) map.delete(map.keys().next().value!);
+  map.set(k, v);
+};
+
+export function createStaticAssetHandler(options: { webDistDir: string; getMcpAppSandboxOrigin: () => string | undefined }) {
+  let cachedRoot: string | null = null;
+  const assetCache = new Map<string, AssetMeta>();
+  const htmlCache = new Map<string, HtmlEntry>();
+  const reset = () => {
+    cachedRoot = null;
+    assetCache.clear();
+    htmlCache.clear();
+  };
+  const resolveAsset = (pathname: string, root: string, indexHtml: string): AssetMeta | null => {
     const cached = assetCache.get(pathname);
     if (cached) {
       const st = fs.lstatSync(cached.canonicalFile, { throwIfNoEntry: false });
-      if (st && !st.isSymbolicLink() && st.isFile() && st.ino === cached.ino && st.size === cached.size && st.mtimeMs === cached.mtimeMs) {
-        return cached;
-      }
+      if (st && !st.isSymbolicLink() && st.isFile() && sameStat(st, cached)) return cached;
       assetCache.delete(pathname);
-      if (cached.canonicalFile === indexHtmlPath && !st) { resetRoot(); return null; }
+      if (cached.canonicalFile === indexHtml && !st) {
+        reset();
+        return null;
+      }
     }
-    const relativeReq = pathname === "/"
-      ? "index.html"
-      : pathname === "/favicon.ico" && !fs.existsSync(path.join(canonicalRoot, "favicon.ico"))
-        ? "favicon-32.png"
+    const rel = pathname === "/" ? "index.html"
+      : pathname === "/favicon.ico" && !fs.existsSync(path.join(root, "favicon.ico")) ? "favicon-32.png"
         : pathname.replace(/^\/+/, "");
-    const candidate = path.resolve(canonicalRoot, relativeReq);
-    const rel = path.relative(canonicalRoot, candidate);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
-
-    let fileToServe = candidate;
-    if (!fs.statSync(fileToServe, { throwIfNoEntry: false })?.isFile()) {
-      if (!path.extname(pathname)) fileToServe = indexHtmlPath;
-      else return null;
-    }
-    let canonicalFile: string;
-    try { canonicalFile = fs.realpathSync(fileToServe); } catch { return null; }
-    const canonicalRel = path.relative(canonicalRoot, canonicalFile);
-    if (canonicalRel.startsWith("..") || path.isAbsolute(canonicalRel)) return null;
-    const st = fs.lstatSync(canonicalFile, { throwIfNoEntry: false });
-    if (!st || st.isSymbolicLink() || !st.isFile()) return null;
-
+    const candidate = path.resolve(root, rel);
+    if (!inside(root, candidate)) return null;
+    const target = fs.statSync(candidate, { throwIfNoEntry: false })?.isFile() ? candidate : path.extname(pathname) ? null : indexHtml;
+    const canonicalFile = target ? safeRealpath(target) : null;
+    const st = canonicalFile && inside(root, canonicalFile) ? fs.lstatSync(canonicalFile, { throwIfNoEntry: false }) : undefined;
+    if (!canonicalFile || !st || st.isSymbolicLink() || !st.isFile()) return null;
     const ext = path.extname(canonicalFile).toLowerCase();
-    const meta: CachedAssetMeta = {
+    const meta: AssetMeta = {
       canonicalFile, ext, mime: MIME_BY_EXT[ext] ?? "application/octet-stream",
-      ino: st.ino, size: st.size, mtimeMs: st.mtimeMs,
-      etag: `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`,
+      ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, etag: `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`,
     };
-    if (assetCache.size >= MAX_CACHED_ASSETS) assetCache.delete(assetCache.keys().next().value!);
-    assetCache.set(pathname, meta);
+    putBounded(assetCache, 512, pathname, meta);
     return meta;
   };
+  const resolveHtml = (meta: AssetMeta): HtmlEntry | null => {
+    const sandboxOrigin = options.getMcpAppSandboxOrigin() ?? "";
+    let html = htmlCache.get(meta.canonicalFile);
+    if (html && sameStat(html, meta) && html.sandboxOrigin === sandboxOrigin) return html;
+    let raw: Buffer;
+    try {
+      raw = fs.readFileSync(meta.canonicalFile);
+    } catch {
+      reset();
+      return null;
+    }
+    const csp = webUiContentSecurityPolicy(raw.toString("utf8"), sandboxOrigin || undefined);
+    const etag = `"${createHash("sha256").update(raw).update("\0").update(sandboxOrigin).digest("hex").slice(0, 16)}"`;
+    html = { ino: meta.ino, size: meta.size, mtimeMs: meta.mtimeMs, sandboxOrigin, csp, etag, raw };
+    putBounded(htmlCache, 16, meta.canonicalFile, html);
+    return html;
+  };
 
-  return (pathname, req, res) => {
-    const root = resolveRoot();
-    if (!root) return false;
-    const meta = resolveAsset(pathname, root.canonicalRoot, root.indexHtmlPath);
+  return (pathname: string, req: http.IncomingMessage, res: http.ServerResponse): boolean => {
+    if (!cachedRoot) {
+      const real = safeRealpath(options.webDistDir);
+      if (!real || !fs.lstatSync(path.join(real, "index.html"), { throwIfNoEntry: false })) return false;
+      cachedRoot = real;
+    }
+    const meta = resolveAsset(pathname, cachedRoot, path.join(cachedRoot, "index.html"));
     if (!meta) return false;
-
-    if (meta.ext === ".html") {
-      const sandboxOrigin = options.getMcpAppSandboxOrigin() ?? "";
-      let entry = htmlCache.get(meta.canonicalFile);
-      if (!entry || entry.ino !== meta.ino || entry.size !== meta.size || entry.mtimeMs !== meta.mtimeMs || entry.sandboxOrigin !== sandboxOrigin) {
-        let raw: Buffer;
-        try { raw = fs.readFileSync(meta.canonicalFile); } catch { resetRoot(); return false; }
-        const csp = webUiContentSecurityPolicy(raw.toString("utf8"), sandboxOrigin || undefined);
-        const etag = `"${createHash("sha256").update(raw).update("\0").update(sandboxOrigin).digest("hex").slice(0, 16)}"`;
-        entry = { canonicalFile: meta.canonicalFile, ino: meta.ino, size: meta.size, mtimeMs: meta.mtimeMs, sandboxOrigin, csp, etag, raw };
-        if (htmlCache.size >= MAX_CACHED_HTML) htmlCache.delete(htmlCache.keys().next().value!);
-        htmlCache.set(meta.canonicalFile, entry);
-      }
-      const compressible = entry.raw.byteLength > COMPRESS_THRESHOLD;
-      const base: http.OutgoingHttpHeaders = {
-        "cache-control": "no-cache", etag: entry.etag, "content-security-policy": entry.csp, ...SECURITY_HEADERS,
-        ...(compressible ? { vary: "Accept-Encoding" } : {}),
-      };
-      if (ifNoneMatchMatches(req.headers["if-none-match"], entry.etag)) { res.writeHead(304, base); res.end(); return true; }
-      let body = entry.raw;
-      const headers: http.OutgoingHttpHeaders = { "content-type": meta.mime, ...base };
-      const encoding = compressible ? selectContentEncoding(req.headers["accept-encoding"]) : null;
-      if (encoding) {
-        const compressed = encoding === "br" ? (entry.br ??= compressBufferSync(entry.raw, "br")) : (entry.gzip ??= compressBufferSync(entry.raw, "gzip"));
-        if (compressed.byteLength < entry.raw.byteLength) { body = compressed; headers["content-encoding"] = encoding; }
-      }
-      res.writeHead(200, { ...headers, "content-length": body.byteLength });
-      res.end(body);
+    const html = meta.ext === ".html" ? resolveHtml(meta) : undefined;
+    if (html === null) return false;
+    const etag = html ? html.etag : meta.etag;
+    const compressible = html ? html.raw.byteLength > COMPRESS_THRESHOLD : COMPRESSIBLE.has(meta.ext) && meta.size > COMPRESS_THRESHOLD;
+    const base: http.OutgoingHttpHeaders = {
+      "cache-control": html ? "no-cache" : "public, max-age=31536000, immutable", etag, ...SEC_HEADERS,
+      ...(html ? { "content-security-policy": html.csp } : {}), ...(compressible ? { vary: "Accept-Encoding" } : {}),
+    };
+    if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+      res.writeHead(304, base);
+      res.end();
       return true;
     }
-
-    const compressible = COMPRESSIBLE_EXTS.has(meta.ext) && meta.size > COMPRESS_THRESHOLD;
-    const base: http.OutgoingHttpHeaders = {
-      "cache-control": "public, max-age=31536000, immutable", etag: meta.etag, ...SECURITY_HEADERS,
-      ...(compressible ? { vary: "Accept-Encoding" } : {}),
-    };
-    if (ifNoneMatchMatches(req.headers["if-none-match"], meta.etag)) { res.writeHead(304, base); res.end(); return true; }
     const headers: http.OutgoingHttpHeaders = { "content-type": meta.mime, ...base };
-    const encoding = compressible ? selectContentEncoding(req.headers["accept-encoding"]) : null;
-    if (encoding) streamCompressedStaticFile(meta.canonicalFile, meta.size, encoding, res, headers);
-    else streamStaticFile(meta.canonicalFile, res, { ...headers, "content-length": meta.size });
+    const enc = compressible ? selectContentEncoding(req.headers["accept-encoding"]) : null;
+    if (html) {
+      const compressed = enc ? (html[enc] ??= compressSync(html.raw, enc)) : undefined;
+      const useComp = Boolean(enc && compressed && compressed.byteLength < html.raw.byteLength);
+      const body = useComp ? compressed! : html.raw;
+      res.writeHead(200, { ...headers, ...(useComp ? { "content-encoding": enc! } : {}), "content-length": body.byteLength });
+      res.end(body);
+    } else if (enc) pipeFile(meta.canonicalFile, res, headers, { enc, size: meta.size });
+    else pipeFile(meta.canonicalFile, res, { ...headers, "content-length": meta.size });
     return true;
   };
 }

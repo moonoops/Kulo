@@ -17,7 +17,6 @@ const HTTP_DIR_PREFIX = "packages/hub/src/http/";
 const HUB_RUNTIME_IMPORT_ALLOWLIST = new Set<string>([HUB_BARREL]);
 const HUB_TYPE_ONLY_IMPORT_ALLOWLIST = new Set<string>([
   "packages/hub/src/server.ts",
-  "packages/hub/src/image-configuration-http.ts",
 ]);
 
 /**
