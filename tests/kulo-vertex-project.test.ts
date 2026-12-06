@@ -1,230 +1,363 @@
 import fs from "node:fs";
-import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildVertexModelBaseUrl, normalizeVertexConfig, VertexConfigError } from "@kulo/protocol";
-import { resolveHubConfig, type KuloHubConfig, type KuloModelConfig } from "../packages/hub/src/config";
-import { KuloProviderManager } from "../packages/hub/src/providers";
-import { probeOpenAICompatibleGateway } from "../packages/hub/src/models";
-import { applySettingsBlockUpdate, hydrateSettingsFromConfig, rollbackSettingsToSnapshot, toPublicSettingsView, type KuloDurableSettings } from "../packages/hub/src/settings";
-import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth";
-import { startKuloHubServer } from "../packages/hub/src/server";
+import {
+  buildVertexModelBaseUrl, isOfficialVertexBaseUrl, normalizeVertexConfig, VertexConfigError,
+} from "@kulo/protocol";
+import {
+  KuloProviderManager, KuloSettingsDoc, probeOpenAICompatibleGateway,
+  resolveHubConfig, startKuloHubServer, type KuloModelConfig,
+} from "@kulo/hub";
+import {
+  applySettingsBlockUpdate, hydrateSettingsFromConfig,
+  rollbackSettingsToSnapshot, toPublicSettingsView,
+} from "../packages/hub/src/settings.js";
+import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
+import { createHubApiClient } from "./helpers/hub-harness.js";
+import { createMockHttpServer } from "./helpers/net-ws-harness.js";
+import { openTestHub } from "./helpers/secure-hub.js";
+import { registerCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
+import { vertexPublicCatalogDocuments } from "./helpers/vertex-public-catalog.js";
 
-const directories: string[] = [];
-const servers: http.Server[] = [];
-const project = { vertexProject: "kulo-project", vertexLocation: "global" };
-const modelId = "gemini-2.5-pro";
-const customId = "api-vertex-project";
+const HOST = "aiplatform.googleapis.com";
+const OFF = `https://${HOST}`;
+const DOCS = "https://docs.cloud.google.com";
+const DOC_URL = `${DOCS}/gemini-enterprise-agent-platform/models/model-versions?hl=en`;
+const PROJ = { vertexProject: "kulo-proj", vertexLocation: "global" };
+const P_PATH = "/v1/projects/kulo-proj/locations/global";
+const MODEL = "gemini-2.5-pro";
+const PUB = `/publishers/google/models/${MODEL}`;
+const PUB_LIST = "/v1beta1/publishers/google/models?listAllVersions=true&view=PUBLISHER_MODEL_VIEW_FULL&pageSize=100";
+const PID = "api-vp";
+const REAL_FETCH = globalThis.fetch;
+const probe = probeOpenAICompatibleGateway;
 
-function directory() {
-  const value = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-vertex-project-")); directories.push(value); return value;
-}
-function config(baseUrl = "https://aiplatform.googleapis.com", gateway = false): KuloModelConfig {
+const vCfg = (baseUrl = OFF, gw = false, proj = true, ids = [MODEL], def = ids[0]!): KuloModelConfig => {
+  const p = proj ? PROJ : {};
+  const models = ids.map((id) => ({ id, reasoning: false }));
+  const custom = { id: PID, name: "V", preset: "google-vertex", api: "google-vertex" as const, baseUrl, ...p, models };
   return {
-    baseUrl, apiMode: gateway ? "google-vertex" : "openai-responses", apiKey: "synthetic-gateway-key",
-    defaultProvider: gateway ? "kulo-gateway" : customId, defaultModel: modelId, thinkingLevel: "off", contextWindow: 100_000,
-    compaction: { enabled: false, reserveTokens: 10_000, keepRecentTokens: 20_000, backgroundTokens: 30_000 },
-    ...(gateway ? project : {}), gatewayDisabled: !gateway, gatewayModels: [{ id: modelId, reasoning: false }],
-    customProviders: gateway ? [] : [{ id: customId, name: "Vertex", preset: "google-vertex", api: "google-vertex", baseUrl, ...project, models: [{ id: modelId, reasoning: false }] }],
+    ...resolveHubConfig().model, baseUrl, apiMode: "google-vertex", apiKey: "gw-k",
+    defaultProvider: gw ? "kulo-gateway" : PID, defaultModel: def, thinkingLevel: "off",
+    contextWindow: 100_000, ...(gw ? p : {}), gatewayDisabled: !gw, gatewayModels: models,
+    customProviders: gw ? [] : [custom],
   };
-}
-function settings(model = config()): KuloDurableSettings {
-  return {
-    initialized: true, rolesMigratedV2: true, rolesMigratedV3: true, globalRevision: 1,
-    revisions: { presentation: 1, executor: 1, roles: 1, model: 1, identity: 1, memory: 1 },
-    presentation: { agentName: "Kulo", workbenchName: "Table" },
-    executor: { maxConcurrentWorkers: 1, maxSubagentsPerTicket: 1, paused: false, watchdogMinutes: 0 },
-    roles: {}, model, identity: { directory: "", directoryRevision: 1 },
-    memory: { enabled: false, endpoint: "http://127.0.0.1:9", endpoints: [], caCertPem: "", routerApiKeyEnv: "KULO_TEST_MEMORY_KEY", workerApiKeyEnv: "KULO_TEST_WORKER_MEMORY_KEY", authFile: "", autoAttachTopLevelRouters: false, banks: { private: "test-private", shared: "test-shared" } },
-    expression: null, snapshots: [],
-  };
-}
-function hubConfig(doc: KuloDurableSettings): KuloHubConfig {
-  const stateDir = directory();
-  return { stateDir, identityDir: path.join(stateDir, "identity"), host: "127.0.0.1", port: 0, envTokens: {}, workerEnvIds: [], enableLocalEnv: false,
-    maxConcurrentWorkers: 1, maxSubagentsPerTicket: 1, watchdogMinutes: 0, model: doc.model as KuloModelConfig, roles: {}, memory: doc.memory, presentation: doc.presentation };
-}
-async function endpoint() {
-  const requests: Array<{ method: string; path: string; key?: string; body?: unknown }> = [];
-  const server = http.createServer(async (request, response) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    const body = Buffer.concat(chunks).toString("utf8");
-    requests.push({ method: request.method ?? "", path: request.url ?? "", key: request.headers["x-goog-api-key"] as string | undefined, ...(body ? { body: JSON.parse(body) } : {}) });
-    if (request.method === "GET") {
-      response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ publisherModels: [{ name: `publishers/google/models/${modelId}` }] })); return;
+};
+
+const mkMgr = (model?: KuloModelConfig) => {
+  const m = new KuloProviderManager({ stateDir: useTempDir("kulo-v-") });
+  if (model) m.syncProviders(model, {});
+  return m;
+};
+
+function stubDocs(opts: { ids?: string[], status?: number, ct?: string, body?: string } = {}) {
+  const docs = vertexPublicCatalogDocuments(opts.ids ?? ["gemini-pub"], ["gemini-prev"]);
+  const fn = vi.fn<typeof fetch>(async (input, init) => {
+    const u = new URL(String(input));
+    if (u.hostname === "127.0.0.1") return REAL_FETCH(input, init);
+    expect(u.origin === DOCS && u.search === "?hl=en").toBe(true);
+    const h = new Headers(init?.headers);
+    expect(h.has("x-goog-api-key") || h.has("Authorization") || h.has("x-goog-user-project")).toBe(false);
+    if (opts.status || opts.body !== undefined) {
+      return new Response(opts.body ?? "down", {
+        status: opts.status ?? 200, headers: { "Content-Type": opts.ct ?? "text/html" },
+      });
     }
-    const result = { candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } };
-    if (request.url?.includes(":streamGenerateContent")) {
-      response.writeHead(200, { "Content-Type": "text/event-stream" }); response.end(`data: ${JSON.stringify(result)}\n\n`);
-    } else {
-      response.writeHead(200, { "Content-Type": "application/json" }); response.end(JSON.stringify(result));
-    }
+    return new Response(docs.get(u.pathname)!, { headers: { "Content-Type": "text/html" } });
   });
-  servers.push(server);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, requests };
+  vi.stubGlobal("fetch", fn);
+  return fn;
 }
+
+async function mockVertex(initStatus = 200) {
+  let status = initStatus;
+  type Call = { method: string, url: string, key?: string, auth?: string, body?: unknown };
+  const calls: Call[] = [];
+  const ok = {
+    candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+    usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+  };
+  const srv = await createMockHttpServer((req) => {
+    const k = req.headers["x-goog-api-key"];
+    calls.push({
+      method: req.method, url: req.url.pathname + req.url.search,
+      key: typeof k === "string" ? k : undefined, auth: req.headers.authorization,
+      ...(req.text ? { body: req.json() } : {}),
+    });
+    if (req.method === "GET") return { publisherModels: [{ name: `publishers/google/models/${MODEL}` }] };
+    if (req.pathname.includes(":streamGenerateContent") && status === 200) {
+      return { status: 200, headers: { "Content-Type": "text/event-stream" }, body: `data: ${JSON.stringify(ok)}\n\n` };
+    }
+    return { status, body: status === 200 ? ok : { error: { code: status, message: "invalid" } } };
+  });
+  return {
+    origin: srv.origin, calls,
+    reset: (s = 200) => {
+      status = s;
+      calls.length = 0;
+    },
+  };
+}
+
+const disc = (m: KuloProviderManager, r: Record<string, unknown>) =>
+  m.discoverModels({ api: "google-vertex", ...r });
+const gen = (m: KuloProviderManager, model: ReturnType<KuloProviderManager["models"]["getModel"]>) =>
+  m.models.completeSimple(
+    model!, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+    { signal: AbortSignal.timeout(2_000) },
+  );
+
 beforeEach(() => {
-  const exists = fs.existsSync;
-  vi.spyOn(fs, "existsSync").mockImplementation((file) => path.basename(String(file)) === ".env" ? false : exists(file));
-  for (const name of ["KULO_API_KEY", "OPENAI_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]) vi.stubEnv(name, "");
-});
-afterEach(async () => {
-  vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs();
-  await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-  for (const value of directories.splice(0)) fs.rmSync(value, { recursive: true, force: true });
+  const ex = fs.existsSync;
+  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
+  const ks = ["KULO_API_KEY", "OPENAI_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+  stubEnv(Object.fromEntries(ks.flatMap((k) => [[k, ""], [k.toLowerCase(), ""]])));
 });
 
-describe("Vertex project configuration", () => {
-  it("accepts project IDs and numeric project numbers while preserving legacy Express and explicit clears", () => {
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("Vertex config, URL allowlist, and settings lifecycle", () => {
+  it("validates URLs, normalizes projects, builds routes, and handles settings rollback/strip", () => {
+    const goodUrls = [OFF, `${OFF}${P_PATH}`, `https://us-central1-${HOST}/v1`, `https://asia-southeast1-${HOST}`];
+    for (const u of goodUrls) expect(isOfficialVertexBaseUrl(u), u).toBe(true);
+    const badUrls = [`http://${HOST}`, `${OFF}:8443`, `${OFF}.evil`, `https://u@${HOST}`, `${OFF}?k=1`, `${OFF}#f`, "bad"];
+    for (const u of badUrls) expect(isOfficialVertexBaseUrl(u), u).toBe(false);
+
     expect(normalizeVertexConfig({})).toBeUndefined();
     expect(normalizeVertexConfig({ vertexProject: " ", vertexLocation: "" })).toBeUndefined();
-    expect(normalizeVertexConfig({ vertexProject: " kulo-project ", vertexLocation: " global " })).toEqual(project);
-    expect(normalizeVertexConfig({ vertexProject: "123456789012", vertexLocation: "us-central1" })).toEqual({ vertexProject: "123456789012", vertexLocation: "us-central1" });
-    expect(buildVertexModelBaseUrl("https://aiplatform.googleapis.com", {})).toBe("https://aiplatform.googleapis.com");
-  });
+    expect(normalizeVertexConfig({ vertexProject: " kulo-proj ", vertexLocation: " global " })).toEqual(PROJ);
+    expect(normalizeVertexConfig({ vertexProject: "123456789012", vertexLocation: "us-central1" }))
+      .toEqual({ vertexProject: "123456789012", vertexLocation: "us-central1" });
 
-  it.each([
-    { vertexProject: "kulo-project" }, { vertexLocation: "global" }, { vertexProject: "", vertexLocation: "global" },
-    { vertexProject: null, vertexLocation: "global" }, { vertexProject: 123456789012, vertexLocation: "global" },
-    { vertexProject: "../project", vertexLocation: "global" }, { vertexProject: "kulo-project/locations/global", vertexLocation: "global" },
-    { vertexProject: "kulo%2fproject", vertexLocation: "global" }, { vertexProject: "kulo-project?key=value", vertexLocation: "global" },
-    { vertexProject: "Kulo Project", vertexLocation: "global" }, { vertexProject: "kulo-project", vertexLocation: "../global" },
-    { vertexProject: "kulo-project", vertexLocation: "global?key=value" }, { vertexProject: "kulo-project", vertexLocation: "us--central1" },
-  ])("rejects incomplete or path-injecting fields: %j", (value) => {
-    expect(() => normalizeVertexConfig(value)).toThrow(VertexConfigError);
-  });
+    expect(buildVertexModelBaseUrl(OFF, {})).toBe(OFF);
+    for (const s of ["", "/v1", "/v1beta1", "/v1/projects/old/locations/us-central1"]) {
+      expect(buildVertexModelBaseUrl(`${OFF}${s}`, PROJ)).toBe(`${OFF}${P_PATH}`);
+    }
+    const badCfg: Array<[unknown, unknown]> = [
+      ["kulo-proj", undefined], [undefined, "global"], ["", "global"], [null, "global"],
+      [123456789012, "global"], ["../p", "global"], ["p/locations/global", "global"],
+      ["p%2fb", "global"], ["p?k=1", "global"], ["Bad Proj", "global"],
+      ["kulo-proj", "../g"], ["kulo-proj", "g?k=1"], ["kulo-proj", "us--c1"],
+    ];
+    for (const [vertexProject, vertexLocation] of badCfg) {
+      expect(() => normalizeVertexConfig({ vertexProject, vertexLocation })).toThrow(VertexConfigError);
+    }
 
-  it.each(["", "/v1", "/v1beta1", "/v1/projects/previous-project/locations/us-central1"])("constructs exactly one version/project route from %s", (suffix) => {
-    expect(buildVertexModelBaseUrl(`https://aiplatform.googleapis.com${suffix}`, project)).toBe("https://aiplatform.googleapis.com/v1/projects/kulo-project/locations/global");
-  });
-
-  it("persists, hydrates, projects publicly, reloads and rolls back both gateway and custom Vertex fields", () => {
-    const model = { ...config(), apiMode: "google-vertex" as const, ...project };
-    const resolved = resolveHubConfig({ model });
-    expect(resolved.model).toMatchObject(project);
-    expect(resolved.model.customProviders[0]).toMatchObject(project);
-    const doc = settings(model); doc.initialized = false;
-    hydrateSettingsFromConfig(doc, hubConfig(doc));
-    expect(toPublicSettingsView(doc, "/tmp/identity").blocks.model.value).toMatchObject({ ...project, customProviders: [project] });
-    applySettingsBlockUpdate(doc, "model", 1, { vertexProject: "new-project", vertexLocation: "us-central1" });
-    expect(doc.model.apiKey).toBe("synthetic-gateway-key");
-    const reloaded = JSON.parse(JSON.stringify(doc)) as KuloDurableSettings;
-    hydrateSettingsFromConfig(reloaded, hubConfig(reloaded));
-    expect(reloaded.model.vertexProject).toBe("new-project");
-    rollbackSettingsToSnapshot(reloaded, reloaded.globalRevision, reloaded.globalRevision);
-    expect(reloaded.model).toMatchObject(project);
-    applySettingsBlockUpdate(reloaded, "model", reloaded.revisions.model, { apiMode: "openai-responses", vertexProject: "", vertexLocation: "" });
-    expect(reloaded.model).not.toHaveProperty("vertexProject");
-    expect(reloaded.model).not.toHaveProperty("vertexLocation");
-  });
-
-  it("rejects partial settings atomically and strips Vertex fields from other API protocols", () => {
-    const doc = settings({ ...config(), customProviders: [] });
-    const before = JSON.stringify(doc);
-    expect(() => applySettingsBlockUpdate(doc, "model", 1, { apiMode: "google-vertex", vertexProject: "kulo-project" })).toThrow();
-    expect(JSON.stringify(doc)).toBe(before);
-    const other = { ...config().customProviders[0]!, api: "openai-responses" as const };
-    applySettingsBlockUpdate(doc, "model", 1, { customProviders: [other] });
-    expect(doc.model.customProviders![0]).not.toHaveProperty("vertexProject");
-    expect(doc.model.customProviders![0]).not.toHaveProperty("vertexLocation");
+    const model = { ...vCfg(), ...PROJ };
+    const resolved = resolveHubConfig({ stateDir: useTempDir("kulo-vc-"), model });
+    expect(resolved.model).toMatchObject(PROJ);
+    expect(resolved.model.customProviders[0]).toMatchObject(PROJ);
+    const doc = KuloSettingsDoc.definition.initial();
+    hydrateSettingsFromConfig(doc, resolved);
+    expect(toPublicSettingsView(doc, "/tmp/id").blocks.model.value).toMatchObject({ ...PROJ, customProviders: [PROJ] });
+    applySettingsBlockUpdate(doc, "model", 1, { vertexProject: "new-proj", vertexLocation: "us-central1" });
+    expect(doc.model.apiKey).toBe("gw-k");
+    const rel = structuredClone(doc);
+    hydrateSettingsFromConfig(rel, resolved);
+    expect(rel.model.vertexProject).toBe("new-proj");
+    rollbackSettingsToSnapshot(rel, rel.globalRevision, rel.globalRevision);
+    expect(rel.model).toMatchObject(PROJ);
+    const snap = JSON.stringify(rel);
+    const partial = { apiMode: "google-vertex", vertexProject: "only", vertexLocation: "" };
+    expect(() => applySettingsBlockUpdate(rel, "model", rel.revisions.model, partial)).toThrow();
+    expect(JSON.stringify(rel)).toBe(snap);
+    applySettingsBlockUpdate(rel, "model", rel.revisions.model, {
+      apiMode: "openai-responses", vertexProject: "", vertexLocation: "",
+      customProviders: [{ ...model.customProviders[0]!, api: "openai-responses" }],
+    });
+    for (const o of [rel.model, rel.model.customProviders![0]]) {
+      expect(o).not.toHaveProperty("vertexProject");
+      expect(o).not.toHaveProperty("vertexLocation");
+    }
   });
 });
 
-describe("Vertex project routing and origin-bound credentials", () => {
-  it.each([401, 503])("reports public document HTTP %s failures without diagnosing API-key permissions", async (status) => {
-    const request = vi.fn<typeof fetch>(async (input, init) => {
-      expect(new URL(String(input)).origin).toBe("https://docs.cloud.google.com");
-      const headers = new Headers(init?.headers);
-      expect(headers.has("x-goog-api-key")).toBe(false);
-      expect(headers.has("Authorization")).toBe(false);
-      return new Response("public documentation unavailable", { status });
-    });
-    vi.stubGlobal("fetch", request);
-    const manager = new KuloProviderManager({ stateDir: directory() });
-    const result = await manager.discoverModels({ api: "google-vertex", baseUrl: "https://aiplatform.googleapis.com", apiKey: "synthetic-vertex-key", ...project });
-    expect(result).toMatchObject({ ok: false, models: [] });
-    expect(result.error).toContain(`HTTP ${status}`);
-    expect(result.error).toContain("官方模型文档");
-    expect(result.error).not.toMatch(/认证|API Key|权限|密钥/);
+describe("Vertex public directory, routing, probes, and Hub HTTP routes", () => {
+  it("discovers public docs anonymously, preserves creds/models, classifies errors, and locks origin", async () => {
+    const oauth = { type: "oauth" as const, access: "a", refresh: "r", expires: Date.now() + 60_000 };
+    let mgr!: KuloProviderManager;
+    for (const gw of [false, true]) {
+      const fn = stubDocs({ ids: ["gemini-pub"] });
+      const m = mkMgr(vCfg(OFF, gw, false, ["g-manual"], "g-manual"));
+      const id = gw ? "kulo-gateway" : PID;
+      if (!gw) {
+        mgr = m;
+        expect(await m.refreshProvider(id)).toMatchObject({
+          authenticated: false, modelCatalogSource: "official-documentation", configuredModels: [{ id: "g-manual" }],
+        });
+      }
+      await m.credentials.modify(id, async () => ({
+        type: "api_key", key: "saved", env: { KULO_API_KEY_ORIGIN: OFF, CUSTOM: "kept" },
+      }));
+      const readSpy = vi.spyOn(m.credentials, "read");
+      const r = await disc(m, { providerId: id, apiKey: "draft", vertexProject: "bad/p" });
+      expect(r).toMatchObject({ ok: true, source: "official-documentation", sourceUrl: DOC_URL });
+      expect(r.models.every((x) => x.api === "google-vertex")).toBe(true);
+      expect(r.models.map((x) => x.id)).toEqual(["gemini-pub", "gemini-prev"]);
+      expect(readSpy).not.toHaveBeenCalled();
+      expect(fn).toHaveBeenCalledTimes(gw ? 3 : 6);
+      if (!gw) {
+        await m.credentials.modify("openai-codex", async () => oauth);
+        m.syncProviders(vCfg(OFF, false, false, ["g-manual"], MODEL), {});
+        await m.setApiKey(PID, "new-k");
+        await m.refreshProvider(PID);
+        expect(await m.credentials.read(PID))
+          .toMatchObject({ key: "new-k", env: { KULO_API_KEY_ORIGIN: OFF, CUSTOM: "kept" } });
+        expect(await m.credentials.read("openai-codex")).toEqual(oauth);
+        expect((await m.models.getAuth(PID))?.auth.apiKey).toBe("new-k");
+        expect(m.models.getModels(PID).map((x) => x.id))
+          .toEqual(expect.arrayContaining(["g-manual", MODEL, "gemini-pub"]));
+      }
+    }
+
+    const errCases = [
+      [{ status: 401 }, "HTTP 401", true],
+      [{ status: 503 }, "HTTP 503", true],
+      [{ ct: "text/plain", body: "txt" }, "HTML", false],
+    ] as const;
+    for (const [opts, token, checkRefresh] of errCases) {
+      stubDocs(opts);
+      const fail = await disc(mgr, { baseUrl: OFF, apiKey: "k", ...PROJ });
+      expect(fail).toMatchObject({ ok: false, models: [] });
+      expect(fail.error).toContain(token);
+      expect(fail.error).not.toMatch(/认证|API Key|权限|密钥/);
+      if (checkRefresh) {
+        expect(fail.error).toContain("官方模型文档");
+        await expect(mgr.refreshProvider(PID)).rejects.toThrow("官方模型文档");
+      }
+    }
+
+    vi.unstubAllGlobals();
+    const ep = await mockVertex();
+    const other = await mockVertex();
+    mgr.syncProviders(vCfg(ep.origin, false, false), {});
+    await mgr.credentials.modify(PID, async () => ({
+      type: "api_key", key: "3p-k", env: { KULO_API_KEY_ORIGIN: ep.origin },
+    }));
+    expect((await disc(mgr, { providerId: PID })).ok).toBe(true);
+    expect(ep.calls.at(-1)?.key).toBe("3p-k");
+    await disc(mgr, { providerId: PID, baseUrl: other.origin });
+    expect(other.calls.at(-1)?.key).toBeUndefined();
   });
 
-  it("reports a changed public document format without treating it as an invalid API key", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => new Response("unexpected format", { headers: { "Content-Type": "text/plain" } })));
-    const manager = new KuloProviderManager({ stateDir: directory() });
-    const result = await manager.discoverModels({ api: "google-vertex", baseUrl: "https://aiplatform.googleapis.com", apiKey: "synthetic-invalid-key", ...project });
-    expect(result.error).toContain("HTML");
-    expect(result.error).not.toMatch(/认证|API Key|权限|密钥/);
-  });
-
-  it.each([false, true])("routes native generation for custom/gateway=%s and keeps the same-origin key after project changes", async (gateway) => {
-    const upstream = await endpoint();
-    const manager = new KuloProviderManager({ stateDir: directory() });
-    const initial = { ...config(upstream.baseUrl, gateway), apiKey: undefined };
-    const id = gateway ? "kulo-gateway" : customId;
-    manager.syncProviders(initial, {});
-    await manager.setApiKey(id, "synthetic-vertex-key");
-    const oldModel = manager.models.getModel(id, modelId)!;
-    expect(oldModel.baseUrl).toBe(`${upstream.baseUrl}/v1/projects/kulo-project/locations/global`);
-    const nextFields = { vertexProject: "123456789012", vertexLocation: "us-central1" };
-    const next = gateway ? { ...initial, ...nextFields } : { ...initial, customProviders: [{ ...initial.customProviders[0]!, ...nextFields }] };
-    manager.syncProviders(next, {});
-    expect((await manager.models.getAuth(id))?.auth.apiKey).toBe("synthetic-vertex-key");
-    const result = await manager.models.completeSimple(oldModel, { messages: [{ role: "user", content: "test", timestamp: Date.now() }] }, { signal: AbortSignal.timeout(2_000) });
-    expect(result.stopReason, result.errorMessage).toBe("stop");
-    expect(upstream.requests.filter((request) => request.method === "POST")).toEqual([expect.objectContaining({
-      path: `/v1/projects/123456789012/locations/us-central1/publishers/google/models/${modelId}:streamGenerateContent?alt=sse`, key: "synthetic-vertex-key",
+  it("probes & streams Express/project Vertex, origin-locks keys, and validates Hub HTTP routes", async () => {
+    const ep = await mockVertex();
+    const other = await mockVertex();
+    for (const s of ["", "/v1", "/v1beta1"]) {
+      ep.reset(200);
+      expect((await probe(vCfg(ep.origin + s, false, false), { apiKey: "vk" })).ok).toBe(true);
+      expect(ep.calls).toEqual([{
+        method: "POST", url: `${s || "/v1"}${PUB}:generateContent`, key: "vk", auth: undefined,
+        body: { contents: [{ role: "user", parts: [{ text: "ping" }] }], generationConfig: { maxOutputTokens: 16 } },
+      }]);
+    }
+    ep.reset(200);
+    const mgr = mkMgr(vCfg(ep.origin, false, false));
+    await mgr.setApiKey(PID, "vk");
+    const out = await gen(mgr, mgr.models.getModel(PID, MODEL));
+    expect(out.stopReason).toBe("stop");
+    expect(out.content).toContainEqual({ type: "text", text: "ok" });
+    expect(ep.calls.filter((c) => c.method === "POST")).toEqual([expect.objectContaining({
+      url: `/v1${PUB}:streamGenerateContent?alt=sse`, key: "vk", auth: undefined,
     })]);
-    await manager.discoverModels({ providerId: id, api: "google-vertex", ...nextFields });
-    await manager.discoverModels({ providerId: id, api: "google-vertex", baseUrl: `${upstream.baseUrl}/v1/projects/legacy-project/locations/global`, ...nextFields });
-    expect(upstream.requests.filter((request) => request.method === "GET").every((request) => request.path === "/v1beta1/publishers/google/models?listAllVersions=true&view=PUBLISHER_MODEL_VIEW_FULL&pageSize=100")).toBe(true);
-    const changed = await endpoint();
-    const edited = gateway ? { ...next, baseUrl: changed.baseUrl } : { ...next, customProviders: [{ ...next.customProviders[0]!, baseUrl: changed.baseUrl }] };
-    manager.syncProviders(edited, {});
-    expect(await manager.resolveProbeApiKey(id, changed.baseUrl)).toBeUndefined();
-    expect(await manager.models.getAuth(id)).toBeUndefined();
-  });
 
-  it("uses configured project fields in probes without falling back to another connection's key", async () => {
-    const upstream = await endpoint();
-    const saved = config(upstream.baseUrl);
-    vi.stubEnv("KULO_API_KEY", "synthetic-wrong-env-key");
-    const result = await probeOpenAICompatibleGateway(saved, { model: modelId }, undefined, {
-      api: "google-vertex", baseUrl: upstream.baseUrl, model: modelId, ...project,
+    ep.reset(403);
+    const bad = await probe(vCfg(ep.origin, false, false), { apiKey: "bad" });
+    expect(!bad.ok && bad.rawDetail?.includes("403") && ep.calls.length === 1).toBe(true);
+    ep.reset(401);
+    stubEnv({ KULO_API_KEY: "env-k", OPENAI_API_KEY: "oa-env" });
+    expect(await probe(vCfg(OFF, false, false), { baseUrl: ep.origin }))
+      .toMatchObject({ ok: false, title: "需要重新输入接口密钥" });
+    expect(ep.calls[0]?.key ?? ep.calls[0]?.auth).toBeUndefined();
+
+    ep.reset(200);
+    const target = { api: "google-vertex" as const, baseUrl: ep.origin, model: MODEL, ...PROJ };
+    expect((await probe(vCfg(ep.origin), { model: MODEL }, undefined, target)).ok).toBe(true);
+    expect(ep.calls[0]).toMatchObject({ url: `${P_PATH}${PUB}:generateContent`, key: undefined });
+
+    for (const gw of [false, true]) {
+      ep.reset(200);
+      const init = { ...vCfg(ep.origin, gw), apiKey: undefined };
+      const m = mkMgr(init);
+      const id = gw ? "kulo-gateway" : PID;
+      await m.setApiKey(id, "vk");
+      const oldM = m.models.getModel(id, MODEL)!;
+      expect(oldM.baseUrl).toBe(`${ep.origin}${P_PATH}`);
+      const nextP = { vertexProject: "123456789012", vertexLocation: "us-central1" };
+      const patch = (b: KuloModelConfig, p: Record<string, unknown>) =>
+        (gw ? { ...b, ...p } : { ...b, customProviders: [{ ...b.customProviders[0]!, ...p }] });
+      const next = patch(init, nextP);
+      m.syncProviders(next, {});
+      expect((await m.models.getAuth(id))?.auth.apiKey).toBe("vk");
+      expect((await gen(m, oldM)).stopReason).toBe("stop");
+      const sseUrl = `/v1/projects/123456789012/locations/us-central1${PUB}:streamGenerateContent?alt=sse`;
+      expect(ep.calls.filter((c) => c.method === "POST")).toEqual([expect.objectContaining({ url: sseUrl, key: "vk" })]);
+      for (const s of ["", "/v1", "/v1beta1", "/v1/projects/old/locations/global"]) {
+        await disc(m, { providerId: id, baseUrl: `${ep.origin}${s}`, ...nextP });
+      }
+      expect(ep.calls.filter((c) => c.method === "GET").every((c) => c.url === PUB_LIST && !c.auth)).toBe(true);
+      m.syncProviders(patch(next, { baseUrl: other.origin }), {});
+      expect((await m.resolveProbeApiKey(id, other.origin)) ?? (await m.models.getAuth(id))).toBeUndefined();
+    }
+
+    ep.reset(200);
+    const pubId = "api-vpub";
+    const base = vCfg(ep.origin);
+    const pubProv = {
+      id: pubId, name: "Pub", preset: "google-vertex",
+      api: "google-vertex" as const, baseUrl: OFF, models: [{ id: MODEL }],
+    };
+    const hub = await openTestHub({
+      config: {
+        stateDir: useTempDir("kulo-vh-"), enableLocalEnv: false, authToken: HUB_TEST_ADMIN_TOKEN,
+        memory: { ...resolveHubConfig().memory, enabled: false },
+        model: { ...base, apiKey: "", customProviders: [...base.customProviders, pubProv] },
+      },
     });
-    expect(result.ok, `${result.error ?? ""} ${result.rawDetail ?? ""}`).toBe(true);
-    expect(upstream.requests[0]).toMatchObject({ path: `/v1/projects/kulo-project/locations/global/publishers/google/models/${modelId}:generateContent`, key: undefined });
-  });
+    const srv = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0 });
+    registerCleanup(async () => {
+      try {
+        await srv.close();
+      } finally {
+        await hub.close();
+      }
+    });
+    const api = createHubApiClient(srv.url, HUB_TEST_ADMIN_TOKEN);
+    const post = (p: string, b?: unknown) => api.post<Record<string, any>>(p, b);
 
-  it("passes fields through real discovery and probe HTTP routes and rejects incomplete requests with HTTP 400", async () => {
-    const { openTestHub } = await import("./helpers/secure-hub");
-    const upstream = await endpoint();
-    const stateDir = directory();
-    const hub = await openTestHub({ config: { stateDir, enableLocalEnv: false, authToken: HUB_TEST_ADMIN_TOKEN, model: config(upstream.baseUrl), memory: { ...settings().memory, enabled: false } } });
-    const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0 });
-    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${HUB_TEST_ADMIN_TOKEN}` };
-    try {
-      await hub.setProviderApiKey(customId, "synthetic-saved-vertex-key");
-      const discovery = await fetch(`${server.url}/api/providers/discover-models`, { method: "POST", headers,
-        body: JSON.stringify({ providerId: customId, api: "google-vertex", ...project }) });
-      expect(discovery.status).toBe(200);
-      expect((await discovery.json()).models.map((model: { id: string }) => model.id)).toEqual([modelId]);
-      const invalid = await fetch(`${server.url}/api/providers/discover-models`, { method: "POST", headers,
-        body: JSON.stringify({ api: "google-vertex", baseUrl: upstream.baseUrl, vertexProject: "kulo-project" }) });
-      expect(invalid.status).toBe(400);
-      const probe = await fetch(`${server.url}/api/model/probe`, { method: "POST", headers,
-        body: JSON.stringify({ providerId: customId, model: modelId, vertexProject: "another-project", vertexLocation: "us-central1" }) });
-      expect(probe.status).toBe(200);
-      expect((await probe.json()).ok).toBe(true);
-      expect(upstream.requests.filter((request) => request.method === "POST").at(-1)).toMatchObject({
-        path: `/v1/projects/another-project/locations/us-central1/publishers/google/models/${modelId}:generateContent`, key: "synthetic-saved-vertex-key",
-      });
-      const invalidProbe = await fetch(`${server.url}/api/model/probe`, { method: "POST", headers,
-        body: JSON.stringify({ providerId: customId, model: modelId, vertexProject: "../bad-project", vertexLocation: "global" }) });
-      expect(invalidProbe.status).toBe(400);
-    } finally { await server.close(); await hub.close(); }
+    const fn = stubDocs({ ids: ["gemini-http"] });
+    const pub = await post("/api/providers/discover-models", {
+      providerId: pubId, api: "google-vertex", vertexProject: "bad/p",
+    });
+    expect(pub.status).toBe(200);
+    expect(pub.data).toMatchObject({ ok: true, source: "official-documentation", sourceUrl: DOC_URL });
+    expect(pub.data.models.map((m: { id: string }) => m.id)).toEqual(["gemini-http", "gemini-prev"]);
+    expect(pub.data.models.every((m: { api: string }) => m.api === "google-vertex")).toBe(true);
+    expect(fn.mock.calls.filter(([u]) => String(u).includes("docs.cloud"))).toHaveLength(3);
+    expect((await post(`/api/providers/${pubId}/vertex-catalog-auth`)).status).toBe(404);
+    expect((await api.del(`/api/providers/${pubId}/vertex-catalog-auth`)).status).toBe(404);
+
+    vi.unstubAllGlobals();
+    await hub.setProviderApiKey(PID, "saved-vk");
+    const dRes = await post("/api/providers/discover-models", { providerId: PID, api: "google-vertex", ...PROJ });
+    expect(dRes.data.models.map((m: { id: string }) => m.id)).toEqual([MODEL]);
+    const badD = await post("/api/providers/discover-models", {
+      api: "google-vertex", baseUrl: ep.origin, vertexProject: "kulo-proj",
+    });
+    expect(badD.status).toBe(400);
+    const pRes = await post("/api/model/probe", {
+      providerId: PID, model: MODEL, vertexProject: "proj-2", vertexLocation: "us-central1",
+    });
+    expect(pRes.status === 200 && pRes.data.ok).toBe(true);
+    expect(ep.calls.filter((c) => c.method === "POST").at(-1)).toMatchObject({
+      url: `/v1/projects/proj-2/locations/us-central1${PUB}:generateContent`, key: "saved-vk",
+    });
+    const badP = await post("/api/model/probe", {
+      providerId: PID, model: MODEL, vertexProject: "../bad", vertexLocation: "global",
+    });
+    expect(badP.status).toBe(400);
   });
 });

@@ -1,649 +1,474 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
-import { Harness, createRegistry } from "@earendil-works/pi-durable";
+import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { SearchFailure, SearchPlanInput, WebSearchInput } from "@kulo/protocol";
+import type {
+  CustomProviderConfig, SearchFailure, SearchPlanInput,
+  SearchPlanView, SearchSnapshot, WebSearchInput,
+} from "@kulo/protocol";
 import { FileCredentialStore } from "../packages/hub/src/providers.js";
 import { KuloSearch, KuloSearchDoc } from "../packages/hub/src/search.js";
 import { fetchSearchPageAdapter, runSearchAdapter } from "../packages/hub/src/search-adapters.js";
 import { fetchWebPage } from "../packages/hub/src/web-content.js";
+import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
+import { createHubFixture, textTurn, toolTurn } from "./helpers/hub-harness.js";
+import { registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
 
-vi.mock("../packages/hub/src/search-adapters.js", () => ({
+vi.mock("../packages/hub/src/search-adapters.js", async (o) => ({
+  ...await o<typeof import("../packages/hub/src/search-adapters.js")>(),
   runSearchAdapter: vi.fn(),
   fetchSearchPageAdapter: vi.fn(),
 }));
-vi.mock("../packages/hub/src/web-content.js", () => ({ fetchWebPage: vi.fn() }));
+vi.mock("../packages/hub/src/web-content.js", async (o) => ({
+  ...await o<typeof import("../packages/hub/src/web-content.js")>(),
+  fetchWebPage: vi.fn(),
+}));
 
-const cleanup: Array<() => Promise<void> | void> = [];
-const source = { id: "source-test", title: "Primary source", url: "https://example.com/docs", snippet: "A source excerpt." };
-const keyA = "synthetic-tavily-first-key";
-const keyB = "synthetic-tavily-second-key";
+const NODE = "search-http-worker-token";
+const KA = "tvly-key-primary";
+const KB = "tvly-key-secondary";
+const SRC = { id: "docs", title: "API", url: "https://developers.openai.com/api/docs/", snippet: "Docs." };
+const runM = vi.mocked(runSearchAdapter);
+const fetchM = vi.mocked(fetchSearchPageAdapter);
+const pageM = vi.mocked(fetchWebPage);
+const tav = (name = "T1", x: Partial<SearchPlanInput> = {}): SearchPlanInput => ({ name, adapter: "tavily", apiKey: KA, ...x });
+const upErr = (failure: SearchFailure) => Object.assign(new Error(`Echo ${KA}`), { failure });
+const ed = (p: SearchPlanView, x: Partial<SearchPlanInput> = {}): SearchPlanInput => ({
+  id: p.id, expectedRevision: p.revision, name: p.name, adapter: p.adapter,
+  enabled: p.enabled, ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}), ...x,
+});
+const rej = (p: Promise<unknown>, m: object) => expect(p).rejects.toMatchObject(m);
+const models = createModels();
+models.setProvider(fauxProvider({ provider: "sp", models: [{ id: "m" }] }).provider);
+
 beforeEach(() => {
-  vi.resetAllMocks();
-  vi.stubEnv("KULO_SEARCH_API_KEY", "");
-  vi.mocked(runSearchAdapter).mockResolvedValue({ sources: [source] });
-  vi.mocked(fetchSearchPageAdapter).mockResolvedValue(undefined);
-  vi.mocked(fetchWebPage).mockResolvedValue({ url: source.url, title: source.title, content: "Full article", truncated: false, sources: [source] });
+  const ex = fs.existsSync;
+  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
+  stubEnv({
+    KULO_SEARCH_API_KEY: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
+    KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
+  });
+  runM.mockReset().mockResolvedValue({ sources: [SRC] });
+  fetchM.mockReset().mockResolvedValue(undefined);
+  pageM.mockReset().mockResolvedValue({ url: SRC.url, title: SRC.title, content: "Full", truncated: false, sources: [SRC] });
 });
-afterEach(async () => {
-  for (const close of cleanup.splice(0).reverse()) await close();
-  vi.restoreAllMocks(); vi.clearAllMocks(); vi.unstubAllEnvs();
-});
+afterEach(() => vi.restoreAllMocks());
 
-async function fixture(options: { directory?: string; attemptTimeoutMs?: number; timeoutMs?: number; preservePreset?: boolean; initialize?: boolean;
-  fetch?: typeof fetch; pageFetch?: typeof fetch;
-  migrateNativePlan?: (plan: { providerId: string; modelId: string; enabled: boolean }) => Promise<void | boolean> } = {}) {
-  const directory = options.directory ?? fs.mkdtempSync(path.join(os.tmpdir(), "kulo-search-"));
-  if (!options.directory) cleanup.push(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const models = createModels();
-  models.setProvider(fauxProvider({ provider: "independent-search-provider", models: [{ id: "search-model" }] }).provider);
-  const harness = await Harness.open(await openNodeSqliteStorage(path.join(directory, "state.sqlite")), { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
-  let closed = false;
-  const close = async () => { if (!closed) { closed = true; await harness.close(BACKGROUND_CONTEXT); } };
-  cleanup.push(close);
-  const credentials = new FileCredentialStore(path.join(directory, "credentials.json"));
-  const changed = vi.fn();
-  const service = new KuloSearch({ harness, credentials, onChanged: changed, ...options });
-  if (options.initialize !== false) {
+async function svc(opts: {
+  dir?: string; sqlite?: boolean; attemptTimeoutMs?: number; timeoutMs?: number;
+  preservePreset?: boolean; initialize?: boolean; fetch?: typeof fetch; pageFetch?: typeof fetch;
+  migrateNativePlan?: (p: { providerId: string; modelId: string; enabled: boolean }) => Promise<void | boolean>;
+} = {}) {
+  const dir = opts.dir ?? useTempDir("kulo-search-");
+  const st = opts.sqlite || opts.dir ? await openNodeSqliteStorage(path.join(dir, "state.sqlite")) : new MemoryStorage();
+  const harness = await Harness.open(st, { models, registry: createRegistry() }, BG);
+  let open = true;
+  const close = async () => {
+    if (!open) return;
+    open = false;
+    await harness.close(BG);
+  };
+  registerCleanup(close);
+  const credentials = new FileCredentialStore(path.join(dir, "credentials.json"));
+  const service = new KuloSearch({ harness, credentials, ...opts });
+  if (opts.initialize !== false) {
     await service.initialize();
-    if (!options.preservePreset) {
-      const preset = (await service.snapshot()).plans.find((plan) => plan.adapter === "exa");
-      if (preset) await service.remove(preset.id, preset.revision);
+    if (!opts.preservePreset) {
+      const exa = (await service.snapshot()).plans.find((p) => p.adapter === "exa");
+      if (exa) await service.remove(exa.id, exa.revision);
     }
   }
-  return { directory, models, harness, credentials, service, close, changed };
-}
-const tavily = (name = "Tavily one", extra: Partial<SearchPlanInput> = {}): SearchPlanInput => ({ name, adapter: "tavily", apiKey: keyA, ...extra });
-function upstream(failure: SearchFailure): Error { return Object.assign(new Error("Untrusted query and credential echo"), { failure }); }
-async function seedLegacy(f: Awaited<ReturnType<typeof fixture>>, input: {
-  id: string; adapter: "tavily" | "brave" | "duckduckgo" | "native"; baseUrl?: string; apiKey?: string; providerId?: string; modelId?: string; enabled?: boolean;
-}) {
-  const origin = input.baseUrl ? new URL(input.baseUrl).origin : undefined;
-  const credentialRef = input.apiKey ? `search:${input.id}` : undefined;
-  if (credentialRef) await f.credentials.modify(credentialRef, async () => ({ type: "api_key", key: input.apiKey, env: { KULO_API_KEY_ORIGIN: origin! } }));
-  await f.harness.commit(async (tx) => {
-    const state = await tx.doc(KuloSearchDoc);
-    state.plans[input.id] = { id: input.id, name: input.id, adapter: input.adapter, enabled: input.enabled ?? true,
-      ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}), ...(input.providerId ? { providerId: input.providerId } : {}),
-      ...(input.modelId ? { modelId: input.modelId } : {}), ...(credentialRef ? { credentialRef } : {}), ...(origin ? { credentialOrigin: origin } : {}),
-      revision: 7, status: "ready", createdAt: 1, updatedAt: 1 };
-    state.order.push(input.id); state.revision++; state.legacyImported = true;
-  }, BACKGROUND_CONTEXT);
+  return { dir, harness, credentials, service, close };
 }
 
-describe("ordered search plans", () => {
-  it("persists multiple accounts and explicit priority without exposing keys", async () => {
-    const f = await fixture();
-    const first = await f.service.configure(tavily());
-    const second = await f.service.configure(tavily("Tavily two", { apiKey: keyB }));
-    const brave = await f.service.configure({ name: "Brave", adapter: "brave", apiKey: "synthetic-brave-key" });
-    const snapshot = await f.service.snapshot();
-    const ordered = await f.service.reorder([brave.id, second.id, first.id], snapshot.revision);
-    expect(ordered.plans.map((plan) => plan.id)).toEqual([brave.id, second.id, first.id]);
-    expect(JSON.stringify(ordered)).not.toContain(keyA);
-    expect(JSON.stringify(await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT))).not.toContain(keyB);
-    await f.close();
-    const reopened = await fixture({ directory: f.directory });
-    expect(await reopened.service.snapshot()).toEqual(ordered);
-    await reopened.service.search({ query: "public test" });
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0]).toMatchObject({ plan: { id: brave.id }, apiKey: "synthetic-brave-key" });
-  });
+type Seed = {
+  id: string; adapter: "tavily" | "brave" | "duckduckgo" | "native";
+  baseUrl?: string; apiKey?: string; providerId?: string; modelId?: string; enabled?: boolean; tv?: number;
+};
+async function runLegacy(seeds: Seed[], opts: Parameters<typeof svc>[0] = {}) {
+  const f = await svc({ initialize: false, ...opts });
+  for (const s of seeds) {
+    const origin = s.baseUrl ? new URL(s.baseUrl).origin : undefined;
+    const ref = s.apiKey ? `search:${s.id}` : undefined;
+    if (ref) await f.credentials.modify(ref, async () => ({ type: "api_key", key: s.apiKey, env: { KULO_API_KEY_ORIGIN: origin! } }));
+    await f.harness.commit(async (tx) => {
+      const d = await tx.doc(KuloSearchDoc);
+      d.plans[s.id] = {
+        id: s.id, name: s.id, adapter: s.adapter, enabled: s.enabled ?? true,
+        revision: 7, status: "ready", createdAt: 1, updatedAt: 1,
+        ...(s.baseUrl ? { baseUrl: s.baseUrl } : {}), ...(s.providerId ? { providerId: s.providerId } : {}),
+        ...(s.modelId ? { modelId: s.modelId } : {}), ...(ref ? { credentialRef: ref } : {}),
+        ...(origin ? { credentialOrigin: origin } : {}), ...(s.tv ? { transportVersion: s.tv } : {}),
+      };
+      d.order.push(s.id);
+      d.revision++;
+      d.legacyImported = true;
+    }, BG);
+  }
+  if (opts.initialize !== false) await f.service.initialize();
+  return f;
+}
 
-  it("checks item and list revisions and rejects incomplete or duplicate reorder requests", async () => {
-    const { service } = await fixture();
-    const first = await service.configure(tavily());
-    const second = await service.configure(tavily("Second"));
-    const snapshot = await service.snapshot();
-    await expect(service.reorder([first.id], snapshot.revision)).rejects.toMatchObject({ code: "invalid_search_order" });
-    await expect(service.reorder([first.id, first.id], snapshot.revision)).rejects.toMatchObject({ code: "invalid_search_order" });
-    await expect(service.reorder([second.id, first.id], snapshot.revision - 1)).rejects.toMatchObject({ status: 409 });
-    const edited = await service.configure({ ...tavily("Renamed"), id: first.id, expectedRevision: first.revision });
-    await expect(service.configure({ ...tavily(), id: first.id, expectedRevision: first.revision })).rejects.toMatchObject({ status: 409 });
-    await expect(service.remove(first.id, first.revision)).rejects.toMatchObject({ status: 409 });
-    await service.remove(first.id, edited.revision);
-    expect((await service.snapshot()).plans.map((plan) => plan.id)).toEqual([second.id]);
+async function httpHub(stateDir?: string, opts: { keepPreset?: boolean; customProviders?: CustomProviderConfig[] } = {}) {
+  const f = await createHubFixture({
+    prefix: "kulo-s-http-", http: true,
+    scripted: { provider: "openai", models: [{ id: "main-m" }, { id: "search-m" }] },
+    config: {
+      ...(stateDir ? { stateDir } : {}), envTokens: { node: NODE }, workerEnvIds: ["node"], enableLocalEnv: false,
+      model: {
+        defaultProvider: "openai", defaultModel: "main-m", apiKey: "",
+        ...(opts.customProviders ? { customProviders: opts.customProviders } : {}),
+      },
+    },
   });
+  if (!stateDir && !opts.keepPreset) {
+    for (const p of (await f.hub.search.snapshot()).plans) await f.hub.search.remove(p.id, p.revision);
+  }
+  const api = f.api!;
+  const add = async (inp: SearchPlanInput) => {
+    const r = await api.post<SearchSnapshot>("/api/search/plans", inp);
+    expect(r.status).toBe(200);
+    return r.data;
+  };
+  const testP = <T = unknown>(p: SearchPlanView) => api.post<T>(`/api/search/plans/${p.id}/test`, { expectedRevision: p.revision });
+  const delP = <T = unknown>(p: SearchPlanView) => api.del<T>(`/api/search/plans/${p.id}?expectedRevision=${p.revision}`);
+  const ordP = <T = unknown>(ids: string[], expectedRevision: number) => api.patch<T>("/api/search/order", { ids, expectedRevision });
+  return { ...f, api, add, testP, delP, ordP };
+}
 
-  it("keeps credentials per plan and invalidates them after an origin change", async () => {
-    const { service, credentials } = await fixture();
-    const first = await service.configure(tavily());
-    const sibling = await service.configure(tavily("Sibling", { apiKey: keyB }));
-    const changed = await service.configure({ name: first.name, adapter: "tavily", id: first.id, expectedRevision: first.revision, baseUrl: "https://other.example/search" });
-    expect(changed).toMatchObject({ hasCredential: false, status: "needs_auth" });
-    await service.search({ query: "public test" });
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0]).toMatchObject({ plan: { id: sibling.id }, apiKey: keyB });
-    expect(await credentials.list()).toHaveLength(1);
-    const replaced = await service.configure({ name: changed.name, adapter: "tavily", id: changed.id, expectedRevision: changed.revision, baseUrl: "https://other.example/search", apiKey: "synthetic-replacement-key" });
-    expect(replaced.hasCredential).toBe(true);
-    await service.remove(sibling.id, sibling.revision);
-    expect(await credentials.list()).toHaveLength(1);
-    await service.remove(replaced.id, replaced.revision);
-    expect(await credentials.list()).toEqual([]);
-  });
+describe("search management HTTP & Hub integration", () => {
+  it("handles Exa preset, auth guards, CRUD/order/conflicts, redaction, fallback & restart", async () => {
+    const f = await httpHub(undefined, { keepPreset: true });
+    const { api } = f;
+    const preset = (await api.get<SearchSnapshot>("/api/search")).data.plans[0]!;
+    expect(preset).toMatchObject({ adapter: "exa", enabled: true, baseUrl: "https://mcp.exa.ai/mcp" });
+    expect((await f.testP(preset)).status).toBe(200);
+    expect(runM.mock.calls[0]![0]).toMatchObject({ plan: { adapter: "exa" }, apiKey: undefined });
+    expect((await f.delP<SearchSnapshot>(preset)).data.plans).toEqual([]);
 
-  it("validates configuration before storage and excludes model settings from third-party search", async () => {
-    const { service } = await fixture();
-    for (const baseUrl of ["file:///tmp/test", "https://user:pass@example.com", "https://example.com?q=secret", "not a URL"]) {
-      await expect(service.configure(tavily("Invalid", { baseUrl }))).rejects.toMatchObject({ status: 400 });
+    const routes: Array<[string, string, unknown?]> = [
+      ["GET", "/api/search"], ["POST", "/api/search/plans", { name: "T", adapter: "tavily" }],
+      ["PATCH", "/api/search/order", { ids: [], expectedRevision: 0 }],
+      ["DELETE", "/api/search/plans/m?expectedRevision=1"], ["POST", "/api/search/plans/m/test", { expectedRevision: 1 }],
+    ];
+    for (const token of [null, NODE]) {
+      for (const [m, r, body] of routes) expect((await api.request(m, r, { body, token })).status).toBe(401);
     }
-    await expect(service.configure({ ...tavily(), unexpected: true } as SearchPlanInput)).rejects.toMatchObject({ status: 400 });
-    await expect(service.configure({ name: "Native", adapter: "native", providerId: "independent-search-provider", modelId: "search-model", apiKey: keyA } as unknown as SearchPlanInput)).rejects.toMatchObject({ status: 400 });
-    expect((await service.snapshot()).plans).toEqual([]);
+    for (const apiKey of [ADMIN, NODE]) {
+      const r = await api.post("/api/search/plans", { name: "T", adapter: "tavily", apiKey });
+      expect([r.status, JSON.stringify(r.data).includes(apiKey)]).toEqual([400, false]);
+    }
+
+    const bcasts: unknown[] = [];
+    const unsub = f.hub.subscribe({ onCapabilities: (s) => bcasts.push(s) });
+    const p1 = (await f.add(tav("T1"))).plans[0]!;
+    const p2 = (await f.add(tav("T2", { apiKey: KB }))).plans[1]!;
+    const all = await f.add({ name: "B1", adapter: "brave", apiKey: "bk1" });
+    for (const [i, p] of all.plans.entries()) {
+      expect((await f.testP(p)).status).toBe(200);
+      expect(runM.mock.calls.at(-1)![0]).toMatchObject({ plan: { id: p.id }, apiKey: [KA, KB, "bk1"][i] });
+    }
+
+    const rate = (x: Record<string, unknown> = {}) => upErr({
+      kind: "rate_limit", message: `Limit ${KA}`, upstreamStatus: 429,
+      upstreamCode: "rate_limit_exceeded", parameter: "query", requestId: "r-429", retryable: true, ...x,
+    });
+    runM.mockReset().mockRejectedValueOnce(rate());
+    const fl = await f.testP(p1);
+    expect([fl.status, JSON.stringify(fl.data).includes(KA)]).toEqual([502, false]);
+    expect(fl.data).toMatchObject({ code: "search_plan_failed", failure: { kind: "rate_limit", upstreamStatus: 429, requestId: "r-429" } });
+
+    runM.mockRejectedValueOnce(rate({ upstreamCode: KA, requestId: KA, parameter: KA }));
+    const lk = await f.testP<{ failure: Record<string, unknown> }>(p1);
+    expect([lk.status, lk.data.failure.upstreamCode, lk.data.failure.requestId]).toEqual([502, undefined, undefined]);
+
+    runM.mockResolvedValueOnce({ sources: [] });
+    const em = await f.testP<{ result: { sources: unknown[] }; snapshot: SearchSnapshot }>(p1);
+    expect([em.status, em.data.result.sources, em.data.snapshot.plans[0]!.status]).toEqual([200, [], "ready"]);
+
+    runM.mockReset().mockImplementation(async ({ plan }) => ({ sources: plan.id === p1.id ? [] : [SRC] }));
+    expect(await f.hub.search.search({ query: "d" })).toMatchObject({
+      planId: p2.id, attempts: [{ planId: p1.id, failure: { kind: "no_results" } }, {}],
+    });
+
+    const dis = await f.add(ed(p1, { enabled: false }));
+    expect((await api.post("/api/search/plans", ed(p1, { name: "s" }))).status).toBe(409);
+    expect((await f.delP(p1)).status).toBe(409);
+    expect((await f.ordP(dis.plans.map((p) => p.id), all.revision)).status).toBe(409);
+    for (const ids of [[p1.id], [p1.id, p1.id], [p1.id, "x"]]) expect((await f.ordP(ids, dis.revision)).status).toBe(400);
+    const badPlans = [
+      { secret: KA }, { enabled: "true" }, { apiKey: 1 }, { baseUrl: "https://u:p@e.com" },
+      { baseUrl: "https://e.com?t=1" }, { adapter: "native", providerId: "openai", modelId: "search-m" },
+    ];
+    for (const x of badPlans) expect((await api.post("/api/search/plans", { name: "B", adapter: "tavily", ...x })).status).toBe(400);
+
+    const order = [p2.id, all.plans[2]!.id, p1.id];
+    const reo = await f.ordP<SearchSnapshot>(order, dis.revision);
+    const ws = await api.get<{ search: SearchSnapshot }>("/api/capabilities?clientId=s1");
+    expect([reo.data.plans.map((p) => p.id), ws.data.search.plans.map((p) => p.id), bcasts.length > 0]).toEqual([order, order, true]);
+    for (const v of [reo.data, ws.data, bcasts]) expect(JSON.stringify(v)).not.toMatch(new RegExp(`${KA}|${KB}|credentialRef`));
+    unsub();
+
+    const p1Cur = reo.data.plans.find((p) => p.id === p1.id)!;
+    const moved = await f.add(ed(p1Cur, { enabled: true, baseUrl: "https://search.example.com" }));
+    const mp = moved.plans.find((p) => p.id === p1.id)!;
+    expect([mp.hasCredential, mp.status, (await f.testP(mp)).status]).toEqual([false, "needs_auth", 409]);
+    expect(fs.existsSync(path.join(f.stateDir, "credentials.json"))).toBe(false);
+    expect(fs.readFileSync(path.join(f.stateDir, "connection-vault.json"), "utf8")).not.toContain(KA);
+    await f.close();
+
+    const g = await httpHub(f.stateDir, { keepPreset: true });
+    expect((await g.api.get<SearchSnapshot>("/api/search")).data.plans.map((p) => p.id)).toEqual(order);
+    expect(g.hub.getSettingsView().blocks.model.value.defaultModel).toBe("main-m");
+    for (const n of fs.readdirSync(f.stateDir).filter((x) => x.startsWith("kulo.sqlite"))) {
+      const buf = fs.readFileSync(path.join(f.stateDir, n));
+      expect(buf.includes(Buffer.from(KA)) || buf.includes(Buffer.from(KB))).toBe(false);
+    }
   });
 
-  it.each([
-    ["brave", "https://private-gateway.example"], ["brave", "https://api.search.brave.com/other"],
-    ["brave", "http://api.search.brave.com"], ["duckduckgo", "https://private-gateway.example"],
-    ["duckduckgo", "https://duckduckgo.com/other"],
-  ] as const)("rejects a nonofficial %s identity %s before storing any credential", async (adapter, baseUrl) => {
-    const { service, credentials } = await fixture();
-    await expect(service.configure({ name: "Invalid fixed identity", adapter, baseUrl, ...(adapter === "brave" ? { apiKey: keyA } : {}) })).rejects.toMatchObject({ status: 400, code: "invalid_search_url" });
-    expect((await service.snapshot()).plans).toEqual([]);
-    expect(await credentials.list()).toEqual([]);
-    expect(runSearchAdapter).not.toHaveBeenCalled();
-  });
+  it("runs Hub web_search without Worker Env and migrates native plans into model tools", async () => {
+    const provs: CustomProviderConfig[] = [{
+      id: "api-leg", name: "L", api: "openai-responses", baseUrl: "https://api.example.com/v1",
+      models: [{ id: "leg-on" }, { id: "exp-off", nativeTools: { webSearch: false } }],
+    }];
+    const f = await httpHub(undefined, { customProviders: provs });
+    const saved = await f.add(tav("Hub"));
+    const ans = `参见 [API](${SRC.url})。`;
+    f.scripted!.setHandlers({
+      orchestrator: [
+        toolTurn("web_search", { query: "docs" }),
+        (ctx) => {
+          const tr = ctx.messages.find((m) => m.role === "toolResult" && m.toolName === "web_search");
+          expect(tr).toMatchObject({ isError: false });
+          expect(JSON.stringify(tr)).toContain(SRC.url);
+          return textTurn(ans);
+        },
+      ],
+    });
+    expect((await (await f.hub.sendUserMessage("搜索官方文档")).wait(BG)).status).toBe("done");
+    await waitFor(async () => {
+      const v = await f.hub.getTopicView("root");
+      return !v.live.busy && v.messages.find((m) => m.text === ans);
+    });
+    expect(runM.mock.calls[0]![0]).toMatchObject({ plan: { id: saved.plans[0]!.id }, input: { query: "docs" } });
 
-  it("preserves an unchanged account key on a blank-key edit and keeps health updates outside revisions", async () => {
-    const { service, credentials } = await fixture();
-    const first = await service.configure(tavily());
-    const edited = await service.configure({ name: "Renamed account", adapter: "tavily", id: first.id, expectedRevision: first.revision, apiKey: "" });
-    const before = await service.snapshot();
-    await service.test(edited.id, edited.revision);
-    const after = await service.snapshot();
-    expect(after.revision).toBe(before.revision);
-    expect(after.plans[0]).toMatchObject({ revision: edited.revision, status: "ready", hasCredential: true });
-    expect(await credentials.list()).toHaveLength(1);
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0].apiKey).toBe(keyA);
-  });
+    await f.hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(KuloSearchDoc);
+      for (const m of ["leg-on", "exp-off"]) {
+        doc.plans[`old-${m}`] = {
+          id: `old-${m}`, name: m, adapter: "native", providerId: "api-leg",
+          modelId: m, enabled: true, revision: 1, status: "unverified", createdAt: 1, updatedAt: 1,
+        };
+        doc.order.push(`old-${m}`);
+      }
+      doc.revision++;
+    }, BG);
+    await f.close();
 
-  it("presets free Exa once and permits multiple keyless DuckDuckGo plans", async () => {
-    const { service } = await fixture({ preservePreset: true });
-    const initial = await service.snapshot();
-    expect(initial.plans).toHaveLength(1);
-    expect(initial.plans[0]).toMatchObject({ name: "Exa", adapter: "exa", baseUrl: "https://mcp.exa.ai/mcp", enabled: true, hasCredential: false, status: "unverified" });
-    await service.search({ query: "public question" });
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0].apiKey).toBeUndefined();
-    await service.remove(initial.plans[0]!.id, initial.plans[0]!.revision);
-    await service.initialize();
-    expect((await service.snapshot()).plans).toEqual([]);
-    const first = await service.configure({ name: "Duck one", adapter: "duckduckgo" });
-    const second = await service.configure({ name: "Duck two", adapter: "duckduckgo" });
-    expect((await service.snapshot()).plans.map((plan) => plan.id)).toEqual([first.id, second.id]);
-    await service.search({ query: "public question" });
-    expect(vi.mocked(runSearchAdapter).mock.calls.at(-1)![0].plan).toMatchObject({ adapter: "duckduckgo", baseUrl: "https://duckduckgo.com" });
-    await expect(service.configure({ name: "Duck with key", adapter: "duckduckgo", apiKey: keyA })).rejects.toMatchObject({ status: 400 });
-  });
-
-  it("migrates a legacy Tavily key once and does not restore a deleted plan", async () => {
-    vi.stubEnv("KULO_SEARCH_API_KEY", "tvly-synthetic-migration-key");
-    const f = await fixture();
-    const plan = (await f.service.snapshot()).plans[0]!;
-    expect(plan).toMatchObject({ adapter: "tavily", hasCredential: true });
-    expect(JSON.stringify(await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT))).not.toContain("tvly-synthetic-migration-key");
-    await f.service.remove(plan.id, plan.revision);
-    await f.service.initialize();
-    expect((await f.service.snapshot()).plans).toEqual([]);
+    const g = await httpHub(f.stateDir, { customProviders: provs });
+    expect((await g.hub.getTopicView("root")).messages.find((m) => m.text === ans)).toMatchObject({ sources: [SRC] });
+    const mods = g.hub.getSettingsView().blocks.model.value.customProviders!.find((p) => p.id === "api-leg")!.models;
+    expect(mods.find((m) => m.id === "leg-on")?.nativeTools).toEqual({ webSearch: true });
+    expect(mods.find((m) => m.id === "exp-off")?.nativeTools).toEqual({ webSearch: false });
+    expect((await g.api.get<SearchSnapshot>("/api/search")).data.plans.every((p) => p.adapter !== ("native" as string))).toBe(true);
   });
 });
 
-describe("search execution and fallback", () => {
-  it("tries enabled plans in order, records failures, and redacts literal API keys", async () => {
-    const { service } = await fixture();
-    await service.configure(tavily("Disabled", { enabled: false }));
-    const first = await service.configure(tavily("First"));
-    const second = await service.configure(tavily("Second", { apiKey: keyB }));
-    vi.mocked(runSearchAdapter).mockRejectedValueOnce(new Error(`rejected credential ${keyA}`)).mockResolvedValueOnce({ sources: [source] });
-    const result = await service.search({ query: "public question", includeDomains: ["example.com"], timeRange: "week" });
-    expect(result.planId).toBe(second.id);
-    expect(result.attempts.map((attempt) => attempt.planId)).toEqual([first.id, second.id]);
-    expect(JSON.stringify(result)).not.toContain(keyA);
-    const snapshot = await service.snapshot();
-    expect(snapshot.plans.find((plan) => plan.id === first.id)?.status).toBe("error");
-    expect(snapshot.plans.find((plan) => plan.id === second.id)?.status).toBe("ready");
-    expect(snapshot.plans.find((plan) => plan.id === second.id)?.revision).toBe(second.revision);
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0].input).toMatchObject({ query: "public question", includeDomains: ["example.com"], timeRange: "week" });
-  });
+describe("KuloSearch resilience, fetch isolation & legacy migrations", () => {
+  it("enforces fixed URLs, env migration, abort/timeouts, race guards, failure kinds & fetch isolation", async () => {
+    stubEnv({ KULO_SEARCH_API_KEY: "tvly-env-mig" });
+    const f = await svc();
+    const S = f.service;
+    const ep = (await S.snapshot()).plans[0]!;
+    const docTxt = JSON.stringify(await f.harness.snapshot(KuloSearchDoc, BG));
+    expect([ep.adapter, ep.hasCredential, docTxt.includes("tvly-env-mig")]).toEqual(["tavily", true, false]);
+    await S.remove(ep.id, ep.revision);
+    await S.initialize();
+    expect((await S.snapshot()).plans).toEqual([]);
+    stubEnv({ KULO_SEARCH_API_KEY: "" });
 
-  it("treats a missing credential and ungrounded answer as failures before falling through", async () => {
-    const { service } = await fixture();
-    await service.configure({ name: "No key", adapter: "brave" });
-    await service.configure(tavily("Empty"));
-    const third = await service.configure(tavily("Working"));
-    vi.mocked(runSearchAdapter).mockResolvedValueOnce({ answer: "Unverified answer", sources: [] }).mockResolvedValueOnce({ sources: [source] });
-    const result = await service.search({ query: "public question" });
-    expect(result.planId).toBe(third.id);
-    expect(result.attempts).toHaveLength(3);
-    expect(runSearchAdapter).toHaveBeenCalledTimes(2);
-  });
-
-  it("tests only the requested plan and does not conceal its failure with another", async () => {
-    const { service } = await fixture();
-    const first = await service.configure(tavily());
-    await service.configure(tavily("Backup"));
-    vi.mocked(runSearchAdapter).mockRejectedValueOnce(new Error("Upstream unavailable"));
-    await expect(service.test(first.id, first.revision)).rejects.toMatchObject({ code: "search_plan_failed" });
-    expect(runSearchAdapter).toHaveBeenCalledTimes(1);
-  });
-
-  it("returns actionable failures for an empty catalog or entirely failed plans", async () => {
-    const { service } = await fixture();
-    await expect(service.search({ query: "public" })).rejects.toMatchObject({ code: "search_not_configured" });
-    await service.configure(tavily());
-    vi.mocked(runSearchAdapter).mockRejectedValueOnce(new Error("Quota exceeded"));
-    await expect(service.search({ query: "public" })).rejects.toMatchObject({ code: "search_all_failed" });
-  });
-
-  it("never starts another provider after caller cancellation, even if the adapter ignores it", async () => {
-    const { service } = await fixture();
-    await service.configure(tavily()); await service.configure(tavily("Backup"));
-    let started!: () => void;
-    const ready = new Promise<void>((resolve) => { started = resolve; });
-    vi.mocked(runSearchAdapter).mockImplementationOnce(async () => { started(); return new Promise(() => {}); });
-    const controller = new AbortController();
-    const pending = service.search({ query: "public" }, controller.signal);
-    await ready; controller.abort();
-    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
-    expect(runSearchAdapter).toHaveBeenCalledTimes(1);
-    expect((await service.snapshot()).plans[0]!.lastCheckedAt).toBeUndefined();
-  });
-
-  it("bounds each attempt and then uses the next configured provider", async () => {
-    const { service } = await fixture({ attemptTimeoutMs: 15, timeoutMs: 1000 });
-    await service.configure(tavily()); const backup = await service.configure(tavily("Backup"));
-    vi.mocked(runSearchAdapter).mockImplementationOnce(async () => new Promise(() => {}));
-    const result = await service.search({ query: "public" });
-    expect(result.planId).toBe(backup.id);
-    expect(result.attempts[0]?.failure?.kind).toBe("timeout");
-  });
-
-  it("does not validate a new configuration with an older in-flight response", async () => {
-    const { service } = await fixture();
-    const plan = await service.configure(tavily());
-    let finish!: (value: { sources: typeof source[] }) => void;
-    let started!: () => void;
-    const ready = new Promise<void>((resolve) => { started = resolve; });
-    vi.mocked(runSearchAdapter).mockImplementationOnce(async () => { started(); return new Promise((resolve) => { finish = resolve; }); });
-    const pending = service.search({ query: "public" });
-    await ready;
-    const replacement = await service.configure(tavily("Replacement", { id: plan.id, expectedRevision: plan.revision, apiKey: keyB }));
-    finish({ sources: [source] }); await pending;
-    expect((await service.snapshot()).plans[0]).toMatchObject({ id: plan.id, revision: replacement.revision, status: "unverified" });
-    expect((await service.snapshot()).plans[0]!.lastCheckedAt).toBeUndefined();
-  });
-
-  it("validates tool input without contacting any provider", async () => {
-    const { service } = await fixture();
-    for (const raw of [{ query: " " }, { query: "valid", maxResults: 0 }, { query: "valid", includeDomains: ["https://example.com"] }, { query: "valid", timeRange: "decade" }]) {
-      await expect(service.search(raw as WebSearchInput)).rejects.toMatchObject({ status: 400 });
+    const badUrls = [
+      ["brave", "https://priv.example"], ["brave", "https://api.search.brave.com/x"], ["brave", "http://api.search.brave.com"],
+      ["duckduckgo", "https://priv.example"], ["duckduckgo", "https://duckduckgo.com/x"],
+    ] as const;
+    for (const [adapter, baseUrl] of badUrls) {
+      await rej(S.configure({ name: "B", adapter, baseUrl, ...(adapter === "brave" ? { apiKey: KA } : {}) }), { status: 400, code: "invalid_search_url" });
     }
-    expect(runSearchAdapter).not.toHaveBeenCalled();
+    await rej(S.search({ query: "q" }), { code: "search_not_configured" });
+    const badIn = [{ query: " " }, { query: "ok", maxResults: 0 }, { query: "ok", includeDomains: ["https://x.com"] }, { query: "ok", timeRange: "decade" }];
+    for (const raw of badIn) await rej(S.search(raw as WebSearchInput), { status: 400 });
+
+    const d1 = await S.configure({ name: "D1", adapter: "duckduckgo" });
+    const d2 = await S.configure({ name: "D2", adapter: "duckduckgo" });
+    await rej(S.configure({ name: "B", adapter: "duckduckgo", apiKey: KA }), { status: 400 });
+    await S.remove(d1.id, d1.revision);
+    await S.remove(d2.id, d2.revision);
+
+    await S.configure({ name: "NK", adapter: "brave" });
+    const t1 = await S.configure(tav("E"));
+    const t2 = await S.configure(tav("W", { apiKey: KB }));
+    const ren = await S.configure({ name: "R", adapter: "tavily", id: t1.id, expectedRevision: t1.revision, apiKey: "" });
+    runM.mockResolvedValueOnce({ answer: "U", sources: [] }).mockResolvedValueOnce({ sources: [SRC] });
+    const res = await S.search({ query: "q" });
+    expect([res.planId, res.attempts.length, runM.mock.calls[0]![0].apiKey]).toEqual([t2.id, 3, KA]);
+
+    runM.mockReset().mockResolvedValueOnce({ sources: [] }).mockRejectedValueOnce(upErr({ kind: "network", message: "u", retryable: true }));
+    expect(await S.search({ query: "r" })).toMatchObject({ planId: ren.id, sources: [] });
+    runM.mockReset().mockResolvedValue({ sources: [SRC] })
+      .mockRejectedValueOnce(upErr({ kind: "auth", message: "d", upstreamStatus: 401, retryable: false }))
+      .mockRejectedValueOnce(upErr({ kind: "rate_limit", message: "d", upstreamStatus: 429, requestId: "r1", retryable: true }));
+    await rej(S.search({ query: "q" }), { status: 502, code: "search_all_failed", failure: { kind: "rate_limit", upstreamStatus: 429 } });
+
+    const hang = () => {
+      const s = Promise.withResolvers<void>();
+      const fin = Promise.withResolvers<{ sources: typeof SRC[] }>();
+      runM.mockImplementationOnce(async () => {
+        s.resolve();
+        return fin.promise;
+      });
+      return { started: s.promise, fin };
+    };
+    const h1 = hang();
+    const ac = new AbortController();
+    const pAb = S.search({ query: "q" }, ac.signal);
+    await h1.started;
+    ac.abort();
+    await rej(pAb, { name: "AbortError" });
+
+    const h2 = hang();
+    const pInf = S.search({ query: "q" });
+    await h2.started;
+    const rep = await S.configure(tav("Rep", { id: t1.id, expectedRevision: ren.revision, apiKey: KB }));
+    h2.fin.resolve({ sources: [SRC] });
+    await pInf;
+    expect((await S.snapshot()).plans.find((p) => p.id === t1.id)).toMatchObject({ revision: rep.revision, status: "unverified" });
+
+    const h3 = hang();
+    const pOld = S.test(t1.id, rep.revision).catch((e) => e);
+    await h3.started;
+    await S.test(t1.id, rep.revision);
+    const okSnap = await S.snapshot();
+    h3.fin.reject(upErr({ kind: "network", message: "old", retryable: true }));
+    await pOld;
+    expect(await S.snapshot()).toEqual(okSnap);
+
+    runM.mockRejectedValueOnce(upErr({ kind: "network", message: "n", retryable: true }));
+    await rej(S.test(t1.id, rep.revision), { failure: { kind: "network" } });
+    const badSnap = await S.snapshot();
+    await S.test(t1.id, rep.revision);
+    const recSnap = await S.snapshot();
+    expect([recSnap.revision, recSnap.healthRevision! > badSnap.healthRevision!]).toEqual([badSnap.revision, true]);
+
+    const kinds = [
+      ["auth", 401, "invalid_api_key", false], ["quota", 429, "insufficient_quota", false],
+      ["rate_limit", 429, "rate_limit_exceeded", true], ["invalid_request", 400, "invalid_parameter", false],
+      ["unsupported_tool", 400, "unsupported_tool", false], ["upstream", 503, "service_unavailable", true],
+    ] as const;
+    for (const [kind, upstreamStatus, upstreamCode, retryable] of kinds) {
+      runM.mockRejectedValueOnce(upErr({ kind, message: `E ${KA}`, upstreamStatus, upstreamCode, retryable }));
+      const e = await S.test(t1.id, rep.revision).catch((x) => x);
+      expect(e).toMatchObject({ status: 502, failure: { kind, upstreamStatus, upstreamCode, retryable } });
+    }
+    const nk = await S.configure({ name: "NK2", adapter: "tavily" });
+    const miss = await S.test(nk.id, nk.revision).catch((x) => x);
+    expect([miss.status, miss.failure.kind, miss.failure.upstreamStatus]).toEqual([409, "auth", undefined]);
+
+    const f2 = await svc({ attemptTimeoutMs: 15, timeoutMs: 1000 });
+    await f2.service.configure(tav());
+    const bk = await f2.service.configure(tav("B"));
+    runM.mockImplementationOnce(async () => new Promise(() => {}));
+    expect(await f2.service.search({ query: "q" })).toMatchObject({ planId: bk.id, attempts: [{ failure: { kind: "timeout" } }, {}] });
+
+    const f3 = await svc({ attemptTimeoutMs: 2000, timeoutMs: 15 });
+    await f3.service.configure(tav());
+    await f3.service.configure(tav("B"));
+    runM.mockReset().mockImplementationOnce(async () => new Promise(() => {}));
+    await rej(f3.service.search({ query: "q" }), { status: 504, failure: { kind: "timeout" } });
+
+    const svcT = vi.fn() as unknown as typeof fetch;
+    const pageT = vi.fn() as unknown as typeof fetch;
+    const ff = await svc({ fetch: svcT });
+    await ff.service.configure(tav("Off", { enabled: false }));
+    await ff.service.configure(tav("One"));
+    await ff.service.configure(tav("Two", { apiKey: KB }));
+    fetchM.mockRejectedValueOnce(new Error(`Q ${KA}`))
+      .mockResolvedValueOnce({ url: SRC.url, title: SRC.title, content: "Ext", truncated: false, sources: [SRC] });
+    expect((await ff.service.fetch(SRC.url)).content).toBe("Ext");
+    expect(fetchM.mock.calls.map(([r]) => r.apiKey)).toEqual([KA, KB]);
+    fetchM.mockReset().mockResolvedValue(undefined);
+    expect((await ff.service.fetch(SRC.url)).content).toBe("Full");
+    expect([pageM.mock.calls[0]![0].fetch, pageM.mock.calls[0]![0].tavily]).toEqual([undefined, undefined]);
+    const fp = await svc({ preservePreset: true, fetch: svcT, pageFetch: pageT });
+    await fp.service.fetch(SRC.url);
+    expect([fetchM.mock.calls.at(-1)![0].fetch, pageM.mock.calls.at(-1)![0].fetch]).toEqual([svcT, pageT]);
   });
 
-  it("uses ordered enabled Tavily credentials for full-page extraction and retries another account", async () => {
-    const { service } = await fixture();
-    await service.configure(tavily("Disabled", { enabled: false }));
-    await service.configure(tavily("One")); await service.configure(tavily("Two", { apiKey: keyB }));
-    vi.mocked(fetchSearchPageAdapter).mockRejectedValueOnce(new Error(`Quota reached for ${keyA}`)).mockResolvedValueOnce({ url: source.url, title: source.title, content: "Full article", truncated: false, sources: [source] });
-    const page = await service.fetch(source.url);
-    expect(page.content).toBe("Full article");
-    expect(vi.mocked(fetchSearchPageAdapter).mock.calls.map(([request]) => request.apiKey)).toEqual([keyA, keyB]);
-  });
+  it("migrates legacy HTTP/custom transports and native plan groups safely", async () => {
+    const f = await runLegacy([
+      { id: "old-t", adapter: "tavily", baseUrl: "https://api.tavily.com", apiKey: KA },
+      { id: "old-b", adapter: "brave", baseUrl: "https://api.search.brave.com", apiKey: KB },
+    ]);
+    expect((await f.service.snapshot()).plans[0]).toMatchObject({ baseUrl: "https://mcp.tavily.com/mcp", hasCredential: false, status: "needs_auth" });
+    expect(await f.credentials.read("search:old-t")).toMatchObject({ key: KA, env: { KULO_API_KEY_ORIGIN: "https://api.tavily.com" } });
+    await rej(f.service.test("old-t", 8), { status: 409, failure: { kind: "auth" } });
+    const tUrl = "https://mcp.tavily.com/mcp";
+    const k = await f.service.configure({ id: "old-t", expectedRevision: 8, name: "W", adapter: "tavily", baseUrl: tUrl, apiKey: "" });
+    const rp = await f.service.configure({ id: "old-t", expectedRevision: k.revision, name: "OK", adapter: "tavily", baseUrl: tUrl, apiKey: KB });
+    expect([k.hasCredential, rp.hasCredential, await f.credentials.read("search:old-t")]).toEqual([false, true, undefined]);
 
-  it("keeps healthy zero-result searches ready and still tries a later provider", async () => {
-    const { service } = await fixture();
-    const first = await service.configure(tavily());
-    const second = await service.configure(tavily("Backup"));
-    vi.mocked(runSearchAdapter).mockResolvedValueOnce({ sources: [] });
-    const result = await service.search({ query: "Rare public query" });
-    expect(result.planId).toBe(second.id);
-    expect(result.attempts[0]).toMatchObject({ planId: first.id, failure: { kind: "no_results" } });
-    expect((await service.snapshot()).plans[0]).toMatchObject({ status: "ready" });
-    expect((await service.snapshot()).plans[0]!.error).toBeUndefined();
-  });
+    for (const u of ["https://custom.example/api", "https://api.tavily.com.evil.example", "https://api.tavily.com/v1"]) {
+      const fc = await runLegacy([{ id: "c", adapter: "tavily", baseUrl: u, apiKey: KA }]);
+      await rej(fc.service.test("c", 8), { status: 409 });
+    }
+    const fixedCases: Array<[Seed, Partial<SearchPlanInput>, string]> = [
+      [{ id: "cb", adapter: "brave", baseUrl: "https://priv.example", apiKey: KA }, { baseUrl: "https://api.search.brave.com", apiKey: KB }, "https://api.search.brave.com"],
+      [{ id: "cb", adapter: "brave", baseUrl: "https://priv.example", apiKey: KA, tv: 1 }, { baseUrl: "https://api.search.brave.com", apiKey: KB }, "https://api.search.brave.com"],
+      [{ id: "cd", adapter: "duckduckgo", baseUrl: "https://priv.example", tv: 1 }, {}, "https://duckduckgo.com"],
+    ];
+    for (const [seed, patch, expUrl] of fixedCases) {
+      const fx = await runLegacy([seed]);
+      const p = (await fx.service.snapshot()).plans.find((x) => x.id === seed.id)!;
+      await rej(fx.service.test(p.id, p.revision), { status: 409 });
+      const upd = await fx.service.configure({ id: p.id, expectedRevision: p.revision, name: p.name, adapter: seed.adapter, ...patch });
+      if (seed.apiKey) expect(await fx.credentials.read(`search:${seed.id}`)).toBeUndefined();
+      await fx.service.test(p.id, upd.revision);
+      expect(runM.mock.calls.at(-1)![0].plan.baseUrl).toBe(expUrl);
+    }
 
-  it("returns genuine zero results rather than a connection failure when the backup also fails", async () => {
-    const { service } = await fixture();
-    const first = await service.configure(tavily());
-    await service.configure(tavily("Backup"));
-    vi.mocked(runSearchAdapter).mockResolvedValueOnce({ sources: [] }).mockRejectedValueOnce(upstream({ kind: "network", message: "untrusted", retryable: true }));
-    const result = await service.search({ query: "Rare public query" });
-    expect(result).toMatchObject({ planId: first.id, sources: [], attempts: [{ failure: { kind: "no_results" } }, { failure: { kind: "network" } }] });
-  });
+    for (const firstOn of [false, true]) {
+      const mig = vi.fn(async () => true);
+      await runLegacy([
+        { id: "n1", adapter: "native", providerId: "google", modelId: "m", enabled: firstOn },
+        { id: "n2", adapter: "native", providerId: "google", modelId: "m", enabled: !firstOn },
+      ], { migrateNativePlan: mig });
+      expect(mig).toHaveBeenCalledExactlyOnceWith({ providerId: "google", modelId: "m", enabled: true });
+    }
+    let avail = false;
+    const pMig = vi.fn(async () => avail);
+    const fp = await runLegacy([
+      { id: "p-off", adapter: "native", providerId: "google", modelId: "m", enabled: false },
+      { id: "p-on", adapter: "native", providerId: "google", modelId: "m", enabled: true },
+    ], { sqlite: true, preservePreset: true, migrateNativePlan: pMig });
+    expect((await fp.harness.snapshot(KuloSearchDoc, BG))!.pendingNativeMigrations).toEqual(["p-off", "p-on"]);
+    await fp.close();
+    avail = true;
+    const fp2 = await svc({ dir: fp.dir, preservePreset: true, migrateNativePlan: pMig });
+    expect((await fp2.harness.snapshot(KuloSearchDoc, BG))!.pendingNativeMigrations).toEqual([]);
 
-  it("accepts an empty result in a specified-plan test without trying another account", async () => {
-    const { service } = await fixture();
-    const plan = await service.configure(tavily()); await service.configure(tavily("Backup"));
-    vi.mocked(runSearchAdapter).mockResolvedValueOnce({ sources: [] });
-    expect(await service.test(plan.id, plan.revision)).toMatchObject({ sources: [], attempts: [{ failure: { kind: "no_results" } }] });
-    expect(runSearchAdapter).toHaveBeenCalledTimes(1);
-    expect((await service.snapshot()).plans[0]!.status).toBe("ready");
-  });
-
-  it.each([
-    ["auth", 401, "invalid_api_key", false], ["quota", 429, "insufficient_quota", false],
-    ["rate_limit", 429, "rate_limit_exceeded", true], ["invalid_request", 400, "invalid_parameter", false],
-    ["unsupported_tool", 400, "unsupported_tool", false], ["upstream", 503, "service_unavailable", true],
-  ] as const)("preserves structured %s failures without treating upstream authentication as Hub authentication", async (kind, status, code, retryable) => {
-    const { service } = await fixture();
-    const plan = await service.configure(tavily());
-    const raw: SearchFailure = { kind, message: `Raw query echo and ${keyA}`, upstreamStatus: status, upstreamCode: code, parameter: "tools", requestId: "req_public123", retryable };
-    vi.mocked(runSearchAdapter).mockRejectedValueOnce(upstream(raw));
-    const error = await service.test(plan.id, plan.revision).catch((value) => value);
-    expect(error).toMatchObject({ status: 502, failure: { kind, upstreamStatus: status, upstreamCode: code, parameter: "tools", requestId: "req_public123", retryable }, attempts: [{ planId: plan.id, failure: { kind } }] });
-    expect(JSON.stringify(error)).not.toContain(keyA);
-    expect(JSON.stringify(await service.snapshot())).not.toContain("Raw query echo");
-    expect((await service.snapshot()).plans[0]!.failure).toMatchObject({ kind, upstreamStatus: status });
-    if (kind === "auth") expect((await service.snapshot()).plans[0]!.status).toBe("needs_auth");
-  });
-
-  it("removes credential-bearing diagnostic fields and persists only local error wording", async () => {
-    const { service, harness } = await fixture();
-    const plan = await service.configure(tavily());
-    vi.mocked(runSearchAdapter).mockRejectedValueOnce(upstream({ kind: "rate_limit", message: `${keyA} private query`, upstreamStatus: 429, upstreamCode: keyA, parameter: keyA, requestId: keyA, retryable: true }));
-    const error = await service.test(plan.id, plan.revision).catch((value) => value);
-    expect(error.failure).toMatchObject({ kind: "rate_limit", upstreamStatus: 429 });
-    expect(error.failure.upstreamCode).toBeUndefined(); expect(error.failure.requestId).toBeUndefined(); expect(error.failure.parameter).toBeUndefined();
-    const serialized = JSON.stringify([error, await service.snapshot(), await harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT)]);
-    expect(serialized).not.toContain(keyA); expect(serialized).not.toContain("private query");
-  });
-
-  it("retains the ordered structured failure chain when every provider fails", async () => {
-    const { service } = await fixture();
-    const first = await service.configure(tavily()); const second = await service.configure(tavily("Second"));
-    vi.mocked(runSearchAdapter).mockRejectedValueOnce(upstream({ kind: "auth", message: "discard", upstreamStatus: 401, retryable: false }))
-      .mockRejectedValueOnce(upstream({ kind: "rate_limit", message: "discard", upstreamStatus: 429, requestId: "req_limit", retryable: true }));
-    await expect(service.search({ query: "public query" })).rejects.toMatchObject({ status: 502, code: "search_all_failed", failure: { kind: "rate_limit", upstreamStatus: 429 },
-      attempts: [{ planId: first.id, failure: { kind: "auth", upstreamStatus: 401 } }, { planId: second.id, failure: { kind: "rate_limit", requestId: "req_limit" } }] });
-  });
-
-  it("does not invent an upstream HTTP status for a locally missing credential", async () => {
-    const { service } = await fixture();
-    const plan = await service.configure({ name: "No account key", adapter: "tavily" });
-    const error = await service.test(plan.id, plan.revision).catch((value) => value);
-    expect(error).toMatchObject({ status: 409, failure: { kind: "auth" } });
-    expect(error.failure.upstreamStatus).toBeUndefined();
-    expect(runSearchAdapter).not.toHaveBeenCalled();
-  });
-
-  it("keeps a newer successful test healthy when an older request fails later", async () => {
-    const { service } = await fixture();
-    const plan = await service.configure(tavily());
-    let started!: () => void; let rejectOld!: (error: unknown) => void;
-    const ready = new Promise<void>((resolve) => { started = resolve; });
-    vi.mocked(runSearchAdapter).mockImplementationOnce(async () => { started(); return new Promise((_resolve, reject) => { rejectOld = reject; }); });
-    const oldRequest = service.test(plan.id, plan.revision).catch((error) => error);
-    await ready;
-    await service.test(plan.id, plan.revision);
-    const healthy = await service.snapshot();
-    rejectOld(upstream({ kind: "network", message: "older failure", retryable: true })); await oldRequest;
-    expect(await service.snapshot()).toEqual(healthy);
-    expect(healthy.plans[0]).toMatchObject({ status: "ready", revision: plan.revision });
-  });
-
-  it("increments independent health revisions on recovery while preserving configuration CAS", async () => {
-    const { service } = await fixture();
-    const plan = await service.configure(tavily());
-    vi.mocked(runSearchAdapter).mockRejectedValueOnce(upstream({ kind: "network", message: "private", retryable: true }));
-    await expect(service.test(plan.id, plan.revision)).rejects.toMatchObject({ failure: { kind: "network" } });
-    const failed = await service.snapshot();
-    await service.test(plan.id, plan.revision);
-    const recovered = await service.snapshot();
-    expect(recovered.revision).toBe(failed.revision);
-    expect(recovered.healthRevision!).toBeGreaterThan(failed.healthRevision!);
-    expect(recovered.plans[0]!.healthRevision!).toBeGreaterThan(failed.plans[0]!.healthRevision!);
-    expect(recovered.plans[0]).toMatchObject({ status: "ready", revision: plan.revision });
-    expect(recovered.plans[0]!.failure).toBeUndefined();
-  });
-
-  it("reports an overall timeout with a structured chain and never starts the backup", async () => {
-    const { service } = await fixture({ attemptTimeoutMs: 2000, timeoutMs: 15 });
-    await service.configure(tavily()); await service.configure(tavily("Backup"));
-    vi.mocked(runSearchAdapter).mockImplementationOnce(async () => new Promise(() => {}));
-    await expect(service.search({ query: "public query" })).rejects.toMatchObject({ status: 504, failure: { kind: "timeout" }, attempts: [{ failure: { kind: "timeout" } }] });
-    expect(runSearchAdapter).toHaveBeenCalledTimes(1);
-  });
-
-  it("falls back to public page reading when MCP fetch is unavailable", async () => {
-    const { service } = await fixture({ preservePreset: true });
-    const page = await service.fetch(source.url);
-    expect(page.content).toBe("Full article");
-    expect(fetchSearchPageAdapter).toHaveBeenCalledTimes(1);
-    expect(fetchWebPage).toHaveBeenCalledWith(expect.objectContaining({ url: source.url }));
-    expect(vi.mocked(fetchWebPage).mock.calls[0]![0].tavily).toBeUndefined();
-  });
-
-  it("never passes the service MCP transport into the secure public page reader", async () => {
-    const serviceTransport = vi.fn() as unknown as typeof fetch;
-    const { service } = await fixture({ preservePreset: true, fetch: serviceTransport });
-    await service.search({ query: "public question" });
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0].fetch).toBe(serviceTransport);
-    await service.fetch(source.url);
-    expect(vi.mocked(fetchSearchPageAdapter).mock.calls[0]![0].fetch).toBe(serviceTransport);
-    expect(vi.mocked(fetchWebPage).mock.calls[0]![0].fetch).toBeUndefined();
-  });
-
-  it("accepts an explicitly separate trusted page transport only for page-reader tests", async () => {
-    const serviceTransport = vi.fn() as unknown as typeof fetch;
-    const pageTransport = vi.fn() as unknown as typeof fetch;
-    const { service } = await fixture({ preservePreset: true, fetch: serviceTransport, pageFetch: pageTransport });
-    await service.fetch(source.url);
-    expect(vi.mocked(fetchSearchPageAdapter).mock.calls[0]![0].fetch).toBe(serviceTransport);
-    expect(vi.mocked(fetchWebPage).mock.calls[0]![0].fetch).toBe(pageTransport);
-  });
-});
-
-describe("search transport migrations", () => {
-  it("moves Tavily metadata to MCP while keeping its saved key bound to the old origin until explicit replacement", async () => {
-    const f = await fixture({ initialize: false });
-    await seedLegacy(f, { id: "old-tavily", adapter: "tavily", baseUrl: "https://api.tavily.com", apiKey: keyA });
-    await seedLegacy(f, { id: "old-brave", adapter: "brave", baseUrl: "https://api.search.brave.com", apiKey: keyB });
-    await f.service.initialize();
-    const snapshot = await f.service.snapshot();
-    expect(snapshot.plans.map((plan) => plan.id).slice(0, 2)).toEqual(["old-tavily", "old-brave"]);
-    expect(snapshot.plans[0]).toMatchObject({ baseUrl: "https://mcp.tavily.com/mcp", hasCredential: false, revision: 8, status: "needs_auth", error: "服务已切换为 MCP，请重新填写 API Key。" });
-    expect(snapshot.plans[1]).toMatchObject({ baseUrl: "https://api.search.brave.com", hasCredential: true, revision: 8 });
-    const stored = await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    const credential = await f.credentials.read(stored!.plans["old-tavily"]!.credentialRef!);
-    expect(credential).toMatchObject({ type: "api_key", key: keyA, env: { KULO_API_KEY_ORIGIN: "https://api.tavily.com" } });
-    expect(stored!.plans["old-tavily"]!.credentialRef).toBe("search:old-tavily");
-    expect(stored!.plans["old-tavily"]!.credentialOrigin).toBe("https://api.tavily.com");
-    await expect(f.service.test("old-tavily", 8)).rejects.toMatchObject({ status: 409, failure: { kind: "auth" } });
-    expect(runSearchAdapter).not.toHaveBeenCalled();
-    await f.service.fetch(source.url);
-    expect(vi.mocked(fetchSearchPageAdapter).mock.calls.map(([request]) => request.plan.id)).not.toContain("old-tavily");
-    expect(vi.mocked(fetchSearchPageAdapter).mock.calls.some(([request]) => request.apiKey === keyA)).toBe(false);
-    const unchanged = await f.service.configure({ id: "old-tavily", expectedRevision: 8, name: "Still awaiting confirmation", adapter: "tavily", baseUrl: "https://mcp.tavily.com/mcp", apiKey: "" });
-    expect(unchanged.hasCredential).toBe(false);
-    expect(await f.credentials.read("search:old-tavily")).toMatchObject({ key: keyA, env: { KULO_API_KEY_ORIGIN: "https://api.tavily.com" } });
-    const replacement = await f.service.configure({ id: "old-tavily", expectedRevision: unchanged.revision, name: "Confirmed MCP account", adapter: "tavily", baseUrl: "https://mcp.tavily.com/mcp", apiKey: keyB });
-    expect(replacement.hasCredential).toBe(true);
-    expect(await f.credentials.read("search:old-tavily")).toBeUndefined();
-    const replaced = await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    expect(await f.credentials.read(replaced!.plans["old-tavily"]!.credentialRef!)).toMatchObject({ key: keyB, env: { KULO_API_KEY_ORIGIN: "https://mcp.tavily.com" } });
-    await f.service.test("old-tavily", replacement.revision);
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0]).toMatchObject({ apiKey: keyB, plan: { baseUrl: "https://mcp.tavily.com/mcp" } });
-    const before = await f.service.snapshot(); await f.service.initialize(); expect(await f.service.snapshot()).toEqual(before);
-  });
-
-  it.each(["https://custom.example/api", "https://api.tavily.com.evil.example", "https://api.tavily.com/v1"])("does not silently forward a legacy custom connection key from %s", async (baseUrl) => {
-    const f = await fixture({ initialize: false });
-    await seedLegacy(f, { id: "old-custom", adapter: "tavily", baseUrl, apiKey: keyA });
-    await f.service.initialize();
-    expect((await f.service.snapshot()).plans[0]).toMatchObject({ id: "old-custom", baseUrl, hasCredential: false, status: "needs_auth" });
-    await expect(f.service.test("old-custom", 8)).rejects.toMatchObject({ status: 409, failure: { kind: "auth" } });
-    expect(runSearchAdapter).not.toHaveBeenCalled();
-    expect(await f.credentials.read("search:old-custom")).toMatchObject({ key: keyA, env: { KULO_API_KEY_ORIGIN: new URL(baseUrl).origin } });
-    const state = await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    expect(state!.plans["old-custom"]!.credentialRef).toBe("search:old-custom");
-    expect(state!.plans["old-custom"]!.credentialOrigin).toBe(new URL(baseUrl).origin);
-  });
-
-  it.each([undefined, 1])("blocks old custom Brave identities even when their transport version is %s", async (transportVersion) => {
-    const f = await fixture({ initialize: false });
-    await seedLegacy(f, { id: "old-custom-brave", adapter: "brave", baseUrl: "https://private-gateway.example", apiKey: keyA });
-    if (transportVersion !== undefined) await f.harness.commit(async (tx) => { (await tx.doc(KuloSearchDoc)).plans["old-custom-brave"]!.transportVersion = transportVersion; }, BACKGROUND_CONTEXT);
-    await f.service.initialize();
-    const plan = (await f.service.snapshot()).plans.find((item) => item.id === "old-custom-brave")!;
-    expect(plan).toMatchObject({ hasCredential: false, status: "needs_auth" });
-    await expect(f.service.test(plan.id, plan.revision)).rejects.toMatchObject({ status: 409, failure: { kind: "auth" } });
-    expect(runSearchAdapter).not.toHaveBeenCalled();
-    expect(await f.credentials.read("search:old-custom-brave")).toMatchObject({ key: keyA, env: { KULO_API_KEY_ORIGIN: "https://private-gateway.example" } });
-    const noNewKey = await f.service.configure({ id: plan.id, expectedRevision: plan.revision, name: plan.name, adapter: "brave", baseUrl: "https://api.search.brave.com", apiKey: "" });
-    expect(noNewKey).toMatchObject({ hasCredential: false, status: "needs_auth" });
-    expect(await f.credentials.read("search:old-custom-brave")).toMatchObject({ key: keyA });
-    const repaired = await f.service.configure({ id: plan.id, expectedRevision: noNewKey.revision, name: plan.name, adapter: "brave", baseUrl: "https://api.search.brave.com", apiKey: keyB });
-    expect(repaired).toMatchObject({ hasCredential: true, status: "unverified", baseUrl: "https://api.search.brave.com" });
-    expect(await f.credentials.read("search:old-custom-brave")).toBeUndefined();
-    await f.service.test(plan.id, repaired.revision);
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0]).toMatchObject({ apiKey: keyB, plan: { baseUrl: "https://api.search.brave.com" } });
-  });
-
-  it("does not execute an old custom DuckDuckGo identity until an explicit save restores its fixed address", async () => {
-    const f = await fixture({ initialize: false });
-    await seedLegacy(f, { id: "old-custom-duck", adapter: "duckduckgo", baseUrl: "https://private-gateway.example" });
-    await f.harness.commit(async (tx) => { (await tx.doc(KuloSearchDoc)).plans["old-custom-duck"]!.transportVersion = 1; }, BACKGROUND_CONTEXT);
-    await f.service.initialize();
-    const plan = (await f.service.snapshot()).plans.find((item) => item.id === "old-custom-duck")!;
-    expect(plan).toMatchObject({ status: "needs_auth" });
-    await expect(f.service.test(plan.id, plan.revision)).rejects.toMatchObject({ status: 409 });
-    expect(runSearchAdapter).not.toHaveBeenCalled();
-    const repaired = await f.service.configure({ id: plan.id, expectedRevision: plan.revision, name: plan.name, adapter: "duckduckgo" });
-    await f.service.test(plan.id, repaired.revision);
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0]).toMatchObject({ apiKey: undefined, plan: { baseUrl: "https://duckduckgo.com" } });
-  });
-
-  it("moves old native plans through the model-settings callback before removing them", async () => {
-    const migrate = vi.fn(async () => {});
-    const f = await fixture({ initialize: false, migrateNativePlan: migrate });
-    await seedLegacy(f, { id: "old-native", adapter: "native", providerId: "google", modelId: "gemini-search-model", enabled: true });
-    await f.service.initialize();
-    expect(migrate).toHaveBeenCalledWith({ providerId: "google", modelId: "gemini-search-model", enabled: true });
-    expect((await f.service.snapshot()).plans.map((plan) => plan.adapter)).toEqual(["exa"]);
-    expect((await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT))!.nativeMigrations).toMatchObject({ "old-native": true });
-    await f.service.initialize(); expect(migrate).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([false, true])("aggregates duplicate native model enablement independent of first-plan enabled=%s", async (firstEnabled) => {
-    let modelSetting: boolean | undefined;
-    const migrate = vi.fn(async (plan: { enabled: boolean }) => { if (modelSetting === undefined) modelSetting = plan.enabled; return true; });
-    const f = await fixture({ initialize: false, migrateNativePlan: migrate });
-    await seedLegacy(f, { id: "old-first", adapter: "native", providerId: "google", modelId: "same-search-model", enabled: firstEnabled });
-    await seedLegacy(f, { id: "old-second", adapter: "native", providerId: "google", modelId: "same-search-model", enabled: !firstEnabled });
-    await f.service.initialize();
-    expect(migrate).toHaveBeenCalledTimes(1);
-    expect(migrate).toHaveBeenCalledWith({ providerId: "google", modelId: "same-search-model", enabled: true });
-    expect(modelSetting).toBe(true);
-    const state = await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    expect(state!.plans["old-first"]).toBeUndefined(); expect(state!.plans["old-second"]).toBeUndefined();
-    expect(state!.nativeMigrations).toMatchObject({ "old-first": true, "old-second": true });
-  });
-
-  it("does not require the migration callback to overwrite a preexisting explicit false model setting", async () => {
-    let modelSetting: boolean | undefined = false;
-    const migrate = vi.fn(async (plan: { enabled: boolean }) => { if (modelSetting === undefined) modelSetting = plan.enabled; return true; });
-    const f = await fixture({ initialize: false, migrateNativePlan: migrate });
-    await seedLegacy(f, { id: "disabled-first", adapter: "native", providerId: "google", modelId: "same-search-model", enabled: false });
-    await seedLegacy(f, { id: "enabled-second", adapter: "native", providerId: "google", modelId: "same-search-model", enabled: true });
-    await f.service.initialize();
-    expect(migrate).toHaveBeenCalledWith({ providerId: "google", modelId: "same-search-model", enabled: true });
-    expect(modelSetting).toBe(false);
-    expect((await f.service.snapshot()).plans.map((plan) => plan.adapter)).toEqual(["exa"]);
-  });
-
-  it("retries duplicate pending native plans as one group and removes all only after success", async () => {
-    let available = false;
-    const migrate = vi.fn(async () => available);
-    const f = await fixture({ initialize: false, preservePreset: true, migrateNativePlan: migrate });
-    await seedLegacy(f, { id: "pending-disabled", adapter: "native", providerId: "google", modelId: "same-search-model", enabled: false });
-    await seedLegacy(f, { id: "pending-enabled", adapter: "native", providerId: "google", modelId: "same-search-model", enabled: true });
-    await f.service.initialize();
-    expect(migrate).toHaveBeenCalledTimes(1);
-    const pending = await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    expect(pending!.pendingNativeMigrations).toEqual(["pending-disabled", "pending-enabled"]);
-    expect(pending!.plans["pending-disabled"]).toMatchObject({ enabled: false });
-    expect(pending!.plans["pending-enabled"]).toMatchObject({ enabled: true });
-    await f.close(); available = true;
-    const reopened = await fixture({ directory: f.directory, preservePreset: true, migrateNativePlan: migrate });
-    expect(migrate).toHaveBeenCalledTimes(2);
-    expect(migrate).toHaveBeenLastCalledWith({ providerId: "google", modelId: "same-search-model", enabled: true });
-    const migrated = await reopened.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    expect(migrated!.pendingNativeMigrations).toEqual([]);
-    expect(migrated!.plans["pending-disabled"]).toBeUndefined(); expect(migrated!.plans["pending-enabled"]).toBeUndefined();
-  });
-
-  it("preserves old native settings until a failed model migration succeeds", async () => {
-    const migrate = vi.fn().mockRejectedValueOnce(new Error("synthetic migration blocked")).mockResolvedValue(undefined);
-    const f = await fixture({ initialize: false, migrateNativePlan: migrate });
-    await seedLegacy(f, { id: "old-native", adapter: "native", providerId: "anthropic", modelId: "claude-search", enabled: false });
-    await expect(f.service.initialize()).rejects.toThrow("synthetic migration blocked");
-    expect((await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT))!.plans["old-native"]).toMatchObject({ adapter: "native", enabled: false });
-    await f.service.initialize();
-    expect(migrate).toHaveBeenCalledWith({ providerId: "anthropic", modelId: "claude-search", enabled: false });
-    expect((await f.service.snapshot()).plans.map((plan) => plan.adapter)).toEqual(["exa"]);
-  });
-
-  it("refuses to discard a native plan when no model-settings migration callback is available", async () => {
-    const f = await fixture({ initialize: false });
-    await seedLegacy(f, { id: "old-native", adapter: "native", providerId: "google", modelId: "gemini-search" });
-    await expect(f.service.initialize()).rejects.toMatchObject({ code: "search_native_migration_required" });
-    expect((await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT))!.plans["old-native"]).toMatchObject({ adapter: "native" });
-  });
-
-  it("keeps an unavailable native model pending across restarts and migrates it when the catalog recovers", async () => {
-    let catalogAvailable = false;
-    const migrate = vi.fn(async () => catalogAvailable);
-    const f = await fixture({ initialize: false, preservePreset: true, migrateNativePlan: migrate });
-    await seedLegacy(f, { id: "temporarily-missing-native", adapter: "native", providerId: "temporarily-missing-provider", modelId: "search-model", enabled: false });
-    await f.service.initialize();
-    const first = await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    expect(first!.plans["temporarily-missing-native"]).toMatchObject({ providerId: "temporarily-missing-provider", modelId: "search-model", enabled: false });
-    expect(first!.pendingNativeMigrations).toEqual(["temporarily-missing-native"]);
-    expect(first!.order).not.toContain("temporarily-missing-native");
-    expect((await f.service.snapshot()).plans.map((plan) => plan.adapter)).toEqual(["exa"]);
-    await f.service.search({ query: "public question" });
-    expect(vi.mocked(runSearchAdapter).mock.calls[0]![0].plan.adapter).toBe("exa");
-    await f.close();
-
-    const reopened = await fixture({ directory: f.directory, preservePreset: true, migrateNativePlan: migrate });
-    const second = await reopened.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    expect(second!.plans["temporarily-missing-native"]).toMatchObject({ adapter: "native", enabled: false });
-    expect(second!.pendingNativeMigrations).toEqual(["temporarily-missing-native"]);
-    expect(second!.revision).toBe(first!.revision);
-    expect(migrate).toHaveBeenCalledTimes(2);
-    await reopened.close();
-
-    catalogAvailable = true;
-    const recovered = await fixture({ directory: f.directory, preservePreset: true, migrateNativePlan: migrate });
-    const final = await recovered.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    expect(final!.plans["temporarily-missing-native"]).toBeUndefined();
-    expect(final!.pendingNativeMigrations).toEqual([]);
-    expect(final!.nativeMigrations).toMatchObject({ "temporarily-missing-native": true });
-    expect(migrate).toHaveBeenLastCalledWith({ providerId: "temporarily-missing-provider", modelId: "search-model", enabled: false });
-    await recovered.service.initialize();
-    expect(migrate).toHaveBeenCalledTimes(3);
-  });
-
-  it("retains a pending native plan when its retry encounters a storage failure", async () => {
-    const migrate = vi.fn().mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("synthetic settings storage failure"));
-    const f = await fixture({ initialize: false, migrateNativePlan: migrate });
-    await seedLegacy(f, { id: "pending-native", adapter: "native", providerId: "google", modelId: "temporarily-missing-search-model" });
-    await f.service.initialize();
-    await expect(f.service.initialize()).rejects.toThrow("synthetic settings storage failure");
-    const state = await f.harness.snapshot(KuloSearchDoc, BACKGROUND_CONTEXT);
-    expect(state!.plans["pending-native"]).toMatchObject({ adapter: "native", enabled: true });
-    expect(state!.pendingNativeMigrations).toEqual(["pending-native"]);
-    expect(state!.order).not.toContain("pending-native");
-  });
-
-  it("does not recreate a deliberately removed Exa preset after a restart", async () => {
-    const f = await fixture({ preservePreset: true });
-    const plan = (await f.service.snapshot()).plans[0]!;
-    await f.service.remove(plan.id, plan.revision); await f.close();
-    const reopened = await fixture({ directory: f.directory, preservePreset: true });
-    expect((await reopened.service.snapshot()).plans).toEqual([]);
+    const fOnce = vi.fn().mockRejectedValueOnce(new Error("blocked")).mockResolvedValue(undefined);
+    const ff = await runLegacy([{ id: "n", adapter: "native", providerId: "anthropic", modelId: "c", enabled: false }], { initialize: false, migrateNativePlan: fOnce });
+    await expect(ff.service.initialize()).rejects.toThrow("blocked");
+    await ff.service.initialize();
+    const fNoCb = await runLegacy([{ id: "n", adapter: "native", providerId: "google", modelId: "g" }], { initialize: false });
+    await rej(fNoCb.service.initialize(), { code: "search_native_migration_required" });
+    const fSt = await runLegacy([{ id: "pn", adapter: "native", providerId: "google", modelId: "m" }], {
+      initialize: false, migrateNativePlan: vi.fn().mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("disk")),
+    });
+    await fSt.service.initialize();
+    await expect(fSt.service.initialize()).rejects.toThrow("disk");
+    expect((await fSt.harness.snapshot(KuloSearchDoc, BG))!.pendingNativeMigrations).toEqual(["pn"]);
   });
 });

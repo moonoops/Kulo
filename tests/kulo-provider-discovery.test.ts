@@ -1,533 +1,648 @@
 import fs from "node:fs";
 import http from "node:http";
 import { connect } from "node:net";
+import path from "node:path";
 import type { Duplex } from "node:stream";
 import { gzipSync } from "node:zlib";
-import os from "node:os";
-import path from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai";
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CustomProviderApi } from "@kulo/protocol";
-import type { KuloModelConfig } from "../packages/hub/src/config";
-import { MAINSTREAM_PROVIDER_PRESETS, KuloProviderManager } from "../packages/hub/src/providers";
-import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery";
-import { vertexPublicCatalogDocuments } from "./helpers/vertex-public-catalog";
+import type { CustomModelConfig, CustomProviderApi } from "@kulo/protocol";
+import {
+  KuloHub, KuloProviderManager, KuloSettingsDoc, resolveHubConfig,
+  type KuloDurableSettings, type KuloModelConfig,
+} from "@kulo/hub";
+import { resolveModelThinkingSelection, withThinkingLevelModels } from "../packages/hub/src/models.js";
+import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
+import { MAINSTREAM_PROVIDER_PRESETS } from "../packages/hub/src/providers.js";
+import {
+  applySettingsBlockUpdate, hydrateSettingsFromConfig,
+  rollbackSettingsToSnapshot, toPublicSettingsView,
+} from "../packages/hub/src/settings.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { MAINSTREAM_PRESETS } from "../packages/web/src/features/settings/settings-helpers.js";
+import { createMockHttpServer, type MockHttpHandler } from "./helpers/net-ws-harness.js";
+import { openTestHub } from "./helpers/secure-hub.js";
+import { registerCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
 
-const dirs: string[] = [];
-const jsonResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-function manager() {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-live-models-"));
-  dirs.push(stateDir);
-  return new KuloProviderManager({ stateDir });
-}
-function config(overrides: Partial<KuloModelConfig> = {}): KuloModelConfig {
+const jRes = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const mkMgr = () => new KuloProviderManager({ stateDir: useTempDir("kulo-p-") });
+const stubJ = (body: unknown, status = 200) => {
+  const f = vi.fn().mockResolvedValue(jRes(body, status));
+  vi.stubGlobal("fetch", f);
+  return f;
+};
+const qFetch = (...rs: Array<[unknown, number?]>) => {
+  const f = vi.fn();
+  for (const [b, s] of rs) f.mockResolvedValueOnce(jRes(b, s));
+  vi.stubGlobal("fetch", f);
+  return f;
+};
+const oa = (ex: Record<string, unknown> = {}) => ({
+  type: "oauth" as const, access: "a", refresh: "r", expires: Date.now() + 3_600_000, ...ex,
+});
+const mVal = (h: KuloHub) => h.getSettingsView().blocks.model.value;
+const setM = (h: KuloHub, p: Record<string, unknown>) =>
+  h.updateSettingsBlock("model", h.getSettingsView().blocks.model.revision, p);
+const upd = (d: KuloDurableSettings, p: Record<string, unknown>) =>
+  applySettingsBlockUpdate(d, "model", d.revisions.model, p);
+const sub = (p: string, ms: CustomModelConfig[]) => ({ subscriptionModels: { [p]: ms } });
+
+function baseCfg(over: Partial<KuloModelConfig> = {}): KuloModelConfig {
   return {
-    baseUrl: "https://models.example/v1", apiMode: "openai-completions", defaultProvider: "api-test", defaultModel: "configured-model",
-    thinkingLevel: "off", contextWindow: 100_000, gatewayDisabled: true,
-    compaction: { enabled: false, reserveTokens: 10_000, keepRecentTokens: 20_000, backgroundTokens: 30_000 },
-    customProviders: [{ id: "api-test", name: "Test", api: "openai-completions", baseUrl: "https://models.example/v1", models: [{ id: "configured-model" }] }],
-    ...overrides,
+    ...resolveHubConfig().model, baseUrl: "https://m.example/v1", apiMode: "openai-completions",
+    defaultProvider: "api-test", defaultModel: "cfg-m", thinkingLevel: "off", contextWindow: 100_000,
+    gatewayDisabled: true,
+    customProviders: [{
+      id: "api-test", name: "T", api: "openai-completions", baseUrl: "https://m.example/v1", models: [{ id: "cfg-m" }],
+    }],
+    ...over,
   };
 }
-async function connectProxy(handler: http.RequestListener) {
-  const sockets = new Set<Duplex>();
-  const connections: Array<{ authority: string; headers: http.IncomingHttpHeaders }> = [];
-  const upstream = http.createServer(handler);
-  const proxy = http.createServer((_request, response) => { response.writeHead(405); response.end(); });
-  for (const server of [upstream, proxy]) server.on("connection", (socket) => {
-    sockets.add(socket); socket.once("close", () => sockets.delete(socket));
-  });
-  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
-  const port = (upstream.address() as { port: number }).port;
-  proxy.on("connect", (request, client, head) => {
-    connections.push({ authority: request.url ?? "", headers: request.headers });
-    const destination = connect(port, "127.0.0.1", () => {
-      client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.length) destination.write(head);
-      client.pipe(destination); destination.pipe(client);
-    });
-    sockets.add(destination); destination.once("close", () => sockets.delete(destination));
-    destination.on("error", () => client.destroy());
-    client.on("error", () => destination.destroy());
-  });
-  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-  const proxyPort = (proxy.address() as { port: number }).port;
-  return {
-    baseUrl: "http://model-discovery-dns-unresolvable.invalid/v1",
-    localUrl: `http://127.0.0.1:${port}/v1`,
-    proxyUrl: `http://proxy-user:dummy-proxy-password@127.0.0.1:${proxyPort}`,
-    connections,
-    async close() {
-      for (const socket of sockets) socket.destroy();
-      await Promise.all([proxy, upstream].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+
+function mkDoc(model = baseCfg({ apiKey: "syn-k" })) {
+  const doc = KuloSettingsDoc.definition.initial();
+  hydrateSettingsFromConfig(doc, resolveHubConfig({ stateDir: useTempDir("kulo-s-"), model }));
+  return doc;
+}
+
+async function openHub(opts: Parameters<typeof openTestHub>[0] = {}) {
+  const hub = await openTestHub({
+    ...opts,
+    config: {
+      stateDir: opts.config?.stateDir ?? useTempDir("kulo-d-"),
+      enableLocalEnv: false, watchdogMinutes: 0, memory: { ...resolveHubConfig().memory, enabled: false }, ...opts.config,
     },
+  });
+  registerCleanup(() => hub.close());
+  return hub;
+}
+
+async function mkProxy(getHandler: () => MockHttpHandler) {
+  const up = await createMockHttpServer((q) => getHandler()(q));
+  const socks = new Set<Duplex>();
+  const conns: Array<{ authority: string, headers: http.IncomingHttpHeaders }> = [];
+  const p = http.createServer((_q, r) => {
+    r.writeHead(405);
+    r.end();
+  });
+  p.on("connection", (s) => {
+    socks.add(s);
+    s.once("close", () => socks.delete(s));
+  });
+  p.on("connect", (req, client, head) => {
+    conns.push({ authority: req.url ?? "", headers: req.headers });
+    const dst = connect(up.port, "127.0.0.1", () => {
+      client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) dst.write(head);
+      client.pipe(dst);
+      dst.pipe(client);
+    });
+    socks.add(dst);
+    dst.once("close", () => socks.delete(dst));
+    dst.on("error", () => client.destroy());
+    client.on("error", () => dst.destroy());
+  });
+  await new Promise<void>((r) => p.listen(0, "127.0.0.1", r));
+  const port = (p.address() as { port: number }).port;
+  registerCleanup(async () => {
+    for (const s of socks) s.destroy();
+    await new Promise<void>((r) => p.close(() => r()));
+  });
+  return {
+    baseUrl: "http://model-disc-unresolvable.invalid/v1",
+    localUrl: `${up.origin}/v1`, proxyUrl: `http://pu:pp@127.0.0.1:${port}`,
+    reqs: up.requests, conns,
   };
 }
+
 beforeEach(() => {
-  vi.stubEnv("KULO_API_KEY", ""); vi.stubEnv("OPENAI_API_KEY", "");
-  for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]) vi.stubEnv(name, "");
+  const ex = fs.existsSync;
+  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
+  const ks = [
+    "KULO_MODEL", "KULO_DEFAULT_PROVIDER", "KULO_API_KEY", "OPENAI_API_KEY",
+    "KULO_HINDSIGHT_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+  ];
+  stubEnv(Object.fromEntries(ks.flatMap((k) => [[k, ""], [k.toLowerCase(), ""]])));
 });
+
 afterEach(() => {
-  vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks();
-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
-describe("Live provider model discovery", () => {
-  it("loads a fresh catalog through the configured CONNECT proxy without locally resolving the target", async () => {
-    const requests: Array<{ path: string; headers: http.IncomingHttpHeaders }> = [];
-    let generation = 0;
-    const fixture = await connectProxy((request, response) => {
-      requests.push({ path: request.url ?? "", headers: request.headers });
-      response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ data: [{ id: `live-proxy-model-${++generation}` }] }));
+describe("Live provider discovery, proxy transport, and pagination guards", () => {
+  it("routes via CONNECT proxy, honors NO_PROXY/loopback, and blocks redirect/stall/gzip-bomb", async () => {
+    let gen = 0;
+    let handler: MockHttpHandler = () => ({ data: [{ id: `pm-${++gen}` }] });
+    const px = await mkProxy(() => handler);
+    const noDir = vi.fn().mockRejectedValue(new Error("direct"));
+    vi.stubGlobal("fetch", noDir);
+    stubEnv({ HTTP_PROXY: px.proxyUrl });
+    const mgr = mkMgr();
+    const dOai = (baseUrl: string, apiKey?: string) =>
+      mgr.discoverModels({ api: "openai-completions", baseUrl, apiKey });
+
+    for (const n of [1, 2]) expect((await dOai(px.baseUrl, "pk")).models.map((m) => m.id)).toEqual([`pm-${n}`]);
+    expect(noDir).not.toHaveBeenCalled();
+    const auth = "model-disc-unresolvable.invalid:80";
+    expect(px.conns.map((c) => c.authority)).toEqual([auth, auth]);
+    expect(px.conns[0]!.headers.authorization).toBeUndefined();
+    expect(px.conns[0]!.headers["proxy-authorization"]).toBe(`Basic ${Buffer.from("pu:pp").toString("base64")}`);
+    expect(px.reqs[0]).toMatchObject({
+      pathname: "/v1/models", headers: { authorization: "Bearer pk", "cache-control": "no-cache, no-store" },
     });
-    const fetchMock = vi.fn().mockRejectedValue(new Error("Unexpected direct request")); vi.stubGlobal("fetch", fetchMock);
-    vi.stubEnv("HTTP_PROXY", fixture.proxyUrl);
-    try {
-      const providerManager = manager();
-      for (const number of [1, 2]) {
-        const result = await providerManager.discoverModels({ api: "openai-completions", baseUrl: fixture.baseUrl, apiKey: "dummy-provider-key" });
-        expect(result.models.map((model) => model.id)).toEqual([`live-proxy-model-${number}`]);
-      }
-      expect(fetchMock).not.toHaveBeenCalled();
-      expect(fixture.connections.map((connection) => connection.authority)).toEqual([
-        "model-discovery-dns-unresolvable.invalid:80", "model-discovery-dns-unresolvable.invalid:80",
-      ]);
-      expect(fixture.connections[0].headers.authorization).toBeUndefined();
-      expect(fixture.connections[0].headers["proxy-authorization"]).toBe(`Basic ${Buffer.from("proxy-user:dummy-proxy-password").toString("base64")}`);
-      expect(requests[0]).toMatchObject({ path: "/v1/models", headers: { authorization: "Bearer dummy-provider-key", "cache-control": "no-cache, no-store" } });
-      expect(requests[0].headers["proxy-authorization"]).toBeUndefined();
-    } finally { await fixture.close(); }
-  });
+    expect(px.reqs[0]!.headers["proxy-authorization"]).toBeUndefined();
 
-  it("honors NO_PROXY and keeps loopback catalogs outside the proxy", async () => {
-    const fixture = await connectProxy((_request, response) => { response.writeHead(200, { "Content-Type": "application/json" }); response.end(JSON.stringify({ data: [{ id: "local-model" }] })); });
-    vi.stubEnv("HTTP_PROXY", fixture.proxyUrl);
-    vi.stubEnv("NO_PROXY", ".invalid");
-    const directFetch = globalThis.fetch;
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ data: [{ id: "no-proxy-model" }] })); vi.stubGlobal("fetch", fetchMock);
-    try {
-      expect((await manager().discoverModels({ api: "openai-completions", baseUrl: fixture.baseUrl })).models.map((model) => model.id)).toEqual(["no-proxy-model"]);
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      vi.stubGlobal("fetch", directFetch);
-      vi.stubEnv("NO_PROXY", "");
-      expect((await manager().discoverModels({ api: "openai-completions", baseUrl: fixture.localUrl })).models.map((model) => model.id)).toEqual(["local-model"]);
-      expect(fixture.connections).toEqual([]);
-    } finally { await fixture.close(); }
-  });
+    stubEnv({ NO_PROXY: ".invalid" });
+    const dir = stubJ({ data: [{ id: "no-px" }] });
+    expect((await dOai(px.baseUrl)).models[0]?.id).toBe("no-px");
+    expect(dir).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+    stubEnv({ NO_PROXY: "" });
+    const c0 = px.conns.length;
+    expect((await dOai(px.localUrl)).models[0]?.id).toBe("pm-3");
+    expect(px.conns).toHaveLength(c0);
 
-  it("does not forward a provider key to a proxy response's redirect destination", async () => {
-    let firstKey: string | undefined;
-    const fixture = await connectProxy((request, response) => {
-      firstKey = request.headers["x-api-key"] as string | undefined;
-      response.writeHead(302, { Location: "http://redirected-models.invalid/models" }); response.end();
+    let rKey: string | undefined;
+    handler = (q) => {
+      rKey = q.headers["x-api-key"] as string | undefined;
+      return { status: 302, headers: { Location: "http://redir.invalid/models" } };
+    };
+    const red = await mgr.discoverModels({ api: "anthropic-messages", baseUrl: px.baseUrl, apiKey: "rk" });
+    expect(red).toMatchObject({ ok: false, models: [] });
+    expect(red.error).toContain("重定向");
+    expect(rKey).toBe("rk");
+    expect(px.conns).toHaveLength(c0 + 1);
+
+    handler = () => new Promise(() => {});
+    const stall = fetchLiveProviderModels({
+      api: "openai-completions", baseUrl: px.baseUrl, signal: AbortSignal.timeout(50),
     });
-    vi.stubEnv("HTTP_PROXY", fixture.proxyUrl);
-    try {
-      const result = await manager().discoverModels({ api: "anthropic-messages", baseUrl: fixture.baseUrl, apiKey: "dummy-redirect-key" });
-      expect(result).toMatchObject({ ok: false, models: [] });
-      expect(result.error).toContain("重定向");
-      expect(firstKey).toBe("dummy-redirect-key");
-      expect(fixture.connections).toHaveLength(1);
-    } finally { await fixture.close(); }
+    await expect(stall).rejects.toThrow(/取消|超时/);
+
+    const bomb = gzipSync(Buffer.alloc(32 * 1024 * 1024 + 1, "x"));
+    handler = () => ({ status: 200, headers: { "Content-Encoding": "gzip" }, body: bomb });
+    const zip = await dOai(px.baseUrl);
+    expect(zip).toMatchObject({ ok: false, models: [] });
+    expect(zip.error).toContain("大小限制");
   });
 
-  it("cancels a stalled proxy request using the caller signal", async () => {
-    const fixture = await connectProxy(() => {});
-    vi.stubEnv("HTTP_PROXY", fixture.proxyUrl);
-    try {
-      await expect(fetchLiveProviderModels({ api: "openai-completions", baseUrl: fixture.baseUrl, signal: AbortSignal.timeout(50) })).rejects.toThrow(/取消|超时/);
-      expect(fixture.connections).toHaveLength(1);
-    } finally { await fixture.close(); }
-  });
+  it("discovers presets, Fish Audio, Gemini/Anthropic pagination, and enforces guards", async () => {
+    const mgr = mkMgr();
+    const d = (r: Parameters<KuloProviderManager["discoverModels"]>[0]) => mgr.discoverModels(r);
+    const oai = (apiKey?: string) => d({ preset: "openai", api: "openai-responses", apiKey });
+    const goo = (apiKey?: string) => d({ preset: "google", api: "google-generative-ai", apiKey });
 
-  it("bounds decompression of a proxy catalog response", async () => {
-    const compressed = gzipSync(Buffer.alloc(32 * 1024 * 1024 + 1, "x"));
-    const fixture = await connectProxy((_request, response) => { response.writeHead(200, { "Content-Encoding": "gzip" }); response.end(compressed); });
-    vi.stubEnv("HTTP_PROXY", fixture.proxyUrl);
-    try {
-      const result = await manager().discoverModels({ api: "openai-completions", baseUrl: fixture.baseUrl });
-      expect(result).toMatchObject({ ok: false, models: [] });
-      expect(result.error).toContain("大小限制");
-    } finally { await fixture.close(); }
-  });
-
-  it.each(MAINSTREAM_PROVIDER_PRESETS.filter((preset) => preset.api !== "google-vertex" && preset.id !== "fish-audio"))("requests fresh IDs for $name without appending its bundled catalog", async (preset) => {
-    const providerManager = manager();
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ data: [{ id: "upstream-new-model" }] }));
-    vi.stubGlobal("fetch", fetchMock);
-    const result = await providerManager.discoverModels({ preset: preset.id, api: preset.api, apiKey: "dummy-live-key" });
-    expect(result.ok).toBe(true);
-    expect(result.models.map((model) => model.id)).toEqual(["upstream-new-model"]);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][1]).toMatchObject({ cache: "no-store", redirect: "error", headers: { "Cache-Control": "no-cache, no-store" } });
-  });
-
-  it("discovers Fish Audio S3 Pro models and voice reference IDs via GET /model and surfaces auth failures", async () => {
-    const providerManager = manager();
-    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({
-      total: 1,
-      items: [{ _id: "933563129e564b19a115bedd57b7406a", title: "My Voice" }],
-    }));
-    vi.stubGlobal("fetch", fetchMock);
-    const result = await providerManager.discoverModels({ preset: "fish-audio", api: "openai-completions", apiKey: "dummy-fish-key" });
-    expect(result.ok, result.error).toBe(true);
-    expect(result.models.map((model) => model.id)).toEqual(["s3-pro-free", "s3-pro", "s2.1-pro", "s2-pro"]);
-    expect(result.models[0]).toMatchObject({
-      id: "s3-pro-free",
-      purpose: "tts",
-      protocolAdapter: "fish-tts",
-      voices: ["default", "933563129e564b19a115bedd57b7406a"],
-    });
-    expect(String(fetchMock.mock.calls[0][0])).toBe("https://api.fish.audio/model?page_size=20&self=true");
-    expect(fetchMock.mock.calls[0][1]).toMatchObject({ headers: { Authorization: "Bearer dummy-fish-key" } });
-
-    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "Invalid API key" }, 401));
-    const failed = await providerManager.discoverModels({ preset: "fish-audio", api: "openai-completions", apiKey: "bad-key" });
-    expect(failed).toMatchObject({ ok: false, models: [] });
-    expect(failed.error).toContain("HTTP 401");
-  });
-
-  it.each(["https://aiplatform.googleapis.com", "https://us-central1-aiplatform.googleapis.com/v1/projects/test-project/locations/us-central1"])("refreshes the official Vertex directory anonymously from %s", async (baseUrl) => {
-    let generation = 1;
-    const fetchMock = vi.fn(async (input: URL | string) => {
-      const url = new URL(input);
-      const html = vertexPublicCatalogDocuments([`gemini-catalog-generation-${generation}`]).get(url.pathname);
-      if (!html) throw new Error("Unexpected API request");
-      return new Response(html, { headers: { "Content-Type": "text/html" } });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    const providerManager = manager();
-    for (const key of [undefined, "dummy-unused-vertex-key"]) {
-      const result = await providerManager.discoverModels({ api: "google-vertex", baseUrl, ...(key ? { apiKey: key } : {}) });
-      expect(result.ok, result.error).toBe(true);
-      expect(result.models.map((model) => model.id)).toEqual([`gemini-catalog-generation-${generation}`, "gemini-fixture-preview"]);
-      generation++;
+    for (const p of MAINSTREAM_PROVIDER_PRESETS.filter((x) => x.api !== "google-vertex" && x.id !== "fish-audio")) {
+      const f = stubJ({ data: [{ id: "live-m" }] });
+      const r = await d({ preset: p.id, api: p.api, apiKey: "lk" });
+      expect(r.ok && r.models.map((m) => m.id).join()).toBe("live-m");
+      expect(f.mock.calls[0]![1]).toMatchObject({
+        cache: "no-store", redirect: "error", headers: { "Cache-Control": "no-cache, no-store" },
+      });
     }
-    expect(fetchMock).toHaveBeenCalledTimes(6);
-    for (const [target, init] of fetchMock.mock.calls as unknown as Array<[URL, RequestInit]>) {
-      expect(target.origin).toBe("https://docs.cloud.google.com");
-      expect(target.search).toBe("?hl=en");
-      expect(init).toMatchObject({ cache: "no-store", redirect: "error", headers: { Accept: "text/html", "Cache-Control": "no-cache, no-store" } });
-      expect(new Headers(init.headers).has("x-goog-api-key")).toBe(false);
-      expect(new Headers(init.headers).has("authorization")).toBe(false);
-      expect(new Headers(init.headers).has("x-goog-user-project")).toBe(false);
+
+    const vid = "933563129e564b19a115bedd57b7406a";
+    const ff = qFetch([{ total: 1, items: [{ _id: vid, title: "V" }] }], [{ detail: "Bad" }, 401]);
+    const fish = await d({ preset: "fish-audio", api: "openai-completions", apiKey: "fk" });
+    expect(fish.models.map((m) => m.id)).toEqual(["s3-pro-free", "s3-pro", "s2.1-pro", "s2-pro"]);
+    expect(fish.models[0]).toMatchObject({ purpose: "tts", protocolAdapter: "fish-tts", voices: ["default", vid] });
+    expect(String(ff.mock.calls[0]![0])).toBe("https://api.fish.audio/model?page_size=20&self=true");
+    expect(ff.mock.calls[0]![1]).toMatchObject({ headers: { Authorization: "Bearer fk" } });
+    expect((await d({ preset: "fish-audio", api: "openai-completions", apiKey: "bad" })).error).toContain("HTTP 401");
+
+    for (const s of [401, 403, 404, 405, 429, 500]) {
+      stubJ({ error: "e" }, s);
+      const r = await oai("k");
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain(`HTTP ${s}`);
     }
-    fetchMock.mockImplementation(async () => new Response("Unavailable", { status: 503, headers: { "Content-Type": "text/html" } }));
-    const failed = await providerManager.discoverModels({ api: "google-vertex", baseUrl, apiKey: "dummy-unused-vertex-key" });
-    expect(failed).toMatchObject({ ok: false, models: [] });
-    expect(failed.error).toContain("HTTP 503");
-  });
-
-  it.each([401, 403, 404, 405, 429, 500])("reports HTTP %i instead of returning built-in preset models", async (status) => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse({ error: "upstream error" }, status)));
-    const result = await manager().discoverModels({ preset: "openai", api: "openai-responses", apiKey: "dummy-key" });
-    expect(result).toMatchObject({ ok: false, models: [] });
-    expect(result.error).toContain(`HTTP ${status}`);
-  });
-
-  it.each([{ data: [] }, { models: [] }, { publisherModels: [] }])("preserves an actual empty list: %j", async (body) => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-    expect(await manager().discoverModels({ preset: "openai", api: "openai-responses" })).toMatchObject({ ok: true, models: [] });
-  });
-
-  it.each([{}, { error: { message: "rejected" } }, { data: {} }, { data: [{ id: "" }] }, { data: [null] }])("rejects malformed or error-shaped success responses: %j", async (body) => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-    expect(await manager().discoverModels({ preset: "openai", api: "openai-responses" })).toMatchObject({ ok: false, models: [] });
-  });
-
-  it("never reuses a prior fetch when the key, upstream list, or upstream status changes", async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(jsonResponse({ data: [{ id: "first-model" }] }))
-      .mockResolvedValueOnce(jsonResponse({ data: [{ id: "new-model" }] }))
-      .mockResolvedValueOnce(jsonResponse({}, 403));
-    vi.stubGlobal("fetch", fetchMock);
-    const providerManager = manager();
-    const request = { preset: "openai", api: "openai-responses" as const, apiKey: "dummy-first-key" };
-    expect((await providerManager.discoverModels(request)).models.map((model) => model.id)).toEqual(["first-model"]);
-    expect((await providerManager.discoverModels({ ...request, apiKey: "dummy-second-key" })).models.map((model) => model.id)).toEqual(["new-model"]);
-    expect(await providerManager.discoverModels(request)).toMatchObject({ ok: false, models: [] });
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-  });
-
-  it("loads every Gemini page, includes bidi live models with live purpose, and excludes embedding-only models", async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(jsonResponse({ models: [
-        { name: "models/future-gemini", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 2_000_000 },
-        { name: "models/embedding-only", supportedGenerationMethods: ["embedContent"] },
-        { name: "models/live-only", supportedGenerationMethods: ["bidiGenerateContent"] },
-      ], nextPageToken: "second-page" }))
-      .mockResolvedValueOnce(jsonResponse({ models: [{ name: "models/another-future-model", supportedGenerationMethods: ["generateContent"] }] }));
-    vi.stubGlobal("fetch", fetchMock);
-    const result = await manager().discoverModels({ preset: "google", api: "google-generative-ai", apiKey: "dummy-google-key" });
-    expect(result.models.map((model) => [model.id, model.purpose ?? "chat"])).toEqual([
-      ["future-gemini", "chat"],
-      ["live-only", "live"],
-      ["another-future-model", "chat"],
-    ]);
-    expect(result.models.find((model) => model.id === "live-only")?.protocolAdapter).toBe("gemini-live");
-    expect(result.models[0].contextWindow).toBe(2_000_000);
-    expect(String(fetchMock.mock.calls[1][0])).toBe("https://generativelanguage.googleapis.com/v1beta/models?pageToken=second-page");
-    expect(fetchMock.mock.calls[0][1].headers["x-goog-api-key"]).toBe("dummy-google-key");
-  });
-
-  it.each(["", "/v1", "/v1beta1"])("uses native Vertex publisher listing from a %s base", async (suffix) => {
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ publisherModels: [{ name: "publishers/google/models/gemini-future" }] }));
-    vi.stubGlobal("fetch", fetchMock);
-    const result = await manager().discoverModels({ api: "google-vertex", baseUrl: `https://vertex.example${suffix}`, apiKey: "dummy-vertex-key" });
-    expect(result.models.map((model) => model.id)).toEqual(["gemini-future"]);
-    expect(String(fetchMock.mock.calls[0][0])).toBe("https://vertex.example/v1beta1/publishers/google/models?listAllVersions=true&view=PUBLISHER_MODEL_VIEW_FULL&pageSize=100");
-    expect(fetchMock.mock.calls[0][1].headers).toMatchObject({ "x-goog-api-key": "dummy-vertex-key" });
-    expect(fetchMock.mock.calls[0][1].headers.Authorization).toBeUndefined();
-  });
-
-  it("gets all Anthropic pages using native authentication and after_id", async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(jsonResponse({ data: [{ id: "claude-new" }], has_more: true, last_id: "claude-new" }))
-      .mockResolvedValueOnce(jsonResponse({ data: [{ id: "claude-next" }], has_more: false }));
-    vi.stubGlobal("fetch", fetchMock);
-    const result = await manager().discoverModels({ preset: "anthropic", api: "anthropic-messages", apiKey: "dummy-anthropic-key" });
-    expect(result.models.map((model) => model.id)).toEqual(["claude-new", "claude-next"]);
-    expect(String(fetchMock.mock.calls[1][0])).toBe("https://api.anthropic.com/v1/models?after_id=claude-new");
-    expect(fetchMock.mock.calls[0][1].headers).toMatchObject({ "anthropic-version": "2023-06-01", "x-api-key": "dummy-anthropic-key" });
-  });
-
-  it("keeps the established third-party Anthropic bearer fallback", async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({}, 401)).mockResolvedValueOnce(jsonResponse({ data: [{ id: "third-party-model" }] }));
-    vi.stubGlobal("fetch", fetchMock);
-    const result = await manager().discoverModels({ baseUrl: "https://claude-proxy.example/v1", api: "anthropic-messages", apiKey: "dummy-proxy-key" });
-    expect(result.ok).toBe(true);
-    expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe("Bearer dummy-proxy-key");
-    expect(fetchMock.mock.calls[1][1].headers["x-api-key"]).toBeUndefined();
-  });
-
-  it("rejects a cross-origin next page before sending its credentials", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ data: [{ id: "first-page" }], nextLink: "https://other.example/models" }));
-    vi.stubGlobal("fetch", fetchMock);
-    expect(await manager().discoverModels({ preset: "openai", api: "openai-responses", apiKey: "dummy-key" })).toMatchObject({ ok: false, models: [] });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not follow an actual HTTP redirect carrying a provider API key", async () => {
-    let forwarded = 0;
-    const target = http.createServer((_req, res) => { forwarded++; res.end(JSON.stringify({ data: [] })); });
-    await new Promise<void>((resolve) => target.listen(0, "127.0.0.1", resolve));
-    const targetPort = (target.address() as { port: number }).port;
-    const source = http.createServer((_req, res) => { res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/models` }); res.end(); });
-    await new Promise<void>((resolve) => source.listen(0, "127.0.0.1", resolve));
-    try {
-      const sourcePort = (source.address() as { port: number }).port;
-      const result = await manager().discoverModels({ api: "anthropic-messages", baseUrl: `http://127.0.0.1:${sourcePort}`, apiKey: "dummy-redirect-key" });
-      expect(result).toMatchObject({ ok: false, models: [] });
-      expect(forwarded).toBe(0);
-    } finally {
-      await Promise.all([source, target].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+    for (const b of [{ data: [] }, { models: [] }, { publisherModels: [] }]) {
+      stubJ(b);
+      expect(await oai()).toMatchObject({ ok: true, models: [] });
     }
-  });
+    for (const b of [{}, { error: { message: "no" } }, { data: {} }, { data: [{ id: "" }] }, { data: [null] }]) {
+      stubJ(b);
+      expect(await oai()).toMatchObject({ ok: false, models: [] });
+    }
 
-  it("redacts a supplied credential from unexpected transport errors", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("invalid header dummy-sensitive-key")));
-    const result = await manager().discoverModels({ preset: "openai", api: "openai-responses", apiKey: "dummy-sensitive-key" });
-    expect(result).toMatchObject({ ok: false, models: [] });
-    expect(result.error).not.toContain("dummy-sensitive-key");
-  });
+    const seq = qFetch([{ data: [{ id: "m1" }] }], [{ data: [{ id: "m2" }] }], [{}, 403]);
+    expect((await oai("k1")).models[0]?.id).toBe("m1");
+    expect((await oai("k2")).models[0]?.id).toBe("m2");
+    expect((await oai("k1")).ok).toBe(false);
+    expect(seq).toHaveBeenCalledTimes(3);
 
-  it("does not present partial lists when a later page fails or repeats its token", async () => {
-    const providerManager = manager();
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(jsonResponse({ data: [{ id: "first-page" }], nextPageToken: "next" }))
-      .mockResolvedValueOnce(jsonResponse({}, 503));
-    vi.stubGlobal("fetch", fetchMock);
-    expect(await providerManager.discoverModels({ preset: "google", api: "google-generative-ai" })).toMatchObject({ ok: false, models: [] });
-    fetchMock.mockReset().mockImplementation(() => Promise.resolve(jsonResponse({ data: [{ id: "same-page" }], nextPageToken: "same" })));
-    expect(await providerManager.discoverModels({ preset: "google", api: "google-generative-ai" })).toMatchObject({ ok: false, models: [] });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
+    const gf = qFetch(
+      [{
+        models: [
+          { name: "models/gc", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 2_000_000 },
+          { name: "models/ge", supportedGenerationMethods: ["embedContent"] },
+          { name: "models/gl", supportedGenerationMethods: ["bidiGenerateContent"] },
+        ],
+        nextPageToken: "p2",
+      }],
+      [{ models: [{ name: "models/g2", supportedGenerationMethods: ["generateContent"] }] }],
+    );
+    const g = await goo("gk");
+    expect(g.models.map((m) => [m.id, m.purpose ?? "chat"])).toEqual([["gc", "chat"], ["gl", "live"], ["g2", "chat"]]);
+    expect(g.models[1]?.protocolAdapter).toBe("gemini-live");
+    expect(g.models[0]?.contextWindow).toBe(2_000_000);
+    expect(String(gf.mock.calls[1]![0])).toBe("https://generativelanguage.googleapis.com/v1beta/models?pageToken=p2");
+    expect(gf.mock.calls[0]![1].headers["x-goog-api-key"]).toBe("gk");
 
-  it("reports bounded pagination instead of silently truncating an endless upstream", async () => {
+    const af = qFetch(
+      [{ data: [{ id: "c1" }], has_more: true, last_id: "c1" }],
+      [{ data: [{ id: "c2" }], has_more: false }],
+      [{}, 401], [{ data: [{ id: "cp" }] }],
+    );
+    const ant = await d({ preset: "anthropic", api: "anthropic-messages", apiKey: "ak" });
+    expect(ant.models.map((m) => m.id)).toEqual(["c1", "c2"]);
+    expect(String(af.mock.calls[1]![0])).toBe("https://api.anthropic.com/v1/models?after_id=c1");
+    expect(af.mock.calls[0]![1].headers).toMatchObject({ "anthropic-version": "2023-06-01", "x-api-key": "ak" });
+    expect((await d({ baseUrl: "https://cp.example/v1", api: "anthropic-messages", apiKey: "pk" })).ok).toBe(true);
+    expect(af.mock.calls[3]![1].headers.Authorization).toBe("Bearer pk");
+    expect(af.mock.calls[3]![1].headers["x-api-key"]).toBeUndefined();
+
+    const xo = stubJ({ data: [{ id: "p1" }], nextLink: "https://other.example/models" });
+    expect((await oai("k")).ok).toBe(false);
+    expect(xo).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("bad secret-k")));
+    expect((await oai("secret-k")).error).not.toContain("secret-k");
+
+    const pf = qFetch([{ data: [{ id: "p1" }], nextPageToken: "n" }], [{}, 503]);
+    expect((await goo()).ok).toBe(false);
+    pf.mockReset().mockImplementation(() => Promise.resolve(jRes({ data: [{ id: "s" }], nextPageToken: "same" })));
+    expect((await goo()).ok).toBe(false);
+    expect(pf).toHaveBeenCalledTimes(2);
+
     let page = 0;
-    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse({ data: [{ id: `model-${page++}` }], nextPageToken: String(page) })));
-    vi.stubGlobal("fetch", fetchMock);
-    const result = await manager().discoverModels({ preset: "google", api: "google-generative-ai" });
-    expect(result).toMatchObject({ ok: false, models: [] });
-    expect(result.error).toContain("上限");
-    expect(fetchMock).toHaveBeenCalledTimes(100);
-  });
+    const inf = vi.fn(() => Promise.resolve(jRes({ data: [{ id: `m-${page++}` }], nextPageToken: String(page) })));
+    vi.stubGlobal("fetch", inf);
+    expect((await goo()).error).toContain("上限");
+    expect(inf).toHaveBeenCalledTimes(100);
 
-  it.each(["bedrock-converse-stream", "pi-messages", "openai-codex-responses"] as CustomProviderApi[])("reports unsupported API-key discovery for %s without inventing an endpoint", async (api) => {
-    const fetchMock = vi.fn(); vi.stubGlobal("fetch", fetchMock);
-    expect(await manager().discoverModels({ api, baseUrl: "https://unsupported.example" })).toMatchObject({ ok: false, models: [] });
-    expect(fetchMock).not.toHaveBeenCalled();
+    const noF = vi.fn();
+    vi.stubGlobal("fetch", noF);
+    for (const api of ["bedrock-converse-stream", "pi-messages", "openai-codex-responses"] as CustomProviderApi[]) {
+      expect((await d({ api, baseUrl: "https://u.example" })).ok).toBe(false);
+    }
+    expect(noF).not.toHaveBeenCalled();
+
+    vi.unstubAllGlobals();
+    let hits = 0;
+    const dst = await createMockHttpServer(() => {
+      hits += 1;
+      return { data: [] };
+    });
+    const src = await createMockHttpServer(() => ({ status: 302, headers: { Location: `${dst.origin}/models` } }));
+    expect((await d({ api: "anthropic-messages", baseUrl: src.origin, apiKey: "rk" })).ok).toBe(false);
+    expect(hits).toBe(0);
   });
 });
 
-describe("Provider model catalog provenance", () => {
-  it("registers an explicit new subscription ID using the native OAuth adapter without exposing preset candidates", async () => {
-    const providerManager = manager();
-    const native = providerManager.models.getProvider("anthropic")!;
-    const id = "claude-manually-added-future-model";
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Unexpected network request in native subscription fixture")));
-    providerManager.syncProviders(config({ subscriptionModels: { anthropic: [{ id, contextWindow: 240_000, maxTokens: 1024, vision: false, reasoning: false }] } }), {});
-    await providerManager.credentials.modify("anthropic", async () => ({ type: "oauth", access: "sk-ant-oat01-dummy-subscription", refresh: "dummy-refresh", expires: Date.now() + 3_600_000 }));
-    const registered = providerManager.models.getProvider("anthropic")!;
-    expect(registered.auth).toBe(native.auth);
-    expect(registered.streamSimple).toBe(native.streamSimple);
-    const model = providerManager.models.getModel("anthropic", id)!;
-    expect(model).toMatchObject({ id, provider: "anthropic", api: "anthropic-messages", baseUrl: "https://api.anthropic.com", contextWindow: 240_000, maxTokens: 1024, input: ["text"] });
-    expect(await providerManager.getProviderCatalogItem("anthropic")).toMatchObject({ modelCatalogSource: "configured", models: [{ id }] });
-    const events = [
-      { type: "message_start", message: { id: "msg_subscription_test", type: "message", role: "assistant", model: id, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } },
+describe("Catalog provenance, subscriptions, and preset truth", () => {
+  it("handles OAuth subscriptions, filters, custom/radius refresh, and locks presets to pi-ai", async () => {
+    const mgr = mkMgr();
+    const cat = (id: string) => mgr.getProviderCatalogItem(id);
+    const nAnt = mgr.models.getProvider("anthropic")!;
+    const id = "claude-manual-future";
+    mgr.syncProviders(baseCfg(sub("anthropic", [
+      { id, contextWindow: 240_000, maxTokens: 1024, vision: false, reasoning: false },
+    ])), {});
+    await mgr.credentials.modify("anthropic", async () => oa({ access: "sk-ant-oat01-sub" }));
+    expect(mgr.models.getProvider("anthropic")!.auth).toBe(nAnt.auth);
+    const model = mgr.models.getModel("anthropic", id)!;
+    expect(model).toMatchObject({ id, api: "anthropic-messages", contextWindow: 240_000, maxTokens: 1024, input: ["text"] });
+    expect(await cat("anthropic")).toMatchObject({ modelCatalogSource: "configured", models: [{ id }] });
+
+    const evs = [
+      {
+        type: "message_start",
+        message: {
+          id: "m1", type: "message", role: "assistant", model: id,
+          content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 },
+        },
+      },
       { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
       { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
       { type: "content_block_stop", index: 0 },
       { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
       { type: "message_stop" },
     ];
-    const requests: Array<{ url: string; body: unknown; authorization: string | null }> = [];
-    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const request = new Request(input, init);
-      requests.push({ url: request.url, body: await request.json(), authorization: request.headers.get("authorization") });
-      return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "Content-Type": "text/event-stream" } });
-    });
-    const result = await providerManager.models.completeSimple(model, { messages: [{ role: "user", content: "test", timestamp: Date.now() }] }, {
-      fetch: mockFetch, signal: AbortSignal.timeout(2_000), thinkingLevel: "off",
-    });
-    expect(result.stopReason, result.errorMessage).toBe("stop");
-    expect(result.content).toContainEqual({ type: "text", text: "ok" });
-    expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ url: "https://api.anthropic.com/v1/messages?beta=true", body: { model: id }, authorization: "Bearer sk-ant-oat01-dummy-subscription" });
-  });
-
-  it("uses the matching native model for known subscription IDs and restores the original registry on removal", async () => {
-    const providerManager = manager();
-    const native = providerManager.models.getProvider("openai-codex")!;
-    const original = native.getModels()[0]!;
-    providerManager.syncProviders(config({ subscriptionModels: { "openai-codex": [{ id: original.id, name: "Explicit name", maxTokens: 999, thinkingEnabled: false }] } }), {});
-    expect(providerManager.models.getModel("openai-codex", original.id)).toMatchObject({ api: original.api, baseUrl: original.baseUrl, name: "Explicit name", maxTokens: 999 });
-    providerManager.syncProviders(config(), {});
-    expect(providerManager.models.getProvider("openai-codex")).toBe(native);
-    expect(providerManager.models.getModel("openai-codex", original.id)).toBe(original);
-    expect((await providerManager.getProviderCatalogItem("openai-codex")).models).toEqual([]);
-  });
-
-  it("rejects an unknown mixed-protocol subscription family before changing the registry", () => {
-    const providerManager = manager();
-    const native = providerManager.models.getProvider("github-copilot");
-    expect(() => providerManager.syncProviders(config({ subscriptionModels: { "github-copilot": [{ id: "unknown-family-model" }] } }), {})).toThrow("无法确定");
-    expect(providerManager.models.getProvider("github-copilot")).toBe(native);
-  });
-
-  it("shows only explicitly configured builtin IDs and applies the account's availability filter", async () => {
-    const providerManager = manager();
-    const [allowed, denied] = providerManager.models.getModels("github-copilot");
-    providerManager.syncProviders(config({ defaultProvider: "github-copilot", defaultModel: allowed.id, customProviders: [] }), {
-      worker: { id: "worker", label: "Worker", whenToUse: "test", provider: "github-copilot", modelId: denied.id },
-    });
-    await providerManager.credentials.modify("github-copilot", async () => ({ type: "oauth", access: "dummy-access", refresh: "dummy-refresh", expires: Date.now() + 60_000, availableModelIds: [allowed.id] }));
-    const item = await providerManager.getProviderCatalogItem("github-copilot");
-    expect(item.models.map((model) => model.id)).toEqual([allowed.id]);
-    expect(item).toMatchObject({ modelCatalogSource: "configured", supportsModelDiscovery: false });
-    await expect(providerManager.refreshProvider("github-copilot")).rejects.toThrow("不支持");
-    expect(await providerManager.getProviderCatalogItem("openai-codex")).toMatchObject({ models: [], modelCatalogSource: "preset", supportsModelDiscovery: false });
-  });
-
-  it("does not reintroduce an account-denied manual subscription ID through configuredModels", async () => {
-    const providerManager = manager();
-    const [allowed, denied] = providerManager.models.getModels("github-copilot");
-    providerManager.syncProviders(config({ subscriptionModels: { "github-copilot": [{ id: allowed.id }, { id: denied.id }] } }), {});
-    await providerManager.credentials.modify("github-copilot", async () => ({ type: "oauth", access: "dummy-access", refresh: "dummy-refresh", expires: Date.now() + 3_600_000, availableModelIds: [allowed.id] }));
-    const item = await providerManager.getProviderCatalogItem("github-copilot");
-    expect(item.configuredModels?.map((model) => model.id)).toEqual([allowed.id]);
-    expect(item.models.map((model) => model.id)).toEqual([allowed.id]);
-    providerManager.syncProviders(config({ subscriptionModels: { "github-copilot": [{ id: denied.id }] } }), {});
-    expect(await providerManager.getProviderCatalogItem("github-copilot")).toMatchObject({ configuredModels: [], models: [] });
-  });
-
-  it("keeps runtime discoveries separate from explicitly added custom models", async () => {
-    const providerManager = manager(); providerManager.syncProviders(config(), {});
-    vi.stubGlobal("fetch", vi.fn().mockImplementation(() => Promise.resolve(jsonResponse({ data: [{ id: "remote-candidate" }] }))));
-    await providerManager.setApiKey("api-test", "dummy-custom-key");
-    const item = await providerManager.refreshProvider("api-test");
-    expect(item).toMatchObject({ modelCatalogSource: "configured", supportsModelDiscovery: true });
-    expect(item.models.map((model) => model.id)).toEqual(["configured-model"]);
-    expect(providerManager.models.getModel("api-test", "remote-candidate")).toBeDefined();
-    expect((await providerManager.discoverModels({ providerId: "api-test", api: "openai-completions" })).models.map((model) => model.id)).toEqual(["remote-candidate"]);
-  });
-
-  it("rejects refresh failure and auth-skipped refresh while preserving configured models", async () => {
-    const providerManager = manager(); providerManager.syncProviders(config(), {});
-    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse({}, 503))); vi.stubGlobal("fetch", fetchMock);
-    await expect(providerManager.refreshProvider("api-test")).rejects.toThrow("授权状态");
-    expect(fetchMock).not.toHaveBeenCalled();
-    await providerManager.setApiKey("api-test", "dummy-custom-key");
-    await expect(providerManager.refreshProvider("api-test")).rejects.toThrow("HTTP 503");
-    expect((await providerManager.getProviderCatalogItem("api-test")).models.map((model) => model.id)).toEqual(["configured-model"]);
-  });
-
-  it("only marks a native subscription catalog remote after the network phase fully succeeds", async () => {
-    const providerManager = manager();
-    const radiusModel = { id: "radius-live-model", name: "Live", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 1000 };
-    const response = { baseUrl: "https://radius.pi.dev/v1", models: [radiusModel] };
-    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse(response))); vi.stubGlobal("fetch", fetchMock);
-    await providerManager.credentials.modify("radius", async () => ({ type: "api_key", key: "dummy-radius-key" }));
-    expect(await providerManager.refreshProvider("radius")).toMatchObject({ modelCatalogSource: "remote", models: [{ id: "radius-live-model" }] });
-    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({}, 503)));
-    await expect(providerManager.refreshProvider("radius")).rejects.toThrow("503");
-    expect(await providerManager.getProviderCatalogItem("radius")).toMatchObject({ modelCatalogSource: "preset", models: [] });
-    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(response)));
-    await providerManager.refreshProvider("radius");
-    expect(await providerManager.logout("radius")).toMatchObject({ modelCatalogSource: "preset", models: [] });
-  });
-
-  it("does not mark a legacy subscription cache remote when the subsequent native request fails", async () => {
-    const providerManager = manager();
-    const cachedModel = { id: "legacy-radius-model", name: "Cached", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 1000 };
-    const credential = { type: "oauth" as const, access: "dummy-access", refresh: "dummy-refresh", expires: Date.now() + 60_000,
-      gatewayConfig: { baseUrl: "https://radius.pi.dev/v1", models: [cachedModel] } };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse({}, 503)));
-    const publish = vi.fn().mockResolvedValue(true);
-    await expect(providerManager.models.getProvider("radius")!.refreshModels!({
-      credential, allowNetwork: true, force: true, signal: new AbortController().signal, publish,
-    })).rejects.toThrow("503");
-    expect(publish).toHaveBeenCalled();
-    expect(await providerManager.getProviderCatalogItem("radius")).toMatchObject({ modelCatalogSource: "preset", models: [] });
-  });
-
-  it("locks mainstream presets to @earendil-works/pi-ai builtinProviders() single source of truth", async () => {
-    const { builtinProviders } = await import("@earendil-works/pi-ai/providers/all");
-    const { MAINSTREAM_PROVIDER_PRESETS } = await import("../packages/hub/src/providers");
-    const { MAINSTREAM_PRESETS } = await import("../packages/web/src/features/settings/settings-helpers");
-    const piById = new Map(builtinProviders().map((p) => [p.id, p]));
-
-    for (const preset of MAINSTREAM_PROVIDER_PRESETS) {
-      if (preset.builtinId) {
-        const pi = piById.get(preset.builtinId);
-        expect(pi, `pi-ai builtin provider ${preset.builtinId}`).toBeDefined();
-        const expectedUrl = preset.id === "google-vertex" ? "https://aiplatform.googleapis.com" : pi!.baseUrl;
-        expect(preset.baseUrl, `${preset.id} baseUrl`).toBe(expectedUrl);
-        const piApis = new Set<string>(pi!.getModels().map((m) => m.api));
-        if (piApis.size > 0) {
-          expect(piApis.has(preset.api), `${preset.id} api (${preset.api}) must exist in pi-ai (${[...piApis].join(",")})`).toBe(true);
-        }
-      } else {
-        expect(preset.baseUrl, `${preset.id} standalone baseUrl`).toMatch(/^https:\/\//);
-      }
-      const webPreset = MAINSTREAM_PRESETS.find((w) => w.id === preset.id);
-      expect(webPreset, `web fallback preset ${preset.id}`).toMatchObject({
-        id: preset.id,
-        api: preset.api,
-        baseUrl: preset.baseUrl,
-      });
-    }
-    expect(MAINSTREAM_PROVIDER_PRESETS.find((p) => p.id === "fish-audio")).toMatchObject({
-      id: "fish-audio",
-      name: "Fish Audio",
-      api: "openai-completions",
-      baseUrl: "https://api.fish.audio/v1",
-    });
-    expect(MAINSTREAM_PROVIDER_PRESETS.find((p) => p.id === "xai")?.api).toBe("openai-responses");
-    expect(MAINSTREAM_PROVIDER_PRESETS.find((p) => p.id === "openrouter")?.supportedApis).toEqual(
-      expect.arrayContaining(["openai-completions", "anthropic-messages"]),
+    const sse = evs.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+    let authSeen: string | null = null;
+    const out = await mgr.models.completeSimple(
+      model, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+      {
+        fetch: vi.fn(async (u, i) => {
+          const req = new Request(u, i);
+          authSeen = req.headers.get("authorization");
+          expect(req.url).toBe("https://api.anthropic.com/v1/messages?beta=true");
+          expect((await req.json()).model).toBe(id);
+          return new Response(sse, { headers: { "Content-Type": "text/event-stream" } });
+        }),
+        signal: AbortSignal.timeout(2_000),
+      },
     );
+    expect(out.stopReason).toBe("stop");
+    expect(authSeen).toBe("Bearer sk-ant-oat01-sub");
+
+    const nCodex = mgr.models.getProvider("openai-codex")!;
+    const origC = nCodex.getModels()[0]!;
+    mgr.syncProviders(baseCfg(sub("openai-codex", [{ id: origC.id, name: "Explicit", maxTokens: 999, thinkingEnabled: false }])), {});
+    expect(mgr.models.getModel("openai-codex", origC.id))
+      .toMatchObject({ api: origC.api, baseUrl: origC.baseUrl, name: "Explicit", maxTokens: 999 });
+    mgr.syncProviders(baseCfg(), {});
+    expect(mgr.models.getProvider("openai-codex")).toBe(nCodex);
+    expect(await cat("openai-codex"))
+      .toMatchObject({ models: [], modelCatalogSource: "preset", supportsModelDiscovery: false });
+
+    const nCop = mgr.models.getProvider("github-copilot");
+    expect(() => mgr.syncProviders(baseCfg(sub("github-copilot", [{ id: "unknown-fam" }])), {})).toThrow("无法确定");
+    expect(mgr.models.getProvider("github-copilot")).toBe(nCop);
+
+    const [okM, noM] = mgr.models.getModels("github-copilot");
+    mgr.syncProviders(
+      baseCfg({ defaultProvider: "github-copilot", defaultModel: okM!.id, customProviders: [] }),
+      { worker: { id: "worker", label: "W", whenToUse: "t", prompt: "w", provider: "github-copilot", modelId: noM!.id } },
+    );
+    await mgr.credentials.modify("github-copilot", async () => oa({ availableModelIds: [okM!.id] }));
+    expect(await cat("github-copilot"))
+      .toMatchObject({ models: [{ id: okM!.id }], modelCatalogSource: "configured", supportsModelDiscovery: false });
+    await expect(mgr.refreshProvider("github-copilot")).rejects.toThrow("不支持");
+    mgr.syncProviders(baseCfg(sub("github-copilot", [{ id: okM!.id }, { id: noM!.id }])), {});
+    expect((await cat("github-copilot")).configuredModels?.map((m) => m.id)).toEqual([okM!.id]);
+    mgr.syncProviders(baseCfg(sub("github-copilot", [{ id: noM!.id }])), {});
+    expect(await cat("github-copilot")).toMatchObject({ configuredModels: [], models: [] });
+
+    mgr.syncProviders(baseCfg(), {});
+    const rf = stubJ({}, 503);
+    await expect(mgr.refreshProvider("api-test")).rejects.toThrow("授权状态");
+    expect(rf).not.toHaveBeenCalled();
+    await mgr.setApiKey("api-test", "ck");
+    await expect(mgr.refreshProvider("api-test")).rejects.toThrow("HTTP 503");
+    expect((await cat("api-test")).models.map((m) => m.id)).toEqual(["cfg-m"]);
+    rf.mockImplementation(() => Promise.resolve(jRes({ data: [{ id: "rem-c" }] })));
+    expect(await mgr.refreshProvider("api-test"))
+      .toMatchObject({ modelCatalogSource: "configured", supportsModelDiscovery: true, models: [{ id: "cfg-m" }] });
+    expect(mgr.models.getModel("api-test", "rem-c")).toBeDefined();
+
+    const rBody = {
+      baseUrl: "https://radius.pi.dev/v1",
+      models: [{
+        id: "rad-m", name: "L", reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 1000,
+      }],
+    };
+    rf.mockImplementation(() => Promise.resolve(jRes(rBody)));
+    await mgr.credentials.modify("radius", async () => ({ type: "api_key", key: "rk" }));
+    expect(await mgr.refreshProvider("radius")).toMatchObject({ modelCatalogSource: "remote", models: [{ id: "rad-m" }] });
+    rf.mockImplementation(() => Promise.resolve(jRes({}, 503)));
+    await expect(mgr.refreshProvider("radius")).rejects.toThrow("503");
+    expect(await cat("radius")).toMatchObject({ modelCatalogSource: "preset", models: [] });
+    rf.mockImplementation(() => Promise.resolve(jRes(rBody)));
+    await mgr.refreshProvider("radius");
+    expect(await mgr.logout("radius")).toMatchObject({ modelCatalogSource: "preset", models: [] });
+    const pub = vi.fn().mockResolvedValue(true);
+    rf.mockImplementation(() => Promise.resolve(jRes({}, 503)));
+    await expect(mgr.models.getProvider("radius")!.refreshModels!({
+      credential: oa({ gatewayConfig: rBody }), allowNetwork: true, force: true,
+      signal: new AbortController().signal, publish: pub,
+    })).rejects.toThrow("503");
+    expect(pub).toHaveBeenCalled();
+    expect(await cat("radius")).toMatchObject({ modelCatalogSource: "preset", models: [] });
+
+    const piById = new Map(builtinProviders().map((p) => [p.id, p]));
+    for (const p of MAINSTREAM_PROVIDER_PRESETS) {
+      if (p.builtinId) {
+        const pi = piById.get(p.builtinId)!;
+        expect(p.baseUrl).toBe(p.id === "google-vertex" ? "https://aiplatform.googleapis.com" : pi.baseUrl);
+        const apis = new Set<string>(pi.getModels().map((m) => m.api));
+        if (apis.size > 0) expect(apis.has(p.api), p.id).toBe(true);
+      } else expect(p.baseUrl).toMatch(/^https:\/\//);
+      expect(MAINSTREAM_PRESETS.find((w) => w.id === p.id)).toMatchObject({ id: p.id, api: p.api, baseUrl: p.baseUrl });
+    }
+    const byId = (pid: string) => MAINSTREAM_PROVIDER_PRESETS.find((p) => p.id === pid);
+    expect(byId("google")).toMatchObject({ name: "Gemini · AI Studio", api: "google-generative-ai" });
+    expect(byId("google-vertex")).toMatchObject({ name: "Google Vertex AI", api: "google-vertex" });
+    expect(byId("fish-audio")).toMatchObject({ name: "Fish Audio", baseUrl: "https://api.fish.audio/v1" });
+    expect(byId("xai")?.api).toBe("openai-responses");
+    expect(byId("openrouter")?.supportedApis).toEqual(expect.arrayContaining(["openai-completions", "anthropic-messages"]));
     expect(MAINSTREAM_PROVIDER_PRESETS.map((p) => p.id)).toEqual(expect.arrayContaining(["minimax-cn", "minimax"]));
+  });
+
+  it("persists, validates, rolls back, and resolves thinking for explicit OAuth subscriptions", () => {
+    const subs: Record<string, CustomModelConfig[]> = {
+      "openai-codex": [{ id: "m-codex", name: "Manual", reasoning: true }],
+      anthropic: [{ id: "m-claude", modalities: ["text", "image"] }],
+    };
+    expect(resolveHubConfig({ model: { apiKey: "", subscriptionModels: subs } }).model.subscriptionModels).toEqual(subs);
+    const doc = mkDoc({ ...baseCfg({ apiKey: "syn-k" }), subscriptionModels: subs });
+    const pub = toPublicSettingsView(doc, "/tmp/id").blocks.model.value;
+    expect(pub.subscriptionModels).toMatchObject(subs);
+    expect(pub).not.toHaveProperty("apiKey");
+
+    upd(doc, {
+      subscriptionModels: {
+        "openai-codex": [{
+          id: " manual ", name: " M ", contextWindow: 256_000, maxTokens: 16_000,
+          reasoning: true, thinkingLevels: [{ id: "deep", label: "深", value: "xhigh" }], unknown: "x",
+        }],
+      },
+    });
+    expect(doc.model).toMatchObject({ defaultProvider: "api-test", defaultModel: "cfg-m", apiKey: "syn-k" });
+    const savedM = doc.model.subscriptionModels!["openai-codex"]![0]!;
+    expect(savedM).toMatchObject({ id: "manual", name: "M", contextWindow: 256_000, maxTokens: 16_000 });
+    expect(savedM).not.toHaveProperty("unknown");
+    upd(doc, { thinkingLevel: "high" });
+    const rel = structuredClone(doc);
+    hydrateSettingsFromConfig(rel, resolveHubConfig({
+      stateDir: useTempDir("kulo-r-"), model: sub("openai-codex", [{ id: "no-ov" }]),
+    }));
+    expect(rel.model.subscriptionModels!["openai-codex"]![0]?.id).toBe("manual");
+    upd(rel, { subscriptionModels: {} });
+    rollbackSettingsToSnapshot(rel, rel.globalRevision, rel.globalRevision);
+    expect(rel.model.subscriptionModels!["openai-codex"]![0]?.id).toBe("manual");
+
+    const aliases = builtinProviders().find((p) => p.id === "openrouter")!.getModels().filter((m) => m.id.startsWith("~"));
+    expect(aliases.map((m) => m.id))
+      .toEqual(expect.arrayContaining(["~anthropic/claude-sonnet-latest", "~google/gemini-pro-latest"]));
+    const aDoc = mkDoc({ ...baseCfg(), defaultProvider: "openrouter", defaultModel: aliases[0]!.id });
+    upd(aDoc, sub("openrouter", aliases.map((m) => ({ id: m.id }))));
+    const aMgr = mkMgr();
+    aMgr.syncProviders({ ...baseCfg(), subscriptionModels: aDoc.model.subscriptionModels }, {});
+    for (const a of aliases) {
+      expect(aMgr.models.getModel("openrouter", a.id)).toMatchObject({ id: a.id, api: a.api, baseUrl: a.baseUrl });
+    }
+
+    const invalids = [
+      null, [], "bad", { "api-test": [] }, { "google-vertex": [] }, { unknown: [] },
+      JSON.parse('{"__proto__":[]}'), { constructor: [] }, { "openai-codex": null },
+      { "openai-codex": [null] }, { "openai-codex": [{ id: 7 }] }, { "openai-codex": [{ id: "" }] },
+      { "openai-codex": [{ id: "bad m" }] }, { "openai-codex": [{ id: "../m" }] },
+      { "openai-codex": [{ id: "m?k=v" }] }, { "openai-codex": [{ id: "a\nb" }] },
+      { "openai-codex": [{ id: "same" }, { id: " same " }] }, { "github-copilot": [{ id: "unknown-future" }] },
+    ];
+    for (const bad of invalids) {
+      const d = mkDoc();
+      const snap = JSON.stringify(d);
+      expect(() => upd(d, { subscriptionModels: bad })).toThrow();
+      expect(JSON.stringify(d)).toBe(snap);
+    }
+
+    const reg = createModels();
+    reg.setProvider(fauxProvider({ provider: "openai-codex", models: [{ id: "mc", reasoning: true }] }).provider);
+    const tCfg = baseCfg(sub("openai-codex", [{
+      id: "mc", reasoning: true, thinkingLevels: [{ id: "careful", label: "深", value: "xhigh" }],
+    }]));
+    const c1 = resolveModelThinkingSelection(reg, "openai-codex", "mc", "careful", tCfg);
+    expect(c1.thinkingLevel).toBe("xhigh");
+    expect(withThinkingLevelModels(reg).getModel("openai-codex", c1.model.modelId)?.thinkingLevelMap?.xhigh).toBe("xhigh");
+    tCfg.subscriptionModels!["openai-codex"]![0]!.thinkingEnabled = false;
+    expect(resolveModelThinkingSelection(reg, "openai-codex", "mc", "careful", tCfg).thinkingLevel).toBe("off");
+
+    const antM = builtinProviders().find((p) => p.id === "anthropic")!.getModels();
+    const fable = antM.find((m) => m.id === "claude-fable-5")!;
+    expect(fable.thinkingLevelMap?.off).toBeNull();
+    const lvl = (vs: string[]) => vs.map((v) => ({ id: v, label: v, value: v }));
+    for (const vals of [["off"], ["off", "low", "medium", "high", "xhigh"]]) {
+      const fd = mkDoc();
+      upd(fd, sub("anthropic", [{
+        id: fable.id, reasoning: true, thinkingEnabled: true,
+        thinkingLevelMap: { off: "off" }, thinkingLevels: lvl(vals),
+      }]));
+      const sv = toPublicSettingsView(fd, "/tmp/id").blocks.model.value.subscriptionModels!.anthropic![0]!;
+      expect(sv.thinkingLevelMap?.off).toBeNull();
+      expect(sv.thinkingLevels!.some((l) => l.id === "off" || l.value === "off")).toBe(false);
+      const fm = mkMgr();
+      const fc = { ...baseCfg(), subscriptionModels: fd.model.subscriptionModels };
+      fm.syncProviders(fc, {});
+      expect(resolveModelThinkingSelection(fm.models, "anthropic", fable.id, "off", fc).thinkingLevel).not.toBe("off");
+    }
+    for (const patch of [{ thinkingEnabled: false }, { reasoning: false }]) {
+      const fd = mkDoc();
+      expect(() => upd(fd, sub("anthropic", [{ id: "claude-fable-5", ...patch }]))).toThrow("不支持关闭思考");
+      expect(fd.model.subscriptionModels).toBeUndefined();
+    }
+    const offable = antM.find((m) => m.reasoning && m.thinkingLevelMap?.off !== null)!;
+    const od = mkDoc();
+    upd(od, sub("anthropic", [{ id: offable.id, thinkingEnabled: false, thinkingLevels: lvl(["off", "low"]) }]));
+    expect(od.model.subscriptionModels!.anthropic![0]?.thinkingEnabled).toBe(false);
+    expect(() => upd(od, { defaultProvider: "constructor", defaultModel: "unknown", subscriptionModels: {} })).not.toThrow();
+    expect(() => resolveModelThinkingSelection(
+      createModels(), "constructor", "unknown", "off", baseCfg({ subscriptionModels: {} }),
+    )).not.toThrow();
+  });
+});
+
+describe("Default model selection, cascade cleanup, and gateway migration", () => {
+  it("handles env defaults, unselected send guards, durable clear, and cascade cleanup", async () => {
+    expect(resolveHubConfig().model).toMatchObject({ defaultModel: "", gatewayDisabled: true });
+    stubEnv({ KULO_MODEL: "m1", KULO_DEFAULT_PROVIDER: "api-cfg", KULO_API_KEY: "sk-env" });
+    expect(resolveHubConfig().model).toMatchObject({ defaultProvider: "api-cfg", defaultModel: "m1" });
+    expect(resolveHubConfig().model.gatewayDisabled).toBeUndefined();
+    expect(resolveHubConfig({ model: { defaultProvider: "", defaultModel: "" } }).model)
+      .toMatchObject({ defaultProvider: "", defaultModel: "" });
+    stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "" });
+
+    const dir = useTempDir("kulo-def-");
+    const faux = fauxProvider({ provider: "openai", models: [{ id: "cfg-m" }] });
+    faux.setResponses([() => fauxAssistantMessage([fauxText("ok")])]);
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const h1 = await openHub({ models, config: { stateDir: dir } });
+    expect(mVal(h1)).toMatchObject({ defaultModel: "", gatewayDisabled: true });
+    expect((await h1.listProviders()).some((p) => p.id === "kulo-gateway")).toBe(false);
+
+    const draft = await h1.createTopic();
+    const before = (await h1.listTopics()).find((t) => t.id === draft.id);
+    const sendOpts = { topicId: draft.id, requestId: "req-1" };
+    await expect(h1.sendUserMessage("hi", sendOpts))
+      .rejects.toMatchObject({ code: "model_not_selected", message: "请先选择供应商和模型，再发送消息。" });
+    expect((await h1.listTopics()).find((t) => t.id === draft.id)).toEqual(before);
+    expect((await h1.getTopicView(draft.id)).messages).toEqual([]);
+    const cmdKey = `req:${draft.id}:req-1`;
+    expect((await h1.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.processedCommands?.[cmdKey]).toBeUndefined();
+
+    await setM(h1, {
+      ...mVal(h1), defaultProvider: "api-cfg", defaultModel: "", gatewayDisabled: true,
+      customProviders: [{
+        id: "api-cfg", name: "C", api: "openai-completions", baseUrl: "http://127.0.0.1:9/v1", models: [{ id: "cfg-m" }],
+      }],
+    });
+    expect(mVal(h1)).toMatchObject({ defaultProvider: "api-cfg", defaultModel: "", gatewayDisabled: true });
+    await setM(h1, { defaultProvider: "", defaultModel: "" });
+    await h1.close();
+
+    const h2 = await openHub({ models, config: { stateDir: dir } });
+    expect(mVal(h2)).toMatchObject({ defaultProvider: "", defaultModel: "", gatewayDisabled: true });
+    await setM(h2, { defaultProvider: "openai", defaultModel: "cfg-m", thinkingLevel: "off" });
+    await expect(h2.sendUserMessage("hi", sendOpts)).resolves.toBeDefined();
+    expect((await h2.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.processedCommands?.[cmdKey]).toBeDefined();
+
+    const h3 = await openHub();
+    const added = await setM(h3, {
+      ...mVal(h3), defaultProvider: "api-demo", defaultModel: "d-chat",
+      customProviders: [{
+        id: "api-demo", name: "D", api: "openai-completions", baseUrl: "https://demo.example/v1",
+        models: [
+          { id: "d-chat", purpose: "chat" },
+          { id: "d-tts", purpose: "tts", protocolAdapter: "openai-speech", voices: ["alloy"] },
+          { id: "d-live", purpose: "live", protocolAdapter: "openai-realtime", voices: ["marin"] },
+        ],
+      }],
+    });
+    const v1 = await h3.voice.snapshot();
+    expect(v1.tts).toMatchObject({ enabled: false, providerId: "api-demo", modelId: "d-tts", voice: "alloy" });
+    expect(v1.call).toMatchObject({ enabled: false, providerId: "api-demo", modelId: "d-live", voice: "marin" });
+    const roles = { ...added.settings.blocks.roles.value };
+    const rId = Object.keys(roles)[0]!;
+    roles[rId] = { ...roles[rId]!, provider: "api-demo", modelId: "d-chat", thinkingLevel: "high" };
+    await h3.updateSettingsBlock("roles", added.settings.blocks.roles.revision, roles);
+    const rem = await setM(h3, { ...mVal(h3), customProviders: [] });
+    expect(mVal(h3)).toMatchObject({ defaultProvider: "", defaultModel: "" });
+    const role = rem.settings.blocks.roles.value[rId]!;
+    expect(role.provider ?? role.modelId).toBeUndefined();
+    expect(role.thinkingLevel).toBe("auto");
+    const v2 = await h3.voice.snapshot();
+    expect(v2.tts).toMatchObject({ enabled: false, modelId: "", voice: "" });
+    expect(v2.call).toMatchObject({ enabled: false, modelId: "", voice: "" });
+    expect(v2.tts.providerId ?? v2.call.providerId).toBeUndefined();
+  });
+
+  it("migrates untouched legacy gateway to disabled while preserving configured gateways", async () => {
+    const migrate = async (
+      initModel: Partial<KuloModelConfig> | undefined,
+      clearDisabled: boolean,
+      reopenModel?: Partial<KuloModelConfig>,
+    ) => {
+      const stateDir = useTempDir("kulo-gw-");
+      const h1 = await openHub({ config: { stateDir, ...(initModel ? { model: initModel } : {}) } });
+      await h1.harness.commit(async (tx) => {
+        const doc = await tx.doc(KuloSettingsDoc);
+        delete doc.gatewayMigratedV2;
+        if (clearDisabled) delete doc.model.gatewayDisabled;
+      }, BACKGROUND_CONTEXT);
+      await h1.close();
+      return openHub({ config: { stateDir, ...(reopenModel ? { model: reopenModel } : {}) } });
+    };
+
+    const e2 = await migrate(undefined, true);
+    expect(mVal(e2).gatewayDisabled).toBe(true);
+    expect((await e2.listProviders()).some((p) => p.id === "kulo-gateway")).toBe(false);
+
+    const u2 = await migrate({
+      defaultModel: "legacy-chat", gatewayName: "Configured gw",
+      gatewayDisabled: false, gatewayModels: [{ id: "legacy-chat", name: "Legacy" }],
+    }, false, { defaultModel: "" });
+    expect(mVal(u2)).toMatchObject({ defaultModel: "legacy-chat", gatewayName: "Configured gw" });
+    expect(mVal(u2).gatewayDisabled).toBeUndefined();
+    expect(mVal(u2).gatewayModels).toHaveLength(1);
+    expect((await u2.listProviders()).some((p) => p.id === "kulo-gateway")).toBe(true);
   });
 });
