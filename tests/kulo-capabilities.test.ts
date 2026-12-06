@@ -20,9 +20,17 @@ const NANO = "gemini-nano-banana-2.1";
 const VTX = "https://aiplatform.googleapis.com";
 const PNG_PROF = { formats: ["png" as const], supportsEdit: false, maxReferences: 0 };
 const str = (v: unknown) => JSON.stringify(v);
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
 const rej = (p: Promise<unknown>, m: object) => expect(p).rejects.toMatchObject(m);
 const rejC = (p: Promise<unknown>, code: string) => rej(p, { code });
 const rejS = (p: Promise<unknown>, status: number) => rej(p, { status });
+const runSeq = async <T>(xs: readonly T[], fn: (x: T) => Promise<unknown>) => {
+  for (const x of xs) {
+    await fn(x);
+  }
+};
 const img = (commandId: string, x: Partial<CapIn> = {}): CapIn =>
   ({ commandId, name: "图", adapter: "openai-image", modelId: FLARE, ...x });
 const flowIn = (commandId: string, x: Partial<CapIn> = {}): CapIn =>
@@ -84,10 +92,10 @@ describe("media capability registry & direct Flow HTTP", () => {
       parameters: [{ key: "steps", label: "s", type: "number" as const, minimum: 1, maximum: 30, default: 12 }],
     };
     const cus = await cfg("ok", { modelId: "fut", imageProfile: prof, defaults: { format: "webp", custom: { steps: 20 } } });
-    expect(cus).toMatchObject({ modelId: "fut", formats: ["webp"], supportsEdit: false, defaults: { custom: { steps: 20 } } });
+    mo(cus, { modelId: "fut", formats: ["webp"], supportsEdit: false, defaults: { custom: { steps: 20 } } });
 
     const inv = { code: "invalid_image_configuration" };
-    const bads: Array<[string, Partial<CapIn>, object]> = [
+    await runSeq([
       ["hi", { modelId: "fut", imageProfile: cus.imageProfile, defaults: { format: "webp", custom: { steps: 90 } } }, inv],
       ["sec", { defaults: { custom: { api_key: "priv-k" } } }, inv],
       ["jpg", { defaults: { format: "jpeg", background: "transparent" } }, { status: 400 }],
@@ -97,25 +105,21 @@ describe("media capability registry & direct Flow HTTP", () => {
       ["4k", { adapter: "gemini-image", modelId: "gemini-3.1-flash-lite-image", defaults: { size: "4K" } }, inv],
       ["al", { modelId: "gpt-image-2.6" }, { code: "image_profile_required" }],
       ["dl", { modelId: "dall-e-3" }, { code: "unsupported_media_model" }],
-    ];
-    for (const [id, x, m] of bads) await rej(cfg(id, x), m);
+    ] as Array<[string, Partial<CapIn>, object]>, ([id, x, m]) => rej(cfg(id, x), m));
     expect(str(await caps.snapshot())).not.toContain("priv-k");
 
     const def = await cfg("def", { defaults: { format: "png", quality: "high", background: "transparent", complexity: "high" } });
-    expect(def.defaults).toMatchObject({ quality: "high", background: "transparent", complexity: "high" });
-    const [old, sun, goo] = [
-      await cfg("old", { modelId: "gpt-image-1.5" }),
-      await cfg("sun", { modelId: SUN }),
-      await cfg("goo", { adapter: "gemini-image", modelId: NANO }),
-    ];
-    expect([old.formats.includes("gif"), sun.formats.includes("gif"), sun.formats.includes("svg"), goo.formats, goo.supportsEdit])
-      .toEqual([false, true, true, ["jpeg", "png"], true]);
+    mo(def.defaults, { quality: "high", background: "transparent", complexity: "high" });
+    const [old, sun, goo] = await Promise.all([
+      cfg("old", { modelId: "gpt-image-1.5" }), cfg("sun", { modelId: SUN }), cfg("goo", { adapter: "gemini-image", modelId: NANO }),
+    ]);
+    eq([old.formats.includes("gif"), sun.formats.includes("gif"), sun.formats.includes("svg"), goo.formats, goo.supportsEdit],
+      [false, true, true, ["jpeg", "png"], true]);
     await rejC(caps.resolve(goo.id, "image", "gif"), "unsupported_media_format");
     await expect(caps.configure({ ...img("f"), formats: ["gif"] } as CapIn)).rejects.toThrow("不支持的字段");
     await expect(caps.configure({ ...img("k"), apiKey: KEY } as CapIn)).rejects.toThrow("保密输入");
-    for (const baseUrl of ["file:///t", "https://u:p@e.com/v1", "https://e.com/v1?k=s", "https://e.com/v1#s", "bad"]) {
-      await rejS(cfg(`u-${baseUrl}`, { baseUrl }), 400);
-    }
+    await runSeq(["file:///t", "https://u:p@e.com/v1", "https://e.com/v1?k=s", "https://e.com/v1#s", "bad"], (baseUrl) =>
+      rejS(cfg(`u-${baseUrl}`, { baseUrl }), 400));
 
     const ca = {
       auth: { type: "none" as const },
@@ -127,11 +131,9 @@ describe("media capability registry & direct Flow HTTP", () => {
       modelId: "nm", imageProfile: PNG_PROF, customAdapter: ca,
     };
     const free = await caps.configure(freeIn);
-    expect([await caps.apiKey(free.connectionId), await chk(free.id), vi.mocked(http).mock.calls.length])
-      .toEqual(["", "unverified", 0]);
-    for (const [id, gen] of [["xo", { path: "https://x.ex/g", body: {} }], ["xs", { path: "g", body: { api_key: "s" } }]] as const) {
-      await rej(caps.configure({ ...freeIn, commandId: id, customAdapter: { ...ca, generate: gen } }), inv);
-    }
+    eq([await caps.apiKey(free.connectionId), await chk(free.id), vi.mocked(http).mock.calls.length], ["", "unverified", 0]);
+    await runSeq([["xo", { path: "https://x.ex/g", body: {} }], ["xs", { path: "g", body: { api_key: "s" } }]] as const, ([id, gen]) =>
+      rej(caps.configure({ ...freeIn, commandId: id, customAdapter: { ...ca, generate: gen } }), inv));
 
     const f2 = await fx();
     const leg = await f2.cfg("leg");
@@ -144,8 +146,8 @@ describe("media capability registry & direct Flow HTTP", () => {
     }, BG);
     await f2.caps.initialize();
     const rest = (await f2.caps.snapshot()).capabilities[0]!;
-    expect(rest).toMatchObject({ connectionId: leg.connectionId, allowTaskGeneration: true, defaults: { format: "png", quality: "auto" } });
-    expect([rest.formats.includes("gif"), await f2.caps.apiKey(rest.connectionId)]).toEqual([true, KEY]);
+    mo(rest, { connectionId: leg.connectionId, allowTaskGeneration: true, defaults: { format: "png", quality: "auto" } });
+    eq([rest.formats.includes("gif"), await f2.caps.apiKey(rest.connectionId)], [true, KEY]);
   });
 
   it("routes by preferences, params, rules & required defaults, sharing connections", async () => {
@@ -155,34 +157,33 @@ describe("media capability registry & direct Flow HTTP", () => {
     const det = await cfg("det", { modelId: SUN, isDefault: true, ...tg });
     const fast = await cfg("fast", tg);
     const goo = await cfg("goo", { adapter: "gemini-image", modelId: NANO, ...tg });
-    expect([det.connectionId === fast.connectionId, (await caps.snapshot()).connections.length]).toEqual([true, 2]);
+    eq([det.connectionId === fast.connectionId, (await caps.snapshot()).connections.length], [true, 2]);
     await auth(det.id);
     await auth(goo.id);
-    const routes: Array<[Parameters<typeof resId>, string]> = [
+    await runSeq([
       [[undefined, "image", undefined, { preference: "speed" }], fast.id],
       [[undefined, "image", undefined, { parameters: { size: "4K" } }], goo.id],
       [[undefined, "image", undefined, { preference: "quality", parameters: { background: "transparent" } }], det.id],
       [[undefined, "image", "gif"], det.id],
-    ];
-    for (const [args, want] of routes) expect(await resId(...args)).toBe(want);
+    ] as Array<[Parameters<typeof resId>, string]>, async ([args, want]) => is(await resId(...args), want));
 
     const b = await caps.routingSettings();
     const rule = { id: "p", name: "海报", capabilityId: goo.id, enabled: true, keywords: ["海报"] };
     const cmd = { commandId: "p", expectedRevision: b.revision, settings: { ...b.settings, rules: [rule] } };
     const saved = await caps.configureRouting(cmd);
-    expect([
+    eq([
       await resId(undefined, "image", undefined, { prompt: "做海报" }),
       await resId(det.id, "image", undefined, { prompt: "做海报" }),
       (await caps.configureRouting(cmd)).settings,
-    ]).toEqual([goo.id, det.id, saved.settings]);
+    ], [goo.id, det.id, saved.settings]);
     await rejC(caps.configureRouting({ ...cmd, commandId: "stale" }), "capability_revision_conflict");
 
     const rDet = await rev(det.id);
-    expect([
+    eq([
       (await caps.setEnabled(det.id, false, rDet, "dis")).status,
       (await caps.setEnabled(det.id, false, rDet, "dis")).status,
       await resId(undefined, "image"),
-    ]).toEqual(["disabled", "disabled", fast.id]);
+    ], ["disabled", "disabled", fast.id]);
     await rejC(caps.resolve(det.id, "image"), "media_capability_disabled");
 
     const fR = await fx();
@@ -198,10 +199,8 @@ describe("media capability registry & direct Flow HTTP", () => {
       defaults: { format: "png", custom: { steps: 18, seed: 1 } },
     });
     await fR.auth(rc.id);
-    expect([
-      await fR.resId(undefined, "image", undefined, { parameters: { custom: { seed: 7 } } }),
-      await fR.resId(undefined, "image", undefined, {}),
-    ]).toEqual([rc.id, rc.id]);
+    eq([await fR.resId(undefined, "image", undefined, { parameters: { custom: { seed: 7 } } }), await fR.resId(undefined, "image", undefined, {})],
+      [rc.id, rc.id]);
   });
 
   it("reuses provider keys, isolates origin/OAuth, dedups, persists & retries cleanup", async () => {
@@ -216,38 +215,38 @@ describe("media capability registry & direct Flow HTTP", () => {
     await f.creds.modify("api-img", async () => makeApiKeyCred(KEY, { KULO_API_KEY_ORIGIN: "https://one.example" }));
 
     const ref = await f.cfg("ref", { baseUrl: o1, ...cp });
-    expect([await c.apiKey(ref.connectionId), (await f.creds.list()).length]).toEqual([KEY, 1]);
+    eq([await c.apiKey(ref.connectionId), (await f.creds.list()).length], [KEY, 1]);
     await rej(f.reqIn(ref.id), { status: 409, code: "capability_credential_source_conflict" });
 
     const sib = await f.cfg("sib", { baseUrl: o1 });
     await f.auth(sib.id, "c-a", "sib-k");
     const ind = await f.cfg("nk", { id: ref.id, expectedRevision: await f.rev(ref.id), baseUrl: o1, credentialProviderId: null });
-    expect([ind.connectionId !== sib.connectionId, ind.status]).toEqual([true, "needs_auth"]);
+    eq([ind.connectionId !== sib.connectionId, ind.status], [true, "needs_auth"]);
     await f.auth(ind.id, "c-a", "own-k");
     const ren = await f.cfg("ren", { id: ind.id, expectedRevision: await f.rev(ind.id), name: "R", baseUrl: o1 });
-    expect([ren.connectionId, await c.apiKey(ren.connectionId), await c.apiKey(sib.connectionId)]).toEqual([ind.connectionId, "own-k", "sib-k"]);
+    eq([ren.connectionId, await c.apiKey(ren.connectionId), await c.apiKey(sib.connectionId)], [ind.connectionId, "own-k", "sib-k"]);
     expect(str(await f.h.snapshot(KuloCapabilitiesDoc, BG))).not.toMatch(new RegExp(`${KEY}|own-k`));
 
     const unav = "capability_provider_credential_unavailable";
     const ref2 = await f.cfg("r2", { baseUrl: o1, ...cp });
     mgr.syncProviders(mCfg(o2), {});
     await rejC(c.apiKey(ref2.connectionId), "media_credential_missing");
-    for (const [id, baseUrl] of [["d1", o1], ["d2", o2]] as const) await rejC(f.cfg(id, { baseUrl, ...cp }), unav);
+    await runSeq([["d1", o1], ["d2", o2]] as const, ([id, baseUrl]) => rejC(f.cfg(id, { baseUrl, ...cp }), unav));
     mgr.syncProviders(mCfg(o1), {});
     await f.creds.modify("api-img", async () => makeOAuthCred("a", "r", Date.now() + 60_000));
     await rejC(c.apiKey(ref2.connectionId), "media_credential_missing");
     await rejC(f.cfg("oa", { baseUrl: o1, ...cp }), unav);
     await c.remove(ref2.id, await f.rev(ref2.id), "rm-r2");
-    expect((await f.creds.read("api-img"))?.type).toBe("oauth");
+    is((await f.creds.read("api-img"))?.type, "oauth");
 
     let now = 1000;
     const fd = await fx({ sqlite: true, now: () => now });
     const cd = fd.caps;
     const inp = img("once");
     const [a, b] = await Promise.all([cd.configure(inp), cd.configure(inp)]);
-    expect(b.id).toBe(a.id);
+    is(b.id, a.id);
     const req = await fd.reqIn(a.id);
-    expect([(await fd.reqIn(a.id)).id, await cd.listInputs(), await cd.listInputs("c-b")]).toEqual([req.id, [], []]);
+    eq([(await fd.reqIn(a.id)).id, await cd.listInputs(), await cd.listInputs("c-b")], [req.id, [], []]);
     await rejS(fd.subIn(req.id, "c-b"), 403);
     await fd.subIn(req.id);
     await fd.subIn(req.id, "c-a", { secret: "replay" });
@@ -259,14 +258,14 @@ describe("media capability registry & direct Flow HTTP", () => {
     await fd.close();
     const re = await fx({ dir: fd.dir });
     const cr = re.caps;
-    expect([await cr.snapshot(), await cr.apiKey(a.connectionId), (await cr.configure(inp)).id]).toEqual([snap0, KEY, a.id]);
+    eq([await cr.snapshot(), await cr.apiKey(a.connectionId), (await cr.configure(inp)).id], [snap0, KEY, a.id]);
     await rej(cr.configure({ ...inp, name: "diff" }), { status: 409, code: "capability_command_conflict" });
 
     const c2 = await re.cfg("s2", { modelId: "gpt-image-1.5" });
     const oldIn = await re.reqIn(a.id);
     await rejS(re.cfg("st", { id: a.id, expectedRevision: a.revision, baseUrl: o2 }), 409);
     const chg = await re.cfg("co", { id: a.id, expectedRevision: await re.rev(a.id), baseUrl: o2 });
-    expect([chg.status, await cr.apiKey(c2.connectionId)]).toEqual(["needs_auth", KEY]);
+    eq([chg.status, await cr.apiKey(c2.connectionId)], ["needs_auth", KEY]);
     await rejS(re.subIn(oldIn.id, "c-a", { secret: "s" }), 409);
     await cr.remove(chg.id, chg.revision, "rm-c");
     const c2r = await re.rev(c2.id);
@@ -274,7 +273,7 @@ describe("media capability registry & direct Flow HTTP", () => {
     vi.spyOn(re.creds, "delete").mockRejectedValueOnce(new Error("fail")).mockImplementation(del);
     await rejC(cr.remove(c2.id, c2r, "rm-l"), "capability_cleanup_pending");
     await expect(cr.remove(c2.id, c2r, "rm-l")).resolves.toMatchObject({ capabilities: [], connections: [] });
-    expect(await re.creds.list()).toEqual([]);
+    eq(await re.creds.list(), []);
   });
 
   it("checks metadata, origin binding, Flow browser sessions, Vertex healing & direct HTTP", async () => {
@@ -283,7 +282,7 @@ describe("media capability registry & direct Flow HTTP", () => {
     const mockHttp = (b: string, status = 200) => vi.mocked(f.http).mockResolvedValueOnce(new Response(b, { status }));
     const cap = await f.cfg("meta");
     await f.auth(cap.id);
-    expect(await chk(cap.id)).toBe("ready");
+    is(await chk(cap.id), "ready");
     expect(f.http).toHaveBeenCalledWith(
       `https://api.openai.com/v1/models/${FLARE}`,
       expect.objectContaining({ method: "GET", headers: { Authorization: `Bearer ${KEY}` }, redirect: "error" }),
@@ -292,26 +291,26 @@ describe("media capability registry & direct Flow HTTP", () => {
     const goo = await f.cfg("mg", { adapter: "gemini-image", modelId: NANO });
     await f.auth(goo.id);
     mockHttp(str({ name: `models/${NANO}` }));
-    expect(await chk(goo.id)).toBe("ready");
+    is(await chk(goo.id), "ready");
     expect(f.http).toHaveBeenLastCalledWith(
       `https://generativelanguage.googleapis.com/v1beta/models/${NANO}`,
       expect.objectContaining({ headers: { "x-goog-api-key": KEY } }),
     );
 
     mockHttp("no", 404);
-    expect([await chk(cap.id), await f.resId(cap.id, "image")]).toEqual(["unverified", cap.id]);
+    eq([await chk(cap.id), await f.resId(cap.id, "image")], ["unverified", cap.id]);
     vi.mocked(f.http).mockRejectedValueOnce(new Error(`leak ${KEY}`));
     const err = await c.check(cap.id);
-    expect([err.status, str(err).includes(KEY)]).toEqual(["error", false]);
+    eq([err.status, str(err).includes(KEY)], ["error", false]);
     await rejC(c.resolve(cap.id, "image"), "media_capability_error");
     mockHttp("no", 401);
-    expect(await chk(cap.id)).toBe("needs_auth");
+    is(await chk(cap.id), "needs_auth");
 
     await rejC(c.apiKey(cap.connectionId, "https://other.example"), "media_connection_changed");
     const cRef = (await f.h.snapshot(KuloCapabilitiesDoc, BG))!.connections[cap.connectionId]!.credentialRef!;
     await f.creds.modify(cRef, async () => makeApiKeyCred(KEY, { KULO_API_KEY_ORIGIN: "https://other.example" }));
     await rejC(c.apiKey(cap.connectionId), "media_credential_missing");
-    expect(await chk(cap.id)).toBe("needs_auth");
+    is(await chk(cap.id), "needs_auth");
 
     let loggedIn = false;
     let now = 1000;
@@ -320,20 +319,19 @@ describe("media capability registry & direct Flow HTTP", () => {
     }));
     const ff = await fx({ browser: brw, now: () => now });
     const fc = ff.caps;
-    const flowErrs: Array<[() => void, CapIn, string]> = [
+    await runSeq([
       [() => {}, flowIn("fm", { browserEnvId: "miss" }), "browser_device_offline"],
-      [() => { ff.envs[0]!.capabilities = []; }, flowIn("fi"), "browser_dependency_missing"],
-      [() => { ff.envs[0]!.capabilities = ["flow-browser"]; }, flowIn("fo"), "browser_device_offline"],
-    ];
-    for (const [prep, req, code] of flowErrs) {
+      [() => void (ff.envs[0]!.capabilities = []), flowIn("fi"), "browser_dependency_missing"],
+      [() => void (ff.envs[0]!.capabilities = ["flow-browser"]), flowIn("fo"), "browser_device_offline"],
+    ] as Array<[() => void, CapIn, string]>, async ([prep, req, code]) => {
       prep();
-      if (req.commandId === "fo") ff.envs[0]!.online = false;
+      req.commandId === "fo" && (ff.envs[0]!.online = false);
       await rejC(fc.configure(req), code);
-    }
+    });
     ff.envs[0]!.online = true;
 
     const fl = await fc.configure(flowIn("flow", { allowTaskGeneration: true }));
-    expect(fl).toMatchObject({ kind: "video", formats: ["mp4"], status: "unverified" });
+    mo(fl, { kind: "video", formats: ["mp4"], status: "unverified" });
     await rejC(fc.apiKey(fl.connectionId), "browser_has_no_api_key");
     await rejS(ff.reqIn(fl.id, "secret"), 400);
     const bi = await ff.reqIn(fl.id, "browser");
@@ -341,22 +339,22 @@ describe("media capability registry & direct Flow HTTP", () => {
     await rejC(ff.subIn(bi.id, "c-a", {}), "browser_login_pending");
     loggedIn = true;
     await ff.subIn(bi.id, "c-a", {});
-    expect((await fc.resolve(fl.id, "video")).capability.status).toBe("ready");
+    is((await fc.resolve(fl.id, "video")).capability.status, "ready");
     const bx = await ff.reqIn(fl.id, "browser");
     now = bx.expiresAt + 1;
     await rejC(ff.subIn(bx.id, "c-a", {}), "capability_input_expired");
 
-    for (const cached of ["needs_auth", "offline"] as const) {
+    await runSeq(["needs_auth", "offline"] as const, async (cached) => {
       loggedIn = cached === "offline";
       ff.envs[0]!.online = cached !== "offline";
-      expect(await ff.chk(fl.id)).toBe(cached);
+      is(await ff.chk(fl.id), cached);
       loggedIn = true;
       ff.envs[0]!.online = true;
-      expect((await fc.resolve(undefined, "video", "mp4", { prompt: "v" })).capability.status).toBe("ready");
-    }
+      is((await fc.resolve(undefined, "video", "mp4", { prompt: "v" })).capability.status, "ready");
+    });
     ff.envs[0]!.online = false;
     await rejC(fc.resolve(fl.id, "video"), "media_capability_offline");
-    expect((await fc.setEnabled(fl.id, false, await ff.rev(fl.id), "do")).status).toBe("disabled");
+    is((await fc.setEnabled(fl.id, false, await ff.rev(fl.id), "do")).status, "disabled");
 
     const fR = await fx({ browser: vi.fn(async (_e, r) => ({ status: "needs_review" as const, profileRef: r.profileRef })) });
     const rv = await fR.caps.configure(flowIn("fr", { modelId: "Veo 3.1 - Quality" }));
@@ -367,7 +365,7 @@ describe("media capability registry & direct Flow HTTP", () => {
     });
     const vUrl = `${VTX}/v1/projects/demo-proj/locations/global`;
     const vc = await fv.cfg("v", { adapter: "vertex-image", modelId: `publishers/google/models/${NANO}`, baseUrl: vUrl, credentialProviderId: "api-v" });
-    expect([vc.modelId, await fv.chk(vc.id), vi.mocked(fv.http).mock.calls.length]).toEqual([NANO, "unverified", 0]);
+    eq([vc.modelId, await fv.chk(vc.id), vi.mocked(fv.http).mock.calls.length], [NANO, "unverified", 0]);
     const baseCap = { kind: "image" as const, enabled: true, isDefault: false, allowTaskGeneration: true, maxOutputs: 1, revision: 1, createdAt: 1, updatedAt: 1 };
     const cusA = {
       auth: { type: "api-key" as const, header: "x-goog-api-key" },
@@ -395,9 +393,9 @@ describe("media capability registry & direct Flow HTTP", () => {
       baseUrl: VTX, vertexProject: "demo-proj", vertexLocation: "global", models: [],
     }]);
     const vs = await fv.caps.snapshot();
-    expect(vs.connections.find((x) => x.id === vId)).toMatchObject({ adapter: "vertex-image", baseUrl: vUrl });
-    expect(vs.capabilities.find((x) => x.id === "cv")).toMatchObject({ modelId: NANO, status: "unverified" });
-    expect(vs.connections.find((x) => x.id === "cus-v")?.baseUrl).toBe(`${VTX}/v1beta`);
+    mo(vs.connections.find((x) => x.id === vId), { adapter: "vertex-image", baseUrl: vUrl });
+    mo(vs.capabilities.find((x) => x.id === "cv"), { modelId: NANO, status: "unverified" });
+    is(vs.connections.find((x) => x.id === "cus-v")?.baseUrl, `${VTX}/v1beta`);
 
     const hf = await createHubFixture({
       prefix: "kulo-fl-", http: true,
@@ -410,7 +408,7 @@ describe("media capability registry & direct Flow HTTP", () => {
     const r = await hf.api!.post<{ capability: { allowTaskGeneration: boolean }; input?: object }>(
       "/api/capabilities/flow", { clientId: "tab", envId: "mac-local", commandId: "df-1" },
     );
-    expect([r.status, r.data.capability.allowTaskGeneration, bSpy.mock.calls.length > 0]).toEqual([200, true, true]);
-    expect(r.data.input).toMatchObject({ kind: "browser", envId: "mac-local" });
+    eq([r.status, r.data.capability.allowTaskGeneration, bSpy.mock.calls.length > 0], [200, true, true]);
+    mo(r.data.input, { kind: "browser", envId: "mac-local" });
   });
 });

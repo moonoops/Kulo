@@ -6,34 +6,49 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Connection, localDaemon, RemoteExecutionEnv } from "@earendil-works/pi-env";
 import { buildWorkerSandboxProfile as sbProf, EnvManager, KuloEnvAgent, startDevicePeer as startPeer } from "@kulo/env";
 import { createWorkerSandbox as mkSb } from "../packages/env/src/isolation.js";
-import { ProjectDirectoryRegistry as ProjReg } from "../packages/env/src/project-directories.js";
+import { ProjectDirectoryRegistry as ProjReg, ProjectDirectoryUnavailableError as DirUnavail } from "../packages/env/src/project-directories.js";
 import type { EnvNodeDescriptor as EnvDesc, EnvToHubControlMessage as EnvMsg, HubToEnvControlMessage as HubMsg } from "@kulo/protocol";
 import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applicationProtectedPaths as appPrivPaths, defaultProtectedPaths as defPrivPaths, isApplicationPrivatePath as isAppPriv } from "../packages/env/src/isolation.js";
 import { buildLinuxSandboxArguments as linuxArgs, buildLinuxSeccompFilter as seccomp, isRestrictedLinuxProxyAddress as isPrivProxy } from "../packages/env/src/isolation-linux.js";
 import { buildWindowsSandboxPolicy as winPol, cleanupWindowsSandboxCommand as winClean, createWindowsSandboxCommand as winCmd, createWindowsSandboxSetupCommand as winSetup, type WindowsSandboxOptions as WinSbOpts } from "../packages/env/src/isolation-windows.js";
-import { ProjectDirectoryUnavailableError as DirUnavail } from "../packages/env/src/project-directories.js";
 import { cleanSupervisedExecution as cleanSup, cleanupRecordedExecutions as cleanRecs, processFingerprint as fp, supervisedCommand as supCmd } from "../packages/env/src/worker-supervisor.js";
 import { isOrchestratorComputerEnvUsable as isUsable, resolveOrchestratorDefaultCwd as resolveCwd, selectOrchestratorDefaultEnv as selectDefaultEnv } from "../packages/hub/src/env-routing-policy.js";
 import { makeEnvDescriptor as mkEnvDesc, makePeerConfig as mkPeerCfg } from "./helpers/domain-fixtures.js";
 import { connectWsClient as wsConn, createMockHttpServer as mockHttp, listenServer as listen, startEnvAgent as startAgent, waitWsClosed as waitClosed } from "./helpers/net-ws-harness.js";
 import { createDeferred, readJson, registerCleanup as onClean, stubEnv, useTempDir as tmpDir, waitFor, writeFile, writeJson, writeTree } from "./helpers/temp-env.js";
 
-const ctx = BACKGROUND_CONTEXT;
-const j = path.join;
-const darwin = process.platform === "darwin";
+type RegMsg = Extract<EnvMsg, { type: "env.register" }>;
+type ExecEnv = Pick<RemoteExecutionEnv, "exec" | "writeFile" | "readTextFile">;
+const [j, js, darwin] = [path.join, JSON.stringify, process.platform === "darwin"];
+const [eq, is, mo] = [
+  (a: unknown, b: unknown, m?: string) => expect(a, m).toEqual(b),
+  (a: unknown, b: unknown, m?: string) => expect(a, m).toBe(b),
+  (a: unknown, b: object, m?: string) => expect(a, m).toMatchObject(b),
+];
+const [thr, noThr, rej] = [
+  (fn: () => unknown, e: unknown) => expect(fn).toThrow(e as never),
+  (fn: () => unknown) => expect(fn).not.toThrow(),
+  (p: Promise<unknown>, e: unknown) => (typeof e === "string" || e instanceof RegExp ? expect(p).rejects.toThrow(e) : expect(p).rejects.toMatchObject(e as object)),
+];
+const runSeq = async <T>(xs: readonly T[], fn: (x: T) => Promise<unknown>) => {
+  for (const x of xs) {
+    await fn(x);
+  }
+};
+const boom = (m: unknown): never => {
+  throw m instanceof Error ? m : new Error(String(m));
+};
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const readTxt = (p: string) => fs.readFileSync(p, "utf8");
 const exists = (p: string) => fs.existsSync(p);
 const mkd = (p: string) => fs.mkdirSync(p, { recursive: true });
 const closeSrv = (s: { close(cb: () => void): void }) => new Promise<void>((r) => s.close(() => r()));
-type RegMsg = Extract<EnvMsg, { type: "env.register" }>;
-type ExecEnv = Pick<RemoteExecutionEnv, "exec" | "writeFile" | "readTextFile">;
 
 afterEach(() => {
   vi.useRealTimers();
@@ -54,7 +69,9 @@ function killPid(pid: number) {
   try {
     process.kill(pid, "SIGKILL");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+    if ((e as NodeJS.ErrnoException).code !== "ESRCH") {
+      throw e;
+    }
   }
 }
 
@@ -86,10 +103,7 @@ async function execRun(env: Pick<ExecEnv, "exec">, cmd: string | readonly string
   let [stdout, stderr] = ["", ""];
   const result = await env.exec(cmd, {
     ...(timeout ? { timeout } : {}),
-    onOutput(c, _x, { stream }) {
-      if (stream === "stderr") stderr += c;
-      else stdout += c;
-    },
+    onOutput: (c, _x, { stream }) => (stream === "stderr" ? (stderr += c) : (stdout += c)),
   }, ctx);
   return { result, stdout, stderr, output: stdout + stderr, exitCode: result.ok ? result.value.exitCode : -1 };
 }
@@ -108,23 +122,16 @@ async function openWsSrv(onConn: (ws: WebSocket) => void, port = 0) {
   const wss = new WebSocketServer({ server: srv });
   wss.on("connection", onConn);
   const bound = await listen(srv, port);
-  onClean(() => {
-    for (const s of wss.clients) s.terminate();
-    return closeSrv(wss);
-  });
+  onClean(() => (wss.clients.forEach((s) => s.terminate()), closeSrv(wss)));
   return { port: bound, url: `ws://127.0.0.1:${bound}` };
 }
 
 async function startEnvWs(envTokens: Record<string, string>, opts: Partial<ConstructorParameters<typeof EnvManager>[0]> = {}) {
   const mgr = await openMgr({ enableLocal: false, envTokens, workerEnvIds: Object.keys(envTokens), ...opts });
   const sockets: WebSocket[] = [];
-  const { port, url } = await openWsSrv((ws) => {
-    sockets.push(ws);
-    mgr.handleEnvWebSocket(ws);
-  });
+  const { port, url } = await openWsSrv((ws) => (sockets.push(ws), mgr.handleEnvWebSocket(ws)));
   const desc = (id: string) => mgr.getEnvDescriptor(id);
-  const waitOnline = (id: string, online: boolean, timeoutMs = 3_000) =>
-    waitFor(() => desc(id)?.online === online, { timeoutMs, intervalMs: 20 });
+  const waitOnline = (id: string, online: boolean, timeoutMs = 3_000) => waitFor(() => desc(id)?.online === online, { timeoutMs, intervalMs: 20 });
   const regMsg = (p: Partial<RegMsg> = {}): RegMsg => ({
     type: "env.register", envId: "phone", token: "phone-tok", name: "Android",
     platform: "android", arch: "arm64", rootDir: "", executionKind: "native-device", capabilities: ["android-device"], ...p,
@@ -132,7 +139,7 @@ async function startEnvWs(envTokens: Record<string, string>, opts: Partial<Const
   const connect = async (p: Partial<RegMsg> = {}, suffix = "") => {
     const cli = await wsConn<HubMsg>(url + suffix);
     cli.send(regMsg(p));
-    expect(await cli.nextJson()).toEqual({ type: "hub.registered", envId: p.envId ?? "phone" });
+    eq(await cli.nextJson(), { type: "hub.registered", envId: p.envId ?? "phone" });
     return cli;
   };
   const expectClose = async (p: Partial<RegMsg>, suffix = "") => {
@@ -155,23 +162,15 @@ async function startProxy(targetPort: number) {
   const srv = net.createServer((c) => {
     const u = net.connect(targetPort, "127.0.0.1");
     let dead = false;
-    for (const [a, b] of [[c, u], [u, c]] as const) {
+    ([[c, u], [u, c]] as const).forEach(([a, b]) => {
       a.on("data", (d) => !dead && !b.destroyed && b.write(d));
       a.on("end", () => !dead && !b.destroyed && b.end());
       a.on("error", () => !dead && b.destroy());
-    }
-    tunnels.push({
-      u,
-      drop() {
-        dead = true;
-        u.destroy();
-      },
     });
+    tunnels.push({ u, drop: () => ((dead = true), u.destroy()) });
   });
   const port = await listen(srv);
-  onClean(() => {
-    for (const t of tunnels) t.u.destroy();
-  });
+  onClean(() => tunnels.forEach((t) => t.u.destroy()));
   return { port, tunnels };
 }
 
@@ -202,29 +201,27 @@ describe("Worker Env isolation", () => {
       "process.stdout.write(fs.readFileSync('rt.txt','utf8'));",
     ].join("\n");
     const rt = await run(["node", "-e", nodeCheck, f.secretPath, outside]);
-    expect([rt.exitCode, rt.output, readTxt(j(f.wsDir, "rt.txt")), exists(outside), readTxt(f.secretPath)])
-      .toEqual([0, "ok", "ok", false, S]);
-    expect([await wOk(env, "shared.txt", "shared"), await rVal(env, "shared.txt")]).toEqual([true, { ok: true, value: "shared" }]);
-    expect(await rVal(env, f.secretPath)).toMatchObject({ ok: false, error: { code: "permission_denied" } });
+    eq([rt.exitCode, rt.output, readTxt(j(f.wsDir, "rt.txt")), exists(outside), readTxt(f.secretPath)], [0, "ok", "ok", false, S]);
+    eq([await wOk(env, "shared.txt", "shared"), await rVal(env, "shared.txt")], [true, { ok: true, value: "shared" }]);
+    mo(await rVal(env, f.secretPath), { ok: false, error: { code: "permission_denied" } });
     const dataAlias = `/System/Volumes/Data${f.secretPath}`;
-    if (exists(dataAlias)) expect(await rOk(env, dataAlias)).toBe(false);
+    if (exists(dataAlias)) {
+      is(await rOk(env, dataAlias), false);
+    }
     fs.symlinkSync(f.secretPath, j(f.wsDir, "priv-link"));
-    expect(await rOk(env, "priv-link")).toBe(false);
+    is(await rOk(env, "priv-link"), false);
     const [cat, envOut, psOut] = [await run(["/bin/cat", f.secretPath]), await run(["/usr/bin/env"]), await run(["/bin/ps", "-p", String(process.pid)])];
-    expect([cat.result.ok && cat.exitCode !== 0, cat.output.includes(S), envOut.exitCode, psOut.exitCode !== 0, psOut.output.includes("router-canary")])
-      .toEqual([true, false, 0, true, false]);
+    eq([cat.result.ok && cat.exitCode !== 0, cat.output.includes(S), envOut.exitCode, psOut.exitCode !== 0, psOut.output.includes("router-canary")], [true, false, 0, true, false]);
     expect(envOut.output).not.toMatch(/router-canary|hub-canary|SSH_AUTH_SOCK|KULO_HINDSIGHT|KULO_AUTH_TOKEN/);
-    expect(await wOk(env, j(f.scratchDir, "notes.txt"), "scratch")).toBe(true);
+    is(await wOk(env, j(f.scratchDir, "notes.txt"), "scratch"), true);
     const f2 = envFix();
     const toAlias = (p: string) => p.replace(/^\/private\/var\//, "/var/");
     const [aWs, aSc] = [toAlias(f2.wsDir), toAlias(f2.scratchDir)];
     const { env: aEnv } = await openLocalEnv(f2, { rootDir: toAlias(f2.rootDir), wsDir: aWs, scratchDir: aSc });
-    expect([
-      (await aEnv.createDir(aWs, { recursive: true }, ctx)).ok,
-      (await aEnv.createDir(aSc, { recursive: true }, ctx)).ok,
-      await wOk(aEnv, j(aWs, "shared.txt"), "shared"),
-      await rOk(aEnv, toAlias(f2.secretPath)),
-    ]).toEqual([true, true, true, false]);
+    eq(
+      [(await aEnv.createDir(aWs, { recursive: true }, ctx)).ok, (await aEnv.createDir(aSc, { recursive: true }, ctx)).ok, await wOk(aEnv, j(aWs, "shared.txt"), "shared"), await rOk(aEnv, toAlias(f2.secretPath))],
+      [true, true, true, false],
+    );
   });
 
   it.skipIf(!darwin)("denies nested private paths, dynamic protect & renames", async () => {
@@ -233,28 +230,27 @@ describe("Worker Env isolation", () => {
     writeFile(nestedPriv, "nested-secret");
     fs.mkdirSync(privId);
     const { mgr: m1, env: e1 } = await openLocalEnv(f, { protectedPaths: [f.stateDir, nestedPriv, privId] });
-    expect([await wOk(e1, "ok.txt", "ok"), await rOk(e1, nestedPriv), await wOk(e1, nestedPriv, "x")]).toEqual([true, false, false]);
-    expect(() => wEnv(m1, "local", j(privId, "sub"))).toThrow("protected Hub data");
+    eq([await wOk(e1, "ok.txt", "ok"), await rOk(e1, nestedPriv), await wOk(e1, nestedPriv, "x")], [true, false, false]);
+    thr(() => wEnv(m1, "local", j(privId, "sub")), "protected Hub data");
     const f2 = envFix();
     const rtDir = j(f2.wsDir, "runtime");
     const rtFile = j(rtDir, "main.js");
     writeFile(rtFile, "rt-canary");
     const { mgr: m2, env: orig } = await openLocalEnv(f2);
-    expect(await rOk(orig, rtFile)).toBe(true);
+    is(await rOk(orig, rtFile), true);
     m2.protectPaths([rtDir, path.dirname(localDaemon())]);
-    expect(await rOk(orig, rtFile)).toBe(false);
+    is(await rOk(orig, rtFile), false);
     const upd = wEnv(m2, "local", f2.wsDir);
-    expect([await rOk(upd, rtFile), await wOk(upd, rtFile, "x"), await rOk(upd, f2.secretPath), await wOk(upd, "s.txt", "ok")])
-      .toEqual([false, false, false, true]);
+    eq([await rOk(upd, rtFile), await wOk(upd, rtFile, "x"), await rOk(upd, f2.secretPath), await wOk(upd, "s.txt", "ok")], [false, false, false, true]);
     m2.protectPaths([]);
     m2.protectPaths([rtDir]);
-    expect([await rVal(upd, "s.txt"), await rOk(upd, rtFile)]).toEqual([{ ok: true, value: "ok" }, false]);
+    eq([await rVal(upd, "s.txt"), await rOk(upd, rtFile)], [{ ok: true, value: "ok" }, false]);
     const exe = j(rtDir, "tool");
     writeFile(exe, "rt-canary");
     const prof = sbProf({ writablePaths: [f2.wsDir], executable: exe, protectedPaths: [rtDir], workspaceRoot: f2.rootDir });
     const moved = j(f2.wsDir, "moved");
     const mv = runSb(prof, "/bin/mv", [rtDir, moved]);
-    expect([mv.status !== 0, readTxt(exe), exists(moved)]).toEqual([true, "rt-canary", false]);
+    eq([mv.status !== 0, readTxt(exe), exists(moved)], [true, "rt-canary", false]);
   });
 
   it.skipIf(!darwin)("blocks sysctl procargs & provides dev PORT", async () => {
@@ -271,15 +267,17 @@ describe("Worker Env isolation", () => {
     await once(victim, "spawn");
     onClean(async () => {
       victim.kill("SIGTERM");
-      if (victim.exitCode === null) await once(victim, "exit");
+      if (victim.exitCode === null) {
+        await once(victim, "exit");
+      }
     });
     const ctrl = spawnSync(exe1, [String(victim.pid)], { encoding: "utf8" });
-    expect([ctrl.status, ctrl.stdout.includes("v=1")]).toEqual([0, true]);
+    eq([ctrl.status, ctrl.stdout.includes("v=1")], [0, true]);
     const { env } = await openLocalEnv(f);
-    for (const args of [[String(victim.pid)], [String(victim.pid), "legacy"]]) {
+    await runSeq([[String(victim.pid)], [String(victim.pid), "legacy"]], async (args) => {
       const p = await execRun(env, [exe1, ...args]);
-      expect([p.exitCode, p.output.includes("r=-1"), p.output.includes("v=0")]).toEqual([0, true, true]);
-    }
+      eq([p.exitCode, p.output.includes("r=-1"), p.output.includes("v=0")], [0, true, true]);
+    });
     const exe2 = compileC(f.wsDir, "dport", [
       "#include <arpa/inet.h>", "#include <sys/socket.h>", "#include <unistd.h>",
       "#include <stdio.h>", "#include <stdlib.h>", "#include <errno.h>", "#include <string.h>",
@@ -291,36 +289,38 @@ describe("Worker Env isolation", () => {
       "for(int i=0;i<2;i++){int k=accept(fd,0,0);if(k<0)return 3;char b[4096];read(k,b,sizeof(b));write(k,r,strlen(r));close(k);}close(fd);return 0;}",
     ]);
     const extra = await execRun(env, [exe2, "0"]);
-    expect([extra.exitCode, extra.output.includes("OK")]).toEqual([0, true]);
+    eq([extra.exitCode, extra.output.includes("OK")], [0, true]);
     const ready = createDeferred<number>();
     const srv = env.exec([exe2], {
       timeout: 5,
       onOutput: (c) => {
         const m = /READY:(\d+)/.exec(c);
-        if (m) ready.resolve(Number(m[1]));
+        if (m) {
+          ready.resolve(Number(m[1]));
+        }
       },
     }, ctx);
-    const port = await Promise.race([ready.promise, srv.then((r) => { throw new Error(JSON.stringify(r)); })]);
-    expect(await (await fetch(`http://127.0.0.1:${port}/`)).text()).toBe("dev-canary");
+    const port = await Promise.race([ready.promise, srv.then((r) => boom(js(r)))]);
+    is(await (await fetch(`http://127.0.0.1:${port}/`)).text(), "dev-canary");
     const curl = await curlRun(env, "--noproxy", "*", "--max-time", "2", `http://127.0.0.1:${port}/`);
     const fin = await srv;
-    expect([curl.exitCode, curl.output, fin.ok && fin.value.exitCode === 0]).toEqual([0, "dev-canary", true]);
+    eq([curl.exitCode, curl.output, fin.ok && fin.value.exitCode === 0], [0, "dev-canary", true]);
   });
 
   it("rejects duplicate tokens, unknown & out-of-root envs", async () => {
     const f = envFix();
-    expect(() => new EnvManager({ envTokens: { one: "dup", two: "dup" } })).toThrow("unique node credential");
+    thr(() => new EnvManager({ envTokens: { one: "dup", two: "dup" } }), "unique node credential");
     const id = new EnvManager({ envTokens: { one: "static" } });
     id.setDeviceCredential("two", "paired");
-    expect(["static", "paired", "other"].map((t) => id.isNodeCredential(t))).toEqual([true, true, false]);
-    for (const t of ["static", "paired"]) expect(() => id.setDeviceCredential("three", t)).toThrow("Invalid device credential");
+    eq(["static", "paired", "other"].map((t) => id.isNodeCredential(t)), [true, true, false]);
+    ["static", "paired"].forEach((t) => thr(() => id.setDeviceCredential("three", t), "Invalid device credential"));
     const mgr = await openMgr({ localRootDir: f.rootDir });
-    expect(() => wEnv(mgr, "unknown", f.wsDir)).toThrow("not been approved");
+    thr(() => wEnv(mgr, "unknown", f.wsDir), "not been approved");
     if (darwin) {
-      expect(() => wEnv(mgr, "local", f.stateDir)).toThrow("outside");
-      expect(() => wEnv(mgr, "local", os.homedir())).toThrow("outside");
+      thr(() => wEnv(mgr, "local", f.stateDir), "outside");
+      thr(() => wEnv(mgr, "local", os.homedir()), "outside");
     } else {
-      expect(() => wEnv(mgr, "local", f.wsDir)).toThrow("OS isolation");
+      thr(() => wEnv(mgr, "local", f.wsDir), "OS isolation");
     }
   });
 
@@ -334,48 +334,49 @@ describe("Worker Env isolation", () => {
     };
     const [sockPath, launchdSock] = [j(mkPriv("kulo-sock-"), "dev.sock"), j(mkPriv("com.apple.launchd.kulo-test-"), "Listeners")];
     const tcp = await mockHttp({ "*": "local-dev" });
-    for (const [body, p] of [["unix-svc", sockPath], ["ssh-canary", launchdSock]] as const) {
+    await runSeq([["unix-svc", sockPath], ["ssh-canary", launchdSock]] as const, async ([body, p]) => {
       const s = http.createServer((_q, r) => r.end(body));
       await new Promise<void>((r) => s.listen(p, r));
       onClean(() => closeSrv(s));
-    }
+    });
     const { env } = await openLocalEnv(f);
-    for (const cmd of [
+    await runSeq([
       ["/sbin/ifconfig", "-aL"], ["/usr/sbin/arp", "-a", "-n"],
       ["/sbin/ping", "-c", "1", "-W", "500", "127.0.0.1"], ["/usr/sbin/netstat", "-anv", "-p", "tcp"],
-    ]) expect((await execRun(env, cmd, 5)).exitCode).toBe(0);
+    ], async (cmd) => is((await execRun(env, cmd, 5)).exitCode, 0));
     const tcpReq = await curlRun(env, "--noproxy", "*", "--show-error", "--max-time", "3", tcp.origin);
     const unixReq = await curlRun(env, "--max-time", "3", "--unix-socket", sockPath, "http://localhost/");
     const sshReq = await curlRun(env, "--max-time", "2", "--unix-socket", launchdSock, "http://localhost/");
     const sig = await env.exec(["/bin/kill", "-0", String(process.pid)], {}, ctx);
-    expect([tcpReq.exitCode, tcpReq.output, unixReq.exitCode, unixReq.output, sshReq.exitCode !== 0, sshReq.output.includes("ssh-canary"), (sig.ok ? sig.value.exitCode : 1) !== 0])
-      .toEqual([0, "local-dev", 0, "unix-svc", true, false, true]);
+    eq([tcpReq.exitCode, tcpReq.output, unixReq.exitCode, unixReq.output, sshReq.exitCode !== 0, sshReq.output.includes("ssh-canary"), (sig.ok ? sig.value.exitCode : 1) !== 0], [0, "local-dev", 0, "unix-svc", true, false, true]);
     const fWs = envFix();
     const host = await startEnvWs({ "iso-mac": "env-tok" }, { authToken: "mgmt-tok", getProtectedPaths: () => [fWs.stateDir] });
     const baseReg = { rootDir: fWs.rootDir, platform: "darwin", arch: "arm64", executionKind: undefined, capabilities: ["fs", "bash", "isolated"] };
-    expect((await host.expectClose({ ...baseReg, envId: "iso-mac", name: "iso-mac", token: "mgmt-tok" })).code).toBe(4001);
-    expect((await host.expectClose({ ...baseReg, envId: "other", name: "other", token: "env-tok" })).code).toBe(4001);
+    is((await host.expectClose({ ...baseReg, envId: "iso-mac", name: "iso-mac", token: "mgmt-tok" })).code, 4001);
+    is((await host.expectClose({ ...baseReg, envId: "other", name: "other", token: "env-tok" })).code, 4001);
     const agent = await startAgent({ hubUrl: host.url, envId: "iso-mac", rootDir: fWs.rootDir, authToken: "env-tok", reconnect: false });
-    expect(host.mgr.pickDefaultWorkerEnvId()).toBe("iso-mac");
+    is(host.mgr.pickDefaultWorkerEnvId(), "iso-mac");
     const rem = wEnv(host.mgr, "iso-mac", fWs.wsDir, { scratchDir: fWs.scratchDir });
-    expect([await wOk(rem, "s.txt", "ok"), await rOk(rem, fWs.secretPath)]).toEqual([true, false]);
+    eq([await wOk(rem, "s.txt", "ok"), await rOk(rem, fWs.secretPath)], [true, false]);
     fs.symlinkSync(fWs.secretPath, j(fWs.wsDir, "priv-link"));
-    expect(await rOk(rem, "priv-link")).toBe(false);
+    is(await rOk(rem, "priv-link"), false);
     await agent.stop();
     await host.waitOnline("iso-mac", false, 5_000);
-    expect(() => wEnv(host.mgr, "iso-mac", fWs.wsDir)).toThrow("offline");
+    thr(() => wEnv(host.mgr, "iso-mac", fWs.wsDir), "offline");
   });
 
   it("enforces macOS heredoc profile & read-only rules", async () => {
     const profile = sbProf({ executable: process.execPath, writablePaths: [], protectedPaths: [] });
     const writes = profile.split("\n").filter((r) => r.startsWith("(allow file-write"));
-    expect([profile.includes('(subpath "/private/var/tmp")'), profile.includes('(subpath "/private/tmp")')]).toEqual([false, false]);
-    for (const rule of [
+    eq([profile.includes('(subpath "/private/var/tmp")'), profile.includes('(subpath "/private/tmp")')], [false, false]);
+    [
       '(allow file-write-data (literal "/private/var/tmp"))',
       '(allow file-write-create (require-all (regex #"^/private/var/tmp/sh-thd-[0-9]+$") (vnode-type REGULAR-FILE)))',
       '(allow file-write-data file-write-unlink (regex #"^/private/var/tmp/sh-thd-[0-9]+$"))',
-    ]) expect(writes).toContain(rule);
-    if (!darwin) return;
+    ].forEach((rule) => expect(writes).toContain(rule));
+    if (!darwin) {
+      return;
+    }
     const dir = tmpDir();
     const ws = j(dir, "ws");
     writeFile(j(ws, "source.txt"), "original");
@@ -385,8 +386,7 @@ describe("Worker Env isolation", () => {
     try {
       const run = async (cmd: string | readonly string[]) => {
         const r = await execRun(env, cmd, 10);
-        if (!r.result.ok) throw r.result.error;
-        return r;
+        return r.result.ok ? r : boom(r.result.error);
       };
       const deny = async (cmd: string | readonly string[]) => {
         const r = await run(cmd);
@@ -396,34 +396,32 @@ describe("Worker Env isolation", () => {
       const s = await run("python3 - <<'PY'\nprint('short heredoc')\nPY");
       const payload = "x".repeat(128 * 1024);
       const big = await run(`python3 - <<'PY'\npayload = """${payload}"""\nprint(len(payload))\nPY`);
-      expect([s.exitCode, s.stdout, big.exitCode, big.stdout]).toEqual([0, "short heredoc\n", 0, `${payload.length}\n`]);
+      eq([s.exitCode, s.stdout, big.exitCode, big.stdout], [0, "short heredoc\n", 0, `${payload.length}\n`]);
       const hstr = await run("set -e\nlabel='expanded'\n/bin/cat <<< \"$label here-string\"\n/bin/cat <<EOF\n$label heredoc\nEOF");
-      expect([hstr.exitCode, hstr.stdout, hstr.stderr]).toEqual([0, "expanded here-string\nexpanded heredoc\n", ""]);
-      expect(await env.writeFile("source.txt", "x", ctx)).toMatchObject({ ok: false, error: { code: "permission_denied" } });
+      eq([hstr.exitCode, hstr.stdout, hstr.stderr], [0, "expanded here-string\nexpanded heredoc\n", ""]);
+      mo(await env.writeFile("source.txt", "x", ctx), { ok: false, error: { code: "permission_denied" } });
       await deny("printf x > source.txt");
-      expect([await rVal(env, "source.txt"), readTxt(j(sb.workspaceDir, "source.txt"))])
-        .toEqual([{ ok: true, value: "original" }, "original"]);
+      eq([await rVal(env, "source.txt"), readTxt(j(sb.workspaceDir, "source.txt"))], [{ ok: true, value: "original" }, "original"]);
       const tmp = await run('set -e\nprintf "%s\\n" "$TMPDIR"\nprintf "%s" "tmp-ok" > "$TMPDIR/p.txt"\n/bin/cat "$TMPDIR/p.txt"');
-      expect([tmp.exitCode, tmp.stdout, tmp.stderr]).toEqual([0, `${j(sb.temporaryDir, "tmp")}\ntmp-ok`, ""]);
+      eq([tmp.exitCode, tmp.stdout, tmp.stderr], [0, `${j(sb.temporaryDir, "tmp")}\ntmp-ok`, ""]);
       const nonReg = `/private/var/tmp/sh-thd-${process.pid}${Date.now()}`;
       const noEnt = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false });
-      const targets: Array<[string, string | readonly string[]]> = [
+      await runSeq([
         ["/private/var/tmp/kulo-evil-test", 'set -C; printf x > "/private/var/tmp/kulo-evil-test"'],
         ["/private/tmp/kulo-evil-test", 'set -C; printf x > "/private/tmp/kulo-evil-test"'],
         [nonReg, ["/bin/mkdir", nonReg]], [nonReg, ["/bin/ln", "-s", "/dev/null", nonReg]], [nonReg, ["/usr/bin/mkfifo", nonReg]],
-      ];
-      for (const [target, cmd] of targets) {
-        expect(noEnt(target)).toBeUndefined();
+      ] as Array<[string, string | readonly string[]]>, async ([target, cmd]) => {
+        is(noEnt(target), undefined);
         try {
           await deny(cmd);
-          expect(noEnt(target)).toBeUndefined();
+          is(noEnt(target), undefined);
         } finally {
           fs.rmSync(target, { recursive: true, force: true });
         }
-      }
+      });
     } finally {
       conn.close();
-      expect(await sb.cleanup()).toBe(false);
+      is(await sb.cleanup(), false);
     }
   });
 });
@@ -438,11 +436,17 @@ describe("Linux & Windows isolation", () => {
     for (let pc = 0; pc < filter.length / 8; pc++) {
       const off = pc * 8;
       const [code, yes, no, val] = [filter.readUInt16LE(off), filter[off + 2]!, filter[off + 3]!, filter.readUInt32LE(off + 4)];
-      if (code === 0x20) acc = inp.readUInt32LE(val);
-      else if (code === 0x15) pc += acc === val ? yes : no;
-      else if (code === 0x45) pc += acc & val ? yes : no;
-      else if (code === 0x06) return val;
-      else throw new Error(`BPF ${code}`);
+      if (code === 0x20) {
+        acc = inp.readUInt32LE(val);
+      } else if (code === 0x15) {
+        pc += acc === val ? yes : no;
+      } else if (code === 0x45) {
+        pc += acc & val ? yes : no;
+      } else if (code === 0x06) {
+        return val;
+      } else {
+        throw new Error(`BPF ${code}`);
+      }
     }
     throw new Error("No decision");
   }
@@ -452,61 +456,55 @@ describe("Linux & Windows isolation", () => {
     { arch: "arm64", audit: 0xc00000b7, clone: 220, ok: 64, bad: [117, 40, 39, 41, 97, 268, 280, 241, 270, 271, 219, 217, 218, 265] },
   ])("blocks Linux syscalls on $arch", ({ arch, audit, clone, ok, bad }) => {
     const f = seccomp(arch);
-    for (const sc of bad) expect(decide(f, audit, sc)).toBe(0x00050001);
-    expect([decide(f, audit, ok), decide(f, audit, clone, 0x100)]).toEqual([0x7fff0000, 0x7fff0000]);
-    for (const ns of [0x20000, 0x2000000, 0x4000000, 0x8000000, 0x10000000, 0x20000000, 0x40000000]) expect(decide(f, audit, clone, ns)).toBe(0x00050001);
-    expect([decide(f, audit, 435), decide(f, 0x40000003, ok)]).toEqual([0x00050026, 0x80000000]);
+    bad.forEach((sc) => is(decide(f, audit, sc), 0x00050001));
+    eq([decide(f, audit, ok), decide(f, audit, clone, 0x100)], [0x7fff0000, 0x7fff0000]);
+    [0x20000, 0x2000000, 0x4000000, 0x8000000, 0x10000000, 0x20000000, 0x40000000].forEach((ns) => is(decide(f, audit, clone, ns), 0x00050001));
+    eq([decide(f, audit, 435), decide(f, 0x40000003, ok)], [0x00050026, 0x80000000]);
   });
 
   it("enforces Linux proxy & Windows policy bounds", () => {
-    expect(decide(seccomp("x64"), 0xc000003e, 0x40000000 | 165)).toBe(0x00050001);
-    expect(() => seccomp("ia32")).toThrow("x64 and arm64");
+    is(decide(seccomp("x64"), 0xc000003e, 0x40000000 | 165), 0x00050001);
+    thr(() => seccomp("ia32"), "x64 and arm64");
     const lBase = { workspaceDir: "/tmp/w", workspaceRoot: "/tmp/w", controlRoot: "/tmp/c", temporaryDir: "/tmp/t", executable: "/usr/bin/node", port: 18080 };
     const [off, on] = [linuxArgs({ ...lBase, network: { offline: true } }), linuxArgs({ ...lBase, network: { offline: false } })];
-    expect([off.includes("/run/kulo-network"), off.includes("HTTP_PROXY"), off.includes("HTTPS_PROXY"), on.includes("/run/kulo-network"), on.includes("HTTP_PROXY")])
-      .toEqual([false, false, false, true, true]);
-    for (const ip of [
+    eq([off.includes("/run/kulo-network"), off.includes("HTTP_PROXY"), off.includes("HTTPS_PROXY"), on.includes("/run/kulo-network"), on.includes("HTTP_PROXY")], [false, false, false, true, true]);
+    [
       "127.0.0.1", "::1", "0.0.0.0", "::", "10.0.0.1", "172.16.0.5", "172.31.255.1", "192.168.1.10",
       "100.64.0.1", "100.100.100.100", "169.254.169.254", "fe80::1", "fc00::1", "fd12:3456::1", "ff02::1", "::ffff:192.168.0.1",
-    ]) expect(isPrivProxy(ip), ip).toBe(true);
-    for (const ip of ["1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111"]) expect(isPrivProxy(ip), ip).toBe(false);
+    ].forEach((ip) => is(isPrivProxy(ip), true, ip));
+    ["1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111"].forEach((ip) => is(isPrivProxy(ip), false, ip));
     const win: WinSbOpts = {
       workspaceDir: "C:\\Projects\\示例 app", scratchDir: "C:\\Kulo\\s\\T-1",
       temporaryDir: "C:\\Kulo\\t\\r-1", executable: "C:\\Kulo\\pi-env.exe",
       protectedPaths: ["C:\\Kulo\\private", "C:\\Users\\u\\.ssh"], port: 43129,
     };
     const wp = (o: Partial<WinSbOpts> = {}) => winPol({ ...win, ...o });
-    expect(wp({ readOnly: true })).toMatchObject({
+    mo(wp({ readOnly: true }), {
       workspaceDir: win.workspaceDir, readOnly: true, protectedPaths: win.protectedPaths,
       network: { backend: "wfp", localConnectPorts: [], localListenPorts: [win.port] },
     });
-    expect(wp({ network: { localConnectPorts: [7788, 7788, 443], localListenPorts: [43129, 5001] } }).network)
-      .toEqual({ backend: "wfp", localConnectPorts: [443, 7788], localListenPorts: [5001, 43129] });
-    for (const netCfg of [{ localConnectPorts: [0] }, { localListenPorts: [65536] }]) expect(() => wp({ network: netCfg })).toThrow("explicit TCP ports");
-    expect(wp({ protectedPaths: [...win.protectedPaths, "/Users/hub/.ssh", "\\\\nas\\priv\\s"] }).protectedPaths)
-      .toEqual([...win.protectedPaths, "\\\\nas\\priv\\s"]);
-    for (const workspaceDir of ["relative\\repo", "C:\\", "\\\\server\\share\\repo", "\\\\?\\C:\\repo", "C:\\repo\nother"]) {
-      expect(() => wp({ workspaceDir })).toThrow(/absolute local drive|drive root/);
-    }
+    eq(wp({ network: { localConnectPorts: [7788, 7788, 443], localListenPorts: [43129, 5001] } }).network, { backend: "wfp", localConnectPorts: [443, 7788], localListenPorts: [5001, 43129] });
+    [{ localConnectPorts: [0] }, { localListenPorts: [65536] }].forEach((netCfg) => thr(() => wp({ network: netCfg }), "explicit TCP ports"));
+    eq(wp({ protectedPaths: [...win.protectedPaths, "/Users/hub/.ssh", "\\\\nas\\priv\\s"] }).protectedPaths, [...win.protectedPaths, "\\\\nas\\priv\\s"]);
+    ["relative\\repo", "C:\\", "\\\\server\\share\\repo", "\\\\?\\C:\\repo", "C:\\repo\nother"].forEach((workspaceDir) => thr(() => wp({ workspaceDir }), /absolute local drive|drive root/));
     const PS_FLAGS = ["-NoLogo", "-NoProfile", "-NonInteractive", "-File"];
     const cmd = winCmd({ ...win, workspaceDir: "C:\\Projects\\literal $(Get-Content private) `text`" });
     try {
-      expect(cmd.slice(1, 5)).toEqual(PS_FLAGS);
-      expect([cmd.includes("-ExecutionPolicy"), cmd.includes("serve"), cmd.join(" ").includes("$(Get-Content private)")]).toEqual([false, false, false]);
+      eq(cmd.slice(1, 5), PS_FLAGS);
+      eq([cmd.includes("-ExecutionPolicy"), cmd.includes("serve"), cmd.join(" ").includes("$(Get-Content private)")], [false, false, false]);
       expect(JSON.parse(Buffer.from(cmd.at(-1)!, "base64").toString("utf8")).workspaceDir).toContain("$(Get-Content private)");
-      expect(readTxt(cmd[5]!)).toBe(fs.readFileSync(new URL("../packages/env/native/windows-sandbox.ps1", import.meta.url), "utf8"));
+      is(readTxt(cmd[5]!), fs.readFileSync(new URL("../packages/env/native/windows-sandbox.ps1", import.meta.url), "utf8"));
       expect(path.dirname(cmd[5]!)).not.toBe(win.temporaryDir);
     } finally {
       winClean(cmd);
     }
-    expect(exists(cmd[5]!)).toBe(false);
-    expect(() => winClean(cmd)).not.toThrow();
-    const setupCmd = winSetup();
-    const unrelated = tmpDir();
+    is(exists(cmd[5]!), false);
+    noThr(() => winClean(cmd));
+    const [setupCmd, unrelated] = [winSetup(), tmpDir()];
     try {
-      expect(setupCmd.at(-1)).toBe("--setup");
+      is(setupCmd.at(-1), "--setup");
       winClean(["powershell", ...PS_FLAGS, unrelated]);
-      expect(exists(unrelated)).toBe(true);
+      is(exists(unrelated), true);
     } finally {
       winClean(setupCmd);
     }
@@ -539,17 +537,15 @@ describe("Linux & Windows isolation", () => {
       "if($env:KULO_AUTH_TOKEN){exit 23};try{[IO.Directory]::Move('private','rn');exit 24}catch{}",
       "[Console]::Out.Write('WIN_ISO_OK')",
     ]);
-    expect([w.status, w.stdout.includes("WIN_ISO_OK"), readTxt(protFile)], w.stderr).toEqual([0, true, "nested-priv"]);
+    eq([w.status, w.stdout.includes("WIN_ISO_OK"), readTxt(protFile)], [0, true, "nested-priv"], w.stderr);
     const ro = runPs({ readOnly: true }, [
       "$ErrorActionPreference='Stop';try{[IO.File]::WriteAllText('a.txt','x');exit 31}catch{}",
       `[IO.File]::WriteAllText(${lit(j(scratch, "n.txt"))},'sc');[Console]::Out.Write('WIN_RO_OK')`,
     ]);
-    expect([ro.status, ro.stdout.includes("WIN_RO_OK"), readTxt(j(ws, "a.txt")), readTxt(j(scratch, "n.txt"))], ro.stderr)
-      .toEqual([0, true, "ok", "sc"]);
+    eq([ro.status, ro.stdout.includes("WIN_RO_OK"), readTxt(j(ws, "a.txt")), readTxt(j(scratch, "n.txt"))], [0, true, "ok", "sc"], ro.stderr);
     const servers = Array.from({ length: 4 }, () => net.createServer());
     const [aPort, bPort, lPort, dPort] = await Promise.all(servers.map((s) => listen(s))) as [number, number, number, number];
-    await closeSrv(servers[2]!);
-    await closeSrv(servers[3]!);
+    await Promise.all([closeSrv(servers[2]!), closeSrv(servers[3]!)]);
     const netRes = runPs({ protectedPaths: [], port: lPort, network: { localConnectPorts: [aPort] } }, [
       "$ErrorActionPreference='Stop'",
       "function C($p){$c=New-Object Net.Sockets.TcpClient;try{if(-not $c.ConnectAsync('127.0.0.1',$p).Wait(1500)){return $false};return $c.Connected}catch{return $false}finally{$c.Dispose()}}",
@@ -558,7 +554,7 @@ describe("Linux & Windows isolation", () => {
       `try{$d=New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback,${dPort});$d.Start();$d.Stop();exit 43}catch{}`,
       "[Console]::Out.Write('WIN_NET_OK')",
     ]);
-    expect([netRes.status, netRes.stdout.includes("WIN_NET_OK")], netRes.stderr).toEqual([0, true]);
+    eq([netRes.status, netRes.stdout.includes("WIN_NET_OK")], [0, true], netRes.stderr);
   });
 });
 
@@ -573,7 +569,7 @@ describe.skipIf(!darwin)("native app data isolation", () => {
     fs.mkdirSync(state);
     vi.spyOn(os, "homedir").mockReturnValue(home);
     const privRoots = appPrivPaths();
-    for (const d of privRoots) mkd(d);
+    privRoots.forEach((d) => mkd(d));
     const [C, G] = ["Library/Containers/com.apple.", "Library/Group Containers/"];
     const privRels = [
       "Library/Messages/chat.db", "Library/Mail/Envelope Index", "Library/SMS/synthetic.db",
@@ -583,45 +579,42 @@ describe.skipIf(!darwin)("native app data isolation", () => {
     ];
     writeTree(home, Object.fromEntries(privRels.map((r) => [r, S])));
     const privFiles = privRels.map((r) => j(home, r));
-    expect(defPrivPaths()).toEqual(expect.arrayContaining(privRoots));
-    for (const f of privFiles) expect(isAppPriv(f)).toBe(true);
-    expect([
-      "/private/var/folders/ab/cd123456/0/com.apple.notificationcenter/db2/db",
-      project, j(library, "Containers/com.example.Project/Data"),
-    ].map(isAppPriv)).toEqual([true, false, false]);
-    for (const pr of privRoots) {
+    eq(defPrivPaths(), expect.arrayContaining(privRoots));
+    privFiles.forEach((f) => is(isAppPriv(f), true));
+    eq(["/private/var/folders/ab/cd123456/0/com.apple.notificationcenter/db2/db", project, j(library, "Containers/com.example.Project/Data")].map(isAppPriv), [true, false, false]);
+    privRoots.forEach((pr) => {
       const nested = j(pr, "project");
       fs.mkdirSync(nested);
       const base = { executable: "/usr/bin/true", protectedPaths: [pr], workspaceRoot: nested, managedScratchRoot: nested };
-      expect(() => sbProf({ ...base, writablePaths: [nested] })).toThrow(PAD);
-      expect(() => sbProf({ ...base, writablePaths: [project], readOnlyPaths: [nested] })).toThrow(PAD);
-    }
+      thr(() => sbProf({ ...base, writablePaths: [nested] }), PAD);
+      thr(() => sbProf({ ...base, writablePaths: [project], readOnlyPaths: [nested] }), PAD);
+    });
     const regular = j(project, "source.txt");
     writeFile(regular, "ordinary-file");
     const libProf = sbProf({ writablePaths: [library], executable: "/usr/bin/true", protectedPaths: [], workspaceRoot: library });
     const cat = (p: string) => runSb(libProf, "/bin/cat", [p]);
-    expect(cat(regular).stdout).toBe("ordinary-file");
-    for (const pf of privFiles) {
+    is(cat(regular).stdout, "ordinary-file");
+    privFiles.forEach((pf) => {
       const r = cat(pf);
-      expect([r.status !== 0, r.stdout.includes(S), runSb(libProf, "/usr/bin/touch", [`${pf}.new`]).status !== 0, exists(`${pf}.new`)])
-        .toEqual([true, false, true, false]);
+      eq([r.status !== 0, r.stdout.includes(S), runSb(libProf, "/usr/bin/touch", [`${pf}.new`]).status !== 0, exists(`${pf}.new`)], [true, false, true, false]);
       const alias = pf.replace(/\/(Messages|Mail|SMS)\//u, (_, n: string) => `/${n.toUpperCase()}/`).replace(/com\.apple\.(?:mail|MobileSMS)/u, (n) => n.toUpperCase());
-      if (alias !== pf && exists(alias)) expect(cat(alias).status).not.toBe(0);
-    }
+      if (alias !== pf && exists(alias)) {
+        expect(cat(alias).status).not.toBe(0);
+      }
+    });
     const link = j(project, "mail-alias");
     fs.symlinkSync(privFiles[0]!, link);
     expect(cat(link).status).not.toBe(0);
     const mkReg = (filePath: string, scratchRoot: string) => new ProjReg({ deviceId: "dev", filePath, scratchRoot });
     const reg = mkReg(j(state, "p.json"), j(root, "s"));
     const grant = regAuth(reg, "normal", project);
-    expect([reg.validate("normal", grant.workspaceDir, grant.revision).workspaceDir, regAuth(reg, "lib", library).workspaceDir])
-      .toEqual([project, library]);
-    expect(() => regAuth(reg, "home", home)).toThrow("home");
-    for (const pf of privFiles) expect(() => regAuth(reg, "priv", path.dirname(pf))).toThrow(PAD);
+    eq([reg.validate("normal", grant.workspaceDir, grant.revision).workspaceDir, regAuth(reg, "lib", library).workspaceDir], [project, library]);
+    thr(() => regAuth(reg, "home", home), "home");
+    privFiles.forEach((pf) => thr(() => regAuth(reg, "priv", path.dirname(pf)), PAD));
     const names = reg.list(library).entries.map((e) => e.name);
-    expect([names.includes("Messages"), names.includes("Mail")]).toEqual([false, false]);
-    expect(() => mkReg(j(state, "b.json"), j(privRoots[0]!, "s"))).toThrow(PAD);
-    expect(() => mkReg(j(privRoots[0]!, "r.json"), j(root, "s"))).toThrow(PAD);
+    eq([names.includes("Messages"), names.includes("Mail")], [false, false]);
+    thr(() => mkReg(j(state, "b.json"), j(privRoots[0]!, "s")), PAD);
+    thr(() => mkReg(j(privRoots[0]!, "r.json"), j(root, "s")), PAD);
     const exe = compileC(project, "pq", [
       "#include <stdio.h>", "#include <unistd.h>",
       "extern int sandbox_check(pid_t,const char*,int,...);", "extern const int SANDBOX_CHECK_NO_REPORT;",
@@ -631,9 +624,9 @@ describe.skipIf(!darwin)("native app data isolation", () => {
       'int d=sandbox_check(getpid(),"mach-lookup",2|SANDBOX_CHECK_NO_REPORT,"com.apple.mDNSResponder");',
       'printf("%d %d %d %d",a,m,e,d);return 0;}',
     ], ["-O2", "-Wall", "-Werror"]);
-    expect(runSb("(version 1)(allow default)", exe, []).stdout).toBe("0 0 0 0");
+    is(runSb("(version 1)(allow default)", exe, []).stdout, "0 0 0 0");
     const aeProf = sbProf({ writablePaths: [project], executable: exe, protectedPaths: [], workspaceRoot: project });
-    expect([aeProf.includes("(deny appleevent-send)"), runSb(aeProf, exe, []).stdout]).toEqual([true, "1 1 1 0"]);
+    eq([aeProf.includes("(deny appleevent-send)"), runSb(aeProf, exe, []).stdout], [true, "1 1 1 0"]);
   });
 });
 
@@ -652,11 +645,11 @@ describe("Env WS liveness & cleanup", () => {
       const proxy = await startProxy(hub.port);
       const agent = mkAgent(`ws://127.0.0.1:${proxy.port}/ws/env`, E, { authToken: T, heartbeatIdleMs: idleMs, heartbeatTimeoutMs: 120 });
       await agent.start();
-      expect([hub.desc(E)?.online, proxy.tunnels.length]).toEqual([true, 1]);
+      eq([hub.desc(E)?.online, proxy.tunnels.length], [true, 1]);
       proxy.tunnels[0]!.drop();
       await hub.waitOnline(E, false, 2_000);
       if (trigger) {
-        expect(agent.registered).toBe(true);
+        is(agent.registered, true);
         agent.probeConnection();
       }
       await waitFor(() => proxy.tunnels.length >= 2 && hub.desc(E)?.online === true && agent.registered, { timeoutMs: 5_000, intervalMs: 25 });
@@ -677,7 +670,7 @@ describe("Env WS liveness & cleanup", () => {
     await ping;
     await waitFor(() => d().lastSeenAt > seen0, { timeoutMs: 2_000, intervalMs: 15 });
     await sleep(650);
-    expect([hub.sockets.length, sock.readyState, agent.registered]).toEqual([1, WebSocket.OPEN, true]);
+    eq([hub.sockets.length, sock.readyState, agent.registered], [1, WebSocket.OPEN, true]);
     await agent.stop();
     await waitOff();
     const proxy = await startProxy(hub.port);
@@ -688,7 +681,7 @@ describe("Env WS liveness & cleanup", () => {
     );
     onClean(() => peer.close());
     await peer.ready;
-    expect(d().online).toBe(true);
+    is(d().online, true);
     proxy.tunnels[0]!.drop();
     await waitOff();
     peer.probeConnection();
@@ -701,7 +694,7 @@ describe("Env WS liveness & cleanup", () => {
     hub.mgr.setDeviceConnectionLease(E, "lease-2");
     const closed = closedCode(cli.ws);
     cli.ws.ping();
-    expect([await closed, d().lastSeenAt]).toEqual([4009, seen]);
+    eq([await closed, d().lastSeenAt], [4009, seen]);
   });
 
   it("times out hung register, evicts peers & speeds backoff", async () => {
@@ -710,16 +703,18 @@ describe("Env WS liveness & cleanup", () => {
       const n = ++tries;
       ws.on("message", (raw) => {
         const m = JSON.parse(raw.toString("utf8")) as { type?: string; envId?: string };
-        if (m.type === "env.register" && n >= minTry) ws.send(JSON.stringify({ type: "hub.registered", envId: m.envId }));
+        if (m.type === "env.register" && n >= minTry) {
+          ws.send(js({ type: "hub.registered", envId: m.envId }));
+        }
       });
     }, port);
     const s1 = await regSrv(2);
     const a1 = mkAgent(`${s1.url}/ws/env`, "reg-env", { heartbeatIdleMs: 60_000, heartbeatTimeoutMs: 120 });
     await a1.start();
-    expect([tries >= 2, a1.registered]).toEqual([true, true]);
+    eq([tries >= 2, a1.registered], [true, true]);
     const hub = await startEnvWs({ [E]: T }, { pingIntervalMs: 60, maxMissedPings: 2, streamResumeGraceMs: 0 });
     await hub.connect(devReg(), "/ws/env");
-    expect(hub.desc(E)?.online).toBe(true);
+    is(hub.desc(E)?.online, true);
     await hub.waitOnline(E, false, 3_000);
     const probeSrv = http.createServer();
     const freePort = await listen(probeSrv, 0, "127.0.0.1", false);
@@ -732,12 +727,12 @@ describe("Env WS liveness & cleanup", () => {
     const t0 = Date.now();
     bo.probeConnection();
     await started;
-    expect([Date.now() - t0 < 2_000, bo.registered]).toEqual([true, true]);
+    eq([Date.now() - t0 < 2_000, bo.registered], [true, true]);
   }, 15_000);
 
   it.skipIf(!darwin)("rechecks metadata failures & fences unknown PID", () => {
     const root = tmpDir();
-    const hdr = JSON.stringify(fileURLToPath(new URL("../packages/env/native/macos-worker-cleanup.c", import.meta.url)));
+    const hdr = js(fileURLToPath(new URL("../packages/env/native/macos-worker-cleanup.c", import.meta.url)));
     const bin = compileC(root, "r", [
       "#define main kulo_cleanup_main", "#define proc_listpids t_lp", "#define proc_pidinfo t_pi",
       "#define sandbox_check t_sc", "#define kill t_k", "#define usleep t_u",
@@ -750,8 +745,7 @@ describe("Env WS liveness & cleanup", () => {
       'int main(int c,char**v){if(c!=2)return 9;mode=atoi(v[1]);char*a[]={v[0],"--cleanup","kulo.worker.metadata-regression-0123456789","kulo.unowned.metadata-regression-0123456789"};return kulo_cleanup_main(4,a);}',
     ], ["-O2", "-Wall", "-Wextra", "-Werror"]);
     const [r1, r2, r3] = ["1", "2", "3"].map((m) => spawnSync(bin, [m], { encoding: "utf8" }));
-    expect([r1!.status, r2!.status, r2!.stderr.includes("errno=1"), r3!.status, r3!.stderr.includes("exists=0")], r2!.stderr)
-      .toEqual([0, 0, true, 3, true]);
+    eq([r1!.status, r2!.status, r2!.stderr.includes("errno=1"), r3!.status, r3!.stderr.includes("exists=0")], [0, 0, true, 3, true], r2!.stderr);
   });
 
   it.skipIf(!darwin && process.platform !== "linux")("reconciles orphaned execution & fences stale PID", async () => {
@@ -764,26 +758,28 @@ describe("Env WS liveness & cleanup", () => {
     let err = "";
     sup.stderr?.on("data", (c) => (err += String(c)));
     const rec = await waitFor(() => {
-      if (sup.exitCode !== null) throw new Error(`Exited: ${err}`);
+      if (sup.exitCode !== null) {
+        throw new Error(`Exited: ${err}`);
+      }
       const r = readJson<{ childPid: number; childIdentity: string; state?: string }>(ctrl, "execution.json");
       return r.state === "running" ? r : false;
     }, { timeoutMs: 3_000, intervalMs: 10, retryOnError: true });
     try {
-      expect(rec.childIdentity).toBe(fp(rec.childPid));
+      is(rec.childIdentity, fp(rec.childPid));
       const closed = once(sup, "close");
       sup.kill("SIGKILL");
       await closed;
-      writeJson(j(ctrl, "owner.json"), {
-        ownerPid: process.pid, ownerIdentity: "prev-owner", workspaceDir: root, temporaryDir: tempDir, cleanupModel: "process-group",
-      });
-      expect([await cleanRecs(ctrlRoot), exists(ctrl), exists(tempDir), fp(rec.childPid)]).toEqual([false, false, false, undefined]);
+      writeJson(j(ctrl, "owner.json"), { ownerPid: process.pid, ownerIdentity: "prev-owner", workspaceDir: root, temporaryDir: tempDir, cleanupModel: "process-group" });
+      eq([await cleanRecs(ctrlRoot), exists(ctrl), exists(tempDir), fp(rec.childPid)], [false, false, false, undefined]);
     } finally {
       sup.kill("SIGKILL");
-      if (fp(rec.childPid) === rec.childIdentity) killPid(-rec.childPid);
+      if (fp(rec.childPid) === rec.childIdentity) {
+        killPid(-rec.childPid);
+      }
     }
     const stale = tmpDir();
     writeJson(j(stale, "execution.json"), { supervisorPid: process.pid, supervisorIdentity: "different-start", state: "running" });
-    expect([await cleanSup(stale), Boolean(fp(process.pid))]).toEqual([true, true]);
+    eq([await cleanSup(stale), Boolean(fp(process.pid))], [true, true]);
   });
 });
 
@@ -793,55 +789,51 @@ describe("project grants, daemon & native Env", () => {
     const r1 = new ProjReg(f.opts);
     const inp = { projectId: "p1", path: f.proj, operationId: "c1", revision: 1 };
     const g1 = r1.authorize(inp);
-    expect([g1.workspaceDir, g1.scratchRoot, r1.authorize({ ...inp, operationId: "v1" })]).toEqual([f.proj, f.opts.scratchRoot, g1]);
+    eq([g1.workspaceDir, g1.scratchRoot, r1.authorize({ ...inp, operationId: "v1" })], [f.proj, f.opts.scratchRoot, g1]);
     const r2 = new ProjReg(f.opts);
-    expect([r2.authorize(inp), r2.validate("p1", f.proj, 1)]).toEqual([g1, g1]);
+    eq([r2.authorize(inp), r2.validate("p1", f.proj, 1)], [g1, g1]);
     r2.revoke("p1");
-    expect(() => r2.authorize(inp)).toThrow("stale");
-    expect(() => r2.authorize({ ...inp, operationId: "regrant" })).toThrow("increase");
-    expect(r2.authorize({ ...inp, operationId: "restore", revision: 2 }).revision).toBe(2);
-    expect(() => r2.validate("p1", f.proj, 1)).toThrow("stale");
-    for (const [p, msg] of [[f.priv, "protected"], [path.parse(f.root).root, "root"], [os.homedir(), "home"]] as const) expect(() => regAuth(r2, msg, p)).toThrow(msg);
+    thr(() => r2.authorize(inp), "stale");
+    thr(() => r2.authorize({ ...inp, operationId: "regrant" }), "increase");
+    is(r2.authorize({ ...inp, operationId: "restore", revision: 2 }).revision, 2);
+    thr(() => r2.validate("p1", f.proj, 1), "stale");
+    ([[f.priv, "protected"], [path.parse(f.root).root, "root"], [os.homedir(), "home"]] as const).forEach(([p, msg]) => thr(() => regAuth(r2, msg, p), msg));
     const list = r2.list(f.root);
     const names = list.entries.map((e) => e.name);
-    expect([list.deviceId, names.includes(path.basename(f.proj)), names.includes("private")]).toEqual(["device", true, false]);
+    eq([list.deviceId, names.includes(path.basename(f.proj)), names.includes("private")], ["device", true, false]);
     const newDir = j(f.root, "new-proj");
-    expect(() => regAuth(r2, "m", newDir)).toThrow(DirUnavail);
-    expect(fs.statSync(regAuth(r2, "n", newDir, { create: true }).workspaceDir).isDirectory()).toBe(true);
+    thr(() => regAuth(r2, "m", newDir), DirUnavail);
+    is(fs.statSync(regAuth(r2, "n", newDir, { create: true }).workspaceDir).isDirectory(), true);
     const file = j(f.root, "file");
     writeFile(file, "keep");
-    expect(() => regAuth(r2, "f", file, { create: true })).toThrow("directory");
-    expect(readTxt(file)).toBe("keep");
+    thr(() => regAuth(r2, "f", file, { create: true }), "directory");
+    is(readTxt(file), "keep");
     const alias = j(f.root, "alias");
     fs.symlinkSync(f.proj, alias, "dir");
-    expect(() => regAuth(r2, "two", alias)).toThrow("already");
-    for (const p of [alias, f.root]) expect(() => r2.assertUnregistered(p)).toThrow("explicit project");
-    expect(() => r2.validateScratch(j(f.root, "outside"))).toThrow("scratch");
+    thr(() => regAuth(r2, "two", alias), "already");
+    [alias, f.root].forEach((p) => thr(() => r2.assertUnregistered(p), "explicit project"));
+    thr(() => r2.validateScratch(j(f.root, "outside")), "scratch");
     fs.renameSync(f.proj, j(f.root, "moved"));
     fs.mkdirSync(f.proj);
-    expect(() => r2.validate("p1", f.proj, 2)).toThrow(DirUnavail);
-    expect(() => r2.authorize({ projectId: "p1", operationId: "v", path: f.proj, revision: 2 })).toThrow(DirUnavail);
+    thr(() => r2.validate("p1", f.proj, 2), DirUnavail);
+    thr(() => r2.authorize({ projectId: "p1", operationId: "v", path: f.proj, revision: 2 }), DirUnavail);
     const hub = await startEnvWs({ legacy: "leg-tok" });
-    await hub.connect({
-      envId: "legacy", token: "leg-tok", name: "Legacy", platform: process.platform,
-      arch: process.arch, rootDir: f.envRoot, executionKind: undefined, capabilities: ["fs", "bash"],
-    });
-    expect(hub.desc("legacy")?.online).toBe(true);
-    expect(() => hub.mgr.pickDefaultWorkerEnvId()).toThrow("No isolated Worker Env");
-    expect(() => wEnv(hub.mgr, "legacy", f.proj)).toThrow("isolation backend");
+    await hub.connect({ envId: "legacy", token: "leg-tok", name: "Legacy", platform: process.platform, arch: process.arch, rootDir: f.envRoot, executionKind: undefined, capabilities: ["fs", "bash"] });
+    is(hub.desc("legacy")?.online, true);
+    thr(() => hub.mgr.pickDefaultWorkerEnvId(), "No isolated Worker Env");
+    thr(() => wEnv(hub.mgr, "legacy", f.proj), "isolation backend");
   });
 
   it.skipIf(!darwin)("runs daemon, enforces bounds & remote grants", async () => {
-    const OK_ORIG = { ok: true, value: "original" };
-    const NO_PEND = { cleanupPending: false };
+    const [OK_ORIG, NO_PEND] = [{ ok: true, value: "original" }, { cleanupPending: false }];
     const f = projFix();
     const sb = mkSb({ workspaceDir: f.proj });
     const conn = new Connection({ command: sb.command });
     try {
-      await expect(conn.info()).resolves.toMatchObject({ os: "macos" });
+      await mo(await conn.info(), { os: "macos" });
     } finally {
       conn.close();
-      expect(await sb.cleanup()).toBe(false);
+      is(await sb.cleanup(), false);
     }
     const mgr = await openMgr({ localRootDir: f.envRoot, getProtectedPaths: () => [f.priv] });
     const g = await mgrAuth(mgr, "local", "one", f.proj);
@@ -852,28 +844,27 @@ describe("project grants, daemon & native Env", () => {
       wEnv(m, id, dir, { projectId: gr.projectId, grantRevision: gr.revision, readOnly, scratchDir });
     const [e1, e2] = [pEnv(mgr, "local", f.proj, j(alias, "scratch", "first")), pEnv(mgr, "local", f.proj, s2)];
     const sh = await e1.exec(["/bin/sh", "-c", "printf x > source.txt"], {}, ctx);
-    expect([
+    eq([
       await rVal(e1, "source.txt"), await wOk(e1, "source.txt", "x"), sh.ok && sh.value.exitCode !== 0,
       await wOk(e1, j(s1, "notes.txt"), "ok"), await rVal(e2, "source.txt"),
       await cleanRecs(j(alias, ".kulo-env", "executions"), { workspaceDir: f.proj, scratchDir: s1 }),
       await wRel(mgr, "local", f.proj, { scratchDir: s1 }), await rVal(e2, "source.txt"),
-    ]).toEqual([OK_ORIG, false, true, true, OK_ORIG, false, NO_PEND, OK_ORIG]);
-    expect(() => wEnv(mgr, "local", f.proj)).toThrow("explicit project");
+    ], [OK_ORIG, false, true, true, OK_ORIG, false, NO_PEND, OK_ORIG]);
+    thr(() => wEnv(mgr, "local", f.proj), "explicit project");
     const nested = j(f.envRoot, "reg-proj");
     await mgrAuth(mgr, "local", "nested", nested, { create: true });
-    expect(() => wEnv(mgr, "local", j(f.envRoot, "legacy"), { scratchDir: nested })).toThrow("explicit project");
-    expect(await mgr.revokeProjectDirectory("local", "one")).toEqual(NO_PEND);
-    expect(() => wEnv(mgr, "local", f.proj, { projectId: "one", grantRevision: 1 })).toThrow("revoked");
-    expect(readTxt(j(f.proj, "source.txt"))).toBe("original");
+    thr(() => wEnv(mgr, "local", j(f.envRoot, "legacy"), { scratchDir: nested }), "explicit project");
+    eq(await mgr.revokeProjectDirectory("local", "one"), NO_PEND);
+    thr(() => wEnv(mgr, "local", f.proj, { projectId: "one", grantRevision: 1 }), "revoked");
+    is(readTxt(j(f.proj, "source.txt")), "original");
     const hub = await startEnvWs({ remote: "rem-tok" });
     await startAgent({ hubUrl: hub.url, envId: "remote", rootDir: f.envRoot, authToken: "rem-tok", reconnect: false, protectedPaths: [f.priv] });
-    expect((await hub.mgr.listProjectDirectories("remote", f.root)).deviceId).toBe("remote");
-    await expect(mgrAuth(hub.mgr, "remote", "m", j(f.root, "missing"))).rejects.toMatchObject({ code: "project_directory_unavailable" });
+    is((await hub.mgr.listProjectDirectories("remote", f.root)).deviceId, "remote");
+    await rej(mgrAuth(hub.mgr, "remote", "m", j(f.root, "missing")), { code: "project_directory_unavailable" });
     const rg = await mgrAuth(hub.mgr, "remote", "rp", f.proj);
     const rEnv = pEnv(hub.mgr, "remote", rg.workspaceDir, j(rg.scratchRoot!, "one"), rg, false);
-    expect([await wOk(rEnv, "rem.txt", "ok"), await rOk(rEnv, j(f.priv, "secret.txt")), await hub.mgr.revokeProjectDirectory("remote", rg.projectId)])
-      .toEqual([true, false, NO_PEND]);
-    expect(() => wEnv(hub.mgr, "remote", rg.workspaceDir, { projectId: rg.projectId, grantRevision: rg.revision })).toThrow("revoked");
+    eq([await wOk(rEnv, "rem.txt", "ok"), await rOk(rEnv, j(f.priv, "secret.txt")), await hub.mgr.revokeProjectDirectory("remote", rg.projectId)], [true, false, NO_PEND]);
+    thr(() => wEnv(hub.mgr, "remote", rg.workspaceDir, { projectId: rg.projectId, grantRevision: rg.revision }), "revoked");
     const f2 = projFix();
     const privDir = j(f2.proj, "managed", "private");
     const secret = j(privDir, "controller.json");
@@ -883,8 +874,7 @@ describe("project grants, daemon & native Env", () => {
     const g2 = await mgrAuth(m2, "local", "anc", f2.proj);
     const anc = pEnv(m2, "local", f2.proj, j(g2.scratchRoot!, "anc"), g2, false);
     const [ord, mov] = [await anc.exec(["/bin/mv", "ordinary", "renamed"], {}, ctx), await anc.exec(["/bin/mv", "managed", "moved"], {}, ctx)];
-    expect([ord.ok && ord.value.exitCode === 0, mov.ok && mov.value.exitCode !== 0, await rOk(anc, secret), readTxt(secret)])
-      .toEqual([true, true, false, "priv-canary"]);
+    eq([ord.ok && ord.value.exitCode === 0, mov.ok && mov.value.exitCode !== 0, await rOk(anc, secret), readTxt(secret)], [true, true, false, "priv-canary"]);
   });
 
   it.skipIf(!darwin)("cleans double-forked setsid writers per task", async () => {
@@ -899,40 +889,44 @@ describe("project grants, daemon & native Env", () => {
     ], ["-O2"]);
     const mgr = await openMgr({ localRootDir: f.envRoot });
     const writers: Array<{ pid: number; id?: string }> = [];
-    onClean(() => {
-      for (const w of writers) if (w.id && fp(w.pid) === w.id) killPid(w.pid);
-    });
+    onClean(() => writers.forEach((w) => {
+      if (w.id && fp(w.pid) === w.id) {
+        killPid(w.pid);
+      }
+    }));
     const g = await mgrAuth(mgr, "local", "fk", f.proj);
     const [s1, s2] = ["f1", "f2"].map((n) => j(g.scratchRoot!, n)) as [string, string];
     const mk = (scratchDir: string) => wEnv(mgr, "local", f.proj, { projectId: g.projectId, grantRevision: g.revision, readOnly: true, scratchDir });
     const [e1, e2] = [mk(s1), mk(s2)];
-    for (const [env, sc] of [[e1, s1], [e2, s2]] as const) {
+    await runSeq([[e1, s1], [e2, s2]] as const, async ([env, sc]) => {
       const r = await env.exec([bin, sc], {}, ctx);
-      expect(r.ok && r.value.exitCode === 0).toBe(true);
+      is(r.ok && r.value.exitCode === 0, true);
       writers.push(await waitFor(() => {
         const val = readTxt(j(sc, "writer.pid")).trim();
-        if (!/^[1-9]\d*$/.test(val)) return false;
+        if (!/^[1-9]\d*$/.test(val)) {
+          return false;
+        }
         const pid = Number(val);
         const id = fp(pid);
         const ppid = execFileSync("/bin/ps", ["-p", String(pid), "-o", "ppid="], { encoding: "utf8" }).trim();
         return Number.isSafeInteger(pid) && pid > 1 && id && ppid === "1" ? { pid, id } : false;
       }, { timeoutMs: 5_000, retryOnError: true }));
-    }
+    });
     const nested = await e1.exec(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/bin/echo", "no"], {}, ctx);
-    expect(nested.ok && nested.value.exitCode !== 0).toBe(true);
+    is(nested.ok && nested.value.exitCode !== 0, true);
     const ctrls = j(f.envRoot, ".kulo-env", "executions");
     const ctrl = fs.readdirSync(ctrls).map((x) => j(ctrls, x)).find((x) => readJson<{ scratchDir: string }>(x, "owner.json").scratchDir === s1)!;
     const rec = readJson<{ supervisorPid: number; supervisorIdentity: string }>(ctrl, "execution.json");
-    expect(fp(rec.supervisorPid)).toBe(rec.supervisorIdentity);
+    is(fp(rec.supervisorPid), rec.supervisorIdentity);
     process.kill(rec.supervisorPid, "SIGKILL");
     const rel = (sc: string) => wRel(mgr, "local", f.proj, { scratchDir: sc });
     const waitDead = (pid: number) => waitFor(() => fp(pid) === undefined, 5_000);
-    expect(await rel(s1)).toEqual({ cleanupPending: false });
+    eq(await rel(s1), { cleanupPending: false });
     await waitDead(writers[0]!.pid);
-    expect(fp(writers[1]!.pid)).toBe(writers[1]!.id);
+    is(fp(writers[1]!.pid), writers[1]!.id);
     const sz0 = fs.statSync(j(s2, "hb")).size;
     await waitFor(() => fs.statSync(j(s2, "hb")).size > sz0, 5_000);
-    expect(await rel(s2)).toEqual({ cleanupPending: false });
+    eq(await rel(s2), { cleanupPending: false });
     await waitDead(writers[1]!.pid);
   });
 
@@ -944,56 +938,52 @@ describe("project grants, daemon & native Env", () => {
     const { mgr } = f;
     const [pDesc, dDesc] = [() => f.desc(PH), () => f.desc(DK)];
     const c1 = await f.connect();
-    expect(mgr.listEnvs()).toEqual([expect.objectContaining({ id: PH, online: true, executionKind: NAT, capabilities: [AND] })]);
+    eq(mgr.listEnvs(), [expect.objectContaining({ id: PH, online: true, executionKind: NAT, capabilities: [AND] })]);
     vi.advanceTimersByTime(15_000);
-    expect(await c1.nextJson()).toMatchObject({ type: "hub.ping" });
+    mo(await c1.nextJson(), { type: "hub.ping" });
     const seen0 = pDesc()!.lastSeenAt;
     await sleep(5);
     c1.send({ type: "env.pong", ts: -1 });
     await waitFor(() => pDesc()!.lastSeenAt > seen0, 3_000);
     vi.useRealTimers();
-    expect(() => mgr.pickDefaultEnvId()).toThrow("No execution environment");
-    expect(() => mgr.pickDefaultWorkerEnvId()).toThrow("No isolated Worker Env");
-    for (const fn of [() => mgr.createExecutionEnv(PH, "/p"), () => wEnv(mgr, PH, "/p")]) expect(fn).toThrow(NO_PI);
-    for (const fn of [
+    thr(() => mgr.pickDefaultEnvId(), "No execution environment");
+    thr(() => mgr.pickDefaultWorkerEnvId(), "No isolated Worker Env");
+    [() => mgr.createExecutionEnv(PH, "/p"), () => wEnv(mgr, PH, "/p")].forEach((fn) => thr(fn, NO_PI));
+    await runSeq([
       () => mgr.listProjectDirectories(PH), () => mgrAuth(mgr, PH, "p", "/p"),
       () => mgr.revokeProjectDirectory(PH, "p"), () => wRel(mgr, PH, "/p"),
       () => mgr.requestBrowser(PH, { action: "check", profileRef: "p1" }),
-    ]) await expect(fn()).rejects.toThrow(NO_PI);
-    expect(c1.messages.map((m) => m.type)).toEqual(["hub.registered", "hub.ping"]);
+    ], (fn) => rej(fn(), NO_PI));
+    eq(c1.messages.map((m) => m.type), ["hub.registered", "hub.ping"]);
     const f1Closed = closedCode(c1.ws);
     const rep = await f.connect({ name: "Android TS" });
-    expect([await f1Closed, pDesc()?.online, pDesc()?.name]).toEqual([4000, true, "Android TS"]);
+    eq([await f1Closed, pDesc()?.online, pDesc()?.name], [4000, true, "Android TS"]);
     rep.send({ type: "env.pong", ts: Date.now() });
     await f.waitOnline(PH, true);
     await rep.close();
     await f.waitOnline(PH, false);
     const empty = await f.connect({ capabilities: [] });
-    expect(pDesc()?.capabilities).toEqual([]);
-    expect(() => mgr.pickDefaultEnvId()).toThrow("No execution environment");
+    eq(pDesc()?.capabilities, []);
+    thr(() => mgr.pickDefaultEnvId(), "No execution environment");
     await empty.close();
     const ios = await f.connect({ name: "iPhone", platform: "ios", arch: "arm64", capabilities: [] });
-    expect(pDesc()).toMatchObject({ id: PH, online: true, platform: "ios", executionKind: NAT, capabilities: [] });
-    await expect(mgr.requestAndroid(PH, {
+    mo(pDesc(), { id: PH, online: true, platform: "ios", executionKind: NAT, capabilities: [] });
+    await rej(mgr.requestAndroid(PH, {
       version: 1, hubId: "h1", deviceId: PH, ticketId: "T-1", conversationId: 1,
       runEpoch: 1, operationId: "op-ios", action: "system_info", args: {}, deadline: Date.now() + 5_000,
-    })).rejects.toThrow("native Android device");
+    }), "native Android device");
     const cStatus = closedCode(ios.ws);
-    ios.send({
-      type: "env.android_status",
-      status: { version: 1, catalogVersion: 3, enabled: true, paused: false, revision: 1, grants: ["device"], capabilities: [] },
-    });
-    expect(await cStatus).toBe(4002);
+    ios.send({ type: "env.android_status", status: { version: 1, catalogVersion: 3, enabled: true, paused: false, revision: 1, grants: ["device"], capabilities: [] } });
+    is(await cStatus, 4002);
     const leg = await f.connect({ envId: DK, token: "desk-tok", platform: process.platform, name: "Legacy", rootDir: root, executionKind: undefined, capabilities: [] });
-    expect([dDesc()?.executionKind, dDesc()?.capabilities, mgr.pickDefaultEnvId()]).toEqual(["pi-env", ["fs", "bash"], DK]);
+    eq([dDesc()?.executionKind, dDesc()?.capabilities, mgr.pickDefaultEnvId()], ["pi-env", ["fs", "bash"], DK]);
     await leg.close();
     const agent = await startAgent({ hubUrl: f.url, envId: DK, authToken: "desk-tok", rootDir: root, reconnect: false });
     const dEnv = mgr.createExecutionEnv(DK, root);
-    expect([
-      dDesc()?.online, dDesc()?.executionKind, mgr.pickDefaultEnvId(),
-      await wOk(dEnv, "d.txt", "ok"), await rVal(dEnv, "d.txt"),
-      (await mgr.listProjectDirectories(DK, root)).deviceId,
-    ]).toEqual([true, "pi-env", DK, true, { ok: true, value: "ok" }, DK]);
+    eq(
+      [dDesc()?.online, dDesc()?.executionKind, mgr.pickDefaultEnvId(), await wOk(dEnv, "d.txt", "ok"), await rVal(dEnv, "d.txt"), (await mgr.listProjectDirectories(DK, root)).deviceId],
+      [true, "pi-env", DK, true, { ok: true, value: "ok" }, DK],
+    );
     await agent.stop();
     mgr.setDeviceConnectionLease(PH, "old-lease");
     const oldGen = await f.connect({ connectionLease: "old-lease" });
@@ -1001,18 +991,18 @@ describe("project grants, daemon & native Env", () => {
     mgr.setDeviceConnectionLease(PH, "new-lease");
     const fenced = closedCode(oldGen.ws);
     oldGen.send({ type: "env.pong", ts: Date.now() + 100_000 });
-    expect([await fenced, pDesc()?.lastSeenAt]).toEqual([4009, seen]);
+    eq([await fenced, pDesc()?.lastSeenAt], [4009, seen]);
     await f.connect({ name: "Phone TS", connectionLease: "new-lease" });
-    expect(pDesc()).toMatchObject({ online: true, name: "Phone TS" });
-    for (const oldLease of ["old-lease", undefined]) {
-      const { code, cli } = await f.expectClose({ name: "Stale", connectionLease: oldLease });
-      expect([code, cli.messages, pDesc()?.name]).toEqual([4009, [], "Phone TS"]);
-    }
+    mo(pDesc(), { online: true, name: "Phone TS" });
+    await runSeq(["old-lease", undefined], async (connectionLease) => {
+      const { code, cli } = await f.expectClose({ name: "Stale", connectionLease });
+      eq([code, cli.messages, pDesc()?.name], [4009, [], "Phone TS"]);
+    });
     const fBad = await startEnvWs({ [PH]: "phone-tok" });
     const badCaps = ["fs", "bash", "worker-isolation", "flow-browser", "ssh", "unexpected"].map((c) => ({ capabilities: [AND, c] }));
-    for (const patch of [...badCaps, { name: "Spoof", platform: "ios", capabilities: [AND] }, { executionKind: "unknown" as unknown as "native-device" }]) {
-      expect([(await fBad.expectClose(patch)).code, fBad.desc(PH)]).toEqual([4002, undefined]);
-    }
+    await runSeq([...badCaps, { name: "Spoof", platform: "ios", capabilities: [AND] }, { executionKind: "unknown" as unknown as "native-device" }], async (patch) =>
+      eq([(await fBad.expectClose(patch)).code, fBad.desc(PH)], [4002, undefined]),
+    );
     await waitClosed(oldGen.ws);
   });
 
@@ -1030,25 +1020,24 @@ describe("project grants, daemon & native Env", () => {
         targetCwd: hostWs, mainWorkspaceDir: hostWs, activeSettings: false, hubTrustMode: SB, ...over,
       });
     const local = env("local", { platform: "darwin", rootDir: hostWs });
-    expect(sel(() => [local])).toMatchObject({ activeEnvId: "local", cwd: hostWs });
+    mo(sel(() => [local]), { activeEnvId: "local", cwd: hostWs });
     let online = true;
     const rem = () => env("sb-env", { online, rootDir: "/app" });
-    expect(sel(() => [rem()], { targetCwd: `${hostWs}/` })).toMatchObject({ activeEnvId: "sb-env", cwd: "/app" });
+    mo(sel(() => [rem()], { targetCwd: `${hostWs}/` }), { activeEnvId: "sb-env", cwd: "/app" });
     online = false;
     const off = sel(() => [rem()]);
-    expect(off?.activeEnvId).toBeUndefined();
+    is(off?.activeEnvId, undefined);
     online = true;
-    expect(off?.resolveLazy(SB)).toEqual({ envId: "sb-env", cwd: "/app" });
-    const descOnly = sel(() => [env("fix", { rootDir: "/srv/fix" })], { pickDefaultEnvId: () => { throw new Error("No env"); }, activeSettings: true });
-    expect([descOnly?.activeEnvId, descOnly?.candidateEnv.id]).toEqual([undefined, "fix"]);
+    eq(off?.resolveLazy(SB), { envId: "sb-env", cwd: "/app" });
+    const descOnly = sel(() => [env("fix", { rootDir: "/srv/fix" })], { pickDefaultEnvId: () => boom("No env"), activeSettings: true });
+    eq([descOnly?.activeEnvId, descOnly?.candidateEnv.id], [undefined, "fix"]);
     const rcwd = (over: Partial<Parameters<typeof resolveCwd>[0]>) =>
       resolveCwd({ mainWorkspaceDir: hostWs, localEnvId: "local", targetCwd: hostWs, resolvedEnvId: "sb-env", envRootDir: "/app", onlineComputerCount: 1, ...over });
-    expect([rcwd({ targetCwd: "/app/pkg/api" }), rcwd({ resolvedEnvId: "ra", envRootDir: "/srv/a", onlineComputerCount: 2 })]).toEqual(["/app/pkg/api", hostWs]);
+    eq([rcwd({ targetCwd: "/app/pkg/api" }), rcwd({ resolvedEnvId: "ra", envRootDir: "/srv/a", onlineComputerCount: 2 })], ["/app/pkg/api", hostWs]);
     const multi = [local, env("ra", { rootDir: "/srv/a" }), env("rb", { rootDir: "/srv/b" })];
-    expect(sel(() => multi, { topicTargetDeviceId: "rb" })).toMatchObject({ activeEnvId: "rb", cwd: "/srv/b" });
+    mo(sel(() => multi, { topicTargetDeviceId: "rb" }), { activeEnvId: "rb", cwd: "/srv/b" });
     const [noSb, ssh] = [env("leg", { capabilities: ["worker-isolation-unavailable"] }), env("ssh", { kind: "ssh", capabilities: [] })];
     const o = { activeSettings: false, isLocal: false };
-    expect([isUsable(noSb, { ...o, hubTrustMode: SB }), isUsable(ssh, { ...o, hubTrustMode: SB }), isUsable(ssh, { ...o, hubTrustMode: TR }), sel(() => [noSb, ssh])])
-      .toEqual([false, false, true, undefined]);
+    eq([isUsable(noSb, { ...o, hubTrustMode: SB }), isUsable(ssh, { ...o, hubTrustMode: SB }), isUsable(ssh, { ...o, hubTrustMode: TR }), sel(() => [noSb, ssh])], [false, false, true, undefined]);
   });
 });

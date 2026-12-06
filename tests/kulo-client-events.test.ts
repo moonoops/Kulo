@@ -37,8 +37,7 @@ import { createScriptedModels, seedKuloTicket as seedTicket } from "./helpers/hu
 import { createMockHttpServer as mockHttp, listenServer as listen, waitWsClosed as waitClosed } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import {
-  createGate, readJson, registerCleanup as onClean, stubEnv, useTempDir as tmpDir,
-  writeFile, writeJson,
+  createGate, readJson, registerCleanup as onClean, stubEnv, useTempDir as tmpDir, withSqliteDb as withDb, writeFile, writeJson,
 } from "./helpers/temp-env.js";
 import { hasWatchTestConnector, openWatchTestHub } from "./helpers/watch-hub.js";
 
@@ -52,8 +51,18 @@ const VOICE = {
   tts: { enabled: false, voice: "", modelId: "", hasCredential: false, speed: "normal" },
   call: { enabled: false, voice: "", modelId: "", hasCredential: false, status: "unverified" },
 } as const;
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
 const match = (got: unknown, exp: object) => expect(got).toMatchObject(exp);
 const dup = <T extends object>(a: T) => ({ ...a, deduplicated: true });
+const runSeq = async <T>(xs: readonly T[], fn: (x: T) => Promise<unknown>) => {
+  for (const x of xs) {
+    await fn(x);
+  }
+};
+const fail = (m: string): never => {
+  throw new Error(m);
+};
 
 afterEach(() => {
   vi.useRealTimers();
@@ -61,20 +70,19 @@ afterEach(() => {
 });
 
 function parseSse(raw: string) {
-  const m = /^id: (\d+)\nevent: ([\w.]+)\ndata: (.+)$/su.exec(raw);
-  if (!m) throw new Error("Invalid SSE event");
+  const m = /^id: (\d+)\nevent: ([\w.]+)\ndata: (.+)$/su.exec(raw) ?? fail("Invalid SSE event");
   const message = JSON.parse(m[3]!) as Msg;
   const id = Number(m[1]);
-  expect([m[2], Number.isSafeInteger(id)]).toEqual([message.type, true]);
+  eq([m[2], Number.isSafeInteger(id)], [message.type, true]);
   return { id, message };
 }
 
 function readSse(res: Response, cancel: () => void) {
-  expect([
+  eq([
     res.status,
     /^text\/event-stream\b/u.test(res.headers.get("content-type") ?? ""),
     res.headers.get("cache-control")?.includes("no-store"),
-  ]).toEqual([200, true, true]);
+  ], [200, true, true]);
   const rd = res.body!.pipeThrough(new TextDecoderStream()).getReader();
   let buf = "";
   const block = async (): Promise<string | undefined> => {
@@ -86,15 +94,18 @@ function readSse(res: Response, cancel: () => void) {
         return chunk;
       }
       const next = await rd.read();
-      if (next.done) return;
+      if (next.done) {
+        return;
+      }
       buf += next.value;
     }
   };
   const event = async () => {
     let raw = await block();
-    while (raw?.startsWith(":")) raw = await block();
-    if (!raw) throw new Error("EOF");
-    return parseSse(raw);
+    while (raw?.startsWith(":")) {
+      raw = await block();
+    }
+    return parseSse(raw ?? fail("EOF"));
   };
   const until = async <T extends Msg["type"]>(type: T, fn?: (m: Extract<Msg, { type: T }>) => boolean) => {
     for (;;) {
@@ -113,11 +124,15 @@ function makeJournal() {
   const convs = new Map([["root", 1], ["alpha", 2], ["beta", 3]]);
   const view = (topicId: string) => {
     const cid = convs.get(topicId);
-    if (!cid) throw new ProjectError(404, "topic_not_found", "Unknown topic");
+    if (!cid) {
+      throw new ProjectError(404, "topic_not_found", "Unknown topic");
+    }
     return { topicId, conversationId: cid, live: LIVE, messages: [] };
   };
   const snapshot = vi.fn<PubSnap>(async (topicId, principalId, version, emit, opts) => {
-    if (opts?.isCurrent?.() === false) return;
+    if (opts?.isCurrent?.() === false) {
+      return;
+    }
     const t = view(convs.has(topicId) ? topicId : "root");
     emit({
       type: SNAP, activeTopicId: t.topicId, activeConversationId: t.conversationId,
@@ -125,11 +140,11 @@ function makeJournal() {
       topics: [], messages: [], tickets: [], envs: [], slots: SLOTS, live: LIVE, topicReadAt: { [principalId]: 1 },
     });
   });
-  const stream = new ClientEventStream(snapshot, { publishCurrentTopicView: async (topic, pub) => { pub(view(topic)); } }, () => privacy);
+  const stream = new ClientEventStream(snapshot, { publishCurrentTopicView: async (topic, pub) => void pub(view(topic)) }, () => privacy);
   onClean(() => stream.close());
   const emit = (msg: Msg) => stream.broadcast(msg, JSON.stringify(msg));
   const notify = (id: string) => emit({ type: "hub.notification", event: { id, kind: "reply_completed", topicId: "alpha", createdAt: 1 } });
-  return { stream, snapshot, emit, notify, convs, markPrivate: () => { privacy++; } };
+  return { stream, snapshot, emit, notify, convs, markPrivate: () => void privacy++ };
 }
 
 async function openJournalServer() {
@@ -137,10 +152,7 @@ async function openJournalServer() {
   const f = makeJournal();
   const server = http.createServer((req, res) => {
     const url = new URL(req.url!, "http://localhost");
-    void f.stream.open(req, res, url, String(req.headers["x-test-principal"]), () => {
-      active++;
-      return () => { active--; };
-    }).catch(() => res.writeHead(500).end());
+    void f.stream.open(req, res, url, String(req.headers["x-test-principal"]), () => (active++, () => void active--)).catch(() => res.writeHead(500).end());
   });
   const port = await listen(server);
   const open = async (query = "", principal = "watch", since?: number) => {
@@ -164,9 +176,9 @@ async function openWatch(enableLocalEnv = false) {
   const sync = (requestId?: string) => sub({ type: "state.sync", ...(requestId ? { requestId } : {}) });
   const rej = async (msg: unknown, status: number, token?: string) => {
     const res = await f.request(CMD, "POST", msg, token);
-    expect(res.status).toBe(status);
+    is(res.status, status);
     const parsed = JSON.parse(res.data) as CmdErr;
-    expect([parsed.error, typeof parsed.code]).toEqual([parsed.message, "string"]);
+    eq([parsed.error, typeof parsed.code], [parsed.message, "string"]);
     return parsed;
   };
   return { ...f, sub, sync, rej };
@@ -183,10 +195,10 @@ async function openWatchWs(f: WatchFx) {
   ws.on("message", (raw) => frames.push(JSON.parse(raw.toString())));
   await once(ws, "open");
   onClean(() => {
-    if (ws.readyState !== ws.CLOSED) ws.close();
+    ws.readyState !== ws.CLOSED && ws.close();
     return waitClosed(ws);
   });
-  await vi.waitFor(() => expect(frames.some((fr) => fr.type === SNAP)).toBe(true), { timeout: 5_000 });
+  await vi.waitFor(() => is(frames.some((fr) => fr.type === SNAP), true), { timeout: 5_000 });
   return async (msg: C2H) => {
     const off = frames.length;
     ws.send(JSON.stringify(msg));
@@ -204,7 +216,7 @@ describe("client SSE journal & command auth", () => {
     const j = makeJournal();
     const capture = async (cursor?: number) => {
       const req = new http.IncomingMessage(new Socket());
-      if (cursor !== undefined) req.headers["last-event-id"] = String(cursor);
+      cursor !== undefined && (req.headers["last-event-id"] = String(cursor));
       const res = new http.ServerResponse(req);
       const frames: string[] = [];
       vi.spyOn(res, "write").mockImplementation((c) => (frames.push(String(c)), true));
@@ -218,21 +230,21 @@ describe("client SSE journal & command auth", () => {
       return baseJ(...args);
     });
     const init = await capture();
-    expect(init.map((fr) => fr.message)).toEqual([expect.objectContaining({ type: SNAP }), change]);
+    eq(init.map((fr) => fr.message), [expect.objectContaining({ type: SNAP }), change]);
     expect(init[1]!.id).toBeGreaterThan(init[0]!.id);
     j.stream.disconnect();
     const offline = { type: "hub.push_config_updated", updatedAt: 11, pushRelayEnabled: false } as const;
     j.emit(offline);
     const resumedJ = await capture(init[0]!.id);
-    expect(resumedJ).toEqual([init[1], { id: expect.any(Number), message: offline }]);
-    expect([resumedJ[1]!.id > resumedJ[0]!.id, j.snapshot.mock.calls.length]).toEqual([true, 1]);
+    eq(resumedJ, [init[1], { id: expect.any(Number), message: offline }]);
+    eq([resumedJ[1]!.id > resumedJ[0]!.id, j.snapshot.mock.calls.length], [true, 1]);
 
     const f = await openJournalServer();
     const qd = "?topic=alpha&ticketDeltas=1";
     const first = await f.open(qd);
     const anchor = (await first.until(SNAP)).id;
     first.close();
-    await vi.waitFor(() => expect(f.registered()).toBe(0));
+    await vi.waitFor(() => is(f.registered(), 0));
     f.emit({ type: "hub.messages", topicId: "beta", messages: [{ id: 3, role: "user", text: "other" }] });
     f.emit({ type: "hub.messages", topicId: "alpha", messages: [{ id: 1, role: "user", text: "selected" }] });
     f.emit({ type: "hub.live", topicId: "alpha", live: { ...LIVE, busy: true } });
@@ -241,34 +253,33 @@ describe("client SSE journal & command auth", () => {
     f.stream.publishReadCursors("watch", { alpha: 9 });
     f.notify("offline");
     const resumed = await f.open(`${qd}&lastEventId=4`, "watch", anchor);
-    const frames = [];
-    for (let n = 0; n < 5; n++) frames.push(await resumed.event());
-    expect(frames.map((e) => e.message.type)).toEqual(["hub.messages", "hub.live", "hub.voice", READ, "hub.notification"]);
-    expect(frames[3]!.message).toEqual({ type: READ, topicReadAt: { alpha: 9 } });
-    expect([anchor, ...frames.map((e) => e.id)].every((id, i, all) => i === 0 || id > all[i - 1]!)).toBe(true);
+    const frames = [await resumed.event(), await resumed.event(), await resumed.event(), await resumed.event(), await resumed.event()];
+    eq(frames.map((e) => e.message.type), ["hub.messages", "hub.live", "hub.voice", READ, "hub.notification"]);
+    eq(frames[3]!.message, { type: READ, topicReadAt: { alpha: 9 } });
+    is([anchor, ...frames.map((e) => e.id)].every((id, i, all) => i === 0 || id > all[i - 1]!), true);
     expect(f.snapshot).toHaveBeenCalledTimes(1);
-    expect(await f.firstEv(`${qd}&Last-Event-ID=${frames[2]!.id}`)).toEqual(frames[3]);
+    eq(await f.firstEv(`${qd}&Last-Event-ID=${frames[2]!.id}`), frames[3]);
     match((await f.firstEv(qd, "peer", frames[3]!.id)).message, { type: SNAP, deliveryIdentity: { principalId: "peer" }, topicReadAt: { peer: 1 } });
     match((await f.firstEv(`?topic=beta&ticketDeltas=1&lastEventId=${anchor}`)).message, { type: SNAP, activeTopicId: "beta" });
     const legacy = await f.open(`?topic=alpha&lastEventId=${anchor}`);
-    expect((await legacy.event()).message.type).toBe(SNAP);
+    is((await legacy.event()).message.type, SNAP);
     f.stream.broadcastTickets((inc) => JSON.stringify(inc
       ? { type: "hub.ticket_delta", previousRevision: 1, ticketRevision: 2, upsert: [], removed: [], slots: SLOTS }
       : { type: "hub.tickets", tickets: [], slots: SLOTS }));
-    expect([(await legacy.event()).message.type, (await resumed.event()).message.type]).toEqual(["hub.tickets", "hub.ticket_delta"]);
+    eq([(await legacy.event()).message.type, (await resumed.event()).message.type], ["hub.tickets", "hub.ticket_delta"]);
 
     const q = "?topic=alpha";
     const base = await f.open(q);
     const baseId = (await base.event()).id;
     base.close();
-    for (let n = 0; n < 140; n++) f.notify(String(n));
+    Array.from({ length: 140 }, (_, n) => f.notify(String(n)));
     const nextReset = (since: number) => f.firstEv(q, "watch", since);
     const reset = await nextReset(baseId);
-    expect([reset.message.type, reset.id > baseId]).toEqual([SNAP, true]);
+    eq([reset.message.type, reset.id > baseId], [SNAP, true]);
     f.notify("private");
     f.markPrivate();
     const fresh = await nextReset(reset.id);
-    expect(fresh.message.type).toBe(SNAP);
+    is(fresh.message.type, SNAP);
     f.convs.set("alpha", 7);
     const changed = await nextReset(fresh.id);
     match(changed.message, { type: SNAP, activeConversationId: 7 });
@@ -296,34 +307,34 @@ describe("client SSE journal & command auth", () => {
     g1.release.resolve();
     const ready = await opening;
     const [first, second] = [await ready.event(), await ready.event()];
-    expect([first.message.type, second.id > first.id]).toEqual([SNAP, true]);
+    eq([first.message.type, second.id > first.id], [SNAP, true]);
     match(second.message, { type: "hub.notification", event: { id: "during-snapshot" } });
     vi.advanceTimersByTime(20_000);
-    expect(await ready.block()).toBe(": keepalive");
+    is(await ready.block(), ": keepalive");
     const peer = await f.open("?topic=alpha", "phone");
     await peer.event();
     f.stream.revoke((p) => p === "watch");
-    expect([await ready.block(), f.registered()]).toEqual([undefined, 1]);
+    eq([await ready.block(), f.registered()], [undefined, 1]);
     f.stream.publishReadCursors("watch", { alpha: 77 });
     f.emit({ type: "hub.topics", topics: [] });
-    expect((await peer.event()).message.type).toBe("hub.topics");
+    is((await peer.event()).message.type, "hub.topics");
     const g2 = blockNext();
     const pending = f.open().then(() => "opened", () => "closed");
     await g2.entered.promise;
-    expect(f.registered()).toBe(2);
+    is(f.registered(), 2);
     f.stream.close();
     g2.release.resolve();
-    expect([await pending, await peer.block(), f.registered()]).toEqual(["closed", undefined, 0]);
+    eq([await pending, await peer.block(), f.registered()], ["closed", undefined, 0]);
     const hub = { isHandoverBarrierActive: false, hasSubmittedRequest: vi.fn(), deliverClientMessage: vi.fn() };
     const devices = { isLocalPrincipal: () => false, isActivePairedPrincipal: () => false, chatMessageSource: vi.fn() };
     const session = {
       principalId: "revoked", sourceDeviceKnown: true, selectedTopic: "root",
       selectTopic: vi.fn(), syncState: vi.fn(), onPresence: vi.fn(),
     };
-    for (const msg of [{ type: "state.sync" }, { type: "chat.send", content: "stale" }] as const) {
-      await expect(dispatchCmd(hub, devices, session, msg)).rejects.toMatchObject({ status: 403 });
-    }
-    expect([session.syncState.mock.calls.length, hub.deliverClientMessage.mock.calls.length]).toEqual([0, 0]);
+    await runSeq([{ type: "state.sync" }, { type: "chat.send", content: "stale" }] as const, (msg) =>
+      expect(dispatchCmd(hub, devices, session, msg)).rejects.toMatchObject({ status: 403 }),
+    );
+    eq([session.syncState.mock.calls.length, hub.deliverClientMessage.mock.calls.length], [0, 0]);
   });
 });
 
@@ -336,7 +347,7 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
       const ac = new AbortController();
       const url = new URL("/api/client/events", f.origin);
       url.searchParams.set("topic", T);
-      if (deltas) url.searchParams.set("ticketDeltas", "1");
+      deltas && url.searchParams.set("ticketDeltas", "1");
       const res = await pinnedFetch(url, {
         headers: { authorization: `Bearer ${f.watch.clientToken}`, ...(cursor && { "Last-Event-ID": String(cursor) }) },
         signal: ac.signal,
@@ -357,27 +368,25 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
     });
     const delta = await modern.until("hub.ticket_delta", (m) => m.upsert.some((t) => t.id === "sse-ticket"));
     const full = await legacy.until("hub.tickets", (m) => m.tickets.some((t) => t.id === "sse-ticket"));
-    expect([delta.message.previousRevision, delta.message.upsert]).toEqual([snap.ticketRevision, full.message.tickets]);
+    eq([delta.message.previousRevision, delta.message.upsert], [snap.ticketRevision, full.message.tickets]);
     modern.close();
     legacy.close();
     const readAt = Date.now();
     const postRead = (ts: number) => f.request("/api/mobile/presence", "POST", { topicReadAt: { [T]: ts } }, f.phone.clientToken);
-    expect((await postRead(readAt)).status).toBe(200);
+    is((await postRead(readAt)).status, 200);
     const read = await (await openSse(true, delta.id)).until(READ, (m) => m.topicReadAt[T] === readAt);
     expect(read.id).toBeGreaterThan(delta.id);
     match((await (await openSse(false)).until(SNAP)).message.topicReadAt, { [T]: readAt });
     const caughtUp = await openSse(true, read.id);
-    expect((await postRead(readAt + 1)).status).toBe(200);
-    expect((await caughtUp.event()).message).toEqual({ type: READ, topicReadAt: { [T]: readAt + 1 } });
+    is((await postRead(readAt + 1)).status, 200);
+    eq((await caughtUp.event()).message, { type: READ, topicReadAt: { [T]: readAt + 1 } });
     const probe = await f.sync("cap");
-    expect([probe.ack, probe.events]).toEqual([{ type: ACK, action: "state.sync", requestId: "cap", topicId: "root" }, [probe.snapshot, probe.ack]]);
+    eq([probe.ack, probe.events], [{ type: ACK, action: "state.sync", requestId: "cap", topicId: "root" }, [probe.snapshot, probe.ack]]);
     match(probe.snapshot, { type: SNAP, activeTopicId: "root", deliveryIdentity: DI });
     const sel = await f.sub({ type: "topic.select", topicId: T, selectionVersion: 4, requestId: "choose" });
     match(sel.snapshot, { activeTopicId: T, activeConversationId: topic.conversationId, selectionVersion: 4 });
-    expect([sel.events, (await f.sync()).snapshot?.activeTopicId]).toEqual([[sel.snapshot, sel.ack], "root"]);
-    match(await f.rej({ type: "topic.select", topicId: "missing", requestId: "bad" }, 404), {
-      code: "topic_not_found", topicId: "missing", requestId: "bad", retryable: false,
-    });
+    eq([sel.events, (await f.sync()).snapshot?.activeTopicId], [[sel.snapshot, sel.ack], "root"]);
+    match(await f.rej({ type: "topic.select", topicId: "missing", requestId: "bad" }, 404), { code: "topic_not_found", topicId: "missing", requestId: "bad", retryable: false });
     match(await f.rej({ type: "topic.select", topicId: T, selectionVersion: -1 }, 400), { code: "invalid_topic_selection" });
     const fullSnap = f.hub.getFullClientSnapshot.bind(f.hub);
     const spy = vi.spyOn(f.hub, "getFullClientSnapshot");
@@ -389,20 +398,20 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
     mockSized(midBytes);
     const midRes = await f.request(CMD, "POST", { type: "state.sync", requestId: "large" });
     const midBody = JSON.parse(midRes.data) as CmdOk;
-    expect([midRes.status, Buffer.byteLength(midRes.data) < 8 * 1024 * 1024, Object.hasOwn(midBody, "snapshot"), midBody.events[1]])
-      .toEqual([200, true, false, midBody.ack]);
-    expect(midBody.events[0]?.type === SNAP && midBody.events[0].topics[0]?.title.length).toBe(midBytes);
+    eq([midRes.status, Buffer.byteLength(midRes.data) < 8 * 1024 * 1024, Object.hasOwn(midBody, "snapshot"), midBody.events[1]],
+      [200, true, false, midBody.ack]);
+    is(midBody.events[0]?.type === SNAP && midBody.events[0].topics[0]?.title.length, midBytes);
     mockSized(8 * 1024 * 1024);
     const over = await f.sync("over");
-    expect(over).toEqual({ ok: true, ack: over.ack, events: [over.ack] });
+    eq(over, { ok: true, ack: over.ack, events: [over.ack] });
     const pres = { type: "client.presence", state: "foreground", activeTopicId: "root", seq: 1, requestId: "pres" } as const;
     match((await f.sub(pres)).ack, { action: pres.type, requestId: "pres" });
-    for (const [payload, exp] of [
+    await runSeq([
       [{ ...pres, state: "other" }, { code: "invalid_presence", retryable: false }],
       [{ type: "chat.send", content: "bad", targetDeviceId: 9 }, { code: "invalid_device_target" }],
       [{ type: "settings.assistant.send", content: "hi", requestId: "ws" }, { code: "unsupported_action", action: "settings.assistant.send", requestId: "ws" }],
       [[], { code: "invalid_message" }],
-    ] as const) match(await f.rej(payload, 400), exp);
+    ] as const, async ([payload, exp]) => match(await f.rej(payload, 400), exp));
     f.hub.beginHandoverBarrier();
     try {
       match((await f.sync("r1")).ack, { requestId: "r1" });
@@ -411,8 +420,8 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
     } finally {
       f.hub.releaseHandoverBarrier();
     }
-    expect((await f.admin(`/api/devices/${f.phone.deviceId}`, "DELETE")).status).toBe(200);
-    expect(await caughtUp.block()).toBeUndefined();
+    is((await f.admin(`/api/devices/${f.phone.deviceId}`, "DELETE")).status, 200);
+    is(await caughtUp.block(), undefined);
     match((await (await openSse(true, delta.id)).event()).message, { type: SNAP, deliveryIdentity: { principalId: f.watch.deviceId }, topicReadAt: {} });
   });
 
@@ -427,16 +436,16 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
       type: ACK, action: "chat.send", requestId: chat.requestId, conversationId: cid,
       submissionId: expect.any(Number), delivery: expect.stringMatching(/^(accepted|queued)$/),
     });
-    expect([first.events, await sendWs(chat), (await f.sub(chat)).ack]).toEqual([[first.ack], dup(first.ack), dup(first.ack)]);
+    eq([first.events, await sendWs(chat), (await f.sub(chat)).ack], [[first.ack], dup(first.ack), dup(first.ack)]);
     const conflict = await f.rej({ ...chat, content: "changed" }, 409);
     const { error: _m, ...wsConflict } = conflict;
-    expect(await sendWs({ ...chat, content: "changed" })).toEqual(wsConflict);
+    eq(await sendWs({ ...chat, content: "changed" }), wsConflict);
     match(conflict, { action: "chat.send", requestId: chat.requestId, code: CONF, retryable: false });
     match(await f.rej(chat, 409, f.phone.clientToken), { code: CONF });
     match(await f.rej({ ...chat, requestId: "stale", expectedConversationId: cid + 90 }, 409), { code: "root_conversation_rotated", retryable: false });
     const afterChat = await f.sync("after");
-    expect(afterChat.snapshot?.messages.filter((r) => r.requestId === chat.requestId && r.role === "user"))
-      .toEqual([expect.objectContaining({ text: chat.content, sourceDeviceKind: "watchos" })]);
+    eq(afterChat.snapshot?.messages.filter((r) => r.requestId === chat.requestId && r.role === "user"),
+      [expect.objectContaining({ text: chat.content, sourceDeviceKind: "watchos" })]);
     const abort = { type: "chat.abort", requestId: "w-abort", topicId: "root", expectedConversationId: cid } as const;
     match((await f.sub(abort)).ack, { action: abort.type, conversationId: cid });
     match(await sendWs(abort), { action: abort.type, deduplicated: true });
@@ -445,18 +454,18 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
       scope: f.hub.config.localEnvRoot ?? f.hub.config.stateDir, executeAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
     const detail = async () => (await f.hub.inspectTicketDetail(tk.id)).ticket;
-    await vi.waitFor(async () => expect((await detail()).waiting?.reason).toBe("time"), { timeout: 5_000 });
+    await vi.waitFor(async () => is((await detail()).waiting?.reason, "time"), { timeout: 5_000 });
     const steer = { type: "ticket.steer", ticketId: tk.id, text: "Updated", commandId: "w-steer" } as const;
     const steerAck = await sendWs(steer);
     match(steerAck, { type: ACK, action: steer.type, ticketId: tk.id, commandId: steer.commandId });
     const epoch = (await detail()).runEpoch;
-    expect([(await f.sub(steer)).ack, (await detail()).runEpoch]).toEqual([dup(steerAck), epoch]);
+    eq([(await f.sub(steer)).ack, (await detail()).runEpoch], [dup(steerAck), epoch]);
     match(await f.rej({ ...steer, text: "changed" }, 409), { code: CONF });
     match(await sendWs({ type: "ticket.stop", ticketId: tk.id, commandId: "ws-stop" }), { type: ACK, action: "ticket.stop" });
     const closeCmd = { type: "ticket.close", ticketId: tk.id, kind: "obsolete", reason: "Done", commandId: "w-close" } as const;
     const closed = await f.sub(closeCmd);
-    expect([closed.ack, await sendWs(closeCmd), (await detail()).status])
-      .toEqual([expect.objectContaining({ action: closeCmd.type, commandId: closeCmd.commandId }), dup(closed.ack), "closed"]);
+    eq([closed.ack, await sendWs(closeCmd), (await detail()).status],
+      [expect.objectContaining({ action: closeCmd.type, commandId: closeCmd.commandId }), dup(closed.ack), "closed"]);
   });
 });
 
@@ -484,16 +493,6 @@ const mkState = (...tickets: TicketRecord[]): KuloDurableState & JsonObject => (
 }) as KuloDurableState & JsonObject;
 const migrateV1 = (v: KuloDurableState & JsonObject) => KuloStateDoc.definition.migrate!(v, 1) as KuloDurableState;
 const sha256 = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-
-function withDb<T>(file: string, fn: (db: DatabaseSync) => T, readOnly = false): T {
-  const db = new DatabaseSync(file, { readOnly });
-  try {
-    return fn(db);
-  } finally {
-    db.close();
-  }
-}
-
 const storedVer = (file: string) =>
   withDb(file, (db) => (db.prepare("SELECT MAX(version) AS v FROM document_revisions").get() as { v: number }).v, true);
 
@@ -508,7 +507,7 @@ async function seedState(root: string, value = mkState(mkTicket("T1")), version 
     kind: "kulo.state", version, scope: "session", initial: () => structuredClone(value), checkpointWhen: () => true,
   });
   const h = await openHarness(root);
-  await h.commit(async (tx) => { await tx.doc(legacy); }, ctx);
+  await h.commit(async (tx) => void (await tx.doc(legacy)), ctx);
   await h.close(ctx);
   return legacy;
 }
@@ -557,13 +556,9 @@ function spawnTracked(args: string[], opts: Parameters<typeof spawn>[2], sig: No
   const child = spawn(process.execPath, args, opts);
   const exited = once(child, "exit");
   onClean(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill(sig);
+    child.exitCode === null && child.signalCode === null && child.kill(sig);
     const t = sig === "SIGTERM" ? setTimeout(() => child.kill("SIGKILL"), 2_000) : undefined;
-    try {
-      await exited;
-    } finally {
-      clearTimeout(t);
-    }
+    await exited.finally(() => clearTimeout(t));
   });
   return { child, exited };
 }
@@ -574,22 +569,20 @@ describe("Kulo state v3 migration", () => {
     old.subagents![mkChild("T1").id] = mkChild("T1", { state: "ready", lastSummary: "done" });
     const before = structuredClone(old);
     const mig = migrateV1(old);
-    expect(old).toEqual(before);
-    expect(mig.tickets.T1).toEqual({
-      ...before.tickets.T1, status: "waiting", waiting: { reason: "user", since: 20, detail: "continue?" },
-    });
-    expect([mig.tickets.T2?.status, mig.slots, mig.topics, mig.commandIndex, mig.nextTicketNumber])
-      .toEqual(["waiting", { holders: [], writeHolders: ["T2"] }, before.topics, before.commandIndex, 17]);
-    for (const [state, lastSummary] of [["running", undefined], [undefined, undefined], [undefined, "prev"]] as const) {
+    eq(old, before);
+    eq(mig.tickets.T1, { ...before.tickets.T1, status: "waiting", waiting: { reason: "user", since: 20, detail: "continue?" } });
+    eq([mig.tickets.T2?.status, mig.slots, mig.topics, mig.commandIndex, mig.nextTicketNumber],
+      ["waiting", { holders: [], writeHolders: ["T2"] }, before.topics, before.commandIndex, 17]);
+    ([["running", undefined], [undefined, undefined], [undefined, "prev"]] as const).forEach(([state, lastSummary]) => {
       const s = mkState(mkTicket("T1"), mkTicket("T2"));
       const active = mkChild("T2", { state, lastSummary });
       s.subagents![active.id] = active;
       s.slots = { normalHolders: ["T1"], urgentHolders: [] } as unknown as KuloDurableState["slots"];
       const res = migrateV1(s);
-      expect(res.tickets.T1?.status).toBe("waiting");
+      is(res.tickets.T1?.status, "waiting");
       match(res.tickets.T2, { status: "pausing", waiting: { reason: "user" }, envId: "legacy-device", workspaceDir: "/legacy/T2", runEpoch: 5 });
-      expect([res.slots, res.subagents?.[active.id]]).toEqual([expect.objectContaining({ holders: ["T2"], writeHolders: ["T2"] }), active]);
-    }
+      eq([res.slots, res.subagents?.[active.id]], [expect.objectContaining({ holders: ["T2"], writeHolders: ["T2"] }), active]);
+    });
   });
 
   it.each([
@@ -602,16 +595,17 @@ describe("Kulo state v3 migration", () => {
     const cur = await openHarness(root);
     await cur.commit(async (tx) => {
       const s = await tx.doc(KuloStateDoc);
-      expect(s.tickets.T1?.status).toBe("waiting");
+      is(s.tickets.T1?.status, "waiting");
       s.nextTicketNumber = nextNum;
     }, ctx);
     await cur.close(ctx);
-    expect([storedVer(j(root, DB)), storedVer(j(root, BACKUP))]).toEqual([3, ver]);
+    eq([storedVer(j(root, DB)), storedVer(j(root, BACKUP))], [3, ver]);
     const oldProg = await openHarness(root);
     const re = new RegExp(`newer version 3 than ${ver}`);
-    await expect(oldProg.snapshot(legacy, ctx)).rejects.toThrow(re);
-    await expect(oldProg.commit(async (tx) => { (await tx.doc(legacy)).nextTicketNumber = 0; }, ctx)).rejects.toThrow(re);
-    expect((await oldProg.snapshot(KuloStateDoc, ctx))?.nextTicketNumber).toBe(nextNum);
+    const failP = (p: Promise<unknown>, r: RegExp | string) => expect(p).rejects.toThrow(r);
+    await failP(oldProg.snapshot(legacy, ctx), re);
+    await failP(oldProg.commit(async (tx) => void ((await tx.doc(legacy)).nextTicketNumber = 0), ctx), re);
+    is((await oldProg.snapshot(KuloStateDoc, ctx))?.nextTicketNumber, nextNum);
   });
 
   it("backs up WAL once, reuses backups & rejects bad states", async () => {
@@ -627,12 +621,12 @@ describe("Kulo state v3 migration", () => {
     const bPath = j(root, BACKUP);
     const initHash = sha256(bPath);
     match(withDb(bPath, (db) => db.prepare("SELECT v FROM wal_probe").get(), true), { v: "before" });
-    expect([storedVer(bPath), storedVer(j(root, DB))]).toEqual([1, 1]);
+    eq([storedVer(bPath), storedVer(j(root, DB))], [1, 1]);
     writer.exec("INSERT INTO wal_probe VALUES('after');");
     await prep(root);
-    expect([sha256(bPath), readTxt(j(root, MARKER))]).toEqual([initHash, firstMarker]);
+    eq([sha256(bPath), readTxt(j(root, MARKER))], [initHash, firstMarker]);
     if (process.platform !== "win32") {
-      expect([fs.statSync(bPath).mode & 0o777, fs.statSync(j(root, MARKER)).mode & 0o777]).toEqual([0o600, 0o600]);
+      eq([fs.statSync(bPath).mode & 0o777, fs.statSync(j(root, MARKER)).mode & 0o777], [0o600, 0o600]);
     }
     const reuse = tmpDir();
     await seedState(reuse);
@@ -643,36 +637,36 @@ describe("Kulo state v3 migration", () => {
     src.exec("CREATE TABLE after_backup(v TEXT);");
     src.close();
     await prep(reuse);
-    expect([sha256(j(reuse, BACKUP)), readJson<{ backupFile: string }>(reuse, MARKER).backupFile]).toEqual([reuseHash, BACKUP]);
+    eq([sha256(j(reuse, BACKUP)), readJson<{ backupFile: string }>(reuse, MARKER).backupFile], [reuseHash, BACKUP]);
     const fresh = j(tmpDir(), "new-state");
     await prep(fresh);
     match(readJson(fresh, MARKER), { version: 3 });
     await prep(fresh);
-    expect(fs.readdirSync(fresh)).toEqual([MARKER]);
-    type BadCase = [(d: string) => Promise<void> | void, RegExp | undefined, (d: string) => void];
-    const cases: BadCase[] = [
-      [(d) => writeFile(j(d, MARKER), '{"version":4}'), /newer version 4 than 3/, (d) => expect(fs.readdirSync(d)).toEqual([MARKER])],
-      [async (d) => {
-        await seedState(d);
-        withDb(j(d, DB), (db) => db.exec("UPDATE document_revisions SET version = 4;"));
-        writeFile(j(d, MARKER), '{"version":3,"preparedAt":0}');
-      }, /newer version 4 than 3/, (d) => expect([exists(j(d, "backups")), storedVer(j(d, DB))]).toEqual([false, 4])],
-      [async (d) => {
-        await seedState(d);
-        writeFile(j(d, BACKUP), "incomplete");
-      }, undefined, (d) => expect(exists(j(d, MARKER))).toBe(false)],
-      [async (d) => {
-        await seedState(d);
-        writeFile(j(d, MARKER), '{"version":3,"preparedAt":0,"backupFile":true}');
-      }, /Invalid Kulo state storage version marker/, (d) => expect(exists(j(d, "backups"))).toBe(false)],
-    ];
-    for (const [setup, re, check] of cases) {
-      const d = tmpDir();
-      await setup(d);
-      const p = expect(prep(d)).rejects;
+    eq(fs.readdirSync(fresh), [MARKER]);
+    const d = (id: string) => j(tmpDir(), id);
+    const badCase = async (setup: (d: string) => Promise<void> | void, re: RegExp | undefined, check: (d: string) => void) => {
+      const dir = d("bad");
+      await setup(dir);
+      const p = expect(prep(dir)).rejects;
       await (re ? p.toThrow(re) : p.toThrow());
-      check(d);
-    }
+      check(dir);
+    };
+    await runSeq([
+      [(dir: string) => writeFile(j(dir, MARKER), '{"version":4}'), /newer version 4 than 3/, (dir: string) => eq(fs.readdirSync(dir), [MARKER])],
+      [async (dir: string) => {
+        await seedState(dir);
+        withDb(j(dir, DB), (db) => db.exec("UPDATE document_revisions SET version = 4;"));
+        writeFile(j(dir, MARKER), '{"version":3,"preparedAt":0}');
+      }, /newer version 4 than 3/, (dir: string) => eq([exists(j(dir, "backups")), storedVer(j(dir, DB))], [false, 4])],
+      [async (dir: string) => {
+        await seedState(dir);
+        writeFile(j(dir, BACKUP), "incomplete");
+      }, undefined, (dir: string) => is(exists(j(dir, MARKER)), false)],
+      [async (dir: string) => {
+        await seedState(dir);
+        writeFile(j(dir, MARKER), '{"version":3,"preparedAt":0,"backupFile":true}');
+      }, /Invalid Kulo state storage version marker/, (dir: string) => is(exists(j(dir, "backups")), false)],
+    ] as const, ([s, r, c]) => badCase(s, r, c));
   });
 });
 
@@ -690,9 +684,7 @@ describe("Hub state ownership", () => {
        process.send("ready"); process.on("message", () => o.close());`,
       root,
     ], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
-    await expect(Promise.race([
-      once(child, "message"), exited.then(() => { throw new Error("Owner exited early"); }),
-    ])).resolves.toMatchObject({ 0: "ready" });
+    await expect(Promise.race([once(child, "message"), exited.then(() => fail("Owner exited early"))])).resolves.toMatchObject({ 0: "ready" });
     expect(() => StateOwner.acquire(alias)).toThrow(InUseErr);
     StateOwner.acquire(j(dir, "other")).close();
     child.kill("SIGKILL");
@@ -714,16 +706,16 @@ describe("Hub state ownership", () => {
     fs.writeFileSync(markerPath, "invalid-if-opened");
     try {
       await expect(openOwnerHub(dir, server.port + 1)).rejects.toBeInstanceOf(InUseErr);
-      expect((await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets[ticket.id]!.runEpoch).toBe(epoch);
+      is((await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets[ticket.id]!.runEpoch, epoch);
     } finally {
       fs.writeFileSync(markerPath, saved);
     }
     const url = await opening;
-    expect([url?.origin, url?.searchParams.get("token")]).toEqual([server.localUrl, TOK]);
-    for (const badTok of ["wrong", undefined]) await expect(findHub(dir, badTok)).rejects.toThrow("管理密钥");
+    eq([url?.origin, url?.searchParams.get("token")], [server.localUrl, TOK]);
+    await runSeq(["wrong", undefined], (badTok) => expect(findHub(dir, badTok)).rejects.toThrow("管理密钥"));
     expect(readTxt(j(dir, "hub-endpoint.json"))).not.toContain(TOK);
     const { stdout } = await runCliOpen(dir, ["--standalone", "--no-open"]);
-    expect([stdout.includes("Kulo 已在运行"), stdout.includes(server.localUrl), stdout.includes(TOK)]).toEqual([true, true, false]);
+    eq([stdout.includes("Kulo 已在运行"), stdout.includes(server.localUrl), stdout.includes(TOK)], [true, true, false]);
 
     const retryDir = tmpDir();
     const rMarker = j(retryDir, MARKER);
@@ -744,7 +736,7 @@ describe("Hub state ownership", () => {
     const hub = await openOwnerHub(dir);
     onClean(() => hub.close());
     const server = await startHubSrv(hub, { host: "127.0.0.1", port: 0, runtimeOwner: owner });
-    expect((await discover(dir, TOK))?.status.role).toBe("hub");
+    is((await discover(dir, TOK))?.status.role, "hub");
     await server.close();
     await hub.close();
     expect(() => claimRt(dir)).toThrow("已在运行");
@@ -756,9 +748,9 @@ describe("Hub state ownership", () => {
     onClean(() => peer.close());
     const found = await finding;
     match(found?.status, { role: "joined", ready: false });
-    expect(found?.url.origin).toBe(peer.url);
+    is(found?.url.origin, peer.url);
     const { stdout } = await cli;
-    expect([stdout.includes(peer.url), stdout.includes(TOK)]).toEqual([true, false]);
+    eq([stdout.includes(peer.url), stdout.includes(TOK)], [true, false]);
     savePeer(cfg, cfgPath);
     expect((await runCliOpen(dir, ["--no-open", "--port", "0"])).stdout).toContain(peer.url);
 
@@ -768,11 +760,11 @@ describe("Hub state ownership", () => {
     const unrelated = await mockHttp({ "*": "ok" });
     const unpublish = staleOwner.publish(unrelated.server.address() as { port: number; address: string; family: string });
     await expect(findHub(staleDir, TOK, 30)).rejects.toThrow("暂未就绪");
-    expect([unrelated.requests.length > 0, JSON.stringify(unrelated.requests).includes(TOK)]).toEqual([true, false]);
+    eq([unrelated.requests.length > 0, JSON.stringify(unrelated.requests).includes(TOK)], [true, false]);
     unpublish();
     const wait = findHub(staleDir, TOK, 2_000);
     staleOwner.close();
-    expect(await wait).toBeUndefined();
+    is(await wait, undefined);
 
     const raceDir = tmpDir();
     savePeer(peerCfg(raceDir, "concurrent-open"), j(raceDir, "peer", "connection.json"));
@@ -780,12 +772,12 @@ describe("Hub state ownership", () => {
     const attempts = Array.from({ length: 2 }, () => {
       const { child } = spawnTracked(spec.args, { cwd: spec.cwd, env: spec.env, stdio: ["ignore", "pipe", "ignore"] }, "SIGTERM");
       let out = "";
-      child.stdout!.on("data", (c) => { out += String(c); });
+      child.stdout!.on("data", (c) => void (out += String(c)));
       return { child, out: () => out };
     });
     await vi.waitFor(() => expect(attempts.filter((a) => a.child.exitCode === 0)).toHaveLength(1), { timeout: 12_000 });
     const running = await discover(raceDir, TOK);
     match(running?.status, { role: "joined", pid: attempts.find((a) => a.child.exitCode === null)?.child.pid });
-    for (const a of attempts) expect([a.out().includes(running!.url.origin), a.out().includes(TOK)]).toEqual([true, false]);
+    attempts.forEach((a) => eq([a.out().includes(running!.url.origin), a.out().includes(TOK)], [true, false]));
   }, 20_000);
 });

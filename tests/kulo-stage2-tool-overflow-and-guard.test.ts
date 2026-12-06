@@ -8,14 +8,18 @@ import {
   type ConversationId, type ConversationView, type EntryId, type ToolExecutionResult, type ToolHookCall,
 } from "@earendil-works/pi-durable";
 import { CANDIDATE_CHAT_KEEP_RECENT_TOKENS as CAND_KEEP, CANDIDATE_CHAT_SOFT_BACKGROUND_TRIGGER_TOKENS as CAND_SOFT, DEFAULT_COMPACTION_CONFIG as DEF, HARD_CONTEXT_GUARD_CEILING_TOKENS as HARD_CEIL, buildAdaptiveCompactionPolicy, buildChatCompactionPolicy, clampCompactionConfigForWindow, computeContextThresholds, resolveHubConfig } from "../packages/hub/src/config.js";
-import { EARLY_COMPACT_CIRCUIT_MAX_FAILURES, HubContextGuard, estimateActiveContextFromContextView, estimateContextFromWatchView } from "../packages/hub/src/context-compaction.js";
-import { TOOL_OVERFLOW_MARKER_RE, containsToolOverflowMarker, createOrchestratorToolOverflowExtension, type OrchestratorToolOverflowEvent } from "../packages/hub/src/orchestrator-tool-overflow.js";
+import {
+  EARLY_COMPACT_CIRCUIT_MAX_FAILURES, HubContextGuard, createContextCompactionController,
+  estimateActiveContextFromContextView, estimateContextFromWatchView, validateBillionKernel,
+} from "../packages/hub/src/context-compaction.js";
+import { LiveSettingsStore } from "../packages/hub/src/hub-kernel-ports.js";
+import {
+  ORCHESTRATOR_TOOL_OVERFLOW_MAX_BYTES as OVERFLOW_MAX, TOOL_OVERFLOW_MARKER_RE,
+  containsToolOverflowMarker, createOrchestratorToolOverflowExtension, type OrchestratorToolOverflowEvent,
+} from "../packages/hub/src/orchestrator-tool-overflow.js";
+import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
-import { createContextCompactionController, validateBillionKernel } from "../packages/hub/src/context-compaction.js";
-import { LiveSettingsStore } from "../packages/hub/src/hub-kernel-ports.js";
-import { ORCHESTRATOR_TOOL_OVERFLOW_MAX_BYTES as OVERFLOW_MAX } from "../packages/hub/src/orchestrator-tool-overflow.js";
-import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import {
   allToolResults, contentText, createHubFixture, createScriptedModels, textTurn, toolResultText, toolTurn,
 } from "./helpers/hub-harness.js";
@@ -67,13 +71,13 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
     is(adapt.modelOverrides?.["local/qwen-128k"], undefined);
 
     const candCfg = { ...DEF, keepRecentTokens: CAND_KEEP };
-    for (const win of [32_768, 65_536, 128_000, 200_000, 1_000_000]) {
-      for (const r of [thresh(win), thresh(win, candCfg, CAND_SOFT)]) {
+    [32_768, 65_536, 128_000, 200_000, 1_000_000].forEach((win) => {
+      [thresh(win), thresh(win, candCfg, CAND_SOFT)].forEach((r) => {
         expect(r.warnLimit).toBeLessThan(r.blocking);
         expect(r.warnLimit).toBeGreaterThanOrEqual(r.softLimit);
-      }
-      if (win >= 128_000) mo(thresh(win, candCfg, CAND_SOFT), { softLimit: 72_000, keepRecentTokens: 16_000 });
-    }
+      });
+      win >= 128_000 && mo(thresh(win, candCfg, CAND_SOFT), { softLimit: 72_000, keepRecentTokens: 16_000 });
+    });
     const t32 = thresh(32_768);
     eq([t32.softLimit, t32.blocking], [17_818, 24_576]);
     expect(t32.warnLimit).toBeGreaterThan(17_818);
@@ -92,12 +96,12 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
 
     const sim = (soft: number, keep: number) => {
       let [active, peak, sum] = [4_000, 4_000, 0];
-      for (let i = 0; i < 40; i++) {
+      Array.from({ length: 40 }, () => {
         active += 5_500;
         peak = Math.max(peak, active);
         sum += active;
-        if (active > soft) active = 4_000 + keep + 1_500;
-      }
+        active > soft && (active = 4_000 + keep + 1_500);
+      });
       return { peak, avg: Math.round(sum / 40) };
     };
     const [l2, c2] = [thresh(200_000), thresh(200_000, candCfg, CAND_SOFT)];
@@ -178,9 +182,8 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
 
     await addUsers(fx2.hub.rootConversation, 18, (i) => {
       const pad = "filler text ".repeat(200);
-      if (i === 3) return `https://cdn.example.test/doc?sig=${sigSec} ${pad}`;
-      if (i === 2) return `with ${rawSec} token=${argSec} ${pad}`;
-      return `seg ${i} ${pad}`;
+      return i === 3 ? `https://cdn.example.test/doc?sig=${sigSec} ${pad}`
+        : i === 2 ? `with ${rawSec} token=${argSec} ${pad}` : `seg ${i} ${pad}`;
     });
     fx2.hub.connectionManager.rememberSecrets([rawSec]);
     const [d1, d2] = await Promise.all([fx2.hub.compactTopic("root", ctx), fx2.hub.compactTopic("root", ctx)]);
@@ -280,13 +283,15 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     const body = `HEAD_LINE_001\n${"MIDDLE_CHUNK_DATA_".repeat(30)}\ncontains ${secret} here\n${"TRAILING_LINES_".repeat(15)}\nTAIL_END_999`;
     const bodyRes: ToolExecutionResult = { output: [{ type: "text", text: body }] };
 
-    for (const [call, res, api] of [
-      [{ id: "c0", name: "kulo_status" }, bodyRes, mockApi(1)],
-      [{ id: "c1", name: "read", parent: { taskId: 9 as never, callId: "p1" } }, bodyRes, mockApi(1)],
-      [{ id: "c2", name: "bash" }, { ...bodyRes, diagnostics: [{ level: "error" as const, code: "blocked", message: "blocked" }] }, mockApi(1)],
-      [{ id: "c3", name: "read" }, bodyRes, mockApi(99, false, true)],
-      [{ id: "c4", name: "web_fetch" }, bodyRes, mockApi(1, true, false)],
-    ] as const) is(await run(call, res, api), undefined);
+    await Promise.all([
+      { id: "c0", name: "kulo_status" },
+      { id: "c1", name: "read", parent: { taskId: 9 as never, callId: "p1" } },
+      { id: "c2", name: "bash" }, { id: "c3", name: "read" }, { id: "c4", name: "web_fetch" },
+    ].map(async (call, i) => is(await run(
+      call,
+      i === 2 ? { ...bodyRes, diagnostics: [{ level: "error" as const, code: "blocked", message: "blocked" }] } : bodyRes,
+      mockApi(i === 3 ? 99 : 1, i === 4, i === 3),
+    ), undefined)));
 
     const orig: ToolExecutionResult = {
       output: [{ type: "text", text: body }, { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }],
@@ -297,39 +302,31 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     mo(spilled, {
       isError: true, details: orig.details, structuredOutput: orig.structuredOutput, control: { addTools: ["kulo_history_read"] },
     });
-    is(spilled!.output.length, 2);
     const outTxt = outOf(spilled);
-    is(containsToolOverflowMarker(outTxt), true);
-    expect(outTxt).not.toContain(secret);
+    eq([spilled!.output.length, containsToolOverflowMarker(outTxt), outTxt.includes(secret)], [2, true, false]);
     const aid = TOOL_OVERFLOW_MARKER_RE.exec(outTxt)?.[1]!;
 
     const loaded = uploads.getUpload(aid);
     mo(loaded?.record, { internalOnly: true, internalKind: "tool-overflow", ownerId: "agent:1" });
     expect(loaded?.record.referenceScopes).toContain("conversation:1");
     const disk = uploads.readUploadBytes(loaded!).toString("utf8");
-    expect(disk).not.toContain(secret);
-    expect(disk).toContain("[已隐藏]");
-    expect(disk).toContain("MIDDLE_CHUNK_DATA_");
+    eq([disk.includes(secret), disk.includes("[已隐藏]"), disk.includes("MIDDLE_CHUNK_DATA_")], [false, true, true]);
 
     const repTxt = outOf(await run({ id: "spill_1", name: "web_fetch" }, { output: [{ type: "text", text: "RETRY_DIFF_".repeat(30) }] }));
-    is(TOOL_OVERFLOW_MARKER_RE.exec(repTxt)?.[1], aid);
-    expect(repTxt).toContain("HEAD_LINE_001");
-    expect(repTxt).not.toContain("RETRY_DIFF_");
+    eq([TOOL_OVERFLOW_MARKER_RE.exec(repTxt)?.[1], repTxt.includes("HEAD_LINE_001"), repTxt.includes("RETRY_DIFF_")], [aid, true, false]);
 
     failKnown = true;
     const rfTxt = outOf(await run({ id: "c_rf", name: "bash" }, bodyRes));
     failKnown = false;
-    expect(rfTxt).toContain("redaction_verification_failed");
-    expect(rfTxt).not.toContain("asset_id=");
-    is(events.some((e) => e.kind === "degraded_redaction" && e.callId === "c_rf"), true);
+    eq([rfTxt.includes("redaction_verification_failed"), rfTxt.includes("asset_id="),
+      events.some((e) => e.kind === "degraded_redaction" && e.callId === "c_rf")], [true, false, true]);
 
     vi.spyOn(uploads, "saveUpload").mockImplementationOnce(() => {
       throw new Error("ENOSPC");
     });
     const ioTxt = outOf(await run({ id: "c_io", name: "read" }, bodyRes));
-    expect(ioTxt).toContain("KULO_TOOL_OVERFLOW_DEGRADED");
-    expect(ioTxt).not.toMatch(new RegExp(`asset_id=|${secret}`));
-    is(events.some((e) => e.kind === "degraded_io" && e.callId === "c_io"), true);
+    eq([ioTxt.includes("KULO_TOOL_OVERFLOW_DEGRADED"), new RegExp(`asset_id=|${secret}`).test(ioTxt),
+      events.some((e) => e.kind === "degraded_io" && e.callId === "c_io")], [true, false, true]);
 
     const defAfter = getAfterTool(createOrchestratorToolOverflowExtension({ uploads, redact: (t) => t }));
     const runDef = (id: string, name: string, res: ToolExecutionResult) => defAfter({ id, name, arguments: {} }, res, mockApi(1), ctx);
@@ -453,7 +450,8 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     eq([await tryEarly(150_000), (await tryEarly(205_000))?.compacted, calls.length], [undefined, true, 1]);
 
     guard.projectLiveContext(idleV, 1);
-    for (let i = 0; i < EARLY_COMPACT_CIRCUIT_MAX_FAILURES; i++) guard.recordCompactionDeclined(1, "unredacted_in_memory_secret");
+    Array.from({ length: EARLY_COMPACT_CIRCUIT_MAX_FAILURES }, () =>
+      guard.recordCompactionDeclined(1, "unredacted_in_memory_secret"));
     eq([
       guard.isEarlyCompactionCircuitOpen(1, 50, nowMs),
       guard.projectLiveContext(idleV, 1).compactionError,

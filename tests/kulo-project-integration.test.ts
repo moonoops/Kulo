@@ -26,9 +26,18 @@ const j = path.join;
 const rd = (p: string) => fs.readFileSync(p, "utf8");
 const SANDBOX = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec");
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
 const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
 const failCode = (p: Promise<unknown>, code: string, extra: Record<string, unknown> = {}) =>
   expect(p).rejects.toMatchObject({ code, ...extra });
+const runSeq = async <T>(xs: readonly T[], fn: (x: T) => Promise<unknown>) => {
+  for (const x of xs) {
+    await fn(x);
+  }
+};
+const fail = (m: string | Error): never => {
+  throw typeof m === "string" ? new Error(m) : m;
+};
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -54,11 +63,7 @@ async function projectHubFx(respond: WorkerRespond, overrides: KuloHubConfigOver
   });
   let fx = await createHubFixture({
     prefix: "kulo-pint-", modelId: "gpt-4o", enableLocalEnv: overrides.enableLocalEnv ?? true, config: baseCfg(),
-    respond: async (ctx, call) => {
-      if (isOrchestratorContext(ctx)) return textTurn("收到。");
-      workerReqs.push(allUserText(ctx));
-      return respond(ctx, call.options);
-    },
+    respond: async (ctx, call) => isOrchestratorContext(ctx) ? textTurn("收到。") : (workerReqs.push(allUserText(ctx)), respond(ctx, call.options)),
   });
   const reopen = async () => {
     fx = await createHubFixture({ modelId: "gpt-4o", models: fx.models, enableLocalEnv: overrides.enableLocalEnv ?? true, config: baseCfg(fx) });
@@ -75,21 +80,24 @@ async function projectHubFx(respond: WorkerRespond, overrides: KuloHubConfigOver
     fx.hub.dispatchTicket({ commandId, title: commandId, goal: commandId, scope: "p", ...over });
   const waitTicket = (id: string, expected: string) => waitFor(async () => {
     const t = await ticket(id);
-    if (t.status === "failed" && expected !== "failed") throw new Error(`Failed: ${JSON.stringify(t.latestReport)}`);
+    t.status === "failed" && expected !== "failed" && fail(`Failed: ${JSON.stringify(t.latestReport)}`);
     return t.status === expected ? t : false;
   }, { timeoutMs: 12_000, label: `${id}->${expected}` });
   const restart = async () => {
     await fx.close();
     return reopen();
   };
-  return { get dir() {
+  return {
+    get dir() {
       return fx.dir;
-    }, get localEnvRoot() {
+    },
+    get localEnvRoot() {
       return fx.localEnvRoot;
-    }, get hub() {
+    },
+    get hub() {
       return fx.hub;
-    }, startHttp: () => fx.startHttpServer(), close: () => fx.close(), workerReqs, project, state, ticket, dispatch,
-    waitTicket, reopen, restart,
+    },
+    startHttp: () => fx.startHttpServer(), close: () => fx.close(), workerReqs, project, state, ticket, dispatch, waitTicket, reopen, restart,
   };
 }
 
@@ -104,9 +112,8 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
       if (txt.includes("TIMED")) {
         const s = stages.get("t") ?? 0;
         stages.set("t", s + 1);
-        if (s === 0) return toolTurn("kulo_wait", { reason: "time", detail: "定时", until: new Date((dl = Date.now() + 900)).toISOString() });
-        resAt = Date.now();
-        return reportTurn("定时继续");
+        return s === 0 ? toolTurn("kulo_wait", { reason: "time", detail: "定时", until: new Date((dl = Date.now() + 900)).toISOString() })
+          : ((resAt = Date.now()), reportTurn("定时继续"));
       }
       if (txt.includes("DELWAIT")) {
         delReqs++;
@@ -140,8 +147,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     const keep = j(p2.workspaceDir, "keep.txt");
     writeFile(keep, "keep");
     const t2 = await f.hub.createTopic("删", BG, p2.id);
-    const [cDel, cTime] = [await f.dispatch("DELWAIT", { originConversationId: t2.conversationId }),
-      await f.dispatch("TIMED", { originConversationId: top.conversationId }),];
+    const [cDel, cTime] = [await f.dispatch("DELWAIT", { originConversationId: t2.conversationId }), await f.dispatch("TIMED", { originConversationId: top.conversationId })];
     await Promise.all([f.waitTicket(cDel.id, "waiting"), f.waitTicket(cTime.id, "waiting")]);
     const t0 = await f.ticket(cTime.id);
     eq([t0.waiting?.reason, (await f.hub.getBoardSnapshot()).slots.used], ["time", 0]);
@@ -174,8 +180,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     await rem.stop();
     await waitFor(() => !f.hub.envManager.getEnvDescriptor("remote")?.online);
 
-    const [cA, cB] = [await f.dispatch("off-A", { projectId: pA.id }),
-      await f.dispatch("off-B", { role: "coder", projectId: pB.id, workspaceMode: "staged" }),];
+    const [cA, cB] = [await f.dispatch("off-A", { projectId: pA.id }), await f.dispatch("off-B", { role: "coder", projectId: pB.id, workspaceMode: "staged" })];
     await Promise.all([f.waitTicket(cA.id, "waiting"), f.waitTicket(cB.id, "waiting")]);
     eq((await f.ticket(cB.id)).waiting?.reason, "env");
     eq((await f.hub.projects.patch(pB.id, { name: "重命名B", expectedRevision: pB.revision })).grantRevision, pB.grantRevision);
@@ -218,13 +223,14 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     let pid = 0;
     const resumeGate = createGate();
     const alive = () => {
-      if (!pid) return false;
+      if (!pid) {
+        return false;
+      }
       try {
         process.kill(pid, 0);
         return true;
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ESRCH") return false;
-        throw e;
+        return (e as NodeJS.ErrnoException).code === "ESRCH" ? false : fail(e as Error);
       }
     };
     const resumed: Array<{ child: boolean; alive: boolean; childActive: boolean }> = [];
@@ -232,13 +238,17 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
       const child = isChildCtx(ctx);
       if (restarting) {
         const a = alive();
-        if (a) execFileSync("/bin/ps", ["-p", String(pid), "-o", "pid=,stat="], { encoding: "utf8" });
+        a && execFileSync("/bin/ps", ["-p", String(pid), "-o", "pid=,stat="], { encoding: "utf8" });
         resumed.push({ child, alive: a, childActive });
-        if (child) return textTurn("不应恢复");
+        if (child) {
+          return textTurn("不应恢复");
+        }
         await waitSig(resumeGate.promise, opts);
         return reportTurn("核对完成");
       }
-      if (!child) return toolTurn("kulo_subagent", { tasks: [{ name: "writer", role: "coder", goal: "写" }] });
+      if (!child) {
+        return toolTurn("kulo_subagent", { tasks: [{ name: "writer", role: "coder", goal: "写" }] });
+      }
       if (childStage++ === 0) {
         return toolTurn("bash", {
           command: "/bin/bash -c 'echo $$ > old-writer.pid; while :; do printf x >> old-writer.log; /bin/sleep 0.05; done' </dev/null >/dev/null 2>&1 &",
@@ -257,19 +267,18 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     let pidFile = "";
     await waitFor(async () => {
       const cwd = (await f2.state())?.tickets[c2.id]?.workspaceStaging?.stagedCwd;
-      if (!cwd) return false;
-      pidFile = j(cwd, "old-writer.pid");
-      return childActive && fs.existsSync(pidFile);
+      return Boolean(cwd) && ((pidFile = j(cwd!, "old-writer.pid")), childActive && fs.existsSync(pidFile));
     });
     eq(fs.existsSync(j(p2.workspaceDir, "old-writer.pid")), false);
     pid = Number(rd(pidFile).trim());
     eq([pid > 0, alive()], [true, true]);
     const fp = processFingerprint(pid);
     registerCleanup(() => {
-      if (!fp || processFingerprint(pid) !== fp) return;
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {}
+      if (fp && processFingerprint(pid) === fp) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
     });
     const keepEnv = vi.spyOn(f2.hub.envManager, "close").mockResolvedValue();
     await f2.close();
@@ -331,7 +340,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     gates.get("write-one")!.resolve();
     await waitFor(() => started.has("write-two"));
     eq([active.has("write-one"), active.has("read-one") && active.has("read-two"), maxW], [false, true, 1]);
-    for (const g of gates.values()) g.resolve();
+    gates.forEach((g) => g.resolve());
     await f.waitTicket(nxt.id, "ready");
     eq([started.size, maxW, (await f.hub.getBoardSnapshot()).slots.used], [4, 1, 0]);
   });
@@ -344,7 +353,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     let gated = true;
     spyRelease(f1.hub, p1.workspaceDir, async (run) => {
       const r = await run();
-      if (gated) await cg.promise;
+      gated && await cg.promise;
       return r;
     });
     const c1 = await f1.dispatch("pr", { projectId: p1.id });
@@ -405,8 +414,7 @@ describe("execution transfers (media export & skill materialization)", () => {
   async function txFx() {
     const dir = useTempDir("kulo-tx-");
     const [ws, scratch] = [j(dir, "ws"), j(dir, "scratch")];
-    fs.mkdirSync(ws);
-    fs.mkdirSync(scratch);
+    [ws, scratch].forEach((d) => fs.mkdirSync(d));
     const env = new NodeExecutionEnv({ cwd: ws });
     const h = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
     registerCleanup(() => h.close(BG));
@@ -415,12 +423,9 @@ describe("execution transfers (media export & skill materialization)", () => {
     const asset = uploads.saveUpload({ name: "gen.txt", mimeType: "text/plain", bytes, ownerId: "agent:12" });
     const source: MediaJobSource = { conversationId: 12, topicId: "root", ticketId: "t1", projectId: "p1", envId: "remote", runEpoch: 1, readOnly: false };
     let active = true;
-    const assertActive = vi.fn(async () => {
-      if (!active) throw new ExecutionFileError(403, "execution_revoked", "已撤销");
-    });
-    const validateInput = vi.fn(async (id: string, sc: MediaJobSource) => {
-      if (!uploads.canReadUpload(id, `agent:${sc.conversationId}`, () => false)) throw new ExecutionFileError(403, "asset_denied", "无权");
-    });
+    const assertActive = vi.fn(async () => void (!active && fail(new ExecutionFileError(403, "execution_revoked", "已撤销"))));
+    const validateInput = vi.fn(async (id: string, sc: MediaJobSource) =>
+      void (!uploads.canReadUpload(id, `agent:${sc.conversationId}`, () => false) && fail(new ExecutionFileError(403, "asset_denied", "无权"))));
     const opts: MediaExportOptions = { scope: async () => source, assertActive, validateInput, uploads: () => uploads, harness: () => h };
     const exporter = createMediaExporter(opts);
     const api = { env, conversationId: 12, callId: "exp-1" } as unknown as ToolExecutionApi;
@@ -468,19 +473,14 @@ describe("execution transfers (media export & skill materialization)", () => {
 
     fs.symlinkSync(f.dir, j(f.ws, "lnk"));
     const priv = f.uploads.saveUpload({ name: "p.txt", mimeType: "text/plain", bytes: Buffer.from("p"), ownerId: "agent:99" });
-    for (const [p, over, id, ro, code] of [["../out.txt", {}, "c5", false, "invalid_execution_path"],
+    await runSeq([["../out.txt", {}, "c5", false, "invalid_execution_path"],
       ["lnk/o.txt", {}, "c6", false, "execution_symlink_denied"], ["ro.txt", {}, "c7", true, "media_export_scope_denied"],
-      ["p.txt", { asset_id: priv.id }, "c8", false, "asset_denied"],] as const) {
-      f.source.readOnly = ro;
-      await failCode(f.exp(p, over, id), code);
-    }
+      ["p.txt", { asset_id: priv.id }, "c8", false, "asset_denied"],
+    ] as const, ([p, over, id, ro, code]) => ((f.source.readOnly = ro), failCode(f.exp(p, over, id), code)));
 
     const commit = f.h.commit.bind(f.h);
     let cc = 0;
-    const cSpy = vi.spyOn(f.h, "commit").mockImplementation(async (...a) => {
-      if (++cc === 2) throw new Error("receipt gap");
-      return commit(...a);
-    });
+    const cSpy = vi.spyOn(f.h, "commit").mockImplementation(async (...a) => (++cc === 2 ? fail("receipt gap") : commit(...a)));
     await expect(f.exp("rcpt.txt", {}, "c9")).rejects.toThrow("receipt gap");
     cSpy.mockRestore();
     eq((await f.exp("rcpt.txt", {}, "c9", true)).reused, true);
@@ -574,10 +574,10 @@ describe("capability & skill workspace undo", () => {
     await f.decide("en-sec");
     mo(await f.capBy(sec.id), { enabled: false, isDefault: false });
     mo(await f.mngTool("dis-pri", cap.id, "disable"), { canUndo: false });
-    for (const [id, name, extra] of [["mod-ch", "m", { modelId: "gpt-image-1.5" }],
+    await runSeq([["mod-ch", "m", { modelId: "gpt-image-1.5" }],
       ["org-ch", "o", { modelId: "gpt-image-1.5", baseUrl: "https://other.example/v1" }],
       ["def-ch", "d", { modelId: "gpt-image-1.5", baseUrl: "https://other.example/v1", isDefault: true }],
-    ] as const) mo(await f.editCap(id, sec.id, name, extra), NO_UNDO);
+    ] as const, async ([id, name, extra]) => mo(await f.editCap(id, sec.id, name, extra), NO_UNDO));
     mo(await f.cfgTool("new-c", { name: "新增", adapter: "gemini-image", modelId: "gemini-2.5-flash-image" }), NO_UNDO);
     mo(await f.mngTool("rem-c", cap.id, "remove"), { status: "pending", canUndo: false, requiresConfirmation: true });
     await f.decide("rem-c", "reject");
@@ -610,18 +610,17 @@ describe("capability & skill workspace undo", () => {
   });
 
   it("enforces stale CAS on target/catalog/credential changes & skill undo/builtin guards", async () => {
-    for (const ch of ["target", "catalog", "credential"] as const) {
+    await runSeq(["target", "catalog", "credential"] as const, async (ch) => {
       const f = await undoFx();
       const cap = await f.cfg(`stale-${ch}`);
       await f.auth(cap.id);
       mo(await f.editCap("ed-s", cap.id, "改"), { canUndo: true });
-      if (ch === "target") await f.cfg("later", { id: cap.id, expectedRevision: (await f.capBy(cap.id))!.revision, name: "并发" });
-      else if (ch === "catalog") await f.cfg("later-cat", { name: "新增" });
-      else await f.auth(cap.id, "synthetic-replacement-key");
+      await (ch === "target" ? f.cfg("later", { id: cap.id, expectedRevision: (await f.capBy(cap.id))!.revision, name: "并发" })
+        : ch === "catalog" ? f.cfg("later-cat", { name: "新增" }) : f.auth(cap.id, "synthetic-replacement-key"));
       const later = await f.capSnap();
       await failCode(f.decide("ed-s"), "capability_revision_conflict", { status: 409 });
       eq(await f.capSnap(), later);
-    }
+    });
     const s = await undoFx();
     mo(await s.skTool("dis-sk", SK_HTML, "disable"), { status: "applied", canUndo: true });
     await Promise.all([s.decide("dis-sk"), s.decide("dis-sk")]);

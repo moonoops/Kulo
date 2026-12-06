@@ -8,12 +8,10 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { Harness, MemoryStorage, createRegistry, type ConversationId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type {
-  CapabilitiesWorkspaceSnapshot, ExtensionOperation, ExtensionOperationRequest,
-  ExtensionWorkspaceSnapshot, SettingsAssistantContext, } from "@kulo/protocol";
+import type { CapabilitiesWorkspaceSnapshot, ExtensionOperation, ExtensionOperationRequest, ExtensionWorkspaceSnapshot, SettingsAssistantContext } from "@kulo/protocol";
 import { ContextCompactionDoc } from "../packages/hub/src/context-compaction.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { ExtensionsDoc, KuloExtensions, createExtensionsExtension } from "../packages/hub/src/extensions.js";
+import { ExtensionsDoc, KuloExtensions, analyzeExtensionSource, createExtensionsExtension } from "../packages/hub/src/extensions.js";
 import { BILLION_CONTEXT_KERNEL_VERSION as KV, ExtensionPackageError, discoverExtensionPackages, extensionInstallEnvironment,
   inspectAvailableBillionContextPackage as inspAvail, inspectBillionContextPackage as inspPkg,
   inspectBundledBillionContextPackage as inspBun, installBillionContextPackage as instPkg,
@@ -21,7 +19,6 @@ import { BILLION_CONTEXT_KERNEL_VERSION as KV, ExtensionPackageError, discoverEx
   loadBundledBillionContextPackage as loadBun, removeBillionContextPackage as rmPkg,
   resolveExtensionNpmCommand, summarizeExtensionInstallFailure, terminateExtensionInstaller, type ExtensionPackageInfo,
 } from "../packages/hub/src/extension-packages.js";
-import { analyzeExtensionSource } from "../packages/hub/src/extensions.js";
 import { createExtensionSetupExtension } from "../packages/hub/src/tools-capability-setup.js";
 import * as webContent from "../packages/hub/src/web-content.js";
 import { createHubFixture, sendAndWait, textTurn, toolTurn, type ScriptedReply } from "./helpers/hub-harness.js";
@@ -48,9 +45,19 @@ const PKG: ExtensionPackageInfo = { id: ID, packageName: KRN, version: KV, adapt
   digest: "d".repeat(64), kernelDigest: "e".repeat(64), installedAt: 1,
 };
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
 const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
 const called = (fn: unknown, n = 1) => expect(fn).toHaveBeenCalledTimes(n);
 const failCode = (p: Promise<unknown>, code: string) => expect(p).rejects.toMatchObject({ code });
+const runSeq = async <T>(xs: readonly T[], fn: (x: T) => Promise<unknown>) => {
+  for (const x of xs) {
+    await fn(x);
+  }
+};
+const fail = (m: string | Error): never => {
+  throw typeof m === "string" ? new Error(m) : m;
+};
+const throwErr = () => fail(new DOMException("cancelled", "AbortError"));
 const assess = (src: string, opts: Omit<Parameters<typeof analyzeExtensionSource>[1], "builtinVersion"> = {}) =>
   analyzeExtensionSource(src, { builtinVersion: "0.0.101", ...opts });
 const withLoad = async <T extends { close(): Promise<void> }>(p: Promise<T>, fn?: (x: T) => void) => {
@@ -86,18 +93,18 @@ async function svcFx(opts: { installed?: boolean; bundled?: boolean; holdInstall
       installed ? { ...PKG } : opts.bundled && o?.includeBundled !== false ? { ...PKG, bundled: true } : null),
     install: vi.fn(async () => {
       await opts.holdInstall;
-      if (opts.failInstall) throw new Error("npm raw token=syn-priv");
+      opts.failInstall && fail("npm raw token=syn-priv");
       installed = true;
       return { ...PKG };
     }), remove: vi.fn(async () => {
-      if (enabled) throw new Error("removed before stop");
-      if (opts.failRemove) throw new Error("disk failure");
+      enabled && fail("removed before stop");
+      opts.failRemove && fail("disk failure");
       installed = false;
     }),
   };
   const compaction = { enable: vi.fn(async () => {
       await opts.holdEnable;
-      if (opts.failEnable) throw new Error("model key=syn-priv");
+      opts.failEnable && fail("model key=syn-priv");
       enabled = true;
     }), stop: vi.fn(async () => void (enabled = false)),
   };
@@ -106,33 +113,31 @@ async function svcFx(opts: { installed?: boolean; bundled?: boolean; holdInstall
   await svc.initialize();
   let seq = 0;
   const item = async () => (await svc.snapshot()).items[0]!;
-  const req = async (op: ExtensionOperation, extra: Partial<ExtensionOperationRequest> = {}) => {
-    const cur = await item();
-    return svc.request({ id: cur.id, operation: op, expectedRevision: cur.revision, commandId: `op-${++seq}`, clientId: "b-a", ...extra });
-  };
-  const settle = async () => {
-    const st = await svc.snapshot();
-    await Promise.all(st.jobs.flatMap((job) => (job.taskId === undefined ? [] : [harness.waitForTask(job.taskId as TaskId, ctx)])));
-    return svc.snapshot();
-  };
+    const req = async (op: ExtensionOperation, extra: Partial<ExtensionOperationRequest> = {}) =>
+      svc.request({ id: (await item()).id, operation: op, expectedRevision: (await item()).revision, commandId: `op-${++seq}`, clientId: "b-a", ...extra });
+    const settle = async () => (
+      await Promise.all((await svc.snapshot()).jobs.flatMap((job) => (job.taskId === undefined ? [] : [harness.waitForTask(job.taskId as TaskId, ctx)]))),
+      svc.snapshot()
+    );
   const run = async (op: ExtensionOperation, exp?: object) => {
     await req(op);
     const st = await settle();
-    if (exp) mo(st.items[0], exp);
+    exp && mo(st.items[0], exp);
     return st;
   };
   const editDoc = (fn: (st: any) => void) => harness.commit(async (tx) => fn(await tx.doc(ExtensionsDoc)), ctx);
   const seedJob = (id: string, operation: ExtensionOperation, patch: Record<string, unknown>) => editDoc((st) => {
-      const itm = st.items[ID]!;
-      Object.assign(itm, { revision: itm.revision + 1, ...patch });
-      st.jobs[id] = { fingerprint: "s", expectedRevision: itm.revision,
-        view: { id, extensionId: ID, clientId: "b-a", operation, status: "running", stage: "s", createdAt: 1, updatedAt: 1 },
-      };
-    });
+    const itm = st.items[ID]!;
+    Object.assign(itm, { revision: itm.revision + 1, ...patch });
+    st.jobs[id] = {
+      fingerprint: "s", expectedRevision: itm.revision,
+      view: { id, extensionId: ID, clientId: "b-a", operation, status: "running", stage: "s", createdAt: 1, updatedAt: 1 },
+    };
+  });
   const reinit = async (exp?: object) => {
     await svc.initialize();
     const cur = await item();
-    if (exp) mo(cur, exp);
+    exp && mo(cur, exp);
     return cur;
   };
   return { svc, harness, packages, compaction, onChange, req, settle, run, item, editDoc, seedJob, reinit, installed: () => installed, enabled: () => enabled };
@@ -169,7 +174,8 @@ function assertFold(raw: unknown, code: string) {
   const turn = core.processTurn({ state: k.createInitialState(), messages: msgs, config: cfg, tokenCount: 2000, renderTags: "none" });
   const [sRef, eRef] = [turn.state.messageRefs.byRaw.m1, turn.state.messageRefs.byRaw.m2];
   expect(sRef && eRef).toBeTruthy();
-  const res = core.applyCompression({ state: turn.state, messages: msgs, config: cfg,
+  const res = core.applyCompression({
+    state: turn.state, messages: msgs, config: cfg,
     ranges: [{ startRef: sRef!, endRef: eRef!, summary: `Verification code ${code} preserved across prior compressed turns.` }],
   });
   mo(res.result, { errors: [], blocksCreated: 1 });
@@ -205,26 +211,27 @@ describe("extensions state machine, sources & tools", () => {
     const fL = await svcFx({ holdInstall: gLock.promise });
     const r0: ExtensionOperationRequest = { id: ID, operation: "install", expectedRevision: (await fL.item()).revision, commandId: "same", clientId: "b-a" };
     const reqL = (over: Partial<ExtensionOperationRequest> = {}) => fL.svc.request({ ...r0, ...over });
-    await reqL();
-    await reqL();
-    eq((await fL.svc.snapshot()).jobs.length, 1);
-    for (const [p, code] of [[reqL({ clientId: "b-b" }), "extension_command_conflict"],
+    const t1 = await reqL();
+    const t2 = await reqL();
+    eq([t1, t2, (await fL.svc.snapshot()).jobs.length], [t1, t1, 1]);
+    await runSeq([[reqL({ clientId: "b-b" }), "extension_command_conflict"],
       [reqL({ commandId: "stale" }), "extension_revision_conflict"], [fL.req("stop"), "extension_busy"],
-    ] as const) await failCode(p, code);
+    ] as const, ([p, code]) => failCode(p, code));
     gLock.resolve();
     await fL.settle();
     called(fL.packages.install);
 
-    for (const [cfg, op, ver, re, preEn] of [[{ failInstall: true }, "install", undefined, /syn-priv|npm raw/, false],
+    await runSeq([[{ failInstall: true }, "install", undefined, /syn-priv|npm raw/, false],
       [{ installed: true, failEnable: true }, "enable", KV, /syn-priv/, false],
-      [{ installed: true, failRemove: true }, "remove", KV, null, true],] as const) {
+      [{ installed: true, failRemove: true }, "remove", KV, null, true],
+    ] as const, async ([cfg, op, ver, re, preEn]) => {
       const fx = await svcFx(cfg);
-      if (preEn) await fx.run("enable");
+      preEn && await fx.run("enable");
       const st = await fx.run(op, { enabled: false, status: "error" });
       eq([st.jobs.at(-1)?.status, st.items[0]?.installedVersion, fx.enabled(), fx.installed()], ["failed", ver, false, ver !== undefined]);
-      if (re) expect(JSON.stringify(st)).not.toMatch(re);
-      if (op === "enable") eq((await fx.harness.waitForTask(st.jobs[0]!.taskId as TaskId, ctx)).state.outcome.status, "failed");
-    }
+      re && expect(JSON.stringify(st)).not.toMatch(re);
+      op === "enable" && eq((await fx.harness.waitForTask(st.jobs[0]!.taskId as TaskId, ctx)).state.outcome.status, "failed");
+    });
 
     const rGate = createGate();
     const fRace = await svcFx({ holdInstall: rGate.promise });
@@ -313,26 +320,25 @@ describe("extensions state machine, sources & tools", () => {
       installable: true, compatibility: "ready", extensionId: ID, version: "0.0.101",
     });
     called(unused, 0);
-    for (const [man, route] of [[{ name: "@d/p", version: "1.0.0", chord: { plugins: ["."] } }, "chord"],
+    await runSeq([
+      [{ name: "@d/p", version: "1.0.0", chord: { plugins: ["."] } }, "chord"],
       [{ name: "d-pi", pi: { extensions: ["index.ts"] } }, "coding-agent"],
       [{ name: "d-mcp", dependencies: { "@modelcontextprotocol/sdk": "1.0.0" } }, "mcp"],
-      [{ name: "d-lib", version: "2.0.0" }, "library"],] as const) {
+      [{ name: "d-lib", version: "2.0.0" }, "library"],
+    ] as const, async ([man, route]) => {
       const ft = vi.fn(async (inp: string | URL | Request) => String(inp).endsWith("/contents/package.json")
-          ? new Response(JSON.stringify({ encoding: "base64", content: Buffer.from(JSON.stringify(man)).toString("base64") }))
-          : new Response(JSON.stringify({ name: "d", description: "d", license: { spdx_id: "MIT" } })));
+        ? new Response(JSON.stringify({ encoding: "base64", content: Buffer.from(JSON.stringify(man)).toString("base64") }))
+        : new Response(JSON.stringify({ name: "d", description: "d", license: { spdx_id: "MIT" } })));
       mo(await assess("https://github.com/example/demo", { fetch: ft }), { route, compatibility: "needs_adapter", installable: false, license: "MIT" });
       called(ft, 2);
-    }
-    for (const src of [
-      "https://u:p@github.com/e/d", "https://github.com/e/d?token=priv", "file:///tmp/p", "http://127.0.0.1/p",
+    });
+    await runSeq(["https://u:p@github.com/e/d", "https://github.com/e/d?token=priv", "file:///tmp/p", "http://127.0.0.1/p",
       "npm:--pkg", "https://registry.npmjs.org/d", "https://api.github.com/repos/e/d",
-      "https://github.com.evil.example/e/d", "https://github.com:8443/e/d",
-    ]) await failCode(assess(src, { fetch: unused }), "invalid_extension_source");
+      "https://github.com.evil.example/e/d", "https://github.com:8443/e/d"], (src) => failCode(assess(src, { fetch: unused }), "invalid_extension_source"));
     called(unused, 0);
-    for (const [resp, code] of [[() => new Response("no", { status: 503 }), "extension_source_unavailable"],
-      [() => new Response("[]"), "extension_source_invalid"],
-      [() => new Response(" ".repeat(256_001)), "extension_source_unavailable"],
-    ] as const) await failCode(assess("npm:demo", { fetch: vi.fn(async () => resp()) }), code);
+    await runSeq([[() => new Response("no", { status: 503 }), "extension_source_unavailable"],
+      [() => new Response("[]"), "extension_source_invalid"], [() => new Response(" ".repeat(256_001)), "extension_source_unavailable"],
+    ] as const, ([resp, code]) => failCode(assess("npm:demo", { fetch: vi.fn(async () => resp()) }), code));
 
     const redir = vi.fn(async () => new Response(null, { status: 302, headers: { Location: "http://127.0.0.1/int" } }));
     await failCode(assess("https://github.com/example/demo/tree/main", { fetch: redir }), "extension_source_unavailable");
@@ -359,10 +365,9 @@ describe("extensions state machine, sources & tools", () => {
     const wsAct = vi.fn(async () => ({ action: { id: "remove" } }));
     const mkSetup = (capabilityContext: () => Promise<any>) =>
       createExtensionSetupExtension(() => ({ extensions: fT.svc, settingsAssistant: { capabilityContext, workspaceAction: wsAct as never } }));
-    const blk = mkSetup(async () => Promise.reject(new Error("wrong module")));
-    for (const tool of blk.tools ?? []) {
-      await expect(tool.execute({ source: `npm:${KRN}`, id: ID, action: "install", expected_revision: 1 } as never, { callId: "t" } as never, ctx)).rejects.toThrow("wrong module");
-    }
+    const blk = mkSetup(() => Promise.reject(new Error("wrong module")));
+    await runSeq(blk.tools ?? [], (tool) =>
+      expect(tool.execute({ source: `npm:${KRN}`, id: ID, action: "install", expected_revision: 1 } as never, { callId: "t" } as never, ctx)).rejects.toThrow("wrong module"));
     called(wsAct, 0);
     const ok = mkSetup(async () => ({ clientId: "b-a" }));
     await ok.tools!.find((t) => t.name === "kulo_extension_manage")!.execute({ id: ID, action: "remove", expected_revision: 1 } as never, { callId: "rm" } as never, ctx);
@@ -389,11 +394,9 @@ describe("extension package foundation", () => {
     const loaded = await loadPkg(f.stateDir);
     eq((loaded.kernel.createCore as () => unknown)(), { fixture: true });
     await failCode(rmPkg(f.stateDir), EXT_RUN);
-    await loaded.close();
-    await loaded.close();
-    writeFile(j(f.stateDir, "conv.sqlite"), "keep");
-    await rmPkg(f.stateDir);
-    await rmPkg(f.stateDir);
+  await Promise.all([loaded.close(), loaded.close()]);
+  writeFile(j(f.stateDir, "conv.sqlite"), "keep");
+  await Promise.all([rmPkg(f.stateDir), rmPkg(f.stateDir)]);
     eq([await inspPkg(f.stateDir), rd(j(f.stateDir, "conv.sqlite"))], [null, "keep"]);
 
     const fR = npmStub({ realKernel: true });
@@ -441,15 +444,15 @@ describe("extension package foundation", () => {
     fs.mkdirSync(j(pkDir(badD), ID), { recursive: true });
     await failCode(inspAvail(badD), UNMANAGED);
 
-    for (const [opts, code] of [[{ fail: true }, INST_FAIL], [{ version: "9.9.9" }, "extension_version_mismatch"]] as const) {
+    await runSeq([[{ fail: true }, INST_FAIL], [{ version: "9.9.9" }, "extension_version_mismatch"]] as const, async ([opts, code]) => {
       const fx = npmStub(opts);
       await failCode(instPkg(fx), code);
       eq(await inspPkg(fx.stateDir), null);
-      if (opts.fail) eq(fs.readdirSync(pkDir(fx.stateDir)), []);
-    }
+      opts.fail && eq(fs.readdirSync(pkDir(fx.stateDir)), []);
+    });
 
     const modUrl = pathToFileURL(path.resolve("packages/hub/src/extension-packages.ts")).href;
-    for (const rel of ["worker.ts", `node_modules/${KRN}/dist/index.js`] as const) {
+    await runSeq(["worker.ts", `node_modules/${KRN}/dist/index.js`] as const, async (rel) => {
       const ft = npmStub();
       const ti = await instPkg(ft);
       const side = j(ft.stateDir, "exec");
@@ -459,27 +462,26 @@ describe("extension package foundation", () => {
         cwd: path.resolve("."), env: extensionInstallEnvironment(process.env, ft.stateDir), stdio: ["ignore", "pipe", "pipe"],
       });
       eq(fs.existsSync(side), false);
-    }
+    });
 
-    for (const lvl of ["extensions", "packages", ID, "node_modules", "engine"] as const) {
+    await runSeq(["extensions", "packages", ID, "node_modules", "engine"] as const, async (lvl) => {
       const fsym = npmStub();
       const out = j(fsym.stateDir, "ret");
       writeFile(j(out, "k"), "own");
-      if (lvl === "packages") fs.mkdirSync(j(fsym.stateDir, "extensions"));
+      lvl === "packages" && fs.mkdirSync(j(fsym.stateDir, "extensions"));
       const si = lvl !== "extensions" && lvl !== "packages" ? await instPkg(fsym) : undefined;
       const tgt = lvl === "extensions" ? j(fsym.stateDir, "extensions") : lvl === "packages" ? pkDir(fsym.stateDir)
         : lvl === ID ? si!.directory : lvl === "node_modules" ? j(si!.directory, "node_modules") : j(si!.directory, `node_modules/${KRN}`);
-      if (si) fs.rmSync(tgt, { recursive: true });
+      si && fs.rmSync(tgt, { recursive: true });
       fs.symlinkSync(out, tgt, "dir");
       await failCode(rmPkg(fsym.stateDir), UNMANAGED);
       eq(rd(j(out, "k")), "own");
-    }
+    });
 
     const fUn = npmStub();
     const unF = j(pkDir(fUn.stateDir), ID, "u");
     writeFile(unF, "keep");
-    await failCode(instPkg(fUn), UNMANAGED);
-    await failCode(rmPkg(fUn.stateDir), UNMANAGED);
+    await Promise.all([failCode(instPkg(fUn), UNMANAGED), failCode(rmPkg(fUn.stateDir), UNMANAGED)]);
     eq(rd(unF), "keep");
 
     const env = extensionInstallEnvironment({ PATH: "/f/bin", HTTPS_PROXY: "http://127.0.0.1:1080", SECRET_TEST: "x", NODE_OPTIONS: "--x", NPM_TOKEN: "x" }, "/f/home");
@@ -503,10 +505,10 @@ describe("extension package foundation", () => {
     eq([resolved.command, resolved.extraPathDirs], [["/opt/homebrew/bin/npm"], ["/Applications/Kulo Dev.app/Contents/Resources/runtime", "/opt/homebrew/bin"]]);
     await expect(resolveExtensionNpmCommand({ PATH: SYS_PATH }, undefined, { platform: "darwin", execPath, checkExecutable: async () => false }))
       .rejects.toMatchObject({ code: INST_FAIL, message: expect.stringContaining("未找到 npm 命令") });
-    for (const [stderr, exp] of [["Error: spawn npm ENOENT", "未找到 npm 命令"],
-      ["npm error code ENOTFOUND\ngetaddrinfo ENOTFOUND registry.npmjs.org", "无法连接 npm 源"],
-      ["npm error code SELF_SIGNED_CERT_IN_CHAIN", "TLS 证书校验失败"], ["npm error code EACCES", "安装目录权限不足"],
-      ["npm error code E404", "E404"],] as const) expect(summarizeExtensionInstallFailure(1, stderr)).toContain(exp);
+    ([
+      ["Error: spawn npm ENOENT", "未找到 npm 命令"], ["npm error code ENOTFOUND\ngetaddrinfo ENOTFOUND registry.npmjs.org", "无法连接 npm 源"],
+      ["npm error code SELF_SIGNED_CERT_IN_CHAIN", "TLS 证书校验失败"], ["npm error code EACCES", "安装目录权限不足"], ["npm error code E404", "E404"],
+    ] as const).forEach(([stderr, exp]) => expect(summarizeExtensionInstallFailure(1, stderr)).toContain(exp));
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const fRed = npmStub({ fail: true, failStderr: "npm error code ENOTFOUND http://user:proxy-sec@127.0.0.1:7890 token=npm-sec\n" });
     await expect(instPkg(fRed)).rejects.toMatchObject({ code: INST_FAIL, message: expect.stringContaining("无法连接 npm 源") });
@@ -544,26 +546,23 @@ describe("extensions via real Hub and HTTP", () => {
     const op = async (operation: ExtensionOperation, commandId: string, itemExp?: object, compExp?: object) => {
       eq((await postOp({ operation, commandId, expectedRevision: (await snap()).items[0]!.revision })).status, 200);
       const st = await settle(commandId);
-      if (itemExp) mo(st.items[0], itemExp);
-      if (compExp) mo(await comp(), compExp);
+      itemExp && mo(st.items[0], itemExp);
+      compExp && mo(await comp(), compExp);
       return st;
     };
     const setDel = (ids: string[], deleted: boolean) => fx.hub.harness.commit(async (tx) => {
-        const topics = (await tx.doc(KuloStateDoc)).topics!;
-        for (const id of ids) {
-          if (deleted) topics[id]!.deletedAt = Date.now();
-          else {
-            delete topics[id]!.deletedAt;
-            delete topics[id]!.deletionId;
-          } } }, ctx);
+      const topics = (await tx.doc(KuloStateDoc)).topics!;
+      ids.forEach((id) => deleted
+        ? (topics[id]!.deletedAt = Date.now())
+        : (delete topics[id]!.deletedAt, delete topics[id]!.deletionId));
+    }, ctx);
     return { hub: fx.hub, api: fx.api!, stateDir, install, snap, settle, postOp, op, comp, setDel, respond: (fn: () => ScriptedReply) => void (respond = fn) };
   }
 
   it("enforces auth, assistant install, toggles, history, restored alignment & bundled default", async () => {
     const f = await httpFx();
-    for (const token of [null, ENV_TOK]) {
-      eq([(await f.api.get(API_EXT, { token })).status, (await f.postOp({ operation: "install", expectedRevision: 1, commandId: "u" }, token)).status], [401, 401]);
-    }
+    await runSeq([null, ENV_TOK], async (token) =>
+      eq([(await f.api.get(API_EXT, { token })).status, (await f.postOp({ operation: "install", expectedRevision: 1, commandId: "u" }, token)).status], [401, 401]));
     const cat = await f.api.get<ExtensionWorkspaceSnapshot>(API_EXT);
     eq([cat.status, cat.data.jobs], [200, []]);
     mo(cat.data.items[0], { ...NONE, id: ID, name: "Billion Context 上下文压缩", availableVersion: KV });
@@ -604,23 +603,22 @@ describe("extensions via real Hub and HTTP", () => {
     eq([(await f.hub.history.search(rootId, { query: "cobalt-47" })).matches, (await f.hub.getTopicView("root")).messages.some((m) => JSON.stringify(m).includes("cobalt-47"))], [orig.matches, true]);
 
     const fR = await httpFx();
-    fR.respond(() => {
-      throw new Error("no model");
-    });
+    fR.respond(() => fail("no model"));
     const topics = [await fR.hub.createTopic("缓"), await fR.hub.createTopic("重")];
     const [cached, uncached] = topics as [typeof topics[0], typeof topics[0]];
     await fR.hub.deleteTopic(uncached.id);
     await fR.setDel([cached.id], true);
     await fR.op("install", "r-i");
     await fR.op("enable", "r-e");
-    for (const t of topics) eq((await fR.comp(t))?.enabled ?? false, false);
+    const chkTopics = (fn: (c: Awaited<ReturnType<typeof fR.comp>>) => void) => runSeq(topics, async (t) => fn(await fR.comp(t)));
+    await chkTopics((c) => eq(c?.enabled ?? false, false));
     await fR.setDel(topics.map((t) => t.id), false);
     await fR.hub.getTopicView(cached.id);
     await fR.hub.getTopicHistory(uncached.id, 1);
-    for (const t of topics) mo(await fR.comp(t), { enabled: true, kernelVersion: KV });
+    await chkTopics((c) => mo(c, { enabled: true, kernelVersion: KV }));
     await fR.setDel(topics.map((t) => t.id), true);
     await fR.op("stop", "t-s");
-    for (const t of topics) mo(await fR.comp(t), { enabled: false });
+    await chkTopics((c) => mo(c, { enabled: false }));
 
     vi.stubEnv("PATH", SYS_PATH);
     const fB = await httpFx(true);
@@ -649,7 +647,7 @@ describe("extensions via real Hub and HTTP", () => {
       if (!blocked && args[0] === ContextCompactionDoc && args[1] === topic.conversationId) {
         blocked = true;
         await held.promise;
-        if (cancelled) throw new DOMException("cancelled", "AbortError");
+        cancelled && throwErr();
       }
       return origSnap(...args);
     });
@@ -666,8 +664,7 @@ describe("extensions via real Hub and HTTP", () => {
       spy.mockRestore();
     }
     const out = await restoring;
-    if (cancelled) mo(out.error, { name: "AbortError" });
-    else eq(out.error, null);
+    cancelled ? mo(out.error, { name: "AbortError" }) : eq(out.error, null);
     await f.settle("a-s");
     mo(await f.comp(topic), { enabled: false });
     await f.op("remove", "a-r");
