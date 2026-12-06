@@ -3,49 +3,48 @@ import type {
   TrainingSetType, TrainingSourceApp,
 } from "@kulo/protocol";
 
-export function normalizeActivitySlug(raw: string): string {
-  return raw.normalize("NFKC").trim().replace(/^HKWorkoutActivityType/i, "")
+export const normalizeActivitySlug = (raw: string): string =>
+  raw.normalize("NFKC").trim().replace(/^HKWorkoutActivityType/i, "")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2").replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[^\p{L}\p{N}]+/gu, "_").replace(/^_+|_+$/g, "").toLowerCase();
-}
 
-const activitySlugs: Record<TrainingCategory, readonly string[]> = {
+const words = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+const ACTIVITY_SLUGS: Record<TrainingCategory, string> = {
   strength: [
-    "traditional_strength_training", "functional_strength_training", "core_training", "strength_training",
-    "weight_training", "powerlifting", "bodybuilding", "olympic_lifting", "calisthenics", "strength",
-  ],
+    "traditional_strength_training functional_strength_training core_training strength_training",
+    "weight_training powerlifting bodybuilding olympic_lifting calisthenics strength",
+  ].join(" "),
   cardio: [
-    "running", "walking", "cycling", "swimming", "hiking", "rowing", "elliptical", "stair_climbing", "stairs",
-    "jump_rope", "mixed_cardio", "mixed_metabolic_cardio_training", "skating", "skating_sports", "snowboarding",
-    "skiing", "downhill_skiing", "cross_country_skiing", "dance", "cardio_dance", "social_dance", "dance_inspired_training", "cardio",
-  ],
-  hiit: ["hiit", "high_intensity_interval_training", "cross_training", "kickboxing", "boxing", "martial_arts", "circuit_training"],
-  mobility: ["yoga", "pilates", "cooldown", "flexibility", "mind_and_body", "stretching", "tai_chi", "mobility"],
-  sport: ["badminton", "tennis", "basketball", "soccer", "football", "volleyball", "table_tennis", "squash", "golf", "baseball", "climbing", "sport"],
-  other: ["other"],
+    "running walking cycling swimming hiking rowing elliptical stair_climbing stairs jump_rope",
+    "mixed_cardio mixed_metabolic_cardio_training skating skating_sports snowboarding skiing",
+    "downhill_skiing cross_country_skiing dance cardio_dance social_dance dance_inspired_training cardio",
+  ].join(" "),
+  hiit: "hiit high_intensity_interval_training cross_training kickboxing boxing martial_arts circuit_training",
+  mobility: "yoga pilates cooldown flexibility mind_and_body stretching tai_chi mobility",
+  sport: "badminton tennis basketball soccer football volleyball table_tennis squash golf baseball climbing sport",
+  other: "other",
 };
-const categories = new Map<string, TrainingCategory>();
-for (const category of Object.keys(activitySlugs) as TrainingCategory[]) {
-  for (const slug of activitySlugs[category]) categories.set(slug, category);
+const CATEGORIES = new Map<string, TrainingCategory>();
+for (const [cat, list] of Object.entries(ACTIVITY_SLUGS) as [TrainingCategory, string][]) {
+  for (const slug of list.split(" ")) CATEGORIES.set(slug, cat);
 }
 
-export function classifyWorkoutActivityCategory(activityType: string): TrainingCategory {
-  return categories.get(normalizeActivitySlug(activityType)) ?? "other";
-}
+export const classifyWorkoutActivityCategory = (activityType: string): TrainingCategory =>
+  CATEGORIES.get(normalizeActivitySlug(activityType)) ?? "other";
 
 export function isActivityCompatibleForFusion(sessionCategory: TrainingCategory, workoutActivityType: string): boolean {
   const slug = normalizeActivitySlug(workoutActivityType);
-  if ((categories.get(slug) ?? "other") === sessionCategory) return true;
+  if ((CATEGORIES.get(slug) ?? "other") === sessionCategory) return true;
   if (sessionCategory === "strength") return slug === "cross_training" || slug === "circuit_training";
   return sessionCategory === "hiit" && ["mixed_cardio", "mixed_metabolic_cardio_training", "functional_strength_training"].includes(slug);
 }
 
-const supportSlugs = new Set(["running", "walking", "elliptical", "rowing", "cycling", "jump_rope", "cooldown", "flexibility", "mobility", "core_training"]);
-export function isSupportWorkoutForSession(sessionCategory: TrainingCategory, workoutActivityType: string): boolean {
-  return sessionCategory !== "other" && supportSlugs.has(normalizeActivitySlug(workoutActivityType));
-}
+const SUPPORT_SLUGS = new Set(["running", "walking", "elliptical", "rowing", "cycling", "jump_rope", "cooldown", "flexibility", "mobility", "core_training"]);
+export const isSupportWorkoutForSession = (sessionCategory: TrainingCategory, workoutActivityType: string): boolean =>
+  sessionCategory !== "other" && SUPPORT_SLUGS.has(normalizeActivitySlug(workoutActivityType));
 
-const titleActivities: ReadonlyArray<[RegExp, string[]]> = [
+const TITLE_ACTIVITIES: ReadonlyArray<[RegExp, string[]]> = [
   [/跑步|慢跑|晨跑|夜跑|长跑|\b(run|runs|running|jog|jogging)\b/, ["running"]],
   [/步行|步走|散步|健走|\b(walk|walking)\b/, ["walking"]],
   [/骑行|单车|自行车|\b(cycling|cycle|bike|biking|ride)\b/, ["cycling"]],
@@ -73,30 +72,20 @@ const titleActivities: ReadonlyArray<[RegExp, string[]]> = [
   [/攀岩|\b(climbing|bouldering)\b/, ["climbing"]],
 ];
 
-function words(text: string): string {
-  return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-}
-
 export function hasActivityTitleConflict(category: TrainingCategory, title: string | null, activityType: string): boolean {
   if (!title || (category !== "cardio" && category !== "sport")) return false;
   const text = words(title), slug = normalizeActivitySlug(activityType);
-  const hints = titleActivities.filter(([pattern]) => pattern.test(text));
+  const hints = TITLE_ACTIVITIES.filter(([re]) => re.test(text));
   return hints.length > 0 && !hints.some(([, slugs]) => slugs.includes(slug));
 }
 
 export interface NormalizedExerciseInfo {
-  canonicalName: string | null;
-  muscleGroup: TrainingMuscleGroup | null;
-  secondaryMuscleGroups: TrainingMuscleGroup[];
-  equipment: TrainingEquipment | null;
-  laterality: TrainingLaterality | null;
+  canonicalName: string | null; muscleGroup: TrainingMuscleGroup | null;
+  secondaryMuscleGroups: TrainingMuscleGroup[]; equipment: TrainingEquipment | null; laterality: TrainingLaterality | null;
 }
 
-type Lift = [
-  canonical: string, primary: TrainingMuscleGroup, secondary: TrainingMuscleGroup[],
-  equipment: TrainingEquipment | null, laterality: TrainingLaterality, aliases: string,
-];
-const lifts: Lift[] = [
+type Lift = [string, TrainingMuscleGroup, TrainingMuscleGroup[], TrainingEquipment | null, TrainingLaterality, string];
+const LIFTS: Lift[] = [
   ["barbell_bench_press", "chest", ["shoulders", "arms"], "barbell", "bilateral", "杠铃卧推|平板卧推|平板杠铃卧推|卧推|bench press|flat bench press|flat barbell bench press"],
   ["incline_barbell_bench_press", "chest", ["shoulders", "arms"], "barbell", "bilateral", "上斜杠铃卧推|上斜卧推|incline bench press|incline barbell press"],
   ["dumbbell_bench_press", "chest", ["shoulders", "arms"], "dumbbell", "bilateral", "哑铃卧推|平板哑铃卧推|flat dumbbell bench press|dumbbell chest press|db bench press"],
@@ -142,14 +131,15 @@ const lifts: Lift[] = [
   ["crunch", "core", [], "bodyweight", "bilateral", "卷腹|仰卧卷腹|crunches|abdominal crunch"],
   ["ab_wheel", "core", [], "other", "bilateral", "健腹轮|腹肌轮|ab wheel rollout|ab rollout"],
 ];
-const exerciseAliases = new Map<string, NormalizedExerciseInfo>();
+
+const EXERCISE_ALIASES = new Map<string, NormalizedExerciseInfo>();
 const exerciseKey = (name: string) => words(name).replaceAll(" ", "");
-for (const [canonicalName, muscleGroup, secondaryMuscleGroups, equipment, laterality, aliases] of lifts) {
+for (const [canonicalName, muscleGroup, secondaryMuscleGroups, equipment, laterality, aliases] of LIFTS) {
   const info = { canonicalName, muscleGroup, secondaryMuscleGroups, equipment, laterality };
-  for (const name of [canonicalName, ...aliases.split("|")]) exerciseAliases.set(exerciseKey(name), info);
+  for (const name of [canonicalName, ...aliases.split("|")]) EXERCISE_ALIASES.set(exerciseKey(name), info);
 }
 
-const muscleHints: ReadonlyArray<[TrainingMuscleGroup, RegExp]> = [
+const MUSCLE_HINTS: ReadonlyArray<[TrainingMuscleGroup, RegExp]> = [
   ["chest", /胸|卧推|俯卧撑|\b(chest|pecs?|pectoral|bench press|push)\b/],
   ["back", /背|划船|引体|硬拉|下拉|\b(back|lats?|rows?|deadlifts?|pull ?downs?|pull)\b/],
   ["legs", /腿|臀|深蹲|提踵|股四头|腘绳|\b(legs?|glutes?|quads?|hamstrings?|calves|squats?|lunges?|lower body)\b/],
@@ -158,31 +148,34 @@ const muscleHints: ReadonlyArray<[TrainingMuscleGroup, RegExp]> = [
   ["core", /核心|腹|平板支撑|\b(core|abs|abdominal|planks?)\b/],
   ["full_body", /全身|\b(full body|whole body)\b/],
 ];
-export function inferMuscleGroupsFromText(text: string): TrainingMuscleGroup[] {
-  const normalized = words(text);
-  return muscleHints.filter(([, hint]) => hint.test(normalized)).map(([group]) => group);
-}
-
-const equipmentHints: ReadonlyArray<[TrainingEquipment, RegExp]> = [
+const EQUIPMENT_HINTS: ReadonlyArray<[TrainingEquipment, RegExp]> = [
   ["barbell", /杠铃|\b(barbell|bb)\b/], ["dumbbell", /哑铃|\b(dumbbell|db)\b/],
   ["cable", /绳索|龙门架|\bcable\b/], ["band", /弹力带|阻力带|\bbands?\b/],
   ["machine", /器械|史密斯|机|\b(machine|smith)\b/], ["bodyweight", /徒手|自重|\b(body ?weight|bw)\b/],
   ["kettlebell", /壶铃|\b(kettlebell|kb)\b/],
 ];
+
+export const inferMuscleGroupsFromText = (text: string): TrainingMuscleGroup[] => {
+  const norm = words(text);
+  return MUSCLE_HINTS.filter(([, re]) => re.test(norm)).map(([g]) => g);
+};
+
 export function normalizeExerciseName(rawName: string): NormalizedExerciseInfo {
-  const match = exerciseAliases.get(exerciseKey(rawName));
+  const match = EXERCISE_ALIASES.get(exerciseKey(rawName));
   if (match) return { ...match, secondaryMuscleGroups: [...match.secondaryMuscleGroups] };
   const text = words(rawName), [muscleGroup, ...secondaryMuscleGroups] = inferMuscleGroupsFromText(text);
-  const unilateral = /单[侧臂腿手脚]|交替|\b(unilateral|alternating|(single|one) (arm|leg|hand)(ed)?)\b/.test(text);
-  const bilateral = /双[侧臂腿手脚]|\b(bilateral|(two|both) (arms?|legs?|hands?))\b/.test(text);
-  return { canonicalName: null, muscleGroup: muscleGroup ?? null, secondaryMuscleGroups,
-    equipment: equipmentHints.find(([, hint]) => hint.test(text))?.[0] ?? null,
-    laterality: unilateral ? "unilateral" : bilateral ? "bilateral" : null };
+  const uni = /单[侧臂腿手脚]|交替|\b(unilateral|alternating|(single|one) (arm|leg|hand)(ed)?)\b/.test(text);
+  const bi = /双[侧臂腿手脚]|\b(bilateral|(two|both) (arms?|legs?|hands?))\b/.test(text);
+  return {
+    canonicalName: null, muscleGroup: muscleGroup ?? null, secondaryMuscleGroups,
+    equipment: EQUIPMENT_HINTS.find(([, re]) => re.test(text))?.[0] ?? null,
+    laterality: uni ? "unilateral" : bi ? "bilateral" : null,
+  };
 }
 
 export const LB_TO_KG = 0.45359237;
-export function lbToKg(lb: number): number { return lb * LB_TO_KG; }
-export function kgToLb(kg: number): number { return kg / LB_TO_KG; }
+export const lbToKg = (lb: number): number => lb * LB_TO_KG;
+export const kgToLb = (kg: number): number => kg / LB_TO_KG;
 export function resolveWeightKg(weightKg: number | null | undefined, inputWeight: number | null | undefined, inputUnit: TrainingInputUnit): number | null {
   if (weightKg != null) return weightKg;
   if (inputWeight == null || inputUnit === "bw") return null;
@@ -190,26 +183,17 @@ export function resolveWeightKg(weightKg: number | null | undefined, inputWeight
 }
 
 type SetState = { completed: boolean; setType: TrainingSetType };
-export function computeEpleyE1rmKg({ weightKg, reps, completed, setType }: SetState & {
-  weightKg: number | null | undefined; reps: number | null | undefined;
-}): number | null {
+export function computeEpleyE1rmKg(
+  { weightKg, reps, completed, setType }: SetState & { weightKg: number | null | undefined; reps: number | null | undefined },
+): number | null {
   if (completed !== true || !["working", "failure", "amrap"].includes(setType)) return null;
-  if (weightKg == null || !Number.isFinite(weightKg) || weightKg <= 0) return null;
-  if (reps == null || !Number.isInteger(reps) || reps < 1 || reps > 15) return null;
+  if (weightKg == null || !Number.isFinite(weightKg) || weightKg <= 0 || reps == null || !Number.isInteger(reps) || reps < 1 || reps > 15) return null;
   return Math.round((reps === 1 ? weightKg : weightKg * (1 + reps / 30)) * 100) / 100;
 }
-export function isHardSet({ completed, setType }: SetState): boolean {
-  return completed && setType !== "warmup";
-}
+export const isHardSet = ({ completed, setType }: SetState): boolean => completed && setType !== "warmup";
 
-export function matchesThirdPartySourceName(source: TrainingSourceApp | string, sourceName: string | null | undefined): boolean {
-  if (!sourceName) return false;
-  const label = words(sourceName);
-  switch (source) {
-    case "xunji": return /训记|訓記|\bxunji\b/.test(label);
-    case "keep_share": return /\bkeep\b/.test(label);
-    case "hevy": return /\bhevy\b/.test(label);
-    case "strava": return /\bstrava\b/.test(label);
-    default: return false;
-  }
-}
+const SOURCE_PATTERNS: Record<string, RegExp> = {
+  xunji: /训记|訓記|\bxunji\b/, keep_share: /\bkeep\b/, hevy: /\bhevy\b/, strava: /\bstrava\b/,
+};
+export const matchesThirdPartySourceName = (source: TrainingSourceApp | string, sourceName: string | null | undefined): boolean =>
+  Boolean(sourceName && SOURCE_PATTERNS[source]?.test(words(sourceName)));
