@@ -1,227 +1,80 @@
-import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
-import type { LiveStreamState, ToolActionMeta } from "@kulo/protocol";
+import { renderToStaticMarkup as ssr } from "react-dom/server";
+import { afterEach, expect, it } from "vitest";
+import type { ToolActionMeta as TM } from "@kulo/protocol";
 import { setLanguage } from "../../kulo-i18n";
-import { resolveLiveWaitStatus, resolveToolActionLabel } from "./live-status";
-import {
-  ChatToolStepList,
-  groupChatToolSteps,
-  isFoldableReadStep,
-  type ChatToolCallItem,
-} from "./tool-step-list";
+import { resolveLiveWaitStatus as waitSt, resolveToolActionLabel as toolLbl } from "./live-status";
+import { ChatToolStepList, groupChatToolSteps as group, isFoldableReadStep, type ChatToolCallItem as TI } from "./tool-step-list";
 
-function step(
-  id: string,
-  name: string,
-  actionMeta?: ToolActionMeta,
-): ChatToolCallItem {
-  return {
-    id,
-    name,
-    argsSummary: "{}",
-    ...(actionMeta ? { actionMeta } : {}),
-  };
-}
+type S = TM["status"];
+const [Z, E, LK, RG, WF, WS, BR, R, O] = ["zh-CN", "en", "kulo_lark_bridge", "read_group", "web_fetch", "web_search", "kulo_browser", "running", "ok"] as const;
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const step = (id: string, name: string, actionMeta?: TM): TI => ({
+  id, name, argsSummary: "{}", ...(actionMeta ? { actionMeta } : {}),
+});
+const m = (id: string, name: string, category: TM["category"], labelKey = name, targetLabel?: string, x: Partial<TM> = {}) =>
+  step(id, name, { category, labelKey, status: O, ...(targetLabel ? { targetLabel } : {}), ...x });
+const rd = (id: string, name: string, target?: string, status: S = O, errorBrief?: string) =>
+  m(id, name, "read", name, target, { status, errorBrief });
+const list = (toolCalls: TI[], language?: "zh-CN" | "en", exp?: string[]) =>
+  ssr(<ChatToolStepList toolCalls={toolCalls} language={language} defaultExpandedGroupIds={exp} />);
+const ids = (segs: ReturnType<typeof group>) => segs.map((s) => [s.kind, s.id]);
+const [rg, st] = [(id: string) => [RG, `read-group:${id}`], (id: string) => ["step", id]];
+const has = (h: string, ...xs: string[]) => xs.forEach((s) => expect(h).toContain(s));
+const confirm = (id: string) => m(id, LK, "confirm", "lark_propose_reply", undefined, { status: "awaiting_confirm" });
+afterEach(() => setLanguage(Z));
 
-afterEach(() => setLanguage("zh-CN"));
+it("folds reads, expands 1:1, keeps non-foldable separate", () => {
+  const c = [rd("c1", WS, "Kulo"), rd("c2", WF, "docs.t"), rd("c3", "read", "README.md")];
+  const segs = group(c);
+  eq(
+    [segs.length, segs[0]?.kind, segs[0]?.id, segs[0]?.kind === RG ? segs[0].steps.map((s) => s.id) : []],
+    [1, RG, "read-group:c1", ["c1", "c2", "c3"]],
+  );
+  has(list(c, Z), "已查阅 3 项资料", 'aria-expanded="false"', 'data-call-id="c1"', 'data-call-id="c2"', 'data-call-id="c3"');
+  has(list(c, Z, ["read-group:c1"]), 'aria-expanded="true"', "搜索网页", "读取网页", "读取文件", "docs.t", "README.md");
 
-describe("ChatToolStepList grouping and rendering", () => {
-  it("folds adjacent successful read-only steps into one summary row and expands all 1:1 details in place", () => {
-    const calls = [
-      step("c1", "web_search", { category: "read", labelKey: "web_search", targetLabel: "Kulo docs", status: "ok" }),
-      step("c2", "web_fetch", { category: "read", labelKey: "web_fetch", targetLabel: "docs.example.com", status: "ok" }),
-      step("c3", "read", { category: "read", labelKey: "read", targetLabel: "README.md", status: "ok" }),
-    ];
+  const mix = [
+    rd("r1", "read", "a.ts"), rd("r2", WF, "e.t"),
+    m("w1", "bash", "write"), m("w2", "edit", "write", "edit", "a.ts"), confirm("k1"),
+    rd("e1", WF, "bad.t", "error", "HTTP 503"),
+    m("r3", LK, "read", "lark_read_chat", "work"), m("r4", BR, "read", "browser_observe"),
+    m("o1", "kulo_host_action", "other", "kulo_host_action_inspect"), step("u1", "legacy_tool"),
+  ];
+  for (const i of [2, 4, 5, 8, 9]) expect(isFoldableReadStep(mix[i]!)).toBe(false);
+  eq(ids(group(mix)), [rg("r1"), st("w1"), st("w2"), st("k1"), st("e1"), rg("r3"), st("o1"), st("u1")]);
+  has(list(mix, Z), "已查阅 2 项资料", "执行命令", "编辑文件", "草拟飞书回复", "待确认", "失败", "HTTP 503", "诊断本机状态");
+});
 
-    const segments = groupChatToolSteps(calls);
-    expect(segments).toHaveLength(1);
-    expect(segments[0]).toMatchObject({ kind: "read_group", id: "read-group:c1" });
-    expect(segments[0]?.kind === "read_group" ? segments[0].steps.map((s) => s.id) : []).toEqual(["c1", "c2", "c3"]);
-
-    const collapsedHtml = renderToStaticMarkup(<ChatToolStepList toolCalls={calls} language="zh-CN" />);
-    expect(collapsedHtml).toContain("已查阅 3 项资料");
-    expect(collapsedHtml).toContain('aria-expanded="false"');
-    expect(collapsedHtml).toContain('data-call-id="c1"');
-    expect(collapsedHtml).toContain('data-call-id="c2"');
-    expect(collapsedHtml).toContain('data-call-id="c3"');
-
-    const expandedHtml = renderToStaticMarkup(
-      <ChatToolStepList
-        toolCalls={calls}
-        language="zh-CN"
-        defaultExpandedGroupIds={["read-group:c1"]}
-      />,
-    );
-    expect(expandedHtml).toContain('aria-expanded="true"');
-    expect(expandedHtml).toContain("搜索网页");
-    expect(expandedHtml).toContain("读取网页");
-    expect(expandedHtml).toContain("读取文件");
-    expect(expandedHtml).toContain("docs.example.com");
-    expect(expandedHtml).toContain("README.md");
-  });
-
-  it("never folds write, confirm, awaiting_confirm, error, other, or unannotated steps", () => {
-    const calls = [
-      step("r1", "read", { category: "read", labelKey: "read", targetLabel: "a.ts", status: "ok" }),
-      step("r2", "web_fetch", { category: "read", labelKey: "web_fetch", targetLabel: "example.com", status: "ok" }),
-      step("w1", "bash", { category: "write", labelKey: "bash", status: "ok" }),
-      step("w2", "edit", { category: "write", labelKey: "edit", targetLabel: "a.ts", status: "ok" }),
-      step("k1", "kulo_lark_bridge", { category: "confirm", labelKey: "lark_propose_reply", status: "awaiting_confirm" }),
-      step("e1", "web_fetch", {
-        category: "read",
-        labelKey: "web_fetch",
-        targetLabel: "broken.example.com",
-        status: "error",
-        errorBrief: "HTTP 503 Service Unavailable",
-      }),
-      step("r3", "kulo_lark_bridge", { category: "read", labelKey: "lark_read_chat", targetLabel: "work", status: "ok" }),
-      step("r4", "kulo_browser", { category: "read", labelKey: "browser_observe", status: "ok" }),
-      step("o1", "kulo_host_action", { category: "other", labelKey: "kulo_host_action_inspect", status: "ok" }),
-      step("u1", "legacy_tool"),
-    ];
-
-    expect(isFoldableReadStep(calls[2]!)).toBe(false);
-    expect(isFoldableReadStep(calls[4]!)).toBe(false);
-    expect(isFoldableReadStep(calls[5]!)).toBe(false);
-    expect(isFoldableReadStep(calls[8]!)).toBe(false);
-    expect(isFoldableReadStep(calls[9]!)).toBe(false);
-
-    const segments = groupChatToolSteps(calls);
-    expect(segments.map((seg) => [seg.kind, seg.id])).toEqual([
-      ["read_group", "read-group:r1"],
-      ["step", "w1"],
-      ["step", "w2"],
-      ["step", "k1"],
-      ["step", "e1"],
-      ["read_group", "read-group:r3"],
-      ["step", "o1"],
-      ["step", "u1"],
-    ]);
-
-    const html = renderToStaticMarkup(<ChatToolStepList toolCalls={calls} language="zh-CN" />);
-    expect(html).toContain("已查阅 2 项资料");
-    expect(html).toContain("执行命令");
-    expect(html).toContain("编辑文件");
-    expect(html).toContain("草拟飞书回复");
-    expect(html).toContain("待确认");
-    expect(html).toContain("失败");
-    expect(html).toContain("HTTP 503 Service Unavailable");
-    expect(html).toContain("诊断本机状态");
-  });
-
-  it("keeps live status and historical step labels bilingual and consistent across zh-CN and en", () => {
-    const samples: Array<{ name: string; meta: ToolActionMeta }> = [
-      { name: "web_search", meta: { category: "read", labelKey: "web_search", targetLabel: "Kulo", status: "ok" } },
-      { name: "kulo_lark_bridge", meta: { category: "read", labelKey: "lark_read_chat", targetLabel: "work", status: "ok" } },
-      { name: "kulo_browser", meta: { category: "write", labelKey: "browser_interact", targetLabel: "example.com", status: "ok" } },
-      { name: "bash", meta: { category: "write", labelKey: "bash", status: "error", errorBrief: "Exit code 1" } },
-    ];
-
-    for (const lang of ["zh-CN", "en"] as const) {
-      for (const sample of samples) {
-        const liveState: LiveStreamState = {
-          busy: true,
-          activeTools: [{ callId: "live", name: sample.name, actionMeta: { ...sample.meta, status: "running" } }],
-          queuedCount: 0,
-        };
-        const liveLabel = resolveLiveWaitStatus(liveState, { showProcess: false, language: lang }).label;
-        const expectedRunning = `${resolveToolActionLabel({ name: sample.name, actionMeta: sample.meta, running: true, language: lang })}…`;
-        expect(liveLabel).toBe(expectedRunning);
-      }
+it("bilingual live/history and flicker-free parallel/errored reads", () => {
+  const samples = [
+    rd("1", WS, "Kulo"), m("2", LK, "read", "lark_read_chat", "work"),
+    m("3", BR, "write", "browser_interact", "e.t"), m("4", "bash", "write", "bash", undefined, { status: "error", errorBrief: "Exit 1" }),
+  ];
+  for (const language of [Z, E] as const) {
+    for (const { name, actionMeta } of samples) {
+      const live = { busy: true, activeTools: [{ callId: "l", name, actionMeta: { ...actionMeta!, status: R } }], queuedCount: 0 };
+      expect(waitSt(live, { showProcess: false, language }).label)
+        .toBe(`${toolLbl({ name, actionMeta, running: true, language })}…`);
     }
+  }
+  const bi = [rd("c1", "read", "a.ts"), m("c2", "kulo_memory_recall", "read", "memory_recall"), confirm("c3")];
+  setLanguage(E);
+  has(list(bi), "Checked 2 sources", "Drafted Feishu reply", "Awaiting confirmation");
+  setLanguage(Z);
+  has(list(bi), "已查阅 2 项资料", "草拟飞书回复", "待确认");
 
-    const calls = [
-      step("c1", "read", { category: "read", labelKey: "read", targetLabel: "app.ts", status: "ok" }),
-      step("c2", "kulo_memory_recall", { category: "read", labelKey: "memory_recall", status: "ok" }),
-      step("c3", "kulo_lark_bridge", { category: "confirm", labelKey: "lark_propose_reply", status: "awaiting_confirm" }),
-    ];
-
-    setLanguage("en");
-    const enHtml = renderToStaticMarkup(<ChatToolStepList toolCalls={calls} />);
-    expect(enHtml).toContain("Checked 2 sources");
-    expect(enHtml).toContain("Drafted Feishu reply");
-    expect(enHtml).toContain("Awaiting confirmation");
-
-    setLanguage("zh-CN");
-    const zhHtml = renderToStaticMarkup(<ChatToolStepList toolCalls={calls} />);
-    expect(zhHtml).toContain("已查阅 2 项资料");
-    expect(zhHtml).toContain("草拟飞书回复");
-    expect(zhHtml).toContain("待确认");
-  });
-
-  it("prevents flicker and preserves original call order during out-of-order parallel returns", () => {
-    const activeAll = new Set(["c1", "c2", "c3"]);
-    // Frame 1: all 3 parallel reads are running.
-    const frame1 = groupChatToolSteps(
-      [
-        step("c1", "web_search", { category: "read", labelKey: "web_search", status: "running" }),
-        step("c2", "web_fetch", { category: "read", labelKey: "web_fetch", status: "running" }),
-        step("c3", "read", { category: "read", labelKey: "read", status: "running" }),
-      ],
-      { activeToolIds: activeAll, liveBusy: true },
-    );
-    expect(frame1.map((seg) => [seg.kind, seg.id])).toEqual([
-      ["step", "c1"],
-      ["step", "c2"],
-      ["step", "c3"],
-    ]);
-
-    // Frame 2: c3 returns first (out of order).
-    const frame2 = groupChatToolSteps(
-      [
-        step("c1", "web_search", { category: "read", labelKey: "web_search", status: "running" }),
-        step("c2", "web_fetch", { category: "read", labelKey: "web_fetch", status: "running" }),
-        step("c3", "read", { category: "read", labelKey: "read", status: "ok" }),
-      ],
-      { activeToolIds: new Set(["c1", "c2"]), liveBusy: true },
-    );
-    expect(frame2.map((seg) => [seg.kind, seg.id])).toEqual([
-      ["step", "c1"],
-      ["step", "c2"],
-      ["step", "c3"],
-    ]);
-
-    // Frame 3: c2 returns second (still waiting on c1) — must NOT flicker into read-group:c2 then remount as read-group:c1!
-    const frame3 = groupChatToolSteps(
-      [
-        step("c1", "web_search", { category: "read", labelKey: "web_search", status: "running" }),
-        step("c2", "web_fetch", { category: "read", labelKey: "web_fetch", status: "ok" }),
-        step("c3", "read", { category: "read", labelKey: "read", status: "ok" }),
-      ],
-      { activeToolIds: new Set(["c1"]), liveBusy: true },
-    );
-    expect(frame3.map((seg) => [seg.kind, seg.id])).toEqual([
-      ["step", "c1"],
-      ["step", "c2"],
-      ["step", "c3"],
-    ]);
-
-    // Frame 4: c1 finishes last -> collapses cleanly once into read-group:c1 in original order [c1, c2, c3].
-    const frame4 = groupChatToolSteps(
-      [
-        step("c1", "web_search", { category: "read", labelKey: "web_search", status: "ok" }),
-        step("c2", "web_fetch", { category: "read", labelKey: "web_fetch", status: "ok" }),
-        step("c3", "read", { category: "read", labelKey: "read", status: "ok" }),
-      ],
-      { activeToolIds: new Set(), liveBusy: true },
-    );
-    expect(frame4.map((seg) => [seg.kind, seg.id])).toEqual([["read_group", "read-group:c1"]]);
-    expect(frame4[0]?.kind === "read_group" ? frame4[0].steps.map((s) => s.id) : []).toEqual(["c1", "c2", "c3"]);
-  });
-
-  it("keeps errored read steps uncollapsed even inside a parallel read batch", () => {
-    const settled = groupChatToolSteps(
-      [
-        step("c1", "web_search", { category: "read", labelKey: "web_search", status: "ok" }),
-        step("c2", "web_fetch", { category: "read", labelKey: "web_fetch", status: "error", errorBrief: "Timeout" }),
-        step("c3", "read", { category: "read", labelKey: "read", status: "ok" }),
-      ],
-      { activeToolIds: new Set(), liveBusy: true },
-    );
-    expect(settled.map((seg) => [seg.kind, seg.id])).toEqual([
-      ["step", "c1"],
-      ["step", "c2"],
-      ["step", "c3"],
-    ]);
-  });
+  const trio = (s1: S, s2: S, s3: S, err?: string) => [
+    rd("c1", WS, undefined, s1), rd("c2", WF, undefined, s2, err), rd("c3", "read", undefined, s3),
+  ];
+  const grp = (cs: TI[], a: string[] = []) => group(cs, { activeToolIds: new Set(a), liveBusy: true });
+  const flat = ["c1", "c2", "c3"].map(st);
+  const frames: Array<[S[], string[]]> = [
+    [[R, R, R], ["c1", "c2", "c3"]],
+    [[R, R, O], ["c1", "c2"]],
+    [[R, O, O], ["c1"]],
+  ];
+  for (const [[s1, s2, s3], a] of frames) eq(ids(grp(trio(s1, s2, s3), a)), flat);
+  const settled = grp(trio(O, O, O));
+  eq([ids(settled), settled[0]?.kind === RG ? settled[0].steps.map((s) => s.id) : []], [[rg("c1")], ["c1", "c2", "c3"]]);
+  eq(ids(grp(trio(O, "error", O, "Timeout"))), flat);
 });

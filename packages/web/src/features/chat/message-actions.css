@@ -8,21 +8,9 @@
 .kulo-message-with-actions[data-role="user"] > .kulo-message-footer { flex-direction: row-reverse; }
 @media (hover: hover) and (pointer: fine) {
   .kulo-message-footer { opacity: 0; transition: opacity 100ms ease-out; }
-  .kulo-message-with-actions:hover > .kulo-message-footer,
-  .kulo-message-with-actions:focus-within > .kulo-message-footer { opacity: 1; }
+  .kulo-message-with-actions:is(:hover, :focus-within) > .kulo-message-footer { opacity: 1; }
 }
-.kulo-selection-quote-bar {
-  position: fixed;
-  z-index: 40;
-  display: flex;
-  align-items: center;
-  gap: var(--kulo-space-1);
-  transform: translate(-50%, -100%);
-  pointer-events: auto;
-  border-radius: var(--kulo-control-radius);
-  background: var(--overlay);
-  box-shadow: 0 4px 16px color-mix(in oklab, var(--foreground) 12%, transparent);
-}
+.kulo-selection-quote-bar { position: fixed; z-index: 40; display: flex; align-items: center; gap: var(--kulo-space-1); transform: translate(-50%, -100%); pointer-events: auto; border-radius: var(--kulo-control-radius); background: var(--overlay); box-shadow: 0 4px 16px color-mix(in oklab, var(--foreground) 12%, transparent); }
 .kulo-selection-quote-bar[data-placement="below"] { transform: translate(-50%, 0); }
 @media (pointer: coarse) { .kulo-message-actions { --kulo-message-action-height: 44px; } .kulo-selection-quote-bar { display: none; } }
 @media (prefers-reduced-motion: reduce) { .kulo-message-footer { transition: none; } }

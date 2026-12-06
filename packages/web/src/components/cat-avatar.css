@@ -1,28 +1,4 @@
-.kulo-cat-avatar {
-  position: relative;
-  display: inline-block;
-  width: 48px;
-  height: 48px;
-  flex: none;
-  overflow: hidden;
-  border-radius: 20%;
-  background-image: url("/mascots/cat/paper.webp");
-  background-size: cover;
-  isolation: isolate;
-  contain: layout paint;
-}
-
-.kulo-cat-avatar-sprite {
-  position: absolute;
-  display: block;
-  background-size: 400% 400%;
-  background-repeat: no-repeat;
-}
-
-.kulo-cat-avatar[data-asset-state="error"] {
-  background-image: url("/kulo-icon.png");
-}
-
-.kulo-cat-avatar[data-asset-state="error"] .kulo-cat-avatar-sprite {
-  visibility: hidden;
-}
+.kulo-cat-avatar { position: relative; display: inline-block; width: 48px; height: 48px; flex: none; overflow: hidden; border-radius: 20%; background-image: url("/mascots/cat/paper.webp"); background-size: cover; isolation: isolate; contain: layout paint; }
+.kulo-cat-avatar-sprite { position: absolute; display: block; background-size: 400% 400%; background-repeat: no-repeat; }
+.kulo-cat-avatar[data-asset-state="error"] { background-image: url("/kulo-icon.png"); }
+.kulo-cat-avatar[data-asset-state="error"] .kulo-cat-avatar-sprite { visibility: hidden; }

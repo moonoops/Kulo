@@ -3,17 +3,9 @@ import { translate as t } from "../../kulo-i18n";
 import { voiceApi } from "../voice/voice-api";
 import type { VoiceRecording, VoiceTranscribeOptions } from "./voice-recorder";
 
-export async function transcribeVoiceRecording(
-  recording: VoiceRecording,
-  target: { topicId?: string; clientId: string },
-  options: VoiceTranscribeOptions,
-): Promise<string> {
+export async function transcribeVoiceRecording(recording: VoiceRecording, target: { topicId?: string; clientId: string }, options: VoiceTranscribeOptions): Promise<string> {
   options.signal.throwIfAborted();
-  const asset = await kuloRest.uploadFile(recording.file, recording.file.name, {
-    signal: options.signal,
-    onProgress: options.onProgress,
-    idempotencyKey: recording.id,
-  });
+  const asset = await kuloRest.uploadFile(recording.file, recording.file.name, { signal: options.signal, onProgress: options.onProgress, idempotencyKey: recording.id });
   options.signal.throwIfAborted();
   const { transcript } = await voiceApi.transcribe({ assetId: asset.id, ...target }, options.signal);
   options.signal.throwIfAborted();

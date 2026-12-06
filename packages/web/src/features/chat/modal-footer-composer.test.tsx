@@ -1,710 +1,183 @@
-import {
-  isValidElement,
-  type ComponentProps,
-  type Context,
-  type ReactElement,
-  type ReactNode,
-} from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import { isValidElement, type ComponentProps as CP, type ReactNode } from "react";
+import { renderToStaticMarkup as ssr } from "react-dom/server";
 import { Button, TextArea, TextField } from "@heroui/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientToHubMessage, TicketCardView, TopicSummary } from "@kulo/protocol";
-import type { ReliableOutboxRecord } from "./reliable-outbox";
-import { TopicDraftStore } from "../topics/topic-drafts";
-import {
-  ModalFooterComposer,
-  getFrozenTargetUnavailableReason,
-  resolveModalComposerRoute,
-  type ModalFooterComposerProps,
-  type ModalFooterComposerTarget,
-} from "./modal-footer-composer";
-import { useChatSubmission } from "./use-chat-submission";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ClientToHubMessage as C2H } from "@kulo/protocol";
+import * as rh from "../../../test/helpers/react-harness";
+import { makeTicket, makeTopic } from "../../../test/helpers/fixtures";
+import * as mfc from "./modal-footer-composer";
+import { useChatSubmission, type UseChatSubmissionParams } from "./use-chat-submission";
 
-interface EffectSlot {
-  deps?: readonly unknown[];
-  cleanup?: (() => void) | void;
-  pending?: () => (() => void) | void;
-}
-
-interface InstanceState {
-  cells: unknown[];
-  cursor: number;
-  effects: EffectSlot[];
-  layoutEffects: EffectSlot[];
-  effectCursor: number;
-  layoutEffectCursor: number;
-}
-
-const harness = vi.hoisted(() => {
-  const instances = new Map<string, InstanceState>();
-  const contextStack = new Map<unknown, unknown[]>();
-  const state = {
-    active: false,
-    currentKey: "",
-    instances,
-    contextStack,
-  };
-  return state;
+void isValidElement;
+vi.mock("react", async (orig) => {
+  const { mockReactModule } = await import("../../../test/helpers/react-harness");
+  return mockReactModule(await orig<typeof import("react")>());
 });
 
-function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
-  if (!prev || !next) return true;
-  if (prev.length !== next.length) return true;
-  return next.some((value, index) => !Object.is(value, prev[index]));
-}
-
-function currentInstance(): InstanceState {
-  let instance = harness.instances.get(harness.currentKey);
-  if (!instance) {
-    instance = {
-      cells: [],
-      cursor: 0,
-      effects: [],
-      layoutEffects: [],
-      effectCursor: 0,
-      layoutEffectCursor: 0,
-    };
-    harness.instances.set(harness.currentKey, instance);
-  }
-  return instance;
-}
-
-vi.mock("react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("react")>();
+type P = mfc.ModalFooterComposerProps;
+type T = mfc.ModalFooterComposerTarget;
+type KE = KeyboardEvent;
+const { renderWithHooks: renderH, resetReactHarness: resetH, findElements: els } = rh;
+const [F, CPK, TP] = ["file", "chat_preview", "ticket_preview"] as const;
+const [eq, mo, afn] = [(a: unknown, b: unknown) => expect(a).toEqual(b), (a: unknown, b: object) => expect(a).toMatchObject(b), () => vi.fn(async () => {})];
+const tgt = (targetKind: T["targetKind"], c?: number, x: Partial<T> = {}): T => ({ targetKind, topicId: "a", ...(c ? { conversationId: c } : {}), ...x });
+const top = (id: string, conversationId: number, x = {}) => makeTopic({ id, conversationId, ...x });
+const fileT = tgt(F, 10, { fileLabel: "r.html" });
+const ren = (p: P) => renderH(() => mfc.ModalFooterComposer(p));
+const btn = (t: ReactNode, l: string) => rh.requireButtonByLabel(t, new RegExp(l), Button) as ReturnType<typeof els<CP<typeof Button>>>[number];
+const press = (p: P, l: string) => btn(ren(p), l).props.onPress?.({} as never);
+const fld = (t: ReactNode) => els<CP<typeof TextField>>(t, TextField)[0]!;
+const area = (t: ReactNode) => els<CP<typeof TextArea>>(t, TextArea)[0];
+const open = (p: P, v?: string) => {
+  press(p, "发指令…");
+  if (v !== undefined) fld(ren(p)).props.onChange?.(v);
+};
+const kev = (x: Record<string, unknown> = {}) => ({
+  key: "Enter", keyCode: 13, nativeEvent: { isComposing: false }, preventDefault: vi.fn(),
+  stopPropagation: vi.fn(), currentTarget: { value: "中文", selectionStart: 2, selectionEnd: 2 }, ...x,
+});
+const nc = (...fs: Array<{ mock: { calls: unknown[] } }>) => fs.map((f) => f.mock.calls.length);
+function fakeDoc() {
+  const fns = new Set<(e: KE) => void>();
   return {
-    ...actual,
-    useState: (initial: unknown) => {
-      if (!harness.active) return actual.useState(initial as never);
-      const inst = currentInstance();
-      const idx = inst.cursor++;
-      if (!(idx in inst.cells)) {
-        inst.cells[idx] = typeof initial === "function" ? (initial as () => unknown)() : initial;
-      }
-      return [
-        inst.cells[idx],
-        (value: unknown) => {
-          inst.cells[idx] =
-            typeof value === "function" ? (value as (prev: unknown) => unknown)(inst.cells[idx]) : value;
-        },
-      ];
-    },
-    useRef: (initial: unknown) => {
-      if (!harness.active) return actual.useRef(initial);
-      const inst = currentInstance();
-      const idx = inst.cursor++;
-      if (!(idx in inst.cells)) inst.cells[idx] = { current: initial };
-      return inst.cells[idx];
-    },
-    useCallback: (fn: unknown, deps?: readonly unknown[]) => {
-      if (!harness.active) return actual.useCallback(fn as never, deps as never);
-      const inst = currentInstance();
-      const idx = inst.cursor++;
-      const prev = inst.cells[idx] as { fn: unknown; deps?: readonly unknown[] } | undefined;
-      if (!prev || depsChanged(prev.deps, deps)) {
-        inst.cells[idx] = { fn, deps };
-      }
-      return (inst.cells[idx] as { fn: unknown }).fn;
-    },
-    useMemo: (factory: () => unknown, deps?: readonly unknown[]) => {
-      if (!harness.active) return actual.useMemo(factory, deps as never);
-      const inst = currentInstance();
-      const idx = inst.cursor++;
-      const prev = inst.cells[idx] as { value: unknown; deps?: readonly unknown[] } | undefined;
-      if (!prev || depsChanged(prev.deps, deps)) {
-        inst.cells[idx] = { value: factory(), deps };
-      }
-      return (inst.cells[idx] as { value: unknown }).value;
-    },
-    useEffect: (fn: () => (() => void) | void, deps?: readonly unknown[]) => {
-      if (!harness.active) return actual.useEffect(fn, deps);
-      const inst = currentInstance();
-      const idx = inst.effectCursor++;
-      const slot = inst.effects[idx] ?? {};
-      if (!(idx in inst.effects) || depsChanged(slot.deps, deps)) {
-        slot.deps = deps;
-        slot.pending = fn;
-        inst.effects[idx] = slot;
-      }
-    },
-    useLayoutEffect: (fn: () => (() => void) | void, deps?: readonly unknown[]) => {
-      if (!harness.active) return actual.useLayoutEffect(fn, deps);
-      const inst = currentInstance();
-      const idx = inst.layoutEffectCursor++;
-      const slot = inst.layoutEffects[idx] ?? {};
-      if (!(idx in inst.layoutEffects) || depsChanged(slot.deps, deps)) {
-        slot.deps = deps;
-        slot.pending = fn;
-        inst.layoutEffects[idx] = slot;
-      }
-    },
-    useContext: (ctx: Context<unknown>) => {
-      if (!harness.active) return actual.useContext(ctx);
-      const stack = harness.contextStack.get(ctx);
-      if (stack && stack.length > 0) return stack[stack.length - 1];
-      return actual.useContext(ctx);
-    },
-    useSyncExternalStore: (subscribe: () => () => void, getSnapshot: () => unknown, getServerSnapshot?: () => unknown) => {
-      if (!harness.active) return actual.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-      return getSnapshot();
-    },
-    useId: () => {
-      if (!harness.active) return actual.useId();
-      const inst = currentInstance();
-      const idx = inst.cursor++;
-      if (!(idx in inst.cells)) inst.cells[idx] = `id-${harness.currentKey}-${idx}`;
-      return inst.cells[idx];
+    addEventListener: (t: string, f: (e: KE) => void, c?: boolean) => t === "keydown" && c && fns.add(f),
+    removeEventListener: (t: string, f: (e: KE) => void, c?: boolean) => t === "keydown" && c && fns.delete(f),
+    esc(isComposing = false, keyCode = 27) {
+      const ev = { key: "Escape", isComposing, keyCode, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+      for (const f of [...fns]) f(ev as unknown as KE);
+      return ev;
     },
   };
+}
+beforeEach(() => {
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+  vi.stubGlobal("cancelAnimationFrame", clearTimeout);
+  resetH();
+});
+afterEach(() => {
+  resetH();
+  vi.unstubAllGlobals();
 });
 
-function flushEffects() {
-  for (const inst of harness.instances.values()) {
-    for (const slot of inst.layoutEffects) {
-      if (slot.pending) {
-        slot.cleanup?.();
-        const fn = slot.pending;
-        slot.pending = undefined;
-        slot.cleanup = fn();
-      }
-    }
-    for (const slot of inst.effects) {
-      if (slot.pending) {
-        slot.cleanup?.();
-        const fn = slot.pending;
-        slot.pending = undefined;
-        slot.cleanup = fn();
-      }
-    }
-  }
-}
-
-function resetHarness() {
-  for (const inst of harness.instances.values()) {
-    for (const slot of [...inst.layoutEffects, ...inst.effects]) {
-      slot.cleanup?.();
-    }
-  }
-  harness.instances.clear();
-  harness.contextStack.clear();
-  harness.active = false;
-  harness.currentKey = "";
-}
-
-function renderComposer(props: ModalFooterComposerProps, key = "composer"): ReactNode {
-  harness.active = true;
-  harness.currentKey = key;
-  const inst = currentInstance();
-  inst.cursor = 0;
-  inst.effectCursor = 0;
-  inst.layoutEffectCursor = 0;
-  try {
-    return ModalFooterComposer(props);
-  } finally {
-    harness.active = false;
-    flushEffects();
-  }
-}
-
-function findElements<P = Record<string, unknown>>(
-  tree: ReactNode,
-  predicate: (el: ReactElement<P>) => boolean,
-): ReactElement<P>[] {
-  const results: ReactElement<P>[] = [];
-  const visit = (node: ReactNode) => {
-    for (const item of Array.isArray(node) ? node : [node]) {
-      if (Array.isArray(item)) {
-        visit(item);
-        continue;
-      }
-      if (!isValidElement<{ children?: ReactNode }>(item)) continue;
-      if (predicate(item as ReactElement<P>)) results.push(item as ReactElement<P>);
-      visit(item.props.children);
-    }
-  };
-  visit(tree);
-  return results;
-}
-
-function textContent(node: unknown): string {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(textContent).join("");
-  if (isValidElement<{ children?: ReactNode }>(node)) return textContent(node.props.children);
-  return "";
-}
-
-function findButtonByText(tree: ReactNode, label: string): ReactElement<ComponentProps<typeof Button>> {
-  const matches = findElements<ComponentProps<typeof Button>>(
-    tree,
-    (el) => el.type === Button && textContent(el.props.children).includes(label),
-  );
-  expect(matches.length, `expected button containing "${label}"`).toBeGreaterThan(0);
-  return matches[0]!;
-}
-
-function createFakeDocument() {
-  const captureListeners = new Set<(event: KeyboardEvent) => void>();
-  const fakeDoc = {
-    addEventListener: vi.fn((type: string, fn: (event: KeyboardEvent) => void, capture?: boolean) => {
-      if (type === "keydown" && capture) captureListeners.add(fn);
-    }),
-    removeEventListener: vi.fn((type: string, fn: (event: KeyboardEvent) => void, capture?: boolean) => {
-      if (type === "keydown" && capture) captureListeners.delete(fn);
-    }),
-    dispatchEscape(options: { isComposing?: boolean; keyCode?: number } = {}) {
-      const event = {
-        key: "Escape",
-        metaKey: false,
-        ctrlKey: false,
-        altKey: false,
-        shiftKey: false,
-        defaultPrevented: false,
-        isComposing: Boolean(options.isComposing),
-        keyCode: options.keyCode ?? 27,
-        preventDefault: vi.fn(function (this: { defaultPrevented: boolean }) {
-          this.defaultPrevented = true;
-        }),
-        stopPropagation: vi.fn(),
-      };
-      for (const listener of [...captureListeners]) {
-        listener(event as unknown as KeyboardEvent);
-      }
-      return event;
-    },
-  };
-  return fakeDoc;
-}
-
-describe("ModalFooterComposer routing and availability", () => {
-  it("routes file and chat:<convId> previews to send_to_topic and never to steer_ticket", () => {
-    expect(resolveModalComposerRoute({ targetKind: "file", topicId: "topic-a", conversationId: 10 }, "message")).toBe("send_to_topic");
-    expect(resolveModalComposerRoute({ targetKind: "chat_preview", topicId: "root", conversationId: 1, ticketId: "chat:1" }, "message")).toBe("send_to_topic");
-    expect(resolveModalComposerRoute({ targetKind: "ticket_preview", topicId: "root", ticketId: "chat:42" }, "message")).toBe("send_to_topic");
-    expect(resolveModalComposerRoute({ targetKind: "ticket_preview", topicId: "topic-a", ticketId: "T-1" }, "message")).toBe("steer_ticket");
-    expect(resolveModalComposerRoute({ targetKind: "ticket_preview", topicId: "topic-a", ticketId: "T-1" }, "resolve_handoff")).toBe("resolve_handoff");
-    expect(resolveModalComposerRoute({ targetKind: "chat_preview", topicId: "root", ticketId: "chat:root:browser:local" }, "resolve_handoff")).toBe("resolve_handoff");
-  });
-
-  it("detects offline, deleted, archived, rotated-session, and ended-task frozen targets", () => {
-    const topicA: TopicSummary = { id: "topic-a", title: "方案 A", conversationId: 10, createdAt: 1, updatedAt: 1 };
-    const archivedTopic: TopicSummary = { id: "topic-arch", title: "归档", conversationId: 20, archived: true, createdAt: 1, updatedAt: 1 };
-    const deletedTopic: TopicSummary = { id: "topic-del", title: "已删", conversationId: 30, deletedAt: 99, createdAt: 1, updatedAt: 1 };
-    const stoppedTicket: TicketCardView = {
-      id: "T-stop",
-      title: "旧任务",
-      role: "developer",
-      roleLabel: "开发",
-      status: "stopped",
-      envId: "local",
-      workspaceDir: "/repo",
-      createdAt: 1,
-      updatedAt: 2,
-      accumulatedRunningMs: 0,
-    };
-
-    expect(getFrozenTargetUnavailableReason({ targetKind: "file", topicId: "topic-a", conversationId: 10 }, { connected: false })).toContain("断开");
-    expect(getFrozenTargetUnavailableReason({ targetKind: "file", topicId: "topic-a", conversationId: 10 }, { connected: true, topics: [topicA] })).toBeUndefined();
-    expect(getFrozenTargetUnavailableReason({ targetKind: "file", topicId: "topic-arch", conversationId: 20 }, { connected: true, topics: [topicA, archivedTopic] })).toContain("归档");
-    expect(getFrozenTargetUnavailableReason({ targetKind: "file", topicId: "topic-del", conversationId: 30 }, { connected: true, topics: [topicA, deletedTopic] })).toContain("删除");
-    expect(getFrozenTargetUnavailableReason({ targetKind: "file", topicId: "topic-a", conversationId: 9 }, { connected: true, topics: [topicA] })).toContain("归档");
-    expect(getFrozenTargetUnavailableReason({ targetKind: "ticket_preview", topicId: "topic-a", ticketId: "T-stop" }, { connected: true, tickets: [stoppedTicket] })).toContain("结束");
-    expect(getFrozenTargetUnavailableReason({ targetKind: "ticket_preview", topicId: "topic-a", ticketId: "T-live" }, { connected: true, previewClosed: true })).toContain("结束");
-  });
+it("routes targets and checks availability", () => {
+  const [R, M, S] = ["resolve_handoff", "message", "send_to_topic"] as const;
+  const routes: Array<[T, typeof M | typeof R, string]> = [
+    [tgt(F, 10), M, S], [tgt(CPK, 1, { topicId: "root", ticketId: "chat:1" }), M, S],
+    [tgt(TP, 0, { topicId: "root", ticketId: "chat:42" }), M, S], [tgt(TP, 0, { ticketId: "T-1" }), M, "steer_ticket"],
+    [tgt(TP, 0, { ticketId: "T-1" }), R, R], [tgt(CPK, 0, { topicId: "root", ticketId: "chat:root:browser:local" }), R, R],
+  ];
+  for (const [t, i, w] of routes) expect(mfc.resolveModalComposerRoute(t, i)).toBe(w);
+  const [a, ar, dl] = [top("a", 10), top("ar", 20, { archived: true }), top("dl", 30, { deletedAt: 99 })];
+  const u = mfc.getFrozenTargetUnavailableReason;
+  const ok = (x: Omit<Parameters<typeof u>[1], "connected"> = {}) => ({ connected: true, ...x });
+  const checks: Array<[T, Parameters<typeof u>[1], string?]> = [
+    [fileT, { connected: false }, "断开"], [fileT, ok({ topics: [a] })],
+    [tgt(F, 20, { topicId: "ar" }), ok({ topics: [a, ar] }), "归档"],
+    [tgt(F, 30, { topicId: "dl" }), ok({ topics: [a, dl] }), "删除"],
+    [tgt(F, 9), ok({ topics: [a] }), "归档"],
+    [tgt(TP, 0, { ticketId: "Ts" }), ok({ tickets: [makeTicket({ id: "Ts", status: "stopped" })] }), "结束"],
+    [tgt(TP, 0, { ticketId: "Tl" }), ok({ previewClosed: true }), "结束"],
+  ];
+  for (const [t, o, w] of checks) expect(u(t, o)).toEqual(w ? expect.stringContaining(w) : undefined);
 });
 
-describe("ModalFooterComposer interactive behavior and HeroUI v3 compliance", () => {
-  beforeEach(() => {
-    resetHarness();
-  });
-
-  afterEach(() => {
-    resetHarness();
-    vi.unstubAllGlobals();
-  });
-
-  it("renders a collapsed secondary sm trigger button in static markup with minimal copy", () => {
-    const html = renderToStaticMarkup(
-      <ModalFooterComposer
-        target={{ targetKind: "file", topicId: "topic-a", conversationId: 10, fileLabel: "报告.pdf" }}
-        onSendToTopic={vi.fn()}
-      />,
-    );
-    expect(html).toContain('data-expanded="false"');
-    expect(html).toContain("button--secondary");
-    expect(html).toContain("button--sm");
-    expect(html).toContain("发指令…");
-    expect(html).not.toContain("<textarea");
-  });
-
-  it("expands in place with kulo-context-field + secondary scrollbar TextArea, fires onBeforeExpand first, and dispatches to the frozen target", async () => {
-    const events: string[] = [];
-    const onBeforeExpand = vi.fn(() => { events.push("beforeExpand"); });
-    const onExpandChange = vi.fn((next: boolean) => { events.push(`expand:${next}`); });
-    const onSendToTopic = vi.fn(async () => {});
-    const onSteerTicket = vi.fn(async () => {});
-    const target: ModalFooterComposerTarget = {
-      targetKind: "chat_preview",
-      topicId: "topic-a",
-      conversationId: 42,
-      ticketId: "chat:42",
-      previewSessionId: "sess-1",
-    };
-
-    const props: ModalFooterComposerProps = {
-      target,
-      onBeforeExpand,
-      onExpandChange,
-      onSendToTopic,
-      onSteerTicket,
-    };
-
-    const collapsed = renderComposer(props);
-    const trigger = findButtonByText(collapsed, "发指令…");
-    expect(trigger.props.variant).toBe("secondary");
-    expect(trigger.props.size).toBe("sm");
-
-    trigger.props.onPress?.({} as never);
-    expect(events).toEqual(["beforeExpand", "expand:true"]);
-
-    const expanded = renderComposer(props);
-    const textFields = findElements<ComponentProps<typeof TextField>>(expanded, (el) => el.type === TextField);
-    const textAreas = findElements<ComponentProps<typeof TextArea>>(expanded, (el) => el.type === TextArea);
-    expect(textFields).toHaveLength(1);
-    expect(textFields[0]!.props.className).toContain("kulo-context-field");
-    expect(textAreas).toHaveLength(1);
-    expect(textAreas[0]!.props.variant).toBe("secondary");
-    expect(textAreas[0]!.props.className).toContain("scrollbar");
-
-    textFields[0]!.props.onChange?.("帮我查一下余额");
-    const withDraft = renderComposer(props);
-    const sendButton = findButtonByText(withDraft, "发送");
-    await sendButton.props.onPress?.({} as never);
-
-    expect(onSendToTopic).toHaveBeenCalledTimes(1);
-    expect(onSendToTopic).toHaveBeenCalledWith(target, "帮我查一下余额");
-    expect(onSteerTicket).not.toHaveBeenCalled();
-
-    const afterSend = renderComposer(props);
-    expect(findElements(afterSend, (el) => el.type === TextArea)).toHaveLength(0);
-    expect(onExpandChange).toHaveBeenLastCalledWith(false);
-  });
-
-  it("provides two distinct Handoff buttons: 发消息 keeps handoff while 完成接管 resolves handoff", async () => {
-    const onSteerTicket = vi.fn(async () => {});
-    const onResolveHandoff = vi.fn(async () => {});
-    const target: ModalFooterComposerTarget = {
-      targetKind: "ticket_preview",
-      topicId: "topic-a",
-      ticketId: "ticket-9",
-      previewSessionId: "browser-9",
-    };
-    const props: ModalFooterComposerProps = {
-      target,
-      interactiveHandoff: true,
-      onSteerTicket,
-      onResolveHandoff,
-    };
-
-    findButtonByText(renderComposer(props), "发指令…").props.onPress?.({} as never);
-    let tree = renderComposer(props);
-
-    const msgBtn = findButtonByText(tree, "发消息");
-    const resolveBtn = findButtonByText(tree, "完成接管");
-    expect(msgBtn.props.variant).toBe("secondary");
-    expect(resolveBtn.props.variant).toBe("primary");
-    expect(msgBtn.props.isDisabled).toBe(true);
-    expect(resolveBtn.props.isDisabled).toBe(false);
-
-    // Type note and click 发消息 -> calls onSteerTicket only, NEVER onResolveHandoff
-    findElements<ComponentProps<typeof TextField>>(tree, (el) => el.type === TextField)[0]!.props.onChange?.("先别点提交，只填表格");
-    tree = renderComposer(props);
-    await findButtonByText(tree, "发消息").props.onPress?.({} as never);
-    expect(onSteerTicket).toHaveBeenCalledTimes(1);
-    expect(onSteerTicket).toHaveBeenCalledWith(target, "先别点提交，只填表格");
-    expect(onResolveHandoff).not.toHaveBeenCalled();
-
-    // Re-open, type handoff completion note, click 完成接管 -> calls onResolveHandoff only
-    findButtonByText(renderComposer(props), "发指令…").props.onPress?.({} as never);
-    tree = renderComposer(props);
-    findElements<ComponentProps<typeof TextField>>(tree, (el) => el.type === TextField)[0]!.props.onChange?.("验证码已填好，请继续下一步");
-    tree = renderComposer(props);
-    await findButtonByText(tree, "完成接管").props.onPress?.({} as never);
-    expect(onResolveHandoff).toHaveBeenCalledTimes(1);
-    expect(onResolveHandoff).toHaveBeenCalledWith(target, "验证码已填好，请继续下一步");
-    expect(onSteerTicket).toHaveBeenCalledTimes(1);
-  });
-
-  it("enforces Chinese IME composition guards for Enter and Escape, and collapses via capture-phase Escape without losing focus return", async () => {
-    const fakeDoc = createFakeDocument();
-    vi.stubGlobal("document", fakeDoc);
-
-    const onSendToTopic = vi.fn(async () => {});
-    const onExpandChange = vi.fn();
-    const onCollapseFocusReturn = vi.fn();
-    const target: ModalFooterComposerTarget = { targetKind: "file", topicId: "topic-a", conversationId: 10, fileLabel: "doc.pdf" };
-    const props: ModalFooterComposerProps = {
-      target,
-      onSendToTopic,
-      onExpandChange,
-      onCollapseFocusReturn,
-    };
-
-    findButtonByText(renderComposer(props), "发指令…").props.onPress?.({} as never);
-    let tree = renderComposer(props);
-    findElements<ComponentProps<typeof TextField>>(tree, (el) => el.type === TextField)[0]!.props.onChange?.("中文输入");
-    tree = renderComposer(props);
-    const area = findElements<ComponentProps<typeof TextArea>>(tree, (el) => el.type === TextArea)[0]!;
-
-    // Start IME composition
-    area.props.onCompositionStart?.({} as never);
-
-    // Enter during composition (both isComposing and keyCode 229) must NOT submit
-    const enterDuringIme = {
-      key: "Enter",
-      shiftKey: false,
-      ctrlKey: false,
-      altKey: false,
-      metaKey: false,
-      keyCode: 229,
-      nativeEvent: { isComposing: true },
-      preventDefault: vi.fn(),
-      stopPropagation: vi.fn(),
-      currentTarget: { value: "中文输入", selectionStart: 4, selectionEnd: 4 },
-    };
-    area.props.onKeyDown?.(enterDuringIme as never);
-    expect(onSendToTopic).not.toHaveBeenCalled();
-
-    // Escape during composition must NOT collapse
-    const escDuringIme = fakeDoc.dispatchEscape({ isComposing: true, keyCode: 229 });
-    expect(escDuringIme.preventDefault).not.toHaveBeenCalled();
-    expect(onCollapseFocusReturn).not.toHaveBeenCalled();
-
-    // End IME composition, then Shift+Enter inserts newline without submitting
-    area.props.onCompositionEnd?.({} as never);
-    const shiftEnter = {
-      key: "Enter",
-      shiftKey: true,
-      ctrlKey: false,
-      altKey: false,
-      metaKey: false,
-      keyCode: 13,
-      nativeEvent: { isComposing: false },
-      preventDefault: vi.fn(),
-      stopPropagation: vi.fn(),
-      currentTarget: { value: "中文输入", selectionStart: 4, selectionEnd: 4 },
-    };
-    area.props.onKeyDown?.(shiftEnter as never);
-    expect(shiftEnter.preventDefault).toHaveBeenCalled();
-    expect(onSendToTopic).not.toHaveBeenCalled();
-    tree = renderComposer(props);
-    expect(findElements<ComponentProps<typeof TextField>>(tree, (el) => el.type === TextField)[0]!.props.value).toBe("中文输入\n");
-
-    // Capture-phase Escape collapses composer without letting modal dismiss, and restores focus
-    const esc = fakeDoc.dispatchEscape();
-    expect(esc.preventDefault).toHaveBeenCalledTimes(1);
-    expect(esc.stopPropagation).toHaveBeenCalledTimes(1);
-    expect(onExpandChange).toHaveBeenLastCalledWith(false);
-    expect(onCollapseFocusReturn).toHaveBeenCalledTimes(1);
-    expect(findElements(renderComposer(props), (el) => el.type === TextArea)).toHaveLength(0);
-  });
-
-  it("preserves user draft and displays feedback when target is offline, archived, or dispatch fails", async () => {
-    const target: ModalFooterComposerTarget = { targetKind: "file", topicId: "topic-a", conversationId: 10, fileLabel: "report.html" };
-
-    // Case 1: offline target
-    const onSendOffline = vi.fn(async () => {});
-    const offlineProps: ModalFooterComposerProps = {
-      target,
-      connected: false,
-      onSendToTopic: onSendOffline,
-    };
-    findButtonByText(renderComposer(offlineProps, "offline"), "发指令…").props.onPress?.({} as never);
-    let tree = renderComposer(offlineProps, "offline");
-    findElements<ComponentProps<typeof TextField>>(tree, (el) => el.type === TextField)[0]!.props.onChange?.("离线保留这段草稿");
-    tree = renderComposer(offlineProps, "offline");
-    await findButtonByText(tree, "发送").props.onPress?.({} as never);
-    tree = renderComposer(offlineProps, "offline");
-    expect(onSendOffline).not.toHaveBeenCalled();
-    expect(findElements<ComponentProps<typeof TextField>>(tree, (el) => el.type === TextField)[0]!.props.value).toBe("离线保留这段草稿");
-    const alerts = findElements(tree, (el) => el.props.role === "alert");
-    expect(alerts.length).toBeGreaterThan(0);
-    expect(textContent(alerts[0]!)).toContain("断开");
-
-    // Case 2: dispatch failure (e.g. archived/rejected by hub)
-    const onSendFail = vi.fn(async () => {
-      throw new Error("原话题已归档，请还原后再发送");
-    });
-    const failProps: ModalFooterComposerProps = {
-      target,
-      connected: true,
-      onSendToTopic: onSendFail,
-    };
-    findButtonByText(renderComposer(failProps, "fail"), "发指令…").props.onPress?.({} as never);
-    let failTree = renderComposer(failProps, "fail");
-    findElements<ComponentProps<typeof TextField>>(failTree, (el) => el.type === TextField)[0]!.props.onChange?.("不要丢掉我的问题");
-    failTree = renderComposer(failProps, "fail");
-    await findButtonByText(failTree, "发送").props.onPress?.({} as never);
-    failTree = renderComposer(failProps, "fail");
-    expect(onSendFail).toHaveBeenCalledTimes(1);
-    expect(findElements<ComponentProps<typeof TextField>>(failTree, (el) => el.type === TextField)[0]!.props.value).toBe("不要丢掉我的问题");
-    const failAlerts = findElements(failTree, (el) => el.props.role === "alert");
-    expect(textContent(failAlerts[0]!)).toContain("已归档");
-  });
+it("expands with HeroUI classes and dispatches", async () => {
+  const html = ssr(<mfc.ModalFooterComposer target={{ ...fileT, fileLabel: "报告.pdf" }} onSendToTopic={vi.fn()} />);
+  for (const s of ['data-expanded="false"', "button--secondary", "button--sm", "发指令…"]) expect(html).toContain(s);
+  expect(html).not.toContain("<textarea");
+  resetH();
+  const evs: string[] = [];
+  const [send, steer, oe] = [afn(), afn(), vi.fn((n: boolean) => evs.push(`e:${n}`))];
+  const target = tgt(CPK, 42, { ticketId: "chat:42", previewSessionId: "s1" });
+  const p: P = { target, onBeforeExpand: () => evs.push("b"), onExpandChange: oe, onSendToTopic: send, onSteerTicket: steer };
+  const trig = btn(ren(p), "发指令…");
+  eq([trig.props.variant, trig.props.size], ["secondary", "sm"]);
+  trig.props.onPress?.({} as never);
+  eq(evs, ["b", "e:true"]);
+  const exp = ren(p);
+  expect(fld(exp).props.className).toContain("kulo-context-field");
+  eq([area(exp)!.props.variant, String(area(exp)!.props.className).includes("scrollbar")], ["secondary", true]);
+  fld(exp).props.onChange?.("查余额");
+  await press(p, "发送");
+  eq([send.mock.calls, steer.mock.calls.length, area(ren(p)), oe.mock.calls.at(-1)], [[[target, "查余额"]], 0, undefined, [false]]);
 });
 
-describe("useChatSubmission frozen-target routing", () => {
-  beforeEach(() => resetHarness());
-  afterEach(() => resetHarness());
+it("separates Handoff steer vs resolve", async () => {
+  const [steer, res] = [afn(), afn()];
+  const target = tgt(TP, 0, { ticketId: "t9", previewSessionId: "b9" });
+  const p: P = { target, interactiveHandoff: true, onSteerTicket: steer, onResolveHandoff: res };
+  open(p);
+  const tree = ren(p);
+  const [m, r] = [btn(tree, "发消息"), btn(tree, "完成接管")];
+  eq([m.props.variant, m.props.isDisabled, r.props.variant, r.props.isDisabled], ["secondary", true, "primary", false]);
+  fld(tree).props.onChange?.("别提交");
+  await press(p, "发消息");
+  eq([steer.mock.calls, res.mock.calls.length], [[[target, "别提交"]], 0]);
+  open(p, "已填好");
+  await press(p, "完成接管");
+  eq([res.mock.calls, steer.mock.calls.length], [[[target, "已填好"]], 1]);
+});
 
-  function createSubmissionHarness(overrides: {
-    activeTopicId?: string;
-    connected?: boolean;
-    topics?: TopicSummary[];
-    tickets?: TicketCardView[];
-    waitForQueuedAck?: (record: ReliableOutboxRecord) => Promise<unknown>;
-  } = {}) {
-    const enqueued: ClientToHubMessage[] = [];
-    const discarded: string[] = [];
-    const topics: TopicSummary[] = overrides.topics ?? [
-      { id: "topic-a", title: "话题 A", conversationId: 101, createdAt: 1, updatedAt: 1 },
-      { id: "topic-b", title: "话题 B", conversationId: 202, createdAt: 2, updatedAt: 2 },
-    ];
-    const tickets = overrides.tickets ?? [];
-    const topicDrafts = new TopicDraftStore({
-      create: async () => topics[0]!,
-      onSaved: () => {},
-    });
+it("guards IME and collapses on Escape", () => {
+  const doc = fakeDoc();
+  vi.stubGlobal("document", doc);
+  const [send, oe, or] = [afn(), vi.fn(), vi.fn()];
+  const p: P = { target: fileT, onSendToTopic: send, onExpandChange: oe, onCollapseFocusReturn: or };
+  open(p, "中文");
+  const a = area(ren(p))!;
+  a.props.onCompositionStart?.({} as never);
+  a.props.onKeyDown?.(kev({ keyCode: 229, nativeEvent: { isComposing: true } }) as never);
+  eq(nc(send, doc.esc(true, 229).preventDefault, or), [0, 0, 0]);
+  a.props.onCompositionEnd?.({} as never);
+  const sh = kev({ shiftKey: true });
+  a.props.onKeyDown?.(sh as never);
+  eq([...nc(sh.preventDefault, send), fld(ren(p)).props.value], [1, 0, "中文\n"]);
+  const esc = doc.esc();
+  eq([...nc(esc.preventDefault, esc.stopPropagation, or), area(ren(p)), oe.mock.calls.at(-1)], [1, 1, 1, undefined, [false]]);
+});
 
-    const invoke = (activeTopicId = overrides.activeTopicId ?? "topic-b") => {
-      harness.active = true;
-      harness.currentKey = "submission";
-      const inst = currentInstance();
-      inst.cursor = 0;
-      inst.effectCursor = 0;
-      inst.layoutEffectCursor = 0;
-      try {
-        return useChatSubmission({
-          connected: overrides.connected ?? true,
-          outboxReady: true,
-          deliveryScope: "hub-1",
-          activeTopicId,
-          activeTopic: topics.find((item) => item.id === activeTopicId),
-          topics,
-          rootConversationId: 1,
-          projectedTicketRef: { current: undefined },
-          ticketById: new Map(tickets.map((t) => [t.id, t])),
-          inspectedTicket: null,
-          topicDrafts,
-          currentDraftKey: `topic:${activeTopicId}`,
-          currentConversationDraftKey: `topic:${activeTopicId}`,
-          currentDraft: "",
-          currentAttachments: [],
-          draftEditRevisionRef: { current: 0 },
-          editingSubmissionRef: { current: new Map() },
-          selectedTargetDeviceId: "",
-          persistedTargetDeviceId: "",
-          topicTargetOverrides: {},
-          setTopicTargetOverrides: vi.fn(),
-          viewingHistory: false,
-          clearMessageWindow: vi.fn(),
-          nearBottomRef: { current: true },
-          setShowToBottom: vi.fn(),
-          setComposerDrafts: vi.fn(),
-          setReplyDrafts: vi.fn(),
-          removeAttachment: vi.fn(),
-          setActionError: vi.fn(),
-          clearError: vi.fn(),
-          closeProjection: vi.fn(),
-          selectTopic: vi.fn(),
-          enqueueWs: async (message) => {
-            enqueued.push(message);
-            return {
-              id: `rec-${enqueued.length}`,
-              scope: "hub-1",
-              sequence: enqueued.length,
-              createdAt: Date.now(),
-              envelope: message as ReliableOutboxRecord["envelope"],
-              state: "queued",
-              attempt: 0,
-              nextAttemptAt: 0,
-            };
-          },
-          retryQueuedWs: vi.fn(),
-          waitForQueuedAck: overrides.waitForQueuedAck ?? (async () => ({})),
-          discardFailedWs: async (id) => {
-            discarded.push(id);
-          },
-          sendWsWithAck: vi.fn(async () => ({})),
-          clientId: "web-test",
-        });
-      } finally {
-        harness.active = false;
-      }
-    };
+it.each([
+  ["offline", false, undefined, "离线草稿", "断开", 0],
+  ["rejected", true, new Error("原话题已归档"), "保留草稿", "已归档", 1],
+])("preserves draft when %s", async (_n, connected, err, draft, al, calls) => {
+  const send = vi.fn(async () => { if (err) throw err; });
+  const p: P = { target: fileT, connected, onSendToTopic: send };
+  open(p, draft);
+  await press(p, "发送");
+  const t = ren(p);
+  eq([send.mock.calls.length, fld(t).props.value], [calls, draft]);
+  expect(rh.visibleText(rh.findElementsWhere(t, (el) => el.props.role === "alert")[0]!)).toContain(al);
+});
 
-    return { invoke, enqueued, discarded };
-  }
-
-  it("sends file instructions to the frozen topic and conversationId even after switching activeTopicId to another topic", async () => {
-    const { invoke, enqueued } = createSubmissionHarness({ activeTopicId: "topic-b" });
-    const api = invoke("topic-b");
-    await api.sendToFrozenTopic(
-      { targetKind: "file", topicId: "topic-a", conversationId: 101, fileLabel: "架构图.pdf" },
-      "总结关键改动",
-    );
-    expect(enqueued).toHaveLength(1);
-    expect(enqueued[0]).toMatchObject({
-      type: "chat.send",
-      topicId: "topic-a",
-      expectedConversationId: 101,
-      whenBusy: "steer",
-    });
-    expect((enqueued[0] as Extract<ClientToHubMessage, { type: "chat.send" }>).content).toContain("架构图.pdf");
-    expect((enqueued[0] as Extract<ClientToHubMessage, { type: "chat.send" }>).content).toContain("总结关键改动");
-  });
-
-  it("never emits ticket.steer for chat:<convId> previews even when passed through steerFrozenTicket", async () => {
-    const { invoke, enqueued } = createSubmissionHarness({ activeTopicId: "topic-b" });
-    const api = invoke("topic-b");
-    await api.steerFrozenTicket(
-      { targetKind: "ticket_preview", topicId: "topic-a", conversationId: 101, ticketId: "chat:101", previewSessionId: "s-chat" },
-      "打开下一页",
-    );
-    expect(enqueued).toHaveLength(1);
-    expect(enqueued[0]!.type).toBe("chat.send");
-    expect(enqueued[0]).toMatchObject({
-      type: "chat.send",
-      topicId: "topic-a",
-      expectedConversationId: 101,
-      content: "打开下一页",
-    });
-  });
-
-  it("rejects archived or offline frozen targets before enqueueing and cleans up failed outbox records on ack rejection", async () => {
-    const archivedHarness = createSubmissionHarness({
-      topics: [
-        { id: "topic-a", title: "已归档", conversationId: 101, archived: true, createdAt: 1, updatedAt: 1 },
-        { id: "topic-b", title: "当前", conversationId: 202, createdAt: 2, updatedAt: 2 },
-      ],
-    });
-    await expect(
-      archivedHarness.invoke("topic-b").sendToFrozenTopic(
-        { targetKind: "file", topicId: "topic-a", conversationId: 101, fileLabel: "旧文档.docx" },
-        "继续分析",
-      ),
-    ).rejects.toThrow("归档");
-    expect(archivedHarness.enqueued).toHaveLength(0);
-
-    const rejectAckHarness = createSubmissionHarness({
-      waitForQueuedAck: async () => {
-        throw new Error("root_conversation_rotated");
+it("routes frozen targets, rejects archived, discards failed acks", async () => {
+  const tB = top("b", 202);
+  const harness = (opts: { topics?: ReturnType<typeof top>[]; ack?: () => Promise<unknown> } = {}) => {
+    resetH();
+    const [enq, disc]: [C2H[], string[]] = [[], []];
+    const params = {
+      connected: true, outboxReady: true, deliveryScope: "h1", activeTopicId: "b",
+      topics: opts.topics ?? [top("a", 101), tB], ticketById: new Map(), topicDrafts: { isLocal: () => false },
+      waitForQueuedAck: opts.ack ?? (async () => ({})), discardFailedWs: async (id: string) => { disc.push(id); },
+      enqueueWs: async (envelope: C2H) => {
+        enq.push(envelope);
+        return { id: `r${enq.length}`, scope: "h1", sequence: enq.length, createdAt: 1, envelope, state: "queued", attempt: 0, nextAttemptAt: 0 };
       },
-    });
-    await expect(
-      rejectAckHarness.invoke("topic-b").sendToFrozenTopic(
-        { targetKind: "file", topicId: "topic-a", conversationId: 101, fileLabel: "旧文档.docx" },
-        "继续分析",
-      ),
-    ).rejects.toThrow("root_conversation_rotated");
-    expect(rejectAckHarness.discarded).toEqual(["rec-1"]);
-  });
+    } as unknown as UseChatSubmissionParams;
+    return { api: renderH(() => useChatSubmission(params)), enq, disc };
+  };
+  const h = harness();
+  const base = { type: "chat.send", topicId: "a", expectedConversationId: 101 };
+  await h.api.sendToFrozenTopic(tgt(F, 101, { fileLabel: "架构图.pdf" }), "总结");
+  mo(h.enq[0], { ...base, whenBusy: "steer" });
+  const c = (h.enq[0] as Extract<C2H, { type: "chat.send" }>).content;
+  eq([c.includes("架构图.pdf"), c.includes("总结")], [true, true]);
+  await h.api.steerFrozenTicket(tgt(TP, 101, { ticketId: "chat:101" }), "下一页");
+  mo(h.enq[1], { ...base, content: "下一页" });
+  const t = tgt(F, 101, { fileLabel: "旧.docx" });
+  const arch = harness({ topics: [top("a", 101, { archived: true }), tB] });
+  await expect(arch.api.sendToFrozenTopic(t, "继续")).rejects.toThrow("归档");
+  expect(arch.enq).toHaveLength(0);
+  const rej = harness({ ack: async () => { throw new Error("root_conversation_rotated"); } });
+  await expect(rej.api.sendToFrozenTopic(t, "继续")).rejects.toThrow("root_conversation_rotated");
+  eq(rej.disc, ["r1"]);
 });

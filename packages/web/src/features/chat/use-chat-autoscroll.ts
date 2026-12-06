@@ -1,149 +1,66 @@
 import { useEffect, useLayoutEffect, useRef, type DependencyList, type MutableRefObject, type RefObject } from "react";
+import { listenAll } from "./use-content-motion";
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+export interface ChatScrollMetrics { scrollTop: number; scrollHeight: number; clientHeight: number }
+export interface ChatScrollStateInput { metrics: ChatScrollMetrics; nearThreshold: number; showButtonThreshold?: number; navigating?: boolean; scrollingToLatest?: boolean }
+export interface ChatScrollStateResult { distance: number; nearBottom: boolean; showToBottom: boolean; scrollingToLatest: boolean }
 
-export interface ChatScrollMetrics {
-  scrollTop: number;
-  scrollHeight: number;
-  clientHeight: number;
-}
-
-export interface ChatScrollStateInput {
-  metrics: ChatScrollMetrics;
-  nearThreshold: number;
-  showButtonThreshold?: number;
-  navigating?: boolean;
-  scrollingToLatest?: boolean;
-}
-
-export interface ChatScrollStateResult {
-  distance: number;
-  nearBottom: boolean;
-  showToBottom: boolean;
-  scrollingToLatest: boolean;
-}
-
-export function computeChatScrollState({
-  metrics,
-  nearThreshold,
-  showButtonThreshold = nearThreshold,
-  navigating = false,
-  scrollingToLatest = false,
-}: ChatScrollStateInput): ChatScrollStateResult {
+export function computeChatScrollState({ metrics, nearThreshold, showButtonThreshold = nearThreshold, navigating = false, scrollingToLatest = false }: ChatScrollStateInput): ChatScrollStateResult {
   const distance = Math.max(0, metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight);
   const isNear = distance < nearThreshold;
-  if (scrollingToLatest) {
-    if (isNear) {
-      return { distance, nearBottom: !navigating, showToBottom: false, scrollingToLatest: false };
-    }
-    return { distance, nearBottom: true, showToBottom: false, scrollingToLatest: true };
-  }
-  return {
-    distance,
-    nearBottom: isNear && !navigating,
-    showToBottom: distance > showButtonThreshold,
-    scrollingToLatest: false,
-  };
+  if (scrollingToLatest) return { distance, nearBottom: isNear ? !navigating : true, showToBottom: false, scrollingToLatest: !isNear };
+  return { distance, nearBottom: isNear && !navigating, showToBottom: distance > showButtonThreshold, scrollingToLatest: false };
 }
 
 export interface UseChatAutoScrollOptions {
-  scrollRef: RefObject<HTMLElement | null>;
-  nearBottomRef: MutableRefObject<boolean>;
-  enabled?: boolean;
-  skipRef?: MutableRefObject<boolean>;
-  scrollingToLatestRef?: MutableRefObject<boolean>;
-  onDetach?: () => void;
+  scrollRef: RefObject<HTMLElement | null>; nearBottomRef: MutableRefObject<boolean>; enabled?: boolean;
+  skipRef?: MutableRefObject<boolean>; scrollingToLatestRef?: MutableRefObject<boolean>; onDetach?: () => void;
 }
 
-/**
- * Keeps a chat viewport anchored to its latest content before paint without hijacking user scrolls.
- * Observes only the scroll container's own `clientHeight` (e.g. composer/footer/pinned bar resizes),
- * never inner content growth from disclosures or embedded settings forms.
- */
-export function useChatAutoScroll(
-  {
-    scrollRef,
-    nearBottomRef,
-    enabled = true,
-    skipRef,
-    scrollingToLatestRef,
-    onDetach,
-  }: UseChatAutoScrollOptions,
-  deps: DependencyList,
-): void {
-  const enabledRef = useRef(enabled);
-  enabledRef.current = enabled;
-  const onDetachRef = useRef(onDetach);
-  onDetachRef.current = onDetach;
+export function useChatAutoScroll({ scrollRef, nearBottomRef, enabled = true, skipRef, scrollingToLatestRef, onDetach }: UseChatAutoScrollOptions, deps: DependencyList): void {
+  const rt = useRef({ enabled, onDetach });
+  rt.current = { enabled, onDetach };
 
   useIsomorphicLayoutEffect(() => {
     if (!enabled) return;
-    if (skipRef?.current) {
-      skipRef.current = false;
-      return;
-    }
+    if (skipRef?.current) return void (skipRef.current = false);
     const el = scrollRef.current;
-    if (!el || !nearBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
+    if (el && nearBottomRef.current) el.scrollTop = el.scrollHeight;
   }, [enabled, ...deps]);
 
   useEffect(() => {
-    if (!enabled) return;
-    const el = scrollRef.current;
+    const el = enabled ? scrollRef.current : null;
     if (!el) return;
-
+    let touchY: number | null = null;
+    let prevH = el.clientHeight;
     const detach = () => {
       nearBottomRef.current = false;
       if (scrollingToLatestRef) scrollingToLatestRef.current = false;
-      onDetachRef.current?.();
+      rt.current.onDetach?.();
     };
-
-    const onWheel = (event: WheelEvent) => {
-      if (event.deltaY < 0) detach();
-    };
-
-    let touchStartY: number | null = null;
-    const onTouchStart = (event: TouchEvent) => {
-      touchStartY = event.touches[0]?.clientY ?? null;
-      if (scrollingToLatestRef) scrollingToLatestRef.current = false;
-    };
-    const onTouchMove = (event: TouchEvent) => {
-      if (touchStartY === null) return;
-      const currentY = event.touches[0]?.clientY;
-      if (currentY !== undefined && currentY - touchStartY > 4) {
-        detach();
-      }
-    };
-    const onTouchEnd = () => {
-      touchStartY = null;
-    };
-
-    el.addEventListener("wheel", onWheel, { passive: true });
-    el.addEventListener("touchstart", onTouchStart, { passive: true });
-    el.addEventListener("touchmove", onTouchMove, { passive: true });
-    el.addEventListener("touchend", onTouchEnd, { passive: true });
-    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
-
-    let observer: ResizeObserver | undefined;
-    if (typeof ResizeObserver !== "undefined") {
-      let previousClientHeight = el.clientHeight;
-      observer = new ResizeObserver(() => {
-        const nextClientHeight = el.clientHeight;
-        if (nextClientHeight === previousClientHeight) return;
-        previousClientHeight = nextClientHeight;
-        if (!enabledRef.current || !nearBottomRef.current || skipRef?.current) return;
-        el.scrollTop = el.scrollHeight;
-      });
-      observer.observe(el);
-    }
-
+    const clearTouch = () => { touchY = null; };
+    const unbind = listenAll([
+      [el, "wheel", ((e: WheelEvent) => { if (e.deltaY < 0) detach(); }) as EventListener, { passive: true }],
+      [el, "touchstart", ((e: TouchEvent) => {
+        touchY = e.touches[0]?.clientY ?? null;
+        if (scrollingToLatestRef) scrollingToLatestRef.current = false;
+      }) as EventListener, { passive: true }],
+      [el, "touchmove", ((e: TouchEvent) => {
+        const y = e.touches[0]?.clientY;
+        if (touchY !== null && y !== undefined && y - touchY > 4) detach();
+      }) as EventListener, { passive: true }],
+      [el, "touchend", clearTouch, { passive: true }], [el, "touchcancel", clearTouch, { passive: true }],
+    ]);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => {
+      if (el.clientHeight === prevH) return;
+      prevH = el.clientHeight;
+      if (rt.current.enabled && nearBottomRef.current && !skipRef?.current) el.scrollTop = el.scrollHeight;
+    }) : undefined;
+    observer?.observe(el);
     return () => {
       observer?.disconnect();
-      el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("touchstart", onTouchStart);
-      el.removeEventListener("touchmove", onTouchMove);
-      el.removeEventListener("touchend", onTouchEnd);
-      el.removeEventListener("touchcancel", onTouchEnd);
+      unbind();
     };
   }, [enabled, scrollRef, nearBottomRef, skipRef, scrollingToLatestRef]);
 }

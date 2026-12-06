@@ -1,16 +1,15 @@
 import { useEffect, useState } from "react";
+import { listenAll } from "../features/chat/use-content-motion";
 
 export function useComposerAttention(): HTMLTextAreaElement | null {
   const [target, setTarget] = useState<HTMLTextAreaElement | null>(null);
   useEffect(() => {
-    const accept = (element: EventTarget | null) => setTarget(element instanceof HTMLTextAreaElement &&
-      element.hasAttribute("data-kulo-companion-input") && !element.disabled ? element : null);
-    const focus = (event: FocusEvent) => accept(event.target);
-    const blur = (event: FocusEvent) => accept(event.relatedTarget);
+    const accept = (el: EventTarget | null) => setTarget(el instanceof HTMLTextAreaElement && el.hasAttribute("data-kulo-companion-input") && !el.disabled ? el : null);
     accept(document.activeElement);
-    document.addEventListener("focusin", focus);
-    document.addEventListener("focusout", blur);
-    return () => { document.removeEventListener("focusin", focus); document.removeEventListener("focusout", blur); };
+    return listenAll([
+      [document, "focusin", (e) => accept(e.target)],
+      [document, "focusout", (e) => accept((e as FocusEvent).relatedTarget)],
+    ]);
   }, []);
   return target?.isConnected ? target : null;
 }

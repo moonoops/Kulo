@@ -2,78 +2,52 @@ import { useSyncExternalStore } from "react";
 import { isCatAppearance, type CatAppearance } from "./cat-catalog";
 
 export const CAT_PREFERENCES_STORAGE_KEY = "kulo:cat-companion";
+export interface CatPreferences { appearance: CatAppearance; animated: boolean }
+export interface CatPreferencesSnapshot extends CatPreferences { error: "read" | "save" | null }
 
-export interface CatPreferences {
-  appearance: CatAppearance;
-  animated: boolean;
-}
-
-export interface CatPreferencesSnapshot extends CatPreferences {
-  error: "read" | "save" | null;
-}
-
-const DEFAULT_PREFERENCES: CatPreferences = { appearance: "auto", animated: true };
-const SERVER_SNAPSHOT: CatPreferencesSnapshot = { ...DEFAULT_PREFERENCES, error: null };
+const DEFAULT_PREFS: CatPreferences = { appearance: "auto", animated: true };
+const SERVER_SNAP: CatPreferencesSnapshot = { ...DEFAULT_PREFS, error: null };
 const listeners = new Set<() => void>();
 let cached: CatPreferencesSnapshot | undefined;
+const emit = (next: CatPreferencesSnapshot) => {
+  cached = next;
+  listeners.forEach((fn) => fn());
+};
 
 export function parseCatPreferences(raw: unknown): CatPreferences {
   let value = raw;
   if (typeof raw === "string") {
-    try { value = JSON.parse(raw) as unknown; }
-    catch { return { ...DEFAULT_PREFERENCES }; }
+    try { value = JSON.parse(raw) as unknown; } catch { return { ...DEFAULT_PREFS }; }
   }
-  const item = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  return {
-    appearance: isCatAppearance(item.appearance) ? item.appearance : "auto",
-    animated: typeof item.animated === "boolean" ? item.animated : true,
-  };
+  const o = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  return { appearance: isCatAppearance(o.appearance) ? o.appearance : "auto", animated: typeof o.animated === "boolean" ? o.animated : true };
 }
-
 export function getCatPreferences(): CatPreferencesSnapshot {
   if (cached) return cached;
-  try {
-    const raw = typeof localStorage === "undefined" ? null : localStorage.getItem(CAT_PREFERENCES_STORAGE_KEY);
-    cached = { ...parseCatPreferences(raw), error: null };
-  } catch {
-    cached = { ...DEFAULT_PREFERENCES, error: "read" };
-  }
-  return cached;
+  try { return (cached = { ...parseCatPreferences(typeof localStorage === "undefined" ? null : localStorage.getItem(CAT_PREFERENCES_STORAGE_KEY)), error: null }); }
+  catch { return (cached = { ...DEFAULT_PREFS, error: "read" }); }
 }
-
-const notify = () => listeners.forEach((listener) => listener());
-
 export function saveCatPreferences(patch: Partial<CatPreferences>): boolean {
-  const current = getCatPreferences();
-  const next: CatPreferences = { appearance: patch.appearance ?? current.appearance, animated: patch.animated ?? current.animated };
+  const cur = getCatPreferences();
+  const next: CatPreferences = { appearance: patch.appearance ?? cur.appearance, animated: patch.animated ?? cur.animated };
   if (!isCatAppearance(next.appearance) || typeof next.animated !== "boolean") throw new TypeError("Invalid cat preference");
-  try {
-    localStorage.setItem(CAT_PREFERENCES_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    cached = { ...current, error: "save" };
-    notify();
+  try { localStorage.setItem(CAT_PREFERENCES_STORAGE_KEY, JSON.stringify(next)); }
+  catch {
+    emit({ ...cur, error: "save" });
     return false;
   }
-  cached = { ...next, error: null };
-  notify();
+  emit({ ...next, error: null });
   return true;
 }
-
-function onStorage(event: StorageEvent): void {
-  if (event.key !== CAT_PREFERENCES_STORAGE_KEY && event.key !== null) return;
-  cached = { ...parseCatPreferences(event.key === null ? null : event.newValue), error: null };
-  notify();
+function onStorage(e: StorageEvent): void {
+  if (e.key === CAT_PREFERENCES_STORAGE_KEY || e.key === null) emit({ ...parseCatPreferences(e.key === null ? null : e.newValue), error: null });
 }
-
-export function subscribeCatPreferences(listener: () => void): () => void {
-  if (listeners.size === 0 && typeof window !== "undefined") window.addEventListener("storage", onStorage);
-  listeners.add(listener);
+export function subscribeCatPreferences(fn: () => void): () => void {
+  if (!listeners.size && typeof window !== "undefined") window.addEventListener("storage", onStorage);
+  listeners.add(fn);
   return () => {
-    listeners.delete(listener);
-    if (listeners.size === 0 && typeof window !== "undefined") window.removeEventListener("storage", onStorage);
+    listeners.delete(fn);
+    if (!listeners.size && typeof window !== "undefined") window.removeEventListener("storage", onStorage);
   };
 }
-
-export function useCatPreferences(): CatPreferencesSnapshot {
-  return useSyncExternalStore(subscribeCatPreferences, getCatPreferences, () => SERVER_SNAPSHOT);
-}
+export const useCatPreferences = (): CatPreferencesSnapshot => useSyncExternalStore(subscribeCatPreferences, getCatPreferences, () => SERVER_SNAP);

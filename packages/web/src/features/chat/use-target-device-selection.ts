@@ -5,85 +5,43 @@ import type { PendingSubmissionBackup, SubmissionBackupInput } from "./chat-subm
 import { newDeliveryId } from "./reliable-intents";
 
 export function resolveFailedChatRetryEnvelope(input: {
-  backup: PendingSubmissionBackup;
-  activeTopicId: string;
-  isProjectTopic: boolean;
-  selectedTargetDeviceId: string;
-  persistedTargetDeviceId: string;
-  createRequestId?: () => string;
+  backup: PendingSubmissionBackup; activeTopicId: string; isProjectTopic: boolean;
+  selectedTargetDeviceId: string; persistedTargetDeviceId: string; createRequestId?: () => string;
 }): Extract<SubmissionBackupInput["envelope"], { type: "chat.send" }> | null {
-  if (
-    input.backup.state !== "failed" ||
-    input.backup.envelope.type !== "chat.send" ||
-    input.backup.topicId !== input.activeTopicId ||
-    input.isProjectTopic ||
-    input.backup.localSequence === undefined ||
-    !input.backup.outboxScope
-  ) {
-    return null;
-  }
-  const desiredTarget =
-    input.selectedTargetDeviceId !== "" || input.persistedTargetDeviceId !== ""
-      ? input.selectedTargetDeviceId
-      : undefined;
-  const previousTarget = input.backup.envelope.targetDeviceId ?? "";
-  if (previousTarget === (desiredTarget ?? "")) {
-    return null;
-  }
-  const { targetDeviceId: _previous, ...rest } = input.backup.envelope;
-  return {
-    ...rest,
-    requestId: (input.createRequestId ?? (() => newDeliveryId("web")))(),
-    ...(desiredTarget !== undefined ? { targetDeviceId: desiredTarget } : {}),
-  };
+  const { backup } = input;
+  if (backup.state !== "failed" || backup.envelope.type !== "chat.send" || backup.topicId !== input.activeTopicId || input.isProjectTopic || backup.localSequence === undefined || !backup.outboxScope) return null;
+  const desired = input.selectedTargetDeviceId || input.persistedTargetDeviceId ? input.selectedTargetDeviceId : undefined;
+  if ((backup.envelope.targetDeviceId ?? "") === (desired ?? "")) return null;
+  const { targetDeviceId: _prev, ...rest } = backup.envelope;
+  return { ...rest, requestId: (input.createRequestId ?? (() => newDeliveryId("web")))(), ...(desired !== undefined ? { targetDeviceId: desired } : {}) };
 }
 
-export function useTargetDeviceSelection(params: {
-  activeTopicId: string;
-  activeTopic?: TopicSummary;
-  topics: TopicSummary[];
-  setTopics: Dispatch<SetStateAction<TopicSummary[]>>;
-  isLocalTopic: (topicId: string) => boolean;
-  patchTopicTarget: (topicId: string, targetDeviceId: string) => Promise<TopicSummary>;
-  onError: (message: string) => void;
+function omitTopic<T>(cur: Record<string, T>, topicId: string): Record<string, T> {
+  if (!Object.hasOwn(cur, topicId)) return cur;
+  const next = { ...cur };
+  delete next[topicId];
+  return next;
+}
+
+export function useTargetDeviceSelection({ activeTopicId, activeTopic, topics, setTopics, isLocalTopic, patchTopicTarget, onError }: {
+  activeTopicId: string; activeTopic?: TopicSummary; topics: TopicSummary[];
+  setTopics: Dispatch<SetStateAction<TopicSummary[]>>; isLocalTopic: (topicId: string) => boolean;
+  patchTopicTarget: (topicId: string, targetDeviceId: string) => Promise<TopicSummary>; onError: (message: string) => void;
 }) {
-  const {
-    activeTopicId,
-    activeTopic,
-    topics,
-    setTopics,
-    isLocalTopic,
-    patchTopicTarget,
-    onError,
-  } = params;
   const [topicTargetOverrides, setTopicTargetOverrides] = useState<Record<string, string>>({});
   const [savingTopics, setSavingTopics] = useState<Record<string, boolean>>({});
-  const pendingSavesRef = useRef<Map<string, Promise<void>>>(new Map());
-  const requestSeqRef = useRef<Map<string, number>>(new Map());
+  const pendingRef = useRef(new Map<string, Promise<void>>());
+  const seqRef = useRef(new Map<string, number>());
 
   const persistedTargetDeviceId = activeTopic?.projectId ? "" : (activeTopic?.targetDeviceId ?? "");
-  const selectedTargetDeviceId = activeTopic?.projectId
-    ? ""
-    : Object.hasOwn(topicTargetOverrides, activeTopicId)
-      ? topicTargetOverrides[activeTopicId]!
-      : persistedTargetDeviceId;
-  const savingTargetDevice = Boolean(savingTopics[activeTopicId]);
+  const selectedTargetDeviceId = activeTopic?.projectId ? "" : Object.hasOwn(topicTargetOverrides, activeTopicId) ? topicTargetOverrides[activeTopicId]! : persistedTargetDeviceId;
 
   useEffect(() => {
-    setTopicTargetOverrides((current) => {
-      const entries = Object.entries(current);
-      if (!entries.length) return current;
-      let changed = false;
-      const next: Record<string, string> = {};
-      for (const [topicId, value] of entries) {
-        const topic = topics.find((item) => item.id === topicId);
-        if (topic && (topic.targetDeviceId ?? "") === value) {
-          changed = true;
-          continue;
-        }
-        next[topicId] = value;
-      }
-      return changed ? next : current;
+    setTopicTargetOverrides((cur) => {
+      const entries = Object.entries(cur);
+      if (!entries.length) return cur;
+      const kept = entries.filter(([id, val]) => !topics.some((item) => item.id === id && (item.targetDeviceId ?? "") === val));
+      return kept.length === entries.length ? cur : Object.fromEntries(kept);
     });
   }, [topics]);
 
@@ -91,79 +49,32 @@ export function useTargetDeviceSelection(params: {
     if (activeTopic?.projectId) return;
     const topicId = activeTopicId;
     const nextValue = deviceId.trim();
-    if (isLocalTopic(topicId)) {
-      setTopicTargetOverrides((current) => ({ ...current, [topicId]: nextValue }));
-      return;
-    }
+    if (isLocalTopic(topicId)) return setTopicTargetOverrides((cur) => ({ ...cur, [topicId]: nextValue }));
     if (nextValue === selectedTargetDeviceId && nextValue === persistedTargetDeviceId) return;
-
-    const seq = (requestSeqRef.current.get(topicId) ?? 0) + 1;
-    requestSeqRef.current.set(topicId, seq);
-    setTopicTargetOverrides((current) => ({ ...current, [topicId]: nextValue }));
-    setSavingTopics((current) => ({ ...current, [topicId]: true }));
-
-    let task: Promise<void>;
-    task = patchTopicTarget(topicId, nextValue)
+    const seq = (seqRef.current.get(topicId) ?? 0) + 1;
+    seqRef.current.set(topicId, seq);
+    setTopicTargetOverrides((cur) => ({ ...cur, [topicId]: nextValue }));
+    setSavingTopics((cur) => ({ ...cur, [topicId]: true }));
+    const clearIfLatest = () => { if (seqRef.current.get(topicId) === seq) setTopicTargetOverrides((cur) => omitTopic(cur, topicId)); };
+    const task: Promise<void> = patchTopicTarget(topicId, nextValue)
       .then((updated) => {
-        setTopics((current) => current.map((item) => (item.id === topicId ? updated : item)));
-        if (requestSeqRef.current.get(topicId) === seq) {
-          setTopicTargetOverrides((current) => {
-            if (!Object.hasOwn(current, topicId)) return current;
-            const next = { ...current };
-            delete next[topicId];
-            return next;
-          });
-        }
+        setTopics((cur) => cur.map((item) => (item.id === topicId ? updated : item)));
+        clearIfLatest();
       })
       .catch((error: unknown) => {
-        if (requestSeqRef.current.get(topicId) === seq) {
-          setTopicTargetOverrides((current) => {
-            if (!Object.hasOwn(current, topicId)) return current;
-            const next = { ...current };
-            delete next[topicId];
-            return next;
-          });
-        }
+        clearIfLatest();
         onError(error instanceof Error ? error.message : t("切换执行设备失败", "Could not switch target device"));
       })
       .finally(() => {
-        if (pendingSavesRef.current.get(topicId) === task) {
-          pendingSavesRef.current.delete(topicId);
-        }
-        if (requestSeqRef.current.get(topicId) === seq) {
-          setSavingTopics((current) => {
-            if (!current[topicId]) return current;
-            const next = { ...current };
-            delete next[topicId];
-            return next;
-          });
-        }
+        if (pendingRef.current.get(topicId) === task) pendingRef.current.delete(topicId);
+        if (seqRef.current.get(topicId) === seq) setSavingTopics((cur) => omitTopic(cur, topicId));
       });
+    pendingRef.current.set(topicId, task);
+  }, [activeTopic?.projectId, activeTopicId, isLocalTopic, onError, patchTopicTarget, persistedTargetDeviceId, selectedTargetDeviceId, setTopics]);
 
-    pendingSavesRef.current.set(topicId, task);
-  }, [
-    activeTopic?.projectId,
-    activeTopicId,
-    isLocalTopic,
-    onError,
-    patchTopicTarget,
-    persistedTargetDeviceId,
-    selectedTargetDeviceId,
-    setTopics,
-  ]);
-
-  const waitForPendingTargetDevice = useCallback(async (topicId: string) => {
-    const pending = pendingSavesRef.current.get(topicId);
-    if (pending) await pending;
-  }, []);
-
+  const waitForPendingTargetDevice = useCallback(async (topicId: string) => { await pendingRef.current.get(topicId); }, []);
   return {
-    persistedTargetDeviceId,
-    selectedTargetDeviceId,
-    savingTargetDevice,
-    topicTargetOverrides,
-    setTopicTargetOverrides,
-    selectTargetDevice,
-    waitForPendingTargetDevice,
+    persistedTargetDeviceId, selectedTargetDeviceId, savingTargetDevice: Boolean(savingTopics[activeTopicId]),
+    topicTargetOverrides, setTopicTargetOverrides, selectTargetDevice, waitForPendingTargetDevice,
   };
 }

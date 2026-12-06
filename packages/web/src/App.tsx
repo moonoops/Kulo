@@ -1,105 +1,45 @@
 /** Kulo SuperAgent shell with a single-column conversation (HeroUI v3). */
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
-import { Alert, Button, Spinner, toast } from "@heroui/react";
-import {
-  formatSideQuestionInsertDraft,
-  isMainBrainProviderId,
-  parseStandaloneDeviceInvitation,
-  redactDeviceInvitationText,
-  type AssistantItemAction, type AssistantItemView, type ChatReplyReference,
-  type ConversationMessageWindow, type SettingsAssistantContext, type TicketCardView,
-  type UiCardSnapshot, type UiValues,
-} from "@kulo/protocol";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Button, Spinner } from "@heroui/react";
+import { formatSideQuestionInsertDraft, isMainBrainProviderId } from "@kulo/protocol";
 import { ConfirmDialog } from "./components/confirm-dialog";
-import { KuloTurnErrorCard } from "./features/chat/turn-error-card";
-import { useTargetDeviceSelection } from "./features/chat/use-target-device-selection";
-import { describeLocalizedKuloError } from "./kulo-error";
-import {
-  WorkbenchShell,
-  type WindowSizeClass,
-} from "./features/shell/workbench-shell";
-import { WorkbenchTitlebar } from "./features/shell/workbench-titlebar";
-import { ArchivedTopicBar } from "./features/shell/archived-topic-bar";
-import { useRootRotationReset } from "./features/shell/root-rotation";
-import {
-  usePreviewCommandContextValue,
-  useWorkbenchOverlays,
-  useWorkbenchShortcuts,
-} from "./features/shell/use-workbench-overlays";
-import { PreviewCommandProvider } from "./features/chat/modal-footer-composer";
-import {
-  readSettingsRailWidth,
-  writeSettingsRailWidth,
-} from "./features/shell/workbench-rail-resize";
-import { transitionSettingsLayout } from "./features/shell/settings-transition";
-import { composerDraftKey, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "./features/tasks/task-navigation";
-import { TopicsSidebar } from "./features/topics/topics-sidebar";
-import { TopicDraftStore, conversationViewKey } from "./features/topics/topic-drafts";
-import { useTopicActivity } from "./features/topics/use-topic-activity";
-import { unfinishedTicket, type ProjectNavigationRequest } from "./features/projects/project-model";
-import { useSettingsAssistant } from "./features/settings/use-settings-assistant";
-import { useSettingsNavigation } from "./features/settings/use-settings-navigation";
-import { settingsSaveActivity } from "./features/settings/settings-save-activity";
-import { useCapabilitiesWorkspace } from "./features/settings/use-capabilities-workspace";
-import { isAddImagePrompt, isImageRoutingPrompt, type CapabilityView, type ImageAssistantRequest } from "./features/settings/capability-views";
-import { syncPresentationLanguage } from "./features/settings/language-sync";
-import { useConnectionsWorkspace } from "./features/settings/use-connections-workspace";
-import { useAssistantWorkspace } from "./features/settings/use-assistant-workspace";
-import type { ConnectionPrepare } from "./features/settings/connections-module";
-import type { SettingsAssistantEntryIntent } from "./features/settings/settings-assistant-actions";
-import type { SystemPermissionEntry } from "./features/system-permissions/system-permissions";
-import {
-  kuloRest,
-  useKuloHubConnection,
-  type TicketDetailSnapshot,
-} from "./kulo-api";
+import { StatusAlert } from "./components/ui-primitives";
+import { useKuloHubConnection } from "./kulo-api";
 import { useKuloAppearance } from "./kulo-appearance";
-import { getLanguage, hasStoredLanguage, setLanguage, useI18n, translate as t } from "./kulo-i18n";
-import {
-  acceptSettingsSnapshot,
-  SETTINGS_MODULES,
-  type SettingsModuleId,
-} from "./features/settings/settings-helpers";
-import {
-  AttachmentLightbox,
-  composerPlaceholder,
-  KuloComposer,
-  useTopicAttachments,
-} from "./kulo-composer";
+import { AttachmentLightbox, composerPlaceholder, KuloComposer } from "./kulo-composer";
+import { translate as t, useI18n } from "./kulo-i18n";
 import { KuloIcon } from "./kulo-icon";
+import type { PendingSubmissionBackup } from "./features/chat/chat-submissions";
 import { ConversationMessageList } from "./features/chat/conversation-message-row";
-import { mergeResponseMessages } from "./features/chat/response-messages";
-import { mergeChatSubmissions, splitChatTimeline, submissionKey, type PendingSubmissionBackup } from "./features/chat/chat-submissions";
-import { useDeliveryStatusClock, visibleTaskSubmissionStatus } from "./features/chat/delivery-status";
-import { computeChatScrollState, useChatAutoScroll } from "./features/chat/use-chat-autoscroll";
-import { blockerDraftKey, consumedOutboxReceipts, outboxSubmissions } from "./features/chat/outbox-submissions";
-import { newDeliveryId } from "./features/chat/reliable-intents";
-import { useChatDeviceJoin } from "./features/chat/use-chat-device-join";
-import { useChatSubmission } from "./features/chat/use-chat-submission";
-import { useSideQuestion } from "./features/chat/use-side-question";
-import { restoreReplyDraft, type ReplyDrafts } from "./features/chat/reply-reference";
 import { ConversationOutline } from "./features/chat/conversation-outline";
 import { ConversationScene } from "./features/chat/conversation-scene";
-import { useKuloNotifications } from "./features/notifications/use-kulo-notifications";
-import { isTaskUnfinished } from "./features/tasks/task-model";
-import type { ConversationDestination } from "./features/chat/conversation-library";
-import {
-  hasBlockingOverlay,
-  ShortcutSaveProvider,
-  useShortcutSaveTrigger,
-} from "./features/shortcuts/shortcuts";
-import { mergeLocatedMessages, visibleMessageId } from "./features/chat/conversation-navigation";
-import { cardAdjustmentDraft } from "./features/genui/card-value-summary";
-import { useLiveResponseEntryMotion, useMessageEntryMotion } from "./features/chat/message-motion";
-import { buildConversationTurns } from "./features/chat/conversation-outline-model";
-import { VoiceProvider, useVoiceWorkspace } from "./features/voice/voice-context";
-import { VoiceCallErrorBanner } from "./features/voice/voice-call-error-banner";
-import { useClusterFailover } from "./features/cluster/use-cluster-failover";
+import { visibleTaskSubmissionStatus } from "./features/chat/delivery-status";
+import { PreviewCommandProvider } from "./features/chat/modal-footer-composer";
+import { KuloTurnErrorCard } from "./features/chat/turn-error-card";
+import { useChatSubmission } from "./features/chat/use-chat-submission";
+import { listenAll } from "./features/chat/use-content-motion";
 import { ClusterStatusBanner } from "./features/cluster/cluster-status-banner";
-import { hasSidebarVoiceCall } from "./features/voice/voice-call-panel";
-import { VoiceIcon } from "./features/voice/voice-icons";
+import { useClusterFailover } from "./features/cluster/use-cluster-failover";
+import { useKuloNotifications } from "./features/notifications/use-kulo-notifications";
+import { ArchivedTopicBar, ConversationBanners } from "./features/shell/archived-topic-bar";
+import { useConversationState } from "./features/shell/use-conversation-state";
+import {
+  errMsg, focusRef, readStoredPref, usePreviewCommandContextValue, useTicketProjection,
+  useWorkbenchOverlays, useWorkbenchSettings, useWorkbenchShortcuts, writeStoredPref,
+} from "./features/shell/use-workbench-state";
+import { WorkbenchShell, type WindowSizeClass } from "./features/shell/workbench-shell";
+import { WorkbenchTitlebar } from "./features/shell/workbench-titlebar";
+import { ShortcutSaveProvider, useShortcutSaveTrigger } from "./features/shortcuts/shortcuts";
+import type { TaskChatReturn } from "./features/tasks/task-navigation";
 import { KuloTaskRail } from "./features/tasks/task-rail";
 import { useTaskRailClearAllHost } from "./features/tasks/task-rail-clear-all";
+import { conversationViewKey } from "./features/topics/topic-drafts";
+import { TopicsSidebar } from "./features/topics/topics-sidebar";
+import { useTopicActivity } from "./features/topics/use-topic-activity";
+import { VoiceCallErrorBanner } from "./features/voice/voice-call-error-banner";
+import { hasSidebarVoiceCall } from "./features/voice/voice-call-panel";
+import { useVoiceWorkspace, VoiceProvider } from "./features/voice/voice-context";
+import { VoiceIcon } from "./features/voice/voice-icons";
 
 const KuloSettingsBoard = lazy(() => import("./kulo-settings").then((m) => ({ default: m.KuloSettingsBoard })));
 const KuloSettingsRail = lazy(() => import("./features/settings/settings-rail").then((m) => ({ default: m.KuloSettingsRail })));
@@ -108,1800 +48,328 @@ const ComputerPreviewModal = lazy(() => import("./features/computer-preview/comp
 const SideQuestionDrawer = lazy(() => import("./features/chat/side-question-drawer").then((m) => ({ default: m.SideQuestionDrawer })));
 const ConversationSearchDialog = lazy(() => import("./features/chat/conversation-library").then((m) => ({ default: m.ConversationSearchDialog })));
 
-function subscribeWindowSize(cb: () => void) {
-  window.addEventListener("resize", cb);
-  return () => window.removeEventListener("resize", cb);
-}
+const subWinSize = (cb: () => void) => listenAll([[window, "resize", cb]]);
+const getWinSize = (): WindowSizeClass => window.innerWidth >= 1060 ? "expanded" : window.innerWidth >= 840 ? "medium" : "compact";
+const CenterSpinner = ({ label, size = "lg" }: { label: string; size?: "sm" | "lg" }) => (
+  <div className="flex flex-1 items-center justify-center"><Spinner size={size} aria-label={label} /></div>
+);
 
-const getWindowSizeClass = (): WindowSizeClass =>
-  window.innerWidth >= 1060
-    ? "expanded"
-    : window.innerWidth >= 840
-      ? "medium"
-      : "compact";
-
-function readPref<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw !== null ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function AgentNavigationToggle({ expanded, onToggle }: { expanded: boolean; onToggle: () => void }) {
+function NavToggle({ expanded, onToggle }: { expanded: boolean; onToggle: () => void }) {
   useI18n();
   const voice = useVoiceWorkspace();
-  const returnToCall = hasSidebarVoiceCall(voice?.call.call) && !expanded;
-  return <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control"
-    aria-label={returnToCall ? t("展开通话卡片", "Expand call") : expanded ? t("收起导航", "Collapse navigation") : t("展开导航", "Expand navigation")} aria-expanded={expanded}
-    onPress={() => { if (returnToCall) voice?.call.expand(); onToggle(); }}>
-    {returnToCall ? <VoiceIcon name="phone" size={20} /> : <KuloIcon name="panel-left" size={20} />}
-  </Button>;
-}
-
-export function App() {
+  const toCall = hasSidebarVoiceCall(voice?.call.call) && !expanded;
+  const label = toCall ? t("展开通话卡片", "Expand call") : expanded ? t("收起导航", "Collapse navigation") : t("展开导航", "Expand navigation");
   return (
-    <ShortcutSaveProvider>
-      <AppShell />
-    </ShortcutSaveProvider>
+    <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={label} aria-expanded={expanded} onPress={() => {
+      if (toCall) voice?.call.expand();
+      onToggle();
+    }}>{toCall ? <VoiceIcon name="phone" size={20} /> : <KuloIcon name="panel-left" size={20} />}</Button>
   );
 }
+
+export function App() { return <ShortcutSaveProvider><AppShell /></ShortcutSaveProvider>; }
 
 function AppShell() {
   useKuloAppearance();
   const { language } = useI18n();
-  const triggerShortcutSave = useShortcutSaveTrigger();
-  const {
-    connected, subscriptionsReady, deliveryScope, outboxReady, outboxRecords,
-    enqueueWs, waitForQueuedAck, retryQueuedWs, removeAcceptedWs, discardFailedWs,
-    activeTopicId: persistedActiveTopicId, selectTopic: selectPersistedTopic,
-    topics: persistedTopics, topicsLoaded, setTopics, projects, setProjects,
-    messages: persistedMessages, newMessageIds, conversationLoaded,
-    canLoadHistory: canLoadPersistedHistory, historyLoading, loadEarlierMessages,
-    live: persistedLive, tickets, assistantItems, topicActivities,
-    ticketsLoaded, schedulesLoaded, snapshotError, refreshSnapshot, ticketSnapshotVersion,
-    slots, envs, cluster, terminalEntries, settings, setSettings,
-    settingsAssistant, settingsAssistantLoaded, settingsAssistantError,
-    capabilitiesUpdateVersion, voiceSnapshot, setSettingsAssistantError,
-    inspectedTicket, setInspectedTicket, inspectError, clearInspectError,
-    showProcess, setShowProcess, lastError, clearError, sendWs, sendWsWithAck, subscribeNotification,
-  } = useKuloHubConnection();
-  const clusterFailover = useClusterFailover({ connected, cluster, onRoleChanged: refreshSnapshot });
-  const [messageWindow, setMessageWindow] = useState<ConversationMessageWindow>();
-  const [messageWindowLoading, setMessageWindowLoading] = useState(false);
-  const [locatingMessage, setLocatingMessage] = useState(false);
-  const [pendingMessageJump, setPendingMessageJump] = useState<ConversationDestination>();
-  const messageNavigationRequest = useRef<AbortController | null>(null);
-  const navigationHighlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const draftScopeRef = useRef(deliveryScope);
-  draftScopeRef.current = deliveryScope;
-  const topicDrafts = useMemo(() => new TopicDraftStore({
-    create: ({ projectId, title, draft }) => kuloRest.createTopic(title, projectId, draft !== undefined ? { draft } : undefined),
-    onSaved: (_localId, topic, wasSelected) => {
-      if (draftScopeRef.current !== deliveryScope) return;
-      setTopics((current) => [topic, ...current.filter((item) => item.id !== topic.id)]);
-      if (wasSelected) selectPersistedTopic(topic.id);
-    },
-  }), [deliveryScope, selectPersistedTopic, setTopics]);
-  const localTopics = useSyncExternalStore(topicDrafts.subscribe, topicDrafts.getSnapshot, topicDrafts.getSnapshot);
-  const activeTopicId = localTopics.selected?.id ?? persistedActiveTopicId;
-  const topics = useMemo(() => [...localTopics.topics, ...persistedTopics], [localTopics.topics, persistedTopics]);
-  const topicsRef = useRef(topics); topicsRef.current = topics;
-  const activeTopicConvId = topics.find((t) => t.id === activeTopicId)?.conversationId;
-  const rootConversationId = topics.find((t) => t.id === "root")?.conversationId;
-  const viewingHistory = !localTopics.selected && messageWindow?.topicId === activeTopicId &&
-    (messageWindow.conversationId === undefined || activeTopicConvId === undefined || messageWindow.conversationId === activeTopicConvId);
-  const serverMessages = localTopics.selected ? [] : viewingHistory ? messageWindow.messages : persistedMessages;
-  const live = localTopics.selected ? { busy: false, activeTools: [], queuedCount: 0 } : persistedLive;
-  const canLoadHistory = !localTopics.selected && (viewingHistory ? messageWindow.hasMore : canLoadPersistedHistory);
-  const selectTopic = useCallback((topicId: string) => {
-    messageNavigationRequest.current?.abort(); setMessageWindow(undefined); setPendingMessageJump(undefined); setLocatingMessage(false);
-    if (topicDrafts.isLocal(topicId)) topicDrafts.select(topicId);
-    else { topicDrafts.leave(); selectPersistedTopic(topicId); }
-  }, [topicDrafts, selectPersistedTopic]);
-  const pendingSubmissions = useMemo(() => outboxSubmissions(outboxRecords), [outboxRecords]);
-  const draftEditRevisionRef = useRef(0);
-  const editingSubmissionRef = useRef(new Map<string, { id: string; sequence: number; scope: string }>());
-  const firstDraftScopeRef = useRef<string | undefined>(undefined);
-  if (!firstDraftScopeRef.current && deliveryScope) firstDraftScopeRef.current = deliveryScope;
-  const scopedDraftKey = (key: string, scope = deliveryScope) => {
-    const resolved = key.startsWith("topic:") && scope === deliveryScope ? composerDraftKey(topicDrafts.draftTopicId(key.slice(6))) : key;
-    return scope && scope !== firstDraftScopeRef.current ? `scope:${scope}:${resolved}` : resolved;
-  };
-  const messages = useMemo(() => mergeChatSubmissions(serverMessages, viewingHistory ? [] : pendingSubmissions, activeTopicId, activeTopicConvId), [serverMessages, pendingSubmissions, activeTopicId, activeTopicConvId, viewingHistory]);
-  const chatTimeline = useMemo(() => splitChatTimeline(messages), [messages]);
-  const responseMessages = useMemo(() => mergeResponseMessages(chatTimeline.transcript), [chatTimeline.transcript]);
-  const lastPausedMessageId = chatTimeline.pending.findLast((item) => item.delivery === "paused")?.id;
-  useEffect(() => {
-    const ids = consumedOutboxReceipts(outboxRecords, serverMessages, activeTopicId, activeTopicConvId);
-    if (ids.length) void removeAcceptedWs(ids, outboxRecords[0]!.scope).catch((error: unknown) => toast.danger(error instanceof Error ? error.message : t("无法保存消息确认", "Could not save the message receipt")));
-  }, [outboxRecords, serverMessages, activeTopicId, activeTopicConvId, removeAcceptedWs]);
-
-  const sizeClass = useSyncExternalStore<WindowSizeClass>(
-    subscribeWindowSize,
-    getWindowSizeClass,
-    () => "expanded",
-  );
-
-  const [collapsed, setCollapsed] = useState(() => ({
-    left: readPref("kulo:left-collapsed", false),
-    right: readPref("kulo:right-collapsed", false),
-  }));
+  const saveActive = useShortcutSaveTrigger();
+  const hub = useKuloHubConnection();
+  const { connected, tickets, projects, envs, settings, deliveryScope } = hub;
+  const failover = useClusterFailover({ connected, cluster: hub.cluster, onRoleChanged: hub.refreshSnapshot });
+  const sizeClass = useSyncExternalStore<WindowSizeClass>(subWinSize, getWinSize, () => "expanded");
+  const [collapsed, setCollapsed] = useState(() => ({ left: readStoredPref("kulo:left-collapsed", false), right: readStoredPref("kulo:right-collapsed", false) }));
   const [sheet, setSheet] = useState<"left" | "right" | undefined>();
-  const [searchFocusRequest] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
-
   const [settingsMode, setSettingsMode] = useState(false);
-  const [settingsRightCollapsed, setSettingsRightCollapsed] = useState(() => readPref("kulo:settings-right-collapsed", false));
-  const [settingsRailWidth, setSettingsRailWidth] = useState<number | null>(() => readSettingsRailWidth());
-  const [settingsModule, setSettingsModule] = useState<SettingsModuleId>("appearance");
-  const [capabilityView, setCapabilityView] = useState<CapabilityView>("image");
-  const [imageAssistantRequest, setImageAssistantRequest] = useState<ImageAssistantRequest>();
-  const imageAssistantRequestSequence = useRef(0);
-  const [voiceSettingsRequested, setVoiceSettingsRequested] = useState(false);
-  const [settingsTarget, setSettingsTarget] = useState<SettingsAssistantContext["target"]>();
-  const [settingsFocusRequest, setSettingsFocusRequest] = useState(0);
-  useEffect(() => {
-    if (!settingsMode || settingsModule !== "capabilities" || capabilityView !== "image") setImageAssistantRequest(undefined);
-  }, [settingsMode, settingsModule, capabilityView]);
-  useEffect(() => {
-    const openMemoryDialogue = (event: Event) => {
-      if (!["deploy", "configure", "uninstall"].includes((event as CustomEvent<string>).detail)) return;
-      setSettingsFocusRequest((value) => value + 1);
-      setSettingsRightCollapsed(false);
-      if (sizeClass !== "expanded") setSheet("right");
-    };
-    const openMemoryPrefill = () => {
-      setSettingsFocusRequest((value) => value + 1);
-      setSettingsRightCollapsed(false);
-      if (sizeClass !== "expanded") setSheet("right");
-    };
-    const showMemoryForm = () => { if (sizeClass !== "expanded") setSheet(undefined); };
-    window.addEventListener("kulo:memory-service-intent", openMemoryDialogue);
-    window.addEventListener("kulo:memory-assistant-prefill", openMemoryPrefill);
-    window.addEventListener("kulo:memory-connection-focus", showMemoryForm);
-    return () => {
-      window.removeEventListener("kulo:memory-service-intent", openMemoryDialogue);
-      window.removeEventListener("kulo:memory-assistant-prefill", openMemoryPrefill);
-      window.removeEventListener("kulo:memory-connection-focus", showMemoryForm);
-    };
-  }, [sizeClass]);
   const [settingsDirty, setSettingsDirty] = useState(false);
-  const acceptSavedSettings = useCallback((next: NonNullable<typeof settings>) => {
-    setSettings((current) => acceptSettingsSnapshot(current, next));
-  }, [setSettings]);
-  const syncedHubLanguageRef = useRef(false);
-  const adoptedHubLanguageRef = useRef(false);
-  useEffect(() => {
-    if (!connected || !settings) return;
-    const hubLanguage = settings.blocks.presentation.value.language;
-    if (hubLanguage) {
-      syncedHubLanguageRef.current = true;
-      if (!adoptedHubLanguageRef.current && !hasStoredLanguage()) {
-        adoptedHubLanguageRef.current = true;
-        setLanguage(hubLanguage);
-      }
-      return;
-    }
-    if (!syncedHubLanguageRef.current) {
-      syncedHubLanguageRef.current = true;
-      void syncPresentationLanguage(settings, getLanguage(), acceptSavedSettings);
-    }
-  }, [connected, settings, acceptSavedSettings]);
-  const [settingsEditorEpoch, setSettingsEditorEpoch] = useState(0);
-  const [settingsEntryIntent, setSettingsEntryIntent] = useState<SettingsAssistantEntryIntent | null>(null);
-  const [permissionEntry, setPermissionEntry] = useState<SystemPermissionEntry | null>(null);
-  useEffect(() => {
-    if (!settingsMode || settingsModule !== "permissions") setPermissionEntry(null);
-  }, [settingsMode, settingsModule]);
-  const settingsNavigation = useSettingsNavigation(settingsDirty, settingsMode);
-  const settingsDirtyRef = useRef(settingsDirty);
-  settingsDirtyRef.current = settingsDirty;
-
-  const [projectedTicketId, setProjectedTicketId] = useState<string | undefined>();
-  const projectedTicketRef = useRef(projectedTicketId);
-  projectedTicketRef.current = projectedTicketId;
-  const ticketsRef = useRef(tickets);
-  ticketsRef.current = tickets;
-  const [projectedTitle, setProjectedTitle] = useState<string>("");
-  const [projectNavigation, setProjectNavigation] = useState<ProjectNavigationRequest>();
-  useEffect(() => {
-    if (settingsMode || projectedTicketId) topicDrafts.leave();
-  }, [settingsMode, projectedTicketId, topicDrafts]);
-  const topicActivity = useTopicActivity({
-    topics, tickets, topicActivities, activeTopicId,
-    viewingConversation: !settingsMode && !projectedTicketId,
-  });
-
-  const [dismissedFailures, setDismissedFailures] = useState<string[]>(() =>
-    readPref("kulo:dismissed-failures", []),
-  );
-  const [retryingTurn, setRetryingTurn] = useState(false);
+  const [pid, setPid] = useState<string | undefined>();
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const composerDraftsRef = useRef<Record<string, string>>({});
-  const [composerDraftsVersion, setComposerDraftsVersion] = useState(0);
-  const [replyDrafts, setReplyDrafts] = useState<ReplyDrafts>({});
-  const currentConversationDraftKey = composerDraftKey(activeTopicId, projectedTicketId);
-  const currentDraftKey = scopedDraftKey(currentConversationDraftKey);
-  const currentDraftKeyRef = useRef(currentDraftKey);
-  currentDraftKeyRef.current = currentDraftKey;
-  const currentDraft = composerDraftsRef.current[currentDraftKey] ?? "";
-  const currentReply = replyDrafts[currentDraftKey];
-  const setCurrentReply = useCallback((reply: ChatReplyReference | undefined) => {
-    draftEditRevisionRef.current++;
-    setReplyDrafts((current) => ({ ...current, [currentDraftKeyRef.current]: reply }));
-  }, []);
-  const setComposerDrafts = useCallback((next: SetStateAction<Record<string, string>>) => {
-    const previous = composerDraftsRef.current;
-    const resolved = typeof next === "function" ? next(previous) : next;
-    if (resolved === previous) return;
-    composerDraftsRef.current = resolved;
-    setComposerDraftsVersion((version) => version + 1);
-  }, []);
-  const setCurrentDraft = useCallback((val: string) => {
-    const key = currentDraftKeyRef.current;
-    draftEditRevisionRef.current++;
-    if (!val) editingSubmissionRef.current.delete(key);
-    setComposerDrafts((cur) => ({ ...cur, [key]: val }));
-  }, [setComposerDrafts]);
-  const {
-    getAttachments,
-    enqueueFiles,
-    removeAttachment,
-    retryAttachment,
-    cancelAttachment,
-    restoreAttachments,
-  } = useTopicAttachments();
-  const currentAttachments = getAttachments(currentDraftKey);
-  const canReceiveDeviceInvitationBase = !settingsMode && !projectedTicketId && !currentReply && !currentAttachments.length;
-  const canReceiveDeviceInvitation = canReceiveDeviceInvitationBase && !editingSubmissionRef.current.has(currentDraftKey);
-  const canReceiveDeviceInvitationBaseRef = useRef(canReceiveDeviceInvitationBase);
-  canReceiveDeviceInvitationBaseRef.current = canReceiveDeviceInvitationBase;
-  const resolvedDeviceJoinDraft = canReceiveDeviceInvitation && parseStandaloneDeviceInvitation(currentDraft) ? currentDraft : "";
-  const resolvedDeviceJoinDraftRef = useRef(resolvedDeviceJoinDraft);
-  resolvedDeviceJoinDraftRef.current = resolvedDeviceJoinDraft;
-  const handleComposerDraftChange = useCallback((val: string) => {
-    const key = currentDraftKeyRef.current;
-    draftEditRevisionRef.current++;
-    if (!val) editingSubmissionRef.current.delete(key);
-    composerDraftsRef.current = { ...composerDraftsRef.current, [key]: val };
-    const allowInvite = canReceiveDeviceInvitationBaseRef.current && !editingSubmissionRef.current.has(key);
-    const nextInvite = allowInvite && parseStandaloneDeviceInvitation(val) ? val : "";
-    if (nextInvite !== resolvedDeviceJoinDraftRef.current) setComposerDraftsVersion((version) => version + 1);
-  }, []);
-  const deviceJoin = useChatDeviceJoin({
-    enabled: canReceiveDeviceInvitation, draftKey: currentDraftKey, draft: resolvedDeviceJoinDraft,
-    onSource: (view) => {
-      // A device may join before its first WebSocket snapshot. Keep earlier drafts with their originating hub.
-      firstDraftScopeRef.current ??= JSON.stringify([window.location.origin, view.hubId, view.currentDeviceId]);
-    },
-    onConsume: (key, input) => setComposerDrafts((drafts) => drafts[key] === input ? { ...drafts, [key]: "" } : drafts),
-    onJoined: (target) => {
-      setProjectedTicketId(undefined);
-      setSettingsMode(false);
-      setSheet(undefined);
-      selectTopic("root");
-      toast.success(t(`已连接到 ${target}`, `Connected to ${target}`));
-    },
-  });
-  const animateMessageEntry = useMessageEntryMotion(currentDraftKey, messages, newMessageIds, Boolean(localTopics.selected) || conversationLoaded);
-  const animateLiveEntry = useLiveResponseEntryMotion(currentDraftKey, live, Boolean(localTopics.selected) || conversationLoaded);
-  const replyToMessage = useCallback((reply: ChatReplyReference) => {
-    setCurrentReply(reply);
-    requestAnimationFrame(() => composerRef.current?.focus());
-  }, [setCurrentReply]);
-
-  const chatScrollRef = useRef<HTMLDivElement>(null);
-  const chatNavigatingRef = useRef(false);
-  const conversationTurns = useMemo(() => buildConversationTurns(messages), [messages, language]);
-  const returnChatScrollRef = useRef<TaskChatReturn | null>(null);
-  const skipChatAnchorRef = useRef(false);
-  const nearBottomRef = useRef(true);
-  const scrollingToLatestRef = useRef(false);
-  const [showToBottom, setShowToBottom] = useState(false);
-  const deliveryStatusNow = useDeliveryStatusClock(pendingSubmissions, connected);
+  const pidRef = useRef(pid);
+  pidRef.current = pid;
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  const navigationViewRef = useRef("");
-  navigationViewRef.current = `${deliveryScope ?? ""}:${activeTopicId}:${settingsMode}:${settingsModule}:${projectedTicketId ?? ""}`;
-
-  useEffect(() => {
-    setMessageWindow(undefined);
-    setPendingMessageJump(undefined);
-    setLocatingMessage(false);
-    return () => {
-      messageNavigationRequest.current?.abort();
-      if (navigationHighlightTimer.current) clearTimeout(navigationHighlightTimer.current);
-    };
-  }, [deliveryScope]);
-
-  useLayoutEffect(() => {
-    if (!pendingMessageJump || pendingMessageJump.topicId !== activeTopicId || settingsMode || projectedTicketId) return;
-    const id = pendingMessageJump.messageId === undefined ? undefined : visibleMessageId(chatTimeline.transcript, responseMessages, pendingMessageJump.messageId);
-    const scroll = chatScrollRef.current;
-    const node = id === undefined ? undefined : scroll?.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
-    if (!node) return;
-    nearBottomRef.current = false;
-    chatNavigatingRef.current = true;
-    skipChatAnchorRef.current = true;
-    if (pendingMessageJump.assetId) window.dispatchEvent(new CustomEvent("kulo:reveal-file", { detail: { assetId: pendingMessageJump.assetId } }));
-    const frame = requestAnimationFrame(() => {
-      scroll?.querySelectorAll("[data-message-located]").forEach((element) => element.removeAttribute("data-message-located"));
-      if (navigationHighlightTimer.current) clearTimeout(navigationHighlightTimer.current);
-      const asset = pendingMessageJump.assetId ? Array.from(node.querySelectorAll<HTMLElement>("[data-asset-id]")).find((element) => element.dataset.assetId === pendingMessageJump.assetId) : undefined;
-      (asset ?? node).scrollIntoView({ block: "start", behavior: "auto" });
-      node.focus({ preventScroll: true });
-      node.dataset.messageLocated = "true";
-      navigationHighlightTimer.current = setTimeout(() => node.removeAttribute("data-message-located"), 2600);
-      setShowToBottom(true);
-      setPendingMessageJump(undefined);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [pendingMessageJump, activeTopicId, settingsMode, projectedTicketId, chatTimeline.transcript, responseMessages]);
-
-  const loadConversationHistory = async () => {
-    if (!viewingHistory) { await loadEarlierMessages(); return; }
-    if (messageWindowLoading || messageWindow.beforeEntryId === undefined) return;
-    const current = messageWindow;
-    setMessageWindowLoading(true);
-    try {
-      const page = await kuloRest.getTopicHistory(current.topicId, current.beforeEntryId!);
-      if (page.conversationId !== undefined && current.conversationId !== undefined && page.conversationId !== current.conversationId) return;
-      setMessageWindow((previous) => previous === current ? { ...current, ...page, messages: mergeLocatedMessages(page.messages, current.messages) } : previous);
-    } finally { setMessageWindowLoading(false); }
-  };
-
-  const leftExpanded =
-    sizeClass === "compact" ? sheet === "left" : !collapsed.left;
-  const rightExpanded =
-    sizeClass === "expanded" ? !(settingsMode ? settingsRightCollapsed : collapsed.right) : sheet === "right";
-  const {
-    conversationSearchOpen,
-    setConversationSearchOpen,
-    conversationSearchScope,
-    conversationSearchScopeVersion,
-    openConversationSearch,
-    lightboxImage,
-    setLightboxImage,
-    closeLightbox,
-    computerPreview,
-    stopComputerPreviewTask,
-    computerPreviewBinding,
-    openPreviewModal,
-  } = useWorkbenchOverlays({ connected, deliveryScope, settingsMode, rightExpanded, sendWsWithAck });
-
-  // Auto-close narrow drawer when viewport widens past its breakpoint
-  useEffect(() => {
-    if (sheet === "left" && sizeClass !== "compact") {
-      setSheet(undefined);
-    } else if (sheet === "right" && sizeClass === "expanded") {
-      setSheet(undefined);
-    }
-  }, [sheet, sizeClass, settingsMode]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("kulo:left-collapsed", JSON.stringify(collapsed.left));
-      localStorage.setItem("kulo:right-collapsed", JSON.stringify(collapsed.right));
-    } catch {
-      // ignore
-    }
-  }, [collapsed]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("kulo:settings-right-collapsed", JSON.stringify(settingsRightCollapsed));
-    } catch {
-      // The preference still applies in this window if storage is unavailable.
-    }
-  }, [settingsRightCollapsed]);
-
-  useEffect(() => {
-    writeSettingsRailWidth(settingsRailWidth);
-  }, [settingsRailWidth]);
-
-  // Browser beforeunload guard when settings or identity documents have unsaved edits
-  useEffect(() => {
-    if (!settingsMode) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!settingsDirtyRef.current && !settingsSaveActivity.getSnapshot()) return;
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [settingsMode]);
-
-  const failedTaskSubmission = useMemo(() => pendingSubmissions.find((submission) =>
-    submission.envelope.type === "ticket.steer" && submission.draftKey === currentConversationDraftKey && submission.state === "failed",
-  ), [pendingSubmissions, currentConversationDraftKey]);
-  const pendingTaskSubmission = useMemo(() => pendingSubmissions.findLast((submission) =>
-    submission.envelope.type === "ticket.steer" && submission.draftKey === currentConversationDraftKey && submission.state !== "failed" && submission.state !== "accepted",
-  ), [pendingSubmissions, currentConversationDraftKey]);
-  const orphanedSubmission = useMemo(() => topics.length ? pendingSubmissions.find((submission) =>
-    submission.envelope.type === "chat.send" && submission.state === "failed" && !topics.some((topic) => topic.id === submission.topicId && !topic.deletedAt),
-  ) : undefined, [pendingSubmissions, topics]);
-
-  const recoverPendingSubmission = (submission: PendingSubmissionBackup, targetKey = scopedDraftKey(submission.draftKey, submission.outboxScope)) => {
-    // An unconfirmed request may already be queued; editing it under a new ID could send it twice.
-    if (submission.state !== "failed") return;
-    if (!submission.outboxScope || !submission.localSequence || submission.outboxScope !== deliveryScope) return;
-    const id = submissionKey(submission);
-    if (editingSubmissionRef.current.get(targetKey)?.id === id) { composerRef.current?.focus(); return; }
-    editingSubmissionRef.current.set(targetKey, { id, sequence: submission.localSequence, scope: submission.outboxScope });
-    draftEditRevisionRef.current++;
-    setComposerDrafts((cur) => restoreComposerDraft(cur, targetKey, submission.rawUserText));
-    setReplyDrafts((current) => restoreReplyDraft(current, targetKey, submission.envelope.replyTo));
-    restoreAttachments(targetKey, submission.draftAttachments);
-    clearError();
-    requestAnimationFrame(() => composerRef.current?.focus());
-  };
-
-  const projectedSyncKey = useMemo(() => {
-    if (!projectedTicketId) return "";
-    const card = tickets.find((t) => t.id === projectedTicketId);
-    return card ? `${card.status}:${card.updatedAt}:${card.subagentSummary?.revision ?? 0}` : "missing";
-  }, [tickets, projectedTicketId]);
-  const lastInspectedTicketIdRef = useRef<string | undefined>(undefined);
-
-  // Refresh projected ticket immediately on selection, or 300ms-throttled on same-ticket updates
-  useEffect(() => {
-    if (!projectedTicketId || !subscriptionsReady) {
-      lastInspectedTicketIdRef.current = undefined;
-      return;
-    }
-    const fire = () => {
-      sendWs({
-        type: "ticket.inspect",
-        ticketId: projectedTicketId,
-        requestId: `inspect:${projectedTicketId}:${Date.now()}`,
-      });
-    };
-    if (lastInspectedTicketIdRef.current !== projectedTicketId) {
-      lastInspectedTicketIdRef.current = projectedTicketId;
-      fire();
-      return;
-    }
-    const timer = window.setTimeout(fire, 300);
-    return () => window.clearTimeout(timer);
-  }, [projectedTicketId, projectedSyncKey, subscriptionsReady, sendWs]);
-
-  const runGuardedNavigation = settingsNavigation.navigate;
-
-  const navigateFromSettingsAssistant = useCallback((entry: SettingsAssistantEntryIntent) => new Promise<void>((resolve, reject) => {
-    const destination = SETTINGS_MODULES.find((module) => module.id === entry.module);
-    if (!destination) {
-      reject(new Error(t("当前界面不支持此设置页面，请更新客户端。", "Update the client to open this settings page.")));
-      return;
-    }
-    runGuardedNavigation(() => {
-      if (settingsDirty) setSettingsEditorEpoch((epoch) => epoch + 1);
-      setSettingsMode(true);
-      setSettingsDirty(false);
-      setSettingsModule(destination.id);
-      setVoiceSettingsRequested(false);
-      setSettingsTarget(undefined);
-      setSettingsEntryIntent(entry.intent || entry.tab ? entry : null);
-      setProjectedTicketId(undefined);
-      setSheet(undefined);
-      resolve();
-    }, () => reject(new Error(t("已取消打开设置。", "Opening settings was cancelled."))));
-  }), [runGuardedNavigation, settingsDirty]);
-
-  useEffect(() => {
-    const openPermissions = (event: Event) => {
-      const detail: unknown = (event as CustomEvent).detail;
-      if (!detail || typeof detail !== "object") return;
-      const { kind, envId } = detail as Partial<SystemPermissionEntry>;
-      if (kind !== "microphone" && kind !== "accessibility" && kind !== "screen") return;
-      if (envId !== undefined && (typeof envId !== "string" || !envId || envId.length > 256)) return;
-      runGuardedNavigation(() => {
-        if (settingsDirty) setSettingsEditorEpoch((epoch) => epoch + 1);
-        setSettingsMode(true);
-        setSettingsDirty(false);
-        setSettingsModule("permissions");
-        setSettingsTarget(undefined);
-        setSettingsEntryIntent(null);
-        setPermissionEntry({ id: crypto.randomUUID(), kind, ...(envId ? { envId } : {}) });
-        setProjectedTicketId(undefined);
-        setSheet(undefined);
-      });
-    };
-    window.addEventListener("kulo:system-permission-help", openPermissions);
-    return () => window.removeEventListener("kulo:system-permission-help", openPermissions);
-  }, [runGuardedNavigation, settingsDirty]);
-
-  const settingsAssistantControls = useSettingsAssistant({
-    enabled: settingsMode,
-    module: settingsModule,
-    target: settingsModule === "capabilities" || settingsModule === "connections" ? settingsTarget : undefined,
-    focusRequest: settingsFocusRequest,
-    onClearTarget: () => setSettingsTarget(undefined),
-    hasUnsavedChanges: settingsDirty,
-    connected: subscriptionsReady,
-    snapshot: settingsAssistant,
-    sendWs,
-    sendWsWithAck,
-    setError: setSettingsAssistantError,
-    onNavigate: navigateFromSettingsAssistant,
-  });
-
-  const capabilitiesWorkspace = useCapabilitiesWorkspace({
-    enabled: settingsMode,
-    active: settingsMode && settingsModule === "capabilities",
-    connected,
-    clientId: settingsAssistantControls.clientId,
-    updateVersion: capabilitiesUpdateVersion ?? 0,
-    assistantBusy: settingsAssistant.live.busy,
-  });
-  const [connectionPreparing, setConnectionPreparing] = useState(false);
-  const connectionsWorkspace = useConnectionsWorkspace({
-    enabled: settingsMode && (settingsModule === "connections" || settingsModule === "machines" || settingsModule === "capabilities"),
-    poll: settingsMode && settingsModule === "connections",
-    connected,
-    clientId: settingsAssistantControls.clientId,
-    assistantBusy: settingsAssistant.live.busy,
-  });
-  const assistantWorkspace = useAssistantWorkspace({
-    enabled: settingsMode && settingsModule === "connections",
-    connected,
-    assistantBusy: settingsAssistant.live.busy,
-  });
-  const requestAssistantPrompt = useCallback((prompt: string) => {
-    setSettingsTarget(undefined);
-    setSettingsFocusRequest((value) => value + 1);
-    setSettingsRightCollapsed(false);
-    if (sizeClass !== "expanded") setSheet("right");
-    void settingsAssistantControls.send(prompt, null);
-  }, [settingsAssistantControls.send, sizeClass]);
-  const requestConnectionPrepare: ConnectionPrepare = useCallback(async (fields) => {
-    if (!connected) throw new Error(t("与中枢连接已断开。", "Disconnected from the hub."));
-    setConnectionPreparing(true);
-    try {
-      const input = await kuloRest.prepareConnection({ clientId: settingsAssistantControls.clientId, ...fields });
-      setSettingsModule("connections");
-      setSettingsTarget(input.connectionId ? { kind: "connection", id: input.connectionId } : undefined);
-      setSettingsFocusRequest((value) => value + 1);
-      setSettingsRightCollapsed(false);
-      if (sizeClass !== "expanded") setSheet("right");
-      await connectionsWorkspace.refresh();
-    } finally { setConnectionPreparing(false); }
-  }, [connected, settingsAssistantControls.clientId, sizeClass, connectionsWorkspace.refresh]);
-  const requestCapabilityAssistant = useCallback((target?: NonNullable<SettingsAssistantContext["target"]>, prompt?: string) => {
-    setSettingsTarget(target);
-    setSettingsFocusRequest((value) => value + 1);
-    setSettingsRightCollapsed(false);
-    if (sizeClass !== "expanded") setSheet("right");
-    const imageCapability = target?.kind === "capability" && capabilitiesWorkspace.snapshot?.capabilities.find((item) => item.id === target.id && item.kind === "image");
-    if (imageCapability || capabilityView === "image" && (isAddImagePrompt(prompt) || isImageRoutingPrompt(prompt))) {
-      setCapabilityView("image");
-      setImageAssistantRequest({ id: ++imageAssistantRequestSequence.current, action: isImageRoutingPrompt(prompt) ? "routing" : "configure", capabilityId: imageCapability ? imageCapability.id : undefined });
-      return;
-    }
-    if (prompt) void settingsAssistantControls.send(prompt, target ?? null);
-  }, [settingsAssistantControls.send, sizeClass, capabilityView, capabilitiesWorkspace.snapshot]);
-
-  const handleSettingsIntentHandled = useCallback((id: string) => {
-    setSettingsEntryIntent((current) => current?.id === id ? null : current);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const retScrollRef = useRef<TaskChatReturn | null>(null);
+  const leaveToChat = useCallback(() => {
+    setSettingsMode(false);
+    setSettingsDirty(false);
+    setPid(undefined);
+    setSheet(undefined);
   }, []);
 
   const agentName = settings?.blocks.presentation.value.agentName ?? "Kulo";
-  const workbenchName = t("后台任务", "Background tasks");
-  const activeTopic =
-    localTopics.selected ??
-    topics.find((t) => t.id === activeTopicId) ??
-    topics.find((t) => t.master) ??
-    topics[0];
-  const mainChatTitle = t(`${agentName} · 主会话`, `${agentName} · Main chat`);
-  const activeTopicTitle = activeTopic?.master
-    ? mainChatTitle
-    : activeTopic?.title || t(`与 ${agentName} 对话`, `Chat with ${agentName}`);
-  const activeProject = projects.find((project) => project.id === activeTopic?.projectId);
-  const {
-    persistedTargetDeviceId,
-    selectedTargetDeviceId,
-    savingTargetDevice,
-    topicTargetOverrides,
-    setTopicTargetOverrides,
-    selectTargetDevice,
-    waitForPendingTargetDevice,
-  } = useTargetDeviceSelection({
-    activeTopicId,
-    activeTopic,
-    topics,
-    setTopics,
-    isLocalTopic: (topicId) => topicDrafts.isLocal(topicId),
-    patchTopicTarget: (topicId, targetDeviceId) => kuloRest.patchTopic(topicId, { targetDeviceId }),
-    onError: (message) => { toast.danger(message); },
-  });
+  const modelId = settings?.blocks.model.value.mainBrain?.modelId || settings?.blocks.model.value.defaultModel;
+  const sh = { sizeClass, settingsMode, setSettingsMode, settingsDirty, setSettingsDirty, setSheet, setProjectedTicketId: setPid, setActionError, leaveToChat };
+  const ws = useWorkbenchSettings(hub, sh);
+  const conv = useConversationState(hub, { ...sh, language, agentName, currentModelId: modelId, actionError, projectedTicketId: pid, composerRef, chatScrollRef, returnChatScrollRef: retScrollRef }, ws);
+  const s = conv.submissionSlice;
+  const ml = conv.msgListProps;
+  const proj = useTicketProjection(
+    hub, { ...sh, projectedTicketId: pid, projectedTicketRef: pidRef, setCollapsed, chatScrollRef, returnChatScrollRef: retScrollRef, composerRef },
+    { activeTopicId: s.activeTopicId, mainChatTitle: conv.mainTitle, draftKey: s.currentConversationDraftKey, topics: s.topics, pendingSubs: ml.pendingSubmissions, selectTopic: s.selectTopic },
+    ws.runGuarded,
+  );
+  const topicActivity = useTopicActivity({ topics: s.topics, tickets, topicActivities: hub.topicActivities, activeTopicId: s.activeTopicId, viewingConversation: !settingsMode && !pid });
+  useKuloNotifications({ subscribeNotification: hub.subscribeNotification, topics: s.topics, agentName, onOpenTopic: conv.openFromNotify });
+
+  const leftExpanded = sizeClass === "compact" ? sheet === "left" : !collapsed.left;
+  const rightExpanded = sizeClass === "expanded" ? !(settingsMode ? ws.rightCollapsed : collapsed.right) : sheet === "right";
+  const ov = useWorkbenchOverlays({ connected, deliveryScope, settingsMode, rightExpanded, sendWsWithAck: hub.sendWsWithAck });
+
+  useEffect(() => { if ((sheet === "left" && sizeClass !== "compact") || (sheet === "right" && sizeClass === "expanded")) setSheet(undefined); }, [sheet, sizeClass, settingsMode]);
   useEffect(() => {
-    if (topics.length && topicDrafts.pruneMissingProjects(new Set(projects.filter((project) => !project.deletedAt).map((project) => project.id)))) selectTopic("root");
-    if (topicDrafts.isLocal(activeTopicId)) return;
-    if (topics.length && !topics.some((topic) => topic.id === activeTopicId && !topic.deletedAt)) selectTopic("root");
-  }, [activeTopicId, projects, topics, selectTopic, topicDrafts]);
-  const currentModelId = settings?.blocks.model.value.mainBrain?.modelId || settings?.blocks.model.value.defaultModel;
-  const hasConfiguredModel = Boolean(currentModelId?.trim());
-  const lastMessageId = messages[messages.length - 1]?.id ?? 0;
-  const openTopicFromNotification = useCallback((topicId: string) => {
-    const exists = topicId === "root" || topics.some((topic) => topic.id === topicId && !topic.deletedAt);
-    const targetTopicId = exists ? topicId : "root";
-    runGuardedNavigation(() => {
-      if (settingsDirty) setSettingsEditorEpoch((epoch) => epoch + 1);
-      setSettingsMode(false);
-      setSettingsDirty(false);
-      setProjectedTicketId(undefined);
-      setSheet(undefined);
-      selectTopic(targetTopicId);
-      requestAnimationFrame(() => { if (!hasBlockingOverlay(document)) composerRef.current?.focus({ preventScroll: true }); });
-    });
-  }, [topics, runGuardedNavigation, settingsDirty, selectTopic]);
-  useKuloNotifications({
-    subscribeNotification,
-    topics,
-    agentName,
-    onOpenTopic: openTopicFromNotification,
-  });
+    writeStoredPref("kulo:left-collapsed", collapsed.left);
+    writeStoredPref("kulo:right-collapsed", collapsed.right);
+  }, [collapsed]);
 
-  const activeRunFailure = useMemo(() => {
-    if (live.busy || !live.runFailure) return null;
-    const desc = describeLocalizedKuloError({
-      reason: live.runFailure.reason,
-      detail: live.runFailure.detail,
-      modelId: currentModelId,
-    });
-    if (desc.isUserAbort) return null;
-    const key = `${activeTopicId}:${
-      live.runFailure.taskId ??
-      `${lastMessageId}:${live.runFailure.reason}:${(live.runFailure.detail ?? "").slice(0, 120)}`
-    }`;
-    if (dismissedFailures.includes(key)) return null;
-    return { key, desc };
-  }, [live.busy, live.runFailure, currentModelId, activeTopicId, lastMessageId, dismissedFailures, language]);
-
-  const dismissRunFailure = useCallback(
-    (key?: string) => {
-      const targetKey = key ?? activeRunFailure?.key;
-      if (targetKey) {
-        setDismissedFailures((cur) => {
-          if (cur.includes(targetKey)) return cur;
-          const next = [...cur, targetKey].slice(-80);
-          try {
-            localStorage.setItem("kulo:dismissed-failures", JSON.stringify(next));
-          } catch {
-            // ignore
-          }
-          return next;
-        });
-      }
-      setActionError(null);
-      clearError();
-    },
-    [activeRunFailure?.key, clearError],
-  );
-
-  const topBannerError = useMemo(() => {
-    const rawMsg = actionError || lastError;
-    if (rawMsg) {
-      return {
-        source: "action" as const,
-        desc: describeLocalizedKuloError({
-          rawMessage: rawMsg,
-          modelId: currentModelId,
-        }),
-      };
-    }
-    return null;
-  }, [actionError, lastError, currentModelId, language]);
-
-  useLayoutEffect(() => {
-    chatNavigatingRef.current = false;
-    const resolved = resolveTaskChatReturn(returnChatScrollRef.current, activeTopicId, Boolean(projectedTicketId), settingsMode);
-    returnChatScrollRef.current = resolved.captured;
-    const previous = resolved.restore;
-    const el = chatScrollRef.current;
-    if (!previous || !el) return;
-    const restored = restoredChatScroll(previous.top, el.scrollHeight, el.clientHeight);
-    el.scrollTop = restored.scrollTop;
-    nearBottomRef.current = restored.nearBottom;
-    setShowToBottom(restored.showToBottom);
-    skipChatAnchorRef.current = true;
-  }, [activeTopicId, settingsMode, projectedTicketId]);
-
-  // Returning from a task restores the reading position before live anchoring resumes.
-  useChatAutoScroll(
-    { scrollRef: chatScrollRef, nearBottomRef, enabled: !settingsMode && !projectedTicketId, skipRef: skipChatAnchorRef, scrollingToLatestRef },
-    [messages.length, live.busy, live.streamingText, Boolean(live.streamingThinking), live.activeTools.length, live.retrying?.attempt, activeRunFailure?.key, activeTopicId, viewingHistory],
-  );
-
-  const handleChatScroll = () => {
-    const el = chatScrollRef.current;
-    if (!el) return;
-    const next = computeChatScrollState({
-      metrics: { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight },
-      nearThreshold: 120,
-      showButtonThreshold: 180,
-      navigating: chatNavigatingRef.current,
-      scrollingToLatest: scrollingToLatestRef.current,
-    });
-    nearBottomRef.current = next.nearBottom;
-    scrollingToLatestRef.current = next.scrollingToLatest;
-    setShowToBottom(next.showToBottom);
-  };
-
-  const scrollToLatest = () => {
-    const el = chatScrollRef.current;
-    if (!el) return;
-    chatNavigatingRef.current = false;
-    setMessageWindow(undefined);
-    setPendingMessageJump(undefined);
-    messageNavigationRequest.current?.abort();
-    nearBottomRef.current = true;
-    setShowToBottom(false);
-    const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    scrollingToLatestRef.current = smooth && el.scrollHeight - el.scrollTop - el.clientHeight > 2;
-    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
-  };
-
+  const sub = useChatSubmission({ ...s, projectedTicketId: pid, projectedTicketRef: pidRef, ticketById: proj.ticketById, inspectedTicket: hub.inspectedTicket, closeProjection: proj.close, clientId: ws.clientId });
   const togglePanel = (side: "left" | "right") => {
-    if (side === "right" && settingsMode && sizeClass === "expanded") {
-      setSettingsRightCollapsed((current) => !current);
-    } else if (side === "left" ? sizeClass !== "compact" : sizeClass === "expanded") {
-      setCollapsed((cur) => ({ ...cur, [side]: !cur[side] }));
-    } else {
-      setSheet((cur) => (cur === side ? undefined : side));
-    }
-  };
-
-  const projectTask = useCallback(
-    (ticketId: string, title?: string) => {
-      runGuardedNavigation(() => {
-        if (!projectedTicketId && chatScrollRef.current) {
-          returnChatScrollRef.current = { topicId: activeTopicId, top: chatScrollRef.current.scrollTop, requested: false };
-        }
-        setSheet(undefined);
-        setSettingsMode(false);
-        setSettingsDirty(false);
-        clearInspectError();
-        setProjectedTicketId(ticketId);
-        if (title) setProjectedTitle(title);
-        sendWs({
-          type: "ticket.inspect",
-          ticketId,
-          requestId: `inspect:${ticketId}:${Date.now()}`,
-        });
-      });
-    },
-    [runGuardedNavigation, clearInspectError, sendWs, activeTopicId, projectedTicketId],
-  );
-
-  const closeProjection = useCallback(() => {
-    if (returnChatScrollRef.current) returnChatScrollRef.current.requested = true;
-    setProjectedTicketId(undefined);
-    setInspectedTicket(null);
-    clearInspectError();
-    requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }));
-  }, [setInspectedTicket, clearInspectError]);
-
-  const retryTicket = useCallback(async (ticketId: string) => {
-    await sendWsWithAck({ type: "ticket.retry", ticketId });
-  }, [sendWsWithAck]);
-
-  const stopTicket = useCallback(async (ticketId: string, reason?: string) => {
-    await sendWsWithAck({ type: "ticket.stop", ticketId, reason: reason?.trim() || "手动停止" });
-  }, [sendWsWithAck]);
-
-  const resumeTicketOverride = useCallback(async (ticketId: string, body: Parameters<typeof kuloRest.resumeTicketOverride>[1]) => {
-    await kuloRest.resumeTicketOverride(ticketId, body);
-  }, []);
-
-  const ignoreTicket = useCallback(async (ticketId: string) => {
-    await sendWsWithAck({ type: "ticket.close", ticketId, kind: "obsolete", reason: "用户忽略" });
-    if (projectedTicketRef.current === ticketId) closeProjection();
-  }, [sendWsWithAck, projectedTicketId, closeProjection]);
-
-  const archiveTicket = useCallback(async (ticketId: string) => {
-    const target = ticketsRef.current.find((ticket) => ticket.id === ticketId);
-    if (target && isTaskUnfinished(target)) {
-      await sendWsWithAck({ type: "ticket.stop", ticketId, reason: "用户归档" });
-    }
-    await sendWsWithAck({ type: "ticket.close", ticketId, kind: "obsolete", reason: "用户归档" });
-    if (projectedTicketRef.current === ticketId) closeProjection();
-  }, [sendWsWithAck, closeProjection]);
-
-  const handleAssistantItemAction = useCallback(async (item: AssistantItemView, action: AssistantItemAction) => {
-    const ack = await sendWsWithAck(
-      {
-        type: "assistant.item_action",
-        itemId: item.id,
-        expectedRevision: item.revision,
-        action,
-        commandId: newDeliveryId(`assistant:${item.id}:${action}`),
-      },
-      action === "confirm_action" ? 35_000 : 15_000,
-    );
-    if (action === "promote_to_topic" && ack.topicId) {
-      setSettingsMode(false);
-      setSettingsDirty(false);
-      setProjectedTicketId(undefined);
-      setSheet(undefined);
-      selectTopic(ack.topicId);
-    }
-  }, [sendWsWithAck, selectTopic]);
-
-  const handleCreateTopic = async (projectId?: string) => {
-    topicDrafts.start(projectId, t("新对话", "New conversation"));
-    setSettingsMode(false);
-    setSettingsDirty(false);
-    setProjectedTicketId(undefined);
-    setSheet(undefined);
-    requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }));
-  };
-
-  const handlePatchTopic = async (
-    topicId: string,
-    patch: { title?: string; pinned?: boolean; archived?: boolean },
-  ) => {
-    try {
-      const targetId = topicDrafts.isLocal(topicId) ? (await topicDrafts.ensure(topicId)).id : topicId;
-      const updated = await kuloRest.patchTopic(targetId, patch);
-      setTopics((cur) => cur.map((t) => (t.id === targetId ? updated : t)));
-      if (patch.archived && topicId === activeTopicId) {
-        selectTopic("root");
-      }
-    } catch (err) {
-      toast.danger(err instanceof Error ? err.message : t("更新话题失败", "Could not update the topic"));
-    }
-  };
-
-  const handleDeleteTopic = async (topicId: string, stopTasks = false) => {
-    try {
-      if (topicDrafts.isLocal(topicId)) {
-        topicDrafts.discard(topicId);
-        return;
-      }
-      await kuloRest.deleteTopic(topicId, stopTasks);
-      setTopics((current) => current.filter((topic) => topic.id !== topicId));
-      if (topicId === activeTopicId) {
-        selectTopic("root");
-      }
-      toast.success(t("话题已删除", "Topic deleted"));
-    } catch (err) {
-      toast.danger(err instanceof Error ? err.message : t("删除话题失败", "Could not delete the topic"));
-      throw err;
-    }
-  };
-
-  const handleRetryTurn = async () => {
-    if (retryingTurn || live.busy) return;
-    setRetryingTurn(true);
-    setActionError(null);
-    clearError();
-    try {
-      await waitForPendingTargetDevice(activeTopicId);
-      await sendWsWithAck({ type: "chat.retry", topicId: activeTopicId, ...(activeTopicId === "root" && rootConversationId !== undefined ? { expectedConversationId: rootConversationId } : {}) });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : t("重试请求失败", "Could not retry the request"));
-    } finally {
-      setRetryingTurn(false);
-    }
-  };
-
-  useRootRotationReset({
-    rootConversationId, deliveryScope, scopedDraftKey, outboxRecords, discardFailedWs,
-    setComposerDrafts, setReplyDrafts, restoreAttachments, setMessageWindow, setPendingMessageJump,
-    setLocatingMessage, setShowToBottom, nearBottomRef, returnChatScrollRef, messageNavigationRequest,
-  });
-
-  const ticketById = useMemo(
-    () => new Map(tickets.map((t) => [t.id, t])),
-    [tickets],
-  );
-
-  const sideQuestion = useSideQuestion({
-    activeTopicId, activeTopicConvId, deliveryScope, connected, topicDrafts,
-  });
-
-  const {
-    resumingQueuedTopic, dispatchSubmissionWithAck, resumeQueuedMessages, submitMessage,
-    sendToFrozenTopic, steerFrozenTicket, transcribeVoice,
-  } = useChatSubmission({
-    connected, outboxReady, deliveryScope, activeTopicId, activeTopic, topics, rootConversationId,
-    projectedTicketId, projectedTicketRef, ticketById, inspectedTicket, topicDrafts,
-    currentDraftKey, currentConversationDraftKey,
-    get currentDraft() { return composerDraftsRef.current[currentDraftKeyRef.current] ?? ""; },
-    currentReply, currentAttachments,
-    draftEditRevisionRef, editingSubmissionRef, selectedTargetDeviceId, persistedTargetDeviceId,
-    topicTargetOverrides, setTopicTargetOverrides, waitForPendingTargetDevice, viewingHistory,
-    clearMessageWindow: () => setMessageWindow(undefined), nearBottomRef, setShowToBottom,
-    setComposerDrafts, setReplyDrafts, removeAttachment, setActionError, clearError,
-    closeProjection, selectTopic, enqueueWs, retryQueuedWs, waitForQueuedAck, discardFailedWs, sendWsWithAck,
-    deviceJoin, onSideQuestionSubmit: sideQuestion.openFromBtw, clientId: settingsAssistantControls.clientId,
-  });
-
-  const projectedCard = projectedTicketId
-    ? ticketById.get(projectedTicketId)
-    : undefined;
-  const isProjectedDetailLoading = Boolean(
-    projectedTicketId && inspectedTicket?.ticket.id !== projectedTicketId,
-  );
-
-  const projectedDetail = useMemo<TicketDetailSnapshot | null>(() => {
-    if (!projectedTicketId) return null;
-    if (inspectedTicket?.ticket.id === projectedTicketId) return inspectedTicket;
-    if (!projectedCard) return null;
-    return {
-      ticket: {
-        id: projectedCard.id,
-        commandId: projectedCard.id,
-        title: projectedCard.title,
-        userSummary: projectedCard.userSummary,
-        goal: projectedCard.userSummary ?? projectedCard.title,
-        scope: projectedCard.workspaceDir,
-        role: projectedCard.role,
-        status: projectedCard.status,
-        projectId: projectedCard.projectId,
-        waiting: projectedCard.waiting,
-        cleanupPending: projectedCard.cleanupPending,
-        envId: projectedCard.envId,
-        workspaceDir: projectedCard.workspaceDir,
-        workerConversationId: 0,
-        runEpoch: 1,
-        createdAt: projectedCard.createdAt,
-        updatedAt: projectedCard.updatedAt,
-        startedRunningAt: projectedCard.startedRunningAt,
-        accumulatedRunningMs: projectedCard.accumulatedRunningMs,
-        completedAt: projectedCard.completedAt,
-        queuedAt: projectedCard.queuedAt,
-        latestReport: projectedCard.latestReport,
-        stoppedReason: projectedCard.stoppedReason,
-        closure: projectedCard.closure,
-        recovery: projectedCard.recovery,
-        originTopicId: projectedCard.originTopicId,
-      },
-      transcript: [],
-      live: {
-        busy: projectedCard.status === "running" || projectedCard.status === "pausing",
-        activeTools: [],
-        queuedCount: 0,
-      },
-    };
-  }, [projectedTicketId, inspectedTicket, projectedCard]);
-  const pendingAnswer = useMemo(() => {
-    if (!projectedDetail) return undefined;
-    const draftKey = blockerDraftKey(projectedDetail.ticket);
-    const record = outboxRecords.find((item) => item.metadata?.draftKey === draftKey && item.envelope.type === "ticket.steer" && (item.state === "queued" || item.state === "sending"));
-    return record?.envelope.type === "ticket.steer" ? { text: record.envelope.text, commandId: record.envelope.commandId } : undefined;
-  }, [outboxRecords, projectedDetail]);
-  const pendingStop = useMemo(() => {
-    if (!projectedDetail) return false;
-    return outboxRecords.some(
-      (item) =>
-        item.envelope.type === "ticket.stop" &&
-        item.envelope.ticketId === projectedDetail.ticket.id &&
-        (item.state === "queued" || item.state === "sending"),
-    );
-  }, [outboxRecords, projectedDetail]);
-  const projectedProject = projects.find((project) => project.id === projectedDetail?.ticket.projectId);
-
-  const activeTopicTaskCount = useMemo(
-    () =>
-      tickets.filter(
-        (t) =>
-          (t.originTopicId ?? "root") === activeTopicId &&
-          unfinishedTicket(t),
-      ).length,
-    [tickets, activeTopicId],
-  );
-
-  const openChatTopic = (topicId: string) => {
-    runGuardedNavigation(() => {
-      setSettingsMode(false);
-      setSettingsDirty(false);
-      setProjectedTicketId(undefined);
-      selectTopic(topicId);
-      setSheet(undefined);
-      requestAnimationFrame(() => { if (!document.querySelector(".kulo-topic-rename")) composerRef.current?.focus(); });
-    });
-  };
-  const navigateConversation = (destination: ConversationDestination) => {
-    if (destination.messageId === undefined) { openChatTopic(destination.topicId); return; }
-    runGuardedNavigation(() => {
-      messageNavigationRequest.current?.abort();
-      const controller = new AbortController();
-      const sourceView = navigationViewRef.current;
-      messageNavigationRequest.current = controller;
-      setLocatingMessage(true);
-      const loaded = destination.topicId === activeTopicId && visibleMessageId(chatTimeline.transcript, responseMessages, destination.messageId!) !== undefined;
-      void (loaded ? Promise.resolve(undefined) : kuloRest.getTopicMessageWindow(destination.topicId, destination.messageId!, controller.signal)).then((result) => {
-        if (controller.signal.aborted || navigationViewRef.current !== sourceView) return;
-        if (result?.conversationId !== undefined) {
-          const latestConv = topicsRef.current.find((t) => t.id === destination.topicId)?.conversationId;
-          if (latestConv !== undefined && result.conversationId !== latestConv) return;
-        }
-        setSettingsMode(false);
-        setSettingsDirty(false);
-        setProjectedTicketId(undefined);
-        setSheet(undefined);
-        nearBottomRef.current = false;
-        skipChatAnchorRef.current = true;
-        if (destination.topicId !== activeTopicId) selectTopic(destination.topicId);
-        if (result) setMessageWindow(result);
-        setPendingMessageJump(destination);
-      }).catch((error: unknown) => {
-        if (!controller.signal.aborted && navigationViewRef.current === sourceView) toast.danger(error instanceof Error ? error.message : t("无法定位原消息", "Could not locate the original message"));
-      }).finally(() => { if (messageNavigationRequest.current === controller) setLocatingMessage(false); });
-    });
-  };
-  const openVoiceSettings = () => {
-    runGuardedNavigation(() => {
-      setSettingsMode(true);
-      setSettingsDirty(false);
-      setSettingsModule("capabilities");
-      setVoiceSettingsRequested(true);
-      setCapabilityView("voice");
-      setSettingsTarget(undefined);
-      setProjectedTicketId(undefined);
-      setSheet(undefined);
-    });
+    if (side === "right" && settingsMode && sizeClass === "expanded") ws.setRightCollapsed((c) => !c);
+    else if (side === "left" ? sizeClass !== "compact" : sizeClass === "expanded") setCollapsed((c) => ({ ...c, [side]: !c[side] }));
+    else setSheet((c) => (c === side ? undefined : side));
   };
   const openCallPanel = () => {
     if (sizeClass === "compact") setSheet("left");
-    else setCollapsed((current) => ({ ...current, left: false }));
-  };
-  const voiceCallTarget = { topicId: activeTopicId, title: activeTopicTitle, ...(activeTopic?.projectId ? { projectId: activeTopic.projectId } : {}) };
-  const resolveVoiceCallTarget = async () => {
-    const topic = topicDrafts.isLocal(activeTopicId) ? await topicDrafts.ensure(activeTopicId) : activeTopic;
-    return {
-      topicId: topic?.id ?? activeTopicId,
-      title: topic?.title ?? activeTopicTitle,
-      ...(topic?.projectId ? { projectId: topic.projectId } : {}),
-    };
-  };
-  const projectedCallTopicId = projectedDetail?.ticket.originTopicId ?? "root";
-  const projectedCallTopic = topics.find((topic) => topic.id === projectedCallTopicId);
-  const projectedCallProjectId = projectedDetail?.ticket.projectId ?? projectedCallTopic?.projectId;
-  const activePreviewCommandContext = usePreviewCommandContextValue({
-    topicId: activeTopicId,
-    conversationId: activeTopicConvId,
-    connected,
-    topics,
-    onSendToTopic: sendToFrozenTopic,
-  });
-  const projectedPreviewCommandContext = usePreviewCommandContextValue({
-    topicId: projectedCallTopicId,
-    conversationId: projectedCallTopic?.conversationId,
-    connected,
-    topics,
-    onSendToTopic: sendToFrozenTopic,
-  });
-  const projectedVoiceCallTarget = {
-    topicId: projectedCallTopicId,
-    title: projectedCallTopic?.master ? mainChatTitle : projectedCallTopic?.title || t("原始话题", "Original topic"),
-    ...(projectedCallProjectId ? { projectId: projectedCallProjectId } : {}),
-  };
-
-  const enterSettings = useCallback((module?: SettingsModuleId) => {
-    transitionSettingsLayout("enter", () => {
-      if (typeof module === "string") setSettingsModule(module);
-      setSettingsMode(true);
-      setProjectedTicketId(undefined);
-      setSheet(undefined);
-    });
-  }, []);
-  const openModelSettings = useCallback(() => { setActionError(null); enterSettings("models"); }, [enterSettings]);
-  const exitSettings = () => {
-    runGuardedNavigation(() => {
-      transitionSettingsLayout("exit", () => {
-        setSheet(undefined);
-        setSettingsDirty(false);
-        setSettingsMode(false);
-      });
-    });
-  };
-
-  const abortGeneration = () => {
-    void sendWsWithAck({
-      type: "chat.abort",
-      topicId: activeTopicId,
-      ...(activeTopicId === "root" && rootConversationId !== undefined ? { expectedConversationId: rootConversationId } : {}),
-    }).catch((error: unknown) => {
-      setActionError(error instanceof Error ? error.message : t("停止生成失败", "Could not stop the response"));
-    });
+    else setCollapsed((c) => ({ ...c, left: false }));
   };
 
   useWorkbenchShortcuts({
-    conversationSearchOpen,
-    conversationSearchScope,
-    setConversationSearchOpen,
-    openConversationSearch,
-    settingsMode,
-    projectedTicketId,
-    topics,
-    live,
-    responseMessages,
-    runGuardedNavigation,
-    onCreateTopic: handleCreateTopic,
-    onEnterSettings: enterSettings,
-    onExitSettings: exitSettings,
-    onTogglePanel: togglePanel,
-    onOpenChatTopic: openChatTopic,
-    onCloseProjection: closeProjection,
-    onAbortGeneration: abortGeneration,
-    onSaveActive: triggerShortcutSave,
+    ov, settingsMode, projectedTicketId: pid, topics: s.topics, live: ml.live, responseMessages: ml.responseMessages,
+    runGuarded: ws.runGuarded, onCreateTopic: conv.createTopic, onEnterSettings: ws.enter, onExitSettings: ws.exit,
+    onTogglePanel: togglePanel, onOpenChatTopic: conv.openTopic, onCloseProjection: proj.close, onAbortGeneration: conv.abort, onSaveActive: saveActive,
   });
 
-  const sidebarNode = (
-    <TopicsSidebar
-      agentName={agentName}
-      connected={connected}
-      terminalEntries={terminalEntries}
-      agentLive={persistedLive}
-      onAgentClick={() => openChatTopic(topics.find((topic) => topic.master)?.id ?? "root")}
-      settingsMode={settingsMode}
-      settingsModule={settingsModule}
-      onSelectSettingsModule={(id) => {
-        if (id === settingsModule) {
-          setSheet(undefined);
-          return;
-        }
-        runGuardedNavigation(() => {
-          setSettingsDirty(false);
-          setSettingsModule(id);
-          setVoiceSettingsRequested(false);
-          setSettingsTarget(undefined);
-          setSheet(undefined);
-        });
-      }}
-      onEnterSettings={enterSettings}
-      onExitSettings={exitSettings}
-      topics={topics}
-      projects={projects}
-      onProjectsChange={setProjects}
-      onTopicsChange={setTopics}
-      activeTopicId={activeTopicId}
-      activeProjectId={activeTopic?.projectId ?? undefined}
-      projectedTicketId={projectedTicketId}
-      projectNavigation={projectNavigation}
-      onProjectNavigationHandled={() => setProjectNavigation(undefined)}
-      tickets={tickets}
-      topicActivity={topicActivity}
-      envs={envs}
-      settings={settings}
-      showProcess={showProcess}
-      onShowProcessChange={setShowProcess}
-      onSettingsUpdated={acceptSavedSettings}
-      onCreateTopic={handleCreateTopic}
-      onSelectTopic={openChatTopic}
-      onPatchTopic={handlePatchTopic}
-      onDeleteTopic={handleDeleteTopic}
-      searchFocusRequest={searchFocusRequest}
-      onSearchConversations={() => openConversationSearch("all")}
-      searchQuery={searchQuery}
-      onSearchQueryChange={setSearchQuery}
-      messagesCount={messages.length}
-    />
-  );
+  const activePreviewCmd = usePreviewCommandContextValue({ topicId: s.activeTopicId, conversationId: conv.convId, connected, topics: s.topics, onSendToTopic: sub.sendToFrozenTopic });
+  const projPreviewCmd = usePreviewCommandContextValue({ ...proj.previewTarget, connected, topics: s.topics, onSendToTopic: sub.sendToFrozenTopic });
 
-  const rowActionsRef = useRef({ activeTopicId, navigateConversation, dispatchSubmissionWithAck, recoverPendingSubmission, resumeQueuedMessages, scopedDraftKey });
-  rowActionsRef.current = { activeTopicId, navigateConversation, dispatchSubmissionWithAck, recoverPendingSubmission, resumeQueuedMessages, scopedDraftKey };
-  const handleNavigateReply = useCallback((messageId: number) => {
-    rowActionsRef.current.navigateConversation({ topicId: rowActionsRef.current.activeTopicId, messageId });
-  }, []);
-  const handleRetrySubmission = useCallback((target: PendingSubmissionBackup) => {
-    void rowActionsRef.current.dispatchSubmissionWithAck(target).catch((error: unknown) =>
-      setActionError(error instanceof Error ? error.message : t("无法恢复待发消息", "Could not restore the pending message")),
-    );
-  }, []);
-  const handleEditSubmission = useCallback((target: PendingSubmissionBackup) => {
-    void rowActionsRef.current.recoverPendingSubmission(target);
-  }, []);
-  const handleResumePaused = useCallback(() => {
-    rowActionsRef.current.resumeQueuedMessages(rowActionsRef.current.activeTopicId);
-  }, []);
-  const handleAdjustCard = useCallback((card: UiCardSnapshot, values: UiValues) => {
-    setCurrentDraft(cardAdjustmentDraft(card, values));
-    requestAnimationFrame(() => composerRef.current?.focus());
-  }, [setCurrentDraft]);
-  const isEditingSubmission = useCallback(
-    (backup: PendingSubmissionBackup) => editingSubmissionRef.current.has(rowActionsRef.current.scopedDraftKey(backup.draftKey, backup.outboxScope)),
-    [],
-  );
+  const rowRef = useRef({ conv, s, sub });
+  rowRef.current = { conv, s, sub };
+  const rowHandlers = useMemo(() => ({
+    onNavigateReply: (messageId: number) => rowRef.current.conv.navigate({ topicId: rowRef.current.s.activeTopicId, messageId }),
+    onRetrySubmission: (target: PendingSubmissionBackup) => { void rowRef.current.sub.dispatchSubmissionWithAck(target).catch((e: unknown) => setActionError(errMsg(e, "无法恢复待发消息", "Could not restore the pending message"))); },
+    onEditSubmission: (target: PendingSubmissionBackup) => rowRef.current.conv.recoverSub(target),
+    onResumePaused: () => rowRef.current.sub.resumeQueuedMessages(rowRef.current.s.activeTopicId),
+    isEditingSubmission: (b: PendingSubmissionBackup) => rowRef.current.s.editingSubmissionRef.current.has(rowRef.current.conv.scopedKey(b.draftKey, b.outboxScope)),
+  }), []);
 
-  const titlebarNode = (
-    <WorkbenchTitlebar
-      settingsMode={settingsMode}
-      settingsModule={settingsModule}
-      language={language}
-      projectedTicketId={projectedTicketId}
-      projectedCard={projectedCard}
-      projectedTitle={projectedTitle}
-      onCloseProjection={closeProjection}
-      activeTopicId={activeTopicId}
-      activeTopicTitle={activeTopicTitle}
-      activeTopic={activeTopic}
-      locatingMessage={locatingMessage}
-      envs={envs}
-      selectedTargetDeviceId={selectedTargetDeviceId}
-      targetDeviceSaving={savingTargetDevice}
-      connected={connected}
-      liveBusy={live.busy}
-      liveContext={live.context}
-      isMainBrain={isMainBrainProviderId(settings?.blocks.model.value.mainBrain?.provider)}
-      hasMessages={messages.length > 0 || canLoadHistory}
-      hasPendingOutbox={outboxRecords.some((r) => r.envelope.type === "chat.send" && r.envelope.topicId === activeTopicId && (r.state === "queued" || r.state === "sending"))}
-      onSelectTargetDevice={selectTargetDevice}
-      onOpenConversationSearch={() => openConversationSearch("all")}
-      deliveryScope={deliveryScope}
-      filesRevision={`${persistedMessages.at(-1)?.id ?? 0}:${persistedMessages.length}`}
-      isLocalTopic={Boolean(localTopics.selected)}
-      onNavigateConversation={navigateConversation}
-      onPatchTopic={handlePatchTopic}
-      activeTopicTaskCount={activeTopicTaskCount}
-      rightExpanded={rightExpanded}
-      onToggleRightPanel={() => togglePanel("right")}
-      previewSessions={computerPreview.state.sessions}
-      selectedPreviewId={computerPreview.state.selectedId}
-      onOpenPreviewModal={openPreviewModal}
-    />
-  );
+  const sharedComposer = {
+    ...conv.composerProps, onTranscribeVoice: sub.transcribeVoice, onOpenCall: openCallPanel,
+    onConfigure: settings && !modelId?.trim() ? ws.openModels : undefined, onConfigureVoice: ws.openVoice,
+    onPreviewImage: ov.setLightbox, onSubmit: () => sub.submitMessage(), connected, canQueueMessages: hub.outboxReady, placeholder: composerPlaceholder(),
+  };
+  const clearAll = useTaskRailClearAllHost({
+    tickets, activeTopicId: s.activeTopicId, topics: s.topics, mainChatTitle: conv.mainTitle,
+    completedTaskDisplayHours: settings?.blocks.executor.value.completedTaskDisplayHours, projectedTicketId: pid, canQueueActions: hub.outboxReady, onArchiveTicket: proj.archive,
+  });
+
+  const mounted = useRef({ search: false, sq: false, preview: false }).current;
+  if (ov.searchOpen) mounted.search = true;
+  if (conv.sideQuestion.open) mounted.sq = true;
+  if (ov.preview.state.expanded && ov.preview.state.sessions.length > 0) mounted.preview = true;
+
+  const streamKey = conversationViewKey(s.activeTopicId, s.topicDrafts.draftTopicId(s.activeTopicId), conv.convId);
+  const composerKey = conversationViewKey(s.activeTopicId, s.currentDraftKey, conv.convId);
+  const rightLbl = settingsMode ? (rightExpanded ? t("收起设置对话", "Collapse settings chat") : t("展开设置对话", "Expand settings chat")) : (rightExpanded ? t("收起任务栏", "Collapse task panel") : t("展开任务栏", "Expand task panel"));
+  const pendTaskText = proj.pendingSub ? visibleTaskSubmissionStatus(proj.pendingSub, connected, ml.deliveryStatusNow) : undefined;
+  const openAllSearch = () => ov.openSearch("all");
 
   const centerNode = (
     <>
-      <ClusterStatusBanner controller={clusterFailover} />
-      <VoiceCallErrorBanner
-        connected={connected}
-        onOpenCall={openCallPanel}
-        onErrorShown={() => {
-          if (sizeClass === "compact") setSheet((current) => current === "left" ? undefined : current);
+      <ClusterStatusBanner controller={failover} />
+      <VoiceCallErrorBanner connected={connected} onOpenCall={openCallPanel}
+        onErrorShown={() => { if (sizeClass === "compact") setSheet((c) => (c === "left" ? undefined : c)); }}
+        onAfterDismiss={() => { if (!settingsMode && !pid) focusRef(composerRef, true); }} />
+      <ConversationBanners
+        settingsMode={settingsMode} projectedTicketId={pid} topBannerError={conv.topError} orphanedSubmission={conv.orphanSub}
+        failedTaskSubmission={proj.failedSub} outboxReady={hub.outboxReady} viewingHistory={s.viewingHistory} onOpenModelSettings={ws.openModels}
+        onClearTopError={() => {
+          setActionError(null);
+          hub.clearError();
         }}
-        onAfterDismiss={() => {
-          if (!settingsMode && !projectedTicketId) requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }));
-        }}
+        onRecoverOrphan={() => conv.recoverSub(conv.orphanSub!, s.currentDraftKey)}
+        onRecoverTask={() => conv.recoverSub(proj.failedSub!)}
+        onRetryTask={() => void sub.dispatchSubmissionWithAck(proj.failedSub!).catch((e: unknown) => setActionError(errMsg(e, "无法恢复待发指令", "Could not restore the pending instruction")))}
+        onJumpToLatest={conv.toLatest}
       />
-      {topBannerError && !settingsMode && (
-        <div className="shrink-0 px-4 pt-3">
-          <Alert status="danger" className="flex items-start gap-3 rounded-2xl p-3">
-            <Alert.Indicator className="mt-0.5 shrink-0" />
-            <Alert.Content className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <Alert.Title className="font-semibold">
-                {topBannerError.desc.title}
-              </Alert.Title>
-              <Alert.Description className="text-xs">
-                {topBannerError.desc.hint}
-              </Alert.Description>
-            </Alert.Content>
-            <div className="flex shrink-0 items-center gap-1.5">
-              {topBannerError.desc.suggestModelSettings && (
-                <Button size="sm" variant="tertiary" onPress={openModelSettings}>
-                  {t("模型设置", "Models")}
-                </Button>
-              )}
-              <Button
-                size="sm"
-                variant="ghost"
-                onPress={() => { setActionError(null); clearError(); }}
-              >
-                {t("关闭", "Close")}
-              </Button>
-            </div>
-          </Alert>
-        </div>
-      )}
-
-      {orphanedSubmission && !settingsMode && !projectedTicketId && <div className="shrink-0 px-4 pt-3">
-        <Alert status="danger" className="flex items-center gap-3 rounded-2xl p-3">
-          <Alert.Indicator />
-          <Alert.Content className="min-w-0 flex-1"><Alert.Description className="text-xs">{orphanedSubmission.error || t("原话题已不可用", "The original topic is unavailable")}</Alert.Description><p className="truncate text-sm">{orphanedSubmission.rawUserText || orphanedSubmission.draftAttachments[0]?.name}</p></Alert.Content>
-          <Button size="sm" variant="secondary" onPress={() => recoverPendingSubmission(orphanedSubmission, currentDraftKey)}>{t("恢复到当前对话", "Restore to this chat")}</Button>
-        </Alert>
-      </div>}
-
-      {!topBannerError && failedTaskSubmission && !settingsMode && (
-        <div className="shrink-0 px-4 pt-3">
-          <Alert status="danger" className="flex items-center gap-3 rounded-2xl p-3">
-            <Alert.Indicator className="shrink-0" />
-            <Alert.Content className="min-w-0 flex-1">
-              <Alert.Description className="text-xs">
-                {failedTaskSubmission.error || t("任务消息发送失败", "Could not send the task message")}
-              </Alert.Description>
-            </Alert.Content>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <Button size="sm" variant="ghost" onPress={() => { void recoverPendingSubmission(failedTaskSubmission); }}>{t("编辑", "Edit")}</Button>
-              {outboxReady && (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onPress={() => { void dispatchSubmissionWithAck(failedTaskSubmission).catch((error: unknown) => setActionError(error instanceof Error ? error.message : t("无法恢复待发指令", "Could not restore the pending instruction"))); }}
-                >
-                  {t("重试发送", "Retry sending")}
-                </Button>
-              )}
-            </div>
-          </Alert>
-        </div>
-      )}
-
-      {!settingsMode && !projectedTicketId && viewingHistory && <div className="kulo-history-location">
-        <span className="kulo-history-location-label kulo-item-description"><KuloIcon name="search" size={16} />{t("正在查看历史消息", "Viewing historical messages")}</span>
-        <Button size="sm" variant="secondary" onPress={scrollToLatest}>{t("回到最新消息", "Jump to latest")}</Button>
-      </div>}
-
       {settingsMode ? (
-        <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Spinner size="lg" aria-label={t("加载设置", "Loading settings")} /></div>}>
-        <KuloSettingsBoard
-          scheduledTaskActions={{
-            canQueue: outboxReady,
-            stop: async (ticketId) => { await sendWsWithAck({ type: "schedule.stop", ticketId }); },
-            delete: async (ticketId) => { await sendWsWithAck({ type: "schedule.delete", ticketId }); },
-          }}
-          voiceSettingsRequested={voiceSettingsRequested}
-          key={settingsEditorEpoch}
-          topicId={activeTopicId}
-          module={settingsModule}
-          recentWorkSource={{ tickets, topics, projects }}
-          clusterStatus={clusterFailover.status}
-          suppressHubOfflineAlert={clusterFailover.hasFailoverOffer}
-          onPromoteCandidate={clusterFailover.requestPromote}
-          onRequestHandover={clusterFailover.requestHandover}
-          tickets={tickets}
-          ticketsLoaded={schedulesLoaded}
-          topics={topics}
-          projects={projects}
-          topicsLoaded={topicsLoaded}
-          snapshotError={snapshotError}
-          onSnapshotRefresh={refreshSnapshot}
-          onTopicRestored={(restored) => setTopics((current) => current.map((topic) => topic.id === restored.id ? restored : topic))}
-          settings={settings}
-          envs={envs}
-          slots={slots}
-          onSettingsUpdated={acceptSavedSettings}
-          onDirtyChange={setSettingsDirty}
-          entryIntent={settingsEntryIntent}
-          onIntentHandled={handleSettingsIntentHandled}
-          permissionEntry={permissionEntry}
-          onPermissionEntryHandled={(id) => setPermissionEntry((current) => current?.id === id ? null : current)}
-          clientId={settingsAssistantControls.clientId}
-          capabilities={capabilitiesWorkspace.snapshot}
-          capabilitiesLoading={capabilitiesWorkspace.loading}
-          capabilitiesError={capabilitiesWorkspace.error}
-          connected={connected}
-          capabilityRequestsDisabled={settingsAssistant.live.busy || settingsAssistantControls.sending || settingsAssistantControls.unconfirmedSend || !settingsAssistantLoaded}
-          capabilityTarget={settingsTarget}
-          capabilityView={capabilityView}
-          onCapabilityViewChange={setCapabilityView}
-          onCapabilityRequest={requestCapabilityAssistant}
-          onCapabilitiesRefresh={() => void capabilitiesWorkspace.refresh()}
-          connections={connectionsWorkspace.snapshot}
-          connectionsLoading={connectionsWorkspace.loading}
-          connectionsError={connectionsWorkspace.error}
-          connectionPreparing={connectionPreparing}
-          onConnectionPrepare={requestConnectionPrepare}
-          onConnectionsRefresh={() => void connectionsWorkspace.refresh()}
-          assistantWorkspace={assistantWorkspace.snapshot}
-          onAssistantWorkspaceUpdated={assistantWorkspace.setSnapshot}
-          assistantBusy={settingsAssistant.live.busy}
-          onRequestAssistantPrompt={requestAssistantPrompt}
-          onNavigateSettings={navigateFromSettingsAssistant}
-        />
+        <Suspense fallback={<CenterSpinner label={t("加载设置", "Loading settings")} />}>
+          <KuloSettingsBoard
+            key={ws.epoch} {...ws.boardProps} topicId={s.activeTopicId} topics={s.topics} recentWorkSource={{ tickets, topics: s.topics, projects }}
+            clusterStatus={failover.status} suppressHubOfflineAlert={failover.hasFailoverOffer}
+            onPromoteCandidate={failover.requestPromote} onRequestHandover={failover.requestHandover}
+          />
         </Suspense>
-      ) : projectedTicketId ? (
-        projectedDetail ? (
-          <PreviewCommandProvider value={projectedPreviewCommandContext}>
-            <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Spinner size="lg" aria-label={t("加载任务详情", "Loading task details")} /></div>}>
-            <KuloTaskProjection
-              key={projectedTicketId}
-              detail={projectedDetail}
-              detailLoading={isProjectedDetailLoading && inspectError?.ticketId !== projectedTicketId}
-              detailError={
-                inspectError?.ticketId === projectedTicketId
-                  ? inspectError.message
-                  : null
-              }
-              onRetryInspect={() => {
-                clearInspectError();
-                sendWs({
-                  type: "ticket.inspect",
-                  ticketId: projectedTicketId,
-                  requestId: `inspect:${projectedTicketId}:${Date.now()}`,
-                });
-              }}
-              connected={connected}
-              canQueueActions={outboxReady}
-              pendingAnswer={pendingAnswer}
-              pendingStop={pendingStop}
-              roleLabel={projectedCard?.roleLabel ?? projectedDetail.ticket.role}
-              onAnswerBlocker={async (id, answer, commandId, decisionOptionId) => {
-                const ans = redactDeviceInvitationText(answer);
-                const draftKey = blockerDraftKey(projectedDetail.ticket);
-                const existing = outboxRecords.find((record) => record.envelope.type === "ticket.steer" && record.metadata?.draftKey === draftKey && record.envelope.text === ans && record.envelope.decisionOptionId === decisionOptionId && (record.state === "queued" || record.state === "sending"));
-                const record = existing ?? await enqueueWs({
-                  type: "ticket.steer",
-                  ticketId: id,
-                  text: ans,
-                  ...(decisionOptionId ? { decisionOptionId } : {}),
-                  commandId,
-                }, { draftKey, topicId: projectedDetail.ticket.originTopicId ?? "root", rawUserText: ans }, deliveryScope);
-                await waitForQueuedAck(record);
-              }}
-              onStop={stopTicket}
-              onRetry={retryTicket}
-              onResumeOverride={resumeTicketOverride}
-              externalClients={settings?.externalClients}
-              defaultProvider={settings?.blocks.model.value.defaultProvider}
-              defaultModel={settings?.blocks.model.value.defaultModel}
-              onArchiveClose={ignoreTicket}
-              onDefer={closeProjection}
-              projectName={projectedProject?.name}
-              deviceName={envs.find((env) => env.id === projectedDetail.ticket.envId)?.name}
-              onOpenProject={projectedProject ? () => {
-                setProjectNavigation((current) => ({ projectId: projectedProject.id, sequence: (current?.sequence ?? 0) + 1 }));
-                if (sizeClass === "compact") setSheet("left");
-                else setCollapsed((current) => ({ ...current, left: false }));
-              } : undefined}
-              onOpenOrigin={topics.some((topic) => topic.id === (projectedDetail.ticket.originTopicId ?? "root") && !topic.deletedAt) ? () => {
-                closeProjection();
-                selectTopic(projectedDetail.ticket.originTopicId ?? "root");
-              } : undefined}
-              onPreviewImage={setLightboxImage}
-              onReply={replyToMessage}
-            />
+      ) : pid ? (
+        proj.projectionProps ? (
+          <PreviewCommandProvider value={projPreviewCmd}>
+            <Suspense fallback={<CenterSpinner label={t("加载任务详情", "Loading task details")} />}>
+              <KuloTaskProjection key={pid} {...proj.projectionProps} onPreviewImage={ov.setLightbox} onReply={ml.onReply} />
             </Suspense>
-
             <div className="mx-auto flex w-full max-w-[880px] shrink-0 flex-col gap-2 px-4 pb-4 pt-2">
               <div className="inline-flex w-fit max-w-full items-center gap-1.5 rounded-full border border-border bg-surface-secondary px-3 py-1 text-xs text-muted">
-                <span className="truncate">{t("关于：", "About: ")}{projectedDetail.ticket.title}</span>
-                <Button
-                  isIconOnly
-                  size="sm"
-                  variant="ghost"
-                  className="kulo-projection-close"
-                  aria-label={t("返回对话", "Back to chat")}
-                  onPress={closeProjection}
-                >
-                  <KuloIcon name="close" size={12} />
-                </Button>
+                <span className="truncate">{t("关于：", "About: ")}{proj.aboutTitle}</span>
+                <Button isIconOnly size="sm" variant="ghost" className="kulo-projection-close" aria-label={t("返回对话", "Back to chat")} onPress={proj.close}><KuloIcon name="close" size={12} /></Button>
               </div>
-              {pendingTaskSubmission && visibleTaskSubmissionStatus(pendingTaskSubmission, connected, deliveryStatusNow) && <div className="flex min-w-0 items-center gap-2 text-xs text-muted" role="status"><span>{visibleTaskSubmissionStatus(pendingTaskSubmission, connected, deliveryStatusNow)}</span><span className="truncate">{pendingTaskSubmission.rawUserText}</span></div>}
-              <KuloComposer
-                textareaRef={composerRef}
-                draftText={currentDraft}
-                draftRevision={composerDraftsVersion}
-                replyTo={currentReply}
-                onCancelReply={() => setCurrentReply(undefined)}
-                onDraftTextChange={handleComposerDraftChange}
-                attachments={currentAttachments}
-                onEnqueueFiles={(files) => enqueueFiles(currentDraftKey, files)}
-                onRemoveAttachment={(localId) => removeAttachment(currentDraftKey, localId)}
-                onRetryAttachment={(localId) => retryAttachment(currentDraftKey, localId)}
-                onCancelAttachment={(localId) => cancelAttachment(currentDraftKey, localId)}
-                conversationKey={`${activeTopicId}:ticket:${projectedTicketId}`}
-                onTranscribeVoice={transcribeVoice}
-                voiceCallTarget={projectedVoiceCallTarget}
-                onOpenCall={openCallPanel}
-                onConfigure={settings && !hasConfiguredModel ? openModelSettings : undefined}
-                onConfigureVoice={openVoiceSettings}
-                onPreviewImage={setLightboxImage}
-                onSubmit={() => submitMessage()}
-                connected={connected}
-                canQueueMessages={outboxReady}
-                placeholder={composerPlaceholder()}
-              />
+              {proj.pendingSub && pendTaskText && (
+                <div className="flex min-w-0 items-center gap-2 text-xs text-muted" role="status"><span>{pendTaskText}</span><span className="truncate">{proj.pendingSub.rawUserText}</span></div>
+              )}
+              <KuloComposer {...sharedComposer} conversationKey={`${s.activeTopicId}:ticket:${pid}`} voiceCallTarget={proj.voiceTarget} />
             </div>
           </PreviewCommandProvider>
-        ) : inspectError?.ticketId === projectedTicketId ? (
+        ) : hub.inspectError?.ticketId === pid ? (
           <div className="mx-auto flex w-full max-w-[520px] flex-1 flex-col items-center justify-center gap-3 px-4">
-            <Alert status="danger" className="rounded-2xl p-4">
-              <Alert.Indicator />
-              <Alert.Content className="flex flex-col gap-1">
-                <Alert.Title className="text-sm font-semibold">
-                  {t("无法加载任务详情", "Could not load task details")}
-                </Alert.Title>
-                <Alert.Description className="text-xs">
-                  {inspectError.message}
-                </Alert.Description>
-              </Alert.Content>
-            </Alert>
+            <StatusAlert status="danger" className="rounded-2xl p-4" title={t("无法加载任务详情", "Could not load task details")}>{hub.inspectError.message}</StatusAlert>
             <div className="flex items-center gap-2">
-              <Button variant="ghost" size="sm" onPress={closeProjection}>
-                {t("返回对话", "Back to chat")}
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                onPress={() => {
-                  clearInspectError();
-                  sendWs({
-                    type: "ticket.inspect",
-                    ticketId: projectedTicketId,
-                    requestId: `inspect:${projectedTicketId}:${Date.now()}`,
-                  });
-                }}
-              >
-                {t("重试加载", "Retry")}
-              </Button>
+              <Button variant="ghost" size="sm" onPress={proj.close}>{t("返回对话", "Back to chat")}</Button>
+              <Button variant="secondary" size="sm" onPress={proj.retry}>{t("重试加载", "Retry")}</Button>
             </div>
           </div>
-        ) : (
-          <div className="flex flex-1 items-center justify-center">
-            <Spinner size="lg" aria-label={t("加载任务详情", "Loading task details")} />
-          </div>
-        )
+        ) : <CenterSpinner label={t("加载任务详情", "Loading task details")} />
       ) : (
-        <PreviewCommandProvider value={activePreviewCommandContext}>
-        <ConversationScene
-          conversationKey={conversationViewKey(activeTopicId, currentDraftKey, activeTopicConvId)}
-          empty={messages.length === 0 && !live.busy && !activeRunFailure && !canLoadHistory && !historyLoading}
-          ready={Boolean(localTopics.selected) || Boolean(viewingHistory) || conversationLoaded || messages.length > 0}
-          onChooseRecommendation={(task) => {
-            setCurrentDraft(task.prompt);
-            requestAnimationFrame(() => composerRef.current?.focus());
-          }}
-          transcript={
-          <div className="kulo-chat-stage" data-has-outline={conversationTurns.length > 1 || undefined}>
-            <div
-              ref={chatScrollRef}
-              className="mc-chat-scroll flex-1 overflow-y-auto px-4 py-4"
-              onScroll={handleChatScroll}
-              onScrollEnd={() => { chatNavigatingRef.current = false; scrollingToLatestRef.current = false; handleChatScroll(); }}
-              onWheel={() => { chatNavigatingRef.current = false; }}
-              onTouchStart={() => { chatNavigatingRef.current = false; }}
-            >
-              <div key={conversationViewKey(activeTopicId, topicDrafts.draftTopicId(activeTopicId), activeTopicConvId)} className="kulo-conversation-stream">
-                {canLoadHistory && <Button variant="ghost" size="sm" className="self-center" isDisabled={historyLoading || messageWindowLoading} onPress={() => {
-                  const node = chatScrollRef.current;
-                  const previousHeight = node?.scrollHeight ?? 0;
-                  const previousTop = node?.scrollTop ?? 0;
-                  nearBottomRef.current = false;
-                  void loadConversationHistory().then(() => requestAnimationFrame(() => {
-                    if (node) node.scrollTop = previousTop + node.scrollHeight - previousHeight;
-                  })).catch((error: unknown) => toast.danger(error instanceof Error ? error.message : t("加载历史失败", "Could not load history")));
-                }}>{historyLoading || messageWindowLoading ? t("加载中…", "Loading…") : t("更早的消息", "Earlier messages")}</Button>}
-                <ConversationMessageList
-                  responseMessages={responseMessages} pendingMessages={chatTimeline.pending} pendingSubmissions={pendingSubmissions}
-                  activeTopicId={activeTopicId} agentName={agentName} connected={connected} deliveryScope={deliveryScope}
-                  showProcess={showProcess} viewingHistory={viewingHistory} live={live} outboxReady={outboxReady}
-                  deliveryStatusNow={deliveryStatusNow} lastPausedMessageId={lastPausedMessageId} resumingQueuedTopic={resumingQueuedTopic}
-                  animateMessageEntry={animateMessageEntry} animateLiveEntry={animateLiveEntry} isEditingSubmission={isEditingSubmission}
-                  onPreviewImage={setLightboxImage} onReply={replyToMessage} onSideQuestion={sideQuestion.openFromSelection}
-                  onNavigateReply={handleNavigateReply} onRetrySubmission={handleRetrySubmission} onEditSubmission={handleEditSubmission}
-                  onResumePaused={handleResumePaused} onAdjustCard={handleAdjustCard}
-                />
-
-                {activeRunFailure && (
-                  <KuloTurnErrorCard
-                    descriptor={activeRunFailure.desc}
-                    modelId={currentModelId}
-                    retrying={retryingTurn}
-                    onRetry={() => void handleRetryTurn()}
-                    onOpenModelSettings={openModelSettings}
-                    onDismiss={() => dismissRunFailure(activeRunFailure.key)}
+        <PreviewCommandProvider value={activePreviewCmd}>
+          <ConversationScene
+            conversationKey={composerKey}
+            empty={!conv.messages.length && !ml.live.busy && !conv.runFailure && !conv.canLoadHistory && !hub.historyLoading}
+            ready={Boolean(conv.localTopics.selected) || Boolean(s.viewingHistory) || hub.conversationLoaded || conv.messages.length > 0}
+            onChooseRecommendation={(task) => {
+              conv.setCurrentDraft(task.prompt);
+              focusRef(composerRef);
+            }}
+            transcript={(
+              <div className="kulo-chat-stage" data-has-outline={conv.turns.length > 1 || undefined}>
+                <div
+                  ref={chatScrollRef} className="mc-chat-scroll flex-1 overflow-y-auto px-4 py-4" onScroll={conv.onScroll}
+                  onScrollEnd={() => {
+                    conv.chatNavRef.current = false;
+                    conv.scrollLatestRef.current = false;
+                    conv.onScroll();
+                  }}
+                  onWheel={() => { conv.chatNavRef.current = false; }} onTouchStart={() => { conv.chatNavRef.current = false; }}
+                >
+                  <div key={streamKey} className="kulo-conversation-stream">
+                    {conv.canLoadHistory && (
+                      <Button variant="ghost" size="sm" className="self-center" isDisabled={hub.historyLoading || conv.winLoading} onPress={conv.loadEarlier}>
+                        {hub.historyLoading || conv.winLoading ? t("加载中…", "Loading…") : t("更早的消息", "Earlier messages")}
+                      </Button>
+                    )}
+                    <ConversationMessageList {...ml} {...rowHandlers} resumingQueuedTopic={sub.resumingQueuedTopic} onPreviewImage={ov.setLightbox} />
+                    {conv.runFailure && (
+                      <KuloTurnErrorCard descriptor={conv.runFailure.desc} modelId={modelId} retrying={conv.retryingTurn}
+                        onRetry={() => void conv.retryTurn()} onOpenModelSettings={ws.openModels} onDismiss={() => conv.dismissFailure(conv.runFailure!.key)} />
+                    )}
+                  </div>
+                </div>
+                <ConversationOutline key={streamKey} turns={conv.turns} topicId={s.activeTopicId} scrollRef={chatScrollRef} onNavigate={() => {
+                  conv.chatNavRef.current = true;
+                  s.nearBottomRef.current = false;
+                }} />
+              </div>
+            )}
+            composer={(
+              <>
+                {conv.showToBottom && !s.viewingHistory && (
+                  <Button isIconOnly variant="secondary" size="sm" className="kulo-jump-to-latest absolute -top-9 right-6" aria-label={t("回到最新消息", "Jump to latest")} onPress={conv.toLatest}><KuloIcon name="chevron-down" size={18} /></Button>
+                )}
+                {s.activeTopic?.archived && !s.activeTopic.master ? (
+                  <ArchivedTopicBar topicTitle={conv.activeTitle} connected={connected} onRestore={() => conv.patchTopic(s.activeTopic!.id, { archived: false })} />
+                ) : (
+                  <KuloComposer
+                    {...sharedComposer} deviceJoin={s.deviceJoin} allowAttachments={!s.deviceJoin} conversationKey={composerKey}
+                    voiceCallTarget={{ topicId: s.activeTopicId, title: conv.activeTitle, ...(s.activeTopic?.projectId ? { projectId: s.activeTopic.projectId } : {}) }}
+                    onResolveVoiceCallTarget={conv.voiceTarget} onAbort={conv.abort} busy={ml.live.busy}
                   />
                 )}
-              </div>
-            </div>
-            <ConversationOutline key={conversationViewKey(activeTopicId, topicDrafts.draftTopicId(activeTopicId), activeTopicConvId)} turns={conversationTurns} topicId={activeTopicId} scrollRef={chatScrollRef} onNavigate={() => {
-              chatNavigatingRef.current = true;
-              nearBottomRef.current = false;
-            }} />
-          </div>
-          }
-          composer={<>
-            {showToBottom && !viewingHistory && (
-              <Button
-                isIconOnly
-                variant="secondary"
-                size="sm"
-                className="kulo-jump-to-latest absolute -top-9 right-6"
-                aria-label={t("回到最新消息", "Jump to latest")}
-                onPress={scrollToLatest}
-              >
-                <KuloIcon name="chevron-down" size={18} />
-              </Button>
+              </>
             )}
-            {activeTopic?.archived && !activeTopic.master ? (
-              <ArchivedTopicBar topicTitle={activeTopicTitle} connected={connected} onRestore={() => handlePatchTopic(activeTopic.id, { archived: false })} />
-            ) : (
-            <KuloComposer
-              textareaRef={composerRef}
-              draftText={currentDraft}
-              draftRevision={composerDraftsVersion}
-              deviceJoin={deviceJoin}
-              allowAttachments={!deviceJoin}
-              replyTo={currentReply}
-              onCancelReply={() => setCurrentReply(undefined)}
-              onDraftTextChange={handleComposerDraftChange}
-              attachments={currentAttachments}
-              onEnqueueFiles={(files) => enqueueFiles(currentDraftKey, files)}
-              onRemoveAttachment={(localId) => removeAttachment(currentDraftKey, localId)}
-              onRetryAttachment={(localId) => retryAttachment(currentDraftKey, localId)}
-              onCancelAttachment={(localId) => cancelAttachment(currentDraftKey, localId)}
-              conversationKey={conversationViewKey(activeTopicId, currentDraftKey, activeTopicConvId)}
-              onTranscribeVoice={transcribeVoice}
-              voiceCallTarget={voiceCallTarget}
-              onResolveVoiceCallTarget={resolveVoiceCallTarget}
-              onOpenCall={openCallPanel}
-              onConfigure={settings && !hasConfiguredModel ? openModelSettings : undefined}
-              onConfigureVoice={openVoiceSettings}
-              onPreviewImage={setLightboxImage}
-              onSubmit={() => submitMessage()}
-              onAbort={abortGeneration}
-              busy={live.busy}
-              connected={connected}
-              canQueueMessages={outboxReady}
-              placeholder={composerPlaceholder()}
-            />
-            )}
-          </>}
-        />
+          />
         </PreviewCommandProvider>
       )}
     </>
   );
 
-  const taskRailClearAll = useTaskRailClearAllHost({
-    tickets,
-    activeTopicId, topics, mainChatTitle,
-    completedTaskDisplayHours: settings?.blocks.executor.value.completedTaskDisplayHours,
-    projectedTicketId,
-    canQueueActions: outboxReady,
-    onArchiveTicket: archiveTicket,
-  });
-
-  const rightNode =
-    settingsMode ? (
-      <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Spinner size="sm" aria-label={t("加载设置助手", "Loading settings assistant")} /></div>}>
-      <KuloSettingsRail
-        module={settingsModule}
-        agentName={agentName}
-        settings={settings}
-        envs={envs}
-        tickets={tickets}
-        onProjectTicket={projectTask}
-        onSettingsUpdated={acceptSavedSettings}
-        assistant={settingsAssistant}
-        assistantLoaded={settingsAssistantLoaded}
-        assistantError={settingsAssistantError}
-        connected={connected}
-        assistantControls={settingsAssistantControls}
-        capabilitiesWorkspace={capabilitiesWorkspace.snapshot}
-        capabilityInputs={capabilitiesWorkspace.snapshot?.inputs}
-        capabilityView={capabilityView}
-        onCapabilityInputsChanged={() => void capabilitiesWorkspace.refresh()}
-        imageRequest={imageAssistantRequest}
-        onImageRequestHandled={(id) => setImageAssistantRequest((current) => current?.id === id ? undefined : current)}
-        connections={connectionsWorkspace.snapshot}
-        connectionPreparing={connectionPreparing}
-        onConnectionPrepare={requestConnectionPrepare}
-        onConnectionsRefresh={() => void connectionsWorkspace.refresh()}
-      />
-      </Suspense>
-    ) : (
-      <KuloTaskRail
-        tickets={tickets}
-        assistantItems={assistantItems}
-        onAssistantItemAction={handleAssistantItemAction}
-        projectedTicketId={projectedTicketId}
-        completedTaskDisplayHours={settings?.blocks.executor.value.completedTaskDisplayHours}
-        connected={connected}
-        canQueueActions={outboxReady}
-        loaded={ticketsLoaded}
-        snapshotVersion={ticketSnapshotVersion}
-        computerPreview={computerPreviewBinding}
-        onProject={projectTask}
-        onRetry={retryTicket}
-        onStop={stopTicket}
-        onResumeOverride={resumeTicketOverride}
-        externalClients={settings?.externalClients}
-        defaultProvider={settings?.blocks.model.value.defaultProvider}
-        defaultModel={settings?.blocks.model.value.defaultModel}
-        onIgnore={ignoreTicket}
-        onArchive={archiveTicket}
-        {...taskRailClearAll.railProps}
-      />
-    );
-
-  const overlayMountedRef = useRef({ search: false, sideQuestion: false, preview: false });
-  if (conversationSearchOpen) overlayMountedRef.current.search = true;
-  if (sideQuestion.open) overlayMountedRef.current.sideQuestion = true;
-  if (computerPreview.state.expanded && computerPreview.state.sessions.length > 0) overlayMountedRef.current.preview = true;
-
   return (
-    <VoiceProvider connected={connected} clientId={settingsAssistantControls.clientId} incoming={voiceSnapshot} agentName={agentName}>
-    <div className="mc-app" data-theme={settings ? undefined : undefined}>
-      <WorkbenchShell
-        settingsMode={settingsMode}
-        sizeClass={sizeClass}
-        leftCollapsed={collapsed.left}
-        rightCollapsed={settingsMode ? settingsRightCollapsed : collapsed.right}
-        sheet={sheet}
-        onCloseSheet={() => setSheet(undefined)}
-        leftLabel={settingsMode ? t("设置导航", "Settings navigation") : t("工作台导航", "Workspace navigation")}
-        rightLabel={settingsMode ? t("设置对话", "Settings chat") : workbenchName}
-        leftControl={<AgentNavigationToggle expanded={leftExpanded} onToggle={() => togglePanel("left")} />}
-        titlebarContent={titlebarNode}
-        rightHeaderActions={settingsMode ? undefined : taskRailClearAll.headerAction}
-        rightControl={
-          <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control"
-            aria-label={settingsMode ? (rightExpanded ? t("收起设置对话", "Collapse settings chat") : t("展开设置对话", "Expand settings chat")) : (rightExpanded ? t("收起任务栏", "Collapse task panel") : t("展开任务栏", "Expand task panel"))}
-            aria-expanded={rightExpanded}
-            onPress={() => togglePanel("right")}
-          >
-            <KuloIcon name="panel-right" size={20} />
-          </Button>
-        }
-        leftContent={sidebarNode}
-        centerContent={centerNode}
-        rightContent={rightNode}
-        rightResize={settingsMode ? {
-          width: settingsRailWidth,
-          onWidthChange: setSettingsRailWidth,
-          label: t("调整设置对话宽度", "Resize settings chat width"),
-        } : undefined}
-      />
+    <VoiceProvider connected={connected} clientId={ws.clientId} incoming={hub.voiceSnapshot} agentName={agentName}>
+      <div className="mc-app">
+        <WorkbenchShell
+          settingsMode={settingsMode} sizeClass={sizeClass} leftCollapsed={collapsed.left}
+          rightCollapsed={settingsMode ? ws.rightCollapsed : collapsed.right} sheet={sheet} onCloseSheet={() => setSheet(undefined)}
+          leftLabel={settingsMode ? t("设置导航", "Settings navigation") : t("工作台导航", "Workspace navigation")}
+          rightLabel={settingsMode ? t("设置对话", "Settings chat") : t("后台任务", "Background tasks")}
+          leftControl={<NavToggle expanded={leftExpanded} onToggle={() => togglePanel("left")} />}
+          titlebarContent={(
+            <WorkbenchTitlebar
+              settingsMode={settingsMode} settingsModule={ws.module} language={language} projectedTicketId={pid}
+              projectedCard={proj.card} projectedTitle={proj.title} onCloseProjection={proj.close}
+              activeTopicId={s.activeTopicId} activeTopicTitle={conv.activeTitle} activeTopic={s.activeTopic}
+              locatingMessage={conv.locating} envs={envs} selectedTargetDeviceId={conv.targetDevice.selectedTargetDeviceId}
+              targetDeviceSaving={conv.targetDevice.savingTargetDevice} connected={connected} liveBusy={ml.live.busy} liveContext={ml.live.context}
+              isMainBrain={isMainBrainProviderId(settings?.blocks.model.value.mainBrain?.provider)}
+              hasMessages={conv.messages.length > 0 || conv.canLoadHistory}
+              hasPendingOutbox={hub.outboxRecords.some((r) => r.envelope.type === "chat.send" && r.envelope.topicId === s.activeTopicId && (r.state === "queued" || r.state === "sending"))}
+              onSelectTargetDevice={conv.targetDevice.selectTargetDevice} onOpenConversationSearch={openAllSearch}
+              deliveryScope={deliveryScope} filesRevision={`${hub.messages.at(-1)?.id ?? 0}:${hub.messages.length}`}
+              isLocalTopic={Boolean(conv.localTopics.selected)} onNavigateConversation={conv.navigate}
+              onPatchTopic={conv.patchTopic} activeTopicTaskCount={proj.topicTaskCount} rightExpanded={rightExpanded}
+              onToggleRightPanel={() => togglePanel("right")} previewSessions={ov.preview.state.sessions}
+              selectedPreviewId={ov.preview.state.selectedId} onOpenPreviewModal={ov.openPreview}
+            />
+          )}
+          rightHeaderActions={settingsMode ? undefined : clearAll.headerAction}
+          rightControl={<Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={rightLbl} aria-expanded={rightExpanded} onPress={() => togglePanel("right")}><KuloIcon name="panel-right" size={20} /></Button>}
+          leftContent={(
+            <TopicsSidebar
+              agentName={agentName} connected={connected} terminalEntries={hub.terminalEntries} agentLive={hub.live}
+              onAgentClick={() => conv.openTopic(s.topics.find((i) => i.master)?.id ?? "root")}
+              settingsMode={settingsMode} settingsModule={ws.module} onSelectSettingsModule={ws.selectModule}
+              onEnterSettings={ws.enter} onExitSettings={ws.exit} topics={s.topics} projects={projects}
+              onProjectsChange={hub.setProjects} onTopicsChange={hub.setTopics} activeTopicId={s.activeTopicId}
+              activeProjectId={s.activeTopic?.projectId ?? undefined} projectedTicketId={pid} projectNavigation={proj.projectNav}
+              onProjectNavigationHandled={proj.clearProjectNav} tickets={tickets} topicActivity={topicActivity} envs={envs}
+              settings={settings} showProcess={hub.showProcess} onShowProcessChange={hub.setShowProcess}
+              onSettingsUpdated={ws.acceptSettings} onCreateTopic={conv.createTopic} onSelectTopic={conv.openTopic}
+              onPatchTopic={conv.patchTopic} onDeleteTopic={conv.deleteTopic} searchFocusRequest={0}
+              onSearchConversations={openAllSearch} searchQuery={searchQuery} onSearchQueryChange={setSearchQuery} messagesCount={conv.messages.length}
+            />
+          )}
+          centerContent={centerNode}
+          rightContent={settingsMode ? (
+            <Suspense fallback={<CenterSpinner size="sm" label={t("加载设置助手", "Loading settings assistant")} />}>
+              <KuloSettingsRail {...ws.railProps} agentName={agentName} onProjectTicket={proj.project} />
+            </Suspense>
+          ) : <KuloTaskRail {...proj.railProps} computerPreview={ov.previewBinding} {...clearAll.railProps} />}
+          rightResize={settingsMode ? { width: ws.railWidth, onWidthChange: ws.setRailWidth, label: t("调整设置对话宽度", "Resize settings chat width") } : undefined}
+        />
 
-      {overlayMountedRef.current.search && (
         <Suspense fallback={null}>
-          <ConversationSearchDialog isOpen={conversationSearchOpen} onOpenChange={setConversationSearchOpen} topicId={activeTopicId} scopeKey={deliveryScope} initialScope={conversationSearchScope} scopeVersion={conversationSearchScopeVersion} onNavigate={navigateConversation} />
+          {mounted.search && <ConversationSearchDialog isOpen={ov.searchOpen} onOpenChange={ov.setSearchOpen} topicId={s.activeTopicId}
+            scopeKey={deliveryScope} initialScope={ov.searchScope} scopeVersion={ov.searchVer} onNavigate={conv.navigate} />}
+          {mounted.sq && (
+            <SideQuestionDrawer
+              open={conv.sideQuestion.open} sideQuestion={conv.sideQuestion.sideQuestion} loading={conv.sideQuestion.loading}
+              submitting={conv.sideQuestion.submitting} error={conv.sideQuestion.error} connected={connected}
+              onSend={conv.sideQuestion.sendMessage} onClose={() => void conv.sideQuestion.closeAndDiscard()}
+              onInsertToMainComposer={(text) => {
+                s.setComposerDrafts((cur) => ({ ...cur, [s.currentDraftKey]: formatSideQuestionInsertDraft(text, cur[s.currentDraftKey]) }));
+                conv.sideQuestion.hideDrawer();
+                focusRef(composerRef);
+              }}
+            />
+          )}
+          {mounted.preview && <ComputerPreviewModal state={ov.preview.state} client={ov.preview.client} connected={connected} onStop={ov.stopPreview}
+            activeTopicId={s.activeTopicId} activeConversationId={conv.convId} topics={s.topics} tickets={tickets} onSendToTopic={sub.sendToFrozenTopic} onSteerTicket={sub.steerFrozenTicket} />}
         </Suspense>
-      )}
-
-      {overlayMountedRef.current.sideQuestion && (
-        <Suspense fallback={null}>
-          <SideQuestionDrawer
-            open={sideQuestion.open}
-            sideQuestion={sideQuestion.sideQuestion}
-            loading={sideQuestion.loading}
-            submitting={sideQuestion.submitting}
-            error={sideQuestion.error}
-            connected={connected}
-            onSend={sideQuestion.sendMessage}
-            onInsertToMainComposer={(text) => {
-              setComposerDrafts((cur) => ({ ...cur, [currentDraftKey]: formatSideQuestionInsertDraft(text, cur[currentDraftKey]) }));
-              sideQuestion.hideDrawer();
-              requestAnimationFrame(() => composerRef.current?.focus());
-            }}
-            onClose={() => { void sideQuestion.closeAndDiscard(); }}
-          />
-        </Suspense>
-      )}
-
-      <AttachmentLightbox
-        image={lightboxImage}
-        onClose={closeLightbox}
-      />
-
-      {overlayMountedRef.current.preview && (
-        <Suspense fallback={null}>
-          <ComputerPreviewModal
-            state={computerPreview.state}
-            client={computerPreview.client}
-            connected={connected}
-            onStop={stopComputerPreviewTask}
-            activeTopicId={activeTopicId}
-            activeConversationId={activeTopicConvId}
-            topics={topics}
-            tickets={tickets}
-            onSendToTopic={sendToFrozenTopic}
-            onSteerTicket={steerFrozenTicket}
-          />
-        </Suspense>
-      )}
-
-      <ConfirmDialog
-        open={settingsNavigation.needsConfirmation}
-        title={t("放弃未保存的修改？", "Discard unsaved changes?")}
-        description={t("当前设置页面存在尚未保存的草稿，离开后未保存的修改将会丢失。", "Leaving this page will discard your unsaved changes.")}
-        confirmLabel={t("放弃修改并离开", "Discard and leave")}
-        cancelLabel={t("继续编辑", "Keep editing")}
-        status="warning"
-        onCancel={settingsNavigation.cancel}
-        onConfirm={() => {
-          setSettingsDirty(false);
-          settingsNavigation.discard();
-        }}
-      />
-    </div>
+        <AttachmentLightbox image={ov.lightbox} onClose={ov.closeLightbox} />
+        <ConfirmDialog
+          open={ws.navGuard.needsConfirmation} title={t("放弃未保存的修改？", "Discard unsaved changes?")}
+          description={t("当前设置页面存在尚未保存的草稿，离开后未保存的修改将会丢失。", "Leaving this page will discard your unsaved changes.")}
+          confirmLabel={t("放弃修改并离开", "Discard and leave")} cancelLabel={t("继续编辑", "Keep editing")} status="warning"
+          onCancel={ws.navGuard.cancel}
+          onConfirm={() => {
+            setSettingsDirty(false);
+            ws.navGuard.discard();
+          }}
+        />
+      </div>
     </VoiceProvider>
   );
 }

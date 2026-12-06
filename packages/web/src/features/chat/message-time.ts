@@ -1,18 +1,18 @@
-const pad = (value: number) => String(value).padStart(2, "0");
+const pad = (v: number) => String(v).padStart(2, "0");
 
 export function formatMessageTime(createdAt: number | undefined, now = new Date()): { label: string; title: string; dateTime: string } | undefined {
   if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) return undefined;
-  const date = new Date(createdAt);
-  if (!Number.isFinite(date.getTime())) return undefined;
-  const year = date.getFullYear();
-  const day = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  const sameDay = year === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
-  const offset = -date.getTimezoneOffset();
-  const zone = `UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
+  const d = new Date(createdAt);
+  if (!Number.isFinite(d.getTime())) return undefined;
+  const y = d.getFullYear();
+  const day = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const sameDay = y === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  const off = -d.getTimezoneOffset();
+  const zone = `UTC${off < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
   return {
-    label: sameDay ? time : `${year === now.getFullYear() ? "" : `${year}-`}${day} ${time}`,
-    title: `${year}-${day} ${time}:${pad(date.getSeconds())} ${zone}`,
-    dateTime: date.toISOString(),
+    label: sameDay ? time : `${y === now.getFullYear() ? "" : `${y}-`}${day} ${time}`,
+    title: `${y}-${day} ${time}:${pad(d.getSeconds())} ${zone}`,
+    dateTime: d.toISOString(),
   };
 }

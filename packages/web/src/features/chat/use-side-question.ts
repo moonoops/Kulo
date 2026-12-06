@@ -1,262 +1,147 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { SideQuestionView } from "@kulo/protocol";
 import { kuloRest } from "../../kulo-api";
 import { translate as t } from "../../kulo-i18n";
 import type { TopicDraftStore } from "../topics/topic-drafts";
 import { newDeliveryId } from "./reliable-intents";
+import { listenAll } from "./use-content-motion";
 
-const ACTIVE_POLL_INTERVAL_MS = 650;
-const IDLE_POLL_INTERVAL_MS = 1000;
-const MAX_IDLE_WAIT_POLLS = 35;
-
-export interface SideQuestionSelectionInput {
-  quoteSnippet: string;
-  sourceMessageId?: number;
-}
-
+export interface SideQuestionSelectionInput { quoteSnippet: string; sourceMessageId?: number }
 export interface UseSideQuestionParams {
-  activeTopicId: string;
-  activeTopicConvId?: number;
-  deliveryScope?: string;
-  connected: boolean;
-  topicDrafts: Pick<TopicDraftStore, "isLocal" | "ensure">;
+  activeTopicId: string; activeTopicConvId?: number; deliveryScope?: string;
+  connected: boolean; topicDrafts: Pick<TopicDraftStore, "isLocal" | "ensure">;
 }
 
-export function isSideQuestionAwaitingReply(view: SideQuestionView | null): boolean {
-  if (!view || view.record.status !== "active") return false;
-  if (view.live.busy || view.live.queuedCount > 0) return true;
-  if (view.live.runFailure) return false;
-  const last = view.messages[view.messages.length - 1];
-  return last?.role === "user";
-}
+export const isSideQuestionAwaitingReply = (v: SideQuestionView | null): boolean =>
+  Boolean(v?.record.status === "active" && (v.live.busy || v.live.queuedCount > 0 || (!v.live.runFailure && v.messages.at(-1)?.role === "user")));
+
+interface SideState { open: boolean; sideQuestion: SideQuestionView | null; loading: boolean; submitting: boolean; error: string | null }
+const EMPTY: SideState = { open: false, sideQuestion: null, loading: false, submitting: false, error: null };
 
 export function useSideQuestion(params: UseSideQuestionParams) {
-  const [open, setOpen] = useState(false);
-  const [sideQuestion, setSideQuestion] = useState<SideQuestionView | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
+  const [st, setSt] = useState(EMPTY);
   const scopeKey = `${params.deliveryScope ?? ""}:${params.activeTopicId}:${params.activeTopicConvId ?? ""}`;
-  const generationRef = useRef(0);
-  const idleWaitPollsRef = useRef(0);
-  const sideQuestionRef = useRef<SideQuestionView | null>(null);
-  const sideQuestionJsonRef = useRef<string | null>(null);
-  sideQuestionRef.current = sideQuestion;
+  const rt = useRef({ gen: 0, idlePolls: 0, view: null as SideQuestionView | null, json: null as string | null, params });
+  rt.current.view = st.sideQuestion;
+  rt.current.params = params;
 
-  const applySideQuestion = useCallback((next: SideQuestionView | null) => {
-    const serialized = next ? JSON.stringify(next) : null;
-    if (serialized === sideQuestionJsonRef.current) return;
-    sideQuestionJsonRef.current = serialized;
-    setSideQuestion(next);
-  }, []);
-
-  useEffect(() => {
-    generationRef.current += 1;
-    idleWaitPollsRef.current = 0;
-    setOpen(false);
-    applySideQuestion(null);
-    setLoading(false);
-    setSubmitting(false);
-    setError(null);
-  }, [scopeKey, applySideQuestion]);
-
-  const resolveTopicId = useCallback(async () => {
-    if (params.topicDrafts.isLocal(params.activeTopicId)) {
-      const created = await params.topicDrafts.ensure(params.activeTopicId, { draft: true });
-      return created.id;
-    }
-    return params.activeTopicId;
-  }, [params.activeTopicId, params.topicDrafts]);
-
-  const openFromBtw = useCallback(async (question: string): Promise<boolean> => {
-    const gen = ++generationRef.current;
-    idleWaitPollsRef.current = 0;
-    setOpen(true);
-    setError(null);
-    setLoading(true);
-    applySideQuestion(null);
-    try {
-      const topicId = await resolveTopicId();
-      if (generationRef.current !== gen) return true;
-      const view = await kuloRest.createSideQuestion(topicId, {
-        ...(question.trim() ? { question: question.trim() } : {}),
-        ...(params.activeTopicConvId !== undefined ? { expectedParentConversationId: params.activeTopicConvId } : {}),
-        requestId: newDeliveryId("sideq"),
-      });
-      if (generationRef.current !== gen) return true;
-      applySideQuestion(view);
-      return true;
-    } catch (err) {
-      if (generationRef.current === gen) {
-        setError(err instanceof Error ? err.message : t("开启支线提问失败", "Could not start the side question"));
-      }
-      return true;
-    } finally {
-      if (generationRef.current === gen) {
-        setLoading(false);
-      }
-    }
-  }, [params.activeTopicConvId, resolveTopicId, applySideQuestion]);
-
-  const openFromSelection = useCallback((input: SideQuestionSelectionInput) => {
-    const snippet = input.quoteSnippet.trim();
-    if (!snippet) return;
-    const gen = ++generationRef.current;
-    idleWaitPollsRef.current = 0;
-    setOpen(true);
-    setError(null);
-    setLoading(true);
-    applySideQuestion(null);
-    void (async () => {
+  const ctrl = useMemo(() => {
+    const r = rt.current;
+    const patch = (p: Partial<SideState>) => setSt((c) => ({ ...c, ...p }));
+    const applyView = (next: SideQuestionView | null) => {
+      const json = next ? JSON.stringify(next) : null;
+      if (json === r.json) return;
+      r.json = json;
+      patch({ sideQuestion: next });
+    };
+    const resetState = () => {
+      r.gen++;
+      r.idlePolls = 0;
+      r.json = null;
+      setSt(EMPTY);
+    };
+    const run = async (gen: number, flag: "loading" | "submitting", fallback: string, fn: () => Promise<SideQuestionView | null>): Promise<boolean> => {
       try {
-        const topicId = await resolveTopicId();
-        if (generationRef.current !== gen) return;
-        const view = await kuloRest.createSideQuestion(topicId, {
-          quoteSnippet: snippet,
-          ...(input.sourceMessageId !== undefined && input.sourceMessageId > 0
-            ? { sourceMessageId: input.sourceMessageId }
-            : {}),
-          ...(params.activeTopicConvId !== undefined ? { expectedParentConversationId: params.activeTopicConvId } : {}),
-        });
-        if (generationRef.current !== gen) return;
-        applySideQuestion(view);
-      } catch (err) {
-        if (generationRef.current === gen) {
-          setError(err instanceof Error ? err.message : t("开启支线提问失败", "Could not start the side question"));
-        }
+        const view = await fn();
+        if (r.gen !== gen || !view) return false;
+        applyView(view);
+        return true;
+      } catch (e) {
+        if (r.gen === gen) patch({ error: e instanceof Error ? e.message : fallback });
+        return false;
       } finally {
-        if (generationRef.current === gen) {
-          setLoading(false);
-        }
+        if (r.gen === gen) patch({ [flag]: false });
       }
-    })();
-  }, [params.activeTopicConvId, resolveTopicId, applySideQuestion]);
-
-  const sendMessage = useCallback(async (questionRaw: string): Promise<boolean> => {
-    const question = questionRaw.trim();
-    const current = sideQuestionRef.current;
-    if (!question || !current) return false;
-    const gen = generationRef.current;
-    idleWaitPollsRef.current = 0;
-    setSubmitting(true);
-    setError(null);
-    try {
-      const next = await kuloRest.sendSideQuestionMessage(current.record.id, {
-        question,
-        requestId: newDeliveryId("sideq"),
+    };
+    const start = async (body: Parameters<typeof kuloRest.createSideQuestion>[1]) => {
+      const gen = ++r.gen;
+      const { activeTopicId, activeTopicConvId, topicDrafts } = r.params;
+      r.idlePolls = 0;
+      r.json = null;
+      setSt({ ...EMPTY, open: true, loading: true });
+      await run(gen, "loading", t("开启支线提问失败", "Could not start the side question"), async () => {
+        const tid = topicDrafts.isLocal(activeTopicId) ? (await topicDrafts.ensure(activeTopicId, { draft: true })).id : activeTopicId;
+        return r.gen === gen ? kuloRest.createSideQuestion(tid, { ...body, ...(activeTopicConvId !== undefined ? { expectedParentConversationId: activeTopicConvId } : {}) }) : null;
       });
-      if (generationRef.current !== gen) return false;
-      applySideQuestion(next);
-      return true;
-    } catch (err) {
-      if (generationRef.current === gen) {
-        setError(err instanceof Error ? err.message : t("发送支线追问失败", "Could not send the side question"));
-      }
-      return false;
-    } finally {
-      if (generationRef.current === gen) {
-        setSubmitting(false);
-      }
-    }
-  }, [applySideQuestion]);
-
-  const hideDrawer = useCallback(() => {
-    setOpen(false);
+    };
+    return {
+      patch, applyView, resetState,
+      api: {
+        openFromBtw: async (q: string) => {
+          await start({ ...(q.trim() ? { question: q.trim() } : {}), requestId: newDeliveryId("sideq") });
+          return true;
+        },
+        openFromSelection: ({ quoteSnippet, sourceMessageId }: SideQuestionSelectionInput) => {
+          const snippet = quoteSnippet.trim();
+          if (snippet) void start({ quoteSnippet: snippet, ...(sourceMessageId && sourceMessageId > 0 ? { sourceMessageId } : {}) });
+        },
+        sendMessage: async (raw: string) => {
+          const question = raw.trim();
+          const cur = r.view;
+          if (!question || !cur) return false;
+          r.idlePolls = 0;
+          patch({ submitting: true, error: null });
+          return run(r.gen, "submitting", t("发送支线追问失败", "Could not send the side question"), () =>
+            kuloRest.sendSideQuestionMessage(cur.record.id, { question, requestId: newDeliveryId("sideq") }));
+        },
+        hideDrawer: () => patch({ open: false }),
+        closeAndDiscard: async () => {
+          const cur = r.view;
+          resetState();
+          if (cur) await kuloRest.closeSideQuestion(cur.record.id).catch(() => {});
+        },
+      },
+    };
   }, []);
 
-  const closeAndDiscard = useCallback(async () => {
-    const current = sideQuestionRef.current;
-    generationRef.current += 1;
-    idleWaitPollsRef.current = 0;
-    setOpen(false);
-    applySideQuestion(null);
-    setLoading(false);
-    setSubmitting(false);
-    setError(null);
-    if (current) {
-      await kuloRest.closeSideQuestion(current.record.id).catch(() => {});
-    }
-  }, [applySideQuestion]);
-
-  const awaitingReply = isSideQuestionAwaitingReply(sideQuestion);
-  const pollTopicId = sideQuestion?.record.parentTopicId;
-  const pollSideId = sideQuestion?.record.id;
+  useEffect(ctrl.resetState, [scopeKey, ctrl]);
+  const awaitingReply = isSideQuestionAwaitingReply(st.sideQuestion);
+  const pollRec = st.sideQuestion?.record;
+  const pollTopicId = pollRec?.parentTopicId;
+  const pollSideId = pollRec?.id;
 
   useEffect(() => {
-    if (!open || !params.connected || !awaitingReply || !pollTopicId || !pollSideId) return;
+    if (!st.open || !params.connected || !awaitingReply || !pollTopicId || !pollSideId) return;
     let alive = true;
-    let timer: number | undefined;
-    let controller: AbortController | null = null;
-    const gen = generationRef.current;
-
-    const scheduleNext = (delayMs: number) => {
-      if (!alive || generationRef.current !== gen) return;
-      if (timer !== undefined) window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        timer = undefined;
-        void pollOnce();
-      }, delayMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let ac: AbortController | null = null;
+    const gen = rt.current.gen;
+    const active = () => alive && rt.current.gen === gen;
+    const schedule = (ms: number) => {
+      if (!active()) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => void pollOnce(), ms);
     };
-
     const pollOnce = async () => {
-      if (!alive || generationRef.current !== gen) return;
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      const latest = sideQuestionRef.current;
+      if (!active() || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
+      const latest = rt.current.view;
       if (!latest || latest.record.id !== pollSideId) return;
-      const activelyRunning = latest.live.busy || latest.live.queuedCount > 0;
-      if (!activelyRunning) {
-        idleWaitPollsRef.current += 1;
-        if (idleWaitPollsRef.current > MAX_IDLE_WAIT_POLLS) return;
-      } else {
-        idleWaitPollsRef.current = 0;
-      }
-      controller?.abort();
-      controller = new AbortController();
+      if (latest.live.busy || latest.live.queuedCount > 0) rt.current.idlePolls = 0;
+      else if (++rt.current.idlePolls > 35) return;
+      ac?.abort();
+      ac = new AbortController();
       try {
-        const next = await kuloRest.getActiveSideQuestion(pollTopicId, controller.signal);
-        if (!alive || generationRef.current !== gen) return;
+        const next = await kuloRest.getActiveSideQuestion(pollTopicId, ac.signal);
+        if (!active()) return;
         if (!next || next.record.id !== pollSideId) {
-          applySideQuestion(null);
-          setOpen(false);
-          return;
+          ctrl.applyView(null);
+          return ctrl.patch({ open: false });
         }
-        applySideQuestion(next);
-        if (isSideQuestionAwaitingReply(next)) {
-          scheduleNext(next.live.busy || next.live.queuedCount > 0 ? ACTIVE_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS);
-        }
+        ctrl.applyView(next);
+        if (isSideQuestionAwaitingReply(next)) schedule(next.live.busy || next.live.queuedCount > 0 ? 650 : 1000);
       } catch {
-        // Ignore transient poll cancellations or disconnects; retry on next tick if still alive.
-        if (alive && generationRef.current === gen) scheduleNext(IDLE_POLL_INTERVAL_MS);
+        if (active()) schedule(1000);
       }
     };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState !== "hidden") scheduleNext(0);
-      else if (timer !== undefined) { window.clearTimeout(timer); timer = undefined; }
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    scheduleNext(ACTIVE_POLL_INTERVAL_MS);
-
+    const unbind = listenAll([[document, "visibilitychange", () => (document.visibilityState !== "hidden" ? schedule(0) : clearTimeout(timer))]]);
+    schedule(650);
     return () => {
       alive = false;
-      if (timer !== undefined) window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      controller?.abort();
+      clearTimeout(timer);
+      unbind();
+      ac?.abort();
     };
-  }, [open, params.connected, awaitingReply, pollTopicId, pollSideId, applySideQuestion]);
+  }, [st.open, params.connected, awaitingReply, pollTopicId, pollSideId, ctrl]);
 
-  return {
-    open,
-    sideQuestion,
-    loading,
-    submitting,
-    error,
-    awaitingReply,
-    openFromBtw,
-    openFromSelection,
-    sendMessage,
-    hideDrawer,
-    closeAndDiscard,
-  };
+  return { ...st, awaitingReply, ...ctrl.api };
 }

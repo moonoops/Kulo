@@ -1,213 +1,157 @@
+import { isValidElement } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { ClientToHubMessage, HubToClientMessage, TicketCardView } from "@kulo/protocol";
+import type { ClientToHubMessage as C2H, TicketCardView as Card } from "@kulo/protocol";
+import { renderWithHooks as renderH, resetReactHarness as resetH } from "../test/helpers/react-harness";
+import { makeTicket, makeTopic, mockFetchRoutes } from "../test/helpers/fixtures";
 import { PUSH_CONFIG_UPDATED_EVENT } from "./features/settings/apns-api";
 import { useKuloHubConnection } from "./kulo-api";
 
-const hooks = vi.hoisted(() => ({
-  cells: [] as unknown[], cursor: 0, mounted: false,
-  effects: [] as (() => void | (() => void))[], cleanups: [] as (() => void)[],
-}));
-vi.mock("react", async (original) => ({
-  ...await original<typeof import("react")>(),
-  useState(initial: unknown) {
-    const index = hooks.cursor++;
-    if (!(index in hooks.cells)) hooks.cells[index] = typeof initial === "function" ? initial() : initial;
-    return [hooks.cells[index], (next: unknown) => {
-      hooks.cells[index] = typeof next === "function" ? next(hooks.cells[index]) : next;
-    }];
-  },
-  useRef(initial: unknown) {
-    const index = hooks.cursor++;
-    return hooks.cells[index] ??= { current: initial };
-  },
-  useCallback: (callback: unknown) => callback,
-  useEffect(effect: () => void | (() => void)) { if (!hooks.mounted) hooks.effects.push(effect); },
-}));
-vi.mock("./features/chat/reliable-outbox-storage", async (original) => {
-  const storage = await original<typeof import("./features/chat/reliable-outbox-storage")>();
-  return { ...storage, createIndexedDbOutboxStorage: storage.createMemoryOutboxStorage };
+void isValidElement;
+vi.mock("react", async (orig) => {
+  const { mockReactModule } = await import("../test/helpers/react-harness");
+  return mockReactModule(await orig<typeof import("react")>());
 });
-
-function render() {
-  hooks.cursor = 0;
-  const value = useKuloHubConnection();
-  hooks.mounted = true;
-  for (const effect of hooks.effects.splice(0)) {
-    const cleanup = effect();
-    if (cleanup) hooks.cleanups.push(cleanup);
-  }
-  return value;
-}
-
-class TestSocket {
-  static readonly OPEN = 1;
-  static readonly connections: TestSocket[] = [];
+vi.mock("./features/chat/reliable-outbox-storage", async (orig) => {
+  const s = await orig<typeof import("./features/chat/reliable-outbox-storage")>();
+  return { ...s, createIndexedDbOutboxStorage: s.createMemoryOutboxStorage };
+});
+class WS {
+  static OPEN = 1;
+  static list: WS[] = [];
   readyState = 0;
   onopen?: () => void;
   onclose?: () => void;
-  onmessage?: (event: { data: string }) => void;
-  readonly sent: ClientToHubMessage[] = [];
-  constructor(readonly url: string) { TestSocket.connections.push(this); }
-  open() { this.readyState = TestSocket.OPEN; this.onopen?.(); }
-  receive(frame: HubToClientMessage) { this.onmessage?.({ data: JSON.stringify(frame) }); }
-  send(data: string) { this.sent.push(JSON.parse(data)); }
-  close() { this.readyState = 3; this.onclose?.(); }
+  onmessage?: (e: { data: string }) => void;
+  sent: C2H[] = [];
+  constructor(public url: string) { WS.list.push(this); }
+  open() {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+  rx(...fs: unknown[]) { fs.forEach((f) => this.onmessage?.({ data: JSON.stringify(f) })); }
+  send(d: string) { this.sent.push(JSON.parse(d)); }
+  close() {
+    this.readyState = 3;
+    this.onclose?.();
+  }
 }
-
-const card = (id: string, updatedAt: number): TicketCardView => ({
-  id, title: `revision ${updatedAt}`, role: "coder", roleLabel: "Worker", status: "running",
-  envId: "local", workspaceDir: "/test", createdAt: 1, updatedAt,
-});
+const [TS, SS] = ["topic.select", "state.sync"] as const;
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const adv = (n: number) => vi.advanceTimersByTimeAsync(n);
+const ren = () => renderH(() => useKuloHubConnection());
+const has = (o: Record<string, unknown>) => expect(ren()).toMatchObject(o);
+const at = (activeTopicId: string, x = {}) => has({ activeTopicId, ...x });
+const sel = (...ids: string[]) => ids.forEach((id) => ren().selectTopic(id));
+const qp = (w: WS, k: string) => new URL(w.url).searchParams.get(k);
+const card = (id: string, updatedAt: number) => makeTicket({ id, updatedAt, title: `r${updatedAt}` });
 const slots = { max: 3, used: 1, queuedCount: 0 };
-const snapshot = (tickets: TicketCardView[], ticketRevision?: number): Extract<HubToClientMessage, { type: "hub.snapshot" }> => ({
-  type: "hub.snapshot", tickets, ticketRevision, slots, activeTopicId: "root", messages: [], topics: [], envs: [],
-  live: { busy: false, activeTools: [], queuedCount: 0 }, deliveryIdentity: { hubId: "test", principalId: "local" },
+const live = (busy = false, queuedCount = 0) => ({ busy, activeTools: [], queuedCount });
+const topics = ["root", "A", "B"].map((id, conversationId) => makeTopic({ id, conversationId, title: id }));
+const msg = (id: number) => ({ id, text: `m${id}`, role: "user" as const });
+const F = (t: string, x: Record<string, unknown>) => ({ type: `hub.${t}`, ...x });
+const snap = (tickets: Card[], ticketRevision?: number, x = {}) => F("snapshot", {
+  tickets, ticketRevision, slots, activeTopicId: "root", messages: [], topics: [], envs: [],
+  live: live(), deliveryIdentity: { hubId: "t", principalId: "l" }, ...x,
 });
-const delta = (previousRevision: number, upsert: TicketCardView[], removed: string[] = []): HubToClientMessage => ({
-  type: "hub.ticket_delta", previousRevision, ticketRevision: previousRevision + 1, upsert, removed, slots,
-});
-
+const vs = (selectionVersion: number, activeTopicId = "root", x = {}) => snap([], undefined, { topics, supportsPing: true, selectionVersion, activeTopicId, ...x });
+const dlt = (p: number, upsert: Card[], removed: string[] = []) => F("ticket_delta", { previousRevision: p, ticketRevision: p + 1, upsert, removed, slots });
+const ms = (topicId: string, id: number, v?: number) => F("messages", { topicId, messages: [msg(id)], ...(v !== undefined ? { selectionVersion: v } : {}) });
+const ak = (action: string, requestId?: string, topicId?: string) => F("ack", { action, requestId, ...(topicId ? { topicId } : {}) });
+const ofT = <K extends C2H["type"]>(w: WS, t: K) => w.sent.filter((f): f is Extract<C2H, { type: K }> => f.type === t);
+const reconn = async (ws: WS, idx: number, open = true, before?: () => void) => {
+  ws.close();
+  before?.();
+  await adv(1500);
+  const next = WS.list[idx]!;
+  if (open) next.open();
+  return next;
+};
+const tickHb = async (ws: WS, kind: "client.ping" | "state.sync") => {
+  await adv(20_000);
+  const hb = ws.sent.at(-1);
+  expect(hb?.type).toBe(kind);
+  if (hb?.type === kind) ws.rx(ak(hb.type, hb.requestId));
+};
 afterEach(() => {
-  for (const cleanup of hooks.cleanups.splice(0)) cleanup();
-  hooks.mounted = false;
-  hooks.cells.length = 0;
-  TestSocket.connections.length = 0;
+  resetH();
+  WS.list.length = 0;
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
-
-async function mountConnection() {
+async function mount() {
   vi.useFakeTimers();
-  vi.stubGlobal("WebSocket", TestSocket);
-  vi.stubGlobal("window", Object.assign(new EventTarget(), { location: new URL("http://localhost") }));
-  vi.stubGlobal("document", new EventTarget());
-  vi.stubGlobal("navigator", { onLine: true });
-  vi.stubGlobal("localStorage", { getItem: () => null, setItem() {} });
-  vi.stubGlobal("fetch", async (url: string) => ({
-    ok: true, json: async () => url === "/api/providers" ? { providers: [] } : url === "/api/media/session" ? { expiresAt: Date.now() + 300_000 } : null,
-  }));
-  render();
-  await vi.advanceTimersByTimeAsync(0);
-  return TestSocket.connections[0]!;
+  for (const [k, v] of Object.entries({
+    WebSocket: WS, window: Object.assign(new EventTarget(), { location: new URL("http://localhost") }),
+    document: new EventTarget(), navigator: { onLine: true }, localStorage: { getItem: () => null, setItem() {} },
+  })) vi.stubGlobal(k, v);
+  mockFetchRoutes({ "/api/providers": { providers: [] }, "/api/media/session": { expiresAt: Date.now() + 3e5 } });
+  ren();
+  await adv(0);
+  WS.list[0]!.open();
+  return WS.list[0]!;
 }
 
-it("delivers push configuration updates from the active Hub socket, with or without a timestamp", async () => {
-  const socket = await mountConnection();
-  socket.open();
-  const updated = vi.fn();
-  window.addEventListener(PUSH_CONFIG_UPDATED_EVENT, updated);
-  for (const updatedAt of [1234, undefined]) {
-    socket.onmessage?.({ data: JSON.stringify({ type: "hub.push_config_updated", updatedAt }) });
-  }
-  expect(updated.mock.calls.map(([event]) => event.detail)).toEqual([{ updatedAt: 1234 }, { updatedAt: undefined }]);
+it("push updates, delta gaps, reconnects, legacy boards", async () => {
+  const ws = await mount();
+  const up = vi.fn();
+  window.addEventListener(PUSH_CONFIG_UPDATED_EVENT, up);
+  for (const updatedAt of [1234, undefined]) ws.rx(F("push_config_updated", { updatedAt }));
+  eq([qp(ws, "ticketDeltas"), up.mock.calls.map(([e]) => e.detail)], ["1", [{ updatedAt: 1234 }, { updatedAt: undefined }]]);
+  const [a, b, ed] = [card("A", 1), card("B", 2), card("A", 3)];
+  ws.rx(snap([a], 10), dlt(10, [b]));
+  eq(ren().tickets, [b, a]);
+  ws.rx(dlt(11, [ed], ["B"]));
+  const before = ren().tickets;
+  ws.rx(dlt(11, [b]), dlt(13, [b]), dlt(14, [a]));
+  const syncs = ofT(ws, SS);
+  eq([before, ren().tickets === before, syncs.length], [[ed], true, 1]);
+  ws.rx(snap([b], 15), ak(SS, syncs[0]!.requestId), dlt(15, [ed]));
+  eq(ren().tickets, [ed, b]);
+  const w2 = await reconn(ws, 1, true, () => expect(ren().ticketsLoaded).toBe(false));
+  w2.rx(snap([a], 1), dlt(1, [b], ["A"]));
+  eq([ren().tickets, ren().ticketsLoaded, w2.sent], [[b], true, []]);
+  const leg = await reconn(w2, 2);
+  leg.rx(snap([a]), F("tickets", { tickets: [ed, b], slots: { ...slots, used: 2 } }));
+  eq([ren().tickets, ren().slots, leg.sent], [[ed, b], { ...slots, used: 2 }, []]);
 });
 
-it("recovers a missing ticket revision once, resumes deltas after sync and reconnect, and accepts legacy full boards", async () => {
-  const first = await mountConnection();
-  expect(new URL(first.url).searchParams.get("ticketDeltas")).toBe("1");
-  first.open();
-  const a = card("A", 1), b = card("B", 2), edited = card("A", 3);
-  first.receive(snapshot([a], 10));
-  first.receive(delta(10, [b]));
-  expect(render().tickets).toEqual([b, a]);
-  first.receive(delta(11, [edited], ["B"]));
-  const beforeGap = render().tickets;
-  expect(beforeGap).toEqual([edited]);
-  first.receive(delta(11, [b]));
-  expect(render().tickets).toBe(beforeGap);
-
-  first.receive(delta(13, [b]));
-  first.receive(delta(14, [a]));
-  expect(render().tickets).toBe(beforeGap);
-  const requests = first.sent.filter(frame => frame.type === "state.sync");
-  expect(requests).toHaveLength(1);
-  first.receive(snapshot([b], 15));
-  first.receive({ type: "hub.ack", action: "state.sync", requestId: requests[0]!.requestId });
-  first.receive(delta(15, [edited]));
-  expect(render().tickets).toEqual([edited, b]);
-
-  first.close();
-  expect(render().ticketsLoaded).toBe(false);
-  await vi.advanceTimersByTimeAsync(1500);
-  const reconnected = TestSocket.connections[1]!;
-  reconnected.open();
-  reconnected.receive(snapshot([a], 1));
-  reconnected.receive(delta(1, [b], ["A"]));
-  expect(render()).toMatchObject({ tickets: [b], ticketsLoaded: true });
-  expect(reconnected.sent).toEqual([]);
-
-  reconnected.close();
-  await vi.advanceTimersByTimeAsync(1500);
-  const legacy = TestSocket.connections[2]!;
-  legacy.open();
-  legacy.receive(snapshot([a]));
-  legacy.receive({ type: "hub.tickets", tickets: [edited, b], slots: { ...slots, used: 2 } });
-  expect(render()).toMatchObject({ tickets: [edited, b], slots: { ...slots, used: 2 } });
-  expect(legacy.sent).toEqual([]);
-});
-
-const topics = ["root", "A", "B"].map((id, conversationId) => ({ id, conversationId, title: id, createdAt: 1, updatedAt: 1 }));
-const message = (id: number, text: string) => ({ id, text, role: "user" as const });
-
-it("keeps the latest choice through the handshake, returning to the same topic, and reconnecting", async () => {
-  const first = await mountConnection();
-  first.open();
-  expect(render()).toMatchObject({ connected: true, subscriptionsReady: false });
-  render().selectTopic("A");
-  render().selectTopic("B");
-  expect(first.sent).toEqual([]);
-  first.receive({ ...snapshot([]), topics, selectionVersion: 0, supportsPing: true, messages: [message(1, "old root")] });
-  expect(render()).toMatchObject({ subscriptionsReady: true, activeTopicId: "B", messages: [] });
-  expect(first.sent).toEqual([{ type: "topic.select", topicId: "B", selectionVersion: 2, requestId: "select:2" }]);
-  first.receive({ type: "hub.messages", topicId: "B", selectionVersion: 2, messages: [message(2, "first visit")] });
-  expect(render().messages).toEqual([message(2, "first visit")]);
-
-  render().selectTopic("A");
-  render().selectTopic("B");
-  first.receive({ type: "hub.messages", topicId: "B", messages: [message(3, "previous subscription")] });
-  first.receive({ type: "hub.live", topicId: "B", live: { busy: true, activeTools: [], queuedCount: 1 } });
-  first.receive({ ...snapshot([]), activeTopicId: "A", topics, selectionVersion: 3, supportsPing: true, messages: [message(4, "late A")] });
-  first.receive({ type: "hub.messages", topicId: "B", selectionVersion: 2, messages: [message(5, "late B")] });
-  expect(render()).toMatchObject({ activeTopicId: "B", messages: [], live: { busy: false } });
-  first.receive({ type: "hub.messages", topicId: "B", selectionVersion: 4, messages: [message(6, "latest B")] });
-  expect(render().messages).toEqual([message(6, "latest B")]);
-  await vi.advanceTimersByTimeAsync(20_000);
-  const ping = first.sent.at(-1);
-  expect(ping?.type).toBe("client.ping");
-  if (ping?.type === "client.ping") first.receive({ type: "hub.ack", action: ping.type, requestId: ping.requestId });
-  expect(first.sent.some(frame => frame.type === "state.sync")).toBe(false);
-
-  first.close();
-  render().selectTopic("A");
-  expect(render().subscriptionsReady).toBe(false);
-  await vi.advanceTimersByTimeAsync(1500);
-  const next = TestSocket.connections[1]!;
-  expect(new URL(next.url).searchParams.get("topic")).toBe("A");
-  expect(new URL(next.url).searchParams.get("selectionVersion")).toBe("5");
+it("versioned topic selection, ping, and reconnect", async () => {
+  const ws = await mount();
+  has({ connected: true, subscriptionsReady: false });
+  sel("A", "B");
+  eq(ws.sent, []);
+  ws.rx(vs(0, "root", { messages: [msg(1)] }));
+  at("B", { subscriptionsReady: true, messages: [] });
+  eq(ws.sent, [{ type: TS, topicId: "B", selectionVersion: 2, requestId: "select:2" }]);
+  ws.rx(ms("B", 2, 2));
+  eq(ren().messages, [msg(2)]);
+  sel("A", "B");
+  ws.rx(ms("B", 3), F("live", { topicId: "B", live: live(true, 1) }), vs(3, "A", { messages: [msg(4)] }), ms("B", 5, 2));
+  at("B", { messages: [], live: { busy: false } });
+  ws.rx(ms("B", 6, 4));
+  eq(ren().messages, [msg(6)]);
+  await tickHb(ws, "client.ping");
+  expect(ofT(ws, SS)).toHaveLength(0);
+  const next = await reconn(ws, 1, false, () => {
+    sel("A");
+    expect(ren().subscriptionsReady).toBe(false);
+  });
+  eq([qp(next, "topic"), qp(next, "selectionVersion")], ["A", "5"]);
   next.open();
-  next.receive({ ...snapshot([]), topics, activeTopicId: "A", selectionVersion: 5, supportsPing: true, messages: [message(7, "restored A")] });
-  first.receive({ ...snapshot([]), activeTopicId: "B", selectionVersion: 4 });
-  expect(render()).toMatchObject({ subscriptionsReady: true, activeTopicId: "A", messages: [message(7, "restored A")] });
+  next.rx(vs(5, "A", { messages: [msg(7)] }));
+  ws.rx(vs(4, "B"));
+  at("A", { subscriptionsReady: true, messages: [msg(7)] });
 });
 
-it("reasserts the active topic and uses the existing sync heartbeat with a legacy Hub", async () => {
-  const legacy = await mountConnection();
-  legacy.open();
-  legacy.receive({ ...snapshot([]), topics });
-  render().selectTopic("A");
-  render().selectTopic("B");
-  legacy.receive({ type: "hub.messages", topicId: "B", messages: [message(1, "selected")] });
-  legacy.receive({ type: "hub.messages", topicId: "A", messages: [message(2, "superseded")] });
-  legacy.receive({ type: "hub.ack", action: "topic.select", topicId: "A", requestId: "select:1" });
-  expect(legacy.sent.filter(frame => frame.type === "topic.select").map(frame => frame.topicId)).toEqual(["A", "B", "B"]);
-  expect(render()).toMatchObject({ activeTopicId: "B", messages: [message(1, "selected")] });
-
-  await vi.advanceTimersByTimeAsync(20_000);
-  const heartbeat = legacy.sent.at(-1);
-  expect(heartbeat?.type).toBe("state.sync");
-  if (heartbeat?.type === "state.sync") legacy.receive({ type: "hub.ack", action: heartbeat.type, requestId: heartbeat.requestId });
-  render().selectTopic("removed");
-  legacy.receive({ type: "hub.error", action: "topic.select", topicId: "removed", requestId: "select:3", code: "topic_not_found", message: "会话不存在。" });
-  expect(render().activeTopicId).toBe("root");
-  expect(legacy.sent.at(-1)).toMatchObject({ type: "topic.select", topicId: "root" });
+it("legacy topic reassert, state.sync heartbeat, fallback", async () => {
+  const leg = await mount();
+  leg.rx(snap([], undefined, { topics }));
+  sel("A", "B");
+  leg.rx(ms("B", 1), ms("A", 2), ak(TS, "select:1", "A"));
+  eq(ofT(leg, TS).map((f) => f.topicId), ["A", "B", "B"]);
+  at("B", { messages: [msg(1)] });
+  await tickHb(leg, SS);
+  sel("removed");
+  leg.rx(F("error", { action: TS, topicId: "removed", requestId: "select:3", code: "topic_not_found", message: "missing" }));
+  eq([ren().activeTopicId, leg.sent.at(-1)], ["root", expect.objectContaining({ type: TS, topicId: "root" })]);
 });

@@ -1,5 +1,4 @@
 @reference "../../kulo.css";
-
 .kulo-voice-message { display: flex; flex-direction: column; align-items: flex-end; max-width: 100%; width: fit-content; gap: var(--kulo-space-1); }
 .kulo-voice-row { display: flex; align-items: center; justify-content: flex-end; gap: var(--kulo-space-1); max-width: 100%; }
 .kulo-voice-surface { position: relative; width: var(--voice-width, 120px); max-width: 260px; min-width: 0; flex-shrink: 1; }
@@ -9,21 +8,16 @@
 .kulo-voice-sound > svg { width: 24px; height: 24px; }
 .kulo-voice-progress { position: absolute; inset-inline: 14px; bottom: 5px; width: auto; pointer-events: none; }
 .kulo-voice-options-anchor { display: inline-flex; flex-shrink: 0; opacity: 0; transition: opacity 100ms ease-out; }
-.kulo-voice-message:hover .kulo-voice-options-anchor,
-.kulo-voice-message:focus-within .kulo-voice-options-anchor,
-.kulo-voice-message[data-options-open] .kulo-voice-options-anchor { opacity: 1; }
+.kulo-voice-message:is(:hover, :focus-within, [data-options-open]) .kulo-voice-options-anchor { opacity: 1; }
 .kulo-voice-options { width: 240px; max-width: calc(100vw - 32px); }
 .kulo-voice-position { display: flex; justify-content: space-between; gap: var(--kulo-space-3); margin-bottom: var(--kulo-space-2); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); color: var(--muted); font-variant-numeric: tabular-nums; }
 .kulo-voice-download { display: inline-flex; align-items: center; padding: var(--kulo-space-2) 0; font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); }
 .kulo-voice-transcript { @apply scrollbar; margin: var(--kulo-space-2) 0 0; max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); }
 .kulo-voice-status { font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); color: var(--muted); padding-inline: var(--kulo-space-1); }
 .kulo-voice-failure { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: var(--kulo-space-1); max-width: 260px; color: var(--muted); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); }
-
 @media (hover: none), (pointer: coarse) { .kulo-voice-options-anchor { opacity: 1; } }
 @media (pointer: coarse) {
-  .kulo-voice-options-trigger,
-  .kulo-voice-failure .button,
-  .kulo-voice-download { min-height: 44px; min-width: 44px; }
+  .kulo-voice-options-trigger, .kulo-voice-failure .button, .kulo-voice-download { min-height: 44px; min-width: 44px; }
   .kulo-voice-seek { min-height: 44px; align-content: center; }
   .kulo-voice-seek .slider__track::before { content: ""; position: absolute; inset: -12px 0; }
 }

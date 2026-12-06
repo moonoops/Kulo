@@ -1,147 +1,44 @@
-import { isValidElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
+import { isValidElement, type ComponentProps as CP } from "react";
 import { Button, toast } from "@heroui/react";
-import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { describeLocalizedKuloError } from "../../kulo-error";
-import { setLanguage } from "../../kulo-i18n";
-import { KuloTurnErrorCard } from "./turn-error-card";
+import { renderToStaticMarkup as ssr } from "react-dom/server";
+import { afterEach, expect, it, vi } from "vitest";
+import { findElements as els, renderWithHooks as renderH, requireButtonByLabel as reqBtn, resetReactHarness as resetH } from "../../../test/helpers/react-harness";
+import { describeLocalizedKuloError as dErr } from "../../kulo-error";
+import { setLanguage as setLang } from "../../kulo-i18n";
+import { KuloTurnErrorCard as Card } from "./turn-error-card";
 
-const hooks = vi.hoisted(() => ({ state: false }));
-
-vi.mock("react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("react")>();
-  return {
-    ...actual,
-    useState: (initial: unknown) => [
-      hooks.state ?? initial,
-      (next: unknown) => {
-        hooks.state = Boolean(next);
-      },
-    ],
-    useCallback: (fn: unknown) => fn,
-    useSyncExternalStore: (_sub: unknown, getSnapshot: () => unknown) => getSnapshot(),
-  };
+void isValidElement;
+vi.mock("react", async (orig) => {
+  const { mockReactModule } = await import("../../../test/helpers/react-harness");
+  return mockReactModule(await orig<typeof import("react")>());
 });
-
-function findButtons(tree: ReactNode): ReactElement<ComponentProps<typeof Button>>[] {
-  const out: ReactElement<ComponentProps<typeof Button>>[] = [];
-  const visit = (node: ReactNode) => {
-    if (Array.isArray(node)) {
-      for (const item of node) visit(item);
-      return;
-    }
-    if (!isValidElement<{ children?: ReactNode }>(node)) return;
-    if (node.type === Button) out.push(node as ReactElement<ComponentProps<typeof Button>>);
-    visit(node.props.children);
-  };
-  visit(tree);
-  return out;
-}
-
 afterEach(() => {
-  hooks.state = false;
-  setLanguage("zh-CN");
+  resetH();
+  setLang("zh-CN");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+const base = () => ({ modelId: "gemini-4-neon", retrying: false, onRetry: vi.fn(), onOpenModelSettings: vi.fn(), onDismiss: vi.fn() });
 
-describe("KuloTurnErrorCard safe clipboard copy and ACP recovery actions", () => {
-  it("catches rejected clipboard writes and surfaces a danger toast instead of throwing", async () => {
-    const dangerSpy = vi.spyOn(toast, "danger").mockImplementation(() => "toast-1");
-    vi.stubGlobal("navigator", {
-      clipboard: {
-        writeText: vi.fn(() => Promise.reject(new Error("Clipboard permission denied"))),
-      },
-    });
-
-    const descriptor = describeLocalizedKuloError({
-      reason: "model_error",
-      detail: "502 Bad Gateway from upstream provider",
-    });
-
-    const tree = KuloTurnErrorCard({
-      descriptor,
-      modelId: "gemini-4-neon",
-      retrying: false,
-      onRetry: vi.fn(),
-      onOpenModelSettings: vi.fn(),
-      onDismiss: vi.fn(),
-    });
-
-    const copyButton = findButtons(tree).find((button) =>
-      Array.isArray(button.props.children) && button.props.children.includes("复制"),
-    );
-    expect(copyButton).toBeDefined();
-
-    copyButton!.props.onPress?.({} as never);
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(dangerSpy).toHaveBeenCalledWith("复制失败，请选择文字复制");
-  });
-
-  it("shows a danger toast when clipboard API is unavailable", () => {
-    setLanguage("en");
-    const dangerSpy = vi.spyOn(toast, "danger").mockImplementation(() => "toast-2");
-    vi.stubGlobal("navigator", {});
-
-    const descriptor = describeLocalizedKuloError({
-      reason: "main_brain_offline",
-      detail: "No online Antigravity device.",
-      rawMessage: "ECONNREFUSED 127.0.0.1:4190",
-    });
-
-    const tree = KuloTurnErrorCard({
-      descriptor,
-      retrying: false,
-      onRetry: vi.fn(),
-      onOpenModelSettings: vi.fn(),
-      onDismiss: vi.fn(),
-    });
-
-    const copyButton = findButtons(tree).find((button) =>
-      Array.isArray(button.props.children) && button.props.children.includes("Copy"),
-    );
-    expect(copyButton).toBeDefined();
-    copyButton!.props.onPress?.({} as never);
-    expect(dangerSpy).toHaveBeenCalledWith("Copy failed. Select the text to copy it.");
-  });
-
-  it("shows Retry and Open Model Settings for quota failures, and hides Retry for isolation failures", () => {
-    const quota = describeLocalizedKuloError({
-      reason: "main_brain_quota",
-      detail: "订阅额度暂时用完。",
-    });
-    const quotaHtml = renderToStaticMarkup(
-      <KuloTurnErrorCard
-        descriptor={quota}
-        modelId="gemini-4-neon"
-        retrying={false}
-        onRetry={() => {}}
-        onOpenModelSettings={() => {}}
-        onDismiss={() => {}}
-      />,
-    );
-    expect(quotaHtml).toContain("重试");
-    expect(quotaHtml).toContain("前往模型设置");
-    expect(quotaHtml).not.toContain("查看原始诊断信息");
-
-    const isolation = describeLocalizedKuloError({
-      reason: "main_brain_isolation",
-      detail: "安全隔离校验未通过。",
-    });
-    const isolationHtml = renderToStaticMarkup(
-      <KuloTurnErrorCard
-        descriptor={isolation}
-        modelId="gemini-4-neon"
-        retrying={false}
-        onRetry={() => {}}
-        onOpenModelSettings={() => {}}
-        onDismiss={() => {}}
-      />,
-    );
-    expect(isolationHtml).not.toContain(">重试<");
-    expect(isolationHtml).toContain("前往模型设置");
-    expect(isolationHtml).not.toContain("查看原始诊断信息");
-  });
+it.each([
+  ["zh-CN" as const, "复制", "复制失败，请选择文字复制", { reason: "model_error", detail: "502" }, { clipboard: { writeText: vi.fn(() => Promise.reject(new Error("denied"))) } }],
+  ["en" as const, "Copy", "Copy failed. Select the text to copy it.", { reason: "main_brain_offline", detail: "Offline.", rawMessage: "ECONNREFUSED" }, {}],
+])("danger toast on clipboard failure (%s)", async (lang, label, msg, err, nav) => {
+  setLang(lang);
+  const danger = vi.spyOn(toast, "danger").mockImplementation(() => "t");
+  vi.stubGlobal("navigator", nav);
+  const tree = renderH(() => Card({ ...base(), descriptor: dErr(err) }));
+  const btn = reqBtn(tree, new RegExp(label), Button) as ReturnType<typeof els<CP<typeof Button>>>[number];
+  btn.props.onPress?.({} as never);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(danger).toHaveBeenCalledWith(msg);
 });
+
+it.each([["main_brain_quota", "额度用完。", true], ["main_brain_isolation", "安全隔离未通过。", false]])(
+  "ACP recovery actions for %s",
+  (reason, detail, hasRetry) => {
+    const html = ssr(<Card {...base()} descriptor={dErr({ reason, detail })} />);
+    expect([html.includes(">重试<"), html.includes("前往模型设置"), html.includes("查看原始诊断信息")]).toEqual([hasRetry, true, false]);
+  },
+);

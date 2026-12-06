@@ -1,0 +1,477 @@
+import {
+  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  type MutableRefObject, type RefObject, type SetStateAction,
+} from "react";
+import { toast } from "@heroui/react";
+import {
+  parseStandaloneDeviceInvitation, type ChatReplyReference, type ConversationMessageWindow,
+  type KuloLanguage, type LiveStreamState, type TopicSummary, type UiCardSnapshot, type UiValues,
+} from "@kulo/protocol";
+import { kuloRest } from "../../kulo-api";
+import { useTopicAttachments, type DraftAttachment } from "../../kulo-composer";
+import { describeLocalizedKuloError } from "../../kulo-error";
+import { translate as t } from "../../kulo-i18n";
+import { mergeChatSubmissions, splitChatTimeline, submissionKey, type PendingSubmissionBackup } from "../chat/chat-submissions";
+import type { ConversationDestination } from "../chat/conversation-files-button";
+import { mergeLocatedMessages, visibleMessageId } from "../chat/conversation-navigation";
+import { buildConversationTurns } from "../chat/conversation-outline-model";
+import { useDeliveryStatusClock } from "../chat/delivery-status";
+import { useLiveResponseEntryMotion, useMessageEntryMotion } from "../chat/message-motion";
+import { consumedOutboxReceipts, outboxSubmissions } from "../chat/outbox-submissions";
+import { restoreReplyDraft, type ReplyDrafts } from "../chat/reply-reference";
+import { mergeResponseMessages } from "../chat/response-messages";
+import { computeChatScrollState, useChatAutoScroll } from "../chat/use-chat-autoscroll";
+import { useChatDeviceJoin } from "../chat/use-chat-device-join";
+import { useSideQuestion } from "../chat/use-side-question";
+import { useTargetDeviceSelection } from "../chat/use-target-device-selection";
+import { cardAdjustmentDraft } from "../genui/card-value-summary";
+import { hasBlockingOverlay } from "../shortcuts/shortcuts";
+import { composerDraftKey, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-navigation";
+import { TopicDraftStore } from "../topics/topic-drafts";
+import { errMsg, focusRef, readStoredPref, writeStoredPref, type HubConnection, type ShellNavState } from "./use-workbench-state";
+
+export function focusComposerIfUnblocked(composerRef: RefObject<HTMLTextAreaElement | null>): void {
+  if (typeof document === "undefined" || hasBlockingOverlay(document)) return;
+  requestAnimationFrame(() => {
+    if (!hasBlockingOverlay(document)) composerRef.current?.focus({ preventScroll: true });
+  });
+}
+
+interface NavState { win?: ConversationMessageWindow; loading: boolean; locating: boolean; jump?: ConversationDestination }
+const toastErr = (zh: string, en: string) => (e: unknown) => { toast.danger(errMsg(e, zh, en)); };
+
+export function useConversationState(
+  hub: HubConnection,
+  sh: ShellNavState & {
+    language: KuloLanguage; agentName: string; currentModelId?: string; actionError: string | null;
+    projectedTicketId?: string; composerRef: RefObject<HTMLTextAreaElement | null>;
+    chatScrollRef: RefObject<HTMLDivElement | null>; returnChatScrollRef: MutableRefObject<TaskChatReturn | null>;
+  },
+  ws: { module: string; bumpEpoch: () => void; runGuarded: (action: () => void, onCancelled?: () => void) => void },
+) {
+  const { connected, deliveryScope: scope, topics: persistedTopics, setTopics, projects, outboxRecords: outbox } = hub;
+  const { settingsMode: mode, settingsDirty: dirty, projectedTicketId: pid, composerRef, chatScrollRef: scrollRef, returnChatScrollRef: retRef, setActionError, leaveToChat } = sh;
+  const [nav, setNav] = useState<NavState>({ loading: false, locating: false });
+  const [dismissed, setDismissed] = useState<string[]>(() => readStoredPref("kulo:dismissed-failures", []));
+  const [retryingTurn, setRetryingTurn] = useState(false);
+  const [draftRev, setDraftRev] = useState(0);
+  const [replyDrafts, setReplyDrafts] = useState<ReplyDrafts>({});
+  const [showToBottom, setShowToBottom] = useState(false);
+
+  const navReq = useRef<AbortController | null>(null);
+  const editRevRef = useRef(0);
+  const editSubRef = useRef(new Map<string, { id: string; sequence: number; scope: string }>());
+  const chatNavRef = useRef(false);
+  const skipAnchorRef = useRef(false);
+  const nearBottomRef = useRef(true);
+  const scrollLatestRef = useRef(false);
+  const rt = useRef({
+    timer: undefined as ReturnType<typeof setTimeout> | undefined, view: "", scope, firstScope: undefined as string | undefined,
+    drafts: {} as Record<string, string>, topics: [] as TopicSummary[], draftKey: "", canJoin: false, joinDraft: "",
+    prevRootConv: undefined as number | undefined, rotOutbox: new Set<string>(),
+  });
+  rt.current.scope = scope;
+  rt.current.firstScope ??= scope;
+
+  const clearNav = useCallback(() => {
+    navReq.current?.abort();
+    setNav({ loading: false, locating: false });
+  }, []);
+  const topicDrafts = useMemo(() => new TopicDraftStore({
+    create: ({ projectId, title, draft }) => kuloRest.createTopic(title, projectId, draft !== undefined ? { draft } : undefined),
+    onSaved: (_id, topic, sel) => {
+      if (rt.current.scope !== scope) return;
+      setTopics((cur) => [topic, ...cur.filter((i) => i.id !== topic.id)]);
+      if (sel) hub.selectTopic(topic.id);
+    },
+  }), [scope, hub.selectTopic, setTopics]);
+
+  const localTopics = useSyncExternalStore(topicDrafts.subscribe, topicDrafts.getSnapshot, topicDrafts.getSnapshot);
+  const activeId = localTopics.selected?.id ?? hub.activeTopicId;
+  const topics = useMemo(() => [...localTopics.topics, ...persistedTopics], [localTopics.topics, persistedTopics]);
+  rt.current.topics = topics;
+
+  const activeTopic = localTopics.selected ?? topics.find((i) => i.id === activeId) ?? topics.find((i) => i.master) ?? topics[0];
+  const convId = topics.find((i) => i.id === activeId)?.conversationId;
+  const rootConvId = topics.find((i) => i.id === "root")?.conversationId;
+  const mainTitle = t(`${sh.agentName} · 主会话`, `${sh.agentName} · Main chat`);
+  const activeTitle = activeTopic?.master ? mainTitle : activeTopic?.title || t(`与 ${sh.agentName} 对话`, `Chat with ${sh.agentName}`);
+
+  const historyWin = !localTopics.selected && nav.win?.topicId === activeId && (nav.win.conversationId === undefined || convId === undefined || nav.win.conversationId === convId) ? nav.win : undefined;
+  const viewingHistory = Boolean(historyWin);
+  const serverMsgs = localTopics.selected ? [] : historyWin ? historyWin.messages : hub.messages;
+  const live: LiveStreamState = localTopics.selected ? { busy: false, activeTools: [], queuedCount: 0 } : hub.live;
+  const canLoadHistory = !localTopics.selected && (historyWin ? historyWin.hasMore : hub.canLoadHistory);
+
+  const selectTopic = useCallback((id: string) => {
+    clearNav();
+    if (topicDrafts.isLocal(id)) topicDrafts.select(id);
+    else {
+      topicDrafts.leave();
+      hub.selectTopic(id);
+    }
+  }, [clearNav, topicDrafts, hub.selectTopic]);
+  const scopedKey = useCallback((key: string, sc = scope) => {
+    const resolved = key.startsWith("topic:") && sc === scope ? composerDraftKey(topicDrafts.draftTopicId(key.slice(6))) : key;
+    return sc && sc !== rt.current.firstScope ? `scope:${sc}:${resolved}` : resolved;
+  }, [scope, topicDrafts]);
+
+  const pendingSubs = useMemo(() => outboxSubmissions(outbox), [outbox]);
+  const messages = useMemo(() => mergeChatSubmissions(serverMsgs, viewingHistory ? [] : pendingSubs, activeId, convId), [serverMsgs, pendingSubs, activeId, convId, viewingHistory]);
+  const timeline = useMemo(() => splitChatTimeline(messages), [messages]);
+  const respMsgs = useMemo(() => mergeResponseMessages(timeline.transcript), [timeline.transcript]);
+  const lastPausedId = timeline.pending.findLast((i) => i.delivery === "paused")?.id;
+  const turns = useMemo(() => buildConversationTurns(messages), [messages, sh.language]);
+  const statusNow = useDeliveryStatusClock(pendingSubs, connected);
+
+  useEffect(() => {
+    const ids = consumedOutboxReceipts(outbox, serverMsgs, activeId, convId);
+    if (ids.length) void hub.removeAcceptedWs(ids, outbox[0]!.scope).catch(toastErr("无法保存消息确认", "Could not save the message receipt"));
+  }, [outbox, serverMsgs, activeId, convId, hub.removeAcceptedWs]);
+  useEffect(() => { if (mode || pid) topicDrafts.leave(); }, [mode, pid, topicDrafts]);
+  useEffect(() => {
+    const projIds = new Set(projects.filter((p) => !p.deletedAt).map((p) => p.id));
+    if (topics.length && topicDrafts.pruneMissingProjects(projIds)) selectTopic("root");
+    if (!topicDrafts.isLocal(activeId) && topics.length && !topics.some((i) => i.id === activeId && !i.deletedAt)) selectTopic("root");
+  }, [activeId, projects, topics, selectTopic, topicDrafts]);
+
+  const convDraftKey = composerDraftKey(activeId, pid);
+  const draftKey = scopedKey(convDraftKey);
+  rt.current.draftKey = draftKey;
+  const draft = rt.current.drafts[draftKey] ?? "";
+  const reply = replyDrafts[draftKey];
+  const setReply = useCallback((r: ChatReplyReference | undefined) => {
+    editRevRef.current++;
+    setReplyDrafts((c) => ({ ...c, [rt.current.draftKey]: r }));
+  }, []);
+  const setDrafts = useCallback((next: SetStateAction<Record<string, string>>) => {
+    const res = typeof next === "function" ? next(rt.current.drafts) : next;
+    if (res === rt.current.drafts) return;
+    rt.current.drafts = res;
+    setDraftRev((v) => v + 1);
+  }, []);
+  const inviteDraft = (v: string, k: string, ok: boolean) => ok && !editSubRef.current.has(k) && parseStandaloneDeviceInvitation(v) ? v : "";
+  const editDraft = (val: string, force: boolean) => {
+    const k = rt.current.draftKey;
+    editRevRef.current++;
+    if (!val) editSubRef.current.delete(k);
+    if (force) return setDrafts((c) => ({ ...c, [k]: val }));
+    rt.current.drafts = { ...rt.current.drafts, [k]: val };
+    if (inviteDraft(val, k, rt.current.canJoin) !== rt.current.joinDraft) setDraftRev((v) => v + 1);
+  };
+  const setCurrentDraft = useCallback((v: string) => editDraft(v, true), [setDrafts]);
+  const onDraftChange = useCallback((v: string) => editDraft(v, false), []);
+
+  const atts = useTopicAttachments();
+  const curAtts = atts.getAttachments(draftKey);
+  const canJoin = !mode && !pid && !reply && !curAtts.length;
+  rt.current.canJoin = canJoin;
+  const joinDraft = inviteDraft(draft, draftKey, canJoin);
+  rt.current.joinDraft = joinDraft;
+
+  const deviceJoin = useChatDeviceJoin({
+    enabled: canJoin && !editSubRef.current.has(draftKey), draftKey, draft: joinDraft,
+    onSource: (v) => { rt.current.firstScope ??= JSON.stringify([window.location.origin, v.hubId, v.currentDeviceId]); },
+    onConsume: (k, input) => setDrafts((d) => (d[k] === input ? { ...d, [k]: "" } : d)),
+    onJoined: (target) => {
+      leaveToChat();
+      selectTopic("root");
+      toast.success(t(`已连接到 ${target}`, `Connected to ${target}`));
+    },
+  });
+  const targetDevice = useTargetDeviceSelection({
+    activeTopicId: activeId, activeTopic, topics, setTopics, isLocalTopic: (id) => topicDrafts.isLocal(id),
+    patchTopicTarget: (id, targetDeviceId) => kuloRest.patchTopic(id, { targetDeviceId }), onError: (m) => { toast.danger(m); },
+  });
+  const sideQuestion = useSideQuestion({ activeTopicId: activeId, activeTopicConvId: convId, deliveryScope: scope, connected, topicDrafts });
+  const entryReady = Boolean(localTopics.selected) || hub.conversationLoaded;
+  const animMsg = useMessageEntryMotion(draftKey, messages, hub.newMessageIds, entryReady);
+  const animLive = useLiveResponseEntryMotion(draftKey, live, entryReady);
+  const replyTo = useCallback((r: ChatReplyReference) => {
+    setReply(r);
+    focusRef(composerRef);
+  }, [setReply, composerRef]);
+
+  rt.current.view = `${scope ?? ""}:${activeId}:${mode}:${ws.module}:${pid ?? ""}`;
+  useEffect(() => {
+    clearNav();
+    return () => {
+      navReq.current?.abort();
+      if (rt.current.timer) clearTimeout(rt.current.timer);
+    };
+  }, [scope, clearNav]);
+
+  useLayoutEffect(() => {
+    const j = nav.jump;
+    if (!j || j.topicId !== activeId || mode || pid) return;
+    const id = j.messageId === undefined ? undefined : visibleMessageId(timeline.transcript, respMsgs, j.messageId);
+    const sc = scrollRef.current;
+    const node = id === undefined ? undefined : sc?.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
+    if (!node) return;
+    nearBottomRef.current = false;
+    chatNavRef.current = true;
+    skipAnchorRef.current = true;
+    if (j.assetId) window.dispatchEvent(new CustomEvent("kulo:reveal-file", { detail: { assetId: j.assetId } }));
+    const frame = requestAnimationFrame(() => {
+      sc?.querySelectorAll("[data-message-located]").forEach((el) => el.removeAttribute("data-message-located"));
+      if (rt.current.timer) clearTimeout(rt.current.timer);
+      const asset = j.assetId ? [...node.querySelectorAll<HTMLElement>("[data-asset-id]")].find((el) => el.dataset.assetId === j.assetId) : undefined;
+      (asset ?? node).scrollIntoView({ block: "start", behavior: "auto" });
+      node.focus({ preventScroll: true });
+      node.dataset.messageLocated = "true";
+      rt.current.timer = setTimeout(() => node.removeAttribute("data-message-located"), 2600);
+      setShowToBottom(true);
+      setNav((c) => ({ ...c, jump: undefined }));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [nav.jump, activeId, mode, pid, timeline.transcript, respMsgs, scrollRef]);
+
+  useLayoutEffect(() => {
+    chatNavRef.current = false;
+    const res = resolveTaskChatReturn(retRef.current, activeId, Boolean(pid), mode);
+    retRef.current = res.captured;
+    const el = scrollRef.current;
+    if (!res.restore || !el) return;
+    const r = restoredChatScroll(res.restore.top, el.scrollHeight, el.clientHeight);
+    el.scrollTop = r.scrollTop;
+    nearBottomRef.current = r.nearBottom;
+    setShowToBottom(r.showToBottom);
+    skipAnchorRef.current = true;
+  }, [activeId, mode, pid, scrollRef, retRef]);
+
+  const lastMsgId = messages.at(-1)?.id ?? 0;
+  const runFailure = useMemo(() => {
+    if (live.busy || !live.runFailure) return null;
+    const desc = describeLocalizedKuloError({ reason: live.runFailure.reason, detail: live.runFailure.detail, modelId: sh.currentModelId });
+    if (desc.isUserAbort) return null;
+    const key = `${activeId}:${live.runFailure.taskId ?? `${lastMsgId}:${live.runFailure.reason}:${(live.runFailure.detail ?? "").slice(0, 120)}`}`;
+    return dismissed.includes(key) ? null : { key, desc };
+  }, [live.busy, live.runFailure, sh.currentModelId, activeId, lastMsgId, dismissed, sh.language]);
+
+  useChatAutoScroll(
+    { scrollRef, nearBottomRef, enabled: !mode && !pid, skipRef: skipAnchorRef, scrollingToLatestRef: scrollLatestRef },
+    [messages.length, live.busy, live.streamingText, Boolean(live.streamingThinking), live.activeTools.length, live.retrying?.attempt, runFailure?.key, activeId, viewingHistory],
+  );
+  useEffect(() => {
+    const prev = rt.current.prevRootConv;
+    rt.current.prevRootConv = rootConvId;
+    if (prev === undefined || rootConvId === undefined || prev === rootConvId) return;
+    const rk = scopedKey(composerDraftKey("root"), scope);
+    setReplyDrafts((c) => {
+      if (!(rk in c)) return c;
+      const { [rk]: _, ...rest } = c;
+      return rest;
+    });
+    navReq.current?.abort();
+    setNav((c) => ({ win: c.win?.topicId === "root" ? undefined : c.win, jump: c.jump?.topicId === "root" ? undefined : c.jump, loading: c.loading, locating: false }));
+    setShowToBottom(false);
+    nearBottomRef.current = true;
+    if (retRef.current?.topicId === "root") retRef.current = null;
+  }, [rootConvId, scope, scopedKey, retRef]);
+
+  useEffect(() => {
+    const rot = outbox.filter((r) => r.state === "failed" && r.errorCode === "root_conversation_rotated" && !rt.current.rotOutbox.has(r.id));
+    if (!rot.length) return;
+    let count = 0;
+    for (const r of rot) {
+      rt.current.rotOutbox.add(r.id);
+      if (r.envelope.type === "chat.send") {
+        const k = scopedKey(r.metadata?.draftKey ?? composerDraftKey("root"), r.scope);
+        const text = r.metadata?.rawUserText ?? r.envelope.content;
+        if (text) setDrafts((c) => restoreComposerDraft(c, k, text));
+        const items: DraftAttachment[] = r.metadata?.draftAttachments ?? (r.envelope.attachments ?? []).map((a) => ({ localId: `restored:${r.id}:${a.id}`, status: "ready", name: a.name, mimeType: a.mimeType, size: a.size, kind: a.kind, attachment: a }));
+        if (items.length) atts.restoreAttachments(k, items);
+        count++;
+      }
+      void hub.discardFailedWs(r.id, r.scope).catch(() => {});
+    }
+    if (count > 0) toast(t("主对话已开启新对话，未发出的消息已放回输入框。", "Main chat started fresh. Your unsent message is back in the composer."));
+  }, [outbox, scopedKey, hub.discardFailedWs, setDrafts, atts.restoreAttachments]);
+
+  const orphanSub = topics.length ? pendingSubs.find((i) => i.envelope.type === "chat.send" && i.state === "failed" && !topics.some((tp) => tp.id === i.topicId && !tp.deletedAt)) : undefined;
+  const rawErr = sh.actionError || hub.lastError;
+  const topError = rawErr ? { source: "action" as const, desc: describeLocalizedKuloError({ rawMessage: rawErr, modelId: sh.currentModelId }) } : null;
+
+  const dismissFailure = (key?: string) => {
+    const k = key ?? runFailure?.key;
+    if (k) {
+      setDismissed((c) => {
+        if (c.includes(k)) return c;
+        const next = [...c, k].slice(-80);
+        writeStoredPref("kulo:dismissed-failures", next);
+        return next;
+      });
+    }
+    setActionError(null);
+    hub.clearError();
+  };
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const next = computeChatScrollState({ metrics: { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight }, nearThreshold: 120, showButtonThreshold: 180, navigating: chatNavRef.current, scrollingToLatest: scrollLatestRef.current });
+    nearBottomRef.current = next.nearBottom;
+    scrollLatestRef.current = next.scrollingToLatest;
+    setShowToBottom(next.showToBottom);
+  };
+  const toLatest = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    chatNavRef.current = false;
+    clearNav();
+    nearBottomRef.current = true;
+    setShowToBottom(false);
+    const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    scrollLatestRef.current = smooth && el.scrollHeight - el.scrollTop - el.clientHeight > 2;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+  };
+  const loadEarlier = () => {
+    const node = scrollRef.current;
+    const prevH = node?.scrollHeight ?? 0;
+    const prevT = node?.scrollTop ?? 0;
+    nearBottomRef.current = false;
+    const req = !viewingHistory ? hub.loadEarlierMessages() : (async () => {
+      const cur = nav.win;
+      if (!cur || nav.loading || cur.beforeEntryId === undefined) return;
+      setNav((c) => ({ ...c, loading: true }));
+      try {
+        const page = await kuloRest.getTopicHistory(cur.topicId, cur.beforeEntryId);
+        if (page.conversationId !== undefined && cur.conversationId !== undefined && page.conversationId !== cur.conversationId) return;
+        setNav((c) => (c.win === cur ? { ...c, win: { ...cur, ...page, messages: mergeLocatedMessages(page.messages, cur.messages) } } : c));
+      } finally { setNav((c) => ({ ...c, loading: false })); }
+    })();
+    void req.then(() => requestAnimationFrame(() => { if (node) node.scrollTop = prevT + node.scrollHeight - prevH; })).catch(toastErr("加载历史失败", "Could not load history"));
+  };
+  const recoverSub = (sub: PendingSubmissionBackup, key = scopedKey(sub.draftKey, sub.outboxScope)) => {
+    if (sub.state !== "failed" || !sub.outboxScope || !sub.localSequence || sub.outboxScope !== scope) return;
+    const id = submissionKey(sub);
+    if (editSubRef.current.get(key)?.id === id) return composerRef.current?.focus();
+    editSubRef.current.set(key, { id, sequence: sub.localSequence, scope: sub.outboxScope });
+    editRevRef.current++;
+    setDrafts((c) => restoreComposerDraft(c, key, sub.rawUserText));
+    setReplyDrafts((c) => restoreReplyDraft(c, key, sub.envelope.replyTo));
+    atts.restoreAttachments(key, sub.draftAttachments);
+    hub.clearError();
+    focusRef(composerRef);
+  };
+  const openTopic = (id: string) => ws.runGuarded(() => {
+    leaveToChat();
+    selectTopic(id);
+    requestAnimationFrame(() => { if (!document.querySelector(".kulo-topic-rename")) composerRef.current?.focus(); });
+  });
+  const navigate = (dest: ConversationDestination) => {
+    if (dest.messageId === undefined) return openTopic(dest.topicId);
+    ws.runGuarded(() => {
+      navReq.current?.abort();
+      const ctrl = new AbortController();
+      const srcView = rt.current.view;
+      navReq.current = ctrl;
+      setNav((c) => ({ ...c, locating: true }));
+      const loaded = dest.topicId === activeId && visibleMessageId(timeline.transcript, respMsgs, dest.messageId!) !== undefined;
+      const req = loaded ? Promise.resolve(undefined) : kuloRest.getTopicMessageWindow(dest.topicId, dest.messageId!, ctrl.signal);
+      void req.then((res) => {
+        if (ctrl.signal.aborted || rt.current.view !== srcView) return;
+        const latestConv = rt.current.topics.find((i) => i.id === dest.topicId)?.conversationId;
+        if (res?.conversationId !== undefined && latestConv !== undefined && res.conversationId !== latestConv) return;
+        leaveToChat();
+        nearBottomRef.current = false;
+        skipAnchorRef.current = true;
+        if (dest.topicId !== activeId) selectTopic(dest.topicId);
+        setNav((c) => ({ ...c, ...(res ? { win: res } : {}), jump: dest }));
+      }).catch((e: unknown) => {
+        if (!ctrl.signal.aborted && rt.current.view === srcView) toast.danger(errMsg(e, "无法定位原消息", "Could not locate the original message"));
+      }).finally(() => { if (navReq.current === ctrl) setNav((c) => ({ ...c, locating: false })); });
+    });
+  };
+  const openFromNotify = useCallback((id: string) => {
+    const target = id === "root" || rt.current.topics.some((i) => i.id === id && !i.deletedAt) ? id : "root";
+    ws.runGuarded(() => {
+      if (dirty) ws.bumpEpoch();
+      leaveToChat();
+      selectTopic(target);
+      focusComposerIfUnblocked(composerRef);
+    });
+  }, [ws.runGuarded, dirty, ws.bumpEpoch, leaveToChat, selectTopic, composerRef]);
+  const createTopic = async (projectId?: string) => {
+    topicDrafts.start(projectId, t("新对话", "New conversation"));
+    leaveToChat();
+    focusRef(composerRef, true);
+  };
+  const patchTopic = async (id: string, p: { title?: string; pinned?: boolean; archived?: boolean }) => {
+    try {
+      const tid = topicDrafts.isLocal(id) ? (await topicDrafts.ensure(id)).id : id;
+      const updated = await kuloRest.patchTopic(tid, p);
+      setTopics((c) => c.map((i) => (i.id === tid ? updated : i)));
+      if (p.archived && id === activeId) selectTopic("root");
+    } catch (e) { toast.danger(errMsg(e, "更新话题失败", "Could not update the topic")); }
+  };
+  const deleteTopic = async (id: string, stopTasks = false) => {
+    try {
+      if (topicDrafts.isLocal(id)) return topicDrafts.discard(id);
+      await kuloRest.deleteTopic(id, stopTasks);
+      setTopics((c) => c.filter((tp) => tp.id !== id));
+      if (id === activeId) selectTopic("root");
+      toast.success(t("话题已删除", "Topic deleted"));
+    } catch (e) {
+      toast.danger(errMsg(e, "删除话题失败", "Could not delete the topic"));
+      throw e;
+    }
+  };
+  const rootPayload = activeId === "root" && rootConvId !== undefined ? { expectedConversationId: rootConvId } : {};
+  const retryTurn = async () => {
+    if (retryingTurn || live.busy) return;
+    setRetryingTurn(true);
+    setActionError(null);
+    hub.clearError();
+    try {
+      await targetDevice.waitForPendingTargetDevice(activeId);
+      await hub.sendWsWithAck({ type: "chat.retry", topicId: activeId, ...rootPayload });
+    } catch (e) { setActionError(errMsg(e, "重试请求失败", "Could not retry the request")); } finally { setRetryingTurn(false); }
+  };
+  const abort = () => {
+    void hub.sendWsWithAck({ type: "chat.abort", topicId: activeId, ...rootPayload }).catch((e: unknown) => setActionError(errMsg(e, "停止生成失败", "Could not stop the response")));
+    focusComposerIfUnblocked(composerRef);
+  };
+  const adjustCard = useCallback((card: UiCardSnapshot, values: UiValues) => {
+    setCurrentDraft(cardAdjustmentDraft(card, values));
+    focusRef(composerRef);
+  }, [setCurrentDraft, composerRef]);
+  const voiceTarget = async () => {
+    const topic = topicDrafts.isLocal(activeId) ? await topicDrafts.ensure(activeId) : activeTopic;
+    return { topicId: topic?.id ?? activeId, title: topic?.title ?? activeTitle, ...(topic?.projectId ? { projectId: topic.projectId } : {}) };
+  };
+  const clearWindow = useCallback(() => setNav((c) => ({ ...c, win: undefined })), []);
+
+  return {
+    localTopics, convId, mainTitle, activeTitle, canLoadHistory, winLoading: nav.loading, locating: nav.locating,
+    messages, turns, orphanSub, setCurrentDraft, scopedKey, targetDevice, sideQuestion, showToBottom,
+    chatNavRef, scrollLatestRef, runFailure, dismissFailure, retryingTurn, topError, onScroll, toLatest,
+    loadEarlier, recoverSub, openTopic, navigate, openFromNotify, createTopic, patchTopic, deleteTopic, retryTurn, abort, voiceTarget,
+    submissionSlice: {
+      connected, outboxReady: hub.outboxReady, deliveryScope: scope, activeTopicId: activeId, activeTopic, topics,
+      rootConversationId: rootConvId, topicDrafts, currentDraftKey: draftKey, currentConversationDraftKey: convDraftKey,
+      get currentDraft() { return rt.current.drafts[rt.current.draftKey] ?? ""; },
+      currentReply: reply, currentAttachments: curAtts, draftEditRevisionRef: editRevRef, editingSubmissionRef: editSubRef,
+      selectedTargetDeviceId: targetDevice.selectedTargetDeviceId, persistedTargetDeviceId: targetDevice.persistedTargetDeviceId,
+      topicTargetOverrides: targetDevice.topicTargetOverrides, setTopicTargetOverrides: targetDevice.setTopicTargetOverrides,
+      waitForPendingTargetDevice: targetDevice.waitForPendingTargetDevice, viewingHistory, clearMessageWindow: clearWindow,
+      nearBottomRef, setShowToBottom, setComposerDrafts: setDrafts, setReplyDrafts,
+      removeAttachment: atts.removeAttachment, setActionError, clearError: hub.clearError, selectTopic,
+      enqueueWs: hub.enqueueWs, retryQueuedWs: hub.retryQueuedWs, waitForQueuedAck: hub.waitForQueuedAck,
+      discardFailedWs: hub.discardFailedWs, sendWsWithAck: hub.sendWsWithAck, deviceJoin, onSideQuestionSubmit: sideQuestion.openFromBtw,
+    },
+    composerProps: {
+      textareaRef: composerRef, draftText: draft, draftRevision: draftRev, replyTo: reply, onCancelReply: () => setReply(undefined),
+      onDraftTextChange: onDraftChange, attachments: curAtts,
+      onEnqueueFiles: (files: FileList | File[]) => atts.enqueueFiles(draftKey, files),
+      onRemoveAttachment: (id: string) => atts.removeAttachment(draftKey, id),
+      onRetryAttachment: (id: string) => atts.retryAttachment(draftKey, id),
+      onCancelAttachment: (id: string) => atts.cancelAttachment(draftKey, id),
+    },
+    msgListProps: {
+      responseMessages: respMsgs, pendingMessages: timeline.pending, pendingSubmissions: pendingSubs, activeTopicId: activeId,
+      agentName: sh.agentName, connected, deliveryScope: scope, showProcess: hub.showProcess, viewingHistory, live,
+      outboxReady: hub.outboxReady, deliveryStatusNow: statusNow, lastPausedMessageId: lastPausedId,
+      animateMessageEntry: animMsg, animateLiveEntry: animLive, onReply: replyTo, onSideQuestion: sideQuestion.openFromSelection, onAdjustCard: adjustCard,
+    },
+  };
+}
