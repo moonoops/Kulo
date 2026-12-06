@@ -2,13 +2,13 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { CredentialStore } from "@earendil-works/pi-ai";
 import {
-  AssistantEntry, ToolResultEntry, UserEntry, defineDoc, defineTool,
+  AssistantEntry, ToolResultEntry, UserEntry, defineDoc,
   type Conversation, type EntryId, type EntryRecord, type Harness, type JsonObject,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
-import { optEnum, optNum, optStrArr, reqStr, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool, optEnum, optNum, optStrArr, rawToolResult, reqStr, textToolResult, toolObj } from "./core/tool-helpers.js";
 import { compact, isRecord } from "./core/validation.js";
 import {
   ORIGIN_ENV, assertAllowedKeys, cloneDoc as clone, drainCredentialCleanup,
@@ -21,9 +21,7 @@ import { nativeSearchEvidence, sanitizeSearchSources } from "./search-sources.js
 import { CoordinatorEventEntry, isLegacyInternalUserEntry, isRecoveryInputBoundary } from "./state.js";
 import { fetchWebPage } from "./web-content.js";
 
-const MAX_PLANS = 64;
-const IS = "invalid_search";
-const NATIVE_MSG = "旧原生搜索方案需要迁移到模型设置。";
+const MAX_PLANS = 64, IS = "invalid_search", NATIVE_MSG = "旧原生搜索方案需要迁移到模型设置。";
 const ADAPTERS: readonly P.SearchAdapterId[] = ["exa", "tavily", "brave", "duckduckgo"];
 const PLAN_KEYS = kset("id expectedRevision name adapter enabled baseUrl apiKey");
 const QUERY_KEYS = kset("query maxResults includeDomains excludeDomains timeRange");
@@ -101,15 +99,12 @@ function normBaseUrl(value: unknown, adapter: P.SearchAdapterId): string {
     () => fail(400, "invalid_search_url", "搜索服务地址必须是有效且不含凭证、查询参数或片段的 HTTP/HTTPS 地址。"),
   );
   const norm = url.toString().replace(/\/+$/, "");
-  if ((adapter === "brave" || adapter === "duckduckgo") && norm !== DEFAULT_URLS[adapter]) {
-    fail(400, "invalid_search_url", "此搜索服务使用固定的官方地址。");
-  }
+  if ((adapter === "brave" || adapter === "duckduckgo") && norm !== DEFAULT_URLS[adapter]) fail(400, "invalid_search_url", "此搜索服务使用固定的官方地址。");
   return norm;
 }
 
 function toFailure(error: unknown, secret?: string): P.SearchFailure {
-  const obj = isRecord(error) ? error : {};
-  const cand = isRecord(obj.failure) ? obj.failure : {};
+  const obj = isRecord(error) ? error : {}, cand = isRecord(obj.failure) ? obj.failure : {};
   const status = typeof cand.upstreamStatus === "number" ? cand.upstreamStatus
     : Object.keys(cand).length ? undefined : typeof obj.status === "number" ? obj.status : undefined;
   let kind: P.SearchFailure["kind"] = typeof cand.kind === "string" && Object.hasOwn(FAIL_MSG, cand.kind)
@@ -126,8 +121,7 @@ function toFailure(error: unknown, secret?: string): P.SearchFailure {
     typeof v === "string" && v.length > 0 && v.length <= max && /^[A-Za-z0-9_.:/\[\]-]+$/.test(v)
     && P.redactSecrets(P.redactSensitiveText(v, secret ? [secret] : [])) === v ? v : undefined;
   return compact({
-    kind, message: FAIL_MSG[kind],
-    retryable: typeof cand.retryable === "boolean" ? cand.retryable : RETRYABLE.has(kind),
+    kind, message: FAIL_MSG[kind], retryable: typeof cand.retryable === "boolean" ? cand.retryable : RETRYABLE.has(kind),
     upstreamStatus: safeInt(status, 100, 599) ? status : undefined,
     upstreamCode: mach(cand.upstreamCode, 100), parameter: mach(cand.parameter, 100), requestId: mach(cand.requestId, 200),
   });
@@ -197,9 +191,7 @@ export class KuloSearch {
     return drainCredentialCleanup(
       async () => Object.keys((await this.#state())?.cleanup ?? {}),
       this.#o.credentials,
-      (id) => this.#commit((d) => {
-        delete d.cleanup[id];
-      }),
+      (id) => this.#commit((d) => void delete d.cleanup[id]),
     );
   }
 
@@ -208,8 +200,7 @@ export class KuloSearch {
       await this.#cleanup();
       const before = await this.#state();
       const startingIds = [...new Set([...(before?.pendingNativeMigrations ?? []), ...(before?.order ?? [])])];
-      const starting = startingIds.map((id) => clone(reqPlan(before, id)));
-      const handled = new Set<string>();
+      const starting = startingIds.map((id) => clone(reqPlan(before, id))), handled = new Set<string>();
       for (const init of starting) {
         if (handled.has(init.id)) continue;
         const plan = clone(reqPlan(await this.#state(), init.id));
@@ -217,21 +208,13 @@ export class KuloSearch {
           const migrate = this.#o.migrateNativePlan ?? fail(409, "search_native_migration_required", NATIVE_MSG);
           const group = starting.filter((x) => x.adapter === "native" && x.providerId === plan.providerId && x.modelId === plan.modelId);
           const ids = new Set(group.map((x) => x.id));
-          const migrated = await migrate({
-            providerId: text(plan.providerId, "旧搜索服务商"), modelId: text(plan.modelId, "旧搜索模型", 300),
-            enabled: group.some((x) => x.enabled),
-          });
+          const migrated = await migrate({ providerId: text(plan.providerId, "旧搜索服务商"), modelId: text(plan.modelId, "旧搜索模型", 300), enabled: group.some((x) => x.enabled) });
           await this.#commit((doc) => {
-            for (const item of group) {
-              assertRev(reqPlan(doc, item.id), item.revision);
-            }
+            for (const item of group) assertRev(reqPlan(doc, item.id), item.revision);
             if (migrated === false) {
               if (!doc.pendingNativeMigrations) doc.pendingNativeMigrations = [];
-              const pending = doc.pendingNativeMigrations;
-              const dirty = group.some((x) => doc.order.includes(x.id) || !pending.includes(x.id));
-              for (const x of group) {
-                if (!pending.includes(x.id)) pending.push(x.id);
-              }
+              const pending = doc.pendingNativeMigrations, dirty = group.some((x) => doc.order.includes(x.id) || !pending.includes(x.id));
+              for (const x of group) if (!pending.includes(x.id)) pending.push(x.id);
               doc.order = doc.order.filter((x) => !ids.has(x));
               if (dirty) doc.revision++;
               return;
@@ -246,16 +229,11 @@ export class KuloSearch {
             doc.pendingNativeMigrations = (doc.pendingNativeMigrations ?? []).filter((x) => !ids.has(x));
             doc.revision++;
           });
-          for (const x of ids) {
-            handled.add(x);
-          }
+          for (const x of ids) handled.add(x);
         } else if (plan.transportVersion !== 1) {
           const base = plan.baseUrl?.replace(/\/+$/, "");
           if (plan.adapter === "brave" && base === DEFAULT_URLS.brave) {
-            await this.#configure({
-              id: plan.id, expectedRevision: plan.revision, name: plan.name,
-              adapter: plan.adapter, enabled: plan.enabled, baseUrl: DEFAULT_URLS.brave,
-            });
+            await this.#configure({ id: plan.id, expectedRevision: plan.revision, name: plan.name, adapter: plan.adapter, enabled: plan.enabled, baseUrl: DEFAULT_URLS.brave });
           } else {
             const officialTavily = plan.adapter === "tavily" && base === "https://api.tavily.com";
             await this.#commit((doc) => {
@@ -264,9 +242,8 @@ export class KuloSearch {
               if (officialTavily) cur.baseUrl = DEFAULT_URLS.tavily;
               const error = officialTavily ? "服务已切换为 MCP，请重新填写 API Key。" : "请重新配置 MCP 服务地址和密钥。";
               Object.assign(cur, {
-                credentialConfirmationRequired: true, transportVersion: 1,
-                revision: cur.revision + 1, updatedAt: this.#now(), status: "needs_auth",
-                error, failure: { kind: "auth", message: error, retryable: false },
+                credentialConfirmationRequired: true, transportVersion: 1, revision: cur.revision + 1, updatedAt: this.#now(),
+                status: "needs_auth", error, failure: { kind: "auth", message: error, retryable: false },
               });
               bumpHealth(doc, cur);
               doc.revision++;
@@ -277,8 +254,7 @@ export class KuloSearch {
       await this.#commit((doc) => {
         if (doc.presetVersion === 1) return;
         if (!doc.order.some((id) => doc.plans[id]?.adapter === "exa") && doc.order.length < MAX_PLANS) {
-          const id = `search-${randomUUID()}`;
-          const now = this.#now();
+          const id = `search-${randomUUID()}`, now = this.#now();
           doc.plans[id] = {
             id, name: "Exa", adapter: "exa", baseUrl: DEFAULT_URLS.exa, enabled: true, revision: 1,
             status: "unverified", healthRevision: 0, transportVersion: 1, requestSequence: 0, createdAt: now, updatedAt: now,
@@ -290,12 +266,8 @@ export class KuloSearch {
       });
       if (!before?.legacyImported) {
         const legacyKey = process.env.KULO_SEARCH_API_KEY?.trim();
-        if (!before?.order.length && legacyKey?.startsWith("tvly-")) {
-          await this.#configure({ name: "Tavily", adapter: "tavily", apiKey: legacyKey });
-        }
-        await this.#commit((d) => {
-          d.legacyImported = true;
-        });
+        if (!before?.order.length && legacyKey?.startsWith("tvly-")) await this.#configure({ name: "Tavily", adapter: "tavily", apiKey: legacyKey });
+        await this.#commit((d) => void (d.legacyImported = true));
       }
       await this.#cleanup();
     });
@@ -307,10 +279,7 @@ export class KuloSearch {
   }
   async #view(plan: StoredPlan): Promise<P.SearchPlanView> {
     if (plan.adapter === "native") fail(409, "search_native_migration_required", NATIVE_MSG);
-    const {
-      credentialRef: _a, credentialOrigin: _b, providerId: _c, modelId: _d,
-      transportVersion: _e, requestSequence: _f, credentialConfirmationRequired: _g, ...stored
-    } = clone(plan);
+    const { credentialRef: _a, credentialOrigin: _b, providerId: _c, modelId: _d, transportVersion: _e, requestSequence: _f, credentialConfirmationRequired: _g, ...stored } = clone(plan);
     const val: Omit<P.SearchPlanView, "hasCredential"> = { ...stored, adapter: plan.adapter, healthRevision: plan.healthRevision ?? 0 };
     const hasCredential = Boolean(await this.#key(plan));
     if (!plan.enabled) {
@@ -319,18 +288,14 @@ export class KuloSearch {
       return { ...val, hasCredential, status: "disabled" };
     }
     if (needsAuth(plan, hasCredential)) {
-      const failure: P.SearchFailure = plan.failure?.kind === "auth"
-        ? plan.failure : { kind: "auth", message: "请填写此搜索方案的 API Key。", retryable: false };
+      const failure: P.SearchFailure = plan.failure?.kind === "auth" ? plan.failure : { kind: "auth", message: "请填写此搜索方案的 API Key。", retryable: false };
       return { ...val, hasCredential, status: "needs_auth", error: failure.message, failure };
     }
     return { ...val, hasCredential, status: val.status === "disabled" ? "unverified" : val.status };
   }
   async snapshot(): Promise<P.SearchSnapshot> {
     const s = await this.#state();
-    return {
-      revision: s?.revision ?? 0, healthRevision: s?.healthRevision ?? 0,
-      plans: await Promise.all((s?.order ?? []).map((id) => this.#view(reqPlan(s, id)))),
-    };
+    return { revision: s?.revision ?? 0, healthRevision: s?.healthRevision ?? 0, plans: await Promise.all((s?.order ?? []).map((id) => this.#view(reqPlan(s, id)))) };
   }
   async configure(input: P.SearchPlanInput): Promise<P.SearchPlanView> {
     const res = await this.#q.run(() => this.#configure(input));
@@ -342,29 +307,21 @@ export class KuloSearch {
     assertAllowedKeys(raw, PLAN_KEYS, () => fail(400, IS, "搜索方案包含不支持的字段。"));
     if (!ADAPTERS.includes(raw.adapter)) fail(400, IS, "请选择支持的搜索服务。");
     if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") fail(400, IS, "搜索方案开关必须是布尔值。");
-    if (raw.apiKey !== undefined && (typeof raw.apiKey !== "string" || raw.apiKey.length > 16_384 || /[\x00-\x1f\x7f]/.test(raw.apiKey))) {
-      fail(400, IS, "搜索 API Key 无效。");
-    }
-    const name = text(raw.name, "搜索方案名称", 100);
-    const state = await this.#state();
+    if (raw.apiKey !== undefined && (typeof raw.apiKey !== "string" || raw.apiKey.length > 16_384 || /[\x00-\x1f\x7f]/.test(raw.apiKey))) fail(400, IS, "搜索 API Key 无效。");
+    const name = text(raw.name, "搜索方案名称", 100), state = await this.#state();
     const old = raw.id !== undefined ? reqPlan(state, ident(raw.id)) : undefined;
     if (old) assertRev(old, revOf(raw.expectedRevision));
     else if (raw.expectedRevision !== undefined) fail(400, IS, "新增搜索方案不需要旧版本。");
     if (!old && (state?.order.length ?? 0) >= MAX_PLANS) fail(400, "search_plan_limit", "搜索方案数量已达到上限。");
-    const adapter = raw.adapter;
-    const key = raw.apiKey?.trim();
+    const adapter = raw.adapter, key = raw.apiKey?.trim();
     if (adapter === "duckduckgo" && key) fail(400, IS, "DuckDuckGo 不使用 API Key。");
     const fallbackUrl = adapter !== "brave" && adapter !== "duckduckgo" && old?.adapter === adapter ? old.baseUrl : undefined;
-    const endpoint = normBaseUrl(raw.baseUrl ?? fallbackUrl, adapter);
-    const id = old?.id ?? `search-${randomUUID()}`;
-    const origin = new URL(endpoint).origin;
+    const endpoint = normBaseUrl(raw.baseUrl ?? fallbackUrl, adapter), id = old?.id ?? `search-${randomUUID()}`, origin = new URL(endpoint).origin;
     const quarantined = old?.adapter === adapter && needsConfirm(old) && adapter !== "duckduckgo";
     const reusable = old?.adapter === adapter && old.credentialOrigin === origin && !quarantined;
     const credentialRef = key ? `search:${randomUUID()}` : (quarantined || reusable ? old?.credentialRef : undefined);
     if (key && credentialRef) {
-      await this.#commit((d) => {
-        d.cleanup[credentialRef] = true;
-      });
+      await this.#commit((d) => void (d.cleanup[credentialRef] = true));
       try {
         await this.#o.credentials.modify(credentialRef, async () => ({ type: "api_key", key, env: { [ORIGIN_ENV]: origin } }));
       } catch {
@@ -453,8 +410,7 @@ export class KuloSearch {
     const seq = await this.#q.run(() => this.#commit((doc) => {
       const cur = reqPlan(doc, plan.id);
       assertRev(cur, plan.revision);
-      cur.requestSequence = (cur.requestSequence ?? 0) + 1;
-      return cur.requestSequence;
+      return (cur.requestSequence = (cur.requestSequence ?? 0) + 1);
     }));
     let key: string | undefined;
     try {
@@ -537,10 +493,7 @@ export class KuloSearch {
           const view = await this.#view(plan);
           if (needsAuth(plan, view.hasCredential)) continue;
           const attempt = this.#attemptSig(overall);
-          const page = await abortable(
-            () => fetchSearchPageAdapter({ plan: view, apiKey: key, signal: attempt, fetch: this.#o.fetch, stateDir: this.#o.stateDir }, url),
-            attempt,
-          );
+          const page = await abortable(() => fetchSearchPageAdapter({ plan: view, apiKey: key, signal: attempt, fetch: this.#o.fetch, stateDir: this.#o.stateDir }, url), attempt);
           if (page) return page;
         } catch (e) {
           rethrowAbort(overall);
@@ -550,10 +503,7 @@ export class KuloSearch {
       }
     }
     try {
-      return await abortable(
-        () => fetchWebPage(compact({ url, signal: overall, fetch: this.#o.pageFetch, allowPrivateNetwork: opts?.allowPrivateNetwork || undefined })),
-        overall,
-      );
+      return await abortable(() => fetchWebPage(compact({ url, signal: overall, fetch: this.#o.pageFetch, allowPrivateNetwork: opts?.allowPrivateNetwork || undefined })), overall);
     } catch (e) {
       assertActive(overall, attempts);
       const f = toFailure(e);
@@ -567,8 +517,7 @@ export class KuloSearch {
 
 export function formatSearchResult(result: P.WebSearchResult): string {
   const sources = result.sources.map((s, i) => [
-    `${i + 1}. ${s.title}`, `URL: ${s.url}`,
-    s.publishedAt ? `Published: ${s.publishedAt}` : "", (s.content || s.snippet || "").slice(0, 6000),
+    `${i + 1}. ${s.title}`, `URL: ${s.url}`, s.publishedAt ? `Published: ${s.publishedAt}` : "", (s.content || s.snippet || "").slice(0, 6000),
   ].filter(Boolean).join("\n")).join("\n\n");
   return [
     `Search: ${result.query}\nService: ${result.planName}`,
@@ -578,14 +527,13 @@ export function formatSearchResult(result: P.WebSearchResult): string {
   ].filter(Boolean).join("\n\n");
 }
 
-export const createWebSearchTool = (getSearch?: () => KuloSearch) => defineTool({
+export const createWebSearchTool = (getSearch?: () => KuloSearch) => defineJsonTool({
   name: "web_search", replay: "safe",
   description: "Search current public web information using configured search services in priority order. Read promising pages with web_fetch and cite supporting sources as [title](URL).",
   parameters: toolObj({
     query: reqStr("Concise public search query; never include credentials or private information."),
     max_results: optNum("Maximum sources, 1–10 (default 5)."),
-    include_domains: optStrArr("Domain to include."),
-    exclude_domains: optStrArr("Domain to exclude."),
+    include_domains: optStrArr("Domain to include."), exclude_domains: optStrArr("Domain to exclude."),
     time_range: optEnum(["day", "week", "month", "year"]),
   }),
   execute: async (args, _api, ctx) => {
@@ -595,13 +543,13 @@ export const createWebSearchTool = (getSearch?: () => KuloSearch) => defineTool(
         query: args.query, maxResults: args.max_results, includeDomains: args.include_domains,
         excludeDomains: args.exclude_domains, timeRange: args.time_range,
       }, ctx.abortSignal);
-      return { output: [{ type: "text" as const, text: formatSearchResult(res) }], details: res as unknown as JsonObject };
+      return rawToolResult(textToolResult(formatSearchResult(res), { details: res as unknown as JsonObject }));
     } catch (e) {
       const msg = P.redactSecrets(e instanceof Error ? e.message : "搜索失败");
-      return {
-        isError: true, output: [{ type: "text" as const, text: `Web search failed: ${msg}` }],
+      return rawToolResult(textToolResult(`Web search failed: ${msg}`, {
+        isError: true,
         ...(e instanceof SearchError ? { details: compact({ failure: e.failure, attempts: e.attempts }) as unknown as JsonObject } : {}),
-      };
+      }));
     }
   },
 });
@@ -626,8 +574,7 @@ function compactEvidence(entry: EntryRecord): EntryRecord | undefined {
     const msg = entry.model?.[0];
     if (msg?.role !== "assistant") return undefined;
     const native = nativeSearchEvidence(msg);
-    const content = msg.content.flatMap((p) =>
-      p.type === "toolCall" ? [{ type: "toolCall" as const, id: p.id, name: p.name, arguments: {} }] : []);
+    const content = msg.content.flatMap((p) => p.type === "toolCall" ? [{ type: "toolCall" as const, id: p.id, name: p.name, arguments: {} }] : []);
     return {
       id: entry.id, conversationId: entry.conversationId, kind: entry.kind,
       model: [{
@@ -647,19 +594,15 @@ function compactEvidence(entry: EntryRecord): EntryRecord | undefined {
       ...msg, content: [],
       details: compact({
         sources: sanitizeSearchSources(details?.sources),
-        searchSuggestions: typeof details?.searchSuggestions === "string" && details.searchSuggestions.length <= 24_000
-          ? details.searchSuggestions : undefined,
+        searchSuggestions: typeof details?.searchSuggestions === "string" && details.searchSuggestions.length <= 24_000 ? details.searchSuggestions : undefined,
       }),
     }],
   };
 }
 
-export async function loadSearchEvidencePrefix(
-  conversation: Pick<Conversation, "entries">, first: EntryRecord, ctx: Context,
-): Promise<EntryRecord[]> {
+export async function loadSearchEvidencePrefix(conversation: Pick<Conversation, "entries">, first: EntryRecord, ctx: Context): Promise<EntryRecord[]> {
   if (isBoundary(first) || Number(first.id) <= 1) return [];
-  const query = { maxEntryId: (Number(first.id) - 1) as EntryId };
-  const prefix: EntryRecord[] = [];
+  const query = { maxEntryId: (Number(first.id) - 1) as EntryId }, prefix: EntryRecord[] = [];
   for (let cursor: Parameters<typeof conversation.entries>[2]; ;) {
     ctx.abortSignal?.throwIfAborted();
     const page = await conversation.entries(query, 120, cursor, ctx);
@@ -668,8 +611,7 @@ export async function loadSearchEvidencePrefix(
       if (c) prefix.push(c);
       if (isBoundary(entry)) return prefix.reverse();
     }
-    cursor = page.next;
-    if (!cursor) return prefix.reverse();
+    if (!(cursor = page.next)) return prefix.reverse();
   }
 }
 
@@ -689,9 +631,7 @@ export class SearchEvidenceHistory {
     const start = prior.findLastIndex(isBoundary);
     if (start >= 0) {
       const cutoff = Number(prior[start]!.id);
-      for (const id of this.#events.keys()) {
-        if (id < cutoff) this.#events.delete(id);
-      }
+      for (const id of this.#events.keys()) if (id < cutoff) this.#events.delete(id);
     }
     return [...(start >= 0 ? prior.slice(start) : prior), ...entries];
   }

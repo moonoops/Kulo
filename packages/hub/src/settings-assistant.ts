@@ -1,12 +1,9 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
-import {
-  AgentDoc, defineExtension, defineTool, section,
-  type Conversation, type ConversationId, type ToolRegistration,
-} from "@earendil-works/pi-durable";
+import { AgentDoc, defineExtension, section, type Conversation, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import { SerialQueue } from "./core/json-store.js";
-import { jsonToolResult, optEnum, optNum, optStr, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool, optEnum, optNum, optStr, toolObj } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
 import type { LocalModelRegisterRequest } from "./model-configuration.js";
 import { buildSettingsAssistantPrompt } from "./prompts/surfaces.js";
@@ -15,28 +12,25 @@ import { SETTINGS_ASSISTANT_MAX_TURNS } from "./run-health-policy.js";
 import * as ACT from "./settings-assistant-actions.js";
 import * as CX from "./settings-client-context.js";
 import {
-  isActiveSettingsConversation, isMainOrchestratorConversation, isSettingsTopicDeleted,
-  parseSettingsTopicConversationId, SettingsAssistantDoc, settingsTopicId,
-  type DeviceAssistantOperation, type SettingsAssistantState, type SettingsSessionCommand as SessionCommand,
-  type StoredSettingsAction as StoredAction, type WorkspaceOperation, type WorkspaceUndoBefore,
-  type WorkspaceUndoOperation, type WorkspaceUndoSupport,
+  isActiveSettingsConversation, isMainOrchestratorConversation, isSettingsTopicDeleted, parseSettingsTopicConversationId,
+  SettingsAssistantDoc, settingsTopicId, type DeviceAssistantOperation, type SettingsAssistantState,
+  type SettingsSessionCommand as SessionCommand, type StoredSettingsAction as StoredAction,
+  type WorkspaceOperation, type WorkspaceUndoBefore, type WorkspaceUndoOperation, type WorkspaceUndoSupport,
 } from "./settings-doc.js";
 import { applySettingsBlockUpdate, KuloSettingsDoc, type KuloDurableSettings } from "./settings.js";
 import { isActiveRootConversation, isOrchestratorConversation, KuloStateDoc } from "./state.js";
 import type { DeviceAssistantHost, HubDeviceController } from "./tools-devices.js";
 
 export {
-  isActiveSettingsConversation, isMainOrchestratorConversation, isSettingsTopicDeleted,
-  parseSettingsTopicConversationId, SettingsAssistantDoc, settingsTopicId,
-  type DeviceAssistantOperation, type SettingsAssistantState, type WorkspaceOperation,
-  type WorkspaceUndoBefore, type WorkspaceUndoOperation, type WorkspaceUndoSupport,
+  isActiveSettingsConversation, isMainOrchestratorConversation, isSettingsTopicDeleted, parseSettingsTopicConversationId,
+  SettingsAssistantDoc, settingsTopicId, type DeviceAssistantOperation, type SettingsAssistantState,
+  type WorkspaceOperation, type WorkspaceUndoBefore, type WorkspaceUndoOperation, type WorkspaceUndoSupport,
 };
 
 const MODULE_TOOL_POOL = new Set([
-  "kulo_settings_update", "kulo_settings_remove_connection", "kulo_identity_read", "kulo_identity_propose",
-  "kulo_relationship_update", "kulo_settings_appearance", "kulo_connections", "kulo_connection_describe",
-  "kulo_connection_prepare", "kulo_assistant_read", "kulo_assistant_configure", "kulo_spark_mail",
-  "kulo_home_assistant", "kulo_lark_bridge", "kulo_status", "kulo_stop", "web_fetch",
+  "kulo_settings_update", "kulo_settings_remove_connection", "kulo_identity_read", "kulo_identity_propose", "kulo_relationship_update",
+  "kulo_settings_appearance", "kulo_connections", "kulo_connection_describe", "kulo_connection_prepare", "kulo_assistant_read",
+  "kulo_assistant_configure", "kulo_spark_mail", "kulo_home_assistant", "kulo_lark_bridge", "kulo_status", "kulo_stop", "web_fetch",
 ]);
 const topicId = (id: number | null | undefined) => (id == null ? null : settingsTopicId(id));
 type ClientSlot = { ctx: P.SettingsAssistantContext; local?: boolean; principal?: string };
@@ -168,11 +162,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
     if (this.#conv) return this.#conv;
     if (this.#restore) return (await this.#restore, this.#conv || (create ? this.#ensureConv(true) : null));
     this.#restore = this.#restoreConv(create);
-    try {
-      return await this.#restore;
-    } finally {
-      this.#restore = null;
-    }
+    return await this.#restore.finally(() => void (this.#restore = null));
   }
   async #restoreConv(create: boolean): Promise<Conversation | null> {
     const doc = await this.#snap();
@@ -197,12 +187,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
       void (this.#obs === src && !this.#closed && this.#emit(src, true).catch(() => {})),
     );
     if (!this.#h.display(attached.view, convNum).live.busy) {
-      try {
-        await this.#configureConv(conv, doc?.turnContext ?? undefined, false, BG);
-      } catch (err) {
-        attached.detach();
-        throw err;
-      }
+      await this.#configureConv(conv, doc?.turnContext ?? undefined, false, BG).catch((err) => (attached.detach(), Promise.reject(err)));
     }
     if (this.#closed) return (attached.detach(), null);
     this.#conv = conv;
@@ -219,9 +204,8 @@ export class SettingsAssistant implements DeviceAssistantHost {
     if (!ex) this.updateContext(context, { ...auth, principalId });
     else Object.assign(ex, { ...(auth?.isLocalDisplay !== undefined ? { local: auth.isLocalDisplay } : {}), principal: principalId });
     if (!Array.isArray(attachments)) throw new Error("无效的设置附件列表。");
-    if (typeof content !== "string" || (!content.trim() && !attachments.length) || content.length > 32_000) {
+    if (typeof content !== "string" || (!content.trim() && !attachments.length) || content.length > 32_000)
       throw new Error("请输入设置需求或添加附件（文字最多 32000 字）。");
-    }
     await this.#q.run(async () => {
       const doc = await this.#snap();
       if (requestId && doc?.submitted.includes(requestId)) return;
@@ -299,9 +283,8 @@ export class SettingsAssistant implements DeviceAssistantHost {
       let id = targetId;
       let topic = sel;
       const active = kind !== "delete" || cur?.conversationId === id;
-      if (id !== undefined && (!cur?.conversations?.[String(id)] || (kind === "select" && cur.deletedConversationIds?.includes(id)))) {
+      if (id !== undefined && (!cur?.conversations?.[String(id)] || (kind === "select" && cur.deletedConversationIds?.includes(id))))
         throw new Error("设置历史对话不存在。");
-      }
       if (active) await assertIdle(await this.#ensureConv(false));
       if (kind === "new") {
         id = Number((await this.#h.harness.createConversation({ ownership: { kind: "ownerless" }, agent: this.#agent() }, BG)).id);
@@ -480,9 +463,8 @@ export class SettingsAssistant implements DeviceAssistantHost {
       if (cur.hasUnsavedChanges && cur.module === mod) throw new Error("当前页面有尚未保存的修改，请先保存或放弃修改。");
       return;
     }
-    for (const { ctx: c } of this.#clients.values()) {
+    for (const { ctx: c } of this.#clients.values())
       if (c.hasUnsavedChanges && c.module === mod) throw new Error("当前设置页面有尚未保存的修改，请先保存或放弃修改。");
-    }
   }
   #recordRevs(doc: SettingsAssistantState, fromMain: boolean, convId: number | undefined, entries: Partial<Record<P.SettingsBlockName, number>>) {
     if (fromMain && convId !== undefined) {
@@ -551,9 +533,8 @@ export class SettingsAssistant implements DeviceAssistantHost {
       this.#assertWritable(block, ctx?.clientId);
       return this.#q.run(async () => {
         const ms = this.#h.settings().blocks.model;
-        if (block === "model" || block === "roles") {
+        if (block === "model" || block === "roles")
           ACT.validateSettingsModelChange(block, changes, ms.value, this.#h.settings().blocks.roles.value, await this.#h.providers());
-        }
         return this.#commitBlock(block, cmdId, fromMain, callerConvId, ctx?.clientId, (s, doc) => {
           if (block === "roles" && doc.revisions.model !== ms.revision) throw new Error("模型配置已发生变化，请重新读取设置后重试。");
           const expectedRev = fromMain ? s.mainObservedRevisions?.[String(callerConvId)]?.[block] : s.observedRevisions[block];
@@ -612,9 +593,8 @@ export class SettingsAssistant implements DeviceAssistantHost {
   }
   async registerLocalModel(input: LocalModelRegisterRequest, callerConvId?: number, signal?: AbortSignal) {
     if (!this.#h.registerLocalModel) throw new Error("当前环境不支持本地模型直连注册。");
-    for (const { ctx: c } of this.#clients.values()) {
+    for (const { ctx: c } of this.#clients.values())
       if (c.active && c.module === "models" && c.hasUnsavedChanges) throw new Error("模型设置页有尚未保存的修改，请先保存或放弃修改后再注册本地模型。");
-    }
     const reg = await this.#h.registerLocalModel(input, signal);
     const fromMain = await this.#isMainChat(callerConvId);
     await this.#commitDoc((s) => {
@@ -659,11 +639,14 @@ export class SettingsAssistant implements DeviceAssistantHost {
 }
 
 export function createSettingsAssistantExtension(get: () => SettingsAssistant) {
+  const rethrowErr = (e: unknown): never => {
+    throw e;
+  };
   return defineExtension({
     name: "kulo-settings-assistant",
     sections: [section("kulo_settings", async () => buildSettingsAssistantPrompt(await get().promptTurn()), { tag: false })],
     tools: [
-      defineTool({
+      defineJsonTool({
         name: "kulo_connection_prepare",
         description:
           "Open a secret/authorization form in the right-hand Settings chat for preset apps (`category='app'`, `app_id`), "
@@ -678,14 +661,14 @@ export function createSettingsAssistantExtension(get: () => SettingsAssistant) {
           auth_type: optEnum(["bearer", "basic", "header"]), header_name: optStr(),
           type_label: optStr(), instructions: optStr(), credential_fields: opt(arr(obj({ key: str(), label: str() }))),
         }),
-        deferred: true, replay: "safe",
-        execute: async (a, api) => jsonToolResult(await get().prepareConnection(ACT.mapConnectionPrepareArgs(a), api.callId)),
+        deferred: true, replay: "safe", catchError: rethrowErr,
+        execute: async (a, api) => get().prepareConnection(ACT.mapConnectionPrepareArgs(a), api.callId),
       }),
-      defineTool({
+      defineJsonTool({
         name: "kulo_settings_remove_connection",
         description: "Propose removing a custom model connection via a user confirmation card (not applied until confirmed). 关键词：移除模型连接 删除自定义供应商连接",
-        parameters: toolObj({ provider_id: str() }), deferred: true,
-        execute: async (a, api) => jsonToolResult(await get().removeConnection(a.provider_id, api.callId)),
+        parameters: toolObj({ provider_id: str() }), deferred: true, catchError: rethrowErr,
+        execute: async (a, api) => get().removeConnection(a.provider_id, api.callId),
       }),
     ],
   });

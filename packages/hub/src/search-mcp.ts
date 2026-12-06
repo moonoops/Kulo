@@ -15,15 +15,12 @@ import { asRecord, isRecord } from "./core/validation.js";
 import { PROTO_KEYS, SAFE_ENV_KEYS, createTempDir, isIdent, mkdirPrivate, parseUrlNoAuth, rmSafe, vals } from "./capability-helpers.js";
 import { proxyFetch } from "./http-transport.js";
 
-export interface SearchMcpOptions {
-  plan: SearchPlanView; apiKey?: string; signal?: AbortSignal; fetch?: typeof fetch; stateDir?: string;
-}
+export interface SearchMcpOptions { plan: SearchPlanView; apiKey?: string; signal?: AbortSignal; fetch?: typeof fetch; stateDir?: string }
 export type SearchMcpResult = Pick<CallToolResult, "content" | "structuredContent" | "isError">;
 export interface SearchMcpSession { tools: Tool[]; call(name: string, args: Record<string, unknown>): Promise<SearchMcpResult> }
 
 export const SEARCH_DEFAULT_URLS: Record<SearchAdapterId, string> = {
-  exa: "https://mcp.exa.ai/mcp", tavily: "https://mcp.tavily.com/mcp",
-  brave: "https://api.search.brave.com", duckduckgo: "https://duckduckgo.com",
+  exa: "https://mcp.exa.ai/mcp", tavily: "https://mcp.tavily.com/mcp", brave: "https://api.search.brave.com", duckduckgo: "https://duckduckgo.com",
 };
 export const SEARCH_RETRYABLE = new Set<SearchFailure["kind"]>(["rate_limit", "network", "timeout", "upstream", "unknown"]);
 export const SEARCH_FAIL_MESSAGES: Record<SearchFailure["kind"], string> = {
@@ -31,19 +28,16 @@ export const SEARCH_FAIL_MESSAGES: Record<SearchFailure["kind"], string> = {
   rate_limit: "搜索服务请求过于频繁，请稍后重试。", unsupported_tool: "此搜索连接没有提供所需的 MCP 工具。",
   invalid_request: "搜索请求参数不受此服务支持。", network: "无法连接搜索服务，请检查网络与代理。",
   timeout: "搜索服务响应超时。", no_results: "未检索到可引用的网页来源。",
-  ungrounded: "搜索服务没有返回可验证的网页来源。", upstream: "搜索服务返回了无效或不完整的结果。",
-  unknown: "搜索服务暂不可用。",
+  ungrounded: "搜索服务没有返回可验证的网页来源。", upstream: "搜索服务返回了无效或不完整的结果。", unknown: "搜索服务暂不可用。",
 };
 const DUCK_CFG = {
   allowBrowserCookies: false, ssrf: { trustEnvProxy: false, allowRanges: [] }, provider: "duckduckgo",
   webSearch: { enabled: true, allowedProviders: ["duckduckgo"] }, searchRouting: { providers: ["duckduckgo"] },
   maxInlineContentChars: 100_000, tools: { sourceCheck: { enabled: false } },
-  fetch: { defaultMode: "readable", allowedModes: ["readable", "raw"] },
-  fetchRouting: { providers: ["http"], allowRemoteHostedProviders: false },
+  fetch: { defaultMode: "readable", allowedModes: ["readable", "raw"] }, fetchRouting: { providers: ["http"], allowRemoteHostedProviders: false },
   githubClone: { enabled: false }, githubPrIssue: { enabled: false }, geminiWeb: { enabled: false }, image: { enabled: false },
 };
-const reqMod = createRequire(import.meta.url);
-const MAX_BODY = 2 * 1024 * 1024;
+const reqMod = createRequire(import.meta.url), MAX_BODY = 2 * 1024 * 1024;
 const REQ_ID_RE = /^(?:req_[A-Za-z0-9_-]{8,100}|[a-f\d]{16,64}|[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})$/i;
 const KNOWN_CODE_RE = /\b(invalid_api_key|insufficient_quota|rate_limit_exceeded|unauthorized|invalid_request|unsupported_parameter|quota_exceeded)\b/;
 
@@ -94,20 +88,15 @@ export function classifySearchMcpError(error: unknown): SearchAdapterError {
 }
 
 function packageBin(name: string): string {
-  const mfPath = reqMod.resolve(`${name}/package.json`);
-  const mf = JSON.parse(readFileSync(mfPath, "utf8")) as { bin?: string | Record<string, string> };
-  const bin = typeof mf.bin === "string" ? mf.bin : vals(mf.bin)[0];
-  const root = path.dirname(mfPath);
-  const entry = bin ? path.resolve(root, bin) : "";
+  const mfPath = reqMod.resolve(`${name}/package.json`), mf = JSON.parse(readFileSync(mfPath, "utf8")) as { bin?: string | Record<string, string> };
+  const bin = typeof mf.bin === "string" ? mf.bin : vals(mf.bin)[0], root = path.dirname(mfPath), entry = bin ? path.resolve(root, bin) : "";
   if (!bin || path.relative(root, entry).startsWith("..") || !existsSync(entry)) throw fail("unsupported_tool");
   return entry;
 }
 
 async function duckConfig(opts: SearchMcpOptions) {
   if (!isIdent(opts.plan.id) || PROTO_KEYS.has(opts.plan.id)) throw fail("invalid_request");
-  const directory = opts.stateDir
-    ? path.join(opts.stateDir, "search-mcp", "duckduckgo", opts.plan.id)
-    : await createTempDir(os.tmpdir(), "kulo-search-duck-");
+  const directory = opts.stateDir ? path.join(opts.stateDir, "search-mcp", "duckduckgo", opts.plan.id) : await createTempDir(os.tmpdir(), "kulo-search-duck-");
   if (opts.stateDir) await mkdirPrivate(directory);
   writeJsonFileAtomic(path.join(directory, "web-search.json"), DUCK_CFG, { fsync: false });
   return { directory, temporary: !opts.stateDir };
@@ -115,9 +104,7 @@ async function duckConfig(opts: SearchMcpOptions) {
 
 export function searchMcpStdioEnvironment(opts: SearchMcpOptions, directory?: string): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const k of DEFAULT_INHERITED_ENV_VARS) {
-    env[k] = "";
-  }
+  for (const k of DEFAULT_INHERITED_ENV_VARS) env[k] = "";
   for (const k of SAFE_ENV_KEYS) {
     const v = process.env[k];
     if (v && !v.startsWith("()")) env[k] = v;
@@ -142,15 +129,10 @@ export function duckProxyForTarget(url: string): string {
 
 export async function withSearchMcp<T>(opts: SearchMcpOptions, run: (session: SearchMcpSession) => Promise<T>): Promise<T> {
   opts.signal?.throwIfAborted();
-  const abortCtrl = new AbortController();
-  const signal = opts.signal ? AbortSignal.any([opts.signal, abortCtrl.signal]) : abortCtrl.signal;
+  const abortCtrl = new AbortController(), signal = opts.signal ? AbortSignal.any([opts.signal, abortCtrl.signal]) : abortCtrl.signal;
   let bodyFailure: SearchAdapterError | undefined, remote: StreamableHTTPClientTransport | undefined;
   let config: { directory: string; temporary: boolean } | undefined, closing = false, cleanupSignal: AbortSignal | undefined;
-  const failBody = () => {
-    bodyFailure = fail("upstream");
-    abortCtrl.abort(bodyFailure);
-    return bodyFailure;
-  };
+  const failBody = () => (bodyFailure = fail("upstream"), abortCtrl.abort(bodyFailure), bodyFailure);
   if ((opts.plan.adapter === "tavily" || opts.plan.adapter === "brave") && !opts.apiKey) throw fail("auth");
   const client = new Client({ name: "kulo-search", version: KULO_VERSION }, { capabilities: {} });
   try {
@@ -176,15 +158,13 @@ export async function withSearchMcp<T>(opts: SearchMcpOptions, run: (session: Se
         let len = 0;
         const limited = res.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
           transform(chunk, ctrl) {
-            len += chunk.byteLength;
-            if (len > MAX_BODY) throw failBody();
+            if ((len += chunk.byteLength) > MAX_BODY) throw failBody();
             ctrl.enqueue(chunk);
           },
         }));
         return new Response(limited, { status: res.status, statusText: res.statusText, headers: res.headers });
       };
-      const headers: Record<string, string> = opts.apiKey
-        ? (opts.plan.adapter === "exa" ? { "x-api-key": opts.apiKey } : { Authorization: `Bearer ${opts.apiKey}` }) : {};
+      const headers: Record<string, string> = opts.apiKey ? (opts.plan.adapter === "exa" ? { "x-api-key": opts.apiKey } : { Authorization: `Bearer ${opts.apiKey}` }) : {};
       transport = remote = new StreamableHTTPClientTransport(endpoint, {
         fetch: http, requestInit: { headers, redirect: "error" },
         reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },

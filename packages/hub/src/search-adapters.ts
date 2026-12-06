@@ -8,11 +8,9 @@ type Obj = Record<string, unknown>;
 export interface SearchAdapterResult { answer?: string; sources: WebSource[] }
 export interface SearchAdapterOptions extends mcp.SearchMcpOptions { plan: SearchPlanView; input: WebSearchInput }
 
-const MAX_RESULT_CHARS = 200_000;
-const MAX_PAGE_CHARS = 48_000;
+const MAX_RESULT_CHARS = 200_000, MAX_PAGE_CHARS = 48_000;
 const BRAVE_RANGE = { day: "pd", week: "pw", month: "pm", year: "py" } as const;
-const fail = mcp.searchAdapterFailure;
-const asArr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+const fail = mcp.searchAdapterFailure, asArr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const asText = (v: unknown, max = 12_000) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
 
 function contents(res: mcp.SearchMcpResult): string[] {
@@ -44,8 +42,7 @@ function toSources(values: unknown[], input: WebSearchInput): WebSource[] {
   };
   let valid = 0;
   for (const v of values) {
-    const item = asRecord(v);
-    const url = item && !item.error ? normalizeWebSourceUrl(item.url ?? item.uri) : undefined;
+    const item = asRecord(v), url = item && !item.error ? normalizeWebSourceUrl(item.url ?? item.uri) : undefined;
     if (!item || !url) continue;
     valid++;
     const incMiss = input.includeDomains?.length && !input.includeDomains.some((d) => matchesDomain(url, d));
@@ -79,8 +76,7 @@ function labeledResults(value: string, adapter: "exa" | "tavily"): Obj[] {
   return body.split(/\n(?=Title: )|\n\n(?=URL: )/).flatMap((block) => {
     const hdr = /^\s*(?:Title: ([^\n]+)\n)?(?:ID: [^\n]*\n)?URL: (https?:\/\/[^\s]+)\n?/.exec(block);
     if (!hdr || (adapter === "exa" && !hdr[1])) return [];
-    const rest = block.slice(hdr[0].length).replace(/\n\n---\s*$/, "");
-    const pub = /^Published: ([^\n]+)/m.exec(rest)?.[1];
+    const rest = block.slice(hdr[0].length).replace(/\n\n---\s*$/, ""), pub = /^Published: ([^\n]+)/m.exec(rest)?.[1];
     const snip = /^(?:Content:|Highlights:|Text:)\s*([\s\S]*)/m.exec(rest)?.[1];
     return [compact({
       title: hdr[1], url: hdr[2], publishedDate: pub && pub !== "N/A" ? pub : undefined,
@@ -92,8 +88,7 @@ function labeledResults(value: string, adapter: "exa" | "tavily"): Obj[] {
 function parseLabeledOrJson(res: mcp.SearchMcpResult, adapter: "exa" | "tavily"): unknown[] {
   const data = structured(res);
   if (data && Array.isArray(data.results)) return data.results;
-  const blocks = contents(res);
-  const out = blocks.flatMap((v) => labeledResults(v, adapter));
+  const blocks = contents(res), out = blocks.flatMap((v) => labeledResults(v, adapter));
   const emptyOk = blocks.some((v) =>
     /no (?:search )?results(?: found)?/i.test(v) || (adapter === "tavily" && v.includes("Detailed Results:") && !v.split("Detailed Results:")[1]?.trim()));
   if (!out.length && !emptyOk) throw fail("upstream");
@@ -103,17 +98,14 @@ function parseLabeledOrJson(res: mcp.SearchMcpResult, adapter: "exa" | "tavily")
 function braveResults(res: mcp.SearchMcpResult): unknown[] {
   const data = structured(res), g = asRecord(data?.grounding);
   if (g && Array.isArray(g.generic)) {
-    const meta = asRecord(data?.sources);
-    const items = [...g.generic, ...asArr(g.map), ...(asRecord(g.poi) ? [g.poi] : [])];
+    const meta = asRecord(data?.sources), items = [...g.generic, ...asArr(g.map), ...(asRecord(g.poi) ? [g.poi] : [])];
     return items.map((v) => {
-      const e = asRecord(v) ?? {};
-      const details = typeof e.url === "string" ? asRecord(meta?.[e.url]) : undefined;
+      const e = asRecord(v) ?? {}, details = typeof e.url === "string" ? asRecord(meta?.[e.url]) : undefined;
       return { ...e, content: asArr(e.snippets).filter((s) => typeof s === "string").join("\n\n"), published_date: asArr(details?.age)[1] };
     });
   }
   if (Array.isArray(data?.results)) return data.results;
-  const blocks = contents(res);
-  const entries = blocks.flatMap((v) => {
+  const blocks = contents(res), entries = blocks.flatMap((v) => {
     try {
       const p = asRecord(JSON.parse(v));
       return p ? [p] : [];
@@ -138,9 +130,8 @@ async function duckResults(session: mcp.SearchMcpSession, res: mcp.SearchMcpResu
   if (id && session.tools.some((c) => c.name === "get_search_content")) {
     const full = contents(await session.call("get_search_content", { responseId: id, queryIndex: 0, offset: 0, limit: 100_000 })).join("\n");
     if (/^Error retrieving query /m.test(full)) throw mcp.classifySearchMcpError(full);
-    if (/Showing chars \d+-\d+ of \d+/.test(full) || !/^## Results for: /m.test(full) || !/^\*\*Provider:\*\* duckduckgo\b/m.test(full)) {
+    if (/Showing chars \d+-\d+ of \d+/.test(full) || !/^## Results for: /m.test(full) || !/^\*\*Provider:\*\* duckduckgo\b/m.test(full))
       throw fail("upstream");
-    }
     return full.split(/\n(?=### )/).flatMap((b) => {
       const m = /^### ([^\n]+)\n(https?:\/\/[^\s]+)(?:\n\n([\s\S]*))?$/.exec(b.trim());
       return m ? [{ title: m[1], url: m[2], content: m[3] }] : [];
@@ -154,8 +145,7 @@ async function duckResults(session: mcp.SearchMcpSession, res: mcp.SearchMcpResu
 
 export async function runSearchAdapter(options: SearchAdapterOptions): Promise<SearchAdapterResult> {
   return mcp.withSearchMcp(options, async (session) => {
-    const { input } = options;
-    const max = input.maxResults ?? 5, adapter = options.plan.adapter;
+    const { input } = options, max = input.maxResults ?? 5, adapter = options.plan.adapter;
     let values: unknown[];
     if (adapter === "exa") {
       const hints = [
@@ -169,16 +159,14 @@ export async function runSearchAdapter(options: SearchAdapterOptions): Promise<S
     } else if (adapter === "tavily") {
       values = parseLabeledOrJson(await callTool(session, ["tavily_search", "tavily-search"], (t) => ({
         query: input.query, max_results: Math.max(Number(asRecord(asRecord(t.inputSchema.properties)?.max_results)?.minimum) || 1, max),
-        search_depth: "basic", include_raw_content: false,
-        include_domains: input.includeDomains, exclude_domains: input.excludeDomains, time_range: input.timeRange,
+        search_depth: "basic", include_raw_content: false, include_domains: input.includeDomains, exclude_domains: input.excludeDomains, time_range: input.timeRange,
       })), "tavily");
     } else if (adapter === "brave") {
       const inc = input.includeDomains?.length ? `(${input.includeDomains.map((d) => `site:${d}`).join(" OR ")})` : "";
       const exc = (input.excludeDomains ?? []).map((d) => `-site:${d}`);
       values = braveResults(await callTool(session, ["brave_llm_context", "brave_web_search"], () => compact({
         query: [input.query, inc, ...exc].filter(Boolean).join(" "), count: max, maximum_number_of_urls: max,
-        maximum_number_of_tokens: 8192, enable_source_metadata: true, extra_snippets: true,
-        freshness: input.timeRange ? BRAVE_RANGE[input.timeRange] : undefined,
+        maximum_number_of_tokens: 8192, enable_source_metadata: true, extra_snippets: true, freshness: input.timeRange ? BRAVE_RANGE[input.timeRange] : undefined,
       })));
     } else {
       values = await duckResults(session, await callTool(session, ["web_search"], () => ({
@@ -212,12 +200,10 @@ export async function fetchSearchPageAdapter(options: mcp.SearchMcpOptions, valu
     const cfg = adapter === "exa" ? { names: ["web_fetch_exa"], params: { urls: [url], maxCharacters: MAX_PAGE_CHARS + 1 } }
       : adapter === "tavily" ? { names: ["tavily_extract", "tavily-extract"], params: { urls: [url], format: "markdown", extract_depth: "advanced", include_images: false } }
       : { names: ["fetch_content"], params: { url, mode: "readable", proxy: mcp.duckProxyForTarget(url) } };
-    const res = await callTool(session, cfg.names, () => cfg.params);
-    const data = structured(res);
+    const res = await callTool(session, cfg.names, () => cfg.params), data = structured(res);
     let page: WebPageResult | undefined;
-    if (data) {
-      page = firstPage([...asArr(data.results), ...asArr(data.urls)], url);
-    } else {
+    if (data) page = firstPage([...asArr(data.results), ...asArr(data.urls)], url);
+    else {
       const raw = contents(res).join("\n");
       if (adapter === "tavily") page = firstPage(labeledResults(raw, "tavily"), url);
       else if (adapter === "exa") {

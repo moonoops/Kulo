@@ -18,9 +18,7 @@ export const SAFE_ENV_KEYS = [
 ] as const;
 
 export const kset = (words: string) => new Set(words.split(" "));
-export const isGoogleImageAdapter = (a: string | undefined): a is "gemini-image" | "vertex-image" =>
-  a === "gemini-image" || a === "vertex-image";
-
+export const isGoogleImageAdapter = (a: string | undefined): a is "gemini-image" | "vertex-image" => a === "gemini-image" || a === "vertex-image";
 export function isOfficialGoogleImageHost(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false;
   try {
@@ -37,26 +35,21 @@ export function isOfficialGoogleImageHost(rawUrl: string | undefined): boolean {
 }
 
 export const cloneDoc = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-export const own = <T>(rec: Readonly<Record<string, T>> | undefined, k: string): T | undefined =>
-  rec && Object.hasOwn(rec, k) ? rec[k] : undefined;
+export const own = <T>(rec: Readonly<Record<string, T>> | undefined, k: string): T | undefined => rec && Object.hasOwn(rec, k) ? rec[k] : undefined;
 export const vals = <T>(rec: Readonly<Record<string, T>> | undefined): T[] => Object.values(rec ?? {});
 export const sha256 = (v: string | Uint8Array) => createHash("sha256").update(v).digest("hex");
-export const safeInt = (v: unknown, min = 0, max = Infinity): v is number =>
-  typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
+export const safeInt = (v: unknown, min = 0, max = Infinity): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
 export const isHex64 = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 export const isCommitHex = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{40,64}$/i.test(v);
-export const isSlug = (v: unknown, max = 80): v is string =>
-  typeof v === "string" && v.length <= max && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(v);
-export const isIdent = (v: unknown, max = 160): v is string =>
-  typeof v === "string" && v.length <= max && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/.test(v);
+export const isSlug = (v: unknown, max = 80): v is string => typeof v === "string" && v.length <= max && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(v);
+export const isIdent = (v: unknown, max = 160): v is string => typeof v === "string" && v.length <= max && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/.test(v);
 export const isRegularDir = (st: { isDirectory(): boolean; isSymbolicLink(): boolean }) => st.isDirectory() && !st.isSymbolicLink();
 export const isRegularFile = (st: { isFile(): boolean; isSymbolicLink(): boolean }) => st.isFile() && !st.isSymbolicLink();
 export const isOwnedByCurrentUser = (st: { uid: number }) => typeof process.getuid !== "function" || st.uid === process.getuid();
 export const isAbsNonRoot = (v: string) => path.isAbsolute(v) && path.parse(v).root !== path.resolve(v);
 export const errCode = (e: unknown): string => (e as NodeJS.ErrnoException)?.code ?? "";
 export const isErrCode = (e: unknown, ...codes: string[]): boolean => codes.includes(errCode(e));
-export const ignoreEnoent = <T>(p: Promise<T>): Promise<T | undefined> =>
-  p.catch((e) => (isErrCode(e, "ENOENT") ? undefined : Promise.reject(e)));
+export const ignoreEnoent = <T>(p: Promise<T>): Promise<T | undefined> => p.catch((e) => (isErrCode(e, "ENOENT") ? undefined : Promise.reject(e)));
 export const mkdirPrivate = (dir: string) => fsp.mkdir(dir, { recursive: true, mode: 0o700 });
 export const rmSafe = (target: string) => fsp.rm(target, { recursive: true, force: true });
 export const writePrivateFile = (file: string, data: string | Uint8Array, excl = false) =>
@@ -77,16 +70,12 @@ export function decodeUtf8(bytes: Uint8Array, onFail: () => never): string {
 }
 
 export function canonicalJson(value: unknown, skipUndefined = true): string {
-  const order = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.map(order);
-    if (!v || typeof v !== "object") return v;
-    return Object.fromEntries(
-      Object.entries(v as Record<string, unknown>)
-        .filter(([, x]) => !skipUndefined || x !== undefined)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, x]) => [k, order(x)]),
+  const order = (v: unknown): unknown => Array.isArray(v) ? v.map(order)
+    : !v || typeof v !== "object" ? v
+    : Object.fromEntries(
+      Object.entries(v as Record<string, unknown>).filter(([, x]) => !skipUndefined || x !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, order(x)]),
     );
-  };
   return JSON.stringify(order(value));
 }
 export const canonicalFingerprint = (v: unknown) => sha256(canonicalJson(v, true));
@@ -95,18 +84,15 @@ export function assertAllowedKeys(v: unknown, allowed: ReadonlySet<string>, onFa
   if (!isRecord(v) || Object.keys(v).some((k) => !allowed.has(k))) onFail();
   return v;
 }
-
 export function readSafeText(v: unknown, max: number, onFail: () => never): string {
   if (typeof v !== "string" || !v.trim() || v.length > max || /[\x00-\x1f\x7f]/.test(v)) onFail();
   return v.trim();
 }
-
 export function readSafeId(v: unknown, max: number, onFail: () => never, re?: RegExp): string {
   const s = readSafeText(v, max, onFail);
   if (PROTO_KEYS.has(s) || (re && !re.test(s))) onFail();
   return s;
 }
-
 export function assertRelPath(
   v: unknown, onFail: () => never,
   opts: { max?: number; checkProto?: boolean; sensitive?: RegExp; onPartFail?: () => never } = {},
@@ -118,10 +104,8 @@ export function assertRelPath(
   }
   return parts.join("/");
 }
-
 export function parseUrlNoAuth(
-  raw: string, onFail: () => never,
-  opts: { httpsOnly?: boolean; allowLocalHttp?: boolean; allowPort?: boolean } = {},
+  raw: string, onFail: () => never, opts: { httpsOnly?: boolean; allowLocalHttp?: boolean; allowPort?: boolean } = {},
 ): URL {
   let u: URL;
   try {
@@ -235,8 +219,7 @@ export async function walkRegularTree(
     for (const e of entries) {
       const rel = prefix ? `${prefix}/${e.name}` : e.name;
       if (opts.skip?.(e.name, rel, prefix, e.isDirectory())) continue;
-      const abs = path.join(cur, e.name);
-      const st = await fsp.lstat(abs);
+      const abs = path.join(cur, e.name), st = await fsp.lstat(abs);
       if (st.isSymbolicLink() || (!st.isFile() && !st.isDirectory())) opts.onBad();
       if (st.isDirectory()) {
         await walk(abs, rel);
@@ -264,12 +247,8 @@ export function buildCleanEnv(
   parent: NodeJS.ProcessEnv, extra: Record<string, string | undefined> = {}, keys: readonly string[] = SAFE_ENV_KEYS,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const k of keys) {
-    if (parent[k] !== undefined) env[k] = parent[k];
-  }
-  for (const [k, v] of Object.entries(extra)) {
-    if (v !== undefined) env[k] = v;
-  }
+  for (const k of keys) if (parent[k] !== undefined) env[k] = parent[k];
+  for (const [k, v] of Object.entries(extra)) if (v !== undefined) env[k] = v;
   return env;
 }
 
@@ -363,25 +342,16 @@ export interface SyncedProviderImageSource {
   preset?: string; vertexProject?: string; vertexLocation?: string; models: readonly P.CustomModelConfig[];
 }
 
-export function normCapabilityUrl(
-  value: unknown, adapter: P.MediaAdapterId, onMissingCustom: () => never, onBad: () => never,
-): string {
+export function normCapabilityUrl(value: unknown, adapter: P.MediaAdapterId, onMissingCustom: () => never, onBad: () => never): string {
   if (adapter === "custom-image" && value === undefined) onMissingCustom();
   const raw = value === undefined ? CAP_DEFAULT_URLS[adapter]! : readSafeText(value, 2048, onBad);
-  const url = parseUrlNoAuth(raw, onBad);
-  const p = url.pathname.replace(/\/+$/, "");
-  const vtx = P.isOfficialVertexBaseUrl(url.toString());
+  const url = parseUrlNoAuth(raw, onBad), p = url.pathname.replace(/\/+$/, ""), vtx = P.isOfficialVertexBaseUrl(url.toString());
   if (adapter === "vertex-image") {
-    url.pathname = !p ? "/v1"
-      : vtx && /\/v1beta$/i.test(p) ? p.replace(/\/v1beta$/i, "/v1")
+    url.pathname = !p ? "/v1" : vtx && /\/v1beta$/i.test(p) ? p.replace(/\/v1beta$/i, "/v1")
       : !p.split("/").some((s) => /^v\d+(?:beta\d*)?$/.test(s)) ? `${p}/v1` : p;
-  } else if (!p) {
-    url.pathname = adapter === "openai-image" || vtx ? "/v1" : "/v1beta";
-  } else if (adapter === "gemini-image" && url.hostname !== "generativelanguage.googleapis.com" && !vtx && /\/v1$/i.test(p)) {
-    url.pathname = p.replace(/\/v1$/i, "/v1beta");
-  } else if (adapter === "openai-image" && url.hostname !== "api.openai.com" && /\/v1beta$/i.test(p)) {
-    url.pathname = p.replace(/\/v1beta$/i, "/v1");
-  }
+  } else if (!p) url.pathname = adapter === "openai-image" || vtx ? "/v1" : "/v1beta";
+  else if (adapter === "gemini-image" && url.hostname !== "generativelanguage.googleapis.com" && !vtx && /\/v1$/i.test(p)) url.pathname = p.replace(/\/v1$/i, "/v1beta");
+  else if (adapter === "openai-image" && url.hostname !== "api.openai.com" && /\/v1beta$/i.test(p)) url.pathname = p.replace(/\/v1beta$/i, "/v1");
   return url.toString().replace(/\/+$/, "");
 }
 
@@ -400,9 +370,7 @@ export function resolveSyncedImageEntry(p: SyncedProviderImageSource, m: P.Custo
   const modelId = isGoogleImageAdapter(adapter) ? P.cleanGoogleImageModelId(m.id) : m.id.trim();
   if (!modelId || !CAP_MODEL_RE.test(modelId) || (adapter === "openai-image" && /^dall-e-/i.test(modelId))) return undefined;
   const preset = P.getImageModelPreset(adapter, modelId);
-  let baseUrl: string;
-  let profile: P.ImageModelProfile;
-  let customAdapter: P.CustomImageAdapter | undefined;
+  let baseUrl: string, profile: P.ImageModelProfile, customAdapter: P.CustomImageAdapter | undefined;
   const abort = (): never => {
     throw new Error("skip");
   };
@@ -451,15 +419,13 @@ export function selectMediaCandidate(
   snap: P.CapabilitySnapshot, id: string | undefined, kind: P.MediaKind,
   format?: P.MediaOutputFormat, request?: Partial<P.MediaJobRequest>,
 ) {
-  const p = request?.parameters;
-  const refs = request?.inputAssetIds?.length ?? 0;
+  const p = request?.parameters, refs = request?.inputAssetIds?.length ?? 0;
   const fmt = format ?? p?.format ?? (request?.intent === "animate" ? "gif" : request?.intent === "vector" ? "svg" : undefined);
   const intent = request?.intent ?? (refs ? "edit" : fmt === "gif" ? "animate" : fmt === "svg" ? "vector" : "generate");
   const byConn = (x: string) => snap.connections.find((c) => c.id === x);
   const okParams = (c: P.CapabilityRecord) => {
     if (!request || kind !== "image") return true;
-    const conn = byConn(c.connectionId);
-    const prof = c.imageProfile ?? (conn ? P.getImageModelProfile(conn.adapter, c.modelId) : undefined);
+    const conn = byConn(c.connectionId), prof = c.imageProfile ?? (conn ? P.getImageModelProfile(conn.adapter, c.modelId) : undefined);
     if (!conn || !prof) return false;
     const pv = compact({ ...p, format: fmt, count: request.count, aspectRatio: request.aspectRatio, quality: request.quality }) as Record<string, unknown>;
     if (isGoogleImageAdapter(conn.adapter) && typeof pv.quality === "string" && ["0.5K", "1K", "2K", "4K"].includes(pv.quality)) {
@@ -481,8 +447,7 @@ export function selectMediaCandidate(
     && (request?.count ?? p?.count ?? 1) <= c.maxOutputs
     && (p?.background !== "transparent" || c.imageProfile?.supportsTransparency) && okParams(c));
   const routing = snap.imageRouting ?? { mode: "auto", preference: "balanced", instructions: "", rules: [] };
-  const pref = request?.preference ?? routing.preference;
-  const prompt = request?.prompt?.toLocaleLowerCase() ?? "";
+  const pref = request?.preference ?? routing.preference, prompt = request?.prompt?.toLocaleLowerCase() ?? "";
   const rule = !id && kind === "image" && routing.mode === "auto"
     ? routing.rules.find((r) =>
       r.enabled && avail.some((c) => c.id === r.capabilityId) && (!r.intents?.length || r.intents.includes(intent))
@@ -503,14 +468,8 @@ export function selectMediaCandidate(
   return { chosen, fmt, selectionReason };
 }
 
-const RT_PREFS = kset("balanced speed quality cost");
-const RT_INTENTS = kset("generate edit animate vector");
-const RT_FORMATS = kset("png jpeg webp gif svg");
-const RT_KEYS = {
-  routing: kset("priority useCases instructions"),
-  settings: kset("mode preference instructions rules"),
-  rule: kset("id name capabilityId enabled intents keywords formats preference"),
-};
+const RT_PREFS = kset("balanced speed quality cost"), RT_INTENTS = kset("generate edit animate vector"), RT_FORMATS = kset("png jpeg webp gif svg");
+const RT_KEYS = { routing: kset("priority useCases instructions"), settings: kset("mode preference instructions rules"), rule: kset("id name capabilityId enabled intents keywords formats preference") };
 const isStrList = (v: unknown, maxLen: number, itemMax: number) =>
   Array.isArray(v) && v.length <= maxLen && v.every((s) => typeof s === "string" && s.trim() && s.length <= itemMax);
 
@@ -524,18 +483,13 @@ export function validateCapabilityRouting(rawRt: NonNullable<P.CapabilityRecord[
 
 export function validateImageRoutingShape(s: P.ImageRoutingSettings, onBad: (msg: string) => never): void {
   assertAllowedKeys(s, RT_KEYS.settings, () => onBad("图像调用规则无效。"));
-  if (
-    !["auto", "default"].includes(s.mode) || !RT_PREFS.has(s.preference)
-    || typeof s.instructions !== "string" || s.instructions.length > 4000
-    || !Array.isArray(s.rules) || s.rules.length > 40
-  ) onBad("图像调用规则无效。");
+  if (!["auto", "default"].includes(s.mode) || !RT_PREFS.has(s.preference) || typeof s.instructions !== "string"
+    || s.instructions.length > 4000 || !Array.isArray(s.rules) || s.rules.length > 40) onBad("图像调用规则无效。");
 }
 
 export function validateImageRoutingRules(
-  rules: readonly P.ImageRoutingRule[],
-  requireImageCap: (id: string) => boolean,
-  onBad: (msg: string) => never,
-  onBadId: (label: string) => never,
+  rules: readonly P.ImageRoutingRule[], requireImageCap: (id: string) => boolean,
+  onBad: (msg: string) => never, onBadId: (label: string) => never,
 ): void {
   const ids = new Set<string>();
   for (const r of rules) {
@@ -548,8 +502,7 @@ export function validateImageRoutingRules(
     if (!requireImageCap(r.capabilityId)) onBad("调用规则需要图像模型。");
     const condOk = (r.intents === undefined || (Array.isArray(r.intents) && r.intents.length <= 4 && r.intents.every((i) => RT_INTENTS.has(i))))
       && (r.formats === undefined || (Array.isArray(r.formats) && r.formats.length <= 5 && r.formats.every((f) => RT_FORMATS.has(f))))
-      && (r.keywords === undefined || isStrList(r.keywords, 20, 100))
-      && (r.preference === undefined || RT_PREFS.has(r.preference));
+      && (r.keywords === undefined || isStrList(r.keywords, 20, 100)) && (r.preference === undefined || RT_PREFS.has(r.preference));
     if (!condOk) onBad("调用规则条件无效。");
   }
 }
@@ -562,11 +515,8 @@ export async function probeImageModelEndpoint(
     const headers: Record<string, string> = adapter === "gemini-image"
       ? { "x-goog-api-key": key, ...(!isOfficialGoogleImageHost(baseUrl) ? { Authorization: `Bearer ${key}` } : {}) }
       : { Authorization: `Bearer ${key}` };
-    const res = await fetchFn(`${baseUrl}/models/${encodeURIComponent(modelId)}`, {
-      method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(10_000),
-    });
-    let status: P.CapabilityStatus = "unverified";
-    let error: string | undefined;
+    const res = await fetchFn(`${baseUrl}/models/${encodeURIComponent(modelId)}`, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(10_000) });
+    let status: P.CapabilityStatus = "unverified", error: string | undefined;
     if (res.ok) {
       let matched = false;
       try {

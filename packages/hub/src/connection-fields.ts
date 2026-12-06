@@ -2,14 +2,11 @@ import fs from "node:fs";
 import net from "node:net";
 import { createHash, createPrivateKey, randomUUID } from "node:crypto";
 import {
-  inspectSensitiveText, redactDeviceInvitationText, redactSensitiveText,
-  SENSITIVE_TEXT_REDACTION,
-  type ConnectionAccessRequest as AccessReq, type ConnectionCategory,
-  type ConnectionCredentialField as CredField, type ConnectionFields as CF,
-  type ConnectionKind as Kind, type ConnectionPrepareRequest, type ConnectionRecordView,
-  type ConnectionSaveRequest as SaveReq, type ConnectionSecrets as CS,
-  type ConnectionSetupInput as SetupInp, type ConnectionUseOperation,
-  type McpAuthMode, type McpTransportKind,
+  inspectSensitiveText, redactDeviceInvitationText, redactSensitiveText, SENSITIVE_TEXT_REDACTION,
+  type ConnectionAccessRequest as AccessReq, type ConnectionCategory, type ConnectionCredentialField as CredField,
+  type ConnectionFields as CF, type ConnectionKind as Kind, type ConnectionPrepareRequest, type ConnectionRecordView,
+  type ConnectionSaveRequest as SaveReq, type ConnectionSecrets as CS, type ConnectionSetupInput as SetupInp,
+  type ConnectionUseOperation, type McpAuthMode, type McpTransportKind,
 } from "@kulo/protocol";
 import { COMPOSIO_PRESET_ID } from "./composio-bridge.js";
 import { getConnectionApplication } from "./connection-applications.js";
@@ -25,19 +22,12 @@ import {
 import { isCloudMetadataHostOrIp, isPrivateOrLoopbackHost } from "./net-policy.js";
 
 export { isLocalBoundMcp, isMcpHttpOAuth, isSafeAuthHeader, textField };
-const SECRET_FIELDS = ["password", "privateKey", "passphrase", "apiKey"] as const;
-const SECRET_SET = new Set<string>(SECRET_FIELDS);
-const KNOWN_KINDS: Kind[] = ["ssh", "account", "api-key", "custom", "app", "mcp"];
-const MAX_CREDENTIAL_FIELDS = 32;
+const SECRET_FIELDS = ["password", "privateKey", "passphrase", "apiKey"] as const, SECRET_SET = new Set<string>(SECRET_FIELDS);
+const KNOWN_KINDS: Kind[] = ["ssh", "account", "api-key", "custom", "app", "mcp"], MAX_CREDENTIAL_FIELDS = 32;
 export const MAX_CONNECTION_RECORDS = 256;
 
-export interface StoredConnection extends ConnectionRecordView {
-  credentialRef?: string; trustedHostFingerprint?: string; boundNodeId?: string;
-}
-export interface ConnectionDocument {
-  version: 1; connections: ConnMap; inputs: Record<string, SetupInp>;
-  imports: Record<string, string[]>; requests: Record<string, AccessReq>;
-}
+export interface StoredConnection extends ConnectionRecordView { credentialRef?: string; trustedHostFingerprint?: string; boundNodeId?: string }
+export interface ConnectionDocument { version: 1; connections: ConnMap; inputs: Record<string, SetupInp>; imports: Record<string, string[]>; requests: Record<string, AccessReq> }
 
 type Dict = Record<string, string>;
 type SC = StoredConnection;
@@ -162,7 +152,9 @@ function normalizedSecrets(v: unknown, kind: Kind, t?: McpTransportKind, auth?: 
         if (!val.startsWith("-----BEGIN OPENSSH PRIVATE KEY-----")) {
           try {
             createPrivateKey({ key: val, passphrase: (v as CS).passphrase });
-          } catch { fail("SSH 私钥或私钥口令无效。"); }
+          } catch {
+            fail("SSH 私钥或私钥口令无效。");
+          }
         }
       }
     }
@@ -175,8 +167,7 @@ function normalizedSecrets(v: unknown, kind: Kind, t?: McpTransportKind, auth?: 
 function informationRequest(text: string): { name: string; value: string } | undefined {
   const m = INFO_RE.exec(text.trim());
   if (!m) return undefined;
-  const name = m[1]!.trim();
-  const value = m[2]!.trim();
+  const name = m[1]!.trim(), value = m[2]!.trim();
   return !name || !value || INFO_BAD_NAME.test(name) || INFO_BAD_VAL.test(value) ? undefined : { name, value };
 }
 const requiresCustomSecretFallback = (s: CS) =>
@@ -238,24 +229,20 @@ export function normalizeFields(inp: CF, stateDir?: string, opts?: { allowPrivat
       credentialFields: app.authentication === "token" ? [{ key: "apiKey", label: "访问令牌" }] : [],
     });
   }
-  if (inp.kind === "mcp") {
-    return normalizeMcpConnectionFields(inp, { stateDir, allowPrivateHttp: opts?.allowPrivateHttp, credentialSchema, allowedSecretKeyFor });
-  }
+  if (inp.kind === "mcp") return normalizeMcpConnectionFields(inp, { stateDir, allowPrivateHttp: opts?.allowPrivateHttp, credentialSchema, allowedSecretKeyFor });
   check(inp.appId === undefined && inp.category !== "app", "请从预置应用入口连接应用。");
   const category = inp.category ?? "credential";
   assertCat(category, inp.kind);
   const name = textField(inp.name, "连接名称", 120);
   check(name, "请填写连接名称。");
-  const username = textField(inp.username, "用户名", 256);
-  const schema = credentialSchema(inp.credentialFields);
+  const username = textField(inp.username, "用户名", 256), schema = credentialSchema(inp.credentialFields);
   check(inp.kind === "custom" || !schema?.some((f) => !SECRET_SET.has(f.key)), "此连接类型不支持该凭据字段。");
   const out: CF = compact({
     name, kind: inp.kind, category, username, typeLabel: textField(inp.typeLabel, "连接类型名称", 120),
     instructions: instructionsField(inp.instructions), credentialFields: schema,
   });
   if (inp.kind === "ssh") {
-    const raw = textField(inp.host, "主机地址", 253);
-    const host = raw?.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+    const raw = textField(inp.host, "主机地址", 253), host = raw?.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
     check(!host || net.isIP(host) || /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(host), "主机地址无效。");
     check(!username || /^[a-zA-Z0-9_][a-zA-Z0-9_.@\\-]{0,127}$/.test(username), "SSH 用户名无效。");
     const port = inp.port ?? 22;
@@ -320,9 +307,10 @@ export function loadConnectionsDocument(file: string, stateDir: string): Connect
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch { fail("连接记录损坏，请恢复有效的本地记录。", "connection_storage_corrupt", 500); }
-  const doc = raw as Partial<ConnectionDocument>;
-  const bad = "连接记录格式无效。";
+  } catch {
+    fail("连接记录损坏，请恢复有效的本地记录。", "connection_storage_corrupt", 500);
+  }
+  const doc = raw as Partial<ConnectionDocument>, bad = "连接记录格式无效。";
   checkC(doc?.version === 1 && doc.connections && doc.inputs && doc.imports && keys(doc.connections).length <= MAX_CONNECTION_RECORDS, bad, "storage_corrupt", 500);
   for (const [id, r] of entries(doc.connections)) {
     checkC(
@@ -350,13 +338,10 @@ export function prepareSaveDraft(req: SaveReq, prev: SC | undefined, allowDirect
     draft.typeLabel ??= prev?.typeLabel;
     draft.instructions ??= prev?.instructions;
     if (draft.credentialFields === undefined) {
-      const s = schemaOf(prev);
-      const seen = new Set(s.map((f) => f.key));
+      const s = schemaOf(prev), seen = new Set(s.map((f) => f.key));
       draft.credentialFields = [...s, ...keys(supplied).filter((k) => !seen.has(k)).map((k) => ({ key: k, label: fieldLabel(k) }))];
     }
-  } else if (req.kind !== "mcp" && draft.credentialFields === undefined && prev?.credentialFields) {
-    draft.credentialFields = prev.credentialFields;
-  }
+  } else if (req.kind !== "mcp" && draft.credentialFields === undefined && prev?.credentialFields) draft.credentialFields = prev.credentialFields;
   return { draft, supplied };
 }
 
@@ -384,10 +369,8 @@ export function buildPreparedInput(
       && (req.category === undefined || req.category === "app") && (!existing || existing.appId === appId)),
     "请使用对应的预置应用入口。",
   );
-  const target = existing ?? (appId ? vals(conns).find((r) => r.kind === "app" && r.appId === appId) : undefined);
-  const app = appId ? getConnectionApplication(appId) : undefined;
-  const pid = req.mcpPresetId ?? target?.mcpPresetId;
-  const preset = !app && (req.kind === "mcp" || target?.kind === "mcp" || req.mcpPresetId) && pid ? getMcpPreset(pid) : undefined;
+  const target = existing ?? (appId ? vals(conns).find((r) => r.kind === "app" && r.appId === appId) : undefined), app = appId ? getConnectionApplication(appId) : undefined;
+  const pid = req.mcpPresetId ?? target?.mcpPresetId, preset = !app && (req.kind === "mcp" || target?.kind === "mcp" || req.mcpPresetId) && pid ? getMcpPreset(pid) : undefined;
   checkC(
     preset?.id !== COMPOSIO_PRESET_ID && target?.mcpPresetId !== COMPOSIO_PRESET_ID,
     "Composio 连接请通过左侧「添加应用 → Composio」或该行的「编辑 / 管理应用」配置。", "composio_route_required",
@@ -435,8 +418,7 @@ export function validateUsePreflight(
   checkC(r.kind !== "custom" || infoRead, "此凭据已安全保存，当前未接入对应的执行工具。", "adapter_unavailable", 409);
   if (r.kind === "app") {
     checkC(op.kind === "app", "预置应用不能使用通用 SSH 或 HTTP 操作。", "application_action_invalid");
-    const def = getConnectionApplication(r.appId);
-    const act = def.actions.find((a) => a.id === op.action);
+    const def = getConnectionApplication(r.appId), act = def.actions.find((a) => a.id === op.action);
     checkC(def.authentication !== "macos" || platform === "darwin", MSG_MAC, "application_unavailable", 503);
     checkC(act, "此应用不支持该操作。", "application_action_invalid");
     checkC(r.status === "verified" && appConnected, "请先连接并完成此应用的授权。", "application_not_ready", 409);
@@ -517,8 +499,7 @@ export function buildChatSaveRequests(
       trustedInformation: Boolean(parsed.information),
     }];
   }
-  const secrets: CS = {};
-  const extras: CS[] = [];
+  const secrets: CS = {}, extras: CS[] = [];
   for (const it of parsed.inspection.secrets) {
     const key = it.kind === "token" ? "apiKey" : it.kind;
     if (!SECRET_SET.has(key)) continue;
@@ -526,11 +507,8 @@ export function buildChatSaveRequests(
     if (!secrets[k]) secrets[k] = it.value;
     else if (secrets[k] !== it.value && !extras.some((e) => e[k] === it.value)) extras.push({ [k]: it.value });
   }
-  const m = parsed.inspection.metadata;
-  const fb = requiresCustomSecretFallback(secrets);
-  const kind = inferKind(secrets, m.kind, Boolean(m.host));
-  const fallback = kind === "ssh" ? m.host || "SSH 连接"
-    : m.url ? new URL(m.url).hostname : kind === "custom" ? "自定义凭据" : `${CHAT_PREFIX[kind]} 连接`;
+  const m = parsed.inspection.metadata, fb = requiresCustomSecretFallback(secrets), kind = inferKind(secrets, m.kind, Boolean(m.host));
+  const fallback = kind === "ssh" ? m.host || "SSH 连接" : m.url ? new URL(m.url).hostname : kind === "custom" ? "自定义凭据" : `${CHAT_PREFIX[kind]} 连接`;
   const name = m.name || fallback;
   const fields: CF = fb ? { name: redact(name), kind: "custom", ...customMeta(secrets) }
     : compact({ name: redact(name), kind, host: m.host, port: m.port, username: m.username, url: m.url });
@@ -658,10 +636,10 @@ export class ConnectionAccessBook {
   readonly #gr = new Map<string, { epoch: number; revs: Map<string, number> }>();
   readonly #reqs = new Map<string, AccessReq>();
 
-  load(reqs: Record<string, AccessReq>): void { for (const r of vals(reqs)) this.#reqs.set(r.id, r); }
-  snapshotRequests(): AccessReq[] { return [...this.#reqs.values()].map(cloneJson); }
-  toRecord(): Record<string, AccessReq> { return Object.fromEntries(this.#reqs); }
-  getRequest(id: string): AccessReq | undefined { return this.#reqs.has(id) ? cloneJson(this.#reqs.get(id)!) : undefined; }
+  load = (reqs: Record<string, AccessReq>): void => void vals(reqs).forEach((r) => this.#reqs.set(r.id, r));
+  snapshotRequests = (): AccessReq[] => [...this.#reqs.values()].map(cloneJson);
+  toRecord = (): Record<string, AccessReq> => Object.fromEntries(this.#reqs);
+  getRequest = (id: string): AccessReq | undefined => (this.#reqs.has(id) ? cloneJson(this.#reqs.get(id)!) : undefined);
   hasPending(cid: number, tids?: ReadonlySet<string>): boolean {
     return [...this.#reqs.values()].some((r) => r.status === "pending" && (r.conversationId === cid || Boolean(tids?.has(r.ticketId))));
   }
@@ -669,7 +647,7 @@ export class ConnectionAccessBook {
     this.#gr.clear();
     this.#reqs.clear();
   }
-  revokeTicket(tid: string): void { this.#gr.delete(tid); }
+  revokeTicket = (tid: string): void => void this.#gr.delete(tid);
   #revoke(pred: (r: AccessReq) => boolean) {
     for (const r of this.#reqs.values()) {
       if (!pred(r)) continue;
@@ -699,7 +677,7 @@ export class ConnectionAccessBook {
     const g = this.#gr.get(tid);
     return Boolean(!updating.has(cid) && liveRev !== undefined && g && g.epoch === epoch && g.revs.get(cid) === liveRev);
   }
-  cancelTicketRequests(tid: string): void { this.#revoke((r) => r.ticketId === tid && r.status === "pending"); }
+  cancelTicketRequests = (tid: string): void => this.#revoke((r) => r.ticketId === tid && r.status === "pending");
   revokeConnection(cid: string): void {
     for (const g of this.#gr.values()) g.revs.delete(cid);
     this.#revoke((r) => r.connectionId === cid && (r.status === "pending" || r.status === "approved"));

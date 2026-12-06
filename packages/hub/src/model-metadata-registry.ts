@@ -41,9 +41,7 @@ function mergeWebSearch(
   addMissing: boolean,
 ) {
   const out: Record<string, ModelMetadataEntry> = addMissing ? { ...secondary, ...primary } : { ...primary };
-  for (const [id, e] of Object.entries(secondary ?? {})) {
-    if (e.webSearch && out[id] && !out[id]!.webSearch) out[id] = { ...out[id]!, webSearch: true };
-  }
+  for (const [id, e] of Object.entries(secondary ?? {})) if (e.webSearch && out[id] && !out[id]!.webSearch) out[id] = { ...out[id]!, webSearch: true };
   return out;
 }
 
@@ -96,8 +94,7 @@ export class KuloModelMetadataRegistry {
   }
 
   getCatalog = () => this.#load();
-  lookup = (modelId: string, options?: { preset?: string; api?: CustomProviderApi }) =>
-    lookupModelInCatalog(this.#load(), modelId, options);
+  lookup = (modelId: string, options?: { preset?: string; api?: CustomProviderApi }) => lookupModelInCatalog(this.#load(), modelId, options);
 
   async #fetchSource(url: string, etag: string | undefined, signal: AbortSignal) {
     const headers: Record<string, string> = { Accept: "application/json", "Cache-Control": "no-cache", ...(etag ? { "If-None-Match": etag } : {}) };
@@ -124,8 +121,7 @@ export class KuloModelMetadataRegistry {
         this.#fetchSource(this.#o.modelsDevUrl ?? DEFAULT_MODELS_DEV_URL, options.force ? undefined : this.#etagM, signal),
         this.#fetchSource(this.#o.liteLLMUrl ?? DEFAULT_LITELLM_URL, options.force ? undefined : this.#etagL, signal),
       ]);
-      const now = Date.now();
-      const lTag = lRes.status === "ok" || lRes.status === "not_modified" ? lRes.etag : undefined;
+      const now = Date.now(), lTag = lRes.status === "ok" || lRes.status === "not_modified" ? lRes.etag : undefined;
       if (mRes.status === "not_modified" && lRes.status !== "ok") return this.#commit(cur, now, { m: mRes.etag, l: lTag }, false);
       if (mRes.status === "ok") {
         const next = buildNormalizedCatalog(mRes.data, lRes.status === "ok" ? lRes.data : undefined, now);

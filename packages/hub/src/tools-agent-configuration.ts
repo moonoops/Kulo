@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
+import { defineExtension, section } from "@earendil-works/pi-durable";
 import { arr, bool, num, oneOf, opt, str } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import type { AgentConfigurationPatch, KuloAgentConfiguration } from "./agent-configuration.js";
 import {
-  jsonToolResult, optBool, optEnum, optStr, optStrArr,
-  reqStr, safeJsonParse, strEnum, toolObj, type ToolArgsOf,
+  defineJsonTool, jsonToolResult, optBool, optEnum, optStr, optStrArr,
+  rawToolResult, reqStr, safeJsonParse, strEnum, toolObj, type JsonToolSpec, type ToolArgsOf,
 } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
 import type { KuloModelConfiguration } from "./model-configuration.js";
@@ -25,6 +25,11 @@ export interface AgentConfigurationToolsOptions {
 
 const cmdId = (callId: string) =>
   isSafeConfigId(callId) ? callId : `agent-call-${createHash("sha256").update(callId).digest("hex")}`;
+const rethrowErr = (e: unknown): never => {
+  throw e;
+};
+const rawJsonTool = <T extends object>(spec: Omit<JsonToolSpec<T>, "catchError">) =>
+  defineJsonTool<T>({ ...spec, catchError: rethrowErr });
 
 const AGENT_FIELDS = {
   label: optStr(), when_to_use: optStr(), prompt: optStr(), model_id: optStr(),
@@ -52,9 +57,7 @@ export function createAgentConfigurationToolsExtension(options: AgentConfigurati
     if (
       cap.module !== "workers" || cap.active !== true
       || !Number.isSafeInteger(cap.pageGeneration) || cap.pageGeneration! < 1
-    ) {
-      throw new Error("请在智能体设置页面发起外部 Agent 配置。");
-    }
+    ) throw new Error("请在智能体设置页面发起外部 Agent 配置。");
     return {
       clientId: cap.clientId,
       guard: async () => {
@@ -63,9 +66,7 @@ export function createAgentConfigurationToolsExtension(options: AgentConfigurati
           cur.clientId !== cap.clientId || cur.module !== "workers" || cur.active !== true
           || cur.pageGeneration !== cap.pageGeneration
           || cur.target?.kind !== cap.target?.kind || cur.target?.id !== cap.target?.id
-        ) {
-          throw new Error("智能体设置页面或配置目标已切换，请重新发起操作。");
-        }
+        ) throw new Error("智能体设置页面或配置目标已切换，请重新发起操作。");
       },
     };
   };
@@ -73,9 +74,9 @@ export function createAgentConfigurationToolsExtension(options: AgentConfigurati
   const tool = <T extends object>(
     name: string, description: string, parameters: T,
     run: (a: ToolArgsOf<T>, s: Scope, callId: string) => Promise<unknown>, replay?: "safe",
-  ) => defineTool<T>({
+  ) => rawJsonTool<T>({
     name, description, parameters, ...(replay ? { replay } : {}),
-    execute: async (a, api) => jsonToolResult(await run(a, await scope(Number(api.conversationId)), api.callId)),
+    execute: async (a, api) => run(a, await scope(Number(api.conversationId)), api.callId),
   });
   const svc = options.service;
   return defineExtension({
@@ -123,13 +124,9 @@ export function createAgentConfigurationToolsExtension(options: AgentConfigurati
         "kulo_agent_configuration_prepare",
         "Create or resume the current window's external Agent draft on a connected computer (`env_id`); "
         + "pass `agent_id` when editing a saved external Agent.",
-        toolObj({
-          client_kind: strEnum(P.ASSISTANT_CONFIGURABLE_EXTERNAL_AGENT_KINDS),
-          env_id: str(), agent_id: optStr(),
-        }),
+        toolObj({ client_kind: strEnum(P.ASSISTANT_CONFIGURABLE_EXTERNAL_AGENT_KINDS), env_id: str(), agent_id: optStr() }),
         (a, s, id) => svc.prepare({
-          clientId: s.clientId, kind: a.client_kind, envId: a.env_id,
-          agentId: a.agent_id || undefined, commandId: cmdId(id),
+          clientId: s.clientId, kind: a.client_kind, envId: a.env_id, agentId: a.agent_id || undefined, commandId: cmdId(id),
         }, s.guard),
       ),
       tool(
@@ -138,13 +135,10 @@ export function createAgentConfigurationToolsExtension(options: AgentConfigurati
         + "naming only; `project_ids: []` = all projects & ungrouped tasks on bound device), optional `model_id`/"
         + "`thinking_level` (empty/`auto` = native default), and `allow_subagents` (no secrets or arbitrary commands).",
         toolObj({
-          expected_revision: num(),
-          client_kind: optEnum(P.ASSISTANT_CONFIGURABLE_EXTERNAL_AGENT_KINDS),
+          expected_revision: num(), client_kind: optEnum(P.ASSISTANT_CONFIGURABLE_EXTERNAL_AGENT_KINDS),
           env_id: optStr(), ...AGENT_FIELDS,
         }),
-        (a, s) => svc.updateDraft({
-          clientId: s.clientId, expectedRevision: a.expected_revision, patch: mapPatch(a, false),
-        }, s.guard),
+        (a, s) => svc.updateDraft({ clientId: s.clientId, expectedRevision: a.expected_revision, patch: mapPatch(a, false) }, s.guard),
       ),
       tool(
         "kulo_agent_configuration_detect",
@@ -174,9 +168,7 @@ export function createAgentConfigurationToolsExtension(options: AgentConfigurati
         toolObj({ expected_revision: num(), run_test: bool() }),
         ({ expected_revision, run_test }, s, id) => {
           if (!run_test) throw new Error("真实收发测试需要用户明确同意；只检查协议请使用 probe。");
-          return svc.verify({
-            clientId: s.clientId, expectedRevision: expected_revision, commandId: cmdId(id), runTest: true,
-          }, s.guard);
+          return svc.verify({ clientId: s.clientId, expectedRevision: expected_revision, commandId: cmdId(id), runTest: true }, s.guard);
         },
       ),
       tool(
@@ -184,18 +176,15 @@ export function createAgentConfigurationToolsExtension(options: AgentConfigurati
         "Save a detected and protocol-probed external Agent (enabled by default only for roundtrip-verified "
         + "supported drivers; protocol-only or experimental configs save disabled).",
         toolObj({ expected_revision: num() }),
-        ({ expected_revision }, s, id) => svc.save({
-          clientId: s.clientId, expectedRevision: expected_revision, commandId: cmdId(id),
-        }, s.guard),
+        ({ expected_revision }, s, id) => svc.save({ clientId: s.clientId, expectedRevision: expected_revision, commandId: cmdId(id) }, s.guard),
       ),
       tool(
         "kulo_agent_configuration_remove",
         "Remove a saved external Agent entry on explicit user request (`expected_revision` from `roles` block; "
         + "leaves native client, sessions, and accounts untouched).",
         toolObj({ agent_id: str(), expected_revision: num() }),
-        ({ agent_id, expected_revision }, s, id) => svc.remove({
-          clientId: s.clientId, agentId: agent_id, expectedRevision: expected_revision, commandId: cmdId(id),
-        }, s.guard),
+        ({ agent_id, expected_revision }, s, id) =>
+          svc.remove({ clientId: s.clientId, agentId: agent_id, expectedRevision: expected_revision, commandId: cmdId(id) }, s.guard),
       ),
       tool(
         "kulo_agent_configuration_cancel",
@@ -224,10 +213,7 @@ export function createModelConfigurationToolsExtension(options: ModelConfigurati
   const mTool = <T extends object>(
     name: string, description: string, parameters: T,
     run: (a: ToolArgsOf<T>, callId: string) => Promise<unknown>, replay?: "safe",
-  ) => defineTool<T>({
-    name, description, parameters, ...(replay ? { replay } : {}),
-    execute: async (a, api) => jsonToolResult(await run(a, api.callId)),
-  });
+  ) => rawJsonTool<T>({ name, description, parameters, ...(replay ? { replay } : {}), execute: async (a, api) => run(a, api.callId) });
   return defineExtension({
     name: "kulo-model-configuration",
     sections: [section("kulo_model_configuration", () => MODEL_CONFIGURATION_GUIDE, { tag: false })],
@@ -237,15 +223,11 @@ export function createModelConfigurationToolsExtension(options: ModelConfigurati
         "Look up authoritative model metadata (context window, max output, modalities, legal thinking levels, "
         + "native search eligibility) from the public registry (`models.dev` + LiteLLM + `pi-ai`). "
         + "Omit `provider_id` and `model_ids` to inspect all configured connections; `force_refresh: true` refreshes online.",
-        toolObj({
-          provider_id: optStr(), preset: optStr(), api: optEnum(P.CUSTOM_PROVIDER_APIS),
-          model_ids: optStrArr(), force_refresh: optBool(),
-        }),
+        toolObj({ provider_id: optStr(), preset: optStr(), api: optEnum(P.CUSTOM_PROVIDER_APIS), model_ids: optStrArr(), force_refresh: optBool() }),
         async (a) => {
           if (!options.lookupMetadata) throw new Error("模型元数据目录当前不可用。");
           return options.lookupMetadata({
-            providerId: a.provider_id, preset: a.preset, api: a.api,
-            modelIds: a.model_ids, forceRefresh: a.force_refresh,
+            providerId: a.provider_id, preset: a.preset, api: a.api, modelIds: a.model_ids, forceRefresh: a.force_refresh,
           });
         },
         "safe",
@@ -272,13 +254,9 @@ export function createModelConfigurationToolsExtension(options: ModelConfigurati
         "kulo_model_configuration_prepare",
         "Prepare a provider configuration card for the current window using public name/base_url/api/preset "
         + "(or provider_id to edit an existing custom connection); secrets are entered on the card.",
-        toolObj({
-          provider_id: optStr(), name: optStr(), api: optEnum(P.CUSTOM_PROVIDER_APIS),
-          base_url: optStr(), preset: optStr(),
-        }),
+        toolObj({ provider_id: optStr(), name: optStr(), api: optEnum(P.CUSTOM_PROVIDER_APIS), base_url: optStr(), preset: optStr() }),
         async (a) => options.service.prepare({
-          clientId: await clientId(), providerId: a.provider_id, name: a.name,
-          api: a.api, baseUrl: a.base_url, preset: a.preset,
+          clientId: await clientId(), providerId: a.provider_id, name: a.name, api: a.api, baseUrl: a.base_url, preset: a.preset,
         }),
       ),
       mTool(
@@ -323,43 +301,44 @@ const SECTION_FOLLOWUPS: Record<string, readonly string[]> = {
 };
 
 export function createGlobalSettingsToolsExtension(get: () => SettingsAssistant) {
+  const gTool = <T extends object>(
+    name: string, description: string, parameters: T,
+    execute: JsonToolSpec<T>["execute"], replay?: "safe",
+  ) => rawJsonTool<T>({ name, description, deferred: true, ...(replay ? { replay } : {}), parameters, execute });
   return defineExtension({
     name: "kulo-global-settings",
     tools: [
-      defineTool({
-        name: "kulo_settings_read", deferred: true, replay: "safe",
-        description:
-          "Read current or specified settings section (`current`, `models`, `workers`, `identity`, `machines`, "
-          + "`appearance`, `capabilities`, `extensions`, `connections`, `permissions`, `schedules`, `archives`) "
-          + "without secrets. 关键词：读取设置 查看配置 模型并发设备外观权限定时归档扩展",
-        parameters: toolObj({ section: optEnum(["current", ...P.SETTINGS_ASSISTANT_MODULES, "extensions"] as const) }),
-        execute: async (a, api, context) => {
+      gTool(
+        "kulo_settings_read",
+        "Read current or specified settings section (`current`, `models`, `workers`, `identity`, `machines`, "
+        + "`appearance`, `capabilities`, `extensions`, `connections`, `permissions`, `schedules`, `archives`) "
+        + "without secrets. 关键词：读取设置 查看配置 模型并发设备外观权限定时归档扩展",
+        toolObj({ section: optEnum(["current", ...P.SETTINGS_ASSISTANT_MODULES, "extensions"] as const) }),
+        async (a, api, context) => {
           const value = await get().read(a.section, Number(api.conversationId));
           const followUps = SECTION_FOLLOWUPS[a.section ?? "current"];
           const addTools = followUps?.length ? await resolveDeferredAddTools(api, context, [...followUps]) : [];
-          return jsonToolResult(value, addTools.length ? { control: { addTools } } : undefined);
+          return addTools.length ? rawToolResult(jsonToolResult(value, { control: { addTools } })) : value;
         },
-      }),
-      defineTool({
-        name: "kulo_settings_update", deferred: true,
-        description:
-          "Apply allowlisted settings changes immediately (`block` in `model`/`executor`/`presentation`/`roles`; "
-          + "`changes` JSON object using `roleId.field` for `roles`; read settings first; excludes credentials, "
-          + "URLs, and Identity files—use `kulo_memory_service_*` for Hindsight setup and memory toggles). "
-          + "关键词：修改设置 调整并发子智能体上限 切换默认模型 改名 角色配置 自动归档",
-        parameters: toolObj({ block: strEnum(["model", "executor", "presentation", "roles"]), changes: str(), title: str() }),
-        execute: async (a, api) =>
-          jsonToolResult(await get().update(a.block, a.changes, a.title, api.callId, Number(api.conversationId))),
-      }),
-      defineTool({
-        name: "kulo_local_model_register", deferred: true,
-        description:
-          "Register or update a keyless self-hosted local/LAN OpenAI-compatible chat model provider "
-          + "(`openai-completions` or `openai-responses` on loopback/private LAN/Tailscale hosts only, e.g. "
-          + "`http://192.168.1.50:8000/v1`, Ollama, vLLM, llama-server, oMLX). Live-discovers from `/models` "
-          + "(or verifies `model_ids`) without API keys; never use for cloud APIs requiring secrets. "
-          + "关键词：注册本地模型 接入局域网模型 免密OpenAI兼容接口 Ollama vLLM llama-server oMLX 自建推理服务",
-        parameters: toolObj({
+        "safe",
+      ),
+      gTool(
+        "kulo_settings_update",
+        "Apply allowlisted settings changes immediately (`block` in `model`/`executor`/`presentation`/`roles`; "
+        + "`changes` JSON object using `roleId.field` for `roles`; read settings first; excludes credentials, "
+        + "URLs, and Identity files—use `kulo_memory_service_*` for Hindsight setup and memory toggles). "
+        + "关键词：修改设置 调整并发子智能体上限 切换默认模型 改名 角色配置 自动归档",
+        toolObj({ block: strEnum(["model", "executor", "presentation", "roles"]), changes: str(), title: str() }),
+        async (a, api) => get().update(a.block, a.changes, a.title, api.callId, Number(api.conversationId)),
+      ),
+      gTool(
+        "kulo_local_model_register",
+        "Register or update a keyless self-hosted local/LAN OpenAI-compatible chat model provider "
+        + "(`openai-completions` or `openai-responses` on loopback/private LAN/Tailscale hosts only, e.g. "
+        + "`http://192.168.1.50:8000/v1`, Ollama, vLLM, llama-server, oMLX). Live-discovers from `/models` "
+        + "(or verifies `model_ids`) without API keys; never use for cloud APIs requiring secrets. "
+        + "关键词：注册本地模型 接入局域网模型 免密OpenAI兼容接口 Ollama vLLM llama-server oMLX 自建推理服务",
+        toolObj({
           name: reqStr("Display name for the local/LAN provider."),
           base_url: reqStr("Private local/LAN HTTP(S) OpenAI-compatible base URL."),
           api: optEnum(["openai-completions", "openai-responses"]),
@@ -368,33 +347,26 @@ export function createGlobalSettingsToolsExtension(get: () => SettingsAssistant)
           set_default_model_id: optStr("Optional chat model ID to set as default."),
           verify_model_id: optStr("Optional chat model ID to live-probe."),
         }),
-        execute: async (a, api, context) => jsonToolResult(await get().registerLocalModel({
+        async (a, api, context) => get().registerLocalModel({
           name: a.name, baseUrl: a.base_url, api: a.api, providerId: a.provider_id, modelIds: a.model_ids,
           setDefaultModelId: a.set_default_model_id, verifyModelId: a.verify_model_id, commandId: api.callId,
-        }, Number(api.conversationId), context.abortSignal)),
-      }),
-      defineTool({
-        name: "kulo_settings_appearance", deferred: true,
-        description:
-          "Switch display mode (`system`/`light`/`dark`) on the connected browser immediately. "
-          + "关键词：切换外观 深色模式 浅色模式 夜间主题 暗黑明暗跟随系统",
-        parameters: toolObj({ mode: strEnum(["system", "light", "dark"]) }),
-        execute: async (a, api) =>
-          jsonToolResult(await get().clientAction("appearance", { appearance: a.mode }, api.callId, Number(api.conversationId))),
-      }),
-      defineTool({
-        name: "kulo_settings_navigate", deferred: true,
-        description:
-          "Navigate to a target settings page or open its add-connection, subscription sign-in, Identity editor, "
-          + "device join, or memory setup flow (secrets are entered only in dedicated UI forms). "
-          + "关键词：打开设置页面 跳转配置 添加API密钥 登录订阅 配置记忆 接入设备",
-        parameters: toolObj({
-          module: strEnum(P.SETTINGS_ASSISTANT_MODULES),
-          intent: optEnum(P.SETTINGS_ASSISTANT_INTENTS),
-        }),
-        execute: async (a, api) =>
-          jsonToolResult(await get().clientAction("navigate", { module: a.module, intent: a.intent }, api.callId, Number(api.conversationId))),
-      }),
+        }, Number(api.conversationId), context.abortSignal),
+      ),
+      gTool(
+        "kulo_settings_appearance",
+        "Switch display mode (`system`/`light`/`dark`) on the connected browser immediately. "
+        + "关键词：切换外观 深色模式 浅色模式 夜间主题 暗黑明暗跟随系统",
+        toolObj({ mode: strEnum(["system", "light", "dark"]) }),
+        async (a, api) => get().clientAction("appearance", { appearance: a.mode }, api.callId, Number(api.conversationId)),
+      ),
+      gTool(
+        "kulo_settings_navigate",
+        "Navigate to a target settings page or open its add-connection, subscription sign-in, Identity editor, "
+        + "device join, or memory setup flow (secrets are entered only in dedicated UI forms). "
+        + "关键词：打开设置页面 跳转配置 添加API密钥 登录订阅 配置记忆 接入设备",
+        toolObj({ module: strEnum(P.SETTINGS_ASSISTANT_MODULES), intent: optEnum(P.SETTINGS_ASSISTANT_INTENTS) }),
+        async (a, api) => get().clientAction("navigate", { module: a.module, intent: a.intent }, api.callId, Number(api.conversationId)),
+      ),
     ],
   });
 }

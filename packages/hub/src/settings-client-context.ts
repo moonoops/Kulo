@@ -2,8 +2,7 @@ import { BACKGROUND_CONTEXT as BG, withCancel, type Context } from "@earendil-wo
 import type { UserMessage } from "@earendil-works/pi-ai";
 import {
   AssistantEntry, ToolResultEntry, UserEntry, type Conversation, type ConversationId, type ConversationView,
-  type ConversationWindow, type EntryRecord, type Harness, type JsonObject, type Observation,
-  type ToolRegistration, type defineExtension,
+  type ConversationWindow, type EntryRecord, type Harness, type JsonObject, type Observation, type ToolRegistration, type defineExtension,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { ChatMessageSource } from "./chat-submissions.js";
@@ -13,15 +12,13 @@ import type { LocalModelRegisterRequest, LocalModelRegisterResult } from "./mode
 import { SETTINGS_TITLE_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import { clonePlain as cp } from "./provider-connections.js";
 import {
-  SettingsAssistantDoc, type SettingsAssistantState, type SettingsTitleJob,
-  type StoredSettingsAction, type StoredSettingsConversation, type WorkspaceOperation,
+  SettingsAssistantDoc, type SettingsAssistantState, type SettingsTitleJob, type StoredSettingsAction,
+  type StoredSettingsConversation, type WorkspaceOperation,
 } from "./settings-doc.js";
 import type { KuloDurableSettings } from "./settings.js";
 import { isLegacyInternalUserEntry, type TopicTitleJob } from "./state.js";
 import type { DeviceJoinStaging, HubDeviceController } from "./tools-devices.js";
-import {
-  completedTopicTitle, createTopicTitleJob, parseTopicTitle, retryFailedTopicTitle, titleGenerationFailure,
-} from "./hub-topic-manager.js";
+import { completedTopicTitle, createTopicTitleJob, parseTopicTitle, retryFailedTopicTitle, titleGenerationFailure } from "./hub-topic-manager.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
 type Ext = ReturnType<typeof defineExtension>;
@@ -74,12 +71,11 @@ export async function attachSettingsConversationObservation(
   harness: Harness, conversationId: ConversationId, window: ConversationWindow,
   onChange: (view: ConversationView, obs: SettingsConversationObservation) => void,
 ): Promise<SettingsConversationObservation> {
-  let active = false;
-  let detached = false;
-  let cur: ConversationView | null = null;
-  let attached: Observation<ConversationView> | null = null;
+  let active = false, detached = false, cur: ConversationView | null = null, attached: Observation<ConversationView> | null = null;
   const handle: SettingsConversationObservation = {
-    get view() { return cur ?? attached!.value; },
+    get view() {
+      return cur ?? attached!.value;
+    },
     activate: () => void (!detached && (active = true)),
     detach: () => {
       if (detached) return;
@@ -102,13 +98,11 @@ export async function attachSettingsConversationObservation(
 
 export function validateSettingsContextInput(raw: P.SettingsAssistantContext): P.SettingsAssistantContext {
   if (!raw || !MODULES.has(raw.module) || typeof raw.hasUnsavedChanges !== "boolean"
-    || !["system", "light", "dark"].includes(raw.appearance) || !readNonEmptyString(raw.clientId, 120)) {
+    || !["system", "light", "dark"].includes(raw.appearance) || !readNonEmptyString(raw.clientId, 120))
     throw new Error("无效的设置助手页面上下文。");
-  }
   if ((raw.active !== undefined && typeof raw.active !== "boolean")
-    || (raw.pageGeneration !== undefined && (!Number.isSafeInteger(raw.pageGeneration) || raw.pageGeneration < 1))) {
+    || (raw.pageGeneration !== undefined && (!Number.isSafeInteger(raw.pageGeneration) || raw.pageGeneration < 1)))
     throw new Error("无效的设置页面状态。");
-  }
   if (raw.target && (!TARGET_KINDS.has(raw.target.kind) || !readNonEmptyString(raw.target.id, 200))) throw new Error("无效的配置目标。");
   const cust = raw.appearanceCustomization;
   return compact({
@@ -118,26 +112,16 @@ export function validateSettingsContextInput(raw: P.SettingsAssistantContext): P
   });
 }
 
-export function resolveSettingsDeviceContext(input: {
-  principalId?: string; deviceView?: P.DeviceInterconnectionView; envs: readonly P.EnvNodeDescriptor[];
-}) {
+export function resolveSettingsDeviceContext(input: { principalId?: string; deviceView?: P.DeviceInterconnectionView; envs: readonly P.EnvNodeDescriptor[] }) {
   const { principalId, deviceView: dv, envs } = input;
   const localEnv = envs.find((e) => e.kind === "local");
-  const hubId = dv?.primaryNodeId ?? localEnv?.id ?? "local";
-  const hubName = dv?.hubName ?? localEnv?.name ?? "主脑";
-  const hubHost = { id: hubId, name: hubName };
+  const hubId = dv?.primaryNodeId ?? localEnv?.id ?? "local", hubName = dv?.hubName ?? localEnv?.name ?? "主脑", hubHost = { id: hubId, name: hubName };
   const rid = principalId?.trim() || dv?.currentDeviceId;
   if (!rid) return { hubHost };
-  const isHubClient = dv
-    ? dv.role === "hub" && (rid === "local" || rid === dv.currentDeviceId || rid === hubId)
-    : rid === "local" || rid === hubId;
-  const dev = dv?.devices.find((d) => d.id === rid);
-  const env = envs.find((e) => e.id === rid) ?? (isHubClient ? localEnv : undefined);
+  const isHubClient = dv ? dv.role === "hub" && (rid === "local" || rid === dv.currentDeviceId || rid === hubId) : rid === "local" || rid === hubId;
+  const dev = dv?.devices.find((d) => d.id === rid), env = envs.find((e) => e.id === rid) ?? (isHubClient ? localEnv : undefined);
   const kind: P.DeviceClientKind = env?.executionKind === "native-device" ? P.resolveMobileDeviceKind(env.platform) : (dev?.deviceKind ?? "computer");
-  return {
-    sourceDevice: { deviceId: isHubClient ? hubId : rid, name: dev?.name ?? env?.name ?? (isHubClient ? hubName : rid), kind } as ChatMessageSource,
-    hubHost, isHubClient,
-  };
+  return { sourceDevice: { deviceId: isHubClient ? hubId : rid, name: dev?.name ?? env?.name ?? (isHubClient ? hubName : rid), kind } as ChatMessageSource, hubHost, isHubClient };
 }
 
 export const buildSettingsUserEntry = (i: {
@@ -198,8 +182,7 @@ export const settingsTitleFallback = (text: string, redact: (t: string) => strin
   redact(Array.from(redact((redact(text).trim().split(/\r?\n/, 1)[0] ?? "").replace(/\s+/g, " ").slice(0, 80))).slice(0, 24).join(""));
 
 export function createSettingsTitleJob(text: string, atts: string[], fallbackTitle: string, redact: (t: string) => string): SettingsTitleJob {
-  const ct = (s: string, n = 4000) => cleanTitle(s, n, redact);
-  const [userText, names] = [ct(text), atts.slice(0, 20).map((n) => ct(n, 240))];
+  const ct = (s: string, n = 4000) => cleanTitle(s, n, redact), [userText, names] = [ct(text), atts.slice(0, 20).map((n) => ct(n, 240))];
   const job = createTopicTitleJob(userText, names, fallbackTitle);
   return job ? { ...job, userText: ct(job.userText), attachmentNames: job.attachmentNames.map((n) => ct(n, 240)) }
     : { status: "skipped", fallbackTitle, userText, attachmentNames: names };
@@ -229,8 +212,7 @@ function parseHistoricAction(raw: string, redact: (t: string) => string): Stored
   }
   const rec = asRecord(isRecord(value) && "action" in value ? value.action : value);
   if (!rec || typeof rec.id !== "string" || typeof rec.title !== "string" || !HISTORIC_KINDS.has(String(rec.kind))
-    || !HISTORIC_STATUSES.has(String(rec.status)) || !Array.isArray(rec.changes)
-    || rec.changes.some((c) => typeof c !== "string")) return null;
+    || !HISTORIC_STATUSES.has(String(rec.status)) || !Array.isArray(rec.changes) || rec.changes.some((c) => typeof c !== "string")) return null;
   return {
     view: compact({
       id: rec.id, title: redact(rec.title), kind: rec.kind as P.SettingsAssistantAction["kind"],
@@ -281,21 +263,15 @@ export async function restoreSettingsHistory(harness: Harness, redact: (t: strin
 }
 
 const titleEligible = (s: Readonly<SettingsAssistantState> | undefined, id: number) => {
-  const conv = s?.conversations?.[String(id)];
-  const job = s?.titleJobs?.[String(id)];
+  const conv = s?.conversations?.[String(id)], job = s?.titleJobs?.[String(id)];
   return Boolean(conv && !s?.deletedConversationIds?.includes(id) && job?.status === "pending" && conv.view.title === job.fallbackTitle);
 };
 
 export class SettingsTitleRunner {
-  readonly #h: SettingsAssistantHost;
-  readonly #redact: (t: string) => string;
-  readonly #emit: () => Promise<void>;
+  readonly #h: SettingsAssistantHost; readonly #redact: (t: string) => string; readonly #emit: () => Promise<void>;
   readonly #tasks = new Map<number, { cancel: () => void; done: Promise<void> }>();
-  readonly #stops = new Map<number, Promise<void>>();
-  readonly #finished = new Set<number>();
-  readonly #life = withCancel(BG);
-  #started = false;
-  #closed = false;
+  readonly #stops = new Map<number, Promise<void>>(); readonly #finished = new Set<number>();
+  readonly #life = withCancel(BG); #started = false; #closed = false;
   constructor(host: SettingsAssistantHost, redact: (t: string) => string, emit: () => Promise<void>) {
     this.#h = host;
     this.#redact = redact;
@@ -304,8 +280,7 @@ export class SettingsTitleRunner {
   async start(): Promise<boolean> {
     this.#started = true;
     const { pending, done, activePending } = await commitSettingsDoc(this.#h.harness, (s) => {
-      const pending: number[] = [];
-      const done: number[] = [];
+      const pending: number[] = [], done: number[] = [];
       for (const [id, job] of Object.entries(s.titleJobs ?? {})) {
         const num = Number(id);
         if (s.conversations?.[id]?.view.title === job.fallbackTitle && !s.deletedConversationIds?.includes(num)) retryFailedTopicTitle(job);
@@ -327,9 +302,8 @@ export class SettingsTitleRunner {
     if (titleConvId === undefined || this.#stops.has(titleConvId) || this.#closed) return;
     const ctx = this.#life.context;
     const stop = this.#h.harness.conversation(titleConvId as ConversationId, ctx).then((c) => c?.abort(ctx, { background: true }))
-      .catch((e: unknown) => {
-        if (!this.#closed && !ctx.abortSignal?.aborted) console.error("[KuloSettingsTitle] Could not stop deleted title", titleConvId, e instanceof Error ? e.name : "error");
-      }).finally(() => this.#stops.delete(titleConvId));
+      .catch((e: unknown) => void (!this.#closed && !ctx.abortSignal?.aborted && console.error("[KuloSettingsTitle] Could not stop deleted title", titleConvId, e instanceof Error ? e.name : "error")))
+      .finally(() => this.#stops.delete(titleConvId));
     this.#stops.set(titleConvId, stop);
   }
   queue(id: number) {
@@ -340,9 +314,8 @@ export class SettingsTitleRunner {
       const f = titleGenerationFailure(err);
       await this.#finish(id, "failed", undefined, f);
       console.warn("[KuloSettingsTitle]", id, f.code, f.message);
-    }).catch((err: unknown) => {
-      if (!this.#closed) console.error("[KuloSettingsTitle] Could not persist generation outcome", id, err instanceof Error ? err.name : "error");
-    }).finally(() => this.#tasks.delete(id));
+    }).catch((err: unknown) => void (!this.#closed && console.error("[KuloSettingsTitle] Could not persist generation outcome", id, err instanceof Error ? err.name : "error")))
+      .finally(() => this.#tasks.delete(id));
     this.#tasks.set(id, { cancel: () => life.cancel(), done });
   }
   async close() {
@@ -356,9 +329,8 @@ export class SettingsTitleRunner {
     let [userText, attachmentNames, found]: [string, string[], boolean] = ["", [], false];
     const replies: string[] = [];
     for (const e of await readAllEntries(conv, ctx)) {
-      if (!found && e.kind === "kulo.user" && isRecord(e.data) && Array.isArray(e.data.attachments)) {
+      if (!found && e.kind === "kulo.user" && isRecord(e.data) && Array.isArray(e.data.attachments))
         attachmentNames = e.data.attachments.flatMap((i) => (isRecord(i) && typeof i.name === "string" ? [i.name] : []));
-      }
       const m = e.model?.[0];
       if (isRealUser(e)) {
         if (found) return { userText, attachmentNames, complete: true };
@@ -377,8 +349,7 @@ export class SettingsTitleRunner {
     const hasConv = Boolean(state?.conversations?.[String(id)] && !state.deletedConversationIds?.includes(id));
     let job = hasConv ? (state!.titleJobs?.[String(id)] ? cp(state!.titleJobs[String(id)]!) : null) : undefined;
     if (job === undefined || (job && job.status !== "pending")) return void this.#finished.add(id);
-    const r = this.#redact;
-    const ct = (s: string, n = 4000) => cleanTitle(s, n, r);
+    const r = this.#redact, ct = (s: string, n = 4000) => cleanTitle(s, n, r);
     if (!job || job.assistantText === undefined) {
       const ex = await this.#firstExchange(id, ctx);
       if (!ex.complete) return;
@@ -423,8 +394,7 @@ export class SettingsTitleRunner {
       type: "input", whenBusy: "reject", requestId: `kulo:settings-title:${id}`,
       content: JSON.stringify({ user: ct(job.userText), attachments: job.attachmentNames.map((n) => ct(n, 240)), assistant: ct(job.assistantText ?? "") }),
     }, ctx);
-    const settled = await sub.wait(ctx);
-    const msg = (await conv.entries({}, 8, undefined, ctx)).items.find(AssistantEntry.is)?.model?.[0];
+    const settled = await sub.wait(ctx), msg = (await conv.entries({}, 8, undefined, ctx)).items.find(AssistantEntry.is)?.model?.[0];
     const parsed = completedTopicTitle(settled.status, msg?.role === "assistant" ? msg : undefined);
     await this.#finish(id, "done", parsed === null ? null : parseTopicTitle(JSON.stringify({ title: r(parsed) })));
   }

@@ -29,13 +29,11 @@ export class SkillRuntimeError extends Error {
 }
 export interface StageProjectSkillOptions { stateDir: string; projects: KuloProjects; envManager: EnvManager }
 export interface SkillPresetCondition {
-  capability?: "agent-browser" | "agent-desktop"; platform?: "darwin" | "linux" | "win32";
-  projectFramework?: "react"; mediaKind?: MediaKind;
-  androidAvailable?: boolean; customizationEnabled?: boolean; memoryKnowledgeEnabled?: boolean;
+  capability?: "agent-browser" | "agent-desktop"; platform?: "darwin" | "linux" | "win32"; projectFramework?: "react";
+  mediaKind?: MediaKind; androidAvailable?: boolean; customizationEnabled?: boolean; memoryKnowledgeEnabled?: boolean;
 }
 export interface SkillPreset {
-  id: string; directory: string; audiences: SkillAudience[]; enabled: boolean; hidden?: boolean;
-  condition: SkillPresetCondition;
+  id: string; directory: string; audiences: SkillAudience[]; enabled: boolean; hidden?: boolean; condition: SkillPresetCondition;
   upstream?: { repository: string; ref: string; version?: string; sourcePath: string; license: string };
 }
 type DirReader = ReturnType<ExecutionEnv["openDirReader"]> extends Promise<infer R> ? R extends { ok: true; value: infer V } ? V : never : never;
@@ -49,8 +47,7 @@ const COND_ENUMS: Record<string, ReadonlySet<string>> = {
   projectFramework: kset("react"), mediaKind: kset("image video"),
 };
 const COND_BOOLS = ["androidAvailable", "customizationEnabled", "memoryKnowledgeEnabled"] as const;
-const MAX_FILE = 4 * 1024 * 1024;
-const MAX_TEXT = 256 * 1024;
+const MAX_FILE = 4 * 1024 * 1024, MAX_TEXT = 256 * 1024;
 const DEP_KEYS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const;
 const ENV_SENSITIVE = /^(?:credentials?(?:\..+)?|auth(?:\..+)?|secrets?(?:\..+)?|tokens?(?:\..+)?|cookies?(?:\..+)?|api[-_]?keys?(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:key|pem|p12|pfx))$/i;
 const safeName = (v: string) => Boolean(v && v.length <= 255 && !v.startsWith(".") && v !== "node_modules" && !/[\x00-\x1f\x7f/\\:]/.test(v));
@@ -63,13 +60,10 @@ export function parseSkillAudiences(v: unknown, onInvalid: (msg: string) => neve
 }
 
 export function loadSkillPresets(dir: string): SkillPreset[] {
-  const file = path.join(dir, "presets.json");
-  const info = fs.lstatSync(file);
+  const file = path.join(dir, "presets.json"), info = fs.lstatSync(file);
   if (!isRegularFile(info) || info.size > 64 * 1024) throw new Error("Invalid bundled Skill preset manifest");
   const data = JSON.parse(fs.readFileSync(file, "utf8")) as { schemaVersion?: number; presets?: SkillPreset[] };
-  if (data.schemaVersion !== 1 || !Array.isArray(data.presets) || data.presets.length > 32) {
-    throw new Error("Invalid bundled Skill preset manifest");
-  }
+  if (data.schemaVersion !== 1 || !Array.isArray(data.presets) || data.presets.length > 32) throw new Error("Invalid bundled Skill preset manifest");
   const ids = new Set<string>();
   for (const p of data.presets) {
     const c = p?.condition as Record<string, unknown> | undefined;
@@ -109,15 +103,13 @@ export function parseSkillFrontmatter(content: string, onInvalid: (msg: string) 
   const name = readSafeText(val.name, 64, () => onInvalid("Skill 名称无效。"));
   if (!isSlug(name, 64)) onInvalid("Skill 名称只能使用小写字母、数字和单个连字符。");
   if (typeof val.description !== "string" || !val.description.trim() || val.description.length > 1024) onInvalid("Skill 描述无效。");
-  if (val.metadata !== undefined && (!isRecord(val.metadata) || vals(val.metadata).some((v) => typeof v !== "string"))) {
+  if (val.metadata !== undefined && (!isRecord(val.metadata) || vals(val.metadata).some((v) => typeof v !== "string")))
     onInvalid("Skill metadata 需要使用字符串键值。");
-  }
   const meta = (val.metadata ?? {}) as Record<string, string>;
   const deps = meta["kulo-dependencies"]?.split(/[\s,]+/).filter(Boolean) ?? [];
   if (deps.length > 32 || deps.some((d) => !/^[A-Za-z0-9._+-]{1,64}$/.test(d))) onInvalid("Skill 依赖需要使用程序名称列表。");
-  if (val["disable-model-invocation"] !== undefined && typeof val["disable-model-invocation"] !== "boolean") {
+  if (val["disable-model-invocation"] !== undefined && typeof val["disable-model-invocation"] !== "boolean")
     onInvalid("Skill 自动调用设置无效。");
-  }
   return {
     name, description: val.description.trim(),
     audiences: parseSkillAudiences(fallbackAudiences ?? meta["kulo-audiences"]?.split(/[\s,]+/).filter(Boolean), onInvalid),
@@ -180,9 +172,7 @@ export async function readEnvDirPages(
       if (limit <= 0) break;
       const page = getOrThrow(await reader.next(limit, ctx));
       if (page.entries.length > limit || (!page.done && !page.entries.length)) opts.onInvalidPage(!page.entries.length);
-      for (const entry of page.entries) {
-        await opts.onEntry(entry);
-      }
+      for (const entry of page.entries) await opts.onEntry(entry);
       if (page.done) break;
     }
   } finally {
@@ -192,8 +182,7 @@ export async function readEnvDirPages(
 
 async function openEnvRoot(env: ExecutionEnv, basePath: string, ctx: Context, win?: boolean) {
   const root = getOrThrow(await env.absolutePath(basePath, ctx));
-  const policy = makePathPolicy(win ?? /^[a-z]:[\\/]|^\\\\/i.test(root));
-  const join = (parts: string[]) => env.joinPath(parts, ctx).then(getOrThrow);
+  const policy = makePathPolicy(win ?? /^[a-z]:[\\/]|^\\\\/i.test(root)), join = (parts: string[]) => env.joinPath(parts, ctx).then(getOrThrow);
   const maybeInfo = async (t: string): Promise<FileInfo | undefined> => {
     ctx.abortSignal?.throwIfAborted();
     const res = await env.fileInfo(t, ctx);
@@ -231,8 +220,7 @@ export async function detectReactWorkspace(maybeEnv: ExecutionEnv | undefined, c
   const canonRoot = getOrThrow(await env.canonicalPath(root, ctx));
   if (!norm(canonRoot) || /^[a-z]:$/i.test(norm(canonRoot))) return false;
   let totalBytes = 0, dirCount = 0, entryCount = 0;
-  const dirs = new Map<string, boolean>([["", true]]);
-  const listings = new Map<string, string[]>();
+  const dirs = new Map<string, boolean>([["", true]]), listings = new Map<string, string[]>();
   function rtErr(code: string, msg: string): never {
     throw new SkillRuntimeError(code, msg);
   }
@@ -252,9 +240,8 @@ export async function detectReactWorkspace(maybeEnv: ExecutionEnv | undefined, c
     const target = await join([root, ...parts]);
     const before = await info(target);
     if (!before) return { state: "missing" };
-    if (before.kind !== "file" || !safeInt(before.size, 0, MAX_TEXT) || totalBytes + before.size > 1024 * 1024 || !Number.isFinite(before.mtimeMs)) {
+    if (before.kind !== "file" || !safeInt(before.size, 0, MAX_TEXT) || totalBytes + before.size > 1024 * 1024 || !Number.isFinite(before.mtimeMs))
       return { state: "unusable" };
-    }
     const expected = await join([canonRoot, ...parts]);
     if (!eq(getOrThrow(await env.canonicalPath(target, ctx)), expected)) return { state: "unusable" };
     totalBytes += before.size;
@@ -264,9 +251,8 @@ export async function detectReactWorkspace(maybeEnv: ExecutionEnv | undefined, c
       onReadFailed: () => rtErr("skill_workspace_read_failed", "执行设备未返回完整的项目清单。"),
       verifyAfter: async (afterHandle) => {
         const after = await info(target);
-        if (!after || !sameFileInfo(before, after) || !sameFileInfo(before, afterHandle) || !eq(getOrThrow(await env.canonicalPath(target, ctx)), expected)) {
+        if (!after || !sameFileInfo(before, after) || !sameFileInfo(before, afterHandle) || !eq(getOrThrow(await env.canonicalPath(target, ctx)), expected))
           rtErr("skill_workspace_changed", "项目清单在读取期间发生变化。");
-        }
       },
     });
     try {
@@ -300,9 +286,7 @@ export async function detectReactWorkspace(maybeEnv: ExecutionEnv | undefined, c
     const prev = listings.get(key);
     if (prev) return prev;
     if (entryCount >= 512 || !await isDir(parts)) return [];
-    const target = await join([root, ...parts]);
-    const names = new Set<string>();
-    const res: string[] = [];
+    const target = await join([root, ...parts]), names = new Set<string>(), res: string[] = [];
     await readEnvDirPages(env, target, ctx, {
       pageSize: () => Math.min(64, 512 - entryCount),
       onInvalidPage: () => rtErr("skill_workspace_listing_invalid", "执行设备返回的项目目录列表无效。"),
@@ -328,24 +312,12 @@ export async function detectReactWorkspace(maybeEnv: ExecutionEnv | undefined, c
     const seg = pat[idx]!;
     if (seg === "**") {
       await expand(pat, parts, idx + 1);
-      if (parts.length < 4) {
-        for (const ch of await children(parts)) {
-          await expand(pat, [...parts, ch], idx);
-        }
-      }
+      if (parts.length < 4) for (const ch of await children(parts)) await expand(pat, [...parts, ch], idx);
     } else if (seg.includes("*")) {
-      if (parts.length < 4) {
-        for (const ch of await children(parts)) {
-          if (segMatch(seg, ch)) await expand(pat, [...parts, ch], idx + 1);
-        }
-      }
-    } else if (await isDir([...parts, seg])) {
-      await expand(pat, [...parts, seg], idx + 1);
-    }
+      if (parts.length < 4) for (const ch of await children(parts)) if (segMatch(seg, ch)) await expand(pat, [...parts, ch], idx + 1);
+    } else if (await isDir([...parts, seg])) await expand(pat, [...parts, seg], idx + 1);
   }
-  for (const p of parsed) {
-    if (!p.negative) await expand(p.parts, [], 0);
-  }
+  for (const p of parsed) if (!p.negative) await expand(p.parts, [], 0);
   for (const parts of candidates.values()) {
     const c = await read([...parts, "package.json"]);
     if (c.state === "read" && hasReact(parseJsonRec(c.value) ?? {})) return true;
@@ -372,9 +344,8 @@ const sameBinding = (a: ProjectRecord, b: ProjectRecord) =>
 export async function stageProjectSkillSource(
   options: StageProjectSkillOptions, source: string,
 ): Promise<{ directory: string; dispose(): Promise<void> }> {
-  if (typeof source !== "string" || source.length > 4096 || /[\x00-\x1f\x7f\\?#]/.test(source)) {
+  if (typeof source !== "string" || source.length > 4096 || /[\x00-\x1f\x7f\\?#]/.test(source))
     refuse("项目 Skill 来源地址无效。", "invalid_skill_source", 400);
-  }
   const m = /^project:\/\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/(.+)$/.exec(source);
   if (!m) refuse("请使用 project://项目ID/相对Skill目录。", "invalid_skill_source", 400);
   const parts = m[2]!.replace(/\/+$/, "").split("/").map((p) => {
@@ -387,17 +358,12 @@ export async function stageProjectSkillSource(
   const std = (parts[0] === ".agents" || parts[0] === ".pi") && parts[1] === "skills";
   parts.forEach((p, i) => portableName(p, std && i === 0));
   if (std && parts.length < 3) refuse("请指定一个 Skill 目录。", "invalid_skill_source", 400);
-  const projectId = m[1]!;
-  const ctx = BACKGROUND_CONTEXT;
-  const project = await options.projects.ensureAuthorized(projectId, ctx);
+  const projectId = m[1]!, ctx = BACKGROUND_CONTEXT, project = await options.projects.ensureAuthorized(projectId, ctx);
   const desc = options.envManager.getEnvDescriptor(project.deviceId);
   if (!desc?.online) refuse("项目所在设备离线。", "skill_source_offline", 409);
-  const isWin = (project.platform ?? desc.platform) === "win32";
-  const { paths, eq, within } = makePathPolicy(isWin);
-  const scratchRoot = project.scratchRoot;
-  if (!scratchRoot || !paths.isAbsolute(scratchRoot) || !paths.isAbsolute(project.workspaceDir) || within(scratchRoot, project.workspaceDir) || within(project.workspaceDir, scratchRoot)) {
+  const isWin = (project.platform ?? desc.platform) === "win32", { paths, eq, within } = makePathPolicy(isWin), scratchRoot = project.scratchRoot;
+  if (!scratchRoot || !paths.isAbsolute(scratchRoot) || !paths.isAbsolute(project.workspaceDir) || within(scratchRoot, project.workspaceDir) || within(project.workspaceDir, scratchRoot))
     refuse("项目尚未提供独立的受管暂存目录。", "skill_source_scratch_unavailable", 409);
-  }
   const scratchDir = paths.join(scratchRoot, `skill-import-${randomUUID()}`);
   if (!within(scratchDir, scratchRoot) || eq(scratchDir, scratchRoot)) refuse("项目暂存授权无效。");
   const env: ExecutionEnv = options.envManager.createWorkerExecutionEnv(project.deviceId, project.workspaceDir, {
@@ -429,9 +395,7 @@ export async function stageProjectSkillSource(
       if (!within(canonical, canonRoot) || !eq(canonical, expected)) srcChanged("Skill 来源实际位置已变化。");
       return info;
     };
-    const assertBinding = async () => {
-      if (!sameBinding(project, await options.projects.get(projectId, ctx))) srcChanged("项目或授权已变化，请重新导入 Skill。");
-    };
+    const assertBinding = async () => void (!sameBinding(project, await options.projects.get(projectId, ctx)) && srcChanged("项目或授权已变化，请重新导入 Skill。"));
     let pkgRoot = root, canonPkg = canonRoot;
     for (let i = 0; i < parts.length; i++) {
       pkgRoot = await join([root, ...parts.slice(0, i + 1)]);
@@ -441,8 +405,7 @@ export async function stageProjectSkillSource(
     await assertBinding();
     const walk = async (target: string, canonical: string, rel: string[], depth: number) => {
       if (depth > 16) tooLarge("Skill 目录层级过深。");
-      const before = await inspect(target, canonical, "directory");
-      const names = new Set<string>();
+      const before = await inspect(target, canonical, "directory"), names = new Set<string>();
       await readEnvDirPages(env, target, ctx, {
         pageSize: () => 64,
         onInvalidPage: (e) => badList(e ? "设备返回的 Skill 文件列表未前进。" : "设备返回的 Skill 文件列表无效。"),
@@ -451,44 +414,33 @@ export async function stageProjectSkillSource(
           const name = portableName(entry.name);
           if (names.has(name)) badList("Skill 目录出现重复文件名。");
           names.add(name);
-          const child = await join([target, name]);
-          const expected = await join([canonical, name]);
+          const child = await join([target, name]), expected = await join([canonical, name]);
           if (!eq(entry.path, child)) badList("设备返回的 Skill 文件路径无效。");
           const info = await inspect(child, expected);
           if (entry.kind !== info.kind) srcChanged("Skill 文件类型在列出后发生变化。");
-          if (info.kind === "directory") {
-            await walk(child, expected, [...rel, name], depth + 1);
-          } else {
-            checkFile(info);
-            if (++fileCount > 512 || (totalBytes += info.size) > 16 * 1024 * 1024) tooLarge("Skill 最多包含 512 个文件，总计不超过 16 MiB。");
-            const bytes = await readEnvBinaryFile(env, expected, info, ctx, {
-              chunkSize: MAX_TEXT, onOpened: checkFile,
-              onChangedBefore: () => srcChanged("Skill 文件在读取前发生变化。"),
-              onReadFailed: () => refuse("Skill 文件读取中断。", "skill_source_read_failed", 502),
-              verifyAfter: async (after) => {
-                if (!sameFileInfo(info, after) || !sameFileInfo(info, await inspect(child, expected, "file"))) {
-                  srcChanged("Skill 文件在读取期间发生变化。");
-                }
-              },
-            });
-            const dest = path.join(directory!, ...rel, name);
-            await mkdirPrivate(path.dirname(dest));
-            await writePrivateFile(dest, bytes, true);
-            observed.push({ path: child, canonical: expected, info });
-          }
+          if (info.kind === "directory") return walk(child, expected, [...rel, name], depth + 1);
+          checkFile(info);
+          if (++fileCount > 512 || (totalBytes += info.size) > 16 * 1024 * 1024) tooLarge("Skill 最多包含 512 个文件，总计不超过 16 MiB。");
+          const bytes = await readEnvBinaryFile(env, expected, info, ctx, {
+            chunkSize: MAX_TEXT, onOpened: checkFile,
+            onChangedBefore: () => srcChanged("Skill 文件在读取前发生变化。"),
+            onReadFailed: () => refuse("Skill 文件读取中断。", "skill_source_read_failed", 502),
+            verifyAfter: async (after) => void ((!sameFileInfo(info, after) || !sameFileInfo(info, await inspect(child, expected, "file"))) && srcChanged("Skill 文件在读取期间发生变化。")),
+          });
+          const dest = path.join(directory!, ...rel, name);
+          await mkdirPrivate(path.dirname(dest));
+          await writePrivateFile(dest, bytes, true);
+          observed.push({ path: child, canonical: expected, info });
         },
       });
       if (!sameFileInfo(before, await inspect(target, canonical, "directory"))) srcChanged("Skill 目录在导入期间发生变化。");
       observed.push({ path: target, canonical, info: before });
     };
     await walk(pkgRoot, canonPkg, [], 0);
-    if (!(await ignoreEnoent(fsp.stat(path.join(directory, "SKILL.md"))))?.isFile()) {
-      refuse("来源目录中没有 SKILL.md。", "invalid_skill_source", 400);
-    }
+    if (!(await ignoreEnoent(fsp.stat(path.join(directory, "SKILL.md"))))?.isFile()) refuse("来源目录中没有 SKILL.md。", "invalid_skill_source", 400);
     for (const item of observed) {
-      if (!sameFileInfo(item.info, await inspect(item.path, item.canonical, item.info.kind === "directory" ? "directory" : "file"))) {
+      if (!sameFileInfo(item.info, await inspect(item.path, item.canonical, item.info.kind === "directory" ? "directory" : "file")))
         srcChanged("Skill 来源在导入期间发生变化。");
-      }
     }
     await assertBinding();
     if (!options.envManager.getEnvDescriptor(project.deviceId)?.online) refuse("项目所在设备已离线。", "skill_source_offline", 409);
@@ -497,9 +449,8 @@ export async function stageProjectSkillSource(
     return { directory: staged, dispose: () => rmSafe(staged) };
   } finally {
     try {
-      if ((await options.envManager.releaseWorkerExecutionEnv(project.deviceId, project.workspaceDir, { scratchDir })).cleanupPending) {
+      if ((await options.envManager.releaseWorkerExecutionEnv(project.deviceId, project.workspaceDir, { scratchDir })).cleanupPending)
         refuse("项目读取环境尚未完成清理，请稍后重试。", "skill_source_cleanup_pending", 409);
-      }
       if (ok && !sameBinding(project, await options.projects.get(projectId, ctx))) srcChanged("项目或授权已变化，请重新导入 Skill。");
     } catch (err) {
       ok = false;

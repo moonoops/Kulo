@@ -10,8 +10,7 @@ import { normalizeWebSourceUrl, sanitizeSearchSuggestions, webSourceId } from ".
 
 type Obj = Record<string, unknown>;
 export const MAX_NATIVE_CONTENT_BYTES = 2 * 1024 * 1024;
-const REPLAY_ERROR = "模型原生搜索历史已变更，无法完整重放，请新建对话重试。";
-const OVERFLOW_ERR = "模型原生搜索历史超过保存上限，无法完整重放，请新建对话重试。";
+const REPLAY_ERROR = "模型原生搜索历史已变更，无法完整重放，请新建对话重试。", OVERFLOW_ERR = "模型原生搜索历史超过保存上限，无法完整重放，请新建对话重试。";
 const ENVELOPE_KEYS = new Set(["version", "provider", "api", "model", "responseId", "contentHash", "blocks"]);
 const VISIBLE_BLOCK_TYPES = new Set(["text", "tool_use", "thinking", "redacted_thinking"]);
 const GOOGLE_SIG_RE = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -20,35 +19,28 @@ const VISIT_KEYS = ["response", "item", "output", "content", "annotations", "ann
 const DELTA_TEXT_KEYS: Record<string, string> = { text_delta: "text", thinking_delta: "thinking", signature_delta: "signature" };
 const GOOGLE_SLOTS = { thinking: "thinkingSignature", text: "textSignature", toolCall: "thoughtSignature" } as const;
 
-export interface NativeContentEnvelope {
-  version: 1; provider: string; api: "anthropic-messages"; model: string;
-  responseId?: string; contentHash: string; blocks: Obj[];
-}
+export interface NativeContentEnvelope { version: 1; provider: string; api: "anthropic-messages"; model: string; responseId?: string; contentHash: string; blocks: Obj[] }
 export type NativeContentMessage = AssistantMessage & { kuloNativeContent?: NativeContentEnvelope };
-export interface NativeOpaqueField { owner: Record<string, unknown>; field: string; path: Array<string | number>; }
-export interface NativeReplay { context: Context; restore: (payload: Record<string, unknown>) => Record<string, unknown>; active: boolean; release: () => void; }
-export interface NativeSearchMessage extends AssistantMessage { kuloSearchSources?: P.WebSource[]; kuloSearchSuggestions?: string[]; kuloNativeContent?: NativeContentEnvelope; }
-interface NativeToolsModelsOptions { getNativeTools: (provider: string, modelId: string) => P.ModelNativeTools | undefined; fetch?: typeof fetch; }
+export interface NativeOpaqueField { owner: Record<string, unknown>; field: string; path: Array<string | number> }
+export interface NativeReplay { context: Context; restore: (payload: Record<string, unknown>) => Record<string, unknown>; active: boolean; release: () => void }
+export interface NativeSearchMessage extends AssistantMessage { kuloSearchSources?: P.WebSource[]; kuloSearchSuggestions?: string[]; kuloNativeContent?: NativeContentEnvelope }
+interface NativeToolsModelsOptions { getNativeTools: (provider: string, modelId: string) => P.ModelNativeTools | undefined; fetch?: typeof fetch }
 type StreamOpts = (ModelsSimpleStreamOptions | ModelsApiStreamOptions<Api>) & { disableNativeTools?: boolean };
-interface ReplayAnchor { end: string; envelope: NativeContentEnvelope; visible: unknown[]; }
+interface ReplayAnchor { end: string; envelope: NativeContentEnvelope; visible: unknown[] }
 
 const activeReplayAnchors = new Map<string, ReplayAnchor>();
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const clip = (v: unknown, n: number) => (typeof v === "string" ? v.trim().slice(0, n) || undefined : undefined);
 const jsonBytes = (v: unknown) => Buffer.byteLength(typeof v === "string" ? v : JSON.stringify(v), "utf8");
 const nonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
-const isGoogleSig = (v: unknown): v is string =>
-  nonEmptyStr(v) && v.length <= MAX_NATIVE_CONTENT_BYTES && v.length % 4 === 0 && GOOGLE_SIG_RE.test(v);
-const isOpaqueSig = (v: unknown): v is string =>
-  nonEmptyStr(v) && v.length <= MAX_NATIVE_CONTENT_BYTES && !/^\s*[\[{]/.test(v);
+const isGoogleSig = (v: unknown): v is string => nonEmptyStr(v) && v.length <= MAX_NATIVE_CONTENT_BYTES && v.length % 4 === 0 && GOOGLE_SIG_RE.test(v);
+const isOpaqueSig = (v: unknown): v is string => nonEmptyStr(v) && v.length <= MAX_NATIVE_CONTENT_BYTES && !/^\s*[\[{]/.test(v);
 
 export const nativeContentHash = (content: AssistantMessage["content"]): string =>
   createHash("sha256").update(stableJson(content)).digest("hex");
 
 export function assertNativeContentSize(value: unknown): void {
-  if ((Array.isArray(value) && value.length > 1000) || jsonBytes(value) > MAX_NATIVE_CONTENT_BYTES) {
-    throw new Error(OVERFLOW_ERR);
-  }
+  if ((Array.isArray(value) && value.length > 1000) || jsonBytes(value) > MAX_NATIVE_CONTENT_BYTES) throw new Error(OVERFLOW_ERR);
 }
 
 function parseEnvelope(value: unknown): NativeContentEnvelope | undefined {
@@ -88,9 +80,8 @@ const wireContent = (content: unknown[]): unknown[] =>
   });
 
 export function assertNativeBlocksMatch(blocks: Obj[], message: AssistantMessage, model: Model<Api>): void {
-  if (stableJson(wireContent(blocks.filter((b) => VISIBLE_BLOCK_TYPES.has(String(b.type))))) !== stableJson(visibleWireContent(message.content, model))) {
+  if (stableJson(wireContent(blocks.filter((b) => VISIBLE_BLOCK_TYPES.has(String(b.type))))) !== stableJson(visibleWireContent(message.content, model)))
     throw new Error(REPLAY_ERROR);
-  }
 }
 
 const matchesEnvelope = (env: NativeContentEnvelope | undefined, msg: Obj): env is NativeContentEnvelope =>
@@ -98,8 +89,7 @@ const matchesEnvelope = (env: NativeContentEnvelope | undefined, msg: Obj): env 
     && env.responseId === msg.responseId && env.contentHash === nativeContentHash(msg.content as AssistantMessage["content"]));
 
 function matchReplayAnchor(blocks: unknown[], startIdx: number, anchors: Map<string, ReplayAnchor>) {
-  const marker = asRecord(blocks[startIdx]);
-  const anchor = marker?.type === "text" && typeof marker.text === "string" ? anchors.get(marker.text) : undefined;
+  const marker = asRecord(blocks[startIdx]), anchor = marker?.type === "text" && typeof marker.text === "string" ? anchors.get(marker.text) : undefined;
   if (!anchor) return undefined;
   const end = blocks.findIndex((c, after) => after > startIdx && asRecord(c)?.type === "text" && asRecord(c)?.text === anchor.end);
   if (end < 0 || stableJson(wireContent(blocks.slice(startIdx + 1, end))) !== stableJson(anchor.visible)) throw new Error(REPLAY_ERROR);
@@ -116,8 +106,7 @@ export function nativeAssistantOpaqueFields(value: unknown): NativeOpaqueField[]
   const fields: NativeOpaqueField[] = [];
   if (GOOGLE_APIS.has(String(msg.api))) {
     msg.content.forEach((it, i) => {
-      const b = asRecord(it);
-      const slot = b ? GOOGLE_SLOTS[b.type as keyof typeof GOOGLE_SLOTS] : undefined;
+      const b = asRecord(it), slot = b ? GOOGLE_SLOTS[b.type as keyof typeof GOOGLE_SLOTS] : undefined;
       if (slot) addOpaque(fields, b, slot, ["content", i], isGoogleSig);
     });
     return fields;
@@ -136,11 +125,10 @@ export function nativeAssistantOpaqueFields(value: unknown): NativeOpaqueField[]
       const fk = b.type === "thinking" ? "signature" : "data";
       addOpaque(fields, b, fk, bp);
       if (typeof b[fk] === "string") sigs.add(b[fk] as string);
-    } else if (b.type === "web_search_tool_result") {
+    } else if (b.type === "web_search_tool_result")
       arr(b.content).forEach((it, j) => void (asRecord(it)?.type === "web_search_result" && addOpaque(fields, asRecord(it), "encrypted_content", [...bp, "content", j])));
-    } else if (b.type === "text") {
+    else if (b.type === "text")
       arr(b.citations).forEach((it, j) => void (asRecord(it)?.type === "web_search_result_location" && addOpaque(fields, asRecord(it), "encrypted_index", [...bp, "citations", j])));
-    }
   });
   msg.content.forEach((it, i) => {
     const b = asRecord(it);
@@ -150,8 +138,7 @@ export function nativeAssistantOpaqueFields(value: unknown): NativeOpaqueField[]
 }
 
 export function nativeWireOpaqueFields(value: unknown): NativeOpaqueField[] {
-  const payload = asRecord(value);
-  const fields: NativeOpaqueField[] = [];
+  const payload = asRecord(value), fields: NativeOpaqueField[] = [];
   arr(payload?.contents).forEach((it, ci) => {
     const c = asRecord(it);
     if (c?.role === "model") arr(c.parts).forEach((p, pi) => addOpaque(fields, asRecord(p), "thoughtSignature", ["contents", ci, "parts", pi], isGoogleSig));
@@ -178,8 +165,7 @@ export function nativeWireOpaqueFields(value: unknown): NativeOpaqueField[] {
 export function prepareNativeReplay(context: Context, model: Model<Api>): NativeReplay {
   const noop: NativeReplay = { context, restore: (p) => p, active: false, release: () => {} };
   if (model.api !== "anthropic-messages") return noop;
-  const anchors = new Map<string, ReplayAnchor>();
-  const prefix = `kulo-native-replay:${randomUUID()}:`;
+  const anchors = new Map<string, ReplayAnchor>(), prefix = `kulo-native-replay:${randomUUID()}:`;
   const messages = context.messages.map((msg) => {
     if (msg.role !== "assistant" || msg.provider !== model.provider || msg.api !== model.api || msg.model !== model.id) return msg;
     const stored = (msg as NativeContentMessage).kuloNativeContent;
@@ -221,7 +207,9 @@ const hasHost = (baseUrl: string, exact: string, suffix: string) => {
   try {
     const h = new URL(baseUrl).hostname;
     return h === exact || h.endsWith(suffix);
-  } catch { return false; }
+  } catch {
+    return false;
+  }
 };
 const isOpenRouter = (m: Pick<Model<Api>, "baseUrl">) => hasHost(m.baseUrl, "openrouter.ai", ".openrouter.ai");
 const isXai = (m: Pick<Model<Api>, "baseUrl" | "provider">) => m.provider === "xai" || hasHost(m.baseUrl, "api.x.ai", ".x.ai");
@@ -244,11 +232,9 @@ export function addNativeWebSearch(payload: unknown, model: Model<Api>): unknown
   const body = asRecord(payload);
   if (!body) throw new Error("模型原生工具请求格式无效。");
   if (GOOGLE_APIS.has(model.api)) {
-    const config = { ...asRecord(body.config) };
-    const tools = withoutExternalSearch(arr(config.tools));
-    if (tools.some((v) => arr(asRecord(v)?.functionDeclarations).length > 0)) {
+    const config = { ...asRecord(body.config) }, tools = withoutExternalSearch(arr(config.tools));
+    if (tools.some((v) => arr(asRecord(v)?.functionDeclarations).length > 0))
       throw new Error("当前 Google generateContent 接口不支持将联网搜索与智能体函数工具同时使用，请关闭此模型的原生联网搜索。");
-    }
     config.tools = tools.some((v) => asRecord(v)?.googleSearch !== undefined) ? tools : [...tools, { googleSearch: {} }];
     const { functionCallingConfig: _drop, ...rest } = asRecord(config.toolConfig) ?? {};
     if (Object.keys(rest).length) config.toolConfig = rest;
@@ -285,14 +271,9 @@ export function addNativeWebSearch(payload: unknown, model: Model<Api>): unknown
 }
 
 class NativeSearchCapture {
-  readonly #sources = new Map<string, P.WebSource>();
-  readonly #results = new Map<string, P.WebSource>();
-  readonly #blocks = new Map<number, Obj>();
-  readonly #inputs = new Map<number, string>();
-  #rawBytes = 0;
-  #rawOverflow = false;
-  suggestion?: string;
-  failure?: string;
+  readonly #sources = new Map<string, P.WebSource>(); readonly #results = new Map<string, P.WebSource>();
+  readonly #blocks = new Map<number, Obj>(); readonly #inputs = new Map<number, string>();
+  #rawBytes = 0; #rawOverflow = false; suggestion?: string; failure?: string;
 
   begin() {
     this.#blocks.clear();
@@ -334,11 +315,8 @@ class NativeSearchCapture {
       const dk = typeof d?.type === "string" ? DELTA_TEXT_KEYS[d.type] : undefined;
       if (d?.type === "input_json_delta" && typeof d.partial_json === "string" && this.#reserve(d.partial_json)) {
         this.#inputs.set(idx, (this.#inputs.get(idx) ?? "") + d.partial_json);
-      } else if (b && dk && typeof d?.[dk] === "string" && this.#reserve(d[dk])) {
-        b[dk] = `${typeof b[dk] === "string" ? b[dk] : ""}${d[dk]}`;
-      } else if (b && d?.type === "citations_delta" && d.citation && this.#reserve(d.citation)) {
-        b.citations = [...arr(b.citations), structuredClone(d.citation)];
-      }
+      } else if (b && dk && typeof d?.[dk] === "string" && this.#reserve(d[dk])) b[dk] = `${typeof b[dk] === "string" ? b[dk] : ""}${d[dk]}`;
+      else if (b && d?.type === "citations_delta" && d.citation && this.#reserve(d.citation)) b.citations = [...arr(b.citations), structuredClone(d.citation)];
     } else if (ev.type === "content_block_stop" && idx !== undefined && this.#inputs.has(idx) && this.#blocks.has(idx)) {
       try {
         this.#blocks.get(idx)!.input = JSON.parse(this.#inputs.get(idx)!);
@@ -404,8 +382,7 @@ function nativeStream(
   models: Models, method: "stream" | "streamSimple", model: Model<Api>, context: Context,
   options: ModelsSimpleStreamOptions | ModelsApiStreamOptions<Api> | undefined, config: NativeToolsModelsOptions, webSearch: boolean,
 ): AssistantMessageEventStream {
-  const stream = new AssistantMessageEventStream();
-  const capture = new NativeSearchCapture();
+    const stream = new AssistantMessageEventStream(), capture = new NativeSearchCapture();
   const finish = (msg: AssistantMessage) => {
     stream.push(msg.stopReason === "error" || msg.stopReason === "aborted"
       ? { type: "error", reason: msg.stopReason, error: msg }
@@ -414,8 +391,7 @@ function nativeStream(
   };
   void (async () => {
     let [previous, continuation, messages]: [AssistantMessage | undefined, unknown[] | undefined, unknown[] | undefined] = [undefined, undefined, undefined];
-    let nativeBlocks: Obj[] = [];
-    let replay: NativeReplay | undefined;
+    let nativeBlocks: Obj[] = [], replay: NativeReplay | undefined;
     try {
       replay = model.api === "anthropic-messages" ? prepareNativeReplay(context, model) : undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -472,9 +448,8 @@ function nativeStream(
           complete.errorMessage = capture.failure;
         }
         if (!["error", "aborted", "length", "pending", "deferred"].includes(complete.stopReason)) {
-          if (RESPONSES_APIS.has(model.api)) {
+          if (RESPONSES_APIS.has(model.api))
             complete.content = complete.content.map((b) => (b.type === "text" ? { ...b, text: P.sanitizeMarkdownTrackingLinks(b.text) } : b));
-          }
           const sources = capture.sources();
           if (sources.length) {
             complete.kuloSearchSources = sources;

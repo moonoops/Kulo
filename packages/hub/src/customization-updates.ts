@@ -17,19 +17,17 @@ import {
   type CustomizationFileChange,
 } from "./customization-source.js";
 
-export interface SignedCustomizationUpdate {
-  formatVersion: 1; keyId: string; manifest: RecoveryReleaseManifest; signature: string;
-}
+export interface SignedCustomizationUpdate { formatVersion: 1; keyId: string; manifest: RecoveryReleaseManifest; signature: string }
 type WebStream = import("node:stream/web").ReadableStream<Uint8Array>;
 const MAX_DESC = 32 * 1024 * 1024;
-function err(code: string, msg: string, status = 409): never {
+const err = (code: string, msg: string, status = 409): never => {
   throw new CustomizationError(code, msg, status);
-}
+};
 const regDir = (dir: string, code: string, msg: string) => assertRegularDir(dir, () => err(code, msg));
 const verifyFull = (root: string, manifest: RecoveryReleaseManifest) => verifyRelease(root, manifest, { full: true });
-function reqKeys(keys: Readonly<Record<string, string>>) {
+const reqKeys = (keys: Readonly<Record<string, string>>) => {
   if (!Object.keys(keys).length) err("official_updates_unconfigured", "当前安装包尚未配置可信官方更新来源。");
-}
+};
 export const customizationSignatureData = (value: unknown): Buffer => Buffer.from(canonicalJson(value, false));
 
 function signedEnvelope(raw: unknown, trustedKeys: Readonly<Record<string, string>>): SignedCustomizationUpdate {
@@ -57,8 +55,7 @@ export async function readSignedCustomizationUpdate(opts: {
   customizationIdentifier(opts.packageName);
   reqKeys(opts.trustedKeys);
   await regDir(opts.inboxRoot, "update_inbox_invalid", "更新目录不可用。");
-  const dir = path.join(await fs.realpath(opts.inboxRoot), opts.packageName);
-  const root = path.join(dir, "payload");
+  const dir = path.join(await fs.realpath(opts.inboxRoot), opts.packageName), root = path.join(dir, "payload");
   await regDir(dir, "update_package_invalid", "更新包不是受管目录。");
   const raw = readNoFollowFileSync(path.join(dir, "kulo-update.json"), {
     maxSize: MAX_DESC,
@@ -120,9 +117,7 @@ export async function fetchSignedCustomizationUpdate(opts: {
     let next = 0;
     const worker = async () => {
       while (next < files.length) {
-        const file = files[next++]!;
-        const target = path.join(payload, file.path);
-        const hash = createHash("sha256");
+        const file = files[next++]!, target = path.join(payload, file.path), hash = createHash("sha256");
         await mkdirPrivate(path.dirname(target));
         const res = await request(new URL(`payloads/${envelope.manifest.id}/${file.path.split("/").map(encodeURIComponent).join("/")}`, feed));
         let written = 0;

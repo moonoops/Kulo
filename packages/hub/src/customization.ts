@@ -3,56 +3,48 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createPublicKey, randomUUID } from "node:crypto";
 import {
-  RecoveryManager, acquireCustomizationOperationLock, createReleaseManifest, readReleaseManifest,
-  verifyRelease, type RecoveryReleaseManifest, type RecoveryReleaseRecord,
+  RecoveryManager, acquireCustomizationOperationLock, createReleaseManifest, readReleaseManifest, verifyRelease,
+  type RecoveryReleaseManifest, type RecoveryReleaseRecord,
 } from "@kulo/recovery";
 import { redactSecrets } from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
 import {
-  ignoreEnoent, isAbsNonRoot, isCommitHex, isErrCode, isRegularFile, kset, mkdirPrivate,
-  parseUrlNoAuth, readCheckedJson, readNoFollowFileSync, rmSafe, safeInt, sha256,
-  writePrivateFile, writePrivateJsonAtomic,
+  ignoreEnoent, isAbsNonRoot, isCommitHex, isErrCode, isRegularFile, kset, mkdirPrivate, parseUrlNoAuth,
+  readCheckedJson, readNoFollowFileSync, rmSafe, safeInt, sha256, writePrivateFile, writePrivateJsonAtomic,
 } from "./capability-helpers.js";
 import type { KuloHubConfig } from "./config.js";
 import {
-  CustomizationError, assertCustomizationDataCompatibility, cleanupLocalCustomizationExecutions,
-  createLocalCustomizationRunner, customizationChanges, customizationEditablePath,
-  customizationIdentifier, customizationPrivateDirectory, customizationSourceFile,
-  customizationSourceIdentity, prepareCustomizationSource, validateSourceArchiveMeta,
-  type CustomizationFileChange, type CustomizationRunner, type CustomizationSource, type CustomizationSourceSnapshot,
+  CustomizationError, assertCustomizationDataCompatibility, cleanupLocalCustomizationExecutions, createLocalCustomizationRunner,
+  customizationChanges, customizationEditablePath, customizationIdentifier, customizationPrivateDirectory, customizationSourceFile,
+  customizationSourceIdentity, prepareCustomizationSource, validateSourceArchiveMeta, type CustomizationFileChange,
+  type CustomizationRunner, type CustomizationSource, type CustomizationSourceSnapshot,
 } from "./customization-source.js";
 import {
-  cleanupManagedCustomizationUpdates, customizationSignatureData, fetchSignedCustomizationUpdate,
-  mergeCustomizationChanges, readSignedCustomizationUpdate, type SignedCustomizationUpdate,
+  cleanupManagedCustomizationUpdates, customizationSignatureData, fetchSignedCustomizationUpdate, mergeCustomizationChanges,
+  readSignedCustomizationUpdate, type SignedCustomizationUpdate,
 } from "./customization-updates.js";
 import { proxyFetch } from "./http-transport.js";
 
 export {
-  cleanupManagedCustomizationUpdates, customizationSignatureData, fetchSignedCustomizationUpdate,
-  mergeCustomizationChanges, readSignedCustomizationUpdate, type SignedCustomizationUpdate,
+  cleanupManagedCustomizationUpdates, customizationSignatureData, fetchSignedCustomizationUpdate, mergeCustomizationChanges,
+  readSignedCustomizationUpdate, type SignedCustomizationUpdate,
 };
 
 export interface CustomizationCaller { id: string; canModify: boolean }
 export interface KuloCustomizationOptions {
-  dataDir: string; stateDir?: string; source?: CustomizationSource;
-  recovery: Pick<RecoveryManager, "inspect" | "stageRelease" | "schedule">;
-  runner?: CustomizationRunner; trustedUpdateKeys?: Readonly<Record<string, string>>;
-  updateInboxRoot?: string; updateFeedUrl?: string; fetch?: typeof fetch; allowLocalFeed?: boolean;
-  shellVersion?: string; redact?: (text: string) => string; onChanged?: () => void | Promise<void>; now?: () => number;
+  dataDir: string; stateDir?: string; source?: CustomizationSource; recovery: Pick<RecoveryManager, "inspect" | "stageRelease" | "schedule">;
+  runner?: CustomizationRunner; trustedUpdateKeys?: Readonly<Record<string, string>>; updateInboxRoot?: string;
+  updateFeedUrl?: string; fetch?: typeof fetch; allowLocalFeed?: boolean; shellVersion?: string;
+  redact?: (text: string) => string; onChanged?: () => void | Promise<void>; now?: () => number;
 }
 interface SourceSession {
-  formatVersion: 1; id: string; ownerId: string; summary: string;
-  status: "prepared" | "validating" | "pending" | "failed" | "cancelled" | "conflict";
+  formatVersion: 1; id: string; ownerId: string; summary: string; status: "prepared" | "validating" | "pending" | "failed" | "cancelled" | "conflict";
   revision: number; baseReleaseId: string; officialVersion: string; source: CustomizationSourceSnapshot;
   changedFiles?: string[]; createdAt: number; updatedAt: number; releaseId?: string; error?: string;
 }
-interface SourceRevision {
-  formatVersion: 1; id: string; sourceCommit?: string; sourceTreeHash: string;
-  changes: CustomizationFileChange[]; createdAt: number;
-}
+interface SourceRevision { formatVersion: 1; id: string; sourceCommit?: string; sourceTreeHash: string; changes: CustomizationFileChange[]; createdAt: number }
 export interface CustomizationSessionView {
-  id: string; summary: string; status: SourceSession["status"];
-  revision: number; changedFiles: string[]; releaseId?: string; error?: string;
+  id: string; summary: string; status: SourceSession["status"]; revision: number; changedFiles: string[]; releaseId?: string; error?: string;
 }
 
 const REQUIRED_CHECKS = ["typecheck", "build", "build:web", "runtime:base-reused", "test", "candidate-test-plan:web-v1", "frontend-regression", "host-native:not-rerun"] as const;
@@ -87,12 +79,8 @@ function clearSource(s: SourceSession) {
 }
 
 export class KuloCustomizationService {
-  readonly #o: KuloCustomizationOptions;
-  readonly #root: string;
-  readonly #staging: string;
-  readonly #now: () => number;
-  #running?: { id: string; controller: AbortController; promise: Promise<unknown> };
-  #closed = false;
+  readonly #o: KuloCustomizationOptions; readonly #root: string; readonly #staging: string; readonly #now: () => number;
+  #running?: { id: string; controller: AbortController; promise: Promise<unknown> }; #closed = false;
 
   constructor(options: KuloCustomizationOptions) {
     if (!isAbsNonRoot(options.dataDir)) err("customization_directory_invalid", "定制数据目录无效。");
@@ -138,11 +126,9 @@ export class KuloCustomizationService {
     await this.#o.onChanged?.();
   }
   async #session(id: string, caller: CustomizationCaller): Promise<SourceSession> {
-    const owner = this.#authorize(caller);
-    const raw = await readJson(this.#sessionPath(id));
-    if (!isRecord(raw) || raw.formatVersion !== 1 || raw.id !== id || raw.ownerId !== owner || !isRecord(raw.source) || !safeInt(raw.revision)) {
+    const owner = this.#authorize(caller), raw = await readJson(this.#sessionPath(id));
+    if (!isRecord(raw) || raw.formatVersion !== 1 || raw.id !== id || raw.ownerId !== owner || !isRecord(raw.source) || !safeInt(raw.revision))
       err("customization_session_missing", "此定制不属于当前会话或已不可用。", 404);
-    }
     return raw as unknown as SourceSession;
   }
   #view = (s: SourceSession): CustomizationSessionView => compact({
@@ -185,13 +171,11 @@ export class KuloCustomizationService {
 
   async #sourceRevision(id: string): Promise<SourceRevision> {
     const raw = await readJson(path.join(this.#root, "revisions", `${customizationIdentifier(id)}.json`), 32 * 1024 * 1024);
-    if (!isRecord(raw) || raw.formatVersion !== 1 || raw.id !== id || !Array.isArray(raw.changes)) {
+    if (!isRecord(raw) || raw.formatVersion !== 1 || raw.id !== id || !Array.isArray(raw.changes))
       err("customization_revision_missing", "定制修订缺失，已保留当前环境。");
-    }
     for (const ch of raw.changes) {
-      if (!isRecord(ch) || typeof ch.path !== "string" || (ch.before !== null && typeof ch.before !== "string") || (ch.after !== null && typeof ch.after !== "string")) {
+      if (!isRecord(ch) || typeof ch.path !== "string" || (ch.before !== null && typeof ch.before !== "string") || (ch.after !== null && typeof ch.after !== "string"))
         err("customization_revision_invalid", "定制修订格式无效。");
-      }
       customizationEditablePath(ch.path);
     }
     return raw as unknown as SourceRevision;
@@ -201,19 +185,15 @@ export class KuloCustomizationService {
     customizationIdentifier(id);
     if (this.#running) err("customization_busy", "已有一项定制正在准备，当前版本可继续使用。");
     await customizationPrivateDirectory(this.#root);
-    const releaseLock = acquireCustomizationOperationLock(this.#o.dataDir);
-    const controller = new AbortController();
+    const releaseLock = acquireCustomizationOperationLock(this.#o.dataDir), controller = new AbortController();
     if (this.#closed) {
       releaseLock();
       err("customization_closed", "定制服务已关闭。");
     }
     const promise = Promise.resolve().then(async () => {
-      if ((await cleanupLocalCustomizationExecutions(this.#o.dataDir, true)).pending.length) {
+      if ((await cleanupLocalCustomizationExecutions(this.#o.dataDir, true)).pending.length)
         err("customization_cleanup_pending", "先前定制进程尚未确认清理，已保留现场并暂停新定制，可通过独立救援修复。");
-      }
-      if (this.#o.updateInboxRoot) {
-        await cleanupManagedCustomizationUpdates({ inboxRoot: this.#o.updateInboxRoot, ownerId: this.#downloadOwner() });
-      }
+      if (this.#o.updateInboxRoot) await cleanupManagedCustomizationUpdates({ inboxRoot: this.#o.updateInboxRoot, ownerId: this.#downloadOwner() });
       return op(controller.signal);
     }).finally(() => {
       try {
@@ -254,9 +234,8 @@ export class KuloCustomizationService {
     this.#authorize(caller, true);
     if (!this.#o.source || !this.#o.runner) err("customization_source_unavailable", "当前安装尚未准备匹配的源码定制环境，原版本可继续使用。");
     customizationIdentifier(input.commandId);
-    if (typeof input.summary !== "string" || !input.summary.trim() || input.summary.length > 1000) {
+    if (typeof input.summary !== "string" || !input.summary.trim() || input.summary.length > 1000)
       err("invalid_customization_summary", "请提供简短的功能修改目标。", 400);
-    }
     const id = `custom-${sha256(`${caller.id}\0${input.commandId}`).slice(0, 24)}`;
     if (await readJson(this.#sessionPath(id))) {
       const session = await this.#session(id, caller);
@@ -266,14 +245,12 @@ export class KuloCustomizationService {
     return this.#exclusive(id, async (signal) => {
       let ownsWork = false;
       try {
-        const activeId = await this.#activeId();
-        const active = activeId ? await readJson(this.#sessionPath(activeId)) : undefined;
+        const activeId = await this.#activeId(), active = activeId ? await readJson(this.#sessionPath(activeId)) : undefined;
         if (isRecord(active) && ACTIVE_STATUS.has(String(active.status))) {
           if (active.ownerId === caller.id) return this.#view(active as unknown as SourceSession);
           err("customization_busy", "另一会话已有待完成的定制，当前版本可继续使用。");
         }
-        const release = await this.#effective();
-        const workRoot = await customizationPrivateDirectory(this.#work(id));
+        const release = await this.#effective(), workRoot = await customizationPrivateDirectory(this.#work(id));
         ownsWork = true;
         const base = (await this.#o.recovery.inspect()).releases.find((r) => r.id === (release.manifest.baseReleaseId ?? release.id));
         const packaged = base ? await this.#officialSource(base.root, base.manifest) : undefined;
@@ -311,14 +288,12 @@ export class KuloCustomizationService {
       const session = await this.#session(sessionId, caller);
       customizationEditablePath(relative);
       if (!EDITABLE.has(session.status) || session.revision !== expectedRevision) err("customization_revision_conflict", "候选已变化或正在验证，请重新读取。");
-      if (content !== null && (typeof content !== "string" || Buffer.byteLength(content) > 2 * 1024 * 1024 || content.includes("\0"))) {
+      if (content !== null && (typeof content !== "string" || Buffer.byteLength(content) > 2 * 1024 * 1024 || content.includes("\0")))
         err("customization_file_limit", "候选源码内容无效或过大。", 400);
-      }
       const file = await customizationSourceFile(path.join(this.#work(session.id), "source"), relative, content !== null);
       assertCustomizationDataCompatibility(relative, await ignoreEnoent(fs.readFile(file, "utf8")) ?? null, content);
-      if (content === null) {
-        await fs.rm(file);
-      } else {
+      if (content === null) await fs.rm(file);
+      else {
         const tmp = `${file}.${randomUUID()}.tmp`;
         try {
           await writePrivateFile(tmp, content, true);
@@ -370,9 +345,8 @@ export class KuloCustomizationService {
     await verifyFull(foundation.root, fm);
     const build = await runner.build({ workRoot, sourceRoot, outputRoot, basePayloadRoot: foundation.root, baseReleaseId: foundationId, signal });
     if (!REQUIRED_CHECKS.every((c) => build.checks.includes(c))) err("customization_validation_missing", "源码定制缺少本阶段必要验证结果。");
-    if (JSON.stringify(await customizationChanges(sourceRoot, baseDir, session.source)) !== JSON.stringify(changes)) {
+    if (JSON.stringify(await customizationChanges(sourceRoot, baseDir, session.source)) !== JSON.stringify(changes))
       err("customization_source_changed", "验证期间源码发生变化，请重新验证。");
-    }
     const rev = await this.#revision(session, changes), eff = assertBase(await this.#effective());
     const { protocolVersion, dataVersion, minDataVersion, maxDataVersion } = eff.manifest;
     let manifest = await createReleaseManifest(outputRoot, {
@@ -421,9 +395,8 @@ export class KuloCustomizationService {
     this.#authorize(caller, true);
     const dl = !packageName;
     if (dl) {
-      if (!this.#o.updateFeedUrl || !this.#o.fetch || !this.#o.updateInboxRoot || !this.#o.runner) {
+      if (!this.#o.updateFeedUrl || !this.#o.fetch || !this.#o.updateInboxRoot || !this.#o.runner)
         err("official_updates_unconfigured", "当前安装包尚未配置可信官方更新来源。");
-      }
     } else {
       customizationIdentifier(packageName);
       if (!this.#o.updateInboxRoot || !this.#o.runner) err("official_updates_unconfigured", "当前安装包尚未配置可信官方更新来源。");
@@ -439,7 +412,9 @@ export class KuloCustomizationService {
         }
         return this.#installOfficialPackage(downloaded ?? packageName!, caller, signal);
       }, async () => {
-        if (downloaded) await cleanupManagedCustomizationUpdates({ inboxRoot: this.#o.updateInboxRoot!, ownerId: this.#downloadOwner(), packageName: downloaded });
+        if (downloaded) {
+          await cleanupManagedCustomizationUpdates({ inboxRoot: this.#o.updateInboxRoot!, ownerId: this.#downloadOwner(), packageName: downloaded });
+        }
       });
     });
   }
@@ -449,9 +424,8 @@ export class KuloCustomizationService {
     const { root, envelope } = await readSignedCustomizationUpdate({
       inboxRoot: this.#o.updateInboxRoot!, packageName, trustedKeys: this.#o.trustedUpdateKeys ?? {},
     });
-    if (envelope.manifest.dataVersion !== cur.manifest.dataVersion) {
+    if (envelope.manifest.dataVersion !== cur.manifest.dataVersion)
       err("customization_data_migration_unsupported", "此更新需要数据格式迁移，当前安装尚未支持安全迁移，已保留当前版本。");
-    }
     const workRoot = await customizationPrivateDirectory(this.#work(id));
     return withCleanup(async () => {
       const probe = await this.#o.runner!.probe({
@@ -486,9 +460,8 @@ export class KuloCustomizationService {
     await this.#session(sessionId, caller);
     await this.#abortRunning(sessionId);
     const session = await this.#session(sessionId, caller), pending = (await this.#o.recovery.inspect()).pending;
-    if (session.status === "pending" || (pending && pending.id !== session.baseReleaseId)) {
+    if (session.status === "pending" || (pending && pending.id !== session.baseReleaseId))
       err("customization_already_staged", "此修改已提交为待更新版本，取消未执行，请通过恢复入口撤回。");
-    }
     session.status = "cancelled";
     session.revision++;
     clearSource(session);
@@ -504,9 +477,7 @@ export class KuloCustomizationService {
   }
   async #releaseBuildCache(id: string) {
     const root = this.#work(id);
-    for (const name of ["payload", ".store", ".tmp"]) {
-      await rmSafe(path.join(root, name));
-    }
+    for (const name of ["payload", ".store", ".tmp"]) await rmSafe(path.join(root, name));
     const walk = async (dir: string) => {
       for (const e of await ignoreEnoent(fs.readdir(dir, { withFileTypes: true })) ?? []) {
         if (!e.isDirectory() || e.isSymbolicLink()) continue;
@@ -575,23 +546,20 @@ function readHostMetadata(root: string, manifest: RecoveryReleaseManifest) {
   const rawKeys = input.keys ?? {}, keys: Record<string, string> = Object.create(null) as Record<string, string>;
   if (!isRecord(rawKeys) || Object.keys(rawKeys).length > 16) throw new Error("更新信任公钥配置无效。");
   for (const [id, pem] of Object.entries(rawKeys)) {
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(id) || typeof pem !== "string" || pem.length > 8192 || createPublicKey(pem).asymmetricKeyType !== "ed25519") {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(id) || typeof pem !== "string" || pem.length > 8192 || createPublicKey(pem).asymmetricKeyType !== "ed25519")
       throw new Error("更新信任公钥无效。");
-    }
     keys[id] = pem;
   }
-  let feedUrl: string | undefined;
+  let feedUrl: string | undefined, source: { repositoryUrl: string; commit: string; version: string } | undefined;
   if (input.feedUrl !== undefined) {
     if (typeof input.feedUrl !== "string" || input.feedUrl.length > 2048) throw new Error("官方更新地址无效。");
     feedUrl = parseUrlNoAuth(input.feedUrl, () => {
       throw new Error("官方更新必须使用不含凭据的固定 HTTPS 地址。");
     }, { httpsOnly: true }).href;
   }
-  let source: { repositoryUrl: string; commit: string; version: string } | undefined;
   if (input.source !== undefined) {
-    if (!isRecord(input.source) || typeof input.source.repositoryUrl !== "string" || !isCommitHex(input.source.commit) || typeof input.source.version !== "string" || !input.source.version.trim() || input.source.version.length > 80) {
+    if (!isRecord(input.source) || typeof input.source.repositoryUrl !== "string" || !isCommitHex(input.source.commit) || typeof input.source.version !== "string" || !input.source.version.trim() || input.source.version.length > 80)
       throw new Error("官方源码配置不完整。");
-    }
     const badRepo = (): never => {
       throw new Error("官方源码必须使用固定的公开 GitHub 仓库地址。");
     };
@@ -605,9 +573,8 @@ function readHostMetadata(root: string, manifest: RecoveryReleaseManifest) {
 export async function createDesktopCustomizationService(config: KuloHubConfig, redact: (text: string) => string): Promise<KuloCustomizationService> {
   const host = config.customization;
   if (!host) throw new Error("当前实例没有受管桌面运行环境。");
-  if ([host.dataDir, host.appRoot, host.nodePath, host.trustedRoot ?? host.appRoot, ...(host.sourceRoot ? [host.sourceRoot] : [])].some((v) => !isAbsNonRoot(v))) {
+  if ([host.dataDir, host.appRoot, host.nodePath, host.trustedRoot ?? host.appRoot, ...(host.sourceRoot ? [host.sourceRoot] : [])].some((v) => !isAbsNonRoot(v)))
     throw new Error("桌面定制路径无效。");
-  }
   if (path.resolve(config.stateDir) !== path.join(path.resolve(host.dataDir), "hub")) throw new Error("定制环境与当前数据目录不匹配。");
   const trustedRoot = syncFs.realpathSync(host.trustedRoot ?? host.appRoot);
   const trustedManifest = await readReleaseManifest(trustedRoot), meta = readHostMetadata(trustedRoot, trustedManifest);

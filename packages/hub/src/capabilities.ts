@@ -23,21 +23,16 @@ const KEYS = {
   pref: kset("name enabled allowTaskGeneration maxOutputs"),
   input: kset("secret cancel"),
 };
-const IC = "invalid_capability", II = "invalid_image_configuration", IR = "invalid_image_routing";
-const IN = "invalid_capability_input", RC = "capability_revision_conflict";
+const IC = "invalid_capability", II = "invalid_image_configuration", IR = "invalid_image_routing", IN = "invalid_capability_input", RC = "capability_revision_conflict";
 const MSG = { offline: "浏览器所在设备离线。", noFlow: "该设备尚未提供 Flow 浏览器能力。", needKey: "需要填写此服务的 API Key。" };
 
 interface StoredConnection extends Omit<P.MediaConnectionView, "hasCredential"> { credentialRef?: string }
 interface StoredInput extends P.SetupInputRequest { connectionId: string; connectionRevision: number; origin?: string }
-interface CommandReceipt {
-  fingerprint: string; capability?: P.CapabilityRecord;
-  routing?: P.ImageRoutingSettings; computerUse?: P.ComputerUseSettings;
-}
+interface CommandReceipt { fingerprint: string; capability?: P.CapabilityRecord; routing?: P.ImageRoutingSettings; computerUse?: P.ComputerUseSettings }
 export interface KuloCapabilitiesState {
   revision: number; capabilities: Record<string, P.CapabilityRecord>; connections: Record<string, StoredConnection>;
   commands: Record<string, CommandReceipt>; inputs: Record<string, StoredInput>; cleanup: Record<string, boolean>;
-  imageRouting?: P.ImageRoutingSettings; computerUse?: P.ComputerUseSettings;
-  dismissedModelCapabilities?: Record<string, string>;
+  imageRouting?: P.ImageRoutingSettings; computerUse?: P.ComputerUseSettings; dismissedModelCapabilities?: Record<string, string>;
 }
 export const KuloCapabilitiesDoc = defineDoc<KuloCapabilitiesState & JsonObject>({
   kind: "kulo.capabilities", version: 1, scope: "session",
@@ -111,9 +106,7 @@ function clearErr(c: P.CapabilityRecord, force = false) {
 }
 
 function cancelInputs(s: KuloCapabilitiesState, capId: string) {
-  for (const r of vals(s.inputs)) {
-    if (r.capabilityId === capId && r.status === "pending") r.status = "cancelled";
-  }
+  for (const r of vals(s.inputs)) if (r.capabilityId === capId && r.status === "pending") r.status = "cancelled";
 }
 
 function dropCap(s: KuloCapabilitiesState, capId: string) {
@@ -157,7 +150,9 @@ function buildCapRecord(
 export class KuloCapabilities {
   readonly #o: KuloCapabilitiesOptions;
   readonly #q = new SerialQueue();
-  constructor(options: KuloCapabilitiesOptions) { this.#o = options; }
+  constructor(options: KuloCapabilitiesOptions) {
+    this.#o = options;
+  }
 
   #now = () => this.#o.now?.() ?? Date.now();
   #changed = () => this.#o.onChanged?.();
@@ -296,9 +291,7 @@ export class KuloCapabilities {
     return drainCredentialCleanup(
       async () => Object.keys((await this.#state())?.cleanup ?? {}),
       this.#o.credentials,
-      (ref) => this.#commit((s) => {
-        delete s.cleanup[ref];
-      }),
+      (ref) => this.#commit((s) => void delete s.cleanup[ref]),
       () => fail(500, "capability_cleanup_pending", "旧凭证清理未完成，请重试。"),
     );
   }
@@ -306,18 +299,15 @@ export class KuloCapabilities {
   async configure(raw: P.CapabilityConfigurationInput): Promise<P.CapabilityRecord> {
     const saved = await this.#q.run(async () => {
       chkKeys(raw, KEYS.cfg, IC, "配置包含不支持的字段，凭证必须使用保密输入。");
-      const cmd = cmdIdOf(raw.commandId);
-      const adapter = raw.adapter, isFlow = adapter === "flow-browser";
+      const cmd = cmdIdOf(raw.commandId), adapter = raw.adapter, isFlow = adapter === "flow-browser";
       bad(ADAPTERS.includes(adapter), "unsupported_media_adapter", "尚未支持该媒体接口。");
-      const name = text(raw.name, "能力名称", 100);
-      const supplied = text(raw.modelId, "模型标识", 200);
+      const name = text(raw.name, "能力名称", 100), supplied = text(raw.modelId, "模型标识", 200);
       const modelId = isGoogleImageAdapter(adapter) ? P.cleanGoogleImageModelId(supplied) : supplied;
       bad(isFlow || MODEL_RE.test(modelId), "invalid_capability_model", "模型标识无效。");
       bad((["enabled", "isDefault", "allowTaskGeneration"] as const).every((k) => raw[k] === undefined || typeof raw[k] === "boolean"), IC, "能力开关无效。");
       bad(raw.maxOutputs === undefined || safeInt(raw.maxOutputs, 1, 8), IC, "生成数量上限应为 1 至 8。");
       const sig = fp({ action: "configure", input: { ...raw, commandId: cmd, name, modelId } });
-      const before = await this.#state();
-      const prev = readReceipt(before, cmd, sig, "capability");
+      const before = await this.#state(), prev = readReceipt(before, cmd, sig, "capability");
       if (prev && prev !== true) {
         await this.#cleanup();
         return prev;
@@ -325,8 +315,7 @@ export class KuloCapabilities {
       const old = raw.id !== undefined ? reqCap(before, capIdOf(raw.id)) : undefined;
       if (old) assertRev(old, revOf(raw.expectedRevision));
       else bad(raw.expectedRevision === undefined, IC, "新增能力不需要旧版本。");
-      const oldConn = old ? reqConn(before, old.connectionId) : undefined;
-      const sameAd = oldConn?.adapter === adapter;
+      const oldConn = old ? reqConn(before, old.connectionId) : undefined, sameAd = oldConn?.adapter === adapter;
       const guards: ReadonlyArray<readonly [boolean, string, string]> = [
         [adapter === "openai-image" && /^dall-e-/i.test(modelId), "unsupported_media_model", "尚未接入 DALL-E 协议。"],
         [adapter !== "custom-image" && raw.customAdapter !== undefined, II, "只有自定义图像接口使用请求映射。"],
@@ -335,8 +324,7 @@ export class KuloCapabilities {
         [!isFlow && (raw.browserEnvId !== undefined || raw.profileRef !== undefined), IC, "API 连接不使用浏览器会话。"],
       ];
       guards.forEach(([cond, code, msg]) => bad(!cond, code, msg));
-      const sameModel = sameAd && old?.modelId === modelId;
-      const preset = P.getImageModelPreset(adapter, modelId);
+      const sameModel = sameAd && old?.modelId === modelId, preset = P.getImageModelPreset(adapter, modelId);
       const profile = isFlow ? undefined : imgVal(() => P.validateImageModelProfile(
         raw.imageProfile ?? (sameModel ? old!.imageProfile : undefined) ?? P.getImageModelProfile(adapter, modelId)
           ?? fail(400, "image_profile_required", "此模型尚无图像能力声明。"),
@@ -368,8 +356,7 @@ export class KuloCapabilities {
       const meta: { kind: P.MediaKind; formats: P.MediaOutputFormat[]; supportsEdit: boolean } = isFlow
         ? { kind: "video", formats: ["mp4"], supportsEdit: false }
         : { kind: "image", formats: [...profile!.formats], supportsEdit: profile!.supportsEdit };
-      const now = this.#now();
-      const routing = rawRt ? clone(rawRt) : undefined;
+      const now = this.#now(), routing = rawRt ? clone(rawRt) : undefined;
       const out = await this.#commit((s) => {
         const receipt = readReceipt(s, cmd, sig, "capability");
         if (receipt && receipt !== true) return receipt;
@@ -476,9 +463,8 @@ export class KuloCapabilities {
         assertRev(reqCap(d, capId), cap.revision);
         for (const ex of vals(d.inputs)) {
           if (ex.status === "pending" && ex.expiresAt <= now) ex.status = "expired";
-          if (ex.clientId === client && ex.capabilityId === capId && ex.kind === kind && ex.status === "pending" && ex.expectedRevision === cap.revision) {
+          if (ex.clientId === client && ex.capabilityId === capId && ex.kind === kind && ex.status === "pending" && ex.expectedRevision === cap.revision)
             return pubInput(ex);
-          }
         }
         const inp = cc<StoredInput>({
           id: `input-${randomUUID()}`, kind, label: kind === "secret" ? "API Key" : "连接主 Chrome",
@@ -553,9 +539,7 @@ export class KuloCapabilities {
       await finish("completed", (d) => {
         match(d).conn.revision++;
         resetConnCaps(d, conn.id, this.#now(), true);
-        vals(d.inputs).forEach((o) => {
-          if (o.id !== id && o.connectionId === conn.id && o.status === "pending") o.status = "cancelled";
-        });
+        vals(d.inputs).forEach((o) => void (o.id !== id && o.connectionId === conn.id && o.status === "pending" && (o.status = "cancelled")));
       });
     });
   }
@@ -596,9 +580,9 @@ export class KuloCapabilities {
     return this.#capView(reqCap(next, cap.id), reqConn(next, cap.connectionId));
   }
 
-  check(id: string, _clientId?: string) { return this.#runChanged(() => this.#checkInternal(id)); }
-  computerUseSettings() { return this.#state().then((s) => ({ computerUse: clone(s?.computerUse ?? defComputer()), revision: s?.revision ?? 0 })); }
-  routingSettings() { return this.#state().then((s) => ({ settings: clone(s?.imageRouting ?? defRouting()), revision: s?.revision ?? 0 })); }
+  check = (id: string, _clientId?: string) => this.#runChanged(() => this.#checkInternal(id));
+  computerUseSettings = () => this.#state().then((s) => ({ computerUse: clone(s?.computerUse ?? defComputer()), revision: s?.revision ?? 0 }));
+  routingSettings = () => this.#state().then((s) => ({ settings: clone(s?.imageRouting ?? defRouting()), revision: s?.revision ?? 0 }));
 
   async configureComputerUse(input: P.ComputerUseConfigurationInput) {
     const cmd = cmdIdOf(input?.commandId);
@@ -660,26 +644,25 @@ export class KuloCapabilities {
     cfl(expectedOrigin === undefined || conn.origin === expectedOrigin, "media_connection_changed", "服务地址已变化。");
     return conn.customAdapter?.auth.type === "none" ? "" : (await this.#boundKey(conn)) ?? fail(409, "media_credential_missing", "需要重新填写 API Key。");
   }
-  connection(id: string) { return this.#state().then((s) => this.#connView(reqConn(s, idOf(id, "连接标识")))); }
+  connection = (id: string) => this.#state().then((s) => this.#connView(reqConn(s, idOf(id, "连接标识"))));
 
   async syncProviderImageModels(providers: readonly SyncedProviderImageSource[]): Promise<void> {
     let changed = false;
     await this.#q.run(async () => {
-      const desired = new Map<string, NonNullable<ReturnType<typeof resolveSyncedImageEntry>>>();
-      const vertexUrls = new Map<string, { url: string; origin: string }>();
-        for (const p of providers) {
-          if (!p.id?.trim() || !p.baseUrl?.trim()) continue;
-          if (p.api === "google-vertex") {
-            try {
-              const url = normUrl(P.resolveVertexImageBaseUrl(p.baseUrl, { vertexProject: p.vertexProject, vertexLocation: p.vertexLocation }), "vertex-image");
-              vertexUrls.set(p.id, { url, origin: new URL(url).origin });
-            } catch { /* ignore */ }
-          }
-          (p.models ?? []).forEach((m) => {
-            const e = resolveSyncedImageEntry(p, m);
-            if (e) desired.set(e.capabilityId, e);
-          });
+      const desired = new Map<string, NonNullable<ReturnType<typeof resolveSyncedImageEntry>>>(), vertexUrls = new Map<string, { url: string; origin: string }>();
+      for (const p of providers) {
+        if (!p.id?.trim() || !p.baseUrl?.trim()) continue;
+        if (p.api === "google-vertex") {
+          try {
+            const url = normUrl(P.resolveVertexImageBaseUrl(p.baseUrl, { vertexProject: p.vertexProject, vertexLocation: p.vertexLocation }), "vertex-image");
+            vertexUrls.set(p.id, { url, origin: new URL(url).origin });
+          } catch { /* ignore */ }
         }
+        (p.models ?? []).forEach((m) => {
+          const e = resolveSyncedImageEntry(p, m);
+          if (e) desired.set(e.capabilityId, e);
+        });
+      }
       await this.#commit((s) => {
         const now = this.#now();
         for (const conn of vals(s.connections)) {

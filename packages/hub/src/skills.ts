@@ -9,21 +9,8 @@ import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import { fileMapDigest, mkdirPrivateSync, walkSyncSegments } from "./archive-source-installer.js";
 import {
-  assertRelPath,
-  cloneDoc as clone,
-  decodeUtf8,
-  isContained,
-  isErrCode,
-  isHex64,
-  isRegularDir,
-  kset,
-  matchCommandReceipt,
-  own,
-  readNoFollowFileSync,
-  readSafeId,
-  safeInt,
-  sha256 as digest,
-  vals,
+  assertRelPath, cloneDoc as clone, decodeUtf8, isContained, isErrCode, isHex64, isRegularDir, kset,
+  matchCommandReceipt, own, readNoFollowFileSync, readSafeId, safeInt, sha256 as digest, vals,
 } from "./capability-helpers.js";
 import {
   COMPUTER_ONLY_SKILLS, SKILL_AUDIENCES, SkillRuntimeError, detectReactWorkspace, isSkillApplicable,
@@ -44,10 +31,8 @@ const BUILTINS = ["genui-cards", "interactive-html"] as const;
 const SYSTEM_GUIDES = ["capability-setup"] as const;
 const ACTIONS = kset("import enable disable update remove rollback");
 export type SystemSkillGuideId = (typeof SYSTEM_GUIDES)[number];
-const MAX_FILE = 4 * 1024 * 1024;
-const MAX_TEXT = 256 * 1024;
-const queues = new Map<string, SerialQueue>();
-const leases = new Map<string, number>();
+const MAX_FILE = 4 * 1024 * 1024, MAX_TEXT = 256 * 1024;
+const queues = new Map<string, SerialQueue>(), leases = new Map<string, number>();
 
 export class SkillError extends KuloHttpError {
   constructor(status: number, code: string, message: string) {
@@ -61,9 +46,7 @@ interface StoredSkill {
   record: SkillRecord; versions: Record<string, SkillVersion>; order: string[];
   retired?: Record<string, SkillVersion>; removed?: boolean;
 }
-export interface KuloSkillsState {
-  revision: number; skills: Record<string, StoredSkill>; commands: Record<string, { fingerprint: string }>;
-}
+export interface KuloSkillsState { revision: number; skills: Record<string, StoredSkill>; commands: Record<string, { fingerprint: string }> }
 export const KuloSkillsDoc = defineDoc<KuloSkillsState & JsonObject>({
   kind: "kulo.skills", version: 1, scope: "session",
   initial: () => ({ revision: 0, skills: {}, commands: {} }) as KuloSkillsState & JsonObject,
@@ -81,9 +64,7 @@ export interface ManageSkillInput {
   action: "import" | "enable" | "disable" | "update" | "remove" | "rollback";
   id?: string; source?: string; audiences?: SkillAudience[]; expectedRevision?: number; commandId: string;
 }
-interface PreparedSkill {
-  record: SkillRecord; files: Record<string, SkillFile>; manualOnly: boolean; commit?: string; created?: boolean;
-}
+interface PreparedSkill { record: SkillRecord; files: Record<string, SkillFile>; manualOnly: boolean; commit?: string; created?: boolean }
 function fail(status: number, code: string, msg: string): never {
   throw new SkillError(status, code, msg);
 }
@@ -163,7 +144,8 @@ export class KuloSkills {
     this.#o = options;
     this.#root = path.resolve(options.stateDir, "skills");
     const r = options.retention;
-    if ((r?.maxVersionsPerSkill !== undefined && !safeInt(r.maxVersionsPerSkill, 3)) || [r?.maxBytesPerSkill, r?.maxTotalBytes].some((v) => v !== undefined && !safeInt(v, 1))) {
+    if ((r?.maxVersionsPerSkill !== undefined && !safeInt(r.maxVersionsPerSkill, 3))
+      || [r?.maxBytesPerSkill, r?.maxTotalBytes].some((v) => v !== undefined && !safeInt(v, 1))) {
       throw new Error("Invalid Skill history retention limits");
     }
   }
@@ -226,17 +208,12 @@ export class KuloSkills {
     }
   }
   #protectedVersions(s: KuloSkillsState): Set<string> {
-    const set = new Set<string>();
-    const prefix = `${this.#root}\0`;
+    const set = new Set<string>(), prefix = `${this.#root}\0`;
     for (const [id, sk] of Object.entries(s.skills)) {
       set.add(vkey(id, sk.record.version));
-      for (const v of [...sk.order].reverse().filter((x) => x !== sk.record.version).slice(0, 2)) {
-        set.add(vkey(id, v));
-      }
+      for (const v of [...sk.order].reverse().filter((x) => x !== sk.record.version).slice(0, 2)) set.add(vkey(id, v));
     }
-    for (const k of leases.keys()) {
-      if (k.startsWith(prefix)) set.add(k.slice(prefix.length));
-    }
+    for (const k of leases.keys()) if (k.startsWith(prefix)) set.add(k.slice(prefix.length));
     for (const ref of this.#o.retention?.protectedVersions?.() ?? []) {
       this.#dir(ref.id, ref.version);
       set.add(vkey(ref.id, ref.version));
@@ -262,8 +239,7 @@ export class KuloSkills {
     return this.snapshot();
   }
   #removeOwnedSnapshot(id: string, version: string, val: SkillVersion): boolean {
-    const root = fs.lstatSync(this.#root);
-    const target = this.#dir(id, version);
+    const root = fs.lstatSync(this.#root), target = this.#dir(id, version);
     if (!isRegularDir(root) || !this.#rootId || root.dev !== this.#rootId.dev || root.ino !== this.#rootId.ino) return false;
     if (!fs.existsSync(target)) {
       try {
@@ -288,8 +264,7 @@ export class KuloSkills {
       }
     }
     const inspect = (dir: string, rel = ""): boolean => fs.readdirSync(dir, { withFileTypes: true }).every((e) => {
-      const res = rel ? `${rel}/${e.name}` : e.name;
-      const kind = expected.get(res);
+      const res = rel ? `${rel}/${e.name}` : e.name, kind = expected.get(res);
       return Boolean(kind && !e.isSymbolicLink() && (kind === "directory" ? e.isDirectory() && inspect(path.join(dir, e.name), res) : e.isFile()));
     });
     try {
@@ -306,8 +281,7 @@ export class KuloSkills {
     const totals = new Map<string, { versions: number; bytes: number; protectedCount: number }>();
     let totalBytes = reserve?.bytes ?? 0, unprotected = 0;
     for (const [id, sk] of Object.entries(state?.skills ?? {})) {
-      const all = { ...sk.retired, ...sk.versions };
-      const keys = Object.keys(all);
+      const all = { ...sk.retired, ...sk.versions }, keys = Object.keys(all);
       const bytes = vals(all).reduce((s, v) => s + verBytes(v), 0);
       const protectedCount = keys.filter((v) => prot.has(vkey(id, v))).length;
       totals.set(id, { versions: keys.length, bytes: bytes + (reserve?.id === id ? reserve.bytes : 0), protectedCount });
@@ -319,17 +293,12 @@ export class KuloSkills {
   async #collectHistory(reserve?: { id: string; bytes: number }) {
     const initial = await this.#state();
     if (!initial) return;
-    const prot = this.#protectedVersions(initial);
-    const p = this.#o.retention;
-    const maxV = p?.maxVersionsPerSkill ?? 20;
-    const maxB = p?.maxBytesPerSkill ?? 64 * 1024 * 1024;
-    const maxTot = p?.maxTotalBytes ?? 256 * 1024 * 1024;
+    const prot = this.#protectedVersions(initial), p = this.#o.retention;
+    const maxV = p?.maxVersionsPerSkill ?? 20, maxB = p?.maxBytesPerSkill ?? 64 * 1024 * 1024, maxTot = p?.maxTotalBytes ?? 256 * 1024 * 1024;
     const usage = this.#historyUsage(initial, prot, reserve);
     const cands: Array<{ id: string; version: string; value: SkillVersion }> = [];
     for (const [id, sk] of Object.entries(initial.skills)) {
-      for (const v of sk.order) {
-        if (!prot.has(vkey(id, v)) && sk.versions[v]) cands.push({ id, version: v, value: sk.versions[v]! });
-      }
+      for (const v of sk.order) if (!prot.has(vkey(id, v)) && sk.versions[v]) cands.push({ id, version: v, value: sk.versions[v]! });
     }
     const retiring = cands.sort((a, b) => a.value.record.updatedAt - b.value.record.updatedAt).filter((c) => {
       const t = usage.totals.get(c.id)!;
@@ -357,8 +326,7 @@ export class KuloSkills {
     }
     const state = await this.#state();
     if (!state) return;
-    const protNow = this.#protectedVersions(state);
-    const removed: Array<{ id: string; version: string }> = [];
+    const protNow = this.#protectedVersions(state), removed: Array<{ id: string; version: string }> = [];
     for (const [id, sk] of Object.entries(state.skills)) {
       for (const [v, val] of Object.entries(sk.retired ?? {})) {
         if (removed.length >= 16) break;
@@ -367,14 +335,11 @@ export class KuloSkills {
     }
     if (removed.length) {
       await this.#commit((s) => {
-        for (const { id, version } of removed) {
-          delete s.skills[id]?.retired?.[version];
-        }
+        for (const { id, version } of removed) delete s.skills[id]?.retired?.[version];
       });
     }
     if (reserve) {
-      const latest = await this.#state();
-      const post = this.#historyUsage(latest, latest ? this.#protectedVersions(latest) : new Set(), reserve);
+      const latest = await this.#state(), post = this.#historyUsage(latest, latest ? this.#protectedVersions(latest) : new Set(), reserve);
       const ownStat = post.totals.get(reserve.id) ?? { versions: 0, bytes: reserve.bytes, protectedCount: 0 };
       if (post.totalBytes > maxTot || ownStat.bytes > maxB || post.unprotected > 200 || ownStat.versions - ownStat.protectedCount > Math.max(0, maxV - ownStat.protectedCount)) {
         fail(409, "skill_history_full", "Skill 历史空间不足，当前版本和受保护历史已保留。");
@@ -383,8 +348,7 @@ export class KuloSkills {
   }
   async #discardPrepared(p: PreparedSkill) {
     if (!p.created) return;
-    const s = await this.#state();
-    const sk = s?.skills[p.record.id];
+    const s = await this.#state(), sk = s?.skills[p.record.id];
     if (sk?.versions[p.record.version] || sk?.retired?.[p.record.version] || (s && this.#protectedVersions(s).has(vkey(p.record.id, p.record.version)))) return;
     this.#removeOwnedSnapshot(p.record.id, p.record.version, p);
   }
@@ -394,10 +358,8 @@ export class KuloSkills {
   ): PreparedSkill {
     const dest = path.join(work, "snapshot");
     mkdirPrivateSync(dest);
-    const files = scanSkillDirectory(canonical, dest);
-    const { manualOnly, ...meta } = skillMetadata(dest, files, opts.scope);
-    const version = fileMapDigest(files);
-    const target = this.#dir(id, version);
+    const files = scanSkillDirectory(canonical, dest), { manualOnly, ...meta } = skillMetadata(dest, files, opts.scope);
+    const version = fileMapDigest(files), target = this.#dir(id, version);
     walkSyncSegments(this.#root, ["packages", id], { create: true, requireDir: true, onBad: () => invalid("Skill 管理目录不能包含符号链接。") });
     const created = !this.#verifiedSnapshot(id, version, files);
     if (created) fs.renameSync(dest, target);
@@ -425,12 +387,9 @@ export class KuloSkills {
   async initialize(): Promise<void> {
     await this.#serial(async () => {
       this.#ensureRoot();
-      const builtinRoot = this.#builtinRoot();
-      const presets = loadSkillPresets(builtinRoot);
+      const builtinRoot = this.#builtinRoot(), presets = loadSkillPresets(builtinRoot);
       this.#presets.clear();
-      for (const p of presets) {
-        this.#presets.set(p.id, p);
-      }
+      for (const p of presets) this.#presets.set(p.id, p);
       const bundled: Array<{ id: string; directory: string; audiences: SkillAudience[]; enabled: boolean; hidden?: boolean }> = [
         ...BUILTINS.map((name) => ({ id: name, directory: name, audiences: (name === "genui-cards" ? ["chat", "settings"] : ["chat", "worker"]) as SkillAudience[], enabled: true })),
         ...presets,
@@ -441,11 +400,9 @@ export class KuloSkills {
         const prepared = await this.#prepare(parseSource(path.join(builtinRoot, entry.directory)), entry.id, "builtin", entry.audiences, own((await this.#state())?.skills, entry.id));
         prepared.record.enabled = entry.enabled;
         await this.#commit((s) => {
-          const prev = own(s.skills, entry.id);
-          const fixed = entry.hidden ? [...entry.audiences].sort() : undefined;
-          if (prev?.record.version === prepared.record.version && !prev.removed && (!fixed || (prev.record.enabled === entry.enabled && JSON.stringify(prev.record.audiences) === JSON.stringify(fixed)))) {
-            return;
-          }
+          const prev = own(s.skills, entry.id), fixed = entry.hidden ? [...entry.audiences].sort() : undefined;
+          if (prev?.record.version === prepared.record.version && !prev.removed
+            && (!fixed || (prev.record.enabled === entry.enabled && JSON.stringify(prev.record.audiences) === JSON.stringify(fixed)))) return;
           this.#put(s, prepared, prev);
           if (entry.hidden) {
             s.skills[entry.id]!.record.enabled = entry.enabled;
@@ -482,8 +439,7 @@ export class KuloSkills {
   }
   async runtimeRequirements(audience: SkillAudience, id?: string) {
     chkAud(audience);
-    const s = await this.#state();
-    const entries = id ? [own(s?.skills, id)] : vals(s?.skills);
+    const s = await this.#state(), entries = id ? [own(s?.skills, id)] : vals(s?.skills);
     const conds = entries.flatMap((e) =>
       !e || e.removed || !e.record.enabled || e.record.source !== "builtin" || !e.record.audiences.includes(audience) || (!id && e.versions[e.record.version]?.manualOnly)
         ? [] : [this.#presets.get(e.record.id)?.condition].filter((c): c is SkillPresetCondition => Boolean(c)),
@@ -523,13 +479,10 @@ export class KuloSkills {
   async readBytes(id: string, resource = "SKILL.md", audience: SkillAudience = "chat", version?: string, runtime?: SkillRuntimeContext): Promise<Uint8Array> {
     const release = version ? this.retainVersion(id, version) : undefined;
     try {
-      const name = resourcePath(resource);
-      const { value } = await this.#version(id, audience, version, runtime);
+      const name = resourcePath(resource), { value } = await this.#version(id, audience, version, runtime);
       const file = own(value.files, name) ?? fail(404, "skill_resource_not_found", "Skill 资源不存在。");
       this.#dir(id, value.record.version);
-      const loc = walkSyncSegments(this.#root, ["", "packages", id, value.record.version, ...name.split("/")], {
-        onBad: () => resChanged("Skill 资源位置已变化，请重新导入。"),
-      })!;
+      const loc = walkSyncSegments(this.#root, ["", "packages", id, value.record.version, ...name.split("/")], { onBad: () => resChanged("Skill 资源位置已变化，请重新导入。") })!;
       return readNoFollow(loc, { expectedSize: file.size, maxSize: MAX_FILE, expectedHash: file.hash, onBad: () => resChanged("Skill 资源已变化，请重新导入。") });
     } finally {
       release?.();
@@ -587,9 +540,7 @@ export class KuloSkills {
       const prev = input.id ? own(before?.skills, input.id) : undefined;
       if (input.action !== "import" && (!prev || prev.removed)) notFound();
       if (prev && this.#isHidden(prev.record)) fail(400, "builtin_skill_managed", "该能力内置指引随对应能力开关自动管理。");
-      if (prev?.record.source === "builtin" && ["update", "remove", "rollback"].includes(input.action)) {
-        fail(400, "builtin_skill_managed", "内置 Skill 随应用维护。");
-      }
+      if (prev?.record.source === "builtin" && ["update", "remove", "rollback"].includes(input.action)) fail(400, "builtin_skill_managed", "内置 Skill 随应用维护。");
       const prepared = input.action === "import"
         ? await this.#prepare(source ?? invalid("请提供 Skill 来源。"), `import-${digest(source!.locator).slice(0, 32)}`, source!.kind, scope)
         : input.action === "update"
@@ -630,9 +581,7 @@ export class KuloSkills {
         if (source.kind === "local" && !source.locator.startsWith("project://")) {
           const canonical = this.#resolveLocalRoot(source.input);
           if (kind === "builtin" && prev?.record.source === "builtin" && !prev.removed) {
-            const files = scanSkillDirectory(canonical);
-            const { manualOnly, ...meta } = skillMetadata(canonical, files, scope);
-            const version = fileMapDigest(files);
+            const files = scanSkillDirectory(canonical), { manualOnly, ...meta } = skillMetadata(canonical, files, scope), version = fileMapDigest(files);
             if (prev.record.version === version && this.#verifiedSnapshot(id, version, files)) {
               const now = Date.now();
               return { record: { id, ...meta, source: kind, version, enabled: true, createdAt: now, updatedAt: now }, files, manualOnly };
