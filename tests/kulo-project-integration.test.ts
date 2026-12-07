@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, MemoryStorage, type ConversationId, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { FileError } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { KuloHub } from "@kulo/hub";
 import type { KuloHubConfigOverrides } from "../packages/hub/src/config.js";
@@ -484,6 +485,18 @@ describe("execution transfers (media export & skill materialization)", () => {
     await expect(f.exp("rcpt.txt", {}, "c9")).rejects.toThrow("receipt gap");
     cSpy.mockRestore();
     eq((await f.exp("rcpt.txt", {}, "c9", true)).reused, true);
+    const fdSpy = vi.spyOn(f.env, "flushDir");
+    fdSpy.mockResolvedValueOnce({ ok: false, error: new FileError("not_supported", "old daemon") });
+    eq((await f.exp("compat.txt", {}, "c11")).reused, false);
+    eq([fdSpy.mock.calls.at(-1)?.[0], fs.readFileSync(j(f.ws, "compat.txt")).equals(f.bytes)], [f.ws, true]);
+
+    const rmSpy = vi.spyOn(f.env, "remove");
+    fdSpy.mockResolvedValueOnce({ ok: false, error: new FileError("io_error", "dir fsync failed") });
+    await failCode(f.exp("dirfail.txt", {}, "c12"), "io_error");
+    eq([rmSpy.mock.calls.length, fs.readFileSync(j(f.ws, "dirfail.txt")).equals(f.bytes)], [0, true]);
+    fdSpy.mockRestore();
+    rmSpy.mockRestore();
+
     spyFlush(() => f.revoke());
     await failCode(f.exp("stop.txt", {}, "c10"), "execution_revoked");
     eq(fs.existsSync(j(f.ws, "stop.txt")), false);

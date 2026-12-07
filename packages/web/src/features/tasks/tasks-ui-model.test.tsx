@@ -129,6 +129,14 @@ describe("task model & lifecycle", () => {
     const nat = tk("native", { status: "ready", externalAgentKind: "codex" });
     eq([tm.taskStatusLabel(nat), tm.taskStatusLabel({ ...nat, pendingWorkspaceApply: true }), tm.taskStatusLabel({ ...nat, cleanupPending: true })],
       ["已完成", "待合入", "清理待确认"]);
+    const waitPerm = tk("wp", { status: "running", pendingExternalPermission: { count: 1, title: "Run lark-cli" } });
+    const waitPermUser = tk("wpu", { status: "running", pendingExternalPermission: { count: 1, awaitingUser: true, title: "Run lark-cli" } });
+    eq([
+      tm.taskStatusLabel(waitPerm), tm.taskRailTone(waitPerm), tm.taskNeedsAttention(waitPerm),
+      tm.taskStatusLabel(waitPermUser), tm.taskRailTone(waitPermUser), tm.taskNeedsAttention(waitPermUser),
+    ], ["等待授权", "wait", false, "等待确认", "ask", true]);
+    has(ssr(<TaskStatus {...waitPerm} />), ["等待授权"]);
+    has(ssr(<TaskStatus {...waitPermUser} />), ["等待确认"]);
     const rec = tk("rec", { status: "failed", recovery: { state: "recovering", attempts: 1, startedAt: 1, deadlineAt: 600_001 } });
     const exh = { ...rec, id: "exh", recovery: { ...rec.recovery!, state: "exhausted" as const } };
     eq([tm.taskIsRecovering(rec), tm.taskNeedsAttention(rec), tm.taskStatusLabel(rec), tm.taskNeedsAttention(exh), tm.taskStatusLabel(exh)],

@@ -67,25 +67,43 @@ export class NodeSignalRoomBroker implements H.SignalRoomBroker {
     this.#rooms.set(shard, managed);
     return managed;
   }
+  #evictIfIdle(shard: string) {
+    if (!shard.startsWith("pair:")) return;
+    const room = this.#rooms.get(shard);
+    if (room && room.sockets.size === 0 && room.alarmAt === null) this.#rooms.delete(shard);
+  }
   initPairingSession(sid: string, s: Omit<R.PersistedPairingSession, "clientJoined">) { return this.#room(`pair:${sid}`).engine.initPairingSession(s); }
   joinPairingSession(sid: string, proof: string, hash: string, now: number) { return this.#room(`pair:${sid}`).engine.joinPairingSession(proof, hash, now); }
-  cancelPairingSession(sid: string, hubId: string, now: number) { return this.#room(`pair:${sid}`).engine.cancelPairingSession(hubId, now); }
+  async cancelPairingSession(sid: string, hubId: string, now: number) {
+    const shard = `pair:${sid}`;
+    const res = await this.#room(shard).engine.cancelPairingSession(hubId, now);
+    this.#evictIfIdle(shard);
+    return res;
+  }
   revokeRoom(roomId: string, cmd: R.RoomRevokeCommand, now: number) { return this.#room(`room:${roomId}`).engine.revoke(cmd, now); }
   async attachNodeWebSocket(ws: NodeSignalWebSocket, peer: R.ConnectPeerParams): Promise<void> {
-    const room = this.#room(`${peer.kind === "pairing" ? "pair" : "room"}:${peer.roomId}`);
+    const shard = `${peer.kind === "pairing" ? "pair" : "room"}:${peer.roomId}`;
+    const room = this.#room(shard);
     ws.attachCallbacks({
       onMessage: (sock, data) => room.engine.handleMessage(sock, data),
       onClose: sock => {
         room.sockets.delete(sock);
         room.engine.handleClose(sock);
+        this.#evictIfIdle(shard);
       },
     });
-    if (!(await room.engine.connectWebSocket(ws, peer)).accepted) room.sockets.delete(ws);
+    if (!(await room.engine.connectWebSocket(ws, peer)).accepted) {
+      room.sockets.delete(ws);
+      this.#evictIfIdle(shard);
+    }
   }
   async runDueAlarms(now = this.#now()): Promise<void> {
     const shards = new Set<string>(this.options.sqliteStore?.getDueAlarmShards(now) ?? []);
     for (const [shard, room] of this.#rooms) if (room.alarmAt !== null && room.alarmAt <= now) shards.add(shard);
-    for (const shard of shards) await this.#room(shard).engine.handleAlarm();
+    for (const shard of shards) {
+      await this.#room(shard).engine.handleAlarm();
+      this.#evictIfIdle(shard);
+    }
   }
 }
 const SIGNAL_ENV_KEYS = [

@@ -44,12 +44,14 @@ export class InMemorySignalAuthStateStore
   }
   async nextDeviceGrantGeneration(keyId: string, env: S.SignalEnv, platform: S.SignalPlatform, bundleId: S.SignalBundleId, now: number) {
     E.checkStateTime(now);
-    const ex = this.keys.get(keyId);
+    const storeKey = platform === "android" ? `play-key:${keyId}` : keyId;
+    const ex = this.keys.get(storeKey);
     if (!ex) {
       if (this.keys.size >= this.maxEntries) throw new Error("state_capacity_exceeded");
-      this.keys.set(keyId, { keyId, spkiB64Url: "", rpIdHashHex: "", env, platform, bundleId, lastSignCount: 0, grantGeneration: 1 });
+      this.keys.set(storeKey, { keyId, spkiB64Url: "", rpIdHashHex: "", env, platform, bundleId, lastSignCount: 0, grantGeneration: 1 });
       return 1;
     }
+    if (ex.platform !== platform) throw new Error("key_platform_mismatch");
     if (ex.grantGeneration >= Number.MAX_SAFE_INTEGER) throw new RangeError("grant_generation_exhausted");
     return ++ex.grantGeneration;
   }
@@ -254,9 +256,14 @@ export function createSignalHandler(deps: SignalHandlerDeps): SignalHandlerBundl
       }
       const rawProof = req.headers.get("x-kulo-hub-proof");
       const proof = rawProof !== null ? K.parseHubWsProofHeader(rawProof) : undefined;
-      if (rawProof !== null
-        ? (!proof || !s.roomPublicKey || !await K.verifyHubWsProof({ roomPublicKey: s.roomPublicKey, roomId: s.roomId, clusterEpoch, ...proof, now: t }))
-        : deps.requireHubWsProof) throw fail(401, "invalid_hub_proof");
+      if (rawProof !== null) {
+        const ok = !!proof && !!s.roomPublicKey
+          && await K.verifyHubWsProof({ roomPublicKey: s.roomPublicKey, roomId: s.roomId, clusterEpoch, ...proof, now: t })
+          && await store.consumeOneTimeNonce(`hub-ws:${s.roomId}`, proof.nonce, t + K.HUB_PROOF_MAX_SKEW_MS * 2, t);
+        if (!ok) throw fail(401, "invalid_hub_proof");
+      } else if (deps.requireHubWsProof !== false) {
+        throw fail(401, "invalid_hub_proof");
+      }
     }
     return {
       kind: "room", role: s.scope, roomId: s.roomId, hubId: s.hubId, spkiSHA256: s.spkiSHA256,
@@ -308,7 +315,7 @@ export async function parseSignalSettings(env: SignalEnvironment) {
     attestMode: env.ATTEST_MODE, registerSecret: env.SIGNAL_REGISTER_SECRET, allowSandboxRaw: env.ALLOW_SANDBOX_ATTEST,
     missingError: "missing_signal_configuration", teamIdError: "invalid_apple_team_id",
   });
-  const requireHubWsProof = E.parseBoolFlag(env.REQUIRE_HUB_WS_PROOF, false, "invalid_hub_ws_proof_setting");
+  const requireHubWsProof = E.parseBoolFlag(env.REQUIRE_HUB_WS_PROOF, true, "invalid_hub_ws_proof_setting");
   const playIntegrityCertDigests = K.parsePlayIntegrityCertDigests(env.PLAY_INTEGRITY_CERT_DIGESTS);
   const playIntegrityPublicKeys = K.parsePlayIntegrityPublicKeysJson(env.PLAY_INTEGRITY_PUBLIC_KEYS);
   const iceServers = S.parseIceServersJson(env.SIGNAL_ICE_SERVERS_JSON);

@@ -45,7 +45,8 @@ export class CloudflareSignalAuthStore
   constructor(objects: E.CfDurableObjectNamespace) { super(objects, AUTH_RPC_URL, RPC_LIMIT, UNAVAILABLE); }
   consumeOneTimeNonce(ns: string, n: string, expiresAt: number, now: number) { return this.callRpc<boolean>(`nonce:${ns}:${n}`, { op: "consumeOneTimeNonce", expiresAt, now }); }
   nextDeviceGrantGeneration(keyId: string, env: S.SignalEnv, platform: S.SignalPlatform, bundleId: S.SignalBundleId, now: number) {
-    return this.callRpc<number>(`key:${keyId}`, { op: "nextDeviceGrantGeneration", keyId, env, platform, bundleId, now });
+    const prefix = platform === "android" ? "play-key" : "key";
+    return this.callRpc<number>(`${prefix}:${keyId}`, { op: "nextDeviceGrantGeneration", keyId, env, platform, bundleId, now });
   }
   acquirePairingSlot(ipHash: string, sessionId: string, maxConcurrent: number, expiresAt: number, now: number) {
     return this.callRpc<E.RateLimitResult>(`pairing-slots:${ipHash}`, { op: "acquirePairingSlot", sessionId, maxConcurrent, expiresAt, now });
@@ -82,6 +83,7 @@ export class SignalAuthDurableObject {
     }
     if (cmd.op === "nextDeviceGrantGeneration") {
       const ex = await tx.get<H.SignalAttestKeyRecord>("attestation");
+      if (ex && ex.platform !== cmd.platform) throw new Error("key_platform_mismatch");
       const next = ex ? { ...ex, grantGeneration: ex.grantGeneration + 1 }
         : { keyId: cmd.keyId, spkiB64Url: "", rpIdHashHex: "", env: cmd.env, platform: cmd.platform, bundleId: cmd.bundleId, lastSignCount: 0, grantGeneration: 1 };
       await tx.put("attestation", next);

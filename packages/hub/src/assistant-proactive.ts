@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  InboxDoc, LiveDoc, type Conversation, type ConversationHandle, type ConversationId,
-  type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx,
+  AssistantEntry, InboxDoc, LiveDoc, type Conversation, type ConversationHandle, type ConversationId,
+  type EntryId, type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
 import {
   escapeUntrustedText, isAssistantDecisionItem, isMainBrainProviderId, MAX_ASSISTANT_WATCH_RULES,
@@ -24,7 +24,7 @@ import {
   type AssistantDurableState,
 } from "./assistant-state.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
-import { submitAutomaticChatInput } from "./chat-control.js";
+import { submitAutomaticChatInput, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle } from "./chat-control.js";
 import { compact, readNonEmptyString } from "./core/validation.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
@@ -41,17 +41,29 @@ export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH };
 
 export async function submitWakeOrContextOnly(
   tx: Tx, conv: ConversationHandle, state: Readonly<KuloDurableState>,
-  opts: { requestId: string; content: string; entryData: JsonObject; preloadTools?: readonly string[] },
-): Promise<{ submissionId: SubmissionId | undefined; contextOnly: boolean }> {
+  opts: { requestId: string; content: string; entryData: JsonObject; preloadTools?: readonly string[]; now?: number },
+): Promise<{ submissionId: SubmissionId | undefined; contextOnly: boolean; acpRelay?: AcpMainBrainRelayDispatch }> {
   const provider = (await tx.doc(KuloSettingsDoc)).model?.mainBrain?.provider;
   const contextOnly = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(provider), Number(conv.id), state);
   if (contextOnly) {
     if (await tx.submissionByRequest(conv.id, opts.requestId)) return { submissionId: undefined, contextOnly: true };
-    const submissionId = await conv.submit(tx, {
+    const submissionId = await conv.admit(tx, {
       type: "write", requestId: opts.requestId,
       entry: buildContextOnlyWriteEntry(opts.content, CoordinatorEventEntry.kind, opts.entryData),
     });
-    return { submissionId, contextOnly: true };
+    const ck = String(conv.id);
+    const paused = Boolean(state.pausedChats?.[ck]);
+    const acpRelay = !paused && submissionId !== undefined
+      ? {
+          topicId: state.conversationToTopic?.[ck] ?? "root",
+          conversationId: Number(conv.id),
+          submissionId: Number(submissionId),
+          promptText: opts.content,
+          requestId: opts.requestId,
+          receivedAt: opts.now ?? Date.now(),
+        }
+      : undefined;
+    return compact({ submissionId, contextOnly: true, acpRelay });
   }
   if (opts.preloadTools?.length) await injectEventToolsInTx(tx, conv.id, [...opts.preloadTools]);
   const submissionId = await submitAutomaticChatInput(tx, conv, {
@@ -278,6 +290,7 @@ export interface ProactiveWakeHost {
   resumeIfNotRecovering(): void; onItemsChanged(rev: number, items: AssistantItemView[]): void;
   onTopicsChanged(topics: TopicSummary[]): void; emitNotification(ev: MainSessionNotificationEvent): void;
   recordSelfNotification?(body: string | undefined): void;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined | void> | void;
   now?: () => number; cooldownMs?: number; fallbackTimeoutMs?: number; postDoneGraceMs?: number;
 }
 export interface ExecuteProactiveWakeInput {
@@ -569,13 +582,13 @@ export class AssistantProactiveWakeService {
             suppressReplyNotification: input.isCritical, triggerChatId, triggerSourceApp: d.appId,
             privateContext: isPriv ? true : undefined, healthWatchRuleIds: stableWakeId ? ruleIds : undefined, createdAt: ts,
           }) as unknown as JsonObject;
-          const { submissionId, contextOnly } = await submitWakeOrContextOnly(tx, watched.conversation, state, {
-            requestId: `kulo:assistant-wake:${wakeId}`, content, entryData, preloadTools: readOnlyToolsForWakeSource(d.appId),
+          const { submissionId, contextOnly, acpRelay } = await submitWakeOrContextOnly(tx, watched.conversation, state, {
+            requestId: `kulo:assistant-wake:${wakeId}`, content, entryData, preloadTools: readOnlyToolsForWakeSource(d.appId), now: ts,
           });
           return {
             kind: submissionId !== undefined ? ("woken" as const) : ("fallback" as const),
             reason: submissionId !== undefined ? (contextOnly ? "context_only" : "submitted") : "submit_deferred",
-            submissionId, contextOnly, itemsChanged,
+            submissionId, contextOnly, acpRelay, itemsChanged,
           };
         }, BACKGROUND_CONTEXT);
         if (committed.kind === "replayed") return replay(wakeId, committed.deliveredRuleIds);
@@ -588,7 +601,17 @@ export class AssistantProactiveWakeService {
           return { status: "fallback_notified", topicId: reqTopic, reason: committed.reason } as const;
         }
         if (!committed.contextOnly) h.resumeIfNotRecovering();
-        if (input.isCritical || (committed.contextOnly && !(input.skipAssistantCard && isPriv))) this.#notifyCard(notif, reqTopic, wakeId);
+        if (committed.contextOnly && committed.acpRelay && h.onAcpMainBrainRelay) {
+          const turn = await Promise.resolve(h.onAcpMainBrainRelay(committed.acpRelay, BACKGROUND_CONTEXT)).catch(() => undefined);
+          if (input.isCritical || (!turn && !(input.skipAssistantCard && isPriv))) this.#notifyCard(notif, reqTopic, wakeId);
+          else if (turn && !input.isCritical && committed.submissionId !== undefined) {
+            this.#watchAcpFallback({
+              ...notif, convId, submissionId: committed.submissionId, wakeId, topicId: reqTopic,
+              turnDone: turn.done, skipAssistantCard: input.skipAssistantCard,
+              allowFallback: validatePriv && (() => h.harness.commit(async (tx) => !(await validatePriv(tx, await tx.doc(AssistantDoc), this.#now(), true)), BACKGROUND_CONTEXT)),
+            });
+          }
+        } else if (input.isCritical || (committed.contextOnly && !(input.skipAssistantCard && isPriv))) this.#notifyCard(notif, reqTopic, wakeId);
         else if (!committed.contextOnly && committed.submissionId !== undefined) {
           this.#watchFallback({
             ...notif, submissionId: committed.submissionId, wakeId, topicId: reqTopic, skipAssistantCard: input.skipAssistantCard,
@@ -704,6 +727,36 @@ export class AssistantProactiveWakeService {
       if (res === "timeout" || res.status === "unanswered") return emit();
       if (res.status === "done" && p.skipAssistantCard && p.privateContext) return;
       if ((await this.#raceAbort(this.#host.postDoneGraceMs ?? POST_DONE_MS)) === "timeout") await emit();
+    })().catch(emit);
+    this.#waiters.add(task);
+    void task.finally(() => this.#waiters.delete(task));
+  }
+
+  #watchAcpFallback(p: CardNotif & {
+    convId: number; submissionId: SubmissionId; wakeId: string; topicId: string;
+    turnDone: Promise<void>; skipAssistantCard?: boolean; allowFallback?: () => Promise<boolean>;
+  }) {
+    const emit = async () => {
+      if (this.#closed || this.isWakeNotified(p.wakeId) || (p.skipAssistantCard && p.privateContext)) return;
+      if (p.allowFallback) {
+        const ok = await p.allowFallback().catch(() => false);
+        if (!ok || this.#closed || this.isWakeNotified(p.wakeId)) return;
+      }
+      this.#notifyCard({ ...p, isCritical: false }, p.topicId, p.wakeId);
+    };
+    const task = (async () => {
+      const done = await this.#raceAbort(this.#host.fallbackTimeoutMs ?? FALLBACK_MS, p.turnDone.then(() => "done" as const));
+      if (this.#closed || done === "aborted") return;
+      if (done === "timeout") return emit();
+      const sub = await this.#host.harness.submission(p.submissionId, BACKGROUND_CONTEXT).catch(() => undefined);
+      const rec = sub ? await sub.status(BACKGROUND_CONTEXT).catch(() => undefined) : undefined;
+      const minId = rec?.status === "done" && rec.entry != null ? Number(rec.entry) + 1 : undefined;
+      if (minId !== undefined) {
+        const conv = await this.#host.harness.conversation(p.convId as ConversationId, BACKGROUND_CONTEXT).catch(() => undefined);
+        const page = conv ? await conv.entries({ minEntryId: minId as EntryId, order: "ascending" }, 20, undefined, BACKGROUND_CONTEXT).catch(() => undefined) : undefined;
+        if (page?.items.some((e) => AssistantEntry.is(e))) return;
+      }
+      await emit();
     })().catch(emit);
     this.#waiters.add(task);
     void task.finally(() => this.#waiters.delete(task));

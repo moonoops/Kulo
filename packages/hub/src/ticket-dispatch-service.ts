@@ -127,7 +127,13 @@ export class TicketDispatchService {
     const inputs = normTurn
       ? await resolveOriginTurnControlInputs(d.harness, normTurn, ctx, p.originConversationId)
       : await d.turnContext.currentControlInputs(p.originConversationId, ctx, p.originToolTaskId);
-    const recGuard = inputs[0] && S.WorkerRecoveryEntry.is(inputs[0]) ? inputs[0].data : undefined;
+    const firstIn = inputs[0];
+    const recGuard = firstIn && S.WorkerRecoveryEntry.is(firstIn)
+      ? firstIn.data
+      : firstIn && S.CoordinatorEventEntry.is(firstIn) && firstIn.data.sourceEntryKind === S.WorkerRecoveryEntry.kind
+          && typeof firstIn.data.ticketId === "string" && typeof (firstIn.data as Record<string, unknown>).rootTicketId === "string"
+        ? (firstIn.data as unknown as S.WorkerRecoveryEntryData)
+        : undefined;
     const originConvId = p.originConversationId ?? Number(d.getRootConversation().id);
     const cfg = d.liveSettings.get();
     const { roles, externalClients: clients } = cfg;

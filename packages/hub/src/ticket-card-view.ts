@@ -114,10 +114,20 @@ export function toTicketCardView(
   const externalClientId = ext
     ? (t.quotaPause?.externalClientId ?? directId ?? nonEmpty(roles[t.role]?.externalClientId) ?? P.externalClientConnectionId(ext.binding))
     : undefined;
+  const pendingPerms = t.status === "running" && ext?.pendingPermissions?.length ? ext.pendingPermissions : undefined;
+  const promptedPerms = pendingPerms && ext?.userPromptedPermissions?.length ? new Set(ext.userPromptedPermissions) : undefined;
+  const pendingExternalPermission = pendingPerms
+    ? compact({
+        count: pendingPerms.length,
+        awaitingUser: promptedPerms && pendingPerms.some((p) => promptedPerms.has(p.id)) ? true : undefined,
+        title: pendingPerms[0]?.title ? pendingPerms[0].title.slice(0, 120) : undefined,
+      })
+    : undefined;
   const out: Record<string, unknown> = compact({
     roleLabel, externalAgentKind: ext?.binding.kind, externalClientId, externalModelId: ext?.modelId || undefined,
     modelEscalation: t.modelEscalation ? { ...t.modelEscalation, escalatedModel: { ...t.modelEscalation.escalatedModel } } : undefined,
     pendingWorkspaceApply: hasPendingWorkspaceApply(t) ? true : undefined,
+    pendingExternalPermission,
     subagentSummary: subagentSummary && subagentSummary.total > 0 ? subagentSummary : undefined,
     androidDeviceIds: t.androidDeviceIds?.length ? [...t.androidDeviceIds] : undefined,
     supersedes: t.supersedes?.length ? [...t.supersedes] : undefined,

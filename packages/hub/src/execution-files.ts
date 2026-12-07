@@ -138,6 +138,8 @@ export async function writeExecutionFile(i: {
     }
     committed = true;
     await assertActive();
+    const df = await env.flushDir(parent, ctx);
+    if (!df.ok && df.error.code !== "not_supported") throw df.error;
     await check(target);
     if (await executionFileHash(env, target, i.size, ctx, assertActive) !== i.hash) fail(409, "execution_file_changed", "目标文件在提交后发生变化。");
     return { path: target, reused: false };

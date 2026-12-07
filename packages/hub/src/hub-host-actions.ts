@@ -9,13 +9,15 @@ import {
   buildHostActionConfirmCard, effectiveConfirmationEffect, hostActionFingerprint,
   type KuloActionConfirmations, type PendingActionConfirmation,
 } from "./action-confirmations.js";
-import { submitAutomaticChatInput, type AutomaticChatInputDraft } from "./chat-control.js";
+import {
+  submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle, type AutomaticChatInputDraft,
+} from "./chat-control.js";
 import { chatRoutingData } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import { compact } from "./core/validation.js";
 import { reconcileTopicRoutingTarget, resolveHostActionTargetEnv } from "./env-routing-policy.js";
 import type { HubRuntimeGates, InlineDispatchWaiters, TurnContextReader } from "./hub-kernel-ports.js";
-import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
+import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloProjects } from "./projects.js";
 import { formatHostActionRequestMessage, formatHostActionResultMessage } from "./prompts/events-and-jobs.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -88,23 +90,12 @@ export function buildHostActionResultDraft(p: {
 
 async function submitHostActionWakeInTx(
   tx: Tx, origin: ConversationHandle, draft: AutomaticChatInputDraft, injectTools?: () => Promise<void>,
-): Promise<{ contextOnly: boolean }> {
+): Promise<{ contextOnly: boolean; acpRelay?: AcpMainBrainRelayDispatch }> {
   const [settings, state] = await Promise.all([tx.doc(KuloSettingsDoc), tx.doc(KuloStateDoc)]);
-  if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), state)) {
-    const topicId = state.conversationToTopic?.[String(origin.id)];
-    const topic = topicId ? state.topics?.[topicId] : undefined;
-    if ((topic && (topic.deletedAt !== undefined || topic.archived)) || (draft.requestId && (await tx.submissionByRequest(origin.id, draft.requestId)))) {
-      return { contextOnly: true };
-    }
-    await origin.submit(tx, compact({
-      type: "write" as const, requestId: draft.requestId,
-      entry: buildContextOnlyWriteEntry(typeof draft.content === "string" ? draft.content : "", CoordinatorEventEntry.kind, (draft.entry.data ?? {}) as Record<string, unknown>),
-    }));
-    return { contextOnly: true };
-  }
-  await injectTools?.();
-  await submitAutomaticChatInput(tx, origin, draft);
-  return { contextOnly: false };
+  const isAcp = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), state);
+  if (!isAcp) await injectTools?.();
+  const submitted = await submitAutomaticChatInputWithMeta(tx, origin, draft);
+  return compact({ contextOnly: isAcp, acpRelay: submitted.acpRelay });
 }
 
 export interface HubHostActionsDeps {
@@ -115,6 +106,7 @@ export interface HubHostActionsDeps {
   runtimeGates: Pick<HubRuntimeGates, "resumeIfNotRecovering" | "broadcastTickets" | "recordTicketOutwardAction">;
   turnContext?: TurnContextReader;
   steerTicket: (params: { ticketId: string; commandId: string; text: string; originConversationId?: number; internalResume?: boolean }, context?: Context) => Promise<unknown>;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined | void> | void;
 }
 
 const ALREADY_RESOLVED_MSG = "该本机操作申请已被处理完成。";
@@ -276,9 +268,14 @@ export class HubHostActions {
     if (!origin) return;
     const { payload } = confirmation;
     const safeEnvName = this.#redact(payload.envName);
+    const [stSnap, cfgSnap] = await Promise.all([
+      harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), harness.snapshot(KuloSettingsDoc, BACKGROUND_CONTEXT),
+    ]);
+    const isAcpOrigin = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfgSnap?.model?.mainBrain?.provider), Number(origin.id), stSnap);
     const message = formatHostActionRequestMessage({
       requestId: confirmation.id, ticketId: ticket.id, title: ticket.title, envId: payload.envId,
       envName: safeEnvName, cwd: payload.cwd, summary: this.#redact(payload.summary), commands: payload.commands.map(this.#redact),
+      acpMainBrain: isAcpOrigin,
     });
     const outcome = await harness.commit((tx) => submitHostActionWakeInTx(tx, origin, {
       type: "input", content: this.#redact(message), whenBusy: "followUp", requestId: `kulo:host-action-request:${confirmation.id}`,
@@ -289,6 +286,20 @@ export class HubHostActions {
     }, () => injectEventToolsInTx(tx, origin.id, ["kulo_host_action_decide"])), BACKGROUND_CONTEXT);
     if (!outcome.contextOnly) runtimeGates.resumeIfNotRecovering();
     await runtimeGates.broadcastTickets(BACKGROUND_CONTEXT);
+    if (outcome.contextOnly && this.#d.onAcpMainBrainRelay) {
+      const fallback = async () => {
+        const cur = await actionConfirmations.getById(confirmation.id, BACKGROUND_CONTEXT).catch(() => undefined);
+        if (!cur || cur.executed || cur.status !== "pending_orchestrator" || cur.cardId) return;
+        await this.decide(
+          { kind: "orchestrator", conversationId: Number(origin.id), callId: `kulo:host-action-fallback:${confirmation.id}` },
+          { requestId: confirmation.id, decision: "ask_user", reason: "主脑未能自动裁决该本机操作请求，请直接确认。" },
+          BACKGROUND_CONTEXT,
+        ).catch(() => {});
+      };
+      const turn = outcome.acpRelay ? await Promise.resolve(this.#d.onAcpMainBrainRelay(outcome.acpRelay, BACKGROUND_CONTEXT)).catch(() => undefined) : undefined;
+      if (turn && typeof turn === "object" && "done" in turn) void turn.done.finally(() => void fallback());
+      else await fallback();
+    }
   }
 
   async decide(
@@ -403,6 +414,9 @@ export class HubHostActions {
       requestId: `kulo:host-action-result:${refId}`, refId, envId: payload.envId, envName: payload.envName,
       body: exec.summaryText, instruction: "请用当前对话语言向用户简洁反馈实际执行结果，不要暴露内部卡片或工单编号。", redact: this.#redact,
     });
-    await harness.commit((tx) => submitHostActionWakeInTx(tx, origin, draft), BACKGROUND_CONTEXT);
+    const outcome = await harness.commit((tx) => submitHostActionWakeInTx(tx, origin, draft), BACKGROUND_CONTEXT);
+    if (outcome.acpRelay && this.#d.onAcpMainBrainRelay) {
+      await Promise.resolve(this.#d.onAcpMainBrainRelay(outcome.acpRelay, BACKGROUND_CONTEXT)).catch(() => {});
+    }
   }
 }

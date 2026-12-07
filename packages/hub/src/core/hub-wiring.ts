@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
-import type { Conversation } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type Conversation } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { KuloActionConfirmations } from "../action-confirmations.js";
 import { AmbientModelService } from "../ambient-model-service.js";
@@ -15,6 +15,7 @@ import {
   listEffectiveWatchRules, setQuietHoursInDoc, updateWatchRuleInDoc, type AssistantDurableState,
 } from "../assistant-state.js";
 import { KuloCapabilities } from "../capabilities.js";
+import type { AcpMainBrainRelayDispatch } from "../chat-control.js";
 import { HaLanAudioRelay } from "../connectors/ha-lan-audio.js";
 import { HomeAssistantService } from "../connectors/home-assistant.js";
 import { LarkConnectorService } from "../connectors/lark-connector.js";
@@ -83,7 +84,7 @@ import { KuloVoiceCalls } from "../voice-calls.js";
 import { createVoiceContext } from "../voice-context.js";
 import { KuloVoiceService, VoiceError } from "../voice-service.js";
 import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstrap.js";
-import { canReviewRelationship, executeAssistantPendingAction, reviewRelationship } from "./hub-confirmations.js";
+import { canReviewRelationship, executeAssistantPendingAction, handleExternalAgentPermission, reviewRelationship } from "./hub-confirmations.js";
 import {
   assertMemoryIdentitySeparation, isLoopbackEndpointUrl, resolveAgentModelAndThinking,
   resolveHubOrchestratorTargetEnvId, type HubEventListener, type HubExtensionsBundle,
@@ -218,21 +219,23 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     syncSubagentConversation: (conv, tk, sub, ctx) => rt._syncSingleSubagentConversation(conv, tk, sub, ctx),
     touchParentActivity: (tid) => watchdog.touchActivity(tid),
   });
+  const acpRelay = async (relay: AcpMainBrainRelayDispatch, ctx: Context) => {
+    await _rt.topics?.ensureTopicWatchedByConversation(relay.conversationId, ctx);
+    return _rt.mainBrain?.runner.enqueueRelay(relay, ctx);
+  };
   const watchdog = new HubWatchdog({
     harness, getRootConversation: () => _rt.activeRootConversation,
     revokeTicketConnections: (tid) => void cm.revoke(tid),
     isClosed: () => _rt.closed, isHandoverBarrierActive: () => _rt.handoverBarrierActive,
     getWatchdogMinutes: () => live().executor.watchdogMinutes ?? 0,
     checkIntervalMs: p.watchdogCheckIntervalMs, ...compact({ stallMsOverride: p.watchdogStallMsOverride }),
+    onAcpMainBrainRelay: acpRelay,
   });
   const failureRecovery = new HubFailureRecovery({
     harness, getRootConversation: () => _rt.activeRootConversation, failureRecoveryTask: ext.failureRecoveryTask,
     isClosed: () => _rt.closed, isRecovering: () => _rt.recovering,
     isExecutorPaused: () => live().executor.paused, broadcastTickets: (ctx) => rt._broadcastTickets(ctx),
-    onAcpMainBrainRelay: async (relay, ctx) => {
-      await _rt.topics?.ensureTopicWatchedByConversation(relay.conversationId, ctx);
-      await _rt.mainBrain?.runner.enqueueRelay(relay, ctx);
-    },
+    onAcpMainBrainRelay: acpRelay,
   });
 
   const history = new KuloConversationHistory({ harness, stateDir: config.stateDir });
@@ -311,11 +314,13 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const assistantProactiveWake = new AssistantProactiveWakeService({
     ...asstShared,
     shouldSkipCloudWake: async () => {
+      if (_rt.mainBrain?.runner.isActiveForSettings()) return false;
       if (!isAsstCloudCapped()) return false;
       const a = orchAgent(), m = models.getModel(a.model.provider, a.model.modelId);
       return !Boolean(m?.baseUrl && isPrivateLocalModelEndpoint(m.baseUrl));
     },
     recordSelfNotification: (body) => assistantEchoSuppressor.recordSelfNotification(body),
+    onAcpMainBrainRelay: acpRelay,
   });
   const assistantCoordinator = new AssistantCoordinator({
     ...asstShared, ledger: assistantLedger, ambientModel,
@@ -604,7 +609,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     pruneCompactionBaseline: (cid, ctx, f) => ext.contextCompaction.pruneCommittedBaseline(cid, ctx, f),
   });
   const connectionsBridge = new HubConnectionsBridge({ ...core, mcpApps, settingsAssistant, steerTicket: steer });
-  const hostActions = new HubHostActions({ ...core, steerTicket: steer });
+  const hostActions = new HubHostActions({ ...core, steerTicket: steer, onAcpMainBrainRelay: acpRelay });
   const stagedApply = new TicketStagedApplyService({ ...core, workerTicketTask: ext.workerTicketTask });
   const sharedTicketPorts = { watchdog, computer, hostActions, stagedApply, mediaJobs: () => mediaJobs, workerTicketTask: ext.workerTicketTask };
   const ticketDispatch = new TicketDispatchService({
@@ -622,12 +627,14 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       queueWaitReconcile: () => ticketReconciler.queueWaitReconcile(),
       resumeWaitingTicket: (tid, ctx) => ticketReconciler.resumeWaitingTicket(tid, ctx),
     },
+    onAcpMainBrainRelay: acpRelay,
   });
   computer.attachRuntime({
     ...core, getRootConversationId: rootId, capabilities, mediaDelivery, steerTicket: steer,
     resolveOrchestratorTargetEnvId: (cid, tid, ctx) => resolveHubOrchestratorTargetEnvId(rt, cid, tid, ctx),
     reconfigureConversations: (ctx) => rt._reconfigureAllConversations(ctx),
     stopTicket: (tid, r, ctx, cid) => rt.stopTicket(tid, r, ctx, cid),
+    onAcpMainBrainRelay: acpRelay,
   });
   const mainArchive: MainConversationArchiveService = new MainConversationArchiveService({
     ...core, topics, voiceCalls, contextGuard, memoryRuntime: mr,
@@ -652,7 +659,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     ports: {
       ...sharedTicketPorts, connectionsBridge, notifyInlineWaiters: (tid) => inlineWaiters.notify(tid),
       ensureTopicWatchedByConversation: (cid, ctx) => topics.ensureTopicWatchedByConversation(cid, ctx),
-      broadcastProjects: () => rt._broadcastProjects(), steerTicket: steer,
+      broadcastProjects: () => rt._broadcastProjects(), steerTicket: steer, onAcpMainBrainRelay: acpRelay,
     },
   });
   const ticketControl = new TicketControlService({
@@ -660,6 +667,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     ports: {
       ...sharedTicketPorts, turnContext, reconciler: ticketReconciler, ticketDispatch,
       transcribeVoiceAsset: (aid, opts, ctx) => rt.transcribeVoiceAsset(aid, opts, ctx),
+      onAcpMainBrainRelay: acpRelay,
     },
   });
   const ticketQuotaResume = new TicketQuotaResumeService({
@@ -685,7 +693,36 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const mainBrain: ReturnType<typeof createMainBrainWiring> = createMainBrainWiring({
     ...core, getSettings: live, getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir), ambientModel,
     memory: { getEffectiveConfig: effMem, builtinMemory: bm, getForgottenTerms: () => personality.getForgottenTerms() },
-    history, tickets: { dispatch: ticketDispatch, stop: ticketControl },
+    history,
+    tickets: {
+      dispatch: ticketDispatch, stop: ticketControl,
+      steer: (params, ctx) => ticketControl.steerTicket(params, ctx),
+      inspect: async (convId, taskId, ctx = BG) => {
+        const tk = (await harness.snapshot(KuloStateDoc, ctx))?.tickets?.[taskId];
+        if (!tk) throw new Error(`未找到任务 ${taskId}。`);
+        if ((tk.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== convId) throw new Error("该任务不属于当前会话。");
+        return ticketInspection.inspectWorker(taskId, ctx);
+      },
+      handleExternalPermission: async (inp, src, ctx = BG) => {
+        const tk = (await harness.snapshot(KuloStateDoc, ctx))?.tickets?.[inp.ticketId];
+        if (!tk) throw new Error(`未找到任务 ${inp.ticketId}。`);
+        if ((tk.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== src.conversationId) throw new Error("该任务不属于当前会话。");
+        return handleExternalAgentPermission(rt, inp, src, ctx);
+      },
+      decideHostAction: (inp, src, ctx) => hostActions.decide({ kind: "orchestrator", conversationId: src.conversationId, callId: src.callId }, inp, ctx ?? BG),
+    },
+    messages: {
+      ledger: assistantLedger, larkConnector, sparkMail,
+      proposeDecisionCard: (i) => assistantCoordinator.proposeDecisionCard(i),
+      isConversationInProactiveWake: (cid) => assistantProactiveWake.isConversationInProactiveWake(cid),
+      redact: redactAsst,
+    },
+    schedule: {
+      mainCheckins: ext.healthWiring.mainCheckins, watchRules: assistantWatchRules,
+      workspaceSnapshot: () => rt.getAssistantWorkspace(),
+      assistantDocSnapshot: (ctx = BG) => harness.snapshot(AssistantDoc, ctx),
+      redact: redactAsst,
+    },
     onLiveChange: (tid) => topics.refreshTopicLive(tid), redact,
   });
   const ticketInspection = new TicketInspectionService({

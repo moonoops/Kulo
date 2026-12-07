@@ -449,6 +449,7 @@ export function createHealthWriteToolsExtension(getHealth: () => HealthWritePort
             return ref ? [ref] : [];
           }) : [])) ?? [];
           if (refs.length) await discardTrainingInputs(getHealth(), refs);
+          return undefined;
         },
         beforeRequest: async ({ messages }, api, context) => {
           if (getCurrentTools(messages).some((t) => t.name === TOOL_NAME)) {

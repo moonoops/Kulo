@@ -91,7 +91,13 @@ const router = createHubRouter<HubHttpRouteContext>([
     return c.hub.agentConfiguration.scan(compact({ envId: readNonEmptyString(envId), kinds: Array.isArray(c.body.kinds) ? (c.body.kinds as never) : undefined }));
   }, { keys: ["envId", "kinds"], err: agentBad("扫描参数无效。") }],
   ["GET", "/api/external-clients/acp-registry", (c) => fetchAcpRegistryTemplates({ forceRefresh: qStr(c, "refresh") === "1" })],
-  ["POST", "/api/external-clients/connect", (c) => c.hub.agentConfiguration.quickConnect(c.body as never, undefined, { allowCustomAcpCommand: true }), { json: "obj" }],
+  ["POST", "/api/external-clients/connect", (c) => {
+    assertHttpSameOrigin(c, { code: "agent_origin_required", message: "请在 Kulo 中配置外部智能体。" });
+    if (!c.authority.hasOwnerHubControl || c.authority.isSshPrincipal) {
+      throw new AgentConfigurationError(403, "agent_owner_required", "仅主人设备控制台可连接外部智能体。");
+    }
+    return c.hub.agentConfiguration.quickConnect(c.body as never, undefined, { allowCustomAcpCommand: true });
+  }, { json: "obj" }],
   ["POST", "/api/external-clients/:id/refresh", (c) => c.hub.refreshExternalClientModels(c.params.id!)],
   ["POST", "/api/external-clients/:id/verify", (c) => {
     const rev = typeof c.body.expectedRevision === "number" && Number.isSafeInteger(c.body.expectedRevision) ? c.body.expectedRevision : undefined;

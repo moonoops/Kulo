@@ -542,7 +542,7 @@ describe("memory service connection, models, and progressive disclosure", () => 
     cnt(secretHtml, /type="password"/g, 2);
     has(secretHtml, ['autoComplete="new-password"']);
 
-    has(rcf(settings, { ...snapshot, installed: true, running: true, phase: "ready", version: "1.2.1", model: job.model }), ["运行中 · 1.2.1"]);
+    has(rcf(settings, { ...snapshot, installed: true, running: true, phase: "ready", version: "1.3.1", model: job.model }), ["运行中 · 1.3.1"]);
     has(rcf(settings, { ...snapshot, phase: "failed", model: job.model }), ["部署失败", "清理未完成安装"], ["配置本机模型"]);
     for (const op of ["deploy", "configure", "uninstall"] as const) is(msm.isMemoryDialogueOperation(op), true);
     for (const op of ["connect", "disconnect", "check"] as const) is(msm.isMemoryDialogueOperation(op), false);

@@ -43,7 +43,7 @@ export function createHubWsHub(
   const assistantSse = new Map<http.ServerResponse, NodeJS.Timeout>();
   let sseClosed = false;
 
-  const clientWss = new WebSocketServer({ noServer: true, perMessageDeflate: { serverNoContextTakeover: true, clientNoContextTakeover: true, threshold: 1024 } });
+  const clientWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024, perMessageDeflate: { serverNoContextTakeover: true, clientNoContextTakeover: true, threshold: 1024 } });
   const envWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   const probeWss = new WebSocketServer({ noServer: true, maxPayload: 2048 });
   const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
@@ -155,7 +155,8 @@ export function createHubWsHub(
   envWss.on("connection", (ws) => hub.envManager.handleEnvWebSocket(ws));
 
   clientWss.on("connection", (ws, req) => {
-    const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const parsedUrl = URL.parse(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    if (!parsedUrl) return ws.close(1008, "Bad Request");
     const wsAuth = requestAuthority(req, parsedUrl);
     const principal = wsAuth.principalId;
     if (!principal) return ws.close(1008, "Unauthorized");
@@ -346,7 +347,8 @@ export function createHubWsHub(
       return true;
     },
     handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer) {
-      const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const parsedUrl = URL.parse(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      if (!parsedUrl) return rejectUpgrade(socket, "400 Bad Request");
       const { pathname } = parsedUrl;
       if (pathname === "/ws/relay") return relayBridge.handleUpgrade(req, socket, head);
       if (pathname === "/ws/env") return upgradeTo(envWss, req, socket, head);

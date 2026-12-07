@@ -83,7 +83,7 @@ generic_action|执行操作|Running action
 `.trim().split("\n");
 
 const parsePairs = (s: string): Record<string, string> => Object.fromEntries(s.split(" ").map((p) => p.split(":")));
-const ALIASES = parsePairs("kulo_tasks:kulo_status search_web:web_search kulo_memory:memory_access hindsight_recall:memory_recall hindsight_reflect:memory_recall hindsight_search_pages:memory_recall hindsight_get_page_tree:memory_recall kulo_memory_recall:memory_recall hindsight_retain:memory_retain kulo_memory_retain:memory_retain");
+const ALIASES = parsePairs("kulo_tasks:kulo_status kulo_messages:kulo_assistant_digests kulo_schedule:assistant_watch_write search_web:web_search kulo_memory:memory_access hindsight_recall:memory_recall hindsight_reflect:memory_recall hindsight_search_pages:memory_recall hindsight_get_page_tree:memory_recall kulo_memory_recall:memory_recall hindsight_retain:memory_retain kulo_memory_retain:memory_retain");
 const IRREG = parsePairs("Reading:Read Running:Ran Showing:Shown Using:Used Updating:Updated Saving:Saved Removing:Removed Preparing:Prepared Generating:Generated Synthesizing:Synthesized Configuring:Configured Proposing:Proposed Deciding:Decided Creating:Created Handling:Handled Applying:Applied Controlling:Controlled");
 const toPast = (en: string) => en.replace(/^(\w+)/, (w) => IRREG[w] ?? (w.endsWith("ing") ? `${w.slice(0, -3)}ed` : w));
 

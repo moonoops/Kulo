@@ -1080,6 +1080,9 @@ describe.skipIf(!fs.existsSync(binary))("real mobile TLS Hub integration", () =>
     const snap = await f.tlsJson("/api/settings", "GET", undefined, aTok);
     const nextTrust = snap.blocks.executor.value.executionTrustMode === "trusted" ? "sandboxed" : "trusted";
     const stdioBody = { kind: "mcp", name: "Cmd", mcpTransport: "stdio", mcpCommand: "echo", mcpArgs: ["hi"] };
+    const stdioCreated = await f.api.post<{ connection?: { id: string } }>("/api/connections", stdioBody);
+    is(stdioCreated.status, 201);
+    const stdioId = stdioCreated.data.connection!.id;
     const execBody = { expectedRevision: snap.blocks.executor.revision, value: { ...snap.blocks.executor.value,
       executionTrustMode: nextTrust } };
     for (const [m, r, b, code] of [
@@ -1091,12 +1094,17 @@ describe.skipIf(!fs.existsSync(binary))("real mobile TLS Hub integration", () =>
       ["GET", "/api/assistant/background-model"], ["POST", "/api/assistant/spark", { enabled: false }],
       ["POST", "/api/assistant/home-assistant", { enabled: false }], ["POST", "/api/assistant/lark", { enabled: false }],
       ["POST", "/api/connections", stdioBody, "connection_mcp_local_host_required"],
+      ["POST", `/api/connections/${stdioId}/test`, {}, "connection_mcp_local_host_required"],
+      ["DELETE", `/api/connections/${stdioId}`, undefined, "connection_mcp_local_host_required"],
+      ["POST", "/api/external-clients/connect", { kind: "codex", envId: "local" }, "agent_owner_required"],
+      ["POST", "/api/skills/import", { source: "example/demo" }, "skill_owner_required"],
       ["POST", "/api/settings/executor", execBody], ["POST", "/api/connections/permission-settings", { kind: "calendar" }],
     ] as Array<[string, string, unknown?, string?]>) {
       const res = await mob(r, m, b);
       is(res.status, 403, `${m} ${r}`);
       if (code) has(J(res.data), { code });
     }
+    is(await f.apiSt("DELETE", `/api/connections/${stdioId}`), 200);
 
     has(await apiData("/api/devices", aTok), { canManageHub: false, canManageStandby: false });
     for (const [m, r, b] of [

@@ -1,5 +1,5 @@
 """Official Hindsight extension slots; authorization also runs after alias resolution."""
-from hindsight_api.extensions import OperationValidatorExtension, ValidationResult
+from hindsight_api.extensions import BankListResult, BankListScope, OperationValidatorExtension, ValidationResult
 from hindsight_api.extensions.tenant import AuthenticationError, Tenant, TenantContext, TenantExtension
 
 from .policy import AccessPolicy
@@ -88,6 +88,38 @@ class KuloOperationValidator(OperationValidatorExtension):
 
     async def validate_import(self, ctx) -> ValidationResult:
         return ValidationResult.reject("Bank import is not available to memory runtime credentials", status_code=403)
+
+    def _readable_banks(self, request_context) -> list[str]:
+        if request_context is not None and request_context.internal:
+            return [self.policy.private_bank, self.policy.shared_bank]
+        role = self.policy.role_for_key(request_context.api_key if request_context is not None else None)
+        if role in _CURATION_ROLES:
+            return [self.policy.private_bank, self.policy.shared_bank]
+        if role == "worker":
+            return [self.policy.shared_bank]
+        return []
+
+    async def bank_list_scope(self, request_context) -> BankListScope:
+        return BankListScope(bank_ids=self._readable_banks(request_context))
+
+    async def filter_bank_list(self, ctx) -> BankListResult:
+        allowed = set(self._readable_banks(ctx.request_context))
+        return BankListResult(banks=[b for b in ctx.banks if b.get("bank_id") in allowed])
+
+    async def validate_knowledge_bank_read(self, ctx) -> ValidationResult:
+        return ValidationResult.reject("Knowledge banks are not available", status_code=403)
+
+    async def validate_knowledge_bank_write(self, ctx) -> ValidationResult:
+        return ValidationResult.reject("Knowledge banks are not available", status_code=403)
+
+    async def validate_create_knowledge_bank(self, ctx) -> ValidationResult:
+        return ValidationResult.reject("Knowledge banks are not available", status_code=403)
+
+    async def knowledge_bank_list_scope(self, request_context) -> BankListScope:
+        return BankListScope(bank_ids=[])
+
+    async def filter_knowledge_bank_list(self, ctx) -> BankListResult:
+        return BankListResult(banks=[])
 
     validate_recall = validate_reflect = validate_mental_model_get = _op_validator(write=False)
     validate_retain = validate_create_bank = validate_consolidate = validate_mental_model_candidate = _op_validator(write=True)

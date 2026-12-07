@@ -1,13 +1,15 @@
 import type { Context } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, ToolResultEntry, type EntryRecord, type TaskRuntime } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import { submitAutomaticChatInput } from "./chat-control.js";
+import { submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { compact } from "./core/validation.js";
+import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { buildExternalAgentRunRequest, reconcileConsumedResumeState } from "./prompts/worker.js";
 import { formatExternalPermissionMessage } from "./prompts/events-and-jobs.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
 import { nativeSearchEvidence, sanitizeSearchSources } from "./search-sources.js";
+import { KuloSettingsDoc } from "./settings.js";
 import { KuloStateDoc, WorkerRelayEntry } from "./state.js";
 import { extractAssistantText } from "./subagent-runner.js";
 import { appendTicketOutwardAction } from "./task-recovery.js";
@@ -177,6 +179,13 @@ export function applyExternalRunSnapshotToTicket(
   if (ext.sessionId && run.sessionId && run.sessionId !== ext.sessionId) return;
   const updates = collectRunFieldUpdates(ext, run);
   for (const [k, v] of updates) (ext as unknown as Record<string, unknown>)[k] = v;
+  if (ext.userPromptedPermissions?.length) {
+    const activePermIds = new Set(run.permissions.map((p) => p.id));
+    const pruned = ext.userPromptedPermissions.filter((id) => activePermIds.has(id));
+    if (pruned.length !== ext.userPromptedPermissions.length) {
+      ext.userPromptedPermissions = pruned.length ? pruned : undefined;
+    }
+  }
   let wrote = TERMINAL_EXT.has(run.state) || updates.length > 0;
   if (run.events.length) {
     wrote = true;
@@ -306,6 +315,7 @@ export async function startExternalWorkerRun(
     const ce = cur.externalExecution!;
     ce.runId = runId;
     ce.notifiedPermissions = [];
+    delete ce.userPromptedPermissions;
     ce.lastActivityAt = rt.now();
     return runPhase({ phase: "external_wait" });
   });
@@ -377,24 +387,32 @@ export async function pollExternalWorkerRun(
     }
     const origin = run.permissions.length ? await rt.conversation((activeT.originConversationId ?? ROOT_CONVERSATION_ID) as never, ctx) : undefined;
     const { fallbackNaturalReport, backfilledExplicitReady } = prepareCompletedReports(activeT, input.runEpoch, run, deps.uploads, redact, rt.now());
+    const acpPermRelays: Array<{ ticketId: string; runEpoch: number; permissionId: string; conversationId: number; relay?: AcpMainBrainRelayDispatch }> = [];
     await commitLive(rt, ctx, t.id, input.runEpoch, async (live, tx) => {
       applyExternalRunSnapshotToTicket(live, run, input.runEpoch, redact);
       if (origin) {
+        const [stDoc, cfgDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc)]);
+        const isAcpOrigin = shouldSubmitAsContextOnlyWrite(P.isMainBrainProviderId(cfgDoc.model?.mainBrain?.provider), Number(origin.id), stDoc);
         for (const p of run.permissions) {
           const notified = live.externalExecution!.notifiedPermissions ?? [];
           if (notified.includes(p.id)) continue;
-          await injectEventToolsInTx(tx, origin.id, ["kulo_inspect", "kulo_external_permission"]);
-          await submitAutomaticChatInput(tx, origin, {
+          if (!isAcpOrigin) await injectEventToolsInTx(tx, origin.id, ["kulo_inspect", "kulo_external_permission"]);
+          const submitted = await submitAutomaticChatInputWithMeta(tx, origin, {
             type: "input", whenBusy: "followUp", requestId: `kulo:external-permission:${t.id}:${input.runEpoch}:${p.id}`,
             content: formatExternalPermissionMessage({
               ticketId: t.id, title: t.title, permissionId: p.id, runEpoch: input.runEpoch,
-              permissionTitle: redact(p.title), choicesJson: JSON.stringify(p.choices),
+              permissionTitle: redact(p.title), choicesJson: JSON.stringify(p.choices), acpMainBrain: isAcpOrigin,
             }),
             entry: {
               kind: WorkerRelayEntry.kind,
               data: { ticketId: t.id, title: t.title, role: t.role, state: "blocked", summary: redact(p.title), question: "本地客户端正在等待授权决定。", deliverable: null },
             },
-          });
+          }, rt.now());
+          if (submitted.isAcp) {
+            acpPermRelays.push(compact({
+              ticketId: t.id, runEpoch: input.runEpoch, permissionId: p.id, conversationId: Number(origin.id), relay: submitted.acpRelay,
+            }));
+          }
           live.externalExecution!.notifiedPermissions = [...notified, p.id];
         }
       }
@@ -403,6 +421,16 @@ export async function pollExternalWorkerRun(
         ? runPhase({ phase: "deliver_report" }) : sleepPhase(rt.now() + 750, { phase: "external_wait" });
     });
     deps.onTicketsChanged?.();
+    for (const item of acpPermRelays) {
+      if (item.relay && deps.onOriginConversationRelayed) {
+        await deps.onOriginConversationRelayed(item.relay.conversationId, ctx).catch(() => {});
+      }
+      if (deps.onAcpExternalPermission) {
+        await Promise.resolve(deps.onAcpExternalPermission(item, ctx)).catch(() => {});
+      } else if (item.relay && deps.onAcpMainBrainRelay) {
+        await Promise.resolve(deps.onAcpMainBrainRelay(item.relay, ctx)).catch(() => {});
+      }
+    }
   } catch (err) {
     const msg = deps.redact?.(err instanceof Error ? err.message : String(err)) ?? "外部执行状态待核对。";
     const failures = failuresSoFar + 1;

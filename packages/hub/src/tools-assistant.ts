@@ -176,13 +176,19 @@ const checkinParams = toolObj({
   action: strEnum(["list", "create", "update", "pause", "resume", "delete"]),
   checkin_id: s(), domain: e(["health", "general"]), current_topic_only: b(),
   title: opt(str({ minLength: 1, maxLength: 120 })), instruction: opt(str({ minLength: 1, maxLength: 1000 })),
-  enabled: b(), schedule_kind: e(["daily", "weekly", "interval"]),
+  enabled: b(), schedule_kind: e(["daily", "weekly", "interval", "cron"]),
   hour: opt(int({ minimum: 0, maximum: 23 })), minute: opt(int({ minimum: 0, maximum: 59 })),
   timezone: s("IANA"), days_of_week: opt(arr(int({ minimum: 0, maximum: 6 }))),
   every_seconds: opt(int({ minimum: 1800, maximum: 30 * 86400 })),
+  cron_expr: s("5-field cron (min >=15m interval)"),
 });
 const readSchedule = (a: Static<typeof checkinParams>): MainCheckinScheduleSpec | undefined => {
-  const f = compact({ hour: a.hour, minute: a.minute, timezone: a.timezone, daysOfWeek: a.days_of_week, everySeconds: a.every_seconds });
+  const needsTz = a.schedule_kind === "daily" || a.schedule_kind === "weekly" || a.schedule_kind === "cron";
+  const f = compact({
+    hour: a.hour, minute: a.minute,
+    timezone: a.timezone ?? (needsTz ? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC") : undefined),
+    daysOfWeek: a.days_of_week, everySeconds: a.every_seconds, expr: a.cron_expr,
+  });
   return !a.schedule_kind && !Object.keys(f).length ? undefined : MainCheckinScheduleSpecSchema.parse({ kind: a.schedule_kind, ...f });
 };
 

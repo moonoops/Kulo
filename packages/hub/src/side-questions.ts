@@ -381,7 +381,7 @@ export class SideQuestionService {
       if (rec.userTurnCount >= rec.maxUserTurns) {
         return stop(409, "side_question_turn_limit_reached", `当前支线已达到 ${rec.maxUserTurns} 轮追问上限，请关闭后发起新的支线提问，或将结论插入主输入框继续讨论。`);
       }
-      await conv.submit(tx, compact({ type: "input" as const, content: safeQ, whenBusy: "followUp" as const, entry, requestId: cleanReq }));
+      await conv.admit(tx, compact({ type: "input" as const, content: safeQ, whenBusy: "followUp" as const, entry, requestId: cleanReq }));
       Object.assign(rec, { userTurnCount: rec.userTurnCount + 1, updatedAt: now, expiresAt: now + P.SIDE_QUESTION_TTL_MS });
       return clone(rec);
     }, ctx);

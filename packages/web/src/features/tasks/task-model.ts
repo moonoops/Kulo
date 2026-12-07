@@ -91,7 +91,8 @@ export function compactTaskPaths(text: string, { workspaceDir: w, scratchDir: s 
 
 const isRec = (tk: StatusTk) => tk.status === "failed" && tk.recovery?.state === "recovering";
 const needAttn = (tk: Tk) => Boolean(
-  tk.cleanupPending || tk.pendingWorkspaceApply || (tk.status === "failed" && !isRec(tk)) || isWaitingUser(tk) || isTicketQuotaPaused(tk),
+  tk.cleanupPending || tk.pendingWorkspaceApply || (tk.status === "failed" && !isRec(tk)) || isWaitingUser(tk)
+  || isWaitingExternalPermissionUser(tk) || isTicketQuotaPaused(tk),
 );
 const doneAt = (tk: StatusTk) => tk.completedAt ?? (tk.status === "ready" && tk.latestReport?.state === "ready" ? tk.latestReport.at : undefined);
 const endedAt = (tk: StatusTk): number | undefined =>
@@ -108,6 +109,8 @@ export const taskEndedAt = endedAt;
 export const isTaskUnfinished = (tk: StatusTk) => UNFINISHED.has(tk.status);
 export const isPendingMerge = (tk: StatusTk) => tk.status === "ready" && Boolean(tk.pendingWorkspaceApply);
 export const isWaitingUser = (tk: StatusTk) => tk.status === "blocked" || (tk.status === "waiting" && tk.waiting?.reason === "user");
+export const isWaitingExternalPermission = (tk: StatusTk) => tk.status === "running" && Boolean(tk.pendingExternalPermission?.count);
+export const isWaitingExternalPermissionUser = (tk: StatusTk) => tk.status === "running" && Boolean(tk.pendingExternalPermission?.awaitingUser);
 export const isTicketQuotaPaused = (tk: StatusTk) => tk.status === "waiting" && tk.waiting?.reason === "quota";
 export const isTicketRunHealthStuck = (tk: StatusTk) => Boolean(tk.runHealthStuck && !isClosed(tk.status));
 export const ticketHasPendingWorkspaceApply = ({ status, workspaceStaging: w, externalExecution: e }: Partial<P.TicketRecord> & Pick<P.TicketRecord, "status">) =>
@@ -122,12 +125,14 @@ export const taskStatusLabel = (tk: StatusTk) =>
   : isRec(tk) ? t("恢复中", "Recovering")
   : tk.status === "failed" && tk.recovery?.state === "exhausted" ? t("需处理", "Needs attention")
   : isPendingMerge(tk) ? t("待合入", "Pending merge")
+  : isWaitingExternalPermissionUser(tk) ? t("等待确认", "Awaiting confirmation")
+  : isWaitingExternalPermission(tk) ? t("等待授权", "Awaiting permission")
   : tk.status === "waiting" ? ticketWaitLabel(tk.waiting) : ticketStatusLabel(tk.status);
 export const ticketTone = (s: P.TicketStatus): TaskTone =>
   isRun(s) ? "run" : s === "blocked" ? "ask" : s === "failed" ? "fail" : s === "ready" ? "done" : "wait";
 export const taskRailTone = (tk: Tk): TaskTone =>
   tk.cleanupPending || tk.pendingWorkspaceApply ? "ask" : isRec(tk) ? "run"
-  : tk.status === "failed" ? "fail" : needAttn(tk) ? "ask" : ticketTone(tk.status);
+  : tk.status === "failed" ? "fail" : needAttn(tk) ? "ask" : isWaitingExternalPermission(tk) ? "wait" : ticketTone(tk.status);
 export const taskHasExpired = (tk: Tk, now: number, hrs: number | null) =>
   hrs !== null && isExpirable(tk) && !needAttn(tk) && (endedAt(tk) ?? Infinity) + hrs * 3_600_000 <= now;
 

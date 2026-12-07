@@ -18,7 +18,7 @@ from hindsight_api.engine.llm_interface import (
     LLMInterface, OutputTooLongError, ProviderAuthError, ProviderContentPolicyError, ProviderRateLimitResetError,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
-from hindsight_api.engine.llm_wrapper import parse_llm_json
+from hindsight_api.engine.llm_wrapper import parse_llm_json, validate_reply
 from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences, _strip_reasoning_tags
 from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
 from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
@@ -225,7 +225,7 @@ class KuloBridgeLLM(LLMInterface):
             if response_format is not None:
                 try:
                     data = _parse_json_candidate(content, allow_fallback=attempt >= max_retries)
-                    parsed: Any = data if skip_validation else response_format.model_validate(data)
+                    parsed: Any = data if skip_validation else validate_reply(response_format, data)
                 except (json.JSONDecodeError, ValidationError):
                     if attempt < max_retries:
                         await asyncio.sleep(backoff)

@@ -65,11 +65,11 @@ async function setup(o: {
   return { authority, device, stateStore, send, fresh, request, attest, renew, push, makeAttest, makeAssert };
 }
 
-function grant({ status, body }: Reply) {
+function grant({ status, body }: Reply, env: R.PushRelayEnv = "production") {
   expect(status).toBe(200);
   expect(body).toEqual({
     relayToken: expect.stringMatching(/^kpr1\.k1\.[A-Za-z0-9_-]+$/),
-    expiresAt: NOW + R.PUSH_RELAY_TOKEN_TTL_MS, grantGeneration: expect.any(Number),
+    expiresAt: NOW + R.pushRelayTokenTtlForEnv(env), grantGeneration: expect.any(Number),
   });
   return body as unknown as R.PushRelayAttestResponse;
 }
@@ -127,9 +127,9 @@ describe("Apple App Attest registration, renewal, cert path & dev secret", () =>
     async (_n, scope) => {
     const app = await setup();
     const orig = await app.fresh(scope);
-    const g1 = grant(await app.attest(orig));
+    const g1 = grant(await app.attest(orig), orig.env);
     const rot = { ...scope, apnsToken: OTHER_TOKEN };
-    const [g2, g3] = [grant(await app.renew(await app.fresh(rot), 1)), grant(await app.renew(await app.fresh(rot), 2, { raw: true }))];
+    const [g2, g3] = [grant(await app.renew(await app.fresh(rot), 1), orig.env), grant(await app.renew(await app.fresh(rot), 2, { raw: true }), orig.env)];
     expect([g1.grantGeneration, g2.grantGeneration, g3.grantGeneration]).toEqual([1, 2, 3]);
     expect(new Set([g1.relayToken, g2.relayToken, g3.relayToken]).size).toBe(3);
     const rec = await app.stateStore.getAttestRecord(orig.keyId);

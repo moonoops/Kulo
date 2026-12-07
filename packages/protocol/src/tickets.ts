@@ -193,7 +193,7 @@ export interface TicketCardView {
   createdAt: number; updatedAt: number; startedRunningAt?: number; accumulatedRunningMs?: number; completedAt?: number; stoppedAt?: number;
   queuedAt?: number; latestReport?: WorkerReportRecord; stoppedReason?: string; closure?: TicketClosureRecord;
   recovery?: TicketRecoveryRecord; supersedes?: string[]; originTopicId?: string; projectId?: string;
-  waiting?: TicketWait; cleanupPending?: boolean; schedule?: TicketSchedule;
+  waiting?: TicketWait; pendingExternalPermission?: { count: number; awaitingUser?: boolean; title?: string }; cleanupPending?: boolean; schedule?: TicketSchedule;
 }
 
 export interface TicketBoardDelta {

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT, withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { Credential, CredentialStore, Models } from "@earendil-works/pi-ai";
 import { Harness, ROOT_CONVERSATION_ID, createRegistry, type Conversation, type ConversationId, type HarnessOptions } from "@earendil-works/pi-durable";
-import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
@@ -549,7 +549,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     const rawStorage = init.storage ?? (await openNodeSqliteStorage(path.join(config.stateDir, "kulo.sqlite")));
     closePartialStorage = () => rawStorage.close(BG);
     const storage = wrapRedactedStorage(rawStorage, redact, { ...sealing, onCommit: () => hostRef?._notifyClusterDirty("sqlite") });
-    const images = await createNodePhotonImages();
+    const images = await createNodePiImages();
     const identityFiles = new KuloIdentityFiles(
       () => ({ directory: ss.getIdentityDir(), directoryRevision: ss.getIdentityDirectoryRevision() }),
       { getLanguage: () => ss.getLanguage(), managedDirectory: defaultIdentityDir },

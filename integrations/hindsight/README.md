@@ -15,7 +15,7 @@ Kulo 托管安装另生成独立的 `KULO_HINDSIGHT_MANAGEMENT_API_KEY`，只保
 
 ## 安装与启动
 
-模块针对 `hindsight-api-slim==1.2.1` 的扩展和 HTTP 路由验证。升级 Hindsight 前应重新验证路由和权限覆盖。
+模块针对 `hindsight-api-slim==1.3.1` 的扩展和 HTTP 路由验证。升级 Hindsight 前应重新验证路由和权限覆盖。
 
 ```sh
 uv pip install ./integrations/hindsight
@@ -42,7 +42,7 @@ uvicorn kulo_hindsight.app:create_app --factory --host 127.0.0.1 --port 8888
 
 入站中间件在读取请求体前检查身份、Bank 和操作；官方 `TenantExtension` 与 `OperationValidatorExtension` 再检查引擎收到的真实 Bank，防止别名解析改变访问目标。
 
-全局 Bank 列表、MCP、导入导出、克隆、别名、配置、Webhook、模型追踪、指标和其他未列入允许范围的路由默认拒绝。运行时密钥不能管理数据库或 Bank 的权限配置。匿名／无效凭据返回 401，越权返回 403，不用空结果冒充权限拒绝。
+全局 Bank 列表、Knowledge Banks（`/v1/default/knowledge-banks`）、MCP、导入导出、克隆、别名、配置、Webhook、模型追踪、指标和其他未列入允许范围的路由默认拒绝。运行时密钥不能管理数据库或 Bank 的权限配置。匿名／无效凭据返回 401，越权返回 403，不用空结果冒充权限拒绝。
 
 `GET /v1/kulo/access` 返回当前已认证身份、固定 Bank ID 和读写权限及 `policyVersion`，不返回密钥。Hub 探活还必须实际使用 Worker 密钥读取私库路径并确认 403；权限声明不能代替负向验证。
 

@@ -660,6 +660,11 @@ describe("Kulo state v3 migration", () => {
       }, /newer version 4 than 3/, (dir: string) => eq([exists(j(dir, "backups")), storedVer(j(dir, DB))], [false, 4])],
       [async (dir: string) => {
         await seedState(dir);
+        withDb(j(dir, DB), (db) => db.exec(`UPDATE documents SET kind = '"kulo.state"' WHERE kind = 'kulo.state'; UPDATE document_revisions SET version = 4;`));
+        writeFile(j(dir, MARKER), '{"version":3,"preparedAt":0}');
+      }, /newer version 4 than 3/, (dir: string) => eq([exists(j(dir, "backups")), storedVer(j(dir, DB))], [false, 4])],
+      [async (dir: string) => {
+        await seedState(dir);
         writeFile(j(dir, BACKUP), "incomplete");
       }, undefined, (dir: string) => is(exists(j(dir, MARKER)), false)],
       [async (dir: string) => {

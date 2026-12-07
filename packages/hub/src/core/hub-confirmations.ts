@@ -5,10 +5,10 @@ import {
   AssistantEntry, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID,
   type ConversationId, type Harness, type JsonObject, type TaskId,
 } from "@earendil-works/pi-durable";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import * as AC from "../action-confirmations.js";
 import { LARK_BUNDLES } from "../assistant-state.js";
-import { submitAutomaticChatInput } from "../chat-control.js";
+import { submitAutomaticChatInputWithMeta } from "../chat-control.js";
 import { isHomeAssistantPreDispatchError, sanitizeServiceData } from "../connectors/home-assistant.js";
 import type { CustomizationCaller, KuloCustomizationService } from "../customization.js";
 import { entryTimestamp } from "../hub-display-projection.js";
@@ -175,10 +175,42 @@ export async function handleExternalAgentPermission(
     kind: "external_permission", fp, built: AC.buildExternalPermissionCard(title, choices, inp.reason ? redact(inp.reason) : undefined),
     payload: { kind: "external_permission", ticketId, runEpoch, permissionId, title, choices },
   }, ctx);
+  await rt.harness.commit(async (tx) => {
+    const live = (await tx.doc(KuloStateDoc)).tickets[ticketId];
+    if (!live?.externalExecution || live.runEpoch !== runEpoch) return;
+    if (!live.externalExecution.pendingPermissions?.some((p) => p.id === permissionId)) return;
+    const prev = live.externalExecution.userPromptedPermissions ?? [];
+    if (!prev.includes(permissionId)) {
+      live.externalExecution.userPromptedPermissions = [...prev, permissionId];
+      live.updatedAt = Date.now();
+    }
+  }, ctx);
+  await rt._broadcastTickets(ctx);
   return {
     status: "awaiting_user_confirmation", cardId: c.cardId, requestId: c.id, ticketId, runEpoch, permissionId,
     message: "已向用户展示外部智能体权限确认卡片（含选项与手动输入），对话不阻塞；若用户直接在聊天中回复，可再次调用 kulo_external_permission(mode='decide') 立即生效并自动收口卡片。",
   };
+}
+
+export async function ensureExternalPermissionUserFallback(
+  rt: HubRuntime,
+  inp: { ticketId: string; permissionId: string; runEpoch: number; conversationId: number; reason?: string },
+  ctx: Context = BG,
+): Promise<boolean> {
+  if (rt._rt.closed) return false;
+  const st = await rt.harness.snapshot(KuloStateDoc, ctx), tk = st?.tickets[inp.ticketId], exec = tk?.externalExecution;
+  if (!tk || !exec?.runId || tk.status !== "running" || tk.waiting || tk.runEpoch !== inp.runEpoch) return false;
+  if (!exec.pendingPermissions?.some((p) => p.id === inp.permissionId && p.choices.length > 0)) return false;
+  const fp = AC.externalPermissionFingerprint(inp.ticketId, inp.runEpoch, inp.permissionId);
+  const existing = await rt.actionConfirmations.lookup(inp.conversationId, "external_permission", fp, ctx);
+  if (existing?.executed || existing?.cardId) return false;
+  await handleExternalAgentPermission(
+    rt,
+    { ticketId: inp.ticketId, permissionId: inp.permissionId, runEpoch: inp.runEpoch, mode: "ask_user", reason: inp.reason ?? "主脑未能自动裁决该外部客户端权限申请，请直接确认。" },
+    { conversationId: inp.conversationId, callId: `kulo:ext-perm-fallback:${inp.ticketId}:${inp.runEpoch}:${inp.permissionId}` },
+    ctx,
+  );
+  return true;
 }
 
 export async function askUserForTicket(
@@ -236,7 +268,8 @@ export async function confirmMemoryServiceOperation(
 export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Promise<P.UiActionReceipt> {
   const card = await rt.uiCards.get(input.cardId);
   if (!card) throw new UiCardError("ui_card_not_found", "卡片不存在。", 404);
-  if (!rt._rt.settingsStore.getModel().defaultModel.trim()) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
+  const modelCfg = rt._rt.settingsStore.get().model;
+  if (!modelCfg.defaultModel.trim() && !P.isMainBrainProviderId(modelCfg.mainBrain?.provider)) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
   const st = await rt.harness.snapshot(KuloStateDoc, BG), cid = card.originConversationId;
   if (!isOrchestratorConversation(cid, st)) {
     if (!isActiveSettingsConversation(cid, await rt.harness.snapshot(SettingsAssistantDoc, BG))) {
@@ -249,14 +282,16 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   }
   const directStop = resolveDirectStopCardTarget(await rt.actionConfirmations.getByCardId(input.cardId), input.actionId);
   if (!directStop) {
-    const receipt = await rt.uiCards.submit(input, { conversationId: cid });
-    await applyResolvedConfirmation(rt, receipt, cid, input.actionId, input.values);
-    return receipt;
+    return rt.uiCards.submit(input, { conversationId: cid }, {
+      afterSubmitBeforeAcpTurn: async (receipt) => {
+        await applyResolvedConfirmation(rt, receipt, cid, input.actionId, input.values);
+      },
+    });
   }
   const { ticketId, reason } = directStop;
   return rt._rt.delivery.queueTicket(ticketId, async () => {
     let admitted: AdmittedTicketStop | undefined;
-    const receipt = await rt.uiCards.submit(input, { conversationId: cid }, {
+    return rt.uiCards.submit(input, { conversationId: cid }, {
       beforeConversationSubmit: async (tx, ctx) => {
         await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);
         const t = (await tx.doc(KuloStateDoc)).tickets[ticketId];
@@ -268,19 +303,20 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
         const resultSummary = status === "stopped" ? "任务已停止" : status === "closed" ? "任务已关闭" : "任务已完成";
         return { resultSummary, systemEffect: { kind: "ticket_already_settled", ticketId, status } as JsonObject };
       },
+      afterSubmitBeforeAcpTurn: async (receipt) => {
+        if (admitted) {
+          const snap = await rt.harness.snapshot(KuloStateDoc, BG), tk = snap?.tickets[ticketId];
+          if (tk) {
+            await finalizeTicketStop(rt._rt.ticketControl.finalizeTicketStopDeps(), {
+              ticketId, reason: admitted.stoppedReason, epoch: admitted.epoch, previousEpoch: admitted.previousEpoch,
+              ...compact({ activeTaskId: admitted.activeTaskId, priorWaitingCardId: admitted.priorWaitingCardId }), snapshot: snap, ticket: tk,
+            }, BG);
+          }
+        } else if (receipt.deduplicated && (await rt.harness.snapshot(KuloProjectsDoc, BG))?.cancellations?.[ticketId]) {
+          await rt._rt.ticketControl.stopTicketDirect(ticketId, reason, BG);
+        }
+      },
     });
-    if (admitted) {
-      const snap = await rt.harness.snapshot(KuloStateDoc, BG), tk = snap?.tickets[ticketId];
-      if (tk) {
-        await finalizeTicketStop(rt._rt.ticketControl.finalizeTicketStopDeps(), {
-          ticketId, reason: admitted.stoppedReason, epoch: admitted.epoch, previousEpoch: admitted.previousEpoch,
-          ...compact({ activeTaskId: admitted.activeTaskId, priorWaitingCardId: admitted.priorWaitingCardId }), snapshot: snap, ticket: tk,
-        }, BG);
-      }
-    } else if (receipt.deduplicated && (await rt.harness.snapshot(KuloProjectsDoc, BG))?.cancellations?.[ticketId]) {
-      await rt._rt.ticketControl.stopTicketDirect(ticketId, reason, BG);
-    }
-    return receipt;
   });
 }
 
@@ -376,7 +412,11 @@ export async function reconcileDispatchedConfirmations(rt: HubRuntime, ctx: Cont
               requestId: `kulo:${cmdId}`, refId: rec.id, envId: p.envId, envName: p.envName, body: notice,
               instruction: "请用当前对话语言简洁告知用户需要核实，不要暴露内部卡片或工单编号。", redact,
             });
-            await rt.harness.commit((tx) => submitAutomaticChatInput(tx, origin, draft), ctx);
+            const submitted = await rt.harness.commit((tx) => submitAutomaticChatInputWithMeta(tx, origin, draft), ctx);
+            if (submitted.acpRelay) {
+              await rt._rt.topics?.ensureTopicWatchedByConversation(submitted.acpRelay.conversationId, ctx).catch(() => {});
+              await rt._rt.mainBrain?.runner.enqueueRelay(submitted.acpRelay, ctx).catch(() => {});
+            }
           }
         }
       } else if (p.kind === "staged_apply" || p.kind === "external_permission") {

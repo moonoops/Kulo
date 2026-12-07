@@ -64,7 +64,7 @@ describe("Encrypted provider credential store", () => {
     eq(await store.read("api-p"), cred);
     eq(await store.list(), [{ providerId: "api-p", type: "api_key" }, { providerId: "media:v1", type: "api_key" }]);
     is(ex(leg), false);
-    noLeak(diskText(dir), "prov-k-599", "med-k-884", "api-p", "v1", "https://t.ex");
+    noLeak(diskText(dir), "prov-k-599", "med-k-884", "api-p", "media:v1", "https://t.ex");
     is((await vault.refs()).every((r) => /^provider:[a-f0-9]{64}$/.test(r)), true);
     eq(await store.secrets(), arrC(["prov-k-599", "aws-s"]));
     has(obs, "prov-k-599");

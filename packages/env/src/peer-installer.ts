@@ -1,6 +1,6 @@
 export const PEER_RUNTIME_DEPS = [
-  "undici@8.12.4", "@anthropic-ai/claude-agent-sdk@0.3.326", "@earendil-works/pi-env@1.5.2",
-  "ws@8.22.2", "agent-browser@0.43.0", "agent-desktop@1.3.1",
+  "undici@8.14.1", "@anthropic-ai/claude-agent-sdk@0.3.337", "@earendil-works/pi-env@1.8.0",
+  "ws@8.23.1", "agent-browser@0.45.0", "agent-desktop@1.4.0",
 ] as const;
 
 export const INSTALL_STAGE_MARKER = "KULO-INSTALL-STAGE:";
@@ -26,7 +26,7 @@ function buildDepsScript(o: PeerInstallerRenderOptions = {}) {
     deps: [...(o.deps ?? PEER_RUNTIME_DEPS)], opt: o.optionalPlatformDeps ?? OPTIONAL_DEPS,
     regs: [...(o.registries ?? ["https://registry.npmjs.org", "https://registry.npmmirror.com"])],
     ms: [...(o.attemptTimeoutsMs ?? [120_000, 150_000])],
-    probe: o.probePath ?? "undici/-/undici-8.12.4.tgz", minB: o.probeMinBytes ?? 100_000, probeMs: o.probeTimeoutMs ?? 6_000,
+    probe: o.probePath ?? "undici/-/undici-8.14.1.tgz", minB: o.probeMinBytes ?? 100_000, probeMs: o.probeTimeoutMs ?? 6_000,
   };
   return `const fs = require("node:fs"), os = require("node:os"), path = require("node:path"), cp = require("node:child_process");
 const C = ${JSON.stringify(cfg)}, dir = process.argv[1];

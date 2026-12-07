@@ -40,8 +40,8 @@ function rdV(f: string): VerDoc | undefined {
 }
 function chkDb(db: DatabaseSync) {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='documents'").get()) return 0;
-  const sql = "SELECT MAX(r.version) AS version FROM document_revisions r JOIN documents d ON d.id=r.document_id WHERE d.kind=?";
-  const ver = (db.prepare(sql).get(JSON.stringify("kulo.state")) as { version: number | null }).version ?? 0;
+  const sql = "SELECT MAX(r.version) AS version FROM document_revisions r JOIN documents d ON d.id=r.document_id WHERE d.kind IN (?, ?)";
+  const ver = (db.prepare(sql).get("kulo.state", JSON.stringify("kulo.state")) as { version: number | null }).version ?? 0;
   if (ver > VER) throw new Error(`Kulo state document has newer version ${ver} than ${VER}`);
   return ver;
 }

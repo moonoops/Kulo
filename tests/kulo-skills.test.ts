@@ -158,7 +158,7 @@ function vEnv(win = false) {
           off += b.length;
           return ok({ entries: b.map(info), done: off >= kids.length });
         }, close: recClose(t), } as DirReader);
-    }, } as unknown as ExecutionEnv;
+    }, flushDir: async () => ok(undefined), } as unknown as ExecutionEnv;
   return { env, root, ps, p: (rel: string) => ps.join(root, rel), ents, links, fails, opens, reads, closes, listed,
     addDir, addFile, addJson, link, onRead: (fn: () => void) => (onRead = fn), setEmpty: () => (empty = true),
   };

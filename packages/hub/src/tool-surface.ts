@@ -148,7 +148,27 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
       action === "recall" ? ar("read", "memory_recall") : action === "history_search" ? ar("read", "kulo_history_search")
         : action === "retain" ? ar("write", "memory_retain") : action === "forget" ? ar("write", "memory_forget") : ar("other", "memory_access"),
   },
-  kulo_tasks: { classify: ({ action }) => action === "stop" ? ar("write", "kulo_stop") : ar(action === "status" ? "read" : "other", "kulo_status") },
+  kulo_tasks: {
+    classify: ({ action }) =>
+      action === "stop" ? ar("write", "kulo_stop")
+        : action === "steer" ? ar("write", "kulo_steer")
+        : action === "approve_permission" ? ar("confirm", "kulo_external_permission")
+        : action === "decide_host_action" ? ar("confirm", "kulo_host_action_decide")
+        : action === "inspect" ? ar("read", "kulo_inspect")
+        : ar(action === "status" ? "read" : "other", "kulo_status"),
+  },
+  kulo_messages: {
+    classify: ({ action }) =>
+      action === "lark_propose_reply" || action === "spark_propose_draft"
+        ? ar("confirm", "kulo_assistant_digests")
+        : ar("read", "kulo_assistant_digests"),
+  },
+  kulo_schedule: {
+    classify: ({ action }) =>
+      action === "checkin_list" || action === "watch_list"
+        ? ar("read", "assistant_watch_read")
+        : ar("write", "assistant_watch_write"),
+  },
 };
 
 const ACT: Record<string, ActionSpec> = {
@@ -323,15 +343,16 @@ export function resolveSurfaceTools(tools: readonly ToolRegistration[], state: S
 export const createSettingsTierExtension = () => defineExtension({
   name: "kulo-settings-tier",
   wraps: [
-    { tool: "read", wrap: (x: ToolRegistration): ToolRegistration => ({ ...x, deferred: true }) },
+    { kind: "tool", tool: "read", wrap: (x: ToolRegistration): ToolRegistration => ({ ...x, deferred: true }) },
     ...TOOL_SURFACE_ENTRIES.filter((e) => e.settingsKeywords).map(({ name, settingsKeywords }) => ({
+      kind: "tool" as const,
       tool: name,
       wrap: (x: ToolRegistration): ToolRegistration => ({
         ...x, deferred: true, description: x.description.includes(settingsKeywords!) ? x.description : `${x.description} (${settingsKeywords!})`,
       }),
     })),
     ...["kulo_settings_read", "kulo_settings_navigate"].map((tool) => ({
-      tool, wrap: ({ deferred: _d, ...res }: ToolRegistration): ToolRegistration => res,
+      kind: "tool" as const, tool, wrap: ({ deferred: _d, ...res }: ToolRegistration): ToolRegistration => res,
     })),
   ],
 });
@@ -383,7 +404,7 @@ export async function pruneIdleDeferredToolsInTx(tx: Tx, conversationId: Convers
 }
 
 export function normalizeToolActionName(raw: string): string {
-  const s = raw.trim(), m = /^(?:run\s+)?mcp_kulo-brain_(kulo_memory|kulo_dispatch|kulo_tasks)\b/i.exec(s);
+  const s = raw.trim(), m = /^(?:run\s+)?mcp_kulo-brain_(kulo_memory|kulo_dispatch|kulo_tasks|kulo_messages|kulo_schedule)\b/i.exec(s);
   return m ? m[1]!.toLowerCase() : /^search_web\b/i.test(s) ? "web_search" : s;
 }
 

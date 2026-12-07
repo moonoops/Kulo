@@ -11,7 +11,7 @@ _NO_EXPORT = rf"(?!export\Z){_SEG}"
 _PAGE_ID = rf"(?!(?:tree|search|export|folders|nodes)\Z){_SEG}"
 _MEMORY_ID = rf"(?!(?:list|recall|dry-run-extract|export)\Z){_SEG}"
 
-# Table entries: (allowed_roles_or_None, write, routes) aligned with Hindsight 1.2.1 tools.
+# Table entries: (allowed_roles_or_None, write, routes) aligned with Hindsight 1.3.1 tools.
 _ROUTE_RULES = (
     (frozenset({"manager"}), True, (
         ("GET", re.compile(r"/config\Z")), ("PATCH", re.compile(r"/config\Z")),

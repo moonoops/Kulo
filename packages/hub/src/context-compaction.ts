@@ -299,7 +299,7 @@ export function createContextCompactionController(o: ContextCompactionOptions) {
     if (res) return res;
     const ag = await (await h().conversation(cid, x))?.agent(x);
     return ag?.extensions.some((e) => e.tasks?.some((t) => t.definition.name === rSum.task.definition.name))
-      ? rSum.summarize({ ...nx, messages: redactMsgs(ms) }, api, x) : { decline: true as const };
+      ? rSum.summarize({ ...nx, messages: redactMsgs(ms) }, api, x) : { kind: "decline" as const };
   }
   async function runKernel(ip: CR.CompactionHookInput, api: D.HookApi, x: Context) {
     const cid = api.conversationId;
@@ -348,7 +348,7 @@ export function createContextCompactionController(o: ContextCompactionOptions) {
     markDirty(cid);
     for (const id of sel.obs) await h().abortTask(id as Tid, x);
     const out = (await h().waitForTask(sel.tid, x)).state.outcome;
-    if (out.status === "completed") return { summary: out.result.summary };
+    if (out.status === "completed") return { kind: "summary" as const, summary: out.result.summary };
     const err = ("error" in out ? out.error?.message : "上下文摘要已中断。") || "上下文摘要失败。";
     await edit(cid, x, (d) => {
       if (d.jobs[key]) Object.assign(d.jobs[key]!, { status: "failed", error: err });
@@ -433,7 +433,7 @@ export function createContextCompactionController(o: ContextCompactionOptions) {
             await reconcile(a.conversationId, x);
             return undefined;
           },
-          afterTools: async (_a, _r, a, x) => { await prune(a.conversationId, x, true); },
+          afterTools: async (_a, _r, a, x) => { await prune(a.conversationId, x, true); return undefined; },
           afterRun: async (_r, a, x) => {
             await prune(a.conversationId, x, true);
             return undefined;

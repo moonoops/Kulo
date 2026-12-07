@@ -15,7 +15,7 @@ import {
   isAcpAuthRequiredError, isSensitiveCredentialFilename, parseGrokModelsOutput, probeGrokQuota, sortEffortTokens,
 } from "../packages/env/src/external-agent-acp.js";
 import {
-  claudeServiceTierOptions, claudeThinkingOptions, nativeClaudeOptions, probeClaudeQuota, quotaClaudeOptions,
+  claudeServiceTierOptions, claudeThinkingOptions, connectClaude, nativeClaudeOptions, probeClaudeQuota, quotaClaudeOptions,
 } from "../packages/env/src/external-agent-claude.js";
 import {
   augmentedNativePath, connectAcp, connectCodex, isProtectedAcpPath, modelsFromConfig, nativeAgentEnvironment,
@@ -1057,7 +1057,7 @@ describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watch
         return { policyVersion: 1, role, banks: { private: { id: "private-bank", read: isR, write: isR }, shared: { id: "shared-bank", read: true, write: !isR } } };
       }
       if (p === "/v1/version") {
-        return { version: "1.2.1" };
+        return { version: "1.3.1" };
       }
       if (p.includes("/private-bank/")) {
         return isR ? (privHits.push(p), {}) : { status: 403, body: {} };
@@ -1495,7 +1495,7 @@ describe("External agent quota validation, probes & passive hooks", () => {
     eq(unified.windows.map((w) => [w.id, w.usedPercent, w.severity]), [["five_hour", 42, "normal"], ["seven_day", 81, "warning"]]);
     const merged = mergeQuotaProbeResults(active, overage);
     eq([merged.windows.find((w) => w.id === "five_hour")?.usedPercent, merged.windows.find((w) => w.id === "seven_day")?.usedPercent], [100, 61]);
-    mo(quotaClaudeOptions("/usr/local/bin/claude", "/tmp/kulo-quota"), { settingSources: ["user"], strictMcpConfig: true, mcpServers: {}, tools: [], settings: { disableAllHooks: true } });
+    mo(quotaClaudeOptions("/usr/local/bin/claude", "/tmp/kulo-quota"), { settingSources: ["user"], permissionMode: "default", strictMcpConfig: true, mcpServers: {}, tools: [], settings: { disableAllHooks: true } });
   });
 
   it("probes Codex, Grok & Claude quota (active, passive, fallback, receipt healing & compact)", async () => {
@@ -1787,19 +1787,72 @@ describe("Native Codex, Claude Code & ACP drivers", () => {
     no((f2.sentParams("turn/start")?.input as Array<{ text: string }>)[0]?.text, "<kulo_instructions>");
   });
 
-  it("configures Claude Code native options, thinking/service tiers & readOnly guards", async () => {
+  it("configures Claude Code native options, thinking/service tiers, readOnly guards & MCP init hardening", async () => {
     const f = makeDriver(CC, {}, { permission: vi.fn(async () => "allow-suggested") });
     const base = nativeClaudeOptions(f.ctx);
-    noProps(base, "tools", "disallowedTools", "hooks", "sandbox", "permissionMode", "strictMcpConfig", "mcpServers", "effort", "thinking");
+    noProps(base, "tools", "disallowedTools", "hooks", "sandbox", "permissionMode", "mcpServersDelivery", "strictMcpConfig", "mcpServers", "effort", "thinking");
     is(base.settingSources.join(","), "user,project,local");
     const sugg = [{ type: "setMode", mode: "acceptEdits", destination: "session" }];
     eq(await base.canUseTool!("Bash", { command: "native build" }, { toolUseID: "p-1", suggestions: sugg as never, signal: new AbortController().signal }), { behavior: "allow", updatedInput: { command: "native build" }, updatedPermissions: sugg });
     eq([claudeThinkingOptions("high"), claudeThinkingOptions("none"), claudeServiceTierOptions("fast"), claudeServiceTierOptions("default"), nativeClaudeOptions({ ...f.ctx, serviceTier: "fast" }).settings], [{ effort: "high" }, { thinking: { type: "disabled" } }, { settings: { fastMode: true } }, { settings: { fastMode: false } }, { fastMode: true }]);
     thr(() => claudeThinkingOptions("minimal"), "not supported");
     thr(() => claudeServiceTierOptions("unknown"), "not supported");
-    const ro = nativeClaudeOptions({ ...f.ctx, readOnly: true, workspaceMode: "read_only", developerInstructions: "Audit.", servers: [{ name: "kulo-task", url: "http://127.0.0.1:44446/mcp" }], permission: vi.fn(async () => "allow") });
-    eq([ro.systemPrompt, Object.keys(ro.mcpServers ?? {}), ro.disallowedTools], [{ type: "preset", preset: "claude_code", append: "Audit.", snapshot: true }, ["kulo-task"], ["Edit", "Write", "MultiEdit", "NotebookEdit"]]);
+
+    const roPerm = vi.fn(async () => "allow-suggested");
+    const ro = nativeClaudeOptions({ ...f.ctx, readOnly: true, workspaceMode: "read_only", developerInstructions: "Audit.", servers: [{ name: "kulo-task", url: "http://127.0.0.1:44446/mcp" }], permission: roPerm });
+    eq([ro.systemPrompt, Object.keys(ro.mcpServers ?? {}), ro.disallowedTools, ro.permissionMode], [{ type: "preset", preset: "claude_code", append: "Audit.", snapshot: true }, ["kulo-task"], ["Edit", "Write", "MultiEdit", "NotebookEdit"], "default"]);
+    noProps(ro, "mcpServersDelivery");
     mo(await ro.canUseTool!("Edit", { file_path: "a.ts" }, { toolUseID: "t1", signal: new AbortController().signal }), { behavior: "deny" });
+    eq(await ro.canUseTool!("Bash", { command: "git status" }, { toolUseID: "t2", suggestions: sugg as never, signal: new AbortController().signal }), { behavior: "allow", updatedInput: { command: "git status" } });
+    eq((roPerm.mock.calls[0] as unknown[])[2], [{ id: "allow", label: "Allow once" }, { id: "deny", label: "Reject" }]);
+    const addRule = { type: "addRules", rules: [{ toolName: "Bash", ruleContent: "git status" }], behavior: "allow", destination: "session" };
+    eq(await ro.canUseTool!("Bash", { command: "git status" }, { toolUseID: "t3", suggestions: [...sugg, addRule] as never, signal: new AbortController().signal }), { behavior: "allow", updatedInput: { command: "git status" }, updatedPermissions: [addRule] });
+    is(nativeClaudeOptions({ ...f.ctx, readOnly: false, workspaceMode: "read_only" }).permissionMode, "default");
+
+    const srv = [{ name: "kulo-task", url: "http://127.0.0.1:44446/mcp", headers: [{ name: "Authorization", value: "Bearer secret" }] }];
+    const mkQuery = (initFn: () => Promise<unknown>) => {
+      let [closed, pulled, seenOpts]: [boolean, boolean, Rec | undefined] = [false, false, undefined];
+      const queryFn = (({ prompt, options }: { prompt: AsyncIterable<unknown>; options: Rec }) => {
+        seenOpts = options;
+        const it = prompt[Symbol.asyncIterator]();
+        const pull = it.next().then((r) => {
+          if (!r.done) pulled = true;
+        });
+        return {
+          initializationResult: initFn,
+          supportedModels: async () => [{ value: "default", displayName: "Default", supportsEffort: false, supportsAdaptiveThinking: false, supportsFastMode: false }],
+          interrupt: async () => {},
+          close: () => { closed = true; },
+          async *[Symbol.asyncIterator]() { await pull; },
+        };
+      }) as unknown as Parameters<typeof connectClaude>[2];
+      return { queryFn, state: () => ({ closed, pulled, seenOpts }) };
+    };
+
+    const notApplied = mkQuery(async () => ({ mcp_servers_applied: false }));
+    const d1 = makeDriver(CC, {}, { servers: srv });
+    await rej(connectClaude(d1.ctx, false, notApplied.queryFn), /did not apply required MCP servers.*2\.1\.326/);
+    eq([d1.ctx.submitted.mock.calls.length, notApplied.state().closed, notApplied.state().pulled], [0, true, false]);
+    noProps(notApplied.state().seenOpts!, "mcpServersDelivery");
+
+    for (const rawErr of [
+      "Claude Code process exited with code 1. This SDK sends MCP servers over stdin by default (--await-initialize), which needs Claude Code 2.1.326 or newer: update the Claude Code you start, or set mcpServersDelivery: 'argv'",
+      "This Claude Code (version 2.1.300) is too old to read MCP servers over stdin, which is how this SDK sends them by default, or set mcpServersDelivery: 'argv'",
+    ]) {
+      const oldCli = mkQuery(async () => boom(rawErr));
+      const dOld = makeDriver(CC, {}, { servers: srv });
+      const err = await connectClaude(dOld.ctx, false, oldCli.queryFn).catch((e: unknown) => e as Error);
+      expect(err).toBeInstanceOf(Error);
+      has((err as Error).message, "2.1.326");
+      no((err as Error).message, "argv");
+      eq([dOld.ctx.submitted.mock.calls.length, oldCli.state().closed, oldCli.state().pulled], [0, true, false]);
+    }
+
+    const applied = mkQuery(async () => ({ mcp_servers_applied: true }));
+    const dOk = makeDriver(CC, {}, { servers: srv });
+    const okRes = await connectClaude(dOk.ctx, true, applied.queryFn);
+    okRes.driver.close();
+    eq([okRes.models.length, applied.state().closed], [1, true]);
   });
 
   it("handles ACP fs/terminal, auto-mkdir, staged/readOnly guards & per-model efforts", async () => {

@@ -112,6 +112,26 @@ async def test_kulo_bridge_llm_loads_via_hindsight_wrapper_and_supports_structur
 
 
 @pytest.mark.asyncio
+async def test_kulo_bridge_llm_decodes_stringified_structured_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    def respond(_auth_header, _payload):
+        return 200, {
+            "text": json.dumps({"facts": '["decoded from string"]'}),
+            "stopReason": "stop",
+            "usage": {"inputTokens": 5, "outputTokens": 4, "totalTokens": 9},
+        }
+
+    with _bridge_env(tmp_path, monkeypatch, respond, "token-stringified"):
+        provider = KuloBridgeLLM("kulo_hindsight.bridge:KuloBridgeLLM", "", "", "claude-haiku-5-5")
+        try:
+            res = await provider.call(messages=[{"role": "user", "content": "Extract"}], response_format=SampleFacts, max_retries=0)
+            assert isinstance(res.content, SampleFacts) and res.content.facts == ["decoded from string"]
+        finally:
+            await provider.cleanup()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status,body,exc_type", [
     (200, {"text": "partial", "stopReason": "length", "usage": {}}, OutputTooLongError),
     (403, {"error": {"code": "auth", "message": "Invalid upstream key", "retryable": False}}, ProviderAuthError),

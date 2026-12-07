@@ -268,6 +268,26 @@ describe("Ed25519 room ownership + dual-factor hardware attestation", () => {
       });
     };
     expect(await run()).toMatchObject({ status: 200, body: { grantGeneration: 1 } });
+    // Android Play Integrity keyId must be namespaced separately from Apple App Attest keyIds.
+    const appleDev = F.createAppleDevice();
+    const cfBoth = await setupCf({ withAuth: true, env: { PLAY_INTEGRITY_CERT_DIGESTS: pi.certHex,
+      PLAY_INTEGRITY_PUBLIC_KEYS: JSON.stringify({ keys: [pi.jwk] }) } });
+    const chAnd = (await cfBoth.req("/v1/challenge")).body.challenge as string;
+    const andColl = await cfBoth.req("/v1/signal/grant", { body: {
+      attestPlatform: "google_play_integrity", platform: "android", bundleId: "io.kulo.app",
+      keyId: appleDev.keyId, challenge: chAnd, env: "production", ...vg,
+      integrityToken: pi.token({ challenge: chAnd, roomId: hub.roomId, deviceId: devId, env: "production", now: NOW }),
+    } });
+    expect(andColl).toMatchObject({ status: 200, body: { grantGeneration: 1 } });
+    const chIos = (await cfBoth.req("/v1/challenge")).body.challenge as string;
+    const iosVg = vGrant(hub, "hub-alpha", "device-ios000001");
+    const iosCd = S.buildSignalAttestClientData({ challenge: chIos, roomId: hub.roomId, deviceId: "device-ios000001", env: "production",
+      platform: "ios", bundleId: "io.kulo.app" });
+    const iosColl = await cfBoth.req("/v1/signal/grant", { body: {
+      ...IOS, keyId: appleDev.keyId, challenge: chIos, env: "production", ...iosVg,
+      attestationObject: F.buildAppleAttestation(cfBoth.auth, appleDev, { env: "production", bundleId: "io.kulo.app", clientData: iosCd }),
+    } });
+    expect(iosColl).toMatchObject({ status: 200, body: { grantGeneration: 1 } });
     for (const ov of [{ deviceIntegrity: { deviceRecognitionVerdict: ["MEETS_BASIC_INTEGRITY"] } },
       { appIntegrity: { appRecognitionVerdict: "UNRECOGNIZED_VERSION", packageName: "io.kulo.app",
         certificateSha256Digests: [pi.certB64] } },
@@ -351,9 +371,11 @@ describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-rela
     });
     expect([badProof.status, await badProof.json(), cf.visits]).toEqual([401, { ok: false, code: "invalid_hub_proof" }, []]);
 
-    const hub5 = await cf.open({ token: gA.hubSignalToken, clusterEpoch: 5,
-      hubProof: hub.signWsProof({ clusterEpoch: 5, ts: NOW, nonce: "nonce-1234567890abcdef" }) });
+    const hub5Proof = hub.signWsProof({ clusterEpoch: 5, ts: NOW, nonce: "nonce-1234567890abcdef" });
+    const hub5 = await cf.open({ token: gA.hubSignalToken, clusterEpoch: 5, hubProof: hub5Proof });
     expect([hub5.closed, J(hub5.received[0]!)]).toEqual([false, expect.objectContaining({ type: "ice_config", roomEpoch: 1 })]);
+    const replayedProof = await wsReq(cf.handler, "/v1/room/ws", { token: gA.hubSignalToken, clusterEpoch: 5, hubProof: hub5Proof });
+    expect([replayedProof.status, await replayedProof.json()]).toEqual([401, { ok: false, code: "invalid_hub_proof" }]);
     const stale4 = await cf.open({ token: gA.hubSignalToken, clusterEpoch: 4,
       hubProof: hub.signWsProof({ clusterEpoch: 4, ts: NOW, nonce: "nonce-stale-1234567890" }) });
     expect([stale4.closeCode, stale4.closeReason, hub5.closed]).toEqual([4010, "stale_cluster_epoch", false]);
@@ -391,7 +413,13 @@ describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-rela
     const cf = await setupCf({ secret: true, env: { SIGNAL_ICE_SERVERS_JSON: JSON.stringify(ice) } });
     const hub = await createHub();
     const g = await cf.grant(hub, "device-hib0001", F.fillB64(0x33));
-    const [hubWs, cliWs] = [await cf.open({ token: g.hubSignalToken }), await cf.open({ token: g.clientSignalToken })];
+    const missingDefaultProof = await wsReq(cf.handler, "/v1/room/ws", { token: g.hubSignalToken, clusterEpoch: 1 });
+    expect([missingDefaultProof.status, await missingDefaultProof.json()]).toEqual([401, { ok: false, code: "invalid_hub_proof" }]);
+    const [hubWs, cliWs] = [
+      await cf.open({ token: g.hubSignalToken, clusterEpoch: 1,
+        hubProof: hub.signWsProof({ clusterEpoch: 1, ts: NOW, nonce: "hib-proof-nonce-0001-ab" }) }),
+      await cf.open({ token: g.clientSignalToken }),
+    ];
     const sh = cf.shard(`room:${hub.roomId}`);
 
     expect(sh.autoResponse).toEqual({ request: "ping", response: "pong" });
@@ -507,13 +535,24 @@ describe("Node 22 SQLite + RFC 6455 WebSocket adapter & static isolation guard",
       })).body as { clientSignalToken: string; hubSignalToken: string };
 
       await expect(openNodeWs(port, "/v1/room/ws", {})).rejects.toThrow("HTTP_401");
+      await expect(openNodeWs(port, "/v1/room/ws", { Authorization: `Bearer ${g.hubSignalToken}`, "X-Kulo-Cluster-Epoch": "2" }))
+        .rejects.toThrow("HTTP_401");
       const nextJ = async (c: Awaited<ReturnType<typeof openNodeWs>>) => J((await c.next()).payload.toString());
-      const hubC = await openNodeWs(port, "/v1/room/ws", { Authorization: `Bearer ${g.hubSignalToken}`, "X-Kulo-Cluster-Epoch": "2" });
+      const nodeProof2 = hub.signWsProof({ clusterEpoch: 2, ts: Date.now(), nonce: "node-hub-proof-0001-abcd" });
+      const hubC = await openNodeWs(port, "/v1/room/ws", {
+        Authorization: `Bearer ${g.hubSignalToken}`, "X-Kulo-Cluster-Epoch": "2", "X-Kulo-Hub-Proof": nodeProof2,
+      });
       expect((await nextJ(hubC)).type).toBe("ice_config");
+      await expect(openNodeWs(port, "/v1/room/ws", {
+        Authorization: `Bearer ${g.hubSignalToken}`, "X-Kulo-Cluster-Epoch": "2", "X-Kulo-Hub-Proof": nodeProof2,
+      })).rejects.toThrow("HTTP_401");
       hubC.sendText("ping");
       expect((await hubC.next()).payload.toString()).toBe("pong");
 
-      const staleC = await openNodeWs(port, "/v1/room/ws", { Authorization: `Bearer ${g.hubSignalToken}`, "X-Kulo-Cluster-Epoch": "1" });
+      const staleC = await openNodeWs(port, "/v1/room/ws", {
+        Authorization: `Bearer ${g.hubSignalToken}`, "X-Kulo-Cluster-Epoch": "1",
+        "X-Kulo-Hub-Proof": hub.signWsProof({ clusterEpoch: 1, ts: Date.now(), nonce: "node-hub-proof-0002-abcd" }),
+      });
       const sc = await staleC.next();
       expect([sc.opcode, sc.payload.readUInt16BE(0)]).toEqual([0x8, 4010]);
 

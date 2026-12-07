@@ -527,4 +527,35 @@ describe("Default model selection, cascade cleanup, and gateway migration", () =
     match(mVal(u2), { defaultModel: "legacy-chat", gatewayName: "Configured gw" });
     eq([mVal(u2).gatewayDisabled, mVal(u2).gatewayModels?.length, (await u2.listProviders()).some((p) => p.id === GW)], [undefined, 1, true]);
   });
+
+  it("uses native pi-ai Google xhigh wire level for Gemini 4 and clamps max to high", async () => {
+    for (const api of [GEM, VTX] as const) {
+      const reqs: Record<string, unknown>[] = [];
+      const srv = await createMockHttpServer((req) => {
+        if (req.text) reqs.push(req.json<Record<string, unknown>>());
+        return { status: 400, body: { error: { message: "cap", code: 400, status: "INVALID_ARGUMENT" } } };
+      });
+      const mgr = mkMgr();
+      const pid = api === GEM ? "api-gem" : "api-vtx";
+      const cfg: KuloModelConfig = {
+        ...resolveHubConfig().model, defaultProvider: pid, defaultModel: "gemini-4-neon", gatewayDisabled: true,
+        customProviders: [{
+          id: pid, name: "G", api, baseUrl: srv.origin,
+          ...(api === VTX ? { vertexProject: "test-proj", vertexLocation: "global" } : {}),
+          models: [{
+            id: "gemini-4-neon", reasoning: true,
+            thinkingLevelMap: { low: "low", high: "high", xhigh: "xhigh", max: "max" },
+          }],
+        }],
+      };
+      mgr.syncProviders(cfg, {});
+      await mgr.setApiKey(pid, "tk");
+      const model = mgr.models.getModel(pid, "gemini-4-neon")!;
+      match(model.thinkingLevelMap, { xhigh: "xhigh", max: "high" });
+      await mgr.models.completeSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
+        reasoning: "xhigh", maxRetries: 0, signal: AbortSignal.timeout(3_000),
+      });
+      match(reqs[0]?.generationConfig, { thinkingConfig: { includeThoughts: true, thinkingLevel: "XHIGH" } });
+    }
+  });
 });

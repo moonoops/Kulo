@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
   createRegistry, defineDoc, defineEntry, Harness, LiveDoc, MemoryStorage,
-  ROOT_CONVERSATION_ID, type JsonObject, type Storage,
+  ROOT_CONVERSATION_ID, type DocumentId, type JsonObject, type Seq, type Storage, type StorageWrite,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { EnvManager } from "@kulo/env";
@@ -252,7 +252,7 @@ describe("credential-safe durable history", () => {
       details: { error: secret, status: secret }, diagnostics: [{ code: "known", message: secret }], isError: true,
     }));
     no(afterRes, secret, "opaque-token-value");
-    eq(compaction.beforeCompact({ messages: [{ role: "user", content: secret }] }), { decline: true });
+    eq(compaction.beforeCompact({ messages: [{ role: "user", content: secret }] }), { kind: "decline" });
     eq(compaction.beforeCompact({ messages: [{ role: "user", content: "safe history" }] }), undefined);
 
     const failBackend = { commit: vi.fn(), document: vi.fn() } as unknown as Storage;
@@ -261,6 +261,86 @@ describe("credential-safe durable history", () => {
     });
     await rej(wrappedFail.commit([[{ type: "entry", value: { id: 2, conversationId: 1, kind: "test", data: { text: secret } } }]] as never, () => {}, ctx), "redactor unavailable");
     expect(failBackend.commit).not.toHaveBeenCalled();
+
+    const rawMem = new MemoryStorage();
+    const docA = 501 as DocumentId, docB = 502 as DocumentId, docC = 503 as DocumentId;
+    const mkRec = (id: DocumentId, kind: string, key?: string) => ({
+      id, kind, scope: { kind: "conversation" as const, conversationId: ROOT_CONVERSATION_ID },
+      ...(key ? { key } : {}), history: "latest" as const, fork: "initial" as const,
+    });
+    let nextRefuseAt: number | null = null;
+    const seenWrites: StorageWrite[][] = [];
+    const flakyStorage: Storage = new Proxy(rawMem, {
+      get(target, prop) {
+        if (prop !== "commit") {
+          const m: unknown = Reflect.get(target, prop, target);
+          return typeof m === "function" ? m.bind(target) : m;
+        }
+        return async (batches: readonly (readonly StorageWrite[])[], receive: (i: number, seq: Seq) => void, c: typeof ctx) => {
+          const cut = nextRefuseAt;
+          nextRefuseAt = null;
+          if (cut === null) {
+            seenWrites.push(...batches.map((b) => [...b]));
+            return target.commit(batches, receive, c);
+          }
+          const accept = batches.slice(0, cut);
+          seenWrites.push(...accept.map((b) => [...b]));
+          if (accept.length > 0) await target.commit(accept, receive, c);
+          return { kind: "refused" as const, stored: accept.length, refused: new Error(`refused-${cut}`) };
+        };
+      },
+    });
+    const onCommit = vi.fn();
+    const guarded = wrapRedactedStorage(flakyStorage, redact, { onCommit });
+    eq(await guarded.commit([[
+      { type: "document.create", record: mkRec(docA, "pi.live"), content: { kind: "base", version: 1, value: { note: secret, step: 0 } } },
+      { type: "document.create", record: mkRec(docC, "pi.live", "secondary"), content: { kind: "base", version: 1, value: { keep: "c0" } } },
+    ]], () => {}, ctx), { kind: "stored", stored: 1 });
+    eq(onCommit.mock.calls.length, 1);
+
+    nextRefuseAt = 0;
+    const ref0 = await guarded.commit([[
+      { type: "document.change", id: docA, content: { kind: "delta", version: 1, ops: [["s", ["step"], 99]] } },
+      { type: "document.retire", id: docC },
+    ]], () => {}, ctx);
+    mo(ref0, { kind: "refused", stored: 0 });
+    eq(onCommit.mock.calls.length, 1);
+
+    await guarded.commit([[
+      { type: "document.change", id: docA, content: { kind: "delta", version: 1, ops: [["s", ["afterRef0"], true]] } },
+    ]], () => {}, ctx);
+    eq(onCommit.mock.calls.length, 2);
+    const afterRef0Write = seenWrites.at(-1)![0] as Extract<StorageWrite, { type: "document.change" }>;
+    eq(afterRef0Write.content, { kind: "base", version: 1, value: { note: MASK, step: 0, afterRef0: true } });
+
+    nextRefuseAt = 1;
+    const ref1 = await guarded.commit([
+      [
+        { type: "document.change", id: docA, content: { kind: "delta", version: 1, ops: [["s", ["step"], 1]] } },
+        { type: "document.create", record: mkRec(docB, "pi.inbox"), content: { kind: "base", version: 1, value: { note: secret, tag: "b0" } } },
+      ],
+      [
+        { type: "document.change", id: docA, content: { kind: "delta", version: 1, ops: [["s", ["step"], 2]] } },
+        { type: "document.change", id: docB, content: { kind: "delta", version: 1, ops: [["s", ["tag"], "b1"]] } },
+        { type: "document.retire", id: docC },
+      ],
+      [
+        { type: "document.change", id: docA, content: { kind: "delta", version: 1, ops: [["s", ["step"], 3]] } },
+      ],
+    ], () => {}, ctx);
+    mo(ref1, { kind: "refused", stored: 1 });
+    eq(onCommit.mock.calls.length, 3);
+
+    await guarded.commit([[
+      { type: "document.change", id: docA, content: { kind: "delta", version: 1, ops: [["s", ["afterRef1"], true]] } },
+      { type: "document.change", id: docB, content: { kind: "delta", version: 1, ops: [["s", ["afterRef1"], true]] } },
+      { type: "document.change", id: docC, content: { kind: "delta", version: 1, ops: [["s", ["alive"], true]] } },
+    ]], () => {}, ctx);
+    eq(onCommit.mock.calls.length, 4);
+    const finalBatch = seenWrites.at(-1)! as Array<Extract<StorageWrite, { type: "document.change" }>>;
+    eq(finalBatch[0]!.content, { kind: "base", version: 1, value: { note: MASK, step: 1, afterRef0: true, afterRef1: true } });
+    eq(finalBatch[1]!.content, { kind: "base", version: 1, value: { note: MASK, tag: "b0", afterRef1: true } });
+    eq((await rawMem.document(docC, "current", ctx))?.value, { keep: "c0", alive: true });
   });
 
   it("scrubs legacy SQLite, WAL, migration backups and split document revisions without changing snapshots", async () => {
@@ -850,7 +930,7 @@ describe("credential-safe durable history", () => {
       const ser = str(safeInput);
       no(ser, secret, "opaque-tool-token-value");
       has(ser, MASK);
-      return { summary: "redacted summary" };
+      return { kind: "summary", summary: "redacted summary" };
     });
     const { compaction } = extractHooks(redactAll, { onCompactionDeclined, summarizeRedacted: summarizeRedacted as never });
     const metadataOnly = [
@@ -874,7 +954,7 @@ describe("credential-safe durable history", () => {
     eq(await compaction.beforeCompact(
       { entries: [], messages: secretMsgs, firstKept: 1, instructions: `focus ${secret}` },
       { conversationId: 1, taskId: 9 }, ctx,
-    ), { summary: "redacted summary" });
+    ), { kind: "summary", summary: "redacted summary" });
     expect(summarizeRedacted).toHaveBeenCalledTimes(1);
     expect(onCompactionDeclined).not.toHaveBeenCalled();
 

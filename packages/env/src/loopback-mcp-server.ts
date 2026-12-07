@@ -239,11 +239,43 @@ export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
   T("kulo_memory", "Recall/retain personal memory or search conversation history.", O({
     action: E(["recall", "retain", "history_search"]), query: S(3000), content: S(16_000), budget: E(["low", "mid", "high"]),
   }, ["action"]), false),
-  T("kulo_dispatch", "Dispatch device/code/file/terminal task to an agent.", O({
-    goal: S(16_000), target_device: S(120), project_id: S(120), agent: S(120),
-    read_only: { type: "boolean" }, scope: S(4000), acceptance: S(4000), attachments: A(S(200)),
+  T("kulo_dispatch", "Dispatch device/code/file/terminal task to an agent (supports delayed/repeating schedules).", O({
+    goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
+    project_id: S(120), agent: S(120), read_only: { type: "boolean" }, scope: S(4000),
+    acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000),
   }, ["goal"]), false),
-  T("kulo_tasks", "Inspect or stop background tasks.", O({ action: E(["status", "stop"]), task_id: S(120) }, ["action"]), false),
+  T("kulo_tasks", "Inspect, steer, stop background tasks, or decide pending external permissions and host actions.", O({
+    action: E(["status", "inspect", "steer", "stop", "approve_permission", "decide_host_action"]),
+    task_id: S(120), reason: S(500), text: S(8000), interrupt: { type: "boolean" },
+    permission_id: S(200), run_epoch: I(1, 10_000), mode: E(["decide", "ask_user"]), choice_id: S(200),
+    request_id: S(200), decision: E(["approve", "deny", "ask_user"]),
+  }, ["action"]), false),
+  T("kulo_messages", "Read notification digests/events, Feishu/Lark direct bridge, Spark Mail, or propose L2 reply/draft cards.", O({
+    action: E([
+      "digests", "event_read", "lark_status", "lark_sync", "lark_chats", "lark_read", "lark_search",
+      "lark_propose_reply", "spark_status", "spark_emails", "spark_search", "spark_thread", "spark_events",
+      "spark_propose_draft",
+    ]),
+    query: S(500), app: S(120), hours: I(1, 336), limit: I(1, 50), event_ids: A(S(160), 10),
+    profile: S(120), chat_id: S(160), text: S(4000), title: S(120),
+    env_id: S(120), thread_id: S(200), folder: S(120), unread: { type: "boolean" },
+    from: S(200), to: S(200), subject: S(240), body: S(8000),
+  }, ["action"]), false),
+  T("kulo_schedule", "Manage native recurring check-ins (daily/weekly/interval/cron), watch rules, and quiet hours.", O({
+    action: E([
+      "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete",
+      "watch_list", "watch_create", "watch_update", "watch_pause", "watch_resume", "watch_delete", "set_quiet_hours",
+    ]),
+    checkin_id: S(120), domain: E(["general", "health"]), current_topic_only: { type: "boolean" },
+    title: S(120), instruction: S(1000), enabled: { type: "boolean" },
+    schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
+    timezone: S(128), days_of_week: A(I(0, 6), 7), every_seconds: I(1800, 2_592_000), cron_expr: S(120),
+    rule_id: S(120), label: S(120), mode: E(["once", "continuous"]),
+    apps: A(S(120)), senders: A(S(120)), keywords: A(S(120)), chat_ids: A(S(160)),
+    condition: S(500), bind_current_topic: { type: "boolean" }, expires_in_hours: I(0, 2160),
+    quiet_enabled: { type: "boolean" }, quiet_start: S(16), quiet_end: S(16),
+    quiet_timezone: S(128), allow_watch_rules: { type: "boolean" },
+  }, ["action"]), false),
 ];
 void (MAIN_BRAIN_MCP_TOOL_NAMES satisfies readonly MainBrainMcpToolName[]);
 
@@ -252,8 +284,35 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
   const def = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === name);
   if (!def || !isObj(value) || !validBySchema(value, def.inputSchema, true)) return false;
   if (name === "kulo_memory") return value.action === "retain" ? nonBlank(value.content) : nonBlank(value.query);
-  if (name === "kulo_dispatch") return nonBlank(value.goal);
-  return name !== "kulo_tasks" || value.action !== "stop" || nonBlank(value.task_id);
+  if (name === "kulo_dispatch") return nonBlank(value.goal) && (value.repeat_every_seconds === undefined || nonBlank(value.execute_at));
+  if (name === "kulo_tasks") {
+    const act = value.action;
+    if (act === "status") return true;
+    if (act === "inspect" || act === "stop") return nonBlank(value.task_id);
+    if (act === "steer") return nonBlank(value.task_id) && nonBlank(value.text);
+    if (act === "approve_permission") {
+      return nonBlank(value.task_id) && nonBlank(value.permission_id) && typeof value.run_epoch === "number" &&
+        (value.mode === "ask_user" || nonBlank(value.choice_id));
+    }
+    return act === "decide_host_action" && nonBlank(value.request_id) && nonBlank(value.decision);
+  }
+  if (name === "kulo_messages") {
+    const act = value.action;
+    if (act === "event_read") return Array.isArray(value.event_ids) && value.event_ids.length > 0;
+    if (act === "lark_read") return nonBlank(value.chat_id);
+    if (act === "lark_propose_reply") return nonBlank(value.chat_id) && nonBlank(value.text);
+    if (act === "spark_thread") return nonBlank(value.thread_id);
+    if (act === "spark_propose_draft") return nonBlank(value.body);
+    return true;
+  }
+  if (name === "kulo_schedule") {
+    const act = value.action;
+    if (act === "checkin_create") return nonBlank(value.title) && nonBlank(value.instruction) && nonBlank(value.schedule_kind);
+    if (act === "checkin_update" || act === "checkin_pause" || act === "checkin_resume" || act === "checkin_delete") return nonBlank(value.checkin_id);
+    if (act === "watch_update" || act === "watch_pause" || act === "watch_resume" || act === "watch_delete") return nonBlank(value.rule_id);
+    return true;
+  }
+  return false;
 }
 
 export function startMainBrainMcp(o: MainBrainMcpOptions): Promise<MainBrainMcpServer> {
@@ -262,7 +321,7 @@ export function startMainBrainMcp(o: MainBrainMcpOptions): Promise<MainBrainMcpS
   }
   return startLoopbackMcp({
     serverName: MAIN_BRAIN_MCP_SERVER_NAME, label: "main-brain",
-    instructions: "Kulo main-brain controls: kulo_memory, kulo_dispatch, kulo_tasks.",
+    instructions: "Kulo main-brain controls: kulo_memory, kulo_dispatch, kulo_tasks, kulo_messages, kulo_schedule.",
     tools: MAIN_BRAIN_MCP_TOOLS, redact: o.redact, requestTimeoutMs: 45_000,
     validateArgs: validateMainBrainToolArguments,
     invoke: (name, args) => o.handler({

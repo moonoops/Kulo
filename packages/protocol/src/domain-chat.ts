@@ -41,10 +41,73 @@ const localTime = {
   }, "Expected an IANA time zone"),
 };
 
+export interface ParsedCronSchedule {
+  minutes: number[]; hours: number[]; daysOfMonth: number[]; months: number[]; daysOfWeek: number[];
+  domWildcard: boolean; dowWildcard: boolean;
+}
+const CRON_MONTH_NAMES: Record<string, number> = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+const CRON_DOW_NAMES: Record<string, number> = {
+  sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
+};
+function parseCronAtom(raw: string, names?: Record<string, number>): number | null {
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const mapped = names?.[raw.toLowerCase()];
+  return mapped !== undefined ? mapped : null;
+}
+function parseCronField(raw: string, min: number, max: number, normalize?: (n: number) => number, names?: Record<string, number>): number[] | null {
+  const out = new Set<number>();
+  for (const part of raw.split(",")) {
+    const seg = part.trim();
+    if (!seg) return null;
+    const slash = seg.split("/");
+    if (slash.length > 2) return null;
+    const step = slash[1] === undefined ? 1 : /^\d+$/.test(slash[1]) ? Number(slash[1]) : 0;
+    if (!Number.isSafeInteger(step) || step <= 0 || step > max - min + 1) return null;
+    const base = slash[0]!;
+    let start: number, end: number;
+    if (base === "*") { start = min; end = max; }
+    else if (base.includes("-")) {
+      const bounds = base.split("-");
+      const s = bounds.length === 2 ? parseCronAtom(bounds[0]!, names) : null;
+      const e = bounds.length === 2 ? parseCronAtom(bounds[1]!, names) : null;
+      if (s === null || e === null) return null;
+      start = s; end = e;
+      if (start < min || end > max || start > end) return null;
+    } else {
+      const v = parseCronAtom(base, names);
+      if (v === null || v < min || v > max) return null;
+      start = v;
+      end = slash[1] !== undefined ? max : start;
+    }
+    for (let v = start; v <= end; v += step) out.add(normalize ? normalize(v) : v);
+  }
+  return out.size ? [...out].sort((a, b) => a - b) : null;
+}
+export function parseMainCheckinCronExpr(raw: string): ParsedCronSchedule | null {
+  const fields = raw.trim().split(/\s+/);
+  if (fields.length !== 5) return null;
+  const minutes = parseCronField(fields[0]!, 0, 59);
+  const hours = parseCronField(fields[1]!, 0, 23);
+  const daysOfMonth = parseCronField(fields[2]!, 1, 31);
+  const months = parseCronField(fields[3]!, 1, 12, undefined, CRON_MONTH_NAMES);
+  const daysOfWeek = parseCronField(fields[4]!, 0, 7, (n) => (n === 7 ? 0 : n), CRON_DOW_NAMES);
+  if (!minutes || !hours || !daysOfMonth || !months || !daysOfWeek) return null;
+  const domWildcard = fields[2] === "*", dowWildcard = fields[4] === "*";
+  // Enforce >= 15 min spacing between scheduled occurrences to prevent runaway per-minute loops.
+  const slots = hours.flatMap((h) => minutes.map((m) => h * 60 + m));
+  for (let i = 1; i < slots.length; i++) if (slots[i]! - slots[i - 1]! < 15) return null;
+  if (slots.length > 0 && 1440 - slots.at(-1)! + slots[0]! < 15) return null;
+  return { minutes, hours, daysOfMonth, months, daysOfWeek, domWildcard, dowWildcard };
+}
+const cronExprSchema = nonempty.max(120).refine((v) => parseMainCheckinCronExpr(v) !== null, "Expected a valid 5-field cron expression (minimum 15-minute interval)");
+
 export const MainCheckinScheduleSpecSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("daily"), ...localTime }),
   z.strictObject({ kind: z.literal("weekly"), daysOfWeek: z.array(z.int().min(0).max(6)).min(1).max(7), ...localTime }),
   z.strictObject({ kind: z.literal("interval"), everySeconds: z.int().min(1800).max(30 * 86400) }),
+  z.strictObject({ kind: z.literal("cron"), expr: cronExprSchema, timezone: localTime.timezone }),
 ]);
 export type MainCheckinScheduleSpec = z.infer<typeof MainCheckinScheduleSpecSchema>;
 

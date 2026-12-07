@@ -21,7 +21,7 @@ This service exchanges short-lived ICE connection setup frames only. It never re
 | `SIGNAL_ACTIVE_SEAL_KID` | Optional key ID selected for newly sealed tokens during key rotation. |
 | `ATTEST_MODE` | `strict` (default, required for production) or `secret` (local/CI only, requires `SIGNAL_REGISTER_SECRET`). |
 | `ALLOW_SANDBOX_ATTEST` | `true` or `false` (default `false`; `wrangler.toml` enables `true` for TestFlight/dev rollout with <= 24h sandbox token TTL). |
-| `REQUIRE_HUB_WS_PROOF` | Optional `true`/`false` (default `false`); when `true`, Hub WS connections must include a valid Ed25519 `X-Kulo-Hub-Proof` header. |
+| `REQUIRE_HUB_WS_PROOF` | Optional `true`/`false` (default `true`); when `true`, Hub WS connections must include a valid, single-use Ed25519 `X-Kulo-Hub-Proof` header. |
 | `PLAY_INTEGRITY_CERT_DIGESTS` | Comma-separated SHA-256 signing certificate digests (hex or Base64URL) accepted for Android `io.kulo.app`. |
 | `PLAY_INTEGRITY_PUBLIC_KEYS` | Optional JSON JWK set (`ES256`/`RS256`) for verifying signed Play Integrity JWS tokens. |
 | `SIGNAL_ICE_SERVERS_JSON` | Optional JSON array of standard `RTCIceServer` objects (`urls`, `username?`, `credential?`, `expiresAt?`). Defaults to Cloudflare public STUN (`stun:stun.cloudflare.com:3478`, `stun:stun.cloudflare.com:53`). |

@@ -16,7 +16,7 @@ import {
 } from "./action-confirmations.js";
 import { sha256 as previewHash } from "./capability-helpers.js";
 import type { KuloCapabilities } from "./capabilities.js";
-import { submitAutomaticChatInput } from "./chat-control.js";
+import { submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { KuloConnections } from "./connections.js";
 import { compact } from "./core/validation.js";
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
@@ -39,6 +39,7 @@ export interface HubComputerRuntimeDeps {
   reconfigureConversations: (context: Context) => Promise<void>;
   stopTicket: (ticketId: string, reason: string, context: Context, commandId: string) => Promise<unknown>;
   steerTicket: (params: { ticketId: string; commandId: string; text: string }, context: Context) => Promise<unknown>;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<unknown> | void;
 }
 
 type ToolKind = ComputerUseTool;
@@ -457,12 +458,16 @@ export class HubComputerController {
       const conv = wasPending && pending && wakeConvId !== undefined ? await rt.harness.conversation(wakeConvId as ConversationId, context) : undefined;
       if (conv && pending) {
         const note = manualInstruction?.trim() ? rt.connectionManager.redact(manualInstruction.trim()) : undefined;
-        await rt.harness.commit((tx) => submitAutomaticChatInput(tx, conv, {
+        const submitted = await rt.harness.commit((tx) => submitAutomaticChatInputWithMeta(tx, conv, {
           type: "input", requestId: `computer-handoff:${pending.id}:${action}`,
           content: formatComputerHandoffResumePrompt({ action, target: tool, reason: active?.reason ?? "人工接管操作", manualInstruction: note }),
           entry: { kind: CoordinatorEventEntry.kind, data: { eventKind: "user_task_instruction", createdAt: Date.now() } as unknown as JsonObject },
         }), context);
-        rt.runtimeGates.resumeIfNotRecovering();
+        if (submitted.acpRelay && rt.onAcpMainBrainRelay) {
+          await Promise.resolve(rt.onAcpMainBrainRelay(submitted.acpRelay, context)).catch(() => {});
+        } else {
+          rt.runtimeGates.resumeIfNotRecovering();
+        }
       }
       return { ok: true, status: action };
     }

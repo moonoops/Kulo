@@ -248,6 +248,6 @@ export const createAndroidToolsExtension = (opts: AndroidToolsOptions) => define
 });
 
 const deferredTier = (name: string, tools: readonly string[]) =>
-  defineExtension({ name, wraps: tools.map((tool) => ({ tool, wrap: (r: ToolRegistration): ToolRegistration => ({ ...r, deferred: true }) })) });
+  defineExtension({ name, wraps: tools.map((tool) => ({ kind: "tool" as const, tool, wrap: (r: ToolRegistration): ToolRegistration => ({ ...r, deferred: true }) })) });
 export const createComputerMixedAndroidTierExtension = () => deferredTier("kulo-computer-mixed-android-tier", ANDROID_INITIAL_TOOLS);
 export const createReadOnlyAndroidTierExtension = () => deferredTier("kulo-readonly-android-tier", ANDROID_INITIAL_ACTION_TOOLS);

@@ -222,7 +222,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
       await this.#configureConv(conv, context, false, BG);
       await this.#commitDoc(async (s, tx) => {
         const settings = await tx.doc(KuloSettingsDoc);
-        await conv.submit(tx, { type: "input", content: prepared.content, entry, whenBusy: "reject", ...(requestId ? { requestId } : {}) });
+        await conv.admit(tx, { type: "input", content: prepared.content, entry, whenBusy: "reject", ...(requestId ? { requestId } : {}) });
         Object.assign(s, { turnContext: cp(context), observedRevisions: cp(settings.revisions) });
         delete s.observedWorkspace;
         const hist = s.conversations![String(conv.id)]!;

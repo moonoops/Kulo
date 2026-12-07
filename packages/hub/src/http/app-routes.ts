@@ -199,10 +199,16 @@ const router = createHubRouter<Ctx>([
   mc("POST", "/test", [...MC_KEYS, "modelId", "commandId"], (m, b, c) => m.test(b as never, c.signal)),
   mc("POST", "/save", [...MC_KEYS, "commandId"], (m, b) => m.save(b as never)),
   ["GET", "/api/skills", (c) => c.hub.skills.snapshot()],
-  ["POST", "/api/skills/import", (c) => c.hub.skills.manage(compact({
-    action: "import" as const, source: reqStr(c.body.source, c.err, 4096),
-    expectedRevision: reqInt(c.body.expectedRevision, c.err), commandId: reqStr(c.body.commandId, c.err), audiences: c.body.audiences as never,
-  })), { keys: ["source", ...REV_CMD, "audiences"], err: skillErr("导入技能参数无效。") }],
+  ["POST", "/api/skills/import", (c) => {
+    assertHttpSameOrigin(c, { code: "skill_origin_required", message: "请在 Kulo 中导入技能。" });
+    if (!c.authority.hasOwnerHubControl || c.authority.isSshPrincipal) {
+      throw new SkillError(403, "skill_owner_required", "仅主人设备控制台可导入技能。");
+    }
+    return c.hub.skills.manage(compact({
+      action: "import" as const, source: reqStr(c.body.source, c.err, 4096),
+      expectedRevision: reqInt(c.body.expectedRevision, c.err), commandId: reqStr(c.body.commandId, c.err), audiences: c.body.audiences as never,
+    }));
+  }, { keys: ["source", ...REV_CMD, "audiences"], err: skillErr("导入技能参数无效。") }],
   [["PATCH", "DELETE"], /^\/api\/skills\/(?!import$)([^/]+)$/, async (c) => {
     const editing = c.req.method === "PATCH";
     const bad = skillErr("技能操作参数无效。");

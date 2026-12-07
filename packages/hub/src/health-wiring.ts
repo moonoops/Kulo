@@ -17,6 +17,7 @@ import {
 import { XunjiConnector, type XunjiConnectorOptions, type XunjiSyncStateRecord } from "./connectors/xunji-connector.js";
 import { isRecord } from "./core/validation.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
+import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import { createMainCheckinScheduler, KuloMainCheckinsDoc } from "./main-checkin-scheduler.js";
 import { createMainCheckinToolsExtension } from "./tools-assistant.js";
@@ -131,6 +132,7 @@ interface HubHealthExtensionDeps {
   getRuntimeGates(): Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive" | "resumeIfNotRecovering"> | undefined;
   queueChat<T>(topicId: string, work: () => Promise<T>): Promise<T>;
   resolveWatchedTopic(topicId: string, ctx: Context): Promise<{ conversation: { id: ConversationId } }>;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<unknown> | void;
   redact(text: string): string;
 }
 
@@ -145,6 +147,7 @@ export function createHubHealthExtensions(deps: HubHealthExtensionDeps) {
       if (Number((await deps.resolveWatchedTopic(topicId, ctx)).conversation.id) !== boundId) throw new Error("The check-in topic binding changed.");
     },
     resumeIfNotRecovering: () => deps.getRuntimeGates()?.resumeIfNotRecovering(),
+    onAcpMainBrainRelay: deps.onAcpMainBrainRelay,
   });
   const orchestratorExtensions = [
     createHealthToolsExtension(deps.getAppleHealth), createHealthWriteToolsExtension(deps.getAppleHealth, deps.redact),

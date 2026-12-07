@@ -3,7 +3,7 @@ import { defineTask, ROOT_CONVERSATION_ID, type TaskRuntime } from "@earendil-wo
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { evaluateInlineClaim } from "./android-delivery.js";
-import { submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
+import { isAcpMainBrainConversationInTx, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
 import { escapeXmlContent, formatWorkerInitialPrompt, reconcileConsumedResumeState, type MaterializedExternalAttachment } from "./prompts/worker.js";
@@ -58,7 +58,11 @@ export interface WorkerTicketTaskDependencies {
   inspectBuiltInStagedDiff?: TAsync<P.StagedWorkspaceDiffSummary | undefined>;
   discardBuiltInStagedWorkspace?: TAsync<void>;
   onOriginConversationRelayed?: (originConversationId: number, context: Context) => Promise<void>;
-  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<void> | void;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<unknown> | void;
+  onAcpExternalPermission?: (
+    item: { ticketId: string; runEpoch: number; permissionId: string; conversationId: number; relay?: AcpMainBrainRelayDispatch },
+    context: Context,
+  ) => Promise<void> | void;
   onExternalAgentQuota?: (binding: P.ExternalAgentBinding, quota: P.ExternalAgentQuotaProbeResult) => void;
   onExternalTelemetry?: (telemetry: ES.ExternalTicketTelemetry) => void;
   getWorkerModelContext?: (ticket: RO) => {
@@ -534,10 +538,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             const sources = selectCitedSources([report.summary, report.deliverable ?? ""].join("\n"), availableSources);
             const searchSuggestions = sources.length
               ? [...new Set(evidence.flatMap((d) => (typeof d?.searchSuggestions === "string" && d.searchSuggestions.length <= 24_000 ? [d.searchSuggestions] : [])))].slice(-3) : [];
-            const relayText = formatWorkerRelayMessage(compact({
-              ticketId, title, role, boardId, reviewTicketId, report,
-              stagedLines: stagedDiff ? formatStagedDiffRelayLines(stagedDiff) : [], sources, uncertainReason, hasNativeSession,
-            }));
+            const stagedLines = stagedDiff ? formatStagedDiffRelayLines(stagedDiff) : [];
             const eventTools = ES.resolveRelayEventTools(stagedDiff, boardId, report);
             if (deps.onOriginConversationRelayed) {
               await deps.onOriginConversationRelayed(Number(targetConv.id), ctx).catch(() => {});
@@ -557,7 +558,12 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
                 }
                 cur.deliveryClaim = "escalated";
               }
-              if (eventTools.length) await injectEventToolsInTx(tx, targetConv.id, eventTools);
+              const isAcpOrigin = await isAcpMainBrainConversationInTx(tx, Number(targetConv.id));
+              if (!isAcpOrigin && eventTools.length) await injectEventToolsInTx(tx, targetConv.id, eventTools);
+              const relayText = formatWorkerRelayMessage(compact({
+                ticketId, title, role, boardId, reviewTicketId, report, stagedLines, sources, uncertainReason, hasNativeSession,
+                acpMainBrain: isAcpOrigin,
+              }));
               const submitted = await submitAutomaticChatInputWithMeta(tx, targetConv, {
                 type: "input", content: relayText, whenBusy: "followUp", requestId: `kulo:relay:${ticketId}:${runEpoch}`,
                 entry: {

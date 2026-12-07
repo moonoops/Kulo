@@ -236,10 +236,22 @@ function sourceError(err: unknown, remote: boolean): SkillSourceError {
   );
 }
 
+const gitConfigQuote = (v: string): string => `"${v.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`;
+
 function remoteEnv(work: string): NodeJS.ProcessEnv {
   for (const d of ["tmp", "home", "hooks", "templates", "xdg-config", "xdg-cache", "xdg-state"]) mkdirPrivateSync(path.join(work, d));
   const cfgPath = path.join(work, "gitconfig");
-  fs.writeFileSync(cfgPath, "", { mode: 0o600, flag: "wx" });
+  // Keep core.hooksPath/core.fsmonitor/init.templateDir in our isolated GIT_CONFIG_GLOBAL file
+  // because simple-git>=3.36 rejects those keys when passed via GIT_CONFIG_KEY_* env vars.
+  const cfgBody = [
+    "[core]",
+    `\thooksPath = ${gitConfigQuote(path.join(work, "hooks"))}`,
+    "\tfsmonitor = false",
+    "[init]",
+    `\ttemplateDir = ${gitConfigQuote(path.join(work, "templates"))}`,
+    "",
+  ].join("\n");
+  fs.writeFileSync(cfgPath, cfgBody, { mode: 0o600, flag: "wx" });
   return buildIsolatedToolEnv(process.env, path.join(work, "home"), {
     tmp: path.join(work, "tmp"),
     extra: {
@@ -248,9 +260,8 @@ function remoteEnv(work: string): NodeJS.ProcessEnv {
       DISABLE_TELEMETRY: "1", DO_NOT_TRACK: "1",
     },
     gitConfigEntries: [
-      ["core.hooksPath", path.join(work, "hooks")], ["submodule.active", `kulo-${randomBytes(20).toString("hex")}`],
+      ["submodule.active", `kulo-${randomBytes(20).toString("hex")}`],
       ["protocol.file.allow", "never"], ["protocol.ext.allow", "never"],
-      ["init.templateDir", path.join(work, "templates")], ["core.fsmonitor", "false"],
     ],
   });
 }

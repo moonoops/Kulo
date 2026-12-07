@@ -15,6 +15,8 @@ export const PUSH_RELAY_ATTEST_BODY_LIMIT = 96 * 1024;
 export const MAX_RELAY_ENC_CT_DECODED_BYTES = 2700;
 export const APNS_MAX_PAYLOAD_BYTES = 4096;
 export const PUSH_RELAY_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+export const PUSH_RELAY_SANDBOX_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+export const pushRelayTokenTtlForEnv = (env: E.EdgeEnv) => (env === "sandbox" ? PUSH_RELAY_SANDBOX_TOKEN_TTL_MS : PUSH_RELAY_TOKEN_TTL_MS);
 export const fitsApnsPayloadBudget = (payload: object | string) =>
   E.utf8Encode(typeof payload === "string" ? payload : JSON.stringify(payload)).byteLength <= APNS_MAX_PAYLOAD_BYTES;
 
@@ -111,7 +113,7 @@ export async function issueSealedRelayGrant(
 ): Promise<PushRelayAttestResponse> {
   const { kind, apnsToken, env, bundleId, platform } = reg;
   const deviceHash = await deriveDeviceHash(reg.keyId);
-  const expiresAt = now + PUSH_RELAY_TOKEN_TTL_MS;
+  const expiresAt = now + pushRelayTokenTtlForEnv(env);
   const relayToken = await sealRelayToken(ring, {
     v: 1, kind, apnsToken, env, bundleId, platform, deviceHash, grantGeneration, iat: now, exp: expiresAt,
   }, now);

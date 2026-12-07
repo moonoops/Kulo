@@ -12,7 +12,7 @@ import {
   inspectSensitiveText, isVerifiedImageBinaryPayload, isVerifiedImageContainerValue, isVisionImageMime,
   mayContainDeviceInvitation, redactDeviceInvitationText,
 } from "@kulo/protocol";
-import { createRedactedBeforeCompact, type CompactionHookInput } from "./compaction-redaction.js";
+import { createRedactedBeforeCompact, type CompactionDecision, type CompactionHookInput } from "./compaction-redaction.js";
 import { invalidateDeviceInvitationSearchIndex } from "./conversation-history.js";
 import { SerialQueue } from "./core/json-store.js";
 import { isRecord } from "./core/validation.js";
@@ -308,15 +308,18 @@ export function wrapRedactedStorage(storage: Storage, redact: (text: string) => 
     if (clean.length > DOC_CACHE_MAX) cache.delete(clean[0]![0]);
   };
   const commit: Storage["commit"] = (batches, receive, context) => queue.run(async () => {
-    const staged = new Map<DocumentId, CachedDoc | null>();
-    const peek = (id: DocumentId): CachedDoc | undefined => (staged.has(id) ? (staged.get(id) ?? undefined) : cache.get(id));
+    const loaded = new Map<DocumentId, CachedDoc>();
+    const working = new Map<DocumentId, CachedDoc | null>();
+    const afterBatch: Array<Map<DocumentId, CachedDoc | null>> = [];
+    const peek = (id: DocumentId): CachedDoc | undefined =>
+      (working.has(id) ? (working.get(id) ?? undefined) : (cache.get(id) ?? loaded.get(id)));
     const load = async (id: DocumentId): Promise<CachedDoc> => {
       const hit = peek(id);
       if (hit) return hit;
       const stored = await storage.document(id, "current", context);
       if (!stored) throw new Error("Conversation document is unavailable");
       const entry: CachedDoc = { kind: stored.record.kind, value: await unsealIfSettings(sealer, stored.record.kind, stored.value), raw: false };
-      staged.set(id, entry);
+      loaded.set(id, entry);
       return entry;
     };
     const safeBatches: StorageWrite[][] = [];
@@ -328,10 +331,10 @@ export function wrapRedactedStorage(storage: Storage, redact: (text: string) => 
           const src = mem ? undefined : await storage.document(write.source.id, write.source.at, context);
           const val = mem?.value ?? (src && await unsealIfSettings(sealer, src.record.kind, src.value));
           if (!val) throw new Error("Conversation document copy is unavailable");
-          staged.set(write.record.id, { kind: write.record.kind, value: val, raw: Boolean(mem?.raw) });
+          working.set(write.record.id, { kind: write.record.kind, value: val, raw: Boolean(mem?.raw) });
           safeBatch.push(write);
         } else if (write.type === "document.retire") {
-          staged.set(write.id, null);
+          working.set(write.id, null);
           safeBatch.push(write);
         } else if (write.type === "document.create" || write.type === "document.change") {
           const id = write.type === "document.create" ? write.record.id : write.id;
@@ -340,12 +343,12 @@ export function wrapRedactedStorage(storage: Storage, redact: (text: string) => 
           const val = write.content.kind === "base" ? write.content.value : applyImmutable(prev!.value, write.content.ops);
           if (isTranscriptDoc(kind)) {
             const { value: sanitized, changed } = redactCredentialDataTracked(val, redact, { nativeContent: kind === "pi.live" ? "live" : "records", isKnownSecret: options.isKnownSecret });
-            staged.set(id, { kind, value: val, raw: changed });
+            working.set(id, { kind, value: val, raw: changed });
             safeBatch.push(changed || (Boolean(prev?.raw) && write.content.kind === "delta") ? { ...write, content: { kind: "base", version: write.content.version, value: sanitized } } : write);
           } else {
             const sealed = sealer && kind === "kulo.settings" ? await sealer(val, true) : val;
             if (redactCredentialDataTracked(sealed, redact, { preserveSealedReferences: Boolean(sealer) }).changed) throw documentLeak();
-            staged.set(id, { kind, value: val, raw: false });
+            working.set(id, { kind, value: val, raw: false });
             safeBatch.push(sealed === val ? write : { ...write, content: { kind: "base", version: write.content.version, value: sealed } });
           }
         } else {
@@ -353,15 +356,18 @@ export function wrapRedactedStorage(storage: Storage, redact: (text: string) => 
         }
       }
       safeBatches.push(safeBatch);
+      afterBatch.push(new Map(working));
     }
     const result = await storage.commit(safeBatches, receive, context);
-    for (const [id, doc] of staged) {
-      if (doc === null) cache.delete(id);
-      else putCache(id, doc);
+    if (result.stored > 0 && afterBatch.length > 0) {
+      for (const [id, doc] of afterBatch[Math.min(result.stored, afterBatch.length) - 1]!) {
+        if (doc === null) cache.delete(id);
+        else putCache(id, doc);
+      }
+      try {
+        options.onCommit?.();
+      } catch { /* best-effort */ }
     }
-    try {
-      options.onCommit?.();
-    } catch { /* best-effort */ }
     return result;
   });
 
@@ -398,7 +404,7 @@ export function createCredentialRedactionExtension(
     getRedactionRevision?: () => number;
     onCompactionDeclined?: (conversationId: number, reasonCode: "unredacted_in_memory_secret") => void;
     redactedCompactionTask?: AnyTask;
-    summarizeRedacted?: (input: CompactionHookInput, api: HookApi, context: Context) => Promise<{ summary: string } | { decline: true }>;
+    summarizeRedacted?: (input: CompactionHookInput, api: HookApi, context: Context) => Promise<CompactionDecision>;
   } = {},
 ) {
   const redactMessages = <T>(messages: T): T => redactCredentialData(messages, redact, { nativeContent: "messages", isKnownSecret: options.isKnownSecret });

@@ -378,15 +378,24 @@ export function buildWorkerSandboxProfile(options: {
   ].join("\n");
 }
 
+const HOST_MAINTENANCE_WRITE_DENIED_SUBPATHS = ["Library/LaunchAgents"] as const;
+const HOST_MAINTENANCE_WRITE_DENIED_FILES = [
+  ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".profile",
+] as const;
+
 /** Credential-isolated Seatbelt profile for user-approved host maintenance. */
 export function buildHostMaintenanceSandboxProfile(options: {
   protectedPaths: readonly string[]; sandboxIdentity?: { marker: string; negative: string };
 }): string {
   const homePaths = getCanonicalHomePaths();
   const protectedPaths = resolveProtected(homePaths, options.protectedPaths);
+  const deniedDirs = HOST_MAINTENANCE_WRITE_DENIED_SUBPATHS.map((rel) => canonicalExecutionPath(path.join(homePaths.home, rel)));
+  const deniedFiles = HOST_MAINTENANCE_WRITE_DENIED_FILES.map((rel) => canonicalExecutionPath(path.join(homePaths.home, rel)));
   return [
     ...SEATBELT_HEADER, ...SEATBELT_PROC_INFO,
     ...protectedPaths.map((e) => `(deny file-read* file-write* (subpath ${quoted(e)}))`),
+    ...deniedDirs.map((e) => `(deny file-write* (subpath ${quoted(e)}))`),
+    ...deniedFiles.map((e) => `(deny file-write* (literal ${quoted(e)}))`),
     ...seatbeltCommonTail(homePaths, collectAncestors(protectedPaths), options.sandboxIdentity),
   ].join("\n");
 }

@@ -3,7 +3,7 @@ import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import { defineExtension, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Storage } from "@earendil-works/pi-durable";
 import { FileError } from "@earendil-works/pi-durable/env";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
-import { createCodingTools, createReadTool } from "@earendil-works/pi-durable/tools";
+import { createCodingTools, createReadTool, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { resolveAndroidToolAssets } from "../android-delivery.js";
@@ -107,7 +107,7 @@ export interface HubEventListener {
 export interface BuildHubExtensionsParams {
   config: KuloHubConfig; mainWorkspaceDir: string; envManager: EnvManager;
   uploads: KuloUploadStore; connectionManager: KuloConnections; settingsStore: LiveSettingsStore;
-  images: Awaited<ReturnType<typeof import("@earendil-works/pi-durable/images/node").createNodePhotonImages>>;
+  images: ImageProcessor;
   orchestratorBrowserIdleMs: number; getHost: () => HubRuntime | null;
 }
 
@@ -378,7 +378,23 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onTicketSettled: async (tid) => void (await gh()?._onTicketSettled(tid)),
     onInlineCandidateSettled: (tid) => gh()?._rt.inlineWaiters.notify(tid),
     onOriginConversationRelayed: async (cid, ctx) => void (await gh()?._rt.topics.ensureTopicWatchedByConversation(cid, ctx)),
-    onAcpMainBrainRelay: async (relay, ctx) => void (await gh()?._rt.mainBrain?.runner.enqueueRelay(relay, ctx)),
+    onAcpMainBrainRelay: async (relay, ctx) => {
+      const host = gh();
+      if (!host) return;
+      await host._rt.topics?.ensureTopicWatchedByConversation(relay.conversationId, ctx).catch(() => {});
+      await host._rt.mainBrain?.runner.enqueueRelay(relay, ctx);
+    },
+    onAcpExternalPermission: async (item, ctx) => {
+      const host = gh();
+      if (!host) return;
+      const fallback = () => void C.ensureExternalPermissionUserFallback(host, item, BG).catch(() => {});
+      const turn = item.relay ? await host._rt.mainBrain?.runner.enqueueRelay(item.relay, ctx).catch(() => undefined) : undefined;
+      if (!turn) {
+        await C.ensureExternalPermissionUserFallback(host, item, BG).catch(() => {});
+        return;
+      }
+      void turn.done.finally(fallback);
+    },
     onExternalAgentQuota: (b, q) => gh()?.externalClientQuotas.ingestPassiveQuota(b, q),
     onExternalTelemetry: (t) => gh()?._onExternalTelemetry(t),
     getWorkerModelContext: (tk) => {
@@ -570,6 +586,12 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const healthWiring = createHubHealthExtensions({
     getAppleHealth: () => h().appleHealth, getHarness: () => h().harness, getRuntimeGates: () => gh()?._rt.runtimeGates,
     redact, queueChat: (tid, work) => hr().delivery.queueChat(tid, work), resolveWatchedTopic: (tid, ctx) => hr().topics.resolveWatchedTopic(tid, ctx),
+    onAcpMainBrainRelay: async (relay, ctx) => {
+      const host = gh();
+      if (!host) return;
+      await host._rt.topics?.ensureTopicWatchedByConversation(relay.conversationId, ctx);
+      return host._rt.mainBrain?.runner.enqueueRelay(relay, ctx);
+    },
   });
   const assistantToolsExt = createAssistantToolsExtension(() => {
     const host = h();

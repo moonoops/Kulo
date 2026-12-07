@@ -88,7 +88,7 @@ async function writeFlowMediaFile(
   }
 }
 
-/** Pinned to agent-browser 0.43.0 newline-JSON daemon protocol (one socket per request, no respawn). */
+/** Pinned to agent-browser 0.45.0 newline-JSON daemon protocol (one socket per request, no respawn). */
 export async function openMainChromeAgentBrowser(
   rootDir: string, signal?: AbortSignal, runner: AgentCliRunner = runAgentCli,
 ): Promise<MainChromeAgentBrowserConnection> {
@@ -103,7 +103,7 @@ export async function openMainChromeAgentBrowser(
   const identity = (): boolean => {
     try {
       const cur = Number(sidecar(".pid"));
-      if (!Number.isSafeInteger(cur) || cur < 1 || (pid !== undefined && cur !== pid) || sidecar(".version") !== "0.43.0") return false;
+      if (!Number.isSafeInteger(cur) || cur < 1 || (pid !== undefined && cur !== pid) || sidecar(".version") !== "0.45.0") return false;
       process.kill(cur, 0); pid ??= cur; return true;
     } catch { return false; }
   };

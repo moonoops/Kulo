@@ -75,6 +75,7 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
   const redactErr = (e: unknown) => toolErrorResult(d.redact(e instanceof Error ? e.message : String(e)));
 
   const wrapTool = (name: "read" | "write" | "edit" | "bash") => ({
+    kind: "tool" as const,
     tool: name,
     wrap: (tool: ToolRegistration): ToolRegistration => ({
       ...tool,

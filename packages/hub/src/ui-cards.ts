@@ -95,6 +95,7 @@ function normalize(i: P.UiCardInput, id: string): Pick<Card, "title" | "spec" | 
 }
 export interface UiSubmitOptions {
   beforeConversationSubmit?: (tx: Tx, c: { card: Card; action: P.UiActionDefinition; values: P.UiValues }) => Promise<{ resultSummary?: string; systemEffect?: JsonObject } | void>;
+  afterSubmitBeforeAcpTurn?: (receipt: P.UiActionReceipt) => Promise<void>;
 }
 export interface AcpMainBrainCardTurnInput {
   topicId: string; conversationId: number; inputEntryId?: number; promptText: string; requestId?: string; whenBusy?: "steer" | "followUp"; receivedAt?: number;
@@ -222,7 +223,7 @@ export class KuloUiCards {
       const reqId = `kulo:ui-action:${cid}:${commandId}`;
       const at = Date.now();
       const entry = { kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text, attachments: [], ...(isAcp ? { requestId: reqId, createdAt: at } : {}) } };
-      const subId = await conv.submit(tx, isAcp
+      const subId = await conv.admit(tx, isAcp
         ? { type: "write", requestId: reqId, entry: { ...entry, model: [{ role: "user", content: text, timestamp: at }] } }
         : { type: "input", content: text, whenBusy: "followUp", entry });
       const receipt: P.UiActionReceipt = { commandId, cardId, revision: card.revision, status: card.status, card: clone(card) };
@@ -235,6 +236,7 @@ export class KuloUiCards {
     });
     if (!out.ok) fail(out.error.code, out.error.message, out.error.status, out.error.card);
     if (chg && out.receipt.card) await this.#h.onChange?.(clone(out.receipt.card));
+    if (opts?.afterSubmitBeforeAcpTurn) await opts.afterSubmitBeforeAcpTurn(clone(out.receipt));
     if (acp) {
       const rec = await (await this.#h.harness.submission(acp.subId, BG))?.status(BG);
       this.#h.onAcpMainBrainCardTurn?.(compact({

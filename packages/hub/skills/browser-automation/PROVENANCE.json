@@ -1,25 +1,25 @@
 {
   "schemaVersion": 1,
   "repository": "vercel-labs/agent-browser",
-  "ref": "1cc19526f3641c8543d55aa6700e7c55b37ac356",
-  "version": "0.43.0",
+  "ref": "f0a98351ec920bd826b22c98dacf8414f04b9832",
+  "version": "0.45.0",
   "sourcePath": "skill-data/core",
   "license": "Apache-2.0",
-  "sourceUrl": "https://github.com/vercel-labs/agent-browser/tree/1cc19526f3641c8543d55aa6700e7c55b37ac356/skill-data/core",
+  "sourceUrl": "https://github.com/vercel-labs/agent-browser/tree/f0a98351ec920bd826b22c98dacf8414f04b9832/skill-data/core",
   "installer": {
     "package": "skills",
-    "version": "1.9.0",
+    "version": "1.10.1",
     "mode": "copy",
     "telemetry": false
   },
   "files": {
     "upstream/references/snapshot-refs.md": {
-      "sha256": "f3e06f679ebab377c091f0509d0dd52958376b9c06cee3a55ac0be96be12ec65",
-      "bytes": 7191
+      "sha256": "796216c8282732a0abd0fa8d7f6cda0a76114bf0a06888f42e19f714d9762495",
+      "bytes": 7945
     },
     "upstream/references/trust-boundaries.md": {
-      "sha256": "99046d95b7286c7eb27e7626272945eb7f1b04ee7d0f2f9d471e1ed22f235679",
-      "bytes": 6881
+      "sha256": "e13f8b5d9c79ebce807774b49d962e660da012496704269a64f08db87778ae9e",
+      "bytes": 7673
     }
   },
   "modifications": "Retains only upstream reference files aligned with Kulo's controlled kulo_browser tool surface (snapshot-refs and trust-boundaries). Unsupported CLI command guides, executable scripts, and templates are omitted.",

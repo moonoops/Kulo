@@ -7,13 +7,14 @@ const EXPLICIT_SENDER: readonly RegExp[] = [
   /这台(?:电脑|设备|机器|笔记本)|我(?:的)?(?:电脑|笔记本|机器)|我电脑上|当前(?:电脑|设备|机器)/,
   /\b(?:this|my)\s+(?:computer|machine|laptop|mac|pc|device)\b/i,
 ];
+const USER_ONLY_SENDER_LOCAL: readonly RegExp[] = [/本机/];
 const SENDER_LOCAL: readonly RegExp[] = [
   /(?:^|[\s"'`(])~[/\\]/, /(?:^|[\s"'`(])\/(?:Users|home|Volumes|mnt)\//i, /(?:^|[\s"'`(])[A-Za-z]:[\\/]/,
   /\blocalhost\b|\b127\.0\.0\.1\b|\b0\.0\.0\.0\b/i,
   /(?:localhost|127\.0\.0\.1|::1|\[::1\]):\d{2,5}\b|(?:^|[\s"'`(]):\d{4,5}\b/i,
   /本地\s*端口|localhost\s*端口|本地服务/i,
   /桌面|\bDesktop\b|下载(?:文件夹|目录|里|中)?|\bDownloads\b|文稿|\bDocuments\b|剪贴板|\bclipboard\b/i,
-  /本机|这台电脑|这台设备|我电脑上|我的电脑|当前电脑|本地文件|本地目录|当前打开的页面|当前浏览器|当前窗口/i,
+  /这台电脑|这台设备|我电脑上|我的电脑|当前电脑|本地文件|本地目录|当前打开的页面|当前浏览器|当前窗口/i,
   /\b(?:(?:this|my)\s+(?:computer|machine|laptop|mac|pc)|local\s+(?:files?|directory|folder|disk|browser|port)|open\s+(?:tab|page|window))\b/i,
 ];
 
@@ -68,6 +69,7 @@ export function hasWorkerIsolation(d: P.EnvNodeDescriptor | undefined) {
 }
 
 export function detectSenderLocalSignals(i: { userMessage?: string; goal?: string; scope?: string; senderRootDir?: string }) {
+  if (i.userMessage?.trim() && USER_ONLY_SENDER_LOCAL.some((re) => re.test(i.userMessage!))) return true;
   const s = [i.userMessage, i.goal, i.scope].filter(Boolean).join("\n");
   return Boolean(s.trim() && ((i.senderRootDir && i.senderRootDir.length >= 4 && s.includes(i.senderRootDir)) || SENDER_LOCAL.some((re) => re.test(s))));
 }

@@ -7,12 +7,13 @@ import {
 } from "@earendil-works/pi-durable";
 import {
   buildMainCheckinOccurrenceKey, escapeUntrustedText, MainCheckinCreateInputSchema,
-  MainCheckinSchema, MainCheckinUpdateInputSchema, safeJsonForXmlTag,
+  MainCheckinSchema, MainCheckinUpdateInputSchema, parseMainCheckinCronExpr, safeJsonForXmlTag,
   type MainCheckin, type MainCheckinCreateInput, type MainCheckinDomain, type MainCheckinOutcome,
   type MainCheckinPausedReason, type MainCheckinScheduleSpec, type MainCheckinUpdateInput,
 } from "@kulo/protocol";
 import { computeQuietHoursEndAfter, submitWakeOrContextOnly } from "./assistant-proactive.js";
 import { AssistantDoc, isAssistantSourceEnabled } from "./assistant-state.js";
+import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 
 export const MAIN_CHECKIN_TASK_NAME = "kulo.main_checkin";
@@ -36,6 +37,7 @@ interface SchedulerHost {
   queueChat?<T>(topicId: string, fn: () => Promise<T>): Promise<T>;
   ensureConversationWatched?(topicId: string, boundConvId: number, ctx: Context): void | Promise<void>;
   resumeIfNotRecovering?(): void; onCheckinsChanged?(): void;
+  onAcpMainBrainRelay?(relay: AcpMainBrainRelayDispatch, ctx: Context): Promise<unknown> | void;
 }
 
 const completed = () => ({ status: "terminal", outcome: { status: "completed", result: null } } as const);
@@ -65,6 +67,26 @@ export function computeNextMainCheckinRunAt(schedule: MainCheckinScheduleSpec, a
     hour: "2-digit", minute: "2-digit", second: "2-digit",
   });
   const today = Math.floor(wallStamp(fmt, afterMs) / DAY_MS) * DAY_MS;
+  if (schedule.kind === "cron") {
+    const parsed = parseMainCheckinCronExpr(schedule.expr);
+    if (!parsed) throw new RangeError("Invalid cron check-in expression.");
+    const domSet = new Set(parsed.daysOfMonth), monSet = new Set(parsed.months), dowSet = new Set(parsed.daysOfWeek);
+    for (let offset = 0; offset <= 1466; offset++) {
+      const day = today + offset * DAY_MS;
+      const dt = new Date(day);
+      if (!monSet.has(dt.getUTCMonth() + 1)) continue;
+      const domOk = domSet.has(dt.getUTCDate()), dowOk = dowSet.has(dt.getUTCDay());
+      const dayOk = parsed.domWildcard && parsed.dowWildcard ? true : parsed.domWildcard ? dowOk : parsed.dowWildcard ? domOk : domOk || dowOk;
+      if (!dayOk) continue;
+      for (const hour of parsed.hours) {
+        for (const minute of parsed.minutes) {
+          const ms = firstWallInstant(fmt, day + (hour * 60 + minute) * 60_000);
+          if (ms > afterMs) return ms;
+        }
+      }
+    }
+    throw new RangeError("The cron check-in schedule has no upcoming run.");
+  }
   for (let day = today; day <= today + 7 * DAY_MS; day += DAY_MS) {
     if (schedule.kind === "weekly" && !schedule.daysOfWeek.includes(new Date(day).getUTCDay())) continue;
     const ms = firstWallInstant(fmt, day + (schedule.hour * 60 + schedule.minute) * 60_000);
@@ -230,6 +252,7 @@ export class MainCheckinScheduler {
   async #wait(task: RunningTask<TaskInput, TaskCp, null>, rt: TaskRuntime<TaskInput, TaskCp, null, object>, ctx: Context) {
     const cp = task.state.checkpoint, { scheduledAtMs } = cp;
     let target: Binding | undefined, changed = false, delivered = false;
+    let acpRelay: AcpMainBrainRelayDispatch | undefined;
     type Prep = { status: "ready"; conversation?: ConversationHandle } | { status: "binding_changed" } | { status: "watch_failed"; error: unknown };
 
     const admit = (prep?: Prep) => rt.commit(async (tx) => {
@@ -282,13 +305,14 @@ export class MainCheckinScheduler {
         ...(health ? ["Read current data with the read-only kulo_apple_health tool before evaluating."] : []),
         "If nothing warrants notifying the owner, reply only [COORDINATOR_OK] silently.",
       ].join("\n");
-      const { submissionId } = await submitWakeOrContextOnly(tx, prep.conversation, state, {
-        requestId: `kulo:main-checkin:${key}`, content,
+      const submitted = await submitWakeOrContextOnly(tx, prep.conversation, state, {
+        requestId: `kulo:main-checkin:${key}`, content, now,
         preloadTools: health ? ["kulo_apple_health", "kulo_ui_diagram"] : undefined,
         entryData: { eventKind: "main_scheduled_checkin", wakeId: `checkin:${key}`, wakeUrgency: "normal", checkinId: r.id, checkinDomain: r.domain, privateContext: health, createdAt: now },
       });
       r.lastDeliveredOccurrenceKey = key;
-      delivered = submissionId !== undefined;
+      delivered = submitted.submissionId !== undefined;
+      acpRelay = submitted.acpRelay;
       return advance(delivered ? "completed" : "failed");
     }, ctx);
 
@@ -306,7 +330,11 @@ export class MainCheckinScheduler {
       };
       if (this.#host.queueChat) await this.#host.queueChat(b.topicId, prepare); else await prepare();
     }
-    if (delivered) this.#host.resumeIfNotRecovering?.();
+    if (acpRelay && this.#host.onAcpMainBrainRelay) {
+      await Promise.resolve(this.#host.onAcpMainBrainRelay(acpRelay, ctx)).catch(() => {});
+    } else if (delivered) {
+      this.#host.resumeIfNotRecovering?.();
+    }
     if (changed) this.#host.onCheckinsChanged?.();
   }
 }

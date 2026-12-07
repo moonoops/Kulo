@@ -136,7 +136,7 @@ function pinOrder(prev: readonly M.TaskRow[], want: readonly Tk[], pinned: M.IdS
 }
 
 function Foot({ tk, src, dev, dur, ended, pv }: { tk: Tk; src?: string; dev?: string; dur?: string; ended?: M.TaskEndedTimeInfo; pv?: boolean }) {
-  const lbl = M.isWaitingUser(tk) ? translate("待确认", "Needs confirmation") : M.taskStatusLabel(tk);
+  const lbl = M.isWaitingUser(tk) || M.isWaitingExternalPermissionUser(tk) ? translate("待确认", "Needs confirmation") : M.taskStatusLabel(tk);
   const tone = M.taskRailTone(tk);
   const subs = tk.subagentSummary?.running ?? 0;
   const Tag = pv ? "div" : "span";
@@ -451,14 +451,14 @@ export function relativeTime(ts: number): string {
   return hrs < 24 ? translate(`${hrs} 小时前`, `${hrs} hr ago`) : new Date(ts).toLocaleDateString(getLanguage(), { month: "numeric", day: "numeric" });
 }
 
-type TaskStatusProps = Pick<Tk, "status" | "waiting" | "cleanupPending" | "recovery" | "externalAgentKind" | "pendingWorkspaceApply">;
+type TaskStatusProps = Pick<Tk, "status" | "waiting" | "cleanupPending" | "recovery" | "externalAgentKind" | "pendingWorkspaceApply" | "pendingExternalPermission">;
 
 export function TaskStatus(props: TaskStatusProps) {
   const { t } = useI18n();
   const { status, waiting, cleanupPending, recovery, pendingWorkspaceApply } = props;
   const recovering = M.taskIsRecovering({ status, recovery });
-  const waitingUser = status === "waiting" && (waiting?.reason === "user" || waiting?.reason === "quota");
-  const tone: M.TaskTone = cleanupPending || pendingWorkspaceApply || waitingUser ? "ask" : recovering ? "run" : M.ticketTone(status);
+  const waitingUser = (status === "waiting" && (waiting?.reason === "user" || waiting?.reason === "quota")) || M.isWaitingExternalPermissionUser(props);
+  const tone: M.TaskTone = cleanupPending || pendingWorkspaceApply || waitingUser ? "ask" : recovering ? "run" : M.isWaitingExternalPermission(props) ? "wait" : M.ticketTone(status);
   const runLabel = recovering ? t("正在恢复", "Recovering") : status === "pausing" ? t("正在暂停", "Pausing") : t("运行中", "Running");
   return (
     <Chip size="sm" variant="soft" color={TONE_COLOR[tone]} className="inline-flex shrink-0 items-center gap-1.5 font-medium">

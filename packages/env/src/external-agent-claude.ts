@@ -84,11 +84,11 @@ export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
   const append = ctx.developerInstructions?.trim();
   const canUseTool: NonNullable<Options["canUseTool"]> = async (name, input, req) => {
     if (ro && (RO_DISALLOWED as readonly string[]).includes(name)) return { behavior: "deny", message: "Write tools disabled in read-only mode" };
-    const sug = req.suggestions ?? [];
+    const sug = (req.suggestions ?? []).filter((s) => !ro || (s as { type?: unknown }).type !== "setMode");
     const ch = [{ id: "allow", label: "Allow once" }, ...(sug.length ? [{ id: "allow-suggested", label: "Allow with suggested permissions" }] : []), { id: "deny", label: "Reject" }];
     const c = await ctx.permission(`claude:${req.toolUseID}`, `${name}: ${JSON.stringify(input)}`, ch);
     return c === "allow" || c === "allow-suggested"
-      ? { behavior: "allow", updatedInput: input, ...(c === "allow-suggested" ? { updatedPermissions: sug } : {}) }
+      ? { behavior: "allow", updatedInput: input, ...(c === "allow-suggested" && sug.length ? { updatedPermissions: sug } : {}) }
       : { behavior: "deny", message: "Tool request declined" };
   };
   return R.defined({
@@ -97,6 +97,7 @@ export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
     env: nativeAgentEnvironment("claude-code", { trustMode, blockedEnvNames }),
     systemPrompt: { type: "preset" as const, preset: "claude_code" as const, ...(append ? { append, snapshot: true } : {}) },
     ...claudeThinkingOptions(thinkingLevel), ...claudeServiceTierOptions(serviceTier),
+    permissionMode: ro ? ("default" as const) : undefined,
     disallowedTools: ro ? [...RO_DISALLOWED] : undefined,
     mcpServers: servers.length ? Object.fromEntries(servers.map((s) => [s.name, { type: "http" as const, url: s.url, headers: headersMap(s) }])) : undefined,
     canUseTool, stderr: (m: string) => ctx.event("error", m),
@@ -104,7 +105,7 @@ export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
 }
 
 export async function connectClaude(
-  ctx: ExternalDriverContext, probe = false,
+  ctx: ExternalDriverContext, probe = false, queryFn?: ClaudeQueryFn,
 ): Promise<{ driver: ExternalDriver; models: ExternalAgentModelInfo[]; authenticated: boolean | null }> {
   const { modelId, thinkingLevel, serviceTier, event, activity, complete } = ctx;
   const thinking = claudeThinkingOptions(thinkingLevel);
@@ -112,7 +113,7 @@ export async function connectClaude(
   const st = { started: false, cancelReq: false, closed: false, imgs: [] as ResolvedExternalImage[] };
   const q = await openClaudeQuery({
     cwd: ctx.cwd, controlRoot: ctx.controlRoot, projectId: ctx.projectId, registerCleanup: ctx.registerCleanup,
-    options: nativeClaudeOptions(ctx),
+    options: nativeClaudeOptions(ctx), queryFn,
     buildMessage: () => ({
       type: "user", parent_tool_use_id: null, session_id: ctx.sessionId ?? "",
       message: {
@@ -136,7 +137,18 @@ export async function connectClaude(
     cleanup: () => q.cleanup(),
   };
   try {
-    await q.agent.initializationResult();
+    let initRes: Awaited<ReturnType<typeof q.agent.initializationResult>>;
+    try {
+      initRes = await q.agent.initializationResult();
+    } catch (err) {
+      if (ctx.servers.length > 0 && /--await-initialize|too old to read MCP servers over stdin/i.test(R.errMsg(err, ""))) {
+        throw new Error("Claude Code is too old to receive required MCP servers; update Claude Code to 2.1.326 or newer");
+      }
+      throw err;
+    }
+    if (ctx.servers.length > 0 && (initRes as { mcp_servers_applied?: unknown })?.mcp_servers_applied === false) {
+      throw new Error("Claude Code did not apply required MCP servers; update Claude Code to 2.1.326 or newer");
+    }
     const catalog = await q.agent.supportedModels();
     const models: ExternalAgentModelInfo[] = catalog.map((m) => R.defined({
       id: m.value, name: m.displayName,
@@ -212,7 +224,7 @@ export async function connectClaude(
 export const quotaClaudeOptions = (executable: string, cwd: string, blockedEnvNames?: Iterable<string>): Options => ({
   cwd, settingSources: ["user"], pathToClaudeCodeExecutable: executable,
   env: nativeAgentEnvironment("claude-code", { blockedEnvNames }),
-  strictMcpConfig: true, mcpServers: {}, tools: [], settings: { disableAllHooks: true },
+  permissionMode: "default", strictMcpConfig: true, mcpServers: {}, tools: [], settings: { disableAllHooks: true },
   canUseTool: async () => ({ behavior: "deny", message: "Quota probe is read-only" }),
 });
 

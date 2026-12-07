@@ -35,6 +35,17 @@ def test_production_factory_accepts_authenticated_embedded_database(monkeypatch)
         clear_config_cache()
 
 
+def _iter_routes(routes, prefix: str = ""):
+    for route in routes:
+        if hasattr(route, "original_router"):
+            inc_prefix = getattr(getattr(route, "include_context", None), "prefix", "")
+            yield from _iter_routes(route.original_router.routes, prefix + inc_prefix)
+        else:
+            path = getattr(route, "path", "")
+            if path:
+                yield prefix + path, getattr(route, "methods", set())
+
+
 async def test_real_hindsight_routes_reject_every_private_route(monkeypatch, policy):
     configure_offline_models(monkeypatch)
     from hindsight_api import MemoryEngine
@@ -46,16 +57,21 @@ async def test_real_hindsight_routes_reject_every_private_route(monkeypatch, pol
     )
     app = secure_app(memory, policy=policy, initialize_memory=False)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://memory") as client:
-        checked = 0
-        for route in app.routes:
-            path = getattr(route, "path", "")
+        checked = kb_checked = 0
+        for path, methods in _iter_routes(app.routes):
+            if path.startswith("/v1/default/knowledge-banks"):
+                resolved = re.sub(r"\{[^}]+\}", "known-id", path.replace("{bank_id}", policy.shared_bank))
+                for method in methods:
+                    for key in (policy.worker_key, policy.router_key):
+                        assert (await client.request(method, resolved, headers=auth(key), json={})).status_code == 403
+                    kb_checked += 1
             if "{bank_id}" not in path:
                 continue
             resolved = re.sub(r"\{[^}]+\}", "known-private-id", path.replace("{bank_id}", policy.private_bank))
-            for method in getattr(route, "methods", set()):
+            for method in methods:
                 assert (await client.request(method, resolved, headers=auth(policy.worker_key), json={})).status_code == 403
                 checked += 1
-        assert checked >= 90
+        assert checked >= 115 and kb_checked >= 22
         assert (await client.get("/v1/default/banks", headers=auth(policy.worker_key))).status_code == 403
         assert (await client.get("/version", headers=auth(policy.worker_key))).status_code == 200
 
@@ -84,6 +100,14 @@ async def test_real_postgres_and_tcp_private_canary_shared_read_write(monkeypatc
         with pytest.raises(OperationValidationError) as denied:
             await memory.list_documents(policy.private_bank, request_context=w_ctx)
         assert denied.value.status_code == 403
+        worker_banks = await memory.list_banks(request_context=w_ctx)
+        assert [b["bank_id"] for b in worker_banks["banks"]] == [policy.shared_bank]
+        from hindsight_api.knowledge.service import get_knowledge_service
+        kb_service = get_knowledge_service(memory)
+        with pytest.raises(OperationValidationError) as kb_denied:
+            await kb_service.create_bank("kulo-kb-test", r_ctx)
+        assert kb_denied.value.status_code == 403
+        assert (await kb_service.list_banks(w_ctx)).banks == []
 
         router, worker, manager = auth(policy.router_key), auth(policy.worker_key), auth(policy.management_key)
         priv, shared = f"/v1/default/banks/{policy.private_bank}", f"/v1/default/banks/{policy.shared_bank}"

@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT as BG, type Context as Ctx } from "@earendil-works/c
 import * as D from "@earendil-works/pi-durable";
 import { redactSecrets, type TicketRecord, type TicketWaitOption } from "@kulo/protocol";
 import { errCode, isRegularFile, kset, vals } from "./capability-helpers.js";
-import { submitAutomaticChatInput, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch, type AutomaticChatEntryKind } from "./chat-control.js";
+import { isAcpMainBrainConversationInTx, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch, type AutomaticChatEntryKind } from "./chat-control.js";
 import { PROTECTED_ROOT_SYSTEM_TASK_KINDS, abortConversationSafely } from "./conversation-abort.js";
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
@@ -249,13 +249,14 @@ const DONE = kset("closed stopped ready");
 const SD = S.KuloStateDoc;
 const orgC = async (d: { harness: D.Harness; getRootConversation: () => Conv }, id: number | undefined, x: Ctx) =>
   (await d.harness.conversation((id ?? ROOT) as Cid, x)) ?? d.getRootConversation();
-const sub = (tx: D.Tx, c: Conv, requestId: string, content: string, kind: AutomaticChatEntryKind, data: D.JsonObject) =>
-  submitAutomaticChatInput(tx, c, { type: "input", whenBusy: "followUp", requestId, content, entry: { kind, data } });
+const subMeta = (tx: D.Tx, c: Conv, requestId: string, content: string, kind: AutomaticChatEntryKind, data: D.JsonObject, now: number) =>
+  submitAutomaticChatInputWithMeta(tx, c, { type: "input", whenBusy: "followUp", requestId, content, entry: { kind, data } }, now);
 
 export interface TrackedWorkerRuntime { ticketId: string; workerConversationId: number; runEpoch: number; lastActivityAt: number; detachObserver?: () => void }
 export interface HubWatchdogDeps {
   harness: D.Harness; getRootConversation: () => Conv; revokeTicketConnections: (ticketId: string) => void;
   isClosed: () => boolean; isHandoverBarrierActive: () => boolean; getWatchdogMinutes: () => number; checkIntervalMs: number; stallMsOverride?: number;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Ctx) => Promise<unknown> | void;
 }
 export class HubWatchdog {
   #tr = new Map<string, TrackedWorkerRuntime>();
@@ -330,10 +331,14 @@ export class HubWatchdog {
         this.#al.set(k, now);
         const org = await orgC(d, t.originConversationId, BG);
         const base = { ticketId: t.id, title: t.title, role: t.role, reason: why, idleSec: round(idle / 1000), runningSec: round(run / 1000) } as const;
-        await d.harness.commit(async (tx) => {
-          await injTools(tx, org.id, ["kulo_inspect"]);
-          await sub(tx, org, `kulo:watchdog:${t.id}:${t.runEpoch}:${why}:${now}`, PR.formatWorkerWatchdogMessage(compact({ ...base, externalKind: ext?.binding.kind })), S.WorkerWatchdogEntry.kind, { ...base, runEpoch: t.runEpoch });
+        const submitted = await d.harness.commit(async (tx) => {
+          const isAcp = await isAcpMainBrainConversationInTx(tx, Number(org.id));
+          if (!isAcp) await injTools(tx, org.id, ["kulo_inspect"]);
+          return subMeta(tx, org, `kulo:watchdog:${t.id}:${t.runEpoch}:${why}:${now}`, PR.formatWorkerWatchdogMessage(compact({ ...base, externalKind: ext?.binding.kind, acpMainBrain: isAcp })), S.WorkerWatchdogEntry.kind, { ...base, runEpoch: t.runEpoch }, now);
         }, BG);
+        if (submitted.acpRelay && d.onAcpMainBrainRelay) {
+          await Promise.resolve(d.onAcpMainBrainRelay(submitted.acpRelay, BG)).catch(() => {});
+        }
       }
     } catch {
       // ignore transient watchdog tick errors
@@ -346,7 +351,7 @@ export class HubWatchdog {
 export interface HubFailureRecoveryDeps {
   harness: D.Harness; getRootConversation: () => Conv; failureRecoveryTask: ReturnType<typeof TR.createFailureRecoveryTask>;
   isClosed: () => boolean; isRecovering: () => boolean; isExecutorPaused: () => boolean; broadcastTickets: (context: Ctx) => Promise<void>;
-  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Ctx) => Promise<void> | void;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Ctx) => Promise<unknown> | void;
 }
 const done = (t: { status: string; recovery?: { startedAt: number } } | undefined, at: number) => !t?.recovery || t.recovery.startedAt !== at || DONE.has(t.status);
 async function reviewTx(tx: D.Tx, org: Conv, id: string, at: number): Promise<{ next: number | null; acpRelay?: AcpMainBrainRelayDispatch }> {
@@ -386,13 +391,15 @@ async function reviewTx(tx: D.Tx, org: Conv, id: string, at: number): Promise<{ 
     if (w != null) return { next: w };
     rec.attempts++;
     rec.nextAttemptAt = min(now + TR.RECOVERY_REVIEW_INTERVAL_MS, rec.deadlineAt);
-    await injTools(tx, org.id, ["kulo_inspect"]);
+    const isAcp = await isAcpMainBrainConversationInTx(tx, Number(org.id));
+    if (!isAcp) await injTools(tx, org.id, ["kulo_inspect"]);
     const msg = PR.formatWorkerRecoveryMessage({
       ticketId: tg.id, title: tg.title, summary: tg.latestReport?.summary ?? "execution incomplete",
       attempt: rec.attempts, maxAttempts: TR.MAX_RECOVERY_ATTEMPTS, envId: tg.envId,
       deviceLocked: !canSwitchEnvDuringRecovery(tg, st.topics?.[tg.originTopicId ?? "root"]?.targetDeviceId),
+      acpMainBrain: isAcp,
     });
-    await sub(tx, org, `kulo:recovery:${id}:${at}:${rec.attempts}`, msg, S.WorkerRecoveryEntry.kind, { ticketId: tg.id, rootTicketId: id, startedAt: at, attempt: rec.attempts, runEpoch: tg.runEpoch });
+    acpRelay = (await subMeta(tx, org, `kulo:recovery:${id}:${at}:${rec.attempts}`, msg, S.WorkerRecoveryEntry.kind, { ticketId: tg.id, rootTicketId: id, startedAt: at, attempt: rec.attempts, runEpoch: tg.runEpoch }, now)).acpRelay;
     nx = rec.nextAttemptAt;
   }
   cur!.updatedAt = now;

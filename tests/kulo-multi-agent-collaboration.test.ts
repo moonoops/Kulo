@@ -519,7 +519,7 @@ describe("worker & subagent templates and Hindsight recall timeout", () => {
       if (p === "/v1/kulo/access") {
         return { policyVersion: 1, role, banks: { private: { id: "private-bank", read: role === "router", write: role === "router" }, shared: { id: "shared-bank", read: true, write: role === "worker" } } };
       }
-      if (p === "/v1/version") return { version: "1.2.1" };
+      if (p === "/v1/version") return { version: "1.3.1" };
       if (!p.includes("/shared-bank/") && role !== "router") return { status: 403, body: {} };
       if (p.endsWith("/documents")) return { items: [] };
       if (!p.endsWith("/memories/recall")) return { status: 404 };

@@ -28,7 +28,7 @@ jobs:
     name: Build universal macOS cleanup helper
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Compile universal macos-worker-cleanup
         run: |
           mkdir -p dist/prebuilt
@@ -38,7 +38,7 @@ jobs:
             -o dist/prebuilt/macos-worker-cleanup
           file dist/prebuilt/macos-worker-cleanup
           shasum -a 256 dist/prebuilt/macos-worker-cleanup
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-worker-cleanup
           path: dist/prebuilt/macos-worker-cleanup
@@ -68,10 +68,10 @@ jobs:
             extra_flags: "--require-deb"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22.20.0"
 
@@ -80,7 +80,7 @@ jobs:
 
       - name: Download prebuilt macOS cleanup helper
         if: matrix.platform != 'darwin'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: macos-worker-cleanup
           path: dist/prebuilt
@@ -90,6 +90,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap dpkg-dev desktop-file-utils libsecret-1-0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace packages
+        env:
+          KULO_MACOS_CLEANUP_PREBUILT: ${{ matrix.platform != 'darwin' && format('{0}/dist/prebuilt/macos-worker-cleanup', github.workspace) || '' }}
+        run: pnpm build
 
       - name: Import macOS signing certificate (when configured)
         if: matrix.platform == 'darwin'
@@ -127,14 +135,6 @@ jobs:
           TRUST_PATH="$RUNNER_TEMP/kulo-update-trust.json"
           printf '%s\n' "$KULO_UPDATE_TRUST_JSON" > "$TRUST_PATH"
           echo "KULO_UPDATE_TRUST_FILE=$TRUST_PATH" >> "$GITHUB_ENV"
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build workspace packages
-        env:
-          KULO_MACOS_CLEANUP_PREBUILT: ${{ matrix.platform != 'darwin' && format('{0}/dist/prebuilt/macos-worker-cleanup', github.workspace) || '' }}
-        run: pnpm build
 
       - name: Package release artifacts
         env:
@@ -178,7 +178,7 @@ jobs:
           done
           ls -lh dist/release-upload/ dist/unsigned-preview/ || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist/release-upload/*
@@ -186,7 +186,7 @@ jobs:
 
       - name: Upload unsigned macOS preview artifact (when Developer ID secret is absent)
         if: matrix.platform == 'darwin'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-preview-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist/unsigned-preview/*
@@ -199,15 +199,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22.20.0"
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           merge-multiple: true
@@ -250,7 +250,7 @@ jobs:
           '
 
       - name: Upload assembled release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-bundle-${{ inputs.tag || github.ref_name }}
           path: dist/release-final/*
@@ -285,10 +285,10 @@ jobs:
     needs: build-macos-cleanup
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22.20.0"
 
@@ -296,7 +296,7 @@ jobs:
         run: corepack enable
 
       - name: Download prebuilt macOS cleanup helper
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: macos-worker-cleanup
           path: dist/prebuilt
@@ -307,6 +307,14 @@ jobs:
           if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
             choco install nsis -y --no-progress
           }
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace packages
+        env:
+          KULO_MACOS_CLEANUP_PREBUILT: ${{ format('{0}/dist/prebuilt/macos-worker-cleanup', github.workspace) }}
+        run: pnpm build
 
       - name: Prepare Windows signing certificate (when configured)
         shell: pwsh
@@ -320,14 +328,6 @@ jobs:
           $pfxPath = Join-Path $env:RUNNER_TEMP "kulo-win-cert.pfx"
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:KULO_WIN_CERT_PFX_B64))
           "KULO_WIN_CERT_PFX_FILE=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build workspace packages
-        env:
-          KULO_MACOS_CLEANUP_PREBUILT: ${{ format('{0}/dist/prebuilt/macos-worker-cleanup', github.workspace) }}
-        run: pnpm build
 
       - name: Package Windows preview installer
         env:
@@ -368,7 +368,7 @@ jobs:
         run: rm -f "${KULO_WIN_CERT_PFX_FILE:-}" || true
 
       - name: Upload Windows preview artifact (never published to GitHub Releases)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-preview-win32-x64
           path: |

@@ -51,6 +51,7 @@ Use this EXACT format:
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
 export type CompactionHookInput = Parameters<CompactionHooks["beforeCompact"]>[0];
+export type CompactionDecision = { readonly kind: "summary"; readonly summary: string } | { readonly kind: "decline" };
 
 const contentText = (content: string | readonly { type: string; text?: string }[]): string =>
   typeof content === "string" ? content : content.flatMap((b) => (b.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
@@ -94,7 +95,7 @@ export const hasUnredactedCompactionContent = (
 export interface RedactedBeforeCompactOptions {
   redact: (text: string) => string;
   sanitizeMessages: (messages: readonly Message[]) => readonly Message[];
-  summarizeRedacted?: (input: CompactionHookInput, api: HookApi, context: Context) => Promise<{ summary: string } | { decline: true }>;
+  summarizeRedacted?: (input: CompactionHookInput, api: HookApi, context: Context) => Promise<CompactionDecision>;
   onCompactionDeclined?: (conversationId: number, reasonCode: "unredacted_in_memory_secret") => void;
 }
 
@@ -132,12 +133,12 @@ export function createRedactedBeforeCompact(options: RedactedBeforeCompactOption
         ? input.entries.map((e) => (e.model ? { ...e, model: [...options.sanitizeMessages(stripImageDataForCompaction(e.model))] } : e)) : input.entries;
       const safeInput: CompactionHookInput = { ...input, entries: safeEntries, messages: safeMessages, ...(safeInstructions === undefined ? {} : { instructions: safeInstructions }) };
       return options.summarizeRedacted(safeInput, api, context).then((d) => {
-        if ("decline" in d) notifyDeclined(api);
+        if (d.kind === "decline") notifyDeclined(api);
         return d;
       });
     }
     notifyDeclined(api);
-    return { decline: true };
+    return { kind: "decline" };
   };
 }
 
@@ -192,7 +193,7 @@ const summarizeFailureReason = (msg: AssistantMessage): string =>
 export interface RedactedCompactionControllerOptions {
   getHarness: () => Harness | undefined; redact: (text: string) => string;
   getReserveTokens?: (conversationId: ConversationId) => number;
-  tryCustomCompaction?: (input: CompactionHookInput, api: HookApi, context: Context) => Promise<{ summary: string } | { decline: true } | undefined>;
+  tryCustomCompaction?: (input: CompactionHookInput, api: HookApi, context: Context) => Promise<CompactionDecision | undefined>;
 }
 
 /** Durable silent summarizer used when `pi-durable`'s in-memory session cache still holds unredacted messages. */
@@ -238,16 +239,16 @@ export function createRedactedCompactionController(options: RedactedCompactionCo
     abort: async (_task, runtime, context) => { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); },
   });
 
-  async function summarizeRedacted(safeInput: CompactionHookInput, api: HookApi, context: Context): Promise<{ summary: string } | { decline: true }> {
+  async function summarizeRedacted(safeInput: CompactionHookInput, api: HookApi, context: Context): Promise<CompactionDecision> {
     if (options.tryCustomCompaction) {
       const custom = await options.tryCustomCompaction(safeInput, api, context);
-      if (custom) return "summary" in custom ? { summary: options.redact(custom.summary) } : custom;
+      if (custom) return custom.kind === "summary" ? { kind: "summary", summary: options.redact(custom.summary) } : custom;
     }
     const harness = options.getHarness();
     const conversation = harness ? await harness.conversation(api.conversationId, context) : undefined;
     const agent = conversation ? await conversation.agent(context) : undefined, ref = agent?.model;
     const model = ref ? api.models.getModel(ref.provider, ref.modelId) : undefined;
-    if (!harness || !agent || !ref || !model) return { decline: true };
+    if (!harness || !agent || !ref || !model) return { kind: "decline" };
 
     const rawReserve = agent.compaction?.modelOverrides?.[`${ref.provider}/${ref.modelId}`]?.reserveTokens
       ?? agent.compaction?.reserveTokens ?? options.getReserveTokens?.(api.conversationId) ?? 16_384;
@@ -264,8 +265,8 @@ export function createRedactedCompactionController(options: RedactedCompactionCo
       await api.memo("kulo.redacted-compaction.taskId", Number(taskId), context);
     }
     const done = await harness.waitForTask(taskId, context);
-    if (done.state.outcome.status === "completed") return { summary: options.redact(done.state.outcome.result.summary) };
-    if (done.state.outcome.status === "aborted") return { decline: true };
+    if (done.state.outcome.status === "completed") return { kind: "summary", summary: options.redact(done.state.outcome.result.summary) };
+    if (done.state.outcome.status === "aborted") return { kind: "decline" };
     throw new Error("error" in done.state.outcome && done.state.outcome.error?.message ? options.redact(done.state.outcome.error.message) : "Summarization failed");
   }
 

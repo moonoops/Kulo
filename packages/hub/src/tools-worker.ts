@@ -441,6 +441,7 @@ export function createWorkerExtension(o: {
   });
 
   const wrapFileTool = (toolName: "read" | "write" | "edit") => ({
+    kind: "tool" as const,
     tool: toolName,
     wrap: (tool: ToolRegistration): ToolRegistration => ({
       ...tool,

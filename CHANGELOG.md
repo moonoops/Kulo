@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.1.14 (2026-12-07)
+
+全面升级核心运行时与上游基础依赖（Pi `1.8.0` 全家桶、Vercel Labs `agent-browser@0.45.0` / `agent-desktop@1.4.0` / `skills@1.10.1`、Claude Agent SDK `0.3.337`、Hindsight `1.3.1`、HeroUI `3.2.8`、Electron `45.6.1`、`undici@8.14.1`），迁移至轻量 WASM 图像处理引擎，并补齐外部 ACP 主脑工具面与主动唤醒闭环、强化安全与持久化边界（`v0.1.14`）。
+
+### 新功能与核心升级
+
+- **Pi `1.8.0` 运行时底座与 WASM 图像处理（`@kulo/hub`、`@kulo/env`、`@kulo/desktop`、`@kulo/web`）**
+  - 升级 `@earendil-works/{chord,pi-ai,pi-durable,pi-env,pi-mcp,pi-schema}` 至 `1.8.0`：接入 GPT-6.2、上游原生 Gemini 4 `xhigh`（移除临时流/负载补丁）、OpenAI Codex / Copilot / DeepSeek Prompt Cache 优化、同进程二次 OAuth 修复、线性时间 SSE 解析与 MCP `2026-07-28` 无状态协议支持，以及 `pi-env` 会话级子进程树清理与 `flushDir` 落盘。
+  - 将 Hub 图像处理从 Photon 迁移至 `@earendil-works/pi-images` WASM（`createNodePiImages`），大幅降低大图峰值内存与耗时，并在桌面端打包脚本加入 `pi-images.wasm` 路径约束与启动冒烟校验。
+- **外部 ACP 主脑工具面与主动唤醒闭环（`@kulo/hub`、`@kulo/env`、`@kulo/protocol`、`@kulo/web`）**
+  - 新增主脑消息与定时打卡/提醒工具分发模块（`main-brain-tools.ts`），完善 ACP 主脑的回环 MCP 工具面、主动唤醒回退通知、定时任务触发与操作确认体验。
+- **Hindsight `1.3.1` 记忆运行时与安全隔离（`integrations/hindsight`、`@kulo/hub`）**
+  - 升级 `hindsight-api-slim==1.3.1` 与 `pg0-embedded>=0.18.1`，对 1.3.1 新增的 Knowledge Banks 路由与扩展钩子全部实施 fail-closed 隔离，并为 Hub 托管安装新增 `1.2.1 -> 1.3.1` 安全原地升级与失败状态机保护。
+- **Vercel Labs、Claude SDK 与前端/桌面底座升级（`@kulo/env`、`@kulo/web`、`@kulo/desktop`、`@kulo/hub`）**
+  - 升级 `agent-browser@0.45.0`（含 Stream 同源安全加固与 iframe 修复）、`agent-desktop@1.4.0`（三平台后台无头操作、不抢前台焦点与菜单/浮窗支持）、`skills@1.10.1`、`@json-render/{core,react}@0.23.2`、`@anthropic-ai/claude-agent-sdk@0.3.337`、`@heroui/{react,styles}@3.2.8`（`react-aria@3.54.0` / `react-aria-components@1.23.0`）、`electron@45.6.1`、`@electron/packager@20.3.1`、`sherpa-onnx-node@2.0.3`、`@brave/brave-search-mcp-server@2.2.0` 与 `ws@^8.23.1`。
+
+### 安全与稳定性修复
+
+- **供应链与传输安全**：升级 `undici@8.14.1` 修复 13 个安全漏洞（含 7 个高危 CVE），升级 `tar@^8.1.4`，并将 `.github/workflows/release.yml` 全部 GitHub Actions 锁定至不可变 Commit SHA。
+- **存储、状态与 Claude SDK 防护**：修复 `wrapRedactedStorage` 在部分/拒绝提交批次下的缓存污染风险，为 `writeExecutionFile` 补充 `flushDir` 掉电目录落盘；修复 `state-storage.ts` 兼容 `pi-durable@1.8.0` SQLite schema v3 明文索引查询；强化 `external-agent-claude.ts` 在 `mcp_servers_applied === false` 或旧版 CLI 下的 fail-closed 校验及只读模式 / 配额探测的 `permissionMode: "default"` 锁定。
+
 ## v0.1.13 (2026-12-07)
 
 推出官方 `kulo.dev` P2P 信令与 5 层跨网路由、外部 ACP 主脑接入与后台任务自动唤醒交付、Fish Audio TTS 与 Gemini 4 `xhigh`/Live 语音支持、主控提示词与常驻工具瘦身，并完成跨全仓核心模块的结构性减负与稳定性加固（`v0.1.13`）。

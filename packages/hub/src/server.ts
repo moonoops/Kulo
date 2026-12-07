@@ -77,6 +77,13 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   let mobileHttpStarting: Promise<string> | undefined;
   const publicIngress = options.publicIngress ?? new PublicIngressManager({ stateDir: hub.config.stateDir });
 
+  const dispatchHttp = (req: http.IncomingMessage, res: http.ServerResponse) => {
+    void handleHttp(req, res).catch((err) => {
+      console.error("[KuloHttp]", errMsg(err));
+      if (!res.writableEnded && !res.destroyed) res.end();
+    });
+  };
+
   const state: HubServerState = {
     host: devices.enabled && options.host === undefined ? "0.0.0.0" : (options.host ?? hub.config.host),
     port: requestedPort, closing: false,
@@ -85,7 +92,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
     startMobileUpstream: () => {
       if (state.closing) return Promise.reject(new DeviceConnectionError("Hub 正在关闭。", 503));
       return (mobileHttpStarting ??= new Promise<string>((resolve, reject) => {
-        mobileHttpServer = http.createServer(handleHttp).on("upgrade", wsHub.handleUpgrade);
+        mobileHttpServer = http.createServer(dispatchHttp).on("upgrade", wsHub.handleUpgrade);
         mobileHttpServer.once("error", (err) => {
           mobileHttpStarting = undefined;
           reject(err);
@@ -178,7 +185,8 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   ];
 
   const handleHttp = async (req: http.IncomingMessage, res: http.ServerResponse) => {
-    const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const parsedUrl = URL.parse(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    if (!parsedUrl) return sendJson(res, 400, { error: "Bad Request" });
     const { pathname } = parsedUrl;
     try {
       if (handleConnectionEntryRoutes(req, res, pathname, { devices, viaMobileConnector: cluster.isMobileConnector(req), streamStaticFile })) return;
@@ -250,12 +258,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
     }
   };
 
-  const httpServer = http.createServer((req, res) => {
-    void handleHttp(req, res).catch((err) => {
-      console.error("[KuloHttp]", errMsg(err));
-      if (!res.writableEnded && !res.destroyed) res.end();
-    });
-  }).on("upgrade", wsHub.handleUpgrade);
+  const httpServer = http.createServer(dispatchHttp).on("upgrade", wsHub.handleUpgrade);
 
   const closeStreams = async () => {
     state.closing = true;

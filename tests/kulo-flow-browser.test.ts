@@ -1115,7 +1115,7 @@ describe("main Chrome boundary, pinned native daemon & media download", () => {
         const [dir, sid] = [inp.env!.AGENT_BROWSER_SOCKET_DIR!, inp.args[inp.args.indexOf("--session") + 1]!];
         inv = { dir, sid };
         writeFile(path.join(dir, `${sid}.pid`), String(process.pid));
-        writeFile(path.join(dir, `${sid}.version`), "0.43.0");
+        writeFile(path.join(dir, `${sid}.version`), "0.45.0");
         const srv = net.createServer((sock) => {
           let buf = "";
           sock.on("data", (ch) => {
@@ -1147,7 +1147,7 @@ describe("main Chrome boundary, pinned native daemon & media download", () => {
       await rej(openMainChromeAgentBrowser(f.root, undefined, f.runner), "重新连接");
       eq([nCalls(f.runner), f.cmds.map((c) => c.action), fs.existsSync(f.id().dir)], [1, ["close"], false]);
     });
-    await each([["version", "0.0.0", "0.43.0"], ["pid", String(process.pid + 1), String(process.pid)]] as const, async ([ext, badV, goodV]) => {
+    await each([["version", "0.0.0", "0.45.0"], ["pid", String(process.pid + 1), String(process.pid)]] as const, async ([ext, badV, goodV]) => {
       const f = await mkNative();
       fs.writeFileSync(f.side(ext), badV);
       await rej(f.conn.request({ action: "tab_list" }), "connection was lost");

@@ -57,7 +57,7 @@ async def test_management_is_narrow_and_never_expands_runtime_credentials(manage
         mgr = auth(managed_policy.management_key)
         assert (await client.patch("/v1/default/banks/kulo-shared/config", headers=mgr, json={})).status_code == 200
         assert (await client.delete("/v1/default/banks/kulo-shared/documents/smoke-test", headers=mgr)).status_code == 200
-        for path in ("/v1/default/banks/other/config", "/v1/default/banks", "/metrics", "/mcp/"):
+        for path in ("/v1/default/banks/other/config", "/v1/default/banks", "/v1/default/knowledge-banks", "/metrics", "/mcp/"):
             assert (await client.get(path, headers=mgr)).status_code == 403
     assert len(called) == 2
     tenant = KuloTenantExtension({}, policy=managed_policy)

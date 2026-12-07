@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import {
-  clampThinkingLevel, getSupportedThinkingLevels,
+  getSupportedThinkingLevels,
   type Api, type AuthPrompt, type Credential, type Model, type Models,
-  type Provider, type ProviderStreams, type ThinkingLevelMap,
+  type Provider, type ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import * as P from "@kulo/protocol";
 import { DEFAULT_MAX_TOKENS, type KuloModelConfig } from "./config.js";
-import { asRecord, compact, isRecord } from "./core/validation.js";
+import { compact, isRecord } from "./core/validation.js";
 
 export class SettingsUpdateError extends Error {
   constructor(readonly status: 400 | 403 | 409, message: string) { super(message); this.name = "SettingsUpdateError"; }
@@ -149,56 +149,6 @@ export function sanitizeThinkingLevelMapForApi(map: P.ThinkingLevelMapConfig | u
     }
   }
   return Object.keys(out).length ? out : undefined;
-}
-
-const usesGoogleThinkingLevel = (id: string) =>
-  /gemini-3(?:\.\d+)?-(?:pro|flash)|gemini-(?:[4-9]|[1-9]\d)|gemma-?4/i.test(id)
-  || /^gemini-flash(?:-lite)?-latest$/i.test(id);
-
-const withGoogleXhighPayload = (next: ((p: unknown, m: Model<Api>) => unknown | Promise<unknown>) | undefined) =>
-  async (payload: unknown, chosen: Model<Api>) => {
-    const root = asRecord(payload);
-    const cfg = asRecord(root?.config);
-    const tc = asRecord(cfg?.thinkingConfig);
-    const patched = root && cfg && tc && tc.thinkingLevel !== undefined
-      ? { ...root, config: { ...cfg, thinkingConfig: { ...tc, thinkingLevel: "XHIGH" } } } : payload;
-    return next ? (await next(patched, chosen)) ?? patched : patched;
-  };
-
-export function wrapGoogleThinkingStreams(streams: ProviderStreams): ProviderStreams {
-  const patchXhigh = (modelId: string, opts: Record<string, unknown> | undefined) =>
-    usesGoogleThinkingLevel(modelId)
-      ? { onPayload: withGoogleXhighPayload(opts?.onPayload as ((p: unknown, m: Model<Api>) => unknown) | undefined) } : {};
-  return {
-    ...streams,
-    stream(model, context, options) {
-      const opts = options as Record<string, unknown> | undefined;
-      const thinking = asRecord(opts?.thinking);
-      if (!GOOGLE_APIS.has(model.api) || typeof thinking?.level !== "string" || thinking.level.toUpperCase() !== "XHIGH") {
-        return streams.stream(model, context, options);
-      }
-      return streams.stream(model, context, { ...opts, thinking: { ...thinking, level: "HIGH" }, ...patchXhigh(model.id, opts) } as unknown as typeof options);
-    },
-    streamSimple(model, context, options) {
-      const reasoning: unknown = options?.reasoning;
-      if (!GOOGLE_APIS.has(model.api) || typeof reasoning !== "string" || !reasoning || reasoning === "off") {
-        return streams.streamSimple(model, context, options);
-      }
-      const clamped = clampThinkingLevel(model, reasoning as Parameters<typeof clampThinkingLevel>[1]);
-      const mapped = model.thinkingLevelMap?.[clamped];
-      if (clamped === "off" || (typeof mapped === "string" ? mapped.toLowerCase() : clamped) !== "xhigh") {
-        return streams.streamSimple(model, context, options);
-      }
-      const opts = options as Record<string, unknown> | undefined;
-      return streams.streamSimple({ ...model, thinkingLevelMap: { ...model.thinkingLevelMap, [clamped]: "high" } }, context, { ...opts, ...patchXhigh(model.id, opts) } as typeof options);
-    },
-  };
-}
-
-export function wrapGoogleProviderStreams(provider: Provider<Api>): Provider<Api> {
-  if (!provider.getModels().some((m) => GOOGLE_APIS.has(m.api)) && provider.id !== "google" && provider.id !== "google-vertex") return provider;
-  const w = wrapGoogleThinkingStreams({ stream: (m, c, o) => provider.stream(m, c, o), streamSimple: (m, c, o) => provider.streamSimple(m, c, o) });
-  return { ...provider, stream: w.stream as Provider<Api>["stream"], streamSimple: w.streamSimple as Provider<Api>["streamSimple"] };
 }
 
 export function openAIResponsesCompat(baseUrl: string): NonNullable<Model<"openai-responses">["compat"]> {

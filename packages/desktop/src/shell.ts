@@ -201,6 +201,7 @@ function createWindow(): BrowserWindow {
   });
   wc.setWindowOpenHandler(({ url }) => { void openExternal(url); return { action: "deny" }; });
   wc.on("will-navigate", (e, url) => { if (!trusted(url)) { e.preventDefault(); void openExternal(url); } });
+  wc.on("will-redirect", (e, url) => { if (!trusted(url)) { e.preventDefault(); void openExternal(url); } });
   wc.on("will-attach-webview", (e) => e.preventDefault());
   let ctxSeq = 0;
   wc.on("context-menu", (_e, p) => {
@@ -445,7 +446,12 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
   writeStatus(statusFile, { pid: process.pid, mode: "starting" });
   app.on("second-instance", (_e, args) => {
     if (args.includes("--kulo-quit")) return app.quit();
-    try { const mode = cfg.parseDevelopmentMode(args); if (mode) requestStart(mode); else focusWindow(); }
+    if (identity.channel === "release") {
+      if (cfg.hasDevelopmentModeArgs(args)) log("已忽略正式版客户端上的开发模式参数。");
+      else focusWindow();
+      return;
+    }
+    try { const mode = cfg.parseDevelopmentMode(args, { allow: true }); if (mode) requestStart(mode); else focusWindow(); }
     catch (e) { dialog.showErrorBox("无法进入开发模式", errMsg(e, "无效开发配置。")); }
   });
   app.on("activate", focusWindow);
@@ -484,6 +490,9 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
     });
     powerMonitor.on("resume", () => { if (!st.quitting && !st.attached && st.runtime?.child.connected) st.runtime.child.send({ type: "system-resume" }, () => {}); });
     app.setAboutPanelOptions({ applicationName: appName, applicationVersion: app.getVersion(), copyright: "Kulo" });
-    updateMenu(); requestStart(cfg.parseDevelopmentMode(process.argv));
+    const startMode = identity.channel === "release"
+      ? (cfg.hasDevelopmentModeArgs(process.argv) && log("已忽略正式版客户端上的开发模式参数。"), undefined)
+      : cfg.parseDevelopmentMode(process.argv, { allow: true });
+    updateMenu(); requestStart(startMode);
   }).catch((e: unknown) => { bootIntentQueue.clear(); log(errMsg(e, "无法初始化桌面客户端。")); flushLog(); void showRecoveryDialog(); });
 }

@@ -63,6 +63,7 @@ function scheduleLabel(s: P.MainCheckinScheduleSpec): string {
     const n = s.everySeconds;
     return n % 3600 === 0 ? t(`每 ${n / 3600} 小时`, `Every ${n / 3600} h`) : n % 60 === 0 ? t(`每 ${n / 60} 分钟`, `Every ${n / 60} min`) : t(`每 ${n} 秒`, `Every ${n} s`);
   }
+  if (s.kind === "cron") return `Cron ${s.expr} · ${s.timezone}`;
   const tm = `${String(s.hour).padStart(2, "0")}:${String(s.minute).padStart(2, "0")} · ${s.timezone}`;
   if (s.kind === "daily") return t(`每天 ${tm}`, `Daily ${tm}`);
   const zh = "周日 周一 周二 周三 周四 周五 周六".split(" "), en = "Sun Mon Tue Wed Thu Fri Sat".split(" ");

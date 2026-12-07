@@ -920,10 +920,10 @@ describe("durable generative UI cards & closed catalog", () => {
     const rb = await openCards();
     const rc = await rb.show("rb");
     const handle = Object.create(rb.conv) as Conversation;
-    handle.submit = (async (...args: Parameters<Conversation["submit"]>) => {
-      await rb.conv.submit(...args);
+    handle.admit = (async (...args: Parameters<Conversation["admit"]>) => {
+      await rb.conv.admit(...args);
       throw new Error("injected failure");
-    }) as Conversation["submit"];
+    }) as Conversation["admit"];
     const spy = vi.spyOn(rb.harness, "conversation").mockResolvedValueOnce(handle);
     await rejT(rb.sub(rb.cmd(rc)), "injected failure");
     spy.mockRestore();

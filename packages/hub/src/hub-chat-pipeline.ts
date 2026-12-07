@@ -355,7 +355,7 @@ export class HubChatPipeline {
         if (pKey) await CAD.removePendingChatAttachments(tx, pKey);
       }
       const req = d.requestId ? { requestId: d.requestId } : {};
-      const subId = await conv.submit(tx, mb
+      const subId = await conv.admit(tx, mb
         ? { type: "write", ...req, entry: { ...entry, model: [{ role: "user", content: prep.content, timestamp: d.receivedAt }] } }
         : { type: "input", ...req, content: prep.content, entry, whenBusy: d.whenBusy });
       await DR.writeDeliveryReceipt(tx, d.receipt, {
@@ -439,7 +439,7 @@ export class HubChatPipeline {
       const pr = reqId ? await tx.submissionByRequest(conv.id, reqId) : undefined;
       if (pr && pr.type !== "continue") throw codeErr(MSG_RC, "request_intent_conflict", 409);
       const busy = !pr && Boolean((await tx.doc(D.LiveDoc, conv.id)).run);
-      if (!pr && !busy) await conv.submit(tx, compact({ type: "continue" as const, requestId: reqId }));
+      if (!pr && !busy) await conv.admit(tx, compact({ type: "continue" as const, requestId: reqId }));
       await DR.writeDeliveryReceipt(tx, intent, { topicId: tid, conversationId: cid }, "complete", { retried: !busy });
       return !busy;
     }, ctx);
@@ -462,12 +462,12 @@ export class HubChatPipeline {
       const mb = P.isMainBrainProviderId(this.#d.settingsStore.get().model?.mainBrain?.provider);
       if (shouldSubmitAsContextOnlyWrite(mb, Number(conv.id), st)) {
         if (!n.requestId || !(await tx.submissionByRequest(conv.id, n.requestId))) {
-          await conv.submit(tx, compact({
+          await conv.admit(tx, compact({
             type: "write" as const, requestId: n.requestId,
             entry: buildContextOnlyWriteEntry(extractDraftText(n.content), S.CoordinatorEventEntry.kind, asRecord(n.entry?.data) ?? {}),
           }));
         }
-      } else await conv.submit(tx, n);
+      } else await conv.admit(tx, n);
       def.shift();
       return true;
     }, ctx)) { /* drain */ }

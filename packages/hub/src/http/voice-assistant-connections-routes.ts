@@ -122,7 +122,7 @@ function assertLocalMcp(c: HubHttpRouteContext, payload: Record<string, unknown>
     Boolean(url && isNonPublicMcpUrl(url)) || Boolean(typeof existing?.url === "string" && isNonPublicMcpUrl(existing.url));
   if (!needsLocal) return;
   assertHttpSameOrigin(c, CONN_ORIGIN);
-  if (!c.authority.hasOwnerHubControl) throw httpErr(403, "connection_mcp_local_host_required", "本机命令（Stdio）或内网/环回地址的 MCP 连接请通过受信任的 Kulo 客户端配置。");
+  if (!c.authority.hasOwnerHubControl || c.authority.isSshPrincipal) throw httpErr(403, "connection_mcp_local_host_required", "本机命令（Stdio）或内网/环回地址的 MCP 连接请通过受信任的 Kulo 客户端配置。");
 }
 
 const router = createHubRouter<HubHttpRouteContext>([
@@ -299,12 +299,16 @@ const router = createHubRouter<HubHttpRouteContext>([
     return { ok: true };
   }, { json: "obj", maxBytes: 5 * 1024 * 1024 }],
   ["DELETE", /^\/api\/connections\/(?!prepare$|permission-settings$|composio$|oauth$|inputs$)([^/]+)$/, async (c) => {
-    await c.hub.removeConnection(decodeURIComponent(c.match![1]!));
+    const id = decodeURIComponent(c.match![1]!);
+    assertLocalMcp(c, {}, cm(c).getConnectionRecord(id));
+    await c.hub.removeConnection(id);
     return { ok: true };
   }],
-  ["POST", /^\/api\/connections\/(?!oauth$|inputs$)([^/]+)\/test$/, (c) =>
-    cm(c).test(decodeURIComponent(c.match![1]!), optBool(c.body.rescan, c.err) ? { rescan: true } : undefined),
-  { keys: ["rescan"], maxBytes: 1024, err: () => httpErr(400, "invalid_connection", "连接测试参数无效。") }],
+  ["POST", /^\/api\/connections\/(?!oauth$|inputs$)([^/]+)\/test$/, (c) => {
+    const id = decodeURIComponent(c.match![1]!);
+    assertLocalMcp(c, {}, cm(c).getConnectionRecord(id));
+    return cm(c).test(id, optBool(c.body.rescan, c.err) ? { rescan: true } : undefined);
+  }, { keys: ["rescan"], maxBytes: 1024, err: () => httpErr(400, "invalid_connection", "连接测试参数无效。") }],
   ["POST", /^\/api\/connections\/(?!oauth$|inputs$)([^/]+)\/trust$/, async (c) => ({
     connection: await cm(c).trust(decodeURIComponent(c.match![1]!), reqStr(c.body.fingerprint, () => httpErr(400, "", "服务器指纹无效。"))),
   }), { json: "obj" }],

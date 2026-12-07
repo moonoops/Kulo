@@ -113,7 +113,7 @@ const PRESET_ROWS: ReadonlyArray<readonly [string, string, CustomProviderApi, st
   ["minimax-cn", "MiniMax · 国内", "anthropic-messages", "https://api.minimaxi.com/anthropic"],
   ["minimax", "MiniMax · 国际", "anthropic-messages", "https://api.minimax.io/anthropic"],
   ["zai-coding-cn", "智谱 GLM", "openai-completions", "https://open.bigmodel.cn/api/coding/paas/v4"],
-  ["qwen-token-plan-cn", "通义千问", "openai-completions", "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"],
+  ["qwen-token-plan-cn", "通义千问", "openai-completions", "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"],
   ["groq", "Groq", "openai-completions", "https://api.groq.com/openai/v1"],
   ["mistral", "Mistral", "mistral-conversations", "https://api.mistral.ai"],
   ["fish-audio", "Fish Audio", "openai-completions", "https://api.fish.audio/v1"],

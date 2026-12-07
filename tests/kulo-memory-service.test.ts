@@ -249,10 +249,11 @@ describe("Kulo-owned HindsightLocalService & host path", () => {
     eq([(await fsp.stat(f.root)).mode & 0o777, (await fsp.stat(j(f.root, "runtime.json"))).mode & 0o777], [0o700, 0o600]);
 
     const env = await f.envOf();
+    is(env.HINDSIGHT_API_ENABLE_KB, "false");
     expect(Number(env.HINDSIGHT_API_WORKER_MAX_SLOTS)).toBeGreaterThan(Number(env.HINDSIGHT_API_WORKER_CONSOLIDATION_RESERVED_SLOTS));
     noSec(f.calls, MOD_K);
     is(f.calls.some((x) => ["rustc", "cargo"].includes(x.command)), false);
-    is(f.calls.some((x) => x.command === "uv" && x.args.includes("hindsight-api-slim[local-onnx,embedded-db]==1.2.1")),
+    is(f.calls.some((x) => x.command === "uv" && x.args.includes("hindsight-api-slim[local-onnx,embedded-db]==1.3.1")),
       true);
     for (const u of f.calls.filter((x) => x.command === "uv")) {
       eq([u.env.HOME, u.env.RUSTUP_HOME, u.env.CARGO_HOME], [j(f.root, "home"), "/h/rust", "/h/cargo"]);
@@ -457,6 +458,59 @@ describe("Kulo-owned HindsightLocalService & host path", () => {
     is(diagnoseHindsightStartupFailure(failLine), undefined);
     has(diagnoseHindsightStartupFailure(`${failLine}\n${failLine}`)!, "启动失败并提前退出");
   });
+
+  it("upgrades existing 1.2.1 installs safely on configure/verify, supports offline uninstall & rejects unknown versions", async () => {
+    const seedLegacy = async () => {
+      const fx = await hsFx();
+      await fx.deploy();
+      const mfPath = j(fx.root, "manifest.json");
+      const rtPath = j(fx.root, "runtime.json");
+      const mf = JSON.parse(await fsp.readFile(mfPath, "utf8")) as Record<string, unknown>;
+      mf.version = "1.2.1";
+      await fsp.writeFile(mfPath, JSON.stringify(mf, null, 2));
+      const rt = JSON.parse(await fsp.readFile(rtPath, "utf8")) as { owner: string; env: Record<string, string> };
+      delete rt.env.HINDSIGHT_API_ENABLE_KB;
+      await fsp.writeFile(rtPath, JSON.stringify(rt));
+      return { fx, mfPath };
+    };
+
+    const { fx: upCfg, mfPath: cfgMf } = await seedLegacy();
+    const n0 = upCfg.calls.length;
+    mo(await upCfg.svc.inspect(), { installed: true, running: true, phase: "ready", version: "1.2.1" });
+    is(upCfg.calls.length, n0);
+    const conn = await upCfg.cfg({ ...BASE_M, model: "upgraded-model" });
+    mo(conn, { installed: true, running: true, phase: "ready", version: "1.3.1" });
+    is((JSON.parse(await fsp.readFile(cfgMf, "utf8")) as { version: string }).version, "1.3.1");
+    is((await upCfg.envOf()).HINDSIGHT_API_ENABLE_KB, "false");
+    is(upCfg.calls.slice(n0).some((c) => c.command === "uv" && c.args.includes("hindsight-api-slim[local-onnx,embedded-db]==1.3.1")), true);
+
+    const { fx: upVer, mfPath: verMf } = await seedLegacy();
+    const v0 = upVer.calls.length;
+    mo(await upVer.svc.verify(), { installed: true, running: true, phase: "ready", version: "1.3.1" });
+    is((JSON.parse(await fsp.readFile(verMf, "utf8")) as { version: string }).version, "1.3.1");
+    is((await upVer.envOf()).HINDSIGHT_API_ENABLE_KB, "false");
+    is(upVer.calls.slice(v0).some((c) => c.command === "uv" && c.args.includes("hindsight-api-slim[local-onnx,embedded-db]==1.3.1")), true);
+
+    const { fx: verFail, mfPath: verFailMf } = await seedLegacy();
+    verFail.st.crash = true;
+    await rej(verFail.svc.verify(), "缺少 onnx/model.onnx");
+    mo(JSON.parse(await fsp.readFile(verFailMf, "utf8")) as Record<string, unknown>, { phase: "failed", version: "1.3.1" });
+    verFail.st.crash = false;
+    mo(await verFail.dep(), { installed: true, running: true, phase: "ready", version: "1.3.1" });
+
+    const { fx: offUn, mfPath: unMf } = await seedLegacy();
+    const u0 = offUn.calls.length;
+    mo(await offUn.un(false), { installed: false, running: false, phase: "absent", version: "1.3.1" });
+    is(offUn.calls.slice(u0).some((c) => c.command === "uv"), false);
+    is((JSON.parse(await fsp.readFile(unMf, "utf8")) as { version: string }).version, "1.3.1");
+
+    const { fx: badVer, mfPath: badMf } = await seedLegacy();
+    const bad = JSON.parse(await fsp.readFile(badMf, "utf8")) as Record<string, unknown>;
+    bad.version = "0.9.0";
+    await fsp.writeFile(badMf, JSON.stringify(bad, null, 2));
+    await rej(badVer.svc.inspect(), "Hindsight 安装清单不匹配，未作修改。");
+    await rej(badVer.cfg({ ...BASE_M, model: "m2" }), "Hindsight 安装清单不匹配，未作修改。");
+  });
 });
 
 type UpstreamFailure = { status: number; path: string; role?: string; method?: string };
@@ -507,7 +561,7 @@ async function mockHsApi(opts: {
         },
       };
     }
-    if (p === "/v1/version") return { status: 200, body: { api_version: "0.8.6", version: "1.2.1" } };
+    if (p === "/v1/version") return { status: 200, body: { api_version: "0.8.6", version: "1.3.1" } };
     const shared = p.includes(`/${sh}/`);
     const shPost = shared && req.method === "POST" && !p.endsWith("/recall") && !p.endsWith("/reflect");
     if (opts.scoped && ((!shared && role === "reader") || (shared && role === "router") || (shPost && role === "reader"))) return { status: 403,
@@ -1283,7 +1337,7 @@ describe("verified Hindsight endpoints", () => {
     eq([tRes.healthy, tRes.endpoints[0]?.detail.includes("TIMEOUT"), Date.now() - t0 < 7_000], [false, true, true]);
   });
 
-  it("enforces Step 6 Hindsight 1.2.1 retain/recall, project tag ownership on shared pages, and Router-only private curation",
+  it("enforces Step 6 Hindsight 1.3.1 retain/recall, project tag ownership on shared pages, and Router-only private curation",
     async () => {
     const srv = await upstream({ step6: true });
     const cfg = secMem({ endpoint: srv.endpoint });

@@ -6,7 +6,7 @@ from importlib.metadata import version
 
 from .policy import AccessPolicy
 
-SUPPORTED_HINDSIGHT_VERSION = "1.2.1"
+SUPPORTED_HINDSIGHT_VERSION = "1.3.1"
 
 
 def secure_app(memory, *, policy: AccessPolicy, initialize_memory: bool = True, database_url: str | None = None):

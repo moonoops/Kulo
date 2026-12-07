@@ -6,7 +6,7 @@ import {
 import { escapeUntrustedText, redactSensitiveText, type ChatAttachment, type MediaJob, type MediaJobSource, type TicketRecord } from "@kulo/protocol";
 import { kset, sha256, vals } from "./capability-helpers.js";
 import type { KuloCapabilities } from "./capabilities.js";
-import { submitAutomaticChatInput } from "./chat-control.js";
+import { submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { compact } from "./core/validation.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import type { HubTopicManager } from "./hub-topic-manager.js";
@@ -40,6 +40,7 @@ export interface HubMediaDeliveryDeps {
   topics: Pick<HubTopicManager, "refreshTopic" | "ensureTopicWatchedByConversation">;
   runtimeGates: Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive" | "resumeIfNotRecovering" | "broadcastTickets">;
   ticketWaitPort: { queueWaitReconcile: () => Promise<void>; resumeWaitingTicket: (ticketId: string, context: Context) => Promise<void> };
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<unknown> | void;
 }
 
 export const DEFAULT_BATCH_COALESCE_MAX_MS = 60_000;
@@ -325,6 +326,7 @@ export class HubMediaDelivery {
     let wakeTicket: string | undefined;
     let reconcileCid: number | undefined;
     let pendingCount: number | undefined;
+    let acpRelay: AcpMainBrainRelayDispatch | undefined;
     const [snap, settingsSnap] = await this.#snapPair();
     const settingsCid = parseSettingsTopicConversationId(job.source.topicId);
     const recipientId = settingsCid ?? snap?.topics?.[job.source.topicId]?.conversationId;
@@ -354,11 +356,12 @@ export class HubMediaDelivery {
       }
       markNotice(notices, noticeKey);
       if (needsUser && recipient?.id === targetCid) {
-        await submitAutomaticChatInput(tx, recipient, {
+        const submitted = await submitAutomaticChatInputWithMeta(tx, recipient, {
           type: "input", whenBusy: "followUp", requestId: `kulo:media-review:${noticeKey}`,
           content: `[KULO_WORKER_RELAY]\nBackground media job requires coordinator attention: ${escapeUntrustedText(msg)}\nVerify the actual issue first before deciding whether to inform the user; this notice grants no extra execution permissions.`,
           entry: { kind: WorkerRelayEntry.kind, data: { ticketId: ticket.id, title: ticket.title, role: ticket.role, state: "blocked", summary: msg, deliverable: null, question: msg } },
         });
+        acpRelay = submitted.acpRelay;
       }
       if (!isWaitingOnJob(ticket, job.id)) return;
       if (needsUser) {
@@ -375,6 +378,9 @@ export class HubMediaDelivery {
     await this.#refreshOrigin(job.source.topicId, settingsCid, settingsSnap);
     if (reconcileCid !== undefined) void this.#reconcileRelay(reconcileCid).catch(() => {});
     if (wakeTicket) await this.#wakeTicket(wakeTicket);
+    if (acpRelay && this.#d.onAcpMainBrainRelay) {
+      await Promise.resolve(this.#d.onAcpMainBrainRelay(acpRelay, BACKGROUND_CONTEXT)).catch(() => {});
+    }
     await runtimeGates.broadcastTickets(BACKGROUND_CONTEXT);
   }
 
@@ -459,7 +465,7 @@ export class HubMediaDelivery {
     type Outcome =
       | { action: "idle" | "discarded" }
       | { action: "defer"; delayMs: number; count: number }
-      | { action: "flushed"; topicId: string; batchKey: string; submissionId?: SubmissionId; failed: MediaRelayJobSummary[] };
+      | { action: "flushed"; topicId: string; batchKey: string; submissionId?: SubmissionId; acpRelay?: AcpMainBrainRelayDispatch; failed: MediaRelayJobSummary[] };
 
     const outcome = await this.#commit<Outcome>(async (tx) => {
       const notices = await tx.doc(MediaNoticesDoc);
@@ -493,14 +499,14 @@ export class HubMediaDelivery {
       }
       const batch = buildMediaRelayBatch({ convKey: key, queue, jobsById: jobsDoc.jobs, activeSiblings, capabilityNames, redact });
       await injectEventToolsInTx(tx, cid as ConversationId, ["kulo_inspect_asset", "kulo_media_job"]);
-      const submissionId = await submitAutomaticChatInput(tx, recipient, {
+      const submitted = await submitAutomaticChatInputWithMeta(tx, recipient, {
         type: "input", whenBusy: "followUp", requestId: batch.requestId, content: batch.content,
         entry: { kind: MediaRelayEntry.kind, data: { batchKey: batch.batchKey, jobs: batch.summaries, createdAt: now } },
-      });
+      }, now);
       for (const item of batch.sorted) notices.notices[item.eventKey] = true;
       delete notices.pendingRelays![key];
       pruneMediaNotices(notices);
-      return { action: "flushed", topicId, batchKey: batch.batchKey, submissionId, failed: batch.failedSummaries };
+      return { action: "flushed", topicId, batchKey: batch.batchKey, submissionId: submitted.submissionId, acpRelay: submitted.acpRelay, failed: batch.failedSummaries };
     });
 
     if (outcome.action === "defer") {
@@ -510,7 +516,11 @@ export class HubMediaDelivery {
     this.#clearTimer(key);
     this.#setPending(cid, 0);
     if (outcome.action !== "flushed") return;
-    runtimeGates.resumeIfNotRecovering();
+    if (outcome.acpRelay && this.#d.onAcpMainBrainRelay) {
+      await Promise.resolve(this.#d.onAcpMainBrainRelay(outcome.acpRelay, BACKGROUND_CONTEXT)).catch(() => {});
+    } else {
+      runtimeGates.resumeIfNotRecovering();
+    }
     topics.refreshTopic(outcome.topicId);
     if (outcome.submissionId !== undefined && outcome.failed.length) {
       this.#watchFallback(cid, outcome.topicId, outcome.batchKey, outcome.submissionId, outcome.failed);

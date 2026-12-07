@@ -21,13 +21,17 @@ _WORKER_BLOCKED = [
     *[("GET", f"{_BANKS}/kulo-shared{s}") for s in (
         "/config", "/export", "/pages/export", "/knowledge-base/export",
         "/documents/export", "/memories/list", "/llm-requests",
+        "/observations/tree", "/stats/summary",
     )],
     *[("POST", f"{_BANKS}/kulo-shared{s}") for s in (
         "/aliases", "/clone?target_bank_id=kulo-core", "/mental-models",
         "/mental-models/model-1/refresh", "/import",
     )],
     ("PATCH", f"{_BANKS}/kulo-shared/memories/unit-123"),
-    ("GET", _BANKS), ("POST", "/mcp/"), ("POST", "/mcp/kulo-core/"),
+    ("GET", _BANKS), ("GET", "/v1/default/knowledge-banks"), ("POST", "/v1/default/knowledge-banks"),
+    ("GET", "/v1/default/knowledge-banks/kulo-core"), ("POST", "/v1/default/knowledge-banks/kulo-shared/search"),
+    ("POST", "/v1/default/knowledge-banks/kulo-shared/ingest"),
+    ("POST", "/mcp/"), ("POST", "/mcp/kulo-core/"),
     ("GET", "/metrics"), ("GET", "/openapi.json"),
     ("GET", f"{_BANKS}/shared-alias/documents"),
     ("GET", f"{_BANKS}/kulo-shared/../kulo-core/documents"),
@@ -133,6 +137,21 @@ async def test_engine_hooks_check_canonical_bank_and_reject_management(policy):
     assert await tenant.get_allowed_config_fields(None, "kulo-shared") == set()
     write.operation = "new_unreviewed_operation"
     assert not (await validator.precheck(write)).allowed
+
+    r_ctx = RequestContext(api_key=policy.router_key)
+    for kb_hook in ("validate_knowledge_bank_read", "validate_knowledge_bank_write", "validate_create_knowledge_bank"):
+        for req_ctx in (w_ctx, r_ctx):
+            kb_ctx = SimpleNamespace(bank_id="kulo-shared", request_context=req_ctx, operation="search_knowledge_bank")
+            res = await getattr(validator, kb_hook)(kb_ctx)
+            assert not res.allowed and res.status_code == 403
+    assert (await validator.knowledge_bank_list_scope(w_ctx)).bank_ids == []
+    assert (await validator.knowledge_bank_list_scope(r_ctx)).bank_ids == []
+    kb_list_ctx = SimpleNamespace(banks=[{"bank_id": "kulo-shared"}], request_context=r_ctx)
+    assert (await validator.filter_knowledge_bank_list(kb_list_ctx)).banks == []
+    assert (await validator.bank_list_scope(w_ctx)).bank_ids == ["kulo-shared"]
+    assert (await validator.bank_list_scope(r_ctx)).bank_ids == ["kulo-core", "kulo-shared"]
+    bank_list_ctx = SimpleNamespace(banks=[{"bank_id": "kulo-core"}, {"bank_id": "kulo-shared"}, {"bank_id": "other"}], request_context=w_ctx)
+    assert (await validator.filter_bank_list(bank_list_ctx)).banks == [{"bank_id": "kulo-shared"}]
 
 
 @pytest.mark.parametrize("method,path", _WORKER_BLOCKED)

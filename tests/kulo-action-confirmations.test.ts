@@ -566,7 +566,11 @@ describe("Worker sandbox & HostActionService", () => {
     const sRead = await run([`cat ${JSON.stringify(j(sec, "credentials.json"))}`]);
     const sWrite = await run([`echo pwn > ${JSON.stringify(j(sec, "pwn.txt"))}`]);
     eq([sRead.ok, sRead.stdout.includes("top-secret"), sWrite.ok, exists(j(sec, "pwn.txt"))], [false, false, false, false]);
-    const mv = spawnSync("/usr/bin/sandbox-exec", ["-p", hostProf({ protectedPaths: [sec] }), "/bin/mv", sec, j(root, "mv")], { encoding: "utf8" });
+    const prof = hostProf({ protectedPaths: [sec] });
+    expect(prof).toContain("/Library/LaunchAgents");
+    expect(prof).toContain(".zshrc");
+    expect(prof).toContain(".bash_profile");
+    const mv = spawnSync("/usr/bin/sandbox-exec", ["-p", prof, "/bin/mv", sec, j(root, "mv")], { encoding: "utf8" });
     eq([mv.status !== 0, exists(sec)], [true, true]);
   });
 

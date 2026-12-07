@@ -6,6 +6,7 @@ import * as P from "@kulo/protocol";
 import type { KuloActionConfirmations } from "./action-confirmations.js";
 import * as AR from "./agent-routing.js";
 import { formatComputerHandoffResumePrompt } from "./action-confirmations.js";
+import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { KuloConnections } from "./connections.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
@@ -54,6 +55,7 @@ export interface TicketControlPorts {
   ticketDispatch: Pick<TicketDispatchService, "agentDispatchSource">; mediaJobs: () => KuloMediaJobs;
   workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
   transcribeVoiceAsset: (assetId: string, opts: { topicId: string; principalId: string }, ctx: Context) => Promise<unknown>;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<unknown> | void;
 }
 interface TicketControlServiceDeps {
   harness: Harness; envManager: EnvManager; projects: KuloProjects; uploads: KuloUploadStore;
@@ -198,6 +200,7 @@ export class TicketControlService {
             await conf.resolveFromUiSubmit(pend.cardId, Object.entries(pend.actionMap).find(([, v]) => v === "manual")?.[0] ?? "", { instruction: manualText }, ctx);
           }
           const originConv = await d.harness.conversation(TD.originConvIdOf(t), ctx);
+          let acpRelay: AcpMainBrainRelayDispatch | undefined;
           const card = await d.harness.commit(async (tx) => {
             const st = await tx.doc(S.KuloStateDoc);
             const live = st.tickets[p.ticketId];
@@ -208,15 +211,19 @@ export class TicketControlService {
             live.waiting = { reason: "coordinator", since: now, detail: manualText || live.waiting?.detail, waitToken: `host-action-req:${pend.id}`, requestId: pend.id };
             live.updatedAt = now;
             if (originConv) {
-              await TD.submitOriginEventInTx(tx, originConv, {
-                content: this.#redact(formatUserTaskInstructionMessage({ title: live.title, ticketId: live.id, requestId: pend.id, manualText })),
+              const submitted = await TD.submitOriginEventInTx(tx, originConv, {
+                content: ({ isAcp }) => this.#redact(formatUserTaskInstructionMessage({ title: live.title, ticketId: live.id, requestId: pend.id, manualText, acpMainBrain: isAcp })),
                 requestId: `kulo:task-manual:${pend.id}:${cleanCmdId ?? randomUUID()}`, entryKind: S.CoordinatorEventEntry.kind,
                 entryData: { eventKind: "user_task_instruction", requestId: pend.id, ticketId: live.id, manualText, createdAt: now },
                 eventTools: ["kulo_host_action_decide"],
               });
+              acpRelay = submitted.acpRelay;
             }
             return this.#card(live);
           }, ctx);
+          if (acpRelay && d.ports.onAcpMainBrainRelay) {
+            await Promise.resolve(d.ports.onAcpMainBrainRelay(acpRelay, ctx)).catch(() => {});
+          }
           d.runtimeGates.resumeIfNotRecovering();
           await d.runtimeGates.broadcastTickets(ctx);
           return card;
@@ -313,7 +320,7 @@ export class TicketControlService {
         return noop();
       }
       if (!live.externalExecution && live.status === "running" && !live.waiting && !parking && this.#online(live)) {
-        await workerConv.submit(tx, {
+        await workerConv.admit(tx, {
           type: "input", content: prepared.content, whenBusy: "steer",
           entry: userDisplayEntry(`【主控补充引导】\n${prompt}`, prepared.attachments, undefined, replyTo),
           requestId: `kulo:steer:${cleanCmdId ?? randomUUID()}`,

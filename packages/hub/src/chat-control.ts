@@ -55,18 +55,23 @@ export async function submitAutomaticChatInput(tx: D.Tx, conv: D.ConversationHan
     const data: Record<string, unknown> = { ...(asRecord(d.entry.data) ?? {}) };
     if (k !== S.CoordinatorEventEntry.kind && data.sourceEntryKind === undefined) data.sourceEntryKind = k;
     const entry = buildContextOnlyWriteEntry(extractDraftText(d.content), S.CoordinatorEventEntry.kind, data);
-    return conv.submit(tx, compact({ type: "write" as const, requestId: reqId, entry }));
+    return conv.admit(tx, compact({ type: "write" as const, requestId: reqId, entry }));
   }
-  if (!def) return conv.submit(tx, d);
+  if (!def) return conv.admit(tx, d);
   if (reqId && (def.some((i) => i.requestId === reqId) || (await tx.submissionByRequest(conv.id, reqId)))) return;
   def.push(clone(d) as D.InputSubmissionDraft);
 }
 export interface AcpMainBrainRelayDispatch {
   topicId: string; conversationId: number; submissionId: number; promptText: string; requestId: string; receivedAt: number;
 }
+export type AcpMainBrainRelayTurnHandle = { turnId: string; done: Promise<void> };
+export async function isAcpMainBrainConversationInTx(tx: D.Tx, conversationId: number): Promise<boolean> {
+  const [st, cfg] = await Promise.all([tx.doc(S.KuloStateDoc), tx.doc(KuloSettingsDoc)]);
+  return shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfg.model?.mainBrain?.provider), conversationId, st);
+}
 export async function submitAutomaticChatInputWithMeta(
   tx: D.Tx, conv: D.ConversationHandle, d: AutomaticChatInputDraft, now = Date.now(),
-): Promise<{ submissionId?: D.SubmissionId; acpRelay?: AcpMainBrainRelayDispatch }> {
+): Promise<{ submissionId?: D.SubmissionId; acpRelay?: AcpMainBrainRelayDispatch; isAcp?: boolean }> {
   const [st, cfg] = await Promise.all([tx.doc(S.KuloStateDoc), tx.doc(KuloSettingsDoc)]);
   const ck = String(conv.id);
   const paused = Boolean(st.pausedChats?.[ck]);
@@ -82,5 +87,5 @@ export async function submitAutomaticChatInputWithMeta(
         receivedAt: now,
       }
     : undefined;
-  return compact({ submissionId, acpRelay });
+  return compact({ submissionId, acpRelay, isAcp: isAcp ? true : undefined });
 }

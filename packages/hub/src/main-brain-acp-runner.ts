@@ -14,7 +14,12 @@ import { KuloUserEntry } from "./ui-cards.js";
 export { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-brain-delta-sync.js";
 
 const THROTTLE_MS = 100;
-const BINDING_KEYS = ["clientId", "envId", "sessionId", "syncedThroughEntryId"] as const;
+const BINDING_KEYS = ["clientId", "envId", "sessionId", "syncedThroughEntryId", "toolSurfaceVersion"] as const;
+const SILENT_ACKS = ["[WATCHDOG_OK]", "[COORDINATOR_OK]", "[RECOVERY_OK]"] as const;
+const isSilentAckPrefix = (text: string) => {
+  const trimmed = text.trim();
+  return trimmed.length >= 2 && (P.isSilentCoordinatorReplyText(trimmed) || SILENT_ACKS.some((a) => a.startsWith(trimmed)));
+};
 export const MainBrainStateDoc = D.defineDoc<{ sessions: Record<string, P.MainBrainSessionBinding> } & D.JsonObject>({
   kind: "kulo.main_brain", version: 1, scope: "session",
   initial: () => ({ sessions: {} }) as { sessions: Record<string, P.MainBrainSessionBinding> } & D.JsonObject,
@@ -150,11 +155,11 @@ export class MainBrainAcpRunner {
   async enqueueRelay(
     relay: { topicId: string; conversationId: number; submissionId: number; promptText: string; requestId: string; receivedAt: number },
     ctx: Context = BG,
-  ): Promise<void> {
-    if (this.#closed || !this.isActiveForSettings()) return;
+  ): Promise<{ turnId: string; done: Promise<void> } | undefined> {
+    if (this.#closed || !this.isActiveForSettings()) return undefined;
     const sub = await this.#d.harness.submission(relay.submissionId as D.SubmissionId, ctx);
     const rec = sub ? await sub.status(ctx) : undefined;
-    this.enqueueTurn(compact({
+    return this.enqueueTurn(compact({
       topicId: relay.topicId, conversationId: relay.conversationId,
       inputEntryId: rec?.status === "done" && rec.entry != null ? Number(rec.entry) : undefined,
       promptText: relay.promptText, requestId: relay.requestId, whenBusy: "followUp" as const, receivedAt: relay.receivedAt,
@@ -166,13 +171,13 @@ export class MainBrainAcpRunner {
     let sawAssistant = false;
     for (const entry of (await conv.entries({ order: "descending" }, 20, undefined, ctx)).items) {
       if (D.AssistantEntry.is(entry)) { sawAssistant = true; continue; }
-      if (!sawAssistant && CoordinatorEventEntry.is(entry) && entry.data.sourceEntryKind === WorkerRelayEntry.kind) {
+      if (!sawAssistant && CoordinatorEventEntry.is(entry) && (entry.data.sourceEntryKind === WorkerRelayEntry.kind || Boolean(entry.data.eventKind))) {
         const ext = DS.extractMainBrainEntryPlainText(entry, { uploads: this.#d.uploads, redact: this.#redact });
         if (ext?.text) {
           this.#overlays.delete(cid);
           this.enqueueTurn(compact({
             topicId, conversationId: cid, inputEntryId: Number(entry.id), promptText: ext.text,
-            whenBusy: "followUp" as const, receivedAt: typeof entry.data.at === "number" ? entry.data.at : undefined,
+            whenBusy: "followUp" as const, receivedAt: typeof entry.data.at === "number" ? entry.data.at : typeof entry.data.createdAt === "number" ? entry.data.createdAt : undefined,
             requestId: `retry-${randomUUID()}`,
           }));
           return true;
@@ -274,7 +279,10 @@ export class MainBrainAcpRunner {
   }
   async #persistBinding(cid: number, client: P.ExternalClientConnection, sessionId?: string, synced?: number, prev?: P.MainBrainSessionBinding) {
     if (!sessionId) return;
-    const next: P.MainBrainSessionBinding = compact({ clientId: client.id, envId: client.envId, sessionId, syncedThroughEntryId: synced });
+    const next: P.MainBrainSessionBinding = compact({
+      clientId: client.id, envId: client.envId, sessionId, syncedThroughEntryId: synced,
+      toolSurfaceVersion: P.MAIN_BRAIN_TOOL_SURFACE_VERSION,
+    });
     if (prev && BINDING_KEYS.every((k) => prev[k] === next[k])) return;
     await this.#d.harness.commit(async (tx) => {
       const doc = await tx.doc(MainBrainStateDoc);
@@ -329,7 +337,10 @@ export class MainBrainAcpRunner {
         return await this.#handleFailure(item, new Error("no_online_antigravity: 没有在线的 Antigravity 客户端"), settings);
       }
       selectedId = client.id;
-      const sameClient = Boolean(prev && prev.clientId === client.id && prev.envId === client.envId), prevSessionId = sameClient ? prev?.sessionId : undefined;
+      const sameClient = Boolean(
+        prev && prev.clientId === client.id && prev.envId === client.envId
+        && (prev.toolSurfaceVersion ?? 1) === P.MAIN_BRAIN_TOOL_SURFACE_VERSION,
+      ), prevSessionId = sameClient ? prev?.sessionId : undefined;
       a.envId = client.envId;
       a.runId = `mb-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
       this.#overlay(tid, cid, { busy: true, responseId: item.turnId, streamingText: item.carriedText ?? "" }, true);
@@ -401,8 +412,9 @@ export class MainBrainAcpRunner {
         const term = DS.isTerminalExternalRunState(snap.state), termFail = term && snap.state !== "completed";
         if ((!sawTool && snap.text.length > lastLen) || term) activeTool = undefined;
         lastLen = snap.text.length;
+        const rawStream = joinCarried(this.#redact(snap.text));
         this.#overlay(tid, cid, {
-          busy: !termFail, responseId: item.turnId, streamingText: joinCarried(this.#redact(snap.text)),
+          busy: !termFail, responseId: item.turnId, streamingText: isSilentAckPrefix(rawStream) ? "" : rawStream,
           streamingThinking: this.#redact(snap.streamingThinking ?? ""), activeTools: activeTool ? [activeTool] : [],
         }, termFail);
       };

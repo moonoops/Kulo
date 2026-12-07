@@ -9,7 +9,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { obj } from "@earendil-works/pi-schema";
 import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
 import type { KuloHub } from "@kulo/hub";
-import {defaultRolePresets, describeKuloError, directExternalClientRoleId,
+import {defaultRolePresets, describeKuloError, directExternalClientRoleId, MAIN_BRAIN_TOOL_SURFACE_VERSION, parseMainCheckinCronExpr,
   type EnvNodeDescriptor,
   type ExternalAgentRequest, type ExternalAgentResponse, type ExternalClientConnection,
   type LiveStreamState, type ProjectView, type RolePreset, type TicketCardView,} from "@kulo/protocol";
@@ -48,7 +48,8 @@ import { fixedMainBrainFallbackMessage,
   generateMainBrainFallback } from "../packages/hub/src/main-brain-delta-sync.js";
 import { buildContextOnlyWriteEntry,
   shouldSubmitAsContextOnlyWrite } from "../packages/hub/src/main-brain-wake-gate.js";
-import { MainCheckinScheduler } from "../packages/hub/src/main-checkin-scheduler.js";
+import { MainCheckinScheduler, computeNextMainCheckinRunAt } from "../packages/hub/src/main-checkin-scheduler.js";
+import { detectSenderLocalSignals } from "../packages/hub/src/env-routing-policy.js";
 import { buildMainBrainSystemPromptAppend,
   formatMainBrainUserPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
@@ -294,10 +295,23 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
         { goal: "fix bug", target_device: "macbook", read_only: true,
           attachments: ["att-1"] }, true],
       ["kulo_dispatch", { goal: "fix bug", unknownKey: 1 }, false],
+      ["kulo_dispatch", { goal: "check", execute_at: "2026-12-07T14:00:00+08:00", repeat_every_seconds: 1800 }, true],
+      ["kulo_dispatch", { goal: "check", repeat_every_seconds: 1800 }, false],
         ["kulo_tasks", { action: "status" }, true],
       ["kulo_tasks", { action: "stop", task_id: "t-1" }, true],
         ["kulo_tasks", { action: "stop" }, false],
-        ["kulo_tasks", { action: "apply_staged", task_id: "t-1" }, false],
+      ["kulo_tasks", { action: "steer", task_id: "t-1", text: "go on" }, true],
+      ["kulo_tasks", { action: "approve_permission", task_id: "t-1", permission_id: "p-1", run_epoch: 1, mode: "decide", choice_id: "allow" }, true],
+      ["kulo_tasks", { action: "approve_permission", task_id: "t-1", permission_id: "p-1", run_epoch: 1, mode: "decide" }, false],
+      ["kulo_tasks", { action: "approve_permission", task_id: "t-1", permission_id: "p-1", run_epoch: 1, mode: "ask_user" }, true],
+      ["kulo_tasks", { action: "decide_host_action", request_id: "req-1", decision: "approve" }, true],
+      ["kulo_tasks", { action: "apply_staged", task_id: "t-1" }, false],
+      ["kulo_messages", { action: "digests", hours: 12 }, true],
+      ["kulo_messages", { action: "lark_read", chat_id: "oc_1" }, true],
+      ["kulo_messages", { action: "lark_read" }, false],
+      ["kulo_messages", { action: "lark_propose_reply", chat_id: "oc_1", text: "hi" }, true],
+      ["kulo_schedule", { action: "checkin_create", title: "巡检", instruction: "查消息", schedule_kind: "cron", cron_expr: "0,30 9-11 * * 1-5", timezone: "Asia/Shanghai" }, true],
+      ["kulo_schedule", { action: "checkin_create", title: "巡检" }, false],
     ] as const) is(validateMainBrainToolArguments(tool, args), ok);
 
     const mcpCalls: MainBrainMcpInvocation[] = [];
@@ -319,7 +333,7 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
           (await rpc(4, "tools/call",
         { name: "kulo_dispatch",
           arguments: { goal: "check repo", target_device: "macbook" } })).status,
-        mcpCalls,], [401, ["kulo_memory", "kulo_dispatch", "kulo_tasks"], -32602, 200,
+        mcpCalls,], [401, ["kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule"], -32602, 200,
       [{ scopeKind: "main", runId: "run-1", taskId: "mc-42", runEpoch: 3,
         cwd: "/tmp/mb", allowSubagents: false, conversationId: 42, turnToken: "tok-42",
           name: "kulo_dispatch",
@@ -491,9 +505,32 @@ describe("MainBrain MCP Dispatcher (main-brain-mcp-dispatch)", () => {
       { ticket: { id: "T-0042", status: "stopped" } });
     eq([sSpy.mock.calls[0]![0], sSpy.mock.calls[0]![3]], ["T-0042", { conversationId: 5,
       originTurn: { conversationId: 5, inputEntryIds: [41, 42] } }]);
-    for (const action of ["apply_staged", "approve", "close", "steer", "delete"]) {
+    for (const action of ["apply_staged", "approve", "close", "delete"]) {
       await rejC(call("kulo_tasks", { action, task_id: "T-0042" }),
         "main_brain_task_action_denied");}
+    const permSpy = vi.fn(async () => ({ status: "ok" }));
+    const hostSpy = vi.fn(async () => ({ status: "executed" }));
+    const steerSpy = vi.fn(async () => fakeTkt("T-0042", "running"));
+    const inspSpy = vi.fn(async () => ({ ticketId: "T-0042", status: "running" }));
+    const extDisp = mkDispH({
+      handleExternalAgentPermission: permSpy, decideHostAction: hostSpy, steerTicket: steerSpy, inspectWorker: inspSpy,
+    });
+    mo(await extDisp.call("kulo_tasks", { action: "approve_permission", task_id: "T-0042", permission_id: "p-1", run_epoch: 1, mode: "decide", choice_id: "allow" }), { status: "ok" });
+    expect(permSpy).toHaveBeenCalledWith(
+      { ticketId: "T-0042", permissionId: "p-1", runEpoch: 1, mode: "decide", choiceId: "allow" },
+      expect.objectContaining({ conversationId: 5 }), expect.anything(),
+    );
+    mo(await extDisp.call("kulo_tasks", { action: "decide_host_action", request_id: "ha-1", decision: "ask_user", reason: "confirm" }), { status: "executed" });
+    expect(hostSpy).toHaveBeenCalledWith(
+      { requestId: "ha-1", decision: "ask_user", reason: "confirm" },
+      expect.objectContaining({ conversationId: 5 }), expect.anything(),
+    );
+    mo(await extDisp.call("kulo_tasks", { action: "steer", task_id: "T-0042", text: "continue", interrupt: true }), { ticket: { id: "T-0042" } });
+    expect(steerSpy).toHaveBeenCalled();
+    mo(await extDisp.call("kulo_tasks", { action: "inspect", task_id: "T-0042" }), { ticketId: "T-0042" });
+    expect(inspSpy).toHaveBeenCalledWith(5, "T-0042", expect.anything());
+    await extDisp.call("kulo_dispatch", { goal: "Scheduled check", execute_at: "2026-12-07T14:00:00+08:00", repeat_every_seconds: 1800 });
+    mo(extDisp.dSpy.mock.calls.at(-1)?.[0], { executeAt: "2026-12-07T14:00:00+08:00", repeatEverySeconds: 1800 });
 
     const capped = mkDispH({memoryRecall: async () => ({ note: "leaked TOP_SECRET_CONN_VALUE here" }),
       historySearch: async () => ({ blob: "中".repeat(MAIN_BRAIN_MCP_RESULT_MAX_BYTES) }),});
@@ -1644,7 +1681,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     const rootConv = (await f.hub.harness.conversation(1 as ConversationId, ctx))!;
     const writeWake = (requestId: string, text: string,
       extra: Record<string, unknown> = {}) =>
-      f.hub.harness.commit(async (tx) => {await rootConv.submit(tx,
+      f.hub.harness.commit(async (tx) => {await rootConv.admit(tx,
         {type: "write", requestId,
           entry: buildContextOnlyWriteEntry(text, CoordinatorEventEntry.kind,
             { eventKind: "assistant_proactive_wake", createdAt: Date.now(),
@@ -1952,4 +1989,183 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       ._rt.failureRecovery.review("T-9001", startedAt, ctx);
     await f.waitR("后台任务失败已同步", expTopic.id);
     is(f.api(), 0);
+  });
+
+  it("wakes ACP main brain on external permissions, falls back to user card on non-decision, supports kulo_messages/kulo_schedule cron & fixes local routing", async () => {
+    // 1) Cron parser & cadence guard + next run computation (workday 09:30-11:30 / 13:30-17:30)
+    is(parseMainCheckinCronExpr("* * * * *"), null);
+    is(parseMainCheckinCronExpr("*/5 * * * *"), null);
+    expect(parseMainCheckinCronExpr("0,30 9-11,13-17 * * 1-5")).not.toBeNull();
+    eq(parseMainCheckinCronExpr("0,30 9-11,13-17 * * MON-FRI")?.daysOfWeek, [1, 2, 3, 4, 5]);
+    const mon0930 = Date.parse("2026-12-07T09:30:00+08:00");
+    is(
+      computeNextMainCheckinRunAt({ kind: "cron", expr: "0,30 9-11,13-17 * * 1-5", timezone: "Asia/Shanghai" }, mon0930),
+      Date.parse("2026-12-07T10:00:00+08:00"),
+    );
+    const fri1730 = Date.parse("2026-12-11T17:30:00+08:00");
+    is(
+      computeNextMainCheckinRunAt({ kind: "cron", expr: "30 9,13 * * 1-5", timezone: "Asia/Shanghai" }, fri1730),
+      Date.parse("2026-12-14T09:30:00+08:00"),
+    );
+
+    // 2) "本机" in model-written goal/scope must NOT falsely trigger sender-local override when user did not say "本机"
+    is(detectSenderLocalSignals({ userMessage: "帮我补查一下飞书", goal: "在 MacMini 本机检查 lark-cli", scope: "MacMini 本机只读" }), false);
+    is(detectSenderLocalSignals({ userMessage: "检查本机日志", goal: "检查日志", scope: "只读" }), true);
+
+    // 3) End-to-end ACP Hub: permission wakeup + silent decide, permission fallback to UI card, kulo_messages & kulo_schedule
+    const permPrompts: string[] = [];
+    let permMode: "auto_approve" | "ignore_for_fallback" = "auto_approve";
+    const responded: Array<{ runId: string; permissionId: string; choiceId: string }> = [];
+    const extStates = new Map<string, { taskId: string; runEpoch: number; answered: boolean; permId: string }>();
+    let messagesRes: unknown;
+    let scheduleRes: unknown;
+    let respondedWhenCardTurnStarted = -1;
+    const f = await createMbFx({
+      onAcpTurn: async (turn) => {
+        if (turn.promptText.includes("kulo.ui.action")) {
+          respondedWhenCardTurnStarted = responded.length;
+        }
+        if (turn.promptText.includes("[KULO_EXTERNAL_PERMISSION]")) {
+          permPrompts.push(turn.promptText);
+          const tid = /(T-\d{4})/.exec(turn.promptText)?.[1] ?? "";
+          const pid = /permission_id="([^"]+)"/.exec(turn.promptText)?.[1] ?? "";
+          if (permMode === "auto_approve" && tid && pid) {
+            await turnMcp(turn, 101, "kulo_tasks", {
+              action: "approve_permission", task_id: tid, permission_id: pid, run_epoch: 1,
+              mode: "decide", choice_id: "allow_once",
+            });
+            turn.emitText("[COORDINATOR_OK]");
+          } else {
+            turn.emitText("看到了权限提示，但暂不处理");
+          }
+          turn.finish("end_turn");
+          return;
+        }
+        if (turn.promptText.includes("[KULO_WORKER_RELAY]")) {
+          turn.emitText("巡检完成：已拿到结果");
+          turn.finish("end_turn");
+          return;
+        }
+        if (turn.promptText.includes("配置巡检和查消息")) {
+          messagesRes = JSON.parse(mcpTxt((await turnMcp(turn, 201, "kulo_messages", { action: "digests", hours: 12 })).body));
+          scheduleRes = JSON.parse(mcpTxt((await turnMcp(turn, 202, "kulo_schedule", {
+            action: "checkin_create", title: "工作日巡检", instruction: "检查飞书和邮件摘要",
+            schedule_kind: "cron", cron_expr: "0,30 9-11,13-17 * * MON-FRI",
+          })).body));
+          turn.emitText("已接好消息直读和周期巡检");
+          turn.finish("end_turn");
+          return;
+        }
+        if (turn.promptText.includes("补查飞书")) {
+          const disp = await turnMcp(turn, 203, "kulo_dispatch", {
+            goal: "在 MacMini 本机检查 lark-cli 环境", scope: "MacMini 本机只读",
+            target_device: "local", agent: "codex", read_only: true,
+          });
+          turn.emitText(`已派单：${mcpTxt(disp.body).includes('"id":"T-') ? "ok" : "err"}`);
+          turn.finish("end_turn");
+          return;
+        }
+        turn.emitText("好的");
+        turn.finish("end_turn");
+      },
+    });
+    const prevMock = vi.spyOn(f.hub.envManager, "requestExternalAgent").getMockImplementation()!;
+    vi.spyOn(f.hub.envManager, "requestExternalAgent").mockImplementation(async (envId, r, sig) => {
+      if (r.operation === "run" && r.binding.kind !== "antigravity") {
+        const permId = `perm-${extStates.size + 1}`;
+        extStates.set(r.requestId, { taskId: r.taskId, runEpoch: r.runEpoch, answered: false, permId });
+        return {
+          type: "run",
+          run: {
+            id: r.requestId, taskId: r.taskId, runEpoch: r.runEpoch, kind: r.binding.kind,
+            state: "running", text: "", events: [], permissions: [], nextSequence: 1, quiescent: false,
+          },
+        };
+      }
+      if (r.operation === "inspect" && !r.runId.startsWith("mb-")) {
+        const s = extStates.get(r.runId);
+        if (s) {
+          return {
+            type: "run",
+            run: {
+              id: r.runId, taskId: s.taskId, runEpoch: s.runEpoch, kind: "codex",
+              state: s.answered ? "completed" : "waiting",
+              phase: s.answered ? "responding" : "waiting_permission",
+              text: s.answered ? "lark-cli ok" : "",
+              events: [],
+              permissions: s.answered ? [] : [{
+                id: s.permId, title: "Run read-only lark-cli check",
+                choices: [{ id: "allow_once", label: "允许本次" }, { id: "deny", label: "拒绝" }],
+              }],
+              nextSequence: s.answered ? 3 : 2,
+              quiescent: s.answered,
+            },
+          };
+        }
+      }
+      if (r.operation === "respond" && !r.runId.startsWith("mb-")) {
+        responded.push({ runId: r.runId, permissionId: r.permissionId, choiceId: r.choiceId });
+        const s = extStates.get(r.runId);
+        if (s) s.answered = true;
+        return {
+          type: "run",
+          run: {
+            id: r.runId, taskId: s?.taskId ?? "T", runEpoch: s?.runEpoch ?? 1, kind: "codex",
+            state: "running", text: "", events: [], permissions: [], nextSequence: 3, quiescent: false,
+          },
+        };
+      }
+      return prevMock(envId, r, sig);
+    });
+
+    // 3a) Test kulo_messages & kulo_schedule tools in ACP Main Brain
+    const topic = await f.hub.createTopic("飞书工作", ctx);
+    await f.ask("配置巡检和查消息", "已接好消息直读和周期巡检", { topicId: topic.id });
+    mo(messagesRes, { untrustedData: true, count: 0, digests: [] });
+    mo(scheduleRes, { checkin: { title: "工作日巡检", domain: "general", schedule: { kind: "cron", expr: "0,30 9-11,13-17 * * MON-FRI" } } });
+
+    // 3b) Test "本机" in goal from Macbook sender routes cleanly to local + wakes ACP on external permission + auto-approves silently
+    stubLocalEnvs(f.hub, [
+      compEnv("local", "MacMini", "/tmp/local", "local", true),
+      compEnv("device-mbp", "Macbook", "/tmp/mbp", "reverse-ws", true),
+    ]);
+    await f.ask("补查飞书", "已派单：ok", { topicId: topic.id, source: MBP });
+    await f.waitR("巡检完成：已拿到结果", topic.id);
+    eq([responded.length, responded[0]?.choiceId, f.api()], [1, "allow_once", 0]);
+    hasAll(permPrompts[0]!, ['kulo_tasks(action="approve_permission"']);
+    // Silent [COORDINATOR_OK] must never appear in display messages
+    expect((await f.vw(topic.id)).messages.some((m) => m.text.includes("[COORDINATOR_OK]"))).toBe(false);
+
+    // 3c) Test Host fallback: when ACP ignores permission request, Host pops confirmation card and marks awaitingUser on ticket card
+    permMode = "ignore_for_fallback";
+    const t2 = await f.hub.dispatchTicket({
+      commandId: "cmd-perm-fallback", title: "需人工确认的外部任务", goal: "g", scope: "s",
+      role: "codex", envId: "local", originConversationId: topic.conversationId,
+    }, ctx);
+    const card = await wf(async () => {
+      const cards = await f.hub.uiCards.snapshot(topic.conversationId);
+      return cards.find((c) => c.ticketId === t2.id && c.status === "ready");
+    }, 8_000);
+    const board = await f.hub.getBoardSnapshot(ctx);
+    mo(board.tickets.find((x) => x.id === t2.id)?.pendingExternalPermission, { count: 1, awaitingUser: true });
+    const allowAction = card.actions.find((a) => a.label === "允许本次")!;
+    await f.hub.submitUiAction({
+      cardId: card.cardId, commandId: "cmd-click-allow", revision: card.revision, actionId: allowAction.id, values: {},
+    });
+    await wf(async () => ((await f.st())?.tickets[t2.id]?.status === "ready" ? true : undefined), 8_000);
+    await wf(async () => (respondedWhenCardTurnStarted >= 0 ? true : undefined), 8_000);
+    eq([responded.length, responded[1]?.choiceId, respondedWhenCardTurnStarted, f.api()], [2, "allow_once", 2, 0]);
+
+    // 3d) Stale v1 MainBrainSessionBinding refreshes cleanly to v2 tool surface without losing topic history
+    const bindBefore = await f.mbSession(topic.conversationId);
+    is(bindBefore?.toolSurfaceVersion, MAIN_BRAIN_TOOL_SURFACE_VERSION);
+    await f.hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(MainBrainStateDoc);
+      const cur = doc.sessions[String(topic.conversationId)];
+      if (cur) doc.sessions[String(topic.conversationId)] = { clientId: cur.clientId, envId: cur.envId, sessionId: "stale-v1-session", syncedThroughEntryId: cur.syncedThroughEntryId };
+    }, ctx);
+    await f.ask("升级后刷新测试", "好的", { topicId: topic.id });
+    const bindAfter = await f.mbSession(topic.conversationId);
+    expect(bindAfter?.sessionId && bindAfter.sessionId !== "stale-v1-session").toBe(true);
+    is(bindAfter?.toolSurfaceVersion, MAIN_BRAIN_TOOL_SURFACE_VERSION);
   });});

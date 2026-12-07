@@ -95,7 +95,7 @@ export function resolveHubRequestAuthority(input: {
   const isMobilePrincipal = isRemote && devices.isMobilePrincipal(principalId);
   const isSshPrincipal = isRemote && devices.isSshPrincipal(principalId);
   const isHubLocalDisplay = isDirectLoopback && isLocal && credOk;
-  const isTrustedPairedPeer = (isDirect || isVerifiedMobileConnector) && isSameOrigin && isActivePaired && !isMobilePrincipal && credOk;
+  const isTrustedPairedPeer = (isDirect || isVerifiedMobileConnector) && isSameOrigin && isActivePaired && !isMobilePrincipal && !isSshPrincipal && credOk;
   const hasOwnerHubControl = (isDirect && isSameOrigin && isLocal && credOk) || isTrustedPairedPeer;
   const isDirectTls = isDirect && req.socket instanceof TLSSocket && req.socket.encrypted === true;
   const hasSecureOwnerTransport = hasOwnerHubControl && isSameOrigin && !isSshPrincipal && !isMobilePrincipal &&

@@ -42,13 +42,15 @@ export class NodeSqliteSignalStore
   }
   async nextDeviceGrantGeneration(keyId: string, env: SignalEnv, platform: SignalPlatform, bundleId: SignalBundleId, now: number): Promise<number> {
     return this.transaction(() => {
-      const existing = decodeAttestRow<SignalEnv, SignalPlatform, SignalBundleId>(this.baseSql.readAttest.get(keyId));
+      const storeKey = platform === "android" ? `play-key:${keyId}` : keyId;
+      const existing = decodeAttestRow<SignalEnv, SignalPlatform, SignalBundleId>(this.baseSql.readAttest.get(storeKey));
       if (!existing) {
-        this.baseSql.saveAttest.run(keyId, "", "", env, platform, bundleId, null, 0, 1);
+        this.baseSql.saveAttest.run(storeKey, "", "", env, platform, bundleId, null, 0, 1);
         return 1;
       }
+      if (existing.platform !== platform) throw new Error("key_platform_mismatch");
       const nextGen = existing.grantGeneration + 1;
-      this.baseSql.advanceAttest.run(existing.lastSignCount, nextGen, keyId);
+      this.baseSql.advanceAttest.run(existing.lastSignCount, nextGen, storeKey);
       return nextGen;
     }, now);
   }

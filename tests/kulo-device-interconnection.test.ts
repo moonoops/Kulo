@@ -252,12 +252,14 @@ describe("device interconnection onboarding, runtime & lifecycle", () => {
     const re = await mkHub({ stateDir: f.dir });
     const [rView, sshV] = [await re.devView(), await re.devView({ token: c2.clientToken })];
     eq([rView.hubName, rView.hubId, sshV.canManageHub, sshV.canManageStandby],
-      ["共享主脑", view.hubId, true, false]);
+      ["共享主脑", view.hubId, false, false]);
     const c2Opt = { token: c2.clientToken };
     await re.check([
       ["POST", `${DEV}/${paired.data.deviceId}/standby`, 403, { enabled: true }, c2Opt],
       ["POST", "/api/cluster/handover", 403, { targetNodeId: paired.data.deviceId }, c2Opt],
       ["POST", "/api/mobile/invitations", 403, { name: "Blocked" }, c2Opt],
+      ["POST", "/api/external-clients/connect", 403, { kind: "codex", envId: "local" }, c2Opt],
+      ["POST", "/api/skills/import", 403, { source: "example/demo" }, c2Opt],
     ]);
   });
 

@@ -70,10 +70,17 @@ export function desktopContentSecurityPolicy(html: string, origin: string, dev: 
   ].join("; ");
 }
 
-export function parseDevelopmentMode(args: readonly string[]): DevelopmentMode | undefined {
+export function hasDevelopmentModeArgs(args: readonly string[]): boolean {
+  return args.some((a) => a.startsWith("--kulo-dev-root=") || a.startsWith("--kulo-dev-control="));
+}
+
+export function parseDevelopmentMode(args: readonly string[], options?: { allow?: boolean }): DevelopmentMode | undefined {
   const root = args.find((a) => a.startsWith("--kulo-dev-root="))?.slice(16);
   const controlDir = args.find((a) => a.startsWith("--kulo-dev-control="))?.slice(19);
   if (!root && !controlDir) return undefined;
+  if (options?.allow === false) {
+    throw new Error("正式版客户端不支持开发模式参数。");
+  }
   if (!root || !controlDir || !isAbsolute(root) || !isAbsolute(controlDir)) {
     throw new Error("开发模式需要有效的源码目录和控制目录。");
   }

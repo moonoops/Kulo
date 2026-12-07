@@ -25,7 +25,8 @@ export {
   validateHindsightServicePayloads, type LocalHindsightModel, type RemoteServiceProviderSpec,
 } from "./memory-llm-bridge.js";
 
-export const MANAGED_HINDSIGHT_VERSION = "1.2.1";
+export const MANAGED_HINDSIGHT_VERSION = "1.3.1";
+const SUPPORTED_MANIFEST_VERSIONS = new Set(["1.2.1", MANAGED_HINDSIGHT_VERSION]);
 const OWNER = "kulo-managed-hindsight-v1";
 const KULO_BRIDGE = "kulo_hindsight.bridge:KuloBridgeLLM";
 const PR = "kulo-core";
@@ -36,7 +37,7 @@ const PROXY_ENV = [
   "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "TMPDIR",
 ] as const;
 const API_BASE = {
-  HOST: "127.0.0.1", MCP_ENABLED: "false", LLM_TRACE_ENABLED: "false", LOG_LEVEL: "WARNING",
+  HOST: "127.0.0.1", MCP_ENABLED: "false", ENABLE_KB: "false", LLM_TRACE_ENABLED: "false", LOG_LEVEL: "WARNING",
   WORKER_MAX_SLOTS: "2", WORKER_CONSOLIDATION_RESERVED_SLOTS: "1",
 } as const;
 
@@ -193,7 +194,7 @@ export class HindsightLocalService {
     }
     const v = JSON.parse(await fs.readFile(file, "utf8")) as Manifest;
     if (v.owner !== OWNER || v.root !== this.root || v.label !== this.#label
-      || !Number.isInteger(v.port) || v.port < 1024 || v.port > 65535 || v.version !== MANAGED_HINDSIGHT_VERSION) {
+      || !Number.isInteger(v.port) || v.port < 1024 || v.port > 65535 || !SUPPORTED_MANIFEST_VERSIONS.has(v.version)) {
       fail("Hindsight 安装清单不匹配，未作修改。");
     }
     return v;
@@ -328,7 +329,8 @@ export class HindsightLocalService {
     const phase: LocalHindsightStatus["phase"] = !m ? "absent" : m.phase === "ready" ? (running ? "ready" : "stopped") : m.phase;
     return compact({
       installed: phase === "ready" || phase === "stopped", running, platform: this.#platform(),
-      deviceName: this.#o.deviceName ?? os.hostname(), endpoint: this.#endpoint(m), version: MANAGED_HINDSIGHT_VERSION,
+      deviceName: this.#o.deviceName ?? os.hostname(), endpoint: this.#endpoint(m),
+      version: m && m.phase !== "absent" ? m.version : MANAGED_HINDSIGHT_VERSION,
       model: m?.model, ...(m ? subDefaults(m) : {}), dataDirectory: this.#p("home"), phase,
     });
   }
@@ -445,6 +447,24 @@ export class HindsightLocalService {
     m.phase = "failed";
     await this.#saveManifest(m);
   }
+  async #upgradeManagedVenv(m: Manifest, runtime: RuntimeFile, onProgress?: (phase: string) => void | Promise<void>): Promise<Manifest> {
+    await onProgress?.(`升级 Hindsight 至 ${MANAGED_HINDSIGHT_VERSION}`);
+    await this.#uv(["--version"]);
+    await this.#stop(m);
+    try {
+      const source = await this.#syncSource(false);
+      await this.#uv(["pip", "install", "--no-config", "--python", this.#py(), `hindsight-api-slim[local-onnx,embedded-db]==${MANAGED_HINDSIGHT_VERSION}`, source], 1_800_000);
+      const nextManifest: Manifest = { ...m, version: MANAGED_HINDSIGHT_VERSION };
+      put(runtime.env, "HINDSIGHT_API_", API_BASE);
+      await this.#saveRuntime(runtime.env);
+      await this.#saveManifest(nextManifest);
+      await this.#installUnit(nextManifest);
+      return nextManifest;
+    } catch (err) {
+      await this.#failManifest(m);
+      throw err;
+    }
+  }
 
   deploy(command: HindsightServiceCommand): Promise<LocalHindsightConnection> {
     return this.#queue.run(async () => {
@@ -460,8 +480,9 @@ export class HindsightLocalService {
       await this.#ensureDir(this.root, true);
       if (!m) m = { owner: OWNER, version: MANAGED_HINDSIGHT_VERSION, root: this.root, label: this.#label, port: await this.#port(), ...models, phase: "installing", commandId, serviceSetupStarted: false };
       else if (m.phase === "absent" || m.phase === "failed") {
-        if (m.phase === "failed") await this.#stop(m);
-        m = { ...m, ...models, phase: "installing", commandId, ...(m.phase === "absent" ? { serviceSetupStarted: false } : {}) };
+        const wasAbsent = m.phase === "absent";
+        if (!wasAbsent) await this.#stop(m);
+        m = { ...m, version: MANAGED_HINDSIGHT_VERSION, ...models, phase: "installing", commandId, ...(wasAbsent ? { serviceSetupStarted: false } : {}) };
         delete m.verificationId;
       } else if (m.commandId !== commandId) fail("已有未完成的 Hindsight 安装，请重试原操作。");
       await this.#saveManifest(m);
@@ -512,7 +533,8 @@ export class HindsightLocalService {
       }
       if (await this.#regular(backupPath)) {
         const bk = await this.#readJson<{ owner: string; commandId: string; manifest: Manifest; runtime: RuntimeFile }>(backupPath, "模型配置恢复记录无效。");
-        if (bk.owner !== OWNER || bk.commandId !== commandId || bk.manifest.root !== this.root || bk.runtime.owner !== OWNER) fail("请先恢复上一次模型配置操作。");
+        if (bk.owner !== OWNER || bk.commandId !== commandId || bk.manifest.root !== this.root
+          || !SUPPORTED_MANIFEST_VERSIONS.has(bk.manifest.version) || bk.runtime.owner !== OWNER) fail("请先恢复上一次模型配置操作。");
         m = bk.manifest;
         await this.#restoreAndStart(m, bk.runtime, backupPath);
       }
@@ -522,13 +544,18 @@ export class HindsightLocalService {
       const subKey = (k: "EMBEDDINGS" | "RERANKER", p: string) =>
         HINDSIGHT_SUB_SPECS[k].specs[p] ? `HINDSIGHT_API_${k}_${HINDSIGHT_SUB_SPECS[k].specs[p]!.envPrefix}_API_KEY` : undefined;
       const nextEnv = { ...before.env };
+      put(nextEnv, "HINDSIGHT_API_", API_BASE);
       this.#applyAllEnv(nextEnv, models, {
         apiKey: command.apiKey ?? (models.model.provider !== "kulo" ? reuse(models.model, m.model, originForHindsightModel, "HINDSIGHT_API_LLM_API_KEY") : undefined),
         embeddingsApiKey: command.embeddingsApiKey ?? reuse(models.embeddings, prevSub.embeddings, originForHindsightEmbeddings, subKey("EMBEDDINGS", models.embeddings.provider)),
         rerankerApiKey: command.rerankerApiKey ?? reuse(models.reranker, prevSub.reranker, originForHindsightReranker, subKey("RERANKER", models.reranker.provider)),
       });
       await onProgress?.("更新记忆模型配置");
-      if (models.model.provider === "kulo") await this.#syncSource(true);
+      if (m.version !== MANAGED_HINDSIGHT_VERSION) {
+        m = await this.#upgradeManagedVenv(m, before, onProgress);
+      } else if (models.model.provider === "kulo") {
+        await this.#syncSource(true);
+      }
       await this.#write(backupPath, JSON.stringify({ owner: OWNER, commandId, manifest: m, runtime: before }));
       await this.#saveRuntime(nextEnv);
       try {
@@ -610,8 +637,19 @@ export class HindsightLocalService {
   }
   verify(): Promise<LocalHindsightConnection> {
     return this.#queue.run(async () => {
-      const m = await this.#manifest();
+      let m = await this.#manifest();
       if (!m) fail("没有可验证的本机 Hindsight 安装。");
+      if (m.phase === "absent") fail("本机 Hindsight 已卸载，请先重新部署。");
+      if (m.version !== MANAGED_HINDSIGHT_VERSION) {
+        const runtime = await this.#runtime();
+        m = await this.#upgradeManagedVenv({ ...m, phase: "verifying" }, runtime);
+        try {
+          return await this.#verify(m, await this.#start(m));
+        } catch (err) {
+          await this.#failManifest(m);
+          throw err;
+        }
+      }
       return this.#verify(m);
     });
   }
@@ -640,7 +678,7 @@ export class HindsightLocalService {
           await this.#saveRuntime(runtime.env);
         }
         for (const dir of ["venv", "source", "python", "cache", "home/.cache", "configuration-backup.json"]) await fs.rm(this.#p(dir), { recursive: true, force: true });
-        Object.assign(m, { phase: "absent", commandId });
+        Object.assign(m, { version: MANAGED_HINDSIGHT_VERSION, phase: "absent", commandId });
         await this.#saveManifest(m);
       }
       return { ...(await this.inspect()), installed: false, running: false, phase: "absent" };

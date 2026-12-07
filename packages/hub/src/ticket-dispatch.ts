@@ -7,7 +7,7 @@ import {
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import * as AR from "./agent-routing.js";
-import { submitAutomaticChatInput, type AutomaticChatEntryKind } from "./chat-control.js";
+import { submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch, type AutomaticChatEntryKind } from "./chat-control.js";
 import { chatRoutingData } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import type { HubServices } from "./core/hub-kernel.js";
@@ -16,7 +16,7 @@ import { writeDeliveryReceipt, type DeliveryIntent } from "./delivery-receipts.j
 import * as ER from "./env-routing-policy.js";
 import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
-import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
+import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { ProjectError, type KuloProjects, type KuloProjectsState } from "./projects.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
 import { isActiveSettingsConversation, parseSettingsTopicConversationId } from "./settings-assistant.js";
@@ -205,24 +205,16 @@ export function collectSupersededAncestors(st: Readonly<S.KuloDurableState>, ori
 export async function submitOriginEventInTx(
   tx: Tx, origin: ConversationHandle,
   opts: {
-    content: string; requestId: string; entryKind: AutomaticChatEntryKind;
+    content: string | ((ctx: { isAcp: boolean }) => string); requestId: string; entryKind: AutomaticChatEntryKind;
     entryData: Record<string, unknown>; eventTools?: readonly string[];
   },
-) {
+): Promise<{ submissionId?: import("@earendil-works/pi-durable").SubmissionId; acpRelay?: AcpMainBrainRelayDispatch }> {
   const settings = await tx.doc(KuloSettingsDoc), st = await tx.doc(S.KuloStateDoc);
-  if (shouldSubmitAsContextOnlyWrite(P.isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), st)) {
-    const topic = st.topics?.[st.conversationToTopic?.[String(origin.id)] ?? ""];
-    if ((topic && (topic.deletedAt !== undefined || topic.archived)) || (await tx.submissionByRequest(origin.id, opts.requestId))) {
-      return undefined;
-    }
-    return origin.submit(tx, {
-      type: "write", requestId: opts.requestId,
-      entry: buildContextOnlyWriteEntry(opts.content, S.CoordinatorEventEntry.kind, opts.entryData),
-    });
-  }
-  if (opts.eventTools?.length) await injectEventToolsInTx(tx, origin.id, opts.eventTools);
-  return submitAutomaticChatInput(tx, origin, {
-    type: "input", content: opts.content, whenBusy: "followUp", requestId: opts.requestId,
+  const isAcp = shouldSubmitAsContextOnlyWrite(P.isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), st);
+  if (!isAcp && opts.eventTools?.length) await injectEventToolsInTx(tx, origin.id, opts.eventTools);
+  const content = typeof opts.content === "function" ? opts.content({ isAcp }) : opts.content;
+  return submitAutomaticChatInputWithMeta(tx, origin, {
+    type: "input", content, whenBusy: "followUp", requestId: opts.requestId,
     entry: { kind: opts.entryKind, data: opts.entryData as JsonObject },
   });
 }
@@ -248,6 +240,7 @@ export async function requeueTicketRunInTx(
   if (t.externalExecution) {
     delete t.externalExecution.runId;
     delete t.externalExecution.pendingPermissions;
+    delete t.externalExecution.userPromptedPermissions;
   }
   const taskId = await spawnWorkerTaskInTx(tx, o.workerTask, t, { runEpoch: next, promptOverride: o.prompt, attachmentIds: o.attachmentIds });
   t.runEpoch = next;

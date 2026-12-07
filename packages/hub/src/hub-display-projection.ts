@@ -133,7 +133,7 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
   const cite = (c: P.WebSource[]) => ({ sources: c.length ? c : undefined, searchSuggestions: c.length && sugs.length ? sugs : undefined });
 
   for (const e of es) {
-    if (S.WorkerRecoveryEntry.is(e)) {
+    if (S.WorkerRecoveryEntry.is(e) || (S.CoordinatorEventEntry.is(e) && e.data.sourceEntryKind === S.WorkerRecoveryEntry.kind)) {
       recov = true;
       continue;
     }

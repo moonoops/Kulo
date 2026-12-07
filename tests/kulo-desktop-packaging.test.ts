@@ -32,7 +32,7 @@ import { LinuxConnectionKeyStore } from "../packages/hub/src/linux-keystore.js";
 import { hasWorkerIsolation } from "../packages/hub/src/env-routing-policy.js";
 import { startNodeService, type NodeService } from "../packages/desktop/src/child-service.js";
 import {
-  desktopContentSecurityPolicy, desktopWindowChrome, externalHttpUrl, localHttpOrigin,
+  desktopContentSecurityPolicy, desktopWindowChrome, externalHttpUrl, hasDevelopmentModeArgs, localHttpOrigin,
   parseDevelopmentMode, resolveDesktopAppIdentity, resolveDesktopTrayIconChoice, resolvePackagedNodePath,
   resolvePackagedRescuePath, resolveWindowIconPath, shouldAuthorizeDesktopRequest,
 } from "../packages/desktop/src/desktop-config.js";
@@ -73,10 +73,11 @@ import {
   type WindowStateEventName,
 } from "../packages/desktop/src/window-state.js";
 import {
-  assertClosedLinks, finalizePackagedRelease, materializeWindowsNodeModules, parseCodeSigningIdentities,
-  prepareAgentClis, prepareMacAgentClis, prepareRecoveryRuntime, preserveConnectorBroker,
+  assertBundledPiImagesWasm, assertClosedLinks, finalizePackagedRelease, materializeWindowsNodeModules,
+  parseCodeSigningIdentities, prepareAgentClis, prepareMacAgentClis, prepareRecoveryRuntime, preserveConnectorBroker,
   renderLinuxCliWrapper, renderLinuxRuntimeHostWrapper, repairDeployedSelfLink, resolveDesktopChannel,
-  resolveMacSignIdentity, signMacAppBundle, verifyRecoveryCleanupRuntime, withPreservedWorkspaceState,
+  resolveMacSignIdentity, runPackagedSmokeTest, signMacAppBundle, verifyRecoveryCleanupRuntime,
+  withPreservedWorkspaceState,
 } from "../packages/desktop/scripts/package.mjs";
 import {
   patchMacAppBundleUuids, patchMachOUuidBuffer, patchMachOUuidFile, readMachOUuidsFromBuffer,
@@ -507,6 +508,51 @@ describe("packaged release identity, recovery runtime, links, broker, and CLI dr
       await rej(withPreservedWorkspaceState(w.root, async () => mutate(w)), "工作区依赖或配置发生变化");
       expect(rf(w.cache)).not.toBe(w.orig);
     }
+
+    const piStage = td();
+    const hubPkg = j(piStage, "node_modules/@kulo/hub/package.json");
+    const piDurDir = j(piStage, "node_modules/.pnpm/pi-durable/node_modules/@earendil-works/pi-durable");
+    const piImgDir = j(piStage, "node_modules/.pnpm/pi-images/node_modules/@earendil-works/pi-images");
+    writeTree(piStage, {
+      "package.json": '{"name":"@kulo/desktop","type":"module"}',
+      "node_modules/@kulo/hub/package.json": '{"name":"@kulo/hub","type":"module","main":"dist/index.js"}',
+      "node_modules/@kulo/hub/dist/index.js": "export const BILLION_CONTEXT_KERNEL_VERSION = '1'; export const inspectBundledBillionContextPackage = async () => ({ version: '1' });\n",
+      "node_modules/@kulo/env/package.json": '{"name":"@kulo/env","type":"module","main":"dist/index.js"}',
+      "node_modules/@kulo/env/dist/index.js": "export {};\n",
+      "node_modules/@kulo/cli/package.json": '{"name":"@kulo/cli","type":"module","main":"dist/index.js"}',
+      "node_modules/@kulo/cli/dist/index.js": "export {};\n",
+      "node_modules/@kulo/recovery/package.json": '{"name":"@kulo/recovery","type":"module","main":"dist/index.js"}',
+      "node_modules/@kulo/recovery/dist/index.js": "export const readReleaseManifest = async () => ({}); export const verifyRelease = async () => {};\n",
+    });
+    const realHubReq = createRequire(urlPath("../packages/hub/package.json"));
+    const realPiDurRoot = path.resolve(path.dirname(realHubReq.resolve("@earendil-works/pi-durable/images/pi-images/node")), "../../..");
+    const realPiImgRoot = path.dirname(createRequire(j(realPiDurRoot, "package.json")).resolve("@earendil-works/pi-images/pi-images.wasm"));
+    fs.cpSync(realPiDurRoot, piDurDir, { recursive: true });
+    fs.cpSync(realPiImgRoot, piImgDir, { recursive: true });
+    md(j(piStage, "node_modules/@kulo/hub/node_modules/@earendil-works"));
+    ln(path.relative(j(piStage, "node_modules/@kulo/hub/node_modules/@earendil-works"), piDurDir),
+      j(piStage, "node_modules/@kulo/hub/node_modules/@earendil-works/pi-durable"), "dir");
+    md(j(piStage, "node_modules/.pnpm/pi-durable/node_modules/@earendil-works"));
+    ln(path.relative(j(piStage, "node_modules/.pnpm/pi-durable/node_modules/@earendil-works"), piImgDir),
+      j(piStage, "node_modules/.pnpm/pi-durable/node_modules/@earendil-works/pi-images"), "dir");
+    const piWasm = j(piImgDir, "pi-images.wasm");
+    is(await assertBundledPiImagesWasm(piStage, hubPkg), fs.realpathSync(piWasm));
+    const smokeRt = td();
+    writeTree(smokeRt, { "recovery/package.json": '{"type":"module"}', "recovery/index.js": "export {};\n" });
+    is(await runPackagedSmokeTest(process.execPath, piStage, smokeRt), undefined);
+    const savedWasm = fs.readFileSync(piWasm);
+    fs.writeFileSync(piWasm, "not-valid-wasm");
+    await rej(runPackagedSmokeTest(process.execPath, piStage, smokeRt));
+    const extWasm = j(td(), "outside.wasm");
+    fs.writeFileSync(extWasm, savedWasm);
+    rm(piWasm);
+    ln(extWasm, piWasm);
+    await rej(assertBundledPiImagesWasm(piStage, hubPkg), "指向安装包外部");
+    rm(piWasm);
+    md(piWasm);
+    await rej(assertBundledPiImagesWasm(piStage, hubPkg), /Cannot find module|缺少运行文件/);
+    rm(piWasm, { recursive: true });
+    await rej(assertBundledPiImagesWasm(piStage, hubPkg));
   });
 });
 
@@ -1389,7 +1435,9 @@ describe("desktop runtime config, child-service, and security boundaries", () =>
     const [devRoot, ctrl] = [td("kulo desktop dev "), td("kulo desktop ctrl ", { mode: 0o700 })];
     writeTree(devRoot, { "package.json": '{"name":"kulo-monorepo"}', "packages/desktop/dist/runtime.js": "", "packages/desktop/scripts/dev-server.mjs": "" });
     const args = [`--kulo-dev-root=${devRoot}`, `--kulo-dev-control=${ctrl}`];
+    eq([hasDevelopmentModeArgs(args), hasDevelopmentModeArgs([])], [true, false]);
     eq([parseDevelopmentMode(args), parseDevelopmentMode([])], [{ root: fs.realpathSync(devRoot), controlDir: fs.realpathSync(ctrl) }, undefined]);
+    thr(() => parseDevelopmentMode(args, { allow: false }), "正式版客户端不支持开发模式参数");
     thr(() => parseDevelopmentMode([args[0]!]));
     ch(ctrl, 0o755);
     thr(() => parseDevelopmentMode(args), "私有目录");

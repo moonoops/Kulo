@@ -7,6 +7,7 @@ import { getOrThrow } from "@earendil-works/pi-durable/env";
 import * as P from "@kulo/protocol";
 import { resolveRoleOrDirectClient } from "./agent-routing.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
+import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { publishExecutionAsset } from "./content-assets.js";
 import { compact } from "./core/validation.js";
 import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
@@ -58,6 +59,7 @@ type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projec
     ensureTopicWatchedByConversation: (conversationId: number, ctx: Context) => Promise<void>;
     broadcastProjects: () => Promise<void>;
     steerTicket: (params: SteerTicketParams, ctx: Context) => Promise<P.TicketCardView>;
+    onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<unknown> | void;
   };
 };
 
@@ -192,12 +194,16 @@ export class TicketReconciler {
     const origin = await harness.conversation(TD.originConvIdOf(t), BG);
     if (!origin) return;
     const payload = JSON.stringify({ requestId: req.id, ticketId, connectionId: req.connectionId, reason: req.reason });
-    await harness.commit((tx) => TD.submitOriginEventInTx(tx, origin, {
+    const submitted = await harness.commit((tx) => TD.submitOriginEventInTx(tx, origin, {
       content: connectionManager.redact(formatConnectionRequestMessage(payload)),
       requestId: `kulo:connection-request:${req.id}`, entryKind: S.CoordinatorEventEntry.kind,
       entryData: { eventKind: "connection_request", requestId: req.id, ticketId, connectionId: req.connectionId, createdAt: Date.now() },
       eventTools: ["kulo_connections", "kulo_connection_decide", "kulo_connection_grant"],
     }), BG);
+    if (submitted?.acpRelay && ports.onAcpMainBrainRelay) {
+      await ports.ensureTopicWatchedByConversation(Number(origin.id), BG).catch(() => {});
+      await Promise.resolve(ports.onAcpMainBrainRelay(submitted.acpRelay, BG)).catch(() => {});
+    }
     await runtimeGates.broadcastTickets(BG);
   }
 
@@ -320,15 +326,18 @@ export class TicketReconciler {
         const origin = await harness.conversation(TD.originConvIdOf(t), BG);
         if (origin) {
           await ports.ensureTopicWatchedByConversation(Number(origin.id), BG);
-          await harness.commit((tx) => TD.submitOriginEventInTx(tx, origin, {
-            content: isBlockedCoord
-              ? formatWorkerRelayMessage({ ticketId, title: cur.title, role: cur.role, report: report ?? { state: "blocked", summary: question, question, at: Date.now() } })
-              : `[KULO_WORKER_RELAY]\nTicket ${P.escapeUntrustedText(t.title)} is waiting on user confirmation: ${P.escapeUntrustedText(question)}\nRelay this single question concisely in the active conversation language without exposing internal IDs.`,
+          const submitted = await harness.commit((tx) => TD.submitOriginEventInTx(tx, origin, {
+            content: ({ isAcp }) => (isBlockedCoord
+              ? formatWorkerRelayMessage({ ticketId, title: cur.title, role: cur.role, report: report ?? { state: "blocked", summary: question, question, at: Date.now() }, acpMainBrain: isAcp })
+              : `[KULO_WORKER_RELAY]\nTicket ${P.escapeUntrustedText(t.title)} is waiting on user confirmation: ${P.escapeUntrustedText(question)}\nRelay this single question concisely in the active conversation language without exposing internal IDs.`),
             requestId: isBlockedCoord ? `kulo:relay:${ticketId}:${epoch}` : `kulo:wait-user:${ticketId}:${epoch}`,
             entryKind: S.WorkerRelayEntry.kind,
             entryData: { ticketId, title: cur.title, role: cur.role, state: "blocked", summary: report?.summary ?? question, question, deliverable: report?.deliverable ?? null },
             eventTools: isBlockedCoord ? ["kulo_inspect", "kulo_ticket_ask_user"] : undefined,
           }), BG);
+          if (submitted?.acpRelay && ports.onAcpMainBrainRelay) {
+            await Promise.resolve(ports.onAcpMainBrainRelay(submitted.acpRelay, BG)).catch(() => {});
+          }
         }
         runtimeGates.resumeIfNotRecovering();
       }
@@ -573,6 +582,11 @@ export class TicketExternalRuntime {
       await d.harness.commit(async (tx) => {
         const live = assertExternalAgentScope({ envId: t.envId, taskId: ticketId, runEpoch, runId: ext.runId! }, (await tx.doc(S.KuloStateDoc)).tickets);
         live.externalExecution!.pendingPermissions = cloneDurable(run.permissions);
+        if (live.externalExecution!.userPromptedPermissions?.length) {
+          const active = new Set(run.permissions.map((p) => p.id));
+          const pruned = live.externalExecution!.userPromptedPermissions.filter((id) => active.has(id));
+          live.externalExecution!.userPromptedPermissions = pruned.length ? pruned : undefined;
+        }
       }, ctx);
     });
     await d.runtimeGates.broadcastTickets(ctx);

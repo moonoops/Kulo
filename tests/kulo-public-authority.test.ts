@@ -332,10 +332,10 @@ describe("connector authority, entry routes & candidates", () => {
       ["desktop-client", { "x-kulo-external-host": "hub.example:7790/path" }, true, { isSameOrigin: false }],
       [ADMIN, { "x-forwarded-proto": undefined }, true, { principalId: undefined }],
     ] as const).forEach(([tok, hdrs, mc, extra]) => has(connAuth(tok, hdrs, mc), { ...denied, ...extra }));
-    ([["desktop", true, true], ["phone", false, false], ["ssh", true, false]] as const).forEach(([peer, owner, pub]) =>
+    ([["desktop", true, true, true], ["phone", false, true, false], ["ssh", false, false, false]] as const).forEach(([peer, owner, manage, pub]) =>
       has(connAuth(`${peer}-client`), {
         principalId: peer, isVerifiedMobileConnector: true, isHubLocalDisplay: false,
-        isTrustedPairedPeer: owner, hasOwnerHubControl: owner, canManageDevices: true, canManagePublicAccess: pub,
+        isTrustedPairedPeer: owner, hasOwnerHubControl: owner, canManageDevices: manage, canManagePublicAccess: pub,
       }),
     );
   });
@@ -444,7 +444,7 @@ describe("connection HTTP routes & device state", () => {
     const phone = await conn("phone");
     has(phone.payload, { deviceId: "phone", spkiSHA256: pin });
     noProp(phone.payload, "discoverableRelays");
-    noProp((await conn("ssh")).payload, "discoverableRelays");
+    await rej(conn("ssh"), { status: 403 });
     await rej(conn("anonymous"), { status: 403 });
     eq([calls(r4.reqConn), calls(r4.discRelays)], [1, 1]);
   });
@@ -1075,6 +1075,18 @@ describe("HTTP proxy transport & Hub management auth", () => {
 
     const health = await api.get<{ ok: boolean; version: string }>("/api/health", { token: null });
     eq([health.status, Object.keys(health.data).sort(), health.data.ok], [200, ["ok", "version"], true]);
+    const sendRaw = (raw: string) => new Promise<string>((resolve, reject) => {
+      const u = new URL(f.server!.url);
+      const sock = net.createConnection({ host: u.hostname, port: Number(u.port) }, () => sock.write(raw));
+      let data = "";
+      sock.on("data", (chunk) => (data += chunk.toString("utf8")));
+      sock.on("end", () => resolve(data));
+      sock.on("error", reject);
+    });
+    const badHttp = await sendRaw("GET /api/health HTTP/1.1\r\nHost: bad:host:99999\r\nConnection: close\r\n\r\n");
+    const badWs = await sendRaw("GET /ws/client HTTP/1.1\r\nHost: bad:host:99999\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    eq([badHttp.startsWith("HTTP/1.1 400"), badWs.startsWith("HTTP/1.1 400")], [true, true]);
+    is((await api.get<{ ok: boolean }>("/api/health", { token: null })).status, 200);
     is((await api.get("/api/settings/model-configuration?clientId=win-1")).status, 200);
     const prep = await api.post<{ error?: string }>("/api/settings/model-configuration/prepare", {});
     eq([prep.status, prep.data.error?.includes("Unknown settings block")], [400, false]);
@@ -1086,6 +1098,8 @@ describe("HTTP proxy transport & Hub management auth", () => {
     await runSeq([
       ["/api/connections/permission-settings", { kind: "automation" }, "connection_permission_settings_origin_required"],
       ["/api/connections/oauth/fake-session/cancel", {}, "connection_origin_required"],
+      ["/api/external-clients/connect", { kind: "codex", envId: "local" }, "agent_origin_required"],
+      ["/api/skills/import", { source: "example/demo" }, "skill_origin_required"],
     ] as const, ([p, body, code]) => postErr(p, body, 403, code, { "sec-fetch-site": "cross-site" }));
     f.hub.beginHandoverBarrier(30_000);
     registerCleanup(() => f.hub.releaseHandoverBarrier());

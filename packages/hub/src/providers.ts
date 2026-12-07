@@ -51,8 +51,8 @@ const API_STREAM_FACTORIES: Record<P.CustomProviderApi, () => ProviderStreams> =
   "anthropic-messages": anthropicMessagesApi, "mistral-conversations": mistralConversationsApi,
   "azure-openai-responses": azureOpenAIResponsesApi, "openai-codex-responses": openAICodexResponsesApi,
   "bedrock-converse-stream": bedrockConverseStreamApi, "pi-messages": piMessagesApi,
-  "google-generative-ai": () => PC.wrapGoogleThinkingStreams(googleGenerativeAIApi()),
-  "google-vertex": () => PC.wrapGoogleThinkingStreams(googleVertexApi()),
+  "google-generative-ai": googleGenerativeAIApi,
+  "google-vertex": googleVertexApi,
 };
 const allApiStreams = () =>
   Object.fromEntries(P.CUSTOM_PROVIDER_APIS.map((a) => [a, API_STREAM_FACTORIES[a]()])) as Record<P.CustomProviderApi, ProviderStreams>;
@@ -177,7 +177,7 @@ export class KuloProviderManager {
     this.#builtinIds = new Set(builtins.map((p) => p.id));
     for (const p of builtins) {
       this.#builtinTemplates.set(p.id, p.getModels());
-      const native: Provider<Api> = PC.wrapGoogleProviderStreams(p.refreshModels ? {
+      const native: Provider<Api> = p.refreshModels ? {
         ...p,
         refreshModels: async (ctx: RefreshModelsContext) => {
           let published: ReadonlySet<string> | undefined;
@@ -194,7 +194,7 @@ export class KuloProviderManager {
             this.#recordRefresh(p.id);
           }
         },
-      } : p);
+      } : p;
       this.#nativeBuiltins.set(p.id, native);
       this.models.setProvider(native);
     }

@@ -74,11 +74,12 @@ export const EXTERNAL_AGENT_MCP_TOOL_NAMES = [
 ] as const;
 export type ExternalAgentMcpToolName = typeof EXTERNAL_AGENT_MCP_TOOL_NAMES[number];
 
-export const MAIN_BRAIN_MCP_TOOL_NAMES = ["kulo_memory", "kulo_dispatch", "kulo_tasks"] as const;
+export const MAIN_BRAIN_MCP_TOOL_NAMES = ["kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule"] as const;
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 2;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 
-export interface MainBrainSessionBinding { clientId: string; envId: string; sessionId: string; syncedThroughEntryId?: number }
+export interface MainBrainSessionBinding { clientId: string; envId: string; sessionId: string; syncedThroughEntryId?: number; toolSurfaceVersion?: number }
 export interface MainBrainRunOptions { mode: "main_brain"; conversationId: number; turnToken: string; systemPromptAppend?: string; agentName: string }
 export type WorkerExecutionPhase = "starting" | "investigating" | "editing" | "verifying" | "responding" | "waiting_permission";
 export type ExternalAgentUncertainReason = "timeout" | "disconnect" | "env_restart" | "closed";
@@ -328,7 +329,7 @@ export interface ExternalTicketExecution {
   readOnlyViolation?: ReadOnlyViolationSummary;
   explicitReadyReport?: WorkerReportRecord & { runEpoch: number; version: number };
   explicitReportVersion?: number; consumedPendingReportIds?: string[];
-  pendingPermissions?: ExternalAgentPermission[]; notifiedPermissions?: string[];
+  pendingPermissions?: ExternalAgentPermission[]; notifiedPermissions?: string[]; userPromptedPermissions?: string[];
   instructions?: string; effectiveReadOnly?: boolean; allowSubagents?: boolean;
   children?: Record<string, { taskId: string; fingerprint: string }>;
   contextUsage?: ExternalAgentContextUsage; activeSessionMode?: string;

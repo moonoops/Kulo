@@ -25,6 +25,7 @@ new_sqlite_classes = ["SignalAuthDurableObject", "HubSignalRoomDurableObject"]
 # Keep strict hardware attestation active in production; sandbox proofs issue <= 24h tokens and can be toggled to "false" at GA.
 ATTEST_MODE = "strict"
 ALLOW_SANDBOX_ATTEST = "true"
+REQUIRE_HUB_WS_PROOF = "true"
 # Set APPLE_TEAM_ID and SIGNAL_SEAL_KEYS via Wrangler secrets.
 # Optional: SIGNAL_ACTIVE_SEAL_KID, PLAY_INTEGRITY_CERT_DIGESTS, PLAY_INTEGRITY_PUBLIC_KEYS, SIGNAL_ICE_SERVERS_JSON.
 # Isolated dev/CI instances using ATTEST_MODE = "secret" also require SIGNAL_REGISTER_SECRET.

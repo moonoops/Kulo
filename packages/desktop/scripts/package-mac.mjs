@@ -103,7 +103,8 @@ export async function packageMacApp(opts = {}) {
     afterFinalize: async ({ bundle, output, manifest, appName, appId, channel, hookResult: patchedUuids }) => {
       const signed = await signMacAppBundle(bundle, { signIdentity: opts.signIdentity, appId });
       await verifyMacApp(bundle, { channel, patchedUuids });
-      console.log(`已构建：${bundle}（通道：${channel}，签名：${signed.label}）`);
+      const signedLabel = process.env.CI && signed.label.startsWith(DEV_ID) ? "Developer ID Application" : signed.label;
+      console.log(`已构建：${bundle}（通道：${channel}，签名：${signedLabel}）`);
       if (signed.identity === "-") console.warn("提示：当前使用 ad-hoc 临时签名；配置本机签名证书或 KULO_MAC_SIGN_IDENTITY 可保留系统权限。");
       if (opts.createDmg) console.log(`已生成安装包：${await createMacDmg(bundle, { appName, version: manifest.version, outputDir: output, signIdentity: opts.signIdentity })}`);
       return bundle;
