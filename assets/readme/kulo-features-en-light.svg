@@ -1,0 +1,254 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="544" viewBox="0 0 1200 544" role="img">
+  <defs>
+    <pattern id="feat-en-light-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#E4E8F0"/>
+    </pattern>
+    <filter id="feat-en-light-shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.06"/>
+    </filter>
+    <marker id="feat-en-light-arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="feat-en-light-arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="feat-en-light-arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="feat-en-light-arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#DC2626"/>
+    </marker>
+    <marker id="feat-en-light-arr-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6D28D9"/>
+    </marker>
+    <marker id="feat-en-light-arrs-blue" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="feat-en-light-arrs-green" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="feat-en-light-arrs-amber" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="feat-en-light-arrs-red" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#DC2626"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="544" rx="16" fill="#FAFAFB"/>
+  <rect x="0" y="0" width="1200" height="544" rx="16" fill="url(#feat-en-light-grid)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="542.5" rx="15.5" fill="none" stroke="#D8DFE9" stroke-width="1.5"/>
+  <g>
+    <g>
+    <rect x="24" y="24" width="114" height="28" rx="7" fill="#12161F" stroke="#2D384D" stroke-width="1.1"/>
+    <text x="81" y="42.32" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#F9FAFB" text-anchor="middle">FEATURES</text>
+  </g>
+    <text x="152" y="45" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="23" font-weight="700" fill="#111827" text-anchor="start">Core Features &amp; Solutions</text>
+    <g>
+      <circle cx="1069" cy="38" r="5" fill="#059669"/>
+      <text x="1080" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#374151" text-anchor="start">UX &amp; Assistant</text>
+    </g><g>
+      <circle cx="931" cy="38" r="5" fill="#DC2626"/>
+      <text x="942" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#374151" text-anchor="start">Memory &amp; Safety</text>
+    </g><g>
+      <circle cx="847" cy="38" r="5" fill="#6D28D9"/>
+      <text x="858" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#374151" text-anchor="start">Agents</text>
+    </g><g>
+      <circle cx="761" cy="38" r="5" fill="#2563EB"/>
+      <text x="772" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#374151" text-anchor="start">Devices</text>
+    </g>
+    <line x1="24" y1="68" x2="1176" y2="68" stroke="#D8DFE9" stroke-width="1"/>
+  </g><g>
+      <rect x="24" y="88" width="276" height="208" rx="14" fill="#FFFFFF" stroke="#D8DFE9" stroke-width="1.25" filter="url(#feat-en-light-shadow)"/>
+      <rect x="24" y="88" width="276" height="4" rx="2" fill="#2563EB"/>
+      <rect x="40" y="106" width="32" height="32" rx="8" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+      <g transform="translate(47,113)" fill="none" stroke="#2563EB" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2" y="2.5" width="14" height="5.5" rx="1.5"/>
+    <rect x="2" y="10" width="14" height="5.5" rx="1.5"/>
+    <circle cx="5" cy="5.2" r="0.8" fill="#2563EB"/><circle cx="5" cy="12.7" r="0.8" fill="#2563EB"/>
+  </g>
+      <text x="284" y="127" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="13" font-weight="700" fill="#6B7280" text-anchor="end">01</text>
+
+      <text x="40" y="164" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="15.5" font-weight="700" fill="#111827" text-anchor="start">Always-On Multi-Device</text>
+
+      <g>
+    <rect x="40" y="178" width="114" height="24" rx="6" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.1"/>
+    <text x="97" y="193.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#1D4ED8" text-anchor="middle">HA Standby Hub</text>
+  </g>
+      <g>
+    <rect x="160" y="178" width="124" height="24" rx="6" fill="#F4F6FA" stroke="#D8DFE9" stroke-width="1.1"/>
+    <text x="222" y="193.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#374151" text-anchor="middle">CF Worker / Tailscale</text>
+  </g>
+
+      <line x1="40" y1="218" x2="284" y2="218" stroke="#D8DFE9" stroke-width="1"/>
+      <text x="40" y="244" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="600" fill="#111827" text-anchor="start">Central Hub loop with on-demand Envs</text>
+      <text x="40" y="270" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#374151" text-anchor="start">Outbound tunnels &amp; automatic failover</text>
+    </g><g>
+      <rect x="316" y="88" width="276" height="208" rx="14" fill="#FFFFFF" stroke="#D8DFE9" stroke-width="1.25" filter="url(#feat-en-light-shadow)"/>
+      <rect x="316" y="88" width="276" height="4" rx="2" fill="#6D28D9"/>
+      <rect x="332" y="106" width="32" height="32" rx="8" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1"/>
+      <g transform="translate(339,113)" fill="none" stroke="#6D28D9" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="4.5" y="4.5" width="9" height="9" rx="1.8"/>
+    <path d="M 7 1.8 L 7 4.5 M 11 1.8 L 11 4.5 M 7 13.5 L 7 16.2 M 11 13.5 L 11 16.2 M 1.8 7 L 4.5 7 M 1.8 11 L 4.5 11 M 13.5 7 L 16.2 7 M 13.5 11 L 16.2 11"/>
+  </g>
+      <text x="576" y="127" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="13" font-weight="700" fill="#6B7280" text-anchor="end">02</text>
+
+      <text x="332" y="164" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="15.5" font-weight="700" fill="#111827" text-anchor="start">Super Agent Orchestration</text>
+
+      <g>
+    <rect x="332" y="178" width="114" height="24" rx="6" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1.1"/>
+    <text x="389" y="193.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#5B21B6" text-anchor="middle">1-to-1-to-N</text>
+  </g>
+      <g>
+    <rect x="452" y="178" width="124" height="24" rx="6" fill="#F4F6FA" stroke="#D8DFE9" stroke-width="1.1"/>
+    <text x="514" y="193.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#374151" text-anchor="middle">Non-Blocking · /btw</text>
+  </g>
+
+      <line x1="332" y1="218" x2="576" y2="218" stroke="#D8DFE9" stroke-width="1"/>
+      <text x="332" y="244" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="600" fill="#111827" text-anchor="start">One main brain frees user attention</text>
+      <text x="332" y="270" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#374151" text-anchor="start">Coordinates Codex, Claude &amp; Gemini live</text>
+    </g><g>
+      <rect x="608" y="88" width="276" height="208" rx="14" fill="#FFFFFF" stroke="#D8DFE9" stroke-width="1.25" filter="url(#feat-en-light-shadow)"/>
+      <rect x="608" y="88" width="276" height="4" rx="2" fill="#6D28D9"/>
+      <rect x="624" y="106" width="32" height="32" rx="8" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1"/>
+      <g transform="translate(631,113)" fill="none" stroke="#6D28D9" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 6.5 2.5 L 6.5 6.5 M 11.5 2.5 L 11.5 6.5 M 4.5 6.5 L 13.5 6.5 L 13.5 9.5 A 4.5 4.5 0 0 1 9 14 A 4.5 4.5 0 0 1 4.5 9.5 Z M 9 14 L 9 16.5"/>
+  </g>
+      <text x="868" y="127" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="13" font-weight="700" fill="#6B7280" text-anchor="end">03</text>
+
+      <text x="624" y="164" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="15.5" font-weight="700" fill="#111827" text-anchor="start">Reuse AI Subscriptions</text>
+
+      <g>
+    <rect x="624" y="178" width="114" height="24" rx="6" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1.1"/>
+    <text x="681" y="193.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#5B21B6" text-anchor="middle">ACP / CLI Native</text>
+  </g>
+      <g>
+    <rect x="744" y="178" width="124" height="24" rx="6" fill="#F4F6FA" stroke="#D8DFE9" stroke-width="1.1"/>
+    <text x="806" y="193.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#374151" text-anchor="middle">Live / TTS / Image</text>
+  </g>
+
+      <line x1="624" y1="218" x2="868" y2="218" stroke="#D8DFE9" stroke-width="1"/>
+      <text x="624" y="244" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="600" fill="#111827" text-anchor="start">Run Antigravity or Codex as brain/worker</text>
+      <text x="624" y="270" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#374151" text-anchor="start">Leverage existing Gemini &amp; GPT quotas</text>
+    </g><g>
+      <rect x="900" y="88" width="276" height="208" rx="14" fill="#FFFFFF" stroke="#D8DFE9" stroke-width="1.25" filter="url(#feat-en-light-shadow)"/>
+      <rect x="900" y="88" width="276" height="4" rx="2" fill="#2563EB"/>
+      <rect x="916" y="106" width="32" height="32" rx="8" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+      <g transform="translate(923,113)" fill="none" stroke="#2563EB" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="4" y="1.5" width="10" height="15" rx="2"/>
+    <circle cx="9" cy="13.8" r="0.7" fill="#2563EB"/>
+  </g>
+      <text x="1160" y="127" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="13" font-weight="700" fill="#6B7280" text-anchor="end">04</text>
+
+      <text x="916" y="164" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="15.5" font-weight="700" fill="#111827" text-anchor="start">All Clients + Android Env</text>
+
+      <g>
+    <rect x="916" y="178" width="114" height="24" rx="6" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.1"/>
+    <text x="973" y="193.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#1D4ED8" text-anchor="middle">iOS / Watch</text>
+  </g>
+      <g>
+    <rect x="1036" y="178" width="124" height="24" rx="6" fill="#F4F6FA" stroke="#D8DFE9" stroke-width="1.1"/>
+    <text x="1098" y="193.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#374151" text-anchor="middle">Android Control</text>
+  </g>
+
+      <line x1="916" y1="218" x2="1160" y2="218" stroke="#D8DFE9" stroke-width="1"/>
+      <text x="916" y="244" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="600" fill="#111827" text-anchor="start">iPhone, Apple Watch &amp; Android access</text>
+      <text x="916" y="270" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#374151" text-anchor="start">Android acts as a Hub-controlled Env</text>
+    </g><g>
+      <rect x="24" y="312" width="276" height="208" rx="14" fill="#FFFFFF" stroke="#D8DFE9" stroke-width="1.25" filter="url(#feat-en-light-shadow)"/>
+      <rect x="24" y="312" width="276" height="4" rx="2" fill="#DC2626"/>
+      <rect x="40" y="330" width="32" height="32" rx="8" fill="#FEF2F2" stroke="#FECACA" stroke-width="1"/>
+      <g transform="translate(47,337)" fill="none" stroke="#DC2626" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="9" cy="4.5" rx="6.2" ry="2.5"/>
+    <path d="M 2.8 4.5 L 2.8 13.5 C 2.8 14.9 5.6 16 9 16 C 12.4 16 15.2 14.9 15.2 13.5 L 15.2 4.5"/>
+    <path d="M 2.8 9 C 2.8 10.4 5.6 11.5 9 11.5 C 12.4 11.5 15.2 10.4 15.2 9"/>
+  </g>
+      <text x="284" y="351" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="13" font-weight="700" fill="#6B7280" text-anchor="end">05</text>
+
+      <text x="40" y="388" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="15.5" font-weight="700" fill="#111827" text-anchor="start">Layered Split Memory</text>
+
+      <g>
+    <rect x="40" y="402" width="114" height="24" rx="6" fill="#FEF2F2" stroke="#FECACA" stroke-width="1.1"/>
+    <text x="97" y="417.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#B91C1C" text-anchor="middle">SQLite Continuity</text>
+  </g>
+      <g>
+    <rect x="160" y="402" width="124" height="24" rx="6" fill="#F4F6FA" stroke="#D8DFE9" stroke-width="1.1"/>
+    <text x="222" y="417.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#374151" text-anchor="middle">Hindsight Banks</text>
+  </g>
+
+      <line x1="40" y1="442" x2="284" y2="442" stroke="#D8DFE9" stroke-width="1"/>
+      <text x="40" y="468" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="600" fill="#111827" text-anchor="start">pi-durable SQLite cross-chat continuity</text>
+      <text x="40" y="494" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#374151" text-anchor="start">Isolates private assistant vs worker banks</text>
+    </g><g>
+      <rect x="316" y="312" width="276" height="208" rx="14" fill="#FFFFFF" stroke="#D8DFE9" stroke-width="1.25" filter="url(#feat-en-light-shadow)"/>
+      <rect x="316" y="312" width="276" height="4" rx="2" fill="#059669"/>
+      <rect x="332" y="330" width="32" height="32" rx="8" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+      <g transform="translate(339,337)" fill="none" stroke="#059669" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="1.5" y="2.5" width="15" height="10" rx="2"/>
+    <path d="M 6 15.5 L 12 15.5 M 9 12.5 L 9 15.5"/>
+  </g>
+      <text x="576" y="351" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="13" font-weight="700" fill="#6B7280" text-anchor="end">06</text>
+
+      <text x="332" y="388" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="15.5" font-weight="700" fill="#111827" text-anchor="start">GenUI &amp; Inline Documents</text>
+
+      <g>
+    <rect x="332" y="402" width="114" height="24" rx="6" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.1"/>
+    <text x="389" y="417.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#047857" text-anchor="middle">20 GenUI Comps</text>
+  </g>
+      <g>
+    <rect x="452" y="402" width="124" height="24" rx="6" fill="#F4F6FA" stroke="#D8DFE9" stroke-width="1.1"/>
+    <text x="514" y="417.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#374151" text-anchor="middle">HTML / Office / PDF</text>
+  </g>
+
+      <line x1="332" y1="442" x2="576" y2="442" stroke="#D8DFE9" stroke-width="1"/>
+      <text x="332" y="468" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="600" fill="#111827" text-anchor="start">Render docs inline—no download loops</text>
+      <text x="332" y="494" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#374151" text-anchor="start">In-modal follow-up &amp; one-click handoff</text>
+    </g><g>
+      <rect x="608" y="312" width="276" height="208" rx="14" fill="#FFFFFF" stroke="#D8DFE9" stroke-width="1.25" filter="url(#feat-en-light-shadow)"/>
+      <rect x="608" y="312" width="276" height="4" rx="2" fill="#D97706"/>
+      <rect x="624" y="330" width="32" height="32" rx="8" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1"/>
+      <g transform="translate(631,337)" fill="none" stroke="#D97706" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 13.5 11.5 L 13.5 7.5 A 4.5 4.5 0 0 0 4.5 7.5 L 4.5 11.5 L 2.8 13.5 L 15.2 13.5 Z"/>
+    <path d="M 7.5 15.5 A 1.5 1.5 0 0 0 10.5 15.5"/>
+  </g>
+      <text x="868" y="351" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="13" font-weight="700" fill="#6B7280" text-anchor="end">07</text>
+
+      <text x="624" y="388" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="15.5" font-weight="700" fill="#111827" text-anchor="start">Local Small-Model Assistant</text>
+
+      <g>
+    <rect x="624" y="402" width="114" height="24" rx="6" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1.1"/>
+    <text x="681" y="417.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#B45309" text-anchor="middle">oMLX / Ollama</text>
+  </g>
+      <g>
+    <rect x="744" y="402" width="124" height="24" rx="6" fill="#F4F6FA" stroke="#D8DFE9" stroke-width="1.1"/>
+    <text x="806" y="417.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#374151" text-anchor="middle">Lark / Mail / Health</text>
+  </g>
+
+      <line x1="624" y1="442" x2="868" y2="442" stroke="#D8DFE9" stroke-width="1"/>
+      <text x="624" y="468" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="600" fill="#111827" text-anchor="start">Silent triage for alerts, home &amp; health</text>
+      <text x="624" y="494" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#374151" text-anchor="start">Low cost, zero interruption to main chat</text>
+    </g><g>
+      <rect x="900" y="312" width="276" height="208" rx="14" fill="#FFFFFF" stroke="#D8DFE9" stroke-width="1.25" filter="url(#feat-en-light-shadow)"/>
+      <rect x="900" y="312" width="276" height="4" rx="2" fill="#DC2626"/>
+      <rect x="916" y="330" width="32" height="32" rx="8" fill="#FEF2F2" stroke="#FECACA" stroke-width="1"/>
+      <g transform="translate(923,337)" fill="none" stroke="#DC2626" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 9 1.8 L 15.5 4.2 L 15.5 9.2 C 15.5 13 12.6 15.6 9 16.8 C 5.4 15.6 2.5 13 2.5 9.2 L 2.5 4.2 Z"/>
+  </g>
+      <text x="1160" y="351" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="13" font-weight="700" fill="#6B7280" text-anchor="end">08</text>
+
+      <text x="916" y="388" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="15.5" font-weight="700" fill="#111827" text-anchor="start">Sandboxes &amp; Resilience</text>
+
+      <g>
+    <rect x="916" y="402" width="114" height="24" rx="6" fill="#FEF2F2" stroke="#FECACA" stroke-width="1.1"/>
+    <text x="973" y="417.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#B91C1C" text-anchor="middle">OS Sandbox</text>
+  </g>
+      <g>
+    <rect x="1036" y="402" width="124" height="24" rx="6" fill="#F4F6FA" stroke="#D8DFE9" stroke-width="1.1"/>
+    <text x="1098" y="417.96" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11" font-weight="600" fill="#374151" text-anchor="middle">Quota Swap &amp; Rescue</text>
+  </g>
+
+      <line x1="916" y1="442" x2="1160" y2="442" stroke="#D8DFE9" stroke-width="1"/>
+      <text x="916" y="468" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="600" fill="#111827" text-anchor="start">Isolated copies + 3 human redline cards</text>
+      <text x="916" y="494" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#374151" text-anchor="start">Loop guard &amp; in-place model resume</text>
+    </g>
+</svg>

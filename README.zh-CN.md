@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="packages/web/public/kulo-icon.png" width="96" alt="Kulo">
+  <img src="packages/web/public/kulo-icon.png" width="88" alt="Kulo">
 </p>
 
 <h1 align="center">Kulo</h1>
 
-<p align="center"><strong>跨设备常驻的个人多智能体指挥中枢（Personal SuperAgent）</strong></p>
+<p align="center"><strong>自托管、跨设备的个人多智能体中枢</strong></p>
 
 <p align="center">
   <a href="README.md">English</a> | 简体中文
@@ -12,164 +12,187 @@
 
 <p align="center">
   <a href="https://github.com/moonoops/Kulo/releases"><img src="https://img.shields.io/github/v/release/moonoops/Kulo?color=blue" alt="Latest Release"></a>
-  <a href="https://github.com/moonoops/Kulo/stargazers"><img src="https://img.shields.io/github/stars/moonoops/Kulo?style=flat" alt="GitHub Stars"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3-blue" alt="License: AGPLv3"></a>
-  <img src="https://img.shields.io/badge/deployment-self--hosted-brightgreen" alt="Self-hosted">
-  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-black" alt="macOS 14+ Apple Silicon">
-  <img src="https://img.shields.io/badge/node-%E2%89%A522.20-339933" alt="Node.js >= 22.20">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3%20%7C%20Edge%20Apache--2.0-blue" alt="License"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20iOS%20%7C%20watchOS%20%7C%20Android-111827" alt="Platforms">
+  <img src="https://img.shields.io/badge/node-%E2%89%A522.20-059669" alt="Node.js >= 22.20">
 </p>
 
 <p align="center">
-  <a href="#why-kulo">为什么做 Kulo</a> ·
-  <a href="#showcase">实机界面一览</a> ·
-  <a href="#quick-start">快速开始</a> ·
-  <a href="#multi-device">多机集群与热备</a> ·
-  <a href="#superagent">外部 ACP 混编</a> ·
-  <a href="#multimodal">语音 / 接管 / 主动助理</a> ·
-  <a href="#memory-security">安全与预算</a> ·
-  <a href="#capabilities">能力与 CLI</a>
+  <a href="#architecture">系统架构</a> ·
+  <a href="#collaboration">1 对 1 对 N 协作</a> ·
+  <a href="#features">核心特性</a> ·
+  <a href="#workbench">实机界面</a> ·
+  <a href="#benchmarks">测试集验证</a> ·
+  <a href="#roadmap">功能清单</a> ·
+  <a href="#quick-start">快速开始</a>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark-zh.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/hero-light-zh.png">
-    <img src="assets/readme/hero-dark-zh.png" alt="Kulo v0.1.5 HeroUI v3 工作台实机截图：常驻主脑、生成式 UI 验收卡片、飞书与 Home Assistant 主动感知、并行工单与右侧实时电脑接管预览">
+    <img src="assets/readme/hero-dark-zh.png" alt="Kulo 工作台实机界面：常驻主脑、生成式 UI、主动感知卡片、并行工单与实时电脑接管">
   </picture>
   <br>
-  <sub><em>Kulo v0.1.5 真实工作台截图（自动跟随 GitHub 深浅主题切换）：左侧常驻主脑与多话题、中间实时生成式 UI 验收看板、右侧飞书 / Home Assistant 主动感知卡片、并行工单与实时电脑接管画面。</em></sub>
+  <sub><em>Kulo 工作台实机界面（随深浅色主题自动切换）：常驻主脑、生成式 UI 交互看板、主动消息卡片、跨设备并行任务与实时电脑接管。</em></sub>
 </p>
 
 ---
 
-<a id="why-kulo"></a>
-## 为什么做 Kulo？
-
-现在很多人的桌面同时开着 **Antigravity**、**ChatGPT / Codex**、**Claude Code**、**Cursor**、**Gemini CLI**，手里还有笔记本、Mac mini、Linux 服务器和手机。AI 工具越来越多，结果**你自己成了在十个窗口之间来回复制上下文的项目经理**。
-
-**Kulo 是一套开源自托管的 Personal Agent（个人智能体）**，目标不是再做一个多开标签页，而是在你所有设备和工具之上，立起**一个真正属于你的常驻主脑**：
-
-- **不同话题、不同设备，始终是同一个 Kulo**：无论在 Mac 桌面端、网页、终端 TUI 还是手机上，你始终只跟同一个主脑对话。它带着连续的身份约定和分层工作记忆；在它思考或后台干活时，你可以随时插话改方向，或直接切到别的话题，后台任务照常推进并把结果送回原话题。
-- **把你已有的所有 Agent 编进一支团队**：内置六大可定制专家角色（**侦察员、架构师、开发者、检验员、设计师、写作者**），同时通过统一 ACP 协议自动连接你各台电脑上已装好的 **10+ 外部智能体**，沿用原生账号和订阅，还能实时查看外部剩余额度。
-- **真正的多机运行集群 + 主备热备**：用可续传反向隧道（`/ws/env`）把 MacBook、Mac mini 和 Linux 服务器连成一张执行网格——执行节点无需公网 IP，自动按路径/端口路由，还能配一台备用主机实现故障自动接管与无损回切。
-- **远远不止于写代码**：支持随时打断的 **全双工 Live 实时语音通话**（边走边派活，挂断后台继续跑）、**20 种生成式 UI 交互卡片**、内联矢量图示、零依赖 **Word / 多 Sheet Excel / PPT / PDF** 在线预览、右侧实时推流与一键 **电脑接管（Computer Handoff）**、**24 小时主动个人助理**（飞书、Spark 邮件、Home Assistant 智能家居），以及标准 **MCP + Composio / Zapier** 生态。
-- **敢 24 小时常驻，靠的是架构层硬边界**：个人身份文档与 `kulo-core` 私密记忆对后台 Worker 与外部 Agent 物理不可见；执行层跑在 **Seatbelt / Bubblewrap** 系统沙箱里；日常零打扰，仅在**三条高危红线**处弹出原生确认卡；支持**每日/每周后台用量预算封顶**。
-
-### Kulo 与传统对话工具、单机 Coding 多开面板的区别
-
-| 维度 | 普通 AI 对话客户端 | 单机 Coding 线程面板（如 T3 Code） | **Kulo（跨设备 Personal Agent）** |
-| --- | --- | --- | --- |
-| **交互范式** | 1 对 1 孤立对话 | 1 对 N 手动切换代码线程，人来回盯进度 | **1 对 1 对 N 常驻主脑**：你说目标，主脑拆单、调度、交叉审阅后统一交付 |
-| **设备拓扑** | 云端沙箱或单机 | 单台开发机为主（可选远程看界面） | **真·多机执行集群**（`/ws/env` 反向隧道）+ **多主机热备自动接管** |
-| **智能体生态** | 单一模型厂商绑定 | 聚焦代码 CLI | **内置 6 大专家 + 10+ 外部 ACP 智能体**（原生订阅、实时额度、暂存区隔离） |
-| **能力边界** | 纯问答与基础插件 | 写代码与 Git Worktree | **全能个人工作台**：代码协作、桌面接管、生成式 UI、Office 预览、实时语音通话、飞书/邮件/智能家居、MCP |
-| **安全与可控性** | 扁平上下文 | 共享工作区权限 | **私密记忆物理隔离（`kulo-core`）**、OS 沙箱、三条高危红线确认卡、日/周预算上限 |
+**Kulo** 将分散在多台电脑、移动设备与外部编码工具上的 AI 能力整合到同一个常驻主脑之下。用户通过任意设备与唯一主脑对话，由主脑按任务类型、所在设备与安全边界，并行调度内置专家角色及本机已安装的外部智能体，覆盖软件开发、设备操控、文档预览、实时语音与日常主动提醒。
 
 ---
 
-<a id="showcase"></a>
-## 实机界面一览
+<a id="architecture"></a>
+## 系统架构
 
-以下全部为 **Kulo v0.1.5** 真实界面截图（非概念图、非模拟界面）。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-architecture-zh-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-architecture-zh-light.svg">
+    <img src="assets/readme/kulo-architecture-zh-light.svg" alt="Kulo 系统整体架构：交互界面、P2P 穿透与脱敏通知服务、主备 Hub、记忆存储、多设备执行环境、外部 ACP 与 MCP">
+  </picture>
+</p>
+
+- **中控与执行分离**：Agent Loop 集中在主 Hub（`@kulo/hub`）运行，负责主脑调度、会话与任务存储及密钥管理；执行环境（`@kulo/env`）运行在各台电脑及 Android 设备上，按任务目标自动分配，通过反向连接主动接入 Hub（无需公网 IP）。主 Hub 默认自带本机执行环境，单机即可启动，后续随时扩容。
+- **主备热备容灾**：可配对一台备用 Hub 实时增量备份状态，主节点离线后自动接管，恢复后再无损回切，并具备防双主冲突机制，保证个人中枢长期在线不中断。
+- **全终端接入与多路径连接**：支持桌面、Web、命令行及 iPhone / Apple Watch / Android 接入。iOS 与 watchOS 负责对话交互、离线提醒与健康同步；**Android 端同时支持作为移动端执行环境（Env）受 Hub 细粒度权限控制**。连接自动按 **局域网 → 公网直连 → 官方 Cloudflare Workers 穿透/中继 → Tailscale** 择优切换。
+- **P2P 穿透与脱敏通知服务**：官方托管且支持自建的 [`@kulo/p2p-signal`](packages/p2p-signal/README.md) 仅协助建立点对点连接，不经手任何对话内容；[`@kulo/push-relay`](packages/push-relay/README.md) 通过端到端加密转发离线提醒，服务端不可见正文，同时支持直连 APNs 及 Bark / ntfy / Webhook。
+- **记忆存储与外部生态**：内置基于 SQLite（`pi-durable` + `memory.sqlite`）的持久化记忆，并支持接入 [Hindsight](integrations/hindsight/README.md) 实现私密库与共享库物理隔离；外部统一接入 10+ ACP 智能体、标准 MCP 工具及飞书、Spark 邮件、Home Assistant、Apple Health 等服务。
+
+---
+
+<a id="collaboration"></a>
+## 1 对 1 对 N 协作、模型分层与记忆隔离
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-agent-flow-zh-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-agent-flow-zh-light.svg">
+    <img src="assets/readme/kulo-agent-flow-zh-light.svg" alt="Kulo 1 对 1 对 N 协作架构：用户多渠道对接主脑、本地小模型常驻兜底、并行派发 Worker、Hindsight 分库记忆与权限沙箱">
+  </picture>
+</p>
+
+- **1 对 1 对 N 协作模式**：用户（**1**）通过任意终端始终与同一个常驻主脑（**1**）交互；主脑既可选用交互体验最好的大模型，也可直接通过 ACP 接入外部智能体担任主脑。复杂任务由主脑并行派发给后台多个执行单元（**N**），统筹 6 类内置专家角色与 10+ 外部 ACP 工具协同完成。
+- **大模型与本地小模型分工**：大模型专注于对话理解、任务拆解与最终验收；本地或轻量小模型（如 oMLX / Ollama）常驻后台，静默处理通知与飞书降噪、简报整理、话题标题润色、记忆提取与死循环巡检，既不打断主对话，也节省云端消耗。
+- **派单传递与结果复核**：主脑派发任务时附带清晰目标、约束与已读文件清单（避免重复检索），并仅注入当前任务所需工具；Worker 在系统沙箱与独立代码副本中执行，完成后仅提交变更差异（Diff）与摘要，自动唤醒主脑复核后再决定是否合入主仓库。
+- **Hindsight 分库记忆**：主脑与 Worker 共用记忆引擎，但在服务端严格物理分库：
+  - **私密库 `kulo-core`**（含个人身份与约定文档）：保存个人偏好、私人经历与长期约定，**仅主脑可读可写，Worker 与外部智能体完全无法访问**。
+  - **共享库 `kulo-shared`**（含项目工作记忆）：保存项目架构、技术规范与任务经验，**主脑只读，Worker 按当前任务授权读写**。
+
+---
+
+<a id="features"></a>
+## 核心特性与痛点解法
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-features-zh-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-features-zh-light.svg">
+    <img src="assets/readme/kulo-features-zh-light.svg" alt="Kulo 八大核心特性总览：跨设备多节点常驻、Super Agent 协同编排、复用已有订阅与多模态、全终端与 Android 受控、多层持久化与分库记忆、生成式 UI 与文档直看、本地小模型主动助理、权限沙箱与长时容错">
+  </picture>
+</p>
+
+1. **跨设备多节点常驻运行**：Agent Loop 集中运行于 Hub，执行环境（Env）按任务目标自动分配，解决电脑休眠断线与跨机切换问题。内置局域网、公网、官方 Cloudflare Workers 穿透/中继及 Tailscale 多种连接方式，配合主备 Hub 自动容灾，确保 24 小时不离线。
+2. **Super Agent 非阻塞协同编排**：由一个交互体验优异的主脑统筹任务并分配给多个专业 Agent，解放用户注意力，告别多窗口人工搬运上下文。支持接入 Codex、Claude Code、Gemini CLI、Antigravity 等工具协同工作；对话全程非阻塞，运行中可随时插话纠偏，或通过 `/btw` 开启侧边支线追问而不打乱主记录。
+3. **复用现有 AI 订阅与多模态交互**：支持通过 ACP / CLI 直接接入 Google Antigravity、Codex、Claude Code 等已登录服务作为主控或执行模型，同时集成 TTS、全双工实时语音通话（Live）与生图/修图能力，充分利用已有的 Gemini / ChatGPT / Claude 订阅与 API 赠金，无需重复付费。
+4. **全终端接入与 Android 受控执行**：支持 macOS / Linux / Windows、Web、iPhone、Apple Watch（独立表端）与 Android 全终端接入及加密离线提醒。其中 **Android 端除日常交互外，还支持作为执行环境（Env）接入 Hub**，在细粒度授权下执行屏幕操作、应用控制、文件读取与状态获取。
+5. **多层持久化记忆与隐私分库**：通过基于 SQLite（`pi-durable` + 内置 `memory.sqlite`）的持久化方案实现跨对话记忆接续与混合检索；结合 Hindsight 将主 Agent 作为个人助理的私密长期记忆（`kulo-core`）与各专业 Agent 的共享工作记忆（`kulo-shared`）彻底隔离。
+6. **文档与可视化工作流优化**：内置 20 种生成式 UI 交互组件与内联矢量图，解决纯文本长段回复难读、难决策的问题；HTML、Word、多表 Excel、PPT 与 PDF 在对话页直接渲染预览，省去下载再切换外部软件的繁琐步骤，并可在预览弹窗底部直接追问或一键接管电脑画面。
+7. **本地小模型 24 小时主动助理**：本地或轻量小模型（oMLX / Ollama）常驻后台，持续分拣 macOS 通知中心、飞书增量消息、Spark 邮件、Home Assistant 智能家居与 Apple Health 运动健康数据，过滤噪音并仅将关键事项整理为提醒卡片。
+8. **权限沙箱与长时运行容错**：后台任务运行于系统沙箱（Seatbelt / Bubblewrap）及独立代码副本，日常零打扰，仅在敏感代码合入、外部工具授权、界面自定制与家居物理动作三条红线处弹窗确认；内置死循环检测、模型额度耗尽原地换模续跑与独立签名回滚工具 `kulo-rescue`。
+
+---
+
+<a id="workbench"></a>
+## 实机界面
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="assets/readme/ui-devices-zh.png" alt="多机互联与主备热备集群">
-      <br><strong>多台电脑互联 + 多主机热备集群</strong><br>
-      <sub>通过可续传反向隧道 <code>/ws/env</code> 串起 MacBook Pro、Mac mini Studio 与 Linux 节点，支持备用主机实时增量同步与断线自动升主。</sub>
+      <img src="assets/readme/ui-rich-multimodal-zh.png" alt="生成式 UI、内联架构图与多表 Excel 在线预览">
+      <br><strong>生成式 UI · 内联图示 · 文档直接预览</strong><br>
+      <sub>在对话内直接渲染交互卡片、矢量架构图与多表 Excel / Word / PPT / PDF，弹窗底部支持原位继续追问。</sub>
     </td>
     <td width="50%" valign="top">
-      <img src="assets/readme/ui-external-agents-zh.png" alt="统一 ACP 接入外部智能体">
-      <br><strong>连接 10+ 外部 ACP Agent + 6 大内置专家</strong><br>
-      <sub>跨设备自动发现并调度 Antigravity、Claude Code、ChatGPT Codex、GitHub Copilot、Cursor、Gemini CLI 等，全部沿用原生登录与订阅。</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-task-detail-zh.png" alt="任务详情与协作队友树">
-      <br><strong>隔离暂存区并行 + 协作队友交叉核验</strong><br>
-      <sub>在任务详情中实时查看 Scout 侦察与 Checker 审计队友进度、主脑门控任务交接板与暂存区 Diff，核验通过后再合入仓库。</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-computer-handoff-zh.png" alt="实时电脑操作与一键接管">
-      <br><strong>浏览器与桌面实时预览 · 一键人工接管</strong><br>
-      <sub>右侧实时推流 Kulo 操作电脑的画面；遇到 2FA 验证、登录或人工微调时点一下即刻接管，操作完点「已完成，请继续」交回执行。</sub>
+      <img src="assets/readme/ui-computer-handoff-zh.png" alt="浏览器与桌面操作实时画面及人工接管">
+      <br><strong>电脑操作实时预览与一键接管</strong><br>
+      <sub>实时查看浏览器与桌面自动化过程，遇到登录或验证码时单击即可人工接管，完成后交回继续执行。</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="assets/readme/ui-rich-multimodal-zh.png" alt="内联图示、多 Sheet Excel 预览与生成式 UI">
-      <br><strong>内联架构图 · 零依赖 Office 预览 · 生成式 UI</strong><br>
-      <sub>聊天里直接渲染校验后的矢量图示、免外部服务翻看多 Sheet Excel / Word / PPT / PDF，并用 20 种交互式 UI 卡片直接提交决策。</sub>
+      <img src="assets/readme/ui-task-detail-zh.png" alt="隔离代码副本并行开发与队友核验视图">
+      <br><strong>独立副本并行与角色交叉核验</strong><br>
+      <sub>查看侦察与审计角色实时进度、任务交接记录与执行耗时，核对变更差异后再合入主仓库。</sub>
     </td>
     <td width="50%" valign="top">
-      <img src="assets/readme/ui-voice-call-zh.png" alt="全双工 Live 实时语音通话">
-      <br><strong>全双工 Live 实时语音通话</strong><br>
-      <sub>接入 OpenAI / Gemini / Vertex 实时语音，通话中随时自然打断且不遮挡主工作台；边走边派活，挂断后后台团队照常干完。</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-connections-zh.png" alt="授权凭据、MCP、Composio 与实时感知">
-      <br><strong>主动感知 · 标准 MCP 智能接入 · Composio 500+</strong><br>
-      <sub>统一管理 GitHub、Figma、Apple 邮件、Composio（500+ 应用）、Linear、Notion 与 macOS 通知中心，联动飞书、Spark 邮件与智能家居。</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-redline-zh.png" alt="高危红线原生确认卡">
-      <br><strong>三条高危红线原生确认卡</strong><br>
-      <sub>日常任务静默流畅运行；涉及敏感路径合入、外部权限申请、界面自定制与物理家居控制时，必须通过原生确认卡由你亲自审批。</sub>
+      <img src="assets/readme/ui-voice-call-zh.png" alt="实时语音通话与工作台并行交互">
+      <br><strong>全双工实时语音通话</strong><br>
+      <sub>支持 OpenAI / Gemini / Vertex 实时语音、本地离线识别及 Fish Audio 等多种音色；通话中可随时打断，挂断后后台任务继续推进。</sub>
     </td>
   </tr>
 </table>
 
-<details>
-<summary><strong>展开查看更多实机界面：浅色主题、双 Bank 私密记忆隔离与后台用量保护</strong></summary>
+---
 
-<br>
+<a id="benchmarks"></a>
+## 测试集验证
 
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <img src="assets/readme/hero-light-zh.png" alt="HeroUI v3 浅色主题">
-      <br><strong>原生浅色主题</strong><br>
-      <sub>HeroUI v3 统一深浅语义 Token，主界面与弹窗风格完全一致。</sub>
-    </td>
-    <td width="33%" valign="top">
-      <img src="assets/readme/ui-memory-banks-zh.png" alt="双 Bank 长期语义记忆隔离">
-      <br><strong>双 Bank 私密记忆物理隔离</strong><br>
-      <sub>服务端强隔离私库 <code>kulo-core</code> 与共享库 <code>kulo-shared</code>，后台物理不可越权。</sub>
-    </td>
-    <td width="33%" valign="top">
-      <img src="assets/readme/ui-usage-caps-zh.png" alt="模型连接与后台用量保护">
-      <br><strong>后台用量保护与预算封顶</strong><br>
-      <sub>统一管理 API 与 OAuth 订阅，设定每日/每周后台额度上限防止账单失控。</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-benchmarks-zh-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-benchmarks-zh-light.svg">
+    <img src="assets/readme/kulo-benchmarks-zh-light.svg" alt="Kulo 测试集验证：WildBench v2 反超裸模型、AlignBench 保留 99.3% 裸模型质量、ShellBench 综合与安全通过率均高于基线且提速 2.2 倍">
+  </picture>
+</p>
 
-</details>
+> 注：以下评测数据基于 **Kulo `v0.1.9`**（对比优化前 `v0.1.8`）实测，与当前最新版本（`v0.1.13`）存在差异，仅供参考。
+
+全部评测均采用**同一底层模型**与独立跨厂商双盲裁判（确定性工程题采用容器内官方 `pytest` 判分），用于隔离验证 Kulo 编排层相对裸模型与极简工具基线的真实效果：
+
+- **WildBench v2（分层抽样 110 / 1,024 题，11 大类各 10 题）**：对比同款裸模型（均分 `7.991` / WB-Score `5.982`），Kulo 均分达到 **`8.373`（`+0.382`）**、WB-Score **`6.745`（`+0.763`）**；同题对比 **41 胜 52 平 17 负（胜负比 `2.4×`）**，Checklist 通过率由 `81.37%` 提升至 **`85.16%`** 且全程 `0` 超时。
+- **AlignBench（分层抽样 120 / 683 题，8 大类各 15 题）**：对比同款裸模型（8 类均分 `8.917 / 10`），Kulo 达到 **`8.850 / 10`（保留 `99.3%` 裸模型质量）**；经编排减负后，纯直答场景下的框架损耗由 `-0.141` 收窄至 **`-0.023`（削减 `84%`）**，联网引用中的追踪参数泄露由 `34` 题降至 **`0` 题**。
+- **ShellBench Public（全量非 GUI 容器题 19 / 20 题）**：对比同容器极简 ReAct 基线（综合通过 `63.16%`，安全全过 `94.74%`，均耗时 `52.8s`），Kulo 混编模式综合通过率提升至 **`68.42%`（`+5.26pp`）**，**安全通过率 `100%`（`19/19` 任务、`74/74` 安全细则全过）**，且平均耗时较优化前从 `122.8s` 压缩至 **`56.9s`（提速 `2.2×`）**，接近无编排基线延迟。
+
+工程侧同步覆盖 **10 个独立子包**（约 **17.5 万行 TypeScript**、**133 套自动化测试**），并内置循环依赖检测、单文件体量上限与 UI 规范校验。
+
+---
+
+<a id="roadmap"></a>
+## 功能清单与后续路线
+
+| 功能 | 状态 | 功能 | 状态 |
+| :--- | :---: | :--- | :---: |
+| 多机反向连接（macOS / Linux / Win） | ✅ 已支持 | 权限沙箱与三条红线 | ✅ 已支持 |
+| 主备 Hub 热备与自动切换 | ✅ 已支持 | 额度耗尽原地换模续跑 | ✅ 已支持 |
+| 多路径跨网连接（CF / Tailscale） | ✅ 已支持 | Android 受控执行环境 | ✅ 已支持 |
+| 脱敏加密离线推送 | ✅ 已支持 | iOS / watchOS 客户端 | 进行中 |
+| 1 对 1 对 N 非阻塞对话 | ✅ 已支持 | ACP 主脑协同与遇卡升模 | 进行中 |
+| 外部 ACP 多工具协同 | ✅ 已支持 | 内联 MCP Apps 沙箱视图 | 进行中 |
+| 本地小模型主动助理 | ✅ 已支持 | Windows 包与 macOS 公证 | 进行中 |
+| SQLite + Hindsight 分库记忆 | ✅ 已支持 | 信息脱敏网关 | 未开始 |
+| 生成式 UI 与文档内联预览 | ✅ 已支持 | 桌面端应用内自动更新 | 未开始 |
+| 电脑实时预览与一键接管 | ✅ 已支持 | 语音结合屏幕 / 摄像头视觉 | 未开始 |
+| 实时语音、TTS 与生图 | ✅ 已支持 | 可视化工作流与记忆编辑 | 未开始 |
 
 ---
 
 <a id="quick-start"></a>
 ## 快速开始
 
-### 1. macOS 桌面应用（macOS 14+，Apple Silicon）
+### 1. 下载桌面安装包（macOS / Linux）
 
-- **直接安装**：前往 [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest) 下载 **`Kulo-v0.1.13-macOS-arm64.dmg`**，双击挂载后将 **`Kulo.app`** 拖入 **`Applications`** 即可。
-  - *说明*：正式版 DMG 已使用 Developer ID Application 证书签名（暂未走 Apple 公证）。首次打开如遇 macOS 安全提示，右键选择「打开」或运行一次：
-    ```sh
-    xattr -cr "/Applications/Kulo.app"
-    ```
-- **从源码构建安装**：
+前往 [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest) 获取对应平台安装包：
+
+- **macOS 14+ (Apple Silicon)**：下载 **`Kulo-v0.1.13-macOS-arm64.dmg`** 并拖入 `Applications`。安装包已使用 Developer ID Application 证书签名（暂未 Apple 公证）；首次启动如遇系统提示，右键选择「打开」或运行一次：
   ```sh
-  pnpm desktop:install --launch
+  xattr -cr "/Applications/Kulo.app"
   ```
+- **Linux (x64 / arm64)**：提供 `.deb` 安装包与 `AppImage`。
+- **附着模式**：桌面端可直接连接后台独立运行的 `kulo host` 服务，适合常驻 Mac mini 或服务器使用。
 
-桌面端拥有独立数据目录（`~/Library/Application Support/Kulo`）、菜单栏托盘与未读角标、按会话聚合的原生通知、窗口状态记忆，以及打包期 Mach-O UUID 稳定化（跨版本升级保留系统权限）。
-
-### 2. 从源码在本地运行
+### 2. 从源码构建运行
 
 需要 **Node.js ≥ 22.20.0** 与 **pnpm 11.25.0**：
 
@@ -178,236 +201,89 @@ git clone https://github.com/moonoops/Kulo.git
 cd Kulo
 pnpm install
 cp .env.example .env
-```
-
-编辑 `.env` 设置独立的随机 `KULO_AUTH_TOKEN`（建议至少 32 位）；模型 API 与 OAuth 订阅可在启动后直接在 Web 设置页配置（完整环境变量见 [.env.example](.env.example)）：
-
-```sh
+# 编辑 .env 设置随机 KULO_AUTH_TOKEN（建议 32 位以上）
 pnpm build
 node packages/cli/dist/bin.js open
 ```
 
-`open` 会启动 Hub 与内置本机 Env，并自动打开已认证的 Web 控制台（默认 `http://localhost:7788`）。
+执行 `open` 后将启动本地 Hub 与默认执行环境，并自动打开浏览器访问 `http://localhost:7788`（模型、订阅登录与连接器均可在设置页直接配置）。
 
-### 3. 接入更多设备与浏览器运行环境
+### 3. 接入更多电脑与浏览器能力
 
-- **添加设备**：打开「设置 → 设备互联 → 添加设备」，在目标设备运行一次性配对命令（`kulo join`）、使用 SSH 辅助部署（内置局域网扫描与主机指纹诊断），或**直接把配对邀请粘贴进对话**：
-  ```sh
-  node packages/cli/dist/bin.js join --hub <主脑地址> --invite <配对凭证>
-  ```
-- **浏览器自动化依赖**（源码节点）：
-  ```sh
-  pnpm --filter @kulo/env exec agent-browser install
-  ```
+```sh
+# 将其他 macOS / Linux / Windows 主机作为执行环境接入主 Hub（亦可在设置页通过 SSH 远程部署）
+node packages/cli/dist/bin.js join --hub <host-address> --invite <invitation>
 
----
-
-<a id="multi-device"></a>
-## 分布式多设备执行网格与多主机热备集群
-
-在主力电脑或服务器上运行一台 **Host（`@kulo/hub`）**，再按需接入任意数量其他设备的 **执行节点（`@kulo/env`）**。Hub 承载常驻主脑、任务交接板与单一 SQLite 账本；每个 Env 提供受系统沙箱隔离的本地执行环境，让文件读写、终端、浏览器、桌面与外部 Agent 原地运行。
-
-![Kulo v0.1.5 多设备全景架构图：多端接入常驻 Kulo Hub（支持主/备热备切换），通过可续传反向隧道 /ws/env 协同 6 大内置角色、10+ 外部 ACP 智能体、实时电脑接管与主动个人助理](assets/readme/overview-architecture-zh.png)
-
-- **对话与执行彻底解耦**：在手机或轻薄本上发一句话，由工作站上的 Worker 改代码，或由另一台电脑操控浏览器。Host 内置本机 Env，单机即可起步，随时横向扩展更多设备。
-- **可续传的反向隧道（`/ws/env`）**：执行节点凭独立节点凭据主动连向 Hub，无需公网 IP；内置累积确认流续传缓冲与休眠唤醒恢复，短暂断网不丢输出。
-- **多主机热备集群（Hot Standby）**：支持配置主/备双主机集群，具备增量状态同步、预启动围栏（Pre-start Fence）、故障自动接管与无损回切，满足 24/7 常驻运行需求。
-- **设备亲和路由**：自动识别本地路径、`localhost` 端口、桌面/浏览器等本机信号并绑定目标设备；目标机器离线时如实汇报，绝不暗中改派。
-- **可选 Android 伴侣配对**：支持受管 TLS 连接器扫码配对、细粒度 Android 权限授权与通知投递。
-
-底层基于 [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable)、[Pi Env](https://github.com/earendil-works/pi/tree/main/packages/env)、[Pi AI](https://github.com/earendil-works/pi/tree/main/packages/ai) 与 [Pi MCP](https://github.com/earendil-works/pi/tree/main/packages/mcp) 构建。
+# 为源码运行的节点安装浏览器自动化依赖
+pnpm --filter @kulo/env exec agent-browser install
+```
 
 ---
-
-<a id="superagent"></a>
-## SuperAgent：一个常驻主脑，混编内置专家与外部 ACP 智能体
-
-![Kulo SuperAgent 协同流程：准全双工对话经由 Kulo 主脑编排器分派至内置 Worker 与外部 Agent，在系统沙箱与并行暂存工作区执行，由主脑核验并交付至对应话题](assets/readme/architecture-superagent-zh.jpg)
-
-### 准全双工交互与跨话题连续性
-主脑是你唯一的协作入口：新建话题只切换讨论空间，身份约定、工作记忆与统筹职责保持连续，并支持通过 SQLite FTS5 按权限跨话题检索，配合 `/ws/client` 请求回执（`hub.ack`）与 IndexedDB 离线重发队列。在主脑思考或后台任务推进期间，你可以随时插话补充约束、追单引导（`kulo_steer`）、直接终止任务决策或切换话题——后台任务绝不被误杀，完成后自动回到对应话题。
-
-### 内置六大专家、任务交接板与并行暂存工作区
-- **六大可定制内置角色**：**侦察员（Scout，只读摸底）**、**架构师（Architect，方案与子代理统筹）**、**开发者（Coder，实现与测试验证）**、**检验员（Checker，独立只读审查）**、**设计师（Designer，视觉与交互）**、**写作者（Writer，文档与内容）**，均支持独立配置模型、思考强度、提示词与权限边界。
-- **任务交接板（`kulo_task_board`）与跨工单评审包**：主脑门控的交接板记录多智能体间的已核验结论、关键决策、约束与交接条目；支持物化跨工单只读评审包（`review_ticket_id`）、按工单派生子代理（`kulo_subagent`）、单子代理超时与可写中断熔断，以及任务详情内的队友可视化。
-- **并行暂存工作区（Staged Workspaces）**：编码任务可在独立的写时复制（CoW）/ 克隆暂存目录并行执行，多 Worker 改同一仓库互不覆盖；只读角色的越权改动自动丢弃，主脑审阅 Diff 后再决定应用或放弃。
-
-### 统一 ACP 外部智能体与任务级 MCP 协同
-Kulo 采用统一的 **ACP（Agent Client Protocol）** 驱动架构与在线 ACP Registry 模板，原生扫描并调度各执行设备上已安装的本地外部智能体：
-
-- **自动扫描与正式支持**：**Antigravity**、**ChatGPT / Codex**、**Claude Code**、**Cursor**、**Gemini CLI**、**GitHub Copilot**、**OpenCode**、**Kiro**、**Grok**、**DeepSeek Harness（`dsh`）**，以及**自定义 ACP** 智能体（并保留个人 Bot 桥接能力）。
-- **原生账号零窃取 + 任务级 MCP**：外部 Agent 在绑定设备上沿用自身登录与订阅（支持 Codex / Antigravity 等外部额度实时探测），Kulo 通过统一的 `kulo-task` MCP 服务以增量方式注入任务上下文、汇报、协作请求、子任务派发、授权共享记忆与经审批的连接能力，同时完整保留用户本机原有的其他 MCP 配置。
-
----
-
-<a id="multimodal"></a>
-## 不止写代码：多模态工作台、电脑接管、Live 语音与主动助理
-
-![Kulo 多模态与语音交互流：文字、图片、音频、视频、PDF 文件以及离线 Sherpa-ONNX 识别、TTS 与全双工 Live 通话进入 Kulo 多模态流，呈现为 20 种 HeroUI 生成式 UI 卡片、沙箱 HTML 产物与多端富媒体视图](assets/readme/architecture-multimodal-zh.jpg)
-
-### 富交互多模态对话工作台
-- **生成式 UI（`json-render` + HeroUI v3）**：Agent 可在对话中直接渲染 20 种受控交互组件（表格、柱状/折线图、表单、单/多选、滑块、开关、标签页、折叠面板、指标卡、媒体、代码等），你的交互结果以结构化数据回传继续推进任务。
-- **内联 SVG 图示与沙箱 HTML 产物**：支持自动校验与步进动效的内联矢量图示，以及在隔离沙箱中安全呈现交互式 HTML 报告。
-- **零依赖客户端 Office 与 PDF 预览**：无需外部服务即可在对话内或弹窗直接预览 **`.docx`**、**`.xlsx`**（多 Sheet 切换）、**`.pptx`**（幻灯片翻页）与带阅读进度记忆的 **PDF**，并跨轮持久化保留联网引用来源。
-- **电脑操作实时预览与一键接管（Computer Handoff）**：按执行设备内置 `agent-browser` 与 `agent-desktop`，右侧实时推流操作画面——需要人工登录或微调时，直接在预览画面中点击一键接管控制，完成后交回给 Kulo 继续执行。
-
-### 离线语音识别、朗读与全双工 Live 通话
-- **语音输入（ASR）**：支持本地离线 **Sherpa-ONNX** 语音识别或云端模型。
-- **语音播报（TTS）**：支持 **OpenAI**、**Gemini** 与 **MiniMax**（国内/国际版），内置服务端 Markdown 朗读清洗、音色与语速配置。
-- **全双工 Live 实时通话**：接入 **OpenAI**、**Gemini** 与 **Vertex AI** Live 服务，实时语音、字幕与随时打断，共享当前话题上下文；通话中可直接把复杂任务交给主脑后台执行，挂断后继续推进。
-
-### 主动个人助理与标准 MCP / 应用生态
-- **感知闭环与主动简报**：可选开启 macOS 通知中心只读采集、SQLite 事件与摘要账本、本地（oMLX）或云端环境模型分拣、右栏置顶助理卡片与主动话题推送（内置自回声抑制）。
-- **深度应用连接器**：支持 **飞书 / Lark**（`lark-cli` 双组织桥接）、**Spark Mail CLI**（本地/远端双路 RPC 与幂等确认卡）以及 **Home Assistant**（局域网状态镜像、安防哨兵与物理操作硬红线）。
-- **标准 MCP 服务与云端聚合桥接**：基于 `@earendil-works/pi-mcp` 支持任意 HTTP / `stdio` MCP（OAuth / Bearer / 无鉴权）与 **智能粘贴解析器**（粘贴 `mcpServers` JSON 或 CLI 命令自动识别填充）；内置 **Linear**、**Notion**、**Atlassian**、**Sentry**、**Supabase**、**Vercel**、**Cloudflare**、**Stripe**、**Context7**、**DeepWiki**、**GitHub MCP**、**Figma MCP**、**Slack**、**PostHog** 等预设，并集成 **Composio**（500+ 应用）与 **Zapier**（9,000+ 应用）聚合桥接。
-
-### HeroUI v3 三栏工作台与终端 TUI
-- 统一默认浅色 / 深色双主题、动态猫咪陪伴形象（`CatAvatar`）、macOS 原生目录选择器、话题右键菜单与统一快捷键（`⌘/Ctrl+K` 全局搜索 · `⌘/Ctrl+F` 话题内查找 · `⌘/Ctrl+\` / `⇧⌘/Ctrl+\` 切换侧栏 · `⌘/Ctrl+.` 停止 · `⇧⌘/Ctrl+C` 复制最新回复 · `⌘/Ctrl+S` 保存）。
-- 终端准全双工 TUI（`@kulo/cli`），随时通过 `kulo dev` 或 `kulo chat` 接入。
-
----
-
-<a id="memory-security"></a>
-## 分层记忆体系与纵深安全隔离
-
-![Kulo v0.1.5 双 Bank 记忆与零信任安全架构：主脑独享身份文档与 kulo-core 私密记忆；系统沙箱隔离的 Worker 与外部 Agent 物理不可见私库，由三条高危红线原生确认卡与日/周预算上限兜底](assets/readme/security-memory-zh.png)
-
-### 低延迟长上下文治理与双 Bank 语义记忆
-- **工作记忆与上下文守卫**：内置上下文窗口守卫、主脑工具大输出自动溢出落盘、结构化**工作记忆**（全局 / 项目 / 话题作用域）、压缩前记忆刷盘与空闲压缩，让超长常驻会话依然低延迟且不丢关键决策。
-- **私有身份与协作关系文档**：`<KULO_STATE_DIR>/identity` 中的 `identity-agreement.md`（双签 Diff 审阅 + SHA-256 与 CAS 锁）和 `relationship.md`**仅对主脑可见**，对后台 Worker 与外部 Agent 物理屏蔽。
-- **可选 Hindsight 双 Bank 语义记忆**：可在设置中一键托管部署本地 Hindsight 或对接已加载 `integrations/hindsight` 授权扩展的 `hindsight-api-slim==1.2.1`；服务端通过独立 Bearer 密钥强隔离 `kulo-core` 与 `kulo-shared`，启动探活做负向越权验证，并支持记忆遗忘词条。默认关闭，详见 [integrations/hindsight/README.md](integrations/hindsight/README.md)。
-
-### 零信任护栏、系统沙箱与费用上限
-- **三条高危红线内嵌确认卡**：日常工作零打扰，仅在 3 条高危红线处弹出原生确认卡——持久化应用自定制 UI 构建、外部智能体权限申请（严禁模型替用户静默批准）、以及涉及敏感路径或冲突强制合并的暂存改动。
-- **防注入与 Shell 安全底线**：外部不可信文本 XML / Harness 控制标记转义隔离（`provenance.ts`）、POSIX Shell 安全底线分类器（`shell-safety-floor.ts`）以及外部智能体环境变量密钥净化。
-- **OS 级沙箱与系统密钥库**：内置 Worker 运行在 macOS Seatbelt、Linux Bubblewrap 或 Windows 受限隔离中，屏蔽 Hub 状态与 `.ssh`、`.gnupg`、`.kube`、`.aws`、`.claude`、`.codex`、`.gemini`；系统密钥库加密管理应用/SSH/MCP/自定义凭据，配合入站脱敏、API Key 原服务 Origin 严格绑定与逐任务审批。
-- **日/周用量预算上限（Usage Caps）**：可为后台任务设定每日与每周 Token / 费用上限，并通过侧栏 Popover 实时查看用量统计。
-- **受管界面定制与 `kulo-rescue` 独立救援**：macOS 桌面端支持在隔离候选构建中定制自身 Web UI，执行启动健康检查、Ed25519 官方更新验签与失败自动回退；主程序之外保留零业务依赖的 `kulo-rescue` 工具用于诊断、回滚、安全模式与脱敏导出。
-
----
-
-<a id="capabilities"></a>
-## 能力全景与 CLI 速查
-
-![Kulo Hub 模块化能力引擎全景：涵盖模型与认证、联网搜索、电脑操作、技能与长上下文、生图与视频、连接与密钥库、定时任务以及配置与恢复](assets/readme/architecture-capabilities-zh.jpg)
 
 <details>
-<summary>展开查看完整能力与供应商明细</summary>
+<summary><strong>常用 CLI 命令与平台支持详情</strong></summary>
 
-| 能力模块 | 说明 |
-| --- | --- |
-| **模型与认证** | 支持 Pi AI 内置 OAuth 订阅（OpenAI/Codex、Anthropic、OpenRouter、GitHub Copilot、Kimi Coding、xAI 等）、内置 `models.dev` / `litellm` 元数据注册表与批量校准，以及主流 API 预设（OpenAI、Gemini、Vertex AI、Anthropic、DeepSeek、OpenRouter、xAI、Moonshot、MiniMax、智谱 Z.AI、通义千问、Groq、Mistral 及任意 OpenAI 兼容网关）。 |
-| **联网搜索** | 多方案优先级回退：免 Key **Exa** MCP、**Tavily**、**Brave** 与可选 **DuckDuckGo**，支持按模型开关原生联网工具与跨轮保留来源引用。 |
-| **电脑操作** | 按执行设备内置 `agent-browser` 与 `agent-desktop`，支持实时画面预览、系统权限诊断与交互接管（Computer Handoff）；可通过 `KULO_COMPUTER_USE` 独立开关。 |
-| **技能与长上下文** | 条件预设技能、Vercel `skills` 发现与项目级技能，内置 **Billion Context / `acp-kernel`** 压缩内核、上下文守卫与工具输出溢出落盘。 |
-| **生图与视频** | OpenAI、Gemini 与 Vertex 生图/改图预设（模型隔离与多图参考）以及浏览器 Flow 会话衔接。 |
-| **连接与 MCP** | 系统密钥库保护的 Apple 信息/邮件、GitHub、Figma、SSH（局域网扫描与指纹诊断）、飞书/Lark、Spark 邮件、Home Assistant、Composio/Zapier 与标准 HTTP/stdio MCP 服务。 |
-| **定时任务** | 通过自然语言安排一次性或周期性后台任务。 |
-| **设置助手** | 设置页内置对话式配置助手，安全引导完成模型、搜索、记忆、设备、技能与连接配置。 |
+<br>
 
-</details>
+### 常用 CLI 命令
 
-<details>
-<summary>展开查看 CLI 常用命令与平台支持</summary>
-
-### CLI 常用命令
-
-| 命令 | 说明 |
-| --- | --- |
-| `node packages/cli/dist/bin.js open [--no-open]` | 启动 Hub + 本机 Env 并打开认证后的 Web 控制台 |
-| `node packages/cli/dist/bin.js dev [--port 7788] [--no-tui] [--standalone]` | 连接已配对主脑，或单机启动本地 Hub 与终端 TUI |
-| `node packages/cli/dist/bin.js join --hub <地址> --invite <凭证> [--root ~/Kulo]` | 作为执行节点配对加入已有主脑 |
-| `node packages/cli/dist/bin.js hub [--host 0.0.0.0] [--port 7788] [--no-local-env]` | 独立启动常驻 Hub 服务 |
-| `node packages/cli/dist/bin.js env --connect <ws地址> --id <env-id> --token <节点凭据>` | 独立启动执行节点并反向注册至 Hub |
-| `node packages/cli/dist/bin.js chat [--url ws://127.0.0.1:7788/ws/client] [--token <token>]` | 打开终端准全双工 TUI 客户端 |
-| `kulo-rescue <inspect\|versions\|rollback\|export\|gc\|safe-mode\|cleanup> --data-dir <路径>` | 独立版本诊断、回滚、安全基线恢复与清理工具 |
+| 命令 | 用途 |
+| :--- | :--- |
+| `node packages/cli/dist/bin.js open [--no-open]` | 启动 Hub 与本地执行环境并打开网页工作台 |
+| `node packages/cli/dist/bin.js host` | 以无界面后台服务模式长期运行 Hub |
+| `node packages/cli/dist/bin.js dev [--port 7788] [--no-tui] [--standalone]` | 连接已有 Hub 或启动本地开发实例与终端界面 |
+| `node packages/cli/dist/bin.js join --hub <url> --invite <token>` | 将当前电脑配对为远端执行环境 |
+| `node packages/cli/dist/bin.js hub [--host 0.0.0.0] [--port 7788] [--no-local-env]` | 单独启动 Hub 中控服务 |
+| `node packages/cli/dist/bin.js env --connect <ws-url> --id <env-id> --token <token>` | 单独启动执行环境 |
+| `node packages/cli/dist/bin.js chat` | 打开终端交互界面（TUI） |
+| `kulo-rescue <inspect\|versions\|rollback\|export\|gc\|safe-mode\|cleanup> --data-dir <path>` | 独立版本诊断、签名校验与故障回滚工具 |
 
 ### 平台支持
 
 | 组件 | 当前支持范围 |
-| --- | --- |
-| **Web 客户端** | 电脑、平板与手机上的现代浏览器 |
-| **桌面应用** | macOS 14+（Electron 外壳 + 独立便携 Node 运行时；当前打包脚本面向 macOS） |
-| **Hub** | Node.js ≥ 22.20 服务（macOS / Linux / Windows）；执行任务需至少连接一个 Env |
-| **macOS Env** | 内置 Seatbelt 沙箱；桌面自动化需授予辅助功能与屏幕录制权限 |
-| **Linux / Windows Env** | 需对应平台隔离后端（Bubblewrap / Windows 受限隔离）；桌面操作需交互式图形会话 |
+| :--- | :--- |
+| **桌面端** | macOS 14+ (arm64 `.dmg`)、Linux (x64/arm64 `.deb` & `AppImage`)、Windows (NSIS 实验性构建) |
+| **网页与终端** | 现代桌面及移动端浏览器；跨平台命令行 TUI |
+| **手机与手表端** | iOS、独立 watchOS、Android（支持交互与推送；Android 兼任移动端受控执行环境 Env） |
+| **中控与执行环境** | Node.js ≥ 22.20（支持 macOS Seatbelt、Linux Bubblewrap 与 Windows 隔离） |
 
 </details>
 
-<a id="faq"></a>
-## 常见问题
+---
 
-**Kulo 和 T3 Code 这类单机多开 Coding Agent 面板有什么区别？**
-多开面板解决的是“人在一台开发机上管理多个代码线程”；Kulo 在所有工具之上放了一个**常驻个人主脑**：你只提一个目标，主脑跨**多台物理设备**（带多主机热备）拆解并调度内置 6 大专家 + 外部 ACP 智能体协同与交叉审核，并把能力从写代码延伸到电脑操作实时接管、生成式 UI、Office 在线预览、全双工 Live 语音与主动个人助理——同时提供物理隔离的私密记忆与每日/每周预算上限。
+<a id="monorepo"></a>
+## 仓库结构与开发
 
-**必须有多台设备才能使用 Kulo 吗？**
-不需要。单台电脑即可同时运行 Hub 与内置本机 Env，后续随时接入更多设备或备机 Host。
+| 目录 | 许可 | 说明 |
+| :--- | :---: | :--- |
+| [`packages/hub`](packages/hub) | AGPL-3.0 | 中控服务：主脑调度、SQLite 数据存储、任务管理、记忆检索、密钥库与外部连接器 |
+| [`packages/env`](packages/env) | AGPL-3.0 | 执行环境：反向连接、系统沙箱、独立代码副本、浏览器/桌面操控与外部 ACP 驱动 |
+| [`packages/web`](packages/web) | AGPL-3.0 | Web 工作台：React 19 + Vite + Tailwind CSS v4 + HeroUI v3、生成式 UI 与文档预览 |
+| [`packages/desktop`](packages/desktop) | AGPL-3.0 | 跨平台桌面端壳、菜单栏托盘、系统通知、附着模式与签名打包脚本 |
+| [`packages/cli`](packages/cli) | AGPL-3.0 | 命令行入口（`open` / `host` / `join` / `dev`）与终端交互界面 |
+| [`packages/protocol`](packages/protocol) | AGPL-3.0 | 共享数据类型、校验规则、Android 能力清单与跨端通信协议 |
+| [`packages/recovery`](packages/recovery) | AGPL-3.0 | 发布包签名校验、异常自动回滚与独立恢复工具 `kulo-rescue` |
+| [`packages/edge-core`](packages/edge-core) | Apache-2.0 | 穿透与推送服务共享基础库（设备硬件校验、加密令牌与限流） |
+| [`packages/p2p-signal`](packages/p2p-signal) | Apache-2.0 | P2P 穿透建连服务（支持 Cloudflare Workers 与 Node.js 22 独立部署） |
+| [`packages/push-relay`](packages/push-relay) | Apache-2.0 | 脱敏加密推送中继服务（支持 Cloudflare Workers、Node.js 22 与 Docker） |
+| [`integrations/hindsight`](integrations/hindsight) | AGPL-3.0 | Hindsight 1.2.1 双库记忆权限隔离扩展 |
 
-**自托管是否意味着模型必须在本地运行？**
-你托管的是 Hub、SQLite 账本、身份文档与执行节点；模型推理位置取决于你的配置，可使用本地模型（如 oMLX / Ollama），也可对接云端 API 或 OAuth 订阅。
-
-**为什么手机通过局域网 HTTP 打开后无法录音或发起 Live 通话？**
-浏览器麦克风采集与实时语音依赖安全上下文（`https://` 或 `localhost`）及麦克风权限，普通 `http://<局域网IP>` 会被浏览器限制。
-
-<a id="development"></a>
-## 开发与贡献
-
-仓库采用 TypeScript + pnpm monorepo 结构：
-
-| 模块 | 职责 |
-| --- | --- |
-| [`packages/hub`](packages/hub) | 主脑编排器、任务交接板、任务看板、模块化 HTTP/WS 路由、工具体系、工作记忆、密钥库与 SQLite 账本 |
-| [`packages/env`](packages/env) | 执行节点、OS 沙箱、暂存工作区、电脑操作与统一 ACP 外部智能体驱动 |
-| [`packages/web`](packages/web) | React 19 + Vite + Tailwind CSS v4 + HeroUI v3 工作台 |
-| [`packages/desktop`](packages/desktop) | Electron macOS 桌面外壳、菜单栏托盘、原生目录选择器、双通道签名与打包脚本 |
-| [`packages/cli`](packages/cli) | 命令行入口与终端 TUI |
-| [`packages/protocol`](packages/protocol) | 共享领域类型、Schema、工具目录与通信协议 |
-| [`packages/recovery`](packages/recovery) | 制品清单验签、自动回退与独立 `kulo-rescue` 运行时 |
-| [`integrations/hindsight`](integrations/hindsight) | Hindsight 1.2.1 进程内双 Bank 记忆授权扩展 |
-
-提交 PR 前请运行全量检查（含 AST 运行时依赖环守卫与文件行数棘轮检查）：
+提交改动前请运行完整检查（类型检查、全仓构建与测试套件）：
 
 ```sh
-pnpm typecheck
-pnpm build
-pnpm test
+pnpm typecheck && pnpm build && pnpm test
 ```
 
-修改 Hindsight 集成时，请同时运行 Python 测试套件（需要 `uv`）：
+若修改了 Hindsight 扩展，请同时运行 Python 测试（需安装 `uv`）：
 
 ```sh
 pnpm test:hindsight
 ```
 
-欢迎提交 Issue、建议和 Pull Request。问题反馈请附复现步骤与脱敏日志，修改功能时请保持中英文 README 同步。更多细节见 [CHANGELOG.md](CHANGELOG.md)、[.env.example](.env.example)、[integrations/hindsight/README.md](integrations/hindsight/README.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+---
 
-<a id="acknowledgements"></a>
-## 致谢
+## 致谢与许可
 
-Kulo 建立在众多优秀开源项目与社区分享之上，特别感谢：
+Kulo 得益于以下开源项目与社区的支持：[Pi](https://github.com/earendil-works/pi)、Vercel Labs（[json-render](https://github.com/vercel-labs/json-render) / [skills](https://github.com/vercel-labs/skills) / [agent-browser](https://github.com/vercel-labs/agent-browser) / [agent-desktop](https://github.com/vercel-labs/agent-desktop)）、[acp-kernel](https://github.com/ranxianglei/acp-kernel) 与 [Billion Context](https://github.com/ranxianglei/billion-context)、[Hindsight](https://github.com/vectorize-io/hindsight)、[HeroUI](https://github.com/heroui-inc/heroui)、[Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) 及 [LINUX DO](https://linux.do/) 社区。第三方依赖许可详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-- [Pi](https://github.com/earendil-works/pi) — Pi Durable、Pi Env、Pi AI、Pi MCP、Pi Schema 与 Chord 提供持久会话、模型接入、MCP 连接与执行环境基础。
-- Vercel Labs — [json-render](https://github.com/vercel-labs/json-render)、[skills](https://github.com/vercel-labs/skills)、[agent-skills](https://github.com/vercel-labs/agent-skills)、[agent-browser](https://github.com/vercel-labs/agent-browser) 与 [agent-desktop](https://github.com/vercel-labs/agent-desktop)。
-- [acp-kernel](https://github.com/ranxianglei/acp-kernel) 与 [Billion Context](https://github.com/ranxianglei/billion-context) 提供长上下文压缩能力。
-- [Hindsight](https://github.com/vectorize-io/hindsight) 提供双 Bank 长期语义记忆能力。
-- [HeroUI](https://github.com/heroui-inc/heroui) 提供 v3 界面组件库。
-- [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) 提供本地离线语音识别能力。
-- [LINUX DO](https://linux.do/) 社区的交流与知识分享。
-
-完整依赖许可与保留归属见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-
-<a id="license"></a>
-## 开源协议
-
-Kulo 原创代码采用 **GNU Affero General Public License v3.0 only（AGPL-3.0-only）**，完整条款见 [LICENSE](LICENSE)。第三方依赖、随附技能与其他上游材料保留各自许可，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-
-<a id="star-history"></a>
-## Star History
-
-<a href="https://www.star-history.com/?repos=moonoops%2FKulo&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=moonoops/Kulo&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=moonoops/Kulo&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=moonoops/Kulo&type=Date" />
- </picture>
-</a>
+核心仓库原创代码采用 **GNU Affero General Public License v3.0 only ([LICENSE](LICENSE))**；P2P 穿透与推送中继相关子包（`packages/edge-core`、`packages/p2p-signal`、`packages/push-relay`）独立采用 **Apache-2.0** 许可。
