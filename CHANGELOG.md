@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.1.13 (2026-12-07)
+
+推出官方 `kulo.dev` P2P 信令与 5 层跨网路由、外部 ACP 主脑接入与后台任务自动唤醒交付、Fish Audio TTS 与 Gemini 4 `xhigh`/Live 语音支持、主控提示词与常驻工具瘦身，并完成跨全仓核心模块的结构性减负与稳定性加固（`v0.1.13`）。
+
+### 新功能
+
+- **官方 P2P 信令与离线推送升级（`@kulo/p2p-signal`、`@kulo/push-relay`、`@kulo/edge-core`、`@kulo/hub`、`@kulo/web`）**
+  - 新增 `@kulo/p2p-signal` 信令服务与 5 层跨网路由及公网防火墙保护，升级 E2EE 推送中继 v2，并在移动端配对页提供统一的云服务开关。
+- **外部 ACP 主脑与后台任务回报联动（`@kulo/env`、`@kulo/hub`、`@kulo/protocol`、`@kulo/web`）**
+  - 支持接入外部 ACP 智能体作为主脑（含附件直传、增量同步、中止态感知与回退保护），并在后台任务完成、重试或恢复耗尽时自动唤醒主脑交付结果（遵循已暂停对话设置）。
+- **语音与模型能力扩展（`@kulo/hub`、`@kulo/env`、`@kulo/protocol`、`@kulo/web`）**
+  - 新增 Fish Audio 语音合成、Gemini 4 `xhigh` 思考强度与 Live 实时语音支持、主流模型厂商预设，以及后台任务卡片和详情页的耗时与完成/结束时间展示。
+
+### 优化
+
+- **主控轻量编排与性能提升（`@kulo/hub`、`@kulo/protocol`、`@kulo/desktop`、`@kulo/web`）**
+  - 精简主控提示词、常驻工具与大输出溢出落盘机制，将背景杂务分流至本地轻量模型，并优化桌面端启动、设置页渐进式展示与桌面语言同步。
+- **全仓模块化重构（`@kulo/hub`、`@kulo/web`、`@kulo/env`、`@kulo/desktop`、`@kulo/protocol`）**
+  - 完成 Hub、Web、Env、Desktop 及边缘包的核心模块拆解与去重，统一文档预览与路由基础设施，收紧文件体量门禁。
+
+### 问题修复
+
+- 扩展模型余额/额度耗尽错误识别（支持 `no credits remaining` 等提示），补齐停止任务时间戳与过期自动清理机制，修复 macOS 只读沙箱 heredoc 执行及停止生成后输入框焦点恢复等问题。
+
 ## v0.1.12 (2026-12-03)
 
 全面构建 Kulo 跨端互联、离线隐私推送与全量健康/运动档案生态：推出三路离线推送与 E2EE 盲中继架构（直连 APNs HTTP/2、独立 Apache-2.0 盲中继服务 `@kulo/push-relay` 与 Bark/ntfy/Webhook 外部推送通道）、升级 Apple Health v2 同步与多源运动训练档案（个人档案、动态基线、30 天热时序、训记连接器、CSV/截图提取与 Apple Health 融合）、新增独立 watchOS 客户端与 v2 多路径公网/中继互联，并细化移动端 HTTP 权限控制、异步 SSH 接入任务与主会话定时打卡调度（`v0.1.12`）。
