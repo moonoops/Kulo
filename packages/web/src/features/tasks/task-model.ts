@@ -93,10 +93,18 @@ const isRec = (tk: StatusTk) => tk.status === "failed" && tk.recovery?.state ===
 const needAttn = (tk: Tk) => Boolean(
   tk.cleanupPending || tk.pendingWorkspaceApply || (tk.status === "failed" && !isRec(tk)) || isWaitingUser(tk) || isTicketQuotaPaused(tk),
 );
-const doneAt = (tk: Tk) => tk.completedAt ?? (tk.status === "ready" && tk.latestReport?.state === "ready" ? tk.latestReport.at : undefined);
+const doneAt = (tk: StatusTk) => tk.completedAt ?? (tk.status === "ready" && tk.latestReport?.state === "ready" ? tk.latestReport.at : undefined);
+const endedAt = (tk: StatusTk): number | undefined =>
+  tk.status === "ready" ? doneAt(tk)
+  : tk.status === "stopped" ? (tk.stoppedAt ?? tk.updatedAt)
+  : tk.status === "failed" && !isRec(tk) ? (tk.latestReport?.state === "failed" ? tk.latestReport.at : tk.updatedAt)
+  : tk.status === "closed" ? (tk.closure?.at ?? tk.completedAt ?? tk.stoppedAt ?? tk.updatedAt)
+  : undefined;
+const isExpirable = (tk: StatusTk) => tk.status === "ready" || tk.status === "stopped";
 export const taskIsRecovering = isRec;
 export const taskNeedsAttention = needAttn;
 export const taskCompletedAt = doneAt;
+export const taskEndedAt = endedAt;
 export const isTaskUnfinished = (tk: StatusTk) => UNFINISHED.has(tk.status);
 export const isPendingMerge = (tk: StatusTk) => tk.status === "ready" && Boolean(tk.pendingWorkspaceApply);
 export const isWaitingUser = (tk: StatusTk) => tk.status === "blocked" || (tk.status === "waiting" && tk.waiting?.reason === "user");
@@ -121,7 +129,7 @@ export const taskRailTone = (tk: Tk): TaskTone =>
   tk.cleanupPending || tk.pendingWorkspaceApply ? "ask" : isRec(tk) ? "run"
   : tk.status === "failed" ? "fail" : needAttn(tk) ? "ask" : ticketTone(tk.status);
 export const taskHasExpired = (tk: Tk, now: number, hrs: number | null) =>
-  hrs !== null && tk.status === "ready" && !needAttn(tk) && (doneAt(tk) ?? Infinity) + hrs * 3_600_000 <= now;
+  hrs !== null && isExpirable(tk) && !needAttn(tk) && (endedAt(tk) ?? Infinity) + hrs * 3_600_000 <= now;
 
 export function taskRunningMs(tk: Timing, now: number) {
   const act = isRun(tk.status) && tk.startedRunningAt !== undefined;
@@ -138,6 +146,34 @@ export function taskDurationLabel(tk: Timing, now: number) {
   if (m < 1) return t("不到 1 分钟", "Less than a minute");
   const min = t(" 分钟", " min");
   return m < 60 ? `${m}${min}` : `${Math.floor(m / 60)}${t(" 小时", " hr")}${m % 60 ? ` ${m % 60}${min}` : ""}`;
+}
+export function taskCardDurationLabel(tk: Timing, now: number) {
+  const el = taskDurationLabel(tk, now);
+  if (el === undefined) return;
+  if (tk.status === "queued") return t("排队 ", "Queued ") + el;
+  if (isWait(tk.status)) return t("等待 ", "Waited ") + el;
+  return t("耗时 ", "Duration ") + el;
+}
+const pad2 = (n: number) => String(n).padStart(2, "0");
+export interface TaskEndedTimeInfo {
+  label: string; prefix: string; timeText: string; title: string; dateTime: string;
+}
+export function formatTaskEndedAt(tk: StatusTk, now: number): TaskEndedTimeInfo | undefined {
+  const ts = endedAt(tk);
+  if (!isNum(ts) || ts <= 0) return;
+  const d = new Date(ts), ref = new Date(now);
+  if (!Number.isFinite(d.getTime())) return;
+  const y = d.getFullYear(), md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`, hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const sameDay = y === ref.getFullYear() && d.getMonth() === ref.getMonth() && d.getDate() === ref.getDate();
+  const timeText = sameDay ? hm : `${y === ref.getFullYear() ? "" : `${y}-`}${md} ${hm}`;
+  const off = -d.getTimezoneOffset();
+  const zone = `UTC${off < 0 ? "-" : "+"}${pad2(Math.floor(Math.abs(off) / 60))}:${pad2(Math.abs(off) % 60)}`;
+  const prefix = tk.status === "ready" ? t("完成", "Done") : t("结束", "Ended");
+  return {
+    prefix, timeText, label: `${prefix} ${timeText}`,
+    title: `${prefix} ${y}-${md} ${hm}:${pad2(d.getSeconds())} ${zone}`,
+    dateTime: d.toISOString(),
+  };
 }
 export function taskTimeLabel(tk: Timing, now: number) {
   const el = taskDurationLabel(tk, now);
@@ -190,7 +226,7 @@ export function visibleTaskCards(tks: readonly Tk[], now: number, hrs: number | 
   return tks
     .filter((tk) => tk.status !== "closed" && (keep.has(tk.id) || (!sup.has(tk.id) && !taskHasExpired(tk, now, hrs))))
     .sort((a, b) => taskRank(a) - taskRank(b)
-      || (a.status === "ready" && b.status === "ready" ? (doneAt(b) ?? b.createdAt) - (doneAt(a) ?? a.createdAt) : b.createdAt - a.createdAt)
+      || (isExpirable(a) && isExpirable(b) ? (endedAt(b) ?? b.createdAt) - (endedAt(a) ?? a.createdAt) : b.createdAt - a.createdAt)
       || a.id.localeCompare(b.id));
 }
 export const scopeTickets = (tks: readonly Tk[], scope: "topic" | "project" | "all", topicId: string, projId?: string) =>

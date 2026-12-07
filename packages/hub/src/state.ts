@@ -42,9 +42,11 @@ export type MediaRelayJobSummary = {
 export type MediaRelayEntryData = { batchKey: string; jobs: MediaRelayJobSummary[]; createdAt: number };
 export type CoordinatorEventKind = "host_action_request" | "host_action_result" | "connection_request" | "user_task_instruction" | "assistant_proactive_wake" | "main_scheduled_checkin";
 export type CoordinatorEventEntryData = {
-  eventKind: CoordinatorEventKind; requestId?: string; ticketId?: string; connectionId?: string; envId?: string; envName?: string; manualText?: string;
+  eventKind?: CoordinatorEventKind; sourceEntryKind?: string; contextOnly?: boolean; at?: number;
+  requestId?: string; ticketId?: string; state?: P.WorkerReportState; sources?: P.WebSource[]; searchSuggestions?: string[];
+  connectionId?: string; envId?: string; envName?: string; manualText?: string;
   wakeId?: string; situationId?: string; wakeUrgency?: "normal" | "high" | "critical"; checkinId?: string; checkinDomain?: "health" | "general";
-  privateContext?: boolean; suppressReplyNotification?: boolean; triggerChatId?: string; triggerSourceApp?: string; createdAt: number;
+  privateContext?: boolean; suppressReplyNotification?: boolean; triggerChatId?: string; triggerSourceApp?: string; createdAt?: number;
 };
 
 export const KULO_STATE_VERSION = 3;
@@ -178,6 +180,8 @@ function setSt(t: T, st: P.TicketStatus, at: number) {
   if (st === "queued" && prev !== "queued") t.queuedAt = at;
   if (st === "ready" && prev !== "ready") t.completedAt = at;
   else if (st !== "ready" && st !== "closed") t.completedAt = undefined;
+  if (st === "stopped" && prev !== "stopped") t.stoppedAt = at;
+  else if (st !== "stopped" && st !== "closed") t.stoppedAt = undefined;
   t.status = st;
   if (st !== prev) t.updatedAt = at;
 }

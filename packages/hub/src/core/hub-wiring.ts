@@ -229,6 +229,10 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     harness, getRootConversation: () => _rt.activeRootConversation, failureRecoveryTask: ext.failureRecoveryTask,
     isClosed: () => _rt.closed, isRecovering: () => _rt.recovering,
     isExecutorPaused: () => live().executor.paused, broadcastTickets: (ctx) => rt._broadcastTickets(ctx),
+    onAcpMainBrainRelay: async (relay, ctx) => {
+      await _rt.topics?.ensureTopicWatchedByConversation(relay.conversationId, ctx);
+      await _rt.mainBrain?.runner.enqueueRelay(relay, ctx);
+    },
   });
 
   const history = new KuloConversationHistory({ harness, stateDir: config.stateDir });

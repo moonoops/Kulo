@@ -61,3 +61,26 @@ export async function submitAutomaticChatInput(tx: D.Tx, conv: D.ConversationHan
   if (reqId && (def.some((i) => i.requestId === reqId) || (await tx.submissionByRequest(conv.id, reqId)))) return;
   def.push(clone(d) as D.InputSubmissionDraft);
 }
+export interface AcpMainBrainRelayDispatch {
+  topicId: string; conversationId: number; submissionId: number; promptText: string; requestId: string; receivedAt: number;
+}
+export async function submitAutomaticChatInputWithMeta(
+  tx: D.Tx, conv: D.ConversationHandle, d: AutomaticChatInputDraft, now = Date.now(),
+): Promise<{ submissionId?: D.SubmissionId; acpRelay?: AcpMainBrainRelayDispatch }> {
+  const [st, cfg] = await Promise.all([tx.doc(S.KuloStateDoc), tx.doc(KuloSettingsDoc)]);
+  const ck = String(conv.id);
+  const paused = Boolean(st.pausedChats?.[ck]);
+  const isAcp = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfg.model?.mainBrain?.provider), Number(conv.id), st);
+  const submissionId = await submitAutomaticChatInput(tx, conv, d);
+  const acpRelay = isAcp && !paused && submissionId !== undefined && d.requestId
+    ? {
+        topicId: st.conversationToTopic?.[ck] ?? "root",
+        conversationId: Number(conv.id),
+        submissionId: Number(submissionId),
+        promptText: extractDraftText(d.content),
+        requestId: d.requestId,
+        receivedAt: now,
+      }
+    : undefined;
+  return compact({ submissionId, acpRelay });
+}

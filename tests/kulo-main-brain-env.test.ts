@@ -1392,6 +1392,8 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
           await waitTxt.promise;
           turn.emitText("saved-and-dispatched body-reply");
           await sleep(40);} else
+            if (turn.promptText.includes("[KULO_WORKER_RELAY]")) {
+            turn.emitText("[COORDINATOR_OK]");} else
             if (turn.promptText.includes('"type":"kulo.ui.action"')) {
             cardSeen = true;
           turn.emitText("card-ack");}
@@ -1724,7 +1726,8 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
           steerBody = (await turnMcp(turn, 77, "kulo_dispatch",
             { goal: "check-log", target_device: "local", agent: "codex",
               read_only: true })).body;
-          turn.emitText("\n\nans=2 dispatched.");} else {
+          turn.emitText("\n\nans=2 dispatched.");} else if (turn.promptText.includes("[KULO_WORKER_RELAY]")) {
+            turn.emitText("[COORDINATOR_OK]");} else {
             turn.emitText("turn3-ok");}
         turn.finish("end_turn");},});
     const origDisp = DispSvc.TicketDispatchService.prototype.dispatchTicketForModel;
@@ -1749,7 +1752,8 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       TS_RE.test(f.p(1))], [true, true, true]);
 
     await f.ask("q-cache", "turn3-ok", { source: IPH });
-    eq([TS_RE.test(f.p(2)), f.p(2).includes("发消息设备: iPhone (device-iphone)"), f.p(2).includes("steer-1+1"),
+    const cacheP = f.acp.seenPrompts.find((p) => p.includes("q-cache"))!;
+    eq([TS_RE.test(cacheP), cacheP.includes("发消息设备: iPhone (device-iphone)"), cacheP.includes("steer-1+1"),
         f.acp.seenSystemPromptAppends[0] === f.acp.seenSystemPromptAppends[1], f.api(),
     ], [true, true, false, true, 0]);
 
@@ -1872,4 +1876,80 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     hasAll(zhPrompt, ["# 动态运行上下文（Kulo 主脑）", "默认使用中文回复", "workspace=/Users/owner/work/kulo-monorepo",
       "，只读) — 适用："]);
     const zhWhen = zhPrompt.split("\n").find((l) => l.includes("Codex Worker"))!.split(" — 适用：")[1]!;
-    eq([Array.from(zhWhen).length <= 80, zhPrompt.length < 32_000], [true, true]);});});
+    eq([Array.from(zhWhen).length <= 80, zhPrompt.length < 32_000], [true, true]);});
+
+  it("wakes ACP main brain on retried/completed worker relay with 0 paid API calls and respects pausedChats", async () => {
+    const relayPrompts: string[] = [];
+    let failRelayOnce = false;
+    const f = await createMbFx({
+      onAcpTurn: async (turn) => {
+        if (turn.promptText.includes("[KULO_WORKER_RELAY]")) {
+          relayPrompts.push(turn.promptText);
+          if (failRelayOnce) {
+            failRelayOnce = false;
+            turn.finish("end_turn");
+            return;
+          }
+          turn.emitText(turn.promptText.includes("log-ok") ? "后台巡检已完成：log-ok" : "后台任务失败已同步");
+        } else {
+          turn.emitText("收到");
+        }
+        turn.finish("end_turn");
+      },
+    });
+    const topic = await f.hub.createTopic("飞书工作", ctx);
+    const ticket = await f.hub.dispatchTicket({
+      commandId: "cmd-acp-relay-1", title: "工作日巡检-周一09:30", goal: "检查巡检结果", scope: "read only",
+      role: "codex", envId: "local", originConversationId: topic.conversationId,
+    }, ctx);
+    await wf(async () => ((await f.st())?.tickets[ticket.id]?.status === "ready" ? true : undefined), 8_000);
+    const delivered = await f.waitR("后台巡检已完成：log-ok", topic.id);
+    eq([f.api(), relayPrompts.length, delivered.messages.some((m) => m.role === "assistant" && m.text.includes("log-ok"))], [0, 1, true]);
+    hasAll(relayPrompts[0]!, ["[KULO_WORKER_RELAY]", "工作日巡检-周一09:30", "log-ok"]);
+
+    // Retry a previously failed ticket after switching model/recovery -> must also wake ACP main brain and deliver
+    await editDoc(f.hub, KuloStateDoc, (st) => {
+      const live = st.tickets[ticket.id]!;
+      live.status = "failed";
+      live.latestReport = { state: "failed", summary: "no credits", at: Date.now() };
+    });
+    failRelayOnce = true;
+    await f.hub.retryTicket(ticket.id, ctx, "cmd-acp-retry-1");
+    await wf(async () => ((await f.st())?.tickets[ticket.id]?.status === "ready" ? true : undefined), 8_000);
+    await f.waitV((v) => !v.live.busy && Boolean(v.live.runFailure), topic.id);
+    // Retrying the failed ACP relay turn in chat should replay the unanswered worker relay
+    eq(await f.hub.retryTurn(topic.id, "req-retry-relay-1", ctx), { retried: true });
+    await f.waitV((v) => v.messages.filter((m) => m.role === "assistant" && m.text.includes("log-ok")).length >= 2 && !v.live.busy, topic.id);
+    is(f.api(), 0);
+
+    // Paused chat must NOT wake ACP main brain on worker relay
+    const pausedTopic = await f.hub.createTopic("已暂停话题", ctx);
+    await f.hub.abortForegroundTurn(pausedTopic.id, ctx);
+    const relaysBefore = relayPrompts.length;
+    const pausedTicket = await f.hub.dispatchTicket({
+      commandId: "cmd-acp-relay-paused", title: "暂停测试任务", goal: "检查", scope: "read only",
+      role: "codex", envId: "local", originConversationId: pausedTopic.conversationId,
+    }, ctx);
+    await wf(async () => ((await f.st())?.tickets[pausedTicket.id]?.status === "ready" ? true : undefined), 8_000);
+    await sleep(120);
+    eq([relayPrompts.length, f.api(), (await f.vw(pausedTopic.id)).messages.filter((m) => m.role === "assistant").length], [relaysBefore, 0, 0]);
+
+    // Exhausted failure recovery must also wake ACP main brain to inform the user (0 paid API calls)
+    const expTopic = await f.hub.createTopic("失败通知话题", ctx);
+    const startedAt = Date.now() - 600_000;
+    const workerConv = await f.hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx);
+    await editDoc(f.hub, KuloStateDoc, (st) => {
+      st.tickets["T-9001"] = {
+        id: "T-9001", commandId: "cmd-exp-1", title: "过期失败任务", goal: "g", scope: "s", role: "scout",
+        status: "failed", envId: "local", workspaceDir: "/tmp", workerConversationId: Number(workerConv.id),
+        runEpoch: 1, createdAt: startedAt, updatedAt: startedAt, accumulatedRunningMs: 500,
+        originTopicId: expTopic.id, originConversationId: expTopic.conversationId,
+        latestReport: { state: "failed", summary: "upstream timeout", at: startedAt + 1000 },
+        recovery: { state: "recovering", attempts: 2, startedAt, deadlineAt: Date.now() - 1000, rootTicketId: "T-9001" },
+      };
+    });
+    await (f.hub as unknown as { _rt: { failureRecovery: { review: (id: string, at: number, c: typeof ctx) => Promise<unknown> } } })
+      ._rt.failureRecovery.review("T-9001", startedAt, ctx);
+    await f.waitR("后台任务失败已同步", expTopic.id);
+    is(f.api(), 0);
+  });});

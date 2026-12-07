@@ -903,6 +903,12 @@ describe("Timing, Transcript, Display & Workspace", () => {
     eq([frz.completedAt, step(frz, [["running", 11_000], ["failed", 11_500]]).accumulatedRunningMs],
       [undefined, 1_500]);
     trans(frz, "closed", 12_000);
+    const stp = run([["running", 1_000], ["stopped", 2_500]]);
+    mo(stp, { stoppedAt: 2_500, accumulatedRunningMs: 1_500 });
+    eq(card(stp).stoppedAt, 2_500);
+    trans(stp, "closed", 5_000);
+    eq(stp.stoppedAt, 2_500);
+    eq(card(mk({ status: "stopped", updatedAt: 4_200, stoppedAt: undefined })).stoppedAt, 4_200);
     mo(run([["running", 1_000], ["ready", 1_500], ["closed", 9_000]]),
       { completedAt: 1_500, accumulatedRunningMs: 500 });
 
@@ -915,6 +921,11 @@ describe("Timing, Transcript, Display & Workspace", () => {
     mo(card(live), { queuedAt: 100, startedRunningAt: 1_000, accumulatedRunningMs: 0 });
     live.cleanupPending = true;
     trans(live, "ready", 2_000);
+    eq(unansQuota({
+      ticket: mk(), unansweredReason: "model_error",
+      unansweredDetail: "You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/.",
+      now: 1000,
+    })?.kind, "provider_quota");
     mo(card(live), { cleanupPending: true, completedAt: 2_000, accumulatedRunningMs: 1_000 });
 
     const INC = { includeToolResults: true };

@@ -135,7 +135,7 @@ function pinOrder(prev: readonly M.TaskRow[], want: readonly Tk[], pinned: M.IdS
   return out;
 }
 
-function Foot({ tk, src, dev, dur, pv }: { tk: Tk; src?: string; dev?: string; dur?: string; pv?: boolean }) {
+function Foot({ tk, src, dev, dur, ended, pv }: { tk: Tk; src?: string; dev?: string; dur?: string; ended?: M.TaskEndedTimeInfo; pv?: boolean }) {
   const lbl = M.isWaitingUser(tk) ? translate("待确认", "Needs confirmation") : M.taskStatusLabel(tk);
   const tone = M.taskRailTone(tk);
   const subs = tk.subagentSummary?.running ?? 0;
@@ -143,16 +143,30 @@ function Foot({ tk, src, dev, dur, pv }: { tk: Tk; src?: string; dev?: string; d
   const sep = (txt?: string, noTip?: boolean) => txt && (
     <><span className="kulo-task-device-sep" aria-hidden="true">·</span><span className="kulo-task-device-name" title={noTip ? undefined : txt}>{txt}</span></>
   );
+  const statusRow = (
+    <span className="kulo-task-card-status-group">
+      <span className="kulo-task-status" data-tone={tone} title={lbl}>
+        {tone === "run" ? <span className="kulo-task-run-dot" aria-hidden="true" /> : <KuloIcon name={TONE_ICONS[tone]} size={13} />}
+        <span className="kulo-task-status-label">{lbl}</span>
+      </span>
+      {sep(src)}{sep(subs > 0 ? translate(`${subs} 队友运行中`, `${subs} teammates active`) : undefined, true)}{sep(dev)}
+    </span>
+  );
+  if (ended) {
+    return (
+      <Tag className={`kulo-task-card-meta${pv ? " kulo-task-card-preview-foot" : ""}`}>
+        <span className="kulo-task-card-foot">{statusRow}</span>
+        <span className="kulo-task-card-timing">
+          {dur && <span className="kulo-task-time kulo-task-duration">{dur}</span>}
+          <time className="kulo-task-time kulo-task-ended-at" dateTime={ended.dateTime} title={ended.title}>{ended.label}</time>
+        </span>
+      </Tag>
+    );
+  }
   return (
     <Tag className={`kulo-task-card-foot${pv ? " kulo-task-card-preview-foot" : ""}`}>
-      <span className="kulo-task-card-status-group">
-        <span className="kulo-task-status" data-tone={tone} title={lbl}>
-          {tone === "run" ? <span className="kulo-task-run-dot" aria-hidden="true" /> : <KuloIcon name={TONE_ICONS[tone]} size={13} />}
-          <span className="kulo-task-status-label">{lbl}</span>
-        </span>
-        {sep(src)}{sep(subs > 0 ? translate(`${subs} 队友运行中`, `${subs} teammates active`) : undefined, true)}{sep(dev)}
-      </span>
-      {dur && <span className="kulo-task-time">{dur}</span>}
+      {statusRow}
+      {dur && <span className="kulo-task-time kulo-task-duration">{dur}</span>}
     </Tag>
   );
 }
@@ -315,16 +329,18 @@ export function KuloTaskRail(p: RailProps) {
   const renderRow = (row: M.TaskRow, isOther: boolean) => {
     const { ticket: tk } = row;
     const { id, title } = tk;
-    const done = M.taskCompletedAt(tk);
+    const endedTs = M.taskEndedAt(tk);
+    const endedInfo = M.formatTaskEndedAt(tk, now);
     const src = isOther ? p.topicTitles?.get(norm(tk.originTopicId))?.trim() || undefined : undefined;
-    const age = tk.status === "ready" && !tk.pendingWorkspaceApply && done !== undefined && hrs !== null ? Math.min(1, Math.max(0, (now - done) / (hrs * 3_600_000))) : 0;
+    const age = (tk.status === "ready" || tk.status === "stopped") && !M.taskNeedsAttention(tk) && endedTs !== undefined && hrs !== null
+      ? Math.min(1, Math.max(0, (now - endedTs) / (hrs * 3_600_000))) : 0;
     const rem = rmMap[id];
     const ok = canQ && !clr && !rem;
     const sel = p.projectedTicketId === id;
     const pvs = pvCtx ? pvMap.get(id) : undefined;
     const pvb = pvCtx && pvs ? { ...pvCtx, ticketId: id, ticketTitle: title, bodyId: `${railId}-preview-${id}` } : null;
     const spv = pvs && Pv.resolveCardPreviewSession(pvCtx!.state, id, pvs);
-    const foot = <Foot tk={tk} src={src} dur={M.taskDurationLabel(tk, now)} pv={Boolean(pvb)} dev={spv?.deviceName} />;
+    const foot = <Foot tk={tk} src={src} dur={M.taskCardDurationLabel(tk, now)} ended={endedInfo} pv={Boolean(pvb)} dev={spv?.deviceName} />;
     const btn = (extra?: ReactNode) => (
       <Button variant="ghost" className="kulo-task-card-button" aria-current={sel || undefined} aria-label={title + t("，查看任务详情", ", view task details")} onPress={() => p.onProject(id, title)}>
         <strong className="kulo-task-title" title={title}>{title}</strong>{extra}

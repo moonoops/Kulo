@@ -137,17 +137,37 @@ describe("task model & lifecycle", () => {
 
     const ready = tk("ready", { status: "ready", completedAt: HOUR, updatedAt: 20 * HOUR });
     const legacy = tk("legacy", { status: "ready", latestReport: { state: "ready", summary: "ok", at: HOUR } });
+    const stopped = tk("stopped", { status: "stopped", stoppedAt: HOUR, updatedAt: 20 * HOUR });
+    const legacyStopped = tk("leg-stop", { status: "stopped", updatedAt: HOUR });
     eq([tm.taskHasExpired(ready, 4 * HOUR, 3), tm.taskHasExpired(ready, 40 * HOUR, null),
-      tm.taskHasExpired({ ...ready, pendingWorkspaceApply: true }, 40 * HOUR, 3), tm.taskHasExpired(legacy, 4 * HOUR, 3)], [true, false, false, true]);
-    len(tm.visibleTaskCards([ready], 4 * HOUR, 3, new Set(["ready"])), 1);
+      tm.taskHasExpired({ ...ready, pendingWorkspaceApply: true }, 40 * HOUR, 3), tm.taskHasExpired(legacy, 4 * HOUR, 3),
+      tm.taskHasExpired(stopped, 4 * HOUR, 3), tm.taskHasExpired(stopped, 40 * HOUR, null),
+      tm.taskHasExpired({ ...stopped, cleanupPending: true }, 40 * HOUR, 3), tm.taskHasExpired(legacyStopped, 4 * HOUR, 3),
+      tm.taskHasExpired(tk("fail", { status: "failed", updatedAt: HOUR }), 40 * HOUR, 3)],
+      [true, false, false, true, true, false, false, true, false]);
+    len(tm.visibleTaskCards([ready, stopped], 4 * HOUR, 3, new Set(["ready"])), 1);
+    len(tm.visibleTaskCards([ready, stopped], 4 * HOUR, 3, new Set(["ready", "stopped"])), 2);
     eq(tm.visibleTaskCards([tk("closed", { status: "closed" })], 1, null, new Set(["closed"])), []);
 
     const act = tk("a", { accumulatedRunningMs: 120_000, startedRunningAt: 600_000 });
-    eq([tm.taskRunningMs(act, 780_000), tm.taskTimeLabel(act, 780_000),
+    eq([tm.taskRunningMs(act, 780_000), tm.taskTimeLabel(act, 780_000), tm.taskCardDurationLabel(act, 780_000),
       tm.taskDurationLabel({ ...act, status: "waiting", waiting: { reason: "env", since: 720_000 } }, 780_000),
-      tm.taskTimeLabel({ ...act, status: "queued", queuedAt: 720_000 }, 780_000), tm.taskTimeLabel(tk("u", { status: "ready" }), 780_000),
+      tm.taskCardDurationLabel({ ...act, status: "waiting", waiting: { reason: "env", since: 720_000 } }, 780_000),
+      tm.taskTimeLabel({ ...act, status: "queued", queuedAt: 720_000 }, 780_000),
+      tm.taskCardDurationLabel({ ...act, status: "queued", queuedAt: 720_000 }, 780_000),
+      tm.taskTimeLabel(tk("u", { status: "ready" }), 780_000),
       tm.taskSummary(tk("s", { userSummary: "派单说明" })), tm.taskSummary(tk("s2"))],
-      [300_000, "已运行 5 分钟", "1 分钟", "已排队 1 分钟", "用时未记录", "派单说明", "s2"]);
+      [300_000, "已运行 5 分钟", "耗时 5 分钟", "1 分钟", "等待 1 分钟", "已排队 1 分钟", "排队 1 分钟", "用时未记录", "派单说明", "s2"]);
+
+    const sameDayRef = new Date(2026, 11, 7, 10, 0, 0).getTime();
+    const sameDayDone = new Date(2026, 11, 7, 9, 42, 15).getTime();
+    const prevDayStop = new Date(2026, 10, 30, 14, 50, 10).getTime();
+    eq([
+      tm.formatTaskEndedAt(tk("d1", { status: "ready", completedAt: sameDayDone }), sameDayRef)?.label,
+      tm.formatTaskEndedAt(tk("s1", { status: "stopped", stoppedAt: prevDayStop }), sameDayRef)?.label,
+      tm.formatTaskEndedAt(tk("f1", { status: "failed", latestReport: { state: "failed", summary: "err", at: sameDayDone } }), sameDayRef)?.label,
+      tm.formatTaskEndedAt(tk("r1", { status: "running" }), sameDayRef),
+    ], ["完成 09:42", "结束 11-30 14:50", "结束 09:42", undefined]);
 
     for (const [s, want] of [
       ["queued", true], ["running", true], ["pausing", true], ["waiting", true], ["blocked", true],
@@ -231,17 +251,22 @@ describe("background task rail", () => {
     ssr(<KuloTaskRail tickets={[]} onProject={noop} {...props} />);
 
   it("renders compact cards, tones, and gates actions", () => {
-    has(rail({ tickets: [card] }), [card.title, "运行中", "不到 1 分钟", 'data-tone="run"'],
-      [card.roleLabel, card.userSummary!, card.latestReport!.summary, "后台任务", "private-device-id", "other-chat", "kulo-task-enter"]);
+    has(rail({ tickets: [card] }), [card.title, "运行中", "耗时 不到 1 分钟", 'data-tone="run"'],
+      [card.roleLabel, card.userSummary!, card.latestReport!.summary, "后台任务", "private-device-id", "other-chat", "kulo-task-enter", "kulo-task-ended-at"]);
     has(rail({ completedTaskDisplayHours: null,
-      tickets: [cp(card.id, { status: "ready", externalAgentKind: "claude-code", completedAt: 1 })] }),
-      ["已完成", 'data-tone="done"']);
+      tickets: [cp(card.id, { status: "ready", externalAgentKind: "claude-code", completedAt: Date.now() })] }),
+      ["已完成", 'data-tone="done"', "kulo-task-card-timing", "kulo-task-duration", "kulo-task-ended-at", "完成 "]);
+    has(rail({ completedTaskDisplayHours: null,
+      tickets: [cp("stopped-1", { status: "stopped", stoppedAt: Date.now() - 86_400_000, accumulatedRunningMs: 25_000, startedRunningAt: undefined })] }),
+      ["已停止", "kulo-task-card-timing", "耗时 不到 1 分钟", "kulo-task-ended-at", "结束 "]);
     has(rail({ completedTaskDisplayHours: 1,
       tickets: [cp("staged-1", { status: "ready", pendingWorkspaceApply: true, completedAt: 1 })], onIgnore: asyncNoop }),
       ["待合入", 'data-tone="ask"', 'data-attention="true"', `aria-label="丢弃并关闭任务：${card.title}"`]);
     has(rail({ completedTaskDisplayHours: null,
       tickets: [cp("u", { status: "ready", startedRunningAt: undefined, accumulatedRunningMs: undefined, completedAt: 1 })] }),
-      [], ["kulo-task-time"]);
+      ["kulo-task-ended-at", "完成 "], ["kulo-task-duration"]);
+    has(projOf(recOf("T-DONE", "已完成任务", "scout", 10, { status: "ready", completedAt: Date.now(), accumulatedRunningMs: 12_000 }), "侦察员"),
+      ["用时 不到 1 分钟", "完成 "]);
 
     const recHtml = rail({
       tickets: [cp(card.id, { status: "failed", recovery: { state: "recovering", attempts: 1, startedAt: 1, deadlineAt: 600_001 } })],

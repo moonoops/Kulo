@@ -163,7 +163,7 @@ export interface TicketRecord {
   externalExecution?: import("./external-agents.js").ExternalTicketExecution;
   agentAssignment?: import("./external-agents.js").AgentAssignment;
   parentTicketId?: string; activeTaskId?: number; runEpoch: number;
-  createdAt: number; updatedAt: number; startedRunningAt?: number; accumulatedRunningMs?: number; completedAt?: number;
+  createdAt: number; updatedAt: number; startedRunningAt?: number; accumulatedRunningMs?: number; completedAt?: number; stoppedAt?: number;
   latestReport?: WorkerReportRecord; stoppedReason?: string; closure?: TicketClosureRecord;
   recovery?: TicketRecoveryRecord; autoRecoverySuppressed?: boolean; outwardActions?: TicketOutwardAction[];
   supersedes?: string[]; originTopicId?: string; originConversationId?: number; finalRelayPending?: boolean;
@@ -190,7 +190,7 @@ export interface TicketCardView {
   boardId?: string; reviewTicketId?: string;
   id: string; title: string; userSummary?: string; role: string; roleLabel: string; status: TicketStatus;
   envId: string; executionDomain?: "computer" | "android"; androidDeviceIds?: string[]; workspaceDir: string;
-  createdAt: number; updatedAt: number; startedRunningAt?: number; accumulatedRunningMs?: number; completedAt?: number;
+  createdAt: number; updatedAt: number; startedRunningAt?: number; accumulatedRunningMs?: number; completedAt?: number; stoppedAt?: number;
   queuedAt?: number; latestReport?: WorkerReportRecord; stoppedReason?: string; closure?: TicketClosureRecord;
   recovery?: TicketRecoveryRecord; supersedes?: string[]; originTopicId?: string; projectId?: string;
   waiting?: TicketWait; cleanupPending?: boolean; schedule?: TicketSchedule;

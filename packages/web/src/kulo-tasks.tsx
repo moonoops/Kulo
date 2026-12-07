@@ -12,7 +12,7 @@ import {
   type TicketAction, type TicketResumeOverrideAction,
 } from "./features/tasks/quota-resume-popover";
 import {
-  compactTaskPaths, formatExternalContextUsage, formatExternalSessionMode, isTicketQuotaPaused,
+  compactTaskPaths, formatExternalContextUsage, formatExternalSessionMode, formatTaskEndedAt, isTicketQuotaPaused,
   isTicketRunHealthStuck, labelFor, taskIsRecovering, taskStatusLabel, taskTimeLabel, ticketHasPendingWorkspaceApply,
 } from "./features/tasks/task-model";
 import { TaskFold, TaskTimeline } from "./features/tasks/task-timeline";
@@ -284,9 +284,12 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
 
   const quotaPaused = isTicketQuotaPaused(ticket);
   const runStuck = isTicketRunHealthStuck(ticket);
+  const endedInfo = formatTaskEndedAt(ticket, now);
   const metrics = [
     [t("任务编号", "Task ID"), ticket.id], [t("执行角色", "Execution role"), roleLabel],
-    [t("耗时", "Duration"), taskTimeLabel(ticket, now)], [t("轮次", "Run"), t(`第 ${ticket.runEpoch} 轮`, `Run ${ticket.runEpoch}`)],
+    [t("耗时", "Duration"), taskTimeLabel(ticket, now)],
+    [ticket.status === "ready" ? t("完成时间", "Completed") : t("结束时间", "Ended"), endedInfo?.label],
+    [t("轮次", "Run"), t(`第 ${ticket.runEpoch} 轮`, `Run ${ticket.runEpoch}`)],
     [t("上下文用量", "Context usage"), formatExternalContextUsage(ticket.externalExecution?.contextUsage)],
     [t("会话模式", "Session mode"), formatExternalSessionMode(ticket.externalExecution?.activeSessionMode)],
   ].filter((e): e is [string, string] => Boolean(e[1]));

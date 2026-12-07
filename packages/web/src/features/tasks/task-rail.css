@@ -1,6 +1,6 @@
 @reference "../../kulo.css";
 .kulo-task-rail { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.kulo-task-rail-error, .kulo-task-card-foot, .kulo-task-status { font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); font-weight: 400; color: var(--muted); }
+.kulo-task-rail-error, .kulo-task-card-foot, .kulo-task-card-timing, .kulo-task-status { font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); font-weight: 400; color: var(--muted); }
 .kulo-task-rail-error { margin: 0 0 var(--kulo-space-2); color: var(--danger); }
 .kulo-task-rail-scroll { @apply scrollbar; flex: 1; min-height: 0; padding: 0; overflow-y: auto; outline: none; overscroll-behavior: contain; overflow-anchor: none; }
 .kulo-task-card-content, .kulo-task-title, .kulo-task-run-dot { display: block; padding: 0; }
@@ -15,7 +15,7 @@
 .kulo-task-row + .kulo-task-group-header { margin-top: var(--kulo-space-2); }
 .kulo-task-space { padding-bottom: var(--kulo-space-3); }
 .kulo-task-card { --task-age: 0; --card-bg: var(--surface-secondary); display: block; gap: 0; padding: 0; overflow: hidden; border-radius: 16px; box-shadow: none; background: var(--card-bg); transition: background-color 180ms ease-out; }
-.kulo-task-card[data-state="ready"] { --card-bg: color-mix(in oklab, var(--surface-secondary) calc(78% - var(--task-age) * 58%), var(--background)); }
+.kulo-task-card:is([data-state="ready"], [data-state="stopped"]):not([data-attention="true"]) { --card-bg: color-mix(in oklab, var(--surface-secondary) calc(78% - var(--task-age) * 58%), var(--background)); }
 .kulo-task-card[data-state="failed"] { --card-bg: color-mix(in oklab, var(--danger) 8%, var(--surface-secondary)); }
 .kulo-task-card:has(.kulo-task-card-button[data-hovered="true"]) { background: color-mix(in oklab, var(--foreground) 4%, var(--card-bg)); }
 .kulo-task-card[data-selected="true"] { outline: 1px solid color-mix(in oklab, var(--foreground) 22%, transparent); outline-offset: -1px; }
@@ -27,7 +27,9 @@
 .kulo-task-archive-button { margin-inline-end: var(--kulo-space-2); }
 .kulo-task-rail-error, .kulo-assistant-card-controls, .kulo-task-archive-button, .kulo-task-clear-all, .kulo-task-device-sep, .kulo-task-status, .kulo-task-run-dot, .kulo-task-time { flex: none; }
 .kulo-task-title, .kulo-task-device-name, .kulo-task-status-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kulo-task-card-meta { display: flex; width: 100%; min-width: 0; flex-direction: column; gap: var(--kulo-space-1); }
 .kulo-task-card-foot { display: flex; width: 100%; min-width: 0; align-items: center; justify-content: space-between; gap: var(--kulo-control-gap); }
+.kulo-task-card-timing { display: flex; width: 100%; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: var(--kulo-control-gap); row-gap: var(--kulo-space-1); }
 .kulo-task-card-preview-foot { padding: var(--kulo-space-1) var(--kulo-list-padding-inline) var(--kulo-list-padding-block); }
 .kulo-task-card-status-group { display: inline-flex; flex: 1; min-width: 0; align-items: center; gap: var(--kulo-space-1); }
 .kulo-task-status { display: inline-flex; align-items: center; gap: var(--kulo-space-1); white-space: nowrap; }

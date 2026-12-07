@@ -378,6 +378,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onTicketSettled: async (tid) => void (await gh()?._onTicketSettled(tid)),
     onInlineCandidateSettled: (tid) => gh()?._rt.inlineWaiters.notify(tid),
     onOriginConversationRelayed: async (cid, ctx) => void (await gh()?._rt.topics.ensureTopicWatchedByConversation(cid, ctx)),
+    onAcpMainBrainRelay: async (relay, ctx) => void (await gh()?._rt.mainBrain?.runner.enqueueRelay(relay, ctx)),
     onExternalAgentQuota: (b, q) => gh()?.externalClientQuotas.ingestPassiveQuota(b, q),
     onExternalTelemetry: (t) => gh()?._onExternalTelemetry(t),
     getWorkerModelContext: (tk) => {

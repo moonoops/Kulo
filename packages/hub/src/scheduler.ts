@@ -3,7 +3,7 @@ import { defineTask, ROOT_CONVERSATION_ID, type TaskRuntime } from "@earendil-wo
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { evaluateInlineClaim } from "./android-delivery.js";
-import { submitAutomaticChatInput } from "./chat-control.js";
+import { submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
 import { escapeXmlContent, formatWorkerInitialPrompt, reconcileConsumedResumeState, type MaterializedExternalAttachment } from "./prompts/worker.js";
@@ -58,6 +58,7 @@ export interface WorkerTicketTaskDependencies {
   inspectBuiltInStagedDiff?: TAsync<P.StagedWorkspaceDiffSummary | undefined>;
   discardBuiltInStagedWorkspace?: TAsync<void>;
   onOriginConversationRelayed?: (originConversationId: number, context: Context) => Promise<void>;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<void> | void;
   onExternalAgentQuota?: (binding: P.ExternalAgentBinding, quota: P.ExternalAgentQuotaProbeResult) => void;
   onExternalTelemetry?: (telemetry: ES.ExternalTicketTelemetry) => void;
   getWorkerModelContext?: (ticket: RO) => {
@@ -542,6 +543,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
               await deps.onOriginConversationRelayed(Number(targetConv.id), ctx).catch(() => {});
             }
             let notifyInline = false;
+            let acpRelay: AcpMainBrainRelayDispatch | undefined;
             await commitT(rt, ctx, ticketId, async (cur, st, tx) => {
               if (cur?.deliveryClaim === "claimed_inline") return undefined;
               if (cur?.deliveryClaim === "inline_waiting") {
@@ -556,7 +558,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
                 cur.deliveryClaim = "escalated";
               }
               if (eventTools.length) await injectEventToolsInTx(tx, targetConv.id, eventTools);
-              await submitAutomaticChatInput(tx, targetConv, {
+              const submitted = await submitAutomaticChatInputWithMeta(tx, targetConv, {
                 type: "input", content: relayText, whenBusy: "followUp", requestId: `kulo:relay:${ticketId}:${runEpoch}`,
                 entry: {
                   kind: S.WorkerRelayEntry.kind,
@@ -567,10 +569,14 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
                     searchSuggestions: searchSuggestions.length ? searchSuggestions : undefined,
                   }),
                 },
-              });
+              }, rt.now());
+              acpRelay = submitted.acpRelay;
               return undefined;
             });
             if (notifyInline) deps.onInlineCandidateSettled?.(ticketId);
+            if (acpRelay && deps.onAcpMainBrainRelay) {
+              await Promise.resolve(deps.onAcpMainBrainRelay(acpRelay, ctx)).catch(() => {});
+            }
           }
         }
 

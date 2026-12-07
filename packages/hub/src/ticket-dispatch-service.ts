@@ -707,7 +707,8 @@ export class TicketDispatchService {
             if (intent) return { entryId: eid, intent, input: input ?? entry, continuing };
           }
           const inheritedAssignment = entry.data.ticketId ? await inheritOf(entry.data.ticketId) : undefined;
-          return compact({ entryId: eid, input, continuing, inheritedAssignment });
+          const relayReady = entry.data.sourceEntryKind === S.WorkerRelayEntry.kind && entry.data.state === "ready";
+          return compact({ entryId: eid, input, continuing, relaySettledReady: relayReady ? true : undefined, inheritedAssignment });
         }
         if (S.WorkerRelayEntry.is(entry) || S.WorkerRecoveryEntry.is(entry) || S.WorkerWatchdogEntry.is(entry)) {
           const inheritedAssignment = await inheritOf(entry.data.ticketId);

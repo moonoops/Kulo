@@ -140,7 +140,14 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
     if (S.isRecoveryInputBoundary(e)) recov = false;
     if (recov && (D.AssistantEntry.is(e) || D.ToolResultEntry.is(e))) continue;
     if (e.kind === "kulo.memory-context" || e.kind === MemoryContextRevocationEntry.kind || isContextSyncEntry(e)) continue;
-    if (S.WorkerWatchdogEntry.is(e) || S.MediaRelayEntry.is(e) || S.CoordinatorEventEntry.is(e)) continue;
+    if (S.WorkerWatchdogEntry.is(e) || S.MediaRelayEntry.is(e)) continue;
+    if (S.CoordinatorEventEntry.is(e)) {
+      if (e.data.sourceEntryKind === S.WorkerRelayEntry.kind) {
+        addSrc(e.data.sources);
+        if (e.data.searchSuggestions) addSug(e.data.searchSuggestions.filter((v) => isStr(v) && v.length <= 24_000));
+      }
+      continue;
+    }
     const at = entryTimestamp(e);
     const id = Number(e.id);
     const push = (role: Msg["role"], data: Record<string, unknown>) => items.push(compact({ id, role, createdAt: at, ...data }) as Msg);

@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT as BG, type Context as Ctx } from "@earendil-works/c
 import * as D from "@earendil-works/pi-durable";
 import { redactSecrets, type TicketRecord, type TicketWaitOption } from "@kulo/protocol";
 import { errCode, isRegularFile, kset, vals } from "./capability-helpers.js";
-import { submitAutomaticChatInput, type AutomaticChatEntryKind } from "./chat-control.js";
+import { submitAutomaticChatInput, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch, type AutomaticChatEntryKind } from "./chat-control.js";
 import { PROTECTED_ROOT_SYSTEM_TASK_KINDS, abortConversationSafely } from "./conversation-abort.js";
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
@@ -346,39 +346,44 @@ export class HubWatchdog {
 export interface HubFailureRecoveryDeps {
   harness: D.Harness; getRootConversation: () => Conv; failureRecoveryTask: ReturnType<typeof TR.createFailureRecoveryTask>;
   isClosed: () => boolean; isRecovering: () => boolean; isExecutorPaused: () => boolean; broadcastTickets: (context: Ctx) => Promise<void>;
+  onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Ctx) => Promise<void> | void;
 }
 const done = (t: { status: string; recovery?: { startedAt: number } } | undefined, at: number) => !t?.recovery || t.recovery.startedAt !== at || DONE.has(t.status);
-async function reviewTx(tx: D.Tx, org: Conv, id: string, at: number) {
+async function reviewTx(tx: D.Tx, org: Conv, id: string, at: number): Promise<{ next: number | null; acpRelay?: AcpMainBrainRelayDispatch }> {
   const st = await tx.doc(SD);
   const cur = st.tickets[id];
-  if (done(cur, at)) return null;
+  if (done(cur, at)) return { next: null };
   const rec = cur!.recovery!;
   const tg = TR.recoveryLeaf(st, cur!);
   const now = Date.now();
   const ts = tg.status;
   if (ts === "ready") {
     TR.resolveSupersededTickets(st, tg, now);
-    return null;
+    return { next: null };
   }
-  if (ts === "running" || ts === "pausing") return now + 30_000;
+  if (ts === "running" || ts === "pausing") return { next: now + 30_000 };
   const blk = ts === "blocked" || (ts === "waiting" && (tg.waiting?.reason === "user" || tg.waiting?.reason === "coordinator"));
   let nx: number | null = null;
+  let acpRelay: AcpMainBrainRelayDispatch | undefined;
   if (blk || now >= rec.deadlineAt) {
     rec.state = "exhausted";
     rec.nextAttemptAt = undefined;
     if (blk) rec.notifiedAt ??= tg.latestReport?.at ?? now;
-    else if (rec.notifiedAt) return null;
+    else if (rec.notifiedAt) return { next: null };
     else {
       const fl = ts === "failed";
       const rep = fl ? tg : cur!;
       const sum = fl ? (tg.latestReport?.summary ?? "自动恢复未能完成任务。") : TR.recoveryWaitSummary(tg);
       const msg = PR.formatRecoveryExhaustedRelayMessage(compact({ title: rep.title, summary: sum, replacementStatus: fl ? undefined : ts }));
-      await sub(tx, org, `kulo:recovery-exhausted:${id}:${at}`, msg, S.WorkerRelayEntry.kind, { ticketId: rep.id, title: rep.title, role: rep.role, state: "failed", summary: sum, deliverable: null, question: null });
+      acpRelay = (await submitAutomaticChatInputWithMeta(tx, org, {
+        type: "input", whenBusy: "followUp", requestId: `kulo:recovery-exhausted:${id}:${at}`, content: msg,
+        entry: { kind: S.WorkerRelayEntry.kind, data: { ticketId: rep.id, title: rep.title, role: rep.role, state: "failed", summary: sum, deliverable: null, question: null } },
+      }, now)).acpRelay;
       rec.notifiedAt = now;
     }
   } else {
     const w = ts !== "failed" ? min(now + 30_000, rec.deadlineAt) : rec.attempts >= TR.MAX_RECOVERY_ATTEMPTS ? rec.deadlineAt : rec.nextAttemptAt != null && now < rec.nextAttemptAt ? min(rec.nextAttemptAt, rec.deadlineAt) : undefined;
-    if (w != null) return w;
+    if (w != null) return { next: w };
     rec.attempts++;
     rec.nextAttemptAt = min(now + TR.RECOVERY_REVIEW_INTERVAL_MS, rec.deadlineAt);
     await injTools(tx, org.id, ["kulo_inspect"]);
@@ -395,7 +400,7 @@ async function reviewTx(tx: D.Tx, org: Conv, id: string, at: number) {
     r.recovery = { ...rec };
     r.updatedAt = now;
   }
-  return nx;
+  return compact({ next: nx, acpRelay });
 }
 export class HubFailureRecovery {
   constructor(private d: HubFailureRecoveryDeps) {}
@@ -417,8 +422,11 @@ export class HubFailureRecovery {
     const root = sn?.tickets[id];
     if (done(root, at) || isSetDel(root!.originTopicId, ss) || sn?.topics?.[root!.originTopicId ?? "root"]?.deletedAt) return null;
     const org = await orgC(d, root!.originConversationId, x);
-    const nx = await org.commit((tx) => reviewTx(tx, org, id, at), x);
+    const { next: nx, acpRelay } = await org.commit((tx) => reviewTx(tx, org, id, at), x);
     await d.broadcastTickets(x);
+    if (acpRelay && d.onAcpMainBrainRelay) {
+      await Promise.resolve(d.onAcpMainBrainRelay(acpRelay, x)).catch(() => {});
+    }
     return nx;
   }
 }

@@ -8,6 +8,7 @@ import type { ChatMessageSource } from "./chat-submissions.js";
 import { compact } from "./core/validation.js";
 import * as DS from "./main-brain-delta-sync.js";
 import { buildMainBrainSystemPromptAppend, formatMainBrainUserPrompt } from "./prompts/main-brain-acp.js";
+import { CoordinatorEventEntry, WorkerRelayEntry } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
 export { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-brain-delta-sync.js";
@@ -146,10 +147,37 @@ export class MainBrainAcpRunner {
     tid ? this.#clearOverlay(tid, cid) : this.#overlays.delete(cid);
     return true;
   }
+  async enqueueRelay(
+    relay: { topicId: string; conversationId: number; submissionId: number; promptText: string; requestId: string; receivedAt: number },
+    ctx: Context = BG,
+  ): Promise<void> {
+    if (this.#closed || !this.isActiveForSettings()) return;
+    const sub = await this.#d.harness.submission(relay.submissionId as D.SubmissionId, ctx);
+    const rec = sub ? await sub.status(ctx) : undefined;
+    this.enqueueTurn(compact({
+      topicId: relay.topicId, conversationId: relay.conversationId,
+      inputEntryId: rec?.status === "done" && rec.entry != null ? Number(rec.entry) : undefined,
+      promptText: relay.promptText, requestId: relay.requestId, whenBusy: "followUp" as const, receivedAt: relay.receivedAt,
+    }));
+  }
   async retryConversation(topicId: string, cid: number, ctx: Context = BG): Promise<boolean> {
     const conv = this.#closed || this.isBusy(cid) ? undefined : await this.#conv(cid, ctx);
     if (!conv) return false;
+    let sawAssistant = false;
     for (const entry of (await conv.entries({ order: "descending" }, 20, undefined, ctx)).items) {
+      if (D.AssistantEntry.is(entry)) { sawAssistant = true; continue; }
+      if (!sawAssistant && CoordinatorEventEntry.is(entry) && entry.data.sourceEntryKind === WorkerRelayEntry.kind) {
+        const ext = DS.extractMainBrainEntryPlainText(entry, { uploads: this.#d.uploads, redact: this.#redact });
+        if (ext?.text) {
+          this.#overlays.delete(cid);
+          this.enqueueTurn(compact({
+            topicId, conversationId: cid, inputEntryId: Number(entry.id), promptText: ext.text,
+            whenBusy: "followUp" as const, receivedAt: typeof entry.data.at === "number" ? entry.data.at : undefined,
+            requestId: `retry-${randomUUID()}`,
+          }));
+          return true;
+        }
+      }
       if (!KuloUserEntry.is(entry) && !D.UserEntry.is(entry)) continue;
       const ext = DS.extractMainBrainEntryPlainText(entry, { uploads: this.#d.uploads, redact: this.#redact });
       if (!ext || (!ext.retryPromptText && !ext.attachmentIds?.length && !ext.text)) continue;

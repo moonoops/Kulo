@@ -123,6 +123,7 @@ export function toTicketCardView(
     supersedes: t.supersedes?.length ? [...t.supersedes] : undefined,
     queuedAt: t.queuedAt ?? (t.status === "queued" ? t.createdAt : undefined),
     completedAt: t.completedAt ?? (t.status === "ready" && t.latestReport?.state === "ready" ? t.latestReport.at : undefined),
+    stoppedAt: t.stoppedAt ?? (t.status === "stopped" ? t.updatedAt : undefined),
     latestReport: t.latestReport ? clampTicketCardReport(t.latestReport) : undefined,
     cleanupPending: t.cleanupPending ? true : undefined,
   });

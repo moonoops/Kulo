@@ -107,7 +107,7 @@ const ERROR_RULES: readonly ErrorRule[] = [
     "auth", "模型接口鉴权失败", "接口密钥（API Key）无效、已过期或未填写。请前往「模型设置」更新密钥后再重试。"],
   [({ haystack, statusCode, errorCode }) => statusCode === 402 || errorCode === "1308" || /"code"\s*:\s*"?1308(?![0-9])/.test(haystack)
     || hasAny(haystack, [
-      "insufficient_quota", "quota exceeded", "credit balance", "billing_not_active",
+      "insufficient_quota", "quota exceeded", "credit balance", "no credits remaining", "out of credits", "insufficient credits", "billing_not_active",
       "subscription_sharing_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded",
       "usage_limit_reached", "gousagelimiterror", "freeusagelimiterror", "monthly usage limit reached",
       "out of budget", "specified api usage limits", "余额不足", "额度不足", "欠费",
