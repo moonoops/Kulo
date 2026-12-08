@@ -9,11 +9,9 @@ import { evaluateTicketAgentBlock } from "../agent-routing.js";
 import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc, selectActiveAssistantItems } from "../assistant-state.js";
 import type { KuloHubConfig } from "../config.js";
 import type { KuloConnections } from "../connections.js";
-import { ContextCompactionDoc, validateBillionKernel, type BillionKernelRuntime } from "../context-compaction.js";
 import { createDesktopCustomizationService } from "../customization.js";
 import type { KuloCustomizationService } from "../customization.js";
 import type { DeliveryIntent } from "../delivery-receipts.js";
-import type { ExtensionPackageExecutor } from "../extensions.js";
 import type { createHubAppleHealthService } from "../health-wiring.js";
 import type { MessageSubmissionOptions } from "../hub-chat-pipeline.js";
 import type { LiveSettingsStore } from "../hub-kernel-ports.js";
@@ -64,7 +62,7 @@ export interface HubRuntimeInit {
   identityFiles: KuloIdentityFiles; uploads: KuloUploadStore; providerId: string; models: Models;
   providerManager: KuloProviderManager | null; defaultIdentityDir: string; mainWorkspaceDir: string;
   settingsStore: LiveSettingsStore; connectionManager: KuloConnections; credentialStore: CredentialStore;
-  ext: HubExtensionsBundle; extensionPackages?: ExtensionPackageExecutor;
+  ext: HubExtensionsBundle;
   voiceAsr?: VoiceAsrEngine; voiceOpenLive?: KuloVoiceCallsOptions["openLive"];
   watchdogCheckIntervalMs: number; watchdogStallMsOverride?: number;
   bootGate: BootGateStartResult; bootWasFailover: boolean; kuloScrubDigest?: string; hasCustomStorage?: boolean;
@@ -161,11 +159,11 @@ export class HubRuntime {
     return expr;
   }
   async getCapabilitiesSnapshot(clientId?: string): Promise<P.CapabilitiesWorkspaceSnapshot> {
-    const [caps, skills, jobs, inputs, search, extensions, imageSetup] = await Promise.all([
+    const [caps, skills, jobs, inputs, search, imageSetup] = await Promise.all([
       this.capabilities.snapshot(), this.skills.snapshot(), this.mediaJobs.list(), this.capabilities.listInputs(clientId),
-      this.search.snapshot(), this.extensions.snapshot(clientId), this.imageConfiguration.workspace(clientId),
+      this.search.snapshot(), this.imageConfiguration.workspace(clientId),
     ]);
-    return { ...caps, skills: skills.skills, skillRevision: skills.revision, jobs, inputs, search, extensions, imageSetup };
+    return { ...caps, skills: skills.skills, skillRevision: skills.revision, jobs, inputs, search, imageSetup };
   }
   async listProviders(): Promise<P.ProviderCatalogItem[]> {
     const r = this._rt;
@@ -343,60 +341,6 @@ export class HubRuntime {
       const ep = runEpoch ?? live.runEpoch;
       if (live.runEpoch === ep) appendTicketOutwardAction(live, { runEpoch: ep, kind, label, at: Date.now() });
     }, withoutAbortSignal(c));
-  }
-  async _getContextKernel(): Promise<BillionKernelRuntime | null> {
-    const r = this._rt;
-    if (!r.contextPackage) {
-      r.contextPackageLoad ??= this.extensions.loadPackage();
-      try {
-        r.contextPackage = await r.contextPackageLoad;
-      } finally {
-        r.contextPackageLoad = null;
-      }
-    }
-    return r.contextPackage ? { version: r.contextPackage.info.version, kernel: validateBillionKernel(r.contextPackage.kernel) } : null;
-  }
-  async #mainConversationIds(includeDeleted = false): Promise<ConversationId[]> {
-    const st = await this.harness.snapshot(S.KuloStateDoc, BG);
-    return [...new Set([
-      Number(this.rootConversation.id),
-      ...Object.values(st?.topics ?? {}).filter((t) => includeDeleted || t.deletedAt === undefined).map((t) => t.conversationId),
-    ])] as ConversationId[];
-  }
-  _alignContextCompaction(cid: ConversationId, c: Context): Promise<void> {
-    const r = this._rt;
-    if (!r.contextEnabled) return Promise.resolve();
-    const upd: Promise<void> = (async () => {
-      const cur = await this.harness.snapshot(ContextCompactionDoc, cid, c);
-      if (!r.contextEnabled || cur?.enabled) return;
-      await r.ext.contextCompaction.setEnabled(cid, true, c);
-      if (!r.contextEnabled) await r.ext.contextCompaction.setEnabled(cid, false, c);
-    })().finally(() => r.contextPreferenceUpdates.delete(upd));
-    r.contextPreferenceUpdates.add(upd);
-    return upd;
-  }
-  async _enableContextExtension() {
-    try {
-      if (!await this._getContextKernel()) throw new Error("请先安装 Billion Context 上下文压缩。");
-      this._rt.contextEnabled = true;
-      for (const id of await this.#mainConversationIds()) {
-        await this._rt.ext.contextCompaction.setEnabled(id, true);
-      }
-    } catch (err) {
-      await this._stopContextExtension();
-      throw err;
-    }
-  }
-  async _stopContextExtension() {
-    const r = this._rt;
-    r.contextEnabled = false;
-    await Promise.allSettled(r.contextPreferenceUpdates);
-    for (const id of await this.#mainConversationIds(true)) {
-      await r.ext.contextCompaction.setEnabled(id, false);
-    }
-    const loaded = r.contextPackage;
-    r.contextPackage = null;
-    if (loaded) await loaded.close();
   }
   _isLoopbackPaused(boundNodeId?: string) {
     const ctx = this._rt.clusterHostContext;

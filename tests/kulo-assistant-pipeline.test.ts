@@ -1856,7 +1856,137 @@ describe("Lark CLI sync, dual-org bridge, Token Valves #1/#2, recall scrub, and 
     mo(JSON.parse((await evRead.execute({ event_ids: [ingG.inserted[0]!.id] },
       mkApi(3488), BG)).output[0]!.text).events[0],
         { title: "张三", subtitle: "私聊", direction: "incoming",
-      messageMeta: { chatId: "oc_p2p_1" } });});});
+      messageMeta: { chatId: "oc_p2p_1" } });});
+
+  it("preserves true chronological order for same-minute Lark messages across readChat, searchMessages, sync ingest, ledger reads, and sorter",
+    async () => {
+      const sameMin = "2026-12-08 13:41";
+      const ingested: RawConnectorEvent[] = [];
+      let mode: "search" | "chat_list" = "search";
+      const svc = mkLarkSvc("kulo-lk-ord-", async (_exe, args) => {
+        if (args.includes("auth") && args.includes("status")) return okJson(userAuth());
+        if (args.includes("calendar")) return okJson([]);
+        if (args.includes("+chat-list")) {
+          return okJson({ chats: [{ chat_id: "oc_p2p", name: "刘人郡", chat_mode: "p2p" }], has_more: false });
+        }
+        if (args.includes("+chat-messages-list")) {
+          const cid = args[args.indexOf("--chat-id") + 1];
+          if (cid === "oc_nopos") {
+            return okJson({
+              messages: [
+                rawMsg("om_outer2", "oc_nopos", "ou_self_001", "本人", "后发的", { chat_type: "group", create_time: sameMin }),
+                rawMsg("om_outer1", "oc_nopos", "ou_other", "张三", "先发的", {
+                  chat_type: "group", create_time: sameMin, thread_id: "omt_ord",
+                  thread_replies: [
+                    rawMsg("om_r1", "oc_nopos", "ou_other", "张三", "回复1", { create_time: sameMin, thread_id: "omt_ord" }),
+                    rawMsg("om_r2", "oc_nopos", "ou_self_001", "本人", "回复2", { create_time: sameMin, thread_id: "omt_ord" }),
+                  ],
+                }),
+              ],
+              has_more: false,
+            });
+          }
+          return okJson({
+            messages: [
+              rawMsg("om_184", "oc_p2p", "ou_self_001", "本人", "那明天下午4点左右可以不", { chat_type: "p2p", create_time: sameMin, message_position: "184" }),
+              rawMsg("om_183", "oc_p2p", "ou_other", "刘人郡", "明天傍晚可以吗", { chat_type: "p2p", create_time: sameMin, message_position: "183" }),
+            ],
+            has_more: false,
+          });
+        }
+        if (args.includes("+messages-search")) {
+          if (mode === "chat_list") return errJson({ type: "missing_scope", message: "no search", missing_scopes: ["search:message"] });
+          return okJson({
+            messages: [
+              rawMsg("om_184", "oc_p2p", "ou_self_001", "本人", "那明天下午4点左右可以不", { chat_type: "p2p", create_time: sameMin, message_position: "184" }),
+              rawMsg("om_b10", "oc_b", "ou_b", "李四", "另一个会话", { chat_type: "p2p", create_time: sameMin, message_position: "10" }),
+              rawMsg("om_183", "oc_p2p", "ou_other", "刘人郡", "明天傍晚可以吗", { chat_type: "p2p", create_time: sameMin, message_position: "183" }),
+            ],
+            has_more: false,
+          });
+        }
+        return okJson([]);
+      }, { onEvents: async (_p, evs) => (ingested.push(...evs), { inserted: evs.length, deduplicated: 0 }) });
+
+      const readRes = await svc.readChat({ chatId: "oc_p2p" });
+      const readMsgs = readRes.messages as Array<{ messageId: string; direction: string; messagePosition?: string }>;
+      eq(readMsgs.map((m) => [m.messageId, m.direction, m.messagePosition]), [
+        ["om_183", "incoming", "183"],
+        ["om_184", "outgoing", "184"],
+      ]);
+
+      const noPosRes = await svc.readChat({ chatId: "oc_nopos" });
+      eq((noPosRes.messages as Array<{ messageId: string }>).map((m) => m.messageId), ["om_outer1", "om_r1", "om_r2", "om_outer2"]);
+
+      const searchRes = await svc.searchMessages({ query: "" });
+      const searchMsgs = searchRes.messages as Array<{ messageId: string; chatId: string; messagePosition?: string }>;
+      eq(searchMsgs.filter((m) => m.chatId === "oc_p2p").map((m) => [m.messageId, m.messagePosition]), [
+        ["om_183", "183"],
+        ["om_184", "184"],
+      ]);
+
+      await svc.syncNow();
+      eq(ingested.filter((e) => e.threadHint === "oc_p2p").map((e) => e.nativeEventId), ["lark:im:om_183", "lark:im:om_184"]);
+
+      ingested.length = 0;
+      mode = "chat_list";
+      const svcFallback = mkLarkSvc("kulo-lk-ord-fb-", async (_exe, args) => {
+        if (args.includes("auth") && args.includes("status")) return okJson(userAuth("im:message:readonly im:chat:read"));
+        if (args.includes("calendar")) return okJson([]);
+        if (args.includes("+messages-search")) return errJson({ type: "missing_scope", message: "no search", missing_scopes: ["search:message"] });
+        if (args.includes("+chat-list")) return okJson({ chats: [{ chat_id: "oc_p2p", name: "刘人郡", chat_mode: "p2p" }], has_more: false });
+        if (args.includes("+chat-messages-list")) {
+          return okJson({
+            messages: [
+              rawMsg("om_184", "oc_p2p", "ou_self_001", "本人", "后", { chat_type: "p2p", create_time: sameMin, message_position: "184" }),
+              rawMsg("om_183", "oc_p2p", "ou_other", "刘人郡", "先", { chat_type: "p2p", create_time: sameMin, message_position: "183" }),
+            ],
+            has_more: false,
+          });
+        }
+        return okJson([]);
+      }, { onEvents: async (_p, evs) => (ingested.push(...evs), { inserted: evs.length, deduplicated: 0 }) });
+      await svcFallback.syncNow();
+      eq(ingested.map((e) => e.nativeEventId), ["lark:im:om_183", "lark:im:om_184"]);
+
+      const led = reg(new AssistantLedger({ stateDir: useTempDir("kulo-led-ord-") }));
+      const sameAt = Date.parse("2026-12-08T05:41:00.000Z");
+      const revIng = await led.ingestBatch("local", makeConnectorBatch({
+        batchId: "b-rev", driverId: "lark-cli", streamId: "hub:local:lark:default",
+        events: [
+          imEv("om_184", "oc_p2p", "本人", "后发", sameAt, { direction: "outgoing", messageMeta: { chatId: "oc_p2p", messageId: "om_184", messagePosition: "184" } }),
+          imEv("om_183", "oc_p2p", "刘人郡", "先发", sameAt, { direction: "incoming", messageMeta: { chatId: "oc_p2p", messageId: "om_183", messagePosition: "183" } }),
+          makeConnectorEvent({ nativeEventId: "n1", appId: WX, appLabel: "微信", threadHint: "wx_1", sender: "A", title: "A", body: "第一条", occurredAt: sameAt }),
+          makeConnectorEvent({ nativeEventId: "n2", appId: WX, appLabel: "微信", threadHint: "wx_1", sender: "A", title: "A", body: "第二条", occurredAt: sameAt }),
+        ],
+      }), idFn, sameAt);
+      const ids = revIng.inserted.map((e) => e.id);
+      eq((await led.readEventsByIds(ids, idFn)).map((e) => e.nativeEventId), ["lark:im:om_183", "lark:im:om_184", "n1", "n2"]);
+      eq((await led.listUndigestedEvents({ sinceMs: sameAt - 60_000 })).map((e) => e.nativeEventId), ["lark:im:om_183", "lark:im:om_184", "n1", "n2"]);
+
+      let sorterPrompt = "";
+      const sorter = reg(new AssistantSorter({
+        ledger: led,
+        ambientModel: {
+          completeZeroToolJson: async (p: { userContent: string }) => {
+            sorterPrompt = p.userContent;
+            return JSON.stringify({ digest: "ok", category: "message", disposition: "archive", urgency: "low", situationKey: "lark:default:oc_p2p", title: "刘人郡" });
+          },
+        } as never,
+        redact: idFn, onNotifyBrain: () => {}, coalesceWindowMs: 30, maxCoalesceMs: 80,
+      }));
+      const revIn = await led.ingestBatch("local", makeConnectorBatch({
+        batchId: "b-in", driverId: "lark-cli", streamId: "hub:local:lark:default",
+        events: [
+          imEv("om_202", "oc_p2p", "刘人郡", "第二句", sameAt, { direction: "incoming", messageMeta: { chatId: "oc_p2p", messageId: "om_202", messagePosition: "202" } }),
+          imEv("om_201", "oc_p2p", "刘人郡", "第一句", sameAt, { direction: "incoming", messageMeta: { chatId: "oc_p2p", messageId: "om_201", messagePosition: "201" } }),
+        ],
+      }), idFn, sameAt);
+      sorter.enqueue(revIn.inserted);
+      await sorter.flushAll();
+      expect(sorterPrompt.indexOf('"messagePosition":"201"')).toBeGreaterThan(-1);
+      expect(sorterPrompt.indexOf('"messagePosition":"201"')).toBeLessThan(sorterPrompt.indexOf('"messagePosition":"202"'));
+    });});
 
 describe.skipIf(process.platform !== "darwin")("macOS notification center sensor & bplist00 parser",
   () => {

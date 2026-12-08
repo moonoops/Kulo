@@ -49,7 +49,7 @@ interface ArchiveDeps {
     resolveAgent: () => { model?: ModelRef; thinkingLevel?: ModelThinkingLevel };
     extensions: (isRoot: boolean) => readonly Extension[];
     tools: (isRoot: boolean) => readonly ToolRegistration[];
-    mainWorkspaceDir: string; alignContextCompaction: (id: ConversationId, ctx: Context) => Promise<void>;
+    mainWorkspaceDir: string;
   };
   hooks: {
     getAgentName: () => string; isLongTermMemoryActive: () => boolean;
@@ -226,12 +226,9 @@ export class MainConversationArchiveService {
     });
     await step("watchedNew", async () => {
       const [latest, newConv] = await Promise.all([d.harness.snapshot(KuloStateDoc, ctx), d.harness.conversation(pending.newConvId as ConversationId, ctx)]);
-      if (newConv) {
-        await d.orchestrator.alignContextCompaction(newConv.id, ctx);
-        if (latest?.topics?.root?.conversationId === pending.newConvId) {
-          d.hooks.onActiveRootChanged?.(newConv);
-          await d.topics.replaceWatchedTopic("root", newConv, ctx);
-        }
+      if (newConv && latest?.topics?.root?.conversationId === pending.newConvId) {
+        d.hooks.onActiveRootChanged?.(newConv);
+        await d.topics.replaceWatchedTopic("root", newConv, ctx);
       }
       await d.hooks.broadcastTicketsAndBoards?.(ctx).catch(() => {});
     });

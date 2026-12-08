@@ -213,7 +213,7 @@ export type SettingsAssistantDecision = "confirm" | "reject" | "undo" | "client-
 export interface SettingsAssistantContext {
   module: SettingsAssistantModule; active?: boolean; pageGeneration?: number; hasUnsavedChanges: boolean;
   appearance: SettingsAssistantAppearance; appearanceCustomization?: AppearanceCustomization | null; clientId: string;
-  target?: { kind: "capability" | "skill" | "connection" | "extension" | "external-agent"; id: string };
+  target?: { kind: "capability" | "skill" | "connection" | "external-agent"; id: string };
 }
 export interface SettingsAssistantAction {
   id: string; kind: "settings" | "appearance" | "appearance-customization" | "navigate";

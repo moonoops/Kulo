@@ -141,7 +141,7 @@ export function createOrchestratorSections(options: {
     const mode: ActiveMemoryMode = mem.enabled ? "hindsight" : options.getBuiltinMemoryState?.().active ? "builtin" : "none";
     if (mode === "none") return undefined;
     if (mode === "builtin") {
-      return "## Long-Term Memory (Built-in)\n- Use `kulo_memory_recall` for lookups and `kulo_memory_retain` to save durable facts/preferences. Never pass raw private memory into Workers.";
+      return "## Long-Term Memory (Built-in)\n- Use `kulo_memory_recall` for cross-session facts, preferences, and dated history (supports `after`/`before` `YYYY-MM-DD` and date-only scans; check it whenever prior chats or personal context may help, including if `kulo_history_search` returns nothing), and `kulo_memory_retain` to save durable facts/preferences. Never pass raw private memory into Workers.";
     }
     return [
       "## Long-Term Memory (Hindsight)",

@@ -26,7 +26,8 @@ import { MemoryContextEntry as BuiltinMemEntry } from "../packages/hub/src/built
 import { BuiltinMemoryDoc, BuiltinMemoryService,
   collectAllConversationIds } from "../packages/hub/src/builtin-memory-service.js";
 import {
-  BuiltinMemoryStore, BuiltinMemoryStoreError, isChitchatRecallQuery, rankAndFoldAuthorizedCandidates,
+  BuiltinMemoryStore, BuiltinMemoryStoreError, buildSafeFtsMatchQuery, isChitchatRecallQuery,
+  rankAndFoldAuthorizedCandidates,
 } from "../packages/hub/src/builtin-memory-store.js";
 import {
   BUILTIN_MEMORY_FAILOVER_PAUSE_FILE as PAUSE_FILE,
@@ -77,7 +78,7 @@ import {
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
 import { RecentWorkUpdateEntry } from "../packages/hub/src/task-boards.js";
-import { createHindsightTools } from "../packages/hub/src/tools-memory.js";
+import { createBuiltinMemoryTools, createHindsightTools, parseMemoryDateBound } from "../packages/hub/src/tools-memory.js";
 import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { createVoiceContext, voiceHistory } from "../packages/hub/src/voice-context.js";
@@ -90,8 +91,8 @@ import {
 import { makeHindsightConfig, makeTopicSummary } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import {
-  createHubFixture, createProjectAndDispatch, createScriptedModels, extractSystemText,
-  reportTurn, textTurn, toolTurn, waitForTicketStatus,
+  collectContextTools, contentText, createHubFixture, createProjectAndDispatch, createScriptedModels,
+  extractSystemText, reportTurn, sendAndWait, textTurn, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { createDeferred as deferred, registerCleanup, stubEnv, useTempDir, waitFor, withSqliteDb,
@@ -2252,6 +2253,150 @@ describe("Shared Memory Isolation, Dual-Bank Probe & Lightweight External Dispat
     is(seenSys.length, 2);
     expect(seenSys[0]).not.toMatch(/hindsight-knowledge|Shared Project Memory/);
     eq([seenSys[1]!.includes("hindsight-knowledge"), seenSys[1]!.includes("Shared Project Memory")], [true, true]);
+  });
+});
+
+describe("BuiltinMemory auto-recall wiring, stopword FTS, UTC date bounds & memory routing", () => {
+  it("prunes English grammatical stopwords in buildSafeFtsMatchQuery while falling back on all-stopword queries", () => {
+    eq(buildSafeFtsMatchQuery("Can you recommend what I should do for my gathering?"), '"recommend" OR "gathering"');
+    const allStop = buildSafeFtsMatchQuery("what is it that you did");
+    expect(allStop).toBe('"what" OR "is" OR "it" OR "that" OR "you" OR "did"');
+    const padded = Array.from({ length: 28 }, () => "would").join(" ") + " neondb_cluster aurora";
+    const built = buildSafeFtsMatchQuery(padded);
+    has(built!, "neondb_cluster");
+    has(built!, "aurora");
+    noSec(built!, '"would"');
+    const twentySixContent = Array.from({ length: 28 }, (_, i) => `kw${i}`).join(" ");
+    expect(buildSafeFtsMatchQuery(twentySixContent)!.split(" OR ")).toHaveLength(24);
+  });
+
+  it("filters BuiltinMemoryStore.recall by UTC afterMs/beforeMs, supports date-only scans, and preserves lexical-over-date ranking", async () => {
+    const { store } = openStore("kulo-date-bounds-");
+    const apr01 = Date.UTC(2023, 3, 1, 12, 0, 0);
+    const apr15Morning = Date.UTC(2023, 3, 15, 10, 0, 0);
+    const apr15Evening = Date.UTC(2023, 3, 15, 20, 0, 0);
+    const apr20 = Date.UTC(2023, 3, 20, 12, 0, 0);
+
+    const r01 = await retain(store, "Symphony recital on April first with friends", { now: apr01 });
+    const r15m = await retain(store, "Went to jazz recital with parents /etc/concert.conf", { now: apr15Morning });
+    const r15e = await retain(store, "Cooked pasta dinner at home", { now: apr15Evening });
+    await retain(store, "Went to jazz recital out of range", { now: apr20 });
+    const embVec = new Float32Array([1, 0, 0]);
+    const rVecOut = await retain(store, "Vector only memory outside range", { now: apr20, embedding: embVec, embeddingModel: "m1" });
+    const rVecIn = await retain(store, "Vector only memory inside window", { now: apr15Evening - 1000, embedding: embVec, embeddingModel: "m1" });
+
+    eq(await recall(store, ""), []);
+    eq(await recall(store, "jazz", { afterMs: apr20, beforeMs: apr01 }), []);
+
+    const dayStart = Date.UTC(2023, 3, 15, 0, 0, 0, 0);
+    const dayEnd = Date.UTC(2023, 3, 15, 23, 59, 59, 999);
+    const dateOnly = await recall(store, "", { afterMs: dayStart, beforeMs: dayEnd });
+    eq(dateOnly.map((h) => h.id), [r15e.id, rVecIn.id, r15m.id]);
+
+    const lexicalWithFallback = await recall(store, "jazz /etc/concert.conf", { afterMs: dayStart, beforeMs: dayEnd, limit: 6 });
+    eq(lexicalWithFallback.map((h) => h.id), [r15m.id, r15e.id, rVecIn.id]);
+    is(lexicalWithFallback[0]!.score > 0 && lexicalWithFallback[1]!.score === 0, true);
+
+    const vecFiltered = await recall(store, "unused_token", { afterMs: dayStart, beforeMs: dayEnd, queryVector: embVec, embeddingModel: "m1", limit: 2 });
+    is(vecFiltered.some((h) => h.id === rVecOut.id), false);
+    is(vecFiltered.some((h) => h.id === rVecIn.id), true);
+
+    for (let i = 0; i < 16; i++) await retain(store, `Batch note ${i} aurora_limit`, { now: apr01 + i });
+    eq((await recall(store, "aurora_limit", { limit: 20 })).length, 16);
+    eq((await recall(store, "aurora_limit", { limit: 25 })).length, 16);
+    is(r01.inserted, true);
+  });
+
+  it("validates YYYY-MM-DD / ISO bounds and enforces limit<=20 in kulo_memory_recall tool", async () => {
+    eq(parseMemoryDateBound("2023-04-15", "start"), Date.UTC(2023, 3, 15, 0, 0, 0, 0));
+    eq(parseMemoryDateBound("2023-04-15", "end"), Date.UTC(2023, 3, 15, 23, 59, 59, 999));
+    eq(parseMemoryDateBound("2023-04-15T08:30:00Z", "start"), Date.UTC(2023, 3, 15, 8, 30, 0, 0));
+    for (const bad of ["2023-02-29", "2023-04-31", "2023-02-30T10:00:00Z", "yesterday", ""]) {
+      expect(() => parseMemoryDateBound(bad, "start")).toThrow();
+    }
+
+    const { store } = openStore("kulo-tool-bounds-");
+    for (let i = 0; i < 15; i++) {
+      await retain(store, `Recall limit item ${i} zebra_batch`, { now: Date.UTC(2023, 3, 15, 10, i, 0) });
+    }
+    const tools = createBuiltinMemoryTools({
+      defaultBank: "private",
+      port: {
+        isEffectiveActive: () => true,
+        isSharedEffectiveActive: () => false,
+        retainFromTool: async () => ({ id: "x", bank: "private", inserted: true }),
+        recallForTool: ({ caller, bank, query, scope, limit, afterMs, beforeMs }) =>
+          store.recall(query, { callerRole: caller.role, bank, projectId: caller.projectId, scopeFilter: scope, limit, afterMs, beforeMs }),
+      },
+    });
+    const recTool = tools.find((t) => t.name === "kulo_memory_recall")!;
+    const mockApi = { conversationId: 1, callId: "tc-mem", snapshot: async () => undefined } as never;
+
+    const emptyErr = await recTool.execute({ query: "   " } as never, mockApi, BG);
+    is(emptyErr.isError, true);
+    const badDateErr = await recTool.execute({ after: "2023-02-29" } as never, mockApi, BG);
+    is(badDateErr.isError, true);
+
+    const dateOnlyRes = await recTool.execute({ after: "2023-04-15", before: "2023-04-15", limit: 20 } as never, mockApi, BG);
+    is(dateOnlyRes.isError, undefined);
+    const parsedDateOnly = JSON.parse((dateOnlyRes.output[0] as { text: string }).text) as { results: Array<{ date: string; text: string }> };
+    eq([parsedDateOnly.results.length, parsedDateOnly.results.every((r) => r.date === "2023-04-15")], [15, true]);
+
+    const overCap = await recTool.execute({ query: "zebra_batch", limit: 99 } as never, mockApi, BG);
+    const parsedCap = JSON.parse((overCap.output[0] as { text: string }).text) as { results: unknown[] };
+    eq(parsedCap.results.length, 15);
+  });
+
+  it("wires kulo-builtin-memory-recall on real KuloHub root & new topic conversations and exposes routing guidance", async () => {
+    const reqs: TranscriptContext[] = [];
+    const fx = await createHubFixture({
+      prefix: "kulo-lme-e2e-",
+      enableLocalEnv: false,
+      respond: (req) => {
+        reqs.push(structuredClone(req));
+        const hasRecallRes = req.messages.some((m) => m.role === "toolResult" && m.toolName === "kulo_memory_recall");
+        const isDateScanTurn = req.messages.some((m) => m.role === "user" && contentText(m.content).includes("Recall May 24"));
+        if (isDateScanTurn && !hasRecallRes) {
+          return toolTurn("kulo_memory_recall", { after: "2023-05-24", before: "2023-05-24", limit: 20 });
+        }
+        return textTurn("ack");
+      },
+    });
+
+    await fx.hub.memoryRuntime.builtinMemory.store.retain({
+      callerRole: "router", bank: "private", scopeKind: "global", source: "flush",
+      sourceId: "seed:netflix:1", evidenceLevel: "user_decision", category: "fact",
+      durability: "permanent", content: "User prefers Netflix stand-up comedy specials with storytelling",
+      now: Date.UTC(2023, 4, 24, 12, 0, 0),
+    });
+
+    // 1. Root conversation auto-recall
+    await sendAndWait(fx.hub, "Can you recommend Netflix comedy specials for tonight?");
+    const rootUserMsgs = reqs[0]!.messages.filter((m) => m.role === "user").map((m) => contentText(m.content));
+    is(rootUserMsgs.some((t) => t.includes("[KULO_MEMORY_CONTEXT builtin-router:") && t.includes("2023-05-24") && t.includes("Netflix stand-up comedy")), true);
+
+    // 2. Brand-new topic auto-recall + prompt/tool guidance verification
+    const topic = await fx.hub.createTopic("New Movie Topic");
+    await sendAndWait(fx.hub, "What should I watch for comedy specials?", { topicId: topic.id });
+    const topicReq = reqs.find((r) => r.messages.some((m) => m.role === "user" && contentText(m.content).includes("What should I watch for comedy specials?")))!;
+    expect(topicReq).toBeDefined();
+    const topicUserMsgs = topicReq.messages.filter((m) => m.role === "user").map((m) => contentText(m.content));
+    is(topicUserMsgs.some((t) => t.includes("[KULO_MEMORY_CONTEXT builtin-router:") && t.includes("2023-05-24") && t.includes("Netflix stand-up comedy")), true);
+
+    const sysText = extractSystemText(topicReq);
+    has(sysText, "after`/`before` `YYYY-MM-DD` and date-only scans");
+    const tools = [...collectContextTools(topicReq)];
+    is(tools.includes("kulo_memory_recall") && tools.includes("kulo_history_search"), true);
+    const topicEntries = (await (await fx.hub.harness.conversation(topic.conversationId as ConversationId, BG))!.context(BG)).entries;
+    is(topicEntries.some((e) => BuiltinMemEntry.is(e) && e.data?.engine === "builtin"), true);
+
+    // 3. Date-only kulo_memory_recall tool call through KuloHub
+    const topic2 = await fx.hub.createTopic("Date Scan Topic");
+    await sendAndWait(fx.hub, "Recall May 24", { topicId: topic2.id });
+    const toolReq = reqs.find((r) => r.messages.some((m) => m.role === "toolResult" && m.toolName === "kulo_memory_recall"))!;
+    expect(toolReq).toBeDefined();
+    const recallResultMsg = toolReq.messages.find((m) => m.role === "toolResult" && m.toolName === "kulo_memory_recall")!;
+    has(contentText(recallResultMsg.content), "Netflix stand-up comedy");
   });
 });
 

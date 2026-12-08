@@ -207,7 +207,7 @@ export interface UseChatSubmissionParams {
   projectedTicketId?: string; projectedTicketRef: MutableRefObject<string | undefined>;
   ticketById: Map<string, TicketCardView>; inspectedTicket: TicketDetailSnapshot | null;
   topicDrafts: TopicDraftStore; currentDraftKey: string; currentConversationDraftKey: string;
-  currentDraft: string; currentReply?: ChatReplyReference; currentAttachments: DraftAttachment[];
+  currentDraft?: string; getCurrentDraft?: () => string; currentReply?: ChatReplyReference; currentAttachments: DraftAttachment[];
   draftEditRevisionRef: MutableRefObject<number>;
   editingSubmissionRef: MutableRefObject<Map<string, { id: string; sequence: number; scope: string }>>;
   selectedTargetDeviceId: string; persistedTargetDeviceId: string;
@@ -302,16 +302,17 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     setActionError(null);
     p.clearError();
     const srcReply = isDraft ? p.currentReply : undefined;
-    const { content, replyTo } = redactChatInvitation(overrideText ?? p.currentDraft, srcReply), raw = content.trim();
+    const liveDraft = isDraft ? (p.getCurrentDraft?.() ?? p.currentDraft ?? "") : "";
+    const { content, replyTo } = redactChatInvitation(overrideText ?? liveDraft, srcReply), raw = content.trim();
     const readyDrafts = isDraft ? p.currentAttachments.filter((a) => a.status === "ready" && Boolean(a.attachment)) : [];
     const attachments = readyDrafts.map((a) => a.attachment!);
-    if ((isDraft && p.currentAttachments.some((a) => a.status === "uploading")) || (!raw && !attachments.length)) return;
+    if ((isDraft && p.currentAttachments.some((a) => a.status === "uploading" || a.status === "error")) || (!raw && !attachments.length)) return;
     const btw = !p.projectedTicketId && isDraft && p.onSideQuestionSubmit ? parseBtwCommand(content) : { matched: false as const };
     if (btw.matched) {
       if (attachments.length) return setActionError(t("支线提问暂不支持附件，请移除附件后再试", "Side questions do not support attachments yet."));
       refs.current.flight = true;
-      const [key, draft] = [p.currentDraftKey, p.currentDraft];
-      try { if (await p.onSideQuestionSubmit!(btw.question)) clearDraft(key, draft, srcReply); }
+      const key = p.currentDraftKey;
+      try { if (await p.onSideQuestionSubmit!(btw.question)) clearDraft(key, liveDraft, srcReply); }
       finally { refs.current.flight = false; }
       return;
     }
@@ -324,10 +325,10 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       p.setShowToBottom(false);
     }
     refs.current.flight = true;
-    const [srcKey, srcDraft] = [p.currentDraftKey, p.currentDraft];
+    const srcKey = p.currentDraftKey;
     const consume = () => {
       refs.current.intent = intent;
-      if (isDraft) clearDraft(srcKey, srcDraft, srcReply, readyDrafts);
+      if (isDraft) clearDraft(srcKey, liveDraft, srcReply, readyDrafts);
     };
     const sendChat = (topicId: string, text: string, expectedConversationId?: number, targetDeviceId?: string) =>
       dispatchSubmissionWithAck({ ...draftMeta(topicId, text, composerDraftKey(topicId), readyDrafts), state: "sending", envelope: chatEnv(topicId, text, { expectedConversationId, replyTo, attachments, targetDeviceId }) });

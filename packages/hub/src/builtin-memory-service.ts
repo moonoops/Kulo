@@ -42,7 +42,12 @@ import { KuloWorkingMemoryDoc, isSuspiciousMemoryInstruction, type WorkingMemory
 export { buildMemoryContextReplace, findTrailingUserContribution } from "./builtin-memory-entries.js";
 
 const BG = BACKGROUND_CONTEXT;
-const CFG = { scanMs: 180_000, quietMs: 300_000, minChars: 200, maxDeliveries: 512, maxPurges: 128, maxRecalls: 3, recallBudgetMs: 60, recallLimit: 4, emptyCache: 32 };
+const CFG = { scanMs: 180_000, quietMs: 300_000, minChars: 200, maxDeliveries: 512, maxPurges: 128, maxRecalls: 3, recallBudgetMs: 250, recallLimit: 4, emptyCache: 32 };
+
+const topicStateResolver = (
+  topics: Readonly<Record<string, { deletedAt?: number; projectId?: string | null }>> = {},
+) => (id: string) =>
+  topics[id] ? { deleted: topics[id]!.deletedAt !== undefined, projectId: topics[id]!.projectId ?? null } : undefined;
 
 export class BuiltinMemoryError extends KuloHttpError {
   constructor(status: number, code: string, message: string) {
@@ -337,10 +342,7 @@ export class BuiltinMemoryService {
     if (isSuspiciousMemoryInstruction(cleaned)) fail(400, "suspicious_memory_instruction", "记忆内容包含可疑指令片段，已拒绝写入。");
     return cleaned;
   }
-  #topicResolver = async (ctx: Context) => {
-    const topics = (await this.#h().snapshot(KuloStateDoc, ctx))?.topics ?? {};
-    return (id: string) => (topics[id] ? { deleted: topics[id]!.deletedAt !== undefined, projectId: topics[id]!.projectId ?? null } : undefined);
-  };
+  #topicResolver = async (ctx: Context) => topicStateResolver((await this.#h().snapshot(KuloStateDoc, ctx))?.topics);
   #retainLocked = (epochs: { clearTargetEpoch: number; engineEpoch: number }, sharedReq: boolean, payload: BuiltinMemoryRetainInput) =>
     this.#q.run(async () => {
       if (!this.isEffectiveActive() || this.isBlocked || this.#doc.clearTargetEpoch !== epochs.clearTargetEpoch
@@ -397,16 +399,16 @@ export class BuiltinMemoryService {
 
   #recallScoped = async (
     query: string,
-    o: { callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; conversationId?: string | number; scopeFilter?: BuiltinMemoryScopeKind; limit: number },
+    o: { callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; conversationId?: string | number; scopeFilter?: BuiltinMemoryScopeKind; limit: number; afterMs?: number; beforeMs?: number },
     ctx: Context,
   ) => this.store.recall(query, compact({
     callerRole: o.callerRole, bank: o.bank, projectId: o.projectId || undefined,
     topicId: o.conversationId !== undefined ? (await this.#topicIdFor(o.conversationId, ctx)) || undefined : undefined,
-    scopeFilter: o.scopeFilter, limit: o.limit,
+    scopeFilter: o.scopeFilter, limit: o.limit, afterMs: o.afterMs, beforeMs: o.beforeMs,
     resolveTopicState: o.bank === "private" ? await this.#topicResolver(ctx) : undefined, now: this.#now(),
   }));
   recallForTool = (
-    input: { caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind; limit?: number },
+    input: { caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind; limit?: number; afterMs?: number; beforeMs?: number },
     ctx: Context = BG,
   ): Promise<BuiltinMemoryRecallHit[]> =>
     !this.isEffectiveActive() || (input.bank === "shared" && !this.isSharedEffectiveActive())
@@ -414,6 +416,7 @@ export class BuiltinMemoryService {
       : this.#recallScoped(input.query, {
           callerRole: input.caller.role, bank: input.bank, projectId: input.caller.projectId,
           conversationId: input.caller.conversationId, scopeFilter: input.scope, limit: input.limit ?? 6,
+          afterMs: input.afterMs, beforeMs: input.beforeMs,
         }, ctx);
 
   async enqueueFlushDeliveriesInTx(
@@ -669,7 +672,7 @@ export class BuiltinMemoryService {
         if (isChitchatRecallQuery(query)) return undefined;
         const topicId = state?.conversationToTopic?.[String(convNum)];
         const clearEpoch = this.#doc.clearTargetEpoch;
-        const resolveTopicState = await this.#topicResolver(ctx);
+        const resolveTopicState = topicStateResolver(state?.topics);
         if (Date.now() - t0 > CFG.recallBudgetMs) return undefined;
         const hits = await this.store.recall(query, compact({
           callerRole: "router" as const, bank: "private" as const,

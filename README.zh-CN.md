@@ -147,7 +147,7 @@
   </picture>
 </p>
 
-> 注：以下评测数据基于 **Kulo `v0.1.9`**（对比优化前 `v0.1.8`）实测，与当前最新版本（`v0.1.14`）存在差异，仅供参考。
+> 注：以下评测数据基于 **Kulo `v0.1.9`**（对比优化前 `v0.1.8`）实测，与当前最新版本（`v0.1.15`）存在差异，仅供参考。
 
 全部评测均采用**同一底层模型**与独立跨厂商双盲裁判（确定性工程题采用容器内官方 `pytest` 判分），用于隔离验证 Kulo 编排层相对裸模型与极简工具基线的真实效果：
 
@@ -185,7 +185,7 @@
 
 前往 [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest) 获取对应平台安装包：
 
-- **macOS 14+ (Apple Silicon)**：下载 **`Kulo-v0.1.14-macOS-arm64.dmg`** 并拖入 `Applications`。安装包已使用 Developer ID Application 证书签名（暂未 Apple 公证）；首次启动如遇系统提示，右键选择「打开」或运行一次：
+- **macOS 14+ (Apple Silicon)**：下载 **`Kulo-v0.1.15-macOS-arm64.dmg`** 并拖入 `Applications`。安装包已使用 Developer ID Application 证书签名（暂未 Apple 公证）；首次启动如遇系统提示，右键选择「打开」或运行一次：
   ```sh
   xattr -cr "/Applications/Kulo.app"
   ```

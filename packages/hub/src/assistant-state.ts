@@ -523,7 +523,10 @@ export function buildCoordinatorPromptPayload(i: {
   const evJson = safeJsonForXmlTag(compact({
     app: i.digest.appLabel, appId: i.digest.appId, category: i.digest.category, urgency: i.digest.urgency,
     digest: i.digest.digest, preMatchedRuleIds: i.matchedRuleIds?.length ? i.matchedRuleIds : undefined,
-    samples: i.events.slice(-4).map((e) => ({ sender: e.sender ?? e.title, body: e.body.slice(0, 400), at: new Date(e.occurredAt).toISOString() })),
+    samples: i.events.slice(-4).map((e) => compact({
+      sender: e.sender ?? e.title, messagePosition: e.messageMeta?.messagePosition,
+      body: e.body.slice(0, 400), at: new Date(e.occurredAt).toISOString(),
+    })),
   }));
   const recents = i.recentDigests.map((d) => escapeUntrustedText(
     `- [${new Date(d.createdAt).toISOString()}] (${d.appLabel}/${d.category}${d.direction === "outgoing" ? "/本人已回复" : ""}) ${d.digest}`,

@@ -50,9 +50,6 @@ importers:
       '@types/ws':
         specifier: ^8.18.1
         version: 8.18.2
-      acp-kernel:
-        specifier: 0.0.101
-        version: 0.0.101
       esbuild:
         specifier: 0.28.2
         version: 0.28.2
@@ -195,9 +192,6 @@ importers:
       acorn:
         specifier: 8.19.0
         version: 8.19.0
-      acp-kernel:
-        specifier: 0.0.101
-        version: 0.0.101
       ffmpeg-static:
         specifier: 5.3.0
         version: 5.3.0
@@ -1843,10 +1837,6 @@ packages:
     resolution: {integrity: sha512-oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw==}
     engines: {node: '>=0.4.0'}
     hasBin: true
-
-  acp-kernel@0.0.101:
-    resolution: {integrity: sha512-zKqi1mW+oTcpSY79lKkQXdz9AXFrmRj7JL6Mfpuo6JXM0WqRebXHBkQUZz9VGGi1SsOOjK0D9NghZ1/mIakdAA==}
-    engines: {node: '>=20'}
 
   agent-base@6.0.2:
     resolution: {integrity: sha512-RZNwNclF7+MS/8bDg70amg32dyeZGZxiDuQmZxKLAlQjr3jGyLx+4Kkk58UO7D2QdgFIQCovuSuZESne6RG6XQ==}
@@ -5494,8 +5484,6 @@ snapshots:
       negotiator: 1.1.0
 
   acorn@8.19.0: {}
-
-  acp-kernel@0.0.101: {}
 
   agent-base@6.0.2:
     dependencies:

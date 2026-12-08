@@ -198,7 +198,7 @@ export function useConversationState(
   const chatNavRef = useRef(false), skipAnchorRef = useRef(false), nearBottomRef = useRef(true), scrollLatestRef = useRef(false);
   const rt = useRef({
     timer: undefined as ReturnType<typeof setTimeout> | undefined, view: "", scope, firstScope: undefined as string | undefined,
-    drafts: {} as Record<string, string>, topics: [] as TopicSummary[], draftKey: "", canJoin: false, joinDraft: "",
+    drafts: {} as Record<string, string>, topics: [] as TopicSummary[], draftKey: "", canJoin: false, joinDraft: "", hasAttachments: false,
     prevRootConv: undefined as number | undefined, rotOutbox: new Set<string>(),
   });
   rt.current.scope = scope;
@@ -275,19 +275,23 @@ export function useConversationState(
   const editDraft = (val: string, force: boolean) => {
     const k = rt.current.draftKey;
     editRevRef.current++;
-    if (!val) editSubRef.current.delete(k);
+    if (!val && !rt.current.hasAttachments) editSubRef.current.delete(k);
     if (force) return setDrafts((c) => ({ ...c, [k]: val }));
     rt.current.drafts = { ...rt.current.drafts, [k]: val };
     if (inviteDraft(val, k, rt.current.canJoin) !== rt.current.joinDraft) setDraftRev((v) => v + 1);
   };
-  const setCurrentDraft = useCallback((v: string) => editDraft(v, true), [setDrafts]);
+  const getCurrentDraft = useCallback(() => rt.current.drafts[rt.current.draftKey] ?? "", []);
+  const setCurrentDraft = useCallback((v: string | ((cur: string) => string)) => {
+    const k = rt.current.draftKey;
+    editDraft(typeof v === "function" ? v(rt.current.drafts[k] ?? "") : v, true);
+  }, [setDrafts]);
   const onDraftChange = useCallback((v: string) => editDraft(v, false), []);
 
   const atts = useTopicAttachments();
   const curAtts = atts.getAttachments(draftKey);
   const canJoin = !mode && !pid && !reply && !curAtts.length;
   const joinDraft = inviteDraft(draft, draftKey, canJoin);
-  Object.assign(rt.current, { canJoin, joinDraft });
+  Object.assign(rt.current, { canJoin, joinDraft, hasAttachments: curAtts.length > 0 });
 
   const deviceJoin = useChatDeviceJoin({
     enabled: canJoin && !editSubRef.current.has(draftKey), draftKey, draft: joinDraft,
@@ -400,8 +404,9 @@ export function useConversationState(
       if (r.envelope.type === "chat.send") {
         const k = scopedKey(r.metadata?.draftKey ?? composerDraftKey("root"), r.scope);
         const text = r.metadata?.rawUserText ?? r.envelope.content;
-        if (text) setDrafts((c) => restoreComposerDraft(c, k, text));
         const items = r.metadata?.draftAttachments ?? restoreDraftAttachments(r.id, r.envelope.attachments);
+        if (text || items.length) editRevRef.current++;
+        if (text) setDrafts((c) => restoreComposerDraft(c, k, text));
         if (items.length) atts.restoreAttachments(k, items);
         count++;
       }
@@ -581,7 +586,7 @@ export function useConversationState(
     submissionSlice: {
       connected, outboxReady: hub.outboxReady, deliveryScope: scope, activeTopicId: activeId, activeTopic, topics,
       rootConversationId: rootConvId, topicDrafts, currentDraftKey: draftKey, currentConversationDraftKey: convDraftKey,
-      get currentDraft() { return rt.current.drafts[rt.current.draftKey] ?? ""; },
+      getCurrentDraft,
       currentReply: reply, currentAttachments: curAtts, draftEditRevisionRef: editRevRef, editingSubmissionRef: editSubRef,
       selectedTargetDeviceId: targetDevice.selectedTargetDeviceId, persistedTargetDeviceId: targetDevice.persistedTargetDeviceId,
       topicTargetOverrides: targetDevice.topicTargetOverrides, setTopicTargetOverrides: targetDevice.setTopicTargetOverrides,
@@ -595,7 +600,10 @@ export function useConversationState(
       textareaRef: composerRef, draftText: draft, draftRevision: draftRev, replyTo: reply, onCancelReply: () => setReply(undefined),
       onDraftTextChange: onDraftChange, attachments: curAtts,
       onEnqueueFiles: (files: FileList | File[]) => atts.enqueueFiles(draftKey, files),
-      onRemoveAttachment: (id: string) => atts.removeAttachment(draftKey, id),
+      onRemoveAttachment: (id: string) => {
+        atts.removeAttachment(draftKey, id);
+        if (!rt.current.drafts[draftKey] && curAtts.every((a) => a.localId === id)) editSubRef.current.delete(draftKey);
+      },
       onRetryAttachment: (id: string) => atts.retryAttachment(draftKey, id),
       onCancelAttachment: (id: string) => atts.cancelAttachment(draftKey, id),
     },

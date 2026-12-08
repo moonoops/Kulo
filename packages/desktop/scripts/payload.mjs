@@ -557,9 +557,7 @@ export async function runPackagedSmokeTest(nodePath, appDir, runtimeDir, opts = 
     : { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: os.homedir(), TMPDIR: tmp };
   const smoke = [
     "const { createRequire } = await import('node:module'); const { join } = await import('node:path'); const { pathToFileURL } = await import('node:url');",
-    "const hub = await import('@kulo/hub');",
-    "const bundled = await hub.inspectBundledBillionContextPackage();",
-    "if (!bundled || bundled.version !== hub.BILLION_CONTEXT_KERNEL_VERSION) throw new Error('安装包缺少内置 Billion Context 压缩内核。');",
+    "await import('@kulo/hub');",
     "const hubEntry = createRequire(join(process.cwd(), 'package.json')).resolve('@kulo/hub');",
     "const piImagesNode = createRequire(hubEntry).resolve('@earendil-works/pi-durable/images/pi-images/node');",
     "const { createNodePiImages } = await import(pathToFileURL(piImagesNode).href);",

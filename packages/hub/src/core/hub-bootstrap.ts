@@ -16,6 +16,7 @@ import { withKuloCompactionModels } from "../compaction-redaction.js";
 import { buildAdaptiveCompactionPolicy, resolveHubConfig } from "../config.js";
 import { LocalConnectionVault } from "../connection-vault.js";
 import { KuloConnections } from "../connections.js";
+import { retireLegacyCompactionTasks } from "../context-compaction.js";
 import { scrubStoredConversationSecrets, wrapRedactedStorage } from "../credential-redaction.js";
 import type { ExternalClientAdminService } from "../external-agent-quotas.js";
 import { modelFetch, retainEnvironmentProxy } from "../http-transport.js";
@@ -380,7 +381,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
   }
   await Promise.all([
     hub.projects.reconcileCancellations(ctx).then(() => rt.ticketReconciler.queueWaitReconcile()).then(() => rt.ticketReconciler.queueEnvReconcile()),
-    hub.extensions.initialize(), rt.chat.recoverChatAttachments(ctx), hub.assistantCoordinator.start(ctx),
+    retireLegacyCompactionTasks(hub.harness, ctx), rt.chat.recoverChatAttachments(ctx), hub.assistantCoordinator.start(ctx),
   ]);
   rt.recovering = false;
   await Promise.all([
@@ -436,7 +437,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
     rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, hub.mainCheckins, hub.appleHealth,
     rt.customizationInstance, hub.voice, hub.mcpApps, hub.larkConnector, hub.homeAssistant, hub.assistantSorter,
     hub.assistantCoordinator, hub.assistantProactiveWake, hub.ambientModel, hub.assistantLedger,
-    rt.androidNotifications, hub.personality, hub.usageCaps, hub.mediaJobs, rt.mediaDelivery, hub.extensions,
+    rt.androidNotifications, hub.personality, hub.usageCaps, hub.mediaJobs, rt.mediaDelivery,
   ];
   for (const svc of closeables) {
     if (svc) await finish(() => svc.close());
@@ -453,9 +454,6 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
   await rt.topics.stopAllWatches(finish);
   await finish(() => rt.delivery.close());
   await finish(() => hub.harness.close(withoutAbortSignal(ctx)));
-  const pkg = rt.contextPackage;
-  rt.contextPackage = null;
-  if (pkg) await finish(() => pkg.close());
   for (const tail of [() => hub.history.close(), () => hub.envManager.close(), () => hub.search.close(), () => rt.releaseProxy()]) {
     await finish(tail);
   }
@@ -614,7 +612,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     const runtime = createRuntime({
       releaseProxy, stateOwner, config, envManager: em, harness, rootConversation, identityFiles, uploads,
       providerId, models, providerManager: pm, defaultIdentityDir, mainWorkspaceDir, settingsStore: ss,
-      connectionManager: cm, credentialStore: credStore, ext, extensionPackages: init.extensionPackages,
+      connectionManager: cm, credentialStore: credStore, ext,
       voiceAsr: init.voiceAsr, voiceOpenLive: init.voiceOpenLive, watchdogCheckIntervalMs: init.watchdogCheckIntervalMs ?? 30_000,
       ...compact({ watchdogStallMsOverride: init.watchdogStallMsOverride }), bootGate, bootWasFailover: failover,
       kuloScrubDigest: scrubDigest, hasCustomStorage: Boolean(init.storage),

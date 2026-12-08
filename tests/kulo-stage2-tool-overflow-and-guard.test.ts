@@ -1,7 +1,6 @@
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import * as kernel from "acp-kernel";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import {
   CompactionEntry, Harness, LiveDoc, MemoryStorage, ToolResultEntry, UserEntry, createRegistry,
@@ -10,7 +9,7 @@ import {
 import { CANDIDATE_CHAT_KEEP_RECENT_TOKENS as CAND_KEEP, CANDIDATE_CHAT_SOFT_BACKGROUND_TRIGGER_TOKENS as CAND_SOFT, DEFAULT_COMPACTION_CONFIG as DEF, HARD_CONTEXT_GUARD_CEILING_TOKENS as HARD_CEIL, buildAdaptiveCompactionPolicy, buildChatCompactionPolicy, clampCompactionConfigForWindow, computeContextThresholds, resolveHubConfig } from "../packages/hub/src/config.js";
 import {
   EARLY_COMPACT_CIRCUIT_MAX_FAILURES, HubContextGuard, createContextCompactionController,
-  estimateActiveContextFromContextView, estimateContextFromWatchView, validateBillionKernel,
+  estimateActiveContextFromContextView, estimateContextFromWatchView,
 } from "../packages/hub/src/context-compaction.js";
 import { LiveSettingsStore } from "../packages/hub/src/hub-kernel-ports.js";
 import {
@@ -217,8 +216,7 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
     });
     const ctrl = createContextCompactionController({
       getHarness: () => harness,
-      getKernel: async () => ({ version: "0.0.101", kernel: validateBillionKernel(kernel) }),
-      getReserveTokens: () => 512, maxSourceChars: 512,
+      getReserveTokens: () => 512,
       onCompactionBaseline: async (cid, eid) => void pruned.push({ cid: Number(cid), eid }),
     });
     const reg = createRegistry();

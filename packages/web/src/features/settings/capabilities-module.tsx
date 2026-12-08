@@ -13,7 +13,6 @@ import { CAPABILITY_VIEWS, capabilityTargetView, type CapabilityView } from "./c
 import { ComputerUseModule } from "./computer-use-module";
 import { CapRow, ImageCapabilitiesPanel } from "./image-capabilities-panel";
 import { TabStrip } from "./model-selection-fields";
-import { OtherExtensionsModule } from "./other-extensions-module";
 import { SearchModule } from "./search-module";
 import { SettingsSection } from "./settings-layout";
 import { actionBtn as btn, emptyTableState as emptyState, modalFooter as mFooter, onSubmitForm as onForm, TableCols } from "./settings-shared-utils";
@@ -132,7 +131,6 @@ export function CapabilitiesModule(p: {
         localHost={p.localHost} onRequest={onRequest} onDirtyChange={mark("skills")} {...base}
       />
     ),
-    other: <OtherExtensionsModule snapshot={ws?.extensions} target={target} onRequest={onRequest} {...base} />,
   };
 
   return (

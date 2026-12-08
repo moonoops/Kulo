@@ -15,7 +15,6 @@ import { normalizeDesktopPreferences, type DesktopPreferencesBridge } from "./de
 import { ExternalClientsModule } from "./external-agents-list";
 import { IdentityModule } from "./identity-module";
 import { syncDesktopLocale, syncPresentationLanguage } from "./language-sync";
-import { OtherExtensionsModule, extensionDisplayName, extensionJobStageLabel } from "./other-extensions-module";
 import { canExecuteSettingsClientAction, getSettingsAssistantShortcuts, resolveSettingsAppearanceUndo } from "./settings-assistant-actions";
 import { SettingsAssistantPanel } from "./settings-assistant-panel";
 import { SETTINGS_MODULES, acceptSettingsSnapshot } from "./settings-helpers";
@@ -166,7 +165,7 @@ describe("built-in localization and desktop locale sync", () => {
     blocks: { presentation: { revision: 1, value: { agentName: "Kulo", workbenchName: "Kulo's table", ...(language ? { language } : {}) } }, roles: { revision: 1, value: roles } },
   });
 
-  it("localizes skills, roles, extensions, capability prompts across zh-CN/en", () => {
+  it("localizes skills, roles, and capability prompts across zh-CN/en", () => {
     const genui: P.SkillRecord = {
       id: "genui-cards", name: "genui-cards", description: "raw", source: "builtin", version: "v1",
       enabled: true, audiences: ["chat", "settings"], dependencies: [], diagnostics: [], createdAt: 1, updatedAt: 1,
@@ -190,24 +189,10 @@ describe("built-in localization and desktop locale sync", () => {
       roleMutationValue(s.blocks.roles.value, { kind: "restore", language: "en" }).scout?.label,
     ], ["侦察员", "Scout"]);
 
-    const ext: P.ExtensionRecord = {
-      id: "billion-context", name: "Billion Context 上下文压缩", sourceUrl: "npm:acp-kernel",
-      packageName: "acp-kernel", availableVersion: "0.0.101", adapterVersion: "1",
-      enabled: false, status: "installing", revision: 1, updatedAt: 1,
-    };
-    const snap: P.ExtensionWorkspaceSnapshot = {
-      revision: 1, items: [ext],
-      jobs: [{
-        id: "j1", extensionId: "billion-context", clientId: "c1", operation: "install",
-        status: "running", stage: "等待执行", createdAt: 1, updatedAt: 1,
-      }],
-    };
     setLanguage("zh-CN");
-    eq([extensionDisplayName(ext), extensionJobStageLabel("等待执行"), cv.getAddImagePrompt(), cv.getImageRoutingPrompt()],
-      ["Billion Context 上下文压缩", "等待执行", cv.ADD_IMAGE_PROMPT, cv.IMAGE_ROUTING_PROMPT]);
+    eq([cv.getAddImagePrompt(), cv.getImageRoutingPrompt()], [cv.ADD_IMAGE_PROMPT, cv.IMAGE_ROUTING_PROMPT]);
 
     setLanguage("en");
-    has(ssr(<OtherExtensionsModule snapshot={snap} connected onRequest={vi.fn()} onRefresh={vi.fn()} />), ["Billion Context Compaction", "Waiting to run"]);
     eq([cv.getAddImagePrompt(), cv.getImageRoutingPrompt()], [cv.ADD_IMAGE_PROMPT_EN, cv.IMAGE_ROUTING_PROMPT_EN]);
     eq([cv.isAddImagePrompt(cv.ADD_IMAGE_PROMPT), cv.isAddImagePrompt(cv.ADD_IMAGE_PROMPT_EN),
       cv.isImageRoutingPrompt(cv.IMAGE_ROUTING_PROMPT), cv.isImageRoutingPrompt(cv.IMAGE_ROUTING_PROMPT_EN)], [true, true, true, true]);

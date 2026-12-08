@@ -85,7 +85,7 @@ export interface HubTopicManagerDeps {
   runtimeGates: Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive" | "resumeIfNotRecovering" | "broadcastTickets">;
   uploads: KuloUploadStore; projects: KuloProjects; connectionManager: Pick<KuloConnections, "redact" | "redactionRevision">;
   listeners: ReadonlySet<TopicEventListener>; voiceCalls: Pick<KuloVoiceCalls, "topicUpdated">;
-  contextCompaction: { align: (id: D.ConversationId, c: Ctx) => Promise<void>; pruneCommittedBaseline: (id: D.ConversationId, c: Ctx, f: boolean) => Promise<unknown> };
+  contextCompaction: { pruneCommittedBaseline: (id: D.ConversationId, c: Ctx, f: boolean) => Promise<unknown> };
   onTopicIdle?: (id: string, cid: number, l: Live, v: D.ConversationView) => void;
   isMainBrainBusy?: (cid: number) => boolean; hasPendingMediaRelay?: (cid: number) => boolean;
   decorateNotification?: (e: P.MainSessionNotificationEvent, es: readonly D.EntryRecord[], maxId: number) => P.MainSessionNotificationEvent | null;
@@ -282,7 +282,6 @@ export class HubTopicManager {
       st.conversationToTopic![String(conv.id)] = id;
       return { topic: clone(rec), allTopics: S.listSortedTopics(st) };
     }, ctx);
-    await this.#d.contextCompaction.align(conv.id, ctx);
     await this.ensureTopicWatched(id, conv, ctx);
     this.emitTopics(allTopics);
     return topic;
@@ -425,15 +424,11 @@ export class HubTopicManager {
   async resolveWatchedTopic(id: string, ctx: Ctx): Promise<WatchedTopicCache> {
     const t = requireTopic(await this.#snap(ctx), id);
     const cur = await this.#matchOrDrop(id, t.conversationId);
-    if (cur) {
-      await this.#d.contextCompaction.align(cur.conversation.id, ctx);
-      return cur;
-    }
+    if (cur) return cur;
     const conv = await this.#conv(t.conversationId, ctx);
     if (!conv) fail(500, "conversation_missing", "会话引用的对话记录不存在。");
     const cwd = t.projectId ? (await this.#d.projects.get(t.projectId, ctx)).workspaceDir : this.#d.orchestrator.mainWorkspaceDir;
     await conv.configure(this.#spec(id === "root", cwd), ctx);
-    await this.#d.contextCompaction.align(conv.id, ctx);
     return this.ensureTopicWatched(id, conv, ctx);
   }
   async ensureTopicWatched(id: string, conv: D.Conversation, ctx: Ctx): Promise<WatchedTopicCache> {

@@ -516,7 +516,7 @@ describe("packaged release identity, recovery runtime, links, broker, and CLI dr
     writeTree(piStage, {
       "package.json": '{"name":"@kulo/desktop","type":"module"}',
       "node_modules/@kulo/hub/package.json": '{"name":"@kulo/hub","type":"module","main":"dist/index.js"}',
-      "node_modules/@kulo/hub/dist/index.js": "export const BILLION_CONTEXT_KERNEL_VERSION = '1'; export const inspectBundledBillionContextPackage = async () => ({ version: '1' });\n",
+      "node_modules/@kulo/hub/dist/index.js": "export {};\n",
       "node_modules/@kulo/env/package.json": '{"name":"@kulo/env","type":"module","main":"dist/index.js"}',
       "node_modules/@kulo/env/dist/index.js": "export {};\n",
       "node_modules/@kulo/cli/package.json": '{"name":"@kulo/cli","type":"module","main":"dist/index.js"}',

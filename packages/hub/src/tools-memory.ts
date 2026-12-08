@@ -218,8 +218,35 @@ export interface BuiltinMemoryToolPort {
     scope?: BuiltinMemoryScopeKind; category?: BuiltinMemoryCategory; callId: string;
   }) => Promise<{ id: string; bank: MemoryBank; inserted: boolean }>;
   recallForTool: (input: {
-    caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind; limit?: number;
+    caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind;
+    limit?: number; afterMs?: number; beforeMs?: number;
   }) => Promise<BuiltinMemoryRecallHit[]>;
+}
+
+/** Parse a UTC `YYYY-MM-DD` date (`start` -> 00:00:00.000Z, `end` -> 23:59:59.999Z) or ISO-8601 timestamp. */
+export function parseMemoryDateBound(raw: string, edge: "start" | "end"): number {
+  const trimmed = raw.trim();
+  const ymd = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (ymd) {
+    const y = Number(ymd[1]), m = Number(ymd[2]), d = Number(ymd[3]);
+    const ms = Date.UTC(y, m - 1, d, edge === "start" ? 0 : 23, edge === "start" ? 0 : 59, edge === "start" ? 0 : 59, edge === "start" ? 0 : 999);
+    const dt = new Date(ms);
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+      throw new Error(`Invalid date for ${edge === "start" ? "after" : "before"}: '${trimmed}' (expected valid YYYY-MM-DD or ISO-8601).`);
+    }
+    return ms;
+  }
+  const isoPrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i);
+  if (isoPrefix) {
+    const y = Number(isoPrefix[1]), m = Number(isoPrefix[2]), d = Number(isoPrefix[3]);
+    const chk = new Date(Date.UTC(y, m - 1, d));
+    const ms = Date.parse(trimmed);
+    if (chk.getUTCFullYear() !== y || chk.getUTCMonth() !== m - 1 || chk.getUTCDate() !== d || !Number.isFinite(ms)) {
+      throw new Error(`Invalid ISO-8601 timestamp for ${edge === "start" ? "after" : "before"}: '${trimmed}'.`);
+    }
+    return ms;
+  }
+  throw new Error(`Invalid date bound '${trimmed}' (expected YYYY-MM-DD or ISO-8601 timestamp).`);
 }
 
 export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort; defaultBank: MemoryBank }) {
@@ -248,16 +275,30 @@ export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort;
       },
     }),
     defineJsonTool({
-      name: "kulo_memory_recall", replay: "safe", outputLimits: { maxBytes: 10_000, maxLines: 140 }, guard,
-      description: "Search built-in memory. 关键词：回忆 检索长期记忆 查询记忆",
-      parameters: toolObj({ query: reqStr(), bank: bankParam, scope: scopeParam, limit: optNum() }),
+      name: "kulo_memory_recall", replay: "safe", outputLimits: { maxBytes: 16_000, maxLines: 200 }, guard,
+      description: "Search built-in memory by keywords and/or UTC date range (`after`/`before` YYYY-MM-DD or ISO-8601; `limit` 1..20). 关键词：回忆 检索长期记忆 查询记忆",
+      parameters: toolObj({
+        query: optStr("Search query keywords (optional when `after` or `before` is provided)."),
+        bank: bankParam, scope: scopeParam,
+        after: optStr("Inclusive UTC start date/time (`YYYY-MM-DD` -> `00:00:00.000Z`, or ISO-8601)."),
+        before: optStr("Inclusive UTC end date/time (`YYYY-MM-DD` -> `23:59:59.999Z`, or ISO-8601)."),
+        limit: optNum("Maximum results to return (`1..20`, default `6`)."),
+      }),
       catchError: catchErr("检索内置记忆失败。"),
       execute: async (args, api, ctx) => {
+        const query = args.query?.trim() ?? "";
+        const afterRaw = args.after?.trim() ?? "";
+        const beforeRaw = args.before?.trim() ?? "";
+        if (!query && !afterRaw && !beforeRaw) {
+          throw new Error("请至少提供 query、after 或 before 中的一项。");
+        }
+        const afterMs = afterRaw ? parseMemoryDateBound(afterRaw, "start") : undefined;
+        const beforeMs = beforeRaw ? parseMemoryDateBound(beforeRaw, "end") : undefined;
         const { caller, bank } = await resolveAccess(api, ctx, args.bank, false);
         if (caller.role === "router" && bank === "shared" && !caller.projectId && args.scope === "project") throw new Error(SHARED_UNBOUND_MSG);
         const hits = await options.port.recallForTool(compact({
-          caller, bank, query: args.query, scope: args.scope,
-          limit: args.limit !== undefined ? Math.min(12, Math.max(1, Math.trunc(args.limit))) : undefined,
+          caller, bank, query, scope: args.scope, afterMs, beforeMs,
+          limit: args.limit !== undefined ? Math.min(20, Math.max(1, Math.trunc(args.limit))) : undefined,
         }));
         return {
           bank,

@@ -40,6 +40,8 @@ const RAW_TTL = 14 * 24 * 3_600_000, DEDUPE_MS = 30_000, SHORT_DEDUPE_MS = 5_000
 const INS_FTS = "INSERT INTO digests_fts VALUES (?,?,?,?,?)";
 const INS_DIGEST = "INSERT INTO digests (id,created_at,app_id,app_label,thread_hint,category,disposition,urgency,digest,event_ids_json,situation_key,driver_id,direction) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)";
 const INS_EVENT = "INSERT OR IGNORE INTO events (id,env_id,driver_id,stream_id,source_epoch,native_event_id,event_version,app_id,app_label,thread_hint,sender,title,subtitle,body,occurred_at,received_at,snapshot_ref,direction,message_meta_json,dedupe_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+const EVENT_ORDER_SQL =
+  "occurred_at ASC, CASE WHEN json_valid(message_meta_json) AND length(CAST(json_extract(message_meta_json, '$.messagePosition') AS TEXT)) > 0 AND CAST(json_extract(message_meta_json, '$.messagePosition') AS TEXT) NOT GLOB '*[^0-9]*' THEN CAST(json_extract(message_meta_json, '$.messagePosition') AS INTEGER) ELSE NULL END ASC NULLS LAST, rowid ASC";
 
 const optStr = (v: unknown) => (typeof v === "string" ? v : undefined);
 const optNum = (v: unknown) => (typeof v === "number" ? v : undefined);
@@ -375,7 +377,7 @@ export class AssistantLedger {
     return this.#run(() => {
       const ids = [...new Set(eventIds.map((id) => id.trim()).filter(Boolean))].slice(0, 20);
       if (!ids.length) return [];
-      return this.#all(`SELECT * FROM events WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY occurred_at ASC`, ...ids).map((r) => mapEvent(r, redact));
+      return this.#all(`SELECT * FROM events WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY ${EVENT_ORDER_SQL}`, ...ids).map((r) => mapEvent(r, redact));
     });
   }
 
@@ -387,7 +389,7 @@ export class AssistantLedger {
       for (const d of this.#all("SELECT event_ids_json FROM digests WHERE created_at>=?", Math.max(0, sinceMs - 24 * 3_600_000))) {
         for (const id of parseIds(d.event_ids_json)) digested.add(id);
       }
-      const rows = this.#all("SELECT * FROM events WHERE received_at>=? AND body_pruned_at IS NULL ORDER BY occurred_at ASC LIMIT ?", sinceMs, limit * 2);
+      const rows = this.#all(`SELECT * FROM events WHERE received_at>=? AND body_pruned_at IS NULL ORDER BY ${EVENT_ORDER_SQL} LIMIT ?`, sinceMs, limit * 2);
       return rows.filter((r) => !digested.has(String(r.id ?? ""))).slice(0, limit).map((r) => mapEvent(r, (v) => v));
     });
   }

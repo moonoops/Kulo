@@ -296,7 +296,6 @@ const SECTION_FOLLOWUPS: Record<string, readonly string[]> = {
   identity: ["kulo_settings_update", "kulo_memory_service_read"],
   connections: ["kulo_connections", "kulo_connection_use"],
   appearance: ["kulo_settings_appearance"],
-  extensions: ["kulo_extension_manage"],
   capabilities: ["kulo_capability_manage", "kulo_skill_manage"],
 };
 
@@ -311,9 +310,9 @@ export function createGlobalSettingsToolsExtension(get: () => SettingsAssistant)
       gTool(
         "kulo_settings_read",
         "Read current or specified settings section (`current`, `models`, `workers`, `identity`, `machines`, "
-        + "`appearance`, `capabilities`, `extensions`, `connections`, `permissions`, `schedules`, `archives`) "
-        + "without secrets. 关键词：读取设置 查看配置 模型并发设备外观权限定时归档扩展",
-        toolObj({ section: optEnum(["current", ...P.SETTINGS_ASSISTANT_MODULES, "extensions"] as const) }),
+        + "`appearance`, `capabilities`, `connections`, `permissions`, `schedules`, `archives`) "
+        + "without secrets. 关键词：读取设置 查看配置 模型并发设备外观权限定时归档",
+        toolObj({ section: optEnum(["current", ...P.SETTINGS_ASSISTANT_MODULES] as const) }),
         async (a, api, context) => {
           const value = await get().read(a.section, Number(api.conversationId));
           const followUps = SECTION_FOLLOWUPS[a.section ?? "current"];

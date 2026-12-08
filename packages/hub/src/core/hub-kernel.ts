@@ -17,7 +17,6 @@ import type { LarkConnectorService } from "../connectors/lark-connector.js";
 import type { SparkMailService } from "../connectors/spark-mail-service.js";
 import type { KuloConversationHistory } from "../conversation-history.js";
 import type { ExternalAgentQuotaService } from "../external-agent-quotas.js";
-import type { KuloExtensions } from "../extensions.js";
 import type { HubRuntimeGates, InlineDispatchWaiters, LiveSettingsStore, TurnContextReader } from "../hub-kernel-ports.js";
 import type { HubMemoryRuntime } from "../hub-memory-runtime.js";
 import type { KuloIdentityFiles } from "../identity-files.js";
@@ -67,7 +66,7 @@ export interface HubServiceRegistry {
   readonly externalClientQuotas: ExternalAgentQuotaService; readonly usageCaps: KuloUsageCaps; readonly search: KuloSearch;
   readonly voice: KuloVoiceService; readonly voiceCalls: KuloVoiceCalls; readonly mediaJobs: KuloMediaJobs;
   readonly memoryLlmBridge: MemoryLlmBridge; readonly memoryService: KuloMemoryService; readonly memoryRuntime: HubMemoryRuntime;
-  readonly extensions: KuloExtensions; readonly history: KuloConversationHistory; readonly assistantLedger: AssistantLedger;
+  readonly history: KuloConversationHistory; readonly assistantLedger: AssistantLedger;
   readonly ambientModel: AmbientModelService; readonly mainCheckins: MainCheckinScheduler;
   readonly assistantProactiveWake: AssistantProactiveWakeService; readonly assistantWatchRules: AssistantWatchRuleHost;
   readonly assistantSorter: AssistantSorter; readonly assistantCoordinator: AssistantCoordinator;

@@ -22,7 +22,7 @@ const BUILTIN_DESC: Readonly<Record<string, readonly [string, string]>> = {
   "android-automation": ["通过类型化工具操作已绑定 Android 手机并核验权限。", "Operate bound Android phones via typed tools with verification."],
   "kulo-ui-customization": ["按用户要求安全修改 Kulo Web 界面源码与 HeroUI v3 约束。", "Safe workflow and HeroUI v3 invariants for customizing Kulo's Web UI."],
   "hindsight-knowledge": ["使用 Pages、Mental Models 与 Reflect 整理 Hindsight 记忆。", "Organize Hindsight memory with Pages, Mental Models, and Reflect."],
-  "capability-setup": ["在「工具技能」设置页检查并配置能力、电脑操控与扩展。", "Inspect and configure capabilities, Computer Use, Skills, and extensions."],
+  "capability-setup": ["在「工具技能」设置页检查并配置能力、电脑操控与技能。", "Inspect and configure capabilities, Computer Use, and Skills."],
   "agent-configuration": ["在「智能体」设置页引导连接外部 Agent 客户端与委派。", "Connect local external Agent clients and configure dispatch in Agents settings."],
 };
 

@@ -147,7 +147,7 @@
   </picture>
 </p>
 
-> Note: The results below were measured on **Kulo `v0.1.9`** (compared against `v0.1.8`) and differ from the latest release (`v0.1.14`); provided for reference only.
+> Note: The results below were measured on **Kulo `v0.1.9`** (compared against `v0.1.8`) and differ from the latest release (`v0.1.15`); provided for reference only.
 
 All evaluations use the **same underlying model** under independent cross-vendor double-blind judging (plus official in-container `pytest` scoring for deterministic engineering tasks) to isolate the net impact of Kulo's orchestration layer against bare models and minimal ReAct baselines:
 
@@ -185,7 +185,7 @@ The monorepo spans **10 packages** (**~175k LOC TypeScript**, **133 test suites*
 
 Download packages from [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest):
 
-- **macOS 14+ (Apple Silicon)**: Download **`Kulo-v0.1.14-macOS-arm64.dmg`** and drag `Kulo.app` into `Applications`. Signed with a Developer ID Application certificate (not yet Apple-notarized); on first launch, right-click **Open** or run once:
+- **macOS 14+ (Apple Silicon)**: Download **`Kulo-v0.1.15-macOS-arm64.dmg`** and drag `Kulo.app` into `Applications`. Signed with a Developer ID Application certificate (not yet Apple-notarized); on first launch, right-click **Open** or run once:
   ```sh
   xattr -cr "/Applications/Kulo.app"
   ```

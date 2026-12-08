@@ -185,14 +185,42 @@ export function parseLarkTimestampMs(raw: unknown): number | undefined {
   const t = readNonEmptyString(raw);
   if (!t) return undefined;
   if (/^\d{10,13}$/.test(t)) return parseLarkTimestampMs(Number(t));
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(t);
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/.exec(t);
   if (m) {
-    const ms = new Date(+m[1]!, +m[2]! - 1, +m[3]!, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)).getTime();
+    const ms = new Date(+m[1]!, +m[2]! - 1, +m[3]!, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0), +(m[7]?.padEnd(3, "0") ?? 0)).getTime();
     return Number.isFinite(ms) ? ms : undefined;
   }
   if (!/[Zz]|[+-]\d{2}:?\d{2}$/.test(t)) return undefined;
   const ms = Date.parse(t);
   return Number.isNaN(ms) ? undefined : Math.floor(ms);
+}
+
+export function parseLarkMessagePosition(pos?: string): number | undefined {
+  if (!pos || !/^\d+$/.test(pos)) return undefined;
+  const n = Number(pos);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+export function sortLarkChronologically<T>(
+  items: readonly T[],
+  getKey: (item: T) => { occurredAt?: number; chatId?: string; messagePosition?: string },
+): T[] {
+  if (items.length <= 1) return [...items];
+  const groupFirstIdx = new Map<string, number>();
+  const rows = items.map((item, idx) => {
+    const k = getKey(item);
+    const at = k.occurredAt ?? 0;
+    const chat = k.chatId ?? "";
+    const gk = chat ? `${at}\0${chat}` : `${at}\0#${idx}`;
+    let groupOrder = groupFirstIdx.get(gk);
+    if (groupOrder === undefined) {
+      groupOrder = idx;
+      groupFirstIdx.set(gk, idx);
+    }
+    return { item, idx, at, groupOrder, pos: parseLarkMessagePosition(k.messagePosition) ?? Number.POSITIVE_INFINITY };
+  });
+  rows.sort((a, b) => (a.at - b.at) || (a.groupOrder - b.groupOrder) || (a.pos - b.pos) || (a.idx - b.idx));
+  return rows.map((r) => r.item);
 }
 
 export function extractCalendarEventsFromData(
@@ -279,13 +307,15 @@ function parseSingleImMessage(
 }
 
 export function extractImMessagesFromData(
-  data: unknown, defaults?: { chatId?: string; chatName?: string; chatType?: "p2p" | "group" | "topic" },
+  data: unknown, defaults?: { chatId?: string; chatName?: string; chatType?: "p2p" | "group" | "topic"; sourceOrder?: "asc" | "desc" },
 ): ParsedImMessagesPage {
   const obj = asRecord(data);
   const messages: LarkImMessage[] = [];
   const seen = new Set<string>();
   const pendingThreadIds: string[] = [];
-  for (const entry of extractList(data, "messages", "items")) {
+  const rawEntries = extractList(data, "messages", "items");
+  const entries = defaults?.sourceOrder === "desc" ? [...rawEntries].reverse() : rawEntries;
+  for (const entry of entries) {
     const parsed = parseSingleImMessage(entry, defaults);
     for (const msg of [...(parsed.message ? [parsed.message] : []), ...parsed.replies]) {
       if (seen.has(msg.messageId)) continue;

@@ -8,7 +8,7 @@ export type WorkspaceUndoOperation =
   | ({ kind: "capability-restore" } & RestoreCapabilityPreferencesInput)
   | { kind: "skill-enabled"; id: string; enabled: boolean; expectedRevision: number; commandId: string };
 export type WorkspaceOperation =
-  | { kind: "capability-remove" | "skill-remove" | "extension-remove"; id: string; expectedRevision: number; commandId: string }
+  | { kind: "capability-remove" | "skill-remove"; id: string; expectedRevision: number; commandId: string }
   | WorkspaceUndoOperation;
 export type DeviceAssistantOperation =
   | { kind: "device-disable" | "device-leave" }

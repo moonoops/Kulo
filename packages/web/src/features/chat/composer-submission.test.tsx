@@ -1,0 +1,429 @@
+import { act, useRef, useState } from "react";
+import { formatSideQuestionInsertDraft, type ChatAttachment, type ClientToHubMessage, type TopicSummary } from "@kulo/protocol";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createDomHarness } from "../../../test/helpers/dom-harness";
+import { makeTopic } from "../../../test/helpers/fixtures";
+import { kuloRest } from "../../kulo-api";
+import { KuloComposer, type DraftAttachment } from "../../kulo-composer";
+import { setLanguage } from "../../kulo-i18n";
+import { useConversationState } from "../shell/use-conversation-state";
+import type { HubConnection } from "../shell/use-workbench-state";
+import type { PendingSubmissionBackup, ReliableOutboxRecord } from "./reliable-outbox";
+import { useChatSubmission } from "./use-chat-submission";
+
+const dom = createDomHarness();
+
+function makeImageAttachment(id = "img-1", name = "shot.png"): ChatAttachment {
+  return { id, name, mimeType: "image/png", size: 128, kind: "image", url: `/api/uploads/${id}` };
+}
+
+function makeFakeImageFile(name = "shot.png"): File {
+  const f = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }) as File;
+  Object.defineProperty(f, "name", { value: name });
+  return f;
+}
+
+describe("KuloComposer + useConversationState + useChatSubmission wiring", () => {
+  beforeAll(async () => {
+    await dom.setup();
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:test-preview"), revokeObjectURL: vi.fn() }));
+  });
+
+  afterEach(async () => {
+    setLanguage("zh-CN");
+    vi.restoreAllMocks();
+    await dom.cleanup();
+  });
+
+  afterAll(() => dom.teardown());
+
+  async function mountWorkbench(opts: {
+    initialOutbox?: ReliableOutboxRecord[];
+    onSideQuestionSubmit?: (q: string) => Promise<boolean> | boolean;
+  } = {}) {
+    const enqueued: Array<{ envelope: ClientToHubMessage; metadata?: unknown }> = [];
+    const discarded: string[] = [];
+    const rootTopic: TopicSummary = makeTopic({ id: "root", master: true, title: "主会话", conversationId: 1 });
+    let shellRenders = 0;
+    let actionError: string | null = null;
+    let convApi!: ReturnType<typeof useConversationState>;
+    let subApi!: ReturnType<typeof useChatSubmission>;
+    let setOutboxExternal!: (next: ReliableOutboxRecord[]) => void;
+
+    const clearError = vi.fn();
+    const waitForQueuedAck = vi.fn(async () => ({}));
+    const enqueueWs = vi.fn(async (envelope: ClientToHubMessage, metadata?: unknown) => {
+      enqueued.push({ envelope, metadata });
+      return {
+        id: `out-${enqueued.length}`,
+        sequence: enqueued.length,
+        scope: "scope-1",
+        envelope,
+        metadata,
+        state: "queued",
+        createdAt: Date.now(),
+        attempt: 0,
+        nextAttemptAt: 0,
+      } as ReliableOutboxRecord;
+    });
+    const discardFailedWs = vi.fn(async (id: string) => {
+      discarded.push(id);
+    });
+
+    function Harness() {
+      shellRenders++;
+      const [topics, setTopics] = useState<TopicSummary[]>([rootTopic]);
+      const [outboxRecords, setOutboxRecords] = useState<ReliableOutboxRecord[]>(opts.initialOutbox ?? []);
+      const [, setErr] = useState<string | null>(null);
+      setOutboxExternal = setOutboxRecords;
+
+      const composerRef = useRef<HTMLTextAreaElement>(null);
+      const chatScrollRef = useRef<HTMLDivElement>(null);
+      const returnChatScrollRef = useRef(null);
+      const projectedTicketRef = useRef<string | undefined>(undefined);
+
+      const hub = {
+        connected: true,
+        outboxReady: true,
+        deliveryScope: "scope-1",
+        activeTopicId: "root",
+        topics,
+        setTopics,
+        projects: [],
+        messages: [],
+        newMessageIds: new Set<number>(),
+        conversationLoaded: true,
+        canLoadHistory: false,
+        historyLoading: false,
+        showProcess: false,
+        live: { busy: false, activeTools: [], queuedCount: 0 },
+        lastError: null,
+        outboxRecords,
+        clearError,
+        selectTopic: vi.fn(),
+        enqueueWs,
+        retryQueuedWs: vi.fn(),
+        waitForQueuedAck,
+        removeAcceptedWs: vi.fn(async () => {}),
+        discardFailedWs,
+        sendWsWithAck: vi.fn(async () => ({})),
+        loadEarlierMessages: vi.fn(async () => {}),
+      } as unknown as HubConnection;
+
+      const conv = useConversationState(
+        hub,
+        {
+          sizeClass: "expanded",
+          settingsMode: false,
+          setSettingsMode: vi.fn(),
+          settingsDirty: false,
+          setSettingsDirty: vi.fn(),
+          setSheet: vi.fn(),
+          setProjectedTicketId: vi.fn(),
+          setActionError: (v) => {
+            actionError = typeof v === "function" ? v(actionError) : v;
+            setErr(actionError);
+          },
+          leaveToChat: vi.fn(),
+          language: "zh-CN",
+          agentName: "Kulo",
+          actionError,
+          composerRef,
+          chatScrollRef,
+          returnChatScrollRef,
+        },
+        { module: "appearance", bumpEpoch: vi.fn(), runGuarded: (fn) => fn() },
+      );
+
+      // Mirror App.tsx line 122 exactly: spread conv.submissionSlice into useChatSubmission.
+      const sub = useChatSubmission({
+        ...conv.submissionSlice,
+        ...(opts.onSideQuestionSubmit ? { onSideQuestionSubmit: opts.onSideQuestionSubmit } : {}),
+        projectedTicketId: undefined,
+        projectedTicketRef,
+        ticketById: new Map(),
+        inspectedTicket: null,
+        closeProjection: vi.fn(),
+        clientId: "client-1",
+      });
+
+      convApi = conv;
+      subApi = sub;
+
+      return (
+        <KuloComposer
+          {...conv.composerProps}
+          connected
+          canQueueMessages
+          allowVoice={false}
+          conversationKey="topic:root:1"
+          onSubmit={() => void sub.submitMessage()}
+        />
+      );
+    }
+
+    await dom.mount(<Harness />);
+
+    const textarea = () => {
+      const el = document.querySelector<HTMLTextAreaElement>("textarea[data-kulo-companion-input]");
+      expect(el).toBeTruthy();
+      return el!;
+    };
+
+    const typeText = async (value: string) => {
+      const el = textarea();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, value);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    const pressEnter = async () => {
+      const el = textarea();
+      await act(async () => {
+        const ev = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+          key: "Enter",
+          keyCode: 13,
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          isComposing: false,
+        });
+        el.dispatchEvent(ev);
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+
+    const enqueueImage = async (att = makeImageAttachment()) => {
+      vi.spyOn(kuloRest, "ensureMediaSession").mockResolvedValue({
+        expiresAt: Date.now() + 60_000,
+        limits: { imageBytes: 25e6, audioBytes: 50e6, videoBytes: 250e6, fileBytes: 25e6, messageBytes: 300e6, maxAttachments: 16 },
+      });
+      vi.spyOn(kuloRest, "uploadFile").mockResolvedValue(att);
+      await act(async () => {
+        convApi.composerProps.onEnqueueFiles([makeFakeImageFile(att.name)]);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    return {
+      enqueued,
+      discarded,
+      textarea,
+      typeText,
+      pressEnter,
+      enqueueImage,
+      getShellRenders: () => shellRenders,
+      getActionError: () => actionError,
+      getConv: () => convApi,
+      getSub: () => subApi,
+      setOutbox: async (next: ReliableOutboxRecord[]) => {
+        await act(async () => {
+          setOutboxExternal(next);
+          await Promise.resolve();
+        });
+      },
+    };
+  }
+
+  it("sends image + text together on the first Enter when text is typed after uploading the image", async () => {
+    const h = await mountWorkbench();
+    const img = makeImageAttachment("img-1", "chat-shot.png");
+    await h.enqueueImage(img);
+
+    const rendersBeforeTyping = h.getShellRenders();
+    const msg = "我后来又问他了。你是不是没有读取到我的聊天记录？";
+    await h.typeText(msg);
+    // Confirm the shell did not re-render on keystrokes (exact condition that broke the spread getter).
+    expect(h.getShellRenders()).toBe(rendersBeforeTyping);
+
+    await h.pressEnter();
+
+    expect(h.enqueued).toHaveLength(1);
+    expect(h.enqueued[0]!.envelope).toMatchObject({
+      type: "chat.send",
+      topicId: "root",
+      content: msg,
+      attachments: [img],
+    });
+    expect(h.textarea().value).toBe("");
+    expect(h.getConv().composerProps.attachments).toEqual([]);
+  });
+
+  it("sends full text + image when text is extended or deleted after image upload without shell re-render", async () => {
+    const h = await mountWorkbench();
+    const img1 = makeImageAttachment("img-1", "a.png");
+    await h.typeText("前半句");
+    await h.enqueueImage(img1);
+    await h.typeText("前半句，还有后半句");
+    await h.pressEnter();
+
+    expect(h.enqueued).toHaveLength(1);
+    expect(h.enqueued[0]!.envelope).toMatchObject({
+      type: "chat.send",
+      content: "前半句，还有后半句",
+      attachments: [img1],
+    });
+    expect(h.textarea().value).toBe("");
+
+    // Also verify deleting text after image upload sends ONLY the image (not stale deleted text).
+    const img2 = makeImageAttachment("img-2", "b.png");
+    await h.typeText("不要发出去的旧字");
+    await h.enqueueImage(img2);
+    await h.typeText("");
+    await h.pressEnter();
+
+    expect(h.enqueued).toHaveLength(2);
+    expect(h.enqueued[1]!.envelope).toMatchObject({
+      type: "chat.send",
+      content: "",
+      attachments: [img2],
+    });
+  });
+
+  it("sends pure text on the very first Enter even without any prior shell re-render", async () => {
+    const h = await mountWorkbench();
+    const rendersBefore = h.getShellRenders();
+    await h.typeText("单次按回车发送纯文字");
+    expect(h.getShellRenders()).toBe(rendersBefore);
+
+    await h.pressEnter();
+
+    expect(h.enqueued).toHaveLength(1);
+    expect(h.enqueued[0]!.envelope).toMatchObject({
+      type: "chat.send",
+      content: "单次按回车发送纯文字",
+    });
+    expect(h.textarea().value).toBe("");
+  });
+
+  it("intercepts /btw typed after inserting an image instead of sending the image to main chat", async () => {
+    const onSideQuestionSubmit = vi.fn(async () => true);
+    const h = await mountWorkbench({ onSideQuestionSubmit });
+    await h.enqueueImage(makeImageAttachment("img-btw", "btw.png"));
+    await h.typeText("/btw 这张图怎么回事");
+    await h.pressEnter();
+
+    expect(h.enqueued).toHaveLength(0);
+    expect(onSideQuestionSubmit).not.toHaveBeenCalled();
+    expect(h.getActionError()).toContain("支线提问暂不支持附件");
+  });
+
+  it("allows immediate Enter send after inserting side-question draft via setCurrentDraft", async () => {
+    const h = await mountWorkbench();
+    await h.typeText("第一条消息");
+    await h.pressEnter();
+    expect(h.enqueued).toHaveLength(1);
+
+    await act(async () => {
+      h.getConv().setCurrentDraft((cur) => formatSideQuestionInsertDraft("支线结论", cur));
+    });
+    expect(h.textarea().value).toContain("> 支线结论");
+
+    await h.pressEnter();
+    expect(h.enqueued).toHaveLength(2);
+    expect(h.enqueued[1]!.envelope).toMatchObject({
+      type: "chat.send",
+      content: "> 支线结论",
+    });
+  });
+
+  it("allows immediate resend after root_conversation_rotated restores an unsent message with the same attachment localId", async () => {
+    const h = await mountWorkbench();
+    const img = makeImageAttachment("img-rot", "rot.png");
+    await h.enqueueImage(img);
+    const draftAtts = [...h.getConv().composerProps.attachments];
+    await h.typeText("轮换前的图文");
+    await h.pressEnter();
+    expect(h.enqueued).toHaveLength(1);
+
+    const sentEnv = h.enqueued[0]!.envelope as Extract<ClientToHubMessage, { type: "chat.send" }>;
+    const failedRec: ReliableOutboxRecord = {
+      id: sentEnv.requestId!,
+      sequence: 1,
+      scope: "scope-1",
+      envelope: { ...sentEnv, topicId: sentEnv.topicId ?? "root", requestId: sentEnv.requestId!, whenBusy: sentEnv.whenBusy ?? "steer" },
+      metadata: {
+        topicId: "root",
+        draftKey: "topic:root",
+        rawUserText: "轮换前的图文",
+        draftAttachments: draftAtts,
+      },
+      state: "failed",
+      errorCode: "root_conversation_rotated",
+      createdAt: Date.now(),
+      attempt: 1,
+      nextAttemptAt: 0,
+    };
+
+    await h.setOutbox([failedRec]);
+    expect(h.textarea().value).toBe("轮换前的图文");
+    expect(h.getConv().composerProps.attachments).toHaveLength(1);
+
+    await h.pressEnter();
+    expect(h.enqueued).toHaveLength(2);
+    expect(h.enqueued[1]!.envelope).toMatchObject({
+      type: "chat.send",
+      content: "轮换前的图文",
+      attachments: [img],
+    });
+  });
+
+  it("blocks submitMessage when an attachment failed to upload instead of silently dropping it", async () => {
+    const h = await mountWorkbench();
+    vi.spyOn(kuloRest, "ensureMediaSession").mockResolvedValue({
+      expiresAt: Date.now() + 60_000,
+      limits: { imageBytes: 25e6, audioBytes: 50e6, videoBytes: 250e6, fileBytes: 25e6, messageBytes: 300e6, maxAttachments: 16 },
+    });
+    vi.spyOn(kuloRest, "uploadFile").mockRejectedValue(new Error("upload boom"));
+    await act(async () => {
+      h.getConv().composerProps.onEnqueueFiles([makeFakeImageFile("broken.png")]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(h.getConv().composerProps.attachments[0]?.status).toBe("error");
+
+    await h.typeText("带失败附件的文字");
+    await act(async () => {
+      await h.getSub().submitMessage();
+    });
+    expect(h.enqueued).toHaveLength(0);
+  });
+
+  it("keeps editingSubmissionRef while attachments remain and clears it only when both text and attachments are cleared", async () => {
+    const h = await mountWorkbench();
+    const img = makeImageAttachment("img-rec", "rec.png");
+    const attDraft: DraftAttachment = { localId: "draft-rec-1", status: "ready", ...img, attachment: img };
+    const failedSub: PendingSubmissionBackup = {
+      topicId: "root",
+      draftKey: "topic:root",
+      rawUserText: "失败的图文",
+      draftAttachments: [attDraft],
+      state: "failed",
+      localMessageId: -1,
+      localSequence: 7,
+      outboxScope: "scope-1",
+      createdAt: Date.now(),
+      envelope: { type: "chat.send", topicId: "root", content: "失败的图文", requestId: "req-fail-1", whenBusy: "steer", attachments: [img] },
+    };
+
+    await act(async () => {
+      h.getConv().recoverSub(failedSub);
+    });
+    expect(h.getConv().submissionSlice.editingSubmissionRef.current.has("topic:root")).toBe(true);
+
+    // Clearing only the text while keeping the image must retain replacesFailed tracking.
+    await h.typeText("");
+    expect(h.getConv().submissionSlice.editingSubmissionRef.current.has("topic:root")).toBe(true);
+
+    // Removing the last remaining attachment when text is empty clears replacesFailed tracking.
+    await act(async () => {
+      h.getConv().composerProps.onRemoveAttachment("draft-rec-1");
+    });
+    expect(h.getConv().submissionSlice.editingSubmissionRef.current.has("topic:root")).toBe(false);
+  });
+});

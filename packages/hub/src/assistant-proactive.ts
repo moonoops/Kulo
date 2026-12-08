@@ -663,7 +663,7 @@ export class AssistantProactiveWakeService {
       app: d.appLabel, appId: d.appId, category: d.category, urgency: d.urgency, title: i.title, summary: i.summary, digest: d.digest,
       samples: i.events.slice(-4).map((e) => compact({
         sender: e.sender ?? e.title, chatId: e.messageMeta?.chatId, threadHint: e.threadHint,
-        body: e.body.slice(0, 500), at: new Date(e.occurredAt).toISOString(),
+        messagePosition: e.messageMeta?.messagePosition, body: e.body.slice(0, 500), at: new Date(e.occurredAt).toISOString(),
       })),
     };
     return `${head}\n<untrusted_event>\n${safeJsonForXmlTag(body)}\n</untrusted_event>`;

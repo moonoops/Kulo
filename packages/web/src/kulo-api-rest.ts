@@ -219,7 +219,7 @@ const API = {
   c: "/api/connections", ast: "/api/assistant", cap: "/api/capabilities", img: "/api/capabilities/image",
   mem: "/api/memory/service", prov: "/api/providers", ec: "/api/external-clients", per: "/api/personality",
   id: "/api/identity", top: "/api/topics", prj: "/api/projects", tkt: "/api/tickets", srch: "/api/search",
-  sk: "/api/skills", ex: "/api/extensions", sd: "/api/side-questions", set: "/api/settings", sh: "/api/scheduled-tasks",
+  sk: "/api/skills", sd: "/api/side-questions", set: "/api/settings", sh: "/api/scheduled-tasks",
 };
 
 export const kuloRest = {
@@ -281,8 +281,6 @@ export const kuloRest = {
   importSkill: pB<{ source: string; audiences?: P.SkillAudience[] } & RevCmd, SklS>(`${API.sk}/import`),
   updateSkill: idB<{ enabled: boolean; audiences?: P.SkillAudience[] } & RevCmd, SklS>(API.sk, "", "patch"),
   deleteSkill: idB<RevCmd, SklS>(API.sk, "", "del"),
-  getExtensions: g<P.ExtensionWorkspaceSnapshot>(API.ex),
-  manageExtension: idB<{ operation: "install" | "enable" | "stop" | "remove" } & RevCmd, P.ExtensionWorkspaceSnapshot>(API.ex, "/operations"),
   connectGoogleFlow: pB<{ clientId: string; envId: string; commandId: string; name?: string }, CapRes & { snapshot: CapS }>(`${API.cap}/flow`),
   getSearch: g<SrchS>(API.srch),
   saveSearchPlan: pB<P.SearchPlanInput, SrchS>(`${API.srch}/plans`),

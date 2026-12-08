@@ -219,11 +219,6 @@ const router = createHubRouter<Ctx>([
     const action: "enable" | "disable" | "remove" = editing ? (reqBool(b.enabled, bad) ? "enable" : "disable") : "remove";
     return c.hub.skills.manage(compact({ id, action, expectedRevision: reqInt(b.expectedRevision, bad), commandId: reqStr(b.commandId, bad), audiences: editing ? (b.audiences as never) : undefined }));
   }],
-  ["GET", "/api/extensions", (c) => c.hub.extensions.snapshot(qStr(c, "clientId"))],
-  ["POST", "/api/extensions/:id/operations", (c) => {
-    if (Object.keys(c.body).some((k) => !["operation", ...REV_CMD, "clientId"].includes(k))) return jsonResponse(400, { error: "扩展操作参数无效。" });
-    return c.hub.extensions.request({ ...c.body, id: pid(c) } as unknown as P.ExtensionOperationRequest);
-  }, { json: "obj" }],
   ["GET", "/api/search", (c) => srch(c).snapshot()],
   ["POST", "/api/search/plans", async (c) => {
     if (typeof c.body.apiKey === "string" && c.isHubSecret(c.body.apiKey)) throw projErr("invalid_search_credential", "搜索服务需要独立的 API Key。");

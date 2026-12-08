@@ -348,7 +348,7 @@ function AppShell() {
               submitting={conv.sideQuestion.submitting} error={conv.sideQuestion.error} connected={connected}
               onSend={conv.sideQuestion.sendMessage} onClose={() => void conv.sideQuestion.closeAndDiscard()}
               onInsertToMainComposer={(text) => {
-                s.setComposerDrafts((cur) => ({ ...cur, [s.currentDraftKey]: formatSideQuestionInsertDraft(text, cur[s.currentDraftKey]) }));
+                conv.setCurrentDraft((cur) => formatSideQuestionInsertDraft(text, cur));
                 conv.sideQuestion.hideDrawer();
                 focusRef(composerRef);
               }}

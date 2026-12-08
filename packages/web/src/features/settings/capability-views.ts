@@ -5,7 +5,6 @@ export const CAPABILITY_VIEWS = [
   { id: "image", label: "图像", englishLabel: "Images" }, { id: "voice", label: "语音", englishLabel: "Voice" },
   { id: "video", label: "视频", englishLabel: "Video" }, { id: "search", label: "搜索", englishLabel: "Search" },
   { id: "computer", label: "电脑操控", englishLabel: "Computer Use" }, { id: "skills", label: "技能", englishLabel: "Skills" },
-  { id: "other", label: "其他", englishLabel: "Other" },
 ] as const;
 export type CapabilityView = (typeof CAPABILITY_VIEWS)[number]["id"];
 export interface ImageAssistantRequest { id: string | number; action: "configure" | "discover" | "routing"; capabilityId?: string }
@@ -43,5 +42,5 @@ export const capabilityStatusColor = (c: Cap): "success" | "danger" | "default" 
     : c.allowTaskGeneration && (c.status === "ready" || (c.kind === "image" && c.status === "unverified")) ? "success" : "default";
 
 export const capabilityTargetView = (tgt: Ctx["target"], ws: Ws | null): CapabilityView | undefined =>
-  tgt?.kind === "skill" ? "skills" : tgt?.kind === "extension" ? "other"
+  tgt?.kind === "skill" ? "skills"
     : tgt?.kind === "capability" ? ws?.capabilities.find((i) => i.id === tgt.id)?.kind : undefined;

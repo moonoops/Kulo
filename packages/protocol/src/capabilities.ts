@@ -3,7 +3,7 @@ import type { SearchSnapshot } from "./search.js";
 import type { ImageConfigurationWorkspace } from "./models.js";
 import { isRecord } from "./zod-common.js";
 
-// --- Skills & Extensions ---
+// --- Skills ---
 
 export type SkillAudience = "settings" | "chat" | "worker";
 export interface SkillRecord {
@@ -12,24 +12,6 @@ export interface SkillRecord {
   dependencies: string[]; diagnostics: string[]; createdAt: number; updatedAt: number;
 }
 export interface SkillSnapshot { revision: number; skills: SkillRecord[] }
-
-export type ExtensionOperation = "install" | "enable" | "stop" | "remove";
-export type ExtensionStatus = "not_installed" | "installing" | "stopped" | "starting" | "running" | "stopping" | "removing" | "error";
-export type ExtensionJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
-export interface ExtensionRecord {
-  id: string; name: string; sourceUrl: string; packageName?: string; availableVersion: string;
-  installedVersion?: string; adapterVersion: string; enabled: boolean; status: ExtensionStatus;
-  revision: number; error?: string; updatedAt: number;
-}
-export interface ExtensionJob {
-  id: string; clientId: string; extensionId: string; operation: ExtensionOperation;
-  status: ExtensionJobStatus; stage: string; taskId?: number; error?: string;
-  createdAt: number; updatedAt: number;
-}
-export interface ExtensionWorkspaceSnapshot { revision: number; items: ExtensionRecord[]; jobs: ExtensionJob[] }
-export interface ExtensionOperationRequest {
-  id: string; operation: ExtensionOperation; expectedRevision: number; commandId: string; clientId?: string;
-}
 
 // --- Media & Image Capabilities ---
 
@@ -130,7 +112,7 @@ export interface MediaJob extends MediaJobParamsBase {
   nextPollAt?: number; deliveredAt?: number; createdAt: number; updatedAt: number;
 }
 export interface CapabilitiesWorkspaceSnapshot extends CapabilitySnapshot {
-  imageSetup?: ImageConfigurationWorkspace; extensions?: ExtensionWorkspaceSnapshot; search?: SearchSnapshot;
+  imageSetup?: ImageConfigurationWorkspace; search?: SearchSnapshot;
   skills: SkillRecord[]; skillRevision: number; jobs: MediaJob[]; inputs: SetupInputRequest[];
 }
 

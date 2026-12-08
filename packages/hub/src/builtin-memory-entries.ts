@@ -99,7 +99,7 @@ export const collectRevokedIds = (entries: readonly EntryRecord[]): Set<string> 
   new Set(entries.flatMap((e) => (MemoryContextRevocationEntry.is(e) && Array.isArray(e.data?.revokedSourceIds) ? e.data.revokedSourceIds : [])));
 
 export function findTrailingUserContribution(view: { entries: readonly EntryRecord[]; contributions: readonly (readonly Message[])[] } | undefined) {
-  const idx = view ? view.contributions.findLastIndex((c) => c.length > 0) : -1;
+  const idx = view ? view.contributions.findLastIndex((c) => c.length > 0 && !c.every((m) => m.role === "system")) : -1;
   const messages = idx >= 0 ? view!.contributions[idx] : undefined;
   return messages?.length && messages.every((m) => m.role === "user") ? { entry: view!.entries[idx]!, messages } : undefined;
 }

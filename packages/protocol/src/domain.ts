@@ -7,7 +7,7 @@ export type {
   TicketSubagentSummary, TicketWorkspaceStaging, WorkerReportRecord, WorkerReportState,
 } from "./tickets.js";
 
-export const KULO_VERSION = "0.1.14";
+export const KULO_VERSION = "0.1.15";
 
 export type ActionConfirmationKind =
   | "customization_validate" | "external_permission" | "staged_apply" | "memory_service_operation"

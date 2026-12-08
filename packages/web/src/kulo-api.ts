@@ -312,6 +312,7 @@ function createStableActions(r: HubRuntime, patch: PatchHubState) {
         writeStored("kulo:show-process", showProcess);
       },
       clearError: () => patch((s) => {
+        if (s.globalError === null && !(r.topic in s.topicErrors)) return s;
         const topicErrors = { ...s.topicErrors };
         delete topicErrors[r.topic];
         return { ...s, globalError: null, topicErrors };

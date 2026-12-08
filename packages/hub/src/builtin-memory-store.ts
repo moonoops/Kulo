@@ -70,9 +70,23 @@ export function extractMemoryIdentifiers(raw: string, maxItems = 48): string[] {
   return out;
 }
 
+const MEMORY_FTS_STOPWORDS = new Set([
+  "am", "an", "and", "any", "are", "as", "at", "be", "been", "being", "but", "by",
+  "can", "could", "did", "do", "does", "for", "from", "had", "has", "have", "he",
+  "her", "here", "hers", "him", "his", "how", "if", "in", "into", "is", "it", "its",
+  "just", "me", "might", "mine", "must", "my", "no", "not", "of", "on", "or", "our",
+  "ours", "shall", "she", "should", "so", "some", "than", "that", "the", "their",
+  "them", "then", "there", "these", "they", "this", "those", "to", "too", "very",
+  "was", "we", "were", "what", "when", "where", "which", "who", "whom", "why",
+  "will", "with", "would", "you", "your", "yours",
+]);
+
 export function buildSafeFtsMatchQuery(query: string): string | null {
-  const tokens = tokenizeForMemoryFts(query, 24).map((t) => t.replace(/"/g, "").trim()).filter(Boolean);
-  return tokens.length ? tokens.map((t) => `"${t}"`).join(" OR ") : null;
+  const raw = tokenizeForMemoryFts(query, 48).map((t) => t.replace(/"/g, "").trim()).filter(Boolean);
+  if (!raw.length) return null;
+  const filtered = raw.filter((t) => !MEMORY_FTS_STOPWORDS.has(t));
+  const tokens = (filtered.length ? filtered : raw).slice(0, 24);
+  return tokens.map((t) => `"${t}"`).join(" OR ");
 }
 
 export function l2Normalize(vec: Float32Array): Float32Array | null {
@@ -172,8 +186,8 @@ export interface BuiltinMemoryRetainResult { id: string; seq: number; inserted: 
 export interface BuiltinMemoryTopicLiveState { deleted: boolean; projectId?: string | null }
 export interface BuiltinMemoryRecallScope {
   callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; topicId?: string;
-  scopeFilter?: BuiltinMemoryScopeKind; limit?: number; excludeIds?: ReadonlySet<string>;
-  resolveTopicState?: (topicId: string) => BuiltinMemoryTopicLiveState | undefined;
+  scopeFilter?: BuiltinMemoryScopeKind; limit?: number; afterMs?: number; beforeMs?: number;
+  excludeIds?: ReadonlySet<string>; resolveTopicState?: (topicId: string) => BuiltinMemoryTopicLiveState | undefined;
   queryVector?: Float32Array; embeddingModel?: string; now?: number;
 }
 export interface BuiltinMemoryStoreOptions { stateDir: string; fileName?: string }
@@ -458,14 +472,30 @@ export class BuiltinMemoryStore {
     if (scope.callerRole === "worker" && scope.bank !== "shared") fail("FORBIDDEN", "Worker 禁止读取个人私有记忆库。");
     if (scope.callerRole === "worker" && !scope.projectId) fail("FORBIDDEN", "非项目独立任务禁止访问共享项目记忆库。");
     if (scope.bank === "shared" && scope.scopeFilter === "project" && !scope.projectId) fail("INVALID_ARGUMENT", "未绑定项目时不能按 project 作用域检索共享记忆。");
+    const hasDateBounds = scope.afterMs !== undefined || scope.beforeMs !== undefined;
+    if (scope.afterMs !== undefined && !Number.isFinite(scope.afterMs)) fail("INVALID_ARGUMENT", "afterMs 必须为有效时间戳。");
+    if (scope.beforeMs !== undefined && !Number.isFinite(scope.beforeMs)) fail("INVALID_ARGUMENT", "beforeMs 必须为有效时间戳。");
     const cleanQuery = normalizeMemoryText(query);
-    if (!cleanQuery) return [];
+    if ((!cleanQuery && !hasDateBounds) || (scope.afterMs !== undefined && scope.beforeMs !== undefined && scope.afterMs > scope.beforeMs)) {
+      return [];
+    }
     const limit = Math.min(20, Math.max(1, scope.limit ?? 6));
 
     return this.#enqueue(() => {
       if (!this.#hasDb()) return [];
       const db = this.#sqlite.open(), now = scope.now ?? Date.now(), authSql = this.#buildAuthSql(scope);
       if (authSql.impossible) return [];
+
+      const dateClauses: string[] = [], dateParams: number[] = [];
+      if (scope.afterMs !== undefined) {
+        dateClauses.push("m.updated_at >= ?");
+        dateParams.push(scope.afterMs);
+      }
+      if (scope.beforeMs !== undefined) {
+        dateClauses.push("m.updated_at <= ?");
+        dateParams.push(scope.beforeMs);
+      }
+      const dateSql = dateClauses.length ? ` AND ${dateClauses.join(" AND ")}` : "";
 
       const ftsRankMap = new Map<string, number>(), vecRankMap = new Map<string, number>(), exactHitIds = new Set<string>();
       const rowById = new Map<string, MemoryRow>(), effectiveProjectById = new Map<string, string | undefined>();
@@ -477,10 +507,10 @@ export class BuiltinMemoryStore {
         return true;
       };
 
-      const ftsMatch = buildSafeFtsMatchQuery(cleanQuery);
+      const ftsMatch = cleanQuery ? buildSafeFtsMatchQuery(cleanQuery) : null;
       if (ftsMatch) {
-        const rows = db.prepare(`SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id WHERE memories_fts MATCH ? AND m.bank = ? AND m.status = 'active' AND ${authSql.clause} ORDER BY bm25(memories_fts) ASC LIMIT ?`)
-          .all(ftsMatch, scope.bank, ...authSql.params, FTS_LIMIT * 2) as unknown as MemoryRow[];
+        const rows = db.prepare(`SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id WHERE memories_fts MATCH ? AND m.bank = ? AND m.status = 'active' AND ${authSql.clause}${dateSql} ORDER BY bm25(memories_fts) ASC LIMIT ?`)
+          .all(ftsMatch, scope.bank, ...authSql.params, ...dateParams, FTS_LIMIT * 2) as unknown as MemoryRow[];
         let rank = 0;
         for (const r of rows) {
           if (!accept(r)) continue;
@@ -489,7 +519,7 @@ export class BuiltinMemoryStore {
         }
       }
 
-      const idents = extractMemoryIdentifiers(cleanQuery, 12);
+      const idents = cleanQuery ? extractMemoryIdentifiers(cleanQuery, 12) : [];
       if (idents.length) {
         const clauses: string[] = [], params: Array<string | number> = [];
         for (const id of idents) {
@@ -501,8 +531,8 @@ export class BuiltinMemoryStore {
             params.push(` ${id} `);
           }
         }
-        const rows = db.prepare(`SELECT m.* FROM memories m WHERE m.bank = ? AND m.status = 'active' AND ${authSql.clause} AND (${clauses.join(" OR ")}) ORDER BY m.updated_at DESC LIMIT ?`)
-          .all(scope.bank, ...authSql.params, ...params, EXACT_LIMIT * 2) as unknown as MemoryRow[];
+        const rows = db.prepare(`SELECT m.* FROM memories m WHERE m.bank = ? AND m.status = 'active' AND ${authSql.clause}${dateSql} AND (${clauses.join(" OR ")}) ORDER BY m.updated_at DESC LIMIT ?`)
+          .all(scope.bank, ...authSql.params, ...dateParams, ...params, EXACT_LIMIT * 2) as unknown as MemoryRow[];
         let count = 0;
         for (const r of rows) {
           const idToks = r.identifiers_text ? new Set(r.identifiers_text.split(" ")) : undefined;
@@ -520,16 +550,22 @@ export class BuiltinMemoryStore {
           .filter((e) => e.model === scope.embeddingModel && !scope.excludeIds?.has(e.id))
           .map((e) => ({ id: e.id, cos: dotProduct(normQ, e.vector) })).filter((x) => x.cos >= VECTOR_MIN_COSINE)
           .sort((a, b) => b.cos - a.cos);
-        const fetchRow = db.prepare("SELECT * FROM memories WHERE id = ? AND bank = ? AND status = 'active'");
+        const fetchRow = db.prepare(`SELECT m.* FROM memories m WHERE m.id = ? AND m.bank = ? AND m.status = 'active'${dateSql}`);
         let rank = 0;
         for (const c of scored) {
           if (!rowById.has(c.id)) {
-            const fetched = fetchRow.get(c.id, scope.bank) as unknown as MemoryRow | undefined;
+            const fetched = fetchRow.get(c.id, scope.bank, ...dateParams) as unknown as MemoryRow | undefined;
             if (!fetched || !accept(fetched)) continue;
           }
           vecRankMap.set(c.id, ++rank);
           if (rank >= VECTOR_LIMIT) break;
         }
+      }
+
+      if (hasDateBounds && (!cleanQuery || rowById.size < limit)) {
+        const rows = db.prepare(`SELECT m.* FROM memories m WHERE m.bank = ? AND m.status = 'active' AND ${authSql.clause}${dateSql} ORDER BY m.updated_at DESC LIMIT ?`)
+          .all(scope.bank, ...authSql.params, ...dateParams, Math.max(limit * 3, 24)) as unknown as MemoryRow[];
+        for (const r of rows) accept(r);
       }
 
       if (!rowById.size) return [];

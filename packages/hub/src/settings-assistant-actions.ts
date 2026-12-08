@@ -428,9 +428,6 @@ export async function readSettingsSection(
       return { appearance: t?.appearance ?? "system", customization: t?.appearanceCustomization ?? null, defaults: P.DEFAULT_APPEARANCE_CUSTOMIZATION };
     }
     case "capabilities": return rt.host.workspaceRead?.(cid ?? "main-chat") ?? { unavailable: true };
-    case "extensions":
-      if (!fromMain) await rt.capabilityContext();
-      return rt.host.extensionsRead?.(cid) ?? { unavailable: true };
     case "connections": return rt.host.connections?.snapshot(cid) ?? { unavailable: true };
     case "schedules": return rt.host.scheduledTasks ? { tasks: await rt.host.scheduledTasks(), note: "Scheduled tasks are created from main chat conversations and can be inspected, stopped, or removed on the Scheduled Tasks page." } : { unavailable: true };
     case "archives": {

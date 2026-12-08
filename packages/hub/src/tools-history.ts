@@ -7,7 +7,7 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory) 
   tools: [
     tool({
       name: "kulo_history_search", replay: "safe",
-      description: "Search persisted chat history (incl. pre-compaction) for earlier quotes or agreements (`scope='project'` for project; `after`/`before` ms).",
+      description: "Search persisted chat transcripts in this conversation/project (incl. pre-compaction; `scope='project'` for project; `after`/`before` ms). For cross-session personal memory, use `kulo_memory_recall`.",
       parameters: toolObj({
         query: reqStr(), scope: optEnum(["conversation", "project"]), mode: optEnum(["phrase", "keywords"]),
         after: optNum(), before: optNum(), limit: optNum(), cursor: optStr(), max_chars: optNum(),

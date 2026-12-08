@@ -23,10 +23,8 @@ import { SparkMailService } from "../connectors/spark-mail-service.js";
 import { HubContextGuard } from "../context-compaction.js";
 import { KuloConversationHistory } from "../conversation-history.js";
 import type { KuloCustomizationService } from "../customization.js";
-import type { LoadedBillionContextPackage } from "../extension-packages.js";
 import { ExternalAgentQuotaService } from "../external-agent-quotas.js";
 import { ExternalClientAdminService } from "../external-agent-quotas.js";
-import { KuloExtensions } from "../extensions.js";
 import { bindHubHealthWatchBridge, createHubAppleHealthService } from "../health-wiring.js";
 import { HindsightLocalService } from "../hindsight-service.js";
 import { HubChatPipeline } from "../hub-chat-pipeline.js";
@@ -101,11 +99,10 @@ export interface HubInternals {
   activeRootConversation: Conversation; listeners: Set<HubEventListener>; inlineWaiters: InlineDispatchWaiters;
   ticketBoard: TicketBoardProjection; externalTelemetry: ExternalTelemetryCache; delivery: HubDeliveryCoordinator;
   turnContext: TurnContextReader; computer: HubComputerController;
-  voiceTranscriptions: Map<string, Promise<P.ChatAttachment>>; contextPreferenceUpdates: Set<Promise<void>>;
+  voiceTranscriptions: Map<string, Promise<P.ChatAttachment>>;
   lanHttpEndpointProvider?: () => { lanReachable: boolean; port: number } | undefined;
   customizationService?: Promise<KuloCustomizationService>; customizationInstance?: KuloCustomizationService;
-  contextPackage: LoadedBillionContextPackage | null; contextPackageLoad: Promise<LoadedBillionContextPackage | null> | null;
-  contextEnabled: boolean; ttsEnabled: boolean; webSearchAvailable: boolean; assistantActive: boolean;
+  ttsEnabled: boolean; webSearchAvailable: boolean; assistantActive: boolean;
   deviceController?: HubDeviceController; uploadCleanupTimer: ReturnType<typeof setInterval> | null;
   cleanupRetryTimer: ReturnType<typeof setTimeout> | null; cleanupRetryDelayMs: number;
   bootCompleted: boolean; recovering: boolean; acceptingNewWork: boolean; closed: boolean;
@@ -167,8 +164,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     hasCustomStorage: Boolean(p.hasCustomStorage), activeRootConversation: p.rootConversation,
     listeners, inlineWaiters, ticketBoard, externalTelemetry, delivery, turnContext, computer,
     voiceTranscriptions: new Map<string, Promise<P.ChatAttachment>>(),
-    contextPreferenceUpdates: new Set<Promise<void>>(), contextPackage: null, contextPackageLoad: null,
-    contextEnabled: false, ttsEnabled: false, webSearchAvailable: true, assistantActive: false,
+    ttsEnabled: false, webSearchAvailable: true, assistantActive: false,
     uploadCleanupTimer: null, cleanupRetryTimer: null, cleanupRetryDelayMs: 500,
     bootCompleted: false, recovering: true, acceptingNewWork: true, closed: false, androidHubId: "",
     handoverBarrierActive: false, handoverBarrierTimer: null,
@@ -380,11 +376,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const closeHealthBridge = bindHubHealthWatchBridge({ appleHealth, harness, proactiveWake: assistantProactiveWake }).close;
   em.setConnectorHandlers({ onEvents: (envId, batch) => rt._ingestConnectorBatch(envId, batch) });
 
-  const extensions = new KuloExtensions({
-    harness, stateDir: config.stateDir, operationTask: ext.extensionsExt.operationTask, packages: p.extensionPackages,
-    compaction: { enable: () => rt._enableContextExtension(), stop: () => rt._stopContextExtension() },
-    onChange: () => void bcastCaps().catch(logErr("[KuloExtensions]")),
-  });
   const memoryLlmBridge = new MemoryLlmBridge({ stateDir: config.stateDir, models, redact });
   const memoryService = new KuloMemoryService({
     harness, operationTask: ext.memoryServiceExt.operationTask,
@@ -529,10 +520,9 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       return uploads.buildMultimodalContent(text, atts);
     },
     bindAttachments: (atts, cid, pid) => uploads.bindAttachments(atts, `conversation:${cid}`, pid),
-    workspaceRead: (cid) => rt.getCapabilitiesSnapshot(cid), extensionsRead: (cid) => extensions.snapshot(cid),
+    workspaceRead: (cid) => rt.getCapabilitiesSnapshot(cid),
     scheduledTasks: async () => (await rt.getBoardSnapshot(BG)).tickets.filter((t) => t.schedule && t.schedule.deletedAt === undefined),
     applyWorkspaceOperation: async (op) => {
-      if (op.kind === "extension-remove") return extensions.request({ id: op.id, operation: "remove", expectedRevision: op.expectedRevision, commandId: op.commandId });
       if (op.kind === "capability-remove") return capabilities.remove(op.id, op.expectedRevision, op.commandId);
       if (op.kind === "capability-restore") return capabilities.restorePreferences(op);
       const action = op.kind === "skill-enabled" ? (op.enabled ? "enable" : "disable") : "remove";
@@ -570,7 +560,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const topics: HubTopicManager = new HubTopicManager({
     ...core, listeners, voiceCalls,
     contextCompaction: {
-      align: (cid, ctx) => rt._alignContextCompaction(cid, ctx),
       pruneCommittedBaseline: (cid, ctx, f) => ext.contextCompaction.pruneCommittedBaseline(cid, ctx, f),
     },
     onTopicIdle: (tid, cid, lv, val) => {
@@ -640,7 +629,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     ...core, topics, voiceCalls, contextGuard, memoryRuntime: mr,
     orchestrator: {
       resolveAgent: orchAgent, extensions: (r) => rt._orchestratorExtensions(r), tools: (r) => rt._orchestratorTools(r),
-      mainWorkspaceDir, alignContextCompaction: (cid, ctx) => rt._alignContextCompaction(cid, ctx),
+      mainWorkspaceDir,
     },
     hooks: {
       getAgentName: () => live().presentation.agentName,
@@ -741,7 +730,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     config, envManager: em, harness, identityFiles, personality, uploads, settingsAssistant, sideQuestions,
     uiCards, actionConfirmations, projects, skills, capabilities, imageConfiguration, modelConfiguration,
     agentConfiguration, externalClientQuotas, usageCaps, search, voice, voiceCalls, mediaJobs, memoryLlmBridge,
-    memoryService, memoryRuntime: mr, extensions, history, assistantLedger, ambientModel, appleHealth,
+    memoryService, memoryRuntime: mr, history, assistantLedger, ambientModel, appleHealth,
     mainCheckins: ext.healthWiring.mainCheckins, assistantProactiveWake, assistantWatchRules, assistantSorter,
     assistantCoordinator, sparkMail, haLanAudio, homeAssistant, larkConnector, connectionManager: cm,
     mcpApps, connections: ext.connections, deviceJoinStaging: ext.deviceJoinStaging, assistantEchoSuppressor, _rt,

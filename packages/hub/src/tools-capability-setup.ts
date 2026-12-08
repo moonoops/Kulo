@@ -13,11 +13,10 @@ import { isRecord } from "./core/validation.js";
 import { CustomizationError } from "./customization-source.js";
 import type { CustomizationCaller, KuloCustomizationService } from "./customization.js";
 import { writeExecutionFile } from "./execution-files.js";
-import type { KuloExtensions } from "./extensions.js";
 import type { KuloImageConfiguration } from "./image-configuration.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
 import { ProjectError, type ProjectHistoryMatch, type ProjectPatch, type RemoveProjectResult } from "./projects.js";
-import { APPEARANCE_CUSTOMIZATION_GUIDE, EXTENSIONS_SETUP_GUIDE } from "./prompts/surfaces.js";
+import { APPEARANCE_CUSTOMIZATION_GUIDE } from "./prompts/surfaces.js";
 import { SettingsAssistantDoc, type SettingsAssistant, type WorkspaceUndoSupport } from "./settings-assistant.js";
 import { isMainOrchestratorApi, settingsTopicId } from "./settings-doc.js";
 import { SkillError, type KuloSkills, type SkillRuntimeContext } from "./skills.js";
@@ -273,27 +272,6 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
     ],
   });
 }
-
-export const createExtensionSetupExtension = (
-  get: () => { extensions: KuloExtensions; settingsAssistant: Pick<SettingsAssistant, "capabilityContext" | "workspaceAction"> },
-) => defineExtension({
-  name: "kulo-extension-setup",
-  sections: [section("kulo_extensions_setup", () => EXTENSIONS_SETUP_GUIDE, { tag: false })],
-  tools: [defineJsonTool({
-    name: "kulo_extension_manage", deferred: true, replay: "safe",
-    description:
-      "Install, enable, stop, or propose removing a verified managed extension after reading "
-      + "`expected_revision` via `kulo_settings_read(section='extensions')`. "
-      + "关键词：安装启用停用卸载扩展插件 Billion Context",
-    parameters: toolObj({ id: reqStr(), action: strEnum(["install", "enable", "stop", "remove"]), expected_revision: num() }),
-    execute: async ({ id, action, expected_revision }, api) => {
-      const h = get(), client = await h.settingsAssistant.capabilityContext(), commandId = `extension:${api.callId}`;
-      return action === "remove"
-        ? h.settingsAssistant.workspaceAction(commandId, "删除扩展", [id, "保留主对话和历史"], () => Promise.resolve(), { kind: "extension-remove", id, expectedRevision: expected_revision, commandId })
-        : h.extensions.request({ id, operation: action, expectedRevision: expected_revision, commandId, clientId: client.clientId });
-    },
-  })],
-});
 
 const CUST_ACTIONS = ["status", "prepare", "read", "write", "validate", "cancel"] as const;
 const CUST_FIELDS: Record<(typeof CUST_ACTIONS)[number], { req: string[]; opt?: string[] }> = {

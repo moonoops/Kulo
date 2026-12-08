@@ -1,8 +1,7 @@
 import { Select } from "@heroui/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
-  CapabilitiesWorkspaceSnapshot, ExtensionRecord,
-  ExtensionWorkspaceSnapshot, SearchPlanView, SearchSnapshot,
+  CapabilitiesWorkspaceSnapshot, SearchPlanView, SearchSnapshot,
   SetupInputRequest, SkillSnapshot, TicketCardView, TopicSummary,
   VoiceSnapshot,
 } from "@kulo/protocol";
@@ -31,7 +30,6 @@ import {
   acceptComputerUseState, ComputerUseModule,
   type ComputerUseSnapshotState,
 } from "./computer-use-module";
-import { OtherExtensionsModule, extensionVersionLabel } from "./other-extensions-module";
 import { ScheduledTasksModule } from "./scheduled-tasks-module";
 import {
   SearchModule, SearchPlanFields, acceptSearchSnapshot,
@@ -83,7 +81,7 @@ describe("capability workspace", () => {
   });
   const renWs = (
     next: CapabilitiesWorkspaceSnapshot | null = snap,
-    target?: { kind: "capability" | "skill" | "extension"; id: string },
+    target?: { kind: "capability" | "skill"; id: string },
     view?: CapabilityView,
     extra = {},
   ) =>
@@ -95,7 +93,7 @@ describe("capability workspace", () => {
       />,
     );
 
-  it("renders read-only views, statuses, and 7 tabs", () => {
+  it("renders read-only views, statuses, and 6 tabs", () => {
     const html = renWs();
     has(html, ["产品图片", "可用", "GIF", 'aria-label="管理产品图片"']);
     expect(html).not.toMatch(/<(input|select|form)\b/);
@@ -130,10 +128,9 @@ describe("capability workspace", () => {
     );
     eq(capabilityTargetView({ kind: "capability", id: "video-a" }, vidSnap), "video");
 
-    const other = renWs(snap, undefined, "other");
     ord(
-      other,
-      ...["图像", "语音", "视频", "搜索", "电脑操控", "技能", "其他"].map((l) => `>${l}<`),
+      html,
+      ...["图像", "语音", "视频", "搜索", "电脑操控", "技能"].map((l) => `>${l}<`),
     );
     expect(renWs({ ...snap, computerUse: { browserEnabled: true, desktopEnabled: false } }, undefined, "computer"))
       .toContain("浏览器操控");
@@ -179,21 +176,12 @@ describe("capability workspace", () => {
   });
 });
 
-describe("skills, extensions, and computer-use settings", () => {
+describe("skills and computer-use settings", () => {
   const skill = makeSkill({
     id: "import-one", name: "report-workflow", description: "整理工作报告",
     source: "local", sourceUrl: "/fixture/report", version: "version-one",
   });
   const skillSnap: SkillSnapshot = { revision: 5, skills: [skill] };
-  const ext: ExtensionRecord = {
-    id: "billion-context", name: "Billion Context 上下文压缩",
-    sourceUrl: "https://github.com/ranxianglei/billion-context",
-    packageName: "acp-kernel", availableVersion: "0.0.101", adapterVersion: "1",
-    enabled: false, status: "not_installed", revision: 1, updatedAt: 1,
-  };
-  const extSnap = (item = ext): ExtensionWorkspaceSnapshot => ({
-    revision: item.revision, items: [item], jobs: [],
-  });
   const mac = makeEnvNode({
     name: "本机 Mac", kind: "local",
     capabilities: ["agent-browser", "agent-desktop"],
@@ -237,31 +225,6 @@ describe("skills, extensions, and computer-use settings", () => {
       .not.toEqual(SkillsModule({ snapshot: null, connected: true, onRefresh: noop }).key);
   });
 
-  it("renders extensions lifecycle and redacts secrets", () => {
-    has(
-      ssr(<OtherExtensionsModule snapshot={extSnap()} connected onRequest={noop} onRefresh={noop} />),
-      ["可安装 acp-kernel 0.0.101"],
-      [`aria-label="删除${ext.name}"`],
-    );
-    const inst = { ...ext, installedVersion: "0.0.99", status: "stopped" as const };
-    eq(extensionVersionLabel(inst), "acp-kernel 0.0.99");
-    has(
-      ssr(<OtherExtensionsModule snapshot={extSnap(inst)} connected onRequest={noop} onRefresh={noop} />),
-      ["acp-kernel 0.0.99", `aria-label="删除${ext.name}"`],
-    );
-    expect(ssr(<OtherExtensionsModule snapshot={extSnap({ ...ext, status: "error", error: "fail api_key=secret-123" })} connected onRequest={noop} onRefresh={noop} />))
-      .not.toContain("secret-123");
-
-    const ws: CapabilitiesWorkspaceSnapshot = {
-      revision: 1, capabilities: [], connections: [], skills: [],
-      skillRevision: 1, jobs: [], inputs: [], extensions: extSnap(),
-    };
-    has(
-      ssr(<CapabilitiesModule snapshot={ws} loading={false} error={null} connected envs={[]} target={{ kind: "extension", id: ext.id }} onRequest={noop} onRefresh={noop} />),
-      ["其他扩展列表", 'aria-pressed="true"'],
-    );
-  });
-
   it("renders computer-use controls and sends REST payloads", async () => {
     const cu: ComputerUseSnapshotState = { revision: 3, computerUse: { browserEnabled: true, desktopEnabled: false } };
     has(ssr(<ComputerUseModule state={cu} envs={[mac, phone]} connected onRefresh={noop} />),
@@ -276,11 +239,10 @@ describe("skills, extensions, and computer-use settings", () => {
     await kuloRest.updateSkill("import-one", { enabled: false, expectedRevision: 5, commandId: "c1" });
     await kuloRest.deleteSkill("import-one", { expectedRevision: 5, commandId: "c2" });
     await kuloRest.importSkill({ source: "owner/repo", expectedRevision: 5, commandId: "c3" });
-    await kuloRest.manageExtension("a/b", { operation: "install", expectedRevision: 1, commandId: "c4" });
     await kuloRest.updateComputerUse({ browserEnabled: false, desktopEnabled: false, expectedRevision: 3, commandId: "c5" });
     for (const [url, method] of [
       ["/api/skills/import-one", "PATCH"], ["/api/skills/import", "POST"],
-      ["/api/extensions/a%2Fb/operations", "POST"], ["/api/capabilities/computer-use", "PUT"],
+      ["/api/capabilities/computer-use", "PUT"],
     ]) {
       expect(fMock).toHaveBeenCalledWith(url, expect.objectContaining({ method }));
     }

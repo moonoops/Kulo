@@ -11,7 +11,7 @@ import {
   buildImConnectorEvent, classifyOrganizationKind, extractCalendarEventsFromData, extractChatDirectoryFromData,
   extractImMessagesFromData, extractSentMessageId, formatLarkLocalIso, larkErrorDiag, larkImArgs, larkProfileArgs,
   larkScopeMessage, parseLarkAuthStatus, parseLarkCliEnvelope, parseLarkProfileList, resolveImMessageDisplay,
-  SAFE_CHAT_ID_RE, SAFE_PROFILE_RE,
+  SAFE_CHAT_ID_RE, SAFE_PROFILE_RE, sortLarkChronologically,
   type LarkChatSummary, type LarkCliParsedError, type LarkExecResult, type ParsedLarkAuthStatus,
 } from "./lark-cli-parsers.js";
 
@@ -166,15 +166,18 @@ export class LarkConnectorService {
     dirEntry: DirEntry | undefined, forceBackfill: boolean, now: number, acc: SyncAcc,
   ): Promise<void> {
     acc.fetched += messages.length;
-    const events = messages.flatMap((message) => {
-      const ev = buildImConnectorEvent({
-        profile, message, selfOpenId: auth.openId, selfUserName: auth.userName,
-        chatDirectory: dirEntry?.chats, mutedChatIds: dirEntry?.mutedChatIds,
-        backfill: forceBackfill || (message.occurredAt !== undefined && now - message.occurredAt > 20 * 60_000),
-        redact: this.#host.redact,
-      });
-      return ev ? [ev] : [];
-    }).sort((a, b) => a.occurredAt - b.occurredAt);
+    const events = sortLarkChronologically(
+      messages.flatMap((message) => {
+        const ev = buildImConnectorEvent({
+          profile, message, selfOpenId: auth.openId, selfUserName: auth.userName,
+          chatDirectory: dirEntry?.chats, mutedChatIds: dirEntry?.mutedChatIds,
+          backfill: forceBackfill || (message.occurredAt !== undefined && now - message.occurredAt > 20 * 60_000),
+          redact: this.#host.redact,
+        });
+        return ev ? [ev] : [];
+      }),
+      (ev) => ({ occurredAt: ev.occurredAt, chatId: ev.messageMeta?.chatId ?? ev.threadHint, messagePosition: ev.messageMeta?.messagePosition }),
+    );
     if (!events.length) return;
     const res = await this.#ingest(profile, events);
     acc.ingested += res.inserted;
@@ -211,22 +214,22 @@ export class LarkConnectorService {
     profile: string, auth: ParsedLarkAuthStatus, remMsgs: string[], remThreads: string[],
     dirEntry: DirEntry | undefined, backfill: boolean, now: number, acc: SyncAcc,
   ): Promise<LarkCliParsedError | undefined> {
-    const runBatch = async (args: string[]) => {
+    const runBatch = async (args: string[], sourceOrder: "asc" | "desc") => {
       const env = await this.#runCli(args, 15_000);
       if (!env.ok) return env.error;
-      await this.#ingestImMessages(profile, auth, extractImMessagesFromData(env.data).messages, dirEntry, backfill, now, acc);
+      await this.#ingestImMessages(profile, auth, extractImMessagesFromData(env.data, { sourceOrder }).messages, dirEntry, backfill, now, acc);
       return undefined;
     };
     if (remMsgs.length) {
       const batch = remMsgs.slice(0, 50);
-      const err = await runBatch(larkImArgs(profile, "+messages-mget", ["--message-ids", batch.join(",")]));
+      const err = await runBatch(larkImArgs(profile, "+messages-mget", ["--message-ids", batch.join(",")]), "desc");
       if (err) return err;
       remMsgs.splice(0, batch.length);
     }
     while (remThreads.length) {
       const err = await runBatch(larkImArgs(profile, "+threads-messages-list", [
         "--thread", remThreads[0]!, "--order", "asc", "--page-size", "50",
-      ]));
+      ]), "asc");
       if (err) return err;
       remThreads.shift();
     }
@@ -256,7 +259,7 @@ export class LarkConnectorService {
           continue;
         }
         succeededChats++;
-        const page = extractImMessagesFromData(env.data, { chatId: chat.chatId, chatName: chat.name, chatType: chat.chatMode });
+        const page = extractImMessagesFromData(env.data, { chatId: chat.chatId, chatName: chat.name, chatType: chat.chatMode, sourceOrder: "desc" });
         if (page.hasMore || page.partial) {
           partial = true;
           pendingCount += page.pendingThreadIds.length + (page.hasMore ? 1 : 0);
@@ -339,7 +342,7 @@ export class LarkConnectorService {
         });
       }
       pagesFetched++;
-      const page = extractImMessagesFromData(env.data);
+      const page = extractImMessagesFromData(env.data, { sourceOrder: "desc" });
       partialNote = page.note ?? page.notice ?? partialNote;
       pushUnique(pendingMsgs, page.pendingMessageIds);
       pushUnique(pendingThreads, page.pendingThreadIds);
@@ -563,7 +566,7 @@ export class LarkConnectorService {
     const env = await this.#runCli(larkImArgs(profile, "+chat-messages-list", extra), 15_000);
     if (!env.ok) return cliErr(profile, env.error, { chatId });
     const dir = this.#directoryCache.get(profile)?.chats, dirChat = dir?.get(chatId);
-    return this.#formatReadResult(profile, auth, extractImMessagesFromData(env.data, compact({ chatId, chatName: dirChat?.name, chatType: dirChat?.chatMode })), dir, { chatId });
+    return this.#formatReadResult(profile, auth, extractImMessagesFromData(env.data, compact({ chatId, chatName: dirChat?.name, chatType: dirChat?.chatMode, sourceOrder: "desc" as const })), dir, { chatId });
   }
 
   async searchMessages(params: { profile?: string; query?: string; chatId?: string; hours?: number; limit?: number } = {}): Promise<Record<string, unknown>> {
@@ -578,7 +581,7 @@ export class LarkConnectorService {
     ]), 18_000);
     if (!env.ok) return cliErr(profile, env.error);
     const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: false });
-    return this.#formatReadResult(profile, auth, extractImMessagesFromData(env.data), dirOut.entry?.chats, compact({ chatId, hours }));
+    return this.#formatReadResult(profile, auth, extractImMessagesFromData(env.data, { sourceOrder: "desc" }), dirOut.entry?.chats, compact({ chatId, hours }));
   }
 
   #formatReadResult(
@@ -588,9 +591,11 @@ export class LarkConnectorService {
     const views: Array<{
       messageId: string; chatId: string; chatName?: string; chatType?: "p2p" | "group" | "topic";
       at?: string; sender: string; direction: AssistantMessageDirection; msgType: string;
-      text: string; deleted?: boolean; replyTo?: string; threadId?: string;
+      text: string; deleted?: boolean; replyTo?: string; threadId?: string; messagePosition?: string;
     }> = [];
-    for (const message of [...page.messages].sort((a, b) => (a.occurredAt ?? 0) - (b.occurredAt ?? 0))) {
+    for (const message of sortLarkChronologically(page.messages, (m) => ({
+      occurredAt: m.occurredAt, chatId: m.chatId, messagePosition: m.messagePosition,
+    }))) {
       if (message.msgType === "system") continue;
       const { chatType, direction, rawChatName, sender, cleanBody } = resolveImMessageDisplay({
         message, selfOpenId: auth.openId, selfUserName: auth.userName, dirEntry: dir?.get(message.chatId),
@@ -604,7 +609,8 @@ export class LarkConnectorService {
         chatName: rawChatName ? this.#host.redact(rawChatName).slice(0, 120) : undefined,
         at: message.occurredAt !== undefined ? new Date(message.occurredAt).toISOString() : undefined,
         sender: this.#host.redact(senderLabel).slice(0, 100), direction, msgType: message.msgType,
-        text: text || `[${message.msgType}]`, deleted: message.deleted ? true : undefined, replyTo: message.replyTo, threadId: message.threadId,
+        text: text || `[${message.msgType}]`, deleted: message.deleted ? true : undefined, replyTo: message.replyTo,
+        threadId: message.threadId, messagePosition: message.messagePosition,
       }));
     }
     const bounded = boundSerializedList(views, MAX_QUERY_BYTES);

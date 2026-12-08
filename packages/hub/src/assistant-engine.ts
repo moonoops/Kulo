@@ -8,6 +8,7 @@ import * as Pr from "./assistant-proactive.js";
 import { isCriticalSafetyAlert } from "./assistant-proactive-guard.js";
 import * as S from "./assistant-state.js";
 import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
+import { sortLarkChronologically } from "./connectors/lark-cli-parsers.js";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
@@ -221,8 +222,11 @@ export class AssistantSorter {
     clearBucket(b);
     if (!this.#closed && b.events.length) this.#run(() => this.#process(b.events));
   }
-  async #process(events: StoredAssistantEvent[]) {
-    if (this.#closed || !events.length) return;
+  async #process(rawEvents: StoredAssistantEvent[]) {
+    if (this.#closed || !rawEvents.length) return;
+    const events = sortLarkChronologically(rawEvents, (e) => ({
+      occurredAt: e.occurredAt, chatId: e.messageMeta?.chatId ?? e.threadHint, messagePosition: e.messageMeta?.messagePosition,
+    }));
     const sample = events.at(-1)!, now = Date.now();
     const wEval = Pr.evaluateWatchRulesForEvents((await this.opt.getWatchConfig?.().catch(() => undefined))?.rules, events, now);
     const detIds = wEval.deterministicMatches.map((r) => r.id);
@@ -234,7 +238,8 @@ export class AssistantSorter {
       const fmt = (ev: StoredAssistantEvent) => compact({
         app: ev.appLabel, appId: ev.appId, sender: ev.sender ?? ev.title, subtitle: ev.subtitle, direction: ev.direction,
         mentionsMe: ev.messageMeta?.mentionsMe || undefined, mentionsAll: ev.messageMeta?.mentionsAll || undefined,
-        mutedChat: ev.messageMeta?.mutedChat || undefined, body: ev.body.slice(0, 600), at: new Date(ev.occurredAt).toISOString(),
+        mutedChat: ev.messageMeta?.mutedChat || undefined, messagePosition: ev.messageMeta?.messagePosition,
+        body: ev.body.slice(0, 600), at: new Date(ev.occurredAt).toISOString(),
       });
       const payload = events.length > MAX_SORTER_PROMPT_EVENTS
         ? [...events.slice(0, 2).map(fmt), { omittedEvents: events.length - MAX_SORTER_PROMPT_EVENTS, note: "middle burst omitted" }, ...events.slice(-10).map(fmt)]

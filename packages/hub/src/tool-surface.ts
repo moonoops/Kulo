@@ -261,7 +261,7 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   }),
   ...win((s) => s.settingsModule === "capabilities", R, { r: ["kulo_capabilities_read"], w: ["kulo_capability_configure"], p: ["kulo_image_draft"] }),
   ...win((s) => s.settingsModule === "capabilities", D, {
-    w: ["kulo_capability_manage", "kulo_skill_manage", "kulo_extension_manage"],
+    w: ["kulo_capability_manage", "kulo_skill_manage"],
     p: pfx("kulo_", "image_models_discover image_models_import image_routing capability_input"),
   }),
   ...win((s) => s.settingsModule === "appearance", R, { c: ["kulo_appearance_propose"] }),

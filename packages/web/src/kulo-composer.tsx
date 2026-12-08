@@ -281,6 +281,7 @@ export function KuloComposer(p: KuloComposerProps) {
     if (draft !== p.draftText) setDraft(p.draftText);
   }
   const updateDraft = (next: string) => {
+    rt.current.draft = next;
     setDraft(next);
     rt.current.onChange(next);
   };

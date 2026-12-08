@@ -1,6 +1,6 @@
 {
   "name": "kulo-monorepo",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "license": "AGPL-3.0-only",
   "private": true,
   "description": "Kulo: A self-hosted, always-on personal agent across devices",
@@ -38,7 +38,6 @@
     "@kulo/recovery": "workspace:*",
     "@types/node": "^22.15.0",
     "@types/ws": "^8.18.1",
-    "acp-kernel": "0.0.101",
     "esbuild": "0.28.2",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",

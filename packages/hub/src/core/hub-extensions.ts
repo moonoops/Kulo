@@ -18,7 +18,6 @@ import { createContextCompactionController } from "../context-compaction.js";
 import { createCredentialRedactionExtension } from "../credential-redaction.js";
 import { createDiagramPublisher } from "../asset-publication.js";
 import * as ER from "../env-routing-policy.js";
-import { createExtensionsExtension, type ExtensionPackageExecutor } from "../extensions.js";
 import { createHubHealthExtensions } from "../health-wiring.js";
 import { resolveHindsightSharedReadToken, resolveHindsightToken } from "../hindsight.js";
 import { HubComputerController } from "../hub-computer-controller.js";
@@ -49,8 +48,7 @@ import { createAndroidToolsExtension } from "../tools-android.js";
 import { createAssistantToolsExtension } from "../tools-assistant.js";
 import {
   createAppearanceCustomizationToolsExtension, createCapabilitySetupExtension,
-  createCustomizationToolsExtension, createExtensionSetupExtension,
-  createProjectToolsExtension, createSkillToolsExtension,
+  createCustomizationToolsExtension, createProjectToolsExtension, createSkillToolsExtension,
 } from "../tools-capability-setup.js";
 import type { ConnectionToolController } from "../tools-connections.js";
 import { createContentToolsExtension } from "../tools-content.js";
@@ -81,7 +79,7 @@ export interface KuloHubInitOptions {
   config?: KuloHubConfigOverrides; storage?: Storage; models?: Models; providerId?: string;
   watchdogCheckIntervalMs?: number; watchdogStallMsOverride?: number; orchestratorBrowserIdleMs?: number;
   connectionManager?: KuloConnections; connectionVault?: LocalConnectionVault;
-  credentialStore?: CredentialStore; extensionPackages?: ExtensionPackageExecutor;
+  credentialStore?: CredentialStore;
 }
 
 export interface HubEventListener {
@@ -580,8 +578,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const memoryServiceExt = createMemoryServiceExtension(() => h().memoryService);
   const memorySetupExt = createMemorySetupExtension(h);
-  const extensionsExt = createExtensionsExtension(() => h().extensions);
-  const extensionSetupExt = createExtensionSetupExtension(h);
   const historyExt = createHistoryToolsExtension(() => h().history);
   const healthWiring = createHubHealthExtensions({
     getAppleHealth: () => h().appleHealth, getHarness: () => h().harness, getRuntimeGates: () => gh()?._rt.runtimeGates,
@@ -642,8 +638,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const computerMixedAndroidTierExt = createComputerMixedAndroidTierExtension();
   const readOnlyAndroidTierExt = createReadOnlyAndroidTierExtension();
   const contextCompaction = createContextCompactionController({
-    getHarness: () => h().harness, getKernel: () => h()._getContextKernel(),
-    isActive: () => Boolean(gh()?._rt.contextEnabled),
+    getHarness: () => h().harness,
     getReserveTokens: () => ss.getCompactionConfig().reserveTokens, redact, isKnownSecret,
     onCompactionBaseline: async (cid, firstKept, ctx) => {
       const host = gh();
@@ -666,6 +661,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const orchestratorParts: OrchestratorExtensionParts = {
     redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt, computerUseExt,
     toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt,
+    builtinMemoryRecallExt: memoryRuntime.builtinMemoryRecallExt,
     healthOrchestratorExts: healthWiring.orchestratorExtensions, runHealthExt: runHealth.extension,
     mediaExt, voiceExt, memoryServiceExt, memorySetupExt, historyExt, assistantToolsExt,
     globalSettingsExt, customizationExtensions, contextCompactionExt: contextCompaction.extension,
@@ -682,20 +678,20 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       skillExt, orchestratorTailExt, memoryRuntime.builtinMemoryRecallExt, mediaExt, voiceExt,
       memoryServiceExt, historyExt, assistantToolsExt, contextCompaction.extension,
     ],
-    settingsTierExtension: settingsTierExt, capabilityExtensions: [capabilitySetupExt, extensionSetupExt],
+    settingsTierExtension: settingsTierExt, capabilityExtensions: [capabilitySetupExt],
     memoryExtensions: [memorySetupExt], appearanceExtensions: [appearanceCustomizationExt],
     modelExtensions: [modelConfigurationExt], agentConfigurationExtensions: [agentConfigurationExt],
     deviceExtensions: [deviceToolsExt], securityExtensions: [redactionExt], customizationExtensions,
   };
   const allExtensions = [...new Set<Extension>([
     ...healthWiring.registryExtensions, memoryRuntime.memoryFlushExt, memoryRuntime.builtinMemoryRecallExt,
-    schedulerExt, routerReadExt, settingsAssistantExt, settingsTierExt, capabilitySetupExt, extensionSetupExt,
-    appearanceCustomizationExt, modelConfigurationExt, agentConfigurationExt, deviceToolsExt, extensionsExt,
+    schedulerExt, routerReadExt, settingsAssistantExt, settingsTierExt, capabilitySetupExt,
+    appearanceCustomizationExt, modelConfigurationExt, agentConfigurationExt, deviceToolsExt,
     ...Object.values(workerParts), ...Object.values(orchestratorParts).flat(),
   ])];
   return {
     deviceJoinStaging, connections, hostActions, computerController, memoryRuntime, runHealth, healthWiring,
-    contextCompaction, workerTicketTask, failureRecoveryTask, redactionExt, extensionsExt, memoryServiceExt,
+    contextCompaction, workerTicketTask, failureRecoveryTask, redactionExt, memoryServiceExt,
     orchestratorParts, workerParts, settingsParts, allExtensions,
   };
 }

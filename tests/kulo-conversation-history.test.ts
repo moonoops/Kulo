@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import * as kernel from "acp-kernel";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText, type TranscriptContext } from "@earendil-works/pi-ai";
@@ -24,8 +23,7 @@ import {
 import { ActionConfirmationsDoc } from "../packages/hub/src/action-confirmations.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/builtin-memory-service.js";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
-import { ContextBlocksEntry, ContextCompactionDoc, createContextCompactionController,
-  validateBillionKernel } from "../packages/hub/src/context-compaction.js";
+import { createContextCompactionController, retireLegacyCompactionTasks } from "../packages/hub/src/context-compaction.js";
 import { abortConversationSafely } from "../packages/hub/src/conversation-abort.js";
 import { KuloConversationHistory } from "../packages/hub/src/conversation-history.js";
 import { wrapRedactedStorage } from "../packages/hub/src/credential-redaction.js";
@@ -1856,240 +1854,74 @@ describe("Main conversation Archive & Rotate", () => {
   });
 });
 
-describe("Billion Context compaction & main-session notifications", () => {
+describe("Native compaction, legacy task retirement & main-session notifications", () => {
   const wire = (r: TranscriptContext) => JSON.stringify(r.messages);
-  const isBC = (r: TranscriptContext) => wire(r).includes("You summarize historical conversation records");
   const isNat = (r: TranscriptContext) => wire(r).includes("You are a context summarization assistant");
-  const errTurn = (errorMessage: string) => fauxAssistantMessage("", { stopReason: "error", errorMessage });
   const sumReply = (req: TranscriptContext) => Object.assign(
     fauxAssistantMessage([fauxText(wire(req).includes("ORIGINAL=137") ? "保留 ORIGINAL=137。" : "保留目标与约束。")]),
     { usage: { input: 11, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 18,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
   );
 
-  type CompOpts = {
-    storage?: Storage; maxSourceChars?: number; reserveTokens?: number; automatic?: boolean; retry?: boolean; isActive?: () => boolean;
-    respond?: (r: TranscriptContext, sig?: AbortSignal) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>;
-  };
+  it("uses native pi-durable compaction directly and retires legacy Billion Context / extension tasks on reopen", async () => {
+    const dbPath = path.join(useTempDir("kulo-ctx-legacy-"), "kulo.sqlite");
+    const legacySumTask = defineTask<JsonObject, { phase: "wait" }, null>({
+      name: "kulo.context-summary", version: 1, initial: () => ({ phase: "wait" }),
+      phases: { wait: async (_t, rt, c) => { await rt.sleepUntil(rt.now() + 60_000, { phase: "wait" }, c); } },
+      abort: async (_t, rt, c) => { await rt.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), c); },
+    });
+    const legacyExtTask = defineTask<JsonObject, { phase: "wait" }, null>({
+      name: "kulo.extension-operation", version: 1, initial: () => ({ phase: "wait" }),
+      phases: { wait: async (_t, rt, c) => { await rt.sleepUntil(rt.now() + 60_000, { phase: "wait" }, c); } },
+      abort: async (_t, rt, c) => { await rt.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), c); },
+    });
+    const legacyExt = defineExtension({ name: "legacy-billion", tasks: [legacySumTask, legacyExtTask] });
+    const legacyReg = createRegistry();
+    legacyReg.install(legacyExt);
+    const sc0 = createScriptedModels({ provider: "context-test", models: [{ id: "model", contextWindow: 2048, maxTokens: 512 }], respond: (r) => sumReply(r) });
+    const h0 = await Harness.open(await openNodeSqliteStorage(dbPath), { models: sc0.models, registry: legacyReg }, ctx);
+    const c0 = await h0.root(ctx, { agent: { model: { provider: "context-test", modelId: "model" }, thinkingLevel: "off", extensions: [legacyExt] } });
+    const [sumTid, extTid] = await c0.commit(async (tx) => {
+      for (let i = 0; i < 8; i++) {
+        await tx.appendEntry(UserEntry, c0.id, { model: [{ role: "user", content: `${i === 0 ? "ORIGINAL=137 " : ""}段${i} ${"记录".repeat(110)}`, timestamp: i }] });
+      }
+      await tx.appendEntry(c0.id, { kind: "kulo.context-blocks", data: { epoch: 1, blocks: [] } });
+      return [
+        await tx.createTask(legacySumTask, { epoch: 1 }, { ownership: { kind: "conversation" }, conversationId: c0.id }),
+        await tx.createTask(legacyExtTask, { jobId: "j1" }, { ownership: { kind: "conversation" }, conversationId: c0.id, background: true }),
+      ] as const;
+    }, ctx);
+    await h0.close(ctx);
 
-  async function compApp(o: CompOpts = {}) {
     let harness!: Harness;
     const reqs: TranscriptContext[] = [];
-    const used: number[] = [];
     const sc = createScriptedModels({
       provider: "context-test", models: [{ id: "model", contextWindow: 2048, maxTokens: 512 }],
-      respond: async (req, call) => {
-        reqs.push(structuredClone(req));
-        return call.options?.signal?.aborted ? fauxAssistantMessage("", { stopReason: "aborted" }) : o.respond ? o.respond(req,
-          call.options?.signal) : sumReply(req);
-      },
+      respond: (req) => { reqs.push(structuredClone(req)); return sumReply(req); },
     });
-    const origSimple = sc.models.completeSimple.bind(sc.models);
-    vi.spyOn(sc.models, "completeSimple").mockImplementation(async (...a) => {
-      const m = await origSimple(...a);
-      used.push(m.usage.input);
-      return m;
-    });
-    const ctrl = createContextCompactionController({
-      getHarness: () => harness, getKernel: async () => ({ version: "0.0.101",
-        kernel: validateBillionKernel(kernel) }),
-      getReserveTokens: () => o.reserveTokens ?? 512, isActive: o.isActive,
-        maxSourceChars: o.maxSourceChars ?? 512,
-    });
+    const ctrl = createContextCompactionController({ getHarness: () => harness, getReserveTokens: () => 512 });
     const reg = createRegistry();
     reg.install(ctrl.extension);
-    harness = await Harness.open(o.storage ?? new MemoryStorage(), {
+    harness = await Harness.open(await openNodeSqliteStorage(dbPath), {
       models: sc.models, registry: reg,
-      settings: {
-        retry: { enabled: o.retry ?? false, maxRetries: 1, baseDelayMs: 1 },
-        compaction: { enabled: o.automatic ?? false, keepRecentTokens: 128,
-          reserveTokens: o.reserveTokens ?? 512, backgroundTokens: 0 },
-      },
+      settings: { retry: { enabled: false, maxRetries: 1, baseDelayMs: 1 }, compaction: { enabled: false, keepRecentTokens: 128, reserveTokens: 512, backgroundTokens: 0 } },
     }, ctx);
     registerCleanup(() => harness.close(ctx));
-    const conv = await harness.root(ctx, { agent: { model: { provider: "context-test",
-      modelId: "model" }, thinkingLevel: "off", extensions: [ctrl.extension] } });
-    const seed = (n = 8, chars = 220) => conv.commit(async (tx) => {
-      for (let i = 0; i < n; i++) {
-        await tx.appendEntry(UserEntry, conv.id, { model: [{ role: "user", content: `${i === 0 ? "ORIGINAL=137 " : ""}段${i} ${"记录".repeat(chars / 2)}`,
-          timestamp: i }] });
-      }
-    }, ctx);
-    const waitCompact = async (taskId: Awaited<ReturnType<typeof conv.compact>>) => {
-      const done = await harness.waitForTask(taskId, ctx);
-      is(done.state.outcome.status, "completed");
-      if (done.state.outcome.status === "completed" && done.state.outcome.result.submissionId !== undefined) {
-        is((await (await harness.submission(done.state.outcome.result.submissionId,
-          ctx))!.wait(ctx)).status, "done");
-      }
-      await ctrl.reconcile(conv.id, ctx);
-    };
-    const compact = async () => waitCompact(await conv.compact(undefined, ctx));
-    const input = async (content: string) => (await conv.submit({ type: "input",
-      content }, ctx)).wait(ctx);
-    const snap = () => ctrl.snapshot(conv.id);
-    const entries = (limit = 100) => conv.entries({}, limit, undefined, ctx);
-    const ctxJson = async () => JSON.stringify((await conv.context(ctx)).messages);
-    const checkUsage = async () => is((await harness.usage(ctx)).models["context-test/model"]?.input,
-      used.reduce((s, v) => s + v, 0));
-    const compReasons = async () => (await entries(200)).items.filter((e) => e.kind === "pi.compaction").map((e) => e.data);
-    return { harness, ctrl, conv, reqs, used, seed, waitCompact, compact, input,
-      snap, entries, ctxJson, checkUsage, compReasons };
-  }
 
-  async function runBC(o: CompOpts = {}, c: { count?: number; chars?: number; enabled?: boolean } = {}) {
-    const a = await compApp(o);
-    await a.seed(c.count, c.chars);
-    if (c.enabled !== false) await a.ctrl.setEnabled(a.conv.id, true, ctx);
-    await a.compact();
-    return a;
-  }
+    await retireLegacyCompactionTasks(harness, ctx);
+    harness.resume();
+    const [rSum, rExt] = await Promise.all([harness.waitForTask(sumTid, ctx), harness.waitForTask(extTid, ctx)]);
+    eq([rSum.state.outcome.status, rExt.state.outcome.status], ["orphaned", "orphaned"]);
 
-  it("native default, stop fence, T1/T2 blocks, edits, fallback, bounds, and retries", async () => {
-    const def = await runBC({}, { enabled: false });
-    eq([def.reqs.length, isBC(def.reqs[0]!), (await def.entries()).items.filter((e) => e.kind === ContextBlocksEntry.kind).length], [1, false, 0]);
-
-    let active = true;
-    const fen = await compApp({ isActive: () => active });
-    await fen.seed();
-    await fen.ctrl.setEnabled(fen.conv.id, true);
-    active = false;
-    await fen.compact();
-    is(fen.reqs.every((r) => !isBC(r)), true);
-
-    const a = await compApp();
-    await a.seed();
-    const orig = await a.entries();
-    await a.ctrl.setEnabled(a.conv.id, true, ctx);
-    await a.compact();
-    expect(a.reqs.length).toBeGreaterThan(2);
-    is(a.reqs.every(isBC), true);
-    const ents = await a.entries();
-    const blocks = (ents.items.find((e) => e.kind === ContextBlocksEntry.kind)!.data as { blocks: kernel.CompressionBlock[] }).blocks;
-    eq([blocks.some((b) => b.tier === 1), blocks.some((b) => b.tier === 2 && b.active)], [true, true]);
-    const aCtx = await a.conv.context(ctx);
-    has(aCtx.messages, "ORIGINAL=137");
-    is(aCtx.head?.id, (await a.snap())?.active?.checkpointEntryId);
-    orig.items.forEach((e) => is(ents.items.some((c) => c.id === e.id), true));
-    await a.checkUsage();
-
-    const prevN = a.reqs.length;
-    await a.ctrl.setEnabled(a.conv.id, false);
-    await a.seed(3);
-    await a.compact();
-    eq([a.reqs.slice(prevN).some(isBC), wire(a.reqs[prevN]!).includes("ORIGINAL=137")], [false, true]);
-    await a.input("继续");
-    is((await a.snap())?.enabled, false);
-
-    const ed = await compApp();
-    await ed.seed();
-    const first = (await ed.conv.entries({ order: "ascending" }, 100, undefined, ctx)).items[0]!;
-    await ed.conv.commit((tx) => tx.appendEntry(ed.conv.id, {
-      kind: "test.edit",
-      edits: [{ target: first.id, action: "replace", messages: [{ role: "user",
-        content: "CORRECTED=208 " + "更正。".repeat(25), timestamp: 1 }] }],
-    }), ctx);
-    await ed.ctrl.setEnabled(ed.conv.id, true);
-    await ed.compact();
-    eq([ed.reqs.some((r) => wire(r).includes("CORRECTED=208")), ed.reqs.every((r) => !wire(r).includes("ORIGINAL=137"))], [true, true]);
-    expect((await ed.snap())?.active).not.toBeNull();
-
-    const fail = await runBC({ respond: (r) => (isBC(r) ? errTurn("summary provider unavailable") : sumReply(r)) });
-    const fs = await fail.snap();
-    eq([fs?.lastError?.includes("summary provider unavailable"), Object.values(fs?.jobs ?? {})[0]?.status,
-      fs?.active, fail.reqs.filter(isBC).length, fail.reqs.filter((r) => !isBC(r)).length],
-      [true, "failed", null, 1, 1]);
-
-    const bnd = await runBC({ maxSourceChars: 256, reserveTokens: 256 }, { count: 40, chars: 300 });
-    expect(bnd.reqs.length).toBeGreaterThan(20);
-    bnd.reqs.forEach((r) => expect(wire(r).length).toBeLessThan(1400));
-    expect((await bnd.snap())?.active?.blockCount).toBeGreaterThan(20);
-
-    let tripped = false;
-    const ret = await runBC({ retry: true, respond: (r) => (isBC(r) && !tripped ? ((tripped = true), errTurn("503 service unavailable")) : sumReply(r)) }, { count: 4 });
-    eq([ret.reqs.every(isBC), ret.used.length], [true, ret.reqs.length]);
-    await ret.checkUsage();
-    expect((await ret.snap())?.active).not.toBeNull();
-  });
-
-  it("threshold/overflow, drain stop, SQLite reopen persistence, interrupted resume", async () => {
-    const th = await compApp({ automatic: true, maxSourceChars: 512, reserveTokens: 512 });
-    await th.seed(40, 300);
-    await th.ctrl.setEnabled(th.conv.id, true);
-    await th.input("继续");
-    eq([await th.compReasons(), th.reqs.filter(isNat).length], [[{ reason: "threshold" }], 0]);
-
-    let ov = false;
-    const ovApp = await compApp({ automatic: true, maxSourceChars: 1024, respond: (r) => (!isBC(r) && !ov ? ((ov = true), errTurn("maximum context length exceeded")) : sumReply(r)) });
-    await ovApp.seed();
-    await ovApp.ctrl.setEnabled(ovApp.conv.id, true);
-    eq([(await ovApp.input("继续")).status, await ovApp.compReasons(), ovApp.reqs.filter(isNat).length],
-      ["done", [{ reason: "overflow" }], 0]);
-
-    const [started, gate] = [createGate(), createGate()];
-    const dr = await compApp({
-      maxSourceChars: 4096,
-      respond: async (r) => {
-        if (isBC(r)) {
-          started.resolve();
-          await gate.promise;
-        }
-        return sumReply(r);
-      },
-    });
-    await dr.seed(4);
-    await dr.ctrl.setEnabled(dr.conv.id, true);
-    const drTask = await dr.conv.compact(undefined, ctx);
-    await started.promise;
-    let stopped = false;
-    const stopP = dr.ctrl.setEnabled(dr.conv.id, false).then(() => { stopped = true; });
-    await new Promise<void>((r) => setImmediate(r));
-    is(stopped, false);
-    gate.resolve();
-    await stopP;
-    eq([(await dr.harness.waitForTask(drTask, ctx)).state.outcome.status, dr.reqs.every(isBC)],
-      ["completed", true]);
-    has(await dr.ctxJson(), "ORIGINAL=137");
-
-    const f1 = path.join(useTempDir("kulo-ctx-re-"), "kulo.sqlite");
-    const s1 = await runBC({ storage: await openNodeSqliteStorage(f1) });
-    const snap1 = await s1.snap();
-    await s1.harness.close(ctx);
-    const s2 = await compApp({ storage: await openNodeSqliteStorage(f1) });
-    eq([s2.conv.id, (await s2.snap())?.active, s2.reqs.length, (await s2.harness.snapshot(ContextCompactionDoc,
-      s2.conv.id, ctx))?.enabled],
-      [s1.conv.id, snap1?.active, 0, true]);
-    await s2.ctrl.setEnabled(s2.conv.id, false);
-    await s2.input("重启后");
-    has(wire(s2.reqs[0]!), "ORIGINAL=137");
-
-    const f2 = path.join(useTempDir("kulo-ctx-intr-"), "kulo.sqlite");
-    const waiting = createGate();
-    let calls = 0;
-    const p1 = await compApp({
-      storage: await openNodeSqliteStorage(f2),
-      respond: async (r, sig) => {
-        if (isBC(r) && ++calls === 2) {
-          waiting.resolve();
-          return new Promise((res) => {
-            const done = () => res(fauxAssistantMessage("", { stopReason: "aborted" }));
-            return sig?.aborted ? done() : sig?.addEventListener("abort", done, { once: true });
-          });
-        }
-        return sumReply(r);
-      },
-    });
-    await p1.seed();
-    await p1.ctrl.setEnabled(p1.conv.id, true);
-    const intr = await p1.conv.compact(undefined, ctx);
-    await waiting.promise;
-    await p1.seed(3, 180);
-    await p1.harness.close(ctx);
-    const p2 = await compApp({ storage: await openNodeSqliteStorage(f2) });
-    await p2.waitCompact(intr);
-    expect((await p2.snap())?.active?.epoch).toBeGreaterThan(1);
-    is(p2.reqs.filter((r) => isBC(r) && wire(r).includes("entry-2.message-0.part-0")).length, 0);
-    has(await p2.ctxJson(), "ORIGINAL=137");
+    const conv = await harness.root(ctx, { agent: { model: { provider: "context-test", modelId: "model" }, thinkingLevel: "off", extensions: [ctrl.extension] } });
+    const done = await harness.waitForTask(await conv.compact(undefined, ctx), ctx);
+    is(done.state.outcome.status, "completed");
+    if (done.state.outcome.status === "completed" && done.state.outcome.result.submissionId !== undefined) {
+      is((await (await harness.submission(done.state.outcome.result.submissionId, ctx))!.wait(ctx)).status, "done");
+    }
+    eq([reqs.length, isNat(reqs[0]!)], [1, true]);
+    has((await conv.context(ctx)).messages, "ORIGINAL=137");
+    expect((await conv.entries({}, 100, undefined, ctx)).items.length).toBeGreaterThanOrEqual(9);
   });
 
   it("main-session notifications, redaction, failure dedup, Kulo bundle IDs", () => {

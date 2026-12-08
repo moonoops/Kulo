@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.1.15 (2026-12-09)
+
+全面激活内置 SQLite 长期记忆的主动召回与精准时间检索链路，加强浏览任务防死循环与工具路由协同，同时精简移除遗留扩展包与 `acp-kernel` 依赖，并修复飞书消息时序及网页端草稿发送边界问题（`v0.1.15`）。
+
+### 新功能与核心改进
+
+- **内置记忆主动召回与时间检索（`@kulo/hub`）**
+  - 将 `builtinMemoryRecallExt` 接入主控对话与话题编排管线，修复首轮对话历史抽取（`findTrailingUserContribution`）并将召回预算提升至 `250ms`，全面激活跨话题内置 SQLite 自动记忆注入。
+  - 为 `kulo_memory_recall` 与 `BuiltinMemoryStore` 增加 UTC 起止日期过滤（`after` / `before`）、纯时间范围扫描及英文常见停用词裁剪，并将单次召回上限从 `12` 提升至 `20`。
+  - 明确 `kulo_memory_recall`（跨会话长期记忆）与 `kulo_history_search`（实时/归档对话原文）的路由分工，并为 `kulo_browser` 补充优先直调接口及连续受阻 3 轮后的换路指引。
+- **核心架构减负（`@kulo/hub`、`@kulo/protocol`、`@kulo/web`、`@kulo/desktop`）**
+  - 移除遗留的 `acp-kernel`（`0.0.101`）及 `other-extensions` 扩展包管理与界面模块，并在 Hub 启动阶段通过 `retireLegacyCompactionTasks` 安全收敛历史压缩任务状态。
+
+### 优化与修复
+
+- **飞书连接器时序排序**：为 `parseLarkTimestampMs` 补充毫秒解析，并新增 `sortLarkChronologically` / `parseLarkMessagePosition`，确保同秒多条飞书消息按原始发送顺序进入助理分拣与主动唤醒流。
+- **网页端发送与附件状态保护**：使用实时草稿引用同步并拦截存在上传失败附件（`status === "error"`）时的误发送，避免竞态丢字与异常附件提交通道污染。
+
 ## v0.1.14 (2026-12-07)
 
 全面升级核心运行时与基础依赖，接入更轻快的 WASM 图像处理引擎，完善外部 ACP 主脑工具面与主动唤醒体验，并修复了一些已知问题（`v0.1.14`）。

@@ -40,7 +40,7 @@ export interface SettingsAssistantHost {
   prepareInput: (content: string, attachments: P.ChatAttachment[], principalId: string) => { content: UserMessage["content"]; attachments: P.ChatAttachment[] };
   bindAttachments: (attachments: P.ChatAttachment[], conversationId: number, principalId: string) => void;
   connections?: KuloConnections; workspaceRead?: (clientId: string) => Promise<unknown>;
-  extensionsRead?: (clientId?: string) => Promise<unknown>; scheduledTasks?: () => Promise<P.TicketCardView[]>;
+  scheduledTasks?: () => Promise<P.TicketCardView[]>;
   applyWorkspaceOperation?: (operation: WorkspaceOperation) => Promise<unknown>;
   deviceController?: () => HubDeviceController | undefined; joinStaging?: DeviceJoinStaging;
   hasRunningLocalTasks?: () => Promise<boolean>;
@@ -51,7 +51,7 @@ export interface SettingsAssistantHost {
 }
 
 const MODULES = new Set<string>(P.SETTINGS_ASSISTANT_MODULES);
-const TARGET_KINDS = new Set(["capability", "skill", "connection", "extension", "external-agent"]);
+const TARGET_KINDS = new Set(["capability", "skill", "connection", "external-agent"]);
 const HISTORIC_KINDS = new Set(["settings", "appearance", "appearance-customization", "navigate"]);
 const HISTORIC_STATUSES = new Set(["pending", "submitted", "applied", "rejected", "undone", "failed"]);
 export interface SettingsConversationObservation { readonly view: ConversationView; activate(): void; detach(): void }
