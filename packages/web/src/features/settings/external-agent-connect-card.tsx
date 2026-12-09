@@ -38,6 +38,8 @@ const CLIENT_META: ReadonlyArray<readonly [ExternalAgentKind, string, string | u
   ["kiro", "Kiro CLI", "kiro-cli login", "/Users/you/.kiro/bin/kiro-cli"],
   ["copilot", "GitHub Copilot", "copilot login", "/opt/homebrew/bin/copilot"],
   ["dsh", "DeepSeek Harness", "dsh", "/usr/local/bin/dsh"],
+  ["hermes", "Hermes Agent", undefined, "/Users/you/.local/bin/hermes-acp"],
+  ["openclaw", "OpenClaw", undefined, "/opt/homebrew/bin/openclaw"],
   ["acp", "Custom ACP", undefined, "/opt/homebrew/bin/my-acp-agent"],
 ];
 const metaForKind = (kind: ExternalAgentKind) => CLIENT_META.find(([k]) => k === kind);
@@ -123,7 +125,8 @@ function CandidateRow({
 }) {
   const { t } = useI18n();
   const isConn = c.alreadyConnected && c.connectedVerified, isPend = c.alreadyConnected && !c.connectedVerified, isUnauth = c.authenticated === false;
-  const actAria = (zh: string, en: string) => t(`${zh} ${c.label}（${c.envName}）`, `${en} ${c.label} on ${c.envName}`);
+  const displayLabel = c.label || metaForKind(c.kind)?.[1] || c.kind;
+  const actAria = (zh: string, en: string) => t(`${zh} ${displayLabel}（${c.envName}）`, `${en} ${displayLabel} on ${c.envName}`);
   const meta = [
     multiDevice ? c.envName : "", c.version,
     isUnauth ? [t("未登录", "Not signed in"), metaForKind(c.kind)?.[2]].filter(Boolean).join(" · ") : "",
@@ -133,7 +136,7 @@ function CandidateRow({
     <div className="kulo-settings-list-row">
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex flex-wrap items-center gap-1.5">
-          <span className="kulo-item-title break-words">{c.label}</span>
+          <span className="kulo-item-title break-words">{displayLabel}</span>
           {isUnauth && statusChip(t("未登录", "Not signed in"), "warning")}
           {isPend && !isUnauth && statusChip(t("待验证", "Unverified"))}
         </span>

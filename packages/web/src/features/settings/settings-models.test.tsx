@@ -5,9 +5,15 @@ import { deferred } from "../../../test/helpers/react-harness";
 import { has, ssr } from "../../../test/helpers/ssr-harness";
 import * as aml from "./api-model-list";
 import { BackgroundModelSection } from "./background-model-section";
+import {
+  MAIN_BRAIN_ANTIGRAVITY_LABEL, MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, MAIN_BRAIN_SUPPORTED_KINDS,
+  buildAntigravityMainBrainGroup, buildMainBrainProviderGroups, buildMainModelChangePatch,
+  buildMainProviderChangePatch, buildMainThinkingChangePatch, resolveActiveMainModelSelection,
+  withMainBrainProviderGroup,
+} from "./main-brain-provider-options";
 import { canUseModelCredential, modelCredentialScope } from "./model-configuration-card";
 import { ModelSelectionFields } from "./model-selection-fields";
-import { ProviderConnectionTable, type ProviderConnectionItem } from "./models-module";
+import { ModelsModule, ProviderConnectionTable, type ProviderConnectionItem } from "./models-module";
 import { ProviderCatalogCache, providerCatalogSettingsKey } from "./provider-catalog";
 import * as sh from "./settings-helpers";
 
@@ -424,5 +430,73 @@ describe("configured model selection, catalog cache, modalities, background mode
     });
     has(html, ["正在拉起 omlx", "取消并切回默认"]);
     expect(html.match(/<button\b[^>]*>取消并切回默认<\/button>/)?.[0] ?? "").not.toContain("disabled");
+  });
+
+  it("supports all Main Brain kinds and zero-API-key onboarding", () => {
+    const clients: Record<string, P.ExternalClientConnection> = {
+      "codex:local": { id: "codex:local", kind: "codex", envId: "local", verifiedAt: 1, updatedAt: 1, models: [{ id: "codex-1", name: "Codex 1" }] },
+      "claude-code:local": {
+        id: "claude-code:local", kind: "claude-code", envId: "local", verifiedAt: 1, updatedAt: 1,
+        models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", efforts: ["adaptive", "low", "medium", "high"], effortCapability: "supported", isDefault: true }],
+      },
+      "hermes:local": {
+        id: "hermes:local", kind: "hermes", envId: "local", verifiedAt: 1, updatedAt: 1,
+        models: [{ id: "hermes-4", name: "Hermes 4" }],
+      },
+      "openclaw:local": {
+        id: "openclaw:local", kind: "openclaw", envId: "local", verifiedAt: 1, updatedAt: 1,
+        models: [{ id: "claw-default", name: "Claw Default", isDefault: true }],
+      },
+      "dsh:local": { id: "dsh:local", kind: "dsh", envId: "local", verifiedAt: 1, updatedAt: 1, models: [{ id: "deepseek-chat", name: "DeepSeek Chat" }] },
+      "opencode:local": { id: "opencode:local", kind: "opencode", envId: "local", verifiedAt: 1, updatedAt: 1, models: [{ id: "oc-1", name: "OC 1" }] },
+      "acp:local:kimi": { id: "acp:local:kimi", kind: "acp", agentRef: "kimi", label: "Kimi", envId: "local", verifiedAt: 1, updatedAt: 1, models: [{ id: "kimi-k2", name: "Kimi K2" }] },
+    };
+
+    eq([...MAIN_BRAIN_SUPPORTED_KINDS], ["antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp"]);
+    eq(MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, "acp:antigravity");
+    eq(MAIN_BRAIN_ANTIGRAVITY_LABEL, "Antigravity");
+    expect(buildAntigravityMainBrainGroup(clients)).toBeUndefined();
+    mo(buildAntigravityMainBrainGroup(undefined, { provider: "acp:antigravity", modelId: "gemini-4-neon", thinkingLevel: "medium" }), {
+      providerId: "acp:antigravity", label: "Antigravity", models: [],
+    });
+
+    const groups = buildMainBrainProviderGroups(clients);
+    eq(groups.map((g) => g.providerId), ["acp:claude-code", "acp:dsh", "acp:hermes", "acp:openclaw", "acp:opencode", "acp:acp"]);
+    eq(groups.map((g) => g.label), ["Claude Code", "DeepSeek Harness", "Hermes Agent", "OpenClaw", "OpenCode", "自定义 ACP"]);
+
+    const withDisconnected = withMainBrainProviderGroup([], undefined, { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "high", posture: "federated_os" });
+    eq(withDisconnected, [{ providerId: "acp:hermes", label: "Hermes Agent", models: [] }]);
+
+    const keylessModel: P.PublicModelGatewayConfig = {
+      ...noApis, defaultProvider: "", defaultModel: "", thinkingLevel: "off",
+    };
+    const allGroups = withMainBrainProviderGroup([], clients, keylessModel.mainBrain);
+    const toHermes = buildMainProviderChangePatch(keylessModel, "acp:hermes", allGroups, clients);
+    eq(toHermes, { mainBrain: { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "medium" } });
+
+    const hermesActive: P.PublicModelGatewayConfig = {
+      ...keylessModel, mainBrain: { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "medium", posture: "federated_os" },
+    };
+    eq(resolveActiveMainModelSelection(hermesActive), {
+      providerId: "acp:hermes", modelId: "hermes-4", thinkingLevel: "medium", isMainBrain: true,
+    });
+    eq(buildMainThinkingChangePatch(hermesActive, "high"), {
+      mainBrain: { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "high", posture: "federated_os" },
+    });
+    eq(buildMainModelChangePatch(hermesActive, "hermes-4", allGroups), {
+      mainBrain: { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "medium", posture: "federated_os" },
+    });
+
+    has(renderSel(allGroups, "acp:hermes", "hermes-4", "settings"), [
+      "Hermes Agent", 'value="hermes-4"', "Claude Code", "DeepSeek Harness", "OpenClaw", "OpenCode", "自定义 ACP",
+    ], ["Antigravity", "Codex"]);
+
+    const keylessSettings = makeSettings({
+      externalClients: clients,
+      blocks: { model: { value: hermesActive, hasApiKey: false } },
+    });
+    has(ssr(<ModelsModule settings={keylessSettings} onSettingsUpdated={noop} />), [
+      "Hermes Agent", 'value="hermes-4"', "加载模型连接", "加载订阅连接…",
+    ], ["Antigravity"]);
   });
 });

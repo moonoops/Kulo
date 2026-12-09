@@ -75,7 +75,7 @@ const RANGES: Record<NumKey, readonly [number, number]> = {
 };
 const LABELS: Record<ExecutorSetting, readonly [string, string]> = {
   paused: ["接收新任务", "Accept new tasks"], executionTrustMode: ["执行权限", "Execution permission"],
-  maxConcurrentWorkers: ["并发智能体上限", "Concurrent agent limit"], maxSubagentsPerTicket: ["并发子智能体上限", "Concurrent subagent limit"],
+  maxConcurrentWorkers: ["并发智能体上限", "Concurrent agent limit"], maxSubagentsPerTicket: ["协作并发上限", "Collaboration concurrency limit"],
   watchdogMinutes: ["超时检查", "Inactivity check"], completedTaskDisplayHours: ["已完成任务显示时长", "Show completed tasks for"],
   autoArchiveEnabled: ["自动归档", "Auto-archive"], autoArchiveDays: ["未活动超过", "Inactive for more than"],
 };

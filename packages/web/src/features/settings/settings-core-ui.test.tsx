@@ -113,7 +113,10 @@ describe("settings controls and layout accessibility", () => {
     const conc = ssr(<ConcurrencyModule settings={settings} onSettingsUpdated={noop} />);
     cnt(conc, /<input\b[^>]*inputMode="numeric"[^>]*>/gi, 4);
     cnt(conc, /<button\b/g, 4);
-    has(conc, ["接收新任务", "执行权限", "执行权限说明", "超时检查说明", "已完成任务显示时长"], ['aria-invalid="true"']);
+    has(conc, ["接收新任务", "执行权限", "执行权限说明", "协作并发上限", "超时检查说明", "已完成任务显示时长"], ['aria-invalid="true"', "并发子智能体上限"]);
+    setLanguage("en");
+    has(ssr(<ConcurrencyModule settings={settings} onSettingsUpdated={noop} />), ["Collaboration concurrency limit"], ["Concurrent subagent limit"]);
+    setLanguage("zh-CN");
 
     const identity = ssr(<IdentityModule settings={settings} onSettingsUpdated={noop} />);
     expect(identity).toContain("启用长期记忆");

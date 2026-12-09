@@ -3,6 +3,7 @@ import * as P from "@kulo/protocol";
 import * as fx from "../../../test/helpers/fixtures";
 import { cnt, has, ssr } from "../../../test/helpers/ssr-harness";
 import { kuloRest } from "../../kulo-api";
+import { setLanguage } from "../../kulo-i18n";
 import { AgentPresetFields, applyEscalationModelChange, applyExternalModelChange } from "./agent-preset-fields";
 import { AgentsModule } from "./agents-module";
 import { BuiltinMemorySection } from "./builtin-memory-section";
@@ -145,11 +146,26 @@ describe("external agents, connect cards, workers, and role mutations", () => {
 
   it("renders ExternalClientsList/Module summaries and all client statuses", () => {
     const tester = makeRole("codex-tester", "Codex 测试员", { externalClientId: "codex:mac", external: codexExt });
+    const hermesClient: P.ExternalClientConnection = {
+      id: "hermes:mac", kind: "hermes", envId: "mac", version: "0.4.0", verifiedAt: 123, updatedAt: 123, models: [],
+    };
+    const openclawClient: P.ExternalClientConnection = {
+      id: "openclaw:mac", kind: "openclaw", envId: "mac", updatedAt: 123, models: [],
+    };
     has(rl([codexClient], { ...P.defaultRolePresets(), [extRole0.id]: extRole0, [tester.id]: tester }, [device], true),
       ["Codex @ 开发电脑", "已连接", "刷新模型", "2 个模型", "2 个智能体使用", 'aria-label="Codex @ 开发电脑连接操作"']);
+    has(rl([hermesClient, openclawClient], {}, [device], true), [
+      "Hermes Agent @ 开发电脑", "OpenClaw @ 开发电脑", "已连接", "待验证", "验证连接",
+    ]);
     has(rl([], P.defaultRolePresets()), ["暂无已连接的第三方 Agent"]);
     has(rl([{ ...codexClient, verifiedAt: undefined }], {}, [device], true), ["验证连接"]);
     has(ssr(<ExternalClientsModule settings={sFix()} envs={[device]} onSettingsUpdated={vi.fn()} />), ["第三方 Agent", "连接客户端"]);
+
+    const hermesScan = mkScan([device], [
+      cand("hermes", "Hermes Agent", device, { version: "0.4.0" }),
+      cand("openclaw", "OpenClaw", device, { alreadyConnected: true, connectedVerified: true, version: "1.0.0" }),
+    ]);
+    has(rc("client", { initialScan: hermesScan }), ["Hermes Agent", "OpenClaw", "已连接", "0.4.0"]);
 
     for (const [client, envs, status] of [
       [{ ...codexClient, verifiedAt: undefined }, undefined, "待验证"],
@@ -180,17 +196,26 @@ describe("external agents, connect cards, workers, and role mutations", () => {
     const wHtml = ssr(<WorkersModule settings={sFix({
       blocks: { roles: { revision: 2, value: { ...base, architect: arch } } }, externalClients: { [codexClient.id]: codexClient },
     })} envs={[device]} onSettingsUpdated={vi.fn()} />);
-    has(wHtml, ["架构师", "Codex @ 开发电脑 · astra · 高 · Ultra Fast"], ["外部客户端"]);
+    has(wHtml, ["架构师", "Codex @ 开发电脑 · astra · 高 · Ultra Fast", "新建智能体"], ["外部客户端", "恢复默认"]);
+    has(ssr(<WorkersModule settings={sFix({ blocks: { roles: { revision: 1, value: {} } } })} envs={[device]} onSettingsUpdated={vi.fn()} />),
+      ["暂无已配置的外部智能体"], ["新建智能体", "恢复默认"]);
+    has(ssr(<WorkersModule settings={sFix({
+      blocks: { roles: { revision: 2, value: { [extRole0.id]: { ...extRole0, allowSubagents: true } } } },
+      externalClients: { [codexClient.id]: codexClient },
+    })} envs={[device]} onSettingsUpdated={vi.fn()} />), ["跨智能体协作"]);
 
     const [edit, create] = [rf(), rf({ isCreating: true })];
     for (const html of [edit, create]) {
       has(html, [
-        "智能体名称", "只读模式", "允许子智能体", "智能体模型", "默认思考强度", "遇卡升级模型",
+        "智能体名称", "只读模式", "允许跨智能体协作", "智能体模型", "默认思考强度", "遇卡升级模型",
         "负责任务", "智能体系统提示词", agent.label, agent.whenToUse, agent.prompt, "kulo-form-field",
-      ], ["kulo-settings-list", "kulo-settings-row", 'role="radio']);
+      ], ["kulo-settings-list", "kulo-settings-row", 'role="radio', "允许子智能体"]);
       cnt(html, /role="switch"/g, 2);
       cnt(html, /aria-haspopup="listbox"/g, 3);
     }
+    setLanguage("en");
+    has(rf(), ["Allow cross-agent collaboration"], ["Allow subagents"]);
+    setLanguage("zh-CN");
     has(create, ["智能体标识"]);
     has(edit, [], ["智能体标识"]);
     has(rf({ value: { ...agent, thinkingLevel: "auto" } }), ["自动"]);

@@ -1,6 +1,9 @@
 import { useRef, useState, type ReactNode } from "react";
 import { Table } from "@heroui/react";
-import { redactSecrets, type SkillAudience, type SkillRecord, type SkillSnapshot } from "@kulo/protocol";
+import {
+  EXTERNAL_CLIENT_KIND_LABELS, redactSecrets,
+  type ExternalAgentKind, type SkillAudience, type SkillRecord, type SkillSnapshot,
+} from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { AppModal, FormField, SettingsTable, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
@@ -191,6 +194,12 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
   const renderSkill = (skill: SkillRecord) => {
     const builtin = skill.source === "builtin";
     const src = builtin ? t("内置", "Built-in") : skill.source === "git" ? "Git" : t("本地导入", "Local import");
+    const syncedLabels = [...new Set(
+      (skill.syncedAgents ?? [])
+        .map((agent) => agent.trim())
+        .filter(Boolean)
+        .map((agent) => (agent === "acp" ? t("自定义 ACP", "Custom ACP") : (EXTERNAL_CLIENT_KIND_LABELS[agent as ExternalAgentKind] ?? agent))),
+    )];
     const onToggle = (enabled: boolean) => snapshot && mutate(
       `toggle:${skill.id}`, () => kuloRest.updateSkill(skill.id, { enabled, expectedRevision: snapshot.revision, commandId: cmdId() }),
       { onFinally: () => { if (act.mounted.current) focusKey(`s:${skill.id}`); } },
@@ -201,6 +210,7 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
           <div className="kulo-settings-table-stack">
             <span className="kulo-item-title">{skill.name}</span>
             <span className="kulo-item-description">{localizedSkillDescription(skill, language)}</span>
+            {syncedLabels.length > 0 && <span className="kulo-item-description">{t("已同步：", "Synced: ")}{syncedLabels.join(" · ")}</span>}
             {skill.diagnostics.length > 0 && <span className="break-words text-xs text-warning">{skill.diagnostics.map((m) => redactSecrets(m)).join(" · ")}</span>}
           </div>
         ))}

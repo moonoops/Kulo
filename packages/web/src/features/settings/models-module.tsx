@@ -327,7 +327,13 @@ export function ModelsModule({
             defaults layout="settings" isDisabled={mutating} isLoading={loadingProviders}
             onProviderChange={(p) => {
               const patch = buildMainProviderChangePatch(mv, p, mainGroups, settings.externalClients);
-              if (!patch) return modelDraft.setError(t("Antigravity 客户端尚未同步可用模型，请先在智能体页面刷新验证。", "No models discovered on the Antigravity client yet. Refresh it in Agents first."));
+              if (!patch) {
+                const label = mainGroups.find((g) => g.providerId === p)?.label ?? p;
+                return modelDraft.setError(t(
+                  `${label} 客户端尚未同步可用模型，请先在智能体页面刷新验证。`,
+                  `No models discovered on the ${label} client yet. Refresh it in Agents first.`,
+                ));
+              }
               void persistModelBlock(patch);
             }}
             onModelChange={(m) => {

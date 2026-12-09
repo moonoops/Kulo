@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Spinner, Switch, toast } from "@heroui/react";
 import {
-  BUILTIN_ROLE_TEXTS, areInternalRolesAtDefaults, deriveConnectedExternalClients,
-  localizeRolePresets, resolveExternalModelEffortPolicy, type EnvNodeDescriptor,
-  type ExternalClientConnection, type KuloSettingsView, type ProjectView, type RolePreset,
+  deriveConnectedExternalClients, localizeRolePresets, resolveExternalModelEffortPolicy,
+  type EnvNodeDescriptor, type ExternalClientConnection, type KuloSettingsView, type ProjectView, type RolePreset,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { StatusAlert } from "../../components/ui-primitives";
@@ -20,13 +19,14 @@ import { actionBtn, bindMapRef, is409, onSubmitForm, statusChip } from "./settin
 import { useProviderCatalog } from "./use-provider-catalog";
 import {
   commitRoleMutation, externalClientFlags, findExternalModel, formatExternalClientTarget,
-  rebaseRoleDrafts, roleExternalClientId, type RoleMutation,
+  rebaseRoleDrafts, roleExternalClientId, switchRoleEngine, type RoleMutation,
 } from "./worker-role-settings";
 
 const EMPTY_AGENT: RolePreset = {
   id: "", label: "", whenToUse: "", prompt: "", readOnly: false, allowSubagents: false, thinkingLevel: "auto", enabled: true,
 };
-type ConfirmState = { kind: "delete"; role: RolePreset } | { kind: "reset" } | { kind: "reload" } | null;
+type ConfirmState = { kind: "delete"; role: RolePreset } | { kind: "reload" } | null;
+type CreateState = { open: false } | { open: true; initial: RolePreset; role: RolePreset; err?: string };
 
 function buildRoleSubtitle(
   role: RolePreset, isExternal: boolean, client: ExternalClientConnection | undefined,
@@ -70,7 +70,7 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
   const { providers, error: catalogError, refresh: refreshProviders } = useProviderCatalog(settings);
 
   const [openRole, setOpenRole] = useState<string | null>(null);
-  const [create, setCreate] = useState<{ open: boolean; role: RolePreset; err?: string }>({ open: false, role: EMPTY_AGENT });
+  const [create, setCreate] = useState<CreateState>({ open: false });
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [failedToggle, setFailedToggle] = useState<{ id: string; enabled: boolean } | null>(null);
 
@@ -82,14 +82,18 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
   const providerError = catalogError ? formatRedactedError(catalogError, t("读取模型目录失败", "Failed to load model catalog")) : undefined;
   const externalClients = useMemo(() => deriveConnectedExternalClients(roles, settings.externalClients), [roles, settings.externalClients]);
   const externalById = useMemo(() => new Map(externalClients.map((c) => [c.id, c])), [externalClients]);
+  const readyExternalClients = useMemo(() => externalClients.filter((c) => externalClientFlags(c, envs).ready), [externalClients, envs]);
   const providerGroups = useMemo(() => buildProviderModelGroups(modelBlock.value, providers), [modelBlock.value, providers, t]);
-  const atDefaults = useMemo(() => areInternalRolesAtDefaults(
-    Object.fromEntries(Object.entries(roles).filter(([id, r]) => Object.hasOwn(BUILTIN_ROLE_TEXTS, id) || (!r.external && !r.externalClientId))),
-  ), [roles]);
 
-  const pageDirty = dirty || (create.open && JSON.stringify(create.role) !== JSON.stringify(EMPTY_AGENT));
+  const pageDirty = dirty || (create.open && JSON.stringify(create.role) !== JSON.stringify(create.initial));
   const roleEntries = Object.entries(roles), enabledCount = Object.values(localizedBase).filter((r) => r.enabled !== false).length;
-  const cancelCreate = () => setCreate({ open: false, role: EMPTY_AGENT });
+  const cancelCreate = () => setCreate({ open: false });
+  const openCreate = () => {
+    const firstClient = readyExternalClients[0];
+    if (!firstClient) return;
+    const seed = switchRoleEngine(EMPTY_AGENT, firstClient);
+    setCreate({ open: true, initial: seed, role: seed });
+  };
 
   useEffect(() => { setRoles((cur) => localizeRolePresets(cur, language)); }, [language, setRoles]);
   useEffect(() => {
@@ -131,7 +135,7 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
         if (changed) blockDraft.setConflict(true);
         if (mutation.kind === "enabled" && !changed) setFailedToggle({ id: mutation.id, enabled: mutation.enabled });
         if (mutation.kind === "create") {
-          setCreate((c) => ({ ...c, err: text }));
+          setCreate((c) => (c.open ? { ...c, err: text } : c));
           if (changed) setError(text);
         } else setError(text);
       },
@@ -140,13 +144,15 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
   };
 
   const handleCreateRole = async () => {
-    if (busy || conflict) return;
+    if (busy || conflict || !create.open) return;
     const nr = create.role, cleanId = nr.id.trim().toLowerCase();
-    const err = !/^[a-z][a-z0-9_-]{0,39}$/.test(cleanId)
-      ? t("标识须以小写字母开头，只能包含字母、数字、下划线或连字符，最多 40 字符。", "Use up to 40 letters, numbers, underscores or hyphens, starting with a lowercase letter.")
-      : roles[cleanId] || rolesBlock.value[cleanId] ? t(`智能体「${cleanId}」已存在`, `Agent “${cleanId}” already exists`)
-        : !nr.label.trim() || !nr.whenToUse.trim() || !nr.prompt.trim() ? t("请填写智能体名称、负责任务和系统提示词。", "Enter the agent name, responsibilities and system prompt.") : undefined;
-    if (err) return setCreate((c) => ({ ...c, err }));
+    const err = !roleExternalClientId(nr) && !nr.external
+      ? t("请先在「第三方 Agent」连接并选择运行引擎。", "Connect and select an external engine in Third-party Agents first.")
+      : !/^[a-z][a-z0-9_-]{0,39}$/.test(cleanId)
+        ? t("标识须以小写字母开头，只能包含字母、数字、下划线或连字符，最多 40 字符。", "Use up to 40 letters, numbers, underscores or hyphens, starting with a lowercase letter.")
+        : roles[cleanId] || rolesBlock.value[cleanId] ? t(`智能体「${cleanId}」已存在`, `Agent “${cleanId}” already exists`)
+          : !nr.label.trim() || !nr.whenToUse.trim() || !nr.prompt.trim() ? t("请填写智能体名称、负责任务和系统提示词。", "Enter the agent name, responsibilities and system prompt.") : undefined;
+    if (err) return setCreate((c) => (c.open ? { ...c, err } : c));
     const created: RolePreset = {
       ...nr, id: cleanId, label: nr.label.trim(), whenToUse: nr.whenToUse.trim(), prompt: nr.prompt.trim(),
       modelId: nr.modelId?.trim() || undefined, serviceTier: nr.serviceTier?.trim() || undefined,
@@ -184,18 +190,6 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
       setConfirm(null);
       if (roleEntries.length > 1) void persistMutation({ kind: "delete", id: target.id }).then((ok) => { if (ok && openRole === target.id) setOpenRole(null); });
     },
-  } : confirm?.kind === "reset" ? {
-    title: t("恢复默认智能体配置？", "Restore default agent settings?"), confirmLabel: t("恢复默认", "Restore defaults"), status: "warning" as const,
-    description: t("内置智能体将恢复默认配置与内置引擎，当前草稿将被替换。", "Built-in agents will return to default settings and the built-in engine, and current drafts will be replaced."),
-    onConfirm: () => {
-      setConfirm(null);
-      void persistMutation({ kind: "restore", language }).then((ok) => {
-        if (!ok) return;
-        cancelCreate();
-        setOpenRole(null);
-        toast.success(t("已恢复默认智能体配置", "Default agent settings restored"));
-      });
-    },
   } : {
     title: t("放弃智能体草稿并加载最新配置？", "Discard agent drafts and load the latest settings?"), confirmLabel: t("加载最新版本", "Load latest version"), status: "warning" as const,
     description: t("当前未保存的智能体编辑和新建草稿将被替换。", "Unsaved agent edits and new-agent drafts will be replaced."),
@@ -210,21 +204,16 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
       <div inert={busy || undefined} className="flex min-w-0 flex-col gap-6">
         <SettingsSection
           title={t("智能体列表", "Agents")}
-          action={
-            <div className="flex items-center gap-2">
-              <Button size="sm" variant="ghost" isDisabled={atDefaults || conflict} isPending={mut.busy === "restore"} onPress={() => setConfirm({ kind: "reset" })}>
-                <KuloIcon name="refresh" size={15} />{t("恢复默认", "Restore defaults")}
-              </Button>
-              <Button size="sm" variant="secondary" isDisabled={create.open} onPress={() => setCreate((c) => ({ ...c, open: true }))}>
-                <KuloIcon name="add" size={16} />{t("新建智能体", "New agent")}
-              </Button>
-            </div>
-          }
+          action={readyExternalClients.length > 0 ? (
+            <Button size="sm" variant="secondary" isDisabled={create.open} onPress={openCreate}>
+              <KuloIcon name="add" size={16} />{t("新建智能体", "New agent")}
+            </Button>
+          ) : undefined}
         >
           {create.open && (
             <form aria-label={t("新建智能体", "New agent")} className="mb-2 flex flex-col gap-4 rounded-2xl bg-surface-secondary p-4" onSubmit={onSubmitForm(handleCreateRole)}>
               <AgentPresetFields
-                value={create.role} onChange={(role) => setCreate({ open: true, role })}
+                value={create.role} onChange={(role) => setCreate((c) => (c.open ? { ...c, role, err: undefined } : c))}
                 groups={providerGroups} defaultModel={modelBlock.value} externalClients={externalClients} envs={envs} isCreating
               />
               {create.err && <StatusAlert status="danger">{create.err}</StatusAlert>}
@@ -237,47 +226,52 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
           {providerError && (
             <StatusAlert status="warning" className="mb-4 rounded-2xl" action={actionBtn(t("重试", "Retry"), () => void refreshProviders(), { variant: "secondary" })}>{providerError}</StatusAlert>
           )}
-          <SettingsList label={t("智能体列表", "Agents")}>
-            {roleEntries.map(([id, role]) => {
-              const enabled = (localizedBase[id] ?? role).enabled !== false, disableOff = enabled && enabledCount <= 1;
-              const cid = roleExternalClientId(role), client = cid ? externalById.get(cid) : undefined;
-              const isExt = Boolean(client || role.external || role.externalClientId), f = externalClientFlags(client ?? role.external, envs);
-              const badges: Array<[boolean, string, "warning"?]> = [
-                [Boolean(role.readOnly), t("只读", "Read-only")], [Boolean(role.allowSubagents), t("子智能体", "Subagents")],
-                [isExt && f.reserved, t("待支持", "Reserved")], [isExt && f.experimental, t("实验", "Experimental"), "warning"],
-                [isExt && !f.reserved && !f.experimental && !f.verified, t("待验证", "Unverified")],
-                [isExt && f.offline, t("设备离线", "Device offline")], [!enabled, t("已停用", "Disabled")],
-              ];
-              return (
-                <ExpandableRow
-                  key={id} open={openRole === id} onOpenChange={(n) => setOpenRole(n ? id : null)}
-                  rowRef={bindMapRef({ current: refs.rows }, id)} busy={mut.busy === `enabled:${id}`}
-                  avatarId={id} avatarLabel={role.label} title={role.label} titleTip={role.whenToUse}
-                  subtitle={buildRoleSubtitle(role, isExt, client, envs, providerGroups, modelBlock.value, t)}
-                  badges={badges.filter(([show]) => show).map(([, text, color]) => <span key={text}>{statusChip(text, color, "")}</span>)}
-                  controls={
-                    <>
-                      {mut.busy === `enabled:${id}` && <Spinner size="sm" aria-label={t(`正在保存${role.label}启用状态`, `Saving ${role.label} status`)} />}
-                      <Switch aria-label={t("启用", "Enable ") + role.label} isSelected={enabled} isDisabled={busy || conflict || disableOff || (!enabled && isExt && !f.ready)}
-                        onChange={(next) => { if (next !== enabled) void persistMutation({ kind: "enabled", id, enabled: next }); }}>
-                        <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
-                      </Switch>
-                      <ActionMenu
-                        ariaLabel={role.label + t("智能体操作", " agent actions")}
-                        items={[{ id: "delete", label: t("删除智能体", "Delete agent"), disabled: conflict || roleEntries.length <= 1 || disableOff }]}
-                        onAction={(k) => { if (k === "delete") setConfirm({ kind: "delete", role }); }}
-                      />
-                    </>
-                  }
-                >
-                  <AgentPresetFields
-                    value={role} onChange={(next) => setRoles((prev) => ({ ...prev, [id]: next }))}
-                    groups={providerGroups} defaultModel={modelBlock.value} externalClients={externalClients} envs={envs}
-                  />
-                </ExpandableRow>
-              );
-            })}
-          </SettingsList>
+          {!roleEntries.length ? (
+            <div className="kulo-list-surface px-4 py-3 text-sm text-muted">{t("暂无已配置的外部智能体。", "No configured external agents yet.")}</div>
+          ) : (
+            <SettingsList label={t("智能体列表", "Agents")}>
+              {roleEntries.map(([id, role]) => {
+                const enabled = (localizedBase[id] ?? role).enabled !== false, disableOff = enabled && enabledCount <= 1;
+                const cid = roleExternalClientId(role), client = cid ? externalById.get(cid) : undefined;
+                const isExt = Boolean(client || role.external || role.externalClientId), f = externalClientFlags(client ?? role.external, envs);
+                const badges: Array<[boolean, string, "warning"?]> = [
+                  [Boolean(role.readOnly), t("只读", "Read-only")],
+                  [Boolean(role.allowSubagents), t("跨智能体协作", "Cross-agent collaboration")],
+                  [isExt && f.reserved, t("待支持", "Reserved")], [isExt && f.experimental, t("实验", "Experimental"), "warning"],
+                  [isExt && !f.reserved && !f.experimental && !f.verified, t("待验证", "Unverified")],
+                  [isExt && f.offline, t("设备离线", "Device offline")], [!enabled, t("已停用", "Disabled")],
+                ];
+                return (
+                  <ExpandableRow
+                    key={id} open={openRole === id} onOpenChange={(n) => setOpenRole(n ? id : null)}
+                    rowRef={bindMapRef({ current: refs.rows }, id)} busy={mut.busy === `enabled:${id}`}
+                    avatarId={id} avatarLabel={role.label} title={role.label} titleTip={role.whenToUse}
+                    subtitle={buildRoleSubtitle(role, isExt, client, envs, providerGroups, modelBlock.value, t)}
+                    badges={badges.filter(([show]) => show).map(([, text, color]) => <span key={text}>{statusChip(text, color, "")}</span>)}
+                    controls={
+                      <>
+                        {mut.busy === `enabled:${id}` && <Spinner size="sm" aria-label={t(`正在保存${role.label}启用状态`, `Saving ${role.label} status`)} />}
+                        <Switch aria-label={t("启用", "Enable ") + role.label} isSelected={enabled} isDisabled={busy || conflict || disableOff || (!enabled && isExt && !f.ready)}
+                          onChange={(next) => { if (next !== enabled) void persistMutation({ kind: "enabled", id, enabled: next }); }}>
+                          <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
+                        </Switch>
+                        <ActionMenu
+                          ariaLabel={role.label + t("智能体操作", " agent actions")}
+                          items={[{ id: "delete", label: t("删除智能体", "Delete agent"), disabled: conflict || roleEntries.length <= 1 || disableOff }]}
+                          onAction={(k) => { if (k === "delete") setConfirm({ kind: "delete", role }); }}
+                        />
+                      </>
+                    }
+                  >
+                    <AgentPresetFields
+                      value={role} onChange={(next) => setRoles((prev) => ({ ...prev, [id]: next }))}
+                      groups={providerGroups} defaultModel={modelBlock.value} externalClients={externalClients} envs={envs}
+                    />
+                  </ExpandableRow>
+                );
+              })}
+            </SettingsList>
+          )}
         </SettingsSection>
         <form className="kulo-form-stack" aria-label={t("智能体配置", "Agent settings")} onSubmit={onSubmitForm(saveAll)}>
           {conflict && (

@@ -1,12 +1,18 @@
 import {
-  FALLBACK_EXTERNAL_EFFORTS, isMainBrainProviderId, resolveExternalModelEffortPolicy,
-  type ExternalClientConnection, type MainBrainConfig, type MainBrainProviderId,
+  EXTERNAL_CLIENT_KIND_LABELS, FALLBACK_EXTERNAL_EFFORTS, isMainBrainProviderId,
+  mainBrainProviderId, parseMainBrainProviderId, resolveExternalModelEffortPolicy,
+  type ExternalAgentKind, type ExternalClientConnection, type MainBrainConfig, type MainBrainProviderId,
   type ProviderModelItem, type PublicModelGatewayConfig, type ThinkingEffort,
 } from "@kulo/protocol";
+import { translate } from "../../kulo-i18n";
 import { clampModelEffort, effortLabel, selectedDefaultProvider, type ProviderModelGroup } from "./settings-helpers";
 
 export const MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID: MainBrainProviderId = "acp:antigravity";
 export const MAIN_BRAIN_ANTIGRAVITY_LABEL = "Antigravity";
+export const MAIN_BRAIN_SUPPORTED_KINDS = [
+  "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp",
+] as const satisfies readonly ExternalAgentKind[];
+const MAIN_BRAIN_KIND_SET = new Set<string>(MAIN_BRAIN_SUPPORTED_KINDS);
 
 type ModelSelectionSnapshot = Pick<
   PublicModelGatewayConfig,
@@ -16,18 +22,29 @@ export interface ActiveMainModelSelection {
   providerId: string; modelId: string; thinkingLevel: ThinkingEffort; isMainBrain: boolean;
 }
 
-const agClients = (clients?: Readonly<Record<string, ExternalClientConnection>>) =>
+const clientsForKind = (kind: ExternalAgentKind, clients?: Readonly<Record<string, ExternalClientConnection>>) =>
   Object.values(clients ?? {})
-    .filter((c) => c.kind === "antigravity")
+    .filter((c) => c.kind === kind)
     .sort((a, b) => (a.envId === "local") !== (b.envId === "local")
       ? (a.envId === "local" ? -1 : 1) : a.id.localeCompare(b.id));
 
-export function buildAntigravityMainBrainGroup(
+const mainBrainEffortLabel = (effort: string): string => {
+  if (effort === "adaptive") return translate("自适应", "Adaptive");
+  if (effort === "none" || effort === "disabled") return translate("关闭", "Off");
+  return effortLabel(effort);
+};
+
+const mainBrainProviderLabel = (kind: ExternalAgentKind): string =>
+  kind === "acp" ? translate("自定义 ACP", "Custom ACP") : (EXTERNAL_CLIENT_KIND_LABELS[kind] ?? kind);
+
+function buildMainBrainGroupForKind(
+  kind: ExternalAgentKind,
   externalClients?: Readonly<Record<string, ExternalClientConnection>>,
   mainBrain?: MainBrainConfig,
 ): ProviderModelGroup | undefined {
-  const clients = agClients(externalClients);
-  if (!clients.length && !(mainBrain && isMainBrainProviderId(mainBrain.provider))) return undefined;
+  const clients = clientsForKind(kind, externalClients);
+  const selectedKind = mainBrain ? parseMainBrainProviderId(mainBrain.provider) : undefined;
+  if (!clients.length && selectedKind !== kind) return undefined;
 
   const byId = new Map<string, { name: string; efforts: Set<string>; caps: Set<string> }>();
   for (const client of clients) {
@@ -38,13 +55,13 @@ export function buildAntigravityMainBrainGroup(
       let acc = byId.get(id);
       if (!acc) { acc = { name: m.name?.trim() || id, efforts: new Set(), caps: new Set() }; byId.set(id, acc); }
       else if (acc.name === id && m.name?.trim()) acc.name = m.name.trim();
-      const policy = resolveExternalModelEffortPolicy(m, "antigravity", siblings);
+      const policy = resolveExternalModelEffortPolicy(m, kind, siblings);
       acc.caps.add(policy.capability);
       if (policy.capability === "supported") for (const e of policy.efforts) acc.efforts.add(e);
     }
   }
 
-  const fallback = FALLBACK_EXTERNAL_EFFORTS.antigravity ?? ["low", "medium", "high", "xhigh"];
+  const fallback = FALLBACK_EXTERNAL_EFFORTS[kind] ?? ["low", "medium", "high"];
   const models: ProviderModelItem[] = [...byId.entries()].map(([id, e]) => {
     const unsupported = !e.caps.has("supported") && !e.caps.has("unknown") && e.caps.has("unsupported");
     const efforts = unsupported ? ["off"] : e.caps.has("supported") ? [...e.efforts] : [...fallback];
@@ -53,10 +70,29 @@ export function buildAntigravityMainBrainGroup(
       contextWindow: 0, maxTokens: 0, supportedThinkingLevels: [...efforts],
       ...(unsupported
         ? { thinkingEnabled: false }
-        : { thinkingLevels: efforts.map((v) => ({ id: v, label: effortLabel(v), value: v })) }),
+        : { thinkingLevels: efforts.map((v) => ({ id: v, label: mainBrainEffortLabel(v), value: v })) }),
     };
   });
-  return { providerId: MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, label: MAIN_BRAIN_ANTIGRAVITY_LABEL, models };
+  return { providerId: mainBrainProviderId(kind), label: mainBrainProviderLabel(kind), models };
+}
+
+export function buildAntigravityMainBrainGroup(
+  externalClients?: Readonly<Record<string, ExternalClientConnection>>,
+  mainBrain?: MainBrainConfig,
+): ProviderModelGroup | undefined {
+  return buildMainBrainGroupForKind("antigravity", externalClients, mainBrain);
+}
+
+export function buildMainBrainProviderGroups(
+  externalClients?: Readonly<Record<string, ExternalClientConnection>>,
+  mainBrain?: MainBrainConfig,
+): ProviderModelGroup[] {
+  const selectedKind = mainBrain ? parseMainBrainProviderId(mainBrain.provider) : undefined;
+  const kinds: ExternalAgentKind[] = [...MAIN_BRAIN_SUPPORTED_KINDS];
+  if (selectedKind && !MAIN_BRAIN_KIND_SET.has(selectedKind)) kinds.push(selectedKind);
+  return kinds
+    .map((kind) => buildMainBrainGroupForKind(kind, externalClients, mainBrain))
+    .filter((group): group is ProviderModelGroup => group !== undefined);
 }
 
 export function withMainBrainProviderGroup(
@@ -65,17 +101,22 @@ export function withMainBrainProviderGroup(
   mainBrain?: MainBrainConfig,
 ): ProviderModelGroup[] {
   const base = groups.filter((g) => !isMainBrainProviderId(g.providerId));
-  const ag = buildAntigravityMainBrainGroup(externalClients, mainBrain);
-  return ag ? [...base, ag] : base;
+  const mbGroups = buildMainBrainProviderGroups(externalClients, mainBrain);
+  return [...base, ...mbGroups];
 }
 
 export function pickDefaultMainBrainModel(
   models: readonly ProviderModelItem[],
   externalClients?: Readonly<Record<string, ExternalClientConnection>>,
+  providerId?: string,
 ): ProviderModelItem | undefined {
   if (!models.length) return undefined;
+  const kind = parseMainBrainProviderId(providerId);
+  const targetClients = kind
+    ? clientsForKind(kind, externalClients)
+    : MAIN_BRAIN_SUPPORTED_KINDS.flatMap((k) => clientsForKind(k, externalClients));
   const defaults = new Set(
-    agClients(externalClients).flatMap((c) => (c.models ?? []).filter((m) => m.isDefault && m.id?.trim()).map((m) => m.id.trim())),
+    targetClients.flatMap((c) => (c.models ?? []).filter((m) => m.isDefault && m.id?.trim()).map((m) => m.id.trim())),
   );
   return models.find((m) => defaults.has(m.id))
     ?? models.find((m) => m.id.toLowerCase() === "gemini-4-neon")
@@ -99,7 +140,7 @@ export function buildMainProviderChangePatch(
 ): Record<string, unknown> | null {
   const models = groups.find((g) => g.providerId === nextProviderId)?.models ?? [];
   if (isMainBrainProviderId(nextProviderId)) {
-    const chosen = pickDefaultMainBrainModel(models, externalClients);
+    const chosen = pickDefaultMainBrainModel(models, externalClients, nextProviderId);
     return chosen
       ? { mainBrain: { provider: nextProviderId, modelId: chosen.id, thinkingLevel: clampModelEffort(mv.mainBrain?.thinkingLevel ?? mv.thinkingLevel, chosen) } }
       : null;
@@ -121,7 +162,12 @@ export function buildMainModelChangePatch(
   if (!meta) return null;
   const thinkingLevel = clampModelEffort(active.thinkingLevel, meta);
   return active.isMainBrain && isMainBrainProviderId(active.providerId)
-    ? { mainBrain: { provider: active.providerId, modelId: meta.id, thinkingLevel } }
+    ? {
+        mainBrain: {
+          provider: active.providerId, modelId: meta.id, thinkingLevel,
+          ...(mv.mainBrain?.posture ? { posture: mv.mainBrain.posture } : {}),
+        },
+      }
     : { defaultProvider: active.providerId, defaultModel: meta.id, thinkingLevel };
 }
 

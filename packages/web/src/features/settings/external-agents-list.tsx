@@ -188,8 +188,8 @@ export function ExternalClientsModule({ settings, envs = [], onSettingsUpdated }
       <ConfirmDialog
         open={Boolean(removeTarget)} title={t("移除第三方 Agent 连接？", "Remove third-party agent connection?")}
         description={removeTarget ? (bound.length
-          ? t(`移除「${removeTitle}」后，正在使用该连接的 ${bound.length} 个智能体（${bound.map((r) => r.label).join("、")}）将自动回退为内置引擎；原客户端本身与账号不会被卸载。`,
-              `Removing “${removeTitle}” will automatically revert ${bound.length} assigned agent(s) (${bound.map((r) => r.label).join(", ")}) to the built-in engine. The local client and account will not be uninstalled.`)
+          ? t(`移除「${removeTitle}」后，正在使用该连接的 ${bound.length} 个智能体（${bound.map((r) => r.label).join("、")}）将解除绑定；原客户端本身与账号不会被卸载。`,
+              `Removing “${removeTitle}” will detach ${bound.length} assigned agent(s) (${bound.map((r) => r.label).join(", ")}). The local client and account will not be uninstalled.`)
           : t(`移除「${removeTitle}」？原客户端本身与账号不会被卸载。`, `Remove “${removeTitle}”? The local client and account will not be uninstalled.`)) : undefined}
         confirmLabel={t("移除连接", "Remove connection")} status="danger" onCancel={() => setRemoveTarget(null)}
         onConfirm={() => {

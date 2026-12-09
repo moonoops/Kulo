@@ -161,7 +161,9 @@ export function AgentPresetFields({
     ...(curTier && !availTiers.some((tier) => tier.id === curTier) ? [{ value: curTier, label: externalServiceTierLabel(curTier, t) }] : []),
   ];
   const engineOptions = [
-    { value: BUILTIN_ENGINE_KEY, label: t("内置引擎", "Built-in engine") },
+    ...(!isExternal && !isCreating
+      ? [{ value: BUILTIN_ENGINE_KEY, label: t("内置引擎（已停用）", "Built-in engine (retired)"), disabled: true }]
+      : []),
     ...engineClients.map((c) => {
       const f = externalClientFlags(c, envs);
       return {
@@ -188,7 +190,7 @@ export function AgentPresetFields({
             onChange={(id) => patch({ id })}
           />
         )}
-        {!externalClient && (externalClients.length > 0 || isExternal) && (
+        {!externalClient && (externalClients.length > 0 || isExternal) && engineOptions.length > 0 && (
           <SelectField
             label={t("运行引擎", "Execution engine")} variant="primary" value={selectedEngineKey} options={engineOptions}
             onChange={(key) => onChange(switchRoleEngine(value, key === BUILTIN_ENGINE_KEY ? undefined : engineClients.find((i) => i.id === key)))}
@@ -196,7 +198,7 @@ export function AgentPresetFields({
         )}
         <div className="flex flex-col gap-1">
           <SwitchRow layout="form" label={t("只读模式", "Read-only mode")} isSelected={Boolean(value.readOnly)} onChange={(readOnly) => patch({ readOnly })} />
-          <SwitchRow layout="form" label={t("允许子智能体", "Allow subagents")} isSelected={Boolean(value.allowSubagents)} onChange={(allowSubagents) => patch({ allowSubagents })} />
+          <SwitchRow layout="form" label={t("允许跨智能体协作", "Allow cross-agent collaboration")} isSelected={Boolean(value.allowSubagents)} onChange={(allowSubagents) => patch({ allowSubagents })} />
         </div>
       </GroupSection>
 

@@ -191,14 +191,23 @@ describe("skills and computer-use settings", () => {
     executionKind: "native-device", capabilities: ["android-device"],
   });
 
-  it("renders skills table, built-in guard, and snapshots", () => {
+  it("renders skills table, built-in guard, syncedAgents, and snapshots", () => {
     const html = ssr(<SkillsModule snapshot={skillSnap} connected onRefresh={noop} />);
     has(html, [
       'aria-label="技能列表"',
       'aria-label="编辑report-workflow"',
       'aria-label="删除report-workflow"',
-    ]);
+    ], ["已同步："]);
     cnt(html, /role="columnheader"/g, 5);
+
+    const syncedHtml = ssr(
+      <SkillsModule
+        snapshot={{ revision: 5, skills: [{ ...skill, syncedAgents: ["claude-code", "hermes"] }] }}
+        connected onRefresh={noop}
+      />,
+    );
+    has(syncedHtml, ["已同步：Claude Code · Hermes Agent"]);
+    has(ssr(<SkillsModule snapshot={{ revision: 5, skills: [{ ...skill, syncedAgents: [] }] }} connected onRefresh={noop} />), [], ["已同步："]);
 
     const bi = ssr(
       <SkillsModule
