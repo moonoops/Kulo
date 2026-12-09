@@ -1,7 +1,7 @@
 import type { KuloHub } from "@kulo/hub";
 import { EnvManager } from "../../packages/env/src/bridge.js";
 import type {
-  ExternalAgentBinding, ExternalAgentKind, ExternalAgentRequest, ExternalAgentResponse,
+  AgentTaskKind, ExternalAgentBinding, ExternalAgentKind, ExternalAgentRequest, ExternalAgentResponse,
   ExternalAgentRun, ExternalClientConnection, RolePreset, StagedWorkspaceDiffSummary,
 } from "@kulo/protocol";
 import { vi } from "vitest";
@@ -41,9 +41,13 @@ export function defaultMockExternalClient(opts: {
   };
 }
 
+export const ALL_MOCK_TASK_KINDS: readonly AgentTaskKind[] = [
+  "coding", "debugging", "review", "architecture", "design", "research", "writing",
+];
+
 export function defaultMockExternalRole(opts: {
   id?: string; kind?: ExternalAgentKind; envId?: string; clientId?: string;
-  readOnly?: boolean; allowSubagents?: boolean; verifiedAt?: number;
+  readOnly?: boolean; allowSubagents?: boolean; verifiedAt?: number; defaultFor?: AgentTaskKind[];
 } = {}): RolePreset {
   const kind = opts.kind ?? "codex", envId = opts.envId ?? "local", verifiedAt = opts.verifiedAt ?? 1_700_000_000_000;
   return {
@@ -59,17 +63,17 @@ export function defaultMockExternalRole(opts: {
     thinkingLevel: "high",
     externalClientId: opts.clientId ?? `${kind}:${envId}`,
     external: { kind, envId, executable: process.execPath, verifiedAt },
-    dispatchPolicy: { defaultFor: ["code", "general", "research", "review", "design", "write", "ops"] },
+    ...(opts.defaultFor ? { dispatchPolicy: { defaultFor: opts.defaultFor } } : {}),
   };
 }
 
 export function defaultMockRolesAndClients(opts: {
-  envId?: string; kind?: ExternalAgentKind; roleId?: string; includeReadOnly?: boolean;
+  envId?: string; kind?: ExternalAgentKind; roleId?: string; includeReadOnly?: boolean; defaultFor?: AgentTaskKind[];
 } = {}) {
   const envId = opts.envId ?? "local", kind = opts.kind ?? "codex", roleId = opts.roleId ?? "coder";
   const client = defaultMockExternalClient({ kind, envId });
   const roles: Record<string, RolePreset> = {
-    [roleId]: defaultMockExternalRole({ id: roleId, kind, envId, clientId: client.id }),
+    [roleId]: defaultMockExternalRole({ id: roleId, kind, envId, clientId: client.id, defaultFor: opts.defaultFor }),
     ...(opts.includeReadOnly ? {
       scout: {
         ...defaultMockExternalRole({ id: "scout", kind, envId, clientId: client.id, readOnly: true, allowSubagents: false }),
