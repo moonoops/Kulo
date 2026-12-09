@@ -225,7 +225,7 @@ export class TicketReconciler {
       if (ext) {
         const st = await harness.snapshot(S.KuloStateDoc, BG);
         const retiring = isTicketClosed(t) || t.status === "pausing";
-        extPending ||= Object.values(st?.tickets ?? {}).some((c) => c.parentTicketId === t.id && (c.cleanupPending || (retiring && S.isTicketUnfinished(c))));
+        extPending ||= Object.values(st?.tickets ?? {}).some((c) => c.id !== t.id && c.parentTicketId === t.id && (c.cleanupPending || (retiring && S.isTicketUnfinished(c))));
       }
       const discardBuiltIn = staged.kind === "builtin" && staged.active && (isTicketClosed(t) || (t.status === "ready" && !S.hasPendingWorkspaceApply(t)));
       const [conn, worker, ...computer] = await Promise.allSettled([

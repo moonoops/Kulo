@@ -241,6 +241,7 @@ export async function requeueTicketRunInTx(
     delete t.externalExecution.runId;
     delete t.externalExecution.pendingPermissions;
     delete t.externalExecution.userPromptedPermissions;
+    delete t.externalExecution.stagedAppliedAt;
   }
   const taskId = await spawnWorkerTaskInTx(tx, o.workerTask, t, { runEpoch: next, promptOverride: o.prompt, attachmentIds: o.attachmentIds });
   t.runEpoch = next;
