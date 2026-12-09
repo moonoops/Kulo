@@ -5,7 +5,9 @@ import { randomUUID } from "node:crypto";
 import { parseDocument } from "yaml";
 import { BACKGROUND_CONTEXT, withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { getOrThrow, type ExecutionEnv, type FileInfo } from "@earendil-works/pi-durable/env";
-import type { MediaKind, ProjectRecord, SkillAudience, SkillRecord } from "@kulo/protocol";
+import {
+  EXTERNAL_AGENT_KINDS, type ExternalAgentKind, type MediaKind, type ProjectRecord, type SkillAudience, type SkillRecord,
+} from "@kulo/protocol";
 import type { EnvManager } from "@kulo/env";
 import { isRecord } from "./core/validation.js";
 import {
@@ -28,6 +30,7 @@ export class SkillRuntimeError extends Error {
   }
 }
 export interface StageProjectSkillOptions { stateDir: string; projects: KuloProjects; envManager: EnvManager }
+export interface ProjectableSkillBundle { id: string; name: string; description: string; sourceDir: string; digest: string }
 export interface SkillPresetCondition {
   capability?: "agent-browser" | "agent-desktop"; platform?: "darwin" | "linux" | "win32"; projectFramework?: "react";
   mediaKind?: MediaKind; androidAvailable?: boolean; customizationEnabled?: boolean; memoryKnowledgeEnabled?: boolean;
@@ -50,8 +53,18 @@ const COND_BOOLS = ["androidAvailable", "customizationEnabled", "memoryKnowledge
 const MAX_FILE = 4 * 1024 * 1024, MAX_TEXT = 256 * 1024;
 const DEP_KEYS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const;
 const ENV_SENSITIVE = /^(?:credentials?(?:\..+)?|auth(?:\..+)?|secrets?(?:\..+)?|tokens?(?:\..+)?|cookies?(?:\..+)?|api[-_]?keys?(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:key|pem|p12|pfx))$/i;
+const VALID_EXTERNAL_AGENT_KINDS = new Set<string>(EXTERNAL_AGENT_KINDS);
 const safeName = (v: string) => Boolean(v && v.length <= 255 && !v.startsWith(".") && v !== "node_modules" && !/[\x00-\x1f\x7f/\\:]/.test(v));
 export const sameFileInfo = (a: FileInfo, b: FileInfo): boolean => a.kind === b.kind && a.size === b.size && a.mtimeMs === b.mtimeMs;
+
+/** Normalizes and merges external agent kinds into a skill's syncedAgents list. */
+export function mergeSyncedAgentKinds(
+  existing: readonly string[] | undefined,
+  agentKinds: readonly ExternalAgentKind[],
+): string[] {
+  const valid = agentKinds.filter((kind) => typeof kind === "string" && VALID_EXTERNAL_AGENT_KINDS.has(kind));
+  return [...new Set([...(existing ?? []), ...valid])].sort();
+}
 
 export function parseSkillAudiences(v: unknown, onInvalid: (msg: string) => never, fb: SkillAudience[] = ["chat", "worker"]): SkillAudience[] {
   if (v === undefined) return [...fb];

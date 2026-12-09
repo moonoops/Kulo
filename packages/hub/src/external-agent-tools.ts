@@ -26,6 +26,13 @@ export interface ExternalAgentToolHost {
   memory?(s: ExternalAgentToolScope, tool: OfficialHindsightToolName, args: Record<string, unknown>): Promise<unknown>;
   connectionsList?(s: ExternalAgentToolScope): Promise<unknown>;
   connectionUse?(s: ExternalAgentToolScope, i: { connectionId: string; operation: ConnectionUseOperation }): Promise<unknown>;
+  browser?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  desktop?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  android?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  skill?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  web?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  livingSummary?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  collabCall?(s: ExternalAgentToolScope, req: ExternalAgentCollaborationRequest & { mode?: "sync" | "async" }): Promise<unknown>;
   redact?: (t: string) => string;
 }
 
@@ -62,20 +69,30 @@ function idArg(v: unknown, name: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(t) || FORBIDDEN_KEYS.has(t)) badArg(`${name}无效。`);
   return t;
 }
+function assertSafeObjectTree(root: unknown, label = "参数"): void {
+  for (const stack: unknown[] = [root]; stack.length; ) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item);
+      continue;
+    }
+    for (const [k, val] of Object.entries(node)) {
+      if (FORBIDDEN_KEYS.has(k)) badArg(`${label}含禁止字段。`);
+      stack.push(val);
+    }
+  }
+}
+function plainArgs(v: unknown): Record<string, unknown> {
+  if (!isRecord(v)) badArg("参数无效。");
+  assertSafeObjectTree(v);
+  return v;
+}
 function parseJsonArg(v: unknown, label: string, checkProto = false): Record<string, unknown> {
   let parsed: unknown;
   try { parsed = JSON.parse(textArg(v, label, 65536)!); } catch { badArg(`${label}须为 JSON。`); }
   if (!isRecord(parsed)) badArg(`${label}须为 JSON 对象。`);
-  if (checkProto) {
-    for (const stack: unknown[] = [parsed]; stack.length; ) {
-      const node = stack.pop();
-      if (!node || typeof node !== "object") continue;
-      for (const [k, val] of Object.entries(node)) {
-        if (FORBIDDEN_KEYS.has(k)) badArg(`${label}含禁止字段。`);
-        stack.push(val);
-      }
-    }
-  }
+  if (checkProto) assertSafeObjectTree(parsed, label);
   return parsed;
 }
 function optBudget(raw: unknown): string | undefined {
@@ -166,6 +183,16 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
     if (!snap.ticket.projectId) fail("external_memory_project_required", "非项目独立任务不访问共享项目记忆库。");
     return runGuarded(s, () => host.memory!(s, tool, args));
   };
+  const runCap = (
+    s: ExternalAgentToolScope,
+    fn: ((scope: ExternalAgentToolScope, args: Record<string, unknown>) => Promise<unknown>) | undefined,
+    args: unknown,
+    label: string,
+  ) => {
+    const safeArgs = plainArgs(args);
+    if (!fn) fail("capability_unavailable", `${label}能力未启用。`);
+    return runGuarded(s, () => fn(s, safeArgs));
+  };
 
   return async (call) => {
     const scope: ExternalAgentToolScope = { envId: call.envId, runId: call.runId, taskId: call.taskId, runEpoch: call.runEpoch };
@@ -186,7 +213,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
         }));
       }
       case "kulo_task_report": {
-        const a = argsObj(call.args, ["state", "summary", "deliverable", "question", "files"]);
+        const a = argsObj(call.args, ["state", "summary", "deliverable", "question", "files", "proposed_facts"]);
         if (!["progress", "blocked", "ready", "failed"].includes(String(a.state))) fail("invalid_task_report_state", "汇报状态无效。");
         let files: ExternalAgentReportFile[] | undefined;
         if (a.files !== undefined) {
@@ -199,10 +226,28 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
             });
           });
         }
+        let proposedFacts: WorkerReportRecord["proposedFacts"];
+        if (a.proposed_facts !== undefined) {
+          if (!Array.isArray(a.proposed_facts) || a.proposed_facts.length > 16) badArg("候选记忆列表无效。");
+          proposedFacts = a.proposed_facts.map((raw) => {
+            const f = argsObj(raw, ["title", "content", "category"]);
+            const title = textArg(f.title, "事实标题", 240, true);
+            const content = textArg(f.content, "事实内容", 8000)!;
+            const category = textArg(f.category, "事实分类", 64, true);
+            noSecret("external_memory_secret", "禁止写入凭据。", title, content, category);
+            return compact({
+              title: title === undefined ? undefined : redact(title),
+              content: redact(content),
+              category: category === undefined ? undefined : redact(category),
+            });
+          });
+        }
         const report: WorkerReportRecord = compact({
           state: a.state as WorkerReportRecord["state"], summary: redact(textArg(a.summary, "汇报", 4000)!),
           deliverable: a.deliverable === undefined ? undefined : redact(textArg(a.deliverable, "交付", 60000)!),
-          question: a.question === undefined ? undefined : redact(textArg(a.question, "问题", 2000)!), at: Date.now(),
+          question: a.question === undefined ? undefined : redact(textArg(a.question, "问题", 2000)!),
+          proposedFacts: proposedFacts?.length ? proposedFacts : undefined,
+          at: Date.now(),
         });
         return runGuarded(scope, () => host.report(scope, report, files));
       }
@@ -215,12 +260,8 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
         return runMem(scope, snap, "hindsight_search_pages", { query: textArg(argsObj(call.args, ["query"]).query, "搜索词", 2000)! });
       case "kulo_memory_read_page":
         return runMem(scope, snap, "hindsight_get_page", { page_id: textArg(argsObj(call.args, ["page_id"]).page_id, "页面", 240)! });
-      case "kulo_memory_ingest": {
-        const a = argsObj(call.args, ["title", "content"]);
-        const title = textArg(a.title, "标题", 240)!, content = textArg(a.content, "正文", 24000)!;
-        noSecret("external_memory_secret", "禁止写入凭据。", title, content);
-        return runMem(scope, snap, "hindsight_retain", { title, content });
-      }
+      case "kulo_memory_ingest":
+        fail("external_memory_readonly", "Worker 项目记忆为只读：请将新事实通过 kulo_task_report 的 proposed_facts 字段提交由宿主验收后写入。");
       case "kulo_memory_reflect": {
         const a = argsObj(call.args, ["query", "budget"]);
         return runMem(scope, snap, "hindsight_reflect", compact({ query: textArg(a.query, "问题", 2000)!, budget: optBudget(a.budget) }));
@@ -268,6 +309,64 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
         const childId = idArg(argsObj(call.args, ["task_id"]).task_id, "子任务编号");
         if (!Object.values(snap.children).some((c) => c.taskId === childId)) fail("external_child_task_forbidden", "只能读取本任务子任务。");
         return runGuarded(scope, () => host.inspect(scope, childId));
+      }
+      case "kulo_collab_call": {
+        assertCollab(snap);
+        const a = argsObj(call.args, ["request_id", "agent_id", "goal", "acceptance", "mode", "timeout_ms"]);
+        assertOptInt(a.timeout_ms, 1000, 300_000, "超时无效。");
+        let mode: "sync" | "async" | undefined;
+        if (a.mode !== undefined) {
+          if (a.mode === "sync" || a.mode === "sync_wait") mode = "sync";
+          else if (a.mode === "async" || a.mode === "async_report") mode = "async";
+          else badArg("协作模式无效。");
+        }
+        const req: ExternalAgentCollaborationRequest & { mode?: "sync" | "async" } = compact({
+          requestId: idArg(a.request_id, "请求编号"),
+          agentId: idArg(a.agent_id, "智能体"),
+          goal: textArg(a.goal, "目标", 16000)!,
+          acceptance: textArg(a.acceptance, "验收", 4000, true),
+          fingerprint: "",
+          mode,
+        });
+        noSecret("external_collaboration_secret", "禁止携带凭据。", req.goal, req.acceptance);
+        req.fingerprint = externalAgentCollaborationFingerprint(req);
+        const prior = Object.hasOwn(snap.children, req.requestId) ? snap.children[req.requestId] : undefined;
+        if (prior) {
+          if (prior.fingerprint !== req.fingerprint) fail("external_collaboration_request_conflict", "请求编号冲突。");
+          return runGuarded(scope, () => host.inspect(scope, prior.taskId));
+        }
+        if ((snap.ticket.collabDepth ?? 0) >= 2) fail("external_collaboration_depth_limit", "已达 Star 协作深度上限。");
+        if ((snap.ticket.collabAncestors ?? []).includes(req.agentId)) fail("external_collaboration_cycle", "检测到协作环路调用。");
+        if (!Number.isSafeInteger(snap.maxSubagents) || Object.keys(snap.children).length >= snap.maxSubagents) {
+          fail("external_collaboration_limit", "已达子智能体上限。");
+        }
+        if (!(await candidates(scope, snap)).some((x) => x.id === req.agentId)) {
+          fail("external_collaboration_target_denied", "目标智能体不可用或越界。");
+        }
+        const latest = await read(scope);
+        assertCollab(latest);
+        if ((latest.ticket.collabDepth ?? 0) >= 2) fail("external_collaboration_depth_limit", "已达 Star 协作深度上限。");
+        if ((latest.ticket.collabAncestors ?? []).includes(req.agentId)) fail("external_collaboration_cycle", "检测到协作环路调用。");
+        if (Object.keys(latest.children).length >= latest.maxSubagents && !Object.hasOwn(latest.children, req.requestId)) {
+          fail("external_collaboration_limit", "已达子智能体上限。");
+        }
+        return cleanResult(await (host.collabCall ? host.collabCall(scope, req) : host.delegate(scope, req)));
+      }
+      case "kulo_browser":
+        return runCap(scope, host.browser, call.args, "浏览器");
+      case "kulo_desktop":
+        return runCap(scope, host.desktop, call.args, "桌面操控");
+      case "kulo_android":
+        return runCap(scope, host.android, call.args, "Android 设备控制");
+      case "kulo_skill":
+        return runCap(scope, host.skill, call.args, "Skill");
+      case "kulo_web":
+        return runCap(scope, host.web, call.args, "联网搜索与网页读取");
+      case "kulo_living_summary": {
+        const safeArgs = plainArgs(call.args);
+        if (typeof safeArgs.summary === "string") noSecret("external_memory_secret", "禁止写入凭据。", safeArgs.summary);
+        if (!host.livingSummary) fail("capability_unavailable", "Living Summary 能力未启用。");
+        return runGuarded(scope, () => host.livingSummary!(scope, safeArgs));
       }
       default: fail("external_task_tool_unknown", "不支持此工具。");
     }

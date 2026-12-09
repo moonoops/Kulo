@@ -17,7 +17,7 @@ import { createConnectionTools, type ConnectionToolController } from "./tools-co
 import { createHostActionDecideTool, createHostActionTool, type HostActionController } from "./tools-host-action.js";
 import { createHindsightTools } from "./tools-memory.js";
 import { createWebSearchTool } from "./search.js";
-import { createWebFetchTool, type WebFetchToolOptions } from "./tools-worker.js";
+import { createWebFetchTool, type WebFetchToolOptions } from "./web-fetch-tool.js";
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const BOARD_KINDS = ["verified", "decision", "constraint", "handoff", "correction"] as const;

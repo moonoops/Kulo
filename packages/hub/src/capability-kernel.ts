@@ -1,0 +1,410 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { SharedBrowserPool } from "@kulo/env";
+import * as P from "@kulo/protocol";
+import { compact, isRecord } from "./core/validation.js";
+import type { KuloSearch } from "./search.js";
+import type { KuloSkills, ProjectableSkillBundle } from "./skills.js";
+import { validatePublicWebUrl } from "./web-content.js";
+
+const BROWSER_RO = new Set(["status", "open", "snapshot", "get-url", "get-text", "close"]);
+const DESKTOP_RO = new Set(["status", "snapshot", "close"]);
+const ANDROID_ACT_SET = new Set<string>(P.ANDROID_ACTIONS);
+const FORBIDDEN = new Set(["__proto__", "prototype", "constructor"]);
+const SKILL_MGMT_ACTIONS = new Set(["import", "enable", "disable", "update", "rollback", "remove"]);
+const PRESENT_METHOD_MAP = {
+  ui_show: "uiShow", ui_update: "uiUpdate", diagram: "diagram", publish_asset: "publishAsset",
+  inspect_asset: "inspectAsset", synthesize_speech: "synthesizeSpeech", generate_image: "generateImage",
+  generate_video: "generateVideo", media_status: "mediaStatus",
+} as const;
+
+export type PresentAction = keyof typeof PRESENT_METHOD_MAP;
+
+export interface CapabilityCallContext {
+  scope?: "main" | "worker"; conversationId?: number; topicId?: string; ticketId?: string;
+  taskId?: string; runId?: string; runEpoch?: number; envId?: string; projectId?: string;
+  readOnly?: boolean; ownerId?: string; audience?: P.SkillAudience; androidDeviceIds?: readonly string[];
+  executionMode?: P.ExecutionTrustMode; signal?: AbortSignal; callId?: string; desktopSessionId?: string;
+  skillRuntime?: {
+    platform?: string; capabilities: readonly string[]; reactWorkspace?: boolean;
+    executionDomain?: "computer" | "android"; mediaKinds?: readonly P.MediaKind[];
+    androidAvailable?: boolean; customizationEnabled?: boolean; memoryKnowledgeEnabled?: boolean;
+  };
+}
+export interface CapabilityHandoffCardInput {
+  ctx: CapabilityCallContext; target: P.ComputerUseTool; profileRef?: string;
+  cardId: string; resumeToken: string; reason: string; url?: string; app?: string;
+}
+export interface CapabilityHandoffCardResult { requestId?: string; cardId?: string; expiresAt?: number }
+export interface DesktopComputerUsePort {
+  execute(envId: string, request: P.ComputerUseRequest, signal?: AbortSignal): Promise<P.ComputerUseResult>;
+  isEnabled?: () => boolean; defaultEnvId?: () => string | undefined;
+  onHandoff?: (input: CapabilityHandoffCardInput) => Promise<CapabilityHandoffCardResult | void> | CapabilityHandoffCardResult | void;
+}
+export interface AndroidCapabilityPort {
+  hubId(): string;
+  execute(deviceId: string, request: P.AndroidRequest, signal?: AbortSignal): Promise<P.AndroidResult>;
+  listDevices?: (ctx: CapabilityCallContext) => Promise<unknown> | unknown;
+  grantedDeviceIds?: (ctx: CapabilityCallContext) => Promise<readonly string[]> | readonly string[];
+  resolveAssets?: (
+    scope: { ctx: CapabilityCallContext; deviceId: string; stageForUser?: boolean }, result: P.AndroidResult,
+  ) => Promise<{ stagedAssets?: Array<{ id: string; name: string; mimeType: string }> }>
+    | { stagedAssets?: Array<{ id: string; name: string; mimeType: string }> };
+}
+export type PresentationHandlerFn = (
+  ctx: CapabilityCallContext, action: PresentAction, args: Record<string, unknown>,
+) => Promise<unknown>;
+export interface PresentationPort {
+  handle?: PresentationHandlerFn;
+  uiShow?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  uiUpdate?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  diagram?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  publishAsset?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  inspectAsset?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  synthesizeSpeech?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  generateImage?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  generateVideo?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  mediaStatus?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+}
+export interface LivingSummaryReadInput {
+  scope: "main" | "worker_project" | "worker_ephemeral";
+  projectId?: string; ticketId?: string; conversationId?: number;
+}
+export interface CapabilityKernelDeps {
+  browserPool?: SharedBrowserPool; isBrowserEnabled?: () => boolean;
+  onHandoffCard?: (input: CapabilityHandoffCardInput) => Promise<CapabilityHandoffCardResult | void> | CapabilityHandoffCardResult | void;
+  computerUse?: DesktopComputerUsePort; defaultEnvId?: () => string | undefined;
+  android?: AndroidCapabilityPort;
+  skills?: Pick<KuloSkills, "snapshot" | "read">
+    & Partial<Pick<KuloSkills, "catalog" | "resources" | "describe" | "manage" | "listProjectableSkillBundles">>;
+  materializeSkill?: (ctx: CapabilityCallContext, input: { id?: string }) => Promise<unknown>;
+  search?: Pick<KuloSearch, "search" | "fetch">; allowPrivateWebFetch?: (ctx: CapabilityCallContext) => boolean;
+  presentation?: PresentationHandlerFn | PresentationPort;
+  readLivingSummary?: (input: LivingSummaryReadInput) => Promise<string | undefined> | string | undefined;
+  writeLivingSummary?: (
+    input: LivingSummaryReadInput & { action: "update" | "append"; summary: string; section?: string },
+  ) => Promise<unknown>;
+}
+export interface CapabilityKernel {
+  browser(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  desktop(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  android(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  skill(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  web(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  present(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+  livingSummary(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
+}
+
+export class CapabilityKernelError extends Error {
+  constructor(readonly code: string, message: string) { super(message); this.name = "CapabilityKernelError"; }
+}
+function fail(code: string, message: string): never { throw new CapabilityKernelError(code, message); }
+function reqPort<T>(port: T | undefined, message: string): T {
+  if (port === undefined) fail("capability_unavailable", message);
+  return port;
+}
+const optStr = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const reqStr = (v: unknown, label: string): string => optStr(v) ?? fail("invalid_arguments", `缺少或无效的参数 '${label}'。`);
+const optNum = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+const optStrArr = (v: unknown): string[] | undefined =>
+  Array.isArray(v) && v.every((i) => typeof i === "string") ? [...v] : undefined;
+const toJson = <T>(v: T): unknown => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
+const sha = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+const ownerIdFor = (ctx: CapabilityCallContext) =>
+  ctx.ownerId?.trim() || (ctx.ticketId ? `ticket:${ctx.ticketId}` : `main:${ctx.conversationId ?? 0}`);
+const desktopSessionId = (ctx: CapabilityCallContext) =>
+  `kulo-${sha(`${ctx.ticketId ?? `main:${ctx.conversationId ?? 0}`}:${ctx.conversationId ?? 0}:${ctx.runEpoch ?? 1}`).slice(0, 32)}`;
+
+function assertSafeObject(v: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(v)) fail("invalid_arguments", `${label}必须是 JSON 对象。`);
+  for (const stack: unknown[] = [v]; stack.length; ) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) { cur.forEach((x) => stack.push(x)); continue; }
+    for (const [k, val] of Object.entries(cur)) {
+      if (FORBIDDEN.has(k)) fail("invalid_arguments", `${label}包含禁止字段 '${k}'。`);
+      stack.push(val);
+    }
+  }
+  return v;
+}
+
+function normalizeBrowserSteps(raw: unknown): Array<Record<string, unknown>> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.map((step) => {
+    if (!isRecord(step)) fail("invalid_arguments", "浏览器批处理步骤无效。");
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(step)) {
+      if (v !== undefined) out[k === "timeout_ms" && step.timeoutMs === undefined ? "timeoutMs" : k] = v;
+    }
+    return out;
+  });
+}
+
+function mergeAndroidArgs(action: P.AndroidAction, args: Record<string, unknown>): Record<string, unknown> {
+  let out: Record<string, unknown> = {};
+  if (args.args_json !== undefined) {
+    if (typeof args.args_json !== "string") fail("invalid_arguments", "args_json 必须是字符串。");
+    let parsed: unknown;
+    try { parsed = JSON.parse(args.args_json); } catch { fail("invalid_arguments", "args_json 必须是有效 JSON。"); }
+    out = { ...assertSafeObject(parsed, "args_json") };
+  }
+  const ref = optStr(args.ref);
+  if (ref) {
+    const colon = /^([A-Za-z0-9_-]+):([0-9]+)$/.exec(ref);
+    if (colon) { out.screen ??= colon[1]; out.id ??= Number(colon[2]); }
+    else if (/^[0-9]+$/.test(ref)) out.id ??= Number(ref);
+    else out.screen ??= ref;
+  }
+  if (typeof args.text === "string" && out.text === undefined) out.text = args.text;
+  const setIfOptStr = (key: string, val: unknown) => { const s = optStr(val); if (s && out[key] === undefined) out[key] = s; };
+  setIfOptStr("packageName", args.package_name);
+  setIfOptStr("url", args.url);
+  setIfOptStr("direction", args.direction);
+  setIfOptStr("query", args.query);
+  setIfOptStr("reason", args.reason);
+  if (typeof args.image === "boolean" && out.image === undefined) out.image = args.image;
+  if (typeof args.marks === "boolean" && out.marks === undefined) out.marks = args.marks;
+  if (action === "screen" && args.stage_for_user === true) {
+    out.image = true;
+    if (out.marks === undefined) out.marks = false;
+  }
+  return out;
+}
+
+/** Creates the unified Hub capability execution kernel shared across Main Brain and Workers. */
+export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKernel {
+  const triggerHandoff = async (
+    target: P.ComputerUseTool, ctx: CapabilityCallContext,
+    input: { reason: string; url?: string; app?: string; profileRef?: string; cardId?: string },
+  ) => {
+    const ownerId = ownerIdFor(ctx);
+    // SharedBrowserPool.beginHandoff defaults profileRef to "default" as const, narrowing its inferred parameter type.
+    const handoff = target === "browser"
+      ? deps.browserPool!.beginHandoff(ownerId, input.profileRef as "default" | undefined, compact({ reason: input.reason, url: input.url, cardId: input.cardId }))
+      : { status: "awaiting_user_handoff" as const, cardId: input.cardId ?? `handoff-${randomUUID().slice(0, 12)}`, resumeToken: randomUUID(), profileRef: input.profileRef };
+    const cb = target === "desktop" ? (deps.computerUse?.onHandoff ?? deps.onHandoffCard) : deps.onHandoffCard;
+    const cardMeta = await cb?.(compact({
+      ctx, target, profileRef: handoff.profileRef, cardId: handoff.cardId, resumeToken: handoff.resumeToken,
+      reason: input.reason, url: input.url, app: input.app,
+    }));
+    return toJson(compact({
+      status: handoff.status, target, cardId: cardMeta?.cardId ?? handoff.cardId, requestId: cardMeta?.requestId,
+      resumeToken: handoff.resumeToken, profileRef: handoff.profileRef, expiresAt: cardMeta?.expiresAt,
+      reason: input.reason, url: input.url, app: input.app,
+    }));
+  };
+
+  return {
+    async browser(ctx, rawArgs) {
+      const pool = reqPort(deps.browserPool, "浏览器池未启用。");
+      if (deps.isBrowserEnabled && !deps.isBrowserEnabled()) fail("capability_disabled", "浏览器操控已关闭，请在设置中开启。");
+      const args = assertSafeObject(rawArgs, "browser args"), action = reqStr(args.action, "action");
+      const ownerId = ownerIdFor(ctx), profileRef = optStr(args.profile_ref ?? args.profileRef);
+
+      if (action === "acquire") return toJson({ lease: pool.acquire(ownerId, profileRef) });
+      if (action === "release") return toJson({ released: pool.release(ownerId, profileRef), profileRef: profileRef ?? "default" });
+      if (action === "transfer") {
+        if (ctx.readOnly) fail("capability_readonly", "只读模式下禁止转移浏览器租约。");
+        return toJson({ lease: pool.transfer(optStr(args.from_owner_id ?? args.fromOwnerId) ?? ownerId, reqStr(args.to_owner_id ?? args.toOwnerId, "to_owner_id"), profileRef) });
+      }
+      if (action === "complete_handoff") {
+        if (ctx.readOnly) fail("capability_readonly", "只读模式下禁止完成人工接管。");
+        const outcome = isRecord(args.outcome) ? args.outcome : optStr(args.outcome);
+        return toJson({ lease: pool.completeHandoff(reqStr(args.resume_token ?? args.resumeToken, "resume_token"), outcome as never) });
+      }
+      const steps = action === "batch" ? normalizeBrowserSteps(args.steps) : undefined;
+      if (ctx.readOnly && !BROWSER_RO.has(action)) {
+        if (action !== "batch" || !steps?.length || !P.isBrowserBatchReadOnly(steps as P.BrowserBatchStep[])) {
+          fail("capability_readonly", "当前角色只读，禁止修改浏览器状态。");
+        }
+      }
+      if (action === "handoff") {
+        return triggerHandoff("browser", ctx, {
+          reason: reqStr(args.reason, "reason").slice(0, 400),
+          url: optStr(args.url)?.slice(0, 2000), profileRef, cardId: optStr(args.card_id ?? args.cardId),
+        });
+      }
+      const snapshotMode = optStr(args.snapshot_mode ?? args.snapshotMode);
+      const res = await pool.execute(ownerId, compact({
+        tool: "browser" as const, action, profileRef, url: optStr(args.url), ref: optStr(args.ref),
+        text: typeof args.text === "string" ? args.text : undefined, direction: optStr(args.direction),
+        amount: optNum(args.amount), timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs),
+        returnSnapshot: typeof args.snapshot === "boolean" ? args.snapshot : undefined,
+        mode: action === "snapshot" ? snapshotMode : undefined,
+        snapshotMode: action !== "snapshot" ? snapshotMode : undefined,
+        steps, executionMode: ctx.executionMode,
+      }) as never, ctx.signal);
+      if (!ctx.readOnly && isRecord(res.data) && (res.data.handoffRequired === true || res.data.requiresHandoff === true || res.data.needsHuman === true)) {
+        return triggerHandoff("browser", ctx, {
+          reason: optStr(res.data.handoffReason ?? res.data.reason) ?? "页面需要人工完成验证或登录。",
+          url: optStr(res.data.url ?? args.url)?.slice(0, 2000), profileRef,
+        });
+      }
+      return toJson(res);
+    },
+
+    async desktop(ctx, rawArgs) {
+      const cu = reqPort(deps.computerUse, "桌面控制能力未启用。");
+      if (cu.isEnabled && !cu.isEnabled()) fail("capability_disabled", "桌面操控已关闭，请在设置中开启。");
+      const args = assertSafeObject(rawArgs, "desktop args"), action = reqStr(args.action, "action");
+      if (action === "permissions" || action === "permission-guide") fail("capability_forbidden", "系统权限须由用户在设置中检查和授权。");
+      if (ctx.readOnly && !DESKTOP_RO.has(action)) fail("capability_readonly", "当前角色只读，仅允许执行桌面只读观察操作。");
+      if (action === "handoff") {
+        return triggerHandoff("desktop", ctx, {
+          reason: reqStr(args.reason, "reason").slice(0, 400),
+          app: optStr(args.app)?.slice(0, 200), cardId: optStr(args.card_id ?? args.cardId),
+        });
+      }
+      const envId = ctx.envId ?? cu.defaultEnvId?.() ?? deps.defaultEnvId?.();
+      if (!envId) fail("capability_unavailable", "桌面控制缺少可用设备 envId。");
+      const request = compact({
+        tool: "desktop" as const, action,
+        sessionId: action === "status" ? undefined : (ctx.desktopSessionId ?? desktopSessionId(ctx)),
+        app: optStr(args.app), ref: optStr(args.ref),
+        text: typeof args.text === "string" ? args.text : undefined,
+        direction: optStr(args.direction), amount: optNum(args.amount),
+        timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs), executionMode: ctx.executionMode,
+      });
+      if (!P.isComputerUseRequest(request)) fail("invalid_arguments", "桌面操作参数无效。");
+      return toJson({ envId, ...(await cu.execute(envId, request, ctx.signal)) });
+    },
+
+    async android(ctx, rawArgs) {
+      const port = reqPort(deps.android, "Android 设备控制未启用。");
+      const args = assertSafeObject(rawArgs, "android args"), action = reqStr(args.action, "action");
+      const granted = [...new Set(ctx.androidDeviceIds ?? (await port.grantedDeviceIds?.(ctx)) ?? [])];
+      if (action === "list_devices") {
+        return port.listDevices ? toJson(await port.listDevices(ctx)) : toJson({ devices: granted.map((id) => ({ id })) });
+      }
+      if (!ANDROID_ACT_SET.has(action)) fail("invalid_arguments", `不支持的 Android 操作 '${action}'。`);
+      const act = action as P.AndroidAction, requested = optStr(args.device_id ?? args.deviceId);
+      const restricted = Boolean(ctx.ticketId || ctx.androidDeviceIds !== undefined);
+      if (restricted && !granted.length) fail("android_grant_denied", "当前任务未获准访问任何 Android 设备。");
+      const deviceId = requested ?? (granted.length === 1 ? granted[0] : undefined);
+      if (!deviceId || ((restricted || granted.length > 0) && !granted.includes(deviceId))) {
+        fail("android_grant_denied", "只能操作已获准的 Android 设备；多设备场景请指定 device_id。");
+      }
+      const actionArgs = mergeAndroidArgs(act, args);
+      if (!P.isAndroidArgs(act, actionArgs)) fail("invalid_arguments", "Android 操作参数无效。");
+      if (ctx.readOnly && P.androidOperationPolicy(act, actionArgs).mutating) {
+        fail("capability_readonly", "当前角色只读，不能执行此手机修改操作。");
+      }
+      const cid = ctx.conversationId ?? 0, tid = ctx.ticketId ?? `main:${cid}`, runEpoch = ctx.runEpoch ?? 1;
+      const req: P.AndroidRequest = {
+        version: 1, hubId: port.hubId(), deviceId, ticketId: tid, conversationId: cid, runEpoch,
+        operationId: `android-${sha([tid, cid, runEpoch, ctx.callId ?? randomUUID(), act, deviceId])}`,
+        action: act, args: actionArgs, deadline: Date.now() + 120_000,
+      };
+      if (!P.isAndroidRequest(req)) fail("invalid_arguments", "Android 请求构建失败。");
+      const res = await port.execute(deviceId, req, ctx.signal);
+      const resolved = res.status === "completed" && port.resolveAssets
+        ? await port.resolveAssets({ ctx, deviceId, stageForUser: act === "screen" && args.stage_for_user === true }, res)
+        : undefined;
+      return toJson(compact({ deviceId, ...res, stagedAssets: resolved?.stagedAssets?.length ? resolved.stagedAssets : undefined }));
+    },
+
+    async skill(ctx, rawArgs) {
+      const skills = reqPort(deps.skills, "Skill 服务未启用。");
+      const args = assertSafeObject(rawArgs, "skill args"), action = reqStr(args.action, "action");
+      const audience: P.SkillAudience = ctx.audience ?? (ctx.ticketId ? "worker" : "chat");
+      if (action === "list") {
+        const snap = await skills.snapshot();
+        const items = ctx.ticketId && skills.catalog
+          ? await skills.catalog(audience, ctx.skillRuntime as never)
+          : ctx.ticketId ? snap.skills.filter((s) => s.enabled && s.audiences.includes(audience)) : snap.skills;
+        const scopeFilter = optStr(args.scope);
+        return toJson({ revision: snap.revision, skills: scopeFilter ? items.filter((s) => s.scope === scopeFilter) : items });
+      }
+      if (action === "read") {
+        const id = reqStr(args.id, "id"), resource = optStr(args.resource) ?? "SKILL.md", version = optStr(args.version);
+        const content = await skills.read(id, resource, audience, version, ctx.skillRuntime as never);
+        const resources = skills.resources && resource === "SKILL.md"
+          ? await skills.resources(id, audience, version, ctx.skillRuntime as never).catch(() => undefined) : undefined;
+        return toJson(compact({ id, resource, version, content, resources }));
+      }
+      if (action === "inspect") {
+        const id = reqStr(args.id, "id"), version = optStr(args.version);
+        const skill = skills.describe
+          ? await skills.describe(id, audience, version, ctx.skillRuntime as never)
+          : (await skills.snapshot()).skills.find((s) => s.id === id);
+        if (!skill) fail("skill_not_found", `Skill '${id}' 不存在。`);
+        const resources = skills.resources ? await skills.resources(id, audience, version, ctx.skillRuntime as never) : undefined;
+        return toJson(compact({ skill, resources }));
+      }
+      if (action === "list_bundles" || action === "materialize") {
+        const id = optStr(args.id);
+        if (action === "materialize" && deps.materializeSkill) return toJson(await deps.materializeSkill(ctx, compact({ id })));
+        const bundles: ProjectableSkillBundle[] = skills.listProjectableSkillBundles ? await skills.listProjectableSkillBundles() : [];
+        if (action === "materialize" && id) {
+          const content = await skills.read(id, "SKILL.md", audience, optStr(args.version), ctx.skillRuntime as never);
+          return toJson({ id, bundle: bundles.find((b) => b.id === id) ?? null, content });
+        }
+        return toJson({ bundles: id ? bundles.filter((b) => b.id === id) : bundles });
+      }
+      if (SKILL_MGMT_ACTIONS.has(action)) {
+        if (ctx.ticketId || ctx.readOnly) fail("capability_forbidden", "仅主对话可以管理 Skill。");
+        const manage = reqPort(skills.manage, "Skill 管理接口未启用。");
+        return toJson(await manage(compact({
+          action: action as "import" | "enable" | "disable" | "update" | "remove" | "rollback",
+          id: optStr(args.id), source: optStr(args.source),
+          audiences: optStrArr(args.audiences) as P.SkillAudience[] | undefined,
+          expectedRevision: optNum(args.expected_revision ?? args.expectedRevision),
+          commandId: optStr(args.command_id) ?? ctx.callId ?? randomUUID(),
+        })));
+      }
+      fail("invalid_arguments", `不支持的 skill 操作 '${action}'。`);
+    },
+
+    async web(ctx, rawArgs) {
+      const search = reqPort(deps.search, "Web 搜索与网页读取服务未启用。");
+      const args = assertSafeObject(rawArgs, "web args"), action = reqStr(args.action, "action");
+      if (action === "search") {
+        return toJson(await search.search(compact({
+          query: reqStr(args.query, "query"), maxResults: optNum(args.max_results ?? args.maxResults),
+          includeDomains: optStrArr(args.include_domains ?? args.includeDomains),
+          excludeDomains: optStrArr(args.exclude_domains ?? args.excludeDomains),
+          timeRange: optStr(args.time_range ?? args.timeRange) as P.WebSearchInput["timeRange"],
+        }), ctx.signal));
+      }
+      if (action === "fetch") {
+        const allowPrivateNetwork = deps.allowPrivateWebFetch?.(ctx) ?? (ctx.executionMode === "trusted");
+        const parsed = validatePublicWebUrl(reqStr(args.url, "url"), { allowPrivateNetwork });
+        return toJson(await search.fetch(parsed.href, ctx.signal, { allowPrivateNetwork }));
+      }
+      fail("invalid_arguments", `不支持的 web 操作 '${action}'。`);
+    },
+
+    async present(ctx, rawArgs) {
+      const handler = reqPort(deps.presentation, "演示与媒体生成能力未启用。");
+      const args = assertSafeObject(rawArgs, "present args"), action = reqStr(args.action, "action");
+      if (!Object.hasOwn(PRESENT_METHOD_MAP, action)) fail("invalid_arguments", `不支持的 present 操作 '${action}'。`);
+      const act = action as PresentAction;
+      if (typeof handler === "function") return toJson(await handler(ctx, act, args));
+      const specific = handler[PRESENT_METHOD_MAP[act]] as ((c: CapabilityCallContext, a: Record<string, unknown>) => Promise<unknown>) | undefined;
+      if (specific) return toJson(await specific.call(handler, ctx, args));
+      if (handler.handle) return toJson(await handler.handle(ctx, act, args));
+      fail("capability_unavailable", `演示/媒体能力 '${act}' 未启用。`);
+    },
+
+    async livingSummary(ctx, rawArgs) {
+      const args = assertSafeObject(rawArgs, "livingSummary args"), action = optStr(args.action) ?? "read";
+      const scope: LivingSummaryReadInput["scope"] = ctx.ticketId ? (ctx.projectId ? "worker_project" : "worker_ephemeral") : "main";
+      const target: LivingSummaryReadInput = compact({
+        scope, projectId: ctx.projectId, ticketId: ctx.ticketId, conversationId: ctx.conversationId,
+      });
+      if (action === "read") {
+        const readFn = reqPort(deps.readLivingSummary, "Living Summary 读取端口未启用。");
+        return toJson(compact({ scope, projectId: ctx.projectId, summary: (await readFn(target)) ?? "" }));
+      }
+      if (action === "update" || action === "append") {
+        if (ctx.readOnly || !deps.writeLivingSummary) {
+          fail("living_summary_readonly", "Living Summary 在当前上下文为只读，请通过 kulo_task_report 的 proposed_facts 字段提交新事实。");
+        }
+        return toJson(await deps.writeLivingSummary(compact({
+          ...target, action: action as "update" | "append", summary: reqStr(args.summary, "summary"), section: optStr(args.section),
+        })));
+      }
+      fail("invalid_arguments", `不支持的 livingSummary 操作 '${action}'。`);
+    },
+  };
+}

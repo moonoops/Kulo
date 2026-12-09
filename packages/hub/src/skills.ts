@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-durable";
-import type { SkillAudience, SkillRecord, SkillSnapshot } from "@kulo/protocol";
+import type { ExternalAgentKind, SkillAudience, SkillRecord, SkillSnapshot } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
@@ -14,9 +14,9 @@ import {
 } from "./capability-helpers.js";
 import {
   COMPUTER_ONLY_SKILLS, SKILL_AUDIENCES, SkillRuntimeError, detectReactWorkspace, isSkillApplicable,
-  loadSkillPresets, parseSkillAudiences, parseSkillFrontmatter, readEnvBinaryFile, readEnvDirPages,
+  loadSkillPresets, mergeSyncedAgentKinds, parseSkillAudiences, parseSkillFrontmatter, readEnvBinaryFile, readEnvDirPages,
   sameFileInfo, stageProjectSkillSource,
-  type SkillPreset, type SkillPresetCondition, type SkillRuntimeContext, type StageProjectSkillOptions,
+  type ProjectableSkillBundle, type SkillPreset, type SkillPresetCondition, type SkillRuntimeContext, type StageProjectSkillOptions,
 } from "./skill-runtime.js";
 import {
   SKILL_SENSITIVE, SkillSourceError, installSkillSource, parseSkillSource, walkSkillTree, type SkillSourceSpec,
@@ -24,7 +24,7 @@ import {
 
 export {
   SkillRuntimeError, SkillSourceError, detectReactWorkspace, readEnvBinaryFile, readEnvDirPages,
-  sameFileInfo, stageProjectSkillSource, type SkillRuntimeContext, type StageProjectSkillOptions,
+  sameFileInfo, stageProjectSkillSource, type ProjectableSkillBundle, type SkillRuntimeContext, type StageProjectSkillOptions,
 };
 
 const BUILTINS = ["genui-cards", "interactive-html"] as const;
@@ -387,6 +387,51 @@ export class KuloSkills {
       revision: s?.revision ?? 0,
       skills: vals(s?.skills).filter((e) => !e.removed && !this.#isHidden(e.record)).map((e) => clone(e.record)).sort(sortSkills),
     };
+  }
+  /** Lists enabled non-system, non-removed skills whose verified snapshot directory exists on disk. */
+  async listProjectableSkillBundles(): Promise<ProjectableSkillBundle[]> {
+    const s = await this.#state();
+    const bundles: ProjectableSkillBundle[] = [];
+    const candidates = vals(s?.skills)
+      .filter((e) => !e.removed && e.record.enabled && !this.#isHidden(e.record) && !(SYSTEM_GUIDES as readonly string[]).includes(e.record.id))
+      .sort((a, b) => sortSkills(a.record, b.record));
+    for (const entry of candidates) {
+      const { id, name, description, version } = entry.record;
+      const ver = own(entry.versions, version);
+      if (!ver) continue;
+      try {
+        const sourceDir = this.#dir(id, version);
+        if (!this.#verifiedSnapshot(id, version, ver.files)) continue;
+        bundles.push({ id, name, description, sourceDir, digest: version });
+      } catch {
+        continue;
+      }
+    }
+    return bundles;
+  }
+  /** Merges external agent kinds into `SkillRecord.syncedAgents` for the given skill IDs. */
+  async recordSyncedAgents(skillIds: readonly string[], agentKinds: readonly ExternalAgentKind[]): Promise<void> {
+    const ids = [...new Set(skillIds.filter((id) => typeof id === "string" && id.trim().length > 0))];
+    if (!ids.length || !agentKinds.length) return;
+    const validKinds = mergeSyncedAgentKinds(undefined, agentKinds) as ExternalAgentKind[];
+    if (!validKinds.length) return;
+    await this.#serial(async () => {
+      let changed = false;
+      await this.#commit((s) => {
+        const now = Date.now();
+        for (const id of ids) {
+          const st = own(s.skills, id);
+          if (!st || st.removed) continue;
+          const next = mergeSyncedAgentKinds(st.record.syncedAgents, validKinds);
+          const prev = st.record.syncedAgents ?? [];
+          if (next.length === prev.length && next.every((k, i) => k === prev[i])) continue;
+          st.record.syncedAgents = next;
+          st.record.updatedAt = now;
+          changed = true;
+        }
+      });
+      if (changed) await this.#o.onChanged?.();
+    });
   }
   async runtimeRequirements(audience: SkillAudience, id?: string) {
     chkAud(audience);
