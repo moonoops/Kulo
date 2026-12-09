@@ -3,6 +3,7 @@ import type { Harness } from "@earendil-works/pi-durable";
 import { SharedBrowserPool, type EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { KuloStateDoc } from "../state.js";
+import { resolveAndroidToolAssets, resolveValidatedAndroidInput } from "../android-delivery.js";
 import type { AmbientModelService } from "../ambient-model-service.js";
 import { arbitrateCapabilities } from "../capability-arbitrator.js";
 import { createCapabilityKernel, type CapabilityCallContext, type CapabilityKernel } from "../capability-kernel.js";
@@ -12,6 +13,7 @@ import { executeHindsightTool, isSafeMemoryText } from "../hindsight.js";
 import type { HubComputerController } from "../hub-computer-controller.js";
 import type { HubConnectionsBridge } from "../hub-connections-bridge.js";
 import type { LiveSettingsStore } from "../hub-kernel-ports.js";
+import type { HubMediaDelivery } from "../hub-media-delivery.js";
 import type { HubMemoryRuntime } from "../hub-memory-runtime.js";
 import { LivingSummaryService } from "../living-summary.js";
 import type { MainBrainCapabilitiesDeps, MainBrainCapabilitySource } from "../main-brain-tools.js";
@@ -24,7 +26,7 @@ import { computerUseSessionId } from "../tools-computer-use.js";
 import type { KuloUiCards } from "../ui-cards.js";
 import type { KuloUploadStore } from "../uploads.js";
 import type { KuloVoiceService } from "../voice-service.js";
-import { compact } from "./validation.js";
+import { compact, isRecord } from "./validation.js";
 
 export interface HubCapabilityAssemblyDeps {
   stateDir: string;
@@ -44,6 +46,7 @@ export interface HubCapabilityAssemblyDeps {
   mediaJobs: KuloMediaJobs;
   appleHealth: AppleHealthService;
   connectionsBridge: HubConnectionsBridge;
+  mediaDelivery?: Pick<HubMediaDelivery, "mediaSource" | "validateMediaInput" | "stageWorkerArtifact">;
   getAndroidHubId: () => string;
   getMainBrainPosture?: () => P.MainBrainPosture | undefined;
   redact: (text: string) => string;
@@ -88,6 +91,7 @@ function capCtxFromWorker(
 ): CapabilityCallContext {
   return compact({
     scope: "worker" as const, conversationId: t?.originConversationId ?? t?.workerConversationId,
+    workerConversationId: t?.workerConversationId,
     topicId: t?.originTopicId, ticketId: s.taskId, taskId: s.taskId, runId: s.runId, runEpoch: s.runEpoch,
     envId: t?.inheritedBrowserSession?.envId ?? s.envId, projectId: t?.projectId,
     readOnly: t ? P.isEffectiveExternalReadOnly(t) : true,
@@ -145,6 +149,14 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     .filter((e) => P.hasAndroidNativeCapability(e) && e.online && e.android?.enabled !== false && !e.android?.paused)
     .map((e) => e.id);
 
+  const assertAndroidActive = async (ctx: CapabilityCallContext) => {
+    if (!ctx.ticketId || ctx.runEpoch === undefined) return;
+    const t = (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[ctx.ticketId];
+    if (!t || t.status !== "running" || t.runEpoch !== ctx.runEpoch) {
+      throw new Error("Android 操作对应的任务执行资格已失效。");
+    }
+  };
+
   const capKernel = createCapabilityKernel({
     browserPool: sharedBrowserPool,
     resolveBrowserPool: (ctx) => poolForEnv(ctx.envId),
@@ -201,6 +213,65 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         id: e.id, name: e.name, online: e.online, paused: Boolean(e.android?.paused), grants: e.android?.grants ?? [],
       })),
       grantedDeviceIds: (ctx) => ctx.androidDeviceIds ?? listOnlineAndroids(),
+      resolveInput: ({ ctx, deviceId }, action, args) => {
+        if (!d.mediaDelivery) throw new Error("音频附件需要当前Hub验证资源归属，不能直接访问文件路径。");
+        return resolveValidatedAndroidInput(
+          {
+            uploads: d.uploads,
+            mediaSource: (cid) => d.mediaDelivery!.mediaSource(cid),
+            validateMediaInput: (id, src) => d.mediaDelivery!.validateMediaInput(id, src),
+          },
+          {
+            ticketId: ctx.ticketId,
+            conversationId: ctx.ticketId ? (ctx.workerConversationId ?? ctx.conversationId ?? 0) : (ctx.conversationId ?? 0),
+            runEpoch: ctx.runEpoch,
+            deviceId,
+            assertActive: () => assertAndroidActive(ctx),
+          },
+          action,
+          args,
+        );
+      },
+      resolveAssets: async ({ ctx, deviceId, stageForUser }, res) => {
+        if (ctx.ticketId && ctx.runEpoch !== undefined && d.mediaDelivery) {
+          const resolved = await resolveAndroidToolAssets(
+            {
+              uploads: d.uploads,
+              snapshotState: () => d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT),
+              stageWorkerArtifact: (att, src, callId) => d.mediaDelivery!.stageWorkerArtifact(att, src, callId),
+            },
+            {
+              ticketId: ctx.ticketId,
+              conversationId: ctx.workerConversationId ?? ctx.conversationId ?? 0,
+              runEpoch: ctx.runEpoch,
+              deviceIds: ctx.androidDeviceIds ?? [],
+              readOnly: Boolean(ctx.readOnly),
+              deviceId,
+              supportsImages: false,
+              stageForUser,
+              assertActive: () => assertAndroidActive(ctx),
+            },
+            res,
+          );
+          return { stagedAssets: resolved.stagedAssets };
+        }
+        if (isRecord(res.data)) {
+          const assets = [
+            ...(res.data.attachment ? [res.data.attachment] : []),
+            ...(Array.isArray(res.data.attachments) ? res.data.attachments : []),
+          ];
+          if (assets.length > 8) throw new Error("手机返回的资源数量过多。");
+          for (const a of assets) {
+            if (!isRecord(a) || typeof a.id !== "string") throw new Error("手机资源引用无效。");
+            const loaded = d.uploads.getUpload(a.id);
+            if (!loaded || loaded.record.ownerId !== deviceId) throw new Error("手机资源不属于本次操作的目标设备。");
+            if (ctx.conversationId !== undefined) {
+              d.uploads.bindAttachments([a.id], `conversation:${ctx.conversationId}`, loaded.record.ownerId);
+            }
+          }
+        }
+        return { stagedAssets: [] };
+      },
     },
     skills: d.skills, search: d.search,
     allowPrivateWebFetch: () => d.settingsStore.getExecutionTrustMode() === "trusted",

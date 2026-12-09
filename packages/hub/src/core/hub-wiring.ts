@@ -653,7 +653,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const capAssembly = createHubCapabilityAssembly({
     stateDir: config.stateDir, harness, envManager: em, computer, settingsStore: ss, ambientModel,
     memoryRuntime: mr, getEffectiveMemoryConfig: effMem, personality, skills, search, uploads, uiCards,
-    voice, mediaJobs, appleHealth, connectionsBridge, getAndroidHubId: () => _rt.androidHubId, redact,
+    voice, mediaJobs, appleHealth, connectionsBridge, mediaDelivery, getAndroidHubId: () => _rt.androidHubId, redact,
   });
   _rt.capAssembly = capAssembly;
   const externalClientAdmin = new ExternalClientAdminService({

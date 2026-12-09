@@ -20,7 +20,7 @@ const PRESENT_METHOD_MAP = {
 export type PresentAction = keyof typeof PRESENT_METHOD_MAP;
 
 export interface CapabilityCallContext {
-  scope?: "main" | "worker"; conversationId?: number; topicId?: string; ticketId?: string;
+  scope?: "main" | "worker"; conversationId?: number; workerConversationId?: number; topicId?: string; ticketId?: string;
   taskId?: string; runId?: string; runEpoch?: number; envId?: string; projectId?: string;
   readOnly?: boolean; ownerId?: string; audience?: P.SkillAudience; androidDeviceIds?: readonly string[];
   executionMode?: P.ExecutionTrustMode; signal?: AbortSignal; callId?: string; desktopSessionId?: string;
@@ -46,6 +46,11 @@ export interface AndroidCapabilityPort {
   execute(deviceId: string, request: P.AndroidRequest, signal?: AbortSignal): Promise<P.AndroidResult>;
   listDevices?: (ctx: CapabilityCallContext) => Promise<unknown> | unknown;
   grantedDeviceIds?: (ctx: CapabilityCallContext) => Promise<readonly string[]> | readonly string[];
+  resolveInput?: (
+    scope: { ctx: CapabilityCallContext; deviceId: string },
+    action: P.AndroidAction,
+    args: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>;
   resolveAssets?: (
     scope: { ctx: CapabilityCallContext; deviceId: string; stageForUser?: boolean }, result: P.AndroidResult,
   ) => Promise<{ stagedAssets?: Array<{ id: string; name: string; mimeType: string }> }>
@@ -305,12 +310,18 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       if (!deviceId || ((restricted || granted.length > 0) && !granted.includes(deviceId))) {
         fail("android_grant_denied", "只能操作已获准的 Android 设备；多设备场景请指定 device_id。");
       }
-      const actionArgs = mergeAndroidArgs(act, args);
+      let actionArgs = mergeAndroidArgs(act, args);
       if (!P.isAndroidArgs(act, actionArgs)) fail("invalid_arguments", "Android 操作参数无效。");
       if (ctx.readOnly && P.androidOperationPolicy(act, actionArgs).mutating) {
         fail("capability_readonly", "当前角色只读，不能执行此手机修改操作。");
       }
-      const cid = ctx.conversationId ?? 0, tid = ctx.ticketId ?? `main:${cid}`, runEpoch = ctx.runEpoch ?? 1;
+      if (act === "audio_transcribe" && (actionArgs.audioRef !== undefined || actionArgs.filePath !== undefined)) {
+        if (!port.resolveInput) fail("capability_unavailable", "音频附件需要当前Hub验证资源归属，不能直接访问文件路径。");
+        actionArgs = await port.resolveInput({ ctx, deviceId }, act, actionArgs);
+        if (!P.isAndroidArgs(act, actionArgs)) fail("invalid_arguments", "音频附件引用无效。");
+      }
+      const cid = ctx.ticketId ? (ctx.workerConversationId ?? ctx.conversationId ?? 0) : (ctx.conversationId ?? 0);
+      const tid = ctx.ticketId ?? `main:${cid}`, runEpoch = ctx.runEpoch ?? 1;
       const req: P.AndroidRequest = {
         version: 1, hubId: port.hubId(), deviceId, ticketId: tid, conversationId: cid, runEpoch,
         operationId: `android-${sha([tid, cid, runEpoch, ctx.callId ?? randomUUID(), act, deviceId])}`,

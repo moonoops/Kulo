@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
@@ -7,6 +6,7 @@ import {
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import * as AC from "../action-confirmations.js";
+import { resolveValidatedAndroidInput } from "../android-delivery.js";
 import { LARK_BUNDLES } from "../assistant-state.js";
 import { submitAutomaticChatInputWithMeta } from "../chat-control.js";
 import { isHomeAssistantPreDispatchError, sanitizeServiceData } from "../connectors/home-assistant.js";
@@ -483,34 +483,16 @@ export async function prepareWorkerCollaborationContext(rt: HubRuntime, tk: Read
 }
 
 export async function resolveAndroidInput(rt: HubRuntime, scope: AndroidToolScope & { deviceId: string }, action: P.AndroidAction, args: Record<string, unknown>) {
-  if (action !== "audio_transcribe" || (args.audioRef === undefined && args.filePath === undefined)) return args;
-  if (args.captureId !== undefined) throw new Error("文件转写和实时录音引用不能同时提供。");
-  const ids = new Set<string>();
-  const addRef = (v: unknown) => {
-    if (typeof v !== "string") throw new Error("音频附件引用无效。");
-    const id = v.startsWith("kulo-asset:") ? v.slice(11) : v.startsWith("/api/uploads/") ? v.slice(13) : v;
-    if (!/^att_[a-z0-9_]{6,48}$/.test(id)) throw new Error("只能使用当前任务的Hub音频附件，不能访问文件路径或外部URL。");
-    ids.add(id);
-  };
-  const ref = asRecord(args.audioRef);
-  for (const item of [ref, asRecord(ref?.asset)]) {
-    if (!item) continue;
-    ["id", "resourceId", "attachmentId", "uri", "url"].filter((k) => item[k] !== undefined).forEach((k) => addRef(item[k]));
-  }
-  if (args.filePath !== undefined) addRef(args.filePath);
-  if (ids.size !== 1) throw new Error("需要一个明确且一致的音频附件引用。");
-  const id = [...ids][0]!;
-  await scope.assertActive();
-  const src = await rt.mediaSource(scope.conversationId);
-  if (src.ticketId !== scope.ticketId || src.runEpoch !== scope.runEpoch) throw new Error("音频附件所属任务已失效。");
-  await rt._rt.mediaDelivery.validateMediaInput(id, src);
-  const loaded = rt.uploads.getUpload(id);
-  if (!loaded || loaded.record.kind !== "audio") throw new Error("只能转写当前任务有权访问的音频附件。");
-  const rec = loaded.record, uri = `/api/uploads/${id}`;
-  const sha256 = rec.sha256 ?? createHash("sha256").update(rt.uploads.readUploadBytes(loaded)).digest("hex");
-  const { filePath: _p, audioRef: _r, ...rest } = args;
-  await scope.assertActive();
-  return { ...rest, audioRef: { id, resourceId: id, uri, url: uri, name: rec.name, mimeType: rec.mimeType, bytes: rec.size, size: rec.size, kind: rec.kind, sha256 } };
+  return resolveValidatedAndroidInput(
+    {
+      uploads: rt.uploads,
+      mediaSource: (cid) => rt.mediaSource(cid),
+      validateMediaInput: (id, src) => rt._rt.mediaDelivery.validateMediaInput(id, src),
+    },
+    scope,
+    action,
+    args,
+  );
 }
 
 export async function canReviewRelationship(rt: HubRuntime): Promise<boolean> {
