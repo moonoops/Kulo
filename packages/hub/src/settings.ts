@@ -541,7 +541,9 @@ function updateModelBlock(doc: KuloDurableSettings, val: Record<string, unknown>
     doc.model.thinkingLevel = sel?.thinkingLevels?.find((o) => o.value === "off")?.id ?? sel?.thinkingLevels?.[0]?.id ?? "off";
   }
   if (SR.cleanupRemovedRoleModels(doc.roles, prev, doc.model) || SR.normalizeRoleThinkingSelections(doc.roles, doc.model)) doc.revisions.roles += 1;
-  return mainBrain ? `更新主对话模型（Antigravity/${mainBrain.modelId}）` : `更新模型配置（${defaultProvider ? `${defaultProvider}/` : ""}${defaultModel || "未选择模型"}）`;
+  const mainBrainKind = mainBrain ? P.parseMainBrainProviderId(mainBrain.provider) : undefined;
+  const mainBrainLabel = (mainBrainKind && P.EXTERNAL_CLIENT_KIND_LABELS[mainBrainKind]) || mainBrain?.provider || "MainBrain";
+  return mainBrain ? `更新主对话模型（${mainBrainLabel}/${mainBrain.modelId}）` : `更新模型配置（${defaultProvider ? `${defaultProvider}/` : ""}${defaultModel || "未选择模型"}）`;
 }
 
 function updateMemoryBlock(doc: KuloDurableSettings, val: Record<string, unknown>): string {
