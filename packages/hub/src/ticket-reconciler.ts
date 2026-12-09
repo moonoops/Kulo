@@ -590,14 +590,15 @@ export class TicketExternalRuntime {
         for (let cur: Readonly<P.TicketRecord> | undefined = parent; cur?.parentTicketId; cur = st?.tickets[cur.parentTicketId]) {
           if (++depth >= 3) throw new Error("协作层级已达到上限，请交回主 Agent 调度。");
         }
-        const child = await d.ports.dispatchTicket({
+        const child = await d.ports.dispatchTicket(compact({
           commandId: `external-child:${sha256Hex(`${parent.id}:${scope.runEpoch}:${req.requestId}`)}`,
           title: req.goal.slice(0, 40), goal: req.goal, scope: parent.scope, acceptance: req.acceptance ?? parent.acceptance,
-          role: req.agentId, envId: parent.envId, projectId: parent.projectId, workspaceDir: parent.workspaceDir,
+          role: req.agentId, envId: parent.envId, executionDomain: parent.executionDomain, androidDeviceIds: parent.androidDeviceIds,
+          projectId: parent.projectId, workspaceDir: parent.workspaceDir,
           connectionIds: parent.connectionIds, originConversationId: parent.originConversationId, parentTicketId: parent.id,
-          collabMode: "async_report",
+          collabMode: "async_report" as const,
           parentExternalRequest: { runId: scope.runId, runEpoch: scope.runEpoch, requestId: req.requestId, fingerprint: req.fingerprint },
-        }, BG);
+        }), BG);
         const childRole = cfg.roles[req.agentId];
         const requiresParentYield = (!parent.readOnly && (Boolean(childRole?.external) || !childRole?.readOnly))
           || (st?.slots.holders.length ?? 0) >= cfg.executor.maxConcurrentWorkers;
@@ -649,14 +650,15 @@ export class TicketExternalRuntime {
             throw new ExternalAgentToolError("collab_cycle_detected", "检测到循环协作调用，请直接完成本任务或请求其他智能体。");
           }
           if (d.capabilities?.collabCall) return d.capabilities.collabCall(scope, req);
-          return d.ports.dispatchTicket({
+          return d.ports.dispatchTicket(compact({
             commandId: `external-collab:${sha256Hex(`${parent.id}:${scope.runEpoch}:${req.requestId}`)}`,
             title: req.goal.slice(0, 40), goal: req.goal, scope: parent.scope, acceptance: req.acceptance ?? parent.acceptance,
-            role: req.agentId, envId: parent.envId, projectId: parent.projectId, workspaceDir: parent.workspaceDir,
+            role: req.agentId, envId: parent.envId, executionDomain: parent.executionDomain, androidDeviceIds: parent.androidDeviceIds,
+            projectId: parent.projectId, workspaceDir: parent.workspaceDir,
             connectionIds: parent.connectionIds, originConversationId: parent.originConversationId, parentTicketId: parent.id,
-            collabMode: req.mode === "sync" ? "sync_wait" : "async_report",
+            collabMode: req.mode === "sync" ? ("sync_wait" as const) : ("async_report" as const),
             parentExternalRequest: { runId: scope.runId, runEpoch: scope.runEpoch, requestId: req.requestId, fingerprint: req.fingerprint },
-          }, BG);
+          }), BG);
         });
       },
       redact: this.#redact,

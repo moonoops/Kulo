@@ -377,6 +377,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     const hints = DEFAULT_HINTS_BY_KIND[kind];
     const flags = getCapabilityFlags(), mem = d.getEffectiveMemoryConfig();
     const role = d.settingsStore.getRoles()[ticket.role];
+    const isAndroidDomain = ticket.executionDomain === "android";
     return arbitrateCapabilities({
       kind, posture: P.mainBrainPostureForKind(kind),
       scope: ticket.projectId ? "worker_project" : "worker_ephemeral",
@@ -384,7 +385,8 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       nativeBrowser: ticket.inheritedBrowserSession ? false : hints?.nativeBrowser,
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
-        browserEnabled: flags.browserPoolEnabled, desktopEnabled: flags.desktopEnabled,
+        browserEnabled: !isAndroidDomain && flags.browserPoolEnabled,
+        desktopEnabled: !isAndroidDomain && flags.desktopEnabled,
         androidOnline: Boolean(ticket.androidDeviceIds?.length || flags.androidAvailable),
         memoryEnabled: Boolean(mem.enabled || d.memoryRuntime.builtinMemory.isSharedEffectiveActive()),
         hasConnections: Boolean(ticket.connectionIds?.length),
