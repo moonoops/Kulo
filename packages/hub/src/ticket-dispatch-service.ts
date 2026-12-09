@@ -291,9 +291,14 @@ export class TicketDispatchService {
     const defWrite: P.ExternalWorkspaceMode = targetTrust === "trusted" ? "direct" : "staged";
     const extWs: P.ExternalWorkspaceMode | undefined = !proj ? undefined : reqRO ? "read_only" : p.workspaceMode ?? defWrite;
     const effExecMode = P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: targetDesc, isLocal: targetIsLocal });
+    const extClientModels = clients?.[nonEmpty(rolePreset?.externalClientId) || P.externalClientConnectionId(extBind)]?.models ?? [];
+    const resolvedExtModelId = nonEmpty(rolePreset?.modelId)
+      ?? (extBind.kind === "codex"
+        ? (extClientModels.find((m) => m.isDefault)?.id ?? extClientModels[0]?.id)
+        : undefined);
     let nativeThinking: string | undefined;
     if (rolePreset) {
-      const models = clients?.[nonEmpty(rolePreset.externalClientId) || P.externalClientConnectionId(extBind)]?.models ?? [];
+      const models = extClientModels;
       const expId = nonEmpty(rolePreset.modelId);
       const tModel = expId ? models.find((m) => m.id === expId) : models.find((m) => m.isDefault);
       const pol = P.resolveExternalModelEffortPolicy(tModel, extBind.kind, models);
@@ -487,7 +492,7 @@ export class TicketDispatchService {
         collabDepth, collabAncestors, collabMode,
         externalExecution: compact({
           binding: cloneDurable(extBind), workspaceMode: extWs, effectiveReadOnly: reqRO ? true : undefined,
-          modelId: nonEmpty(rolePreset?.modelId), thinkingLevel: nativeThinking && nativeThinking !== "auto" ? nativeThinking : undefined,
+          modelId: resolvedExtModelId, thinkingLevel: nativeThinking && nativeThinking !== "auto" ? nativeThinking : undefined,
           serviceTier: nonEmpty(rolePreset?.serviceTier), instructions: rolePreset?.prompt?.trim() ?? "", allowSubagents: Boolean(rolePreset?.allowSubagents),
         }),
         status: executeAt === undefined ? "queued" : "waiting", envId: targetEnvId, envBinding,

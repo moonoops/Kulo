@@ -734,4 +734,103 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
       }
     }
   }, 120_000);
+
+  it("4. Resolves Codex advertised isDefault model on quickConnect/dispatch and maps roundtrip failures to HTTP 409", async () => {
+    const dir = useTempDir("kulo-020-codex-reg-");
+    const scripted = createScriptedModels({ orchestrator: ["ok"] });
+    const hub = await openTestHub({
+      models: scripted.models,
+      config: {
+        stateDir: j(dir, "state"), identityDir: j(dir, "id"), authToken: HUB_TEST_ADMIN_TOKEN,
+        enableLocalEnv: true, localEnvRoot: j(dir, "ws"), watchdogMinutes: 0, memory: { enabled: false },
+        model: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" },
+      },
+    });
+    const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0, enableMcpAppSandboxProxy: false });
+    registerCleanup(async () => {
+      await server.close();
+      await hub.close();
+    });
+    const api = createHubApiClient(server.url, HUB_TEST_ADMIN_TOKEN);
+    const localEnvId = hub.envManager.localEnvId;
+    const sameOrigin = { Origin: server.url };
+    const codexModels: P.ExternalAgentModelInfo[] = [
+      { id: "gpt-5.6-luna", name: "GPT-5.6-Luna" },
+      { id: "gpt-6-luna", name: "GPT-6-Luna", isDefault: true },
+    ];
+    let runBehavior: "echo" | "fail" | "throw" = "echo";
+    const capturedRunModels: Array<string | undefined> = [];
+
+    vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (_envId, req) => {
+      if (req.operation === "probe") {
+        return {
+          type: "detection",
+          detection: {
+            kind: "codex", installed: true, authenticated: true, executable: "/usr/local/bin/codex",
+            version: "0.175.0", models: codexModels,
+            capabilities: { resume: true, cancel: true, models: true, permissions: true, collaboration: true, terminalEvidence: "native" },
+          },
+        };
+      }
+      if (req.operation === "run") {
+        capturedRunModels.push(req.modelId);
+        if (runBehavior === "throw") throw new Error("codex pipe crashed");
+        const nonceMatch = req.prompt.match(/KULO_AGENT_VERIFY_[a-f0-9]{24}/);
+        const failed = runBehavior === "fail";
+        return {
+          type: "run",
+          run: {
+            runId: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: "codex",
+            state: failed ? "failed" : "completed", text: failed ? "" : (nonceMatch?.[0] ?? ""),
+            error: failed ? "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account." : undefined,
+            permissions: [],
+          },
+        };
+      }
+      return { type: "closed", runId: "verify" };
+    });
+
+    const okRes = await api.post<P.ExternalAgentQuickConnectResult>("/api/external-clients/connect", {
+      clientId: "codex-win", commandId: "codex-ok-1", kind: "codex", envId: localEnvId, runTest: true,
+    }, { headers: sameOrigin });
+    expect(okRes.status, JSON.stringify(okRes.data)).toBe(200);
+    expect(capturedRunModels[0]).toBe("gpt-6-luna");
+
+    runBehavior = "fail";
+    const failRes = await api.post<{ error: string; code?: string }>("/api/external-clients/connect", {
+      clientId: "codex-win", commandId: "codex-fail-1", kind: "codex", envId: localEnvId, runTest: true,
+    }, { headers: sameOrigin });
+    expect(failRes.status).toBe(409);
+    expect(failRes.data.code).toBe("agent_roundtrip_failed");
+    expect(failRes.data.error).toContain("gpt-6.2-sol");
+
+    runBehavior = "throw";
+    const throwRes = await api.post<{ error: string; code?: string }>("/api/external-clients/connect", {
+      clientId: "codex-win", commandId: "codex-throw-1", kind: "codex", envId: localEnvId, runTest: true,
+    }, { headers: sameOrigin });
+    expect(throwRes.status).toBe(409);
+    expect(throwRes.data.code).toBe("agent_roundtrip_failed");
+    expect(throwRes.data.error).toContain("codex pipe crashed");
+
+    const rolesRev = okRes.data.settings.blocks.roles.revision;
+    const roleUpd = await api.post<{ settings: P.KuloSettingsView }>("/api/settings/roles", {
+      expectedRevision: rolesRev,
+      value: {
+        ...okRes.data.settings.blocks.roles.value,
+        "codex-worker": {
+          id: "codex-worker", label: "Codex Worker", whenToUse: "Run codex tasks", prompt: "Follow rules",
+          enabled: true, readOnly: false, allowSubagents: false, externalClientId: okRes.data.clientId,
+        },
+      },
+    });
+    expect(roleUpd.status, JSON.stringify(roleUpd.data)).toBe(200);
+
+    const card = await hub.dispatchTicket({
+      commandId: "codex-dispatch-1", role: "codex-worker", title: "Codex Default Model",
+      goal: "Verify default model propagated on dispatch", scope: "Regression test",
+      envId: localEnvId, executionDomain: "computer",
+    });
+    const st = await hub.harness.snapshot(KuloStateDoc);
+    expect(st?.tickets[card.id]?.externalExecution?.modelId).toBe("gpt-6-luna");
+  }, 30_000);
 });

@@ -6,6 +6,7 @@ import { isValidQuotaProbeResult, mergeQuotaProbeResults, sanitizeQuotaError, ty
 import * as P from "@kulo/protocol";
 import { sha256 } from "./capability-helpers.js";
 import type { KuloConnections } from "./connections.js";
+import { KuloHttpError } from "./core/errors.js";
 import { readBoundedResponseText } from "./core/http-client.js";
 import { asRecord, compact, readNonEmptyString } from "./core/validation.js";
 import {
@@ -377,17 +378,31 @@ export class ExternalClientAdminService {
   }
   async verifyRoundtrip(draft: P.AgentConfigurationDraft, nonce: string): Promise<{ sessionId?: string; version?: string }> {
     const { envManager, connectionManager } = this.#d;
+    const roundtripErr = (msg: string) =>
+      new KuloHttpError(409, "agent_roundtrip_failed", connectionManager.redact(msg) || "连接测试失败。");
     const env = envManager.getEnvDescriptor(draft.binding.envId);
-    if (!env?.online || !env.rootDir) throw new Error("连接测试需要在线执行设备。");
+    if (!env?.online || !env.rootDir) throw roundtripErr("连接测试需要在线执行设备。");
     const id = `agent-setup-${sha(`${draft.id}:${draft.revision}:${nonce}`, 24)}`;
     const requestId = `${id}:verify`;
-    let res = await this.#reqExt(env.id, compact({
+    const verifyModelId = readNonEmptyString(draft.modelId)
+      ?? (draft.binding.kind === "codex"
+        ? (draft.detection?.models?.find((m) => m.isDefault)?.id ?? draft.detection?.models?.[0]?.id)
+        : undefined);
+    const reqExt = async (req: Parameters<EnvManager["requestExternalAgent"]>[1]) => {
+      try {
+        return await this.#reqExt(env.id, req);
+      } catch (err) {
+        if (err instanceof KuloHttpError) throw err;
+        throw roundtripErr(err instanceof Error ? err.message : String(err));
+      }
+    };
+    let res = await reqExt(compact({
       operation: "run" as const, binding: draft.binding, taskId: id, runEpoch: draft.revision, requestId,
       prompt: `Authorized external client connectivity check. Reply with the exact verification token below only—do not call tools or read/modify any files:\n${nonce}`,
       cwd: (env.platform === "win32" ? path.win32 : path.posix).join(env.rootDir, "table", id),
-      modelId: draft.modelId, thinkingLevel: draft.thinkingLevel, readOnly: false, allowSubagents: false, timeoutMs: 60_000,
+      modelId: verifyModelId, thinkingLevel: draft.thinkingLevel, readOnly: false, allowSubagents: false, timeoutMs: 60_000,
     }));
-    if (res.type !== "run") throw new Error("未返回测试执行标识。");
+    if (res.type !== "run") throw roundtripErr("未返回测试执行标识。");
     const deadline = Date.now() + 60_000;
     const match = (raw: string) => {
       const c = raw.trim().replace(/^```(?:[a-zA-Z0-9_-]+)?\s*\n?([\s\S]*?)\n?```$/, "$1").trim();
@@ -395,12 +410,12 @@ export class ExternalClientAdminService {
     };
     try {
       while (["starting", "running", "waiting"].includes(res.run.state) && Date.now() < deadline) {
-        if (res.run.permissions.length) throw new Error("通信测试请求了额外工具授权，未自动批准。");
+        if (res.run.permissions.length) throw roundtripErr("通信测试请求了额外工具授权，未自动批准。");
         await new Promise((r) => setTimeout(r, 200));
-        res = await this.#reqExt(env.id, { operation: "inspect", runId: requestId });
-        if (res.type !== "run") throw new Error("测试执行状态无效。");
+        res = await reqExt({ operation: "inspect", runId: requestId });
+        if (res.type !== "run") throw roundtripErr("测试执行状态无效。");
       }
-      if (res.run.state !== "completed" || !match(res.run.text)) throw new Error(connectionManager.redact(res.run.error || "客户端未确认正确测试回复。"));
+      if (res.run.state !== "completed" || !match(res.run.text)) throw roundtripErr(res.run.error || "客户端未确认正确测试回复。");
       return { sessionId: res.run.sessionId, version: draft.detection?.version };
     } finally {
       await this.#reqExt(env.id, { operation: "close", runId: requestId, discardStaged: true }).catch(() => {});
