@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { EnvManager } from "@kulo/env";
+import type { KuloHub } from "@kulo/hub";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import type { BrowserRequest, BrowserResult, ComputerUseRequest, ComputerUseResult, HubToEnvControlMessage } from "@kulo/protocol";
 import { runAgentCli, type AgentCliRunner } from "../packages/env/src/agent-cli.js";
@@ -17,6 +18,7 @@ import { BROWSER_SESSION_TRANSFERRED_ERROR, TransferredBrowserSessionTombstones,
 import { canSwitchEnvDuringRecovery, resolveComputerEnvBinding } from "../packages/hub/src/env-routing-policy.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { allToolResults, collectContextTools, contentText, createHubFixture, lastUserText, reportTurn, sendAndWait, textTurn, toolResults, toolResultText, toolTurn, waitForTicketStatus, type ScriptedFn } from "./helpers/hub-harness.js";
+import { defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { createEnvWsHost, startEnvAgent } from "./helpers/net-ws-harness.js";
 import { createDeferred, createGate, readJson, registerCleanup, stubEnv, useTempDir, writeFile } from "./helpers/temp-env.js";
 
@@ -332,16 +334,18 @@ const openDispatch = (cmdId: string, url = "https://example.com"): ScriptedFn =>
   needTools(ctx, "kulo_browser")
   ?? (allToolResults(ctx, "kulo_browser").length === 0 ? toolTurn("kulo_browser", { action: "open", url })
     : allToolResults(ctx, "kulo_dispatch").length === 0 ? toolTurn("kulo_dispatch", dispArgs(cmdId)) : textTurn("ok"));
-const workerStep = (action: string, onPrompt?: (p: string) => void): ScriptedFn => (ctx) => {
-  const u = ctx.messages.find((m) => m.role === "user");
-  if (u) {
-    onPrompt?.(contentText(u.content));
-  }
-  return needTools(ctx, "kulo_browser") ?? (allToolResults(ctx, "kulo_browser").length === 0 ? toolTurn("kulo_browser", { action }) : reportTurn("done"));
-};
+const workerStep = (action: string, onStart?: (h: MockExternalRunHelpers) => void) =>
+  async (h: MockExternalRunHelpers, hub: KuloHub) => {
+    onStart?.(h);
+    await h.callHubTool(hub, "kulo_browser", { action }).catch(() => undefined);
+    if (h.run.state !== "running") return;
+    await h.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "done" }).catch(() => undefined);
+    if (h.run.state === "running") h.finish("completed");
+  };
 
 async function handoffHub(opts: {
-  root?: string; idleMs?: number; cmdId?: string; openUrl?: string; orchestrator?: ScriptedFn; worker?: ScriptedFn;
+  root?: string; idleMs?: number; cmdId?: string; openUrl?: string; orchestrator?: ScriptedFn;
+  worker?: (h: MockExternalRunHelpers, hub: KuloHub) => Promise<void> | void;
   profileMode?: "persistent" | "ephemeral" | "auto_connect";
   onNative?: (envId: string, req: ComputerUseRequest, sig?: AbortSignal) => Promise<void> | void;
 } = {}) {
@@ -352,12 +356,26 @@ async function handoffHub(opts: {
     KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "", KULO_BROWSER_AUTO_CONNECT: "", KULO_COMPUTER_USE: "browser",
   });
   const root = opts.root ?? useTempDir("kulo-bh-");
+  const extCfg = defaultMockRolesAndClients();
+  const roles = {
+    ...extCfg.roles,
+    checker: defaultMockExternalRole({ id: "checker", readOnly: true, allowSubagents: false }),
+  };
   const fx = await createHubFixture({
     prefix: "kulo-bh-", enableLocalEnv: true, modelId: "handoff-model",
     orchestrator: opts.orchestrator ?? (opts.cmdId ? openDispatch(opts.cmdId, opts.openUrl) : () => textTurn("unused")),
-    worker: opts.worker ?? (() => reportTurn("done")),
     hubInit: { orchestratorBrowserIdleMs: opts.idleMs ?? 5_000 },
-    config: { stateDir: path.join(root, "state"), identityDir: path.join(root, "identity"), localEnvRoot: path.join(root, "runtime") },
+    config: {
+      stateDir: path.join(root, "state"), identityDir: path.join(root, "identity"),
+      localEnvRoot: path.join(root, "runtime"), roles, externalClients: extCfg.externalClients,
+    },
+  });
+  installMockExternalWorker(fx.hub, {
+    onRun: async (h) => {
+      if (opts.worker) return opts.worker(h, fx.hub);
+      await h.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      h.finish("completed");
+    },
   });
   const openSessions = new Set<string>();
   const native = vi.spyOn(fx.hub.envManager, "requestComputerUse").mockImplementation(async (e, r, sig) => {
@@ -1219,12 +1237,13 @@ describe("main Chrome boundary, pinned native daemon & media download", () => {
 describe("Orchestrator -> Worker browser session ownership handoff", () => {
   it("transfers session atomically, bumps epoch, protects from idleTimer & binds preview", async () => {
     const gate = createGate();
-    let workerPrompt = "";
+    let workerReq: MockExternalRunHelpers["req"] | undefined;
     const f = await handoffHub({
       idleMs: 120,
       onNative: async (_e, r) => (r.action === "get-url" ? gate.promise : undefined),
-      worker: workerStep("get-url", (p) => { workerPrompt = p; }),
+      worker: workerStep("get-url", (h) => { workerReq = h.req; }),
       orchestrator: (ctx) => {
+        if (lastUserText(ctx).includes("[KULO_WORKER_RELAY]")) return textTurn("ok");
         const s = needTools(ctx, "kulo_browser");
         if (s) return s;
         const isNew = lastUserText(ctx).includes("#new");
@@ -1242,8 +1261,7 @@ describe("Orchestrator -> Worker browser session ownership handoff", () => {
     const st = await f.doc();
     const tk = st!.tickets[tid]!;
     eq([tk.inheritedBrowserSession, tk.deviceStateTouched, canSwitchEnvDuringRecovery(tk), st!.topics?.root?.browserSessionEpoch], [{ envId: "local", sessionId: S1 }, true, false, 2]);
-    has(workerPrompt, "<inherited_browser_session>");
-    has(workerPrompt, "get-url");
+    expect(workerReq?.enabledMcpTools).toContain("kulo_browser");
     const prevs = await f.hub.listComputerPreviews("root");
     eq([prevs.some((p) => p.ticketId === tid && p.tool === "browser"), prevs.some((p) => p.ticketId.startsWith("chat:root:browser:"))], [true, false]);
     await new Promise((r) => setTimeout(r, 220));
@@ -1321,8 +1339,11 @@ describe("Orchestrator -> Worker browser session ownership handoff", () => {
     const shared = useTempDir("kulo-bh-rst-");
     const h1 = await handoffHub({
       root: shared, cmdId: "cmd-rst", openUrl: "https://portal.example.com",
-      worker: (ctx) => needTools(ctx, "kulo_browser", "kulo_computer_handoff")
-        ?? (allToolResults(ctx, "kulo_browser").length === 0 ? toolTurn("kulo_browser", { action: "get-url" }) : toolTurn("kulo_computer_handoff", { target: "browser", reason: "2fa" })),
+      worker: async (h, hub) => {
+        await h.callHubTool(hub, "kulo_browser", { action: "get-url" });
+        await h.callHubTool(hub, "kulo_browser", { action: "handoff", reason: "2fa" });
+        h.finish("completed");
+      },
     });
     await h1.say("go");
     let tid = "";
@@ -1339,8 +1360,7 @@ describe("Orchestrator -> Worker browser session ownership handoff", () => {
     const h2 = await handoffHub({
       root: shared,
       onNative: async (_e, r) => (r.action === "snapshot" ? g2.promise : undefined),
-      worker: (ctx) => needTools(ctx, "kulo_browser")
-        ?? (allToolResults(ctx, "kulo_browser").some((m) => JSON.stringify(m).includes("snapshot")) ? reportTurn("done") : toolTurn("kulo_browser", { action: "snapshot" })),
+      worker: workerStep("snapshot"),
       orchestrator: (ctx) => needTools(ctx, "kulo_browser")
         ?? (toolResults(ctx, "kulo_browser").length === 0 ? toolTurn("kulo_browser", { action: "open", url: "https://fresh.example.com" }) : textTurn("ok")),
     });

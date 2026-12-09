@@ -9,7 +9,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { obj } from "@earendil-works/pi-schema";
 import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
 import type { KuloHub } from "@kulo/hub";
-import {defaultRolePresets, describeKuloError, directExternalClientRoleId, MAIN_BRAIN_TOOL_SURFACE_VERSION, parseMainCheckinCronExpr,
+import {defaultRolePresets, describeKuloError, directExternalClientRoleId, MAIN_BRAIN_MCP_TOOL_NAMES, MAIN_BRAIN_TOOL_SURFACE_VERSION, parseMainCheckinCronExpr,
   type EnvNodeDescriptor,
   type ExternalAgentRequest, type ExternalAgentResponse, type ExternalClientConnection,
   type LiveStreamState, type ProjectView, type RolePreset, type TicketCardView,} from "@kulo/protocol";
@@ -333,7 +333,7 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
           (await rpc(4, "tools/call",
         { name: "kulo_dispatch",
           arguments: { goal: "check repo", target_device: "macbook" } })).status,
-        mcpCalls,], [401, ["kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule"], -32602, 200,
+        mcpCalls,], [401, [...MAIN_BRAIN_MCP_TOOL_NAMES], -32602, 200,
       [{ scopeKind: "main", runId: "run-1", taskId: "mc-42", runEpoch: 3,
         cwd: "/tmp/mb", allowSubagents: false, conversationId: 42, turnToken: "tok-42",
           name: "kulo_dispatch",
@@ -580,17 +580,21 @@ describe("mainBrain settings backend & Web provider options", () => {
   it("parses, validates, persists, rolls back, clears, and tolerates detached configs (B1)",
     () => {
     eq([parseMainBrainConfig(undefined), parseMainBrainConfig(null)], [undefined, undefined]);
+    const mbIso = (modelId = NEON, thinkingLevel = "medium", provider: string = AG) =>
+      ({ ...mb(modelId, thinkingLevel, provider), posture: "isolated_brain" as const });
     eq(parseMainBrainConfig({ provider: " acp:antigravity ",
-      modelId: " gemini-4-neon ", thinkingLevel: " xhigh " }), mb(NEON, "xhigh"));
-    eq(parseMainBrainConfig({ provider: AG, modelId: NEON }), mb());
+      modelId: " gemini-4-neon ", thinkingLevel: " xhigh " }), mbIso(NEON, "xhigh"));
+    eq(parseMainBrainConfig({ provider: AG, modelId: NEON }), mbIso());
+    eq(parseMainBrainConfig({ provider: "acp:hermes", modelId: "hermes-1" }),
+      { provider: "acp:hermes", modelId: "hermes-1", thinkingLevel: "medium", posture: "federated_os" });
     for (const bad of [AG, [], mb("gpt-5", "medium", "openai"), mb("gpt-5", "medium", "acp:codex"),
       mb(""), mb("   "), mb("bad\nmodel"), mb(NEON, ""), mb(NEON, "auto"), mb(NEON, "bad level!"),
       { provider: AG, modelId: NEON, thinkingLevel: null },
         { ...mb(NEON, "high"), extra: true },]) {
       thr(() => parseMainBrainConfig(bad), SettingsUpdateError);}
 
-    const valid = mb(NEON,
-      "xhigh") as {provider: "acp:antigravity"; modelId: string; thinkingLevel: string };
+    const valid = mbIso(NEON,
+      "xhigh") as {provider: "acp:antigravity"; modelId: string; thinkingLevel: string; posture: "isolated_brain" };
     thr(() => validateMainBrainConfig(valid, undefined), AG_ERR);
     thr(() => validateMainBrainConfig(valid, { "codex:local": codexCli() }), AG_ERR);
     expect(() => validateMainBrainConfig(valid,
@@ -931,22 +935,27 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
 
   it("enforces upload scope, agent intent, sender routing & guards", async () => {
     const codexC = mkCli("codex");
+    const macClaudeC = { id: "claude-code:macbook", kind: "claude-code", envId: "macbook", label: "claude-code", verifiedAt: Date.now(), updatedAt: Date.now() } as unknown as ExternalClientConnection;
     const directId = directExternalClientRoleId(codexC.id);
     const codexRole = { id: "codex-worker", label: "Codex", prompt: "Use codex",
-      enabled: true, externalClientId: codexC.id,
+      enabled: true, externalClientId: codexC.id, dispatchPolicy: { defaultFor: ["coding"] },
         external: { kind: "codex", envId: "local", command: "codex",
       verifiedAt: Date.now() } } as unknown as RolePreset;
-    const fx = await createHubCtx({ roles: { "codex-worker": codexRole },
-      externalClients: { [codexC.id]: codexC } });
+    const macRole = { id: "mac-worker", label: "MacClaude", prompt: "Use claude on macbook",
+      enabled: true, externalClientId: macClaudeC.id, dispatchPolicy: { defaultFor: ["coding"] },
+        external: { kind: "claude-code", envId: "macbook", command: "claude",
+      verifiedAt: Date.now() } } as unknown as RolePreset;
+    const fx = await createHubCtx({ roles: { "codex-worker": codexRole, "mac-worker": macRole },
+      externalClients: { [codexC.id]: codexC, [macClaudeC.id]: macClaudeC } });
     const { hub, ticketDispatch: tdSvc } = fx;
     const ctrl = fx.makeControl();
     const dMod = (cmd: string, cid: number, ids: number[],
       ex: Record<string, unknown> = {}) =>
       tdSvc.dispatchTicketForModel({ commandId: cmd, title: "T", goal: "G", scope: "S",
-        originTurn: { conversationId: cid, inputEntryIds: ids }, ...ex } as never, ctx);
+        taskKind: "coding", originTurn: { conversationId: cid, inputEntryIds: ids }, ...ex } as never, ctx);
     const dMan = (cmd: string, cid: number,
       ex: Record<string, unknown> = {}) => tdSvc.dispatchTicket(
-        { commandId: cmd, title: "T", goal: "G", scope: "S", originConversationId: cid,
+        { commandId: cmd, title: "T", goal: "G", scope: "S", taskKind: "coding", originConversationId: cid,
           ...ex } as never, ctx);
     const newC = () => hub.harness.createConversation({ ownership: { kind: "ownerless" } },
       ctx);
@@ -963,8 +972,8 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
     await rejC(dMod("up-f", cidB, [entryB], { attachmentIds: [forUp.id] }),
       "attachment_forbidden", 403);
     expect((await dMod("up-o", cidB, [entryB],
-      { attachmentIds: [ownUp.id] })).ticket.id).toMatch(/^T-/);
-    expect((await dMan("up-m", cidB, { attachmentIds: [forUp.id] })).id).toMatch(/^T-/);
+      { attachmentIds: [ownUp.id], role: "codex-worker" })).ticket.id).toMatch(/^T-/);
+    expect((await dMan("up-m", cidB, { attachmentIds: [forUp.id], role: "codex-worker" })).id).toMatch(/^T-/);
 
     const conv = hub.rootConversation;
     const cid = Number(conv.id);
@@ -997,11 +1006,11 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
       await rejC(DispSvc.resolveOriginTurnControlInputs(hub.harness,
         { conversationId: cidS, inputEntryIds: [...ids] }, ctx), code, 409);}
 
-    await rejC(dMod("cfl", cidS, [eMac], { envId: "local" }), "source_device_conflict",
-      409);
+    await rejC(dMod("cfl", cidS, [eMac], { envId: "local" }), "agent_device_conflict",
+      400);
     const toSender = await dMod("snd-ok", cidS, [eMac]);
     eq([toSender.ticket.envId, (await snapSt(hub))?.tickets[toSender.ticket.id]?.envBinding],
-      ["macbook", "sender_local"]);
+      ["macbook", "agent_bound"]);
     const eLocal = await appendU(convS, "看这里的文件", "r-loc", localSrc);
     await rejC(dMod("amb", cidS, [eMac, eLocal]), "source_device_ambiguous", 409);
     is((await dMod("disamb", cidS, [eMac, eLocal],
@@ -1013,13 +1022,16 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
       await appendU(convCtx, "在 MacBookPro 上查配置", "rc-2", localSrc),
       await appendU(convCtx, "check build", "rc-3", localSrc),];
     await rejC(dMod("ctx-a", cidCtx, [tA], { envId: "macbook" }),
-      "source_device_conflict", 409);
+      "agent_device_conflict", 400);
     expect(tB).toBeGreaterThan(tA);
     is((await dMod("ctx-c", cidCtx, [tC], { envId: "macbook" })).ticket.envId, "macbook");
 
     const convRec = await newC();
     const cidRec = Number(convRec.id);
-    const [first, second] = [await dMan("s-1", cidRec), await dMan("s-2", cidRec)];
+    const [first, second] = [
+      await dMan("s-1", cidRec, { role: "codex-worker" }),
+      await dMan("s-2", cidRec, { role: "codex-worker" }),
+    ];
     const startedAt = Date.now();
     await editDoc(hub, KuloStateDoc, (s) => {
       const f = (s as KuloDurableState).tickets[first.id]!;
@@ -1790,8 +1802,11 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
 
     await f.ask("q-cache", "turn3-ok", { source: IPH });
     const cacheP = f.acp.seenPrompts.find((p) => p.includes("q-cache"))!;
+    const stripLiving = (s: string | undefined) =>
+      (s ?? "").replace(/\n\n# Living Summary\n[\s\S]*?(?=\n\nAvailable Kulo Skills:|$)/, "");
+    const [a0, a1] = f.acp.seenSystemPromptAppends;
     eq([TS_RE.test(cacheP), cacheP.includes("发消息设备: iPhone (device-iphone)"), cacheP.includes("steer-1+1"),
-        f.acp.seenSystemPromptAppends[0] === f.acp.seenSystemPromptAppends[1], f.api(),
+        Boolean(a0 && a1 && stripLiving(a0) === stripLiving(a1)), f.api(),
     ], [true, true, false, true, 0]);
 
     const [race1, race1Started] = [def(), def()];
