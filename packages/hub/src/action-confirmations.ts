@@ -54,7 +54,7 @@ export function evaluateBrowserSessionTransferEligibility(i: BrowserSessionTrans
   const c = i.candidate;
   const rules: Array<[boolean, BrowserSessionInheritRejectReason]> = [
     [!i.isOrchestratorCaller, "not_orchestrator"], [i.executionDomain !== "computer", "unsupported_domain"],
-    [i.isExternalAgent, "external_agent"], [i.isScheduled, "scheduled_ticket"],
+    [i.isScheduled, "scheduled_ticket"],
     [i.isReadOnly, "read_only_worker"], [i.workerEffectiveMode !== "trusted", "not_trusted_mode"],
     [!c, "no_active_session"], [Boolean(c && c.envId !== i.targetEnvId), "env_mismatch"],
     [c?.profileMode === "auto_connect", "auto_connect_session"], [Boolean(c?.hasActiveHandoff), "active_handoff"],

@@ -578,4 +578,37 @@ export class HubComputerController {
     this.#handoffs.closeAll();
     this.#tombstones.clear();
   }
+
+  /** Ensures an active or inherited external ticket browser session is tracked for previews and cleanup. */
+  ensureTicketBrowserSession(ticket: Readonly<TicketRecord>, runEpoch: number, sessionId: string, envId: string): void {
+    if (ticket.inheritedBrowserSession?.sessionId === sessionId) {
+      const entry = this.#hydrateInherited(ticket, ticket.workerConversationId);
+      if (entry) entry.runEpoch = runEpoch;
+      return;
+    }
+    if (!this.#sessions.has(sessKey(ticket.id, "browser", sessionId))) {
+      this.#trackSession(compact({
+        ticketId: ticket.id, envId, tool: "browser" as const, sessionId,
+        conversationId: ticket.workerConversationId, runEpoch,
+      }));
+    }
+  }
+
+  /** Marks an external ticket browser session closed and clears any persisted inherited reference. */
+  async markTicketBrowserClosed(ticketId: string, sessionId: string): Promise<void> {
+    const key = sessKey(ticketId, "browser", sessionId);
+    this.#sessions.delete(key);
+    this.#closed.add(key);
+    await this.#clearPersistedInherited(ticketId, sessionId);
+  }
+
+  /** Requests an interactive human handoff card and waits on a worker-scoped ticket session. */
+  async requestExternalTicketHandoff(
+    scope: { ticketId: string; runEpoch: number; envId: string },
+    input: { target: ToolKind; sessionId: string; reason: string; url?: string; app?: string },
+    callId: string, context: Context = BACKGROUND_CONTEXT,
+  ): Promise<{ requestId: string; cardId?: string; expiresAt: number }> {
+    const ticket = (await this.#snap(context))?.tickets[scope.ticketId];
+    return this.#requestHandoff({ ...scope, conversationId: ticket?.workerConversationId ?? 0 }, input, { callId }, context);
+  }
 }

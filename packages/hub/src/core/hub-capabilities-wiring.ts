@@ -20,6 +20,7 @@ import type { KuloPersonality } from "../personality.js";
 import type { KuloSearch } from "../search.js";
 import type { KuloSkills } from "../skills.js";
 import type { ExternalCapabilityRuntime } from "../ticket-reconciler.js";
+import { computerUseSessionId } from "../tools-computer-use.js";
 import type { KuloUiCards } from "../ui-cards.js";
 import type { KuloUploadStore } from "../uploads.js";
 import type { KuloVoiceService } from "../voice-service.js";
@@ -88,8 +89,10 @@ function capCtxFromWorker(
   return compact({
     scope: "worker" as const, conversationId: t?.originConversationId ?? t?.workerConversationId,
     topicId: t?.originTopicId, ticketId: s.taskId, taskId: s.taskId, runId: s.runId, runEpoch: s.runEpoch,
-    envId: s.envId, projectId: t?.projectId, readOnly: t ? P.isEffectiveExternalReadOnly(t) : true,
+    envId: t?.inheritedBrowserSession?.envId ?? s.envId, projectId: t?.projectId,
+    readOnly: t ? P.isEffectiveExternalReadOnly(t) : true,
     ownerId: `ticket:${s.taskId}`, audience: "worker" as const, androidDeviceIds: t?.androidDeviceIds,
+    browserSessionId: t?.inheritedBrowserSession?.sessionId,
   });
 }
 
@@ -123,6 +126,20 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         d.envManager.requestComputerUse(d.envManager.pickDefaultWorkerEnvId() ?? d.envManager.localEnvId, req, sig),
     },
   });
+  const browserPoolsByEnv = new Map<string, SharedBrowserPool>();
+  const poolForEnv = (envId?: string): SharedBrowserPool => {
+    const defaultEnvId = d.envManager.pickDefaultWorkerEnvId() ?? d.envManager.localEnvId;
+    const targetEnvId = envId?.trim() || defaultEnvId;
+    if (targetEnvId === defaultEnvId) return sharedBrowserPool;
+    let pool = browserPoolsByEnv.get(targetEnvId);
+    if (!pool) {
+      pool = new SharedBrowserPool({
+        port: { request: (req: P.ComputerUseRequest, sig?: AbortSignal) => d.envManager.requestComputerUse(targetEnvId, req, sig) },
+      });
+      browserPoolsByEnv.set(targetEnvId, pool);
+    }
+    return pool;
+  };
 
   const listOnlineAndroids = () => d.envManager.listEnvs()
     .filter((e) => P.hasAndroidNativeCapability(e) && e.online && e.android?.enabled !== false && !e.android?.paused)
@@ -130,8 +147,33 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
 
   const capKernel = createCapabilityKernel({
     browserPool: sharedBrowserPool,
+    resolveBrowserPool: (ctx) => poolForEnv(ctx.envId),
+    browserSessionExecute: async (envId, req, ctx) => {
+      if (ctx.ticketId && ctx.browserSessionId && ctx.runEpoch !== undefined) {
+        const snap = await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT).catch(() => undefined);
+        const ticket = snap?.tickets[ctx.ticketId];
+        if (ticket) d.computer.ensureTicketBrowserSession(ticket, ctx.runEpoch, ctx.browserSessionId, envId);
+      }
+      const res = await d.envManager.requestComputerUse(envId, req, ctx.signal);
+      if (req.action === "close" && res.ok && ctx.ticketId && ctx.browserSessionId) {
+        await d.computer.markTicketBrowserClosed(ctx.ticketId, ctx.browserSessionId);
+      }
+      return res;
+    },
     isBrowserEnabled: () => d.computer.settings.browserEnabled,
-    onHandoffCard: async ({ ctx, target, reason, url, app }) => {
+    onHandoffCard: async ({ ctx, target, profileRef, reason, url, app }) => {
+      if (ctx.ticketId && ctx.runEpoch !== undefined) {
+        const envId = ctx.envId ?? d.envManager.pickDefaultWorkerEnvId() ?? d.envManager.localEnvId;
+        const sessionId = ctx.browserSessionId
+          ?? (target === "browser" ? poolForEnv(envId).getLease(profileRef)?.sessionId : ctx.desktopSessionId)
+          ?? computerUseSessionId({ ticketId: ctx.ticketId, conversationId: ctx.conversationId ?? 0, runEpoch: ctx.runEpoch });
+        return d.computer.requestExternalTicketHandoff(
+          { ticketId: ctx.ticketId, runEpoch: ctx.runEpoch, envId },
+          { target, sessionId, reason, url, app },
+          ctx.callId ?? "handoff",
+          BACKGROUND_CONTEXT,
+        );
+      }
       if (!ctx.conversationId) return undefined;
       const card = await d.uiCards.show({
         title: target === "browser" ? "需要人工完成浏览器操作" : "需要人工完成桌面操作",
@@ -248,7 +290,8 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     const hints = opts.capabilityHints ?? DEFAULT_HINTS_BY_KIND[opts.kind];
     return arbitrateCapabilities({
       kind: opts.kind, posture: opts.posture, scope: "main",
-      nativeWebSearch: hints?.nativeWebSearch, nativeBrowser: hints?.nativeBrowser,
+      nativeWebSearch: hints?.nativeWebSearch,
+      nativeBrowser: hints?.nativeBrowser,
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
         browserEnabled: flags.browserPoolEnabled, desktopEnabled: flags.desktopEnabled, androidOnline: flags.androidAvailable,
@@ -266,7 +309,8 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     return arbitrateCapabilities({
       kind, posture: P.mainBrainPostureForKind(kind),
       scope: ticket.projectId ? "worker_project" : "worker_ephemeral",
-      nativeWebSearch: hints?.nativeWebSearch, nativeBrowser: hints?.nativeBrowser,
+      nativeWebSearch: hints?.nativeWebSearch,
+      nativeBrowser: ticket.inheritedBrowserSession ? false : hints?.nativeBrowser,
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
         browserEnabled: flags.browserPoolEnabled, desktopEnabled: flags.desktopEnabled,

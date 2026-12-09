@@ -24,6 +24,7 @@ export interface CapabilityCallContext {
   taskId?: string; runId?: string; runEpoch?: number; envId?: string; projectId?: string;
   readOnly?: boolean; ownerId?: string; audience?: P.SkillAudience; androidDeviceIds?: readonly string[];
   executionMode?: P.ExecutionTrustMode; signal?: AbortSignal; callId?: string; desktopSessionId?: string;
+  browserSessionId?: string;
   skillRuntime?: {
     platform?: string; capabilities: readonly string[]; reactWorkspace?: boolean;
     executionDomain?: "computer" | "android"; mediaKinds?: readonly P.MediaKind[];
@@ -71,6 +72,8 @@ export interface LivingSummaryReadInput {
 }
 export interface CapabilityKernelDeps {
   browserPool?: SharedBrowserPool; isBrowserEnabled?: () => boolean;
+  resolveBrowserPool?: (ctx: CapabilityCallContext) => SharedBrowserPool;
+  browserSessionExecute?: (envId: string, request: P.ComputerUseRequest, ctx: CapabilityCallContext) => Promise<P.ComputerUseResult>;
   onHandoffCard?: (input: CapabilityHandoffCardInput) => Promise<CapabilityHandoffCardResult | void> | CapabilityHandoffCardResult | void;
   computerUse?: DesktopComputerUsePort; defaultEnvId?: () => string | undefined;
   android?: AndroidCapabilityPort;
@@ -178,9 +181,10 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
     input: { reason: string; url?: string; app?: string; profileRef?: string; cardId?: string },
   ) => {
     const ownerId = ownerIdFor(ctx);
+    const pool = deps.resolveBrowserPool?.(ctx) ?? deps.browserPool;
     // SharedBrowserPool.beginHandoff defaults profileRef to "default" as const, narrowing its inferred parameter type.
-    const handoff = target === "browser"
-      ? deps.browserPool!.beginHandoff(ownerId, input.profileRef as "default" | undefined, compact({ reason: input.reason, url: input.url, cardId: input.cardId }))
+    const handoff = target === "browser" && !ctx.browserSessionId
+      ? pool!.beginHandoff(ownerId, input.profileRef as "default" | undefined, compact({ reason: input.reason, url: input.url, cardId: input.cardId }))
       : { status: "awaiting_user_handoff" as const, cardId: input.cardId ?? `handoff-${randomUUID().slice(0, 12)}`, resumeToken: randomUUID(), profileRef: input.profileRef };
     const cb = target === "desktop" ? (deps.computerUse?.onHandoff ?? deps.onHandoffCard) : deps.onHandoffCard;
     const cardMeta = await cb?.(compact({
@@ -196,7 +200,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
 
   return {
     async browser(ctx, rawArgs) {
-      const pool = reqPort(deps.browserPool, "浏览器池未启用。");
+      const pool = reqPort(deps.resolveBrowserPool?.(ctx) ?? deps.browserPool, "浏览器池未启用。");
       if (deps.isBrowserEnabled && !deps.isBrowserEnabled()) fail("capability_disabled", "浏览器操控已关闭，请在设置中开启。");
       const args = assertSafeObject(rawArgs, "browser args"), action = reqStr(args.action, "action");
       const ownerId = ownerIdFor(ctx), profileRef = optStr(args.profile_ref ?? args.profileRef);
@@ -225,15 +229,32 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
         });
       }
       const snapshotMode = optStr(args.snapshot_mode ?? args.snapshotMode);
-      const res = await pool.execute(ownerId, compact({
-        tool: "browser" as const, action, profileRef, url: optStr(args.url), ref: optStr(args.ref),
-        text: typeof args.text === "string" ? args.text : undefined, direction: optStr(args.direction),
-        amount: optNum(args.amount), timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs),
-        returnSnapshot: typeof args.snapshot === "boolean" ? args.snapshot : undefined,
-        mode: action === "snapshot" ? snapshotMode : undefined,
-        snapshotMode: action !== "snapshot" ? snapshotMode : undefined,
-        steps, executionMode: ctx.executionMode,
-      }) as never, ctx.signal);
+      const res = ctx.browserSessionId && deps.browserSessionExecute
+        ? await (() => {
+            const envId = ctx.envId ?? deps.computerUse?.defaultEnvId?.() ?? deps.defaultEnvId?.() ?? "local";
+            const request = compact({
+              tool: "browser" as const, action,
+              sessionId: action === "status" ? undefined : ctx.browserSessionId,
+              url: optStr(args.url), ref: optStr(args.ref),
+              text: typeof args.text === "string" ? args.text : undefined, direction: optStr(args.direction),
+              amount: optNum(args.amount), timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs),
+              returnSnapshot: typeof args.snapshot === "boolean" ? args.snapshot : undefined,
+              mode: action === "snapshot" ? snapshotMode : undefined,
+              snapshotMode: action !== "snapshot" ? snapshotMode : undefined,
+              steps, executionMode: ctx.executionMode,
+            });
+            if (!P.isComputerUseRequest(request)) fail("invalid_arguments", "浏览器操作参数无效。");
+            return deps.browserSessionExecute!(envId, request, ctx);
+          })()
+        : await pool.execute(ownerId, compact({
+            tool: "browser" as const, action, profileRef, url: optStr(args.url), ref: optStr(args.ref),
+            text: typeof args.text === "string" ? args.text : undefined, direction: optStr(args.direction),
+            amount: optNum(args.amount), timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs),
+            returnSnapshot: typeof args.snapshot === "boolean" ? args.snapshot : undefined,
+            mode: action === "snapshot" ? snapshotMode : undefined,
+            snapshotMode: action !== "snapshot" ? snapshotMode : undefined,
+            steps, executionMode: ctx.executionMode,
+          }) as never, ctx.signal);
       if (!ctx.readOnly && isRecord(res.data) && (res.data.handoffRequired === true || res.data.requiresHandoff === true || res.data.needsHuman === true)) {
         return triggerHandoff("browser", ctx, {
           reason: optStr(res.data.handoffReason ?? res.data.reason) ?? "页面需要人工完成验证或登录。",
