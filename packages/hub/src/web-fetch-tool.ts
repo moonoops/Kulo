@@ -3,7 +3,7 @@ import { defineTool, type JsonObject } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
-import { isPrivateOrLoopbackHost } from "./net-policy.js";
+import { isCloudMetadataHostOrIp, isPrivateOrLoopbackHost, stripBrackets } from "./net-policy.js";
 import type { KuloSearch } from "./search.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 import * as S from "./state.js";
@@ -27,6 +27,15 @@ export interface WebFetchToolOptions {
     conversationId: number, toolTaskId: number | undefined, context: Context,
   ) => Promise<{ topicId: string; envId: string }>;
   fetchOnRemoteEnv?: (envId: string, url: string, signal?: AbortSignal) => Promise<P.WebPageResult>;
+}
+
+function isDeprecatedIpv4CompatMetadata(hostname: string): boolean {
+  const bare = stripBrackets(hostname);
+  const m = /^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(bare);
+  if (!m) return false;
+  const hi = parseInt(m[1]!, 16), lo = parseInt(m[2]!, 16);
+  const v4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+  return isCloudMetadataHostOrIp(v4);
 }
 
 /** Creates the `web_fetch` tool with orchestrator/worker trust-mode and remote-env routing guards. */
@@ -70,9 +79,13 @@ export function createWebFetchTool(input?: (() => KuloSearch) | WebFetchToolOpti
           ? "sandboxed"
           : targetEnvId && desc
             ? P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: desc, isLocal: desc.kind === "local" || (Boolean(localId) && targetEnvId === localId) })
-            : hubTrust;
+            : isRemote ? "sandboxed" : hubTrust;
         const allowPrivate = effMode === "trusted";
-        const isPrivate = isPrivateOrLoopbackHost(validatePublicWebUrl(args.url, { allowPrivateNetwork: true }).hostname);
+        const preParsed = validatePublicWebUrl(args.url, { allowPrivateNetwork: true });
+        if (isDeprecatedIpv4CompatMetadata(preParsed.hostname)) {
+          throw new Error("已阻止访问受保护的元数据地址。");
+        }
+        const isPrivate = isPrivateOrLoopbackHost(preParsed.hostname);
         if (isPrivate && hubTrust === "trusted" && targetErr) throw targetErr;
         const parsed = validatePublicWebUrl(args.url, { allowPrivateNetwork: allowPrivate });
 
@@ -98,11 +111,12 @@ export function createWebFetchTool(input?: (() => KuloSearch) | WebFetchToolOpti
             url: parsed.href, signal: ctx.abortSignal,
           }));
         }
+        const fetchAllowPrivate = allowPrivate && isPrivate;
         return pageResult(opts.getSearch
-          ? await opts.getSearch().fetch(parsed.href, ctx.abortSignal, { allowPrivateNetwork: allowPrivate })
-          : await fetchWebPage({ url: parsed.href, signal: ctx.abortSignal, allowPrivateNetwork: allowPrivate }));
+          ? await opts.getSearch().fetch(parsed.href, ctx.abortSignal, { allowPrivateNetwork: fetchAllowPrivate })
+          : await fetchWebPage({ url: parsed.href, signal: ctx.abortSignal, allowPrivateNetwork: fetchAllowPrivate }));
       } catch (err) {
-        return H.toolErrorResult(`Web fetch failed: ${P.redactSecrets(err instanceof Error ? err.message : "网页读取失败")}`);
+        return H.toolErrorResult(`Web fetch failed: ${P.redactSecrets(P.redactSensitiveText(err instanceof Error ? err.message : "网页读取失败"))}`);
       }
     },
   });

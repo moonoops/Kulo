@@ -4,7 +4,7 @@ import {
   ANDROID_ACTIONS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText,
   type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
-import { errMsg, FORBIDDEN, isObj } from "./external-agent-rpc.js";
+import { CTRL_RE, errMsg, FORBIDDEN, isObj } from "./external-agent-rpc.js";
 import { closeServer, listenServer, readBoundedBody, safeTokenEqual, tryJson } from "./platform-fs.js";
 export { readBoundedBody, safeTokenEqual } from "./platform-fs.js";
 
@@ -54,6 +54,18 @@ function validBySchema(v: unknown, f: SchemaField, noNull: boolean): boolean {
   return false;
 }
 
+function hasForbiddenKeys(v: unknown): boolean {
+  for (const stack: unknown[] = [v]; stack.length;) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    for (const [k, val] of Object.entries(node)) {
+      if (FORBIDDEN.has(k)) return true;
+      if (val && typeof val === "object") stack.push(val);
+    }
+  }
+  return false;
+}
+
 export interface LoopbackMcpServer<N extends string = string> {
   server: { name: N; url: string; headers: Array<{ name: string; value: string }> };
   port: number; close(): Promise<void>;
@@ -83,7 +95,8 @@ async function startLoopbackMcp<N extends string>(cfg: {
     const host = `127.0.0.1:${port}`;
     if (closed) return send(res, 503);
     const badOrigin = req.headers.origin !== undefined && req.headers.origin !== `http://${host}`;
-    if (req.headers.host !== host || req.url !== "/mcp" || badOrigin) return send(res, 403);
+    const badFetchSite = req.headers["sec-fetch-site"] === "cross-site";
+    if (req.headers.host !== host || req.url !== "/mcp" || badOrigin || badFetchSite) return send(res, 403);
     if (!safeTokenEqual(req.headers.authorization, bearer)) return send(res, 401);
     if (req.method === "HEAD") return send(res, 200);
     if (req.method === "OPTIONS") {
@@ -96,7 +109,11 @@ async function startLoopbackMcp<N extends string>(cfg: {
       return send(res, 405);
     }
     if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) return send(res, 415);
-    if (Number(req.headers["content-length"] ?? 0) > BODY_LIMIT) return send(res, 413);
+    const rawContentLen = req.headers["content-length"];
+    if (rawContentLen !== undefined) {
+      if (typeof rawContentLen !== "string" || !/^\d+$/.test(rawContentLen)) return send(res, 400);
+      if (Number(rawContentLen) > BODY_LIMIT) return send(res, 413);
+    }
     let raw: Buffer;
     try {
       raw = await readBoundedBody(req, BODY_LIMIT);
@@ -106,8 +123,14 @@ async function startLoopbackMcp<N extends string>(cfg: {
     if (closed) return send(res, 503);
     const msg = tryJson(raw.toString("utf8"));
     if (msg === undefined) return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } });
-    if (!isObj(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string" ||
-      (msg.id !== undefined && typeof msg.id !== "string" && typeof msg.id !== "number" && msg.id !== null)) {
+    const validId = msg !== null && typeof msg === "object" && "id" in msg
+      ? (msg as { id: unknown }).id === undefined
+        || (msg as { id: unknown }).id === null
+        || (typeof (msg as { id: unknown }).id === "number" && Number.isFinite((msg as { id: unknown }).id))
+        || (typeof (msg as { id: unknown }).id === "string" && (msg as { id: string }).id.length <= 256 && !CTRL_RE.test((msg as { id: string }).id))
+      : true;
+    if (!isObj(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string" || !msg.method || msg.method.length > 128 ||
+      CTRL_RE.test(msg.method) || (msg.params !== undefined && !isObj(msg.params)) || !validId || hasForbiddenKeys(msg)) {
       return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } });
     }
     if (msg.id === undefined) return send(res, 202);
@@ -126,7 +149,7 @@ async function startLoopbackMcp<N extends string>(cfg: {
     if (msg.method === "tools/list") return reply({ tools: cfg.tools });
     if (msg.method !== "tools/call") return fail(-32601, "Method not found");
     const params = msg.params;
-    const args = isObj(params) ? (params.arguments ?? {}) : undefined;
+    const args = isObj(params) ? (params.arguments === undefined ? {} : params.arguments) : undefined;
     if (!isObj(params) || typeof params.name !== "string" || !allowed.has(params.name) || !cfg.validateArgs(params.name, args)) {
       return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
     }
@@ -170,7 +193,7 @@ const SNAP_MODES = ["interactive", "compact"] as const;
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] as const;
 const nonBlank = (v: unknown) => typeof v === "string" && v.trim().length > 0;
 const isHttpUrl = (v: unknown): boolean => {
-  if (typeof v !== "string") return false;
+  if (typeof v !== "string" || CTRL_RE.test(v)) return false;
   try {
     const u = new URL(v);
     return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password;
@@ -359,7 +382,7 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
     serverName: "kulo-task", label: "task", instructions: instructions || "No task tools enabled.", tools, redact: o.redact, requestTimeoutMs: 30_000,
     validateArgs: (name, args): args is Record<string, unknown> => {
       const def = byName.get(name);
-      if (!def || !isObj(args) || !validBySchema(args, def.inputSchema, false)) return false;
+      if (!def || !isObj(args) || !validBySchema(args, def.inputSchema, true)) return false;
       if (!validateSharedToolSemantics(name, args)) return false;
       if (name === "kulo_living_summary") return args.action === "read" || nonBlank(args.summary);
       if (name === "kulo_collab_call") return nonBlank(args.request_id) && nonBlank(args.agent_id) && nonBlank(args.goal);

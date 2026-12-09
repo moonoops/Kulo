@@ -11,7 +11,10 @@ import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-a
 import * as S from "./state.js";
 
 const BASH_TIMEOUTS = { sandboxed: [60, 300], trusted: [120, 600] } as const;
-const HOME_SENSITIVE = [".ssh", ".gnupg", ".kube", ".aws", ".claude", ".codex", ".gemini", ".antigravity", ".grok", ".cursor", ".opencode", ".kiro", ".copilot", ".dsh"] as const;
+const HOME_SENSITIVE = [
+  ".ssh", ".gnupg", ".kube", ".aws", ".claude", ".codex", ".gemini", ".antigravity",
+  ".grok", ".cursor", ".opencode", ".kiro", ".copilot", ".dsh", ".hermes", ".openclaw",
+] as const;
 const REMOTE_CORE = [
   /(?:^|\/)(?:\.kulo-state|\.secure|\.kulo-env)(?:\/|$)/i,
   /(?:^|\/)\.kulo\/(?:connection|node-identity|cluster-membership|cluster-transition|peer)\.json$/i,
@@ -71,24 +74,181 @@ export interface OrchestratorCodingGuardDeps extends ProtectedPathCheckerConfig 
   hasExternalWorkers?: () => boolean;
 }
 
-function expandHomeToken(token: string): string {
-  if (token === "~" || token === "$HOME" || token === "${HOME}") return os.homedir();
-  if (token.startsWith("~/") || token.startsWith("~\\")) return path.join(os.homedir(), token.slice(2));
-  if (token.startsWith("$HOME/") || token.startsWith("$HOME\\")) return path.join(os.homedir(), token.slice(6));
-  if (token.startsWith("${HOME}/") || token.startsWith("${HOME}\\")) return path.join(os.homedir(), token.slice(8));
+function expandHomeToken(token: string, cwd?: string): string {
+  const home = os.homedir();
+  if (token === "~" || token === "$HOME" || token === "${HOME}") return home;
+  if (token.startsWith("~/") || token.startsWith("~\\")) return path.join(home, token.slice(2));
+  if (token.startsWith("$HOME/") || token.startsWith("$HOME\\")) return path.join(home, token.slice(6));
+  if (token.startsWith("${HOME}/") || token.startsWith("${HOME}\\")) return path.join(home, token.slice(8));
+  if (cwd) {
+    if (token === "$PWD" || token === "${PWD}") return cwd;
+    if (token.startsWith("$PWD/") || token.startsWith("$PWD\\")) return path.join(cwd, token.slice(5));
+    if (token.startsWith("${PWD}/") || token.startsWith("${PWD}\\")) return path.join(cwd, token.slice(7));
+  }
   return token;
 }
 
-function extractCommandPathTokens(cmd: string): string[] {
-  return cmd
-    .split(/[\s"'`<>;|&()=]+/u)
-    .map((t) => t.trim())
-    .filter((t) => Boolean(t && !t.startsWith("-") && (
-      t.includes("/") || t.includes("\\") || t === "~" || t === "$HOME" || t === "${HOME}" || t === ".env"
-      || HOME_SENSITIVE.includes(t as typeof HOME_SENSITIVE[number])
-      || KULO_CORE_STATE_SENSITIVE_NAMES.includes(t as typeof KULO_CORE_STATE_SENSITIVE_NAMES[number])
-      || isRemoteKuloCorePath(t)
-    )));
+const SHELL_VAR_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
+const INLINE_SHELL_CMD_RE = /^(?:(?:\/[^\s/]+)*\/)?(?:ba|z|da|k|a)?sh$|^eval$/i;
+
+function substituteVars(word: string, vars: ReadonlyMap<string, string>): string {
+  let out = word;
+  for (let pass = 0; pass < 3; pass++) {
+    const next = out.replace(SHELL_VAR_RE, (full, br, bare) => vars.get((br ?? bare) as string) ?? full);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function expandSimpleBraces(word: string): string[] {
+  const m = /^([^{}]*)\{([^{}]+)\}([^{}]*)$/.exec(word);
+  if (!m || !m[2]!.includes(",")) return [word];
+  const parts = m[2]!.split(",").slice(0, 16);
+  return parts.map((p) => `${m[1]}${p}${m[3]}`);
+}
+
+interface ParsedShellSeg { words: string[]; subCommands: string[] }
+
+function parseShellSegments(cmd: string): ParsedShellSeg[] {
+  const segments: ParsedShellSeg[] = [];
+  let words: string[] = [];
+  let subCommands: string[] = [];
+  let cur = "";
+  let hasWord = false;
+  const pushWord = () => { if (hasWord) { words.push(cur); cur = ""; hasWord = false; } };
+  const pushSeg = () => { pushWord(); if (words.length || subCommands.length) { segments.push({ words, subCommands }); words = []; subCommands = []; } };
+
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    if (ch === "'" || ch === '"') {
+      hasWord = true;
+      const q = ch;
+      for (i++; i < cmd.length && cmd[i] !== q; i++) {
+        if (q === '"' && cmd[i] === "\\" && i + 1 < cmd.length) {
+          const nxt = cmd[i + 1]!;
+          if ('"\\$`\n'.includes(nxt)) { if (nxt !== "\n") cur += nxt; i++; continue; }
+        }
+        if (q === '"' && ((cmd[i] === "$" && cmd[i + 1] === "(") || cmd[i] === "`")) {
+          const start = i;
+          if (cmd[i] === "`") {
+            let j = i + 1;
+            while (j < cmd.length && cmd[j] !== "`") j += cmd[j] === "\\" ? 2 : 1;
+            subCommands.push(cmd.slice(i + 1, j));
+            i = j;
+          } else {
+            let j = i + 2, depth = 1;
+            while (j < cmd.length && depth > 0) {
+              if (cmd[j] === "(") depth++;
+              else if (cmd[j] === ")") depth--;
+              j++;
+            }
+            subCommands.push(cmd.slice(start + 2, Math.max(start + 2, j - 1)));
+            i = j - 1;
+          }
+          continue;
+        }
+        cur += cmd[i]!;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      hasWord = true;
+      if (cmd[i + 1] !== "\n") cur += cmd[i + 1]!;
+      i++;
+      continue;
+    }
+    if ((ch === "$" && cmd[i + 1] === "(") || ch === "`") {
+      hasWord = true;
+      if (ch === "`") {
+        let j = i + 1;
+        while (j < cmd.length && cmd[j] !== "`") j += cmd[j] === "\\" ? 2 : 1;
+        subCommands.push(cmd.slice(i + 1, j));
+        i = j;
+      } else {
+        let j = i + 2, depth = 1;
+        while (j < cmd.length && depth > 0) {
+          if (cmd[j] === "(") depth++;
+          else if (cmd[j] === ")") depth--;
+          j++;
+        }
+        subCommands.push(cmd.slice(i + 2, Math.max(i + 2, j - 1)));
+        i = j - 1;
+      }
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "|" || ch === "&") {
+      if ((ch === "&" || ch === "|") && cmd[i + 1] === ch) i++;
+      else if (ch === "|" && cmd[i + 1] === "&") i++;
+      pushSeg();
+      continue;
+    }
+    if (ch === "<" || ch === ">" || ch === "(" || ch === ")") {
+      pushWord();
+      if ((ch === "<" || ch === ">") && cmd[i + 1] === ch) i++;
+      continue;
+    }
+    if (/\s/u.test(ch)) { pushWord(); continue; }
+    hasWord = true;
+    cur += ch;
+  }
+  pushSeg();
+  return segments;
+}
+
+interface ExtractedBashTarget { token: string; baseDir: string }
+
+function collectBashTargets(
+  cmd: string,
+  initialCwd: string,
+  wsDir: string,
+  vars: Map<string, string>,
+  depth: number,
+  out: ExtractedBashTarget[],
+): void {
+  if (depth > 4 || !cmd.trim()) return;
+  let curDir = initialCwd;
+  for (const seg of parseShellSegments(cmd)) {
+    for (const sub of seg.subCommands) collectBashTargets(sub, curDir, wsDir, new Map(vars), depth + 1, out);
+    const words = seg.words;
+    let idx = 0;
+    while (idx < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[idx]!)) {
+      const w = words[idx++]!;
+      const eq = w.indexOf("=");
+      const key = w.slice(0, eq);
+      const rawVal = w.slice(eq + 1);
+      const subVal = expandHomeToken(substituteVars(rawVal, vars), curDir);
+      vars.set(key, subVal);
+      for (const b of expandSimpleBraces(subVal)) out.push({ token: b, baseDir: curDir });
+    }
+    if (idx < words.length && (words[idx] === "cd" || words[idx] === "pushd")) {
+      const arg = words[idx + 1] && !words[idx + 1]!.startsWith("-") ? words[idx + 1]! : "~";
+      const nextRaw = expandHomeToken(substituteVars(arg, vars), curDir);
+      out.push({ token: nextRaw, baseDir: curDir });
+      curDir = path.resolve(curDir, nextRaw);
+    }
+    if (idx < words.length && INLINE_SHELL_CMD_RE.test(words[idx]!)) {
+      for (let k = idx + 1; k < words.length; k++) {
+        if (!words[k]!.startsWith("-")) collectBashTargets(words[k]!, curDir, wsDir, new Map(vars), depth + 1, out);
+      }
+    }
+    for (const rawWord of words.slice(idx)) {
+      if (!rawWord || (rawWord.startsWith("-") && !rawWord.includes("="))) continue;
+      const cand = rawWord.includes("=") && rawWord.startsWith("-") ? rawWord.slice(rawWord.indexOf("=") + 1) : rawWord;
+      const expanded = substituteVars(cand, vars);
+      for (const variant of expandSimpleBraces(expanded)) {
+        out.push({ token: expandHomeToken(variant, curDir), baseDir: curDir });
+        if (curDir !== wsDir) out.push({ token: expandHomeToken(variant, wsDir), baseDir: wsDir });
+      }
+    }
+  }
+}
+
+function extractCommandPathTargets(cmd: string, wsDir: string): ExtractedBashTarget[] {
+  const vars = new Map<string, string>([["HOME", os.homedir()], ["PWD", wsDir]]);
+  const out: ExtractedBashTarget[] = [];
+  collectBashTargets(cmd, wsDir, wsDir, vars, 0, out);
+  return out;
 }
 
 export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuardDeps) {
@@ -134,8 +294,9 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
 
         if (name !== "bash") {
           const raw = String((args as { path?: unknown })?.path ?? "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/gu, " ").replace(/^@/u, "");
+          const normalizedRaw = isLocal ? expandHomeToken(raw, wsDir) : raw;
           let abs: string;
-          try { abs = api.env ? getOrThrow(await api.env.absolutePath(raw, ctx)) : path.resolve(wsDir, expandHomeToken(raw)); } catch (e) { return redactErr(e); }
+          try { abs = api.env ? getOrThrow(await api.env.absolutePath(normalizedRaw, ctx)) : path.resolve(wsDir, normalizedRaw); } catch (e) { return redactErr(e); }
           if (isLocal) {
             const b = checkProtected(abs, { forceSandboxed: activeSet });
             if (b) return toolErrorResult(b);
@@ -162,18 +323,29 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
           || KULO_CORE_STATE_SENSITIVE_NAMES.some((n) => cmd.includes(path.join(d.stateDir, n)))
           || (!trusted && /\b(?:systemd-creds|secret-tool)\b/.test(cmd)) || /\.secure[/\\]linux-keystore\b/.test(cmd)
         ) return toolErrorResult("禁止通过 bash 直接访问私有身份目录或 Kulo 核心状态凭据文件。");
-        for (const tok of extractCommandPathTokens(cmd)) {
-          const expanded = expandHomeToken(tok);
-          if (isRemoteKuloCorePath(expanded) || isRemoteKuloCorePath(tok)) {
+        for (const { token, baseDir } of extractCommandPathTargets(cmd, wsDir)) {
+          if (isRemoteKuloCorePath(token)) {
             return toolErrorResult("禁止通过 bash 直接访问 Kulo 核心运行状态、数据库或凭据文件。");
           }
-          if (!trusted && (path.posix.basename(expanded.replace(/\\/g, "/")) === ".env" || isApplicationPrivatePath(expanded))) {
+          if (!trusted && (path.posix.basename(token.replace(/\\/g, "/")) === ".env" || isApplicationPrivatePath(token))) {
             return toolErrorResult("主脑沙箱禁止通过 bash 直接访问敏感密钥或私有应用数据。");
           }
           if (isLocal) {
-            const resolved = path.resolve(wsDir, expanded);
+            const resolved = path.resolve(baseDir, token);
             const blocked = checkProtected(resolved, { forceSandboxed: activeSet });
             if (blocked) return toolErrorResult(blocked);
+            if (isRemoteKuloCorePath(resolved)) {
+              return toolErrorResult("禁止通过 bash 直接访问 Kulo 核心运行状态、数据库或凭据文件。");
+            }
+            if (enforceRedirectGuard) {
+              const canonResolved = safeCanonicalPath(resolved);
+              const hit = tickets.find((t) =>
+                S.isTicketHoldingWriteLock(t) && t.workspaceDir && d.envManager.isLocalEnv(t.envId) && withinResolved(canonResolved, safeCanonicalPath(t.workspaceDir)),
+              );
+              if (hit) {
+                return toolErrorResult(`目标工作区 ${hit.workspaceDir} 正在由活跃工单 ${hit.id}（${hit.title}）持有写锁；请勿在主脑争抢同一目录写锁，改用 kulo_steer('${hit.id}') 或等待其释放写锁。`);
+              }
+            }
           }
         }
         const wsLock = checkLock(wsDir);

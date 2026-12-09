@@ -37,9 +37,18 @@ export interface ProjectKuloSkillsOptions {
 const SAFE_SKILL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const IGNORED_NAMES = new Set([".git", "node_modules", ".DS_Store", ".gitignore", ".gitattributes", "__pycache__"]);
 const EXTRA_SENSITIVE_RE =
-  /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.ssh|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|credentials?(?:\.[^.]+)?|secrets?(?:\.[^.]+)?|tokens?(?:\.[^.]+)?|auth\.json|.*\.(?:key|pem|p12|pfx|env|db|sqlite3?|cookies))$/i;
+  /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.ssh|\.aws|\.kube|\.gnupg|\.docker|\.pgpass|\.my\.cnf|kubeconfig|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|(?:credentials?|secrets?|tokens?|api[_-]?keys?|passwords?|passwds?|service[_-]?account)(?:[._-][^.]+)?(?:\.[^.]+)?|auth\.json|.*\.(?:key|pem|p8|p12|pfx|jks|keystore|kdbx|env|db|sqlite3?|cookies))$/i;
 const BUNDLE_MARKER = ".kulo-bundle-complete";
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
+const MAX_SKILLS_PER_BUNDLE = 64;
+const MAX_SKILL_DEPTH = 24;
+const MAX_SKILL_ENTRIES = 4096;
+const MAX_FILES_PER_SKILL = 512;
+const MAX_TOTAL_BUNDLE_FILES = 2048;
+const MAX_SKILL_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_SKILL_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_BUNDLE_TOTAL_BYTES = 64 * 1024 * 1024;
 
 interface ScannedFile {
   relPath: string;
@@ -80,12 +89,16 @@ function assertSafeSourceDir(rawDir: string): string {
   return fs.realpathSync(resolved);
 }
 
-function readNoFollowBytes(filePath: string): Buffer {
-  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | NOFOLLOW);
+function readNoFollowBytes(filePath: string, maxBytes: number): Buffer {
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | NOFOLLOW | NONBLOCK);
   try {
     const st = fs.fstatSync(fd);
     if (!st.isFile()) throw new Error(`Skill entry is not a regular file: ${filePath}`);
-    return fs.readFileSync(fd);
+    if (st.nlink > 1) throw new Error(`Skill entry must not be a hardlink: ${filePath}`);
+    if (st.size > maxBytes) throw new Error(`Skill file exceeds maximum size limit: ${filePath}`);
+    const bytes = fs.readFileSync(fd);
+    if (bytes.length > maxBytes) throw new Error(`Skill file exceeds maximum size limit: ${filePath}`);
+    return bytes;
   } finally {
     fs.closeSync(fd);
   }
@@ -95,11 +108,22 @@ function scanSkillSource(skill: SkillBundleSource): ScannedSkill {
   assertValidSkillId(skill.id);
   const canonSource = assertSafeSourceDir(skill.sourceDir);
   const files: ScannedFile[] = [];
+  let entriesScanned = 0;
+  let skillBytes = 0;
 
-  const walk = (absDir: string, relDir: string) => {
+  const walk = (absDir: string, relDir: string, depth: number) => {
+    if (depth > MAX_SKILL_DEPTH) {
+      throw new Error(`Skill directory depth exceeds limit (${MAX_SKILL_DEPTH}): ${skill.id}`);
+    }
     const entries = fs.readdirSync(absDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const name of entries) {
-      if (name === ".." || name === "." || IGNORED_NAMES.has(name) || isSensitiveEntry(name)) continue;
+      if (++entriesScanned > MAX_SKILL_ENTRIES) {
+        throw new Error(`Skill entry count exceeds limit (${MAX_SKILL_ENTRIES}): ${skill.id}`);
+      }
+      if (!name || name === ".." || name === "." || IGNORED_NAMES.has(name) || isSensitiveEntry(name)) continue;
+      if (name.includes("/") || name.includes("\\") || CTRL_RE.test(name) || FORBIDDEN.has(name)) {
+        throw new Error(`Invalid skill entry name: ${name}`);
+      }
       const absEntry = path.join(absDir, name);
       const relPath = relDir ? `${relDir}/${name}` : name;
       const st = fs.lstatSync(absEntry);
@@ -115,24 +139,42 @@ function scanSkillSource(skill: SkillBundleSource): ScannedSkill {
         if (!isWithinCanonicalDir(canonChild, canonSource)) {
           throw new Error(`Skill directory escapes source root: ${relPath}`);
         }
-        walk(absEntry, relPath);
+        walk(absEntry, relPath, depth + 1);
       } else if (st.isFile()) {
-        const bytes = readNoFollowBytes(absEntry);
+        if (st.nlink > 1) {
+          throw new Error(`Skill entry must not be a hardlink: ${relPath}`);
+        }
+        if (files.length >= MAX_FILES_PER_SKILL) {
+          throw new Error(`Skill exceeds maximum file count (${MAX_FILES_PER_SKILL}): ${skill.id}`);
+        }
+        if (st.size > MAX_SKILL_FILE_BYTES) {
+          throw new Error(`Skill file exceeds maximum size (${MAX_SKILL_FILE_BYTES} bytes): ${relPath}`);
+        }
+        const bytes = readNoFollowBytes(absEntry, MAX_SKILL_FILE_BYTES);
+        skillBytes += bytes.length;
+        if (skillBytes > MAX_SKILL_TOTAL_BYTES) {
+          throw new Error(`Skill exceeds maximum total size (${MAX_SKILL_TOTAL_BYTES} bytes): ${skill.id}`);
+        }
         files.push({
           relPath,
           bytes,
           executable: (st.mode & 0o111) !== 0,
           fileHash: sha256(bytes),
         });
+      } else {
+        throw new Error(`Skill entry is not a regular file or directory: ${relPath}`);
       }
     }
   };
 
-  walk(canonSource, "");
+  walk(canonSource, "", 0);
   if (!files.some((f) => f.relPath === "SKILL.md")) {
-    const cleanName = sanitizeSingleLine(skill.name || skill.id, 120);
-    const cleanDesc = sanitizeSingleLine(skill.description || cleanName, 400);
-    const fallback = Buffer.from(`---\nname: ${JSON.stringify(cleanName)}\ndescription: ${JSON.stringify(cleanDesc)}\n---\n`, "utf8");
+    const cleanName = sanitizeSingleLine(typeof skill.name === "string" && skill.name ? skill.name : skill.id, 120);
+    const cleanDesc = sanitizeSingleLine(typeof skill.description === "string" && skill.description ? skill.description : cleanName, 400);
+    const fallback = Buffer.from(`---\nname: ${yamlDoubleQuote(cleanName)}\ndescription: ${yamlDoubleQuote(cleanDesc)}\n---\n`, "utf8");
+    if (files.length >= MAX_FILES_PER_SKILL || skillBytes + fallback.length > MAX_SKILL_TOTAL_BYTES) {
+      throw new Error(`Skill exceeds maximum bounds with manifest: ${skill.id}`);
+    }
     files.unshift({ relPath: "SKILL.md", bytes: fallback, executable: false, fileHash: sha256(fallback) });
   }
 
@@ -149,11 +191,22 @@ function scanSkillSource(skill: SkillBundleSource): ScannedSkill {
 }
 
 function sanitizeSingleLine(value: string, maxLen: number): string {
-  return value.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
+  return value
+    .replace(/[\x00-\x1f\x7f\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function yamlDoubleQuote(value: string): string {
+  return JSON.stringify(value)
+    .replace(/\u0085/g, "\\u0085")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
 function buildDshPatchYaml(skillsDir: string): string {
-  const quotedPath = JSON.stringify(skillsDir);
+  const quotedPath = yamlDoubleQuote(skillsDir);
   return [
     "skill-filesystem:",
     "  enabled: true",
@@ -205,6 +258,9 @@ function layoutForKind(
 
 /** Projects verified read-only Kulo skill bundles into per-agent native layouts under stateDir. */
 export function projectKuloSkillsForAgent(opts: ProjectKuloSkillsOptions): ProjectedSkillConfig {
+  if (typeof opts.stateDir !== "string" || !opts.stateDir.trim() || opts.stateDir.includes("\0") || CTRL_RE.test(opts.stateDir) || opts.stateDir.split(/[\\/]/).includes("..")) {
+    throw new Error("Invalid skill bundle stateDir");
+  }
   const bundlesRoot = ensurePrivateDir(path.join(path.resolve(opts.stateDir), "skill-bundles"));
   if (!opts.skills.length) {
     return {
@@ -216,12 +272,23 @@ export function projectKuloSkillsForAgent(opts: ProjectKuloSkillsOptions): Proje
       syncedSkillIds: [],
     };
   }
+  if (opts.skills.length > MAX_SKILLS_PER_BUNDLE) {
+    throw new Error(`Too many skills in bundle (${opts.skills.length} > ${MAX_SKILLS_PER_BUNDLE})`);
+  }
 
   const seenIds = new Set<string>();
+  let totalFiles = 0;
+  let totalBytes = 0;
   const scanned = opts.skills.map((s) => {
     const item = scanSkillSource(s);
-    if (seenIds.has(item.skill.id)) throw new Error(`Duplicate skill id: ${item.skill.id}`);
-    seenIds.add(item.skill.id);
+    const idKey = item.skill.id.toLowerCase();
+    if (seenIds.has(idKey)) throw new Error(`Duplicate skill id: ${item.skill.id}`);
+    seenIds.add(idKey);
+    totalFiles += item.files.length;
+    totalBytes += item.files.reduce((sum, f) => sum + f.bytes.length, 0);
+    if (totalFiles > MAX_TOTAL_BUNDLE_FILES || totalBytes > MAX_BUNDLE_TOTAL_BYTES) {
+      throw new Error("Projected skill bundle exceeds file count or size limit");
+    }
     return item;
   }).sort((a, b) => (a.skill.id < b.skill.id ? -1 : a.skill.id > b.skill.id ? 1 : 0));
 
@@ -243,10 +310,7 @@ export function projectKuloSkillsForAgent(opts: ProjectKuloSkillsOptions): Proje
   const indexPrompt = buildIndexPrompt(syncedSkills);
 
   const existing = trySync(() => fs.lstatSync(bundleDir));
-  const markerOk = Boolean(trySync(() => {
-    const mst = fs.lstatSync(markerPath);
-    return mst.isFile() && !mst.isSymbolicLink();
-  }));
+  const markerOk = Boolean(trySync(() => readNoFollowBytes(markerPath, 128).toString("utf8").trim() === bundleHash));
   if (existing && !existing.isSymbolicLink() && existing.isDirectory() && markerOk) {
     return {
       bundleRoot: bundleDir,
@@ -268,8 +332,13 @@ export function projectKuloSkillsForAgent(opts: ProjectKuloSkillsOptions): Proje
     for (const item of scanned) {
       const skillDest = path.join(skillsBase, item.skill.id);
       fs.mkdirSync(skillDest, { recursive: true, mode: 0o700 });
+      const canonSkillDest = path.resolve(skillDest);
       for (const f of item.files) {
-        writeReadonlyFile(path.join(skillDest, f.relPath), f.bytes, f.executable);
+        const destFile = path.resolve(skillDest, f.relPath);
+        if (!isWithinCanonicalDir(destFile, canonSkillDest)) {
+          throw new Error(`Skill destination escapes bundle directory: ${f.relPath}`);
+        }
+        writeReadonlyFile(destFile, f.bytes, f.executable);
       }
     }
     if (opts.kind === "claude-code") {
@@ -335,11 +404,17 @@ export function prepareAgentSkillLaunch(opts: {
   const seen = new Set<string>();
   let dshPatchPath: string | undefined;
 
+  const isRegularNoSymlink = (target: string, type: "dir" | "file"): boolean => {
+    const st = trySync(() => fs.lstatSync(target));
+    if (!st || st.isSymbolicLink()) return false;
+    return type === "dir" ? st.isDirectory() : st.isFile() && st.nlink <= 1;
+  };
+
   const collectSlugs = (dir: string): boolean => {
-    if (!fs.existsSync(dir)) return false;
+    if (!isRegularNoSymlink(dir, "dir")) return false;
     let found = false;
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (!ent.name.startsWith(".") && ent.isDirectory() && SAFE_SKILL_ID_RE.test(ent.name)) {
+      if (!ent.name.startsWith(".") && !ent.isSymbolicLink() && ent.isDirectory() && SAFE_SKILL_ID_RE.test(ent.name)) {
         slugs.add(ent.name);
         found = true;
       }
@@ -352,17 +427,17 @@ export function prepareAgentSkillLaunch(opts: {
     const norm = path.resolve(raw);
     if (seen.has(norm)) continue;
     seen.add(norm);
-    if (!fs.existsSync(norm)) {
+    const lst = trySync(() => fs.lstatSync(norm));
+    if (!lst) {
       const base = path.basename(norm);
       if (base !== "skills" && base !== ".agents" && SAFE_SKILL_ID_RE.test(base)) slugs.add(base);
       continue;
     }
-    const lst = trySync(() => fs.lstatSync(norm));
-    if (!lst || lst.isSymbolicLink() || !fs.statSync(norm).isDirectory()) continue;
-    const hasSkillMd = fs.existsSync(path.join(norm, "SKILL.md"));
-    const hasAgentsSkills = fs.existsSync(path.join(norm, ".agents", "skills"));
-    const hasClaudePlugin = fs.existsSync(path.join(norm, ".claude-plugin", "plugin.json"));
-    const hasSkillsDir = fs.existsSync(path.join(norm, "skills"));
+    if (lst.isSymbolicLink() || !lst.isDirectory()) continue;
+    const hasSkillMd = isRegularNoSymlink(path.join(norm, "SKILL.md"), "file");
+    const hasAgentsSkills = isRegularNoSymlink(path.join(norm, ".agents"), "dir") && isRegularNoSymlink(path.join(norm, ".agents", "skills"), "dir");
+    const hasClaudePlugin = isRegularNoSymlink(path.join(norm, ".claude-plugin"), "dir") && isRegularNoSymlink(path.join(norm, ".claude-plugin", "plugin.json"), "file");
+    const hasSkillsDir = isRegularNoSymlink(path.join(norm, "skills"), "dir");
     if (hasSkillMd && !hasAgentsSkills && !hasClaudePlugin) {
       const id = path.basename(norm);
       if (!SAFE_SKILL_ID_RE.test(id)) continue;
@@ -374,7 +449,7 @@ export function prepareAgentSkillLaunch(opts: {
     if (hasClaudePlugin) claudePluginDirs.push(norm);
     if (opts.kind === "antigravity") agyAddDirs.push(norm);
     const maybeDsh = path.join(norm, "dsh-patch.yml");
-    if (!dshPatchPath && fs.existsSync(maybeDsh)) dshPatchPath = maybeDsh;
+    if (!dshPatchPath && isRegularNoSymlink(maybeDsh, "file")) dshPatchPath = maybeDsh;
     let nested = false;
     if (hasAgentsSkills) {
       const d = path.join(norm, ".agents", "skills");
