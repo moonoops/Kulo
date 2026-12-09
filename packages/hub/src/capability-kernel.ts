@@ -124,10 +124,19 @@ const desktopSessionId = (ctx: CapabilityCallContext) =>
 
 function assertSafeObject(v: unknown, label: string): Record<string, unknown> {
   if (!isRecord(v)) fail("invalid_arguments", `${label}必须是 JSON 对象。`);
+  const seen = new Set<object>();
   for (const stack: unknown[] = [v]; stack.length; ) {
     const cur = stack.pop();
+    if (typeof cur === "string") {
+      if (cur.includes("\0")) fail("invalid_arguments", `${label}包含非法空字符。`);
+      continue;
+    }
     if (!cur || typeof cur !== "object") continue;
+    if (seen.has(cur)) fail("invalid_arguments", `${label}包含循环引用。`);
+    seen.add(cur);
     if (Array.isArray(cur)) { cur.forEach((x) => stack.push(x)); continue; }
+    const proto = Object.getPrototypeOf(cur);
+    if (proto !== Object.prototype && proto !== null) fail("invalid_arguments", `${label}必须是普通 JSON 对象。`);
     for (const [k, val] of Object.entries(cur)) {
       if (FORBIDDEN.has(k)) fail("invalid_arguments", `${label}包含禁止字段 '${k}'。`);
       stack.push(val);
@@ -234,32 +243,21 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
         });
       }
       const snapshotMode = optStr(args.snapshot_mode ?? args.snapshotMode);
+      const baseReq = compact({
+        tool: "browser" as const, action,
+        sessionId: action === "status" ? undefined : (ctx.browserSessionId ?? "kulo-pool-default"),
+        url: optStr(args.url), ref: optStr(args.ref),
+        text: typeof args.text === "string" ? args.text : undefined, direction: optStr(args.direction),
+        amount: optNum(args.amount), timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs),
+        returnSnapshot: typeof args.snapshot === "boolean" ? args.snapshot : undefined,
+        mode: action === "snapshot" ? snapshotMode : undefined,
+        snapshotMode: action !== "snapshot" ? snapshotMode : undefined,
+        steps, executionMode: ctx.executionMode,
+      });
+      if (!P.isComputerUseRequest(baseReq)) fail("invalid_arguments", "浏览器操作参数无效。");
       const res = ctx.browserSessionId && deps.browserSessionExecute
-        ? await (() => {
-            const envId = ctx.envId ?? deps.computerUse?.defaultEnvId?.() ?? deps.defaultEnvId?.() ?? "local";
-            const request = compact({
-              tool: "browser" as const, action,
-              sessionId: action === "status" ? undefined : ctx.browserSessionId,
-              url: optStr(args.url), ref: optStr(args.ref),
-              text: typeof args.text === "string" ? args.text : undefined, direction: optStr(args.direction),
-              amount: optNum(args.amount), timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs),
-              returnSnapshot: typeof args.snapshot === "boolean" ? args.snapshot : undefined,
-              mode: action === "snapshot" ? snapshotMode : undefined,
-              snapshotMode: action !== "snapshot" ? snapshotMode : undefined,
-              steps, executionMode: ctx.executionMode,
-            });
-            if (!P.isComputerUseRequest(request)) fail("invalid_arguments", "浏览器操作参数无效。");
-            return deps.browserSessionExecute!(envId, request, ctx);
-          })()
-        : await pool.execute(ownerId, compact({
-            tool: "browser" as const, action, profileRef, url: optStr(args.url), ref: optStr(args.ref),
-            text: typeof args.text === "string" ? args.text : undefined, direction: optStr(args.direction),
-            amount: optNum(args.amount), timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs),
-            returnSnapshot: typeof args.snapshot === "boolean" ? args.snapshot : undefined,
-            mode: action === "snapshot" ? snapshotMode : undefined,
-            snapshotMode: action !== "snapshot" ? snapshotMode : undefined,
-            steps, executionMode: ctx.executionMode,
-          }) as never, ctx.signal);
+        ? await deps.browserSessionExecute(ctx.envId ?? deps.computerUse?.defaultEnvId?.() ?? deps.defaultEnvId?.() ?? "local", baseReq, ctx)
+        : await pool.execute(ownerId, compact({ ...baseReq, sessionId: undefined, profileRef }) as never, ctx.signal);
       if (!ctx.readOnly && isRecord(res.data) && (res.data.handoffRequired === true || res.data.requiresHandoff === true || res.data.needsHuman === true)) {
         return triggerHandoff("browser", ctx, {
           reason: optStr(res.data.handoffReason ?? res.data.reason) ?? "页面需要人工完成验证或登录。",
@@ -374,7 +372,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
         return toJson({ bundles: id ? bundles.filter((b) => b.id === id) : bundles });
       }
       if (SKILL_MGMT_ACTIONS.has(action)) {
-        if (ctx.ticketId || ctx.readOnly) fail("capability_forbidden", "仅主对话可以管理 Skill。");
+        if (ctx.scope === "worker" || ctx.ticketId || ctx.readOnly) fail("capability_forbidden", "仅主对话可以管理 Skill。");
         const manage = reqPort(skills.manage, "Skill 管理接口未启用。");
         return toJson(await manage(compact({
           action: action as "import" | "enable" | "disable" | "update" | "remove" | "rollback",
@@ -391,11 +389,19 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       const search = reqPort(deps.search, "Web 搜索与网页读取服务未启用。");
       const args = assertSafeObject(rawArgs, "web args"), action = reqStr(args.action, "action");
       if (action === "search") {
+        const rawMax = args.max_results ?? args.maxResults;
+        if (rawMax !== undefined && (typeof rawMax !== "number" || !Number.isSafeInteger(rawMax) || rawMax < 1 || rawMax > 10)) {
+          fail("invalid_arguments", "max_results 须为 1 到 10 的整数。");
+        }
+        const timeRange = optStr(args.time_range ?? args.timeRange);
+        if (timeRange !== undefined && !["day", "week", "month", "year"].includes(timeRange)) {
+          fail("invalid_arguments", "time_range 仅支持 day/week/month/year。");
+        }
         return toJson(await search.search(compact({
-          query: reqStr(args.query, "query"), maxResults: optNum(args.max_results ?? args.maxResults),
+          query: reqStr(args.query, "query"), maxResults: rawMax as number | undefined,
           includeDomains: optStrArr(args.include_domains ?? args.includeDomains),
           excludeDomains: optStrArr(args.exclude_domains ?? args.excludeDomains),
-          timeRange: optStr(args.time_range ?? args.timeRange) as P.WebSearchInput["timeRange"],
+          timeRange: timeRange as P.WebSearchInput["timeRange"],
         }), ctx.signal));
       }
       if (action === "fetch") {
@@ -411,6 +417,9 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       const args = assertSafeObject(rawArgs, "present args"), action = reqStr(args.action, "action");
       if (!Object.hasOwn(PRESENT_METHOD_MAP, action)) fail("invalid_arguments", `不支持的 present 操作 '${action}'。`);
       const act = action as PresentAction;
+      if (ctx.readOnly && act !== "inspect_asset" && act !== "media_status") {
+        fail("capability_readonly", "当前角色只读，禁止修改展示卡片或生成媒体资产。");
+      }
       if (typeof handler === "function") return toJson(await handler(ctx, act, args));
       const specific = handler[PRESENT_METHOD_MAP[act]] as ((c: CapabilityCallContext, a: Record<string, unknown>) => Promise<unknown>) | undefined;
       if (specific) return toJson(await specific.call(handler, ctx, args));
@@ -420,20 +429,30 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
 
     async livingSummary(ctx, rawArgs) {
       const args = assertSafeObject(rawArgs, "livingSummary args"), action = optStr(args.action) ?? "read";
+      const reqTicketId = optStr(args.ticket_id ?? args.ticketId);
+      if (reqTicketId && ctx.ticketId && reqTicketId !== ctx.ticketId) {
+        fail("capability_forbidden", "只能访问当前任务所属的 Living Summary。");
+      }
+      const section = optStr(args.section);
+      if (section !== undefined && !["progress", "decisions", "findings", "blockers", "handoff"].includes(section)) {
+        fail("invalid_arguments", "section 仅支持 progress/decisions/findings/blockers/handoff。");
+      }
       const scope: LivingSummaryReadInput["scope"] = ctx.ticketId ? (ctx.projectId ? "worker_project" : "worker_ephemeral") : "main";
       const target: LivingSummaryReadInput = compact({
-        scope, projectId: ctx.projectId, ticketId: ctx.ticketId, conversationId: ctx.conversationId,
+        scope, projectId: scope === "worker_ephemeral" ? undefined : ctx.projectId, ticketId: ctx.ticketId, conversationId: ctx.conversationId,
       });
       if (action === "read") {
         const readFn = reqPort(deps.readLivingSummary, "Living Summary 读取端口未启用。");
-        return toJson(compact({ scope, projectId: ctx.projectId, summary: (await readFn(target)) ?? "" }));
+        return toJson(compact({ scope, projectId: target.projectId, summary: (await readFn(target)) ?? "" }));
       }
       if (action === "update" || action === "append") {
-        if (ctx.readOnly || !deps.writeLivingSummary) {
+        if (ctx.readOnly || scope === "worker_ephemeral" || !deps.writeLivingSummary) {
           fail("living_summary_readonly", "Living Summary 在当前上下文为只读，请通过 kulo_task_report 的 proposed_facts 字段提交新事实。");
         }
+        const summary = reqStr(args.summary, "summary");
+        if (summary.length > 16_000) fail("invalid_arguments", "summary 长度超出限制。");
         return toJson(await deps.writeLivingSummary(compact({
-          ...target, action: action as "update" | "append", summary: reqStr(args.summary, "summary"), section: optStr(args.section),
+          ...target, action: action as "update" | "append", summary, section,
         })));
       }
       fail("invalid_arguments", `不支持的 livingSummary 操作 '${action}'。`);

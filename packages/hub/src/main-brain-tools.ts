@@ -80,18 +80,27 @@ const CAPABILITY_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototyp
 
 function assertSafeCapabilityArgs(value: unknown, h: MainBrainToolArgHelpers): Record<string, unknown> {
   if (!isRecord(value)) h.badArg("参数无效。");
+  const seen = new Set<object>();
   const stack: unknown[] = [value];
   while (stack.length) {
     const node = stack.pop();
-    if (Array.isArray(node)) {
-      for (const item of node) if (item && typeof item === "object") stack.push(item);
+    if (typeof node === "string") {
+      if (node.includes("\0")) h.badArg("参数包含非法空字符。");
       continue;
     }
     if (!node || typeof node !== "object") continue;
+    if (seen.has(node)) h.badArg("参数包含循环引用。");
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item);
+      continue;
+    }
+    const proto = Object.getPrototypeOf(node);
+    if (proto !== Object.prototype && proto !== null) h.badArg("参数无效。");
     for (const [k, v] of Object.entries(node)) {
       if (CAPABILITY_FORBIDDEN_KEYS.has(k)) h.badArg(`不支持字段 '${k}'。`);
       if (typeof v === "string" && v.includes("\0")) h.badArg("参数包含非法空字符。");
-      if (v && typeof v === "object") stack.push(v);
+      if (v !== null && (typeof v === "object" || typeof v === "string")) stack.push(v);
     }
   }
   return value;
@@ -270,7 +279,9 @@ function parseScheduleSpec(a: Record<string, unknown>, h: MainBrainToolArgHelper
     expr: h.optText(a.cron_expr, "cron_expr", 120),
   });
   if (!kind && !Object.keys(fields).length) return undefined;
-  return MainCheckinScheduleSpecSchema.parse({ kind, ...fields });
+  const parsed = MainCheckinScheduleSpecSchema.safeParse({ kind, ...fields });
+  if (!parsed.success) h.badArg("调度参数 schedule_kind 或字段无效。");
+  return parsed.data;
 }
 
 export async function dispatchMainBrainSchedule(
