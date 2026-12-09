@@ -39,6 +39,7 @@ type RunReq = Extract<P.ExternalAgentRequest, { operation: "run" }>;
 interface LiveRun {
   stored: S.StoredRun; deadline?: number; lastHb?: number; driver?: D.ExternalDriver;
   mcp?: ExternalAgentMcpServer | MainBrainMcpServer; submitted: boolean; launched?: boolean;
+  launchDone?: boolean; launchPromise?: Promise<void>; launchCtl?: AbortController; pendingPipes: number;
   roBefore?: S.RoSnap; cleanups?: Array<() => Promise<boolean>>;
   termW?: Set<() => void>; drvW?: Set<() => void>; timer?: NodeJS.Timeout;
   perms: Map<string, { choices: Set<string>; resolve: (v: string) => void }>;
@@ -112,6 +113,9 @@ export class ExternalAgentService {
         }
         if (!pending) {
           st.run.quiescent = true;
+          if (st.workspaceMode === "read_only" && st.executionCwd && st.executionCwd !== st.cwd && fs.existsSync(st.executionCwd)) {
+            R.ignore(() => rmTree(st.executionCwd!));
+          }
           await this.#p.flush(st);
         }
       }
@@ -159,18 +163,26 @@ export class ExternalAgentService {
       this.#event(live, "state", "Steered active run");
     } else if (req.operation === "cancel") {
       if (live?.driver && !isTerm(run.state)) {
-        await live.driver.cancel();
+        try {
+          await live.driver.cancel();
+        } catch (err) {
+          if (!isTerm(run.state)) this.#finish(live, "uncertain", R.errMsg(err, "Cancellation failed"), "disconnect");
+        }
         this.#event(live, "state", "Cancellation requested");
         await R.waitUntil((live.termW ??= new Set()), 2000, () => isTerm(run.state));
         if (isTerm(run.state)) await this.#settle(live);
-      } else if (live && !live.submitted && !isTerm(run.state)) this.#finish(live, "cancelled", "Cancelled before submission");
-      else if (!isTerm(run.state)) throw new Error("Session not cancellable yet");
+      } else if (live && !live.submitted && !isTerm(run.state)) {
+        this.#finish(live, "cancelled", "Cancelled before submission");
+        await this.#settle(live);
+      } else if (!isTerm(run.state)) throw new Error("Session not cancellable yet");
     } else if (req.operation === "close") {
       if (live) {
+        live.launchCtl?.abort();
         live.driver?.close();
         this.#finish(live, "uncertain", "Connection closed", "closed");
         await this.#settle(live);
       }
+      if (run.quiescent === true) await this.#p.whenIdle(run.id);
       if (req.discardStaged && run.quiescent === true) {
         const s = this.#staged.get(run.taskId);
         if (s && !s.appliedAt && fs.existsSync(s.stagedDir)) rmTree(s.stagedDir);
@@ -180,6 +192,7 @@ export class ExternalAgentService {
       }
     } else if (req.operation === "inspect") {
       if (S.ackPendingReports(st, req.ackReportIds)) await this.#p.flush(st);
+      if (live && isTerm(run.state) && run.quiescent !== true && !live.settling && run.kind !== "grok-bot") await this.#settle(live);
       if (run.quiescent === true) await this.#p.whenIdle(run.id);
     }
     return { type: "run", run: this.#snapshot(st, req.operation === "inspect" ? req.afterSequence : undefined, req.operation === "inspect" ? req.compact : undefined) };
@@ -260,7 +273,7 @@ export class ExternalAgentService {
     return !(reqIso && entIso && entry.run.taskId !== req.taskId);
   }
   #mkLive(stored: S.StoredRun, ms?: number, roBefore?: S.RoSnap): LiveRun {
-    return R.defined({ stored, deadline: ms ? Date.now() + ms : undefined, submitted: false, roBefore, perms: new Map(), evBytes: [], evBytesTotal: 0, deltaSeq: 0 });
+    return R.defined({ stored, deadline: ms ? Date.now() + ms : undefined, submitted: false, pendingPipes: 0, launchCtl: new AbortController(), roBefore, perms: new Map(), evBytes: [], evBytesTotal: 0, deltaSeq: 0 });
   }
   #connectDriver(kind: P.ExternalAgentKind, ctx: D.ExternalDriverContext, probe: boolean) {
     return kind === "codex" ? D.connectCodex(ctx, probe) : kind === "claude-code" ? C.connectClaude(ctx, probe) : D.connectAcp(ctx, probe);
@@ -332,15 +345,19 @@ export class ExternalAgentService {
       live.driver?.close();
       this.#finish(live, "uncertain", "Deadline expired", "timeout");
     }, timeoutMs).unref();
-    this.#track(this.#launch(live, req).catch(async (err: unknown) => {
-      const safe = !live.submitted && ((await runCleanups(live.cleanups)) || (err as { externalAgentQuiescent?: boolean })?.externalAgentQuiescent === true);
+    live.launchPromise = this.#launch(live, req).catch(async (err: unknown) => {
+      const hasCleanups = Boolean(live.cleanups?.length);
+      const cleanupOk = hasCleanups ? await runCleanups(live.cleanups) : live.pendingPipes === 0;
+      const safe = !live.submitted && (cleanupOk || (err as { externalAgentQuiescent?: boolean })?.externalAgentQuiescent === true);
+      if (live.mcp) await live.mcp.close().catch(() => {});
       this.#finish(live, live.submitted ? "uncertain" : "failed", R.errMsg(err, "Startup failed"), live.submitted ? "disconnect" : undefined);
       if (safe) {
         stored.run.quiescent = true;
         await this.#p.flush(stored);
         this.#live.delete(requestId);
       }
-    }));
+    }).finally(() => { live.launchDone = true; });
+    this.#track(live.launchPromise);
     return this.#snapshot(stored);
   }
 
@@ -363,9 +380,26 @@ export class ExternalAgentService {
       live.launched = true;
       const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";
       const blockedEnvNames = this.#o.getBlockedEnvNames?.();
+      const rawWarmFactory = this.#pipeFactory(kind, req.projectId, trustMode, blockedEnvNames);
       const launched = await launchMainBrainAcpTurn({
         ...this.#context(live, req), stateDir: this.rootDir, request: req, redact: this.#redact,
-        warmPool: this.#warmPool, warmPipeFactory: this.#pipeFactory(kind, req.projectId, trustMode, blockedEnvNames),
+        warmPool: this.#warmPool,
+        warmPipeFactory: async (spec) => {
+          if (expired() || live.launchCtl?.signal.aborted) {
+            throw Object.assign(new Error("Scope expired during launch"), { externalAgentQuiescent: true });
+          }
+          live.pendingPipes += 1;
+          try {
+            const p = await rawWarmFactory(spec);
+            if (expired() || live.launchCtl?.signal.aborted) {
+              p.close();
+              throw Object.assign(new Error("Scope expired during launch"), { externalAgentQuiescent: await R.cleanupPipe(p).catch(() => false) });
+            }
+            return p;
+          } finally {
+            live.pendingPipes = Math.max(0, live.pendingPipes - 1);
+          }
+        },
         toolHandler: async (inv) => {
           if (expired()) throw new Error("Main-brain turn expired");
           const fn = this.#s.mbHandler ?? this.#s.handler;
@@ -451,13 +485,22 @@ export class ExternalAgentService {
       overlapsProtected: this.#overlaps, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,
       servers: live.mcp ? [live.mcp.server] : [],
       pipe: async (spec) => {
-        const pipe = await this.#pipeFactory(binding.kind, projectId, trustMode, blockedEnvNames)(spec);
+        if (isTerm(run.state) || this.#s.closed || live.launchCtl?.signal.aborted) {
+          throw Object.assign(new Error("Scope expired during launch"), { externalAgentQuiescent: true });
+        }
+        live.pendingPipes += 1;
+        let pipe: R.ExternalAgentPipe;
+        try {
+          pipe = await this.#pipeFactory(binding.kind, projectId, trustMode, blockedEnvNames)(spec);
+        } finally {
+          live.pendingPipes = Math.max(0, live.pendingPipes - 1);
+        }
         const cleanup = () => {
           pipe.close();
           return R.cleanupPipe(pipe);
         };
         (live.cleanups ??= []).push(cleanup);
-        if (isTerm(run.state) || this.#s.closed) throw Object.assign(new Error("Scope expired during launch"), { externalAgentQuiescent: await cleanup() });
+        if (isTerm(run.state) || this.#s.closed || live.launchCtl?.signal.aborted) throw Object.assign(new Error("Scope expired during launch"), { externalAgentQuiescent: await cleanup() });
         return pipe;
       },
       registerCleanup: (c) => { (live.cleanups ??= []).push(c); },
@@ -557,6 +600,7 @@ export class ExternalAgentService {
     const { stored } = live;
     const { run } = stored;
     if (isTerm(run.state)) return;
+    live.launchCtl?.abort();
     run.state = state;
     if (state === "uncertain" && reason) run.uncertainReason = reason;
     run.quiescent = !live.launched;
@@ -587,8 +631,16 @@ export class ExternalAgentService {
     if (run.quiescent === true) return this.#p.whenIdle(run.id).then(() => true);
     if (!isTerm(run.state)) return false;
     return (live.settling ??= (async () => {
+      live.launchCtl?.abort();
       live.driver?.close();
-      const ok = live.driver ? (await live.driver.cleanup?.().catch(() => false) ?? false) : await runCleanups(live.cleanups);
+      if (!live.driver && live.cleanups?.length) await runCleanups(live.cleanups);
+      if (!live.driver && !live.launchDone && live.launchPromise) {
+        await Promise.race([live.launchPromise.catch(() => {}), new Promise<void>((r) => { setTimeout(r, 500).unref(); })]);
+      }
+      live.driver?.close();
+      const ok = live.driver
+        ? (await live.driver.cleanup?.().catch(() => false) ?? false)
+        : (live.cleanups?.length ? await runCleanups(live.cleanups) : Boolean(live.launchDone && live.pendingPipes === 0));
       const q = ok && run.kind !== "grok-bot";
       if (q && stored.workspaceMode === "read_only" && stored.executionCwd && stored.executionCwd !== stored.cwd) rmTree(stored.executionCwd);
       run.quiescent = q;

@@ -107,8 +107,23 @@ interface WarmEntry {
   pendingSessionId?: string;
   readonly activeTurns: Map<string, ActiveTurnSink>;
   readonly sessionQueues: Map<string, Promise<void>>;
+  readonly turnResolvers: Set<() => void>;
+  readonly cancelTimers: Set<NodeJS.Timeout>;
   handshakeQueue: Promise<void>;
   evictPromise?: Promise<void>;
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, abortMsg: string): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new Error(abortMsg));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error(abortMsg));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+      (e) => { signal.removeEventListener("abort", onAbort); reject(e); },
+    );
+  });
 }
 
 /** Resident warm ACP stdio process pool keyed by `(kind, posture, executable, isolationKey)`. */
@@ -118,6 +133,7 @@ export class WarmSessionPool {
   readonly #now: () => number;
   readonly #entries = new Map<string, WarmEntry>();
   readonly #spawning = new Map<string, Promise<WarmEntry>>();
+  readonly #spawningAborts = new Set<() => void>();
   #closed = false;
 
   constructor(options: WarmSessionPoolOptions = {}) {
@@ -160,26 +176,28 @@ export class WarmSessionPool {
     while (true) {
       if (this.#closed) throw new Error("Warm session pool is closed");
       if (req.signal?.aborted) throw new Error("Warm ACP turn aborted");
-      const { entry, reused } = await this.#getOrSpawn(req);
-      this.#clearIdle(entry);
+      const { entry, reused } = await this.#getOrSpawn(req, "Warm ACP turn aborted");
 
       if (req.sessionId) {
         while (entry.sessionQueues.has(req.sessionId)) {
-          await entry.sessionQueues.get(req.sessionId)?.catch(() => {});
+          await awaitWithAbort(entry.sessionQueues.get(req.sessionId)!.catch(() => {}), req.signal, "Warm ACP turn aborted");
           if (this.#closed) throw new Error("Warm session pool is closed");
-          if (req.signal?.aborted) throw new Error("Warm ACP turn aborted");
           if (!entry.alive || entry.closing) break;
         }
         if (!entry.alive || entry.closing) continue;
       }
 
       if (this.#closed) throw new Error("Warm session pool is closed");
+      if (req.signal?.aborted) throw new Error("Warm ACP turn aborted");
       if (!entry.alive || entry.closing) continue;
 
+      this.#clearIdle(entry);
       let resolveDone!: () => void;
       const donePromise = new Promise<void>((resolve) => { resolveDone = resolve; });
       let boundSessionId = req.sessionId;
+      let handshakeSessionId: string | undefined;
       if (boundSessionId) entry.sessionQueues.set(boundSessionId, donePromise);
+      entry.turnResolvers.add(resolveDone);
       entry.activeCount += 1;
       entry.lastUsedAt = this.#now();
 
@@ -192,6 +210,7 @@ export class WarmSessionPool {
       const clearCancelTimer = () => {
         if (!cancelTimer) return;
         clearTimeout(cancelTimer);
+        entry.cancelTimers.delete(cancelTimer);
         cancelTimer = undefined;
       };
 
@@ -200,6 +219,10 @@ export class WarmSessionPool {
           entry.pendingSink = undefined;
           entry.pendingSessionId = undefined;
         }
+        if (handshakeSessionId && handshakeSessionId !== boundSessionId && entry.activeTurns.get(handshakeSessionId) === sink) {
+          entry.activeTurns.delete(handshakeSessionId);
+        }
+        handshakeSessionId = undefined;
         if (holdingHandshake) {
           holdingHandshake = false;
           releaseHandshake?.();
@@ -208,12 +231,13 @@ export class WarmSessionPool {
       };
 
       const beginHandshake = async (requestedSessionId?: string) => {
+        if (holdingHandshake) return;
         const prev = entry.handshakeQueue;
         let nextRel!: () => void;
         const nextGate = new Promise<void>((resolve) => { nextRel = resolve; });
         entry.handshakeQueue = prev.then(() => nextGate, () => nextGate);
         await prev.catch(() => {});
-        if (finished || this.#closed || !entry.alive || entry.closing) {
+        if (finished || this.#closed || !entry.alive || entry.closing || req.signal?.aborted) {
           nextRel();
           throw new Error("Warm ACP process unavailable during handshake");
         }
@@ -221,15 +245,20 @@ export class WarmSessionPool {
         releaseHandshake = nextRel;
         entry.pendingSink = sink;
         entry.pendingSessionId = requestedSessionId;
+        handshakeSessionId = requestedSessionId;
         if (requestedSessionId) entry.activeTurns.set(requestedSessionId, sink);
       };
 
       const bindSession = (sessionId: string) => {
         if (finished || !sessionId) return;
-        if (boundSessionId && boundSessionId !== sessionId && entry.activeTurns.get(boundSessionId) === sink) {
-          entry.activeTurns.delete(boundSessionId);
+        if (boundSessionId && boundSessionId !== sessionId) {
+          if (entry.activeTurns.get(boundSessionId) === sink) entry.activeTurns.delete(boundSessionId);
           if (entry.sessionQueues.get(boundSessionId) === donePromise) entry.sessionQueues.delete(boundSessionId);
         }
+        if (handshakeSessionId && handshakeSessionId !== sessionId && entry.activeTurns.get(handshakeSessionId) === sink) {
+          entry.activeTurns.delete(handshakeSessionId);
+        }
+        handshakeSessionId = sessionId;
         boundSessionId = sessionId;
         entry.activeTurns.set(sessionId, sink);
         if (!entry.sessionQueues.has(sessionId)) entry.sessionQueues.set(sessionId, donePromise);
@@ -246,6 +275,7 @@ export class WarmSessionPool {
         }
         entry.activeCount = Math.max(0, entry.activeCount - 1);
         entry.lastUsedAt = this.#now();
+        entry.turnResolvers.delete(resolveDone);
         resolveDone();
         if (evict) {
           void this.#evictEntry(entry, "aborted");
@@ -256,7 +286,7 @@ export class WarmSessionPool {
 
       const cancel = async (sessionId?: string) => {
         if (finished) return;
-        const targetSid = sessionId || boundSessionId;
+        const targetSid = sessionId || boundSessionId || handshakeSessionId;
         if (!entry.alive || entry.closing) {
           void this.#evictEntry(entry, "cancel-dead");
           return;
@@ -272,11 +302,14 @@ export class WarmSessionPool {
           void this.#evictEntry(entry, "cancel-send-failed");
           return;
         }
-        if (!cancelTimer) {
+        if (!finished && !cancelTimer) {
           cancelTimer = setTimeout(() => {
+            if (cancelTimer) entry.cancelTimers.delete(cancelTimer);
             cancelTimer = undefined;
             if (!finished) void this.#evictEntry(entry, "cancel-timeout");
           }, this.#cancelTimeoutMs);
+          cancelTimer.unref?.();
+          entry.cancelTimers.add(cancelTimer);
         }
       };
 
@@ -307,17 +340,17 @@ export class WarmSessionPool {
 
   async closeAll(): Promise<void> {
     this.#closed = true;
+    for (const abortSpawn of [...this.#spawningAborts]) abortSpawn();
     const inflight = [...this.#spawning.values()];
     const active = [...this.#entries.values()].map((e) => this.#evictEntry(e, "pool-close"));
     await Promise.allSettled([...active, ...inflight.map((p) => p.then((e) => this.#evictEntry(e, "pool-close"), () => {}))]);
     this.#entries.clear();
   }
 
-  async #getOrSpawn(req: WarmAcquireRequest): Promise<{ entry: WarmEntry; reused: boolean }> {
+  async #getOrSpawn(req: WarmAcquireRequest, abortMsg = "Prewarm aborted"): Promise<{ entry: WarmEntry; reused: boolean }> {
     const keyStr = WarmSessionPool.keyString(req.key);
     const existing = this.#entries.get(keyStr);
     if (existing && existing.alive && !existing.closing) {
-      this.#clearIdle(existing);
       return { entry: existing, reused: true };
     }
     let pending = this.#spawning.get(keyStr);
@@ -329,12 +362,11 @@ export class WarmSessionPool {
       this.#spawning.set(keyStr, pending);
       reused = false;
     }
-    const entry = await pending;
+    const entry = await awaitWithAbort(pending, req.signal, abortMsg);
     if (this.#closed || !entry.alive || entry.closing) {
       await this.#evictEntry(entry, "stale-spawn");
       throw new Error("Warm ACP process closed before ready");
     }
-    this.#clearIdle(entry);
     return { entry, reused };
   }
 
@@ -342,6 +374,26 @@ export class WarmSessionPool {
     const args = resolveWarmAcpArgs(req.key.kind, req.args, true);
     let entry: WarmEntry | undefined;
     let stderrTail = "";
+    let rawPipe: ExternalAgentPipe | undefined;
+    let rpc: ExternalAgentRpc | undefined;
+
+    const failTransport = (error: unknown) => {
+      if (!entry) return;
+      const mapped = formatAcpTransportError(req.key.kind, error, entry.stderrTail);
+      entry.alive = false;
+      this.#clearIdle(entry);
+      if (this.#entries.get(keyStr) === entry) this.#entries.delete(keyStr);
+      const sinks = new Set<ActiveTurnSink>();
+      if (entry.pendingSink) sinks.add(entry.pendingSink);
+      for (const s of entry.activeTurns.values()) sinks.add(s);
+      for (const s of sinks) {
+        if (s.failed) continue;
+        s.failed = true;
+        s.onFailed(mapped);
+      }
+      void this.#evictEntry(entry, "failed");
+    };
+
     const appendStderr = (text: string) => {
       if (!text) return;
       stderrTail = (stderrTail + text).slice(-STDERR_TAIL_MAX_CHARS);
@@ -361,87 +413,110 @@ export class WarmSessionPool {
       return undefined;
     };
 
-    const rpc = new ExternalAgentRpc({
-      request: async (method, params, id) => {
-        const sid = asStr(params.sessionId);
-        const sink = routeSink(sid);
-        if (!sink) throw new Error("Stale ACP session");
-        return sink.onRequest(method, params, id);
-      },
-      notification: (method, params) => {
-        const u = asObj(params.update);
-        const sid = asStr(params.sessionId) || asStr(u.sessionId);
-        routeSink(sid)?.onNotification(method, params);
-      },
-      failed: (error) => {
-        if (!entry) return;
-        const mapped = formatAcpTransportError(req.key.kind, error, entry.stderrTail);
-        entry.alive = false;
-        this.#clearIdle(entry);
-        if (this.#entries.get(keyStr) === entry) this.#entries.delete(keyStr);
-        const sinks = new Set<ActiveTurnSink>();
-        if (entry.pendingSink) sinks.add(entry.pendingSink);
-        for (const s of entry.activeTurns.values()) sinks.add(s);
-        for (const s of sinks) {
-          if (s.failed) continue;
-          s.failed = true;
-          s.onFailed(mapped);
-        }
-        void this.#evictEntry(entry, "failed");
-      },
-    });
-
-    const pipe = await req.pipeFactory({
-      executable: req.key.executable,
-      args,
-      cwd: req.cwd,
-      env: req.env ?? {},
-      isolated: false,
-      readOnly: req.readOnly,
-      runtimePaths: [...req.runtimePaths],
-      onStdout: (data) => rpc.accept(data),
-      onStderr: (data) => appendStderr(Buffer.from(data).toString("utf8")),
-    });
-
-    entry = {
-      keyStr,
-      key: req.key,
-      pipe,
-      rpc,
-      initResult: {},
-      initModels: { models: [] },
-      agentCapabilities: {},
-      alive: true,
-      closing: false,
-      activeCount: 0,
-      lastUsedAt: this.#now(),
-      stderrTail,
-      activeTurns: new Map(),
-      sessionQueues: new Map(),
-      handshakeQueue: Promise.resolve(),
+    const abortMidSpawn = () => {
+      try { rpc?.close(); } catch { /* ignore */ }
+      try { rawPipe?.close(); } catch { /* ignore */ }
     };
+    this.#spawningAborts.add(abortMidSpawn);
 
     try {
-      rpc.attach(pipe);
-      const initResult = await rpc.call("initialize", {
-        protocolVersion: 1,
-        clientInfo: { name: "kulo", version: KULO_VERSION },
-        clientCapabilities: req.noLocalClient
-          ? { fs: { readTextFile: false, writeTextFile: false }, terminal: false }
-          : { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
-        ...(req.initializeMeta ? { _meta: req.initializeMeta } : {}),
-      }, req.initializeTimeoutMs ?? 30_000);
-      if (this.#closed || !entry.alive) throw new Error("Warm ACP process exited during initialize");
-      Object.assign(entry, {
-        initResult,
-        initModels: extractModelsFromAcpInitialize(initResult),
-        agentCapabilities: asObj(initResult.agentCapabilities),
+      const rpcInst = (rpc = new ExternalAgentRpc({
+        request: async (method, params, id) => {
+          const sid = asStr(params.sessionId);
+          const sink = routeSink(sid);
+          if (!sink) throw new Error("Stale ACP session");
+          return sink.onRequest(method, params, id);
+        },
+        notification: (method, params) => {
+          const u = asObj(params.update);
+          const sid = asStr(params.sessionId) || asStr(u.sessionId);
+          routeSink(sid)?.onNotification(method, params);
+        },
+        failed: failTransport,
+      }));
+
+      rawPipe = await req.pipeFactory({
+        executable: req.key.executable,
+        args,
+        cwd: req.cwd,
+        env: req.env ?? {},
+        isolated: false,
+        readOnly: req.readOnly,
+        runtimePaths: [...req.runtimePaths],
+        onStdout: (data) => rpcInst.accept(data),
+        onStderr: (data) => appendStderr(Buffer.from(data).toString("utf8")),
       });
-      this.#entries.set(keyStr, entry);
-      return entry;
-    } catch (err) {
-      await this.#evictEntry(entry, "init-failed");
-      throw formatAcpTransportError(req.key.kind, err, entry.stderrTail);
+
+      if (this.#closed) {
+        try { rawPipe.close(); } catch { /* ignore */ }
+        await cleanupPipe(rawPipe).catch(() => false);
+        throw new Error("Warm ACP process closed before ready");
+      }
+
+      const pipe: ExternalAgentPipe = {
+        write: (data: string) => {
+          try {
+            rawPipe!.write(data);
+          } catch (err) {
+            if (entry) {
+              entry.alive = false;
+              this.#clearIdle(entry);
+              if (this.#entries.get(keyStr) === entry) this.#entries.delete(keyStr);
+            }
+            queueMicrotask(() => failTransport(err));
+            throw err;
+          }
+        },
+        close: () => rawPipe!.close(),
+        exited: rawPipe.exited,
+        ...(rawPipe.cleanup ? { cleanup: () => rawPipe!.cleanup!() } : {}),
+      };
+
+      entry = {
+        keyStr,
+        key: req.key,
+        pipe,
+        rpc: rpcInst,
+        initResult: {},
+        initModels: { models: [] },
+        agentCapabilities: {},
+        alive: true,
+        closing: false,
+        activeCount: 0,
+        lastUsedAt: this.#now(),
+        stderrTail,
+        activeTurns: new Map(),
+        sessionQueues: new Map(),
+        turnResolvers: new Set(),
+        cancelTimers: new Set(),
+        handshakeQueue: Promise.resolve(),
+      };
+
+      try {
+        rpcInst.attach(pipe);
+        const initResult = await rpcInst.call("initialize", {
+          protocolVersion: 1,
+          clientInfo: { name: "kulo", version: KULO_VERSION },
+          clientCapabilities: req.noLocalClient
+            ? { fs: { readTextFile: false, writeTextFile: false }, terminal: false }
+            : { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+          ...(req.initializeMeta ? { _meta: req.initializeMeta } : {}),
+        }, req.initializeTimeoutMs ?? 30_000);
+        if (this.#closed || !entry.alive) throw new Error("Warm ACP process exited during initialize");
+        Object.assign(entry, {
+          initResult,
+          initModels: extractModelsFromAcpInitialize(initResult),
+          agentCapabilities: asObj(initResult.agentCapabilities),
+        });
+        this.#entries.set(keyStr, entry);
+        this.#touchIdle(entry);
+        return entry;
+      } catch (err) {
+        await this.#evictEntry(entry, "init-failed");
+        throw formatAcpTransportError(req.key.kind, err, entry.stderrTail);
+      }
+    } finally {
+      this.#spawningAborts.delete(abortMidSpawn);
     }
   }
 
@@ -465,11 +540,19 @@ export class WarmSessionPool {
       entry.closing = true;
       entry.alive = false;
       this.#clearIdle(entry);
+      for (const t of entry.cancelTimers) clearTimeout(t);
+      entry.cancelTimers.clear();
       if (this.#entries.get(entry.keyStr) === entry) this.#entries.delete(entry.keyStr);
       const err = formatAcpTransportError(entry.key.kind, new Error("Warm ACP process closed"), entry.stderrTail);
       const sinks = new Set<ActiveTurnSink>();
       if (entry.pendingSink) sinks.add(entry.pendingSink);
       for (const s of entry.activeTurns.values()) sinks.add(s);
+      entry.pendingSink = undefined;
+      entry.pendingSessionId = undefined;
+      entry.activeTurns.clear();
+      entry.sessionQueues.clear();
+      for (const r of entry.turnResolvers) r();
+      entry.turnResolvers.clear();
       for (const s of sinks) {
         if (s.failed) continue;
         s.failed = true;
