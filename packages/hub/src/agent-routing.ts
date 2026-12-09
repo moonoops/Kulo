@@ -2,7 +2,7 @@ import * as P from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { cloneJson } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { defaultExternalAgentRolePrompt, defaultExternalAgentWhenToUse } from "./prompts/worker.js";
+import { defaultExternalAgentRolePrompt, defaultExternalAgentWhenToUse } from "./prompts/external-agent.js";
 
 type Roles = Readonly<Record<string, P.RolePreset>>;
 type Clients = Readonly<Record<string, P.ExternalClientConnection>>;
@@ -174,6 +174,8 @@ const PLATFORM_ALIASES: Readonly<Record<P.ExternalAgentKind, readonly string[]>>
   kiro: ["Kiro CLI", "Kiro"],
   copilot: ["GitHub Copilot CLI", "Copilot CLI", "GitHub Copilot", "Copilot"],
   dsh: ["DeepSeek Harness", "DeepSeekHarness", "DeepSeek-Harness", "DSH"],
+  hermes: ["Hermes Agent", "Hermes", "hermes-agent"],
+  openclaw: ["OpenClaw", "Open Claw", "openclaw"],
   acp: [],
   "grok-bot": ["Grok Bot", "GrokBot", "Grok机器人", "Grok 机器人"],
   dots: ["GPT Dots", "GPTDots", "Dots"],
@@ -438,10 +440,45 @@ function targetCandidates(roles: Roles, clients: Clients | undefined, target: P.
     .map((c) => synthesizeDirectClientRole(c, lang));
 }
 
+export interface SelfDispatchMainBrainInput {
+  enabled?: boolean;
+  provider?: P.MainBrainProviderId | string;
+  posture?: P.MainBrainPosture;
+  clientId?: string;
+  envId?: string;
+}
+
+function resolveIsolatedMainBrainClient(
+  mainBrain: SelfDispatchMainBrainInput | undefined,
+  clients: Clients | undefined,
+  envId: string | undefined,
+  onlineEnvIds: ReadonlySet<string> | undefined,
+): P.ExternalClientConnection | undefined {
+  if (!mainBrain || mainBrain.enabled === false || !clients) return undefined;
+  const kind = P.parseMainBrainProviderId(mainBrain.provider);
+  if (!kind) return undefined;
+  if ((mainBrain.posture ?? P.mainBrainPostureForKind(kind)) !== "isolated_brain") return undefined;
+  const targetEnv = envId ?? mainBrain.envId;
+  const candidates = Object.values(clients).filter((c) =>
+    c.kind === kind &&
+    STABLE.includes(c.kind) &&
+    Boolean(c.verifiedAt && Number.isFinite(c.verifiedAt) && c.verifiedAt > 0) &&
+    (!targetEnv || c.envId === targetEnv) &&
+    (onlineEnvIds === undefined || onlineEnvIds.has(c.envId)),
+  );
+  if (!candidates.length) return undefined;
+  if (mainBrain.clientId) {
+    const exact = candidates.find((c) => c.id === mainBrain.clientId);
+    if (exact) return exact;
+  }
+  return candidates.find((c) => c.envId === "local") ?? candidates.sort((a, b) => (b.verifiedAt ?? 0) - (a.verifiedAt ?? 0))[0];
+}
+
 export function resolveAgentDispatch(input: {
   roles: Roles; externalClients?: Clients; language?: P.KuloLanguage; intent?: P.AgentDispatchIntent;
   inheritedAssignment?: P.AgentAssignment; relaySettledReady?: boolean; workspaceMode?: "staged" | "direct" | "read_only";
   requestedRole?: string; taskKind?: P.AgentTaskKind; projectId?: string; envId?: string; trustedManual?: boolean;
+  mainBrain?: SelfDispatchMainBrainInput; onlineEnvIds?: ReadonlySet<string>;
 }): { role: string; taskKind?: P.AgentTaskKind; source: "explicit" | "default" | "orchestrator" | "manual" | "legacy"; requestedName?: string; readOnly: boolean } {
   const { roles, externalClients: clients, language: lang } = input;
   const reqId = input.requestedRole?.trim();
@@ -471,6 +508,9 @@ export function resolveAgentDispatch(input: {
       target = hit;
       cands = candsOf(target);
     }
+    if (target.internal || INTERNAL_ALIASES.some((n) => canonical(n) === canonical(target.name))) {
+      fail("builtin_worker_removed", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请连接并指定外部智能体。");
+    }
     if (!cands.length) fail("agent_not_configured", `${target.name}${target.envId ? ` 在设备 ${target.envId} 上` : ""} 尚未配置或已移除，请先连接该智能体；本任务不会改派其他智能体。`);
     if (
       req && P.isDirectExternalClientRoleId(req.id) && target.kind && req.external?.kind === target.kind &&
@@ -478,19 +518,14 @@ export function resolveAgentDispatch(input: {
       cands.every((r) => r.external && (r.externalClientId ?? `${r.external.kind}:${r.external.envId}`) === req.externalClientId)
     ) cands = [req];
     if (cands.length > 1) {
-      if (target.internal) {
-        cands = [(req && !req.external && cands.some((r) => r.id === req.id) ? req : undefined)
-          ?? cands.find((r) => r.id === "coder") ?? cands.find((r) => r.id === "engineer") ?? cands[0]!];
-      } else {
-        const scopes = new Set(cands.map((r) => r.external ? `${r.externalClientId ?? `${r.external.kind}:${r.external.envId}`}` : `internal:${r.id}`));
-        if (scopes.size === 1 && req && cands.some((r) => r.id === req.id)) cands = [req];
-      }
+      const scopes = new Set(cands.map((r) => r.external ? `${r.externalClientId ?? `${r.external.kind}:${r.external.envId}`}` : `internal:${r.id}`));
+      if (scopes.size === 1 && req && cands.some((r) => r.id === req.id)) cands = [req];
     }
     if (cands.length !== 1) fail("agent_selection_ambiguous", `${target.name} 对应多个已配置智能体（${cands.map(display).join("、")}），请指定具体名称或设备。`);
     const sel = cands[0]!;
     if (target.envId && sel.external && sel.external.envId !== target.envId) fail("agent_device_conflict", `${display(sel)} 绑定设备 ${sel.external.envId}，与点名设备 ${target.envId} 不一致。`);
-    if ((target.internal || INTERNAL_ALIASES.some((n) => canonical(n) === canonical(target.name))) && sel.external) fail("agent_not_configured", "内置 Worker 未配置为内置智能体，请检查开发者角色。");
-    return finish(sel, "explicit", input.taskKind ?? reqKind ?? (!sel.external ? BUILTIN_KINDS[sel.id] : undefined), target.name);
+    if (!sel.external) fail("builtin_worker_removed", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请连接并指定外部智能体。");
+    return finish(sel, "explicit", input.taskKind ?? reqKind, target.name);
   }
 
   const inh = input.inheritedAssignment;
@@ -499,17 +534,26 @@ export function resolveAgentDispatch(input: {
     if (!postReady) {
       const sel = resolveRoleOrDirectClient(inh.agentId, roles, clients, lang);
       if (!sel) fail("agent_not_configured", `${inh.requestedName ?? inh.agentId} 的原任务绑定已移除，请重新指定智能体；不会自动改派。`);
-      return finish(sel, inh.source, input.taskKind ?? inh.taskKind, inh.requestedName);
+      if (!sel.external) {
+        if (!req?.external) fail("builtin_worker_removed", "原任务绑定的内置 Coding Worker 已在 Kulo 0.2.0 移除，请重新派单给外部智能体。");
+      } else {
+        return finish(sel, inh.source, input.taskKind ?? inh.taskKind, inh.requestedName);
+      }
     }
   }
 
   if (reqId && !req) fail("agent_not_configured", `${reqId} 未配置，不能创建无角色定义的 Worker。`);
   const taskKind = input.taskKind ?? reqKind;
-  if (input.trustedManual && req) return finish(req, "manual", taskKind);
+  if (input.trustedManual && req) {
+    if (!req.external) fail("builtin_worker_removed", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请选择外部智能体。");
+    return finish(req, "manual", taskKind);
+  }
   if (req && P.isDirectExternalClientRoleId(req.id)) fail("direct_client_explicit_only", "第三方 Agent 默认配置仅在用户显式指定时直接调用，或在智能体设置中绑定到具体智能体角色。");
 
   const defaults = rolesWithPolicies(roles).filter(({ role, policy }) =>
-    (!input.envId || !role.external || role.external.envId === input.envId) &&
+    Boolean(role.external) &&
+    role.enabled !== false &&
+    (!input.envId || role.external!.envId === input.envId) &&
     (!policy.projectIds || Boolean(input.projectId && policy.projectIds.includes(input.projectId))),
   );
   if (defaults.length && !taskKind) fail("agent_task_kind_required", `默认承接智能体 ${defaults.map(({ role }) => display(role)).join("、")} 需要先明确任务类型，请为本任务分类。`);
@@ -517,10 +561,25 @@ export function resolveAgentDispatch(input: {
   const prio = matching.some(({ policy }) => policy.projectIds) ? matching.filter(({ policy }) => policy.projectIds) : matching;
   if (prio.length > 1) fail("agent_default_ambiguous", `${taskKind} 对应多个同优先级默认智能体（${prio.map(({ role }) => display(role)).join("、")}），请指定智能体或执行设备。`);
   if (prio.length === 1) return finish(prio[0]!.role, "default", taskKind);
-  if (req) return finish(req, req.external ? "orchestrator" : "legacy", taskKind);
-  const coder = ownRole(roles, "coder") ?? ownRole(roles, "engineer");
-  if (!coder || coder.external) fail("agent_not_configured", "内置 Worker 尚未配置，请指定已配置的智能体。");
-  return finish(coder, "legacy", taskKind ?? "coding");
+  if (req?.external) return finish(req, "orchestrator", taskKind);
+
+  // Decision #2 Self-Dispatch: when no dedicated external worker is available,
+  // an isolated_brain Main Brain with a connected external client dispatches to
+  // a dedicated external worker session bound to that Main Brain client/env.
+  const mbClient = resolveIsolatedMainBrainClient(input.mainBrain, clients, input.envId, input.onlineEnvIds);
+  const nonMbClients = mbClient && clients
+    ? Object.fromEntries(Object.entries(clients).filter(([id]) => id !== mbClient.id))
+    : clients;
+  if (!P.hasAvailableExternalWorker(roles, nonMbClients, input.onlineEnvIds)) {
+    if (mbClient) {
+      return finish(synthesizeDirectClientRole(mbClient, lang), "default", taskKind ?? "coding");
+    }
+    fail("no_external_worker_available", "当前没有可用的外部智能体，内置 Coding Worker 已在 Kulo 0.2.0 移除。请连接至少一个外部智能体，或配置隔离主脑（isolated_brain）。");
+  }
+  if (req && !req.external) {
+    fail("builtin_worker_removed", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请将任务派单给已配置的外部智能体。");
+  }
+  fail("no_external_worker_available", "未能自动匹配默认的外部智能体角色，请显式指定外部智能体或为其配置默认承接范围。");
 }
 
 export function assertAgentDispatchAvailable(
@@ -529,7 +588,7 @@ export function assertAgentDispatchAvailable(
   if (!role) fail("agent_not_configured", "所选智能体尚未配置，请先连接或选择现有智能体。");
   const name = display(role);
   if (role.enabled === false) fail("agent_disabled", `${name} 已停用，请启用后重试或由用户明确选择其他智能体。`);
-  if (!role.external) return;
+  if (!role.external) fail("builtin_worker_removed", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请连接并选择外部智能体。");
   const b = role.external;
   if (!STABLE.includes(b.kind)) fail("agent_not_stable", `${name} 的 ${b.kind} 接入尚不支持稳定任务派发。`);
   if (!Number.isFinite(b.verifiedAt) || !b.verifiedAt || b.verifiedAt < 0) fail("agent_unverified", `${name} 尚未完成本地任务通信验证，请在智能体设置页继续配置。`);
@@ -550,6 +609,7 @@ export function capturedAgentIntent(value: unknown): P.AgentDispatchIntent | und
 export function evaluateTicketAgentBlock(
   t: Readonly<P.TicketRecord>, roles: Roles, clients?: Clients, lang?: P.KuloLanguage,
 ): string | undefined {
+  if (!t.externalExecution) return undefined;
   if (!t.agentAssignment && !t.externalExecution) return;
   const role = resolveRoleOrDirectClient(t.role, roles, clients, lang);
   if (!role) return "原任务绑定的 Agent 已被移除，请明确选择其他 Agent 后新建任务。";

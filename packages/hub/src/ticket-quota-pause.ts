@@ -101,7 +101,7 @@ export interface TicketQuotaResumePorts {
   redact: (text: string) => string; fallbackProviderId: string;
   workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
   reconciler: Pick<TicketReconciler, "releaseTicketExecution" | "isParking" | "queueEnvReconcile">;
-  syncWorkerConversation: (ticket: Readonly<P.TicketRecord>, context: Context) => Promise<void>;
+  syncWorkerConversation?: (ticket: Readonly<P.TicketRecord>, context: Context) => Promise<void>;
   refreshExternalQuota?: (clientId: string) => void;
 }
 export interface TicketQuotaResumeDeps extends Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "liveSettings" | "delivery" | "runtimeGates"> {
@@ -278,9 +278,6 @@ export class TicketQuotaResumeService {
 
     if (committed.resumed && committed.updatedTicket) {
       this.#recent.set(ticketId, { key: dedupKey, at: Date.now(), epoch: committed.updatedTicket.runEpoch });
-      if (!committed.updatedTicket.externalExecution) {
-        await d.ports.syncWorkerConversation(committed.updatedTicket, ctx);
-      }
       if (extClientToRefresh) d.ports.refreshExternalQuota?.(extClientToRefresh);
       if (committed.created) d.runtimeGates.resumeIfNotRecovering();
       else void d.ports.reconciler.queueEnvReconcile();

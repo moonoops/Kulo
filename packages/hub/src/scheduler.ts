@@ -6,12 +6,12 @@ import { evaluateInlineClaim } from "./android-delivery.js";
 import { isAcpMainBrainConversationInTx, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
-import { escapeXmlContent, formatWorkerInitialPrompt, reconcileConsumedResumeState, type MaterializedExternalAttachment } from "./prompts/worker.js";
+import type { MaterializedExternalAttachment } from "./prompts/external-agent.js";
 import { formatStagedDiffRelayLines, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
 import * as ES from "./scheduler-external-settle.js";
 import { selectCitedSources } from "./search-sources.js";
 import * as S from "./state.js";
-import { settlePendingSubagentsInTx } from "./subagent-runner.js";
+import { settlePendingSubagentsInTx } from "./ticket-subagent-compat.js";
 import {
   beginTicketRecovery, epochOutwardActions, formatOutwardActionsSummary, resolveSupersededTickets,
   type createFailureRecoveryTask,
@@ -65,6 +65,13 @@ export interface WorkerTicketTaskDependencies {
   ) => Promise<void> | void;
   onExternalAgentQuota?: (binding: P.ExternalAgentBinding, quota: P.ExternalAgentQuotaProbeResult) => void;
   onExternalTelemetry?: (telemetry: ES.ExternalTicketTelemetry) => void;
+  getLivingSummary?: (opts: { topicId?: string; projectId?: string }, context: Context) => Promise<string | undefined>;
+  getSkillBundlePaths?: (ticket: RO, context: Context) => Promise<string[]>;
+  resolveEnabledMcpTools?: (ticket: RO, context: Context) => Promise<string[]>;
+  getCapabilityFlags?: (ticket: RO, context: Context) => Promise<{ browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean }>;
+  commitProposedFacts?: (ticket: RO, facts: NonNullable<P.WorkerReportRecord["proposedFacts"]>, context: Context) => Promise<void>;
+  onExternalStreamDelta?: (delta: P.ExternalAgentStreamDelta) => void;
+  workerTools?: unknown;
   getWorkerModelContext?: (ticket: RO) => {
     rolePreset?: Pick<P.RolePreset, "provider" | "modelId" | "thinkingLevel">; defaultModel?: WorkerModelSelection;
   };
@@ -245,95 +252,15 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         }
         if (t!.externalExecution) return ES.startExternalWorkerRun(deps, t!, task.input, rt, ctx);
 
-        try {
-          if (t!.executionDomain !== "android") {
-            let activeStaged = S.getActiveStagedCwd(t!);
-            if (t!.workspaceStaging?.mode === "staged" && t!.projectId && deps.prepareBuiltInStagedWorkspace) {
-              const prep = await deps.prepareBuiltInStagedWorkspace(t!, ctx);
-              activeStaged = prep.stagedCwd;
-              await commitT(rt, ctx, t!.id, async (cur) => {
-                if (!cur || cur.runEpoch !== runEpoch || cur.status !== "running") return undefined;
-                cur.workspaceStaging = compact({ mode: "staged" as const, stagedCwd: prep.stagedCwd, warnings: prep.warnings?.length ? prep.warnings : undefined });
-                cur.updatedAt = rt.now();
-                return undefined;
-              });
-            }
-            const effDir = activeStaged ?? t!.workspaceDir;
-            const modeRec = snap?.ticketExecutionModes?.[t!.id];
-            const execEnv = TD.createTicketWorkerEnv(deps.envManager, t!, {
-              dir: effDir, executionKey: t!.id, stagedTaskId: activeStaged ? t!.id : undefined,
-              executionMode: modeRec?.runEpoch === t!.runEpoch ? modeRec.mode : undefined,
-            });
-            for (const dir of [effDir, ...(t!.scratchDir ? [t!.scratchDir] : [])]) {
-              const r = await execEnv.createDir(dir, { recursive: true }, ctx);
-              if (!r.ok) throw new Error(r.error.message);
-            }
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const code = typeof err === "object" && err !== null && "code" in err ? String((err as { code?: unknown }).code) : undefined;
-          if (code === "staged_workspace_oversized" || !deps.envManager.getEnvDescriptor(t!.envId)?.online) {
-            await commitT(rt, ctx, ticketId, async (cur) => {
-              if (cur && !isStale(cur, runEpoch)) {
-                if (code === "staged_workspace_oversized") {
-                  const q = `${msg}\n是否确认授权在原项目目录直接修改，或缩小任务范围？`;
-                  cur.latestReport = { state: "blocked", summary: msg, question: q, at: rt.now() };
-                  cur.waiting = { reason: "user", since: rt.now(), detail: q };
-                } else {
-                  cur.waiting = { reason: "env", since: rt.now(), detail: msg };
-                  S.transitionTicketStatus(cur, "pausing", rt.now());
-                }
-              }
-              return runPhase({ phase: "deliver_report" });
-            });
-            return;
-          }
-          await commitVal(rt, ctx, runPhase({ phase: "deliver_report", unansweredReason: `Environment '${t!.envId}' preparation failed: ${msg}` }));
-          return;
-        }
-
-        const prepT = (await rt.snapshot(S.KuloStateDoc, ctx))?.tickets[t!.id];
-        if (!prepT || prepT.runEpoch !== runEpoch || prepT.status !== "running") {
-          await commitVal(rt, ctx, ABORTED);
-          return;
-        }
-        const workerConv = await rt.conversation(t!.workerConversationId as never, ctx);
-        if (!workerConv) {
-          await commitVal(rt, ctx, runPhase({ phase: "deliver_report", unansweredReason: "Worker conversation record missing" }));
-          return;
-        }
-        await deps.syncWorkerConversation?.(prepT, ctx);
-        const pendPrompt = prepT.resumePrompt;
-        const pendAtts = [...(prepT.resumeAttachmentIds ?? [])];
-        const collab = !task.input.promptOverride && deps.prepareWorkerCollaborationContext
-          ? await deps.prepareWorkerCollaborationContext(prepT, ctx).catch(() => undefined) : undefined;
-        const rawPrompt = task.input.promptOverride
-          ? pendPrompt && pendPrompt !== task.input.promptOverride
-            ? `${task.input.promptOverride}\n\n<follow_up>\n${escapeXmlContent(pendPrompt.trim())}\n</follow_up>`
-            : task.input.promptOverride
-          : formatWorkerInitialPrompt(prepT, compact({ ...collab, followUp: pendPrompt?.trim() ? pendPrompt : undefined }));
-        const promptContent = deps.uploads.buildMultimodalContent(rawPrompt, [...new Set([...(task.input.attachmentIds ?? []), ...pendAtts])]).content;
-        const sub = await workerConv.submit({ type: "input", content: promptContent, requestId: `kulo:worker-run:${t!.id}:${runEpoch}` }, ctx);
-        if (pendPrompt !== undefined || pendAtts.length) {
-          await commitT(rt, ctx, t!.id, async (cur) => {
-            if (cur?.runEpoch === runEpoch) reconcileConsumedResumeState(cur, pendPrompt, pendAtts);
-            return undefined;
-          });
-        }
-        const settled = await sub.wait(ctx);
-        await workerConv.waitForIdle(ctx);
-        let fallbackSummary: string | undefined;
-        let unansweredReason: string | undefined;
-        let unansweredDetail: string | undefined;
-        if (settled.status === "done" && settled.type === "input") {
-          fallbackSummary = ES.extractFallbackAssistantText((await rt.context(t!.workerConversationId as never, ctx)).entries);
-        } else if (settled.status === "unanswered") {
-          unansweredReason = settled.reason;
-          if (settled.detail !== undefined) {
-            unansweredDetail = typeof settled.detail === "string" ? settled.detail : JSON.stringify(settled.detail);
-          }
-        }
-        await commitVal(rt, ctx, runPhase(compact({ phase: "deliver_report" as const, fallbackSummary, unansweredReason, unansweredDetail })));
+        await commitT(rt, ctx, ticketId, async (cur) => {
+          if (!cur || isStale(cur, runEpoch)) return ABORTED;
+          cur.latestReport = {
+            state: "failed",
+            summary: "内置 Coding Worker 已在 Kulo 0.2.0 移除，请将任务重新派单给外部 Agent。",
+            at: rt.now(),
+          };
+          return runPhase({ phase: "deliver_report" });
+        });
       },
 
       external_wait: (task, rt, ctx) => ES.pollExternalWorkerRun(deps, task.input, task.state.checkpoint.failures ?? 0, rt, ctx),
@@ -479,7 +406,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           }
           S.releaseSlot(st, t.id, { releaseWrite: !S.hasPendingWorkspaceApply(t) });
           if (finalReport.state === "ready") resolveSupersededTickets(st, t, now);
-          if (finalReport.state === "failed" && deps.recoveryTask) {
+          if (t.externalExecution && finalReport.state === "failed" && deps.recoveryTask) {
             if (t.autoRecoverySuppressed) {
               S.transitionTicketStatus(t, "closed", now);
               t.closure = { kind: "obsolete", reason: "已忽略此前问题的自动恢复", at: now };
@@ -527,8 +454,13 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           return;
         }
         if (!relay) deps.onInlineCandidateSettled?.(ticketId);
-        if (pending.externalExecution && relay && deps.retainExternalMemory) {
-          await deps.retainExternalMemory(pending, relay.report, ctx).catch(() => {});
+        if (pending.externalExecution && relay) {
+          if (relay.report.state === "ready" && relay.report.proposedFacts?.length && deps.commitProposedFacts) {
+            await deps.commitProposedFacts(pending, relay.report.proposedFacts, ctx).catch(() => {});
+          }
+          if (deps.retainExternalMemory) {
+            await deps.retainExternalMemory(pending, relay.report, ctx).catch(() => {});
+          }
         }
         if (relay) {
           const targetConv = (await rt.conversation((relay.originConvId ?? ROOT_CONVERSATION_ID) as never, ctx))

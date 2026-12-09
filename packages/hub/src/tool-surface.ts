@@ -169,6 +169,42 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
         ? ar("read", "assistant_watch_read")
         : ar("write", "assistant_watch_write"),
   },
+  kulo_life: {
+    classify: ({ action }) =>
+      action === "inspect" || action === "list" || action === "read" || action === "status"
+        ? ar("read", "kulo_life")
+        : ar("write", "kulo_life"),
+  },
+  kulo_android: {
+    classify: ({ action }) =>
+      action === "screenshot" || action === "inspect" || action === "list" || action === "tree" || action === "status"
+        ? ar("read", "kulo_android")
+        : ar("write", "kulo_android"),
+  },
+  kulo_skill: {
+    classify: ({ action }) =>
+      action === "read" || action === "list" || action === "search"
+        ? ar("read", "kulo_skill")
+        : ar("write", "kulo_skill"),
+  },
+  kulo_web: {
+    classify: ({ action, args, safe }) =>
+      action === "fetch" || action === "read"
+        ? ar("read", "web_fetch", safe(args?.url))
+        : ar("read", "web_search", safe(args?.query)),
+  },
+  kulo_present: { category: "write", labelKey: "kulo_ui_show" },
+  kulo_task_context: { category: "read", labelKey: "kulo_task_context" },
+  kulo_task_report: { category: "write", labelKey: "kulo_report" },
+  kulo_agents: { category: "read", labelKey: "kulo_agents" },
+  kulo_request_collaboration: { category: "write", labelKey: "kulo_request_collaboration" },
+  kulo_child_task: { category: "read", labelKey: "kulo_inspect" },
+  kulo_memory_search_pages: { category: "read", labelKey: "memory_recall", privateResult: true },
+  kulo_memory_read_page: { category: "read", labelKey: "memory_recall", privateResult: true },
+  kulo_memory_ingest: { category: "write", labelKey: "memory_retain", privateResult: true },
+  kulo_memory_reflect: { category: "read", labelKey: "memory_recall", privateResult: true },
+  kulo_living_summary: { category: "read", labelKey: "kulo_living_summary" },
+  kulo_collab_call: { category: "write", labelKey: "kulo_collab_call" },
 };
 
 const ACT: Record<string, ActionSpec> = {
@@ -403,8 +439,13 @@ export async function pruneIdleDeferredToolsInTx(tx: Tx, conversationId: Convers
   return pruned;
 }
 
+const MCP_TOOL_NAME_PATTERN = [...new Set([...P.MAIN_BRAIN_MCP_TOOL_NAMES, ...P.EXTERNAL_AGENT_MCP_TOOL_NAMES])]
+  .sort((a, b) => b.length - a.length)
+  .join("|");
+const MCP_TOOL_RE = new RegExp(`^(?:run\\s+)?mcp(?:_kulo-(?:brain|task)_|__kulo-(?:brain|task)__)(${MCP_TOOL_NAME_PATTERN})\\b`, "i");
+
 export function normalizeToolActionName(raw: string): string {
-  const s = raw.trim(), m = /^(?:run\s+)?mcp_kulo-brain_(kulo_memory|kulo_dispatch|kulo_tasks|kulo_messages|kulo_schedule)\b/i.exec(s);
+  const s = raw.trim(), m = MCP_TOOL_RE.exec(s);
   return m ? m[1]!.toLowerCase() : /^search_web\b/i.test(s) ? "web_search" : s;
 }
 
@@ -478,10 +519,6 @@ export interface OrchestratorExtensionParts extends CommonParts {
   memoryServiceExt: Extension; memorySetupExt: Extension; historyExt: Extension; assistantToolsExt: Extension;
   globalSettingsExt: Extension; customizationExtensions: readonly Extension[];
 }
-export interface WorkerExtensionParts extends CommonParts {
-  androidExt: Extension; readOnlyAndroidTierExt: Extension; workerExt: Extension;
-  mediaExportExt: Extension; memoryLifecycleExt: Extension; computerMixedAndroidTierExt: Extension;
-}
 
 export const composeOrchestratorExtensions = (p: OrchestratorExtensionParts, opts: { isRoot: boolean }): Extension[] => [
   p.redactionExt, p.toolOverflowExt, p.orchestratorExt, p.codingToolsExt, p.orchestratorGuardExt,
@@ -490,15 +527,3 @@ export const composeOrchestratorExtensions = (p: OrchestratorExtensionParts, opt
   p.runHealthExt, p.mediaExt, p.voiceExt, ...(opts.isRoot ? [p.memoryServiceExt] : []),
   p.memorySetupExt, p.historyExt, p.assistantToolsExt, p.globalSettingsExt, ...p.customizationExtensions, p.contextCompactionExt,
 ];
-
-export const composeWorkerExtensions = (
-  p: WorkerExtensionParts,
-  opts: { executionDomain: "computer" | "android" | undefined; androidTargetIds: readonly string[]; readOnly?: boolean },
-): Extension[] =>
-  opts.executionDomain === "android"
-    ? [p.redactionExt, p.androidExt, ...(opts.readOnly ? [p.readOnlyAndroidTierExt] : []), p.toolSearchExt, p.workerExt, p.contentExt, p.skillExt, p.runHealthExt, p.contextCompactionExt]
-    : [
-      p.redactionExt, p.codingToolsExt, p.computerUseExt, p.toolSearchExt, p.workerExt,
-      p.contentExt, p.skillExt, p.mediaExt, p.voiceExt, p.mediaExportExt, p.memoryLifecycleExt,
-      ...(opts.androidTargetIds.length ? [p.androidExt, p.computerMixedAndroidTierExt] : []), p.runHealthExt, p.contextCompactionExt,
-    ];

@@ -4,14 +4,14 @@ import * as P from "@kulo/protocol";
 import { submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { compact } from "./core/validation.js";
 import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
-import { buildExternalAgentRunRequest, reconcileConsumedResumeState } from "./prompts/worker.js";
+import { buildExternalAgentRunRequest, reconcileConsumedResumeState } from "./prompts/external-agent.js";
 import { formatExternalPermissionMessage } from "./prompts/events-and-jobs.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
 import { nativeSearchEvidence, sanitizeSearchSources } from "./search-sources.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { KuloStateDoc, WorkerRelayEntry } from "./state.js";
-import { extractAssistantText } from "./subagent-runner.js";
+import { extractAssistantText } from "./ticket-subagent-compat.js";
 import { appendTicketOutwardAction } from "./task-recovery.js";
 import { applyQuotaPauseInTx, isTicketClosed } from "./ticket-card-view.js";
 import { assertExternalRunMatch } from "./ticket-dispatch.js";
@@ -302,13 +302,25 @@ export async function startExternalWorkerRun(
   if (collab?.reviewMaterialized?.length) {
     materialized = [...materialized, ...collab.reviewMaterialized];
   }
+  const [livingSummary, skillBundlePaths, enabledMcpTools, capFlags] = await Promise.all([
+    deps.getLivingSummary?.({ topicId: t.originTopicId, projectId: t.projectId }, ctx).catch(() => undefined),
+    deps.getSkillBundlePaths?.(t, ctx).catch(() => undefined),
+    deps.resolveEnabledMcpTools?.(t, ctx).catch(() => undefined),
+    deps.getCapabilityFlags?.(t, ctx).catch(() => undefined),
+  ]);
+  const envDesc = deps.envManager.getEnvDescriptor(t.envId);
   const runReq = buildExternalAgentRunRequest(compact({
     ticket: t, runEpoch: input.runEpoch, runId, isResumingNativeSession: isResuming, followUpText: followUp,
     projectName: projMeta?.name, recalledMemory: recalled, boardContext: collab?.boardContext, reviewContext: collab?.reviewContext,
     materialized, localEnvId: deps.envManager.localEnvId, hasConnections: Boolean(deps.hasTicketConnections?.(t)),
     memoryEnabled: Boolean(t.projectId && deps.isExternalMemoryEnabled?.()),
     memoryMode: deps.getExternalMemoryMode ? (t.projectId ? deps.getExternalMemoryMode() : "none") : undefined,
-    envCapabilities: deps.envManager.getEnvDescriptor(t.envId)?.capabilities,
+    envCapabilities: envDesc?.capabilities,
+    livingSummary, skillBundlePaths, enabledMcpTools,
+    browserPoolEnabled: capFlags?.browserPoolEnabled,
+    desktopEnabled: capFlags?.desktopEnabled,
+    androidAvailable: capFlags?.androidAvailable,
+    fallbackCwd: envDesc?.rootDir || "/",
   }));
   await commitLive(rt, ctx, t.id, input.runEpoch, async (cur) => {
     if (isTicketClosed(cur)) return ABORTED;
@@ -383,7 +395,30 @@ export async function pollExternalWorkerRun(
     if (run.latestQuota) deps.onExternalAgentQuota?.(ext.binding, run.latestQuota);
     emitTelemetry(deps, t, input.runEpoch, run);
     if (isRunUnchanged(activeT.externalExecution!, run)) {
-      return rt.sleepUntil(rt.now() + 750, { phase: "external_wait" }, ctx);
+      if (typeof deps.envManager.onExternalAgentStreamDelta !== "function") {
+        return rt.sleepUntil(rt.now() + 750, { phase: "external_wait" }, ctx);
+      }
+      const aborted = await new Promise<boolean>((res) => {
+        if (ctx.abortSignal?.aborted) return res(true);
+        let done = false;
+        const finish = (ab: boolean) => {
+          if (done) return;
+          done = true;
+          offDelta();
+          offTimer();
+          ctx.abortSignal?.removeEventListener("abort", onAbort);
+          res(ab);
+        };
+        const offDelta = deps.envManager.onExternalAgentStreamDelta((delta) => {
+          if (delta.runId !== ext.runId) return;
+          deps.onExternalStreamDelta?.(delta);
+          finish(false);
+        });
+        const onAbort = () => finish(true);
+        ctx.abortSignal?.addEventListener("abort", onAbort, { once: true });
+        const offTimer = rt.setTimer(() => finish(false), 750);
+      });
+      return rt.commit(async () => (aborted ? ABORTED : runPhase({ phase: "external_wait" })), ctx);
     }
     const origin = run.permissions.length ? await rt.conversation((activeT.originConversationId ?? ROOT_CONVERSATION_ID) as never, ctx) : undefined;
     const { fallbackNaturalReport, backfilledExplicitReady } = prepareCompletedReports(activeT, input.runEpoch, run, deps.uploads, redact, rt.now());
