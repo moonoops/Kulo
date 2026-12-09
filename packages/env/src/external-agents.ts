@@ -24,6 +24,7 @@ import { isExternalAgentRequest, isExternalAgentResponse } from "./external-agen
 import { preserveWindowsCoreEnv } from "./platform-process.js";
 import { applyStagedChanges, cloneStagedWorkspace, computeStagedDiff } from "./staged-workspace.js";
 import * as S from "./external-agent-persist.js";
+import { prepareAgentSkillLaunch } from "./skill-projector.js";
 import { WarmSessionPool } from "./warm-session-pool.js";
 
 export { isExternalAgentRequest, isExternalAgentResponse };
@@ -377,7 +378,7 @@ export class ExternalAgentService {
       driver = launched.driver;
     } else {
       if (kind !== "grok-bot" && (req.taskTools || req.allowSubagents || req.hasConnections || req.memoryEnabled) && this.#s.handler && req.runEpoch >= 1) {
-        const extMcpOpts: ExternalAgentMcpOptions & { enabledTools?: readonly string[] } = R.defined({
+        const extMcpOpts: ExternalAgentMcpOptions = R.defined({
           runId: run.id, taskId: req.taskId, runEpoch: req.runEpoch, cwd: stored.cwd,
           allowSubagents: Boolean(req.allowSubagents), hasConnections: Boolean(req.hasConnections),
           memoryEnabled: Boolean(req.memoryEnabled), memoryMode: req.memoryMode, redact: this.#redact,
@@ -418,13 +419,35 @@ export class ExternalAgentService {
     const { binding, projectId, readOnly, developerInstructions, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs } = req;
     const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";
     const blockedEnvNames = [...(this.#o.getBlockedEnvNames?.() ?? [])];
-    const roNote = !developerInstructions && readOnly && !/Workspace Mode:\s*read_only|Read-only mode:/i.test(req.prompt)
+    const isProbe = stored.fingerprint === "probe";
+    const skillCfg = !isProbe && req.mainBrain?.mode !== "main_brain" && req.skillBundlePaths?.length
+      ? prepareAgentSkillLaunch({
+        stateDir: this.rootDir, kind: binding.kind, workspaceDir: stored.executionCwd ?? stored.cwd,
+        skillBundlePaths: req.skillBundlePaths,
+      })
+      : undefined;
+    const workerExtraArgs = skillCfg
+      ? binding.kind === "claude-code"
+        ? skillCfg.claudePluginDirs.flatMap((d) => ["--plugin-dir", d])
+        : binding.kind === "antigravity"
+          ? skillCfg.agyAddDirs.flatMap((d) => ["--add-dir", d])
+          : binding.kind === "dsh" && skillCfg.dshPatchPath
+            ? ["--patch", skillCfg.dshPatchPath]
+            : undefined
+      : undefined;
+    const mergedDevInstructions = [
+      developerInstructions?.trim(),
+      !isProbe && req.livingSummary?.trim() ? `# Living Summary\n${req.livingSummary.trim()}` : undefined,
+      skillCfg?.indexPrompt ? `${skillCfg.indexPrompt}${skillCfg.nativeSkillDirs.length ? `\nNative skill dirs: ${skillCfg.nativeSkillDirs.join(", ")}` : ""}` : undefined,
+    ].filter(Boolean).join("\n\n") || undefined;
+    const roNote = !mergedDevInstructions && readOnly && !/Workspace Mode:\s*read_only|Read-only mode:/i.test(req.prompt)
       ? "Read-only mode: inspect and analyze only; never modify files or perform write operations." : "";
     return {
       binding, executable: stored.executable, cwd: stored.executionCwd ?? stored.cwd,
       workspaceMode: stored.workspaceMode, scratchNotesDir: stored.scratchNotesDir, controlRoot: this.#ctl,
       projectId, readOnly, trustMode, blockedEnvNames, prompt: [req.prompt, roNote].filter(Boolean).join("\n\n"),
-      developerInstructions, attachments, inputsDir: path.join(this.#reg.scratchRoot, S.safeSeg(req.taskId), "inputs"),
+      ...(workerExtraArgs?.length ? { extraArgs: workerExtraArgs } : {}),
+      developerInstructions: mergedDevInstructions, attachments, inputsDir: path.join(this.#reg.scratchRoot, S.safeSeg(req.taskId), "inputs"),
       overlapsProtected: this.#overlaps, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,
       servers: live.mcp ? [live.mcp.server] : [],
       pipe: async (spec) => {

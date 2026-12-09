@@ -307,3 +307,115 @@ export function projectKuloSkillsForAgent(opts: ProjectKuloSkillsOptions): Proje
     syncedSkillIds,
   };
 }
+
+export interface AgentSkillLaunchConfig {
+  bundleDirs: string[];
+  claudePluginDirs: string[];
+  agyAddDirs: string[];
+  nativeSkillDirs: string[];
+  dshPatchPath?: string;
+  indexPrompt: string;
+  slugs: Set<string>;
+}
+
+/** Resolves a mix of pre-projected skill bundle paths and raw skill directories into agent-specific launch inputs. */
+export function prepareAgentSkillLaunch(opts: {
+  stateDir: string;
+  kind: P.ExternalAgentKind;
+  posture?: P.MainBrainPosture;
+  workspaceDir?: string;
+  skillBundlePaths?: readonly string[];
+}): AgentSkillLaunchConfig {
+  const preProjectedDirs: string[] = [];
+  const nativeSkillDirs: string[] = [];
+  const claudePluginDirs: string[] = [];
+  const agyAddDirs: string[] = [];
+  const rawSources: SkillBundleSource[] = [];
+  const slugs = new Set<string>();
+  const seen = new Set<string>();
+  let dshPatchPath: string | undefined;
+
+  const collectSlugs = (dir: string): boolean => {
+    if (!fs.existsSync(dir)) return false;
+    let found = false;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.name.startsWith(".") && ent.isDirectory() && SAFE_SKILL_ID_RE.test(ent.name)) {
+        slugs.add(ent.name);
+        found = true;
+      }
+    }
+    return found;
+  };
+
+  for (const raw of opts.skillBundlePaths ?? []) {
+    if (typeof raw !== "string" || !raw || CTRL_RE.test(raw) || !path.isAbsolute(raw) || raw.split(/[\\/]/).includes("..")) continue;
+    const norm = path.resolve(raw);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    if (!fs.existsSync(norm)) {
+      const base = path.basename(norm);
+      if (base !== "skills" && base !== ".agents" && SAFE_SKILL_ID_RE.test(base)) slugs.add(base);
+      continue;
+    }
+    const lst = trySync(() => fs.lstatSync(norm));
+    if (!lst || lst.isSymbolicLink() || !fs.statSync(norm).isDirectory()) continue;
+    const hasSkillMd = fs.existsSync(path.join(norm, "SKILL.md"));
+    const hasAgentsSkills = fs.existsSync(path.join(norm, ".agents", "skills"));
+    const hasClaudePlugin = fs.existsSync(path.join(norm, ".claude-plugin", "plugin.json"));
+    const hasSkillsDir = fs.existsSync(path.join(norm, "skills"));
+    if (hasSkillMd && !hasAgentsSkills && !hasClaudePlugin) {
+      const id = path.basename(norm);
+      if (!SAFE_SKILL_ID_RE.test(id)) continue;
+      rawSources.push({ id, name: id, description: id, sourceDir: norm });
+      slugs.add(id);
+      continue;
+    }
+    preProjectedDirs.push(norm);
+    if (hasClaudePlugin) claudePluginDirs.push(norm);
+    if (opts.kind === "antigravity") agyAddDirs.push(norm);
+    const maybeDsh = path.join(norm, "dsh-patch.yml");
+    if (!dshPatchPath && fs.existsSync(maybeDsh)) dshPatchPath = maybeDsh;
+    let nested = false;
+    if (hasAgentsSkills) {
+      const d = path.join(norm, ".agents", "skills");
+      nativeSkillDirs.push(d);
+      if (collectSlugs(d)) nested = true;
+    }
+    if (hasSkillsDir) {
+      const d = path.join(norm, "skills");
+      nativeSkillDirs.push(d);
+      if (collectSlugs(d)) nested = true;
+    }
+    if (!nested && (path.basename(norm) === "skills" || path.basename(norm) === ".agents")) {
+      nativeSkillDirs.push(norm);
+      collectSlugs(norm);
+    }
+  }
+
+  let indexPrompt = "";
+  if (rawSources.length) {
+    const projected = projectKuloSkillsForAgent({
+      stateDir: opts.stateDir, kind: opts.kind, posture: opts.posture,
+      workspaceDir: opts.workspaceDir, skills: rawSources,
+    });
+    preProjectedDirs.push(projected.bundleRoot);
+    claudePluginDirs.push(...projected.claudePluginDirs);
+    agyAddDirs.push(...projected.agyAddDirs);
+    nativeSkillDirs.push(...projected.nativeSkillDirs);
+    if (!dshPatchPath && projected.dshPatchYaml) dshPatchPath = path.join(projected.bundleRoot, "dsh-patch.yml");
+    indexPrompt = projected.indexPrompt;
+    for (const id of projected.syncedSkillIds) slugs.add(id);
+  } else if (slugs.size) {
+    indexPrompt = `Available Kulo Skills:\n${[...slugs].map((s) => `- ${s}`).join("\n")}`;
+  }
+
+  return {
+    bundleDirs: [...new Set(preProjectedDirs)],
+    claudePluginDirs: [...new Set(claudePluginDirs)],
+    agyAddDirs: [...new Set(agyAddDirs)],
+    nativeSkillDirs: [...new Set(nativeSkillDirs)],
+    ...(dshPatchPath ? { dshPatchPath } : {}),
+    indexPrompt,
+    slugs,
+  };
+}

@@ -15,6 +15,7 @@ import {
   type MainBrainMcpInvocation, type MainBrainMcpOptions, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
 import type { WarmSessionPool } from "./warm-session-pool.js";
+import { prepareAgentSkillLaunch } from "./skill-projector.js";
 
 export const MAIN_BRAIN_DEFAULT_AGENT_NAME = "kulo-main" as const;
 export const MAIN_BRAIN_ISOLATION_ERROR_CODE = "main_brain_isolation_failed" as const;
@@ -231,6 +232,7 @@ export interface PreparedMainBrainLaunch {
   warmIsolationKey: string;
   foreignNames: Set<string>;
   allowedSkillSlugs: Set<string>;
+  skillIndexPrompt?: string;
 }
 
 export function prepareMainBrainAcpLaunchConfig(o: {
@@ -248,7 +250,9 @@ export function prepareMainBrainAcpLaunchConfig(o: {
   const posture = resolveMainBrainPosture(kind, o.posture);
   const agentName = sanitizeAgentName(o.agentName);
   const home = o.homeDir ?? os.homedir();
+  const skillLaunch = prepareAgentSkillLaunch({ stateDir, kind, posture, workspaceDir: o.cwd, skillBundlePaths: o.skillBundlePaths });
   const { validDirs, slugs } = collectSkillBundleInfo(o.skillBundlePaths);
+  for (const s of skillLaunch.slugs) slugs.add(s);
 
   let dirs: MainBrainIsolationDirs;
   let cwd: string;
@@ -262,9 +266,10 @@ export function prepareMainBrainAcpLaunchConfig(o: {
   } else if (kind === "antigravity") {
     dirs = ensureMainBrainIsolationDirs(stateDir, agentName, home);
     cwd = dirs.workspaceDir;
+    const addDirs = [...new Set([...validDirs, ...skillLaunch.agyAddDirs])];
     extraArgs = [
       "--agent", agentName, "--include-default-customizations=false", "--gemini-dir", dirs.geminiDir,
-      ...validDirs.flatMap((d) => ["--add-dir", d]),
+      ...addDirs.flatMap((d) => ["--add-dir", d]),
     ];
     for (const rel of FOREIGN_DIRS) {
       ignore(() => {
@@ -277,13 +282,14 @@ export function prepareMainBrainAcpLaunchConfig(o: {
     dirs = { workspaceDir, geminiDir: "", agentMdPath: "", mcpConfigPath: "" };
     cwd = workspaceDir;
     if (kind === "dsh") {
-      const dsh = ensureDshIsolationConfig(stateDir, validDirs);
+      const dsh = ensureDshIsolationConfig(stateDir, skillLaunch.nativeSkillDirs.length ? skillLaunch.nativeSkillDirs : validDirs);
       extraArgs = ["--patch", dsh.patchPath];
       warmEnv = { DSH_HOME: dsh.dshHome };
     } else if (kind === "opencode") {
       extraArgs = ["--pure"];
-    } else if (kind === "claude-code" && validDirs.length) {
-      extraArgs = validDirs.flatMap((d) => ["--plugin-dir", d]);
+    } else if (kind === "claude-code") {
+      const pluginDirs = [...new Set([...skillLaunch.claudePluginDirs, ...validDirs])];
+      if (pluginDirs.length) extraArgs = pluginDirs.flatMap((d) => ["--plugin-dir", d]);
     }
   }
 
@@ -297,6 +303,7 @@ export function prepareMainBrainAcpLaunchConfig(o: {
   return {
     kind, posture, agentName, dirs, cwd, noLocalClient, readOnly,
     extraArgs, warmEnv, warmIsolationKey, foreignNames, allowedSkillSlugs: slugs,
+    ...(skillLaunch.indexPrompt ? { skillIndexPrompt: skillLaunch.indexPrompt } : {}),
   };
 }
 
@@ -331,10 +338,13 @@ export async function launchMainBrainAcpTurn(
   });
 
   const livingSummary = mb.livingSummary?.trim() || req.livingSummary?.trim();
-  const combinedAppend = [mb.systemPromptAppend?.trim(), livingSummary ? `# Living Summary\n${livingSummary}` : undefined]
-    .filter(Boolean).join("\n\n") || undefined;
+  const combinedAppend = [
+    mb.systemPromptAppend?.trim(),
+    livingSummary ? `# Living Summary\n${livingSummary}` : undefined,
+    prep.skillIndexPrompt,
+  ].filter(Boolean).join("\n\n") || undefined;
   const enabledTools = mb.enabledMcpTools ?? req.enabledMcpTools;
-  const mcpOpts: MainBrainMcpOptions & { enabledTools?: readonly string[] } = {
+  const mcpOpts: MainBrainMcpOptions = {
     runId: req.requestId, taskId: req.taskId, runEpoch: Math.max(1, req.runEpoch), cwd: prep.dirs.workspaceDir,
     conversationId: mb.conversationId, turnToken: mb.turnToken, handler: toolHandler, redact,
     ...(enabledTools ? { enabledTools } : {}),

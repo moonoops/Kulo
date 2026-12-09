@@ -79,6 +79,15 @@ export {
 export { PublicIngressManager } from "./public-ingress.js";
 export { RelayMux, type RelayUpstream } from "./relay-mux.js";
 export { applyStagedChanges } from "./staged-workspace.js";
+export { isValidExternalStreamDelta } from "./external-agent-validation.js";
+export {
+  SharedBrowserPool, adaptComputerUseService,
+  type SharedBrowserLease, type SharedBrowserHandoffState, type SharedBrowserPoolOptions,
+} from "./shared-browser-pool.js";
+export {
+  prepareAgentSkillLaunch, projectKuloSkillsForAgent,
+  type AgentSkillLaunchConfig, type ProjectedSkillConfig, type ProjectKuloSkillsOptions, type SkillBundleSource,
+} from "./skill-projector.js";
 export {
   buildCoreStateProtectedPaths, buildSafeMcpDiscoveryEnv,
   KULO_CORE_STATE_SENSITIVE_NAMES,
