@@ -328,6 +328,11 @@ export async function startExternalWorkerRun(
     ce.runId = runId;
     ce.notifiedPermissions = [];
     delete ce.userPromptedPermissions;
+    delete ce.lastSequence;
+    delete ce.phase;
+    delete ce.pendingPermissions;
+    delete ce.uncertainReason;
+    delete ce.readOnlyViolation;
     ce.lastActivityAt = rt.now();
     return runPhase({ phase: "external_wait" });
   });
@@ -418,7 +423,7 @@ export async function pollExternalWorkerRun(
         ctx.abortSignal?.addEventListener("abort", onAbort, { once: true });
         const offTimer = rt.setTimer(() => finish(false), 750);
       });
-      return rt.commit(async () => (aborted ? ABORTED : runPhase({ phase: "external_wait" })), ctx);
+      return rt.commit(async () => (aborted ? ABORTED : sleepPhase(rt.now(), { phase: "external_wait" })), ctx);
     }
     const origin = run.permissions.length ? await rt.conversation((activeT.originConversationId ?? ROOT_CONVERSATION_ID) as never, ctx) : undefined;
     const { fallbackNaturalReport, backfilledExplicitReady } = prepareCompletedReports(activeT, input.runEpoch, run, deps.uploads, redact, rt.now());
