@@ -452,12 +452,12 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
     match((await f.sub(abort)).ack, { action: abort.type, conversationId: cid });
     match(await sendWs(abort), { action: abort.type, deduplicated: true });
     const mockExt = defaultMockRolesAndClients();
-    const { nextDoc } = await f.hub.harness.commit(async (tx) => {
+    await f.hub.harness.commit(async (tx) => {
       const doc = await tx.doc(KuloSettingsDoc);
-      doc.roles = Object.fromEntries(Object.entries(mockExt.roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }]));
+      doc.roles = mockExt.roles;
       doc.externalClients = mockExt.externalClients;
-      return { nextDoc: structuredClone(doc) };
     }, ctx);
+    const nextDoc = (await f.hub.harness.snapshot(KuloSettingsDoc, ctx))!;
     await f.hub._applyLiveSettings(nextDoc, ctx);
     const tk = await f.hub.dispatchTicket({
       commandId: "w-disp", title: "Watch ticket", goal: "Wait", role: "coder",
