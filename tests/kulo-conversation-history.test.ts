@@ -59,6 +59,7 @@ import { makeTopicSummary, makeUiFormCard } from "./helpers/domain-fixtures.js";
 import { createHubFixture, createScriptedModels, extractSystemText, sendAndWait,
   textTurn, toolTurn, waitForTopicSettled, type HubFixture, type HubFixtureOptions,
   type ScriptedFn } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectHubWs, createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { stubCleanHubEnv } from "./helpers/push-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
@@ -131,9 +132,12 @@ const mkTkt = (over: Partial<TicketRecord> & { id: string }): TicketRecord => ({
 
 async function baseHub(opts: HubFixtureOptions & { stateDir?: string } = {}) {
   const { stateDir, ...rest } = opts;
+  const mockRoles = Object.fromEntries(
+    Object.entries(defaultMockRolesAndClients().roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }]),
+  );
   const f = await createHubFixture({
     prefix: "kulo-ch-", enableLocalEnv: true, ...rest,
-    config: { ...(stateDir ? { stateDir } : {}), ...rest.config },
+    config: { roles: mockRoles, ...(stateDir ? { stateDir } : {}), ...rest.config },
   });
   const { hub: h } = f;
   const snap = <T>(doc: T) => h.harness.snapshot(doc as never, ctx) as Promise<any>;
@@ -639,16 +643,20 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
       executeAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
     await waitFor(async () => (await f.detail(tk.id)).ticket.waiting?.reason === "time");
+    const workerMsgs = async (h: HubFixture["hub"], convId: number) => {
+      const conv = (await h.harness.conversation(convId as ConversationId, ctx))!;
+      return extractDisplayMessages((await conv.entries({}, 50, undefined, ctx)).items);
+    };
     const steer: Extract<ReliableClientMessage, { type: "ticket.steer" }> = {
       type: "ticket.steer", commandId: "parked-reply", ticketId: tk.id, text: "按此推进", replyTo,
     };
     await f.deliver(steer);
     const det = await f.detail(tk.id);
-    mo(det.transcript.find((i) => i.replyTo), { text: "【主控补充引导】\n按此推进", replyTo });
+    mo((await workerMsgs(f.hub, det.ticket.workerConversationId!)).find((i) => i.replyTo), { text: "【主控补充引导】\n按此推进", replyTo });
     has(det.ticket.resumePrompt, "原消息第一行");
     has(det.ticket.resumePrompt, "按此推进");
     await f.dedup(steer);
-    is((await f.detail(tk.id)).transcript.filter((i) => i.replyTo).length, 1);
+    is((await workerMsgs(f.hub, det.ticket.workerConversationId!)).filter((i) => i.replyTo).length, 1);
     await f.close();
 
     const re = await replyFx(undefined, f.stateDir);
@@ -657,7 +665,7 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
     await rej(re.deliver({ ...chatMsg("reply-once"), replyTo: { ...replyTo,
       messageId: 43 } }), "request_intent_conflict");
     const pers = await re.detail(tk.id);
-    eq(pers.transcript.find((i) => i.replyTo)?.replyTo, replyTo);
+    eq((await workerMsgs(re.hub, pers.ticket.workerConversationId!)).find((i) => i.replyTo)?.replyTo, replyTo);
     has(pers.ticket.resumePrompt, "原消息第二行");
 
     const fq = await replyFx(async (_r, call) => {
@@ -677,13 +685,17 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
     const relGate = createGate();
     let hitRun = false;
     const wIn: string[] = [];
-    const fr = await replyFx(async (r, call) => {
-      wIn.push(JSON.stringify(r.messages));
-      if (!hitRun) {
-        hitRun = true;
-        await Promise.race([relGate.promise, waitAbort(call.options?.signal)]);
-      }
-      return textTurn("已收到");
+    const fr = await replyFx(() => textTurn("已收到"));
+    installMockExternalWorker(fr.hub, {
+      onRun: async (x) => {
+        wIn.push(x.req.prompt);
+        if (!hitRun) {
+          hitRun = true;
+          await relGate.promise;
+        }
+        await x.callHubTool(fr.hub, "kulo_task_report", { state: "ready", summary: "已收到" });
+        x.finish("completed");
+      },
     });
     const runTk = await fr.hub.dispatchTicket({ commandId: "run", title: "运行",
       goal: "执行", scope: fr.stateDir, role: "coder" });
@@ -693,9 +705,10 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
     relGate.resolve();
     const runDet = await waitFor(async () => {
       const d = await fr.detail(runTk.id);
-      return d.transcript.find((i) => i.replyTo) && wIn.join("\n").includes("原消息第一行") ? d : null;
+      const msgs = await workerMsgs(fr.hub, d.ticket.workerConversationId!);
+      return msgs.find((i) => i.replyTo) && wIn.join("\n").includes("原消息第一行") ? { d, msgs } : null;
     });
-    mo(runDet.transcript.find((i) => i.replyTo), { text: "【主控补充引导】\n按原文改", replyTo });
+    mo(runDet.msgs.find((i) => i.replyTo), { text: "【主控补充引导】\n按原文改", replyTo });
 
     const tsEntries = [
       { id: 11, conversationId: 1, kind: "pi.user", model: [{ role: "user",

@@ -28,12 +28,14 @@ import { ClientEventStream } from "../packages/hub/src/http/client-event-stream.
 import type { PublishClientSnapshot as PubSnap } from "../packages/hub/src/http/client-event-stream.js";
 import { ProjectError } from "../packages/hub/src/projects.js";
 import { SettingsAssistant } from "../packages/hub/src/settings-assistant.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { findRunningHub as findHub, HubStateInUseError as InUseErr, HubStateOwner as StateOwner } from "../packages/hub/src/state-owner.js";
 import { prepareStateStorage as prep } from "../packages/hub/src/state-storage.js";
 import { KuloStateDoc, type KuloDurableState } from "../packages/hub/src/state.js";
 import { makePeerConfig as mkPeer } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN as TOK } from "./helpers/hub-auth.js";
 import { createScriptedModels, seedKuloTicket as seedTicket } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients } from "./helpers/mock-external-worker.js";
 import { createMockHttpServer as mockHttp, listenServer as listen, waitWsClosed as waitClosed } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import {
@@ -449,6 +451,14 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
     const abort = { type: "chat.abort", requestId: "w-abort", topicId: "root", expectedConversationId: cid } as const;
     match((await f.sub(abort)).ack, { action: abort.type, conversationId: cid });
     match(await sendWs(abort), { action: abort.type, deduplicated: true });
+    const mockExt = defaultMockRolesAndClients();
+    const { nextDoc } = await f.hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(KuloSettingsDoc);
+      doc.roles = Object.fromEntries(Object.entries(mockExt.roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }]));
+      doc.externalClients = mockExt.externalClients;
+      return { nextDoc: structuredClone(doc) };
+    }, ctx);
+    await f.hub._applyLiveSettings(nextDoc, ctx);
     const tk = await f.hub.dispatchTicket({
       commandId: "w-disp", title: "Watch ticket", goal: "Wait", role: "coder",
       scope: f.hub.config.localEnvRoot ?? f.hub.config.stateDir, executeAt: new Date(Date.now() + 86_400_000).toISOString(),
@@ -520,12 +530,14 @@ function isolateOwnerEnv(): string {
 }
 
 function openOwnerHub(dir: string, port = 0) {
+  const { roles } = defaultMockRolesAndClients();
   return openTestHub({
     models: createScriptedModels({ modelId: "m" }).models,
     config: {
       stateDir: dir, identityDir: j(dir, "id"), authToken: TOK, envTokens: {}, port,
       enableLocalEnv: true, localEnvRoot: j(dir, "ws"), workerEnvIds: [],
       memory: { enabled: false }, watchdogMinutes: 0,
+      roles: Object.fromEntries(Object.entries(roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }])),
       model: { defaultProvider: "openai", defaultModel: "m", thinkingLevel: "off" },
     },
   });

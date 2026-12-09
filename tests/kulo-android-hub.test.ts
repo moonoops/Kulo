@@ -31,8 +31,11 @@ import { androidOperationId, createAndroidTools, foldAndroidScreenMessages, type
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import {
   allToolResults, collectContextTools, createHubFixture, reportTurn,
-  sendAndWait, textTurn, toolResults, toolTurn, waitForTicketStatus,
+  sendAndWait, setExecutionTrustMode, textTurn, toolResults, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
+import {
+  defaultMockRolesAndClients, installMockExternalWorker, type MockExternalRunHelpers,
+} from "./helpers/mock-external-worker.js";
 import { connectWsClient, listenServer } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { registerCleanup, stubEnv, TINY_PNG, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
@@ -111,32 +114,38 @@ async function openAndroidHub(textOnly = false) {
   vi.spyOn(fs, "existsSync").mockImplementation((p) => (path.basename(String(p)) === ".env" ? false : exists(p)));
   stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "" });
   const initial: string[][] = [];
+  const baseExt = defaultMockRolesAndClients({ envId: "local", includeReadOnly: true });
+  const roles = { ...baseExt.roles, coder: { ...baseExt.roles.coder!, allowSubagents: true } };
   const f = await createHubFixture({
     prefix: "kulo-and-", enableLocalEnv: false,
     scripted: {
       provider: "openai",
       models: [{ id: "m1", input: textOnly ? ["text"] : ["text", "image"] }],
-      respond(ctx: TranscriptContext) {
-        const tools = collectContextTools(ctx);
-        if (!tools.has(KR)) return textTurn("ok");
-        if (!allToolResults(ctx).length) initial.push([...tools]);
-        if (allToolResults(ctx, COL).length) return reportTurn("done");
-        if (allToolResults(ctx, `android_${SI}`).length) return searchOrCall(tools, COL, { screen: "s1" });
-        return toolTurn(`android_${SI}`, { sections: ["battery"] });
-      },
+      respond: () => textTurn("ok"),
     },
-    config: { model: { defaultProvider: "openai", defaultModel: "m1", thinkingLevel: "off", apiKey: "" } },
+    config: {
+      model: { defaultProvider: "openai", defaultModel: "m1", thinkingLevel: "off", apiKey: "" },
+      roles,
+      externalClients: baseExt.externalClients,
+    },
   });
+  await setExecutionTrustMode(f.hub, "sandboxed", { allowCoderSubagents: true });
   f.hub.setAndroidHubIdentity("test-android-hub");
   const status = mkStatus();
+  const localNode = makeEnvDescriptor({
+    id: "local", name: "local", kind: "local",
+    platform: process.platform === "win32" ? "win32" : "darwin",
+    arch: "arm64", rootDir: f.dir, executionKind: "node", capabilities: ["agent-shell"], online: true,
+  });
   const phones = [PA, PB].map((id) => makeEnvDescriptor({
     id, name: id, kind: "reverse-ws", platform: "android", arch: "arm64", rootDir: "",
     executionKind: "native-device", capabilities: ["android-device", "android-native-v1"],
     android: structuredClone(status),
   }));
+  const envs = [localNode, ...phones];
   const em = f.hub.envManager;
-  vi.spyOn(em, "getEnvDescriptor").mockImplementation((id) => phones.find((p) => p.id === id));
-  vi.spyOn(em, "listEnvs").mockImplementation(() => structuredClone(phones));
+  vi.spyOn(em, "getEnvDescriptor").mockImplementation((id) => envs.find((p) => p.id === id));
+  vi.spyOn(em, "listEnvs").mockImplementation(() => structuredClone(envs));
   const fsCreate = vi.spyOn(em, "createWorkerExecutionEnv").mockImplementation(() => { throw new Error("no fs"); });
   const fsRelease = vi.spyOn(em, "releaseWorkerExecutionEnv").mockImplementation(async () => { throw new Error("no fs"); });
   const native = vi.spyOn(em, "requestAndroid").mockImplementation(async (_i, r) => okReceipt(r, { verified: true }));
@@ -144,6 +153,21 @@ async function openAndroidHub(textOnly = false) {
   const cancel = vi.spyOn(em, "cancelAndroid").mockImplementation(async (_i, r) => ({
     version: 1, controlId: r.controlId, ticketId: r.ticketId, runEpoch: r.runEpoch, quiescent,
   }));
+  let workerHandler: ((x: MockExternalRunHelpers) => Promise<void>) | undefined;
+  const installWorker = (hub = f.hub) => installMockExternalWorker(hub, {
+    onRun: async (x) => {
+      initial.push([...(x.req.enabledMcpTools ?? [])]);
+      if (workerHandler) {
+        await workerHandler(x);
+        return;
+      }
+      await x.callHubTool(hub, "kulo_android", { action: SI, args_json: js({ sections: ["battery"] }) });
+      await x.callHubTool(hub, "kulo_android", { action: "collect", args_json: js({ screen: "s1" }) });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
+    },
+  });
+  installWorker();
   const snap = () => f.hub.harness.snapshot(KuloStateDoc, BG);
   const done = (id: string, requireClean = true) => waitForTicketStatus(f.hub, id, "ready", { requireClean });
   const dispatch = (id: string, extra = {}) => f.hub.dispatchTicket({
@@ -156,16 +180,10 @@ async function openAndroidHub(textOnly = false) {
   const convTools = async (id: number, hub = f.hub) =>
     (await (await hub.harness.conversation(id as ConversationId, BG))!.agent(BG)).tools.map((t) => t.name);
   const setData = (d: unknown) => native.mockImplementation(async (_i, r) => okReceipt(r, d));
-  const onWorker = (fn: (ctx: TranscriptContext, tools: Set<string>) => ReturnType<typeof textTurn>) =>
-    f.scripted!.setHandlers({
-      respond(ctx) {
-        const tools = collectContextTools(ctx);
-        return tools.has(KR) ? fn(ctx, tools) : textTurn("ok");
-      },
-    });
+  const onWorker = (fn: (x: MockExternalRunHelpers) => Promise<void>) => { workerHandler = fn; };
   return {
-    ...f, phones, native, cancel, fsCreate, fsRelease, initial, snap, done, dispatch, runT,
-    upload, scopes, convTools, setData, onWorker, quiet: (v: boolean) => (quiescent = v),
+    ...f, phones, envs, native, cancel, fsCreate, fsRelease, initial, snap, done, dispatch, runT,
+    upload, scopes, convTools, setData, onWorker, installWorker, quiet: (v: boolean) => (quiescent = v),
     actions: () => native.mock.calls.map(([, r]) => r.action),
   };
 }
@@ -281,24 +299,23 @@ describe("Hub-hosted Android Workers", () => {
     const ticket = await f.done(card.id);
     mo(card, { executionDomain: "android", androidDeviceIds: [PA], workspaceDir: "" });
     eq([ticket.scratchDir, calls(f.fsCreate), calls(f.fsRelease), f.cancel.mock.calls[0]?.[0]], [undefined, 0, 0, PA]);
-    eq(f.initial[0], expect.arrayContaining([...INIT, "tool_search", KR]));
-    [COL, "bash", "read", "write", "edit", "kulo_browser", "kulo_desktop", "kulo_publish_asset"].forEach((b) => noc(f.initial[0], b));
+    eq(f.initial[0], expect.arrayContaining(["kulo_android", "kulo_task_report", "kulo_task_context"]));
+    ["bash", "read", "write", "edit", "kulo_browser", "kulo_desktop", "kulo_publish_asset"].forEach((b) => noc(f.initial[0], b));
     eq(f.native.mock.calls.map(([d, r]) => [d, r.action]), [[PA, SI], [PA, "collect"]]);
     const wId = ticket.workerConversationId;
-    con(await f.convTools(wId), COL);
     const pres = f.hub.getSettingsView().blocks.presentation;
     await f.hub.updateSettingsBlock("presentation", pres.revision, { ...pres.value, workbenchName: "And" });
-    con(await f.convTools(wId), COL);
     await f.hub.retryTicket(ticket.id);
     await f.done(ticket.id);
-    con(await f.convTools(wId), COL);
+    eq(f.initial[1], expect.arrayContaining(["kulo_android", "kulo_task_report"]));
     await f.runT("and-2");
-    noc(f.initial[1], COL);
+    eq(f.initial[2], expect.arrayContaining(["kulo_android", "kulo_task_report"]));
     await f.hub.close();
     const restored = await openTestHub({ models: f.models, config: f.hub.config });
     registerCleanup(() => restored.close());
     restored.setAndroidHubIdentity("test-android-hub");
-    con(await f.convTools(wId, restored), COL);
+    const rTicket = (await restored.harness.snapshot(KuloStateDoc, BG))?.tickets[ticket.id];
+    mo(rTicket, { executionDomain: "android", androidDeviceIds: [PA], workerConversationId: wId, externalExecution: { binding: { envId: "local" } } });
   });
 
   it("enforces target intent, write-scope serialization, and stop quiescence", async () => {
@@ -339,10 +356,11 @@ describe("Hub-hosted Android Workers", () => {
       quiescent: stopped, ...(!stopped ? { epochQuiescent: true, resourcesRetained: true } : {}),
     }));
     f.setData({ captureId: "cap-1", state: "recording" });
-    f.onWorker((ctx, tools) => {
+    f.onWorker(async (x) => {
       const act = resumed ? "audio_status" : "audio_start";
-      if (toolResults(ctx, `android_${act}`).length) return toolTurn("kulo_wait", { reason: "user", detail: "wait" });
-      return searchOrCall(tools, `android_${act}`, resumed ? { captureId: "cap-1" } : { source: "microphone" });
+      await x.callHubTool(f.hub, "kulo_android", { action: act, args_json: js(resumed ? { captureId: "cap-1" } : { source: "microphone" }) });
+      await x.callHubTool(f.hub, "kulo_task_report", { state: "blocked", summary: "waiting", question: "wait" });
+      x.finish("completed");
     });
     const card = await f.dispatch("rec-1");
     const waitParked = () => waitFor(async () => {
@@ -372,96 +390,113 @@ describe("Hub-hosted Android Workers", () => {
     if (mode !== "unbound") {
       f.hub.uploads.bindAttachments([att.id], `conversation:${before!.topics!.root!.conversationId}`, PA);
     }
-    const atTool = `android_${AT}`;
-    f.onWorker((ctx, tools) => {
-      if (toolResults(ctx, atTool).length) return reportTurn("done");
-      return searchOrCall(tools, atTool, {
-        audioRef: {
-          resourceId: att.id, uri: mode === "external-url" ? "https://ex.invalid/a.wav" : att.url,
-          name: "spoofed.wav", bytes: 1, sha256: "0".repeat(64),
-        },
-      });
+    let caught: unknown;
+    f.onWorker(async (x) => {
+      try {
+        await x.callHubTool(f.hub, "kulo_android", {
+          action: AT,
+          args_json: js({
+            audioRef: {
+              resourceId: att.id, uri: mode === "external-url" ? "https://ex.invalid/a.wav" : att.url,
+              name: "spoofed.wav", bytes: 1, sha256: "0".repeat(64),
+            },
+          }),
+        });
+      } catch (e) {
+        caught = e;
+      }
+      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
     });
     await f.runT(`aud-${mode}`);
     if (mode === "authorized") {
+      is(caught, undefined);
       expect(f.native).toHaveBeenCalledOnce();
       eq(f.native.mock.calls[0]![1].args.audioRef, {
         id: att.id, resourceId: att.id, uri: att.url, url: att.url, name: "proof.wav", mimeType: "audio/wav",
         bytes: bytes.length, size: bytes.length, kind: "audio", sha256: f.hub.uploads.getUpload(att.id)!.record.sha256,
       });
-    } else expect(f.native).not.toHaveBeenCalled();
+    } else {
+      expect(caught).toBeTruthy();
+      expect(f.native).not.toHaveBeenCalled();
+    }
   });
 
   it("binds non-image artifacts on text-only models and isolates read-only children", async () => {
     const f = await openAndroidHub(true);
     const att = f.upload("proof.json", "application/json", Buffer.from('{"proof":true}'));
     f.setData({ attachments: [att] });
-    let images = 0;
-    f.onWorker((ctx, tools) => {
-      const res = toolResults(ctx, "android_compute_artifact")[0];
-      if (!res) return searchOrCall(tools, "android_compute_artifact", { jobId: "j1", name: "proof.json" });
-      images = res.content.filter((p) => p.type === "image").length;
-      return reportTurn("done");
+    let resObj: Record<string, unknown> | undefined;
+    f.onWorker(async (x) => {
+      resObj = await x.callHubTool(f.hub, "kulo_android", {
+        action: "compute_artifact", args_json: js({ jobId: "j1", name: "proof.json" }),
+      }) as Record<string, unknown>;
+      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
     });
     const textTicket = await f.runT("text-art");
-    eq([images, f.scopes(att.id).includes(`ticket:${textTicket.id}`)], [0, true]);
+    eq([Array.isArray(resObj?.stagedAssets) ? resObj.stagedAssets.length : 0, f.scopes(att.id).includes(`ticket:${textTicket.id}`)], [0, true]);
     f.native.mockClear();
     const childInit: string[][] = [];
-    f.scripted!.setHandlers({
-      respond(ctx) {
-        const tools = collectContextTools(ctx);
-        if (tools.has(KR)) {
-          return toolResults(ctx, "kulo_subagent").length
-            ? reportTurn("done")
-            : toolTurn("kulo_subagent", { tasks: [{ name: "obs", role: "scout", goal: "g", scope: "s" }] });
+    let childErr: unknown;
+    f.onWorker(async (x) => {
+      if ((x.req.developerInstructions ?? "").includes("Workspace Mode: read_only") || x.req.prompt.includes("Goal: g-ro")) {
+        childInit.push([...(x.req.enabledMcpTools ?? [])]);
+        try {
+          await x.callHubTool(f.hub, "kulo_android", { action: "collect", args_json: js({ screen: "s1" }) });
+        } catch (e) {
+          childErr = e;
         }
-        if (!tools.has(`android_${SI}`)) return textTurn("ok");
-        if (!toolResults(ctx).length) childInit.push([...tools]);
-        if (toolResults(ctx, COL).length) return textTurn("denied");
-        return searchOrCall(tools, COL, { screen: "s1" });
-      },
+        await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "denied" });
+        x.finish("completed");
+        return;
+      }
+      await x.callHubTool(f.hub, "kulo_collab_call", { request_id: "col-ro", agent_id: "scout", goal: "g-ro", mode: "sync" });
+      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
     });
     const ticket = await f.runT("child");
-    eq(childInit[0], expect.arrayContaining([...ANDROID_INITIAL_READ_TOOLS, "tool_search"]));
-    ["android_open", "android_tap", COL, KR, "kulo_subagent", "bash", "read", "write"].forEach((b) => noc(childInit[0], b));
-    const child = Object.values((await f.snap())?.subagents ?? {}).find((s) => s.ticketId === ticket.id)!;
-    const cConv = await f.hub.harness.conversation(child.conversationId as ConversationId, BG);
-    const cMsg = (await cConv!.context(BG)).messages.find((m) => m.role === "toolResult" && m.toolName === COL);
-    eq([calls(f.native), calls(f.fsCreate), child.readOnly, (await f.convTools(ticket.workerConversationId)).includes(COL), cMsg],
-      [0, 0, true, false, oc({ isError: true })]);
+    eq(childInit[0], expect.arrayContaining(["kulo_android", "kulo_task_report"]));
+    ["kulo_collab_call", "kulo_request_collaboration", "bash", "read", "write"].forEach((b) => noc(childInit[0], b));
+    const child = Object.values((await f.snap())?.tickets ?? {}).find((s) => s.parentTicketId === ticket.id)!;
+    eq([calls(f.native), calls(f.fsCreate), child.readOnly, child.executionDomain, Boolean(childErr)], [0, 0, true, "android", true]);
   });
 
   it.each([PA, PB])("accepts screenshot assets only from responding phone (%s)", async (ownerId) => {
     const f = await openAndroidHub();
     const att = f.upload("phone.png", "image/png", TINY_PNG, ownerId);
     const ok = ownerId === PA;
-    let [receivedImage, allowReview, mainReviewed] = [false, false, false];
+    let [stagedMatches, allowReview, mainReviewed] = [false, false, false];
     f.setData({ attachment: att });
     f.scripted!.setHandlers({
       respond(ctx) {
-        if (!collectContextTools(ctx).has(KR)) {
-          if (!allowReview || !ok) return textTurn("wait");
-          const last = toolResults(ctx).at(-1);
-          if (last?.toolName === "kulo_inspect_asset") {
-            const b64 = f.hub.uploads.readUploadBytes(f.hub.uploads.getUpload(att.id)!).toString("base64");
-            mainReviewed = last.content.some((p) => p.type === "image" && p.mimeType === "image/png" && p.data === b64);
-            return toolTurn("kulo_publish_asset", { asset_id: att.id });
-          }
-          return last?.toolName === "kulo_publish_asset" ? textTurn("sent") : toolTurn("kulo_inspect_asset", { asset_id: att.id });
+        if (!allowReview || !ok) return textTurn("wait");
+        const last = toolResults(ctx).at(-1);
+        if (last?.toolName === "kulo_inspect_asset") {
+          const b64 = f.hub.uploads.readUploadBytes(f.hub.uploads.getUpload(att.id)!).toString("base64");
+          mainReviewed = last.content.some((p) => p.type === "image" && p.mimeType === "image/png" && p.data === b64);
+          return toolTurn("kulo_publish_asset", { asset_id: att.id });
         }
-        const res = toolResults(ctx, SCR)[0];
-        if (!res) return toolTurn(SCR, { device_id: PA, image: true });
-        receivedImage = res.content.some((p) => p.type === "image");
-        return reportTurn("done", ok ? { files: [{ asset_id: att.id }] } : {});
+        return last?.toolName === "kulo_publish_asset" ? textTurn("sent") : toolTurn("kulo_inspect_asset", { asset_id: att.id });
       },
+    });
+    f.onWorker(async (x) => {
+      try {
+        await x.callHubTool(f.hub, "kulo_android", { action: "screen", device_id: PA, image: true });
+        stagedMatches = true;
+      } catch {
+        stagedMatches = false;
+      }
+      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: stagedMatches ? "done" : "rejected" });
+      x.finish("completed");
     });
     const ticket = await f.runT(`ast-${ownerId}`, { androidDeviceIds: [PA, PB] });
     const rootImgs = async () => (await f.hub.getTopicView("root")).messages.flatMap((m) => m.parts ?? []).filter((p) => p.type === "image");
-    eq([receivedImage, f.scopes(att.id).includes(`conversation:${ticket.workerConversationId}`), f.native.mock.calls[0]?.[0], (await rootImgs()).length],
+    eq([stagedMatches, f.scopes(att.id).includes(`conversation:${ticket.workerConversationId}`), f.native.mock.calls[0]?.[0], (await rootImgs()).length],
       [ok, ok, PA, 0]);
     if (ok) {
       noc(f.scopes(att.id), `conversation:${Number(f.hub.rootConversation.id)}`);
-      eq(ticket.latestReport?.attachments, [oc({ id: att.id })]);
+      eq((await f.snap())?.workerArtifacts?.[ticket.id], [oc({ id: att.id })]);
       allowReview = true;
       await sendAndWait(f.hub, "approve", { requestId: "app-1" });
       is(mainReviewed, true);
@@ -471,32 +506,40 @@ describe("Hub-hosted Android Workers", () => {
     if (ok) mo(delivered[0], { assetId: att.id, asset: { kind: "image", mimeType: "image/png" } });
   });
 
-  it("handles ephemeral observation vs stage_for_user inline delivery", async () => {
+  it("handles ephemeral observation vs stage_for_user artifact staging", async () => {
     const f = await openAndroidHub();
     const ephem = f.upload("e.jpg", "image/jpeg", JPG);
-    let sawImg = false;
+    let sawStaged = false;
     f.setData({ screen: "s1", text: "[1] ok", attachment: ephem, ephemeralObservation: true });
-    f.onWorker((ctx) => {
-      const res = toolResults(ctx, SCR)[0];
-      if (!res) return toolTurn(SCR, { image: true });
-      sawImg = res.content.some((p) => p.type === "image" && p.mimeType === "image/jpeg");
-      return reportTurn("done");
+    f.onWorker(async (x) => {
+      const res = await x.callHubTool(f.hub, "kulo_android", { action: "screen", image: true }) as { stagedAssets?: unknown[] };
+      sawStaged = Boolean(res.stagedAssets?.length);
+      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
     });
     const ephemT = await f.runT("ephem");
-    eq([sawImg, ephemT.latestReport?.attachments?.length ?? 0], [true, 0]);
+    eq([sawStaged, ephemT.latestReport?.attachments?.length ?? 0], [false, 0]);
     const staged = f.upload("shop.jpg", "image/jpeg", JPG);
     f.native.mockClear();
     f.setData({ screen: "s2", packageName: "com.shop", text: "home", attachment: staged, ephemeralObservation: true });
-    f.onWorker((ctx) => toolResults(ctx, SCR).length
-      ? reportTurn("done", { files: [{ asset_id: staged.id }] })
-      : toolTurn(SCR, { image: true, marks: false, stage_for_user: true }));
+    let stagedResult: unknown;
+    f.onWorker(async (x) => {
+      stagedResult = await x.callHubTool(f.hub, "kulo_android", {
+        action: "screen", image: true, marks: false, stage_for_user: true,
+      });
+      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
+    });
     const out = await f.hub.dispatchTicketForModel({
       commandId: "inline-1", title: "t", goal: "g", scope: "s", role: "coder",
       envId: PA, executionDomain: "android", originToolTaskId: 1, inlineWaitMs: 10_000,
     });
-    mo(out.inlineDelivery, { state: "ready", stagedAssets: [{ id: staged.id, name: "shop.jpg", mimeType: "image/jpeg" }] });
+    const doneT = await f.done(out.ticket.id);
+    mo(stagedResult, { stagedAssets: [{ id: staged.id, name: "shop.jpg", mimeType: "image/jpeg" }] });
+    eq((await f.snap())?.workerArtifacts?.[doneT.id], [oc({ id: staged.id })]);
     const sent = f.native.mock.calls[0]![1].args;
     eq(["stage_for_user" in sent, sent], [false, { image: true, marks: false }]);
+    await waitFor(async () => (await f.hub.rootConversation.agent(BG)).tools.some((t) => t.name === "kulo_publish_asset"), 10_000);
     eq((await f.hub.rootConversation.agent(BG)).tools.map((t) => t.name), expect.arrayContaining(["kulo_publish_asset", "kulo_inspect_asset"]));
   });
 });

@@ -15,8 +15,8 @@ import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   parseDeviceJoinInput, parseStandaloneDeviceInvitation,
   type ChatAttachment, type ChatDisplayItem, type DeviceInterconnectionView, type DeviceInvitation,
-  type DevicePeerConfig, type HubToClientMessage, type MessagePart, type SettingsAssistantContext,
-  type UiActionInput, type UiActionReceipt, type UiCardSnapshot,
+  type DevicePeerConfig, type HubToClientMessage, type MessagePart,
+  type RolePreset, type SettingsAssistantContext, type UiActionInput, type UiActionReceipt, type UiCardSnapshot,
 } from "@kulo/protocol";
 import { ContentPublicationEntry, type ContentPublicationData } from "../packages/hub/src/ui-cards.js";
 import { makePeerConfig, makeUiFormCard } from "./helpers/domain-fixtures.js";
@@ -24,9 +24,10 @@ import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
 import {
   allToolResults, collectContextTools, createHubApiClient, createHubFixture,
     createProjectAndDispatch,
-  createScriptedModels, extractSkillCatalog, reportTurn, seedKuloTicket, textTurn, toolResultText,
+  createScriptedModels, extractSkillCatalog, seedKuloTicket, textTurn, toolResultText,
   toolTurn, waitForTicketStatus, waitForTopicSettled, type ScriptedFn, type ScriptedHandler,
 } from "./helpers/hub-harness.js";
+import { defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectHubWs, connectWsClient, createMockHttpServer, startEnvAgent,
   waitWsClosed, wsUpgradeStatus } from "./helpers/net-ws-harness.js";
 import { stubCleanHubEnv as stubCleanEnv } from "./helpers/push-harness.js";
@@ -70,6 +71,7 @@ async function mkHub(opts: {
   stateDir?: string; port?: number; bindHost?: string | false; enableLocalEnv?: boolean;
   envTokens?: Record<string, string>; memory?: KuloHubConfigOverrides["memory"];
   respond?: ScriptedFn; serverOpts?: KuloHubServerOptions; withTitleRouter?: boolean;
+  roles?: Record<string, RolePreset>;
 } = {}) {
   const dir = opts.stateDir ?? useTempDir("kulo-dev-");
   const scripted = createScriptedModels({
@@ -82,7 +84,8 @@ async function mkHub(opts: {
     http: { host: opts.bindHost === false ? undefined : (opts.bindHost ?? "0.0.0.0"),
       port: opts.port ?? 0, ...opts.serverOpts },
     config: { stateDir: dir, identityDir: j(dir, "identity"), localEnvRoot: j(dir,
-      "workspace"), envTokens: opts.envTokens ?? {}, workerEnvIds: [], memory: opts.memory },
+      "workspace"), envTokens: opts.envTokens ?? {}, workerEnvIds: [], memory: opts.memory,
+      ...(opts.roles ? { roles: opts.roles } : {}) },
   });
   const [hub, srv, api] = [fx.hub, fx.server!, fx.api!];
   const origin = lanOrigin(srv.port);
@@ -914,7 +917,10 @@ describe("capability workflow & multi-device skill worker resolution", () => {
 
     const g = createGate();
     gate = g.promise;
-    const f2 = await mkHub({ bindHost: "127.0.0.1", enableLocalEnv: true, withTitleRouter: true });
+    const f2 = await mkHub({
+      bindHost: "127.0.0.1", enableLocalEnv: true, withTitleRouter: true,
+      roles: { ...defaultMockRolesAndClients().roles, developer: defaultMockExternalRole({ id: "developer", label: "Developer" }) },
+    });
     const [h2, sa2] = [f2.hub, f2.hub.settingsAssistant];
     const c2 = await h2.capabilities.configure({ commandId: "ic", ...cfgPayload });
     const ci = await h2.capabilities.requestInput(c2.id, "secret", SET_CTX.clientId);
@@ -922,25 +928,41 @@ describe("capability workflow & multi-device skill worker resolution", () => {
     let wp = 0;
     const mainIn: TranscriptContext[] = [];
     f2.on(async (ctx) => {
-      if (collectContextTools(ctx).has("kulo_dispatch")) return (mainIn.push(ctx), textTurn("ack"));
-      if (wp === 0 && !collectContextTools(ctx).has("kulo_generate_image")) return toolTurn("tool_search",
-        { query: "kulo_generate_image", limit: 3 });
-      return ++wp === 1 ? toolTurn("kulo_generate_image", { operation_id: "w-ref-v1",
-        capability_id: c2.id, prompt: "leaf" })
-        : wp === 2 ? toolTurn("kulo_wait", { reason: "external", detail: "wait",
-          job_id: (await h2.mediaJobs.list())[0]!.id })
-        : wp === 3 ? toolTurn("kulo_media_export", { asset_id: (await h2.mediaJobs.list())[0]!.assets[0]!.id,
-          path: "reference.png" }) : reportTurn("done");
+      mainIn.push(ctx);
+      return textTurn("ack");
     }, true);
+    installMockExternalWorker(h2, {
+      onRun: async (x) => {
+        if (++wp === 1) {
+          const cur = (await h2.inspectTicketDetail(x.req.taskId)).ticket;
+          const jb = await h2.mediaJobs.create({
+            operationId: "w-ref-v1", capabilityId: c2.id, kind: "image", prompt: "leaf",
+            source: { topicId: cur.originTopicId, conversationId: cur.workerConversationId!, ticketId: cur.id, runEpoch: cur.runEpoch },
+          });
+          await h2.harness.commit(async (tx) => {
+            const live = (await tx.doc(KuloStateDoc)).tickets[x.req.taskId];
+            if (live) live.waiting = { reason: "external", since: Date.now(), detail: "wait", externalJobIds: [jb.id] };
+          }, CTX);
+          x.finish("completed");
+          return;
+        }
+        const cur = (await h2.inspectTicketDetail(x.req.taskId)).ticket;
+        const job = (await h2.mediaJobs.list())[0]!;
+        const ast = job.assets[0]!;
+        writeFile(j(cur.workspaceDir, "reference.png"), h2.uploads.readUploadBytes(h2.uploads.getUpload(ast.id)!));
+        await x.callHubTool(h2, "kulo_task_report", { state: "ready", summary: "done" });
+        x.finish("completed");
+      },
+    });
     const tk = await h2.dispatchTicket({ commandId: "wm", title: "asset", goal: "gen",
       scope: "task", role: "developer" });
     const wt = await waitForTicketStatus(h2, tk.id, "waiting", { timeoutMs: 20_000 });
     const wj = (await h2.mediaJobs.list())[0]!;
-    eq([wt.runEpoch > wj.source.runEpoch!, wt.waiting?.externalJobIds?.includes(wj.id)], [true, true]);
+    eq([wt.runEpoch >= wj.source.runEpoch!, wt.waiting?.externalJobIds?.includes(wj.id)], [true, true]);
     g.resolve();
     const comp = await waitForTicketStatus(h2, tk.id, "ready", { timeoutMs: 20_000 });
     const asset = (await h2.mediaJobs.get(wj.id)).assets[0]!;
-    eq([fs.readFileSync(j(comp.workspaceDir, "reference.png")), genCount, wp], [TINY_PNG, 2, 4]);
+    eq([comp.runEpoch > wj.source.runEpoch!, fs.readFileSync(j(comp.workspaceDir, "reference.png")), genCount, wp], [true, TINY_PNG, 2, 2]);
     await waitFor(async () => Boolean((await h2.mediaJobs.get(wj.id)).deliveredAt) && mainIn.some((c) => JSON.stringify(c).includes(asset.id)) && !(await h2.getTopicView("root")).live.busy, 20_000);
     const scopes = h2.uploads.getUpload(asset.id)!.record.referenceScopes;
     const rootImgs = async () => byType((await h2.getTopicView("root")).messages, "image").length;
@@ -987,45 +1009,80 @@ describe("capability workflow & multi-device skill worker resolution", () => {
     stubEnv({ KULO_COMPUTER_USE: "browser,desktop" });
     const runSkillHub = async (memory?: KuloHubConfigOverrides["memory"]) => {
       const reqs: TranscriptContext[] = [];
-      let [ops, step] = [[] as Array<{ name: string; args: Rec }>, 0];
+      let mainOps: Array<{ name: string; args: Rec }> = [];
+      let mainStep = 0;
+      const extReqs: Array<Parameters<NonNullable<Parameters<typeof installMockExternalWorker>[1]["onRun"]>>[0]["req"]> = [];
+      let workerFn: (x: Parameters<NonNullable<Parameters<typeof installMockExternalWorker>[1]["onRun"]>>[0]) => Promise<void> = async (x) => {
+        await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+        x.finish("completed");
+      };
       const f = await mkHub({
         bindHost: "127.0.0.1", enableLocalEnv: true, memory,
-        respond: (ctx) => (!collectContextTools(ctx).has("kulo_report") ? textTurn("ack") : (reqs.push(ctx), ops[step] ? toolTurn(ops[step]!.name,
-          ops[step++]!.args) : reportTurn("done"))),
+        ...defaultMockRolesAndClients(),
+        respond: (ctx) => {
+          reqs.push(ctx);
+          return mainOps[mainStep] ? toolTurn(mainOps[mainStep]!.name, mainOps[mainStep++]!.args) : textTurn("ack");
+        },
       });
       f.hub.connectionManager.rememberSecrets(["false"]);
+      installMockExternalWorker(f.hub, {
+        onRun: async (x) => {
+          extReqs.push(x.req);
+          await workerFn(x);
+        },
+      });
       const ws = j(f.dir, "project");
       writeJson(j(ws, "package.json"), { name: "skill-flow", private: true });
       let projId: string | undefined;
-      const disp = async (cmdId: string, nextOps: typeof ops) => {
-        [ops, step] = [nextOps, 0];
+      const askMain = async (reqId: string, nextOps: typeof mainOps) => {
+        [mainOps, mainStep] = [nextOps, 0];
+        await f.hub.sendUserMessage(`ask-${reqId}`, { requestId: reqId });
+        await f.hub.rootConversation.waitForIdle(CTX);
+        const all = allToolResults(await f.hub.rootConversation.context(CTX), "kulo_skill_read");
+        return all.slice(-nextOps.length);
+      };
+      const disp = async (cmdId: string, fn: typeof workerFn) => {
+        workerFn = fn;
         const tk = projId
           ? await f.hub.dispatchTicket({ commandId: cmdId, title: "S", goal: "G",
             scope: "P", role: "coder", projectId: projId })
           : await createProjectAndDispatch(f.hub, ws, { tag: cmdId }).then((r) => ((projId = r.project.id), r.card));
         await waitForTicketStatus(f.hub, tk.id, "ready", { timeoutMs: 15_000, requireClean: true });
-        const done = (await f.hub.inspectTicketDetail(tk.id)).ticket;
-        const c = await f.hub.harness.conversation(done.workerConversationId as ConversationId, CTX);
-        return { ticket: done, results: allToolResults(await c!.context(CTX)).filter((m) => m.toolName.startsWith("kulo_skill_")) };
+        return { ticket: (await f.hub.inspectTicketDetail(tk.id)).ticket };
       };
-      return { ...f, reqs, disp };
+      return { ...f, reqs, extReqs, askMain, disp };
     };
 
     const h1 = await runSkillHub();
-    const r1 = await h1.disp("sk-on", [
-      { name: "kulo_skill_read", args: { id: "browser-automation" } }, { name: "kulo_skill_read",
-        args: { id: "desktop-automation", resource: "references/macos.md" } },
+    const mr1 = await h1.askMain("sk-main-on", [
+      { name: "kulo_skill_read", args: { id: "browser-automation" } },
+      { name: "kulo_skill_read", args: { id: "desktop-automation", resource: "references/macos.md" } },
       { name: "kulo_skill_read", args: { id: "interactive-html" } },
-        { name: "kulo_skill_materialize",
-        args: { id: "browser-automation" } },
     ]);
     ["browser-automation", "desktop-automation", "interactive-html"].forEach((id) => is(hasSkill(h1.reqs[0]!, id), true));
     ["image-generation", "video-generation", "hindsight-knowledge"].forEach((id) => is(hasSkill(h1.reqs[0]!, id), false));
-    const mat = JSON.parse(toolResultText(r1.results.find((r) => r.toolName === "kulo_skill_materialize")));
-    eq([r1.results.length, r1.results.every((r) => !r.isError), mat.id,
-      mat.directory.startsWith(`${r1.ticket.scratchDir}${path.sep}`),
-      fs.readFileSync(j(mat.directory, "SKILL.md"), "utf8").includes("kulo_browser")],
-      [4, true, "browser-automation", true, true]);
+    eq([mr1.length, mr1.every((r) => !r.isError)], [3, true]);
+
+    let r1Mat: { id?: string; bundle?: { sourceDir: string } | null; content?: string } = {};
+    let r1List: { skills?: Array<{ id: string }> } = {};
+    await h1.disp("sk-on", async (x) => {
+      r1List = await x.callHubTool(h1.hub, "kulo_skill", { action: "list" }) as { skills?: Array<{ id: string }> };
+      const htmlRead = await x.callHubTool(h1.hub, "kulo_skill", { action: "read", id: "interactive-html" }) as { content: string };
+      is(htmlRead.content.includes("interactive-html"), true);
+      r1Mat = await x.callHubTool(h1.hub, "kulo_skill", { action: "materialize", id: "interactive-html" }) as {
+        id?: string; bundle?: { sourceDir: string } | null; content?: string;
+      };
+      await x.callHubTool(h1.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
+    });
+    const e1 = h1.extReqs.at(-1)!;
+    eq([
+      e1.browserPoolEnabled, e1.desktopEnabled,
+      e1.enabledMcpTools?.includes("kulo_browser"), e1.enabledMcpTools?.includes("kulo_desktop"), e1.enabledMcpTools?.includes("kulo_skill"),
+      r1List.skills?.some((s) => s.id === "interactive-html"),
+      r1Mat.id, Boolean(r1Mat.bundle?.sourceDir && fs.existsSync(j(r1Mat.bundle.sourceDir, "SKILL.md"))),
+      (e1.skillBundlePaths ?? []).length > 0,
+    ], [true, true, true, true, true, true, "interactive-html", true, true]);
 
     const bef = await h1.hub.getCapabilitiesSnapshot();
     const putR = await h1.api.put<{ computerUse: unknown }>("/api/capabilities/computer-use",
@@ -1034,30 +1091,54 @@ describe("capability workflow & multi-device skill worker resolution", () => {
     eq([bef.computerUse, putR.status, putR.data.computerUse, (await h1.hub.rootConversation.agent(CTX)).callable.map((t) => t.name).includes("kulo_browser")],
       [{ browserEnabled: true, desktopEnabled: true }, 200, { browserEnabled: false,
         desktopEnabled: false }, false]);
-    const rOff = await h1.disp("sk-off", [{ name: "kulo_skill_read",
-      args: { id: "browser-automation" } },
-      { name: "kulo_skill_read", args: { id: "desktop-automation" } }]);
-    const lastReq = h1.reqs.at(-1)!;
-    const wConvOff = await h1.hub.harness.conversation(rOff.ticket.workerConversationId as ConversationId, CTX);
-    const wCall = (await wConvOff!.agent(CTX)).callable.map((t) => t.name);
-    eq([hasSkill(lastReq, "interactive-html"), hasSkill(lastReq, "browser-automation"),
-      hasSkill(lastReq, "desktop-automation"), rOff.results.every((r) => r.isError),
-      wCall.includes("kulo_browser"), wCall.includes("kulo_desktop")],
-      [true, false, false, true, false, false]);
+    const mrOff = await h1.askMain("sk-main-off", [
+      { name: "kulo_skill_read", args: { id: "browser-automation" } },
+      { name: "kulo_skill_read", args: { id: "desktop-automation" } },
+    ]);
+    const lastMainOff = h1.reqs.at(-1)!;
+    eq([hasSkill(lastMainOff, "interactive-html"), hasSkill(lastMainOff, "browser-automation"),
+      hasSkill(lastMainOff, "desktop-automation"), mrOff.every((r) => r.isError)],
+      [true, false, false, true]);
+
+    let browserDenied = false;
+    let desktopDenied = false;
+    await h1.disp("sk-off", async (x) => {
+      browserDenied = await x.callHubTool(h1.hub, "kulo_browser", { action: "list" }).then(() => false, () => true);
+      desktopDenied = await x.callHubTool(h1.hub, "kulo_desktop", { action: "status" }).then(() => false, () => true);
+      await x.callHubTool(h1.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
+    });
+    const eOff = h1.extReqs.at(-1)!;
+    eq([
+      eOff.browserPoolEnabled, eOff.desktopEnabled,
+      eOff.enabledMcpTools?.includes("kulo_browser") ?? false,
+      eOff.enabledMcpTools?.includes("kulo_desktop") ?? false,
+      browserDenied, desktopDenied,
+    ], [false, false, false, false, true, true]);
 
     stubEnv({ KULO_COMPUTER_USE: "" });
     const h2 = await runSkillHub({ enabled: true, knowledgeGuidanceEnabled: false,
       endpoint: "http://127.0.0.1:19999", accessMode: "kulo", routerApiKey: "r".repeat(36),
       workerApiKey: "w".repeat(36) });
-    const mOff = await h2.disp("mem-off", [{ name: "kulo_skill_read",
-      args: { id: "hindsight-knowledge" } }]);
+    const mOff = await h2.askMain("mem-off", [{ name: "kulo_skill_read", args: { id: "hindsight-knowledge" } }]);
+    const reqMemOff = h2.reqs.at(-1)!;
+    await h2.disp("mem-off-w", async (x) => {
+      await x.callHubTool(h2.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
+    });
     const postM = await h2.api.post<{ connection: { knowledgeGuidanceEnabled?: boolean } }>("/api/memory/service/knowledge-guidance",
       { enabled: true, expectedRevision: h2.hub.getSettingsView().blocks.memory.revision });
-    const mOn = await h2.disp("mem-on", [{ name: "kulo_skill_read", args: { id: "hindsight-knowledge" } }]);
-    eq([hasSkill(h2.reqs[0]!, "hindsight-knowledge"), mOff.results[0]?.isError,
-      postM.status, postM.data.connection.knowledgeGuidanceEnabled, hasSkill(h2.reqs.at(-1)!,
-      "hindsight-knowledge"), mOn.results[0]?.isError],
-      [false, true, 200, true, true, false]);
+    const mOn = await h2.askMain("mem-on", [{ name: "kulo_skill_read", args: { id: "hindsight-knowledge" } }]);
+    const reqMemOn = h2.reqs.at(-1)!;
+    await h2.disp("mem-on-w", async (x) => {
+      await x.callHubTool(h2.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
+    });
+    eq([hasSkill(reqMemOff, "hindsight-knowledge"), mOff[0]?.isError,
+      postM.status, postM.data.connection.knowledgeGuidanceEnabled,
+      hasSkill(reqMemOn, "hindsight-knowledge"), mOn[0]?.isError,
+      h2.extReqs.at(-1)?.memoryEnabled, h2.extReqs.at(-1)?.enabledMcpTools?.includes("kulo_memory_recall")],
+      [false, true, 200, true, true, false, true, true]);
   }, 60_000);
 
   it("resolves orchestrator multi-device Skills when online & denies on disconnect", async () => {

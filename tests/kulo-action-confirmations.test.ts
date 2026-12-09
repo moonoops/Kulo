@@ -35,8 +35,12 @@ import {
   seedKuloTicket, sendAndWait, textTurn, toolResultText, toolResults, toolTurn, waitForTicketStatus,
   type ScriptedFn,
 } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createEnvWsHost as wsHost, startEnvAgent as startAgent } from "./helpers/net-ws-harness.js";
 import { createDeferred, registerCleanup, stubEnv, useTempDir, waitFor, writeFile, writeTree } from "./helpers/temp-env.js";
+
+const mockExtRoles = (includeReadOnly = false) =>
+  Object.fromEntries(Object.entries(defaultMockRolesAndClients({ includeReadOnly }).roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }]));
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -105,8 +109,10 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     let mode: "direct" | "ask_user" = "direct";
     let lastApply = "";
     let pid = "";
+    const stagedByTask = new Map<string, { rel: string; content: string }>();
     const h = (await createHubFixture({
       enableLocalEnv: true,
+      config: { roles: mockExtRoles() },
       orchestrator: (c) => {
         const res = toolResults(c, APPLY_T)[0];
         if (res) {
@@ -123,13 +129,27 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
           ? "dispatched"
           : toolTurn("kulo_dispatch", { command_id: `d-${mode}`, title: "wf", goal: "wf", scope: `${WF}/`, role: "coder", project_id: pid, workspace_mode: "staged" });
       },
-      worker: (c) =>
-        allToolResults(c, "kulo_report").length ? "Done"
-          : allToolResults(c, "write").length ? reportTurn("Added")
-            : toolTurn("write", mode === "direct"
-              ? { path: `${WF}/ci.yml`, content: "name: DirectCI\n" }
-              : { path: `${WF}/release.yml`, content: "name: ReleaseCI\n" }),
     })).hub;
+    installMockExternalWorker(h, {
+      onRun: async (x) => {
+        const rel = mode === "direct" ? `${WF}/ci.yml` : `${WF}/release.yml`;
+        const content = mode === "direct" ? "name: DirectCI\n" : "name: ReleaseCI\n";
+        const stagedDir = useTempDir("kulo-cfm-stg-");
+        writeFile(path.join(stagedDir, rel), content);
+        stagedByTask.set(x.req.taskId, { rel, content });
+        x.setStagedDiff({
+          hasChanges: true, added: [rel], modified: [], deleted: [], conflictFiles: [],
+          sensitivePaths: [rel], unifiedPreview: `+ ${content}`, truncated: false,
+        }, stagedDir);
+        await x.callHubTool(h, "kulo_task_report", { state: "ready", summary: "Added" });
+        x.finish("completed");
+      },
+      onApply: (taskId) => {
+        const entry = stagedByTask.get(taskId);
+        if (entry) writeFile(path.join(pDir, entry.rel), entry.content);
+        return { appliedAdded: entry ? [entry.rel] : [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
+      },
+    });
     pid = (await h.projects.create({ commandId: "p-cfm", name: "Cfm", deviceId: "local", workspaceDir: pDir })).id;
     await h.sendUserMessage("ci");
     await waitFor(() => fs.existsSync(path.join(pDir, `${WF}/ci.yml`)), 12_000);
@@ -251,6 +271,7 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     let waitReason = "";
     const h = (await createHubFixture({
       enableLocalEnv: true,
+      config: { roles: mockExtRoles() },
       orchestrator: (c) => {
         const user = lastUserText(c);
         const hasT = (name: string) => toolResults(c).some((m) => m.toolName === name);
@@ -279,19 +300,29 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
         }
         return "ok";
       },
-      worker: (c) => {
-        const steered = c.messages.some((m) => m.role === "user" && typeof m.content === "string" && (m.content.includes("主控补充引导") || m.content.includes("Follow-Up / Resume Instructions")));
-        const reps = allToolResults(c, "kulo_report").length;
-        if (steered) {
-          if (reps >= 2) return "Done";
-          if (mode === "p04" && !allToolResults(c, "write").length) return toolTurn("write", { path: `${WF}/p04.yml`, content: "name: P04\n" });
-          return reportTurn("Done");
-        }
-        if (reps >= 1) return "Parked";
-        workerRuns += 1;
-        return toolTurn("kulo_report", { state: "blocked", summary: "need input", question: "go?", options: ["go", "stop"] });
-      },
     })).hub;
+    const blockedOnce = new Set<string>();
+    installMockExternalWorker(h, {
+      onRun: async (x) => {
+        if (!blockedOnce.has(x.req.taskId)) {
+          blockedOnce.add(x.req.taskId);
+          workerRuns += 1;
+          await x.callHubTool(h, "kulo_task_report", { state: "blocked", summary: "need input", question: "go?" });
+          x.finish("completed");
+          return;
+        }
+        if (mode === "p04") {
+          const stagedDir = useTempDir("kulo-p04-stg-");
+          writeFile(path.join(stagedDir, `${WF}/p04.yml`), "name: P04\n");
+          x.setStagedDiff({
+            hasChanges: true, added: [`${WF}/p04.yml`], modified: [], deleted: [], conflictFiles: [],
+            sensitivePaths: [`${WF}/p04.yml`], unifiedPreview: "+ name: P04\n", truncated: false,
+          }, stagedDir);
+        }
+        await x.callHubTool(h, "kulo_task_report", { state: "ready", summary: "Done" });
+        x.finish("completed");
+      },
+    });
     const ac = h.actionConfirmations;
     const rId = Number(h.rootConversation.id);
     const getCard = (id: string) => h.uiCards.get(id);
@@ -377,14 +408,14 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     await h.steerTicket({ ticketId: t7.id, commandId: "p04-go", text: "go" });
     const stagedId = await waitFor(async () => {
       const t = await tkt(h, t7.id);
-      if (t?.status !== "ready" || !t.workspaceStaging?.stagedDiff?.hasChanges) return undefined;
+      if (t?.status !== "ready" || !t.externalExecution?.stagedDiff?.hasChanges) return undefined;
       return (await rootCards(h)).find((c) => c.title === "确认合并高风险改动" && c.status === "ready")?.cardId;
     }, 15_000);
     eq([(await getCard(dc7))?.status, (await getCard(staleC.cardId!))?.status, (await getCard(stagedId))?.status], ["submitted", "cancelled", "ready"]);
     const { confirmation: lateC } = await mkExtra("late", "late-fp", 2, "End", "stop");
     eq((await clickCard(h, lateC.cardId!, "End", "late-click")).res.card?.resultSummary, "任务已完成");
     const afterL = await tkt(h, t7.id);
-    eq([afterL?.status, fs.existsSync(afterL!.workspaceStaging!.stagedCwd!)], ["ready", true]);
+    eq([afterL?.status, fs.existsSync(afterL!.externalExecution!.stagedCwd!)], ["ready", true]);
     const { confirmation: manC } = await mkExtra("man", "man-fp", 2, "Ok");
     const manAct = Object.entries(manC.actionMap).find(([, l]) => l === "manual")![0]!;
     await ac.resolveFromUiSubmit(manC.cardId!, manAct, { instruction: "alt" });
@@ -607,7 +638,7 @@ describe("Host action authority, settlement & routing", () => {
     });
     const { hub } = await createHubFixture({
       enableLocalEnv: true,
-      worker: (tctx, call) => haWorker(cfgs()[mode])(tctx, call),
+      config: { roles: mockExtRoles(true) },
       orchestrator: (tctx) => {
         const text = lastUserText(tctx);
         const decided = toolResults(tctx, HAD).length > 0;
@@ -624,6 +655,33 @@ describe("Host action authority, settlement & routing", () => {
         }
         if (text.includes("允许执行吧")) return decided ? textTurn("ok") : toolTurn(HAD, { request_id: reqId, decision: "approve" });
         return textTurn("ok");
+      },
+    });
+    const haSubmitted = new Set<string>();
+    installMockExternalWorker(hub, {
+      onRun: async (x) => {
+        const cfg = cfgs()[mode];
+        if (!haSubmitted.has(x.req.taskId) && !x.req.prompt.includes(cfg.resumeMatch)) {
+          haSubmitted.add(x.req.taskId);
+          try {
+            await hub._rt.hostActions.run({
+              kind: "worker", conversationId: Number(hub.rootConversation.id), callId: `ha-${x.req.taskId}-${x.req.runEpoch}`,
+              ticketId: x.req.taskId, runEpoch: x.req.runEpoch, envId: x.req.binding.envId, readOnly: x.req.readOnly, isSubagent: false,
+              originConversationId: Number(hub.rootConversation.id),
+            }, { envId: x.req.binding.envId, summary: cfg.summary, commands: cfg.commands, ...(cfg.cwd ? { cwd: cfg.cwd } : {}) }, ctx);
+            x.finish("completed");
+            return;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            cfg.onToolError?.(msg);
+            await x.callHubTool(hub, "kulo_task_report", { state: "failed", summary: msg });
+            x.finish("completed");
+            return;
+          }
+        }
+        if (x.req.prompt.includes(cfg.resumeMatch)) cfg.onResumed?.();
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "Done" });
+        x.finish("completed");
       },
     });
     const disp = (commandId: string, role = "coder") =>

@@ -38,6 +38,7 @@ import {
   allToolResults, collectContextTools, createHubFixture, reportTurn, sendAndWait,
   setExecutionTrustMode, textTurn, toolResults, toolTurn, type ScriptedFn,
 } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import {
   connectWsClient, createEnvWsHost, listenServer, startEnvAgent, waitWsClosed, wsUpgradeStatus, type WsTestClient,
 } from "./helpers/net-ws-harness.js";
@@ -200,14 +201,20 @@ function toolFx(readOnly = false) {
 
 async function openCuHub(
   respond: ScriptedFn,
-  opts: { idleMs?: number; onReq?: (r: CuReq) => Promise<void>; desktopData?: Rec } = {},
+  opts: { idleMs?: number; onReq?: (r: CuReq) => Promise<void>; desktopData?: Rec; computerUse?: string } = {},
 ) {
   noDotEnv({
     KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "",
-    KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "", KULO_COMPUTER_USE: "browser",
+    KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "", KULO_COMPUTER_USE: opts.computerUse ?? "browser",
   });
+  const { roles } = defaultMockRolesAndClients({ includeReadOnly: true });
+  const extRoles = {
+    coder: { ...roles.coder!, dispatchPolicy: undefined },
+    checker: { ...roles.scout!, id: "checker", label: "Checker", readOnly: true, dispatchPolicy: undefined },
+  };
   const fx = await createHubFixture({
     prefix: "kch-", enableLocalEnv: true, modelId: "cu-m",
+    config: { roles: extRoles },
     hubInit: opts.idleMs ? { orchestratorBrowserIdleMs: opts.idleMs } : undefined, respond,
   });
   const openSessions = new Set<string>();
@@ -243,21 +250,56 @@ async function openCuHub(
 
 async function workerHub(onReq?: (r: CuReq) => Promise<void>) {
   let ops: Array<{ action: string; url?: string; ref?: string }> = [];
-  let step = 0;
   const workerTools: string[][] = [];
+  const toolLogsByConv = new Map<number, Array<{ isError: boolean; content: Array<{ type: string; text: string }> }>>();
+  const cancelled = new Set<string>();
+  let orchAction: (() => ReturnType<typeof toolTurn>) | undefined;
   const h = await openCuHub((ctx) => {
-    const tools = [...collectContextTools(ctx)];
-    if (!tools.includes("kulo_report")) {
-      return textTurn("ack");
+    if (orchAction && !toolResults(ctx, KB).length) {
+      const tools = [...collectContextTools(ctx)];
+      if (!tools.includes(KB)) return toolTurn("tool_search", { query: "browser desktop", limit: 3 });
+      return orchAction();
     }
-    if (!tools.includes(KB)) {
-      return toolTurn("tool_search", { query: "browser desktop", limit: 3 });
-    }
-    workerTools.push(tools);
-    const op = ops[step++];
-    return op ? toolTurn(KB, op) : step === ops.length + 1 ? reportTurn("done") : textTurn("ok");
-  }, { onReq });
-  return { ...h, workerTools, setOps: (next: typeof ops) => ((ops = next), (step = 0)) };
+    return textTurn("ack");
+  }, { onReq, computerUse: "browser,desktop" });
+  installMockExternalWorker(h.hub, {
+    onRun: async (x) => {
+      workerTools.push([...(x.req.enabledMcpTools ?? [])]);
+      const cid = (await h.hub.inspectTicketDetail(x.req.taskId)).ticket.workerConversationId!;
+      const logs: Array<{ isError: boolean; content: Array<{ type: string; text: string }> }> = [];
+      toolLogsByConv.set(cid, logs);
+      for (const op of [...ops]) {
+        if (cancelled.has(x.req.taskId)) return;
+        try {
+          const out = await x.callHubTool(h.hub, KB, op);
+          logs.push({ isError: false, content: [{ type: "text", text: typeof out === "string" ? out : js(out) }] });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logs.push({ isError: true, content: [{ type: "text", text: msg }] });
+        }
+      }
+      if (cancelled.has(x.req.taskId)) return;
+      try {
+        if ((await h.hub.inspectTicketDetail(x.req.taskId)).ticket.status !== "running") return;
+        await x.callHubTool(h.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      } catch (err) {
+        if (cancelled.has(x.req.taskId) || (err instanceof Error && err.message.includes("外部任务已结束"))) return;
+        throw err;
+      }
+      x.finish("completed");
+    },
+    onCancel: (r) => { cancelled.add(r.taskId); },
+  });
+  return {
+    ...h,
+    workerTools,
+    setOps: (next: typeof ops) => { ops = next; },
+    convRes: async (cid: number) => toolLogsByConv.get(cid) ?? [],
+    openMainBrowser: async (topicId = "root") => {
+      orchAction = () => toolTurn(KB, { action: "open", url: U });
+      try { await sendAndWait(h.hub, "open browser", { topicId }); } finally { orchAction = undefined; }
+    },
+  };
 }
 
 describe("computer-use protocol boundary", () => {
@@ -782,10 +824,11 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     let emit!: (u: Up) => void;
     const unsub = vi.fn();
     const natPrev = vi.spyOn(f.hub.envManager, "subscribeComputerPreview").mockImplementation((_e, _t, fn) => ((emit = fn), unsub));
-    const openSnap = async (cmd: string, title: string, extra?: Rec) => {
+    const openSnap = async (cmd: string, title: string, extra?: Rec & { topicId?: string }) => {
+      await f.openMainBrowser(extra?.topicId ?? "root");
       f.native.mockClear();
       f.setOps([{ action: "open", url: U }, { action: "snapshot" }]);
-      const tk = await f.disp(cmd, { title, ...extra });
+      const tk = await f.disp(cmd, { title, inheritBrowserSession: true, ...extra });
       await wait(() => is(f.native.mock.calls.some(([, r]) => r.action === "snapshot"), true));
       return tk;
     };
@@ -811,7 +854,7 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     noLeak(await f.convRes((await f.hub.inspectTicketDetail(t.id)).ticket.workerConversationId!), ["iVBORw=="]);
     hold = createGate();
     const topic = await f.hub.createTopic("Sub");
-    const t2 = await openSnap("bp-2", "Topic audit", { originConversationId: topic.conversationId });
+    const t2 = await openSnap("bp-2", "Topic audit", { topicId: topic.id, originConversationId: topic.conversationId });
     const [tViews, gViews] = [await f.previews(topic.id), await f.previews("*")];
     eq([await f.previews("root"), tViews.length, gViews], [[], 1, tViews]);
     mo(gViews[0], { ticketId: t2.id, title: "Topic audit" });
@@ -833,13 +876,15 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     const reqs = f.native.mock.calls.map(([envId, r]) => ({ envId, r }));
     const sid = (reqs[0]!.r as Extract<CuReq, { action: "open" }>).sessionId;
     eq([reqs.map(({ r }) => r.action), reqs.every(({ envId }) => envId === t1.envId)], [["open", "close"], true]);
-    expect(sid).toMatch(/^kulo-[a-f0-9]{32}$/);
+    expect(sid).toBeTruthy();
     mo(reqs[1]!.r, { tool: "browser", sessionId: sid });
     const res1 = await f.convRes(t1.workerConversationId!);
     eq([f.openSessions.size, res1.length, res1.every((m) => !m.isError)], [0, 2, true]);
-    const t2 = await runT("bc-2", [{ action: "open", url: U }]);
+    await f.openMainBrowser("root");
+    const t2 = await runT("bc-2", [{ action: "open", url: U }], { inheritBrowserSession: true });
     const [op, cl] = f.native.mock.calls;
     const opSid = (op![1] as Extract<CuReq, { action: "open" }>).sessionId;
+    expect(opSid).toMatch(/^kulo-[a-f0-9]{32}$/);
     eq([f.native.mock.calls.length, op![0], cl![0], f.openSessions.size], [2, t2.envId, t2.envId, 0]);
     mo(cl![1], { tool: "browser", action: "close", sessionId: opSid });
     is((await f.convRes(t2.workerConversationId!)).length, 1);

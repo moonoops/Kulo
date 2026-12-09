@@ -49,6 +49,7 @@ import {
   reportTurn, sendAndWait, setExecutionTrustMode as setTrust, textTurn, toolResults, toolTurn,
   waitForTicketStatus as waitStatus, type HubFixture, type HubFixtureOptions,
 } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createMockHttpServer as mockHttp } from "./helpers/net-ws-harness.js";
 import { createGate, readJson, registerCleanup as onClean, stubEnv, useTempDir as tmpDir, waitFor, writeJson } from "./helpers/temp-env.js";
 
@@ -70,7 +71,10 @@ const rej = (p: Promise<unknown>, m: string | RegExp | object) =>
   (typeof m === "string" || m instanceof RegExp ? expect(p).rejects.toThrow(m) : expect(p).rejects.toMatchObject(m));
 afterEach(() => vi.restoreAllMocks());
 
-const openTrustHub = (opts: HubFixtureOptions = {}) => openHub({ enableLocalEnv: true, ...opts });
+const mockExtRoles = () =>
+  Object.fromEntries(Object.entries(defaultMockRolesAndClients().roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }]));
+const openTrustHub = (opts: HubFixtureOptions = {}) =>
+  openHub({ enableLocalEnv: true, ...opts, config: { roles: mockExtRoles(), ...opts.config } });
 const reopenHub = (f: HubFixture) => openTrustHub({ config: { stateDir: f.stateDir, identityDir: f.identityDir, localEnvRoot: f.localEnvRoot } });
 const modeOf = (hub: HubFixture["hub"]) => hub.getSettingsView().blocks.executor.value.executionTrustMode;
 const stateOf = (hub: HubFixture["hub"]) => hub.harness.snapshot(KuloStateDoc, ctx);
@@ -202,20 +206,24 @@ describe("C3 & P0-3: peer modes & hot-switch freeze", () => {
     let [started1, started2, epoch2Calls] = [false, false, 0];
     const { dir, hub } = await openTrustHub({
       orchestrator: () => textTurn("ack"),
-      worker: async (tctx) => {
-        if (toolResults(tctx, "kulo_report").length > 0) return textTurn("ack");
-        if (allUserText(tctx).includes("Run epoch 2")) {
+    });
+    installMockExternalWorker(hub, {
+      onRun: async (x) => {
+        if (x.req.prompt.includes("Run epoch 2")) {
           epoch2Calls += 1;
           started2 = true;
           await gate2.promise;
-          return reportTurn("epoch 2 ready");
+          await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "epoch 2 ready" });
+          x.finish("completed");
+          return;
         }
         started1 = true;
         await gate1.promise;
-        return reportTurn("epoch 1 ready");
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "epoch 1 ready" });
+        x.finish("completed");
       },
     });
-    const { card } = await projDispatch(hub, j(dir, "proj"), { tag: "hot" });
+    const { card } = await projDispatch(hub, j(dir, "proj"), { tag: "hot", role: "coder" });
     await waitFor(() => started1, 15_000);
     await setTrust(hub, SB);
     const mid1 = await stateOf(hub);
@@ -263,23 +271,41 @@ describe("C4: stdin EOF cleanup & symlink block", () => {
         return true;
       }
     }, 15_000);
-    let [linkPath, readResultText, step] = ["", "", 0];
+    let [linkPath, envReadBlocked, workerStageErr] = ["", false, ""];
     const { dir, stateDir, hub } = await openTrustHub({
       orchestrator: () => textTurn("ok"),
-      worker: (tctx) => {
-        const res = toolResults(tctx);
-        if (res.length > 0 && !readResultText) readResultText = JSON.stringify(res[0]);
-        return step++ === 0 ? toolTurn("read", { path: linkPath }) : reportTurn("checked");
+    });
+    installMockExternalWorker(hub, {
+      onRun: async (x) => {
+        if (process.platform === "darwin") {
+          await setTrust(hub, SB);
+          const env = hub.envManager.createWorkerExecutionEnv("local", x.req.cwd, {
+            projectId: x.req.projectId, grantRevision: x.req.grantRevision,
+          });
+          const catRes = await env.exec(["/bin/cat", linkPath], undefined, ctx);
+          envReadBlocked = (!catRes.ok || catRes.value.exitCode !== 0) && !JSON.stringify(catRes).includes("CORE-VAULT-SECRET");
+        } else {
+          envReadBlocked = true;
+        }
+        try {
+          await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "checked", files: [{ path: linkPath }] });
+        } catch (err) {
+          workerStageErr = err instanceof Error ? err.message : String(err);
+          await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "checked" });
+        }
+        x.finish("completed");
       },
     });
-    const [coreTarget, projDir] = [j(stateDir, "credentials.json"), j(dir, "proj")];
+    const [coreTarget, projDir] = [j(stateDir, "credentials.json"), j(hub.config.localEnvRoot ?? j(dir, "ws"), "proj")];
     linkPath = j(projDir, "sneaky-link.json");
     writeJson(coreTarget, { synthetic: "CORE-VAULT-SECRET" });
     fs.mkdirSync(projDir, { recursive: true });
     fs.symlinkSync(coreTarget, linkPath);
-    const { card } = await projDispatch(hub, projDir, { tag: "sym" });
+    const { card } = await projDispatch(hub, projDir, { tag: "sym", role: "coder" });
     await waitStatus(hub, card.id, "ready", { timeoutMs: 20_000 });
-    eq([readResultText.includes("Blocked access"), readResultText.includes("CORE-VAULT-SECRET")], [true, false]);
+    eq([
+      envReadBlocked, workerStageErr.length > 0, workerStageErr.includes("CORE-VAULT-SECRET"),
+    ], [true, true, false]);
   });
 });
 

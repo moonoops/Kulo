@@ -45,6 +45,7 @@ import {
   sendAndWait, toolTurn,
   type ScriptedFn,
 } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectHubWs, wsUpgradeStatus } from "./helpers/net-ws-harness.js";
 import {
   createGate, registerCleanup,
@@ -111,6 +112,11 @@ const heldOrch: ScriptedFn = async (req, call) => {
 
 async function openHub(opts: { stateDir?: string; enableLocalEnv?: boolean; respond?: ScriptedFn; orchestrator?: ScriptedFn; worker?: ScriptedFn } = {}) {
   const dir = opts.stateDir ?? useTempDir();
+  const { roles } = defaultMockRolesAndClients();
+  const extRoles = {
+    ...roles,
+    engineer: { ...roles.coder!, id: "engineer", label: "External Engineer" },
+  };
   return createHubFixture({
     http: true, enableLocalEnv: opts.enableLocalEnv ?? true,
     scripted: {
@@ -121,6 +127,7 @@ async function openHub(opts: { stateDir?: string; enableLocalEnv?: boolean; resp
     },
     config: {
       stateDir: dir, identityDir: j(dir, "identity"), localEnvRoot: j(dir, "workspace"), workerEnvIds: [],
+      roles: Object.fromEntries(Object.entries(extRoles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }])),
       model: { defaultProvider: "openai", defaultModel: "delivery-model", thinkingLevel: "off", baseUrl: "http://127.0.0.1:9/v1" },
     },
   });
@@ -750,11 +757,28 @@ describe("WebSocket Subscriptions, Ticket Deltas, ACK Attribution & HTTP/WS Secu
 
   it("attributes WS errors, deduplicates steer/close, handles human-stopped close & HTTP/WS security", async () => {
     let wCalls = 0;
+    const stopGate = createGate();
     const fx = await openHub({
       orchestrator: () => "ok",
-      worker: () => (++wCalls === 1 ? toolTurn("kulo_report", { state: "blocked", summary: "p", question: "8080/9090?" }) : toolTurn("kulo_report", { state: "ready", summary: "8080" })),
     });
     const { hub } = fx;
+    installMockExternalWorker(hub, {
+      onRun: async (x) => {
+        wCalls += 1;
+        if (wCalls === 1) {
+          await x.callHubTool(hub, "kulo_task_report", { state: "blocked", summary: "p", question: "8080/9090?" });
+          x.finish("completed");
+          return;
+        }
+        if (x.req.taskId === "T-0002") {
+          await stopGate.promise;
+          return;
+        }
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "8080" });
+        x.finish("completed");
+      },
+      onCancel: () => stopGate.resolve(),
+    });
     const topicA = await hub.createTopic("A");
     const c = await openCli(fx);
 
@@ -790,6 +814,7 @@ describe("WebSocket Subscriptions, Ticket Deltas, ACK Attribution & HTTP/WS Secu
     eq(await hub.hasProcessedCommand("after-cl"), false);
 
     const t2 = await hub.dispatchTicket({ commandId: "ds", title: "S", goal: "g", scope: fx.localEnvRoot, role: "coder" });
+    await waitFor(async () => (await tk(hub, t2.id)).status === "running");
     await hub.stopTicket(t2.id, "manual");
     await expect(hub.closeTicket({ ticketId: t2.id, commandId: "ai-cl", originConversationId: 1, kind: "obsolete", reason: "AI" }))
       .rejects.toThrow("human-stopped; cannot overwrite as closed.");
@@ -956,24 +981,30 @@ describe("Durable Chat Interjections & Response Ownership", () => {
     await fx2R.close();
 
     const [fg, wk] = [createGate(), createGate()];
-    let [rCalls, wStart, wAb] = [0, false, false];
+    let [rCalls, wStart, wAb, wDone] = [0, false, false, false];
     const bgCtxs: TranscriptContext[] = [];
     const fx3 = await openHub({
       enableLocalEnv: true,
       respond: async (req, call) => {
-        if (isOrchestratorContext(req)) {
-          bgCtxs.push(req);
-          if (++rCalls === 1) return toolTurn("kulo_dispatch", { command_id: "bg-stop", title: "B", goal: "w", scope: "d", role: "engineer" });
-          if (rCalls === 2) await waitGate(fg.promise, call.options?.signal);
-          const ab = Boolean(call.options?.signal?.aborted);
-          return fauxAssistantMessage(ab ? "" : "done", { stopReason: ab ? "aborted" : "stop" });
-        }
-        if (!JSON.stringify([req.tools ?? [], ...req.messages.filter((m) => m.role === "system")]).includes("kulo_report")) return "T";
-        if (req.messages.some((m) => m.role === "toolResult" && m.toolName === "kulo_report")) return "done";
+        bgCtxs.push(req);
+        if (++rCalls === 1) return toolTurn("kulo_dispatch", { command_id: "bg-stop", title: "B", goal: "w", scope: "d", role: "engineer" });
+        if (rCalls === 2) await waitGate(fg.promise, call.options?.signal);
+        const ab = Boolean(call.options?.signal?.aborted);
+        return fauxAssistantMessage(ab ? "" : "done", { stopReason: ab ? "aborted" : "stop" });
+      },
+    });
+    installMockExternalWorker(fx3.hub, {
+      onRun: async (x) => {
         wStart = true;
-        await waitGate(wk.promise, call.options?.signal);
-        wAb = Boolean(call.options?.signal?.aborted);
-        return toolTurn("kulo_report", { state: "ready", summary: "ok" });
+        await wk.promise;
+        if (!wAb) {
+          await x.callHubTool(fx3.hub, "kulo_task_report", { state: "ready", summary: "ok" });
+          wDone = true;
+          x.finish("completed");
+        }
+      },
+      onCancel: () => {
+        if (!wDone) wAb = true;
       },
     });
     await fx3.hub.sendUserMessage("run-bg", { requestId: "bg-s" });

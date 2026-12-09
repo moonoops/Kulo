@@ -23,6 +23,7 @@ import { createProjectToolsExtension, type ProjectController } from "../packages
 import {
   allToolResults, createHubFixture, createScriptedModels, sendAndWait, textTurn, toolResultText, toolTurn,
 } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients } from "./helpers/mock-external-worker.js";
 import { connectHubWs, startEnvAgent } from "./helpers/net-ws-harness.js";
 import { createDeferred, registerCleanup, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
@@ -530,13 +531,17 @@ describe("project HTTP, WS sync, offline boundaries & stop replay", () => {
   });
 
   it("replays interrupted topic-deletion & direct-stop cancellations across Hub restart", async () => {
-    const f = await createHubFixture({ prefix: "kulo-ps-", enableLocalEnv: true, modelId: "gpt-4o" });
+    const { roles } = defaultMockRolesAndClients();
+    const f = await createHubFixture({
+      prefix: "kulo-ps-", enableLocalEnv: true, modelId: "gpt-4o",
+      config: { roles: Object.fromEntries(Object.entries(roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }])) },
+    });
     const h = f.hub;
     const off = mockLocalOffline(h);
     const [t1, t2] = [await h.createTopic("删会话", BG), await h.createTopic("直停", BG)];
     const [c1, c2] = [
-      await h.dispatchTicket({ commandId: "ow", title: "W1", goal: "g", scope: "s", envId: "local", originConversationId: t1.conversationId }),
-      await h.dispatchTicket({ commandId: "ds", title: "W2", goal: "g", scope: "s", envId: "local", originConversationId: t2.conversationId }),
+      await h.dispatchTicket({ commandId: "ow", title: "W1", goal: "g", scope: "s", role: "coder", envId: "local", originConversationId: t1.conversationId }),
+      await h.dispatchTicket({ commandId: "ds", title: "W2", goal: "g", scope: "s", role: "coder", envId: "local", originConversationId: t2.conversationId }),
     ];
     await waitFor(async () => {
       const st = await h.harness.snapshot(KuloStateDoc, BG);

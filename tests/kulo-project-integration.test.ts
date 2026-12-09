@@ -10,7 +10,10 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { KuloHub } from "@kulo/hub";
 import type { KuloHubConfigOverrides } from "../packages/hub/src/config.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import type { CapabilityConfigurationInput, MediaJobSource, ProjectView, SettingsAssistantContext } from "@kulo/protocol";
+import type {
+  CapabilityConfigurationInput, MediaJobSource, ProjectView, RolePreset, SettingsAssistantContext,
+  StagedWorkspaceDiffSummary,
+} from "@kulo/protocol";
 import { processFingerprint } from "../packages/env/src/worker-supervisor.js";
 import { ExecutionFileError } from "../packages/hub/src/execution-files.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
@@ -18,8 +21,13 @@ import { KuloSkills } from "../packages/hub/src/skills.js";
 import { createMediaExporter, type MediaExportOptions } from "../packages/hub/src/tools-media-export.js";
 import { materializeSkill, type SkillToolsOptions } from "../packages/hub/src/tools-capability-setup.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
-import { allUserText, createHubFixture, extractSystemText, isOrchestratorContext, reportTurn, textTurn, toolTurn,
+import {
+  createHubFixture, isOrchestratorContext, seedKuloTicket, textTurn, toolTurn,
 } from "./helpers/hub-harness.js";
+import {
+  defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker,
+  type MockExternalRunHelpers,
+} from "./helpers/mock-external-worker.js";
 import { startEnvAgent } from "./helpers/net-ws-harness.js";
 import { createGate, registerCleanup, stubEnv, useTempDir, waitFor, writeFile, writeTree } from "./helpers/temp-env.js";
 
@@ -45,29 +53,68 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-const waitSig = (p: Promise<void>, opts: SimpleStreamOptions | undefined) =>
-  Promise.race([p, new Promise<void>((r) => (opts?.signal?.aborted ? r() : opts?.signal?.addEventListener("abort", () => r(), { once: true })))]);
-const isChildCtx = (ctx: TranscriptContext) => extractSystemText(ctx).includes("# Subagent Mandate —");
-function spyRelease(hub: KuloHub, ws: string,
-  onMatch: (run: () => ReturnType<KuloHub["envManager"]["releaseWorkerExecutionEnv"]>) => ReturnType<KuloHub["envManager"]["releaseWorkerExecutionEnv"]>,
+const waitSig = (p: Promise<void>, sig?: AbortSignal) =>
+  Promise.race([p, new Promise<void>((r) => (sig?.aborted ? r() : sig?.addEventListener("abort", () => r(), { once: true })))]);
+const isChildReq = (x: MockExternalRunHelpers) => x.req.developerInstructions?.includes("Subagent") || Boolean(x.req.prompt.includes("Goal: G:"));
+function spyClose(
+  hub: KuloHub,
+  onClose: (run: () => ReturnType<KuloHub["envManager"]["requestExternalAgent"]>, envId: string, req: Parameters<KuloHub["envManager"]["requestExternalAgent"]>[1]) => ReturnType<KuloHub["envManager"]["requestExternalAgent"]>,
 ) {
-  const orig = hub.envManager.releaseWorkerExecutionEnv.bind(hub.envManager);
-  const spy = vi.spyOn(hub.envManager, "releaseWorkerExecutionEnv").mockImplementation((...a) =>
-    a[0] === "local" && (a[1] === ws || a[1].includes(`${path.sep}staged${path.sep}`)) ? onMatch(() => orig(...a)) : orig(...a));
+  const orig = hub.envManager.requestExternalAgent.bind(hub.envManager);
+  const spy = vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation((envId, req, sig) =>
+    req.operation === "close" ? onClose(() => orig(envId, req, sig), envId, req) : orig(envId, req, sig));
   return { spy, orig };
 }
-type WorkerRespond = (ctx: TranscriptContext, opts: SimpleStreamOptions | undefined) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>>;
-async function projectHubFx(respond: WorkerRespond, overrides: KuloHubConfigOverrides = {}) {
+type ExtWorkerFn = (h: MockExternalRunHelpers, hub: KuloHub) => Promise<void> | void;
+type ExtWorkerOpts = {
+  envId?: string;
+  onRun: ExtWorkerFn;
+  onDiff?: (taskId: string) => StagedWorkspaceDiffSummary | undefined;
+  onApply?: (taskId: string, paths?: string[]) => { appliedAdded: string[]; appliedModified: string[]; appliedDeleted: string[]; cleanedUp: boolean };
+};
+const mkExtRoles = (envId = "local"): Record<string, RolePreset> => {
+  const base = defaultMockRolesAndClients({ envId, includeReadOnly: true });
+  return {
+    ...base.roles,
+    architect: { ...defaultMockExternalRole({ id: "architect", envId, allowSubagents: true }), label: "External Architect" },
+  };
+};
+async function projectHubFx(workerOrOpts: ExtWorkerFn | ExtWorkerOpts, overrides: KuloHubConfigOverrides & { envId?: string } = {}) {
+  const extOpts: ExtWorkerOpts = typeof workerOrOpts === "function" ? { onRun: workerOrOpts } : workerOrOpts;
+  const { envId: optEnvId, ...cfgOver } = overrides;
+  const envId = extOpts.envId ?? optEnvId ?? (cfgOver.workerEnvIds?.[0] ?? "local");
   const workerReqs: string[] = [];
+  const abortSignals = new Map<string, AbortController>();
   const baseCfg = (fx?: { stateDir: string; identityDir: string; localEnvRoot: string }): KuloHubConfigOverrides => ({
-    maxConcurrentWorkers: 2, ...(fx ? { stateDir: fx.stateDir, identityDir: fx.identityDir, localEnvRoot: fx.localEnvRoot } : {}), ...overrides,
+    maxConcurrentWorkers: 2,
+    ...(fx ? { stateDir: fx.stateDir, identityDir: fx.identityDir, localEnvRoot: fx.localEnvRoot } : {}),
+    roles: cfgOver.roles ?? mkExtRoles(envId),
+    ...cfgOver,
   });
   let fx = await createHubFixture({
-    prefix: "kulo-pint-", modelId: "gpt-4o", enableLocalEnv: overrides.enableLocalEnv ?? true, config: baseCfg(),
-    respond: async (ctx, call) => isOrchestratorContext(ctx) ? textTurn("收到。") : (workerReqs.push(allUserText(ctx)), respond(ctx, call.options)),
+    prefix: "kulo-pint-", modelId: "gpt-4o", enableLocalEnv: cfgOver.enableLocalEnv ?? true, config: baseCfg(),
+    respond: async (ctx) => isOrchestratorContext(ctx) ? textTurn("收到。") : textTurn("ok"),
   });
+  const install = () => installMockExternalWorker(fx.hub, {
+    envId,
+    onRun: async (x) => {
+      const ac = new AbortController();
+      abortSignals.set(x.run.id, ac);
+      workerReqs.push(x.req.prompt);
+      try {
+        await extOpts.onRun(x, fx.hub);
+      } finally {
+        abortSignals.delete(x.run.id);
+      }
+    },
+    onCancel: (r) => abortSignals.get(r.id)?.abort(),
+    onDiff: extOpts.onDiff,
+    onApply: extOpts.onApply,
+  });
+  install();
   const reopen = async () => {
-    fx = await createHubFixture({ modelId: "gpt-4o", models: fx.models, enableLocalEnv: overrides.enableLocalEnv ?? true, config: baseCfg(fx) });
+    fx = await createHubFixture({ modelId: "gpt-4o", models: fx.models, enableLocalEnv: cfgOver.enableLocalEnv ?? true, config: baseCfg(fx) });
+    install();
     return fx.hub;
   };
   const project = async (name: string, deviceId = "local"): Promise<ProjectView> => {
@@ -78,7 +125,7 @@ async function projectHubFx(respond: WorkerRespond, overrides: KuloHubConfigOver
   const state = () => fx.hub.harness.snapshot(KuloStateDoc, BG);
   const ticket = async (id: string) => (await fx.hub.inspectTicketDetail(id)).ticket;
   const dispatch = (commandId: string, over: Record<string, unknown> = {}) =>
-    fx.hub.dispatchTicket({ commandId, title: commandId, goal: commandId, scope: "p", ...over });
+    fx.hub.dispatchTicket({ commandId, title: commandId, goal: commandId, scope: "p", role: "coder", ...over });
   const waitTicket = (id: string, expected: string) => waitFor(async () => {
     const t = await ticket(id);
     t.status === "failed" && expected !== "failed" && fail(`Failed: ${JSON.stringify(t.latestReport)}`);
@@ -98,6 +145,7 @@ async function projectHubFx(respond: WorkerRespond, overrides: KuloHubConfigOver
     get hub() {
       return fx.hub;
     },
+    abortSignals,
     startHttp: () => fx.startHttpServer(), close: () => fx.close(), workerReqs, project, state, ticket, dispatch, waitTicket, reopen, restart,
   };
 }
@@ -108,22 +156,54 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     let dl = 0;
     let resAt = 0;
     let delReqs = 0;
-    const f = await projectHubFx((ctx) => {
-      const txt = allUserText(ctx);
-      if (txt.includes("TIMED")) {
-        const s = stages.get("t") ?? 0;
-        stages.set("t", s + 1);
-        return s === 0 ? toolTurn("kulo_wait", { reason: "time", detail: "定时", until: new Date((dl = Date.now() + 900)).toISOString() })
-          : ((resAt = Date.now()), reportTurn("定时继续"));
-      }
-      if (txt.includes("DELWAIT")) {
-        delReqs++;
-        return toolTurn("kulo_wait", { reason: "user", detail: "确认" });
-      }
-      const key = txt.includes("ORD") ? "ordinary" : "project";
-      const s = stages.get(key) ?? 0;
-      stages.set(key, s + 1);
-      return s === 0 ? toolTurn("write", { path: `${key}.txt`, content: `${key}\n` }) : reportTurn();
+    const stagedDirs = new Map<string, { stagedDir: string; targetDir: string; file: string }>();
+    const f = await projectHubFx({
+      onRun: async (x, hub) => {
+        const txt = x.req.prompt;
+        if (txt.includes("TIMED")) {
+          const s = stages.get("t") ?? 0;
+          stages.set("t", s + 1);
+          if (s === 0) {
+            dl = Date.now() + 900;
+            await hub.harness.commit(async (tx) => {
+              const t = (await tx.doc(KuloStateDoc)).tickets[x.req.taskId];
+              if (t) t.waiting = { reason: "time", since: Date.now(), until: dl, detail: "定时" };
+            }, BG);
+            x.finish("completed");
+            return;
+          }
+          resAt = Date.now();
+          await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "定时继续" });
+          x.finish("completed");
+          return;
+        }
+        if (txt.includes("DELWAIT")) {
+          delReqs++;
+          await hub.harness.commit(async (tx) => {
+            const t = (await tx.doc(KuloStateDoc)).tickets[x.req.taskId];
+            if (t) t.waiting = { reason: "user", since: Date.now(), detail: "确认" };
+          }, BG);
+          x.finish("completed");
+          return;
+        }
+        const key = txt.includes("ORD") ? "ordinary" : "project";
+        const file = `${key}.txt`;
+        const tk = await f.ticket(x.req.taskId);
+        const sDir = useTempDir("k-pint-stg-");
+        writeFile(j(sDir, file), `${key}\n`);
+        stagedDirs.set(x.req.taskId, { stagedDir: sDir, targetDir: tk.workspaceDir, file });
+        x.setStagedDiff({
+          hasChanges: true, added: [file], modified: [], deleted: [], conflictFiles: [],
+          unifiedPreview: `+${key}\n`, truncated: false,
+        }, sDir);
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "done" });
+        x.finish("completed");
+      },
+      onApply: (taskId) => {
+        const rec = stagedDirs.get(taskId)!;
+        writeFile(j(rec.targetDir, rec.file), rd(j(rec.stagedDir, rec.file)));
+        return { appliedAdded: [rec.file], appliedModified: [], appliedDeleted: [], cleanedUp: true };
+      },
     });
 
     const p1 = await f.project("owned");
@@ -141,7 +221,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     eq(rd(j(p1.workspaceDir, "ordinary.txt")), "ordinary\n");
     const det = await f.ticket(c1.id);
     eq([det.directoryId, det.scratchDir?.startsWith(p1.workspaceDir)], [p1.directoryId, false]);
-    await failCode(f.dispatch("cd", { projectId: p1.id, envId: "other" }), "project_binding_conflict");
+    await failCode(f.dispatch("cd", { projectId: p1.id, envId: "other" }), "agent_device_conflict");
     await failCode(f.dispatch("cw", { projectId: p1.id, workspaceDir: f.dir }), "project_binding_conflict");
 
     const p2 = await f.project("del-p");
@@ -167,10 +247,37 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
   });
 
   it("resumes remote offline projects across restart while isolating disappeared directories", async () => {
-    let stage = 0;
-    const f = await projectHubFx(
-      () => (stage++ === 0 ? toolTurn("write", { path: "resumed.txt", content: "remote ok\n" }) : reportTurn()),
-      { enableLocalEnv: false, envTokens: { remote: "rem-tok" }, workerEnvIds: ["remote"] },);
+    let remStagedDir = "";
+    let remWsDir = "";
+    const holdGate = createGate();
+    let holdStarted = false;
+    const f = await projectHubFx({
+      envId: "remote",
+      onRun: async (x, hub) => {
+        if (x.req.prompt.includes("off-hold")) {
+          holdStarted = true;
+          await waitSig(holdGate.promise, f.abortSignals.get(x.run.id)?.signal);
+          if (f.abortSignals.get(x.run.id)?.signal.aborted) return;
+          await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "hold done" });
+          x.finish("completed");
+          return;
+        }
+        const tk = await f.ticket(x.req.taskId);
+        remWsDir = tk.workspaceDir;
+        remStagedDir = useTempDir("k-rem-stg-");
+        writeFile(j(remStagedDir, "resumed.txt"), "remote ok\n");
+        x.setStagedDiff({
+          hasChanges: true, added: ["resumed.txt"], modified: [], deleted: [], conflictFiles: [],
+          unifiedPreview: "+remote ok\n", truncated: false,
+        }, remStagedDir);
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok" });
+        x.finish("completed");
+      },
+      onApply: () => {
+        writeFile(j(remWsDir, "resumed.txt"), rd(j(remStagedDir, "resumed.txt")));
+        return { appliedAdded: ["resumed.txt"], appliedModified: [], appliedDeleted: [], cleanedUp: true };
+      },
+    }, { enableLocalEnv: false, envTokens: { remote: "rem-tok" }, workerEnvIds: ["remote"], maxConcurrentWorkers: 1 });
     const remRoot = j(f.dir, "rem-rt");
     const startRem = async () => {
       const { server } = await f.startHttp();
@@ -178,10 +285,13 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     };
     const rem = await startRem();
     const [pA, pB] = [await f.project("gone-A", "remote"), await f.project("ok-B", "remote")];
+    await f.dispatch("off-hold");
+    await waitFor(() => holdStarted);
+    const [cA, cB] = [await f.dispatch("off-A", { projectId: pA.id }), await f.dispatch("off-B", { role: "coder", projectId: pB.id, workspaceMode: "staged" })];
     await rem.stop();
     await waitFor(() => !f.hub.envManager.getEnvDescriptor("remote")?.online);
+    holdGate.resolve();
 
-    const [cA, cB] = [await f.dispatch("off-A", { projectId: pA.id }), await f.dispatch("off-B", { role: "coder", projectId: pB.id, workspaceMode: "staged" })];
     await Promise.all([f.waitTicket(cA.id, "waiting"), f.waitTicket(cB.id, "waiting")]);
     eq((await f.ticket(cB.id)).waiting?.reason, "env");
     eq((await f.hub.projects.patch(pB.id, { name: "重命名B", expectedRevision: pB.revision })).grantRevision, pB.grantRevision);
@@ -198,7 +308,10 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
   });
 
   it("resumes local Env wait at boot and fences running collaboration trees + native processes", async () => {
-    const f1 = await projectHubFx(() => reportTurn("重启完成"), { maxConcurrentWorkers: 1 });
+    const f1 = await projectHubFx(async (x, hub) => {
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "重启完成" });
+      x.finish("completed");
+    }, { maxConcurrentWorkers: 1 });
     const p1 = await f1.project("boot-p");
     const t1 = await f1.hub.createTopic("等待", BG, p1.id);
     const desc = f1.hub.envManager.getEnvDescriptor.bind(f1.hub.envManager);
@@ -218,10 +331,8 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     expect((await f1.ticket(c1.id)).runEpoch).toBeGreaterThan(parked.tickets[c1.id]!.runEpoch);
     await f1.waitTicket(c1.id, "ready");
 
-    let restarting = false;
-    let childActive = false;
-    let childStage = 0;
     let pid = 0;
+    let restarting = false;
     const resumeGate = createGate();
     const alive = () => {
       if (!pid) {
@@ -234,42 +345,41 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
         return (e as NodeJS.ErrnoException).code === "ESRCH" ? false : fail(e as Error);
       }
     };
-    const resumed: Array<{ child: boolean; alive: boolean; childActive: boolean }> = [];
-    const f2 = await projectHubFx(async (ctx, opts) => {
-      const child = isChildCtx(ctx);
+    const resumed: Array<{ alive: boolean }> = [];
+    const f2 = await projectHubFx(async (x, hub) => {
+      const sig = f2.abortSignals.get(x.run.id)?.signal;
       if (restarting) {
         const a = alive();
         a && execFileSync("/bin/ps", ["-p", String(pid), "-o", "pid=,stat="], { encoding: "utf8" });
-        resumed.push({ child, alive: a, childActive });
-        if (child) {
-          return textTurn("不应恢复");
-        }
-        await waitSig(resumeGate.promise, opts);
-        return reportTurn("核对完成");
+        resumed.push({ alive: a });
+        await waitSig(resumeGate.promise, sig);
+        const sDir = useTempDir("k-res-stg-");
+        writeFile(j(sDir, "resumed.txt"), "ok\n");
+        x.setStagedDiff({
+          hasChanges: true, added: ["resumed.txt"], modified: [], deleted: [], conflictFiles: [],
+          unifiedPreview: "+ok\n", truncated: false,
+        }, sDir);
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "核对完成" });
+        x.finish("completed");
+        return;
       }
-      if (!child) {
-        return toolTurn("kulo_subagent", { tasks: [{ name: "writer", role: "coder", goal: "写" }] });
-      }
-      if (childStage++ === 0) {
-        return toolTurn("bash", {
-          command: "/bin/bash -c 'echo $$ > old-writer.pid; while :; do printf x >> old-writer.log; /bin/sleep 0.05; done' </dev/null >/dev/null 2>&1 &",
-        });
-      }
-      childActive = true;
-      try {
-        await waitSig(new Promise<void>(() => {}), opts);
-        return textTurn("停止");
-      } finally {
-        childActive = false;
-      } }, { maxConcurrentWorkers: 1 });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok" });
+      x.finish("completed");
+    }, { maxConcurrentWorkers: 2 });
     registerCleanup(f2.hub.envManager.close.bind(f2.hub.envManager));
     const p2 = await f2.project("run-boot");
-    const c2 = await f2.dispatch("run-b", { role: "coder", projectId: p2.id, workspaceMode: "staged" });
-    let pidFile = "";
-    await waitFor(async () => {
-      const cwd = (await f2.state())?.tickets[c2.id]?.workspaceStaging?.stagedCwd;
-      return Boolean(cwd) && ((pidFile = j(cwd!, "old-writer.pid")), childActive && fs.existsSync(pidFile));
+    const legId = "T-9001";
+    const legStaged = j(f2.localEnvRoot, "scratch", legId);
+    fs.mkdirSync(legStaged, { recursive: true });
+    const wEnv = await f2.hub.envManager.createWorkerExecutionEnv("local", p2.workspaceDir, {
+      scratchDir: legStaged, projectId: p2.id, grantRevision: p2.grantRevision, executionKey: legId, trustMode: "sandboxed",
     });
+    void wEnv.exec([
+      "/bin/bash", "-c",
+      "echo $$ > old-writer.pid; while :; do printf x >> old-writer.log; /bin/sleep 0.05; done </dev/null >/dev/null 2>&1",
+    ], { cwd: legStaged }, BG).catch(() => {});
+    const pidFile = j(legStaged, "old-writer.pid");
+    await waitFor(() => fs.existsSync(pidFile));
     eq(fs.existsSync(j(p2.workspaceDir, "old-writer.pid")), false);
     pid = Number(rd(pidFile).trim());
     eq([pid > 0, alive()], [true, true]);
@@ -281,27 +391,52 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
         } catch {}
       }
     });
+    const legConv = await f2.hub.harness.createConversation(
+      { ownership: { kind: "ownerless" }, agent: { model: { provider: "openai", modelId: "gpt-4o" } } }, BG,
+    );
+    await seedKuloTicket(f2.hub, "local", legId, {
+      status: "running", role: "coder", readOnly: false, projectId: p2.id, grantRevision: p2.grantRevision,
+      directoryId: p2.directoryId, workerConversationId: Number(legConv.id),
+      originConversationId: Number(f2.hub.rootConversation.id), originTopicId: "root",
+      workspaceDir: p2.workspaceDir, scratchDir: legStaged,
+    });
+    await f2.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.conversationToTicket[String(legConv.id)] = legId;
+      st.slots.holders.push(legId);
+      (st.slots.writeHolders ??= []).push(legId);
+      st.subagents = {
+        "sub-leg": {
+          id: "sub-leg", ticketId: legId, name: "writer", role: "coder", goal: "写",
+          conversationId: Number(legConv.id), state: "running", createdAt: Date.now(),
+        } as never,
+      };
+    }, BG);
+
     const keepEnv = vi.spyOn(f2.hub.envManager, "close").mockResolvedValue();
     await f2.close();
     keepEnv.mockRestore();
-    eq([childActive, alive()], [false, true]);
+    eq(alive(), true);
     restarting = true;
     await f2.reopen();
     await waitFor(async () => {
-      const tk = (await f2.state())?.tickets[c2.id];
+      const tk = (await f2.state())?.tickets[legId];
       return tk?.status === "waiting" && tk.cleanupPending === false;
     });
     eq([alive(), resumed.length], [false, 0]);
     const held = (await f2.state())!;
-    mo(held.tickets[c2.id], { status: "waiting", cleanupPending: false, waiting: { reason: "user" } });
+    mo(held.tickets[legId], { status: "waiting", cleanupPending: false, waiting: { reason: "user" } });
     eq(Object.values(held.subagents ?? {}).every((s) => s.state !== "running"), true);
-    await f2.hub.steerTicket({ commandId: "cont", ticketId: c2.id, text: "继续。", decisionOptionId: "restart-continue" });
-    await waitFor(() => resumed.some((r) => !r.child));
-    eq(resumed.every((r) => !r.child && !r.alive && !r.childActive), true);
+    const cExt = await f2.dispatch("staged-ext", { role: "coder", projectId: p2.id, workspaceMode: "staged" });
+    await waitFor(() => resumed.length > 0);
+    eq(resumed.every((r) => !r.alive), true);
     resumeGate.resolve();
-    await f2.waitTicket(c2.id, "ready");
-    await f2.hub.closeTicket({ commandId: "disc", ticketId: c2.id, kind: "obsolete", reason: "丢弃" });
-    expect((await f2.state())?.slots.writeHolders).not.toContain(c2.id);
+    await f2.waitTicket(cExt.id, "ready");
+    await f2.hub.closeTicket({ commandId: "disc", ticketId: cExt.id, kind: "obsolete", reason: "丢弃" });
+    expect((await f2.state())?.slots.writeHolders).not.toContain(cExt.id);
+    await f2.hub.steerTicket({ commandId: "cont-leg", ticketId: legId, text: "继续。", decisionOptionId: "restart-continue" });
+    const fLeg = await f2.waitTicket(legId, "failed");
+    expect(fLeg.latestReport?.summary).toContain("Kulo 0.2.0");
   });
 
   it("serializes writable teammates alongside read-only teammates within one parent slot", async () => {
@@ -310,36 +445,71 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     const [started, active] = [new Set<string>(), new Set<string>()];
     let [maxW, maxR, pStage] = [0, 0, 0];
     let nextStarted = false;
-    const f = await projectHubFx(async (ctx, opts) => {
-      if (!isChildCtx(ctx)) {
-        if (allUserText(ctx).includes("NEXT")) {
+    const childTaskIds: Record<string, string> = {};
+    const f = await projectHubFx(async (x, hub) => {
+      if (!isChildReq(x)) {
+        if (x.req.prompt.includes("NEXT")) {
           nextStarted = true;
-          return reportTurn();
+          await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "next ok" });
+          x.finish("completed");
+          return;
         }
-        const tasks = names.map((name) => ({ name, goal: `G:${name}`, role: name.startsWith("write") ? "coder" : "scout", scope: `src/${name}` }));
-        return pStage++ === 0 ? toolTurn("kulo_subagent", { tasks }) : reportTurn("协作完成");
+        if (pStage++ === 0) {
+          for (const name of names) {
+            const res = await x.callHubTool(hub, "kulo_collab_call", {
+              request_id: `req-${name}`,
+              agent_id: name.startsWith("write") ? "coder" : "scout",
+              goal: `G:${name}`,
+              mode: "async",
+            }) as { id: string };
+            childTaskIds[name] = res.id;
+          }
+          await hub.harness.commit(async (tx) => {
+            const t = (await tx.doc(KuloStateDoc)).tickets[x.req.taskId];
+            if (t) t.waiting = { reason: "user", since: Date.now(), detail: "wait children" };
+          }, BG);
+          x.finish("completed");
+          return;
+        }
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "协作完成" });
+        x.finish("completed");
+        return;
       }
-      const name = names.find((n) => allUserText(ctx).includes(`G:${n}`))!;
+      const name = names.find((n) => x.req.prompt.includes(`Goal: G:${n}`))!;
       started.add(name);
       active.add(name);
-      maxW = Math.max(maxW, [...active].filter((x) => x.startsWith("write")).length);
-      maxR = Math.max(maxR, [...active].filter((x) => x.startsWith("read")).length);
+      maxW = Math.max(maxW, [...active].filter((k) => k.startsWith("write")).length);
+      maxR = Math.max(maxR, [...active].filter((k) => k.startsWith("read")).length);
       try {
-        await waitSig(gates.get(name)!.promise, opts);
-        return textTurn(`${name} ok`);
+        const sig = f.abortSignals.get(x.run.id)?.signal;
+        await waitSig(gates.get(name)!.promise, sig);
+        if (sig?.aborted || hub._rt.closed) return;
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: `${name} ok` });
+        x.finish("completed");
       } finally {
         active.delete(name);
-      } }, { maxConcurrentWorkers: 1, maxSubagentsPerTicket: 4 });
+      }
+    }, { maxConcurrentWorkers: 4, maxSubagentsPerTicket: 4 });
     const p = await f.project("team");
     const par = await f.dispatch("PAR", { role: "architect", projectId: p.id });
     await waitFor(() => ["write-one", "read-one", "read-two"].every((n) => started.has(n)));
     const nxt = await f.dispatch("NEXT", { role: "coder", projectId: p.id });
     const st = (await f.state())!;
-    const kids = Object.values(st.subagents ?? {}).filter((s) => s.ticketId === par.id);
-    eq([started.has("write-two"), kids.find((k) => k.name === "write-two")?.state, nextStarted], [false, "queued", false]);
-    eq([(await f.ticket(nxt.id)).status, st.slots.holders, st.slots.writeHolders, maxR], ["queued", [par.id], [par.id], 2]);
+    const w1Id = childTaskIds["write-one"]!;
+    const w2Id = childTaskIds["write-two"]!;
+    eq([started.has("write-two"), (await f.ticket(w2Id)).status, nextStarted], [false, "queued", false]);
+    eq([(await f.ticket(nxt.id)).status, st.slots.writeHolders, maxR], ["queued", [w1Id], 2]);
     gates.get("write-one")!.resolve();
-    await waitFor(() => started.has("write-two"));
+    await waitFor(() => started.has("write-two"), {
+      timeoutMs: 15_000,
+      diagnose: async () => {
+        const s = await f.state();
+        return {
+          started: [...started], active: [...active], slots: s?.slots,
+          tickets: Object.values(s?.tickets ?? {}).map((t) => ({ id: t.id, goal: t.goal, status: t.status, cleanup: t.cleanupPending, w: t.waiting?.reason, rep: t.latestReport?.summary })),
+        };
+      },
+    });
     eq([active.has("write-one"), active.has("read-one") && active.has("read-two"), maxW], [false, true, 1]);
     gates.forEach((g) => g.resolve());
     await f.waitTicket(nxt.id, "ready");
@@ -348,16 +518,27 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
 
   it("handles pause-reply race, throwing cleanup write-lock & cleanup retries", async () => {
     let turns = 0;
-    const f1 = await projectHubFx(() => (turns++ === 0 ? toolTurn("kulo_wait", { reason: "user", detail: "继续？" }) : reportTurn()), { maxConcurrentWorkers: 1 });
-    const p1 = await f1.project("pause-race");
+    const f1 = await projectHubFx(async (x, hub) => {
+      if (turns++ === 0) {
+        await hub.harness.commit(async (tx) => {
+          const t = (await tx.doc(KuloStateDoc)).tickets[x.req.taskId];
+          if (t) t.waiting = { reason: "user", since: Date.now(), detail: "继续？" };
+        }, BG);
+        x.finish("completed");
+        return;
+      }
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
+    }, { maxConcurrentWorkers: 1 });
+    await f1.project("pause-race");
     const cg = createGate();
     let gated = true;
-    spyRelease(f1.hub, p1.workspaceDir, async (run) => {
+    spyClose(f1.hub, async (run) => {
       const r = await run();
       gated && await cg.promise;
       return r;
     });
-    const c1 = await f1.dispatch("pr", { projectId: p1.id });
+    const c1 = await f1.dispatch("pr", { projectId: (await f1.hub.projects.list())[0]!.id });
     await f1.waitTicket(c1.id, "pausing");
     await f1.hub.steerTicket({ commandId: "reply1", ticketId: c1.id, text: "resume-needle：同意" });
     gated = false;
@@ -366,30 +547,59 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     eq([turns, f1.workerReqs.filter((r) => r.includes("resume-needle")).length], [2, 1]);
 
     const f2 = await projectHubFx(
-      (ctx) => (allUserText(ctx).includes("THROW") && !allUserText(ctx).includes("retry-needle") ? toolTurn("kulo_wait", { reason: "user", detail: "等待" }) : reportTurn()),
-      { maxConcurrentWorkers: 1 },);
+      async (x, hub) => {
+        if (x.req.prompt.includes("THROW") && !x.req.prompt.includes("retry-needle")) {
+          await hub.harness.commit(async (tx) => {
+            const t = (await tx.doc(KuloStateDoc)).tickets[x.req.taskId];
+            if (t) t.waiting = { reason: "user", since: Date.now(), detail: "等待" };
+          }, BG);
+          x.finish("completed");
+          return;
+        }
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "done" });
+        x.finish("completed");
+      },
+      { maxConcurrentWorkers: 1 },
+    );
     const [pA, pB] = [await f2.project("cl-throw"), await f2.project("cl-ind")];
-    const r2 = spyRelease(f2.hub, pA.workspaceDir, async () => Promise.reject(new Error("transport fail")));
+    const r2 = spyClose(f2.hub, async (run, _e, req) => {
+      const tid = (await f2.state())?.tickets;
+      const cTMatch = Object.values(tid ?? {}).find((t) => t.projectId === pA.id && t.externalExecution?.runId === req.runId);
+      return cTMatch ? Promise.reject(new Error("transport fail")) : run();
+    });
     const cT = await f2.dispatch("THROW", { projectId: pA.id });
     await f2.waitTicket(cT.id, "waiting");
-    await (await f2.hub.harness.conversation((await f2.ticket(cT.id)).workerConversationId as ConversationId, BG))!.waitForIdle(BG);
+    await waitFor(async () => !(await f2.state())?.slots.holders.includes(cT.id));
     const stT = (await f2.state())!;
     eq([stT.tickets[cT.id]?.cleanupPending, stT.slots.holders.includes(cT.id), stT.slots.writeHolders?.includes(cT.id)], [true, false, true]);
     const [cS, cI] = [await f2.dispatch("cs", { projectId: pA.id }), await f2.dispatch("ci", { projectId: pB.id })];
     await f2.waitTicket(cI.id, "ready");
     eq((await f2.ticket(cS.id)).status, "queued");
-    r2.spy.mockImplementation(r2.orig);
+    r2.spy.mockImplementation((...a) => r2.orig(...a));
     await f2.hub.steerTicket({ commandId: "ret", ticketId: cT.id, text: "retry-needle" });
     await Promise.all([f2.waitTicket(cS.id, "ready"), f2.waitTicket(cT.id, "ready")]);
     eq([(await f2.ticket(cT.id)).cleanupPending, f2.workerReqs.filter((r) => r.includes("retry-needle")).length], [false, 1]);
 
-    let [tTurns, tDl] = [0, 0];
-    let blocked = true;
-    const f3 = await projectHubFx((ctx) => (allUserText(ctx).includes("TWAIT") && tTurns++ === 0
-        ? toolTurn("kulo_wait", { reason: "time", detail: "清", until: new Date((tDl = Date.now() + 350)).toISOString() }) : reportTurn()),
-      { maxConcurrentWorkers: 1, envTokens: { obs: "obs-tok" } },);
+    let [tDl, blocked] = [0, true];
+    const f3 = await projectHubFx(async (x, hub) => {
+      if (x.req.prompt.includes("TWAIT") && tDl === 0) {
+        tDl = Date.now() + 350;
+        await hub.harness.commit(async (tx) => {
+          const t = (await tx.doc(KuloStateDoc)).tickets[x.req.taskId];
+          if (t) t.waiting = { reason: "time", since: Date.now(), until: tDl, detail: "清" };
+        }, BG);
+        x.finish("completed");
+        return;
+      }
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "done" });
+      x.finish("completed");
+    }, { maxConcurrentWorkers: 1, envTokens: { obs: "obs-tok" } });
     const p3 = await f3.project("cl-retry");
-    spyRelease(f3.hub, p3.workspaceDir, async (run) => ({ cleanupPending: blocked || (await run()).cleanupPending }));
+    spyClose(f3.hub, async (run) => {
+      const res = await run();
+      if (blocked && res.type === "run") return { type: "run", run: { ...res.run, quiescent: false } };
+      return res;
+    });
     const cW = await f3.dispatch("TWAIT", { projectId: p3.id });
     await f3.waitTicket(cW.id, "waiting");
     const parkedW = await f3.ticket(cW.id);

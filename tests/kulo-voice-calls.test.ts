@@ -19,6 +19,7 @@ import {
   collectContextTools, createHubFixture, createScriptedModels, isOrchestratorContext, reportTurn,
   sendAndWait, textTurn, toolResults, toolResultText, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectWsClient, listenServer } from "./helpers/net-ws-harness.js";
 import { autoCleanup, createDeferred, registerCleanup, stubEnv, useTempDir, writeFile } from "./helpers/temp-env.js";
 import { FileCredentialStore } from "../packages/hub/src/providers.js";
@@ -198,8 +199,14 @@ async function hubFx(opts: { localEnv?: boolean, autoClose?: boolean, http?: boo
   let up: VoiceLiveOpenInput | undefined;
   const openLive = vi.fn(async (i: VoiceLiveOpenInput) => (up = i, conn));
   const answer = vi.fn((_ctx?: unknown) => textTurn("已处理"));
+  const { roles } = defaultMockRolesAndClients();
+  const extRoles = {
+    coder: { ...roles.coder!, dispatchPolicy: undefined },
+    developer: { ...roles.coder!, id: "developer", label: "External Developer", dispatchPolicy: undefined },
+  };
   const f = await createHubFixture({
     prefix: "kulo-vh-", enableLocalEnv: opts.localEnv ?? false, http: opts.http ?? true,
+    config: { roles: extRoles },
     respond: (ctx) => answer(ctx), hubInit: { voiceAsr: asr, voiceOpenLive: opts.openLive ?? openLive } });
   const enableCall = async (p: "gemini" | "openai" = "gemini") => f.hub.voice.configure({
     expectedRevision: (await f.hub.voice.snapshot()).revision,
@@ -446,21 +453,26 @@ describe("Hub voice integration", () => {
       tts: { enabled: true, provider: "minimax-cn", modelId: "speech-2.8-turbo", voice: "male-qn-qingse", speed: "normal", apiKey: KEY },
     });
     const synth = vi.spyOn(f.hub.voice, "synthesize").mockResolvedValue({ bytes: WAV16, mimeType: "audio/wav" });
-    let wPhase = 0;
     let rPhase = 0;
     const rcpts: Record<string, unknown> = {};
     const mainCtxs: unknown[] = [];
     const rootAudio = async () => (await f.root()).messages.flatMap((m) => m.parts ?? []).filter((p) => p.type === "audio");
     f.scripted!.setHandlers({
       respond: (ctx) => {
-        if (isOrchestratorContext(ctx)) {
-          mainCtxs.push(ctx);
-          return textTurn("待审");
-        }
-        if (!collectContextTools(ctx).has("kulo_synthesize_speech")) return toolTurn("tool_search", { query: "kulo_synthesize_speech", limit: 3 });
-        if (++wPhase === 1) return toolTurn("kulo_synthesize_speech", { text: "核对" });
-        rcpts.speech = lastJ(ctx, "kulo_synthesize_speech");
-        return reportTurn("暂存");
+        mainCtxs.push(ctx);
+        return textTurn("待审");
+      },
+    });
+    installMockExternalWorker(f.hub, {
+      onRun: async (x) => {
+        const audio = await f.hub.voice.synthesize("核对");
+        const wavPath = path.join(x.req.cwd, "speech.wav");
+        writeFile(wavPath, audio.bytes);
+        rcpts.speech = await x.callHubTool(f.hub, "kulo_task_report", {
+          state: "ready", summary: "暂存",
+          files: [{ path: wavPath, name: "语音.wav", mime_type: audio.mimeType }],
+        });
+        x.finish("completed");
       },
     });
     const ticket = await f.hub.dispatchTicket({ commandId: "wsr", title: "语音", goal: "合成", scope: "s", role: "developer" });
@@ -468,8 +480,8 @@ describe("Hub voice integration", () => {
     const staged = (await f.state())!.workerArtifacts?.[ticket.id];
     is(staged?.length, 1);
     const asset = staged![0]!;
-    match(rcpts.speech, { status: "pending_review", assetId: asset.id, reused: false });
-    match(asset, { kind: "audio", presentation: "voice", mimeType: "audio/wav" });
+    match(rcpts.speech, { recorded: true, stagedAssets: [{ id: asset.id, name: "语音.wav" }] });
+    match(asset, { kind: "audio", mimeType: "audio/wav" });
     const stored = f.hub.uploads.getUpload(asset.id)!;
     eq(f.hub.uploads.readUploadBytes(stored), WAV16);
     has(stored.record.referenceScopes, `ticket:${ticket.id}`);

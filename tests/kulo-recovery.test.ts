@@ -40,6 +40,7 @@ import {
   createHubFixture, isOrchestratorContext as isOrch, reportTurn, textTurn, toolTurn,
   waitForTicketStatus as waitStatus, type ScriptedFn,
 } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients } from "./helpers/mock-external-worker.js";
 import {
   createDeferred, createGate, makeExecutable, readJson, registerCleanup,
   stubEnv, useTempDir, waitFor, writeFile, writeJson, writeTree,
@@ -716,11 +717,17 @@ const mkTicket = (over: Partial<TicketRecord> = {}): TicketRecord => ({
   role: "scout", status: "running", envId: "local", workspaceDir: "/tmp/p", readOnly: true,
   workerConversationId: 2, runEpoch: 1, createdAt: 1_000, updatedAt: 1_000, ...over,
 });
-const openRgHub = (root: string, respond: ScriptedFn, over: KuloHubConfigOverrides = {}) =>
-  createHubFixture({
+const openRgHub = (root: string, respond: ScriptedFn, over: KuloHubConfigOverrides = {}) => {
+  const { roles } = defaultMockRolesAndClients({ includeReadOnly: true });
+  return createHubFixture({
     modelId: "gpt-4o", enableLocalEnv: true, respond,
-    config: { stateDir: j(root, "s"), localEnvRoot: j(root, "w"), identityDir: j(root, "i"), maxConcurrentWorkers: 2, ...over },
+    config: {
+      stateDir: j(root, "s"), localEnvRoot: j(root, "w"), identityDir: j(root, "i"), maxConcurrentWorkers: 2,
+      roles: Object.fromEntries(Object.entries(roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }])),
+      ...over,
+    },
   });
+};
 const waitAbort = (sig?: AbortSignal) => new Promise<void>((r) =>
   (sig?.aborted ? r() : sig?.addEventListener("abort", () => r(), { once: true })),
 );
@@ -729,22 +736,37 @@ const waitWait = (hub: KuloHub, id: string) => waitStatus(hub, id, "waiting", { 
 const bgFlags = (b: { wasGracefulRestart: boolean; crashLoopTripped: boolean; recentUnexpectedBoots: readonly number[] }) =>
   [b.wasGracefulRestart, b.crashLoopTripped, b.recentUnexpectedBoots.length];
 
-async function dispatchAndClose(
+async function seedLegacyAndClose(
   root: string, commandId: string,
-  opts: { over?: KuloHubConfigOverrides; mutate?: (hub: KuloHub, id: string) => Promise<void> } = {},
+  opts: {
+    over?: KuloHubConfigOverrides; readOnly?: boolean; deviceStateTouched?: boolean;
+    tools?: ReturnType<typeof toolTurn>[]; mutate?: (hub: KuloHub, id: string) => Promise<void>;
+  } = {},
 ) {
-  const started = createDeferred();
-  const fx = await openRgHub(root, async (req, call) => {
-    if (isOrch(req)) return textTurn("ok");
-    started.resolve();
-    await waitAbort(call.options?.signal);
-    return textTurn("aborted");
-  }, opts.over);
-  const card = await fx.hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: "ws", role: "scout", readOnly: true });
-  await started.promise;
-  if (opts.mutate) await opts.mutate(fx.hub, card.id);
+  const fx = await openRgHub(root, () => textTurn("ok"), opts.over);
+  const conv = await fx.hub.harness.createConversation(
+    { ownership: { kind: "ownerless" }, agent: { model: { provider: "openai", modelId: "gpt-4o" } } }, rgCtx,
+  );
+  await fx.hub.harness.commit(async (tx) => {
+    for (const call of opts.tools ?? [toolTurn("read", { path: "README.md" })]) {
+      await tx.appendEntry(AssistantEntry, conv.id, { model: [call] });
+    }
+    const s = await tx.doc(KuloStateDoc);
+    const id = `T-${String(s.nextTicketNumber++).padStart(4, "0")}`;
+    const ro = opts.readOnly ?? true;
+    s.tickets[id] = mkTicket({
+      id, commandId, title: commandId, role: ro ? "scout" : "coder", readOnly: ro, status: "running",
+      envId: opts.over?.localEnvId ?? "local", workerConversationId: Number(conv.id),
+      originConversationId: Number(fx.hub.rootConversation.id), originTopicId: "root",
+      ...(opts.deviceStateTouched ? { deviceStateTouched: true } : {}),
+    });
+    s.conversationToTicket[String(conv.id)] = id;
+    s.slots.holders.push(id);
+  }, rgCtx);
+  const tid = `T-${String(((await stateOf(fx.hub)).nextTicketNumber) - 1).padStart(4, "0")}`;
+  if (opts.mutate) await opts.mutate(fx.hub, tid);
   await fx.close();
-  return card.id;
+  return tid;
 }
 
 describe("boot-gate persistence & read-only auto-resume proof", () => {
@@ -813,16 +835,12 @@ describe("boot-gate persistence & read-only auto-resume proof", () => {
 describe("Hub restart auto-resume gate integration", () => {
   it("auto-resumes read-only tickets & blocks failover, outwardActions & cross-node", async () => {
     const posRoot = td("kulo-rg-");
-    const posId = await dispatchAndClose(posRoot, "rg-pos");
-    let posOut = 0;
-    const { hub: posHub } = await openRgHub(posRoot, async (req) => {
-      if (isOrch(req)) return textTurn("ok");
-      posOut += 1;
-      return reportTurn("done");
-    });
+    const posId = await seedLegacyAndClose(posRoot, "rg-pos");
+    const { hub: posHub } = await openRgHub(posRoot, () => textTurn("ok"));
     eq([posHub.bootGate.wasGracefulRestart, posHub.bootGate.bootWasFailover, posHub.bootGate.crashLoopTripped], [true, false, false]);
-    await waitStatus(posHub, posId, "ready", { timeoutMs: 10_000 });
-    expect(posOut).toBe(1);
+    const posSettled = await waitStatus(posHub, posId, "failed", { timeoutMs: 10_000 });
+    expect(posSettled.latestReport?.summary).toContain("内置 Coding Worker 已在 Kulo 0.2.0 移除");
+    expect(posSettled.runEpoch).toBeGreaterThanOrEqual(2);
 
     const verifyBlocked = async (root: string, id: string, checkBoot: (h: KuloHub) => void, over?: KuloHubConfigOverrides) => {
       let calls = 0;
@@ -835,7 +853,7 @@ describe("Hub restart auto-resume gate integration", () => {
     };
 
     const fRoot = td("kulo-rg-");
-    const fId = await dispatchAndClose(fRoot, "rg-c1");
+    const fId = await seedLegacyAndClose(fRoot, "rg-c1");
     writeJson(j(fRoot, "s", "failover-trust-guard.json"), { reason: "failover", promotedAt: Date.now() });
     expect(hasFailoverTrustGuard(j(fRoot, "s"))).toBe(true);
     const ft = await verifyBlocked(fRoot, fId, (h) => eq([hasFailoverTrustGuard(j(fRoot, "s")), h.bootGate.bootWasFailover], [false, true]));
@@ -843,7 +861,7 @@ describe("Hub restart auto-resume gate integration", () => {
 
     const oRoot = td("kulo-rg-");
     let oldEpoch = 0;
-    const oId = await dispatchAndClose(oRoot, "rg-c2", {
+    const oId = await seedLegacyAndClose(oRoot, "rg-c2", {
       mutate: (h, tid) => h.harness.commit(async (tx) => {
         const t = (await tx.doc(KuloStateDoc)).tickets[tid]!;
         oldEpoch = t.runEpoch;
@@ -854,7 +872,7 @@ describe("Hub restart auto-resume gate integration", () => {
     eq([ot.runEpoch > oldEpoch, ot.waiting?.waitToken, ot.waiting?.detail?.includes("http:POST webhook/dispatch")], [true, `${WAIT_PFX}${oldEpoch}`, true]);
 
     const nRoot = td("kulo-rg-");
-    const nId = await dispatchAndClose(nRoot, "rg-c4", {
+    const nId = await seedLegacyAndClose(nRoot, "rg-c4", {
       over: { localEnvId: "node-p1" },
       mutate: (h, tid) => h.harness.commit(async (tx) => { (await tx.doc(KuloStateDoc)).tickets[tid]!.envId = "node-s2"; }, rgCtx),
     });
@@ -864,51 +882,54 @@ describe("Hub restart auto-resume gate integration", () => {
 
   it("blocks writable/browser tickets & deduplicates concurrent Continue clicks", async () => {
     const root = td("kulo-rg-");
-    const seen = new Set<string>();
-    const ready = createDeferred();
-    const fx1 = await openRgHub(root, async (req, call) => {
-      if (isOrch(req)) return textTurn("ok");
-      const text = JSON.stringify(req.messages);
-      if (text.includes("w-job")) seen.add("w");
-      if (text.includes("b-job")) seen.add("b");
-      if (seen.size === 2) ready.resolve();
-      await waitAbort(call.options?.signal);
-      return textTurn("aborted");
-    });
-    const wCard = await fx1.hub.dispatchTicket({ commandId: "rg-w", title: "w-job", goal: "g", scope: "ws", role: "coder", readOnly: false });
-    const bCard = await fx1.hub.dispatchTicket({ commandId: "rg-b", title: "b-job", goal: "g", scope: "ws", role: "scout", readOnly: true });
-    await ready.promise;
-    const convId = (await stateOf(fx1.hub)).tickets[bCard.id]!.workerConversationId as ConversationId;
+    const fx1 = await openRgHub(root, () => textTurn("ok"));
+    const [wConv, bConv] = await Promise.all([
+      fx1.hub.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "openai", modelId: "gpt-4o" } } }, rgCtx),
+      fx1.hub.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "openai", modelId: "gpt-4o" } } }, rgCtx),
+    ]);
     await fx1.hub.harness.commit(async (tx) => {
-      (await tx.doc(KuloStateDoc)).tickets[bCard.id]!.deviceStateTouched = true;
-      await tx.appendEntry(AssistantEntry, convId, { model: [toolTurn("kulo_browser", { action: "click", ref: "@e1" })] });
+      await tx.appendEntry(AssistantEntry, wConv.id, { model: [toolTurn("read", { path: "README.md" })] });
+      await tx.appendEntry(AssistantEntry, bConv.id, { model: [toolTurn("kulo_browser", { action: "click", ref: "@e1" })] });
+      const s = await tx.doc(KuloStateDoc);
+      s.tickets["T-0001"] = mkTicket({
+        id: "T-0001", commandId: "rg-w", title: "w-job", role: "coder", readOnly: false, status: "running",
+        workerConversationId: Number(wConv.id), originConversationId: Number(fx1.hub.rootConversation.id), originTopicId: "root",
+      });
+      s.tickets["T-0002"] = mkTicket({
+        id: "T-0002", commandId: "rg-b", title: "b-job", role: "scout", readOnly: true, status: "running", deviceStateTouched: true,
+        workerConversationId: Number(bConv.id), originConversationId: Number(fx1.hub.rootConversation.id), originTopicId: "root",
+      });
+      s.nextTicketNumber = 3;
+      s.conversationToTicket[String(wConv.id)] = "T-0001";
+      s.conversationToTicket[String(bConv.id)] = "T-0002";
+      s.slots.holders.push("T-0001", "T-0002");
     }, rgCtx);
     await fx1.close();
 
     let workerCalls = 0;
-    const gate = createGate();
     const { hub } = await openRgHub(root, async (req) => {
       if (isOrch(req)) return textTurn("ok");
       workerCalls += 1;
-      await gate.promise;
       return reportTurn("done");
     });
     expect(hub.bootGate.wasGracefulRestart).toBe(true);
-    const [w, b] = await Promise.all([waitWait(hub, wCard.id), waitWait(hub, bCard.id)]);
+    const [w, b] = await Promise.all([waitWait(hub, "T-0001"), waitWait(hub, "T-0002")]);
     await pause(200);
     eq([workerCalls, b.waiting?.reason, b.waiting?.detail?.includes("浏览器"), w.waiting?.waitToken?.startsWith(WAIT_PFX)], [0, "user", true, true]);
     const opt = w.waiting?.options?.find((o) => o.id === CONT_ID);
     expect(opt).toBeDefined();
     const steer = (commandId: string) => hub.deliverClientMessage({
-      type: "ticket.steer", ticketId: wCard.id, commandId, text: opt!.value!, decisionOptionId: CONT_ID,
+      type: "ticket.steer", ticketId: "T-0001", commandId, text: opt!.value!, decisionOptionId: CONT_ID,
     });
-    await Promise.all([steer("c-1"), steer("c-1"), steer("c-2")]);
-    await waitFor(() => workerCalls === 1, 10_000);
+    const [r1, r1Dup, r2] = await Promise.all([steer("c-1"), steer("c-1"), steer("c-2")]);
+    eq(r1Dup.deduplicated, true);
+    void r1;
+    void r2;
+    const wDone = await waitStatus(hub, "T-0001", "failed", { timeoutMs: 10_000 });
     await steer("c-3");
-    gate.resolve();
-    await waitStatus(hub, wCard.id, "ready", { timeoutMs: 10_000 });
     await pause(150);
-    expect(workerCalls).toBe(1);
+    const wFinal = (await stateOf(hub)).tickets["T-0001"]!;
+    eq([wFinal.runEpoch, wDone.latestReport?.summary.includes("内置 Coding Worker 已在 Kulo 0.2.0 移除")], [w.runEpoch + 1, true]);
   });
 
   it("trips crash-loop fuse, redacts sentinel secrets & preserves externalExecution", async () => {

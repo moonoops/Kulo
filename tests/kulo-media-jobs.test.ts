@@ -41,6 +41,7 @@ import { CAT_APPEARANCES, CAT_SHEET_URLS, getCatAppearanceCrop } from "../packag
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { collectContextTools, createHubFixture, isOrchestratorContext, lastUserText,
   reportTurn, textTurn, toolResults, toolResultText, toolTurn, waitForTicketStatus } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createMockHttpServer, listenServer } from "./helpers/net-ws-harness.js";
 import { createDeferred, createGate, makeExecutable, readJson, registerCleanup,
   stubEnv, TINY_PNG as PNG, TINY_PNG_B64 as PNG64, useTempDir, waitFor, writeFile,
@@ -733,11 +734,16 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     const relays: string[] = [];
     const notifs: MainSessionNotificationEvent[] = [];
     let fn = opts.respond ?? (() => textTurn("已收到。"));
+    const { roles } = defaultMockRolesAndClients();
+    const extRoles = {
+      coder: { ...roles.coder!, dispatchPolicy: undefined },
+      developer: { ...roles.coder!, id: "developer", label: "External Developer", dispatchPolicy: undefined },
+    };
     const f = await createHubFixture({
       modelId: "relay-model", enableLocalEnv: true, withTitleRouter: true,
       scripted: { models: [{ id: "relay-model", input: ["text", "image"] }] },
       config: { stateDir: path.join(dir, "state"), identityDir: path.join(dir,
-        "identity"), localEnvRoot: path.join(dir, "runtime") },
+        "identity"), localEnvRoot: path.join(dir, "runtime"), roles: extRoles },
       respond: async (ctx) => {
         const t = lastUserText(ctx);
         if (t.startsWith(MR)) {
@@ -926,21 +932,38 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     const waitUser = (h: KuloHub, id: string) => waitFor(async () => (await tkt(h,
       id)).waiting?.reason === "user");
     const job0 = async (h: KuloHub) => (await h.mediaJobs.list())[0]!;
-    async function waitHub(browser: (r: BrowserRequest) => BrowserResult, worker: (ctx: TranscriptContext, hub: KuloHub) => Promise<ReturnType<typeof textTurn>> | ReturnType<typeof textTurn>) {
+    async function waitHub(
+      browser: (r: BrowserRequest) => BrowserResult,
+      onRun: (x: Parameters<NonNullable<Parameters<typeof installMockExternalWorker>[1]["onRun"]>>[0], hub: KuloHub, capId: string) => Promise<void>,
+    ) {
+      const { roles } = defaultMockRolesAndClients();
+      const extRoles = {
+        coder: { ...roles.coder!, dispatchPolicy: undefined },
+        developer: { ...roles.coder!, id: "developer", label: "External Developer", dispatchPolicy: undefined },
+      };
       let hub!: KuloHub;
+      let capId = "";
       const f = await createHubFixture({
-        prefix: "kulo-media-wait-", enableLocalEnv: true,
-        respond: (ctx) => (isOrchestratorContext(ctx) ? textTurn("收到进度。") : !collectContextTools(ctx).has("kulo_generate_video") ? toolTurn("tool_search",
-          { query: "kulo_generate_video", limit: 3 }) : worker(ctx, hub)),
+        prefix: "kulo-media-wait-", enableLocalEnv: true, config: { roles: extRoles },
+        orchestrator: () => textTurn("收到进度。"),
       });
       hub = f.hub;
-      await attachFlowEnv(hub, browser, "fl-w", "wt");
+      capId = (await attachFlowEnv(hub, browser, "fl-w", "wt")).id;
+      installMockExternalWorker(hub, { onRun: (x) => onRun(x, hub, capId) });
       return hub;
     }
-    let p1 = 0;
-    const h1 = await waitHub((r) => flowReply(r, CMP), () => (++p1 === 1 ? toolTurn("kulo_generate_video",
-      { operation_id: "v1", prompt: "叶" }) : toolTurn("kulo_wait", { reason: "user",
-      detail: "剪辑" })));
+    const parkWaiting = async (h: KuloHub, tid: string, wait: { reason: "user" | "external"; detail: string; externalJobIds?: string[] }) => {
+      await h.harness.commit(async (tx) => {
+        const t = (await tx.doc(KuloStateDoc)).tickets[tid]!;
+        t.waiting = { ...wait, since: Date.now() };
+      }, CTX);
+    };
+    const h1 = await waitHub((r) => flowReply(r, CMP), async (x, h, capId) => {
+      const tk = (await h.inspectTicketDetail(x.req.taskId)).ticket;
+      await h.mediaJobs.create({ operationId: "v1", capabilityId: capId, kind: "video", prompt: "叶", source: await h.mediaSource(tk.workerConversationId!) });
+      await parkWaiting(h, x.req.taskId, { reason: "user", detail: "剪辑" });
+      x.finish("completed");
+    });
     const t1 = await disp(h1, "w1");
     await waitForTicketStatus(h1, t1.id, "waiting");
     const j1 = await job0(h1);
@@ -954,12 +977,20 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     const h2 = await waitHub(
       (r) => (r.action === "submit" ? (subs2++, flowReply(r, RUN)) : r.action === "poll" && needL ? { ...flowReply(r),
         status: "needs_login" } : flowReply(r, CMP)),
-      async (ctx, h) => {
-        if (++p2 === 1) return toolTurn("kulo_generate_video", { operation_id: "v2", prompt: "叶" });
-        if (p2 === 2) return toolTurn("kulo_wait", { reason: "external", detail: "等",
-          job_id: (await job0(h)).id });
-        has(ctx, (await job0(h)).assets[0]!.id);
-        return reportTurn("完成");
+      async (x, h, capId) => {
+        if (++p2 === 1) {
+          const tk = (await h.inspectTicketDetail(x.req.taskId)).ticket;
+          const jb = await h.mediaJobs.create({ operationId: "v2", capabilityId: capId, kind: "video", prompt: "叶", source: await h.mediaSource(tk.workerConversationId!) });
+          await parkWaiting(h, x.req.taskId, { reason: "external", detail: "等", externalJobIds: [jb.id] });
+          x.finish("completed");
+          return;
+        }
+        const job = await job0(h);
+        const assetId = job.assets[0]!.id;
+        expect(x.req.prompt).toContain(job.id);
+        expect(x.req.prompt).toContain(assetId);
+        await x.callHubTool(h, "kulo_task_report", { state: "ready", summary: "完成" });
+        x.finish("completed");
       },
     );
     const t2 = await disp(h2, "w2");
@@ -978,17 +1009,30 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
       (r) => (r.action !== "submit" ? flowReply(r, CMP) : (subs3++, loggedIn ? (acc3++, { ...flowReply(r),
         status: CMP, submitted: true }) : { ...flowReply(r), status: "needs_login",
         submitted: false })),
-      async (_ctx, h) => (++p3 === 1 ? toolTurn("kulo_generate_video", { operation_id: "v3", prompt: "花" })
-        : p3 === 2 || p3 === 4 ? toolTurn("kulo_wait", { reason: "external",
-          detail: "等", job_id: (await job0(h)).id })
-        : p3 === 3 ? toolTurn("kulo_media_job", { action: "resume", job_id: (await job0(h)).id }) : reportTurn("完成")),
+      async (x, h, capId) => {
+        if (++p3 === 1) {
+          const tk = (await h.inspectTicketDetail(x.req.taskId)).ticket;
+          const jb = await h.mediaJobs.create({ operationId: "v3", capabilityId: capId, kind: "video", prompt: "花", source: await h.mediaSource(tk.workerConversationId!) });
+          await parkWaiting(h, x.req.taskId, { reason: "external", detail: "等", externalJobIds: [jb.id] });
+          x.finish("completed");
+          return;
+        }
+        if (p3 === 2) {
+          const jb = await h.mediaJobs.resume((await job0(h)).id, await h.mediaSource((await h.inspectTicketDetail(x.req.taskId)).ticket.workerConversationId!));
+          await parkWaiting(h, x.req.taskId, { reason: "external", detail: "等", externalJobIds: [jb.id] });
+          x.finish("completed");
+          return;
+        }
+        await x.callHubTool(h, "kulo_task_report", { state: "ready", summary: "完成" });
+        x.finish("completed");
+      },
     );
     const t3 = await disp(h3, "w3");
     await waitUser(h3, t3.id);
     loggedIn = true;
     await h3.steerTicket({ ticketId: t3.id, commandId: "lc", text: "已登录" });
     await waitForTicketStatus(h3, t3.id, "ready");
-    eq([(await h3.mediaJobs.list()).length, subs3, acc3, p3], [1, 2, 1, 5]);
+    eq([(await h3.mediaJobs.list()).length, subs3, acc3, p3], [1, 2, 1, 3]);
   });
 
   it("scopes PeerMediaSessionStore across relay/LAN switches, discovery, invalidation, proxy", () => {

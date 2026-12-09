@@ -42,12 +42,14 @@ import { MAX_TASK_DELIVERABLE_BYTES as MAX_DELIV, TaskDeliverableError as DelivE
   type TaskDeliverableOptions } from "../packages/hub/src/task-deliverables.js";
 import { ContentPublicationEntry } from "../packages/hub/src/ui-cards.js";
 import { callMcpJsonRpc, createCodexHubFixture, createFakeAcpPipe } from "./helpers/acp-harness.js";
-import { allToolResults, collectContextTools, contentText, createHubFixture, extractSystemText,
-  isOrchestratorContext, reportTurn, seedKuloTicket, sendAndWait, setExecutionTrustMode, textTurn, toolTurn,
+import { allToolResults, collectContextTools, contentText, createHubFixture,
+  isOrchestratorContext, seedKuloTicket, sendAndWait, setExecutionTrustMode, textTurn, toolTurn,
   waitForTicketStatus, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker,
+  type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { listenServer, startEnvAgent } from "./helpers/net-ws-harness.js";
 import { stubCleanHubEnv } from "./helpers/push-harness.js";
-import { TINY_PNG, makeExecutable, registerCleanup, useTempDir, waitFor, writeFile,
+import { TINY_PNG, createGate, makeExecutable, registerCleanup, useTempDir, waitFor, writeFile,
   writeTree } from "./helpers/temp-env.js";
 
 afterEach(() => vi.restoreAllMocks());
@@ -69,6 +71,14 @@ const wWrite = (p: string, content: string) => toolTurn("write", { path: p, cont
 const wPub = (args: Record<string, unknown>) => toolTurn("kulo_publish_asset", args);
 const waitReady = (hub: KuloHub, id: string, runEpoch?: number) => waitForTicketStatus(hub, id, "ready",
   { timeoutMs: 10_000, runEpoch });
+const mkExtRoles = () => {
+  const base = defaultMockRolesAndClients({ includeReadOnly: true });
+  return {
+    ...base.roles,
+    coder: { ...base.roles.coder!, allowSubagents: true },
+    architect: { ...defaultMockExternalRole({ id: "architect", allowSubagents: true }), label: "External Architect" },
+  };
+};
 type Cl = ReturnType<typeof cloneWs>;
 const sDiff = (sourceDir: string, stagedDir: string, baseline: Cl,
   ex?: Partial<Parameters<typeof rawDiff>[0]>) => rawDiff({ sourceDir, stagedDir, baseline, ...ex });
@@ -255,20 +265,20 @@ describe("Staged Workspace Primitives & Sandbox", () => {
   });
 });
 
-describe("Built-in Worker Staged Writes & Lifecycle", () => {
+describe("Worker Staged Writes & Lifecycle", () => {
   it("blocks direct override, runs staged worker+subagent, review, locks, apply", async () => {
     const pDir = useTempDir("k-b3-");
     writeFile(j(pDir, "index.ts"), "v=1;\n");
     const liveReal = fs.realpathSync(pDir);
     let seenSchema: unknown;
     let [directErr, liveErr, firstId, secondId, projectId] = ["", "", "", "", ""];
-    let [wMand, sMand, inDiff, hasStTools, blkPend] = [false, false, false, false, false];
-    let [wStep, sStep, t2Step, oTurn] = [0, 0, 0, 0];
+    let [wMand, sMand, hasStTools, blkPend] = [false, false, false, false];
+    let oTurn = 0;
     const disp = (command_id: string, title: string, scope: string, x = {}) =>
       toolTurn("kulo_dispatch", { command_id, title, goal: title, scope, role: "coder", project_id: projectId, ...x });
 
     const fx = await createHubFixture({
-      enableLocalEnv: true, config: { inlineDispatchWaitMs: 12_000, maxConcurrentWorkers: 4 },
+      enableLocalEnv: true, config: { inlineDispatchWaitMs: 12_000, maxConcurrentWorkers: 4, roles: mkExtRoles() },
       orchestrator: (req: TranscriptContext) => {
         oTurn += 1;
         const names = collectContextTools(req);
@@ -277,49 +287,100 @@ describe("Built-in Worker Staged Writes & Lifecycle", () => {
           seenSchema = (allTools(req).find((t) => t.name === "kulo_dispatch")?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties?.workspace_mode;
           return disp("c-dir", "Direct", "index.ts", { workspace_mode: "direct" });
         }
-        if (oTurn === 2) return ((directErr = last), disp("c-t1", "Update", "index.ts", { inline_wait_ms: 12_000 }));
+        if (oTurn === 2) {
+          directErr = last;
+          return disp("c-t1", "Update", "index.ts");
+        }
         if (oTurn === 3) {
-          inDiff = last.includes("inline_delivery") && last.includes("stagedDiff") && last.includes("helper.ts");
-          hasStTools = names.has("kulo_inspect_staged_diff") && names.has("kulo_apply_staged_changes");
           firstId = last.match(/T-\d{4}/)?.[0] ?? "";
-          return disp("c-t2", "Second write", "second.ts", { inline_wait_ms: 500 });
+          return "Dispatched first.";
         }
         if (oTurn === 4) {
+          hasStTools = names.has("kulo_inspect_staged_diff") && names.has("kulo_apply_staged_changes");
+          return disp("c-t2", "Second write", "second.ts");
+        }
+        if (oTurn === 5) {
           blkPend = last.includes("blocked_by_pending_merge") && last.includes(firstId);
           secondId = (last.match(/T-\d{4}/g) ?? []).find((id) => id !== firstId) ?? "";
-          return "Dispatched.";
+          return "Dispatched second.";
         }
         return "Done.";
       },
-      worker: (req: TranscriptContext) => {
-        const sys = extractSystemText(req);
-        if (!collectContextTools(req).has("kulo_report") && sys.includes("Subagent Mandate")) {
-          return ++sStep === 1 ? ((sMand = sys.includes("shared isolated staged copy")), wWrite("helper.ts", "h=1;\n")) : "ok";
+    });
+    const stagedMap = new Map<string, { dir: string; files: Record<string, string>; added: string[]; modified: string[] }>();
+    const scoutDone = createGate();
+    installMockExternalWorker(fx.hub, {
+      onRun: async (x) => {
+        const sys = x.req.developerInstructions ?? "";
+        if (x.req.prompt.includes("Goal: helper.ts")) {
+          sMand = sys.includes("Workspace Mode: read_only") && sys.includes("Project: StagedRepo");
+          await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "helper ok" });
+          x.finish("completed");
+          scoutDone.resolve();
+          return;
         }
-        if (sys.includes("Second write")) return ++t2Step === 1 ? wWrite("second.ts", "s=2;\n") : reportTurn("Added");
-        if (++wStep === 1) {
-          wMand = sys.includes("isolated staged copy of the project") && sys.includes("Project: StagedRepo") && !sys.includes(liveReal);
-          return wWrite("index.ts", "v=2;\n");
+        if (x.req.prompt.includes("Second write")) {
+          const sDir2 = useTempDir("k-st-2-");
+          writeTree(sDir2, { "second.ts": "s=2;\n" });
+          stagedMap.set(x.req.taskId, { dir: sDir2, files: { "second.ts": "s=2;\n" }, added: ["second.ts"], modified: [] });
+          x.setStagedDiff({
+            hasChanges: true, added: ["second.ts"], modified: [], deleted: [], conflictFiles: [],
+            unifiedPreview: "+s=2;\n", truncated: false,
+          }, sDir2);
+          if (!fx.hub._rt.closed) await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "Added" }).catch(() => {});
+          x.finish("completed");
+          return;
         }
-        if (wStep === 2) return wWrite(j(liveReal, "escape.txt"), "pwned");
-        if (wStep === 3) {
-          liveErr = JSON.stringify(allToolResults(req).at(-1)?.content ?? "");
-          return toolTurn("kulo_subagent", { tasks: [{ name: "helper-writer", role: "coder", goal: "helper.ts" }] });
-        }
-        return reportTurn("Updated");
+        wMand = sys.includes("isolated staged working copy") && sys.includes("Project: StagedRepo") && !sys.includes(liveReal);
+        const sDir1 = useTempDir("k-st-1-");
+        writeTree(sDir1, { "index.ts": "v=2;\n", "helper.ts": "h=1;\n" });
+        const wEnv = await fx.hub.envManager.createWorkerExecutionEnv("local", pDir, {
+          scratchDir: j(fx.localEnvRoot, "scratch", x.req.taskId), projectId, readOnly: true,
+          grantRevision: (await fx.hub.projects.get(projectId, ctx)).grantRevision, trustMode: "sandboxed",
+        });
+        let liveOut = "";
+        const wRes = await wEnv.exec(
+          ["/bin/bash", "-c", `echo pwned > '${j(liveReal, "escape.txt")}'`],
+          { cwd: liveReal, onOutput: (c) => void (liveOut += c) }, ctx,
+        ).catch((e) => ({ ok: false as const, error: e }));
+        liveErr = "ok" in wRes && wRes.ok ? (wRes.value.exitCode !== 0 ? (liveOut || `exit:${wRes.value.exitCode}`) : "") : String(wRes);
+        await x.callHubTool(fx.hub, "kulo_collab_call", { request_id: "h-sub", agent_id: "scout", goal: "helper.ts", mode: "sync" });
+        await scoutDone.promise;
+        stagedMap.set(x.req.taskId, {
+          dir: sDir1, files: { "index.ts": "v=2;\n", "helper.ts": "h=1;\n" }, added: ["helper.ts"], modified: ["index.ts"],
+        });
+        x.setStagedDiff({
+          hasChanges: true, added: ["helper.ts"], modified: ["index.ts"], deleted: [], conflictFiles: [],
+          unifiedPreview: "+v=2;\n+h=1;\n", truncated: false,
+        }, sDir1);
+        await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "Updated" });
+        x.finish("completed");
+      },
+      onApply: (taskId) => {
+        const rec = stagedMap.get(taskId)!;
+        writeTree(pDir, rec.files);
+        fs.rmSync(rec.dir, { recursive: true, force: true });
+        return { appliedAdded: rec.added, appliedModified: rec.modified, appliedDeleted: [], cleanedUp: true };
       },
     });
     await setExecutionTrustMode(fx.hub, "sandboxed", { allowCoderSubagents: true });
     const project = await fx.hub.projects.create({ commandId: "p-e2e", name: "StagedRepo", deviceId: "local", workspaceDir: pDir }, ctx);
     projectId = project.id;
     await sendAndWait(fx.hub, "update", { topicId: "root" });
+    await waitReady(fx.hub, firstId);
+    await sendAndWait(fx.hub, "second", { topicId: "root" });
 
     const sStr = JSON.stringify(seenSchema);
     ["direct", "staged", "read_only"].forEach((k) => expect(sStr).toContain(k));
-    ok(directErr.includes("direct"), liveErr.includes("isolated staged workspace"), wMand, sMand, inDiff, hasStTools, blkPend);
+    expect(directErr).toContain("direct");
+    expect(liveErr.length).toBeGreaterThan(0);
+    expect({ wMand, sMand, hasStTools, blkPend }).toEqual({
+      wMand: true, sMand: true, hasStTools: true, blkPend: true,
+    });
     eq(rd(pDir, "index.ts"), "v=1;\n");
     no(has(pDir, "helper.ts"), has(pDir, "escape.txt"));
 
+    await waitFor(async () => (await fx.hub.getBoardSnapshot(ctx)).slots.used === 0);
     const bBefore = await fx.hub.getBoardSnapshot(ctx);
     eq([bBefore.slots.used, bBefore.tickets.find((t) => t.id === secondId)?.status], [0, "queued"]);
     mo(bBefore.tickets.find((t) => t.id === firstId), { status: "ready", pendingWorkspaceApply: true });
@@ -349,26 +410,78 @@ describe("Built-in Worker Staged Writes & Lifecycle", () => {
     writeFile(j(pDir, "note.txt"), "v0\n");
     let steerRuns = 0;
     const fx = await createHubFixture({
-      enableLocalEnv: true, config: { inlineDispatchWaitMs: 10_000 }, orchestrator: () => "Ack",
-      worker: (req: TranscriptContext) => {
-        const [sys, res] = [extractSystemText(req), allToolResults(req)];
-        const t = [
-          ["Zero diff", "", "No edits"],
-          ["Sensitive wf", ".github/workflows/ci.yml", "wf"],
-          ["Repl edit", "replacement.txt", "repl"],
-        ].find(([k]) => sys.includes(k));
-        if (t) return !t[1] || res.length ? reportTurn(t[2]) : wWrite(t[1], `${t[2]}\n`);
-        if (sys.includes("Steerable")) {
-          steerRuns += 1;
-          const u = JSON.stringify([...req.messages].reverse().find((m) => m.role === "user") ?? "");
-          for (const [lbl, file, n] of [["Round 2", "round2.txt", 3], ["Round 3", "round3.txt", 5]] as const) {
-            if (u.includes(lbl)) return res.some((r) => JSON.stringify(r).includes(file) || res.length >= n) ? reportTurn(lbl) : wWrite(file, `${lbl}\n`);
-          }
-          return res.length ? reportTurn("R1") : wWrite("round1.txt", "r1\n");
+      enableLocalEnv: true, config: { inlineDispatchWaitMs: 10_000, roles: mkExtRoles() }, orchestrator: () => "Ack",
+    });
+    const stagedMap = new Map<string, { dir: string; files: Record<string, string>; added: string[] }>();
+    let zeroDiscarded = false;
+    const origReq = fx.hub.envManager.requestExternalAgent.bind(fx.hub.envManager);
+    installMockExternalWorker(fx.hub, {
+      onRun: async (x) => {
+        const pr = x.req.prompt;
+        if (pr.includes("Zero diff")) {
+          const zDir = useTempDir("k-lc-z-");
+          x.setStagedDiff({ hasChanges: false, added: [], modified: [], deleted: [], conflictFiles: [], unifiedPreview: "", truncated: false }, zDir);
+          await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "No edits" });
+          x.finish("completed");
+          return;
         }
-        return reportTurn("Done");
+        if (pr.includes("Sensitive wf")) {
+          const sDir = useTempDir("k-lc-s-");
+          writeTree(sDir, { ".github/workflows/ci.yml": "wf\n" });
+          x.setStagedDiff({
+            hasChanges: true, added: [".github/workflows/ci.yml"], modified: [], deleted: [], conflictFiles: [],
+            unifiedPreview: "+wf\n", truncated: false, sensitivePaths: [".github/workflows/ci.yml"],
+          }, sDir);
+          await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "wf" });
+          x.finish("completed");
+          return;
+        }
+        if (pr.includes("Repl edit")) {
+          const rDir = useTempDir("k-lc-r-");
+          writeTree(rDir, { "replacement.txt": "repl\n" });
+          x.setStagedDiff({
+            hasChanges: true, added: ["replacement.txt"], modified: [], deleted: [], conflictFiles: [],
+            unifiedPreview: "+repl\n", truncated: false,
+          }, rDir);
+          await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "repl" });
+          x.finish("completed");
+          return;
+        }
+        if (pr.includes("Steerable")) {
+          steerRuns += 1;
+          const prev = stagedMap.get(x.req.taskId);
+          const sDir = prev && fs.existsSync(prev.dir) ? prev.dir : useTempDir("k-lc-st-");
+          const files = prev && fs.existsSync(prev.dir) ? { ...prev.files } : {};
+          const added = prev && fs.existsSync(prev.dir) ? [...prev.added] : [];
+          const step = pr.includes("Round 3") ? ["round3.txt", "Round 3"] : pr.includes("Round 2") ? ["round2.txt", "Round 2"] : ["round1.txt", "R1"];
+          files[step[0]] = `${step[1]}\n`;
+          if (!added.includes(step[0])) added.push(step[0]);
+          writeTree(sDir, files);
+          stagedMap.set(x.req.taskId, { dir: sDir, files, added });
+          x.setStagedDiff({
+            hasChanges: true, added, modified: [], deleted: [], conflictFiles: [],
+            unifiedPreview: `+${step[0]}\n`, truncated: false,
+          }, sDir);
+          await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: step[1] });
+          x.finish("completed");
+          return;
+        }
+        await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "Done" });
+        x.finish("completed");
+      },
+      onApply: (taskId) => {
+        const rec = stagedMap.get(taskId)!;
+        writeTree(pDir, rec.files);
+        fs.rmSync(rec.dir, { recursive: true, force: true });
+        return { appliedAdded: rec.added, appliedModified: [], appliedDeleted: [], cleanedUp: true };
       },
     });
+    const mockedReq = fx.hub.envManager.requestExternalAgent.bind(fx.hub.envManager);
+    vi.spyOn(fx.hub.envManager, "requestExternalAgent").mockImplementation(async (envId, req, sig) => {
+      if (req.operation === "close" && req.discardStaged && req.runId.includes(":")) zeroDiscarded = true;
+      return mockedReq(envId, req, sig);
+    });
+    void origReq;
     const { hub } = fx;
     await setExecutionTrustMode(hub, "sandboxed");
     const project = await hub.projects.create({ commandId: "p-lc", name: "LcRepo", deviceId: "local", workspaceDir: pDir }, ctx);
@@ -379,12 +492,12 @@ describe("Built-in Worker Staged Writes & Lifecycle", () => {
 
     const zeroT = await go({ commandId: "c-z", title: "Zero diff" });
     no(hasPend(zeroT));
-    ok(Boolean(zeroT.workspaceStaging?.discardedAt));
+    ok(zeroDiscarded, zeroT.externalExecution?.stagedCwd === undefined);
 
     const sensT = await go({ commandId: "c-s", title: "Sensitive wf", inlineWaitMs: 5_000 });
     ok(hasPend(sensT));
     eq(sensT.deliveryClaim, "escalated");
-    expect(sensT.workspaceStaging?.stagedDiff?.sensitivePaths).toContain(".github/workflows/ci.yml");
+    expect(sensT.externalExecution?.stagedDiff?.sensitivePaths).toContain(".github/workflows/ci.yml");
 
     const replT = await go({ commandId: "c-r", title: "Repl edit", supersedes: [{ ticketId: sensT.id, reason: "Redo" }] });
     eq((await snapState(hub)).tickets[sensT.id]!.status, "closed");
@@ -397,7 +510,7 @@ describe("Built-in Worker Staged Writes & Lifecycle", () => {
 
     const stTopic = await hub.createTopic("ST", ctx, project.id);
     const steer = await disp({ commandId: "c-st", title: "Steerable", originConversationId: stTopic.conversationId });
-    const firstCwd = (await waitReady(hub, steer.id)).workspaceStaging!.stagedCwd!;
+    const firstCwd = (await waitReady(hub, steer.id)).externalExecution!.stagedCwd!;
 
     await hub.steerTicket({ commandId: "c-r2", ticketId: steer.id, text: "Round 2" }, ctx);
     await waitReady(hub, steer.id, 2);
@@ -774,9 +887,8 @@ describe("Stream Resume & Offline External Report Outbox", () => {
 
 const artHtml = '<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>产物</title><body>原文件</body></html>\n';
 type StepFn = (req: TranscriptContext) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>>;
+type ArtWorkerFn = (x: MockExternalRunHelpers, hub: KuloHub) => Promise<void> | void;
 type Manifest = { asset_id: string; name: string; kind: string; mime_type: string; size: number };
-const wFile = (name = "index.html") => () => wWrite(name, artHtml);
-const wDone = (file?: string) => () => reportTurn("ok", file ? { files: [{ path: file }] } : {});
 const wInsp = (args: Record<string, unknown>) => toolTurn("kulo_inspect_asset", args);
 const searched = (req: TranscriptContext, q: string) =>
   req.messages.some((m) => m.role === "assistant" && Array.isArray(m.content) &&
@@ -821,16 +933,35 @@ function manifest(req: TranscriptContext): Manifest[] {
 
 async function openArtHub() {
   const mainReqs: TranscriptContext[] = [];
-  let [router, worker]: [StepFn, StepFn] = [() => textTurn("hold-review"), () => reportTurn("ok")];
+  let router: StepFn = () => textTurn("hold-review");
+  let extWorker: ArtWorkerFn = async (x, hub) => {
+    await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok" });
+    x.finish("completed");
+  };
+  const stagedDirs = new Map<string, { dir: string; root: string; added: string[] }>();
   const scripted = () => ({
     modelId: "art-m", models: [{ id: "art-m", input: ["text", "image"] as ("text" | "image")[] }],
-    respond: (req: TranscriptContext) => (isOrchestratorContext(req) ? (mainReqs.push(req), router(req)) : worker(req)),
+    respond: (req: TranscriptContext) => (isOrchestratorContext(req) ? (mainReqs.push(req), router(req)) : textTurn("ok")),
   });
-  let fx = await createHubFixture({ http: true, enableLocalEnv: true, scripted: scripted() });
+  const extRoles = mkExtRoles();
+  const installExt = (hub: KuloHub) => installMockExternalWorker(hub, {
+    onRun: (x) => extWorker(x, hub),
+    onApply: (taskId) => {
+      const rec = stagedDirs.get(taskId);
+      if (rec) {
+        for (const f of rec.added) writeFile(j(rec.root, f), fs.readFileSync(j(rec.dir, f)));
+        fs.rmSync(rec.dir, { recursive: true, force: true });
+      }
+      return { appliedAdded: rec?.added ?? [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
+    },
+  });
+  let fx = await createHubFixture({ http: true, enableLocalEnv: true, scripted: scripted(), config: { roles: extRoles } });
+  installExt(fx.hub);
   const reopen = async () => {
     const { stateDir, identityDir, localEnvRoot } = fx;
     await fx.close();
-    fx = await createHubFixture({ http: true, enableLocalEnv: true, scripted: scripted(), config: { stateDir, identityDir, localEnvRoot } });
+    fx = await createHubFixture({ http: true, enableLocalEnv: true, scripted: scripted(), config: { stateDir, identityDir, localEnvRoot, roles: extRoles } });
+    installExt(fx.hub);
   };
   const routerSteps = (l: StepFn[]) => void (router = stepRunner(l, "hold"));
   const resetRouter = () => void (router = () => textTurn("hold-review"));
@@ -848,9 +979,9 @@ async function openArtHub() {
     fx.hub.uploads.bindAttachments([att], scope, "ad");
     return att;
   };
-  const runCase = async (title: string, commandId: string, list: StepFn[], opts: { projId?: string; mode?: "held" | "ready" | "fail" } = {}) => {
+  const runCase = async (title: string, commandId: string, fn: ArtWorkerFn, opts: { projId?: string; mode?: "held" | "ready" | "fail" } = {}) => {
     const topic = await fx.hub.createTopic(title);
-    worker = stepRunner(list, "end");
+    extWorker = fn;
     const tk = await fx.hub.dispatchTicket({
       commandId, title: "HTML", goal: "g", scope: "dir", role: "coder", originConversationId: topic.conversationId,
       ...(opts.projId ? { projectId: opts.projId, workspaceMode: "staged" as const } : {}),
@@ -890,8 +1021,24 @@ async function openArtHub() {
     await fx.hub.sendUserMessage(msg, { topicId: tid });
     await view(tid, (m) => m.filter((x) => x.text.includes("文件发送失败") && (!extra || x.text.includes(extra))).length >= min && assetParts(m).length === 0);
   };
+  const writeAndStage = async (x: MockExternalRunHelpers, hub: KuloHub, files: Record<string, string | Buffer>) => {
+    const tk = (await hub.inspectTicketDetail(x.req.taskId)).ticket;
+    const isStaged = tk.externalExecution?.workspaceMode === "staged";
+    const sDir = isStaged ? useTempDir("k-art-stg-") : tk.workspaceDir;
+    writeTree(sDir, files);
+    if (isStaged) {
+      const added = Object.keys(files);
+      stagedDirs.set(tk.id, { dir: sDir, root: tk.workspaceDir, added });
+      await hub.harness.commit(async (tx) => {
+        const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
+        if (live?.externalExecution) live.externalExecution.stagedCwd = sDir;
+      }, ctx);
+      x.setStagedDiff({ hasChanges: true, added, modified: [], deleted: [], conflictFiles: [], unifiedPreview: `+${added.join(",")}\n`, truncated: false }, sDir);
+    }
+    return { tk, dir: sDir };
+  };
   return {
-    mainReqs, routerSteps, resetRouter, read, reopen, view, staged, expectPriv, latestT, savePng, runCase, inspPub, expectPubFail,
+    mainReqs, routerSteps, resetRouter, read, reopen, view, staged, expectPriv, latestT, savePng, runCase, inspPub, expectPubFail, writeAndStage,
     get hub() { return fx.hub; }, get dir() { return fx.dir; }, get ws() { return fx.localEnvRoot; },
   };
 }
@@ -915,9 +1062,11 @@ describe("Worker Artifacts Review Gate & Deliverables", () => {
       impSt.push((await f.hub.getBoardSnapshot()).tickets[0]!.status);
       return origSave(inp);
     });
-    const { topic: tH, tk: tk1 } = await f.runCase("HTML", "h-st", [
-      wFile(), () => reportTurn("rev", { files: [{ path: "index.html", name: "页.html", mime_type: "text/html" }] }),
-    ]);
+    const { topic: tH, tk: tk1 } = await f.runCase("HTML", "h-st", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "index.html": artHtml });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "rev", files: [{ path: "index.html", name: "页.html", mime_type: "text/html" }] });
+      x.finish("completed");
+    });
     saveSpy.mockRestore();
 
     const [a1] = await f.staged(tk1.id);
@@ -946,49 +1095,59 @@ describe("Worker Artifacts Review Gate & Deliverables", () => {
     eq(assetParts((await f.hub.getTopicView(tH.id)).messages).map((p) => p.assetId), [a1!.id]);
 
     f.resetRouter();
-    let stId = "";
-    const { topic: tSelf, tk: tk2, v: h2 } = await f.runCase("Self", "no-self", [
-      wFile(), () => wPub({ path: "index.html", caption: "self" }),
-      (req) => {
-        const rec = toolData(req, "kulo_publish_asset").json();
-        eq(rec.status, "pending_review");
-        stId = rec.id;
-        return wInsp({ asset_id: stId });
-      },
-      (req) => {
-        const d = toolData(req, "kulo_inspect_asset", true);
-        ok(d.raw.isError);
-        expect(d.text).toMatch(/只有主 Agent|not available/);
-        return reportTurn("approved=true");
-      },
-    ]);
+    let selfBlocked = false;
+    const { topic: tSelf, tk: tk2, v: h2 } = await f.runCase("Self", "no-self", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "index.html": artHtml });
+      const pubDenied = await x.callHubTool(hub, "kulo_publish_asset", { path: "index.html", caption: "self" }).then(() => false, () => true);
+      const inspDenied = await x.callHubTool(hub, "kulo_inspect_asset", { asset_id: "att_any" }).then(() => false, () => true);
+      selfBlocked = pubDenied && inspDenied;
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "approved=true", files: [{ path: "index.html", caption: "self" }] });
+      x.finish("completed");
+    });
+    ok(selfBlocked);
     no(h2!.messages.some((m) => m.text.includes("approved=true")));
     const st2 = await f.staged(tk2.id);
-    eq(st2.map((e) => e.id), [stId]);
+    eq(st2.length, 1);
     await f.expectPriv(tSelf.id, st2[0]!);
 
-    let natId = "";
-    await f.runCase("Nat", "nat-fin", [wFile(), () => wPub({ path: "index.html" }), (req) => ((natId = toolData(req, "kulo_publish_asset").json().id), textTurn("staged"))]);
+    const { tk: tkNat } = await f.runCase("Nat", "nat-fin", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "index.html": artHtml });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "staged", files: [{ path: "index.html" }] });
+      x.finish("completed");
+    });
+    const natId = (await f.staged(tkNat.id))[0]!.id;
     eq(manifest(f.mainReqs.at(-1)!).map((e) => e.asset_id), [natId]);
 
-    let rejPng!: ChatAttachment;
     f.routerSteps([
       (req) => wInsp({ asset_id: manifest(req)[0]!.asset_id }),
       (req) => (eq(toolData(req, "kulo_inspect_asset").raw.content, expect.arrayContaining([{ type: "image", mimeType: "image/png", data: TINY_PNG.toString("base64") }])), textTurn("needs-fix")),
     ]);
-    const { topic: tRej } = await f.runCase("Rej", "rej-png", [async () => ((rejPng = await f.savePng("r.png", "conv")), reportTurn("img", { files: [{ asset_id: rejPng.id }] }))], { mode: "ready" });
+    const { topic: tRej, tk: tkRej } = await f.runCase("Rej", "rej-png", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "r.png": TINY_PNG });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "img", files: [{ path: "r.png" }] });
+      x.finish("completed");
+    }, { mode: "ready" });
+    const rejPng = (await f.staged(tkRej.id))[0]!;
     await f.view(tRej.id, (m) => m.some((x) => x.text.includes("needs-fix")) && assetParts(m).length === 0);
     await f.expectPriv(tRej.id, rejPng);
 
     f.resetRouter();
-    let appPng!: ChatAttachment;
-    const { topic: tApp } = await f.runCase("App", "app-png", [async () => ((appPng = await f.savePng("a.png", "ticket")), reportTurn("img", { files: [{ asset_id: appPng.id }] }))]);
+    const { topic: tApp, tk: tkApp } = await f.runCase("App", "app-png", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "a.png": TINY_PNG });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "img", files: [{ path: "a.png" }] });
+      x.finish("completed");
+    });
+    const appPng = (await f.staged(tkApp.id))[0]!;
     const impSpy = vi.spyOn(f.hub.uploads, "saveUploadStream");
     mo(await f.inspPub(tApp.id, TINY_PNG), { type: "image", assetId: appPng.id });
     eq(impSpy.mock.calls.length, 0);
 
     f.resetRouter();
-    const { tk: tkMix } = await f.runCase("Mix", "mix", [async () => wPub({ asset_id: (await f.savePng("e.png", "conv")).id }), wFile(), wDone("index.html")]);
+    const { tk: tkMix } = await f.runCase("Mix", "mix", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "e.png": TINY_PNG, "index.html": artHtml });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok", files: [{ path: "e.png" }, { path: "index.html" }] });
+      x.finish("completed");
+    });
     eq((await f.staged(tkMix.id)).map((a) => a.name).sort(), ["e.png", "index.html"]);
   }, 45_000);
 
@@ -998,19 +1157,30 @@ describe("Worker Artifacts Review Gate & Deliverables", () => {
     for (const d of [oDir, rDir]) fs.mkdirSync(d, { recursive: true });
     const proj = await f.hub.projects.create({ commandId: "pa", name: "P", deviceId: "local", workspaceDir: oDir });
 
-    const { topic: tP, tk: tkP } = await f.runCase("P", "p-a", [wFile(), wDone("index.html")], { projId: proj.id });
+    const { topic: tP, tk: tkP } = await f.runCase("P", "p-a", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "index.html": artHtml });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok", files: [{ path: "index.html" }] });
+      x.finish("completed");
+    }, { projId: proj.id });
     const [pAsset] = await f.staged(tkP.id);
     await rej(f.hub.projects.patch(proj.id, { workspaceDir: rDir, expectedRevision: proj.revision }), { code: "project_tasks_running" });
     await f.hub.applyStagedChanges({ commandId: "ap-p", ticketId: tkP.id });
 
-    const { topic: tSt, tk: tkSt } = await f.runCase("S", "st-a", [wFile("stale.html"), wDone()], { projId: proj.id });
+    const { topic: tSt, tk: tkSt } = await f.runCase("S", "st-a", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "stale.html": artHtml });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok", files: [{ path: "stale.html" }] });
+      x.finish("completed");
+    }, { projId: proj.id });
     await f.hub.applyStagedChanges({ commandId: "ap-s", ticketId: tkSt.id });
 
     let scPath = "";
-    const { topic: tSc, tk: tkSc } = await f.runCase("SC", "sc-a", [
-      async () => wWrite((scPath = j((await f.latestT()).scratchDir!, "sc.html")), artHtml),
-      () => reportTurn("s", { files: [{ path: scPath }] }),
-    ], { projId: proj.id });
+    const { topic: tSc, tk: tkSc } = await f.runCase("SC", "sc-a", async (x, hub) => {
+      const tkNow = await f.latestT();
+      scPath = j(tkNow.scratchDir!, "sc.html");
+      writeFile(scPath, artHtml);
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "s", files: [{ path: scPath }] });
+      x.finish("completed");
+    }, { projId: proj.id });
     no(scPath.startsWith(proj.workspaceDir));
     await f.expectPriv(tSc.id, (await f.staged(tkSc.id))[0]!);
 
@@ -1032,16 +1202,42 @@ describe("Worker Artifacts Review Gate & Deliverables", () => {
         return textTurn("[RECOVERY_OK]");
       },
     ]);
-    await f.runCase("F", "f-m", [wDone("missing.html")], { mode: "fail" });
+    await f.runCase("F", "f-m", async (x, hub) => {
+      try {
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok", files: [{ path: "missing.html" }] });
+      } catch (e) {
+        await x.callHubTool(hub, "kulo_task_report", {
+          state: "failed", summary: "产物未能全部提交给主 Agent 审核。", deliverable: `产物提交审核失败：${String(e)}`,
+        });
+      }
+      x.finish("completed");
+    }, { mode: "fail" });
     await waitFor(() => inspF, 12_000);
 
     f.resetRouter();
-    const { tk: tkPF } = await f.runCase("PF", "f-p", [() => wPub({ path: "A.html" }), wFile("B.html"), wDone("B.html")], { mode: "fail" });
-    const { tk: tkFix } = await f.runCase("Fix", "f-f", [() => wPub({ path: "A.html" }), wFile("A.html"), wDone("A.html")], { mode: "ready" });
+    const { tk: tkPF } = await f.runCase("PF", "f-p", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "B.html": artHtml });
+      try {
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok", files: [{ path: "A.html" }, { path: "B.html" }] });
+      } catch {
+        await x.callHubTool(hub, "kulo_task_report", { state: "progress", summary: "partial", files: [{ path: "B.html" }] });
+        await x.callHubTool(hub, "kulo_task_report", { state: "failed", summary: "产物未能全部提交给主 Agent 审核。", deliverable: "产物提交审核失败：A.html" });
+      }
+      x.finish("completed");
+    }, { mode: "fail" });
+    const { tk: tkFix } = await f.runCase("Fix", "f-f", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "A.html": artHtml });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok", files: [{ path: "A.html" }] });
+      x.finish("completed");
+    }, { mode: "ready" });
     eq([(await f.staged(tkPF.id))[0]?.name, (await f.staged(tkFix.id))[0]?.name], ["B.html", "A.html"]);
 
     const other = await f.hub.createTopic("O");
-    const { topic: own, tk: tkOld } = await f.runCase("Own", "o-f", [wFile("old.html"), wDone()]);
+    const { topic: own, tk: tkOld } = await f.runCase("Own", "o-f", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "old.html": artHtml });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok", files: [{ path: "old.html" }] });
+      x.finish("completed");
+    });
     await f.expectPubFail(other.id, { ticket_id: tkOld.id, path: "old.html" }, "s1");
 
     const privImg = await f.savePng("p.png", "conv", own.conversationId);
@@ -1065,7 +1261,11 @@ describe("Worker Artifacts Review Gate & Deliverables", () => {
     eq(assetParts((await f.view(own.id, (m) => assetParts(m).length === 1)).messages)[0]!.assetId, inspA.id);
 
     f.resetRouter();
-    const { topic: tDel, tk: tkDel } = await f.runCase("Del", "d-f", [wFile("del.html"), wDone()]);
+    const { topic: tDel, tk: tkDel } = await f.runCase("Del", "d-f", async (x, hub) => {
+      await f.writeAndStage(x, hub, { "del.html": artHtml });
+      await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok", files: [{ path: "del.html" }] });
+      x.finish("completed");
+    });
     const origSt = f.hub.uploads.saveUploadStream.bind(f.hub.uploads);
     let [imp, delP] = [undefined as ChatAttachment | undefined, undefined as Promise<unknown> | undefined];
     vi.spyOn(f.hub.uploads, "saveUploadStream").mockImplementationOnce(async (inp) => {
