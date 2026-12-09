@@ -9,9 +9,10 @@ import { createModels, fauxAssistantMessage, type Credential, type CredentialSto
 import { convertMessages } from "@earendil-works/pi-ai/api/openai-completions";
 import {
   AssistantEntry, Harness, MemoryStorage, ROOT_CONVERSATION_ID, ToolResultEntry, UserEntry, createRegistry,
-  type ConversationId, type EntryId, type EntryRecord, type Storage, type TaskId,
+  defineExtension, defineTool, type ConversationId, type EntryId, type EntryRecord, type Storage, type TaskId,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { obj, opt, str } from "@earendil-works/pi-schema";
 import {
   EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY as CAP_MEM,
   EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY as CAP_DISP,
@@ -67,10 +68,9 @@ import { executeMemoryForget } from "../packages/hub/src/personality.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import {
   buildExternalAgentPrompt, buildExternalAgentRunRequest, defaultExternalAgentRolePrompt as defExtPrompt,
-  formatExternalAgentFollowUpPrompt, isDefaultExternalAgentRolePrompt as isDefExtPrompt,
+  formatExternalAgentFollowUpPrompt, formatWorkerInitialPrompt, isDefaultExternalAgentRolePrompt as isDefExtPrompt,
   isEphemeralTableWorkspaceDir, isLightweightStandaloneExternalTask,
 } from "../packages/hub/src/prompts/external-agent.js";
-import { formatWorkerInitialPrompt } from "../packages/hub/src/prompts/worker.js";
 import {
   KuloSettingsDoc, SettingsUpdateError, applySettingsBlockUpdate, hydrateSettingsFromConfig,
   normalizeMemoryConfig, rollbackSettingsToSnapshot, toPublicSettingsView, type KuloDurableSettings,
@@ -79,7 +79,6 @@ import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
 import { RecentWorkUpdateEntry } from "../packages/hub/src/task-boards.js";
 import { createBuiltinMemoryTools, createHindsightTools, parseMemoryDateBound } from "../packages/hub/src/tools-memory.js";
-import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { createVoiceContext, voiceHistory } from "../packages/hub/src/voice-context.js";
 import {
@@ -94,6 +93,7 @@ import {
   collectContextTools, contentText, createHubFixture, createProjectAndDispatch, createScriptedModels,
   extractSystemText, reportTurn, sendAndWait, textTurn, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { createDeferred as deferred, registerCleanup, stubEnv, useTempDir, waitFor, withSqliteDb,
   writeFile } from "./helpers/temp-env.js";
@@ -653,11 +653,24 @@ async function mockHsApi(opts: {
     st, requests, pages, invalidated };
 }
 
+const workerStubExt = (getMemoryConfig: () => HindsightMemoryConfig) => defineExtension({
+  name: "kulo-worker",
+  tools: [
+    defineTool({
+      name: "kulo_report",
+      description: "Report ticket completion",
+      parameters: obj({ state: str(), summary: opt(str()), deliverable: opt(str()) }),
+      execute: async () => ({ output: [{ type: "text", text: "ok" }], control: { terminate: true } }),
+    }),
+    ...createHindsightTools({ getMemoryConfig, defaultBank: "shared" }),
+  ],
+});
+
 async function lifeApp(config: HindsightMemoryConfig, storage: Storage = new MemoryStorage()) {
   const sc = createScriptedModels({ modelId: "m" });
   let h!: Harness;
   const mem = createMemoryLifecycleExtension({ getHarness: () => h, getMemoryConfig: () => config });
-  const wrk = createWorkerExtension({ getIdentityDir: () => "/nonexistent", getMemoryConfig: () => config });
+  const wrk = workerStubExt(() => config);
   h = await openMemHarness([wrk, mem], sc.models, storage);
   const conv = async (id: string, projectId = "project-a") => {
     const c = await h.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "openai",
@@ -2060,7 +2073,7 @@ describe("Shared Memory Isolation, Dual-Bank Probe & Lightweight External Dispat
     let harness!: Harness;
     const onChange = vi.fn();
     const memory = createMemoryLifecycleExtension({ getHarness: () => harness, getMemoryConfig: () => config, onChange });
-    const worker = createWorkerExtension({ getIdentityDir: () => "/nonexistent", getMemoryConfig: () => config });
+    const worker = workerStubExt(() => config);
     const rTools = createHindsightTools({ getMemoryConfig: () => config, defaultBank: "private" });
     harness = await openMemHarness([worker, memory], sc.models);
     harness.resume();
@@ -2117,10 +2130,12 @@ describe("Shared Memory Isolation, Dual-Bank Probe & Lightweight External Dispat
       agents: async () => [], report: async () => ({ recorded: true }), delegate: async () => ({}), inspect: async () => ({}), memory: memSpy,
     });
     for (const [sub, args] of [
-      ["recall", { query: "t" }], ["search_pages", { query: "t" }], ["read_page", { page_id: "p1" }], ["ingest",
-        { title: "t", content: "c" }], ["reflect", { query: "q" }],
+      ["recall", { query: "t" }], ["search_pages", { query: "t" }], ["read_page", { page_id: "p1" }],
+      ["reflect", { query: "q" }],
     ] as const) await rej(extH({ envId: "local", runId: "r-1", taskId: "T-0023", runEpoch: 1,
       name: `kulo_memory_${sub}`, args }), { code: "external_memory_project_required" });
+    await rej(extH({ envId: "local", runId: "r-1", taskId: "T-0023", runEpoch: 1,
+      name: "kulo_memory_ingest", args: { title: "t", content: "c" } }), { code: "external_memory_readonly" });
     expect(memSpy).not.toHaveBeenCalled();
 
     const rApi = { conversationId: ROOT_CONVERSATION_ID, callId: "c1", now: () => Date.now(), memo: async <T>(_k: string,
@@ -2234,14 +2249,29 @@ describe("Shared Memory Isolation, Dual-Bank Probe & Lightweight External Dispat
     eq([started.type === "run" ? started.run.stagedCwd : undefined, fs.existsSync(j(gReg.scratchRoot, "T-0023/staged"))],
       [undefined, false]);
 
-    const seenSys: string[] = [];
+    const seenReqs: ExternalAgentRequest[] = [];
+    const ext = defaultMockRolesAndClients({ includeReadOnly: true });
+    const roles = Object.fromEntries(
+      Object.entries(ext.roles).map(([id, role]) => [id, { ...role, dispatchPolicy: undefined }]),
+    );
     const fx = await createHubFixture({
       enableLocalEnv: true,
-      config: { memory: makeHindsightConfig("http://127.0.0.1:19999", { knowledgeGuidanceEnabled: true, accessMode: "kulo",
-        routerApiKey: HS_ROUTER, workerApiKey: HS_WORKER }) },
-      respond: (req) => {
-        const sys = extractSystemText(req);
-        return sys.includes("# Worker Mandate") ? (seenSys.push(sys), reportTurn("ok")) : "ack";
+      config: {
+        roles,
+        externalClients: ext.externalClients,
+        memory: makeHindsightConfig("http://127.0.0.1:19999", { knowledgeGuidanceEnabled: true, accessMode: "kulo",
+          routerApiKey: HS_ROUTER, workerApiKey: HS_WORKER }),
+      },
+    });
+    installMockExternalWorker(fx.hub, {
+      onRun: async (run) => {
+        seenReqs.push(run.req);
+        if (run.req.taskTools !== false) {
+          await run.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "ok" });
+        } else {
+          run.emitText("ok");
+        }
+        run.finish("completed");
       },
     });
     const mv = fx.hub.getSettingsView().blocks.memory;
@@ -2250,9 +2280,17 @@ describe("Shared Memory Isolation, Dual-Bank Probe & Lightweight External Dispat
       role: "scout" })).id, "ready");
     await waitForTicketStatus(fx.hub, (await createProjectAndDispatch(fx.hub, j(fx.dir, "repo"), { tag: "sk-gr",
       role: "scout" })).card.id, "ready");
-    is(seenSys.length, 2);
-    expect(seenSys[0]).not.toMatch(/hindsight-knowledge|Shared Project Memory/);
-    eq([seenSys[1]!.includes("hindsight-knowledge"), seenSys[1]!.includes("Shared Project Memory")], [true, true]);
+    is(seenReqs.length, 2);
+    const ugReq = seenReqs[0] as Extract<ExternalAgentRequest, { operation: "run" }>;
+    const grReq = seenReqs[1] as Extract<ExternalAgentRequest, { operation: "run" }>;
+    expect(`${ugReq.developerInstructions ?? ""}\n${ugReq.prompt}`).not.toMatch(/hindsight-knowledge|Shared Project Memory/);
+    has(grReq.developerInstructions ?? "", "Shared Project Memory");
+    eq([
+      ugReq.enabledMcpTools?.includes("kulo_memory_recall") ?? false,
+      grReq.enabledMcpTools?.includes("kulo_memory_recall") ?? false,
+      (await fx.hub.skills.catalog("worker", { capabilities: [], reactWorkspace: false, memoryKnowledgeEnabled: false })).some((s) => s.id === "hindsight-knowledge"),
+      (await fx.hub.skills.catalog("worker", { capabilities: [], reactWorkspace: false, memoryKnowledgeEnabled: true })).some((s) => s.id === "hindsight-knowledge"),
+    ], [false, true, false, true]);
   });
 });
 

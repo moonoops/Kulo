@@ -6,9 +6,10 @@ import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { Harness, ROOT_CONVERSATION_ID, createRegistry, defineExtension, type ConversationId } from "@earendil-works/pi-durable";
 import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import {
-  HISTORICAL_DEFAULT_ROLE_TEXTS as HIST_ROLES, VertexConfigError, areInternalRolesAtDefaults,
-  buildVertexModelBaseUrl, defaultRolePresets, isOfficialVertexBaseUrl, localizeDefaultRolePreset,
-  normalizeVertexConfig, resolveRolePresetFromPool, type IdentityRead, type RolePreset,
+  EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, HISTORICAL_DEFAULT_ROLE_TEXTS as HIST_ROLES,
+  VertexConfigError, areInternalRolesAtDefaults, buildVertexModelBaseUrl, defaultRolePresets,
+  isOfficialVertexBaseUrl, localizeDefaultRolePreset, normalizeVertexConfig, resolveRolePresetFromPool,
+  type IdentityRead, type RolePreset,
 } from "@kulo/protocol";
 import { startKuloHubServer } from "@kulo/hub";
 import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/config.js";
@@ -17,7 +18,10 @@ import { probeOpenAICompatibleGateway } from "../packages/hub/src/models.js";
 import { buildPhilosophyPrompt, createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
 import { DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { VOICE_FALLBACK_INSTRUCTIONS, buildSettingsAssistantPrompt, buildVoiceCallInstructions } from "../packages/hub/src/prompts/surfaces.js";
-import { composeSubagentInstructions, composeWorkerInstructions } from "../packages/hub/src/prompts/worker.js";
+import { arbitrateCapabilities } from "../packages/hub/src/capability-arbitrator.js";
+import {
+  buildExternalAgentPrompt, buildExternalAgentRunRequest, defaultExternalAgentRolePrompt, formatWorkerInitialPrompt,
+} from "../packages/hub/src/prompts/external-agent.js";
 import { KuloProviderManager } from "../packages/hub/src/providers.js";
 import {
   KuloSettingsDoc, applySettingsBlockUpdate, hydrateSettingsFromConfig,
@@ -31,6 +35,7 @@ import {
   collectContextTools, contentText, createHubApiClient, createHubFixture, createScriptedModels,
   reportTurn, sendAndWait, textTurn, toolTurn, waitForTicketStatus, type HubFixtureOptions,
 } from "./helpers/hub-harness.js";
+import { defaultMockExternalClient, defaultMockExternalRole, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { registerCleanup, stubEnv, useTempDir, writeTree } from "./helpers/temp-env.js";
@@ -211,55 +216,99 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     has(JSON.stringify(compReq!.messages[1]), [DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS]);
   });
 
-  it("prunes cross-audience tools on Workers/Subagents & legacy", async () => {
-    let spawned = false;
+  it("prunes cross-audience tools and capabilities on External Workers & scopes", async () => {
+    const extClient = defaultMockExternalClient({ kind: "codex", envId: "local" });
+    const archRole: RolePreset = {
+      ...defaultMockExternalRole({ id: "architect", kind: "codex", envId: "local", clientId: extClient.id, allowSubagents: true }),
+      dispatchPolicy: undefined,
+    };
+    const capturedReqs: Array<{ developerInstructions?: string; prompt?: string; enabledMcpTools?: string[]; skillBundlePaths?: string[] }> = [];
+    const mockWorker = installMockExternalWorker({
+      onRun: async (run) => {
+        capturedReqs.push({
+          developerInstructions: run.req.developerInstructions,
+          prompt: run.req.prompt,
+          enabledMcpTools: run.req.enabledMcpTools,
+          skillBundlePaths: run.req.skillBundlePaths,
+        });
+        await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "Done." });
+        run.finish("completed");
+      },
+    });
     const f = await promptHub({
       enableLocalEnv: true,
-      reply: (req) => {
-        const tools = toolsOf(req);
-        if (tools.includes("kulo_subagent") && !spawned) {
-          spawned = true;
-          return toolTurn("kulo_subagent", {
-            tasks: [{ name: "auth-scout", role: "临时工", goal: "Inspect auth", scope: "packages/protocol only" }],
-          });
-        }
-        return tools.includes("kulo_report") ? reportTurn("Done.") : textTurn("Subagent done.");
-      },
+      config: { roles: { architect: archRole }, externalClients: { [extClient.id]: extClient } },
     });
     const ticket = await f.hub.dispatchTicket({
       commandId: "arch-mandate", title: "Arch", goal: "Verify",
       scope: "packages/protocol and packages/hub", acceptance: "All checks verified", role: "architect",
     });
     await waitForTicketStatus(f.hub, ticket.id, "ready", { timeoutMs: 10_000 });
-    const wReq = f.reqs.find((r) => toolsOf(r).includes("kulo_report"))!;
-    const wS = secsOf(wReq);
-    eq([secOrder(wReq)[0], wS.instructions], ["kulo_worker_mandate", undefined]);
-    ok(Boolean(wS.kulo_skills));
-    has(wS.kulo_worker_mandate, ["All checks verified"]);
-    lacks(wS.kulo_skills, ["genui-cards"]);
-    const wTools = toolsOf(wReq);
-    expect(wTools).toContain("tool_search");
-    const st = (await f.hub.harness.snapshot(KuloStateDoc, ctx))!;
-    const wConv = (await f.hub.harness.conversation(st.tickets[ticket.id]!.workerConversationId as ConversationId, ctx))!;
-    const wAgent = await wConv.agent(ctx);
-    eq(wAgent.deferred.map((t) => t.name), expect.arrayContaining(["kulo_skill_materialize", "kulo_publish_asset"]));
-    const wBad = ["kulo_ui_show", "kulo_ui_update", "kulo_ui_diagram", "kulo_inspect_asset", "kulo_synthesize_speech"];
-    noTools(wTools, wBad);
-    noTools(wAgent.callable.map((t) => t.name), wBad);
-
-    const subReq = f.reqs.find((r) => !toolsOf(r).includes("kulo_report") && Boolean(secsOf(r).kulo_worker_mandate))!;
-    const subM = secsOf(subReq).kulo_worker_mandate;
-    has(subM, ["Subagent Mandate", "Scout", "Sub-task Narrowed Scope: packages/protocol only"]);
-    lacks(subM, ["kulo_subagent", "kulo_report"]);
-    noTools(toolsOf(subReq), [
-      "kulo_report", "kulo_subagent", "kulo_wait",
-      "kulo_ui_show", "kulo_ui_update", "kulo_ui_diagram", "kulo_inspect_asset",
+    expect(mockWorker.spy).toHaveBeenCalled();
+    const wReq = capturedReqs[0]!;
+    has(wReq.developerInstructions ?? "", ["external specialist agent"]);
+    has(wReq.prompt ?? "", ["All checks verified"]);
+    lacks(wReq.developerInstructions ?? "", ["genui-cards", "kulo_ui_show", "kulo_synthesize_speech"]);
+    const wTools = wReq.enabledMcpTools ?? [];
+    expect(wTools).toContain("kulo_task_report");
+    noTools(wTools, [
+      "kulo_ui_show", "kulo_ui_update", "kulo_ui_diagram", "kulo_inspect_asset", "kulo_synthesize_speech",
+      "kulo_dispatch", "kulo_life", "kulo_memory_ingest",
     ]);
-    await wConv.configure({ instructions: "LEGACY_PRE_UPGRADE_MANDATE" }, ctx);
-    const resolved = await wConv.agent(ctx);
-    const sec = resolved.sections.find((s) => s.key === "kulo_worker_mandate")!;
-    const out = await sec.render({ conversationId: wConv.id, agent: resolved, env: undefined, shown: {}, read: f.hub.harness }, ctx);
-    eq(out, undefined);
+
+    const projCaps = arbitrateCapabilities({
+      scope: "worker_project",
+      host: {
+        memoryEnabled: true, allowCollab: true, browserEnabled: true, desktopEnabled: false,
+        androidOnline: false, hasSkills: true, hasConnections: true,
+      },
+      promptCapabilities: { image: true },
+    });
+    expect(projCaps.enabledMcpTools).toEqual(expect.arrayContaining(["kulo_task_context", "kulo_task_report", "kulo_memory_recall", "kulo_collab_call", "kulo_connections"]));
+    eq([projCaps.suppressedReasons.kulo_memory_ingest, projCaps.suppressedReasons.kulo_present], ["tier2_readonly", "worker_with_vision"]);
+    noTools(projCaps.enabledMcpTools, ["kulo_dispatch", "kulo_desktop", "kulo_android", "kulo_memory_ingest"]);
+
+    const ephReadOnlyCaps = arbitrateCapabilities({
+      scope: "worker_ephemeral",
+      host: {
+        memoryEnabled: true, allowCollab: false, browserEnabled: true, desktopEnabled: false,
+        androidOnline: false, hasSkills: false, hasConnections: false,
+      },
+      nativeBrowser: true,
+      posture: "federated_os",
+      nativeWebSearch: true,
+    });
+    eq([
+      ephReadOnlyCaps.suppressedReasons.kulo_memory_recall,
+      ephReadOnlyCaps.suppressedReasons.kulo_collab_call,
+      ephReadOnlyCaps.suppressedReasons.kulo_browser,
+      ephReadOnlyCaps.suppressedReasons.kulo_web,
+    ], ["ephemeral_scope", "collab_disabled", "native_browser", "native_web_search"]);
+
+    const lwRunReq = buildExternalAgentRunRequest({
+      requestId: "lw-1",
+      runEpoch: 1,
+      ticket: {
+        id: "T-LW", commandId: "cmd-lw", title: "Quick read", goal: "Check status", scope: "packages/hub",
+        role: "scout", status: "running", readOnly: true, envId: "local", workspaceDir: "/tmp/kulo/table/T-LW",
+        createdAt: 1, updatedAt: 1, originTopicId: "root", originConversationId: Number(ROOT_CONVERSATION_ID),
+        externalExecution: { binding: { kind: "codex", envId: "local" }, workspaceMode: "read_only", promptMode: "read_only", status: "running", startedAt: 1 },
+      },
+      binding: { kind: "codex", envId: "local" },
+      instructions: "Read only.",
+      workspaceMode: "read_only",
+      cwd: "/tmp/ws",
+      materialized: [],
+      allowSubagents: false,
+      memoryEnabled: true,
+      hasConnections: false,
+      envCapabilities: [EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY],
+      enabledMcpTools: ["kulo_task_context", "kulo_web"],
+    });
+    eq(lwRunReq.taskTools, false);
+    has(lwRunReq.developerInstructions ?? "", ["Read-only mode: delegated task from Kulo"]);
+    lacks(lwRunReq.developerInstructions ?? "", ["kulo_task_report", "kulo_memory_recall", "kulo_living_summary", "kulo_collab_call"]);
+    expect(lwRunReq.enabledMcpTools).toContain("kulo_web");
   });
 
   it("enforces self-ref, bilingual roles, recent-work, V1-V5 migration", () => {
@@ -284,19 +333,37 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     has(TPL_EN["identity-agreement.md"], ["Unified self-reference"]);
 
     const [enR, zhR] = [defaultRolePresets("en"), defaultRolePresets("zh-CN")];
-    const wTk = { id: "T-1", title: "C", goal: "I", scope: "packages/hub", envId: "local", workspaceDir: "/tmp/ws", scratchDir: "/tmp/sc" };
-    has(composeWorkerInstructions(wTk, enR.scout, { roles: enR, language: "zh-CN" }), [
-      "internal thinking/reasoning", "defaulting to Chinese", "侦察员", "专注于快速、高信噪比的代码侦察与事实核查",
-    ]);
-    has(composeWorkerInstructions(wTk, enR.scout, { roles: enR, language: "en" }), [
-      "defaulting to English", "Scout", "Focus on fast, high-signal reconnaissance",
+    const wTk = {
+      id: "T-1", title: "C", goal: "I", scope: "packages/hub", envId: "local", workspaceDir: "/tmp/ws", scratchDir: "/tmp/sc",
+      commandId: "cmd-w", role: "scout", status: "running" as const, readOnly: true, createdAt: 1, updatedAt: 1,
+      originTopicId: "root", originConversationId: Number(ROOT_CONVERSATION_ID),
+      senderSource: { deviceId: "laptop-a", name: "MBA" },
+    };
+    const builtEn = buildExternalAgentPrompt({
+      ticket: wTk,
+      bindingKind: "codex",
+      instructions: defaultExternalAgentRolePrompt("en", enR.scout) ?? enR.scout?.prompt,
+      workspaceMode: "read_only",
+      materialized: [],
+      localEnvId: "local",
+    });
+    has(builtEn.developerInstructions, [
+      "Cross-Device Guard", "MBA", "Workspace Mode: read_only", "external specialist agent",
     ]);
     const cScout: RolePreset = { ...enR.scout!, label: "My Custom Scout", prompt: "Always inspect SQL schemas first." };
-    has(composeWorkerInstructions(wTk, cScout, { roles: enR, language: "zh-CN" }), ["My Custom Scout", "Always inspect SQL schemas first."]);
-    has(composeSubagentInstructions({
-      parentTicket: wTk, subagentId: "s-1", subagentName: "scout-1",
-      rolePreset: enR.scout, roleId: "scout", effectiveReadOnly: true, language: "zh-CN",
-    }), ["internal thinking/reasoning", "侦察员"]);
+    const builtCustom = buildExternalAgentPrompt({
+      ticket: { ...wTk, readOnly: false, projectId: "p1" },
+      bindingKind: "codex",
+      instructions: cScout.prompt,
+      workspaceMode: "staged",
+      materialized: [],
+      allowSubagents: true,
+    });
+    has(builtCustom.developerInstructions, ["Always inspect SQL schemas first.", "staged", "kulo_task_report"]);
+    has(formatWorkerInitialPrompt({
+      ...wTk,
+      externalExecution: { binding: { kind: "codex", envId: "local" }, workspaceMode: "read_only", promptMode: "read_only", status: "running", startedAt: 1 },
+    }), ["Begin executing ticket", "kulo_task_report"]);
     eq(Object.keys(zhR), Object.keys(enR));
     const cCoder = { ...enR.coder!, prompt: "Custom TDD." };
     ok(

@@ -38,12 +38,12 @@ import { WEB_CONNECTION_APPLICATIONS, WebConnectionApplications,
 } from "../packages/hub/src/connection-applications.js";
 import { createConnectionTools, type ConnectionToolController } from "../packages/hub/src/tools-connections.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../packages/hub/src/tools-router.js";
-import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { createTestVault } from "./helpers/domain-fixtures.js";
 import { collectContextTools, createHubFixture, reportTurn, textTurn,
   toolResults, toolResultText, toolTurn, waitForTicketStatus, } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { createDeferred, createGate, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
 type Rec = Record<string, unknown>;
@@ -466,8 +466,8 @@ describe("connection permission tools & extensions", () => {
     const mExt = createOrchestratorToolsExtension(
       { connections: o.ctrl, dispatchTicket } as unknown as OrchestratorController, [] as never, () => ({ enabled: false }) as never,
     );
-    const wExt = createWorkerExtension({ connections: o.ctrl, getIdentityDir: () => "/tmp/id", getMemoryConfig: () => ({ enabled: false }) as never });
-    eq([mExt.tools?.some((t) => t.name === T.dec), wExt.tools?.some((t) => t.name === T.req)], [true, true]);
+    const wTools = createConnectionTools(o.ctrl, "worker");
+    eq([mExt.tools?.some((t) => t.name === T.dec), wTools.some((t) => t.name === T.req)], [true, true]);
     await mExt.tools!.find((t) => t.name === "kulo_dispatch")!.execute(
       { command_id: "d1", title: "部", goal: "部", scope: "用", connection_ids: ["conn-a"] } as never, o.api, BG,
     );
@@ -493,24 +493,41 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
       scan: vi.fn(async () => ({ fingerprint: "SHA256:wf", lines: [] })), trust: vi.fn(async () => {}), execute,
     };
     const mgr = new KuloConnections({ stateDir, vault, executor, applications: apps, platform: "darwin" });
+    const { roles: extRoles, externalClients: extClients } = defaultMockRolesAndClients({ includeReadOnly: true });
+    extRoles.coder = { ...extRoles.coder!, dispatchPolicy: undefined };
+    extRoles.scout = { ...extRoles.scout!, dispatchPolicy: undefined };
     const transcripts: string[] = [];
     let onMain: (c: TranscriptContext) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>> = () => textTurn("ok");
-    let onWorker: (c: TranscriptContext) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>> = () => reportTurn("done");
+    let onWorker: (run: MockExternalRunHelpers) => void | Promise<void> = async (run) => {
+      await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      run.finish("completed");
+    };
     const f = await createHubFixture({
-      prefix: "kwf-", modelId: "wf-m", enableLocalEnv: true, config: { stateDir, maxConcurrentWorkers: 2 },
+      prefix: "kwf-", modelId: "wf-m", enableLocalEnv: true,
+      config: { stateDir, maxConcurrentWorkers: 2, roles: extRoles, externalClients: extClients },
       hubInit: { connectionManager: mgr },
-      respond: async (ctx, call) => {
+      respond: async (ctx) => {
         transcripts.push(js(ctx));
-        return call.role === "orchestrator" ? onMain(ctx) : onWorker(ctx);
+        return onMain(ctx);
       },
     });
+    installMockExternalWorker(f.hub, { onRun: async (run) => { await onWorker(run); } });
     const conn = await mgr.save({ name: "API", kind: "api-key", url: "https://conn.example.test", secrets: { apiKey: CRED } });
     const disp = (commandId: string, extra: Rec = {}) =>
-      f.hub.dispatchTicket({ commandId, title: "t", goal: "g", scope: "s", ...extra } as never);
+      f.hub.dispatchTicket({ role: "coder", commandId, title: "t", goal: "g", scope: "s", ...extra } as never);
     const waitSt = (id: string, st = "ready") => waitForTicketStatus(f.hub, id, st, 12_000);
     const reqOf = async (id: string) => (await mgr.snapshot()).requests.find((r) => r.ticketId === id || r.id === id);
+    const safeCall = async (run: MockExternalRunHelpers, name: string, args: Rec) => {
+      try {
+        const res = await run.callHubTool(f.hub, name, args);
+        transcripts.push(js(res));
+        return { ok: true as const, res };
+      } catch (e) {
+        return { ok: false as const, error: e instanceof Error ? e.message : String(e) };
+      }
+    };
     return {
-      ...f, mgr, execute, apps, conn, transcripts, stateDir, disp, waitSt, reqOf,
+      ...f, mgr, execute, apps, conn, transcripts, stateDir, disp, waitSt, reqOf, safeCall,
       main: (fn: typeof onMain) => { onMain = fn; },
       worker: (fn: typeof onWorker) => { onWorker = fn; },
     };
@@ -522,27 +539,31 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     const app = await f.mgr.submitInput(inp.id, "w", { name: "消息", kind: "app", category: "app", appId: "messages" });
     const acts = getConnectionApplication("messages").actions;
     const [readId, writeId] = [acts.find((a) => a.readOnly && a.id.endsWith("list"))!.id, acts.find((a) => !a.readOnly)!.id];
-    const runW = async (cmd: string, fn: (ctx: TranscriptContext, step: number) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>>, extra?: Rec) => {
-      let step = 0;
-      f.worker((ctx) => fn(ctx, step++));
+    const runW = async (cmd: string, fn: (run: MockExternalRunHelpers) => Promise<void>, extra?: Rec) => {
+      f.worker(fn);
       const tk = await f.disp(cmd, extra);
       await f.waitSt(tk.id);
       return tk;
     };
-    const errs: unknown[] = [];
-    await runW("wf-ro", (ctx, s) => {
-      errs.push(...toolResults(ctx, T.use));
-      if (s === 0) return uTurn(app.id, { operation: "app", action: writeId, params_json: '{"to":"a","text":"b"}' });
-      return s === 1 ? uTurn(app.id, { operation: "app", action: readId, params_json: "{}" }) : reportTurn();
+    const errs: Array<{ ok: boolean; error?: string }> = [];
+    await runW("wf-ro", async (run) => {
+      errs.push(await f.safeCall(run, T.use, { connection_id: app.id, operation: "app", action: writeId, params_json: '{"to":"a","text":"b"}' }));
+      await f.safeCall(run, T.use, { connection_id: app.id, operation: "app", action: readId, params_json: "{}" });
+      await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      run.finish("completed");
     }, { role: "scout", connectionIds: [app.id] });
-    hasEq(errs, oc({ isError: true }));
+    hasEq(errs, oc({ ok: false }));
     is(vi.mocked(f.apps.execute).mock.calls.length, 1);
     const trAll = f.transcripts.join("\n");
     eq([trAll.includes("messages read"), trAll.includes(CRED)], [true, false]);
 
     await f.mgr.processText("请记住我的饮食偏好：不吃芹菜", { requestId: "rf" });
     const info = (await f.mgr.snapshot()).connections.find((c) => c.category === "information")!;
-    await runW("wf-info", (_c, s) => (s === 0 ? uTurn(info.id, { operation: "information", action: "read" }) : reportTurn()), { role: "scout", connectionIds: [info.id] });
+    await runW("wf-info", async (run) => {
+      await f.safeCall(run, T.use, { connection_id: info.id, operation: "information", action: "read" });
+      await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      run.finish("completed");
+    }, { role: "scout", connectionIds: [info.id] });
     has(f.transcripts.join("\n"), "不吃芹菜");
     const prot = await f.mgr.save({ kind: "custom", category: "credential", name: "凭据", secrets: { o: CRED } });
     const moved = await f.mgr.describe({ id: prot.id, expectedRevision: prot.revision, category: "information" });
@@ -553,35 +574,35 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
 
     const t3 = await runW(
       "wf-http",
-      (_c, s) => (s === 0 ? uTurn(f.conn.id, { operation: "http", path: "/s", method: "POST", body: '{"ok":1}', content_type: "application/json" }) : reportTurn()),
+      async (run) => {
+        await f.safeCall(run, T.use, { connection_id: f.conn.id, operation: "http", path: "/s", method: "POST", body: '{"ok":1}', content_type: "application/json" });
+        await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+        run.finish("completed");
+      },
       { connectionIds: [f.conn.id] },
     );
     const d3 = await f.hub.inspectTicketDetail(t3.id);
     eq([
-      f.mgr.hasGrant(t3.id, d3.ticket.runEpoch, f.conn.id), js(d3.transcript).includes(CRED),
+      f.mgr.hasGrant(t3.id, d3.ticket.runEpoch, f.conn.id), js(d3.transcript).includes(CRED), f.transcripts.join("\n").includes(CRED),
       fs.readFileSync(path.join(f.stateDir, "connection-vault.json"), "utf8").includes(CRED),
-    ], [false, false, false]);
+    ], [false, false, false, false]);
 
-    const unErrs: unknown[] = [];
-    let uStep = 0;
-    await runW("wf-un", (ctx) => {
-      if (!collectContextTools(ctx).has(T.use)) return searchT(T.use);
-      unErrs.push(...toolResults(ctx, T.use));
-      return uStep++ === 0 ? uTurn(f.conn.id, { operation: "http", path: "/s" }) : reportTurn();
+    const unErrs: Array<{ ok: boolean; error?: string }> = [];
+    await runW("wf-un", async (run) => {
+      unErrs.push(await f.safeCall(run, T.use, { connection_id: f.conn.id, operation: "http", path: "/s" }));
+      await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      run.finish("completed");
     });
-    hasEq(unErrs, oc({ isError: true }));
+    hasEq(unErrs, oc({ ok: false }));
 
     const [started, gate] = [createDeferred(), createGate()];
-    const revErrs: unknown[] = [];
-    let rStep = 0;
-    f.worker(async (ctx) => {
-      if (rStep++ === 0) {
-        started.resolve();
-        await gate.promise;
-        return uTurn(f.conn.id, { operation: "http", path: "/s" });
-      }
-      revErrs.push(...toolResults(ctx, T.use));
-      return reportTurn();
+    const revErrs: Array<{ ok: boolean; error?: string }> = [];
+    f.worker(async (run) => {
+      started.resolve();
+      await gate.promise;
+      revErrs.push(await f.safeCall(run, T.use, { connection_id: f.conn.id, operation: "http", path: "/s" }));
+      await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      run.finish("completed");
     });
     const t5 = await f.disp("wf-rev", { connectionIds: [f.conn.id] });
     await started.promise;
@@ -591,7 +612,7 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     });
     gate.resolve();
     await f.waitSt(t5.id);
-    hasEq(revErrs, oc({ isError: true }));
+    hasEq(revErrs, oc({ ok: false }));
   });
 
   it.each(["approve", "reject", "grant"] as const)("parks worker, relays & resumes after %s", async (dec) => {
@@ -599,10 +620,22 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     const gate = createGate();
     let [wp, mp] = [0, 0];
     const ok = dec !== "reject";
-    f.worker((ctx) => {
-      if (wp === 0 && !collectContextTools(ctx).has(T.req)) return searchT(T.req);
-      if (wp++ === 0) return toolTurn(T.req, { connection_id: f.conn.id, reason: "查" });
-      return wp === 2 ? uTurn(f.conn.id, { operation: "http", path: "/s" }) : reportTurn();
+    f.worker(async (run) => {
+      if (wp++ === 0) {
+        const snap = await f.hub.harness.snapshot(KuloStateDoc, BG);
+        const tk = snap?.tickets[run.run.taskId];
+        await f.hub.connections.request(
+          { kind: "worker", conversationId: tk?.workerConversationId, ticketId: run.run.taskId, runEpoch: run.run.runEpoch, readOnly: false, isSubagent: false },
+          { connectionId: f.conn.id, reason: "查", requestId: "req-1" },
+          BG,
+        );
+        run.finish("completed");
+        return;
+      }
+      run.emitText("Resumed after connection decision.");
+      if (ok) await f.safeCall(run, T.use, { connection_id: f.conn.id, operation: "http", path: "/s" });
+      await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      run.finish("completed");
     });
     f.main(async (ctx) => {
       if (!ctx.messages.some((m) => m.role === "user" && js(m.content).includes("[KULO_CONNECTION_REQUEST]"))) return textTurn("ok");
@@ -647,8 +680,10 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
       sig = s;
       return new Promise<ConnectionUseResult>((_r, reject) => s?.addEventListener("abort", () => reject(new Error("cancelled")), { once: true }));
     });
-    let step = 0;
-    f.worker(() => (step++ === 0 ? uTurn(f.conn.id, { operation: "http", path: "/slow" }) : reportTurn()));
+    f.worker(async (run) => {
+      await f.safeCall(run, T.use, { connection_id: f.conn.id, operation: "http", path: "/slow" });
+      run.finish("cancelled");
+    });
     const t1 = await f.disp("wf-stop", { connectionIds: [f.conn.id] });
     await waitFor(() => Boolean(sig), 12_000);
     const b1 = (await f.hub.inspectTicketDetail(t1.id)).ticket;
@@ -658,7 +693,16 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
       { kind: "worker", conversationId: b1.workerConversationId, ticketId: t1.id, runEpoch: b1.runEpoch, readOnly: false, isSubagent: false },
       { connectionId: f.conn.id, operation: { kind: "http", path: "/s" } }, BG,
     ), "已失效");
-    f.worker((ctx) => (!collectContextTools(ctx).has(T.req) ? searchT(T.req) : toolTurn(T.req, { connection_id: f.conn.id, reason: "查" })));
+    f.worker(async (run) => {
+      const snap = await f.hub.harness.snapshot(KuloStateDoc, BG);
+      const tk = snap?.tickets[run.run.taskId];
+      await f.hub.connections.request(
+        { kind: "worker", conversationId: tk?.workerConversationId, ticketId: run.run.taskId, runEpoch: run.run.runEpoch, readOnly: false, isSubagent: false },
+        { connectionId: f.conn.id, reason: "查", requestId: "req-stop" },
+        BG,
+      );
+      run.finish("completed");
+    });
     const t2 = await f.disp("wf-sp");
     await f.waitSt(t2.id, "waiting");
     const pend = (await f.reqOf(t2.id))!;

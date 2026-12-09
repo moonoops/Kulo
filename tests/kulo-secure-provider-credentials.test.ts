@@ -8,7 +8,7 @@ import { CONNECTION_APPLICATIONS } from "../packages/hub/src/connection-applicat
 import {
   ConnectionVaultError, LocalConnectionVault, type ConnectionSecretFields, type ConnectionVaultKeyStore,
 } from "../packages/hub/src/connection-vault.js";
-import { composeSubagentInstructions, composeWorkerInstructions } from "../packages/hub/src/prompts/worker.js";
+import { buildExternalAgentPrompt, formatWorkerInitialPrompt } from "../packages/hub/src/prompts/external-agent.js";
 import { SecureCredentialStore } from "../packages/hub/src/secure-provider-credentials.js";
 import {
   createTestVault, makeApiKeyCred as ak, makeOAuthCred as oa, MemoryKeyStore as MemKeys,
@@ -499,15 +499,25 @@ describe("Sensitive text inspection & credential redaction", () => {
         id: "T-1", title: "保存检查", goal: "保存结果。", scope: "保存到草稿箱。",
         envId: "local", workspaceDir: "/tmp/p", scratchDir: "/tmp/s", role: roleId,
         acceptance: "报告。", assignment: "不能获取 SSH 权限；凭据由主模型分配。",
+        externalExecution: {
+          binding: { kind: "codex" as const, envId: "local" },
+          workspaceMode: "staged" as const,
+          promptMode: "staged" as const,
+          status: "starting" as const,
+          startedAt: Date.now(),
+        },
       };
-      const prompts = [
-        composeWorkerInstructions(tk, roles[roleId], { roles, maxSubagentsPerTicket: 4 }),
-        composeSubagentInstructions({
-          parentTicket: tk, subagentId: "a1", subagentName: "c1",
-          rolePreset: roles[roleId], roleId, effectiveReadOnly: Boolean(roles[roleId]?.readOnly),
-        }),
-      ];
-      for (const p of prompts) eq([ins(p).secrets, ins(p).text], [[], p]);
+      const built = buildExternalAgentPrompt({
+        ticket: tk,
+        bindingKind: "codex",
+        instructions: roles[roleId]?.prompt,
+        workspaceMode: roles[roleId]?.readOnly ? "read_only" : "staged",
+        materialized: [],
+        allowSubagents: roles[roleId]?.allowSubagents,
+      });
+      for (const p of [built.developerInstructions, built.userPrompt, built.combinedPrompt, formatWorkerInitialPrompt(tk)]) {
+        eq([ins(p).secrets, ins(p).text], [[], p]);
+      }
     }
 
     mo(ins(`password=${"a".repeat(1_048_576)}`), { text: "[消息过长，敏感内容已隐藏]", secrets: [] });
