@@ -18,6 +18,7 @@ import {
 import { namedDispatchDevices as namedDevs } from "../packages/hub/src/agent-routing.js";
 import { canSwitchEnvDuringRecovery as canSw, detectSenderLocalSignals as hasLocalSig, hasExplicitSenderReference as hasSenderRef, hasWorkerIsolation, resolveComputerEnvBinding, resolveNamedOrContextualEnv as resolveNamed } from "../packages/hub/src/env-routing-policy.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { EnvManager } from "../packages/env/src/bridge.js";
 import { ComputerPreviewService } from "../packages/env/src/computer-preview.js";
 import type { ComputerUseService } from "../packages/env/src/computer-use.js";
@@ -38,12 +39,13 @@ import {
 import { userDisplayEntry } from "../packages/hub/src/hub-chat-pipeline.js";
 import { extractDisplayMessages } from "../packages/hub/src/hub-display-projection.js";
 import { formatWorkerRecoveryMessage as fmtRec } from "../packages/hub/src/prompts/events-and-jobs.js";
-import { composeWorkerInstructions } from "../packages/hub/src/prompts/worker.js";
+import { formatCrossDeviceGuard } from "../packages/hub/src/prompts/external-agent.js";
 import { createAgentConfigurationToolsExtension, type AgentConfigurationToolsOptions } from "../packages/hub/src/tools-agent-configuration.js";
 import { computerUseSessionId, createComputerUseTools, type ComputerUseScope } from "../packages/hub/src/tools-computer-use.js";
 import { ComputerPreviewClient, type PreviewSocket } from "../packages/web/src/features/computer-preview/preview-client.js";
 import { makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js";
 import { allToolResults, createHubFixture, createScriptedModels, lastUserText, reportTurn, toolTurn, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { defaultMockExternalClient, defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectWsClient, listenServer, startEnvAgent, type WsTestClient } from "./helpers/net-ws-harness.js";
 import { createGate, registerCleanup, stubEnv, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
@@ -105,8 +107,9 @@ const mkIntent = (name: string, agentId?: string, kind?: ExternalAgentKind): Age
 });
 
 type ToolAct = { name: string; args: Record<string, unknown> };
+const ALL_KINDS: AgentTaskKind[] = ["coding", "debugging", "review", "architecture", "design", "research", "writing"];
 const dCall = (command_id: string, x: Record<string, unknown> = {}): ToolAct => ({
-  name: "kulo_dispatch", args: { command_id, title: "t", goal: "g", scope: "s", role: "coder", task_kind: "coding", ...x },
+  name: "kulo_dispatch", args: { command_id, title: "t", goal: "g", scope: "s", task_kind: "coding", ...x },
 });
 
 async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: string; maxConcurrentWorkers?: number } = {}) {
@@ -119,9 +122,18 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
   const actions = new Map<string, ToolAct | ToolAct[] | (() => Promise<ToolAct[]>)>();
   const inputs = new Map<string, string>();
   const errs: string[] = [];
+  const initMock = opts.enableLocalEnv ? defaultMockRolesAndClients({ envId: "local", roleId: "ext-local" }) : { roles: {}, externalClients: {} };
+  if (initMock.roles["ext-local"]) {
+    initMock.roles["ext-local"] = { ...initMock.roles["ext-local"], dispatchPolicy: { defaultFor: ALL_KINDS } };
+  }
   const fx = await createHubFixture({
     http: true, enableLocalEnv: opts.enableLocalEnv ?? false,
-    config: { ...(opts.localEnvName ? { localEnvName: opts.localEnvName } : {}), maxConcurrentWorkers: opts.maxConcurrentWorkers ?? 3 },
+    config: {
+      ...(opts.localEnvName ? { localEnvName: opts.localEnvName } : {}),
+      maxConcurrentWorkers: opts.maxConcurrentWorkers ?? 3,
+      roles: initMock.roles,
+      externalClients: initMock.externalClients,
+    },
     orchestrator: async (req: TranscriptContext) => {
       const last = req.messages.at(-1);
       if (last?.role === "toolResult" && last.toolName === "kulo_dispatch" && last.isError) {
@@ -138,8 +150,25 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
       }
       return "ok";
     },
-    worker: () => reportTurn("ok"),
   });
+  installMockExternalWorker(fx.hub, {
+    onRun: async (run) => {
+      await run.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "ok" });
+      run.finish("completed");
+    },
+  });
+  const ensureExternalRole = async (envId: string, roleId = `ext-${envId}`, withDefault = true) => {
+    const view = fx.hub.getSettingsView().blocks.roles;
+    if (view.value[roleId]) return;
+    await fx.hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(KuloSettingsDoc);
+      const client = defaultMockExternalClient({ kind: "codex", envId });
+      doc.externalClients = { ...(doc.externalClients ?? {}), [client.id]: client };
+      const role = defaultMockExternalRole({ id: roleId, kind: "codex", envId, clientId: client.id });
+      doc.roles[roleId] = { ...role, dispatchPolicy: withDefault ? { defaultFor: ALL_KINDS } : undefined };
+    }, ctx);
+    await fx.hub.refreshLiveSettings(ctx);
+  };
   const em = fx.hub.envManager;
   vi.spyOn(em, "createWorkerExecutionEnv").mockImplementation((_i, cwd) => new NodeExecutionEnv({ cwd }));
   vi.spyOn(em, "releaseWorkerExecutionEnv").mockResolvedValue({ cleanupPending: false });
@@ -162,6 +191,7 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
       platform: process.platform, arch: process.arch, rootDir: dev.rootDir, capabilities,
     });
     mo(await c.nextJson(), { type: "hub.registered", envId: dev.deviceId });
+    if (capabilities.includes("worker-isolation")) await ensureExternalRole(dev.deviceId);
     return c;
   };
   const connectChat = async (dev: DevicePeerConfig) => {
@@ -185,7 +215,7 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
     const t = await waitFor(async () => {
       const cur = await byCmd(cmd);
       return cur?.status === "ready" ? cur : undefined;
-    }, 6_000);
+    }, { timeoutMs: 6_000, diagnose: async () => ({ cmd, errs: errs.slice(-3), cur: await byCmd(cmd) }) });
     if (envId) eq(t.envId, envId);
     return t;
   };
@@ -323,7 +353,7 @@ describe("Agent Routing Intent, Resolution & Config", () => {
     eq(ids("用 Mac mini 上的 Codex 修复", ambig, [mkEnv(), mkEnv("office")]), ["codex-main"]);
 
     const esc = ext("用内置 Worker 实现", namedPool);
-    mo(res({ roles: namedPool, intent: esc, requestedRole: "codex-main", taskKind: "coding" }), { role: "coder", source: "explicit" });
+    thr(() => res({ roles: namedPool, intent: esc, requestedRole: "codex-main", taskKind: "coding" }), /内置 Coding Worker 已在 Kulo 0\.2\.0 移除/);
     for (const s of ["换成内置Worker处理", "交由内置 Worker 处理"]) eq(ids(s), ["coder"]);
   });
 
@@ -356,8 +386,8 @@ describe("Agent Routing Intent, Resolution & Config", () => {
     eq(r({ roles: defPool, taskKind: "coding", envId: "office" }).role, "dsh-main");
     rErr({ roles: defPool, taskKind: "coding" }, /同优先级默认/);
     rErr({ roles: defPool }, /任务类型/);
-    mo(r({ roles: defPool, requestedRole: "checker" }), { role: "checker", readOnly: true });
-    mo(r({ requestedRole: "engineer" }), { role: "coder", taskKind: "coding" });
+    rErr({ roles: defPool, requestedRole: "checker" }, /内置 Coding Worker 已在 Kulo 0\.2\.0 移除/);
+    rErr({ requestedRole: "engineer" }, /内置 Coding Worker 已在 Kulo 0\.2\.0 移除/);
 
     const multiP = {
       ...defaultRolePresets(),
@@ -561,10 +591,10 @@ describe("Multi-Device Env Routing Policy", () => {
     has(fmtRec({ ...recBase, deviceLocked: false, envId: "local" }), "Stateless `hub_local` task");
 
     const baseI = { title: "R", goal: "S", scope: "n", workspaceDir: "/tmp/t", senderSource: { deviceId: "laptop-a", name: "MBA" } };
-    const hasG = (id: string, envId: string, envBinding?: "message_named") =>
-      composeWorkerInstructions({ ...baseI, id, envId, ...(envBinding ? { envBinding } : {}) }, undefined).includes("Cross-Device Guard");
-    ok(hasG("T-10", "local"));
-    no(hasG("T-11", "laptop-a"), hasG("T-12", "local", "message_named"));
+    const hasG = (envId: string, envBinding?: "message_named") =>
+      Boolean(formatCrossDeviceGuard({ envId, ...(envBinding ? { envBinding } : {}), senderSource: baseI.senderSource })?.includes("Cross-Device Guard"));
+    ok(hasG("local"));
+    no(hasG("laptop-a"), hasG("local", "message_named"));
 
     for (const [inp, out] of [
       [{ ioregProduct: '"product-name" = <"MacBook Pro (14-inch, M3 Pro)">' }, "MacBook Pro (14-inch, M3 Pro)"],
@@ -636,7 +666,7 @@ describe("Multi-Device Env Routing Policy", () => {
     const laptopEnv = await f.connectEnv(laptop, ["fs", "worker-isolation"]);
     await f.connectEnv(noSandbox, ["fs", "bash"]);
     const chat = await f.connectChat(laptop);
-    const sc = (id: string, x: Record<string, unknown> = {}) => dCall(id, { role: "scout", ...x });
+    const sc = (id: string, x: Record<string, unknown> = {}) => dCall(id, x);
     const run = async (tag: string, call: ToolAct | ToolAct[], reqId: string, text: string, extra?: Record<string, unknown>) => {
       f.actions.set(tag, call);
       await chat.send(reqId, `${tag} ${text}`, extra);
@@ -648,23 +678,23 @@ describe("Multi-Device Env Routing Policy", () => {
 
     await runMatch(
       "[gen]", "c-gen", { target_scope: "hub_local" }, "对比 SQLite WAL 和 Raft", "local",
-      { envBinding: "hub_local", senderSource: { deviceId: laptop.deviceId } },
+      { envBinding: "agent_bound", senderSource: { deviceId: laptop.deviceId } },
     );
-    await runMatch("[desk]", "c-desk", { target_scope: "hub_local" }, "看看桌面上的报销单", laptop.deviceId, { envBinding: "sender_local" });
+    await runMatch("[desk]", "c-desk", { target_scope: "hub_local" }, "看看桌面上的报销单", laptop.deviceId, { envBinding: "agent_bound" });
 
     const up = f.hub.uploads.saveUpload({ name: "q3.md", mimeType: "text/markdown", bytes: Buffer.from("# Q3\n") });
     f.hub.uploads.bindAttachments([up], "conversation:1");
     const phone = mkAnd("phone-1", "Android");
     f.mockEnvs(phone);
-    f.actions.set("[pa]", sc("c-pa", { attachment_ids: [up.id] }));
+    f.actions.set("[pa]", sc("c-pa", { attachment_ids: [up.id], role: "ext-local" }));
     await f.hub.sendUserMessage("[pa] 总结报告", {
       principalId: phone.id, requestId: "r-pa", source: { deviceId: phone.id, name: phone.name, kind: "android" },
     });
-    mo(await f.readyIdle("c-pa", "local"), { executionDomain: "computer", envBinding: "hub_local" });
+    mo(await f.readyIdle("c-pa", "local"), { executionDomain: "computer", envBinding: "agent_bound" });
 
     await rej(
       f.hub.dispatchTicket({ commandId: "no-sb", title: "t", goal: "g", scope: "s", role: "coder", envId: noSandbox.deviceId }),
-      { code: "worker_isolation_unavailable" },
+      { code: "builtin_worker_removed" },
     );
 
     await run(
@@ -672,8 +702,8 @@ describe("Multi-Device Env Routing Policy", () => {
       "r-both", "在 MacMini 和 Macbook 上测试 browser use",
     );
     ok(Boolean(await f.waitReady("c-bm", "local")));
-    mo(await f.waitReady("c-bl", laptop.deviceId), { envBinding: "sender_local" });
-    mo(await f.readyIdle("c-bs", laptop.deviceId), { envBinding: "sender_local" });
+    mo(await f.waitReady("c-bl", laptop.deviceId), { envBinding: "agent_bound" });
+    mo(await f.readyIdle("c-bs", laptop.deviceId), { envBinding: "agent_bound" });
 
     await laptopEnv.close();
     await waitFor(() => !f.hub.envManager.getEnvDescriptor(laptop.deviceId)?.online);
@@ -688,14 +718,14 @@ describe("Multi-Device Env Routing Policy", () => {
     );
 
     for (const [tag, call, reqId, text, errText, extra] of [
-      ["[piv]", sc("c-piv", { env_id: "local" }), "r-piv", "现在检查这台电脑上的日志", "默认在"],
+      ["[piv]", sc("c-piv", { env_id: "local", role: "ext-local" }), "r-piv", "现在检查这台电脑上的日志", "不能改派到绑定其他设备的外部 Agent"],
       ["[gmm]", sc("c-gmm", { goal: "Inspect Macmini.local ~/Library" }), "r-gmm", "查是否还有残留", "未传入目标 env_id"],
       ["[lck]", sc("c-lck", { env_id: laptop.deviceId }), "r-lck", "跑浏览器检查", "当前会话已锁定执行设备", { targetDeviceId: "local" }],
     ] as Array<[string, ToolAct, string, string, string, Record<string, unknown>?]>) {
       await run(tag, call, reqId, text, extra);
       await f.idle();
       eq(await f.byCmd(String(call.args.command_id)), undefined);
-      ok(f.errs.some((e) => e.includes(errText)));
+      has(f.errs, errText);
     }
   });
 
@@ -757,11 +787,11 @@ describe("Multi-Device Env Routing Policy", () => {
       version: 1, controlId: r.controlId, ticketId: r.ticketId, runEpoch: r.runEpoch, quiescent: true,
     }));
     for (const [dev, kind, tag, cmd, msg, match, envId] of [
-      [andPh, "android", "[ph]", "c-ph", "检查手机状态", { executionDomain: "android", workspaceDir: "" }, andPh.id],
+      [andPh, "android", "[ph]", "c-ph", "检查手机状态", { executionDomain: "android", workspaceDir: "", androidDeviceIds: [andPh.id] }, a.deviceId],
       [iphone, "ios", "[ios]", "c-ios", "整理周报", { executionDomain: "computer" }],
       [emptyAnd, "android", "[emp]", "c-emp", "查日志", { executionDomain: "computer" }],
     ] as Array<[EnvNodeDescriptor, "android" | "ios", string, string, string, Record<string, unknown>, string?]>) {
-      f.actions.set(tag, dCall(cmd));
+      f.actions.set(tag, dCall(cmd, { role: `ext-${a.deviceId}`, env_id: a.deviceId }));
       await f.hub.sendUserMessage(`${tag} ${msg}`, {
         principalId: dev.id, requestId: `r-${cmd}`, source: { deviceId: dev.id, name: dev.name, kind },
       });
@@ -771,7 +801,7 @@ describe("Multi-Device Env Routing Policy", () => {
     const pr = (targetDeviceId: string) => f.patchRoot({ targetDeviceId });
     await rej(
       f.hub.dispatchTicket({
-        title: "t", goal: "g", scope: "s", commandId: "ios-and",
+        title: "t", goal: "g", scope: "s", commandId: "ios-and", role: `ext-${a.deviceId}`,
         executionDomain: "android", envId: iphone.id, androidDeviceIds: [iphone.id],
       }),
       { status: 409, code: "android_device_unavailable" },
@@ -1058,6 +1088,7 @@ describe("Computer Use & External Agent Env Routing", () => {
     const [closeMock, stopWsMock] = [vi.fn(async () => {}), vi.fn(async () => false)];
     const mockExtSvc = {
       request: vi.fn(async () => mockDet), close: closeMock, stopProject: async () => false, stopWorkspace: stopWsMock,
+      setStreamDeltaHandler: vi.fn(),
     } as unknown as ExternalAgentService;
     const reconA = await startEnvAgent({
       hubUrl: extH.url, envId: "recon", authToken: "r-t", rootDir: extRoot, reconnect: true, externalAgentService: mockExtSvc,
@@ -1175,15 +1206,27 @@ describe("Computer Handoff, Stream Input & Atomic Stop", () => {
 
   it("stops computer_handoff atomically across card, resolve, steer", async () => {
     let workerRuns = 0;
+    const { roles: hoRoles, externalClients: hoClients } = defaultMockRolesAndClients();
+    hoRoles.coder = { ...hoRoles.coder!, dispatchPolicy: undefined };
     const fx = await createHubFixture({
-      enableLocalEnv: true, orchestrator: "ok",
-      worker: (c) => {
-        if (allToolResults(c, "tool_search").length === 0) {
-          workerRuns += 1;
-          return toolTurn("tool_search", { query: "kulo_computer_handoff", limit: 3 });
-        }
-        return allToolResults(c, "kulo_computer_handoff").length > 0
-          ? "Waiting" : toolTurn("kulo_computer_handoff", { target: "browser", reason: "QR", url: "https://e.test/login" });
+      enableLocalEnv: true, orchestrator: "ok", config: { roles: hoRoles, externalClients: hoClients },
+    });
+    installMockExternalWorker(fx.hub, {
+      onRun: async (run) => {
+        workerRuns += 1;
+        const snap = await fx.hub.harness.snapshot(KuloStateDoc, ctx);
+        const tk = snap?.tickets[run.run.taskId];
+        const rootAgent = await fx.hub.rootConversation.agent(ctx);
+        const handoffTool = rootAgent.extensions.flatMap((e) => e.tools ?? []).find((t) => t.name === "kulo_computer_handoff")!;
+        await handoffTool.execute(
+          { target: "browser", reason: "QR", url: "https://e.test/login" } as never,
+          {
+            conversationId: tk?.workerConversationId, callId: `ho-${run.run.taskId}`,
+            snapshot: async () => snap,
+          } as never,
+          ctx,
+        );
+        run.finish("completed");
       },
     });
     const localEnv = fx.hub.envManager.getEnvDescriptor("local");

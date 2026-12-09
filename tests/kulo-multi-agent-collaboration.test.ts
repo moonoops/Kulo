@@ -4,7 +4,7 @@ import type WebSocket from "ws";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import {
   AssistantEntry, Harness, MemoryStorage, ROOT_CONVERSATION_ID, ToolResultEntry, UserEntry, createRegistry,
-  type Extension,
+  defineExtension, type Extension,
 } from "@earendil-works/pi-durable";
 import {
   decodeSequencedStreamChunk, defaultRolePresets, encodeSequencedStreamChunk, inspectSensitiveText,
@@ -13,11 +13,13 @@ import {
 } from "@kulo/protocol";
 import { KuloEnvAgent, type KuloEnvAgentOptions } from "../packages/env/src/agent.js";
 import { AgentTransportDialer, type AgentTransportTarget } from "../packages/env/src/agent-transport.js";
+import { arbitrateCapabilities } from "../packages/hub/src/capability-arbitrator.js";
+import { createExternalAgentToolHandler } from "../packages/hub/src/external-agent-tools.js";
 import { KuloStateDoc, type KuloDurableState } from "../packages/hub/src/state.js";
 import {
-  KuloSubagentRunner, aggregateTicketSubagentSummaries, buildTicketSubagentViews, clampSubagentTimeoutSeconds,
+  aggregateTicketSubagentSummaries, buildTicketSubagentViews,
   extractCurrentTurnAssistantText, pruneClosedSubagentsInTx, settlePendingSubagentsInTx,
-} from "../packages/hub/src/subagent-runner.js";
+} from "../packages/hub/src/ticket-subagent-compat.js";
 import {
   buildRecentWorkSnapshot, canAccessTaskBoard, formatTaskBoardWorkerContext, readTaskBoard,
   resolveBoardCallerScope, resolveReplyTaskAnchor, searchTaskBoards, writeTaskBoardInTx,
@@ -26,16 +28,15 @@ import { collectReviewPackAssets, validateReviewTargetTicket } from "../packages
 import { createMemoryLifecycleExtension, MemoryContextEntry, MemoryLifecycleDoc } from "../packages/hub/src/memory-lifecycle.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "../packages/hub/src/projects.js";
 import {
-  composeSubagentInstructions, composeWorkerInstructions, createWorkerSections,
-  formatExternalAgentHandoffPrompt, formatWorkerInitialPrompt,
-} from "../packages/hub/src/prompts/worker.js";
+  buildExternalAgentPrompt, formatExternalAgentHandoffPrompt, formatWorkerInitialPrompt,
+} from "../packages/hub/src/prompts/external-agent.js";
 import type { SettingsAssistantState } from "../packages/hub/src/settings-doc.js";
 import { resolveSurfaceTools, type ToolSurfaceRuntimeState } from "../packages/hub/src/tool-surface.js";
 import { createComputerUseTools, type ComputerUseScope } from "../packages/hub/src/tools-computer-use.js";
 import { createConnectionTools, type ConnectionToolController } from "../packages/hub/src/tools-connections.js";
-import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
 import { makeHindsightConfig, makeRolePreset } from "./helpers/domain-fixtures.js";
 import { createHubFixture, createScriptedModels, textTurn } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { createDeferred, registerCleanup, useTempDir, waitFor } from "./helpers/temp-env.js";
 
@@ -145,7 +146,7 @@ function agentFx(opts: Partial<KuloEnvAgentOptions> = {}) {
   const rootDir = useTempDir("kulo-route-");
   const browser = { rootDir: `${rootDir}/b`, available: false, suspend: vi.fn(async () => {}) };
   const computer = { rootDir: `${rootDir}/c`, capabilities: () => [], suspend: vi.fn(async () => {}) };
-  const external = { hasActiveRuns: false, close: vi.fn(async () => {}) };
+  const external = { hasActiveRuns: false, close: vi.fn(async () => {}), setStreamDeltaHandler: vi.fn() };
   const agent = new KuloEnvAgent({
     hubUrl: R1, spkiSHA256: PIN1, envId: ENV_ID, rootDir, heartbeatIdleMs: 0, heartbeatTimeoutMs: 0,
     browserService: browser as never, computerUseService: computer as never, externalAgentService: external as never, ...opts,
@@ -248,43 +249,48 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     Object.assign(state.conversationToSubagent!, { 301: "T-OLD:S-01", 302: "T-NEW:S-01" });
     pruneClosedSubagentsInTx(state, 1);
     eq([subs["T-OLD:S-01"], state.conversationToSubagent!["301"], Boolean(subs["T-NEW:S-01"])], [undefined, undefined, true]);
-    eq([[undefined, true], [undefined, false], [5, true], [9999, false]].map(([s, r]) => clampSubagentTimeoutSeconds(s as number | undefined, r as boolean)), [180, 300, 30, 900]);
     const asst = (id: number, text: string) => ({ kind: AssistantEntry.kind, id, model: [{ role: "assistant", content: [{ type: "text", text }] }] });
     const prev = [{ kind: UserEntry.kind, id: 4, model: [{ role: "user", content: "r2" }] }, asst(3, "OLD")];
     eq([extractCurrentTurnAssistantText(prev), extractCurrentTurnAssistantText([asst(5, "NEW"), ...prev])], ["", "NEW"]);
 
-    const s2 = baseState().state;
-    putT(s2, "T-0001", { status: "running", role: "architect", workerConversationId: 200, scratchDir: undefined });
-    s2.conversationToTicket["200"] = "T-0001";
-    s2.slots.holders = ["T-0001"];
-    let cid = 400;
-    const aborted: number[] = [];
-    const runner = new KuloSubagentRunner({
-      harness: {
-        snapshot: async () => structuredClone(s2),
-        commit: async (fn: (tx: { doc: () => Promise<KuloDurableState> }) => Promise<unknown>) => fn({ doc: async () => s2 }),
-        conversation: async () => undefined,
-        observeConversation: async () => ({ detach() {} }),
-        createConversation: async () => {
-          const id = cid++;
-          return {
-            id, submit: async () => ({ wait: () => new Promise(() => {}) }),
-            abort: async () => void aborted.push(id), waitForIdle: async () => {}, entries: async () => ({ items: [] }),
-          };
-        },
-      } as never,
-      envManager: { createWorkerExecutionEnv: () => ({}), releaseWorkerExecutionEnv: async () => ({ cleanupPending: false }) } as never,
-      isClosed: () => false, getMaxSubagentsPerTicket: () => 4, getDefaultTimeoutOverrideMs: () => 40,
-      getRoles: () => ({ architect: makeRolePreset({ id: "architect", label: "A", allowSubagents: true }), coder: makeRolePreset({ id: "coder", label: "C" }) }),
-      resolveSubagentAgent: () => ({ model: { id: "m", provider: "p" } as never, thinkingLevel: "low" }),
-      buildSubagentTools: () => ({ extensions: [], tools: [] }), syncSubagentConversation: async () => {}, touchParentActivity: () => {},
+    const collabCalls: Array<{ requestId: string; agentId: string; mode?: string }> = [];
+    let activeCollabTicket = mkT("T-0001", {
+      role: "architect", status: "running", readOnly: false, collabDepth: 1, collabAncestors: ["architect"],
+      externalExecution: { binding: { kind: "codex", envId: "local" }, workspaceMode: "staged", promptMode: "staged", allowSubagents: true, status: "running", runId: "run-1", startedAt: 100 },
     });
-    const out = await runner.runSubagents({
-      callerConversationId: 200, tasks: [{ name: "c1", role: "coder", goal: "a" }, { name: "c2", role: "coder", goal: "b" }],
-    }, BG);
-    eq([out[0]!.status, out[1]!.status, aborted.includes(400)], ["timeout", "error", true]);
-    eq([s2.subagents!["T-0001:S-01"]!.state, s2.subagents!["T-0001:S-02"]!.state], ["failed", "stopped"]);
-    eq([out[0]!.summary, out[1]!.summary], [strC("[PARTIAL WRITE WARNING]"), strC("Skipped")]);
+    const collabHandler = createExternalAgentToolHandler({
+      read: async () => ({
+        ticket: activeCollabTicket,
+        role: makeRolePreset({ id: "architect", label: "Architect", allowSubagents: true }),
+        maxSubagents: 4,
+        children: {},
+        memoryEnabled: false,
+      }),
+      agents: async () => [
+        { id: "architect", label: "Architect", whenToUse: "Design", readOnly: false },
+        { id: "scout", label: "Scout", whenToUse: "Inspect", readOnly: true },
+      ],
+      delegate: async () => ({}),
+      collabCall: async (_scope, req) => {
+        collabCalls.push({ requestId: req.requestId, agentId: req.agentId, mode: req.mode });
+        return { taskId: "T-0002", state: "ready", summary: "ok" };
+      },
+      inspect: async () => ({}),
+      report: async () => ({}),
+      redact: (t) => t,
+    });
+    const callScope = { envId: "local", runId: "run-1", taskId: "T-0001", runEpoch: 1 };
+    const okRes = await collabHandler({ ...callScope, name: "kulo_collab_call", args: { request_id: "c-1", agent_id: "scout", goal: "Check auth", mode: "sync_wait" } });
+    eq([okRes, collabCalls], [{ taskId: "T-0002", state: "ready", summary: "ok" }, [{ requestId: "c-1", agentId: "scout", mode: "sync" }]]);
+    await rejT(
+      collabHandler({ ...callScope, name: "kulo_collab_call", args: { request_id: "c-2", agent_id: "architect", goal: "Loop" } }),
+      /协作环路|cycle/i,
+    );
+    activeCollabTicket = mkT("T-0001", { ...activeCollabTicket, collabDepth: 2 });
+    await rejT(
+      collabHandler({ ...callScope, name: "kulo_collab_call", args: { request_id: "c-3", agent_id: "scout", goal: "Too deep" } }),
+      /深度上限|depth/i,
+    );
   });
 
   it("enforces Task Board idempotency, path separation, isolation, recent-work & review", async () => {
@@ -361,7 +367,14 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     chk(assetTxt("summary.md"), [], ["SECRET_VAL"]);
     chk(assetTxt("changes.patch"), ["+new [REDACTED]"]);
 
-    const hf = (await createHubFixture({ prefix: "kulo-collab-", modelId: "gpt-4o", enableLocalEnv: true, fallback: textTurn("done") })).hub;
+    const { roles: mockRoles, externalClients: mockClients } = defaultMockRolesAndClients({ includeReadOnly: true });
+    mockRoles.coder = { ...mockRoles.coder!, dispatchPolicy: undefined };
+    mockRoles.scout = { ...mockRoles.scout!, dispatchPolicy: undefined };
+    const hf = (await createHubFixture({
+      prefix: "kulo-collab-", modelId: "gpt-4o", enableLocalEnv: true, fallback: textTurn("done"),
+      config: { roles: mockRoles, externalClients: mockClients },
+    })).hub;
+    installMockExternalWorker(hf);
     await hf.harness.commit(async (tx) => {
       const s = await tx.doc(KuloStateDoc);
       s.nextTicketNumber = 2;
@@ -381,42 +394,41 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
 });
 
 describe("worker & subagent templates and Hindsight recall timeout", () => {
-  it("keeps mandate identical, enforces subagent fences, budgets/escapes prompts & redacts cleanly", async () => {
+  it("keeps external prompt guarantees, capability fences, budgets/escapes & redacts cleanly", async () => {
     const roles = defaultRolePresets("en");
     const cuExec = async () => ({ tool: "browser" as const, action: "status", ok: true });
     const cuHandoff = async () => ({ requestId: "r1", expiresAt: Date.now() + 60_000 });
-    const workerExt = createWorkerExtension({
-      getIdentityDir: () => "/nonexistent", getMemoryConfig: () => ({ enabled: false }) as never, getRoles: () => roles,
-      computerUse: {
-        scope: async () => ({ ticketId: T42, conversationId: 1, runEpoch: 1, envId: "local", readOnly: false, assertActive: async () => {} }),
-        execute: cuExec, requestHandoff: cuHandoff,
+    const workerCaps = arbitrateCapabilities({
+      scope: "worker_project",
+      host: {
+        memoryEnabled: true, allowCollab: true, browserEnabled: true, desktopEnabled: false,
+        androidOnline: false, hasSkills: true, hasConnections: true,
       },
-      hostActions: { inspect: async () => ({}), run: async () => ({}), decide: async () => ({}) },
+      promptCapabilities: { image: true },
     });
+    expect(workerCaps.enabledMcpTools).toEqual(expect.arrayContaining([
+      "kulo_task_context", "kulo_task_report", "kulo_memory_recall", "kulo_collab_call", "kulo_connections", "kulo_connection_use",
+    ]));
+    noTools: {
+      for (const bad of ["kulo_desktop", "kulo_memory_ingest", "kulo_present", "kulo_dispatch"]) {
+        expect(workerCaps.enabledMcpTools).not.toContain(bad);
+      }
+      break noTools;
+    }
+    const noCollabCaps = arbitrateCapabilities({
+      scope: "worker_ephemeral",
+      host: {
+        memoryEnabled: false, allowCollab: false, browserEnabled: false, desktopEnabled: false,
+        androidOnline: false, hasSkills: false, hasConnections: false,
+      },
+    });
+    eq([noCollabCaps.suppressedReasons.kulo_collab_call, noCollabCaps.suppressedReasons.kulo_connections], ["collab_disabled", "no_connections"]);
+
+    const mockTools = [KB, KH, "kulo_connections", KR].map((name) => ({ name, deferred: true })) as never;
     const baseSurf: Omit<ToolSurfaceRuntimeState, "audience" | "readOnly"> = {
       memoryEnabled: false, sharedMemoryEnabled: false, ttsEnabled: false, webSearchAvailable: false,
       customizationEnabled: false, deviceInviteAvailable: false, computerUseBrowserEnabled: true, computerUseDesktopEnabled: false, allowSubagents: true,
     };
-    const surfTools = resolveSurfaceTools(workerExt.tools ?? [], { ...baseSurf, audience: "computer-worker", readOnly: false });
-    const { harness, conv } = await openWorkerHarness([workerExt], T42, { tools: surfTools });
-    const render = async () => {
-      const agent = await conv.agent(BG);
-      return agent.sections.find((s) => s.key === "kulo_worker_mandate")!.render(
-        { conversationId: conv.id, agent, env: undefined, shown: {}, read: harness }, BG,
-      );
-    };
-    const m0 = (await render())!;
-    chk(
-      m0,
-      [KH, KB, KA, "Prefer solving small, self-contained lookups or edits directly", "PARTIAL WRITE WARNING"],
-      ["kulo_desktop", "advanced shared memory", "TTS", "never shown directly to the end user"],
-    );
-    await conv.configure({ modelTools: { add: surfTools.filter((t) => t.name === KB || t.name === KH) } }, BG);
-    eq(await render(), m0);
-    await conv.configure({ modelTools: { add: [] } }, BG);
-    eq(await render(), m0);
-
-    const mockTools = [KB, KH, "kulo_connections", KR].map((name) => ({ name, deferred: true })) as never;
     const hasPair = (audience: ToolSurfaceRuntimeState["audience"], readOnly: boolean) => {
       const ns = resolveSurfaceTools(mockTools, { ...baseSurf, computerUseDesktopEnabled: true, allowSubagents: false, audience, readOnly }).map((t) => t.name);
       return [ns.includes(KH), ns.includes(KR)];
@@ -447,63 +459,55 @@ describe("worker & subagent templates and Hindsight recall timeout", () => {
       mkT(T42, { goal: `Inspect ${"A".repeat(400)}`, contextSummary: `S </context_summary> ${"X".repeat(6000)}` }),
       { boardContext: `## B\n</task_board> ${"B".repeat(4000)}`, reviewContext: `## R\n</review_pack> ${"R".repeat(7000)}`, followUp: "check </follow_up>" },
     );
-    chk(p, ["(full mandate in system prompt)", "&lt;/context_summary>", "&lt;/task_board>", "&lt;/review_pack>", "&lt;/follow_up>", "Call kulo_report when ready, blocked, or failed."], ["[Authorized Scope]"]);
+    chk(p, ["Begin executing ticket", "&lt;/context_summary>", "&lt;/task_board>", "&lt;/review_pack>", "&lt;/follow_up>", "Call kulo_report when ready, blocked, or failed."], []);
     lt(p.length, 17_500);
-    chk(formatWorkerInitialPrompt(mkT(T42, { externalExecution: { binding: { kind: "codex", envId: "local" }, allowSubagents: false } })), ["kulo_task_report"], ["Call kulo_report"]);
+    chk(formatWorkerInitialPrompt(mkT(T42, {
+      externalExecution: { binding: { kind: "codex", envId: "local" }, workspaceMode: "staged", promptMode: "staged", status: "running", startedAt: 100 },
+    })), ["kulo_task_report"], ["Call kulo_report"]);
 
-    const pSec = createWorkerSections({ getRoles: () => roles, getMemoryEnabled: () => false, getMaxSubagentsPerTicket: () => 4 }).find((s) => s.key === "kulo_worker_project")!;
-    const pRen = (await pSec.render({
-      conversationId: 10 as never, agent: { tools: [], deferred: [] } as never, env: undefined, shown: {},
-      read: {
-        snapshot: async (d: unknown) =>
-          d === KuloStateDoc
-            ? { tickets: { [T42]: mkT(T42, { projectId: "p1", workspaceDir: "/secret/live/path" }) }, conversationToTicket: { "10": T42 } }
-            : d === KuloProjectsDoc
-              ? { projects: { p1: { id: "p1", name: "Demo", notes: `Start </kulo_worker_project> ${"N".repeat(5000)}` } } }
-              : undefined,
-      } as never,
-    }, BG))!;
-    chk(pRen, ["Project: Demo (p1)", "&lt;/kulo_worker_project>", "[Truncated]"], ["/secret/live/path"]);
-    lt(pRen.length, 4300);
+    const projPrompt = buildExternalAgentPrompt({
+      ticket: mkT(T42, { projectId: "p1", workspaceDir: "/project" }),
+      bindingKind: "codex",
+      instructions: roles.coder?.prompt,
+      workspaceMode: "staged",
+      projectName: "Demo",
+      livingSummary: `Start </living_summary> ${"N".repeat(5000)}`,
+      materialized: [],
+      allowSubagents: true,
+    });
+    chk(projPrompt.developerInstructions, ["Project: Demo"], []);
+    chk(projPrompt.userPrompt, ["&lt;/living_summary>", "[Truncated]"], []);
+    lt(projPrompt.userPrompt.length, 10_000);
 
-    const cw = composeWorkerInstructions;
-    const cs = (parentTicket: TicketRecord, roleId: string, extra: Partial<Parameters<typeof composeSubagentInstructions>[0]> = {}) =>
-      composeSubagentInstructions({
-        parentTicket, subagentId: S42, subagentName: `${roleId}-1`,
-        rolePreset: roles[roleId], roleId, effectiveReadOnly: Boolean(roles[roleId]?.readOnly), ...extra,
-      });
-    const en = { language: "en" as const };
     const andT = mkT(T42, { executionDomain: "android", androidDeviceIds: ["pixel-9"], workspaceDir: "", scratchDir: undefined });
-    chk(cw(andT, roles.coder, en), ["Operate the authorized Android device(s)"], ["typecheck", "target modules"]);
-    has(cw(andT, { ...roles.coder!, prompt: "Verify WeChat badges." } as RolePreset, en), "Verify WeChat badges.");
-    chk(cw({ ...andT, readOnly: true }, roles.scout, en), [], ["android_open", "android_tap", "android_handoff"]);
-    chk(cs(andT, "coder", { ...en, subagentName: "p1", effectiveReadOnly: false }), [], ["typecheck", "android_handoff"]);
-    chk(cw(mkT(T42, { readOnly: true }), roles.checker, {
-      ...en, memoryEnabled: false,
-      enabledTools: new Set(["read", "bash", KA, "kulo_synthesize_speech", "kulo_media_export", KH]),
-    }), ["action='inspect'"], ["one `run` call", KH, "TTS", "export", "advanced shared memory"]);
-    chk(cs(mkT(T42, { senderSource: { deviceId: "mbp", name: "MacBook Pro" } }), "scout", {
-      ...en, effectiveReadOnly: true, memoryEnabled: false, localEnvId: "local",
-      enabledTools: new Set(["read", "bash", KA, KB, KH, KR]),
-    }), ["Cross-Device Guard", "MacBook Pro", "Never fabricate uninspected file contents", "$KULO_HOST_HOME", KA, KB],
-      [KH, KR, "kulo_report", "kulo_subagent"]);
+    const andPrompt = buildExternalAgentPrompt({
+      ticket: andT, bindingKind: "codex", instructions: "Verify WeChat badges.", workspaceMode: "direct", materialized: [],
+    });
+    chk(andPrompt.developerInstructions, ["Authorized Android Device(s)", "pixel-9", "Verify WeChat badges."], []);
+    const roAndPrompt = buildExternalAgentPrompt({
+      ticket: { ...andT, readOnly: true }, bindingKind: "codex", instructions: roles.scout?.prompt, workspaceMode: "read_only", materialized: [],
+    });
+    chk(roAndPrompt.developerInstructions, ["read-only"], ["kulo_collab_call"]);
 
-    const allTools = new Set([
-      "read", "write", "edit", "bash", "tool_search", KA, KB, "kulo_desktop", KH,
-      "kulo_generate_image", "kulo_synthesize_speech", "kulo_media_export", "kulo_connections",
-      "kulo_connection_use", KR, "kulo_publish_asset", "kulo_skill_materialize", "hindsight_recall", "hindsight_search_pages",
-    ]);
+    const crossDev = buildExternalAgentPrompt({
+      ticket: mkT(T42, { senderSource: { deviceId: "mbp", name: "MacBook Pro" }, readOnly: true }),
+      bindingKind: "codex", instructions: roles.scout?.prompt, workspaceMode: "read_only",
+      materialized: [], localEnvId: "local", memoryEnabled: false, allowSubagents: false,
+    });
+    chk(crossDev.developerInstructions, ["Cross-Device Guard", "MacBook Pro", "Workspace Mode: read_only"], ["kulo_collab_call", "kulo_memory_recall"]);
+
     const sensT = mkT(T42, {
       title: "保存检查记录", goal: "检查项目。",
       assignment: "不能通过文件搜索获取其他账号的 SSH 权限；凭据由主模型分配。",
       senderSource: { deviceId: "l1", name: "MacBook" },
     });
-    for (const [roleId, preset] of Object.entries(roles)) {
-      for (const prompt of [
-        cw(sensT, preset, { roles, memoryEnabled: true, maxSubagentsPerTicket: 4, enabledTools: allTools }),
-        cs(sensT, roleId, { rolePreset: preset, memoryEnabled: true, enabledTools: allTools }),
-      ]) {
-        const ins = inspectSensitiveText(prompt);
+    for (const preset of Object.values(roles)) {
+      for (const mode of ["staged", "direct", "read_only"] as const) {
+        const built = buildExternalAgentPrompt({
+          ticket: sensT, bindingKind: "codex", instructions: preset.prompt, workspaceMode: mode,
+          materialized: [], allowSubagents: preset.allowSubagents, memoryEnabled: true, hasConnections: true,
+        });
+        const ins = inspectSensitiveText(built.combinedPrompt);
         eq([ins.secrets, ins.customCredential], [[], undefined]);
       }
     }
@@ -538,7 +542,7 @@ describe("worker & subagent templates and Hindsight recall timeout", () => {
     const sc = createScriptedModels({ modelId: "m", fallback: [textTurn("t1"), textTurn("t2"), textTurn("e2")] });
     let harness!: Harness;
     const mem = createMemoryLifecycleExtension({ getHarness: () => harness, getMemoryConfig: () => config, recallTimeoutMs: 250 });
-    const worker = createWorkerExtension({ getIdentityDir: () => "/nonexistent", getMemoryConfig: () => config });
+    const worker = defineExtension({ name: "test-worker-stub", tools: [] });
     const opened = await openWorkerHarness([worker, mem], "T-TIMEOUT", { models: sc.models, patch: { projectId: "p1", runEpoch: 1 } });
     harness = opened.harness;
     const { conv } = opened;

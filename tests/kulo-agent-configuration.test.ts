@@ -26,7 +26,7 @@ import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/conf
 import { extractDisplayMessages, extractLiveState } from "../packages/hub/src/hub.js";
 import { createOpenAIModelEntry } from "../packages/hub/src/models.js";
 import { buildPhilosophyPrompt, buildSettingsPhilosophyPrompt, createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
-import { buildComputerWorkerCraftSection } from "../packages/hub/src/prompts/worker.js";
+import { buildExternalAgentPrompt } from "../packages/hub/src/prompts/external-agent.js";
 import { KuloProviderManager } from "../packages/hub/src/providers.js";
 import { SettingsAssistant, SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
@@ -37,8 +37,9 @@ import {
   extractSafeHostname, finalizeToolActionMeta as finMeta, normalizeToolActionName,
   resolveSettingsPreloadedTools, resolveSurfaceTools, type ToolSurfaceRuntimeState,
 } from "../packages/hub/src/tool-surface.js";
+import { createAndroidTools } from "../packages/hub/src/tools-android.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../packages/hub/src/tools-router.js";
-import { createWebFetchTool } from "../packages/hub/src/tools-worker.js";
+import { createWebFetchTool } from "../packages/hub/src/web-fetch-tool.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { makeEnvDescriptor, makeHindsightConfig, makeRolePreset, makeTopicSummary } from "./helpers/domain-fixtures.js";
 import {
@@ -46,6 +47,7 @@ import {
   createScriptedModels, reportTurn, sendAndWait, textTurn, toolResults, toolTurn,
   waitForTicketStatus, waitForTopicSettled,
 } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createGate, registerCleanup, stubEnv, TINY_PNG, useTempDir, waitFor } from "./helpers/temp-env.js";
 
 type Rec = Record<string, unknown>;
@@ -507,10 +509,10 @@ describe("Hub Agent assignment", () => {
     const ordPrompts = ["普通任务：整理说明。", "介绍：\n> 让 Codex 修复\n\n```text\n让 Codex 修改\n```", "请解释 `codex app-server` 命令。"];
     const fo = await hubFixture({ plans: ordPrompts.map((_, i) => ({ needle: `ord${i}`, steps: [act(`ord-${i}`, "writing")] })) });
     await runSeq(ordPrompts, async (content, i) => {
-      const list = await fo.sendReady(`[ord${i}] ${content}`, `ord-${i}`, i + 1);
-      eq([list[i]?.role, list[i]?.externalExecution, fo.runCalls().length], ["coder", undefined, 0]);
+      await fo.send(`[ord${i}] ${content}`, { requestId: `ord-${i}` });
+      await fo.expectRejected(i + 1, /内置 Coding Worker 已在 Kulo 0\.2\.0 移除|外部智能体/);
     });
-    expect(fo.execution).toHaveBeenCalled();
+    eq(fo.runCalls().length, 0);
   });
 
   it.each([
@@ -621,12 +623,12 @@ describe("Hub Agent assignment", () => {
     await fr.configureAgent(CX, pol(["review"]));
     rel2.resolve();
     await waitFor(() => toolRes(fr.routerContexts).length === 1);
-    expect(js(toolRes(fr.routerContexts))).toMatch(/派单期间|承接范围.*改变|配置.*改变|重新指派/);
+    expect(js(toolRes(fr.routerContexts))).toMatch(/派单期间|承接范围.*改变|配置.*改变|重新指派|内置 Coding Worker 已在 Kulo 0\.2\.0 移除/);
     eq(await fr.tickets(), []);
 
     const held = new Set<ExternalAgentKind>([CX]);
     const fc = await hubFixture({
-      holdNative: held, roles: { [CX]: cx({ allowSubagents: true }), [CC]: cc() },
+      maxConcurrentWorkers: 1, holdNative: held, roles: { [CX]: cx({ allowSubagents: true }), [CC]: cc() },
       plans: [{ needle: "collab", steps: [act("cp")] }],
     });
     await fc.send("[collab] 让 Codex 改。", { requestId: "collab" });
@@ -635,7 +637,7 @@ describe("Hub Agent assignment", () => {
     mo(await fc.taskTool(pRun, "kulo_request_collaboration", { request_id: "ch1", agent_id: CC, goal: "Review" }), { requiresParentYield: true });
     held.clear();
     const ct = await fc.ready(2);
-    mo(ct.find((t) => t.parentTicketId === pRun.taskId), { role: CC, readOnly: false, agentAssignment: { agentId: CC, source: "manual" } });
+    mo(ct.find((t) => t.parentTicketId === pRun.taskId), { role: CC, agentAssignment: { agentId: CC, source: "manual" } });
     eq(fc.runCalls().map(([, r]) => r.binding.kind), [CX, CC]);
 
     const fdev = await hubFixture({
@@ -646,9 +648,17 @@ describe("Hub Agent assignment", () => {
     await fdev.expectRejected(1, /codex|computer-a|绑定.*设备|agent.*device/i);
     await fdev.idle();
     await fdev.send("[udev] 在选定设备改代码。", { requestId: "udev", targetDeviceId: CB });
-    const [dt] = await fdev.ready(1);
-    eq([dt?.role, dt?.envId, fdev.runCalls().length], ["coder", CB, 0]);
-    ok(fdev.execution.mock.calls.every(([e]) => e === CB));
+    await fdev.expectRejected(2, /内置 Coding Worker 已在 Kulo 0\.2\.0 移除|外部智能体/);
+    eq(fdev.runCalls().length, 0);
+
+    const cbExtRole = extRole("c2", CX, { external: { kind: CX, envId: CB, verifiedAt: 1_700_000_000_000 }, ...pol(["coding"]) });
+    const fdevCb = await hubFixture({
+      workerEnvIds: [CA, CB], roles: { c2: cbExtRole },
+      plans: [{ needle: "udev-cb", steps: [act("d-cb", "coding", { env_id: CB })] }],
+    });
+    await fdevCb.send("[udev-cb] 在选定设备改代码。", { requestId: "udev-cb", targetDeviceId: CB });
+    const [dt] = await fdevCb.ready(1);
+    eq([dt?.role, dt?.envId], ["c2", CB]);
   });
 });
 
@@ -805,17 +815,19 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
   });
 
   it("synchronizes live settings across Chat, Settings Assistant, Workers, and Lark/notif guard", async () => {
-    const [seenMain, seenSet, seenWork]: string[][][] = [[], [], []];
-    let [phase, wRuns] = [0, 0];
+    const [seenMain, seenSet]: string[][][] = [[], []];
+    const extReqs: Array<{ taskId: string; enabledMcpTools?: string[]; developerInstructions?: string }> = [];
+    let [phase, dispPaused] = [0, false];
+    const { roles: mockRoles, externalClients: mockClients } = defaultMockRolesAndClients();
+    mockRoles.coder = { ...mockRoles.coder!, dispatchPolicy: undefined };
     const fx = await createHubFixture({
       provider: "surf-t", modelId: "m1", withTitleRouter: true, enableLocalEnv: true,
-      config: { memory: makeHindsightConfig("http://127.0.0.1:19999", { enabled: false, accessMode: "kulo" }) },
+      config: {
+        roles: mockRoles, externalClients: mockClients,
+        memory: makeHindsightConfig("http://127.0.0.1:19999", { enabled: false, accessMode: "kulo" }),
+      },
       respond: (req) => {
         const offered = [...collectContextTools(req)];
-        if (offered.includes("kulo_report")) {
-          seenWork.push(offered);
-          return ++wRuns === 1 ? toolTurn("kulo_wait", { reason: "user", detail: "wait" }) : reportTurn("ok");
-        }
         if (offered.includes("kulo_connection_prepare")) {
           seenSet.push(offered);
           return toolResults(req, "kulo_skill_read").length ? textTurn("read-genui") : toolTurn("kulo_skill_read", { id: "genui-cards" });
@@ -831,7 +843,26 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
       },
     });
     const { hub } = fx;
+    installMockExternalWorker(hub, {
+      onRun: async (run) => {
+        extReqs.push({
+          taskId: run.run.taskId,
+          enabledMcpTools: run.req.enabledMcpTools,
+          developerInstructions: run.req.developerInstructions,
+        });
+        if (!dispPaused && run.req.projectId) {
+          dispPaused = true;
+          await run.callHubTool(hub, "kulo_task_report", { state: "blocked", summary: "wait", question: "go?" });
+          run.finish("completed");
+          return;
+        }
+        run.emitText("Done.");
+        await run.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok" });
+        run.finish("completed");
+      },
+    });
     await sendAndWait(hub, "cap 5");
+    await hub.memoryRuntime.builtinMemory.setEnabled(false, 1, BG);
     is(hub.getSettingsView().blocks.executor.value.maxSubagentsPerTicket, 5);
     hasNone(seenMain[0], ["hindsight_recall", "kulo_settings_read"]);
 
@@ -849,24 +880,29 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
     });
     no(seenSet[0].includes("kulo_device_invite"));
 
-    const { card: disp } = await createProjectAndDispatch(hub, j(fx.dir, "proj"), { tag: "sync" });
+    const { card: disp } = await createProjectAndDispatch(hub, j(fx.dir, "proj"), { tag: "sync", role: "coder" });
     const ug = await hub.dispatchTicket({ commandId: "w-ug", title: "U", goal: "w", scope: "r", role: "coder", executeAt: "2099-01-01T00:00:00Z" });
     await Promise.all([waitForTicketStatus(hub, disp.id, "waiting"), waitForTicketStatus(hub, ug.id, "waiting")]);
-    no(seenWork[0].includes("hindsight_recall"));
+    no((extReqs[0]?.enabledMcpTools ?? []).includes("kulo_memory_recall"));
 
     const mv = hub.getSettingsView().blocks.memory;
     await hub.updateSettingsBlock("memory", mv.revision, { ...mv.value, enabled: true });
-    const st = (await hub.harness.snapshot(KuloStateDoc, BG))!;
     const allNames = async (cid: ConversationId) => {
       const a = await (await hub.harness.conversation(cid, BG))!.agent(BG);
       return [...a.tools, ...a.deferred].map((t) => t.name);
     };
     const sDoc = await hub.harness.snapshot(SettingsAssistantDoc, BG);
-    eq([
-      (await allNames(st.tickets[disp.id]!.workerConversationId as ConversationId)).includes("hindsight_recall"),
-      (await allNames(st.tickets[ug.id]!.workerConversationId as ConversationId)).includes("hindsight_recall"),
-      (await allNames(sDoc!.conversationId as ConversationId)).includes("hindsight_recall"),
-    ], [true, false, true]);
+    ok((await allNames(sDoc!.conversationId as ConversationId)).includes("hindsight_recall"));
+
+    const projDir2 = j(fx.dir, "proj2");
+    fs.mkdirSync(projDir2, { recursive: true });
+    const proj = await hub.projects.create({ commandId: "p-mem2", name: "Proj-mem2", deviceId: "local", workspaceDir: projDir2 });
+    const disp2 = await hub.dispatchTicket({ commandId: "w-p2", title: "P2", goal: "g", scope: "s", role: "coder", projectId: proj.id });
+    const stand2 = await hub.dispatchTicket({ commandId: "w-s2", title: "S2", goal: "g", scope: "s", role: "coder" });
+    await Promise.all([waitForTicketStatus(hub, disp2.id, "ready"), waitForTicketStatus(hub, stand2.id, "ready")]);
+    const p2Req = extReqs.find((r) => r.taskId === disp2.id)!;
+    const s2Req = extReqs.find((r) => r.taskId === stand2.id)!;
+    eq([(p2Req.enabledMcpTools ?? []).includes("kulo_memory_recall"), (s2Req.enabledMcpTools ?? []).includes("kulo_memory_recall")], [true, false]);
 
     await hub.steerTicket({ commandId: "w-res", ticketId: disp.id, text: "go" });
     await waitForTicketStatus(hub, disp.id, "ready");
@@ -885,22 +921,22 @@ describe("Tool Search Bilingual Recall, Event Injection & Compaction Pruning", (
 
     let phase = 0;
     const seen: string[][] = [];
+    const { roles: recRoles, externalClients: recClients } = defaultMockRolesAndClients();
+    recRoles.coder = { ...recRoles.coder!, dispatchPolicy: undefined };
     const { hub } = await createHubFixture({
       provider: "rec-t", modelId: "m1", withTitleRouter: true, enableLocalEnv: true,
       config: {
+        roles: recRoles, externalClients: recClients,
         customization: { repoRoot: useTempDir("kulo-rc-") } as never,
         memory: makeHindsightConfig("http://127.0.0.1:19999", { accessMode: "kulo" }),
         model: { compaction: { enabled: true, reserveTokens: 256, keepRecentTokens: 120, backgroundTokens: 50_000 } },
       },
       respond: (req: TranscriptContext) => {
-        const offered = [...collectContextTools(req)];
-        if (offered.includes("kulo_wait")) {
-          return toolTurn("kulo_wait", { reason: "user", detail: "inspect" });
-        }
-        seen.push(offered);
+        seen.push([...collectContextTools(req)]);
         return ++phase === 1 ? toolTurn("tool_search", { query: "深色模式 外观", limit: 2 }) : textTurn(`P${phase} ${"padding content. ".repeat(80)}`);
       },
     });
+    installMockExternalWorker(hub);
     vi.spyOn(hub.voice, "snapshot").mockResolvedValue({
       asr: { enabled: false, status: "not_installed" },
       tts: { enabled: true, provider: "openai", model: "tts-1", voice: "alloy", hasCredential: true },
@@ -942,11 +978,16 @@ describe("Tool Search Bilingual Recall, Event Injection & Compaction Pruning", (
     vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => [...oList(), phone]);
     vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => (id === "phone-recall" ? phone : oGet(id)));
 
+    const androidPool = createAndroidTools({
+      hubId: () => hub.hubId,
+      scope: async () => ({ ticketId: "T-AND", conversationId: 1, runEpoch: 1, deviceIds: ["phone-recall"], readOnly: false, assertActive: async () => {} }),
+      execute: async () => ({ version: 1, controlId: "c1", ticketId: "T-AND", runEpoch: 1, quiescent: true }),
+    }).filter((t) => t.deferred);
+    await score("and", androidPool as typeof orchPool, AND_BENCH);
     const tk = await hub.dispatchTicket({
       commandId: "and-pool", title: "A", goal: "g", scope: "s", role: "coder", envId: "phone-recall", executionDomain: "android",
     });
-    const aCid = (await waitForTicketStatus(hub, tk.id, "waiting")).workerConversationId as ConversationId;
-    await score("and", (await (await hub.harness.conversation(aCid, BG))!.agent(BG)).deferred, AND_BENCH);
+    mo(await waitForTicketStatus(hub, tk.id, "ready"), { executionDomain: "android", androidDeviceIds: ["phone-recall"] });
 
     await sendAndWait(hub, "dark mode");
     hasAll(seen[0], ["tool_search", "kulo_inspect_asset"]);
@@ -1055,16 +1096,22 @@ describe("Tool Step Summary, Prompt Budgets, Prefix Stability & OpenAI Responses
   });
 
   it("enforces prompt budgets, prefix stability, asset pagination <=44 KiB, and OpenAI schema", async () => {
+    const baseTk: TicketRecord = {
+      id: "T-C", commandId: "cmd-c", title: "Craft", goal: "g", scope: "s", role: "coder", status: "running",
+      readOnly: false, envId: "local", workspaceDir: "/tmp/ws", scratchDir: "/tmp/sc", projectId: "p1",
+      workerConversationId: 1, runEpoch: 1, createdAt: 1, updatedAt: 1, originTopicId: "root", originConversationId: 1,
+    };
     const [trusted, sandboxed, settingsP, craftRo, craftRw] = [
       buildPhilosophyPrompt("Kulo", "zh-CN", "trusted"), buildPhilosophyPrompt("Kulo", "zh-CN", "sandboxed"),
       buildSettingsPhilosophyPrompt("Kulo", "zh-CN"),
-      buildComputerWorkerCraftSection({ isReadOnly: true, hasScratchDir: false }), buildComputerWorkerCraftSection({ isReadOnly: false, hasScratchDir: true }),
+      buildExternalAgentPrompt({ ticket: { ...baseTk, readOnly: true, scratchDir: undefined }, bindingKind: "codex", workspaceMode: "read_only", materialized: [] }).developerInstructions,
+      buildExternalAgentPrompt({ ticket: baseTk, bindingKind: "codex", workspaceMode: "staged", materialized: [] }).developerInstructions,
     ];
     eq([
       trusted.length < 2_400, sandboxed.length < 2_400, settingsP.length < 1_800,
       trusted.includes("[KULO_MESSAGE_SOURCE]"), /kulo_ui_diagram|kulo_dispatch|`bash`/.test(settingsP),
-      craftRo.includes("scratch directory"), craftRw.includes("scratch directory"),
-    ], [true, true, true, true, false, false, true]);
+      craftRo.includes("scratch/notes"), craftRw.includes("staged clone"),
+    ], [true, true, true, true, false, true, true]);
     [trusted, sandboxed, settingsP, craftRo, craftRw].forEach((t) => is(inspectSensitiveText(t).secrets.length, 0));
 
     let [online, paused] = [true, false];

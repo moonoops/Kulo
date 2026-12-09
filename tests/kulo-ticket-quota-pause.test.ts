@@ -37,6 +37,7 @@ import { extractDisplayMessages as extDisp,
   extractLiveState as extLive } from "../packages/hub/src/hub.js";
 import { prepareNativeReplay as prepReplay,
   nativeContentHash as natHash } from "../packages/hub/src/model-native-tools.js";
+import { buildExternalAgentPrompt, reconcileConsumedResumeState } from "../packages/hub/src/prompts/external-agent.js";
 import { KuloProjectsDoc as ProjDoc } from "../packages/hub/src/projects.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
 import { KuloSettingsDoc as SetDoc, applySettingsBlockUpdate as updBlock,
@@ -46,7 +47,6 @@ import { assertRecoveryGuard as recGuard, beginTicketRecovery as beginRec,
   createFailureRecoveryTask as mkRecTask, recoveryLeaf as recLeaf,
   resolveSupersededTickets as resSup } from "../packages/hub/src/task-recovery.js";
 import { TicketReconciler as Reconciler } from "../packages/hub/src/ticket-reconciler.js";
-import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
 import { UiCardsDoc as UiDoc } from "../packages/hub/src/ui-cards.js";
 import type { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { voiceHistory } from "../packages/hub/src/voice-context.js";
@@ -56,6 +56,7 @@ import { taskNeedsAttention as needsAttn, taskStatusLabel as statusLbl,
 import { allUserText, createHubFixture as mkHub, createScriptedModels, reportTurn as rt,
   sendAndWait as sendW, textTurn, toolResultText, toolResults, toolTurn as tt,
   waitForTicketStatus as waitSt, type ScriptedHandler } from "./helpers/hub-harness.js";
+import { defaultMockRolesAndClients, installMockExternalWorker, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { createGate as gate, registerCleanup as cleanup, stubEnv, useTempDir as tmpDir, waitFor,
   writeFile as wf } from "./helpers/temp-env.js";
 
@@ -120,14 +121,70 @@ const mkState = (...tickets: TicketRecord[]): KuloDurableState => ({ nextTicketN
     tickets: Object.fromEntries(tickets.map((t) => [t.id, t])), commandIndex: {},
     conversationToTicket: {}, slots: { holders: [] } });
 const mkDiff = (over: Record<string, unknown> = {}) =>
-  ({ hasChanges: true, added: [], modified: [], deleted: [], totalFiles: 1, digest: "sha256:t",
+  ({ hasChanges: true, added: [], modified: [], deleted: [], conflictFiles: [], unifiedPreview: "", totalFiles: 1, digest: "sha256:t",
     truncated: false, ...over });
 const recTask = mkRecTask({ review: async () => {
   throw new Error("Unregistered"); } });
 
-async function openFx(opts: Parameters<typeof mkHub>[0] = {}) {
-  const fx = await mkHub({ enableLocalEnv: true, ...opts });
+const mkExtAgents = (includeReadOnly = true) => {
+  const ext = defaultMockRolesAndClients({ includeReadOnly });
+  return {
+    roles: Object.fromEntries(
+      Object.entries(ext.roles).map(([id, role]) => [id, { ...role, dispatchPolicy: undefined }]),
+    ),
+    externalClients: ext.externalClients,
+  };
+};
+
+const scriptedToExtRun = (getHub: () => any, worker: ScriptedHandler = "ok") => async (run: MockExternalRunHelpers) => {
+  const out = typeof worker === "function" ? await worker({} as any, { attempt: run.run.runEpoch } as any) : worker;
+  if (run.run.state !== "running") return;
+  const callRep = async (args: Record<string, unknown>) => {
+    if (run.req.taskTools !== false && run.run.state === "running") {
+      await run.callHubTool(getHub(), "kulo_task_report", args);
+    }
+  };
+  if (typeof out === "string") {
+    await callRep({ state: "ready", summary: out || "ok" });
+    if (run.run.state === "running") run.finish("completed");
+    return;
+  }
+  const content = Array.isArray((out as any)?.content) ? (out as any).content : [];
+  const rep = content.find((b: any) => b?.type === "toolCall" && b?.name === "kulo_report");
+  if (rep?.arguments) {
+    await callRep(rep.arguments);
+    if (run.run.state === "running") run.finish("completed");
+    return;
+  }
+  const txt = content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join("\n") || "ok";
+  await callRep({ state: "ready", summary: txt });
+  if (run.run.state === "running") run.finish("completed");
+};
+
+async function openFx(
+  opts: Parameters<typeof mkHub>[0] & {
+    onExternalRun?: (run: MockExternalRunHelpers, hub: any) => void | Promise<void>;
+    mockExternal?: boolean;
+  } = {},
+) {
+  const { onExternalRun, mockExternal = true, config: rawCfg, ...hubOpts } = opts;
+  const extCfg = mkExtAgents(true);
+  const fx = await mkHub({
+    enableLocalEnv: true,
+    ...hubOpts,
+    config: {
+      ...extCfg,
+      ...rawCfg,
+      roles: rawCfg?.roles ?? extCfg.roles,
+      externalClients: rawCfg?.externalClients ?? extCfg.externalClients,
+    },
+  });
   const { hub } = fx;
+  if (mockExternal) {
+    installMockExternalWorker(hub, {
+      onRun: (run) => onExternalRun ? onExternalRun(run, hub) : scriptedToExtRun(() => hub, opts.worker ?? "ok")(run),
+    });
+  }
   const doc = (D: any,
     k?: any) => (k === undefined ? hub.harness.snapshot(D, ctx) : hub.harness.snapshot(D, k, ctx));
   const snap = async () => (await doc(StateDoc))! as KuloDurableState;
@@ -139,7 +196,7 @@ async function openFx(opts: Parameters<typeof mkHub>[0] = {}) {
   const seed = (ts: Record<string, TicketRecord>) => edit((s) => Object.assign(s.tickets, ts));
   const disp = (commandId: string, ex: Record<string,
     unknown> = {}) => hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: "s",
-    ...ex } as never, ctx);
+    role: "coder", ...ex } as never, ctx);
   const closeT = (ticketId: string, commandId: string,
     reason = "ign") => hub.closeTicket({ ticketId, commandId, kind: "obsolete", reason });
   const idle = () => hub.rootConversation.waitForIdle(ctx);
@@ -178,9 +235,9 @@ async function openFx(opts: Parameters<typeof mkHub>[0] = {}) {
     waitReady, setQuota, wake, wakeW, wb, sts };}
 
 const openMulti = (h: Record<string, (req: any, m: string) => any>,
-  ex: Parameters<typeof mkHub>[0] = {}) =>
+  ex: Parameters<typeof openFx>[0] = {}) =>
   openFx({ config: multiCfg, models: multiModels(h), ...ex });
-const openRec = (h: Parameters<typeof mkHub>[0], stateDir?: string) =>
+const openRec = (h: Parameters<typeof openFx>[0], stateDir?: string) =>
   openFx({ ...(stateDir ? { config: { stateDir } } : {}), ...h });
 
 function failOnce<T extends object, K extends keyof T>(obj: T, key: K, msg: string) {
@@ -308,31 +365,69 @@ describe("Quota, Arbiter, Replay & Rollback", () => {
 
 describe("Hub Quota Pause, Override, Cap & Stuck", () => {
   it("429 pause, reconciler guard, HTTP resume dedup & override", async () => {
-    let [openAi, anthropic] = [0, 0];
-    const fx = await openMulti({[O]: () => ((openAi += 1), fam(ft(""),
-        { stopReason: "error", errorMessage: `429 ${SUB_ERR}` })),
-          [A]: () => ((anthropic += 1), rt("ok")),
-    }, { http: true });
+    let [attempt1, cIdx] = [0, 0];
+    const [M1, M2, M3] = ["gpt-5-codex", "gpt-5-codex-mini", "gpt-5.1-codex"];
+    const resumedModels: string[] = [];
+    const ext = defaultMockRolesAndClients({ includeReadOnly: true });
+    const fx = await openMulti(
+      { default: () => rt("ok") },
+      {
+        http: true,
+        onExternalRun: async (run, hub) => {
+          cIdx += 1;
+          if (run.run.runEpoch === 1) {
+            attempt1 += 1;
+            run.setStagedDiff(mkDiff({ modified: ["app.ts"] }), j(fx.dir, "staged"));
+            run.finish("failed", `429 ${SUB_ERR}`);
+            return;
+          }
+          resumedModels.push(run.req.modelId ?? "");
+          await run.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "ok" });
+          run.finish("completed");
+        },
+      },
+    );
     const { hub } = fx;
     const { harness, envManager, projects, connectionManager, usageCaps } = hub;
+    const cId = `codex:${envManager.localEnvId}`;
+    await hub.harness.commit(async (tx) => {
+      const dDoc = await tx.doc(SetDoc);
+      dDoc.externalClients = {
+        ...ext.externalClients,
+        [cId]: {
+          ...ext.externalClients[cId]!,
+          models: [
+            { id: M1, name: "M1", efforts: ["low", "high"], effortCapability: "supported" },
+            { id: M2, name: "M2", efforts: ["low", "high"], effortCapability: "supported" },
+            { id: M3, name: "M3", efforts: ["low", "high"], effortCapability: "supported" },
+          ],
+        },
+      };
+    }, ctx);
+    const rView = hub.getSettingsView().blocks.roles;
+    await hub.updateSettingsBlock("roles", rView.revision, {
+      ...rView.value,
+      codex_dev: {
+        id: "codex_dev", label: "Codex", whenToUse: "code", prompt: "code", enabled: true,
+        modelId: M1, thinkingLevel: "low", externalClientId: cId,
+        external: { kind: "codex", envId: envManager.localEnvId, verifiedAt: Date.now() },
+      },
+    }, ctx);
     const pDir = tmpDir();
     wf(j(pDir, "app.ts"), "export const v = 1;\n");
     const proj = await projects.create({ commandId: "p-q1", name: "Q",
       deviceId: envManager.localEnvId, workspaceDir: pDir }, ctx);
     const d = await fx.disp("cmd-q-1",
-      { role: "developer", projectId: proj.id, workspaceMode: "staged" });
+      { role: "codex_dev", projectId: proj.id, workspaceMode: "staged" });
     await fx.waitTkt(d.id, (t) => t.status === "waiting" && t.waiting?.reason === "quota");
-    expect(openAi).toBeGreaterThanOrEqual(1);
+    expect(attempt1).toBeGreaterThanOrEqual(1);
 
-    await fx.editT(d.id, (t) => {
-      t.workspaceStaging = { mode: "staged", stagedCwd: j(fx.dir, "staged"),
-      stagedDiff: mkDiff({ modified: ["app.ts"] }) }; });
     const ps = await fx.snap();
-    mo(ps.tickets[d.id]!.quotaPause, { kind: "provider_quota", modelId: G4 });
+    mo(ps.tickets[d.id]!.quotaPause, { kind: "external_quota", modelId: M1 });
     eq([ps.tickets[d.id]!.recovery, ps.slots.holders.includes(d.id),
       ps.slots.writeHolders?.includes(d.id)], [undefined, false, true]);
 
-    const before = openAi;
+    const before = attempt1;
     let steers = 0;
     const noF = () => false;
     const probe = new Reconciler({harness, envManager, projects, connectionManager, usageCaps,
@@ -351,74 +446,90 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
     await probe.queueWaitReconcile();
     await probe.queueEnvReconcile();
     await probe.resumeWaitingTicket(d.id, ctx);
-    eq([steers, openAi], [0, before]);
+    eq([steers, attempt1, cIdx >= 1], [0, before, true]);
     await fx.editT(d.id, (t) => (t.wakePending = undefined));
 
     const rPath = `/api/tickets/${encodeURIComponent(d.id)}/resume-override`;
     const postDup = async (body: Record<string, unknown>) => {
       const [a, b] = await Promise.all([fx.api!.post<any>(rPath, body), fx.api!.post<any>(rPath, body)]);
       eq([a.status, b.status, Number(a.data.resumed) + Number(b.data.resumed)], [200, 200, 1]);};
-    await postDup({ commandId: "res-1", provider: A, modelId: CS4, thinkingLevel: "high" });
+    await postDup({ commandId: "res-1", modelId: M2, thinkingLevel: "high" });
     const done = await fx.waitReady(d.id);
     mo(done,
-      { runEpoch: 2, providerOverride: A, modelOverride: CS4, thinkingOverride: "high" });
-    eq([done.quotaPause, anthropic >= 1], [undefined, true]);
+      { runEpoch: 2, modelOverride: M2, thinkingOverride: "high" });
+    eq([done.quotaPause, done.externalExecution?.modelId, resumedModels.includes(M2)], [undefined, M2, true]);
 
-    const wModel = async () => (await fx.doc(AgentDoc, done.workerConversationId))?.model;
-    eq(await wModel(), { provider: A, modelId: CS4 });
-    const cur = hub.getSettingsView().blocks.model;
-    await hub.updateSettingsBlock("model", cur.revision, { ...cur.value, defaultModel: G4M },
-      ctx);
-    eq(await wModel(), { provider: A, modelId: CS4 });
+    const curRoles = hub.getSettingsView().blocks.roles;
+    await hub.updateSettingsBlock("roles", curRoles.revision, {
+      ...curRoles.value,
+      codex_dev: { ...curRoles.value.codex_dev!, modelId: M1 },
+    }, ctx);
+    eq((await fx.tkt(d.id))?.externalExecution?.modelId, M2);
     await fx.setQuota(d.id, "provider_quota", "Monthly limit");
-    await postDup({ provider: A, modelId: CO4 });
-    eq((await fx.waitReady(d.id)).runEpoch, 3);});
+    await postDup({ modelId: M3 });
+    const done3 = await fx.waitReady(d.id);
+    eq([done3.runEpoch, resumedModels.at(-1)], [3, M3]);});
 
   it("external ACP quota, usage_cap/project rev & stuck escalation", async () => {
     let strong = 0;
-    const fx = await openMulti({[L]: () => rt("local ok"),
-        [O]: () => repT("blocked", "need strong", { question: "upgrade?" }),
-      [A]: () => ((strong += 1), rt("strong ok")), default: () => fam(ft("ok")),});
+    const [M1, M2] = ["gpt-5-codex", "gpt-5-codex-mini"];
+    const extReqs: ExternalAgentRequest[] = [];
+    let extAttempt = 0;
+    let stagedCwd = "";
+    const stagedDiff = mkDiff({ added: ["new.ts"], digest: "sha256:e" });
+    const fx = await openMulti(
+      { [L]: () => rt("local ok"), [A]: () => rt("strong ok"), default: () => fam(ft("ok")) },
+      {
+        onExternalRun: async (run, hub) => {
+          extReqs.push(run.req);
+          if (run.run.taskId === "T-0001" && extAttempt === 0) {
+            extAttempt += 1;
+            run.setStagedDiff(stagedDiff, stagedCwd);
+            run.finish("failed", '429 {"error":{"code":"1308","message":"Weekly limit"}}');
+            return;
+          }
+          if (run.run.taskId === "T-0001") {
+            extAttempt += 1;
+            run.setStagedDiff(stagedDiff, stagedCwd);
+            await run.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "Done" });
+            run.finish("completed");
+            return;
+          }
+          if (run.run.runEpoch === 1) {
+            await run.callHubTool(hub, "kulo_task_report", { state: "blocked", summary: "need strong", question: "upgrade?" });
+            run.finish("completed");
+            return;
+          }
+          strong += 1;
+          await run.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "strong ok" });
+          run.finish("completed");
+        },
+      },
+    );
     const { hub } = fx;
     const localId = hub.envManager.localEnvId;
+    stagedCwd = j(fx.dir, "ext-staged");
     const resOv = (id: string, body: any) => hub.resumeTicketWithOverride(id, body, ctx);
     const resumeOk = async (id: string,
       body: any) => (eq((await resOv(id, body)).resumed, true), fx.waitReady(id));
 
-    const [M1, M2, cId] = ["gpt-5-codex", "gpt-5-codex-mini", `codex:${localId}`];
-    const extReqs: ExternalAgentRequest[] = [];
-    let [attempt, lastEp] = [0, 1];
-    const [stagedDiff, stagedCwd] = [mkDiff({ added: ["new.ts"], digest: "sha256:e" }),
-      j(fx.dir, "ext-staged")];
-    hub.envManager.requestExternalAgent = (async (_e: string, req: ExternalAgentRequest) => {
-      extReqs.push(req);
-      const mk = (o: Record<string, unknown>) => ({type: "run" as const,
-        run: { taskId: "T-0001", kind: "codex" as const, sessionId: "s-1", events: [],
-          permissions: [], startedAt: Date.now(), updatedAt: Date.now(), nextSequence: 2,
-          text: "", quiescent: true, ...o },});
-      if (req.operation === "run") {
-        attempt += 1;
-        lastEp = req.runEpoch;
-        return mk({ id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch,
-          state: "running", nextSequence: 1, stagedCwd, stagedDiff, quiescent: false });}
-      if (req.operation === "inspect") {
-        const first = attempt === 1;
-        return mk({ id: req.runId, runEpoch: lastEp, state: first ? "failed" : "completed",
-          text: first ? "" : "Done",
-          ...(first ? { error: '429 {"error":{"code":"1308","message":"Weekly limit"}}' } : {}),
-          stagedCwd, stagedDiff });}
-      return mk({ id: "runId" in req ? req.runId : "closed", runEpoch: attempt,
-        state: "cancelled" });
-    }) as typeof hub.envManager.requestExternalAgent;
-
+    const ext = defaultMockRolesAndClients();
+    const cId = `codex:${localId}`;
     const now = Date.now();
     await hub.harness.commit(async (tx) => {
       const d = await tx.doc(SetDoc);
-      d.externalClients = {...d.externalClients, [cId]: {
-          id: cId, kind: "codex", envId: localId, verifiedAt: now, updatedAt: now,
-          models: [{ id: M1, name: "Codex", efforts: ["low", "high"],
-            effortCapability: "supported" },
-            { id: M2, name: "Mini", efforts: [], effortCapability: "unsupported" }],},};}, ctx);
+      d.externalClients = {
+        ...d.externalClients,
+        [cId]: {
+          ...ext.externalClients["codex:local"]!,
+          id: cId, envId: localId, verifiedAt: now, updatedAt: now,
+          models: [
+            { id: M1, name: "Codex", efforts: ["low", "high"], effortCapability: "supported" },
+            { id: M2, name: "Mini", efforts: [], effortCapability: "unsupported" },
+          ],
+        },
+      };
+    }, ctx);
     const rv = hub.getSettingsView().blocks.roles;
     await hub.updateSettingsBlock("roles", rv.revision, {...rv.value,
       codex_dev: { id: "codex_dev", label: "Codex", whenToUse: "code", prompt: "code",
@@ -434,7 +545,7 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
       { status: 409, code: "cross_engine_resume_denied" });
     const extD = await resumeOk(extC.id, { commandId: "ext-res-1", modelId: M2 });
     eq([extD.modelOverride, extD.externalExecution?.modelId,
-      extReqs.filter((r) => r.operation === "run")[1]?.modelId], [M2, M2, M2]);
+      extReqs[1]?.modelId], [M2, M2, M2]);
 
     const setCap = (dailyTokenLimit: number) => hub.usageCaps.updateConfig(hub.usageCaps.snapshot().revision,
       {
@@ -447,30 +558,49 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
 
     const proj = await hub.projects.create({ commandId: "proj-cap", name: "Cap",
       deviceId: localId, workspaceDir: tmpDir() }, ctx);
-    const capC = await fx.disp("cmd-cap", { role: "scout", projectId: proj.id });
+    const capC = await fx.disp("cmd-cap", { role: "codex_dev", projectId: proj.id });
     await fx.waitTkt(capC.id, (t) => t.status === "waiting");
     await fx.setQuota(capC.id, "usage_cap", "cap");
 
-    await rej(resOv(capC.id, { provider: A, modelId: CS4 }),
+    await rej(resOv(capC.id, { modelId: M2 }),
+      { status: 403, code: "usage_cap_bypass_denied" });
+
+    // Local-loopback usage_cap bypass & project revision conflict on resume-override
+    const lpbConv = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx);
+    await fx.seed({
+      "T-LPB": mkT("T-LPB", {
+        role: "coder", envId: localId, autoRecoverySuppressed: true, projectId: proj.id,
+        workerConversationId: Number(lpbConv.id), originConversationId: Number(hub.rootConversation.id),
+        originTopicId: "root", directoryId: proj.directoryId, grantRevision: proj.grantRevision,
+        workspaceDir: proj.workspaceDir, projectRevision: proj.revision,
+        status: "waiting", waiting: { reason: "quota", since: 1, detail: "cap" },
+        quotaPause: { kind: "usage_cap", provider: O, modelId: G4, errorMessage: "cap", pausedAt: 1 },
+      }),
+    });
+    await rej(resOv("T-LPB", { provider: A, modelId: CS4 }),
       { status: 403, code: "usage_cap_bypass_denied" });
     const bump = (d: number) => hub.harness.commit(
       async (tx) => { (await tx.doc(ProjDoc)).projects[proj.id]!.revision += d; }, ctx);
     await bump(1);
-    await rej(resOv(capC.id, { provider: L, modelId: QW }),
+    await rej(resOv("T-LPB", { provider: L, modelId: QW }),
       { status: 409, code: "project_revision_changed" });
     await bump(-1);
+    mo(await resOv("T-LPB", { commandId: "res-loc", provider: L, modelId: QW }), { resumed: true });
+    await hub.stopTicket("T-LPB", "done", ctx);
 
-    await resumeOk(capC.id, { commandId: "res-loc", provider: L, modelId: QW });
-    await fx.setQuota(capC.id, "usage_cap", "cap");
     await setCap(1_000_000);
-    await resumeOk(capC.id, { commandId: "res-rel", provider: A, modelId: CS4 });
+    await bump(1);
+    await rej(resOv(capC.id, { modelId: M2 }),
+      { status: 409, code: "project_revision_changed" });
+    await bump(-1);
+    await resumeOk(capC.id, { commandId: "res-rel", modelId: M2 });
 
-    const stuckC = await fx.disp("cmd-stuck", { role: "scout" });
+    const stuckC = await fx.disp("cmd-stuck", { role: "codex_dev" });
     await fx.waitTkt(stuckC.id, (t) => t.status === "waiting");
     await fx.editT(stuckC.id, (t) => (t.runHealthStuck = { kind: "doom_loop", reason: "stuck",
       detectedAt: Date.now() }));
-    const stuckD = await resumeOk(stuckC.id, { commandId: "esc-1", provider: A, modelId: CO4 });
-    mo(stuckD, { providerOverride: A, modelOverride: CO4 });
+    const stuckD = await resumeOk(stuckC.id, { commandId: "esc-1", modelId: M2 });
+    mo(stuckD, { modelOverride: M2 });
     eq([stuckD.runHealthStuck, strong >= 1], [undefined, true]);});});
 
 describe("Ticket Control & Topic Delete", () => {
@@ -513,21 +643,30 @@ describe("Ticket Control & Topic Delete", () => {
       s.tickets[child!.id]!.parentTicketId = parent!.id;
       s.tickets[selfRef!.id]!.parentTicketId = selfRef!.id;
       [parent!, child!, selfRef!].forEach((c) => (s.tickets[c.id]!.schedule = undefined));});
-    (await Promise.all([parent!, child!, selfRef!].map((c,
-      i) => hub.stopTicket(c.id, "s", ctx, `s${i}`))))
-      .forEach((st) => eq([st.status, Boolean(st.cleanupPending)], ["stopped", false]));
+    const [pStop, cStop, sStop] = await Promise.all([parent!, child!, selfRef!].map((c,
+      i) => hub.stopTicket(c.id, "s", ctx, `s${i}`)));
+    [pStop!, cStop!].forEach((st) => eq([st.status, Boolean(st.cleanupPending)], ["stopped", false]));
+    eq(sStop!.status, "stopped");
 
     const rec = await fx.disp("rec-1", { executeAt: FUTURE() });
-    const origRel = hub.envManager.releaseWorkerExecutionEnv.bind(hub.envManager);
+    const origReq = hub.envManager.requestExternalAgent.bind(hub.envManager);
     const [entered, allow] = [gate(), gate()];
-    vi.spyOn(hub.envManager,
-      "releaseWorkerExecutionEnv").mockImplementation(async (...a) => (entered.resolve(), await allow.promise, origRel(...a)));
+    vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (envId, req) => {
+      if (req.operation === "close" && req.runId === "r-rec") {
+        entered.resolve();
+        await allow.promise;
+        return { type: "run" as const, run: { id: "r-rec", taskId: rec.id, runEpoch: 1, kind: "codex" as const,
+          state: "cancelled" as const, events: [], permissions: [], startedAt: 1, updatedAt: 2, nextSequence: 2, text: "", quiescent: true } };
+      }
+      return origReq(envId, req);
+    });
     const act = (await fx.tkt(rec.id))?.activeTaskId;
     act !== undefined && await hub.harness.abortTask(act as never, ctx);
     await fx.editT(rec.id, (t, s) => {
       Object.assign(t,
         { schedule: undefined, waiting: undefined, wakePending: undefined,
         activeTaskId: undefined, status: "ready", cleanupPending: true });
+      t.externalExecution = { ...t.externalExecution!, runId: "r-rec" };
       s.slots.holders = s.slots.holders.filter((id) => id !== rec.id);});
     mo(await hub.steerTicket({ ticketId: rec.id, commandId: "steer-rec", text: "Go" }),
       { status: "waiting", cleanupPending: true });
@@ -1063,7 +1202,7 @@ describe("Timing, Transcript, Display & Workspace", () => {
     thr(() => assertRo(roRoot, j(roRoot, "data", "file.txt")), /does not exist on target Env/);});});
 
 const model = { provider: "openai", modelId: "gpt-4o" };
-const uploads = { buildMultimodalContent: (content: string) => ({ content }) } as unknown as KuloUploadStore;
+const uploads = { buildMultimodalContent: (content: string) => ({ content }), bindAttachments: noop } as unknown as KuloUploadStore;
 const SLOTS1 = { holders: ["T1"], writeHolders: ["T1"] };
 const ST_API = "/api/scheduled-tasks";
 
@@ -1076,10 +1215,54 @@ const mkSchedState = (...tickets: TicketRecord[]): KuloDurableState =>
   ({ nextTicketNumber: 1, tickets: Object.fromEntries(tickets.map((t) => [t.id, t])),
     commandIndex: {}, conversationToTicket: {}, subagents: {}, topics: {},
       slots: { holders: [] } });
-const mkEnv = (online: Record<string, boolean>, beforeCreate?: () => Promise<void>): EnvManager =>
-  ({ getEnvDescriptor: (id: string) => ({ id, online: Boolean(online[id]) }),
-    createWorkerExecutionEnv: () => ({ createDir: async () => (await beforeCreate?.(), {
-    ok: true, value: undefined }) }) }) as unknown as EnvManager;
+const mkSchedEnv = (opts: {
+  online: Record<string, boolean>;
+  beforeCreate?: () => Promise<void>;
+  onExtRun?: (req: Extract<ExternalAgentRequest, { operation: "run" }>) => void | Promise<void>;
+  onExtInspect?: (req: Extract<ExternalAgentRequest, { operation: "inspect" }>, info: { ticketId: string; runEpoch: number }) => any;
+}): EnvManager => {
+  const runsById = new Map<string, { ticketId: string; runEpoch: number }>();
+  return {
+    localEnvId: "local",
+    getEnvDescriptor: (id: string) => ({ id, online: Boolean(opts.online[id]) }),
+    createWorkerExecutionEnv: () => ({ createDir: async () => (await opts.beforeCreate?.(), {
+      ok: true, value: undefined }) }),
+    requestExternalAgent: async (_envId: string, req: ExternalAgentRequest) => {
+      if (req.operation === "run") {
+        runsById.set(req.requestId, { ticketId: req.taskId, runEpoch: req.runEpoch });
+        await opts.onExtRun?.(req);
+        return {
+          type: "run" as const,
+          run: {
+            id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind,
+            state: "running" as const, events: [{ sequence: 1, at: 1, type: "state" as const, text: "accepted" }],
+            permissions: [], startedAt: 1, updatedAt: 1, nextSequence: 2, text: "", quiescent: false,
+          },
+        };
+      }
+      if (req.operation === "inspect") {
+        const info = runsById.get(req.runId) ?? { ticketId: "T1", runEpoch: 1 };
+        if (opts.onExtInspect) return opts.onExtInspect(req, info);
+        return {
+          type: "run" as const,
+          run: {
+            id: req.runId, taskId: info.ticketId, runEpoch: info.runEpoch, kind: "codex" as const,
+            state: "completed" as const, events: [], permissions: [], startedAt: 1, updatedAt: 2,
+            nextSequence: 2, text: "done", quiescent: true,
+          },
+        };
+      }
+      const info = "runId" in req ? (runsById.get(req.runId) ?? { ticketId: "T1", runEpoch: 1 }) : { ticketId: "T1", runEpoch: 1 };
+      return {
+        type: "run" as const,
+        run: {
+          id: "runId" in req ? req.runId : "closed", taskId: info.ticketId, runEpoch: info.runEpoch, kind: "codex" as const,
+          state: "cancelled" as const, events: [], permissions: [], startedAt: 1, updatedAt: 2, nextSequence: 2, text: "", quiescent: true,
+        },
+      };
+    },
+  } as unknown as EnvManager;
+};
 
 async function runSched(opts: {
   online?: Record<string, boolean>; beforeCreate?: () => Promise<void>; uploads?: KuloUploadStore; maxWorkers?: number;
@@ -1088,13 +1271,25 @@ async function runSched(opts: {
   respond?: Parameters<typeof createScriptedModels>[0]["respond"]; sqliteFile?: string;
   extraExts?: ReturnType<typeof defineExtension>[]; workerExts?: ReturnType<typeof defineExtension>[];
   noWorker?: boolean; workerCount?: number;
+  onExtRun?: (req: Extract<ExternalAgentRequest, { operation: "run" }>) => void | Promise<void>;
+  onExtInspect?: (req: Extract<ExternalAgentRequest, { operation: "inspect" }>, info: { ticketId: string; runEpoch: number }) => any;
+  consumeExternalPendingReports?: Parameters<typeof createWorkerTicketTask>[0]["consumeExternalPendingReports"];
+  materializeExternalAttachments?: Parameters<typeof createWorkerTicketTask>[0]["materializeExternalAttachments"];
   seed: (s: KuloDurableState, rId: number,
     wIds: number[]) => Array<{ t: TicketRecord; input?: Record<string, unknown> }>;}) {
-  const workerTask = createWorkerTicketTask({envManager: mkEnv(opts.online ?? { local: true },
-    opts.beforeCreate),
-      uploads: opts.uploads ?? uploads, getMaxConcurrentWorkers: () => opts.maxWorkers ?? 1,
+  const workerTask = createWorkerTicketTask({
+    envManager: mkSchedEnv({
+      online: opts.online ?? { local: true },
+      beforeCreate: opts.beforeCreate,
+      onExtRun: opts.onExtRun,
+      onExtInspect: opts.onExtInspect,
+    }),
+    uploads: opts.uploads ?? uploads, getMaxConcurrentWorkers: () => opts.maxWorkers ?? 1,
     ...(opts.onTicketSettled ? { onTicketSettled: opts.onTicketSettled } : {}),
-      ...(opts.resumeWaitingTicket ? { resumeWaitingTicket: opts.resumeWaitingTicket } : {}),});
+    ...(opts.resumeWaitingTicket ? { resumeWaitingTicket: opts.resumeWaitingTicket } : {}),
+    ...(opts.consumeExternalPendingReports ? { consumeExternalPendingReports: opts.consumeExternalPendingReports } : {}),
+    ...(opts.materializeExternalAttachments ? { materializeExternalAttachments: opts.materializeExternalAttachments } : {}),
+  });
   const reg = createRegistry();
   (opts.extraExts ?? []).forEach((ext) => reg.install(ext));
   reg.install(defineExtension({ name: "test-sched", tasks: [workerTask] }));
@@ -1115,6 +1310,9 @@ async function runSched(opts: {
   await root.commit(async (tx) => {
     const s = await tx.doc(StateDoc);
     for (const itm of opts.seed(s, Number(root.id), workers.map((w) => Number(w.id)))) {
+      if (!itm.t.externalExecution && itm.t.status === "queued") {
+        itm.t.externalExecution = { binding: { kind: "codex", envId: itm.t.envId }, status: "starting", startedAt: 1 };
+      }
       const tid = Number(await tx.createTask(workerTask,
         { ticketId: itm.t.id, runEpoch: 1, promptOverride: null, ...itm.input },
         { ownership: { kind: "conversation" }, background: true }));
@@ -1133,18 +1331,30 @@ async function runSched(opts: {
   return { get h() {
     return h; }, root, workers, tids, waitDone, snap, reopen };}
 
-async function openSchedHub(worker: ScriptedHandler = () => rt("完成"),
-  orchestrator: ScriptedHandler = "收到", http = false) {const requests: TranscriptContext[] = [];
-  const wrapped: ScriptedHandler = async (req, call) => {
-    requests.push(req);
-    return typeof worker === "function" ? worker(req,
-      call) : Array.isArray(worker) ? (typeof worker[0] === "function" ? worker[0](req,
-      call) : worker[0]!) : worker;};
-  let fx = await mkHub({ http, enableLocalEnv: true, config: { maxConcurrentWorkers: 2 },
-    orchestrator, worker: wrapped });
+async function openSchedHub(
+  worker: ScriptedHandler = () => rt("完成"),
+  orchestrator: ScriptedHandler = "收到",
+  http = false,
+  onExternalRun?: (run: MockExternalRunHelpers, hub: any) => void | Promise<void>,
+) {
+  const requests: Array<Extract<ExternalAgentRequest, { operation: "run" }>> = [];
+  const extCfg = mkExtAgents(true);
+  let fx = await mkHub({
+    http, enableLocalEnv: true,
+    config: { maxConcurrentWorkers: 2, roles: extCfg.roles, externalClients: extCfg.externalClients },
+    orchestrator,
+  });
+  const attach = () => installMockExternalWorker(fx.hub, {
+    onRun: async (run) => {
+      requests.push(run.req);
+      if (onExternalRun) await onExternalRun(run, fx.hub);
+      else await scriptedToExtRun(() => fx.hub, worker)(run);
+    },
+  });
+  attach();
   const dispatch = (commandId: string, at: number, repeatEverySeconds?: number) =>
     fx.hub.dispatchTicket({ commandId, title: commandId, goal: `G_${commandId}`,
-      scope: "目录", executeAt: new Date(at).toISOString(),
+      scope: "目录", role: "coder", executeAt: new Date(at).toISOString(),
       ...(repeatEverySeconds === undefined ? {} : { repeatEverySeconds }) });
   const snap = async () => (await fx.hub.harness.snapshot(StateDoc, ctx))!;
   const tasks = () => fx.hub.listScheduledTasks();
@@ -1156,7 +1366,8 @@ async function openSchedHub(worker: ScriptedHandler = () => rt("完成"),
     await fx.close();
     fx = await mkHub({ enableLocalEnv: true, models: fx.models,
       config: { stateDir: fx.stateDir, identityDir: fx.identityDir,
-      localEnvRoot: fx.localEnvRoot, maxConcurrentWorkers: 2 } });
+      localEnvRoot: fx.localEnvRoot, maxConcurrentWorkers: 2, roles: extCfg.roles, externalClients: extCfg.externalClients } });
+    attach();
     return fx.hub;};
   return { get hub() {
     return fx.hub; }, get api() {
@@ -1260,17 +1471,37 @@ describe("Durable Project Worker Scheduling", () => {
 
     const q = "8080 还是 9090？";
     let wReqs = 0;
+    let acked = false;
     const relays: string[] = [];
-    const wExt = createWorkerExtension({getIdentityDir: () => path.join(os.tmpdir(),
-      "kulo-sid"),
-      getMemoryConfig: () => resCfg({ memory: { enabled: false } }).memory });
-    const m2 = await runSched({extraExts: [wExt], workerExts: [wExt], respond: (req) => {
+    let m2!: Awaited<ReturnType<typeof runSched>>;
+    m2 = await runSched({
+      onExtRun: () => { wReqs += 1; },
+      onExtInspect: (req, info) => ({
+        type: "run" as const,
+        run: {
+          id: req.runId, taskId: info.ticketId, runEpoch: info.runEpoch, kind: "codex" as const,
+          state: acked ? "completed" as const : "running" as const,
+          events: [], permissions: [], startedAt: 1, updatedAt: 2, nextSequence: 2,
+          text: "", quiescent: acked,
+          ...(!acked ? { pendingReports: [{ id: "pr-1", kind: "report" as const, args: { state: "blocked", summary: "确认", question: q } }] } : {}),
+        },
+      }),
+      consumeExternalPendingReports: async (t, reps, c) => {
+        const rep = reps[0]!;
+        await m2.h.commit(async (tx) => {
+          const live = (await tx.doc(StateDoc)).tickets[t.id]!;
+          live.latestReport = { state: "blocked", summary: String(rep.args.summary ?? "确认"), question: q, at: Date.now() };
+        }, c);
+        acked = true;
+        return reps.map((r) => r.id);
+      },
+      respond: (req) => {
         const txt = allUserText(req);
         if (txt.includes("[KULO_WORKER_RELAY]"))
           return (relays.push(txt), textTurn(q));
-        wReqs += 1;
-        return tt("kulo_report", { state: "blocked", summary: "确认", question: q });},
-          seed: (s, _r,
+        return textTurn("done");
+      },
+      seed: (s, _r,
         [wId]) => ((s.conversationToTicket[String(wId)] = "T1"), [{ t: tkt("T1", "/s",
         { workerConversationId: wId }) }]),});
     await m2.waitDone();
@@ -1296,21 +1527,30 @@ describe("Durable Project Worker Scheduling", () => {
   it.each([false, true])("admits queued instructions once without clearing newer (replace=%s)",
     async (replace) => {let h!: Harness;
     let repP: Promise<unknown> | undefined;
-    const adm: Array<{ text: string; attachments: string[] }> = [];
-    const pUp = {buildMultimodalContent: (text: string, attachments: string[]) => {
-        adm.push({ text, attachments });
-        if (replace)
+    const adm: Array<{ text?: string; attachments: string[] }> = [];
+    const extReqs: Array<Extract<ExternalAgentRequest, { operation: "run" }>> = [];
+    const m = await runSched({
+      onExtRun: (req) => { extReqs.push(req); },
+      materializeExternalAttachments: async (t, attachments) => {
+        adm.push({ text: t.resumePrompt, attachments: [...attachments] });
+        if (replace) {
           repP = h.commit(async (tx) => void Object.assign((await tx.doc(StateDoc)).tickets.T1!,
-          { resumePrompt: "newer", resumeAttachmentIds: ["new-att"] }), ctx);
-        return { content: text };},} as unknown as KuloUploadStore;
-    const m = await runSched({uploads: pUp, seed: (_s, _r, [wId]) => [{t: tkt("T1", "/s",
-        { workerConversationId: wId, resumePrompt: "queued", resumeAttachmentIds: ["q-att"] }),
-        input: { promptOverride: "orig", attachmentIds: ["o-att", "q-att"] } }],});
+            { resumePrompt: "newer", resumeAttachmentIds: ["new-att"] }), ctx);
+        }
+        return attachments.map((id) => ({ id, name: `${id}.txt`, mimeType: "text/plain", path: `/tmp/${id}.txt`, size: 4 }));
+      },
+      seed: (_s, _r, [wId]) => [{
+        t: tkt("T1", "/s", { workerConversationId: wId, inputAttachmentIds: ["o-att"], resumePrompt: "queued", resumeAttachmentIds: ["q-att"] }),
+        input: { promptOverride: null },
+      }],
+    });
     h = m.h;
     await waitFor(async () => (await m.snap()).tickets.T1?.status === "ready");
     await repP;
-    eq(adm,
-      [{ text: "orig\n\n<follow_up>\nqueued\n</follow_up>", attachments: ["o-att", "q-att"] }]);
+    eq(adm, [{ text: "queued", attachments: ["o-att", "q-att"] }]);
+    has(extReqs[0]?.prompt, "queued");
+    has(extReqs[0]?.prompt, "o-att.txt");
+    has(extReqs[0]?.prompt, "q-att.txt");
     const cur = (await m.snap()).tickets.T1!;
     expect(cur.completedAt).toBeGreaterThan(cur.createdAt);
     eq([cur.startedRunningAt, cur.resumePrompt, cur.resumeAttachmentIds],
@@ -1319,7 +1559,7 @@ describe("Durable Project Worker Scheduling", () => {
   it("parks offline tickets, fences stale/aborted epochs & persists timed waits", async () => {
     let reqs = 0;
     const mOff = await runSched({online: { local: true, offline: false }, workerCount: 2,
-        respond: () => ((reqs += 1), textTurn("done")), seed: (_s, _r, [w1, w2]) => [
+        onExtRun: () => { reqs += 1; }, seed: (_s, _r, [w1, w2]) => [
         { t: tkt("T1", "/o", { envId: "offline", workerConversationId: w1 }) },
         { t: tkt("T2", "/n", { workerConversationId: w2 }) }],});
     await waitFor(async () => (await mOff.snap()).tickets.T2?.status === "ready");
@@ -1330,9 +1570,10 @@ describe("Durable Project Worker Scheduling", () => {
     let stale = 0;
     const [entered, gt] = [gate(), gate()];
     const settled: string[] = [];
-    const mEp = await runSched({beforeCreate: async () => (entered.resolve(), await gt.promise),
-        onTicketSettled: (id) => settled.push(id), respond: () => ((stale += 1), textTurn("no")),
-        seed: (_s, _r, [wId]) => [{ t: tkt("T1", "/s", { workerConversationId: wId }) }],});
+    const mEp = await runSched({
+        materializeExternalAttachments: async () => (entered.resolve(), await gt.promise, []),
+        onTicketSettled: (id) => settled.push(id), onExtRun: () => { stale += 1; },
+        seed: (_s, _r, [wId]) => [{ t: tkt("T1", "/s", { workerConversationId: wId, inputAttachmentIds: ["a1"] }) }],});
     await entered.promise;
     await mEp.h.commit(async (tx) => void Object.assign((await tx.doc(StateDoc)).tickets.T1!,
       { runEpoch: 2, activeTaskId: mEp.tids[0]! + 100 }), ctx);
@@ -1353,15 +1594,21 @@ describe("Durable Project Worker Scheduling", () => {
     eq(settled, []);
 
     let wakes = 0;
-    const parkExt = defineExtension({name: "p", tools: [defineTool({
-        name: "park", description: "p", parameters: obj({}),
-          execute: async (_a, api, c) => (await api.commit(
-          async (tx) => void ((await tx.doc(StateDoc)).tickets.T1!.waiting = {
-          reason: "time", since: Date.now(), until: Date.now() + 900 }), c),
-          { output: [{ type: "text", text: "parked" }], control: { terminate: true } }),})],});
     let mTm!: Awaited<ReturnType<typeof runSched>>;
-    mTm = await runSched({sqliteFile: j(tmpDir("kulo-tm-"), "s.sqlite"), extraExts: [parkExt],
-        workerExts: [parkExt], respond: () => tt("park", {}),
+    mTm = await runSched({sqliteFile: j(tmpDir("kulo-tm-"), "s.sqlite"),
+      onExtInspect: async (req, info) => {
+        await mTm.h.commit(async (tx) => {
+          (await tx.doc(StateDoc)).tickets.T1!.waiting = { reason: "time", since: Date.now(), until: Date.now() + 900 };
+        }, ctx);
+        return {
+          type: "run" as const,
+          run: {
+            id: req.runId, taskId: info.ticketId, runEpoch: info.runEpoch, kind: "codex" as const,
+            state: "completed" as const, events: [], permissions: [], startedAt: 1, updatedAt: 2,
+            nextSequence: 2, text: "parked", quiescent: true,
+          },
+        };
+      },
       resumeWaitingTicket: async (id, c) => mTm.h.commit(async (tx) => {
         const cand = (await tx.doc(StateDoc)).tickets[id]!;
         if (cand.waiting?.reason !== "time")
@@ -1389,30 +1636,25 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     await rej(f.hub.dispatchTicket({ commandId: "__proto__", title: "b", goal: "g",
       scope: "s" }),
       { code: "invalid_command_id" });
-    await rej(f.hub.dispatchTicket({ commandId: "bad-r", title: "r", goal: "g", scope: "s",
+    await rej(f.hub.dispatchTicket({ commandId: "bad-r", title: "r", goal: "g", scope: "s", role: "coder",
       executeAt: fut, supersedes: [{ ticketId: "missing", reason: "r" }] }), /替代/);
     eq((await f.snap()).tickets, {});
 
     const submit = (commandId: string) => f.hub.dispatchTicket({ commandId, title: "t",
-      goal: "g", scope: "ws", executeAt: fut });
+      goal: "g", scope: "ws", role: "coder", executeAt: fut });
     const [first, replay, indep] = await Promise.all([submit("first"), submit("first"), submit("indep")]);
     eq([replay.id === first.id, indep.id !== first.id], [true, true]);
     const recs = Object.values((await f.snap()).tickets);
     eq((await convIds()).filter((id) => !orig.has(id)).sort(),
       recs.map((t) => t.workerConversationId).sort());
     for (const rec of recs) {
-      const ag = await f.hub.harness.snapshot(AgentDoc, rec.workerConversationId as ConversationId, ctx);
-      const conv = (await f.hub.harness.conversation(rec.workerConversationId as ConversationId, ctx))!;
-      const resolved = await conv.agent(ctx);
-      const mand = await resolved.sections.find((s) => s.key === "kulo_worker_mandate")?.render(
-        { conversationId: conv.id, agent: resolved, env: undefined, shown: {},
-          read: f.hub.harness }, ctx);
-      eq(ag?.cwd, rec.workspaceDir);
+      eq([rec.externalExecution?.binding.kind, rec.scratchDir?.endsWith(`/scratch/${rec.id}`)], ["codex", true]);
+      const mand = buildExternalAgentPrompt({ ticket: rec, instructions: "code", workspaceMode: "staged", materialized: [] }).developerInstructions;
       has(mand, rec.workspaceDir);
-      has(mand, rec.scratchDir!);}
+      has(mand, "scratch notes");}
 
     const [inp, oth] = [f.up("o.txt"), f.up("x.txt", "other")];
-    const attP = { commandId: "att-r", title: "a", goal: "g", scope: "s", executeAt: fut,
+    const attP = { commandId: "att-r", title: "a", goal: "g", scope: "s", role: "coder", executeAt: fut,
       attachmentIds: [inp.id] };
     const origBind = f.hub.uploads.bindAttachments.bind(f.hub.uploads);
     vi.spyOn(f.hub.uploads, "bindAttachments").mockImplementation((refs, scope, ...rest) => {
@@ -1443,7 +1685,7 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     aId = f2.up("w.txt").id;
     vi.spyOn(f2.hub.uploads, "bindAttachments").mockImplementationOnce(() => {
       throw new Error("interrupted"); });
-    await rej(f2.hub.dispatchTicket({ commandId: "s-att", title: "s", goal: "g", scope: "s",
+    await rej(f2.hub.dispatchTicket({ commandId: "s-att", title: "s", goal: "g", scope: "s", role: "coder",
       executeAt: new Date(Date.now() + 900).toISOString(), attachmentIds: [aId] }), "interrupted");
     const [adm] = Object.values((await f2.snap()).tickets);
     await f2.restart();
@@ -1463,7 +1705,7 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
       const snap = JSON.parse(toolResultText(toolResults(req, "kulo_status")[0]) || "{}");
       eq(snap.time_zone, Intl.DateTimeFormat().resolvedOptions().timeZone);
       execAt = Date.parse(snap.current_time) + 900;
-      return tt("kulo_dispatch", { command_id: "c-s", title: "整理", goal: "G_c", scope: "目录",
+      return tt("kulo_dispatch", { command_id: "c-s", title: "整理", goal: "G_c", scope: "目录", role: "coder",
         execute_at: new Date(execAt).toISOString() });});
     await sendW(fChat.hub, "整理资料", { requestId: "c-ch" });
     const created = (await fChat.tasks())[0]!;
@@ -1478,7 +1720,7 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     await fChat.restart();
     await fChat.waitTask((l) => l[0]?.status === "ready");
     eq(fChat.requests.length, 1);
-    has(JSON.stringify(fChat.requests[0]?.messages), "ALSO_CHECK_REFERENCES");
+    has(fChat.requests[0]?.prompt, "ALSO_CHECK_REFERENCES");
 
     const gt = gate();
     let runs = 0;
@@ -1562,19 +1804,25 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     eq((await fOff.tasks())[0]?.envId, offC.envId);});
 
   it.each(["report",
-    "wait"] as const)("relays scheduled question once after kulo_%s & fences repeat deletion",
+    "failed"] as const)("relays scheduled question once after external_%s & fences repeat deletion",
     async (mode) => {const q = "是否授权？";
-    const f = await openSchedHub(() => mode === "report" ? tt("kulo_report",
-        { state: "blocked", summary: "授权", question: q }) : tt("kulo_wait",
-          { reason: "user", detail: q }));
+    const f = await openSchedHub(
+      () => tt("kulo_report", { state: "blocked", summary: "授权", question: q }),
+      "收到",
+      false,
+      mode === "report" ? undefined : async (run, hub) => {
+        if (mode === "failed") { run.finish("failed", q); return; }
+        await scriptedToExtRun(() => hub, () => tt("kulo_report", { state: "blocked", summary: "授权", question: q }))(run);
+      },
+    );
     const card = await f.dispatch(`q-${mode}`, Date.now() + 50, 1);
     const expR = mode === "report" ? "coordinator" : "user";
     await f.waitTask((l) => l[0]?.waiting?.reason === expR);
     await waitFor(async () => (await f.hub.rootConversation.context(ctx)).entries.filter(RelE.is).length === 1);
     await f.hub.rootConversation.waitForIdle(ctx);
     mo((await f.hub.rootConversation.context(ctx)).entries.filter(RelE.is)[0]?.data,
-      { ticketId: card.id, state: "blocked", question: q });
-    mo((await f.tasks())[0], { status: "waiting", waiting: { reason: expR, detail: q },
+      { ticketId: card.id, state: "blocked", question: mode === "report" ? q : expect.stringContaining(q) });
+    mo((await f.tasks())[0], { status: "waiting", waiting: { reason: expR, detail: mode === "report" ? q : expect.stringContaining(q) },
       schedule: { nextRunAt: null } });
     if (mode === "report") {
       const gt = gate();

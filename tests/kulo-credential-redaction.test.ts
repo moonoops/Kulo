@@ -32,7 +32,7 @@ import {
   applySettingsBlockUpdate, hydrateSettingsFromConfig, type KuloDurableSettings,
 } from "../packages/hub/src/settings.js";
 import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
-import { MAX_WORKER_SHELL_TIMEOUT_SECONDS } from "../packages/hub/src/tools-worker.js";
+import { createOrchestratorCodingGuardExtension } from "../packages/hub/src/orchestrator-coding-guard.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { createHubFixture, createScriptedModels, textTurn } from "./helpers/hub-harness.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
@@ -1185,6 +1185,31 @@ describe("P0 foundation hardening", () => {
     const idx = caps.indexOf("worker-isolation");
     if (idx >= 0) caps.splice(idx, 1);
     expect(() => envManager.createExecutionEnv("local", rootDir, { sandboxed: true, offline: true })).toThrow(/refusing unsandboxed fallback/i);
-    eq(MAX_WORKER_SHELL_TIMEOUT_SECONDS, 1800);
+    let capturedArgs: Record<string, unknown> | undefined;
+    const guardExt = createOrchestratorCodingGuardExtension({
+      stateDir: rootDir,
+      mainWorkspaceDir: rootDir,
+      defaultIdentityDir: j(rootDir, "identity"),
+      getLiveIdentityDir: () => j(rootDir, "identity"),
+      getLiveMemoryAuthFile: () => undefined,
+      hasExternalWorkers: () => false,
+      envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
+      redact: (text: string) => text,
+      assertChatReadTarget: async () => undefined,
+      getProject: async () => { throw new Error("unexpected project lookup"); },
+    });
+    const bashWrap = guardExt.wraps!.find((w) => w.tool === "bash")!;
+    const wrappedBash = bashWrap.wrap({
+      name: "bash",
+      description: "bash",
+      parameters: {} as never,
+      execute: async (args) => { capturedArgs = args as Record<string, unknown>; return { content: [{ type: "text", text: "ok" }] }; },
+    } as never);
+    await wrappedBash.execute(
+      { command: "echo hi", timeout: 1800 } as never,
+      { conversationId: ROOT_CONVERSATION_ID, taskId: 1, snapshot: async () => ({ topics: { root: { id: "root", title: "Root" } }, conversationToTopic: { [String(ROOT_CONVERSATION_ID)]: "root" }, conversationToTicket: {} }) } as never,
+      ctx,
+    );
+    eq(capturedArgs, { command: "echo hi", timeout: 300 });
   });
 });
