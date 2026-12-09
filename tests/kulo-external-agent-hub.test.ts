@@ -254,6 +254,9 @@ function mockHubEnvs(hub: KuloHub, dir: string, devices: EnvNodeDescriptor[], de
     projectId: i.projectId, workspaceDir: i.path, directoryId: `dir:${i.path}`,
     revision: i.revision ?? 1, scratchRoot: j(dir, "scratch"), platform: "linux",
   }));
+  vi.spyOn(em, "cancelAndroid").mockImplementation(async (_id, i) => ({
+    version: 1, controlId: i.controlId, ticketId: i.ticketId, runEpoch: i.runEpoch, quiescent: true,
+  }));
   return listSpy;
 }
 
@@ -281,6 +284,7 @@ async function hubDispatchFx(opts: {
     makeEnvDescriptor({
       id: "phone", name: "phone", kind: "reverse-ws", executionKind: "native-device",
       platform: "android", arch: "arm64", rootDir: "", capabilities: ["android-device", "android-native-v1"],
+      android: { enabled: true, paused: false, grants: [] },
     }),
   ];
   devices.forEach((d) => fs.mkdirSync(d.rootDir || j(f.dir, "noop"), { recursive: true }));
@@ -473,8 +477,12 @@ describe("External agent settings, routing & model isolation", () => {
     ["Use cursor pagination", "用 cursor 遍历结果集", "把按钮改成 cursor pointer 样式"]
       .forEach((ph) => is(extractAgentDispatchIntent(ph, presets), undefined));
     const intI = extractAgentDispatchIntent("请用内置 Worker 帮我写技术文档", presets);
-    mo(resolveAgentDispatch({ roles: presets, intent: intI, requestedRole: "writer", taskKind: "writing" }), { role: "writer", source: "explicit" });
-    const wCodex = { ...presets, codex: makeRolePreset({ id: "codex", external: { kind: "codex", envId: "mac", verifiedAt: 1 } }) };
+    thr(() => resolveAgentDispatch({ roles: presets, intent: intI, requestedRole: "writer", taskKind: "writing" }), /内置 Coding Worker 已在 Kulo 0\.2\.0 移除/);
+    const wCodex = {
+      ...presets,
+      codex: makeRolePreset({ id: "codex", external: { kind: "codex", envId: "mac", verifiedAt: 1 } }),
+      checker: makeRolePreset({ ...presets.checker!, external: { kind: "claude-code", envId: "mac", verifiedAt: 1 } }),
+    };
     const inh = { agentId: "codex", source: "explicit" as const, requestedName: "Codex", taskKind: "coding" as const };
     mo(resolveAgentDispatch({ roles: wCodex, inheritedAssignment: inh, relaySettledReady: true, requestedRole: "checker", taskKind: "review" }), { role: "checker", readOnly: true });
     mo(resolveAgentDispatch({ roles: wCodex, inheritedAssignment: inh, relaySettledReady: true, requestedRole: "coder", taskKind: "review" }), { role: "codex", source: "explicit" });
@@ -505,18 +513,24 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
     const f = await hubDispatchFx({
       roles: {
         codex: noModel, "codex-hi": makeNativeRole("codex", { id: "codex-hi", thinkingLevel: "high" }),
+        "ext-ro": makeNativeRole("codex", { id: "ext-ro", readOnly: true }),
         "grok-bot": makeNativeRole("grok-bot"), unverified: makeNativeRole("codex", { id: "unverified", external: { kind: "codex", envId: CA } }),
         reader: { id: "reader", label: "R", whenToUse: "R", prompt: "R", enabled: true, provider: "openai", modelId: "hub-model", readOnly: true },
       },
     });
     const otherProj = await f.hub.projects.create({ commandId: "p-o", name: "O", deviceId: CB, workspaceDir: j(f.dir, "other") });
     for (const [cmd, ex, code] of [
-      ["bad-env", { envId: CB }, "agent_device_conflict"], ["bad-dom", { executionDomain: "android" as const }, "agent_project_conflict"],
-      ["bad-ph", { androidDeviceIds: ["phone"] }, "agent_project_conflict"], ["bad-res", { role: "grok-bot" }, "external_agent_unverified"],
+      ["bad-env", { envId: CB }, "agent_device_conflict"], ["bad-dom", { executionDomain: "android" as const }, "android_device_unavailable"],
+      ["bad-res", { role: "grok-bot" }, "external_agent_unverified"],
       ["bad-unv", { role: "unverified" }, "external_agent_unverified"], ["bad-proj", { projectId: otherProj.id }, "agent_project_conflict"],
+      ["bad-int", { role: "reader" }, "builtin_worker_removed"],
     ] as const) {
       await rej(f.dispatch(cmd, ex), { code });
     }
+    const cAnd = await f.dispatch("ext-and", { executionDomain: "android", androidDeviceIds: ["phone"] });
+    const tAnd = await f.settled(cAnd.id);
+    eq([tAnd.executionDomain, tAnd.androidDeviceIds], ["android", ["phone"]]);
+    is(f.runCalls()[0]![1].androidAvailable, true);
     const fImg = await hubDispatchFx();
     const rView = fImg.hub.getSettingsView().blocks.roles;
     await rej(fImg.hub.updateSettingsBlock("roles", rView.revision, {
@@ -526,13 +540,14 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
     const boundProj = await f.hub.projects.create({ commandId: "p-b", name: "B", deviceId: CA, workspaceDir: j(f.dir, "bound") });
     const c1 = await f.dispatch("def-model", { projectId: boundProj.id });
     is((await f.settled(c1.id)).projectId, boundProj.id);
-    const r0 = f.runCalls()[0]![1];
+    const r0 = f.runCalls()[1]![1];
     eq([Object.hasOwn(r0, "modelId"), Object.hasOwn(r0, "thinkingLevel")], [false, false]);
     const c2 = await f.dispatch("hi-think", { role: "codex-hi" });
     await f.settled(c2.id);
-    is(f.runCalls()[1]![1].thinkingLevel, "high");
-    const cRo = await f.dispatch("int-ro", { role: "reader" });
-    eq([(await tkt(f.hub, cRo.id))!.readOnly, f.execution.mock.calls.some(([, , o]) => o?.readOnly === true)], [true, true]);
+    is(f.runCalls()[2]![1].thinkingLevel, "high");
+    const cRo = await f.dispatch("ext-ro", { role: "ext-ro" });
+    await f.settled(cRo.id);
+    eq([(await tkt(f.hub, cRo.id))!.readOnly, f.runCalls()[3]![1].readOnly], [true, true]);
 
     await f.hub.close();
     const rest = await createHubFixture({
@@ -1095,20 +1110,25 @@ describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watch
         out.tools = await m.list();
         out.privCode = (await m.call("kulo_memory_recall", { query: "secret", bank: "private" })).body.error?.code ?? 0;
         out.rec = await m.txt("kulo_memory_recall", { query: "API 错误约定" });
-        await m.call("kulo_memory_ingest", { title: "约定", content: "staged 默认启用" });
+        out.ingestErr = (await m.call("kulo_memory_ingest", { title: "约定", content: "staged 默认启用" })).body.error?.code ?? 0;
         out.cList = await m.txt("kulo_connections");
         out.cUse = await m.txt("kulo_connection_use", { connection_id: conn.id, operation: "http", path: "/v1/health", method: "GET" });
         fs.writeFileSync(j(pipe.options.cwd, "summary.html"), "<h1>OK</h1>\n");
-        await m.call(REP_T, { state: "ready", summary: "ok", deliverable: "summary.html", files: [{ path: "summary.html", name: "summary.html", mime_type: "text/html" }] });
+        await m.call(REP_T, {
+          state: "ready", summary: "ok", deliverable: "summary.html",
+          files: [{ path: "summary.html", name: "summary.html", mime_type: "text/html" }],
+          proposed_facts: [{ title: "约定", content: "staged 默认启用" }],
+        });
         fake.completeCodexTurn();
       },
     });
     bindExtSvc(hub, root, fake.pipeFactory, { toolHandler: getH(), grant: { id: proj.directoryId, projectId: proj.id, path: projDir } });
     const card = await hub.dispatchTicket({ commandId: "dispatch-p3", title: "API", goal: "查阅共享记忆", scope: "**", role: "codex-dev", projectId: proj.id, connectionIds: [conn.id] });
     const done = await readyTkt(hub, card.id);
-    hasAll(out.tools, CTX_T, REP_T, "kulo_memory_recall", "kulo_memory_ingest", "kulo_connections", "kulo_connection_use");
+    hasAll(out.tools, CTX_T, REP_T, "kulo_memory_recall", "kulo_connections", "kulo_connection_use", "kulo_browser", "kulo_desktop", "kulo_skill", "kulo_living_summary");
+    no(out.tools, "kulo_memory_ingest");
     no(out.tools, COL);
-    eq([out.privCode, privHits, execConn.mock.calls.length, done.latestReport?.attachments?.[0]?.name], [-32602, [], 1, "summary.html"]);
+    eq([out.privCode, out.ingestErr, privHits, execConn.mock.calls.length, done.latestReport?.attachments?.[0]?.name], [-32602, -32602, [], 1, "summary.html"]);
     ([[out.prompt, "ProjectError code"], [out.rec, "ProjectError code"], [out.cList, conn.id], [out.cUse, "secret_present=true"]] as const)
       .forEach(([val, sub]) => has(val, sub));
     no(out.cList, secret);

@@ -19,6 +19,7 @@ import {
   collectContextTools, contentText, createHubFixture, reportTurn, seedKuloTicket, sendAndWait,
   textTurn as txt, toolTurn as call,
 } from "./helpers/hub-harness.js";
+import { defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectWsClient } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { routeSettingsTitleRequests } from "./helpers/settings-title-provider.js";
@@ -391,15 +392,28 @@ describe("settings assistant protocol flow, attachments, sessions, dispatch, and
 
   it("dispatches workers, routes dual-window main-chat actions, seals join_ref pairing, and isolates peer SSH/host_action", async () => {
     const fd = makeFixture();
+    const scoutExt = defaultMockRolesAndClients({ roleId: "scout" });
+    fd.init.config = {
+      ...fd.init.config,
+      roles: { scout: { ...scoutExt.roles.scout!, readOnly: true, allowSubagents: false, dispatchPolicy: undefined } },
+      externalClients: scoutExt.externalClients,
+    };
     fd.provider.setResponses([
       () => call("tool_search", { query: "kulo_dispatch", limit: 3 }),
       () => call("kulo_dispatch", { command_id: "cmd-env", title: "env", goal: "env", scope: "ro", role: "scout" }),
-      () => txt("disp"), () => call("kulo_report", { state: "ready", summary: "ok" }), () => txt("passed"),
+      () => txt("disp"), () => txt("passed"),
       () => multi([["tool_search", { query: "打开设置添加 API 密钥", limit: 3 }], ["tool_search", { query: "切换深色模式夜间主题", limit: 3 }]]),
       () => multi([["kulo_settings_navigate", { module: "models", intent: "add-api" }], ["kulo_settings_appearance", { mode: "dark" }]]),
       () => txt("switched"),
     ]);
     const hD = await openHub(fd.init);
+    installMockExternalWorker(hD, {
+      onRun: async (h) => {
+        await h.callHubTool(hD, "kulo_task_report", { state: "ready", summary: "ok" });
+        h.emitText("ok");
+        h.finish("completed");
+      },
+    });
     const saD = hD.settingsAssistant;
     await saD.send("env", ctx, "disp-s");
     const sD = await settledText(hD, "passed");
@@ -984,10 +998,12 @@ async function unitFx(opts: {
 
 async function httpFx(opts: {
   localEnv?: boolean; reply?: (ctx: TranscriptContext) => ReturnType<typeof txt> | Promise<ReturnType<typeof txt>>;
+  config?: Parameters<typeof createHubFixture>[0]["config"];
 } = {}) {
   const reqs: TranscriptContext[] = [];
   const f = await createHubFixture({
     http: true, prefix: "kulo-ph-", modelId: "pers-main", enableLocalEnv: opts.localEnv !== false,
+    config: opts.config,
     respond: async (ctx) => (reqs.push(JSON.parse(js(ctx)) as TranscriptContext), (await opts.reply?.(ctx)) ?? txt("已收到。")),
   });
   return { ...f, api: f.api!, reqs };
@@ -1271,22 +1287,38 @@ describe("personality HTTP, main-model review, tool boundary & usage", () => {
   });
 
   it("isolates personality tools from Workers and drives tool-free/deferred/late reviews", async () => {
+    const ext = defaultMockRolesAndClients();
     const f = await httpFx({
       localEnv: true,
+      config: { roles: { coder: { ...ext.roles.coder!, dispatchPolicy: undefined } }, externalClients: ext.externalClients },
       reply: (ctx) => collectContextTools(ctx).has("kulo_dispatch")
-        ? (ctx.messages.some((m) => m.role === "toolResult") ? txt("已安排。") : call("kulo_dispatch", { command_id: "p-wc", title: "边界", goal: "汇报", scope: "只读" }))
+        ? (ctx.messages.some((m) => m.role === "toolResult") ? txt("已安排。") : call("kulo_dispatch", { command_id: "p-wc", title: "边界", goal: "汇报", scope: "只读", role: "coder" }))
         : reportTurn("完成"),
+    });
+    const extReqs: P.ExternalAgentRequest[] = [];
+    const toolRejects: string[] = [];
+    const pTools = [PROP_TOOL, "kulo_relationship_update", "kulo_identity_read"];
+    installMockExternalWorker(f.hub, {
+      onRun: async (h) => {
+        extReqs.push(h.req);
+        for (const t of pTools) {
+          await h.callHubTool(f.hub, t, {}).catch((e: { code?: string }) => toolRejects.push(String(e?.code ?? e)));
+        }
+        await h.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "完成" });
+        h.emitText("完成");
+        h.finish("completed");
+      },
     });
     await f.hub.sendUserMessage("检查 Worker 边界。");
     await waitFor(async () => (await f.hub.getBoardSnapshot()).tickets[0]?.status === "ready");
-    const wrkReq = f.reqs.find((r) => collectContextTools(r).has("kulo_report"))!;
-    const pTools = [PROP_TOOL, "kulo_relationship_update", "kulo_identity_read"];
     eq((await f.hub.rootConversation.agent(BG)).deferred.map((t) => t.name), expect.arrayContaining(pTools.slice(0, 2)));
-    const st = (await f.hub.harness.snapshot(KuloStateDoc, BG))!;
-    const wConv = (await f.hub.harness.conversation(Object.values(st.tickets)[0]!.workerConversationId as never, BG))!;
-    const wCall = (await wConv.agent(BG)).callable.map((t) => t.name);
-    pTools.forEach((n) => eq([collectContextTools(wrkReq).has(n), wCall.includes(n)], [false, false]));
-    no(js(wrkReq), "kulo_relationship");
+    const extReq = extReqs.find((r): r is Extract<P.ExternalAgentRequest, { operation: "run" }> => r.operation === "run")!;
+    eq(toolRejects, pTools.map(() => "external_task_tool_unknown"));
+    pTools.forEach((n) => eq([
+      (P.EXTERNAL_AGENT_MCP_TOOL_NAMES as readonly string[]).includes(n),
+      (extReq.enabledMcpTools ?? []).includes(n),
+    ], [false, false]));
+    no(js(extReq), "kulo_relationship");
 
     const gate = createGate();
     const reviews: TranscriptContext[] = [];
