@@ -68,13 +68,28 @@ export function normalizeCompactionConfig(raw: unknown, fb = DEFAULT_COMPACTION_
   };
 }
 
+export const MAIN_BRAIN_KINDS: ReadonlySet<P.ExternalAgentKind> = new Set([
+  "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp",
+]);
+const MAIN_BRAIN_POSTURES = new Set<P.MainBrainPosture>(["isolated_brain", "federated_os"]);
+
+function resolveMainBrainKind(rawProvider: unknown): P.ExternalAgentKind | undefined {
+  if (typeof rawProvider !== "string") return undefined;
+  const trimmed = rawProvider.trim();
+  const parsed = P.parseMainBrainProviderId(trimmed);
+  if (parsed && MAIN_BRAIN_KINDS.has(parsed)) return parsed;
+  return MAIN_BRAIN_KINDS.has(trimmed as P.ExternalAgentKind) ? (trimmed as P.ExternalAgentKind) : undefined;
+}
+
 export function parseMainBrainConfig(raw: unknown): P.MainBrainConfig | undefined {
   if (raw == null) return undefined;
   const r = asRecord(raw);
   if (!r) err("主对话模型配置无效。");
-  if (Object.keys(r).some((k) => k !== "provider" && k !== "modelId" && k !== "thinkingLevel")) err("主对话模型配置包含无效字段。");
-  const provider = typeof r.provider === "string" ? r.provider.trim() : "";
-  if (!P.isMainBrainProviderId(provider)) err("不支持的主对话模型供应商。");
+  if (Object.keys(r).some((k) => k !== "provider" && k !== "modelId" && k !== "thinkingLevel" && k !== "posture")) {
+    err("主对话模型配置包含无效字段。");
+  }
+  const kind = resolveMainBrainKind(r.provider);
+  if (!kind) err("不支持的主对话模型供应商。");
   const modelId = PC.checkPublicText(r.modelId, 200);
   if (!modelId) err("请填写有效的主对话模型 ID。");
   let thinkingLevel: P.ThinkingEffort = "medium";
@@ -83,21 +98,30 @@ export function parseMainBrainConfig(raw: unknown): P.MainBrainConfig | undefine
     if (!t || t === "auto" || !PC.EFFORT_TOKEN_RE.test(t)) err("主对话模型的思考强度无效。");
     thinkingLevel = t as P.ThinkingEffort;
   }
-  return { provider, modelId, thinkingLevel };
+  let posture: P.MainBrainPosture = P.mainBrainPostureForKind(kind);
+  if (r.posture !== undefined) {
+    if (typeof r.posture !== "string" || !MAIN_BRAIN_POSTURES.has(r.posture as P.MainBrainPosture)) {
+      err("主对话模型的运行姿态无效。");
+    }
+    posture = r.posture as P.MainBrainPosture;
+  }
+  return { provider: P.mainBrainProviderId(kind), modelId, thinkingLevel, posture };
 }
 
 export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined, clientsMap?: Readonly<Record<string, P.ExternalClientConnection>>) {
   if (!mainBrain) return;
   const parsed = parseMainBrainConfig(mainBrain)!;
-  const clients = Object.values(clientsMap ?? {}).filter((c) => c.kind === "antigravity");
-  if (!clients.length) err("请先在「智能体 → 第三方 Agent」连接 Antigravity 客户端。");
+  const kind = P.parseMainBrainProviderId(parsed.provider)!;
+  const label = P.EXTERNAL_CLIENT_KIND_LABELS[kind] ?? kind;
+  const clients = Object.values(clientsMap ?? {}).filter((c) => c.kind === kind);
+  if (!clients.length) err(`请先在「智能体 → 第三方 Agent」连接 ${label} 客户端。`);
   if (!clients.some((c) => (c.models?.length ?? 0) > 0)) return;
   const matched = clients.flatMap((c) => { const m = (c.models ?? []).find((i) => i.id === parsed.modelId); return m ? [{ c, m }] : []; });
-  if (!matched.length) err(`Antigravity 客户端中不存在模型「${parsed.modelId}」。`);
+  if (!matched.length) err(`${label} 客户端中不存在模型「${parsed.modelId}」。`);
   let hasUnknown = false; let hasSupported = false;
   const supported = new Set<string>();
   for (const { c, m } of matched) {
-    const policy = P.resolveExternalModelEffortPolicy(m, "antigravity", c.models);
+    const policy = P.resolveExternalModelEffortPolicy(m, kind, c.models);
     if (policy.capability === "supported") { hasSupported = true; policy.efforts.forEach((e) => supported.add(e)); }
     else if (policy.capability === "unknown") hasUnknown = true;
   }
@@ -109,10 +133,12 @@ export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined
 export function resolveMainBrainBlockUpdate(
   val: Record<string, unknown>, prev: P.MainBrainConfig | undefined, clients?: Readonly<Record<string, P.ExternalClientConnection>>,
 ): P.MainBrainConfig | undefined {
-  const next = Object.hasOwn(val, "mainBrain")
+  const hasExplicit = Object.hasOwn(val, "mainBrain");
+  const next = hasExplicit
     ? parseMainBrainConfig(val.mainBrain)
-    : (val.defaultProvider !== undefined || val.defaultModel !== undefined ? undefined : prev);
-  if (next && (!prev || !isDeepStrictEqual(next, prev))) validateMainBrainConfig(next, clients);
+    : (val.defaultProvider !== undefined || val.defaultModel !== undefined ? undefined : (prev ? parseMainBrainConfig(prev) : undefined));
+  const prevNorm = prev ? (() => { try { return parseMainBrainConfig(prev); } catch { return prev; } })() : undefined;
+  if (next && hasExplicit && (!prevNorm || !isDeepStrictEqual(next, prevNorm))) validateMainBrainConfig(next, clients);
   return next;
 }
 
@@ -393,19 +419,31 @@ export function migrateSettingsRolesOnHydrate(doc: Partial<RoleSettingsTarget>):
   if (fresh && !doc.rolesMigratedV3) {
     const prev = doc.roles ?? {};
     const out: Record<string, P.RolePreset> = {};
-    for (const [id, preset] of Object.entries(fresh)) {
-      const old = prev[id] ?? (LEGACY_MAP[id] ? prev[LEGACY_MAP[id]!] : undefined);
-      out[id] = !old ? { ...preset } : upgradeRoleTexts(id, preset, {
-        ...preset,
-        ...compact({
-          provider: old.provider || undefined, modelId: old.modelId || undefined, enabled: old.enabled,
-          readOnly: old.readOnly, allowSubagents: old.allowSubagents, thinkingLevel: old.thinkingLevel,
-          dispatchPolicy: old.dispatchPolicy ? PC.clonePlain(old.dispatchPolicy) : undefined,
-        }),
-        label: old.label, whenToUse: old.whenToUse, prompt: old.prompt,
-      });
+    // Preserve existing user external clients and role settings without force-seeding deleted built-in presets.
+    for (const [id, c] of Object.entries(prev)) {
+      if (!c) continue;
+      if (c.external || c.externalClientId) {
+        out[id] = PC.clonePlain(c);
+        continue;
+      }
+      const targetId = LEGACY_MAP[id] ?? id;
+      const preset = fresh[targetId];
+      if (preset) {
+        if (!out[targetId]) {
+          out[targetId] = upgradeRoleTexts(targetId, preset, {
+            ...preset,
+            ...compact({
+              provider: c.provider || undefined, modelId: c.modelId || undefined, enabled: c.enabled,
+              readOnly: c.readOnly, allowSubagents: c.allowSubagents, thinkingLevel: c.thinkingLevel,
+              dispatchPolicy: c.dispatchPolicy ? PC.clonePlain(c.dispatchPolicy) : undefined,
+            }),
+            label: c.label, whenToUse: c.whenToUse, prompt: c.prompt,
+          });
+        }
+      } else if (!LEGACY_IDS.has(id)) {
+        out[id] = PC.clonePlain(c);
+      }
     }
-    for (const [id, c] of Object.entries(prev)) if (!LEGACY_IDS.has(id)) out[id] = PC.clonePlain(c);
     doc.roles = out;
     doc.rolesMigratedV2 = doc.rolesMigratedV3 = doc.rolesMigratedV4 = doc.rolesMigratedV5 = true;
   } else if (fresh) {

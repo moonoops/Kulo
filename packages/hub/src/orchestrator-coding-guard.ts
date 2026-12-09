@@ -68,6 +68,27 @@ export interface OrchestratorCodingGuardDeps extends ProtectedPathCheckerConfig 
   envManager: Pick<EnvManager, "localEnvId" | "isLocalEnv">; redact: (text: string) => string;
   assertChatReadTarget: (convId: number, toolTaskId: number, envId: string | undefined, ctx: Context, topic?: { targetDeviceId?: string }) => Promise<void>;
   getProject: (projectId: string, ctx: Context) => Promise<ProjectRecord>;
+  hasExternalWorkers?: () => boolean;
+}
+
+function expandHomeToken(token: string): string {
+  if (token === "~" || token === "$HOME" || token === "${HOME}") return os.homedir();
+  if (token.startsWith("~/") || token.startsWith("~\\")) return path.join(os.homedir(), token.slice(2));
+  if (token.startsWith("$HOME/") || token.startsWith("$HOME\\")) return path.join(os.homedir(), token.slice(6));
+  if (token.startsWith("${HOME}/") || token.startsWith("${HOME}\\")) return path.join(os.homedir(), token.slice(8));
+  return token;
+}
+
+function extractCommandPathTokens(cmd: string): string[] {
+  return cmd
+    .split(/[\s"'`<>;|&()=]+/u)
+    .map((t) => t.trim())
+    .filter((t) => Boolean(t && !t.startsWith("-") && (
+      t.includes("/") || t.includes("\\") || t === "~" || t === "$HOME" || t === "${HOME}" || t === ".env"
+      || HOME_SENSITIVE.includes(t as typeof HOME_SENSITIVE[number])
+      || KULO_CORE_STATE_SENSITIVE_NAMES.includes(t as typeof KULO_CORE_STATE_SENSITIVE_NAMES[number])
+      || isRemoteKuloCorePath(t)
+    )));
 }
 
 export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuardDeps) {
@@ -99,9 +120,11 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
         const targetEnvId = proj?.deviceId ?? (api.env?.id === "node:local" ? localId : api.env?.id?.startsWith("pi-env:") ? api.env.id.slice(7) : localId);
         const isLocal = api.env?.id === "node:local" || d.envManager.isLocalEnv(targetEnvId);
         const trusted = !activeSet && d.getExecutionTrustMode?.() === "trusted";
+        const enforceRedirectGuard = d.hasExternalWorkers ? d.hasExternalWorkers() !== false : true;
         const tickets = Object.values(st?.tickets ?? {});
 
         const checkLock = (targetPath: string) => {
+          if (!enforceRedirectGuard) return undefined;
           const probe = { envId: targetEnvId, workspaceDir: isLocal ? safeCanonicalPath(targetPath) : targetPath, readOnly: false } as TicketRecord;
           const hit = tickets.find((t) =>
             S.isTicketHoldingWriteLock(t) && S.ticketsShareWriteScope(probe, isLocal && d.envManager.isLocalEnv(t.envId) && t.workspaceDir ? { ...t, workspaceDir: safeCanonicalPath(t.workspaceDir) } : t),
@@ -112,10 +135,11 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
         if (name !== "bash") {
           const raw = String((args as { path?: unknown })?.path ?? "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/gu, " ").replace(/^@/u, "");
           let abs: string;
-          try { abs = api.env ? getOrThrow(await api.env.absolutePath(raw, ctx)) : path.resolve(wsDir, raw); } catch (e) { return redactErr(e); }
+          try { abs = api.env ? getOrThrow(await api.env.absolutePath(raw, ctx)) : path.resolve(wsDir, expandHomeToken(raw)); } catch (e) { return redactErr(e); }
           if (isLocal) {
             const b = checkProtected(abs, { forceSandboxed: activeSet });
             if (b) return toolErrorResult(b);
+            if (isRemoteKuloCorePath(abs)) return toolErrorResult("禁止直接读取或修改 Kulo 核心运行状态、配置或加密凭据文件。");
           } else {
             const canon = api.env ? await api.env.canonicalPath(abs, ctx) : undefined;
             const rc = canon?.ok ? canon.value : abs;
@@ -138,13 +162,29 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
           || KULO_CORE_STATE_SENSITIVE_NAMES.some((n) => cmd.includes(path.join(d.stateDir, n)))
           || (!trusted && /\b(?:systemd-creds|secret-tool)\b/.test(cmd)) || /\.secure[/\\]linux-keystore\b/.test(cmd)
         ) return toolErrorResult("禁止通过 bash 直接访问私有身份目录或 Kulo 核心状态凭据文件。");
+        for (const tok of extractCommandPathTokens(cmd)) {
+          const expanded = expandHomeToken(tok);
+          if (isRemoteKuloCorePath(expanded) || isRemoteKuloCorePath(tok)) {
+            return toolErrorResult("禁止通过 bash 直接访问 Kulo 核心运行状态、数据库或凭据文件。");
+          }
+          if (!trusted && (path.posix.basename(expanded.replace(/\\/g, "/")) === ".env" || isApplicationPrivatePath(expanded))) {
+            return toolErrorResult("主脑沙箱禁止通过 bash 直接访问敏感密钥或私有应用数据。");
+          }
+          if (isLocal) {
+            const resolved = path.resolve(wsDir, expanded);
+            const blocked = checkProtected(resolved, { forceSandboxed: activeSet });
+            if (blocked) return toolErrorResult(blocked);
+          }
+        }
         const wsLock = checkLock(wsDir);
         if (wsLock) return toolErrorResult(wsLock);
-        const locked = tickets.find((t) => {
-          if (!S.isTicketHoldingWriteLock(t) || !t.workspaceDir || !(isLocal ? d.envManager.isLocalEnv(t.envId) : t.envId === targetEnvId)) return false;
-          const ws = isLocal ? safeCanonicalPath(t.workspaceDir) : t.workspaceDir;
-          return cmd.includes(t.workspaceDir) || (ws !== t.workspaceDir && cmd.includes(ws));
-        });
+        const locked = enforceRedirectGuard
+          ? tickets.find((t) => {
+            if (!S.isTicketHoldingWriteLock(t) || !t.workspaceDir || !(isLocal ? d.envManager.isLocalEnv(t.envId) : t.envId === targetEnvId)) return false;
+            const ws = isLocal ? safeCanonicalPath(t.workspaceDir) : t.workspaceDir;
+            return cmd.includes(t.workspaceDir) || (ws !== t.workspaceDir && cmd.includes(ws));
+          })
+          : undefined;
         if (locked) return toolErrorResult(`目标工作区 ${locked.workspaceDir} 正在由活跃工单 ${locked.id}（${locked.title}）持有写锁；请勿在主脑争抢同一目录写锁，改用 kulo_steer('${locked.id}') 或等待其释放写锁。`);
         const [defT, maxT] = trusted ? BASH_TIMEOUTS.trusted : BASH_TIMEOUTS.sandboxed;
         const rawT = (args as { timeout?: unknown })?.timeout;

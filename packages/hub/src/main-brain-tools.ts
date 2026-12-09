@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import {
   MainCheckinScheduleSpecSchema,
   type AssistantItemView, type AssistantPendingAction, type AssistantWatchRule,
-  type AssistantWorkspaceSnapshot, type MainCheckinScheduleSpec,
+  type AssistantWorkspaceSnapshot, type MainBrainMcpToolName, type MainCheckinScheduleSpec,
 } from "@kulo/protocol";
 import type { AssistantCoordinator } from "./assistant-engine.js";
 import type { AssistantLedger } from "./assistant-ledger.js";
@@ -11,7 +11,7 @@ import { findMutedAppsConflict, sanitizeQuietHoursInput, sanitizeWatchRuleInput 
 import type { AssistantDurableState } from "./assistant-state.js";
 import type { LarkConnectorService } from "./connectors/lark-connector.js";
 import type { SparkMailService } from "./connectors/spark-mail-service.js";
-import { compact } from "./core/validation.js";
+import { compact, isRecord } from "./core/validation.js";
 import type { MainCheckinScheduler } from "./main-checkin-scheduler.js";
 import type { AssistantWatchRuleHost } from "./tools-assistant.js";
 
@@ -40,6 +40,79 @@ export interface MainBrainScheduleDeps {
   workspaceSnapshot: () => Promise<AssistantWorkspaceSnapshot>;
   assistantDocSnapshot: (ctx?: Context) => Promise<Readonly<AssistantDurableState> | undefined>;
   redact: (text: string) => string;
+}
+
+export interface MainBrainCapabilitySource {
+  conversationId: number;
+  topicId: string;
+  envId: string;
+  inputEntryIds: number[];
+  sourceDeviceId?: string;
+  callId: string;
+  markPrivateHealth: () => void;
+}
+export type MainBrainCapabilityHandler = (src: MainBrainCapabilitySource, args: Record<string, unknown>) => Promise<unknown>;
+export interface MainBrainCapabilitiesDeps {
+  browser?: MainBrainCapabilityHandler;
+  desktop?: MainBrainCapabilityHandler;
+  android?: MainBrainCapabilityHandler;
+  skill?: MainBrainCapabilityHandler;
+  connections?: MainBrainCapabilityHandler;
+  web?: MainBrainCapabilityHandler;
+  present?: MainBrainCapabilityHandler;
+  life?: MainBrainCapabilityHandler;
+}
+export type MainBrainCapabilityToolName = Exclude<
+  MainBrainMcpToolName,
+  "kulo_memory" | "kulo_dispatch" | "kulo_tasks" | "kulo_messages" | "kulo_schedule"
+>;
+export const MAIN_BRAIN_CAPABILITY_TOOL_MAP: Readonly<Record<MainBrainCapabilityToolName, keyof MainBrainCapabilitiesDeps>> = {
+  kulo_browser: "browser",
+  kulo_desktop: "desktop",
+  kulo_android: "android",
+  kulo_skill: "skill",
+  kulo_connections: "connections",
+  kulo_web: "web",
+  kulo_present: "present",
+  kulo_life: "life",
+};
+const CAPABILITY_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function assertSafeCapabilityArgs(value: unknown, h: MainBrainToolArgHelpers): Record<string, unknown> {
+  if (!isRecord(value)) h.badArg("参数无效。");
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    const node = stack.pop();
+    if (Array.isArray(node)) {
+      for (const item of node) if (item && typeof item === "object") stack.push(item);
+      continue;
+    }
+    if (!node || typeof node !== "object") continue;
+    for (const [k, v] of Object.entries(node)) {
+      if (CAPABILITY_FORBIDDEN_KEYS.has(k)) h.badArg(`不支持字段 '${k}'。`);
+      if (typeof v === "string" && v.includes("\0")) h.badArg("参数包含非法空字符。");
+      if (v && typeof v === "object") stack.push(v);
+    }
+  }
+  return value;
+}
+
+export async function dispatchMainBrainCapability(
+  capabilities: MainBrainCapabilitiesDeps | undefined,
+  toolName: MainBrainCapabilityToolName,
+  rawArgs: unknown,
+  turn: Omit<MainBrainCapabilitySource, "callId">,
+  h: MainBrainToolArgHelpers,
+  onUnavailable: (toolName: MainBrainCapabilityToolName, key: keyof MainBrainCapabilitiesDeps) => never,
+): Promise<unknown> {
+  const args = assertSafeCapabilityArgs(rawArgs, h);
+  if (toolName === "kulo_life" && typeof args.action === "string" && args.action.startsWith("health_")) {
+    turn.markPrivateHealth();
+  }
+  const key = MAIN_BRAIN_CAPABILITY_TOOL_MAP[toolName];
+  const handler = capabilities?.[key];
+  if (!handler) onUnavailable(toolName, key);
+  return handler({ ...turn, callId: `mb-${toolName}:${turn.conversationId}:${randomUUID()}` }, args);
 }
 
 const MESSAGES_FIELDS = [

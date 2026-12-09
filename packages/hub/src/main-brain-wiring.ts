@@ -7,8 +7,9 @@ import { getOrThrow } from "@earendil-works/pi-durable/env";
 import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
 import {
   MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText,
-  type DispatchTargetScope, type ExternalAgentInputAttachment, type HindsightMemoryConfig,
-  type MainBrainMcpToolName, type TicketCardView, type TicketRecord,
+  type AgentCapabilityHints, type DispatchTargetScope, type ExternalAgentInputAttachment,
+  type ExternalAgentKind, type HindsightMemoryConfig, type MainBrainMcpToolName,
+  type MainBrainPosture, type TicketCardView, type TicketRecord,
 } from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
@@ -20,8 +21,9 @@ import { readIdentityContext } from "./identity-files.js";
 import { MainBrainAcpRunner, type MainBrainAuthorizedTurn, type MainBrainSettingsSlice } from "./main-brain-acp-runner.js";
 import { selectMainBrainInlineImageIds, type MainBrainUploadReader } from "./main-brain-delta-sync.js";
 import {
-  dispatchMainBrainMessages, dispatchMainBrainSchedule,
-  type MainBrainMessagesDeps, type MainBrainScheduleDeps, type MainBrainToolArgHelpers,
+  dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
+  type MainBrainCapabilitiesDeps, type MainBrainCapabilityHandler, type MainBrainCapabilitySource,
+  type MainBrainCapabilityToolName, type MainBrainMessagesDeps, type MainBrainScheduleDeps, type MainBrainToolArgHelpers,
 } from "./main-brain-tools.js";
 import { findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
 import type { KuloProjects } from "./projects.js";
@@ -31,7 +33,10 @@ import type { DispatchTicketInput, ModelOriginTurn, TicketDispatchService } from
 import type { DispatchTicketModelOutcome, SteerTicketParams } from "./tools-router.js";
 import { sanitizeDiskFilename, type KuloUploadStore } from "./uploads.js";
 
-export type { MainBrainAuthorizedTurn, MainBrainMessagesDeps, MainBrainScheduleDeps };
+export type {
+  MainBrainAuthorizedTurn, MainBrainCapabilitiesDeps, MainBrainCapabilityHandler,
+  MainBrainCapabilitySource, MainBrainMessagesDeps, MainBrainScheduleDeps,
+};
 export const MAIN_BRAIN_MCP_RESULT_MAX_BYTES = 128 * 1024;
 const ALLOWED_TOOLS = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -53,6 +58,7 @@ export interface MainBrainMcpDispatchDeps {
   ): Promise<unknown>;
   messages?: MainBrainMessagesDeps;
   schedule?: MainBrainScheduleDeps;
+  capabilities?: MainBrainCapabilitiesDeps;
   memoryRecall(query: string, budget?: "low" | "mid" | "high"): Promise<unknown>;
   memoryRetain(content: string): Promise<unknown>;
   historySearch(convId: number, query: string): Promise<unknown>;
@@ -234,6 +240,19 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         if (!deps.schedule) fail("main_brain_tool_unavailable", "周期定时与关注规则暂不可用。");
         return clean(await dispatchMainBrainSchedule(deps.schedule, inv.args, turn, ARG_HELPERS));
       }
+      case "kulo_life":
+      case "kulo_browser":
+      case "kulo_desktop":
+      case "kulo_android":
+      case "kulo_skill":
+      case "kulo_connections":
+      case "kulo_web":
+      case "kulo_present": {
+        return clean(await dispatchMainBrainCapability(
+          deps.capabilities, inv.name as MainBrainCapabilityToolName, inv.args, turn, ARG_HELPERS,
+          (name) => fail("main_brain_tool_unavailable", `能力工具 ${name} 暂不可用。`),
+        ));
+      }
     }
   };
 }
@@ -317,10 +336,19 @@ export function createMainBrainWiring(d: {
   };
   messages?: MainBrainMessagesDeps;
   schedule?: MainBrainScheduleDeps;
+  capabilities?: MainBrainCapabilitiesDeps;
+  getLivingSummary?: (projectId?: string) => Promise<string | undefined>;
+  updateLivingSummary?: (input: { projectId?: string; userText: string; assistantText: string; privateHealth?: boolean }) => Promise<void>;
+  getSkillBundlePaths?: (kind: ExternalAgentKind) => Promise<string[]>;
+  resolveEnabledMcpTools?: (opts: { kind: ExternalAgentKind; posture: MainBrainPosture; capabilityHints?: AgentCapabilityHints }) => string[];
   onLiveChange: (topicId: string, convId: number) => void; redact: (t: string) => string;
 }): MainBrainWiring {
   const runner = new MainBrainAcpRunner({
     ...d,
+    getLivingSummary: d.getLivingSummary,
+    updateLivingSummary: d.updateLivingSummary,
+    getSkillBundlePaths: d.getSkillBundlePaths,
+    resolveEnabledMcpTools: d.resolveEnabledMcpTools,
     listProjects: () => d.projects.list(BACKGROUND_CONTEXT),
     getIdentityDocuments: () => { try { return readIdentityContext(d.getIdentityDir()); } catch { return []; } },
     getTopicMeta: async (tid) => {
@@ -347,6 +375,7 @@ export function createMainBrainWiring(d: {
     decideHostAction: d.tickets.decideHostAction,
     messages: d.messages,
     schedule: d.schedule,
+    capabilities: d.capabilities,
     listTickets: async (convId, taskId) => {
       const state = await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
       if (taskId) {
