@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { ExternalAgentModelInfo, ExternalAgentQuotaProbeResult } from "@kulo/protocol";
+import type { Options, SdkPluginConfig, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { AgentCapabilityHints, ExternalAgentModelInfo, ExternalAgentQuotaProbeResult } from "@kulo/protocol";
 import { headersMap, managedNativeProcess, nativeAgentEnvironment, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import * as Q from "./external-agent-quota.js";
 import * as R from "./external-agent-rpc.js";
@@ -78,11 +78,59 @@ async function openClaudeQuery(cfg: {
   return { agent, release: (go: boolean) => st.rel(go), stop, cleanup: () => st.cleanup?.() ?? Promise.resolve(false) };
 }
 
+const CLAUDE_PLUGIN_PREFIX = "mcp__kulo-brain__";
+const isSafeClaudePath = (v: string): boolean => path.isAbsolute(v) && !R.CTRL_RE.test(v);
+
+function parseSafeClaudeExtraArgs(
+  rawArgs: readonly string[] | undefined, iso: boolean,
+): { extraArgs?: Record<string, string | null>; plugins?: SdkPluginConfig[] } {
+  if (!rawArgs?.length) return {};
+  const pluginDirs: string[] = [];
+  const extra: Record<string, string | null> = {};
+  for (let i = 0; i < rawArgs.length; i++) {
+    const tok = rawArgs[i] ?? "";
+    if (tok === "--plugin-dir" && i + 1 < rawArgs.length) {
+      const val = rawArgs[++i]!;
+      if (isSafeClaudePath(val) && !pluginDirs.includes(val)) pluginDirs.push(val);
+    } else if (tok.startsWith("--plugin-dir=")) {
+      const val = tok.slice("--plugin-dir=".length);
+      if (isSafeClaudePath(val) && !pluginDirs.includes(val)) pluginDirs.push(val);
+    } else if (!iso && tok === "--add-dir" && i + 1 < rawArgs.length) {
+      const val = rawArgs[++i]!;
+      if (isSafeClaudePath(val)) extra["add-dir"] = val;
+    } else if (!iso && tok.startsWith("--add-dir=")) {
+      const val = tok.slice("--add-dir=".length);
+      if (isSafeClaudePath(val)) extra["add-dir"] = val;
+    } else if (tok === "--verbose") {
+      extra.verbose = null;
+    } else if (!iso && tok === "--debug") {
+      extra.debug = null;
+    }
+  }
+  if (pluginDirs.length > 0) extra["plugin-dir"] = pluginDirs[0]!;
+  const plugins = pluginDirs.length > 1 ? pluginDirs.slice(1).map((p) => ({ type: "local" as const, path: p })) : undefined;
+  return {
+    extraArgs: Object.keys(extra).length ? extra : undefined,
+    plugins,
+  };
+}
+
 export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
-  const { cwd, modelId, sessionId, executable, trustMode, blockedEnvNames, thinkingLevel, serviceTier, servers } = ctx;
+  const { cwd, modelId, sessionId, executable, trustMode, blockedEnvNames, thinkingLevel, serviceTier, servers, noLocalClient } = ctx;
+  const iso = Boolean(noLocalClient);
   const ro = Boolean(ctx.readOnly || ctx.workspaceMode === "read_only");
   const append = ctx.developerInstructions?.trim();
+  const tierOpts = claudeServiceTierOptions(serviceTier);
+  const tierSettings = R.isObj(tierOpts.settings) ? tierOpts.settings : undefined;
+  const settings = iso ? { ...(tierSettings ?? {}), disableAllHooks: true } : tierSettings;
+  const { extraArgs, plugins } = parseSafeClaudeExtraArgs(ctx.extraArgs, iso);
+
   const canUseTool: NonNullable<Options["canUseTool"]> = async (name, input, req) => {
+    if (iso) {
+      return name.startsWith(CLAUDE_PLUGIN_PREFIX)
+        ? { behavior: "allow", updatedInput: input }
+        : { behavior: "deny", message: "Isolated Main Brain mode only permits mcp__kulo-brain__ tools" };
+    }
     if (ro && (RO_DISALLOWED as readonly string[]).includes(name)) return { behavior: "deny", message: "Write tools disabled in read-only mode" };
     const sug = (req.suggestions ?? []).filter((s) => !ro || (s as { type?: unknown }).type !== "setMode");
     const ch = [{ id: "allow", label: "Allow once" }, ...(sug.length ? [{ id: "allow-suggested", label: "Allow with suggested permissions" }] : []), { id: "deny", label: "Reject" }];
@@ -93,10 +141,15 @@ export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
   };
   return R.defined({
     cwd, model: modelId || undefined, resume: sessionId || undefined,
-    settingSources: ["user", "project", "local"] as Options["settingSources"], pathToClaudeCodeExecutable: executable, includePartialMessages: true,
+    settingSources: (iso ? [] : ["user", "project", "local"]) as Options["settingSources"],
+    pathToClaudeCodeExecutable: executable, includePartialMessages: true,
     env: nativeAgentEnvironment("claude-code", { trustMode, blockedEnvNames }),
     systemPrompt: { type: "preset" as const, preset: "claude_code" as const, ...(append ? { append, snapshot: true } : {}) },
-    ...claudeThinkingOptions(thinkingLevel), ...claudeServiceTierOptions(serviceTier),
+    ...claudeThinkingOptions(thinkingLevel),
+    ...(settings ? { settings } : {}),
+    ...(iso ? { tools: [] as string[], strictMcpConfig: true } : {}),
+    ...(extraArgs ? { extraArgs } : {}),
+    ...(plugins ? { plugins } : {}),
     permissionMode: ro ? ("default" as const) : undefined,
     disallowedTools: ro ? [...RO_DISALLOWED] : undefined,
     mcpServers: servers.length ? Object.fromEntries(servers.map((s) => [s.name, { type: "http" as const, url: s.url, headers: headersMap(s) }])) : undefined,
@@ -106,7 +159,7 @@ export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
 
 export async function connectClaude(
   ctx: ExternalDriverContext, probe = false, queryFn?: ClaudeQueryFn,
-): Promise<{ driver: ExternalDriver; models: ExternalAgentModelInfo[]; authenticated: boolean | null }> {
+): Promise<{ driver: ExternalDriver; models: ExternalAgentModelInfo[]; authenticated: boolean | null; capabilityHints: AgentCapabilityHints }> {
   const { modelId, thinkingLevel, serviceTier, event, activity, complete } = ctx;
   const thinking = claudeThinkingOptions(thinkingLevel);
   claudeServiceTierOptions(serviceTier);
@@ -212,7 +265,11 @@ export async function connectClaude(
         }
       })();
     }
-    return { driver, models, authenticated: null };
+    const capabilityHints: AgentCapabilityHints = {
+      nativeWebSearch: true, imageInput: true, nativeBrowser: false,
+      posture: ctx.noLocalClient ? "isolated_brain" : "isolated_brain",
+    };
+    return { driver, models, authenticated: null, capabilityHints };
   } catch (err) {
     if (st.started) complete("uncertain", R.errMsg(err, "Claude init failed"));
     driver.close();

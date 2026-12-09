@@ -90,6 +90,9 @@ export class KuloEnvAgent {
       onNotificationStatus: (status) => sendConn({ type: "env.connector_status", status }),
       onNotificationBatch: (batch) => sendConn({ type: "env.connector_events", batch }),
     });
+    this.#v.externalAgents.setStreamDeltaHandler((delta) => {
+      if (this.registered && this.#s.ws) this.#send(this.#s.ws, { type: "env.external_agent_stream_delta", delta });
+    });
   }
 
   #prot(kind: "core" | "sandbox", privDir?: string) {

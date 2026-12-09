@@ -62,6 +62,7 @@ export class EnvManager {
   readonly #compCfg: ReturnType<typeof computerUseConfiguration> | undefined;
   readonly #s: BridgeState;
   readonly #xp = new Set<string>();
+  readonly #streamDeltas = new Set<(delta: P.ExternalAgentStreamDelta) => void>();
   #srv: net.Server | null = null;
   #l: LocalEnvServices | null = null;
   #hydrated: boolean;
@@ -130,6 +131,7 @@ export class EnvManager {
       },
       makeRelayConn: (id) => this.#relayConn(id),
       revokeProjectDirectory: (id, pid) => this.revokeProjectDirectory(id, pid),
+      onExternalAgentStreamDelta: (delta) => this.#emitStreamDelta(delta),
       notifyChange: () => this.#notify(),
     };
   }
@@ -151,6 +153,10 @@ export class EnvManager {
   setMainBrainToolHandler(h: MainBrainToolHandler | undefined): void {
     this.#s.mainTool = h;
     this.#l?.externalAgents.setMainBrainToolHandler(h);
+  }
+  onExternalAgentStreamDelta(listener: (delta: P.ExternalAgentStreamDelta) => void): () => void {
+    this.#streamDeltas.add(listener);
+    return () => { this.#streamDeltas.delete(listener); };
   }
   setAndroidNotificationClassifier(h: NotificationClassifier | undefined): void {
     this.#s.classifier = h;
@@ -307,6 +313,7 @@ export class EnvManager {
         onNotificationBatch: (b, sensor) => { void dispatchConnectorBatch(s, s.localEnvId, b).then((ack) => sensor.handleAck(ack)); },
       });
       this.#l = local;
+      local.externalAgents.setStreamDeltaHandler((delta) => this.#emitStreamDelta(delta));
       await recoverLocalEnvServices(local);
       const now = Date.now();
       Object.assign(s, {
@@ -461,7 +468,7 @@ export class EnvManager {
     if (!isExternalAgentRequest(request) || JSON.stringify(request).length > 300_000) {
       throw new Error("Invalid external agent control request");
     }
-    const bound = request.operation === "run" || request.operation === "probe" || request.operation === "quota";
+    const bound = request.operation === "run" || request.operation === "probe" || request.operation === "quota" || request.operation === "prewarm";
     if (bound && request.binding.envId !== id) throw new Error("External agent binding belongs to another device");
     if (bound && !this.isLocalEnv(id) && !this.#o.workerEnvIds?.includes(id) && !this.#s.deviceTokens.has(id)) {
       throw new Error(`Env '${id}' has not been approved for isolated Worker execution`);
@@ -482,7 +489,7 @@ export class EnvManager {
     }
     return this.#s.rpc.externalAgent.send(p.ws, "hub.external_agent_request", { request }, {
       envId: id, meta: request, signal, limit: 32, limitError: "External agent control request limit reached",
-      timeoutMs: request.operation === "probe" || request.operation === "detect" ? 60_000 : 15_000,
+      timeoutMs: request.operation === "probe" || request.operation === "detect" || request.operation === "prewarm" ? 60_000 : 15_000,
       abortError: "External agent control request aborted; inspect the existing run before retrying",
       timeoutError: "External agent control acknowledgement timed out; inspect the existing run before retrying",
     });
@@ -736,4 +743,8 @@ export class EnvManager {
     if ((await localCleanup).some((r) => r.status === "rejected")) throw new Error("Some owned browser or desktop sessions could not close");
   }
   #notify() { this.#o.onChange?.(this.listEnvs()); }
+  #emitStreamDelta(delta: P.ExternalAgentStreamDelta) {
+    if (this.#s.closed) return;
+    for (const listener of [...this.#streamDeltas]) tryCall(() => listener(delta));
+  }
 }
