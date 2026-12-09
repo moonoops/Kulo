@@ -1,4 +1,9 @@
 import type { TicketStatus, WorkerReportRecord } from "./tickets.js";
+import type { MainBrainPosture, MainBrainProviderId } from "./external-agents.js";
+export type { MainBrainPosture, MainBrainProviderId } from "./external-agents.js";
+export {
+  isMainBrainProviderId, mainBrainPostureForKind, mainBrainProviderId, parseMainBrainProviderId,
+} from "./external-agents.js";
 export type {
   DispatchTargetScope, InheritedBrowserSession, OverflowReportAsset, SubagentRecord, TicketCardView,
   TicketClosureKind, TicketClosureRecord, TicketEnvBinding, TicketModelEscalation, TicketOutwardAction,
@@ -250,9 +255,9 @@ export interface CustomProviderConfig {
 }
 
 export interface CompactionConfig { enabled: boolean; reserveTokens: number; keepRecentTokens: number; backgroundTokens: number }
-export type MainBrainProviderId = "acp:antigravity";
-export interface MainBrainConfig { provider: MainBrainProviderId; modelId: string; thinkingLevel: ThinkingEffort }
-export const isMainBrainProviderId = (value: unknown): value is MainBrainProviderId => value === "acp:antigravity";
+export interface MainBrainConfig {
+  provider: MainBrainProviderId; modelId: string; thinkingLevel: ThinkingEffort; posture?: MainBrainPosture;
+}
 
 export interface ModelGatewayConfig {
   baseUrl: string; apiMode: CustomProviderApi; vertexProject?: string; vertexLocation?: string;

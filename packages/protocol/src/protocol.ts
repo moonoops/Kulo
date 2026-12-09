@@ -186,6 +186,7 @@ export type EnvToHubControlMessage =
   | ({ type: "env.relay_status" } & EnvRelayStatusReport)
   | ({ type: "env.public_probe_result" } & EnvPublicProbeResult)
   | { type: "env.external_agent_result"; requestId: string; result?: import("./external-agents.js").ExternalAgentResponse; error?: string }
+  | { type: "env.external_agent_stream_delta"; delta: import("./external-agents.js").ExternalAgentStreamDelta }
   | { type: "env.external_agent_tool_request"; requestId: string; scopeKind?: import("./external-agents.js").ExternalAgentToolScopeKind; runId: string; taskId: string; runEpoch: number; cwd: string; allowSubagents: boolean; conversationId?: number; turnToken?: string; name: string; args: Record<string, unknown> }
   | { type: "env.computer_preview"; subscriptionId: string; update: ComputerPreviewUpdate }
   | { type: "env.android_status"; status: import("./android-validation.js").AndroidEnvStatus }

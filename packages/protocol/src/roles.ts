@@ -1,4 +1,5 @@
 import type { ChatDisplayItem, IdentityVersion, KuloLanguage, LiveStreamState, RolePreset, RoleThinkingEffort } from "./domain.js";
+import type { ExternalClientConnection } from "./external-agents.js";
 import type { AppearanceCustomization } from "./appearance.js";
 
 // --- Built-in Worker Role Presets & Localization ---
@@ -90,6 +91,32 @@ export const HISTORICAL_DEFAULT_ROLE_TEXTS: Readonly<Record<string, { labels: re
     ],
   },
 };
+
+export function isExternalRolePreset(role: Pick<RolePreset, "external" | "externalClientId"> | undefined): boolean {
+  return Boolean(role?.external || role?.externalClientId?.trim());
+}
+
+export function hasAvailableExternalWorker(
+  roles: Readonly<Record<string, RolePreset>> | undefined,
+  externalClients?: Readonly<Record<string, ExternalClientConnection>>,
+  onlineEnvIds?: ReadonlySet<string>,
+): boolean {
+  const isEnvAvailable = (envId: string | undefined): boolean =>
+    onlineEnvIds === undefined ? true : Boolean(envId && onlineEnvIds.has(envId));
+
+  for (const role of Object.values(roles ?? {})) {
+    if (!role || role.enabled === false || !isExternalRolePreset(role)) continue;
+    const cid = role.externalClientId?.trim();
+    const envId = role.external?.envId ?? (cid ? externalClients?.[cid]?.envId : undefined);
+    if (isEnvAvailable(envId)) return true;
+  }
+
+  for (const client of Object.values(externalClients ?? {})) {
+    if (client && isEnvAvailable(client.envId)) return true;
+  }
+
+  return false;
+}
 
 export function resolveRolePresetFromPool(
   roles: Readonly<Record<string, RolePreset>>, requestedRole?: string, fallbackId = "coder",

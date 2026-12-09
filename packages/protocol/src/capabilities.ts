@@ -9,7 +9,8 @@ export type SkillAudience = "settings" | "chat" | "worker";
 export interface SkillRecord {
   id: string; name: string; description: string; source: "builtin" | "git" | "local";
   sourceUrl?: string; version: string; enabled: boolean; audiences: SkillAudience[];
-  dependencies: string[]; diagnostics: string[]; createdAt: number; updatedAt: number;
+  dependencies: string[]; diagnostics: string[]; scope?: "global" | "project"; syncedAgents?: string[];
+  createdAt: number; updatedAt: number;
 }
 export interface SkillSnapshot { revision: number; skills: SkillRecord[] }
 

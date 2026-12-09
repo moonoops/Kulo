@@ -123,7 +123,9 @@ export type TicketRunHealthStuckKind = "doom_loop" | "judge_stuck";
 export interface WorkerReportRecord {
   state: WorkerReportState; summary: string; deliverable?: string; attachments?: ChatAttachment[];
   overflowAsset?: OverflowReportAsset; readOnlyViolation?: import("./external-agents.js").ReadOnlyViolationSummary;
-  question?: string; options?: string[]; at: number;
+  question?: string; options?: string[];
+  proposedFacts?: Array<{ title?: string; content: string; category?: string }>;
+  at: number;
 }
 export interface TicketClosureRecord { kind: TicketClosureKind; reason: string; replacementTicketId?: string; at: number }
 export interface TicketRecoveryRecord {
@@ -179,6 +181,7 @@ export interface TicketRecord {
     stagedAssets?: Array<{ id: string; name: string; mimeType: string }>;
   };
   boardId?: string; reviewTicketId?: string;
+  collabDepth?: number; collabAncestors?: string[]; collabMode?: "sync_wait" | "async_report";
 }
 
 export interface TicketCardView {
