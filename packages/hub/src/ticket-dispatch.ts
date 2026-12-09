@@ -387,7 +387,7 @@ export function inferDispatchWorkspace(i: {
 }
 
 export interface ModelOriginTurn { conversationId: number; inputEntryIds: readonly number[]; }
-export type DispatchTicketInput = DispatchTicketParams & { originTurn?: ModelOriginTurn };
+export type DispatchTicketInput = DispatchTicketParams & { originTurn?: ModelOriginTurn; collabMode?: "sync_wait" | "async_report" };
 export const hasModelDispatchOrigin = (p: Pick<DispatchTicketInput, "originToolTaskId" | "originTurn">) =>
   p.originToolTaskId !== undefined || p.originTurn !== undefined;
 export const isModelDispatch = (p: Pick<DispatchTicketInput, "parentTicketId" | "originToolTaskId" | "originTurn">) =>
@@ -468,13 +468,13 @@ export function bindTicketUpload(uploads: KuloUploadStore, saved: P.ChatAttachme
   }
 }
 
-export const stripExternalDispatchPolicy = (roles: Readonly<Record<string, P.RolePreset>>, android: boolean) =>
-  android ? Object.fromEntries(Object.entries(roles).map(([id, r]) => [id, r.external ? { ...r, dispatchPolicy: undefined } : r])) : roles;
+export const stripExternalDispatchPolicy = (roles: Readonly<Record<string, P.RolePreset>>, _android: boolean) => roles;
 
 export function checkDispatchAdmission(i: {
   state: Readonly<S.KuloDurableState> | undefined; paused: boolean; params: Readonly<DispatchTicketInput>;
   originConversationId: number; dispatchSource: DispatchSourceContext; activeRoles: Readonly<Record<string, P.RolePreset>>;
   externalClients?: Readonly<Record<string, P.ExternalClientConnection>>; language?: P.KuloLanguage;
+  mainBrain?: AR.SelfDispatchMainBrainInput; onlineEnvIds?: ReadonlySet<string>;
 }) {
   const p = i.params;
   const exId = i.state && Object.hasOwn(i.state.commandIndex, p.commandId) ? i.state.commandIndex[p.commandId] : undefined;
@@ -492,6 +492,7 @@ export function checkDispatchAdmission(i: {
       roles: i.activeRoles, externalClients: i.externalClients, language: i.language, ...i.dispatchSource,
       requestedRole: prior.role, taskKind: prior.agentAssignment?.taskKind ?? p.taskKind,
       projectId: prior.projectId, envId: prior.envId, trustedManual: true,
+      mainBrain: i.mainBrain, onlineEnvIds: i.onlineEnvIds,
     });
     if (choice.role !== prior.role) failProject(409, "agent_binding_conflict", "该派单标识已经绑定其他 Agent，请为新的用户指派创建新任务。");
   }
@@ -564,18 +565,20 @@ export function resolveDispatchAgentAndEnv(i: {
   activeLanguage?: P.KuloLanguage; getEnvDescriptor: (id: string) => P.EnvNodeDescriptor | undefined;
   isLocalEnv: (id: string) => boolean; executionTrustMode?: P.ExecutionTrustMode; inheritedBrowserEnvId?: string;
   pickDefaultWorkerEnvId: () => string;
+  mainBrain?: AR.SelfDispatchMainBrainInput; onlineEnvIds?: ReadonlySet<string>;
 }) {
   const { params: p, domain: d, project: proj, recoveryTicket: rec, getEnvDescriptor: getEnv } = i;
   const trustMode = i.executionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
   const localReady = Boolean(i.localEnv?.online && P.isWorkerEnvReady(i.localEnv, trustMode, { isLocal: true }));
   const findRole = (id?: string) => AR.resolveRoleOrDirectClient(id, i.activeRoles, i.activeExternalClients, i.activeLanguage);
+  const isPhoneEnv = (id: string | undefined) => Boolean(id && getEnv(id)?.executionKind === "native-device");
 
   if (proj && d.namedEnvResolution?.source === "current" && d.namedEnv !== proj.deviceId) {
     failProject(409, "project_binding_conflict", "消息中指定的设备与项目所属设备不同，请核对实际目标。");
   }
   if (!proj && i.modelDispatch && !rec && d.fixedTargetId && d.fixedTarget?.executionKind !== "native-device") {
     const locked = `当前会话已锁定执行设备「${d.fixedTarget?.name ?? d.fixedTargetId}」(${d.fixedTargetId})`;
-    if (d.proposedEnv && d.proposedEnv !== d.fixedTargetId) {
+    if (d.proposedEnv && d.proposedEnv !== d.fixedTargetId && !(d.executionDomain === "android" && isPhoneEnv(d.proposedEnv))) {
       failProject(409, "target_device_conflict", `${locked}，不能改派到 ${d.proposedEnv}；请先切换或解除会话目标设备。`);
     }
     if (!d.proposedEnv && p.targetScope === "sender_device" && i.sender.source?.kind === "computer" && i.sender.source.deviceId !== d.fixedTargetId) {
@@ -591,22 +594,25 @@ export function resolveDispatchAgentAndEnv(i: {
   const senderLocal = Boolean(sourceEnv && d.executionDomain === "computer" && ER.detectSenderLocalSignals({ userMessage: i.sender.text, goal: p.goal, scope: p.scope, senderRootDir: sourceRootDir }));
   const proposedRole = findRole(p.role);
   if (!d.namedAgent && proposedRole?.external) {
-    if (boundEnv && !proj && proposedRole.external.envId !== boundEnv) {
+    if (boundEnv && !proj && !isPhoneEnv(boundEnv) && proposedRole.external.envId !== boundEnv) {
       failProject(409, "agent_device_conflict", `指定的外部 Agent「${proposedRole.label}」绑定在设备 ${proposedRole.external.envId}，与当前目标设备 ${boundEnv} 不一致。`);
     }
-    if (sourceEnv && (p.targetScope === "sender_device" || senderLocal) && proposedRole.external.envId !== sourceEnv) {
+    if (sourceEnv && !isPhoneEnv(sourceEnv) && (p.targetScope === "sender_device" || senderLocal) && proposedRole.external.envId !== sourceEnv) {
       failProject(409, "agent_device_conflict", `该任务涉及发信设备「${i.sender.source?.name}」本地环境，不能改派到绑定其他设备的外部 Agent「${proposedRole.label}」。`);
     }
   }
   const trustedManual = isTrustedManualDispatch(p);
-  const routingEnv = boundEnv ?? (
-    trustedManual ? d.proposedEnv : d.namedAgent ? undefined : proposedRole?.external ? proposedRole.external.envId
-      : d.executionDomain === "computer" && p.targetScope === "hub_local" && !senderLocal && localReady ? i.localEnvId : sourceEnv
-  );
+  const routingEnv = d.executionDomain === "android"
+    ? (!isPhoneEnv(d.proposedEnv) ? d.proposedEnv : !isPhoneEnv(boundEnv) ? boundEnv : proposedRole?.external?.envId)
+    : (boundEnv ?? (
+        trustedManual ? d.proposedEnv : d.namedAgent ? undefined : proposedRole?.external ? proposedRole.external.envId
+          : d.executionDomain === "computer" && p.targetScope === "hub_local" && !senderLocal && localReady ? i.localEnvId : sourceEnv
+      ));
   const routing = AR.resolveAgentDispatch({
     roles: stripExternalDispatchPolicy(i.activeRoles, Boolean(d.androidDeviceIds.length || d.executionDomain === "android")),
     externalClients: i.activeExternalClients, language: i.activeLanguage, ...i.dispatchSource,
     requestedRole: p.role, taskKind: p.taskKind, workspaceMode: p.workspaceMode, projectId: proj?.id, envId: routingEnv, trustedManual,
+    mainBrain: i.mainBrain, onlineEnvIds: i.onlineEnvIds,
   });
   const roleId = routing.role;
   const rolePreset = findRole(roleId);
@@ -615,16 +621,17 @@ export function resolveDispatchAgentAndEnv(i: {
   if (i.modelDispatch && !p.sourceRequestId && !boundEnv && !explicitAgentDev && i.inputs.some((inp) => chatRoutingData(inp).source?.deviceId !== srcId)) {
     failProject(409, "source_device_ambiguous", "本轮有来自不同设备的消息，请为本次任务填写对应的 source_request_id。");
   }
-  if (externalBinding && rolePreset) {
-    if (!externalBinding.verifiedAt || P.isPersonalExternalAgentKind(externalBinding.kind)) {
-      failProject(409, "external_agent_unverified", `指定的外部 Agent「${rolePreset.label}」尚未完成稳定任务通信验证，请在智能体设置页继续配置。`);
-    }
-    if (d.proposedEnv && d.proposedEnv !== externalBinding.envId) {
-      failProject(400, "agent_device_conflict", `指定的 Agent「${rolePreset.label}」已绑定其他执行设备，请明确选择同设备的 Agent。`);
-    }
-    if (d.executionDomain === "android" || d.androidDeviceIds.length || (proj && proj.deviceId !== externalBinding.envId)) {
-      failProject(400, "agent_project_conflict", "外部智能体必须使用其绑定电脑上的授权项目。");
-    }
+  if (!externalBinding || !rolePreset) {
+    failProject(409, "no_external_worker_available", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请连接并选择可用的外部智能体（或启用隔离主脑）。");
+  }
+  if (!externalBinding.verifiedAt || P.isPersonalExternalAgentKind(externalBinding.kind)) {
+    failProject(409, "external_agent_unverified", `指定的外部 Agent「${rolePreset.label}」尚未完成稳定任务通信验证，请在智能体设置页继续配置。`);
+  }
+  if (d.proposedEnv && !(d.executionDomain === "android" && isPhoneEnv(d.proposedEnv)) && d.proposedEnv !== externalBinding.envId) {
+    failProject(400, "agent_device_conflict", `指定的 Agent「${rolePreset.label}」已绑定其他执行设备，请明确选择同设备的 Agent。`);
+  }
+  if (proj && proj.deviceId !== externalBinding.envId) {
+    failProject(400, "agent_project_conflict", "外部智能体必须使用其绑定电脑上的授权项目。");
   }
 
   let targetEnvId: string, envBinding: P.TicketEnvBinding, waitForSource: boolean;
@@ -633,7 +640,7 @@ export function resolveDispatchAgentAndEnv(i: {
     const resolved = ER.resolveComputerEnvBinding({
       projectDeviceId: proj?.deviceId, explicitWorkspaceDir: nonEmpty(p.workspaceDir),
       messageTargetDeviceId: !rec ? i.sender.targetDeviceId : undefined, topicTargetDeviceId: i.originTopic?.targetDeviceId,
-      namedEnvId: d.namedEnv, explicitAgentDeviceId: explicitAgentDev, externalBindingDeviceId: externalBinding?.envId,
+      namedEnvId: d.namedEnv, explicitAgentDeviceId: explicitAgentDev, externalBindingDeviceId: externalBinding.envId,
       recoveryTicket: rec, sourceEnvId: sourceEnv, sourceRootDir, proposedEnvId: d.proposedEnv,
       inheritedBrowserEnvId: i.inheritedBrowserEnvId, targetScope: p.targetScope, userMessage: i.sender.text,
       goal: p.goal, scope: p.scope, localEnv: i.localEnv, executionTrustMode: trustMode, pickFallbackEnvId: i.pickDefaultWorkerEnvId,
@@ -648,12 +655,9 @@ export function resolveDispatchAgentAndEnv(i: {
     }
     ({ envId: targetEnvId, envBinding, waitForSource } = resolved);
   } else {
-    if (sourceEnv && !explicitAgentDev && d.proposedEnv && d.proposedEnv !== sourceEnv) {
-      failProject(409, "source_device_conflict", srcConflictMsg);
-    }
-    targetEnvId = ((!explicitAgentDev && sourceEnv ? sourceEnv : d.proposedEnv) ?? rec?.envId ?? d.namedEnv) ?? d.fixedTargetId ?? d.androidDeviceIds[0] ?? i.pickDefaultWorkerEnvId();
+    targetEnvId = externalBinding.envId;
     envBinding = !rec && i.sender.targetDeviceId ? "message_target" : i.originTopic?.targetDeviceId ? "topic_target" : d.namedEnv ? "message_named" : sourceEnv ? "sender_local" : "pool_fallback";
-    waitForSource = Boolean(sourceEnv && !explicitAgentDev);
+    waitForSource = false;
   }
   const agentEnv = proj?.deviceId ?? targetEnvId ?? d.fixedTargetId;
   AR.assertAgentDispatchAvailable(rolePreset, { envs: i.envs, envId: agentEnv, allowOffline: waitForSource });

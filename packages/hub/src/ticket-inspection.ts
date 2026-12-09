@@ -18,7 +18,7 @@ import { sanitizeExternalSessionMode } from "./scheduler-external-settle.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
 import { resolveEffectiveIdentityDir } from "./settings.js";
 import * as S from "./state.js";
-import { aggregateTicketSubagentSummaries, buildTicketSubagentViews } from "./subagent-runner.js";
+import { aggregateTicketSubagentSummaries, buildTicketSubagentViews } from "./ticket-subagent-compat.js";
 import { cloneDurable, stagedInfoOf } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
 

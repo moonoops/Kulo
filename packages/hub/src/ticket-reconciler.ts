@@ -12,8 +12,9 @@ import { publishExecutionAsset } from "./content-assets.js";
 import { compact } from "./core/validation.js";
 import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
 import {
-  assertExternalAgentScope, createExternalAgentToolHandler,
-  type ExternalAgentReportFile, type ExternalAgentToolScope,
+  assertExternalAgentScope, createExternalAgentToolHandler, ExternalAgentToolError,
+  type ExternalAgentCollaborationRequest, type ExternalAgentReportFile, type ExternalAgentToolHost,
+  type ExternalAgentToolScope,
 } from "./external-agent-tools.js";
 import { executeHindsightTool } from "./hindsight.js";
 import type { HubComputerController } from "./hub-computer-controller.js";
@@ -23,7 +24,7 @@ import type { HubWatchdog } from "./restart-gate.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
 import { ProjectError } from "./projects.js";
 import { formatConnectionRequestMessage, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
-import { formatWorkerInitialPrompt } from "./prompts/worker.js";
+import { formatWorkerInitialPrompt } from "./prompts/external-agent.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import { RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
 import { applyCapDefer, type createWorkerTicketTask } from "./scheduler.js";
@@ -34,7 +35,7 @@ import { bumpModelEscalationEpoch, cloneDurable, discardStagedMetadataInTx, isTi
 import * as TD from "./ticket-dispatch.js";
 import type { TicketStagedApplyService } from "./ticket-quota-pause.js";
 import { abortTicketConversations } from "./ticket-stop.js";
-import type { DispatchTicketParams, SteerTicketParams } from "./tools-router.js";
+import type { SteerTicketParams } from "./tools-router.js";
 import { sanitizeDiskFilename } from "./uploads.js";
 import { computeCapDeferredDueAt, type KuloUsageCaps } from "./usage-caps.js";
 
@@ -398,10 +399,23 @@ export class TicketReconciler {
   }
 }
 
+export interface ExternalCapabilityRuntime {
+  browser?(scope: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  desktop?(scope: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  android?(scope: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  skill?(scope: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  web?(scope: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  livingSummary?(scope: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  collabCall?(scope: ExternalAgentToolScope, req: ExternalAgentCollaborationRequest & { mode?: "sync" | "async" }): Promise<unknown>;
+}
+
 type ExternalRuntimeDeps = Omit<TD.TicketCoreDeps, "projects"> & {
   stateDir: string; defaultIdentityDir: string;
   getEffectiveMemoryConfig?: () => P.HindsightMemoryConfig;
   getBuiltinMemory?: () => Pick<BuiltinMemoryService, "isSharedEffectiveActive" | "recallForWorkerTicket" | "retainExternalMcpMemory"> | undefined;
+  capabilities?: ExternalCapabilityRuntime;
+  isCapabilityToolAllowed?: (ticket: Readonly<P.TicketRecord>, toolName: P.ExternalAgentMcpToolName) => boolean | Promise<boolean>;
+  resolveEnabledMcpTools?: (ticket: Readonly<P.TicketRecord>) => readonly string[] | Promise<readonly string[]>;
   ports: {
     connectionsBridge: Pick<HubConnectionsBridge, "list" | "use">;
     stageWorkerArtifact: (
@@ -409,10 +423,28 @@ type ExternalRuntimeDeps = Omit<TD.TicketCoreDeps, "projects"> & {
       meta: { conversationId: number; topicId: string; ticketId: string; runEpoch: number; envId: string },
       callId: string,
     ) => Promise<void>;
-    dispatchTicket: (params: DispatchTicketParams, ctx: Context) => Promise<P.TicketCardView>;
+    dispatchTicket: (params: TD.DispatchTicketInput, ctx: Context) => Promise<P.TicketCardView>;
     inspectWorker: (ticketId: string, ctx: Context) => Promise<P.WorkerInspectResult>;
   };
 };
+
+function sanitizeProposedFacts(
+  raw: P.WorkerReportRecord["proposedFacts"],
+  redact: (v: string) => string,
+): P.WorkerReportRecord["proposedFacts"] | undefined {
+  if (!Array.isArray(raw) || !raw.length) return undefined;
+  const out: NonNullable<P.WorkerReportRecord["proposedFacts"]> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || typeof item.content !== "string") continue;
+    const content = redact(item.content).replace(/\0/g, "").trim().slice(0, 2000);
+    if (!content) continue;
+    const title = typeof item.title === "string" ? redact(item.title).replace(/\0/g, "").trim().slice(0, 160) || undefined : undefined;
+    const category = typeof item.category === "string" ? redact(item.category).replace(/\0/g, "").trim().slice(0, 64) || undefined : undefined;
+    out.push(compact({ title, content, category }));
+    if (out.length >= 16) break;
+  }
+  return out.length ? out : undefined;
+}
 
 function applyExternalReportInTx(t: P.TicketRecord, finalized: P.WorkerReportRecord, nextVer: number) {
   const ext = t.externalExecution!;
@@ -435,18 +467,36 @@ export class TicketExternalRuntime {
 
   #finalizeReport(t: Readonly<P.TicketRecord>, report: P.WorkerReportRecord, stagedAtts?: P.ChatAttachment[]) {
     const nextVer = (t.externalExecution!.explicitReportVersion ?? 0) + 1;
+    const proposedFacts = sanitizeProposedFacts(report.proposedFacts, this.#redact);
     const spilled = spillOversizedReport({
       uploads: this.d.uploads, ticketId: t.id, runEpoch: t.runEpoch, version: nextVer,
       ownerConversationId: t.workerConversationId, originConversationId: t.originConversationId, report,
     });
-    return { finalized: compact({ ...spilled, attachments: stagedAtts?.length ? stagedAtts : undefined }), nextVer };
+    return { finalized: compact({ ...spilled, attachments: stagedAtts?.length ? stagedAtts : undefined, proposedFacts }), nextVer };
   }
 
   createToolHandler() {
     const d = this.d;
     const snapT = async (scope: ExternalAgentToolScope) =>
       assertExternalAgentScope(scope, (await d.harness.snapshot(S.KuloStateDoc, BG))?.tickets);
-    return createExternalAgentToolHandler({
+    const assertCapabilityAllowed = async (scope: ExternalAgentToolScope, toolName: P.ExternalAgentMcpToolName) => {
+      const t = await snapT(scope);
+      if (d.resolveEnabledMcpTools) {
+        const enabled = await d.resolveEnabledMcpTools(t);
+        if (!enabled.includes(toolName)) throw new ExternalAgentToolError("capability_disabled", `当前任务未开启能力工具 ${toolName}。`);
+      }
+      if (d.isCapabilityToolAllowed && !(await d.isCapabilityToolAllowed(t, toolName))) {
+        throw new ExternalAgentToolError("capability_disabled", `当前任务未授权使用 ${toolName}。`);
+      }
+    };
+    const forwardCapability = (toolName: P.ExternalAgentMcpToolName, key: Exclude<keyof ExternalCapabilityRuntime, "collabCall">) =>
+      async (scope: ExternalAgentToolScope, args: Record<string, unknown>) => {
+        await assertCapabilityAllowed(scope, toolName);
+        const fn = d.capabilities?.[key];
+        if (!fn) throw new ExternalAgentToolError("capability_unavailable", `能力内核尚未注入 ${toolName} 处理程序。`);
+        return fn(scope, args);
+      };
+    const host: ExternalAgentToolHost & ExternalCapabilityRuntime = {
       read: async (scope) => {
         const t = await snapT(scope), cfg = d.liveSettings.get();
         const role = resolveRoleOrDirectClient(t.role, cfg.roles, cfg.externalClients, cfg.presentation.language);
@@ -485,6 +535,12 @@ export class TicketExternalRuntime {
       memory: async (scope, toolName, args) => {
         const t = await snapT(scope);
         if (!t.projectId) throw new Error("非项目独立任务不访问共享项目记忆库。");
+        if (toolName === "hindsight_retain") {
+          throw new ExternalAgentToolError(
+            "external_memory_readonly",
+            "后台 Worker 对项目记忆库只有只读权限；请通过 kulo_task_report 的 proposed_facts 字段提交记忆建议，由 Hub 主脑审核写入。",
+          );
+        }
         const mem = d.getEffectiveMemoryConfig ? d.getEffectiveMemoryConfig() : d.liveSettings.get().memory;
         if (mem.enabled) {
           if (mem.accessMode === "private-only") throw new Error("Hindsight 共享记忆库当前未开启。");
@@ -508,10 +564,6 @@ export class TicketExternalRuntime {
         if (toolName === "hindsight_recall") {
           const hits = await builtin.recallForWorkerTicket(t, String(args.query ?? ""), 6, BG);
           return { results: hits.map((h) => ({ id: h.id, text: h.content, score: h.score, occurred_start: new Date(h.updatedAt || h.createdAt).toISOString().slice(0, 10) })) };
-        }
-        if (toolName === "hindsight_retain") {
-          const r = await builtin.retainExternalMcpMemory({ ticket: t, runId: scope.runId, title: String(args.title ?? ""), content: String(args.content ?? "") }, BG);
-          return { status: "completed", id: r.id, bank: r.bank };
         }
         throw new Error("内置记忆不支持该高级知识页操作。");
       },
@@ -543,6 +595,7 @@ export class TicketExternalRuntime {
           title: req.goal.slice(0, 40), goal: req.goal, scope: parent.scope, acceptance: req.acceptance ?? parent.acceptance,
           role: req.agentId, envId: parent.envId, projectId: parent.projectId, workspaceDir: parent.workspaceDir,
           connectionIds: parent.connectionIds, originConversationId: parent.originConversationId, parentTicketId: parent.id,
+          collabMode: "async_report",
           parentExternalRequest: { runId: scope.runId, runEpoch: scope.runEpoch, requestId: req.requestId, fingerprint: req.fingerprint },
         }, BG);
         const childRole = cfg.roles[req.agentId];
@@ -562,8 +615,53 @@ export class TicketExternalRuntime {
         if (!child || child.parentTicketId !== parent.id || !owned) throw new Error("只能读取当前任务创建的协作任务。");
         return { taskId: child.id, title: child.title, status: child.status, report: child.latestReport };
       },
+      browser: forwardCapability("kulo_browser", "browser"),
+      desktop: forwardCapability("kulo_desktop", "desktop"),
+      android: forwardCapability("kulo_android", "android"),
+      skill: forwardCapability("kulo_skill", "skill"),
+      web: forwardCapability("kulo_web", "web"),
+      livingSummary: forwardCapability("kulo_living_summary", "livingSummary"),
+      collabCall: async (scope, req) => {
+        await assertCapabilityAllowed(scope, "kulo_collab_call");
+        return d.delivery.queueTicket(scope.taskId, async () => {
+          const st = await d.harness.snapshot(S.KuloStateDoc, BG);
+          const parent = assertExternalAgentScope(scope, st?.tickets);
+          const cfg = d.liveSettings.get();
+          const role = resolveRoleOrDirectClient(parent.role, cfg.roles, cfg.externalClients, cfg.presentation.language);
+          if (!parent.externalExecution!.allowSubagents || !role?.allowSubagents || role.enabled === false) {
+            throw new ExternalAgentToolError("external_collaboration_denied", "该智能体未开启 Hub 协作。");
+          }
+          let depth = 0;
+          const ancestorRoles = new Set<string>([parent.role]);
+          for (const ancId of parent.collabAncestors ?? []) {
+            const ancRole = st?.tickets[ancId]?.role;
+            if (ancRole) ancestorRoles.add(ancRole);
+          }
+          for (let cur: Readonly<P.TicketRecord> | undefined = parent; cur?.parentTicketId; cur = st?.tickets[cur.parentTicketId]) {
+            depth++;
+            const anc = st?.tickets[cur.parentTicketId];
+            if (anc?.role) ancestorRoles.add(anc.role);
+          }
+          if ((parent.collabDepth ?? depth) >= 2) {
+            throw new ExternalAgentToolError("collab_depth_exceeded", "星型协作层级已达到上限（最多 2 层），请交回主脑调度。");
+          }
+          if (ancestorRoles.has(req.agentId)) {
+            throw new ExternalAgentToolError("collab_cycle_detected", "检测到循环协作调用，请直接完成本任务或请求其他智能体。");
+          }
+          if (d.capabilities?.collabCall) return d.capabilities.collabCall(scope, req);
+          return d.ports.dispatchTicket({
+            commandId: `external-collab:${sha256Hex(`${parent.id}:${scope.runEpoch}:${req.requestId}`)}`,
+            title: req.goal.slice(0, 40), goal: req.goal, scope: parent.scope, acceptance: req.acceptance ?? parent.acceptance,
+            role: req.agentId, envId: parent.envId, projectId: parent.projectId, workspaceDir: parent.workspaceDir,
+            connectionIds: parent.connectionIds, originConversationId: parent.originConversationId, parentTicketId: parent.id,
+            collabMode: req.mode === "sync" ? "sync_wait" : "async_report",
+            parentExternalRequest: { runId: scope.runId, runEpoch: scope.runEpoch, requestId: req.requestId, fingerprint: req.fingerprint },
+          }, BG);
+        });
+      },
       redact: this.#redact,
-    });
+    };
+    return createExternalAgentToolHandler(host);
   }
 
   async respondPermission(ticketId: string, permissionId: string, choiceId: string, runEpoch: number, ctx: Context = BG) {
@@ -661,7 +759,9 @@ export class TicketExternalRuntime {
       const { finalized, nextVer } = this.#finalizeReport(cur, compact({
         state: pending.state, summary: this.#redact(pending.summary),
         deliverable: pending.deliverable ? this.#redact(pending.deliverable) : undefined,
-        question: pending.question ? this.#redact(pending.question) : undefined, at: pending.at,
+        question: pending.question ? this.#redact(pending.question) : undefined,
+        proposedFacts: (pending as { proposedFacts?: P.WorkerReportRecord["proposedFacts"] }).proposedFacts,
+        at: pending.at,
       }), stagedAtts);
       await harness.commit(async (tx) => {
         const live = (await tx.doc(S.KuloStateDoc)).tickets[t.id];

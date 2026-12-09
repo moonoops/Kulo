@@ -25,7 +25,7 @@ import { RESTART_GATE_CONTINUE_OPTION_ID, RESTART_GATE_WAIT_TOKEN_PREFIX } from 
 import type { createWorkerTicketTask } from "./scheduler.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
 import * as S from "./state.js";
-import { pruneClosedSubagentsInTx, settlePendingSubagentsInTx } from "./subagent-runner.js";
+import { pruneClosedSubagentsInTx, settlePendingSubagentsInTx } from "./ticket-subagent-compat.js";
 import { assertRecoveryGuard, sameRecoveryScope } from "./task-recovery.js";
 import { cloneDurable, isTicketClosed, resolveTicketExecMode } from "./ticket-card-view.js";
 import { resolveOriginTurnControlInputs, type TicketDispatchService } from "./ticket-dispatch-service.js";
@@ -245,13 +245,15 @@ export class TicketControlService {
       ? await d.ports.ticketDispatch.agentDispatchSource(originConvId, p.originToolTaskId, ctx, undefined, norm)
       : freeText ? { intent: AR.extractAgentDispatchIntent(text, cfg.roles, d.envManager.listEnvs(), cfg.externalClients) } : {};
     if (src.intent) {
+      const onlineEnvIds = new Set(d.envManager.listEnvs().filter((e) => e.online).map((e) => e.id));
       const choice = AR.resolveAgentDispatch({
         roles: cfg.roles, externalClients: cfg.externalClients, language: cfg.presentation.language,
         intent: src.intent, requestedRole: t.role, taskKind: t.agentAssignment?.taskKind, projectId: t.projectId, envId: t.envId, trustedManual: true,
+        mainBrain: cfg.model.mainBrain, onlineEnvIds,
       });
       const boundRole = AR.resolveRoleOrDirectClient(t.role, cfg.roles, cfg.externalClients, cfg.presentation.language)
         ?? P.resolveRolePresetFromPool(cfg.roles, t.role).preset;
-      if (choice.role !== t.role && !(!t.externalExecution && !boundRole?.external && boundRole?.id === choice.role)) {
+      if (choice.role !== t.role) {
         fail(409, "agent_binding_conflict", `该任务固定由「${boundRole?.label ?? t.role}」执行。本次点名了其他 Agent，请创建对应的新任务，不能通过继续操作更换执行者。`);
       }
       AR.assertAgentDispatchAvailable(boundRole, { envs: d.envManager.listEnvs(), envId: t.envId });
@@ -318,15 +320,6 @@ export class TicketControlService {
       }
       if (eff.internalResume === true && (live.status === "queued" || live.wakePending === true || (live.status === "running" && !live.waiting && !parking))) {
         return noop();
-      }
-      if (!live.externalExecution && live.status === "running" && !live.waiting && !parking && this.#online(live)) {
-        await workerConv.admit(tx, {
-          type: "input", content: prepared.content, whenBusy: "steer",
-          entry: userDisplayEntry(`【主控补充引导】\n${prompt}`, prepared.attachments, undefined, replyTo),
-          requestId: `kulo:steer:${cleanCmdId ?? randomUUID()}`,
-        });
-        live.updatedAt = Date.now();
-        return { card: this.#card(live), created: false, injected: true };
       }
       if (replyTo) await tx.appendEntry(workerConv.id, userDisplayEntry(`【主控补充引导】\n${prompt}`, prepared.attachments, { createdAt: Date.now() }, replyTo));
       live.resumePrompt = [live.resumePrompt, `[Follow-Up / Resume Instructions]\n${modelPrompt}`].filter(Boolean).join("\n\n");

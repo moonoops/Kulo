@@ -10,7 +10,7 @@ import { assertAgentDefaultScopes, normalizeAgentDispatchPolicy } from "./agent-
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { defaultExternalAgentRolePrompt, defaultExternalAgentWhenToUse } from "./prompts/worker.js";
+import { defaultExternalAgentRolePrompt, defaultExternalAgentWhenToUse } from "./prompts/external-agent.js";
 import * as PC from "./provider-connections.js";
 
 const cp = PC.clonePlain;
@@ -79,6 +79,8 @@ const CATALOG_ROWS: ReadonlyArray<readonly [P.ExternalAgentKind, string, P.Exter
   ["kiro", "Kiro CLI", "supported", "连接 Kiro CLI V3 引擎的 kiro-cli acp --agent-engine=v3 --auth-method=cli 服务。"],
   ["copilot", "GitHub Copilot", "supported", "连接 GitHub Copilot CLI 的 copilot --acp 标准输入输出服务。"],
   ["dsh", "DeepSeek Harness", "supported", "连接 dsh --profile acp；协议初始化不代表模型凭据可用。"],
+  ["hermes", "Hermes Agent", "supported", "连接 Hermes Agent 的 ACP 服务，支持作为外部执行智能体或联邦主脑协同。"],
+  ["openclaw", "OpenClaw", "supported", "连接 OpenClaw 的 ACP 服务，支持作为外部执行智能体或联邦主脑协同。"],
   ["acp", "自定义 ACP", "supported", "仅在设置界面手动配置本地已安装的 ACP 兼容可执行文件与参数；不通过对话工具接收任意启动命令。"],
   ["grok-bot", "Grok Bot", "experimental", "实验性本地客户端桥接；需要明确选择 Bot，不自动开启调试或重启客户端。"],
   ["dots", "ChatGPT Dots", "reserved", "预留接入指导；尚无已验证的本地客户端控制驱动。"],

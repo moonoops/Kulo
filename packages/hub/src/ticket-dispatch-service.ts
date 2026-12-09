@@ -1,11 +1,8 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT, withoutAbortSignal, type Context } from "@earendil-works/chord/context";
-import {
-  configure, ROOT_CONVERSATION_ID,
-  type AgentChange, type Conversation, type ConversationId, type EntryId, type EntryRecord, type Harness,
-} from "@earendil-works/pi-durable";
 import { canonicalExecutionPath, type EnvManager } from "@kulo/env";
+import { ROOT_CONVERSATION_ID, type AgentChange, type Conversation, type ConversationId, type EntryId, type EntryRecord, type Harness } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import * as AR from "./agent-routing.js";
 import { chatRoutingData } from "./chat-submissions.js";
@@ -18,16 +15,14 @@ import { canSwitchEnvDuringRecovery, reconcileTopicRoutingTarget } from "./env-r
 import { assertExternalAgentScope } from "./external-agent-tools.js";
 import type { HubRuntimeGates, InlineDispatchWaiters, LiveSettingsStore, TurnContextReader } from "./hub-kernel-ports.js";
 import { assertProjectBinding, KuloProjects, KuloProjectsDoc } from "./projects.js";
-import { WORKER_MAX_TURNS } from "./run-health-policy.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc, settingsTopicId } from "./settings-assistant.js";
 import { KuloSettingsDoc } from "./settings.js";
 import * as S from "./state.js";
 import { attachDispatchedTicketToBoardInTx } from "./task-boards.js";
 import { assertRecoveryGuard, sameRecoveryScope } from "./task-recovery.js";
-import { cloneDurable, resolveWorkerEffectiveModel } from "./ticket-card-view.js";
+import { cloneDurable } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
-import { injectEventToolsInTx } from "./tool-surface.js";
 import type { DispatchTicketModelOutcome } from "./tools-router.js";
 import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
 
@@ -74,9 +69,9 @@ export async function resolveOriginTurnControlInputs(
 
 interface TicketDispatchWorkerOps {
   workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
-  resolveWorkerAgent: (p: string | undefined, m: string, t: P.ThinkingEffort) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
-  workerTools: (opts: { executionDomain: "computer" | "android" | undefined; androidTargetIds: readonly string[]; allowSubagents: boolean; readOnly?: boolean; hasProject?: boolean }) => Pick<AgentChange, "extensions" | "tools">;
-  discardTicketStagedWorkspace: (ticket: Readonly<P.TicketRecord>) => Promise<unknown>;
+  resolveWorkerAgent?: (p: string | undefined, m: string, t: P.ThinkingEffort) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
+  workerTools?: (opts: { executionDomain: "computer" | "android" | undefined; androidTargetIds: readonly string[]; allowSubagents: boolean; readOnly?: boolean; hasProject?: boolean }) => Pick<AgentChange, "extensions" | "tools">;
+  discardTicketStagedWorkspace?: (ticket: Readonly<P.TicketRecord>) => Promise<unknown>;
 }
 interface TicketDispatchServiceDeps {
   harness: Harness; getRootConversation: () => Conversation; inlineDispatchWaitMs: number;
@@ -147,9 +142,14 @@ export class TicketDispatchService {
       : { continuing: false };
     const rawSender = chatRoutingData(modelDispatch ? selInput ?? dispatchSource.input : undefined);
 
+    const envs = d.envManager.listEnvs();
+    const getEnv = (id: string) => d.envManager.getEnvDescriptor(id);
+    const isLocal = (id: string) => d.envManager.isLocalEnv(id);
+    const onlineEnvIds = new Set(envs.filter((e) => e.online).map((e) => e.id));
     const prior = TD.checkDispatchAdmission({
       state: st0, paused: cfg.executor.paused, params: p, originConversationId: originConvId,
       dispatchSource, activeRoles: roles, externalClients: clients, language: lang,
+      mainBrain: cfg.model.mainBrain, onlineEnvIds,
     });
     if (prior) {
       TD.bindDispatchedAttachments(d.uploads, prior);
@@ -210,9 +210,6 @@ export class TicketDispatchService {
     }
 
     const recTicket = recGuard ? st0?.tickets[recGuard.ticketId] : undefined;
-    const envs = d.envManager.listEnvs();
-    const getEnv = (id: string) => d.envManager.getEnvDescriptor(id);
-    const isLocal = (id: string) => d.envManager.isLocalEnv(id);
     const priorTurns = modelDispatch && !recTicket
       ? await this.#recentPriorUserTurns(p.originConversationId, ctx, p.originToolTaskId, normTurn, new Set(inputs.map((e) => e.id)))
       : [];
@@ -229,11 +226,15 @@ export class TicketDispatchService {
       getEnvDescriptor: getEnv, isLocalEnv: isLocal, executionTrustMode: hubTrust,
       inheritedBrowserEnvId: !nonEmpty(p.envId) && !domain.projectId ? activeBrowserEnv : undefined,
       pickDefaultWorkerEnvId: () => d.envManager.pickDefaultWorkerEnvId(),
+      mainBrain: cfg.model.mainBrain, onlineEnvIds,
     });
     if (proj && getEnv(proj.deviceId)?.online) proj = await d.projects.ensureAuthorized(proj.id, ctx);
 
     const { fixedTargetId, fixedTarget, proposedEnv, executionDomain, androidDeviceIds } = domain;
-    const { routingEnv, routing, roleId, rolePreset, externalBinding: extBind, targetEnvId, envBinding, waitForSource, agentEnv, sourceEnv } = plan;
+    const { routingEnv, routing, roleId, rolePreset, externalBinding: extBind, targetEnvId, envBinding, waitForSource, agentEnv } = plan;
+    if (!extBind) {
+      fail(409, "no_external_worker_available", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请连接并选择可用的外部智能体（或启用隔离主脑）。");
+    }
     const isAndroid = executionDomain === "android";
     const targetIsLocal = isLocal(targetEnvId) || targetEnvId === "local";
     if (proj && proposedEnv && proposedEnv !== proj.deviceId) fail(400, "project_binding_conflict", "执行设备必须与项目所属设备一致。");
@@ -242,32 +243,37 @@ export class TicketDispatchService {
       fail(400, "project_binding_conflict", "工作目录必须与项目授权目录一致。");
     }
     const targetDesc = getEnv(targetEnvId);
-    if (targetEnvId === sourceEnv && !targetDesc) {
-      fail(409, "source_env_unavailable", `发信设备「${sender.source?.name}」的执行环境尚未连接。请启动该设备的 Kulo 执行环境，或指定其他设备。`);
-    }
     const targetTrust = P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: targetDesc, isLocal: targetIsLocal });
     if (p.workspaceMode === "direct" && targetTrust !== "trusted") {
       fail(400, "invalid_workspace_mode", "目标设备当前处于隔离沙箱或未支持本机信任协议，不能使用 direct 模式。");
     }
-    if (targetEnvId === sourceEnv && isAndroid && androidDeviceIds.some((id) => id !== sourceEnv)) {
-      fail(409, "target_device_conflict", "当前手机任务默认使用发信手机。要操作其他手机，请明确指定目标设备。");
+    if (isAndroid && !androidDeviceIds.length) {
+      const phoneCand = [proposedEnv, fixedTargetId, domain.namedEnv, recTicket?.androidDeviceIds?.[0], domain.namedAgent ? undefined : plan.sourceEnv]
+        .find((id) => id && P.hasAndroidNativeCapability(getEnv(id)));
+      if (phoneCand) androidDeviceIds.push(phoneCand);
     }
-    if (isAndroid && !androidDeviceIds.length) androidDeviceIds.push(targetEnvId);
-    if (isAndroid ? !P.hasAndroidNativeCapability(targetDesc) : targetDesc?.executionKind === "native-device") {
-      if (isAndroid && targetDesc?.executionKind === "native-device") fail(409, "android_device_unavailable", `设备 ${targetDesc.name || targetEnvId} 不支持 Android 原生控制能力。`);
+    if (isAndroid && targetDesc?.executionKind === "native-device") {
+      fail(400, "execution_domain_mismatch", "外部执行智能体必须运行在支持 ACP 的电脑设备上。");
+    }
+    if (!isAndroid && targetDesc?.executionKind === "native-device") {
       fail(400, "execution_domain_mismatch", "任务执行类型与目标设备不符。");
     }
-    if (isAndroid && !androidDeviceIds.includes(targetEnvId)) fail(400, "invalid_android_targets", "纯手机任务必须包含主目标手机。");
+    if (isAndroid && !androidDeviceIds.length) {
+      fail(409, "android_device_unavailable", "请指定至少一台在线的 Android 设备执行手机任务。");
+    }
+    if (plan.sourceEnv && isAndroid && P.hasAndroidNativeCapability(getEnv(plan.sourceEnv)) && !proposedEnv && androidDeviceIds.some((id) => id !== plan.sourceEnv)) {
+      fail(409, "target_device_conflict", "当前手机任务默认使用发信手机。要操作其他手机，请明确指定目标设备。");
+    }
     for (const id of androidDeviceIds) {
       const phone = getEnv(id);
       if (!P.hasAndroidNativeCapability(phone) || !phone?.capabilities.includes("android-native-v1")) fail(409, "android_device_unavailable", `手机 ${id} 尚未接入原生控制协议。`);
     }
     if (fixedTargetId) {
       if (fixedTarget?.executionKind === "native-device") {
-        if (!androidDeviceIds.length || androidDeviceIds.some((id) => id !== fixedTargetId) || (isAndroid && targetEnvId !== fixedTargetId)) {
+        if (!androidDeviceIds.length || androidDeviceIds.some((id) => id !== fixedTargetId)) {
           fail(403, "target_device_conflict", "任务必须使用当前会话明确选择的手机。");
         }
-      } else if (targetEnvId !== fixedTargetId || isAndroid) {
+      } else if (targetEnvId !== fixedTargetId) {
         fail(403, "target_device_conflict", "任务必须使用当前会话明确选择的电脑。");
       }
     }
@@ -277,25 +283,16 @@ export class TicketDispatchService {
     const cleanRoot = isAndroid ? "" : (targetDesc?.rootDir ?? pathApi.dirname(proj!.workspaceDir)).replace(/[\\/]+$/, "");
     const scratchRoot = proj?.scratchRoot ?? `${cleanRoot}${sep}scratch`;
     const parent = p.parentTicketId ? st0?.tickets[p.parentTicketId] : undefined;
-    if (p.parentTicketId && (!parent?.externalExecution || parent.status !== "running" || !parent.externalExecution.allowSubagents || parent.envId !== targetEnvId || parent.projectId !== proj?.id)) {
+    if (p.parentTicketId && (!parent?.externalExecution || parent.status !== "running" || !parent.externalExecution.allowSubagents || parent.projectId !== proj?.id)) {
       fail(403, "external_parent_invalid", "子任务的父级执行资格或项目范围已失效。");
     }
     const reqRO = Boolean(reviewTarget || rolePreset?.readOnly || routing.readOnly || (parent && P.isEffectiveExternalReadOnly(parent)) || p.workspaceMode === "read_only");
-    const isReadOnly = !extBind && reqRO;
+    const isReadOnly = reqRO;
     const defWrite: P.ExternalWorkspaceMode = targetTrust === "trusted" ? "direct" : "staged";
-    const builtInWs: P.ExternalWorkspaceMode | undefined = extBind || isAndroid || !proj ? undefined : reqRO ? "read_only" : p.workspaceMode ?? defWrite;
-    const extWs: P.ExternalWorkspaceMode | undefined = !extBind || !proj ? undefined : reqRO ? "read_only" : p.workspaceMode ?? defWrite;
-    const reqIso = !extBind && !isAndroid && Boolean(isReadOnly || builtInWs === "staged");
-    const effExecMode = P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: targetDesc, isLocal: targetIsLocal, requireOsIsolation: reqIso });
-    if (!extBind && !isAndroid && targetDesc?.online && !P.isWorkerEnvReady(targetDesc, effExecMode, { isLocal: targetIsLocal, requireOsIsolation: reqIso })) {
-      fail(
-        409, "worker_isolation_unavailable",
-        reqIso ? `目标执行设备「${targetDesc.name}」缺少原生隔离后端，无法兑现该任务的只读或隔离副本约束。`
-          : `目标执行设备「${targetDesc.name}」未启用沙箱隔离能力，无法运行内置后台 Worker。`,
-      );
-    }
+    const extWs: P.ExternalWorkspaceMode | undefined = !proj ? undefined : reqRO ? "read_only" : p.workspaceMode ?? defWrite;
+    const effExecMode = P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: targetDesc, isLocal: targetIsLocal });
     let nativeThinking: string | undefined;
-    if (extBind && rolePreset) {
+    if (rolePreset) {
       const models = clients?.[nonEmpty(rolePreset.externalClientId) || P.externalClientConnectionId(extBind)]?.models ?? [];
       const expId = nonEmpty(rolePreset.modelId);
       const tModel = expId ? models.find((m) => m.id === expId) : models.find((m) => m.isDefault);
@@ -312,21 +309,10 @@ export class TicketDispatchService {
         }
       }
     }
-    const providerOverride = !extBind ? nonEmpty(p.providerOverride) : undefined;
-    const modelOverride = !extBind ? nonEmpty(p.modelOverride) : undefined;
-    const effModel = resolveWorkerEffectiveModel({
-      ticket: { providerOverride, modelOverride, thinkingOverride: p.thinkingLevel }, rolePreset,
-      defaultModel: { provider: cfg.model.defaultProvider, modelId: cfg.model.defaultModel, thinkingLevel: cfg.model.thinkingLevel },
-    });
-
-    const evidencePaths = modelDispatch && !extBind && !isAndroid
-      ? await this.#coordinatorEvidencePaths(originConvId, inputs, targetEnvId, proj?.deviceId ?? originTopic?.targetDeviceId, ctx) : [];
-    const evLine = TD.formatEvidenceManifest(evidencePaths);
-    if (evLine) p = { ...p, assignment: [p.assignment?.trim(), evLine].filter(Boolean).join("\n") };
     let isRemoteDed = TD.isDedicatedRemoteRoot({ isLocal: isLocal(targetEnvId), rootDir: targetDesc?.rootDir });
     const inferWs = () => TD.inferDispatchWorkspace({
       envRootDir: cleanRoot, isReadOnly, texts: [p.goal, p.scope, p.acceptance],
-      coordinatorReadPaths: evidencePaths, isRemoteDedicatedRoot: isRemoteDed,
+      coordinatorReadPaths: [], isRemoteDedicatedRoot: isRemoteDed,
     });
     const inferred = !proj && !nonEmpty(p.workspaceDir) && !isAndroid ? inferWs() : undefined;
     const reqDir = nonEmpty(p.workspaceDir) || (inferred && inferred.kind !== "default" ? inferred.dir : undefined);
@@ -336,12 +322,6 @@ export class TicketDispatchService {
       if (overlap && inferred?.kind === "env_root_readonly" && !nonEmpty(p.workspaceDir)) isRemoteDed = false;
       else if (overlap) fail(400, "project_required", `该目录属于项目 ${overlap.name}，请使用 project_id 派单。`, { projectId: overlap.id });
     }
-
-    const wAgent = extBind ? undefined : d.workerOps.resolveWorkerAgent(effModel.provider, effModel.modelId, effModel.thinkingLevel);
-    const workerCfg: AgentChange | undefined = wAgent ? {
-      model: wAgent.model, thinkingLevel: wAgent.thinkingLevel, maxTurns: WORKER_MAX_TURNS,
-      ...d.workerOps.workerTools({ executionDomain, androidTargetIds: androidDeviceIds, allowSubagents: Boolean(rolePreset?.allowSubagents), readOnly: isReadOnly, hasProject: Boolean(proj) }),
-    } : undefined;
     const bReq = p.inheritBrowserSession === true ? {
       requested: true,
       candidate: !originIsSettings ? d.computerTransfer?.inspectOrchestratorBrowserForTransfer(originTopicId, targetEnvId) : undefined,
@@ -365,9 +345,12 @@ export class TicketDispatchService {
       const mappedTopicId = st.conversationToTopic?.[String(originConvId)] ?? "root";
       if (!isSetOrigin && (originIsSettings || st.topics?.[mappedTopicId]?.deletedAt)) fail(404, "topic_deleted", "会话已删除。");
       const settings = await tx.doc(KuloSettingsDoc);
+      const liveEnvs = d.envManager.listEnvs();
+      const liveOnlineIds = new Set(liveEnvs.filter((e) => e.online).map((e) => e.id));
       const dup = TD.checkDispatchAdmission({
         state: st, paused: settings.executor.paused, params: p, originConversationId: originConvId, dispatchSource,
         activeRoles: settings.roles, externalClients: settings.externalClients, language: settings.presentation.language,
+        mainBrain: settings.model.mainBrain, onlineEnvIds: liveOnlineIds,
       });
       if (dup) {
         const cloned = cloneDurable(dup);
@@ -377,17 +360,17 @@ export class TicketDispatchService {
         roles: TD.stripExternalDispatchPolicy(settings.roles, Boolean(androidDeviceIds.length || isAndroid)),
         externalClients: settings.externalClients, language: settings.presentation.language, ...dispatchSource,
         requestedRole: p.role, taskKind: p.taskKind, workspaceMode: p.workspaceMode, projectId: proj?.id, envId: routingEnv, trustedManual: TD.isTrustedManualDispatch(p),
+        mainBrain: settings.model.mainBrain, onlineEnvIds: liveOnlineIds,
       });
       const curRole = AR.resolveRoleOrDirectClient(roleId, settings.roles, settings.externalClients, settings.presentation.language);
       if (curRouting.role !== roleId || !isDeepStrictEqual(curRole, rolePreset)) {
         fail(409, "agent_configuration_changed", "派单期间智能体或默认承接范围已改变，请读取最新配置后重新指派。");
       }
-      AR.assertAgentDispatchAvailable(curRole, { envs: d.envManager.listEnvs(), envId: agentEnv, allowOffline: waitForSource });
+      AR.assertAgentDispatchAvailable(curRole, { envs: liveEnvs, envId: agentEnv, allowOffline: waitForSource });
       assertRecoveryGuard(st, recGuard);
       if (recGuard) {
         const failed = st.tickets[recGuard.ticketId]!;
-        const topicTarget = originIsSettings ? undefined : st.topics?.[mappedTopicId]?.targetDeviceId;
-        const allowFb = canSwitchEnvDuringRecovery(failed, topicTarget) && !extBind && !proj;
+        const allowFb = false;
         if (
           !p.supersedes?.some((o) => o.ticketId === failed.id) || (!allowFb && targetEnvId !== failed.envId)
           || (proj?.id ?? undefined) !== failed.projectId || (failed.readOnly && !isReadOnly)
@@ -454,9 +437,7 @@ export class TicketDispatchService {
         workerEffectiveMode: effExecMode, isReadOnly, targetEnvId,
         candidate: bReq.candidate, hasSameTurnBrowserCall: bReq.hasSameTurnBrowserCall, hasImmediateWorkerSlot: hasSlot,
       }) : undefined;
-      const eligibleInline = modelDispatch && !extBind && waitMs > 0 && executeAt === undefined && !recGuard
-        && !settings.executor.paused && st.slots.holders.length < settings.executor.maxConcurrentWorkers
-        && TD.areTicketDevicesOnline(candWrite, getEnv) && !writeConflict;
+      const eligibleInline = false;
       const txReview = nonEmpty(p.reviewTicketId) ? TD.validateReviewTargetTicket(st, projsDoc, curSet, originConvId, p.reviewTicketId!) : undefined;
       const boardId = attachDispatchedTicketToBoardInTx(
         st, projsDoc, curSet,
@@ -468,22 +449,47 @@ export class TicketDispatchService {
         this.#redact,
       );
       const recState = supersededIds.map((id) => st.tickets[id]?.recovery).find((v) => v?.state === "recovering");
+      let collabDepth: number | undefined;
+      let collabAncestors: string[] | undefined;
+      let collabMode: "sync_wait" | "async_report" | undefined;
+      if (p.parentTicketId) {
+        const req = p.parentExternalRequest;
+        if (!req) throw new Error("外部协作缺少已认证的父任务请求。");
+        const curP0 = st.tickets[p.parentTicketId];
+        const curP = assertExternalAgentScope({ envId: curP0?.envId ?? targetEnvId, taskId: p.parentTicketId, runId: req.runId, runEpoch: req.runEpoch }, st.tickets);
+        const pRole = AR.resolveRoleOrDirectClient(curP.role, liveCfg.roles, liveCfg.externalClients, liveCfg.presentation.language);
+        const cRole = AR.resolveRoleOrDirectClient(roleId, liveCfg.roles, liveCfg.externalClients, liveCfg.presentation.language);
+        if (
+          !curP.externalExecution!.allowSubagents || !pRole?.allowSubagents || pRole.enabled === false
+          || !cRole || cRole.enabled === false || (curP.readOnly && !isReadOnly) || (P.isEffectiveExternalReadOnly(curP) && !reqRO)
+          || curP.projectId !== proj?.id || curP.workspaceDir !== workspaceDir || connIds.some((id) => !curP.connectionIds?.includes(id))
+        ) throw new Error("协作请求超出父任务当前的授权范围。");
+        const children = curP.externalExecution!.children ?? {};
+        const prevChild = children[req.requestId];
+        if (prevChild) throw new Error(prevChild.fingerprint === req.fingerprint ? "该协作请求已有子任务，请读取原任务。" : "该协作编号已用于另一份任务。");
+        if (Object.keys(children).length >= liveCfg.executor.maxSubagentsPerTicket) throw new Error("当前任务已达到子智能体上限。");
+        curP.externalExecution!.children = { ...children, [req.requestId]: { taskId: ticketId, fingerprint: req.fingerprint } };
+        collabDepth = (curP.collabDepth ?? 0) + 1;
+        collabAncestors = [...(curP.collabAncestors ?? []), curP.id];
+        collabMode = p.collabMode ?? "async_report";
+      }
+
       const draft = compact({
         id: ticketId, commandId: p.commandId, boardId, reviewTicketId: txReview?.id,
         title: p.title.trim(), userSummary: nonEmpty(p.userSummary), goal: p.goal.trim(), scope: p.scope.trim(),
         acceptance: nonEmpty(p.acceptance), assignment: nonEmpty(p.assignment), contextSummary,
-        inputAttachmentIds: atts.length ? [...atts] : undefined, role: roleId, providerOverride, modelOverride,
+        inputAttachmentIds: atts.length ? [...atts] : undefined, role: roleId,
         agentAssignment: routing.source !== "legacy" ? compact({
           agentId: roleId, source: routing.source, taskKind: routing.taskKind,
           requestedName: routing.requestedName, sourceEntryId: dispatchSource.inheritedAssignment?.sourceEntryId ?? dispatchSource.entryId,
         }) : undefined,
         parentTicketId: p.parentTicketId || undefined,
-        workspaceStaging: builtInWs === "staged" || builtInWs === "direct" ? { mode: builtInWs } : undefined,
-        externalExecution: extBind ? compact({
+        collabDepth, collabAncestors, collabMode,
+        externalExecution: compact({
           binding: cloneDurable(extBind), workspaceMode: extWs, effectiveReadOnly: reqRO ? true : undefined,
           modelId: nonEmpty(rolePreset?.modelId), thinkingLevel: nativeThinking && nativeThinking !== "auto" ? nativeThinking : undefined,
           serviceTier: nonEmpty(rolePreset?.serviceTier), instructions: rolePreset?.prompt?.trim() ?? "", allowSubagents: Boolean(rolePreset?.allowSubagents),
-        }) : undefined,
+        }),
         status: executeAt === undefined ? "queued" : "waiting", envId: targetEnvId, envBinding,
         deviceStateTouched: bDec?.eligible ? true : undefined,
         inheritedBrowserSession: bDec?.eligible ? { envId: bDec.candidate.envId, sessionId: bDec.candidate.sessionId } : undefined,
@@ -501,32 +507,7 @@ export class TicketDispatchService {
         originTopicId: txTopicId, originConversationId: originConvId,
       }) as Omit<P.TicketRecord, "workerConversationId" | "activeTaskId">;
 
-      if (p.parentTicketId) {
-        const req = p.parentExternalRequest;
-        if (!req) throw new Error("外部协作缺少已认证的父任务请求。");
-        const curP = assertExternalAgentScope({ envId: targetEnvId, taskId: p.parentTicketId, runId: req.runId, runEpoch: req.runEpoch }, st.tickets);
-        const pRole = liveCfg.roles[curP.role];
-        const cRole = liveCfg.roles[roleId];
-        if (
-          !curP.externalExecution!.allowSubagents || !pRole?.allowSubagents || pRole.enabled === false
-          || !cRole || cRole.enabled === false || (curP.readOnly && !isReadOnly) || (P.isEffectiveExternalReadOnly(curP) && !reqRO)
-          || curP.projectId !== draft.projectId || curP.workspaceDir !== workspaceDir || connIds.some((id) => !curP.connectionIds?.includes(id))
-        ) throw new Error("协作请求超出父任务当前的授权范围。");
-        const children = curP.externalExecution!.children ?? {};
-        const prevChild = children[req.requestId];
-        if (prevChild) throw new Error(prevChild.fingerprint === req.fingerprint ? "该协作请求已有子任务，请读取原任务。" : "该协作编号已用于另一份任务。");
-        if (Object.keys(children).length >= liveCfg.executor.maxSubagentsPerTicket) throw new Error("当前任务已达到子智能体上限。");
-        curP.externalExecution!.children = { ...children, [req.requestId]: { taskId: ticketId, fingerprint: req.fingerprint } };
-      }
-
-      if (!extBind && !isAndroid && builtInWs !== "staged" && getEnv(targetEnvId)?.online) {
-        d.envManager.createWorkerExecutionEnv(targetEnvId, workspaceDir, {
-          scratchDir, projectId: proj?.id, grantRevision: proj?.grantRevision,
-          readOnly: isReadOnly, executionMode: effExecMode, executionKey: ticketId,
-        });
-      }
       const worker = await tx.createConversation({ ownership: { kind: "ownerless" } });
-      if (workerCfg) await configure(tx, worker.id, compact({ ...workerCfg, cwd: !isAndroid ? workspaceDir : undefined }));
       const taskId = await tx.createTask(
         d.workerOps.workerTicketTask,
         compact({ ticketId: draft.id, runEpoch: draft.runEpoch, promptOverride: null, attachmentIds: draft.inputAttachmentIds?.length ? draft.inputAttachmentIds : undefined }),
@@ -540,9 +521,6 @@ export class TicketDispatchService {
       if (bDec?.eligible) {
         const topic = st.topics?.[txTopicId];
         if (topic) topic.browserSessionEpoch = (topic.browserSessionEpoch ?? 1) + 1;
-      }
-      if (connIds.length && created.workerConversationId && !isAndroid) {
-        await injectEventToolsInTx(tx, created.workerConversationId, ["kulo_connections", "kulo_connection_use"]);
       }
       return compact({
         ticket: created,
@@ -569,7 +547,9 @@ export class TicketDispatchService {
         browserSessionInheritReason = "transfer_commit_race";
       }
     }
-    if (discardedStaged.length) await Promise.allSettled(discardedStaged.map((old) => d.workerOps.discardTicketStagedWorkspace(old)));
+    if (discardedStaged.length && d.workerOps.discardTicketStagedWorkspace) {
+      await Promise.allSettled(discardedStaged.map((old) => d.workerOps.discardTicketStagedWorkspace!(old)));
+    }
     TD.bindDispatchedAttachments(d.uploads, admitted);
     d.runtimeGates.resumeIfNotRecovering();
     await d.runtimeGates.broadcastTickets(ctx);
