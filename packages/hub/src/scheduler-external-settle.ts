@@ -130,7 +130,7 @@ function collectRunFieldUpdates(ext: NonNullable<P.TicketRecord["externalExecuti
     if (cond) updates.push([k, v]);
   };
   check("sessionId", run.sessionId, ext.sessionId !== run.sessionId);
-  check("lastSequence", nextSeq, ext.lastSequence !== nextSeq);
+  check("lastSequence", nextSeq, ext.lastSequence === undefined || nextSeq > ext.lastSequence);
   check("pendingPermissions", run.permissions, !eqJ(ext.pendingPermissions ?? [], run.permissions));
   check("stagedCwd", run.stagedCwd, Boolean(run.stagedCwd && ext.stagedCwd !== run.stagedCwd));
   check("stagedDiff", run.stagedDiff, Boolean(run.stagedDiff && !eqJ(ext.stagedDiff, run.stagedDiff)));
@@ -190,7 +190,7 @@ export function applyExternalRunSnapshotToTicket(
   if (run.events.length) {
     wrote = true;
     ext.lastActivityAt = Math.max(ext.lastActivityAt ?? 0, ...run.events.map((e) => e.at));
-    const nonMsg = run.events.filter((ev) => ev.type !== "message");
+    const nonMsg = run.events.filter((ev) => ev.type !== "message").sort((a, b) => a.sequence - b.sequence);
     if (nonMsg.length) {
       const merged = [...(ext.recentEvents ?? [])];
       const seen = new Set(merged.map((ev) => ev.sequence));
@@ -368,6 +368,10 @@ export async function startExternalWorkerRun(
 export async function pollExternalWorkerRun(
   deps: WorkerTicketTaskDependencies, input: Readonly<WorkerTicketTaskInput>, failuresSoFar: number, rt: WorkerRuntime, ctx: Context,
 ) {
+  if (ctx.abortSignal?.aborted) {
+    await rt.commit(async () => ABORTED, ctx);
+    return;
+  }
   const redact = (v: string) => deps.redact?.(v) ?? v;
   const t = (await rt.snapshot(KuloStateDoc, ctx))?.tickets[input.ticketId];
   if (!t || t.runEpoch !== input.runEpoch || isTicketClosed(t)) {
@@ -380,6 +384,24 @@ export async function pollExternalWorkerRun(
     await rt.commit(async () => sleepPhase(rt.now() + 750, { phase: "external_wait" }), ctx);
     return;
   }
+  let sawDelta = false;
+  let notifyWaiter: (() => void) | undefined;
+  let lastDeltaSeq = 0;
+  const matchesDelta = (delta: P.ExternalAgentStreamDelta) => {
+    if (delta.envId !== t.envId || delta.runId !== ext.runId || delta.taskId !== t.id || delta.runEpoch !== input.runEpoch) return false;
+    if (delta.sequence <= lastDeltaSeq) return false;
+    lastDeltaSeq = delta.sequence;
+    return true;
+  };
+  const offInspectDelta = typeof deps.envManager.onExternalAgentStreamDelta === "function"
+    ? deps.envManager.onExternalAgentStreamDelta((delta) => {
+      if (!matchesDelta(delta)) return;
+      deps.onExternalStreamDelta?.(delta);
+      if (delta.event && !delta.state && ext.lastSequence !== undefined && delta.event.sequence <= ext.lastSequence) return;
+      sawDelta = true;
+      notifyWaiter?.();
+    })
+    : undefined;
   try {
     const res = await deps.envManager.requestExternalAgent(t.envId, { operation: "inspect", runId: ext.runId, afterSequence: ext.lastSequence });
     if (res.type !== "run") throw new Error("外部任务状态无效。");
@@ -392,7 +414,10 @@ export async function pollExternalWorkerRun(
           operation: "inspect", runId: ext.runId, afterSequence: Math.max(ext.lastSequence ?? 0, run.nextSequence - 1), ackReportIds: ackIds,
         });
         if (ref.type === "run" && ref.run.id === ext.runId && ref.run.taskId === activeT.id && ref.run.runEpoch === input.runEpoch && ref.run.kind === ext.binding.kind) {
-          run = ref.run;
+          const evBySeq = new Map<number, P.ExternalAgentRuntimeEvent>();
+          for (const ev of run.events) evBySeq.set(ev.sequence, ev);
+          for (const ev of ref.run.events) evBySeq.set(ev.sequence, ev);
+          run = { ...ref.run, events: [...evBySeq.values()].sort((a, b) => a.sequence - b.sequence) };
         }
         activeT = (await rt.snapshot(KuloStateDoc, ctx))?.tickets[input.ticketId] ?? activeT;
       }
@@ -400,31 +425,35 @@ export async function pollExternalWorkerRun(
     if (run.latestQuota) deps.onExternalAgentQuota?.(ext.binding, run.latestQuota);
     emitTelemetry(deps, t, input.runEpoch, run);
     if (isRunUnchanged(activeT.externalExecution!, run)) {
+      if (sawDelta) {
+        offInspectDelta?.();
+        return rt.commit(async () => sleepPhase(rt.now(), { phase: "external_wait" }), ctx);
+      }
       if (typeof deps.envManager.onExternalAgentStreamDelta !== "function") {
         return rt.sleepUntil(rt.now() + 750, { phase: "external_wait" }, ctx);
       }
       const aborted = await new Promise<boolean>((res) => {
         if (ctx.abortSignal?.aborted) return res(true);
         let done = false;
+        let offTimer: (() => void) | undefined;
         const finish = (ab: boolean) => {
           if (done) return;
           done = true;
-          offDelta();
-          offTimer();
+          notifyWaiter = undefined;
+          offTimer?.();
           ctx.abortSignal?.removeEventListener("abort", onAbort);
           res(ab);
         };
-        const offDelta = deps.envManager.onExternalAgentStreamDelta((delta) => {
-          if (delta.runId !== ext.runId) return;
-          deps.onExternalStreamDelta?.(delta);
-          finish(false);
-        });
+        notifyWaiter = () => finish(false);
         const onAbort = () => finish(true);
         ctx.abortSignal?.addEventListener("abort", onAbort, { once: true });
-        const offTimer = rt.setTimer(() => finish(false), 750);
+        if (sawDelta) return finish(false);
+        offTimer = rt.setTimer(() => finish(false), 750);
       });
+      offInspectDelta?.();
       return rt.commit(async () => (aborted ? ABORTED : sleepPhase(rt.now(), { phase: "external_wait" })), ctx);
     }
+    offInspectDelta?.();
     const origin = run.permissions.length ? await rt.conversation((activeT.originConversationId ?? ROOT_CONVERSATION_ID) as never, ctx) : undefined;
     const { fallbackNaturalReport, backfilledExplicitReady } = prepareCompletedReports(activeT, input.runEpoch, run, deps.uploads, redact, rt.now());
     const acpPermRelays: Array<{ ticketId: string; runEpoch: number; permissionId: string; conversationId: number; relay?: AcpMainBrainRelayDispatch }> = [];
@@ -472,6 +501,11 @@ export async function pollExternalWorkerRun(
       }
     }
   } catch (err) {
+    offInspectDelta?.();
+    if (ctx.abortSignal?.aborted) {
+      await rt.commit(async () => ABORTED, ctx);
+      return;
+    }
     const msg = deps.redact?.(err instanceof Error ? err.message : String(err)) ?? "外部执行状态待核对。";
     const failures = failuresSoFar + 1;
     await commitLive(rt, ctx, t.id, input.runEpoch, async (live) => {

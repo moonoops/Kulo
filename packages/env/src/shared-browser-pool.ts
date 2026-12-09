@@ -67,7 +67,7 @@ function sessionIdFor(profileRef: string): string {
 }
 const cloneLease = (l: SharedBrowserLease): SharedBrowserLease => ({ ...l, ...(l.handoff ? { handoff: { ...l.handoff } } : {}) });
 
-interface InternalLease { lease: SharedBrowserLease; timer?: NodeJS.Timeout }
+interface InternalLease { lease: SharedBrowserLease; timer?: NodeJS.Timeout; inFlight: number; epoch: number }
 interface HandoffWaiter { resolve: (l: SharedBrowserLease) => void; reject: (e: Error) => void }
 
 /** Coordinates exclusive active-writer browser leases and non-blocking user handoffs across Main Brain and Workers. */
@@ -97,11 +97,11 @@ export class SharedBrowserPool {
   #clearTimer(e: InternalLease): void { if (e.timer) { clearTimeout(e.timer); e.timer = undefined; } }
   #armTimer(e: InternalLease): void {
     this.#clearTimer(e);
-    if (this.#closed) return;
+    if (this.#closed || e.inFlight > 0) return;
     const { profileRef } = e.lease;
     e.timer = setTimeout(() => {
       e.timer = undefined;
-      if (this.#closed || this.#leases.get(profileRef) !== e) return;
+      if (this.#closed || this.#leases.get(profileRef) !== e || e.inFlight > 0) return;
       if (this.#now() - e.lease.lastActivityAt >= this.#ttlMs) void this.#expire(e);
       else this.#armTimer(e);
     }, Math.max(1, this.#ttlMs)).unref();
@@ -121,7 +121,7 @@ export class SharedBrowserPool {
     this.#dropHandoff(e.lease.handoff?.resumeToken, new SharedBrowserPoolError("HANDOFF_NOT_FOUND", "Browser lease expired due to idle timeout"));
     const snap = cloneLease(e.lease);
     await this.#enqueue(profileRef, () => this.#port.request({ tool: "browser", action: "close", sessionId }).catch(() => undefined)).catch(() => undefined);
-    await this.#onIdleExpired?.(snap);
+    await Promise.resolve(this.#onIdleExpired?.(snap)).catch(() => undefined);
   }
   #enqueue<T>(profileRef: string, fn: () => Promise<T>): Promise<T> {
     const next = (this.#queues.get(profileRef) ?? Promise.resolve()).catch(() => undefined).then(fn);
@@ -141,7 +141,7 @@ export class SharedBrowserPool {
   pruneIdle(): string[] {
     const now = this.#now(), expired: string[] = [];
     for (const [ref, e] of [...this.#leases.entries()]) {
-      if (now - e.lease.lastActivityAt >= this.#ttlMs) { expired.push(ref); void this.#expire(e); }
+      if (e.inFlight === 0 && now - e.lease.lastActivityAt >= this.#ttlMs) { expired.push(ref); void this.#expire(e); }
     }
     return expired;
   }
@@ -161,6 +161,7 @@ export class SharedBrowserPool {
     const now = this.#now();
     const entry: InternalLease = {
       lease: { profileRef: profile, sessionId: sessionIdFor(profile), ownerId: owner, acquiredAt: now, lastActivityAt: now, status: "active" },
+      inFlight: 0, epoch: 1,
     };
     this.#leases.set(profile, entry);
     this.#armTimer(entry);
@@ -188,6 +189,7 @@ export class SharedBrowserPool {
     if (cur!.lease.status === "awaiting_user_handoff") fail("HANDOFF_PENDING", `Cannot transfer browser profile '${profile}' while awaiting user handoff`);
     cur!.lease.ownerId = to;
     cur!.lease.lastActivityAt = this.#now();
+    cur!.epoch += 1;
     this.#armTimer(cur!);
     return cloneLease(cur!.lease);
   }
@@ -195,30 +197,42 @@ export class SharedBrowserPool {
   async execute(ownerId: string, req: SharedBrowserRequestInput, signal?: AbortSignal): Promise<P.ComputerUseResult> {
     this.#assertOpen();
     if (!req || req.tool !== "browser") fail("INVALID_ARGUMENT", "SharedBrowserPool only executes browser requests");
+    if (signal?.aborted) fail("INVALID_ARGUMENT", "Browser operation aborted");
     const owner = checkOwner(ownerId), profile = this.#resolveProfile(req), acquired = this.acquire(owner, profile);
+    const expectedEntry = this.#leases.get(profile)!, expectedEpoch = expectedEntry.epoch;
     return this.#enqueue(profile, async () => {
       this.#assertOpen();
       if (signal?.aborted) fail("INVALID_ARGUMENT", "Browser operation aborted");
       const cur = this.#leases.get(profile);
-      if (!cur || cur.lease.ownerId !== owner) fail("LEASE_CONFLICT", `Browser lease for '${profile}' changed before execution`);
-      if (cur!.lease.status === "awaiting_user_handoff") fail("HANDOFF_PENDING", `Browser profile '${profile}' is awaiting user handoff`);
+      if (!cur || cur !== expectedEntry || cur.epoch !== expectedEpoch || cur.lease.ownerId !== owner) {
+        throw new SharedBrowserPoolError("LEASE_CONFLICT", `Browser lease for '${profile}' changed before execution`);
+      }
+      if (cur.lease.status === "awaiting_user_handoff") fail("HANDOFF_PENDING", `Browser profile '${profile}' is awaiting user handoff`);
       const raw = { ...(req as Record<string, unknown>) };
       delete raw.profileRef;
       if (req.action !== "status") raw.sessionId = acquired.sessionId;
       else delete raw.sessionId;
       if (!P.isComputerUseRequest(raw)) throw new SharedBrowserPoolError("INVALID_ARGUMENT", "Invalid browser ComputerUseRequest");
-      cur!.lease.lastActivityAt = this.#now();
-      this.#armTimer(cur!);
+      cur.inFlight += 1;
+      this.#clearTimer(cur);
+      cur.lease.lastActivityAt = this.#now();
       try {
         const res = await this.#port.request(raw, signal);
         if (this.#leases.get(profile) === cur) {
-          if (req.action === "close" && res.ok) { this.#clearTimer(cur!); this.#leases.delete(profile); }
-          else { cur!.lease.lastActivityAt = this.#now(); this.#armTimer(cur!); }
+          if (req.action === "close" && res.ok && cur.epoch === expectedEpoch && cur.lease.ownerId === owner) {
+            this.#clearTimer(cur);
+            this.#leases.delete(profile);
+          } else {
+            cur.lease.lastActivityAt = this.#now();
+          }
         }
         return res;
       } catch (err) {
-        if (this.#leases.get(profile) === cur) { cur!.lease.lastActivityAt = this.#now(); this.#armTimer(cur!); }
+        if (this.#leases.get(profile) === cur) cur.lease.lastActivityAt = this.#now();
         throw err;
+      } finally {
+        cur.inFlight = Math.max(0, cur.inFlight - 1);
+        if (this.#leases.get(profile) === cur) this.#armTimer(cur);
       }
     });
   }
@@ -252,26 +266,28 @@ export class SharedBrowserPool {
       this.#handoffs.delete(resumeToken);
       fail("HANDOFF_NOT_FOUND", "Handoff is no longer active");
     }
-    this.#handoffs.delete(resumeToken);
     const parsed = typeof outcome === "string" ? { status: outcome } : (outcome ?? {});
     const status = parsed.status ?? "completed";
     if (!["completed", "resumed", "cancelled", "failed"].includes(status)) fail("INVALID_ARGUMENT", `Invalid handoff outcome status: ${String(status)}`);
     const nextOwner = checkOwner(parsed.nextOwnerId ?? parsed.ownerId ?? cur!.lease.handoff!.requestedBy), now = this.#now();
+    this.#handoffs.delete(resumeToken);
     cur!.lease.ownerId = nextOwner;
     cur!.lease.status = "active";
     cur!.lease.lastActivityAt = now;
+    cur!.epoch += 1;
     cur!.lease.handoff = defined({
       ...cur!.lease.handoff!, status, completedAt: now, nextOwnerId: nextOwner,
       note: typeof parsed.note === "string" ? parsed.note.trim().slice(0, 500) || undefined : undefined,
     });
     this.#armTimer(cur!);
     const snap = cloneLease(cur!.lease);
-    for (const w of h!.waiters) w.resolve(snap);
+    for (const w of h!.waiters) w.resolve(cloneLease(snap));
     h!.waiters.clear();
     return snap;
   }
 
   waitForHandoff(resumeToken: string, signal?: AbortSignal): Promise<SharedBrowserLease> {
+    if (this.#closed) return Promise.reject(new SharedBrowserPoolError("POOL_CLOSED", "Shared browser pool is closed"));
     const h = this.#handoffs.get(resumeToken);
     if (!h) return Promise.reject(new SharedBrowserPoolError("HANDOFF_NOT_FOUND", "Unknown or expired handoff resumeToken"));
     if (signal?.aborted) return Promise.reject(new SharedBrowserPoolError("INVALID_ARGUMENT", "Wait for handoff aborted"));
@@ -303,5 +319,8 @@ export class SharedBrowserPool {
   async closeAll(): Promise<void> {
     this.#closed = true;
     await Promise.allSettled([...this.#leases.keys()].map((p) => this.closeProfile(p)));
+    for (const token of [...this.#handoffs.keys()]) {
+      this.#dropHandoff(token, new SharedBrowserPoolError("POOL_CLOSED", "Shared browser pool is closed"));
+    }
   }
 }

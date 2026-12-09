@@ -55,7 +55,7 @@ export interface MainBrainRunnerDeps {
   resolveEnabledMcpTools?: (opts: { kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints }) => string[];
   uploads?: DS.MainBrainUploadReader; onLiveChange: (topicId: string, convId: number) => void;
   materializeImageAttachments?: (envId: string, convId: number, ids: readonly string[], epoch: number) => Promise<P.ExternalAgentInputAttachment[]>;
-  redact?: (t: string) => string; pollIntervalMs?: number;
+  redact?: (t: string) => string; pollIntervalMs?: number; pushPollIntervalMs?: number;
 }
 type RunnerDeps = MainBrainRunnerDeps;
 interface QueuedTurn extends MainBrainEnqueueInput {
@@ -66,7 +66,7 @@ interface ActiveTurn {
   turnId: string; turnToken: string; topicId: string; conversationId: number; envId: string; runId: string;
   inputEntryIds: number[]; sourceDeviceId?: string; privateHealth: boolean; cancelled: boolean; dispatched: boolean; committing: boolean;
   preLaunchSteers: QueuedTurn[]; steerChain: Promise<void>; deferredSteers: QueuedTurn[];
-  doneResolvers: Array<() => void>; cancelSnapshot?: P.ExternalAgentRun; wakePoll?: () => void; finished: Promise<void>; resolveFinished: () => void;
+  doneResolvers: Array<() => void>; cancelSnapshot?: P.ExternalAgentRun; cancelling?: Promise<void>; wakePoll?: () => void; finished: Promise<void>; resolveFinished: () => void;
 }
 function deferred() {
   let resolve!: () => void;
@@ -132,9 +132,10 @@ export class MainBrainAcpRunner {
     }
     const q = this.#queue(cid, [item]);
     const cur = this.#overlays.get(cid);
+    const activeCancelled = Boolean(a?.cancelled);
     this.#overlay(input.topicId, cid, {
-      busy: true, responseId: cur?.responseId ?? turnId,
-      ...(cur?.busy ? { streamingText: cur.streamingText, streamingThinking: cur.streamingThinking, activeTools: cur.activeTools } : {}),
+      busy: true, responseId: !activeCancelled && cur?.responseId ? cur.responseId : turnId,
+      ...(!activeCancelled && cur?.busy ? { streamingText: cur.streamingText, streamingThinking: cur.streamingThinking, activeTools: cur.activeTools } : {}),
       queuedCount: this.#active.has(cid) ? q.length : Math.max(0, q.length - 1),
     }, true);
     if (!this.#draining.has(cid)) {
@@ -155,12 +156,21 @@ export class MainBrainAcpRunner {
     if (a) {
       a.cancelled = true;
       drainSteers(a);
-      if (a.runId && a.envId) await this.#cancelRemote(a.envId, a.runId, a);
-      a.wakePoll?.();
-      await Promise.race([a.finished, new Promise<void>((r) => void after(1500, r))]);
+      if (a.runId && a.envId) {
+        a.cancelling ??= this.#cancelRemote(a.envId, a.runId, a);
+        a.wakePoll?.();
+        await a.cancelling;
+      } else {
+        a.wakePoll?.();
+      }
+      let raceTimer: NodeJS.Timeout | undefined;
+      await Promise.race([a.finished, new Promise<void>((r) => { raceTimer = after(1500, r); })]);
+      if (raceTimer) clearTimeout(raceTimer);
     }
     if (!hadQ && !a) return false;
-    tid ? this.#clearOverlay(tid, cid) : this.#overlays.delete(cid);
+    if (!this.#active.has(cid) && !this.#qLen(cid)) {
+      tid ? this.#clearOverlay(tid, cid) : this.#overlays.delete(cid);
+    }
     return true;
   }
   async enqueueRelay(
@@ -407,8 +417,9 @@ export class MainBrainAcpRunner {
       const getSkillBundlesFn = this.#d.getSkillBundlePaths ?? settings.getSkillBundlePaths;
       const resolveMcpFn = this.#d.resolveEnabledMcpTools ?? settings.resolveEnabledMcpTools;
 
-      let runReady = false, needReconcile = false, receivedPush = false, lastDeltaSeq = 0, firstTokenFlushed = false;
+      let runReady = false, needReconcile = false, receivedPush = false, pushStalled = false, lastDeltaSeq = 0, firstTokenFlushed = false;
       const pendingDeltas: P.ExternalAgentStreamDelta[] = [];
+      const oooDeltas = new Map<number, P.ExternalAgentStreamDelta>();
       let applyDelta!: (delta: P.ExternalAgentStreamDelta) => void;
       if (typeof envMgr.onExternalAgentStreamDelta === "function") {
         unsubDelta = envMgr.onExternalAgentStreamDelta((delta) => {
@@ -498,7 +509,11 @@ export class MainBrainAcpRunner {
       let submitted = DS.wasMainBrainRunSubmitted(run), lastSeq = 0, lastLen = 0, pollErrs = 0;
       let activeTool: { id: string; name: string; status: string } | undefined;
       const pollMs = (errs: number) => {
-        const base = this.#d.pollIntervalMs ?? (receivedPush ? 5_000 : 250);
+        const fast = this.#d.pollIntervalMs ?? 250;
+        const connOffline = envMgr.getEnvDescriptor(client.envId)?.online === false;
+        const pushActive = receivedPush && !pushStalled && !connOffline;
+        const pushDelay = this.#d.pushPollIntervalMs ?? (this.#d.pollIntervalMs !== undefined ? fast : 5_000);
+        const base = pushActive ? pushDelay : fast;
         return errs ? Math.min(5_000, base * (errs + 1)) : base;
       };
       const joinCarried = (t: string) => (item.carriedText ? [item.carriedText, t].filter(Boolean).join("\n\n") : t);
@@ -534,12 +549,9 @@ export class MainBrainAcpRunner {
           streamingThinking: this.#redact(snap.streamingThinking ?? ""), activeTools: activeTool ? [activeTool] : [],
         }, termFail || sawFirstToken);
       };
-      applyDelta = (delta: P.ExternalAgentStreamDelta) => {
-        receivedPush = true;
-        if (delta.sequence <= lastDeltaSeq) return;
-        if (delta.sequence > lastDeltaSeq + 1) needReconcile = true;
-        lastDeltaSeq = delta.sequence;
+      const applyOneDelta = (delta: P.ExternalAgentStreamDelta): boolean => {
         let changed = false;
+        let eventGap = false;
         if (delta.sessionId && run.sessionId !== delta.sessionId) { run.sessionId = delta.sessionId; changed = true; }
         if (delta.state && run.state !== delta.state) { run.state = delta.state; changed = true; }
         if (delta.error !== undefined && run.error !== delta.error) { run.error = delta.error; changed = true; }
@@ -547,7 +559,7 @@ export class MainBrainAcpRunner {
         if (delta.activeSessionMode !== undefined) { run.activeSessionMode = delta.activeSessionMode; changed = true; }
         if (delta.event) {
           if (delta.event.sequence > lastSeq) {
-            if (delta.event.sequence > lastSeq + 1) needReconcile = true;
+            if (delta.event.sequence > lastSeq + 1) eventGap = true;
             run.events = [...run.events, delta.event];
             if (delta.textDelta) run.text = (run.text + delta.textDelta).slice(-256_000);
             else if (delta.event.type === "message") run.text = (run.text + delta.event.text).slice(-256_000);
@@ -561,11 +573,33 @@ export class MainBrainAcpRunner {
         }
         const hasTok = Boolean(delta.textDelta || delta.thinkingDelta || (delta.event && (delta.event.type === "message" || delta.event.type === "thought" || delta.event.type === "tool")));
         if (changed) apply(run, hasTok && !firstTokenFlushed);
+        return eventGap;
+      };
+      applyDelta = (delta: P.ExternalAgentStreamDelta) => {
+        receivedPush = true;
+        pushStalled = false;
+        if (delta.sequence <= lastDeltaSeq || oooDeltas.has(delta.sequence)) return;
+        if (delta.sequence > lastDeltaSeq + 1) {
+          if (oooDeltas.size < 512) oooDeltas.set(delta.sequence, delta);
+          needReconcile = true;
+          a.wakePoll?.();
+          return;
+        }
+        let gap = applyOneDelta(delta);
+        lastDeltaSeq = delta.sequence;
+        while (oooDeltas.has(lastDeltaSeq + 1)) {
+          const next = oooDeltas.get(lastDeltaSeq + 1)!;
+          oooDeltas.delete(lastDeltaSeq + 1);
+          gap = applyOneDelta(next) || gap;
+          lastDeltaSeq = next.sequence;
+        }
+        if (gap) needReconcile = true;
+        else if (oooDeltas.size === 0) needReconcile = false;
         if (needReconcile || DS.isTerminalExternalRunState(run.state)) a.wakePoll?.();
       };
       apply(run);
       runReady = true;
-      for (const d of pendingDeltas.splice(0)) applyDelta(d);
+      for (const d of pendingDeltas.splice(0).sort((x, y) => x.sequence - y.sequence)) applyDelta(d);
       while ((!DS.isTerminalExternalRunState(run.state) || needReconcile) && !stopped()) {
         if (!needReconcile) {
           await new Promise<void>((res) => {
@@ -581,12 +615,34 @@ export class MainBrainAcpRunner {
         if (stopped()) break;
         if (DS.isTerminalExternalRunState(run.state) && !needReconcile) break;
         try {
+          const preSeq = lastSeq, preState = run.state, preTextLen = run.text.length, wasReconcile = needReconcile;
           const insp = await this.#req(client.envId, { operation: "inspect", runId: a.runId, afterSequence: lastSeq });
           pollErrs = 0;
           needReconcile = false;
           if (insp.type !== "run") break;
           run = insp.run;
           apply(run);
+          if (!wasReconcile && receivedPush && (lastSeq > preSeq || run.state !== preState || run.text.length !== preTextLen)) {
+            pushStalled = true;
+          }
+          if (oooDeltas.size) {
+            const sorted = [...oooDeltas.keys()].sort((x, y) => x - y);
+            for (const seq of sorted) {
+              const d = oooDeltas.get(seq)!;
+              oooDeltas.delete(seq);
+              if (d.event && d.event.sequence <= lastSeq) {
+                lastDeltaSeq = Math.max(lastDeltaSeq, d.sequence);
+                continue;
+              }
+              if (d.event && d.event.sequence > lastSeq + 1) {
+                oooDeltas.set(seq, d);
+                needReconcile = true;
+                break;
+              }
+              if (applyOneDelta(d)) needReconcile = true;
+              lastDeltaSeq = Math.max(lastDeltaSeq, d.sequence);
+            }
+          }
         } catch (err) {
           if (stopped()) break;
           if (++pollErrs >= 3) throw err;
@@ -598,11 +654,18 @@ export class MainBrainAcpRunner {
         .filter((id): id is number => Boolean(id && id > 0));
       const syncedId = syncedIds.length ? Math.max(...syncedIds) : undefined;
       if (stopped() || run.state === "cancelled") {
+        if (a.cancelling) await a.cancelling.catch(() => {});
         const cr = a.cancelSnapshot ?? run;
         if (submitted || DS.wasMainBrainRunSubmitted(cr)) {
           await this.#persistBinding(cid, client, cr.sessionId || run.sessionId || prevSessionId, syncedId, prev).catch(() => {});
         }
-        return this.#clearOverlay(tid, cid);
+        if (!a.cancelled && !this.#closed && a.deferredSteers.length) {
+          this.#queue(cid, a.deferredSteers.splice(0), true);
+        }
+        const nextQ = !this.#closed ? this.#queues.get(cid)?.[0] : undefined;
+        if (nextQ) this.#overlay(tid, cid, { busy: true, responseId: nextQ.turnId, queuedCount: Math.max(0, this.#qLen(cid) - 1) }, true);
+        else this.#clearOverlay(tid, cid);
+        return;
       }
       if (run.state !== "completed") throw new Error(run.error || `Main brain turn ended with state: ${run.state}`);
       const combined = joinCarried(this.#redact(run.text).trim()).trim();
@@ -643,7 +706,7 @@ export class MainBrainAcpRunner {
       a.wakePoll = undefined;
       if (this.#active.get(cid) === a) this.#active.delete(cid);
       if (!handedOff) {
-        if (this.#overlays.get(cid)?.busy && (!this.#qLen(cid) || stopped())) this.#clearOverlay(tid, cid);
+        if (this.#overlays.get(cid)?.busy && (!this.#qLen(cid) || this.#closed)) this.#clearOverlay(tid, cid);
         a.doneResolvers.forEach((r) => r());
         drainSteers(a);
       }
