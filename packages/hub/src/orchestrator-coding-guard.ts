@@ -198,6 +198,16 @@ function parseShellSegments(cmd: string): ParsedShellSeg[] {
 
 interface ExtractedBashTarget { token: string; baseDir: string }
 
+const isBashPathLike = (t: string): boolean => Boolean(
+  t && (
+    t.includes("/") || t.includes("\\") || t === "~" || t === "$HOME" || t === "${HOME}"
+    || t === "$PWD" || t === "${PWD}" || t === "." || t === ".." || t === ".env"
+    || HOME_SENSITIVE.includes(t as typeof HOME_SENSITIVE[number])
+    || KULO_CORE_STATE_SENSITIVE_NAMES.includes(t as typeof KULO_CORE_STATE_SENSITIVE_NAMES[number])
+    || isRemoteKuloCorePath(t)
+  ),
+);
+
 function collectBashTargets(
   cmd: string,
   initialCwd: string,
@@ -219,26 +229,39 @@ function collectBashTargets(
       const rawVal = w.slice(eq + 1);
       const subVal = expandHomeToken(substituteVars(rawVal, vars), curDir);
       vars.set(key, subVal);
-      for (const b of expandSimpleBraces(subVal)) out.push({ token: b, baseDir: curDir });
+      for (const b of expandSimpleBraces(subVal)) {
+        if (isBashPathLike(b) || isBashPathLike(rawVal)) out.push({ token: b, baseDir: curDir });
+      }
     }
+    const escapedWs = !withinResolved(curDir, wsDir);
     if (idx < words.length && (words[idx] === "cd" || words[idx] === "pushd")) {
       const arg = words[idx + 1] && !words[idx + 1]!.startsWith("-") ? words[idx + 1]! : "~";
       const nextRaw = expandHomeToken(substituteVars(arg, vars), curDir);
-      out.push({ token: nextRaw, baseDir: curDir });
-      curDir = path.resolve(curDir, nextRaw);
+      const nextDir = path.resolve(curDir, nextRaw);
+      if (isBashPathLike(nextRaw) || escapedWs || !withinResolved(nextDir, wsDir)) {
+        out.push({ token: nextRaw, baseDir: curDir });
+      }
+      curDir = nextDir;
     }
     if (idx < words.length && INLINE_SHELL_CMD_RE.test(words[idx]!)) {
       for (let k = idx + 1; k < words.length; k++) {
         if (!words[k]!.startsWith("-")) collectBashTargets(words[k]!, curDir, wsDir, new Map(vars), depth + 1, out);
       }
     }
-    for (const rawWord of words.slice(idx)) {
+    const segWords = words.slice(idx);
+    for (let pos = 0; pos < segWords.length; pos++) {
+      const rawWord = segWords[pos]!;
       if (!rawWord || (rawWord.startsWith("-") && !rawWord.includes("="))) continue;
       const cand = rawWord.includes("=") && rawWord.startsWith("-") ? rawWord.slice(rawWord.indexOf("=") + 1) : rawWord;
       const expanded = substituteVars(cand, vars);
       for (const variant of expandSimpleBraces(expanded)) {
-        out.push({ token: expandHomeToken(variant, curDir), baseDir: curDir });
-        if (curDir !== wsDir) out.push({ token: expandHomeToken(variant, wsDir), baseDir: wsDir });
+        const exp = expandHomeToken(variant, curDir);
+        if (isBashPathLike(variant) || isBashPathLike(exp) || (pos > 0 && escapedWs)) {
+          out.push({ token: exp, baseDir: curDir });
+          if (curDir !== wsDir && (isBashPathLike(variant) || isBashPathLike(exp))) {
+            out.push({ token: expandHomeToken(variant, wsDir), baseDir: wsDir });
+          }
+        }
       }
     }
   }

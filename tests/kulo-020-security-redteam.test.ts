@@ -455,6 +455,26 @@ describe("4. orchestrator-coding-guard.ts security red-team", () => {
     expect((await callTool("bash", { command: "cd .. && cat identity/SOUL.md" })).isError).toBe(true);
     expect((await callTool("bash", { command: "cd .. && cat state/kulo-state.sqlite" })).isError).toBe(true);
     expect(executed.length).toBeGreaterThan(0);
+
+    // When stateDir === mainWorkspaceDir, bare non-path bash commands ("echo hi", "cd sub && echo hi") are allowed while sensitive names remain blocked
+    const sameGuard = createOrchestratorCodingGuardExtension({
+      stateDir: mainWs, mainWorkspaceDir: mainWs, defaultIdentityDir: identityDir,
+      getLiveIdentityDir: () => identityDir, getLiveMemoryAuthFile: () => undefined,
+      hasExternalWorkers: () => false, envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
+      redact: (t: string) => t, assertChatReadTarget: async () => undefined,
+      getProject: async () => { throw new Error("unexpected"); },
+    });
+    const sameBash = sameGuard.wraps!.find((w) => w.tool === "bash")!.wrap({
+      name: "bash", description: "bash", parameters: {} as never,
+      execute: async (args) => ({ output: [{ type: "text", text: JSON.stringify(args) }] }),
+    } as ToolRegistration);
+    const sameApi = {
+      conversationId: ROOT_CONVERSATION_ID, taskId: 1,
+      snapshot: async () => state,
+    } as never;
+    expect((await sameBash.execute({ command: "echo hi", timeout: 1800 } as never, sameApi, BG)).isError).toBeUndefined();
+    expect((await sameBash.execute({ command: "cd sub && echo hi" } as never, sameApi, BG)).isError).toBeUndefined();
+    expect((await sameBash.execute({ command: "cat kulo-state.sqlite" } as never, sameApi, BG)).isError).toBe(true);
   });
 });
 
