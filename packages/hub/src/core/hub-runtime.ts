@@ -21,7 +21,7 @@ import { imageSetupIdentifier } from "../image-configuration.js";
 import { ProjectError } from "../projects.js";
 import { serializeProviderCatalogItem, type KuloProviderManager } from "../providers.js";
 import type { BootGateStartResult } from "../restart-gate.js";
-import { ORCHESTRATOR_MAX_TURNS, SUBAGENT_MAX_TURNS, WORKER_MAX_TURNS } from "../run-health-policy.js";
+import { ORCHESTRATOR_MAX_TURNS } from "../run-health-policy.js";
 import type { ExternalTicketTelemetry } from "../scheduler-external-settle.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "../settings-assistant.js";
 import * as Settings from "../settings.js";
@@ -29,8 +29,7 @@ import type { HubStateOwner } from "../state-owner.js";
 import * as S from "../state.js";
 import { appendTicketOutwardAction, isSilentRecoveryFailure } from "../task-recovery.js";
 import { cloneDurable } from "../ticket-card-view.js";
-import { androidTargetsOf, areTicketDevicesOnline } from "../ticket-dispatch.js";
-import { resolveWorkerEffectiveModel } from "../ticket-card-view.js";
+import { areTicketDevicesOnline } from "../ticket-dispatch.js";
 import * as TS from "../tool-surface.js";
 import type { ApplyStagedChangesParams, CloseTicketParams, DispatchTicketParams, SteerTicketParams } from "../tools-router.js";
 import type { KuloUploadStore } from "../uploads.js";
@@ -46,15 +45,6 @@ import { compact } from "./validation.js";
 
 const BG = BACKGROUND_CONTEXT;
 const CLOSED_CUSTOM_MSG = "Kulo 正在退出，暂时无法修改程序。";
-
-type WorkerToolOpts = {
-  executionDomain: "computer" | "android" | undefined;
-  androidTargetIds: readonly string[];
-  allowSubagents: boolean;
-  isSubagent?: boolean;
-  readOnly?: boolean;
-  hasProject?: boolean;
-};
 
 export interface HubRuntimeInit {
   releaseProxy: () => Promise<void>; stateOwner: HubStateOwner; config: KuloHubConfig;
@@ -376,23 +366,9 @@ export class HubRuntime {
   _orchestratorTools(isRoot: boolean) {
     return this._resolveExtensionsTools(this._orchestratorExtensions(isRoot), this._surfaceRuntimeState("chat", { isRootTopic: isRoot }));
   }
-  _workerTools(o: WorkerToolOpts) {
-    const extensions = TS.composeWorkerExtensions(this._rt.ext.workerParts, {
-      executionDomain: o.executionDomain, androidTargetIds: o.androidTargetIds, readOnly: Boolean(o.readOnly),
-    });
-    const audience: TS.ToolSurfaceAudience = o.executionDomain === "android"
-      ? (o.isSubagent ? "android-subagent" : "android-worker") : (o.isSubagent ? "computer-subagent" : "computer-worker");
-    const androidTargets = o.androidTargetIds.map((id) => this.envManager.getEnvDescriptor(id)).filter((d): d is P.EnvNodeDescriptor => Boolean(d));
-    const tools = this._resolveExtensionsTools(extensions, this._surfaceRuntimeState(audience, {
-      allowSubagents: o.allowSubagents, readOnly: o.readOnly, androidTargets,
-      ...(o.hasProject ? {} : { sharedMemoryEnabled: false, builtinSharedMemoryEnabled: false }),
-    }));
-    return { extensions, tools };
-  }
   async _reconfigureAllConversations(c: Context) {
     await this._reconfigureOrchestratorConversations(c);
     await this.settingsAssistant.reconfigureActiveConversation(c);
-    await this.#reconfigureWorkerConversations(c);
   }
   async _reconfigureOrchestratorConversations(c: Context) {
     const r = this._rt, agent = this._resolveOrchestratorAgent();
@@ -412,55 +388,6 @@ export class HubRuntime {
           if (liveRoot) await configureOne(liveRoot);
         });
       } else await configureOne(cache);
-    }
-  }
-  async _syncSingleWorkerConversation(tk: Readonly<P.TicketRecord>, c: Context) {
-    if (tk.externalExecution) return;
-    const conv = await this.harness.conversation(tk.workerConversationId as ConversationId, c);
-    if (!conv) return;
-    const preset = this._liveSettings.roles[tk.role], m = this._liveSettings.model;
-    const eff = resolveWorkerEffectiveModel({ ticket: tk, rolePreset: preset, defaultModel: { provider: m.defaultProvider, modelId: m.defaultModel, thinkingLevel: m.thinkingLevel } });
-    await this.#cfgWorker(conv, tk, {
-      prov: eff.provider, mid: eff.modelId, th: eff.thinkingLevel, explicitTh: eff.explicitThinking,
-      allowSubagents: Boolean(preset?.allowSubagents), isSubagent: false, readOnly: Boolean(tk.readOnly), maxTurns: WORKER_MAX_TURNS,
-    }, c);
-  }
-  async _syncSingleSubagentConversation(conv: Conversation, tk: Readonly<P.TicketRecord>, sub: Readonly<P.SubagentRecord>, c: Context) {
-    if (tk.externalExecution) return;
-    const { preset } = P.resolveRolePresetFromPool(this._liveSettings.roles, sub.role, "scout"), m = this._liveSettings.model;
-    const th: P.ThinkingEffort = preset?.thinkingLevel && preset.thinkingLevel !== "auto" ? preset.thinkingLevel : m.thinkingLevel;
-    await this.#cfgWorker(conv, tk, {
-      prov: preset?.provider?.trim() || m.defaultProvider, mid: preset?.modelId?.trim() || m.defaultModel, th,
-      explicitTh: preset?.thinkingLevel !== "auto", allowSubagents: false, isSubagent: true,
-      readOnly: Boolean(tk.readOnly || sub.readOnly), maxTurns: SUBAGENT_MAX_TURNS,
-    }, c);
-  }
-  async #cfgWorker(
-    conv: Conversation, tk: Readonly<P.TicketRecord>,
-    o: { prov?: string; mid: string; th: P.ThinkingEffort; explicitTh: boolean; allowSubagents: boolean; isSubagent: boolean; readOnly: boolean; maxTurns: number },
-    c: Context,
-  ) {
-    const agent = resolveAgentModelAndThinking(this._rt.models, this._rt.providerId, o.prov, o.mid, o.th, this._liveSettings.model);
-    const wt = this._workerTools({
-      executionDomain: tk.executionDomain, androidTargetIds: androidTargetsOf(tk),
-      allowSubagents: o.allowSubagents, isSubagent: o.isSubagent, readOnly: o.readOnly, hasProject: Boolean(tk.projectId),
-    });
-    await conv.configure({
-      model: agent.model, ...(o.explicitTh ? { thinkingLevel: agent.thinkingLevel } : {}), ...wt,
-      ...(tk.executionDomain !== "android" ? { cwd: S.getEffectiveWorkspaceDir(tk) } : {}), maxTurns: o.maxTurns,
-    }, c);
-  }
-  async #reconfigureWorkerConversations(c: Context) {
-    const st = await this.harness.snapshot(S.KuloStateDoc, c);
-    if (!st) return;
-    for (const tk of Object.values(st.tickets ?? {})) {
-      if (!tk.externalExecution && tk.status !== "stopped" && tk.status !== "closed") await this._syncSingleWorkerConversation(tk, c);
-    }
-    for (const sub of Object.values(st.subagents ?? {})) {
-      const parent = st.tickets?.[sub.ticketId];
-      if (!parent || parent.externalExecution || parent.status === "stopped" || parent.status === "closed" || sub.state === "stopped") continue;
-      const conv = await this.harness.conversation(sub.conversationId as ConversationId, c);
-      if (conv) await this._syncSingleSubagentConversation(conv, parent, sub, c);
     }
   }
   async _applyAndEmitSettings(nextDoc: Settings.KuloDurableSettings, c: Context) {
@@ -495,7 +422,9 @@ export class HubRuntime {
     r.contextGuard.invalidateAll();
     r.topics.refreshAll();
     await this.settingsAssistant.reconfigureActiveConversation(c);
-    await this.#reconfigureWorkerConversations(c);
+    if (r.mainBrain?.runner.isActiveForSettings()) {
+      void r.mainBrain.runner.prewarm().catch(() => {});
+    }
   }
   async _syncProviderImageCapabilities() {
     if (this._rt.providerManager) await this.capabilities.syncProviderImageModels(providerModelSourcesOf(this._liveSettings.model));

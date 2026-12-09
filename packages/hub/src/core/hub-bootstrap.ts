@@ -446,7 +446,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
     rt.closeHealthBridge, () => hub.connectionManager.closeAsync(), () => hub.envManager.setAndroidNotificationClassifier(undefined),
     () => hub.envManager.setConnectorHandlers(undefined), () => hub.haLanAudio.clear(), () => rt.topics.closeTitles(),
     () => rt.computer.closeAllHandoffs(), () => rt.topics.drainPendingActivity(), ...rt.watchdog.drainDetachers(),
-    () => hub.settingsAssistant.close(),
+    () => hub.settingsAssistant.close(), () => rt.capAssembly?.sharedBrowserPool.closeAll(),
   ];
   for (const step of teardownSteps) {
     await finish(step);
@@ -622,6 +622,9 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       rootConversation, bootGate, bootWasFailover: failover, activeRootConvId, hasCustomStorage: Boolean(init.storage), isKnownSecret,
       computeMemScrubDigest: async () => !init.storage ? computeScrubSecretsDigest(cm.knownSecrets, vault) : undefined,
     });
+    if (runtime._rt.mainBrain?.runner.isActiveForSettings()) {
+      void runtime._rt.mainBrain.runner.prewarm().catch(() => {});
+    }
     return runtime;
   } catch (error) {
     const cleanup = hostRef ? [() => hostRef!.close(BG)] : [closePartialStorage, () => partialEnv?.close(), () => partialCm?.close(), releaseProxy, () => stateOwner?.close()];

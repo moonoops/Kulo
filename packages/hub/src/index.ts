@@ -16,4 +16,7 @@ export {
 export {
   findRunningHub, HubStateInUseError,
 } from "./state-owner.js";
+export { arbitrateCapabilities, type CapabilityArbitrationResult } from "./capability-arbitrator.js";
+export { createCapabilityKernel, type CapabilityKernel, type CapabilityKernelDeps } from "./capability-kernel.js";
+export { LivingSummaryService } from "./living-summary.js";
 export { prepareStateStorage } from "./state-storage.js";

@@ -60,12 +60,10 @@ import { stageProjectSkillSource } from "../skill-runtime.js";
 import { KuloSkills } from "../skills.js";
 import type { HubStateOwner } from "../state-owner.js";
 import { KuloStateDoc, isTicketUnfinished, notifySlotWaiters } from "../state.js";
-import { KuloSubagentRunner } from "../subagent-runner.js";
 import { isSilentRecoveryFailure } from "../task-recovery.js";
 import { TicketBoardProjection } from "../ticket-inspection.js";
 import { TicketControlService } from "../ticket-control-service.js";
 import { TicketDispatchService } from "../ticket-dispatch-service.js";
-import { androidTargetsOf } from "../ticket-dispatch.js";
 import { TicketExternalRuntime } from "../ticket-reconciler.js";
 import { TicketInspectionService } from "../ticket-inspection.js";
 import { TicketQuotaResumeService } from "../ticket-quota-pause.js";
@@ -82,9 +80,10 @@ import { KuloVoiceCalls } from "../voice-calls.js";
 import { createVoiceContext } from "../voice-context.js";
 import { KuloVoiceService, VoiceError } from "../voice-service.js";
 import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstrap.js";
+import { createHubCapabilityAssembly, type HubCapabilityAssembly } from "./hub-capabilities-wiring.js";
 import { canReviewRelationship, executeAssistantPendingAction, handleExternalAgentPermission, reviewRelationship } from "./hub-confirmations.js";
 import {
-  assertMemoryIdentitySeparation, isLoopbackEndpointUrl, resolveAgentModelAndThinking,
+  assertMemoryIdentitySeparation, isLoopbackEndpointUrl,
   resolveHubOrchestratorTargetEnvId, type HubEventListener, type HubExtensionsBundle,
 } from "./hub-extensions.js";
 import type { ClusterDirtyKind, HubServiceRegistry } from "./hub-kernel.js";
@@ -112,7 +111,8 @@ export interface HubInternals {
   clusterHostContext?: { localNodeId: string; legacyLocalNodeId?: string };
   handoverBarrierActive: boolean; handoverBarrierTimer: ReturnType<typeof setTimeout> | null;
   runtimeGates: HubRuntimeGates; closeHealthBridge: () => Promise<void>;
-  androidNotifications: KuloAndroidNotifications; subagentRunner: KuloSubagentRunner;
+  androidNotifications: KuloAndroidNotifications;
+  capAssembly?: HubCapabilityAssembly;
   watchdog: HubWatchdog; failureRecovery: HubFailureRecovery; projection: HubMessageProjection;
   contextGuard: HubContextGuard; topics: HubTopicManager; chat: HubChatPipeline;
   connectionsBridge: HubConnectionsBridge; hostActions: HubHostActions; stagedApply: TicketStagedApplyService;
@@ -200,21 +200,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   cm.localVault?.setOnChange(() => dirty("vault"));
   em.setAndroidNotificationClassifier((req, sig) => androidNotifications.classify(req, sig));
 
-  const subagentRunner = new KuloSubagentRunner({
-    harness, envManager: em, isClosed: () => _rt.closed,
-    getRoles: () => live().roles, getMaxSubagentsPerTicket: () => live().executor.maxSubagentsPerTicket ?? 4,
-    resolveSubagentAgent: (sub, reqTh) => {
-      const m = live().model;
-      const th: P.ThinkingEffort = sub?.thinkingLevel === "auto" ? reqTh ?? m.thinkingLevel : sub?.thinkingLevel ?? reqTh ?? m.thinkingLevel;
-      return resolveAgentModelAndThinking(models, providerId, sub?.provider?.trim() || m.defaultProvider, sub?.modelId?.trim() || m.defaultModel, th, m);
-    },
-    buildSubagentTools: (tk, readOnly) => rt._workerTools({
-      executionDomain: tk.executionDomain, androidTargetIds: androidTargetsOf(tk),
-      allowSubagents: false, isSubagent: true, readOnly, hasProject: Boolean(tk.projectId),
-    }),
-    syncSubagentConversation: (conv, tk, sub, ctx) => rt._syncSingleSubagentConversation(conv, tk, sub, ctx),
-    touchParentActivity: (tid) => watchdog.touchActivity(tid),
-  });
   const acpRelay = async (relay: AcpMainBrainRelayDispatch, ctx: Context) => {
     await _rt.topics?.ensureTopicWatchedByConversation(relay.conversationId, ctx);
     return _rt.mainBrain?.runner.enqueueRelay(relay, ctx);
@@ -605,8 +590,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     ...core, getRootConversation: () => _rt.activeRootConversation, inlineDispatchWaitMs: config.inlineDispatchWaitMs ?? 0,
     computerTransfer: computer,
     workerOps: {
-      workerTicketTask: ext.workerTicketTask, workerTools: (o) => rt._workerTools(o),
-      resolveWorkerAgent: (prov, mid, th) => resolveAgentModelAndThinking(models, providerId, prov, mid, th, live().model),
+      workerTicketTask: ext.workerTicketTask,
       discardTicketStagedWorkspace: (tk) => stagedApply.discardTicketStagedWorkspace(tk),
     },
   });
@@ -663,16 +647,24 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     ...core, models, usageCaps,
     ports: {
       redact, fallbackProviderId: providerId, workerTicketTask: ext.workerTicketTask, reconciler: ticketReconciler,
-      syncWorkerConversation: (tk, ctx) => rt._syncSingleWorkerConversation(tk, ctx),
       refreshExternalQuota: (cid) => void externalClientQuotas.refresh({ clientId: cid, force: false }).catch(() => {}),
     },
   });
+  const capAssembly = createHubCapabilityAssembly({
+    stateDir: config.stateDir, harness, envManager: em, computer, settingsStore: ss, ambientModel,
+    memoryRuntime: mr, getEffectiveMemoryConfig: effMem, personality, skills, search, uploads, uiCards,
+    voice, mediaJobs, appleHealth, connectionsBridge, getAndroidHubId: () => _rt.androidHubId, redact,
+  });
+  _rt.capAssembly = capAssembly;
   const externalClientAdmin = new ExternalClientAdminService({
     ...core, applyLiveSettings: (doc, ctx) => rt._applyLiveSettings(doc, ctx),
     getSettingsView: settingsView, emitSettings: (v) => rt._emitSettings(v),
   });
   const externalRuntime = new TicketExternalRuntime({
     ...core, stateDir: config.stateDir, defaultIdentityDir, getEffectiveMemoryConfig: effMem, getBuiltinMemory: () => bm,
+    capabilities: capAssembly.externalWorkerCapabilities,
+    isCapabilityToolAllowed: (tk, toolName) => capAssembly.isExternalWorkerToolAllowed(tk, toolName),
+    resolveEnabledMcpTools: (tk) => capAssembly.resolveExternalWorkerMcpTools(tk),
     ports: {
       connectionsBridge, stageWorkerArtifact: (a, m, cid) => mediaDelivery.stageWorkerArtifact(a, m, cid),
       dispatchTicket: (r, ctx) => rt.dispatchTicket(r, ctx), inspectWorker: (tid, ctx) => rt.inspectWorker(tid, ctx),
@@ -683,6 +675,11 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     ...core, getSettings: live, getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir), ambientModel,
     memory: { getEffectiveConfig: effMem, builtinMemory: bm, getForgottenTerms: () => personality.getForgottenTerms() },
     history,
+    capabilities: capAssembly.mainBrainCapabilities,
+    getLivingSummary: (pid) => capAssembly.livingSummary.readForScope({ scope: "main", projectId: pid }),
+    updateLivingSummary: (inp) => capAssembly.livingSummary.updateFromTurn(inp),
+    getSkillBundlePaths: (kind) => capAssembly.getSkillBundlePathsForAgent(kind),
+    resolveEnabledMcpTools: (o) => capAssembly.resolveMainBrainMcpTools(o),
     tickets: {
       dispatch: ticketDispatch, stop: ticketControl,
       steer: (params, ctx) => ticketControl.steerTicket(params, ctx),
@@ -721,7 +718,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
 
   Object.assign(_rt, {
-    runtimeGates, closeHealthBridge, androidNotifications, subagentRunner, watchdog, failureRecovery,
+    runtimeGates, closeHealthBridge, androidNotifications, capAssembly, watchdog, failureRecovery,
     projection, contextGuard, topics, chat, connectionsBridge, hostActions, stagedApply, ticketDispatch,
     mediaDelivery, mainArchive, ticketReconciler, ticketControl, ticketQuotaResume, externalClientAdmin,
     externalRuntime, mainBrain, ticketInspection,

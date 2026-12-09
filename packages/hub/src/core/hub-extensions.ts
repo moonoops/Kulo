@@ -6,8 +6,6 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { createCodingTools, createReadTool, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
-import { resolveAndroidToolAssets } from "../android-delivery.js";
-import { createComputerMixedAndroidTierExtension, createReadOnlyAndroidTierExtension } from "../tools-android.js";
 import { createAssetPublisher } from "../asset-publication.js";
 import { chatRoutingData } from "../chat-submissions.js";
 import { createRedactedCompactionController } from "../compaction-redaction.js";
@@ -42,9 +40,8 @@ import { detectReactWorkspace, SkillRuntimeError } from "../skill-runtime.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished, resolveTicketExecutionScope, type KuloDurableState } from "../state.js";
 import { createFailureRecoveryTask } from "../task-recovery.js";
 import type { TicketBoardProjection } from "../ticket-inspection.js";
-import { createSettingsTierExtension, type OrchestratorExtensionParts, type WorkerExtensionParts } from "../tool-surface.js";
+import { createSettingsTierExtension, type OrchestratorExtensionParts } from "../tool-surface.js";
 import { createAgentConfigurationToolsExtension, createGlobalSettingsToolsExtension, createModelConfigurationToolsExtension } from "../tools-agent-configuration.js";
-import { createAndroidToolsExtension } from "../tools-android.js";
 import { createAssistantToolsExtension } from "../tools-assistant.js";
 import {
   createAppearanceCustomizationToolsExtension, createCapabilitySetupExtension,
@@ -55,11 +52,10 @@ import { createContentToolsExtension } from "../tools-content.js";
 import { DeviceJoinStaging, createDeviceToolsExtension } from "../tools-devices.js";
 import { createHistoryToolsExtension } from "../tools-history.js";
 import type { HostActionController } from "../tools-host-action.js";
-import { createMediaExportExtension, createMediaToolsExtension } from "../tools-media-export.js";
+import { createMediaToolsExtension } from "../tools-media-export.js";
 import { createMemorySetupExtension } from "../tools-memory.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../tools-router.js";
 import { createVoiceToolsExtension } from "../tools-voice.js";
-import { createWorkerExtension } from "../tools-worker.js";
 import { ContentPublicationEntry, UiCardError, type ContentPublicationData } from "../ui-cards.js";
 import type { KuloUploadStore } from "../uploads.js";
 import type { KuloVoiceCallsOptions } from "../voice-calls.js";
@@ -280,6 +276,9 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), envManager: em, redact,
     assertChatReadTarget: (cid, tid, envId, ctx, topic) => assertHubChatReadTarget(h(), cid, tid, envId, ctx, topic),
     getProject: (pid, ctx) => pr().get(pid, ctx),
+    hasExternalWorkers: () => P.hasAvailableExternalWorker(
+      ss.getRoles(), ss.getExternalClients(), new Set(em.listEnvs().filter((e) => e.online).map((e) => e.id)),
+    ),
   });
   const connections = lazyProxy<ConnectionToolController>(() => hr().connectionsBridge);
   const hostActions = lazyProxy<HostActionController>(() => hr().hostActions);
@@ -326,26 +325,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     },
   });
 
-  const workerExt = createWorkerExtension({
-    connections, hostActions, uploads, search: () => h().search,
-    getLocalEnvId: () => em.localEnvId, getEnvDescriptor: envDesc,
-    publishAsset: (inp, api, ctx) => contentExt.publishAsset(inp, api, ctx), onStateChanged: notifyTickets,
-    onOutwardAction: (tid, ep, lbl) => gh()?._recordTicketOutwardAction(tid, ep, "shell", lbl),
-    getIdentityDir: liveIdDir, getStateDir: () => config.stateDir, getMainWorkspaceDir: () => mainWorkspaceDir,
-    getCoreProtectedPaths: () => ss.getCoreProtectedPaths(), getExecutionTrustMode: () => ss.getExecutionTrustMode(),
-    getMemoryConfig: liveMem, getSharedMemoryMode: () => bm().getExternalMemoryMode(),
-    builtinMemoryTools: memoryRuntime.createBuiltinMemoryTools("shared"),
-    getRoles: () => ss.getRoles(), getLanguage: () => ss.getLanguage(),
-    getMaxSubagentsPerTicket: () => ss.getMaxSubagentsPerTicket(),
-    getMediaCapabilities: () => gh()?.capabilities.snapshot() ?? Promise.resolve(EMPTY_MEDIA),
-    runSubagents: (req, ctx) => hr().subagentRunner.runSubagents(req, ctx),
-    mediaJob: async (id, cid) => {
-      const src = await h().mediaSource(cid), job = await h().mediaJobs.get(id);
-      if (!src.ticketId || job.source.ticketId !== src.ticketId) throw new Error("不能等待其他任务的媒体作业。");
-      return job;
-    },
-  });
-
   const failureRecoveryTask = createFailureRecoveryTask({
     review: (tid, at, ctx) => hr().failureRecovery.review(tid, at, ctx),
     onChanged: (ctx) => h()._broadcastTickets(ctx),
@@ -366,11 +345,18 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     hasTicketConnections: (tk) => Boolean(tk.connectionIds?.length),
     isExternalMemoryEnabled: () => bm().getExternalMemoryMode() !== "none",
     getExternalMemoryMode: () => bm().getExternalMemoryMode(),
-    syncWorkerConversation: async (tk, ctx) => void (await gh()?._syncSingleWorkerConversation(tk, ctx)),
-    prepareBuiltInStagedWorkspace: (tk, ctx) => hr().stagedApply.prepareBuiltInStagedWorkspace(tk, ctx),
     prepareWorkerCollaborationContext: (tk, ctx) => C.prepareWorkerCollaborationContext(h(), tk, ctx),
-    inspectBuiltInStagedDiff: (tk) => hr().stagedApply.inspectBuiltInStagedDiffSummary(tk),
-    discardBuiltInStagedWorkspace: (tk) => hr().stagedApply.discardTicketStagedWorkspace(tk).then(() => undefined),
+    getLivingSummary: async (o) => gh()?._rt.capAssembly?.livingSummary.readForScope({
+      scope: o.projectId ? "worker_project" : "worker_ephemeral", projectId: o.projectId,
+    }),
+    getSkillBundlePaths: async (tk) => {
+      const cap = gh()?._rt.capAssembly;
+      if (!cap || !tk.externalExecution) return [];
+      return cap.getSkillBundlePathsForAgent(tk.externalExecution.binding.kind);
+    },
+    resolveEnabledMcpTools: async (tk) => gh()?._rt.capAssembly?.resolveExternalWorkerMcpTools(tk) ?? [],
+    getCapabilityFlags: async () => gh()?._rt.capAssembly?.getCapabilityFlags() ?? {},
+    commitProposedFacts: async (tk, facts, ctx) => void (await gh()?._rt.capAssembly?.commitProposedFacts(tk, facts, ctx)),
     onTicketsChanged: notifyTickets,
     onTicketRunning: (tid, cid, ep) => gh()?._onTicketRunning(tid, cid, ep),
     onTicketSettled: async (tid) => void (await gh()?._onTicketSettled(tid)),
@@ -571,11 +557,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       else hr().topics.refreshTopic(src.topicId);
     },
   });
-  const mediaExportExt = createMediaExportExtension({
-    harness: () => h().harness, uploads: () => uploads, scope: mSrc,
-    validateInput: (id, src) => hr().mediaDelivery.validateMediaInput(id, src),
-    assertActive: (src) => hr().mediaDelivery.validateMediaSource(src),
-  });
   const memoryServiceExt = createMemoryServiceExtension(() => h().memoryService);
   const memorySetupExt = createMemorySetupExtension(h);
   const historyExt = createHistoryToolsExtension(() => h().history);
@@ -603,40 +584,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     };
   });
   const toolSearchExt = createToolSearchExtension();
-  const androidExt = createAndroidToolsExtension({
-    hubId: () => {
-      const id = hr().androidHubId;
-      if (!id) throw new Error("手机执行入口尚未绑定主脑身份。");
-      return id;
-    },
-    scope: async (api) => {
-      const readActive = async () => {
-        const ex = resolveTicketExecutionScope(await h().harness.snapshot(KuloStateDoc, BG), api.conversationId);
-        return ex && ex.ticket.status === "running" && (!ex.subagent || ex.subagent.state === "running") ? ex : undefined;
-      };
-      const exec = await readActive();
-      if (!exec) throw new Error("手机操作需要有效的运行中任务。");
-      const tk = exec.ticket, deviceIds = [...(tk.androidDeviceIds ?? (tk.executionDomain === "android" ? [tk.envId] : []))];
-      if (!deviceIds.length) throw new Error("此任务未获准操作手机。");
-      const assertActive = async () => {
-        const cur = await readActive();
-        if (!cur || cur.ticket.id !== tk.id || cur.ticket.runEpoch !== tk.runEpoch
-          || deviceIds.some((id) => !cur.ticket.androidDeviceIds?.includes(id) && !(cur.ticket.executionDomain === "android" && cur.ticket.envId === id))) {
-          throw new Error("手机操作的任务范围已失效。");
-        }
-      };
-      return { ticketId: tk.id, conversationId: cidOf(api), runEpoch: tk.runEpoch, deviceIds, readOnly: exec.readOnly, assertActive };
-    },
-    execute: (envId, req, sig) => em.requestAndroid(envId, req, sig),
-    resolveInput: (scope, action, args) => C.resolveAndroidInput(h(), scope, action, args),
-    resolveAssets: (scope, result) => resolveAndroidToolAssets({
-      uploads, snapshotState: () => h().harness.snapshot(KuloStateDoc, BG),
-      stageWorkerArtifact: (asset, src, callId) => hr().mediaDelivery.stageWorkerArtifact(asset, src, callId),
-    }, scope, result),
-  });
   const settingsTierExt = createSettingsTierExtension();
-  const computerMixedAndroidTierExt = createComputerMixedAndroidTierExtension();
-  const readOnlyAndroidTierExt = createReadOnlyAndroidTierExtension();
   const contextCompaction = createContextCompactionController({
     getHarness: () => h().harness,
     getReserveTokens: () => ss.getCompactionConfig().reserveTokens, redact, isKnownSecret,
@@ -666,11 +614,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     mediaExt, voiceExt, memoryServiceExt, memorySetupExt, historyExt, assistantToolsExt,
     globalSettingsExt, customizationExtensions, contextCompactionExt: contextCompaction.extension,
   };
-  const workerParts: WorkerExtensionParts = {
-    redactionExt, codingToolsExt, computerUseExt, toolSearchExt, workerExt, contentExt, skillExt,
-    mediaExt, voiceExt, mediaExportExt, memoryLifecycleExt, androidExt, computerMixedAndroidTierExt,
-    readOnlyAndroidTierExt, runHealthExt: runHealth.extension, contextCompactionExt: contextCompaction.extension,
-  };
   const settingsParts = {
     extension: settingsAssistantExt, globalExtension: globalSettingsExt,
     orchestratorExtensions: [
@@ -687,11 +630,11 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     ...healthWiring.registryExtensions, memoryRuntime.memoryFlushExt, memoryRuntime.builtinMemoryRecallExt,
     schedulerExt, routerReadExt, settingsAssistantExt, settingsTierExt, capabilitySetupExt,
     appearanceCustomizationExt, modelConfigurationExt, agentConfigurationExt, deviceToolsExt,
-    ...Object.values(workerParts), ...Object.values(orchestratorParts).flat(),
+    ...Object.values(orchestratorParts).flat(),
   ])];
   return {
     deviceJoinStaging, connections, hostActions, computerController, memoryRuntime, runHealth, healthWiring,
     contextCompaction, workerTicketTask, failureRecoveryTask, redactionExt, memoryServiceExt,
-    orchestratorParts, workerParts, settingsParts, allExtensions,
+    orchestratorParts, settingsParts, allExtensions,
   };
 }
