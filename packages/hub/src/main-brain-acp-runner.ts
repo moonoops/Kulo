@@ -407,7 +407,7 @@ export class MainBrainAcpRunner {
       const getSkillBundlesFn = this.#d.getSkillBundlePaths ?? settings.getSkillBundlePaths;
       const resolveMcpFn = this.#d.resolveEnabledMcpTools ?? settings.resolveEnabledMcpTools;
 
-      let runReady = false, needReconcile = false, lastDeltaSeq = 0, firstTokenFlushed = false;
+      let runReady = false, needReconcile = false, receivedPush = false, lastDeltaSeq = 0, firstTokenFlushed = false;
       const pendingDeltas: P.ExternalAgentStreamDelta[] = [];
       let applyDelta!: (delta: P.ExternalAgentStreamDelta) => void;
       if (typeof envMgr.onExternalAgentStreamDelta === "function") {
@@ -497,8 +497,10 @@ export class MainBrainAcpRunner {
       let run: P.ExternalAgentRun = { ...startRes.run, events: [...startRes.run.events] };
       let submitted = DS.wasMainBrainRunSubmitted(run), lastSeq = 0, lastLen = 0, pollErrs = 0;
       let activeTool: { id: string; name: string; status: string } | undefined;
-      const hasPush = Boolean(unsubDelta);
-      const pollMs = this.#d.pollIntervalMs ?? (hasPush ? 5_000 : 250);
+      const pollMs = (errs: number) => {
+        const base = this.#d.pollIntervalMs ?? (receivedPush ? 5_000 : 250);
+        return errs ? Math.min(5_000, base * (errs + 1)) : base;
+      };
       const joinCarried = (t: string) => (item.carriedText ? [item.carriedText, t].filter(Boolean).join("\n\n") : t);
       const apply = (snap: P.ExternalAgentRun, immediateToken = false) => {
         if (DS.wasMainBrainRunSubmitted(snap)) submitted = true;
@@ -533,6 +535,7 @@ export class MainBrainAcpRunner {
         }, termFail || sawFirstToken);
       };
       applyDelta = (delta: P.ExternalAgentStreamDelta) => {
+        receivedPush = true;
         if (delta.sequence <= lastDeltaSeq) return;
         if (delta.sequence > lastDeltaSeq + 1) needReconcile = true;
         lastDeltaSeq = delta.sequence;
@@ -571,7 +574,7 @@ export class MainBrainAcpRunner {
               if (a.wakePoll === fin) a.wakePoll = undefined;
               res();
             };
-            const t = after(pollErrs ? Math.min(5_000, pollMs * (pollErrs + 1)) : pollMs, fin);
+            const t = after(pollMs(pollErrs), fin);
             a.wakePoll = fin;
           });
         }

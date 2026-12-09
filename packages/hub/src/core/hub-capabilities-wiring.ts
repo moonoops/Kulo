@@ -98,11 +98,13 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
   const livingSummary = new LivingSummaryService({
     stateDir: d.stateDir, redact: d.redact, getForgottenTerms: () => d.personality.getForgottenTerms(),
     ambientSummarize: async ({ scope, projectId, existing, userText, assistantText }) => {
+      if (existing.length <= 1000 && (userText.trim().length + assistantText.trim().length) < 160) return undefined;
       if (await d.ambientModel.willUseCloudModel(false).catch(() => true)) return undefined;
       const res = await d.ambientModel.completeDedicatedBackgroundJson({
         systemPrompt: "Summarize non-private durable user preferences and project milestones in concise Markdown (<=1600 bytes). Omit credentials and private health telemetry.",
         userContent: JSON.stringify({ scope, projectId, existing, userText, assistantText }),
         maxTokens: 500,
+        localOnly: true,
       }).catch(() => undefined);
       const txt = typeof res === "string" ? res.trim() : "";
       if (!txt) return undefined;
