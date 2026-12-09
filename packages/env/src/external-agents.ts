@@ -7,21 +7,24 @@ import { canonicalExecutionPath as canon } from "./isolation.js";
 import { ensurePrivateDir as privDir, isWithinCanonicalDir as within, writePrivateJsonAtomic } from "./platform-fs.js";
 import { cleanupRecordedExecutions, hasOrphanedExecution } from "./worker-supervisor.js";
 import { ProjectDirectoryRegistry } from "./project-directories.js";
-import { getAcpFlavor, isAcpAuthRequiredError, probeGrokQuota, type GrokQuotaCliRunner } from "./external-agent-acp.js";
+import { acpCapabilityHints, getAcpFlavor, isAcpAuthRequiredError, probeGrokQuota, type GrokQuotaCliRunner } from "./external-agent-acp.js";
 import * as D from "./external-agent-drivers.js";
 import { connectGrok, detectGrok } from "./external-agent-grok.js";
 import * as C from "./external-agent-claude.js";
 import {
-  startExternalAgentMcp, type ExternalAgentMcpInvocation, type ExternalAgentMcpServer,
+  startExternalAgentMcp, type ExternalAgentMcpInvocation, type ExternalAgentMcpOptions, type ExternalAgentMcpServer,
   type MainBrainMcpInvocation, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
-import { ensureMainBrainIsolationDirs, launchMainBrainAcpTurn } from "./main-brain-acp-host.js";
+import {
+  ensureMainBrainIsolationDirs, launchMainBrainAcpTurn, prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture,
+} from "./main-brain-acp-host.js";
 import * as Q from "./external-agent-quota.js";
 import * as R from "./external-agent-rpc.js";
 import { isExternalAgentRequest, isExternalAgentResponse } from "./external-agent-validation.js";
 import { preserveWindowsCoreEnv } from "./platform-process.js";
 import { applyStagedChanges, cloneStagedWorkspace, computeStagedDiff } from "./staged-workspace.js";
 import * as S from "./external-agent-persist.js";
+import { WarmSessionPool } from "./warm-session-pool.js";
 
 export { isExternalAgentRequest, isExternalAgentResponse };
 export type { ClaudeAuthStatusProbe } from "./external-agent-claude.js";
@@ -38,7 +41,7 @@ interface LiveRun {
   roBefore?: S.RoSnap; cleanups?: Array<() => Promise<boolean>>;
   termW?: Set<() => void>; drvW?: Set<() => void>; timer?: NodeJS.Timeout;
   perms: Map<string, { choices: Set<string>; resolve: (v: string) => void }>;
-  evBytes: number[]; evBytesTotal: number; settling?: Promise<boolean>;
+  evBytes: number[]; evBytesTotal: number; deltaSeq: number; settling?: Promise<boolean>;
 }
 const isTerm = S.isTermState;
 const rmTree = (p: string) => fs.rmSync(p, { recursive: true, force: true });
@@ -51,6 +54,7 @@ export interface ExternalAgentServiceOptions {
   envId: string; rootDir: string; projectRegistry: ProjectDirectoryRegistry;
   getExecutionTrustMode?: () => P.ExecutionTrustMode; getBlockedEnvNames?: () => Iterable<string>;
   toolHandler?: ExternalAgentToolHandler; mainBrainToolHandler?: MainBrainToolHandler;
+  onStreamDelta?: (delta: P.ExternalAgentStreamDelta) => void;
   pipeFactory?: R.ExternalAgentPipeFactory;
   claudeAuthStatus?: (executable: string, signal?: AbortSignal) => Promise<C.ClaudeAuthStatusProbe>;
   claudeQuotaProbe?: typeof C.probeClaudeQuota; grokQuotaRunner?: GrokQuotaCliRunner;
@@ -68,10 +72,12 @@ export class ExternalAgentService {
   readonly #eph = new Set<string>();
   readonly #sec = new S.EnvSecretCache();
   readonly #p: S.RunReceiptPersister<S.StoredRun>;
+  readonly #warmPool = new WarmSessionPool();
   readonly #bg = new Set<Promise<unknown>>();
   readonly #s = {
     closed: false, bgErr: undefined as Error | undefined, recovery: undefined as Promise<void> | undefined,
     handler: undefined as ExternalAgentToolHandler | undefined, mbHandler: undefined as MainBrainToolHandler | undefined,
+    deltaHandler: undefined as ((delta: P.ExternalAgentStreamDelta) => void) | undefined,
   };
   readonly #redact = (v: string): string => S.redactWithKnownSecrets(v, this.#eph, this.#sec.get());
   readonly #overlaps = (cand: string): boolean => {
@@ -81,6 +87,7 @@ export class ExternalAgentService {
   get hasActiveRuns(): boolean { return [...this.#live.values()].some(({ stored }) => !isTerm(stored.run.state)); }
   setToolHandler(h: ExternalAgentToolHandler | undefined): void { this.#s.handler = h; }
   setMainBrainToolHandler(h: MainBrainToolHandler | undefined): void { this.#s.mbHandler = h; }
+  setStreamDeltaHandler(h: ((delta: P.ExternalAgentStreamDelta) => void) | undefined): void { this.#s.deltaHandler = h; }
 
   constructor(o: ExternalAgentServiceOptions) {
     this.#o = o;
@@ -118,6 +125,10 @@ export class ExternalAgentService {
     if (sig?.aborted) throw new Error("Request aborted");
     if (req.operation === "detect") return { type: "detection", detection: await this.#detect(req.kind, req.executable) };
     if (req.operation === "probe") return { type: "detection", detection: await this.#probe(req.binding, req.modelId) };
+    if (req.operation === "prewarm") {
+      if (!req.binding.executable || (req.binding.kind === "claude-code" && P.isBundledClaudeSdkExecutable(req.binding.executable))) await D.primeLoginShellPath();
+      return { type: "detection", detection: await this.#prewarm(req, sig) };
+    }
     if (req.operation === "quota") return { type: "quota", quota: await this.#quota(req.binding, sig) };
     if (req.operation === "run") {
       if (!req.binding.executable || (req.binding.kind === "claude-code" && P.isBundledClaudeSdkExecutable(req.binding.executable))) await D.primeLoginShellPath();
@@ -248,7 +259,7 @@ export class ExternalAgentService {
     return !(reqIso && entIso && entry.run.taskId !== req.taskId);
   }
   #mkLive(stored: S.StoredRun, ms?: number, roBefore?: S.RoSnap): LiveRun {
-    return R.defined({ stored, deadline: ms ? Date.now() + ms : undefined, submitted: false, roBefore, perms: new Map(), evBytes: [], evBytesTotal: 0 });
+    return R.defined({ stored, deadline: ms ? Date.now() + ms : undefined, submitted: false, roBefore, perms: new Map(), evBytes: [], evBytesTotal: 0, deltaSeq: 0 });
   }
   #connectDriver(kind: P.ExternalAgentKind, ctx: D.ExternalDriverContext, probe: boolean) {
     return kind === "codex" ? D.connectCodex(ctx, probe) : kind === "claude-code" ? C.connectClaude(ctx, probe) : D.connectAcp(ctx, probe);
@@ -262,7 +273,12 @@ export class ExternalAgentService {
     let startupErr: Error | undefined;
     if (isMb) {
       try {
-        cwd = ensureMainBrainIsolationDirs(this.rootDir, req.mainBrain!.agentName).workspaceDir;
+        const posture = resolveMainBrainPosture(binding.kind, req.mainBrain!.posture);
+        if (posture === "federated_os") {
+          cwd = req.cwd && req.cwd !== "/" && fs.existsSync(req.cwd) ? req.cwd : os.homedir();
+        } else {
+          cwd = ensureMainBrainIsolationDirs(this.rootDir, req.mainBrain!.agentName).workspaceDir;
+        }
       } catch (e) {
         cwd = path.join(this.rootDir, "main-brain-workspace");
         startupErr = e instanceof Error ? e : new Error("Main-brain isolation failed");
@@ -344,8 +360,11 @@ export class ExternalAgentService {
     let driver: D.ExternalDriver;
     if (req.mainBrain?.mode === "main_brain") {
       live.launched = true;
+      const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";
+      const blockedEnvNames = this.#o.getBlockedEnvNames?.();
       const launched = await launchMainBrainAcpTurn({
         ...this.#context(live, req), stateDir: this.rootDir, request: req, redact: this.#redact,
+        warmPool: this.#warmPool, warmPipeFactory: this.#pipeFactory(kind, req.projectId, trustMode, blockedEnvNames),
         toolHandler: async (inv) => {
           if (expired()) throw new Error("Main-brain turn expired");
           const fn = this.#s.mbHandler ?? this.#s.handler;
@@ -358,10 +377,11 @@ export class ExternalAgentService {
       driver = launched.driver;
     } else {
       if (kind !== "grok-bot" && (req.taskTools || req.allowSubagents || req.hasConnections || req.memoryEnabled) && this.#s.handler && req.runEpoch >= 1) {
-        live.mcp = await startExternalAgentMcp(R.defined({
+        const extMcpOpts: ExternalAgentMcpOptions & { enabledTools?: readonly string[] } = R.defined({
           runId: run.id, taskId: req.taskId, runEpoch: req.runEpoch, cwd: stored.cwd,
           allowSubagents: Boolean(req.allowSubagents), hasConnections: Boolean(req.hasConnections),
           memoryEnabled: Boolean(req.memoryEnabled), memoryMode: req.memoryMode, redact: this.#redact,
+          enabledTools: req.enabledMcpTools,
           handler: async (inv: ExternalAgentMcpInvocation) => {
             if (expired()) throw new Error("Collaboration scope expired");
             this.#workspace(req);
@@ -375,7 +395,8 @@ export class ExternalAgentService {
               return result;
             }
           },
-        }));
+        });
+        live.mcp = await startExternalAgentMcp(extMcpOpts);
         this.#addMcpSecrets(live.mcp);
       }
       if (isTerm(run.state)) return void (await live.mcp?.close());
@@ -435,6 +456,7 @@ export class ExternalAgentService {
       session: (sid) => {
         if (typeof sid !== "string" || !sid || sid.length > 512) throw new Error("Invalid session ID");
         run.sessionId = sid;
+        this.#emitDelta(live, { state: run.state, sessionId: sid });
         void this.#p.flush(stored);
       },
       submitted: () => {
@@ -458,6 +480,20 @@ export class ExternalAgentService {
     };
   }
 
+  #emitDelta(
+    live: LiveRun,
+    patch: Omit<P.ExternalAgentStreamDelta, "envId" | "runId" | "taskId" | "runEpoch" | "sequence">,
+  ): void {
+    const { stored } = live;
+    if (stored.fingerprint === "probe" || (!this.#o.onStreamDelta && !this.#s.deltaHandler)) return;
+    const { run } = stored;
+    const delta: P.ExternalAgentStreamDelta = {
+      envId: this.#o.envId, runId: run.id, taskId: run.taskId, runEpoch: run.runEpoch,
+      sequence: ++live.deltaSeq, ...patch,
+    };
+    if (this.#o.onStreamDelta) R.ignore(() => this.#o.onStreamDelta!(delta));
+    if (this.#s.deltaHandler) R.ignore(() => this.#s.deltaHandler!(delta));
+  }
   #setScoped<K extends "contextUsage" | "activeSessionMode">(
     live: LiveRun, sc: { envId: string; sessionId: string; runEpoch: number }, key: K, val: P.ExternalAgentRun[K] | undefined,
   ): void {
@@ -485,6 +521,12 @@ export class ExternalAgentService {
     if (type === "thought") run.streamingThinking = ((run.streamingThinking ?? "") + text).slice(-128_000);
     run.phase = S.inferPhase(type, text, run.permissions.length > 0, run.phase);
     if (type === "tool") S.recordTouchedFiles(run, text, stored.executionCwd ?? stored.cwd);
+    this.#emitDelta(live, {
+      event: ev, state: run.state,
+      ...(run.sessionId ? { sessionId: run.sessionId } : {}),
+      ...(type === "message" ? { textDelta: text } : {}),
+      ...(type === "thought" ? { thinkingDelta: text } : {}),
+    });
     if (type === "message" || type === "thought") this.#p.schedule(stored);
     else void this.#p.flush(stored);
   }
@@ -503,7 +545,13 @@ export class ExternalAgentService {
     live.perms.clear();
     clearTimeout(live.timer);
     S.recordFinishWorkspaceDiff(stored, this.#staged.get(run.taskId), live.roBefore, this.#redact);
-    run.events.push({ sequence: run.nextSequence++, at: Date.now(), type: state === "failed" || state === "uncertain" ? "error" : "state", text: run.error ?? state });
+    const finEv = { sequence: run.nextSequence++, at: Date.now(), type: state === "failed" || state === "uncertain" ? "error" : "state", text: run.error ?? state } as const;
+    run.events.push(finEv);
+    this.#emitDelta(live, {
+      event: finEv, state: run.state,
+      ...(run.sessionId ? { sessionId: run.sessionId } : {}),
+      ...(run.error ? { error: run.error } : {}),
+    });
     if (!live.launched) this.#p.writeSyncIfIdle(stored);
     else void this.#p.flush(stored);
     if (run.quiescent) this.#live.delete(run.id);
@@ -569,7 +617,10 @@ export class ExternalAgentService {
       const s = await C.detectClaudeAuthStatus(exe, undefined, this.#o.getBlockedEnvNames?.());
       authenticated = s.loggedIn === true ? true : s.loggedIn === false ? (C.hasClaudeExtAuth() ? null : false) : null;
     } else if (flavor?.detectAuth) authenticated = await flavor.detectAuth(exe, D.augmentedNativePath(process.env.PATH ?? ""));
-    return { ...base, installed: true, executable: exe, version, authenticated };
+    const capabilityHints = kind === "claude-code" || kind === "codex"
+      ? { nativeWebSearch: true, imageInput: true, nativeBrowser: false, posture: "isolated_brain" as const }
+      : acpCapabilityHints(kind);
+    return R.defined({ ...base, installed: true, executable: exe, version, authenticated, capabilityHints });
   }
 
   async #probe(val: P.ExternalAgentBinding, modelId?: string): Promise<P.ExternalAgentDetection> {
@@ -597,12 +648,65 @@ export class ExternalAgentService {
       driver = res.driver;
       det.models = res.models;
       if ("authenticated" in res && typeof res.authenticated === "boolean") det.authenticated = res.authenticated;
+      if ("capabilityHints" in res && res.capabilityHints) det.capabilityHints = res.capabilityHints;
     } catch (err) {
       if (val.kind !== "codex" && val.kind !== "claude-code" && isAcpAuthRequiredError(err)) det.authenticated = false;
       else det.error = this.#redact(R.errMsg(err, "Protocol probe failed"));
     } finally {
       driver?.close();
       if (live.cleanups?.length && !(await runCleanups(live.cleanups))) det.error ??= "Local protocol process cleanup is pending";
+    }
+    return det;
+  }
+
+  async #prewarm(
+    req: Extract<P.ExternalAgentRequest, { operation: "prewarm" }>, sig?: AbortSignal,
+  ): Promise<P.ExternalAgentDetection> {
+    this.#bindingEnv(req.binding);
+    await D.primeLoginShellPath();
+    const { kind } = req.binding;
+    const base = emptyDet(kind);
+    if (P.isPersonalExternalAgentKind(kind)) {
+      return { ...base, error: kind === "grok-bot" ? "Experimental: specify local CDP endpoint and Bot ID" : "Reserved local adapter" };
+    }
+    const { exe, err } = this.#resolveExe(kind, req.binding.executable);
+    if (!exe) return { ...base, error: err };
+    if (kind === "codex" || kind === "claude-code") return this.#detect(kind, exe);
+    if (sig?.aborted) throw new Error("Request aborted");
+    const isMb = req.mainBrain?.mode === "main_brain";
+    const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";
+    const blockedEnvNames = [...(this.#o.getBlockedEnvNames?.() ?? [])];
+    const prep = isMb
+      ? prepareMainBrainAcpLaunchConfig({
+        stateDir: this.rootDir, kind, agentName: req.mainBrain!.agentName, posture: req.mainBrain!.posture, cwd: req.cwd,
+      })
+      : undefined;
+    const cwd = prep?.cwd ?? privDir(path.join(this.#o.rootDir, "external-agent-check"));
+    const det: P.ExternalAgentDetection = R.defined({
+      ...base, installed: true, executable: exe, capabilityHints: acpCapabilityHints(kind),
+    });
+    try {
+      const res = await D.connectAcp({
+        binding: req.binding, executable: exe, cwd,
+        readOnly: prep ? prep.readOnly : true,
+        noLocalClient: prep ? prep.noLocalClient : false,
+        extraArgs: prep?.extraArgs,
+        warmEnv: prep?.warmEnv,
+        warmPosture: prep?.posture,
+        warmIsolationKey: prep?.warmIsolationKey,
+        warmPool: this.#warmPool,
+        warmPipeFactory: this.#pipeFactory(kind, undefined, trustMode, blockedEnvNames),
+        prewarmOnly: true,
+        prompt: "", modelId: req.modelId, thinkingLevel: req.thinkingLevel, timeoutMs: 30_000, servers: [],
+        pipe: this.#pipeFactory(kind, undefined, trustMode, blockedEnvNames),
+        event: () => {}, session: () => {}, submitted: () => {}, complete: () => {},
+        permission: async () => "",
+      }, false);
+      det.models = res.models;
+      if (res.capabilityHints) det.capabilityHints = res.capabilityHints;
+    } catch (e) {
+      if (isAcpAuthRequiredError(e)) det.authenticated = false;
+      else det.error = this.#redact(R.errMsg(e, "Prewarm failed"));
     }
     return det;
   }
@@ -660,6 +764,7 @@ export class ExternalAgentService {
     this.#s.closed = true;
     for (const c of this.#quotas) c.abort();
     await this.#stopMatching(() => true, "Env runtime stopped");
+    await this.#warmPool.closeAll();
     while (this.#bg.size) await Promise.allSettled([...this.#bg]);
     await this.#p.flushAll();
     if (this.#s.bgErr) throw this.#s.bgErr;

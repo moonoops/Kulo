@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import { KULO_VERSION, type ExternalAgentKind, type ExternalAgentModelInfo, type ExternalAgentQuotaProbeResult } from "@kulo/protocol";
+import { KULO_VERSION, type AgentCapabilityHints, type ExternalAgentKind, type ExternalAgentModelInfo, type ExternalAgentQuotaProbeResult } from "@kulo/protocol";
 import { asObj, asStr, errCode, errMsg, PROXY_KEYS, runBoundedProcess, withRpcProbeSession, type ExternalAgentPipeFactory, type RpcValue } from "./external-agent-rpc.js";
 import { preserveWindowsCoreEnv } from "./platform-process.js";
 import { isGrokNotSignedInText, isGrokShellRouteUnavailableText, isGrokTeamManagedOutput, parseGrokBillingPayload, quotaStatus, sanitizeQuotaError } from "./external-agent-quota.js";
@@ -12,6 +12,7 @@ export interface AcpFlavorSpec {
   readonly approvedEnvKeys?: readonly string[]; readonly readableSkillSubdirs?: readonly string[];
   readonly initializeMeta?: Record<string, unknown>; readonly cancelMeta?: Record<string, unknown>;
   readonly initializeTimeoutMs?: number; readonly modelAdvertisementGraceMs?: number;
+  readonly supportsHttpMcpWithoutCap?: boolean; readonly capabilityHints?: AgentCapabilityHints;
   readonly probeInitializeOnly?: boolean; readonly preferSetSessionModel?: boolean;
   readonly xaiPromptCompletionFallback?: boolean; readonly sessionLoadReplayIdleReadiness?: boolean;
   readonly detectAuth?: (exe: string, pathEnv: string) => Promise<boolean | null>;
@@ -203,6 +204,7 @@ export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
       ".gemini/antigravity/builtin/skills", ".gemini/antigravity-cli/builtin/skills",
       ".gemini/config/skills", ".gemini/skills", ".agents/skills",
     ],
+    capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: false, posture: "isolated_brain" },
   }),
   grok: fl("grok", "grok", ["agent", "stdio"], {
     readOnlyArgs: ["--permission-mode", "default", "agent", "stdio"], probeArgs: ["agent", "stdio"],
@@ -210,24 +212,51 @@ export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
     initializeMeta: { clientType: "extension" }, cancelMeta: { cancelTrigger: "ctrl_c" }, initializeTimeoutMs: 25_000,
     probeInitializeOnly: true, preferSetSessionModel: true, xaiPromptCompletionFallback: true,
     sessionLoadReplayIdleReadiness: true, detectAuth: detectGrokAuthenticated,
+    capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: false, posture: "isolated_brain" },
   }),
   cursor: fl("cursor", "cursor-agent", ["acp"], {
     dirs: [".cursor/bin"], readableSkillSubdirs: [".cursor/rules", ".cursor/skills"],
+    capabilityHints: { nativeWebSearch: false, imageInput: true, nativeBrowser: false, posture: "isolated_brain" },
   }),
   opencode: fl("opencode", "opencode", ["acp"], {
     modelAdvertisementGraceMs: 2_500, dirs: [".opencode/bin"],
     readableSkillSubdirs: [".opencode/skills", ".config/opencode/skills"],
+    capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: false, posture: "isolated_brain" },
   }),
   "gemini-cli": fl("gemini-cli", "gemini", ["--acp"], {
     approvedEnvKeys: ["GEMINI_API_KEY"], readableSkillSubdirs: [".gemini/skills"],
+    capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: false, posture: "isolated_brain" },
   }),
   kiro: fl("kiro", "kiro-cli", ["acp", "--agent-engine=v3", "--auth-method=cli"], {
     approvedEnvKeys: ["KIRO_API_KEY"], dirs: [".kiro/bin"],
     readableSkillSubdirs: [".kiro/steering", ".kiro/skills"],
+    capabilityHints: { nativeWebSearch: false, imageInput: true, nativeBrowser: false, posture: "isolated_brain" },
   }),
-  copilot: fl("copilot", "copilot", ["--acp"]),
-  dsh: fl("dsh", "dsh", ["--profile", "acp"], { approvedEnvKeys: ["DEEPSEEK_API_KEY"] }),
+  copilot: fl("copilot", "copilot", ["--acp"], {
+    capabilityHints: { nativeWebSearch: false, imageInput: true, nativeBrowser: false, posture: "isolated_brain" },
+  }),
+  dsh: fl("dsh", "dsh", ["--profile", "acp"], {
+    approvedEnvKeys: ["DEEPSEEK_API_KEY"],
+    macAppPaths: (h) => [
+      "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+      ...hp(h, ["Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"]),
+    ],
+    capabilityHints: { nativeWebSearch: false, imageInput: false, nativeBrowser: false, posture: "isolated_brain" },
+  }),
+  hermes: fl("hermes", "hermes-acp", [], {
+    dirs: [".local/bin"],
+    readableSkillSubdirs: [".hermes/skills", ".agents/skills"],
+    initializeTimeoutMs: 25_000,
+    supportsHttpMcpWithoutCap: true,
+    capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
+  }),
+  openclaw: fl("openclaw", "openclaw", ["acp"], {
+    readableSkillSubdirs: [".openclaw/skills", ".agents/skills"],
+    initializeTimeoutMs: 20_000,
+    capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
+  }),
 };
 
 export const getAcpFlavor = (kind: ExternalAgentKind): AcpFlavorSpec | undefined => ACP_FLAVORS[kind];
 export const acpReadableSkillSubdirs = (kind: ExternalAgentKind): readonly string[] => ACP_FLAVORS[kind]?.readableSkillSubdirs ?? [];
+export const acpCapabilityHints = (kind: ExternalAgentKind): AgentCapabilityHints | undefined => ACP_FLAVORS[kind]?.capabilityHints;

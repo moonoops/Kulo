@@ -24,7 +24,17 @@ export {
   isValidQuotaProbeResult, mergeQuotaProbeResults,
   sanitizeQuotaError,
 } from "./external-agent-quota.js";
-export type { MainBrainToolHandler } from "./external-agents.js";
+export {
+  ExternalAgentService, type ExternalAgentServiceOptions, type MainBrainToolHandler,
+} from "./external-agents.js";
+export {
+  ensureMainBrainIsolationDirs, launchMainBrainAcpTurn, MAIN_BRAIN_SUPPORTED_KINDS,
+  prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture,
+} from "./main-brain-acp-host.js";
+export {
+  formatAcpTransportError, OPENCLAW_GATEWAY_ERROR, resolveWarmAcpArgs, WarmSessionPool,
+  type WarmPoolKey, type WarmSessionPoolOptions,
+} from "./warm-session-pool.js";
 export {
   validateHostMaintenanceCommands,
 } from "./host-actions.js";

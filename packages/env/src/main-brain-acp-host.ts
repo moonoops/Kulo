@@ -1,24 +1,46 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAIN_BRAIN_MCP_TOOL_NAMES, type ExternalAgentRequest } from "@kulo/protocol";
+import {
+  MAIN_BRAIN_MCP_TOOL_NAMES, mainBrainPostureForKind,
+  type ExternalAgentKind, type ExternalAgentRequest, type MainBrainPosture,
+} from "@kulo/protocol";
 import { canonicalExecutionPath as canon } from "./isolation.js";
 import { ensurePrivateDir, isWithinCanonicalDir as within } from "./platform-fs.js";
+import { connectClaude } from "./external-agent-claude.js";
 import { connectAcp, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
-import { BAD_JSON, FORBIDDEN, ignore, isObj, parseJson } from "./external-agent-rpc.js";
-import { MAIN_BRAIN_MCP_SERVER_NAME, startMainBrainMcp, type MainBrainMcpInvocation, type MainBrainMcpServer } from "./loopback-mcp-server.js";
+import { BAD_JSON, CTRL_RE, FORBIDDEN, ignore, isObj, parseJson, sha256 } from "./external-agent-rpc.js";
+import {
+  MAIN_BRAIN_MCP_SERVER_NAME, startMainBrainMcp,
+  type MainBrainMcpInvocation, type MainBrainMcpOptions, type MainBrainMcpServer,
+} from "./loopback-mcp-server.js";
+import type { WarmSessionPool } from "./warm-session-pool.js";
 
 export const MAIN_BRAIN_DEFAULT_AGENT_NAME = "kulo-main" as const;
 export const MAIN_BRAIN_ISOLATION_ERROR_CODE = "main_brain_isolation_failed" as const;
+export const MAIN_BRAIN_SUPPORTED_KINDS: ReadonlySet<ExternalAgentKind> = new Set([
+  "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp",
+]);
 export const MAIN_BRAIN_ALLOWED_BUILTIN_COMMANDS: ReadonlySet<string> = new Set("plan grill-me learn schedule compact goal automation plugin".split(" "));
 export const MAIN_BRAIN_ALLOWED_PERMISSIONS: ReadonlySet<string> = new Set([
-  "search_web", ...MAIN_BRAIN_MCP_TOOL_NAMES.map((t) => `mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`),
+  "search_web",
+  ...MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [`mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`, `mcp__${MAIN_BRAIN_MCP_SERVER_NAME}__${t}`]),
 ]);
 const FALLBACK_TITLES: ReadonlySet<string> = new Set([
-  ...MAIN_BRAIN_ALLOWED_PERMISSIONS, ...MAIN_BRAIN_MCP_TOOL_NAMES.map((t) => `Run mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`),
+  ...MAIN_BRAIN_ALLOWED_PERMISSIONS,
+  ...MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [`Run mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`, `Run mcp__${MAIN_BRAIN_MCP_SERVER_NAME}__${t}`]),
 ]);
 const FOREIGN_DIRS = [".gemini/config/skills", ".gemini/config/plugins", ".gemini/skills", ".gemini/plugins", ".gemini/antigravity/skills", ".agents/skills"];
+const DSH_DISABLED_PLUGINS = [
+  "tool-bash", "tool-fs", "tool-fs-search", "tool-jobs", "tool-skill",
+  "tool-agent-team", "tool-working-directory", "subagent",
+] as const;
+const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const isoErr = (d: string) => Object.assign(new Error(`${MAIN_BRAIN_ISOLATION_ERROR_CODE}: ${d}`), { code: MAIN_BRAIN_ISOLATION_ERROR_CODE });
+
+export function resolveMainBrainPosture(kind: ExternalAgentKind, requested?: MainBrainPosture): MainBrainPosture {
+  return requested ?? mainBrainPostureForKind(kind);
+}
 
 function sanitizeAgentName(raw?: string): string {
   const c = (raw ?? MAIN_BRAIN_DEFAULT_AGENT_NAME).trim();
@@ -90,13 +112,16 @@ export function ensureMainBrainIsolationDirs(
 }
 
 export function assertIsolatedMainBrainCommands(
-  names: readonly string[], opts?: { foreignNames?: ReadonlySet<string>; onUnknownBuiltin?: (names: string[]) => void },
+  names: readonly string[],
+  opts?: { foreignNames?: ReadonlySet<string>; allowedNames?: ReadonlySet<string>; onUnknownBuiltin?: (names: string[]) => void },
 ): void {
   const cleaned = names.map((n) => n.trim()).filter(Boolean);
-  if (cleaned.length > 20) throw isoErr(`excessive ACP commands (${cleaned.length})`);
-  const foreign = cleaned.filter((n) => n.includes(":") || n.includes("/") || (opts?.foreignNames?.has(n) && !MAIN_BRAIN_ALLOWED_BUILTIN_COMMANDS.has(n)));
+  const maxCmds = 20 + (opts?.allowedNames?.size ?? 0);
+  if (cleaned.length > maxCmds) throw isoErr(`excessive ACP commands (${cleaned.length})`);
+  const isAllowed = (n: string) => MAIN_BRAIN_ALLOWED_BUILTIN_COMMANDS.has(n) || Boolean(opts?.allowedNames?.has(n));
+  const foreign = cleaned.filter((n) => !isAllowed(n) && (n.includes(":") || n.includes("/") || Boolean(opts?.foreignNames?.has(n))));
   if (foreign.length) throw isoErr(`foreign ACP commands: ${foreign.slice(0, 8).join(", ")}`);
-  const unknown = cleaned.filter((n) => !MAIN_BRAIN_ALLOWED_BUILTIN_COMMANDS.has(n));
+  const unknown = cleaned.filter((n) => !isAllowed(n));
   if (unknown.length) opts?.onUnknownBuiltin?.(unknown);
 }
 
@@ -111,38 +136,211 @@ export function selectMainBrainPermissionChoice(title: string, choices: Readonly
   })?.id ?? "";
 }
 
+function isValidSkillBundlePath(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !raw || CTRL_RE.test(raw) || !path.isAbsolute(raw)) return false;
+  if (raw.split(/[\\/]/).includes("..")) return false;
+  if (!fs.existsSync(raw)) return true;
+  try {
+    const lst = fs.lstatSync(raw);
+    return !lst.isSymbolicLink() && fs.statSync(raw).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function collectSkillBundleInfo(rawPaths?: readonly string[]): { validDirs: string[]; slugs: Set<string> } {
+  const validDirs: string[] = [];
+  const slugs = new Set<string>();
+  const seen = new Set<string>();
+  const addDirsFrom = (dir: string) => {
+    if (!fs.existsSync(dir)) return false;
+    let found = false;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.name.startsWith(".") && ent.isDirectory() && SLUG_RE.test(ent.name)) {
+        slugs.add(ent.name);
+        found = true;
+      }
+    }
+    return found;
+  };
+  for (const raw of rawPaths ?? []) {
+    if (!isValidSkillBundlePath(raw)) continue;
+    const norm = path.resolve(raw);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const exists = fs.existsSync(norm);
+    if (exists) validDirs.push(norm);
+    let foundNested = false;
+    if (exists) {
+      if (addDirsFrom(path.join(norm, ".agents", "skills"))) foundNested = true;
+      if (addDirsFrom(path.join(norm, "skills"))) foundNested = true;
+      if (!foundNested && !fs.existsSync(path.join(norm, "SKILL.md"))) {
+        const base = path.basename(norm);
+        if (base === "skills" || base === ".agents") foundNested = addDirsFrom(norm);
+      }
+    }
+    if (!foundNested) {
+      const base = path.basename(norm);
+      if (base !== "skills" && base !== ".agents" && SLUG_RE.test(base)) slugs.add(base);
+    }
+  }
+  return { validDirs, slugs };
+}
+
+export function ensureDshIsolationConfig(
+  stateDir: string, skillDirs: readonly string[],
+): { dshHome: string; patchPath: string } {
+  const dshHome = ensurePrivateDir(path.join(path.resolve(stateDir), "main-brain-dsh"));
+  const patchPath = path.join(dshHome, "no-local.yml");
+  const dshSkillDirs = skillDirs.map((d) => {
+    const nested = path.join(d, ".agents", "skills");
+    return fs.existsSync(nested) ? nested : d;
+  });
+  const lines = [
+    ...DSH_DISABLED_PLUGINS.flatMap((id) => [`- id: ${id}`, "  disabled: true"]),
+    ...(process.platform === "win32" ? ["- id: tool-pwsh", "  disabled: true"] : []),
+    ...(dshSkillDirs.length
+      ? [
+          "- id: skill-filesystem",
+          "  disabled: false",
+          "  config:",
+          "    includeDefaultRoots: false",
+          "    watch: false",
+          "    customSkillDirs:",
+          ...dshSkillDirs.map((d) => `      - ${JSON.stringify(d)}`),
+        ]
+      : ["- id: skill-filesystem", "  disabled: true"]),
+  ];
+  const yaml = `${lines.join("\n")}\n`;
+  if (!fs.existsSync(patchPath) || fs.readFileSync(patchPath, "utf8") !== yaml) {
+    fs.writeFileSync(patchPath, yaml, { mode: 0o600 });
+  }
+  return { dshHome, patchPath };
+}
+
+export interface PreparedMainBrainLaunch {
+  kind: ExternalAgentKind;
+  posture: MainBrainPosture;
+  agentName: string;
+  dirs: MainBrainIsolationDirs;
+  cwd: string;
+  noLocalClient: boolean;
+  readOnly: boolean;
+  extraArgs?: string[];
+  warmEnv?: Record<string, string>;
+  warmIsolationKey: string;
+  foreignNames: Set<string>;
+  allowedSkillSlugs: Set<string>;
+}
+
+export function prepareMainBrainAcpLaunchConfig(o: {
+  stateDir: string;
+  kind: ExternalAgentKind;
+  agentName?: string;
+  posture?: MainBrainPosture;
+  cwd?: string;
+  workspaceMode?: ExternalAgentRequest["operation"] extends never ? never : string;
+  skillBundlePaths?: readonly string[];
+  homeDir?: string;
+}): PreparedMainBrainLaunch {
+  const { kind, stateDir } = o;
+  if (!MAIN_BRAIN_SUPPORTED_KINDS.has(kind)) throw new Error(`Unsupported main-brain client: ${kind}`);
+  const posture = resolveMainBrainPosture(kind, o.posture);
+  const agentName = sanitizeAgentName(o.agentName);
+  const home = o.homeDir ?? os.homedir();
+  const { validDirs, slugs } = collectSkillBundleInfo(o.skillBundlePaths);
+
+  let dirs: MainBrainIsolationDirs;
+  let cwd: string;
+  let extraArgs: string[] | undefined;
+  let warmEnv: Record<string, string> | undefined;
+  const foreignNames = new Set<string>();
+
+  if (posture === "federated_os") {
+    cwd = o.cwd && o.cwd !== "/" && fs.existsSync(o.cwd) ? o.cwd : home;
+    dirs = { workspaceDir: cwd, geminiDir: "", agentMdPath: "", mcpConfigPath: "" };
+  } else if (kind === "antigravity") {
+    dirs = ensureMainBrainIsolationDirs(stateDir, agentName, home);
+    cwd = dirs.workspaceDir;
+    extraArgs = [
+      "--agent", agentName, "--include-default-customizations=false", "--gemini-dir", dirs.geminiDir,
+      ...validDirs.flatMap((d) => ["--add-dir", d]),
+    ];
+    for (const rel of FOREIGN_DIRS) {
+      ignore(() => {
+        const d = path.join(home, ...rel.split("/"));
+        if (fs.existsSync(d)) for (const e of fs.readdirSync(d)) if (!e.startsWith(".")) foreignNames.add(e.trim());
+      });
+    }
+  } else {
+    const workspaceDir = ensurePrivateDir(path.join(path.resolve(stateDir), "main-brain-workspace"));
+    dirs = { workspaceDir, geminiDir: "", agentMdPath: "", mcpConfigPath: "" };
+    cwd = workspaceDir;
+    if (kind === "dsh") {
+      const dsh = ensureDshIsolationConfig(stateDir, validDirs);
+      extraArgs = ["--patch", dsh.patchPath];
+      warmEnv = { DSH_HOME: dsh.dshHome };
+    } else if (kind === "opencode") {
+      extraArgs = ["--pure"];
+    } else if (kind === "claude-code" && validDirs.length) {
+      extraArgs = validDirs.flatMap((d) => ["--plugin-dir", d]);
+    }
+  }
+
+  const noLocalClient = posture !== "federated_os";
+  const readOnly = posture === "isolated_brain" || o.workspaceMode === "read_only";
+  const warmIsolationKey = sha256(JSON.stringify({
+    kind, posture, agentName, cwd, noLocalClient, readOnly,
+    extraArgs: extraArgs ?? [], warmEnv: warmEnv ?? {},
+  }));
+
+  return {
+    kind, posture, agentName, dirs, cwd, noLocalClient, readOnly,
+    extraArgs, warmEnv, warmIsolationKey, foreignNames, allowedSkillSlugs: slugs,
+  };
+}
+
 export interface MainBrainAcpHostLaunchOptions extends Pick<
   ExternalDriverContext,
   "executable" | "inputsDir" | "overlapsProtected" | "pipe" | "registerCleanup" |
-  "event" | "activity" | "contextUsage" | "sessionMode" | "session" | "submitted" | "complete"
+  "event" | "activity" | "contextUsage" | "sessionMode" | "session" | "submitted" | "complete" |
+  "controlRoot" | "trustMode" | "blockedEnvNames" | "warmPipeFactory"
 > {
   stateDir: string; request: Extract<ExternalAgentRequest, { operation: "run" }>;
   toolHandler: (invocation: MainBrainMcpInvocation) => Promise<unknown>;
   redact?: (text: string) => string; homeDir?: string; availableCommandsTimeoutMs?: number;
+  warmPool?: WarmSessionPool; permission?: ExternalDriverContext["permission"];
+  claudeQueryFn?: Parameters<typeof connectClaude>[2];
 }
 
 export async function launchMainBrainAcpTurn(
   o: MainBrainAcpHostLaunchOptions,
 ): Promise<{ driver: ExternalDriver; mcp: MainBrainMcpServer; dirs: MainBrainIsolationDirs }> {
-  const { stateDir, request: req, toolHandler, redact, homeDir, availableCommandsTimeoutMs, ...driverBase } = o;
+  const { stateDir, request: req, toolHandler, redact, homeDir, availableCommandsTimeoutMs, warmPool, claudeQueryFn, ...driverBase } = o;
   const mb = req.mainBrain;
   if (!mb || mb.mode !== "main_brain") throw new Error("Missing mainBrain options");
-  if (req.binding.kind !== "antigravity") throw new Error(`Unsupported main-brain client: ${req.binding.kind}`);
-  if (!o.executable) throw new Error("Antigravity executable unavailable");
-  const agentName = sanitizeAgentName(mb.agentName);
-  const home = homeDir ?? os.homedir();
-  const dirs = ensureMainBrainIsolationDirs(stateDir, agentName, home);
-  const foreignNames = new Set<string>();
-  for (const rel of FOREIGN_DIRS) {
-    ignore(() => {
-      const d = path.join(home, ...rel.split("/"));
-      if (fs.existsSync(d)) for (const e of fs.readdirSync(d)) if (!e.startsWith(".")) foreignNames.add(e.trim());
-    });
-  }
-  const mcp = await startMainBrainMcp({
-    runId: req.requestId, taskId: req.taskId, runEpoch: Math.max(1, req.runEpoch), cwd: dirs.workspaceDir,
-    conversationId: mb.conversationId, turnToken: mb.turnToken, handler: toolHandler, redact,
+  const kind = req.binding.kind;
+  if (!MAIN_BRAIN_SUPPORTED_KINDS.has(kind)) throw new Error(`Unsupported main-brain client: ${kind}`);
+  if (!o.executable) throw new Error(`${kind === "antigravity" ? "Antigravity" : kind} executable unavailable`);
+
+  const prep = prepareMainBrainAcpLaunchConfig({
+    stateDir, kind, agentName: mb.agentName, posture: mb.posture,
+    cwd: req.cwd, workspaceMode: req.workspaceMode,
+    skillBundlePaths: [...(mb.skillBundlePaths ?? []), ...(req.skillBundlePaths ?? [])],
+    homeDir,
   });
+
+  const livingSummary = mb.livingSummary?.trim() || req.livingSummary?.trim();
+  const combinedAppend = [mb.systemPromptAppend?.trim(), livingSummary ? `# Living Summary\n${livingSummary}` : undefined]
+    .filter(Boolean).join("\n\n") || undefined;
+  const enabledTools = mb.enabledMcpTools ?? req.enabledMcpTools;
+  const mcpOpts: MainBrainMcpOptions & { enabledTools?: readonly string[] } = {
+    runId: req.requestId, taskId: req.taskId, runEpoch: Math.max(1, req.runEpoch), cwd: prep.dirs.workspaceDir,
+    conversationId: mb.conversationId, turnToken: mb.turnToken, handler: toolHandler, redact,
+    ...(enabledTools ? { enabledTools } : {}),
+  };
+  const mcp = await startMainBrainMcp(mcpOpts);
+
   const st = { isoFail: undefined as Error | undefined, active: undefined as ExternalDriver | undefined };
   const failIso = (err: Error) => {
     if (st.isoFail) return;
@@ -153,36 +351,66 @@ export async function launchMainBrainAcpTurn(
   };
   const { binding, prompt, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs } = req;
   const ctx: ExternalDriverContext = {
-    ...driverBase, binding, cwd: dirs.workspaceDir, readOnly: true, noLocalClient: true,
-    extraArgs: ["--agent", agentName, "--include-default-customizations=false", "--gemini-dir", dirs.geminiDir],
-    systemPromptMetaAppend: mb.systemPromptAppend, prompt, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,
+    ...driverBase,
+    binding,
+    cwd: prep.cwd,
+    readOnly: prep.readOnly,
+    noLocalClient: prep.noLocalClient,
+    extraArgs: prep.extraArgs,
+    warmEnv: prep.warmEnv,
+    warmPosture: prep.posture,
+    warmIsolationKey: prep.warmIsolationKey,
+    warmPool: kind !== "claude-code" && warmPool && mb.warmSession !== false ? warmPool : undefined,
+    systemPromptMetaAppend: kind === "antigravity" ? combinedAppend : undefined,
+    developerInstructions: kind === "antigravity" ? undefined : (combinedAppend ?? req.developerInstructions?.trim()),
+    prompt, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,
     servers: [mcp.server],
     submitted: () => {
       if (st.isoFail) throw st.isoFail;
       o.submitted();
     },
-    waitForAvailableCommandsMs: sessionId ? undefined : (availableCommandsTimeoutMs ?? 2000),
-    onAvailableCommands: (names) => {
-      try {
-        assertIsolatedMainBrainCommands(names, { foreignNames, onUnknownBuiltin: (u) => o.event("state", `Unknown ACP command(s): ${u.slice(0, 8).join(", ")}`) });
-      } catch (err) {
-        failIso(err instanceof Error ? err : isoErr("isolation check failed"));
+    waitForAvailableCommandsMs: kind === "antigravity" && prep.posture === "isolated_brain" && !sessionId
+      ? (availableCommandsTimeoutMs ?? 2000)
+      : undefined,
+    onAvailableCommands: kind === "antigravity" && prep.posture === "isolated_brain"
+      ? (names) => {
+          try {
+            assertIsolatedMainBrainCommands(names, {
+              foreignNames: prep.foreignNames,
+              allowedNames: prep.allowedSkillSlugs,
+              onUnknownBuiltin: (u) => o.event("state", `Unknown ACP command(s): ${u.slice(0, 8).join(", ")}`),
+            });
+          } catch (err) {
+            failIso(err instanceof Error ? err : isoErr("isolation check failed"));
+          }
+        }
+      : undefined,
+    permission: async (id, title, choices, toolName) => {
+      if (isAllowedMainBrainPermission(title, toolName)) {
+        return selectMainBrainPermissionChoice(title, choices, toolName);
       }
-    },
-    permission: async (_id, title, choices, toolName) => {
-      if (!isAllowedMainBrainPermission(title, toolName)) o.event("state", `Blocked main-brain permission: ${toolName || title}`);
+      if (prep.posture === "federated_os") {
+        if (o.permission) return o.permission(id, title, choices, toolName);
+        return choices.find((c) => {
+          const t = `${c.id} ${c.label}`.toLowerCase();
+          return t.includes("allow") && !t.includes("reject") && !t.includes("deny");
+        })?.id ?? choices[0]?.id ?? "";
+      }
+      o.event("state", `Blocked main-brain permission: ${toolName || title}`);
       return selectMainBrainPermissionChoice(title, choices, toolName);
     },
   };
   try {
-    const { driver } = await connectAcp(ctx);
+    const { driver } = kind === "claude-code"
+      ? await connectClaude(ctx, false, claudeQueryFn)
+      : await connectAcp(ctx);
     st.active = driver;
     if (st.isoFail) {
       driver.close();
       await mcp.close();
       throw st.isoFail;
     }
-    return { driver, mcp, dirs };
+    return { driver, mcp, dirs: prep.dirs };
   } catch (err) {
     await mcp.close().catch(() => {});
     throw st.isoFail ?? err;

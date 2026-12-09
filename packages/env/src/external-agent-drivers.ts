@@ -12,10 +12,10 @@ import {
 } from "./external-agent-rpc.js";
 import {
   isBlockedCustomAcpExecutableName, isBundledClaudeSdkExecutable, isSupportedExternalAgentKind, KULO_VERSION,
-  normalizeExternalContextUsage, resolveExternalModelEffortPolicy, validateCustomAcpArgs,
-  type ExecutionTrustMode, type ExternalAgentBinding, type ExternalAgentCapabilities, type ExternalAgentContextUsage,
-  type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentModelInfo,
-  type ExternalAgentQuotaProbeResult, type ExternalWorkspaceMode,
+  mainBrainPostureForKind, normalizeExternalContextUsage, resolveExternalModelEffortPolicy, validateCustomAcpArgs,
+  type AgentCapabilityHints, type ExecutionTrustMode, type ExternalAgentBinding, type ExternalAgentCapabilities,
+  type ExternalAgentContextUsage, type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentModelInfo,
+  type ExternalAgentQuotaProbeResult, type ExternalWorkspaceMode, type MainBrainPosture,
 } from "@kulo/protocol";
 import {
   ACP_FLAVORS, acpReadableSkillSubdirs, extractModelsFromAcpInitialize, extractModelsFromAcpModelState,
@@ -28,6 +28,9 @@ import {
   augmentedNativePath, isValidAbsolutePathSegment, KULO_CORE_STATE_SENSITIVE_NAMES,
   parseLoginShellPathOutput, primeLoginShellPath, resolveLoginShellPath, stripBlockedEnv,
 } from "./trusted-execution.js";
+import {
+  formatAcpTransportError, resolveWarmAcpArgs, type WarmPoolKey, type WarmSessionPool, type WarmTurnLease,
+} from "./warm-session-pool.js";
 export { augmentedNativePath, parseLoginShellPathOutput, primeLoginShellPath, resolveLoginShellPath };
 export { connectCodex, probeCodexQuota } from "./external-agent-codex.js";
 
@@ -53,6 +56,8 @@ export interface ExternalDriverContext {
   registerCleanup?: (cleanup: () => Promise<boolean>) => void;
   noLocalClient?: boolean; extraArgs?: string[]; systemPromptMetaAppend?: string;
   onAvailableCommands?: (names: string[]) => void; waitForAvailableCommandsMs?: number;
+  warmPool?: WarmSessionPool; prewarmOnly?: boolean; warmPosture?: MainBrainPosture;
+  warmIsolationKey?: string; warmEnv?: Record<string, string>; warmPipeFactory?: ExternalAgentPipeFactory;
 }
 export interface ExternalDriver {
   cancel(): Promise<void>; steer?(p: string, a?: ExternalAgentInputAttachment[]): Promise<boolean>;
@@ -204,11 +209,19 @@ export function createExternalPipeFactory(o: {
   };
 }
 
-export async function attachDriverPipe(ctx: ExternalDriverContext, args: string[], readOnly: boolean, rpc: ExternalAgentRpc): Promise<ExternalAgentPipe> {
+export async function attachDriverPipe(
+  ctx: ExternalDriverContext, args: string[], readOnly: boolean, rpc: ExternalAgentRpc,
+  onStderrText?: (text: string) => void,
+): Promise<ExternalAgentPipe> {
   const pipe = await ctx.pipe({
-    executable: ctx.executable, args, cwd: ctx.cwd, env: {}, isolated: false, readOnly,
+    executable: ctx.executable, args, cwd: ctx.cwd, env: ctx.warmEnv ?? {}, isolated: false, readOnly,
     runtimePaths: externalRuntimePaths(ctx.executable),
-    onStdout: (d) => rpc.accept(d), onStderr: (d) => ctx.event("error", Buffer.from(d).toString("utf8")),
+    onStdout: (d) => rpc.accept(d),
+    onStderr: (d) => {
+      const txt = Buffer.from(d).toString("utf8");
+      if (onStderrText) onStderrText(txt);
+      else ctx.event("error", txt);
+    },
   });
   rpc.attach(pipe);
   return pipe;
@@ -397,7 +410,22 @@ function extractXaiComplete(method: string, params: RpcValue) {
   };
 }
 
-export async function connectAcp(ctx: ExternalDriverContext, probe = false): Promise<{ driver: ExternalDriver; models: Model[] }> {
+export function buildAcpCapabilityHints(
+  kind: Kind, caps: RpcValue, postureOverride?: MainBrainPosture,
+): AgentCapabilityHints {
+  const flavor = getAcpFlavor(kind);
+  const hints = flavor?.capabilityHints;
+  return {
+    nativeWebSearch: hints?.nativeWebSearch ?? false,
+    imageInput: Boolean(asObj(caps.promptCapabilities).image),
+    nativeBrowser: hints?.nativeBrowser ?? false,
+    posture: hints?.posture ?? postureOverride ?? mainBrainPostureForKind(kind),
+  };
+}
+
+export async function connectAcp(
+  ctx: ExternalDriverContext, probe = false,
+): Promise<{ driver: ExternalDriver; models: Model[]; capabilityHints?: AgentCapabilityHints }> {
   const flavor = getAcpFlavor(ctx.binding.kind), readOnly = Boolean(ctx.readOnly || ctx.workspaceMode === "read_only");
   let launchArgs: string[];
   if (ctx.binding.kind === "acp") {
@@ -405,14 +433,41 @@ export async function connectAcp(ctx: ExternalDriverContext, probe = false): Pro
     if (!v.ok) throw new Error(v.error);
     launchArgs = v.value;
   } else {
-    launchArgs = flavor ? [...(probe ? (flavor.probeArgs ?? flavor.acpArgs) : readOnly ? (flavor.readOnlyArgs ?? flavor.acpArgs) : flavor.acpArgs)] : ["acp", "--process-per-session"];
+    const baseArgs = flavor
+      ? [...(probe ? (flavor.probeArgs ?? flavor.acpArgs) : readOnly ? (flavor.readOnlyArgs ?? flavor.acpArgs) : flavor.acpArgs)]
+      : ["acp", "--process-per-session"];
+    launchArgs = ctx.warmPool ? resolveWarmAcpArgs(ctx.binding.kind, baseArgs, true) : baseArgs;
   }
   if (ctx.extraArgs?.length) launchArgs.push(...ctx.extraArgs);
 
+  const posture = ctx.warmPosture ?? mainBrainPostureForKind(ctx.binding.kind);
+  const warmKey: WarmPoolKey | undefined = ctx.warmPool ? {
+    kind: ctx.binding.kind,
+    posture,
+    executable: ctx.executable,
+    isolationKey: ctx.warmIsolationKey ?? `${ctx.cwd}\0${readOnly ? "ro" : "rw"}\0${ctx.noLocalClient ? "nolocal" : "local"}\0${launchArgs.join("\0")}`,
+  } : undefined;
+
+  if (ctx.prewarmOnly && ctx.warmPool && warmKey) {
+    const pre = await ctx.warmPool.prewarm({
+      key: warmKey, args: launchArgs, cwd: ctx.cwd, env: ctx.warmEnv ?? {}, readOnly,
+      noLocalClient: Boolean(ctx.noLocalClient), runtimePaths: externalRuntimePaths(ctx.executable),
+      pipeFactory: ctx.warmPipeFactory ?? ctx.pipe,
+      initializeMeta: flavor?.initializeMeta, initializeTimeoutMs: flavor?.initializeTimeoutMs ?? 30_000,
+      cancelMeta: flavor?.cancelMeta,
+    });
+    return {
+      driver: { cancel: async () => {}, close: () => {}, cleanup: async () => true },
+      models: pre.initModels.models,
+      capabilityHints: buildAcpCapabilityHints(ctx.binding.kind, pre.agentCapabilities, posture),
+    };
+  }
+
   const isResuming = Boolean(ctx.sessionId), runEpoch = ctx.runEpoch ?? 0;
   let sessionId = ctx.sessionId, activeGen = 0, activePromptId: string | undefined, lastMode: string | undefined;
-  let submitted = false, closed = false, cancelReq = false, permCancel = false, sawOut = false, settled = false, supportsImage = false, sawCmds = false;
+  let submitted = false, closed = false, cancelReq = false, permCancel = false, sawOut = false, settled = false, supportsImage = false, sawCmds = false, setupSucceeded = false;
   let settleFn: ((reason: string, err?: string) => void) | undefined, replayKick: (() => void) | undefined;
+  let stderrTail = "";
   const tools = new Map<string, string>(), bufCfg = new Map<string, unknown[]>();
   const bufUsage = new Map<string, ExternalAgentContextUsage>(), bufMode = new Map<string, string>();
   const waiters = new Set<() => void>(), wakeAll = () => { for (const w of [...waiters]) w(); };
@@ -433,80 +488,107 @@ export async function connectAcp(ctx: ExternalDriverContext, probe = false): Pro
   };
 
   const local = ctx.noLocalClient ? undefined : createAcpLocalClient(ctx);
-  const rpc = new ExternalAgentRpc({
-    request: async (method, params, id) => {
-      if (params.sessionId !== sessionId) throw new Error("Stale ACP session");
-      if (method !== "session/request_permission") {
-        if (ctx.noLocalClient || !local) throw Object.assign(new Error(`Local ACP method disabled: ${method}`), { code: -32601 });
-        return local.request(method, params);
+  const handleRequest = async (method: string, params: RpcValue, id: string | number): Promise<unknown> => {
+    if (params.sessionId !== sessionId) throw new Error("Stale ACP session");
+    if (method !== "session/request_permission") {
+      if (ctx.noLocalClient || !local) throw Object.assign(new Error(`Local ACP method disabled: ${method}`), { code: -32601 });
+      return local.request(method, params);
+    }
+    if (!submitted || closed || cancelReq) return { outcome: { outcome: "cancelled" } };
+    const call = asObj(params.toolCall), callName = asStr(call.name).trim() || undefined;
+    const opts = (Array.isArray(params.options) ? params.options : []).map(asObj).filter((v) => typeof v.optionId === "string");
+    const choices = opts.map((v) => ({ id: asStr(v.optionId), label: asStr(v.name) || asStr(v.kind) }));
+    if (!choices.length) return { outcome: { outcome: "cancelled" } };
+    const choice = await ctx.permission(`acp:${sha256(String(id))}`, asStr(call.title) || callName || tools.get(asStr(call.toolCallId)) || "Permission", choices, callName);
+    const opt = opts.find((v) => v.optionId === choice);
+    if (!opt) { if (!closed && !cancelReq) permCancel = true; return { outcome: { outcome: "cancelled" } }; }
+    if (/reject|deny|cancel/i.test(asStr(opt.kind))) permCancel = true;
+    return { outcome: { outcome: "selected", optionId: choice } };
+  };
+  const handleNotification = (method: string, params: RpcValue) => {
+    if (closed) return;
+    if (flavor?.xaiPromptCompletionFallback && submitted && !settled) {
+      const done = extractXaiComplete(method, params);
+      if (done && (!done.sessionId || done.sessionId === sessionId) && (!done.promptId || !activePromptId || done.promptId === activePromptId)) {
+        settleFn?.(done.stopReason ?? "end_turn", done.error); return;
       }
-      if (!submitted || closed || cancelReq) return { outcome: { outcome: "cancelled" } };
-      const call = asObj(params.toolCall), callName = asStr(call.name).trim() || undefined;
-      const opts = (Array.isArray(params.options) ? params.options : []).map(asObj).filter((v) => typeof v.optionId === "string");
-      const choices = opts.map((v) => ({ id: asStr(v.optionId), label: asStr(v.name) || asStr(v.kind) }));
-      if (!choices.length) return { outcome: { outcome: "cancelled" } };
-      const choice = await ctx.permission(`acp:${sha256(String(id))}`, asStr(call.title) || callName || tools.get(asStr(call.toolCallId)) || "Permission", choices, callName);
-      const opt = opts.find((v) => v.optionId === choice);
-      if (!opt) { if (!closed && !cancelReq) permCancel = true; return { outcome: { outcome: "cancelled" } }; }
-      if (/reject|deny|cancel/i.test(asStr(opt.kind))) permCancel = true;
-      return { outcome: { outcome: "selected", optionId: choice } };
-    },
-    notification: (method, params) => {
-      if (closed) return;
-      if (flavor?.xaiPromptCompletionFallback && submitted && !settled) {
-        const done = extractXaiComplete(method, params);
-        if (done && (!done.sessionId || done.sessionId === sessionId) && (!done.promptId || !activePromptId || done.promptId === activePromptId)) {
-          settleFn?.(done.stopReason ?? "end_turn", done.error); return;
-        }
+    }
+    if (method !== "session/update") return;
+    const u = asObj(params.update), kind = asStr(u.sessionUpdate), nSid = asStr(params.sessionId);
+    if (kind === "usage_update") {
+      const used = firstNum(u.used, u.usedTokens, u.contextTokens, u.tokens);
+      if (used !== undefined) {
+        const usage = normalizeExternalContextUsage({
+          usedTokens: used, contextWindow: firstNum(u.size, u.contextWindow, u.window, u.limit, u.maxTokens), updatedAt: Date.now(),
+        });
+        route(usage, nSid, bufUsage, emitUsage);
       }
-      if (method !== "session/update") return;
-      const u = asObj(params.update), kind = asStr(u.sessionUpdate), nSid = asStr(params.sessionId);
-      if (kind === "usage_update") {
-        const used = firstNum(u.used, u.usedTokens, u.contextTokens, u.tokens);
-        if (used !== undefined) {
-          const usage = normalizeExternalContextUsage({
-            usedTokens: used, contextWindow: firstNum(u.size, u.contextWindow, u.window, u.limit, u.maxTokens), updatedAt: Date.now(),
-          });
-          route(usage, nSid, bufUsage, emitUsage);
-        }
-      } else if (kind === "current_mode_update") {
-        route(asStr(u.currentModeId).trim() || asStr(u.modeId).trim() || asStr(u.mode).trim() || undefined, nSid, bufMode, emitMode);
-      } else if (kind === "config_option_update" && Array.isArray(u.configOptions)) {
-        route(modeFromCfg(u.configOptions), nSid, bufMode, emitMode);
-      } else if (kind === "available_commands_update" && Array.isArray(u.availableCommands) && (!sessionId || nSid === sessionId)) {
-        sawCmds = true;
-        ctx.onAvailableCommands?.(u.availableCommands.map((c) => asStr(asObj(c).name)).filter(Boolean));
-        wakeAll();
+    } else if (kind === "current_mode_update") {
+      route(asStr(u.currentModeId).trim() || asStr(u.modeId).trim() || asStr(u.mode).trim() || undefined, nSid, bufMode, emitMode);
+    } else if (kind === "config_option_update" && Array.isArray(u.configOptions)) {
+      route(modeFromCfg(u.configOptions), nSid, bufMode, emitMode);
+    } else if (kind === "available_commands_update" && Array.isArray(u.availableCommands) && (!sessionId || nSid === sessionId)) {
+      sawCmds = true;
+      ctx.onAvailableCommands?.(u.availableCommands.map((c) => asStr(asObj(c).name)).filter(Boolean));
+      wakeAll();
+    }
+    if (!submitted) {
+      if (replayKick && (!sessionId || nSid === sessionId)) replayKick();
+      if (kind === "config_option_update" && Array.isArray(u.configOptions)) {
+        bufCfg.set(nSid || "__pending__", u.configOptions);
+        if (!sessionId || nSid === sessionId) wakeAll();
       }
-      if (!submitted) {
-        if (replayKick && (!sessionId || nSid === sessionId)) replayKick();
-        if (kind === "config_option_update" && Array.isArray(u.configOptions)) {
-          bufCfg.set(nSid || "__pending__", u.configOptions);
-          if (!sessionId || nSid === sessionId) wakeAll();
-        }
-        return;
+      return;
+    }
+    if (nSid !== sessionId) return;
+    if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+      const isMsg = kind === "agent_message_chunk";
+      if (!isMsg) ctx.activity?.("Thinking...");
+      for (const b of Array.isArray(u.content) ? u.content : [u.content]) {
+        const i = asObj(b), c = i.type === "text" ? asStr(i.text) : "";
+        if (isMsg && i.type === "text") { if (c) sawOut = true; ctx.event("message", c); }
+        else if (!isMsg && c) ctx.event("thought", c);
       }
-      if (nSid !== sessionId) return;
-      if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
-        const isMsg = kind === "agent_message_chunk";
-        if (!isMsg) ctx.activity?.("Thinking...");
-        for (const b of Array.isArray(u.content) ? u.content : [u.content]) {
-          const i = asObj(b), c = i.type === "text" ? asStr(i.text) : "";
-          if (isMsg && i.type === "text") { if (c) sawOut = true; ctx.event("message", c); }
-          else if (!isMsg && c) ctx.event("thought", c);
-        }
-      } else if (ACTIVITY_KINDS.has(kind)) ctx.activity?.("Working...");
-      else if (kind === "tool_call" || kind === "tool_call_update") {
-        sawOut = true;
-        const id = asStr(u.toolCallId);
-        if (u.title) tools.set(id, asStr(u.title));
-        ctx.event("tool", asStr(u.title) || tools.get(id) || "Tool update");
-      }
-    },
-    failed: (err) => { if (!closed && submitted && !settled) ctx.complete("uncertain", err.message); },
-  });
+    } else if (ACTIVITY_KINDS.has(kind)) ctx.activity?.("Working...");
+    else if (kind === "tool_call" || kind === "tool_call_update") {
+      sawOut = true;
+      const id = asStr(u.toolCallId);
+      if (u.title) tools.set(id, asStr(u.title));
+      ctx.event("tool", asStr(u.title) || tools.get(id) || "Tool update");
+    }
+  };
 
-  const pipe = await attachDriverPipe(ctx, launchArgs, readOnly, rpc);
+  let lease: WarmTurnLease | undefined;
+  let pipe: ExternalAgentPipe | undefined;
+  let rpc: ExternalAgentRpc;
+  const handleFailed = (err: Error) => {
+    if (!closed && submitted && !settled) {
+      settled = true;
+      ctx.complete("uncertain", formatAcpTransportError(ctx.binding.kind, err, lease?.stderrTail() ?? stderrTail).message);
+      driver.close();
+    }
+  };
+
+  if (ctx.warmPool && warmKey) {
+    lease = await ctx.warmPool.acquireTurn({
+      key: warmKey, args: launchArgs, cwd: ctx.cwd, env: ctx.warmEnv ?? {}, readOnly,
+      noLocalClient: Boolean(ctx.noLocalClient), runtimePaths: externalRuntimePaths(ctx.executable),
+      pipeFactory: ctx.warmPipeFactory ?? ctx.pipe,
+      initializeMeta: flavor?.initializeMeta, initializeTimeoutMs: flavor?.initializeTimeoutMs ?? 30_000,
+      sessionId, cancelMeta: flavor?.cancelMeta,
+    }, {
+      onRequest: handleRequest, onNotification: handleNotification,
+      onStderr: (txt) => ctx.event("error", txt), onFailed: handleFailed,
+    });
+    rpc = lease.rpc;
+  } else {
+    rpc = new ExternalAgentRpc({ request: handleRequest, notification: handleNotification, failed: handleFailed });
+    pipe = await attachDriverPipe(ctx, launchArgs, readOnly, rpc, (txt) => {
+      stderrTail = (stderrTail + txt).slice(-4096);
+      ctx.event("error", txt);
+    });
+  }
+
   const sendPrompt = (promptText: string, attachments?: readonly ExternalAgentInputAttachment[]): boolean => {
     if (closed || settled || cancelReq || !submitted || !sessionId) return false;
     const gen = ++activeGen;
@@ -521,15 +603,38 @@ export async function connectAcp(ctx: ExternalDriverContext, probe = false): Pro
     }
     void rpc.call("session/prompt", params, ctx.timeoutMs).then(
       (res) => { if (gen === activeGen) settleFn?.(asStr(res.stopReason)); },
-      (err) => { if (gen === activeGen && !settled) { settled = true; ctx.complete("uncertain", errMsg(err, "Agent prompt failed")); driver.close(); } },
+      (err) => {
+        if (gen === activeGen && !settled) {
+          settled = true;
+          ctx.complete("uncertain", formatAcpTransportError(ctx.binding.kind, err, lease?.stderrTail() ?? stderrTail).message);
+          driver.close();
+        }
+      },
     );
     return true;
   };
   const driver: ExternalDriver = {
-    cancel: async () => { cancelReq = true; if (sessionId) rpc.notify("session/cancel", { sessionId, ...(flavor?.cancelMeta ? { _meta: flavor.cancelMeta } : {}) }); },
+    cancel: async () => {
+      cancelReq = true;
+      if (lease) { await lease.cancel(sessionId); return; }
+      if (sessionId) rpc.notify("session/cancel", { sessionId, ...(flavor?.cancelMeta ? { _meta: flavor.cancelMeta } : {}) });
+    },
     steer: async (p, a) => sendPrompt(p, a),
-    close: () => { if (closed) return; closed = true; try { if (sessionId) rpc.notify("session/close", { sessionId }); } catch { /* ignore */ } finally { rpc.close(); } },
-    cleanup: async () => { const p = local ? await local.close() : true; return (await cleanupPipe(pipe)) && p; },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      if (lease) {
+        if (settled || (probe && setupSucceeded)) lease.release();
+        else lease.abortAndEvict();
+        return;
+      }
+      try { if (sessionId) rpc.notify("session/close", { sessionId }); } catch { /* ignore */ } finally { rpc.close(); }
+    },
+    cleanup: async () => {
+      const p = local ? await local.close() : true;
+      if (lease) return p;
+      return (pipe ? await cleanupPipe(pipe) : true) && p;
+    },
   };
   const resolveThinking = (models: Model[], cur?: string) => {
     const req = ctx.thinkingLevel?.trim();
@@ -540,19 +645,28 @@ export async function connectAcp(ctx: ExternalDriverContext, probe = false): Pro
   };
 
   try {
-    const init = await rpc.call("initialize", {
-      protocolVersion: 1, clientInfo: { name: "kulo", version: KULO_VERSION },
-      clientCapabilities: ctx.noLocalClient ? { fs: { readTextFile: false, writeTextFile: false }, terminal: false } : { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
-      ...(flavor?.initializeMeta ? { _meta: flavor.initializeMeta } : {}),
-    }, flavor?.initializeTimeoutMs ?? 30_000);
-    const initModels = extractModelsFromAcpInitialize(init);
+    const init = lease
+      ? lease.initResult
+      : await rpc.call("initialize", {
+        protocolVersion: 1, clientInfo: { name: "kulo", version: KULO_VERSION },
+        clientCapabilities: ctx.noLocalClient ? { fs: { readTextFile: false, writeTextFile: false }, terminal: false } : { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+        ...(flavor?.initializeMeta ? { _meta: flavor.initializeMeta } : {}),
+      }, flavor?.initializeTimeoutMs ?? 30_000);
+    const initModels = lease ? lease.initModels : extractModelsFromAcpInitialize(init);
+    const caps = lease ? lease.agentCapabilities : asObj(init.agentCapabilities), sessCaps = asObj(caps.sessionCapabilities);
+    supportsImage = Boolean(asObj(caps.promptCapabilities).image);
+    const capabilityHints = buildAcpCapabilityHints(ctx.binding.kind, caps, posture);
+    if (ctx.prewarmOnly) {
+      setupSucceeded = true;
+      return { driver, models: initModels.models, capabilityHints };
+    }
     if (probe && flavor?.probeInitializeOnly && initModels.models.length) {
       if (ctx.modelId && !initModels.models.some((m) => m.id === ctx.modelId)) throw new Error("Selected model is not advertised");
-      return { driver, models: initModels.models };
+      setupSucceeded = true;
+      return { driver, models: initModels.models, capabilityHints };
     }
-    const caps = asObj(init.agentCapabilities), sessCaps = asObj(caps.sessionCapabilities);
-    supportsImage = Boolean(asObj(caps.promptCapabilities).image);
-    const mcpServers = asObj(caps.mcpCapabilities).http ? ctx.servers.map((s) => ({ type: "http", name: s.name, url: s.url, headers: s.headers ?? [] })) : [];
+    const canHttpMcp = Boolean(asObj(caps.mcpCapabilities).http || flavor?.supportsHttpMcpWithoutCap);
+    const mcpServers = canHttpMcp ? ctx.servers.map((s) => ({ type: "http", name: s.name, url: s.url, headers: s.headers ?? [] })) : [];
     const noHttpMcp = ctx.servers.length > 0 && !mcpServers.length;
     if (noHttpMcp) ctx.event("state", "Client does not advertise HTTP MCP; continuing with native tools");
     const baseParams: RpcValue = {
@@ -562,23 +676,29 @@ export async function connectAcp(ctx: ExternalDriverContext, probe = false): Pro
     };
 
     let session: RpcValue;
-    if (sessionId) {
-      const canResume = Boolean(sessCaps.resume);
-      if (!caps.loadSession && !canResume) throw new Error("Agent does not support native session resume");
-      if (!canResume && flavor?.sessionLoadReplayIdleReadiness) {
-        let idle: NodeJS.Timeout | undefined;
-        const p = rpc.call("session/load", { sessionId, ...baseParams });
-        session = await new Promise<RpcValue>((ok, rej) => {
-          let done = false;
-          const fin = (v: RpcValue | Error) => { if (done) return; done = true; replayKick = undefined; if (idle) clearTimeout(idle); if (v instanceof Error) rej(v); else ok(v); };
-          replayKick = () => { if (idle) clearTimeout(idle); idle = setTimeout(() => fin({ sessionId }), 1_200); idle.unref(); };
-          void p.then(fin, (e: unknown) => fin(e instanceof Error ? e : new Error("ACP session/load failed")));
-        });
-      } else session = await rpc.call(canResume ? "session/resume" : "session/load", { sessionId, ...baseParams });
-    } else session = await rpc.call("session/new", baseParams);
+    if (lease) await lease.beginHandshake(sessionId);
+    try {
+      if (sessionId) {
+        const canResume = Boolean(sessCaps.resume);
+        if (!caps.loadSession && !canResume) throw new Error("Agent does not support native session resume");
+        if (!canResume && flavor?.sessionLoadReplayIdleReadiness) {
+          let idle: NodeJS.Timeout | undefined;
+          const p = rpc.call("session/load", { sessionId, ...baseParams });
+          session = await new Promise<RpcValue>((ok, rej) => {
+            let done = false;
+            const fin = (v: RpcValue | Error) => { if (done) return; done = true; replayKick = undefined; if (idle) clearTimeout(idle); if (v instanceof Error) rej(v); else ok(v); };
+            replayKick = () => { if (idle) clearTimeout(idle); idle = setTimeout(() => fin({ sessionId }), 1_200); idle.unref(); };
+            void p.then(fin, (e: unknown) => fin(e instanceof Error ? e : new Error("ACP session/load failed")));
+          });
+        } else session = await rpc.call(canResume ? "session/resume" : "session/load", { sessionId, ...baseParams });
+      } else session = await rpc.call("session/new", baseParams);
 
-    sessionId = asStr(session.sessionId) || sessionId;
-    if (!sessionId) throw new Error("Agent returned no native session ID");
+      sessionId = asStr(session.sessionId) || sessionId;
+      if (!sessionId) throw new Error("Agent returned no native session ID");
+      if (lease) lease.bindSession(sessionId);
+    } finally {
+      lease?.endHandshake();
+    }
     ctx.session(sessionId);
 
     const mergeCfg = () => { const b = bufCfg.get(sessionId!) ?? bufCfg.get("__pending__"); if (b && (!Array.isArray(session.configOptions) || !session.configOptions.length)) session = { ...session, configOptions: b }; };
@@ -646,6 +766,10 @@ export async function connectAcp(ctx: ExternalDriverContext, probe = false): Pro
       if (noHttpMcp) promptText += "\n\nNote: kulo-task HTTP MCP tools are unavailable; deliver findings directly in your final response.";
       sendPrompt(promptText, ctx.attachments);
     }
-    return { driver, models };
-  } catch (err) { driver.close(); throw err; }
+    setupSucceeded = true;
+    return { driver, models, capabilityHints };
+  } catch (err) {
+    driver.close();
+    throw formatAcpTransportError(ctx.binding.kind, err, lease?.stderrTail() ?? stderrTail);
+  }
 }

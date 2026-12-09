@@ -59,6 +59,7 @@ export interface BridgeState extends BridgeExecutionContext {
   readonly rpc: BridgeRpcChannels; readonly nTasks: AbortableTaskMap<{ bindingId: string }>;
   cluster?: EnvClusterHandlers; connectors?: ConnectorHandlers; extTool?: ExternalAgentToolHandler;
   mainTool?: MainBrainToolHandler; classifier?: NotificationClassifier;
+  onExternalAgentStreamDelta?: (delta: P.ExternalAgentStreamDelta) => void;
   makeRelayConn: (id: string) => Connection; revokeProjectDirectory: (id: string, pid: string) => Promise<{ cleanupPending: boolean }>; notifyChange: () => void;
 }
 
@@ -121,13 +122,44 @@ function validRegMeta(m: EnvMsg<"env.register">) {
 
 function matchExtResp(res: unknown, req: P.ExternalAgentRequest, rawLen: number): res is P.ExternalAgentResponse {
   if (!isExternalAgentResponse(res) || rawLen >= 1_500_000) return false;
-  if (res.type === "detection") return (req.operation === "detect" && res.detection.kind === req.kind) || (req.operation === "probe" && res.detection.kind === req.binding.kind);
+  if (res.type === "detection") {
+    return (req.operation === "detect" && res.detection.kind === req.kind) ||
+      ((req.operation === "probe" || req.operation === "prewarm") && res.detection.kind === req.binding.kind);
+  }
   if (res.type === "quota") return req.operation === "quota" && res.quota.kind === req.binding.kind;
   if (res.type === "diff" || res.type === "apply") return req.operation === res.type;
   if (res.type !== "run") return false;
   return req.operation === "run"
     ? res.run.id === req.requestId && res.run.taskId === req.taskId && res.run.runEpoch === req.runEpoch && res.run.kind === req.binding.kind
     : "runId" in req && res.run.id === req.runId;
+}
+
+function validStreamDelta(raw: unknown, envId: string): raw is P.ExternalAgentStreamDelta {
+  if (!isRecord(raw) || raw.envId !== envId) return false;
+  if (!isStr(raw.runId, 200) || !raw.runId || !isStr(raw.taskId, 200) || !raw.taskId) return false;
+  if (typeof raw.runEpoch !== "number" || !Number.isSafeInteger(raw.runEpoch) || raw.runEpoch < 0) return false;
+  if (typeof raw.sequence !== "number" || !Number.isSafeInteger(raw.sequence) || raw.sequence < 1) return false;
+  if (!opt(raw.sessionId, (v) => isStr(v, 512) && v.length > 0)) return false;
+  if (!opt(raw.textDelta, (v) => isStr(v, 16_000))) return false;
+  if (!opt(raw.thinkingDelta, (v) => isStr(v, 16_000))) return false;
+  if (!opt(raw.error, (v) => isStr(v, 4_000))) return false;
+  if (!opt(raw.activeSessionMode, (v) => isStr(v, 128))) return false;
+  if (!opt(raw.state, (v) => has("starting running waiting completed failed cancelled uncertain", v))) return false;
+  if (raw.event !== undefined) {
+    if (!isRecord(raw.event)) return false;
+    const ev = raw.event;
+    if (typeof ev.sequence !== "number" || !Number.isSafeInteger(ev.sequence) || ev.sequence < 1) return false;
+    if (typeof ev.at !== "number" || !Number.isFinite(ev.at)) return false;
+    if (!has("message thought tool permission state error", ev.type)) return false;
+    if (!isStr(ev.text, 16_000)) return false;
+  }
+  if (raw.contextUsage !== undefined) {
+    if (!isRecord(raw.contextUsage)) return false;
+    const u = raw.contextUsage;
+    if (typeof u.usedTokens !== "number" || !Number.isFinite(u.usedTokens) || u.usedTokens < 0) return false;
+    if (!opt(u.updatedAt, (n) => typeof n === "number" && Number.isFinite(n) && n > 0)) return false;
+  }
+  return true;
 }
 
 function oversizedConnAck(raw: string): P.ConnectorBatchAck | undefined {
@@ -602,6 +634,9 @@ function dispatchEnvMsg(
         error: msg.error, mapError: (e) => new Error(redactErr(e)),
         parse: (q) => (matchExtResp(msg.result, q, rawLen) ? msg.result : undefined), invalidError: "Invalid external agent response",
       });
+    case "env.external_agent_stream_delta":
+      if (rawLen > 130_000 || !validStreamDelta(msg.delta, envId)) return;
+      return void s.onExternalAgentStreamDelta?.(msg.delta);
     case "env.external_agent_tool_request": {
       const handler = msg.scopeKind === "main" ? (s.mainTool ?? s.extTool) : s.extTool;
       if (!handler || !isValidExternalToolRequestMessage(msg, rawLen)) return;
