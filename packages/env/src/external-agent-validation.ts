@@ -20,8 +20,14 @@ const OP = O(PL);
 const OId = O(isSafeId);
 const isKind: R.Pred = E(P.EXTERNAL_AGENT_KINDS);
 const absClean = (max: number): R.Pred => (v) => C(max)(v) && path.isAbsolute(v as string);
+const safeBundlePath = (v: unknown) => absClean(4096)(v) && !(v as string).split(/[\\/]/).includes("..");
 const shaStr = Re(/^[a-f0-9]{64}$/);
 const noNull = (max: number, min = 1): R.Pred => (v) => S(max, min)(v) && !(v as string).includes("\0");
+const okPosture = E("isolated_brain federated_os");
+const ALL_MCP_TOOL_NAMES = [...new Set([...P.MAIN_BRAIN_MCP_TOOL_NAMES, ...P.EXTERNAL_AGENT_MCP_TOOL_NAMES])];
+const okCapabilityHints = H({
+  nativeWebSearch: OB, imageInput: OB, nativeBrowser: OB, posture: O(okPosture),
+}, true);
 
 const okBinding = (v: unknown): v is P.ExternalAgentBinding =>
   H({ kind: isKind, envId: isSafeId, executable: OS(), agentRef: OS(), cdpUrl: OS() })(v) &&
@@ -34,9 +40,13 @@ const okReportFile = H({
   originalPath: S(4096), snapshotPath: S(4096), name: OS(240), mimeType: OS(120),
   caption: OS(500), size: I(0, 25 * 1024 * 1024), sha256: shaStr,
 });
+const okProposedFact = H({
+  title: O(noNull(240)), content: noNull(8000), category: O(noNull(64)),
+}, true);
 const okReport = H({
   reportId: isSafeId, state: E("progress blocked ready failed"), summary: S(4000),
-  deliverable: O(S(60_000, 0)), question: O(S(2000, 0)), files: O(L(16, okReportFile)), at: F(),
+  deliverable: O(S(60_000, 0)), question: O(S(2000, 0)), files: O(L(16, okReportFile)),
+  proposedFacts: O(L(16, okProposedFact)), at: F(),
 });
 const okAttach = H({
   id: OS(200), name: C(240), mimeType: C(120), path: absClean(4096), size: O(I(0, 50 * 1024 * 1024)), sha256: O(shaStr),
@@ -44,6 +54,13 @@ const okAttach = H({
 const okMainBrain = H({
   mode: (v) => v === "main_brain", conversationId: I(0), turnToken: Re(TOKEN_RE, true),
   systemPromptAppend: O(noNull(64_000, 0)), agentName: Re(/^[a-zA-Z0-9_-]{1,64}$/, true),
+  posture: O(okPosture), warmSession: OB,
+  skillBundlePaths: O(L(64, safeBundlePath)),
+  enabledMcpTools: O(L(32, E(P.MAIN_BRAIN_MCP_TOOL_NAMES))),
+  livingSummary: O(noNull(64_000, 0)),
+}, true);
+const okPrewarmMainBrain = H({
+  mode: (v) => v === "main_brain", agentName: Re(/^[a-zA-Z0-9_-]{1,64}$/, true), posture: O(okPosture),
 }, true);
 const okToolBase = H({ requestId: Re(/^[a-f0-9]{32}$/), runId: AS, taskId: AS, runEpoch: I(), cwd: AS, allowSubagents: B, args: isObj });
 
@@ -64,6 +81,9 @@ const REQ_SPECS: Record<string, R.Pred> = {
   detect: req({ kind: isKind, executable: OS() }),
   probe: req({ binding: okBinding, modelId: OS(512) }),
   quota: req({ binding: okBinding }),
+  prewarm: req({
+    binding: okBinding, mainBrain: O(okPrewarmMainBrain), cwd: O(absClean(8192)), modelId: OS(512), thinkingLevel: OS(512),
+  }),
   diff: req({ taskId: isSafeId, filePath: OS(4096) }),
   apply: req({ taskId: isSafeId, projectId: isSafeId, directoryId: OId, grantRevision: O(I(1)), allowConflicts: OB, paths: O(L(2000, noNull(4096))) }),
   inspect: runReq({ afterSequence: O(I(0)), compact: OB, ackReportIds: O(L(32, isSafeId)) }),
@@ -80,6 +100,8 @@ const REQ_SPECS: Record<string, R.Pred> = {
     memoryEnabled: OB, memoryMode: O(E("hindsight builtin")), projectId: OId, directoryId: OId,
     grantRevision: O(I(1)), timeoutMs: I(1000, 86_400_000),
     mcpServers: O((v) => Array.isArray(v) && v.length === 0), mainBrain: O(okMainBrain),
+    skillBundlePaths: O(L(64, safeBundlePath)), enabledMcpTools: O(L(32, E(ALL_MCP_TOOL_NAMES))),
+    browserPoolEnabled: OB, desktopEnabled: OB, androidAvailable: OB, livingSummary: O(noNull(64_000, 0)),
   }),
 };
 export const isExternalAgentRequest = (v: unknown): v is P.ExternalAgentRequest =>
@@ -94,6 +116,7 @@ const okDetection = H({
   kind: isKind, installed: B, desktopAppInstalled: OB, authenticated: (v) => v === null || typeof v === "boolean",
   executable: OS(), version: OS(200), error: OS(4000), models: L(1000, okModel),
   capabilities: H({ resume: B, cancel: B, models: B, permissions: B, collaboration: B, terminalEvidence: E("native observed none") }),
+  capabilityHints: O(okCapabilityHints),
 });
 const okRun = H({
   id: isSafeId, taskId: isSafeId, runEpoch: I(0), kind: isKind, state: E("starting running waiting completed failed cancelled uncertain"),
@@ -107,6 +130,16 @@ const okRun = H({
   contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128), error: OS(4000),
 });
 const okEvType = E("message thought tool permission state error");
+const okStreamEvent = H({ sequence: I(1), at: F(0), type: okEvType, text: S(16_000, 0) }, true);
+const okStreamDelta = H({
+  envId: isSafeId, runId: isSafeId, taskId: isSafeId, runEpoch: I(0), sequence: I(0),
+  event: O(okStreamEvent), state: O(E("starting running waiting completed failed cancelled uncertain")),
+  sessionId: OS(512), textDelta: O(S(256_000, 0)), thinkingDelta: O(S(128_000, 0)),
+  error: OS(4000), contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128),
+}, true);
+export function isValidExternalStreamDelta(v: unknown): v is P.ExternalAgentStreamDelta {
+  return okStreamDelta(v);
+}
 const okQuotaResp = H({ type: S(16), quota: isValidQuotaProbeResult }, true);
 const okApplyResp = H({ cleanedUp: B, appliedAdded: PL, appliedModified: PL, appliedDeleted: PL });
 

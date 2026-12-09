@@ -11,7 +11,8 @@ import { CTRL_RE, defined, ignore, isObj, isSafeId, relUnder, sha256, trim, tryO
 import { isValidExternalContextUsage } from "./external-agent-validation.js";
 import { computeStagedDiff, SAFE_HOST_GIT_ARGS, safeHostGitEnv, type WorkspaceManifest } from "./staged-workspace.js";
 
-type Report = P.ExternalAgentPendingReport;
+export type ProposedFactRecord = { title?: string; content: string; category?: string };
+type Report = P.ExternalAgentPendingReport & { proposedFacts?: ProposedFactRecord[] };
 type Run = P.ExternalAgentRun;
 const SECRET_KEY_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTHORIZATION)/i;
 const RO_IGNORED = new Set(".git .kulo-env node_modules .DS_Store dist coverage target .next .nuxt .turbo .parcel-cache .vite .pytest_cache .mypy_cache .ruff_cache __pycache__ .venv".split(" "));
@@ -300,10 +301,27 @@ export function buildOfflineReport(
       }));
     }
   }
+  let proposedFacts: ProposedFactRecord[] | undefined;
+  const rawFacts = raw.proposed_facts ?? raw.proposedFacts;
+  if (rawFacts !== undefined) {
+    if (!Array.isArray(rawFacts) || rawFacts.length > 16) throw new Error("Invalid report proposed_facts");
+    proposedFacts = rawFacts.map((item) => {
+      if (!isObj(item)) throw new Error("Invalid proposed_fact entry");
+      const content = field(item.content, 8000, true)!;
+      const title = field(item.title, 240);
+      const category = field(item.category, 64);
+      return defined({
+        content: redact(content),
+        title: title ? redact(title) : undefined,
+        category: category ? redact(category) : undefined,
+      });
+    });
+  }
   return {
     entry: defined({
       reportId, state: state as Report["state"], summary: redact(sum), at: Date.now(),
       deliverable: deliv ? redact(deliv) : undefined, question: q ? redact(q) : undefined, files: files.length ? files : undefined,
+      proposedFacts: proposedFacts?.length ? proposedFacts : undefined,
     }),
     result: defined({
       recorded: true as const, queuedOffline: true as const, reportId, pendingNativeCompletion: true as const,

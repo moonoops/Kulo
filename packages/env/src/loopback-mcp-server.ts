@@ -1,10 +1,10 @@
 import http from "node:http";
 import { randomBytes } from "node:crypto";
 import {
-  EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText,
+  ANDROID_ACTIONS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText,
   type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
-import { errMsg, isObj } from "./external-agent-rpc.js";
+import { errMsg, FORBIDDEN, isObj } from "./external-agent-rpc.js";
 import { closeServer, listenServer, readBoundedBody, safeTokenEqual, tryJson } from "./platform-fs.js";
 export { readBoundedBody, safeTokenEqual } from "./platform-fs.js";
 
@@ -13,7 +13,7 @@ const RESULT_LIMIT = 128 * 1024;
 
 interface SchemaField {
   type: string; description?: string; minLength?: number; maxLength?: number;
-  minimum?: number; maximum?: number; maxItems?: number; enum?: readonly string[];
+  minimum?: number; maximum?: number; minItems?: number; maxItems?: number; enum?: readonly string[];
   items?: SchemaField; properties?: Record<string, SchemaField>;
   required?: readonly string[]; additionalProperties?: boolean;
 }
@@ -24,10 +24,12 @@ interface McpToolDef<N extends string = string> {
 
 const S = (maxLength: number, minLength = 1): SchemaField => ({ type: "string", minLength, maxLength });
 const I = (minimum: number, maximum: number): SchemaField => ({ type: "integer", minimum, maximum });
+const B = (): SchemaField => ({ type: "boolean" });
 const E = (values: readonly string[]): SchemaField => ({ type: "string", enum: values });
 const O = (properties: Record<string, SchemaField>, required: readonly string[] = []): SchemaField =>
   ({ type: "object", properties, required, additionalProperties: false });
-const A = (items: SchemaField, maxItems = 16): SchemaField => ({ type: "array", maxItems, items });
+const A = (items: SchemaField, maxItems = 16, minItems = 0): SchemaField =>
+  ({ type: "array", ...(minItems > 0 ? { minItems } : {}), maxItems, items });
 const T = <N extends string>(name: N, description: string, inputSchema: SchemaField, readOnlyHint: boolean): McpToolDef<N> =>
   ({ name, description, inputSchema, annotations: { readOnlyHint, openWorldHint: false } });
 
@@ -36,15 +38,18 @@ function validBySchema(v: unknown, f: SchemaField, noNull: boolean): boolean {
     return typeof v === "string" && (!noNull || !v.includes("\0")) &&
       v.length >= (f.minLength ?? 0) && v.length <= (f.maxLength ?? 65_536) && (!f.enum || f.enum.includes(v));
   }
-  if (f.type === "integer") {
-    return typeof v === "number" && Number.isSafeInteger(v) &&
+  if (f.type === "integer" || f.type === "number") {
+    return typeof v === "number" && (f.type === "integer" ? Number.isSafeInteger(v) : Number.isFinite(v)) &&
       v >= (f.minimum ?? Number.MIN_SAFE_INTEGER) && v <= (f.maximum ?? Number.MAX_SAFE_INTEGER);
   }
   if (f.type === "boolean") return typeof v === "boolean";
-  if (f.type === "array" && f.items) return Array.isArray(v) && v.length <= (f.maxItems ?? 16) && v.every((x) => validBySchema(x, f.items!, noNull));
+  if (f.type === "array" && f.items) {
+    return Array.isArray(v) && v.length >= (f.minItems ?? 0) && v.length <= (f.maxItems ?? 16) &&
+      v.every((x) => validBySchema(x, f.items!, noNull));
+  }
   if (f.type === "object" && f.properties) {
     return isObj(v) && (f.required ?? []).every((k) => Object.hasOwn(v, k)) &&
-      Object.entries(v).every(([k, val]) => Object.hasOwn(f.properties!, k) && validBySchema(val, f.properties![k]!, noNull));
+      Object.entries(v).every(([k, val]) => !FORBIDDEN.has(k) && Object.hasOwn(f.properties!, k) && validBySchema(val, f.properties![k]!, noNull));
   }
   return false;
 }
@@ -80,9 +85,14 @@ async function startLoopbackMcp<N extends string>(cfg: {
     const badOrigin = req.headers.origin !== undefined && req.headers.origin !== `http://${host}`;
     if (req.headers.host !== host || req.url !== "/mcp" || badOrigin) return send(res, 403);
     if (!safeTokenEqual(req.headers.authorization, bearer)) return send(res, 401);
+    if (req.method === "HEAD") return send(res, 200);
+    if (req.method === "OPTIONS") {
+      res.setHeader("Allow", "HEAD, OPTIONS, POST, DELETE");
+      return send(res, 204);
+    }
     if (req.method === "DELETE") return send(res, 204);
     if (req.method !== "POST") {
-      res.setHeader("Allow", "POST, DELETE");
+      res.setHeader("Allow", "HEAD, OPTIONS, POST, DELETE");
       return send(res, 405);
     }
     if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) return send(res, 415);
@@ -155,12 +165,121 @@ async function startLoopbackMcp<N extends string>(cfg: {
   };
 }
 
+const DIRS = ["up", "down", "left", "right"] as const;
+const SNAP_MODES = ["interactive", "compact"] as const;
+const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] as const;
+const nonBlank = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+const isHttpUrl = (v: unknown): boolean => {
+  if (typeof v !== "string") return false;
+  try {
+    const u = new URL(v);
+    return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+};
+const isJsonObjectString = (v: unknown): boolean => {
+  if (typeof v !== "string") return false;
+  const parsed = tryJson(v);
+  if (!isObj(parsed)) return false;
+  for (const stack: unknown[] = [parsed]; stack.length;) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    for (const [k, val] of Object.entries(node)) {
+      if (FORBIDDEN.has(k)) return false;
+      if (val && typeof val === "object") stack.push(val);
+    }
+  }
+  return true;
+};
+
+const browserStepSchema = O({
+  action: E(["click", "fill", "type", "scroll", "wait", "back", "forward", "get-url", "get-text", "snapshot"]),
+  ref: S(64), text: S(20_000, 0), direction: E(DIRS), amount: I(1, 4000),
+  timeout_ms: I(100, 15_000), mode: E(SNAP_MODES),
+}, ["action"]);
+
+const makeBrowserTool = () => T("kulo_browser", "Operate shared browser session (`status`/`open`/`snapshot`/`get-url`/`get-text`/`click`/`fill`/`type`/`scroll`/`wait`/`back`/`forward`/`batch`/`close`/`handoff`).", O({
+  action: E(["status", "open", "snapshot", "get-url", "get-text", "click", "fill", "type", "scroll", "wait", "back", "forward", "batch", "close", "handoff"]),
+  profile_ref: S(64), url: S(4096), ref: S(64), text: S(20_000, 0), direction: E(DIRS),
+  amount: I(1, 4000), timeout_ms: I(100, 15_000), snapshot: B(), snapshot_mode: E(SNAP_MODES),
+  steps: A(browserStepSchema, 5), reason: S(400),
+}, ["action"]), false);
+
+const makeDesktopTool = () => T("kulo_desktop", "Operate desktop application accessibility tree (`status`/`snapshot`/`click`/`type`/`set-value`/`scroll`/`wait`/`close`/`handoff`).", O({
+  action: E(["status", "snapshot", "click", "type", "set-value", "scroll", "wait", "close", "handoff"]),
+  app: S(256), ref: S(128), text: S(20_000, 0), direction: E(DIRS), amount: I(1, 20), timeout_ms: I(200, 15_000), reason: S(400),
+}, ["action"]), false);
+
+const makeAndroidTool = () => T("kulo_android", "Inspect or control paired Android device (`list_devices` or any Android action).", O({
+  action: E(["list_devices", ...ANDROID_ACTIONS]),
+  device_id: S(100), args_json: S(65_536), stage_for_user: B(),
+  ref: S(200), text: S(16_000, 0), package_name: S(256), url: S(4096),
+  direction: E(DIRS), query: S(1000), image: B(), marks: B(), reason: S(500),
+}, ["action"]), false);
+
+const makeSkillTool = (actions: readonly string[]) => T("kulo_skill", "List, read, materialize, or manage Kulo skills.", O({
+  action: E(actions), id: S(160), resource: S(512), version: S(64), source: S(2048),
+  audiences: A(E(["settings", "chat", "worker"]), 3), scope: E(["global", "project"]),
+}, ["action"]), false);
+
+const makeWebTool = () => T("kulo_web", "Search public web information or fetch an HTTP/HTTPS web page.", O({
+  action: E(["search", "fetch"]), query: S(1000), url: S(4096), max_results: I(1, 10),
+  include_domains: A(S(256), 20), exclude_domains: A(S(256), 20), time_range: E(["day", "week", "month", "year"]),
+}, ["action"]), true);
+
+function validBrowserStep(step: unknown): boolean {
+  if (!isObj(step)) return false;
+  const act = step.action;
+  if (act === "click") return nonBlank(step.ref);
+  if (act === "fill" || act === "type") return nonBlank(step.ref) && typeof step.text === "string";
+  if (act === "scroll") return nonBlank(step.direction);
+  if (act === "wait") return nonBlank(step.ref) !== nonBlank(step.text);
+  return true;
+}
+
+function validateSharedToolSemantics(name: string, value: Record<string, unknown>): boolean {
+  if (name === "kulo_browser") {
+    const act = value.action;
+    if (act === "open") return isHttpUrl(value.url);
+    if (act === "click") return nonBlank(value.ref);
+    if (act === "fill" || act === "type") return nonBlank(value.ref) && typeof value.text === "string";
+    if (act === "scroll") return nonBlank(value.direction);
+    if (act === "wait") return nonBlank(value.ref) !== nonBlank(value.text);
+    if (act === "batch") return Array.isArray(value.steps) && value.steps.length >= 1 && value.steps.every(validBrowserStep);
+    if (act === "handoff") return nonBlank(value.reason);
+    return true;
+  }
+  if (name === "kulo_desktop") {
+    const act = value.action;
+    if (act === "status" || act === "close") return true;
+    if (act === "handoff") return nonBlank(value.reason);
+    if (!nonBlank(value.app)) return false;
+    if (act === "snapshot") return true;
+    if (act === "click") return nonBlank(value.ref);
+    if (act === "type" || act === "set-value") return nonBlank(value.ref) && typeof value.text === "string";
+    if (act === "scroll") return nonBlank(value.ref) && nonBlank(value.direction);
+    return act === "wait" && nonBlank(value.text) && (value.text as string).length <= 500;
+  }
+  if (name === "kulo_android") return value.args_json === undefined || isJsonObjectString(value.args_json);
+  if (name === "kulo_skill") {
+    const act = value.action;
+    if (act === "list") return true;
+    if (act === "import") return nonBlank(value.source) || nonBlank(value.id);
+    return nonBlank(value.id);
+  }
+  if (name === "kulo_web") return value.action === "search" ? nonBlank(value.query) : value.action === "fetch" && isHttpUrl(value.url);
+  return true;
+}
+
 const validBaseScope = (o: { runId: string; taskId: string; runEpoch: number; cwd: string }) =>
   Boolean(o.runId && o.taskId && Number.isSafeInteger(o.runEpoch) && o.runEpoch >= 1 && o.cwd);
 
 export interface ExternalAgentMcpScope {
   runId: string; taskId: string; runEpoch: number; cwd: string; allowSubagents: boolean;
   hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "hindsight" | "builtin";
+  browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean;
+  enabledTools?: readonly string[];
 }
 export interface ExternalAgentMcpInvocation extends ExternalAgentMcpScope { name: string; args: Record<string, unknown> }
 export interface ExternalAgentMcpOptions extends ExternalAgentMcpScope {
@@ -168,54 +287,83 @@ export interface ExternalAgentMcpOptions extends ExternalAgentMcpScope {
 }
 export type ExternalAgentMcpServer = LoopbackMcpServer<string>;
 
-const EXT_SPECS: ReadonlyArray<readonly ["core" | "collab" | "bmem" | "mem" | "conn", McpToolDef<ExternalAgentMcpToolName>]> = [
-  ["core", T("kulo_task_context", "Read task metadata and workspace paths.", O({}), true)],
-  ["core", T("kulo_task_report", "Report progress, blocked question, or final results/files.", O({
+type ExtGroup = "core" | "collab" | "bmem" | "mem" | "conn" | "browser" | "desktop" | "android" | "skill" | "web" | "living";
+const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpToolDef<K>] } = {
+  kulo_task_context: ["core", T("kulo_task_context", "Read task metadata and workspace paths.", O({}), true)],
+  kulo_task_report: ["core", T("kulo_task_report", "Report progress, blocked question, or final results/files.", O({
     state: E(["progress", "blocked", "ready", "failed"]), summary: S(4000), deliverable: S(60_000), question: S(2000),
     files: A(O({ path: S(4096), name: S(180), mime_type: S(120), caption: S(500) }, ["path"])),
+    proposed_facts: A(O({ title: S(240), content: S(8000), category: S(64) }, ["content"]), 16),
   }, ["state", "summary"]), false)],
-  ["collab", T("kulo_agents", "List eligible collaboration agents.", O({}), true)],
-  ["collab", T("kulo_request_collaboration", "Dispatch child task to eligible agent.", O({
+  kulo_agents: ["collab", T("kulo_agents", "List eligible collaboration agents.", O({}), true)],
+  kulo_request_collaboration: ["collab", T("kulo_request_collaboration", "Dispatch child task to eligible agent.", O({
     request_id: S(120), agent_id: S(120), goal: S(16_000), acceptance: S(4000),
   }, ["request_id", "agent_id", "goal"]), false)],
-  ["collab", T("kulo_child_task", "Read child task state and result.", O({ task_id: S(120) }, ["task_id"]), true)],
-  ["bmem", T("kulo_memory_recall", "Recall shared project memory.", O({ query: S(3000), budget: E(["low", "mid", "high"]), max_tokens: I(100, 4000) }, ["query"]), true)],
-  ["mem", T("kulo_memory_search_pages", "Search Knowledge Pages.", O({ query: S(2000) }, ["query"]), true)],
-  ["mem", T("kulo_memory_read_page", "Read Knowledge Page by ID.", O({ page_id: S(240) }, ["page_id"]), true)],
-  ["bmem", T("kulo_memory_ingest", "Retain verified project facts.", O({ title: S(240), content: S(24_000) }, ["title", "content"]), false)],
-  ["mem", T("kulo_memory_reflect", "Synthesize rationale from memory.", O({ query: S(2000), budget: E(["low", "mid", "high"]) }, ["query"]), true)],
-  ["conn", T("kulo_connections", "List authorized connections.", O({}), true)],
-  ["conn", T("kulo_connection_use", "Run authorized connection action.", O({
+  kulo_child_task: ["collab", T("kulo_child_task", "Read child task state and result.", O({ task_id: S(120) }, ["task_id"]), true)],
+  kulo_collab_call: ["collab", T("kulo_collab_call", "Call a peer or specialist agent for bounded synchronous or async collaboration.", O({
+    request_id: S(120), agent_id: S(120), goal: S(16_000), acceptance: S(4000),
+    mode: E(["sync_wait", "async_report"]), timeout_ms: I(1000, 300_000),
+  }, ["request_id", "agent_id", "goal"]), false)],
+  kulo_memory_recall: ["bmem", T("kulo_memory_recall", "Recall shared project memory.", O({ query: S(3000), budget: E(["low", "mid", "high"]), max_tokens: I(100, 4000) }, ["query"]), true)],
+  kulo_memory_search_pages: ["mem", T("kulo_memory_search_pages", "Search Knowledge Pages.", O({ query: S(2000) }, ["query"]), true)],
+  kulo_memory_read_page: ["mem", T("kulo_memory_read_page", "Read Knowledge Page by ID.", O({ page_id: S(240) }, ["page_id"]), true)],
+  kulo_memory_ingest: ["bmem", T("kulo_memory_ingest", "Retain verified project facts.", O({ title: S(240), content: S(24_000) }, ["title", "content"]), false)],
+  kulo_memory_reflect: ["mem", T("kulo_memory_reflect", "Synthesize rationale from memory.", O({ query: S(2000), budget: E(["low", "mid", "high"]) }, ["query"]), true)],
+  kulo_connections: ["conn", T("kulo_connections", "List authorized connections.", O({}), true)],
+  kulo_connection_use: ["conn", T("kulo_connection_use", "Run authorized connection action.", O({
     connection_id: S(256), operation: E(["ssh", "http", "app", "mcp", "information"]),
-    command: S(32_000), timeout_ms: I(1000, 120_000), path: S(4096),
-    method: E(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]),
+    command: S(32_000), timeout_ms: I(1000, 120_000), path: S(4096), method: E(HTTP_METHODS),
     body: S(64_000, 0), content_type: S(256), action: S(64), params_json: S(65_536),
   }, ["connection_id", "operation"]), false)],
-];
+  kulo_browser: ["browser", makeBrowserTool()],
+  kulo_desktop: ["desktop", makeDesktopTool()],
+  kulo_android: ["android", makeAndroidTool()],
+  kulo_skill: ["skill", makeSkillTool(["list", "read", "materialize"])],
+  kulo_web: ["web", makeWebTool()],
+  kulo_living_summary: ["living", T("kulo_living_summary", "Read or update the rolling task living summary.", O({
+    action: E(["read", "update", "append"]), summary: S(16_000),
+    section: E(["progress", "decisions", "findings", "blockers", "handoff"]), ticket_id: S(120),
+  }, ["action"]), false)],
+};
+const EXT_SPECS: ReadonlyArray<readonly [ExtGroup, McpToolDef<ExternalAgentMcpToolName>]> =
+  EXTERNAL_AGENT_MCP_TOOL_NAMES.map((name) => EXT_SPEC_MAP[name]);
 export const EXTERNAL_AGENT_MCP_TOOLS: readonly McpToolDef<ExternalAgentMcpToolName>[] = EXT_SPECS.map(([, d]) => d);
 export const EXTERNAL_AGENT_MCP_DEFINED_TOOL_NAMES: readonly ExternalAgentMcpToolName[] = EXTERNAL_AGENT_MCP_TOOLS.map((t) => t.name);
-void (EXTERNAL_AGENT_MCP_TOOL_NAMES satisfies readonly ExternalAgentMcpToolName[]);
 
 export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<ExternalAgentMcpServer> {
   if (!validBaseScope(o)) return Promise.reject(new Error("Invalid external agent MCP scope"));
-  const tools = EXT_SPECS.filter(([g]) =>
-    g === "core" || (g === "collab" && Boolean(o.allowSubagents)) ||
-    (g === "bmem" && Boolean(o.memoryEnabled)) ||
-    (g === "mem" && Boolean(o.memoryEnabled) && o.memoryMode !== "builtin") ||
-    (g === "conn" && Boolean(o.hasConnections)),
-  ).map(([, d]) => d);
+  const allowSet = o.enabledTools !== undefined ? new Set(o.enabledTools) : undefined;
+  const tools = EXT_SPECS.filter(([g, d]) => {
+    if (allowSet && !allowSet.has(d.name)) return false;
+    if (g === "core") return true;
+    if (g === "collab") return Boolean(o.allowSubagents);
+    if (g === "bmem") return allowSet ? o.memoryEnabled !== false : Boolean(o.memoryEnabled);
+    if (g === "mem") return (allowSet ? o.memoryEnabled !== false : Boolean(o.memoryEnabled)) && o.memoryMode !== "builtin";
+    if (g === "conn") return allowSet ? o.hasConnections !== false : Boolean(o.hasConnections);
+    if (g === "browser") return allowSet ? o.browserPoolEnabled !== false : Boolean(o.browserPoolEnabled);
+    if (g === "desktop") return allowSet ? o.desktopEnabled !== false : Boolean(o.desktopEnabled);
+    if (g === "android") return allowSet ? o.androidAvailable !== false : Boolean(o.androidAvailable);
+    return Boolean(allowSet);
+  }).map(([, d]) => d);
   const byName = new Map(tools.map((d) => [d.name as string, d]));
+  const hasAny = (...names: string[]) => names.some((n) => byName.has(n));
   const instructions = [
-    "Use kulo_task_context and kulo_task_report for task metadata and reports.",
-    o.allowSubagents ? "Use kulo_agents/kulo_request_collaboration/kulo_child_task when needed." : "",
-    o.memoryEnabled ? "Use kulo_memory_* for shared project memory." : "",
-    o.hasConnections ? "Use kulo_connections/kulo_connection_use for external connections." : "",
+    hasAny("kulo_task_context", "kulo_task_report") ? "Use kulo_task_context and kulo_task_report for task metadata and reports." : "",
+    hasAny("kulo_agents", "kulo_request_collaboration", "kulo_child_task", "kulo_collab_call") ? "Use kulo_agents/kulo_request_collaboration/kulo_child_task/kulo_collab_call when needed." : "",
+    hasAny("kulo_memory_recall", "kulo_memory_ingest") ? "Use kulo_memory_* for shared project memory." : "",
+    hasAny("kulo_connections", "kulo_connection_use") ? "Use kulo_connections/kulo_connection_use for external connections." : "",
+    hasAny("kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary")
+      ? `Additional enabled tools: ${tools.filter((t) => ["kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary"].includes(t.name)).map((t) => t.name).join(", ")}.` : "",
   ].filter(Boolean).join(" ");
   return startLoopbackMcp({
-    serverName: "kulo-task", label: "task", instructions, tools, redact: o.redact, requestTimeoutMs: 30_000,
+    serverName: "kulo-task", label: "task", instructions: instructions || "No task tools enabled.", tools, redact: o.redact, requestTimeoutMs: 30_000,
     validateArgs: (name, args): args is Record<string, unknown> => {
       const def = byName.get(name);
-      return Boolean(def && validBySchema(args, def.inputSchema, false));
+      if (!def || !isObj(args) || !validBySchema(args, def.inputSchema, false)) return false;
+      if (!validateSharedToolSemantics(name, args)) return false;
+      if (name === "kulo_living_summary") return args.action === "read" || nonBlank(args.summary);
+      if (name === "kulo_collab_call") return nonBlank(args.request_id) && nonBlank(args.agent_id) && nonBlank(args.goal);
+      return true;
     },
     invoke: (name, args) => o.handler({
       runId: o.runId, taskId: o.taskId, runEpoch: o.runEpoch, cwd: o.cwd, allowSubagents: o.allowSubagents, name, args,
@@ -232,25 +380,36 @@ export interface MainBrainMcpInvocation extends MainBrainMcpScope {
 }
 export interface MainBrainMcpOptions extends MainBrainMcpScope {
   handler: (inv: MainBrainMcpInvocation) => Promise<unknown>; redact?: (t: string) => string;
+  enabledTools?: readonly string[];
 }
 export type MainBrainMcpServer = LoopbackMcpServer<typeof MAIN_BRAIN_MCP_SERVER_NAME>;
 
-export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] = [
-  T("kulo_memory", "Recall/retain personal memory or search conversation history.", O({
+const LIFE_ACTIONS = [
+  "health_status", "health_summary", "health_trends", "health_sleep", "health_sleep_stages", "health_workouts",
+  "health_workout_detail", "health_timeseries", "health_profile_get", "health_baselines", "health_digest",
+  "health_training_logs", "health_profile_update", "health_log_training", "health_update_training",
+  "health_fuse_workout", "health_sync_training",
+  "ha_status", "ha_entities", "ha_call_service", "ha_propose_action", "ha_list_automations",
+  "ha_get_automation", "ha_get_traces", "ha_get_history", "ha_propose_automation",
+  "ha_propose_delete_automation", "ha_restore_automation", "ha_announce", "expression_set",
+] as const;
+
+const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
+  kulo_memory: T("kulo_memory", "Recall/retain personal memory or search conversation history.", O({
     action: E(["recall", "retain", "history_search"]), query: S(3000), content: S(16_000), budget: E(["low", "mid", "high"]),
   }, ["action"]), false),
-  T("kulo_dispatch", "Dispatch device/code/file/terminal task to an agent (supports delayed/repeating schedules).", O({
+  kulo_dispatch: T("kulo_dispatch", "Dispatch device/code/file/terminal task to an agent (supports delayed/repeating schedules).", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
-    project_id: S(120), agent: S(120), read_only: { type: "boolean" }, scope: S(4000),
+    project_id: S(120), agent: S(120), read_only: B(), scope: S(4000),
     acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000),
   }, ["goal"]), false),
-  T("kulo_tasks", "Inspect, steer, stop background tasks, or decide pending external permissions and host actions.", O({
+  kulo_tasks: T("kulo_tasks", "Inspect, steer, stop background tasks, or decide pending external permissions and host actions.", O({
     action: E(["status", "inspect", "steer", "stop", "approve_permission", "decide_host_action"]),
-    task_id: S(120), reason: S(500), text: S(8000), interrupt: { type: "boolean" },
+    task_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
     permission_id: S(200), run_epoch: I(1, 10_000), mode: E(["decide", "ask_user"]), choice_id: S(200),
     request_id: S(200), decision: E(["approve", "deny", "ask_user"]),
   }, ["action"]), false),
-  T("kulo_messages", "Read notification digests/events, Feishu/Lark direct bridge, Spark Mail, or propose L2 reply/draft cards.", O({
+  kulo_messages: T("kulo_messages", "Read notification digests/events, Feishu/Lark direct bridge, Spark Mail, or propose L2 reply/draft cards.", O({
     action: E([
       "digests", "event_read", "lark_status", "lark_sync", "lark_chats", "lark_read", "lark_search",
       "lark_propose_reply", "spark_status", "spark_emails", "spark_search", "spark_thread", "spark_events",
@@ -258,28 +417,63 @@ export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
     ]),
     query: S(500), app: S(120), hours: I(1, 336), limit: I(1, 50), event_ids: A(S(160), 10),
     profile: S(120), chat_id: S(160), text: S(4000), title: S(120),
-    env_id: S(120), thread_id: S(200), folder: S(120), unread: { type: "boolean" },
+    env_id: S(120), thread_id: S(200), folder: S(120), unread: B(),
     from: S(200), to: S(200), subject: S(240), body: S(8000),
   }, ["action"]), false),
-  T("kulo_schedule", "Manage native recurring check-ins (daily/weekly/interval/cron), watch rules, and quiet hours.", O({
+  kulo_schedule: T("kulo_schedule", "Manage native recurring check-ins (daily/weekly/interval/cron), watch rules, and quiet hours.", O({
     action: E([
       "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete",
       "watch_list", "watch_create", "watch_update", "watch_pause", "watch_resume", "watch_delete", "set_quiet_hours",
     ]),
-    checkin_id: S(120), domain: E(["general", "health"]), current_topic_only: { type: "boolean" },
-    title: S(120), instruction: S(1000), enabled: { type: "boolean" },
+    checkin_id: S(120), domain: E(["general", "health"]), current_topic_only: B(),
+    title: S(120), instruction: S(1000), enabled: B(),
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7), every_seconds: I(1800, 2_592_000), cron_expr: S(120),
     rule_id: S(120), label: S(120), mode: E(["once", "continuous"]),
     apps: A(S(120)), senders: A(S(120)), keywords: A(S(120)), chat_ids: A(S(160)),
-    condition: S(500), bind_current_topic: { type: "boolean" }, expires_in_hours: I(0, 2160),
-    quiet_enabled: { type: "boolean" }, quiet_start: S(16), quiet_end: S(16),
-    quiet_timezone: S(128), allow_watch_rules: { type: "boolean" },
+    condition: S(500), bind_current_topic: B(), expires_in_hours: I(0, 2160),
+    quiet_enabled: B(), quiet_start: S(16), quiet_end: S(16),
+    quiet_timezone: S(128), allow_watch_rules: B(),
   }, ["action"]), false),
-];
-void (MAIN_BRAIN_MCP_TOOL_NAMES satisfies readonly MainBrainMcpToolName[]);
+  kulo_life: T("kulo_life", "Query or update Apple Health, Home Assistant smart home controls, and agent expression.", O({
+    action: E(LIFE_ACTIONS), date: S(16), from_date: S(16), to_date: S(16), days: I(1, 365),
+    metric: S(64), activity_type: S(128), workout_id: S(128), limit: I(1, 50),
+    domain: S(64), service: S(64), entity_id: S(256), entity_ids: A(S(256), 32), area: S(120),
+    query: S(500), hours: I(1, 336), text: S(4000), speaker_entity_id: S(256),
+    config_id: S(128), backup_id: S(128), title: S(200), preview: S(500),
+    face: E(["idle", "thinking", "working", "happy", "waiting", "error", "auto"]),
+    idempotency_key: S(128), params_json: S(65_536),
+  }, ["action"]), false),
+  kulo_browser: makeBrowserTool(),
+  kulo_desktop: makeDesktopTool(),
+  kulo_android: makeAndroidTool(),
+  kulo_skill: makeSkillTool(["list", "read", "materialize", "import", "enable", "disable", "update", "rollback", "remove"]),
+  kulo_connections: T("kulo_connections", "List saved connections, invoke authorized actions, decide worker requests, grant access, or update metadata.", O({
+    action: E(["list", "use", "decide", "grant", "describe"]),
+    connection_id: S(256), operation: E(["ssh", "http", "app", "mcp", "information"]),
+    command: S(32_000), timeout_ms: I(1000, 600_000), path: S(4096), method: E(HTTP_METHODS),
+    body: S(64_000, 0), content_type: S(256), sub_action: S(64), params_json: S(65_536),
+    request_id: S(120), decision: E(["approve", "reject"]),
+    ticket_id: S(120), connection_ids: A(S(256), 32),
+    expected_revision: I(1, 1_000_000_000), category: E(["credential", "information"]),
+    name: S(120), type_label: S(120), instructions: S(8000),
+  }, []), false),
+  kulo_web: makeWebTool(),
+  kulo_present: T("kulo_present", "Present rich UI cards, inline diagrams, media assets, spoken TTS, or image/video generation.", O({
+    action: E(["ui_show", "ui_update", "diagram", "publish_asset", "inspect_asset", "synthesize_speech", "generate_image", "generate_video", "media_status"]),
+    title: S(240), card_id: S(128), revision: I(1, 1_000_000_000), spec_json: S(65_536),
+    actions: A(O({ id: S(64), label: S(120), kind: E(["submit", "cancel"]), fields_json: S(16_384) }, ["id", "label", "kind"]), 12),
+    svg: S(120_000), fallback_text: S(8000), caption: S(500), motion: E(["none", "reveal", "step"]),
+    allow_geometry_warnings: B(), asset_id: S(200), ticket_id: S(120), path: S(4096),
+    name: S(240), mime_type: S(120), offset: I(0, 10_000_000), limit: I(1, 24_000),
+    text: S(16_000), operation_id: S(128), prompt: S(16_000), capability_id: S(128),
+    job_id: S(128), aspect_ratio: S(32), format: E(["png", "jpeg", "webp", "gif", "svg", "mp4"]),
+    duration_seconds: I(1, 60), count: I(1, 10),
+  }, ["action"]), false),
+};
+export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
+  MAIN_BRAIN_MCP_TOOL_NAMES.map((name) => MAIN_BRAIN_SPEC_MAP[name]);
 
-const nonBlank = (v: unknown) => typeof v === "string" && v.trim().length > 0;
 export function validateMainBrainToolArguments(name: string, value: unknown): value is Record<string, unknown> {
   const def = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === name);
   if (!def || !isObj(value) || !validBySchema(value, def.inputSchema, true)) return false;
@@ -312,18 +506,61 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
     if (act === "watch_update" || act === "watch_pause" || act === "watch_resume" || act === "watch_delete") return nonBlank(value.rule_id);
     return true;
   }
-  return false;
+  if (name === "kulo_life") {
+    if (value.params_json !== undefined && !isJsonObjectString(value.params_json)) return false;
+    const act = value.action;
+    if (act === "health_workout_detail") return nonBlank(value.workout_id);
+    if (act === "ha_get_automation" || act === "ha_get_traces" || act === "ha_propose_delete_automation") return nonBlank(value.config_id);
+    if (act === "ha_get_history") return Array.isArray(value.entity_ids) && value.entity_ids.length > 0;
+    if (act === "ha_announce") return nonBlank(value.text);
+    if (act === "ha_call_service" || act === "ha_propose_action") return nonBlank(value.domain) && nonBlank(value.service);
+    if (act === "ha_propose_automation" || act === "health_profile_update" || act === "health_log_training" || act === "health_update_training") {
+      return nonBlank(value.params_json);
+    }
+    if (act === "expression_set") return nonBlank(value.face);
+    return true;
+  }
+  if (name === "kulo_connections") {
+    const act = value.action ?? "list";
+    if (act === "list") return true;
+    if (act === "decide") return nonBlank(value.request_id) && (value.decision === "approve" || value.decision === "reject");
+    if (act === "grant") return nonBlank(value.ticket_id) && Array.isArray(value.connection_ids) && value.connection_ids.length > 0;
+    if (act === "describe") return nonBlank(value.connection_id) && typeof value.expected_revision === "number";
+    if (act !== "use" || !nonBlank(value.connection_id) || !nonBlank(value.operation)) return false;
+    if (value.params_json !== undefined && !isJsonObjectString(value.params_json)) return false;
+    if (value.operation === "ssh") return nonBlank(value.command);
+    if (value.operation === "http") return nonBlank(value.path);
+    if (value.operation === "information") return value.sub_action === undefined || value.sub_action === "read";
+    return nonBlank(value.sub_action);
+  }
+  if (name === "kulo_present") {
+    const act = value.action;
+    if (act === "ui_show") return nonBlank(value.title) && isJsonObjectString(value.spec_json);
+    if (act === "ui_update") return nonBlank(value.card_id) && typeof value.revision === "number" && nonBlank(value.title) && isJsonObjectString(value.spec_json);
+    if (act === "diagram") return nonBlank(value.title) && nonBlank(value.svg) && nonBlank(value.fallback_text);
+    if (act === "publish_asset" || act === "inspect_asset") return nonBlank(value.asset_id) || nonBlank(value.path);
+    if (act === "synthesize_speech") return nonBlank(value.text);
+    if (act === "generate_image" || act === "generate_video") return nonBlank(value.operation_id) && nonBlank(value.prompt);
+    return act === "media_status";
+  }
+  return validateSharedToolSemantics(name, value);
 }
 
 export function startMainBrainMcp(o: MainBrainMcpOptions): Promise<MainBrainMcpServer> {
   if (!validBaseScope(o) || !Number.isSafeInteger(o.conversationId) || o.conversationId < 0 || !o.turnToken) {
     return Promise.reject(new Error("Invalid main-brain MCP scope"));
   }
+  const allowSet = o.enabledTools !== undefined ? new Set(o.enabledTools) : undefined;
+  const tools = allowSet ? MAIN_BRAIN_MCP_TOOLS.filter((t) => allowSet.has(t.name)) : MAIN_BRAIN_MCP_TOOLS;
+  const enabledNames = new Set<string>(tools.map((t) => t.name));
   return startLoopbackMcp({
     serverName: MAIN_BRAIN_MCP_SERVER_NAME, label: "main-brain",
-    instructions: "Kulo main-brain controls: kulo_memory, kulo_dispatch, kulo_tasks, kulo_messages, kulo_schedule.",
-    tools: MAIN_BRAIN_MCP_TOOLS, redact: o.redact, requestTimeoutMs: 45_000,
-    validateArgs: validateMainBrainToolArguments,
+    instructions: tools.length
+      ? `Kulo main-brain controls: ${tools.map((t) => t.name).join(", ")}.`
+      : "Kulo main-brain controls: none enabled.",
+    tools, redact: o.redact, requestTimeoutMs: 45_000,
+    validateArgs: (name, args): args is Record<string, unknown> =>
+      enabledNames.has(name) && validateMainBrainToolArguments(name, args),
     invoke: (name, args) => o.handler({
       scopeKind: "main", runId: o.runId, taskId: o.taskId, runEpoch: o.runEpoch, cwd: o.cwd,
       allowSubagents: false, conversationId: o.conversationId, turnToken: o.turnToken,
