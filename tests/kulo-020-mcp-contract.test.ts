@@ -1,0 +1,678 @@
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import {
+  EnvManager, isValidExternalStreamDelta,
+  type ExternalAgentToolHandler, type MainBrainToolHandler,
+} from "@kulo/env";
+import { arbitrateCapabilities, type KuloHub } from "@kulo/hub";
+import {
+  CapabilityKernelError, createCapabilityKernel,
+} from "../packages/hub/src/capability-kernel.js";
+import {
+  createMainBrainMcpDispatcher, MAIN_BRAIN_MCP_RESULT_MAX_BYTES, MainBrainMcpDispatchError,
+} from "../packages/hub/src/main-brain-wiring.js";
+import {
+  defaultRolePresets, EXTERNAL_AGENT_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES,
+  mainBrainPostureForKind, parseMainBrainProviderId,
+  type CapabilityArbitrationInput, type EnvNodeDescriptor, type ExternalAgentKind,
+  type ExternalAgentStreamDelta, type TicketRecord,
+} from "@kulo/protocol";
+import { startExternalAgentMcp, startMainBrainMcp } from "../packages/env/src/loopback-mcp-server.js";
+import {
+  dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
+  type MainBrainToolArgHelpers,
+} from "../packages/hub/src/main-brain-tools.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { callMcpJsonRpc } from "./helpers/acp-harness.js";
+import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { createHubFixture, setExecutionTrustMode, textTurn } from "./helpers/hub-harness.js";
+import { registerCleanup, TINY_PNG, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
+
+const j = path.join;
+const OK_SVG = '<svg viewBox="0 0 240 120"><rect x="10" y="10" width="80" height="40"/><text x="20" y="35">Hub</text><rect x="140" y="10" width="80" height="40"/><text x="150" y="35">MCP</text><line x1="90" y1="30" x2="140" y2="30"/></svg>';
+const UI_SPEC = JSON.stringify({
+  root: "card",
+  elements: {
+    card: { type: "Card", props: { title: "Review" }, children: ["note"] },
+    note: { type: "TextField", props: { field: "note", label: "Note" } },
+  },
+});
+
+function mcpClient(url: string, auth: string) {
+  let seq = 1;
+  const rpc = (method: string, params?: unknown) =>
+    callMcpJsonRpc(url, auth, { jsonrpc: "2.0", id: seq++, method, ...(params ? { params } : {}) });
+  const call = async (name: string, args: unknown = {}) => {
+    const res = await rpc("tools/call", { name, arguments: args });
+    const body = res.body as { result?: { isError?: boolean; content?: Array<{ text: string }> }; error?: { code: number; message: string } };
+    const text = body.result?.content?.[0]?.text ?? "";
+    let json: any;
+    try { json = text ? JSON.parse(text) : undefined; } catch { json = undefined; }
+    return { status: res.status, body, result: body.result, error: body.error, isError: Boolean(body.result?.isError), text, json };
+  };
+  return { rpc, call, list: async () => ((await rpc("tools/list")).body.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name) };
+}
+
+function captureHandlers() {
+  let mb: MainBrainToolHandler | undefined;
+  let ext: ExternalAgentToolHandler | undefined;
+  const oMb = EnvManager.prototype.setMainBrainToolHandler;
+  const oExt = EnvManager.prototype.setExternalAgentToolHandler;
+  vi.spyOn(EnvManager.prototype, "setMainBrainToolHandler").mockImplementation(function (this: EnvManager, h) {
+    if (h) mb = h;
+    oMb.call(this, h);
+  });
+  vi.spyOn(EnvManager.prototype, "setExternalAgentToolHandler").mockImplementation(function (this: EnvManager, h) {
+    if (h) ext = h;
+    oExt.call(this, h);
+  });
+  return { getMb: () => mb!, getExt: () => ext! };
+}
+
+function makeFakeDevices(dir: string): EnvNodeDescriptor[] {
+  return [
+    makeEnvDescriptor({ id: "local", name: "HubMac", platform: "darwin", rootDir: dir, capabilities: ["agent-browser", "agent-desktop", "external-agents"] }),
+    makeEnvDescriptor({
+      id: "phone-1", name: "Pixel 9", platform: "android", executionKind: "native-device", rootDir: "",
+      capabilities: ["android-device"], android: { enabled: true, paused: false, grants: ["tap", "screen"] } as never,
+    }),
+    makeEnvDescriptor({
+      id: "phone-2", name: "Galaxy S25", platform: "android", executionKind: "native-device", rootDir: "",
+      capabilities: ["android-device"], android: { enabled: true, paused: false, grants: ["tap", "screen"] } as never,
+    }),
+  ];
+}
+
+async function seedProjectAndTicket(hub: KuloHub, opts: {
+  id: string; convId: number; projectId?: string; readOnly?: boolean; envId?: string;
+  androidDeviceIds?: string[]; connectionIds?: string[]; allowSubagents?: boolean;
+  collabDepth?: number; collabAncestors?: string[]; role?: string; kind?: ExternalAgentKind;
+}) {
+  const ws = useTempDir(`kulo-ws-${opts.id}-`);
+  const scratch = useTempDir(`kulo-scr-${opts.id}-`);
+  const runId = `run-${opts.id}`;
+  await hub.harness.commit(async (tx) => {
+    const st = await tx.doc(KuloStateDoc);
+    st.tickets[opts.id] = JSON.parse(JSON.stringify({
+      id: opts.id, commandId: `cmd-${opts.id}`, title: `Ticket ${opts.id}`, goal: "Verify MCP contract",
+      scope: ws, role: opts.role ?? (opts.readOnly ? "scout" : "coder"), status: "running",
+      envId: opts.envId ?? "local", workspaceDir: ws, scratchDir: scratch, projectId: opts.projectId,
+      workerConversationId: opts.convId, originConversationId: 1, originTopicId: "root",
+      runEpoch: 1, readOnly: opts.readOnly, createdAt: 1, updatedAt: 1,
+      ...(opts.androidDeviceIds ? { androidDeviceIds: opts.androidDeviceIds, executionDomain: "android" as const } : {}),
+      ...(opts.connectionIds ? { connectionIds: opts.connectionIds, connectionRevisions: Object.fromEntries(opts.connectionIds.map((c) => [c, 1])) } : {}),
+      ...(opts.collabDepth !== undefined ? { collabDepth: opts.collabDepth } : {}),
+      ...(opts.collabAncestors ? { collabAncestors: opts.collabAncestors } : {}),
+      externalExecution: {
+        runId, binding: { kind: opts.kind ?? "acp", envId: opts.envId ?? "local", verifiedAt: 1 },
+        allowSubagents: Boolean(opts.allowSubagents), children: {},
+      },
+    }));
+  }, BG);
+  return { ws, scratch, runId };
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
+  it("1. Main Brain MCP end-to-end: exercises all 13 MAIN_BRAIN_MCP_TOOL_NAMES through HTTP -> MainBrainWiring -> CapabilityKernel -> HubCapabilitiesWiring", async () => {
+    const cap = captureHandlers();
+    const fix = await createHubFixture({
+      prefix: "kulo-mb-contract-", enableLocalEnv: true,
+      config: { executionTrustMode: "sandboxed" },
+      respond: () => textTurn("ok"),
+    });
+    const { hub, dir } = fix;
+    hub._rt.androidHubId = "hub-contract-1";
+    const devs = makeFakeDevices(dir);
+    vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => structuredClone(devs));
+    vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => devs.find((d) => d.id === id));
+    vi.spyOn(hub.envManager, "pickDefaultWorkerEnvId").mockReturnValue("local");
+    vi.spyOn(hub.envManager, "pickDefaultEnvId").mockReturnValue("local");
+
+    await setExecutionTrustMode(hub, "sandboxed");
+    await hub.configureComputerUse({
+      browserEnabled: true, desktopEnabled: true,
+      expectedRevision: (await hub.capabilities.snapshot()).revision, commandId: "cu-1",
+    });
+    await hub.memoryRuntime.builtinMemory.setEnabled(true, (await hub.memoryRuntime.builtinMemory.getStateView()).revision);
+    await hub.harness.commit(async (tx) => {
+      const s = await tx.doc(KuloSettingsDoc);
+      s.externalClients = {
+        "antigravity:local": {
+          id: "antigravity:local", kind: "antigravity", envId: "local", executable: process.execPath,
+          models: [{ id: "gemini-4-neon", name: "Neon", isDefault: true }], verifiedAt: 1, updatedAt: 1,
+        },
+      };
+      s.model.mainBrain = { provider: "acp:antigravity", modelId: "gemini-4-neon", thinkingLevel: "medium" };
+    }, BG);
+    await hub._applyLiveSettings((await hub.harness.snapshot(KuloSettingsDoc, BG))!, BG);
+
+    const skillSrc = useTempDir("kulo-skill-src-");
+    writeFile(j(skillSrc, "SKILL.md"), "---\nname: contract-skill\ndescription: Contract\n---\nBody\n");
+    const mbSkills = await hub.skills.manage({ action: "import", source: skillSrc, audiences: ["chat", "worker"], commandId: "imp-1" });
+    const mbSkillId = mbSkills.skills.find((s) => s.name === "contract-skill")!.id;
+
+    const proj = await hub.projects.create({ name: "ContractProj", deviceId: "local", workspaceDir: useTempDir("kulo-proj-"), commandId: "proj-c1" }, BG);
+    const searchSpy = vi.spyOn(hub.search, "search").mockResolvedValue({ results: [{ title: "Kulo", url: "https://example.com", snippet: "ok" }] } as never);
+    const fetchSpy = vi.spyOn(hub.search, "fetch").mockResolvedValue({ url: "https://example.com", status: 200, text: "hello web" } as never);
+    const cuSpy = vi.spyOn(hub.envManager, "requestComputerUse").mockResolvedValue({ ok: true, tool: "browser", action: "status", data: { url: "https://example.com" } });
+    const andSpy = vi.spyOn(hub.envManager, "requestAndroid").mockResolvedValue({ status: "completed", data: { ok: true } } as never);
+    const voiceSpy = vi.spyOn(hub.voice, "synthesize").mockResolvedValue({ bytes: Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=", "base64"), mimeType: "audio/wav" });
+    vi.spyOn(hub.voice, "snapshot").mockResolvedValue({ tts: { enabled: true, hasCredential: true } } as never);
+    const mediaCreateSpy = vi.spyOn(hub.mediaJobs, "create").mockResolvedValue({ id: "mj-1", kind: "image", status: "queued", source: { conversationId: 1, topicId: "root" } } as never);
+    const mediaGetSpy = vi.spyOn(hub.mediaJobs, "get").mockImplementation(async (id) => ({
+      id, kind: "image", status: "completed",
+      source: { conversationId: id === "mj-other" ? 999 : 1, topicId: "root" },
+    } as never));
+    vi.spyOn(hub.mediaJobs, "list").mockResolvedValue([{ id: "mj-1", status: "queued", source: { conversationId: 1, topicId: "root" } }] as never);
+    vi.spyOn(hub.appleHealth, "isDegraded").mockReturnValue(false);
+    vi.spyOn(hub.appleHealth, "getConfig").mockReturnValue({ enabled: true, aiAccessEnabled: true } as never);
+    vi.spyOn(hub.appleHealth, "getStatus").mockReturnValue({ enabled: true, metrics: 3 } as never);
+    vi.spyOn(hub.appleHealth, "getDigest").mockReturnValue({ date: "2026-12-09", steps: 8200 } as never);
+    vi.spyOn(hub.appleHealth, "query").mockReturnValue({ ok: true, items: [] } as never);
+    vi.spyOn(hub.larkConnector, "status").mockResolvedValue({ enabled: true, profiles: [] } as never);
+    vi.spyOn(hub.larkConnector, "listChats").mockResolvedValue({ chats: [{ chatId: "oc_1", name: "Core" }] } as never);
+    vi.spyOn(hub.sparkMail, "status").mockResolvedValue({ enabled: true, envId: "local", envName: "HubMac" } as never);
+    vi.spyOn(hub.sparkMail, "invokeRead").mockResolvedValue({ ok: true, emails: [{ id: "m-1", subject: "Hi" }] } as never);
+
+    const bridge = hub._rt.connectionsBridge;
+    const connListSpy = vi.spyOn(bridge, "list").mockResolvedValue({ connections: [], grantedConnectionIds: [], requests: [] } as never);
+    const connDescSpy = vi.spyOn(bridge, "describe").mockResolvedValue({ id: "conn-1", revision: 2, name: "Prod" } as never);
+    const connDecideSpy = vi.spyOn(bridge, "decide").mockResolvedValue({ id: "req-1", status: "approved" } as never);
+    const connGrantSpy = vi.spyOn(bridge, "grant").mockResolvedValue({ ticketId: "T-CONN", connectionIds: ["conn-1"] } as never);
+    const connUseSpy = vi.spyOn(bridge, "use").mockResolvedValue({ kind: "mcp", output: "ok" } as never);
+
+    let turnToken = "";
+    let permTaskId = "";
+    const respondReqs: unknown[] = [];
+    let releaseRun!: () => void;
+    const runHold = new Promise<void>((r) => void (releaseRun = r));
+    registerCleanup(() => releaseRun());
+    vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (_envId, req) => {
+      if (req.operation === "run" && req.mainBrain) {
+        turnToken = req.mainBrain.turnToken;
+        return {
+          type: "run",
+          run: { id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: "antigravity", state: "running", text: "", events: [], permissions: [], nextSequence: 1, quiescent: false },
+        };
+      }
+      if (req.operation === "respond") {
+        respondReqs.push(req);
+        return {
+          type: "run",
+          run: { id: req.runId, taskId: permTaskId, runEpoch: 1, kind: "codex", state: "running", text: "", events: [], permissions: [], nextSequence: 2, quiescent: false },
+        };
+      }
+      if (req.operation === "inspect" && req.runId.startsWith("mb-")) await runHold;
+      const st = req.operation === "cancel" || req.operation === "close" ? "cancelled" : req.operation === "run" ? "running" : "completed";
+      return {
+        type: "run",
+        run: {
+          id: req.operation === "run" ? req.requestId : req.runId,
+          taskId: req.operation === "run" ? req.taskId : "main-brain-conv-1",
+          runEpoch: 1, kind: "antigravity", state: st, text: st === "completed" ? "Done" : "",
+          events: [], permissions: [], nextSequence: 2, quiescent: req.operation !== "run",
+        },
+      };
+    });
+
+    const msgPromise = hub.sendUserMessage("Run full capability audit", {}, BG);
+    await waitFor(() => turnToken.length > 0);
+    const mbMcp = await startMainBrainMcp({
+      runId: "r-mb", taskId: "main-brain-conv-1", runEpoch: 1, cwd: dir, conversationId: 1, turnToken,
+      handler: (inv) => cap.getMb()({ ...inv, envId: "local" }),
+    });
+    registerCleanup(() => mbMcp.close());
+    const cli = mcpClient(mbMcp.server.url, mbMcp.server.headers[0]!.value);
+    expect(await cli.list()).toEqual([...MAIN_BRAIN_MCP_TOOL_NAMES]);
+
+    // Unknown aliases (kulo_history / kulo_task) must not exist
+    expect((await cli.call("kulo_history", { query: "x" })).error?.code).toBe(-32602);
+    expect((await cli.call("kulo_task", { action: "status" })).error?.code).toBe(-32602);
+
+    // 1. kulo_memory (retain, recall, history_search, secret block)
+    expect((await cli.call("kulo_memory", { action: "retain", content: "User prefers dark mode" })).isError).toBe(false);
+    expect((await cli.call("kulo_memory", { action: "retain", content: "Bearer sk-ant-api03-1234567890abcdef1234567890" })).isError).toBe(true);
+    expect((await cli.call("kulo_memory", { action: "recall", query: "dark mode", budget: "low" })).json.engine).toBe("builtin");
+    expect((await cli.call("kulo_memory", { action: "history_search", query: "capability" })).isError).toBe(false);
+
+    // 2. kulo_dispatch + 3. kulo_tasks
+    const disp = await cli.call("kulo_dispatch", {
+      goal: "Inspect codebase", project_id: proj.id, read_only: true, target_scope: "hub_local",
+      scope: "packages/hub", acceptance: "report",
+    });
+    expect(disp.isError).toBe(false);
+    const tid = disp.json.ticket.id as string;
+    expect((await cli.call("kulo_tasks", { action: "status", task_id: tid })).json.tickets).toHaveLength(1);
+    expect((await cli.call("kulo_tasks", { action: "inspect", task_id: tid })).isError).toBe(false);
+    const steerSpy = vi.spyOn(hub._rt.ticketControl, "steerTicket").mockResolvedValue(disp.json.ticket);
+    expect((await cli.call("kulo_tasks", { action: "steer", task_id: tid, text: "Check tests" })).isError).toBe(false);
+    expect(steerSpy).toHaveBeenCalled();
+    const stopSpy = vi.spyOn(hub._rt.ticketControl, "stopTicket").mockResolvedValue(disp.json.ticket);
+    expect((await cli.call("kulo_tasks", { action: "stop", task_id: tid, reason: "done" })).isError).toBe(false);
+    expect(stopSpy).toHaveBeenCalled();
+    permTaskId = tid;
+    await hub.harness.commit(async (tx) => {
+      const tk = (await tx.doc(KuloStateDoc)).tickets[tid];
+      if (!tk) throw new Error(`missing ticket ${tid}`);
+      tk.status = "running";
+      delete tk.waiting;
+      tk.runEpoch = 1;
+      tk.externalExecution = {
+        runId: "r-perm",
+        binding: { kind: "codex", envId: "local", verifiedAt: 1 },
+        pendingPermissions: [{ id: "p-1", title: "Allow?", choices: [{ id: "c-1", label: "Yes" }] }],
+      };
+    }, BG);
+    expect((await cli.call("kulo_tasks", { action: "approve_permission", task_id: tid, permission_id: "p-1", run_epoch: 1, mode: "decide", choice_id: "c-1" })).isError).toBe(false);
+    expect(respondReqs.length).toBeGreaterThan(0);
+    const hostDecideSpy = vi.spyOn(hub._rt.hostActions, "decide").mockResolvedValue({ ok: true } as never);
+    expect((await cli.call("kulo_tasks", { action: "decide_host_action", request_id: "h-1", decision: "approve" })).isError).toBe(false);
+    expect(hostDecideSpy).toHaveBeenCalled();
+
+    // 4. kulo_messages
+    expect((await cli.call("kulo_messages", { action: "digests", hours: 24, limit: 5 })).json.untrustedData).toBe(true);
+    expect((await cli.call("kulo_messages", { action: "lark_chats" })).json.untrustedData).toBe(true);
+    expect((await cli.call("kulo_messages", { action: "lark_propose_reply", chat_id: "oc_1", text: "Roger" })).json.proposed).toBe(true);
+    expect((await cli.call("kulo_messages", { action: "spark_emails" })).json.untrustedData).toBe(true);
+    expect((await cli.call("kulo_messages", { action: "spark_propose_draft", to: "a@b.c", subject: "Re", body: "Draft" })).json.proposed).toBe(true);
+
+    // 5. kulo_schedule (checkins + quiet_hours + watch + bad schedule_kind)
+    const chk = await cli.call("kulo_schedule", {
+      action: "checkin_create", title: "Standup", instruction: "Summarize", schedule_kind: "daily", hour: 9, minute: 30,
+    });
+    expect(chk.isError).toBe(false);
+    const chkId = chk.json.checkin.id as string;
+    expect((await cli.call("kulo_schedule", { action: "checkin_pause", checkin_id: chkId })).isError).toBe(false);
+    expect((await cli.call("kulo_schedule", { action: "checkin_resume", checkin_id: chkId })).isError).toBe(false);
+    expect((await cli.call("kulo_schedule", { action: "checkin_delete", checkin_id: chkId })).json.deleted).toBe(true);
+    expect((await cli.call("kulo_schedule", { action: "set_quiet_hours", quiet_enabled: true, quiet_start: "23:00", quiet_end: "07:00" })).isError).toBe(false);
+    const wr = await cli.call("kulo_schedule", { action: "watch_create", label: "VIP", mode: "continuous", keywords: ["urgent"] });
+    expect(wr.isError).toBe(false);
+    expect((await cli.call("kulo_schedule", { action: "watch_delete", rule_id: wr.json.rule.id })).json.deleted).toBe(true);
+    expect((await cli.call("kulo_schedule", { action: "checkin_create", title: "Bad", instruction: "x", schedule_kind: "cron" })).isError).toBe(true);
+
+    // 6. kulo_life (marks privateHealth + expression_set + rejects unknown)
+    expect((await cli.call("kulo_life", { action: "health_status" })).json.enabled).toBe(true);
+    expect((await cli.call("kulo_life", { action: "health_digest", date: "2026-12-09" })).json.steps).toBe(8200);
+    expect((await cli.call("kulo_life", { action: "health_summary", days: 7 })).json.ok).toBe(true);
+    expect((await cli.call("kulo_life", { action: "ha_status" })).json.ok).toBe(true);
+    expect((await cli.call("kulo_life", { action: "expression_set", face: "happy" })).json.face).toBe("happy");
+    expect((await cli.call("kulo_life", { action: "bogus_life_action" })).error?.code).toBe(-32602);
+
+    // 7. kulo_browser, kulo_desktop, kulo_android, kulo_skill, kulo_web
+    expect((await cli.call("kulo_browser", { action: "open", url: "https://example.com" })).json.ok).toBe(true);
+    expect((await cli.call("kulo_browser", { action: "handoff", reason: "2FA login", url: "https://example.com" })).json.status).toBe("awaiting_user_handoff");
+    expect((await cli.call("kulo_desktop", { action: "snapshot", app: "Finder" })).json.ok).toBe(true);
+    expect((await cli.call("kulo_android", { action: "list_devices" })).json).toHaveLength(2);
+    expect((await cli.call("kulo_android", { action: "tap", device_id: "phone-1", ref: "btn:1" })).json.status).toBe("completed");
+    expect(andSpy).toHaveBeenCalled();
+    expect((await cli.call("kulo_skill", { action: "read", id: mbSkillId })).json.content).toContain("Body");
+    expect((await cli.call("kulo_web", { action: "search", query: "kulo" })).json.results).toHaveLength(1);
+    expect(searchSpy).toHaveBeenCalled();
+    expect((await cli.call("kulo_web", { action: "fetch", url: "http://127.0.0.1:8080/secret" })).isError).toBe(true);
+    expect((await cli.call("kulo_web", { action: "fetch", url: "https://example.com" })).json.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalled();
+
+    // 8. kulo_connections (list, describe, grant, decide, use across all 5 operation kinds)
+    expect((await cli.call("kulo_connections", { action: "list" })).isError).toBe(false);
+    expect(connListSpy).toHaveBeenCalled();
+    await cli.call("kulo_connections", {
+      action: "describe", connection_id: "conn-1", expected_revision: 1,
+      category: "credential", name: "Prod", type_label: "API", instructions: "Use wisely",
+    });
+    expect(connDescSpy).toHaveBeenCalledWith(expect.any(Object), {
+      id: "conn-1", expectedRevision: 1, category: "credential", name: "Prod", typeLabel: "API", instructions: "Use wisely",
+    }, BG);
+    await cli.call("kulo_connections", { action: "grant", ticket_id: "T-CONN", connection_ids: ["conn-1", "conn-1"] });
+    expect(connGrantSpy).toHaveBeenCalledWith(expect.any(Object), { ticketId: "T-CONN", connectionIds: ["conn-1"] }, BG);
+    await cli.call("kulo_connections", { action: "decide", request_id: "req-1", decision: "approve" });
+    expect(connDecideSpy).toHaveBeenCalledWith(expect.any(Object), { requestId: "req-1", decision: "approve" }, BG);
+    await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "ssh", command: "uptime", timeout_ms: 5000 });
+    await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "http", path: "/v1/ping", method: "POST", body: "{}", content_type: "application/json" });
+    await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "app", sub_action: "notes.list", params_json: '{"folder":"work"}' });
+    await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "mcp", sub_action: "list_tools", params_json: '{"query":"ping","limit":5}' });
+    await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "mcp", sub_action: "call_tool", params_json: '{"tool":"ping","arguments":{"v":1}}' });
+    await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "information" });
+    expect(connUseSpy.mock.calls.map((c) => c[1])).toEqual([
+      { connectionId: "conn-1", operation: { kind: "ssh", command: "uptime", timeoutMs: 5000 } },
+      { connectionId: "conn-1", operation: { kind: "http", path: "/v1/ping", method: "POST", body: "{}", headers: { "Content-Type": "application/json" } } },
+      { connectionId: "conn-1", operation: { kind: "app", action: "notes.list", params: { folder: "work" } } },
+      { connectionId: "conn-1", operation: { kind: "mcp", action: "list_tools", query: "ping", limit: 5 } },
+      { connectionId: "conn-1", operation: { kind: "mcp", action: "call_tool", tool: "ping", arguments: { v: 1 } } },
+      { connectionId: "conn-1", operation: { kind: "information", action: "read" } },
+    ]);
+    expect(cuSpy).toHaveBeenCalled();
+
+    // 9. kulo_present (ui_show/update with actions, spec_json safety, diagram, publish_asset, inspect_asset scope/internalOnly, speech, media)
+    const shown = await cli.call("kulo_present", {
+      action: "ui_show", title: "Card A", spec_json: UI_SPEC,
+      actions: [{ id: "ok", label: "Save", kind: "submit", fields_json: JSON.stringify([{ name: "note", type: "string", required: true }]) }],
+    });
+    expect(shown.json.actions).toHaveLength(1);
+    const updated = await cli.call("kulo_present", {
+      action: "ui_update", card_id: shown.json.cardId, revision: 1, title: "Card B", spec_json: UI_SPEC,
+      actions: [{ id: "cancel", label: "Cancel", kind: "cancel" }],
+    });
+    expect(updated.json.revision).toBe(2);
+    expect(updated.json.actions[0].kind).toBe("cancel");
+    expect((await cli.call("kulo_present", { action: "ui_show", title: "Bad", spec_json: "{bad json" })).error?.code).toBe(-32602);
+    expect((await cli.call("kulo_present", { action: "ui_show", title: "Proto", spec_json: '{"__proto__":{"polluted":1}}' })).error?.code).toBe(-32602);
+    await expect(hub._rt.capAssembly!.capabilityKernel.present({ scope: "main", conversationId: 1 }, { action: "ui_show", title: "Bad", spec_json: "{bad json" })).rejects.toMatchObject({ name: "CapabilityKernelError", code: "invalid_arguments" });
+    await expect(hub._rt.capAssembly!.capabilityKernel.present({ scope: "main", conversationId: 1 }, { action: "ui_show", title: "Proto", spec_json: '{"__proto__":{"polluted":1}}' })).rejects.toMatchObject({ name: "CapabilityKernelError", code: "invalid_arguments" });
+    expect((await cli.call("kulo_present", { action: "diagram", title: "Arch", svg: OK_SVG, fallback_text: "Hub -> MCP" })).json.status).toBe("published");
+
+    const ownUp = hub.uploads.saveUpload({ name: "notes.txt", mimeType: "text/plain", bytes: Buffer.from("secret-free notes"), ownerId: "agent:1" });
+    const otherUp = hub.uploads.saveUpload({ name: "other.txt", mimeType: "text/plain", bytes: Buffer.from("other conv"), ownerId: "agent:99" });
+    hub.uploads.bindAttachments([otherUp], "conversation:99", "agent:99");
+    const internalUp = hub.uploads.saveUpload({ name: "ov.txt", mimeType: "text/plain", bytes: Buffer.from("internal overflow"), ownerId: "agent:1", internalOnly: true, internalKind: "tool-overflow" });
+
+    expect((await cli.call("kulo_present", { action: "inspect_asset", asset_id: ownUp.id })).json.text).toBe("secret-free notes");
+    expect((await cli.call("kulo_present", { action: "inspect_asset", asset_id: otherUp.id })).isError).toBe(true);
+    expect((await cli.call("kulo_present", { action: "inspect_asset", asset_id: internalUp.id })).isError).toBe(true);
+    expect((await cli.call("kulo_present", { action: "publish_asset", asset_id: ownUp.id })).json.status).toBe("published");
+    expect((await cli.call("kulo_present", { action: "publish_asset", asset_id: internalUp.id })).isError).toBe(true);
+    expect((await cli.call("kulo_present", { action: "publish_asset", path: "/etc/passwd" })).isError).toBe(true);
+
+    const tts = await cli.call("kulo_present", { action: "synthesize_speech", text: "Hello Kulo" });
+    expect(tts.json).toMatchObject({ status: "published", mimeType: "audio/wav" });
+    expect(voiceSpy).toHaveBeenCalled();
+    expect((await cli.call("kulo_present", { action: "generate_image", operation_id: "op-img-1", prompt: "A cat" })).json.id).toBe("mj-1");
+    expect((await cli.call("kulo_present", { action: "generate_video", operation_id: "op-vid-1", prompt: "Ocean" })).json.id).toBe("mj-1");
+    expect(mediaCreateSpy).toHaveBeenCalledTimes(2);
+    expect((await cli.call("kulo_present", { action: "media_status", job_id: "mj-1" })).json.id).toBe("mj-1");
+    expect((await cli.call("kulo_present", { action: "media_status", job_id: "mj-other" })).isError).toBe(true);
+    expect(mediaGetSpy).toHaveBeenCalledTimes(2);
+
+    releaseRun();
+    await msgPromise;
+    // Because kulo_life(health_status) marked privateHealth=true, livingSummary must NOT record this turn
+    expect(await hub._rt.capAssembly!.livingSummary.readGlobal()).toBe("");
+  }, 30_000);
+
+  it("2. Worker MCP end-to-end: exercises kulo_browser, kulo_desktop, kulo_android, kulo_skill, kulo_web, kulo_living_summary, kulo_collab_call, kulo_task_report", async () => {
+    const cap = captureHandlers();
+    const { hub, dir } = await createHubFixture({ prefix: "kulo-wk-contract-", enableLocalEnv: true, respond: () => textTurn("ok") });
+    hub._rt.androidHubId = "hub-wk-1";
+    const devs = makeFakeDevices(dir);
+    vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => structuredClone(devs));
+    vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => devs.find((d) => d.id === id));
+    vi.spyOn(hub.envManager, "pickDefaultWorkerEnvId").mockReturnValue("local");
+    vi.spyOn(hub.envManager, "pickDefaultEnvId").mockReturnValue("local");
+    await setExecutionTrustMode(hub, "sandboxed");
+    await hub.configureComputerUse({ browserEnabled: true, desktopEnabled: true, expectedRevision: (await hub.capabilities.snapshot()).revision, commandId: "cu-w" });
+    await hub.memoryRuntime.builtinMemory.setEnabled(true, (await hub.memoryRuntime.builtinMemory.getStateView()).revision);
+    await hub.harness.commit(async (tx) => {
+      const s = await tx.doc(KuloSettingsDoc);
+      s.roles = {
+        ...s.roles,
+        coder: { ...defaultRolePresets().coder!, allowSubagents: true, readOnly: false },
+        scout: { ...defaultRolePresets().scout!, allowSubagents: true, readOnly: true },
+        checker: { ...defaultRolePresets().checker!, enabled: true, readOnly: true },
+      };
+    }, BG);
+    await hub._applyLiveSettings((await hub.harness.snapshot(KuloSettingsDoc, BG))!, BG);
+
+    const skillSrc = useTempDir("kulo-wskill-");
+    writeFile(j(skillSrc, "SKILL.md"), "---\nname: wk-skill\ndescription: W\n---\nWorker guide\n");
+    const wkSkills = await hub.skills.manage({ action: "import", source: skillSrc, audiences: ["chat", "worker"], commandId: "imp-w" });
+    const wkSkillId = wkSkills.skills.find((s) => s.name === "wk-skill")!.id;
+    vi.spyOn(hub.envManager, "requestComputerUse").mockImplementation(async (_e, req) => ({ ok: true, tool: req.tool, action: req.action, data: {} }));
+    vi.spyOn(hub.envManager, "requestAndroid").mockResolvedValue({ status: "completed", data: { screen: "home" } } as never);
+    vi.spyOn(hub.search, "search").mockResolvedValue({ results: [{ title: "Docs", url: "https://docs.example", snippet: "ok" }] } as never);
+    vi.spyOn(hub.search, "fetch").mockResolvedValue({ url: "https://docs.example", status: 200, text: "docs" } as never);
+
+    const projA = await hub.projects.create({ name: "ProjA", deviceId: "local", workspaceDir: useTempDir("kulo-pa-"), commandId: "pa-1" }, BG);
+    const projB = await hub.projects.create({ name: "ProjB", deviceId: "local", workspaceDir: useTempDir("kulo-pb-"), commandId: "pb-1" }, BG);
+
+    const wProj = await seedProjectAndTicket(hub, { id: "T-PROJ", convId: 2, projectId: projA.id, readOnly: false, allowSubagents: true });
+    const wRo = await seedProjectAndTicket(hub, { id: "T-RO", convId: 3, projectId: projA.id, readOnly: true, allowSubagents: true });
+    const wAndRo = await seedProjectAndTicket(hub, { id: "T-ANDRO", convId: 8, readOnly: true, androidDeviceIds: ["phone-1"] });
+    const wEph = await seedProjectAndTicket(hub, { id: "T-EPH", convId: 4, readOnly: false, allowSubagents: false, kind: "codex" });
+    const wOtherProj = await seedProjectAndTicket(hub, { id: "T-PROJB", convId: 5, projectId: projB.id, readOnly: false });
+    const wDepth = await seedProjectAndTicket(hub, { id: "T-DEP2", convId: 6, projectId: projA.id, readOnly: false, allowSubagents: true, collabDepth: 2, collabAncestors: ["coder"] });
+    const wCycle = await seedProjectAndTicket(hub, { id: "T-CYC", convId: 7, projectId: projA.id, readOnly: false, allowSubagents: true, collabDepth: 1, collabAncestors: ["checker"] });
+
+    const startWorkerMcp = async (taskId: string, runId: string, cwd: string, allowSubagents = true, androidAvailable = false) => {
+      const srv = await startExternalAgentMcp({
+        runId, taskId, runEpoch: 1, cwd, allowSubagents, memoryEnabled: true, memoryMode: "builtin",
+        browserPoolEnabled: true, desktopEnabled: true, androidAvailable,
+        enabledTools: ["kulo_task_context", "kulo_task_report", "kulo_collab_call", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary"],
+        handler: (inv) => cap.getExt()({ ...inv, envId: "local" }),
+      });
+      registerCleanup(() => srv.close());
+      return mcpClient(srv.server.url, srv.server.headers[0]!.value);
+    };
+
+    const mcProj = await startWorkerMcp("T-PROJ", wProj.runId, wProj.ws, true, true);
+    const mcRo = await startWorkerMcp("T-RO", wRo.runId, wRo.ws, true, false);
+    const mcAndRo = await startWorkerMcp("T-ANDRO", wAndRo.runId, wAndRo.ws, false, true);
+    const mcEph = await startWorkerMcp("T-EPH", wEph.runId, wEph.ws, false, false);
+    const mcProjB = await startWorkerMcp("T-PROJB", wOtherProj.runId, wOtherProj.ws, false, false);
+
+    // Browser & Desktop: RO allows snapshot/RO-batch, blocks click/handoff/mutating-batch/permissions; RW allows click
+    expect((await mcRo.call("kulo_browser", { action: "snapshot" })).isError).toBe(false);
+    expect((await mcRo.call("kulo_browser", { action: "batch", steps: [{ action: "snapshot" }, { action: "get-url" }] })).isError).toBe(false);
+    expect((await mcRo.call("kulo_browser", { action: "click", ref: "e1" })).text).toContain("只读");
+    expect((await mcRo.call("kulo_browser", { action: "batch", steps: [{ action: "click", ref: "e1" }] })).isError).toBe(true);
+    expect((await mcRo.call("kulo_browser", { action: "handoff", reason: "2FA" })).isError).toBe(true);
+    expect((await mcRo.call("kulo_browser", { action: "close" })).isError).toBe(false);
+    expect((await mcProj.call("kulo_browser", { action: "click", ref: "e1" })).isError).toBe(false);
+    expect((await mcRo.call("kulo_desktop", { action: "snapshot", app: "Finder" })).isError).toBe(false);
+    expect((await mcRo.call("kulo_desktop", { action: "click", app: "Finder", ref: "@s1:e1" })).isError).toBe(true);
+    expect((await mcProj.call("kulo_desktop", { action: "click", app: "Finder", ref: "@s1:e1" })).isError).toBe(false);
+
+    // Android: RO ticket sees ONLY granted phone-1, allows screen, blocks mutating tap, ungranted phone-2, and computer browser
+    expect((await mcAndRo.call("kulo_android", { action: "list_devices" })).json.map((d: any) => d.id)).toEqual(["phone-1"]);
+    expect((await mcAndRo.call("kulo_android", { action: "screen", device_id: "phone-1" })).isError).toBe(false);
+    expect((await mcAndRo.call("kulo_android", { action: "tap", device_id: "phone-1", ref: "btn:1" })).isError).toBe(true);
+    expect((await mcAndRo.call("kulo_android", { action: "screen", device_id: "phone-2" })).isError).toBe(true);
+    expect((await mcAndRo.call("kulo_browser", { action: "snapshot" })).isError).toBe(true);
+
+    // Skill & Web
+    expect((await mcProj.call("kulo_skill", { action: "materialize", id: wkSkillId })).json.content).toContain("Worker guide");
+    expect((await mcProj.call("kulo_skill", { action: "import", source: skillSrc })).error?.code).toBe(-32602);
+    expect((await mcProj.call("kulo_web", { action: "search", query: "kulo" })).isError).toBe(false);
+    expect((await mcProj.call("kulo_web", { action: "fetch", url: "http://169.254.169.254/latest/meta-data" })).isError).toBe(true);
+    expect((await mcEph.call("kulo_web", { action: "search", query: "kulo" })).isError).toBe(true);
+
+    // LivingSummary: Main Brain + worker_project + worker_ephemeral isolation + no health/secret writes
+    const capAssembly = hub._rt.capAssembly!;
+    await capAssembly.capabilityKernel.livingSummary({ scope: "main", conversationId: 1 }, { action: "update", summary: "Global baseline pref" });
+    expect((await mcProj.call("kulo_living_summary", { action: "update", summary: "Alpha schema ready", section: "decisions" })).isError).toBe(false);
+    expect((await mcProj.call("kulo_living_summary", { action: "append", summary: "Alpha tests green", section: "progress" })).isError).toBe(false);
+
+    const projRead = (await mcProj.call("kulo_living_summary", { action: "read" })).json;
+    expect(projRead.scope).toBe("worker_project");
+    expect(projRead.summary).toContain("Alpha schema ready");
+    expect(projRead.summary).toContain("Alpha tests green");
+    expect(projRead.summary).toContain("Global baseline pref");
+
+    const ephRead = (await mcEph.call("kulo_living_summary", { action: "read" })).json;
+    expect(ephRead.scope).toBe("worker_ephemeral");
+    expect(ephRead.summary).toContain("Global baseline pref");
+    expect(ephRead.summary).not.toContain("Alpha schema ready");
+
+    const projBRead = (await mcProjB.call("kulo_living_summary", { action: "read" })).json;
+    expect(projBRead.summary).not.toContain("Alpha schema ready");
+
+    // Ephemeral & ReadOnly cannot write; health/secrets blocked
+    expect((await mcRo.call("kulo_living_summary", { action: "update", summary: "blocked ro" })).isError).toBe(true);
+    expect((await mcEph.call("kulo_living_summary", { action: "append", summary: "blocked eph" })).isError).toBe(true);
+    expect((await mcProj.call("kulo_living_summary", { action: "append", summary: "HRV 54ms and 68 bpm", section: "findings" })).isError).toBe(true);
+    expect((await mcProj.call("kulo_living_summary", { action: "append", summary: "Token sk-ant-api03-1234567890abcdef1234567890", section: "findings" })).isError).toBe(true);
+    expect(await capAssembly.livingSummary.readProject(projA.id)).not.toContain("HRV");
+
+    // Collab call: dispatch, depth=2 limit, cycle detection
+    const dispSpy = vi.spyOn(hub._rt.ticketDispatch, "dispatchTicket").mockResolvedValue({ id: "T-SUB", status: "queued" } as never);
+    const okCollab = await mcProj.call("kulo_collab_call", { request_id: "col-1", agent_id: "checker", goal: "Review diff", mode: "sync_wait" });
+    expect(okCollab.json.id).toBe("T-SUB");
+    expect(dispSpy).toHaveBeenCalled();
+
+    const mcDep = await startWorkerMcp("T-DEP2", wDepth.runId, wDepth.ws, true);
+    expect((await mcDep.call("kulo_collab_call", { request_id: "col-d", agent_id: "checker", goal: "Too deep" })).isError).toBe(true);
+    const mcCyc = await startWorkerMcp("T-CYC", wCycle.runId, wCycle.ws, true);
+    expect((await mcCyc.call("kulo_collab_call", { request_id: "col-c", agent_id: "checker", goal: "Cycle" })).isError).toBe(true);
+
+    // kulo_task_report: secret rejection + clean proposed_facts + staged file
+    expect((await mcProj.call("kulo_task_report", {
+      state: "ready", summary: "done", proposed_facts: [{ title: "Secret", content: "Bearer sk-ant-api03-1234567890abcdef1234567890" }],
+    })).isError).toBe(true);
+    writeFile(j(wProj.ws, "out.txt"), "artifact content");
+    const rep = await mcProj.call("kulo_task_report", {
+      state: "ready", summary: "Completed", files: [{ path: "out.txt" }],
+      proposed_facts: [{ title: "  Note ", content: "  Uses WAL  ", category: "db" }],
+    });
+    expect(rep.json.recorded).toBe(true);
+    expect(rep.json.stagedAssets).toHaveLength(1);
+    expect((await mcProj.call("kulo_desktop", { action: "handoff", reason: "Auth" })).json.status).toBe("awaiting_user_handoff");
+    expect((await mcProj.call("kulo_web", { action: "search", query: "blocked" })).isError).toBe(true);
+  }, 30_000);
+
+  it("3. Fuzzes CapabilityKernel, main-brain-tools, MainBrainWiring & 0.2.0 validators (__proto__/constructor, bad enums, oversized payloads, readOnly)", async () => {
+    // 3A. CapabilityKernel fuzzing
+    const poolCalls: string[] = [];
+    const kernel = createCapabilityKernel({
+      browserPool: {
+        acquire: vi.fn(() => { poolCalls.push("acq"); return { profileRef: "default", ownerId: "x", sessionId: "s" } as never; }),
+        release: vi.fn(() => true), transfer: vi.fn(), completeHandoff: vi.fn(),
+        execute: vi.fn(async () => { poolCalls.push("exec"); return { ok: true, tool: "browser", action: "status", data: {} }; }),
+        beginHandoff: vi.fn(() => ({ status: "awaiting_user_handoff", cardId: "c", resumeToken: "r", profileRef: "default" } as never)),
+      } as never,
+      computerUse: { execute: vi.fn(async () => ({ ok: true, tool: "desktop", action: "status", data: {} })), defaultEnvId: () => "local" },
+      android: { hubId: () => "h", execute: vi.fn(async () => ({ status: "completed", data: {} } as never)), grantedDeviceIds: () => ["p1"] },
+      skills: { snapshot: async () => ({ revision: 1, skills: [] }), read: async () => "", manage: vi.fn(async () => ({})) },
+      search: { search: vi.fn(async () => ({ results: [] })), fetch: vi.fn(async () => ({ ok: true })) } as never,
+      presentation: { uiShow: vi.fn(async () => ({ ok: true })) },
+      readLivingSummary: () => "global",
+      writeLivingSummary: vi.fn(async () => ({ ok: true })),
+    });
+
+    const protoJson = JSON.parse('{"action":"status","__proto__":{"polluted":true}}');
+    const ctorObj = { action: "status", nested: { constructor: { prototype: { x: 1 } } } };
+    const litProto = { action: "status", __proto__: { polluted: true } };
+    const circ: any = { action: "status" }; circ.self = circ;
+
+    for (const bad of [protoJson, ctorObj, litProto, circ, { action: "status", text: "a\0b" }]) {
+      await expect(kernel.browser({ scope: "main" }, bad)).rejects.toMatchObject({ name: "CapabilityKernelError", code: "invalid_arguments" });
+      await expect(kernel.desktop({ scope: "main" }, bad)).rejects.toMatchObject({ name: "CapabilityKernelError", code: "invalid_arguments" });
+      await expect(kernel.web({ scope: "main" }, bad)).rejects.toMatchObject({ name: "CapabilityKernelError", code: "invalid_arguments" });
+    }
+    expect(poolCalls).toEqual([]);
+    // Invalid browser action must fail BEFORE acquiring any lease
+    await expect(kernel.browser({ scope: "main" }, { action: "bogus" })).rejects.toMatchObject({ code: "invalid_arguments" });
+    expect(poolCalls).toEqual([]);
+
+    // Invalid enums & bounds
+    await expect(kernel.web({ scope: "main" }, { action: "search", query: "k", time_range: "century" })).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(kernel.web({ scope: "main" }, { action: "search", query: "k", max_results: 99 })).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(kernel.present({ scope: "main" }, { action: "bogus" })).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(kernel.livingSummary({ scope: "main" }, { action: "read", section: "invalid_sec" })).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(kernel.livingSummary({ scope: "worker", ticketId: "T-1", projectId: "P-1" }, { action: "read", ticket_id: "T-2" })).rejects.toMatchObject({ code: "capability_forbidden" });
+
+    // readOnly enforcement across every capability
+    const roCtx = { scope: "worker" as const, ticketId: "T-1", projectId: "P-1", readOnly: true, androidDeviceIds: ["p1"] };
+    await expect(kernel.browser(roCtx, { action: "click", ref: "e1" })).rejects.toMatchObject({ code: "capability_readonly" });
+    await expect(kernel.browser(roCtx, { action: "transfer", to_owner_id: "main:1" })).rejects.toMatchObject({ code: "capability_readonly" });
+    await expect(kernel.browser(roCtx, { action: "complete_handoff", resume_token: "r" })).rejects.toMatchObject({ code: "capability_readonly" });
+    await expect(kernel.desktop(roCtx, { action: "type", app: "Notes", ref: "t1", text: "hi" })).rejects.toMatchObject({ code: "capability_readonly" });
+    await expect(kernel.desktop({ scope: "main" }, { action: "permissions" })).rejects.toMatchObject({ code: "capability_forbidden" });
+    await expect(kernel.android(roCtx, { action: "tap", device_id: "p1", ref: "btn:1" })).rejects.toMatchObject({ code: "capability_readonly" });
+    await expect(kernel.skill(roCtx, { action: "import", source: "/tmp/x" })).rejects.toMatchObject({ code: "capability_forbidden" });
+    await expect(kernel.present(roCtx, { action: "ui_show", title: "x", spec_json: "{}" })).rejects.toMatchObject({ code: "capability_readonly" });
+    await expect(kernel.livingSummary(roCtx, { action: "update", summary: "x" })).rejects.toMatchObject({ code: "living_summary_readonly" });
+    expect((Object.prototype as any).polluted).toBeUndefined();
+
+    // 3B. main-brain-tools & MainBrainWiring fuzzing
+    const badArg = (m: string): never => { throw new MainBrainMcpDispatchError("invalid_main_brain_tool_arguments", m); };
+    const h: MainBrainToolArgHelpers = {
+      argsObj: (v) => v as any, reqText: (v, l, max) => (typeof v === "string" && v.trim() && v.length <= max && !v.includes("\0") ? v.trim() : badArg(l)),
+      optText: (v, l, max) => (v === undefined ? undefined : h.reqText(v, l, max)),
+      optBool: (v) => (v === undefined ? undefined : Boolean(v)),
+      optInt: (v, l, min, max) => (v === undefined ? undefined : (typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max ? v : badArg(l))),
+      optStrArr: (v) => (v as string[] | undefined), badArg,
+    };
+    await expect(dispatchMainBrainCapability({ web: vi.fn() }, "kulo_web", JSON.parse('{"__proto__":{"x":1}}'), {
+      conversationId: 1, topicId: "root", envId: "local", inputEntryIds: [1], markPrivateHealth: () => {},
+    }, h, () => badArg("u"))).rejects.toMatchObject({ code: "invalid_main_brain_tool_arguments" });
+    await expect(dispatchMainBrainCapability({ web: vi.fn() }, "kulo_web", { action: "search", query: "a\0b" }, {
+      conversationId: 1, topicId: "root", envId: "local", inputEntryIds: [1], markPrivateHealth: () => {},
+    }, h, () => badArg("u"))).rejects.toMatchObject({ code: "invalid_main_brain_tool_arguments" });
+    await expect(dispatchMainBrainSchedule({
+      mainCheckins: { redact: (t) => t } as never, watchRules: {} as never,
+      workspaceSnapshot: async () => ({}) as never, assistantDocSnapshot: async () => undefined, redact: (t) => t,
+    }, { action: "checkin_create", title: "T", instruction: "I", schedule_kind: "bogus" }, { conversationId: 1, topicId: "root" }, h))
+      .rejects.toMatchObject({ code: "invalid_main_brain_tool_arguments" });
+    await expect(dispatchMainBrainMessages({
+      ledger: {} as never, larkConnector: {} as never, sparkMail: {} as never, proposeDecisionCard: async () => ({}) as never, redact: (t) => t,
+    }, { action: "bogus_msg_act" }, { conversationId: 1 }, h)).rejects.toMatchObject({ code: "invalid_main_brain_tool_arguments" });
+
+    const dispatcher = createMainBrainMcpDispatcher({
+      authorizeToolCall: ({ turnToken }) => (turnToken === "valid-tok" ? {
+        conversationId: 1, topicId: "root", inputEntryIds: [1], envId: "local", markPrivateHealth: () => {},
+      } : undefined),
+      dispatchTicketForModel: async () => ({}) as never, stopTicket: async () => ({}) as never,
+      listTickets: async () => ({ big: "x".repeat(MAIN_BRAIN_MCP_RESULT_MAX_BYTES + 100) }),
+      memoryRecall: async () => ({ ok: true }), memoryRetain: async () => ({ ok: true }), historySearch: async () => ({ ok: true }), redact: (t) => t,
+    });
+    await expect(dispatcher({ scopeKind: "main", envId: "local", conversationId: 1, turnToken: "bad", name: "kulo_tasks", args: { action: "status" } } as never))
+      .rejects.toMatchObject({ code: "main_brain_scope_invalid" });
+    await expect(dispatcher({ scopeKind: "main", envId: "local", conversationId: 1, turnToken: "valid-tok", name: "kulo_tasks", args: { action: "status" } } as never))
+      .rejects.toMatchObject({ code: "main_brain_result_too_large" });
+
+    // 3C. @kulo/protocol & 0.2.0 validators fuzzing
+    const baseDelta: ExternalAgentStreamDelta = {
+      envId: "local", runId: "run-1", taskId: "task-1", runEpoch: 1, sequence: 1,
+      state: "running", textDelta: "ok", event: { sequence: 1, at: Date.now(), type: "message", text: "ok" },
+    };
+    expect(isValidExternalStreamDelta(baseDelta)).toBe(true);
+    for (const badDelta of [
+      null, [], "str",
+      JSON.parse('{"envId":"local","runId":"r","taskId":"t","runEpoch":1,"sequence":1,"__proto__":{"p":1}}'),
+      { ...baseDelta, constructor: "evil" },
+      { ...baseDelta, extraKey: true },
+      { ...baseDelta, envId: "../escape" },
+      { ...baseDelta, state: "hacked" },
+      { ...baseDelta, sequence: -1 },
+      { ...baseDelta, runEpoch: -2 },
+      { ...baseDelta, textDelta: "a".repeat(256_001) },
+      { ...baseDelta, thinkingDelta: "a".repeat(128_001) },
+      { ...baseDelta, error: "e".repeat(4_001) },
+      { ...baseDelta, sessionId: "s".repeat(513) },
+    ]) {
+      expect(isValidExternalStreamDelta(badDelta)).toBe(false);
+    }
+
+    for (const badProv of [null, undefined, 42, "", "codex", "acp:", "acp:__proto__", "acp:constructor", "acp:grok-bot", "acp:dots", "acp:unknown"]) {
+      expect(parseMainBrainProviderId(badProv)).toBeUndefined();
+    }
+    for (const kind of EXTERNAL_AGENT_KINDS) {
+      expect(mainBrainPostureForKind(kind)).toBe(kind === "hermes" || kind === "openclaw" ? "federated_os" : "isolated_brain");
+      if (kind !== "grok-bot" && kind !== "dots" && kind !== "muse") expect(parseMainBrainProviderId(`acp:${kind}`)).toBe(kind);
+    }
+
+    const arbIn = (over: Partial<CapabilityArbitrationInput>): CapabilityArbitrationInput => ({
+      kind: "codex", posture: "isolated_brain", scope: "worker_project",
+      promptCapabilities: { image: true }, nativeWebSearch: false, nativeBrowser: false,
+      host: { browserEnabled: true, desktopEnabled: true, androidOnline: true, memoryEnabled: true, hasConnections: true, allowCollab: true, hasSkills: true },
+      ...over,
+    });
+    for (const scope of ["main", "worker_project", "worker_ephemeral"] as const) {
+      for (const kind of ["claude-code", "codex", "hermes", "openclaw", "dsh", "antigravity"] as const) {
+        const inp = arbIn({ kind, posture: mainBrainPostureForKind(kind), scope });
+        const r1 = arbitrateCapabilities(inp);
+        expect(r1).toEqual(arbitrateCapabilities(inp));
+        expect(new Set(r1.enabledMcpTools).size).toBe(r1.enabledMcpTools.length);
+        if (scope === "worker_ephemeral") {
+          expect(r1.enabledMcpTools).not.toContain("kulo_memory_recall");
+          expect(r1.enabledMcpTools).not.toContain("kulo_memory_ingest");
+        }
+        if (scope === "worker_project") expect(r1.enabledMcpTools).not.toContain("kulo_memory_ingest");
+      }
+    }
+  });
+});

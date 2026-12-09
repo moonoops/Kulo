@@ -71,6 +71,8 @@ function fail(code: string, message: string): never { throw new MainBrainMcpDisp
 function badArg(message: string): never { throw new MainBrainMcpDispatchError("invalid_main_brain_tool_arguments", message); }
 function argsObj(v: unknown, allowed: readonly string[]): Record<string, unknown> {
   if (!isRecord(v)) badArg("参数无效。");
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) badArg("参数无效。");
   for (const k of Object.keys(v)) if (FORBIDDEN_KEYS.has(k) || !allowed.includes(k)) badArg(`不支持字段 '${k}'。`);
   return v;
 }
