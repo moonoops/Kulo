@@ -627,7 +627,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     deviceExtensions: [deviceToolsExt], securityExtensions: [redactionExt], customizationExtensions,
   };
   const allExtensions = [...new Set<Extension>([
-    ...healthWiring.registryExtensions, memoryRuntime.memoryFlushExt, memoryRuntime.builtinMemoryRecallExt,
+    ...healthWiring.registryExtensions, memoryLifecycleExt, memoryRuntime.memoryFlushExt, memoryRuntime.builtinMemoryRecallExt,
     schedulerExt, routerReadExt, settingsAssistantExt, settingsTierExt, capabilitySetupExt,
     appearanceCustomizationExt, modelConfigurationExt, agentConfigurationExt, deviceToolsExt,
     ...Object.values(orchestratorParts).flat(),
