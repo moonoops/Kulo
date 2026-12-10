@@ -1271,11 +1271,28 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(evaluateInScopeWorkerPermission(roTicket, mkExec("cat ../outside.txt"), "trusted")).toBeUndefined();
     expect(evaluateInScopeWorkerPermission(roTicket, mkExec("ls -la > out.txt"), "trusted")).toBeUndefined();
 
-    // Sandboxed mode: escalates arbitrary python3, allows safe workspace read-only commands, blocks outside paths
+    // Sandboxed & read_only: escalates arbitrary python3 and flag-based exec/path bypasses; allows strictly safe workspace read-only commands
     expect(evaluateInScopeWorkerPermission(mkTicket(), mkExec(pyCmd), "sandboxed")).toBeUndefined();
-    expect(evaluateInScopeWorkerPermission(mkTicket(), mkExec("git status && head -n 20 apache_error.log"), "sandboxed")).toBe("allow");
-    expect(evaluateInScopeWorkerPermission(mkTicket(), mkExec("cat /etc/hosts"), "sandboxed")).toBeUndefined();
-    expect(evaluateInScopeWorkerPermission(mkTicket(), mkExec("find . -delete"), "sandboxed")).toBeUndefined();
+    expect(evaluateInScopeWorkerPermission(mkTicket(), mkExec("git --no-pager -C subdir status && head -n 20 apache_error.log"), "sandboxed")).toBe("allow");
+    for (const bypass of [
+      "cat /etc/hosts",
+      "find . -delete",
+      'git -c core.pager="rm -rf /tmp/x" log',
+      'git -c core.sshCommand=sh status',
+      "git --git-dir=/tmp/repo status",
+      "git --work-tree=/etc diff",
+      "git -C /tmp/outside status",
+      "git diff --output=pwn.txt",
+      "git diff --ext-diff",
+      "rg --pre=sh foo",
+      "rg --pre sh foo",
+      "rg --pre-glob='*' foo",
+      "rg --file=/etc/hosts foo",
+      "grep -f/etc/hosts foo",
+    ]) {
+      expect(evaluateInScopeWorkerPermission(mkTicket(), mkExec(bypass), "sandboxed"), `sandboxed: ${bypass}`).toBeUndefined();
+      expect(evaluateInScopeWorkerPermission(roTicket, mkExec(bypass), "trusted"), `read_only: ${bypass}`).toBeUndefined();
+    }
   });
 
   it("15. R3.1-B: sensitive-text preserves bracketed tags and common log/prose tokens while redacting real tokens and keys", () => {
@@ -1287,6 +1304,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
 
     for (const benign of [
       "The log token is `[error]` and `[warn]` in apache_error.log",
+      "The log token is [error] in apache_error.log",
       "Check whether token is <error> or token is warning or token is null",
       "Verify the field token is false or empty",
     ]) {

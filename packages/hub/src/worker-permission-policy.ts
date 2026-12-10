@@ -20,8 +20,29 @@ const SAFE_RO_BINS = new Set([
   "ls", "head", "tail", "cat", "wc", "grep", "rg", "find", "stat", "file", "pwd", "git",
 ]);
 const SAFE_GIT_RO_SUBS = new Set(["status", "log", "diff", "show", "branch", "rev-parse"]);
+const SAFE_GIT_GLOBAL_BOOL_FLAGS = new Set(["--no-pager", "-P", "--no-optional-locks"]);
+const UNSAFE_GIT_SUB_FLAGS = new Set(["--ext-diff", "--textconv", "--output"]);
+const UNSAFE_RG_FLAGS = new Set(["--pre", "--pre-glob"]);
 const UNSAFE_FIND_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]);
 const UNSAFE_GIT_BRANCH_FLAGS = new Set(["-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force"]);
+
+function isSafeWorkspacePath(candidate: string, input: EvaluateExecuteWorkerPermissionInput): boolean {
+  if (!candidate || candidate.startsWith("~")) return false;
+  const resolved = input.pathApi.isAbsolute(candidate)
+    ? input.pathApi.resolve(candidate)
+    : input.pathApi.resolve(input.baseCwd, candidate);
+  if (resolved === input.pathApi.parse(resolved).root || input.sensitiveReadRe.test(resolved)) return false;
+  return input.allowedRoots.some((root) => input.isInsideDir(input.pathApi, root, resolved));
+}
+
+function isSafeOperandToken(val: string, input: EvaluateExecuteWorkerPermissionInput): boolean {
+  if (!val) return true;
+  if (val.startsWith("~")) return false;
+  if (val.includes("/") || val.includes("\\") || val === ".." || val.startsWith("..")) {
+    return isSafeWorkspacePath(val, input);
+  }
+  return !input.sensitiveReadRe.test(val);
+}
 
 function splitShellArgs(segment: string): string[] | undefined {
   const args: string[] = [];
@@ -118,25 +139,38 @@ export function evaluateExecuteWorkerPermission(input: EvaluateExecuteWorkerPerm
       let subIdx = 1;
       while (subIdx < tokens.length && tokens[subIdx]!.startsWith("-")) {
         const f = tokens[subIdx]!;
-        subIdx += (f === "-C" || f === "-c" || f === "--git-dir" || f === "--work-tree") ? 2 : 1;
+        if (SAFE_GIT_GLOBAL_BOOL_FLAGS.has(f)) {
+          subIdx += 1;
+        } else if (f === "-C") {
+          const dir = tokens[subIdx + 1];
+          if (!dir || !isSafeWorkspacePath(dir, input)) return false;
+          subIdx += 2;
+        } else {
+          // Fail closed on -c, --config-env, --exec-path, --git-dir, --work-tree, or any unknown global flag.
+          return false;
+        }
       }
       const sub = tokens[subIdx]?.toLowerCase() ?? "";
       if (!SAFE_GIT_RO_SUBS.has(sub)) return false;
-      if (sub === "branch" && tokens.slice(subIdx + 1).some((a) => UNSAFE_GIT_BRANCH_FLAGS.has(a) || !a.startsWith("-"))) return false;
+      const subArgs = tokens.slice(subIdx + 1);
+      if (subArgs.some((a) => UNSAFE_GIT_SUB_FLAGS.has(a.includes("=") ? a.slice(0, a.indexOf("=")) : a))) return false;
+      if (sub === "branch" && subArgs.some((a) => UNSAFE_GIT_BRANCH_FLAGS.has(a) || !a.startsWith("-"))) return false;
     }
-    if (base === "find" && tokens.some((a) => UNSAFE_FIND_FLAGS.has(a))) return false;
+    if (base === "rg" && tokens.some((a) => UNSAFE_RG_FLAGS.has(a.includes("=") ? a.slice(0, a.indexOf("=")) : a))) return false;
+    if (base === "find" && tokens.some((a) => UNSAFE_FIND_FLAGS.has(a.includes("=") ? a.slice(0, a.indexOf("=")) : a))) return false;
 
     for (let i = 1; i < tokens.length; i++) {
       const arg = tokens[i]!;
-      if (arg.startsWith("-")) continue;
-      if (arg.startsWith("~")) return false;
-      if (arg.includes("/") || arg === ".." || arg.startsWith("..")) {
-        const resolved = input.pathApi.isAbsolute(arg) ? input.pathApi.resolve(arg) : input.pathApi.resolve(input.baseCwd, arg);
-        if (resolved === input.pathApi.parse(resolved).root || input.sensitiveReadRe.test(resolved)) return false;
-        if (!input.allowedRoots.some((root) => input.isInsideDir(input.pathApi, root, resolved))) return false;
-      } else if (input.sensitiveReadRe.test(arg)) {
-        return false;
+      if (arg.startsWith("-")) {
+        const eq = arg.indexOf("=");
+        if (eq >= 0) {
+          if (!isSafeOperandToken(arg.slice(eq + 1), input)) return false;
+        } else if (arg.includes("/") || arg.includes("\\") || arg.includes("~") || arg.includes("..") || input.sensitiveReadRe.test(arg)) {
+          return false;
+        }
+        continue;
       }
+      if (!isSafeOperandToken(arg, input)) return false;
     }
   }
   return true;

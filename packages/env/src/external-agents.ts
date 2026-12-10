@@ -563,8 +563,9 @@ export class ExternalAgentService {
           const locs = detail?.locations?.map((p) => p.slice(0, 4096)).filter(Boolean).slice(0, 16);
           const rawIn = detail?.rawInput && typeof detail.rawInput === "object" ? detail.rawInput as Record<string, unknown> : undefined;
           const rawCmd = typeof rawIn?.command === "string" ? rawIn.command : typeof rawIn?.cmd === "string" ? rawIn.cmd
-            : typeof rawIn?.script === "string" ? rawIn.script
-              : Array.isArray(rawIn?.argv) ? rawIn.argv.filter((x): x is string => typeof x === "string").join(" ") : undefined;
+            : typeof rawIn?.commandLine === "string" ? rawIn.commandLine : typeof rawIn?.CommandLine === "string" ? rawIn.CommandLine
+              : typeof rawIn?.script === "string" ? rawIn.script
+                : Array.isArray(rawIn?.argv) ? rawIn.argv.filter((x): x is string => typeof x === "string").join(" ") : undefined;
           const cmd = rawCmd?.trim() ? this.#redact(rawCmd.trim()).slice(0, 4000) : undefined;
           run.permissions.push({
             id, title: this.#redact(title).slice(0, 4000), choices: permChoices,

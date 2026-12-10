@@ -293,6 +293,8 @@ function readValue(text: string, from: number, allowBare: boolean, quotedEnds?: 
   }
   const start = pos;
   while (pos < text.length && !/[\s，,；;。<>"'`]/u.test(text[pos]!)) pos++;
+  const rawToken = text.slice(start, pos);
+  if (!assignment && BRACKET_TAG_RE.test(rawToken)) return undefined;
   let end = pos;
   while (end > start && /[}\]）]/u.test(text[end - 1]!)) end--;
   const value = text.slice(start, end);
@@ -545,6 +547,7 @@ export function inspectSensitiveText(text: string, options: SensitiveTextOptions
       const parsed = readSecretValue(text, valueFrom, /[\u3400-\u9fff]/u.test(m[0]) || explicitSave || /--$/u.test(text.slice(Math.max(0, m.index - 2), m.index)), qEnds, json);
       if (!parsed) return undefined;
       if (!json && BRACKET_TAG_RE.test(parsed.value.trim())) return undefined;
+      if (!parsed.quoted && !parsed.assignment && !json && BRACKET_TAG_RE.test(parsed.value.trim().split(/\s+/u)[0] ?? "")) return undefined;
       if (!parsed.assignment && !json && NON_SECRET_PROSE_WORD_RE.test(parsed.value.trim())) return undefined;
       if (kind === "privateKey" && !parsed.quoted && !json && (/\s/u.test(parsed.value) || ORDINARY_VALUE.test(parsed.value) || /^(?:\/|~\/|\.\.?\/)[\w./-]+$/u.test(parsed.value))) return undefined;
       const authPrefix = parsed.value.match(/^(?:Bearer|Basic)\s+/iu)?.[0] ?? "";
