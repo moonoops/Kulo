@@ -33,6 +33,7 @@ import {
 } from "../packages/hub/src/main-brain-acp-runner.js";
 import { createMainBrainMcpDispatcher, sumMainBrainTicketForTest } from "../packages/hub/src/main-brain-wiring.js";
 import { parseMainBrainConfig } from "../packages/hub/src/settings-roles.js";
+import { KuloStateDoc, toTicketCardView } from "../packages/hub/src/state.js";
 import { evaluateInScopeWorkerPermission } from "../packages/hub/src/ticket-dispatch.js";
 import {
   buildMainBrainAssistantMessage, buildMainBrainDeltaContext, buildMainBrainFallbackAlternatives,
@@ -949,12 +950,12 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     });
     expect(promptEn).toContain("Antigravity Specialist (id=agy_worker, antigravity@local, model=gemini-4-hydrogen [high])");
     expect(promptEn).toContain("proactively delegate multi-step coding/debugging, multi-file analysis");
-    expect(promptEn).toContain("inline_wait_ms up to 55000");
+    expect(promptEn).toContain("inline_wait_ms up to 24000");
     expect(defaultExternalAgentWhenToUse("opencode", "en")).toContain("multi-file analysis");
     expect(defaultExternalAgentWhenToUse("opencode", "zh-CN")).toContain("多文件分析");
 
-    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 55_000 })).toBe(true);
-    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 55_001 })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 24_000 })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 24_001 })).toBe(false);
     const memTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_memory");
     expect(memTool?.description).toContain("3-4");
 
@@ -1305,5 +1306,52 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const realJwt = "token is `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.signature12345678`";
     expect(inspectSensitiveText(realJwt).secrets.length).toBe(1);
     expect(redactSensitiveText(realJwt)).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+  });
+
+  it("16. R3.1-C: cloneDurable detaches ticket card view from settled Chord commit overlay and main-brain kulo_dispatch clamps inline_wait_ms <= 24s", async () => {
+    const registry = createRegistry();
+    const scripted = createScriptedModels("test-api", "test-model", [() => textTurn("unused")]);
+    const harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry }, BG);
+    regCleanup(() => harness.close(BG));
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-0001"] = {
+        id: "T-0001", title: "Inline test", goal: "g", scope: "s", role: "opencode", envId: "linux-box",
+        status: "ready", runEpoch: 1, createdAt: 1, updatedAt: 2, workspaceDir: "/app",
+        latestReport: {
+          state: "ready", summary: "done", at: 2,
+          proposedFacts: [{ title: "f", content: "ok" }],
+          overflowAsset: { id: "a1", name: "r.md", size: 10, totalChars: 10 },
+        },
+      } as never;
+    }, BG);
+    const { rawReportCopy, cardView } = await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const cur = st.tickets["T-0001"]!;
+      // Shallow copy retains nested Chord overlay proxies; toTicketCardView must deep-detach via cloneDurable.
+      return { rawReportCopy: { ...cur.latestReport }, cardView: toTicketCardView(cur, {}) };
+    }, BG);
+    expect(() => JSON.stringify(rawReportCopy)).toThrow(/settled overlay/i);
+    expect(() => JSON.stringify(cardView)).not.toThrow();
+    expect(cardView.latestReport?.summary).toBe("done");
+    expect(cardView.latestReport?.proposedFacts?.[0]?.content).toBe("ok");
+
+    let seenWaitMs: number | undefined;
+    const dispatcher = createMainBrainMcpDispatcher({
+      authorizeToolCall: () => ({ conversationId: 1, topicId: "t1", inputEntryIds: [1], envId: "local", markPrivateHealth: () => {} }),
+      redact: (s) => s,
+      memoryRecall: async () => [],
+      memoryRetain: async () => ({ stored: true }),
+      historySearch: async () => [],
+      dispatchTicketForModel: async (p) => {
+        seenWaitMs = p.inlineWaitMs;
+        return { ticket: { id: "T-0002", status: "running" } };
+      },
+      listTickets: async () => ({ tickets: [] }),
+      stopTicket: async () => ({ id: "T-0002", status: "stopped" }),
+    });
+    const base = { scopeKind: "main" as const, allowSubagents: false as const, envId: "local", runId: "r1", taskId: "t1", runEpoch: 1, cwd: "/tmp", conversationId: 1, turnToken: "tok" };
+    await dispatcher({ ...base, name: "kulo_dispatch", args: { goal: "Run task", inline_wait_ms: 55_000 } });
+    expect(seenWaitMs).toBe(24_000);
   });
 });

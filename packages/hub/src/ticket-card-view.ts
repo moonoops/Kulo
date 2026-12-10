@@ -140,7 +140,7 @@ export function toTicketCardView(
   for (const k of DIRECT) if (t[k] !== undefined) out[k] = t[k];
   for (const k of OPT_STR) if (t[k]) out[k] = t[k];
   for (const k of OPT_OBJ) if (t[k]) out[k] = { ...t[k] };
-  return out as unknown as P.TicketCardView;
+  return cloneDurable(out as unknown as P.TicketCardView);
 }
 
 export const listSortedTicketCards = (st: Readonly<{ tickets: Record<string, P.TicketRecord> }>, roles: Record<string, P.RolePreset>) =>

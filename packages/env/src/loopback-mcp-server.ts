@@ -422,11 +422,11 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     action: E(["recall", "retain", "history_search"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation"]),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Dispatch device/code/file/analysis/research/terminal task to an external specialist agent (supports task_kind, project_id or validated workspace_dir, optional workspace_mode — omit for optimal host default — inline_wait_ms up to 55000, and delayed/repeating schedules). If the response has background_running=true (no inline_delivery), do NOT poll kulo_tasks in a loop — inform the user briefly and end your turn so Kulo wakes you via [KULO_WORKER_RELAY].", O({
+  kulo_dispatch: T("kulo_dispatch", "Dispatch device/code/file/analysis/research/terminal task to an external specialist agent (supports task_kind, project_id or validated workspace_dir, optional workspace_mode — omit for optimal host default — inline_wait_ms up to 24000, and delayed/repeating schedules). If the response has background_running=true (no inline_delivery), do NOT poll kulo_tasks in a loop — inform the user briefly and end your turn so Kulo wakes you via [KULO_WORKER_RELAY].", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
     project_id: S(120), agent: S(120), task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
     read_only: B(), workspace_dir: S(4096), workspace_mode: E(["staged", "direct", "read_only"]),
-    inline_wait_ms: I(0, 55_000), scope: S(4000),
+    inline_wait_ms: I(0, 24_000), scope: S(4000),
     acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000),
   }, ["goal"]), false),
   kulo_tasks: T("kulo_tasks", "Inspect, steer, stop background tasks, inspect/apply staged diffs, or decide pending external permissions and host actions. Note: status='ready' (completed=true) means the worker has ALREADY finished — deliver the result (or apply staged diff if has_pending_staged_diff=true) instead of polling.", O({

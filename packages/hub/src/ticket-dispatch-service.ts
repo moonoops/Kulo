@@ -35,10 +35,12 @@ export {
 const BG = BACKGROUND_CONTEXT;
 function fail(status: number, code: string, message: string, details?: Record<string, unknown>): never { TD.failProject(status, code, message, details); }
 const slug = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 28) || "task";
-const MAIN_BRAIN_DEFAULT_INLINE_WAIT_MS = 30_000;
-const clampWaitMs = (v: number | undefined, fallback: number) => (v !== undefined ? Math.max(0, Math.min(55_000, Math.trunc(v))) : fallback);
+const MAIN_BRAIN_DEFAULT_INLINE_WAIT_MS = 20_000;
+const MAIN_BRAIN_MAX_INLINE_WAIT_MS = 24_000;
+const clampWaitMs = (v: number | undefined, fallback: number, max = 55_000) =>
+  (v !== undefined ? Math.max(0, Math.min(max, Math.trunc(v))) : Math.max(0, Math.min(max, fallback)));
 const resolveDefaultWaitMs = (configured: number, isMainBrainExternal: boolean) =>
-  isMainBrainExternal && configured > 0 ? Math.max(configured, MAIN_BRAIN_DEFAULT_INLINE_WAIT_MS) : configured;
+  isMainBrainExternal && configured > 0 ? Math.min(MAIN_BRAIN_MAX_INLINE_WAIT_MS, Math.max(configured, MAIN_BRAIN_DEFAULT_INLINE_WAIT_MS)) : configured;
 
 export async function resolveOriginTurnControlInputs(
   harness: Harness, originTurn: TD.ModelOriginTurn, ctx: Context, expectedConvId?: number,
@@ -425,7 +427,12 @@ export class TicketDispatchService {
         if (!supersededIds.includes(old.id)) supersededIds.push(old.id);
       }
 
-      const waitMs = clampWaitMs(p.inlineWaitMs, resolveDefaultWaitMs(d.inlineDispatchWaitMs, Boolean(p.originTurn && extBind)));
+      const isMainBrainExternal = Boolean(p.originTurn && extBind);
+      const waitMs = clampWaitMs(
+        p.inlineWaitMs,
+        resolveDefaultWaitMs(d.inlineDispatchWaitMs, isMainBrainExternal),
+        isMainBrainExternal ? MAIN_BRAIN_MAX_INLINE_WAIT_MS : 55_000,
+      );
       const candWrite = compact({
         envId: targetEnvId, workspaceDir, directoryId: proj?.directoryId, readOnly: isReadOnly,
         executionDomain, androidDeviceIds: androidDeviceIds.length ? androidDeviceIds : undefined,
@@ -636,9 +643,14 @@ export class TicketDispatchService {
     });
     const initSt = await d.harness.snapshot(S.KuloStateDoc, ctx);
     const initT = initSt?.tickets[card.id];
+    const isMainBrainExternal = Boolean(initT?.externalExecution && params.originTurn);
     const waitMs = initT?.externalExecution && !params.originTurn
       ? 0
-      : clampWaitMs(params.inlineWaitMs, resolveDefaultWaitMs(d.inlineDispatchWaitMs, Boolean(initT?.externalExecution && params.originTurn)));
+      : clampWaitMs(
+          params.inlineWaitMs,
+          resolveDefaultWaitMs(d.inlineDispatchWaitMs, isMainBrainExternal),
+          isMainBrainExternal ? MAIN_BRAIN_MAX_INLINE_WAIT_MS : 55_000,
+        );
     if (initT?.deliveryClaim === "claimed_inline" && initT.inlineResult) {
       return { ticket: view(initT), inlineDelivery: cloneDurable(initT.inlineResult), ...browserMeta };
     }
@@ -665,7 +677,8 @@ export class TicketDispatchService {
         cur.updatedAt = Date.now();
         escalatedNow = true;
       }
-      return { ticket: view(cur), escalatedNow, blockedByPendingMerge: TD.findPendingMergeBlocker(st, cur) };
+      const blocker = TD.findPendingMergeBlocker(st, cur);
+      return { ticket: view(cur), escalatedNow, blockedByPendingMerge: blocker ? cloneDurable(blocker) : undefined };
     }, withoutAbortSignal(ctx));
     if (out.escalatedNow && !d.runtimeGates.isClosed()) await d.runtimeGates.broadcastTickets(withoutAbortSignal(ctx));
     return compact({

@@ -153,7 +153,8 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           badArg("task_kind 无效。");
         }
         const workspaceDir = optText(a.workspace_dir, "workspace_dir", 4096);
-        const inlineWaitMs = optInt(a.inline_wait_ms, "inline_wait_ms", 0, 55_000);
+        const rawInlineWaitMs = optInt(a.inline_wait_ms, "inline_wait_ms", 0, 55_000);
+        const inlineWaitMs = rawInlineWaitMs !== undefined ? Math.min(rawInlineWaitMs, 24_000) : undefined;
         const atts = optStrArr(a.attachments, "附件", 16, 200);
         const targetScopeRaw = optText(a.target_scope, "target_scope", 32);
         if (targetScopeRaw !== undefined && targetScopeRaw !== "hub_local" && targetScopeRaw !== "sender_device") {
