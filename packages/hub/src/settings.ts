@@ -314,7 +314,7 @@ function normalizeModelConfig(raw: unknown): P.ModelGatewayConfig {
     ...compact({
       baseUrl, apiMode, defaultProvider, defaultModel: String(o.defaultModel ?? ""),
       thinkingLevel: C.parseThinking(typeof o.thinkingLevel === "string" ? o.thinkingLevel : undefined, "medium"),
-      mainBrain: SR.parseMainBrainConfig(o.mainBrain),
+      mainBrain: SR.parseMainBrainConfig(o.mainBrain, { preserveStoredPosture: true }),
       contextWindow: PC.clampInt(o.contextWindow ?? C.DEFAULT_CONTEXT_WINDOW, C.DEFAULT_CONTEXT_WINDOW, 4096, 10_000_000),
       compaction: SR.normalizeCompactionConfig(o.compaction, C.DEFAULT_COMPACTION_CONFIG),
       customProviders, subscriptionModels: sanitizeSubscriptionModels(o.subscriptionModels),
@@ -469,7 +469,10 @@ export function resolveEffectiveIdentityDir(doc: Readonly<KuloDurableSettings>, 
 }
 
 export function toPublicSettingsView(doc: Readonly<KuloDurableSettings>, defIdDir: string): P.KuloSettingsView {
-  const { apiKey: modelKey, ...pubModel } = normalizeModelConfig(doc.model);
+  const { apiKey: modelKey, ...rawPubModel } = normalizeModelConfig(doc.model);
+  const pubModel = rawPubModel.mainBrain
+    ? { ...rawPubModel, mainBrain: (({ postureExplicit: _pe, ...mb }) => mb)(rawPubModel.mainBrain) }
+    : rawPubModel;
   const mem = normalizeMemoryConfig(doc.memory);
   const { routerApiKey: _r, workerApiKey: _w, sharedReadApiKey: _s, ...pubMem } = mem;
   return compact({

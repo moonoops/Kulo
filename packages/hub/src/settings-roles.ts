@@ -81,11 +81,14 @@ function resolveMainBrainKind(rawProvider: unknown): P.ExternalAgentKind | undef
   return MAIN_BRAIN_KINDS.has(trimmed as P.ExternalAgentKind) ? (trimmed as P.ExternalAgentKind) : undefined;
 }
 
-export function parseMainBrainConfig(raw: unknown): P.MainBrainConfig | undefined {
+export function parseMainBrainConfig(
+  raw: unknown,
+  opts?: { preserveStoredPosture?: boolean },
+): P.MainBrainConfig | undefined {
   if (raw == null) return undefined;
   const r = asRecord(raw);
   if (!r) err("主对话模型配置无效。");
-  if (Object.keys(r).some((k) => k !== "provider" && k !== "modelId" && k !== "thinkingLevel" && k !== "posture")) {
+  if (Object.keys(r).some((k) => k !== "provider" && k !== "modelId" && k !== "thinkingLevel" && k !== "posture" && k !== "postureExplicit")) {
     err("主对话模型配置包含无效字段。");
   }
   const kind = resolveMainBrainKind(r.provider);
@@ -99,13 +102,22 @@ export function parseMainBrainConfig(raw: unknown): P.MainBrainConfig | undefine
     thinkingLevel = t as P.ThinkingEffort;
   }
   let posture: P.MainBrainPosture = P.mainBrainPostureForKind(kind);
+  let postureExplicit = false;
+  if (r.postureExplicit !== undefined && typeof r.postureExplicit !== "boolean") {
+    err("主对话模型的运行姿态无效。");
+  }
   if (r.posture !== undefined) {
     if (typeof r.posture !== "string" || !MAIN_BRAIN_POSTURES.has(r.posture as P.MainBrainPosture)) {
       err("主对话模型的运行姿态无效。");
     }
     posture = r.posture as P.MainBrainPosture;
+    postureExplicit = opts?.preserveStoredPosture ? r.postureExplicit === true : r.postureExplicit !== false;
+  } else if (r.postureExplicit === true) {
+    err("主对话模型的运行姿态无效。");
   }
-  return { provider: P.mainBrainProviderId(kind), modelId, thinkingLevel, posture };
+  return postureExplicit
+    ? { provider: P.mainBrainProviderId(kind), modelId, thinkingLevel, posture, postureExplicit: true }
+    : { provider: P.mainBrainProviderId(kind), modelId, thinkingLevel, posture };
 }
 
 export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined, clientsMap?: Readonly<Record<string, P.ExternalClientConnection>>) {
@@ -134,11 +146,16 @@ export function resolveMainBrainBlockUpdate(
   val: Record<string, unknown>, prev: P.MainBrainConfig | undefined, clients?: Readonly<Record<string, P.ExternalClientConnection>>,
 ): P.MainBrainConfig | undefined {
   const hasExplicit = Object.hasOwn(val, "mainBrain");
-  const next = hasExplicit
+  let next = hasExplicit
     ? parseMainBrainConfig(val.mainBrain)
-    : (val.defaultProvider !== undefined || val.defaultModel !== undefined ? undefined : (prev ? parseMainBrainConfig(prev) : undefined));
-  const prevNorm = prev ? (() => { try { return parseMainBrainConfig(prev); } catch { return prev; } })() : undefined;
-  if (next && hasExplicit && (!prevNorm || !isDeepStrictEqual(next, prevNorm))) validateMainBrainConfig(next, clients);
+    : (val.defaultProvider !== undefined || val.defaultModel !== undefined ? undefined : (prev ? parseMainBrainConfig(prev, { preserveStoredPosture: true }) : undefined));
+  const prevNorm = prev ? (() => { try { return parseMainBrainConfig(prev, { preserveStoredPosture: true }); } catch { return prev; } })() : undefined;
+  const pubShape = (m: P.MainBrainConfig | undefined) => (m ? (({ postureExplicit: _pe, ...rest }) => rest)(m) : undefined);
+  const unchanged = Boolean(next && prevNorm && isDeepStrictEqual(pubShape(next), pubShape(prevNorm)));
+  if (unchanged && next && prevNorm && !prevNorm.postureExplicit && (asRecord(val.mainBrain)?.postureExplicit !== true)) {
+    next = pubShape(next);
+  }
+  if (next && hasExplicit && !unchanged) validateMainBrainConfig(next, clients);
   return next;
 }
 

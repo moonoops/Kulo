@@ -31,6 +31,7 @@ import {
   resolveEffectiveMainBrainPosture,
 } from "../packages/hub/src/main-brain-acp-runner.js";
 import { createMainBrainMcpDispatcher, sumMainBrainTicketForTest } from "../packages/hub/src/main-brain-wiring.js";
+import { parseMainBrainConfig } from "../packages/hub/src/settings-roles.js";
 import {
   buildMainBrainAssistantMessage, buildMainBrainDeltaContext, buildMainBrainFallbackAlternatives,
   fixedMainBrainFallbackMessage, generateMainBrainFallback,
@@ -1085,6 +1086,20 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(resolveEffectiveMainBrainPosture("hermes", undefined, verifiedRoles)).toBe("isolated_brain");
     // Explicit posture override always wins
     expect(resolveEffectiveMainBrainPosture("hermes", "federated_os", verifiedRoles)).toBe("federated_os");
+    // parseMainBrainConfig default posture (posture omitted) stays non-explicit so runner switches to isolated_brain when verified workers exist
+    const parsedDefault = parseMainBrainConfig({ provider: "acp:hermes", modelId: "m1" })!;
+    expect(parsedDefault).toEqual({ provider: "acp:hermes", modelId: "m1", thinkingLevel: "medium", posture: "federated_os" });
+    expect(parsedDefault.postureExplicit).toBeUndefined();
+    const rehydratedDefault = parseMainBrainConfig(parsedDefault, { preserveStoredPosture: true })!;
+    expect(rehydratedDefault.postureExplicit).toBeUndefined();
+    expect(resolveEffectiveMainBrainPosture("hermes", rehydratedDefault.posture, verifiedRoles, rehydratedDefault.postureExplicit === true)).toBe("isolated_brain");
+    expect(resolveEffectiveMainBrainPosture("hermes", rehydratedDefault.posture, undefined, rehydratedDefault.postureExplicit === true)).toBe("federated_os");
+    // Explicit posture saved via parseMainBrainConfig sets postureExplicit: true and survives hydration
+    const parsedExplicit = parseMainBrainConfig({ provider: "acp:hermes", modelId: "m1", posture: "federated_os" })!;
+    expect(parsedExplicit.postureExplicit).toBe(true);
+    const rehydratedExplicit = parseMainBrainConfig(parsedExplicit, { preserveStoredPosture: true })!;
+    expect(rehydratedExplicit.postureExplicit).toBe(true);
+    expect(resolveEffectiveMainBrainPosture("hermes", rehydratedExplicit.posture, verifiedRoles, rehydratedExplicit.postureExplicit === true)).toBe("federated_os");
 
     // Capability arbitration: isolated_brain Hermes keeps kulo_browser enabled and suppresses kulo_web only when nativeWebSearch=true
     const arbIso = arbitrateCapabilities({

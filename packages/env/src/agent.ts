@@ -478,8 +478,10 @@ export class KuloEnvAgent {
     const ws = this.#s.ws;
     if (!ws || !this.#isLive(ws)) throw new Error("Hub is offline; task tool request was not sent");
     const { runId, taskId, runEpoch, cwd, allowSubagents, name, args } = scope;
+    const isMainBrain = "scopeKind" in scope && scope.scopeKind === "main";
+    const timeoutMs = isMainBrain || name === "kulo_dispatch" || name === "kulo_collab_call" ? 120_000 : 45_000;
     return this.#extTools.open({
-      envId: this.#o.envId, ws, meta: scope, timeoutMs: 45_000, limit: 32,
+      envId: this.#o.envId, ws, meta: scope, timeoutMs, limit: 32,
       limitError: "External task tool request limit reached", timeoutError: "Hub task tool request timed out; inspect task state before retrying",
       dispatch: (e) => this.#send(ws, { type: "env.external_agent_tool_request", requestId: e.id, ...mainScopeMeta(scope), runId, taskId, runEpoch, cwd, allowSubagents, name, args }),
     });

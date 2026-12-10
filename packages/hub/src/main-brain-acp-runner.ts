@@ -123,10 +123,11 @@ export function resolveEffectiveMainBrainPosture(
   kind: P.ExternalAgentKind,
   explicitPosture: P.MainBrainPosture | undefined,
   roles?: Readonly<Record<string, P.RolePreset>>,
+  postureExplicit?: boolean,
 ): P.MainBrainPosture {
-  if (explicitPosture) return explicitPosture;
+  if (explicitPosture && (postureExplicit ?? true)) return explicitPosture;
   if (kind === "hermes" && hasVerifiedExternalWorkers(roles)) return "isolated_brain";
-  return P.mainBrainPostureForKind(kind);
+  return explicitPosture ?? P.mainBrainPostureForKind(kind);
 }
 
 export class MainBrainAcpRunner {
@@ -273,7 +274,7 @@ export class MainBrainAcpRunner {
     })();
     if (!resolvedBinding) return undefined;
     const targetEnvId = envId ?? resolvedBinding.envId;
-    const posture = resolveEffectiveMainBrainPosture(resolvedBinding.kind, mb?.posture, settings.roles);
+    const posture = resolveEffectiveMainBrainPosture(resolvedBinding.kind, mb?.posture, settings.roles, mb?.postureExplicit === true);
     const getSkillBundlesFn = this.#d.getSkillBundlePaths ?? settings.getSkillBundlePaths;
     const rawBundlePaths = (await getSkillBundlesFn?.(targetKind).catch(() => [])) ?? [];
     const safeSkillBundles = rawBundlePaths.filter((p) => typeof p === "string" && path.isAbsolute(p) && !p.split(/[\\/]/).includes(".."));
@@ -470,7 +471,7 @@ export class MainBrainAcpRunner {
       ), prevSessionId = sameClient ? prev?.sessionId : undefined;
       a.envId = client.envId;
       a.runId = `mb-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-      const posture: P.MainBrainPosture = resolveEffectiveMainBrainPosture(client.kind, mb.posture, settings.roles);
+      const posture: P.MainBrainPosture = resolveEffectiveMainBrainPosture(client.kind, mb.posture, settings.roles, mb.postureExplicit === true);
       const isFederated = posture === "federated_os";
       const getLivingSummaryFn = this.#d.getLivingSummary ?? settings.getLivingSummary;
       const getSkillBundlesFn = this.#d.getSkillBundlePaths ?? settings.getSkillBundlePaths;

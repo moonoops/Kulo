@@ -256,7 +256,8 @@ export interface CustomProviderConfig {
 
 export interface CompactionConfig { enabled: boolean; reserveTokens: number; keepRecentTokens: number; backgroundTokens: number }
 export interface MainBrainConfig {
-  provider: MainBrainProviderId; modelId: string; thinkingLevel: ThinkingEffort; posture?: MainBrainPosture;
+  provider: MainBrainProviderId; modelId: string; thinkingLevel: ThinkingEffort;
+  posture?: MainBrainPosture; postureExplicit?: true;
 }
 
 export interface ModelGatewayConfig {
