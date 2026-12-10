@@ -22,6 +22,12 @@ import {
 import { mainBrainInstructionTracker, type InstructionDeltaTracker } from "./main-brain-turn-context.js";
 import type { WarmSessionPool } from "./warm-session-pool.js";
 import { prepareAgentSkillLaunch, resolveSkillSlugFromDir } from "./skill-projector.js";
+import { ensureHermesIsolationConfig } from "./hermes-isolation.js";
+
+export {
+  cleanupHermesGatewaysForEnv, ensureHermesIsolationConfig, HERMES_ISOLATED_DISABLED_TOOLSETS,
+  HERMES_ISOLATED_IDLE_EXIT_SECONDS, hermesIsolatedHomePath, renderIsolatedHermesConfigYaml, stopOwnedHermesGateway,
+} from "./hermes-isolation.js";
 
 export {
   decideMainBrainPermission, findMainBrainCommandRedline, isAllowedMainBrainPermission, isMainBrainRedlinePath,
@@ -284,6 +290,9 @@ export function prepareMainBrainAcpLaunchConfig(o: {
       warmEnv = { DSH_HOME: dsh.dshHome };
     } else if (kind === "opencode") {
       extraArgs = ["--pure"];
+    } else if (kind === "hermes") {
+      const hermes = ensureHermesIsolationConfig({ stateDir, homeDir: home });
+      warmEnv = { HERMES_HOME: hermes.hermesHome };
     } else if (kind === "claude-code") {
       const pluginDirs = [...new Set(skillLaunch.claudePluginDirs)];
       if (pluginDirs.length) extraArgs = pluginDirs.flatMap((d) => ["--plugin-dir", d]);

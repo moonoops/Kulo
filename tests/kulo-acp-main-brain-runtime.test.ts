@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { AssistantEntry, createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import {
-  MAIN_BRAIN_MCP_TOOL_NAMES, resolveEffectiveExecutionMode, TRUSTED_HOST_EXECUTION_CAPABILITY,
+  MAIN_BRAIN_MCP_TOOL_NAMES, mainBrainPostureForKind, resolveEffectiveExecutionMode, TRUSTED_HOST_EXECUTION_CAPABILITY,
   type ExternalAgentRequest, type ExternalAgentResponse, type ExternalAgentRun,
   type ExternalClientConnection,
 } from "@kulo/protocol";
@@ -17,13 +18,19 @@ import { buildWorkerSandboxProfile, defaultProtectedPaths } from "../packages/en
 import { KuloEnvAgent } from "../packages/env/src/agent.js";
 import { MAIN_BRAIN_MCP_TOOLS, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import {
-  decideMainBrainPermission, findMainBrainCommandRedline, FULL_REFRESH_EVERY, InstructionDeltaTracker,
-  isMainBrainRedlinePath, KULO_PINNED_SECTION_MARKER, launchMainBrainAcpTurn,
+  cleanupHermesGatewaysForEnv, decideMainBrainPermission, ensureHermesIsolationConfig, findMainBrainCommandRedline,
+  FULL_REFRESH_EVERY, HERMES_ISOLATED_DISABLED_TOOLSETS, HERMES_ISOLATED_IDLE_EXIT_SECONDS,
+  InstructionDeltaTracker, isMainBrainRedlinePath, KULO_PINNED_SECTION_MARKER, launchMainBrainAcpTurn,
+  prepareMainBrainAcpLaunchConfig, renderIsolatedHermesConfigYaml, stopOwnedHermesGateway,
 } from "../packages/env/src/main-brain-acp-host.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { BuiltinMemoryStore } from "../packages/hub/src/builtin-memory-store.js";
 import { arbitrateCapabilities } from "../packages/hub/src/capability-arbitrator.js";
-import { MainBrainAcpRunner, MainBrainStateDoc, pickRunnerFallbackPermissionChoice } from "../packages/hub/src/main-brain-acp-runner.js";
+import {
+  hasVerifiedExternalWorkers, MainBrainAcpRunner, MainBrainStateDoc, pickRunnerFallbackPermissionChoice,
+  resolveEffectiveMainBrainPosture,
+} from "../packages/hub/src/main-brain-acp-runner.js";
+import { createMainBrainMcpDispatcher, sumMainBrainTicketForTest } from "../packages/hub/src/main-brain-wiring.js";
 import {
   buildMainBrainAssistantMessage, buildMainBrainDeltaContext, buildMainBrainFallbackAlternatives,
   fixedMainBrainFallbackMessage, generateMainBrainFallback,
@@ -998,5 +1005,204 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     });
     expect(sparse).toHaveLength(10);
     expect(sparseMeta).toEqual({ totalMatched: 10, truncated: false });
+  });
+
+  it("11. R3-1: kulo_dispatch emits anti-polling background_running hint; kulo_tasks status/inspect mark terminal ready as completed", async () => {
+    const longSummary = `Deliverable summary: ${"x".repeat(1200)} END_MARKER`;
+    let returnInline = false;
+    const dispatcher = createMainBrainMcpDispatcher({
+      authorizeToolCall: () => ({ conversationId: 1, topicId: "t1", inputEntryIds: [1], envId: "local", markPrivateHealth: () => {} }),
+      redact: (s) => s,
+      memoryRecall: async () => [],
+      memoryRetain: async () => ({ stored: true }),
+      historySearch: async () => [],
+      dispatchTicketForModel: async () => ({
+        ticket: { id: "T-0001", status: returnInline ? "ready" : "running" },
+        ...(returnInline ? { inlineDelivery: { summary: "done" } } : {}),
+      }),
+      listTickets: async () => ({
+        tickets: [
+          sumMainBrainTicketForTest({
+            id: "T-0001", title: "Generate cert", goal: "g", scope: "s", role: "opencode", envId: "linux-box",
+            status: "ready", runEpoch: 1, createdAt: 1, updatedAt: 2, originConversationId: 1,
+            latestReport: { state: "ready", summary: longSummary, at: 2 },
+            externalExecution: {
+              binding: { kind: "opencode", envId: "linux-box" }, workspaceMode: "direct", promptMode: "direct",
+              status: "completed", startedAt: 1,
+            },
+          } as never, (s) => s),
+        ],
+      }),
+      inspectWorker: async () => ({
+        ticketId: "T-0001", title: "Generate cert", role: "opencode", status: "ready", phase: "responding",
+        external: { kind: "opencode", workspaceMode: "staged", stagedCwd: "/tmp/staged-1" },
+      }),
+      stopTicket: async () => ({ id: "T-0001", status: "stopped" }),
+    });
+    const base = { scopeKind: "main" as const, allowSubagents: false as const, envId: "local", runId: "r1", taskId: "t1", runEpoch: 1, cwd: "/tmp", conversationId: 1, turnToken: "tok" };
+
+    // Non-inline dispatch returns background_running + anti-polling next_action
+    const bgRes = await dispatcher({ ...base, name: "kulo_dispatch", args: { goal: "Run long build" } }) as Record<string, unknown>;
+    expect(bgRes.background_running).toBe(true);
+    expect(String(bgRes.next_action)).toContain("Do NOT poll kulo_tasks");
+
+    // Inline delivery omits background_running
+    returnInline = true;
+    const inlineRes = await dispatcher({ ...base, name: "kulo_dispatch", args: { goal: "Quick check" } }) as Record<string, unknown>;
+    expect(inlineRes.background_running).toBeUndefined();
+    expect(inlineRes.inline_delivery).toEqual({ summary: "done" });
+
+    // kulo_tasks(status) marks ready as completed, expands summary to 2000 chars
+    const stRes = await dispatcher({ ...base, name: "kulo_tasks", args: { action: "status", task_id: "T-0001" } }) as { tickets: Array<Record<string, unknown>> };
+    expect(stRes.tickets[0]).toMatchObject({
+      status: "ready", completed: true, state_label: "completed (ready for delivery)", has_pending_staged_diff: false,
+    });
+    expect(String(stRes.tickets[0]!.summary)).toContain("END_MARKER");
+    expect(String(stRes.tickets[0]!.next_action)).toContain("Deliver the verified outcome");
+
+    // kulo_tasks(inspect) clears stale phase="responding" -> "completed" and flags staged diff
+    const inspRes = await dispatcher({ ...base, name: "kulo_tasks", args: { action: "inspect", task_id: "T-0001" } }) as Record<string, unknown>;
+    expect(inspRes).toMatchObject({
+      status: "ready", phase: "completed", completed: true,
+      state_label: "completed (ready for delivery)", has_pending_staged_diff: true,
+    });
+    expect(String(inspRes.next_action)).toContain("kulo_tasks(action='apply')");
+  });
+
+  it("12. R3-2: Hermes isolated_brain config strips local toolsets without mutating ~/.hermes and dynamic posture switches only when verified external workers exist", () => {
+    // Static default stays federated_os
+    expect(mainBrainPostureForKind("hermes")).toBe("federated_os");
+    expect(hasVerifiedExternalWorkers(undefined)).toBe(false);
+    expect(resolveEffectiveMainBrainPosture("hermes", undefined, undefined)).toBe("federated_os");
+    expect(resolveEffectiveMainBrainPosture("hermes", undefined, {
+      r1: { id: "r1", label: "Unverified", whenToUse: "x", prompt: "p", enabled: true, external: { kind: "antigravity", envId: "local" } },
+      r2: { id: "r2", label: "Disabled", whenToUse: "x", prompt: "p", enabled: false, external: { kind: "antigravity", envId: "local", verifiedAt: 1 } },
+    })).toBe("federated_os");
+    const verifiedRoles = {
+      agy: { id: "agy", label: "Agy", whenToUse: "x", prompt: "p", enabled: true, external: { kind: "antigravity" as const, envId: "local", verifiedAt: 100 } },
+    };
+    expect(hasVerifiedExternalWorkers(verifiedRoles)).toBe(true);
+    expect(resolveEffectiveMainBrainPosture("hermes", undefined, verifiedRoles)).toBe("isolated_brain");
+    // Explicit posture override always wins
+    expect(resolveEffectiveMainBrainPosture("hermes", "federated_os", verifiedRoles)).toBe("federated_os");
+
+    // Capability arbitration: isolated_brain Hermes keeps kulo_browser enabled and suppresses kulo_web only when nativeWebSearch=true
+    const arbIso = arbitrateCapabilities({
+      scope: "main", kind: "hermes", posture: "isolated_brain",
+      nativeWebSearch: true, nativeBrowser: true,
+      host: { memoryEnabled: true, browserEnabled: true, desktopEnabled: false, androidOnline: false, hasSkills: false, hasConnections: false, allowCollab: false },
+    });
+    expect(arbIso.enabledMcpTools).toContain("kulo_browser");
+    expect(arbIso.suppressedReasons.kulo_web).toBe("native_web_search");
+
+    // Isolated HERMES_HOME config synthesis preserves model/web, strips local/MCP toolsets, never mutates source ~/.hermes
+    const root = mkTemp("kulo-hermes-iso-");
+    const fakeHome = path.join(root, "home");
+    const srcHermes = path.join(fakeHome, ".hermes");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(srcHermes, { recursive: true });
+    const origCfg = [
+      "model:",
+      "  default: qwen4-35b",
+      "  provider: custom",
+      "  base_url: http://127.0.0.1:8000/v1",
+      "agent:",
+      "  max_turns: 40",
+      "  disabled_toolsets:",
+      "    - spotify",
+      "platform_toolsets:",
+      "  acp:",
+      "    - hermes-acp",
+      "mcp_servers:",
+      "  personal_mcp:",
+      "    command: npx",
+      "web:",
+      "  search_backend: brave-free",
+      "gateway:",
+      "  unmanaged_idle_exit_seconds: 600",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(srcHermes, "config.yaml"), origCfg);
+    fs.writeFileSync(path.join(srcHermes, ".env"), "OPENAI_API_KEY=demo-key\n");
+    fs.writeFileSync(path.join(srcHermes, "auth.json"), '{"active":true}');
+    fs.writeFileSync(path.join(srcHermes, "gateway.lock"), "do-not-link");
+
+    const prevEnv = process.env.HERMES_HOME;
+    delete process.env.HERMES_HOME;
+    try {
+      const iso = ensureHermesIsolationConfig({ stateDir, homeDir: fakeHome });
+      expect(fs.readFileSync(path.join(srcHermes, "config.yaml"), "utf8")).toBe(origCfg);
+      expect(fs.existsSync(path.join(iso.hermesHome, "gateway.lock"))).toBe(false);
+      expect(fs.readFileSync(path.join(iso.hermesHome, ".env"), "utf8")).toBe("OPENAI_API_KEY=demo-key\n");
+      expect(fs.readFileSync(path.join(iso.hermesHome, "auth.json"), "utf8")).toBe('{"active":true}');
+      const cfgText = fs.readFileSync(iso.configPath, "utf8");
+      expect(cfgText).toContain("default: qwen4-35b");
+      expect(cfgText).toContain("base_url: http://127.0.0.1:8000/v1");
+      expect(cfgText).toContain("max_turns: 40");
+      expect(cfgText).toContain("search_backend: brave-free");
+      expect(cfgText).not.toContain("personal_mcp");
+      expect(cfgText).not.toContain("hermes-acp");
+      expect(cfgText).toContain("platform_toolsets:\n  acp:\n    - web");
+      expect(cfgText).toContain("mcp_servers: {}");
+      expect(cfgText).toContain(`unmanaged_idle_exit_seconds: ${HERMES_ISOLATED_IDLE_EXIT_SECONDS}`);
+      for (const ts of ["terminal", "file", "code_execution", "delegation", "memory", "session_search", "browser", "mobile_device"]) {
+        expect(HERMES_ISOLATED_DISABLED_TOOLSETS).toContain(ts);
+        expect(cfgText).toContain(`    - ${ts}`);
+      }
+      const launch = prepareMainBrainAcpLaunchConfig({ stateDir, kind: "hermes", posture: "isolated_brain", homeDir: fakeHome });
+      expect(launch.warmEnv?.HERMES_HOME).toBe(iso.hermesHome);
+      expect(launch.noLocalClient).toBe(true);
+      expect(launch.readOnly).toBe(true);
+    } finally {
+      if (prevEnv === undefined) delete process.env.HERMES_HOME;
+      else process.env.HERMES_HOME = prevEnv;
+    }
+
+    // Empty source YAML also yields valid isolated config
+    expect(renderIsolatedHermesConfigYaml("")).toContain("platform_toolsets:\n  acp:\n    - web");
+
+    // isolated_brain prompt carries delegation + anti-polling instructions
+    const isoPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "en", kind: "hermes", posture: "isolated_brain", roles: verifiedRoles });
+    expect(isoPrompt).toContain("Orchestrator delegation (isolated_brain)");
+    expect(isoPrompt).toContain("do NOT poll kulo_tasks in a loop");
+  });
+
+  it("13. R3-3: stopOwnedHermesGateway & cleanupHermesGatewaysForEnv stop idle-exit gateways without touching supervised or default ~/.hermes gateways", async () => {
+    const root = mkTemp("kulo-hermes-gw-");
+    const stateDir = path.join(root, "state");
+    const fakeHome = path.join(root, "home");
+    const isoHome = path.join(stateDir, "main-brain-hermes-isolated");
+    const customHome = path.join(root, "custom-hermes");
+    const defaultHermes = path.join(fakeHome, ".hermes");
+    for (const d of [isoHome, customHome, defaultHermes]) fs.mkdirSync(d, { recursive: true });
+
+    const spawnDummyGateway = (extraArg: string) => {
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "hermes", "gateway", "run", extraArg], { stdio: "ignore" });
+      regCleanup(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } });
+      return child;
+    };
+
+    const isoChild = spawnDummyGateway("--idle-exit");
+    const supChild = spawnDummyGateway("--external-supervisor");
+    const defChild = spawnDummyGateway("--idle-exit");
+    fs.writeFileSync(path.join(isoHome, "gateway.pid"), JSON.stringify({
+      pid: isoChild.pid, kind: "hermes-gateway", argv: ["hermes", "gateway", "run", "--quiet", "--idle-exit"], hermes_home: isoHome,
+    }));
+    fs.writeFileSync(path.join(customHome, "gateway.pid"), JSON.stringify({
+      pid: supChild.pid, kind: "hermes-gateway", argv: ["hermes", "gateway", "run", "--external-supervisor"], hermes_home: customHome,
+    }));
+    fs.writeFileSync(path.join(defaultHermes, "gateway.pid"), JSON.stringify({
+      pid: defChild.pid, kind: "hermes-gateway", argv: ["hermes", "gateway", "run", "--quiet", "--idle-exit"], hermes_home: defaultHermes,
+    }));
+
+    // Supervised gateway is NOT stopped when requireIdleExit=true
+    expect(await stopOwnedHermesGateway(customHome, { requireIdleExit: true })).toBe(false);
+    expect(() => process.kill(supChild.pid!, 0)).not.toThrow();
+
+    // cleanupHermesGatewaysForEnv stops isoHome, spares supervised customHome and spares default ~/.hermes
+    await cleanupHermesGatewaysForEnv(stateDir, [customHome, defaultHermes], fakeHome);
+    await waitFor(() => { try { process.kill(isoChild.pid!, 0); return undefined; } catch { return true; } }, 2_000);
+    expect(() => process.kill(supChild.pid!, 0)).not.toThrow();
+    expect(() => process.kill(defChild.pid!, 0)).not.toThrow();
   });
 });

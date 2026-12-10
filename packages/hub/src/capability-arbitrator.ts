@@ -114,7 +114,7 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
   }
 
   const effectiveNativeWebSearch = input.nativeWebSearch === true
-    && !(isMain && input.posture === "isolated_brain" && input.kind !== "antigravity");
+    && !(isMain && input.posture === "isolated_brain" && input.kind !== "antigravity" && input.kind !== "hermes");
   if (effectiveNativeWebSearch) suppress("kulo_web", "native_web_search");
   else enable("kulo_web");
 

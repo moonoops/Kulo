@@ -116,6 +116,19 @@ function absorbMeta(a: ActiveTurn, s: QueuedTurn): number | undefined {
   return added;
 }
 
+export function hasVerifiedExternalWorkers(roles?: Readonly<Record<string, P.RolePreset>>): boolean {
+  return Object.values(roles ?? {}).some((r) => r.enabled !== false && Boolean(r.external?.verifiedAt));
+}
+export function resolveEffectiveMainBrainPosture(
+  kind: P.ExternalAgentKind,
+  explicitPosture: P.MainBrainPosture | undefined,
+  roles?: Readonly<Record<string, P.RolePreset>>,
+): P.MainBrainPosture {
+  if (explicitPosture) return explicitPosture;
+  if (kind === "hermes" && hasVerifiedExternalWorkers(roles)) return "isolated_brain";
+  return P.mainBrainPostureForKind(kind);
+}
+
 export class MainBrainAcpRunner {
   readonly #d: RunnerDeps;
   readonly #queues = new Map<number, QueuedTurn[]>();
@@ -260,7 +273,7 @@ export class MainBrainAcpRunner {
     })();
     if (!resolvedBinding) return undefined;
     const targetEnvId = envId ?? resolvedBinding.envId;
-    const posture = mb?.posture ?? P.mainBrainPostureForKind(resolvedBinding.kind);
+    const posture = resolveEffectiveMainBrainPosture(resolvedBinding.kind, mb?.posture, settings.roles);
     const getSkillBundlesFn = this.#d.getSkillBundlePaths ?? settings.getSkillBundlePaths;
     const rawBundlePaths = (await getSkillBundlesFn?.(targetKind).catch(() => [])) ?? [];
     const safeSkillBundles = rawBundlePaths.filter((p) => typeof p === "string" && path.isAbsolute(p) && !p.split(/[\\/]/).includes(".."));
@@ -457,7 +470,7 @@ export class MainBrainAcpRunner {
       ), prevSessionId = sameClient ? prev?.sessionId : undefined;
       a.envId = client.envId;
       a.runId = `mb-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-      const posture: P.MainBrainPosture = mb.posture ?? P.mainBrainPostureForKind(client.kind);
+      const posture: P.MainBrainPosture = resolveEffectiveMainBrainPosture(client.kind, mb.posture, settings.roles);
       const isFederated = posture === "federated_os";
       const getLivingSummaryFn = this.#d.getLivingSummary ?? settings.getLivingSummary;
       const getSkillBundlesFn = this.#d.getSkillBundlePaths ?? settings.getSkillBundlePaths;

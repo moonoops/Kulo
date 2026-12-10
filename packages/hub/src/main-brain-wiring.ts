@@ -179,9 +179,15 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           attachmentIds: atts?.length ? atts : undefined, executeAt, repeatEverySeconds,
           originConversationId: turn.conversationId, originTurn,
         }), BACKGROUND_CONTEXT);
+        const backgroundRunning = !out.inlineDelivery && !out.blockedByPendingMerge
+          && (out.ticket.status === "running" || out.ticket.status === "queued" || Boolean(out.ticket.schedule));
         return clean(compact({
           ticket: out.ticket, inline_delivery: out.inlineDelivery,
           blocked_by_pending_merge: out.blockedByPendingMerge,
+          ...(backgroundRunning ? {
+            background_running: true,
+            next_action: "Worker is running in the background. Do NOT poll kulo_tasks in a loop — briefly inform the user and end your turn now; Kulo will automatically wake you with [KULO_WORKER_RELAY] when the worker finishes.",
+          } : {}),
         }));
       }
       case "kulo_tasks": {
@@ -192,7 +198,8 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         if (a.action === "status") return clean(await deps.listTickets(turn.conversationId, optText(a.task_id, "任务", 120)));
         if (a.action === "inspect") {
           if (!deps.inspectWorker) fail("main_brain_tool_unavailable", "任务详情查询暂不可用。");
-          return clean(await deps.inspectWorker(turn.conversationId, reqText(a.task_id, "任务", 120), BACKGROUND_CONTEXT));
+          const inspected = await deps.inspectWorker(turn.conversationId, reqText(a.task_id, "任务", 120), BACKGROUND_CONTEXT);
+          return clean(enrichInspectResult(inspected));
         }
         if (a.action === "diff") {
           if (!deps.inspectStagedDiff) fail("main_brain_tool_unavailable", "暂存差异查看暂不可用。");
@@ -293,17 +300,67 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
 
 export interface MainBrainWiring { runner: MainBrainAcpRunner; close(): Promise<void>; }
 
+const TERMINAL_TICKET_STATUSES = new Set(["ready", "closed", "failed", "stopped"]);
+
+function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean): {
+  completed?: true; state_label?: string; has_pending_staged_diff?: boolean; next_action: string;
+} {
+  if (!TERMINAL_TICKET_STATUSES.has(status)) {
+    return {
+      next_action: "Worker is still active in the background. Do NOT poll kulo_tasks in a loop — briefly inform the user and end your turn now; Kulo will automatically wake you with [KULO_WORKER_RELAY] when the worker finishes.",
+    };
+  }
+  const state_label = status === "ready"
+    ? "completed (ready for delivery)"
+    : status === "closed" ? "completed (closed)" : status === "failed" ? "failed (terminal)" : "stopped (terminal)";
+  const next_action = status === "ready"
+    ? (hasPendingStagedDiff
+      ? "Worker has finished with staged workspace changes. Review via kulo_tasks(action='diff') if needed, merge via kulo_tasks(action='apply'), and deliver the verified outcome to the user now."
+      : "Worker has finished (status='ready' means completed). Deliver the verified outcome to the user now — do NOT wait or poll further.")
+    : status === "closed"
+      ? "Worker task is closed. Deliver the verified outcome to the user now."
+      : "Worker ended in a terminal non-success state. Report the error or blocker plainly to the user.";
+  return compact({
+    completed: true as const,
+    state_label,
+    ...(status === "ready" ? { has_pending_staged_diff: hasPendingStagedDiff } : {}),
+    next_action,
+  }) as { completed?: true; state_label?: string; has_pending_staged_diff?: boolean; next_action: string };
+}
+
+function hasPendingStagedDiffRecord(t: TicketRecord): boolean {
+  if (t.status !== "ready") return false;
+  if (t.workspaceStaging?.mode === "staged" && !t.workspaceStaging.appliedAt && !t.workspaceStaging.discardedAt && Boolean(t.workspaceStaging.stagedCwd)) return true;
+  return Boolean(t.externalExecution?.workspaceMode === "staged" && !t.externalExecution.stagedAppliedAt && t.externalExecution.stagedCwd);
+}
+
+function enrichInspectResult(inspected: unknown): unknown {
+  if (!inspected || typeof inspected !== "object" || Array.isArray(inspected)) return inspected;
+  const rec = inspected as Record<string, unknown>;
+  const status = typeof rec.status === "string" ? rec.status : undefined;
+  if (!status) return inspected;
+  const ext = rec.external && typeof rec.external === "object" ? rec.external as Record<string, unknown> : undefined;
+  const hasPendingStagedDiff = status === "ready" && ext?.workspaceMode === "staged" && Boolean(ext?.stagedCwd);
+  const hints = buildTicketLifecycleHints(status, hasPendingStagedDiff);
+  const terminalPhase = TERMINAL_TICKET_STATUSES.has(status)
+    ? (status === "ready" || status === "closed" ? "completed" : status)
+    : rec.phase;
+  return compact({ ...rec, phase: terminalPhase, ...hints });
+}
+
 const sumTicket = (t: TicketRecord, redact: (s: string) => string) => compact({
   id: t.id, title: redact(t.title), status: t.status, role: t.role, envId: t.envId, projectId: t.projectId,
   runEpoch: t.runEpoch, waiting: Boolean(t.waiting), updatedAt: t.updatedAt, schedule: t.schedule,
+  ...buildTicketLifecycleHints(t.status, hasPendingStagedDiffRecord(t)),
   pendingPermissions: t.status === "running" && t.externalExecution?.pendingPermissions?.length
     ? t.externalExecution.pendingPermissions.map((p) => ({
         id: p.id, title: redact(p.title).slice(0, 200),
         choices: p.choices.map((c) => ({ id: c.id, label: redact(c.label) })),
       }))
     : undefined,
-  summary: t.latestReport?.summary ? redact(t.latestReport.summary).slice(0, 400) : undefined,
+  summary: t.latestReport?.summary ? redact(t.latestReport.summary).slice(0, 2000) : undefined,
 });
+export { sumTicket as sumMainBrainTicketForTest };
 
 async function* readChunks(h: fs.promises.FileHandle, size: number): AsyncGenerator<Uint8Array> {
   for (let off = 0; off < size; ) {

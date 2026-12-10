@@ -455,8 +455,11 @@ export class TicketInspectionService {
       const { liveUsage, liveMode } = this.#extTelemetry(t, run);
       const touched = run?.touchedFiles ?? ext.touchedFiles;
       const perms = run?.permissions ?? ext.pendingPermissions ?? [];
+      const terminalPhase = t.status === "ready" || t.status === "closed"
+        ? "completed"
+        : (t.status === "failed" || t.status === "stopped" ? t.status : undefined);
       return boundInspectResult(compact({
-        ...base, phase: run?.phase ?? ext.phase, touchedFiles: touched?.length ? [...touched] : undefined,
+        ...base, phase: terminalPhase ?? run?.phase ?? ext.phase, touchedFiles: touched?.length ? [...touched] : undefined,
         runningDurationSec: t.startedRunningAt !== undefined ? secSince(t.startedRunningAt) : undefined,
         idleSec: secSince(lastAct), busy: isExtBusy(t, run), streamingPreview: run?.text ? run.text.slice(-1200) : undefined,
         activeTools: perms.map((p) => ({ callId: p.id, name: p.title, status: "waiting" })),
@@ -491,8 +494,11 @@ export class TicketInspectionService {
       outputTail: tool.output && !BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS.has(tool.name) ? tool.output.slice(-300) : undefined,
     }));
     const proj = inferBuiltInWorkerPhaseAndFiles({ activeTools, recentEntries, streamingPreview, workspaceDir: S.getEffectiveWorkspaceDir(t) });
+    const terminalPhase = t.status === "ready" || t.status === "closed"
+      ? "completed"
+      : (t.status === "failed" || t.status === "stopped" ? t.status : undefined);
     return boundInspectResult(compact({
-      ...base, phase: proj.phase, touchedFiles: proj.touchedFiles?.length ? proj.touchedFiles : undefined,
+      ...base, phase: terminalPhase ?? proj.phase, touchedFiles: proj.touchedFiles?.length ? proj.touchedFiles : undefined,
       runningDurationSec: t.status === "running" && t.startedRunningAt ? secSince(t.startedRunningAt) : undefined,
       idleSec: t.status === "running" && lastAct > 0 ? secSince(lastAct) : undefined,
       busy: Boolean(live?.run), turns: live?.run?.turns, streamingPreview, thinkingPreview, activeTools,

@@ -16,7 +16,8 @@ import {
   type MainBrainMcpInvocation, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
 import {
-  ensureMainBrainIsolationDirs, launchMainBrainAcpTurn, prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture,
+  cleanupHermesGatewaysForEnv, ensureMainBrainIsolationDirs, launchMainBrainAcpTurn,
+  prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture,
 } from "./main-brain-acp-host.js";
 import * as Q from "./external-agent-quota.js";
 import * as R from "./external-agent-rpc.js";
@@ -76,6 +77,7 @@ export class ExternalAgentService {
   readonly #sec = new S.EnvSecretCache();
   readonly #p: S.RunReceiptPersister<S.StoredRun>;
   readonly #warmPool = new WarmSessionPool();
+  readonly #hermesHomes = new Set<string>();
   readonly #bg = new Set<Promise<unknown>>();
   readonly #s = {
     closed: false, bgErr: undefined as Error | undefined, recovery: undefined as Promise<void> | undefined,
@@ -129,6 +131,10 @@ export class ExternalAgentService {
     if (this.#s.closed) throw new Error("Runtime closed");
     if (!isExternalAgentRequest(req)) throw new Error("Invalid external agent request");
     if (sig?.aborted) throw new Error("Request aborted");
+    if ((req.operation === "run" || req.operation === "prewarm" || req.operation === "probe")
+      && req.binding.kind === "hermes" && process.env.HERMES_HOME?.trim()) {
+      this.#hermesHomes.add(process.env.HERMES_HOME.trim());
+    }
     if (req.operation === "detect") return { type: "detection", detection: await this.#detect(req.kind, req.executable) };
     if (req.operation === "probe") return { type: "detection", detection: await this.#probe(req.binding, req.modelId) };
     if (req.operation === "prewarm") {
@@ -863,6 +869,7 @@ export class ExternalAgentService {
     await this.#stopMatching(() => true, "Env runtime stopped");
     await this.#warmPool.closeAll();
     while (this.#bg.size) await Promise.allSettled([...this.#bg]);
+    await cleanupHermesGatewaysForEnv(this.rootDir, this.#hermesHomes).catch(() => {});
     await this.#p.flushAll();
     if (this.#s.bgErr) throw this.#s.bgErr;
   }
