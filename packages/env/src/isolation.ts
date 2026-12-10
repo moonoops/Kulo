@@ -34,10 +34,11 @@ export interface WorkerSandbox {
 }
 
 const SENSITIVE_CONFIG_SUBDIRS =
-  "gh gcloud rclone op 1Password sops hub configstore netlify vercel stripe doctl helm firebase aws azure codex claude anthropic openai kulo heroku tailscale fly railway supabase cloudflare wrangler docker kubernetes pip pypirc npm pnpm yarn cursor zed opencode github-copilot kiro grok".split(" ");
+  "gh gcloud rclone op 1Password sops hub configstore netlify vercel stripe doctl helm firebase aws azure codex claude anthropic openai kulo heroku tailscale fly railway supabase cloudflare wrangler docker kubernetes pip pypirc npm pnpm yarn cursor zed opencode github-copilot kiro grok hermes openclaw".split(" ");
 const DEFAULT_PROTECTED_REL = [
   ".ssh", ".gnupg", ".kube", ".claude", ".codex", ".gemini", ".antigravity", ".agents", ".grok",
-  ".cursor", ".opencode", ".local/share/opencode", ".kiro", ".copilot", ".config/Kulo", ".config/Kulo Dev",
+  ".cursor", ".opencode", ".local/share/opencode", ".kiro", ".copilot", ".hermes", ".openclaw",
+  ".config/Kulo", ".config/Kulo Dev",
   ".kulo", ".dsh", ".aws", ".azure", ".netrc", ".git-credentials",
   "AppData/Roaming/Kulo", "AppData/Roaming/Kulo Dev",
   "AppData/Roaming/Microsoft/Credentials", "AppData/Local/Microsoft/Credentials",
@@ -274,13 +275,24 @@ export function discoverGitWriteDeniedPaths(workspaceDir: string): string[] {
   return [...targets];
 }
 
+function isExecutableRuntimeReadOnlyDir(
+  candidate: string, protectedEntry: string, executable: string, writableSet: ReadonlySet<string>, homePaths: CanonicalHomePaths,
+): boolean {
+  return !writableSet.has(candidate)
+    && !isCanonicalApplicationPrivatePath(protectedEntry, homePaths)
+    && candidate !== protectedEntry
+    && inside(executable, candidate)
+    && inside(candidate, protectedEntry);
+}
+
 function validateSandboxPolicy(options: {
-  visiblePaths: readonly string[]; protectedPaths: readonly string[]; writeDeniedPaths: readonly string[];
+  visiblePaths: readonly string[]; writablePaths?: readonly string[]; protectedPaths: readonly string[]; writeDeniedPaths: readonly string[];
   executable: string; scopedRoots: readonly string[]; network?: WorkerNetworkPolicy; homePaths: CanonicalHomePaths;
 }): void {
   normalizedPorts(options.network?.localConnectPorts);
   normalizedPorts(options.network?.localListenPorts);
   quoted(options.executable);
+  const writableSet = new Set(options.writablePaths ?? options.visiblePaths);
   for (const entry of options.writeDeniedPaths) quoted(entry);
   for (const workspace of options.visiblePaths) {
     quoted(workspace);
@@ -290,6 +302,7 @@ function validateSandboxPolicy(options: {
     }
     if (options.protectedPaths.some((entry) =>
       inside(workspace, entry) &&
+      !isExecutableRuntimeReadOnlyDir(workspace, entry, options.executable, writableSet, options.homePaths) &&
       (isCanonicalApplicationPrivatePath(entry, options.homePaths) ||
         !options.scopedRoots.some((root) => root !== entry && inside(root, entry) && inside(workspace, root))),
     )) throw new Error("Worker workspace overlaps protected Hub data");
@@ -344,7 +357,8 @@ export function buildWorkerSandboxProfile(options: {
   const writeDeniedPaths = uniqueCanon(nativeProtectedPaths(options.writeDeniedPaths ?? []));
   const scopedRoots = [options.workspaceRoot, options.managedScratchRoot].filter((r): r is string => Boolean(r)).map(canonicalExecutionPath);
   const executable = canonicalExecutionPath(options.executable);
-  validateSandboxPolicy({ visiblePaths, protectedPaths, writeDeniedPaths, executable, scopedRoots, network: options.network, homePaths });
+  const writableSet = new Set(writablePaths);
+  validateSandboxPolicy({ visiblePaths, writablePaths, protectedPaths, writeDeniedPaths, executable, scopedRoots, network: options.network, homePaths });
 
   const protectedAncestors = collectAncestors([...protectedPaths, ...writeDeniedPaths], (anc) => visiblePaths.some((r) => inside(anc, r)));
   const ancestorList = ["/", ...collectAncestors([...visiblePaths, executable])];
@@ -364,9 +378,12 @@ export function buildWorkerSandboxProfile(options: {
         ? [] : scopedRoots.filter((root) => root !== entry && inside(root, entry));
       const notSub = (paths: readonly string[]) =>
         eligible.length ? paths.filter((p) => eligible.some((r) => inside(p, r))).map((p) => `(require-not (subpath ${quoted(p)}))`) : [];
+      const execRoSub = readOnlyPaths
+        .filter((p) => isExecutableRuntimeReadOnlyDir(p, entry, executable, writableSet, homePaths))
+        .map((p) => `(require-not (subpath ${quoted(p)}))`);
       const taskEx = notSub(writablePaths);
       const readEx = [
-        ...taskEx, ...notSub(readOnlyPaths),
+        ...taskEx, ...notSub(readOnlyPaths), ...execRoSub,
         ...ancestorList.filter((anc) => inside(anc, entry)).map((anc) => `(require-not (literal ${quoted(anc)}))`),
         ...(inside(executable, entry) ? [`(require-not (literal ${quoted(executable)}))`] : []),
       ];

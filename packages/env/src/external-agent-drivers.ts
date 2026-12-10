@@ -7,7 +7,7 @@ import { cleanSupervisedExecution, processFingerprint, supervisedCommand } from 
 import { canonicalDefaultProtectedPaths, canonicalExecutionPath as canon, isApplicationPrivatePath } from "./isolation.js";
 import { isWithinCanonicalDir as within } from "./platform-fs.js";
 import {
-  asObj, asStr, cleanupPipe, CTRL_RE, errMsg, ExternalAgentRpc, resolveCancelOutcome,
+  asObj, asStr, cleanupPipe, CTRL_RE, errCode, errMsg, ExternalAgentRpc, resolveCancelOutcome,
   sha256, waitUntil, type ExternalAgentPipe, type ExternalAgentPipeFactory, type RpcValue,
 } from "./external-agent-rpc.js";
 import {
@@ -375,7 +375,7 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
   };
 }
 
-const isThoughtCfg = (r: RpcValue) => r.category === "thought_level" || r.category === "thinking" || /^(?:thinking|thinking_level|reasoning_effort|effort|effortLevel)$/.test(asStr(r.id));
+const isThoughtCfg = (r: RpcValue) => r.category === "thought_level" || r.category === "thinking" || /^(?:thought_level|thinking|thinking_level|reasoning_effort|effort|effortLevel)$/i.test(asStr(r.id));
 function flattenOpts(items: unknown, out: RpcValue[] = []): RpcValue[] {
   for (const i of Array.isArray(items) ? items : []) { const r = asObj(i); if (typeof r.value === "string") out.push(r); else flattenOpts(r.options, out); }
   return out;
@@ -388,6 +388,7 @@ const firstNum = (...vals: unknown[]) => vals.find((v): v is number => typeof v 
 
 export function modelsFromConfig(session: RpcValue, opts?: { hadThoughtConfig?: boolean }): {
   models: Model[]; configId?: string; thoughtConfigId?: string; currentModelId?: string; currentModeId?: string;
+  effortModelIds?: Record<string, Record<string, string>>;
 } {
   const rawModels: Array<{ id: string; name: string }> = [], efforts: string[] = [];
   let configId: string | undefined, thoughtConfigId: string | undefined, currentModel: string | undefined;
@@ -416,7 +417,10 @@ export function modelsFromConfig(session: RpcValue, opts?: { hadThoughtConfig?: 
     const unsup = (thoughtConfigId !== undefined && !shared.length) || (opts?.hadThoughtConfig && currentModel === item.id);
     return { ...item, effortCapability: unsup ? "unsupported" : "unknown", ...def };
   });
-  return { models, configId, thoughtConfigId, currentModelId: currentModel, currentModeId: modeFromSession(session) };
+  return {
+    models, configId, thoughtConfigId, currentModelId: currentModel, currentModeId: modeFromSession(session),
+    ...(st.effortModelIds ? { effortModelIds: st.effortModelIds } : {}),
+  };
 }
 
 function extractXaiComplete(method: string, params: RpcValue) {
@@ -748,10 +752,11 @@ export async function connectAcp(
     if (preUsage) emitUsage(preUsage, sessionId);
 
     let parsed = modelsFromConfig(session);
-    if (probe && !parsed.models.length && !initModels.models.length && (flavor?.modelAdvertisementGraceMs ?? 0) > 0) {
+    if ((probe || Boolean(ctx.modelId || ctx.thinkingLevel)) && !parsed.models.length && !initModels.models.length && (flavor?.modelAdvertisementGraceMs ?? 0) > 0) {
       await waitUntil(waiters, flavor!.modelAdvertisementGraceMs!, () => { mergeCfg(); parsed = modelsFromConfig(session); return parsed.models.length > 0; });
     }
     let models = parsed.models.length ? parsed.models : initModels.models, curModel = parsed.currentModelId ?? initModels.currentModelId;
+    let effortModelIds = parsed.effortModelIds;
     const { configId, thoughtConfigId } = parsed;
     const useSetModel = flavor?.preferSetSessionModel || (!configId && (ctx.modelId || (ctx.thinkingLevel && !thoughtConfigId)));
     if (ctx.modelId && ((useSetModel ? models.length > 0 : true) && (!models.some((m) => m.id === ctx.modelId) || (!useSetModel && !configId)))) {
@@ -760,9 +765,13 @@ export async function connectAcp(
     if (useSetModel) {
       const effModel = ctx.modelId || curModel || models.find((m) => m.isDefault)?.id;
       const effThink = flavor?.ignoresSetModelReasoningEffort ? undefined : resolveThinking(models, curModel);
+      const variantId = effModel && effThink ? effortModelIds?.[effModel]?.[effThink.toLowerCase()] : undefined;
       const needsModelSwitch = Boolean(ctx.modelId && (!curModel || ctx.modelId !== curModel));
       if ((needsModelSwitch || Boolean(effThink)) && effModel) {
-        await rpc.call("session/set_model", { sessionId, modelId: effModel, ...(effThink ? { _meta: { reasoningEffort: effThink } } : {}) });
+        await rpc.call("session/set_model", {
+          sessionId, modelId: variantId ?? effModel,
+          ...(effThink && !variantId ? { _meta: { reasoningEffort: effThink } } : {}),
+        });
       } else if (ctx.modelId && !effModel) {
         throw new Error("Selected model is not advertised");
       }
@@ -772,13 +781,29 @@ export async function connectAcp(
         if (Array.isArray(upd.configOptions)) {
           session = { ...session, configOptions: upd.configOptions };
           const ref = modelsFromConfig(session, { hadThoughtConfig: Boolean(thoughtConfigId) });
-          if (ref.models.length) models = ref.models; if (ref.currentModelId) curModel = ref.currentModelId; if (ref.currentModeId) emitMode(ref.currentModeId, sessionId);
+          if (ref.models.length) models = ref.models; if (ref.currentModelId) curModel = ref.currentModelId;
+          if (ref.currentModeId) emitMode(ref.currentModeId, sessionId);
+          if (ref.effortModelIds) effortModelIds = ref.effortModelIds;
         }
       }
       const effThink = resolveThinking(models, curModel);
       if (effThink) {
         const opt = (Array.isArray(session.configOptions) ? session.configOptions : []).map(asObj).find(isThoughtCfg);
-        if (opt && flattenOpts(opt.options).some((v) => v.value === effThink)) await rpc.call("session/set_config_option", { sessionId, configId: opt.id, value: effThink });
+        if (opt && flattenOpts(opt.options).some((v) => v.value === effThink)) {
+          await rpc.call("session/set_config_option", { sessionId, configId: opt.id, value: effThink });
+        } else {
+          const baseModel = ctx.modelId || curModel || models.find((m) => m.isDefault)?.id;
+          const variantId = baseModel ? effortModelIds?.[baseModel]?.[effThink.toLowerCase()] : undefined;
+          if (variantId) {
+            await rpc.call("session/set_model", { sessionId, modelId: variantId });
+          } else if (baseModel && !thoughtConfigId && !opt && !flavor?.ignoresSetModelReasoningEffort) {
+            try {
+              await rpc.call("session/set_model", { sessionId, modelId: baseModel, _meta: { reasoningEffort: effThink } });
+            } catch (err) {
+              if (errCode(err) !== -32601) throw err;
+            }
+          }
+        }
       }
     }
 

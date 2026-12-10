@@ -186,7 +186,7 @@ export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext): s
     ];
     if (posture === "federated_os") {
       runtimeLines.push(
-        "- Tool arbitration (federated_os): always use Kulo's kulo_memory (never native memory/session_search) for cross-session personal continuity; use kulo_dispatch (not internal delegate_task) when delegating to configured external workers or remote devices; prefer kulo_skill/kulo_connections when enabled for Kulo-managed skills and integrations; when kulo_browser is omitted, use your native browser tools directly.",
+        "- Tool arbitration (federated_os): always use Kulo's kulo_memory (never native memory/session_search) for cross-session personal continuity; use kulo_dispatch (not internal delegate_task) when delegating to configured external workers or remote devices; when verified external coding workers are listed below, delegate multi-step coding, debugging, testing, or project workspace edits via kulo_dispatch and keep direct local host tools for quick read-only checks or simple local-host actions; prefer kulo_skill/kulo_connections when enabled for Kulo-managed skills and integrations; when kulo_browser is omitted, use your native browser tools directly.",
       );
     }
     if (hasMemoryTool) {
@@ -208,7 +208,7 @@ export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext): s
       ].join("\n"),
       [
         "# Multi-Device Dispatch Ownership (3+1)",
-        "1. Topic bound to a project: default directly to that project's device and workspace;",
+        "1. Topic bound to a project: default directly to that project's device and workspace; if the bound project or target execution device is a remote device (not the local host), NEVER run local host shell, file, or ssh commands against that project's paths — ALWAYS delegate via kulo_dispatch(project_id=..., target_device=...) to the target remote device;",
         "2. General background work with no device specified (research, scripts, data processing): default to the always-on host (prefer the online node marked local/always-on);",
         "3. Tasks explicitly targeting 'my computer / my desktop / my screen': dispatch to the sender device;",
         "4. When target device is ambiguous, project names collide, or the device is offline: politely confirm in one sentence — never guess.",
@@ -225,7 +225,7 @@ export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext): s
     ];
     if (posture === "federated_os") {
       runtimeLines.push(
-        "- 工具仲裁（federated_os）：跨会话个人记忆统一使用 Kulo 的 kulo_memory（不要用宿主自带的 memory / session_search）；派发给已配置的外部执行智能体或远程设备时统一使用 kulo_dispatch（不要用内部 delegate_task）；Kulo 托管的技能与外部连接在已启用时优先走 kulo_skill / kulo_connections；未列出 kulo_browser 时直接使用原生浏览器工具。",
+        "- 工具仲裁（federated_os）：跨会话个人记忆统一使用 Kulo 的 kulo_memory（不要用宿主自带的 memory / session_search）；派发给已配置的外部执行智能体或远程设备时统一使用 kulo_dispatch（不要用内部 delegate_task）；当下方列有已验证的外部编程智能体时，多步骤编程、调试、测试或项目目录改动应优先通过 kulo_dispatch 委派，本机原生工具仅用于快速只读查询或简单本机操作；Kulo 托管的技能与外部连接在已启用时优先走 kulo_skill / kulo_connections；未列出 kulo_browser 时直接使用原生浏览器工具。",
       );
     }
     if (hasMemoryTool) {
@@ -247,7 +247,7 @@ export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext): s
       ].join("\n"),
       [
         "# 多设备派单归属原则（3+1）",
-        "1. 已绑定项目的话题：默认直达该项目所在设备与目录；",
+        "1. 已绑定项目的话题：默认直达该项目所在设备与目录；若绑定项目或指定执行设备位于远程节点（非本机），严禁在本机直接执行 shell、文件读写或 ssh 去操作该项目路径，必须统一通过 kulo_dispatch(project_id=..., target_device=...) 派发到目标远程设备执行；",
         "2. 未指明设备的通用后台任务（调研、脚本、数据处理等）：默认派往常驻主机（优先标有「本机/常驻」的在线节点）；",
         "3. 明确涉及「我这台 / 我桌面 / 我屏幕」的任务：派往当前发消息设备；",
         "4. 目标设备模糊、同名项目歧义或设备离线时：用一句话礼貌确认，绝不瞎猜。",
@@ -259,8 +259,24 @@ export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext): s
   const pushList = (enLabel: string, zhLabel: string, items: string[]) => {
     if (items.length) scopeLines.push(`${t(enLabel, zhLabel)}\n${items.join("\n")}`);
   };
-  if (ctx.topicProjectId) scopeLines.push(`${t("- Bound project: ", "- 当前话题绑定项目：")}${ctx.topicProjectId}`);
-  if (ctx.topicTargetDeviceId) scopeLines.push(`${t("- Target execution device: ", "- 当前话题指定执行设备：")}${ctx.topicTargetDeviceId}`);
+  const boundProject = ctx.topicProjectId ? ctx.projects?.find((p) => p.id === ctx.topicProjectId && !p.deletedAt) : undefined;
+  const boundIsRemote = Boolean(boundProject && ctx.localEnvId && boundProject.deviceId !== ctx.localEnvId);
+  if (ctx.topicProjectId) {
+    const remoteNote = boundIsRemote
+      ? t(
+        ` (remote device: ${boundProject!.deviceId} — must execute via kulo_dispatch, never local host tools)`,
+        `（远程设备：${boundProject!.deviceId} —— 必须经 kulo_dispatch 派发执行，严禁使用本机工具）`,
+      )
+      : "";
+    scopeLines.push(`${t("- Bound project: ", "- 当前话题绑定项目：")}${ctx.topicProjectId}${remoteNote}`);
+  }
+  if (ctx.topicTargetDeviceId) {
+    const targetRemote = Boolean(ctx.localEnvId && ctx.topicTargetDeviceId !== ctx.localEnvId);
+    const targetNote = targetRemote
+      ? t(" (remote device — must execute via kulo_dispatch, never local host tools)", "（远程设备 —— 必须经 kulo_dispatch 派发执行，严禁使用本机工具）")
+      : "";
+    scopeLines.push(`${t("- Target execution device: ", "- 当前话题指定执行设备：")}${ctx.topicTargetDeviceId}${targetNote}`);
+  }
   pushList("- Devices:", "- 设备列表：", (ctx.envs ?? []).slice(0, 16).map((env) => {
     const status = env.online ? t("online", "在线") : t("offline", "离线");
     const localTag = ctx.localEnvId && env.id === ctx.localEnvId ? t(", local/always-on", "，本机/常驻") : "";

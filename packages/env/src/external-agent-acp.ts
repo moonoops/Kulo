@@ -129,14 +129,21 @@ function splitEffortSuffix(rawId: string, baseIds: readonly string[]): { baseId:
 
 export function extractModelsFromAcpModelState(
   state: RpcValue, knownBaseIds?: readonly string[],
-): { models: ExternalAgentModelInfo[]; currentModelId?: string } {
+): { models: ExternalAgentModelInfo[]; currentModelId?: string; effortModelIds?: Record<string, Record<string, string>> } {
   const baseIds = knownBaseIds?.length
     ? [...new Set(knownBaseIds.map((id) => id.trim()).filter(Boolean))].sort((a, b) => b.length - a.length) : [];
   const rawCur = asStr(state.currentModelId).trim().split("?")[0] || undefined;
   const currentModelId = rawCur ? (splitEffortSuffix(rawCur, baseIds)?.baseId ?? rawCur) : undefined;
   const listed: Array<{ id: string; name: string }> = [];
   const perModel = new Map<string, string[]>(), unsup = new Set<string>();
+  const variantMap = new Map<string, Record<string, string>>();
   const add = (list: string[], v: unknown) => { const t = asStr(v).trim(); if (t && !list.includes(t)) list.push(t); };
+  const recordVariant = (baseId: string, eff: string | null | undefined, rawId: string) => {
+    const k = eff?.trim().toLowerCase();
+    if (!k || rawId === baseId) return;
+    const m = variantMap.get(baseId) ?? (variantMap.set(baseId, {}), variantMap.get(baseId)!);
+    if (!m[k]) m[k] = rawId;
+  };
   for (const raw of Array.isArray(state.availableModels) ? state.availableModels : []) {
     const e = asObj(raw), rawId = asStr(e.modelId).trim() || asStr(e.id).trim();
     if (!rawId) continue;
@@ -146,10 +153,12 @@ export function extractModelsFromAcpModelState(
     if (!listed.some((x) => x.id === baseId)) listed.push({ id: baseId, name: asStr(e.name).trim() || baseId });
     const efforts = perModel.get(baseId) ?? (perModel.set(baseId, []), perModel.get(baseId)!), meta = asObj(e._meta);
     if (e.supportsReasoningEffort === false || meta.supportsReasoningEffort === false) { unsup.add(baseId); continue; }
-    if (sfx?.effort) add(efforts, sfx.effort);
+    if (sfx?.effort) { add(efforts, sfx.effort); recordVariant(baseId, sfx.effort, rawId); }
     if (qi >= 0) {
       const q = new URLSearchParams(rawId.slice(qi + 1));
-      add(efforts, q.get("thinkingLevel") ?? q.get("thoughtLevel") ?? q.get("effort") ?? q.get("reasoningEffort"));
+      const qEff = q.get("thinkingLevel") ?? q.get("thoughtLevel") ?? q.get("effort") ?? q.get("reasoningEffort");
+      add(efforts, qEff);
+      recordVariant(baseId, qEff, rawId);
     }
     for (const x of Array.isArray(e.efforts) ? e.efforts : Array.isArray(e.supportedEfforts) ? e.supportedEfforts : []) add(efforts, x);
     for (const lv of Array.isArray(meta.reasoningEfforts) ? meta.reasoningEfforts : []) {
@@ -162,7 +171,8 @@ export function extractModelsFromAcpModelState(
     const effortCapability = sorted.length ? "supported" : u || anyEff ? "unsupported" : "unknown";
     return { ...item, ...(sorted.length ? { efforts: sorted } : {}), effortCapability, ...(currentModelId === item.id ? { isDefault: true } : {}) };
   });
-  return { models, currentModelId };
+  const effortModelIds = variantMap.size ? Object.fromEntries(variantMap) : undefined;
+  return { models, currentModelId, ...(effortModelIds ? { effortModelIds } : {}) };
 }
 
 export const extractModelsFromAcpInitialize = (init: RpcValue) => {

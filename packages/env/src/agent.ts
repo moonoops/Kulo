@@ -29,7 +29,8 @@ interface AgentStreamMeta { child: ChildProcessWithoutNullStreams; scope: AgentS
 
 export interface KuloEnvAgentOptions extends AgentRegistrationOptions, AgentHubRegistrationCallbacks {
   hubUrl: string; spkiSHA256?: string; selectTransport?: AgentTransportSelector; rootDir: string;
-  protectedPaths?: string[]; projectGrantFile?: string; browserService?: FlowBrowserService;
+  protectedPaths?: string[]; getBlockedEnvNames?: () => Iterable<string>;
+  projectGrantFile?: string; browserService?: FlowBrowserService;
   computerUseService?: ComputerUseService; externalAgentService?: ExternalAgentService;
   notificationsDbPath?: string; reconnect?: boolean; streamResumeGraceMs?: number;
   handshakeTimeoutMs?: number; heartbeatIdleMs?: number; heartbeatTimeoutMs?: number;
@@ -83,7 +84,9 @@ export class KuloEnvAgent {
       projectGrantFile: options.projectGrantFile,
       getProtectedPaths: () => [...this.#launchProt, ...ownRuntimeProtectedPaths(), ...(options.protectedPaths ?? [])],
       getCoreProtectedPaths: () => this.#prot("core"), getHostActionProtectedPaths: (d) => this.#prot("sandbox", d),
-      getExecutionTrustMode: () => this.#s.trustMode, browserService: options.browserService,
+      getExecutionTrustMode: () => this.#s.trustMode,
+      getBlockedEnvNames: () => options.getBlockedEnvNames?.() ?? [],
+      browserService: options.browserService,
       computerUseService: options.computerUseService, externalAgentService: options.externalAgentService,
       toolHandler: (inv) => this.#reqExtTool(inv), notificationsDbPath: options.notificationsDbPath,
       onServiceRoots: (b, c) => this.#launchProt.push(b, c),
@@ -406,6 +409,7 @@ export class KuloEnvAgent {
       prep = prepareAgentDaemonSpawn(msg, {
         rootDir: this.#root, projects: this.#v.projects, staged: this.#v.stagedWorkspaces, cleaning: this.#cl,
         scopes: this.#scopeMap(), trustMode: this.#s.trustMode, sandboxProt: () => this.#prot("sandbox"), coreProt: () => this.#prot("core"),
+        blockedEnv: () => this.#o.getBlockedEnvNames?.() ?? [],
       });
     } catch (err) {
       return this.#send(ws, { type: "env.stream_closed", streamId, error: errMsg(err, String(err)) });

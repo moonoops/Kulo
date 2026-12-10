@@ -10,8 +10,11 @@ import {
   type ExternalClientConnection,
 } from "@kulo/protocol";
 import { getAcpFlavor } from "../packages/env/src/external-agent-acp.js";
-import { connectAcp } from "../packages/env/src/external-agent-drivers.js";
+import { connectAcp, isProtectedAcpPath } from "../packages/env/src/external-agent-drivers.js";
+import { filterNativeAgentEnvironment } from "../packages/env/src/external-agent-env.js";
 import { ExternalAgentService } from "../packages/env/src/external-agents.js";
+import { buildWorkerSandboxProfile, defaultProtectedPaths } from "../packages/env/src/isolation.js";
+import { KuloEnvAgent } from "../packages/env/src/agent.js";
 import {
   decideMainBrainPermission, findMainBrainCommandRedline, FULL_REFRESH_EVERY, InstructionDeltaTracker,
   isMainBrainRedlinePath, KULO_PINNED_SECTION_MARKER, launchMainBrainAcpTurn,
@@ -717,5 +720,144 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     });
     expect(arbRes.suppressedReasons.kulo_browser).toBe("native_browser");
     expect(arbRes.enabledMcpTools).not.toContain("kulo_browser");
+  });
+
+  it("7. applies agy ?thinkingLevel= variants, waits for opencode non-probe model grace, and hardens .hermes/.openclaw & remote blockedEnvNames", async () => {
+    // (a) agy with configOptions[model] + models[?thinkingLevel=high] (no thought_level configOption) applies thinkingLevel via session/set_model variant
+    const agyAcp = createFakeAcpPipe({
+      autoFinish: true,
+      handlers: {
+        "session/new": () => ({
+          sessionId: "agy-h1",
+          configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-hydrogen", options: [{ value: "gemini-4-hydrogen", name: "Hydrogen" }] }],
+          models: {
+            currentModelId: "gemini-4-hydrogen?thinkingLevel=medium",
+            availableModels: [
+              { modelId: "gemini-4-hydrogen?thinkingLevel=low", name: "Hydrogen" },
+              { modelId: "gemini-4-hydrogen?thinkingLevel=medium", name: "Hydrogen" },
+              { modelId: "gemini-4-hydrogen?thinkingLevel=high", name: "Hydrogen" },
+            ],
+          },
+        }),
+        "session/set_config_option": () => ({
+          configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-hydrogen", options: [{ value: "gemini-4-hydrogen", name: "Hydrogen" }] }],
+        }),
+      },
+    });
+    const agyDone = vi.fn();
+    const { driver: agyDrv } = await connectAcp({
+      binding: { kind: "antigravity", envId: "local" }, executable: process.execPath, cwd: os.tmpdir(),
+      readOnly: false, prompt: "solve", modelId: "gemini-4-hydrogen", thinkingLevel: "high", timeoutMs: 5_000,
+      servers: [], pipe: agyAcp.pipeFactory, event: () => {}, session: () => {}, submitted: () => {}, complete: agyDone,
+      permission: async () => "deny",
+    });
+    await waitFor(() => (agyDone.mock.calls.length > 0 ? true : undefined));
+    agyDrv.close();
+    expect(agyAcp.sent.filter((m) => m.method === "session/set_model").map((m) => m.params)).toEqual([
+      { sessionId: "agy-h1", modelId: "gemini-4-hydrogen?thinkingLevel=high" },
+    ]);
+
+    // (b) opencode non-probe run waits for late config_option_update before applying explicit modelId
+    const ocModel = "omlx/Qwen4-35B-A3B-Uncensored-oQ4e-mtp";
+    const ocAcp = createFakeAcpPipe({
+      autoFinish: true,
+      handlers: {
+        "session/new": (_m, pipe) => {
+          setTimeout(() => pipe.emit({
+            jsonrpc: "2.0", method: "session/update",
+            params: {
+              sessionId: "oc-run-1",
+              update: {
+                sessionUpdate: "config_option_update",
+                configOptions: [{ id: "model", category: "model", currentValue: "default", options: [{ value: ocModel, name: "Qwen4" }] }],
+              },
+            },
+          }), 25);
+          return { sessionId: "oc-run-1" };
+        },
+        "session/set_config_option": () => ({}),
+      },
+    });
+    const ocDone = vi.fn();
+    const { driver: ocDrv } = await connectAcp({
+      binding: { kind: "opencode", envId: "local" }, executable: process.execPath, cwd: os.tmpdir(),
+      readOnly: false, prompt: "code", modelId: ocModel, timeoutMs: 5_000,
+      servers: [], pipe: ocAcp.pipeFactory, event: () => {}, session: () => {}, submitted: () => {}, complete: ocDone,
+      permission: async () => "deny",
+    });
+    await waitFor(() => (ocDone.mock.calls.length > 0 ? true : undefined));
+    ocDrv.close();
+    expect(ocAcp.sent.filter((m) => m.method === "session/set_config_option").map((m) => m.params)).toEqual([
+      { sessionId: "oc-run-1", configId: "model", value: ocModel },
+    ]);
+
+    // (c) .hermes and .openclaw are protected paths while preserving hermes own readableSkillSubdirs & oMLX/config env vars
+    const home = os.homedir();
+    expect(isProtectedAcpPath(path.join(home, ".hermes", ".env"), false, "opencode")).toBe(true);
+    expect(isProtectedAcpPath(path.join(home, ".hermes", "config.yaml"), false, "hermes")).toBe(true);
+    expect(isProtectedAcpPath(path.join(home, ".hermes", "skills", "demo", "SKILL.md"), false, "hermes")).toBe(false);
+    expect(isProtectedAcpPath(path.join(home, ".openclaw", "state.db"), false, "opencode")).toBe(true);
+    expect(isProtectedAcpPath(path.join(home, ".config", "hermes", "config.yaml"), false, "opencode")).toBe(true);
+
+    const envOut = filterNativeAgentEnvironment({
+      PATH: "/usr/bin", OPENCODE_CONFIG: "/tmp/oc.json", HERMES_HOME: "/tmp/h",
+      OPENAI_API_KEY: "sk-local", HERMES_CUSTOM_OMLX_API_KEY: "omlx-k", CUSTOM_BLOCKED: "secret",
+    }, "hermes", { blockedEnvNames: ["CUSTOM_BLOCKED"] });
+    expect(envOut.OPENCODE_CONFIG).toBe("/tmp/oc.json");
+    expect(envOut.HERMES_HOME).toBe("/tmp/h");
+    expect(envOut.OPENAI_API_KEY).toBe("sk-local");
+    expect(envOut.HERMES_CUSTOM_OMLX_API_KEY).toBe("omlx-k");
+    expect(envOut.CUSTOM_BLOCKED).toBeUndefined();
+
+    // KuloEnvAgent accepts getBlockedEnvNames without breaking construction
+    const agentRoot = mkTemp("kulo-remote-agent-");
+    const agent = new KuloEnvAgent({
+      hubUrl: "ws://127.0.0.1:1/ws/env", envId: "remote-1", token: "tok", rootDir: agentRoot,
+      getBlockedEnvNames: () => ["CUSTOM_BLOCKED"],
+    });
+    expect(agent.registered).toBe(false);
+
+    // Sandbox profile allows read-only runtime dir containing executable (e.g. ~/.hermes/node/bin/node)
+    // while still protecting ~/.hermes secrets and rejecting ~/.hermes itself or writable overlap
+    const sbWork = mkTemp("kulo-sb-work-");
+    const hermesNodeDir = path.join(home, ".hermes", "node", "bin");
+    const hermesNodeExe = path.join(hermesNodeDir, "node");
+    const profile = buildWorkerSandboxProfile({
+      writablePaths: [sbWork], readOnlyPaths: [hermesNodeDir], executable: hermesNodeExe,
+      protectedPaths: defaultProtectedPaths(), workspaceRoot: sbWork,
+    });
+    expect(profile).toContain(path.join(home, ".hermes").replace(/\\/g, "/"));
+    expect(profile).toContain(`(require-not (subpath ${JSON.stringify(hermesNodeDir)}))`);
+    expect(() => buildWorkerSandboxProfile({
+      writablePaths: [sbWork], readOnlyPaths: [path.join(home, ".hermes")], executable: hermesNodeExe,
+      protectedPaths: defaultProtectedPaths(), workspaceRoot: sbWork,
+    })).toThrow(/overlaps protected/);
+    expect(() => buildWorkerSandboxProfile({
+      writablePaths: [sbWork, hermesNodeDir], executable: hermesNodeExe,
+      protectedPaths: defaultProtectedPaths(), workspaceRoot: sbWork,
+    })).toThrow(/overlaps protected/);
+
+    // Remote bound-project & target-device prompt guidance prevents local host execution on remote paths
+    const remotePromptEn = buildMainBrainSystemPromptAppend({
+      agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os", localEnvId: "local",
+      topicProjectId: "proj-rem", topicTargetDeviceId: "linux-box",
+      projects: [{
+        id: "proj-rem", name: "App", deviceId: "linux-box", workspaceDir: "/app",
+        directoryId: "d1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1, availability: "ready",
+      }],
+    });
+    expect(remotePromptEn).toContain("NEVER run local host shell, file, or ssh commands");
+    expect(remotePromptEn).toContain("remote device: linux-box — must execute via kulo_dispatch");
+    expect(remotePromptEn).toContain("delegate multi-step coding, debugging, testing, or project workspace edits via kulo_dispatch");
+    const remotePromptZh = buildMainBrainSystemPromptAppend({
+      agentName: "Kulo", language: "zh", kind: "hermes", posture: "federated_os", localEnvId: "local",
+      topicProjectId: "proj-rem", topicTargetDeviceId: "linux-box",
+      projects: [{
+        id: "proj-rem", name: "App", deviceId: "linux-box", workspaceDir: "/app",
+        directoryId: "d1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1, availability: "ready",
+      }],
+    });
+    expect(remotePromptZh).toContain("严禁在本机直接执行 shell、文件读写或 ssh");
+    expect(remotePromptZh).toContain("远程设备：linux-box");
   });
 });
