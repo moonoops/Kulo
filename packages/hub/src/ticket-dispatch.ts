@@ -23,6 +23,8 @@ import { isActiveSettingsConversation, parseSettingsTopicConversationId } from "
 import { SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
 import * as S from "./state.js";
+import { evaluateExecuteWorkerPermission } from "./worker-permission-policy.js";
+export { evaluateExecuteWorkerPermission, hasHardExecuteRedline } from "./worker-permission-policy.js";
 import { canAccessTicketInScope, resolveBoardCallerScope } from "./task-boards.js";
 import { sameRecoveryScope } from "./task-recovery.js";
 import { bumpModelEscalationEpoch, discardStagedMetadataInTx, stagedInfoOf } from "./ticket-card-view.js";
@@ -400,6 +402,7 @@ function pickSingleUseAllowChoice(choices: Readonly<P.ExternalAgentPermission["c
 export function evaluateInScopeWorkerPermission(
   ticket: Readonly<P.TicketRecord>,
   perm: Readonly<P.ExternalAgentPermission>,
+  trustMode: P.ExecutionTrustMode = "sandboxed",
 ): string | undefined {
   const allowId = pickSingleUseAllowChoice(perm.choices);
   if (!allowId) return undefined;
@@ -407,15 +410,16 @@ export function evaluateInScopeWorkerPermission(
   if (!kind) return undefined;
   if (kind === "think") return allowId;
 
+  const isExecuteKind = kind === "execute";
   const isReadKind = kind === "read" || kind === "search";
   const isEditKind = kind === "edit";
   const isDeleteOrMove = kind === "delete" || kind === "move";
-  if (!isReadKind && !isEditKind && !isDeleteOrMove) return undefined;
+  if (!isExecuteKind && !isReadKind && !isEditKind && !isDeleteOrMove) return undefined;
   const readOnly = P.isEffectiveExternalReadOnly(ticket);
-  if (!isReadKind && readOnly) return undefined;
+  if (!isExecuteKind && !isReadKind && readOnly) return undefined;
 
   const locs = perm.locations?.filter((l): l is string => typeof l === "string" && l.trim().length > 0);
-  if (!locs?.length) return undefined;
+  if (!isExecuteKind && !locs?.length) return undefined;
 
   const ext = ticket.externalExecution;
   const stagedCwd = ext?.stagedCwd?.trim() || undefined;
@@ -429,20 +433,27 @@ export function evaluateInScopeWorkerPermission(
     dirs.filter((d): d is string => Boolean(d?.trim())).map((d) => api.resolve(d));
 
   const isEphemeral = Boolean(!ticket.projectId && wsDir && EPHEMERAL_TABLE_RE.test(wsDir.replace(/\\/g, "/").replace(/\/+$/, "")));
-  const allowedRoots = isReadKind
+  const allowedRoots = (isReadKind || isExecuteKind)
     ? cleanRoots([stagedCwd, wsDir, scratchDir])
     : isEditKind
       ? cleanRoots(isStaged ? [stagedCwd, scratchDir] : [wsDir, scratchDir])
       : cleanRoots([stagedCwd, scratchDir, isEphemeral ? wsDir : undefined]);
   if (!allowedRoots.length) return undefined;
 
-  for (const rawLoc of locs) {
+  for (const rawLoc of locs ?? []) {
     const loc = rawLoc.trim();
     if (!loc || loc.length > 4096 || /[\u0000-\u001f]/.test(loc) || loc.startsWith("~")) return undefined;
     const resolved = api.isAbsolute(loc) ? api.resolve(loc) : api.resolve(baseCwd, loc);
     if (resolved === api.parse(resolved).root || PROTECTED_WS_SEG.test(resolved)) return undefined;
-    if (isReadKind ? SENSITIVE_READ_SEG.test(resolved) : SENSITIVE_WRITE_SEG.test(resolved)) return undefined;
+    if ((isReadKind || isExecuteKind) ? SENSITIVE_READ_SEG.test(resolved) : SENSITIVE_WRITE_SEG.test(resolved)) return undefined;
     if (!allowedRoots.some((root) => isInsideDir(api, root, resolved))) return undefined;
+  }
+  if (isExecuteKind) {
+    const cmd = (perm.command ?? perm.title ?? "").trim();
+    const ok = evaluateExecuteWorkerPermission({
+      command: cmd, trustMode, readOnly, allowedRoots, baseCwd, pathApi: api, isInsideDir, sensitiveReadRe: SENSITIVE_READ_SEG,
+    });
+    return ok ? allowId : undefined;
   }
   return allowId;
 }

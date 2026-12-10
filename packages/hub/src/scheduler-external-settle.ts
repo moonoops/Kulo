@@ -479,8 +479,14 @@ export async function pollExternalWorkerRun(
     }
     offInspectDelta?.();
     if (run.permissions.length) {
+      const cfgSnap = await rt.snapshot(KuloSettingsDoc, ctx);
+      const effTrust = P.resolveEffectiveExecutionMode({
+        hubTrustMode: cfgSnap?.executor?.executionTrustMode ?? "sandboxed",
+        descriptor: deps.envManager.getEnvDescriptor(activeT.envId),
+        isLocal: activeT.envId === deps.envManager.localEnvId,
+      });
       for (const p of [...run.permissions]) {
-        const autoChoice = evaluateInScopeWorkerPermission(activeT, p);
+        const autoChoice = evaluateInScopeWorkerPermission(activeT, p, effTrust);
         if (!autoChoice) continue;
         try {
           const resp = await deps.envManager.requestExternalAgent(activeT.envId, {

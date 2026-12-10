@@ -26,6 +26,8 @@ const SAVE_VERB_SOURCE = "(?:记住|保存|存起来|存一下|存下|存好|收
 const SAVE_REQUEST = new RegExp(SAVE_VERB_SOURCE, "iu");
 const SAVE_NEGATION = /(?:不要|别|无需|不必|不需要|不想|不能)(?:.{0,8})(?:保存|记住|存|记录)|\b(?:do\s+not|don't|never|without)\s+(?:save|store|remember)\b/iu;
 const ORDINARY_VALUE = /^(?:怎么|如何|怎样|是否|可以|应该|需要|不能|不可|不要|请|帮我|保存|存储|安全|管理|保护|加密|泄露|泄漏|填写|填入|输入|粘贴|放入|设置|修改|重置|忘记|是多少|是什么|不用|为空|留空|未|已|使用|通过|获取|读取|包含|数据库|库|服务|请求|策略|方案|错误|字段|相关|权限|验证|登录|认证|提示|可见|或|和|以及|及|与|等|的|只|后|用于|用来|存放|交给|提供|说明|storage\b|security\b|secure\b|how\b|should\b|can\b|please\b|save\b|store\b|stored\b|remember\b|paste\b|insert\b|management\b|manager\b|encrypted\b|redacted\b|hidden\b|here\b|goes\b|not\b|is\s+(?:safe|stored)\b|and\b|or\b|the\b|an\b|to\b|of\b|for\b|with\b|without\b|from\b|into\b|in\b|on\b|at\b|by\b|as\b|that\b|which\b|when\b|where\b|while\b|if\b|then\b|than\b|but\b|before\b|after\b|both\b|all\b|each\b|any\b|some\b|no\b|its\b|this\b|these\b|those\b|only\b|also\b|file\b|files\b|path\b|paths\b|pair\b|format\b|pem\b|cert\b|certificate\b|certificates\b|permissions?\b|generat(?:e|ed|ing|ion)\b|creat(?:e|ed|ing|ion)\b|verif(?:y|ied|ying|ication)\b|check(?:s|ed|ing)?\b|using\b|use\b|used\b|must\b|will\b|would\b|have\b|has\b|be\b|been\b|are\b|was\b|were\b|does\b|did\b|expired\b|valid\b|invalid\b|missing\b|required\b)/iu;
+const BRACKET_TAG_RE = /^(?:\[[A-Za-z0-9_.:-]{1,32}\]|<[A-Za-z0-9_.: -]{1,32}>|\$\{[A-Za-z0-9_.-]{1,64}\})$/u;
+const NON_SECRET_PROSE_WORD_RE = /^(?:error|errors|warn|warning|warnings|info|debug|trace|notice|fatal|critical|crit|alert|emerg|emergency|ok|pass|passed|fail|failed|failure|success|none|null|nil|nan|empty|blank|missing|absent|present|undefined|unknown|true|false|yes|no|valid|invalid|expired|active|inactive|revoked|required|optional|enabled|disabled|default|auto|manual|string|number|integer|boolean|object|array|json|yaml|xml|html|text|plain|raw|utf8|ascii|hex|base64|bearer|basic|header|body|query|param|value|field|name|label|type|kind|mode|level|severity|status|state|code|line|word|char|space|comma|tab|newline|eof|start|end|begin|finish|open|close|read|write|get|post|put|delete|head|patch)$/iu;
 const REQUESTED_CREDENTIAL_ALIAS = /(?<![\p{L}\p{N}_-])(?:key|credentials?|access[_ -]?code)\b|(?:凭据|凭证)(?!类型)|授权码/giu;
 const STRONG_CREDENTIAL_CONTEXT = /\b(?:api|oauth|ssh|credential|password|secret|token|brave|tavily|xai|openai|anthropic|github|cloudflare|gemini|perplexity|huggingface)\b|密码|密钥|秘钥|凭据|凭证|授权码/iu;
 const CODE_KEY_CONTEXT = /\b(?:javascript|typescript|json|object|record|map|dictionary|code|property|field)\b|对象|代码|字典|属性|字段|键名|键值|配置项/iu;
@@ -294,7 +296,7 @@ function readValue(text: string, from: number, allowBare: boolean, quotedEnds?: 
   let end = pos;
   while (end > start && /[}\]）]/u.test(text[end - 1]!)) end--;
   const value = text.slice(start, end);
-  if (!value || value === SENSITIVE_TEXT_REDACTION || /^\*{3,}$|^•+$|^<[^>]*>$|^[?？。.!！]+$/u.test(value) || (!assignment && ORDINARY_VALUE.test(value))) return undefined;
+  if (!value || value === SENSITIVE_TEXT_REDACTION || /^\*{3,}$|^•+$|^<[^>]*>$|^[?？。.!！]+$/u.test(value) || (!assignment && (ORDINARY_VALUE.test(value) || NON_SECRET_PROSE_WORD_RE.test(value)))) return undefined;
   return { start, end, value, explicit, assignment };
 }
 
@@ -542,6 +544,8 @@ export function inspectSensitiveText(text: string, options: SensitiveTextOptions
       const kind = secretKind(m[0]);
       const parsed = readSecretValue(text, valueFrom, /[\u3400-\u9fff]/u.test(m[0]) || explicitSave || /--$/u.test(text.slice(Math.max(0, m.index - 2), m.index)), qEnds, json);
       if (!parsed) return undefined;
+      if (!json && BRACKET_TAG_RE.test(parsed.value.trim())) return undefined;
+      if (!parsed.assignment && !json && NON_SECRET_PROSE_WORD_RE.test(parsed.value.trim())) return undefined;
       if (kind === "privateKey" && !parsed.quoted && !json && (/\s/u.test(parsed.value) || ORDINARY_VALUE.test(parsed.value) || /^(?:\/|~\/|\.\.?\/)[\w./-]+$/u.test(parsed.value))) return undefined;
       const authPrefix = parsed.value.match(/^(?:Bearer|Basic)\s+/iu)?.[0] ?? "";
       add(kind, parsed.value.slice(authPrefix.length), parsed.start + authPrefix.length, parsed.end);

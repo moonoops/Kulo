@@ -287,7 +287,7 @@ export interface ExternalAgentDetection {
 export interface ExternalAgentRuntimeEvent { sequence: number; at: number; type: "message" | "thought" | "tool" | "permission" | "state" | "error"; text: string }
 export interface ExternalAgentPermission {
   id: string; title: string; choices: Array<{ id: string; label: string; kind?: string }>;
-  toolKind?: string; locations?: string[];
+  toolKind?: string; locations?: string[]; command?: string;
 }
 export type ExternalWorkspaceMode = "staged" | "direct" | "read_only";
 
