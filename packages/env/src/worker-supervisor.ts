@@ -147,10 +147,12 @@ async function workerSupervisor(): Promise<void> {
     }
     okEsrch(() => process.kill(-child.pid!, kind));
   };
-  const stop = () => { if (stopping) return; stopping = true; signal("SIGTERM"); setTimeout(() => signal("SIGKILL"), 500).unref(); };
+  const destroyIo = () => { try { child.stdin?.destroy(); } catch { /* ignore */ } try { child.stdout?.destroy(); } catch { /* ignore */ } try { child.stderr?.destroy(); } catch { /* ignore */ } };
+  const stop = () => { if (stopping) return; stopping = true; signal("SIGTERM"); setTimeout(() => { signal("SIGKILL"); destroyIo(); }, 500).unref(); };
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, stop);
   process.stdin.on("end", stop); process.stdin.on("error", stop); process.stdout.on("error", stop);
   if (childStdin === "null") { process.stdin.on("data", () => {}); process.stdin.resume(); }
+  child.once("exit", () => { setTimeout(() => { if (!exited) destroyIo(); }, 300).unref(); });
   child.once("spawn", async () => {
     if (child.pid) try { childIdentity = fp(child.pid); } catch (err) { if (!isGoneErr(err)) throw err; }
     if (sandboxCleanup.length && child.pid) {
@@ -261,6 +263,21 @@ export async function cleanSupervisedExecution(controlDir: string): Promise<bool
       return (await pollUntil(2_000, () => (alive() ? undefined : false))) ?? alive();
     }
     signalProc(state.supervisorPid, "SIGTERM");
+    const first = await pollUntil(800, () => {
+      if (!fs.existsSync(stateFile)) return false;
+      state = readJson<ExecState>(stateFile);
+      return state.state === "stopped" ? false : state.state === "cleanup_pending" ? true : undefined;
+    });
+    if (first !== undefined) return first;
+    if (processFingerprint(state.supervisorPid) === state.supervisorIdentity) signalProc(state.supervisorPid, "SIGKILL");
+    if (!win32 && state.childPid && Number.isSafeInteger(state.childPid) && state.childPid > 0 && sameOwner(state.childPid, state.childIdentity)) {
+      signalProc(-state.childPid, "SIGKILL");
+    }
+    return (await pollUntil(800, () => {
+      const supGone = !signalProc(state.supervisorPid!, 0);
+      const childGone = win32 || !state.childPid || !signalProc(-state.childPid, 0);
+      return supGone && childGone ? false : undefined;
+    })) ?? true;
   }
   return pollStopped(() => false, true, () => true);
 }

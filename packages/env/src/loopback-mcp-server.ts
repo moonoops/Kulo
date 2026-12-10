@@ -418,15 +418,15 @@ const LIFE_ACTIONS = [
 ] as const;
 
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
-  kulo_memory: T("kulo_memory", "Personal long-term memory. recall: distilled facts by keywords and/or UTC date window (after/before YYYY-MM-DD; query optional when dated; limit<=20; hits carry YYYY-MM-DD dates). retain: save a durable fact (no secrets). history_search: verbatim past chat text (query<=256 chars).", O({
+  kulo_memory: T("kulo_memory", "Personal long-term memory. recall: distilled facts by keywords and/or UTC date window (after/before YYYY-MM-DD; query optional when dated; limit<=20; hits carry YYYY-MM-DD dates; avoid repeating >3-4 recall queries in one turn — narrow dates/scope or state plainly if no record exists). retain: save a durable fact (no secrets). history_search: verbatim past chat text (query<=256 chars).", O({
     action: E(["recall", "retain", "history_search"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation"]),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Dispatch device/code/file/terminal task to an agent (supports task_kind, workspace_dir/workspace_mode, inline_wait_ms, and delayed/repeating schedules).", O({
+  kulo_dispatch: T("kulo_dispatch", "Dispatch device/code/file/analysis/research/terminal task to an external specialist agent (supports task_kind, project_id or validated workspace_dir, optional workspace_mode — omit for optimal host default — inline_wait_ms up to 55000, and delayed/repeating schedules).", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
     project_id: S(120), agent: S(120), task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
     read_only: B(), workspace_dir: S(4096), workspace_mode: E(["staged", "direct", "read_only"]),
-    inline_wait_ms: I(0, 25_000), scope: S(4000),
+    inline_wait_ms: I(0, 55_000), scope: S(4000),
     acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000),
   }, ["goal"]), false),
   kulo_tasks: T("kulo_tasks", "Inspect, steer, stop background tasks, inspect/apply staged diffs, or decide pending external permissions and host actions.", O({
@@ -591,7 +591,7 @@ export function startMainBrainMcp(o: MainBrainMcpOptions): Promise<MainBrainMcpS
     instructions: tools.length
       ? `Kulo main-brain controls: ${tools.map((t) => t.name).join(", ")}.`
       : "Kulo main-brain controls: none enabled.",
-    tools, redact: o.redact, requestTimeoutMs: 45_000,
+    tools, redact: o.redact, requestTimeoutMs: 90_000,
     validateArgs: (name, args): args is Record<string, unknown> =>
       enabledNames.has(name) && validateMainBrainToolArguments(name, args),
     invoke: (name, args) => o.handler({

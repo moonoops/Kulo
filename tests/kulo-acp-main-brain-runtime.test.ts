@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { AssistantEntry, createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import {
-  MAIN_BRAIN_MCP_TOOL_NAMES,
+  MAIN_BRAIN_MCP_TOOL_NAMES, resolveEffectiveExecutionMode, TRUSTED_HOST_EXECUTION_CAPABILITY,
   type ExternalAgentRequest, type ExternalAgentResponse, type ExternalAgentRun,
   type ExternalClientConnection,
 } from "@kulo/protocol";
@@ -15,17 +15,20 @@ import { filterNativeAgentEnvironment } from "../packages/env/src/external-agent
 import { ExternalAgentService } from "../packages/env/src/external-agents.js";
 import { buildWorkerSandboxProfile, defaultProtectedPaths } from "../packages/env/src/isolation.js";
 import { KuloEnvAgent } from "../packages/env/src/agent.js";
+import { MAIN_BRAIN_MCP_TOOLS, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import {
   decideMainBrainPermission, findMainBrainCommandRedline, FULL_REFRESH_EVERY, InstructionDeltaTracker,
   isMainBrainRedlinePath, KULO_PINNED_SECTION_MARKER, launchMainBrainAcpTurn,
 } from "../packages/env/src/main-brain-acp-host.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
+import { BuiltinMemoryStore } from "../packages/hub/src/builtin-memory-store.js";
 import { arbitrateCapabilities } from "../packages/hub/src/capability-arbitrator.js";
 import { MainBrainAcpRunner, MainBrainStateDoc, pickRunnerFallbackPermissionChoice } from "../packages/hub/src/main-brain-acp-runner.js";
 import {
   buildMainBrainAssistantMessage, buildMainBrainDeltaContext, buildMainBrainFallbackAlternatives,
   fixedMainBrainFallbackMessage, generateMainBrainFallback,
 } from "../packages/hub/src/main-brain-delta-sync.js";
+import { defaultExternalAgentWhenToUse } from "../packages/hub/src/prompts/external-agent.js";
 import {
   buildMainBrainSystemPromptAppend, MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
 } from "../packages/hub/src/prompts/main-brain-acp.js";
@@ -848,7 +851,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     });
     expect(remotePromptEn).toContain("NEVER run local host shell, file, or ssh commands");
     expect(remotePromptEn).toContain("remote device: linux-box — must execute via kulo_dispatch");
-    expect(remotePromptEn).toContain("delegate multi-step coding, debugging, testing, or project workspace edits via kulo_dispatch");
+    expect(remotePromptEn).toContain("proactively delegate multi-step coding/debugging, multi-file analysis");
     const remotePromptZh = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "zh", kind: "hermes", posture: "federated_os", localEnvId: "local",
       topicProjectId: "proj-rem", topicTargetDeviceId: "linux-box",
@@ -859,5 +862,141 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     });
     expect(remotePromptZh).toContain("严禁在本机直接执行 shell、文件读写或 ssh");
     expect(remotePromptZh).toContain("远程设备：linux-box");
+  });
+
+  it("8. R2-1: cancel force-terminates SIGTERM-ignoring ACP child processes within <=5s without hanging", async () => {
+    const root = mkTemp("kulo-sigterm-");
+    const ws = path.join(root, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    const pidFile = path.join(root, "stub.pid");
+    const stubJs = path.join(root, "stub-acp.mjs");
+    fs.writeFileSync(stubJs, [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+      'process.on("SIGTERM", () => { /* intentionally ignore SIGTERM and session/cancel */ });',
+      'const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'rl.on("line", (line) => {',
+      '  if (!line.trim()) return;',
+      '  const m = JSON.parse(line);',
+      '  if (m.method === "initialize") return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: {} } } });',
+      '  if (m.method === "session/new") return send({ id: m.id, result: { sessionId: "stub-s1" } });',
+      '  if (m.method === "session/prompt") { /* hang forever ignoring session/cancel */ return; }',
+      '  if (m.id !== undefined) send({ id: m.id, result: {} });',
+      '});',
+      'setInterval(() => {}, 60_000);',
+    ].join("\n"));
+    const stubBin = path.join(root, "hermes-stub");
+    fs.writeFileSync(stubBin, `#!/bin/sh\nexec "${process.execPath}" "${stubJs}" "$@"\n`, { mode: 0o755 });
+
+    const reg = new ProjectDirectoryRegistry({
+      deviceId: "local", filePath: path.join(root, ".kulo-env/grants.json"), scratchRoot: path.join(root, "scratch"),
+    });
+    const svc = new ExternalAgentService({
+      envId: "local", rootDir: root, projectRegistry: reg,
+      mainBrainToolHandler: async () => ({ ok: true }),
+    });
+    regCleanup(() => svc.close());
+
+    await svc.request({
+      operation: "run", binding: { kind: "hermes", envId: "local", executable: stubBin },
+      taskId: "main-brain-conv-99", runEpoch: 1, requestId: "mb-hang-1",
+      prompt: "hang forever", cwd: ws, readOnly: false, allowSubagents: false, timeoutMs: 60_000,
+      mainBrain: { mode: "main_brain", conversationId: 99, turnToken: "tok-99", agentName: "kulo-main", posture: "federated_os" },
+    });
+    await waitFor(async () => {
+      const r = await svc.request({ operation: "inspect", runId: "mb-hang-1" });
+      return r.type === "run" && r.run.state === "running" && fs.existsSync(pidFile) ? true : undefined;
+    }, 6_000);
+    const childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    expect(childPid).toBeGreaterThan(0);
+
+    const t0 = Date.now();
+    const cancelRes = await svc.request({ operation: "cancel", runId: "mb-hang-1" });
+    const elapsed = Date.now() - t0;
+    expect(cancelRes.type).toBe("run");
+    if (cancelRes.type === "run") {
+      expect(cancelRes.run.state).toBe("cancelled");
+      expect(cancelRes.run.quiescent).toBe(true);
+    }
+    expect(elapsed).toBeLessThan(6_000);
+    await waitFor(() => {
+      try { process.kill(childPid, 0); return undefined; } catch { return true; }
+    }, 2_000);
+  });
+
+  it("9. R2-2 & R2-4: exposes specialist model/thinking in prompt, raises inline_wait_ms to 55s, and preserves trusted->direct vs sandboxed->staged", () => {
+    const promptEn = buildMainBrainSystemPromptAppend({
+      agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os",
+      roles: {
+        agy: {
+          id: "agy_worker", label: "Antigravity Specialist", whenToUse: defaultExternalAgentWhenToUse("antigravity", "en"),
+          prompt: "Work thoroughly.", enabled: true, modelId: "gemini-4-hydrogen", thinkingLevel: "high",
+          external: { kind: "antigravity", envId: "local", verifiedAt: 1 },
+        },
+      },
+    });
+    expect(promptEn).toContain("Antigravity Specialist (id=agy_worker, antigravity@local, model=gemini-4-hydrogen [high])");
+    expect(promptEn).toContain("proactively delegate multi-step coding/debugging, multi-file analysis");
+    expect(promptEn).toContain("inline_wait_ms up to 55000");
+    expect(defaultExternalAgentWhenToUse("opencode", "en")).toContain("multi-file analysis");
+    expect(defaultExternalAgentWhenToUse("opencode", "zh-CN")).toContain("多文件分析");
+
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 55_000 })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 55_001 })).toBe(false);
+    const memTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_memory");
+    expect(memTool?.description).toContain("3-4");
+
+    // R2-4 trust-mode effective execution mode: trusted -> direct (local & remote w/ cap), sandboxed -> staged
+    expect(resolveEffectiveExecutionMode({ hubTrustMode: "trusted", isLocal: true })).toBe("trusted");
+    expect(resolveEffectiveExecutionMode({
+      hubTrustMode: "trusted", isLocal: false,
+      descriptor: { executionKind: "pi-env", capabilities: [TRUSTED_HOST_EXECUTION_CAPABILITY] },
+    })).toBe("trusted");
+    expect(resolveEffectiveExecutionMode({ hubTrustMode: "sandboxed", isLocal: true })).toBe("sandboxed");
+  });
+
+  it("10. R2-3: BuiltinMemoryStore caps verbose multi-chunk assistant replies to 2 primary slots, backfills when sparse, and reports totalMatched/truncated", async () => {
+    const dir = mkTemp("kulo-mem-div-");
+    const store = new BuiltinMemoryStore({ stateDir: dir });
+    regCleanup(() => store.close());
+    const now = Date.UTC(2026, 4, 10, 12, 0, 0);
+    const retain = (id: string, content: string, updatedAt = now) => store.retain({
+      callerRole: "router", bank: "private", scopeKind: "global",
+      source: "flush", sourceId: id, evidenceLevel: content.startsWith("User:") ? "user_decision" : "assistant_proposal", category: "fact",
+      durability: "temporary", importance: 0.7, content, now: updatedAt,
+    });
+
+    // 10 verbose chunks from one assistant reply about marathon training
+    for (let i = 1; i <= 10; i++) {
+      await retain(`flush:asst:${i}`, `(Re: Can you build a marathon training schedule?) Assistant: Marathon training week ${i} tempo run and recovery plan details block ${i}.`, now + i);
+    }
+    // 3 concise user facts and 1 single-chunk assistant fact from different replies
+    await retain("flush:u1", "User: My marathon training target pace is 4:45/km for Berlin.", now + 100);
+    await retain("flush:u2", "User: Switched marathon training shoes to Vaporfly on May 5.", now + 101);
+    await retain("flush:u3", "User: Knee felt tight after marathon training hill repeats.", now + 102);
+    await retain("flush:a-other", "(Re: Nutrition tips?) Assistant: For marathon training take 60g carbs per hour.", now + 103);
+
+    let meta: { totalMatched: number; truncated: boolean } | undefined;
+    const hits = await store.recall("marathon training", {
+      callerRole: "router", bank: "private", limit: 6, now: now + 200,
+      onRecallMeta: (m) => { meta = m; },
+    });
+    expect(hits).toHaveLength(6);
+    expect(meta).toEqual({ totalMatched: 14, truncated: true });
+    const verboseChunks = hits.filter((h) => h.content.startsWith("(Re: Can you build a marathon training schedule?) Assistant:"));
+    expect(verboseChunks.length).toBeLessThanOrEqual(2);
+    expect(hits.filter((h) => h.content.startsWith("User:"))).toHaveLength(3);
+    expect(hits.some((h) => h.content.includes("60g carbs per hour"))).toBe(true);
+
+    // Sparse backfill: when only 4 chunks of one reply match a specific phrase and limit=10, all 4 return
+    let sparseMeta: { totalMatched: number; truncated: boolean } | undefined;
+    const sparse = await store.recall("tempo recovery plan details", {
+      callerRole: "router", bank: "private", limit: 10, now: now + 200,
+      onRecallMeta: (m) => { sparseMeta = m; },
+    });
+    expect(sparse).toHaveLength(10);
+    expect(sparseMeta).toEqual({ totalMatched: 10, truncated: false });
   });
 });

@@ -407,16 +407,25 @@ export class BuiltinMemoryService {
 
   #recallScoped = async (
     query: string,
-    o: { callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; conversationId?: string | number; scopeFilter?: BuiltinMemoryScopeKind; limit: number; afterMs?: number; beforeMs?: number },
+    o: {
+      callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; conversationId?: string | number;
+      scopeFilter?: BuiltinMemoryScopeKind; limit: number; afterMs?: number; beforeMs?: number;
+      onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
+    },
     ctx: Context,
   ) => this.store.recall(query, compact({
     callerRole: o.callerRole, bank: o.bank, projectId: o.projectId || undefined,
     topicId: o.conversationId !== undefined ? (await this.#topicIdFor(o.conversationId, ctx)) || undefined : undefined,
     scopeFilter: o.scopeFilter, limit: o.limit, afterMs: o.afterMs, beforeMs: o.beforeMs,
+    onRecallMeta: o.onRecallMeta,
     resolveTopicState: o.bank === "private" ? await this.#topicResolver(ctx) : undefined, now: this.#now(),
   }));
   recallForTool = (
-    input: { caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind; limit?: number; afterMs?: number; beforeMs?: number },
+    input: {
+      caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind;
+      limit?: number; afterMs?: number; beforeMs?: number;
+      onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
+    },
     ctx: Context = BG,
   ): Promise<BuiltinMemoryRecallHit[]> =>
     !this.isEffectiveActive() || (input.bank === "shared" && !this.isSharedEffectiveActive())
@@ -424,7 +433,7 @@ export class BuiltinMemoryService {
       : this.#recallScoped(input.query, {
           callerRole: input.caller.role, bank: input.bank, projectId: input.caller.projectId,
           conversationId: input.caller.conversationId, scopeFilter: input.scope, limit: input.limit ?? 6,
-          afterMs: input.afterMs, beforeMs: input.beforeMs,
+          afterMs: input.afterMs, beforeMs: input.beforeMs, onRecallMeta: input.onRecallMeta,
         }, ctx);
 
   async enqueueFlushDeliveriesInTx(

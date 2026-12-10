@@ -205,17 +205,44 @@ export function managedNativeProcess(o: { executable: string; args: string[]; cw
   const env = stripBlockedEnv(o.env), spec = resolveCrossPlatformSpawn(o.executable, o.args, { env });
   const cmd = supervisedCommand([spec.command, ...spec.args], control, undefined, { windowsVerbatimArguments: spec.windowsVerbatimArguments });
   const child = spawn(cmd[0]!, cmd.slice(1), { cwd: o.cwd, env, stdio: "pipe", windowsHide: true });
-  const exited = new Promise<void>((r) => { child.once("exit", () => r()); child.once("error", () => r()); });
+  let exitedDone = false, killTimer: NodeJS.Timeout | undefined;
+  const destroyIo = () => {
+    try { child.stdin.destroy(); } catch { /* ignore */ }
+    try { child.stdout.destroy(); } catch { /* ignore */ }
+    try { child.stderr.destroy(); } catch { /* ignore */ }
+  };
+  const exited = new Promise<void>((r) => {
+    const fin = () => { if (exitedDone) return; exitedDone = true; if (killTimer) { clearTimeout(killTimer); killTimer = undefined; } r(); };
+    child.once("exit", fin); child.once("error", fin);
+  });
+  const waitExit = (ms: number) => exitedDone ? Promise.resolve() : new Promise<void>((r) => {
+    const t = setTimeout(r, ms); t.unref();
+    void exited.then(() => { clearTimeout(t); r(); });
+  });
+  const close = () => {
+    try { child.stdin.end(); } catch { /* ignore */ }
+    if (exitedDone) return;
+    try { child.kill("SIGTERM"); } catch { /* ignore */ }
+    if (!killTimer) {
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        if (!exitedDone) { destroyIo(); try { child.kill("SIGKILL"); } catch { /* ignore */ } child.unref(); }
+      }, 1_200);
+      killTimer.unref();
+    }
+  };
   let cleaning: Promise<boolean> | undefined;
   const cleanup = () => (cleaning ??= (async () => {
-    child.stdin.end(); child.kill();
-    await Promise.race([exited, new Promise<void>((r) => { setTimeout(r, 2000).unref(); })]);
+    close();
+    await waitExit(1_200);
+    if (!exitedDone) { destroyIo(); try { child.kill("SIGKILL"); } catch { /* ignore */ } await waitExit(500); child.unref(); }
+    destroyIo();
     const pending = await cleanSupervisedExecution(control);
     if (!pending) { fs.rmSync(control, { recursive: true, force: true }); fs.rmSync(tmpDir, { recursive: true, force: true }); }
     else cleaning = undefined;
     return !pending;
   })());
-  return { child, cleanup };
+  return { child, close, cleanup };
 }
 
 export function createExternalPipeFactory(o: {
@@ -228,7 +255,7 @@ export function createExternalPipeFactory(o: {
     });
     m.child.stdout.on("data", spec.onStdout); m.child.stderr.on("data", spec.onStderr);
     const exited = new Promise<number>((ok, rej) => { m.child.once("error", rej); m.child.once("exit", (c) => ok(c ?? -1)); });
-    return { write: (d) => { m.child.stdin.write(d); }, close: () => { m.child.kill(); }, exited, cleanup: m.cleanup };
+    return { write: (d) => { m.child.stdin.write(d); }, close: m.close, exited, cleanup: m.cleanup };
   };
 }
 

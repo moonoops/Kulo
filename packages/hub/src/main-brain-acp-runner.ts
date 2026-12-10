@@ -338,8 +338,19 @@ export class MainBrainAcpRunner {
     if (!cur) this.#emitTimers.set(cid, after(wait, fire));
   }
   async #cancelRemote(envId: string, runId: string, a: ActiveTurn) {
-    const res = await this.#req(envId, { operation: "cancel", runId }).catch(() => undefined);
+    const bounded = <T>(p: Promise<T>, ms: number) => {
+      let t: NodeJS.Timeout | undefined;
+      return Promise.race([
+        p.finally(() => { if (t) clearTimeout(t); }),
+        new Promise<undefined>((r) => { t = after(ms, () => r(undefined)); }),
+      ]);
+    };
+    const res = await bounded(this.#req(envId, { operation: "cancel", runId }).catch(() => undefined), 3_500);
     if (res?.type === "run") a.cancelSnapshot = res.run;
+    if (!res || res.type !== "run" || !DS.isTerminalExternalRunState(res.run.state)) {
+      const closed = await bounded(this.#req(envId, { operation: "close", runId }).catch(() => undefined), 2_500);
+      if (closed?.type === "run") a.cancelSnapshot = closed.run;
+    }
   }
   async #drain(cid: number) {
     try {

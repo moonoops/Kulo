@@ -17,7 +17,7 @@ import { compact } from "./core/validation.js";
 import { matchesForgottenTerm } from "./personality.js";
 
 const DAY_MS = 86_400_000, SCHEMA_VERSION = 1, MAX_ACTIVE_PER_BANK = 5_000;
-const FTS_LIMIT = 36, EXACT_LIMIT = 24, VECTOR_LIMIT = 36, VECTOR_MIN_COSINE = 0.52;
+const FTS_LIMIT = 36, EXACT_LIMIT = 24, VECTOR_LIMIT = 36, VECTOR_MIN_COSINE = 0.52, MAX_PER_REPLY_CHUNKS = 2;
 const PURE_CHITCHAT_RE = /^(?:好|好的|好呀|好哒|行|行吧|可以|收到|明白|知道了|懂了|嗯|嗯嗯|哦|喔|继续|继续吧|开始吧|谢谢|感谢|多谢|辛苦了|没事|没问题|ok|okay|yes|yeah|yep|no|nope|sure|thanks|thank you|thx|got it|continue|go ahead|done|nice|great|cool)[.!?,。！？，、~～\s]*$/i;
 
 export interface BuiltinMemoryRecallHit {
@@ -29,6 +29,7 @@ export interface ScorableMemoryRow {
   id: string; bank: MemoryBank; scope_kind: BuiltinMemoryScopeKind; project_id: string | null; topic_id: string | null;
   category: BuiltinMemoryCategory; durability: BuiltinMemoryDurability; evidence_level: BuiltinMemoryEvidenceLevel;
   importance: number; content: string; content_hash: string; embedding: Uint8Array | null; created_at: number; updated_at: number;
+  conversation_id?: number | null; source_id?: string | null; source_entry_id?: number | null;
 }
 
 export const normalizeMemoryText = (raw: string): string => raw.normalize("NFKC").replace(/\s+/g, " ").trim();
@@ -122,11 +123,27 @@ export function isChitchatRecallQuery(raw: string): boolean {
     || !/[a-z0-9\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/iu.test(clean);
 }
 
+const RE_ASSISTANT_PREFIX_RE = /^\(Re:\s*([^)\n]{1,200})\)\s*Assistant:/i;
+const ASSISTANT_TURN_PREFIX_RE = /^(?:\(Re:[^)\n]*\)\s*)?Assistant:/i;
+const CHUNK_SOURCE_ID_RE = /^(.+?)(?::(?:chunk|part|c)\d+|#\d+)$/i;
+
+function assistantReplyDiversityKey(row: Pick<ScorableMemoryRow, "content" | "conversation_id" | "source_id" | "source_entry_id">): string | undefined {
+  const trimmed = row.content.trimStart();
+  const reHit = trimmed.match(RE_ASSISTANT_PREFIX_RE);
+  if (reHit) return `re:${reHit[1]!.replace(/\s+/g, " ").trim().toLocaleLowerCase("en-US")}`;
+  if (!ASSISTANT_TURN_PREFIX_RE.test(trimmed)) return undefined;
+  if (row.source_entry_id != null && row.conversation_id != null) return `entry:${row.conversation_id}:${row.source_entry_id}`;
+  const srcHit = row.source_id?.match(CHUNK_SOURCE_ID_RE);
+  if (srcHit) return `src:${srcHit[1]!}`;
+  return undefined;
+}
+
 export function rankAndFoldAuthorizedCandidates(input: {
   rows: Iterable<ScorableMemoryRow>;
   ftsRankMap: ReadonlyMap<string, number>; vecRankMap: ReadonlyMap<string, number>;
   exactHitIds: ReadonlySet<string>; effectiveProjectById: ReadonlyMap<string, string | undefined>;
   callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; topicId?: string; limit: number; now: number;
+  onTotalMatched?: (total: number) => void;
 }): BuiltinMemoryRecallHit[] {
   const scored = [...input.rows].map((row) => {
     const vecRank = input.vecRankMap.get(row.id), ftsRank = input.ftsRankMap.get(row.id);
@@ -143,8 +160,9 @@ export function rankAndFoldAuthorizedCandidates(input: {
     };
   }).sort((a, b) => b.score - a.score || b.row.updated_at - a.row.updated_at);
 
-  const byHash = new Map<string, BuiltinMemoryRecallHit & { _g: boolean }>();
-  const ordered: Array<BuiltinMemoryRecallHit & { _g: boolean }> = [];
+  type OrderedHit = BuiltinMemoryRecallHit & { _g: boolean; _rk?: string };
+  const byHash = new Map<string, OrderedHit>();
+  const ordered: OrderedHit[] = [];
   for (const { row, exactHit, effProj, freshTopFts, score } of scored) {
     const cur = byHash.get(row.content_hash);
     if (cur) {
@@ -154,21 +172,35 @@ export function rankAndFoldAuthorizedCandidates(input: {
       if (exactHit || freshTopFts) cur._g = true;
       continue;
     }
-    const hit: BuiltinMemoryRecallHit & { _g: boolean } = compact({
+    const hit: OrderedHit = compact({
       id: row.id, mergedIds: [row.id], sourceCount: 1, bank: row.bank, scopeKind: row.scope_kind,
       projectId: effProj, topicId: row.topic_id || undefined, category: row.category,
       durability: row.durability, evidenceLevel: row.evidence_level, content: row.content,
-      score, exactHit, createdAt: row.created_at, updatedAt: row.updated_at, _g: exactHit || freshTopFts,
+      score, exactHit, createdAt: row.created_at, updatedAt: row.updated_at,
+      _g: exactHit || freshTopFts, _rk: assistantReplyDiversityKey(row),
     });
     byHash.set(row.content_hash, hit);
     ordered.push(hit);
   }
-  let selected = ordered.slice(0, input.limit);
+  input.onTotalMatched?.(ordered.length);
+  const primary: OrderedHit[] = [], overflow: OrderedHit[] = [];
+  const replyCounts = new Map<string, number>();
+  for (const hit of ordered) {
+    if (primary.length >= input.limit) { overflow.push(hit); continue; }
+    if (hit._rk) {
+      const cnt = replyCounts.get(hit._rk) ?? 0;
+      if (cnt >= MAX_PER_REPLY_CHUNKS) { overflow.push(hit); continue; }
+      replyCounts.set(hit._rk, cnt + 1);
+    }
+    primary.push(hit);
+  }
+  let selected = primary.length < input.limit ? [...primary, ...overflow.slice(0, input.limit - primary.length)] : primary;
   if (input.limit >= 1 && !selected.some((h) => h._g)) {
-    const g = ordered.slice(input.limit).find((h) => h._g);
+    const selectedIds = new Set(selected.map((h) => h.id));
+    const g = ordered.find((h) => h._g && !selectedIds.has(h.id));
     if (g) selected = [...selected.slice(0, input.limit - 1), g];
   }
-  return selected.map(({ _g: _, ...rest }) => rest);
+  return selected.map(({ _g: _, _rk: __, ...rest }) => rest);
 }
 
 type StoreErrCode = "FORBIDDEN" | "INVALID_ARGUMENT" | "BLOCKED" | "CLOSED" | "UNSUPPORTED_SCHEMA" | "EPOCH_MISMATCH";
@@ -198,6 +230,7 @@ export interface BuiltinMemoryRecallScope {
   scopeFilter?: BuiltinMemoryScopeKind; limit?: number; afterMs?: number; beforeMs?: number;
   excludeIds?: ReadonlySet<string>; resolveTopicState?: (topicId: string) => BuiltinMemoryTopicLiveState | undefined;
   queryVector?: Float32Array; embeddingModel?: string; now?: number;
+  onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
 }
 export interface BuiltinMemoryStoreOptions { stateDir: string; fileName?: string }
 
@@ -516,15 +549,16 @@ export class BuiltinMemoryStore {
         return true;
       };
 
+      const ftsLimit = Math.max(FTS_LIMIT, limit * 4, 80);
       const ftsMatch = cleanQuery ? buildSafeFtsMatchQuery(cleanQuery) : null;
       if (ftsMatch) {
         const rows = db.prepare(`SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id WHERE memories_fts MATCH ? AND m.bank = ? AND m.status = 'active' AND ${authSql.clause}${dateSql} ORDER BY bm25(memories_fts) ASC LIMIT ?`)
-          .all(ftsMatch, scope.bank, ...authSql.params, ...dateParams, FTS_LIMIT * 2) as unknown as MemoryRow[];
+          .all(ftsMatch, scope.bank, ...authSql.params, ...dateParams, ftsLimit * 2) as unknown as MemoryRow[];
         let rank = 0;
         for (const r of rows) {
           if (!accept(r)) continue;
           ftsRankMap.set(r.id, ++rank);
-          if (rank >= FTS_LIMIT) break;
+          if (rank >= ftsLimit) break;
         }
       }
 
@@ -573,15 +607,21 @@ export class BuiltinMemoryStore {
 
       if (hasDateBounds && (!cleanQuery || rowById.size < limit)) {
         const rows = db.prepare(`SELECT m.* FROM memories m WHERE m.bank = ? AND m.status = 'active' AND ${authSql.clause}${dateSql} ORDER BY m.updated_at DESC LIMIT ?`)
-          .all(scope.bank, ...authSql.params, ...dateParams, Math.max(limit * 3, 24)) as unknown as MemoryRow[];
+          .all(scope.bank, ...authSql.params, ...dateParams, Math.max(limit * 4, 80)) as unknown as MemoryRow[];
         for (const r of rows) accept(r);
       }
 
-      if (!rowById.size) return [];
+      if (!rowById.size) {
+        scope.onRecallMeta?.({ totalMatched: 0, truncated: false });
+        return [];
+      }
+      let totalMatched = 0;
       const selected = rankAndFoldAuthorizedCandidates({
         rows: rowById.values(), ftsRankMap, vecRankMap, exactHitIds, effectiveProjectById,
         callerRole: scope.callerRole, bank: scope.bank, projectId: scope.projectId, topicId: scope.topicId, limit, now,
+        onTotalMatched: (n) => { totalMatched = n; },
       });
+      scope.onRecallMeta?.({ totalMatched, truncated: totalMatched > selected.length });
       const touch = db.prepare("UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?");
       for (const h of selected) touch.run(now, h.id);
       return selected;

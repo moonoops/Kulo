@@ -80,8 +80,8 @@ const MCP_TOOL_DOCS: Readonly<Record<string, readonly [en: string, zh: string]>>
     "kulo_memory（记忆读写与历史检索）",
   ],
   kulo_dispatch: [
-    "kulo_dispatch (cross-device, workspace-targeted & delayed/repeating task dispatch; accepts explicit agent (any listed agent id or connected client id), optional task_kind (coding|debugging|review|architecture|design|research|writing|general, inferred if omitted), project_id or validated workspace_dir (inside an authorized project or env root), workspace_mode (staged|direct|read_only), inline_wait_ms (fast tasks may return inline_delivery in the same turn), and execute_at/repeat_every_seconds)",
-    "kulo_dispatch（跨设备、指定工作目录与定时/周期派单；支持显式 agent（任意列出的智能体 id 或已连接客户端 id）、可选 task_kind（coding|debugging|review|architecture|design|research|writing|general，省略时自动推断）、project_id 或经校验的 workspace_dir（须位于已授权项目或环境根目录下）、workspace_mode（staged|direct|read_only）、inline_wait_ms（短任务可在同轮返回 inline_delivery）及 execute_at/repeat_every_seconds）",
+    "kulo_dispatch (cross-device, workspace-targeted & delayed/repeating task dispatch; accepts explicit agent (any listed agent id or connected client id), optional task_kind (coding|debugging|review|architecture|design|research|writing|general, inferred if omitted), project_id or validated workspace_dir (inside an authorized project or env root), optional workspace_mode (omit for optimal host default: direct in trusted mode, staged in sandboxed mode; or pass read_only/staged/direct), inline_wait_ms up to 55000 (fast/medium tasks return inline_delivery in the same turn), and execute_at/repeat_every_seconds)",
+    "kulo_dispatch（跨设备、指定工作目录与定时/周期派单；支持显式 agent（任意列出的智能体 id 或已连接客户端 id）、可选 task_kind（coding|debugging|review|architecture|design|research|writing|general，省略时自动推断）、project_id 或经校验的 workspace_dir（须位于已授权项目或环境根目录下）、可选 workspace_mode（省略时由宿主按信任模式自动选择最优默认：trusted 走 direct，sandboxed 走 staged；按需传 read_only/staged/direct）、inline_wait_ms 最高 55000（中短任务同轮返回 inline_delivery）及 execute_at/repeat_every_seconds）",
   ],
   kulo_tasks: [
     "kulo_tasks (status/inspect/steer/stop background tasks, staged diff review & merge via action='diff' (optional file_path) and action='apply' (optional paths/allow_conflicts/ask_user — ask the user or pass ask_user=true on sensitive paths or concurrent conflicts), approve/reject/ask_user on external client permissions via action='approve_permission', and decide host actions via action='decide_host_action')",
@@ -186,7 +186,7 @@ export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext): s
     ];
     if (posture === "federated_os") {
       runtimeLines.push(
-        "- Tool arbitration (federated_os): always use Kulo's kulo_memory (never native memory/session_search) for cross-session personal continuity; use kulo_dispatch (not internal delegate_task) when delegating to configured external workers or remote devices; when verified external coding workers are listed below, delegate multi-step coding, debugging, testing, or project workspace edits via kulo_dispatch and keep direct local host tools for quick read-only checks or simple local-host actions; prefer kulo_skill/kulo_connections when enabled for Kulo-managed skills and integrations; when kulo_browser is omitted, use your native browser tools directly.",
+        "- Tool arbitration & delegation (federated_os): always use Kulo's kulo_memory (never native memory/session_search) for cross-session personal continuity; use kulo_dispatch (not internal delegate_task) when delegating to configured external workers or remote devices. Handle quick single-step Q&A, memory/message lookups, or simple 1-file checks directly; proactively delegate multi-step coding/debugging, multi-file analysis (logs/CSVs/spreadsheets/documents/triage), deep web research, or complex deliverable generation via kulo_dispatch whenever a verified external specialist worker is listed below (pass project_id or workspace_dir, explicit agent — preferring a stronger specialist model when shown — and omit workspace_mode for the optimal default unless read_only is needed). Prefer kulo_skill/kulo_connections when enabled for Kulo-managed skills and integrations; when kulo_browser is omitted, use your native browser tools directly.",
       );
     }
     if (hasMemoryTool) {
@@ -225,7 +225,7 @@ export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext): s
     ];
     if (posture === "federated_os") {
       runtimeLines.push(
-        "- 工具仲裁（federated_os）：跨会话个人记忆统一使用 Kulo 的 kulo_memory（不要用宿主自带的 memory / session_search）；派发给已配置的外部执行智能体或远程设备时统一使用 kulo_dispatch（不要用内部 delegate_task）；当下方列有已验证的外部编程智能体时，多步骤编程、调试、测试或项目目录改动应优先通过 kulo_dispatch 委派，本机原生工具仅用于快速只读查询或简单本机操作；Kulo 托管的技能与外部连接在已启用时优先走 kulo_skill / kulo_connections；未列出 kulo_browser 时直接使用原生浏览器工具。",
+        "- 工具仲裁与委派（federated_os）：跨会话个人记忆统一使用 Kulo 的 kulo_memory（不要用宿主自带的 memory / session_search）；派发给已配置的外部执行智能体或远程设备时统一使用 kulo_dispatch（不要用内部 delegate_task）。简单单步问答、记忆/消息查询或单文件轻量查看可直接处理；一旦下方列有已验证的外部专业执行智能体，遇到多步骤编程/排障、多文件分析（日志/CSV/表格/文档/批量分诊）、深度联网调研或复杂结构化交付物生成时，应主动通过 kulo_dispatch 委派（传入 project_id 或 workspace_dir、显式 agent——优先选用标注更强模型的专职智能体——一般省略 workspace_mode 由宿主选最优默认，只读查验时传 read_only）。Kulo 托管的技能与外部连接在已启用时优先走 kulo_skill / kulo_connections；未列出 kulo_browser 时直接使用原生浏览器工具。",
       );
     }
     if (hasMemoryTool) {
@@ -292,9 +292,12 @@ export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext): s
     .map((raw) => {
       const r = localizeDefaultRolePreset(raw, roleLang);
       const target = `${r.external!.kind}@${r.external!.envId}`;
+      const modelTag = r.modelId?.trim()
+        ? `, model=${redact(r.modelId.trim())}${r.thinkingLevel && r.thinkingLevel !== "auto" ? ` [${redact(r.thinkingLevel)}]` : ""}`
+        : "";
       const ro = r.readOnly ? t(", read-only", "，只读") : "";
       const when = compactPromptField(redact(r.whenToUse), 80);
-      return `  - ${redact(r.label)} (id=${r.id}, ${target}${ro})${when ? `${t(" — when: ", " — 适用：")}${when}` : ""}`;
+      return `  - ${redact(r.label)} (id=${r.id}, ${target}${modelTag}${ro})${when ? `${t(" — when: ", " — 适用：")}${when}` : ""}`;
     }));
   pushList(
     "- Connected external clients (directly dispatchable via agent=<id>):",

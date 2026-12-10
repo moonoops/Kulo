@@ -139,11 +139,16 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
       }
       if (!bm.isEffectiveActive()) return memOff;
       const caller = await resolveMainBrainMemoryCaller(d.harness, r);
+      let recallMeta: { totalMatched: number; truncated: boolean } | undefined;
       const hits = await bm.recallForTool(compact({
         caller, bank: "private" as const, query: r.query, scope: r.scope, limit, afterMs: r.afterMs, beforeMs: r.beforeMs,
+        onRecallMeta: (m: { totalMatched: number; truncated: boolean }) => { recallMeta = m; },
       }), BG);
       return compact({
-        engine: "builtin", count: hits.length, window,
+        engine: "builtin", count: hits.length,
+        totalMatched: recallMeta?.truncated ? recallMeta.totalMatched : undefined,
+        truncated: recallMeta?.truncated ? true : undefined,
+        window,
         results: hits.map((x) => compact({
           id: x.id, date: formatMemoryDate(x) || undefined, scope: x.scopeKind, category: x.category, text: x.content,
           sources: x.sourceCount > 1 ? x.sourceCount : undefined,

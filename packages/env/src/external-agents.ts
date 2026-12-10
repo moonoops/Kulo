@@ -170,8 +170,12 @@ export class ExternalAgentService {
           if (!isTerm(run.state)) this.#finish(live, "uncertain", R.errMsg(err, "Cancellation failed"), "disconnect");
         }
         this.#event(live, "state", "Cancellation requested");
-        await R.waitUntil((live.termW ??= new Set()), 2000, () => isTerm(run.state));
-        if (isTerm(run.state)) await this.#settle(live);
+        await R.waitUntil((live.termW ??= new Set()), 1_500, () => isTerm(run.state));
+        if (!isTerm(run.state)) {
+          live.driver.close();
+          this.#finish(live, "cancelled", "Cancellation timed out; terminated unresponsive agent");
+        }
+        await this.#settle(live);
       } else if (live && !live.submitted && !isTerm(run.state)) {
         this.#finish(live, "cancelled", "Cancelled before submission");
         await this.#settle(live);

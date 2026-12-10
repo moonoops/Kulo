@@ -25,11 +25,11 @@ export function defaultExternalAgentWhenToUse(kind: string, language?: KuloLangu
   if (language === "en") {
     return personal
       ? "Tasks explicitly assigned to this agent by the user."
-      : "Code implementation, refactoring, debugging, and verification delegated and reviewed by the coordinator.";
+      : "Complex multi-file analysis, research, coding, scripting, debugging, and verification delegated and reviewed by the coordinator.";
   }
   return personal
     ? "仅在用户明确点名该智能体时委派执行。"
-    : "复杂代码实现、重构排障与终端验证，由主 Agent 拆解派发并在交卷后验收。";
+    : "复杂多文件分析、深度调研、代码与脚本实现、排障及终端验证，由主 Agent 拆解派发并在交卷后验收。";
 }
 
 export function isEphemeralTableWorkspaceDir(workspaceDir: string | undefined, ticketId: string | undefined): boolean {
