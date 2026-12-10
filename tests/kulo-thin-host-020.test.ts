@@ -76,8 +76,8 @@ function mcpClient(url: string, auth: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Kulo 0.2.0 Thin Host invariants", () => {
-  it("1. WarmSessionPool: reuses resident process, keeps warm on cancel, evicts on cancelTimeout/idleTimeout, prewarms, strips --process-per-session", async () => {
-    expect(resolveWarmAcpArgs("antigravity", ["acp", "--process-per-session", "--agent", "kulo-main"], true)).toEqual(["acp", "--agent", "kulo-main"]);
+  it("1. WarmSessionPool: reuses resident process, keeps warm on cancel, evicts on cancelTimeout/idleTimeout, prewarms, preserves --process-per-session", async () => {
+    expect(resolveWarmAcpArgs("antigravity", ["acp", "--process-per-session", "--agent", "kulo-main"], true)).toEqual(["acp", "--process-per-session", "--agent", "kulo-main"]);
     expect(resolveWarmAcpArgs("antigravity", ["acp", "--process-per-session"], false)).toEqual(["acp", "--process-per-session"]);
     expect(resolveWarmAcpArgs("dsh", ["--profile", "acp", "--process-per-session"], true)).toEqual(["--profile", "acp", "--process-per-session"]);
 
@@ -103,7 +103,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     expect((await pool.prewarm(req)).reused).toBe(false);
     expect((await pool.prewarm(req)).reused).toBe(true);
     expect(acp.pipes).toHaveLength(1);
-    expect(acp.pipes[0]!.options.args).toEqual(["acp"]);
+    expect(acp.pipes[0]!.options.args).toEqual(["acp", "--process-per-session"]);
     expect(pool.has(key)).toBe(true);
 
     const runTurn = async (prompt: string, cancelFirst = false) => {
@@ -493,9 +493,100 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     });
     hermesLaunch.driver.close();
     await hermesLaunch.mcp.close();
+
+    // Antigravity warm-pool preserves --process-per-session & mounts rotated kulo-brain HTTP MCP across turns
+    const warmPool = new WarmSessionPool({ idleTimeoutMs: 5_000 });
+    registerCleanup(() => warmPool.closeAll());
+    const turnUrls: string[] = [];
+    const toolCallsSeen: string[] = [];
+    let warmSid = "";
+    let resolveTurn!: () => void;
+    let turnDone = new Promise<void>((r) => { resolveTurn = r; });
+    const agyWarmPipe = createFakeAcpPipe({
+      sessionIdPrefix: "warm-agy-s",
+      availableCommands: [{ name: "plan" }],
+      onTurn: async (turn) => {
+        expect(turn.mcpUrl).toBeTruthy();
+        expect(turn.mcpAuth).toBeTruthy();
+        turnUrls.push(turn.mcpUrl!);
+        const res = await mcpClient(turn.mcpUrl!, turn.mcpAuth!).call("kulo_messages", { action: "lark_status" });
+        expect(res.status).toBe(200);
+        expect(res.body.error).toBeUndefined();
+        expect(res.body.result).toBeDefined();
+        expect((res.body.result as { isError?: boolean }).isError).toBeUndefined();
+        turn.emitText(`mcp-ok-${turnUrls.length}`);
+        turn.finish("end_turn");
+      },
+    });
+    const runWarmAgyTurn = async (requestId: string, sessionId?: string) => {
+      turnDone = new Promise<void>((r) => { resolveTurn = r; });
+      const launched = await launchMainBrainAcpTurn({
+        stateDir: j(root, "run-agy-warm"),
+        executable: process.execPath,
+        homeDir: fakeHome,
+        pipe: agyWarmPipe.pipeFactory,
+        warmPool,
+        request: {
+          operation: "run",
+          binding: { kind: "antigravity", envId: "local" },
+          taskId: "mb-agy-warm",
+          runEpoch: sessionId ? 2 : 1,
+          requestId,
+          sessionId,
+          prompt: `turn-${requestId}`,
+          cwd: "/",
+          readOnly: true,
+          allowSubagents: false,
+          timeoutMs: 5_000,
+          mainBrain: { mode: "main_brain", conversationId: 3, turnToken: `tok-${requestId}`, agentName: "kulo-main", posture: "isolated_brain", warmSession: true },
+        },
+        toolHandler: async (inv) => { toolCallsSeen.push(`${inv.turnToken}:${inv.name}`); return { ok: true }; },
+        event: () => {},
+        session: (sid) => { warmSid = sid; },
+        submitted: () => {},
+        complete: (state) => { expect(state).toBe("completed"); resolveTurn(); },
+      });
+      await turnDone;
+      launched.driver.close();
+      await launched.mcp.close();
+    };
+    await runWarmAgyTurn("warm-1");
+    await runWarmAgyTurn("warm-2", warmSid);
+    expect(agyWarmPipe.pipes).toHaveLength(1);
+    expect(agyWarmPipe.pipes[0]!.options.args).toContain("--process-per-session");
+    expect(turnUrls).toHaveLength(2);
+    expect(turnUrls[0]).not.toBe(turnUrls[1]);
+    expect(toolCallsSeen).toEqual(["tok-warm-1:kulo_messages", "tok-warm-2:kulo_messages"]);
+
+    // Fail closed if Main Brain ACP client does not advertise HTTP MCP
+    const noHttpPipe = createFakeAcpPipe({ httpMcp: false, availableCommands: [{ name: "plan" }] });
+    await expect(launchMainBrainAcpTurn({
+      stateDir: j(root, "run-agy-nohttp"),
+      executable: process.execPath,
+      homeDir: fakeHome,
+      pipe: noHttpPipe.pipeFactory,
+      request: {
+        operation: "run",
+        binding: { kind: "antigravity", envId: "local" },
+        taskId: "mb-agy-nohttp",
+        runEpoch: 1,
+        requestId: "req-agy-nohttp",
+        prompt: "hi",
+        cwd: "/",
+        readOnly: true,
+        allowSubagents: false,
+        timeoutMs: 5_000,
+        mainBrain: { mode: "main_brain", conversationId: 4, turnToken: "tok-nohttp", agentName: "kulo-main", posture: "isolated_brain" },
+      },
+      toolHandler: async () => ({}),
+      event: () => {},
+      session: () => {},
+      submitted: () => {},
+      complete: () => {},
+    })).rejects.toThrow(/HTTP MCP/);
   });
 
-  it("8. projectKuloSkillsForAgent & prepareAgentSkillLaunch: strips secrets/symlinks/traversal, stages 0o400, emits per-agent layouts", () => {
+  it("8. projectKuloSkillsForAgent & prepareAgentSkillLaunch: strips secrets/symlinks/traversal, stages 0o400, emits per-agent layouts", async () => {
     const root = useTempDir("kulo-skills-");
     const stateDir = j(root, "state");
 
@@ -553,6 +644,56 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     expect(dshLaunch.dshPatchPath).toBe(j(dshProj.bundleRoot, "dsh-patch.yml"));
     expect(dshLaunch.slugs.has("demo-skill")).toBe(true);
     expect(dshLaunch.bundleDirs).toEqual([dshProj.bundleRoot]);
+
+    // SHA-addressed installed Kulo skill package (<slug>/<sha256>/SKILL.md) resolves canonical slug instead of SHA
+    const shaDir = j(root, "hub-skills", "packages", "genui-cards", "a".repeat(64));
+    writeFile(j(shaDir, "SKILL.md"), "---\nname: genui-cards\ndescription: Interactive GenUI cards\n---\nUse cards.\n");
+    const shaLaunch = prepareAgentSkillLaunch({ stateDir, kind: "antigravity", skillBundlePaths: [shaDir] });
+    expect(shaLaunch.slugs.has("genui-cards")).toBe(true);
+    expect(shaLaunch.slugs.has("a".repeat(64))).toBe(false);
+    expect(fs.existsSync(j(shaLaunch.agyAddDirs[0]!, ".agents", "skills", "genui-cards", "SKILL.md"))).toBe(true);
+    const shaMbCfg = prepareMainBrainAcpLaunchConfig({
+      stateDir: j(root, "state-sha-mb"),
+      kind: "antigravity",
+      skillBundlePaths: [shaDir],
+      homeDir: j(root, "empty-home"),
+    });
+    expect(shaMbCfg.allowedSkillSlugs.has("genui-cards")).toBe(true);
+    expect(shaMbCfg.allowedSkillSlugs.has("a".repeat(64))).toBe(false);
+
+    const stateEvents: string[] = [];
+    const shaPipe = createFakeAcpPipe({ availableCommands: [{ name: "plan" }, { name: "genui-cards" }], autoFinish: true });
+    let shaDone!: () => void;
+    const shaDoneP = new Promise<void>((r) => { shaDone = r; });
+    const shaTurn = await launchMainBrainAcpTurn({
+      stateDir: j(root, "run-sha-mb"),
+      executable: process.execPath,
+      homeDir: j(root, "empty-home"),
+      pipe: shaPipe.pipeFactory,
+      request: {
+        operation: "run",
+        binding: { kind: "antigravity", envId: "local" },
+        taskId: "mb-sha-skill",
+        runEpoch: 1,
+        requestId: "req-sha-skill",
+        prompt: "hi",
+        cwd: "/",
+        readOnly: true,
+        allowSubagents: false,
+        timeoutMs: 5_000,
+        skillBundlePaths: [shaDir],
+        mainBrain: { mode: "main_brain", conversationId: 5, turnToken: "tok-sha", agentName: "kulo-main", posture: "isolated_brain" },
+      },
+      toolHandler: async () => ({}),
+      event: (type, text) => { if (type === "state") stateEvents.push(text); },
+      session: () => {},
+      submitted: () => {},
+      complete: () => shaDone(),
+    });
+    await shaDoneP;
+    shaTurn.driver.close();
+    await shaTurn.mcp.close();
+    expect(stateEvents.some((e) => e.includes("Unknown ACP command"))).toBe(false);
   });
 
   it("9. SharedBrowserPool: enforces exclusive lease, supports release/transfer, cleans up idle TTL, and runs non-blocking handoff", async () => {

@@ -15,7 +15,7 @@ import {
   type MainBrainMcpInvocation, type MainBrainMcpOptions, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
 import type { WarmSessionPool } from "./warm-session-pool.js";
-import { prepareAgentSkillLaunch } from "./skill-projector.js";
+import { prepareAgentSkillLaunch, resolveSkillSlugFromDir } from "./skill-projector.js";
 
 export const MAIN_BRAIN_DEFAULT_AGENT_NAME = "kulo-main" as const;
 export const MAIN_BRAIN_ISOLATION_ERROR_CODE = "main_brain_isolation_failed" as const;
@@ -181,8 +181,8 @@ function collectSkillBundleInfo(rawPaths?: readonly string[]): { validDirs: stri
       }
     }
     if (!foundNested) {
-      const base = path.basename(norm);
-      if (base !== "skills" && base !== ".agents" && SLUG_RE.test(base)) slugs.add(base);
+      const slug = resolveSkillSlugFromDir(norm);
+      if (slug && SLUG_RE.test(slug)) slugs.add(slug);
     }
   }
   return { validDirs, slugs };
@@ -366,6 +366,7 @@ export async function launchMainBrainAcpTurn(
     cwd: prep.cwd,
     readOnly: prep.readOnly,
     noLocalClient: prep.noLocalClient,
+    requireHttpMcp: true,
     extraArgs: prep.extraArgs,
     warmEnv: prep.warmEnv,
     warmPosture: prep.posture,

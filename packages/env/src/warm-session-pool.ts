@@ -24,11 +24,12 @@ export function formatAcpTransportError(kind: ExternalAgentKind, error: unknown,
   return error instanceof Error ? error : new Error(msg);
 }
 
-/** Strips `--process-per-session` for Antigravity when running in resident warm ACP mode. */
-export function resolveWarmAcpArgs(kind: ExternalAgentKind, baseArgs: readonly string[], warm = true): string[] {
-  return warm && kind === "antigravity"
-    ? baseArgs.filter((arg) => arg !== "--process-per-session")
-    : [...baseArgs];
+/**
+ * Preserves ACP launch args in warm mode. Antigravity requires `--process-per-session`
+ * on its resident front ACP router to advertise `mcpCapabilities.http` and reconnect HTTP MCP servers per turn.
+ */
+export function resolveWarmAcpArgs(_kind: ExternalAgentKind, baseArgs: readonly string[], _warm = true): string[] {
+  return [...baseArgs];
 }
 
 export interface WarmPoolKey {

@@ -54,7 +54,7 @@ export interface ExternalDriverContext {
   permission(id: string, title: string, choices: Array<{ id: string; label: string }>, toolName?: string): Promise<string>;
   controlRoot?: string; projectId?: string; trustMode?: ExecutionTrustMode; blockedEnvNames?: Iterable<string>;
   registerCleanup?: (cleanup: () => Promise<boolean>) => void;
-  noLocalClient?: boolean; extraArgs?: string[]; systemPromptMetaAppend?: string;
+  noLocalClient?: boolean; requireHttpMcp?: boolean; extraArgs?: string[]; systemPromptMetaAppend?: string;
   onAvailableCommands?: (names: string[]) => void; waitForAvailableCommandsMs?: number;
   warmPool?: WarmSessionPool; prewarmOnly?: boolean; warmPosture?: MainBrainPosture;
   warmIsolationKey?: string; warmEnv?: Record<string, string>; warmPipeFactory?: ExternalAgentPipeFactory;
@@ -668,6 +668,9 @@ export async function connectAcp(
     const canHttpMcp = Boolean(asObj(caps.mcpCapabilities).http || flavor?.supportsHttpMcpWithoutCap);
     const mcpServers = canHttpMcp ? ctx.servers.map((s) => ({ type: "http", name: s.name, url: s.url, headers: s.headers ?? [] })) : [];
     const noHttpMcp = ctx.servers.length > 0 && !mcpServers.length;
+    if (!probe && ctx.requireHttpMcp && noHttpMcp) {
+      throw new Error(`${ctx.binding.kind} ACP client does not advertise HTTP MCP support; cannot mount Kulo main-brain tools`);
+    }
     if (noHttpMcp) ctx.event("state", "Client does not advertise HTTP MCP; continuing with native tools");
     const baseParams: RpcValue = {
       cwd: ctx.cwd, mcpServers,

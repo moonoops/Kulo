@@ -387,6 +387,64 @@ export interface AgentSkillLaunchConfig {
   slugs: Set<string>;
 }
 
+const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const SHA256_DIR_RE = /^[a-f0-9]{64}$/i;
+
+function isRegularNoSymlink(target: string, type: "dir" | "file"): boolean {
+  const st = trySync(() => fs.lstatSync(target));
+  if (!st || st.isSymbolicLink()) return false;
+  return type === "dir" ? st.isDirectory() : st.isFile() && st.nlink <= 1;
+}
+
+function readPrefixNoFollowUtf8(filePath: string, maxBytes: number): string | undefined {
+  const fd = trySync(() => fs.openSync(filePath, fs.constants.O_RDONLY | NOFOLLOW | NONBLOCK));
+  if (fd === undefined) return undefined;
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.nlink > 1) return undefined;
+    const buf = Buffer.allocUnsafe(Math.min(maxBytes, st.size));
+    const bytesRead = buf.length > 0 ? fs.readSync(fd, buf, 0, buf.length, 0) : 0;
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    trySync(() => fs.closeSync(fd));
+  }
+}
+
+/** Resolves a canonical skill slug from `SKILL.md` YAML frontmatter `name`, or parent dir for SHA-256 package dirs. */
+export function resolveSkillSlugFromDir(dir: string): string | undefined {
+  const mdPath = path.join(dir, "SKILL.md");
+  if (isRegularNoSymlink(mdPath, "file")) {
+    const head = readPrefixNoFollowUtf8(mdPath, 4096);
+    const fm = head?.match(FRONTMATTER_RE)?.[1];
+    const rawName = fm?.match(/^name\s*:\s*(.+)$/m)?.[1]?.trim();
+    if (rawName) {
+      const unquoted = (
+        (rawName.startsWith('"') && rawName.endsWith('"')) || (rawName.startsWith("'") && rawName.endsWith("'"))
+          ? rawName.slice(1, -1)
+          : rawName
+      ).trim();
+      if (
+        SAFE_SKILL_ID_RE.test(unquoted) &&
+        !FORBIDDEN.has(unquoted) &&
+        unquoted !== "skills" &&
+        unquoted !== ".agents" &&
+        unquoted !== "packages"
+      ) {
+        return unquoted;
+      }
+    }
+  }
+  const base = path.basename(dir);
+  const candidate = SHA256_DIR_RE.test(base) ? path.basename(path.dirname(dir)) : base;
+  if (!SAFE_SKILL_ID_RE.test(candidate) || FORBIDDEN.has(candidate)) return undefined;
+  if (candidate === "skills" || candidate === ".agents" || (SHA256_DIR_RE.test(base) && candidate === "packages")) {
+    return undefined;
+  }
+  return candidate;
+}
+
 /** Resolves a mix of pre-projected skill bundle paths and raw skill directories into agent-specific launch inputs. */
 export function prepareAgentSkillLaunch(opts: {
   stateDir: string;
@@ -403,12 +461,6 @@ export function prepareAgentSkillLaunch(opts: {
   const slugs = new Set<string>();
   const seen = new Set<string>();
   let dshPatchPath: string | undefined;
-
-  const isRegularNoSymlink = (target: string, type: "dir" | "file"): boolean => {
-    const st = trySync(() => fs.lstatSync(target));
-    if (!st || st.isSymbolicLink()) return false;
-    return type === "dir" ? st.isDirectory() : st.isFile() && st.nlink <= 1;
-  };
 
   const collectSlugs = (dir: string): boolean => {
     if (!isRegularNoSymlink(dir, "dir")) return false;
@@ -439,8 +491,8 @@ export function prepareAgentSkillLaunch(opts: {
     const hasClaudePlugin = isRegularNoSymlink(path.join(norm, ".claude-plugin"), "dir") && isRegularNoSymlink(path.join(norm, ".claude-plugin", "plugin.json"), "file");
     const hasSkillsDir = isRegularNoSymlink(path.join(norm, "skills"), "dir");
     if (hasSkillMd && !hasAgentsSkills && !hasClaudePlugin) {
-      const id = path.basename(norm);
-      if (!SAFE_SKILL_ID_RE.test(id)) continue;
+      const id = resolveSkillSlugFromDir(norm);
+      if (!id || !SAFE_SKILL_ID_RE.test(id)) continue;
       rawSources.push({ id, name: id, description: id, sourceDir: norm });
       slugs.add(id);
       continue;
