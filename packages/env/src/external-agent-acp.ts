@@ -259,6 +259,10 @@ export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
   }),
   hermes: fl("hermes", "hermes-acp", [], {
     dirs: [".local/bin"],
+    macAppPaths: (h) => [
+      "/Applications/Hermes Agent.app/Contents/Resources/agent-payload/bin/hermes-acp",
+      ...hp(h, ["Applications/Hermes Agent.app/Contents/Resources/agent-payload/bin/hermes-acp"]),
+    ],
     readableSkillSubdirs: [".hermes/skills", ".agents/skills"],
     initializeTimeoutMs: 25_000,
     supportsHttpMcpWithoutCap: true,

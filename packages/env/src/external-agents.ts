@@ -706,7 +706,8 @@ export class ExternalAgentService {
       executable: exe, args: [...(flavor?.versionArgs ?? ["--version"])],
       env: preserveWindowsCoreEnv({ HOME: os.homedir(), PATH: D.augmentedNativePath(process.env.PATH ?? "") }), timeoutMs: 10_000,
     }).catch(() => undefined);
-    const version = r && !r.overflow && r.code === 0 ? this.#redact(r.output.trim()).slice(0, 200) : undefined;
+    const rawVersion = r && !r.overflow && r.code === 0 ? (r.stdout.trim() || r.output.trim()) : "";
+    const version = rawVersion ? this.#redact(rawVersion).slice(0, 200) : undefined;
     let authenticated: boolean | null = null;
     if (kind === "claude-code") {
       const s = await C.detectClaudeAuthStatus(exe, undefined, this.#o.getBlockedEnvNames?.());

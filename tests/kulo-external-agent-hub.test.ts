@@ -11,7 +11,7 @@ import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durab
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { EnvManager, isValidQuotaProbeResult, mergeQuotaProbeResults, sanitizeQuotaError } from "@kulo/env";
 import {
-  detectGrokAuthenticated, extractModelsFromAcpInitialize, extractModelsFromAcpModelState,
+  detectGrokAuthenticated, extractModelsFromAcpInitialize, extractModelsFromAcpModelState, getAcpFlavor,
   isAcpAuthRequiredError, isSensitiveCredentialFilename, parseGrokModelsOutput, probeGrokQuota, sortEffortTokens,
 } from "../packages/env/src/external-agent-acp.js";
 import {
@@ -2097,6 +2097,23 @@ describe("Native Codex, Claude Code & ACP drivers", () => {
       is(uRes.detection.error, undefined);
     }
     mo(await makeEnvService({ sessionNewError: { code: -32000, message: "Workspace root rejected" } }).probe(AGY, fakeAgy), { type: "detection", detection: { installed: true, authenticated: null, error: expect.stringContaining("Workspace root rejected") } });
+
+    eq(getAcpFlavor("hermes")?.macAppPaths?.("/Users/demo"), [
+      "/Applications/Hermes Agent.app/Contents/Resources/agent-payload/bin/hermes-acp",
+      path.join("/Users/demo", "Applications", "Hermes Agent.app", "Contents", "Resources", "agent-payload", "bin", "hermes-acp"),
+    ]);
+    const noisyHermes = makeExecutable(gSvc.root, "hermes-noisy", "#!/bin/sh\necho 'Failed to load user provider plugin google' >&2\necho '1.0.0'\n");
+    mo(await gSvc.service.request({ operation: "detect", kind: "hermes", executable: noisyHermes }), {
+      type: "detection", detection: { installed: true, version: "1.0.0" },
+    });
+    const stderrOnlyHermes = makeExecutable(gSvc.root, "hermes-stderr", "#!/bin/sh\necho '1.2.3' >&2\n");
+    mo(await gSvc.service.request({ operation: "detect", kind: "hermes", executable: stderrOnlyHermes }), {
+      type: "detection", detection: { installed: true, version: "1.2.3" },
+    });
+    const silentHermes = makeExecutable(gSvc.root, "hermes-silent", "#!/bin/sh\nexit 0\n");
+    const silentRes = await gSvc.service.request({ operation: "detect", kind: "hermes", executable: silentHermes });
+    mo(silentRes, { type: "detection", detection: { installed: true } });
+    if (silentRes.type === "detection") is(silentRes.detection.version, undefined);
   });
 });
 
