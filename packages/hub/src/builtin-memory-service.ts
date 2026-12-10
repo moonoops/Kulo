@@ -90,7 +90,8 @@ export interface BuiltinMemoryServiceDeps {
   scheduleIdleFlush?: (input: { conversationId: number; headEntryId: number; clearEpoch: number; engineEpoch: number }, context: Context) => Promise<boolean>;
   abortIdleFlushTasks?: (context: Context) => Promise<void>;
   onModeChanged?: (state: BuiltinMemoryStateView) => void | Promise<void>;
-  onStoreWrite?: () => void; isClusterStandbyActive?: () => boolean; now?: () => number;
+  onStoreWrite?: () => void; isClusterStandbyActive?: () => boolean;
+  isConversationBusy?: (conversationId: number) => boolean; now?: () => number;
 }
 
 export const collectAllConversationIds = (state: Readonly<KuloDurableState> | undefined): number[] => [
@@ -160,6 +161,7 @@ export class BuiltinMemoryService {
   #replicaClearConfirmed: boolean | undefined;
   #idleTimer: ReturnType<typeof setInterval> | null = null;
   #emptyCache = new Map<number, string[]>();
+  #externalBusyCheck: ((conversationId: number) => boolean) | undefined;
 
   constructor(deps: BuiltinMemoryServiceDeps) {
     this.#d = deps;
@@ -174,7 +176,11 @@ export class BuiltinMemoryService {
     if (!this.isSharedEffectiveActive()) fail(403, "builtin_shared_disabled", "共享项目记忆当前未开启。");
   };
   #cleanText = (raw: string) => this.#d.redact(redactSensitiveText(raw)).replace(/\s+/g, " ").trim();
-  #topicIdFor = async (cid: string | number, ctx: Context) => (await this.#h().snapshot(KuloStateDoc, ctx))?.conversationToTopic?.[String(cid)];
+  #topicIdFor = async (cid: string | number, ctx: Context) => {
+    const state = await this.#h().snapshot(KuloStateDoc, ctx);
+    const key = String(cid);
+    return key === "root" && state?.topics?.root ? "root" : state?.conversationToTopic?.[key];
+  };
   #readDoc = async (ctx: Context = BG): Promise<BuiltinMemoryDocState> => {
     const snap = await this.#h().snapshot(BuiltinMemoryDoc, ctx);
     return snap ? (this.#doc = plainJson(snap) as unknown as BuiltinMemoryDocState) : this.#doc;
@@ -202,6 +208,8 @@ export class BuiltinMemoryService {
   setScrubBlocked = (v: boolean): void => void (this.#s.scrubBlocked = v);
   setFailoverPaused = (v: boolean): void => void (this.#s.failoverPaused = v);
   setReplicaClearConfirmed = (v: boolean | undefined): void => void (this.#replicaClearConfirmed = v);
+  /** Registers an external turn-busy predicate (e.g. `MainBrainAcpRunner.isBusy`) so idle flush skips active ACP turns. */
+  setExternalBusyCheck = (fn: ((conversationId: number) => boolean) | undefined): void => void (this.#externalBusyCheck = fn);
   hydratePaused = (ctx: Context = BG) => this.#q.run(() => this.#readDoc(ctx).then(() => this.#syncMeta()));
   isEffectiveActive = (): boolean => !this.#s.closed && !this.isBlocked && Boolean(this.#doc.enabled) && !this.#extOn();
   /** Preserves Hindsight `private-only` scope if loopback Hindsight degrades after host failover. */
@@ -623,7 +631,8 @@ export class BuiltinMemoryService {
         const cid = topic.conversationId;
         const wmCur = wmDoc?.cursors?.[String(cid)];
         if (topic.deletedAt !== undefined || !isOrchestratorConversation(cid, state) || isActiveSettingsConversation(cid, settingsDoc)
-          || busy.has(cid) || activeTopics.has(topic.id) || !topic.lastMessageAt || now - topic.lastMessageAt < CFG.quietMs
+          || busy.has(cid) || this.#d.isConversationBusy?.(cid) || this.#externalBusyCheck?.(cid)
+          || activeTopics.has(topic.id) || !topic.lastMessageAt || now - topic.lastMessageAt < CFG.quietMs
           || (wmCur?.nextFlushEligibleAt && wmCur.nextFlushEligibleAt > now)) continue;
         const conv = await h.conversation(cid as ConversationId, ctx).catch(() => undefined);
         const headId = Number((await conv?.entries({}, 1, undefined, ctx).catch(() => undefined))?.items[0]?.id ?? 0);

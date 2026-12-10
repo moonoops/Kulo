@@ -86,14 +86,57 @@ export const wrapMemoryContextBlock = (sourceId: string, header: string, body: s
 export const isRealUserEntry = (e: EntryRecord): boolean =>
   KuloUserEntry.is(e) || e.kind === "kulo.voice.delegation" || (UserEntry.is(e) && !isLegacyInternalUserEntry(e));
 
-export const extractRawUserQuery = (entry: EntryRecord): string =>
+/** Structured timestamp token: `2026-12-10 14:54:40 (Thu, UTC+08:00)`, `2023/05/30 (Tue) 12:34`, `2024年3月2日`, `May 30, 2023`. */
+const STRUCT_NUM_DATE = String.raw`\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\([^)\n]{0,24}\))?(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:Z|UTC[+-]\d{1,2}(?::?\d{2})?|[+-]\d{2}:?\d{2}))?)?(?:\s*\([^)\n]{0,24}\))?`;
+const STRUCT_TEXT_DATE = String.raw`(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}(?:\s*\([^)\n]{0,24}\))?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM|Z|UTC[+-]\d{1,2}(?::?\d{2})?|[+-]\d{2}:?\d{2}))?)?`;
+const STRUCT_DATE = `(?:${STRUCT_NUM_DATE}|${STRUCT_TEXT_DATE})`;
+const STRUCT_ENVELOPE_RE = new RegExp(String.raw`^[ \t]*\[\s*${STRUCT_NUM_DATE}(?:\s*\|[^\]\n]{0,200})?\](?:[ \t]*\r?\n|[ \t]+|$)`);
+const STRUCT_DATE_LABEL_RE = new RegExp(
+  String.raw`^[ \t]*(?:(?:current[ \t]+(?:date(?:[ \t]*(?:and|&)[ \t]*time)?|time|datetime)|today(?:'s[ \t]+date)?|date|当前(?:日期|时间)|今天)[ \t]*[:：]|today[ \t]+is|今天是)[ \t]*${STRUCT_DATE}[ \t,.;，。]*(?:[ \t]*\r?\n|[ \t]+|$)`, "i",
+);
+
+/**
+ * Strips leading structured message/date scaffolding (e.g. `[2026-12-10 14:54:40 (Thu, UTC+08:00) | 发消息设备: ...]`
+ * or `Current date: 2023/05/30 (Tue) 12:34`) so FTS tokens and exact identifiers come from the actual query.
+ */
+export function stripStructuredQueryPrefixes(text: string): string {
+  let cur = text;
+  for (let i = 0; i < 4; i++) {
+    const next = cur.trimStart().replace(STRUCT_ENVELOPE_RE, "").replace(STRUCT_DATE_LABEL_RE, "");
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur.trim();
+}
+
+export const extractRawUserQuery = (entry: EntryRecord): string => stripStructuredQueryPrefixes(
   KuloUserEntry.is(entry) && typeof entry.data?.text === "string"
     ? entry.data.text.trim()
     : (entry.model ?? []).filter((m) => m.role === "user").flatMap((m) => extractContentText(m.content)).join("\n")
         .replace(/(?:\n\n|^)\[KULO_AGENT_ASSIGNMENT\]\n\{[^\n]*\}\nAuthoritative Agent assignment constraint[^\n]*$/, "")
         .replace(/(?:\n\n|^)\[KULO_MESSAGE_SOURCE\]\n\{[^\n]*\}(?=\n\n|$)/, "").trim()
         .replace(/^\[(?:回复消息|Replying to)[^\]]*\][\s\S]*?(?:\n\n|$)/i, "")
-        .replace(/\[(?:附件|Attachment):[^\]]*\]/gi, "").trim();
+        .replace(/\[(?:附件|Attachment):[^\]]*\]/gi, "").trim(),
+);
+
+/** Parse a UTC `YYYY-MM-DD` date (`start` -> 00:00:00.000Z, `end` -> 23:59:59.999Z) or ISO-8601 timestamp. */
+export function parseMemoryDateBound(raw: string, edge: "start" | "end"): number {
+  const trimmed = raw.trim(), label = edge === "start" ? "after" : "before";
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i);
+  if (!m) throw new Error(`Invalid date bound '${trimmed}' (expected YYYY-MM-DD or ISO-8601 timestamp).`);
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const chk = new Date(Date.UTC(y, mo - 1, d));
+  const ms = m[4] ? Date.parse(trimmed)
+    : edge === "start" ? Date.UTC(y, mo - 1, d, 0, 0, 0, 0) : Date.UTC(y, mo - 1, d, 23, 59, 59, 999);
+  if (chk.getUTCFullYear() !== y || chk.getUTCMonth() !== mo - 1 || chk.getUTCDate() !== d || !Number.isFinite(ms)) {
+    throw new Error(m[4] ? `Invalid ISO-8601 timestamp for ${label}: '${trimmed}'.` : `Invalid date for ${label}: '${trimmed}' (expected valid YYYY-MM-DD or ISO-8601).`);
+  }
+  return ms;
+}
+export const formatMemoryDate = (h: { createdAt: number; updatedAt: number }): string => {
+  const ts = h.updatedAt || h.createdAt;
+  return Number.isFinite(ts) && ts > 0 ? new Date(ts).toISOString().slice(0, 10) : "";
+};
 
 export const collectRevokedIds = (entries: readonly EntryRecord[]): Set<string> =>
   new Set(entries.flatMap((e) => (MemoryContextRevocationEntry.is(e) && Array.isArray(e.data?.revokedSourceIds) ? e.data.revokedSourceIds : [])));
@@ -147,7 +190,7 @@ export function formatBuiltinRecallBlock(o: {
   redact: (text: string) => string; maxItemChars?: number; maxTotalChars?: number;
 }): string {
   return wrapMemoryContextBlock(o.sourceId, o.header, packBulletLines(
-    o.hits.map((h) => ({ text: o.redact(h.content), datePrefix: new Date(h.updatedAt || h.createdAt).toISOString().slice(0, 10) })),
+    o.hits.map((h) => ({ text: o.redact(h.content), datePrefix: formatMemoryDate(h) })),
     { maxItemChars: o.maxItemChars ?? 280, maxTotalChars: o.maxTotalChars ?? 1_200 },
   ).join("\n"));
 }

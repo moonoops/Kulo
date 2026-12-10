@@ -418,8 +418,9 @@ const LIFE_ACTIONS = [
 ] as const;
 
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
-  kulo_memory: T("kulo_memory", "Recall/retain personal memory or search conversation history.", O({
-    action: E(["recall", "retain", "history_search"]), query: S(3000), content: S(16_000), budget: E(["low", "mid", "high"]),
+  kulo_memory: T("kulo_memory", "Personal long-term memory. recall: distilled facts by keywords and/or UTC date window (after/before YYYY-MM-DD; query optional when dated; limit<=20; hits carry YYYY-MM-DD dates). retain: save a durable fact (no secrets). history_search: verbatim past chat text (query<=256 chars).", O({
+    action: E(["recall", "retain", "history_search"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
+    after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation"]),
   }, ["action"]), false),
   kulo_dispatch: T("kulo_dispatch", "Dispatch device/code/file/terminal task to an agent (supports delayed/repeating schedules).", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
@@ -500,7 +501,10 @@ export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
 export function validateMainBrainToolArguments(name: string, value: unknown): value is Record<string, unknown> {
   const def = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === name);
   if (!def || !isObj(value) || !validBySchema(value, def.inputSchema, true)) return false;
-  if (name === "kulo_memory") return value.action === "retain" ? nonBlank(value.content) : nonBlank(value.query);
+  if (name === "kulo_memory") {
+    if (value.action === "retain") return nonBlank(value.content);
+    return nonBlank(value.query) || (value.action === "recall" && (nonBlank(value.after) || nonBlank(value.before)));
+  }
   if (name === "kulo_dispatch") return nonBlank(value.goal) && (value.repeat_every_seconds === undefined || nonBlank(value.execute_at));
   if (name === "kulo_tasks") {
     const act = value.action;

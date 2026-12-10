@@ -1,0 +1,179 @@
+/**
+ * Main Brain `kulo_memory` MCP bridge: argument parsing (keywords and/or UTC date window, `limit` <= 20, `scope`)
+ * plus Builtin / Hindsight engine adapters bound to the live conversation + topic/project identity.
+ */
+import { randomUUID } from "node:crypto";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import type { Harness } from "@earendil-works/pi-durable";
+import { redactSensitiveText, type BuiltinMemoryScopeKind, type HindsightMemoryConfig } from "@kulo/protocol";
+import { formatMemoryDate, parseMemoryDateBound } from "./builtin-memory-entries.js";
+import type { BuiltinMemoryService } from "./builtin-memory-service.js";
+import type { KuloConversationHistory } from "./conversation-history.js";
+import { compact } from "./core/validation.js";
+import { executeHindsightTool, isSafeMemoryText, type MemoryCallerContext } from "./hindsight.js";
+import type { MainBrainToolArgHelpers } from "./main-brain-tools.js";
+import { findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
+import { KuloStateDoc } from "./state.js";
+
+export const MAIN_BRAIN_MEMORY_FIELDS = ["action", "query", "content", "budget", "after", "before", "limit", "scope"] as const;
+/** Default recall sizes per budget (`limit` overrides; hard cap 20, matching the v0.1.15 orchestrator tool). */
+export const MAIN_BRAIN_RECALL_LIMITS = { low: 5, mid: 10, high: 20, default: 10, max: 20 } as const;
+export const MAIN_BRAIN_HISTORY_LIMITS = { default: 8, max: 20, maxQueryChars: 256 } as const;
+
+export type MainBrainMemoryBudget = "low" | "mid" | "high";
+export interface MainBrainMemoryCaller { conversationId: number; topicId: string }
+export interface MainBrainMemoryRecallInput extends MainBrainMemoryCaller {
+  query: string; budget?: MainBrainMemoryBudget; limit?: number; scope?: BuiltinMemoryScopeKind;
+  after?: string; before?: string; afterMs?: number; beforeMs?: number;
+}
+export interface MainBrainMemoryRetainInput extends MainBrainMemoryCaller { content: string; scope?: BuiltinMemoryScopeKind }
+export interface MainBrainHistorySearchOptions { scope?: "conversation" | "project"; afterMs?: number; beforeMs?: number; limit?: number }
+export interface MainBrainMemoryDeps {
+  memoryRecall(input: MainBrainMemoryRecallInput): Promise<unknown>;
+  memoryRetain(input: MainBrainMemoryRetainInput): Promise<unknown>;
+  historySearch(convId: number, query: string, opts?: MainBrainHistorySearchOptions): Promise<unknown>;
+  redact(t: string): string;
+}
+
+const memoryScope = (raw: string | undefined, h: MainBrainToolArgHelpers): BuiltinMemoryScopeKind | undefined => {
+  if (raw === undefined) return undefined;
+  if (raw === "global" || raw === "project" || raw === "topic") return raw;
+  if (raw === "conversation") return "topic";
+  return h.badArg("scope 仅支持 global、project、topic（conversation 等同 topic）。");
+};
+const dateBounds = (a: Record<string, unknown>, h: MainBrainToolArgHelpers) => {
+  const after = h.optText(a.after, "after", 64), before = h.optText(a.before, "before", 64);
+  const parse = (raw: string | undefined, edge: "start" | "end") => {
+    if (raw === undefined) return undefined;
+    try { return parseMemoryDateBound(raw, edge); } catch (err) { return h.badArg(err instanceof Error ? err.message : "日期无效。"); }
+  };
+  const afterMs = parse(after, "start"), beforeMs = parse(before, "end");
+  if (afterMs !== undefined && beforeMs !== undefined && afterMs > beforeMs) h.badArg("after 不能晚于 before。");
+  return { after, before, afterMs, beforeMs };
+};
+
+/** Validates `kulo_memory` arguments and routes to the bound engine; the caller applies redaction/size caps to the result. */
+export async function dispatchMainBrainMemory(
+  deps: MainBrainMemoryDeps, rawArgs: unknown, turn: MainBrainMemoryCaller, h: MainBrainToolArgHelpers, onSecret: () => never,
+): Promise<unknown> {
+  const a = h.argsObj(rawArgs, MAIN_BRAIN_MEMORY_FIELDS);
+  const caller: MainBrainMemoryCaller = { conversationId: turn.conversationId, topicId: turn.topicId };
+  const scopeRaw = h.optText(a.scope, "scope", 32);
+  if (a.action === "recall") {
+    const blank = a.query === undefined || (typeof a.query === "string" && !a.query.trim() && !a.query.includes("\0"));
+    const query = blank ? "" : h.reqText(a.query, "检索词", 3000);
+    const { after, before, afterMs, beforeMs } = dateBounds(a, h);
+    if (!query && afterMs === undefined && beforeMs === undefined) h.badArg("recall 需提供 query，或 after/before 日期范围（YYYY-MM-DD）。");
+    const budget = a.budget === undefined ? undefined : String(a.budget);
+    if (budget !== undefined && budget !== "low" && budget !== "mid" && budget !== "high") h.badArg("预算无效。");
+    return deps.memoryRecall(compact({
+      ...caller, query, budget: budget as MainBrainMemoryBudget | undefined, limit: h.optInt(a.limit, "limit", 1, MAIN_BRAIN_RECALL_LIMITS.max),
+      scope: memoryScope(scopeRaw, h), after, before, afterMs, beforeMs,
+    }));
+  }
+  if (a.action === "retain") {
+    const content = h.reqText(a.content, "记忆内容", 16_000);
+    if (deps.redact(content) !== content || redactSensitiveText(deps.redact(content)) !== content || !isSafeMemoryText(content)) onSecret();
+    return deps.memoryRetain(compact({ ...caller, content, scope: memoryScope(scopeRaw, h) }));
+  }
+  if (a.action === "history_search") {
+    const query = h.reqText(a.query, "检索词", MAIN_BRAIN_HISTORY_LIMITS.maxQueryChars);
+    const scope = scopeRaw === undefined ? undefined : scopeRaw === "conversation" || scopeRaw === "topic" ? "conversation" as const
+      : scopeRaw === "project" ? "project" as const : h.badArg("history_search 的 scope 仅支持 conversation 或 project。");
+    const { afterMs, beforeMs } = dateBounds(a, h);
+    const opts = compact({ scope, afterMs, beforeMs, limit: h.optInt(a.limit, "limit", 1, MAIN_BRAIN_HISTORY_LIMITS.max) });
+    return Object.keys(opts).length ? deps.historySearch(turn.conversationId, query, opts) : deps.historySearch(turn.conversationId, query);
+  }
+  return h.badArg("仅支持 recall/retain/history_search。");
+}
+
+export interface MainBrainMemoryBridgeDeps {
+  harness: Pick<Harness, "snapshot">;
+  getEffectiveConfig: () => HindsightMemoryConfig;
+  builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">;
+  getForgottenTerms: () => Promise<ForgottenTermEntry[]>;
+  history: Pick<KuloConversationHistory, "search">;
+}
+
+/** Resolves the live Main Brain caller (real conversation id + topic project) for memory scoping and boosts. */
+export async function resolveMainBrainMemoryCaller(
+  harness: Pick<Harness, "snapshot">, c: MainBrainMemoryCaller,
+): Promise<MemoryCallerContext> {
+  const state = await harness.snapshot(KuloStateDoc, BG).catch(() => undefined);
+  const tid = state?.conversationToTopic?.[String(c.conversationId)] ?? (c.topicId || undefined);
+  const projectId = (tid ? state?.topics?.[tid]?.projectId : undefined) || undefined;
+  return compact({ role: "router" as const, conversationId: String(c.conversationId), projectId });
+}
+
+export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<MainBrainMemoryDeps, "redact"> {
+  const bm = d.builtinMemory, memOff = { ok: false, message: "长期记忆服务未启用。" };
+  const resolveHindsightCaller = async (c: MainBrainMemoryCaller): Promise<MemoryCallerContext> => {
+    const state = await d.harness.snapshot(KuloStateDoc, BG).catch(() => undefined);
+    const tid = state?.conversationToTopic?.[String(c.conversationId)] ?? (c.topicId || undefined);
+    const projectId = (tid ? state?.topics?.[tid]?.projectId : undefined) || undefined;
+    return compact({ role: "router" as const, conversationId: tid === "root" ? "root" : String(c.conversationId), projectId });
+  };
+  const runHs = async (
+    toolName: "hindsight_recall" | "hindsight_retain", args: Record<string, unknown>, config: HindsightMemoryConfig, caller: MemoryCallerContext,
+  ) => {
+    const res = await executeHindsightTool({ toolName, args, bank: "private", config, caller });
+    return compact({ engine: "hindsight", text: res.text, isError: res.isError ? true : undefined });
+  };
+  return {
+    memoryRecall: async (r) => {
+      const limit = Math.min(MAIN_BRAIN_RECALL_LIMITS.max, r.limit ?? MAIN_BRAIN_RECALL_LIMITS[r.budget ?? "default"]);
+      const window = r.after || r.before ? compact({ after: r.after, before: r.before }) : undefined;
+      const cfg = d.getEffectiveConfig();
+      if (cfg.enabled) {
+        const caller = await resolveHindsightCaller(r);
+        const query = r.query || ["memories", r.after ? `from ${r.after}` : "", r.before ? `until ${r.before}` : ""].filter(Boolean).join(" ");
+        const temporal = r.afterMs !== undefined || r.beforeMs !== undefined ? compact({
+          start: r.afterMs !== undefined ? new Date(r.afterMs).toISOString() : undefined,
+          end: r.beforeMs !== undefined ? new Date(r.beforeMs).toISOString() : undefined,
+        }) : undefined;
+        const budget = r.budget ?? (r.limit !== undefined ? (limit >= 15 ? "high" : limit >= 8 ? "mid" : "low") : undefined);
+        const max_tokens = r.limit !== undefined ? Math.min(8000, Math.max(500, limit * 250)) : r.budget === "high" ? 4000 : undefined;
+        return runHs("hindsight_recall", compact({
+          query, budget, scope: r.scope === "topic" ? "session" : r.scope, temporal_window: temporal, max_tokens,
+        }), cfg, caller);
+      }
+      if (!bm.isEffectiveActive()) return memOff;
+      const caller = await resolveMainBrainMemoryCaller(d.harness, r);
+      const hits = await bm.recallForTool(compact({
+        caller, bank: "private" as const, query: r.query, scope: r.scope, limit, afterMs: r.afterMs, beforeMs: r.beforeMs,
+      }), BG);
+      return compact({
+        engine: "builtin", count: hits.length, window,
+        results: hits.map((x) => compact({
+          id: x.id, date: formatMemoryDate(x) || undefined, scope: x.scopeKind, category: x.category, text: x.content,
+          sources: x.sourceCount > 1 ? x.sourceCount : undefined,
+        })),
+      });
+    },
+    memoryRetain: async (r) => {
+      const cfg = d.getEffectiveConfig();
+      if (cfg.enabled) {
+        const title = r.content.split(/\r?\n/, 1)[0]?.trim().slice(0, 80) || "个人记忆";
+        const hit = findMatchingForgottenTerm(`${title}\n${r.content}`, await d.getForgottenTerms());
+        if (hit) return { engine: "hindsight", isError: true, text: `拒绝写入私有记忆：命中已遗忘词条「${hit.term}」。` };
+        return runHs("hindsight_retain", { title, content: r.content }, cfg, await resolveHindsightCaller(r));
+      }
+      if (!bm.isEffectiveActive()) return memOff;
+      const caller = await resolveMainBrainMemoryCaller(d.harness, r);
+      const res = await bm.retainFromTool(compact({
+        caller, bank: "private" as const, content: r.content, scope: r.scope, callId: `main-brain-${randomUUID()}`,
+      }), BG);
+      return { engine: "builtin", ...res };
+    },
+    historySearch: async (convId, query, o) => {
+      const res = await d.history.search(convId, compact({
+        query, scope: o?.scope ?? "conversation", limit: o?.limit ?? MAIN_BRAIN_HISTORY_LIMITS.default,
+        after: o?.afterMs, before: o?.afterMs !== undefined && o?.beforeMs === o.afterMs ? o.beforeMs + 1 : o?.beforeMs,
+      }), BG);
+      return {
+        ...res,
+        matches: res.matches.map((m) => compact({ ...m, date: formatMemoryDate({ createdAt: m.createdAt, updatedAt: m.createdAt }) || undefined })),
+      };
+    },
+  };
+}

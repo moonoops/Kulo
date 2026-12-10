@@ -290,7 +290,12 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
   it("validates MCP args/auth, service turns, and ACP steering", async () => {
     for (const [tool, args, ok] of [
       ["kulo_memory", { action: "recall", query: "火锅" }, true],
-        ["kulo_memory", { action: "retain", content: "周三吃火锅" }, true],
+      ["kulo_memory", { action: "recall", after: "2023-04-01", before: "2023-04-30", limit: 20, scope: "project" }, true],
+      ["kulo_memory", { action: "recall", query: "", after: "2023-04-01" }, true],
+      ["kulo_memory", { action: "recall", query: "" }, false],
+      ["kulo_memory", { action: "recall", query: "火锅", limit: 21 }, false],
+      ["kulo_memory", { action: "history_search", after: "2023-04-01" }, false],
+      ["kulo_memory", { action: "retain", content: "周三吃火锅", scope: "topic" }, true],
       ["kulo_memory", { action: "retain" }, false], ["kulo_dispatch",
         { goal: "fix bug", target_device: "macbook", read_only: true,
           attachments: ["att-1"] }, true],
@@ -481,13 +486,23 @@ describe("MainBrain MCP Dispatcher (main-brain-mcp-dispatch)", () => {
 
     eq(await call("kulo_memory", { action: "recall", query: "theme", budget: "low" }),
       { items: [{ text: "Prefers dark mode" }] });
-    expect(rcSpy).toHaveBeenCalledWith("theme", "low");
+    expect(rcSpy).toHaveBeenCalledWith({ conversationId: 5, topicId: "t-5", query: "theme", budget: "low" });
+    eq(await call("kulo_memory", { action: "recall", after: "2023-03-01", before: "2023-03-31", limit: 20, scope: "project" }),
+      { items: [{ text: "Prefers dark mode" }] });
+    expect(rcSpy).toHaveBeenLastCalledWith({
+      conversationId: 5, topicId: "t-5", query: "", limit: 20, scope: "project",
+      after: "2023-03-01", before: "2023-03-31",
+      afterMs: Date.UTC(2023, 2, 1, 0, 0, 0, 0), beforeMs: Date.UTC(2023, 2, 31, 23, 59, 59, 999),
+    });
     eq(await call("kulo_memory", { action: "history_search", query: "deploy" }),
       { hits: [{ entryId: 12, text: "Earlier note" }] });
     expect(hSpy).toHaveBeenCalledWith(5, "deploy");
-    eq(await call("kulo_memory", { action: "retain", content: "Concise summaries." }),
+    eq(await call("kulo_memory", { action: "history_search", query: "deploy", scope: "project", after: "2023-03-01", limit: 12 }),
+      { hits: [{ entryId: 12, text: "Earlier note" }] });
+    expect(hSpy).toHaveBeenLastCalledWith(5, "deploy", { scope: "project", afterMs: Date.UTC(2023, 2, 1, 0, 0, 0, 0), limit: 12 });
+    eq(await call("kulo_memory", { action: "retain", content: "Concise summaries.", scope: "topic" }),
       { ok: true });
-    expect(rtSpy).toHaveBeenCalledWith("Concise summaries.");
+    expect(rtSpy).toHaveBeenCalledWith({ conversationId: 5, topicId: "t-5", content: "Concise summaries.", scope: "topic" });
     for (const secret of ["token TOP_SECRET_CONN_VALUE",
       "key sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"]) {
       await rejC(call("kulo_memory", { action: "retain", content: secret }),

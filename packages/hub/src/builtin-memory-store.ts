@@ -10,6 +10,7 @@ import type {
   BuiltinMemoryCategory, BuiltinMemoryDurability, BuiltinMemoryEvidenceLevel,
   BuiltinMemoryScopeKind, BuiltinMemorySource, BuiltinMemoryStatus, MemoryBank,
 } from "@kulo/protocol";
+import { stripStructuredQueryPrefixes } from "./builtin-memory-entries.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact } from "./core/validation.js";
@@ -57,12 +58,19 @@ export function tokenizeForMemoryFts(raw: string, maxTokens = 160): string[] {
   return out;
 }
 
+export { stripStructuredQueryPrefixes } from "./builtin-memory-entries.js";
+
+/** Bare calendar years (`1900..2099`), calendar dates, and clock times are temporal metadata, not exact identifiers. */
+const TEMPORAL_TOKEN_RE = /^(?:(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])(?:[-/.](?:0?[1-9]|[12]\d|3[01]))?(?:t\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?|(?:0?[1-9]|[12]\d|3[01])[-/](?:0?[1-9]|[12]\d|3[01])[-/](?:19|20)\d{2}|(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?|(?:19|20)\d{2})$/;
+export const isTemporalMemoryToken = (tok: string): boolean => TEMPORAL_TOKEN_RE.test(tok);
+
 export function extractMemoryIdentifiers(raw: string, maxItems = 48): string[] {
   const seen = new Set<string>(), out: string[] = [];
-  for (const [hit] of raw.normalize("NFKC").toLocaleLowerCase("en-US").matchAll(/(?:[a-z0-9_.-]+\/[a-z0-9_./-]+|[a-z0-9_]+(?:[.:-][a-z0-9_]+)+|[a-z]+(?:\+\+|#)|\b\d{3,5}\b)/gi)) {
+  const stripped = stripStructuredQueryPrefixes(raw);
+  for (const [hit] of stripped.normalize("NFKC").toLocaleLowerCase("en-US").matchAll(/(?:[a-z0-9_.-]+\/[a-z0-9_./-]+|[a-z0-9_]+(?:[.:-][a-z0-9_]+)+|[a-z]+(?:\+\+|#)|\b\d{3,5}\b)/gi)) {
     if (out.length >= maxItems) break;
     const clean = hit.replace(/^[,.;:!?()[\]{}<>"'`]+|[,.;:!?()[\]{}<>"'`]+$/g, "");
-    if (clean.length >= 2 && clean.length <= 160 && !seen.has(clean)) {
+    if (clean.length >= 2 && clean.length <= 160 && !seen.has(clean) && !TEMPORAL_TOKEN_RE.test(clean)) {
       seen.add(clean);
       out.push(clean);
     }
@@ -82,7 +90,8 @@ const MEMORY_FTS_STOPWORDS = new Set([
 ]);
 
 export function buildSafeFtsMatchQuery(query: string): string | null {
-  const raw = tokenizeForMemoryFts(query, 48).map((t) => t.replace(/"/g, "").trim()).filter(Boolean);
+  const stripped = stripStructuredQueryPrefixes(query);
+  const raw = tokenizeForMemoryFts(stripped, 48).map((t) => t.replace(/"/g, "").trim()).filter(Boolean);
   if (!raw.length) return null;
   const filtered = raw.filter((t) => !MEMORY_FTS_STOPWORDS.has(t));
   const tokens = (filtered.length ? filtered : raw).slice(0, 24);
@@ -108,7 +117,7 @@ function dotProduct(a: Float32Array, b: Float32Array): number {
 }
 
 export function isChitchatRecallQuery(raw: string): boolean {
-  const clean = normalizeMemoryText(raw);
+  const clean = normalizeMemoryText(stripStructuredQueryPrefixes(raw));
   return !clean || PURE_CHITCHAT_RE.test(clean) || [...clean].length < 2
     || !/[a-z0-9\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/iu.test(clean);
 }
@@ -475,7 +484,7 @@ export class BuiltinMemoryStore {
     const hasDateBounds = scope.afterMs !== undefined || scope.beforeMs !== undefined;
     if (scope.afterMs !== undefined && !Number.isFinite(scope.afterMs)) fail("INVALID_ARGUMENT", "afterMs 必须为有效时间戳。");
     if (scope.beforeMs !== undefined && !Number.isFinite(scope.beforeMs)) fail("INVALID_ARGUMENT", "beforeMs 必须为有效时间戳。");
-    const cleanQuery = normalizeMemoryText(query);
+    const cleanQuery = normalizeMemoryText(stripStructuredQueryPrefixes(query));
     if ((!cleanQuery && !hasDateBounds) || (scope.afterMs !== undefined && scope.beforeMs !== undefined && scope.afterMs > scope.beforeMs)) {
       return [];
     }

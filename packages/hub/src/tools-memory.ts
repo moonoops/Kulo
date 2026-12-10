@@ -6,6 +6,7 @@ import type {
   BuiltinMemoryCategory, BuiltinMemoryScopeKind, HindsightMemoryConfig, MemoryBank,
   MemoryServiceJob, MemoryServicePrepareRequest, MemoryServiceSnapshot, ProviderCatalogItem,
 } from "@kulo/protocol";
+import { formatMemoryDate, parseMemoryDateBound } from "./builtin-memory-entries.js";
 import type { BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
 import {
   defineJsonTool, jsonToolResult, optBool, optEnum, optNum, optStr, optStrArr,
@@ -223,31 +224,7 @@ export interface BuiltinMemoryToolPort {
   }) => Promise<BuiltinMemoryRecallHit[]>;
 }
 
-/** Parse a UTC `YYYY-MM-DD` date (`start` -> 00:00:00.000Z, `end` -> 23:59:59.999Z) or ISO-8601 timestamp. */
-export function parseMemoryDateBound(raw: string, edge: "start" | "end"): number {
-  const trimmed = raw.trim();
-  const ymd = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (ymd) {
-    const y = Number(ymd[1]), m = Number(ymd[2]), d = Number(ymd[3]);
-    const ms = Date.UTC(y, m - 1, d, edge === "start" ? 0 : 23, edge === "start" ? 0 : 59, edge === "start" ? 0 : 59, edge === "start" ? 0 : 999);
-    const dt = new Date(ms);
-    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
-      throw new Error(`Invalid date for ${edge === "start" ? "after" : "before"}: '${trimmed}' (expected valid YYYY-MM-DD or ISO-8601).`);
-    }
-    return ms;
-  }
-  const isoPrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i);
-  if (isoPrefix) {
-    const y = Number(isoPrefix[1]), m = Number(isoPrefix[2]), d = Number(isoPrefix[3]);
-    const chk = new Date(Date.UTC(y, m - 1, d));
-    const ms = Date.parse(trimmed);
-    if (chk.getUTCFullYear() !== y || chk.getUTCMonth() !== m - 1 || chk.getUTCDate() !== d || !Number.isFinite(ms)) {
-      throw new Error(`Invalid ISO-8601 timestamp for ${edge === "start" ? "after" : "before"}: '${trimmed}'.`);
-    }
-    return ms;
-  }
-  throw new Error(`Invalid date bound '${trimmed}' (expected YYYY-MM-DD or ISO-8601 timestamp).`);
-}
+export { parseMemoryDateBound } from "./builtin-memory-entries.js";
 
 export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort; defaultBank: MemoryBank }) {
   const bankParam = bankParamFor(options.defaultBank);
@@ -303,7 +280,7 @@ export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort;
         return {
           bank,
           results: hits.map((h) => ({
-            id: h.id, date: new Date(h.updatedAt || h.createdAt).toISOString().slice(0, 10),
+            id: h.id, date: formatMemoryDate(h),
             scope: h.scopeKind, category: h.category, text: h.content,
           })),
         };

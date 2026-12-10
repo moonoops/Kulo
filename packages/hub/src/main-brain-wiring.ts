@@ -16,16 +16,17 @@ import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
-import { executeHindsightTool, isSafeMemoryText } from "./hindsight.js";
 import { readIdentityContext } from "./identity-files.js";
 import { MainBrainAcpRunner, type MainBrainAuthorizedTurn, type MainBrainSettingsSlice } from "./main-brain-acp-runner.js";
+import { createMainBrainAutoRecall } from "./main-brain-auto-recall.js";
 import { selectMainBrainInlineImageIds, type MainBrainUploadReader } from "./main-brain-delta-sync.js";
+import { createMainBrainMemoryBridge, dispatchMainBrainMemory, type MainBrainMemoryDeps } from "./main-brain-memory-bridge.js";
 import {
   dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
   type MainBrainCapabilitiesDeps, type MainBrainCapabilityHandler, type MainBrainCapabilitySource,
   type MainBrainCapabilityToolName, type MainBrainMessagesDeps, type MainBrainScheduleDeps, type MainBrainToolArgHelpers,
 } from "./main-brain-tools.js";
-import { findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
+import type { ForgottenTermEntry } from "./personality.js";
 import type { KuloProjects } from "./projects.js";
 import { KuloStateDoc, isTicketUnfinished } from "./state.js";
 import type { StopTicketOrigin, TicketControlService } from "./ticket-control-service.js";
@@ -59,9 +60,9 @@ export interface MainBrainMcpDispatchDeps {
   messages?: MainBrainMessagesDeps;
   schedule?: MainBrainScheduleDeps;
   capabilities?: MainBrainCapabilitiesDeps;
-  memoryRecall(query: string, budget?: "low" | "mid" | "high"): Promise<unknown>;
-  memoryRetain(content: string): Promise<unknown>;
-  historySearch(convId: number, query: string): Promise<unknown>;
+  memoryRecall: MainBrainMemoryDeps["memoryRecall"];
+  memoryRetain: MainBrainMemoryDeps["memoryRetain"];
+  historySearch: MainBrainMemoryDeps["historySearch"];
   redact(t: string): string;
 }
 export class MainBrainMcpDispatchError extends Error {
@@ -123,23 +124,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
 
     switch (inv.name as MainBrainMcpToolName) {
       case "kulo_memory": {
-        const a = argsObj(inv.args, ["action", "query", "content", "budget"]);
-        if (a.action === "recall") {
-          const q = reqText(a.query, "检索词", 3000), b = a.budget === undefined ? undefined : String(a.budget);
-          if (b !== undefined && b !== "low" && b !== "mid" && b !== "high") badArg("预算无效。");
-          return clean(await deps.memoryRecall(q, b as "low" | "mid" | "high" | undefined));
-        }
-        if (a.action === "retain") {
-          const content = reqText(a.content, "记忆内容", 16_000);
-          if (deps.redact(content) !== content || redact(content) !== content || !isSafeMemoryText(content)) {
-            fail("main_brain_memory_secret", "禁止写入凭据明文。");
-          }
-          return clean(await deps.memoryRetain(content));
-        }
-        if (a.action === "history_search") {
-          return clean(await deps.historySearch(turn.conversationId, reqText(a.query, "检索词", 3000)));
-        }
-        badArg("仅支持 recall/retain/history_search。");
+        return clean(await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS, () => fail("main_brain_memory_secret", "禁止写入凭据明文。")));
       }
       case "kulo_dispatch": {
         const a = argsObj(inv.args, [
@@ -326,7 +311,12 @@ async function materializeImages(
 export function createMainBrainWiring(d: {
   harness: Harness; envManager: EnvManager; getSettings: () => MainBrainSettingsSlice; getIdentityDir: () => string;
   ambientModel: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
-  memory: { getEffectiveConfig: () => HindsightMemoryConfig; builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">; getForgottenTerms: () => Promise<ForgottenTermEntry[]> };
+  memory: {
+    getEffectiveConfig: () => HindsightMemoryConfig;
+    builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">
+      & Partial<Pick<BuiltinMemoryService, "setExternalBusyCheck">>;
+    getForgottenTerms: () => Promise<ForgottenTermEntry[]>;
+  };
   history: Pick<KuloConversationHistory, "search">; uploads: MainBrainUploadReader; projects: Pick<KuloProjects, "list">;
   tickets: {
     dispatch: Pick<TicketDispatchService, "dispatchTicketForModel">;
@@ -358,14 +348,13 @@ export function createMainBrainWiring(d: {
       return t ? { projectId: t.projectId ?? undefined, targetDeviceId: t.targetDeviceId } : undefined;
     },
     materializeImageAttachments: (e, c, ids, ep) => materializeImages(d.envManager, d.uploads, e, c, ids, ep),
+    getTurnContext: createMainBrainAutoRecall({ harness: d.harness, builtinMemory: d.memory.builtinMemory, redact: d.redact }),
   });
-
-  const caller = { role: "router" as const, conversationId: "main-brain" };
-  const mem = d.memory, bm = mem.builtinMemory, memOff = { ok: false, message: "长期记忆服务未启用。" };
-  const runHs = async (toolName: "hindsight_recall" | "hindsight_retain", args: Record<string, unknown>, config: HindsightMemoryConfig) => {
-    const res = await executeHindsightTool({ toolName, args, bank: "private", config, caller });
-    return compact({ engine: "hindsight", text: res.text, isError: res.isError ? true : undefined });
-  };
+  d.memory.builtinMemory.setExternalBusyCheck?.((cid) => runner.isBusy(cid));
+  const memoryBridge = createMainBrainMemoryBridge({
+    harness: d.harness, getEffectiveConfig: d.memory.getEffectiveConfig, builtinMemory: d.memory.builtinMemory,
+    getForgottenTerms: d.memory.getForgottenTerms, history: d.history,
+  });
 
   d.envManager.setMainBrainToolHandler(createMainBrainMcpDispatcher({
     authorizeToolCall: (s) => runner.authorizeToolCall(s),
@@ -389,28 +378,16 @@ export function createMainBrainWiring(d: {
         .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 15).map((t) => sumTicket(t, d.redact));
       return { tickets: list };
     },
-    memoryRecall: async (query, budget) => {
-      const cfg = mem.getEffectiveConfig();
-      if (cfg.enabled) return runHs("hindsight_recall", compact({ query, budget }), cfg);
-      if (!bm.isEffectiveActive()) return memOff;
-      const limit = budget === "high" ? 10 : budget === "low" ? 4 : 6;
-      return { engine: "builtin", hits: await bm.recallForTool({ caller, bank: "private", query, limit }, BACKGROUND_CONTEXT) };
-    },
-    memoryRetain: async (content) => {
-      const cfg = mem.getEffectiveConfig();
-      if (cfg.enabled) {
-        const title = content.split(/\r?\n/, 1)[0]?.trim().slice(0, 80) || "个人记忆";
-        const hit = findMatchingForgottenTerm(`${title}\n${content}`, await mem.getForgottenTerms());
-        if (hit) return { engine: "hindsight", isError: true, text: `拒绝写入私有记忆：命中已遗忘词条「${hit.term}」。` };
-        return runHs("hindsight_retain", { title, content }, cfg);
-      }
-      if (!bm.isEffectiveActive()) return memOff;
-      const res = await bm.retainFromTool({ caller, bank: "private", content, callId: `main-brain-${randomUUID()}` }, BACKGROUND_CONTEXT);
-      return { engine: "builtin", ...res };
-    },
-    historySearch: (convId, query) => d.history.search(convId, { query, scope: "conversation", limit: 8 }, BACKGROUND_CONTEXT),
+    ...memoryBridge,
     redact: d.redact,
   }));
 
-  return { runner, async close() { d.envManager.setMainBrainToolHandler(undefined); await runner.close(); } };
+  return {
+    runner,
+    async close() {
+      d.memory.builtinMemory.setExternalBusyCheck?.(undefined);
+      d.envManager.setMainBrainToolHandler(undefined);
+      await runner.close();
+    },
+  };
 }

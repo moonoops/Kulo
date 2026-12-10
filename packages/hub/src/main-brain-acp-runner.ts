@@ -61,6 +61,8 @@ export interface MainBrainRunnerDeps {
     kind: P.ExternalAgentKind; posture: P.MainBrainPosture; permission: P.ExternalAgentPermission;
   }) => Promise<string | undefined>;
   redact?: (t: string) => string; pollIntervalMs?: number; pushPollIntervalMs?: number;
+  /** Optional bounded per-turn context (e.g. `<recalled_memory>`); must self-bound time/size and resolve `undefined` when not applicable. */
+  getTurnContext?: (input: { conversationId: number; topicId: string; inputEntryIds: readonly number[] }) => Promise<string | undefined>;
 }
 type RunnerDeps = MainBrainRunnerDeps;
 interface QueuedTurn extends MainBrainEnqueueInput {
@@ -474,11 +476,12 @@ export class MainBrainAcpRunner {
           queuedInputEntryIds: queuedIds, resetSession: !sameClient, envs, uploads: this.#d.uploads, redact: this.#redact,
         });
       };
-      const [projects, topicMeta, convCtx, skillBundlePaths, ...prepped] = await Promise.all([
+      const [projects, topicMeta, convCtx, skillBundlePaths, turnContext, ...prepped] = await Promise.all([
         this.#d.listProjects?.().catch(() => []) ?? Promise.resolve([]),
         this.#d.getTopicMeta?.(tid).catch(() => undefined) ?? Promise.resolve(undefined),
         loadDelta(),
         getSkillBundlesFn?.(client.kind).catch(() => []) ?? Promise.resolve([]),
+        this.#d.getTurnContext?.({ conversationId: cid, topicId: tid, inputEntryIds: [...a.inputEntryIds] }).catch(() => undefined),
         ...items.map((s) => this.#prep(client.envId, cid, envs, s)),
       ]);
       if (stopped()) return;
@@ -514,7 +517,7 @@ export class MainBrainAcpRunner {
       const cleanLivingSummary = livingSummary?.trim() ? this.#redact(livingSummary.trim()) : undefined;
       const startRes = await this.#req(client.envId, compact({
         operation: "run" as const, binding: DS.clientToExternalBinding(client), taskId: `main-brain-conv-${cid}`,
-        runEpoch: this.#nextEpoch(cid), requestId: a.runId, prompt: [convCtx.deltaPrefix, ...promptParts].filter(Boolean).join("\n\n"),
+        runEpoch: this.#nextEpoch(cid), requestId: a.runId, prompt: [convCtx.deltaPrefix, turnContext, ...promptParts].filter(Boolean).join("\n\n"),
         cwd: runCwd, readOnly: !isFederated, allowSubagents: false, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel,
         sessionId: prevSessionId, attachments: attachments.length ? attachments : undefined, timeoutMs: 600_000,
         ...(safeSkillBundles.length ? { skillBundlePaths: safeSkillBundles } : {}),
