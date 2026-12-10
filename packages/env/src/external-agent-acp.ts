@@ -15,6 +15,8 @@ export interface AcpFlavorSpec {
   readonly supportsHttpMcpWithoutCap?: boolean; readonly closeSessionOnWarmRelease?: boolean;
   readonly disableWarmPoolWithMcp?: boolean; readonly capabilityHints?: AgentCapabilityHints;
   readonly probeInitializeOnly?: boolean; readonly preferSetSessionModel?: boolean;
+  /** Flavor ignores `_meta.reasoningEffort` in `session/set_model` (avoids redundant agent rebuilds). */
+  readonly ignoresSetModelReasoningEffort?: boolean;
   readonly xaiPromptCompletionFallback?: boolean; readonly sessionLoadReplayIdleReadiness?: boolean;
   readonly detectAuth?: (exe: string, pathEnv: string) => Promise<boolean | null>;
 }
@@ -250,7 +252,15 @@ export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
     readableSkillSubdirs: [".hermes/skills", ".agents/skills"],
     initializeTimeoutMs: 25_000,
     supportsHttpMcpWithoutCap: true,
+    // Keep warm pool disabled with MCP: hermes-acp stores MCP servers in a process-global registry
+    // (`tools/mcp/manager.py:_select_new_servers`), ignores re-registration for an existing server name,
+    // caches tools/list globally, and sends static auth with no per-session discriminator (so concurrent
+    // conversations on a shared warm process cannot be authorized or isolated across ephemeral turn MCPs).
     disableWarmPoolWithMcp: true,
+    // hermes-acp `set_session_model` discards `_meta.reasoningEffort` via `**kwargs` and rebuilds
+    // `state.agent` wholesale (including synchronous model/endpoint probes), so never call it unless
+    // `modelId` actually changed.
+    ignoresSetModelReasoningEffort: true,
     capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
   }),
   openclaw: fl("openclaw", "openclaw", ["acp"], {

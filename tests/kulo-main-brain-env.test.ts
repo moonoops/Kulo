@@ -1883,7 +1883,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       ["acp:device-mbp:custom", { kind: "acp", label: "My Custom ACP" }],
         ["acp:device-mbp:ref", { kind: "acp", agentRef: "my-acp-ref" }],].map(([id,
           x]) => [id,
-      { id, envId: "device-mbp", models: [], updatedAt: 1,
+      { id, envId: "device-mbp", models: [], updatedAt: 1, verifiedAt: 1,
       ...x }])) as Record<string, ExternalClientConnection>;
     const appA = buildMainBrainSystemPromptAppend({ agentName: "Kulo",
       nowMs: Date.UTC(2026, 0, 1, 8), sourceDeviceId: "device-mbp", envs, externalClients: clients });
@@ -1912,7 +1912,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
         external: { kind: "codex", envId: "device-mbp", verifiedAt: 1 } },};
     const enPrompt = buildMainBrainSystemPromptAppend({agentName: "Kulo", language: "en",
       projects,
-        roles: { ...roles, scout: defaultRolePresets("zh-CN").scout! },
+        roles: { ...roles, scout: { ...defaultRolePresets("zh-CN").scout!, external: { kind: "codex", envId: "device-mbp", verifiedAt: 1 } } },
           identityDocuments: [{ file: "SOUL.md",
         text: "Always stay calm; never leak sk-identitysecret1234567890." }],
       redact: (text) => text.replace(/custom-vault-secret/g, "[REDACTED]"),});

@@ -341,7 +341,7 @@ describe("daily-quality behavioral evals (W4.2)", () => {
       projects: [{ ...projects[0]!, workspaceDir: "/Users/dev/Documents/Moco-sk-secretpath1234567890" }],
       roles: {
         codex: { ...roles.codex!, whenToUse: "Use for reviews without leaking Bearer tok_rolesecret1234567890 across packages and automated test runs." },
-        scout: defaultRolePresets("zh-CN").scout!,
+        scout: { ...defaultRolePresets("zh-CN").scout!, external: { kind: "codex", envId: "env-mbp", verifiedAt: 1 } },
       },
       identityDocuments: [{ file: "SOUL.md", text: "Stay calm. Secret sk-docsecret1234567890 must be masked." }],
       redact: (t) => t.replace(/custom-token/g, "[REDACTED]"),

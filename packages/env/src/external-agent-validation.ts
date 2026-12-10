@@ -122,7 +122,11 @@ const okDetection = H({
 const okRun = H({
   id: isSafeId, taskId: isSafeId, runEpoch: I(0), kind: isKind, state: E("starting running waiting completed failed cancelled uncertain"),
   text: S(256_000, 0), streamingThinking: O(S(128_000, 0)), events: (v) => Array.isArray(v) && v.length <= 401,
-  permissions: L(64, H({ id: isSafeId, title: S(4000, 0), choices: L(20, H({ id: S(200), label: S(500, 0) }), 1) })),
+  permissions: L(64, H({
+    id: isSafeId, title: S(4000, 0),
+    choices: L(20, H({ id: S(200), label: S(500, 0), kind: OS(64) }), 1),
+    toolKind: OS(64), locations: O(paths(16, 4096)),
+  })),
   nextSequence: I(1), quiescent: OB, sessionId: OS(512), stagedCwd: OS(8192), scratchNotesDir: OS(8192), stagedDiff: O(okDiff),
   uncertainReason: O(E("timeout disconnect env_restart closed")),
   phase: O(E("starting investigating editing verifying responding waiting_permission")),

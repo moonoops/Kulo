@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  MAIN_BRAIN_MCP_TOOL_NAMES, mainBrainPostureForKind,
+  mainBrainPostureForKind,
   type ExternalAgentKind, type ExternalAgentRequest, type MainBrainPosture,
 } from "@kulo/protocol";
 import { canonicalExecutionPath as canon } from "./isolation.js";
@@ -12,11 +12,26 @@ import { getAcpFlavor } from "./external-agent-acp.js";
 import { connectAcp, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { BAD_JSON, CTRL_RE, FORBIDDEN, ignore, isObj, parseJson, sha256 } from "./external-agent-rpc.js";
 import {
-  MAIN_BRAIN_MCP_SERVER_NAME, startMainBrainMcp,
+  startMainBrainMcp,
   type MainBrainMcpInvocation, type MainBrainMcpOptions, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
+import {
+  decideMainBrainPermission, isAllowedMainBrainPermission, MAIN_BRAIN_ALLOWED_PERMISSIONS,
+  selectMainBrainPermissionChoice,
+} from "./main-brain-permission-policy.js";
+import { mainBrainInstructionTracker, type InstructionDeltaTracker } from "./main-brain-turn-context.js";
 import type { WarmSessionPool } from "./warm-session-pool.js";
 import { prepareAgentSkillLaunch, resolveSkillSlugFromDir } from "./skill-projector.js";
+
+export {
+  decideMainBrainPermission, findMainBrainCommandRedline, isAllowedMainBrainPermission, isMainBrainRedlinePath,
+  MAIN_BRAIN_ALLOWED_PERMISSIONS, pickPermissionChoice, selectMainBrainPermissionChoice,
+  type MainBrainPermissionDecision, type MainBrainPermissionRequest,
+} from "./main-brain-permission-policy.js";
+export {
+  FULL_REFRESH_EVERY, InstructionDeltaTracker, KULO_PINNED_SECTION_MARKER, mainBrainInstructionTracker,
+  splitInstructionSections,
+} from "./main-brain-turn-context.js";
 
 export const MAIN_BRAIN_DEFAULT_AGENT_NAME = "kulo-main" as const;
 export const MAIN_BRAIN_ISOLATION_ERROR_CODE = "main_brain_isolation_failed" as const;
@@ -24,14 +39,6 @@ export const MAIN_BRAIN_SUPPORTED_KINDS: ReadonlySet<ExternalAgentKind> = new Se
   "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp",
 ]);
 export const MAIN_BRAIN_ALLOWED_BUILTIN_COMMANDS: ReadonlySet<string> = new Set("plan grill-me learn schedule compact goal automation plugin".split(" "));
-export const MAIN_BRAIN_ALLOWED_PERMISSIONS: ReadonlySet<string> = new Set([
-  "search_web",
-  ...MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [`mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`, `mcp__${MAIN_BRAIN_MCP_SERVER_NAME}__${t}`]),
-]);
-const FALLBACK_TITLES: ReadonlySet<string> = new Set([
-  ...MAIN_BRAIN_ALLOWED_PERMISSIONS,
-  ...MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [`Run mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`, `Run mcp__${MAIN_BRAIN_MCP_SERVER_NAME}__${t}`]),
-]);
 const FOREIGN_DIRS = [".gemini/config/skills", ".gemini/config/plugins", ".gemini/skills", ".gemini/plugins", ".gemini/antigravity/skills", ".agents/skills"];
 const DSH_DISABLED_PLUGINS = [
   "tool-bash", "tool-fs", "tool-fs-search", "tool-jobs", "tool-skill",
@@ -125,17 +132,6 @@ export function assertIsolatedMainBrainCommands(
   if (foreign.length) throw isoErr(`foreign ACP commands: ${foreign.slice(0, 8).join(", ")}`);
   const unknown = cleaned.filter((n) => !isAllowed(n));
   if (unknown.length) opts?.onUnknownBuiltin?.(unknown);
-}
-
-export const isAllowedMainBrainPermission = (title: string, toolName?: string): boolean =>
-  toolName?.trim() ? MAIN_BRAIN_ALLOWED_PERMISSIONS.has(toolName.trim()) : FALLBACK_TITLES.has(title.trim());
-
-export function selectMainBrainPermissionChoice(title: string, choices: ReadonlyArray<{ id: string; label: string }>, toolName?: string): string {
-  const ok = isAllowedMainBrainPermission(title, toolName);
-  return choices.find((c) => {
-    const t = `${c.id} ${c.label}`.toLowerCase();
-    return ok ? t.includes("allow") && !t.includes("reject") && !t.includes("deny") : t.includes("reject") || t.includes("deny");
-  })?.id ?? "";
 }
 
 function isValidSkillBundlePath(raw: unknown): raw is string {
@@ -318,13 +314,14 @@ export interface MainBrainAcpHostLaunchOptions extends Pick<
   toolHandler: (invocation: MainBrainMcpInvocation) => Promise<unknown>;
   redact?: (text: string) => string; homeDir?: string; availableCommandsTimeoutMs?: number;
   warmPool?: WarmSessionPool; permission?: ExternalDriverContext["permission"];
+  instructionTracker?: InstructionDeltaTracker;
   claudeQueryFn?: Parameters<typeof connectClaude>[2];
 }
 
 export async function launchMainBrainAcpTurn(
   o: MainBrainAcpHostLaunchOptions,
 ): Promise<{ driver: ExternalDriver; mcp: MainBrainMcpServer; dirs: MainBrainIsolationDirs }> {
-  const { stateDir, request: req, toolHandler, redact, homeDir, availableCommandsTimeoutMs, warmPool, claudeQueryFn, ...driverBase } = o;
+  const { stateDir, request: req, toolHandler, redact, homeDir, availableCommandsTimeoutMs, warmPool, instructionTracker, claudeQueryFn, ...driverBase } = o;
   const mb = req.mainBrain;
   if (!mb || mb.mode !== "main_brain") throw new Error("Missing mainBrain options");
   const kind = req.binding.kind;
@@ -375,6 +372,7 @@ export async function launchMainBrainAcpTurn(
     warmPool: kind !== "claude-code" && !getAcpFlavor(kind)?.disableWarmPoolWithMcp && warmPool && mb.warmSession !== false ? warmPool : undefined,
     systemPromptMetaAppend: kind === "antigravity" ? combinedAppend : undefined,
     developerInstructions: kind === "antigravity" ? undefined : (combinedAppend ?? req.developerInstructions?.trim()),
+    instructionTracker: kind === "antigravity" ? undefined : (instructionTracker ?? mainBrainInstructionTracker),
     prompt, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,
     servers: [mcp.server],
     submitted: () => {
@@ -397,19 +395,23 @@ export async function launchMainBrainAcpTurn(
           }
         }
       : undefined,
-    permission: async (id, title, choices, toolName) => {
-      if (isAllowedMainBrainPermission(title, toolName)) {
-        return selectMainBrainPermissionChoice(title, choices, toolName);
+    permission: async (id, title, choices, toolName, detail) => {
+      const d = decideMainBrainPermission({
+        posture: prep.posture, trustMode: o.trustMode, kind, cwd: prep.cwd,
+        title, toolName, toolKind: detail?.toolKind, rawInput: detail?.rawInput, locations: detail?.locations,
+        choices, homeDir, isProtected: o.overlapsProtected,
+      });
+      if (d.allow) {
+        if (d.category !== "kulo_tool") {
+          o.event("state", `Auto-allowed main-brain ${d.category}: ${toolName || title} (${d.reason})`);
+        }
+        return d.choiceId;
       }
-      if (prep.posture === "federated_os") {
-        if (o.permission) return o.permission(id, title, choices, toolName);
-        return choices.find((c) => {
-          const t = `${c.id} ${c.label}`.toLowerCase();
-          return t.includes("allow") && !t.includes("reject") && !t.includes("deny");
-        })?.id ?? choices[0]?.id ?? "";
+      o.event("state", `Blocked main-brain permission (${d.category}): ${toolName || title} — ${d.reason}`);
+      if (prep.posture === "federated_os" && !d.hardRedline && o.permission) {
+        return o.permission(id, title, choices, toolName, detail);
       }
-      o.event("state", `Blocked main-brain permission: ${toolName || title}`);
-      return selectMainBrainPermissionChoice(title, choices, toolName);
+      return d.choiceId;
     },
   };
   try {

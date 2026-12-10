@@ -70,6 +70,7 @@ export class ExternalAgentService {
   readonly #runs = new Map<string, S.StoredRun>();
   readonly #staged = new Map<string, S.StoredStagedTask>();
   readonly #live = new Map<string, LiveRun>();
+  readonly #mbRuns = new Set<string>();
   readonly #quotas = new Set<AbortController>();
   readonly #eph = new Set<string>();
   readonly #sec = new S.EnvSecretCache();
@@ -267,6 +268,7 @@ export class ExternalAgentService {
     return { executionCwd: stagedDir, scratchNotesDir: notes, workspaceMode: mode };
   }
   #conflicts(entry: S.StoredRun, cwd: string, req: RunReq): boolean {
+    if (this.#mbRuns.has(entry.run.id) || entry.run.taskId.startsWith("main-brain-conv-")) return false;
     if (!within(cwd, entry.cwd) && !within(entry.cwd, cwd)) return false;
     const reqIso = Boolean(req.projectId) && req.workspaceMode === "read_only" && req.runEpoch > 0;
     const entIso = entry.workspaceMode === "read_only" && Boolean(entry.executionCwd) && entry.executionCwd !== entry.cwd;
@@ -334,6 +336,10 @@ export class ExternalAgentService {
       }),
     };
     const live = this.#mkLive(stored, timeoutMs, roSnap);
+    if (isMb) {
+      this.#mbRuns.add(requestId);
+      while (this.#mbRuns.size > 512) this.#mbRuns.delete(this.#mbRuns.values().next().value!);
+    }
     this.#runs.set(requestId, stored);
     this.#live.set(requestId, live);
     this.#p.writeSyncIfIdle(stored);
@@ -382,7 +388,7 @@ export class ExternalAgentService {
       const blockedEnvNames = this.#o.getBlockedEnvNames?.();
       const rawWarmFactory = this.#pipeFactory(kind, req.projectId, trustMode, blockedEnvNames);
       const launched = await launchMainBrainAcpTurn({
-        ...this.#context(live, req), stateDir: this.rootDir, request: req, redact: this.#redact,
+        ...this.#context(live, req), permission: undefined, stateDir: this.rootDir, request: req, redact: this.#redact,
         warmPool: this.#warmPool,
         warmPipeFactory: async (spec) => {
           if (expired() || live.launchCtl?.signal.aborted) {
@@ -534,13 +540,22 @@ export class ExternalAgentService {
         this.#event(live, "state", "Task accepted");
       },
       complete: (st, err) => this.#finish(live, st, err, st === "uncertain" ? "disconnect" : undefined),
-      permission: async (id, title, choices) => {
+      permission: async (id, title, choices, _toolName, detail) => {
         if (isTerm(run.state)) throw new Error("Permission scope expired");
         if (live.perms.has(id)) throw new Error("Duplicate permission");
         return new Promise<string>((resolve) => {
           live.perms.set(id, { choices: new Set(choices.map((c) => c.id)), resolve });
           Object.assign(run, { state: "waiting", phase: "waiting_permission" });
-          run.permissions.push({ id, title: this.#redact(title).slice(0, 4000), choices: choices.map((c) => ({ id: c.id, label: this.#redact(c.label).slice(0, 500) })) });
+          const permChoices = choices.map((c) => ({
+            id: c.id, label: this.#redact(c.label).slice(0, 500),
+            ...(c.kind ? { kind: c.kind.slice(0, 64) } : {}),
+          }));
+          const locs = detail?.locations?.map((p) => p.slice(0, 4096)).filter(Boolean).slice(0, 16);
+          run.permissions.push({
+            id, title: this.#redact(title).slice(0, 4000), choices: permChoices,
+            ...(detail?.toolKind ? { toolKind: detail.toolKind.slice(0, 64) } : {}),
+            ...(locs?.length ? { locations: locs } : {}),
+          });
           this.#event(live, "permission", title);
         });
       },

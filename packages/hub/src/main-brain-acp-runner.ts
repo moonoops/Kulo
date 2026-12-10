@@ -55,6 +55,11 @@ export interface MainBrainRunnerDeps {
   resolveEnabledMcpTools?: (opts: { kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints }) => string[];
   uploads?: DS.MainBrainUploadReader; onLiveChange: (topicId: string, convId: number) => void;
   materializeImageAttachments?: (envId: string, convId: number, ids: readonly string[], epoch: number) => Promise<P.ExternalAgentInputAttachment[]>;
+  /** Optional hub-side handler for any main-brain permission that parked in `waiting` (e.g. older remote env). */
+  resolvePermission?: (input: {
+    envId: string; runId: string; conversationId: number; topicId: string;
+    kind: P.ExternalAgentKind; posture: P.MainBrainPosture; permission: P.ExternalAgentPermission;
+  }) => Promise<string | undefined>;
   redact?: (t: string) => string; pollIntervalMs?: number; pushPollIntervalMs?: number;
 }
 type RunnerDeps = MainBrainRunnerDeps;
@@ -83,6 +88,25 @@ const resolveAll = (item: QueuedTurn) => {
   item.coalescedItems?.forEach(resolveAll);
 };
 const drainSteers = (a: ActiveTurn) => [...a.preLaunchSteers.splice(0), ...a.deferredSteers.splice(0)].forEach(resolveAll);
+const SAFE_RUNNER_PERM_KINDS = new Set(["read", "search", "fetch", "think"]);
+const SAFE_RUNNER_PERM_TITLES = new Set([
+  "search_web", "web_search",
+  ...P.MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [
+    `mcp_kulo-brain_${t}`, `mcp__kulo-brain__${t}`, `Run mcp_kulo-brain_${t}`, `Run mcp__kulo-brain__${t}`,
+  ]),
+]);
+function pickRunnerFallbackPermissionChoice(perm: P.ExternalAgentPermission): string {
+  const allow = SAFE_RUNNER_PERM_TITLES.has(perm.title.trim()) || Boolean(perm.toolKind && SAFE_RUNNER_PERM_KINDS.has(perm.toolKind.trim().toLowerCase()));
+  const text = (c: { id: string; label: string; kind?: string }) => `${c.kind ?? ""} ${c.id} ${c.label}`.toLowerCase();
+  const isRej = (c: { id: string; label: string; kind?: string }) => /reject|deny|cancel/.test(text(c));
+  if (allow) {
+    const ok = perm.choices.filter((c) => !isRej(c) && /allow/.test(text(c)));
+    return (ok.find((c) => c.kind === "allow_once") ?? ok.find((c) => !/always|session|permanent/.test(text(c))) ?? ok[0] ?? perm.choices[0])?.id ?? "";
+  }
+  const rej = perm.choices.filter(isRej);
+  return (rej.find((c) => c.kind === "reject_once") ?? rej.find((c) => !/always/.test(text(c))) ?? rej[0] ?? perm.choices[0])?.id ?? "";
+}
+
 function absorbMeta(a: ActiveTurn, s: QueuedTurn): number | undefined {
   const added = s.inputEntryId && s.inputEntryId > 0 && !a.inputEntryIds.includes(s.inputEntryId) ? s.inputEntryId : undefined;
   if (added !== undefined) a.inputEntryIds.push(added);
@@ -363,28 +387,28 @@ export class MainBrainAcpRunner {
       doc.sessions[String(cid)] = next;
     }, BG);
   }
-  async #handleFailure(item: QueuedTurn, error: unknown, settings: MainBrainSettingsSlice, failedClientId?: string) {
+  async #handleFailure(item: QueuedTurn, error: unknown, settings: MainBrainSettingsSlice, failedClientId?: string, clientKind?: P.ExternalAgentKind) {
     const fb = await DS.generateMainBrainFallback({
-      error, userMessage: item.promptText, language: settings.presentation?.language, ambientModel: this.#d.ambientModel,
+      error, userMessage: item.promptText, language: settings.presentation?.language, clientKind, ambientModel: this.#d.ambientModel,
       alternatives: DS.buildMainBrainFallbackAlternatives({
         externalClients: settings.externalClients, defaultProvider: settings.model.defaultProvider,
-        defaultModel: settings.model.defaultModel, failedClientId, envLookup: (id) => this.#d.envManager.getEnvDescriptor(id),
+        defaultModel: settings.model.defaultModel, failedClientId, kind: clientKind, envLookup: (id) => this.#d.envManager.getEnvDescriptor(id),
       }),
       redact: this.#redact,
     });
     this.#overlay(item.topicId, item.conversationId, { busy: false, responseId: item.turnId, runFailure: { reason: fb.reason, message: fb.message, at: Date.now() } }, true);
   }
-  async #commitAssistant(cid: number, text: string, modelId: string, priv: boolean, suffix: string) {
+  async #commitAssistant(cid: number, text: string, modelId: string, priv: boolean, suffix: string, provider?: string) {
     const trimmed = text.trim();
     const conv = trimmed ? await this.#conv(cid) : undefined;
     if (!conv) return;
     await conv.submit({
       type: "write", requestId: `acp:${cid}:${suffix}`,
-      entry: { kind: D.AssistantEntry.kind, data: (priv ? { privateHealth: true } : {}) as D.JsonObject, model: [DS.buildMainBrainAssistantMessage(trimmed, modelId, Date.now())] },
+      entry: { kind: D.AssistantEntry.kind, data: (priv ? { privateHealth: true } : {}) as D.JsonObject, model: [DS.buildMainBrainAssistantMessage(trimmed, modelId, Date.now(), provider)] },
     }, BG);
   }
   #commitCarried(item: QueuedTurn, mb: P.MainBrainConfig | undefined, a: ActiveTurn) {
-    return item.carriedText && mb ? this.#commitAssistant(item.conversationId, item.carriedText, mb.modelId, a.privateHealth, `${item.turnId}:carried`).catch(() => {}) : undefined;
+    return item.carriedText && mb ? this.#commitAssistant(item.conversationId, item.carriedText, mb.modelId, a.privateHealth, `${item.turnId}:carried`, mb.provider).catch(() => {}) : undefined;
   }
   async #executeTurn(item: QueuedTurn) {
     const { topicId: tid, conversationId: cid } = item, { envManager: envMgr, harness } = this.#d;
@@ -399,11 +423,12 @@ export class MainBrainAcpRunner {
       doneResolvers: [...(item.carriedDoneResolvers ?? []), ...items.map((s) => s.resolveDone)], finished, resolveFinished,
     };
     this.#active.set(cid, a);
-    let handedOff = false, selectedId: string | undefined, unsubDelta: (() => void) | undefined;
+    let handedOff = false, selectedId: string | undefined, selectedKind: P.ExternalAgentKind | undefined, unsubDelta: (() => void) | undefined;
     const settings = this.#d.getSettings(), mb = settings.model.mainBrain, stopped = () => a.cancelled || this.#closed;
     try {
       const requestedKind = mb ? P.parseMainBrainProviderId(mb.provider) : undefined;
       if (!mb || !requestedKind) return this.#clearOverlay(tid, cid);
+      selectedKind = requestedKind;
       const prev = (await harness.snapshot(MainBrainStateDoc, BG).catch(() => undefined))?.sessions?.[String(cid)];
       const client = this.#selectClient(settings, requestedKind, prev?.clientId);
       if (!client) {
@@ -411,7 +436,7 @@ export class MainBrainAcpRunner {
         const msg = requestedKind === "antigravity"
           ? "no_online_antigravity: 没有在线的 Antigravity 客户端"
           : `offline: 没有在线的 ${P.EXTERNAL_CLIENT_KIND_LABELS[requestedKind] ?? requestedKind} 客户端`;
-        return await this.#handleFailure(item, new Error(msg), settings);
+        return await this.#handleFailure(item, new Error(msg), settings, undefined, requestedKind);
       }
       selectedId = client.id;
       const sameClient = Boolean(
@@ -504,6 +529,7 @@ export class MainBrainAcpRunner {
           ...(cleanLivingSummary ? { livingSummary: cleanLivingSummary } : {}),
           systemPromptAppend: buildMainBrainSystemPromptAppend({
             agentName: settings.presentation?.agentName, language: settings.presentation?.language,
+            kind: client.kind, posture, enabledMcpTools,
             identityDocuments: this.#d.getIdentityDocuments?.(), envs, localEnvId: envMgr.localEnvId,
             projects, roles: settings.roles, externalClients: settings.externalClients,
             topicProjectId: topicMeta?.projectId, topicTargetDeviceId: topicMeta?.targetDeviceId, redact: this.#redact,
@@ -581,6 +607,7 @@ export class MainBrainAcpRunner {
           if (delta.thinkingDelta) { run.streamingThinking = ((run.streamingThinking ?? "") + delta.thinkingDelta).slice(-128_000); changed = true; }
         }
         const hasTok = Boolean(delta.textDelta || delta.thinkingDelta || (delta.event && (delta.event.type === "message" || delta.event.type === "thought" || delta.event.type === "tool")));
+        if (delta.state === "waiting" || delta.event?.type === "permission") eventGap = true;
         if (changed) apply(run, hasTok && !firstTokenFlushed);
         return eventGap;
       };
@@ -606,7 +633,29 @@ export class MainBrainAcpRunner {
         else if (oooDeltas.size === 0) needReconcile = false;
         if (needReconcile || DS.isTerminalExternalRunState(run.state)) a.wakePoll?.();
       };
+      const handledPerms = new Set<string>();
+      const resolvePendingPerms = async (snap: P.ExternalAgentRun) => {
+        for (const perm of snap.permissions) {
+          if (stopped() || handledPerms.has(perm.id) || !perm.choices.length) continue;
+          handledPerms.add(perm.id);
+          const chosen = await this.#d.resolvePermission?.({
+            envId: client.envId, runId: a.runId, conversationId: cid, topicId: tid,
+            kind: client.kind, posture, permission: perm,
+          }).catch(() => undefined);
+          const validChosen = chosen && perm.choices.some((c) => c.id === chosen) ? chosen : undefined;
+          const choiceId = validChosen ?? pickRunnerFallbackPermissionChoice(perm);
+          if (!choiceId) continue;
+          try {
+            const resp = await this.#req(client.envId, { operation: "respond", runId: a.runId, permissionId: perm.id, choiceId });
+            if (resp.type === "run") { run = resp.run; apply(run); }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!/no longer active|not found/i.test(msg)) handledPerms.delete(perm.id);
+          }
+        }
+      };
       apply(run);
+      if (run.permissions.length) await resolvePendingPerms(run);
       runReady = true;
       for (const d of pendingDeltas.splice(0).sort((x, y) => x.sequence - y.sequence)) applyDelta(d);
       while ((!DS.isTerminalExternalRunState(run.state) || needReconcile) && !stopped()) {
@@ -631,6 +680,7 @@ export class MainBrainAcpRunner {
           if (insp.type !== "run") break;
           run = insp.run;
           apply(run);
+          if (run.permissions.length) await resolvePendingPerms(run);
           if (!wasReconcile && receivedPush && (lastSeq > preSeq || run.state !== preState || run.text.length !== preTextLen)) {
             pushStalled = true;
           }
@@ -691,7 +741,7 @@ export class MainBrainAcpRunner {
         return this.#overlay(tid, cid, { busy: true, responseId: item.turnId, streamingText: combined, queuedCount: Math.max(0, q.length - 1) }, true);
       }
       a.committing = true;
-      await this.#commitAssistant(cid, combined, mb.modelId, a.privateHealth, item.turnId);
+      await this.#commitAssistant(cid, combined, mb.modelId, a.privateHealth, item.turnId, P.mainBrainProviderId(client.kind));
       await this.#persistBinding(cid, client, sessionId, syncedId, prev);
       if (this.#d.updateLivingSummary) {
         const userSummaryText = [...items.map((s) => s.promptText), ...steerTexts].filter(Boolean).join("\n");
@@ -708,7 +758,7 @@ export class MainBrainAcpRunner {
       if (!stopped()) {
         await this.#commitCarried(item, mb, a);
         if (a.deferredSteers.length) this.#queue(cid, a.deferredSteers.splice(0), true);
-        await this.#handleFailure(item, error, settings, selectedId);
+        await this.#handleFailure(item, error, settings, selectedId, selectedKind);
       }
     } finally {
       unsubDelta?.();

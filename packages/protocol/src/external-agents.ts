@@ -285,7 +285,10 @@ export interface ExternalAgentDetection {
   capabilities: ExternalAgentCapabilities; capabilityHints?: AgentCapabilityHints; error?: string;
 }
 export interface ExternalAgentRuntimeEvent { sequence: number; at: number; type: "message" | "thought" | "tool" | "permission" | "state" | "error"; text: string }
-export interface ExternalAgentPermission { id: string; title: string; choices: Array<{ id: string; label: string }> }
+export interface ExternalAgentPermission {
+  id: string; title: string; choices: Array<{ id: string; label: string; kind?: string }>;
+  toolKind?: string; locations?: string[];
+}
 export type ExternalWorkspaceMode = "staged" | "direct" | "read_only";
 
 export interface StagedWorkspaceDiffSummary {

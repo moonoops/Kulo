@@ -24,6 +24,7 @@ import {
 import { filterNativeAgentEnvironment, type NativeAgentEnvOptions } from "./external-agent-env.js";
 import { resolveCrossPlatformSpawn } from "./platform-process.js";
 import { buildAcpPromptBlocks, prependKuloInstructions } from "./external-agent-validation.js";
+import type { InstructionDeltaTracker } from "./main-brain-turn-context.js";
 import {
   augmentedNativePath, isValidAbsolutePathSegment, KULO_CORE_STATE_SENSITIVE_NAMES,
   parseLoginShellPathOutput, primeLoginShellPath, resolveLoginShellPath, stripBlockedEnv,
@@ -51,14 +52,18 @@ export interface ExternalDriverContext {
   sessionMode?(mode: string, s: { envId: string; sessionId: string; runEpoch: number }): void;
   session(id: string): void; submitted(): void;
   complete(state: "completed" | "failed" | "cancelled" | "uncertain", error?: string): void;
-  permission(id: string, title: string, choices: Array<{ id: string; label: string }>, toolName?: string): Promise<string>;
+  permission(id: string, title: string, choices: Array<{ id: string; label: string; kind?: string }>, toolName?: string, detail?: AcpPermissionDetail): Promise<string>;
   controlRoot?: string; projectId?: string; trustMode?: ExecutionTrustMode; blockedEnvNames?: Iterable<string>;
   registerCleanup?: (cleanup: () => Promise<boolean>) => void;
   noLocalClient?: boolean; requireHttpMcp?: boolean; extraArgs?: string[]; systemPromptMetaAppend?: string;
   onAvailableCommands?: (names: string[]) => void; waitForAvailableCommandsMs?: number;
   warmPool?: WarmSessionPool; prewarmOnly?: boolean; warmPosture?: MainBrainPosture;
   warmIsolationKey?: string; warmEnv?: Record<string, string>; warmPipeFactory?: ExternalAgentPipeFactory;
+  /** Re-deliver changed instruction sections on resumed turns when the agent ignores `systemPrompt`. */
+  instructionTracker?: InstructionDeltaTracker;
 }
+/** Structured ACP `toolCall` fields forwarded with a permission request (all optional, untrusted). */
+export interface AcpPermissionDetail { toolKind?: string; locations?: string[]; rawInput?: unknown }
 export interface ExternalDriver {
   cancel(): Promise<void>; steer?(p: string, a?: ExternalAgentInputAttachment[]): Promise<boolean>;
   close(): void; cleanup?(): Promise<boolean>;
@@ -91,6 +96,24 @@ const CODEX_APP_RELS = [
   "Codex.app/Contents/Resources/codex", "Codex.app/Contents/Resources/bin/codex",
 ];
 const ACP_BLOCKED_MSG = "Custom ACP executable cannot be a generic shell, script runtime, or package runner";
+
+function extractAcpPermissionDetail(call: RpcValue): AcpPermissionDetail | undefined {
+  const toolKind = asStr(call.kind).trim().slice(0, 64) || undefined;
+  const rawLocs: string[] = [];
+  for (const loc of Array.isArray(call.locations) ? call.locations : []) {
+    const p = typeof loc === "string" ? loc : asStr(asObj(loc).path);
+    if (p.trim()) rawLocs.push(p.trim().slice(0, 4096));
+  }
+  for (const item of Array.isArray(call.content) ? call.content : []) {
+    const o = asObj(item);
+    if (asStr(o.type) === "diff" && asStr(o.path).trim()) rawLocs.push(asStr(o.path).trim().slice(0, 4096));
+  }
+  const locations = [...new Set(rawLocs)].slice(0, 16);
+  const rawInput = call.rawInput !== undefined ? call.rawInput : call.raw_input;
+  return toolKind || locations.length || rawInput !== undefined
+    ? { ...(toolKind ? { toolKind } : {}), ...(locations.length ? { locations } : {}), ...(rawInput !== undefined ? { rawInput } : {}) }
+    : undefined;
+}
 
 const isShimPath = (fp: string, home: string) => SHIM_RELS.some((rel) => {
   const r = path.relative(path.join(home, ...rel.split("/")), path.resolve(fp));
@@ -227,7 +250,7 @@ export async function attachDriverPipe(
   return pipe;
 }
 
-function resolveAcpPath(filePath: string, depth = 0): string {
+export function resolveAcpPath(filePath: string, depth = 0): string {
   if (depth > 40) throw new Error("Too many symbolic link levels");
   const resolved = path.resolve(filePath), tail: string[] = [];
   for (let cur = resolved; ;) {
@@ -497,9 +520,9 @@ export async function connectAcp(
     if (!submitted || closed || cancelReq) return { outcome: { outcome: "cancelled" } };
     const call = asObj(params.toolCall), callName = asStr(call.name).trim() || undefined;
     const opts = (Array.isArray(params.options) ? params.options : []).map(asObj).filter((v) => typeof v.optionId === "string");
-    const choices = opts.map((v) => ({ id: asStr(v.optionId), label: asStr(v.name) || asStr(v.kind) }));
+    const choices = opts.map((v) => ({ id: asStr(v.optionId), label: asStr(v.name) || asStr(v.kind), ...(asStr(v.kind) ? { kind: asStr(v.kind).slice(0, 64) } : {}) }));
     if (!choices.length) return { outcome: { outcome: "cancelled" } };
-    const choice = await ctx.permission(`acp:${sha256(String(id))}`, asStr(call.title) || callName || tools.get(asStr(call.toolCallId)) || "Permission", choices, callName);
+    const choice = await ctx.permission(`acp:${sha256(String(id))}`, asStr(call.title) || callName || tools.get(asStr(call.toolCallId)) || "Permission", choices, callName, extractAcpPermissionDetail(call));
     const opt = opts.find((v) => v.optionId === choice);
     if (!opt) { if (!closed && !cancelReq) permCancel = true; return { outcome: { outcome: "cancelled" } }; }
     if (/reject|deny|cancel/i.test(asStr(opt.kind))) permCancel = true;
@@ -735,9 +758,14 @@ export async function connectAcp(
       throw new Error("Selected model is not advertised");
     }
     if (useSetModel) {
-      const effModel = ctx.modelId || curModel || models.find((m) => m.isDefault)?.id, effThink = resolveThinking(models, curModel);
-      if ((ctx.modelId || effThink) && effModel) await rpc.call("session/set_model", { sessionId, modelId: effModel, ...(effThink ? { _meta: { reasoningEffort: effThink } } : {}) });
-      else if (ctx.modelId) throw new Error("Selected model is not advertised");
+      const effModel = ctx.modelId || curModel || models.find((m) => m.isDefault)?.id;
+      const effThink = flavor?.ignoresSetModelReasoningEffort ? undefined : resolveThinking(models, curModel);
+      const needsModelSwitch = Boolean(ctx.modelId && (!curModel || ctx.modelId !== curModel));
+      if ((needsModelSwitch || Boolean(effThink)) && effModel) {
+        await rpc.call("session/set_model", { sessionId, modelId: effModel, ...(effThink ? { _meta: { reasoningEffort: effThink } } : {}) });
+      } else if (ctx.modelId && !effModel) {
+        throw new Error("Selected model is not advertised");
+      }
     } else {
       if (ctx.modelId && configId) {
         const upd = await rpc.call("session/set_config_option", { sessionId, configId, value: ctx.modelId });
@@ -778,9 +806,21 @@ export async function connectAcp(
         } else ctx.complete(cancelReq ? "uncertain" : "failed", err || `Unexpected stop reason: ${reason || "missing"}`);
         driver.close();
       };
-      let promptText = !sessCaps.systemPrompt && !isResuming ? prependKuloInstructions(ctx.developerInstructions, ctx.prompt) : ctx.prompt;
+      let promptText = ctx.prompt;
+      let instrPlan: { commit(): void } | undefined;
+      if (!sessCaps.systemPrompt) {
+        if (ctx.instructionTracker && sessionId) {
+          const plan = ctx.instructionTracker.plan({
+            sessionId, resuming: isResuming, instructions: ctx.developerInstructions, prompt: ctx.prompt,
+          });
+          promptText = plan.text;
+          instrPlan = plan;
+        } else if (!isResuming) {
+          promptText = prependKuloInstructions(ctx.developerInstructions, ctx.prompt);
+        }
+      }
       if (noHttpMcp) promptText += "\n\nNote: kulo-task HTTP MCP tools are unavailable; deliver findings directly in your final response.";
-      sendPrompt(promptText, ctx.attachments);
+      if (sendPrompt(promptText, ctx.attachments)) instrPlan?.commit();
     }
     setupSucceeded = true;
     return { driver, models, capabilityHints };

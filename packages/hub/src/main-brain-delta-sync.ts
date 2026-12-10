@@ -1,9 +1,9 @@
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import { AssistantEntry, UserEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import {
-  externalClientDisplayName, isVisionImageMime, redactSensitiveText,
+  EXTERNAL_CLIENT_KIND_LABELS, externalClientDisplayName, isMainBrainProviderId, isVisionImageMime, redactSensitiveText,
   type ChatAttachment, type ChatReplyReference, type EnvNodeDescriptor,
-  type ExternalAgentBinding, type ExternalAgentRun, type ExternalClientConnection, type LiveStreamState,
+  type ExternalAgentBinding, type ExternalAgentKind, type ExternalAgentRun, type ExternalClientConnection, type LiveStreamState,
 } from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
@@ -24,10 +24,11 @@ import {
 export type MainBrainErrorCategory = "quota_exhausted" | "offline" | "auth_expired" | "isolation_failed" | "runtime_error";
 export type MainBrainFailureReason = "main_brain_quota" | "main_brain_offline" | "main_brain_auth" | "main_brain_isolation" | "main_brain";
 export interface MainBrainFallbackAlternatives {
-  otherOnlineAntigravityDevices: string[]; otherExternalClients: string[]; apiProviderLabel?: string;
+  otherOnlineAntigravityDevices: string[]; otherOnlineSameKindDevices?: string[];
+  otherExternalClients: string[]; apiProviderLabel?: string;
 }
 export interface MainBrainFallbackInput {
-  error: unknown; userMessage: string; language?: string;
+  error: unknown; userMessage: string; language?: string; clientKind?: ExternalAgentKind;
   ambientModel?: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
   alternatives: MainBrainFallbackAlternatives; redact?: (t: string) => string; signal?: AbortSignal;
 }
@@ -49,33 +50,52 @@ const ERROR_RULES: ReadonlyArray<readonly [MainBrainErrorCategory, readonly stri
 type Copy = readonly [zh: string, en: string, zhLead: string, enLead: string, zhNext: string, enNext: string, noAlt?: boolean];
 const ZH_NO_API = "我不会自动切去消耗你的付费 API。", EN_NO_API = ", and I did not automatically switch to your paid API.";
 const ZH_SW = "或在「设置 → 模型」切换。", EN_SW = "or switch models in Settings → Models.";
-const COPY: Record<MainBrainErrorCategory, Copy> = {
-  quota_exhausted: [
-    "Antigravity 订阅配额已满", "Antigravity quota exhausted",
-    `Antigravity 额度用完，${ZH_NO_API}`, `Antigravity's subscription quota is temporarily exhausted${EN_NO_API}`,
-    `请稍等刷新，${ZH_SW}`, ` Wait for refresh, ${EN_SW}`,
-  ],
-  offline: [
-    "无在线 Antigravity 节点", "No online Antigravity device",
-    `没有在线的 Antigravity 设备，${ZH_NO_API}`, `No online Antigravity device is available${EN_NO_API}`,
-    `请检查连接，${ZH_SW}`, ` Check connection, ${EN_SW}`,
-  ],
-  auth_expired: [
-    "Antigravity 登录已过期", "Antigravity sign-in expired",
-    "Antigravity 登录态已过期，请执行 agy acp --login 后重试。", "Antigravity sign-in expired. Run agy acp --login and retry.",
-    `期间可${ZH_SW}`, ` You can also ${EN_SW}`,
-  ],
-  isolation_failed: [
-    "Antigravity 未通过隔离校验", "Antigravity isolation check failed",
-    "Antigravity 主脑未通过隔离校验，已中止启动。", "Antigravity startup blocked by safety isolation checks.",
-    `请检查配置，${ZH_SW}`, ` Check config, ${EN_SW}`, true,
-  ],
-  runtime_error: [
-    "Antigravity 主脑执行中断", "Antigravity execution interrupted",
-    `Antigravity 主脑连接中断，${ZH_NO_API}`, `Antigravity connection was interrupted${EN_NO_API}`,
-    `可重试，${ZH_SW}`, ` Retry ${EN_SW}`,
-  ],
-};
+
+function brandLabel(clientKind: ExternalAgentKind | undefined, en: boolean): string {
+  return clientKind ? (EXTERNAL_CLIENT_KIND_LABELS[clientKind] ?? clientKind) : (en ? "Main Brain" : "主脑");
+}
+
+function fallbackCopy(category: MainBrainErrorCategory, clientKind?: ExternalAgentKind): Copy {
+  const zhBrand = brandLabel(clientKind, false), enBrand = brandLabel(clientKind, true);
+  const authZh = clientKind === "antigravity"
+    ? `${zhBrand} 登录态已过期，请执行 agy acp --login 后重试。`
+    : `${zhBrand} 登录态已过期，请检查登录状态后重试。`;
+  const authEn = clientKind === "antigravity"
+    ? `${enBrand} sign-in expired. Run agy acp --login and retry.`
+    : `${enBrand} sign-in expired. Check authentication and retry.`;
+  switch (category) {
+    case "quota_exhausted":
+      return [
+        `${zhBrand} 订阅配额已满`, `${enBrand} quota exhausted`,
+        `${zhBrand} 额度用完，${ZH_NO_API}`, `${enBrand}'s subscription quota is temporarily exhausted${EN_NO_API}`,
+        `请稍等刷新，${ZH_SW}`, ` Wait for refresh, ${EN_SW}`,
+      ];
+    case "offline":
+      return [
+        `无在线 ${zhBrand} 节点`, `No online ${enBrand} device`,
+        `没有在线的 ${zhBrand} 设备，${ZH_NO_API}`, `No online ${enBrand} device is available${EN_NO_API}`,
+        `请检查连接，${ZH_SW}`, ` Check connection, ${EN_SW}`,
+      ];
+    case "auth_expired":
+      return [
+        `${zhBrand} 登录已过期`, `${enBrand} sign-in expired`,
+        authZh, authEn,
+        `期间可${ZH_SW}`, ` You can also ${EN_SW}`,
+      ];
+    case "isolation_failed":
+      return [
+        `${zhBrand} 未通过隔离校验`, `${enBrand} isolation check failed`,
+        `${zhBrand} 主脑未通过隔离校验，已中止启动。`, `${enBrand} startup blocked by safety isolation checks.`,
+        `请检查配置，${ZH_SW}`, ` Check config, ${EN_SW}`, true,
+      ];
+    default:
+      return [
+        `${zhBrand} 主脑执行中断`, `${enBrand} execution interrupted`,
+        `${zhBrand} 主脑连接中断，${ZH_NO_API}`, `${enBrand} connection was interrupted${EN_NO_API}`,
+        `可重试，${ZH_SW}`, ` Retry ${EN_SW}`,
+      ];
+  }
+}
 
 function classifyError(error: unknown): MainBrainErrorCategory {
   const code = isRecord(error) && typeof error.code === "string" ? error.code : "";
@@ -84,24 +104,32 @@ function classifyError(error: unknown): MainBrainErrorCategory {
 }
 const isEnLang = (lang?: string) => lang?.trim().toLowerCase().startsWith("en") ?? false;
 
-function summarizeAlts(alt: MainBrainFallbackAlternatives, en: boolean): string {
+function summarizeAlts(alt: MainBrainFallbackAlternatives, en: boolean, clientKind?: ExternalAgentKind): string {
   const sep = en ? ", " : "、", out: string[] = [];
-  if (alt.otherOnlineAntigravityDevices.length) out.push(`${en ? "Other online Antigravity devices: " : "其他在线 Antigravity 节点："}${alt.otherOnlineAntigravityDevices.join(sep)}`);
+  if (alt.otherOnlineSameKindDevices?.length) {
+    const b = brandLabel(clientKind, en);
+    out.push(`${en ? `Other online ${b} devices: ` : `其他在线 ${b} 节点：`}${alt.otherOnlineSameKindDevices.join(sep)}`);
+  } else if (alt.otherOnlineAntigravityDevices.length) {
+    out.push(`${en ? "Other online Antigravity devices: " : "其他在线 Antigravity 节点："}${alt.otherOnlineAntigravityDevices.join(sep)}`);
+  }
   if (alt.otherExternalClients.length) out.push(`${en ? "Connected external clients: " : "已连接外部客户端："}${alt.otherExternalClients.slice(0, 4).join(sep)}`);
   if (alt.apiProviderLabel?.trim()) out.push(`${en ? "Configured API provider: " : "已配置 API 供应商："}${alt.apiProviderLabel.trim()}`);
   return out.join(en ? "; " : "；");
 }
 
-export function fixedMainBrainFallbackMessage(category: MainBrainErrorCategory, altSummary?: string, language?: string): string {
-  const en = isEnLang(language), c = COPY[category] ?? COPY.runtime_error;
+export function fixedMainBrainFallbackMessage(
+  category: MainBrainErrorCategory, altSummary?: string, language?: string, clientKind?: ExternalAgentKind,
+): string {
+  const en = isEnLang(language), c = fallbackCopy(category, clientKind);
   const alt = !c[6] && altSummary ? (en ? ` Available alternatives: ${altSummary}.` : ` 可用备选：${altSummary}。`) : "";
   return en ? `${c[3]}${alt}${c[5]}` : `${c[2]}${alt}${c[4]}`;
 }
 
 export async function generateMainBrainFallback(input: MainBrainFallbackInput): Promise<MainBrainFallbackResult> {
   const category = classifyError(input.error), reason = REASON_MAP[category] ?? "main_brain";
-  const en = isEnLang(input.language), altSummary = summarizeAlts(input.alternatives, en);
-  const redact = (v: string) => redactSensitiveText(input.redact?.(v) ?? v), c = COPY[category];
+  const en = isEnLang(input.language), altSummary = summarizeAlts(input.alternatives, en, input.clientKind);
+  const redact = (v: string) => redactSensitiveText(input.redact?.(v) ?? v), c = fallbackCopy(category, input.clientKind);
+  const brand = brandLabel(input.clientKind, en);
 
   if (input.ambientModel) {
     try {
@@ -109,8 +137,8 @@ export async function generateMainBrainFallback(input: MainBrainFallbackInput): 
       if (st.mode === "local-managed" && st.running) {
         const reply = await input.ambientModel.completeDedicatedBackgroundJson({
           systemPrompt: en
-            ? "You are Kulo. Antigravity failed; never fabricate results. Give 2-3 calm sentences explaining why (no stack traces), noting no paid API was used, and next steps. Output plain English text only."
-            : "你是 Kulo。Antigravity 异常，勿编造结果。用 2-3 句简明中文说明原因、强调未消耗付费 API 并给建议。",
+            ? `You are Kulo. ${brand} failed; never fabricate results. Give 2-3 calm sentences explaining why (no stack traces), noting no paid API was used, and next steps. Output plain English text only.`
+            : `你是 Kulo。${brand} 异常，勿编造结果。用 2-3 句简明中文说明原因、强调未消耗付费 API 并给建议。`,
           userContent: `${en ? "Failure" : "故障"}: ${en ? c[1] : c[0]}\n${en ? "Message" : "消息"}: ${redact(input.userMessage).slice(0, 400)}\n${en ? "Alternatives" : "备选"}: ${altSummary || (en ? "Settings → Models" : "设置 → 模型")}`,
           maxTokens: 320, signal: input.signal, localOnly: true,
         });
@@ -119,7 +147,7 @@ export async function generateMainBrainFallback(input: MainBrainFallbackInput): 
       }
     } catch { /* fallback to deterministic copy */ }
   }
-  return { category, reason, message: redact(fixedMainBrainFallbackMessage(category, altSummary, input.language)), usedLocalModel: false };
+  return { category, reason, message: redact(fixedMainBrainFallbackMessage(category, altSummary, input.language, input.clientKind)), usedLocalModel: false };
 }
 
 // --- Attachment Prompt Context & Inline Image Selection ---
@@ -292,14 +320,17 @@ export function selectMainBrainAntigravityClient(
 
 export function buildMainBrainFallbackAlternatives(o: {
   externalClients?: Readonly<Record<string, ExternalClientConnection>>;
-  defaultProvider?: string; defaultModel?: string; failedClientId?: string;
+  defaultProvider?: string; defaultModel?: string; failedClientId?: string; kind?: ExternalAgentKind;
   envLookup: (envId: string) => EnvNodeDescriptor | undefined;
 }): MainBrainFallbackAlternatives {
   const online = Object.values(o.externalClients ?? {}).filter((c) => Boolean(o.envLookup(c.envId)?.online));
   const label = (c: ExternalClientConnection) => `${externalClientDisplayName(c)} (${o.envLookup(c.envId)?.name ?? c.envId})`;
+  const primaryKind = o.kind ?? "antigravity";
+  const sameKind = online.filter((c) => c.kind === primaryKind && c.id !== o.failedClientId).map(label);
   return {
-    otherOnlineAntigravityDevices: online.filter((c) => c.kind === "antigravity" && c.id !== o.failedClientId).map(label),
-    otherExternalClients: online.filter((c) => c.kind !== "antigravity").map(label),
+    otherOnlineAntigravityDevices: primaryKind === "antigravity" ? sameKind : [],
+    ...(o.kind && o.kind !== "antigravity" ? { otherOnlineSameKindDevices: sameKind } : {}),
+    otherExternalClients: online.filter((c) => c.kind !== primaryKind && c.id !== o.failedClientId).map(label),
     apiProviderLabel: o.defaultProvider && o.defaultModel ? `${o.defaultProvider}/${o.defaultModel}` : o.defaultModel || undefined,
   };
 }
@@ -358,8 +389,10 @@ export const clientToExternalBinding = (c: ExternalClientConnection): ExternalAg
   cdpUrl: c.cdpUrl, experimental: c.experimental, version: c.version, verifiedAt: c.verifiedAt, capabilities: c.capabilities,
 });
 
-export const buildMainBrainAssistantMessage = (text: string, model: string, timestamp: number): AssistantMessage => ({
-  role: "assistant", content: [{ type: "text", text }], api: "google-generative-ai", provider: "acp:antigravity", model,
+export const buildMainBrainAssistantMessage = (
+  text: string, model: string, timestamp: number, provider = "acp:antigravity",
+): AssistantMessage => ({
+  role: "assistant", content: [{ type: "text", text }], api: "google-generative-ai", provider, model,
   usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
   stopReason: "stop", timestamp,
 });
@@ -380,7 +413,8 @@ export function buildMainBrainDeltaContext(opts: {
     if (excl.has(id)) { if (marksPrivateHealthTurn(entry)) hasPrivateHealth = true; continue; }
     if (isUser && maxEx !== undefined && id > maxEx) continue;
     if (isUser) fallbackInputEntryId = id;
-    if (!resetSession && AssistantEntry.is(entry) && (entry.model?.[0] as { provider?: unknown } | undefined)?.provider === "acp:antigravity") continue;
+    const assistantProvider = AssistantEntry.is(entry) ? (entry.model?.[0] as { provider?: unknown } | undefined)?.provider : undefined;
+    if (!resetSession && isMainBrainProviderId(assistantProvider)) continue;
     const ext = extractMainBrainEntryPlainText(entry, { uploads, redact });
     if (!ext) continue;
     const head = ext.isUser ? formatMainBrainMessageHeader({ receivedAt: ext.createdAt, source: ext.source, envs, redact, fallbackToNow: false }) : "";

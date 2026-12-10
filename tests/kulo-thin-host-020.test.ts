@@ -262,7 +262,10 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
 
     const hermesMain = arb({ kind: "hermes", posture: "federated_os", nativeWebSearch: true, nativeBrowser: true });
     expect(hermesMain.suppressedReasons.kulo_web).toBe("native_web_search");
-    expect(hermesMain.enabledMcpTools).toContain("kulo_browser");
+    expect(hermesMain.suppressedReasons.kulo_browser).toBe("native_browser");
+    expect(hermesMain.enabledMcpTools).not.toContain("kulo_browser");
+    expect(arb({ kind: "hermes", posture: "isolated_brain", nativeBrowser: true }).enabledMcpTools).toContain("kulo_browser");
+    expect(arb({ kind: "hermes", posture: "federated_os", nativeBrowser: false }).enabledMcpTools).toContain("kulo_browser");
 
     const hermesWorker = arb({ kind: "hermes", posture: "federated_os", scope: "worker_project", nativeBrowser: true });
     expect(hermesWorker.suppressedReasons.kulo_browser).toBe("native_browser");

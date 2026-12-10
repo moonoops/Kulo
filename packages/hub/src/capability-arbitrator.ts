@@ -90,7 +90,7 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
   // 2. Shared Capability Ports (Browser / Desktop / Android / Skill / Connections / Web / Present)
   if (!input.host.browserEnabled) {
     suppress("kulo_browser", "host_disabled");
-  } else if (!isMain && input.nativeBrowser === true && input.posture === "federated_os") {
+  } else if (input.nativeBrowser === true && input.posture === "federated_os") {
     suppress("kulo_browser", "native_browser");
   } else {
     enable("kulo_browser");
