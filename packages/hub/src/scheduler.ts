@@ -470,7 +470,6 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             const sources = selectCitedSources([report.summary, report.deliverable ?? ""].join("\n"), availableSources);
             const searchSuggestions = sources.length
               ? [...new Set(evidence.flatMap((d) => (typeof d?.searchSuggestions === "string" && d.searchSuggestions.length <= 24_000 ? [d.searchSuggestions] : [])))].slice(-3) : [];
-            const stagedLines = stagedDiff ? formatStagedDiffRelayLines(stagedDiff) : [];
             const eventTools = ES.resolveRelayEventTools(stagedDiff, boardId, report);
             if (deps.onOriginConversationRelayed) {
               await deps.onOriginConversationRelayed(Number(targetConv.id), ctx).catch(() => {});
@@ -479,19 +478,20 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             let acpRelay: AcpMainBrainRelayDispatch | undefined;
             await commitT(rt, ctx, ticketId, async (cur, st, tx) => {
               if (cur?.deliveryClaim === "claimed_inline") return undefined;
+              const isAcpOrigin = await isAcpMainBrainConversationInTx(tx, Number(targetConv.id));
               if (cur?.deliveryClaim === "inline_waiting") {
                 const ev = evaluateInlineClaim({ ticket: cur, report, stagedDiff, workerArtifacts: st.workerArtifacts?.[ticketId], sources });
                 notifyInline = true;
                 if (ev.canClaimInline && ev.inlineResult) {
-                  if (ev.inlineTools.length) await injectEventToolsInTx(tx, targetConv.id, ev.inlineTools);
+                  if (!isAcpOrigin && ev.inlineTools.length) await injectEventToolsInTx(tx, targetConv.id, ev.inlineTools);
                   cur.deliveryClaim = "claimed_inline";
                   cur.inlineResult = ev.inlineResult;
                   return undefined;
                 }
                 cur.deliveryClaim = "escalated";
               }
-              const isAcpOrigin = await isAcpMainBrainConversationInTx(tx, Number(targetConv.id));
               if (!isAcpOrigin && eventTools.length) await injectEventToolsInTx(tx, targetConv.id, eventTools);
+              const stagedLines = stagedDiff ? formatStagedDiffRelayLines(stagedDiff, { acpMainBrain: isAcpOrigin, ticketId }) : [];
               const relayText = formatWorkerRelayMessage(compact({
                 ticketId, title, role, boardId, reviewTicketId, report, stagedLines, sources, uncertainReason, hasNativeSession,
                 acpMainBrain: isAcpOrigin,

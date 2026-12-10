@@ -25,7 +25,14 @@ import {
   type MainBrainToolArgHelpers,
 } from "../packages/hub/src/main-brain-tools.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
-import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
+import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
+import { evaluateInScopeWorkerPermission } from "../packages/hub/src/ticket-dispatch.js";
+import { ensureExternalPermissionUserFallback } from "../packages/hub/src/core/hub-confirmations.js";
+import {
+  formatConnectionRequestMessage, formatMediaRelayMessage, formatStagedDiffRelayLines, formatWorkerRelayMessage,
+} from "../packages/hub/src/prompts/events-and-jobs.js";
+import { buildExternalAgentRunRequest } from "../packages/hub/src/prompts/external-agent.js";
 import { callMcpJsonRpc } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createHubFixture, setExecutionTrustMode, textTurn } from "./helpers/hub-harness.js";
@@ -674,5 +681,350 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
         if (scope === "worker_project") expect(r1.enabledMcpTools).not.toContain("kulo_memory_ingest");
       }
     }
+  });
+
+  it("4. Main Brain dispatch fixes: default-role routing, workspace_dir/mode, staged diff/apply, inline delivery, worker auto-perm & prelaunch reject", async () => {
+    const dir = useTempDir("kulo-020-dispatch-");
+    const projDir = j(dir, "proj-alpha");
+    const subDir = j(projDir, "packages", "api");
+    fs.mkdirSync(subDir, { recursive: true });
+    writeFile(j(projDir, "app.ts"), "export const v = 1;\n");
+    const outsideDir = useTempDir("kulo-020-outside-");
+
+    const stagedCloneDir = j(dir, "staged-clone");
+    const cap = captureHandlers();
+    const fx = await createHubFixture({
+      enableLocalEnv: true,
+      config: {
+        inlineDispatchWaitMs: 5_000,
+        maxConcurrentWorkers: 8,
+        roles: {
+          ...defaultRolePresets(),
+          "ext-default": {
+            id: "ext-default", label: "Default Codex", whenToUse: "default coding", prompt: "code", enabled: true,
+            externalClientId: "codex:local",
+            dispatchPolicy: { defaultFor: ["coding"] },
+            external: { kind: "codex", envId: "local", verifiedAt: 1 },
+          },
+          "ext-alt": {
+            id: "ext-alt", label: "Alt OpenCode", whenToUse: "alt", prompt: "alt", enabled: true,
+            externalClientId: "opencode:local",
+            external: { kind: "opencode", envId: "local", verifiedAt: 1 },
+          },
+        },
+      },
+      orchestrator: () => textTurn("ok"),
+    });
+    const { hub } = fx;
+    await setExecutionTrustMode(hub, "sandboxed");
+    await hub.harness.commit(async (tx) => {
+      const cfg = await tx.doc(KuloSettingsDoc);
+      cfg.externalClients = {
+        "codex:local": { id: "codex:local", kind: "codex", envId: "local", verifiedAt: 1, models: [], updatedAt: 1 },
+        "opencode:local": { id: "opencode:local", kind: "opencode", envId: "local", verifiedAt: 1, models: [], updatedAt: 1 },
+        "antigravity:local": { id: "antigravity:local", kind: "antigravity", envId: "local", label: "Agy Local", verifiedAt: 1, models: [], updatedAt: 1 },
+      };
+      cfg.model.mainBrain = { enabled: true, provider: "acp:hermes", posture: "federated_os" };
+    }, BG);
+    await hub._applyLiveSettings((await hub.harness.snapshot(KuloSettingsDoc, BG))!, BG);
+
+    const proj = await hub.projects.create({ commandId: "p-disp-1", name: "Alpha", deviceId: "local", workspaceDir: projDir }, BG);
+    const localRoot = hub.envManager.getEnvDescriptor("local")!.rootDir!;
+    const managedSub = j(localRoot, "scratch-work");
+    fs.mkdirSync(managedSub, { recursive: true });
+
+    let mode: "fast_ready" | "slow" | "prelaunch_reject" | "perm_auto" = "slow";
+    const respondedPerms: Array<{ runId: string; permissionId: string; choiceId: string }> = [];
+    const stagedDiffSummary = {
+      hasChanges: true, added: ["new.ts"], modified: ["app.ts"], deleted: [], conflictFiles: [],
+      unifiedPreview: "--- a/app.ts\n+++ b/app.ts\n-export const v = 1;\n+export const v = 2;\n", truncated: false,
+    };
+    const stagedDiffDetail = { ...stagedDiffSummary, diff: stagedDiffSummary.unifiedPreview };
+    const runs = new Map<string, any>();
+    vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (_envId, req) => {
+      if (req.operation === "run") {
+        if (mode === "prelaunch_reject") {
+          throw new Error("Previous execution cleanup is pending for this workspace");
+        }
+        const run: any = {
+          id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind,
+          state: mode === "fast_ready" ? "completed" : mode === "perm_auto" ? "waiting" : "running",
+          text: mode === "fast_ready" ? "Fast inline worker answer" : "",
+          events: [],
+          permissions: mode === "perm_auto" ? [{
+            id: "perm-in-scope",
+            title: "Edit app.ts",
+            toolKind: "edit",
+            locations: [j(stagedCloneDir, "app.ts")],
+            choices: [
+              { id: "allow-once", label: "Allow once", kind: "allow_once" },
+              { id: "reject-once", label: "Reject", kind: "reject_once" },
+            ],
+          }] : [],
+          stagedCwd: req.workspaceMode === "staged" ? stagedCloneDir : undefined,
+          stagedDiff: req.workspaceMode === "staged" ? stagedDiffSummary : undefined,
+          nextSequence: 2, quiescent: mode === "fast_ready",
+        };
+        runs.set(run.id, run);
+        return { type: "run", run };
+      }
+      if (req.operation === "inspect") {
+        const cur = runs.get(req.runId);
+        if (!cur) throw new Error("Run not found");
+        return { type: "run", run: cur };
+      }
+      if (req.operation === "respond") {
+        respondedPerms.push({ runId: req.runId, permissionId: req.permissionId, choiceId: req.choiceId });
+        const cur = runs.get(req.runId);
+        if (cur) {
+          cur.permissions = [];
+          cur.state = "completed";
+          cur.text = "Resolved in-scope permission cleanly";
+          cur.quiescent = true;
+        }
+        return { type: "run", run: cur };
+      }
+      if (req.operation === "diff") return { type: "diff", diff: stagedDiffDetail };
+      if (req.operation === "apply") {
+        return { type: "apply", applied: { appliedAdded: ["new.ts"], appliedModified: ["app.ts"], appliedDeleted: [], cleanedUp: true } };
+      }
+      if (req.operation === "close" || req.operation === "cancel") return { type: "ok" };
+      throw new Error(`Unexpected op ${req.operation}`);
+    });
+
+    const convId = Number(hub.rootConversation.id);
+    await (await hub.rootConversation.submit({
+      type: "write", requestId: "seed-dispatch-1",
+      entry: { kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text: "implement changes", attachments: [], requestId: "seed-dispatch-1", createdAt: Date.now() }, model: [{ role: "user", content: "implement changes", timestamp: Date.now() }] } as never,
+    }, BG)).wait(BG);
+    const seed = Number((await hub.rootConversation.entries({ order: "descending" }, 1, undefined, BG)).items[0]!.id);
+    const turnToken = "tok-dispatch-fixes";
+    vi.spyOn(hub._rt.mainBrain!.runner, "authorizeToolCall").mockImplementation((scope) =>
+      scope.turnToken === turnToken ? { conversationId: convId, topicId: "root", inputEntryIds: [seed], envId: "local", markPrivateHealth: () => {} } : undefined,
+    );
+    const mbMcp = await startMainBrainMcp({
+      runId: "mb-disp", taskId: "mb-disp", runEpoch: 1, cwd: dir,
+      conversationId: convId, turnToken,
+      handler: (inv) => cap.getMb()({ ...inv, envId: "local" }),
+    });
+    registerCleanup(() => mbMcp.close());
+    const cli = mcpClient(mbMcp.server.url, mbMcp.server.headers[0]!.value);
+
+    // 4A. Explicit agent wins even when a default external role exists and task_kind is omitted
+    const dAlt = await cli.call("kulo_dispatch", {
+      goal: "Update helper function", agent: "ext-alt", project_id: proj.id, inline_wait_ms: 0,
+    });
+    if (dAlt.isError) throw new Error(dAlt.text); expect(dAlt.isError).toBe(false);
+    expect(dAlt.json.ticket.role).toBe("ext-alt");
+
+    // 4B. Connected external client id (raw) is directly dispatchable and wins over defaults
+    const dRawCli = await cli.call("kulo_dispatch", {
+      goal: "Inspect logs", agent: "antigravity:local", read_only: true, inline_wait_ms: 0,
+    });
+    expect(dRawCli.isError).toBe(false);
+    expect(dRawCli.json.ticket.role).toBe("client:antigravity:local");
+
+    // 4C. Omitted agent + omitted/general task_kind infers taskKind and matches default role (no 409)
+    const dInf = await cli.call("kulo_dispatch", {
+      goal: "Implement unit test suite", task_kind: "general", project_id: proj.id, inline_wait_ms: 0,
+    });
+    expect(dInf.isError).toBe(false);
+    expect(dInf.json.ticket.role).toBe("ext-default");
+
+    // 4D. workspace_dir binds to authorized project (subdir) + validates workspace_mode + rejects unauthorized/protected dirs
+    const dWsProj = await cli.call("kulo_dispatch", {
+      goal: "Edit api route", agent: "ext-alt", workspace_dir: subDir, workspace_mode: "staged", inline_wait_ms: 0,
+    });
+    expect(dWsProj.isError).toBe(false);
+    expect(dWsProj.json.ticket.projectId).toBe(proj.id);
+
+    const dWsDirectSandboxed = await cli.call("kulo_dispatch", {
+      goal: "Edit directly", agent: "ext-alt", workspace_dir: projDir, workspace_mode: "direct", inline_wait_ms: 0,
+    });
+    expect(dWsDirectSandboxed.isError).toBe(true);
+    expect(dWsDirectSandboxed.text).toMatch(/staged|direct/);
+
+    const dWsManaged = await cli.call("kulo_dispatch", {
+      goal: "Write temp output", agent: "ext-alt", workspace_dir: managedSub, inline_wait_ms: 0,
+    });
+    expect(dWsManaged.isError).toBe(false);
+
+    const dWsOutside = await cli.call("kulo_dispatch", {
+      goal: "Write outside", agent: "ext-alt", workspace_dir: outsideDir, inline_wait_ms: 0,
+    });
+    expect(dWsOutside.isError).toBe(true);
+    expect(dWsOutside.text).toMatch(/授权项目|根目录/);
+
+    const dWsProtected = await cli.call("kulo_dispatch", {
+      goal: "Read ssh", agent: "ext-alt", workspace_dir: "/Users/demo/.ssh", read_only: true, inline_wait_ms: 0,
+    });
+    expect(dWsProtected.isError).toBe(true);
+
+    // 4E. kulo_tasks diff & apply actions + merge confirmation redline (ask_user=true)
+    const stagedTid = dWsProj.json.ticket.id as string;
+    await hub.harness.commit(async (tx) => {
+      const tk = (await tx.doc(KuloStateDoc)).tickets[stagedTid]!;
+      tk.status = "ready";
+      delete tk.waiting;
+      tk.externalExecution = {
+        ...tk.externalExecution!,
+        runId: "r-staged-1",
+        workspaceMode: "staged",
+        stagedCwd: j(dir, "staged-clone"),
+        stagedDiff: stagedDiffSummary,
+      };
+    }, BG);
+    const diffRes = await cli.call("kulo_tasks", { action: "diff", task_id: stagedTid, file_path: "app.ts" });
+    expect(diffRes.isError).toBe(false);
+    expect(diffRes.json.diff).toContain("export const v = 2");
+
+    const askRes = await cli.call("kulo_tasks", { action: "apply", task_id: stagedTid, ask_user: true });
+    expect(askRes.isError).toBe(false);
+    expect(askRes.json.status).toBe("awaiting_user_confirmation");
+    expect(askRes.json.message).toContain("kulo_tasks(action='apply')");
+
+    const applyRes = await cli.call("kulo_tasks", { action: "apply", task_id: stagedTid });
+    expect(applyRes.isError).toBe(false);
+    expect(applyRes.json.appliedModified).toEqual(["app.ts"]);
+
+    // Clear earlier slow tickets so 4F/4G/4H have immediate free slots and no write conflicts on proj.id
+    for (const tid of [dAlt.json.ticket.id, dRawCli.json.ticket.id, dInf.json.ticket.id, dWsManaged.json.ticket.id]) {
+      await hub.stopTicket(tid, "cleanup before inline test", BG).catch(() => {});
+    }
+
+    // 4F. Bounded inline delivery for fast external worker + zero duplicate relay entry
+    mode = "fast_ready";
+    const beforeRelays = (await hub.rootConversation.entries({}, 200, undefined, BG)).items.filter((e) => WorkerRelayEntry.is(e)).length;
+    const dInline = await cli.call("kulo_dispatch", {
+      goal: "Quick check", agent: "ext-alt", read_only: true, inline_wait_ms: 4_000,
+    });
+    expect(dInline.isError).toBe(false);
+    expect(dInline.json.inline_delivery).toMatchObject({ state: "ready", deliverable: "Fast inline worker answer" });
+    const afterRelays = (await hub.rootConversation.entries({}, 200, undefined, BG)).items.filter((e) => WorkerRelayEntry.is(e)).length;
+    expect(afterRelays).toBe(beforeRelays);
+
+    // 4G. In-scope worker permission auto-resolves without waking cold Main Brain or creating confirmation card
+    const proj2Dir = j(dir, "proj-beta");
+    fs.mkdirSync(proj2Dir, { recursive: true });
+    const proj2 = await hub.projects.create({ commandId: "p-disp-2", name: "Beta", deviceId: "local", workspaceDir: proj2Dir }, BG);
+    mode = "perm_auto";
+    const enqueueRelaySpy = vi.spyOn(hub._rt.mainBrain!.runner, "enqueueRelay");
+    const dPerm = await cli.call("kulo_dispatch", {
+      goal: "Edit app.ts in project", agent: "ext-alt", project_id: proj2.id, inline_wait_ms: 4_000,
+    });
+    expect(dPerm.isError).toBe(false);
+    expect(dPerm.json.inline_delivery?.deliverable).toBe("Resolved in-scope permission cleanly");
+    expect(respondedPerms.some((r) => r.permissionId === "perm-in-scope" && r.choiceId === "allow-once")).toBe(true);
+    expect(enqueueRelaySpy).not.toHaveBeenCalled();
+
+    // Pure policy checks for worker permission safety redlines
+    const sampleTicket = (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[dPerm.json.ticket.id]!;
+    expect(evaluateInScopeWorkerPermission(sampleTicket, {
+      id: "p-exec", title: "Run rm -rf", toolKind: "execute", locations: [j(stagedCloneDir, "app.ts")],
+      choices: [{ id: "allow-once", label: "Allow once", kind: "allow_once" }],
+    })).toBeUndefined();
+    expect(evaluateInScopeWorkerPermission(sampleTicket, {
+      id: "p-ssh", title: "Read key", toolKind: "read", locations: ["/Users/demo/.ssh/id_ed25519"],
+      choices: [{ id: "allow-once", label: "Allow once", kind: "allow_once" }],
+    })).toBeUndefined();
+    expect(evaluateInScopeWorkerPermission(sampleTicket, {
+      id: "p-env", title: "Edit .env", toolKind: "edit", locations: [j(stagedCloneDir, ".env")],
+      choices: [{ id: "allow-once", label: "Allow once", kind: "allow_once" }],
+    })).toBeUndefined();
+    expect(evaluateInScopeWorkerPermission(sampleTicket, {
+      id: "p-always-only", title: "Read file", toolKind: "read", locations: [j(proj2.workspaceDir, "app.ts")],
+      choices: [{ id: "allow-always", label: "Always", kind: "allow_always" }],
+    })).toBeUndefined();
+    expect(evaluateInScopeWorkerPermission({ ...sampleTicket, readOnly: true }, {
+      id: "p-ro-edit", title: "Edit file", toolKind: "edit", locations: [j(stagedCloneDir, "app.ts")],
+      choices: [{ id: "allow-once", label: "Allow once", kind: "allow_once" }],
+    })).toBeUndefined();
+    expect(evaluateInScopeWorkerPermission(sampleTicket, {
+      id: "p-live-in-staged", title: "Edit live proj while staged", toolKind: "edit", locations: [j(proj2.workspaceDir, "app.ts")],
+      choices: [{ id: "allow-once", label: "Allow once", kind: "allow_once" }],
+    })).toBeUndefined();
+    expect(evaluateInScopeWorkerPermission(sampleTicket, {
+      id: "p-think", title: "Plan", toolKind: "think",
+      choices: [{ id: "allow-once", label: "Allow once", kind: "allow_once" }],
+    })).toBe("allow-once");
+
+    // Fallback helper also auto-resolves an in-scope permission instead of hanging on a headless UI card
+    await hub.harness.commit(async (tx) => {
+      const tk = (await tx.doc(KuloStateDoc)).tickets[dPerm.json.ticket.id]!;
+      tk.status = "running";
+      delete tk.waiting;
+      tk.externalExecution = {
+        ...tk.externalExecution!,
+        runId: "r-fallback-1",
+        pendingPermissions: [{
+          id: "perm-fb-in-scope", title: "Read app.ts", toolKind: "read", locations: [j(proj2.workspaceDir, "app.ts")],
+          choices: [{ id: "allow-once", label: "Allow once", kind: "allow_once" }],
+        }],
+      };
+    }, BG);
+    runs.set("r-fallback-1", {
+      id: "r-fallback-1", taskId: dPerm.json.ticket.id, runEpoch: 1, kind: "opencode",
+      state: "waiting", text: "", events: [], permissions: [], nextSequence: 3, quiescent: false,
+    });
+    expect(await ensureExternalPermissionUserFallback(hub, {
+      ticketId: dPerm.json.ticket.id, permissionId: "perm-fb-in-scope", runEpoch: 1, conversationId: convId,
+    }, BG)).toBe(true);
+    expect(respondedPerms.some((r) => r.permissionId === "perm-fb-in-scope" && r.choiceId === "allow-once")).toBe(true);
+
+    // 4H. Deterministic prelaunch rejection clears runId and fails cleanly with real error (not "Run not found" / stuck waiting)
+    mode = "prelaunch_reject";
+    const dRej = await cli.call("kulo_dispatch", {
+      goal: "Trigger prelaunch conflict", agent: "ext-alt", read_only: true, inline_wait_ms: 0,
+    });
+    expect(dRej.isError).toBe(false);
+    const rejTid = dRej.json.ticket.id as string;
+    await waitFor(async () => {
+      const tk = (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets[rejTid];
+      return tk?.status === "failed";
+    }, 5_000);
+    const failedTk = (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[rejTid]!;
+    expect(failedTk.latestReport?.summary).toContain("Previous execution cleanup is pending");
+    expect(failedTk.latestReport?.summary).not.toContain("Run not found");
+    expect(failedTk.externalExecution?.runId).toBeUndefined();
+
+    // 4I. ACP Main Brain prompt formatting emits zero stale legacy tool names & avoids duplicate livingSummary
+    const stagedRelay = formatWorkerRelayMessage({
+      ticketId: "T-0099", title: "Edit", role: "ext-alt", acpMainBrain: true,
+      report: {
+        state: "ready", summary: "Done", at: 1,
+        overflowAsset: { id: "ov-1", name: "o.md", size: 10, totalChars: 10 },
+        attachments: [{ id: "att-1", name: "a.png", kind: "image", mimeType: "image/png", size: 10 }],
+      },
+      stagedLines: formatStagedDiffRelayLines(stagedDiffSummary, { acpMainBrain: true, ticketId: "T-0099" }),
+    });
+    for (const stale of ["kulo_inspect_staged_diff", "kulo_apply_staged_changes", "kulo_inspect_asset", "kulo_publish_asset", "kulo_steer"]) {
+      expect(stagedRelay).not.toContain(stale);
+    }
+    expect(stagedRelay).toContain('kulo_tasks(action="diff", task_id="T-0099")');
+    expect(stagedRelay).toContain('kulo_tasks(action="apply", task_id="T-0099")');
+    expect(stagedRelay).toContain('kulo_present(action="inspect_asset"');
+    expect(stagedRelay).toContain('kulo_present(action="publish_asset"');
+
+    const connMsg = formatConnectionRequestMessage('{"requestId":"r1"}', { acpMainBrain: true });
+    expect(connMsg).toContain('kulo_connections(action="decide"');
+    expect(connMsg).not.toContain("kulo_connection_decide");
+
+    const mediaMsg = formatMediaRelayMessage({
+      acpMainBrain: true,
+      jobs: [{ jobId: "j1", operationId: "op1", modelId: "m1", kind: "image", status: "completed", assetIds: ["a1"] }],
+    });
+    expect(mediaMsg).toContain('kulo_present(action="publish_asset")');
+    expect(mediaMsg).toContain('kulo_present(action="inspect_asset"');
+    expect(mediaMsg).not.toContain("kulo_publish_asset");
+    expect(mediaMsg).not.toContain("kulo_inspect_asset");
+
+    const workerRunReq = buildExternalAgentRunRequest({
+      ticket: sampleTicket, runEpoch: 1, runId: "r-ls-1", isResumingNativeSession: false,
+      materialized: [], hasConnections: false, memoryEnabled: false,
+      envCapabilities: ["external-agent-structured-dispatch-v1"],
+      livingSummary: "Unique Living Summary Marker",
+    });
+    expect(workerRunReq.prompt).toContain("Unique Living Summary Marker");
+    expect(workerRunReq.livingSummary).toBeUndefined();
   });
 });

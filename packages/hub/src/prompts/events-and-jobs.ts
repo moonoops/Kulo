@@ -37,6 +37,12 @@ export function formatWorkerRelayMessage(params: {
 }): string {
   const { ticketId, title, role, boardId, reviewTicketId, report, stagedLines = [], sources = [], uncertainReason, hasNativeSession, acpMainBrain } = params;
   const steerTool = acpMainBrain ? `kulo_tasks(action="steer", task_id="${ticketId}", text=...)` : "`kulo_steer`";
+  const inspectAssetCall = (idExpr: string, extra = "") =>
+    acpMainBrain ? `kulo_present(action="inspect_asset", asset_id=${idExpr}${extra})` : `kulo_inspect_asset(asset_id=${idExpr}${extra})`;
+  const publishAssetCall = (idExpr?: string) =>
+    acpMainBrain
+      ? (idExpr ? `kulo_present(action="publish_asset", asset_id=${idExpr})` : `kulo_present(action="publish_asset")`)
+      : (idExpr ? `kulo_publish_asset(${idExpr})` : "kulo_publish_asset");
   const attachmentItems = (report.attachments ?? []).map((a: ChatAttachment) => ({
     asset_id: a.id, name: a.name, kind: a.kind, mime_type: a.mimeType, size: a.size,
   }));
@@ -51,7 +57,7 @@ export function formatWorkerRelayMessage(params: {
     ...(report.deliverable ? [`Deliverable:\n${escapeUntrustedText(report.deliverable)}`] : []),
     ...(ov ? [
       `Overflow Handoff Report (internal review only — do NOT publish directly to the user): ${JSON.stringify({ asset_id: ov.id, name: ov.name, size: ov.size, total_chars: ov.totalChars })}`,
-      `Compare concise summaries first across proposals/reports; paginate the full handoff text on demand via kulo_inspect_asset(asset_id="${ov.id}", offset, limit). Never call kulo_publish_asset on this internal overflowAsset.`,
+      `Compare concise summaries first across proposals/reports; paginate the full handoff text on demand via ${inspectAssetCall(`"${ov.id}"`, ", offset, limit")}. Never call ${publishAssetCall()} on this internal overflowAsset.`,
     ] : []),
     ...(rv ? [
       `[READ-ONLY VIOLATION WARNING] The read-only external run modified ${rv.totalCount} path(s): ${cappedList(rv.mutatedPaths, 12)}. ${
@@ -64,7 +70,7 @@ export function formatWorkerRelayMessage(params: {
     ...(attachmentItems.length ? [
       "Staged artifacts (pending review — NOT yet published to the user):",
       JSON.stringify(attachmentItems),
-      "Metadata only proves the file exists: when comparing multiple proposals or long reports, start from concise summaries and paginate real text/image contents on demand via kulo_inspect_asset(asset_id, offset, limit) (audio may also use transcript evidence); verify against acceptance criteria before calling kulo_publish_asset(asset_id) (for user-requested phone screenshots already captured in the verified target app, non-vision main models may call kulo_publish_asset directly). Only a `published` receipt confirms delivery to chat (never directly publish internal overflowAsset); steer the Worker to revise if unverified or incomplete.",
+      `Metadata only proves the file exists: when comparing multiple proposals or long reports, start from concise summaries and paginate real text/image contents on demand via ${inspectAssetCall("asset_id", ", offset, limit")} (audio may also use transcript evidence); verify against acceptance criteria before calling ${publishAssetCall("asset_id")} (for user-requested phone screenshots already captured in the verified target app, non-vision main models may call ${publishAssetCall()} directly). Only a \`published\` receipt confirms delivery to chat (never directly publish internal overflowAsset); steer the Worker to revise if unverified or incomplete.`,
     ] : []),
     ...(report.question ? [`Blocking Question: ${escapeUntrustedText(report.question)}`] : []),
     ...(report.options?.length ? [`Worker Suggested Options: ${escapeUntrustedText(JSON.stringify(report.options))}`] : []),
@@ -84,11 +90,14 @@ export function formatStagedDiffRelayLines(stagedDiff: {
   hasChanges?: boolean; added: readonly string[]; modified: readonly string[]; deleted: readonly string[];
   emptyDirsAdded?: readonly string[]; emptyDirsDeleted?: readonly string[]; modeChanged?: readonly string[];
   sensitivePaths?: readonly string[]; conflictFiles: readonly string[]; unifiedPreview?: string;
-}): string[] {
+}, opts?: { acpMainBrain?: boolean; ticketId?: string }): string[] {
   const dirChanges = (stagedDiff.emptyDirsAdded?.length ?? 0) + (stagedDiff.emptyDirsDeleted?.length ?? 0);
   if (stagedDiff.hasChanges === false || (!stagedDiff.added.length && !stagedDiff.modified.length && !stagedDiff.deleted.length && !dirChanges)) {
     return ["Staged workspace changes: no project file modifications detected."];
   }
+  const tid = opts?.ticketId ? `task_id="${opts.ticketId}"` : "task_id=...";
+  const inspectTool = opts?.acpMainBrain ? `kulo_tasks(action="diff", ${tid})` : "kulo_inspect_staged_diff";
+  const applyTool = opts?.acpMainBrain ? `kulo_tasks(action="apply", ${tid})` : "kulo_apply_staged_changes";
   const sections: ReadonlyArray<readonly [string, readonly string[] | undefined]> = [
     ["Added", stagedDiff.added], ["Modified", stagedDiff.modified], ["Deleted", stagedDiff.deleted],
     ["Empty dirs added", stagedDiff.emptyDirsAdded], ["Empty dirs deleted", stagedDiff.emptyDirsDeleted],
@@ -97,10 +106,10 @@ export function formatStagedDiffRelayLines(stagedDiff: {
   return [
     `Staged workspace changes (not yet merged into live project): +${stagedDiff.added.length} added, ~${stagedDiff.modified.length} modified, -${stagedDiff.deleted.length} deleted${dirChanges ? `, dirs +${stagedDiff.emptyDirsAdded?.length ?? 0}/-${stagedDiff.emptyDirsDeleted?.length ?? 0}` : ""}${stagedDiff.modeChanged?.length ? `, modeChanged=${stagedDiff.modeChanged.length}` : ""}`,
     ...sections.flatMap(([label, list]) => list?.length ? [`- ${label}: ${cappedList(list)}`] : []),
-    ...(stagedDiff.sensitivePaths?.length ? [`[HIGH-SENSITIVITY PATHS] Changes touch executable mode bits, symlinks, or auto-exec repo configs (${cappedList(stagedDiff.sensitivePaths)}) — ask explicit user confirmation before calling kulo_apply_staged_changes.`] : []),
+    ...(stagedDiff.sensitivePaths?.length ? [`[HIGH-SENSITIVITY PATHS] Changes touch executable mode bits, symlinks, or auto-exec repo configs (${cappedList(stagedDiff.sensitivePaths)}) — ask explicit user confirmation before calling ${applyTool}.`] : []),
     ...(stagedDiff.conflictFiles.length ? [`WARNING — concurrent live-workspace conflicts in: ${stagedDiff.conflictFiles.join(", ")} (ask user confirmation before merging)`] : []),
     ...(stagedDiff.unifiedPreview ? ["Diff Preview:", stagedDiff.unifiedPreview.slice(0, 6000)] : []),
-    "Inspect full file diffs with kulo_inspect_staged_diff if needed; call kulo_apply_staged_changes when in-scope, sensitivity-free, and conflict-free, or ask the user first on out-of-scope edits, unexpected deletions, [HIGH-SENSITIVITY PATHS], or conflictFiles (or steer the Worker to revise in place).",
+    `Inspect full file diffs with ${inspectTool} if needed; call ${applyTool} when in-scope, sensitivity-free, and conflict-free, or ask the user first on out-of-scope edits, unexpected deletions, [HIGH-SENSITIVITY PATHS], or conflictFiles (or steer the Worker to revise in place).`,
   ];
 }
 
@@ -218,10 +227,10 @@ export const formatUserTaskInstructionMessage = (params: { title: string; ticket
     : "请结合用户说明调用 kulo_host_action_decide(approve/deny) 或 kulo_steer 处理。",
 ].join("\n");
 
-export const formatConnectionRequestMessage = (payloadJson: string): string => [
+export const formatConnectionRequestMessage = (payloadJson: string, opts?: { acpMainBrain?: boolean }): string => [
   "[KULO_CONNECTION_REQUEST]",
   escapeUntrustedText(payloadJson),
-  "Worker is waiting for connection access. Verify whether the requested connection and purpose match the user's authorized task: call kulo_connection_decide to approve/reject within scope, or ask the user first if out of scope (never ask the user for plaintext credentials).",
+  `Worker is waiting for connection access. Verify whether the requested connection and purpose match the user's authorized task: call ${opts?.acpMainBrain ? 'kulo_connections(action="decide", request_id=..., decision="approve"|"reject")' : "kulo_connection_decide"} to approve/reject within scope, or ask the user first if out of scope (never ask the user for plaintext credentials).`,
 ].join("\n");
 
 export interface MediaRelayPromptItem {
@@ -234,8 +243,12 @@ export interface MediaRelayActiveSibling {
 }
 
 export function formatMediaRelayMessage(params: {
-  jobs: readonly MediaRelayPromptItem[]; stillActive?: readonly MediaRelayActiveSibling[];
+  jobs: readonly MediaRelayPromptItem[]; stillActive?: readonly MediaRelayActiveSibling[]; acpMainBrain?: boolean;
 }): string {
+  const publishName = params.acpMainBrain ? 'kulo_present(action="publish_asset")' : "kulo_publish_asset";
+  const inspectName = params.acpMainBrain ? 'kulo_present(action="inspect_asset")' : "kulo_inspect_asset";
+  const inspectCall = params.acpMainBrain ? 'kulo_present(action="inspect_asset", asset_id=...)' : "kulo_inspect_asset(asset_id)";
+  const mediaJobCall = params.acpMainBrain ? 'kulo_present(action="media_status", job_id=...)' : "kulo_media_job(job_id=...)";
   const labelFor = (item: { capabilityName?: string; modelId: string }) => {
     const name = item.capabilityName?.trim(), model = item.modelId.trim();
     return escapeUntrustedText(name && name !== model ? `${name} (${model})` : name || model || "media");
@@ -259,11 +272,11 @@ export function formatMediaRelayMessage(params: {
     ...activeLines,
     "",
     "Instructions:",
-    "- Completed assets above are ALREADY published to this chat; do NOT call kulo_publish_asset to re-send them and do NOT regenerate.",
+    `- Completed assets above are ALREADY published to this chat; do NOT call ${publishName} to re-send them and do NOT regenerate.`,
     "- If multiple jobs were run, any job failed/needs_user/needs_reconciliation, any sibling job is still running, or you promised to report/compare/follow up, reply concisely in the active conversation language with the verified outcome per item and any needed next step (omit internal job/asset IDs unless asked).",
     "- Only if this was a single succeeded generation whose published asset already fully answers the user's request with no commentary or follow-up needed, AND you called NO tools in this turn, you may reply with exact token [COORDINATOR_OK] only.",
-    "- If you call kulo_inspect_asset or any other tool in this turn, you MUST follow up with a concise user-facing response and MUST NOT reply with [COORDINATOR_OK].",
-    "- Call kulo_inspect_asset(asset_id) only when visual verification is actually needed; never treat asset metadata alone as visual inspection.",
-    "- For failed / needs_user / needs_reconciliation jobs, never automatically resubmit a new paid generation under a new operation_id; explain the issue or use kulo_media_job(job_id=...) only when appropriate.",
+    `- If you call ${inspectName} or any other tool in this turn, you MUST follow up with a concise user-facing response and MUST NOT reply with [COORDINATOR_OK].`,
+    `- Call ${inspectCall} only when visual verification is actually needed; never treat asset metadata alone as visual inspection.`,
+    `- For failed / needs_user / needs_reconciliation jobs, never automatically resubmit a new paid generation under a new operation_id; explain the issue or use ${mediaJobCall} only when appropriate.`,
   ].join("\n");
 }

@@ -689,6 +689,18 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         if ((tk.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== convId) throw new Error("该任务不属于当前会话。");
         return ticketInspection.inspectWorker(taskId, ctx);
       },
+      inspectStagedDiff: async (convId, taskId, filePath, ctx = BG) => {
+        const tk = (await harness.snapshot(KuloStateDoc, ctx))?.tickets?.[taskId];
+        if (!tk) throw new Error(`未找到任务 ${taskId}。`);
+        if ((tk.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== convId) throw new Error("该任务不属于当前会话。");
+        return stagedApply.inspectStagedDiff(taskId, filePath, ctx);
+      },
+      applyStagedChanges: async (inp, src, ctx = BG) => {
+        const tk = (await harness.snapshot(KuloStateDoc, ctx))?.tickets?.[inp.ticketId];
+        if (!tk) throw new Error(`未找到任务 ${inp.ticketId}。`);
+        if ((tk.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== src.conversationId) throw new Error("该任务不属于当前会话。");
+        return stagedApply.applyStagedChangesFromTool(inp, src, ctx);
+      },
       handleExternalPermission: async (inp, src, ctx = BG) => {
         const tk = (await harness.snapshot(KuloStateDoc, ctx))?.tickets?.[inp.ticketId];
         if (!tk) throw new Error(`未找到任务 ${inp.ticketId}。`);

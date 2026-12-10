@@ -28,8 +28,8 @@ import type { ExternalAgentService } from "../packages/env/src/external-agents.j
 import { AgentConfigurationDoc, KuloAgentConfiguration } from "../packages/hub/src/agent-configuration.js";
 import {
   AgentRoutingError, assertAgentDefaultScopes as assertScopes, assertAgentDispatchAvailable as avail,
-  extractAgentDispatchIntent as ext, normalizeAgentDispatchPolicy as normPol, resolveAgentDispatch as res,
-  resolveRoleOrDirectClient,
+  extractAgentDispatchIntent as ext, inferAgentTaskKind, normalizeAgentDispatchPolicy as normPol,
+  resolveAgentDispatch as res, resolveRequestedAgentId, resolveRoleOrDirectClient,
 } from "../packages/hub/src/agent-routing.js";
 import { ActiveComputerHandoffTracker, buildComputerHandoffCard, formatComputerHandoffResumePrompt as fmtHo } from "../packages/hub/src/action-confirmations.js";
 import {
@@ -461,7 +461,23 @@ describe("Agent Routing Intent, Resolution & Config", () => {
     const multiC = { ...clients, "codex:office": mkCli("codex:office", "codex", "office") };
     thr(() => rc("让 Codex 修", multiC), /多个已配置/);
     eq(ext("让办公室电脑上的 Codex 修", builtins, devs, multiC)?.targets[0]?.agentId, "client:codex:office");
-    rErr({ roles: builtins, externalClients: clients, requestedRole: "client:codex:mac" }, /仅在用户显式指定/);
+    // 0.2.0: explicit connected external client (client:<id>, raw id, display name, or kind) always wins over defaults
+    mo(r({ roles: builtins, externalClients: clients, requestedRole: "client:codex:mac" }), { role: "client:codex:mac", source: "orchestrator" });
+    mo(r({ roles: builtins, externalClients: clients, requestedRole: "codex:mac" }), { role: "client:codex:mac", source: "orchestrator" });
+    mo(r({ roles: builtins, externalClients: clients, requestedRole: "Kimi Code" }), { role: "client:acp:mac:kimi-code", source: "orchestrator" });
+    const withDefault = { ...builtins, "claude-def": extRole("claude-def", "claude-code", pol(["coding"])) };
+    mo(r({ roles: withDefault, externalClients: clients, requestedRole: "codex:mac" }), { role: "client:codex:mac", source: "orchestrator" });
+    const twoRoles = { ...withDefault, "codex-alt": extRole("codex-alt", "codex") };
+    mo(r({ roles: twoRoles, externalClients: clients, requestedRole: "codex-alt" }), { role: "codex-alt", source: "orchestrator" });
+    rErr({ roles: withDefault }, /任务类型/);
+    eq(resolveRequestedAgentId("codex:mac", { ...builtins, "codex-bound": extRole("codex-bound", "codex", { externalClientId: "codex:mac" }) }, clients), "codex-bound");
+    thr(() => resolveRequestedAgentId("codex", builtins, multiC), /多个已配置/);
+    eq(inferAgentTaskKind("Implement pagination helper in src/api.ts"), "coding");
+    eq(inferAgentTaskKind("Debug crash exception in worker startup"), "debugging");
+    eq(inferAgentTaskKind("Code review PR #42"), "review");
+    eq(inferAgentTaskKind("Research SQLite WAL tuning"), "research");
+    eq(inferAgentTaskKind("Check disk usage", true), "research");
+    eq(inferAgentTaskKind("Update configuration file", false), "coding");
   });
 
   it("adapts opaque call IDs, replays once, validates IDs", async () => {

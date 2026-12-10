@@ -3,7 +3,7 @@ import {
   InboxDoc, LiveDoc, ROOT_CONVERSATION_ID, defineDoc,
   type ConversationId, type Harness, type JsonObject, type SessionDocToken, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
-import { escapeUntrustedText, redactSensitiveText, type ChatAttachment, type MediaJob, type MediaJobSource, type TicketRecord } from "@kulo/protocol";
+import { escapeUntrustedText, isMainBrainProviderId, redactSensitiveText, type ChatAttachment, type MediaJob, type MediaJobSource, type TicketRecord } from "@kulo/protocol";
 import { kset, sha256, vals } from "./capability-helpers.js";
 import type { KuloCapabilities } from "./capabilities.js";
 import { submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
@@ -16,6 +16,7 @@ import type { KuloProjects } from "./projects.js";
 import { formatMediaRelayMessage, type MediaRelayActiveSibling } from "./prompts/events-and-jobs.js";
 import type { SettingsAssistant } from "./settings-assistant.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, parseSettingsTopicConversationId, settingsTopicId, type SettingsAssistantState } from "./settings-doc.js";
+import { KuloSettingsDoc } from "./settings.js";
 import {
   KuloStateDoc, MediaRelayEntry, WorkerRelayEntry, applyTopicPreview, isOrchestratorConversation,
   isTicketUnfinished, resolveTicketExecutionScope, summarizeTopicPreview, type KuloDurableState, type MediaRelayJobSummary,
@@ -116,6 +117,7 @@ export const collectActiveDirectSiblings = (allJobs: readonly MediaJobFlightReco
 export function buildMediaRelayBatch(p: {
   convKey: string; queue: readonly PendingMediaRelayRef[]; jobsById: Readonly<Record<string, MediaJobFlightRecord | undefined>>;
   activeSiblings: readonly MediaJobFlightRecord[]; capabilityNames: ReadonlyMap<string, string>; redact: (text: string) => string;
+  acpMainBrain?: boolean;
 }) {
   const sorted = [...p.queue].sort((a, b) => a.settledAt - b.settledAt || a.eventKey.localeCompare(b.eventKey));
   const summaries: MediaRelayJobSummary[] = sorted.map((ref) => {
@@ -136,7 +138,7 @@ export function buildMediaRelayBatch(p: {
   const batchKey = sha256(JSON.stringify(sorted.map((i) => i.eventKey))).slice(0, 24);
   return {
     sorted, batchKey, requestId: `kulo:media-relay:${p.convKey}:${batchKey}`,
-    content: formatMediaRelayMessage({ jobs: summaries, stillActive }), summaries,
+    content: formatMediaRelayMessage({ jobs: summaries, stillActive, acpMainBrain: p.acpMainBrain }), summaries,
     failedSummaries: summaries.filter((i) => i.status !== "completed"),
   };
 }
@@ -497,7 +499,8 @@ export class HubMediaDelivery {
       if (activeSiblings.some((c) => queuedKinds.has(c.kind)) && elapsed < this.#batchMs) {
         return { action: "defer", delayMs: Math.max(50, this.#batchMs - elapsed), count: queue.length };
       }
-      const batch = buildMediaRelayBatch({ convKey: key, queue, jobsById: jobsDoc.jobs, activeSiblings, capabilityNames, redact });
+      const acpMainBrain = isMainBrainProviderId((await tx.doc(KuloSettingsDoc)).model?.mainBrain?.provider);
+      const batch = buildMediaRelayBatch({ convKey: key, queue, jobsById: jobsDoc.jobs, activeSiblings, capabilityNames, redact, acpMainBrain });
       await injectEventToolsInTx(tx, cid as ConversationId, ["kulo_inspect_asset", "kulo_media_job"]);
       const submitted = await submitAutomaticChatInputWithMeta(tx, recipient, {
         type: "input", whenBusy: "followUp", requestId: batch.requestId, content: batch.content,

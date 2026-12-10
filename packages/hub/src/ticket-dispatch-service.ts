@@ -135,6 +135,12 @@ export class TicketDispatchService {
     const lang = cfg.presentation.language;
     const st0 = await d.harness.snapshot(S.KuloStateDoc, ctx);
     const modelDispatch = TD.isModelDispatch(p);
+    if (modelDispatch && !nonEmpty(p.projectId) && nonEmpty(p.workspaceDir)) {
+      p = TD.bindWorkspaceDirToProject(p, await d.projects.list(ctx), {
+        canonicalizeLocal: canonicalExecutionPath,
+        isLocalEnv: (id) => d.envManager.isLocalEnv(id),
+      });
+    }
     const selInput = p.sourceRequestId ? inputs.find((i) => chatRoutingData(i).requestId === p.sourceRequestId) : inputs[0];
     if (p.sourceRequestId && (!modelDispatch || !selInput)) fail(409, "source_message_unavailable", "请使用当前待处理消息的 requestId 指定任务来源。");
     const dispatchSource: TD.DispatchSourceContext = modelDispatch
@@ -182,7 +188,7 @@ export class TicketDispatchService {
     if (originTopic?.deletedAt) fail(404, "topic_deleted", "会话已删除。");
     const sender = originTopic ? { ...rawSender, targetDeviceId: reconcileTopicRoutingTarget(rawSender.targetDeviceId, originTopic.targetDeviceId, true) } : rawSender;
     if (sender.source && dispatchSource.continuing && Object.values(st0?.tickets ?? {}).some((t) => t.originTopicId === originTopicId && !t.parentTicketId && !["stopped", "closed"].includes(t.status))) {
-      fail(409, "continue_existing_ticket", "请使用 kulo_steer 继续所指的原工单，沿用其执行设备和任务范围。");
+      fail(409, "continue_existing_ticket", "请推进（steer）所指的原工单继续执行（主脑：kulo_tasks(action='steer')），沿用其执行设备和任务范围。");
     }
     if (p.workspaceMode !== undefined && !["staged", "direct", "read_only"].includes(p.workspaceMode)) fail(400, "invalid_workspace_mode", "工作区隔离模式无效。");
     const hubTrust = d.envManager.getExecutionTrustMode() ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
@@ -239,8 +245,14 @@ export class TicketDispatchService {
     const targetIsLocal = isLocal(targetEnvId) || targetEnvId === "local";
     if (proj && proposedEnv && proposedEnv !== proj.deviceId) fail(400, "project_binding_conflict", "执行设备必须与项目所属设备一致。");
     const pathApi = proj?.platform === "win32" || TD.isWinPath(proj?.workspaceDir ?? "") ? path.win32 : path.posix;
-    if (proj && nonEmpty(p.workspaceDir) && pathApi.normalize(p.workspaceDir!.trim()) !== pathApi.normalize(proj.workspaceDir)) {
-      fail(400, "project_binding_conflict", "工作目录必须与项目授权目录一致。");
+    if (proj && nonEmpty(p.workspaceDir)) {
+      const projRoot = pathApi.resolve(proj.workspaceDir);
+      const reqWs = pathApi.resolve(p.workspaceDir!.trim());
+      const reqWsCanon = targetIsLocal ? pathApi.resolve(canonicalExecutionPath(reqWs)) : reqWs;
+      const inProj = modelDispatch
+        ? (TD.isInsideDir(pathApi, projRoot, reqWs) || TD.isInsideDir(pathApi, projRoot, reqWsCanon))
+        : (reqWs === projRoot || reqWsCanon === projRoot);
+      if (!inProj) fail(400, "project_binding_conflict", "工作目录必须与项目授权目录一致。");
     }
     const targetDesc = getEnv(targetEnvId);
     const targetTrust = P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: targetDesc, isLocal: targetIsLocal });
@@ -321,6 +333,11 @@ export class TicketDispatchService {
     });
     const inferred = !proj && !nonEmpty(p.workspaceDir) && !isAndroid ? inferWs() : undefined;
     const reqDir = nonEmpty(p.workspaceDir) || (inferred && inferred.kind !== "default" ? inferred.dir : undefined);
+    if (!proj && modelDispatch && nonEmpty(p.workspaceDir) && !isAndroid) {
+      TD.assertModelWorkspaceDirAllowed(p.workspaceDir!, cleanRoot, {
+        isReadOnly, canonicalize: isLocal(targetEnvId) ? canonicalExecutionPath : undefined,
+      });
+    }
     if (!proj && reqDir) {
       const probe = { envId: targetEnvId, workspaceDir: isLocal(targetEnvId) ? canonicalExecutionPath(reqDir) : reqDir } as P.TicketRecord;
       const overlap = (await d.projects.list(ctx)).find((pr) => S.ticketsShareWriteScope(probe, { envId: pr.deviceId, workspaceDir: pr.workspaceDir } as P.TicketRecord));
@@ -364,7 +381,7 @@ export class TicketDispatchService {
       const curRouting = AR.resolveAgentDispatch({
         roles: TD.stripExternalDispatchPolicy(settings.roles, Boolean(androidDeviceIds.length || isAndroid)),
         externalClients: settings.externalClients, language: settings.presentation.language, ...dispatchSource,
-        requestedRole: p.role, taskKind: p.taskKind, workspaceMode: p.workspaceMode, projectId: proj?.id, envId: routingEnv, trustedManual: TD.isTrustedManualDispatch(p),
+        requestedRole: plan.resolvedRequestedRole ?? p.role, taskKind: p.taskKind, workspaceMode: p.workspaceMode, projectId: proj?.id, envId: routingEnv, trustedManual: TD.isTrustedManualDispatch(p),
         mainBrain: settings.model.mainBrain, onlineEnvIds: liveOnlineIds,
       });
       const curRole = AR.resolveRoleOrDirectClient(roleId, settings.roles, settings.externalClients, settings.presentation.language);
@@ -442,7 +459,9 @@ export class TicketDispatchService {
         workerEffectiveMode: effExecMode, isReadOnly, targetEnvId,
         candidate: bReq.candidate, hasSameTurnBrowserCall: bReq.hasSameTurnBrowserCall, hasImmediateWorkerSlot: hasSlot,
       }) : undefined;
-      const eligibleInline = false;
+      const allowExternalInline = Boolean(normTurn);
+      const eligibleInline = modelDispatch && (allowExternalInline || !extBind) && waitMs > 0 && executeAt === undefined && !recGuard && !p.parentTicketId
+        && hasSlot && TD.areTicketDevicesOnline(candWrite, getEnv) && !writeConflict;
       const txReview = nonEmpty(p.reviewTicketId) ? TD.validateReviewTargetTicket(st, projsDoc, curSet, originConvId, p.reviewTicketId!) : undefined;
       const boardId = attachDispatchedTicketToBoardInTx(
         st, projsDoc, curSet,
@@ -614,7 +633,7 @@ export class TicketDispatchService {
     });
     const initSt = await d.harness.snapshot(S.KuloStateDoc, ctx);
     const initT = initSt?.tickets[card.id];
-    const waitMs = initT?.externalExecution ? 0 : clampWaitMs(params.inlineWaitMs, d.inlineDispatchWaitMs);
+    const waitMs = initT?.externalExecution && !params.originTurn ? 0 : clampWaitMs(params.inlineWaitMs, d.inlineDispatchWaitMs);
     if (initT?.deliveryClaim === "claimed_inline" && initT.inlineResult) {
       return { ticket: view(initT), inlineDelivery: cloneDurable(initT.inlineResult), ...browserMeta };
     }

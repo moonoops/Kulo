@@ -23,6 +23,7 @@ import { SettingsAssistantDoc, isActiveSettingsConversation } from "../settings-
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished } from "../state.js";
 import { formatTaskBoardWorkerContext, readTaskBoard, searchTaskBoards, writeTaskBoardInTx } from "../task-boards.js";
 import { collectReviewPackAssets, formatReviewPromptSection, writeReviewPackToScratchEnv } from "../ticket-inspection.js";
+import { evaluateInScopeWorkerPermission } from "../ticket-dispatch.js";
 import { admitTicketStopInTx, canDirectStopTicket, finalizeTicketStop, resolveDirectStopCardTarget, type AdmittedTicketStop } from "../ticket-stop.js";
 import { injectEventToolsInTx } from "../tool-surface.js";
 import type { AndroidToolScope } from "../tools-android.js";
@@ -40,6 +41,7 @@ const MANUAL_TOOLS: Record<string, readonly string[]> = {
 };
 
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+const isAcpMainBrain = (rt: HubRuntime) => P.isMainBrainProviderId(rt._rt.settingsStore.get().model?.mainBrain?.provider);
 const warnSkip = (label: string, err: unknown) => console.warn(`[KuloConfirmation] ${label}`, err instanceof Error ? err.message : String(err));
 const injectTools = (rt: HubRuntime, cid: number, tools: string[]) => rt.harness.commit((tx) => injectEventToolsInTx(tx, cid, tools), BG);
 
@@ -186,9 +188,10 @@ export async function handleExternalAgentPermission(
     }
   }, ctx);
   await rt._broadcastTickets(ctx);
+  const decideTool = isAcpMainBrain(rt) ? "kulo_tasks(action='approve_permission', mode='decide')" : "kulo_external_permission(mode='decide')";
   return {
     status: "awaiting_user_confirmation", cardId: c.cardId, requestId: c.id, ticketId, runEpoch, permissionId,
-    message: "已向用户展示外部智能体权限确认卡片（含选项与手动输入），对话不阻塞；若用户直接在聊天中回复，可再次调用 kulo_external_permission(mode='decide') 立即生效并自动收口卡片。",
+    message: `已向用户展示外部智能体权限确认卡片（含选项与手动输入），对话不阻塞；若用户直接在聊天中回复，可再次调用 ${decideTool} 立即生效并自动收口卡片。`,
   };
 }
 
@@ -200,10 +203,18 @@ export async function ensureExternalPermissionUserFallback(
   if (rt._rt.closed) return false;
   const st = await rt.harness.snapshot(KuloStateDoc, ctx), tk = st?.tickets[inp.ticketId], exec = tk?.externalExecution;
   if (!tk || !exec?.runId || tk.status !== "running" || tk.waiting || tk.runEpoch !== inp.runEpoch) return false;
-  if (!exec.pendingPermissions?.some((p) => p.id === inp.permissionId && p.choices.length > 0)) return false;
+  const pending = exec.pendingPermissions?.find((p) => p.id === inp.permissionId && p.choices.length > 0);
+  if (!pending) return false;
   const fp = AC.externalPermissionFingerprint(inp.ticketId, inp.runEpoch, inp.permissionId);
   const existing = await rt.actionConfirmations.lookup(inp.conversationId, "external_permission", fp, ctx);
   if (existing?.executed || existing?.cardId) return false;
+  const autoChoice = evaluateInScopeWorkerPermission(tk, pending);
+  if (autoChoice) {
+    try {
+      await rt.respondExternalAgentPermission(inp.ticketId, inp.permissionId, autoChoice, inp.runEpoch, ctx);
+      return true;
+    } catch { /* fall through to confirmation card */ }
+  }
   await handleExternalAgentPermission(
     rt,
     { ticketId: inp.ticketId, permissionId: inp.permissionId, runEpoch: inp.runEpoch, mode: "ask_user", reason: inp.reason ?? "主脑未能自动裁决该外部客户端权限申请，请直接确认。" },
@@ -244,9 +255,12 @@ export async function askUserForTicket(
     live.updatedAt = now;
   }, ctx);
   await rt._broadcastTickets(ctx);
+  const acp = isAcpMainBrain(rt);
+  const steerName = acp ? "kulo_tasks(action='steer')" : "kulo_steer";
+  const stopName = acp ? "kulo_tasks(action='stop')" : "kulo_stop";
   return {
     status: "awaiting_user_decision", ticketId: tk.id, ...compact({ cardId, requestId }), question, options,
-    message: "已向用户发起任务决策确认（支持按钮选择、手动输入或在聊天中直接回复，对话不阻塞；若用户在聊天中回复继续方案，调用 kulo_steer 即可恢复任务并自动收口卡片；若用户明确取消、暂不授权或要求结束任务，请直接调用 kulo_stop，系统会直接停止任务并自动收口卡片，切勿用 kulo_steer 让 Worker 自行结束）。",
+    message: `已向用户发起任务决策确认（支持按钮选择、手动输入或在聊天中直接回复，对话不阻塞；若用户在聊天中回复继续方案，调用 ${steerName} 即可恢复任务并自动收口卡片；若用户明确取消、暂不授权或要求结束任务，请直接调用 ${stopName}，系统会直接停止任务并自动收口卡片，切勿用 ${steerName} 让 Worker 自行结束）。`,
   };
 }
 

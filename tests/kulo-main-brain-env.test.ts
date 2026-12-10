@@ -940,9 +940,11 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
       activeExternalClients: { [codexC.id]: codexC }, getEnvDescriptor: getEnv,
       isLocalEnv: (id: string) => id === "local", pickDefaultWorkerEnvId: () => "local",};
 
-    thr(() => resolveDispatchAgentAndEnv({ ...planArgs,
+    const directPlan = resolveDispatchAgentAndEnv({ ...planArgs,
       params: { ...baseP, originTurn: { conversationId: 1, inputEntryIds: [10] } },
-      modelDispatch: true, sender }), /仅在用户显式指定时直接调用/);
+      modelDispatch: true, sender });
+    eq([directPlan.routing, directPlan.routingEnv],
+      [expect.objectContaining({ role: directId, source: "orchestrator" }), "local"]);
     const manual = resolveDispatchAgentAndEnv({ ...planArgs, params: baseP,
       modelDispatch: false, sender: { ...sender, text: undefined } });
     eq([manual.routing, manual.routingEnv],
@@ -993,8 +995,9 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
     const conv = hub.rootConversation;
     const cid = Number(conv.id);
     const e1 = await appendU(conv, "check build log", "ri-1");
-    await rejC(dMod("uninv", cid, [e1], { role: directId }),
-      "direct_client_explicit_only");
+    const modDir = await dMod("uninv", cid, [e1], { role: directId });
+    eq([modDir.ticket.role, (await snapSt(hub))?.tickets[modDir.ticket.id]?.agentAssignment?.source],
+      [directId, "orchestrator"]);
     const manDir = await dMan("man-dir", cid, { role: directId });
     eq([manDir.role, (await snapSt(hub))?.tickets[manDir.id]?.agentAssignment?.source],
       [directId, "manual"]);

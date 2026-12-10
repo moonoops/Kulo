@@ -29,7 +29,7 @@ import { spillOversizedReport } from "./report-overflow.js";
 import { RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
 import { applyCapDefer, type createWorkerTicketTask } from "./scheduler.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
-import { resolveEffectiveIdentityDir } from "./settings.js";
+import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import * as S from "./state.js";
 import { bumpModelEscalationEpoch, cloneDurable, discardStagedMetadataInTx, isTicketClosed, sha256Hex, stagedInfoOf } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
@@ -195,12 +195,15 @@ export class TicketReconciler {
     const origin = await harness.conversation(TD.originConvIdOf(t), BG);
     if (!origin) return;
     const payload = JSON.stringify({ requestId: req.id, ticketId, connectionId: req.connectionId, reason: req.reason });
-    const submitted = await harness.commit((tx) => TD.submitOriginEventInTx(tx, origin, {
-      content: connectionManager.redact(formatConnectionRequestMessage(payload)),
-      requestId: `kulo:connection-request:${req.id}`, entryKind: S.CoordinatorEventEntry.kind,
-      entryData: { eventKind: "connection_request", requestId: req.id, ticketId, connectionId: req.connectionId, createdAt: Date.now() },
-      eventTools: ["kulo_connections", "kulo_connection_decide", "kulo_connection_grant"],
-    }), BG);
+    const submitted = await harness.commit(async (tx) => {
+      const acpMainBrain = P.isMainBrainProviderId((await tx.doc(KuloSettingsDoc)).model?.mainBrain?.provider);
+      return TD.submitOriginEventInTx(tx, origin, {
+        content: connectionManager.redact(formatConnectionRequestMessage(payload, { acpMainBrain })),
+        requestId: `kulo:connection-request:${req.id}`, entryKind: S.CoordinatorEventEntry.kind,
+        entryData: { eventKind: "connection_request", requestId: req.id, ticketId, connectionId: req.connectionId, createdAt: Date.now() },
+        eventTools: ["kulo_connections", "kulo_connection_decide", "kulo_connection_grant"],
+      });
+    }, BG);
     if (submitted?.acpRelay && ports.onAcpMainBrainRelay) {
       await ports.ensureTopicWatchedByConversation(Number(origin.id), BG).catch(() => {});
       await Promise.resolve(ports.onAcpMainBrainRelay(submitted.acpRelay, BG)).catch(() => {});

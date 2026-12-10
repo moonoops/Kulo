@@ -443,6 +443,6 @@ export function buildExternalAgentRunRequest(params: {
     browserPoolEnabled: params.browserPoolEnabled,
     desktopEnabled: params.desktopEnabled,
     androidAvailable: params.androidAvailable,
-    livingSummary: cleanLivingSummary,
+    livingSummary: params.isResumingNativeSession ? cleanLivingSummary : undefined,
   });
 }

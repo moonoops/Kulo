@@ -10,6 +10,7 @@ import { KULO_GATEWAY_PROVIDER_ID, resolveModelThinkingSelection } from "./model
 import { assertProjectBinding, KuloProjectsDoc } from "./projects.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
 import * as S from "./state.js";
+import { KuloSettingsDoc } from "./settings.js";
 import { cloneDurable, isTicketClosed, resolveTicketExecMode, resolveWorkerEffectiveModel, sha256Hex, stagedInfoOf, type WorkerModelSelection } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
 import type { TicketReconciler } from "./ticket-reconciler.js";
@@ -406,9 +407,12 @@ export class TicketStagedApplyService {
         paths: params.paths?.length ? [...params.paths] : undefined, allowConflicts: Boolean(params.allowConflicts), sensitivePaths, conflictFiles,
       }),
     }), ctx);
+    const applyToolName = P.isMainBrainProviderId((await d.harness.snapshot(KuloSettingsDoc, ctx))?.model?.mainBrain?.provider)
+      ? "kulo_tasks(action='apply')"
+      : "kulo_apply_staged_changes";
     return {
       status: "awaiting_user_confirmation", cardId: confirmation.cardId, requestId: confirmation.id, ticketId: t.id, sensitivePaths, conflictFiles,
-      message: "已向用户展示合并确认卡片（含允许/拒绝/手动输入），对话不阻塞；若用户直接在聊天中同意，你可以直接调用 kulo_apply_staged_changes 完成合并并自动收口卡片。",
+      message: `已向用户展示合并确认卡片（含允许/拒绝/手动输入），对话不阻塞；若用户直接在聊天中同意，你可以直接调用 ${applyToolName} 完成合并并自动收口卡片。`,
     };
   }
 

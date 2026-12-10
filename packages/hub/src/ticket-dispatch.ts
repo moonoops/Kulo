@@ -45,6 +45,10 @@ export const MAX_ORIGIN_TURN_INPUT_ENTRY_IDS = 64;
 const EVIDENCE_TOOLS = new Set(["read", "edit"]);
 const REVIEWABLE = new Set(["ready", "failed", "waiting"]);
 const PRIVATE_SEG = /(?:^|[\\/])(?:\.kulo-state|\.kulo-env|\.secure)(?:[\\/]|$)/i;
+const PROTECTED_WS_SEG = /(?:^|[\\/])(?:\.kulo-state|\.kulo-env|\.secure|\.ssh|\.gnupg|\.aws|\.kube|\.hermes|\.openclaw|\.claude|\.codex|\.gemini|\.opencode|\.dsh|Library[\\/]Keychains)(?:[\\/]|$)|^(?:\/(?:etc|System|private\/etc|proc|sys|dev|boot)(?:\/|$))/i;
+const SENSITIVE_READ_SEG = /(?:^|[\\/])(?:\.env(?:\.|$)|credentials\.json$)/i;
+const SENSITIVE_WRITE_SEG = /(?:^|[\\/])(?:\.git(?:[\\/]|$)|\.env(?:\.|$)|credentials\.json$|\.bashrc$|\.zshrc$|\.profile$|\.bash_profile$|\.zprofile$|\.github[\\/]workflows(?:[\\/]|$))/i;
+const EPHEMERAL_TABLE_RE = /(?:^|\/)table\/[A-Za-z0-9_-]+(?:-[a-z0-9-]{1,28})?$/i;
 const POSIX_SYS = new Set(["etc", "usr", "bin", "sbin", "lib", "lib64", "proc", "sys", "dev", "boot", "var", "root", "tmp", "private", "System", "Library"]);
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const BAD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -300,6 +304,147 @@ export function validateReviewTargetTicket(
 export function isInsideDir(api: typeof path.posix | typeof path.win32, root: string, c: string) {
   const rel = api.relative(root, c);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${api.sep}`) && !api.isAbsolute(rel));
+}
+
+export function validateWorkspaceDirSyntax(rawDir: string): { api: typeof path.posix | typeof path.win32; resolved: string } {
+  const raw = rawDir.trim();
+  if (!raw || raw.length > 4096 || /[\u0000-\u001f]/.test(raw) || raw.startsWith("~") || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(raw)) {
+    failProject(400, "invalid_workspace_dir", "工作目录路径无效。");
+  }
+  const api = pathApiFor(raw);
+  if (!api.isAbsolute(raw)) failProject(400, "invalid_workspace_dir", "工作目录必须是绝对路径。");
+  const resolved = api.resolve(raw);
+  if (resolved === api.parse(resolved).root || PROTECTED_WS_SEG.test(resolved)) {
+    failProject(403, "workspace_dir_protected", "工作目录指向系统根目录或受保护敏感目录，已拒绝。");
+  }
+  return { api, resolved };
+}
+
+export function bindWorkspaceDirToProject(
+  p: DispatchTicketInput,
+  projects: readonly P.ProjectRecord[],
+  opts: { canonicalizeLocal?: (dir: string) => string; isLocalEnv?: (envId: string) => boolean } = {},
+): DispatchTicketInput {
+  const raw = nonEmpty(p.workspaceDir);
+  if (!raw || nonEmpty(p.projectId)) return p;
+  const { resolved } = validateWorkspaceDirSyntax(raw);
+  const reqEnv = nonEmpty(p.envId);
+  let best: { proj: P.ProjectRecord; projRoot: string; rel: string } | undefined;
+  for (const proj of projects) {
+    if (proj.deletedAt || (reqEnv && proj.deviceId !== reqEnv)) continue;
+    const pApi = pathApiFor(proj.workspaceDir);
+    const projRoot = pApi.resolve(proj.workspaceDir);
+    const cands = [resolved];
+    if (opts.canonicalizeLocal && opts.isLocalEnv?.(proj.deviceId)) {
+      try {
+        const canon = pApi.resolve(opts.canonicalizeLocal(resolved));
+        if (canon !== resolved) cands.push(canon);
+      } catch { /* ignore */ }
+    }
+    const hit = cands.find((c) => isInsideDir(pApi, projRoot, c));
+    if (!hit) continue;
+    if (!best || projRoot.length > best.projRoot.length) {
+      best = { proj, projRoot, rel: pApi.relative(projRoot, hit) };
+    }
+  }
+  if (!best) return p;
+  const nextScope = best.rel && !p.scope.includes(best.rel) ? `${p.scope.trim()} (subdir: ${best.rel})` : p.scope;
+  return {
+    ...p,
+    projectId: best.proj.id,
+    envId: reqEnv ?? best.proj.deviceId,
+    workspaceDir: best.proj.workspaceDir,
+    scope: nextScope,
+  };
+}
+
+export function assertModelWorkspaceDirAllowed(
+  rawDir: string,
+  envRootDir: string,
+  opts: { isReadOnly?: boolean; canonicalize?: (dir: string) => string } = {},
+): void {
+  const { api, resolved } = validateWorkspaceDirSyntax(rawDir);
+  if (!envRootDir?.trim()) {
+    failProject(403, "workspace_dir_unauthorized", "工作目录不在已授权项目或目标设备工作区根目录内，请先授权为项目或使用已授权项目目录。");
+  }
+  const norm = (d: string) => {
+    const r = api.resolve(d);
+    if (!opts.canonicalize) return r;
+    try { return api.resolve(opts.canonicalize(r)); } catch { return r; }
+  };
+  const cand = norm(resolved), root = norm(envRootDir);
+  if (!isInsideDir(api, root, cand) || (!opts.isReadOnly && cand === root)) {
+    failProject(403, "workspace_dir_unauthorized", "工作目录不在已授权项目或目标设备工作区根目录内，请先授权为项目或使用已授权项目目录。");
+  }
+}
+
+const ALLOW_ONCE_FALLBACK_RE = /^(?:allow[_-]?once|approve[_-]?once|once|allow)$/i;
+const UNSAFE_CHOICE_RE = /always|forever|session|global|reject|deny|cancel/i;
+
+function pickSingleUseAllowChoice(choices: Readonly<P.ExternalAgentPermission["choices"]>): string | undefined {
+  const exact = choices.find((c) => c.kind === "allow_once");
+  if (exact) return exact.id;
+  if (choices.some((c) => Boolean(c.kind))) return undefined;
+  const safe = choices.find((c) =>
+    (ALLOW_ONCE_FALLBACK_RE.test(c.id.trim()) || ALLOW_ONCE_FALLBACK_RE.test(c.label.trim()))
+    && !UNSAFE_CHOICE_RE.test(`${c.id} ${c.label}`),
+  );
+  return safe?.id;
+}
+
+/**
+ * Pure hub-side worker permission auto-resolve policy.
+ * Returns a single-use allow choice id ONLY when the request is provably safe and strictly inside
+ * the ticket's authorized workspace scope; otherwise returns undefined to escalate normally.
+ */
+export function evaluateInScopeWorkerPermission(
+  ticket: Readonly<P.TicketRecord>,
+  perm: Readonly<P.ExternalAgentPermission>,
+): string | undefined {
+  const allowId = pickSingleUseAllowChoice(perm.choices);
+  if (!allowId) return undefined;
+  const kind = perm.toolKind?.trim().toLowerCase();
+  if (!kind) return undefined;
+  if (kind === "think") return allowId;
+
+  const isReadKind = kind === "read" || kind === "search";
+  const isEditKind = kind === "edit";
+  const isDeleteOrMove = kind === "delete" || kind === "move";
+  if (!isReadKind && !isEditKind && !isDeleteOrMove) return undefined;
+  const readOnly = P.isEffectiveExternalReadOnly(ticket);
+  if (!isReadKind && readOnly) return undefined;
+
+  const locs = perm.locations?.filter((l): l is string => typeof l === "string" && l.trim().length > 0);
+  if (!locs?.length) return undefined;
+
+  const ext = ticket.externalExecution;
+  const stagedCwd = ext?.stagedCwd?.trim() || undefined;
+  const isStaged = ext?.workspaceMode === "staged" && Boolean(stagedCwd);
+  const wsDir = ticket.workspaceDir?.trim() || undefined;
+  const scratchDir = ticket.scratchDir?.trim() || undefined;
+  const baseCwd = stagedCwd || wsDir;
+  if (!baseCwd) return undefined;
+  const api = pathApiFor(baseCwd);
+  const cleanRoots = (dirs: Array<string | undefined>) =>
+    dirs.filter((d): d is string => Boolean(d?.trim())).map((d) => api.resolve(d));
+
+  const isEphemeral = Boolean(!ticket.projectId && wsDir && EPHEMERAL_TABLE_RE.test(wsDir.replace(/\\/g, "/").replace(/\/+$/, "")));
+  const allowedRoots = isReadKind
+    ? cleanRoots([stagedCwd, wsDir, scratchDir])
+    : isEditKind
+      ? cleanRoots(isStaged ? [stagedCwd, scratchDir] : [wsDir, scratchDir])
+      : cleanRoots([stagedCwd, scratchDir, isEphemeral ? wsDir : undefined]);
+  if (!allowedRoots.length) return undefined;
+
+  for (const rawLoc of locs) {
+    const loc = rawLoc.trim();
+    if (!loc || loc.length > 4096 || /[\u0000-\u001f]/.test(loc) || loc.startsWith("~")) return undefined;
+    const resolved = api.isAbsolute(loc) ? api.resolve(loc) : api.resolve(baseCwd, loc);
+    if (resolved === api.parse(resolved).root || PROTECTED_WS_SEG.test(resolved)) return undefined;
+    if (isReadKind ? SENSITIVE_READ_SEG.test(resolved) : SENSITIVE_WRITE_SEG.test(resolved)) return undefined;
+    if (!allowedRoots.some((root) => isInsideDir(api, root, resolved))) return undefined;
+  }
+  return allowId;
 }
 
 export function collectCoordinatorEvidencePaths(
@@ -593,7 +738,13 @@ export function resolveDispatchAgentAndEnv(i: {
     && (!i.isLocalEnv(srcId!) || getEnv(i.localEnvId)) ? srcId : undefined;
   const sourceRootDir = sourceEnv ? getEnv(sourceEnv)?.rootDir : undefined;
   const senderLocal = Boolean(sourceEnv && d.executionDomain === "computer" && ER.detectSenderLocalSignals({ userMessage: i.sender.text, goal: p.goal, scope: p.scope, senderRootDir: sourceRootDir }));
-  const proposedRole = findRole(p.role);
+  const rawRole = p.role?.trim();
+  const reqRoleId = rawRole
+    ? (findRole(rawRole) || d.namedAgent
+      ? rawRole
+      : (AR.resolveRequestedAgentId(rawRole, i.activeRoles, i.activeExternalClients, { envId: boundEnv ?? d.proposedEnv, lang: i.activeLanguage }) ?? rawRole))
+    : undefined;
+  const proposedRole = findRole(reqRoleId);
   if (!d.namedAgent && proposedRole?.external) {
     if (boundEnv && !proj && !isPhoneEnv(boundEnv) && proposedRole.external.envId !== boundEnv) {
       failProject(409, "agent_device_conflict", `指定的外部 Agent「${proposedRole.label}」绑定在设备 ${proposedRole.external.envId}，与当前目标设备 ${boundEnv} 不一致。`);
@@ -612,7 +763,7 @@ export function resolveDispatchAgentAndEnv(i: {
   const routing = AR.resolveAgentDispatch({
     roles: stripExternalDispatchPolicy(i.activeRoles, Boolean(d.androidDeviceIds.length || d.executionDomain === "android")),
     externalClients: i.activeExternalClients, language: i.activeLanguage, ...i.dispatchSource,
-    requestedRole: p.role, taskKind: p.taskKind, workspaceMode: p.workspaceMode, projectId: proj?.id, envId: routingEnv, trustedManual,
+    requestedRole: reqRoleId, taskKind: p.taskKind, workspaceMode: p.workspaceMode, projectId: proj?.id, envId: routingEnv, trustedManual,
     mainBrain: i.mainBrain, onlineEnvIds: i.onlineEnvIds,
   });
   const roleId = routing.role;
@@ -662,5 +813,5 @@ export function resolveDispatchAgentAndEnv(i: {
   }
   const agentEnv = proj?.deviceId ?? targetEnvId ?? d.fixedTargetId;
   AR.assertAgentDispatchAvailable(rolePreset, { envs: i.envs, envId: agentEnv, allowOffline: waitForSource });
-  return { routingEnv, routing, roleId, rolePreset, externalBinding, targetEnvId, envBinding, waitForSource, agentEnv, sourceEnv };
+  return { routingEnv, routing, roleId, rolePreset, externalBinding, targetEnvId, envBinding, waitForSource, agentEnv, sourceEnv, resolvedRequestedRole: reqRoleId };
 }

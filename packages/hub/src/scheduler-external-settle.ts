@@ -14,7 +14,7 @@ import { KuloStateDoc, WorkerRelayEntry } from "./state.js";
 import { extractAssistantText } from "./ticket-subagent-compat.js";
 import { appendTicketOutwardAction } from "./task-recovery.js";
 import { applyQuotaPauseInTx, isTicketClosed } from "./ticket-card-view.js";
-import { assertExternalRunMatch } from "./ticket-dispatch.js";
+import { assertExternalRunMatch, evaluateInScopeWorkerPermission } from "./ticket-dispatch.js";
 import { classifyQuotaPauseFromExternalFailure } from "./ticket-quota-pause.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import type { KuloUploadStore } from "./uploads.js";
@@ -285,6 +285,16 @@ function settleTerminalRun(
   return true;
 }
 
+const DETERMINISTIC_PRELAUNCH_RE =
+  /Previous execution cleanup is pending|Another task owns write access|Workspace requires a current project directory grant|Workspace overlaps protected data|Workspace changed|Project directory unauthorized|Directory grant changed|Grant is stale|Execution scope changed|Requires explicit project authorization|Binding belongs to another device|Unsupported external agent|External agent is read-only|Staged workspace requires a project|Directory identity changed/i;
+
+function mergeRunSnapshotEvents(prev: Readonly<P.ExternalAgentRun>, next: Readonly<P.ExternalAgentRun>): P.ExternalAgentRun {
+  const evBySeq = new Map<number, P.ExternalAgentRuntimeEvent>();
+  for (const ev of prev.events) evBySeq.set(ev.sequence, ev);
+  for (const ev of next.events) evBySeq.set(ev.sequence, ev);
+  return { ...next, events: [...evBySeq.values()].sort((a, b) => a.sequence - b.sequence) };
+}
+
 export async function startExternalWorkerRun(
   deps: WorkerTicketTaskDependencies, t: Readonly<P.TicketRecord>, input: Readonly<WorkerTicketTaskInput>, rt: WorkerRuntime, ctx: Context,
 ) {
@@ -355,10 +365,24 @@ export async function startExternalWorkerRun(
       return runPhase({ phase: "external_wait" });
     }, ctx);
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg = deps.redact?.(rawMsg) ?? "客户端接收状态待核对。";
+    const deterministicReject = DETERMINISTIC_PRELAUNCH_RE.test(rawMsg);
     await rt.commit(async (tx) => {
       const live = (await tx.doc(KuloStateDoc)).tickets[t.id];
       if (live?.runEpoch === input.runEpoch) {
-        live.latestReport = { state: "progress", summary: deps.redact?.(err instanceof Error ? err.message : String(err)) ?? "客户端接收状态待核对。", at: rt.now() };
+        if (deterministicReject) {
+          delete live.externalExecution?.runId;
+          if (live.agentAssignment?.source === "orchestrator") {
+            live.latestReport = { state: "failed", summary: msg, at: rt.now() };
+          } else {
+            const q = `具体原因：${msg}\n请按错误原因处理后再决定是否重试；不会自动改派其他智能体。`;
+            live.latestReport = { state: "blocked", summary: msg, question: q, at: rt.now() };
+            live.waiting = { reason: "user", since: rt.now(), detail: q };
+          }
+          return runPhase({ phase: "deliver_report" });
+        }
+        live.latestReport = { state: "progress", summary: msg, at: rt.now() };
       }
       return sleepPhase(rt.now() + 1000, { phase: "external_wait" });
     }, ctx);
@@ -454,9 +478,24 @@ export async function pollExternalWorkerRun(
       return rt.commit(async () => (aborted ? ABORTED : sleepPhase(rt.now(), { phase: "external_wait" })), ctx);
     }
     offInspectDelta?.();
+    if (run.permissions.length) {
+      for (const p of [...run.permissions]) {
+        const autoChoice = evaluateInScopeWorkerPermission(activeT, p);
+        if (!autoChoice) continue;
+        try {
+          const resp = await deps.envManager.requestExternalAgent(activeT.envId, {
+            operation: "respond", runId: ext.runId, permissionId: p.id, choiceId: autoChoice,
+          });
+          if (resp.type === "run" && resp.run.id === ext.runId && resp.run.taskId === activeT.id && resp.run.runEpoch === input.runEpoch && resp.run.kind === ext.binding.kind) {
+            run = mergeRunSnapshotEvents(run, resp.run);
+          }
+        } catch { /* fall back to normal Main Brain escalation */ }
+      }
+    }
     const origin = run.permissions.length ? await rt.conversation((activeT.originConversationId ?? ROOT_CONVERSATION_ID) as never, ctx) : undefined;
     const { fallbackNaturalReport, backfilledExplicitReady } = prepareCompletedReports(activeT, input.runEpoch, run, deps.uploads, redact, rt.now());
     const acpPermRelays: Array<{ ticketId: string; runEpoch: number; permissionId: string; conversationId: number; relay?: AcpMainBrainRelayDispatch }> = [];
+    let escalatedInlineForPerm = false;
     await commitLive(rt, ctx, t.id, input.runEpoch, async (live, tx) => {
       applyExternalRunSnapshotToTicket(live, run, input.runEpoch, redact);
       if (origin) {
@@ -465,6 +504,10 @@ export async function pollExternalWorkerRun(
         for (const p of run.permissions) {
           const notified = live.externalExecution!.notifiedPermissions ?? [];
           if (notified.includes(p.id)) continue;
+          if (live.deliveryClaim === "inline_waiting") {
+            live.deliveryClaim = "escalated";
+            escalatedInlineForPerm = true;
+          }
           if (!isAcpOrigin) await injectEventToolsInTx(tx, origin.id, ["kulo_inspect", "kulo_external_permission"]);
           const submitted = await submitAutomaticChatInputWithMeta(tx, origin, {
             type: "input", whenBusy: "followUp", requestId: `kulo:external-permission:${t.id}:${input.runEpoch}:${p.id}`,
@@ -489,6 +532,7 @@ export async function pollExternalWorkerRun(
       return settleTerminalRun(live, run, input.runEpoch, fallbackNaturalReport, backfilledExplicitReady, redact, rt.now())
         ? runPhase({ phase: "deliver_report" }) : sleepPhase(rt.now() + 750, { phase: "external_wait" });
     });
+    if (escalatedInlineForPerm) deps.onInlineCandidateSettled?.(t.id);
     deps.onTicketsChanged?.();
     for (const item of acpPermRelays) {
       if (item.relay && deps.onOriginConversationRelayed) {
@@ -518,8 +562,10 @@ export async function pollExternalWorkerRun(
       }
       if (exp) live.latestReport = stripExp(exp);
       else {
+        const prevErr = /not found/i.test(msg) && live.latestReport?.state === "progress" && live.latestReport.summary && !/客户端正在执行|客户端接收状态待核对/.test(live.latestReport.summary)
+          ? live.latestReport.summary : msg;
         const q = "原执行接收状态不明确，请核对客户端后继续；未自动重发。";
-        live.latestReport = { state: "blocked", summary: msg, question: q, at: rt.now() };
+        live.latestReport = { state: "blocked", summary: prevErr, question: q, at: rt.now() };
         live.waiting = { reason: "user", since: rt.now(), detail: q };
       }
       return runPhase({ phase: "deliver_report" });

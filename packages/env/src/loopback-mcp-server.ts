@@ -422,14 +422,17 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     action: E(["recall", "retain", "history_search"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation"]),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Dispatch device/code/file/terminal task to an agent (supports delayed/repeating schedules).", O({
+  kulo_dispatch: T("kulo_dispatch", "Dispatch device/code/file/terminal task to an agent (supports task_kind, workspace_dir/workspace_mode, inline_wait_ms, and delayed/repeating schedules).", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
-    project_id: S(120), agent: S(120), read_only: B(), scope: S(4000),
+    project_id: S(120), agent: S(120), task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
+    read_only: B(), workspace_dir: S(4096), workspace_mode: E(["staged", "direct", "read_only"]),
+    inline_wait_ms: I(0, 25_000), scope: S(4000),
     acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000),
   }, ["goal"]), false),
-  kulo_tasks: T("kulo_tasks", "Inspect, steer, stop background tasks, or decide pending external permissions and host actions.", O({
-    action: E(["status", "inspect", "steer", "stop", "approve_permission", "decide_host_action"]),
+  kulo_tasks: T("kulo_tasks", "Inspect, steer, stop background tasks, inspect/apply staged diffs, or decide pending external permissions and host actions.", O({
+    action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action"]),
     task_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
+    file_path: S(4096), paths: A(S(4096), 256), allow_conflicts: B(), ask_user: B(), command_id: S(200),
     permission_id: S(200), run_epoch: I(1, 10_000), mode: E(["decide", "ask_user"]), choice_id: S(200),
     request_id: S(200), decision: E(["approve", "deny", "ask_user"]),
   }, ["action"]), false),
@@ -505,11 +508,14 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
     if (value.action === "retain") return nonBlank(value.content);
     return nonBlank(value.query) || (value.action === "recall" && (nonBlank(value.after) || nonBlank(value.before)));
   }
-  if (name === "kulo_dispatch") return nonBlank(value.goal) && (value.repeat_every_seconds === undefined || nonBlank(value.execute_at));
+  if (name === "kulo_dispatch") {
+    return nonBlank(value.goal) && (value.repeat_every_seconds === undefined || nonBlank(value.execute_at))
+      && !(value.read_only === true && value.workspace_mode !== undefined && value.workspace_mode !== "read_only");
+  }
   if (name === "kulo_tasks") {
     const act = value.action;
     if (act === "status") return true;
-    if (act === "inspect" || act === "stop") return nonBlank(value.task_id);
+    if (act === "inspect" || act === "stop" || act === "diff" || act === "apply") return nonBlank(value.task_id);
     if (act === "steer") return nonBlank(value.task_id) && nonBlank(value.text);
     if (act === "approve_permission") {
       return nonBlank(value.task_id) && nonBlank(value.permission_id) && typeof value.run_epoch === "number" &&

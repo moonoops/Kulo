@@ -112,6 +112,57 @@ export function resolveRoleOrDirectClient(roleId: string | undefined, roles: Rol
   return cid && clients && Object.hasOwn(clients, cid) ? synthesizeDirectClientRole(clients[cid]!, lang) : undefined;
 }
 
+/**
+ * Resolves a dispatcher-supplied agent reference to a canonical dispatchable role id. Accepts a role id/label,
+ * `client:<id>`, a raw connected-client id, a client display name/label/agentRef, or an agent kind. A client
+ * that is bound to a configured role resolves to that role so its prompt and model settings still apply.
+ * Returns undefined when nothing matches; throws when the reference is ambiguous.
+ */
+export function resolveRequestedAgentId(
+  ref: string | undefined, roles: Roles, clients?: Clients, opts: { envId?: string; lang?: P.KuloLanguage } = {},
+): string | undefined {
+  const clean = ref?.trim();
+  if (!clean) return undefined;
+  if (resolveRoleOrDirectClient(clean, roles, clients, opts.lang)) return clean;
+  const key = canonical(clean), inEnv = (envId: string) => !opts.envId || envId === opts.envId;
+  const ext = Object.values(roles).filter((r) => r.external && r.enabled !== false);
+  const viaClient = (c: P.ExternalClientConnection) => {
+    const bound = ext.filter((r) => r.externalClientId === c.id && r.external!.envId === c.envId && !r.readOnly);
+    return bound.length === 1 ? bound[0]!.id : P.directExternalClientRoleId(c.id);
+  };
+  if (clients && Object.hasOwn(clients, clean)) return viaClient(clients[clean]!);
+  const pick = (ids: readonly string[]) => {
+    const uniq = [...new Set(ids)];
+    if (uniq.length > 1) fail("agent_selection_ambiguous", `${clean} 对应多个已配置智能体（${uniq.join("、")}），请改用其中一个 id 或指定执行设备。`);
+    return uniq[0];
+  };
+  const scoped = ext.filter((r) => inEnv(r.external!.envId)), cl = Object.values(clients ?? {}).filter((c) => inEnv(c.envId));
+  const byRole = scoped.filter((r) => canonical(r.id) === key || canonical(r.label) === key).map((r) => r.id);
+  if (byRole.length) return pick(byRole);
+  const byClient = cl.filter((c) => [P.externalClientDisplayName(c), c.label, c.agentRef].some((n) => Boolean(n && canonical(n) === key)));
+  if (byClient.length) return pick(byClient.map(viaClient));
+  const kind = P.EXTERNAL_AGENT_KINDS.find((k) => canonical(k) === key);
+  if (!kind) return undefined;
+  const kindRoles = scoped.filter((r) => r.external!.kind === kind).map((r) => r.id);
+  return kindRoles.length ? pick(kindRoles) : pick(cl.filter((c) => c.kind === kind).map(viaClient));
+}
+
+const TASK_KIND_HINTS: ReadonlyArray<readonly [P.AgentTaskKind, RegExp]> = [
+  ["review", /\b(?:code[\s-]*review|review|audit)\b|审查|评审|审阅|代码审核/i],
+  ["debugging", /\b(?:debug(?:ging)?|bugs?|crash(?:es|ing)?|exceptions?|stack\s*traces?|failing|broken|regressions?|troubleshoot)\b|调试|排查|修复|报错|崩溃|故障/i],
+  ["research", /\b(?:research|investigate|survey|compare|look\s+up|find\s+out|summari[sz]e)\b|调研|研究|查资料|对比|调查|总结/i],
+  ["writing", /\b(?:write\s+(?:an?\s+|the\s+)?(?:article|essay|blog|post|copy|story|letter)|draft|translate|proofread)\b|写作|撰写|文章|文案|翻译|润色/i],
+  ["architecture", /\b(?:architecture|architect|system\s+design)\b|架构|系统设计/i],
+  ["design", /\b(?:ui|ux|mockups?|wireframes?|visual\s+design|prototype)\b|界面设计|视觉设计|原型|交互设计/i],
+  ["coding", /\b(?:implement|refactor|script|function|class|module|code|compile|build|tests?|install|run|command|shell|terminal|files?|director(?:y|ies))\b|实现|重构|脚本|代码|编写程序|编译|构建|测试|安装|运行|命令|终端|文件|目录/i],
+];
+
+/** Deterministic task-kind inference for dispatches that omit task_kind (first matching hint wins). */
+export function inferAgentTaskKind(text: string, readOnly = false): P.AgentTaskKind {
+  const head = text.normalize("NFKC").slice(0, 600);
+  return TASK_KIND_HINTS.find(([, re]) => re.test(head))?.[0] ?? (readOnly ? "research" : "coding");
+}
+
 export function normalizeAgentDispatchPolicy(value: unknown): P.AgentDispatchPolicy | undefined {
   if (value === undefined) return undefined;
   if (
@@ -482,7 +533,14 @@ export function resolveAgentDispatch(input: {
 }): { role: string; taskKind?: P.AgentTaskKind; source: "explicit" | "default" | "orchestrator" | "manual" | "legacy"; requestedName?: string; readOnly: boolean } {
   const { roles, externalClients: clients, language: lang } = input;
   const reqId = input.requestedRole?.trim();
-  const req = reqId ? (resolveRoleOrDirectClient(reqId, roles, clients, lang) ?? (Object.hasOwn(P.LEGACY_ROLE_ALIASES, reqId) ? ownRole(roles, P.LEGACY_ROLE_ALIASES[reqId]!) : undefined)) : undefined;
+  const resolveExact = (id: string) =>
+    resolveRoleOrDirectClient(id, roles, clients, lang)
+    ?? (Object.hasOwn(P.LEGACY_ROLE_ALIASES, id) ? ownRole(roles, P.LEGACY_ROLE_ALIASES[id]!) : undefined);
+  let req = reqId ? resolveExact(reqId) : undefined;
+  if (!req && reqId && !input.intent) {
+    const matchedId = resolveRequestedAgentId(reqId, roles, clients, { envId: input.envId, lang });
+    if (matchedId) req = resolveExact(matchedId);
+  }
   const reqKind = req && !req.external ? BUILTIN_KINDS[req.id] : undefined;
   const candsOf = (t: P.AgentRoutingTarget) => targetCandidates(roles, clients, t, input.envId, lang);
   const finish = (r: P.RolePreset, source: "explicit" | "default" | "orchestrator" | "manual" | "legacy", taskKind?: P.AgentTaskKind, requestedName?: string) =>
@@ -548,7 +606,9 @@ export function resolveAgentDispatch(input: {
     if (!req.external) fail("builtin_worker_removed", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请选择外部智能体。");
     return finish(req, "manual", taskKind);
   }
-  if (req && P.isDirectExternalClientRoleId(req.id)) fail("direct_client_explicit_only", "第三方 Agent 默认配置仅在用户显式指定时直接调用，或在智能体设置中绑定到具体智能体角色。");
+  // An external agent explicitly chosen by the dispatcher (configured role or connected client) always wins
+  // over default-routing policies; defaults only apply when no agent was named.
+  if (req?.external) return finish(req, "orchestrator", taskKind);
 
   const defaults = rolesWithPolicies(roles).filter(({ role, policy }) =>
     Boolean(role.external) &&
@@ -561,7 +621,6 @@ export function resolveAgentDispatch(input: {
   const prio = matching.some(({ policy }) => policy.projectIds) ? matching.filter(({ policy }) => policy.projectIds) : matching;
   if (prio.length > 1) fail("agent_default_ambiguous", `${taskKind} 对应多个同优先级默认智能体（${prio.map(({ role }) => display(role)).join("、")}），请指定智能体或执行设备。`);
   if (prio.length === 1) return finish(prio[0]!.role, "default", taskKind);
-  if (req?.external) return finish(req, "orchestrator", taskKind);
 
   // Decision #2 Self-Dispatch: when no dedicated external worker is available,
   // an isolated_brain Main Brain with a connected external client dispatches to
