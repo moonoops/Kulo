@@ -96,10 +96,21 @@ function segmentRedline(segment: string): string | undefined {
   return undefined;
 }
 
+const SHELL_C_RE = /(?:^|[;&|]\s*)(?:(?:\/[\w./-]+)?(?:ba|z|da|k)?sh)\s+-[a-zA-Z]*c[a-zA-Z]*\s+(?:"((?:[^"\\]|\\.)+)"|'([^']+)'|(\S+))/g;
+
 /** Returns a short label when a shell command hits a Kulo main-brain redline. */
-export function findMainBrainCommandRedline(command: string): string | undefined {
+export function findMainBrainCommandRedline(command: string, depth = 0): string | undefined {
   const normalized = command.replace(/\\\r?\n/g, " ").trim();
   if (!normalized) return undefined;
+  if (depth < 2) {
+    for (const m of normalized.matchAll(SHELL_C_RE)) {
+      const inner = (m[1]?.replace(/\\(["\\$`])/g, "$1") ?? m[2] ?? m[3] ?? "").trim();
+      if (inner) {
+        const nested = findMainBrainCommandRedline(inner, depth + 1);
+        if (nested) return nested;
+      }
+    }
+  }
   for (const segment of normalized.split(/&&|\|\||[;\n|]/)) {
     const hit = segmentRedline(segment);
     if (hit) return hit;
@@ -185,9 +196,17 @@ export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBr
   const trusted = r.trustMode === "trusted";
   const home = r.homeDir ?? os.homedir();
   const c = classify(r);
+  const abs = c.paths.map((p) => safeResolve(path.isAbsolute(p) ? p : p.startsWith("~/") ? path.join(home, p.slice(2)) : path.join(r.cwd, p)));
+  const blocked = abs.find((p) => isMainBrainRedlinePath(p, home) || isProtectedAcpPath(p, c.category !== "read", r.kind, r.trustMode) || Boolean(r.isProtected?.(p)));
+  if (blocked) {
+    return decide(false, c.category, `protected path (${blocked}); credential stores, shell/launch hooks, system and Kulo state are never accessed by the main brain`, true);
+  }
+  const cmdText = c.command ?? (c.category === "other" ? r.title : "");
+  const cmdRedline = cmdText ? findMainBrainCommandRedline(cmdText) : undefined;
+  if (cmdRedline) {
+    return decide(false, c.category === "other" ? "other" : "command", `destructive command blocked (${cmdRedline}); ask the user, then run it through kulo_dispatch so Kulo's approval card covers it`, true);
+  }
   if (c.category === "command") {
-    const hit = findMainBrainCommandRedline(c.command ?? "");
-    if (hit) return decide(false, "command", `destructive command blocked (${hit}); ask the user, then run it through kulo_dispatch so Kulo's approval card covers it`, true);
     return trusted
       ? decide(true, "command", "trusted execution mode")
       : decide(false, "command", "sandboxed execution mode: commands the agent flags as dangerous must run through kulo_dispatch");
@@ -198,9 +217,6 @@ export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBr
       ? decide(true, "other", "trusted execution mode")
       : decide(false, "other", "sandboxed execution mode: unclassified native permission request");
   }
-  const abs = c.paths.map((p) => safeResolve(path.isAbsolute(p) ? p : p.startsWith("~/") ? path.join(home, p.slice(2)) : path.join(r.cwd, p)));
-  const blocked = abs.find((p) => isMainBrainRedlinePath(p, home) || isProtectedAcpPath(p, true, r.kind, r.trustMode) || Boolean(r.isProtected?.(p)));
-  if (blocked) return decide(false, "edit", `protected path (${blocked}); credential stores, shell/launch hooks, system and Kulo state are never edited by the main brain`, true);
   if (trusted) return decide(true, "edit", "trusted execution mode");
   if (!abs.length) return decide(false, "edit", "sandboxed execution mode: edit target unknown");
   const roots = [r.cwd, os.tmpdir()].map(safeResolve);

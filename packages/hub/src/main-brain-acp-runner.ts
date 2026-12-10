@@ -88,23 +88,22 @@ const resolveAll = (item: QueuedTurn) => {
   item.coalescedItems?.forEach(resolveAll);
 };
 const drainSteers = (a: ActiveTurn) => [...a.preLaunchSteers.splice(0), ...a.deferredSteers.splice(0)].forEach(resolveAll);
-const SAFE_RUNNER_PERM_KINDS = new Set(["read", "search", "fetch", "think"]);
 const SAFE_RUNNER_PERM_TITLES = new Set([
   "search_web", "web_search",
   ...P.MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [
     `mcp_kulo-brain_${t}`, `mcp__kulo-brain__${t}`, `Run mcp_kulo-brain_${t}`, `Run mcp__kulo-brain__${t}`,
   ]),
 ]);
-function pickRunnerFallbackPermissionChoice(perm: P.ExternalAgentPermission): string {
-  const allow = SAFE_RUNNER_PERM_TITLES.has(perm.title.trim()) || Boolean(perm.toolKind && SAFE_RUNNER_PERM_KINDS.has(perm.toolKind.trim().toLowerCase()));
+export function pickRunnerFallbackPermissionChoice(perm: P.ExternalAgentPermission): string {
+  const allow = SAFE_RUNNER_PERM_TITLES.has(perm.title.trim());
   const text = (c: { id: string; label: string; kind?: string }) => `${c.kind ?? ""} ${c.id} ${c.label}`.toLowerCase();
   const isRej = (c: { id: string; label: string; kind?: string }) => /reject|deny|cancel/.test(text(c));
   if (allow) {
     const ok = perm.choices.filter((c) => !isRej(c) && /allow/.test(text(c)));
-    return (ok.find((c) => c.kind === "allow_once") ?? ok.find((c) => !/always|session|permanent/.test(text(c))) ?? ok[0] ?? perm.choices[0])?.id ?? "";
+    return (ok.find((c) => c.kind === "allow_once") ?? ok.find((c) => !/always|session|permanent/.test(text(c))) ?? ok[0])?.id ?? "";
   }
   const rej = perm.choices.filter(isRej);
-  return (rej.find((c) => c.kind === "reject_once") ?? rej.find((c) => !/always/.test(text(c))) ?? rej[0] ?? perm.choices[0])?.id ?? "";
+  return (rej.find((c) => c.kind === "reject_once") ?? rej.find((c) => !/always/.test(text(c))) ?? rej[0])?.id ?? "";
 }
 
 function absorbMeta(a: ActiveTurn, s: QueuedTurn): number | undefined {
@@ -644,7 +643,12 @@ export class MainBrainAcpRunner {
           }).catch(() => undefined);
           const validChosen = chosen && perm.choices.some((c) => c.id === chosen) ? chosen : undefined;
           const choiceId = validChosen ?? pickRunnerFallbackPermissionChoice(perm);
-          if (!choiceId) continue;
+          if (!choiceId) {
+            a.cancelling ??= this.#cancelRemote(client.envId, a.runId, a);
+            await a.cancelling;
+            if (a.cancelSnapshot) { run = a.cancelSnapshot; apply(run); }
+            return;
+          }
           try {
             const resp = await this.#req(client.envId, { operation: "respond", runId: a.runId, permissionId: perm.id, choiceId });
             if (resp.type === "run") { run = resp.run; apply(run); }
