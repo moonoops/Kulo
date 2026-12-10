@@ -489,8 +489,18 @@ describe("Sensitive text inspection & credential redaction", () => {
       "系统密钥库已锁定", "密钥库不可用", "API Key 请求头", "私钥口令", "密码已保存",
       "不要加入临时情绪、一次性任务、密钥或授权扩大；不要改写身份与行事准则。",
       "Here is a basic configuration", "## Basic Recording", "Use a Bearer token to authenticate", "Bearer Authentication",
+      "1. Create a directory at `/app/ssl/` to store all files\n2. Generate a 2048-bit RSA private key:\n   - Save it as `/app/ssl/server.key`\n4. Create a combined PEM file that includes both the private key and certificate:\n   - Save it as `/app/ssl/server.pem`",
+      "Generate a 2048-bit RSA private key: Save it as /app/ssl/server.key",
+      "RSA private key: /app/ssl/server.key",
+      "Save the generated RSA private key as /app/ssl/server.key",
     ];
     for (const t of benign) expect(ins(t).secrets.length === 0 && red(t) === t, t).toBe(true);
+    const rsaPem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestbody\n-----END RSA PRIVATE KEY-----";
+    hasEq(ins(`Generate and save this key:\n${rsaPem}`).secrets, { kind: "privateKey", value: rsaPem });
+    noHas(red(`Key:\n${rsaPem}`), "MIIEowIBAAKCAQEAtestbody");
+    hasEq(ins("Please save private_key=0x4c0883a69102937d6231471b5dbb6204").secrets, {
+      kind: "privateKey", value: "0x4c0883a69102937d6231471b5dbb6204",
+    });
     eq([red("Authorization: Basic dXNlcjpwYXNz"), red('{"Authorization":"Bearer short1"}')], ["Authorization: Basic [已隐藏]", '{"Authorization":"Bearer [已隐藏]"}']);
 
     const roles = defaultRolePresets();

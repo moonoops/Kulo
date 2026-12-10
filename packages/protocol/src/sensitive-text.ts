@@ -25,7 +25,7 @@ const URL_PATTERN = /\b(?:https?|ssh|sftp|ftp):\/\/[^\s<>"'`，；。]+/giu;
 const SAVE_VERB_SOURCE = "(?:记住|保存|存起来|存一下|存下|存好|收好|记录(?:一下|下来|下)?|(?:remember|store|save)\\b)";
 const SAVE_REQUEST = new RegExp(SAVE_VERB_SOURCE, "iu");
 const SAVE_NEGATION = /(?:不要|别|无需|不必|不需要|不想|不能)(?:.{0,8})(?:保存|记住|存|记录)|\b(?:do\s+not|don't|never|without)\s+(?:save|store|remember)\b/iu;
-const ORDINARY_VALUE = /^(?:怎么|如何|怎样|是否|可以|应该|需要|不能|不可|不要|请|帮我|保存|存储|安全|管理|保护|加密|泄露|泄漏|填写|填入|输入|粘贴|放入|设置|修改|重置|忘记|是多少|是什么|不用|为空|留空|未|已|使用|通过|获取|读取|包含|数据库|库|服务|请求|策略|方案|错误|字段|相关|权限|验证|登录|认证|提示|可见|或|和|以及|及|与|等|的|只|后|用于|用来|存放|交给|提供|说明|storage\b|security\b|secure\b|how\b|should\b|can\b|please\b|save\b|store\b|stored\b|remember\b|paste\b|insert\b|management\b|manager\b|encrypted\b|redacted\b|hidden\b|here\b|goes\b|not\b|is\s+(?:safe|stored)\b)/iu;
+const ORDINARY_VALUE = /^(?:怎么|如何|怎样|是否|可以|应该|需要|不能|不可|不要|请|帮我|保存|存储|安全|管理|保护|加密|泄露|泄漏|填写|填入|输入|粘贴|放入|设置|修改|重置|忘记|是多少|是什么|不用|为空|留空|未|已|使用|通过|获取|读取|包含|数据库|库|服务|请求|策略|方案|错误|字段|相关|权限|验证|登录|认证|提示|可见|或|和|以及|及|与|等|的|只|后|用于|用来|存放|交给|提供|说明|storage\b|security\b|secure\b|how\b|should\b|can\b|please\b|save\b|store\b|stored\b|remember\b|paste\b|insert\b|management\b|manager\b|encrypted\b|redacted\b|hidden\b|here\b|goes\b|not\b|is\s+(?:safe|stored)\b|and\b|or\b|the\b|an\b|to\b|of\b|for\b|with\b|without\b|from\b|into\b|in\b|on\b|at\b|by\b|as\b|that\b|which\b|when\b|where\b|while\b|if\b|then\b|than\b|but\b|before\b|after\b|both\b|all\b|each\b|any\b|some\b|no\b|its\b|this\b|these\b|those\b|only\b|also\b|file\b|files\b|path\b|paths\b|pair\b|format\b|pem\b|cert\b|certificate\b|certificates\b|permissions?\b|generat(?:e|ed|ing|ion)\b|creat(?:e|ed|ing|ion)\b|verif(?:y|ied|ying|ication)\b|check(?:s|ed|ing)?\b|using\b|use\b|used\b|must\b|will\b|would\b|have\b|has\b|be\b|been\b|are\b|was\b|were\b|does\b|did\b|expired\b|valid\b|invalid\b|missing\b|required\b)/iu;
 const REQUESTED_CREDENTIAL_ALIAS = /(?<![\p{L}\p{N}_-])(?:key|credentials?|access[_ -]?code)\b|(?:凭据|凭证)(?!类型)|授权码/giu;
 const STRONG_CREDENTIAL_CONTEXT = /\b(?:api|oauth|ssh|credential|password|secret|token|brave|tavily|xai|openai|anthropic|github|cloudflare|gemini|perplexity|huggingface)\b|密码|密钥|秘钥|凭据|凭证|授权码/iu;
 const CODE_KEY_CONTEXT = /\b(?:javascript|typescript|json|object|record|map|dictionary|code|property|field)\b|对象|代码|字典|属性|字段|键名|键值|配置项/iu;
@@ -319,11 +319,14 @@ function readSecretValue(text: string, from: number, allowBare: boolean, quotedE
   }
   let end = text.length;
   for (let p = parsed.start; p < text.length; p++) {
-    if (!/[\s,，;；。]/u.test(text[p]!)) continue;
+    if (text[p] === "\r" || text[p] === "\n") { end = p; break; }
+    if (!/[\t ,，;；。]/u.test(text[p]!)) continue;
     let next = p + 1;
-    while (next < text.length && /[\s,，;；。]/u.test(text[next]!)) next++;
-    const rest = text.slice(next, next + 200);
+    while (next < text.length && /[\t ,，;；。]/u.test(text[next]!)) next++;
+    const afterNl = text[next] === "\r" || text[next] === "\n";
+    const rest = (afterNl ? text.slice(next).replace(/^[\r\n\t ]+/u, "") : text.slice(next)).slice(0, 200);
     if (NEXT_CONNECTION_FIELD.test(rest) || NEXT_CONNECTION_INSTRUCTION.test(rest) || /^(?:```|~~~|\{[\t ]*["']|(?:https?|ssh|sftp):\/\/)/iu.test(rest)) { end = p; break; }
+    if (afterNl) { end = next; break; }
     p = next - 1;
   }
   while (end > parsed.start && /[\t \r\n]/u.test(text[end - 1]!)) end--;
@@ -536,10 +539,12 @@ export function inspectSensitiveText(text: string, options: SensitiveTextOptions
     const okPrimary = scanLabeled(SECRET_LABEL, [...spans, ...urls], (m) => {
       let valueFrom = m.index + m[0].length;
       if (m.index >= 2 && text.slice(m.index - 2, m.index) === "**" && text.startsWith("**", valueFrom)) valueFrom += 2;
+      const kind = secretKind(m[0]);
       const parsed = readSecretValue(text, valueFrom, /[\u3400-\u9fff]/u.test(m[0]) || explicitSave || /--$/u.test(text.slice(Math.max(0, m.index - 2), m.index)), qEnds, json);
       if (!parsed) return undefined;
+      if (kind === "privateKey" && !parsed.quoted && !json && (/\s/u.test(parsed.value) || ORDINARY_VALUE.test(parsed.value) || /^(?:\/|~\/|\.\.?\/)[\w./-]+$/u.test(parsed.value))) return undefined;
       const authPrefix = parsed.value.match(/^(?:Bearer|Basic)\s+/iu)?.[0] ?? "";
-      add(secretKind(m[0]), parsed.value.slice(authPrefix.length), parsed.start + authPrefix.length, parsed.end);
+      add(kind, parsed.value.slice(authPrefix.length), parsed.start + authPrefix.length, parsed.end);
       return parsed.end;
     });
     if (!okPrimary) return blockedInspection("[敏感内容过多，请通过连接授权分别填写]");
