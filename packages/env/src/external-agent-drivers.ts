@@ -559,6 +559,7 @@ export async function connectAcp(
   };
 
   let lease: WarmTurnLease | undefined;
+  let warmClosePromise: Promise<void> | undefined;
   let pipe: ExternalAgentPipe | undefined;
   let rpc: ExternalAgentRpc;
   const handleFailed = (err: Error) => {
@@ -624,13 +625,25 @@ export async function connectAcp(
       if (closed) return;
       closed = true;
       if (lease) {
-        if (settled || (probe && setupSucceeded)) lease.release();
-        else lease.abortAndEvict();
+        if (settled || (probe && setupSucceeded)) {
+          if (flavor?.closeSessionOnWarmRelease && sessionId) {
+            const activeLease = lease;
+            warmClosePromise = rpc.call("session/close", { sessionId }, 2_000).then(
+              () => { activeLease.release(); },
+              () => { activeLease.abortAndEvict(); },
+            );
+          } else {
+            lease.release();
+          }
+        } else {
+          lease.abortAndEvict();
+        }
         return;
       }
       try { if (sessionId) rpc.notify("session/close", { sessionId }); } catch { /* ignore */ } finally { rpc.close(); }
     },
     cleanup: async () => {
+      await warmClosePromise?.catch(() => {});
       const p = local ? await local.close() : true;
       if (lease) return p;
       return (pipe ? await cleanupPipe(pipe) : true) && p;

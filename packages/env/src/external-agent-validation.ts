@@ -83,6 +83,7 @@ const REQ_SPECS: Record<string, R.Pred> = {
   quota: req({ binding: okBinding }),
   prewarm: req({
     binding: okBinding, mainBrain: O(okPrewarmMainBrain), cwd: O(absClean(8192)), modelId: OS(512), thinkingLevel: OS(512),
+    skillBundlePaths: O(L(64, safeBundlePath)),
   }),
   diff: req({ taskId: isSafeId, filePath: OS(4096) }),
   apply: req({ taskId: isSafeId, projectId: isSafeId, directoryId: OId, grantRevision: O(I(1)), allowConflicts: OB, paths: O(L(2000, noNull(4096))) }),

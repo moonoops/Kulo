@@ -12,7 +12,8 @@ export interface AcpFlavorSpec {
   readonly approvedEnvKeys?: readonly string[]; readonly readableSkillSubdirs?: readonly string[];
   readonly initializeMeta?: Record<string, unknown>; readonly cancelMeta?: Record<string, unknown>;
   readonly initializeTimeoutMs?: number; readonly modelAdvertisementGraceMs?: number;
-  readonly supportsHttpMcpWithoutCap?: boolean; readonly capabilityHints?: AgentCapabilityHints;
+  readonly supportsHttpMcpWithoutCap?: boolean; readonly closeSessionOnWarmRelease?: boolean;
+  readonly disableWarmPoolWithMcp?: boolean; readonly capabilityHints?: AgentCapabilityHints;
   readonly probeInitializeOnly?: boolean; readonly preferSetSessionModel?: boolean;
   readonly xaiPromptCompletionFallback?: boolean; readonly sessionLoadReplayIdleReadiness?: boolean;
   readonly detectAuth?: (exe: string, pathEnv: string) => Promise<boolean | null>;
@@ -237,6 +238,7 @@ export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
   }),
   dsh: fl("dsh", "dsh", ["--profile", "acp"], {
     approvedEnvKeys: ["DEEPSEEK_API_KEY"],
+    closeSessionOnWarmRelease: true,
     macAppPaths: (h) => [
       "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
       ...hp(h, ["Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"]),
@@ -248,6 +250,7 @@ export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
     readableSkillSubdirs: [".hermes/skills", ".agents/skills"],
     initializeTimeoutMs: 25_000,
     supportsHttpMcpWithoutCap: true,
+    disableWarmPoolWithMcp: true,
     capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
   }),
   openclaw: fl("openclaw", "openclaw", ["acp"], {

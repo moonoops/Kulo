@@ -113,7 +113,9 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
     if (!isMain) suppress("kulo_connection_use", "no_connections");
   }
 
-  if (input.nativeWebSearch === true) suppress("kulo_web", "native_web_search");
+  const effectiveNativeWebSearch = input.nativeWebSearch === true
+    && !(isMain && input.posture === "isolated_brain" && input.kind !== "antigravity");
+  if (effectiveNativeWebSearch) suppress("kulo_web", "native_web_search");
   else enable("kulo_web");
 
   if (isMain || input.promptCapabilities?.image === false) enable("kulo_present");

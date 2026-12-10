@@ -236,12 +236,21 @@ export class MainBrainAcpRunner {
     if (!resolvedBinding) return undefined;
     const targetEnvId = envId ?? resolvedBinding.envId;
     const posture = mb?.posture ?? P.mainBrainPostureForKind(resolvedBinding.kind);
+    const getSkillBundlesFn = this.#d.getSkillBundlePaths ?? settings.getSkillBundlePaths;
+    const rawBundlePaths = (await getSkillBundlesFn?.(targetKind).catch(() => [])) ?? [];
+    const safeSkillBundles = rawBundlePaths.filter((p) => typeof p === "string" && path.isAbsolute(p) && !p.split(/[\\/]/).includes(".."));
+    const envDesc = this.#d.envManager.getEnvDescriptor(targetEnvId);
+    const prewarmCwd = posture === "federated_os"
+      ? (envDesc?.rootDir && path.isAbsolute(envDesc.rootDir) ? envDesc.rootDir : "/")
+      : "/";
     try {
       const res = await this.#req(targetEnvId, compact({
         operation: "prewarm" as const,
         binding: resolvedBinding,
+        cwd: prewarmCwd,
         modelId: mb?.modelId,
         thinkingLevel: mb?.thinkingLevel,
+        ...(safeSkillBundles.length ? { skillBundlePaths: safeSkillBundles } : {}),
         mainBrain: {
           mode: "main_brain" as const,
           agentName: "kulo-main",

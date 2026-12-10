@@ -324,7 +324,7 @@ export type ExternalAgentRequest =
   | { operation: "detect"; kind: ExternalAgentKind; executable?: string }
   | { operation: "probe"; binding: ExternalAgentBinding; modelId?: string }
   | { operation: "quota"; binding: ExternalAgentBinding }
-  | { operation: "prewarm"; binding: ExternalAgentBinding; mainBrain?: Pick<MainBrainRunOptions, "mode" | "agentName" | "posture">; cwd?: string; modelId?: string; thinkingLevel?: string }
+  | { operation: "prewarm"; binding: ExternalAgentBinding; mainBrain?: Pick<MainBrainRunOptions, "mode" | "agentName" | "posture">; cwd?: string; modelId?: string; thinkingLevel?: string; skillBundlePaths?: string[] }
   | { operation: "run"; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "hindsight" | "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
   | { operation: "inspect"; runId: string; afterSequence?: number; compact?: boolean; ackReportIds?: string[] }
   | { operation: "diff"; taskId: string; filePath?: string }

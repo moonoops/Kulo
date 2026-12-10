@@ -208,11 +208,13 @@ function yamlDoubleQuote(value: string): string {
 function buildDshPatchYaml(skillsDir: string): string {
   const quotedPath = yamlDoubleQuote(skillsDir);
   return [
-    "skill-filesystem:",
-    "  enabled: true",
-    '  plugin: "@deepseek-ai/dsh-skill-filesystem"',
-    "  paths:",
-    `    - ${quotedPath}`,
+    "- id: skill-filesystem",
+    "  disabled: false",
+    "  config:",
+    "    includeDefaultRoots: false",
+    "    watch: false",
+    "    customSkillDirs:",
+    `      - ${quotedPath}`,
     "",
   ].join("\n");
 }

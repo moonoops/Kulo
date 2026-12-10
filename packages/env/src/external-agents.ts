@@ -411,12 +411,13 @@ export class ExternalAgentService {
       this.#addMcpSecrets(launched.mcp);
       driver = launched.driver;
     } else {
-      if (kind !== "grok-bot" && (req.taskTools || req.allowSubagents || req.hasConnections || req.memoryEnabled) && this.#s.handler && req.runEpoch >= 1) {
+      if (kind !== "grok-bot" && (req.taskTools || req.allowSubagents || req.hasConnections || req.memoryEnabled || req.enabledMcpTools?.length || req.browserPoolEnabled || req.desktopEnabled || req.androidAvailable) && this.#s.handler && req.runEpoch >= 1) {
         const extMcpOpts: ExternalAgentMcpOptions = R.defined({
           runId: run.id, taskId: req.taskId, runEpoch: req.runEpoch, cwd: stored.cwd,
           allowSubagents: Boolean(req.allowSubagents), hasConnections: Boolean(req.hasConnections),
           memoryEnabled: Boolean(req.memoryEnabled), memoryMode: req.memoryMode, redact: this.#redact,
-          enabledTools: req.enabledMcpTools,
+          enabledTools: req.enabledMcpTools, browserPoolEnabled: req.browserPoolEnabled,
+          desktopEnabled: req.desktopEnabled, androidAvailable: req.androidAvailable,
           handler: async (inv: ExternalAgentMcpInvocation) => {
             if (expired()) throw new Error("Collaboration scope expired");
             this.#workspace(req);
@@ -746,14 +747,15 @@ export class ExternalAgentService {
     }
     const { exe, err } = this.#resolveExe(kind, req.binding.executable);
     if (!exe) return { ...base, error: err };
-    if (kind === "codex" || kind === "claude-code") return this.#detect(kind, exe);
+    if (kind === "codex" || kind === "claude-code" || getAcpFlavor(kind)?.disableWarmPoolWithMcp) return this.#detect(kind, exe);
     if (sig?.aborted) throw new Error("Request aborted");
     const isMb = req.mainBrain?.mode === "main_brain";
     const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";
     const blockedEnvNames = [...(this.#o.getBlockedEnvNames?.() ?? [])];
     const prep = isMb
       ? prepareMainBrainAcpLaunchConfig({
-        stateDir: this.rootDir, kind, agentName: req.mainBrain!.agentName, posture: req.mainBrain!.posture, cwd: req.cwd,
+        stateDir: this.rootDir, kind, agentName: req.mainBrain!.agentName, posture: req.mainBrain!.posture,
+        cwd: req.cwd, skillBundlePaths: req.skillBundlePaths,
       })
       : undefined;
     const cwd = prep?.cwd ?? privDir(path.join(this.#o.rootDir, "external-agent-check"));

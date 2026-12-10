@@ -8,6 +8,7 @@ import {
 import { canonicalExecutionPath as canon } from "./isolation.js";
 import { ensurePrivateDir, isWithinCanonicalDir as within } from "./platform-fs.js";
 import { connectClaude } from "./external-agent-claude.js";
+import { getAcpFlavor } from "./external-agent-acp.js";
 import { connectAcp, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { BAD_JSON, CTRL_RE, FORBIDDEN, ignore, isObj, parseJson, sha256 } from "./external-agent-rpc.js";
 import {
@@ -251,7 +252,7 @@ export function prepareMainBrainAcpLaunchConfig(o: {
   const agentName = sanitizeAgentName(o.agentName);
   const home = o.homeDir ?? os.homedir();
   const skillLaunch = prepareAgentSkillLaunch({ stateDir, kind, posture, workspaceDir: o.cwd, skillBundlePaths: o.skillBundlePaths });
-  const { validDirs, slugs } = collectSkillBundleInfo(o.skillBundlePaths);
+  const { slugs } = collectSkillBundleInfo(o.skillBundlePaths);
   for (const s of skillLaunch.slugs) slugs.add(s);
 
   let dirs: MainBrainIsolationDirs;
@@ -266,7 +267,7 @@ export function prepareMainBrainAcpLaunchConfig(o: {
   } else if (kind === "antigravity") {
     dirs = ensureMainBrainIsolationDirs(stateDir, agentName, home);
     cwd = dirs.workspaceDir;
-    const addDirs = [...new Set([...validDirs, ...skillLaunch.agyAddDirs])];
+    const addDirs = [...new Set(skillLaunch.agyAddDirs)];
     extraArgs = [
       "--agent", agentName, "--include-default-customizations=false", "--gemini-dir", dirs.geminiDir,
       ...addDirs.flatMap((d) => ["--add-dir", d]),
@@ -282,13 +283,13 @@ export function prepareMainBrainAcpLaunchConfig(o: {
     dirs = { workspaceDir, geminiDir: "", agentMdPath: "", mcpConfigPath: "" };
     cwd = workspaceDir;
     if (kind === "dsh") {
-      const dsh = ensureDshIsolationConfig(stateDir, skillLaunch.nativeSkillDirs.length ? skillLaunch.nativeSkillDirs : validDirs);
+      const dsh = ensureDshIsolationConfig(stateDir, skillLaunch.nativeSkillDirs);
       extraArgs = ["--patch", dsh.patchPath];
       warmEnv = { DSH_HOME: dsh.dshHome };
     } else if (kind === "opencode") {
       extraArgs = ["--pure"];
     } else if (kind === "claude-code") {
-      const pluginDirs = [...new Set([...skillLaunch.claudePluginDirs, ...validDirs])];
+      const pluginDirs = [...new Set(skillLaunch.claudePluginDirs)];
       if (pluginDirs.length) extraArgs = pluginDirs.flatMap((d) => ["--plugin-dir", d]);
     }
   }
@@ -366,12 +367,12 @@ export async function launchMainBrainAcpTurn(
     cwd: prep.cwd,
     readOnly: prep.readOnly,
     noLocalClient: prep.noLocalClient,
-    requireHttpMcp: true,
+    requireHttpMcp: prep.posture === "isolated_brain",
     extraArgs: prep.extraArgs,
     warmEnv: prep.warmEnv,
     warmPosture: prep.posture,
     warmIsolationKey: prep.warmIsolationKey,
-    warmPool: kind !== "claude-code" && warmPool && mb.warmSession !== false ? warmPool : undefined,
+    warmPool: kind !== "claude-code" && !getAcpFlavor(kind)?.disableWarmPoolWithMcp && warmPool && mb.warmSession !== false ? warmPool : undefined,
     systemPromptMetaAppend: kind === "antigravity" ? combinedAppend : undefined,
     developerInstructions: kind === "antigravity" ? undefined : (combinedAppend ?? req.developerInstructions?.trim()),
     prompt, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,

@@ -82,6 +82,13 @@ export interface HubCapabilityAssembly {
 const DEFAULT_HINTS_BY_KIND: Partial<Record<P.ExternalAgentKind, P.AgentCapabilityHints>> = {
   "claude-code": { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
   codex: { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  antigravity: { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  opencode: { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  grok: { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  "gemini-cli": { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  cursor: { nativeWebSearch: false, imageInput: true, nativeBrowser: false },
+  kiro: { nativeWebSearch: false, imageInput: true, nativeBrowser: false },
+  copilot: { nativeWebSearch: false, imageInput: true, nativeBrowser: false },
   hermes: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
   openclaw: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
   dsh: { nativeWebSearch: false, imageInput: false, nativeBrowser: false },
@@ -764,8 +771,14 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
   };
 
   const resolveExternalWorkerMcpTools = (ticket: Readonly<P.TicketRecord>) => {
-    const kind = ticket.externalExecution?.binding.kind ?? "acp";
-    const hints = DEFAULT_HINTS_BY_KIND[kind];
+    const binding = ticket.externalExecution?.binding;
+    const kind = binding?.kind ?? "acp";
+    const clients = d.settingsStore.getExternalClients?.() ?? {};
+    const matchedClient = binding
+      ? clients[P.externalClientConnectionId(binding)]
+        ?? Object.values(clients).find((c) => c.kind === binding.kind && c.envId === binding.envId)
+      : undefined;
+    const hints = matchedClient?.capabilityHints ?? DEFAULT_HINTS_BY_KIND[kind];
     const flags = getCapabilityFlags(), mem = d.getEffectiveMemoryConfig();
     const role = d.settingsStore.getRoles()[ticket.role];
     const isAndroidDomain = ticket.executionDomain === "android";

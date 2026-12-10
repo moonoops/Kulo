@@ -21,12 +21,14 @@ import {
   type ExternalClientConnection, type TicketRecord, type WorkerReportRecord,
 } from "@kulo/protocol";
 import { isProtectedAcpPath } from "../packages/env/src/external-agent-drivers.js";
+import { filterNativeAgentEnvironment } from "../packages/env/src/external-agent-env.js";
 import { startExternalAgentMcp, startMainBrainMcp } from "../packages/env/src/loopback-mcp-server.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { SharedBrowserPoolError } from "../packages/env/src/shared-browser-pool.js";
 import { resolveAgentDispatch } from "../packages/hub/src/agent-routing.js";
 import { createHubCapabilityAssembly } from "../packages/hub/src/core/hub-capabilities-wiring.js";
 import { createExternalAgentToolHandler } from "../packages/hub/src/external-agent-tools.js";
+import { MainBrainAcpRunner } from "../packages/hub/src/main-brain-acp-runner.js";
 import { createOrchestratorCodingGuardExtension } from "../packages/hub/src/orchestrator-coding-guard.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings-doc.js";
@@ -250,9 +252,10 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
 
     const claudeMain = arb({ kind: "claude-code", nativeWebSearch: true });
     expect(claudeMain).toEqual(arb({ kind: "claude-code", nativeWebSearch: true }));
-    expect(claudeMain.enabledMcpTools).not.toContain("kulo_web");
-    expect(claudeMain.suppressedReasons.kulo_web).toBe("native_web_search");
+    expect(claudeMain.enabledMcpTools).toContain("kulo_web");
     expect(claudeMain.enabledMcpTools).toContain("kulo_present");
+    expect(arb({ kind: "opencode", nativeWebSearch: true }).enabledMcpTools).toContain("kulo_web");
+    expect(arb({ kind: "claude-code", scope: "worker_project", nativeWebSearch: true }).suppressedReasons.kulo_web).toBe("native_web_search");
 
     const dshWorker = arb({ kind: "dsh", scope: "worker_project", promptCapabilities: { image: false }, nativeWebSearch: false });
     expect(dshWorker.enabledMcpTools).toEqual(expect.arrayContaining(["kulo_present", "kulo_web"]));
@@ -629,7 +632,8 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
 
     const dshProj = projectKuloSkillsForAgent({ stateDir, kind: "dsh", skills });
     expect(fs.statSync(j(dshProj.bundleRoot, "dsh-patch.yml")).mode & 0o777).toBe(0o400);
-    expect(dshProj.dshPatchYaml).toContain("skill-filesystem:");
+    expect(dshProj.dshPatchYaml).toContain("- id: skill-filesystem");
+    expect(dshProj.dshPatchYaml).toContain("customSkillDirs:");
     expect(dshProj.dshPatchYaml).toContain(JSON.stringify(j(dshProj.bundleRoot, ".agents", "skills")));
 
     const symlinkDir = j(root, "sym-dir");
@@ -827,5 +831,294 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
       envId: "local", onlineEnvIds: new Set(["local"]),
       mainBrain: { enabled: true, provider: "acp:antigravity", posture: "isolated_brain", clientId: agyClient.id, envId: "local" },
     })).toThrow(expect.objectContaining({ code: "no_external_worker_available" }));
+  });
+
+  it("11. Same-class ACP warm-pool, MCP, env filter, skill sanitization, prewarm cache & arbitration regressions", async () => {
+    const root = useTempDir("kulo-same-class-");
+    const fakeHome = j(root, "home");
+    fs.mkdirSync(fakeHome, { recursive: true });
+
+    // 1. DSH closes warm session before lease release & rotates MCP cleanly on Turn 2
+    const dshPool = new WarmSessionPool({ idleTimeoutMs: 5_000 });
+    registerCleanup(() => dshPool.closeAll());
+    let dshActive = false;
+    let dshSid = "";
+    const dshMcpUrls: string[] = [];
+    const dshPipe = createFakeAcpPipe({
+      sessionIdPrefix: "dsh-s",
+      availableCommands: [{ name: "plan" }],
+      handlers: {
+        "session/new": (msg, pipe) => {
+          dshActive = true;
+          const sid = "dsh-s-1";
+          const servers = msg.params?.mcpServers as Array<{ url?: string; headers?: Array<{ value?: string }> }> | undefined;
+          dshMcpUrls.push(servers?.[0]?.url ?? "");
+          return { sessionId: sid, configOptions: [] };
+        },
+        "session/close": (_msg) => {
+          dshActive = false;
+          return {};
+        },
+        "session/resume": (msg) => {
+          if (dshActive) return void dshPipe.pipes[0]?.replyError(msg.id!, -32602, "Invalid params: session is already active");
+          dshActive = true;
+          const servers = msg.params?.mcpServers as Array<{ url?: string }> | undefined;
+          dshMcpUrls.push(servers?.[0]?.url ?? "");
+          return { sessionId: String(msg.params?.sessionId ?? "dsh-s-1"), configOptions: [] };
+        },
+      },
+      autoFinish: true,
+    });
+    const runDshTurn = async (reqId: string, sid?: string) => {
+      let done!: () => void;
+      const doneP = new Promise<void>((r) => { done = r; });
+      const launched = await launchMainBrainAcpTurn({
+        stateDir: j(root, "st-dsh-warm"),
+        executable: process.execPath,
+        homeDir: fakeHome,
+        pipe: dshPipe.pipeFactory,
+        warmPool: dshPool,
+        request: {
+          operation: "run", binding: { kind: "dsh", envId: "local" }, taskId: "mb-dsh", runEpoch: sid ? 2 : 1,
+          requestId: reqId, sessionId: sid, prompt: "hi", cwd: "/", readOnly: true, allowSubagents: false, timeoutMs: 5_000,
+          mainBrain: { mode: "main_brain", conversationId: 10, turnToken: `tok-${reqId}`, agentName: "kulo-main", posture: "isolated_brain", warmSession: true },
+        },
+        toolHandler: async () => ({ ok: true }),
+        event: () => {},
+        session: (s) => { dshSid = s; },
+        submitted: () => {},
+        complete: (st) => { expect(st).toBe("completed"); done(); },
+      });
+      await doneP;
+      launched.driver.close();
+      await launched.driver.cleanup?.();
+      await launched.mcp.close();
+    };
+    await runDshTurn("dsh-1");
+    await runDshTurn("dsh-2", dshSid);
+    expect(dshPipe.pipes).toHaveLength(1);
+    expect(dshPipe.sent.some((m) => m.method === "session/close")).toBe(true);
+    expect(dshMcpUrls.filter(Boolean)).toHaveLength(2);
+    expect(dshMcpUrls[0]).not.toBe(dshMcpUrls[1]);
+
+    // 2. Hermes bypasses warmPool so Turn 2 never talks to stale _servers MCP port
+    const hermesPool = new WarmSessionPool({ idleTimeoutMs: 5_000 });
+    registerCleanup(() => hermesPool.closeAll());
+    const hermesPipe = createFakeAcpPipe({ availableCommands: [{ name: "plan" }], autoFinish: true });
+    for (let i = 1; i <= 2; i++) {
+      let done!: () => void;
+      const doneP = new Promise<void>((r) => { done = r; });
+      const hTurn = await launchMainBrainAcpTurn({
+        stateDir: j(root, "st-hermes-fresh"),
+        executable: process.execPath,
+        homeDir: fakeHome,
+        pipe: hermesPipe.pipeFactory,
+        warmPool: hermesPool,
+        request: {
+          operation: "run", binding: { kind: "hermes", envId: "local" }, taskId: "mb-hermes-fresh", runEpoch: i,
+          requestId: `h-${i}`, prompt: `hi-${i}`, cwd: fakeHome, readOnly: false, allowSubagents: false, timeoutMs: 5_000,
+          mainBrain: { mode: "main_brain", conversationId: 11, turnToken: `tok-h-${i}`, agentName: "kulo-main", warmSession: true },
+        },
+        toolHandler: async () => ({ ok: true }),
+        event: () => {},
+        session: () => {},
+        submitted: () => {},
+        complete: () => done(),
+      });
+      await doneP;
+      hTurn.driver.close();
+      await hTurn.mcp.close();
+    }
+    expect(hermesPipe.pipes).toHaveLength(2);
+    expect(hermesPool.size).toBe(0);
+
+    // 3. OpenClaw (federated_os) allows httpMcp: false while opencode (isolated_brain) fails closed
+    const clawPipe = createFakeAcpPipe({ httpMcp: false, availableCommands: [{ name: "plan" }], autoFinish: true });
+    let clawDone!: () => void;
+    const clawDoneP = new Promise<void>((r) => { clawDone = r; });
+    const clawTurn = await launchMainBrainAcpTurn({
+      stateDir: j(root, "st-openclaw"),
+      executable: process.execPath,
+      homeDir: fakeHome,
+      pipe: clawPipe.pipeFactory,
+      request: {
+        operation: "run", binding: { kind: "openclaw", envId: "local" }, taskId: "mb-claw", runEpoch: 1,
+        requestId: "req-claw", prompt: "hi", cwd: fakeHome, readOnly: false, allowSubagents: false, timeoutMs: 5_000,
+        mainBrain: { mode: "main_brain", conversationId: 12, turnToken: "tok-claw", agentName: "kulo-main" },
+      },
+      toolHandler: async () => ({ ok: true }),
+      event: () => {},
+      session: () => {},
+      submitted: () => {},
+      complete: (st) => { expect(st).toBe("completed"); clawDone(); },
+    });
+    await clawDoneP;
+    clawTurn.driver.close();
+    await clawTurn.mcp.close();
+
+    const ocPipe = createFakeAcpPipe({ httpMcp: false, availableCommands: [{ name: "plan" }] });
+    await expect(launchMainBrainAcpTurn({
+      stateDir: j(root, "st-oc-nohttp"),
+      executable: process.execPath,
+      homeDir: fakeHome,
+      pipe: ocPipe.pipeFactory,
+      request: {
+        operation: "run", binding: { kind: "opencode", envId: "local" }, taskId: "mb-oc", runEpoch: 1,
+        requestId: "req-oc", prompt: "hi", cwd: "/", readOnly: true, allowSubagents: false, timeoutMs: 5_000,
+        mainBrain: { mode: "main_brain", conversationId: 13, turnToken: "tok-oc", agentName: "kulo-main" },
+      },
+      toolHandler: async () => ({}), event: () => {}, session: () => {}, submitted: () => {}, complete: () => {},
+    })).rejects.toThrow(/HTTP MCP/);
+
+    // 4. hermes & openclaw preserve multi-vendor LLM keys while stripping host/kulo secrets
+    for (const kind of ["hermes", "openclaw"] as const) {
+      const filtered = filterNativeAgentEnvironment({
+        PATH: "/usr/bin",
+        OPENROUTER_API_KEY: "or-key",
+        OPENAI_API_KEY: "oa-key",
+        ANTHROPIC_API_KEY: "an-key",
+        DEEPSEEK_API_KEY: "ds-key",
+        STRIPE_SECRET_KEY: "sk_live_secret",
+        CLOUDFLARE_API_TOKEN: "cf-tok",
+        KULO_HUB_TOKEN: "kulo-tok",
+      }, kind);
+      expect(filtered.OPENROUTER_API_KEY).toBe("or-key");
+      expect(filtered.OPENAI_API_KEY).toBe("oa-key");
+      expect(filtered.ANTHROPIC_API_KEY).toBe("an-key");
+      expect(filtered.DEEPSEEK_API_KEY).toBe("ds-key");
+      expect(filtered.STRIPE_SECRET_KEY).toBeUndefined();
+      expect(filtered.CLOUDFLARE_API_TOKEN).toBeUndefined();
+      expect(filtered.KULO_HUB_TOKEN).toBeUndefined();
+    }
+
+    // 5. Raw unsanitized SHA skill dirs never leak into antigravity --add-dir or claude --plugin-dir
+    const dirtySkill = j(root, "hub-skills", "packages", "dirty-skill", "b".repeat(64));
+    writeFile(j(dirtySkill, "SKILL.md"), "---\nname: dirty-skill\n---\nClean instructions.\n");
+    writeFile(j(dirtySkill, ".env"), "SECRET=leak");
+    const agyCleanCfg = prepareMainBrainAcpLaunchConfig({
+      stateDir: j(root, "st-clean-agy"), kind: "antigravity", skillBundlePaths: [dirtySkill], homeDir: fakeHome,
+    });
+    expect(agyCleanCfg.extraArgs?.includes(dirtySkill)).toBe(false);
+    expect(agyCleanCfg.extraArgs?.some((a) => a.includes("skill-bundles"))).toBe(true);
+    const claudeCleanCfg = prepareMainBrainAcpLaunchConfig({
+      stateDir: j(root, "st-clean-cc"), kind: "claude-code", skillBundlePaths: [dirtySkill], homeDir: fakeHome,
+    });
+    expect(claudeCleanCfg.extraArgs?.includes(dirtySkill)).toBe(false);
+    expect(claudeCleanCfg.extraArgs?.some((a) => a.includes("skill-bundles"))).toBe(true);
+
+    // 6. MainBrainAcpRunner.prewarm + ExternalAgentService.#prewarm hits WarmSessionPool cache even with installed skills
+    const prewarmRoot = j(root, "prewarm-ws");
+    fs.mkdirSync(prewarmRoot, { recursive: true });
+    const agyExe = makeExecutable(root, "bin/agy", "#!/bin/sh\necho ok\n");
+    const prewarmPipe = createFakeAcpPipe({ availableCommands: [{ name: "plan" }, { name: "dirty-skill" }], autoFinish: true });
+    const svcPre = new ExternalAgentService({
+      envId: "local", rootDir: prewarmRoot, projectRegistry: makeReg(root, "local"), pipeFactory: prewarmPipe.pipeFactory,
+    });
+    registerCleanup(() => svcPre.close());
+    const regPre = createRegistry();
+    const modelsPre = createModels();
+    modelsPre.setProvider(fauxProvider({ provider: "p", models: [{ id: "m" }] }).provider);
+    const hPre = await Harness.open(new MemoryStorage(), { models: modelsPre, registry: regPre }, BG);
+    registerCleanup(() => hPre.close(BG));
+    const agyConn: ExternalClientConnection = {
+      id: "antigravity:local", kind: "antigravity", envId: "local", executable: agyExe,
+      models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", isDefault: true }], verifiedAt: 1, updatedAt: 1,
+    };
+    const runner = new MainBrainAcpRunner({
+      harness: hPre,
+      envManager: {
+        localEnvId: "local",
+        listEnvs: () => [makeEnvDescriptor({ id: "local", rootDir: prewarmRoot })],
+        getEnvDescriptor: () => makeEnvDescriptor({ id: "local", rootDir: prewarmRoot }),
+        requestExternalAgent: (_envId, req) => svcPre.request(req),
+      },
+      getSettings: () => ({
+        model: { mainBrain: { enabled: true, provider: "acp:antigravity", modelId: "gemini-4-neon", clientId: agyConn.id, envId: "local" } },
+        externalClients: { [agyConn.id]: agyConn },
+        getSkillBundlePaths: async () => [dirtySkill],
+      }),
+      onLiveChange: () => {},
+    });
+    await runner.prewarm();
+    expect(prewarmPipe.pipes).toHaveLength(1);
+    const warmHitTurn = await svcPre.request({
+      operation: "run",
+      binding: { kind: "antigravity", envId: "local", executable: agyExe },
+      taskId: "mb-prewarm-hit", runEpoch: 1, requestId: "req-prewarm-hit",
+      prompt: "hello", cwd: "/", readOnly: true, allowSubagents: false, timeoutMs: 5_000,
+      skillBundlePaths: [dirtySkill],
+      mainBrain: { mode: "main_brain", conversationId: 14, turnToken: "tok-pw", agentName: "kulo-main", posture: "isolated_brain", warmSession: true },
+    });
+    expect(warmHitTurn.type).toBe("run");
+    await waitFor(async () => {
+      const r = await svcPre.request({ operation: "inspect", runId: "req-prewarm-hit" });
+      return r.type === "run" && r.run.state === "completed";
+    });
+    expect(prewarmPipe.pipes).toHaveLength(1);
+
+    // Hermes #prewarm does not spawn warm process
+    const hermesExe = makeExecutable(root, "bin/hermes-acp", "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.0.0; exit 0; fi\nexit 0\n");
+    const preHermes = await svcPre.request({
+      operation: "prewarm",
+      binding: { kind: "hermes", envId: "local", executable: hermesExe },
+      mainBrain: { mode: "main_brain", agentName: "kulo-main", posture: "federated_os" },
+    });
+    expect(preHermes.type).toBe("detection");
+
+    // 7. ExternalAgentService honors browserPoolEnabled/desktopEnabled/enabledMcpTools even when taskTools=false, and Hub uses DEFAULT_HINTS_BY_KIND
+    const workerProjDir = j(prewarmRoot, "proj-w");
+    fs.mkdirSync(workerProjDir, { recursive: true });
+    let listedWorkerTools: string[] = [];
+    let wDone!: () => void;
+    const wDoneP = new Promise<void>((r) => { wDone = r; });
+    const workerMcpPipe = createFakeAcpPipe({
+      onTurn: async (turn) => {
+        listedWorkerTools = await mcpClient(turn.mcpUrl!, turn.mcpAuth!).list();
+        turn.emitText("worker-done");
+        turn.finish("end_turn");
+        wDone();
+      },
+    });
+    const opencodeExe = makeExecutable(root, "bin/opencode", "#!/bin/sh\necho ok\n");
+    const svcW = new ExternalAgentService({
+      envId: "local", rootDir: prewarmRoot, projectRegistry: makeReg(root, "local"),
+      pipeFactory: workerMcpPipe.pipeFactory, toolHandler: async () => ({ ok: true }),
+    });
+    registerCleanup(() => svcW.close());
+    await svcW.request({
+      operation: "run", binding: { kind: "opencode", envId: "local", executable: opencodeExe },
+      taskId: "T-W-FLAGS", runEpoch: 1, requestId: "req-w-flags",
+      prompt: "inspect", cwd: workerProjDir, workspaceMode: "direct",
+      readOnly: false, allowSubagents: false, taskTools: false, timeoutMs: 5_000,
+      enabledMcpTools: ["kulo_task_context", "kulo_browser", "kulo_desktop"],
+      browserPoolEnabled: false, desktopEnabled: true, androidAvailable: false,
+    });
+    await wDoneP;
+    expect(listedWorkerTools).toContain("kulo_desktop");
+    expect(listedWorkerTools).not.toContain("kulo_browser");
+
+    const capW = createHubCapabilityAssembly({
+      stateDir: j(root, "st-cap-w"), harness: hPre, envManager: { localEnvId: "local", listEnvs: () => [] } as never,
+      computer: { settings: { browserEnabled: true, desktopEnabled: true } } as never,
+      settingsStore: {
+        getExecutionTrustMode: () => "sandboxed",
+        getRoles: () => defaultRolePresets(),
+        getExternalClients: () => ({}),
+      } as never,
+      ambientModel: {} as never,
+      memoryRuntime: { builtinMemory: { isEffectiveActive: () => true, isSharedEffectiveActive: () => true } } as never,
+      getEffectiveMemoryConfig: () => ({ enabled: false } as never),
+      personality: {} as never, skills: {} as never, search: {} as never, uploads: new KuloUploadStore(j(root, "up-w")),
+      uiCards: {} as never, voice: {} as never, mediaJobs: {} as never, appleHealth: {} as never,
+      connectionsBridge: {} as never, getAndroidHubId: () => "hub-1", redact: (t) => t,
+    });
+    const ocWorkerTools = capW.resolveExternalWorkerMcpTools(makeTicket({
+      externalExecution: { runId: "r-oc", binding: { kind: "opencode", envId: "local", verifiedAt: 1 }, allowSubagents: false, children: {} },
+    }));
+    const cursorWorkerTools = capW.resolveExternalWorkerMcpTools(makeTicket({
+      externalExecution: { runId: "r-cur", binding: { kind: "cursor", envId: "local", verifiedAt: 1 }, allowSubagents: false, children: {} },
+    }));
+    expect(ocWorkerTools).not.toContain("kulo_web");
+    expect(cursorWorkerTools).toContain("kulo_web");
   });
 });

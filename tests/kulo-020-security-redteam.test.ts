@@ -124,9 +124,11 @@ describe("1. skill-projector.ts security red-team", () => {
       skills: [{ id: "inj-skill", name: injName, description: injDesc, sourceDir: cleanSrc }],
     });
     const patchLines = dshProj.dshPatchYaml!.trimEnd().split("\n");
-    expect(patchLines).toHaveLength(5);
-    expect(patchLines[4]!.startsWith('    - "')).toBe(true);
-    expect(JSON.parse(patchLines[4]!.slice(6))).toBe(dshProj.nativeSkillDirs[0]);
+    expect(patchLines).toHaveLength(7);
+    expect(patchLines[0]).toBe("- id: skill-filesystem");
+    expect(patchLines[5]).toBe("    customSkillDirs:");
+    expect(patchLines[6]!.startsWith('      - "')).toBe(true);
+    expect(JSON.parse(patchLines[6]!.slice(8))).toBe(dshProj.nativeSkillDirs[0]);
 
     const fallbackMd = fs.readFileSync(j(dshProj.nativeSkillDirs[0]!, "inj-skill", "SKILL.md"), "utf8");
     const fmLines = fallbackMd.trimEnd().split("\n");
