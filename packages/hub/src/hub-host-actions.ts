@@ -334,9 +334,13 @@ export class HubHostActions {
         }, context);
         await runtimeGates.broadcastTickets(context);
       }
+      const cfgSnap = await harness.snapshot(KuloSettingsDoc, context);
+      const decideTool = isMainBrainProviderId(cfgSnap?.model?.mainBrain?.provider)
+        ? `kulo_tasks(action="decide_host_action", request_id="${confirmation.id}", decision="approve"|"deny")`
+        : "kulo_host_action_decide";
       return {
         status: "awaiting_user_confirmation", requestId: confirmation.id, cardId: confirmation.cardId!, envId: payload.envId, envName: payload.envName,
-        message: "已向用户弹出本机操作确认卡片（含允许/拒绝/手动输入），对话不阻塞；若用户直接在聊天中回复，你可以再次调用 kulo_host_action_decide 直接执行并自动收口该卡片。",
+        message: `已向用户弹出本机操作确认卡片（含允许/拒绝/手动输入），对话不阻塞；若用户直接在聊天中回复，你可以再次调用 ${decideTool} 直接执行并自动收口该卡片。`,
       };
     }
 

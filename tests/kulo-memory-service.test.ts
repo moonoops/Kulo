@@ -2584,7 +2584,7 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
     const boosted = await call({ action: "recall", query: "Deployment checklist canary rollout", limit: 2 }) as { results: Array<{ scope: string }> };
     eq(boosted.results[0]?.scope, "topic");
 
-    // 3. budget="high" returns 20 (restored from 10), and pure date-window scan works with empty query
+    // 3. budget="high" returns 20 (restored from 10), truncated recall attaches JIT hint, and pure date-window scan works with empty query
     for (let i = 0; i < 22; i++) {
       await svc.store.retain({
         callerRole: "router", bank: "private", scopeKind: "global", source: "flush", sourceId: `batch:${i}`,
@@ -2592,15 +2592,30 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
         content: `Marathon training log entry ${i} quantum_batch`, now: Date.UTC(2023, 2, 10 + (i % 5), 12, i, 0),
       });
     }
-    const highRes = await call({ action: "recall", query: "quantum_batch", budget: "high" }) as { count: number; results: Array<{ date: string }> };
-    eq(highRes.count, 20);
+    const midRes = await call({ action: "recall", query: "quantum_batch", limit: 10 }) as {
+      count: number; totalMatched?: number; truncated?: boolean; hint?: string;
+    };
+    eq([midRes.count, midRes.totalMatched, midRes.truncated], [10, 22, true]);
+    has(midRes.hint ?? "", "Showing 10 of 22 matches");
+    has(midRes.hint ?? "", "limit=20");
+    has(midRes.hint ?? "", "after/before (YYYY-MM-DD)");
+
+    const highRes = await call({ action: "recall", query: "quantum_batch", budget: "high" }) as {
+      count: number; totalMatched?: number; truncated?: boolean; hint?: string; results: Array<{ date: string }>;
+    };
+    eq([highRes.count, highRes.totalMatched, highRes.truncated], [20, 22, true]);
+    has(highRes.hint ?? "", "Showing 20 of 22 matches");
+    has(highRes.hint ?? "", "after/before (YYYY-MM-DD)");
+    expect(highRes.hint).not.toContain("limit=20");
     is(highRes.results.every((r) => /^2023-03-1[0-4]$/.test(r.date)), true);
 
     const dateScan = await call({ action: "recall", query: "", after: "2023-03-10", before: "2023-03-10", limit: 20 }) as {
-      count: number; window: { after: string; before: string }; results: Array<{ date: string }>;
+      count: number; truncated?: boolean; hint?: string; window: { after: string; before: string }; results: Array<{ date: string }>;
     };
     eq(dateScan.window, { after: "2023-03-10", before: "2023-03-10" });
     is(dateScan.count > 0 && dateScan.results.every((r) => r.date === "2023-03-10"), true);
+    is(dateScan.truncated, undefined);
+    is(dateScan.hint, undefined);
 
     await rej(call({ action: "recall", after: "2023-05-10", before: "2023-05-01" }), { code: "invalid_main_brain_tool_arguments" });
     await rej(call({ action: "recall", after: "2023-02-29" }), { code: "invalid_main_brain_tool_arguments" });
@@ -2611,13 +2626,31 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
     const afterPurge = await call({ action: "recall", query: "oat milk latte", scope: "topic" }) as { count: number };
     is(afterPurge.count, 0);
 
-    // 5. history_search passes date bounds, scope, limit, and attaches YYYY-MM-DD dates
+    // 5. history_search passes date bounds, scope, limit, attaches YYYY-MM-DD dates, and emits JIT hint only when truncated
     const histRes = await call({ action: "history_search", query: "alpha deploy note", scope: "conversation", after: "2023-04-15", before: "2023-04-15", limit: 5 }) as {
-      matches: Array<{ date: string; excerpt: string }>;
+      matches: Array<{ date: string; excerpt: string }>; truncated?: boolean; hint?: string;
     };
     eq(histRes.matches.length, 1);
     eq(histRes.matches[0]?.date, "2023-04-15");
     has(histRes.matches[0]!.excerpt, "alpha deploy note");
+    is(histRes.truncated, undefined);
+    is(histRes.hint, undefined);
+
+    for (let i = 0; i < 3; i++) {
+      await convA.submit({
+        type: "write", requestId: `h-trunc-${i}`,
+        entry: {
+          kind: KuloUserEntry.kind, data: { text: `truncation marker entry ${i}`, attachments: [], createdAt: Date.UTC(2023, 3, 16 + i, 9, 0, 0) },
+          model: [{ role: "user", content: `truncation marker entry ${i}`, timestamp: Date.UTC(2023, 3, 16 + i, 9, 0, 0) }],
+        },
+      }, BG);
+    }
+    const histTrunc = await call({ action: "history_search", query: "truncation marker", scope: "conversation", limit: 2 }) as {
+      matches: Array<{ date: string }>; truncated?: boolean; hint?: string; nextCursor?: string;
+    };
+    eq([histTrunc.matches.length, histTrunc.truncated, Boolean(histTrunc.nextCursor)], [2, true, true]);
+    has(histTrunc.hint ?? "", "limit=20");
+    has(histTrunc.hint ?? "", "after/before (YYYY-MM-DD)");
   });
 
   it("mirrors real caller identity, temporal_window, scope & budget/max_tokens onto the Hindsight engine path", async () => {

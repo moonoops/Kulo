@@ -90,6 +90,8 @@ function splitShellSegments(command: string): string[] | undefined {
   return segs.filter(Boolean);
 }
 
+const MAX_EXECUTE_COMMAND_CHARS = 16_000;
+
 /**
  * Hard security redline check for worker shell `execute` permission auto-approval.
  * Fails closed: returns true (must escalate, NEVER auto-approve) on catastrophic/destructive commands,
@@ -97,7 +99,7 @@ function splitShellSegments(command: string): string[] | undefined {
  */
 export function hasHardExecuteRedline(command: string): boolean {
   const trimmed = command.trim();
-  if (!trimmed || trimmed.length > 4000 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(trimmed)) return true;
+  if (!trimmed || trimmed.length > MAX_EXECUTE_COMMAND_CHARS || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(trimmed)) return true;
   if (P.classifyShellSafetyFloor(trimmed, { blockForcePush: true }).verdict !== "safe") return true;
   if (P.detectOutwardShellCommands(trimmed).length > 0) return true;
   if (HARD_REDLINE_CMD_RE.test(trimmed) || HARD_SENSITIVE_PATH_RE.test(trimmed)) return true;

@@ -149,10 +149,17 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
         caller, bank: "private" as const, query: r.query, scope: r.scope, limit, afterMs: r.afterMs, beforeMs: r.beforeMs,
         onRecallMeta: (m: { totalMatched: number; truncated: boolean }) => { recallMeta = m; },
       }), BG);
+      const truncated = Boolean(recallMeta?.truncated);
+      const hint = truncated
+        ? (limit < MAIN_BRAIN_RECALL_LIMITS.max
+          ? `Showing ${hits.length} of ${recallMeta!.totalMatched} matches. Retry with limit=${MAIN_BRAIN_RECALL_LIMITS.max} and/or narrower after/before (YYYY-MM-DD) dates if the needed fact or latest update is missing.`
+          : `Showing ${hits.length} of ${recallMeta!.totalMatched} matches. Retry with narrower after/before (YYYY-MM-DD) dates or more specific keywords if the needed fact or latest update is missing.`)
+        : undefined;
       return compact({
         engine: "builtin", count: hits.length,
-        totalMatched: recallMeta?.truncated ? recallMeta.totalMatched : undefined,
-        truncated: recallMeta?.truncated ? true : undefined,
+        totalMatched: truncated ? recallMeta!.totalMatched : undefined,
+        truncated: truncated ? true : undefined,
+        hint,
         window,
         results: hits.map((x) => compact({
           id: x.id, date: formatMemoryDate(x) || undefined, scope: x.scopeKind, category: x.category, text: x.content,
@@ -176,12 +183,20 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
       return { engine: "builtin", ...res };
     },
     historySearch: async (convId, query, o) => {
+      const limit = o?.limit ?? MAIN_BRAIN_HISTORY_LIMITS.default;
       const res = await d.history.search(convId, compact({
-        query, scope: o?.scope ?? "conversation", limit: o?.limit ?? MAIN_BRAIN_HISTORY_LIMITS.default,
+        query, scope: o?.scope ?? "conversation", limit,
         after: o?.afterMs, before: o?.afterMs !== undefined && o?.beforeMs === o.afterMs ? o.beforeMs + 1 : o?.beforeMs,
       }), BG);
+      const truncated = Boolean(res.nextCursor || (res as { truncated?: boolean }).truncated);
+      const hint = truncated
+        ? (limit < MAIN_BRAIN_HISTORY_LIMITS.max
+          ? `Showing ${res.matches.length} matches (more exist). Retry with limit=${MAIN_BRAIN_HISTORY_LIMITS.max} and/or narrower after/before (YYYY-MM-DD) dates if the needed turn is missing.`
+          : `Showing ${res.matches.length} matches (more exist). Retry with narrower after/before (YYYY-MM-DD) dates or a more specific query if the needed turn is missing.`)
+        : undefined;
       return {
         ...res,
+        ...(truncated ? { truncated: true, hint } : {}),
         matches: res.matches.map((m) => compact({ ...m, date: formatMemoryDate({ createdAt: m.createdAt, updatedAt: m.createdAt }) || undefined })),
       };
     },

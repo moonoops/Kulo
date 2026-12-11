@@ -188,7 +188,9 @@ export async function handleExternalAgentPermission(
     }
   }, ctx);
   await rt._broadcastTickets(ctx);
-  const decideTool = isAcpMainBrain(rt) ? "kulo_tasks(action='approve_permission', mode='decide')" : "kulo_external_permission(mode='decide')";
+  const decideTool = isAcpMainBrain(rt)
+    ? `kulo_tasks(action="approve_permission", task_id="${ticketId}", permission_id="${permissionId}", run_epoch=${runEpoch}, mode="decide", choice_id="<cid>")`
+    : "kulo_external_permission(mode='decide')";
   return {
     status: "awaiting_user_confirmation", cardId: c.cardId, requestId: c.id, ticketId, runEpoch, permissionId,
     message: `已向用户展示外部智能体权限确认卡片（含选项与手动输入），对话不阻塞；若用户直接在聊天中回复，可再次调用 ${decideTool} 立即生效并自动收口卡片。`,
@@ -256,8 +258,8 @@ export async function askUserForTicket(
   }, ctx);
   await rt._broadcastTickets(ctx);
   const acp = isAcpMainBrain(rt);
-  const steerName = acp ? "kulo_tasks(action='steer')" : "kulo_steer";
-  const stopName = acp ? "kulo_tasks(action='stop')" : "kulo_stop";
+  const steerName = acp ? `kulo_tasks(action="steer", task_id="${tk.id}", text="...")` : "kulo_steer";
+  const stopName = acp ? `kulo_tasks(action="stop", task_id="${tk.id}")` : "kulo_stop";
   return {
     status: "awaiting_user_decision", ticketId: tk.id, ...compact({ cardId, requestId }), question, options,
     message: `已向用户发起任务决策确认（支持按钮选择、手动输入或在聊天中直接回复，对话不阻塞；若用户在聊天中回复继续方案，调用 ${steerName} 即可恢复任务并自动收口卡片；若用户明确取消、暂不授权或要求结束任务，请直接调用 ${stopName}，系统会直接停止任务并自动收口卡片，切勿用 ${steerName} 让 Worker 自行结束）。`,
