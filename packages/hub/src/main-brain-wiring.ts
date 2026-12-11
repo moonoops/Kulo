@@ -453,7 +453,12 @@ export function createMainBrainWiring(d: {
       return t ? { projectId: t.projectId ?? undefined, targetDeviceId: t.targetDeviceId } : undefined;
     },
     materializeImageAttachments: (e, c, ids, ep) => materializeImages(d.envManager, d.uploads, e, c, ids, ep),
-    getTurnContext: createMainBrainAutoRecall({ harness: d.harness, builtinMemory: d.memory.builtinMemory, redact: d.redact }),
+    getTurnContext: createMainBrainAutoRecall({
+      harness: d.harness,
+      builtinMemory: d.memory.builtinMemory,
+      getEffectiveConfig: d.memory.getEffectiveConfig,
+      redact: d.redact,
+    }),
   });
   d.memory.builtinMemory.setExternalBusyCheck?.((cid) => runner.isBusy(cid));
   const memoryBridge = createMainBrainMemoryBridge({

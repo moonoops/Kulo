@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { getOrThrow, type ExecutionEnv, type FileInfo } from "@earendil-works/pi-durable/env";
-import type { TicketRecord } from "@kulo/protocol";
+import {
+  hasDisallowedHiddenPathSegment, isBenignProjectDotfile, isSensitiveDeliverableFilename, type TicketRecord,
+} from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import * as EF from "./execution-files.js";
 import { normalizeUploadMimeType } from "./uploads.js";
@@ -10,7 +12,7 @@ export const MAX_TASK_DELIVERABLE_BYTES = 25 * 1024 * 1024;
 const EXT = "html?|pdf|txt|md|markdown|json|jsonl|csv|tsv|ya?ml|xml|css|m?js|ts|tsx|jsx|py|sh|log|zip|png|jpe?g|webp|gif|svg|mp3|wav|m4a|ogg|flac|mp4|webm|mov|docx?|xlsx?|pptx?";
 const FILE_NAME = new RegExp(`\\.(?:${EXT})$`, "i");
 const SIMPLE_REF = new RegExp(`(?:[A-Za-z]:[\\\\/]|/)?(?:[\\w@+~%.-]+[\\\\/])*[\\w@+~%.-]+\\.(?:${EXT})\\b`, "gi");
-const SENSITIVE = /^(?:credentials?(?:\.[^.]+)?|auth\.json|secrets?(?:\.[^.]+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:key|p12|pfx))$/i;
+const DOTFILE_REF = /(?:^|[^\w@+~%./\\-])((?:[A-Za-z]:[\\/]|\/)?(?:[\w@+~%.-]+[\\/])*\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)(?=$|[\s,.;:!?）)】"'`，。、；：！？]|[^\w@+~%./\\-])/g;
 const baseName = (v: string) => EF.normExecPath(v).split("/").at(-1) ?? "";
 
 export class TaskDeliverableError extends KuloHttpError {
@@ -30,13 +32,14 @@ export function reportFileReferences(report: TaskDeliverableOptions["ticket"]["l
   const refs = new Set<string>();
   const add = (v: string) => {
     const c = v.trim().replace(/^<|>$/g, "");
-    if (c && c.length <= 4096 && FILE_NAME.test(c) && !/^[a-z][a-z\d+.-]*:\/\//i.test(c)) refs.add(c);
+    if (c && c.length <= 4096 && (FILE_NAME.test(c) || isBenignProjectDotfile(baseName(c))) && !/^[a-z][a-z\d+.-]*:\/\//i.test(c)) refs.add(c);
   };
   const rest = `${report.deliverable ?? ""}\n${report.summary}`.slice(0, 64_000).replace(/`([^`\n]+)`|\[[^\]\n]*\]\(([^)\n]+)\)|https?:\/\/[^\s<>]+/g, (m, code?: string, link?: string) => {
     if (code || link) add(code ?? link!);
     return " ".repeat(m.length);
   });
   for (const m of rest.matchAll(SIMPLE_REF)) add(m[0]);
+  for (const m of rest.matchAll(DOTFILE_REF)) add(m[1]!);
   return [...refs].slice(0, 16);
 }
 
@@ -57,7 +60,7 @@ async function resolveFile(o: TaskDeliverableOptions, ref: string): Promise<Reso
     const lexRoot = EF.isWithinExecPath(target, absRoot) ? absRoot : canonRoot;
     const rel = EF.normExecPath(target).slice(EF.normExecPath(lexRoot).length + 1);
     const parts = EF.normExecPath(rel).replace(/^[A-Za-z]:\//, "").split("/").filter(Boolean);
-    if (!parts.length || parts.some((p) => p.startsWith(".") || SENSITIVE.test(p)) || /[\x00-\x1f\x7f]/.test(rel)) {
+    if (!parts.length || hasDisallowedHiddenPathSegment(parts) || parts.some((p) => isSensitiveDeliverableFilename(p)) || /[\x00-\x1f\x7f]/.test(rel)) {
       fail(403, "task_deliverable_forbidden", "不能读取隐藏文件、凭据文件或上级目录。");
     }
     matchedRoot = true;
@@ -76,8 +79,12 @@ async function resolveFile(o: TaskDeliverableOptions, ref: string): Promise<Reso
     if (info.kind !== "file") fail(403, "task_deliverable_forbidden", "只能读取交付的普通文件。");
     if (!Number.isSafeInteger(info.size) || info.size < 0 || info.size > MAX_TASK_DELIVERABLE_BYTES) fail(413, "task_deliverable_too_large", "交付文件最大支持 25 MiB。");
     const canonTarget = getOrThrow(canonical);
-    if (!EF.isWithinExecPath(canonTarget, canonRoot) || protRoots.some((r) => EF.isWithinExecPath(canonTarget, r))) {
+    if (!EF.isWithinExecPath(canonTarget, canonRoot) || EF.normExecPath(canonTarget) === EF.normExecPath(canonRoot) || protRoots.some((r) => EF.isWithinExecPath(canonTarget, r))) {
       fail(403, "task_deliverable_forbidden", "文件实际位置超出了任务授权目录。");
+    }
+    const canonParts = EF.normExecPath(canonTarget).slice(EF.normExecPath(canonRoot).length + 1).replace(/^[A-Za-z]:\//, "").split("/").filter(Boolean);
+    if (!canonParts.length || hasDisallowedHiddenPathSegment(canonParts) || canonParts.some((p) => isSensitiveDeliverableFilename(p))) {
+      fail(403, "task_deliverable_forbidden", "不能读取隐藏文件、凭据文件或上级目录。");
     }
     const name = baseName(checked), id = createHash("sha256").update(checked).digest("hex").slice(0, 32);
     return {

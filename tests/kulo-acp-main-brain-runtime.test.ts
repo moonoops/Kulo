@@ -31,7 +31,12 @@ import {
   hasVerifiedExternalWorkers, MainBrainAcpRunner, MainBrainStateDoc, pickRunnerFallbackPermissionChoice,
   resolveEffectiveMainBrainPosture,
 } from "../packages/hub/src/main-brain-acp-runner.js";
-import { createMainBrainMcpDispatcher, sumMainBrainTicketForTest } from "../packages/hub/src/main-brain-wiring.js";
+import {
+  createMainBrainMcpDispatcher, createMainBrainWiring, sumMainBrainTicketForTest,
+} from "../packages/hub/src/main-brain-wiring.js";
+import { RECALLED_HINDSIGHT_MEMORY_OPEN, RECALLED_MEMORY_CLOSE } from "../packages/hub/src/main-brain-auto-recall.js";
+import { makeHindsightConfig } from "./helpers/domain-fixtures.js";
+import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { parseMainBrainConfig } from "../packages/hub/src/settings-roles.js";
 import { createCapabilityKernel } from "../packages/hub/src/capability-kernel.js";
 import { KuloStateDoc, toTicketCardView } from "../packages/hub/src/state.js";
@@ -1412,5 +1417,118 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       { action: "import", id: undefined, source: "https://example.com/skill.md" },
       { action: "enable", id: "humanizer", source: undefined },
     ]);
+  });
+
+  it("18. createMainBrainWiring wires Hindsight auto-recall into MainBrainAcpRunner turns when Hindsight is enabled", async () => {
+    const rKey = "kulo-wiring-router-token-0123456789abcdef";
+    const wKey = "kulo-wiring-worker-token-fedcba9876543210";
+    const srv = await createMockHttpServer((req) => {
+      const auth = String(req.headers.authorization ?? "");
+      const role = auth === `Bearer ${rKey}` ? "router" : auth === `Bearer ${wKey}` ? "worker" : "anon";
+      if (role === "anon") return { status: 401, body: {} };
+      if (req.pathname === "/v1/kulo/access") {
+        return {
+          status: 200,
+          body: {
+            policyVersion: 1, role,
+            banks: {
+              private: { id: "priv", read: role === "router", write: role === "router" },
+              shared: { id: "sh", read: true, write: role === "worker" },
+            },
+          },
+        };
+      }
+      if (req.pathname.includes("/sh/memories") && req.method === "POST" && role === "router") return { status: 403, body: {} };
+      if (req.pathname.endsWith("/priv/memories/recall")) {
+        return {
+          status: 200,
+          body: { results: [{ id: "m-w1", text: "User prefers dark-roast espresso", occurred_start: "2025-01-12" }] },
+        };
+      }
+      return { status: 404, body: {} };
+    });
+    regCleanup(() => srv.close());
+    const hsCfg = makeHindsightConfig(srv.url, {
+      enabled: true, accessMode: "kulo", routerApiKey: rKey, workerApiKey: wKey,
+      banks: { private: "priv", shared: "sh" },
+    });
+
+    const registry = createRegistry();
+    const scripted = createScriptedModels("test-api", "test-model", [() => textTurn("unused")]);
+    const harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry }, BG);
+    regCleanup(() => harness.close(BG));
+    const conv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const cid = Number(conv.id);
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics ??= {};
+      st.conversationToTopic ??= {};
+      st.topics["t-wiring"] = { id: "t-wiring", conversationId: cid, title: "Wiring", createdAt: 1, updatedAt: 1 };
+      st.conversationToTopic[String(cid)] = "t-wiring";
+    }, BG);
+    const sub = await conv.submit({
+      type: "write", requestId: "w-u1",
+      entry: {
+        kind: KuloUserEntry.kind,
+        data: { text: "Which espresso roast do I prefer?" },
+        model: [{ role: "user", content: "Which espresso roast do I prefer?", timestamp: 1 }],
+      } as never,
+    }, BG);
+    const st = await sub.status(BG);
+    const userEid = Number(st.status === "done" ? st.entry : 0);
+
+    let capturedPrompt = "";
+    const wiring = createMainBrainWiring({
+      harness,
+      envManager: {
+        localEnvId: "local",
+        listEnvs: () => [{ id: "local", name: "Local", platform: "darwin", online: true, rootDir: "/tmp" } as never],
+        getEnvDescriptor: () => ({ id: "local", name: "Local", platform: "darwin", online: true, rootDir: "/tmp" } as never),
+        setMainBrainToolHandler: () => {},
+        requestExternalAgent: async (_envId, req) => {
+          if (req.operation === "run") {
+            capturedPrompt = req.prompt;
+            return {
+              type: "run",
+              run: {
+                runId: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, state: "completed",
+                sessionId: "s-w1", startedAt: 1, updatedAt: 2, finishedAt: 2,
+                output: "Dark-roast espresso.", events: [],
+              } as never,
+            };
+          }
+          return { type: "ok" } as never;
+        },
+      } as never,
+      getSettings: () => ({
+        model: { mainBrain: { provider: "acp:hermes", modelId: "m-1" }, defaultProvider: "openai", defaultModel: "m-1" },
+        externalClients: { "hermes:local": { id: "hermes:local", kind: "hermes", envId: "local", verifiedAt: 1, models: [] } as never },
+      }),
+      getIdentityDir: () => mkTemp("kulo-mb-id-"),
+      ambientModel: { status: () => ({ configured: false }) as never, completeDedicatedBackgroundJson: async () => "" as never },
+      memory: {
+        getEffectiveConfig: () => hsCfg,
+        builtinMemory: { isEffectiveActive: () => false, recallForTool: async () => [], retainFromTool: async () => ({ id: "x", bank: "private", inserted: true }) },
+        getForgottenTerms: async () => [],
+      },
+      history: { search: async () => ({ scope: "conversation", query: "", matches: [], truncated: false }) },
+      uploads: { getUpload: () => null } as never,
+      projects: { list: async () => [] },
+      tickets: {
+        dispatch: { dispatchTicketForModel: async () => ({ ticket: { id: "T-1", status: "running" } } as never) },
+        stop: { stopTicket: async () => ({ id: "T-1", status: "stopped" } as never) },
+      },
+      onLiveChange: () => {},
+      redact: (t) => t,
+    });
+    regCleanup(() => wiring.close());
+
+    const turn = wiring.runner.enqueueTurn({
+      topicId: "t-wiring", conversationId: cid, inputEntryId: userEid, promptText: "Which espresso roast do I prefer?",
+    });
+    await turn.done;
+    expect(capturedPrompt).toContain(RECALLED_HINDSIGHT_MEMORY_OPEN);
+    expect(capturedPrompt).toContain("[2025-01-12] User prefers dark-roast espresso");
+    expect(capturedPrompt.indexOf(RECALLED_MEMORY_CLOSE)).toBeLessThan(capturedPrompt.indexOf("Which espresso roast do I prefer?"));
   });
 });

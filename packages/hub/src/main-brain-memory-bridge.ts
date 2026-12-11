@@ -105,14 +105,19 @@ export async function resolveMainBrainMemoryCaller(
   return compact({ role: "router" as const, conversationId: String(c.conversationId), projectId });
 }
 
+/** Resolves the live Main Brain caller for Hindsight (`session:root` on root topic, `session:<cid>` otherwise, plus `project:<pid>`). */
+export async function resolveMainBrainHindsightCaller(
+  harness: Pick<Harness, "snapshot">, c: MainBrainMemoryCaller,
+): Promise<MemoryCallerContext> {
+  const state = await harness.snapshot(KuloStateDoc, BG).catch(() => undefined);
+  const tid = state?.conversationToTopic?.[String(c.conversationId)] ?? (c.topicId || undefined);
+  const projectId = (tid ? state?.topics?.[tid]?.projectId : undefined) || undefined;
+  return compact({ role: "router" as const, conversationId: tid === "root" ? "root" : String(c.conversationId), projectId });
+}
+
 export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<MainBrainMemoryDeps, "redact"> {
   const bm = d.builtinMemory, memOff = { ok: false, message: "长期记忆服务未启用。" };
-  const resolveHindsightCaller = async (c: MainBrainMemoryCaller): Promise<MemoryCallerContext> => {
-    const state = await d.harness.snapshot(KuloStateDoc, BG).catch(() => undefined);
-    const tid = state?.conversationToTopic?.[String(c.conversationId)] ?? (c.topicId || undefined);
-    const projectId = (tid ? state?.topics?.[tid]?.projectId : undefined) || undefined;
-    return compact({ role: "router" as const, conversationId: tid === "root" ? "root" : String(c.conversationId), projectId });
-  };
+  const resolveHindsightCaller = (c: MainBrainMemoryCaller) => resolveMainBrainHindsightCaller(d.harness, c);
   const runHs = async (
     toolName: "hindsight_recall" | "hindsight_retain", args: Record<string, unknown>, config: HindsightMemoryConfig, caller: MemoryCallerContext,
   ) => {

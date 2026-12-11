@@ -281,19 +281,49 @@ export function buildOfflineReport(
   const files: P.ExternalAgentPendingReportFile[] = [];
   if (raw.files !== undefined) {
     if (!Array.isArray(raw.files) || raw.files.length > 16) throw new Error("Invalid report files");
-    const base = canon(st.executionCwd ?? st.cwd);
-    const scratch = st.scratchNotesDir ? canon(st.scratchNotesDir) : undefined;
+    const lexBase = path.resolve(st.executionCwd ?? st.cwd);
+    const base = canon(lexBase);
+    const lexScratch = st.scratchNotesDir ? path.resolve(st.scratchNotesDir) : undefined;
+    const scratch = lexScratch ? canon(lexScratch) : undefined;
     const dir = privDir(path.join(root, "outbox", sha256(st.run.id)));
     let total = 0;
     for (const [i, item] of raw.files.entries()) {
       if (!isObj(item)) throw new Error("Invalid file entry");
       const rawP = field(item.path, 4096, true)!;
-      const c = canon(path.isAbsolute(rawP) ? rawP : path.resolve(base, rawP));
-      if (!(within(c, base) || Boolean(scratch && within(c, scratch))) || overlapsProtected(c)) throw new Error(`File escapes workspace: ${rawP}`);
-      const ls = fs.lstatSync(c);
-      if (!ls.isFile() || ls.isSymbolicLink() || ls.size <= 0 || ls.size > 25 * 1024 * 1024 || (total += ls.size) > 50 * 1024 * 1024) throw new Error(`Invalid snapshot file: ${rawP}`);
+      if (CTRL_RE.test(rawP) || rawP.replace(/\\/g, "/").split("/").includes("..")) throw new Error(`Invalid snapshot file: ${rawP}`);
+      const abs = path.isAbsolute(rawP) ? path.resolve(rawP) : path.resolve(lexBase, rawP);
+      const matched = within(abs, lexBase) ? { lexRoot: lexBase, canonRoot: base }
+        : within(abs, base) ? { lexRoot: base, canonRoot: base }
+        : lexScratch && within(abs, lexScratch) ? { lexRoot: lexScratch, canonRoot: scratch! }
+        : scratch && within(abs, scratch) ? { lexRoot: scratch, canonRoot: scratch } : undefined;
+      if (!matched || abs === matched.lexRoot) throw new Error(`File escapes workspace: ${rawP}`);
+      const relSegs = path.relative(matched.lexRoot, abs).split(path.sep);
+      const relParts = path.relative(matched.lexRoot, abs).split(/[\\/]/);
+      if (!relParts.length || relParts.some((s) => !s || P.isSensitiveDeliverableFilename(s)) || P.hasDisallowedHiddenPathSegment(relParts)) {
+        throw new Error(`Disallowed snapshot file: ${rawP}`);
+      }
+      let cur = matched.lexRoot;
+      for (let k = 0; k < relSegs.length; k++) {
+        cur = path.join(cur, relSegs[k]!);
+        const stSeg = fs.lstatSync(cur);
+        if (stSeg.isSymbolicLink() || (k < relSegs.length - 1 ? !stSeg.isDirectory() : !stSeg.isFile())) {
+          throw new Error(`Invalid snapshot file: ${rawP}`);
+        }
+      }
+      const c = canon(abs);
+      if (!within(c, matched.canonRoot) || c === matched.canonRoot || overlapsProtected(c)) throw new Error(`File escapes workspace: ${rawP}`);
+      const canonParts = path.relative(matched.canonRoot, c).split(/[\\/]/);
+      if (!canonParts.length || canonParts.some((s) => !s || P.isSensitiveDeliverableFilename(s)) || P.hasDisallowedHiddenPathSegment(canonParts)) {
+        throw new Error(`Disallowed snapshot file: ${rawP}`);
+      }
+      const fd = fs.openSync(c, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      let bytes: Buffer;
+      try {
+        const ls = fs.fstatSync(fd);
+        if (!ls.isFile() || ls.size <= 0 || ls.size > 25 * 1024 * 1024 || (total += ls.size) > 50 * 1024 * 1024) throw new Error(`Invalid snapshot file: ${rawP}`);
+        bytes = fs.readFileSync(fd);
+      } finally { fs.closeSync(fd); }
       const snap = path.join(dir, `${reportId}-${i}-${safeSeg(path.basename(c)).slice(0, 80) || "file"}`);
-      const bytes = fs.readFileSync(c);
       fs.writeFileSync(snap, bytes, { mode: 0o600 });
       files.push(defined({
         originalPath: rawP, snapshotPath: snap, size: bytes.byteLength, sha256: sha256(bytes),

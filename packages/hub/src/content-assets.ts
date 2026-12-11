@@ -2,7 +2,7 @@ import path from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { getOrThrow, type ExecutionEnv, type FileInfo } from "@earendil-works/pi-durable/env";
-import { isHtmlArtifact, type ChatAttachment } from "@kulo/protocol";
+import { hasDisallowedHiddenPathSegment, isHtmlArtifact, isSensitiveDeliverableFilename, type ChatAttachment } from "@kulo/protocol";
 import { parse } from "acorn";
 import { parseHTML } from "linkedom";
 import { UiCardError, type UiAssetPublicationInput } from "./ui-cards.js";
@@ -14,7 +14,6 @@ export interface ExecutionAssetOptions {
 }
 
 const READ_BYTES = 256 * 1024;
-const SENSITIVE_NAME = /^(?:credentials?(?:\.[^.]+)?|auth\.json|secrets?(?:\.[^.]+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:key|p12|pfx))$/i;
 const EXTRA_MIMES: Record<string, string> = {
   ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
   ".otf": "font/otf", ".ico": "image/x-icon", ".avif": "image/avif", ".bmp": "image/bmp",
@@ -227,7 +226,9 @@ async function openExecutionAsset(inputPath: string, rawEnv: ExecutionEnv | unde
   const lexRoot = within(absolute, absRoot) ? absRoot : root;
   if (!within(absolute, lexRoot) || norm(absolute) === norm(lexRoot)) refuse("资源必须位于当前工作区内。");
   const relative = norm(absolute).slice(norm(lexRoot).length + 1).split("/");
-  if (relative.some((part) => !part || part.startsWith(".") || SENSITIVE_NAME.test(part))) refuse("不能发布隐藏文件或凭据文件。");
+  if (relative.some((part) => !part || isSensitiveDeliverableFilename(part)) || hasDisallowedHiddenPathSegment(relative)) {
+    refuse("不能发布隐藏文件或凭据文件。");
+  }
   const protectedRoots: string[] = [];
   for (const val of opts.protectedPaths) {
     const pAbs = await abs(val);
@@ -244,7 +245,11 @@ async function openExecutionAsset(inputPath: string, rawEnv: ExecutionEnv | unde
     if (i === relative.length - 1) checkInfo(info);
   }
   const canonical = await canon(absolute);
-  if (!within(canonical, root)) refuse("资源实际位置超出了当前工作区。");
+  if (!within(canonical, root) || norm(canonical) === norm(root)) refuse("资源实际位置超出了当前工作区。");
+  const canonRelative = norm(canonical).slice(norm(root).length + 1).split("/");
+  if (canonRelative.some((part) => !part || isSensitiveDeliverableFilename(part)) || hasDisallowedHiddenPathSegment(canonRelative)) {
+    refuse("不能发布隐藏文件或凭据文件。");
+  }
   if (protectedRoots.some((r) => within(canonical, r))) refuse("不能发布受保护的 Hub 或身份目录文件。");
   checkAborted(ctx);
   const reader = getOrThrow(await env.openBinaryReader(canonical, { noFollow: true }, ctx));

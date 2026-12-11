@@ -26,3 +26,4 @@ export * from "./android-validation.js";
 export * from "./assistant.js";
 export * from "./shell-safety-floor.js";
 export * from "./url-hygiene.js";
+export * from "./project-dotfiles.js";

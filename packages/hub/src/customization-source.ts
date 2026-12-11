@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { buildWorkerSandboxProfile, createMacSandboxCleanupCommand, defaultProtectedPaths } from "@kulo/env";
-import { redactSecrets } from "@kulo/protocol";
+import { hasDisallowedHiddenPathSegment, isBenignProjectDotfile, redactSecrets } from "@kulo/protocol";
 import { recoverCustomizationExecutions, type RecoveryReleaseManifest } from "@kulo/recovery";
 import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
@@ -64,8 +64,8 @@ function srcErr(msg: string): never {
   err("customization_source_invalid", msg);
 }
 const genNative = (rel: string) => /^packages\/hub\/native\/kulo-connector-[^/]+(?:\/|$)/.test(rel);
-const isExcluded = (name: string, rel: string, prefix: string, extraExt: boolean) =>
-  EXCLUDED.has(name) || (name.startsWith(".") && name !== ".gitignore")
+const isExcluded = (name: string, rel: string, prefix: string, extraExt: boolean, isDir = false) =>
+  EXCLUDED.has(name) || (name.startsWith(".") && (isDir || !isBenignProjectDotfile(name)))
   || (extraExt ? /\.(?:pem|key|p12|pfx|log|dmg|tsbuildinfo|sqlite(?:-shm|-wal)?)$/i : /\.(?:pem|key|p12|pfx)$/i).test(name)
   || /^(?:credentials?|auth|connection)\.json$/i.test(name) || name === ".DS_Store" || (!prefix && name === "AGENTS.md") || genNative(rel);
 const hubEntryOf = (trustedRoot: string) => fs.realpathSync(createRequire(path.join(fs.realpathSync(trustedRoot), "package.json")).resolve("@kulo/hub"));
@@ -228,7 +228,7 @@ async function collectSource(root: string): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
   await walkRegularTree(root, {
     maxFiles: 20_000, maxBytes: MAX_SRC, maxFileBytes: 16 * 1024 * 1024,
-    skip: (name, rel, prefix, isDir) => isExcluded(name, rel, prefix, true) || (!prefix && isDir && !TOP_DIRS.has(name)),
+    skip: (name, rel, prefix, isDir) => isExcluded(name, rel, prefix, true, isDir) || (!prefix && isDir && !TOP_DIRS.has(name)),
     onBad: () => err("source_link_unsupported", "源码包含不受支持的链接或文件。"),
     onLimit: () => err("customization_source_limit", "源码超出本地定制大小限制。"),
     onFile: async (abs, rel) => {
@@ -328,10 +328,12 @@ export async function prepareCustomizationSource(
     let total = 0;
     const inv: Record<string, string> = {};
     for (const f of raw.files) {
+      const segments = isRecord(f) && typeof f.path === "string" ? f.path.split("/") : [];
       if (
         !isRecord(f) || typeof f.path !== "string" || !f.path || f.path.length > 1024 || path.posix.isAbsolute(f.path)
         || /[\\\x00-\x1f\x7f:]/.test(f.path)
-        || f.path.split("/").some((p) => !p || p === "." || p === ".." || EXCLUDED.has(p) || (p.startsWith(".") && p !== ".gitignore"))
+        || segments.some((p) => !p || p === "." || p === ".." || EXCLUDED.has(p))
+        || hasDisallowedHiddenPathSegment(segments)
         || genNative(f.path) || Object.hasOwn(inv, f.path) || !isHex64(f.sha256)
         || typeof f.content !== "string" || f.content.length > 23 * 1024 * 1024 || typeof f.executable !== "boolean"
       ) srcErr("源码归档包含无效路径或内容。");
@@ -374,7 +376,7 @@ export async function prepareCustomizationSource(
     const sanitize = async (folder: string, prefix = "") => {
       for (const e of await fsp.readdir(folder, { withFileTypes: true })) {
         const file = path.join(folder, e.name), rel = prefix ? `${prefix}/${e.name}` : e.name;
-        if (isExcluded(e.name, rel, prefix, false) || (!prefix && e.name === "docs")) {
+        if (isExcluded(e.name, rel, prefix, false, e.isDirectory()) || (!prefix && e.name === "docs")) {
           await rmSafe(file);
           continue;
         }
