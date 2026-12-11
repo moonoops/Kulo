@@ -451,7 +451,7 @@ export function evaluateInScopeWorkerPermission(
   if (isExecuteKind) {
     const cmd = (perm.command ?? perm.title ?? "").trim();
     const ok = evaluateExecuteWorkerPermission({
-      command: cmd, trustMode, readOnly, allowedRoots, baseCwd, pathApi: api, isInsideDir, sensitiveReadRe: SENSITIVE_READ_SEG,
+      command: cmd, commandTruncated: perm.commandTruncated, trustMode, readOnly, allowedRoots, baseCwd, pathApi: api, isInsideDir, sensitiveReadRe: SENSITIVE_READ_SEG,
     });
     return ok ? allowId : undefined;
   }

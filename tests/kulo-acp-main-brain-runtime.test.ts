@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { AssistantEntry, createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import {
-  inspectSensitiveText, MAIN_BRAIN_MCP_TOOL_NAMES, mainBrainPostureForKind, redactSensitiveText,
+  EXTERNAL_PERMISSION_COMMAND_MAX_CHARS, inspectSensitiveText, MAIN_BRAIN_MCP_TOOL_NAMES, mainBrainPostureForKind, redactSensitiveText,
   resolveEffectiveExecutionMode, TRUSTED_HOST_EXECUTION_CAPABILITY,
   type ExternalAgentRequest, type ExternalAgentResponse, type ExternalAgentRun,
   type ExternalClientConnection,
@@ -14,7 +14,7 @@ import {
 import { getAcpFlavor } from "../packages/env/src/external-agent-acp.js";
 import { connectAcp, isProtectedAcpPath } from "../packages/env/src/external-agent-drivers.js";
 import { filterNativeAgentEnvironment } from "../packages/env/src/external-agent-env.js";
-import { ExternalAgentService } from "../packages/env/src/external-agents.js";
+import { ExternalAgentService, isExternalAgentResponse } from "../packages/env/src/external-agents.js";
 import { buildWorkerSandboxProfile, defaultProtectedPaths } from "../packages/env/src/isolation.js";
 import { KuloEnvAgent } from "../packages/env/src/agent.js";
 import { MAIN_BRAIN_MCP_TOOLS, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
@@ -40,7 +40,7 @@ import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { parseMainBrainConfig } from "../packages/hub/src/settings-roles.js";
 import { createCapabilityKernel } from "../packages/hub/src/capability-kernel.js";
 import { KuloStateDoc, toTicketCardView } from "../packages/hub/src/state.js";
-import { evaluateInScopeWorkerPermission, hasHardExecuteRedline } from "../packages/hub/src/ticket-dispatch.js";
+import { evaluateExecuteWorkerPermission, evaluateInScopeWorkerPermission, hasHardExecuteRedline } from "../packages/hub/src/ticket-dispatch.js";
 import {
   formatConnectionRequestMessage, formatExternalPermissionMessage, formatHostActionRequestMessage,
   formatUserTaskInstructionMessage, formatWorkerRecoveryMessage, formatWorkerWatchdogMessage,
@@ -1172,6 +1172,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       expect(cfgText).not.toContain("personal_mcp");
       expect(cfgText).not.toContain("hermes-acp");
       expect(cfgText).toContain("platform_toolsets:\n  acp:\n    - web");
+      expect(cfgText).toContain('tools:\n  tool_search:\n    enabled: "off"');
       expect(cfgText).toContain("mcp_servers: {}");
       expect(cfgText).toContain(`unmanaged_idle_exit_seconds: ${HERMES_ISOLATED_IDLE_EXIT_SECONDS}`);
       for (const ts of ["terminal", "file", "code_execution", "delegation", "memory", "session_search", "browser", "mobile_device"]) {
@@ -1187,8 +1188,36 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       else process.env.HERMES_HOME = prevEnv;
     }
 
-    // Empty source YAML also yields valid isolated config
-    expect(renderIsolatedHermesConfigYaml("")).toContain("platform_toolsets:\n  acp:\n    - web");
+    // Empty source YAML also yields valid isolated config with tool_search disabled
+    const emptyIsoYaml = renderIsolatedHermesConfigYaml("");
+    expect(emptyIsoYaml).toContain("platform_toolsets:\n  acp:\n    - web");
+    expect(emptyIsoYaml).toContain('tools:\n  tool_search:\n    enabled: "off"');
+
+    // Existing tools: section preserves sibling subkeys and replaces existing tool_search without duplicating top-level tools:
+    const existingToolsYaml = [
+      "model:",
+      "  default: qwen4-35b",
+      "tools:",
+      "  web:",
+      "    timeout_seconds: 20",
+      "  tool_search:",
+      "    enabled: auto",
+      "    max_results: 8",
+      "  custom_flag: true",
+      "",
+    ].join("\n");
+    const renderedExistingTools = renderIsolatedHermesConfigYaml(existingToolsYaml);
+    expect(renderedExistingTools.match(/^tools:/gm)).toHaveLength(1);
+    expect(renderedExistingTools.match(/^\s+tool_search:/gm)).toHaveLength(1);
+    expect(renderedExistingTools).toContain("  web:\n    timeout_seconds: 20");
+    expect(renderedExistingTools).toContain("  custom_flag: true");
+    expect(renderedExistingTools).toContain('  tool_search:\n    enabled: "off"');
+    expect(renderedExistingTools).not.toContain("max_results: 8");
+
+    // Empty inline tools: {} normalizes cleanly to a valid mapping
+    const emptyMapTools = renderIsolatedHermesConfigYaml("tools: {}\n");
+    expect(emptyMapTools.match(/^tools:/gm)).toHaveLength(1);
+    expect(emptyMapTools).toContain('tools:\n  tool_search:\n    enabled: "off"');
 
     // isolated_brain prompt carries delegation + anti-polling instructions
     const isoPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "en", kind: "hermes", posture: "isolated_brain", roles: verifiedRoles });
@@ -1623,5 +1652,155 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       expect(hasHardExecuteRedline(poisoned), poisoned.slice(-40)).toBe(true);
       expect(evaluateInScopeWorkerPermission(ticket, mkExec(poisoned), "trusted"), poisoned.slice(-40)).toBeUndefined();
     }
+  });
+
+  it("20. Env permission capture preserves up to 16k execute commands, validates via isExternalAgentResponse, and fails closed on commandTruncated", async () => {
+    const root = mkTemp("kulo-ext-perm-16k-");
+    const ws = path.join(root, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    const reg = new ProjectDirectoryRegistry({
+      deviceId: "local", filePath: path.join(root, ".kulo-env/grants.json"), scratchRoot: path.join(root, "scratch"),
+    });
+    const grant = reg.authorize({ projectId: "proj-16k", path: ws, operationId: "op-16k" });
+
+    const benignHeredoc = [
+      "python3 - <<'EOF'",
+      `payload = "${"x".repeat(7_500)}"`,
+      "print(len(payload))",
+      "EOF",
+    ].join("\n");
+    expect(benignHeredoc.length).toBeGreaterThan(7_500);
+    expect(benignHeredoc.length).toBeLessThan(EXTERNAL_PERMISSION_COMMAND_MAX_CHARS);
+
+    const oversizedTailPush = `${"echo ok\n".repeat(2_010)}git push origin main`;
+    expect(oversizedTailPush.length).toBeGreaterThan(EXTERNAL_PERMISSION_COMMAND_MAX_CHARS);
+
+    const acp = createFakeAcpPipe({
+      sessionIdPrefix: "opencode-s",
+      onTurn: (turn) => {
+        if (turn.promptText.includes("HEREDOC_TURN")) {
+          acp.emit({
+            jsonrpc: "2.0", id: "perm-heredoc", method: "session/request_permission",
+            params: {
+              sessionId: turn.sessionId,
+              toolCall: {
+                toolCallId: "tc-heredoc", kind: "execute", title: "Run inline python report",
+                rawInput: { command: benignHeredoc },
+              },
+              options: [
+                { optionId: "allow", kind: "allow_once", name: "Allow once" },
+                { optionId: "deny", kind: "reject_once", name: "Deny" },
+              ],
+            },
+          });
+        } else if (turn.promptText.includes("OVERSIZED_TURN")) {
+          acp.emit({
+            jsonrpc: "2.0", id: "perm-oversized", method: "session/request_permission",
+            params: {
+              sessionId: turn.sessionId,
+              toolCall: {
+                toolCallId: "tc-oversized", kind: "execute", title: "Run long script",
+                rawInput: { command: oversizedTailPush },
+              },
+              options: [
+                { optionId: "allow", kind: "allow_once", name: "Allow once" },
+                { optionId: "deny", kind: "reject_once", name: "Deny" },
+              ],
+            },
+          });
+        } else if (turn.promptText.includes("TITLE_ONLY_LONG_TURN")) {
+          acp.emit({
+            jsonrpc: "2.0", id: "perm-title-only", method: "session/request_permission",
+            params: {
+              sessionId: turn.sessionId,
+              toolCall: {
+                toolCallId: "tc-title-only", kind: "execute", title: `${"echo hi; ".repeat(600)}git push origin main`,
+              },
+              options: [
+                { optionId: "allow", kind: "allow_once", name: "Allow once" },
+                { optionId: "deny", kind: "reject_once", name: "Deny" },
+              ],
+            },
+          });
+        }
+      },
+    });
+    const svc = new ExternalAgentService({
+      envId: "local", rootDir: root, projectRegistry: reg, pipeFactory: acp.pipeFactory,
+    });
+    regCleanup(() => svc.close());
+
+    await svc.request({
+      operation: "run", binding: { kind: "opencode", envId: "local", executable: process.execPath },
+      taskId: "T-heredoc", runEpoch: 1, requestId: "run-heredoc",
+      prompt: "HEREDOC_TURN", cwd: ws, projectId: "proj-16k", directoryId: grant.directoryId, grantRevision: grant.revision,
+      workspaceMode: "direct", readOnly: false, allowSubagents: false, timeoutMs: 10_000,
+    });
+    const heredocResp = await waitFor(async () => {
+      const r = await svc.request({ operation: "inspect", runId: "run-heredoc" });
+      return r.type === "run" && r.run.permissions.length > 0 ? r : undefined;
+    });
+    expect(isExternalAgentResponse(heredocResp)).toBe(true);
+    const heredocPerm = heredocResp.run.permissions[0]!;
+    expect(heredocPerm.command).toBe(benignHeredoc);
+    expect(heredocPerm.commandTruncated).toBeUndefined();
+
+    const ticket = {
+      id: "T-heredoc", title: "Log report", role: "agy", status: "running", runEpoch: 1,
+      workspaceDir: ws, externalExecution: { binding: { kind: "opencode", envId: "local" }, workspaceMode: "direct" },
+    } as never;
+    expect(evaluateInScopeWorkerPermission(ticket, heredocPerm, "trusted")).toBe("allow");
+
+    // Clean up first run's workspace lock before starting second run
+    await svc.request({ operation: "respond", runId: "run-heredoc", permissionId: heredocPerm.id, choiceId: "deny" });
+    await svc.request({ operation: "cancel", runId: "run-heredoc" });
+
+    await svc.request({
+      operation: "run", binding: { kind: "opencode", envId: "local", executable: process.execPath },
+      taskId: "T-oversized", runEpoch: 1, requestId: "run-oversized",
+      prompt: "OVERSIZED_TURN", cwd: ws, projectId: "proj-16k", directoryId: grant.directoryId, grantRevision: grant.revision,
+      workspaceMode: "direct", readOnly: false, allowSubagents: false, timeoutMs: 10_000,
+    });
+    const oversizedResp = await waitFor(async () => {
+      const r = await svc.request({ operation: "inspect", runId: "run-oversized" });
+      return r.type === "run" && r.run.permissions.length > 0 ? r : undefined;
+    });
+    expect(isExternalAgentResponse(oversizedResp)).toBe(true);
+    const oversizedPerm = oversizedResp.run.permissions[0]!;
+    expect(oversizedPerm.command).toHaveLength(EXTERNAL_PERMISSION_COMMAND_MAX_CHARS);
+    expect(oversizedPerm.commandTruncated).toBe(true);
+    expect(evaluateInScopeWorkerPermission(ticket, oversizedPerm, "trusted")).toBeUndefined();
+
+    await svc.request({ operation: "respond", runId: "run-oversized", permissionId: oversizedPerm.id, choiceId: "deny" });
+    await svc.request({ operation: "cancel", runId: "run-oversized" });
+
+    await svc.request({
+      operation: "run", binding: { kind: "opencode", envId: "local", executable: process.execPath },
+      taskId: "T-title-only", runEpoch: 1, requestId: "run-title-only",
+      prompt: "TITLE_ONLY_LONG_TURN", cwd: ws, projectId: "proj-16k", directoryId: grant.directoryId, grantRevision: grant.revision,
+      workspaceMode: "direct", readOnly: false, allowSubagents: false, timeoutMs: 10_000,
+    });
+    const titleOnlyResp = await waitFor(async () => {
+      const r = await svc.request({ operation: "inspect", runId: "run-title-only" });
+      return r.type === "run" && r.run.permissions.length > 0 ? r : undefined;
+    });
+    expect(isExternalAgentResponse(titleOnlyResp)).toBe(true);
+    const titleOnlyPerm = titleOnlyResp.run.permissions[0]!;
+    expect(titleOnlyPerm.command).toBeUndefined();
+    expect(titleOnlyPerm.title).toHaveLength(4000);
+    expect(titleOnlyPerm.commandTruncated).toBe(true);
+    expect(evaluateInScopeWorkerPermission(ticket, titleOnlyPerm, "trusted")).toBeUndefined();
+
+    // Direct evaluator check: commandTruncated: true fails closed even on a short benign command
+    expect(evaluateExecuteWorkerPermission({
+      command: "echo ok", commandTruncated: true, trustMode: "trusted", readOnly: false,
+      allowedRoots: [ws], baseCwd: ws, pathApi: path.posix,
+      isInsideDir: (_api, rootDir, cand) => cand === rootDir || cand.startsWith(`${rootDir}/`),
+      sensitiveReadRe: /\.ssh/,
+    })).toBe(false);
+    expect(evaluateInScopeWorkerPermission(ticket, {
+      id: "p-trunc", title: "echo ok", toolKind: "execute", command: "echo ok", commandTruncated: true,
+      choices: [{ id: "allow", label: "Allow", kind: "allow_once" }],
+    }, "trusted")).toBeUndefined();
   });
 });

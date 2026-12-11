@@ -125,7 +125,7 @@ const okRun = H({
   permissions: L(64, H({
     id: isSafeId, title: S(4000, 0),
     choices: L(20, H({ id: S(200), label: S(500, 0), kind: OS(64) }), 1),
-    toolKind: OS(64), locations: O(paths(16, 4096)), command: OS(4000),
+    toolKind: OS(64), locations: O(paths(16, 4096)), command: OS(P.EXTERNAL_PERMISSION_COMMAND_MAX_CHARS), commandTruncated: OB,
   })),
   nextSequence: I(1), quiescent: OB, sessionId: OS(512), stagedCwd: OS(8192), scratchNotesDir: OS(8192), stagedDiff: O(okDiff),
   uncertainReason: O(E("timeout disconnect env_restart closed")),

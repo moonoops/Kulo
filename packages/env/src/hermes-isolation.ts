@@ -51,36 +51,54 @@ function stripSubkeyBlock(lines: string[], subkey: string): string[] {
   return out;
 }
 
+function trimTrailingBlankLines(lines: string[]): string[] {
+  const out = [...lines];
+  while (out.length > 0 && !out[out.length - 1]!.trim()) out.pop();
+  return out;
+}
+
 /**
  * Synthesizes an isolated Hermes `config.yaml` preserving LLM/provider/web settings from `sourceYaml`
  * while locking ACP toolsets strictly to `web`, disabling local execution/memory/delegation/browser toolsets,
+ * disabling MCP `tool_search` deferral so Kulo control-plane tools stay eagerly visible,
  * clearing user `mcp_servers`, and setting a short unmanaged gateway idle-exit timeout.
  */
 export function renderIsolatedHermesConfigYaml(sourceYaml: string): string {
   const rawLines = sourceYaml ? sourceYaml.replace(/\r\n/g, "\n").split("\n") : [];
   const kept: string[] = [];
   let skippingTop = false;
-  let inAgent = false;
+  let activeSection: "agent" | "tools" | undefined;
   const agentLines: string[] = [];
+  const toolsLines: string[] = [];
   let sawAgent = false;
+  let sawTools = false;
 
   for (const line of rawLines) {
     const topKey = isTopLevelKeyLine(line);
     if (topKey !== undefined) {
       skippingTop = STRIP_TOP_LEVEL_KEYS.has(topKey);
-      inAgent = topKey === "agent";
-      if (inAgent) {
+      if (topKey === "agent") {
+        activeSection = "agent";
         sawAgent = true;
         agentLines.push(line);
         continue;
       }
+      if (topKey === "tools") {
+        activeSection = "tools";
+        sawTools = true;
+        toolsLines.push(line);
+        continue;
+      }
+      activeSection = undefined;
       if (skippingTop) continue;
       kept.push(line);
       continue;
     }
     if (skippingTop) continue;
-    if (inAgent) {
+    if (activeSection === "agent") {
       agentLines.push(line);
+    } else if (activeSection === "tools") {
+      toolsLines.push(line);
     } else {
       kept.push(line);
     }
@@ -92,11 +110,32 @@ export function renderIsolatedHermesConfigYaml(sourceYaml: string): string {
   ];
 
   const finalAgentLines = sawAgent
-    ? [...stripSubkeyBlock(agentLines, "disabled_toolsets").filter((l, i, arr) => !(i === arr.length - 1 && !l.trim())), ...disabledBlock]
+    ? [...trimTrailingBlankLines(stripSubkeyBlock(agentLines, "disabled_toolsets")), ...disabledBlock]
     : ["agent:", ...disabledBlock];
+
+  let finalToolsLines: string[];
+  if (sawTools) {
+    const strippedTools = trimTrailingBlankLines(stripSubkeyBlock(toolsLines, "tool_search"));
+    if (/^tools\s*:\s*(?:\{\}|null|~)\s*(?:#.*)?$/u.test(strippedTools[0] ?? "")) {
+      strippedTools[0] = "tools:";
+    }
+    const childIndent = strippedTools.slice(1).map((l) => /^(\s+)(?![#\s-])/.exec(l)?.[1]).find(Boolean) ?? "  ";
+    finalToolsLines = [
+      ...strippedTools,
+      `${childIndent}tool_search:`,
+      `${childIndent}  enabled: "off"`,
+    ];
+  } else {
+    finalToolsLines = [
+      "tools:",
+      "  tool_search:",
+      '    enabled: "off"',
+    ];
+  }
 
   const tail = [
     ...finalAgentLines,
+    ...finalToolsLines,
     "platform_toolsets:",
     "  acp:",
     "    - web",
@@ -105,7 +144,7 @@ export function renderIsolatedHermesConfigYaml(sourceYaml: string): string {
     `  unmanaged_idle_exit_seconds: ${HERMES_ISOLATED_IDLE_EXIT_SECONDS}`,
   ];
 
-  const body = [...kept.filter((l, i, arr) => !(i === arr.length - 1 && !l.trim())), ...tail].join("\n").trim();
+  const body = [...trimTrailingBlankLines(kept), ...tail].join("\n").trim();
   return `${body}\n`;
 }
 

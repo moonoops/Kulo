@@ -90,8 +90,6 @@ function splitShellSegments(command: string): string[] | undefined {
   return segs.filter(Boolean);
 }
 
-const MAX_EXECUTE_COMMAND_CHARS = 16_000;
-
 /**
  * Hard security redline check for worker shell `execute` permission auto-approval.
  * Fails closed: returns true (must escalate, NEVER auto-approve) on catastrophic/destructive commands,
@@ -99,7 +97,7 @@ const MAX_EXECUTE_COMMAND_CHARS = 16_000;
  */
 export function hasHardExecuteRedline(command: string): boolean {
   const trimmed = command.trim();
-  if (!trimmed || trimmed.length > MAX_EXECUTE_COMMAND_CHARS || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(trimmed)) return true;
+  if (!trimmed || trimmed.length > P.EXTERNAL_PERMISSION_COMMAND_MAX_CHARS || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(trimmed)) return true;
   if (P.classifyShellSafetyFloor(trimmed, { blockForcePush: true }).verdict !== "safe") return true;
   if (P.detectOutwardShellCommands(trimmed).length > 0) return true;
   if (HARD_REDLINE_CMD_RE.test(trimmed) || HARD_SENSITIVE_PATH_RE.test(trimmed)) return true;
@@ -108,6 +106,7 @@ export function hasHardExecuteRedline(command: string): boolean {
 
 export interface EvaluateExecuteWorkerPermissionInput {
   command: string;
+  commandTruncated?: boolean;
   trustMode: P.ExecutionTrustMode;
   readOnly: boolean;
   allowedRoots: readonly string[];
@@ -119,12 +118,14 @@ export interface EvaluateExecuteWorkerPermissionInput {
 
 /**
  * Pure leaf evaluator for worker ACP `execute` permissions.
+ * - Truncated commands (`commandTruncated === true`) ALWAYS return false (fail-closed).
  * - Hard redlines ALWAYS return false (fail-closed, even in `trusted` mode).
  * - In `trusted` mode + writable worker: returns true when zero hard redlines match.
  * - In `sandboxed` mode OR `read_only` worker: returns true ONLY for strictly safe read-only inspection
  *   commands whose path operands resolve inside `allowedRoots` with zero sensitive segments.
  */
 export function evaluateExecuteWorkerPermission(input: EvaluateExecuteWorkerPermissionInput): boolean {
+  if (input.commandTruncated === true) return false;
   const cmd = input.command.trim();
   if (!cmd || hasHardExecuteRedline(cmd)) return false;
   if (input.trustMode === "trusted" && !input.readOnly) return true;

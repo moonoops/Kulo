@@ -566,12 +566,18 @@ export class ExternalAgentService {
             : typeof rawIn?.commandLine === "string" ? rawIn.commandLine : typeof rawIn?.CommandLine === "string" ? rawIn.CommandLine
               : typeof rawIn?.script === "string" ? rawIn.script
                 : Array.isArray(rawIn?.argv) ? rawIn.argv.filter((x): x is string => typeof x === "string").join(" ") : undefined;
-          const cmd = rawCmd?.trim() ? this.#redact(rawCmd.trim()).slice(0, 4000) : undefined;
+          const redactedCmd = rawCmd?.trim() ? this.#redact(rawCmd.trim()) : undefined;
+          const redactedTitle = this.#redact(title);
+          const commandTruncated = redactedCmd !== undefined
+            ? redactedCmd.length > P.EXTERNAL_PERMISSION_COMMAND_MAX_CHARS
+            : redactedTitle.length > 4000;
+          const cmd = redactedCmd ? redactedCmd.slice(0, P.EXTERNAL_PERMISSION_COMMAND_MAX_CHARS) : undefined;
           run.permissions.push({
-            id, title: this.#redact(title).slice(0, 4000), choices: permChoices,
+            id, title: redactedTitle.slice(0, 4000), choices: permChoices,
             ...(detail?.toolKind ? { toolKind: detail.toolKind.slice(0, 64) } : {}),
             ...(locs?.length ? { locations: locs } : {}),
             ...(cmd ? { command: cmd } : {}),
+            ...(commandTruncated ? { commandTruncated: true } : {}),
           });
           this.#event(live, "permission", title);
         });
