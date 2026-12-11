@@ -951,7 +951,8 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     });
     expect(promptEn).toContain("Antigravity Specialist (id=agy_worker, antigravity@local, model=gemini-4-hydrogen [high])");
     expect(promptEn).toContain("proactively delegate multi-step coding/debugging, multi-file analysis");
-    expect(promptEn).toContain("inline_wait_ms up to 24000");
+    const dispatchTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_dispatch");
+    expect(dispatchTool?.description).toContain("inline_wait_ms up to 24000");
     expect(defaultExternalAgentWhenToUse("opencode", "en")).toContain("multi-file analysis");
     expect(defaultExternalAgentWhenToUse("opencode", "zh-CN")).toContain("多文件分析");
 

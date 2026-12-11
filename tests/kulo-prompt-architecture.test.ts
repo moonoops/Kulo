@@ -129,7 +129,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     await sendAndWait(f.hub, "Hello");
     const first = f.reqs.find((r) => Boolean(secsOf(r).kulo_orchestrator))!;
     eq(secOrder(first), [
-      "kulo_identity", "kulo_orchestrator", "kulo_relationship", "kulo_memory",
+      "kulo_identity", "kulo_orchestrator", "kulo_memory",
       "kulo_roles", "kulo_skills", "kulo_envs", "kulo_projects",
     ]);
     const uTxt = contentText(first.messages.find((m) => m.role === "user")?.content);

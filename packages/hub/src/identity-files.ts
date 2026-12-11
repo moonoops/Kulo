@@ -14,9 +14,13 @@ import {
 } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { isRecord } from "./core/validation.js";
-import { KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, getIdentityTemplate } from "./prompts/identity-templates.js";
+import {
+  KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, getIdentityTemplate, isUneditedIdentityPlaceholder,
+} from "./prompts/identity-templates.js";
 
-export { IDENTITY_FILES, KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, getIdentityTemplate };
+export {
+  IDENTITY_FILES, KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, getIdentityTemplate, isUneditedIdentityPlaceholder,
+};
 export const IDENTITY_AGREEMENT_FILE = "identity-agreement.md" as const;
 export const MANAGED_IDENTITY_DIRECTORY_KEY = "managed:identity";
 
@@ -485,7 +489,7 @@ export function readIdentityContext(directory: string): Array<{ file: IdentityFi
         while (len < buf.length) { const n = readSync(fd, buf, len, buf.length - len, len); if (!n) break; len += n; }
         if (len > LIMIT || !sameRead(opened, fstatSync(fd)) || !sameRead(opened, lstatSync(filePath))) continue;
         const text = decodeUtf8(buf.subarray(0, len)).trim();
-        if (text) result.push({ file, text });
+        if (text && !isUneditedIdentityPlaceholder(file, text)) result.push({ file, text });
       } catch { /* fail closed */ } finally { if (fd !== undefined) closeSync(fd); }
     }
     if (realpathSync(configured) !== root || !sameObject(rootStat, lstatSync(root)) || !sameObject(rootStat, fstatSync(rootFd))) return [];

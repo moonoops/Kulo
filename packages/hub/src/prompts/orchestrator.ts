@@ -6,7 +6,7 @@ import {
   type ExternalClientConnection, type HindsightMemoryConfig, type KuloLanguage, type RolePreset,
 } from "@kulo/protocol";
 import { compact } from "../core/validation.js";
-import { getIdentityTemplate, readIdentityContext } from "../identity-files.js";
+import { getIdentityTemplate, isUneditedIdentityPlaceholder, readIdentityContext } from "../identity-files.js";
 import { KuloProjectsDoc } from "../projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "../settings-doc.js";
 import { KuloStateDoc, type KuloDurableState } from "../state.js";
@@ -132,8 +132,9 @@ export function createOrchestratorSections(options: {
 
   const relationshipSection = orchSection("kulo_relationship", async () => {
     const { relationship } = await personality();
-    return relationship.trim()
-      ? `Private to you (shapes tone and defaults; current user requests take precedence):\n\n${relationship}` : undefined;
+    return isUneditedIdentityPlaceholder("relationship.md", relationship)
+      ? undefined
+      : `Private to you (shapes tone and defaults; current user requests take precedence):\n\n${relationship}`;
   });
 
   const memoryGuideSection = orchSection("kulo_memory", () => {
