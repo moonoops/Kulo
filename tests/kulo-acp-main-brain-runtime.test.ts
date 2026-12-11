@@ -33,6 +33,7 @@ import {
 } from "../packages/hub/src/main-brain-acp-runner.js";
 import { createMainBrainMcpDispatcher, sumMainBrainTicketForTest } from "../packages/hub/src/main-brain-wiring.js";
 import { parseMainBrainConfig } from "../packages/hub/src/settings-roles.js";
+import { createCapabilityKernel } from "../packages/hub/src/capability-kernel.js";
 import { KuloStateDoc, toTicketCardView } from "../packages/hub/src/state.js";
 import { evaluateInScopeWorkerPermission } from "../packages/hub/src/ticket-dispatch.js";
 import {
@@ -1371,5 +1372,44 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const base = { scopeKind: "main" as const, allowSubagents: false as const, envId: "local", runId: "r1", taskId: "t1", runEpoch: 1, cwd: "/tmp", conversationId: 1, turnToken: "tok" };
     await dispatcher({ ...base, name: "kulo_dispatch", args: { goal: "Run task", inline_wait_ms: 55_000 } });
     expect(seenWaitMs).toBe(24_000);
+  });
+
+  it("17. kulo_skill management actions preserve receiver `this` binding for KuloSkills private `#serial` field", async () => {
+    const calls: Array<{ action: string; id?: string; source?: string }> = [];
+    class PrivateFieldSkills {
+      #serial = async <T>(work: () => Promise<T>): Promise<T> => work();
+      async snapshot() { return { revision: 1, skills: [] }; }
+      async read() { return "# skill"; }
+      manage(input: { action: string; id?: string; source?: string }) {
+        return this.#serial(async () => {
+          calls.push({ action: input.action, id: input.id, source: input.source });
+          return { revision: 2, skills: [] };
+        });
+      }
+    }
+    const skills = new PrivateFieldSkills();
+    const kernel = createCapabilityKernel({ skills: skills as never });
+    const dispatcher = createMainBrainMcpDispatcher({
+      authorizeToolCall: () => ({ conversationId: 1, topicId: "t1", inputEntryIds: [1], envId: "local", markPrivateHealth: () => {} }),
+      redact: (s) => s,
+      memoryRecall: async () => [],
+      memoryRetain: async () => ({ stored: true }),
+      historySearch: async () => [],
+      dispatchTicketForModel: async () => ({ ticket: { id: "T-0001", status: "running" } }),
+      listTickets: async () => ({ tickets: [] }),
+      stopTicket: async () => ({ id: "T-0001", status: "stopped" }),
+      capabilities: {
+        skill: (source, args) => kernel.skill({ scope: "main", conversationId: source.conversationId, callId: source.callId }, args),
+      },
+    });
+    const base = { scopeKind: "main" as const, allowSubagents: false as const, envId: "local", runId: "r1", taskId: "t1", runEpoch: 1, cwd: "/tmp", conversationId: 1, turnToken: "tok" };
+    const imported = await dispatcher({ ...base, name: "kulo_skill", args: { action: "import", source: "https://example.com/skill.md" } }) as { revision: number };
+    expect(imported.revision).toBe(2);
+    const enabled = await dispatcher({ ...base, name: "kulo_skill", args: { action: "enable", id: "humanizer" } }) as { revision: number };
+    expect(enabled.revision).toBe(2);
+    expect(calls).toEqual([
+      { action: "import", id: undefined, source: "https://example.com/skill.md" },
+      { action: "enable", id: "humanizer", source: undefined },
+    ]);
   });
 });

@@ -374,7 +374,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       if (SKILL_MGMT_ACTIONS.has(action)) {
         if (ctx.scope === "worker" || ctx.ticketId || ctx.readOnly) fail("capability_forbidden", "仅主对话可以管理 Skill。");
         const manage = reqPort(skills.manage, "Skill 管理接口未启用。");
-        return toJson(await manage(compact({
+        return toJson(await manage.call(skills, compact({
           action: action as "import" | "enable" | "disable" | "update" | "remove" | "rollback",
           id: optStr(args.id), source: optStr(args.source),
           audiences: optStrArr(args.audiences) as P.SkillAudience[] | undefined,
