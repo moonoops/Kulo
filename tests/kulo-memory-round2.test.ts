@@ -718,7 +718,53 @@ describe("Round 2 (R2.6) Speaker-Safe Framing, Tail-Anchored Conditional Chunkin
     const page = await history.read(caller.conversationId, { ref: srch.matches[0]!.ref, offset: 0, limit: 40 });
     expect(page.text.startsWith("Evan: Last month")).toBe(true);
 
-    // 3. ACP formatRecalledMemoryBlock frames as partial preview with mismatch abstention within 800c
+    // 3. Two >= 180c matches MUST BOTH fit inside evidence() <= 800c (for both user and assistant/reply modes!)
+    const src2 = await hub.createTopic("MultiExcerpt");
+    const long1 = `Alice: ${"Planning details for the summer mountain expedition along the northern ridge trail. ".repeat(3)}Base camp is at Glacier Lodge.`;
+    const long2 = `Bob: ${"Backup supply checklist for the summer mountain expedition along the eastern canyon route. ".repeat(3)}Spare tents are stored at Cedar Cabin.`;
+    expect(long1.length).toBeGreaterThanOrEqual(180);
+    expect(long2.length).toBeGreaterThanOrEqual(180);
+    await hub.harness.commit(async (tx) => {
+      await tx.appendEntry(KuloUserEntry, src2.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: long1, attachments: [], createdAt: t0 + 10_000, projectScope: null },
+        model: [{ role: "user", content: long1, timestamp: t0 + 10_000 }],
+      });
+      await tx.appendEntry(assistant, src2.conversationId as ConversationId, { data: {}, model: [{ ...textTurn(long2), timestamp: t0 + 11_000 }] });
+      await tx.appendEntry(KuloUserEntry, src2.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: long2, attachments: [], createdAt: t0 + 12_000, projectScope: null },
+        model: [{ role: "user", content: long2, timestamp: t0 + 12_000 }],
+      });
+      await tx.appendEntry(assistant, src2.conversationId as ConversationId, { data: {}, model: [{ ...textTurn("Got it."), timestamp: t0 + 13_000 }] });
+    }, BG);
+    await history.drain();
+
+    const qMulti = "Where are the camps for our summer mountain expedition?";
+    const qMultiEntry = await hub.harness.commit(async (tx) => {
+      const e = await tx.appendEntry(KuloUserEntry, caller.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: qMulti, attachments: [], createdAt: t0 + 70_000, projectScope: null },
+        model: [{ role: "user", content: qMulti, timestamp: t0 + 70_000 }],
+      });
+      return Number(e.id);
+    }, BG);
+    const evUserMulti = await history.evidence(caller.conversationId, qMultiEntry, qMulti, () => false, BG);
+    expect(evUserMulti).toBeTruthy();
+    expect(evUserMulti!.length).toBeLessThanOrEqual(800);
+    expect((evUserMulti!.match(/\[查看原话\]/g) ?? []).length).toBeGreaterThanOrEqual(2);
+
+    const qReplyMulti = "What did you say about the summer mountain expedition?";
+    const qReplyEntry = await hub.harness.commit(async (tx) => {
+      const e = await tx.appendEntry(KuloUserEntry, caller.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: qReplyMulti, attachments: [], createdAt: t0 + 80_000, projectScope: null },
+        model: [{ role: "user", content: qReplyMulti, timestamp: t0 + 80_000 }],
+      });
+      return Number(e.id);
+    }, BG);
+    const evAsstMulti = await history.evidence(caller.conversationId, qReplyEntry, qReplyMulti, () => false, BG);
+    expect(evAsstMulti).toBeTruthy();
+    expect(evAsstMulti!.length).toBeLessThanOrEqual(800);
+    expect((evAsstMulti!.match(/\[查看原话\]/g) ?? []).length).toBeGreaterThanOrEqual(2);
+
+    // 4. ACP formatRecalledMemoryBlock frames as partial preview with mismatch abstention within 800c
     const framed = formatRecalledMemoryBlock([{
       id: "m1", mergedIds: ["m1"], sourceCount: 1, bank: "private", scopeKind: "global",
       category: "fact", durability: "permanent", evidenceLevel: "user_decision",
