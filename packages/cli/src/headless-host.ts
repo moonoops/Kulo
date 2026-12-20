@@ -182,7 +182,7 @@ export async function runHeadlessHostCli(args: readonly string[], fallbackWebDis
   return handle;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   runHeadlessHostCli(process.argv.slice(2)).catch((e: unknown) => {
     console.error(e instanceof Error ? e.message : "Kulo 无头主机启动失败。");
     process.exit(1);

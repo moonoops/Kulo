@@ -108,6 +108,31 @@ async function startWsEnv(env: envMod.EnvManager) {
   };
 }
 
+it("starts the headless host through a symlinked CLI package and serves health", async () => {
+  const dir = useTempDir("kulo-host-entry-");
+  const cli = j(dir, "cli"), data = j(dir, "data");
+  fs.symlinkSync(path.resolve("packages/cli"), cli, "junction");
+  const child = spawn(process.execPath, [
+    j(cli, "dist/headless-host.js"), "--data-dir", data, "--port", "0", "--no-local-env",
+  ], { cwd: dir, stdio: "ignore" });
+  const exited = once(child, "exit");
+  registerCleanup(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await exited;
+    }
+  });
+  const port = await vi.waitUntil(() => {
+    if (child.exitCode !== null || child.signalCode) throw new Error("Headless host exited before binding a port");
+    const file = j(data, "runtime-port");
+    return fs.existsSync(file) && Number(fs.readFileSync(file, "utf8"));
+  }, { timeout: 15_000 });
+  const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(5_000) });
+  expect(await res.json()).toMatchObject({ ok: true });
+  child.kill("SIGTERM");
+  await exited;
+});
+
 describe("joined device CLI", () => {
   it("routes launch/open/join/TUI/chat credentials safely and enforces offline/active guards", async () => {
     const openHub = vi.fn();
