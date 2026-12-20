@@ -1,9 +1,14 @@
-/** Pure zero-dependency RawRAG chunker with date/role headers and safe preceding-turn context. */
+/** Pure zero-dependency RawRAG chunker with date/role headers and tail-anchored conditional reply context. */
 
 export const RAWRAG_CHUNK_WIN = 520;
 export const RAWRAG_CHUNK_STEP = 400;
-export const RAWRAG_PREV_CONTEXT_MAX_CHARS = 160;
+export const RAWRAG_PREV_CONTEXT_MAX_CHARS = 120;
+export const RAWRAG_SHORT_TURN_MAX_CHARS = 180;
+export const RAWRAG_SEARCH_NEIGHBOR_MAX_CHARS = 200;
 export const RAWRAG_NEIGHBOR_SNIPPET_MAX_CHARS = 240;
+
+/** Matches a leading speaker/label prefix (`"Alice: "`, `"Dr. Smith: "`, `"小明："`). */
+export const LEADING_SPEAKER_PREFIX_RE = /^([A-Z][\p{L}\d ._-]{0,28}|[\p{Script=Han}]{1,8})\s*[:：]\s+/u;
 
 export interface RawRagChunkMeta {
   createdAt?: number;
@@ -17,10 +22,23 @@ export interface RawRagChunk {
 }
 
 const TRIVIAL_ACK_RE = /^(?:ok(?:ay)?|yes|yep|yeah|no|nope|sure|got it|noted|thanks|thank you|thx|sounds good|will do|understood|好的[，,。！!]?(?:已记下|收到|明白|没问题)?|好哒|行|收到|明白[，,。！!]?(?:没问题)?|没问题|知道了|懂了|嗯+)[.。!！,，~\s]*$/iu;
+const ANAPHORIC_START_EN_RE = /^(?:yes|yeah|yep|yup|no|nope|nah|sure|right|exactly|true|agreed|same|also|too|actually|wait|well|oh|wow|awesome|nice|great|thanks|thank you|haha|lol|he|she|they|them|him|her|his|their|it|its|that|this|those|these|there|here|one|both|either|neither|mine|ours)\b/i;
+const ANAPHORIC_START_ZH_RE = /^(?:是的?|对[啊呀的]?|没错|嗯|哦|哇|太好了|好[的呀]|不是|没[有啊]|也[是就]|还有|另外|而且|不过|其实|对了|他|她|它|他们|她们|那[个里儿边次家些]?|这[个里儿边次家些]?|同上|一样)/u;
 
 export function isTrivialAck(text: string): boolean {
   const clean = text.replace(/\s+/g, " ").trim();
   return !clean || TRIVIAL_ACK_RE.test(clean);
+}
+
+/**
+ * Preceding-turn context is attached only for short turns (`< 180c`) or turns beginning with
+ * anaphoric/reply continuation cues, so long self-contained turns never inherit another speaker's topic.
+ */
+export function needsPrevTurnContext(clean: string): boolean {
+  if (isTrivialAck(clean)) return false;
+  if (clean.length < RAWRAG_SHORT_TURN_MAX_CHARS) return true;
+  const body = clean.replace(LEADING_SPEAKER_PREFIX_RE, "").trimStart();
+  return ANAPHORIC_START_EN_RE.test(body) || ANAPHORIC_START_ZH_RE.test(body);
 }
 
 function formatChunkDate(ts?: number): string {
@@ -33,7 +51,7 @@ const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xd
 const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
 
 /** Avoid slicing between a UTF-16 high and low surrogate pair at the end of a slice. */
-function safeSliceEnd(str: string, end: number): number {
+export function safeSliceEnd(str: string, end: number): number {
   const clamped = Math.max(0, Math.min(str.length, end));
   if (clamped > 0 && clamped < str.length
     && isHighSurrogate(str.charCodeAt(clamped - 1)) && isLowSurrogate(str.charCodeAt(clamped))) {
@@ -43,7 +61,7 @@ function safeSliceEnd(str: string, end: number): number {
 }
 
 /** Avoid slicing between a UTF-16 high and low surrogate pair at the start of a slice. */
-function safeSliceStart(str: string, start: number): number {
+export function safeSliceStart(str: string, start: number): number {
   const clamped = Math.max(0, Math.min(str.length, start));
   if (clamped > 0 && clamped < str.length
     && isLowSurrogate(str.charCodeAt(clamped)) && isHighSurrogate(str.charCodeAt(clamped - 1))) {
@@ -67,24 +85,24 @@ function buildHeaderPrefix(meta?: RawRagChunkMeta): string {
   return parts.length ? `[${parts.join(" | ")}] ` : "";
 }
 
-function buildPrevPrefix(clean: string, meta?: RawRagChunkMeta): string {
-  if (!meta?.prevTurnContext || isTrivialAck(clean)) return "";
+function buildReplyTail(clean: string, meta?: RawRagChunkMeta): string {
+  if (!meta?.prevTurnContext || !needsPrevTurnContext(clean)) return "";
   const snippet = truncateNeighborSnippet(meta.prevTurnContext, RAWRAG_PREV_CONTEXT_MAX_CHARS);
-  return snippet ? `[Prev: ${snippet}] ` : "";
+  return snippet ? ` [Replying to: ${snippet}]` : "";
 }
 
 /**
  * Splits a verbatim message into overlapping semantic chunks (`520/400`) and optionally enriches
- * them with `[YYYY-MM-DD | role]` and `[Prev: <=160c]` metadata on chunk 0 so short or anaphoric
- * replies remain searchable without ever mutating verbatim display fragments.
+ * them with `[YYYY-MM-DD | role]` and tail-anchored `[Replying to: <=120c]` on short/anaphoric chunk 0
+ * so primary speaker/topic stays anchored at position 0 while short replies remain searchable.
  */
 export function chunkForRawRag(raw: string, meta?: RawRagChunkMeta): RawRagChunk[] {
   const clean = raw.replace(/\r\n?/g, "\n").trim();
   if (!clean) return [];
   const header = buildHeaderPrefix(meta);
-  const prev = buildPrevPrefix(clean, meta);
+  const replyTail = buildReplyTail(clean, meta);
   const decorate = (piece: string, offset: number): string =>
-    `${header}${offset === 0 ? prev : ""}${piece}`;
+    `${header}${piece}${offset === 0 ? replyTail : ""}`;
 
   if (clean.length <= RAWRAG_CHUNK_WIN) {
     return [{ offset: 0, text: decorate(clean, 0) }];

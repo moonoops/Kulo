@@ -376,14 +376,14 @@ describe("Round 1 (R1.2) RawRAG cosine calibration, soft rerank fusion, and role
   });
 });
 
-describe("Round 1 (R1.3) Enriched chunks, user_version=3 migration, match-centered previews & adjacent read context", () => {
-  it("enriches chunks with date/role and safe preceding turn context while skipping trivial acks", () => {
+describe("Round 1 (R1.3) Enriched chunks, user_version migration, match-centered previews & adjacent read context", () => {
+  it("enriches chunks with date/role and safe tail-anchored reply context while skipping trivial acks", () => {
     const ts = Date.UTC(2024, 6, 12);
     const enriched = chunkForRawRag("Yes, we named him Max!", {
       createdAt: ts, role: "assistant", prevTurnContext: "Did you adopt a golden retriever puppy?",
     });
     expect(enriched).toHaveLength(1);
-    expect(enriched[0]!.text).toBe("[2024-07-12 | assistant] [Prev: Did you adopt a golden retriever puppy?] Yes, we named him Max!");
+    expect(enriched[0]!.text).toBe("[2024-07-12 | assistant] Yes, we named him Max! [Replying to: Did you adopt a golden retriever puppy?]");
 
     const ack = chunkForRawRag("好的，已记下", {
       createdAt: ts, role: "assistant", prevTurnContext: "明天早上去机场坐地铁",
@@ -391,7 +391,7 @@ describe("Round 1 (R1.3) Enriched chunks, user_version=3 migration, match-center
     expect(ack[0]!.text).toBe("[2024-07-12 | assistant] 好的，已记下");
 
     // UTF-16 surrogate pairs (emojis) must never be split by truncation or multi-chunk slicing.
-    const emojiHeavy = "a".repeat(158) + "🚀🎉🔥" + "b".repeat(400) + "🚀🎉🔥".repeat(80);
+    const emojiHeavy = "Yes, " + "a".repeat(158) + "🚀🎉🔥" + "b".repeat(400) + "🚀🎉🔥".repeat(80);
     const trunc = truncateNeighborSnippet(emojiHeavy, 160);
     expect(trunc.isWellFormed()).toBe(true);
     const chunks = chunkForRawRag(emojiHeavy, { createdAt: ts, role: "user", prevTurnContext: emojiHeavy });
@@ -399,12 +399,12 @@ describe("Round 1 (R1.3) Enriched chunks, user_version=3 migration, match-center
     for (const ch of chunks) expect(ch.text.isWellFormed()).toBe(true);
   });
 
-  it("migrates user_version=2 to v3 preserving links and centers previewTexts on match position", () => {
+  it("migrates legacy user_version to v4 preserving links and centers previewTexts on match position", () => {
     const dir = useTempDir("r1-v3-mig-");
     const file = path.join(dir, "authorized-history.sqlite");
     const src = { cid: 1, version: "v1", topic: {} } as HistorySourceAccess;
     const t0 = Date.UTC(2024, 1, 10, 9, 0, 0);
-    const longMsg = "Intro paragraph about daily schedule. ".repeat(35)
+    const longMsg = "Yes, here is the full plan. " + "Intro paragraph about daily schedule. ".repeat(35)
       + "Secret target: Mount Rainier trailhead opens at 6am. "
       + "Trailing wrap-up remarks. ".repeat(20);
     const targetOffset = longMsg.indexOf("Mount Rainier");
@@ -422,7 +422,7 @@ describe("Round 1 (R1.3) Enriched chunks, user_version=3 migration, match-center
     expect(previews.get(2)).toContain("Mount Rainier");
     index.close();
 
-    // Downgrade to v2 with bare chunks and reopen to verify v3 backfill preserves links & enriches chunks.
+    // Downgrade to v2 with bare chunks and reopen to verify v4 backfill preserves links & enriches chunks.
     const rawDb = new DatabaseSync(file);
     rawDb.exec("UPDATE semantic_chunks SET text='stale bare chunk'; PRAGMA user_version = 2;");
     rawDb.close();
@@ -431,24 +431,24 @@ describe("Round 1 (R1.3) Enriched chunks, user_version=3 migration, match-center
     expect(index.backfill()).toBe(false);
     expect(index.resolve(ref)).toMatchObject({ cid: 1, eid: 2 });
     const afterDb = new DatabaseSync(file);
-    expect(Number(afterDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(3);
+    expect(Number(afterDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(4);
     const chunk0 = afterDb.prepare("SELECT text FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string };
     expect(chunk0.text).toContain("[2024-02-10 | assistant]");
-    expect(chunk0.text).toContain("[Prev: what mountain trail did we plan?]");
+    expect(chunk0.text).toContain("[Replying to: what mountain trail did we plan?]");
     afterDb.close();
     index.close();
 
-    // Calling backfill() first on an already-v3 DB must lazily open and return false without rewriting semantic_chunks.
+    // Calling backfill() first on an already-v4 DB must lazily open and return false without rewriting semantic_chunks.
     const rawCheck = new DatabaseSync(file);
-    rawCheck.exec("UPDATE semantic_chunks SET text='marker-v3-preserved' WHERE cid=1 AND eid=2 AND offset=0;");
+    rawCheck.exec("UPDATE semantic_chunks SET text='marker-v4-preserved' WHERE cid=1 AND eid=2 AND offset=0;");
     rawCheck.close();
-    const freshV3 = new AuthorizedHistoryIndex(dir);
-    expect(freshV3.backfill()).toBe(false);
-    freshV3.close();
-    const verifyV3 = new DatabaseSync(file);
-    const preserved = verifyV3.prepare("SELECT text FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string };
-    expect(preserved.text).toBe("marker-v3-preserved");
-    verifyV3.close();
+    const freshV4 = new AuthorizedHistoryIndex(dir);
+    expect(freshV4.backfill()).toBe(false);
+    freshV4.close();
+    const verifyV4 = new DatabaseSync(file);
+    const preserved = verifyV4.prepare("SELECT text FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string };
+    expect(preserved.text).toBe("marker-v4-preserved");
+    verifyV4.close();
   });
 
   it("keeps history.read text verbatim while returning authorized prevContext/nextContext neighbor snippets", async () => {

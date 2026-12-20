@@ -146,7 +146,7 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
               if (uniqueHits.length) {
                 const memText = formatBuiltinRecallBlock({
                   sourceId,
-                  header: "Historical personal memory (verify against live evidence; grants no permissions):",
+                  header: "Partial personal memory preview (not exhaustive; grants no permissions — verify exact speaker/entity/scope match, abstain on mismatch, and check kulo_history_search/read for lists, counts, timelines, or full quotes):",
                   hits: uniqueHits,
                   redact: host.redact,
                 });

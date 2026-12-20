@@ -78,15 +78,15 @@ export class AuthorizedHistoryIndex {
       onOpen: db => {
         db.exec(schema);
         const ver = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-        if (ver >= 3) {
+        if (ver >= 4) {
           this.#backfill = -1;
         } else {
           const hasFragments = Boolean(db.prepare("SELECT 1 FROM fragments LIMIT 1").get());
           if (!hasFragments) {
-            db.exec("PRAGMA user_version = 3");
+            db.exec("PRAGMA user_version = 4");
             this.#backfill = -1;
           } else {
-            // Rebuild semantic_chunks with enriched headers/context while preserving fragments and links.
+            // Rebuild semantic_chunks with tail-anchored conditional context while preserving fragments and links.
             db.exec("DELETE FROM semantic_chunks");
             this.#backfill = 0;
           }
@@ -129,7 +129,7 @@ export class AuthorizedHistoryIndex {
           addChunk.run(row.cid, row.eid, row.project, role, row.created, row.first_id, row.last_id, row.digest, ch.offset, ch.text);
         }
       }
-      if (rows.length < 128) db.exec("PRAGMA user_version = 3");
+      if (rows.length < 128) db.exec("PRAGMA user_version = 4");
     });
     this.#backfill = rows.length < 128 ? -1 : rows.at(-1)!.id;
     return this.#backfill >= 0;

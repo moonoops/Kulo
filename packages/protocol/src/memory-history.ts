@@ -15,9 +15,14 @@ export interface MemoryHistorySearch {
   query: string; scope?: MemoryHistoryScope; limit?: number; cursor?: string;
   mode?: "phrase" | "keywords"; after?: number; before?: number;
 }
+export interface MemoryHistoryNeighborSnippet {
+  role: "user" | "assistant"; date: string; text: string;
+}
 export interface MemoryHistoryMatch {
   ref: string; role: "user" | "assistant"; createdAt: number; date: string;
   offset: number; totalLength: number; excerpt: string; citation: string;
+  prevContext?: MemoryHistoryNeighborSnippet;
+  nextContext?: MemoryHistoryNeighborSnippet;
 }
 export interface MemoryHistoryResult {
   matches: MemoryHistoryMatch[]; nextCursor?: string;
@@ -27,13 +32,8 @@ export interface MemoryHistoryResult {
 export interface MemoryHistoryRead {
   ref: string; offset?: number; limit?: number;
 }
-export interface MemoryHistoryNeighborSnippet {
-  role: "user" | "assistant"; date: string; text: string;
-}
 export interface MemoryHistoryPage extends Omit<MemoryHistoryMatch, "excerpt"> {
   text: string; nextOffset?: number;
-  prevContext?: MemoryHistoryNeighborSnippet;
-  nextContext?: MemoryHistoryNeighborSnippet;
 }
 /** Navigation coordinates are only returned to the owner's UI after a fresh permission check. */
 export interface MemoryHistoryOriginal extends MemoryHistoryPage {

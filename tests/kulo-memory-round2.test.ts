@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import {
@@ -22,6 +23,8 @@ import {
 } from "../packages/hub/src/memory-text-tokens.js";
 import { buildMainBrainStaticPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
+import { formatRecalledMemoryBlock } from "../packages/hub/src/main-brain-auto-recall.js";
+import { chunkForRawRag, needsPrevTurnContext } from "../packages/hub/src/rawrag-chunker.js";
 import {
   diversifyByGroup, fuseRerankAndRrf, rankMemoryRerankHits,
 } from "../packages/hub/src/rawrag-ranking.js";
@@ -600,9 +603,192 @@ describe("Round 2 (R2.5) Upgraded Flush Prompt, Working Memory 280c Cap & Bounde
 
     const acpEn = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "en", kind: "hermes", posture: "isolated_brain" });
     const acpZh = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "zh", kind: "hermes", posture: "isolated_brain" });
-    expect(acpEn).toContain("up to 3 targeted calls");
-    expect(acpEn).toContain("personalized advice");
+    expect(acpEn).toContain("<=3 calls");
+    expect(acpEn).toContain("partial preview");
+    expect(acpEn).toContain("abstain on mismatch");
     expect(acpZh).toContain("最多查 3 次");
-    expect(acpZh).toContain("个性化建议");
+    expect(acpZh).toContain("部分预览");
+    expect(acpZh).toContain("核对人物/主体/范围一致");
+  });
+});
+
+describe("Round 2 (R2.6) Speaker-Safe Framing, Tail-Anchored Conditional Chunking & Authorized Search Neighbors", () => {
+  it("attaches tail-anchored [Replying to: <=120c] ONLY for short or anaphoric turns, never hijacking long self-contained turns", () => {
+    const ts = Date.UTC(2025, 3, 10);
+    const prev = "Caroline: I finished painting a watercolor sunrise over the mountain lake and framed it for my bedroom wall yesterday afternoon.";
+
+    // 1. Short turn (< 180c) -> tail-anchored [Replying to: <=120c] AFTER primary text
+    const shortReply = chunkForRawRag("Melanie: That sounds amazing!", { createdAt: ts, role: "user", prevTurnContext: prev });
+    expect(shortReply).toHaveLength(1);
+    expect(shortReply[0]!.text.startsWith("[2025-04-10 | user] Melanie: That sounds amazing! [Replying to: ")).toBe(true);
+    const tailMatch = shortReply[0]!.text.match(/\[Replying to: ([^\]]+)\]$/);
+    expect(tailMatch).toBeTruthy();
+    expect(tailMatch![1]!.length).toBeLessThanOrEqual(120);
+
+    // 2. Long self-contained turn (>= 180c, non-anaphoric) -> ZERO [Replying to: ...] pollution!
+    const longSelfContained = "Melanie: My kids and I spent all Saturday morning building a wooden birdhouse in the backyard, then we painted bright blue stripes on the roof and hung it on the maple tree near our porch so the finches can nest there.";
+    expect(longSelfContained.length).toBeGreaterThanOrEqual(180);
+    expect(needsPrevTurnContext(longSelfContained)).toBe(false);
+    const selfChunks = chunkForRawRag(longSelfContained, { createdAt: ts, role: "user", prevTurnContext: prev });
+    expect(selfChunks[0]!.text).toBe(`[2025-04-10 | user] ${longSelfContained}`);
+    expect(selfChunks[0]!.text).not.toContain("[Replying to:");
+    expect(selfChunks[0]!.text).not.toContain("Caroline");
+
+    // 3. Long anaphoric turn (>= 180c, starts with reply cue after speaker label) -> tail-anchored [Replying to: ...]
+    const longAnaphoric = "Melanie: Yes, she loved how the colors turned out and asked whether we could frame a matching seascape canvas for the hallway next month once the studio gets the new linen stretchers delivered in bulk.";
+    expect(longAnaphoric.length).toBeGreaterThanOrEqual(180);
+    expect(needsPrevTurnContext(longAnaphoric)).toBe(true);
+    const anaphChunks = chunkForRawRag(longAnaphoric, { createdAt: ts, role: "user", prevTurnContext: prev });
+    expect(anaphChunks[0]!.text.startsWith(`[2025-04-10 | user] ${longAnaphoric} [Replying to: `)).toBe(true);
+  });
+
+  it("migrates user_version=3 DB to v4 preserving links while re-chunking with tail-anchored conditional context", () => {
+    const dir = useTempDir("kulo-r26-v4-mig-");
+    const file = path.join(dir, "authorized-history.sqlite");
+    const src = { cid: 1, version: "v1", topic: {} } as HistorySourceAccess;
+    const t0 = Date.UTC(2025, 4, 1, 10, 0, 0);
+
+    let index = new AuthorizedHistoryIndex(dir);
+    index.write(src, 2, [
+      { id: 1, start: 1, end: 1, createdAt: t0, role: "user", text: "Alice went hiking near Banff." },
+      { id: 2, start: 2, end: 2, createdAt: t0 + 1_000, role: "assistant", text: "Yes, she went in June." },
+    ]);
+    const match = index.related([src], { groups: [["banff"]], expressions: ['("banff")'], reply: false, userClaim: false, english: true, normalized: "banff" }, 2, new Set())[0]!;
+    const ref = index.link(match, 1, "personal", "pol", 0);
+    index.close();
+
+    // Simulate a v3 database with old front-anchored [Prev: ...] chunk
+    const raw = new DatabaseSync(file);
+    raw.exec("UPDATE semantic_chunks SET text='[2025-05-01 | assistant] [Prev: alice went hiking near banff.] yes, she went in june.' WHERE cid=1 AND eid=2; PRAGMA user_version = 3;");
+    raw.close();
+
+    index = new AuthorizedHistoryIndex(dir);
+    expect(index.backfill()).toBe(false);
+    expect(index.resolve(ref)).toMatchObject({ cid: 1, eid: 1 });
+    const after = new DatabaseSync(file);
+    expect(Number(after.prepare("PRAGMA user_version").get()?.user_version)).toBe(4);
+    const chunk = after.prepare("SELECT text FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string };
+    expect(chunk.text).toBe("[2025-05-01 | assistant] yes, she went in june. [Replying to: alice went hiking near banff.]");
+    after.close();
+    index.close();
+  });
+
+  it("preserves leading speaker prefixes when evidence() or search() slices past offset 0 and frames previews as non-exhaustive", async () => {
+    const { hub } = await createHubFixture();
+    const history = hub.memoryRuntime.builtinMemory.history;
+    const src = await hub.createTopic("Speakers");
+    const caller = await hub.createTopic("Ask");
+    const t0 = Date.UTC(2025, 4, 24, 10, 0, 0);
+
+    const longEvan = `Evan: ${"Last month was packed with work meetings and errands around town. ".repeat(14)}We finally took my family on a road trip to Jasper National Park to see the turquoise glaciers.`;
+    expect(longEvan.length).toBeGreaterThan(720);
+
+    await hub.harness.commit(async (tx) => {
+      await tx.appendEntry(KuloUserEntry, src.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: longEvan, attachments: [], createdAt: t0, projectScope: null },
+        model: [{ role: "user", content: longEvan, timestamp: t0 }],
+      });
+      await tx.appendEntry(assistant, src.conversationId as ConversationId, { data: {}, model: [textTurn("Sounds memorable!")] });
+    }, BG);
+    await history.drain();
+
+    // 1. evidence() slices past offset 0 around "turquoise glaciers" yet preserves "Evan: …" and frames as partial preview within 800c
+    const qText = "Where was the family road trip to see turquoise glaciers?";
+    const qEntry = await hub.harness.commit(async (tx) => {
+      const e = await tx.appendEntry(KuloUserEntry, caller.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: qText, attachments: [], createdAt: t0 + 60_000, projectScope: null },
+        model: [{ role: "user", content: qText, timestamp: t0 + 60_000 }],
+      });
+      return Number(e.id);
+    }, BG);
+    const ev = await history.evidence(caller.conversationId, qEntry, qText, () => false, BG);
+    expect(ev).toBeTruthy();
+    expect(ev!.length).toBeLessThanOrEqual(800);
+    expect(ev).toContain("Evan: …");
+    expect(ev).toContain("Jasper National Park");
+    expect(ev).toContain("Partial untrusted preview");
+    expect(ev).toContain("never mix people");
+
+    // 2. search() on >720c turn with offset > 0 preserves "Evan: …" while history.read() stays 100% verbatim!
+    const srch = await history.search(caller.conversationId, { query: "Jasper National Park", scope: "personal" });
+    expect(srch.matches).toHaveLength(1);
+    expect(srch.matches[0]!.offset).toBeGreaterThan(0);
+    expect(srch.matches[0]!.excerpt).toContain("Evan: …");
+    expect(srch.matches[0]!.excerpt).toContain("Jasper National Park");
+    const page = await history.read(caller.conversationId, { ref: srch.matches[0]!.ref, offset: 0, limit: 40 });
+    expect(page.text.startsWith("Evan: Last month")).toBe(true);
+
+    // 3. ACP formatRecalledMemoryBlock frames as partial preview with mismatch abstention within 800c
+    const framed = formatRecalledMemoryBlock([{
+      id: "m1", mergedIds: ["m1"], sourceCount: 1, bank: "private", scopeKind: "global",
+      category: "fact", durability: "permanent", evidenceLevel: "user_decision",
+      content: "Evan visited Jasper National Park", score: 0.9, exactHit: false, createdAt: t0, updatedAt: t0,
+    }]);
+    expect(framed).toContain("Partial preview");
+    expect(framed).toContain("abstain on mismatch");
+    expect(framed.length).toBeLessThanOrEqual(800);
+  });
+
+  it("attaches authorized ±1 neighbor snippets on history.search() while strictly excluding private/health/trivial/stale turns", async () => {
+    const { hub } = await createHubFixture();
+    const history = hub.memoryRuntime.builtinMemory.history;
+    const src = await hub.createTopic("TripChat");
+    const caller = await hub.createTopic("SearchCaller");
+    const t0 = Date.UTC(2025, 5, 1, 10, 0, 0);
+
+    await hub.harness.commit(async (tx) => {
+      // Turn 1: Private health turn (MUST NEVER leak as neighbor!)
+      await tx.appendEntry(KuloUserEntry, src.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: "PRIVATE_HEALTH_CANARY resting heart rate 52 bpm", attachments: [], createdAt: t0 - 10_000, projectScope: null, privateHealth: true },
+        model: [{ role: "user", content: "PRIVATE_HEALTH_CANARY resting heart rate 52 bpm", timestamp: t0 - 10_000 }],
+      });
+      await tx.appendEntry(assistant, src.conversationId as ConversationId, { data: {}, model: [{ ...textTurn("Noted privately."), timestamp: t0 - 9_000 }] });
+
+      // Turn 2: Authorized normal prev turn (with emoji boundary test > 200c)
+      const prevText = `When does the Zurich mountain cable car depart? ${"Detail ".repeat(22)}🚀🎉 end`;
+      await tx.appendEntry(KuloUserEntry, src.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: prevText, attachments: [], createdAt: t0, projectScope: null },
+        model: [{ role: "user", content: prevText, timestamp: t0 }],
+      });
+      // Turn 3: Matched target turn
+      await tx.appendEntry(assistant, src.conversationId as ConversationId, {
+        data: {}, model: [{ ...textTurn("It departs at 09:30 from Station Alpine-7."), timestamp: t0 + 1_000 }],
+      });
+      // Turn 4: Authorized next turn
+      await tx.appendEntry(KuloUserEntry, src.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: "Awesome, we will meet Lukas at the lower gondola entrance at 09:10.", attachments: [], createdAt: t0 + 2_000, projectScope: null },
+        model: [{ role: "user", content: "Awesome, we will meet Lukas at the lower gondola entrance at 09:10.", timestamp: t0 + 2_000 }],
+      });
+      // Turn 5: Stale turn > 6 hours later (must not appear as neighbor for Turn 4)
+      await tx.appendEntry(KuloUserEntry, src.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: "STALE_TURN_AFTER_8H evening dinner plans", attachments: [], createdAt: t0 + 8 * 3_600_000, projectScope: null },
+        model: [{ role: "user", content: "STALE_TURN_AFTER_8H evening dinner plans", timestamp: t0 + 8 * 3_600_000 }],
+      });
+    }, BG);
+    await history.drain();
+
+    // Match Turn 3: excerpt stays verbatim, prevContext & nextContext populated (<= 200c, UTF-16 well-formed)
+    const res3 = await history.search(caller.conversationId, { query: "Station Alpine-7", scope: "personal" });
+    expect(res3.matches).toHaveLength(1);
+    const m3 = res3.matches[0]!;
+    expect(m3.excerpt).toBe("It departs at 09:30 from Station Alpine-7.");
+    expect(m3.prevContext).toMatchObject({ role: "user", date: "2025-06-01" });
+    expect(m3.prevContext!.text).toContain("Zurich mountain cable car");
+    expect(m3.prevContext!.text.length).toBeLessThanOrEqual(200);
+    expect((m3.prevContext!.text as string & { isWellFormed(): boolean }).isWellFormed()).toBe(true);
+    expect(m3.nextContext).toMatchObject({ role: "user", date: "2025-06-01" });
+    expect(m3.nextContext!.text).toContain("Lukas at the lower gondola");
+
+    // Match Turn 2: prevContext MUST NOT contain PRIVATE_HEALTH_CANARY (private turn was excluded!)
+    const res2 = await history.search(caller.conversationId, { query: "Zurich mountain cable car", scope: "personal" });
+    expect(res2.matches).toHaveLength(1);
+    expect(res2.matches[0]!.prevContext).toBeUndefined();
+    expect(JSON.stringify(res2)).not.toContain("PRIVATE_HEALTH_CANARY");
+
+    // Match Turn 4: nextContext MUST NOT include Turn 5 (> 6h gap!)
+    const res4 = await history.search(caller.conversationId, { query: "lower gondola entrance", scope: "personal" });
+    expect(res4.matches).toHaveLength(1);
+    expect(res4.matches[0]!.nextContext).toBeUndefined();
+    expect(res4.matches[0]!.prevContext?.text).toContain("Station Alpine-7");
   });
 });

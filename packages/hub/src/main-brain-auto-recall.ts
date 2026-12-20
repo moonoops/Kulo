@@ -96,7 +96,11 @@ function formatRecalledMemoryFrame(
 export function formatRecalledMemoryBlock(hits: readonly BuiltinMemoryRecallHit[], redact: (t: string) => string = (t) => t): string {
   return formatRecalledMemoryFrame(
     hits.map((h) => ({ text: h.content, date: formatMemoryDate(h) || undefined })),
-    { openTag: RECALLED_MEMORY_OPEN, redact },
+    {
+      openTag: RECALLED_MEMORY_OPEN,
+      note: "Partial preview (not exhaustive; verify exact speaker/entity/scope match, abstain on mismatch, search history for lists/counts).",
+      redact,
+    },
   );
 }
 
