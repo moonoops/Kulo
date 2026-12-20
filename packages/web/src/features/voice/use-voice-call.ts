@@ -136,7 +136,8 @@ export function formatVoiceCallError(err: unknown): string {
 
 interface CallRes {
   op: number; ctrl: AbortController; ctx?: AudioContext; session?: VoiceCallSession;
-  live?: LiveTools; topicId: string;
+  live?: LiveTools; topicId: string; mode: VoiceCallMode; rtcReconnecting: boolean;
+  resumeCallId?: string; callGroupId?: string;
   rtc?: VoiceWebRtc; cameraOnConnect: boolean; removeSharingListener?: () => void; guard?: () => boolean; guardTimer?: ReturnType<typeof setInterval>;
   stream?: MediaStream; src?: MediaStreamAudioSourceNode; cap?: AudioWorkletNode; ws?: WebSocket;
   pb?: VoicePlayback; timer?: ReturnType<typeof setTimeout>; ready: boolean; muted: boolean; playing: boolean; act: MicrophoneActivity;
@@ -162,7 +163,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
     typeof navigator.mediaDevices?.getUserMedia === "function" && supportsVoiceWebRtc(), [allowWebRtc]);
   const resRef = useRef<CallRes | undefined>(undefined);
   const uiRef = useRef(ui);
-  const dropped = useRef<{ id: string; topicId: string } | undefined>(undefined);
+  const dropped = useRef<{ id?: string; callGroupId?: string; topicId: string; mode: VoiceCallMode } | undefined>(undefined);
   useEffect(() => {
     uiRef.current = ui;
     const cur = resRef.current;
@@ -219,23 +220,33 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
 
   const dial = useCallback(async (target: VoiceCallTarget, mode: VoiceCallMode, retry = false) => {
     if (resRef.current) return patch({ minimized: false });
-    const resumeCallId = retry && dropped.current?.topicId === target.topicId ? dropped.current.id : undefined;
-    dropped.current = undefined;
+    const prior = retry && dropped.current?.topicId === target.topicId ? dropped.current : undefined;
+    const resumeCallId = prior?.id;
+    const resumeGroupId = prior?.callGroupId;
+    if (!retry) dropped.current = undefined;
     beforeStart();
     pauseOtherMedia();
     const op = ++meta.current.op;
-    const cameraOnConnect = mode === "video" && !window.document?.hidden;
+    const cameraOnConnect = mode === "video" && !retry && !window.document?.hidden;
     setCall({ target, state: "connecting", muted: false, captionsEnabled: false, captions: [], minimized: false,
       video: cameraOnConnect ? { camera: true, screen: false, busy: true, pending: "camera" } : undefined });
     try {
       target.checkTarget?.();
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error(t("通话需要 HTTPS 或本机地址，并允许麦克风访问", "Calls require HTTPS or localhost and microphone access"));
       const webrtc = canStartVideo;
-      const cur: CallRes = { op, topicId: target.topicId, ctrl: new AbortController(), cameraOnConnect, ready: false, muted: false, playing: false, act: new MicrophoneActivity() };
+      const cur: CallRes = {
+        op, topicId: target.topicId, mode, rtcReconnecting: false, resumeCallId, callGroupId: resumeGroupId,
+        ctrl: new AbortController(), cameraOnConnect, ready: false, muted: false, playing: false, act: new MicrophoneActivity(),
+      };
       resRef.current = cur;
+      const rememberDrop = () => {
+        const id = cur.session?.id ?? cur.resumeCallId;
+        const callGroupId = cur.session?.callGroupId ?? cur.callGroupId;
+        dropped.current = { topicId: cur.topicId, mode: cur.mode, ...(id ? { id } : {}), ...(callGroupId ? { callGroupId } : {}) };
+      };
       const interrupted = (message: string) => {
         if (resRef.current !== cur) return;
-        if (cur.ready && cur.live && cur.session) dropped.current = { id: cur.session.id, topicId: cur.topicId };
+        rememberDrop();
         fail(message);
       };
       if (webrtc) {
@@ -265,7 +276,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
           return false;
         }
         try { target.checkTarget?.(); return true; }
-        catch (err) { fail(formatVoiceCallError(err)); return false; }
+        catch (err) { dropped.current = undefined; fail(formatVoiceCallError(err)); return false; }
       };
       const preparePcm = async () => {
         if (typeof AudioContext === "undefined" || typeof AudioWorkletNode === "undefined") throw new Error(t("当前浏览器不支持实时语音", "This browser does not support real-time voice"));
@@ -289,8 +300,11 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
       const session = await voiceApi.createCall({
         topicId: target.topicId, ...(target.projectId ? { projectId: target.projectId } : {}), clientId,
         commandId: `voice-${crypto.randomUUID()}`, ...(webrtc ? { webrtc: true } : {}),
+        ...(resumeCallId ? { resumeCallId } : {}),
+        ...(resumeGroupId ? { callGroupId: resumeGroupId } : {}),
       }, cur.ctrl.signal);
       cur.session = session;
+      cur.callGroupId = session.callGroupId ?? resumeGroupId;
       if (op !== meta.current.op) return void voiceApi.closeCall(session.id, clientId).catch((e: unknown) => console.warn("Voice session cleanup failed", formatVoiceCallError(e)));
       if (!valid()) return;
       if (session.transport !== "webrtc" && !cur.ctx) {
@@ -308,6 +322,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
       const initialStatus = new Map<string, VoiceCallEvent>();
       const ended = () => {
         if (resRef.current !== cur) return;
+        dropped.current = undefined;
         release(false);
         patch({ state: "ended", video: undefined, live: undefined });
       };
@@ -317,11 +332,16 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
         if (!valid()) return;
         const state = hubState;
         if (state === "ended") return ended();
-        if (state === "connecting" || state === "reconnecting") {
+        if (state === "connecting") {
           if (cur.rtc && cur.ready) return interrupted(t("实时通话连接中断，请重试", "Live call disconnected. Try again."));
           hubListening = false;
-          if (state === "reconnecting") cancelPendingCamera();
           cur.ready = false;
+        } else if (state === "reconnecting") {
+          if (!cur.ready) {
+            hubListening = false;
+            cancelPendingCamera();
+          }
+          if (!cur.rtc) cur.ready = false;
         } else if (!cur.ready) {
           if (cur.rtc && (!cur.rtc.opened || !hubListening)) return;
           lastHubMessage = performance.now();
@@ -345,7 +365,10 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
           if (cur.rtc) cur.rtc.activate(startCamera);
           else if (startCamera) patch({ video: videoUnavailable() });
         }
-        patch((p) => ({ ...p, state: cur.playing ? "speaking" : state, startedAt: p.startedAt ?? (cur.ready ? Date.now() : undefined) }));
+        const displayState: VoiceCallState = cur.rtcReconnecting || state === "reconnecting"
+          ? "reconnecting"
+          : cur.playing ? "speaking" : state;
+        patch((p) => ({ ...p, state: displayState, startedAt: p.startedAt ?? (cur.ready ? Date.now() : undefined) }));
       };
       if (session.transport === "webrtc") {
         if (!webrtc) throw new Error(t("通话连接方式无效", "Invalid call transport"));
@@ -355,12 +378,21 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
         const rtc = cur.rtc = new VoiceWebRtc(ws, {
           valid, opened: updateState, fail: interrupted,
           ended: () => enhanced ? interrupted(t("实时通话连接中断，请重试", "Live call disconnected. Try again.")) : ended(),
+          reconnecting: (active) => {
+            if (resRef.current !== cur) return;
+            cur.rtcReconnecting = active;
+            updateState();
+          },
           video: (video) => {
             if (resRef.current !== cur || cur.cameraOnConnect) return;
             cur.live?.video(video);
             patch({ video });
           },
-        }, enhanced ? { mode: liveMode, ...(resumeCallId ? { resumeCallId } : {}) } : undefined);
+        }, enhanced ? {
+          mode: liveMode,
+          ...(resumeCallId ? { resumeCallId } : {}),
+          ...(cur.callGroupId ? { callGroupId: cur.callGroupId } : {}),
+        } : undefined);
         ws.onopen = () => { void rtc.offer(stream); };
       } else {
         const ctx = cur.ctx!, pb = cur.pb!;
@@ -377,7 +409,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
         };
         src.connect(cap).connect(ctx.destination);
       }
-      cur.timer = setTimeout(() => { if (!cur.ready && resRef.current === cur) fail(t("通话连接超时，请重试", "The call connection timed out. Try again")); }, 30_000);
+      cur.timer = setTimeout(() => { if (!cur.ready && resRef.current === cur) interrupted(t("通话连接超时，请重试", "The call connection timed out. Try again")); }, 30_000);
       ws.onmessage = (ev) => {
         if (resRef.current !== cur) return;
         try {
@@ -395,12 +427,21 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
           else if (msg.type === "transcript") patch((p) => ({ ...p, captions: mergeVoiceCaption(p.captions, msg) }));
           else if (msg.type === "error") {
             const error = formatVoiceCallError(new Error(msg.message));
-            if (enhanced && (msg.code === "voice_live_disconnected" || msg.code === "voice_upstream_closed")) interrupted(error);
-            else fail(error);
+            if (msg.code === "voice_live_disconnected" || msg.code === "voice_upstream_closed") interrupted(error);
+            else if (msg.code === "voice_topic_changed" || msg.code === "voice_call_forbidden" || msg.code === "voice_call_disabled") {
+              dropped.current = undefined;
+              fail(error);
+            } else {
+              rememberDrop();
+              fail(error);
+            }
           }
           else if (cur.ready) cur.live?.receive(msg);
           else if (enhanced && (msg.type === "notice" || msg.type === "standby" || msg.type === "usage")) initialStatus.set(msg.type, msg);
-        } catch (err) { fail(formatVoiceCallError(err)); }
+        } catch (err) {
+          rememberDrop();
+          fail(formatVoiceCallError(err));
+        }
       };
       ws.onerror = () => interrupted(t("通话连接中断，请重试", "The call connection was interrupted. Try again"));
       ws.onclose = () => interrupted(t("通话连接已断开", "The call connection was closed"));
@@ -408,13 +449,18 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
       if (op !== meta.current.op) return;
       const needsPerm = isMicrophonePermissionFailure(err);
       if (needsPerm) noteMicrophoneAccess(false);
+      const id = resRef.current?.session?.id ?? resumeCallId;
+      const callGroupId = resRef.current?.session?.callGroupId ?? resumeGroupId;
+      dropped.current = { topicId: target.topicId, mode, ...(id ? { id } : {}), ...(callGroupId ? { callGroupId } : {}) };
       fail(formatVoiceCallError(err), needsPerm ? "microphone" : undefined);
     }
   }, [clientId, beforeStart, fail, release, canStartVideo, cancelPendingCamera]);
 
   const start = useCallback((target: VoiceCallTarget, mode: VoiceCallMode = "audio") => dial(target, mode), [dial]);
   const retry = useCallback(() => {
-    if (call?.state === "ended") return dial(call.target, "audio", true);
+    if (call?.state !== "ended") return;
+    const mode = dropped.current?.topicId === call.target.topicId ? dropped.current.mode : "audio";
+    return dial(call.target, mode, true);
   }, [call, dial]);
   useEffect(() => { resRef.current?.guard?.(); });
   const toggleVideo = useCallback((source: VideoSource) => {

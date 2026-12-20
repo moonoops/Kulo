@@ -300,6 +300,10 @@ describe("VoiceCall UI", () => {
       expect(dialing).not.toContain(`title="${baseCall.target.title}"`);
       expect(renderPanel({ state: "listening", startedAt: 1_190_000 })).toContain(">00:00");
       expect(voiceCallStatus({ state: "reconnecting", muted: true })).toBe("正在重连");
+      const reconnecting = renderPanel({ state: "reconnecting", video: { camera: true, screen: true, busy: false } });
+      expect(reconnecting).toContain("正在重连");
+      expect(controlsIn(reconnecting)).toContain('aria-label="挂断通话"');
+      expect(controlsIn(reconnecting)).not.toContain('aria-label="重新通话"');
       expect(render(<VoiceCallPanel call={null} {...handlers()} />)).toBe("");
     });
   });

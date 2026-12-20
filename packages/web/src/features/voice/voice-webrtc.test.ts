@@ -6,7 +6,7 @@ import { useVoiceCall, type VoiceCallMode } from "./use-voice-call";
 import type { CallUiSelection } from "./live-tools";
 import * as capture from "./live-frame";
 import { voiceApi } from "./voice-api";
-import { supportsVoiceWebRtc } from "./voice-webrtc";
+import { supportsVoiceWebRtc, WEBRTC_DISCONNECT_GRACE_MS } from "./voice-webrtc";
 
 vi.mock("react", async (orig) => {
   const { mockReactModule } = await import("../../../test/helpers/react-harness");
@@ -213,8 +213,9 @@ describe("GPT-Live voice and video", () => {
     expect(live.frame).toBeUndefined();
   });
 
-  it.each(["retry", "voice_live_disconnected", "voice_upstream_closed", "new dial", "ended"])("only resumes a dropped call after explicit audio retry (%s)", async (action) => {
+  it.each(["retry", "voice_live_disconnected", "voice_upstream_closed", "new dial", "ended"])("preserves video mode and resume identity across dropped call retries (%s)", async (action) => {
     const c = setup(true, true);
+    c.createCall.mockResolvedValue({ id: "call", wsPath: "/socket", transport: "webrtc", inputSampleRate: 24000, outputSampleRate: 24000, liveTools: true, callGroupId: "grp-1" });
     await c.connect("video");
     if (action === "ended") c.hub({ type: "state", state: "ended" });
     else if (action.startsWith("voice_")) c.hub({ type: "error", code: action, message: "通话中断" });
@@ -231,12 +232,100 @@ describe("GPT-Live voice and video", () => {
     c.openChannel();
     c.hub({ type: "state", state: "listening" });
     await tick();
+    const resumed = !["new dial", "ended"].includes(action);
+    expect(c.createCall.mock.calls[1]![0]).toMatchObject(resumed
+      ? { topicId: "test", webrtc: true, resumeCallId: "call", callGroupId: "grp-1" }
+      : { webrtc: true });
+    if (!resumed) {
+      expect(c.createCall.mock.calls[1]![0]).not.toHaveProperty("resumeCallId");
+      expect(c.createCall.mock.calls[1]![0]).not.toHaveProperty("callGroupId");
+    }
     expect(c.sent.filter((msg) => msg.type === "webrtc.offer")).toEqual([
-      { type: "webrtc.offer", sdp, mode: "video" },
-      { type: "webrtc.offer", sdp, mode: "voice", ...(["new dial", "ended"].includes(action) ? {} : { resumeCallId: "call" }) },
+      { type: "webrtc.offer", sdp, mode: "video", callGroupId: "grp-1" },
+      {
+        type: "webrtc.offer",
+        sdp,
+        mode: resumed ? "video" : "voice",
+        callGroupId: "grp-1",
+        ...(resumed ? { resumeCallId: "call" } : {}),
+      },
     ]);
     expect(c.cameraCapture).toHaveBeenCalledOnce();
     expect(c.render().call?.video?.stream).toBeUndefined();
+  });
+
+  it("preserves dropped callGroupId and video mode even when disconnected before ready, and clears on explicit hangup", async () => {
+    const c = setup(true, true);
+    c.createCall.mockResolvedValue({ id: "call-early", wsPath: "/socket", transport: "webrtc", inputSampleRate: 24000, outputSampleRate: 24000, liveTools: true, callGroupId: "grp-early" });
+    await c.start("video");
+    c.negotiate();
+    c.ws.onclose?.();
+    expect(c.render().call?.state).toBe("ended");
+    c.mic.readyState = "live";
+    await c.render().retry();
+    c.ws.onopen?.();
+    await tick();
+    c.negotiate();
+    c.openChannel();
+    c.hub({ type: "state", state: "listening" });
+    await tick();
+    expect(c.createCall.mock.calls[1]![0]).toMatchObject({ resumeCallId: "call-early", callGroupId: "grp-early" });
+    expect(c.sent.filter((m) => m.type === "webrtc.offer")[1]).toMatchObject({ mode: "video", resumeCallId: "call-early", callGroupId: "grp-early" });
+    c.render().hangup();
+    c.mic.readyState = "live";
+    await c.render().start({ topicId: "test", title: "Test" }, "audio");
+    expect(c.createCall.mock.calls[2]![0]).not.toHaveProperty("resumeCallId");
+    expect(c.createCall.mock.calls[2]![0]).not.toHaveProperty("callGroupId");
+  });
+
+  it("holds active WebRTC calls through a 6s disconnected grace window and recovers on connected, or fails after timeout", async () => {
+    const c = setup(true, true);
+    await c.connect("video");
+    c.peer.connectionState = "disconnected";
+    c.peer.onconnectionstatechange?.();
+    expect(c.render().call?.state).toBe("reconnecting");
+    expect(c.closeCall).not.toHaveBeenCalled();
+    expect(c.mic.stop).not.toHaveBeenCalled();
+    expect(c.camera.stop).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(WEBRTC_DISCONNECT_GRACE_MS - 500);
+    expect(c.render().call?.state).toBe("reconnecting");
+    expect(c.closeCall).not.toHaveBeenCalled();
+
+    c.peer.connectionState = "connected";
+    c.peer.onconnectionstatechange?.();
+    expect(c.render().call?.state).toBe("listening");
+    await vi.advanceTimersByTimeAsync(WEBRTC_DISCONNECT_GRACE_MS);
+    expect(c.render().call?.state).toBe("listening");
+    expect(c.closeCall).not.toHaveBeenCalled();
+
+    // Sustained disconnect past the 6s grace window terminates cleanly
+    c.peer.connectionState = "disconnected";
+    c.peer.onconnectionstatechange?.();
+    expect(c.render().call?.state).toBe("reconnecting");
+    await vi.advanceTimersByTimeAsync(WEBRTC_DISCONNECT_GRACE_MS);
+    expect(c.render().call?.state).toBe("ended");
+    expect(c.closeCall).toHaveBeenCalledOnce();
+    expect(c.camera.stop).toHaveBeenCalledOnce();
+  });
+
+  it("clears the WebRTC disconnect grace timer on explicit hangup and tolerates transient Hub reconnecting state", async () => {
+    const c = setup(true, true);
+    await c.connect();
+    c.hub({ type: "state", state: "reconnecting" });
+    expect(c.render().call?.state).toBe("reconnecting");
+    expect(c.closeCall).not.toHaveBeenCalled();
+    c.hub({ type: "state", state: "listening" });
+    expect(c.render().call?.state).toBe("listening");
+    expect(c.sent.filter((m) => m.type === "ui")).toHaveLength(1);
+
+    c.peer.connectionState = "disconnected";
+    c.peer.onconnectionstatechange?.();
+    expect(c.render().call?.state).toBe("reconnecting");
+    c.render().hangup();
+    await vi.advanceTimersByTimeAsync(WEBRTC_DISCONNECT_GRACE_MS + 1000);
+    expect(c.render().call).toBeNull();
+    expect(c.closeCall).toHaveBeenCalledOnce();
   });
 
   it.each(["hub", "channel"])("dials video only once after both signals (%s first), then switches in place", async (first) => {

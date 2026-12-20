@@ -11,9 +11,24 @@ import "./chat-ui.css";
 export interface ConversationDestination { topicId: string; messageId?: number; assetId?: string }
 export interface PaginatedPage<T> { items: T[]; nextCursor?: string }
 
-export function visibleMessageId(source: readonly ChatDisplayItem[], rendered: readonly ChatDisplayItem[], messageId: number): number | undefined {
+export function visibleMessageId(
+  source: readonly ChatDisplayItem[],
+  rendered: readonly (ChatDisplayItem & { mergedMessageIds?: readonly number[] })[],
+  messageId: number,
+): number | undefined {
   if (rendered.some((item) => item.id === messageId)) return messageId;
+  const mergedVoice = rendered.find((item) => item.mergedMessageIds?.includes(messageId));
+  if (mergedVoice) return mergedVoice.id;
   const original = source.find((item) => item.id === messageId);
+  if (original?.role === "system_note" && original.voiceSummary) {
+    const cid = original.voiceSummary.callId;
+    const gid = original.voiceSummary.callGroupId;
+    const match = rendered.find((item) => item.role === "system_note" && item.voiceSummary && (
+      (cid && (item.voiceSummary.callId === cid || item.voiceSummary.callIds?.includes(cid)))
+      || (gid && item.voiceSummary.callGroupId === gid)
+    ));
+    if (match) return match.id;
+  }
   if ((original?.role !== "assistant" && original?.role !== "dispatch") || original.responseId === undefined) return undefined;
   return rendered.find((item) => item.role === "assistant" && item.responseId === original.responseId)?.id;
 }

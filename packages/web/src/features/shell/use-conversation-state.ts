@@ -14,6 +14,7 @@ import { describeLocalizedKuloError } from "../../kulo-error";
 import { translate as t } from "../../kulo-i18n";
 import { mergeLocatedMessages, visibleMessageId, type ConversationDestination } from "../chat/conversation-files-button";
 import { mergeResponseMessages } from "../chat/conversation-message-row";
+import { consolidateVoiceCallSummaries } from "../chat/voice-call-summary";
 import { buildConversationTurns, useDeliveryStatusClock } from "../chat/conversation-scene";
 import { restoreReplyDraft, type ReplyDrafts } from "../chat/message-actions";
 import { listenAll, useLiveResponseEntryMotion, useMessageEntryMotion } from "../chat/message-motion";
@@ -248,7 +249,7 @@ export function useConversationState(
   const pendingSubs = useMemo(() => outboxSubmissions(outbox), [outbox]);
   const messages = useMemo(() => mergeChatSubmissions(serverMsgs, viewingHistory ? [] : pendingSubs, activeId, convId), [serverMsgs, pendingSubs, activeId, convId, viewingHistory]);
   const timeline = useMemo(() => splitChatTimeline(messages), [messages]);
-  const respMsgs = useMemo(() => mergeResponseMessages(timeline.transcript), [timeline.transcript]);
+  const respMsgs = useMemo(() => consolidateVoiceCallSummaries(mergeResponseMessages(timeline.transcript)), [timeline.transcript]);
   const lastPausedId = timeline.pending.findLast((i) => i.delivery === "paused")?.id;
   const turns = useMemo(() => buildConversationTurns(messages), [messages, sh.language]);
   const statusNow = useDeliveryStatusClock(pendingSubs, connected);

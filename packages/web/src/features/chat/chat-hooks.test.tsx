@@ -10,6 +10,7 @@ import { describeLocalizedKuloError } from "../../kulo-error";
 import { setLanguage } from "../../kulo-i18n";
 import { ConversationSearchDialog } from "./conversation-library";
 import { ChatToolStepList, type ChatToolCallItem } from "./conversation-message-row";
+import { VoiceCallSummaryCard } from "./voice-call-summary";
 import { KuloTurnErrorCard } from "./conversation-scene";
 import * as mfc from "./modal-footer-composer";
 import { useChatSubmission, type UseChatSubmissionParams } from "./use-chat-submission";
@@ -298,5 +299,48 @@ describe("KuloTurnErrorCard recovery and clipboard", () => {
   it.each([["main_brain_quota", "额度用完。", true], ["main_brain_isolation", "安全隔离未通过。", false]])("renders ACP recovery actions for %s", (reason, detail, hasRetry) => {
     const html = ssr(<KuloTurnErrorCard {...base()} descriptor={describeLocalizedKuloError({ reason, detail })} />);
     expect([html.includes(">重试<"), html.includes("前往模型设置"), html.includes("查看原始诊断信息")]) .toEqual([hasRetry, true, false]);
+  });
+});
+
+describe("VoiceCallSummaryCard transcript refresh and seam loading", () => {
+  it("refreshes expanded transcript on in-place update with the same callId and fetches seam segments when needed", async () => {
+    const loadTranscript = vi.fn(async (callId: string) => (
+      callId === "c1"
+        ? { callId, turns: [{ id: "t1", role: "user" as const, text: "第一段", createdAt: 1000 }] }
+        : { callId, turns: [{ id: "t2", role: "assistant" as const, text: "第二段", createdAt: 2000 }] }
+    ));
+    const initial = { callId: "c1", durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: 1000, endedAt: 11_000 };
+    renderWithHooks(() => VoiceCallSummaryCard({ summary: initial, topicId: "root", defaultExpanded: true, loadTranscript }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(loadTranscript).toHaveBeenCalledTimes(1);
+    expect(loadTranscript).toHaveBeenLastCalledWith("c1", "root", expect.any(AbortSignal));
+
+    const updated = {
+      ...initial,
+      durationMs: 30_000,
+      turnCount: 2,
+      endedAt: 31_000,
+      callIds: ["c1", "c2"],
+      segmentCount: 2,
+    };
+    renderWithHooks(() => VoiceCallSummaryCard({ summary: updated, topicId: "root", defaultExpanded: true, loadTranscript }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(loadTranscript.mock.calls.map(([cid]) => cid)).toEqual(["c1", "c1", "c2"]);
+    const refreshed = renderWithHooks(() => VoiceCallSummaryCard({ summary: updated, topicId: "root", defaultExpanded: true, loadTranscript }));
+    expect(visibleText(refreshed)).toContain("第一段");
+    expect(visibleText(refreshed)).toContain("第二段");
+  });
+
+  it("never fetches transcripts for non-expandable 0-turn summaries", async () => {
+    const loadTranscript = vi.fn(async () => ({ callId: "c0", turns: [] }));
+    const tree = renderWithHooks(() => VoiceCallSummaryCard({
+      summary: { callId: "c0", durationMs: 3000, turnCount: 0, delegatedTicketIds: [] },
+      topicId: "root",
+      defaultExpanded: true,
+      loadTranscript,
+    }));
+    await Promise.resolve();
+    expect(loadTranscript).not.toHaveBeenCalled();
+    expect(findElements(tree, Disclosure)).toHaveLength(0);
   });
 });

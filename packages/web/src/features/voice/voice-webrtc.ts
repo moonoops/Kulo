@@ -21,8 +21,10 @@ interface RtcCallbacks {
   ended: () => void;
   fail: (message: string) => void;
   video: (state: CallVideo) => void;
+  reconnecting?: (active: boolean) => void;
 }
-export type LiveOffer = { mode: "voice" | "video"; resumeCallId?: string };
+export type LiveOffer = { mode: "voice" | "video"; resumeCallId?: string; callGroupId?: string };
+export const WEBRTC_DISCONNECT_GRACE_MS = 6_000;
 
 const stop = (stream?: MediaStream) => stream?.getTracks().forEach((track) => track.stop());
 const disconnected = () => t("实时通话连接中断，请重试", "Live call disconnected. Try again.");
@@ -52,12 +54,37 @@ export class VoiceWebRtc {
   #answered = false;
   #opened = false;
   #closed = false;
+  #reconnecting = false;
   #drain?: ReturnType<typeof setTimeout>;
+  #disconnectGrace?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly ws: WebSocket, private readonly cb: RtcCallbacks, private readonly live?: LiveOffer) {
     this.#peer.onconnectionstatechange = () => {
-      if (this.#peer.connectionState === "closed" && this.#opened) this.cb.ended();
-      else if (["failed", "closed", "disconnected"].includes(this.#peer.connectionState)) this.#fail(disconnected());
+      if (this.#closed) return;
+      const state = this.#peer.connectionState;
+      if (state === "connected") {
+        this.#clearDisconnectGrace();
+        return;
+      }
+      if (state === "disconnected") {
+        if (!this.#opened) return this.#fail(disconnected());
+        if (this.#disconnectGrace !== undefined) return;
+        this.#reconnecting = true;
+        this.cb.reconnecting?.(true);
+        this.#disconnectGrace = setTimeout(() => {
+          this.#disconnectGrace = undefined;
+          this.#reconnecting = false;
+          if (!this.#closed && this.#peer.connectionState !== "connected") this.#fail(disconnected());
+        }, WEBRTC_DISCONNECT_GRACE_MS);
+        return;
+      }
+      if (state === "closed" && this.#opened) {
+        this.#clearDisconnectGrace();
+        this.cb.ended();
+      } else if (state === "failed" || state === "closed") {
+        this.#clearDisconnectGrace();
+        this.#fail(disconnected());
+      }
     };
     this.#peer.ontrack = ({ track }) => {
       if (this.#closed || track.kind !== "audio") return;
@@ -69,11 +96,23 @@ export class VoiceWebRtc {
 
   get opened() { return this.#opened; }
 
+  #clearDisconnectGrace(notify = true) {
+    if (this.#disconnectGrace !== undefined) {
+      clearTimeout(this.#disconnectGrace);
+      this.#disconnectGrace = undefined;
+    }
+    if (this.#reconnecting) {
+      this.#reconnecting = false;
+      if (notify && !this.#closed) this.cb.reconnecting?.(false);
+    }
+  }
+
   #fail(message: string) {
+    this.#clearDisconnectGrace(false);
     if (!this.#closed) this.cb.fail(message);
   }
 
-  #send(message: { type: "webrtc.offer"; sdp: string } | { type: "video"; source: VideoSource | "off" }) {
+  #send(message: ({ type: "webrtc.offer"; sdp: string } & Partial<LiveOffer>) | { type: "video"; source: VideoSource | "off" }) {
     if (this.#closed) return;
     if (this.ws.readyState !== WebSocket.OPEN) return this.#fail(disconnected());
     try { this.ws.send(JSON.stringify(message)); }
@@ -213,6 +252,7 @@ export class VoiceWebRtc {
   close(drain = false) {
     if (this.#closed) return;
     this.#closed = true;
+    this.#clearDisconnectGrace(false);
     this.#request = undefined;
     this.#releaseVideo();
     this.#peer.onicegatheringstatechange = this.#peer.onconnectionstatechange = this.#peer.ontrack = null;
@@ -227,6 +267,7 @@ export class VoiceWebRtc {
 
   #disconnect() {
     clearTimeout(this.#drain);
+    this.#clearDisconnectGrace(false);
     if (this.#events) {
       this.#events.onclose = this.#events.onerror = this.#events.onopen = null;
       this.#events.close();

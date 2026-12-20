@@ -41,8 +41,11 @@ import { consumeReplyDraft as consume, messageReply, replyPreview, restoreReplyD
 import { mergeResponseMessages } from "./conversation-message-row";
 import { KuloThinkingIndicator } from "./thinking-indicator";
 import { computeChatScrollState as scrollState } from "./use-chat-autoscroll";
-import { formatVoiceCallSummaryDuration as fmtDur, formatVoiceCallSummaryHeadline as fmtHead,
-  VoiceCallSummaryCard } from "./conversation-message-row";
+import {
+  consolidateVoiceCallSummaries, formatVoiceCallSummaryDuration as fmtDur,
+  formatVoiceCallSummaryHeadline as fmtHead, formatVoiceCallSummaryPreview as fmtPrev,
+  VOICE_CALL_MERGE_GAP_MS, VoiceCallSummaryCard,
+} from "./voice-call-summary";
 import { VoiceMessage, voiceBubbleWidth as vWidth, voiceDuration as vDur } from "./voice-message";
 import type { VoiceRecording } from "./voice-recorder";
 import { transcribeVoiceRecording as transcribe } from "./voice-recorder";
@@ -249,23 +252,49 @@ it("voice bubbles, playback, summary & transcription", async () => {
     [4.5, true, 0, 0, 6, 0]);
   const sum: VoiceCallSummaryView = {
     callId: "call_demo_001", durationMs: 192_000, turnCount: 6, delegatedTicketIds: [],
+    startedAt: new Date(2026, 11, 20, 14, 2, 0).getTime(),
+    endedAt: new Date(2026, 11, 20, 14, 5, 12).getTime(),
     turns: [{ id: "u-1", role: "user", text: "看进度" },
       { id: "a-1", role: "assistant", text: "已完成。" },
       { id: "u-2", role: "user", text: "另外", incomplete: true }],
   };
   eq([fmtDur(0), fmtDur(45_000), fmtDur(120_000), fmtDur(192_000)], ["0秒", "45秒", "2分", "3分12秒"]);
   const HL = "语音通话 · 3分12秒 · 6 句交流";
-  eq([fmtHead(sum), fmtHead({ ...sum, delegatedTicketIds: ["T-1", "T-2"] })], [HL, `${HL} · 2 项任务`]);
+  eq([fmtHead(sum), fmtHead({ ...sum, delegatedTicketIds: ["T-1", "T-2"] }), fmtHead({ ...sum, turnCount: 0 })],
+    [HL, `${HL} · 2 项任务`, "语音通话 · 3分12秒"]);
   ok(render(<VoiceCallSummaryCard summary={sum} topicId="root" agentName="Kulo" />),
-    ['data-voice-call-id="call_demo_001"', HL, 'aria-expanded="false"']);
-  const continued: VoiceCallSummaryView = { ...sum, video: true, resumed: true, brief: "看进度\n已完成。", usage: { seconds: 192, estimatedUsd: 0.31415 } };
-  ok(render(<VoiceCallSummaryCard summary={continued} topicId="root" />),
-    ["视频通话 · 已续接 · 3分12秒 · 6 句交流 · Live 预估 $0.3141", "看进度\n已完成。", 'aria-expanded="false"']);
-  ok(render(<VoiceCallSummaryCard summary={{ ...sum, turnCount: 3, delegatedTicketIds: ["t-a1", "t-b2"] }} topicId="root" agentName="Kulo" defaultExpanded />),
-    ['aria-expanded="true"', "看进度", "已完成。", "另外", "未说完", "t-a1", "t-b2", "kulo-voice-summary-turns scrollbar"]);
+    ['data-voice-call-id="call_demo_001"', HL, 'aria-expanded="false"'], ["Live 预估", "已续接"]);
+  const continued: VoiceCallSummaryView = {
+    ...sum, video: true, resumed: true, segmentCount: 3, callIds: ["call_demo_001", "call_demo_002", "call_demo_003"],
+    brief: "用户提到 看进度\nKulo 回复 已完成。", usage: { seconds: 192, estimatedUsd: 0.31415 },
+  };
+  const collapsedHtml = render(<VoiceCallSummaryCard summary={continued} topicId="root" agentName="Momo" />);
+  ok(collapsedHtml,
+    ["视频通话 · 3分12秒 · 6 句交流", "kulo-voice-summary-preview line-clamp-2", "你：看进度\nMomo：已完成。", 'aria-expanded="false"', "已合并 3 段通话", "Live 预估 $0.3141"],
+    ["视频通话 · 已续接", "Kulo 回复"]);
+  const expandedHtml = render(<VoiceCallSummaryCard summary={{ ...continued, turnCount: 3, delegatedTicketIds: ["t-a1", "t-b2"] }} topicId="root" agentName="Momo" defaultExpanded />);
+  ok(expandedHtml,
+    ['aria-expanded="true"', "看进度", "已完成。", "另外", "未说完", "t-a1", "t-b2", "kulo-voice-summary-turns scrollbar", "kulo-voice-summary-footer", "已合并 3 段通话", "Live 预估 $0.3141"],
+    ["kulo-voice-summary-preview"]);
+  const zeroTurnHtml = render(<VoiceCallSummaryCard summary={{ callId: "call_zero", durationMs: 4000, turnCount: 0, delegatedTicketIds: [] }} topicId="root" />);
+  ok(zeroTurnHtml, ['data-voice-call-id="call_zero"', "kulo-voice-summary-note", "语音通话 · 4秒"], ["aria-expanded", "disclosure__indicator", "0 句交流"]);
+  const rowHtml = render(
+    <ConversationMessageRow
+      item={{ id: 42, role: "system_note", text: HL, voiceCallId: sum.callId, voiceSummary: sum }}
+      activeTopicId="root" agentName="Kulo" connected showProcess={false} outboxReady
+      motionKey="42" animateEntry={false} editing={false} isLastPaused={false} resumingPaused={false}
+      liveBusy={false} isLiveTurn={false}
+      onPreviewImage={noop} onReply={noop} onSideQuestion={noop} onNavigateReply={noop}
+      onRetrySubmission={noop} onEditSubmission={noop} onResumePaused={noop} onAdjustCard={noop}
+    />,
+  );
+  ok(rowHtml, ['data-message-id="42"', 'tabindex="-1"', "kulo-message-target"]);
+  eq(fmtPrev("用户提到 你好\nKulo 回复 在这里", "Momo"), "你：你好\nMomo：在这里");
   setLanguage("en");
-  eq([fmtHead(sum), fmtHead({ ...sum, turnCount: 1, delegatedTicketIds: ["T-1"] })],
-    ["Voice call · 3m 12s · 6 turns", "Voice call · 3m 12s · 1 turn · 1 task"]);
+  eq([fmtHead(sum), fmtHead({ ...sum, turnCount: 1, delegatedTicketIds: ["T-1"] }), fmtPrev("用户提到 hi\nKulo 回复 ok", "Momo")],
+    ["Voice call · 3m 12s · 6 turns", "Voice call · 3m 12s · 1 turn · 1 task", "You: hi\nMomo: ok"]);
+  ok(render(<VoiceCallSummaryCard summary={continued} topicId="root" agentName="Momo" defaultExpanded />),
+    ["3 segments", "Live est. $0.3141"]);
   setLanguage("zh-CN");
   const rec: VoiceRecording = { id: "rec-1", file: new File(["a"], "语音.webm", { type: WEBM }), duration: 5 };
   const asset = att({ id: "a-1", name: rec.file.name, size: 1, url: "/u/a-1" });
@@ -470,6 +499,68 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   const hits = (s: string, q: string) => parts(s, q).filter((x) => x.match).length;
   eq([4, 2, 5, 1, 999].map((id) => visibleMessageId(src, disp, id)),
     [3, 3, undefined, 1, undefined]);
+  const callNote = (id: number, summary: VoiceCallSummaryView): ChatDisplayItem => ({
+    id, role: "system_note", text: fmtHead(summary), createdAt: summary.endedAt ?? summary.startedAt,
+    voiceCallId: summary.callId, voiceSummary: summary,
+  });
+  const t0 = 1_700_000_000_000;
+  const fragmented: ChatDisplayItem[] = [
+    callNote(1, { callId: "c1", durationMs: 4000, turnCount: 0, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 4000, usage: { seconds: 4, estimatedUsd: 0.0125 } }),
+    callNote(2, { callId: "c2", durationMs: 4000, turnCount: 0, delegatedTicketIds: [], startedAt: t0 + 5000, endedAt: t0 + 9000, usage: { seconds: 4, estimatedUsd: 0.0125 } }),
+    callNote(3, { callId: "c3", durationMs: 10_000, turnCount: 2, delegatedTicketIds: ["T-1"], startedAt: t0 + 10_000, endedAt: t0 + 20_000, brief: "用户提到 你好", usage: { seconds: 10, estimatedUsd: 0.0125 } }),
+    callNote(4, { callId: "c4", durationMs: 4000, turnCount: 0, delegatedTicketIds: [], startedAt: t0 + 25_000, endedAt: t0 + 29_000, usage: { seconds: 4, estimatedUsd: 0.0125 } }),
+    callNote(5, { callId: "c5", durationMs: 4000, turnCount: 0, delegatedTicketIds: [], video: true, startedAt: t0 + 30_000, endedAt: t0 + 34_000, usage: { seconds: 4, estimatedUsd: 0.0128 } }),
+    callNote(6, { callId: "c6", durationMs: 3000, turnCount: 0, delegatedTicketIds: [], startedAt: t0 + 35_000, endedAt: t0 + 38_000, usage: { seconds: 3, estimatedUsd: 0.0125 } }),
+    callNote(7, { callId: "c7", durationMs: 2000, turnCount: 0, delegatedTicketIds: [], startedAt: t0 + 39_000, endedAt: t0 + 41_000, usage: { seconds: 2, estimatedUsd: 0.0125 } }),
+    callNote(8, { callId: "c8", durationMs: 3000, turnCount: 0, delegatedTicketIds: [], startedAt: t0 + 42_000, endedAt: t0 + 45_000, usage: { seconds: 3, estimatedUsd: 0.0125 } }),
+    callNote(9, { callId: "c9", durationMs: 14_000, turnCount: 1, delegatedTicketIds: [], video: true, startedAt: t0 + 50_000, endedAt: t0 + 64_000, brief: "用户提到 试麦", usage: { seconds: 14, estimatedUsd: 0.016 } }),
+    callNote(10, { callId: "c10", durationMs: 62_000, turnCount: 10, delegatedTicketIds: ["T-1", "T-2"], video: true, startedAt: t0 + 70_000, endedAt: t0 + 132_000, brief: "用户提到 查下进展\nKulo 回复 好了", usage: { seconds: 62, estimatedUsd: 0.0642 } }),
+  ];
+  const mergedCalls = consolidateVoiceCallSummaries(fragmented);
+  expect(mergedCalls).toHaveLength(1);
+  expect(mergedCalls[0]).toMatchObject({
+    id: 3,
+    voiceCallId: "c3",
+    mergedMessageIds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    voiceSummary: {
+      callId: "c3",
+      callIds: ["c3", "c9", "c10"],
+      callGroupId: "c3",
+      segmentCount: 3,
+      durationMs: 86_000,
+      turnCount: 13,
+      video: true,
+      delegatedTicketIds: ["T-1", "T-2"],
+      startedAt: t0 + 10_000,
+      endedAt: t0 + 132_000,
+      usage: { seconds: 86, estimatedUsd: 0.0927 },
+    },
+  });
+  eq([1, 3, 5, 9, 10].map((id) => visibleMessageId(fragmented, mergedCalls, id)), [3, 3, 3, 3, 3]);
+  // Idempotent on single consolidated item & splits on intervening chat or >15min gap or distinct callGroupId
+  const single = callNote(20, { callId: "c20", durationMs: 15_000, turnCount: 2, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 15_000 });
+  expect(consolidateVoiceCallSummaries([single])[0]).toBe(single);
+  expect(consolidateVoiceCallSummaries([
+    callNote(21, { callId: "c21", durationMs: 10_000, turnCount: 2, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 10_000 }),
+    u(22, "中间发了一句文字"),
+    callNote(23, { callId: "c23", durationMs: 10_000, turnCount: 2, delegatedTicketIds: [], startedAt: t0 + 20_000, endedAt: t0 + 30_000 }),
+  ])).toHaveLength(3);
+  expect(consolidateVoiceCallSummaries([
+    callNote(24, { callId: "c24", durationMs: 10_000, turnCount: 2, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 10_000 }),
+    callNote(25, { callId: "c25", durationMs: 10_000, turnCount: 2, delegatedTicketIds: [], startedAt: t0 + 10_000 + VOICE_CALL_MERGE_GAP_MS + 1000, endedAt: t0 + 20_000 + VOICE_CALL_MERGE_GAP_MS + 1000 }),
+  ])).toHaveLength(2);
+  expect(consolidateVoiceCallSummaries([
+    callNote(26, { callId: "c26", callGroupId: "grp-a", durationMs: 10_000, turnCount: 2, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 10_000 }),
+    callNote(27, { callId: "c27", callGroupId: "grp-b", durationMs: 10_000, turnCount: 2, delegatedTicketIds: [], startedAt: t0 + 15_000, endedAt: t0 + 25_000 }),
+  ])).toHaveLength(2);
+  // Overlapping pagination seam does not double-count shared callIds
+  const seamOverlap = consolidateVoiceCallSummaries([
+    callNote(30, { callId: "c30", callGroupId: "grp-seam", callIds: ["c30", "c31"], segmentCount: 2, durationMs: 25_000, turnCount: 4, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 25_000, usage: { seconds: 25, estimatedUsd: 0.02 } }),
+    callNote(31, { callId: "c31", callGroupId: "grp-seam", callIds: ["c31"], segmentCount: 1, durationMs: 15_000, turnCount: 2, delegatedTicketIds: [], startedAt: t0 + 10_000, endedAt: t0 + 25_000, usage: { seconds: 15, estimatedUsd: 0.01 } }),
+  ]);
+  expect(seamOverlap).toHaveLength(1);
+  expect(seamOverlap[0]!.voiceSummary).toMatchObject({ callId: "c30", durationMs: 25_000, turnCount: 4, segmentCount: 2, usage: { seconds: 25, estimatedUsd: 0.02 } });
+  expect(consolidateVoiceCallSummaries([fragmented[0]!, fragmented[1]!])).toEqual([]);
   eq(mergeLocatedMessages([u(3, "prev"), as(5, "old")], [as(5, "cur")]),
     [u(3, "prev"), as(5, "cur")]);
   eq([hits("灯光，灯光", "灯光"), hits("A+B a+b", "a+b"), parts("t", "  ")],
