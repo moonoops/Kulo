@@ -1,4 +1,4 @@
-import { tokenizeForMemoryFts } from "./builtin-memory-store.js";
+import { englishWordForms, tokenizeForMemoryFts } from "./memory-text-tokens.js";
 
 // Match concepts in the query, never rewrite the source or store inferred facts.
 // Each group contributes at most one vote, regardless of how many variants match.
@@ -44,7 +44,8 @@ const implicitRecall = /来着[啊呢吗?？。 ]*$|[的过了]是?(?:什么|啥
 const englishPersonal = /\b(?:i|me|mine|us|myself|again|you (?:said|told|suggested|recommended|gave|mentioned))\b/i;
 const firstPersonClaim = /\b(?:i|me|my|mine|myself|we|us|our|ours|ourselves)\b|我/iu;
 const pastReply = /\b(?:you(?:'d| had| previously)? (?:said|told|suggested|recommended|gave|listed|shared|wrote|mentioned|explained|provided)|your (?:advice|suggestions?|recommendations?|response|reply|answers?))\b|(?:你|助手)(?:之前|上[回次]|当时|曾经|刚才|给我|都){0,3}(?:说|提[到过]|推荐|建议|回复|回答|列出|告诉|写的|给的)/iu;
-const naturalQuestionStart = /^(?:what|when|where|who|whom|whose|which|how|why|did|does|do|was|were|is|are|has|have|had|can|could|would|should|tell me|remind me)\b/i;
+const personalizedAdviceEn = /(?:\b(?:suggest(?:ions?)?|recommend(?:ations?)?|ideas?|advice|complement|tailor)\b[\s\S]*\b(?:my|our|i(?:['’]m| am|['’]ve| have)?|me|another)\b|\b(?:my|our|i(?:['’]m| am|['’]ve| have)?|me|another)\b[\s\S]*\b(?:suggest(?:ions?)?|recommend(?:ations?)?|ideas?|advice|complement|tailor)\b)/i;
+const personalizedAdviceZh = /(?:(?:推荐|建议|给点想法|适合我)[\s\S]*(?:我|平时|习惯|再|继续|目前)|(?:我|平时|习惯|再|继续|目前)[\s\S]*(?:推荐|建议|给点想法|适合我))/u;
 
 function hasNamedOrSpecificQuestionSubject(text: string): boolean {
   const trimmed = text.trim();
@@ -59,7 +60,9 @@ function hasNamedOrSpecificQuestionSubject(text: string): boolean {
 export const asksAboutHistory = (text: string) =>
   text.length <= 512
   && ((question.test(text) && (context.test(text) || englishPersonal.test(text) || hasNamedOrSpecificQuestionSubject(text)))
-    || implicitRecall.test(text))
+    || implicitRecall.test(text)
+    || personalizedAdviceEn.test(text)
+    || personalizedAdviceZh.test(text))
   && !/^(?:请|帮我)?(?:记住|记下|记得提醒|不要记|以后|今后|from now on|remember (?:that|to) )/i.test(text);
 
 export interface HistoryQuery {
@@ -69,22 +72,6 @@ export interface HistoryQuery {
   userClaim: boolean;
   english: boolean;
   normalized: string;
-}
-
-// Expand only whole words. Matching substrings ("art" in "party") poisons
-// both relevance scores and the position of the highlighted excerpt.
-function forms(word: string) {
-  const base = word.replace(/(?:ies|ied)$/, "y").replace(/(?:ing|ed)$/, "")
-    .replace(/(sh|ch|x|ss)es$/, "$1").replace(/(?<![siu])s$/, "");
-  if (base.length < 3) return [word];
-  const stem = base.replace(/e$/, "");
-  const variants = [word, base, base + "s", stem + "ed", stem + "ing"];
-  if (/(?:ing|ed)$/.test(word)) variants.push(base + "e", base + "es");
-  if (/([bdgmnprt])\1$/.test(base)) variants.push(base.slice(0, -1));
-  if (/^[^aeiou]*[aeiou][bdgmnprt]$/.test(base)) variants.push(base + base.at(-1) + "ing", base + base.at(-1) + "ed");
-  if (/[^aeiou]y$/.test(base)) variants.push(base.slice(0, -1) + "ies", base.slice(0, -1) + "ied");
-  if (/(?:sh|ch|x|ss)$/.test(base)) variants.push(base + "es");
-  return [...new Set(variants)];
 }
 
 export function historyQuery(normalized: string): HistoryQuery | undefined {
@@ -98,7 +85,7 @@ export function historyQuery(normalized: string): HistoryQuery | undefined {
     groups.push([key, ...variants.filter(v => v !== key)]);
   }
   const english = !/\p{Script=Han}/u.test(normalized) && /[a-z]{2}/.test(normalized);
-  for (const token of tokens) groups.push(english && /^[a-z]{3,}$/.test(token) ? forms(token) : [token]);
+  for (const token of tokens) groups.push(english && /^[a-z]{3,}$/.test(token) ? englishWordForms(token) : [token]);
   if (!groups.length) return;
   // The secondary index contains pairs of adjacent CJK characters or whole words.
   const expressions = groups.slice(0, 24).map(group => group.map(term =>
@@ -117,8 +104,7 @@ export function naturalHistorySearch(raw: string) {
   const len = raw.match(/[\p{L}\d]/gu)?.length ?? 0;
   if (len < 5) return false;
   if (/[?？]$/.test(raw)) return true;
-  const trimmed = raw.trim();
-  return trimmed.split(/\s+/).length >= 3 && naturalQuestionStart.test(trimmed);
+  return raw.trim().split(/\s+/).length >= 3;
 }
 
 // "I left my bike outside. Can you suggest a lock?" is evidence, whereas a

@@ -8,7 +8,8 @@ import type { ConversationId, EntryId, EntryRecord, Harness } from "@earendil-wo
 import { redactSensitiveText } from "@kulo/protocol";
 import { extractRawUserQuery, formatMemoryDate, isRealUserEntry } from "./builtin-memory-entries.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
-import { isChitchatRecallQuery, type BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
+import type { BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
+import { isChitchatRecallQuery } from "./memory-text-tokens.js";
 import { resolveMainBrainMemoryCaller } from "./main-brain-memory-bridge.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 import { AUTO_RECALL_MS, RAW_RAG_AUTO_RECALL_MS, RAW_RAG_EMBED_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
@@ -173,6 +174,7 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
           ...(rawRagOn ? {
             embedTimeoutMs: Math.min(RAW_RAG_EMBED_RECALL_MS, Math.max(50, remaining - 20)),
             rerankTimeoutMs: remaining > 220 ? Math.min(400, remaining - 150) : 0,
+            rerankMinScore: asksAboutHistory(query) ? undefined : 0.15,
           } : {}),
         }, BG);
       };

@@ -8,6 +8,8 @@ import { compact, isRecord } from "./core/validation.js";
 import { CoordinatorEventEntry, isLegacyInternalUserEntry } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { stripStructuredQueryPrefixes } from "./memory-text-tokens.js";
+export { stripStructuredQueryPrefixes } from "./memory-text-tokens.js";
 
 export const MEMORY_CONTEXT_PREFIX = "[KULO_MEMORY_CONTEXT ";
 export interface MemoryContextEntryData {
@@ -85,29 +87,6 @@ export const wrapMemoryContextBlock = (sourceId: string, header: string, body: s
 
 export const isRealUserEntry = (e: EntryRecord): boolean =>
   KuloUserEntry.is(e) || e.kind === "kulo.voice.delegation" || (UserEntry.is(e) && !isLegacyInternalUserEntry(e));
-
-/** Structured timestamp token: `2026-12-10 14:54:40 (Thu, UTC+08:00)`, `2023/05/30 (Tue) 12:34`, `2024年3月2日`, `May 30, 2023`. */
-const STRUCT_NUM_DATE = String.raw`\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\([^)\n]{0,24}\))?(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:Z|UTC[+-]\d{1,2}(?::?\d{2})?|[+-]\d{2}:?\d{2}))?)?(?:\s*\([^)\n]{0,24}\))?`;
-const STRUCT_TEXT_DATE = String.raw`(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}(?:\s*\([^)\n]{0,24}\))?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM|Z|UTC[+-]\d{1,2}(?::?\d{2})?|[+-]\d{2}:?\d{2}))?)?`;
-const STRUCT_DATE = `(?:${STRUCT_NUM_DATE}|${STRUCT_TEXT_DATE})`;
-const STRUCT_ENVELOPE_RE = new RegExp(String.raw`^[ \t]*\[\s*${STRUCT_NUM_DATE}(?:\s*\|[^\]\n]{0,200})?\](?:[ \t]*\r?\n|[ \t]+|$)`);
-const STRUCT_DATE_LABEL_RE = new RegExp(
-  String.raw`^[ \t]*(?:(?:current[ \t]+(?:date(?:[ \t]*(?:and|&)[ \t]*time)?|time|datetime)|today(?:'s[ \t]+date)?|date|当前(?:日期|时间)|今天)[ \t]*[:：]|today[ \t]+is|今天是)[ \t]*${STRUCT_DATE}[ \t,.;，。]*(?:[ \t]*\r?\n|[ \t]+|$)`, "i",
-);
-
-/**
- * Strips leading structured message/date scaffolding (e.g. `[2026-12-10 14:54:40 (Thu, UTC+08:00) | 发消息设备: ...]`
- * or `Current date: 2023/05/30 (Tue) 12:34`) so FTS tokens and exact identifiers come from the actual query.
- */
-export function stripStructuredQueryPrefixes(text: string): string {
-  let cur = text;
-  for (let i = 0; i < 4; i++) {
-    const next = cur.trimStart().replace(STRUCT_ENVELOPE_RE, "").replace(STRUCT_DATE_LABEL_RE, "");
-    if (next === cur) break;
-    cur = next;
-  }
-  return cur.trim();
-}
 
 export const extractRawUserQuery = (entry: EntryRecord): string => stripStructuredQueryPrefixes(
   KuloUserEntry.is(entry) && typeof entry.data?.text === "string"

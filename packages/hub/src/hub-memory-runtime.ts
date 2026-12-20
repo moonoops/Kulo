@@ -3,6 +3,7 @@ import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { CompactionEntry, GenerationTask, defineExtension, hook, type ConversationId, type Extension, type Harness } from "@earendil-works/pi-durable";
 import type { BuiltinMemoryStateView, MainArchiveFlushStatus, MemoryBank } from "@kulo/protocol";
+import { formatMemoryDate } from "./builtin-memory-entries.js";
 import { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
 import { abortConversationSafely } from "./conversation-abort.js";
@@ -83,6 +84,32 @@ export class HubMemoryRuntime {
       completeZeroToolJson: deps.completeZeroToolJson,
       getBuiltinMemoryEpochs: () => this.builtinMemory.getCurrentEpochs(),
       getBuiltinMemoryFloorCursor: (cid) => this.builtinMemory.getFloorCursor(cid),
+      queryExistingMemories: async (input, ctx) => {
+        if (!this.builtinMemory.isEffectiveActive() || !input.queryText.trim() || ctx.abortSignal?.aborted) return [];
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const caller = compact({
+            role: "router" as const,
+            conversationId: String(input.conversationId),
+            projectId: input.projectId || undefined,
+          });
+          const hits = await Promise.race([
+            this.builtinMemory.recallForTool({
+              caller, bank: "private", query: input.queryText, limit: input.limit,
+              includeDefaults: false, embedTimeoutMs: 700, rerankTimeoutMs: 0,
+            }, ctx).catch(() => []),
+            new Promise<undefined>((resolve) => {
+              timer = setTimeout(() => resolve(undefined), 1_500);
+              timer.unref?.();
+            }),
+          ]);
+          return (hits ?? []).map((h) => compact({
+            id: h.id, date: formatMemoryDate(h) || undefined, category: h.category, content: h.content,
+          }));
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      },
       onFlushCommitInTx: async (tx, p) => {
         await this.builtinMemory.enqueueFlushDeliveriesInTx(tx, compact({
           conversationId: p.conversationId, records: p.verifiedRecords, forgottenTerms: p.forgottenTerms,

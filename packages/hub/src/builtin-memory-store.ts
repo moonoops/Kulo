@@ -4,23 +4,31 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type {
   BuiltinMemoryCategory, BuiltinMemoryDurability, BuiltinMemoryEvidenceLevel,
   BuiltinMemoryScopeKind, BuiltinMemorySource, BuiltinMemoryStatus, MemoryBank,
 } from "@kulo/protocol";
-import { stripStructuredQueryPrefixes } from "./builtin-memory-entries.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact } from "./core/validation.js";
+import {
+  blobToFloat32, buildSafeFtsMatchQuery, computeMemoryContentHash, dotProduct, extractMemoryIdentifiers,
+  float32ToBlob, isChitchatRecallQuery, isTemporalMemoryToken, l2Normalize, normalizeMemoryText,
+  stripStructuredQueryPrefixes, tokenizeForMemoryFts,
+} from "./memory-text-tokens.js";
 import { matchesForgottenTerm } from "./personality.js";
 import type { BuiltinMemoryRetainInput } from "./summary-source-doc.js";
 export type { BuiltinMemoryRetainInput } from "./summary-source-doc.js";
+export {
+  blobToFloat32, buildSafeFtsMatchQuery, computeMemoryContentHash, dotProduct, englishWordForms,
+  extractMemoryIdentifiers, float32ToBlob, isChitchatRecallQuery, isTemporalMemoryToken, l2Normalize,
+  MEMORY_FTS_STOPWORDS, normalizeMemoryText, stripStructuredQueryPrefixes, tokenizeForMemoryFts,
+} from "./memory-text-tokens.js";
 
 const DAY_MS = 86_400_000, SCHEMA_VERSION = 1, MAX_ACTIVE_PER_BANK = 5_000;
-const FTS_LIMIT = 36, EXACT_LIMIT = 24, VECTOR_LIMIT = 36, VECTOR_MIN_COSINE = 0.52, MAX_PER_REPLY_CHUNKS = 2;
-const PURE_CHITCHAT_RE = /^(?:好|好的|好呀|好哒|行|行吧|可以|收到|明白|知道了|懂了|嗯|嗯嗯|哦|喔|继续|继续吧|开始吧|谢谢|感谢|多谢|辛苦了|没事|没问题|ok|okay|yes|yeah|yep|no|nope|sure|thanks|thank you|thx|got it|continue|go ahead|done|nice|great|cool)[.!?,。！？，、~～\s]*$/i;
+const FTS_LIMIT = 36, EXACT_LIMIT = 24, VECTOR_LIMIT = 36, VECTOR_MIN_COSINE = 0.52, MAX_PER_REPLY_CHUNKS = 2, MAX_PER_TOPIC_PERSONAL = 2;
 
 export interface BuiltinMemoryRecallHit {
   id: string; mergedIds: string[]; sourceCount: number; bank: MemoryBank; scopeKind: BuiltinMemoryScopeKind;
@@ -32,97 +40,6 @@ export interface ScorableMemoryRow {
   category: BuiltinMemoryCategory; durability: BuiltinMemoryDurability; evidence_level: BuiltinMemoryEvidenceLevel;
   importance: number; content: string; content_hash: string; embedding: Uint8Array | null; created_at: number; updated_at: number;
   conversation_id?: number | null; source_id?: string | null; source_entry_id?: number | null;
-}
-
-export const normalizeMemoryText = (raw: string): string => raw.normalize("NFKC").replace(/\s+/g, " ").trim();
-export const computeMemoryContentHash = (content: string): string =>
-  createHash("sha256").update(normalizeMemoryText(content).toLocaleLowerCase("en-US")).digest("hex");
-
-export function tokenizeForMemoryFts(raw: string, maxTokens = 160): string[] {
-  const seen = new Set<string>(), out: string[] = [];
-  const push = (tok: string) => {
-    const clean = tok.replace(/["*:^()[\]{}]/g, "").trim();
-    if (clean && !seen.has(clean) && out.length < maxTokens) {
-      seen.add(clean);
-      out.push(clean);
-    }
-  };
-  for (const [seg] of raw.normalize("NFKC").toLocaleLowerCase("en-US").matchAll(/[a-z0-9_]{2,}|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu)) {
-    if (out.length >= maxTokens) break;
-    if (/^[a-z0-9_]+$/.test(seg)) {
-      push(seg);
-      if (seg.includes("_")) seg.split("_").forEach((p) => { if (p.length >= 2) push(p); });
-      continue;
-    }
-    const chars = [...seg];
-    if (chars.length === 1) push(chars[0]!);
-    else for (let i = 0; i < chars.length - 1; i++) push(chars[i]! + chars[i + 1]!);
-  }
-  return out;
-}
-
-export { stripStructuredQueryPrefixes } from "./builtin-memory-entries.js";
-
-/** Bare calendar years (`1900..2099`), calendar dates, and clock times are temporal metadata, not exact identifiers. */
-const TEMPORAL_TOKEN_RE = /^(?:(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])(?:[-/.](?:0?[1-9]|[12]\d|3[01]))?(?:t\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?|(?:0?[1-9]|[12]\d|3[01])[-/](?:0?[1-9]|[12]\d|3[01])[-/](?:19|20)\d{2}|(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?|(?:19|20)\d{2})$/;
-export const isTemporalMemoryToken = (tok: string): boolean => TEMPORAL_TOKEN_RE.test(tok);
-
-export function extractMemoryIdentifiers(raw: string, maxItems = 48): string[] {
-  const seen = new Set<string>(), out: string[] = [];
-  const stripped = stripStructuredQueryPrefixes(raw);
-  for (const [hit] of stripped.normalize("NFKC").toLocaleLowerCase("en-US").matchAll(/(?:[a-z0-9_.-]+\/[a-z0-9_./-]+|[a-z0-9_]+(?:[.:-][a-z0-9_]+)+|[a-z]+(?:\+\+|#)|\b\d{3,5}\b)/gi)) {
-    if (out.length >= maxItems) break;
-    const clean = hit.replace(/^[,.;:!?()[\]{}<>"'`]+|[,.;:!?()[\]{}<>"'`]+$/g, "");
-    if (clean.length >= 2 && clean.length <= 160 && !seen.has(clean) && !TEMPORAL_TOKEN_RE.test(clean)) {
-      seen.add(clean);
-      out.push(clean);
-    }
-  }
-  return out;
-}
-
-const MEMORY_FTS_STOPWORDS = new Set([
-  "am", "an", "and", "any", "are", "as", "at", "be", "been", "being", "but", "by",
-  "can", "could", "did", "do", "does", "for", "from", "had", "has", "have", "he",
-  "her", "here", "hers", "him", "his", "how", "if", "in", "into", "is", "it", "its",
-  "just", "me", "might", "mine", "must", "my", "no", "not", "of", "on", "or", "our",
-  "ours", "shall", "she", "should", "so", "some", "than", "that", "the", "their",
-  "them", "then", "there", "these", "they", "this", "those", "to", "too", "very",
-  "was", "we", "were", "what", "when", "where", "which", "who", "whom", "why",
-  "will", "with", "would", "you", "your", "yours",
-]);
-
-export function buildSafeFtsMatchQuery(query: string): string | null {
-  const stripped = stripStructuredQueryPrefixes(query);
-  const raw = tokenizeForMemoryFts(stripped, 48).map((t) => t.replace(/"/g, "").trim()).filter(Boolean);
-  if (!raw.length) return null;
-  const filtered = raw.filter((t) => !MEMORY_FTS_STOPWORDS.has(t));
-  const tokens = (filtered.length ? filtered : raw).slice(0, 24);
-  return tokens.map((t) => `"${t}"`).join(" OR ");
-}
-
-export function l2Normalize(vec: Float32Array): Float32Array | null {
-  let sum = 0;
-  for (const v of vec) sum += v * v;
-  if (!Number.isFinite(sum) || sum <= 1e-12) return null;
-  const inv = 1 / Math.sqrt(sum);
-  return Float32Array.from(vec, (v) => v * inv);
-}
-
-const float32ToBlob = (vec: Float32Array): Uint8Array => new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
-const blobToFloat32 = (blob: Uint8Array): Float32Array | null =>
-  blob.byteLength && blob.byteLength % 4 === 0 ? new Float32Array(new Uint8Array(blob).buffer) : null;
-function dotProduct(a: Float32Array, b: Float32Array): number {
-  if (a.length !== b.length) return 0;
-  let sum = 0;
-  for (let i = 0; i < a.length; i++) sum += a[i]! * b[i]!;
-  return sum;
-}
-
-export function isChitchatRecallQuery(raw: string): boolean {
-  const clean = normalizeMemoryText(stripStructuredQueryPrefixes(raw));
-  return !clean || PURE_CHITCHAT_RE.test(clean) || [...clean].length < 2
-    || !/[a-z0-9\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/iu.test(clean);
 }
 
 const RE_ASSISTANT_PREFIX_RE = /^\(Re:\s*([^)\n]{1,200})\)\s*Assistant:/i;
@@ -145,6 +62,7 @@ export function rankAndFoldAuthorizedCandidates(input: {
   ftsRankMap: ReadonlyMap<string, number>; vecRankMap: ReadonlyMap<string, number>;
   exactHitIds: ReadonlySet<string>; effectiveProjectById: ReadonlyMap<string, string | undefined>;
   callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; topicId?: string; limit: number; now: number;
+  hasDateBounds?: boolean;
   onTotalMatched?: (total: number) => void;
 }): BuiltinMemoryRecallHit[] {
   const scored = [...input.rows].map((row) => {
@@ -156,7 +74,9 @@ export function rankAndFoldAuthorizedCandidates(input: {
       : row.scope_kind === "global" ? 1.0
       : input.bank === "private" && !input.projectId && !effProj && row.scope_kind === "topic" ? 0.92
       : input.bank === "private" && input.callerRole === "router" ? 0.75 : 1.0;
-    const fresh = row.durability === "permanent" ? 1.0 : Math.max(0.55, Math.exp(-Math.max(0, (input.now - row.updated_at) / DAY_MS) / 45));
+    const fresh = row.durability === "permanent" || input.hasDateBounds
+      ? 1.0
+      : Math.max(0.82, Math.exp(-Math.max(0, (input.now - row.updated_at) / DAY_MS) / 180));
     return {
       row, exactHit, effProj, freshTopFts: row.embedding === null && ftsRank === 1,
       score: (rrf + (exactHit ? 0.012 : 0)) * boost * fresh * (0.8 + 0.2 * row.importance),
@@ -188,13 +108,20 @@ export function rankAndFoldAuthorizedCandidates(input: {
   input.onTotalMatched?.(ordered.length);
   const primary: OrderedHit[] = [], overflow: OrderedHit[] = [];
   const replyCounts = new Map<string, number>();
+  const topicCounts = new Map<string, number>();
+  const capTopic = !input.projectId && input.bank === "private" && input.limit >= 4 ? MAX_PER_TOPIC_PERSONAL : 0;
   for (const hit of ordered) {
     if (primary.length >= input.limit) { overflow.push(hit); continue; }
-    if (hit._rk) {
-      const cnt = replyCounts.get(hit._rk) ?? 0;
-      if (cnt >= MAX_PER_REPLY_CHUNKS) { overflow.push(hit); continue; }
-      replyCounts.set(hit._rk, cnt + 1);
+    if (hit._rk && (replyCounts.get(hit._rk) ?? 0) >= MAX_PER_REPLY_CHUNKS) {
+      overflow.push(hit);
+      continue;
     }
+    if (capTopic && hit.topicId && (topicCounts.get(hit.topicId) ?? 0) >= capTopic) {
+      overflow.push(hit);
+      continue;
+    }
+    if (hit._rk) replyCounts.set(hit._rk, (replyCounts.get(hit._rk) ?? 0) + 1);
+    if (capTopic && hit.topicId) topicCounts.set(hit.topicId, (topicCounts.get(hit.topicId) ?? 0) + 1);
     primary.push(hit);
   }
   let selected = primary.length < input.limit ? [...primary, ...overflow.slice(0, input.limit - primary.length)] : primary;
@@ -554,7 +481,7 @@ export class BuiltinMemoryStore {
       };
 
       const ftsLimit = Math.max(FTS_LIMIT, limit * 4, 80);
-      const ftsMatch = cleanQuery ? buildSafeFtsMatchQuery(cleanQuery) : null;
+      const ftsMatch = cleanQuery ? buildSafeFtsMatchQuery(cleanQuery, { expandEnglish: scope.bank === "private" }) : null;
       if (ftsMatch) {
         const rows = db.prepare(`SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id WHERE memories_fts MATCH ? AND m.bank = ? AND m.status = 'active' AND ${authSql.clause}${dateSql} ORDER BY bm25(memories_fts) ASC LIMIT ?`)
           .all(ftsMatch, scope.bank, ...authSql.params, ...dateParams, ftsLimit * 2) as unknown as MemoryRow[];
@@ -631,6 +558,7 @@ export class BuiltinMemoryStore {
       const selected = rankAndFoldAuthorizedCandidates({
         rows: rowById.values(), ftsRankMap, vecRankMap, exactHitIds, effectiveProjectById,
         callerRole: scope.callerRole, bank: scope.bank, projectId: scope.projectId, topicId: scope.topicId, limit, now,
+        hasDateBounds,
         onTotalMatched: (n) => { totalMatched = n; },
       });
       scope.onRecallMeta?.({ totalMatched, truncated: totalMatched > selected.length });

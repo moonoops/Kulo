@@ -465,7 +465,7 @@ export class BuiltinMemoryService {
     o: {
       callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; conversationId?: string | number;
       scopeFilter?: BuiltinMemoryScopeKind; limit: number; afterMs?: number; beforeMs?: number;
-      deep?: boolean; embedTimeoutMs?: number; rerankTimeoutMs?: number;
+      deep?: boolean; embedTimeoutMs?: number; rerankTimeoutMs?: number; rerankMinScore?: number;
       onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
     },
     ctx: Context,
@@ -497,7 +497,7 @@ export class BuiltinMemoryService {
     if (!this.isEffectiveActive() || epoch !== this.#doc.clearTargetEpoch || (o.bank === "shared" && !this.isSharedEffectiveActive())) return [];
     const visible = current ? hits.filter(h => !current(h.content, h.projectId)) : hits;
     const ranked = useRerank && query.trim()
-      ? await this.rawRag.rerankMemoryHits(query, visible, o.limit, compact({ timeoutMs: o.rerankTimeoutMs }))
+      ? await this.rawRag.rerankMemoryHits(query, visible, o.limit, compact({ timeoutMs: o.rerankTimeoutMs, minScore: o.rerankMinScore }))
       : visible.slice(0, o.limit);
     if (meta) o.onRecallMeta?.(visible.length === hits.length ? { totalMatched: meta.totalMatched, truncated: meta.totalMatched > ranked.length } : { totalMatched: visible.length, truncated: visible.length > ranked.length });
     return ranked;
@@ -506,7 +506,7 @@ export class BuiltinMemoryService {
     input: {
       caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind;
       limit?: number; afterMs?: number; beforeMs?: number; includeDefaults?: boolean;
-      embedTimeoutMs?: number; rerankTimeoutMs?: number;
+      embedTimeoutMs?: number; rerankTimeoutMs?: number; rerankMinScore?: number;
       onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
     },
     ctx: Context = BG,
@@ -517,7 +517,7 @@ export class BuiltinMemoryService {
     const hits = await this.#recallScoped(query, {
       callerRole: caller.role, bank, projectId: caller.projectId, conversationId: caller.conversationId,
       scopeFilter: scope, limit, afterMs, beforeMs, deep: true,
-      embedTimeoutMs: input.embedTimeoutMs, rerankTimeoutMs: input.rerankTimeoutMs,
+      embedTimeoutMs: input.embedTimeoutMs, rerankTimeoutMs: input.rerankTimeoutMs, rerankMinScore: input.rerankMinScore,
       onRecallMeta: input.onRecallMeta,
     }, ctx);
     // An empty fact search doesn't disprove a confirmed default. Only explicit
@@ -793,7 +793,8 @@ export class BuiltinMemoryService {
     emptyCache: this.#emptyCache,
     evidence: (cid, target, query, expired, ctx) => this.history.evidence(cid, target, query, expired, ctx),
     embedQueryForRecall: (query, opts) => this.rawRag.embedQueryForRecall(query, opts),
-    getVectorFilter: () => this.rawRag.getVectorFilter(false),
+    getVectorFilter: () => this.rawRag.getVectorFilter(this.rawRag.hasRerank()),
+    rerankHits: (query, hits, limit, opts) => this.rawRag.rerankMemoryHits(query, hits, limit, opts),
     recallStore: (query, scope) => this.store.recall(query, scope),
     privateRecallMask,
     topicStateResolver,

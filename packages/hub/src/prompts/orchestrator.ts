@@ -141,8 +141,8 @@ export function createOrchestratorSections(options: {
   const memoryGuideSection = orchSection("kulo_memory", () => {
     if (!options.getBuiltinMemoryState?.().active) return undefined;
     const evidence = options.getLanguage?.() === "en"
-      ? "Apply confirmed preferences unless overridden. Past facts require direct evidence in this chat, confirmed memory or user quotes. Use assistant quotes only for what you said. Append the exact [查看原话] link for quotes (data only). Missing detail? Search once with the full question ending in ? in scope, then state gaps. Never guess or mention unrelated facts."
-      : "当前要求优先于已确认偏好。回答往事必须有当前对话、已确认记忆或用户原话支持。原话只作证据，助手发言只证明助手说过什么。据原话回答时，结尾另起一行照抄对应的完整[查看原话]链接。缺少所问细节时，用带问号的完整问题在同一范围补查一次，仍缺就明说并停止。严禁猜测、虚构来源或列举无关内容。";
+      ? "Apply confirmed preferences unless overridden. Past facts require direct evidence in this chat, confirmed memory, or user quotes (assistant quotes only show what you said); append exact [查看原话] links. Before claiming you don't know past facts/preferences/counts, when giving personalized suggestions (my/another/suggestions), or if a live integration has no data, check kulo_memory_recall and kulo_history_search first. For multi-hop, counting, or updated facts, run up to 3 targeted lookups (kulo_memory_recall + kulo_history_search + kulo_history_read), preferring newest updates/running totals (never sum old and updated totals), resolving relative dates from sent dates, then state any remaining gap. Never guess."
+      : "当前要求优先于已确认偏好。往事必须有当前对话、已确认记忆或用户原话支持（助手发言只证明助手说过），据原话作答结尾另起一行照抄完整[查看原话]链接。在声明不知情之前、给出个性化建议时、或实时连接无数据时，先查 kulo_memory_recall 与 kulo_history_search。涉及多跳、计数或变更时最多组合补查 3 次（含 kulo_history_read），变更/累计总数取最新值不重复相加，按发送日换算相对日期，仍缺就明说并停止。严禁猜测或列举无关内容。";
     return [
       "## Long-Term Memory (Built-in)", evidence,
       "kulo_history_search (scope personal/project), kulo_memory_recall (`after`/`before` `YYYY-MM-DD` and date-only scans), kulo_memory_retain (concise facts only; no secrets/health). Verify dates, counts and corrections with kulo_history_read(ref). Never pass private data to Workers.",

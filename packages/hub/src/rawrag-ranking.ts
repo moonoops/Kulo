@@ -85,17 +85,55 @@ export function formatMemoryForRerank(hit: {
   });
 }
 
+/**
+ * Lossless per-group diversity filter: accepts at most `maxPerGroup` items per defined group key
+ * on the primary pass, then backfills any remaining slots up to `limit` from overflow in exact ranked order.
+ */
+export function diversifyByGroup<T>(
+  items: readonly T[],
+  getGroupKey: (item: T) => string | number | undefined,
+  opts: { maxPerGroup: number; limit: number },
+): T[] {
+  if (!items.length || opts.limit <= 0) return [];
+  const cap = Number.isFinite(opts.maxPerGroup) ? Math.max(1, Math.trunc(opts.maxPerGroup)) : items.length;
+  const primary: T[] = [];
+  const overflow: T[] = [];
+  const counts = new Map<string | number, number>();
+  for (const item of items) {
+    const key = getGroupKey(item);
+    if (key !== undefined) {
+      const cnt = counts.get(key) ?? 0;
+      if (cnt >= cap) {
+        overflow.push(item);
+        continue;
+      }
+      counts.set(key, cnt + 1);
+    }
+    primary.push(item);
+    if (primary.length >= opts.limit) break;
+  }
+  if (primary.length < opts.limit && overflow.length) {
+    return [...primary, ...overflow.slice(0, opts.limit - primary.length)];
+  }
+  return primary;
+}
+
 const EVIDENCE_SEMANTIC_FLOOR = 0.06;
 
 /**
  * Fuses cross-encoder rerank scores with normalized RRF scores (`0.78 * rerank + 0.22 * rrfNorm`).
- * - `"search"` mode never guillotines semantic candidates and fills up to `opts.limit`.
+ * - `"search"` mode never guillotines semantic candidates, applies optional lossless per-group diversity, and fills up to `opts.limit`.
  * - `"evidence"` mode applies a light `0.06` floor to semantic-only hits to keep auto-recall high-precision.
  */
 export function fuseRerankAndRrf<T>(
   merged: readonly RerankFusionEntry<T>[],
   reranked: readonly RerankScoreItem[],
-  opts: { mode: "evidence" | "search"; limit: number },
+  opts: {
+    mode: "evidence" | "search";
+    limit: number;
+    getGroupKey?: (item: T) => string | number | undefined;
+    maxPerGroup?: number;
+  },
 ): T[] {
   if (!merged.length || opts.limit <= 0) return [];
   let maxRrf = 0;
@@ -129,49 +167,68 @@ export function fuseRerankAndRrf<T>(
     || a.idx - b.idx,
   );
 
-  const out = scored.slice(0, opts.limit).map((s) => s.entry.item);
-  if (opts.mode === "search" && out.length < opts.limit) {
-    for (let i = 0; i < merged.length && out.length < opts.limit; i++) {
-      if (!seen.has(i)) out.push(merged[i]!.item);
+  const ranked = scored.map((s) => s.entry.item);
+  if (opts.mode === "search") {
+    for (let i = 0; i < merged.length; i++) {
+      if (!seen.has(i)) ranked.push(merged[i]!.item);
+    }
+    if (opts.getGroupKey && opts.maxPerGroup && opts.maxPerGroup >= 1) {
+      return diversifyByGroup(ranked, opts.getGroupKey, { maxPerGroup: opts.maxPerGroup, limit: opts.limit });
     }
   }
-  return out;
+  return ranked.slice(0, opts.limit);
 }
 
 /**
- * Orders reranked built-in memory hits, breaking near-ties (`< 0.04`) in favor of newer updates
+ * Orders reranked built-in memory hits, breaking near-ties (`< 0.04`) in favor of newer updates,
+ * optionally enforcing a normalized precision floor (`minScore`) for non-exact hits,
  * and guaranteeing that an exact identifier hit is preserved within `limit`.
  */
 export function rankMemoryRerankHits<T extends { id: string; exactHit?: boolean; updatedAt?: number; createdAt?: number }>(
   pool: readonly T[],
   reranked: readonly RerankScoreItem[],
   limit: number,
+  opts?: { minScore?: number },
 ): T[] {
   if (!pool.length || limit <= 0) return [];
+  let maxRerank = 0;
+  for (const r of reranked) if (Number.isFinite(r.score) && r.score > maxRerank) maxRerank = r.score;
+  const rerankDenom = maxRerank > 1 ? maxRerank : 1;
+
   const seen = new Set<number>();
-  const scored: Array<{ hit: T; score: number; ts: number; idx: number }> = [];
+  const scored: Array<{ hit: T; score: number; normScore: number; ts: number; idx: number }> = [];
   for (const r of reranked) {
     if (seen.has(r.index)) continue;
     const hit = pool[r.index];
     if (!hit) continue;
     seen.add(r.index);
+    const rawScore = Number.isFinite(r.score) ? r.score : 0;
     scored.push({
       hit,
-      score: Number.isFinite(r.score) ? r.score : 0,
+      score: rawScore,
+      normScore: Math.max(0, rawScore) / rerankDenom,
       ts: hit.updatedAt || hit.createdAt || 0,
       idx: r.index,
     });
   }
   if (!scored.length) return pool.slice(0, limit);
+  const minScore = opts?.minScore;
+  const gated = minScore !== undefined && minScore > 0
+    ? scored.filter((s) => Boolean(s.hit.exactHit) || s.normScore >= minScore)
+    : scored;
+  if (!gated.length) {
+    const exact = pool.find((h) => h.exactHit);
+    return exact ? [exact] : [];
+  }
   // Strict weak ordering first, then group contiguous near-ties (< 0.04 from cluster anchor)
   // and order each cluster by recency so output is 100% deterministic & permutation-invariant.
-  scored.sort((a, b) => b.score - a.score || b.ts - a.ts || a.idx - b.idx);
-  const ordered: typeof scored = [];
-  for (let i = 0; i < scored.length;) {
-    const anchor = scored[i]!.score;
+  gated.sort((a, b) => b.score - a.score || b.ts - a.ts || a.idx - b.idx);
+  const ordered: typeof gated = [];
+  for (let i = 0; i < gated.length;) {
+    const anchor = gated[i]!.score;
     let j = i + 1;
-    while (j < scored.length && anchor - scored[j]!.score < 0.04) j += 1;
-    const cluster = scored.slice(i, j);
+    while (j < gated.length && anchor - gated[j]!.score < 0.04) j += 1;
+    const cluster = gated.slice(i, j);
     if (cluster.length > 1) {
       cluster.sort((a, b) => b.ts - a.ts || b.score - a.score || a.idx - b.idx);
     }

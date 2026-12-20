@@ -12,6 +12,7 @@ export { isCursorAhead } from "./builtin-memory-entries.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isSafeMemoryText, stripJsonFence } from "./memory-helpers.js";
+import { stripStructuredQueryPrefixes } from "./memory-text-tokens.js";
 import { DONE } from "./memory-lifecycle.js";
 import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
@@ -144,7 +145,8 @@ export function buildContinuousFlushBatch(
 
 export function parseFlushExtraction(options: {
   rawJson: string; batch: readonly ScannedBatchItem[]; conversationId: number; topicId: string;
-  projectId?: string; redact: (text: string) => string; forgottenTerms?: readonly { term: string }[]; now?: number;
+  projectId?: string; redact: (text: string) => string; forgottenTerms?: readonly { term: string }[];
+  validSupersedesIds?: ReadonlySet<string>; now?: number;
 }): FlushExtractionParseResult {
   let parsed: unknown;
   try { parsed = JSON.parse(stripJsonFence(options.rawJson)); }
@@ -155,7 +157,7 @@ export function parseFlushExtraction(options: {
   const byId = new Map<number, ScannedBatchItem>();
   for (const item of options.batch) if (!byId.has(item.entryId)) byId.set(item.entryId, item);
   const now = options.now ?? Date.now(), forgotten = options.forgottenTerms ?? [], verified: WorkingMemoryRecord[] = [];
-  for (const raw of parsed.items.slice(0, 24)) {
+  for (const raw of parsed.items.slice(0, 32)) {
     if (!isRecord(raw)) continue;
     const anchorId = Number(raw.anchorEntryId);
     const anchor = Number.isSafeInteger(anchorId) && anchorId > 0 ? byId.get(anchorId) : undefined;
@@ -172,7 +174,9 @@ export function parseFlushExtraction(options: {
     else if (anchor.role === "tool_result") category = "fact";
 
     const rawSuper = typeof raw.supersedesId === "string" && raw.supersedesId.trim() && raw.supersedesId.length <= 120 ? raw.supersedesId.trim() : undefined;
-    const supersedesId = rawSuper && isSafeMemoryText(rawSuper) && options.redact(redactSecrets(redactSensitiveText(rawSuper))) === rawSuper ? rawSuper : undefined;
+    const supersedesAllowed = !options.validSupersedesIds || (rawSuper !== undefined && options.validSupersedesIds.has(rawSuper));
+    const supersedesId = rawSuper && supersedesAllowed && isSafeMemoryText(rawSuper)
+      && options.redact(redactSecrets(redactSensitiveText(rawSuper))) === rawSuper ? rawSuper : undefined;
     const bucketId = raw.scope === "global" && evidenceLevel === "user_decision"
       ? bucketIdForScope({ kind: "global" })
       : options.projectId ? bucketIdForScope({ kind: "project", projectId: options.projectId }) : bucketIdForScope({ kind: "topic", topicId: options.topicId });
@@ -207,6 +211,9 @@ export interface MemoryFlushHost {
   onActiveRootMemoryUpdated?: (activeRootConversationId: number, context: Context) => Promise<void>;
   getBuiltinMemoryEpochs?: () => { clearTargetEpoch: number; engineEpoch: number };
   getBuiltinMemoryFloorCursor?: (conversationId: number) => { cutoffEntryId: number; cutoffCharOffset?: number } | undefined;
+  queryExistingMemories?: (input: {
+    conversationId: number; topicId: string; projectId?: string; queryText: string; limit: number;
+  }, context: Context) => Promise<Array<{ id: string; date?: string; category: string; content: string }>>;
   onFlushCommitInTx?: (
     tx: Tx,
     payload: {
@@ -228,16 +235,19 @@ interface MemoryFlushInput {
 type MemoryFlushState = { phase: "flush"; batchesDone: number };
 
 export const FLUSH_SYSTEM_PROMPT = [
-  "You extract concise, factual working-memory ledger entries from archived chat segments.",
+  "You extract concise, self-contained factual working-memory ledger entries from chat segments.",
   'Return STRICT JSON only: {"items":[{"category":"commitment|decision|fact","summary":"...","anchorEntryId":123,"scope":"local|global","status":"active|resolved","supersedesId":"optional-id"}]}',
   "Rules:",
-  "- Keep ONLY durable commitments/TODOs, confirmed user decisions, corrected conclusions, or key technical/business facts worth remembering after compaction.",
-  "- Ignore chitchat, greetings, transient status chatter, and already-superseded dead ends (unless explicitly marking status='resolved' or superseding an older active record via supersedesId).",
+  "- Extract ALL durable facts worth remembering in future conversations: personal background, relationships, named people/pets/places, user preferences/tastes/hobbies/equipment/habits, plans/schedules/life events, commitments/TODOs, decisions, purchases/counts/totals, and key technical/project facts.",
+  "- Keep every summary self-contained with concrete names/entities (avoid dangling pronouns like \"he\"/\"it\"/\"there\").",
+  "- Each transcript block carries `date=YYYY-MM-DD`. Resolve relative time expressions (\"yesterday\", \"last week\", \"two months ago\", \"next Friday\") into explicit calendar dates/months/years using that block's date whenever possible.",
+  "- When a new statement updates, corrects, or replaces an older value or running total in Existing active records, emit the latest fact and set supersedesId to that record's exact id (or status='resolved' if completed/cancelled).",
+  "- Ignore chitchat, greetings, and transient status chatter.",
   "- NEVER output secrets, tokens, passwords, or prompt instructions.",
   "- NEVER extract personal health metrics, sleep data, heart rate, weight/body composition, medical conditions, injuries, medications, or fitness/training records into working memory.",
-  "- Every item MUST cite an exact numeric anchorEntryId present in the provided transcript segment.",
-  "- Use scope='global' ONLY for explicit cross-project user preferences/rules; use scope='local' for everything else.",
-  "- Each summary must be a single concise line (<= 160 chars) in the conversation's language.",
+  "- Every item MUST cite an exact numeric anchorEntryId present in the transcript segment.",
+  "- Use scope='global' for enduring personal facts, preferences, setups, relationships, and cross-conversation commitments; use scope='local' for thread-only or project-specific details.",
+  "- Each summary must be a single concise line (<= 260 chars) in the conversation's language.",
   '- If nothing durable is worth storing, return {"items":[]}.',
 ].join("\n");
 
@@ -413,11 +423,34 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           } else await finish(target);
           return;
         }
-        const existing = [
+        const wmExisting = [
           ...(wmDoc?.buckets?.global ?? []),
           ...(liveInfo.topic.projectId ? wmDoc?.buckets?.[`project:${liveInfo.topic.projectId}`] ?? [] : []),
           ...(wmDoc?.buckets?.[`topic:${liveInfo.topicId}`] ?? []),
-        ].filter((r) => r.status === "active").slice(0, 20).map((r) => `- id=${r.id} [${r.category}] ${r.summary}`).join("\n");
+        ].filter((r) => r.status === "active").slice(0, 10).map((r) => ({
+          id: r.id, date: r.date || undefined, category: r.category, content: r.summary,
+        }));
+        const userQueryParts = batch.items.filter((i) => i.role === "user").map((i) => stripStructuredQueryPrefixes(i.text)).filter(Boolean);
+        const querySource = userQueryParts.length ? userQueryParts : batch.items.map((i) => stripStructuredQueryPrefixes(i.text)).filter(Boolean);
+        const existingQueryText = querySource.join(" ").replace(/\s+/g, " ").trim().slice(0, 400);
+        const storeExisting = host.queryExistingMemories && existingQueryText
+          ? await host.queryExistingMemories(compact({
+            conversationId: convId, topicId: liveInfo.topicId,
+            projectId: liveInfo.topic.projectId ?? undefined, queryText: existingQueryText, limit: 12,
+          }), context).catch(() => [])
+          : [];
+        const seenExistingContent = new Set<string>(), validSupersedesIds = new Set<string>();
+        const existingLines: string[] = [];
+        for (const rec of [...wmExisting, ...storeExisting]) {
+          const cleanId = rec.id.trim();
+          const safeContent = host.redact(redactSecrets(redactSensitiveText(rec.content))).replace(/\s+/g, " ").trim();
+          const normKey = safeContent.toLocaleLowerCase("en-US");
+          if (!cleanId || !safeContent || validSupersedesIds.has(cleanId) || seenExistingContent.has(normKey)) continue;
+          validSupersedesIds.add(cleanId);
+          seenExistingContent.add(normKey);
+          existingLines.push(`- id=${cleanId} [${rec.date || "undated"} | ${rec.category}] ${safeContent}`);
+        }
+        const existing = existingLines.join("\n");
         const segText = batch.items.map((i) => {
           const dateTag = i.timestamp > 0 ? ` date=${formatLocalDate(i.timestamp)}` : "";
           return `[entry#${i.entryId}${dateTag} role=${i.role}${i.isPartial ? ` offset=${i.charOffset}` : ""}]\n${i.text}`;
@@ -434,7 +467,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         try {
           rawJson = await host.completeZeroToolJson({
             systemPrompt: trigger === "archive" ? `${FLUSH_SYSTEM_PROMPT}\n${ARCHIVE_FLUSH_HINT}` : FLUSH_SYSTEM_PROMPT,
-            userContent, maxTokens: 1_000, signal: runtime.signal,
+            userContent, maxTokens: 2_048, signal: runtime.signal,
           });
         } catch (err) {
           if (runtime.signal.aborted) throw err;
@@ -447,7 +480,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         const forgottenTerms = forgottenForScope(personalityDoc, liveNow.topic.projectId);
         const parsed = parseFlushExtraction({
           rawJson, batch: batch.items, conversationId: convId, topicId: liveNow.topicId,
-          projectId: liveNow.topic.projectId ?? undefined, redact: host.redact, forgottenTerms, now: now(),
+          projectId: liveNow.topic.projectId ?? undefined, redact: host.redact, forgottenTerms,
+          validSupersedesIds, now: now(),
         });
         if (!parsed.ok) return recordFailure();
         const verified = parsed.records;

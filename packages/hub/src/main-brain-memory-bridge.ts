@@ -17,7 +17,7 @@ import { KuloStateDoc } from "./state.js";
 export const MAIN_BRAIN_MEMORY_FIELDS = ["action", "query", "content", "budget", "after", "before", "limit", "scope", "cursor", "ref", "offset", "max_chars", "mode"] as const;
 /** Default recall sizes per budget (`limit` overrides; hard cap 20, matching the v0.1.15 orchestrator tool). */
 export const MAIN_BRAIN_RECALL_LIMITS = { low: 5, mid: 10, high: 20, default: 10, max: 20 } as const;
-export const MAIN_BRAIN_HISTORY_LIMITS = { default: 8, max: 20, maxQueryChars: 256 } as const;
+export const MAIN_BRAIN_HISTORY_LIMITS = { default: 8, max: 20, maxQueryChars: 256, maxNaturalQueryChars: 1024 } as const;
 
 export type MainBrainMemoryBudget = "low" | "mid" | "high";
 export interface MainBrainMemoryCaller { conversationId: number; topicId: string }
@@ -88,11 +88,11 @@ export async function dispatchMainBrainMemory(
     return deps.memoryRetain(compact({ ...caller, content, scope: memoryScope(scopeRaw, h) }));
   }
   if (a.action === "history_search") {
-    const query = h.reqText(a.query, "检索词", MAIN_BRAIN_HISTORY_LIMITS.maxQueryChars);
+    const mode: MainBrainHistorySearchOptions["mode"] = a.mode === undefined ? undefined : a.mode === "keywords" || a.mode === "phrase" ? a.mode : h.badArg("请选择 phrase 或 keywords。");
+    const query = h.reqText(a.query, "检索词", mode === "phrase" ? MAIN_BRAIN_HISTORY_LIMITS.maxQueryChars : MAIN_BRAIN_HISTORY_LIMITS.maxNaturalQueryChars);
     const scope: MemoryHistoryScope | undefined = scopeRaw === undefined ? undefined : scopeRaw === "conversation" || scopeRaw === "topic" ? "conversation" as const
       : scopeRaw === "project" || scopeRaw === "personal" ? scopeRaw : h.badArg("请选择 conversation、personal 或 project 范围。");
     const { afterMs, beforeMs } = dateBounds(a, h);
-    const mode: MainBrainHistorySearchOptions["mode"] = a.mode === undefined ? undefined : a.mode === "keywords" || a.mode === "phrase" ? a.mode : h.badArg("请选择 phrase 或 keywords。");
     const opts: MainBrainHistorySearchOptions = compact({ scope, afterMs, beforeMs, mode, cursor: h.optText(a.cursor, "cursor", 1024), limit: h.optInt(a.limit, "limit", 1, MAIN_BRAIN_HISTORY_LIMITS.max) });
     return Object.keys(opts).length ? deps.historySearch(turn.conversationId, query, opts) : deps.historySearch(turn.conversationId, query);
   }

@@ -40,7 +40,9 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(valid({ action: "history_read", ref, offset: 0, max_chars: 500 })).toBe(true);
     expect(valid({ action: "history_read", ref, query: "x" })).toBe(false);
     expect(valid({ action: "history_read", ref: "a" })).toBe(false);
-    expect(valid({ action: "history_search", query: "x".repeat(257) })).toBe(false);
+    expect(valid({ action: "history_search", query: "x".repeat(300) })).toBe(true);
+    expect(valid({ action: "history_search", query: "x".repeat(1025) })).toBe(false);
+    expect(valid({ action: "history_search", mode: "phrase", query: "x".repeat(257) })).toBe(false);
     expect(valid({ action: "history_search", query: "发布 窗口", scope: "project", mode: "keywords" })).toBe(true);
   });
 

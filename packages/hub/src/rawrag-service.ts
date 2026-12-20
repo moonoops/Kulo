@@ -17,7 +17,7 @@ import {
   findLocalRawRagPreset, LocalRawRagError, LocalRawRagRuntime,
 } from "./rawrag-local-runtime.js";
 import {
-  detectEmbeddingProfile, formatDocForRerank, formatMemoryForRerank, fuseRerankAndRrf,
+  detectEmbeddingProfile, diversifyByGroup, formatDocForRerank, formatMemoryForRerank, fuseRerankAndRrf,
   rankMemoryRerankHits, resolveVectorFloor, resolveVectorRelativeDrop, type RawRagEmbeddingProfile,
 } from "./rawrag-ranking.js";
 import { BuiltinMemoryDoc, type BuiltinMemoryDocState } from "./summary-source-doc.js";
@@ -83,6 +83,7 @@ export interface RawRagHistoryCandidateInput {
   before?: number;
   excluded?: ReadonlySet<number>;
   expired?: () => boolean;
+  diversify?: boolean;
 }
 
 export function computeRawRagModelKey(ref: P.RawRagModelRef | undefined): string | undefined {
@@ -537,15 +538,19 @@ export class RawRagService {
     query: string,
     hits: readonly BuiltinMemoryRecallHit[],
     limit: number,
-    opts: { timeoutMs?: number } = {},
+    opts: { timeoutMs?: number; minScore?: number; maxPool?: number } = {},
   ): Promise<BuiltinMemoryRecallHit[]> {
-    if (hits.length <= 1 || !this.#cfg.rerank || !this.isEnabled()) return hits.slice(0, limit);
-    const cap = this.#cfg.rerank.source === "local" ? 24 : 48;
+    const needsFilter = opts.minScore !== undefined && opts.minScore > 0;
+    if (!hits.length || (!needsFilter && hits.length <= 1) || !this.#cfg.rerank || !this.isEnabled()) {
+      return hits.slice(0, limit);
+    }
+    const defaultCap = this.#cfg.rerank.source === "local" ? 24 : 48;
+    const cap = opts.maxPool ? Math.min(defaultCap, Math.max(1, opts.maxPool)) : defaultCap;
     const pool = hits.slice(0, cap);
     const docs = pool.map((h) => formatMemoryForRerank(h));
     const ranked = await this.#tryRerank(query, docs, pool.length, opts.timeoutMs ?? 8_000, true);
     if (!ranked?.length) return hits.slice(0, limit);
-    return rankMemoryRerankHits(pool, ranked, limit);
+    return rankMemoryRerankHits(pool, ranked, limit, opts.minScore !== undefined ? { minScore: opts.minScore } : undefined);
   }
 
   async enhanceHistoryHits(
@@ -561,7 +566,7 @@ export class RawRagService {
 
     const hasRerank = this.hasRerank();
     const candLimit = this.#cfg.rerank
-      ? (this.#cfg.rerank.source === "local" ? (isDeep ? 24 : 10) : (isDeep ? 64 : 16))
+      ? (this.#cfg.rerank.source === "local" ? (isDeep ? 28 : 10) : (isDeep ? 64 : 16))
       : Math.max(input.limit * 2, 24);
     const vecFilter = this.getVectorFilter(hasRerank);
     const vecHits = this.#d.historyIndex.vectorSearch(input.sources, emb.queryVector, emb.embeddingModel, {
@@ -604,7 +609,7 @@ export class RawRagService {
       }
     });
 
-    const merged = [...byEid.values()].map((item) => {
+    const mergedSorted = [...byEid.values()].map((item) => {
       const fr = ftsRank.get(item.eid);
       const vr = vecRank.get(item.eid);
       const rrf = (vr ? 0.55 / (60 + vr) : 0) + (fr ? 0.45 / (60 + fr) : 0);
@@ -613,7 +618,13 @@ export class RawRagService {
       b.rrf - a.rrf
       || Number(b.role === "user") - Number(a.role === "user")
       || (b.item.created ?? 0) - (a.item.created ?? 0),
-    ).slice(0, candLimit);
+    );
+    const poolMaxPerGroup = input.sources.length >= 6 ? 4 : Math.max(3, Math.ceil(candLimit / 4));
+    const merged = input.sources.length >= 2
+      ? diversifyByGroup(mergedSorted, (m) => m.item.cid, { maxPerGroup: poolMaxPerGroup, limit: candLimit })
+      : mergedSorted.slice(0, candLimit);
+    const applyPostDiversity = input.diversify ?? (isDeep && input.sources.length >= 2 && input.limit >= 4);
+    const postMaxPerGroup = applyPostDiversity && isDeep && input.sources.length >= 2 ? 2 : undefined;
 
     if (hasRerank && merged.length > 0 && !input.expired?.()) {
       const missing = merged.filter((m) => !m.item.text).map((m) => ({
@@ -626,7 +637,11 @@ export class RawRagService {
       ));
       const reranked = await this.#tryRerank(input.query, docs, merged.length, isDeep ? 12_000 : 1_000, true);
       if (reranked?.length) {
-        const fused = fuseRerankAndRrf(merged, reranked, { mode: input.mode, limit: input.limit });
+        const fused = fuseRerankAndRrf(merged, reranked, {
+          mode: input.mode,
+          limit: input.limit,
+          ...(postMaxPerGroup ? { getGroupKey: (item) => item.cid, maxPerGroup: postMaxPerGroup } : {}),
+        });
         return fused.map((item) => ({
           cid: item.cid, eid: item.eid, first_id: item.first_id, last_id: item.last_id,
           digest: item.digest, version: item.version, position: item.position, semantic: item.semantic,
@@ -634,7 +649,10 @@ export class RawRagService {
       }
     }
 
-    return merged.slice(0, input.limit).map((m) => ({
+    const fallback = postMaxPerGroup
+      ? diversifyByGroup(merged, (m) => m.item.cid, { maxPerGroup: postMaxPerGroup, limit: input.limit })
+      : merged.slice(0, input.limit);
+    return fallback.map((m) => ({
       cid: m.item.cid, eid: m.item.eid, first_id: m.item.first_id, last_id: m.item.last_id,
       digest: m.item.digest, version: m.item.version, position: m.item.position, semantic: m.item.semantic,
     }));

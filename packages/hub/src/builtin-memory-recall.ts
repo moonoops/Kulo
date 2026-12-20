@@ -11,11 +11,11 @@ import {
   MemoryContextEntry, buildMemoryContextReplace, collectRevokedIds, extractRawUserQuery,
   findTrailingUserContribution, formatBuiltinRecallBlock, isRealUserEntry,
 } from "./builtin-memory-entries.js";
-import {
-  isChitchatRecallQuery, type BuiltinMemoryRecallHit, type BuiltinMemoryRecallScope, type BuiltinMemoryTopicLiveState,
-} from "./builtin-memory-store.js";
+import { isChitchatRecallQuery } from "./memory-text-tokens.js";
+import type { BuiltinMemoryRecallHit, BuiltinMemoryRecallScope, BuiltinMemoryTopicLiveState } from "./builtin-memory-store.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
+import { asksAboutHistory } from "./history-relevance.js";
 import { PersonalityDoc } from "./personality.js";
 import type { PersonalityState } from "./personality-doc.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "./settings-doc.js";
@@ -35,6 +35,7 @@ export interface BuiltinMemoryRecallHost {
   evidence: (convNum: number, targetEntryId: number, query: string, expired: () => boolean, ctx: Context) => Promise<string | undefined>;
   embedQueryForRecall: (query: string, opts: { timeoutMs: number; softDeadline?: boolean }) => Promise<{ queryVector: Float32Array; embeddingModel: string } | undefined>;
   getVectorFilter: () => { minCosine: number; relativeDrop: number } | undefined;
+  rerankHits?: (query: string, hits: readonly BuiltinMemoryRecallHit[], limit: number, opts?: { timeoutMs?: number; minScore?: number; maxPool?: number }) => Promise<BuiltinMemoryRecallHit[]>;
   recallStore: (query: string, scope: BuiltinMemoryRecallScope) => Promise<BuiltinMemoryRecallHit[]>;
   privateRecallMask: (personality: Readonly<PersonalityState> | undefined, projectId?: string | null) => ((content: string, sourceProjectId?: string) => boolean) | undefined;
   topicStateResolver: (topics?: Readonly<Record<string, { deletedAt?: number; projectId?: string | null }>>) => (id: string) => BuiltinMemoryTopicLiveState | undefined;
@@ -114,9 +115,10 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
             : undefined;
           const vecFilter = emb ? host.getVectorFilter() : undefined;
           const storeBudget = Math.max(AUTO_RECALL_MS, totalBudget - (Date.now() - t0));
+          const fetchLimit = rawRagOn && host.rerankHits ? 8 : RECALL_CFG.recallLimit;
           const hits = await withinRecallBudget(async () => host.recallStore(query, compact({
             callerRole: "router" as const, bank: "private" as const,
-            projectId, topicId, limit: RECALL_CFG.recallLimit,
+            projectId, topicId, limit: fetchLimit,
             queryVector: emb?.queryVector, embeddingModel: emb?.embeddingModel,
             minCosine: vecFilter?.minCosine, relativeDrop: vecFilter?.relativeDrop,
             excludePrivate: host.privateRecallMask(await api.snapshot(PersonalityDoc, ctx), projectId),
@@ -125,10 +127,22 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
           })), storeBudget, Date.now()).catch(() => undefined);
 
           if (hits) {
-            if (!hits.length) {
+            let finalHits = hits;
+            const historyIntent = asksAboutHistory(query);
+            const rerankRem = totalBudget - (Date.now() - t0);
+            if (rawRagOn && host.rerankHits && rerankRem >= 350 && (hits.length > 1 || (!historyIntent && hits.length === 1))) {
+              finalHits = await host.rerankHits(query, hits.slice(0, 8), RECALL_CFG.recallLimit, compact({
+                timeoutMs: Math.min(450, rerankRem - 50),
+                minScore: historyIntent ? undefined : 0.15,
+                maxPool: 8,
+              })).catch(() => hits.slice(0, RECALL_CFG.recallLimit));
+            } else {
+              finalHits = hits.slice(0, RECALL_CFG.recallLimit);
+            }
+            if (!finalHits.length) {
               host.emptyCache.set(convNum, [...(emptyList ?? []), sourceId].slice(-RECALL_CFG.emptyCache));
             } else if (host.isEffectiveActive() && host.getClearTargetEpoch() === clearEpoch) {
-              const uniqueHits = dedupeHitsAgainstEvidence(hits, evidence);
+              const uniqueHits = dedupeHitsAgainstEvidence(finalHits, evidence);
               if (uniqueHits.length) {
                 const memText = formatBuiltinRecallBlock({
                   sourceId,

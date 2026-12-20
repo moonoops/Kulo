@@ -6,7 +6,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type * as P from "@kulo/protocol";
-import { l2Normalize } from "./builtin-memory-store.js";
+import { l2Normalize } from "./memory-text-tokens.js";
 import { hubFetch } from "./core/http-client.js";
 import type { RawRagRerankHit } from "./rawrag-client.js";
 

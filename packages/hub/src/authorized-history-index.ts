@@ -2,11 +2,11 @@ import path from "node:path";
 import type * as P from "@kulo/protocol";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { denied, signature, type AuthorizedText, type HistorySourceAccess } from "./authorized-history-access.js";
-import { l2Normalize, tokenizeForMemoryFts } from "./builtin-memory-store.js";
+import { blobToFloat32, dotProduct, float32ToBlob, l2Normalize, tokenizeForMemoryFts } from "./memory-text-tokens.js";
 import type { HistoryQuery } from "./history-relevance.js";
 import { rankHistory, type HistoryFragment } from "./history-ranking.js";
 import { chunkForRawRag } from "./rawrag-chunker.js";
-import { filterAdaptiveVectorHits } from "./rawrag-ranking.js";
+import { diversifyByGroup, filterAdaptiveVectorHits } from "./rawrag-ranking.js";
 export { chunkForRawRag } from "./rawrag-chunker.js";
 
 const schema = `
@@ -53,15 +53,6 @@ CREATE INDEX IF NOT EXISTS idx_chunk_vectors_model ON chunk_vectors(model_key,ch
 CREATE TEMP TABLE selected(cid INTEGER PRIMARY KEY, version TEXT NOT NULL);
 `;
 
-const float32ToBlob = (vec: Float32Array): Uint8Array => new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
-const blobToFloat32 = (blob: Uint8Array): Float32Array | null =>
-  blob.byteLength && blob.byteLength % 4 === 0 ? new Float32Array(new Uint8Array(blob).buffer) : null;
-function dot(a: Float32Array, b: Float32Array): number {
-  if (a.length !== b.length) return 0;
-  let s = 0;
-  for (let i = 0; i < a.length; i++) s += a[i]! * b[i]!;
-  return s;
-}
 const PREV_TURN_MAX_GAP_MS = 6 * 3_600_000;
 const withinTurnContextGap = (prevCreated: number, curCreated: number): boolean =>
   !prevCreated || !curCreated || Math.abs(curCreated - prevCreated) <= PREV_TURN_MAX_GAP_MS;
@@ -383,7 +374,7 @@ export class AuthorizedHistoryIndex {
       if (opts.excluded?.has(r.eid)) continue;
       const vec = blobToFloat32(r.vector);
       if (!vec || vec.length !== normQ.length) continue;
-      const score = dot(normQ, vec);
+      const score = dotProduct(normQ, vec);
       if (score < minCos) continue;
       const prev = byEid.get(r.eid);
       if (!prev || score > prev.score) {
@@ -399,10 +390,15 @@ export class AuthorizedHistoryIndex {
       || b.created - a.created
       || b.eid - a.eid,
     );
-    return filterAdaptiveVectorHits(sorted, {
+    const filtered = filterAdaptiveVectorHits(sorted, {
       minCosine: minCos,
-      topK: opts.limit,
+      topK: sources.length >= 2 ? sorted.length : opts.limit,
       relativeDrop: opts.relativeDrop,
     });
+    if (sources.length >= 2) {
+      const maxPerGroup = sources.length >= 6 ? 4 : Math.max(3, Math.ceil(opts.limit / 4));
+      return diversifyByGroup(filtered, (x) => x.cid, { maxPerGroup, limit: opts.limit });
+    }
+    return filtered;
   }
 }
