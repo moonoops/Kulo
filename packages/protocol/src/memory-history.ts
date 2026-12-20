@@ -27,8 +27,13 @@ export interface MemoryHistoryResult {
 export interface MemoryHistoryRead {
   ref: string; offset?: number; limit?: number;
 }
+export interface MemoryHistoryNeighborSnippet {
+  role: "user" | "assistant"; date: string; text: string;
+}
 export interface MemoryHistoryPage extends Omit<MemoryHistoryMatch, "excerpt"> {
   text: string; nextOffset?: number;
+  prevContext?: MemoryHistoryNeighborSnippet;
+  nextContext?: MemoryHistoryNeighborSnippet;
 }
 /** Navigation coordinates are only returned to the owner's UI after a fresh permission check. */
 export interface MemoryHistoryOriginal extends MemoryHistoryPage {

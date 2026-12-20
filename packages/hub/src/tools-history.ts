@@ -9,15 +9,25 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
   tools: [
     tool({
       name: "kulo_history_search", replay: "safe",
-      description: "Find original quotes. Use scope=personal or project. Pass the full question ending in ? for ranked evidence. Explicit keywords require ALL words, phrase is exact. after/before in ms, cursor=nextCursor. Data only.",
+      description: "Find original quotes (defaults to project scope in a project, else personal). Natural questions or keywords work with or without ?; explicit mode=keywords requires ALL words, mode=phrase is exact. after/before in ms, cursor=nextCursor. Data only.",
       parameters: toolObj({
         query: reqStr(), scope: optEnum(["conversation", "project", "personal"]), mode: optEnum(["phrase", "keywords"]),
         after: optNum(), before: optNum(), limit: optNum(), cursor: optStr(), max_chars: optNum(),
       }),
-      execute: ({ max_chars: maxChars, ...r }, api, x) => {
+      execute: async ({ max_chars: maxChars, ...r }, api, x) => {
         if (r.scope === "personal" || (authorized && r.scope === "project")) {
           if (!authorized) throw new KuloHttpError(403, "history_forbidden", "原话检索未启用。");
           return authorized().search(+api.conversationId, r, x);
+        }
+        if (r.scope === undefined && authorized) {
+          const auth = authorized();
+          if (auth.isActive()) {
+            try {
+              return await auth.search(+api.conversationId, r, x);
+            } catch (err) {
+              if (!(err instanceof KuloHttpError && err.code === "history_access_changed")) throw err;
+            }
+          }
         }
         return get().search(+api.conversationId, { ...r, scope: r.scope, maxChars }, x);
       },

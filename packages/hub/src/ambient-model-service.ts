@@ -9,9 +9,9 @@ import * as P from "@kulo/protocol";
 import { preserveWindowsCoreEnv } from "@kulo/env";
 import type { AssistantBackgroundModelPersisted } from "./assistant-state.js";
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
-import { compact } from "./core/validation.js";
+import { compact, isRecord } from "./core/validation.js";
 import { buildAugmentedHostPath, findHostExecutable as findExecutable } from "./host-path.js";
-import { findProviderConnection, KULO_GATEWAY_PROVIDER_ID } from "./provider-connections.js";
+import { findProviderConnection, KULO_GATEWAY_PROVIDER_ID, QWEN_CHAT_TEMPLATE_THINKING_RE } from "./provider-connections.js";
 import { isLoopbackBaseUrl } from "./local-model-endpoint.js";
 import { ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries } from "./zero-tool-thinking.js";
 
@@ -333,9 +333,11 @@ export class AmbientModelService {
     if (!cfg.modelId || !this.#running || !this.#endpoint || this.#closed) return undefined;
     signal?.throwIfAborted();
     try {
+      const disableThinking = cfg.engine === "omlx" || QWEN_CHAT_TEMPLATE_THINKING_RE.test(cfg.modelId);
       const res = await loopbackJsonPost(cfg.port ?? defaultPort(cfg.engine), "/v1/chat/completions", {
         model: cfg.modelId, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userContent }],
         temperature: 0.1, max_tokens: maxTokens,
+        ...(disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}),
       }, { bearerToken: this.#bearerToken, timeoutMs: 18_000, signal });
       if (res.status >= 200 && res.status < 300) {
         const content = (JSON.parse(res.body) as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]?.message?.content;
@@ -416,7 +418,18 @@ export class AmbientModelService {
       onPayload: (payload: unknown, resolved: Model<Api> = model) => {
         input.signal?.throwIfAborted();
         checkAllowed(resolved);
-        return isGoogleThinkingApi(model.api) ? suppressGoogleThoughtSummaries(model.api, payload) : undefined;
+        if (isGoogleThinkingApi(model.api)) return suppressGoogleThoughtSummaries(model.api, payload);
+        if (
+          minThinking === "off"
+          && resolved.api === "openai-completions"
+          && isLoopbackBaseUrl(resolved.baseUrl)
+          && QWEN_CHAT_TEMPLATE_THINKING_RE.test(resolved.id)
+          && isRecord(payload)
+        ) {
+          const prevKwargs = isRecord(payload.chat_template_kwargs) ? payload.chat_template_kwargs : {};
+          return { ...payload, chat_template_kwargs: { ...prevKwargs, enable_thinking: false } };
+        }
+        return undefined;
       },
     } as Parameters<Models["completeSimple"]>[2]);
     if (msg.stopReason !== "stop" || msg.content.some((p) => p.type === "toolCall")) {

@@ -88,13 +88,13 @@ export const computeMemoryFingerprint = (cat: WorkingMemoryCategory, summary: st
 const setOrDel = (doc: KuloWorkingMemoryState, k: string, list: WorkingMemoryRecord[]) =>
   list.length ? (doc.buckets[k] = list) : delete doc.buckets[k];
 export function sanitizeWorkingMemoryDocInPlace(doc: KuloWorkingMemoryState, redact: (v: string) => string) {
-  const safe = (v: string) => redact(P.redactSensitiveText(v));
+  const safe = (v: string) => redact(P.redactSecrets(P.redactSensitiveText(v)));
   doc.version = 1;
   doc.buckets ??= {};
   doc.cursors ??= {};
   for (const [k, recs] of Object.entries(doc.buckets)) {
     setOrDel(doc, k, Array.isArray(recs)
-      ? (redactCredentialData(recs, safe) as WorkingMemoryRecord[]).filter((r) => Boolean(r.summary = normalizeMemorySummary(safe(r.summary))))
+      ? (redactCredentialData(recs, safe) as WorkingMemoryRecord[]).filter((r) => Boolean(r.summary = safe(normalizeMemorySummary(safe(r.summary)))))
       : []);
   }
   doc.cursors = redactCredentialData(doc.cursors, safe) as Record<string, ConversationMemoryCursor>;

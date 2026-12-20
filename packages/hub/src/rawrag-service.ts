@@ -16,6 +16,10 @@ import {
   DEFAULT_LOCAL_EMBEDDING_PRESET, DEFAULT_LOCAL_RERANK_PRESET,
   findLocalRawRagPreset, LocalRawRagError, LocalRawRagRuntime,
 } from "./rawrag-local-runtime.js";
+import {
+  detectEmbeddingProfile, formatDocForRerank, formatMemoryForRerank, fuseRerankAndRrf,
+  rankMemoryRerankHits, resolveVectorFloor, resolveVectorRelativeDrop, type RawRagEmbeddingProfile,
+} from "./rawrag-ranking.js";
 import { BuiltinMemoryDoc, type BuiltinMemoryDocState } from "./summary-source-doc.js";
 
 const DEFAULT_CFG: P.RawRagConfig = {
@@ -26,8 +30,13 @@ const DEFAULT_CFG: P.RawRagConfig = {
 };
 
 const QUERY_CACHE_MAX = 64;
-const INDEX_BATCH = 16;
+const LOCAL_INDEX_BATCH = 4;
+const PROVIDER_INDEX_BATCH = 16;
 const BACKOFF_MS = [30_000, 120_000, 300_000] as const;
+
+const isNonBreakerLocalError = (err: unknown): boolean =>
+  err instanceof LocalRawRagError
+  && (err.code === "rawrag_model_unprepared" || err.code === "rawrag_caller_budget_exceeded");
 
 export class RawRagError extends KuloHttpError {
   constructor(status: number, code: string, message: string) {
@@ -66,7 +75,7 @@ export interface RawRagServiceDeps {
 export interface RawRagHistoryCandidateInput {
   sources: readonly HistorySourceAccess[];
   query: string;
-  ftsHits: ReadonlyArray<HistoryCandidate & { position?: number }>;
+  ftsHits: ReadonlyArray<HistoryCandidate & { position?: number; role?: "user" | "assistant"; created?: number }>;
   mode: "evidence" | "search";
   limit: number;
   role: "user" | "all";
@@ -147,6 +156,33 @@ export class RawRagService {
 
   isEnabled(): boolean {
     return !this.#closed && this.#d.isMemoryActive() && !this.#d.isPaused?.() && this.#cfg.enabled && Boolean(this.#cfg.embedding);
+  }
+
+  hasRerank(): boolean {
+    return Boolean(this.#cfg.rerank && !this.#isBreakerOpen("rerank"));
+  }
+
+  #embeddingProfile(): RawRagEmbeddingProfile {
+    const ref = this.#cfg.embedding;
+    if (!ref) return "generic";
+    if (ref.source === "local") {
+      const preset = findLocalRawRagPreset("embedding", ref.presetId);
+      return detectEmbeddingProfile({ presetMode: preset?.mode, modelId: preset?.id });
+    }
+    return detectEmbeddingProfile({ modelId: ref.modelId });
+  }
+
+  getVectorFilter(hasRerank = this.hasRerank()): { minCosine: number; relativeDrop: number } {
+    const profile = this.#embeddingProfile();
+    return {
+      minCosine: resolveVectorFloor(profile, hasRerank),
+      relativeDrop: resolveVectorRelativeDrop(profile, hasRerank),
+    };
+  }
+
+  #cacheQueryVector(cacheKey: string, vec: Float32Array): void {
+    this.#queryCache.set(cacheKey, vec);
+    if (this.#queryCache.size > QUERY_CACHE_MAX) this.#queryCache.delete(this.#queryCache.keys().next().value!);
   }
 
   #resetBreaker(role: "embedding" | "rerank"): void {
@@ -390,13 +426,22 @@ export class RawRagService {
     });
   }
 
-  async #embedRaw(texts: readonly string[], inputType: "query" | "document", timeoutMs: number): Promise<Float32Array[]> {
+  async #embedRaw(
+    texts: readonly string[],
+    inputType: "query" | "document",
+    timeoutMs: number,
+    opts: { softDeadline?: boolean; priority?: "interactive" | "background"; onLateVectors?: (vecs: Float32Array[]) => void } = {},
+  ): Promise<Float32Array[]> {
     const ref = this.#cfg.embedding;
     if (!ref) fail(400, "rawrag_unconfigured", "未配置 Embedding 模型。");
     const safeTexts = texts.map((t) => this.#sanitize(t) || " ");
     const resolved = await this.#resolveRef("embedding", ref);
     if (resolved.kind === "local") {
-      return this.local.embed(resolved.presetId, safeTexts, inputType, { timeoutMs });
+      return this.local.embed(resolved.presetId, safeTexts, inputType, {
+        ...(opts.softDeadline ? { softTimeoutMs: timeoutMs } : { timeoutMs }),
+        priority: opts.priority,
+        onLateVectors: opts.onLateVectors,
+      });
     }
     if (resolved.kind === "provider") {
       return embedWithProvider(resolved.conn, safeTexts, { inputType, timeoutMs, fetch: this.#d.fetch });
@@ -404,14 +449,23 @@ export class RawRagService {
     return fail(400, "rawrag_invalid_embedding", resolved.kind === "error" ? resolved.message : "Embedding 模型不可用。");
   }
 
-  async #rerankRaw(query: string, documents: readonly string[], topN: number, timeoutMs: number): Promise<RawRagRerankHit[]> {
+  async #rerankRaw(
+    query: string,
+    documents: readonly string[],
+    topN: number,
+    timeoutMs: number,
+    opts: { softDeadline?: boolean } = {},
+  ): Promise<RawRagRerankHit[]> {
     const ref = this.#cfg.rerank;
     if (!ref) return [];
     const safeQuery = this.#sanitize(query);
     const safeDocs = documents.map((d) => this.#sanitize(d));
     const resolved = await this.#resolveRef("rerank", ref);
     if (resolved.kind === "local") {
-      return this.local.rerank(resolved.presetId, safeQuery, safeDocs, { topN, timeoutMs });
+      return this.local.rerank(resolved.presetId, safeQuery, safeDocs, {
+        topN,
+        ...(opts.softDeadline ? { softTimeoutMs: timeoutMs } : { timeoutMs }),
+      });
     }
     if (resolved.kind === "provider") {
       return rerankWithProvider(resolved.conn, safeQuery, safeDocs, { topN, timeoutMs, fetch: this.#d.fetch });
@@ -419,7 +473,10 @@ export class RawRagService {
     return fail(400, "rawrag_invalid_rerank", resolved.kind === "error" ? resolved.message : "Rerank 模型不可用。");
   }
 
-  async embedQueryForRecall(query: string, opts: { timeoutMs: number }): Promise<{ queryVector: Float32Array; embeddingModel: string } | undefined> {
+  async embedQueryForRecall(
+    query: string,
+    opts: { timeoutMs: number; softDeadline?: boolean },
+  ): Promise<{ queryVector: Float32Array; embeddingModel: string } | undefined> {
     if (!this.isEnabled() || this.#isBreakerOpen("embedding")) return undefined;
     const modelKey = this.#activeModelKey();
     const clean = this.#sanitize(query);
@@ -432,33 +489,44 @@ export class RawRagService {
       if (st.state !== "ready") return undefined;
     }
     try {
-      const vecs = await this.#embedRaw([clean], "query", opts.timeoutMs);
+      const vecs = await this.#embedRaw([clean], "query", opts.timeoutMs, {
+        softDeadline: opts.softDeadline ?? true,
+        priority: "interactive",
+        onLateVectors: (lateVecs) => {
+          if (lateVecs[0] && this.#activeModelKey() === modelKey) this.#cacheQueryVector(cacheKey, lateVecs[0]);
+        },
+      });
       const vec = vecs[0];
       if (!vec) return undefined;
       this.#recordSuccess("embedding");
-      this.#queryCache.set(cacheKey, vec);
-      if (this.#queryCache.size > QUERY_CACHE_MAX) this.#queryCache.delete(this.#queryCache.keys().next().value!);
+      this.#cacheQueryVector(cacheKey, vec);
       return { queryVector: vec, embeddingModel: modelKey };
     } catch (err) {
-      if (!(err instanceof LocalRawRagError && err.code === "rawrag_model_unprepared")) {
+      if (!isNonBreakerLocalError(err)) {
         this.#recordFailure("embedding", err);
       }
       return undefined;
     }
   }
 
-  async #tryRerank(query: string, docs: readonly string[], topN: number, timeoutMs: number): Promise<RawRagRerankHit[] | undefined> {
+  async #tryRerank(
+    query: string,
+    docs: readonly string[],
+    topN: number,
+    timeoutMs: number,
+    softDeadline = true,
+  ): Promise<RawRagRerankHit[] | undefined> {
     if (!this.isEnabled() || !this.#cfg.rerank || this.#isBreakerOpen("rerank") || !docs.length) return undefined;
     if (this.#cfg.rerank.source === "local" && this.#cfg.rerank.presetId) {
       const st = await this.local.getStatus("rerank", this.#cfg.rerank.presetId);
       if (st.state !== "ready") return undefined;
     }
     try {
-      const hits = await this.#rerankRaw(query, docs, topN, timeoutMs);
+      const hits = await this.#rerankRaw(query, docs, topN, timeoutMs, { softDeadline });
       this.#recordSuccess("rerank");
       return hits;
     } catch (err) {
-      if (!(err instanceof LocalRawRagError && err.code === "rawrag_model_unprepared")) {
+      if (!isNonBreakerLocalError(err)) {
         this.#recordFailure("rerank", err);
       }
       return undefined;
@@ -474,15 +542,10 @@ export class RawRagService {
     if (hits.length <= 1 || !this.#cfg.rerank || !this.isEnabled()) return hits.slice(0, limit);
     const cap = this.#cfg.rerank.source === "local" ? 24 : 48;
     const pool = hits.slice(0, cap);
-    const ranked = await this.#tryRerank(query, pool.map((h) => h.content), pool.length, opts.timeoutMs ?? 4_000);
+    const docs = pool.map((h) => formatMemoryForRerank(h));
+    const ranked = await this.#tryRerank(query, docs, pool.length, opts.timeoutMs ?? 8_000, true);
     if (!ranked?.length) return hits.slice(0, limit);
-    const ordered = ranked.map((r) => pool[r.index]!).filter(Boolean);
-    let selected = ordered.slice(0, limit);
-    const exact = pool.find((h) => h.exactHit);
-    if (exact && limit >= 1 && !selected.some((h) => h.id === exact.id)) {
-      selected = [...selected.slice(0, limit - 1), exact];
-    }
-    return selected;
+    return rankMemoryRerankHits(pool, ranked, limit);
   }
 
   async enhanceHistoryHits(
@@ -490,32 +553,39 @@ export class RawRagService {
   ): Promise<Array<HistoryCandidate & { position: number; semantic: boolean }> | undefined> {
     if (!this.isEnabled() || input.expired?.()) return undefined;
     const isDeep = input.mode === "search";
-    const emb = await this.embedQueryForRecall(input.query, { timeoutMs: isDeep ? 3_500 : 180 });
+    const emb = await this.embedQueryForRecall(input.query, {
+      timeoutMs: isDeep ? 4_000 : 450,
+      softDeadline: true,
+    });
     if (!emb || input.expired?.()) return undefined;
 
+    const hasRerank = this.hasRerank();
     const candLimit = this.#cfg.rerank
-      ? (this.#cfg.rerank.source === "local" ? (isDeep ? 16 : 6) : (isDeep ? 64 : 16))
+      ? (this.#cfg.rerank.source === "local" ? (isDeep ? 24 : 10) : (isDeep ? 64 : 16))
       : Math.max(input.limit * 2, 24);
-    const hasRerank = Boolean(this.#cfg.rerank && !this.#isBreakerOpen("rerank"));
+    const vecFilter = this.getVectorFilter(hasRerank);
     const vecHits = this.#d.historyIndex.vectorSearch(input.sources, emb.queryVector, emb.embeddingModel, {
       limit: candLimit,
       role: input.role,
       after: input.after,
       before: input.before,
       excluded: input.excluded,
-      minCosine: hasRerank ? 0.40 : 0.54,
+      minCosine: vecFilter.minCosine,
+      relativeDrop: vecFilter.relativeDrop,
     });
     if (!vecHits.length && !input.ftsHits.length) return [];
 
     const ftsRank = new Map<number, number>();
     const vecRank = new Map<number, number>();
-    const byEid = new Map<number, HistoryCandidate & { position: number; text?: string; semantic: boolean }>();
+    const byEid = new Map<number, HistoryCandidate & {
+      position: number; text?: string; semantic: boolean; role?: "user" | "assistant"; created?: number;
+    }>();
 
     input.ftsHits.forEach((h, i) => {
       ftsRank.set(h.eid, i + 1);
       byEid.set(h.eid, {
         cid: h.cid, eid: h.eid, first_id: h.first_id, last_id: h.last_id, digest: h.digest, version: h.version,
-        position: h.position ?? 0, semantic: false,
+        position: h.position ?? 0, semantic: false, role: h.role, created: h.created,
       });
     });
     vecHits.forEach((v, i) => {
@@ -524,10 +594,12 @@ export class RawRagService {
       if (prev) {
         prev.text = v.text;
         prev.semantic = true;
+        prev.role ??= v.role;
+        prev.created ??= v.created;
       } else {
         byEid.set(v.eid, {
           cid: v.cid, eid: v.eid, first_id: v.first_id, last_id: v.last_id, digest: v.digest, version: v.version,
-          position: v.position, text: v.text, semantic: true,
+          position: v.position, text: v.text, semantic: true, role: v.role, created: v.created,
         });
       }
     });
@@ -536,27 +608,29 @@ export class RawRagService {
       const fr = ftsRank.get(item.eid);
       const vr = vecRank.get(item.eid);
       const rrf = (vr ? 0.55 / (60 + vr) : 0) + (fr ? 0.45 / (60 + fr) : 0);
-      return { item, rrf, hasFts: fr !== undefined };
-    }).sort((a, b) => b.rrf - a.rrf).slice(0, candLimit);
+      return { item, rrf, hasFts: fr !== undefined, role: item.role };
+    }).sort((a, b) =>
+      b.rrf - a.rrf
+      || Number(b.role === "user") - Number(a.role === "user")
+      || (b.item.created ?? 0) - (a.item.created ?? 0),
+    ).slice(0, candLimit);
 
     if (hasRerank && merged.length > 0 && !input.expired?.()) {
-      const missing = merged.filter((m) => !m.item.text).map((m) => ({ cid: m.item.cid, eid: m.item.eid }));
+      const missing = merged.filter((m) => !m.item.text).map((m) => ({
+        cid: m.item.cid, eid: m.item.eid, position: m.item.position,
+      }));
       const previews = missing.length ? this.#d.historyIndex.previewTexts(missing) : new Map<number, string>();
-      const docs = merged.map((m) => m.item.text ?? previews.get(m.item.eid) ?? "");
-      const reranked = await this.#tryRerank(input.query, docs, merged.length, isDeep ? 8_000 : 600);
+      const docs = merged.map((m) => formatDocForRerank(
+        m.item.text ?? previews.get(m.item.eid) ?? "",
+        { createdAt: m.item.created, role: m.item.role },
+      ));
+      const reranked = await this.#tryRerank(input.query, docs, merged.length, isDeep ? 12_000 : 1_000, true);
       if (reranked?.length) {
-        const out: Array<HistoryCandidate & { position: number; semantic: boolean }> = [];
-        for (const r of reranked) {
-          const entry = merged[r.index];
-          if (!entry) continue;
-          if (!entry.hasFts && r.score < 0.12) continue;
-          out.push({
-            cid: entry.item.cid, eid: entry.item.eid, first_id: entry.item.first_id, last_id: entry.item.last_id,
-            digest: entry.item.digest, version: entry.item.version, position: entry.item.position, semantic: entry.item.semantic,
-          });
-          if (out.length >= input.limit) break;
-        }
-        return out;
+        const fused = fuseRerankAndRrf(merged, reranked, { mode: input.mode, limit: input.limit });
+        return fused.map((item) => ({
+          cid: item.cid, eid: item.eid, first_id: item.first_id, last_id: item.last_id,
+          digest: item.digest, version: item.version, position: item.position, semantic: item.semantic,
+        }));
       }
     }
 
@@ -585,16 +659,17 @@ export class RawRagService {
         if (st.state !== "ready") return;
       }
       this.#indexing = true;
+      const batchSize = this.#cfg.embedding?.source === "local" ? LOCAL_INDEX_BATCH : PROVIDER_INDEX_BATCH;
       try {
         while (!this.#closed && this.isEnabled() && this.#activeModelKey() === modelKey && !this.#isBreakerOpen("embedding")) {
-          const chunks = this.#d.historyIndex.pendingChunks(modelKey, INDEX_BATCH);
+          const chunks = this.#d.historyIndex.pendingChunks(modelKey, batchSize);
           if (!chunks.length) break;
           let vecs: Float32Array[];
           try {
-            vecs = await this.#embedRaw(chunks.map((c) => c.text), "document", 30_000);
+            vecs = await this.#embedRaw(chunks.map((c) => c.text), "document", 30_000, { priority: "background" });
             this.#recordSuccess("embedding");
           } catch (err) {
-            this.#recordFailure("embedding", err);
+            if (!isNonBreakerLocalError(err)) this.#recordFailure("embedding", err);
             break;
           }
           if (this.#closed || this.#activeModelKey() !== modelKey) break;
@@ -609,14 +684,14 @@ export class RawRagService {
 
         while (!this.#closed && this.isEnabled() && this.#activeModelKey() === modelKey && !this.#isBreakerOpen("embedding")) {
           const clearEpoch = this.#d.getClearEpoch();
-          const mems = await this.#d.store.pendingEmbeddings(modelKey, INDEX_BATCH);
+          const mems = await this.#d.store.pendingEmbeddings(modelKey, batchSize);
           if (!mems.length) break;
           let vecs: Float32Array[];
           try {
-            vecs = await this.#embedRaw(mems.map((m) => m.content), "document", 30_000);
+            vecs = await this.#embedRaw(mems.map((m) => m.content), "document", 30_000, { priority: "background" });
             this.#recordSuccess("embedding");
           } catch (err) {
-            this.#recordFailure("embedding", err);
+            if (!isNonBreakerLocalError(err)) this.#recordFailure("embedding", err);
             break;
           }
           if (this.#closed || this.#activeModelKey() !== modelKey || clearEpoch !== this.#d.getClearEpoch()) break;

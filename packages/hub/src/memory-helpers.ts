@@ -26,5 +26,18 @@ export const isSafeMemoryText = (text: string): boolean =>
 
 export const plainJson = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
-export const stripJsonFence = (raw: string): string =>
-  raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+export function stripJsonFence(raw: string): string {
+  const cleaned = raw
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+  if (!cleaned || cleaned.startsWith("{") || cleaned.startsWith("[")) return cleaned;
+  const objStart = cleaned.indexOf("{");
+  const arrStart = cleaned.indexOf("[");
+  const start = objStart >= 0 && (arrStart < 0 || objStart < arrStart) ? objStart : arrStart;
+  if (start < 0) return cleaned;
+  const end = cleaned.lastIndexOf(cleaned[start] === "{" ? "}" : "]");
+  return end > start ? cleaned.slice(start, end + 1) : cleaned;
+}

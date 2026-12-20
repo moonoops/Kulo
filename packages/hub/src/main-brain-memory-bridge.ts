@@ -160,7 +160,7 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
       const limit = o?.limit ?? MAIN_BRAIN_HISTORY_LIMITS.default;
       if (d.authorizedHistory && (bm.isEffectiveActive() || o?.scope === "personal" || o?.scope === "project")) {
         return d.authorizedHistory.search(convId, compact({
-          query, scope: o?.scope ?? "conversation", limit, cursor: o?.cursor, mode: o?.mode,
+          query, scope: o?.scope, limit, cursor: o?.cursor, mode: o?.mode,
           after: o?.afterMs, before: o?.beforeMs === undefined ? undefined : o.beforeMs + 1,
         }));
       }

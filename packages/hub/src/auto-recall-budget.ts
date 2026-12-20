@@ -1,5 +1,9 @@
 // Explicit history queries never use this deadline. An expired lookup must not mutate a later turn.
 export const AUTO_RECALL_MS = 60;
+/** Total interactive auto-recall budget when local/remote RawRAG semantic search is enabled. */
+export const RAW_RAG_AUTO_RECALL_MS = 1_500;
+/** Soft caller budget for interactive query embedding during auto-recall (never kills worker). */
+export const RAW_RAG_EMBED_RECALL_MS = 400;
 
 export async function withinRecallBudget<T>(
   lookup: (expired: () => boolean) => Promise<T>,

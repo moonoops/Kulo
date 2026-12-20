@@ -38,10 +38,10 @@ export interface LivingSummaryServiceOptions {
 
 const HEALTH_KEYS = [
   ...new Set([...APPLE_HEALTH_DAILY_METRIC_KEYS_V2, ...APPLE_HEALTH_BODY_METRICS_V2, ...APPLE_HEALTH_SLEEP_STAGES]),
-].filter((k) => k !== "steps" && k !== "bmi");
+].filter((k) => k !== "steps" && k !== "bmi" && k !== "awake");
 const HEALTH_KEY_RE = new RegExp(`\\b(?:${HEALTH_KEYS.join("|")})\\b`, "i");
 const HEALTH_EXPLICIT_RE =
-  /apple[ _-]?health|health[ _-]?kit|kulo_apple_health|kulo_health_write|HK(?:Quantity|Category|Workout|Characteristic)(?:Type|Value|Session|Sample)?|<HealthData\b|dataSource["'\s:=]+apple-health|excludeFromMemory["'\s:=]+true|\[KULO_HEALTH_WAKE\]|\bhealth_(?:status|summary|trends|sleep|sleep_stages|workouts|workout_detail|timeseries|profile_get|baselines|digest|training_logs|profile_update|log_training|update_training|fuse_workout|sync_training)\b/i;
+  /apple[ _-]?health|health[ _-]?kit|kulo_apple_health|kulo_health_write|HK(?:Quantity|Category|Workout|Characteristic)(?:Type|Value|Session|Sample)?|<HealthData\b|dataSource["'\s:=]+apple-health|excludeFromMemory["'\s:=]+true|\[KULO_HEALTH_WAKE\]|\b(?:sleep_stage|stage)["'\s:=]+["']?awake\b|\bawake_sec\b|\bawakeSec\b|\bhealth_(?:status|summary|trends|sleep|sleep_stages|workouts|workout_detail|timeseries|profile_get|baselines|digest|training_logs|profile_update|log_training|update_training|fuse_workout|sync_training)\b/i;
 const HEALTH_BIOMETRIC_RE =
   /\b(?:hrv|spo2|vo2\s*max|ecg|ekg|blood\s+pressure|blood\s+glucose|resting\s+heart\s*rate|heart\s+rate\s+variability|heart\s+rate|sleep\s+(?:analysis|duration|stages?|score)|deep\s+sleep|rem\s+sleep|body\s+fat)\b|\b\d+(?:\.\d+)?\s*(?:bpm|mmHg)\b|SpO₂|VO₂|苹果健康|心率|静息心率|血氧|血压|血糖|体脂|体重|体温|心电图|经期|排卵|卡路里|最大摄氧量|睡眠分析|睡眠时长|睡眠阶段|深睡|浅睡/i;
 const INTERNAL_BLOCK_RE = /<kulo_(?:conversation_sync|attachments)>[\s\S]*?<\/kulo_(?:conversation_sync|attachments)>/gi;

@@ -15,6 +15,7 @@ import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact } from "./core/validation.js";
 import { matchesForgottenTerm } from "./personality.js";
+import { filterAdaptiveVectorHits } from "./rawrag-ranking.js";
 import type { BuiltinMemoryRetainInput } from "./summary-source-doc.js";
 export type { BuiltinMemoryRetainInput } from "./summary-source-doc.js";
 
@@ -154,6 +155,7 @@ export function rankAndFoldAuthorizedCandidates(input: {
     const boost = input.topicId && row.topic_id === input.topicId ? 1.2
       : input.projectId && effProj === input.projectId ? 1.15
       : row.scope_kind === "global" ? 1.0
+      : input.bank === "private" && !input.projectId && !effProj && row.scope_kind === "topic" ? 0.92
       : input.bank === "private" && input.callerRole === "router" ? 0.75 : 1.0;
     const fresh = row.durability === "permanent" ? 1.0 : Math.max(0.55, Math.exp(-Math.max(0, (input.now - row.updated_at) / DAY_MS) / 45));
     return {
@@ -223,7 +225,7 @@ export interface BuiltinMemoryRecallScope {
   scopeFilter?: BuiltinMemoryScopeKind; limit?: number; afterMs?: number; beforeMs?: number;
   excludeIds?: ReadonlySet<string>; resolveTopicState?: (topicId: string) => BuiltinMemoryTopicLiveState | undefined;
   excludePrivate?: (content: string, sourceProjectId?: string) => boolean;
-  queryVector?: Float32Array; embeddingModel?: string; now?: number;
+  queryVector?: Float32Array; embeddingModel?: string; minCosine?: number; relativeDrop?: number; now?: number;
   onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
 }
 export interface BuiltinMemoryStoreOptions { stateDir: string; fileName?: string }
@@ -391,8 +393,8 @@ export class BuiltinMemoryStore {
         if (input.expectedAppliedClearEpoch !== undefined && this.#getMetaInt(db, "applied_clear_epoch") !== input.expectedAppliedClearEpoch) {
           fail("EPOCH_MISMATCH", "内置记忆清空版本已变更，已放弃写入。");
         }
-        const existing = db.prepare("SELECT id, seq, bank, content_hash FROM memories WHERE source_id = ?").get(sourceId) as
-          | { id: string; seq: number; bank: MemoryBank; content_hash: string } | undefined;
+        const existing = db.prepare("SELECT id, seq, bank, content_hash, updated_at FROM memories WHERE source_id = ?").get(sourceId) as
+          | { id: string; seq: number; bank: MemoryBank; content_hash: string; updated_at: number } | undefined;
         const findTargets = (rawId: string, excludeId?: string) => {
           const clean = rawId.trim();
           if (!clean) return [];
@@ -417,11 +419,12 @@ export class BuiltinMemoryStore {
           recordId = existing.id;
           const changed = existing.content_hash !== contentHash;
           clearedStaleEmb = changed && !embBlob;
+          const nextUpdatedAt = Math.max(existing.updated_at, now);
           db.prepare(`UPDATE memories SET scope_kind=?,project_id=?,topic_id=?,conversation_id=?,ticket_id=?,
             evidence_level=?,category=?,status=?,supersedes_id=?,durability=?,importance=?,content=?,tokens_text=?,identifiers_text=?,content_hash=?,
             embedding=CASE WHEN ? IS NOT NULL THEN ? WHEN ? THEN NULL ELSE embedding END,
             embedding_model=CASE WHEN ? IS NOT NULL THEN ? WHEN ? THEN NULL ELSE embedding_model END,
-            updated_at=?,last_accessed_at=? WHERE id=?`).run(...scopeCols, ...bodyCols, embBlob, embBlob, changed ? 1 : 0, embModel, embModel, changed ? 1 : 0, now, now, recordId);
+            updated_at=?,last_accessed_at=? WHERE id=?`).run(...scopeCols, ...bodyCols, embBlob, embBlob, changed ? 1 : 0, embModel, embModel, changed ? 1 : 0, nextUpdatedAt, nextUpdatedAt, recordId);
           this.#syncFts(db, recordId, input.bank, status, tokensText);
           seq = existing.seq;
           mutated = true;
@@ -483,6 +486,7 @@ export class BuiltinMemoryStore {
       : scope.scopeFilter === "topic" ? row.scope_kind === "topic" && Boolean(scope.topicId) && row.topic_id === scope.topicId
       : scope.scopeFilter === "project" ? row.scope_kind !== "global" && Boolean(scope.projectId) && effProj === scope.projectId
       : row.scope_kind === "global" || (!scope.projectId && !scope.topicId)
+        || (!scope.projectId && row.scope_kind === "topic" && !effProj)
         || (row.scope_kind === "project" ? Boolean(scope.projectId) && effProj === scope.projectId : Boolean(scope.topicId) && row.topic_id === scope.topicId);
     // Filter before merging equal text so a revoked source cannot hide another
     // scope's independent copy, or count as corroboration for it.
@@ -501,8 +505,13 @@ export class BuiltinMemoryStore {
     if (scope.scopeFilter === "project") return scope.projectId ? { clause: "m.scope_kind IN ('project','topic') AND m.project_id = ?", params: [scope.projectId] } : none;
     if (!scope.projectId && !scope.topicId) return { clause: "1=1", params: [] };
     const branches: Array<[string, string?]> = [["m.scope_kind = 'global'"]];
-    if (scope.projectId) branches.push(["(m.scope_kind = 'project' AND m.project_id = ?)", scope.projectId]);
-    if (scope.topicId) branches.push(["(m.scope_kind = 'topic' AND m.topic_id = ?)", scope.topicId]);
+    if (scope.projectId) {
+      branches.push(["(m.scope_kind = 'project' AND m.project_id = ?)", scope.projectId]);
+      if (scope.topicId) branches.push(["(m.scope_kind = 'topic' AND m.topic_id = ?)", scope.topicId]);
+    } else {
+      branches.push(["(m.scope_kind = 'topic' AND m.project_id IS NULL)"]);
+      if (scope.topicId) branches.push(["(m.scope_kind = 'topic' AND m.topic_id = ?)", scope.topicId]);
+    }
     return { clause: `(${branches.map((b) => b[0]).join(" OR ")})`, params: branches.flatMap((b) => (b[1] ? [b[1]] : [])) };
   }
 
@@ -585,10 +594,16 @@ export class BuiltinMemoryStore {
 
       const normQ = scope.queryVector && scope.embeddingModel ? l2Normalize(scope.queryVector) : null;
       if (normQ && scope.embeddingModel) {
-        const scored = [...this.#ensureVectorCache(db, scope.bank).values()]
+        const minCos = scope.minCosine ?? VECTOR_MIN_COSINE;
+        const rawScored = [...this.#ensureVectorCache(db, scope.bank).values()]
           .filter((e) => e.model === scope.embeddingModel && !scope.excludeIds?.has(e.id))
-          .map((e) => ({ id: e.id, cos: dotProduct(normQ, e.vector) })).filter((x) => x.cos >= VECTOR_MIN_COSINE)
-          .sort((a, b) => b.cos - a.cos);
+          .map((e) => ({ id: e.id, score: dotProduct(normQ, e.vector) }))
+          .sort((a, b) => b.score - a.score);
+        const scored = filterAdaptiveVectorHits(rawScored, {
+          minCosine: minCos,
+          topK: Math.max(VECTOR_LIMIT * 2, 72),
+          relativeDrop: scope.relativeDrop,
+        });
         const fetchRow = db.prepare(`SELECT m.* FROM memories m WHERE m.id = ? AND m.bank = ? AND m.status = 'active'${dateSql}`);
         let rank = 0;
         for (const c of scored) {

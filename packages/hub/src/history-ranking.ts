@@ -68,7 +68,12 @@ export function rankHistory(rows: HistoryFragment[], q: HistoryQuery, limit: num
       if (q.reply && row.role === "assistant") score *= 1.28;
     }
     return { ...row, score, position: row.offset + center };
-  }).sort((a, b) => b.score - a.score || b.created - a.created || b.eid - a.eid);
+  }).sort((a, b) =>
+    b.score - a.score
+    || (!q.reply ? Number(b.role === "user") - Number(a.role === "user") : 0)
+    || b.created - a.created
+    || b.eid - a.eid,
+  );
   const threshold = (ranked[0]?.score ?? 0) * (deep ? 0 : 0.5);
   const best = new Map<number, typeof ranked[number]>();
   for (const row of ranked) {

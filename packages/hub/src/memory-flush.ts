@@ -3,7 +3,7 @@ import {
   AssistantEntry, CompactionEntry, LiveDoc, SystemEntry, ToolResultEntry, UserEntry, defineExtension, defineTask,
   type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type TaskId, type Tx,
 } from "@earendil-works/pi-durable";
-import { isSilentCoordinatorReplyText, redactSensitiveText, type MainArchiveFlushStatus } from "@kulo/protocol";
+import { isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText, type MainArchiveFlushStatus } from "@kulo/protocol";
 import {
   HEALTH_PRIVATE_TOOL_NAMES, MEMORY_TOOL_ECHO_SKIP_NAMES, MemoryContextEntry,
   MemoryContextRevocationEntry, extractContentText, isCursorAhead, marksPrivateHealthTurn, privateEntryIds,
@@ -73,6 +73,12 @@ export function extractEntryTextAndRole(
   } else if (entry.kind === KuloUserEntry.kind && data && typeof data.text === "string" && data.text.trim()) {
     role = "user";
     parts.push(data.text);
+    if (typeof data.createdAt === "number" && data.createdAt > 0) timestamp = data.createdAt;
+  }
+  if (!timestamp && Array.isArray(entry.model)) {
+    for (const msg of entry.model) {
+      if (typeof msg.timestamp === "number" && msg.timestamp > timestamp) timestamp = msg.timestamp;
+    }
   }
   if (!parts.length && Array.isArray(entry.model)) {
     for (const msg of entry.model) {
@@ -155,7 +161,7 @@ export function parseFlushExtraction(options: {
     const anchor = Number.isSafeInteger(anchorId) && anchorId > 0 ? byId.get(anchorId) : undefined;
     if (!anchor || typeof raw.summary !== "string") continue;
     const norm = normalizeMemorySummary(raw.summary);
-    if (!norm || norm.length < 4 || options.redact(redactSensitiveText(norm)) !== norm
+    if (!norm || norm.length < 4 || options.redact(redactSecrets(redactSensitiveText(norm))) !== norm
       || !isSafeMemoryText(norm) || isSuspiciousMemoryInstruction(norm)
       || forgotten.some((e) => matchesForgottenTerm(norm, e.term))) continue;
 
@@ -165,17 +171,19 @@ export function parseFlushExtraction(options: {
     if (anchor.role === "assistant" && category === "commitment") category = "decision";
     else if (anchor.role === "tool_result") category = "fact";
 
-    const supersedesId = typeof raw.supersedesId === "string" && raw.supersedesId.trim() && raw.supersedesId.length <= 120 ? raw.supersedesId.trim() : undefined;
+    const rawSuper = typeof raw.supersedesId === "string" && raw.supersedesId.trim() && raw.supersedesId.length <= 120 ? raw.supersedesId.trim() : undefined;
+    const supersedesId = rawSuper && isSafeMemoryText(rawSuper) && options.redact(redactSecrets(redactSensitiveText(rawSuper))) === rawSuper ? rawSuper : undefined;
     const bucketId = raw.scope === "global" && evidenceLevel === "user_decision"
       ? bucketIdForScope({ kind: "global" })
       : options.projectId ? bucketIdForScope({ kind: "project", projectId: options.projectId }) : bucketIdForScope({ kind: "topic", topicId: options.topicId });
     const fingerprint = computeMemoryFingerprint(category, norm);
+    const eventTs = anchor.timestamp > 0 ? anchor.timestamp : now;
     verified.push(compact({
       id: `flush:${options.conversationId}:${anchorId}:${fingerprint.slice(0, 10)}`,
       bucketId, category, evidenceLevel, status: raw.status === "resolved" ? ("resolved" as const) : ("active" as const),
-      supersedesId, date: formatLocalDate(anchor.timestamp || now), summary: norm, fingerprint,
+      supersedesId, date: formatLocalDate(eventTs), summary: norm, fingerprint,
       provenance: compact({ conversationId: options.conversationId, topicId: options.topicId, projectId: options.projectId, entryId: anchorId, sourceRole: anchor.role }),
-      createdAt: now, updatedAt: now,
+      createdAt: eventTs, updatedAt: eventTs,
     }));
   }
   return { ok: true, records: verified };
@@ -410,7 +418,10 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           ...(liveInfo.topic.projectId ? wmDoc?.buckets?.[`project:${liveInfo.topic.projectId}`] ?? [] : []),
           ...(wmDoc?.buckets?.[`topic:${liveInfo.topicId}`] ?? []),
         ].filter((r) => r.status === "active").slice(0, 20).map((r) => `- id=${r.id} [${r.category}] ${r.summary}`).join("\n");
-        const segText = batch.items.map((i) => `[entry#${i.entryId} role=${i.role}${i.isPartial ? ` offset=${i.charOffset}` : ""}]\n${i.text}`).join("\n\n---\n\n");
+        const segText = batch.items.map((i) => {
+          const dateTag = i.timestamp > 0 ? ` date=${formatLocalDate(i.timestamp)}` : "";
+          return `[entry#${i.entryId}${dateTag} role=${i.role}${i.isPartial ? ` offset=${i.charOffset}` : ""}]\n${i.text}`;
+        }).join("\n\n---\n\n");
         const userContent = [existing ? `Existing active records (cite supersedesId if corrected/resolved):\n${existing}\n` : "", `Transcript segment to extract from:\n${segText}`].filter(Boolean).join("\n");
         const recordFailure = async () => {
           const failures = baseFailures + 1;

@@ -11,7 +11,7 @@ import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { isChitchatRecallQuery, type BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
 import { resolveMainBrainMemoryCaller } from "./main-brain-memory-bridge.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
-import { AUTO_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
+import { AUTO_RECALL_MS, RAW_RAG_AUTO_RECALL_MS, RAW_RAG_EMBED_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
 import { asksAboutHistory } from "./history-relevance.js";
 
 export const MAIN_BRAIN_AUTO_RECALL = {
@@ -105,7 +105,6 @@ export function formatRecalledMemoryBlock(hits: readonly BuiltinMemoryRecallHit[
  */
 export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: MainBrainTurnContextInput) => Promise<string | undefined> {
   const redact = d.redact ?? ((t: string) => t);
-  const builtinTimeoutMs = d.timeoutMs ?? MAIN_BRAIN_AUTO_RECALL.timeoutMs;
 
   const recent = new Map<number, Array<{ key: string; ids: string[] }>>();
   const remember = (cid: number, key: string, ids: string[]) => {
@@ -137,31 +136,76 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
     return { cid, key: ids.join(","), query };
   };
 
-  const runBuiltin = async (input: MainBrainTurnContextInput, expired: () => boolean): Promise<string | undefined> => {
+  const runBuiltin = async (
+    input: MainBrainTurnContextInput,
+    expired: () => boolean,
+    startedAt: number,
+    totalBudgetMs: number,
+  ): Promise<string | undefined> => {
     const bm = d.builtinMemory;
     if (!bm.isEffectiveActive()) return undefined;
     const extracted = await extractTurnQuery(input);
     if (!extracted || expired()) return undefined;
     const { cid, key, query } = extracted;
+    const rawRagOn = Boolean(bm.rawRag?.isEnabled());
+    const evBudget = rawRagOn && asksAboutHistory(query)
+      ? Math.min(1_000, Math.max(AUTO_RECALL_MS, Math.floor(totalBudgetMs * 0.65)))
+      : totalBudgetMs;
     const evidence = input.inputEntryIds.length === 1 && bm.history
-      ? (bm.rawRag?.isEnabled() && asksAboutHistory(query)
-        ? await withinRecallBudget(evExpired => bm.history!.evidence(cid, input.inputEntryIds[0]!, query, evExpired, BG), 800)
-        : await bm.history.evidence(cid, input.inputEntryIds[0]!, query, expired, BG))
+      ? await withinRecallBudget(
+        (evExpired) => bm.history!.evidence(cid, input.inputEntryIds[0]!, query, evExpired, BG),
+        evBudget,
+        startedAt,
+      ).catch(() => undefined)
       : undefined;
     if (expired() || !bm.isEffectiveActive()) return undefined;
-    if (evidence) return evidence;
-    const caller = await resolveMainBrainMemoryCaller(d.harness, input);
-    const hits = await bm.recallForTool({ caller, bank: "private", query, limit: MAIN_BRAIN_AUTO_RECALL.fetch }, BG);
-    const seen = new Set((recent.get(cid) ?? []).filter((t) => t.key !== key).flatMap((t) => t.ids));
-    const fresh = hits.filter((h) => !h.mergedIds.some((id) => seen.has(id))).slice(0, MAIN_BRAIN_AUTO_RECALL.hits);
-    if (!fresh.length || !bm.isEffectiveActive() || expired()) return undefined;
-    const block = formatRecalledMemoryBlock(fresh, redact);
-    if (block) remember(cid, key, fresh.flatMap((h) => h.mergedIds));
-    return block || undefined;
+
+    let block = "";
+    const remaining = startedAt + totalBudgetMs - Date.now();
+    if (remaining > 10 || !evidence) {
+      const fetchDurable = async () => {
+        const caller = await resolveMainBrainMemoryCaller(d.harness, input);
+        return bm.recallForTool({
+          caller,
+          bank: "private",
+          query,
+          limit: MAIN_BRAIN_AUTO_RECALL.fetch,
+          ...(rawRagOn ? {
+            embedTimeoutMs: Math.min(RAW_RAG_EMBED_RECALL_MS, Math.max(50, remaining - 20)),
+            rerankTimeoutMs: remaining > 220 ? Math.min(400, remaining - 150) : 0,
+          } : {}),
+        }, BG);
+      };
+      const hits = evidence
+        ? await withinRecallBudget(fetchDurable, Math.max(15, remaining - 15)).catch(() => undefined)
+        : await fetchDurable().catch(() => undefined);
+      if (hits?.length && bm.isEffectiveActive() && !expired()) {
+        const seen = new Set((recent.get(cid) ?? []).filter((t) => t.key !== key).flatMap((t) => t.ids));
+        const normEv = evidence ? evidence.replace(/\s+/g, " ").toLocaleLowerCase("en-US") : "";
+        const fresh = hits.filter((h) => {
+          if (h.mergedIds.some((id) => seen.has(id))) return false;
+          if (!normEv) return true;
+          const clean = h.content.replace(/\s+/g, " ").trim().toLocaleLowerCase("en-US");
+          return Boolean(clean) && !normEv.includes(clean);
+        }).slice(0, MAIN_BRAIN_AUTO_RECALL.hits);
+        if (fresh.length) {
+          block = formatRecalledMemoryBlock(fresh, redact);
+          if (block) remember(cid, key, fresh.flatMap((h) => h.mergedIds));
+        }
+      }
+    }
+    const combined = [evidence, block].filter(Boolean).join("\n\n");
+    return combined || undefined;
   };
 
   return async (input) => {
     if (!d.builtinMemory.isEffectiveActive()) return undefined;
-    return withinRecallBudget(expired => runBuiltin(input, expired), builtinTimeoutMs).catch(() => undefined);
+    const timeoutMs = d.timeoutMs ?? (d.builtinMemory.rawRag?.isEnabled() ? RAW_RAG_AUTO_RECALL_MS : MAIN_BRAIN_AUTO_RECALL.timeoutMs);
+    const startedAt = Date.now();
+    return withinRecallBudget(
+      (expired) => runBuiltin(input, expired, startedAt, timeoutMs),
+      timeoutMs,
+      startedAt,
+    ).catch(() => undefined);
   };
 }

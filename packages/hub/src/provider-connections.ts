@@ -8,6 +8,7 @@ import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import * as P from "@kulo/protocol";
 import { DEFAULT_MAX_TOKENS, type KuloModelConfig } from "./config.js";
 import { compact, isRecord } from "./core/validation.js";
+import { isLoopbackBaseUrl } from "./local-model-endpoint.js";
 
 export class SettingsUpdateError extends Error {
   constructor(readonly status: 400 | 403 | 409, message: string) { super(message); this.name = "SettingsUpdateError"; }
@@ -162,6 +163,8 @@ export function openAIResponsesCompat(baseUrl: string): NonNullable<Model<"opena
   return { supportsDeveloperRole: false, ...(official ? { supportsStrictMode: true } : {}) };
 }
 
+export const QWEN_CHAT_TEMPLATE_THINKING_RE = /(?:^|[/._-])qwen[34](?:\.\d+)?(?:[._:-]|$)/i;
+
 export function createCustomModelEntry(
   providerId: string, baseUrl: string, api: P.CustomProviderApi, model: P.CustomModelConfig, fallbackContextWindow: number,
 ): Model<Api> {
@@ -175,7 +178,18 @@ export function createCustomModelEntry(
     contextWindow: model.contextWindow ?? fallbackContextWindow, maxTokens: model.maxTokens ?? DEFAULT_MAX_TOKENS,
   });
   if (api === "openai-completions") {
-    return { ...base, api, compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens", supportsReasoningEffort: reasoning } };
+    const useQwenTemplate = reasoning && isLoopbackBaseUrl(baseUrl) && QWEN_CHAT_TEMPLATE_THINKING_RE.test(model.id);
+    return {
+      ...base,
+      api,
+      compat: {
+        supportsDeveloperRole: false,
+        supportsStore: false,
+        maxTokensField: "max_tokens",
+        supportsReasoningEffort: reasoning,
+        ...(useQwenTemplate ? { thinkingFormat: "qwen-chat-template" as const } : {}),
+      },
+    };
   }
   return api === "openai-responses" ? { ...base, api, compat: openAIResponsesCompat(baseUrl) } : { ...base, api };
 }

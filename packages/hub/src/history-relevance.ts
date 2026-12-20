@@ -42,16 +42,31 @@ const context = /我|还?记得|记不记得|之前|以前|上[次回周个月]|
 // In follow-ups, aspect and duration can carry the question without a pronoun.
 const implicitRecall = /来着[啊呢吗?？。 ]*$|[的过了]是?(?:什么|啥)|(?:每|隔|等了|花了|用了|持续|间隔|需要)多久/u;
 const englishPersonal = /\b(?:i|me|mine|us|myself|again|you (?:said|told|suggested|recommended|gave|mentioned))\b/i;
+const firstPersonClaim = /\b(?:i|me|my|mine|myself|we|us|our|ours|ourselves)\b|我/iu;
 const pastReply = /\b(?:you(?:'d| had| previously)? (?:said|told|suggested|recommended|gave|listed|shared|wrote|mentioned|explained|provided)|your (?:advice|suggestions?|recommendations?|response|reply|answers?))\b|(?:你|助手)(?:之前|上[回次]|当时|曾经|刚才|给我|都){0,3}(?:说|提[到过]|推荐|建议|回复|回答|列出|告诉|写的|给的)/iu;
+const naturalQuestionStart = /^(?:what|when|where|who|whom|whose|which|how|why|did|does|do|was|were|is|are|has|have|had|can|could|would|should|tell me|remind me)\b/i;
+
+function hasNamedOrSpecificQuestionSubject(text: string): boolean {
+  const trimmed = text.trim();
+  if (!/[?？]\s*$/.test(trimmed)) return false;
+  for (const m of trimmed.matchAll(/\b[A-Z][a-z]{2,}\b/g)) {
+    if ((m.index ?? 0) > 0 && !englishFiller.has(m[0].toLowerCase())) return true;
+  }
+  const q = historyQuery(trimmed.normalize("NFKC").toLowerCase());
+  return Boolean(q && q.groups.length >= 2);
+}
 
 export const asksAboutHistory = (text: string) =>
-  text.length <= 512 && ((question.test(text) && (context.test(text) || englishPersonal.test(text))) || implicitRecall.test(text))
+  text.length <= 512
+  && ((question.test(text) && (context.test(text) || englishPersonal.test(text) || hasNamedOrSpecificQuestionSubject(text)))
+    || implicitRecall.test(text))
   && !/^(?:请|帮我)?(?:记住|记下|记得提醒|不要记|以后|今后|from now on|remember (?:that|to) )/i.test(text);
 
 export interface HistoryQuery {
   groups: string[][];
   expressions: string[];
   reply: boolean;
+  userClaim: boolean;
   english: boolean;
   normalized: string;
 }
@@ -94,11 +109,16 @@ export function historyQuery(normalized: string): HistoryQuery | undefined {
     || /\b(?:did|had|have) you (?:say|tell|suggest|recommend|give|share|mention|list|write|provide|explain)\b/i.test(normalized)
     || (subject !== normalized && /\b(?:our|earlier|prior|previous|last) (?:\w+ )?(?:chat|conversation|discussion|exchange)\b/i.test(normalized)
       && !/\b(?:my|mine|i|myself|we|ours)\b/i.test(subject));
-  return { groups: groups.slice(0, 24), expressions, reply, english, normalized };
+  const userClaim = !reply && firstPersonClaim.test(normalized);
+  return { groups: groups.slice(0, 24), expressions, reply, userClaim, english, normalized };
 }
 
 export function naturalHistorySearch(raw: string) {
-  return /[?？]$/.test(raw) && (raw.match(/[\p{L}\d]/gu)?.length ?? 0) >= 5;
+  const len = raw.match(/[\p{L}\d]/gu)?.length ?? 0;
+  if (len < 5) return false;
+  if (/[?？]$/.test(raw)) return true;
+  const trimmed = raw.trim();
+  return trimmed.split(/\s+/).length >= 3 && naturalQuestionStart.test(trimmed);
 }
 
 // "I left my bike outside. Can you suggest a lock?" is evidence, whereas a

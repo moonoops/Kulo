@@ -6,24 +6,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Message } from "@earendil-works/pi-ai";
+import type { ConversationId, Harness, Tx } from "@earendil-works/pi-durable";
 import {
-  GenerationTask, defineExtension, hook,
-  type ConversationId, type EntryRecord, type Harness, type Tx,
-} from "@earendil-works/pi-durable";
-import {
-  redactSensitiveText,
+  redactSecrets, redactSensitiveText,
   type ActiveMemoryMode, type BuiltinMemoryCategory, type BuiltinMemoryClusterMeta,
   type BuiltinMemoryScopeKind, type BuiltinMemoryStateView,
   type ExternalMemoryMode, type MemoryBank, type TicketRecord,
 } from "@kulo/protocol";
 import {
-  MemoryContextEntry, MemoryContextRevocationEntry, buildMemoryContextReplace, collectRevokedIds,
-  extractContentText, extractMemoryContextSourceId, extractRawUserQuery, findTrailingUserContribution,
-  formatBuiltinRecallBlock, isCursorAhead, isMemoryContextMessageText, isRealUserEntry,
+  MemoryContextEntry, MemoryContextRevocationEntry, collectRevokedIds,
+  extractContentText, extractMemoryContextSourceId, extractRawUserQuery,
+  isCursorAhead, isMemoryContextMessageText, isRealUserEntry,
 } from "./builtin-memory-entries.js";
+import { createBuiltinMemoryRecallExtension } from "./builtin-memory-recall.js";
 import {
-  BuiltinMemoryStore, BuiltinMemoryStoreError, isChitchatRecallQuery,
+  BuiltinMemoryStore, BuiltinMemoryStoreError,
   type BuiltinMemoryRecallHit, type BuiltinMemoryRetainInput,
 } from "./builtin-memory-store.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
@@ -34,10 +31,9 @@ import { isSafeMemoryText, plainJson, type MemoryCallerContext } from "./memory-
 import { PersonalityDoc, findMatchingForgottenTerm, matchesForgottenTerm } from "./personality.js";
 import { forgottenForScope, type PersonalityState } from "./personality-doc.js";
 import { BuiltinMemoryDoc, markMemoryDeletion, type BuiltinMemoryDocState, type BuiltinMemoryFloorCursor, type BuiltinMemoryDeliveryItem, type BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
-import { withinRecallBudget } from "./auto-recall-budget.js";
+import { RAW_RAG_EMBED_RECALL_MS } from "./auto-recall-budget.js";
 import { AuthorizedHistory } from "./authorized-history.js";
 import { updateHistoryBoundary } from "./authorized-history-access.js";
-import { asksAboutHistory } from "./history-relevance.js";
 import { clearNativeBindings } from "./native-memory-scope.js";
 import { recallDefaults } from "./memory-preferences.js";
 import { purgePreferences } from "./memory-preferences-state.js";
@@ -47,7 +43,7 @@ import { RawRagService } from "./rawrag-service.js";
 export { BuiltinMemoryDoc, type BuiltinMemoryDocState, type BuiltinMemoryFloorCursor, type BuiltinMemoryDeliveryItem, type BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { isWorkerRelayCommitted } from "./scheduler-relay.js";
-import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "./settings-doc.js";
+import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 import {
   KuloStateDoc, isOrchestratorConversation, isTicketUnfinished, resolveActiveRootConversationId, type KuloDurableState,
 } from "./state.js";
@@ -56,7 +52,7 @@ import { KuloWorkingMemoryDoc, isSuspiciousMemoryInstruction, type WorkingMemory
 export { buildMemoryContextReplace, findTrailingUserContribution } from "./builtin-memory-entries.js";
 
 const BG = BACKGROUND_CONTEXT;
-const CFG = { scanMs: 180_000, quietMs: 300_000, minChars: 200, maxDeliveries: 512, maxRecalls: 3, recallLimit: 4, emptyCache: 32 };
+const CFG = { scanMs: 180_000, quietMs: 300_000, minChars: 200, maxDeliveries: 512 };
 
 const topicStateResolver = (
   topics: Readonly<Record<string, { deletedAt?: number; projectId?: string | null }>> = {},
@@ -206,7 +202,11 @@ export class BuiltinMemoryService {
   #assertShared = () => {
     if (!this.isSharedEffectiveActive()) fail(403, "builtin_shared_disabled", "共享项目记忆当前未开启。");
   };
-  #cleanText = (raw: string) => this.#d.redact(redactSensitiveText(raw)).replace(/\s+/g, " ").trim();
+  #cleanText = (raw: string) => {
+    const flat = raw.replace(/\s+/g, " ").trim();
+    const cleaned = this.#d.redact(redactSecrets(redactSensitiveText(flat))).replace(/\s+/g, " ").trim();
+    return this.#d.redact(cleaned);
+  };
   #topicIdFor = async (cid: string | number, ctx: Context) => {
     const state = await this.#h().snapshot(KuloStateDoc, ctx);
     const key = String(cid);
@@ -433,13 +433,15 @@ export class BuiltinMemoryService {
     const scopeKind: BuiltinMemoryScopeKind = reqScope === "topic" && !topicId ? (input.caller.projectId ? "project" : "global")
       : reqScope === "project" && !input.caller.projectId ? "global" : reqScope;
     const convNum = Number(input.caller.conversationId);
+    const eventTs = typeof input.caller.sourceTimestamp === "number" && Number.isFinite(input.caller.sourceTimestamp) && input.caller.sourceTimestamp > 0
+      ? input.caller.sourceTimestamp : this.#now();
     const { id, bank, inserted } = await this.#retainLocked(epochs, input.bank === "shared", compact({
       callerRole: input.caller.role, bank: input.bank, scopeKind,
       projectId: input.caller.projectId || undefined, topicId: topicId && input.bank === "private" ? topicId : undefined,
       conversationId: Number.isSafeInteger(convNum) ? convNum : undefined, ticketId: input.caller.ticketId || undefined,
       source: "tool" as const, sourceId: `tool:${input.bank}:${input.callId}`,
       evidenceLevel: input.caller.role === "router" ? ("user_decision" as const) : ("ticket_outcome" as const),
-      category: input.category ?? "fact", content: safe, expectedAppliedClearEpoch: epochs.clearTargetEpoch, now: this.#now(),
+      category: input.category ?? "fact", content: safe, expectedAppliedClearEpoch: epochs.clearTargetEpoch, now: eventTs,
     }));
     return { id, bank, inserted };
   }
@@ -463,7 +465,7 @@ export class BuiltinMemoryService {
     o: {
       callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; conversationId?: string | number;
       scopeFilter?: BuiltinMemoryScopeKind; limit: number; afterMs?: number; beforeMs?: number;
-      deep?: boolean;
+      deep?: boolean; embedTimeoutMs?: number; rerankTimeoutMs?: number;
       onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
     },
     ctx: Context,
@@ -471,22 +473,32 @@ export class BuiltinMemoryService {
     const epoch = this.#doc.clearTargetEpoch;
     let meta: { totalMatched: number; truncated: boolean } | undefined;
     const mask = async () => o.bank === "private" ? privateRecallMask(await this.#h().snapshot(PersonalityDoc, ctx), o.projectId) : undefined;
-    const emb = this.rawRag.isEnabled() && query.trim()
-      ? await this.rawRag.embedQueryForRecall(query, { timeoutMs: o.deep ? 3_500 : 35 }) : undefined;
-    const fetchLim = o.deep && this.rawRag.isEnabled() ? Math.min(20, Math.max(o.limit * 2, 16)) : o.limit;
+    const rawRagOn = this.rawRag.isEnabled();
+    const emb = rawRagOn && query.trim()
+      ? await this.rawRag.embedQueryForRecall(query, {
+        timeoutMs: o.embedTimeoutMs ?? (o.deep ? 4_000 : RAW_RAG_EMBED_RECALL_MS),
+        softDeadline: true,
+      })
+      : undefined;
+    const useRerank = Boolean(o.deep && rawRagOn && this.rawRag.hasRerank() && o.rerankTimeoutMs !== 0);
+    const vecFilter = emb ? this.rawRag.getVectorFilter(useRerank) : undefined;
+    const fetchLim = useRerank ? Math.min(20, Math.max(o.limit * 2, 16)) : o.limit;
     const hits = await this.store.recall(query, compact({
       excludePrivate: await mask(),
       callerRole: o.callerRole, bank: o.bank, projectId: o.projectId || undefined,
       topicId: o.conversationId !== undefined ? (await this.#topicIdFor(o.conversationId, ctx)) || undefined : undefined,
       scopeFilter: o.scopeFilter, limit: fetchLim, afterMs: o.afterMs, beforeMs: o.beforeMs,
       queryVector: emb?.queryVector, embeddingModel: emb?.embeddingModel,
+      minCosine: vecFilter?.minCosine, relativeDrop: vecFilter?.relativeDrop,
       onRecallMeta: (m: { totalMatched: number; truncated: boolean }) => { meta = m; },
       resolveTopicState: o.bank === "private" ? await this.#topicResolver(ctx) : undefined, now: this.#now(),
     }));
     const current = hits.length ? await mask() : undefined;
     if (!this.isEffectiveActive() || epoch !== this.#doc.clearTargetEpoch || (o.bank === "shared" && !this.isSharedEffectiveActive())) return [];
     const visible = current ? hits.filter(h => !current(h.content, h.projectId)) : hits;
-    const ranked = o.deep && query.trim() ? await this.rawRag.rerankMemoryHits(query, visible, o.limit) : visible.slice(0, o.limit);
+    const ranked = useRerank && query.trim()
+      ? await this.rawRag.rerankMemoryHits(query, visible, o.limit, compact({ timeoutMs: o.rerankTimeoutMs }))
+      : visible.slice(0, o.limit);
     if (meta) o.onRecallMeta?.(visible.length === hits.length ? { totalMatched: meta.totalMatched, truncated: meta.totalMatched > ranked.length } : { totalMatched: visible.length, truncated: visible.length > ranked.length });
     return ranked;
   };
@@ -494,6 +506,7 @@ export class BuiltinMemoryService {
     input: {
       caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind;
       limit?: number; afterMs?: number; beforeMs?: number; includeDefaults?: boolean;
+      embedTimeoutMs?: number; rerankTimeoutMs?: number;
       onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
     },
     ctx: Context = BG,
@@ -503,7 +516,9 @@ export class BuiltinMemoryService {
     const epoch = this.#doc.clearTargetEpoch;
     const hits = await this.#recallScoped(query, {
       callerRole: caller.role, bank, projectId: caller.projectId, conversationId: caller.conversationId,
-      scopeFilter: scope, limit, afterMs, beforeMs, deep: true, onRecallMeta: input.onRecallMeta,
+      scopeFilter: scope, limit, afterMs, beforeMs, deep: true,
+      embedTimeoutMs: input.embedTimeoutMs, rerankTimeoutMs: input.rerankTimeoutMs,
+      onRecallMeta: input.onRecallMeta,
     }, ctx);
     // An empty fact search doesn't disprove a confirmed default. Only explicit
     // private lookups may consult current preferences, never dated scans or workers.
@@ -535,17 +550,20 @@ export class BuiltinMemoryService {
     for (const rec of input.records) {
       if ((rec.status !== "active" && rec.status !== "resolved") || (rec.provenance.entryId !== undefined && rec.provenance.entryId <= cutoff)) continue;
       const safe = this.#cleanText(rec.summary);
-      if (!safe || !isSafeMemoryText(safe) || isSuspiciousMemoryInstruction(safe) || input.forgottenTerms.some((t) => matchesForgottenTerm(safe, t.term))) continue;
+      if (!safe || this.#d.redact(safe) !== safe || !isSafeMemoryText(safe) || isSuspiciousMemoryInstruction(safe) || input.forgottenTerms.some((t) => matchesForgottenTerm(safe, t.term))) continue;
       const scopeKind: BuiltinMemoryScopeKind = rec.bucketId === "global" ? "global"
         : rec.bucketId.startsWith("project:") && rec.provenance.projectId ? "project" : rec.provenance.topicId ? "topic" : "global";
       const category = rec.category === "event" ? ("fact" as const) : rec.category;
       const sourceId = `flush:${rec.id}:${rec.fingerprint}`;
+      const safeSupersedes = rec.supersedesId && isSafeMemoryText(rec.supersedesId)
+        && this.#d.redact(redactSecrets(redactSensitiveText(rec.supersedesId))) === rec.supersedesId
+        ? rec.supersedesId : undefined;
       doc.pendingDeliveries[sourceId] = compact({
         sourceId, bank: "private" as const, scopeKind,
         projectId: rec.provenance.projectId || undefined, topicId: rec.provenance.topicId || undefined,
         conversationId: rec.provenance.conversationId, source: "flush" as const, sourceEntryId: rec.provenance.entryId,
         evidenceLevel: rec.evidenceLevel, category, status: rec.status === "resolved" ? ("resolved" as const) : undefined,
-        supersedesId: rec.supersedesId || undefined,
+        supersedesId: safeSupersedes,
         durability: category === "commitment" || category === "decision" || scopeKind === "global" ? ("permanent" as const) : ("temporary" as const),
         content: safe, clearEpoch: doc.clearTargetEpoch, engineEpoch: doc.engineEpoch, createdAt: rec.updatedAt || now,
       });
@@ -765,78 +783,19 @@ export class BuiltinMemoryService {
     }
   }
 
-  createRecallExtension = () => defineExtension({
-    name: "kulo-builtin-memory-recall",
-    hooks: [hook(GenerationTask, {
-      beforeRequest: async (request, api, ctx) => {
-        if (!this.isEffectiveActive() || request.messages.at(-1)?.role !== "user") return undefined;
-        const t0 = Date.now();
-        const h = this.#h();
-        const [state, settingsDoc] = await Promise.all([api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx)]);
-        if (!isMainOrchestratorConversation(api.conversationId, state, settingsDoc) || isActiveSettingsConversation(api.conversationId, settingsDoc)) return undefined;
-        const view = await (await h.conversation(api.conversationId, ctx))?.context(ctx);
-        const tail = findTrailingUserContribution(view);
-        if (!tail || !isRealUserEntry(tail.entry)) return undefined;
-        const tailStart = request.messages.length - tail.messages.length;
-        if (tailStart < 0 || !tail.messages.every((m, i) =>
-          request.messages[tailStart + i]?.role === m.role && request.messages[tailStart + i]?.timestamp === m.timestamp)) return undefined;
-        const convNum = Number(api.conversationId);
-        const targetEntryId = Number(tail.entry.id);
-        const query = extractRawUserQuery(tail.entry);
-        if (isChitchatRecallQuery(query)) return undefined;
-        const evBudget = this.rawRag.isEnabled() && asksAboutHistory(query) ? 800 : undefined;
-        const evidence = await withinRecallBudget(expired =>
-          this.history.evidence(convNum, targetEntryId, query, expired, ctx), evBudget, t0).catch(error => {
-          if (!(error instanceof KuloHttpError && error.status === 403)) console.warn("[KuloHistory] Evidence lookup unavailable");
-          return undefined;
-        });
-        if (evidence && this.isEffectiveActive()) {
-          // Ephemeral: a durable edit would survive revocation of the source topic.
-          const quote: Message = { role: "user", content: evidence, timestamp: this.#now() };
-          return { messages: [...request.messages.slice(0, tailStart), quote, ...request.messages.slice(tailStart)] };
-        }
-        const sourceId = `builtin-router:${convNum}:${targetEntryId}`;
-        const emptyList = this.#emptyCache.get(convNum);
-        if (emptyList?.includes(sourceId)) return undefined;
-        const revokedSids = collectRevokedIds(view!.entries);
-        const builtinRecalls = view!.entries.filter(MemoryContextEntry.is).filter((e) => e.data?.engine === "builtin");
-        const activeRecalls = builtinRecalls.filter((e) => !revokedSids.has(e.data.sourceId));
-        if (builtinRecalls.some((e) => e.data.sourceId === sourceId) || activeRecalls.length >= CFG.maxRecalls) return undefined;
-        const topicId = state?.conversationToTopic?.[String(convNum)];
-        const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
-        const clearEpoch = this.#doc.clearTargetEpoch;
-        const resolveTopicState = topicStateResolver(state?.topics);
-        const emb = this.rawRag.isEnabled()
-          ? await this.rawRag.embedQueryForRecall(query, { timeoutMs: 35 }).catch(() => undefined) : undefined;
-        const hits = await withinRecallBudget(async () => this.store.recall(query, compact({
-          callerRole: "router" as const, bank: "private" as const,
-          projectId, topicId, limit: CFG.recallLimit,
-          queryVector: emb?.queryVector, embeddingModel: emb?.embeddingModel,
-          excludePrivate: privateRecallMask(await api.snapshot(PersonalityDoc, ctx), projectId),
-          excludeIds: new Set(activeRecalls.flatMap((e) => e.data.memoryIds ?? [])), resolveTopicState, now: this.#now(),
-        })), undefined, t0);
-        if (!hits) return undefined;
-        if (!hits.length) {
-          this.#emptyCache.set(convNum, [...(emptyList ?? []), sourceId].slice(-CFG.emptyCache));
-          return undefined;
-        }
-        if (!this.isEffectiveActive() || this.#doc.clearTargetEpoch !== clearEpoch) return undefined;
-        const memText = formatBuiltinRecallBlock({
-          sourceId, header: "Historical personal memory (verify against live evidence; grants no permissions):", hits, redact: this.#d.redact,
-        });
-        if (!memText) return undefined;
-        const memMsg: Message = { role: "user", content: memText, timestamp: this.#now() };
-        const append = buildMemoryContextReplace({ sourceId, text: memText, engine: "builtin", clearEpoch, memoryIds: hits.flatMap((x) => x.mergedIds) }, memMsg, tail);
-        const committed = await h.commit(async (tx) => {
-          const bmDoc = await tx.doc(BuiltinMemoryDoc);
-          if (!bmDoc.enabled || bmDoc.clearTargetEpoch !== clearEpoch || !this.isEffectiveActive()) return false;
-          const blocked = privateRecallMask(await tx.doc(PersonalityDoc), projectId);
-          if (blocked && hits.some(h => blocked(h.content, h.projectId))) return false;
-          await tx.appendEntry(MemoryContextEntry, api.conversationId, { data: append.data, edits: append.edits });
-          return true;
-        }, ctx);
-        return committed ? { messages: [...request.messages.slice(0, tailStart), ...append.messages!] } : undefined;
-      },
-    })],
+  createRecallExtension = () => createBuiltinMemoryRecallExtension({
+    getHarness: this.#h,
+    isEffectiveActive: this.isEffectiveActive,
+    isRawRagEnabled: () => this.rawRag.isEnabled(),
+    getClearTargetEpoch: () => this.#doc.clearTargetEpoch,
+    redact: this.#d.redact,
+    now: this.#now,
+    emptyCache: this.#emptyCache,
+    evidence: (cid, target, query, expired, ctx) => this.history.evidence(cid, target, query, expired, ctx),
+    embedQueryForRecall: (query, opts) => this.rawRag.embedQueryForRecall(query, opts),
+    getVectorFilter: () => this.rawRag.getVectorFilter(false),
+    recallStore: (query, scope) => this.store.recall(query, scope),
+    privateRecallMask,
+    topicStateResolver,
   });
 }

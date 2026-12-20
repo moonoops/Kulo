@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 import type * as P from "@kulo/protocol";
 import { l2Normalize } from "./builtin-memory-store.js";
 import { hubFetch } from "./core/http-client.js";
-import { SerialQueue } from "./core/json-store.js";
 import type { RawRagRerankHit } from "./rawrag-client.js";
 
 export type LocalRawRagRole = "embedding" | "rerank";
@@ -94,6 +93,8 @@ const ALL_PRESETS = new Map<string, LocalRawRagPresetSpec>(
 const WORKER_FILE = fileURLToPath(new URL("../scripts/rawrag-model-worker.mjs", import.meta.url));
 const IDLE_TTL_MS = 5 * 60_000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
+const HARD_RPC_WATCHDOG_MS = 30_000;
+const HARD_LOAD_WATCHDOG_MS = 60_000;
 
 export function findLocalRawRagPreset(role: LocalRawRagRole, presetId?: string): LocalRawRagPresetSpec | undefined {
   if (!presetId) return undefined;
@@ -108,7 +109,7 @@ export function isAllowedHfDownloadHost(hostname: string): boolean {
 
 function childEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { LANG: "C.UTF-8" };
-  for (const k of ["PATH", "HOME", "SystemRoot", "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "TMPDIR"]) {
+  for (const k of ["PATH", "HOME", "SystemRoot", "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "KULO_RAWRAG_WASM_THREADS"]) {
     if (process.env[k]) env[k] = process.env[k];
   }
   return env;
@@ -160,21 +161,38 @@ export interface LocalRawRagRuntimeOptions {
   workerScript?: string;
 }
 
-interface PendingRpc {
+type RpcPriority = "interactive" | "background";
+
+interface QueuedRpc {
+  payload: Record<string, unknown>;
+  priority: RpcPriority;
+  hardTimeoutMs: number;
+  softTimer?: ReturnType<typeof setTimeout>;
+  cancelled: boolean;
+  settled: boolean;
   resolve: (v: Record<string, unknown>) => void;
   reject: (e: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  onLateResolve?: (v: Record<string, unknown>) => void;
+}
+
+interface PendingRpc {
+  entry: QueuedRpc;
+  hardTimer: ReturnType<typeof setTimeout>;
 }
 
 export class LocalRawRagRuntime {
   readonly #opts: LocalRawRagRuntimeOptions;
   readonly #cacheRoot: string;
   readonly #life = new AbortController();
-  readonly #rpcQueue = new SerialQueue();
+  readonly #interactiveQueue: QueuedRpc[] = [];
+  readonly #backgroundQueue: QueuedRpc[] = [];
   readonly #statusMap = new Map<string, LocalRawRagPresetStatus>();
   readonly #prepInflight = new Map<string, Promise<void>>();
+  readonly #loadInflight = new Map<LocalRawRagRole, { presetId: string; promise: Promise<{ dim?: number }> }>();
   #child: ChildProcess | null = null;
   #pending = new Map<number, PendingRpc>();
+  #drainResolvers: Array<() => void> = [];
+  #activeRpc = false;
   #nextId = 1;
   #loadedRole = new Map<LocalRawRagRole, string>();
   #idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -350,21 +368,64 @@ export class LocalRawRagRuntime {
     this.#idleTimer.unref?.();
   }
 
+  #notifyDrainedIfIdle(): void {
+    if (this.#activeRpc || this.#interactiveQueue.length > 0 || this.#backgroundQueue.length > 0) return;
+    const waiters = this.#drainResolvers;
+    this.#drainResolvers = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  #drainRpcQueue(): Promise<void> {
+    if (!this.#activeRpc && this.#interactiveQueue.length === 0 && this.#backgroundQueue.length === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => this.#drainResolvers.push(resolve));
+  }
+
+  #clearEntryTimers(entry: QueuedRpc): void {
+    if (entry.softTimer) {
+      clearTimeout(entry.softTimer);
+      entry.softTimer = undefined;
+    }
+  }
+
   #killWorker(reason: string): void {
     if (this.#idleTimer) clearTimeout(this.#idleTimer);
     this.#idleTimer = null;
     const child = this.#child;
     this.#child = null;
     this.#loadedRole.clear();
+    this.#loadInflight.clear();
     if (child && !child.killed) {
       try { child.kill("SIGKILL"); } catch {}
     }
     const err = new LocalRawRagError("rawrag_worker_stopped", `本机推理进程已结束 (${reason})。`);
-    for (const [, p] of this.#pending) {
-      clearTimeout(p.timer);
-      p.reject(err);
-    }
+    const inflight = [...this.#pending.values()];
     this.#pending.clear();
+    this.#activeRpc = false;
+    for (const p of inflight) {
+      clearTimeout(p.hardTimer);
+      this.#clearEntryTimers(p.entry);
+      if (!p.entry.settled) {
+        p.entry.settled = true;
+        p.entry.reject(err);
+      }
+    }
+    if (this.#closed) {
+      for (const q of [this.#interactiveQueue, this.#backgroundQueue]) {
+        while (q.length) {
+          const entry = q.shift()!;
+          this.#clearEntryTimers(entry);
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.reject(err);
+          }
+        }
+      }
+      this.#notifyDrainedIfIdle();
+      return;
+    }
+    this.#pumpQueue();
   }
 
   #spawnWorker(): ChildProcess {
@@ -384,9 +445,17 @@ export class LocalRawRagRuntime {
       const pend = this.#pending.get(id);
       if (!pend) return;
       this.#pending.delete(id);
-      clearTimeout(pend.timer);
-      if (msg.ok === true) pend.resolve(msg);
-      else pend.reject(new LocalRawRagError("rawrag_worker_error", typeof msg.error === "string" ? msg.error : "本机推理执行失败。"));
+      clearTimeout(pend.hardTimer);
+      this.#clearEntryTimers(pend.entry);
+      this.#activeRpc = false;
+      if (!pend.entry.settled) {
+        pend.entry.settled = true;
+        if (msg.ok === true) pend.entry.resolve(msg);
+        else pend.entry.reject(new LocalRawRagError("rawrag_worker_error", typeof msg.error === "string" ? msg.error : "本机推理执行失败。"));
+      } else if (pend.entry.cancelled && msg.ok === true) {
+        try { pend.entry.onLateResolve?.(msg); } catch {}
+      }
+      this.#pumpQueue();
     });
     child.once("exit", () => {
       if (this.#child === child) this.#killWorker("exit");
@@ -399,31 +468,102 @@ export class LocalRawRagRuntime {
     return child;
   }
 
-  #rpc(payload: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
-    return this.#rpcQueue.run(() => {
-      if (this.#closed) return Promise.reject(new LocalRawRagError("rawrag_closed", "本地 RawRAG 运行时已关闭。"));
-      const child = this.#spawnWorker();
-      const id = this.#nextId++;
-      this.#bumpIdle();
-      return new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.#pending.delete(id);
-          this.#killWorker("timeout");
-          reject(new LocalRawRagError("rawrag_worker_timeout", "本机模型推理超时。"));
-        }, timeoutMs);
-        this.#pending.set(id, { resolve, reject, timer });
-        child.stdin!.write(JSON.stringify({ id, ...payload }) + "\n", (err) => {
-          if (err) {
-            clearTimeout(timer);
-            this.#pending.delete(id);
-            reject(new LocalRawRagError("rawrag_worker_io", "本机推理进程通信失败。"));
-          }
-        });
-      });
+  #dequeueNext(): QueuedRpc | undefined {
+    for (const q of [this.#interactiveQueue, this.#backgroundQueue]) {
+      while (q.length) {
+        const next = q.shift()!;
+        if (!next.cancelled && !next.settled) return next;
+      }
+    }
+    return undefined;
+  }
+
+  #pumpQueue(): void {
+    if (this.#activeRpc || this.#closed) {
+      this.#notifyDrainedIfIdle();
+      return;
+    }
+    const entry = this.#dequeueNext();
+    if (!entry) {
+      this.#notifyDrainedIfIdle();
+      return;
+    }
+    this.#activeRpc = true;
+    const child = this.#spawnWorker();
+    const id = this.#nextId++;
+    this.#bumpIdle();
+    const hardTimer = setTimeout(() => {
+      this.#pending.delete(id);
+      this.#clearEntryTimers(entry);
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.reject(new LocalRawRagError("rawrag_worker_timeout", "本机模型推理超时。"));
+      }
+      this.#killWorker("timeout");
+    }, entry.hardTimeoutMs);
+    hardTimer.unref?.();
+    this.#pending.set(id, { entry, hardTimer });
+    child.stdin!.write(JSON.stringify({ id, ...entry.payload }) + "\n", (err) => {
+      if (!err) return;
+      clearTimeout(hardTimer);
+      this.#pending.delete(id);
+      this.#clearEntryTimers(entry);
+      this.#activeRpc = false;
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.reject(new LocalRawRagError("rawrag_worker_io", "本机推理进程通信失败。"));
+      }
+      this.#pumpQueue();
     });
   }
 
-  async #ensureLoaded(spec: LocalRawRagPresetSpec, timeoutMs = 45_000): Promise<{ dim?: number }> {
+  #rpc(
+    payload: Record<string, unknown>,
+    opts: {
+      priority?: RpcPriority;
+      hardTimeoutMs?: number;
+      softTimeoutMs?: number;
+      onLateResolve?: (v: Record<string, unknown>) => void;
+    } = {},
+  ): Promise<Record<string, unknown>> {
+    if (this.#closed) return Promise.reject(new LocalRawRagError("rawrag_closed", "本地 RawRAG 运行时已关闭。"));
+    const priority: RpcPriority = opts.priority ?? "interactive";
+    const hardTimeoutMs = Math.max(1_000, opts.hardTimeoutMs ?? HARD_RPC_WATCHDOG_MS);
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const entry: QueuedRpc = {
+        payload,
+        priority,
+        hardTimeoutMs,
+        cancelled: false,
+        settled: false,
+        resolve,
+        reject,
+        onLateResolve: opts.onLateResolve,
+      };
+      const queue = priority === "interactive" ? this.#interactiveQueue : this.#backgroundQueue;
+      if (opts.softTimeoutMs !== undefined && opts.softTimeoutMs > 0) {
+        entry.softTimer = setTimeout(() => {
+          entry.softTimer = undefined;
+          if (entry.settled) return;
+          entry.cancelled = true;
+          entry.settled = true;
+          const idx = queue.indexOf(entry);
+          if (idx >= 0) queue.splice(idx, 1);
+          reject(new LocalRawRagError("rawrag_caller_budget_exceeded", "本机模型推理超出调用预算。"));
+          this.#notifyDrainedIfIdle();
+        }, Math.max(1, opts.softTimeoutMs));
+        entry.softTimer.unref?.();
+      }
+      queue.push(entry);
+      this.#pumpQueue();
+    });
+  }
+
+  async #ensureLoaded(
+    spec: LocalRawRagPresetSpec,
+    timeoutMs = HARD_LOAD_WATCHDOG_MS,
+    opts: { softTimeoutMs?: number; priority?: RpcPriority } = {},
+  ): Promise<{ dim?: number }> {
     const dir = this.presetDir(spec.id);
     if (!await verifyPresetDir(dir, spec, false)) {
       fail("rawrag_model_unprepared", "本机离线模型尚未准备，请先点击「准备模型」。");
@@ -431,24 +571,39 @@ export class LocalRawRagRuntime {
     if (this.#loadedRole.get(spec.role) === spec.id && this.#child && this.#child.exitCode === null) {
       return { dim: spec.dim };
     }
-    const res = await this.#rpc({ op: "load", role: spec.role, dir, mode: spec.mode }, timeoutMs);
-    this.#loadedRole.set(spec.role, spec.id);
-    return { dim: typeof res.dim === "number" && res.dim > 0 ? res.dim : spec.dim };
+    let inflight = this.#loadInflight.get(spec.role);
+    if (!inflight || inflight.presetId !== spec.id) {
+      const loadPromise = this.#rpc(
+        { op: "load", role: spec.role, dir, mode: spec.mode },
+        { priority: opts.priority ?? "interactive", hardTimeoutMs: Math.max(HARD_LOAD_WATCHDOG_MS, timeoutMs) },
+      ).then((res) => {
+        this.#loadedRole.set(spec.role, spec.id);
+        return { dim: typeof res.dim === "number" && res.dim > 0 ? res.dim : spec.dim };
+      }).finally(() => {
+        if (this.#loadInflight.get(spec.role)?.promise === loadPromise) {
+          this.#loadInflight.delete(spec.role);
+        }
+      });
+      // Prevent unhandled rejection when a soft caller budget aborts waiting while load continues warming.
+      loadPromise.catch(() => {});
+      inflight = { presetId: spec.id, promise: loadPromise };
+      this.#loadInflight.set(spec.role, inflight);
+    }
+    if (opts.softTimeoutMs === undefined) return inflight.promise;
+    return new Promise<{ dim?: number }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new LocalRawRagError("rawrag_caller_budget_exceeded", "本机模型加载超出调用预算。"));
+      }, Math.max(1, opts.softTimeoutMs!));
+      timer.unref?.();
+      inflight!.promise.then(
+        (val) => { clearTimeout(timer); resolve(val); },
+        (err) => { clearTimeout(timer); reject(err); },
+      );
+    });
   }
 
-  async embed(
-    presetId: string,
-    texts: readonly string[],
-    inputType: "query" | "document",
-    opts: { timeoutMs?: number } = {},
-  ): Promise<Float32Array[]> {
-    if (!texts.length) return [];
-    const spec = findLocalRawRagPreset("embedding", presetId);
-    if (!spec) fail("rawrag_unknown_preset", "未知的本机 Embedding 预设。");
-    await this.#ensureLoaded(spec);
-    const res = await this.#rpc({ op: "embed", texts: [...texts], inputType }, opts.timeoutMs ?? 20_000);
-    const rawVecs = res.vectors;
-    if (!Array.isArray(rawVecs) || rawVecs.length !== texts.length) {
+  #normalizeVectors(rawVecs: unknown, expectedCount: number): Float32Array[] {
+    if (!Array.isArray(rawVecs) || rawVecs.length !== expectedCount) {
       fail("rawrag_invalid_vector", "本机 Embedding 返回结果数量不匹配。");
     }
     return rawVecs.map((v) => {
@@ -459,17 +614,84 @@ export class LocalRawRagRuntime {
     });
   }
 
+  async embed(
+    presetId: string,
+    texts: readonly string[],
+    inputType: "query" | "document",
+    opts: {
+      timeoutMs?: number;
+      softTimeoutMs?: number;
+      priority?: RpcPriority;
+      maxLen?: number;
+      onLateVectors?: (vecs: Float32Array[]) => void;
+    } = {},
+  ): Promise<Float32Array[]> {
+    if (!texts.length) return [];
+    const spec = findLocalRawRagPreset("embedding", presetId);
+    if (!spec) fail("rawrag_unknown_preset", "未知的本机 Embedding 预设。");
+    const priority: RpcPriority = opts.priority ?? (inputType === "query" ? "interactive" : "background");
+    const t0 = Date.now();
+    await this.#ensureLoaded(spec, HARD_LOAD_WATCHDOG_MS, {
+      priority,
+      softTimeoutMs: opts.softTimeoutMs,
+    });
+    const remainingSoft = opts.softTimeoutMs !== undefined
+      ? opts.softTimeoutMs - (Date.now() - t0)
+      : undefined;
+    if (remainingSoft !== undefined && remainingSoft <= 0) {
+      fail("rawrag_caller_budget_exceeded", "本机模型推理超出调用预算。");
+    }
+    const payload: Record<string, unknown> = { op: "embed", texts: [...texts], inputType };
+    if (opts.maxLen !== undefined) payload.maxLen = opts.maxLen;
+    const hardTimeoutMs = opts.softTimeoutMs !== undefined
+      ? Math.max(HARD_RPC_WATCHDOG_MS, opts.timeoutMs ?? HARD_RPC_WATCHDOG_MS)
+      : (opts.timeoutMs ?? HARD_RPC_WATCHDOG_MS);
+    const res = await this.#rpc(payload, {
+      priority,
+      hardTimeoutMs,
+      softTimeoutMs: remainingSoft,
+      onLateResolve: opts.onLateVectors
+        ? (msg) => {
+            try {
+              const vecs = this.#normalizeVectors(msg.vectors, texts.length);
+              opts.onLateVectors?.(vecs);
+            } catch {}
+          }
+        : undefined,
+    });
+    return this.#normalizeVectors(res.vectors, texts.length);
+  }
+
   async rerank(
     presetId: string,
     query: string,
     documents: readonly string[],
-    opts: { topN?: number; timeoutMs?: number } = {},
+    opts: { topN?: number; timeoutMs?: number; softTimeoutMs?: number; maxLen?: number } = {},
   ): Promise<RawRagRerankHit[]> {
     if (!documents.length) return [];
     const spec = findLocalRawRagPreset("rerank", presetId);
     if (!spec) fail("rawrag_unknown_preset", "未知的本机 Rerank 预设。");
-    await this.#ensureLoaded(spec);
-    const res = await this.#rpc({ op: "rerank", query, documents: [...documents] }, opts.timeoutMs ?? 25_000);
+    const t0 = Date.now();
+    await this.#ensureLoaded(spec, HARD_LOAD_WATCHDOG_MS, {
+      priority: "interactive",
+      softTimeoutMs: opts.softTimeoutMs,
+    });
+    const remainingSoft = opts.softTimeoutMs !== undefined
+      ? opts.softTimeoutMs - (Date.now() - t0)
+      : undefined;
+    if (remainingSoft !== undefined && remainingSoft <= 0) {
+      fail("rawrag_caller_budget_exceeded", "本机模型推理超出调用预算。");
+    }
+    const payload: Record<string, unknown> = { op: "rerank", query, documents: [...documents] };
+    if (opts.maxLen !== undefined) payload.maxLen = opts.maxLen;
+    const hardTimeoutMs = opts.softTimeoutMs !== undefined
+      ? Math.max(HARD_RPC_WATCHDOG_MS, opts.timeoutMs ?? HARD_RPC_WATCHDOG_MS)
+      : (opts.timeoutMs ?? HARD_RPC_WATCHDOG_MS);
+    const res = await this.#rpc(payload, {
+      priority: "interactive",
+      hardTimeoutMs,
+      softTimeoutMs: remainingSoft,
+    });
     const scores = res.scores;
     if (!Array.isArray(scores) || scores.length !== documents.length) {
       fail("rawrag_invalid_rerank", "本机 Rerank 返回结果数量不匹配。");
@@ -485,6 +707,6 @@ export class LocalRawRagRuntime {
     this.#closed = true;
     this.#life.abort();
     this.#killWorker("close");
-    await this.#rpcQueue.drain().catch(() => {});
+    await this.#drainRpcQueue().catch(() => {});
   }
 }

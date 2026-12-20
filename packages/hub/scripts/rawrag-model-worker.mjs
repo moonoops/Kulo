@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { createRequire } from "node:module";
@@ -7,13 +8,58 @@ import * as ort from "onnxruntime-web/wasm";
 const require = createRequire(import.meta.url);
 const MAX_SEQ_LEN = 512;
 const MAX_QUERY_PAIR_LEN = 128;
+const EMBED_BATCH_SIZE = 8;
+const RERANK_BATCH_SIZE = 4;
 
-function initOrtWasm() {
-  const wasmPath = require.resolve("onnxruntime-web/ort-wasm-simd-threaded.wasm");
+const wasmPath = require.resolve("onnxruntime-web/ort-wasm-simd-threaded.wasm");
+let wasmInitMode = "single";
+
+function resolveWasmThreads() {
+  const envVal = Number(process.env.KULO_RAWRAG_WASM_THREADS);
+  if (Number.isInteger(envVal) && envVal >= 1) return Math.min(16, envVal);
+  const cores = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+  return Math.max(1, Math.min(8, Math.floor((cores || 2) / 2)));
+}
+
+function fallbackSingleThreadOrtWasm() {
+  ort.env.wasm.wasmPaths = undefined;
   ort.env.wasm.wasmBinary = fs.readFileSync(wasmPath);
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.proxy = false;
   ort.env.logLevel = "error";
+  wasmInitMode = "single";
+}
+
+function initOrtWasm() {
+  const threads = resolveWasmThreads();
+  ort.env.wasm.proxy = false;
+  ort.env.logLevel = "error";
+  if (threads > 1) {
+    ort.env.wasm.wasmBinary = undefined;
+    ort.env.wasm.wasmPaths = path.dirname(wasmPath) + "/";
+    ort.env.wasm.numThreads = threads;
+    wasmInitMode = "threaded";
+  } else {
+    fallbackSingleThreadOrtWasm();
+  }
+}
+
+async function createSessionWithFallback(modelBytes) {
+  try {
+    return await ort.InferenceSession.create(modelBytes, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+  } catch (err) {
+    if (wasmInitMode === "threaded" && ort.env.wasm.numThreads > 1) {
+      fallbackSingleThreadOrtWasm();
+      return await ort.InferenceSession.create(modelBytes, {
+        executionProviders: ["wasm"],
+        graphOptimizationLevel: "all",
+      });
+    }
+    throw err;
+  }
 }
 
 function loadUnigramTokenizer(filePath) {
@@ -225,10 +271,7 @@ async function handle(req) {
     const tokPath = path.join(req.dir, "tokenizer.json");
     const tokenizer = loadUnigramTokenizer(tokPath);
     const modelBytes = fs.readFileSync(modelPath);
-    const session = await ort.InferenceSession.create(modelBytes, {
-      executionProviders: ["wasm"],
-      graphOptimizationLevel: "all",
-    });
+    const session = await createSessionWithFallback(modelBytes);
     let dim = 0;
     if (role === "embedding") {
       const seq = [tokenizer.encodeSingle(req.mode === "e5" ? "query: ping" : "ping", 32)];
@@ -251,17 +294,28 @@ async function handle(req) {
     const prefix = slot.mode === "e5" ? (req.inputType === "query" ? "query: " : "passage: ") : "";
     const texts = Array.isArray(req.texts) ? req.texts : [];
     if (!texts.length) return { ok: true, dim: slot.dim, vectors: [] };
-    const vectors = [];
+    const reqMaxLen = Number(req.maxLen);
+    const maxLen = Number.isFinite(reqMaxLen) && reqMaxLen >= 32 ? Math.min(MAX_SEQ_LEN, Math.trunc(reqMaxLen)) : MAX_SEQ_LEN;
+    const encoded = texts.map((t, index) => ({
+      index,
+      seq: slot.tokenizer.encodeSingle(prefix + String(t ?? ""), maxLen),
+    }));
+    if (encoded.length > 1) {
+      encoded.sort((a, b) => a.seq.length - b.seq.length || a.index - b.index);
+    }
+    const vectors = new Array(texts.length);
     let dim = slot.dim;
-    for (let i = 0; i < texts.length; i += 8) {
-      const slice = texts.slice(i, i + 8);
-      const seqs = slice.map((t) => slot.tokenizer.encodeSingle(prefix + String(t ?? "")));
+    for (let i = 0; i < encoded.length; i += EMBED_BATCH_SIZE) {
+      const slice = encoded.slice(i, i + EMBED_BATCH_SIZE);
+      const seqs = slice.map((item) => item.seq);
       const { feeds, batch, seqLen, mask } = buildBatchFeeds(seqs, slot.tokenizer.padId, slot.session.inputNames);
       const outMap = await slot.session.run(feeds);
       const tensor = outMap.sentence_embedding ?? outMap.last_hidden_state ?? outMap[slot.session.outputNames[0]];
       const pooled = meanPoolAndNormalize(tensor, mask, batch, seqLen);
       dim = pooled.dim;
-      vectors.push(...pooled.vectors);
+      for (let b = 0; b < slice.length; b++) {
+        vectors[slice[b].index] = pooled.vectors[b];
+      }
     }
     return { ok: true, dim, vectors };
   }
@@ -272,24 +326,35 @@ async function handle(req) {
     const query = String(req.query ?? "");
     const docs = Array.isArray(req.documents) ? req.documents : [];
     if (!docs.length) return { ok: true, scores: [] };
-    const scores = [];
-    for (let i = 0; i < docs.length; i += 4) {
-      const slice = docs.slice(i, i + 4);
-      const seqs = slice.map((d) => slot.tokenizer.encodePair(query, String(d ?? "")));
+    const reqMaxLen = Number(req.maxLen);
+    const maxLen = Number.isFinite(reqMaxLen) && reqMaxLen >= 64 ? Math.min(MAX_SEQ_LEN, Math.trunc(reqMaxLen)) : MAX_SEQ_LEN;
+    const encoded = docs.map((d, index) => ({
+      index,
+      seq: slot.tokenizer.encodePair(query, String(d ?? ""), maxLen),
+    }));
+    if (encoded.length > 1) {
+      encoded.sort((a, b) => a.seq.length - b.seq.length || a.index - b.index);
+    }
+    const scores = new Array(docs.length);
+    for (let i = 0; i < encoded.length; i += RERANK_BATCH_SIZE) {
+      const slice = encoded.slice(i, i + RERANK_BATCH_SIZE);
+      const seqs = slice.map((item) => item.seq);
       const { feeds, batch } = buildBatchFeeds(seqs, slot.tokenizer.padId, slot.session.inputNames);
       const outMap = await slot.session.run(feeds);
       const tensor = outMap.logits ?? outMap[slot.session.outputNames[0]];
       const cols = tensor.dims.length >= 2 ? tensor.dims[tensor.dims.length - 1] : 1;
       for (let b = 0; b < batch; b++) {
+        let score;
         if (cols === 1) {
-          scores.push(sigmoid(Number(tensor.data[b])));
+          score = sigmoid(Number(tensor.data[b]));
         } else {
           const a = Number(tensor.data[b * cols]);
           const c = Number(tensor.data[b * cols + 1]);
           const max = Math.max(a, c);
           const ea = Math.exp(a - max), ec = Math.exp(c - max);
-          scores.push(ec / (ea + ec));
+          score = ec / (ea + ec);
         }
+        scores[slice[b].index] = score;
       }
     }
     return { ok: true, scores };
