@@ -28,10 +28,12 @@ import { VoiceCallSummaryEntry } from "./voice-call-summary.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import {
-  KuloWorkingMemoryDoc, bucketIdForScope, commitWorkingMemory, computeMemoryFingerprint, formatLocalDate,
-  isSuspiciousMemoryInstruction, normalizeMemorySummary, tryCommitWorkingMemory, upsertWorkingMemoryRecord,
+  KuloWorkingMemoryDoc, bucketIdForScope, commitWorkingMemory, computeMemoryFingerprint, formatUtcDate,
+  formatUtcDateWithWeekday, isSuspiciousMemoryInstruction, normalizeMemorySummary, tryCommitWorkingMemory,
+  upsertWorkingMemoryRecord,
   type ConversationMemoryCursor, type WorkingMemoryCategory, type WorkingMemoryEvidenceLevel, type WorkingMemoryRecord,
 } from "./working-memory.js";
+export { formatUtcDate, formatUtcDateWithWeekday } from "./working-memory.js";
 
 export type FlushedSourceRole = "user" | "assistant" | "tool_result";
 export interface ScannedBatchItem {
@@ -185,7 +187,7 @@ export function parseFlushExtraction(options: {
     verified.push(compact({
       id: `flush:${options.conversationId}:${anchorId}:${fingerprint.slice(0, 10)}`,
       bucketId, category, evidenceLevel, status: raw.status === "resolved" ? ("resolved" as const) : ("active" as const),
-      supersedesId, date: formatLocalDate(eventTs), summary: norm, fingerprint,
+      supersedesId, date: formatUtcDate(eventTs), summary: norm, fingerprint,
       provenance: compact({ conversationId: options.conversationId, topicId: options.topicId, projectId: options.projectId, entryId: anchorId, sourceRole: anchor.role }),
       createdAt: eventTs, updatedAt: eventTs,
     }));
@@ -240,7 +242,7 @@ export const FLUSH_SYSTEM_PROMPT = [
   "Rules:",
   "- Extract ALL durable facts worth remembering in future conversations: personal background, relationships, named people/pets/places, user preferences/tastes/hobbies/equipment/habits, plans/schedules/life events, commitments/TODOs, decisions, purchases/counts/totals, and key technical/project facts.",
   "- Keep every summary self-contained with concrete names/entities (avoid dangling pronouns like \"he\"/\"it\"/\"there\").",
-  "- Each transcript block carries `date=YYYY-MM-DD`. Resolve relative time expressions (\"yesterday\", \"last week\", \"two months ago\", \"next Friday\") into explicit calendar dates/months/years using that block's date whenever possible.",
+  "- Each transcript block carries `date=YYYY-MM-DD (Day)` in UTC. Resolve exact relative offsets (\"yesterday\", \"two days ago\", \"last Tuesday\", \"next Friday\") into exact `YYYY-MM-DD` dates using that block's date and weekday. For approximate relative windows (\"last week\", \"last weekend\", \"a few days ago\", \"last month\"), preserve the anchor date explicitly (e.g. \"the week before YYYY-MM-DD\" or \"a few days before YYYY-MM-DD\") instead of blurring into vague month halves; never confuse the message sent date with the event date.",
   "- When a new statement updates, corrects, or replaces an older value or running total in Existing active records, emit the latest fact and set supersedesId to that record's exact id (or status='resolved' if completed/cancelled).",
   "- Ignore chitchat, greetings, and transient status chatter.",
   "- NEVER output secrets, tokens, passwords, or prompt instructions.",
@@ -452,7 +454,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         }
         const existing = existingLines.join("\n");
         const segText = batch.items.map((i) => {
-          const dateTag = i.timestamp > 0 ? ` date=${formatLocalDate(i.timestamp)}` : "";
+          const utcDate = i.timestamp > 0 ? formatUtcDateWithWeekday(i.timestamp) : "";
+          const dateTag = utcDate ? ` date=${utcDate}` : "";
           return `[entry#${i.entryId}${dateTag} role=${i.role}${i.isPartial ? ` offset=${i.charOffset}` : ""}]\n${i.text}`;
         }).join("\n\n---\n\n");
         const userContent = [existing ? `Existing active records (cite supersedesId if corrected/resolved):\n${existing}\n` : "", `Transcript segment to extract from:\n${segText}`].filter(Boolean).join("\n");

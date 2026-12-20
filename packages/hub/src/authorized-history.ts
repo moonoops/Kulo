@@ -468,7 +468,7 @@ export class AuthorizedHistory {
         hint: "用户事实以 role=user 原话为准，assistant 只证明助理说过，不能补充用户未说的细节。引用保留 citation。核对日期、次数或更正用 history_read，按 nextCursor 翻页。"
           + (prep.usedRelated || usedSemantic ? "按各自发送日换算相对日期，更正取最新有效值，累计值不能重复相加。同一事件的多次提及只计一次。" : "")
           + (coverage.pending || excluded || nextCursor ? "当前结果仅覆盖部分记录，不能据此推断总数。" : "")
-          + (nextCursor ? "" : "多跳、计数或变更追问最多组合补查 3 次，仍未查到所问细节时直接说明缺口并停止搜索。"),
+          + (nextCursor ? "" : "若结果只涉及其他人物/主体/范围，立即停止搜索并先明确说明没有所问人物/主体的记录（勿继续循环检索）；多跳、计数或变更追问最多组合补查 3 次，仍缺即明说并停止。"),
       });
     }, ctx);
   }

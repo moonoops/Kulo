@@ -85,9 +85,23 @@ export function normalizeMemorySummary(raw: string): string {
   return flat.slice(0, end);
 }
 
+const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
 export function formatLocalDate(ts = Date.now()) {
   const d = new Date(ts);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+export function formatUtcDate(ts = Date.now()): string {
+  if (!Number.isFinite(ts) || ts <= 0 || ts >= 8.64e15) return "";
+  const d = new Date(ts);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+}
+
+export function formatUtcDateWithWeekday(ts = Date.now()): string {
+  const dateStr = formatUtcDate(ts);
+  if (!dateStr) return "";
+  return `${dateStr} (${UTC_WEEKDAYS[new Date(ts).getUTCDay()]!})`;
 }
 
 export const computeMemoryFingerprint = (cat: WorkingMemoryCategory, summary: string) =>

@@ -85,17 +85,29 @@ export function formatMemoryForRerank(hit: {
   });
 }
 
+export interface DiversifyByGroupOptions<T> {
+  maxPerGroup: number;
+  limit: number;
+  /** Optional score-gated cap bypass allowing high-confidence dominant-group hits up to `maxHighPerGroup`. */
+  maxHighPerGroup?: number;
+  isHighScore?: (item: T) => boolean;
+}
+
 /**
  * Lossless per-group diversity filter: accepts at most `maxPerGroup` items per defined group key
- * on the primary pass, then backfills any remaining slots up to `limit` from overflow in exact ranked order.
+ * (or `maxHighPerGroup` when `isHighScore(item)` holds) on the primary pass, then backfills any
+ * remaining slots up to `limit` from overflow in exact ranked order.
  */
 export function diversifyByGroup<T>(
   items: readonly T[],
   getGroupKey: (item: T) => string | number | undefined,
-  opts: { maxPerGroup: number; limit: number },
+  opts: DiversifyByGroupOptions<T>,
 ): T[] {
   if (!items.length || opts.limit <= 0) return [];
-  const cap = Number.isFinite(opts.maxPerGroup) ? Math.max(1, Math.trunc(opts.maxPerGroup)) : items.length;
+  const baseCap = Number.isFinite(opts.maxPerGroup) ? Math.max(1, Math.trunc(opts.maxPerGroup)) : items.length;
+  const highCap = opts.isHighScore && opts.maxHighPerGroup !== undefined && Number.isFinite(opts.maxHighPerGroup)
+    ? Math.max(baseCap, Math.trunc(opts.maxHighPerGroup))
+    : baseCap;
   const primary: T[] = [];
   const overflow: T[] = [];
   const counts = new Map<string | number, number>();
@@ -103,7 +115,8 @@ export function diversifyByGroup<T>(
     const key = getGroupKey(item);
     if (key !== undefined) {
       const cnt = counts.get(key) ?? 0;
-      if (cnt >= cap) {
+      const itemCap = highCap > baseCap && opts.isHighScore!(item) ? highCap : baseCap;
+      if (cnt >= itemCap) {
         overflow.push(item);
         continue;
       }
@@ -122,7 +135,8 @@ const EVIDENCE_SEMANTIC_FLOOR = 0.06;
 
 /**
  * Fuses cross-encoder rerank scores with normalized RRF scores (`0.78 * rerank + 0.22 * rrfNorm`).
- * - `"search"` mode never guillotines semantic candidates, applies optional lossless per-group diversity, and fills up to `opts.limit`.
+ * - `"search"` mode never guillotines semantic candidates, applies optional lossless (and score-gated)
+ *   per-group diversity, and fills up to `opts.limit`.
  * - `"evidence"` mode applies a light `0.06` floor to semantic-only hits to keep auto-recall high-precision.
  */
 export function fuseRerankAndRrf<T>(
@@ -133,6 +147,9 @@ export function fuseRerankAndRrf<T>(
     limit: number;
     getGroupKey?: (item: T) => string | number | undefined;
     maxPerGroup?: number;
+    maxHighPerGroup?: number;
+    highScoreFloor?: number;
+    highScoreMaxDrop?: number;
   },
 ): T[] {
   if (!merged.length || opts.limit <= 0) return [];
@@ -145,7 +162,7 @@ export function fuseRerankAndRrf<T>(
   const rerankDenom = maxRerank > 1 ? maxRerank : 1;
 
   const seen = new Set<number>();
-  const scored: Array<{ entry: RerankFusionEntry<T>; combined: number; rawScore: number; idx: number }> = [];
+  const scored: Array<{ entry: RerankFusionEntry<T>; combined: number; rawScore: number; normScore: number; idx: number }> = [];
   for (const r of reranked) {
     if (seen.has(r.index)) continue;
     const entry = merged[r.index];
@@ -156,7 +173,7 @@ export function fuseRerankAndRrf<T>(
     if (opts.mode === "evidence" && !entry.hasFts && normScore < EVIDENCE_SEMANTIC_FLOOR) continue;
     const rrfNorm = entry.rrf / rrfDenom;
     const combined = 0.78 * normScore + 0.22 * rrfNorm;
-    scored.push({ entry, combined, rawScore, idx: r.index });
+    scored.push({ entry, combined, rawScore, normScore, idx: r.index });
   }
 
   scored.sort((a, b) =>
@@ -167,16 +184,31 @@ export function fuseRerankAndRrf<T>(
     || a.idx - b.idx,
   );
 
-  const ranked = scored.map((s) => s.entry.item);
+  const rankedEntries: Array<{ item: T; normScore: number }> = scored.map((s) => ({
+    item: s.entry.item,
+    normScore: s.normScore,
+  }));
   if (opts.mode === "search") {
     for (let i = 0; i < merged.length; i++) {
-      if (!seen.has(i)) ranked.push(merged[i]!.item);
+      if (!seen.has(i)) rankedEntries.push({ item: merged[i]!.item, normScore: 0 });
     }
     if (opts.getGroupKey && opts.maxPerGroup && opts.maxPerGroup >= 1) {
-      return diversifyByGroup(ranked, opts.getGroupKey, { maxPerGroup: opts.maxPerGroup, limit: opts.limit });
+      const highCap = opts.maxHighPerGroup ?? opts.maxPerGroup;
+      const minHigh = opts.highScoreFloor ?? 0.5;
+      const maxDrop = opts.highScoreMaxDrop ?? 0.15;
+      let topNorm = 0;
+      for (const s of scored) if (s.normScore > topNorm) topNorm = s.normScore;
+      const threshold = Math.max(minHigh, topNorm - maxDrop);
+      return diversifyByGroup(rankedEntries, (r) => opts.getGroupKey!(r.item), {
+        maxPerGroup: opts.maxPerGroup,
+        limit: opts.limit,
+        ...(highCap > opts.maxPerGroup && topNorm >= minHigh
+          ? { maxHighPerGroup: highCap, isHighScore: (r) => r.normScore >= threshold }
+          : {}),
+      }).map((r) => r.item);
     }
   }
-  return ranked.slice(0, opts.limit);
+  return rankedEntries.slice(0, opts.limit).map((r) => r.item);
 }
 
 /**

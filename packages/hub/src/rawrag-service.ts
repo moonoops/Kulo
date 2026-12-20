@@ -640,7 +640,7 @@ export class RawRagService {
         const fused = fuseRerankAndRrf(merged, reranked, {
           mode: input.mode,
           limit: input.limit,
-          ...(postMaxPerGroup ? { getGroupKey: (item) => item.cid, maxPerGroup: postMaxPerGroup } : {}),
+          ...(postMaxPerGroup ? { getGroupKey: (item) => item.cid, maxPerGroup: postMaxPerGroup, maxHighPerGroup: 3 } : {}),
         });
         return fused.map((item) => ({
           cid: item.cid, eid: item.eid, first_id: item.first_id, last_id: item.last_id,

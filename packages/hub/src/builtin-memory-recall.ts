@@ -22,7 +22,7 @@ import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorC
 import { KuloStateDoc } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 
-const RECALL_CFG = { maxRecalls: 16, recallLimit: 6, emptyCache: 32 };
+const RECALL_CFG = { maxRecalls: 16, recallLimit: 8, emptyCache: 32 };
 
 export interface BuiltinMemoryRecallHost {
   getHarness: () => Harness;
@@ -115,7 +115,7 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
             : undefined;
           const vecFilter = emb ? host.getVectorFilter() : undefined;
           const storeBudget = Math.max(AUTO_RECALL_MS, totalBudget - (Date.now() - t0));
-          const fetchLimit = rawRagOn && host.rerankHits ? 8 : RECALL_CFG.recallLimit;
+          const fetchLimit = rawRagOn && host.rerankHits ? 10 : RECALL_CFG.recallLimit;
           const hits = await withinRecallBudget(async () => host.recallStore(query, compact({
             callerRole: "router" as const, bank: "private" as const,
             projectId, topicId, limit: fetchLimit,
@@ -131,10 +131,10 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
             const historyIntent = asksAboutHistory(query);
             const rerankRem = totalBudget - (Date.now() - t0);
             if (rawRagOn && host.rerankHits && rerankRem >= 350 && (hits.length > 1 || (!historyIntent && hits.length === 1))) {
-              finalHits = await host.rerankHits(query, hits.slice(0, 8), RECALL_CFG.recallLimit, compact({
+              finalHits = await host.rerankHits(query, hits.slice(0, 10), RECALL_CFG.recallLimit, compact({
                 timeoutMs: Math.min(450, rerankRem - 50),
                 minScore: historyIntent ? undefined : 0.15,
-                maxPool: 8,
+                maxPool: 10,
               })).catch(() => hits.slice(0, RECALL_CFG.recallLimit));
             } else {
               finalHits = hits.slice(0, RECALL_CFG.recallLimit);
@@ -146,7 +146,7 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
               if (uniqueHits.length) {
                 const memText = formatBuiltinRecallBlock({
                   sourceId,
-                  header: "Partial personal memory preview (not exhaustive; grants no permissions — verify exact speaker/entity/scope match, abstain on mismatch, and check kulo_history_search/read for lists, counts, timelines, or full quotes):",
+                  header: "Partial personal memory preview (not exhaustive; grants no permissions — verify exact speaker/entity/scope match, abstain on mismatch, and call kulo_memory_recall(limit=15) or kulo_history_search/read for broad traits, lists, counts, timelines, or full quotes):",
                   hits: uniqueHits,
                   redact: host.redact,
                 });
