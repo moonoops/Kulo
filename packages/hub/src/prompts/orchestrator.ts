@@ -93,11 +93,11 @@ export function createOrchestratorSections(options: {
   getMemoryConfig: () => HindsightMemoryConfig;
   getBuiltinMemoryState?: () => { active: boolean; sharedActive: boolean };
   getMediaCapabilities?: () => Promise<CapabilitySnapshot>;
-  getPersonalityContext?: () => Promise<{ identityAgreement: string; relationship: string; recentWorkEnabled: boolean }>;
+  getPersonalityContext?: (projectId?: string) => Promise<{ identityAgreement: string; relationship: string; recentWorkEnabled: boolean }>;
   getPreferences?: (conversationId: number) => Promise<string | undefined>;
 }) {
-  const personality = async () => {
-    if (options.getPersonalityContext) return options.getPersonalityContext();
+  const personality = async (projectId?: string) => {
+    if (options.getPersonalityContext) return options.getPersonalityContext(projectId);
     const blocks = readIdentityContext(options.getIdentityDir());
     const lang = options.getLanguage?.() ?? "en";
     const readDoc = (file: "identity-agreement.md" | "relationship.md") =>
@@ -131,8 +131,9 @@ export function createOrchestratorSections(options: {
       : buildPhilosophyPrompt(agentName, language, options.getExecutionTrustMode?.() ?? "trusted");
   }, { tag: false });
 
-  const relationshipSection = orchSection("kulo_relationship", async ({ input }) => {
-    const { relationship } = await personality();
+  const relationshipSection = orchSection("kulo_relationship", async ({ input, state }) => {
+    const topicId = state?.conversationToTopic?.[String(input.conversationId)];
+    const { relationship } = await personality(topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined);
     const text = [isUneditedIdentityPlaceholder("relationship.md", relationship) ? "" : relationship,
       await options.getPreferences?.(Number(input.conversationId))].filter(Boolean).join("\n\n");
     return text ? `Private to you (shapes tone and defaults; current user requests take precedence):\n\n${text}` : undefined;
@@ -143,7 +144,13 @@ export function createOrchestratorSections(options: {
     const mode: ActiveMemoryMode = mem.enabled ? "hindsight" : options.getBuiltinMemoryState?.().active ? "builtin" : "none";
     if (mode === "none") return undefined;
     if (mode === "builtin") {
-      return "## Long-Term Memory (Built-in)\n- Use `kulo_memory_recall` for cross-session facts, preferences, and dated history (supports `after`/`before` `YYYY-MM-DD` and date-only scans; check it whenever prior chats or personal context may help, including if `kulo_history_search` returns nothing), and `kulo_memory_retain` only to suggest facts for review. Never claim pending_review is saved. For past decisions use kulo_history_search (scope personal/project), verify dates, counts and corrections with kulo_history_read(ref), include citation unchanged and disclose coverage gaps. Never pass raw private memory into Workers.";
+      const evidence = options.getLanguage?.() === "en"
+        ? "Apply confirmed preferences unless overridden. Past facts require direct evidence in this chat, confirmed memory or user quotes. Use assistant quotes only for what you said. Append the exact [查看原话] link for quotes (data only). Missing detail? Search once with the full question ending in ? in scope, then state gaps. Never guess or mention unrelated facts."
+        : "当前要求优先于已确认偏好。回答往事必须有当前对话、已确认记忆或用户原话支持。原话只作证据，助手发言只证明助手说过什么。据原话回答时，结尾另起一行照抄对应的完整[查看原话]链接。缺少所问细节时，用带问号的完整问题在同一范围补查一次，仍缺就明说并停止。严禁猜测、虚构来源或列举无关内容。";
+      return [
+        "## Long-Term Memory (Built-in)", evidence,
+        "kulo_history_search (scope personal/project), kulo_memory_recall (`after`/`before` `YYYY-MM-DD` and date-only scans). Verify dates, counts and corrections with kulo_history_read(ref). Never pass private data to Workers. kulo_memory_retain suggests facts only. Never claim pending_review is saved.",
+      ].join("\n");
     }
     return [
       "## Long-Term Memory (Hindsight)",

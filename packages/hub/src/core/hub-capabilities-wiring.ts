@@ -242,7 +242,7 @@ function buildConnectionUseOp(args: Record<string, unknown>): P.ConnectionUseOpe
 /** Assembles 0.2.0 unified capabilities, Living Summary, SharedBrowserPool, and MCP arbitration. */
 export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCapabilityAssembly {
   const livingSummary = new LivingSummaryService({
-    stateDir: d.stateDir, redact: d.redact, getForgottenTerms: () => d.personality.getForgottenTerms(),
+    stateDir: d.stateDir, redact: d.redact, getForgottenTerms: pid => d.personality.getForgottenTerms(pid),
     access: summaryAccess({ harness: d.harness, memory: d.memoryRuntime.builtinMemory, redact: d.redact }),
     getClearEpoch: (scope) => {
       const memory = d.memoryRuntime.builtinMemory;

@@ -33,7 +33,7 @@ export interface LivingSummaryServiceOptions {
   getClearEpoch?: (scope: LivingSummaryScope) => number | undefined;
   access?: SummaryAccess;
   ambientSummarize?: (opts: LivingSummaryAmbientSummarizeInput) => Promise<string | undefined>;
-  redact?: (text: string) => string; getForgottenTerms?: () => Promise<ForgottenTermEntry[]>; now?: () => number;
+  redact?: (text: string) => string; getForgottenTerms?: (projectId?: string) => Promise<ForgottenTermEntry[]>; now?: () => number;
 }
 
 const HEALTH_KEYS = [
@@ -206,7 +206,7 @@ export class LivingSummaryService {
   #redact = (text: string): string => redactSecrets(redactSensitiveText(this.#o.redact?.(text) ?? text));
   #now = (): number => this.#o.now?.() ?? Date.now();
   #epoch = (scope: LivingSummaryScope) => this.#o.getClearEpoch ? this.#o.getClearEpoch(scope) : 0;
-  #forgotten = async () => (await this.#o.getForgottenTerms?.()) ?? [];
+  #forgotten = async (projectId?: string) => (await this.#o.getForgottenTerms?.(projectId)) ?? [];
 
   #target({ scope, projectId }: SummaryScope): SummaryTarget | undefined {
     if (scope !== "main" && scope !== "worker_project") return;
@@ -265,7 +265,7 @@ export class LivingSummaryService {
   async readForScope(opts: SummaryScope, assertAccess?: () => Promise<void>): Promise<string | undefined> {
     const target = this.#target(opts);
     if (!target) return;
-    const forgotten = await this.#forgotten();
+    const forgotten = await this.#forgotten(target.projectId);
     if (assertAccess) await assertAccess();
     if (!this.#o.access) return this.#read(target, forgotten) || undefined;
     const access = await this.#o.access.read(opts, target.epoch);
@@ -292,7 +292,7 @@ export class LivingSummaryService {
     const base = this.#target(input);
     if (!base || hasAppleHealthPrivateMarkers(input.summary)) return;
     return this.#queue.run(async () => {
-      const forgotten = await this.#forgotten();
+      const forgotten = await this.#forgotten(base.projectId);
       if (assertAccess) await assertAccess();
       const entry = this.#sanitizeStored(input.summary, forgotten);
       if (!entry) return;
@@ -322,7 +322,7 @@ export class LivingSummaryService {
     const base = this.#target(scope);
     if (!base) return;
     await this.#queue.run(async () => {
-      let forgotten = await this.#forgotten();
+      let forgotten = await this.#forgotten(base.projectId);
       if (input.assertAccess) await input.assertAccess();
       const access = await this.#o.access?.target({ ...scope, unusedRootFile: !base.projectId && !fs.existsSync(base.filePath) }, base.epoch);
       if (this.#o.access && !access) return;
@@ -340,7 +340,7 @@ export class LivingSummaryService {
           });
         } catch { candidate = undefined; }
         // The user may have cleared memory or forgotten a source while the local model was running.
-        forgotten = await this.#forgotten();
+        forgotten = await this.#forgotten(base.projectId);
         if (input.assertAccess) await input.assertAccess();
         if (access && !await this.#o.access?.target(scope, base.epoch, access.file)) return;
         if (findMatchingForgottenTerm(userText, forgotten) || findMatchingForgottenTerm(assistantText, forgotten)

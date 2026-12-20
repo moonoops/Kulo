@@ -104,7 +104,7 @@ export interface MainBrainMemoryBridgeDeps {
   harness: Pick<Harness, "snapshot">;
   getEffectiveConfig: () => HindsightMemoryConfig;
   builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">;
-  getForgottenTerms: () => Promise<ForgottenTermEntry[]>;
+  getForgottenTerms: (projectId?: string) => Promise<ForgottenTermEntry[]>;
   history: Pick<KuloConversationHistory, "search">;
   authorizedHistory?: Pick<BuiltinMemoryService["history"], "search" | "read">;
 }
@@ -160,7 +160,7 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
       const caller = await resolveMainBrainMemoryCaller(d.harness, r);
       let recallMeta: { totalMatched: number; truncated: boolean } | undefined;
       const hits = await bm.recallForTool(compact({
-        caller, bank: "private" as const, query: r.query, scope: r.scope, limit, afterMs: r.afterMs, beforeMs: r.beforeMs,
+        caller, bank: "private" as const, query: r.query, scope: r.scope, limit, afterMs: r.afterMs, beforeMs: r.beforeMs, includeDefaults: true,
         onRecallMeta: (m: { totalMatched: number; truncated: boolean }) => { recallMeta = m; },
       }), BG);
       const truncated = Boolean(recallMeta?.truncated);
@@ -185,9 +185,10 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
       const cfg = d.getEffectiveConfig();
       if (cfg.enabled) {
         const title = r.content.split(/\r?\n/, 1)[0]?.trim().slice(0, 80) || "个人记忆";
-        const hit = findMatchingForgottenTerm(`${title}\n${r.content}`, await d.getForgottenTerms());
+        const caller = await resolveHindsightCaller(r);
+        const hit = findMatchingForgottenTerm(`${title}\n${r.content}`, await d.getForgottenTerms(caller.projectId));
         if (hit) return { engine: "hindsight", isError: true, text: `拒绝写入私有记忆：命中已遗忘词条「${hit.term}」。` };
-        return runHs("hindsight_retain", { title, content: r.content }, cfg, await resolveHindsightCaller(r));
+        return runHs("hindsight_retain", { title, content: r.content }, cfg, caller);
       }
       if (!bm.isEffectiveActive()) return memOff;
       const caller = await resolveMainBrainMemoryCaller(d.harness, r);

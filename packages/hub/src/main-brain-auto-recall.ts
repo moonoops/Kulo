@@ -14,6 +14,7 @@ import { isChitchatRecallQuery, type BuiltinMemoryRecallHit } from "./builtin-me
 import { executeHindsightTool, isSafeMemoryText, type MemoryCallerContext } from "./hindsight.js";
 import { resolveMainBrainHindsightCaller, resolveMainBrainMemoryCaller } from "./main-brain-memory-bridge.js";
 import { PersonalityDoc, findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
+import { forgottenForScope } from "./personality-doc.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 
 import { AUTO_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
@@ -60,7 +61,9 @@ export interface HindsightAutoRecallHit {
 }
 export interface MainBrainAutoRecallDeps {
   harness: Pick<Harness, "snapshot" | "conversation">;
-  builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool">;
+  builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool"> & {
+    history?: Pick<BuiltinMemoryService["history"], "evidence">;
+  };
   getEffectiveConfig?: () => HindsightMemoryConfig;
   redact?: (t: string) => string;
   timeoutMs?: number;
@@ -327,6 +330,10 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
     const extracted = await extractTurnQuery(input);
     if (!extracted || expired()) return undefined;
     const { cid, key, query } = extracted;
+    const evidence = input.inputEntryIds.length === 1
+      ? await bm.history?.evidence(cid, input.inputEntryIds[0]!, query, expired, BG) : undefined;
+    if (expired() || !bm.isEffectiveActive()) return undefined;
+    if (evidence) return evidence;
     const caller = await resolveMainBrainMemoryCaller(d.harness, input);
     const hits = await bm.recallForTool({ caller, bank: "private", query, limit: MAIN_BRAIN_AUTO_RECALL.fetch }, BG);
     const seen = new Set((recent.get(cid) ?? []).filter((t) => t.key !== key).flatMap((t) => t.ids));
@@ -355,7 +362,7 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
       caller,
       query,
       redact,
-      forgottenTerms: personalityDoc?.forgottenTerms ?? [],
+      forgottenTerms: forgottenForScope(personalityDoc, caller.projectId),
       timeoutOverrideMs: remainingMs,
     });
     if (!hits?.length || expired() || !d.getEffectiveConfig?.().enabled) return undefined;

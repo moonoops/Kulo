@@ -421,7 +421,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     handleExternalAgentPermission: (inp, src, ctx) => C.handleExternalAgentPermission(h(), inp, src, ctx),
     askUserForTicket: (p, src, ctx) => C.askUserForTicket(h(), p, src, ctx),
     applyStagedChangesFromTool: (p, src, ctx) => hr().stagedApply.applyStagedChangesFromTool(p, src, ctx),
-    getForgottenTerms: () => h().personality.getForgottenTerms(),
+    getForgottenTerms: (pid, source) => h().personality.getForgottenTerms(pid, source),
     forgetMemory: (term, reason, caller, signal) => executeMemoryForget({
       term, reason, caller, signal,
       host: {
@@ -441,7 +441,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), getIdentityDir: liveIdDir, getMemoryConfig: liveMem,
     getBuiltinMemoryState: () => ({ active: bm().isEffectiveActive(), sharedActive: bm().isSharedEffectiveActive() }),
     getMediaCapabilities: () => gh()?.capabilities.snapshot() ?? Promise.resolve(EMPTY_MEDIA),
-    getPersonalityContext: () => h().personality.context(),
+    getPersonalityContext: pid => h().personality.context(pid),
     getPreferences: conversationId => preferenceMarkdown({ harness: h().harness, memory: bm(), redact }, { conversationId }),
   });
   allSections.push(section("kulo_voice_facts", ({ conversationId }, ctx) =>

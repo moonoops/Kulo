@@ -2,6 +2,9 @@ import path from "node:path";
 import type * as P from "@kulo/protocol";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { denied, signature, type AuthorizedText, type HistorySourceAccess } from "./authorized-history-access.js";
+import { tokenizeForMemoryFts } from "./builtin-memory-store.js";
+import type { HistoryQuery } from "./history-relevance.js";
+import { rankHistory, type HistoryFragment } from "./history-ranking.js";
 
 const schema = `
 CREATE TABLE IF NOT EXISTS positions(
@@ -15,6 +18,12 @@ CREATE TABLE IF NOT EXISTS fragments(
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(normalized, content='fragments', content_rowid='id', tokenize='trigram');
 INSERT INTO words(words,rank) VALUES('secure-delete',1);
+-- Contentless deletes only leave tombstones, even in FTS secure-delete mode.
+CREATE VIRTUAL TABLE IF NOT EXISTS lexemes USING fts5(terms,detail=none,tokenize="unicode61 tokenchars '_'");
+INSERT INTO lexemes(lexemes,rank) VALUES('secure-delete',1);
+CREATE TRIGGER IF NOT EXISTS remove_lexemes AFTER DELETE ON fragments BEGIN
+  DELETE FROM lexemes WHERE rowid=old.id;
+END;
 CREATE TRIGGER IF NOT EXISTS ins AFTER INSERT ON fragments BEGIN
   INSERT INTO words(rowid,normalized) VALUES(new.id,new.normalized);
 END;
@@ -35,18 +44,38 @@ export type HistoryCandidate = {
 };
 export type HistoryLink = HistoryCandidate & { caller: number; scope: P.MemoryHistoryScope; offset: number; policy: string };
 export const normalizeHistory = (t: string) => t.normalize("NFKC").toLowerCase();
+// Skip other projects' posting lists early. This hint is never an access grant.
+const partition = (project?: string | null) => "scope" + signature(project ?? null).slice(0, 16);
+const lexemes = (normalized: string, bucket: string) => bucket + " " + tokenizeForMemoryFts(normalized, 1024).join(" ");
 
 /** Disposable FTS cache. Durable permissions and the original messages always win. */
 export class AuthorizedHistoryIndex {
   #db: SqliteDb;
+  #backfill = 0;
 
   constructor(dir: string) {
     this.#db = new SqliteDb({
       filePath: path.join(dir, "authorized-history.sqlite"), secureDelete: true,
-      onOpen: db => db.exec(schema),
+      onOpen: db => {
+        db.exec(schema);
+        if (db.prepare("PRAGMA user_version").get()?.user_version === 1) this.#backfill = -1;
+      },
     });
   }
   close() { this.#db.close(); }
+  /** Upgrade old caches in bounded idle pages, retaining previously issued citations. */
+  backfill() {
+    if (this.#backfill < 0) return false;
+    const rows = this.#db.prepare("SELECT id,project,normalized FROM fragments WHERE id>? ORDER BY id LIMIT 128")
+      .all(this.#backfill) as { id: number; project: string | null; normalized: string }[];
+    this.#db.transaction(db => {
+      const add = db.prepare("INSERT OR REPLACE INTO lexemes(rowid,terms) VALUES(?,?)");
+      for (const row of rows) add.run(row.id, lexemes(row.normalized, partition(row.project)));
+      if (rows.length < 128) db.exec("PRAGMA user_version = 1");
+    });
+    this.#backfill = rows.length < 128 ? -1 : rows.at(-1)!.id;
+    return this.#backfill >= 0;
+  }
   positions() {
     return new Map((this.#db.prepare("SELECT * FROM positions").all() as HistoryPosition[]).map(p => [p.cid, p]));
   }
@@ -59,6 +88,9 @@ export class AuthorizedHistoryIndex {
       const links = db.prepare("DELETE FROM links WHERE caller=?");
       for (const p of stale) { links.run(p.cid); drop.run(p.cid); }
     });
+    // FTS secure-delete purges live terms but unused bytes in an index page
+    // can retain a removed term. Repack only on revocation, never on lookup.
+    this.#db.exec("VACUUM");
     // Never report completed cleanup while an old WAL still holds removed fragments.
     if (this.#db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy !== 0) throw new Error("History index busy");
   }
@@ -70,17 +102,67 @@ export class AuthorizedHistoryIndex {
         .run(cid, source.version, last);
       const add = db.prepare(`INSERT OR IGNORE INTO fragments
         (cid,eid,project,role,created,first_id,last_id,digest,offset,normalized) VALUES(?,?,?,?,?,?,?,?,?,?)`);
+      const index = db.prepare("INSERT INTO lexemes(rowid,terms) VALUES(?,?)");
+      const bucket = partition(source.topic.projectId);
       for (const item of items) {
         const digest = signature(item);
         // Every valid phrase (<=256 code units) fits in at least one window.
         for (let offset = 0; offset < item.text.length; offset += 768) {
           const end = offset + 1024;
-          add.run(cid, item.id, source.topic.projectId ?? null, item.role, item.createdAt,
-            item.start, item.end, digest, offset, normalizeHistory(item.text.slice(offset, end)));
+          const text = normalizeHistory(item.text.slice(offset, end));
+          const { changes, lastInsertRowid } = add.run(cid, item.id, source.topic.projectId ?? null, item.role, item.createdAt,
+            item.start, item.end, digest, offset, text);
+          if (changes) index.run(lastInsertRowid, lexemes(text, bucket));
           if (end >= item.text.length) break;
         }
       }
     });
+  }
+  related(sources: readonly HistorySourceAccess[], query: HistoryQuery, limit: number, excluded: ReadonlySet<number>,
+    search?: Pick<P.MemoryHistorySearch, "after" | "before">) {
+    if (!sources.length) return [];
+    this.#select(sources);
+    // Only score messages from currently visible sources. Do not rank by global
+    // FTS statistics, which depend on unrelated projects.
+    // Fetch a bounded set per concept, then score each fragment against ALL
+    // concepts. An older match may have made the cut only via its rarest term.
+    const bucket = partition(sources[0]!.topic.projectId);
+    const filters = [
+      query.reply ? "" : " AND f.role='user'",
+      search?.after != null ? " AND f.created>=?" : "",
+      search?.before != null ? " AND f.created<?" : "",
+    ].join("");
+    const bounds = [search?.after, search?.before].filter((value): value is number => value != null);
+    const votes = query.expressions.map(() => `SELECT id FROM (
+      SELECT lexemes.rowid AS id FROM lexemes JOIN fragments f ON f.id=lexemes.rowid
+      JOIN selected s ON s.cid=f.cid JOIN positions p ON p.cid=s.cid AND p.version=s.version
+      WHERE lexemes MATCH ? AND f.eid NOT IN omitted${filters}
+      ORDER BY lexemes.rowid DESC LIMIT 128)`).join(" UNION ");
+    const rows = this.#db.prepare(`WITH omitted AS (SELECT value FROM json_each(?)), votes AS (${votes})
+      SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,s.version,f.created,f.offset,f.normalized,f.role
+      FROM votes o JOIN fragments f ON f.id=o.id JOIN selected s ON s.cid=f.cid`)
+      .all(JSON.stringify([...excluded]), ...query.expressions.flatMap(expr => [bucket + " AND (" + expr + ")", ...bounds])) as HistoryFragment[];
+    const candidates = rankHistory(rows, query, limit, !!search);
+    // A short correction often omits the subject entirely. Look only at the
+    // immediately following user message of this same topic. The reader must
+    // authorize each candidate again, even if it came from this lookup.
+    const following = this.#db.prepare(`SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,s.version,f.normalized,f.created,f.role,f.offset
+      FROM fragments f JOIN selected s ON s.cid=f.cid JOIN positions p ON p.cid=s.cid AND p.version=s.version
+      WHERE f.cid=? AND f.eid>? AND f.offset=0 AND f.role='user' ORDER BY f.eid LIMIT 1`);
+    const hits: (HistoryCandidate & { position: number })[] = [];
+    const seen = new Set<number>();
+    for (const candidate of candidates) {
+      const next = following.get(candidate.cid, candidate.eid) as HistoryFragment | undefined;
+      if (next && !seen.has(next.eid) && !excluded.has(next.eid)
+        && next.created >= (search?.after ?? 0) && next.created < (search?.before ?? Infinity)
+        && /^(?:(?:更正|不对|后来|最终|最后|还是|现在|临时|时间|地点|已经|又)[，,：: ]*){0,3}(?:改[为到在成用]|换[为到成]|取消了|推迟到|调整为|延期到|instead\b|actually\b)/iu.test(next.normalized)) {
+        hits.push({ ...next, position: 0 });
+        seen.add(next.eid);
+      }
+      if (!seen.has(candidate.eid)) hits.push(candidate);
+      seen.add(candidate.eid);
+    }
+    return hits.slice(0, limit);
   }
   #select(sources: readonly HistorySourceAccess[]) {
     this.#db.transaction(db => {
@@ -109,11 +191,13 @@ export class AuthorizedHistoryIndex {
     }
     if (input.after !== undefined) { where.push("f.created>=?"); params.push(input.after); }
     if (input.before !== undefined) { where.push("f.created<?"); params.push(input.before); }
+    // Preserve the assistant transcript for "what did you say?" but don't
+    // let a newer paraphrase push the user's original off the first page.
     return this.#db.prepare(`SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,s.version
       FROM selected s JOIN positions p USING(cid,version) JOIN fragments f ON f.cid=p.cid
       ${trigram ? "JOIN words ON words.rowid=f.id" : ""}
       WHERE ${where.join(" AND ")} GROUP BY f.cid,f.eid
-      ORDER BY f.created DESC, f.eid DESC, f.cid DESC LIMIT ? OFFSET ?`).all(...params, count, offset) as HistoryCandidate[];
+      ORDER BY (f.role='user') DESC, f.created DESC, f.eid DESC, f.cid DESC LIMIT ? OFFSET ?`).all(...params, count, offset) as HistoryCandidate[];
   }
   link(candidate: HistoryCandidate, caller: number, scope: P.MemoryHistoryScope, policy: string, offset: number) {
     const { cid, eid } = candidate;

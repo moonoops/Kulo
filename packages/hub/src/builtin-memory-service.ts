@@ -31,13 +31,14 @@ import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import { isSafeMemoryText, plainJson, type MemoryCallerContext } from "./hindsight.js";
-import { PersonalityDoc, findMatchingForgottenTerm, matchesForgottenTerm, type ForgottenTermEntry } from "./personality.js";
+import { PersonalityDoc, findMatchingForgottenTerm, matchesForgottenTerm } from "./personality.js";
+import { forgottenForScope, type PersonalityState } from "./personality-doc.js";
 import { BuiltinMemoryDoc, markMemoryDeletion, type BuiltinMemoryDocState, type BuiltinMemoryFloorCursor, type BuiltinMemoryDeliveryItem, type BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
 import { withinRecallBudget } from "./auto-recall-budget.js";
 import { AuthorizedHistory } from "./authorized-history.js";
 import { updateHistoryBoundary } from "./authorized-history-access.js";
 import { clearNativeBindings } from "./native-memory-scope.js";
-import { suggestFromTool } from "./memory-preferences.js";
+import { recallDefaults, suggestFromTool } from "./memory-preferences.js";
 import { purgePreferences } from "./memory-preferences-state.js";
 export { BuiltinMemoryDoc, type BuiltinMemoryDocState, type BuiltinMemoryFloorCursor, type BuiltinMemoryDeliveryItem, type BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
 import { KuloProjectsDoc } from "./projects.js";
@@ -99,11 +100,27 @@ async function advanceFloors(tx: Tx, doc: BuiltinMemoryDocState, convIds?: reado
   }
 }
 
+// A project can read a personal global record. Both the source and the
+// recipient must still allow its content, including while cleanup is pending.
+function privateRecallMask(personality: Readonly<PersonalityState> | undefined, projectId?: string | null) {
+  const global = personality?.forgottenTerms ?? [], scoped = personality?.forgottenPreferences ?? [];
+  if (!global.length && !scoped.length) return;
+  return (content: string, sourceProjectId?: string) => !!findMatchingForgottenTerm(content, global)
+    || scoped.some(t => (t.projectId === (projectId ?? null) || t.projectId === (sourceProjectId ?? null))
+      && matchesForgottenTerm(content, t.term));
+}
+
 async function revokeBuiltinRecalls(
-  h: Harness, filter: { clearEpochBelow?: number; memoryIds?: ReadonlySet<string> }, reason: string, context: Context = BG,
+  h: Harness, filter: { clearEpochBelow?: number; memoryIds?: ReadonlySet<string>; preference?: { term: string; projectId: string | null } },
+  reason: string, context: Context = BG,
 ): Promise<number> {
   let revoked = 0;
-  for (const cid of collectAllConversationIds(await h.snapshot(KuloStateDoc, context))) {
+  const state = await h.snapshot(KuloStateDoc, context);
+  for (const cid of collectAllConversationIds(state)) {
+    const topicId = state?.conversationToTopic?.[String(cid)];
+    const blocked = filter.preference && topicId && (state?.topics?.[topicId]?.projectId ?? null) === filter.preference.projectId
+      ? filter.preference.term : undefined;
+    if (filter.preference && !blocked && !filter.memoryIds?.size) continue;
     const view = await (await h.conversation(cid as ConversationId, context).catch(() => undefined))?.context(context).catch(() => undefined);
     if (!view?.entries.length) continue;
     const already = collectRevokedIds(view.entries);
@@ -111,6 +128,7 @@ async function revokeBuiltinRecalls(
     for (const e of view.entries) {
       if (!MemoryContextEntry.is(e) || e.data?.engine !== "builtin" || !e.data.sourceId || already.has(e.data.sourceId)) continue;
       if (!((filter.clearEpochBelow !== undefined && (e.data.clearEpoch ?? 0) < filter.clearEpochBelow)
+        || (blocked && matchesForgottenTerm(e.data.text, blocked))
         || Boolean(filter.memoryIds && e.data.memoryIds?.some((id) => filter.memoryIds!.has(id))))) continue;
       const isSelf = typeof e.data.targetEntryId !== "number";
       const targetId = isSelf ? Number(e.id) : e.data.targetEntryId!;
@@ -402,7 +420,7 @@ export class BuiltinMemoryService {
     const safe = this.#sanitizeStrict(input.content);
     if (input.bank === "private") {
       if (input.caller.role !== "router") fail(403, "private_memory_denied", "执行者不能写入个人记忆。");
-      const hit = findMatchingForgottenTerm(safe, (await this.#h().snapshot(PersonalityDoc, ctx))?.forgottenTerms ?? []);
+      const hit = findMatchingForgottenTerm(safe, forgottenForScope(await this.#h().snapshot(PersonalityDoc, ctx), input.caller.projectId));
       if (hit) fail(400, "forgotten_memory_term", "拒绝写入已遗忘的内容。");
       await suggestFromTool({ harness: this.#h(), memory: this, redact: this.#d.redact }, input.caller.conversationId, input.content);
       return { id: input.callId, bank: input.bank, inserted: false, status: "pending_review" };
@@ -445,34 +463,46 @@ export class BuiltinMemoryService {
   ) => {
     const epoch = this.#doc.clearTargetEpoch;
     let meta: { totalMatched: number; truncated: boolean } | undefined;
+    const mask = async () => o.bank === "private" ? privateRecallMask(await this.#h().snapshot(PersonalityDoc, ctx), o.projectId) : undefined;
     const hits = await this.store.recall(query, compact({
+      excludePrivate: await mask(),
       callerRole: o.callerRole, bank: o.bank, projectId: o.projectId || undefined,
       topicId: o.conversationId !== undefined ? (await this.#topicIdFor(o.conversationId, ctx)) || undefined : undefined,
       scopeFilter: o.scopeFilter, limit: o.limit, afterMs: o.afterMs, beforeMs: o.beforeMs,
       onRecallMeta: (m: { totalMatched: number; truncated: boolean }) => { meta = m; },
       resolveTopicState: o.bank === "private" ? await this.#topicResolver(ctx) : undefined, now: this.#now(),
     }));
-    const terms = o.bank === "private" && hits.length ? (await this.#h().snapshot(PersonalityDoc, ctx))?.forgottenTerms : undefined;
+    const current = hits.length ? await mask() : undefined;
     if (!this.isEffectiveActive() || epoch !== this.#doc.clearTargetEpoch || (o.bank === "shared" && !this.isSharedEffectiveActive())) return [];
-    const visible = terms?.length ? hits.filter(h => !findMatchingForgottenTerm(h.content, terms)) : hits;
+    const visible = current ? hits.filter(h => !current(h.content, h.projectId)) : hits;
     if (meta) o.onRecallMeta?.(visible.length === hits.length ? meta : { totalMatched: visible.length, truncated: false });
     return visible;
   };
-  recallForTool = (
+  recallForTool = async (
     input: {
       caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind;
-      limit?: number; afterMs?: number; beforeMs?: number;
+      limit?: number; afterMs?: number; beforeMs?: number; includeDefaults?: boolean;
       onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
     },
     ctx: Context = BG,
-  ): Promise<BuiltinMemoryRecallHit[]> =>
-    !this.isEffectiveActive() || (input.bank === "shared" && !this.isSharedEffectiveActive())
-      ? Promise.resolve([])
-      : this.#recallScoped(input.query, {
-          callerRole: input.caller.role, bank: input.bank, projectId: input.caller.projectId,
-          conversationId: input.caller.conversationId, scopeFilter: input.scope, limit: input.limit ?? 6,
-          afterMs: input.afterMs, beforeMs: input.beforeMs, onRecallMeta: input.onRecallMeta,
-        }, ctx);
+  ): Promise<BuiltinMemoryRecallHit[]> => {
+    if (!this.isEffectiveActive() || (input.bank === "shared" && !this.isSharedEffectiveActive())) return [];
+    const { caller, bank, query, scope, afterMs, beforeMs, limit = 6 } = input;
+    const epoch = this.#doc.clearTargetEpoch;
+    const hits = await this.#recallScoped(query, {
+      callerRole: caller.role, bank, projectId: caller.projectId, conversationId: caller.conversationId,
+      scopeFilter: scope, limit, afterMs, beforeMs, onRecallMeta: input.onRecallMeta,
+    }, ctx);
+    // An empty fact search doesn't disprove a confirmed default. Only explicit
+    // private lookups may consult current preferences, never dated scans or workers.
+    if (hits.length || !input.includeDefaults || bank !== "private" || caller.role !== "router" || !query.trim()
+      || afterMs != null || beforeMs != null || scope && scope !== (caller.projectId ? "project" : "global")) return hits;
+    const defaults = await recallDefaults({ harness: this.#h(), memory: this, redact: this.#d.redact },
+      caller.conversationId, caller.projectId, query);
+    if (!this.isEffectiveActive() || epoch !== this.#doc.clearTargetEpoch) return [];
+    if (defaults.length) input.onRecallMeta?.({ totalMatched: defaults.length, truncated: defaults.length > limit });
+    return defaults.slice(0, limit);
+  };
 
   async enqueueFlushDeliveriesInTx(
     tx: Tx,
@@ -532,7 +562,6 @@ export class BuiltinMemoryService {
     if (!entries.length) return;
     const h = this.#h();
     const [liveState, liveProjects, personality] = await Promise.all([h.snapshot(KuloStateDoc, ctx), h.snapshot(KuloProjectsDoc, ctx), h.snapshot(PersonalityDoc, ctx)]);
-    const forgotten: readonly ForgottenTermEntry[] = personality?.forgottenTerms ?? [];
     const done: string[] = [];
     for (const item of entries) {
       const stale = item.clearEpoch !== doc.clearTargetEpoch || item.engineEpoch !== doc.engineEpoch;
@@ -540,7 +569,7 @@ export class BuiltinMemoryService {
       const liveTopicId = item.conversationId !== undefined ? (liveState?.conversationToTopic?.[String(item.conversationId)] ?? item.topicId) : item.topicId;
       const drop = stale || Boolean(liveTopicId && liveState?.topics?.[liveTopicId]?.deletedAt !== undefined)
         || Boolean(item.projectId && (!liveProjects?.projects?.[item.projectId] || liveProjects.projects[item.projectId]?.deletedAt !== undefined))
-        || (item.bank === "private" && forgotten.length > 0 && Boolean(findMatchingForgottenTerm(item.content, forgotten)));
+        || (item.bank === "private" && Boolean(findMatchingForgottenTerm(item.content, forgottenForScope(personality, item.projectId))));
       if (drop || (item.relayKey !== undefined && (!item.ticketId || !await h.commit((tx) => isWorkerRelayCommitted(tx, item.ticketId!, item.relayKey!), ctx)))) {
         done.push(item.sourceId);
         continue;
@@ -603,16 +632,19 @@ export class BuiltinMemoryService {
       sharedText: input.projectId && this.isSharedEffectiveActive() ? fmt(await run("shared", { scopeFilter: "project", limit: 4 })) : "",
     };
   }
-  forgetPrivateTerm = (term: string, ctx: Context = BG): Promise<{ removedRecords: number }> =>
+  forgetPrivateTerm = (term: string, ctx: Context = BG, projectId?: string | null): Promise<{ removedRecords: number }> =>
     this.#q.run(async () => {
       await this.#commitDoc((doc) => {
         for (const [k, item] of Object.entries(doc.pendingDeliveries ?? {})) {
-          if (item.bank === "private" && matchesForgottenTerm(item.content, term)) delete doc.pendingDeliveries[k];
+          if (item.bank === "private" && (projectId === undefined || (item.projectId ?? null) === projectId)
+            && matchesForgottenTerm(item.content, term)) delete doc.pendingDeliveries[k];
         }
       }, ctx);
       this.history.schedule();
-      const res = await this.store.forgetPrivateTerm(term);
-      if (res.removedIds.length) await revokeBuiltinRecalls(this.#h(), { memoryIds: new Set(res.removedIds) }, `forget:${term}`, ctx);
+      const res = await this.store.forgetPrivateTerm(term, projectId);
+      if (res.removedIds.length || projectId !== undefined) await revokeBuiltinRecalls(this.#h(), {
+        memoryIds: new Set(res.removedIds), preference: projectId === undefined ? undefined : { term, projectId },
+      }, "forget", ctx);
       return { removedRecords: res.removedRecords };
     });
 
@@ -738,6 +770,18 @@ export class BuiltinMemoryService {
           request.messages[tailStart + i]?.role === m.role && request.messages[tailStart + i]?.timestamp === m.timestamp)) return undefined;
         const convNum = Number(api.conversationId);
         const targetEntryId = Number(tail.entry.id);
+        const query = extractRawUserQuery(tail.entry);
+        if (isChitchatRecallQuery(query)) return undefined;
+        const evidence = await withinRecallBudget(expired =>
+          this.history.evidence(convNum, targetEntryId, query, expired, ctx), undefined, t0).catch(error => {
+          if (!(error instanceof KuloHttpError && error.status === 403)) console.warn("[KuloHistory] Evidence lookup unavailable");
+          return undefined;
+        });
+        if (evidence && this.isEffectiveActive()) {
+          // Ephemeral: a durable edit would survive revocation of the source topic.
+          const quote: Message = { role: "user", content: evidence, timestamp: this.#now() };
+          return { messages: [...request.messages.slice(0, tailStart), quote, ...request.messages.slice(tailStart)] };
+        }
         const sourceId = `builtin-router:${convNum}:${targetEntryId}`;
         const emptyList = this.#emptyCache.get(convNum);
         if (emptyList?.includes(sourceId)) return undefined;
@@ -745,14 +789,14 @@ export class BuiltinMemoryService {
         const builtinRecalls = view!.entries.filter(MemoryContextEntry.is).filter((e) => e.data?.engine === "builtin");
         const activeRecalls = builtinRecalls.filter((e) => !revokedSids.has(e.data.sourceId));
         if (builtinRecalls.some((e) => e.data.sourceId === sourceId) || activeRecalls.length >= CFG.maxRecalls) return undefined;
-        const query = extractRawUserQuery(tail.entry);
-        if (isChitchatRecallQuery(query)) return undefined;
         const topicId = state?.conversationToTopic?.[String(convNum)];
+        const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
         const clearEpoch = this.#doc.clearTargetEpoch;
         const resolveTopicState = topicStateResolver(state?.topics);
-        const hits = await withinRecallBudget(() => this.store.recall(query, compact({
+        const hits = await withinRecallBudget(async () => this.store.recall(query, compact({
           callerRole: "router" as const, bank: "private" as const,
-          projectId: topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined, topicId, limit: CFG.recallLimit,
+          projectId, topicId, limit: CFG.recallLimit,
+          excludePrivate: privateRecallMask(await api.snapshot(PersonalityDoc, ctx), projectId),
           excludeIds: new Set(activeRecalls.flatMap((e) => e.data.memoryIds ?? [])), resolveTopicState, now: this.#now(),
         })), undefined, t0);
         if (!hits) return undefined;
@@ -770,8 +814,8 @@ export class BuiltinMemoryService {
         const committed = await h.commit(async (tx) => {
           const bmDoc = await tx.doc(BuiltinMemoryDoc);
           if (!bmDoc.enabled || bmDoc.clearTargetEpoch !== clearEpoch || !this.isEffectiveActive()) return false;
-          const terms = (await tx.doc(PersonalityDoc)).forgottenTerms ?? [];
-          if (hits.some(h => findMatchingForgottenTerm(h.content, terms))) return false;
+          const blocked = privateRecallMask(await tx.doc(PersonalityDoc), projectId);
+          if (blocked && hits.some(h => blocked(h.content, h.projectId))) return false;
           await tx.appendEntry(MemoryContextEntry, api.conversationId, { data: append.data, edits: append.edits });
           return true;
         }, ctx);

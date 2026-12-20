@@ -10,7 +10,7 @@ import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { executeHindsightTool, isSafeMemoryText, plainJson, stripJsonFence, type MemoryCallerContext } from "./hindsight.js";
 import { IDENTITY_AGREEMENT_FILE, type KuloIdentityFiles } from "./identity-files.js";
-import { PersonalityDoc, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
+import { PersonalityDoc, forgottenForScope, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
 export { PersonalityDoc, defaultPersonalitySettings, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
 
 const BG = BACKGROUND_CONTEXT;
@@ -263,11 +263,11 @@ export class KuloPersonality {
   readIdentity(options?: { language?: KuloLanguage }): Promise<IdentityRead> {
     return this.#o.identityFiles.read(IDENTITY_AGREEMENT_FILE, options);
   }
-  async context(): Promise<{ identityAgreement: string; relationship: string; recentWorkEnabled: boolean }> {
+  async context(projectId?: string): Promise<{ identityAgreement: string; relationship: string; recentWorkEnabled: boolean }> {
     const [identity, relationship] = await Promise.all([this.readIdentity(), this.#o.identityFiles.read("relationship.md")]);
     const state = await this.#state();
     return {
-      identityAgreement: identity.content, relationship: relationshipForModel(relationship.content, state.forgottenTerms ?? []),
+      identityAgreement: identity.content, relationship: relationshipForModel(relationship.content, forgottenForScope(state, projectId, "relationship")),
       recentWorkEnabled: state.settings.recentWorkEnabled,
     };
   }
@@ -302,8 +302,8 @@ export class KuloPersonality {
   rollbackRelationship(request: RelationshipRollbackRequest): Promise<IdentitySaved> {
     return this.#mutateRel(() => this.#o.identityFiles.rollbackRelationship(request));
   }
-  async getForgottenTerms(): Promise<ForgottenTermEntry[]> {
-    return plainJson((await this.#state()).forgottenTerms ?? []);
+  async getForgottenTerms(projectId?: string, source?: "relationship"): Promise<ForgottenTermEntry[]> {
+    return plainJson(forgottenForScope(await this.#state(), projectId, source));
   }
   addForgottenTerm(rawTerm: string, reason?: string): Promise<{ added: boolean; entry: ForgottenTermEntry; total: number }> {
     const { term, normalized } = normalizeForgetTerm(rawTerm), cleanReason = reason?.trim().slice(0, 200) || undefined;

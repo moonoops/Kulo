@@ -12,6 +12,7 @@ import {
 } from "./prompts/tool-descriptions.js";
 import type { KuloSearch } from "./search.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
+import { KuloStateDoc } from "./state.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
 import { createHostActionDecideTool, createHostActionTool, type HostActionController } from "./tools-host-action.js";
@@ -97,7 +98,7 @@ export interface OrchestratorController {
   getBoardSnapshot(context: Context, originConversationId?: number): Promise<{ tickets: P.TicketCardView[]; slots: P.SlotSummary; envs: P.EnvNodeDescriptor[] }>;
   readIdentityFiles(file?: P.IdentityFile): Promise<P.IdentityList | P.IdentityRead>;
   proposeIdentity(content: string, summary: string): Promise<P.IdentityProposal>;
-  getForgottenTerms?(): Promise<ForgottenTermEntry[]>;
+  getForgottenTerms?(projectId?: string, source?: "relationship"): Promise<ForgottenTermEntry[]>;
   forgetMemory?(
     term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal,
   ): Promise<MemoryForgetOutcome>;
@@ -424,11 +425,14 @@ export function createOrchestratorToolsExtension(
     true, "Forbidden: identity and relationship files are accessible only to the Kulo Orchestrator.",
     async (a, api, ctx) => {
       const data = await ctl.readIdentityFiles(a.file as P.IdentityFile | undefined);
+      const state = await api.snapshot(KuloStateDoc, ctx);
+      const topicId = state?.conversationToTopic?.[String(api.conversationId)];
+      const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
       // Backup summaries can contain text since forgotten, even when listing documents.
       const current = "files" in data
         ? { ...data, files: data.files.map(file => ({ ...file, lastBackup: null })) }
         : { ...data, lastBackup: null, content: data.file !== "relationship.md" ? data.content
-          : ctl.getForgottenTerms ? relationshipForModel(data.content, await ctl.getForgottenTerms()) : "" };
+          : ctl.getForgottenTerms ? relationshipForModel(data.content, await ctl.getForgottenTerms(projectId, "relationship")) : "" };
       const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose"]);
       return pretty(current, addTools.length ? { control: { addTools } } : undefined);
     },

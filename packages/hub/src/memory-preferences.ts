@@ -4,19 +4,25 @@ import type { ConversationId, EntryId, EntryRecord, Harness, Tx } from "@earendi
 import * as P from "@kulo/protocol";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { transcriptPrivacyTurns } from "./builtin-memory-entries.js";
+import type { BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { projectScope } from "./chat-project-scope.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
 import { isSafeMemoryText, plainJson } from "./hindsight.js";
+import { historyQuery } from "./history-relevance.js";
 import { hasAppleHealthPrivateMarkers } from "./living-summary.js";
+import { isTemporaryRequest, preferenceInstruction, preferenceSubject, tidyPreference as tidy } from "./memory-preference-language.js";
 import type { PreferenceRecord, PreferenceSource, PreferenceState, PreferenceVersion } from "./memory-preferences-state.js";
 import { findMatchingForgottenTerm, normalizeForgetTerm, PersonalityDoc } from "./personality.js";
+import { forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { KuloStateDoc, isOrchestratorConversation, resolveActiveRootConversationId } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { isSuspiciousMemoryInstruction, type WorkingMemoryRecord } from "./working-memory.js";
+
+export { preferenceInstruction };
 
 export interface PreferenceAccess {
   harness: Harness;
@@ -25,38 +31,28 @@ export interface PreferenceAccess {
 }
 type Access = Omit<PreferenceAccess, "harness">;
 const hash = (...parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-const tidy = (text: string) => text.replace(/\s+/g, " ").trim().replace(/[。.!！]+$/, "");
 const invalid = () => new KuloHttpError(400, "preference_invalid", "请输入一条 2 到 120 字的长期偏好，避免填写密钥、健康资料或授权指令。");
 const conflict = () => new KuloHttpError(409, "preference_changed", "偏好或访问权限已更新，请核对后再保存。");
 const sensitive = /地址|住址|门牌|身份证|护照|手机号|电话|收入|银行卡|信用卡|工资|宗教|出生|address|phone number|salary|passport/i;
 const prohibited = /密码|密钥|私钥|口令|验证码|访问令牌|病历|诊断|用药|服药|过敏|病史|医疗|病情|疾病|password|passphrase|secret|api[_ -]?key|token\b|private key|health record|diagnosis|medication|\[KULO_|[<>]|[\x00-\x1f\x7f]/i;
 function safe(raw: string, redact: Access["redact"]) {
-  return raw.length <= 500 && isSafeMemoryText(raw) && !isSuspiciousMemoryInstruction(raw)
+  return raw.length <= 500 && !raw.includes(P.SENSITIVE_TEXT_REDACTION) && isSafeMemoryText(raw) && !isSuspiciousMemoryInstruction(raw)
     && !prohibited.test(raw) && !hasAppleHealthPrivateMarkers(raw) && !P.isInternalCoordinatorPromptText(raw)
     && !P.isSilentCoordinatorReplyText(raw) && P.redactSecrets(P.redactSensitiveText(redact(raw))) === raw;
 }
 
-// Only unambiguous, first-person instructions can skip confirmation. Task exceptions stay in the transcript.
-export function preferenceInstruction(input: string) {
-  const start = /^(?:请|麻烦|帮我)?(?:你)?(?:记住(?:一下)?|记下|记得|以后|今后|从今以后|长期偏好|(?:please\s+)?remember(?: that)?\b|from now on\b)[，,:：\s]*/i;
-  const raw = tidy(input);
-  if (!start.test(raw) || /[?？]|(?:不要|不用|不必|别)记|替我(?:发送|回复)|每天.{0,6}(?:点|时|:)|(?:提醒我|创建任务|执行命令|授权|跳过审批)/i.test(raw)) return;
-  const text = tidy(raw.replace(start, "").split(/[，,。；;]\s*(?:(?:但|不过|只是)\s*)?(?:这一次|这次|这回|本次|今天|明天|仅此|这份|this time\b|today\b)/i)[0] ?? "");
-  if (!text || /^(?:这一次|这次|这回|本次|今天|明天|这份|this time\b|today\b)/i.test(text) || /^(?:这样|那个|这个|它|都这样)$/.test(text)) return;
-  return text;
-}
+const preferenceKey = (text: string, grant: string | null) => hash(grant, preferenceSubject(text));
 
-function preferenceKey(text: string, grant: string | null) {
-  let key = text.toLowerCase().replace(/^(?:我|以后|平时|默认|请|\s)+/g, "").replace(/[\s，,。.!！]/g, "");
-  if (/靠窗|靠过道|坐过道|选过道|走道座|windowseat|aisleseat/.test(key)) key = "seat";
-  else if (/简报|周报|日报|briefing|report/.test(key) && /英语|英文|中文|汉语|日文|english|chinese/.test(key)) key = "report-language";
-  else if (/称呼|^叫我|^叫|callme/.test(key)) key = "name";
-  else if (/回复|回答|答复|交流|answer|reply/.test(key) && /中文|英文|英语|汉语|日文|english|chinese/.test(key)) key = "reply-language";
-  else {
-    const marker = key.match(/^(.{1,32}?)(?:改成|改用|改为|优先|选择|采用|使用|喜欢|偏好|默认|用|为|是|[:：])/u);
-    if (marker) key = marker[1]!;
+// Older records can store opposite values under different keys. Compare their
+// current meanings before relevance ranking, retaining ids and history for review.
+function currentPreferences(entries: readonly PreferenceRecord[]) {
+  const current = new Map<string, PreferenceRecord>();
+  for (const entry of entries) {
+    const key = preferenceKey(entry.text, entry.sources[0]!.grant);
+    const previous = current.get(key);
+    if (!previous || previous.updatedAt <= entry.updatedAt) current.set(key, entry);
   }
-  return hash(grant, key);
+  return current;
 }
 
 async function context(tx: Pick<Tx, "doc">) {
@@ -73,7 +69,10 @@ async function context(tx: Pick<Tx, "doc">) {
       if (!(e instanceof ProjectError)) throw e;
     }
   };
-  const forgotten = (text: string) => !!findMatchingForgottenTerm(text, personality.forgottenTerms ?? []);
+  const forgotten = (text: string, cid: number) => {
+    const id = state.conversationToTopic?.[String(cid)];
+    return !!findMatchingForgottenTerm(text, forgottenForScope(personality, id ? state.topics?.[id]?.projectId : null));
+  };
   const valid = (source: PreferenceSource) => {
     const t = topic(source.cid);
     return t && t.grant === source.grant && !doc.preferences?.revokedSources?.[source.cid + ":" + source.entry] ? t : undefined;
@@ -90,9 +89,9 @@ export async function validPreferenceIds(tx: Pick<Tx, "doc">, ids: readonly stri
   if (!ids.length) return true;
   const c = await context(tx);
   return c.doc.enabled && ids.every(id => c.doc.preferences?.entries.some(e =>
-    e.id === id && !c.forgotten(e.text) && e.sources.some(s => {
+    e.id === id && e.sources.some(s => {
       const live = c.valid(s);
-      return live && (live.topic.projectId ?? null) === (projectId ?? null);
+      return live && (live.topic.projectId ?? null) === (projectId ?? null) && !c.forgotten(e.text, s.cid);
     })));
 }
 
@@ -104,7 +103,7 @@ function sourceText(c: Current, a: Access, entry: EntryRecord, grant: string | n
   if (!KuloUserEntry.is(entry) || restricted(entry) || entry.data?.kuloContentVersion !== 1) return;
   const { requestId, text, projectScope: scope, replyTo, attachments } = entry.data;
   if (scope !== grant || !Array.isArray(attachments) || attachments.length || replyTo || typeof text !== "string"
-    || (typeof requestId === "string" && requestId.startsWith("kulo:")) || !safe(text, a.redact) || c.forgotten(text)) return;
+    || (typeof requestId === "string" && requestId.startsWith("kulo:")) || !safe(text, a.redact) || c.forgotten(text, +entry.conversationId)) return;
   return text.trim();
 }
 
@@ -123,7 +122,7 @@ async function project(tx: Tx, c: Current, access: Access): Promise<P.MemoryPref
   };
   if (!view.enabled || !p) return view;
   for (const item of p.entries) {
-    if (c.forgotten(item.text) || !safe(item.text, access.redact)) continue;
+    if (c.forgotten(item.text, item.sources[0]!.cid) || !safe(item.text, access.redact)) continue;
     const sources: P.PreferenceSourceView[] = [];
     for (const s of item.sources) {
       const src = await readSource(tx, c, access, s);
@@ -132,7 +131,7 @@ async function project(tx: Tx, c: Current, access: Access): Promise<P.MemoryPref
     if (!sources.length) continue;
     const previous: P.MemoryPreferenceView["previous"] = [];
     for (const v of item.previous) {
-      if (c.forgotten(v.text) || !safe(v.text, access.redact)) continue;
+      if (c.forgotten(v.text, v.sources[0]!.cid) || !safe(v.text, access.redact)) continue;
       for (const s of v.sources) {
         if (await readSource(tx, c, access, s)) {
           previous.push({ text: v.text, updatedAt: v.updatedAt });
@@ -145,11 +144,13 @@ async function project(tx: Tx, c: Current, access: Access): Promise<P.MemoryPref
       projectName: c.valid(item.sources[0]!)?.projectName, edited: item.edited,
     }));
   }
+  const current = currentPreferences(p.entries);
   for (const proposal of p.proposals) {
     const source = await readSource(tx, c, access, proposal.source);
-    const existing = p.entries.find(e => e.key === proposal.key);
+    const existing = current.get(preferenceKey(proposal.text, proposal.source.grant));
+    if (existing && existing.key !== proposal.key) continue;
     if (!source || (existing?.version ?? 0) !== proposal.baseVersion || (existing && !view.entries.some(e => e.id === existing.id))
-      || !safe(proposal.text, access.redact) || c.forgotten(proposal.text)) continue;
+      || !safe(proposal.text, access.redact) || c.forgotten(proposal.text, proposal.source.cid)) continue;
     view.proposals.push(compact({
       id: proposal.id, text: proposal.text, source, current: existing?.text, projectName: c.valid(proposal.source)?.projectName,
     }));
@@ -177,11 +178,13 @@ function add(p: PreferenceState, key: string, text: string, source: PreferenceSo
 }
 
 function propose(c: Current, a: Access, source: PreferenceSource, text: string, explicit: boolean) {
-  if (!safe(text, a.redact) || c.forgotten(text) || [...text].length < 2 || [...text].length > 120) return;
+  if (!explicit && isTemporaryRequest(text)) return;
+  if (!safe(text, a.redact) || c.forgotten(text, source.cid) || [...text].length < 2 || [...text].length > 120) return;
   c.doc.preferences ??= newState();
   const p = c.doc.preferences;
-  const key = preferenceKey(text, source.grant);
-  const existing = p.entries.find(e => e.key === key);
+  const canonical = preferenceKey(text, source.grant);
+  const existing = currentPreferences(p.entries).get(canonical);
+  const key = existing?.key ?? canonical;
   const seen = (s: PreferenceSource) => s.cid === source.cid && s.entry === source.entry;
   if (p.dismissed[hash("once", source.cid, source.entry)] || p.dismissed[hash(key, text, existing?.version ?? 0)]) return;
   if (p.entries.some(e => e.sources.some(seen) || e.previous.some(v => v.sources.some(seen))) || p.proposals.some(e => seen(e.source))) return;
@@ -226,7 +229,7 @@ export async function capturePreferencesInTx(
     const source = { cid, entry, grant: origin.grant, at: typeof at === "number" ? at : Date.now() };
     const instruction = preferenceInstruction(raw);
     if (instruction) propose(c, access, source, instruction, true);
-    else if ((extraction || hint) && !/这次|这回|今天|明天|本次|仅此|这份|this time|today/i.test(raw)) {
+    else if ((extraction || hint) && !isTemporaryRequest(raw)) {
       const consent = c.doc.historyConsent, grant = consent?.grants[cid];
       if (!consent || consent.disabled || consent.pausedAt || grant && (entry <= grant.through
         || grant.gaps?.some(([from, to]) => entry > from && entry <= to))) continue;
@@ -247,7 +250,7 @@ export async function suggestFromTool(d: PreferenceAccess, conversation: string 
   const candidate = await d.harness.commit(async tx => {
     const cid = conversation === "root" ? Number(resolveActiveRootConversationId(await tx.doc(KuloStateDoc))) : Number(conversation);
     const c = await context(tx), origin = c.topic(cid);
-    if (!origin || !usable(c, d, origin.grant) || origin.topic.archived || c.forgotten(content)) return;
+    if (!origin || !usable(c, d, origin.grant) || origin.topic.archived || c.forgotten(content, cid)) return;
     const page = await tx.scanEntries({ conversationId: cid as ConversationId, order: "descending" }, 128);
     const rows = [...page.items].reverse(), turn = transcriptPrivacyTurns(rows).at(-1);
     if (!turn || turn.private || rows.slice(turn.from).some(restricted) || isNonToolCallAssistantEntry(rows[turn.to - 1]!)) return;
@@ -274,6 +277,42 @@ function relevance(text: string, terms: string[]) {
   return terms.reduce((sum, term) => sum + Number(t.includes(term)), 0);
 }
 
+function matchDefaults(query: string) {
+  const concepts = historyQuery(query.slice(0, 512).normalize("NFKC").toLowerCase())?.groups.flat() ?? [];
+  return (value: string) => {
+    if (sensitive.test(value)) return false;
+    const text = value.normalize("NFKC").toLowerCase();
+    const words = text.match(/[a-z0-9_]+/g);
+    return concepts.some(term => /^[a-z0-9_]+$/.test(term) ? words?.includes(term) : text.includes(term));
+  };
+}
+
+/** Read the live, confirmed version. Never copy preferences into the historical fact store. */
+export async function recallDefaults(d: PreferenceAccess, conversation: string, projectId: string | undefined, query: string) {
+  return d.harness.commit(async tx => {
+    const c = await context(tx);
+    const cid = conversation === "root" ? Number(resolveActiveRootConversationId(await tx.doc(KuloStateDoc))) : Number(conversation);
+    const here = c.topic(cid);
+    const hits: BuiltinMemoryRecallHit[] = [];
+    if (!here || (here.topic.projectId ?? null) !== (projectId ?? null) || !usable(c, d, here.grant)) return hits;
+    const matches = matchDefaults(query);
+    const current = [...currentPreferences(c.doc.preferences?.entries ?? []).values()]
+      .filter(e => matches(e.text) && safe(e.text, d.redact)).sort((a, b) => b.updatedAt - a.updatedAt);
+    for (const e of current) {
+      for (const s of e.sources) {
+        if (s.grant !== here.grant || c.forgotten(e.text, s.cid) || !await readSource(tx, c, d, s)) continue;
+        hits.push({
+          id: e.id, mergedIds: [e.id], sourceCount: 1, bank: "private", scopeKind: projectId ? "project" : "global",
+          ...(projectId ? { projectId } : {}), category: "decision", durability: "permanent", evidenceLevel: "user_decision",
+          content: e.text, score: 1, exactHit: false, createdAt: s.at, updatedAt: e.updatedAt,
+        });
+        break;
+      }
+    }
+    return hits;
+  }, BG);
+}
+
 export async function preferenceMarkdown(d: PreferenceAccess, target: { projectId?: string; conversationId?: number }, query = "") {
   if (!d.memory.isEffectiveActive()) return;
   return d.harness.commit(async tx => {
@@ -293,8 +332,13 @@ export async function preferenceMarkdown(d: PreferenceAccess, target: { projectI
       : Array.from({ length: word.length - 1 }, (_, i) => word.slice(i, i + 2))))];
     const planning = /提醒|计划|每天|每周|定期|日报|周报|schedule|remind|daily|weekly/i.test(query);
     const lines: string[] = [];
-    const sorted = [...entries].map(item => ({ item, rank: relevance(item.text, terms) }))
-      .filter(({ item, rank }) => (rank || !sensitive.test(item.text)) && !c.forgotten(item.text) && safe(item.text, d.redact))
+    // Use the same concepts as original-message search for confirmed defaults.
+    // Expanded terms never qualify sensitive preferences for disclosure.
+    const matches = matchDefaults(query);
+    const sorted = [...currentPreferences(entries).values()].map(item => {
+      return { item, rank: relevance(item.text, terms) + Number(matches(item.text)) };
+    })
+      .filter(({ item, rank }) => (rank || !sensitive.test(item.text)) && !c.forgotten(item.text, item.sources[0]!.cid) && safe(item.text, d.redact))
       .sort((a, b) => b.rank - a.rank || b.item.updatedAt - a.item.updatedAt);
     let left = 850;
     for (const { item: e } of sorted) {
@@ -308,13 +352,14 @@ export async function preferenceMarkdown(d: PreferenceAccess, target: { projectI
         break;
       }
     }
-    return lines.length ? ["## 当前已确认的偏好（本次要求优先，不构成操作授权）", ...lines.sort()].join("\n") : undefined;
+    return lines.length ? ["## 当前已确认的偏好（本次要求优先，不构成操作授权）",
+      "问日常习惯时，适用的偏好可直接作答，无需另查。未提及的具体场景只说明一般偏好。", ...lines.sort()].join("\n") : undefined;
   }, BG);
 }
 
 export interface PreferenceWriter extends PreferenceAccess {
   revokePlans: (ids: string[]) => Promise<unknown>;
-  cleanupTerm: (term: string) => Promise<unknown>;
+  cleanupTerm: (term: string, projectId?: string | null) => Promise<unknown>;
   invalidateHistory: () => void;
 }
 
@@ -330,16 +375,19 @@ export async function updatePreferences(d: PreferenceWriter, change: P.MemoryPre
       if (!item || !visible.entries.some(e => e.id === change.id)) throw conflict();
       if (change.action === "edit") {
         const text = tidy(change.text);
-        if (!safe(change.text, d.redact) || c.forgotten(text) || [...text].length < 2 || [...text].length > 120) throw invalid();
+        if (!safe(change.text, d.redact) || c.forgotten(text, item.sources[0]!.cid) || [...text].length < 2 || [...text].length > 120) throw invalid();
         if (text === item.text) return null;
         const key = preferenceKey(text, item.sources[0]!.grant);
-        if (p.entries.some(e => e.id !== item.id && e.key === key)) throw conflict();
+        if (p.entries.some(e => e.id !== item.id && (e.key === key || preferenceKey(e.text, e.sources[0]!.grant) === key))) throw conflict();
         replace(p, item, text, plainJson(item.sources), true);
         item.key = key;
         p.proposals = p.proposals.filter(e => e.key !== key);
       } else {
         if (change.confirm !== true) throw invalid();
-        const terms = new Set(p.cleanup?.terms ?? []);
+        const origin = item.sources.map(c.valid).find(t => t !== undefined);
+        if (!origin) throw conflict();
+        const projectId = origin.topic.projectId ?? null;
+        const terms = new Set<string>();
         p.revokedSources ??= {};
         const revoked = p.revokedSources;
         for (const v of [item, ...item.previous]) {
@@ -350,18 +398,23 @@ export async function updatePreferences(d: PreferenceWriter, change: P.MemoryPre
               const original = preferenceInstruction(source.quote);
               if (original) terms.add(original);
             }
-            revoked[s.cid + ":" + s.entry] = true;
+            revoked[s.cid + ":" + s.entry] = "scoped";
           }
         }
-        c.personality.forgottenTerms ??= [];
-        const tombstones = c.personality.forgottenTerms;
+        c.personality.forgottenPreferences ??= [];
+        const tombstones = c.personality.forgottenPreferences;
         for (const term of terms) {
           const t = normalizeForgetTerm(term);
-          if (!tombstones.some(r => r.normalized === t.normalized)) tombstones.push({ ...t, addedAt: Date.now() });
+          if (!tombstones.some(r => r.projectId === projectId && r.normalized === t.normalized)) {
+            tombstones.push({ ...t, projectId, addedAt: Date.now() });
+          }
         }
         p.entries = p.entries.filter(e => e.id !== item.id);
-        p.proposals = p.proposals.filter(e => e.key !== item.key && !c.forgotten(e.text));
-        p.cleanup = { ids: [...new Set([...(p.cleanup?.ids ?? []), item.id])], terms: [...terms] };
+        p.proposals = p.proposals.filter(e => e.key !== item.key && !c.forgotten(e.text, e.source.cid));
+        p.cleanup = {
+          ids: [...new Set([...(p.cleanup?.ids ?? []), item.id])],
+          terms: [...(p.cleanup?.terms ?? []), ...[...terms].map(term => ({ term, projectId }))],
+        };
       }
       c.doc.summaryRevision = (c.doc.summaryRevision ?? 0) + 1;
     } else {
@@ -386,7 +439,8 @@ export async function updatePreferences(d: PreferenceWriter, change: P.MemoryPre
   if (work) {
     d.invalidateHistory();
     try {
-      const results = await Promise.allSettled([d.revokePlans(work.ids), ...work.terms.map(async term => d.cleanupTerm(term))]);
+      const results = await Promise.allSettled([d.revokePlans(work.ids), ...work.terms.map(async entry =>
+        typeof entry === "string" ? d.cleanupTerm(entry) : d.cleanupTerm(entry.term, entry.projectId))]);
       if (results.some(r => r.status === "rejected")) throw new Error("cleanup_pending");
       await d.harness.commit(async tx => {
         const state = (await tx.doc(BuiltinMemoryDoc)).preferences;

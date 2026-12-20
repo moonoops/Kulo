@@ -23,6 +23,7 @@ import { createMemoryFlushExtension, type MemoryFlushHost } from "./memory-flush
 import { capturePreferences, capturePreferencesInTx } from "./memory-preferences.js";
 import type { createMemoryLifecycleExtension } from "./memory-lifecycle.js";
 import { PersonalityDoc } from "./personality.js";
+import { forgottenForScope } from "./personality-doc.js";
 import { isWorkerRelayCommitted } from "./scheduler-relay.js";
 import type { ScrubWatermarkOptions } from "./scrub-watermark.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "./settings-doc.js";
@@ -177,7 +178,7 @@ export class HubMemoryRuntime {
           caller,
           query,
           redact: this.#deps.redact,
-          forgottenTerms: personalityDoc?.forgottenTerms ?? [],
+          forgottenTerms: forgottenForScope(personalityDoc, caller.projectId),
           signal: ctx.abortSignal,
         });
         if (hits === undefined) return undefined;
@@ -216,8 +217,8 @@ export class HubMemoryRuntime {
   }
   isScrubClean = (): boolean => this.#scrubClean;
   startBuiltinMemory = (context: Context = BACKGROUND_CONTEXT) => this.builtinMemory.start(context);
-  forgetFromBuiltinMemory = async (term: string, context: Context = BACKGROUND_CONTEXT) => {
-    const result = await this.builtinMemory.forgetPrivateTerm(term, context);
+  forgetFromBuiltinMemory = async (term: string, context: Context = BACKGROUND_CONTEXT, projectId?: string | null) => {
+    const result = await this.builtinMemory.forgetPrivateTerm(term, context, projectId);
     await this.#deps.purgeLegacyHistory?.();
     return result;
   };
@@ -297,9 +298,9 @@ export class HubMemoryRuntime {
     }
   }
 
-  async forgetFromWorkingMemory(term: string, reason?: string, context: Context = BACKGROUND_CONTEXT): Promise<{ removedRecords: number }> {
-    const res = await revokeWorkingMemoryTerm(this.#deps.getHarness(), this.#deps.redact, term, context);
-    await this.#deps.getMemoryLifecycle().revokePrivateRetainsForTerm(term, reason, context).catch(() => {});
+  async forgetFromWorkingMemory(term: string, reason?: string, context: Context = BACKGROUND_CONTEXT, projectId?: string | null): Promise<{ removedRecords: number }> {
+    const res = await revokeWorkingMemoryTerm(this.#deps.getHarness(), this.#deps.redact, term, context, undefined, projectId);
+    await this.#deps.getMemoryLifecycle().revokePrivateRetainsForTerm(term, reason, context, projectId);
     return { removedRecords: res.removedRecords };
   }
 

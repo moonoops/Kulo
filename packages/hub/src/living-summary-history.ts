@@ -10,7 +10,8 @@ import { KuloUserEntry } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
 import { isSafeMemoryText } from "./hindsight.js";
 import { hasAppleHealthPrivateMarkers, type SummaryAccess, type SummaryScope } from "./living-summary.js";
-import { PersonalityDoc, findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
+import { PersonalityDoc, findMatchingForgottenTerm } from "./personality.js";
+import { forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
@@ -31,9 +32,9 @@ async function scopeState(tx: Tx, d: HistoryDeps, live = false) {
   if (!doc.historyFloors || !(builtin || (live && d.memory.getActiveMemoryMode() === "hindsight"))) return;
   const state = await tx.doc(KuloStateDoc);
   const projects = await tx.doc(KuloProjectsDoc);
-  const forgotten = (await tx.doc(PersonalityDoc)).forgottenTerms ?? [];
+  const personality = await tx.doc(PersonalityDoc);
   const shared = builtin ? d.memory.isSharedEffectiveActive() : d.memory.getExternalMemoryMode() === "hindsight";
-  return { doc, state, projects, forgotten, shared, builtin };
+  return { doc, state, projects, personality, shared, builtin };
 }
 type HistoryState = NonNullable<Awaited<ReturnType<typeof scopeState>>>;
 
@@ -60,7 +61,8 @@ function sourceFor(topic: P.TopicSummary | undefined, { state, projects, doc, sh
 }
 type TopicSource = NonNullable<ReturnType<typeof sourceFor>>;
 
-async function selectionVersion(tx: Tx, { doc, forgotten }: HistoryState, source: TopicSource) {
+async function selectionVersion(tx: Tx, { doc, personality }: HistoryState, source: TopicSource) {
+  const forgotten = forgottenForScope(personality, source.projectId);
   const { topic, scope, cid, floor, projectName } = source;
   const head = await tx.latestEntryId(cid);
   return createHash("sha256").update(JSON.stringify([
@@ -97,9 +99,10 @@ function restrictedEntry(e: EntryRecord) {
 }
 
 function eligibleText(
-  e: EntryRecord, s: TopicSource, forgotten: readonly ForgottenTermEntry[], redact: HistoryDeps["redact"],
+  e: EntryRecord, s: TopicSource, ctx: HistoryState, redact: HistoryDeps["redact"],
 ): string | undefined {
   if (e.conversationId !== s.cid || !KuloUserEntry.is(e) || marksPrivateHealthTurn(e) || restrictedEntry(e)) return;
+  if (ctx.doc.preferences?.revokedSources?.[s.cid + ":" + e.id]) return;
   const data = e.data;
   if (data?.kuloContentVersion !== 1 || typeof data.text !== "string" || !Array.isArray(data.attachments)) return;
   // Unstamped project or movable conversation entries have no trustworthy original grant.
@@ -112,7 +115,7 @@ function eligibleText(
     || hasAppleHealthPrivateMarkers(raw) || !isSafeMemoryText(raw) || isSuspiciousMemoryInstruction(raw)
     || P.redactSecrets(P.redactSensitiveText(redact(raw))) !== raw) return;
   const text = raw.replace(/\s+/g, " ").trim();
-  return findMatchingForgottenTerm(text, forgotten) ? undefined : text;
+  return findMatchingForgottenTerm(text, forgottenForScope(ctx.personality, s.projectId)) ? undefined : text;
 }
 
 async function selectEntries(tx: Tx, s: TopicSource, ctx: HistoryState, d: HistoryDeps) {
@@ -126,7 +129,7 @@ async function selectEntries(tx: Tx, s: TopicSource, ctx: HistoryState, d: Histo
     if (turn.private || !isNonToolCallAssistantEntry(entries[turn.to - 1]!)
       || entries.slice(turn.from, turn.to).some(restrictedEntry)) continue;
     const entry = entries[turn.from]!;
-    const text = eligibleText(entry, s, ctx.forgotten, d.redact);
+    const text = eligibleText(entry, s, ctx, d.redact);
     if (!text || seen.has(text)) continue;
     ids.push(Number(entry.id));
     seen.add(text);
@@ -200,7 +203,7 @@ async function selectedText(tx: Tx, d: HistoryDeps, ctx: HistoryState, projectId
   const texts = new Set<string>();
   for (const ref of refs.sort((a, b) => b.id - a.id).slice(0, MAX_EXCERPTS)) {
     const entry = await tx.entry(ref.id as EntryId);
-    const text = entry && eligibleText(entry, ref.source, ctx.forgotten, d.redact);
+    const text = entry && eligibleText(entry, ref.source, ctx, d.redact);
     if (text) texts.add(text);
   }
   return [...texts];
@@ -235,7 +238,7 @@ export function summaryAccess(d: HistoryDeps): SummaryAccess {
         for (const id of input.inputEntryIds.slice(-MAX_EXCERPTS)) {
           if (!Number.isSafeInteger(id) || id <= floor) continue;
           const e = await tx.entry(id as EntryId);
-          const text = e && eligibleText(e, origin, ctx.forgotten, d.redact);
+          const text = e && eligibleText(e, origin, ctx, d.redact);
           if (text) texts.push(text);
         }
         if (!texts.length) return;

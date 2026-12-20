@@ -10,6 +10,17 @@ export interface PersonalityState {
   revision: number; settings: PersonalitySettings; relationshipStatus: RelationshipUpdateStatus;
   sourceCursor: number; identityProposal: IdentityProposal | null;
   pendingUpdate: PendingRelationshipUpdate | null; forgottenTerms?: ForgottenTermEntry[];
+  /** Unlike explicit global forget requests, deleting a preference only revokes its own scope. */
+  forgottenPreferences?: Array<ForgottenTermEntry & { projectId: string | null }>;
+}
+
+export function forgottenForScope(state: Readonly<PersonalityState> | undefined, projectId?: string | null, source?: "relationship"): ForgottenTermEntry[] {
+  const global = state?.forgottenTerms ?? [];
+  if (!state?.forgottenPreferences?.length) return global;
+  // All projects read the same personal relationship.md. A project-owned
+  // preference, history excerpt or summary still has its own independent grant.
+  return global.concat(state.forgottenPreferences.filter(t =>
+    t.projectId === (projectId ?? null) || (source === "relationship" && t.projectId === null)));
 }
 
 export const defaultPersonalitySettings = (): PersonalitySettings => ({

@@ -18,6 +18,7 @@ import {
   type MemoryCallerContext,
 } from "./hindsight.js";
 import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
+import { forgottenForScope } from "./personality-doc.js";
 import { isWorkerRelayCommitted } from "./scheduler-relay.js";
 import { KuloStateDoc, resolveTicketExecutionScope } from "./state.js";
 import { memoryCallerFromState } from "./tools-memory.js";
@@ -118,9 +119,10 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     ]);
     const rec = lifecycle?.privateRetains?.[input.sourceId];
     if (rec?.revokedAt || rec?.status === "revoked" || rec?.status === "cancelled") return { authorized: false, reason: "REVOKED" };
-    if ((personalityDoc?.forgottenTerms ?? []).some((t) => matchesForgottenTerm(input.content, t.term))) return { authorized: false, reason: "FORGOTTEN" };
     const liveRec = (wmDoc?.buckets?.global ?? []).find((r) => r.id === input.recordId);
     if (!liveRec || liveRec.status !== "active") return { authorized: false, reason: "RECORD_INACTIVE" };
+    const terms = forgottenForScope(personalityDoc, liveRec.provenance.projectId);
+    if (terms.some(t => matchesForgottenTerm(input.content, t.term))) return { authorized: false, reason: "FORGOTTEN" };
     if (liveRec.provenance.topicId && (!state?.topics?.[liveRec.provenance.topicId] || state.topics[liveRec.provenance.topicId]!.deletedAt !== undefined)) {
       return { authorized: false, reason: "TOPIC_DELETED" };
     }
@@ -396,13 +398,16 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     return enqueued;
   };
 
-  const revokePrivateRetainsForTerm = async (term: string, reason: string | undefined, context: Context = BACKGROUND_CONTEXT): Promise<number> => {
+  const revokePrivateRetainsForTerm = async (term: string, reason: string | undefined, context: Context = BACKGROUND_CONTEXT, projectId?: string | null): Promise<number> => {
     let revoked = 0;
     await host.getHarness().commit(async (tx) => {
       const retains = (await tx.doc(MemoryLifecycleDoc)).privateRetains;
       if (!retains) return;
+      const state = projectId === undefined ? undefined : await tx.doc(KuloStateDoc);
       const now = Date.now();
       for (const r of Object.values(retains)) {
+        const topic = state?.conversationToTopic?.[String(r.conversationId)];
+        if (projectId !== undefined && (topic ? state?.topics?.[topic]?.projectId ?? null : null) !== projectId) continue;
         if ((!matchesForgottenTerm(r.content, term) && !matchesForgottenTerm(r.title, term)) || (r.status === "revoked" && r.revokedAt)) continue;
         r.status = "revoked";
         r.revokedAt = now;

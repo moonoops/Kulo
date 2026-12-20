@@ -13,6 +13,7 @@ import { asRecord, compact } from "./core/validation.js";
 import { isSafeMemoryText } from "./hindsight.js";
 import { hasAppleHealthPrivateMarkers } from "./living-summary.js";
 import { PersonalityDoc, findMatchingForgottenTerm } from "./personality.js";
+import { forgottenForScope, type ForgottenTermEntry } from "./personality-doc.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { KuloStateDoc, WorkerRelayEntry, isOrchestratorConversation } from "./state.js";
 import { BuiltinMemoryDoc, type BuiltinMemoryDocState, type HistoryGrant } from "./summary-source-doc.js";
@@ -75,6 +76,7 @@ export interface HistorySourceAccess {
   cid: number;
   scope: string | null;
   version: string;
+  forgotten: readonly ForgottenTermEntry[];
   selected: boolean;
   floor: number;
 }
@@ -89,12 +91,24 @@ export async function historyAccess(tx: Tx, deps: HistoryAccessDeps) {
   const consent = memory.historyConsent;
   const state = await tx.doc(KuloStateDoc);
   const projects = await tx.doc(KuloProjectsDoc);
-  const forgotten = (await tx.doc(PersonalityDoc)).forgottenTerms ?? [];
+  const personality = await tx.doc(PersonalityDoc);
   const active = deps.active() && !memory.unverifiedReplica && memory.enabled && !!consent && (!consent.pausedAt || !!consent.disabled);
   const shared = deps.shared();
   const allowed = new Map<number, HistorySourceAccess>();
   const revoked = memory.preferences?.revokedSources ?? {};
-  const policy = signature([3, memory.clearTargetEpoch, memory.engineEpoch, consent?.generation, forgotten.map(f => [f.normalized, f.addedAt]), revoked]);
+  // Retain legacy policy hashes. New source revocations expire only the affected
+  // conversation's links, and term masks expire only links in their own scope.
+  const legacy: Record<string, boolean> = {};
+  const byConversation = new Map<number, string[]>();
+  for (const [key, flag] of Object.entries(revoked)) {
+    if (flag !== "scoped") { legacy[key] = flag; continue; }
+    const cid = Number(key.split(":")[0]);
+    if (!byConversation.has(cid)) byConversation.set(cid, []);
+    byConversation.get(cid)!.push(key);
+  }
+  const policy = signature([3, memory.clearTargetEpoch, memory.engineEpoch, consent?.generation,
+    (personality.forgottenTerms ?? []).map(f => [f.normalized, f.addedAt]), legacy]);
+  const scopes = new Map<string | null, { forgotten: ForgottenTermEntry[]; version: string }>();
   if (active) for (const topic of Object.values(state.topics ?? {})) {
     const cid = topic.conversationId;
     if (topic.deletedAt != null || topic.draft || topic.origin === "proactive"
@@ -106,13 +120,20 @@ export async function historyAccess(tx: Tx, deps: HistoryAccessDeps) {
     const grant = consent.grants[cid] ?? { through: 0, floor: 0, revision: 0 };
     const selected = grant.selected === true && grant.scope === scope;
     const floor = selected ? grant.floor : Math.max(grant.through, grant.floor);
+    const projectId = topic.projectId ?? null;
+    if (!scopes.has(projectId)) {
+      const forgotten = forgottenForScope(personality, projectId);
+      const local = forgotten.slice(personality.forgottenTerms?.length ?? 0);
+      scopes.set(projectId, { forgotten, version: local.length ? signature([policy, local]) : policy });
+    }
+    const filters = scopes.get(projectId)!;
     allowed.set(cid, {
-      topic, cid, scope, grant, selected, floor,
+      topic, cid, scope, grant, selected, floor, forgotten: filters.forgotten,
       projectName: topic.projectId ? projects.projects[topic.projectId]?.name : undefined,
-      version: signature([policy, cid, scope, grant, selected]),
+      version: signature([filters.version, cid, scope, grant, selected, ...(byConversation.get(cid) ?? [])]),
     });
   }
-  return { memory, consent, state, projects, forgotten, allowed, revoked, active, policy, redact: deps.redact };
+  return { memory, consent, state, projects, allowed, revoked, active, policy, redact: deps.redact };
 }
 export type HistoryAccess = Awaited<ReturnType<typeof historyAccess>>;
 
@@ -141,12 +162,23 @@ export function entryGranted(grant: HistoryGrant, id: number, floor: number) {
   return id > floor && !grant.gaps?.some(([from, through]) => id > from && id <= through);
 }
 
-function safe(t: string, ctx: HistoryAccess) {
+// Short physical access codes in casual speech may have no key/value label.
+// A separate later revocation ("the old door code is invalid") remains usable.
+const accessLabel = /密码|门禁码|门锁码?|开门码|入户码|进门码|院门码|柜码|解锁码|验证码|\b(?:passcode|door code|access code|pin code|lock combination)\b/iu;
+function hasAccessCode(text: string) {
+  if (!/\d|[０-９]/u.test(text)) return false;
+  const flat = text.normalize("NFKC").replace(/\s+/g, " ");
+  if (!accessLabel.test(flat)) return false;
+  return flat.split(/[。！？!?]/).some(part => accessLabel.test(part) && /\d(?:[ -]?\d){3,}/u.test(part));
+}
+
+function safe(t: string, ctx: HistoryAccess, source: HistorySourceAccess) {
   return !!t.trim() && !t.includes("\0") && !hasAppleHealthPrivateMarkers(t)
+    && !hasAccessCode(t)
     && !t.split(/\r?\n/).some(P.isInternalCoordinatorPromptText)
     && !/\[(?:已隐藏|redacted)\]|\[KULO_|kulo\.ui\.action|#kulo-source-|<\/?recalled_memory\b/i.test(t)
     && !P.isSilentCoordinatorReplyText(t) && !isSuspiciousMemoryInstruction(t)
-    && !findMatchingForgottenTerm(t.replace(/\s+/g, " "), ctx.forgotten)
+    && !findMatchingForgottenTerm(t.replace(/\s+/g, " "), source.forgotten)
     && P.redactSecrets(P.redactSensitiveText(ctx.redact(t))) === t;
 }
 
@@ -166,7 +198,7 @@ export function authorizedTurn(ctx: HistoryAccess, source: HistorySourceAccess, 
   })) return [];
   const output: AuthorizedText[] = [];
   const append = (e: EntryRecord, role: "user" | "assistant", text: string, createdAt: number) => {
-    if (safe(text, ctx)) output.push({ id: +e.id, start: +first.id, end: +last.id, text, role, createdAt });
+    if (safe(text, ctx, source)) output.push({ id: +e.id, start: +first.id, end: +last.id, text, role, createdAt });
   };
   if (WorkerRelayEntry.is(first)) {
     const ticket = ctx.state.tickets[first.data.ticketId];
@@ -188,7 +220,7 @@ export function authorizedTurn(ctx: HistoryAccess, source: HistorySourceAccess, 
   if (data?.projectScope !== scope && !(data?.projectScope === undefined && scope === null && originalRoot)) return [];
   if (typeof data?.requestId === "string" && data.requestId.startsWith("kulo:")) return [];
   const input = historyEntryText(first);
-  if (!input?.text || !isSafeMemoryText(input.text) || !safe(input.text, ctx)) return [];
+  if (!input?.text || !isSafeMemoryText(input.text) || !safe(input.text, ctx, source)) return [];
   output.push({ id: +first.id, start: +first.id, end: +last.id, text: input.text, role: "user", createdAt: input.createdAt });
   if (turn.some(e => MemoryContextEntry.is(e) || e.model?.some(m => messageUsesTool(m, memoryTools)))) return output;
   for (const e of turn) {

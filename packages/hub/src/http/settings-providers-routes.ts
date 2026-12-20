@@ -82,9 +82,9 @@ const builtinMemoryRouter = createHubRouter<HubHttpRouteContext>([
       ...summaryDeps(c),
       revokePlans: preferenceIds => c.hub.ongoingTasks.revoke({ preferenceIds }),
       invalidateHistory: () => bm(c).history.schedule(),
-      cleanupTerm: async term => {
-        await c.hub.memoryRuntime.forgetFromBuiltinMemory(term);
-        await c.hub.memoryRuntime.forgetFromWorkingMemory(term);
+      cleanupTerm: async (term, projectId) => {
+        await c.hub.memoryRuntime.forgetFromBuiltinMemory(term, undefined, projectId);
+        await c.hub.memoryRuntime.forgetFromWorkingMemory(term, undefined, undefined, projectId);
       },
     }, change);
   }, { keys: ["action", "id", "expectedRevision", "text", "confirm"], maxBytes: 4096, err: () => bmErr("preference_invalid", "偏好参数无效。") }],

@@ -63,7 +63,7 @@ export interface MainBrainRunnerDeps {
   envManager: Pick<EnvManager, "requestExternalAgent" | "getEnvDescriptor" | "listEnvs" | "localEnvId">
     & Partial<Pick<EnvManager, "onExternalAgentStreamDelta">>;
   getSettings: () => MainBrainSettingsSlice; ambientModel?: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
-  listProjects?: () => Promise<P.ProjectView[]>; getIdentityDocuments?: () => IdentityDocuments | Promise<IdentityDocuments>;
+  listProjects?: () => Promise<P.ProjectView[]>; getIdentityDocuments?: (projectId?: string) => IdentityDocuments | Promise<IdentityDocuments>;
   getTopicMeta?: (topicId: string) => Promise<MainBrainTopicMeta | undefined>;
   getLivingSummary?: (projectId?: string, query?: string) => Promise<string | undefined>;
   getPreferences?: (projectId?: string, query?: string) => Promise<string | undefined>;
@@ -555,7 +555,7 @@ export class MainBrainAcpRunner {
       const preferences = prefs?.trim() ? this.#redact(prefs.trim()) : undefined;
       const preferencesHash = preferences ? DS.shortPromptHash(preferences) : undefined;
       const cleanLivingSummary = [preferences, livingSummary?.trim() && this.#redact(livingSummary.trim())].filter(Boolean).join("\n") || undefined;
-      const identityDocuments = await this.#d.getIdentityDocuments?.();
+      const identityDocuments = await this.#d.getIdentityDocuments?.(topicMeta?.projectId);
       if (stopped()) return;
       const promptCtx = {
         agentName: settings.presentation?.agentName, language: settings.presentation?.language,

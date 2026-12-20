@@ -4,6 +4,7 @@ import { wrapUntrustedXmlBlock } from "@kulo/protocol";
 import { chatProjectScope } from "./chat-project-scope.js";
 import { historyRevocations } from "./history-revocations.js";
 import { findMatchingForgottenTerm, PersonalityDoc } from "./personality.js";
+import { forgottenForScope } from "./personality-doc.js";
 import { ProjectError } from "./projects.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
@@ -34,7 +35,7 @@ export async function persistVoiceFact(
       || state.conversationToTopic?.[String(cid)] !== topic.id) return;
     const projectScope = await chatProjectScope(tx, topic, undefined, deps.projectScope ?? null);
     const memory = await tx.doc(BuiltinMemoryDoc);
-    if (memory.unverifiedReplica || findMatchingForgottenTerm(text, (await tx.doc(PersonalityDoc)).forgottenTerms ?? [])) return;
+    if (memory.unverifiedReplica || findMatchingForgottenTerm(text, forgottenForScope(await tx.doc(PersonalityDoc), topic.projectId))) return;
     const entry = await tx.appendEntry(VoiceFactEntry, cid, { data: {
       topicId: topic.id, callId, text, createdAt: Date.now(), projectScope,
       clearEpoch: memory.clearTargetEpoch, excludeFromMemory: true,

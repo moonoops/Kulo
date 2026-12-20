@@ -14,6 +14,7 @@ import { compact, isRecord } from "./core/validation.js";
 import { isSafeMemoryText, stripJsonFence } from "./hindsight.js";
 import { DONE } from "./memory-lifecycle.js";
 import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
+import { forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
 import { isContextSyncEntry } from "./task-boards.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
@@ -442,9 +443,10 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         const [liveState, liveProjects, personalityDoc] = await Promise.all([h.snapshot(KuloStateDoc, context), h.snapshot(KuloProjectsDoc, context), h.snapshot(PersonalityDoc, context)]);
         const liveNow = resolveLiveTopic(liveState, convId, settingsDoc, liveProjects);
         if (!liveNow) return stop();
+        const forgottenTerms = forgottenForScope(personalityDoc, liveNow.topic.projectId);
         const parsed = parseFlushExtraction({
           rawJson, batch: batch.items, conversationId: convId, topicId: liveNow.topicId,
-          projectId: liveNow.topic.projectId ?? undefined, redact: host.redact, forgottenTerms: personalityDoc?.forgottenTerms, now: now(),
+          projectId: liveNow.topic.projectId ?? undefined, redact: host.redact, forgottenTerms, now: now(),
         });
         if (!parsed.ok) return recordFailure(parsed.reason);
         // An idle model never writes an inferred fact into the active profile or the recall store.
@@ -469,7 +471,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
             await host.proposePreferences?.(tx, convId, before.preferences?.revision ?? 0, parsed.records);
           }
           await host.onFlushCommitInTx?.(tx, compact({
-            conversationId: convId, trigger, verifiedRecords: before ? [] : verified, forgottenTerms: personalityDoc?.forgottenTerms ?? [],
+            conversationId: convId, trigger, verifiedRecords: before ? [] : verified, forgottenTerms,
             expectedClearEpoch: task.input.expectedClearEpoch, expectedEngineEpoch: task.input.expectedEngineEpoch,
             advanceIdleFloorEntryId: isIdle ? batch.nextLastFlushedEntryId : undefined,
             advanceIdleFloorCharOffset: isIdle ? batch.nextLastFlushedCharOffset : undefined,

@@ -144,7 +144,7 @@ const PRIVATE_HINDSIGHT_SPECS: readonly HindsightSpecRow[] = [
 export function createHindsightTools(options: {
   getMemoryConfig: () => HindsightMemoryConfig;
   defaultBank: MemoryBank;
-  getForgottenTerms?: () => Promise<ForgottenTermEntry[]>;
+  getForgottenTerms?: (projectId?: string) => Promise<ForgottenTermEntry[]>;
   forgetMemory?: (term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal) => Promise<MemoryForgetOutcome>;
 }) {
   const run = async (
@@ -167,7 +167,7 @@ export function createHindsightTools(options: {
     }
     if (bank === "private" && (toolName === "hindsight_retain" || toolName === "hindsight_ingest_document") && options.getForgottenTerms) {
       const candidate = [typeof rest.title === "string" ? rest.title : "", typeof rest.content === "string" ? rest.content : ""].join("\n");
-      const matched = findMatchingForgottenTerm(candidate, await options.getForgottenTerms());
+      const matched = findMatchingForgottenTerm(candidate, await options.getForgottenTerms(caller.projectId));
       if (matched) return toolErrorResult(`拒绝写入私有记忆：内容命中用户已遗忘词条「${matched.term}」。`);
     }
     const res = await executeHindsightTool({ toolName, args: rest, bank, config: options.getMemoryConfig(), caller, signal: context.abortSignal });
@@ -220,7 +220,7 @@ export interface BuiltinMemoryToolPort {
   }) => Promise<{ id: string; bank: MemoryBank; inserted: boolean; status?: "pending_review" }>;
   recallForTool: (input: {
     caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind;
-    limit?: number; afterMs?: number; beforeMs?: number;
+    limit?: number; afterMs?: number; beforeMs?: number; includeDefaults?: boolean;
   }) => Promise<BuiltinMemoryRecallHit[]>;
 }
 
@@ -274,7 +274,7 @@ export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort;
         const { caller, bank } = await resolveAccess(api, ctx, args.bank, false);
         if (caller.role === "router" && bank === "shared" && !caller.projectId && args.scope === "project") throw new Error(SHARED_UNBOUND_MSG);
         const hits = await options.port.recallForTool(compact({
-          caller, bank, query, scope: args.scope, afterMs, beforeMs,
+          caller, bank, query, scope: args.scope, afterMs, beforeMs, includeDefaults: true,
           limit: args.limit !== undefined ? Math.min(20, Math.max(1, Math.trunc(args.limit))) : undefined,
         }));
         return {

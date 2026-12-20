@@ -458,7 +458,7 @@ export function createMainBrainWiring(d: {
     getEffectiveConfig: () => HindsightMemoryConfig;
     builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">
       & Partial<Pick<BuiltinMemoryService, "setExternalBusyCheck" | "history">>;
-    getForgottenTerms: () => Promise<ForgottenTermEntry[]>;
+    getForgottenTerms: (projectId?: string, source?: "relationship") => Promise<ForgottenTermEntry[]>;
   };
   history: Pick<KuloConversationHistory, "search">; uploads: MainBrainUploadReader; projects: Pick<KuloProjects, "list">;
   tickets: {
@@ -491,10 +491,10 @@ export function createMainBrainWiring(d: {
     getSkillBundlePaths: d.getSkillBundlePaths,
     resolveEnabledMcpTools: d.resolveEnabledMcpTools,
     listProjects: () => d.projects.list(BACKGROUND_CONTEXT),
-    getIdentityDocuments: async () => {
+    getIdentityDocuments: async projectId => {
       const docs = readIdentityContext(d.getIdentityDir());
       const relationship = docs.find(doc => doc.file === "relationship.md");
-      if (relationship) relationship.text = relationshipForModel(relationship.text, await d.memory.getForgottenTerms());
+      if (relationship) relationship.text = relationshipForModel(relationship.text, await d.memory.getForgottenTerms(projectId, "relationship"));
       return docs;
     },
     getTopicMeta: async (tid) => (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.topics?.[tid],

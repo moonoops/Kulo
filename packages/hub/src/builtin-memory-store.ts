@@ -222,6 +222,7 @@ export interface BuiltinMemoryRecallScope {
   callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; topicId?: string;
   scopeFilter?: BuiltinMemoryScopeKind; limit?: number; afterMs?: number; beforeMs?: number;
   excludeIds?: ReadonlySet<string>; resolveTopicState?: (topicId: string) => BuiltinMemoryTopicLiveState | undefined;
+  excludePrivate?: (content: string, sourceProjectId?: string) => boolean;
   queryVector?: Float32Array; embeddingModel?: string; now?: number;
   onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
 }
@@ -483,7 +484,9 @@ export class BuiltinMemoryStore {
       : scope.scopeFilter === "project" ? row.scope_kind !== "global" && Boolean(scope.projectId) && effProj === scope.projectId
       : row.scope_kind === "global" || (!scope.projectId && !scope.topicId)
         || (row.scope_kind === "project" ? Boolean(scope.projectId) && effProj === scope.projectId : Boolean(scope.topicId) && row.topic_id === scope.topicId);
-    return ok ? { allowed: true, effectiveProjectId: effProj } : { allowed: false };
+    // Filter before merging equal text so a revoked source cannot hide another
+    // scope's independent copy, or count as corroboration for it.
+    return ok && !scope.excludePrivate?.(row.content, effProj) ? { allowed: true, effectiveProjectId: effProj } : { allowed: false };
   }
 
   #buildAuthSql(scope: BuiltinMemoryRecallScope): { clause: string; params: Array<string | number>; impossible?: boolean } {
@@ -642,8 +645,10 @@ export class BuiltinMemoryStore {
   #enqueueDelete(targets: (db: DatabaseSync) => Array<{ id: string; bank: MemoryBank }>) {
     return this.#enqueue(() => !this.#hasDb() ? { removedRecords: 0, removedIds: [] } : this.#deleteTargets(targets(this.#sqlite.open())));
   }
-  forgetPrivateTerm(term: string): Promise<{ removedRecords: number; removedIds: string[] }> {
-    return this.#enqueueDelete((db) => (db.prepare("SELECT id, content FROM memories WHERE bank = 'private'").all() as Array<{ id: string; content: string }>)
+  forgetPrivateTerm(term: string, projectId?: string | null): Promise<{ removedRecords: number; removedIds: string[] }> {
+    const filter = projectId === undefined ? "" : " AND project_id IS ?";
+    return this.#enqueueDelete((db) => (db.prepare("SELECT id, content FROM memories WHERE bank = 'private'" + filter)
+      .all(...(projectId === undefined ? [] : [projectId])) as Array<{ id: string; content: string }>)
       .filter((r) => matchesForgottenTerm(r.content, term)).map((r) => ({ id: r.id, bank: "private" as const })));
   }
   purgeScope(scope: { topicId?: string; projectId?: string; conversationIds?: readonly number[] }): Promise<{ removedRecords: number; removedIds: string[] }> {

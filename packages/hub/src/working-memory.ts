@@ -326,9 +326,14 @@ function pruneBuckets(
   return { removedRecords: removed, flaggedConversationIds: [] };
 }
 
-export async function revokeWorkingMemoryTerm(harness: Harness, redact: (v: string) => string, term: string, ctx: Context = BG, rootConvId?: number) {
+export async function revokeWorkingMemoryTerm(
+  harness: Harness, redact: (v: string) => string, term: string, ctx: Context = BG, rootConvId?: number, projectId?: string | null,
+) {
   const rootId = rootConvId ?? S.resolveActiveRootConversationId(await harness.snapshot(S.KuloStateDoc, ctx));
-  return (await commitWorkingMemory(harness, redact, (doc) => pruneBuckets(doc, rootId, { shouldDrop: (r) => matchesForgottenTerm(r.summary, term), flagOnlyWhenRemoved: false }), ctx)).result;
+  return (await commitWorkingMemory(harness, redact, (doc) => pruneBuckets(doc, rootId, {
+    shouldDrop: r => (projectId === undefined || projectId === (r.provenance.projectId ?? null)) && matchesForgottenTerm(r.summary, term),
+    flagOnlyWhenRemoved: false,
+  }), ctx)).result;
 }
 
 export async function purgeDeletedScopeWorkingMemory(

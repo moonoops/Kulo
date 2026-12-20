@@ -16,6 +16,7 @@ import { getConnectionApplication } from "./connection-applications.js";
 import { normalizeSshPrivateKey } from "./connection-ssh-auth.js";
 import { compact } from "./core/validation.js";
 import { extractMcpOAuthSecrets, parseMcpOAuthVaultEntry } from "./mcp-oauth.js";
+import { isSpokenPreference } from "./memory-preference-language.js";
 import {
   allowedMcpSecretKey, getMcpPreset, instructionsField, isLocalBoundMcp, isMcpHttpOAuth,
   isSafeAuthHeader, mcpBinding, normalizeMcpConnectionFields, prepareMcpSaveDraft, textField,
@@ -53,7 +54,7 @@ const META_KEYS = [
 ] as const;
 const APP_INPUT_RE = /(?:invalid_input|invalid_parameters|action_unsupported|resource_unavailable|target_unavailable|mailbox_unavailable|send_rejected|rate_limited)$/;
 const CHAT_PREFIX: Dict = { ssh: "SSH", "api-key": "API", custom: "自定义", account: "账号" };
-const INFO_RE = /^(?:(?:请|帮我|替我|麻烦你|请帮我)[\t ]*)?(?:记住|记一下|记录一下|记录下来)[\t ]*我的[\t ]*([^\r\n:：是为，,]{1,60})[\t ]*(?:[:：]|是|为|，|,)[\t ]*([\s\S]+)$/u;
+const INFO_RE = /^(?:(?:请|帮我|替我|麻烦你|请帮我)[\t ]*)?(?:记住|记一下|记录一下|记录下来)[\t ]*我的[\t ]*([^\r\n:：是为，,]{1,60})[\t ]*([:：是为，,])[\t ]*([\s\S]+)$/u;
 const INFO_BAD_NAME = /密码|口令|私钥|密钥|令牌|凭据|账号|帐号|验证码|证书|Cookie|Token|API|SSH|连接串|数据库|文件|代码|脚本|配置|设置|任务|要求|需求|命令|方案|程序/iu;
 const INFO_BAD_VAL = /(?:保存|写入|生成|修改|删除|创建|执行|运行|部署)[^\r\n。]{0,40}(?:文件|代码|脚本|配置|设置|项目|程序)|(?:文件|代码|脚本|配置|设置)[^\r\n。]{0,24}(?:保存|写入|修改|生成)/u;
 const DECLINE_RE = /(?:不要|别|无需|不必|不需要|不想|不能)(?:.{0,8})(?:保存|记住|存|记录)|\b(?:do\s+not|don't|never|without)\s+(?:save|store|remember)\b/iu;
@@ -161,8 +162,10 @@ function normalizedSecrets(v: unknown, kind: Kind, t?: McpTransportKind, auth?: 
 
 function informationRequest(text: string): { name: string; value: string } | undefined {
   const m = INFO_RE.exec(text.trim());
-  const name = m?.[1]!.trim(), value = m?.[2]!.trim();
-  return name && value && !INFO_BAD_NAME.test(name) && !INFO_BAD_VAL.test(value) ? { name, value } : undefined;
+  if (!m) return;
+  const name = m[1]!.trim(), value = m[3]!.trim();
+  return name && value && !INFO_BAD_NAME.test(name) && !INFO_BAD_VAL.test(value)
+    && !isSpokenPreference(name, m[2]!) ? { name, value } : undefined;
 }
 const requiresCustomSecretFallback = (s: CS) =>
   Object.entries(s).some(([k, v]) => k !== "privateKey" && typeof v === "string" && (/[\r\n]/.test(v) || v.length > 16_384));
