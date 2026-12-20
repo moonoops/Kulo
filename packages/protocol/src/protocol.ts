@@ -105,8 +105,16 @@ export interface VoiceCallSummaryView {
   callId: string; durationMs: number; turnCount: number; delegatedTicketIds: string[];
   startedAt?: number; endedAt?: number; turns?: VoiceCallTranscriptTurn[];
   video?: true; brief?: string; usage?: VoiceCallUsage; resumed?: true;
+  callIds?: string[]; callGroupId?: string; segmentCount?: number;
 }
-export interface VoiceCallSession { id: string; wsPath: string; inputSampleRate: number; outputSampleRate: number; transport?: "webrtc"; liveTools?: true }
+export interface VoiceCallCreateRequest {
+  topicId: string; projectId?: string; clientId: string; commandId: string;
+  webrtc?: boolean; resumeCallId?: string; callGroupId?: string;
+}
+export interface VoiceCallSession {
+  id: string; wsPath: string; inputSampleRate: number; outputSampleRate: number;
+  transport?: "webrtc"; liveTools?: true; callGroupId?: string;
+}
 
 // --- Client <-> Hub WebSocket Protocol (/ws/client) ---
 
