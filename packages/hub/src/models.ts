@@ -67,7 +67,9 @@ export function resolveModelThinkingSelection(
   if (purpose !== "chat") {
     throw new Error(purpose === "image"
       ? `模型「${modelId}」是图像生成模型，请在工具技能的图像能力中使用。`
-      : `模型「${modelId}」是语音或实时音频模型，不能作为对话模型使用。`);
+      : purpose === "embedding" || purpose === "rerank"
+        ? `模型「${modelId}」是向量或重排模型，请在记忆设置中配置，不能作为对话模型使用。`
+        : `模型「${modelId}」是语音或实时音频模型，不能作为对话模型使用。`);
   }
   if (model?.reasoning && custom?.thinkingEnabled === false) {
     return { model: { provider, modelId: thinkingModelRef(modelId, "off") }, thinkingLevel: "off" };

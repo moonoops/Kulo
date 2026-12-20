@@ -1,0 +1,633 @@
+import { createHash } from "node:crypto";
+import { setImmediate as yieldToChat } from "node:timers/promises";
+import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
+import type { Harness } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import type { HistorySourceAccess } from "./authorized-history-access.js";
+import type { AuthorizedHistoryIndex, HistoryCandidate } from "./authorized-history-index.js";
+import type { BuiltinMemoryRecallHit, BuiltinMemoryStore } from "./builtin-memory-store.js";
+import { KuloHttpError } from "./core/errors.js";
+import { SerialQueue } from "./core/json-store.js";
+import { compact } from "./core/validation.js";
+import {
+  embedWithProvider, rerankWithProvider, RawRagClientError, type RawRagRerankHit, type ResolvedRawRagProviderModel,
+} from "./rawrag-client.js";
+import {
+  DEFAULT_LOCAL_EMBEDDING_PRESET, DEFAULT_LOCAL_RERANK_PRESET,
+  findLocalRawRagPreset, LocalRawRagError, LocalRawRagRuntime,
+} from "./rawrag-local-runtime.js";
+import { BuiltinMemoryDoc, type BuiltinMemoryDocState } from "./summary-source-doc.js";
+
+const DEFAULT_CFG: P.RawRagConfig = {
+  enabled: false,
+  revision: 1,
+  embedding: { source: "local", presetId: DEFAULT_LOCAL_EMBEDDING_PRESET },
+  rerank: { source: "local", presetId: DEFAULT_LOCAL_RERANK_PRESET },
+};
+
+const QUERY_CACHE_MAX = 64;
+const INDEX_BATCH = 16;
+const BACKOFF_MS = [30_000, 120_000, 300_000] as const;
+
+export class RawRagError extends KuloHttpError {
+  constructor(status: number, code: string, message: string) {
+    super(status, code, message);
+    this.name = "RawRagError";
+  }
+}
+
+const fail = (status: number, code: string, msg: string): never => {
+  throw new RawRagError(status, code, msg);
+};
+
+interface BreakerState {
+  failures: number;
+  pausedUntil: number;
+  authBlocked: boolean;
+  lastError?: string;
+}
+
+export interface RawRagServiceDeps {
+  stateDir: string;
+  getHarness: () => Harness;
+  store: BuiltinMemoryStore;
+  historyIndex: AuthorizedHistoryIndex;
+  redact: (text: string) => string;
+  isMemoryActive: () => boolean;
+  isPaused?: () => boolean;
+  getClearEpoch: () => number;
+  resolveProviderModel?: (providerId: string, modelId: string) => Promise<ResolvedRawRagProviderModel | undefined>;
+  localRuntime?: LocalRawRagRuntime;
+  fetch?: typeof globalThis.fetch;
+  onStatusChanged?: () => void;
+  now?: () => number;
+}
+
+export interface RawRagHistoryCandidateInput {
+  sources: readonly HistorySourceAccess[];
+  query: string;
+  ftsHits: ReadonlyArray<HistoryCandidate & { position?: number }>;
+  mode: "evidence" | "search";
+  limit: number;
+  role: "user" | "all";
+  after?: number;
+  before?: number;
+  excluded?: ReadonlySet<number>;
+  expired?: () => boolean;
+}
+
+export function computeRawRagModelKey(ref: P.RawRagModelRef | undefined): string | undefined {
+  if (!ref) return undefined;
+  const raw = ref.source === "local"
+    ? (ref.presetId ? `local:${ref.presetId}:v1` : "")
+    : (ref.providerId && ref.modelId ? `provider:${ref.providerId}:${ref.modelId}:v1` : "");
+  if (!raw) return undefined;
+  return "rr:" + createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
+function normalizeRef(raw: unknown, role: "embedding" | "rerank", allowNull: boolean): P.RawRagModelRef | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) {
+    if (allowNull) return null;
+    return undefined;
+  }
+  if (typeof raw !== "object") fail(400, "invalid_rawrag_model", "模型配置格式无效。");
+  const r = raw as Record<string, unknown>;
+  const source = r.source;
+  if (source !== "local" && source !== "provider") fail(400, "invalid_rawrag_model", "模型来源必须为 local 或 provider。");
+  if (source === "local") {
+    const presetId = typeof r.presetId === "string" ? r.presetId.trim() : "";
+    if (!findLocalRawRagPreset(role, presetId)) fail(400, "invalid_rawrag_preset", `未知的本机 ${role === "embedding" ? "Embedding" : "Rerank"} 预设模型。`);
+    return { source: "local", presetId };
+  }
+  const providerId = typeof r.providerId === "string" ? r.providerId.trim() : "";
+  const modelId = typeof r.modelId === "string" ? r.modelId.trim() : "";
+  if (!providerId || !modelId || providerId.length > 120 || modelId.length > 200) {
+    fail(400, "invalid_rawrag_model", "请选择有效的服务商与模型。");
+  }
+  return { source: "provider", providerId, modelId };
+}
+
+function cloneConfig(raw?: P.RawRagConfig): P.RawRagConfig {
+  if (!raw) return { ...DEFAULT_CFG, embedding: { ...DEFAULT_CFG.embedding! }, rerank: { ...DEFAULT_CFG.rerank! } };
+  return {
+    enabled: Boolean(raw.enabled),
+    revision: Number.isSafeInteger(raw.revision) && raw.revision >= 1 ? raw.revision : 1,
+    ...(raw.embedding ? { embedding: { ...raw.embedding } } : {}),
+    ...(raw.rerank === null ? { rerank: null } : raw.rerank ? { rerank: { ...raw.rerank } } : {}),
+  };
+}
+
+export class RawRagService {
+  readonly #d: RawRagServiceDeps;
+  readonly local: LocalRawRagRuntime;
+  readonly #indexQueue = new SerialQueue();
+  readonly #queryCache = new Map<string, Float32Array>();
+  readonly #breakers: Record<"embedding" | "rerank", BreakerState> = {
+    embedding: { failures: 0, pausedUntil: 0, authBlocked: false },
+    rerank: { failures: 0, pausedUntil: 0, authBlocked: false },
+  };
+  #cfg: P.RawRagConfig = cloneConfig();
+  #indexTimer: ReturnType<typeof setTimeout> | null = null;
+  #indexing = false;
+  #closed = false;
+
+  constructor(deps: RawRagServiceDeps) {
+    this.#d = deps;
+    this.local = deps.localRuntime ?? new LocalRawRagRuntime({
+      stateDir: deps.stateDir,
+      fetch: deps.fetch,
+      onStatus: () => deps.onStatusChanged?.(),
+    });
+  }
+
+  #now = () => this.#d.now?.() ?? Date.now();
+  #sanitize = (raw: string) => P.redactSensitiveText(this.#d.redact(raw)).replace(/\s+/g, " ").trim();
+  #activeModelKey = () => (this.#cfg.enabled ? computeRawRagModelKey(this.#cfg.embedding) : undefined);
+
+  isEnabled(): boolean {
+    return !this.#closed && this.#d.isMemoryActive() && !this.#d.isPaused?.() && this.#cfg.enabled && Boolean(this.#cfg.embedding);
+  }
+
+  #resetBreaker(role: "embedding" | "rerank"): void {
+    this.#breakers[role] = { failures: 0, pausedUntil: 0, authBlocked: false };
+  }
+
+  #isBreakerOpen(role: "embedding" | "rerank"): boolean {
+    const b = this.#breakers[role];
+    return b.authBlocked || (b.pausedUntil > 0 && this.#now() < b.pausedUntil);
+  }
+
+  #recordFailure(role: "embedding" | "rerank", err: unknown): void {
+    const b = this.#breakers[role];
+    const msg = err instanceof Error ? this.#d.redact(err.message) : "模型请求失败。";
+    b.lastError = msg;
+    if (err instanceof RawRagClientError && !err.retryable && (err.status === 401 || err.status === 403 || err.status === 400)) {
+      b.authBlocked = true;
+      b.failures += 1;
+      return;
+    }
+    b.failures += 1;
+    const delay = BACKOFF_MS[Math.min(b.failures - 1, BACKOFF_MS.length - 1)]!;
+    b.pausedUntil = this.#now() + delay;
+  }
+
+  #recordSuccess(role: "embedding" | "rerank"): void {
+    const b = this.#breakers[role];
+    if (b.failures > 0 || b.authBlocked || b.lastError) this.#resetBreaker(role);
+  }
+
+  onProvidersChanged(): void {
+    this.#resetBreaker("embedding");
+    this.#resetBreaker("rerank");
+    if (this.isEnabled()) this.scheduleIndexing();
+  }
+
+  onMemoryCleared(): void {
+    this.#queryCache.clear();
+  }
+
+  async start(ctx: Context = BG): Promise<void> {
+    if (this.#closed) return;
+    const doc = await this.#d.getHarness().snapshot(BuiltinMemoryDoc, ctx).catch(() => undefined);
+    this.#cfg = cloneConfig((doc as BuiltinMemoryDocState | undefined)?.rawRag);
+    if (this.isEnabled()) this.scheduleIndexing();
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    if (this.#indexTimer) clearTimeout(this.#indexTimer);
+    this.#indexTimer = null;
+    await this.#indexQueue.drain().catch(() => {});
+    await this.local.close().catch(() => {});
+    this.#queryCache.clear();
+  }
+
+  async #resolveRef(role: "embedding" | "rerank", ref: P.RawRagModelRef | null | undefined): Promise<
+    | { kind: "disabled" }
+    | { kind: "local"; presetId: string }
+    | { kind: "provider"; conn: ResolvedRawRagProviderModel }
+    | { kind: "error"; message: string }
+  > {
+    if (!ref) return { kind: "disabled" };
+    if (ref.source === "local") {
+      const preset = findLocalRawRagPreset(role, ref.presetId);
+      return preset ? { kind: "local", presetId: preset.id } : { kind: "error", message: "所选本机预设模型不可用。" };
+    }
+    if (!ref.providerId || !ref.modelId) return { kind: "error", message: "未指定服务商或模型。" };
+    const conn = await this.#d.resolveProviderModel?.(ref.providerId, ref.modelId).catch(() => undefined);
+    if (!conn) return { kind: "error", message: "所选模型已移除或未在「模型 & 订阅」中配置。" };
+    const purpose = P.inferModelPurpose(conn.model ?? { id: conn.modelId });
+    if (purpose !== role) {
+      return { kind: "error", message: role === "embedding" ? "所选模型不是 Embedding 模型。" : "所选模型不是 Rerank 模型。" };
+    }
+    if (conn.authMode !== "none" && !conn.apiKey) {
+      return { kind: "error", message: "所选模型的服务密钥缺失或已失效，请在「模型 & 订阅」检查凭据。" };
+    }
+    return { kind: "provider", conn };
+  }
+
+  async #inspectModelState<S extends P.RawRagEmbeddingState | P.RawRagRerankState>(
+    role: "embedding" | "rerank",
+    ref: P.RawRagModelRef | null | undefined,
+  ): Promise<P.RawRagModelRuntimeStatus<S>> {
+    if (!ref) return { state: (role === "embedding" ? "unconfigured" : "disabled") as S };
+    const resolved = await this.#resolveRef(role, ref);
+    if (resolved.kind === "error") return { state: "error" as S, error: resolved.message };
+    if (resolved.kind === "local") {
+      const st = await this.local.getStatus(role, resolved.presetId);
+      const errMsg = st.error ?? (this.#breakers[role].lastError && st.state === "ready" ? this.#breakers[role].lastError : undefined);
+      return {
+        state: st.state as S,
+        ...(st.progress !== undefined ? { progress: st.progress } : {}),
+        ...(st.dim !== undefined ? { dim: st.dim } : {}),
+        ...(errMsg ? { error: errMsg } : {}),
+      };
+    }
+    const b = this.#breakers[role];
+    if (b.authBlocked) return { state: "error" as S, error: b.lastError ?? "模型服务鉴权失败。" };
+    return { state: "ready" as S, ...(b.pausedUntil > this.#now() && b.lastError ? { error: b.lastError } : {}) };
+  }
+
+  async getStateView(ctx: Context = BG): Promise<P.RawRagStateView> {
+    const doc = await this.#d.getHarness().snapshot(BuiltinMemoryDoc, ctx).catch(() => undefined);
+    this.#cfg = cloneConfig((doc as BuiltinMemoryDocState | undefined)?.rawRag);
+    const embedding = await this.#inspectModelState<P.RawRagEmbeddingState>("embedding", this.#cfg.embedding);
+    const rerank = await this.#inspectModelState<P.RawRagRerankState>("rerank", this.#cfg.rerank);
+    const modelKey = this.#activeModelKey();
+    const histStats = this.#d.historyIndex.vectorStats(modelKey);
+    const memStats = await this.#d.store.getEmbeddingStats(modelKey).catch(() => ({ totalMemories: 0, indexedMemories: 0 }));
+    const embeddingReady = embedding.state === "ready" && !this.#isBreakerOpen("embedding");
+    const active = this.isEnabled() && embeddingReady;
+    const degradedReason = !this.#cfg.enabled ? undefined
+      : !this.#d.isMemoryActive() ? "内置记忆未启用"
+      : embedding.state === "unprepared" ? "Embedding 本机模型尚未准备，当前使用全文检索"
+      : embedding.state === "preparing" ? "正在准备本机模型，当前使用全文检索"
+      : embedding.state === "error" || this.#isBreakerOpen("embedding") ? (embedding.error ?? this.#breakers.embedding.lastError ?? "Embedding 服务不可用，已回退全文检索")
+      : rerank.state === "unprepared" ? "Rerank 本机模型尚未准备，当前使用向量与全文混合检索"
+      : rerank.state === "error" || this.#isBreakerOpen("rerank") ? (rerank.error ?? this.#breakers.rerank.lastError ?? "Rerank 服务不可用，已回退混合检索")
+      : undefined;
+
+    return {
+      config: cloneConfig(this.#cfg),
+      status: compact({
+        active,
+        degradedReason,
+        embedding,
+        rerank,
+        indexing: compact({
+          pending: active && (this.#indexing || Boolean(this.#indexTimer) || histStats.indexedChunks < histStats.totalChunks || memStats.indexedMemories < memStats.totalMemories),
+          indexedChunks: histStats.indexedChunks,
+          totalChunks: histStats.totalChunks,
+          indexedMemories: memStats.indexedMemories,
+          totalMemories: memStats.totalMemories,
+          modelKey,
+        }),
+      }),
+      localPresets: this.local.listPresets(),
+    };
+  }
+
+  async updateConfig(input: P.RawRagUpdateRequest, ctx: Context = BG): Promise<P.RawRagStateView> {
+    if (typeof input?.enabled !== "boolean" || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
+      fail(400, "invalid_rawrag_request", "RawRAG 配置参数无效。");
+    }
+    const nextEmb = input.embedding !== undefined ? normalizeRef(input.embedding, "embedding", true) : undefined;
+    const nextRerank = input.rerank !== undefined ? normalizeRef(input.rerank, "rerank", true) : undefined;
+
+    let embeddingChanged = false;
+    await this.#d.getHarness().commit(async (tx) => {
+      const doc = await tx.doc(BuiltinMemoryDoc) as unknown as BuiltinMemoryDocState;
+      const cur = cloneConfig(doc.rawRag);
+      if (cur.revision !== input.expectedRevision) {
+        fail(409, "rawrag_conflict", "RawRAG 设置已在其他窗口更新，请刷新后重试。");
+      }
+      const embedding = nextEmb === undefined ? cur.embedding : (nextEmb ?? undefined);
+      const rerank = nextRerank === undefined ? cur.rerank : nextRerank;
+      if (input.enabled && !embedding) {
+        fail(400, "rawrag_embedding_required", "启用 RawRAG 必须选择一个 Embedding 模型。");
+      }
+      if (embedding?.source === "provider") {
+        const res = await this.#resolveRef("embedding", embedding);
+        if (res.kind === "error") fail(400, "rawrag_invalid_embedding", res.message);
+      }
+      if (rerank && rerank.source === "provider") {
+        const res = await this.#resolveRef("rerank", rerank);
+        if (res.kind === "error") fail(400, "rawrag_invalid_rerank", res.message);
+      }
+      const prevKey = computeRawRagModelKey(cur.embedding);
+      const nextKey = computeRawRagModelKey(embedding);
+      embeddingChanged = prevKey !== nextKey;
+      const updated: P.RawRagConfig = {
+        enabled: input.enabled,
+        revision: cur.revision + 1,
+        ...(embedding ? { embedding } : {}),
+        ...(rerank === null ? { rerank: null } : rerank ? { rerank } : {}),
+      };
+      doc.rawRag = updated;
+      this.#cfg = cloneConfig(updated);
+    }, ctx);
+
+    this.#resetBreaker("embedding");
+    this.#resetBreaker("rerank");
+    if (embeddingChanged) this.#queryCache.clear();
+    if (this.isEnabled()) this.scheduleIndexing();
+    this.#d.onStatusChanged?.();
+    return this.getStateView(ctx);
+  }
+
+  async prepare(req: P.RawRagPrepareRequest, ctx: Context = BG): Promise<P.RawRagStateView> {
+    const target = req?.target ?? "all";
+    if (!["embedding", "rerank", "all"].includes(target)) fail(400, "invalid_rawrag_prepare", "准备目标无效。");
+    const doc = await this.#d.getHarness().snapshot(BuiltinMemoryDoc, ctx).catch(() => undefined);
+    this.#cfg = cloneConfig((doc as BuiltinMemoryDocState | undefined)?.rawRag);
+    const jobs: Promise<void>[] = [];
+    if ((target === "embedding" || target === "all") && this.#cfg.embedding?.source === "local" && this.#cfg.embedding.presetId) {
+      this.#resetBreaker("embedding");
+      jobs.push(this.local.prepare("embedding", this.#cfg.embedding.presetId));
+    }
+    if ((target === "rerank" || target === "all") && this.#cfg.rerank?.source === "local" && this.#cfg.rerank.presetId) {
+      this.#resetBreaker("rerank");
+      jobs.push(this.local.prepare("rerank", this.#cfg.rerank.presetId));
+    }
+    if (jobs.length) await Promise.all(jobs);
+    if (this.isEnabled()) this.scheduleIndexing();
+    return this.getStateView(ctx);
+  }
+
+  async test(ctx: Context = BG): Promise<P.RawRagTestResult> {
+    const doc = await this.#d.getHarness().snapshot(BuiltinMemoryDoc, ctx).catch(() => undefined);
+    this.#cfg = cloneConfig((doc as BuiltinMemoryDocState | undefined)?.rawRag);
+    this.#resetBreaker("embedding");
+    this.#resetBreaker("rerank");
+
+    let embOut: P.RawRagTestResult["embedding"];
+    if (this.#cfg.embedding) {
+      const t0 = this.#now();
+      try {
+        const vecs = await this.#embedRaw(["Kulo RawRAG health check"], "query", 15_000);
+        embOut = { ok: true, dim: vecs[0]?.length, latencyMs: Math.max(0, this.#now() - t0) };
+      } catch (err) {
+        embOut = { ok: false, latencyMs: Math.max(0, this.#now() - t0), error: this.#d.redact(err instanceof Error ? err.message : "Embedding 测试失败") };
+      }
+    }
+
+    let rerankOut: P.RawRagTestResult["rerank"];
+    if (this.#cfg.rerank) {
+      const t0 = this.#now();
+      try {
+        const hits = await this.#rerankRaw("去机场乘什么", ["明天去机场坐地铁", "今天午饭吃拉面"], 2, 15_000);
+        rerankOut = { ok: hits.length > 0, topScore: hits[0]?.score, latencyMs: Math.max(0, this.#now() - t0) };
+      } catch (err) {
+        rerankOut = { ok: false, latencyMs: Math.max(0, this.#now() - t0), error: this.#d.redact(err instanceof Error ? err.message : "Rerank 测试失败") };
+      }
+    }
+
+    return compact({
+      ok: Boolean(embOut?.ok && (!rerankOut || rerankOut.ok)),
+      embedding: embOut,
+      rerank: rerankOut,
+    });
+  }
+
+  async #embedRaw(texts: readonly string[], inputType: "query" | "document", timeoutMs: number): Promise<Float32Array[]> {
+    const ref = this.#cfg.embedding;
+    if (!ref) fail(400, "rawrag_unconfigured", "未配置 Embedding 模型。");
+    const safeTexts = texts.map((t) => this.#sanitize(t) || " ");
+    const resolved = await this.#resolveRef("embedding", ref);
+    if (resolved.kind === "local") {
+      return this.local.embed(resolved.presetId, safeTexts, inputType, { timeoutMs });
+    }
+    if (resolved.kind === "provider") {
+      return embedWithProvider(resolved.conn, safeTexts, { inputType, timeoutMs, fetch: this.#d.fetch });
+    }
+    return fail(400, "rawrag_invalid_embedding", resolved.kind === "error" ? resolved.message : "Embedding 模型不可用。");
+  }
+
+  async #rerankRaw(query: string, documents: readonly string[], topN: number, timeoutMs: number): Promise<RawRagRerankHit[]> {
+    const ref = this.#cfg.rerank;
+    if (!ref) return [];
+    const safeQuery = this.#sanitize(query);
+    const safeDocs = documents.map((d) => this.#sanitize(d));
+    const resolved = await this.#resolveRef("rerank", ref);
+    if (resolved.kind === "local") {
+      return this.local.rerank(resolved.presetId, safeQuery, safeDocs, { topN, timeoutMs });
+    }
+    if (resolved.kind === "provider") {
+      return rerankWithProvider(resolved.conn, safeQuery, safeDocs, { topN, timeoutMs, fetch: this.#d.fetch });
+    }
+    return fail(400, "rawrag_invalid_rerank", resolved.kind === "error" ? resolved.message : "Rerank 模型不可用。");
+  }
+
+  async embedQueryForRecall(query: string, opts: { timeoutMs: number }): Promise<{ queryVector: Float32Array; embeddingModel: string } | undefined> {
+    if (!this.isEnabled() || this.#isBreakerOpen("embedding")) return undefined;
+    const modelKey = this.#activeModelKey();
+    const clean = this.#sanitize(query);
+    if (!modelKey || !clean) return undefined;
+    const cacheKey = `${modelKey}\0${clean}`;
+    const cached = this.#queryCache.get(cacheKey);
+    if (cached) return { queryVector: cached, embeddingModel: modelKey };
+    if (this.#cfg.embedding?.source === "local" && this.#cfg.embedding.presetId) {
+      const st = await this.local.getStatus("embedding", this.#cfg.embedding.presetId);
+      if (st.state !== "ready") return undefined;
+    }
+    try {
+      const vecs = await this.#embedRaw([clean], "query", opts.timeoutMs);
+      const vec = vecs[0];
+      if (!vec) return undefined;
+      this.#recordSuccess("embedding");
+      this.#queryCache.set(cacheKey, vec);
+      if (this.#queryCache.size > QUERY_CACHE_MAX) this.#queryCache.delete(this.#queryCache.keys().next().value!);
+      return { queryVector: vec, embeddingModel: modelKey };
+    } catch (err) {
+      if (!(err instanceof LocalRawRagError && err.code === "rawrag_model_unprepared")) {
+        this.#recordFailure("embedding", err);
+      }
+      return undefined;
+    }
+  }
+
+  async #tryRerank(query: string, docs: readonly string[], topN: number, timeoutMs: number): Promise<RawRagRerankHit[] | undefined> {
+    if (!this.isEnabled() || !this.#cfg.rerank || this.#isBreakerOpen("rerank") || !docs.length) return undefined;
+    if (this.#cfg.rerank.source === "local" && this.#cfg.rerank.presetId) {
+      const st = await this.local.getStatus("rerank", this.#cfg.rerank.presetId);
+      if (st.state !== "ready") return undefined;
+    }
+    try {
+      const hits = await this.#rerankRaw(query, docs, topN, timeoutMs);
+      this.#recordSuccess("rerank");
+      return hits;
+    } catch (err) {
+      if (!(err instanceof LocalRawRagError && err.code === "rawrag_model_unprepared")) {
+        this.#recordFailure("rerank", err);
+      }
+      return undefined;
+    }
+  }
+
+  async rerankMemoryHits(
+    query: string,
+    hits: readonly BuiltinMemoryRecallHit[],
+    limit: number,
+    opts: { timeoutMs?: number } = {},
+  ): Promise<BuiltinMemoryRecallHit[]> {
+    if (hits.length <= 1 || !this.#cfg.rerank || !this.isEnabled()) return hits.slice(0, limit);
+    const cap = this.#cfg.rerank.source === "local" ? 24 : 48;
+    const pool = hits.slice(0, cap);
+    const ranked = await this.#tryRerank(query, pool.map((h) => h.content), pool.length, opts.timeoutMs ?? 4_000);
+    if (!ranked?.length) return hits.slice(0, limit);
+    const ordered = ranked.map((r) => pool[r.index]!).filter(Boolean);
+    let selected = ordered.slice(0, limit);
+    const exact = pool.find((h) => h.exactHit);
+    if (exact && limit >= 1 && !selected.some((h) => h.id === exact.id)) {
+      selected = [...selected.slice(0, limit - 1), exact];
+    }
+    return selected;
+  }
+
+  async enhanceHistoryHits(
+    input: RawRagHistoryCandidateInput,
+  ): Promise<Array<HistoryCandidate & { position: number; semantic: boolean }> | undefined> {
+    if (!this.isEnabled() || input.expired?.()) return undefined;
+    const isDeep = input.mode === "search";
+    const emb = await this.embedQueryForRecall(input.query, { timeoutMs: isDeep ? 3_500 : 180 });
+    if (!emb || input.expired?.()) return undefined;
+
+    const candLimit = this.#cfg.rerank
+      ? (this.#cfg.rerank.source === "local" ? (isDeep ? 16 : 6) : (isDeep ? 64 : 16))
+      : Math.max(input.limit * 2, 24);
+    const hasRerank = Boolean(this.#cfg.rerank && !this.#isBreakerOpen("rerank"));
+    const vecHits = this.#d.historyIndex.vectorSearch(input.sources, emb.queryVector, emb.embeddingModel, {
+      limit: candLimit,
+      role: input.role,
+      after: input.after,
+      before: input.before,
+      excluded: input.excluded,
+      minCosine: hasRerank ? 0.40 : 0.54,
+    });
+    if (!vecHits.length && !input.ftsHits.length) return [];
+
+    const ftsRank = new Map<number, number>();
+    const vecRank = new Map<number, number>();
+    const byEid = new Map<number, HistoryCandidate & { position: number; text?: string; semantic: boolean }>();
+
+    input.ftsHits.forEach((h, i) => {
+      ftsRank.set(h.eid, i + 1);
+      byEid.set(h.eid, {
+        cid: h.cid, eid: h.eid, first_id: h.first_id, last_id: h.last_id, digest: h.digest, version: h.version,
+        position: h.position ?? 0, semantic: false,
+      });
+    });
+    vecHits.forEach((v, i) => {
+      vecRank.set(v.eid, i + 1);
+      const prev = byEid.get(v.eid);
+      if (prev) {
+        prev.text = v.text;
+        prev.semantic = true;
+      } else {
+        byEid.set(v.eid, {
+          cid: v.cid, eid: v.eid, first_id: v.first_id, last_id: v.last_id, digest: v.digest, version: v.version,
+          position: v.position, text: v.text, semantic: true,
+        });
+      }
+    });
+
+    const merged = [...byEid.values()].map((item) => {
+      const fr = ftsRank.get(item.eid);
+      const vr = vecRank.get(item.eid);
+      const rrf = (vr ? 0.55 / (60 + vr) : 0) + (fr ? 0.45 / (60 + fr) : 0);
+      return { item, rrf, hasFts: fr !== undefined };
+    }).sort((a, b) => b.rrf - a.rrf).slice(0, candLimit);
+
+    if (hasRerank && merged.length > 0 && !input.expired?.()) {
+      const missing = merged.filter((m) => !m.item.text).map((m) => ({ cid: m.item.cid, eid: m.item.eid }));
+      const previews = missing.length ? this.#d.historyIndex.previewTexts(missing) : new Map<number, string>();
+      const docs = merged.map((m) => m.item.text ?? previews.get(m.item.eid) ?? "");
+      const reranked = await this.#tryRerank(input.query, docs, merged.length, isDeep ? 8_000 : 600);
+      if (reranked?.length) {
+        const out: Array<HistoryCandidate & { position: number; semantic: boolean }> = [];
+        for (const r of reranked) {
+          const entry = merged[r.index];
+          if (!entry) continue;
+          if (!entry.hasFts && r.score < 0.12) continue;
+          out.push({
+            cid: entry.item.cid, eid: entry.item.eid, first_id: entry.item.first_id, last_id: entry.item.last_id,
+            digest: entry.item.digest, version: entry.item.version, position: entry.item.position, semantic: entry.item.semantic,
+          });
+          if (out.length >= input.limit) break;
+        }
+        return out;
+      }
+    }
+
+    return merged.slice(0, input.limit).map((m) => ({
+      cid: m.item.cid, eid: m.item.eid, first_id: m.item.first_id, last_id: m.item.last_id,
+      digest: m.item.digest, version: m.item.version, position: m.item.position, semantic: m.item.semantic,
+    }));
+  }
+
+  scheduleIndexing(delayMs = 150): void {
+    if (this.#closed || !this.isEnabled() || this.#indexTimer) return;
+    this.#indexTimer = setTimeout(() => {
+      this.#indexTimer = null;
+      void this.drainIndexing().catch(() => {});
+    }, delayMs);
+    this.#indexTimer.unref?.();
+  }
+
+  drainIndexing(): Promise<void> {
+    return this.#indexQueue.run(async () => {
+      if (this.#closed || !this.isEnabled() || this.#isBreakerOpen("embedding")) return;
+      const modelKey = this.#activeModelKey();
+      if (!modelKey) return;
+      if (this.#cfg.embedding?.source === "local" && this.#cfg.embedding.presetId) {
+        const st = await this.local.getStatus("embedding", this.#cfg.embedding.presetId);
+        if (st.state !== "ready") return;
+      }
+      this.#indexing = true;
+      try {
+        while (!this.#closed && this.isEnabled() && this.#activeModelKey() === modelKey && !this.#isBreakerOpen("embedding")) {
+          const chunks = this.#d.historyIndex.pendingChunks(modelKey, INDEX_BATCH);
+          if (!chunks.length) break;
+          let vecs: Float32Array[];
+          try {
+            vecs = await this.#embedRaw(chunks.map((c) => c.text), "document", 30_000);
+            this.#recordSuccess("embedding");
+          } catch (err) {
+            this.#recordFailure("embedding", err);
+            break;
+          }
+          if (this.#closed || this.#activeModelKey() !== modelKey) break;
+          this.#d.historyIndex.putChunkVectors(modelKey, chunks.map((c, i) => ({
+            id: c.id, cid: c.cid, version: c.version, vector: vecs[i]!,
+          })));
+          await yieldToChat();
+        }
+        if (!this.#closed && this.isEnabled() && this.#activeModelKey() === modelKey && !this.#isBreakerOpen("embedding")) {
+          this.#d.historyIndex.pruneStaleChunkVectors(modelKey);
+        }
+
+        while (!this.#closed && this.isEnabled() && this.#activeModelKey() === modelKey && !this.#isBreakerOpen("embedding")) {
+          const clearEpoch = this.#d.getClearEpoch();
+          const mems = await this.#d.store.pendingEmbeddings(modelKey, INDEX_BATCH);
+          if (!mems.length) break;
+          let vecs: Float32Array[];
+          try {
+            vecs = await this.#embedRaw(mems.map((m) => m.content), "document", 30_000);
+            this.#recordSuccess("embedding");
+          } catch (err) {
+            this.#recordFailure("embedding", err);
+            break;
+          }
+          if (this.#closed || this.#activeModelKey() !== modelKey || clearEpoch !== this.#d.getClearEpoch()) break;
+          await this.#d.store.updateEmbeddings(modelKey, clearEpoch, mems.map((m, i) => ({
+            id: m.id, bank: m.bank, contentHash: m.contentHash, vector: vecs[i]!,
+          })));
+          await yieldToChat();
+        }
+      } finally {
+        this.#indexing = false;
+      }
+    });
+  }
+}

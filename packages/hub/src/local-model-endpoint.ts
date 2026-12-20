@@ -9,9 +9,14 @@ export {
 } from "@kulo/protocol";
 
 export const LOCAL_KEYLESS_SYNTHETIC_API_KEY = "kulo-local-no-auth";
-// LAN endpoints may be exempt from usage caps, but still leave the device.
+// LAN endpoints still leave the device even when treated as local/private endpoints.
 export const isOnDeviceModelEndpoint = (rawUrl?: string): boolean =>
   Boolean(rawUrl && isPrivateLocalModelEndpoint(rawUrl) && isLoopbackHost(new URL(rawUrl).hostname));
+export function isLoopbackBaseUrl(baseUrl?: string): boolean {
+  if (!baseUrl) return false;
+  if (isPrivateLocalModelEndpoint(baseUrl)) return true;
+  try { return new URL(baseUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "") === "0.0.0.0"; } catch { return false; }
+}
 export type LocalModelDnsLookup = (hostname: string) => Promise<Array<{ address: string }>>;
 
 const defaultLookup: LocalModelDnsLookup = async (host) =>

@@ -190,6 +190,7 @@ class LiveConnection implements VoiceLiveConnection {
         this.#rtc = await exchangeLiveOffer({
           endpoint: this.#endpoint().replace(/^ws/, "http"), apiKey, sdp: this.#in.webrtcOffer,
           session: this.#openAiSession(true), signal: sig, timeoutMs: this.#opts.timeoutMs ?? 15_000,
+          onLog: (phase, details, raw) => this.#log(phase, details, raw),
         });
         if (this.#ended || sig?.aborted) fail("voice_live_cancelled", "通话连接已取消。");
       }
@@ -227,12 +228,16 @@ class LiveConnection implements VoiceLiveConnection {
           handshakeTimeout: this.#opts.timeoutMs ?? 15_000, ...(proxy ? { agent: new HttpsProxyAgent(proxy) } : {}),
         };
         sock = new WebSocket(endpoint, o); this.#sock = sock;
-      } catch {
+      } catch (e) {
+        this.#log("ws_init", { sideband: Boolean(this.#rtc) }, e instanceof Error ? e.message : String(e));
         this.#fail(liveErr("voice_live_connection_failed", "无法建立实时语音连接，请检查网络与代理配置。"));
         return;
       }
       this.#connT = setTimeout(
-        () => this.#fail(liveErr("voice_live_timeout", "实时语音连接超时，请重试。")),
+        () => {
+          this.#log("connect_timeout", { sideband: Boolean(this.#rtc), attachAttempt, timeoutMs: this.#opts.timeoutMs ?? 15_000 });
+          this.#fail(liveErr("voice_live_timeout", "实时语音连接超时，请重试。"));
+        },
         this.#opts.timeoutMs ?? 15_000,
       );
       this.#connT.unref?.();
@@ -251,7 +256,10 @@ class LiveConnection implements VoiceLiveConnection {
         // receives private lifecycle snapshots and sends model commands.
         if (this.#rtc) {
           // Withhold the media connection until the Hub owns the control path.
-          this.#stopMonitor = monitorLiveSocket(sock, () => this.#fail(liveErr("voice_live_disconnected", "视频通话连接已中断。")));
+          this.#stopMonitor = monitorLiveSocket(sock, () => {
+            this.#log("sideband_heartbeat_timeout", { ready: this.#ready });
+            this.#fail(liveErr("voice_live_disconnected", "视频通话连接已中断。"));
+          });
           this.#ev({ type: "webrtc.answer", sdp: this.#rtc.answer });
           if (!this.#closing && !this.#ended) {
             // Listening activates the microphone. Waiting for session.resumed
@@ -271,7 +279,10 @@ class LiveConnection implements VoiceLiveConnection {
           markReady();
         }
         if (!this.#ready && msg.type !== "error" && !isRecord(msg.error)) {
-          if (msg.type === "session.closed") this.#fail(liveErr("voice_live_startup_closed", "语音服务在会话建立前关闭了连接。"));
+          if (msg.type === "session.closed") {
+            this.#log("startup_closed", compact({ sideband: Boolean(this.#rtc), closeReason: optStr(msg.reason) }));
+            this.#fail(liveErr("voice_live_startup_closed", "语音服务在会话建立前关闭了连接。"));
+          }
           return;
         }
         if (p === "openai") this.#onOpenAi(msg); else this.#onGoogle(msg);
@@ -307,9 +318,9 @@ class LiveConnection implements VoiceLiveConnection {
           });
         res.resume();
       });
-      sock.on("error", () => {
+      sock.on("error", (err) => {
         if (sock !== this.#sock || this.#closing) return;
-        this.#log("socket_error", { ready: this.#ready });
+        this.#log("socket_error", { ready: this.#ready, sideband: Boolean(this.#rtc) }, err instanceof Error ? err.message : "");
         this.#fail(liveErr("voice_live_network_error", "实时语音网络连接中断，请重试。"));
       });
       sock.on("close", (code, reason) => {
@@ -499,6 +510,7 @@ class LiveConnection implements VoiceLiveConnection {
       timer.unref?.(); this.#pendDel.set(id, { timer, offsetMs, prev, viewEpoch });
     } else if (m.type === "session.closed") {
       const lost = !this.#closing && (m.reason === "connection_lost" || m.reason === "expired");
+      if (lost) this.#log("session_closed", compact({ sideband: Boolean(this.#rtc), closeReason: optStr(m.reason) }));
       this.#closing = true;
       if (lost) {
         this.#ev({ type: "error", code: "voice_live_disconnected", message: "通话连接已中断，可重新连接继续对话。" });

@@ -6,7 +6,8 @@ import { asRecord, compact } from "./core/validation.js";
 import { proxyFetch } from "./http-transport.js";
 import {
   buildNormalizedCatalog, isValidModelMetadataCatalog, lookupModelInCatalog,
-  type ModelMetadataCatalog, type ModelMetadataEntry,
+  overlayCatalogPreservingLiteLLM, overlayLiteLLMIntoCatalog,
+  type ModelMetadataCatalog,
 } from "./model-metadata-parser.js";
 import { BUNDLED_MODEL_METADATA_SNAPSHOT_JSON } from "./model-metadata-snapshot.js";
 
@@ -33,16 +34,6 @@ function loadBundled(): ModelMetadataCatalog {
     if (isValidModelMetadataCatalog(parsed)) return (cachedBundled = parsed);
   } catch {}
   return (cachedBundled = { version: 1, generatedAt: 0, providers: {}, models: {} });
-}
-
-function mergeWebSearch(
-  primary: Record<string, ModelMetadataEntry> | undefined,
-  secondary: Record<string, ModelMetadataEntry> | undefined,
-  addMissing: boolean,
-) {
-  const out: Record<string, ModelMetadataEntry> = addMissing ? { ...secondary, ...primary } : { ...primary };
-  for (const [id, e] of Object.entries(secondary ?? {})) if (e.webSearch && out[id] && !out[id]!.webSearch) out[id] = { ...out[id]!, webSearch: true };
-  return out;
 }
 
 export class KuloModelMetadataRegistry {
@@ -115,7 +106,7 @@ export class KuloModelMetadataRegistry {
     if (!options.force && this.#fetchedAt > 0 && Date.now() - this.#fetchedAt < (this.#o.refreshTtlMs ?? 15 * 60_000)) return cached();
     if (this.#inFlight) return this.#inFlight;
     const run = (async (): Promise<RefreshResult> => {
-      const timeoutSig = AbortSignal.timeout(this.#o.timeoutMs ?? 4_000);
+      const timeoutSig = AbortSignal.timeout(this.#o.timeoutMs ?? 10_000);
       const signal = options.signal ? AbortSignal.any([options.signal, timeoutSig]) : timeoutSig;
       const [mRes, lRes] = await Promise.all([
         this.#fetchSource(this.#o.modelsDevUrl ?? DEFAULT_MODELS_DEV_URL, options.force ? undefined : this.#etagM, signal),
@@ -124,20 +115,15 @@ export class KuloModelMetadataRegistry {
       const now = Date.now(), lTag = lRes.status === "ok" || lRes.status === "not_modified" ? lRes.etag : undefined;
       if (mRes.status === "not_modified" && lRes.status !== "ok") return this.#commit(cur, now, { m: mRes.etag, l: lTag }, false);
       if (mRes.status === "ok") {
-        const next = buildNormalizedCatalog(mRes.data, lRes.status === "ok" ? lRes.data : undefined, now);
-        if (!Object.keys(next.providers).length && !Object.keys(next.models).length) return cached("Empty model metadata response");
-        if (lRes.status !== "ok") {
-          for (const [pid, prev] of Object.entries(cur.providers)) if (next.providers[pid]) next.providers[pid] = mergeWebSearch(next.providers[pid], prev, false);
-          next.models = mergeWebSearch(next.models, cur.models, false);
-        }
+        const built = buildNormalizedCatalog(mRes.data, lRes.status === "ok" ? lRes.data : undefined, now);
+        if (!Object.keys(built.providers).length && !Object.keys(built.models).length) return cached("Empty model metadata response");
+        const next = lRes.status === "ok" ? built : overlayCatalogPreservingLiteLLM(built, cur);
         return this.#commit(next, now, { m: mRes.etag, l: lTag }, true);
       }
       if (lRes.status === "ok") {
         const lite = buildNormalizedCatalog({}, lRes.data, now);
-        if (Object.keys(lite.models).length) {
-          const providers = Object.fromEntries([...new Set([...Object.keys(cur.providers), ...Object.keys(lite.providers)])]
-            .map((pid) => [pid, mergeWebSearch(cur.providers[pid], lite.providers[pid], true)]));
-          return this.#commit({ version: 1, generatedAt: now, providers, models: mergeWebSearch(cur.models, lite.models, true) }, now, { l: lTag }, true);
+        if (Object.keys(lite.models).length || Object.keys(lite.providers).length) {
+          return this.#commit(overlayLiteLLMIntoCatalog(cur, lite, now), now, { m: mRes.status === "not_modified" ? mRes.etag : undefined, l: lTag }, true);
         }
       }
       return cached(mRes.status === "error" ? mRes.error : undefined);

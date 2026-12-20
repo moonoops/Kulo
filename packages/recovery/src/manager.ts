@@ -296,8 +296,9 @@ export class RecoveryManager {
         cat.releases[m.id] = { id: m.id, root: canon, managed: false, registeredAt: this.#now(), status: "baseline", bytes: 0, identityHash: this.#saveIdentity(m) };
       } else if (!cat.releases[m.id]!.managed) cat.releases[m.id]!.root = canon;
       cat.baseline = m.id;
+      const curRec = cat.current ? cat.releases[cat.current] : undefined;
       if (!cat.current) cat.current = cat.stable = m.id;
-      else if (old !== m.id && cat.current === old && !cat.pending) cat.pending = m.id;
+      else if (old !== m.id && cat.current !== m.id && !curRec?.managed && !cat.pending && cat.releases[m.id]?.status !== "failed") cat.pending = m.id;
       this.#write(cat);
       return this.#record(cat, m.id);
     });

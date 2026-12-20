@@ -33,7 +33,7 @@ export {
 } from "./main-brain-acp-host.js";
 export {
   connectPi, detectPiAuthenticated, extractPiModelEfforts, mapPiAvailableModels,
-  normalizePiThinkingLevel, parsePiModelRef, PI_CAPABILITY_HINTS,
+  normalizePiThinkingLevel, parsePiModelRef, PI_CAPABILITY_HINTS, refreshPiModelCatalogs,
 } from "./external-agent-pi.js";
 export {
   diagnosePiFailure, isValidPiSessionId, piIsolatedRunsDirPath, piSessionsDirPath, preparePiRunDir,

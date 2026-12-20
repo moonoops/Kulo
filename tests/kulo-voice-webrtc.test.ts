@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultVoicesForAdapter, inferModelPurpose, type VoiceCallEvent } from "@kulo/protocol";
 import { KuloVoiceCalls, type VoiceCallConfiguration, type KuloVoiceCallsOptions } from "../packages/hub/src/voice-calls.js";
 import { LiveMeter, voiceSpeechEagerness } from "../packages/hub/src/voice-live-session.js";
-import { monitorLiveSocket, supportsLiveVideo, validVideoOffer } from "../packages/hub/src/voice-webrtc.js";
+import { exchangeLiveOffer, monitorLiveSocket, supportsLiveVideo, validVideoOffer } from "../packages/hub/src/voice-webrtc.js";
 import { listenServer } from "./helpers/net-ws-harness.js";
 import { registerCleanup, stubEnv } from "./helpers/temp-env.js";
 
@@ -258,6 +258,48 @@ describe("Live video over WebRTC", () => {
     expect(f.attachments).toHaveLength(0);
     expect(f.client.events.at(-2)).toMatchObject({ type: "error" });
     expect(JSON.stringify(f.client.events)).not.toContain(config.apiKey);
+  });
+
+  it("parses upstream HTTP 400 error bodies, maps safeFail codes, and logs redacted diagnostics", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const f = await fixture({
+        request: (_req, res) => res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            code: "context_length_exceeded",
+            param: "session.input",
+            message: `Session input exceeds maximum token length for ${config.apiKey}`,
+          },
+        })),
+      });
+      await f.attach();
+      f.client.offer();
+      await vi.waitFor(() => expect(f.client.readyState).toBe(3));
+      expect(f.client.events).toContainEqual(expect.objectContaining({ type: "error", code: "voice_live_context_too_large" }));
+      const logged = warn.mock.calls.map((c) => c.join(" ")).join("\n");
+      expect(logged).toContain("[KuloVoiceLive]");
+      expect(logged).toContain('"phase":"webrtc_offer_http"');
+      expect(logged).toContain('"status":400');
+      expect(logged).toContain('"errorCode":"context_length_exceeded"');
+      expect(logged).not.toContain(config.apiKey);
+      expect(logged).not.toContain("m=video");
+    } finally { warn.mockRestore(); }
+  });
+
+  it("maps offer HTTP timeouts to voice_live_timeout and reports timeout diagnostics", async () => {
+    const server = http.createServer(() => undefined);
+    const port = await listenServer(server);
+    const logs: Array<{ phase: string; details: Record<string, unknown> }> = [];
+    await expect(exchangeLiveOffer({
+      endpoint: `http://127.0.0.1:${port}/v1/live/sessions`,
+      apiKey: config.apiKey,
+      session: { model: config.modelId },
+      sdp: offer,
+      timeoutMs: 60,
+      onLog: (phase, details) => logs.push({ phase, details }),
+    })).rejects.toMatchObject({ code: "voice_live_timeout", httpStatus: 504 });
+    expect(logs).toEqual([{ phase: "webrtc_offer_timeout", details: { timeoutMs: 60 } }]);
   });
 });
 

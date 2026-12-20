@@ -10,8 +10,10 @@ import { compact } from "./core/validation.js";
 import { BUILTIN_MEMORY_REDACTION_PENDING_FILE, scrubBuiltinMemorySecrets } from "./credential-redaction.js";
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import { createMemoryFlushExtension, type MemoryFlushHost } from "./memory-flush.js";
-import { capturePreferences, capturePreferencesInTx } from "./memory-preferences.js";
+import { capturePreferences } from "./memory-preferences.js";
 import { isWorkerRelayCommitted } from "./scheduler-relay.js";
+import type { ResolvedRawRagProviderModel } from "./rawrag-client.js";
+import type { LocalRawRagRuntime } from "./rawrag-local-runtime.js";
 import type { ScrubWatermarkOptions } from "./scrub-watermark.js";
 import { KuloStateDoc } from "./state.js";
 import type { BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
@@ -21,7 +23,7 @@ import {
   revokeWorkingMemoryTerm, upsertWorkingMemoryRecord,
 } from "./working-memory.js";
 
-export interface HubMemoryRuntimeDeps extends Pick<MemoryFlushHost, "isPersonalityCapped" | "willUseCloudModel" | "completeZeroToolJson"> {
+export interface HubMemoryRuntimeDeps extends Pick<MemoryFlushHost, "completeZeroToolJson"> {
   stateDir: string;
   getHarness: () => Harness;
   getRuntimeGates: () => Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive">;
@@ -31,6 +33,8 @@ export interface HubMemoryRuntimeDeps extends Pick<MemoryFlushHost, "isPersonali
   purgeLegacyHistory?: (ids?: readonly number[]) => Promise<void>;
   isClusterStandbyActive?: () => boolean;
   redact: (text: string) => string;
+  resolveProviderModel?: (providerId: string, modelId: string) => Promise<ResolvedRawRagProviderModel | undefined>;
+  localRawRagRuntime?: LocalRawRagRuntime;
 }
 
 export class HubMemoryRuntime {
@@ -51,6 +55,8 @@ export class HubMemoryRuntime {
       abortIdleFlushTasks: (ctx: Context) => this.memoryFlushExt.abortIdleFlushTasks(ctx),
       onModeChanged: deps.onBuiltinMemoryModeChanged, onStoreWrite: deps.onBuiltinMemoryStoreWrite,
       isClusterStandbyActive: deps.isClusterStandbyActive,
+      resolveProviderModel: deps.resolveProviderModel,
+      localRawRagRuntime: deps.localRawRagRuntime,
       historyPaused: () => this.#closing || deps.getRuntimeGates().isHandoverBarrierActive(),
       onRevokeAll: async () => {
         await deps.onPreferencesRevoked?.({ allPreferences: true });
@@ -74,12 +80,8 @@ export class HubMemoryRuntime {
       isClosed: () => deps.getRuntimeGates().isClosed(),
       isRecovering: () => deps.getRuntimeGates().isRecovering(),
       isHandoverBarrierActive: () => deps.getRuntimeGates().isHandoverBarrierActive(),
-      isPersonalityCapped: deps.isPersonalityCapped, willUseCloudModel: deps.willUseCloudModel,
       completeZeroToolJson: deps.completeZeroToolJson,
       getBuiltinMemoryEpochs: () => this.builtinMemory.getCurrentEpochs(),
-      proposePreferences: (tx, cid, revision, records) => capturePreferencesInTx(tx, {
-        memory: this.builtinMemory, redact: deps.redact,
-      }, cid, records.flatMap(r => r.provenance.entryId ? [r.provenance.entryId] : []), { revision, records }),
       getBuiltinMemoryFloorCursor: (cid) => this.builtinMemory.getFloorCursor(cid),
       onFlushCommitInTx: async (tx, p) => {
         await this.builtinMemory.enqueueFlushDeliveriesInTx(tx, compact({

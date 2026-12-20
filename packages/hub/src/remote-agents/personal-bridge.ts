@@ -11,6 +11,16 @@ import { validateTargetUrl } from "../net-policy.js";
 import { cloneDurable } from "../ticket-card-view.js";
 import type { KuloUploadStore } from "../uploads.js";
 import {
+  buildAccountWebhookRequest,
+  buildEventDeliveryRequest,
+  McpJsonRpcError,
+  parseAndVerifyProviderWebhook,
+  parseEventSubscribeInput,
+  PERSONAL_BRIDGE_MCP_EVENTS_CATALOG,
+  PersonalBridgeInboxWaiter,
+  verifySep3415CallbackEndpoint,
+} from "./personal-bridge-events.js";
+import {
   PERSONAL_BRIDGE_CORE_MCP_TOOLS as MCP_TOOLS,
   safeEqualHex,
   sha256Hex,
@@ -92,6 +102,7 @@ export interface PersonalBridgeCallbacks {
 export interface PersonalBridgeMcpChatHooks {
   extraTools?: readonly Record<string, unknown>[];
   onInitialize?: (account: StoredBridgeAccount, clientName?: string, ctx?: Context) => Promise<void> | void;
+  onSubscriptionsChanged?: (accountId: string) => void;
   onExtraTool?: (account: StoredBridgeAccount, name: string, args: Record<string, unknown>, ctx: Context) => Promise<Record<string, unknown> | undefined>;
   onTaskEvent?: (ev: {
     accountId: string;
@@ -126,6 +137,7 @@ export class PersonalBridgeManager {
   readonly #o: PersonalBridgeOptions;
   #ephemeralArtifactKey?: Buffer;
   #callbacks: PersonalBridgeCallbacks;
+  readonly inboxWaiter = new PersonalBridgeInboxWaiter();
 
   constructor(options: PersonalBridgeOptions) {
     this.#o = options;
@@ -166,22 +178,44 @@ export class PersonalBridgeManager {
   async getSnapshotView(ctx: Context = BG): Promise<P.RemoteBridgeSnapshotView> {
     const doc = await this.#o.harness.snapshot(PersonalBridgeDoc, ctx);
     const ingress = this.#o.getIngressStatus?.() ?? { mode: doc?.ingress?.mode ?? "none", connected: false };
-    const accounts: P.PersonalBridgeAccountView[] = Object.values(doc?.accounts ?? {})
-      .sort((a, b) => a.accountId.localeCompare(b.accountId))
-      .map((a) => ({
-        accountId: a.accountId,
-        agentKind: a.agentKind,
-        label: a.label,
-        enabled: a.enabled,
-        hasToken: Boolean(a.tokenSha256),
-        hasWebhook: Boolean(a.webhookVaultRef),
-        privacyTier: a.privacyTier,
-        createdAt: a.createdAt,
-        updatedAt: a.updatedAt,
-      }));
+    const now = this.#now();
     const subscriptions = Object.values(doc?.subscriptions ?? {})
       .sort((a, b) => a.id.localeCompare(b.id))
       .map(({ signingSecretRef: _s, ...pub }) => cloneDurable(pub));
+    const accounts: P.PersonalBridgeAccountView[] = await Promise.all(
+      Object.values(doc?.accounts ?? {})
+        .sort((a, b) => a.accountId.localeCompare(b.accountId))
+        .map(async (a) => {
+          const accSubs = subscriptions.filter((s) => s.active && s.accountId === a.accountId && (!s.expiresAt || s.expiresAt > now));
+          const hasEventSubscription = accSubs.length > 0;
+          const wh = a.webhookVaultRef && this.#o.vault ? await this.#o.vault.get(a.webhookVaultRef).catch(() => undefined) : undefined;
+          const webhookUrl = wh?.url?.trim() || undefined;
+          const hasWebhook = Boolean(webhookUrl || a.webhookVaultRef);
+          const deliveryMode: P.PersonalBridgeAccountView["deliveryMode"] = hasEventSubscription
+            ? "push_events"
+            : hasWebhook ? "push_webhook" : "poll";
+          const lastPushAt = accSubs.reduce<number | undefined>((max, s) => (
+            s.lastDeliveredAt && (!max || s.lastDeliveredAt > max) ? s.lastDeliveredAt : max
+          ), undefined);
+          const lastPushError = accSubs.find((s) => s.lastError)?.lastError;
+          return compact({
+            accountId: a.accountId,
+            agentKind: a.agentKind,
+            label: a.label,
+            enabled: a.enabled,
+            hasToken: Boolean(a.tokenSha256),
+            hasWebhook,
+            webhookUrl,
+            hasEventSubscription,
+            deliveryMode,
+            lastPushAt,
+            lastPushError,
+            privacyTier: a.privacyTier,
+            createdAt: a.createdAt,
+            updatedAt: a.updatedAt,
+          });
+        }),
+    );
     return { ingress, accounts, subscriptions };
   }
 
@@ -193,6 +227,7 @@ export class PersonalBridgeManager {
     privacyTier?: P.RemoteAgentPrivacyTier;
     webhookUrl?: string;
     webhookSecret?: string;
+    clearWebhook?: boolean;
     rotateToken?: boolean;
   }, ctx: Context = BG): Promise<{ account: P.PersonalBridgeAccountView; bearerToken?: string }> {
     const accountId = input.accountId.trim();
@@ -213,18 +248,24 @@ export class PersonalBridgeManager {
       if (this.#o.vault) await this.#o.vault.set(tokenVaultRef, { token: bearerToken });
     }
     let webhookVaultRef = existing?.webhookVaultRef;
-    if (input.webhookUrl !== undefined || input.webhookSecret !== undefined) {
+    if (input.clearWebhook) {
+      if (webhookVaultRef && this.#o.vault) await this.#o.vault.delete(webhookVaultRef).catch(() => undefined);
+      webhookVaultRef = undefined;
+    } else if (input.webhookUrl !== undefined || input.webhookSecret !== undefined) {
       const cleanUrl = input.webhookUrl?.trim();
       if (cleanUrl) validateTargetUrl(cleanUrl, remoteUrlPolicy(this.#o.allowPrivateNetwork));
       webhookVaultRef = `${REMOTE_BRIDGE_VAULT_PREFIX}webhook:${accountId}`;
       const prev = this.#o.vault ? await this.#o.vault.get(webhookVaultRef) : undefined;
       const merged = compact({
-        url: cleanUrl || prev?.url,
+        url: input.webhookUrl !== undefined ? (cleanUrl || undefined) : prev?.url,
         signingSecret: input.webhookSecret?.trim() || prev?.signingSecret,
       });
-      if (merged.signingSecret) this.#o.rememberSecrets?.([merged.signingSecret]);
-      if (this.#o.vault && Object.keys(merged).length) {
-        await this.#o.vault.set(webhookVaultRef, merged);
+      if (!merged.url) {
+        if (this.#o.vault) await this.#o.vault.delete(webhookVaultRef).catch(() => undefined);
+        webhookVaultRef = undefined;
+      } else {
+        if (merged.signingSecret) this.#o.rememberSecrets?.([merged.signingSecret]);
+        if (this.#o.vault) await this.#o.vault.set(webhookVaultRef, merged);
       }
     }
     const now = this.#now();
@@ -372,6 +413,9 @@ export class PersonalBridgeManager {
     viaOfficialRelay?: boolean;
     webhookRef?: string;
     attachments?: readonly P.ExternalAgentInputAttachment[];
+    eventType?: P.McpBridgeEventType;
+    extraEventTypes?: readonly P.McpBridgeEventType[];
+    messageId?: string;
   }, ctx: Context = BG): Promise<P.PersonalBridgeTaskEnvelope> {
     assertRemotePrivacyGuard({
       privacyTier: input.privacyTier,
@@ -424,7 +468,11 @@ export class PersonalBridgeManager {
       doc.tasks[input.runId] = cloneDurable(envelope);
     }, ctx);
 
-    await this.dispatchBridgeNotifications(envelope, "task.available", input.webhookRef, ctx);
+    this.inboxWaiter.notify(input.accountId);
+    await this.dispatchBridgeNotifications(envelope, input.eventType ?? "task.available", input.webhookRef, ctx, {
+      extraEventTypes: input.extraEventTypes,
+      messageId: input.messageId,
+    });
     return envelope;
   }
 
@@ -460,47 +508,55 @@ export class PersonalBridgeManager {
     eventType: P.McpBridgeEventType,
     explicitWebhookRef?: string,
     ctx: Context = BG,
+    opts?: { extraEventTypes?: readonly P.McpBridgeEventType[]; messageId?: string },
   ): Promise<void> {
     const doc = await this.#o.harness.snapshot(PersonalBridgeDoc, ctx);
     const account = doc?.accounts?.[envelope.accountId];
-    const mcpUrl = this.#o.getIngressStatus?.()?.publicMcpUrl;
-    const eventPayload = JSON.stringify({
-      event: eventType,
-      task_id: envelope.taskId,
-      run_id: envelope.runId,
-      account_id: envelope.accountId,
-      agent_kind: envelope.agentKind,
-      title: envelope.title,
-      ...(mcpUrl ? { mcp_url: mcpUrl } : {}),
-      timestamp: this.#now(),
-    });
+    const now = this.#now();
+    const mcpBase = this.#o.getIngressStatus?.()?.publicMcpUrl?.replace(/\/mcp\/?$/, "");
+    const mcpUrl = mcpBase ? `${mcpBase}/a/${encodeURIComponent(envelope.accountId)}/mcp` : undefined;
+    const candidateTypes = [eventType, ...(opts?.extraEventTypes ?? [])];
 
     const subs = Object.values(doc?.subscriptions ?? {}).filter(
-      (s) => s.active && s.accountId === envelope.accountId && s.events.includes(eventType),
+      (s) => s.active && s.accountId === envelope.accountId && (!s.expiresAt || s.expiresAt > now),
     );
     for (const sub of subs) {
-      await this.#deliverMcpEvent(sub, eventType, eventPayload, ctx);
+      const matched = candidateTypes.find((et) => sub.events.includes(et));
+      if (!matched) continue;
+      await this.#deliverMcpEvent(sub, {
+        eventType: matched,
+        taskId: envelope.taskId,
+        runId: envelope.runId,
+        accountId: envelope.accountId,
+        agentKind: envelope.agentKind,
+        title: envelope.title,
+        text: envelope.goal,
+        messageId: opts?.messageId,
+        mcpUrl,
+        now,
+      }, ctx);
     }
 
     const webhookRef = explicitWebhookRef?.trim() || account?.webhookVaultRef;
     if (webhookRef && this.#o.vault) {
       const wh = await this.#o.vault.get(webhookRef);
       if (wh?.url) {
-        const tsSec = Math.floor(this.#now() / 1000);
-        const webhookId = `msg_${randomUUID().replace(/-/g, "")}`;
-        const headers: Record<string, string> = {
-          "content-type": "application/json",
-          "webhook-id": webhookId,
-          "webhook-timestamp": String(tsSec),
-          "x-kulo-bridge-event": eventType,
-        };
-        if (wh.signingSecret) {
-          headers["webhook-signature"] = signStandardWebhook(wh.signingSecret, webhookId, tsSec, eventPayload);
-        }
+        const { headers, body } = buildAccountWebhookRequest({
+          eventType,
+          taskId: envelope.taskId,
+          runId: envelope.runId,
+          accountId: envelope.accountId,
+          agentKind: envelope.agentKind,
+          title: envelope.title,
+          text: envelope.goal,
+          messageId: opts?.messageId,
+          mcpUrl,
+          now,
+        }, wh.signingSecret);
         await hubFetch(wh.url, {
           method: "POST",
           headers,
-          body: eventPayload,
+          body,
           timeoutMs: 12_000,
           baseFetch: this.#o.baseFetch,
           policy: remoteUrlPolicy(this.#o.allowPrivateNetwork),
@@ -510,22 +566,17 @@ export class PersonalBridgeManager {
     }
   }
 
-  async #deliverMcpEvent(sub: P.McpEventSubscriptionRecord, eventType: P.McpBridgeEventType, body: string, ctx: Context): Promise<void> {
+  async #deliverMcpEvent(
+    sub: P.McpEventSubscriptionRecord,
+    input: Parameters<typeof buildEventDeliveryRequest>[1],
+    ctx: Context,
+  ): Promise<void> {
     const secret = sub.signingSecretRef && this.#o.vault
       ? (await this.#o.vault.get(sub.signingSecretRef))?.secret
       : undefined;
-    const ts = Math.floor(this.#now() / 1000);
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      "x-kulo-bridge-event": eventType,
-      "x-kulo-bridge-timestamp": String(ts),
-    };
-    if (secret) {
-      const sig = createHmac("sha256", secret).update(`${ts}.${body}`).digest("hex");
-      headers["x-kulo-bridge-signature"] = `sha256=${sig}`;
-    }
+    const { headers, body } = buildEventDeliveryRequest(sub, input, secret);
     try {
-      await hubFetch(sub.callbackUrl, {
+      const res = await hubFetch(sub.callbackUrl, {
         method: "POST",
         headers,
         body,
@@ -534,6 +585,7 @@ export class PersonalBridgeManager {
         policy: remoteUrlPolicy(this.#o.allowPrivateNetwork),
         redact: this.#o.redact,
       });
+      if (!res.ok) throw new Error(`Webhook delivery returned HTTP ${res.status}`);
       await this.#o.harness.commit(async (tx) => {
         const s = (await tx.doc(PersonalBridgeDoc)).subscriptions[sub.id];
         if (s) { s.lastDeliveredAt = this.#now(); delete s.lastError; }
@@ -547,9 +599,15 @@ export class PersonalBridgeManager {
     }
   }
 
-  async handleMcpJsonRpc(account: StoredBridgeAccount, body: unknown, ctx: Context = BG): Promise<Record<string, unknown>> {
+  async handleMcpJsonRpc(account: StoredBridgeAccount, body: unknown, ctx: Context = BG): Promise<Record<string, unknown> | null> {
+    if (isRecord(body) && body.jsonrpc === "2.0" && typeof body.method !== "string" && ("result" in body || "error" in body)) {
+      return null;
+    }
     if (!isRecord(body) || body.jsonrpc !== "2.0" || typeof body.method !== "string") {
       return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request" } };
+    }
+    if (body.id === undefined) {
+      return null;
     }
     const id = (typeof body.id === "string" || typeof body.id === "number") ? body.id : null;
     const params = isRecord(body.params) ? body.params : {};
@@ -562,10 +620,15 @@ export class PersonalBridgeManager {
           ? params.clientInfo.name.trim()
           : undefined;
         await this.#o.chatHooks?.onInitialize?.(account, clientName, ctx);
+        const requestedVersion = typeof params.protocolVersion === "string" ? params.protocolVersion.trim() : "";
+        const protocolVersion =
+          requestedVersion === "2025-11-25" || requestedVersion === "2025-06-18" || requestedVersion === "2025-03-26" || requestedVersion === "2024-11-05"
+            ? requestedVersion
+            : "2025-03-26";
         return ok({
-          protocolVersion: "2025-03-26",
+          protocolVersion,
           serverInfo: { name: "kulo-personal-bridge", version: P.KULO_VERSION },
-          capabilities: { tools: {}, events: { subscribe: true } },
+          capabilities: { tools: {}, events: {} },
         });
       }
       if (body.method === "notifications/initialized" || body.method === "ping") return ok({});
@@ -575,11 +638,7 @@ export class PersonalBridgeManager {
       if (body.method === "events/subscribe") return ok(await this.#mcpSubscribe(account, params, ctx));
       if (body.method === "events/unsubscribe") return ok(await this.#mcpUnsubscribe(account, params, ctx));
       if (body.method === "events/list") {
-        const doc = await this.#o.harness.snapshot(PersonalBridgeDoc, ctx);
-        const list = Object.values(doc?.subscriptions ?? {})
-          .filter((s) => s.accountId === account.accountId)
-          .map(({ signingSecretRef: _s, ...pub }) => pub);
-        return ok({ subscriptions: list });
+        return ok({ events: PERSONAL_BRIDGE_MCP_EVENTS_CATALOG });
       }
       if (body.method === "tools/call") {
         const toolName = typeof params.name === "string" ? params.name : "";
@@ -589,35 +648,47 @@ export class PersonalBridgeManager {
       }
       return err(-32601, `Method not found: ${body.method}`);
     } catch (cause) {
+      if (cause instanceof McpJsonRpcError) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: compact({ code: cause.rpcCode, message: this.#o.redact(cause.message), data: cause.data }),
+        };
+      }
       const msg = this.#o.redact(cause instanceof Error ? cause.message : String(cause));
       return err(-32000, msg);
     }
   }
 
   async #mcpSubscribe(account: StoredBridgeAccount, params: Record<string, unknown>, ctx: Context) {
-    const callbackUrl = typeof params.callback_url === "string" ? params.callback_url.trim()
-      : typeof params.callbackUrl === "string" ? params.callbackUrl.trim() : "";
-    if (!callbackUrl) throw new KuloHttpError(400, "invalid_subscription", "缺少 callback_url。");
-    validateTargetUrl(callbackUrl, remoteUrlPolicy(this.#o.allowPrivateNetwork));
-    const rawEvents = Array.isArray(params.events) ? params.events : [...P.MCP_BRIDGE_EVENT_TYPES];
-    const events = rawEvents.filter((e): e is P.McpBridgeEventType =>
-      typeof e === "string" && (P.MCP_BRIDGE_EVENT_TYPES as readonly string[]).includes(e));
-    if (!events.length) throw new KuloHttpError(400, "invalid_subscription", "未包含有效的订阅事件类型。");
-    const subId = `sub_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    let signingSecretRef: string | undefined;
-    const rawSecret = typeof params.signing_secret === "string" ? params.signing_secret.trim() : undefined;
-    if (rawSecret && this.#o.vault) {
-      signingSecretRef = `${REMOTE_BRIDGE_VAULT_PREFIX}sub:${subId}`;
-      this.#o.rememberSecrets?.([rawSecret]);
-      await this.#o.vault.set(signingSecretRef, { secret: rawSecret });
-    }
     const now = this.#now();
+    const parsed = parseEventSubscribeInput(params, now, this.#o.allowPrivateNetwork);
+    const subId = `sub_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    if (parsed.protocol === "sep3415") {
+      await verifySep3415CallbackEndpoint({
+        callbackUrl: parsed.callbackUrl,
+        subscriptionId: subId,
+        signingSecret: parsed.signingSecret,
+        now,
+        baseFetch: this.#o.baseFetch,
+        allowPrivateNetwork: this.#o.allowPrivateNetwork,
+        redact: this.#o.redact,
+      });
+    }
+    let signingSecretRef: string | undefined;
+    if (parsed.signingSecret && this.#o.vault) {
+      signingSecretRef = `${REMOTE_BRIDGE_VAULT_PREFIX}sub:${subId}`;
+      this.#o.rememberSecrets?.([parsed.signingSecret]);
+      await this.#o.vault.set(signingSecretRef, { secret: parsed.signingSecret });
+    }
     const record: P.McpEventSubscriptionRecord = compact({
       id: subId,
       accountId: account.accountId,
-      callbackUrl,
-      events: [...new Set(events)],
+      callbackUrl: parsed.callbackUrl,
+      events: parsed.events,
       signingSecretRef,
+      protocol: parsed.protocol,
+      expiresAt: parsed.expiresAt,
       active: true,
       createdAt: now,
       updatedAt: now,
@@ -626,7 +697,14 @@ export class PersonalBridgeManager {
       const doc = await tx.doc(PersonalBridgeDoc);
       doc.subscriptions[subId] = cloneDurable(record);
     }, ctx);
-    return { subscription_id: subId, events: record.events, active: true };
+    this.#o.chatHooks?.onSubscriptionsChanged?.(account.accountId);
+    return compact({
+      id: subId,
+      subscription_id: subId,
+      ...(parsed.expiresAt ? { refreshBefore: new Date(parsed.expiresAt).toISOString() } : {}),
+      events: record.events,
+      active: true,
+    });
   }
 
   async #mcpUnsubscribe(account: StoredBridgeAccount, params: Record<string, unknown>, ctx: Context) {
@@ -641,7 +719,8 @@ export class PersonalBridgeManager {
       delete doc.subscriptions[subId];
     }, ctx);
     if (removedSecretRef && this.#o.vault) await this.#o.vault.delete(removedSecretRef).catch(() => undefined);
-    return { ok: true, subscription_id: subId };
+    this.#o.chatHooks?.onSubscriptionsChanged?.(account.accountId);
+    return { ok: true, id: subId, subscription_id: subId };
   }
 
   async #findAccountTask(accountId: string, taskId: string, ctx: Context): Promise<P.PersonalBridgeTaskEnvelope> {
@@ -782,42 +861,15 @@ export class PersonalBridgeManager {
     if (!secret) {
       throw new KuloHttpError(401, "bridge_webhook_unconfigured", "尚未配置该回调通道的验证密钥。");
     }
-    const sigHeader = headers["x-kulo-webhook-signature"] ?? headers["webhook-signature"]
-      ?? headers["x-signature-256"] ?? headers["x-cursor-signature"];
-    const bearerHeader = headers.authorization?.toLowerCase().startsWith("bearer ")
-      ? headers.authorization.slice(7).trim()
-      : headers["x-webhook-secret"]?.trim();
-    const verified = verifyHmacSha256Signature(secret, rawBody, sigHeader)
-      || Boolean(bearerHeader && safeEqualHex(sha256Hex(bearerHeader), sha256Hex(secret)));
-    if (!verified) {
-      throw new KuloHttpError(401, "bridge_webhook_unauthorized", "Webhook 签名校验失败。");
-    }
-    let payload: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(rawBody || "{}");
-      if (!isRecord(parsed)) throw new Error("not_object");
-      payload = parsed;
-    } catch {
-      throw new KuloHttpError(400, "invalid_webhook_payload", "Webhook 请求体必须是有效的 JSON 对象。");
-    }
-    const externalTaskId = typeof payload.task_id === "string" ? payload.task_id
-      : typeof payload.agent_id === "string" ? payload.agent_id
-      : typeof payload.id === "string" ? payload.id : undefined;
-    const taskId = typeof payload.kulo_task_id === "string" ? payload.kulo_task_id
-      : isRecord(payload.metadata) && typeof payload.metadata.kuloTaskId === "string" ? payload.metadata.kuloTaskId : undefined;
-    const rawStatus = String(payload.status ?? payload.event ?? "completed").toLowerCase();
-    const state: "running" | "waiting" | "completed" | "failed" =
-      rawStatus.includes("fail") || rawStatus.includes("error") ? "failed"
-      : rawStatus.includes("wait") || rawStatus.includes("input") ? "waiting"
-      : rawStatus.includes("run") || rawStatus.includes("progress") ? "running" : "completed";
-    const summary = typeof payload.summary === "string" ? this.#o.redact(payload.summary)
-      : typeof payload.output === "string" ? this.#o.redact(payload.output)
-      : typeof payload.result === "string" ? this.#o.redact(payload.result) : undefined;
-    const deliverable = typeof payload.deliverable === "string" ? this.#o.redact(payload.deliverable)
-      : typeof payload.output === "string" ? this.#o.redact(payload.output) : undefined;
-    await this.#callbacks.onProviderWebhook?.(compact({
-      provider: cleanProvider, externalTaskId, taskId, state, summary, deliverable, at: this.#now(),
-    }));
+    const parsed = parseAndVerifyProviderWebhook({
+      provider: cleanProvider,
+      secret,
+      rawBody,
+      headers,
+      redact: this.#o.redact,
+      at: this.#now(),
+    });
+    await this.#callbacks.onProviderWebhook?.(compact(parsed));
     void ctx;
     return { ok: true };
   }

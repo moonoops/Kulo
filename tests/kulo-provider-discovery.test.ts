@@ -211,8 +211,8 @@ describe("Live provider discovery, proxy transport, and pagination guards", () =
           { name: "models/gl", supportedGenerationMethods: ["bidiGenerateContent"] },], nextPageToken: "p2", }],
       [{ models: [{ name: "models/g2", supportedGenerationMethods: ["generateContent"] }] }],);
     const g = await goo("gk");
-    eq(g.models.map((m) => [m.id, m.purpose ?? "chat"]), [["gc", "chat"], ["gl", "live"], ["g2", "chat"]]);
-    eq([g.models[1]?.protocolAdapter, g.models[0]?.contextWindow], ["gemini-live", 2_000_000]);
+    eq(g.models.map((m) => [m.id, m.purpose ?? "chat"]), [["gc", "chat"], ["ge", "embedding"], ["gl", "live"], ["g2", "chat"]]);
+    eq([g.models[1]?.protocolAdapter, g.models[2]?.protocolAdapter, g.models[0]?.contextWindow], ["gemini-embedding", "gemini-live", 2_000_000]);
     eq([String(gf.mock.calls[1]![0]), gf.mock.calls[0]![1].headers["x-goog-api-key"]], [
       "https://generativelanguage.googleapis.com/v1beta/models?pageToken=p2", "gk",
     ]);

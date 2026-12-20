@@ -8,7 +8,7 @@ import { isWithinCanonicalDir } from "./platform-fs.js";
 
 export type ExternalImageMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 export const EXTERNAL_DEVELOPER_INSTRUCTIONS_MAX_CHARS = 24_000;
-export const EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS = 8;
+export const EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS = 12;
 
 const IMAGE_MIMES = new Set<ExternalImageMimeType>(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const TOKEN_RE = /^[a-zA-Z0-9:_-]{1,128}$/;
@@ -26,7 +26,7 @@ const noNull = (max: number, min = 1): R.Pred => (v) => S(max, min)(v) && !(v as
 const okPosture = E("isolated_brain federated_os");
 const ALL_MCP_TOOL_NAMES = [...new Set([...P.MAIN_BRAIN_MCP_TOOL_NAMES, ...P.EXTERNAL_AGENT_MCP_TOOL_NAMES])];
 const okCapabilityHints = H({
-  httpMcp: OB, nativeWebSearch: OB, imageInput: OB, nativeBrowser: OB, posture: O(okPosture),
+  httpMcp: OB, nativeWebSearch: OB, imageInput: OB, audioInput: OB, nativeBrowser: OB, posture: O(okPosture),
 }, true);
 
 const okBinding = (v: unknown): v is P.ExternalAgentBinding =>
@@ -223,26 +223,28 @@ function hasSymlinkUnderRoot(rawPath: string, expectedDir: string): boolean {
   return false;
 }
 
-/** Runtime-only attachment resolution rejecting symlinks before containment and verifying fd size/sha256. */
-export function resolveSafeExternalImages(opts: {
+export interface ResolvedExternalAudio { name: string; mimeType: string; path: string; size: number; base64?: string }
+
+function resolveSafeExternalMedia<M extends string>(opts: {
   attachments?: readonly P.ExternalAgentInputAttachment[]; expectedInputsDir?: string;
   overlapsProtected?: (canonicalPath: string) => boolean; maxCount: number; maxFileBytes: number;
   maxTotalBytes: number; readBytes: boolean; onSkip?: (reason: string) => void;
-}): ResolvedExternalImage[] {
-  const { attachments, expectedInputsDir: dir, overlapsProtected, maxCount, maxFileBytes, maxTotalBytes, readBytes, onSkip } = opts;
+  label: "image" | "audio"; normalizeMime: (raw: string) => M | undefined;
+}): Array<{ name: string; mimeType: M; path: string; size: number; base64?: string }> {
+  const { attachments, expectedInputsDir: dir, overlapsProtected, maxCount, maxFileBytes, maxTotalBytes, readBytes, onSkip, label, normalizeMime } = opts;
   const root = attachments?.length && dir && maxCount > 0 && fs.existsSync(dir) ? R.tryOr(() => canonicalExecutionPath(dir), "") : "";
   if (!root) return [];
   // Env builds this path under its already canonical scratch root. Re-resolving a
   // replaced task or inputs directory must not authorize the symlink destination.
   if (path.relative(dir!, root)) {
-    onSkip?.("Skipped images: task inputs directory changed");
+    onSkip?.(`Skipped ${label}s: task inputs directory changed`);
     return [];
   }
-  const out: ResolvedExternalImage[] = [];
+  const out: Array<{ name: string; mimeType: M; path: string; size: number; base64?: string }> = [];
   const seen = new Set<string>();
   let total = 0;
-  const loadOne = (item: P.ExternalAgentInputAttachment, mimeType: ExternalImageMimeType): ResolvedExternalImage | string | undefined => {
-    if (out.length >= maxCount) return `max ${maxCount} inline images`;
+  const loadOne = (item: P.ExternalAgentInputAttachment, mimeType: M) => {
+    if (out.length >= maxCount) return `max ${maxCount} inline ${label}s`;
     if (!path.isAbsolute(item.path) || R.CTRL_RE.test(item.path)) return "invalid path";
     const canon = R.tryOr(() => {
       const st0 = fs.lstatSync(item.path);
@@ -276,13 +278,30 @@ export function resolveSafeExternalImages(opts: {
     }
   };
   for (const item of attachments!) {
-    const mimeType = normalizeExternalImageMimeType(item.mimeType);
+    const mimeType = normalizeMime(item.mimeType);
     if (!mimeType) continue;
     const res = loadOne(item, mimeType);
-    if (typeof res === "string") onSkip?.(`Skipped image "${item.name}": ${res}`);
+    if (typeof res === "string") onSkip?.(`Skipped ${label} "${item.name}": ${res}`);
     else if (res) out.push(res);
   }
   return out;
+}
+
+/** Runtime-only attachment resolution rejecting symlinks before containment and verifying fd size/sha256. */
+export function resolveSafeExternalImages(opts: {
+  attachments?: readonly P.ExternalAgentInputAttachment[]; expectedInputsDir?: string;
+  overlapsProtected?: (canonicalPath: string) => boolean; maxCount: number; maxFileBytes: number;
+  maxTotalBytes: number; readBytes: boolean; onSkip?: (reason: string) => void;
+}): ResolvedExternalImage[] {
+  return resolveSafeExternalMedia({ ...opts, label: "image", normalizeMime: normalizeExternalImageMimeType });
+}
+
+export function resolveSafeExternalAudio(opts: {
+  attachments?: readonly P.ExternalAgentInputAttachment[]; expectedInputsDir?: string;
+  overlapsProtected?: (canonicalPath: string) => boolean; maxCount: number; maxFileBytes: number;
+  maxTotalBytes: number; readBytes: boolean; onSkip?: (reason: string) => void;
+}): ResolvedExternalAudio[] {
+  return resolveSafeExternalMedia({ ...opts, label: "audio", normalizeMime: P.normalizeExternalAudioMimeType });
 }
 
 export const resolveDriverImages = (
@@ -295,7 +314,7 @@ export const resolveDriverImages = (
   });
 
 export function buildAcpPromptBlocks(opts: {
-  promptText: string; supportsImage: boolean; attachments?: readonly P.ExternalAgentInputAttachment[];
+  promptText: string; supportsImage: boolean; supportsAudio?: boolean; attachments?: readonly P.ExternalAgentInputAttachment[];
   expectedInputsDir?: string; overlapsProtected?: (canonicalPath: string) => boolean; onSkip?: (reason: string) => void;
 }): Array<Record<string, unknown>> {
   const imgs = opts.supportsImage && opts.attachments?.length
@@ -303,5 +322,14 @@ export function buildAcpPromptBlocks(opts: {
       attachments: opts.attachments, expectedInputsDir: opts.expectedInputsDir, overlapsProtected: opts.overlapsProtected,
       maxCount: 4, maxFileBytes: 3 * 1024 * 1024, maxTotalBytes: 4 * 1024 * 1024, readBytes: true, onSkip: opts.onSkip,
     }) : [];
-  return [{ type: "text", text: opts.promptText }, ...imgs.map((img) => ({ type: "image", mimeType: img.mimeType, data: img.base64! }))];
+  const audios = opts.supportsAudio && opts.attachments?.length
+    ? resolveSafeExternalAudio({
+      attachments: opts.attachments, expectedInputsDir: opts.expectedInputsDir, overlapsProtected: opts.overlapsProtected,
+      maxCount: 4, maxFileBytes: 15 * 1024 * 1024, maxTotalBytes: 20 * 1024 * 1024, readBytes: true, onSkip: opts.onSkip,
+    }) : [];
+  return [
+    { type: "text", text: opts.promptText },
+    ...imgs.map((img) => ({ type: "image", mimeType: img.mimeType, data: img.base64! })),
+    ...audios.map((aud) => ({ type: "audio", mimeType: aud.mimeType, data: aud.base64! })),
+  ];
 }

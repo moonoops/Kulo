@@ -672,6 +672,64 @@ export class BuiltinMemoryStore {
     return true;
   });
 
+  pendingEmbeddings(modelKey: string, limit = 24): Promise<Array<{ id: string; bank: MemoryBank; content: string; contentHash: string }>> {
+    return this.#enqueue(() => {
+      if (!this.#hasDb()) return [];
+      const rows = this.#sqlite.open().prepare(
+        "SELECT id, bank, content, content_hash FROM memories WHERE status = 'active' AND (embedding IS NULL OR embedding_model IS NULL OR embedding_model <> ?) ORDER BY updated_at DESC LIMIT ?",
+      ).all(modelKey, limit) as Array<{ id: string; bank: MemoryBank; content: string; content_hash: string }>;
+      return rows.map((r) => ({ id: r.id, bank: r.bank, content: r.content, contentHash: r.content_hash }));
+    });
+  }
+
+  updateEmbeddings(
+    modelKey: string,
+    expectedAppliedClearEpoch: number,
+    updates: ReadonlyArray<{ id: string; bank: MemoryBank; contentHash: string; vector: Float32Array }>,
+  ): Promise<number> {
+    if (!updates.length) return Promise.resolve(0);
+    return this.#enqueue(() => {
+      if (!this.#hasDb()) return 0;
+      let written = 0;
+      let dim = 0;
+      const cacheUpdates: Array<{ id: string; bank: MemoryBank; vector: Float32Array }> = [];
+      this.#sqlite.transaction((db) => {
+        if (this.#getMetaInt(db, "applied_clear_epoch") !== expectedAppliedClearEpoch) return;
+        const upd = db.prepare("UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ? AND status = 'active' AND content_hash = ?");
+        for (const item of updates) {
+          const norm = l2Normalize(item.vector);
+          if (!norm) continue;
+          const res = upd.run(float32ToBlob(norm), modelKey, item.id, item.contentHash);
+          if (Number(res.changes ?? 0) > 0) {
+            written += 1;
+            dim = norm.length;
+            cacheUpdates.push({ id: item.id, bank: item.bank, vector: norm });
+          }
+        }
+        if (written > 0) {
+          this.#setMeta(db, "embedding_model", modelKey);
+          this.#setMeta(db, "embedding_dim", String(dim));
+        }
+      });
+      for (const u of cacheUpdates) {
+        this.#vectorCache[u.bank]?.set(u.id, { id: u.id, model: modelKey, vector: u.vector });
+      }
+      if (written > 0) this.#onWrite?.();
+      return written;
+    });
+  }
+
+  getEmbeddingStats(modelKey?: string): Promise<{ totalMemories: number; indexedMemories: number }> {
+    return this.#enqueue(() => {
+      if (!this.#hasDb()) return { totalMemories: 0, indexedMemories: 0 };
+      const db = this.#sqlite.open();
+      const totalMemories = Number((db.prepare("SELECT COUNT(*) AS cnt FROM memories WHERE status = 'active'").get() as { cnt?: number } | undefined)?.cnt ?? 0);
+      if (!modelKey) return { totalMemories, indexedMemories: 0 };
+      const indexedMemories = Number((db.prepare("SELECT COUNT(*) AS cnt FROM memories WHERE status = 'active' AND embedding IS NOT NULL AND embedding_model = ?").get(modelKey) as { cnt?: number } | undefined)?.cnt ?? 0);
+      return { totalMemories, indexedMemories };
+    });
+  }
+
   async close(): Promise<void> {
     this.#closed = true;
     await this.#queue.drain();

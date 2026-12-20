@@ -102,12 +102,21 @@ export const validateRegisterRequest = E.validator(
   }),
 );
 
+const MAX_SUBPATH_LENGTH = 4096;
+const AUTHORIZE_PATH_RE = /^(?:\/a\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127})?\/oauth\/authorize$/;
+const DANGEROUS_ACTIVE_MIME_RE = /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/javascript|application\/javascript)(?:\s*;|$)/i;
+
 export function validateBridgeSubpath(subpath: string): boolean {
-  if (!subpath.startsWith("/") || subpath.includes("..") || subpath.includes("//") || /[\x00-\x1f\x7f]/.test(subpath)) {
+  if (subpath.length === 0 || subpath.length > MAX_SUBPATH_LENGTH || subpath.includes("#") || /[\x00-\x1f\x7f]/.test(subpath)) {
     return false;
   }
-  const lower = subpath.toLowerCase();
-  if (lower.includes("%2e") || lower.includes("%2f") || lower.includes("%5c") || lower.includes("\\")) {
+  const qIdx = subpath.indexOf("?");
+  const pathPart = qIdx === -1 ? subpath : subpath.slice(0, qIdx);
+  if (!pathPart.startsWith("/") || pathPart.includes("..") || pathPart.includes("//")) {
+    return false;
+  }
+  const lowerPath = pathPart.toLowerCase();
+  if (lowerPath.includes("%2e") || lowerPath.includes("%2f") || lowerPath.includes("%5c") || lowerPath.includes("\\")) {
     return false;
   }
   return ALLOWED_SUBPATH_RE.test(subpath);
@@ -153,9 +162,58 @@ const HOP_BY_HOP_HEADERS = new Set([
   "upgrade",
   "host",
   "content-length",
+  "cookie",
+  "set-cookie",
+  "x-real-ip",
+  "true-client-ip",
+  "forwarded",
+  "x-kulo-bridge-meta",
   BRIDGE_TUNNEL_TOKEN_HEADER,
   BRIDGE_REGISTER_SECRET_HEADER,
 ]);
+
+const STRIPPED_RESPONSE_HEADERS = new Set([
+  ...HOP_BY_HOP_HEADERS,
+  "alt-svc",
+  "clear-site-data",
+  "public-key-pins",
+  "nel",
+  "report-to",
+  "access-control-allow-credentials",
+  "strict-transport-security",
+  "content-security-policy",
+  "content-security-policy-report-only",
+  "x-frame-options",
+  "referrer-policy",
+  "x-content-type-options",
+  "cache-control",
+]);
+
+export const EDGE_HSTS_HEADER = "max-age=31536000; includeSubDomains";
+export const EDGE_API_CSP_HEADER = "default-src 'none'; sandbox; frame-ancestors 'none'";
+export const EDGE_CONTROL_CSP_HEADER = "default-src 'none'; frame-ancestors 'none'";
+export const EDGE_AUTHORIZE_CSP_HEADER = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'none'";
+
+function isSafeRedirectLocation(location: string, routeId?: string): boolean {
+  const trimmed = location.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || trimmed.includes("..") || trimmed.includes("\\")) return false;
+    return Boolean(routeId && trimmed.startsWith(`/b/${routeId}/`));
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+  if (parsed.protocol === "https:") return true;
+  if (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]")) {
+    return true;
+  }
+  return false;
+}
 
 export function sanitizeForwardHeaders(headers: Headers): Record<string, string> {
   const out: Record<string, string> = {};
@@ -173,18 +231,43 @@ export function sanitizeForwardHeaders(headers: Headers): Record<string, string>
   return out;
 }
 
-export function sanitizeResponseHeaders(headers: Record<string, string>): Headers {
+export function sanitizeResponseHeaders(
+  headers: Record<string, string>,
+  opts: { subpath?: string; routeId?: string } = {},
+): Headers {
   const out = new Headers();
   let count = 0;
   for (const [key, value] of Object.entries(headers)) {
     if (count >= 48 || typeof value !== "string") continue;
     const lower = key.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(lower) || /[\r\n]/.test(value) || !/^[a-z0-9-]+$/.test(lower)) continue;
+    if (STRIPPED_RESPONSE_HEADERS.has(lower) || /[\r\n]/.test(value) || !/^[a-z0-9-]+$/.test(lower)) continue;
+    if (lower === "location" && !isSafeRedirectLocation(value, opts.routeId)) continue;
     out.set(lower, value.slice(0, 8_192));
     count += 1;
   }
-  out.set("cache-control", out.get("cache-control") ?? "no-store");
+  const rawPath = opts.subpath ? (opts.subpath.includes("?") ? opts.subpath.slice(0, opts.subpath.indexOf("?")) : opts.subpath) : "";
+  const isAuthorize = AUTHORIZE_PATH_RE.test(rawPath);
+  const isArtifact = rawPath.startsWith("/artifacts/");
+
+  if (isArtifact) {
+    const disp = out.get("content-disposition");
+    if (!disp || !/^attachment(?:\s*;|$)/i.test(disp.trim())) {
+      out.set("content-disposition", "attachment");
+    }
+  }
+  if (!isAuthorize) {
+    const ct = out.get("content-type");
+    if (ct && DANGEROUS_ACTIVE_MIME_RE.test(ct.trim())) {
+      out.set("content-type", "application/octet-stream");
+    }
+  }
+
+  out.set("cache-control", "no-store");
+  out.set("strict-transport-security", EDGE_HSTS_HEADER);
   out.set("x-content-type-options", "nosniff");
+  out.set("x-frame-options", "DENY");
+  out.set("referrer-policy", "no-referrer");
+  out.set("content-security-policy", isAuthorize ? EDGE_AUTHORIZE_CSP_HEADER : EDGE_API_CSP_HEADER);
   return out;
 }
 

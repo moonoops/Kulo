@@ -51,7 +51,34 @@ export interface PreparedPiRunDir {
   sourceAgentDir: string;
   mcpConfigPath?: string;
   systemPromptPath?: string;
+  /** Re-links or re-copies `models-store.json` from `sourceAgentDir` after a catalog refresh. */
+  syncModelsStore(): boolean;
   cleanup(): void;
+}
+
+function linkOrCopyReadOnlyFile(src: string, dst: string): boolean {
+  if (!fs.existsSync(src)) return false;
+  try {
+    const st = fs.statSync(src);
+    if (!st.isFile()) return false;
+    const resolvedSrc = fs.realpathSync(src);
+    if (process.platform !== "win32") {
+      try {
+        if (fs.lstatSync(dst).isSymbolicLink() && fs.realpathSync(dst) === resolvedSrc) return true;
+      } catch { /* missing or broken target — recreate below */ }
+      fs.rmSync(dst, { force: true });
+      try {
+        fs.symlinkSync(resolvedSrc, dst);
+        return true;
+      } catch { /* fall back to private copy below */ }
+    } else {
+      fs.rmSync(dst, { force: true });
+    }
+    fs.writeFileSync(dst, fs.readFileSync(resolvedSrc), { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function linkOrCopyAuthFile(src: string, dst: string): { copied: boolean; mtimeMs?: number } {
@@ -93,7 +120,8 @@ function writeBackCopiedAuthIfUpdated(src: string, dst: string, baselineMtimeMs?
 
 /**
  * Prepares a private per-run `PI_CODING_AGENT_DIR` under `stateDir` for Pi RPC turns.
- * - Keeps auth.json & models.json shared with the user's `~/.pi/agent` (without exposing user extensions/skills/MCPs).
+ * - Keeps `auth.json`, `models.json`, and `models-store.json` (Pi's remote model catalog cache)
+ *   shared with the user's `~/.pi/agent` without exposing user extensions/skills/MCPs.
  * - Writes an ephemeral `mcp.json` containing only Kulo's loopback MCP server with `exposure: "direct"` and
  *   `autoEnableCodemode: false` so every enabled Kulo capability is declared directly without codemode overhead.
  * - Persists conversation history in a dedicated `sessionDir` outside `~/.pi/agent/sessions`.
@@ -137,17 +165,12 @@ export function preparePiRunDir(opts: {
   const dstAuth = path.join(agentDir, "auth.json");
   const authLink = linkOrCopyAuthFile(srcAuth, dstAuth);
 
-  // Share user-defined custom models.json if present (read-only).
-  const srcModels = path.join(sourceAgentDir, "models.json");
-  if (fs.existsSync(srcModels)) {
-    try {
-      if (fs.statSync(srcModels).isFile()) {
-        const dstModels = path.join(agentDir, "models.json");
-        if (process.platform !== "win32") fs.symlinkSync(fs.realpathSync(srcModels), dstModels);
-        else fs.writeFileSync(dstModels, fs.readFileSync(srcModels), { mode: 0o600 });
-      }
-    } catch { /* non-fatal */ }
-  }
+  // Share user-defined custom models.json and Pi's refreshed remote catalog cache (models-store.json).
+  linkOrCopyReadOnlyFile(path.join(sourceAgentDir, "models.json"), path.join(agentDir, "models.json"));
+  const srcModelsStore = path.join(sourceAgentDir, "models-store.json");
+  const dstModelsStore = path.join(agentDir, "models-store.json");
+  const syncModelsStore = () => linkOrCopyReadOnlyFile(srcModelsStore, dstModelsStore);
+  syncModelsStore();
 
   // Minimal deterministic settings: quiet startup, preserve thinking stream, enable auto-compaction.
   const settings = {
@@ -205,6 +228,7 @@ export function preparePiRunDir(opts: {
     sourceAgentDir,
     ...(mcpConfigPath ? { mcpConfigPath } : {}),
     ...(systemPromptPath ? { systemPromptPath } : {}),
+    syncModelsStore,
     cleanup,
   };
 }

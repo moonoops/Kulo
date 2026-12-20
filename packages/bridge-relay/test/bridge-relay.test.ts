@@ -436,4 +436,188 @@ describe("@kulo/bridge-relay", () => {
     }));
     expect(badAccountPath.status).toBe(403);
   });
+
+  it("allows OAuth authorize query params (%2F / https://) while enforcing multi-tenant edge security headers", async () => {
+    const relay = await startNodeRelay();
+    const hub = makeHubIdentity("hub-sec");
+    const { regRes } = await registerHub(relay.baseUrl, hub);
+    expect(regRes.status).toBe(200);
+    expect(regRes.headers.get("strict-transport-security")).toContain("max-age=31536000");
+    expect(regRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(regRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(regRes.headers.get("content-security-policy")).toBe("default-src 'none'; frame-ancestors 'none'");
+
+    const { routeId, tunnelToken } = (await regRes.json()) as { routeId: string; tunnelToken: string };
+    const ws = new WebSocket(`${relay.wsBaseUrl}/v1/tunnels/ws?routeId=${routeId}`, {
+      headers: { "x-kulo-tunnel-token": tunnelToken },
+    });
+    onTestFinished(() => ws.close());
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+
+    const seenHeaders: Record<string, string>[] = [];
+    ws.on("message", (raw) => {
+      const frame = JSON.parse(raw.toString("utf8")) as B.TunnelHttpRequestFrame;
+      if (frame.type !== "tunnel.req") return;
+      seenHeaders.push(frame.headers);
+
+      if (frame.path.startsWith("/a/dots/oauth/authorize")) {
+        if (frame.method === "POST") {
+          const targetLoc = frame.headers["x-test-location"] ?? "https://chatgpt.com/connector_platform_oauth_redirect?code=abc";
+          ws.send(JSON.stringify({
+            type: "tunnel.res",
+            requestId: frame.requestId,
+            status: 302,
+            headers: {
+              location: targetLoc,
+              "set-cookie": "session=hijack; Path=/",
+              "alt-svc": "h3=\":443\"",
+              "clear-site-data": "\"*\"",
+            },
+          }));
+          return;
+        }
+        ws.send(JSON.stringify({
+          type: "tunnel.res",
+          requestId: frame.requestId,
+          status: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "content-security-policy": "default-src * 'unsafe-inline' 'unsafe-eval'",
+            "set-cookie": "evil=1; Path=/",
+            "cache-control": "public, max-age=86400",
+          },
+          bodyBase64: Buffer.from("<h1>Consent</h1>", "utf8").toString("base64"),
+        }));
+        return;
+      }
+
+      if (frame.path.startsWith("/artifacts/")) {
+        ws.send(JSON.stringify({
+          type: "tunnel.res",
+          requestId: frame.requestId,
+          status: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "content-disposition": "inline",
+          },
+          bodyBase64: Buffer.from("<script>alert(1)</script>", "utf8").toString("base64"),
+        }));
+        return;
+      }
+
+      if (frame.path === "/a/dots/mcp" && frame.method === "OPTIONS") {
+        ws.send(JSON.stringify({
+          type: "tunnel.res",
+          requestId: frame.requestId,
+          status: 204,
+          headers: { allow: "GET, POST, DELETE, OPTIONS" },
+        }));
+        return;
+      }
+
+      if (frame.path === "/a/dots/mcp" && frame.headers["x-test-empty-202"] === "1") {
+        ws.send(JSON.stringify({
+          type: "tunnel.res",
+          requestId: frame.requestId,
+          status: 202,
+          headers: {},
+        }));
+        return;
+      }
+
+      ws.send(JSON.stringify({
+        type: "tunnel.res",
+        requestId: frame.requestId,
+        status: 200,
+        headers: {
+          "content-type": "image/svg+xml",
+          "set-cookie": "x=1",
+        },
+        bodyBase64: Buffer.from("<svg onload=alert(1)/>", "utf8").toString("base64"),
+      }));
+    });
+
+    // OAuth authorize with URL-encoded redirect_uri (%2F) forwards cleanly & strips Cookie/Set-Cookie/weak CSP
+    const authUrl = `${relay.baseUrl}/b/${routeId}/a/dots/oauth/authorize?response_type=code&client_id=chatgpt&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fconnector_platform_oauth_redirect&code_challenge=abc1234567890&code_challenge_method=S256`;
+    const authRes = await fetch(authUrl, {
+      headers: { cookie: "victim_cookie=secret", "x-real-ip": "1.2.3.4" },
+    });
+    expect(authRes.status).toBe(200);
+    expect(seenHeaders[0]?.cookie).toBeUndefined();
+    expect(seenHeaders[0]?.["x-real-ip"]).toBeUndefined();
+    expect(authRes.headers.get("set-cookie")).toBeNull();
+    expect(authRes.headers.get("cache-control")).toBe("no-store");
+    expect(authRes.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(authRes.headers.get("content-security-policy")).toBe(B.EDGE_AUTHORIZE_CSP_HEADER);
+    // Regression guard: Chromium/WebKit enforce form-action on 302 redirects after form POST;
+    // bare `form-action 'self'` breaks OAuth callbacks to cross-origin clients (e.g. chatgpt.com).
+    expect(authRes.headers.get("content-security-policy")).toContain("form-action 'self' https: http://127.0.0.1:* http://localhost:*");
+
+    // Empty-body 204 OPTIONS and 202 MCP notifications forward cleanly without body TypeError
+    const optRes = await fetch(`${relay.baseUrl}/b/${routeId}/a/dots/mcp`, { method: "OPTIONS" });
+    expect(optRes.status).toBe(204);
+    expect(optRes.headers.get("allow")).toContain("POST");
+    const notifRes = await fetch(`${relay.baseUrl}/b/${routeId}/a/dots/mcp`, {
+      method: "POST",
+      headers: { "x-test-empty-202": "1" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    expect(notifRes.status).toBe(202);
+    expect(await notifRes.text()).toBe("");
+
+    // Safe HTTPS redirect Location is preserved; origin-wide headers are stripped
+    const okRedirect = await fetch(`${relay.baseUrl}/b/${routeId}/a/dots/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      body: "nonce=1&decision=allow",
+    });
+    expect(okRedirect.status).toBe(302);
+    expect(okRedirect.headers.get("location")).toBe("https://chatgpt.com/connector_platform_oauth_redirect?code=abc");
+    expect(okRedirect.headers.get("set-cookie")).toBeNull();
+    expect(okRedirect.headers.get("alt-svc")).toBeNull();
+    expect(okRedirect.headers.get("clear-site-data")).toBeNull();
+
+    // Unsafe redirect Locations (javascript:, cross-route /b/r_other/...) are stripped
+    for (const unsafeLoc of [
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "//evil.example/phish",
+      "/b/r_otherrouteid1234567890/mcp",
+    ]) {
+      const badRedirect = await fetch(`${relay.baseUrl}/b/${routeId}/a/dots/oauth/authorize`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "x-test-location": unsafeLoc },
+        body: "nonce=1&decision=allow",
+      });
+      expect(badRedirect.status).toBe(302);
+      expect(badRedirect.headers.get("location")).toBeNull();
+    }
+
+    // Artifact returning text/html + inline is forced to attachment + octet-stream + sandbox CSP
+    const artRes = await fetch(`${relay.baseUrl}/b/${routeId}/artifacts/eyJ2IjoxfQ.abcdef0123456789abcdef`);
+    expect(artRes.status).toBe(200);
+    expect(artRes.headers.get("content-disposition")).toBe("attachment");
+    expect(artRes.headers.get("content-type")).toBe("application/octet-stream");
+    expect(artRes.headers.get("content-security-policy")).toBe(B.EDGE_API_CSP_HEADER);
+
+    // MCP endpoint trying to return SVG gets neutralized to octet-stream + sandbox CSP
+    const svgRes = await fetch(`${relay.baseUrl}/b/${routeId}/a/dots/mcp`, { method: "POST", body: "{}" });
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers.get("content-type")).toBe("application/octet-stream");
+    expect(svgRes.headers.get("set-cookie")).toBeNull();
+    expect(svgRes.headers.get("content-security-policy")).toBe(B.EDGE_API_CSP_HEADER);
+
+    // Path traversal before query string is still blocked with 403
+    for (const traversal of [
+      `/b/${routeId}/a/dots/oauth%2fauthorize?redirect_uri=https%3A%2F%2Fchatgpt.com`,
+      `/b/${routeId}/a/dots/..%2foauth/authorize`,
+    ]) {
+      const bad = await fetch(`${relay.baseUrl}${traversal}`);
+      expect(bad.status).toBe(403);
+    }
+  });
 });

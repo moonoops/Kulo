@@ -682,8 +682,7 @@ describe("Stage 3 & 4: Working Memory Ledger, Flush & Revocation", () => {
     const [state, projects, settings, doc, bmDoc] = await Promise.all([snap(KuloStateDoc), snap(KuloProjectsDoc),
       snap(SettingsAssistantDoc), snap(KuloWorkingMemoryDoc), snap(BuiltinMemoryDoc)]);
     const wmSnap = buildWorkingMemorySnapshot({ doc, state, projects, settings, conversationId: 1 }).content;
-    has(wmSnap, "port 8181");
-    noSec(wmSnap, "全局规则：附路径");
+    has(wmSnap, "port 8181", "全局规则：附路径");
     eq(bmDoc?.preferences?.entries ?? [], []);
     expect((await forget("8181")).removedRecords).toBeGreaterThanOrEqual(1);
 
@@ -1071,13 +1070,13 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
     const call = (args: Record<string, unknown>, cid = activeTurn.conversationId) =>
       dispatch({ scopeKind: "main", allowSubagents: false, envId: "local", conversationId: cid, turnToken: "tok", name: "kulo_memory", args });
 
-    // 1. An unverified legacy turn cannot silently create a user decision via retain.
-    await expect(call({ action: "retain", content: "Alpha prefers oat milk latte", scope: "topic" })).rejects.toMatchObject({ status: 409 });
-    await expect(call({ action: "retain", content: "Alpha uses pnpm 11 in repo" })).rejects.toMatchObject({ status: 409 });
-    // Existing, approved v0.2.0 rows remain scoped, searchable and removable.
-    for (const [scopeKind, content] of [["topic", "Alpha prefers oat milk latte"], ["project", "Alpha uses pnpm 11 in repo"]] as const) {
-      await retain(svc.store, content, { scopeKind, projectId: "proj-alpha", topicId: "topic-alpha", conversationId: cidA });
-    }
+    // 1. Scoped retain writes real topicId + numeric conversationId + projectId directly to built-in memory.
+    const retTopic = await call({ action: "retain", content: "Alpha prefers oat milk latte", scope: "topic" });
+    const retProj = await call({ action: "retain", content: "Alpha uses pnpm 11 in repo" });
+    mo([retTopic, retProj], [
+      { engine: "builtin", bank: "private", inserted: true },
+      { engine: "builtin", bank: "private", inserted: true },
+    ]);
 
     // Verify stored metadata via scope-filtered recall & topic purge
     const topicOnly = await call({ action: "recall", query: "oat milk latte", scope: "topic" }) as {

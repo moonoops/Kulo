@@ -504,7 +504,7 @@ interface CommonParts {
   contentExt: Extension; skillExt: Extension; runHealthExt: Extension; mediaExt: Extension; voiceExt: Extension; contextCompactionExt: Extension;
 }
 export interface OrchestratorExtensionParts extends CommonParts {
-  handoverExt?: Extension;
+  handoverExt?: Extension; nativeMediaScopeExt?: Extension;
   toolOverflowExt: Extension; orchestratorExt: Extension; orchestratorGuardExt: Extension; projectExt: Extension;
   orchestratorTailExt: Extension; builtinMemoryRecallExt?: Extension; healthOrchestratorExts: readonly Extension[];
   historyExt: Extension; assistantToolsExt: Extension;
@@ -517,4 +517,5 @@ export const composeOrchestratorExtensions = (p: OrchestratorExtensionParts, _op
   ...(p.builtinMemoryRecallExt ? [p.builtinMemoryRecallExt] : []), ...p.healthOrchestratorExts,
   p.runHealthExt, p.mediaExt, p.voiceExt,
   p.historyExt, p.assistantToolsExt, p.globalSettingsExt, ...p.customizationExtensions, p.contextCompactionExt,
+  ...(p.nativeMediaScopeExt ? [p.nativeMediaScopeExt] : []),
 ];

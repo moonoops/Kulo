@@ -64,7 +64,7 @@ export interface BuiltinMemoryToolPort {
   retainFromTool: (input: {
     caller: MemoryCallerContext; bank: MemoryBank; content: string;
     scope?: BuiltinMemoryScopeKind; category?: BuiltinMemoryCategory; callId: string;
-  }) => Promise<{ id: string; bank: MemoryBank; inserted: boolean; status?: "pending_review" }>;
+  }) => Promise<{ id: string; bank: MemoryBank; inserted: boolean }>;
   recallForTool: (input: {
     caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind;
     limit?: number; afterMs?: number; beforeMs?: number; includeDefaults?: boolean;
@@ -89,13 +89,13 @@ export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort;
   return [
     defineJsonTool({
       name: "kulo_memory_retain", replay: "safe", outputLimits: { maxBytes: 2_000, maxLines: 40 }, guard,
-      description: "Propose one fact for review (2–120 chars, no secrets). Never say pending_review is saved. 关键词：记住 保存记忆 写入长期记忆",
+      description: "Save one concise fact to built-in long-term memory (no secrets or private health details). 关键词：记住 保存记忆 写入长期记忆",
       parameters: toolObj({ content: reqStr(), bank: bankParam, scope: scopeParam, category: optEnum(["commitment", "decision", "fact"] as const) }),
       catchError: catchErr("写入内置记忆失败。"),
       execute: async (args, api, ctx) => {
         const { caller, bank } = await resolveAccess(api, ctx, args.bank, true);
         const saved = await options.port.retainFromTool(compact({ caller, bank, content: args.content, scope: args.scope, category: args.category, callId: api.callId }));
-        return { status: saved.status ?? "saved", id: saved.id, bank: saved.bank };
+        return { status: "saved", id: saved.id, bank: saved.bank };
       },
     }),
     defineJsonTool({

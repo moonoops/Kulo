@@ -2,10 +2,11 @@ import { createHash } from "node:crypto";
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import { AssistantEntry, UserEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import {
-  EXTERNAL_CLIENT_KIND_LABELS, externalClientDisplayName, isMainBrainProviderId, isVisionImageMime, redactSensitiveText,
+  EXTERNAL_CLIENT_KIND_LABELS, externalClientDisplayName, isMainBrainProviderId, isVisionImageMime,
+  normalizeExternalAudioMimeType, redactSensitiveText,
   type ChatAttachment, type ChatReplyReference, type EnvNodeDescriptor,
-  type ExternalAgentBinding, type ExternalAgentKind, type ExternalAgentRun, type ExternalClientConnection,
-  type LiveStreamState, type MainBrainInstructionDeliveryState,
+  type ExternalAgentBinding, type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentRun,
+  type ExternalClientConnection, type LiveStreamState, type MainBrainInstructionDeliveryState,
 } from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import { isRealUserEntry, marksPrivateHealthTurn, privateEntryIds } from "./builtin-memory-entries.js";
@@ -208,6 +209,25 @@ const isTextSnippet = (mime: string, buf: Buffer) => {
   return (base.startsWith("text/") || TEXT_MIMES.has(base)) && !buf.subarray(0, Math.min(buf.length, 4096)).includes(0);
 };
 
+export function selectMainBrainInlineAudioIds(uploads: Pick<KuloUploadStore, "getUpload">, attachmentIds: readonly string[]) {
+  const eligibleIds: string[] = [], skipReasons = new Map<string, string>(), seen = new Set<string>();
+  let total = 0;
+  for (const id of attachmentIds) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const loaded = uploads.getUpload(id);
+    if (!loaded || loaded.record.internalOnly || loaded.record.kind !== "audio") continue;
+    const { mimeType, size } = loaded.record;
+    const reason = !normalizeExternalAudioMimeType(mimeType) ? `格式 ${mimeType} 不支持原生音频输入`
+      : eligibleIds.length >= 2 ? "超过单轮最多 2 个原生音频上限"
+      : size > 15 * 1024 * 1024 ? "单文件超过 15 MiB 原生音频上限"
+      : total + size > 20 * 1024 * 1024 ? "总音频体积超过 20 MiB 上限" : undefined;
+    if (reason) { skipReasons.set(id, reason); continue; }
+    total += size; eligibleIds.push(id);
+  }
+  return { eligibleIds, skipReasons };
+}
+
 export function selectMainBrainInlineImageIds(uploads: Pick<KuloUploadStore, "getUpload">, attachmentIds: readonly string[]) {
   const eligibleIds: string[] = [], skipReasons = new Map<string, string>(), seen = new Set<string>();
   let total = 0;
@@ -243,9 +263,25 @@ function extractInlineSnippets(content: UserMessage["content"] | undefined) {
 
 export function buildMainBrainAttachmentPromptContext(opts: {
   uploads?: MainBrainUploadReader; attachmentIds?: readonly string[]; fallbackAttachments?: readonly ChatAttachment[];
-  modelContent?: UserMessage["content"]; materializedImageIds?: ReadonlySet<string>; redact?: (t: string) => string;
+  modelContent?: UserMessage["content"]; materializedImageIds?: ReadonlySet<string>;
+  materializedAttachments?: readonly ExternalAgentInputAttachment[]; redact?: (t: string) => string;
 }): string {
   const redact = opts.redact ?? ((t: string) => t), mat = opts.materializedImageIds;
+  const matAudioIds = new Set<string>(), videoFrameLabels = new Map<string, string[]>(), videoHasAudio = new Set<string>();
+  for (const ma of opts.materializedAttachments ?? []) {
+    if (!ma.id) continue;
+    const mime = ma.mimeType.toLowerCase();
+    const frameMatch = /^([^:]+):frame:(.+)$/.exec(ma.id);
+    if (frameMatch && mime.startsWith("image/")) {
+      const list = videoFrameLabels.get(frameMatch[1]!) ?? [];
+      list.push(frameMatch[2]!);
+      videoFrameLabels.set(frameMatch[1]!, list);
+    } else if (ma.id.endsWith(":audio") && mime.startsWith("audio/")) {
+      videoHasAudio.add(ma.id.slice(0, -6));
+    } else if (mime.startsWith("audio/")) {
+      matAudioIds.add(ma.id);
+    }
+  }
   const fbMap = new Map<string, ChatAttachment>(), ids: string[] = [], seen = new Set<string>();
   const addId = (id: unknown) => { if (typeof id === "string" && id.trim() && !seen.has(id)) { seen.add(id); ids.push(id); } };
   for (const id of opts.attachmentIds ?? []) addId(id);
@@ -288,13 +324,15 @@ export function buildMainBrainAttachmentPromptContext(opts: {
     };
 
     if (rec.kind === "audio") {
-      lines.push(line(rec.presentation === "voice" ? "语音消息" : "音频"));
+      const nativeAudio = matAudioIds.has(rec.id);
+      const baseLabel = rec.presentation === "voice" ? "语音消息" : "音频";
+      lines.push(line(nativeAudio ? `${baseLabel} · 已附带原生音频输入` : baseLabel));
       const tr = rec.transcript ?? fb?.transcript;
       const text = (tr?.status !== "failed" ? tr?.text?.trim() : "") || fbSnip.audios[audioIdx++] || "";
       if (text) {
         if (budget > 0) emitBlock("audio_transcript", `id="${escAttr(rec.id)}"`, text, budget, "…");
         else lines.push(`  (语音转写预算已满，id=${rec.id})`);
-      } else lines.push(`  (${tr?.status === "failed" ? `转写失败${tr.error ? `：${redact(tr.error)}` : ""}` : "无语音转写"}；${hint})`);
+      } else if (!nativeAudio) lines.push(`  (${tr?.status === "failed" ? `转写失败${tr.error ? `：${redact(tr.error)}` : ""}` : "无语音转写"}；${hint})`);
     } else if (rec.kind === "image") {
       const svg = rec.mimeType.toLowerCase().startsWith("image/svg+xml") ? readInline(loaded, rec) : undefined;
       if (svg !== undefined) emitFile("SVG 图片 · 源码已内联", svg);
@@ -304,7 +342,14 @@ export function buildMainBrainAttachmentPromptContext(opts: {
           : `图片 · 未内联视觉输入（${imgSkips?.get(rec.id) ?? "同步失败"}），${hint}`,
       ));
     } else if (rec.kind === "video") {
-      lines.push(line(`视频 · 未内联，${hint}`));
+      const frames = videoFrameLabels.get(rec.id);
+      const hasAud = videoHasAudio.has(rec.id);
+      if (frames?.length || hasAud) {
+        const parts: string[] = [];
+        if (frames?.length) parts.push(`已回退为 ${frames.length} 帧关键画面（时间点：${frames.join("、")}）`);
+        if (hasAud) parts.push("并附带视频原声音频轨");
+        lines.push(line(`视频 · ${parts.join("")}，${hint}`));
+      } else lines.push(line(`视频 · 未内联，${hint}`));
       const tr = rec.transcript ?? fb?.transcript;
       if (tr?.status !== "failed" && tr?.text?.trim() && budget > 0) emitBlock("video_transcript", `id="${escAttr(rec.id)}"`, tr.text.trim(), Math.min(MAX_INLINE_TEXT_CHARS, budget));
     } else {

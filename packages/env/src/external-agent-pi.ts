@@ -3,7 +3,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import * as P from "@kulo/protocol";
 import * as R from "./external-agent-rpc.js";
-import { externalRuntimePaths, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
+import { externalRuntimePaths, nativeAgentEnvironment, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { resolveDriverImages } from "./external-agent-validation.js";
 import { buildThreePlaneTurnPrompt } from "./main-brain-turn-context.js";
 import {
@@ -230,6 +230,39 @@ export interface ConnectPiOptions {
   stateDir?: string;
   homeDir?: string;
   sourceAgentDir?: string;
+  /** Override or disable (`false`) the best-effort pre-probe `pi update --models` catalog refresh. */
+  refreshCatalog?: false | ((sourceAgentDir: string) => Promise<void> | void);
+}
+
+/**
+ * Best-effort refresh of Pi's remote model catalog cache (`<sourceAgentDir>/models-store.json`)
+ * via `pi --agent-dir <dir> update --models` so newly released provider models (e.g. `gemini-helium`
+ * on Google AI Ultra) are discovered without upgrading the Pi binary.
+ */
+export async function refreshPiModelCatalogs(opts: {
+  executable: string;
+  sourceAgentDir: string;
+  trustMode?: P.ExecutionTrustMode;
+  blockedEnvNames?: Iterable<string>;
+  warmEnv?: Record<string, string>;
+  timeoutMs?: number;
+}): Promise<boolean> {
+  const env: NodeJS.ProcessEnv = {
+    ...nativeAgentEnvironment("pi", { trustMode: opts.trustMode, blockedEnvNames: opts.blockedEnvNames }),
+    ...(opts.warmEnv ?? {}),
+    PI_CODING_AGENT_DIR: opts.sourceAgentDir,
+    PI_SKIP_VERSION_CHECK: "1",
+  };
+  delete env.PI_OFFLINE;
+  const res = await R.runBoundedProcess({
+    executable: opts.executable,
+    args: ["--agent-dir", opts.sourceAgentDir, "update", "--models"],
+    env,
+    timeoutMs: opts.timeoutMs ?? 8_000,
+    maxBytes: 32_000,
+    ignoreStderr: true,
+  }).catch(() => undefined);
+  return Boolean(res && !res.overflow && res.code === 0);
 }
 
 export async function connectPi(
@@ -264,6 +297,25 @@ export async function connectPi(
     homeDir: opts?.homeDir,
     sourceAgentDir: opts?.sourceAgentDir,
   });
+
+  if (probe && opts?.refreshCatalog !== false) {
+    try {
+      if (typeof opts?.refreshCatalog === "function") {
+        await opts.refreshCatalog(runDir.sourceAgentDir);
+      } else {
+        const refreshTimeoutMs = Math.min(8_000, Math.max(2_000, Math.floor((ctx.timeoutMs || 15_000) / 3)));
+        await refreshPiModelCatalogs({
+          executable: ctx.executable,
+          sourceAgentDir: runDir.sourceAgentDir,
+          trustMode: ctx.trustMode,
+          blockedEnvNames: ctx.blockedEnvNames,
+          warmEnv: ctx.warmEnv,
+          timeoutMs: refreshTimeoutMs,
+        });
+      }
+      runDir.syncModelsStore();
+    } catch { /* best-effort catalog refresh; fall back to cached or bundled models */ }
+  }
 
   const args = buildPiLaunchArgs({
     probe,

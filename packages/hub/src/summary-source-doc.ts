@@ -2,7 +2,7 @@ import { defineDoc, type ConversationId, type JsonObject, type Tx } from "@earen
 import { purgePreferences, type PreferenceState } from "./memory-preferences-state.js";
 import type {
   BuiltinMemoryCategory, BuiltinMemoryDurability, BuiltinMemoryEvidenceLevel,
-  BuiltinMemoryScopeKind, BuiltinMemorySource, BuiltinMemoryStatus, MemoryBank,
+  BuiltinMemoryScopeKind, BuiltinMemorySource, BuiltinMemoryStatus, MemoryBank, RawRagConfig,
 } from "@kulo/protocol";
 
 export interface BuiltinMemoryRetainInput {
@@ -56,6 +56,7 @@ export interface BuiltinMemoryDocState {
   summaryFiles?: Record<string, LiveSummarySource>;
   summaryRevision?: number;
   preferences?: PreferenceState;
+  rawRag?: RawRagConfig;
   pendingDeliveries: Record<string, BuiltinMemoryDeliveryItem>;
   pendingPurges: BuiltinMemoryPendingPurge[];
 }

@@ -94,6 +94,13 @@ describe("per-model native tools", () => {
     draft.nativeTools!.webSearch = false;
     eq(catalog.nativeTools, { webSearch: true });
     expect(aml.modelConfigFromCatalog(catalog, "openai-responses", { officialSource: false }).nativeTools).toBeUndefined();
+    const sparseClaude = makeProviderModel({
+      id: "claude-opus-5", api: "anthropic-messages", reasoning: true,
+      supportedThinkingLevels: ["off", "low", "medium", "high", "xhigh", "max"],
+      thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+    });
+    eq(aml.modelConfigFromCatalog(sparseClaude, "anthropic-messages").thinkingLevels?.map((l) => l.id),
+      ["off", "low", "medium", "high", "xhigh", "max"]);
     eq(sh.toProviderModelItem({ ...model, nativeTools: { webSearch: false } }, undefined, catalog).nativeTools, { webSearch: false });
     eq(sh.toProviderModelItem({ id: model.id }, undefined, catalog).nativeTools, { webSearch: true });
 
@@ -460,7 +467,7 @@ describe("configured model selection, catalog cache, modalities, background mode
   );
 
   it.each<readonly [string, P.AssistantBackgroundModelStatus, boolean, string[], string[]]>([
-    ["auto", { mode: "auto", running: true, revision: 1 }, true, ["后台处理模型", "跟随默认模型", "唤醒主模型", "本地模型"], ['data-slot="combo-box"', "思考强度", "云端授权"]],
+    ["auto", { mode: "auto", running: true, revision: 1 }, true, ["后台模型", "跟随默认模型", "唤醒主模型", "本地模型"], ['data-slot="combo-box"', "思考强度", "云端授权"]],
     ["kulo-provider", { mode: "kulo-provider", providerId: "api-deepseek", modelId: "deepseek-chat", running: true, revision: 2 }, true, ["DeepSeek", 'data-slot="combo-box"'], ["思考强度", "云端授权", "未授权后台外发"]],
     ["kulo-provider fallback",
       { mode: "kulo-provider", providerId: "api-removed", modelId: "old-mini", running: false, error: "已选后台模型不可用，当前临时回退至默认模型", revision: 3 }, true,
@@ -543,7 +550,7 @@ describe("configured model selection, catalog cache, modalities, background mode
       externalClients: clients,
       blocks: { model: { value: hermesActive, hasApiKey: false } },
     });
-    has(ssr(<ModelsModule tab="api" settings={keylessSettings} onSettingsUpdated={noop} />), [
+    has(ssr(<ModelsModule settings={keylessSettings} onSettingsUpdated={noop} />), [
       "Hermes Agent · local", 'value="Hermes 4"', "加载模型连接", "加载订阅连接…",
     ], ["Antigravity"]);
   });

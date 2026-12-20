@@ -37,7 +37,6 @@ import type { ConnectionToolController } from "../tools-connections.js";
 import type { DeviceJoinStaging } from "../tools-devices.js";
 import type { KuloUiCards } from "../ui-cards.js";
 import type { KuloUploadStore } from "../uploads.js";
-import type { KuloUsageCaps } from "../usage-caps.js";
 import type { KuloVoiceCalls } from "../voice-calls.js";
 import type { KuloVoiceService } from "../voice-service.js";
 
@@ -62,7 +61,7 @@ export interface HubServiceRegistry {
   readonly uiCards: KuloUiCards; readonly actionConfirmations: KuloActionConfirmations; readonly projects: KuloProjects;
   readonly skills: KuloSkills; readonly capabilities: KuloCapabilities; readonly imageConfiguration: KuloImageConfiguration;
   readonly modelConfiguration: KuloModelConfiguration; readonly agentConfiguration: KuloAgentConfiguration;
-  readonly externalClientQuotas: ExternalAgentQuotaService; readonly usageCaps: KuloUsageCaps; readonly search: KuloSearch;
+  readonly externalClientQuotas: ExternalAgentQuotaService; readonly search: KuloSearch;
   readonly voice: KuloVoiceService; readonly voiceCalls: KuloVoiceCalls; readonly mediaJobs: KuloMediaJobs;
   readonly memoryRuntime: HubMemoryRuntime;
   readonly history: KuloConversationHistory; readonly assistantLedger: AssistantLedger;

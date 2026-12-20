@@ -64,6 +64,12 @@ describe("AgentProfileCard, AgentTerminal, and layout CSS", () => {
     has(rTerm(true), ["界面设计", 'data-state="speaking"', 'data-call-view="audio"', "正在说话"]);
     mockVoice(callCtx({ ...call0, state: "listening", live: { standby: true, mode: "voice" } }));
     has(rTerm(), ["待机中", "说话即可唤醒"], ["正在聆听"]);
+    mockVoice(callCtx({ ...call0, state: "listening", muted: true }));
+    has(rTerm(), ["麦克风已静音"], ["正在聆听"]);
+    mockVoice(callCtx({ ...call0, state: "connecting", video: { camera: true, screen: false, busy: true, pending: "camera" } }));
+    const dialingVideo = rTerm();
+    has(dialingVideo, ['data-call-view="video"', "正在连接视频通话"], ['data-call-view="audio"', "连接中…", 'role="timer"', 'title="与 Kulo 对话"']);
+    expect(dialingVideo.match(/正在连接视频通话/g)).toHaveLength(1);
     mockVoice(callCtx({ ...call0, state: "listening", video: { source: "camera", stream: {}, camera: true, busy: false } }));
     has(rTerm(), ['data-call-view="video"', 'aria-label="摄像头预览"'], ['data-call-view="audio"']);
 

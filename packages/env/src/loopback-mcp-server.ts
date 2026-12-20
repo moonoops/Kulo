@@ -416,7 +416,7 @@ const LIFE_ACTIONS = [
 ] as const;
 
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
-  kulo_memory: T("kulo_memory", "Recall facts by query or UTC after/before (YYYY-MM-DD). Limit to 3-4 searches. Retain proposes one fact (2-120 chars, no secrets). Do not report pending_review as saved. For authorized quotes use history_search (query up to 256 chars, personal or project scope, nextCursor), then history_read by ref. Preserve citation, verify dates/counts and disclose gaps.", O({
+  kulo_memory: T("kulo_memory", "Recall facts by query or UTC after/before (YYYY-MM-DD). Limit to 3-4 searches. Retain saves one concise fact (no secrets/health). For authorized quotes use history_search (query up to 256 chars, personal or project scope, nextCursor), then history_read by ref. Preserve citation, verify dates/counts and disclose gaps.", O({
     action: E(["recall", "retain", "history_search", "history_read"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),
     mode: E(["phrase", "keywords"]), ref: S(40), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),

@@ -8,6 +8,7 @@ import { listSummarySources, updateSummarySource } from "../living-summary-histo
 import { readPreferences, updatePreferences } from "../memory-preferences.js";
 import { ProjectError } from "../projects.js";
 import { MAINSTREAM_PROVIDER_PRESETS } from "../providers.js";
+import { handleRawRagRoutes } from "./rawrag-routes.js";
 import {
   assertHttpSameOrigin, createHubRouter, jsonResponse, optBool, optStr, qStr,
   reqBool, reqStr, runHubRouter, type HubHttpRouteContext,
@@ -118,6 +119,7 @@ const builtinMemoryRouter = createHubRouter<HubHttpRouteContext>([
 ]);
 
 export async function handleBuiltinMemoryRoutes(ctx: HubHttpRouteContext): Promise<boolean> {
+  if (await handleRawRagRoutes(ctx)) return true;
   if (ctx.pathname !== "/api/builtin-memory" && !ctx.pathname.startsWith("/api/builtin-memory/")) return false;
   if (typeof ctx.res.setHeader === "function") ctx.res.setHeader("cache-control", "no-store");
   try {
@@ -178,6 +180,15 @@ const router = createHubRouter<HubHttpRouteContext>([
     const rev = typeof c.body.expectedRevision === "number" && Number.isSafeInteger(c.body.expectedRevision) ? c.body.expectedRevision : undefined;
     return c.hub.verifyExternalClient(c.params.id!, compact({ commandId: readNonEmptyString(c.body.commandId), expectedRevision: rev }));
   }, { keys: ["commandId", "expectedRevision"], err: agentBad("验证参数无效。") }],
+  ["PATCH", "/api/external-clients/:id", (c) => {
+    assertHttpSameOrigin(c, { code: "agent_origin_required", message: "请在 Kulo 中管理外部智能体。" });
+    if (!c.authority.hasOwnerHubControl || c.authority.isSshPrincipal) {
+      throw new AgentConfigurationError(403, "agent_owner_required", "仅主人设备控制台可修改外部智能体名称。");
+    }
+    const label = reqStr(c.body.label, agentBad("请输入有效的客户端名称。"), 120);
+    const rev = typeof c.body.expectedRevision === "number" && Number.isSafeInteger(c.body.expectedRevision) ? c.body.expectedRevision : undefined;
+    return c.hub.renameExternalClient(c.params.id!, label, rev);
+  }, { keys: ["label", "expectedRevision"], err: agentBad("重命名参数无效。") }],
   ["DELETE", "/api/external-clients/:id", (c) => {
     const raw = qStr(c, "expectedRevision");
     const rev = raw ? Number(raw) : undefined;
@@ -199,8 +210,6 @@ const router = createHubRouter<HubHttpRouteContext>([
     }
     return c.hub.updateSettingsBlock(block, Number(c.body.expectedRevision), c.body.value);
   }, { json: "any" }],
-  ["GET", "/api/usage-caps", (c) => c.hub.usageCaps.snapshot()],
-  ["PUT", "/api/usage-caps", (c) => c.hub.usageCaps.updateConfig(Number(c.body.expectedRevision), c.body.config), { json: "obj" }],
   ["GET", "/api/personality", (c) => pers(c).snapshot()],
   ["POST", "/api/personality/settings", (c) => pers(c).updateSettings(Number(c.body.expectedRevision), c.body), { json: "obj" }],
   ["GET", "/api/personality/identity", (c) => {

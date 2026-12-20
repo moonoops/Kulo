@@ -123,9 +123,15 @@ export function providerModelsUrl(api: P.CustomProviderApi, baseUrl: string): st
   return `${baseUrl}/models`;
 }
 
-export function sanitizeModalitiesList(raw: unknown): P.ModelModality[] | undefined {
+export function sanitizeModalitiesList(raw: unknown, opts?: { mapFileToPdf?: boolean }): P.ModelModality[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const out = [...new Set(raw.filter((v): v is P.ModelModality => typeof v === "string" && VALID_MODALITIES.has(v)))];
+  const out: P.ModelModality[] = [];
+  for (const v of raw) {
+    if (typeof v !== "string") continue;
+    const norm = v.trim().toLowerCase();
+    const mapped = opts?.mapFileToPdf && (norm === "file" || norm === "document") ? "pdf" : norm;
+    if (VALID_MODALITIES.has(mapped) && !out.includes(mapped as P.ModelModality)) out.push(mapped as P.ModelModality);
+  }
   return out.length ? out : undefined;
 }
 export const getOriginSafe = (u: string): string | null => { try { return new URL(u).origin; } catch { return null; } };
@@ -383,9 +389,17 @@ const commonModelFields = (cfg: P.CustomModelConfig | undefined, modalities: P.M
   vision: modalities.includes("image"), modalities,
 });
 
-export function toProviderModelItem(m: Model<Api>, customCfg?: P.CustomModelConfig, preset?: string): P.ProviderModelItem {
+export function toProviderModelItem(
+  m: Model<Api>, customCfg?: P.CustomModelConfig, preset?: string,
+  lookupMetadata?: (modelId: string, hints?: { preset?: string; api?: P.CustomProviderApi }) => { inputModalities?: P.ModelModality[] } | undefined,
+): P.ProviderModelItem {
+  const regModalities = !customCfg?.modalities?.length
+    ? lookupMetadata?.(m.id, compact({ preset: preset ?? m.provider, api: m.api as P.CustomProviderApi }))?.inputModalities
+    : undefined;
   const modalities: P.ModelModality[] = customCfg?.modalities?.length
-    ? [...customCfg.modalities] : Array.isArray(m.input) && m.input.includes("image") ? ["text", "image"] : ["text"];
+    ? [...customCfg.modalities]
+    : regModalities?.length ? [...regModalities]
+    : Array.isArray(m.input) && m.input.includes("image") ? ["text", "image"] : ["text"];
   const supportedThinkingLevels: P.ThinkingEffort[] = !m.reasoning || customCfg?.thinkingEnabled === false
     ? ["off"] : customCfg?.thinkingLevels?.map((o) => o.id) ?? getSupportedThinkingLevels(m);
   const inferred = P.inferModelPurpose(customCfg ?? m);
@@ -429,11 +443,12 @@ export function serializeProviderCatalogItem(
     authenticated: boolean; authType?: "api_key" | "oauth"; authSource?: string; credential?: Credential;
     modelIds?: ReadonlySet<string>; configuredModelIds?: ReadonlySet<string>;
     supportsModelDiscovery?: boolean; modelCatalogSource?: P.ProviderCatalogItem["modelCatalogSource"];
+    lookupMetadata?: (modelId: string, hints?: { preset?: string; api?: P.CustomProviderApi }) => { inputModalities?: P.ModelModality[] } | undefined;
   },
 ): P.ProviderCatalogItem {
   const customById = new Map((opts.customModels ?? []).map((cm) => [cm.id, cm]));
   const known = models.getModels(p.id);
-  const chatItems = (p.filterModels?.(known, opts.credential) ?? known).map((m) => toProviderModelItem(m, customById.get(m.id), opts.preset));
+  const chatItems = (p.filterModels?.(known, opts.credential) ?? known).map((m) => toProviderModelItem(m, customById.get(m.id), opts.preset, opts.lookupMetadata));
   const chatIds = new Set(chatItems.map((i) => i.id));
   const nonChatItems = opts.builtin ? [] : (opts.customModels ?? [])
     .filter((cm) => cm.id && !chatIds.has(cm.id) && !P.isConversationModel(cm))

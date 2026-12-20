@@ -11,10 +11,12 @@ const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MONTHS = "January February March April May June July August September October November December".split(" ");
-const DATE_RE = new RegExp(`\\b(${MONTHS.join("|")})\\s+(\\d{1,2}),\\s+(\\d{4})\\b`);
+const DATE_RE = new RegExp(`\\b(${MONTHS.join("|")})\\s+(?:(\\d{1,2}),\\s+)?(\\d{4})\\b`);
 
+class VertexPreviewFormatError extends Error {}
 type DocumentFetcher = (url: URL, signal: AbortSignal) => Promise<Response>;
 function docErr(msg: string): never { throw new Error(`Google 官方${msg}`); }
+function previewFormatErr(msg: string): never { throw new VertexPreviewFormatError(`Google 官方${msg}`); }
 const text = (node: { textContent: string | null } | null | undefined) => (node?.textContent ?? "").replace(/\s+/g, " ").trim();
 const modelId = (v: string) => { const id = v.trim().replace(/[\s*†‡]+$/, ""); return /^gemini-[a-z0-9][a-z0-9._-]{0,126}$/.test(id) ? id : undefined; };
 const belongsToDir = (id: string) => !/(?:^|-)(?:embedding|omni)(?:-|$)/.test(id);
@@ -24,18 +26,20 @@ const discoveredModel = (id: string, extra: Omit<RawDiscoveredModel, "id" | "pur
 };
 const utcDay = (now: Date) => Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
 
-function documentDate(value: string): number | undefined {
+function documentDate(value: string, edge: "start" | "end" = "start"): number | undefined {
   const m = value.match(DATE_RE);
   if (!m) return undefined;
-  const month = MONTHS.indexOf(m[1]!); const day = Number(m[2]); const year = Number(m[3]);
+  const month = MONTHS.indexOf(m[1]!); const year = Number(m[3]);
+  if (m[2] === undefined) return edge === "end" ? Date.UTC(year, month + 1, 0) : Date.UTC(year, month, 1);
+  const day = Number(m[2]);
   const utc = Date.UTC(year, month, day);
   const d = new Date(utc);
   return d.getUTCFullYear() === year && d.getUTCMonth() === month && d.getUTCDate() === day ? utc : undefined;
 }
 
-function article(html: string) {
+function article(html: string, onMissing: (msg: string) => never = docErr) {
   const root = parseHTML(html).document.querySelector(".devsite-article-body");
-  if (!root) docErr("模型文档结构已变化，无法读取模型目录。");
+  if (!root) onMissing("模型文档结构已变化，无法读取模型目录。");
   for (const node of root.querySelectorAll("script,style,nav")) node.remove();
   return root;
 }
@@ -60,12 +64,12 @@ export function parseVertexModelLifecycle(html: string, now = new Date()): { mod
       const ids = [...cells[0]!.querySelectorAll("code")].map((c) => modelId(text(c))).filter((id): id is string => Boolean(id));
       if (!ids.length) continue;
       const retirement = text(cells[2]);
-      const retDate = documentDate(retirement);
+      const retDate = documentDate(retirement, "end");
       if (retired || (retDate !== undefined && retDate <= today && !/or later|no sooner than/i.test(retirement))) {
         ids.forEach((id) => retiredIds.add(id));
         continue;
       }
-      const release = documentDate(text(cells[1]));
+      const release = documentDate(text(cells[1]), "start");
       if (release === undefined) docErr("模型生命周期表格包含无法读取的发布日期。");
       if (release > today) continue;
       if (retirement && retDate === undefined && !/^no retirement date announced$/i.test(retirement)) docErr("模型生命周期表格包含无法读取的退休日期。");
@@ -84,8 +88,8 @@ function isGeminiDetailPath(pathname: string, baseUrl: URL): boolean {
 }
 
 export function vertexPreviewDocumentUrls(html: string, baseUrl: URL = new URL(GOOGLE_MODELS_URL)): URL[] {
-  const heading = article(html).querySelector("#preview-gemini-models");
-  if (!heading) docErr("模型文档缺少 Preview 模型分区。");
+  const heading = article(html, previewFormatErr).querySelector("#preview-gemini-models");
+  if (!heading) previewFormatErr("模型文档缺少 Preview 模型分区。");
   const urls = new Map<string, URL>();
   for (let el = heading.nextElementSibling; el && !/^h[12]$/.test(el.localName); el = el.nextElementSibling) {
     for (const link of el.querySelectorAll("a[href]")) {
@@ -96,41 +100,59 @@ export function vertexPreviewDocumentUrls(html: string, baseUrl: URL = new URL(G
       urls.set(url.href, url);
     }
   }
-  if (!urls.size) docErr(" Preview 模型分区没有可读取的模型详情。");
+  if (!urls.size) previewFormatErr(" Preview 模型分区没有可读取的模型详情。");
   if (urls.size > 24) docErr(" Preview 模型详情页超过获取上限，未返回不完整目录。");
   return [...urls.values()];
 }
 
+function versionField(item: HTMLElement | null, label: string): string {
+  if (!item) return "";
+  const sub = [
+    ...item.querySelectorAll("li"),
+    ...(item.nextElementSibling?.localName === "ul" ? item.nextElementSibling.querySelectorAll("li") : []),
+  ].map((li) => text(li));
+  const exact = new RegExp(`^${label}(?:\\s*[*†‡])?:\\s*(.*)$`, "i");
+  for (const line of sub) {
+    const m = line.match(exact);
+    if (m) return m[1]!;
+  }
+  if (sub.length) return "";
+  const inline = new RegExp(`\\b${label}(?:\\s*[*†‡])?:\\s*(.+?)(?=\\s+(?:Launch stage|Release date|Deprecation date|Retirement date)\\b|[;•|]|$)`, "i");
+  return text(item).match(inline)?.[1] ?? "";
+}
+
 export function parseVertexPreviewModels(html: string, now = new Date()): RawDiscoveredModel[] {
   const fields = new Map<string, HTMLElement>();
-  for (const row of article(html).querySelectorAll("table tr")) {
+  for (const row of article(html, previewFormatErr).querySelectorAll("table tr")) {
     const label = text([...row.querySelectorAll("th")].at(-1)).toLowerCase();
     const cell = row.querySelector("td");
     if (label && cell) fields.set(label, cell);
   }
   const ids = new Set([...(fields.get("model id")?.querySelectorAll("code") ?? [])].map((c) => modelId(text(c))).filter((id): id is string => Boolean(id)));
   const versions = fields.get("versions");
-  if (!ids.size || !versions) docErr(" Preview 模型详情缺少 Model ID 或 Versions。");
+  if (!ids.size || !versions) previewFormatErr(" Preview 模型详情缺少 Model ID 或 Versions。");
   const today = utcDay(now);
-  const future = new Set<string>();
+  const excluded = new Set<string>();
   let versionCount = 0;
   for (const code of versions.querySelectorAll("code")) {
     const id = modelId(text(code));
     if (!id) continue;
     versionCount++;
     const item = code.closest("li");
-    const meta = `${text(item)} ${item?.nextElementSibling?.localName === "ul" ? text(item.nextElementSibling) : ""}`;
-    const release = documentDate(meta.match(/Release date:\s*(.*)/i)?.[1] ?? "");
-    if (release === undefined) docErr(" Preview 模型详情缺少可读取的版本发布日期。");
-    if (release > today) future.add(id); else ids.add(id);
+    const release = documentDate(versionField(item, "Release date"), "start");
+    if (release === undefined) previewFormatErr(" Preview 模型详情缺少可读取的版本发布日期。");
+    const retirement = versionField(item, "Retirement date");
+    const retDate = documentDate(retirement, "end");
+    const retired = retDate !== undefined && retDate <= today && !/or later|no sooner than/i.test(retirement);
+    if (release > today || retired) excluded.add(id); else ids.add(id);
   }
-  if (!versionCount) docErr(" Preview 模型详情缺少可读取的版本 ID。");
+  if (!versionCount) previewFormatErr(" Preview 模型详情缺少可读取的版本 ID。");
   const numField = (field: string) => {
     const n = Number(text(fields.get(field)).match(/^([\d,]+)(?:\s|$)/)?.[1]?.replace(/,/g, "") ?? "");
     return Number.isSafeInteger(n) && n > 0 ? n : undefined;
   };
   const extra = compact({ contextWindow: numField("context window"), maxTokens: numField("maximum output tokens") });
-  return [...ids].filter((id) => !future.has(id) && belongsToDir(id)).map((id) => discoveredModel(id, extra));
+  return [...ids].filter((id) => !excluded.has(id) && belongsToDir(id)).map((id) => discoveredModel(id, extra));
 }
 
 async function readDocument(initialUrl: URL, fetchPage: DocumentFetcher, signal: AbortSignal): Promise<{ html: string; finalUrl: URL }> {
@@ -187,10 +209,23 @@ export async function fetchVertexPublicModels(fetchPage: DocumentFetcher, caller
     ]);
     const now = new Date();
     const parsed = parseVertexModelLifecycle(lifecycle.html, now);
-    const urls = vertexPreviewDocumentUrls(overview.html, overview.finalUrl);
+    let urls: URL[] = [];
+    try {
+      urls = vertexPreviewDocumentUrls(overview.html, overview.finalUrl);
+    } catch (err) {
+      if (!(err instanceof VertexPreviewFormatError)) throw err;
+    }
     const models = new Map(parsed.models.map((m) => [m.id, m]));
     for (let i = 0; i < urls.length; i += 3) {
-      const details = await Promise.all(urls.slice(i, i + 3).map(async (u) => parseVertexPreviewModels((await readDocument(u, fetchPage, signal)).html, now)));
+      const details = await Promise.all(urls.slice(i, i + 3).map(async (u) => {
+        const doc = await readDocument(u, fetchPage, signal);
+        try {
+          return parseVertexPreviewModels(doc.html, now);
+        } catch (err) {
+          if (err instanceof VertexPreviewFormatError) return [];
+          throw err;
+        }
+      }));
       for (const m of details.flat()) if (!parsed.retiredIds.has(m.id)) models.set(m.id, m);
     }
     if (!models.size || models.size > 2_000) docErr("模型目录为空或超过获取上限。");

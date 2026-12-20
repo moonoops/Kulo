@@ -353,18 +353,7 @@ describe("AssistantLedger & AmbientModelService", () => {
       await rejO(cSvc.deployLocalManaged(dep), { status: 409 });
       eq([(await cSvc.configureAutoOrProvider({ mode: "auto" })).mode, aborted],
         ["auto", true]);}
-    await depP;
-
-    const capLed = mkLed("kulo-cap-");
-    const seenFb: Array<boolean | undefined> = [];
-    const capS = mkSorter(capLed, {
-      completeZeroToolJson: async (inp: { allowCloudFallback?: boolean }) => (seenFb.push(inp.allowCloudFallback), sortJson(
-        "d", "k", "t", { disposition: "archive", urgency: "low" })),
-    }, () => {}, { isCloudCapped: () => true });
-    capS.enqueue((await ingEvents(capLed, "local", "b-cap",
-      [ce({ nativeEventId: "e-cap-1", appId: MAIL, appLabel: "Mail",
-      title: "Cap", body: "Body" })], { streamId: "s-cap" })).inserted);
-    await vi.waitFor(() => eq(seenFb, [false]));});});
+    await depP;});});
 
 describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and proactive wake",
   () => {
@@ -422,31 +411,13 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
-  it("wakes cloud main models by default and reduces wakes to cards only when usage caps trigger", async () => {
+  it("wakes cloud main models by default", async () => {
     const { hub } = await openAsstHub(mkFaux([() => txt("已为你核实并提醒")]), { wake: true });
     const models = hub._rt.models, local = models.getModel("openai", "faux-1")!;
     const modelSpy = vi.spyOn(models, "getModel").mockReturnValue({ ...local, baseUrl: "https://untouched.example/v1" });
     const woke = await hub.assistantProactiveWake.executeWake(wakePayload(1, "woken-cloud", "mail:w", "回电", "联系方式", Date.now()));
     is(woke.status, "woken");
     modelSpy.mockRestore();
-
-    const before = await hub.rootConversation.entries({}, 10, undefined, BG);
-    let queued = false;
-    const resume = vi.fn(), notify = vi.fn();
-    const capped = { status: "fallback_notified", topicId: "root", reason: "usage_capped" };
-    const wake = reg(new AssistantProactiveWakeService({
-      harness: hub.harness, agentName: () => "Kulo", redact: idFn,
-      canMutateState: () => true, isVoiceCallActive: () => false,
-      shouldSkipCloudWake: async (target) => Boolean(queued && target?.modelId === "faux-1"),
-      queueChat: async (_id, fn) => { queued = true; return fn(); },
-      resolveWatchedTopic: async (topicId) => ({ topicId, conversation: hub.rootConversation }),
-      resumeIfNotRecovering: resume, onItemsChanged: vi.fn(), onTopicsChanged: vi.fn(), emitNotification: notify,
-    }));
-    eq(await wake.executeWake(wakePayload(2, "queued", "mail:q", "消息", "等候处理", Date.now())), capped);
-    expect(resume).not.toHaveBeenCalled();
-    expect(notify).toHaveBeenCalledTimes(1);
-    eq(await hub.rootConversation.entries({}, 10, undefined, BG), before);
-    expect((await snapAsst(hub))?.items.some((item) => item.situationId === "queued")).toBe(true);
   });
 
   it("keeps both user-initiated chats and generates titles with configured cloud models", async () => {

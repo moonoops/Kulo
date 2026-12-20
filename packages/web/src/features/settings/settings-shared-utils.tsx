@@ -1,5 +1,5 @@
 import type { ChangeEvent, Dispatch, FormEvent, ReactNode, Ref, RefObject, SetStateAction } from "react";
-import { Button, Checkbox, CheckboxGroup, Chip, Label, ProgressBar, Skeleton, Spinner, Switch, Table, type ChipProps, type ProgressBarProps } from "@heroui/react";
+import { Button, Checkbox, CheckboxGroup, Chip, Label, Skeleton, Spinner, Switch, Table, type ChipProps } from "@heroui/react";
 import { translate } from "../../kulo-i18n";
 import type { useKeyedAction } from "../../lib/async-hooks";
 
@@ -156,10 +156,6 @@ export const kvRow = (label: string, val: ReactNode) => (
   <div key={label} className="kulo-settings-list-row flex-wrap justify-between">
     <span>{label}</span><span className="min-w-0 break-all tabular-nums">{val}</span>
   </div>
-);
-
-export const progressTrack = (o: Omit<ProgressBarProps, "children">) => (
-  <ProgressBar size="sm" className="w-full" {...o}><ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track></ProgressBar>
 );
 
 export const modalFooter = (o: {

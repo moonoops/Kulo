@@ -27,10 +27,12 @@ import { isLoopbackHost } from "../mcp-presets.js";
 import { executeMemoryForget } from "../personality.js";
 import { preferenceMarkdown } from "../memory-preferences.js";
 import { createMemoryLifecycleExtension } from "../memory-lifecycle.js";
+import { createNativeMediaScopeExtension } from "../model-native-media.js";
 import { resolveModelThinkingSelection } from "../models.js";
 import { createOrchestratorCodingGuardExtension } from "../orchestrator-coding-guard.js";
 import { createOrchestratorToolOverflowExtension } from "../orchestrator-tool-overflow.js";
 import { ProjectError } from "../projects.js";
+import { findProviderConnection } from "../provider-connections.js";
 import { createOrchestratorSections } from "../prompts/orchestrator.js";
 import { createRemoteAgentsExtension } from "../remote-agents/wiring.js";
 import { createRunHealthController } from "../run-health-extension.js";
@@ -287,12 +289,21 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onPreferencesRevoked: target => h().ongoingTasks.revoke(target),
     purgeLegacyHistory: ids => h().history.purge(ids),
     isClusterStandbyActive: () => Boolean(gh()?._rt.hasRemoteStandbys?.()), redact,
-    isPersonalityCapped: () => {
-      const c = h().usageCaps.isCappedFor("personality");
-      return compact({ capped: c.capped, resetAt: c.resetAt ?? undefined });
-    },
-    willUseCloudModel: () => h().ambientModel.willUseCloudModel(false),
     completeZeroToolJson: (inp) => h().ambientModel.completeZeroToolJson(inp),
+    resolveProviderModel: async (pid, mid) => {
+      const pm = gh()?._rt.providerManager;
+      if (pm) return pm.resolveConfiguredModel(pid, mid);
+      const cleanId = mid.trim();
+      const conn = findProviderConnection(ss.get().model, pid);
+      const model = conn?.models.find((m) => m.id === cleanId);
+      if (!conn?.baseUrl || !conn.api || !model) return undefined;
+      const protocolAdapter = model.protocolAdapter ?? P.defaultProtocolAdapterForModel(P.inferModelPurpose(model), cleanId, conn.api, conn.preset);
+      return compact({
+        providerId: pid, modelId: cleanId, baseUrl: conn.baseUrl, api: conn.api, preset: conn.preset,
+        authMode: conn.authMode, vertexProject: conn.vertexProject, vertexLocation: conn.vertexLocation,
+        model, protocolAdapter,
+      });
+    },
   });
   const bm = () => memoryRuntime.builtinMemory;
   const memoryLifecycleExt = createMemoryLifecycleExtension({
@@ -334,7 +345,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     isTicketRunnable: (tk) => Boolean(gh()?._isTicketRunnable(tk)),
     onTicketWaiting: (id, r) => gh()?._onTicketWaiting(id, r),
     resumeWaitingTicket: async (id, ctx) => void (await gh()?._rt.ticketReconciler.resumeWaitingTicket(id, ctx)),
-    scheduledWakeDeferUntil: (tk, now) => gh()?._rt.ticketReconciler.scheduledWakeDeferUntil(tk, now) ?? null,
     prepareTicketRelease: (tk) => hr().ticketReconciler.releaseTicketExecution(tk, { park: Boolean(tk.waiting) && isTicketUnfinished(tk) }),
     ticketAgentBlock: (tk) => gh()?._ticketAgentBlock(tk),
     getProjectMeta: async (pid, ctx) => gh()?.projects.get(pid, ctx).then((p) => ({ id: p.id, name: p.name, workspaceDir: p.workspaceDir }), () => undefined),
@@ -606,10 +616,11 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     redactedCompactionTask: redactedCompaction.task, summarizeRedacted: redactedCompaction.summarize,
     onCompactionDeclined: (cid, reason) => gh()?._rt.contextGuard.recordCompactionDeclined(cid, reason),
   });
+  const nativeMediaScopeExt = createNativeMediaScopeExtension();
 
   const customizationExtensions = customizationExt ? [customizationExt] : [];
   const orchestratorParts: OrchestratorExtensionParts = {
-    handoverExt: createTopicHandoverExtension(redact),
+    handoverExt: createTopicHandoverExtension(redact), nativeMediaScopeExt,
     redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt, computerUseExt,
     toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt,
     builtinMemoryRecallExt: memoryRuntime.builtinMemoryRecallExt,
@@ -627,7 +638,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     settingsTierExtension: settingsTierExt, capabilityExtensions: [capabilitySetupExt],
     appearanceExtensions: [appearanceCustomizationExt],
     modelExtensions: [modelConfigurationExt], agentConfigurationExtensions: [agentConfigurationExt],
-    deviceExtensions: [deviceToolsExt], securityExtensions: [redactionExt], customizationExtensions,
+    deviceExtensions: [deviceToolsExt], securityExtensions: [redactionExt, nativeMediaScopeExt], customizationExtensions,
   };
   const remoteAgentsExt = createRemoteAgentsExtension();
   const allExtensions = [...new Set<Extension>([

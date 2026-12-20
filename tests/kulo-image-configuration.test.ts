@@ -391,7 +391,7 @@ describe("image model isolation, contracts, adapters, payloads & errors", () => 
       ],
     });
     const gDisc = await pm.discoverModels({ api: "google-generative-ai", baseUrl: "https://gem.example/v1beta" });
-    eq(gDisc.models.map((m) => [m.id, m.purpose]), [[BAN, "image"], ["custom-photo", "image"]]);
+    eq(gDisc.models.map((m) => [m.id, m.purpose]), [[BAN, "image"], ["custom-photo", "image"], ["embed", "embedding"]]);
     const doc = mkDoc();
     const role = { label: "W", whenToUse: "W", prompt: "W", provider: AM };
     for (const id of [FLARE, VCR]) expect(() => applySettingsBlockUpdate(doc, "model", 1, { defaultModel: id })).toThrow(/图像/);

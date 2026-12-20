@@ -18,10 +18,22 @@ export const voiceCallStatus = (call: Pick<ActiveVoiceCall, "state" | "muted">) 
   STATUS_LABELS[call.state] ? tr(...STATUS_LABELS[call.state]!) : call.muted ? tr("麦克风已静音", "Microphone muted") : tr("通话中", "In call");
 const elapsedLabel = (ms: number) => `${String(Math.floor(Math.max(0, Math.floor(ms / 1000)) / 60)).padStart(2, "0")}:${String(Math.max(0, Math.floor(ms / 1000)) % 60).padStart(2, "0")}`;
 
-const CallButton = (p: { label: string; onPress: () => void; children: ReactNode; variant?: "secondary" | "primary" | "danger"; pressed?: boolean; disabled?: boolean; pending?: boolean; buttonRef?: Ref<HTMLButtonElement>; className?: string }) => (
+const CallButton = (p: {
+  label: string; onPress: () => void; children: ReactNode; variant?: "secondary" | "primary" | "danger";
+  pressed?: boolean; disabled?: boolean; pending?: boolean; requesting?: boolean;
+  buttonRef?: Ref<HTMLButtonElement>; className?: string;
+}) => (
   <Tooltip delay={350}>
-    <Button ref={p.buttonRef} isIconOnly isDisabled={p.disabled} isPending={p.pending} variant={p.variant ?? "secondary"} className={`kulo-voice-call-circle ${p.className ?? ""}`} aria-label={p.label} aria-pressed={p.pressed} onPress={p.onPress}>{p.children}</Button>
-    <Tooltip.Content>{p.label}</Tooltip.Content>
+    <Button
+      ref={p.buttonRef} isIconOnly isDisabled={p.disabled} isPending={p.pending}
+      variant={p.variant ?? "secondary"}
+      className={`kulo-voice-call-circle ${p.className ?? ""}`}
+      data-requesting={p.requesting || undefined}
+      aria-label={p.label} aria-pressed={p.pressed} onPress={p.onPress}
+    >
+      {p.children}
+    </Button>
+    <Tooltip.Content placement="bottom">{p.label}</Tooltip.Content>
   </Tooltip>
 );
 
@@ -66,15 +78,18 @@ export function VoiceShareBanner() {
   );
 }
 
-export function VoiceCallPanel({ call, agentName = "Kulo", onHangup, onToggleMute, onToggleVideo, onRetry, onOpenChat, retryDisabled = false }: {
-  call: ActiveVoiceCall | null; agentName?: string; onHangup: () => void; onToggleMute: () => void; onRetry: () => void; onOpenChat?: () => void; retryDisabled?: boolean;
+export function VoiceCallPanel({ call, agentName = "Kulo", hideConnectionStatus = false, onHangup, onToggleMute, onToggleVideo, onRetry, onOpenChat, retryDisabled = false }: {
+  call: ActiveVoiceCall | null; agentName?: string; hideConnectionStatus?: boolean; onHangup: () => void; onToggleMute: () => void; onRetry: () => void; onOpenChat?: () => void; retryDisabled?: boolean;
   onToggleVideo: (source: VideoSource) => void;
 }) {
   const voice = useVoiceWorkspace();
   const [now, setNow] = useState(Date.now);
+  const [titleTruncated, setTitleTruncated] = useState(false);
   const muteRef = useRef<HTMLButtonElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const titleRef = useRef<HTMLSpanElement>(null);
   const ended = call?.state === "ended";
+  const targetTitle = call?.target.title;
 
   useEffect(() => {
     if (call?.startedAt === undefined || ended) return;
@@ -89,23 +104,46 @@ export function VoiceCallPanel({ call, agentName = "Kulo", onHangup, onToggleMut
     return () => cancelAnimationFrame(frame);
   }, [Boolean(call), ended]);
 
+  useEffect(() => { setTitleTruncated(false); }, [targetTitle]);
+
   if (!call) return null;
+  const syncTitleTruncated = () => {
+    const el = titleRef.current;
+    setTitleTruncated(Boolean(el && el.scrollWidth > el.clientWidth + 1));
+  };
   const video = ended ? undefined : call.video;
-  const status = video?.pending === "camera"
-    ? call.state === "connecting" ? tr("正在连接视频通话", "Connecting video call") : tr("正在开启摄像头", "Starting camera")
-    : STATUS_LABELS[call.state] ? voiceCallStatus(call) : video?.source ? sharingLabel(video.source)
+  const connectingVideo = video?.pending === "camera" && call.state === "connecting";
+  const status = connectingVideo
+    ? (hideConnectionStatus ? null : tr("正在连接视频通话", "Connecting video call"))
+    : video?.pending === "camera" ? tr("正在开启摄像头", "Starting camera")
+    : video?.pending === "screen" ? tr("正在开启共享屏幕", "Starting screen share")
+    : STATUS_LABELS[call.state] ? (hideConnectionStatus && call.state !== "ended" ? null : voiceCallStatus(call))
+    : video?.source ? sharingLabel(video.source)
     : video?.busy ? tr("正在准备画面", "Preparing video") : null;
   const error = call.error ?? video?.error;
   const cost = !ended && liveCostLabel(call.live?.usage);
-  const topic = <><CallStatusIcon state={call.state} muted={call.muted} size={16} /><span className="min-w-0 truncate" title={call.target.title}>{call.target.title}</span></>;
+  const topic = <><CallStatusIcon state={call.state} muted={call.muted} size={16} /><span ref={titleRef} className="min-w-0 truncate">{call.target.title}</span></>;
 
   return (
-    <section className="kulo-voice-call flex w-full min-w-0 flex-col gap-2 px-3 pb-2 text-foreground" data-live={!!call.live || undefined} role="region" aria-label={tr(`与${agentName}的通话`, `Call with ${agentName}`)}>
+    <section className="kulo-voice-call flex w-full min-w-0 flex-col gap-2.5 p-3 text-foreground" data-live={!!call.live || undefined} role="region" aria-label={tr(`与${agentName}的通话`, `Call with ${agentName}`)}>
       <div className="flex w-full min-w-0 items-center gap-2">
-        {onOpenChat
-          ? <Button variant="ghost" className="kulo-voice-call-topic" aria-label={tr(`返回通话话题：${call.target.title}`, `Return to call topic: ${call.target.title}`)} onPress={onOpenChat}>{topic}</Button>
-          : <span className="kulo-voice-call-topic" title={call.target.title}>{topic}</span>}
-        <span className="flex-none text-xs tabular-nums text-muted" role="timer" aria-label={tr("通话时长", "Call duration")} aria-live="off">{elapsedLabel(call.startedAt === undefined ? 0 : now - call.startedAt)}</span>
+        {onOpenChat ? (
+          <Tooltip delay={450} isDisabled={!titleTruncated}>
+            <Button
+              variant="ghost" size="sm" className="kulo-voice-call-topic"
+              aria-label={tr(`返回通话话题：${call.target.title}`, `Return to call topic: ${call.target.title}`)}
+              onHoverStart={syncTitleTruncated} onFocus={syncTitleTruncated} onPress={onOpenChat}
+            >
+              {topic}
+            </Button>
+            <Tooltip.Content placement="top" className="max-w-[232px] break-words">{call.target.title}</Tooltip.Content>
+          </Tooltip>
+        ) : <span className="kulo-voice-call-topic">{topic}</span>}
+        {call.startedAt !== undefined && (
+          <span className="flex-none text-xs tabular-nums text-muted" role="timer" aria-label={tr("通话时长", "Call duration")} aria-live="off">
+            {elapsedLabel(now - call.startedAt)}
+          </span>
+        )}
       </div>
       {video?.source && video.stream && <VideoPreview source={video.source} stream={video.stream} />}
       {status && <div className="flex max-w-full flex-wrap items-center justify-center gap-x-2 text-center text-xs text-muted [overflow-wrap:anywhere]">
@@ -129,8 +167,13 @@ export function VoiceCallPanel({ call, agentName = "Kulo", onHangup, onToggleMut
               const label = requesting ? (source === "camera" ? tr("取消开启摄像头", "Cancel camera") : tr("取消共享屏幕", "Cancel screen sharing"))
                 : active ? stopLabel(source) : source === "camera" ? tr("开启摄像头", "Turn on camera") : tr("共享屏幕", "Share screen");
               return (
-                <CallButton key={source} label={label} pressed={active} pending={video.busy && !requesting} onPress={() => onToggleVideo(source)}>
-                  {requesting ? <KuloIcon name="close" /> : active ? <KuloIcon name="stop" fill="currentColor" stroke="none" /> : <KuloIcon name={source === "camera" ? "video" : "screen-share"} />}
+                <CallButton
+                  key={source} className="kulo-voice-call-media" label={label}
+                  pressed={active} requesting={requesting} pending={video.busy && !requesting}
+                  onPress={() => onToggleVideo(source)}
+                >
+                  <KuloIcon name={source === "camera" ? "video" : "screen-share"} size={22} />
+                  {requesting && <span className="kulo-voice-call-pending-ring" aria-hidden="true" />}
                 </CallButton>
               );
             })}

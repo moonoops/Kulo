@@ -128,6 +128,18 @@ export async function dispatchPersonalBridgeSyntheticRequest(
       }
       if (method === "GET") {
         await authAccount();
+        if ((headers.accept ?? "").toLowerCase().includes("text/event-stream")) {
+          return {
+            status: 405,
+            headers: {
+              "cache-control": "no-store",
+              allow: "POST, DELETE, OPTIONS",
+              "referrer-policy": "no-referrer",
+              "x-content-type-options": "nosniff",
+            },
+            body: Buffer.alloc(0),
+          };
+        }
         return jsonBuf(200, { ok: true, protocol: "mcp-streamable-http", events: true });
       }
       if (method === "DELETE") {
@@ -143,6 +155,17 @@ export async function dispatchPersonalBridgeSyntheticRequest(
         return jsonBuf(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
       }
       const reply = await deps.bridge.handleMcpJsonRpc(account, body);
+      if (reply === null) {
+        return {
+          status: 202,
+          headers: {
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer",
+            "x-content-type-options": "nosniff",
+          },
+          body: Buffer.alloc(0),
+        };
+      }
       return jsonBuf(200, reply);
     }
 
@@ -346,9 +369,12 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
       transport: rawTransport as P.PersonalBridgeTransport | undefined,
       localCdpUrl: optStr(c.body.localCdpUrl, badReq("本机调试地址无效。")),
       localBotId: optStr(c.body.localBotId, badReq("本机 Bot 标识无效。")),
+      webhookUrl: optStr(c.body.webhookUrl, badReq("Webhook 地址无效。")),
+      webhookSecret: optStr(c.body.webhookSecret, badReq("Webhook 密钥无效。")),
+      clearWebhook: optBool(c.body.clearWebhook, badReq("清除 Webhook 标志无效。")),
     }));
   }, {
-    keys: ["displayName", "bio", "enabled", "transport", "localCdpUrl", "localBotId"],
+    keys: ["displayName", "bio", "enabled", "transport", "localCdpUrl", "localBotId", "webhookUrl", "webhookSecret", "clearWebhook"],
     err: badReq("更新个人助理参数无效。"),
   }],
   ["DELETE", "/api/remote-agents/bots/:accountId", async (c) => {

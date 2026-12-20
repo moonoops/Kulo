@@ -22,6 +22,7 @@ export * from "./image-payload.js";
 export * from "./memory-and-recovery.js";
 export * from "./memory-history.js";
 export * from "./memory-preferences.js";
+export * from "./rawrag.js";
 export * from "./computer.js";
 export * from "./sensitive-text.js";
 export * from "./search.js";

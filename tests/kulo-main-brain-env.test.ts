@@ -875,7 +875,7 @@ async function createWakeH(mainBrainActive: boolean) {
   const wakeSvc = reg(new AssistantProactiveWakeService({
     harness, now: () => clock.at, agentName: () => "Kulo", redact: (s) => s,
       canMutateState: () => true, isVoiceCallActive: () => false,
-    shouldSkipCloudWake: async () => false, queueChat: async (_t, fn) => fn(),
+    queueChat: async (_t, fn) => fn(),
       resolveWatchedTopic: async (topicId) => ({ topicId, conversation: root }),
     resumeIfNotRecovering: () => harness.resume(), onItemsChanged: vi.fn(),
       onTopicsChanged: vi.fn(), emitNotification: vi.fn(),}));
@@ -1291,7 +1291,7 @@ describe("B6: Async Wake Gate for ACP Main Brain", () => {
       connectionId: "conn-ssh-1", reason: "Need SSH", status: "pending" } as never);
     const reconciler = new TicketReconciler({
       harness: hub.harness, envManager: hub.envManager, projects: hub.projects,
-      connectionManager: hub.connectionManager, usageCaps: hub.usageCaps, liveSettings,
+      connectionManager: hub.connectionManager, liveSettings,
         runtimeGates, ports: {
         watchdog: { untrack: noop },
           computer: { buildTicketSessionCleanupTasks: () => [] },
@@ -1537,10 +1537,10 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       v.messages.filter((m) => m.role === "assistant").length >= 2);
     eq(strV.live.activeTools, []);
     await f.waitR("saved-and-dispatched");
-    expect(mcpTxt(retainR)).toContain("pending_review");
+    expect(mcpTxt(retainR)).not.toContain("pending_review");
     eq([mcpTxt(retainR).includes("builtin"), mcpTxt(recallR).includes("hotpot-wed"),
       (badAttR?.result as { isError?: boolean })?.isError,
-        mcpTxt(dispR).includes("ticket"), ], [true, false, true, true]);
+        mcpTxt(dispR).includes("ticket"), ], [true, true, true, true]);
     mo(Object.values((await f.st())?.tickets ?? {})[0],
       { originConversationId: 1, goal: expect.stringContaining("check-local-log") });
 

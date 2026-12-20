@@ -257,11 +257,13 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect((await cli.call("kulo_task", { action: "status" })).error?.code).toBe(-32602);
 
     // 1. kulo_memory (retain, recall, history_search, secret block)
-    const suggestion = await cli.call("kulo_memory", { action: "retain", content: "User prefers dark mode" });
-    expect(suggestion.isError).toBe(false);
-    expect(suggestion.json).toMatchObject({ status: "pending_review", inserted: false });
+    const retained = await cli.call("kulo_memory", { action: "retain", content: "User prefers dark mode" });
+    expect(retained.isError).toBe(false);
+    expect(retained.json).toMatchObject({ engine: "builtin", bank: "private", inserted: true });
     expect((await cli.call("kulo_memory", { action: "retain", content: "Bearer sk-ant-api03-1234567890abcdef1234567890" })).isError).toBe(true);
-    expect((await cli.call("kulo_memory", { action: "recall", query: "dark mode", budget: "low" })).json.engine).toBe("builtin");
+    const recalled = await cli.call("kulo_memory", { action: "recall", query: "dark mode", budget: "low" });
+    expect(recalled.json.engine).toBe("builtin");
+    expect(recalled.json.results).toMatchObject([{ text: "User prefers dark mode" }]);
     expect((await cli.call("kulo_memory", { action: "history_search", query: "capability" })).isError).toBe(false);
     const quotes = await cli.call("kulo_memory", { action: "history_search", query: "核对原话 周会", mode: "keywords", scope: "personal" });
     expect(quotes.json?.matches).toHaveLength(1);

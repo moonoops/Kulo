@@ -66,21 +66,20 @@ describe("settings entry points", () => {
     expect(pageTitle("roles", "en")).toBe("Roles & runtime");
   });
 
-  it("merges default AI with third-party agents, API/subscriptions, and background limits, and keeps tools unified", () => {
-    const models = (tab: "external-agents" | "api" | "background") => renderToStaticMarkup(
-      <ModelsModule tab={tab} settings={makeSettings()} onSettingsUpdated={noop} />,
+  it("renders models sections top-to-bottom without tabs or background usage caps, and keeps tools unified", () => {
+    const modelsHtml = renderToStaticMarkup(
+      <ModelsModule settings={makeSettings()} onSettingsUpdated={noop} />,
     );
-    const ext = models("external-agents");
-    expect(ext).toContain("新话题默认 AI");
-    expect(ext).toContain("第三方 Agent");
-    expect(ext).toContain("API 与订阅");
-    expect(ext).toContain("后台与额度");
-    const api = models("api");
-    expect(api).toContain("模型连接");
-    expect(api).toContain("API 接入");
-    const bg = models("background");
-    expect(bg).toContain("后台处理模型");
-    expect(bg).toContain("后台用量保护");
+    const orderedHeadings = ["API &amp; 订阅", "第三方 Agent", "默认模型", "后台模型"];
+    const positions = orderedHeadings.map((h) => modelsHtml.indexOf(h));
+    expect(positions.every((pos) => pos >= 0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    expect(modelsHtml).toContain("API 接入");
+    expect(modelsHtml).toContain("连接客户端");
+    expect(modelsHtml).not.toContain("后台与额度");
+    expect(modelsHtml).not.toContain("后台用量保护");
+    expect(modelsHtml).not.toContain("新话题默认 AI");
+    expect(modelsHtml).not.toContain("模型与订阅视图");
 
     const rolesHtml = renderToStaticMarkup(<AgentsModule settings={makeSettings()} onSettingsUpdated={noop} />);
     expect(rolesHtml).toContain("角色预设");

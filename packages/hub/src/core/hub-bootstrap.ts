@@ -2,7 +2,9 @@ import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "../cluster-sync-extras.js";
 import { quarantineReplicaMemory } from "../native-memory-scope.js";
 import { MainBrainStateDoc } from "../main-brain-state.js";
 import { legacyAssistant } from "../topic-assistant.js";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT, withoutAbortSignal, type Context } from "@earendil-works/chord/context";
@@ -26,7 +28,9 @@ import type { ExternalClientAdminService } from "../external-agent-quotas.js";
 import { modelFetch, retainEnvironmentProxy } from "../http-transport.js";
 import { clearFailoverTrustGuard, hasFailoverTrustGuard, LiveSettingsStore } from "../hub-kernel-ports.js";
 import { KuloIdentityFiles } from "../identity-files.js";
+import { extractVideoAudioTrack } from "../media-transcode.js";
 import { KuloModelConfiguration, ModelConfigurationDoc } from "../model-configuration.js";
+import { resolveModelInputModalities, withNativeMediaModels } from "../model-native-media.js";
 import { withNativeToolsModels } from "../model-native-tools.js";
 import { KULO_GATEWAY_PROVIDER_ID, KULO_PROVIDER_ID, probeOpenAICompatibleGateway, withThinkingLevelModels } from "../models.js";
 import { selectOrchestratorDefaultEnv } from "../env-routing-policy.js";
@@ -44,8 +48,8 @@ import { prepareStateStorage } from "../state-storage.js";
 import * as S from "../state.js";
 import { cloneDurable } from "../ticket-card-view.js";
 import { composeOrchestratorExtensions } from "../tool-surface.js";
+import { canUseUploadSource, snapshotUploadScope } from "../upload-access.js";
 import { KuloUploadStore } from "../uploads.js";
-import { withUsageMeterModels } from "../usage-caps.js";
 import type { SyncedVoiceModelCandidate } from "../voice-service.js";
 import { reconcileDispatchedConfirmations } from "./hub-confirmations.js";
 import { buildHubExtensions, normalizeModelConfig, resolveAgentModelAndThinking, type KuloHubInitOptions } from "./hub-extensions.js";
@@ -248,6 +252,7 @@ export async function syncHubProviderVoiceModels(rt: HubRuntime): Promise<void> 
     }
   }
   await rt.voice.syncProviderModels(out);
+  rt.memoryRuntime.builtinMemory.rawRag.onProvidersChanged();
 }
 
 export async function migrateHubNativeSearchPlan(rt: HubRuntime, plan: { providerId: string; modelId: string; enabled: boolean }): Promise<boolean> {
@@ -396,7 +401,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
   await Promise.all([
     hub.appleHealth.start(asst?.appleHealth, asst?.appleHealthExt), hub.mainCheckins.reconcile(ctx),
     reconcileDispatchedConfirmations(hub, ctx), rt.failureRecovery.startLegacyRecovery(ctx),
-    hub.mediaJobs.start(), hub.usageCaps.start(), hub.personality.start(),
+    hub.mediaJobs.start(), hub.personality.start(),
   ]);
   rt.watchdog.start();
   hub.harness.resume();
@@ -446,7 +451,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
     rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, hub.mainCheckins, hub.appleHealth,
     rt.customizationInstance, hub.voice, hub.mcpApps, hub.larkConnector, hub.homeAssistant, hub.assistantSorter,
     hub.assistantCoordinator, hub.assistantProactiveWake, hub.ambientModel, hub.assistantLedger,
-    rt.androidNotifications, hub.personality, hub.usageCaps, hub.mediaJobs, rt.mediaDelivery, hub.remoteAgents,
+    rt.androidNotifications, hub.personality, hub.mediaJobs, rt.mediaDelivery, hub.remoteAgents,
   ];
   for (const svc of closeables) {
     if (svc) await finish(() => svc.close());
@@ -539,15 +544,67 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     const pm = init.models ? null : new KuloProviderManager({ stateDir: config.stateDir, credentials: credStore });
     await Promise.all([em.start(), pm?.restoreOfflineCache()]);
     const providerId = init.providerId ?? (init.models ? KULO_PROVIDER_ID : KULO_GATEWAY_PROVIDER_ID);
-    const models: Models = withNativeToolsModels(
-      withUsageMeterModels(withThinkingLevelModels(init.models ?? pm!.models), () => hostRef?.usageCaps),
+    const authorizeNativeMedia = async (assetId: string, cid: number | undefined) => {
+      if (cid === undefined || !hostRef) return null;
+      const loaded = uploads.getUpload(assetId);
+      if (!loaded || loaded.record.internalOnly || !loaded.record.referenceScopes?.includes(`conversation:${cid}`)) return null;
+      try {
+        const scope = await snapshotUploadScope(hostRef.harness, BG);
+        return canUseUploadSource(scope, loaded.record) === false ? null : loaded;
+      } catch {
+        return null;
+      }
+    };
+    const models: Models = withNativeMediaModels(
+      withNativeToolsModels(
+        withThinkingLevelModels(init.models ?? pm!.models),
+        {
+          fetch: modelFetch,
+          getNativeTools: (prov, id) => {
+            if (pm && !pm.isOfficialNativeSearchAllowed(prov)) return undefined;
+            const mc = ss.getModel();
+            return (prov === KULO_GATEWAY_PROVIDER_ID ? mc.gatewayModels?.find((m) => m.id === id)
+              : mc.subscriptionModels?.[prov]?.find((m) => m.id === id) ?? mc.customProviders?.find((p) => p.id === prov)?.models.find((m) => m.id === id))?.nativeTools;
+          },
+        },
+      ),
       {
-        fetch: modelFetch,
-        getNativeTools: (prov, id) => {
-          if (pm && !pm.isOfficialNativeSearchAllowed(prov)) return undefined;
-          const mc = ss.getModel();
-          return (prov === KULO_GATEWAY_PROVIDER_ID ? mc.gatewayModels?.find((m) => m.id === id)
-            : mc.subscriptionModels?.[prov]?.find((m) => m.id === id) ?? mc.customProviders?.find((p) => p.id === prov)?.models.find((m) => m.id === id))?.nativeTools;
+        uploads, fetch: modelFetch,
+        getModalities: (model) => resolveModelInputModalities({
+          providerId: model.provider, modelId: model.id, api: model.api, fallbackInput: model.input,
+          modelConfig: ss.getModel(), lookupMetadata: (id, hints) => pm?.metadataRegistry.lookup(id, hints),
+        }),
+        authorizeAttachment: authorizeNativeMedia,
+        resolveUploadApiKey: (model) => pm?.resolveProbeApiKey(model.provider, model.baseUrl),
+        transcribeAudioFallback: async (assetId, cid, signal) => {
+          const loaded = await authorizeNativeMedia(assetId, cid);
+          if (!loaded || !hostRef) return undefined;
+          const asr = (await hostRef.voice.snapshot()).asr;
+          if (!asr.enabled) return undefined;
+          if (loaded.record.kind === "video" && asr.source !== "provider" && asr.status !== "ready") return undefined;
+          let targetPath = loaded.filePath;
+          let tmpPath: string | undefined;
+          if (loaded.record.kind === "video") {
+            const track = await extractVideoAudioTrack(loaded.filePath, {
+              signal, cacheKey: loaded.record.sha256 || `${loaded.record.id}:${loaded.record.size}`,
+            });
+            if (!track) return undefined;
+            tmpPath = path.join(os.tmpdir(), `kulo-video-asr-${randomUUID()}.mp3`);
+            fs.writeFileSync(tmpPath, track.bytes, { mode: 0o600 });
+            targetPath = tmpPath;
+          }
+          try {
+            const raw = await hostRef.voice.transcribe(targetPath, signal);
+            const text = (await cm.processText(raw)).text.trim();
+            if (!text) return undefined;
+            if (loaded.record.kind === "audio") {
+              uploads.saveTranscript(assetId, { text, status: "ready" });
+              hostRef._rt.topics.refreshAll();
+            }
+            return text;
+          } finally {
+            if (tmpPath) fs.rmSync(tmpPath, { force: true });
+          }
         },
       },
     );

@@ -47,7 +47,16 @@ interface Ed25519Identity {
 }
 
 export function isAllowedBridgeTunnelSubpath(subpath: string): boolean {
-  if (!subpath.startsWith("/") || subpath.includes("..") || subpath.includes("//") || /[\x00-\x1f\x7f]/.test(subpath)) {
+  if (subpath.length === 0 || subpath.length > 4096 || subpath.includes("#") || /[\x00-\x1f\x7f]/.test(subpath)) {
+    return false;
+  }
+  const qIdx = subpath.indexOf("?");
+  const pathPart = qIdx === -1 ? subpath : subpath.slice(0, qIdx);
+  if (!pathPart.startsWith("/") || pathPart.includes("..") || pathPart.includes("//")) {
+    return false;
+  }
+  const lowerPath = pathPart.toLowerCase();
+  if (lowerPath.includes("%2e") || lowerPath.includes("%2f") || lowerPath.includes("%5c") || lowerPath.includes("\\")) {
     return false;
   }
   return ALLOWED_SUBPATH_RE.test(subpath);

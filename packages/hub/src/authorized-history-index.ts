@@ -2,7 +2,7 @@ import path from "node:path";
 import type * as P from "@kulo/protocol";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { denied, signature, type AuthorizedText, type HistorySourceAccess } from "./authorized-history-access.js";
-import { tokenizeForMemoryFts } from "./builtin-memory-store.js";
+import { l2Normalize, tokenizeForMemoryFts } from "./builtin-memory-store.js";
 import type { HistoryQuery } from "./history-relevance.js";
 import { rankHistory, type HistoryFragment } from "./history-ranking.js";
 
@@ -35,8 +35,51 @@ CREATE TABLE IF NOT EXISTS links(
   eid INTEGER NOT NULL, caller INTEGER NOT NULL, scope TEXT NOT NULL, policy TEXT NOT NULL, offset INTEGER NOT NULL,
   UNIQUE(cid,eid,caller,scope,policy,offset)
 );
+CREATE TABLE IF NOT EXISTS semantic_chunks(
+  id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES positions(cid) ON DELETE CASCADE,
+  eid INTEGER NOT NULL, project TEXT, role TEXT NOT NULL, created INTEGER NOT NULL,
+  first_id INTEGER NOT NULL, last_id INTEGER NOT NULL, digest TEXT NOT NULL,
+  offset INTEGER NOT NULL, text TEXT NOT NULL, UNIQUE(cid,eid,offset)
+);
+CREATE INDEX IF NOT EXISTS idx_semantic_chunks_scope ON semantic_chunks(cid,role,created);
+CREATE TABLE IF NOT EXISTS chunk_vectors(
+  chunk_id INTEGER PRIMARY KEY REFERENCES semantic_chunks(id) ON DELETE CASCADE,
+  model_key TEXT NOT NULL, dim INTEGER NOT NULL, vector BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chunk_vectors_model ON chunk_vectors(model_key,chunk_id);
 CREATE TEMP TABLE selected(cid INTEGER PRIMARY KEY, version TEXT NOT NULL);
 `;
+
+const CHUNK_WIN = 400, CHUNK_STEP = 320;
+const float32ToBlob = (vec: Float32Array): Uint8Array => new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
+const blobToFloat32 = (blob: Uint8Array): Float32Array | null =>
+  blob.byteLength && blob.byteLength % 4 === 0 ? new Float32Array(new Uint8Array(blob).buffer) : null;
+function dot(a: Float32Array, b: Float32Array): number {
+  if (a.length !== b.length) return 0;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i]! * b[i]!;
+  return s;
+}
+
+export function chunkForRawRag(raw: string): Array<{ offset: number; text: string }> {
+  const clean = raw.replace(/\r\n?/g, "\n").trim();
+  if (!clean) return [];
+  if (clean.length <= CHUNK_WIN) return [{ offset: 0, text: clean }];
+  const out: Array<{ offset: number; text: string }> = [];
+  for (let pos = 0; pos < clean.length;) {
+    let end = Math.min(clean.length, pos + CHUNK_WIN);
+    if (end < clean.length) {
+      const slice = clean.slice(pos + Math.floor(CHUNK_WIN * 0.6), end);
+      const hit = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf("。"), slice.lastIndexOf("！"), slice.lastIndexOf("？"), slice.lastIndexOf(". "));
+      if (hit >= 0) end = pos + Math.floor(CHUNK_WIN * 0.6) + hit + 1;
+    }
+    const piece = clean.slice(pos, end).trim();
+    if (piece) out.push({ offset: pos, text: piece });
+    if (end >= clean.length) break;
+    pos = Math.max(pos + 64, end - (CHUNK_WIN - CHUNK_STEP));
+  }
+  return out;
+}
 
 export type HistoryPosition = { cid: number; version: string; last: number };
 export type HistoryCandidate = {
@@ -58,7 +101,8 @@ export class AuthorizedHistoryIndex {
       filePath: path.join(dir, "authorized-history.sqlite"), secureDelete: true,
       onOpen: db => {
         db.exec(schema);
-        if (db.prepare("PRAGMA user_version").get()?.user_version === 1) this.#backfill = -1;
+        const ver = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+        if (ver >= 2) this.#backfill = -1;
       },
     });
   }
@@ -66,12 +110,22 @@ export class AuthorizedHistoryIndex {
   /** Upgrade old caches in bounded idle pages, retaining previously issued citations. */
   backfill() {
     if (this.#backfill < 0) return false;
-    const rows = this.#db.prepare("SELECT id,project,normalized FROM fragments WHERE id>? ORDER BY id LIMIT 128")
-      .all(this.#backfill) as { id: number; project: string | null; normalized: string }[];
+    const rows = this.#db.prepare("SELECT id,cid,eid,project,role,created,first_id,last_id,digest,offset,normalized FROM fragments WHERE id>? ORDER BY id LIMIT 128")
+      .all(this.#backfill) as Array<{
+        id: number; cid: number; eid: number; project: string | null; role: string; created: number;
+        first_id: number; last_id: number; digest: string; offset: number; normalized: string;
+      }>;
     this.#db.transaction(db => {
       const add = db.prepare("INSERT OR REPLACE INTO lexemes(rowid,terms) VALUES(?,?)");
-      for (const row of rows) add.run(row.id, lexemes(row.normalized, partition(row.project)));
-      if (rows.length < 128) db.exec("PRAGMA user_version = 1");
+      const addChunk = db.prepare(`INSERT OR IGNORE INTO semantic_chunks
+        (cid,eid,project,role,created,first_id,last_id,digest,offset,text) VALUES(?,?,?,?,?,?,?,?,?,?)`);
+      for (const row of rows) {
+        add.run(row.id, lexemes(row.normalized, partition(row.project)));
+        for (const ch of chunkForRawRag(row.normalized)) {
+          addChunk.run(row.cid, row.eid, row.project, row.role, row.created, row.first_id, row.last_id, row.digest, row.offset + ch.offset, ch.text);
+        }
+      }
+      if (rows.length < 128) db.exec("PRAGMA user_version = 2");
     });
     this.#backfill = rows.length < 128 ? -1 : rows.at(-1)!.id;
     return this.#backfill >= 0;
@@ -102,6 +156,8 @@ export class AuthorizedHistoryIndex {
         .run(cid, source.version, last);
       const add = db.prepare(`INSERT OR IGNORE INTO fragments
         (cid,eid,project,role,created,first_id,last_id,digest,offset,normalized) VALUES(?,?,?,?,?,?,?,?,?,?)`);
+      const addChunk = db.prepare(`INSERT OR IGNORE INTO semantic_chunks
+        (cid,eid,project,role,created,first_id,last_id,digest,offset,text) VALUES(?,?,?,?,?,?,?,?,?,?)`);
       const index = db.prepare("INSERT INTO lexemes(rowid,terms) VALUES(?,?)");
       const bucket = partition(source.topic.projectId);
       for (const item of items) {
@@ -114,6 +170,10 @@ export class AuthorizedHistoryIndex {
             item.start, item.end, digest, offset, text);
           if (changes) index.run(lastInsertRowid, lexemes(text, bucket));
           if (end >= item.text.length) break;
+        }
+        for (const ch of chunkForRawRag(item.text)) {
+          addChunk.run(cid, item.id, source.topic.projectId ?? null, item.role, item.createdAt,
+            item.start, item.end, digest, ch.offset, ch.text);
         }
       }
     });
@@ -210,5 +270,94 @@ export class AuthorizedHistoryIndex {
     const hit = this.#db.prepare(`SELECT l.*,f.digest,f.first_id,f.last_id,p.version FROM links l
       JOIN positions p USING(cid) JOIN fragments f USING(cid,eid) WHERE ref=? LIMIT 1`).get(ref) as HistoryLink | undefined;
     return hit ?? denied();
+  }
+  pendingChunks(modelKey: string, limit = 24): Array<{ id: number; cid: number; version: string; text: string }> {
+    return this.#db.prepare(`SELECT sc.id, sc.cid, p.version, sc.text
+      FROM semantic_chunks sc JOIN positions p ON p.cid=sc.cid
+      LEFT JOIN chunk_vectors v ON v.chunk_id=sc.id AND v.model_key=?
+      WHERE v.chunk_id IS NULL ORDER BY sc.created DESC, sc.id DESC LIMIT ?`)
+      .all(modelKey, limit) as Array<{ id: number; cid: number; version: string; text: string }>;
+  }
+  putChunkVectors(modelKey: string, items: ReadonlyArray<{ id: number; cid: number; version: string; vector: Float32Array }>): number {
+    if (!items.length) return 0;
+    let written = 0;
+    this.#db.transaction(db => {
+      const check = db.prepare("SELECT version FROM positions WHERE cid=?");
+      const put = db.prepare("INSERT OR REPLACE INTO chunk_vectors(chunk_id,model_key,dim,vector) VALUES(?,?,?,?)");
+      for (const item of items) {
+        const pos = check.get(item.cid) as { version?: string } | undefined;
+        if (pos?.version !== item.version) continue;
+        const norm = l2Normalize(item.vector);
+        if (!norm) continue;
+        put.run(item.id, modelKey, norm.length, float32ToBlob(norm));
+        written += 1;
+      }
+    });
+    return written;
+  }
+  pruneStaleChunkVectors(activeModelKey: string): number {
+    return Number(this.#db.prepare("DELETE FROM chunk_vectors WHERE model_key<>?").run(activeModelKey).changes ?? 0);
+  }
+  vectorStats(modelKey?: string): { totalChunks: number; indexedChunks: number } {
+    const totalChunks = Number((this.#db.prepare("SELECT COUNT(*) AS cnt FROM semantic_chunks").get() as { cnt?: number } | undefined)?.cnt ?? 0);
+    if (!modelKey) return { totalChunks, indexedChunks: 0 };
+    const indexedChunks = Number((this.#db.prepare("SELECT COUNT(*) AS cnt FROM chunk_vectors WHERE model_key=?").get(modelKey) as { cnt?: number } | undefined)?.cnt ?? 0);
+    return { totalChunks, indexedChunks };
+  }
+  previewTexts(items: ReadonlyArray<{ cid: number; eid: number }>): Map<number, string> {
+    const out = new Map<number, string>();
+    if (!items.length) return out;
+    const stmt = this.#db.prepare("SELECT text FROM semantic_chunks WHERE cid=? AND eid=? ORDER BY offset ASC LIMIT 1");
+    const fb = this.#db.prepare("SELECT normalized FROM fragments WHERE cid=? AND eid=? ORDER BY offset ASC LIMIT 1");
+    for (const { cid, eid } of items) {
+      if (out.has(eid)) continue;
+      const row = stmt.get(cid, eid) as { text?: string } | undefined;
+      if (row?.text) { out.set(eid, row.text); continue; }
+      const f = fb.get(cid, eid) as { normalized?: string } | undefined;
+      if (f?.normalized) out.set(eid, f.normalized);
+    }
+    return out;
+  }
+  vectorSearch(
+    sources: readonly HistorySourceAccess[],
+    queryVector: Float32Array,
+    modelKey: string,
+    opts: { limit: number; role?: "user" | "all"; after?: number; before?: number; excluded?: ReadonlySet<number>; minCosine?: number },
+  ): Array<HistoryCandidate & { position: number; text: string; score: number; role: "user" | "assistant"; created: number }> {
+    const normQ = l2Normalize(queryVector);
+    if (!sources.length || !normQ) return [];
+    this.#select(sources);
+    const filters = [
+      opts.role === "user" ? " AND sc.role='user'" : "",
+      opts.after != null ? " AND sc.created>=?" : "",
+      opts.before != null ? " AND sc.created<?" : "",
+    ].join("");
+    const bounds = [opts.after, opts.before].filter((v): v is number => v != null);
+    const rows = this.#db.prepare(`SELECT sc.cid,sc.eid,sc.first_id,sc.last_id,sc.digest,s.version,sc.offset,sc.text,sc.role,sc.created,v.vector
+      FROM semantic_chunks sc
+      JOIN selected s ON s.cid=sc.cid
+      JOIN positions p ON p.cid=s.cid AND p.version=s.version
+      JOIN chunk_vectors v ON v.chunk_id=sc.id
+      WHERE v.model_key=?${filters}`)
+      .all(modelKey, ...bounds) as Array<HistoryCandidate & { offset: number; text: string; role: "user" | "assistant"; created: number; vector: Uint8Array }>;
+    const minCos = opts.minCosine ?? 0.35;
+    const byEid = new Map<number, HistoryCandidate & { position: number; text: string; score: number; role: "user" | "assistant"; created: number }>();
+    for (const r of rows) {
+      if (opts.excluded?.has(r.eid)) continue;
+      const vec = blobToFloat32(r.vector);
+      if (!vec || vec.length !== normQ.length) continue;
+      const score = dot(normQ, vec);
+      if (score < minCos) continue;
+      const prev = byEid.get(r.eid);
+      if (!prev || score > prev.score) {
+        byEid.set(r.eid, {
+          cid: r.cid, eid: r.eid, first_id: r.first_id, last_id: r.last_id, digest: r.digest,
+          version: r.version, position: r.offset, text: r.text, score, role: r.role, created: r.created,
+        });
+      }
+    }
+    return [...byEid.values()]
+      .sort((a, b) => b.score - a.score || b.created - a.created || b.eid - a.eid)
+      .slice(0, opts.limit);
   }
 }

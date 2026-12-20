@@ -29,7 +29,7 @@ const failAct = (d?: string) => mk("error", tr("执行失败", "Execution failed
 const stopAct = () => mk("idle", tr("已停止", "Stopped"));
 const idleAct = () => mk("idle", tr("等待任务", "Waiting for a task"));
 const thinkAct = () => mk("thinking", tr("正在思考", "Thinking"));
-const listenAct = (muted = false) => mk(muted ? "idle" : "listening", tr("正在聆听", "Listening"));
+const listenAct = (muted = false) => mk(muted ? "idle" : "listening", muted ? tr("麦克风已静音", "Microphone muted") : tr("正在聆听", "Listening"));
 const timer = (fn: () => void, ms: number) => {
   const id = setTimeout(fn, ms);
   return () => clearTimeout(id);
@@ -117,8 +117,12 @@ export function useAgentCompanion(p: Snap & { voice: VoiceWorkspace | null }) {
   if (on) {
     if (calling && call) {
       act = call.live?.standby ? mk("idle", tr("待机中", "On standby"))
-        : call.state === "speaking" ? mk("speaking", tr("正在说话", "Speaking")) : call.state === "listening" ? listenAct(call.muted)
-        : call.state === "working" ? thinkAct() : mk("idle", tr("连接中…", "Connecting…"));
+        : call.state === "speaking" ? mk("speaking", tr("正在说话", "Speaking"))
+        : call.state === "listening" ? listenAct(call.muted)
+        : call.state === "working" ? thinkAct()
+        : call.state === "reconnecting" ? mk("idle", tr("正在重连", "Reconnecting"))
+        : call.video?.pending === "camera" ? mk("idle", tr("正在连接视频通话", "Connecting video call"))
+        : mk("idle", tr("正在连接", "Connecting"));
     } else if (call?.error) act = mk("error", tr("通话中断", "Call interrupted"), undefined, "danger");
     else if (voice?.recordingActive) act = listenAct();
     else if (voice?.speech?.phase === "playing") act = mk("speaking", tr("正在朗读", "Reading aloud"));
@@ -152,7 +156,9 @@ export function AgentProfileCard(p: {
               <i data-connected={on} aria-hidden="true" className={`size-1.5 flex-none rounded-full ${on ? "bg-success" : "bg-muted"}`} />{on ? t("在线", "Online") : t("重连中", "Reconnecting")}
             </span>
           </span>
-          <span className="text-xs text-muted">{p.callView && on ? p.activity.label : t("主会话", "Main chat")}</span>
+          <span className="max-w-full truncate text-xs text-muted" role={p.callView && on ? "status" : undefined} aria-atomic={p.callView && on ? "true" : undefined}>
+            {p.callView && on ? p.activity.label : t("主会话", "Main chat")}
+          </span>
         </span>
       </Button>
     </div>
@@ -174,13 +180,13 @@ export function AgentTerminal(p: Omit<Snap, "scope" | "tickets"> & {
     prev.current = !!sc;
   }, [!!sc, !!call]);
   const comp = useAgentCompanion({ scope: p.activityScope ?? "root", connected: on, entries, live, tickets, voice });
-  const callView = !sc || sc.state === "ended" ? undefined : sc.video?.source ? "video" : "audio";
+  const callView = !sc || sc.state === "ended" ? undefined : sc.video?.source || sc.video?.pending ? "video" : "audio";
   const off = !on || !!(voice?.loading || voice?.recordingActive);
   return (
     <section className="kulo-agent-profile" data-calling={!!sc} aria-label={t(`${name} 主会话与通话`, `${name} main chat and call`)}>
       <AgentProfileCard {...comp} callView={callView} buttonRef={chatRef} agentName={name} connected={on} selected={p.mainChatSelected} onOpenChat={p.onAgentClick} />
       {sc && voice && (
-        <VoiceCallPanel call={sc} agentName={name} onToggleMute={voice.call.toggleMute} onToggleVideo={voice.call.toggleVideo} retryDisabled={off}
+        <VoiceCallPanel call={sc} agentName={name} hideConnectionStatus={Boolean(callView && on)} onToggleMute={voice.call.toggleMute} onToggleVideo={voice.call.toggleVideo} retryDisabled={off}
           onHangup={() => {
             voice.call.hangup();
             p.onCallClosed?.();

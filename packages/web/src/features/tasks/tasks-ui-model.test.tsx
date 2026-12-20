@@ -92,7 +92,7 @@ describe("quota pause & run-health stuck UI", () => {
     },
   });
 
-  it("classifies quota pause and filters same-engine/usage_cap/external options", () => {
+  it("classifies quota pause and filters same-engine/external options", () => {
     eq([tm.ticketWaitLabel({ reason: "quota", since: 1 }), tm.taskStatusLabel(baseCard), tm.isTicketQuotaPaused(baseCard),
       tm.taskNeedsAttention(baseCard), tm.taskRank(baseCard)], ["额度暂停", "额度暂停", true, true, 0]);
     has(ssr(<TaskStatus status="waiting" waiting={{ reason: "quota", since: 1 }} />), ["额度暂停"]);
@@ -104,13 +104,6 @@ describe("quota pause & run-health stuck UI", () => {
       ["openai:gpt-4o", "openai:gpt-4o-mini", "anthropic:claude-opus-4", "local-ollama:qwen2.5-coder:32b"]);
     mo(opts.find((o) => o.modelId === "gpt-4o")!, { exhausted: true, disabled: true });
     is(opts.find((o) => o.modelId === "claude-opus-4")?.disabled, false);
-
-    const capped = buildSameEngineResumeOptions({
-      ticket: { ...baseCard, quotaPause: { ...baseCard.quotaPause!, kind: "usage_cap" } },
-      providers, defaultProvider: "openai", defaultModel: "gpt-4o",
-    });
-    eq([capped.find((o) => o.modelId === "claude-opus-4")?.disabled,
-      capped.find((o) => o.modelId === "qwen2.5-coder:32b")?.disabled], [true, false]);
 
     const extOpts = buildSameEngineResumeOptions({
       ticket: {

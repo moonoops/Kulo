@@ -1735,6 +1735,80 @@ describe("desktop file actions, directory picker, and UI failure monitoring", ()
     expect(code).not.toMatch(/setInterval|setTimeout|requestAnimationFrame|fetch\(|\.message|\.stack/);
   });
 
+  it("logs sanitized renderer errors and reloads once before escalating post-boot blank screens to rollback", async () => {
+    type ConEvt = { level: string; sourceId: string; lineNumber?: number; message?: string; frame: { origin: string } };
+    type Check = { resolve: (v: unknown) => void };
+    let nowMs = 100_000;
+    const mk = (reloadImpl?: () => void | Promise<unknown>) => {
+      const flags = { booting: false, quitting: false, destroyed: false, origin: O7 as string | undefined };
+      let onCon!: (d: ConEvt) => void;
+      let onNav!: (d: { isMainFrame: boolean; isSameDocument: boolean }) => void;
+      const checks: Check[] = [];
+      const logs: string[] = [];
+      const contents = {
+        mainFrame: { origin: O7 }, isDestroyed: () => flags.destroyed,
+        on(ev: string, fn: unknown) {
+          if (ev === "console-message") onCon = fn as typeof onCon;
+          else if (ev === "did-start-navigation") onNav = fn as typeof onNav;
+        },
+        executeJavaScriptInIsolatedWorld: () => new Promise<unknown>((resolve) => checks.push({ resolve })),
+      } satisfies DesktopUiFailureContents;
+      const [failStartup, recover, checkFailed] = [vi.fn(), vi.fn(async () => {}), vi.fn()];
+      const reload = vi.fn(reloadImpl ?? (() => {}));
+      configureDesktopUiFailureHandler({
+        contents, rendererOrigin: () => flags.origin, isBooting: () => flags.booting, isQuitting: () => flags.quitting,
+        failStartup, recover, checkFailed, reload, runtimeReloadCooldownMs: 60_000, now: () => nowMs, onErrorLog: (s) => logs.push(s),
+      });
+      return {
+        flags, checks, logs, failStartup, recover, reload,
+        emit: (o: Partial<ConEvt> = {}) => onCon({ level: "error", sourceId: `${O7}/assets/settings.js?token=topsecret`, lineNumber: 42, message: "TypeError: boom\nat http://127.0.0.1:7799/assets/settings.js?secret=hide:42", frame: contents.mainFrame, ...o }),
+        nav: () => onNav({ isMainFrame: true, isSameDocument: false }),
+        done: async (i: number, v: unknown) => { checks[i]!.resolve(v); await settle(); },
+      };
+    };
+
+    const rt = mk();
+    rt.emit();
+    await rt.done(0, true);
+    eq([calls(rt.reload), calls(rt.recover), calls(rt.failStartup)], [1, 0, 0]);
+    expect(rt.logs[0]).toContain("[界面脚本错误] /assets/settings.js:42 TypeError: boom");
+    expect(rt.logs.join("\n")).not.toContain("topsecret");
+    expect(rt.logs.join("\n")).not.toContain("hide");
+
+    // Repeated blank within cooldown window escalates to rollback recovery.
+    rt.nav();
+    nowMs += 5_000;
+    rt.emit({ message: "TypeError: crash loop" });
+    await rt.done(1, true);
+    eq([calls(rt.reload), calls(rt.recover)], [1, 1]);
+    expect(rt.recover).toHaveBeenCalledWith("界面脚本错误后未能继续显示。");
+
+    // After cooldown elapses, an isolated blank reloads in-place again.
+    rt.nav();
+    nowMs += 65_000;
+    rt.emit({ message: "TypeError: later glitch" });
+    await rt.done(2, true);
+    eq([calls(rt.reload), calls(rt.recover)], [2, 1]);
+
+    // Boot-time blank always fails startup immediately without attempting reload.
+    const boot = mk();
+    boot.flags.booting = true;
+    boot.emit({ message: "SyntaxError: broken bundle" });
+    await boot.done(0, true);
+    eq([calls(boot.failStartup), calls(boot.reload), calls(boot.recover)], [1, 0, 0]);
+
+    // Rejected reload falls back to rollback recovery.
+    const rejReload = mk(() => Promise.reject(new Error("nav-failed")));
+    rejReload.emit();
+    await rejReload.done(0, true);
+    eq([calls(rejReload.reload), calls(rejReload.recover)], [1, 1]);
+
+    // Burst cap prevents log flooding.
+    const burst = mk();
+    for (let i = 0; i < 30; i++) burst.emit({ message: `err-${i}` });
+    is(burst.logs.length, 20);
+  });
+
   it.runIf(process.platform === "darwin" && Boolean(electronExe) && ex(electronExe))(
     "detects uncaught same-origin blank page in a real hidden Electron window",
     async () => {

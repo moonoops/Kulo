@@ -12,7 +12,7 @@ import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/conf
 import { KuloProviderManager } from "../packages/hub/src/providers.js";
 import { KuloModelConfiguration, ModelConfigurationDoc,
   type ModelConfigurationOptions } from "../packages/hub/src/model-configuration.js";
-import { normalizeModelIdCandidates } from "../packages/hub/src/model-metadata-parser.js";
+import { buildNormalizedCatalog, normalizeModelIdCandidates } from "../packages/hub/src/model-metadata-parser.js";
 import { KuloModelMetadataRegistry } from "../packages/hub/src/model-metadata-registry.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createHubApiClient, createHubFixture, createScriptedModels, textTurn, toolResultText, toolTurn } from "./helpers/hub-harness.js";
@@ -76,6 +76,7 @@ describe("Model metadata registry, ETag cache, and live discovery", () => {
   it("normalizes IDs and resolves bundled offline snapshot defaults", async () => {
     for (const [raw, want] of [[`publishers/google/models/${G4C}`, [G4C]], ["gpt-4.1-2025-04-14", ["gpt-4.1"]],
       ["claude-sonnet-4-5-20250929", ["claude-sonnet-4-5", "claude-sonnet-4.5"]], ["openai/o3-2025-04-16", ["o3"]],
+      ["openai/gpt-6.3-astra:batch", ["openai/gpt-6.3-astra", "gpt-6.3-astra"]],
     ] as const) eq(normalizeModelIdCandidates(raw), ac([...want]));
 
     const noNet = vi.fn().mockRejectedValue(new Error("offline"));
@@ -93,10 +94,31 @@ describe("Model metadata registry, ETag cache, and live discovery", () => {
       row("s3-pro-free", OAI, "fish-audio",
         { id: "s3-pro-free", name: "Fish Audio S3 Pro (Free)", purpose: "tts", protocolAdapter: "fish-tts", voices: ["default"] }),
       row(G54, RESP, "openai", { contextWindow: 1_050_000, maxTokens: 128_000, reasoning: true, ...ws, modalities: m3 }, true),
+      row("gpt-6.3-astra", RESP, "openai", {
+        contextWindow: 1_050_000, maxTokens: 128_000, reasoning: true, ...ws, modalities: ac(ALL_IN),
+        supportedThinkingLevels: [...LV4, "max"], thinkingLevels: LVL([...LV4, "max"]),
+      }, true),
+      row("gpt-6.3-astra", OAI, { baseUrl: "https://px.test/v1" }, {
+        contextWindow: 1_050_000, maxTokens: 128_000, modalities: ac(ALL_IN), thinkingLevels: LVL([...LV4, "max"]),
+      }, false),
+      row("claude-opus-5", ANT, "anthropic", {
+        contextWindow: 1_000_000, maxTokens: 128_000, ...ws, modalities: m3,
+        supportedThinkingLevels: ["off", ...LV4, "max"], thinkingLevels: LVL(["off", ...LV4, "max"]),
+      }, true),
+      row("claude-fable-5-2", ANT, "anthropic", {
+        contextWindow: 1_000_000, maxTokens: 128_000, ...ws, modalities: m3,
+        supportedThinkingLevels: [...LV4, "max"], thinkingLevels: LVL([...LV4, "max"]),
+      }, true),
+      row("grok-4.6", OAI, { baseUrl: "https://px.test/v1" }, { contextWindow: 500_000, maxTokens: 500_000, modalities: m3 }, false),
+      row("grok-4.3", OAI, { baseUrl: "https://px.test/v1" }, { contextWindow: 1_000_000, modalities: m3 }, false),
       row("gpt-4.1-2025-04-14", RESP, "openai",
         { contextWindow: 1_047_576, maxTokens: 32_768, reasoning: false, thinkingEnabled: false, ...ws }, true),
-      row("claude-opus-4-6", ANT, "anthropic", { contextWindow: 1_000_000, maxTokens: 128_000, ...ws, modalities: m3 }, true),
+      row("claude-opus-4-6", ANT, "anthropic", {
+        contextWindow: 1_000_000, maxTokens: 128_000, ...ws, modalities: m3,
+        thinkingLevels: LVL(["off", ...LV3, "max"]),
+      }, true),
       row(`openai/${G54}`, OAI, "openrouter", {}, true),
+      row("openai/gpt-6.3-astra:batch", OAI, "openrouter", { contextWindow: 1_050_000, maxTokens: 128_000 }, true),
       row(G54, RESP, { baseUrl: "https://px.test/v1" },
         { contextWindow: 1_050_000, modalities: m3 }, false),];
     for (const [req, exp, allow] of cases) {
@@ -151,14 +173,82 @@ describe("Model metadata registry, ETag cache, and live discovery", () => {
     stubEnv({ NO_PROXY: "openrouter.ai", no_proxy: "openrouter.ai" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(j200({ data: [{
         id: "v/mm", context_length: 512_000, top_provider: { max_completion_tokens: 32_768 },
-        architecture: { input_modalities: PDF3, output_modalities: ["text"] }, supported_parameters: ["temperature", "reasoning"],
+        architecture: { input_modalities: ["text", "image", "file", "audio"], output_modalities: ["text"] }, supported_parameters: ["temperature", "reasoning"],
       }], }, '"d1"')));
     const disc = await new KuloProviderManager({ stateDir: useTempDir("kulo-or-") }).discoverModels({
       api: OAI, baseUrl: "https://openrouter.ai/api/v1", preset: "openrouter", apiKey: "ok",
     });
-    match(disc.models[0], { id: "v/mm", contextWindow: 512_000, maxTokens: 32_768, modalities: PDF3, vision: true,
+    match(disc.models[0], { id: "v/mm", contextWindow: 512_000, maxTokens: 32_768, modalities: ["text", "image", "pdf", "audio"], vision: true,
         reasoning: true, metadataSource: "provider-api" });
     expect(disc.models[0]?.nativeTools).toBeUndefined();
+  });
+
+  it("unions modalities, protects canonical models from resellers, and preserves LiteLLM on 304 partial refresh", async () => {
+    const cat = buildNormalizedCatalog({
+      xai: { models: { "grok-9": { id: "grok-9", canonical_model_id: "xai/grok-9", reasoning: true,
+        modalities: { input: PDF3, output: ["text"] }, limit: { context: 500_000, output: 500_000 } } } },
+      azure: { models: {
+        "grok-9": { id: "grok-9", canonical_model_id: "xai/grok-9", reasoning: true,
+          modalities: { input: ["text"], output: ["text"] }, limit: { context: 200_000, output: 8_192 } },
+        "gpt-6.3-astra": { id: "gpt-6.3-astra", canonical_model_id: "openai/gpt-6.3-astra", reasoning: true,
+          modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: 1_050_000, output: 128_000 } },
+      } },
+      openai: { models: { "gpt-6.3-astra": { id: "gpt-6.3-astra", canonical_model_id: "openai/gpt-6.3-astra", reasoning: true,
+        modalities: { input: ["text", "image", "pdf", "audio"], output: ["text"] }, limit: { context: 1_050_000, output: 128_000 } } } },
+    }, {
+      "gpt-6.3-astra": { litellm_provider: "openai", mode: "chat", max_input_tokens: 922_000, max_output_tokens: 128_000,
+        supported_modalities: ["text", "image", "audio", "video"], supports_pdf_input: true, supports_video_input: true,
+        supports_reasoning: true, supports_web_search: true },
+      "azure/gpt-6.3-astra": { litellm_provider: "azure", mode: "chat", max_input_tokens: 922_000, max_output_tokens: 128_000,
+        supports_vision: true, supports_pdf_input: true, supports_web_search: true },
+      "lite-only-reasoner": { litellm_provider: "openai", mode: "chat", max_input_tokens: 400_000, max_output_tokens: 64_000,
+        supports_reasoning: true, supports_none_reasoning_effort: false, supports_xhigh_reasoning_effort: true, supports_max_reasoning_effort: true },
+    }, 100);
+    eq(cat.providers.openai?.["gpt-6.3-astra"]?.inputModalities, ALL_IN);
+    eq(cat.models["gpt-6.3-astra"]?.inputModalities, ALL_IN);
+    eq(cat.providers.azure?.["gpt-6.3-astra"]?.inputModalities, PDF3);
+    eq(cat.providers.azure?.["gpt-6.3-astra"]?.webSearch, true);
+    match(cat.models["grok-9"], { contextWindow: 500_000, maxTokens: 500_000, inputModalities: PDF3 });
+    match(cat.providers.openai?.["lite-only-reasoner"], {
+      reasoningEfforts: [...LV4, "max"], reasoningAlwaysOn: true, source: "litellm",
+    });
+
+    const dir = useTempDir("kulo-p304-");
+    let step = 0;
+    const j200 = (b: unknown, etag: string) => new Response(JSON.stringify(b),
+      { status: 200, headers: { "Content-Type": "application/json", etag } });
+    const mdV1 = { openai: { models: { "gpt-9": { id: "gpt-9", reasoning: true,
+      modalities: { input: ["text", "image", "audio", "pdf"], output: ["text"] }, limit: { context: 1_050_000, output: 128_000 } } } } };
+    const mdV2 = { openai: { models: { "gpt-9": { id: "gpt-9", reasoning: true,
+      modalities: { input: ["text", "image", "audio", "pdf"], output: ["text"] }, limit: { context: 1_200_000, output: 128_000 } } } } };
+    const llV1 = {
+      "gpt-9": { litellm_provider: "openai", mode: "chat", supports_video_input: true, supports_web_search: true },
+      "lite-exclusive": { litellm_provider: "openai", mode: "chat", max_input_tokens: 500_000, max_output_tokens: 64_000, supports_video_input: true },
+    };
+    const llV2 = {
+      "gpt-9": { litellm_provider: "openai", mode: "chat", supports_video_input: true, supports_pdf_input: true, supports_web_search: true },
+      "lite-exclusive": { litellm_provider: "openai", mode: "chat", max_input_tokens: 600_000, max_output_tokens: 64_000, supports_video_input: true },
+    };
+    const fetcher = vi.fn(async (u: RequestInfo | URL) => {
+      const isMd = String(u).includes("models.dev");
+      if (step === 0) return isMd ? j200(mdV1, '"m1"') : j200(llV1, '"l1"');
+      if (step === 1) return isMd ? j200(mdV2, '"m2"') : new Response(null, { status: 304, headers: { etag: '"l1"' } });
+      return isMd ? new Response(null, { status: 304, headers: { etag: '"m2"' } }) : j200(llV2, '"l2"');
+    });
+    const reg = new KuloModelMetadataRegistry({ stateDir: dir, fetcher: fetcher as never, refreshTtlMs: 0 });
+    await reg.refresh();
+    eq(reg.lookup("gpt-9", { preset: "openai" })?.inputModalities, ALL_IN);
+    eq(reg.lookup("lite-exclusive", { preset: "openai" })?.contextWindow, 500_000);
+    // models.dev 200 + litellm 304 must preserve litellm-only models and video modality
+    step = 1;
+    await reg.refresh();
+    match(reg.lookup("gpt-9", { preset: "openai" }), { contextWindow: 1_200_000, inputModalities: ALL_IN, webSearch: true });
+    eq(reg.lookup("lite-exclusive", { preset: "openai" })?.contextWindow, 500_000);
+    // models.dev 304 + litellm 200 must apply updated litellm fields
+    step = 2;
+    await reg.refresh();
+    match(reg.lookup("gpt-9", { preset: "openai" }), { contextWindow: 1_200_000, inputModalities: ALL_IN, webSearch: true });
+    eq(reg.lookup("lite-exclusive", { preset: "openai" })?.contextWindow, 600_000);
   });
 });
 

@@ -5,7 +5,7 @@ import {
   type EnvNodeDescriptor, type ExternalClientConnection, type KuloSettingsView, type RolePreset,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { StatusAlert } from "../../components/ui-primitives";
+import { AppModal, FormField, StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
@@ -23,11 +23,12 @@ const boundRolesFor = (roles: Record<string, RolePreset>, clientId: string) =>
   Object.values(roles).filter((r) => (r.external || r.externalClientId) && roleExternalClientId(r) === clientId);
 
 export function ExternalClientsList({
-  clients, roles, envs = [], onRefreshClient, onVerifyClient, onRemoveClient,
+  clients, roles, envs = [], onRefreshClient, onVerifyClient, onRenameClient, onRemoveClient,
   refreshingClientId = null, verifyingClientId = null, busy = false,
 }: {
   clients: ExternalClientConnection[]; roles: Record<string, RolePreset>; envs?: EnvNodeDescriptor[];
   onRefreshClient?: (clientId: string) => void; onVerifyClient?: (clientId: string) => void;
+  onRenameClient?: (client: ExternalClientConnection) => void;
   onRemoveClient?: (client: ExternalClientConnection) => void;
   refreshingClientId?: string | null; verifyingClientId?: string | null; busy?: boolean;
 }) {
@@ -75,14 +76,19 @@ export function ExternalClientsList({
                     <KuloIcon name="refresh" size={15} />{t("刷新模型", "Refresh models")}
                   </Button>
                 )}
-                {(onRemoveClient || canReverify) && (
+                {(onRenameClient || onRemoveClient || canReverify) && (
                   <ActionMenu
                     ariaLabel={title + t("连接操作", " connection actions")}
                     items={[
+                      ...(onRenameClient ? [{ id: "rename", label: t("重命名", "Rename"), disabled: busy }] : []),
                       ...(canReverify ? [{ id: "verify", label: t("重新验证", "Re-verify"), disabled: busy || f.offline }] : []),
                       ...(onRemoveClient ? [{ id: "disconnect", label: t("移除连接", "Remove connection"), disabled: busy }] : []),
                     ]}
-                    onAction={(k) => { if (k === "verify") onVerifyClient?.(c.id); if (k === "disconnect") onRemoveClient?.(c); }}
+                    onAction={(k) => {
+                      if (k === "rename") onRenameClient?.(c);
+                      if (k === "verify") onVerifyClient?.(c.id);
+                      if (k === "disconnect") onRemoveClient?.(c);
+                    }}
                   />
                 )}
               </div>
@@ -135,14 +141,16 @@ export function ExternalClientsModule({ connected = true, settings, envs = [], o
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectClientId] = useState(() => generateClientId("external-clients"));
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const [activeOp, setActiveOp] = useState<{ kind: "refresh" | "verify" | "remove"; id: string } | null>(null);
+  const [activeOp, setActiveOp] = useState<{ kind: "refresh" | "verify" | "rename" | "remove"; id: string } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<ExternalClientConnection | null>(null);
+  const [renameLabel, setRenameLabel] = useState("");
   const [removeTarget, setRemoveTarget] = useState<ExternalClientConnection | null>(null);
   const [error, setError] = useState<string>();
   const busy = activeOp !== null;
   useSettingsPending(busy);
 
   const runAction = async (
-    op: { kind: "refresh" | "verify" | "remove"; id: string },
+    op: { kind: "refresh" | "verify" | "rename" | "remove"; id: string },
     work: () => Promise<{ settings: KuloSettingsView }>,
     okMsg: string, failMsg: string, reload409 = false,
   ) => {
@@ -158,11 +166,26 @@ export function ExternalClientsModule({ connected = true, settings, envs = [], o
     } finally { setActiveOp(null); }
   };
 
+  const submitRename = () => {
+    if (!renameTarget || !connected || busy) return;
+    const trimmed = renameLabel.trim();
+    if (!trimmed) return;
+    const target = renameTarget;
+    setRenameTarget(null);
+    void runAction(
+      { kind: "rename", id: target.id },
+      () => kuloRest.renameExternalClient(target.id, { label: trimmed, expectedRevision: revision }),
+      t("已更新名称", "Name updated"),
+      t("重命名失败", "Failed to rename"),
+      true,
+    );
+  };
+
   const bound = removeTarget ? boundRolesFor(roles, removeTarget.id) : [];
   const removeTitle = removeTarget ? externalClientTargets(clients, envs).get(removeTarget.id) ?? removeTarget.id : "";
 
   return (
-    <div className="kulo-settings-form" aria-busy={busy}>
+    <div className="min-w-0" aria-busy={busy}>
       <div inert={busy || undefined} className="flex min-w-0 flex-col gap-6">
         <SettingsSection
           title={t("第三方 Agent", "Third-party Agents")}
@@ -180,13 +203,46 @@ export function ExternalClientsModule({ connected = true, settings, envs = [], o
             verifyingClientId={activeOp?.kind === "verify" ? activeOp.id : null}
             onRefreshClient={(id) => void runAction({ kind: "refresh", id }, () => kuloRest.refreshExternalClient(id), t("已刷新客户端模型目录", "Client model catalog refreshed"), t("刷新客户端模型目录失败", "Failed to refresh client model catalog"))}
             onVerifyClient={(id) => void runAction({ kind: "verify", id }, () => kuloRest.verifyExternalClient(id, { expectedRevision: revision }), t("第三方 Agent 连接验证通过", "Third-party agent connection verified"), t("验证第三方 Agent 连接失败", "Failed to verify third-party agent connection"), true)}
+            onRenameClient={(c) => { setRenameTarget(c); setRenameLabel(externalClientDisplayName(c)); }}
             onRemoveClient={setRemoveTarget}
           />
         </SettingsSection>
       </div>
-      <ExternalAgentConnectModal open={connectOpen} clientId={connectClientId} connected={connected} disabled={busy || !connected} envs={envs}
+      <ExternalAgentConnectModal open={connectOpen} clientId={connectClientId} connected={connected} disabled={busy || !connected} envs={envs} existingClients={clients}
         onClose={() => { setConnectOpen(false); requestAnimationFrame(() => triggerRef.current?.focus({ preventScroll: true })); }}
         onConnected={(res) => onSettingsUpdated(res.settings)} />
+      <AppModal
+        open={Boolean(renameTarget)}
+        onClose={() => setRenameTarget(null)}
+        title={t("重命名第三方 Agent", "Rename third-party agent")}
+        size="sm"
+        busy={activeOp?.kind === "rename"}
+        footer={
+          <>
+            <Button size="sm" variant="tertiary" isDisabled={busy} onPress={() => setRenameTarget(null)}>
+              {t("取消", "Cancel")}
+            </Button>
+            <Button
+              size="sm" variant="primary"
+              isPending={activeOp?.kind === "rename"}
+              isDisabled={busy || !connected || !renameLabel.trim()}
+              onPress={submitRename}
+            >
+              {t("保存", "Save")}
+            </Button>
+          </>
+        }
+      >
+        <FormField
+          label={t("显示名称", "Display name")}
+          value={renameLabel}
+          onChange={setRenameLabel}
+          maxLength={120}
+          autoFocus
+          isDisabled={busy}
+          onEnter={submitRename}
+        />
+      </AppModal>
       <ConfirmDialog
         open={Boolean(removeTarget)} title={t("移除第三方 Agent 连接？", "Remove third-party agent connection?")}
         description={removeTarget ? (bound.length

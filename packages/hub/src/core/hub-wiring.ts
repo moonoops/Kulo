@@ -43,6 +43,9 @@ import { createMainBrainWiring } from "../main-brain-wiring.js";
 import { MainConversationArchiveService } from "../main-conversation-archive.js";
 import { McpAppBridgeService } from "../mcp-app-bridge.js";
 import { KuloMediaJobs } from "../media-jobs.js";
+import {
+  NATIVE_INLINE_MEDIA_MAX_BYTES, resolveModelInputModalities, resolveNativeAudioTransport, unwrapThinkingModelId,
+} from "../model-native-media.js";
 import { KuloPersonality } from "../personality.js";
 import { capturePreferences, preferenceInstruction, preferenceMarkdown } from "../memory-preferences.js";
 import { KuloProjects } from "../projects.js";
@@ -78,7 +81,6 @@ import type { AssistantWatchRuleHost } from "../tools-assistant.js";
 import type { HubDeviceController } from "../tools-devices.js";
 import type { SteerTicketParams } from "../tools-router.js";
 import { KuloUiCards, UiCardError } from "../ui-cards.js";
-import { KuloUsageCaps, isLoopbackBaseUrl } from "../usage-caps.js";
 import { LocalVoiceAsr } from "../voice-asr.js";
 import { KuloVoiceCalls } from "../voice-calls.js";
 import { createVoiceContext } from "../voice-context.js";
@@ -178,7 +180,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     recordTicketOutwardAction: (tid, ep, k, lbl, ctx) => rt._recordTicketOutwardAction(tid, ep, k, lbl, ctx),
   };
 
-  const usageCaps = new KuloUsageCaps({ harness });
   const personality = new KuloPersonality({ harness, identityFiles });
   const androidNotifications = new KuloAndroidNotifications({
     stateDir: config.stateDir, models, agent: orchAgent, hubId: () => _rt.androidHubId, redact,
@@ -250,7 +251,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     revokePlans: async () => { await ongoingTasks.revoke({ source: "apple-health" }); },
     stateDir: config.stateDir, identityDir: config.identityDir,
     getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir),
-    ambientModel, uploads, isAssistantCloudCapped: () => usageCaps.isCappedFor("assistant").capped,
+    ambientModel, uploads,
     canWrite: () => _rt.acceptingNewWork && !_rt.recovering && !_rt.handoverBarrierActive,
     vault: cm.localVault, rememberSecrets: (vals) => cm.rememberSecrets(vals), redact: redactAsst,
   });
@@ -278,7 +279,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   if (homeAssistant.sentinel) em.protectPaths([homeAssistant.sentinel.snapshotDir]);
 
-  const isAsstCloudCapped = () => usageCaps.isCappedFor("assistant").capped;
   const available: PlanAuthority = async (tx, topic) =>
     !topic.assistant || isAssistantAvailable(topic.assistant, await tx.doc(S.KuloSettingsDoc), envs());
   const asstShared = {
@@ -295,12 +295,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   };
   const assistantProactiveWake = new AssistantProactiveWakeService({
     ...asstShared,
-    shouldSkipCloudWake: async (target = orchAgent().model, usesExternalAgent) => {
-      if (usesExternalAgent ?? _rt.mainBrain?.runner.isActiveForSettings()) return false;
-      if (!isAsstCloudCapped()) return false;
-      const m = target ? models.getModel(target.provider, target.modelId) : undefined;
-      return !Boolean(m?.baseUrl && isLoopbackBaseUrl(m.baseUrl));
-    },
     recordSelfNotification: (body) => assistantEchoSuppressor.recordSelfNotification(body),
     onAcpMainBrainRelay: acpRelay,
   });
@@ -318,8 +312,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       }, ctx)).id,
     }),
     envDisplayName: (envId) => em.getEnvDescriptor(envId)?.name,
-    shouldSkipCloudModel: async () => isAsstCloudCapped() && (await ambientModel.willUseCloudModel(false)),
-    isCloudCapped: isAsstCloudCapped,
     materializeSnapshot: async (snapshotRef, convId) => {
       const s = homeAssistant.sentinel?.readTemporarySnapshot(snapshotRef);
       if (!s) return undefined;
@@ -346,8 +338,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       const s = await snapAsst();
       return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours });
     },
-    shouldSkipCloudModel: async () => isAsstCloudCapped() && (await ambientModel.willUseCloudModel(false)),
-    isCloudCapped: isAsstCloudCapped,
     onNotifyBrain: (payload) => assistantCoordinator.enqueueEscalation(payload),
     onAnalyzed: (events) => assistantCoordinator.clearUnanalyzed(events),
     onUnanalyzed: (events, rules) => assistantCoordinator.noteUnanalyzed(events, rules),
@@ -599,6 +589,31 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const chat = new HubChatPipeline({
     ...core, topics, getMainBrainRunner: () => mainBrain?.runner,
     transcribeVoiceAsset: (aid, opts, ctx) => rt.transcribeVoiceAsset(aid, opts, ctx),
+    canHandleNativeAudio: (assistant, record) => {
+      if (record.kind !== "audio") return false;
+      if (assistant.mainBrain) {
+        if (record.size > NATIVE_INLINE_MEDIA_MAX_BYTES || !P.normalizeExternalAudioMimeType(record.mimeType)) return false;
+        const kind = P.parseMainBrainProviderId(assistant.mainBrain.provider);
+        if (!kind) return false;
+        const clients = Object.values(live().externalClients ?? {}).filter(
+          (c) => c.kind === kind && P.canUseExternalChat(c) && Boolean(em.getEnvDescriptor(c.envId)?.online),
+        );
+        const chosen = assistant.mainBrain.clientId
+          ? clients.find((c) => P.verifiedChatModel(c, assistant.mainBrain!))
+          : clients.find((c) => c.envId === em.localEnvId) ?? clients[0];
+        return Boolean(chosen?.capabilityHints?.audioInput);
+      }
+      const model = models.getModel(assistant.defaultProvider?.trim() || providerId, unwrapThinkingModelId(assistant.defaultModel));
+      if (!model) return false;
+      const modalities = resolveModelInputModalities({
+        providerId: model.provider, modelId: model.id, api: model.api, fallbackInput: model.input,
+        modelConfig: ss.getModel(), lookupMetadata: (id, hints) => pm?.metadataRegistry.lookup(id, hints),
+      });
+      return Boolean(resolveNativeAudioTransport(model, modalities, record));
+    },
+    backgroundTranscribeVoiceAsset: (aid, target) => {
+      void voice.snapshot().then((snap) => snap.asr.enabled ? rt.transcribeVoiceAsset(aid, target, BG) : undefined).catch(() => {});
+    },
     pruneCompactionBaseline: (cid, ctx, f) => ext.contextCompaction.pruneCommittedBaseline(cid, ctx, f),
   });
   const connectionsBridge = new HubConnectionsBridge({ ...core, mcpApps, settingsAssistant, steerTicket: steer });
@@ -659,7 +674,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     resolveOrchestratorAgent: orchAgent, redact,
   });
   const ticketReconciler: TicketReconciler = new TicketReconciler({
-    ...core, usageCaps,
+    ...core,
     ports: {
       rescheduleStopped: (id, epoch) => ongoingTasks.rescheduleStopped(id, epoch),
       ...sharedTicketPorts, connectionsBridge, notifyInlineWaiters: (tid) => inlineWaiters.notify(tid),
@@ -676,7 +691,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
   });
   const ticketQuotaResume = new TicketQuotaResumeService({
-    ...core, models, usageCaps,
+    ...core, models,
     ports: {
       redact, fallbackProviderId: providerId, workerTicketTask: ext.workerTicketTask, reconciler: ticketReconciler,
       refreshExternalQuota: (cid) => void externalClientQuotas.refresh({ clientId: cid, force: false }).catch(() => {}),
@@ -714,9 +729,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       if (inp.privateHealth || inp.containsSensitiveHealth) return;
       if (inp.conversationId && inp.inputEntryIds?.length) {
         await inp.assertAccess?.();
-        const suggested = await capturePreferences({ harness, memory: bm, redact }, inp.conversationId, inp.inputEntryIds);
-        // A conflict or temporary exception must not become current via the short-term summary.
-        if (suggested || preferenceInstruction(inp.userText)) return;
+        await capturePreferences({ harness, memory: bm, redact }, inp.conversationId, inp.inputEntryIds);
+        if (preferenceInstruction(inp.userText)) return;
       }
       await capAssembly.livingSummary.updateFromTurn(inp);
     },
@@ -789,7 +803,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   return {
     config, envManager: em, harness, identityFiles, personality, uploads, settingsAssistant, sideQuestions,
     uiCards, actionConfirmations, projects, skills, capabilities, imageConfiguration, modelConfiguration,
-    agentConfiguration, externalClientQuotas, usageCaps, search, voice, voiceCalls, mediaJobs,
+    agentConfiguration, externalClientQuotas, search, voice, voiceCalls, mediaJobs,
     memoryRuntime: mr, history, assistantLedger, ambientModel, appleHealth,
     mainCheckins: ext.healthWiring.mainCheckins, ongoingTasks, assistantProactiveWake, assistantWatchRules, assistantSorter,
     assistantCoordinator, sparkMail, haLanAudio, homeAssistant, larkConnector, connectionManager: cm,

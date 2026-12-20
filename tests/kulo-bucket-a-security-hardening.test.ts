@@ -22,9 +22,7 @@ import {
 } from "../packages/hub/src/personality.js";
 import { formatHostActionRequestMessage, formatWorkerRelayMessage } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { appendTicketOutwardAction, epochOutwardActions, formatOutwardActionsSummary } from "../packages/hub/src/task-recovery.js";
-import {
-  KuloUsageCaps, UsageLedgerDoc, computeCapDeferredDueAt, isLoopbackBaseUrl, withUsageMeterModels,
-} from "../packages/hub/src/usage-caps.js";
+import { isLoopbackBaseUrl } from "../packages/hub/src/local-model-endpoint.js";
 import { prepareSpeechText } from "../packages/hub/src/voice-tts.js";
 import { createFakeAcpPipe, type FakeAcpHarness } from "./helpers/acp-harness.js";
 import {
@@ -270,16 +268,17 @@ describe("Echo Suppression, Sorter Cap, TTS Sanitizer, Memory Forget & Usage Cap
     registerCleanup(() => ledger.close());
     const calls: string[] = [];
     const notified: Array<{ appId: string; urgency: string; category: string }> = [];
-    let capped = false;
+    let unavailable = false;
     const sorter = new AssistantSorter({
       ledger,
       ambientModel: {
         completeZeroToolJson: async ({ userContent }: { userContent: string }) => {
+          if (unavailable) throw new Error("ambient_model_unavailable");
           calls.push(userContent);
           return '{"digest":"dl","category":"system","disposition":"archive","urgency":"low","situationKey":"app:dl","title":"dl"}';
         },
       } as never,
-      redact: (t) => t, echoSuppressor: echo, shouldSkipCloudModel: async () => capped,
+      redact: (t) => t, echoSuppressor: echo,
       onNotifyBrain: ({ digest: d }) => notified.push({ appId: d.appId, urgency: d.urgency, category: d.category }),
       coalesceWindowMs: 15, maxCoalesceMs: 40,
     });
@@ -302,7 +301,7 @@ describe("Echo Suppression, Sorter Cap, TTS Sanitizer, Memory Forget & Usage Cap
     is(items.length, MAX_SORTER_PROMPT_EVENTS + 1);
     mo(items[2], { omittedEvents: 8 });
 
-    capped = true;
+    unavailable = true;
     sorter.enqueue([
       makeAssistantEvent({ appId: "com.apple.mail", title: "News", body: "Digest" }),
       makeAssistantEvent({ appId: "home-assistant", title: "厨房烟雾报警器触发", body: "smoke" }),
@@ -313,7 +312,7 @@ describe("Echo Suppression, Sorter Cap, TTS Sanitizer, Memory Forget & Usage Cap
     is(calls.length, 1);
   });
 
-  it("TTS sanitizer, memory forget tombstones & anti-wipe, usage caps", async () => {
+  it("TTS sanitizer, memory forget tombstones & anti-wipe, loopback detection", async () => {
     const md = [
       "## Sum", '```kulo-card\n{"SecretProtocol":1}\n```', "```kulo-diagram\nA-->B\n```",
       `\`\`\`ts\n${"const x = 1;".repeat(400)}\n\`\`\``, "See [项目文档](https://example.com/guide).",
@@ -357,49 +356,5 @@ describe("Echo Suppression, Sorter Cap, TTS Sanitizer, Memory Forget & Usage Cap
       ["http://127.0.0.1:11434/v1", true], ["http://localhost:18741/v1", true],
       ["http://[::1]:1234/v1", true], ["https://api.openai.com/v1", false],
     ] as const) is(isLoopbackBaseUrl(u), exp);
-
-    const doc = UsageLedgerDoc.definition.initial();
-    const commits: number[] = [];
-    const caps = new KuloUsageCaps({
-      harness: {
-        snapshot: vi.fn(async () => structuredClone(doc)),
-        commit: vi.fn(async (fn: any) => {
-          commits.push(Date.now());
-          await fn({ doc: async () => doc });
-        }),
-      } as never,
-    });
-    await caps.start();
-    registerCleanup(() => caps.close());
-    const baseCap = { enabled: true, dailyTokenLimit: 1000, weeklyTokenLimit: null, dailyCostUsdLimit: null, weeklyCostUsdLimit: null };
-    await caps.updateConfig(1, { ...baseCap, scope: "all_background" });
-    const afterCfg = commits.length;
-    const mkU = (input: number, output: number, totalTokens: number, total: number) => ({
-      role: "assistant", content: [], usage: { input, output, totalTokens, cost: { total } },
-    });
-    const metered = withUsageMeterModels({
-      completeSimple: vi.fn(async () => mkU(300, 200, 500, 0.01)),
-      streamSimple: vi.fn(() => ({ result: async () => mkU(400, 200, 600, 0.02) })),
-    } as never, () => caps);
-    const callC = (baseUrl: string, id: string) => metered.completeSimple({ baseUrl, id } as never, {} as never, {} as never);
-
-    await callC("http://127.0.0.1:11434/v1", "qwen");
-    is(caps.snapshot().today.totalTokens, 0);
-    await callC("https://api.openai.com/v1", "gpt-5");
-    eq([caps.snapshot().today.totalTokens, commits.length], [500, afterCfg]);
-    await metered.streamSimple({ baseUrl: "https://api.anthropic.com/v1", id: "claude" } as never, {} as never, {} as never).result();
-    await waitFor(() => caps.snapshot().today.totalTokens === 1100);
-    eq([
-      caps.isCappedFor("schedule").capped, caps.isCappedFor("assistant").capped,
-      caps.isCappedFor("personality").capped, caps.snapshot().capReason,
-    ], [true, true, true, "daily_tokens"]);
-    expect(commits.length).toBeGreaterThan(afterCfg);
-
-    await caps.updateConfig(2, { ...baseCap, scope: "schedules_only" });
-    eq([caps.isCappedFor("schedule").capped, caps.isCappedFor("assistant").capped], [true, false]);
-    const due = computeCapDeferredDueAt(
-      { schedule: { repeatEverySeconds: 3600, anchorAt: 1_000_000 } }, 1_000_000 + 86_400_000, 1_001_000,
-    );
-    expect(due).toBeGreaterThanOrEqual(1_000_000 + 86_400_000);
   });
 });

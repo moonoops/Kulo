@@ -102,6 +102,9 @@ export class BridgeTunnelEngine {
   }
 
   handleMessage(ws: BridgeTunnelWebSocket, data: string | ArrayBuffer): void {
+    if (ws !== this.#resolveActiveSocket()) {
+      return;
+    }
     if (typeof data !== "string") {
       ws.close(1003, "text_only");
       return;

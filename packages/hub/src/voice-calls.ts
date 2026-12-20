@@ -77,6 +77,9 @@ export class KuloVoiceCalls {
 
   constructor(options: KuloVoiceCallsOptions) { this.#opts = options; }
   #now = () => this.#opts.now?.() ?? Date.now();
+  #log(phase: string, details: Record<string, unknown>) {
+    console.warn("[KuloVoiceLive]", JSON.stringify(compact({ phase, ...details })));
+  }
 
   create(input: VoiceCallScope): Promise<VoiceCallSession> {
     const scope: VoiceCallScope = { topicId: chkId(input?.topicId, "会话"), clientId: chkId(input?.clientId, "客户端"), principalId: chkId(input?.principalId, "设备"), commandId: chkId(input?.commandId, "请求标识") };
@@ -106,7 +109,10 @@ export class KuloVoiceCalls {
       const tasks = this.#topicTasks.get(scope.topicId);
       const call: Call = {
         id, ...(ctx.conversationId !== undefined ? { conversationId: ctx.conversationId } : {}), startedAt, scope, cfgId: cfgKey(cfg), ctx, session,
-        ctl: new AbortController(), timer: setTimeout(() => { void this.#finish(call); }, this.#opts.pendingTimeoutMs ?? 30_000),
+        ctl: new AbortController(), timer: setTimeout(() => {
+          this.#log("pending_timeout", { transport: call.session.transport ?? "pcm", attached: Boolean(call.sock) });
+          void this.#finish(call);
+        }, this.#opts.pendingTimeoutMs ?? 30_000),
         closing: false, sealed: false, effects: Promise.resolve(), delegated: new Set(), initTasks: new Set(tasks?.keys()), tickets: new Set(),
         seen: new Map((this.#topicMsgs.get(scope.topicId) ?? []).map((m) => [String(m.id), m.text])),
         interim: new Map(), finals: new Map(), persistedCount: 0, taskUpd: new Map(tasks), routerUpd: new Map(),
@@ -170,7 +176,10 @@ export class KuloVoiceCalls {
         if (c.closing || c.sealed) { conn.close(); return; }
         if (resumeCallId) this.#send(c, { type: "notice", message: c.ctx.resumed ? "已接续上次通话，画面共享已关闭。" : "上次通话暂不可恢复，已开始新通话。" });
         if (webrtcOffer && c.sock) {
-          c.stopMonitor = monitorLiveSocket(c.sock, () => { void this.#finish(c); }, () => this.#send(c, { type: "heartbeat" }));
+          c.stopMonitor = monitorLiveSocket(c.sock, () => {
+            this.#log("client_heartbeat_timeout", { transport: "webrtc" });
+            void this.#finish(c);
+          }, () => this.#send(c, { type: "heartbeat" }));
         }
         if (!webrtcOffer || c.muted) conn.setMuted(c.muted);
         for (const chunk of c.pendAudio.splice(0)) if (!c.muted) conn.sendAudio(chunk);
@@ -179,6 +188,7 @@ export class KuloVoiceCalls {
       } catch (e) {
         if (c.closing || c.sealed) return;
         const k = e instanceof VoiceCallsError || (e instanceof Error && e.name === "VoiceLiveError" && typeof (e as { code?: unknown }).code === "string") ? (e as Error & { code: string }) : undefined;
+        this.#log("call_open_failed", { transport: c.session.transport ?? "pcm", code: k?.code ?? "voice_connection_failed" });
         await this.#fail(c, k?.message ?? "语音连接失败，请检查通话配置后重试。", k?.code ?? "voice_connection_failed");
       }
     })();
@@ -341,6 +351,11 @@ export class KuloVoiceCalls {
         this.#toLive(c, (x) => x.sendContext(update));
         return;
       }
+      this.#log("invalid_voice_signal", {
+        msgType: typeof v.type === "string" ? v.type.slice(0, 40) : undefined,
+        opening: Boolean(c.opening), hasConn: Boolean(c.conn),
+        validOffer: v.type === "webrtc.offer" ? validVideoOffer(v.sdp) : undefined,
+      });
       void this.#fail(c, "视频通话请求无效，请重新连接。", "invalid_voice_signal");
       return;
     }

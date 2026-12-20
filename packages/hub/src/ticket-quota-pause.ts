@@ -6,7 +6,7 @@ import { DEFAULT_COMPACTION_CONFIG, DEFAULT_CONTEXT_WINDOW, type KuloModelConfig
 import { compact, readNonEmptyString as nonEmpty } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import * as DR from "./delivery-receipts.js";
-import { KULO_GATEWAY_PROVIDER_ID, resolveModelThinkingSelection } from "./models.js";
+import { resolveModelThinkingSelection } from "./models.js";
 import { assertProjectBinding, KuloProjectsDoc } from "./projects.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
 import * as S from "./state.js";
@@ -19,7 +19,6 @@ import { assertTicketOperationInTx, pendingTicketResult, safeTicketCard, ticketR
 import { workerRelayKey } from "./scheduler-relay.js";
 import { abortTicketConversations } from "./ticket-stop.js";
 import type { ApplyStagedChangesParams } from "./tools-router.js";
-import { isLoopbackBaseUrl, type KuloUsageCaps } from "./usage-caps.js";
 import { recordTicketOutcomeToWorkingMemory } from "./working-memory.js";
 
 export const QUOTA_PAUSE_ERROR_MAX_CHARS = 240;
@@ -38,9 +37,6 @@ export function sanitizeTicketQuotaText(raw: string | undefined, redact?: (t: st
 
 function classifyQuotaKind(reason: string | undefined, detail: string | undefined, modelId: string | undefined, src: "builtin" | "external") {
   const tr = reason?.trim();
-  if (tr === "usage_cap") {
-    return compact({ kind: "usage_cap" as P.TicketQuotaPauseKind, title: "已达到用量上限保护", rawDetail: detail || undefined });
-  }
   if (tr && tr !== "model_error" && tr !== "external_error") return undefined;
   const desc = P.describeKuloError({ reason: tr || "model_error", detail, modelId });
   const kind: P.TicketQuotaPauseKind | undefined = desc.kind === "quota"
@@ -109,7 +105,7 @@ export interface TicketQuotaResumePorts {
   refreshExternalQuota?: (clientId: string) => void;
 }
 export interface TicketQuotaResumeDeps extends Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "liveSettings" | "delivery" | "runtimeGates"> {
-  models: Models; usageCaps: KuloUsageCaps; ports: TicketQuotaResumePorts;
+  models: Models; ports: TicketQuotaResumePorts;
 }
 
 export class TicketQuotaResumeService {
@@ -137,13 +133,6 @@ export class TicketQuotaResumeService {
       intent, ctx, () => this.d.delivery.queueTicket(ticketId, () => this.#resumeNow(ticketId, input, ctx, intent)),
       (r) => this.#replayReceipt(r, ctx),
     );
-  }
-
-  #targetBaseUrl(provider: string, modelId: string, cfg: P.ModelGatewayConfig) {
-    return cfg.customProviders?.find((cp) => cp.id === provider)?.baseUrl
-      ?? (provider === KULO_GATEWAY_PROVIDER_ID ? cfg.baseUrl : undefined)
-      ?? this.d.models.getModel(provider, modelId)?.baseUrl
-      ?? (provider === this.d.ports.fallbackProviderId || provider === cfg.defaultProvider ? cfg.baseUrl : undefined);
   }
 
   async #resumeNow(ticketId: string, input: P.TicketResumeOverrideRequest, ctx: Context, intent?: DR.DeliveryIntent): Promise<P.TicketResumeOverrideResponse> {
@@ -193,9 +182,6 @@ export class TicketQuotaResumeService {
       if (reqP && reqP !== clientId && reqP !== ext.binding.kind) {
         fail(409, "cross_engine_resume_denied", "同一任务不支持跨引擎切换；请在当前外部客户端内选择模型，或新建替代任务。");
       }
-      if (t.quotaPause?.kind === "usage_cap" && d.usageCaps.snapshot().capped) {
-        fail(403, "usage_cap_bypass_denied", "当前仍处于用量上限保护期，不能通过切换云端模型绕过预算；请放宽预算上限或等待额度重置。");
-      }
       const models = cfg.externalClients?.[clientId]?.models ?? [];
       const nextM = reqM ?? ext.modelId ?? t.modelOverride;
       if (reqM && models.length && !models.some((m) => m.id === reqM)) {
@@ -228,9 +214,6 @@ export class TicketQuotaResumeService {
         resolveModelThinkingSelection(d.models, resP, nextEff.modelId, nextEff.thinkingLevel, gwCfg);
       } catch (e) {
         fail(400, "invalid_model", e instanceof Error ? e.message : "目标模型配置无效。");
-      }
-      if (t.quotaPause?.kind === "usage_cap" && d.usageCaps.snapshot().capped && !isLoopbackBaseUrl(this.#targetBaseUrl(resP, nextEff.modelId, cfg.model))) {
-        fail(403, "usage_cap_bypass_denied", "当前仍处于用量上限保护期，严禁通过切换云端模型绕过预算；请放宽预算上限、等待重置，或切换至本机模型。");
       }
       modelChanged = (nextEff.provider ?? d.ports.fallbackProviderId) !== (prevEff.provider ?? d.ports.fallbackProviderId) || nextEff.modelId !== prevEff.modelId;
     }

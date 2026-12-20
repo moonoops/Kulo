@@ -1,30 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Chip, Spinner, Table } from "@heroui/react";
 import {
   isConversationModel, supportsKeylessLocalModel,
   type AssistantBackgroundModelStatus, type CustomModelConfig, type CustomProviderApi,
   type CustomProviderConfig, type EnvNodeDescriptor, type KuloSettingsView, type OAuthSessionView,
-  type ProviderModelItem, type ThinkingEffort, type UsageCapsConfig, type UsageCapsScope, type UsageCapsSnapshot,
+  type ProviderModelItem, type ThinkingEffort,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { SelectField, SettingsTable, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { SettingsTable, StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest, providerCatalog } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { formatRedactedError, useAbortableResource, useAsyncAction, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
+import { formatRedactedError, useAbortableResource, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { ApiProviderModal, type ApiProviderModalState, type ApiProviderSavePayload } from "./api-provider-modal";
 import { backgroundModelApi, BackgroundModelSection } from "./background-model-section";
 import { ExternalClientsModule } from "./external-agents-list";
 import { chatModelPicker } from "./main-brain-provider-options";
-import { ActionMenu, HelpTip, ModelSelectionFields, TabStrip } from "./model-selection-fields";
+import { ActionMenu, ModelSelectionFields } from "./model-selection-fields";
 import { OAuthSubscriptionModal } from "./oauth-modal";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import {
   MAINSTREAM_PRESETS, SUBSCRIPTION_PROVIDERS, allocateCustomProviderId, buildProviderModelGroups,
   clampModelEffort, countConfiguredModelsForProvider, selectedDefaultProvider, shortApiLabel,
 } from "./settings-helpers";
-import { SettingsList, SettingsNumberField, SettingsSection } from "./settings-layout";
-import { actionBtn, is409, progressTrack, TableCols, td } from "./settings-shared-utils";
+import { SettingsList, SettingsSection } from "./settings-layout";
+import { actionBtn, TableCols, td } from "./settings-shared-utils";
 import { useProviderCatalog } from "./use-provider-catalog";
 
 export interface ProviderConnectionItem {
@@ -93,23 +93,15 @@ export function reconcileDefault(current: KuloSettingsView["blocks"]["model"]["v
   return { defaultProvider, defaultModel, ...(thinkingLevel !== undefined ? { thinkingLevel } : {}) };
 }
 
-export type ModelsTab = "external-agents" | "api" | "background";
-
 export function ModelsModule({
-  tab, onTabChange, settings, envs, connected = true, assistantBusy = false, onSettingsUpdated, onDirtyChange, entryIntent, onIntentHandled,
+  settings, envs, connected = true, assistantBusy = false, onSettingsUpdated, onDirtyChange, entryIntent, onIntentHandled,
 }: {
   envs?: EnvNodeDescriptor[];
-  tab?: ModelsTab; onTabChange?: (tab: ModelsTab) => void; settings: KuloSettingsView; connected?: boolean; assistantBusy?: boolean;
+  settings: KuloSettingsView; connected?: boolean; assistantBusy?: boolean;
   onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
   entryIntent?: SettingsAssistantEntryIntent | null; onIntentHandled?: (id: string) => void;
 }) {
   const { t } = useI18n();
-  const [localTab, setLocalTab] = useState<ModelsTab>("external-agents");
-  const activeTab = tab ?? localTab;
-  const selectTab = (next: ModelsTab) => {
-    setLocalTab(next);
-    onTabChange?.(next);
-  };
   const modelBlock = settings.blocks.model, mv = modelBlock.value;
   const { providers, presets: livePresets, loading: loadingProviders, error: catalogError, refresh: loadProviders } = useProviderCatalog(settings);
   const activePresets = livePresets?.length ? livePresets : MAINSTREAM_PRESETS, firstPreset = activePresets[0] ?? MAINSTREAM_PRESETS[0]!;
@@ -118,10 +110,11 @@ export function ModelsModule({
     block: "model", serverRevision: modelBlock.revision, serverValue: mv, onSettingsUpdated, fallbackError: t("保存失败", "Save failed"),
   });
   const op = useKeyedAction(t("保存失败", "Save failed"));
+  const [errorArea, setErrorArea] = useState<"connections" | "default">("default");
   const [modalError, setModalError] = useState<string>();
   const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmState | null>(null);
   const [visibleBg, setBgStatus] = useState<AssistantBackgroundModelStatus | null>(null);
-  const deletingProvider = activeTab !== "background" && !!deleteConfirm;
+  const needsBgCheck = !visibleBg && !!deleteConfirm;
   const deletionCheck = useAbortableResource(async (signal) => {
     try {
       return { target: deleteConfirm, status: (await backgroundModelApi.get({ signal })).backgroundModel };
@@ -129,9 +122,9 @@ export function ModelsModule({
       if (error instanceof KuloApiError && [404, 405].includes(error.status)) return { target: deleteConfirm, status: null };
       throw error;
     }
-  }, [deleteConfirm], { enabled: deletingProvider && connected, keepPreviousOnReload: false });
+  }, [deleteConfirm], { enabled: needsBgCheck && connected, keepPreviousOnReload: false });
   const checked = deletionCheck.data?.target === deleteConfirm ? deletionCheck.data : null;
-  const bgStatus = deletingProvider ? checked?.status : visibleBg;
+  const bgStatus = visibleBg ?? (needsBgCheck ? checked?.status : null);
   const [bgRefreshToken, setBgRefreshToken] = useState(0);
   const [oauthModal, setOauthModal] = useState<OAuthModalState | null>(null);
   const [providerModal, setProviderModal] = useState<ApiProviderModalState | null>(null);
@@ -154,7 +147,8 @@ export function ModelsModule({
     const { gatewayDisabled, ...rest } = mv;
     return { ...rest, defaultProvider, contextWindow: mv.contextWindow ?? 256_000, customProviders, ...(gatewayDisabled ? { gatewayDisabled: true } : {}), ...patch };
   };
-  const persistModelBlock = async (patch: Record<string, unknown>) => {
+  const persistModelBlock = async (patch: Record<string, unknown>, area: "connections" | "default" = "default") => {
+    setErrorArea(area);
     modelDraft.setError(null);
     return (await modelDraft.saveDraft(buildPayload(patch) as typeof mv, modelBlock.revision)) ?? null;
   };
@@ -171,10 +165,8 @@ export function ModelsModule({
   useEffect(() => {
     if (!entryIntent || entryIntent.module !== "models") return;
     if (entryIntent.intent === "add-api") {
-      selectTab("api");
       openCreate();
     } else if (entryIntent.intent === "add-oauth") {
-      selectTab("api");
       openAddSub();
     } else return;
     onIntentHandled?.(entryIntent.id);
@@ -225,7 +217,7 @@ export function ModelsModule({
   };
 
   const confirmDelete = async () => {
-    if (!deleteConfirm || !connected || (deletingProvider && !checked)) return;
+    if (!deleteConfirm || !connected || (needsBgCheck && !checked)) return;
     const target = deleteConfirm, pid = target.kind === "gateway" ? "kulo-gateway" : target.id;
     setDeleteConfirm(null);
     const clearDef = defaultProvider === pid ? { defaultProvider: "", defaultModel: "" } : {};
@@ -236,19 +228,21 @@ export function ModelsModule({
       }
     };
     if (target.kind === "oauth") {
+      setErrorArea("connections");
       modelDraft.setError(null);
       await op.run(`oauth:${pid}`, async () => {
         await resetBg();
         await kuloRest.logoutProvider(pid);
-        if (defaultProvider === pid) await persistModelBlock(clearDef);
+        if (defaultProvider === pid) await persistModelBlock(clearDef, "connections");
       }, { keepError: true, onError: (_m, err) => modelDraft.setError(formatRedactedError(err, t("删除订阅接入失败", "Failed to remove subscription"))) });
       return;
     }
     try {
       await resetBg();
       const removePatch = target.kind === "gateway" ? { gatewayDisabled: true, clearApiKey: true } : { customProviders: customProviders.filter((c) => c.id !== pid) };
-      if (await persistModelBlock({ ...removePatch, ...clearDef })) await kuloRest.logoutProvider(pid);
+      if (await persistModelBlock({ ...removePatch, ...clearDef }, "connections")) await kuloRest.logoutProvider(pid);
     } catch (error) {
+      setErrorArea("connections");
       modelDraft.setError(formatRedactedError(error, t("未能完成连接清理", "Connection cleanup did not finish")));
     }
   };
@@ -344,11 +338,45 @@ export function ModelsModule({
   const isOauthDel = deleteConfirm?.kind === "oauth", delLbl = deleteConfirm?.label ?? "";
   const bgSuffix = deleteConfirm && bgStatus?.mode === "kulo-provider"
     && bgStatus.providerId === (deleteConfirm.kind === "gateway" ? "kulo-gateway" : deleteConfirm.id)
-    ? t(" 同时会将后台处理模型切回跟随默认模型。", " The background processing model will also reset to follow the default model.") : "";
+    ? t(" 同时会将后台模型切回跟随默认模型。", " The background model will also reset to follow the default model.") : "";
+  const showInlineError = !providerModal?.open && !oauthModal?.open;
+  const connError = showInlineError && (errorArea === "connections" && modelDraft.error ? modelDraft.error : catalogError);
+  const defaultError = showInlineError && errorArea === "default" ? modelDraft.error : null;
 
   return (
     <div className="kulo-settings-stack">
-      <SettingsSection title={t("新话题默认 AI", "Default AI for new topics")} status={modelDraft.saving ? <Spinner size="sm" aria-label={t("保存中", "Saving")} /> : undefined}>
+      <SettingsSection
+        title={t("API & 订阅", "API & subscriptions")}
+        status={loadingProviders ? <Spinner size="sm" aria-label={t("加载模型连接", "Loading model connections")} /> : undefined}
+        action={
+          <ActionMenu
+            ariaLabel={t("添加模型连接", "Add model connection")}
+            trigger={<Button size="sm" variant="secondary" isDisabled={loadingProviders || mutating || authBusy}><KuloIcon name="add" size={16} />{t("添加连接", "Add connection")}</Button>}
+            items={[{ id: "api", label: t("API 接入", "API connections") }, { id: "subscription", label: t("订阅接入", "Subscriptions") }]}
+            onAction={(k) => (k === "api" ? openCreate() : k === "subscription" ? openAddSub() : undefined)}
+          />
+        }
+      >
+        {connError && (
+          <StatusAlert status="danger" className="rounded-2xl p-3" action={!(errorArea === "connections" && modelDraft.error) ? actionBtn(t("重试", "Retry"), () => void loadProviders()) : undefined}>
+            {typeof connError === "string" ? connError : (connError instanceof Error ? connError.message : t("加载模型连接失败", "Failed to load model connections"))}
+          </StatusAlert>
+        )}
+        <div className="flex min-w-0 flex-col gap-4">
+          <section className="kulo-settings-group" aria-labelledby="api-connections-heading">
+            <h3 id="api-connections-heading" className="kulo-group-title">API</h3>
+            <ProviderConnectionTable label={t("API 接入", "API connections")} emptyLabel={t("暂无 API 接入", "No API connections")} items={apiConns} loading={loadingProviders} />
+          </section>
+          <section className="kulo-settings-group" aria-labelledby="subscription-connections-heading">
+            <h3 id="subscription-connections-heading" className="kulo-group-title">{t("订阅", "Subscription")}</h3>
+            {!subConns.length
+              ? <p className="kulo-settings-empty" role={loadingProviders ? "status" : undefined}>{loadingProviders ? t("加载订阅连接…", "Loading subscriptions…") : t("暂无订阅接入", "No subscriptions")}</p>
+              : <ProviderConnectionTable label={t("订阅接入", "Subscriptions")} emptyLabel={t("暂无订阅接入", "No subscriptions")} items={subConns} loading={loadingProviders} />}
+          </section>
+        </div>
+      </SettingsSection>
+      <ExternalClientsModule connected={connected} settings={settings} envs={envs} onSettingsUpdated={onSettingsUpdated} />
+      <SettingsSection title={t("默认模型", "Default model")} status={modelDraft.saving ? <Spinner size="sm" aria-label={t("保存中", "Saving")} /> : undefined}>
         <SettingsList label={t("默认模型", "Default model")}>
           <ModelSelectionFields
             groups={picker.groups} providerId={picker.providerId} missingSource={picker.missing}
@@ -358,9 +386,10 @@ export function ModelsModule({
               const patch = picker.changeProvider(p);
               if (!patch) {
                 const label = picker.groups.find((g) => g.providerId === p)?.label ?? p;
+                setErrorArea("default");
                 return modelDraft.setError(t(
-                  `${label} 客户端尚未同步可用模型，请先在下方「第三方 Agent」刷新验证。`,
-                  `No models discovered on the ${label} client yet. Refresh it under Third-party Agents below.`,
+                  `${label} 客户端尚未同步可用模型，请先在上方「第三方 Agent」刷新验证。`,
+                  `No models discovered on the ${label} client yet. Refresh it under Third-party Agents above.`,
                 ));
               }
               void persistModelBlock(patch);
@@ -375,63 +404,13 @@ export function ModelsModule({
             }}
           />
         </SettingsList>
+        {defaultError && (
+          <StatusAlert status="danger" className="rounded-2xl p-3">{defaultError}</StatusAlert>
+        )}
       </SettingsSection>
-      {(modelDraft.error || catalogError) && !providerModal?.open && !oauthModal?.open && (
-        <StatusAlert status="danger" className="rounded-2xl p-3" action={!modelDraft.error ? actionBtn(t("重试", "Retry"), () => void loadProviders()) : undefined}>
-          {modelDraft.error || (catalogError instanceof Error ? catalogError.message : t("加载模型连接失败", "Failed to load model connections"))}
-        </StatusAlert>
-      )}
-      <TabStrip<ModelsTab>
-        ariaLabel={t("模型与订阅视图", "Models and subscriptions views")} selectedKey={activeTab} onChange={selectTab}
-        rootClass="flex min-w-0 flex-col gap-6" panelClass="mt-0 min-w-0 p-0"
-        items={[
-          {
-            id: "external-agents", label: t("第三方 Agent", "Third-party Agents"),
-            content: <ExternalClientsModule connected={connected} settings={settings} envs={envs} onSettingsUpdated={onSettingsUpdated} />,
-          },
-          {
-            id: "api", label: t("API 与订阅", "API & subscriptions"),
-            content: (
-              <SettingsSection
-                title={t("模型连接", "Model connections")}
-                status={loadingProviders ? <Spinner size="sm" aria-label={t("加载模型连接", "Loading model connections")} /> : undefined}
-                action={
-                  <ActionMenu
-                    ariaLabel={t("添加模型连接", "Add model connection")}
-                    trigger={<Button size="sm" variant="secondary" isDisabled={loadingProviders || mutating || authBusy}><KuloIcon name="add" size={16} />{t("添加连接", "Add connection")}</Button>}
-                    items={[{ id: "api", label: t("API 接入", "API connections") }, { id: "subscription", label: t("订阅接入", "Subscriptions") }]}
-                    onAction={(k) => (k === "api" ? openCreate() : k === "subscription" ? openAddSub() : undefined)}
-                  />
-                }
-              >
-                <div className="kulo-settings-stack">
-                  <section className="kulo-settings-group" aria-labelledby="api-connections-heading">
-                    <h3 id="api-connections-heading" className="kulo-group-title">API</h3>
-                    <ProviderConnectionTable label={t("API 接入", "API connections")} emptyLabel={t("暂无 API 接入", "No API connections")} items={apiConns} loading={loadingProviders} />
-                  </section>
-                  <section className="kulo-settings-group" aria-labelledby="subscription-connections-heading">
-                    <h3 id="subscription-connections-heading" className="kulo-group-title">{t("订阅", "Subscription")}</h3>
-                    {!subConns.length
-                      ? <p className="kulo-settings-empty" role={loadingProviders ? "status" : undefined}>{loadingProviders ? t("加载订阅连接…", "Loading subscriptions…") : t("暂无订阅接入", "No subscriptions")}</p>
-                      : <ProviderConnectionTable label={t("订阅接入", "Subscriptions")} emptyLabel={t("暂无订阅接入", "No subscriptions")} items={subConns} loading={loadingProviders} />}
-                  </section>
-                </div>
-              </SettingsSection>
-            ),
-          },
-          {
-            id: "background", label: t("后台与额度", "Background & limits"),
-            content: (
-              <div className="kulo-settings-stack">
-                <BackgroundModelSection
-                  groups={providerGroups} connected={connected} loadingProviders={loadingProviders} assistantBusy={assistantBusy}
-                  modelRevision={modelBlock.revision} providersSignature={providersSig} refreshToken={bgRefreshToken} onStatusChange={setBgStatus}
-                />
-                <UsageCapsSection />
-              </div>
-            ),
-          },
-        ]}
+      <BackgroundModelSection
+        groups={providerGroups} connected={connected} loadingProviders={loadingProviders} assistantBusy={assistantBusy}
+        modelRevision={modelBlock.revision} providersSignature={providersSig} refreshToken={bgRefreshToken} onStatusChange={setBgStatus}
       />
       <ApiProviderModal
         state={providerModal} saving={mutating} externalError={modalError} presets={activePresets}
@@ -453,123 +432,12 @@ export function ModelsModule({
         description={deleteConfirm ? <>{`${isOauthDel
           ? t(`将清除本地保存的「${delLbl}」OAuth 登录凭据；若当前默认模型来自该订阅，将清空默认模型选择。`, `This will clear the locally saved OAuth credentials for “${delLbl}”. If the default model uses this subscription, the default model selection will be cleared.`)
           : t(`将移除「${delLbl}」及其已保存的 API 密钥配置；此操作不可恢复。`, `This will remove “${delLbl}” and its saved API key. This cannot be undone.`)}${bgSuffix}`}
-          {deletingProvider && deletionCheck.error && <StatusAlert status="danger">{deletionCheck.error}</StatusAlert>}
+          {needsBgCheck && deletionCheck.error && <StatusAlert status="danger">{deletionCheck.error}</StatusAlert>}
         </> : undefined}
-        isConfirmDisabled={!connected || (deletingProvider && (deletionCheck.loading || !checked))}
+        isConfirmDisabled={!connected || (needsBgCheck && (deletionCheck.loading || !checked))}
         confirmLabel={t("确认删除", "Confirm removal")} status="danger" isPending={modelDraft.saving || authBusy}
         onCancel={() => setDeleteConfirm(null)} onConfirm={() => void confirmDelete()}
       />
     </div>
-  );
-}
-
-const fmtTokens = (n: number) =>
-  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
-const fmtUsd = (v: number) => `$${v.toFixed(2)}`;
-function primaryProgress({ config: c, today, week }: UsageCapsSnapshot) {
-  if (!c.enabled) return null;
-  const rows: Array<[number, number | null, (v: number) => string]> = [
-    [today.totalTokens, c.dailyTokenLimit, fmtTokens], [today.costUsd, c.dailyCostUsdLimit, fmtUsd],
-    [week.totalTokens, c.weeklyTokenLimit, fmtTokens], [week.costUsd, c.weeklyCostUsdLimit, fmtUsd],
-  ];
-  return rows
-    .filter((r): r is [number, number, (v: number) => string] => Boolean(r[1]))
-    .map(([used, limit, fmt]) => ({ pct: Math.min(100, Math.round((used / limit) * 100)), label: `${fmt(used)} / ${fmt(limit)}` }))
-    .sort((a, b) => b.pct - a.pct)[0] ?? null;
-}
-function UsageCapsSection() {
-  const { t } = useI18n();
-  const [drafts, setDrafts] = useState({ dailyK: 1000, weeklyK: 0, dailyCost: 0 });
-  const syncDrafts = useCallback(({ config: c }: UsageCapsSnapshot) => setDrafts({
-    dailyK: c.dailyTokenLimit ? Math.round(c.dailyTokenLimit / 1000) : 0,
-    weeklyK: c.weeklyTokenLimit ? Math.round(c.weeklyTokenLimit / 1000) : 0,
-    dailyCost: c.dailyCostUsdLimit ?? 0,
-  }), []);
-  const { data: snapshot, setData: setSnapshot, loading, error: loadError, reload } = useAbortableResource(
-    (signal) => kuloRest.getUsageCaps(signal), [],
-    { fallbackError: t("加载后台额度配置失败", "Failed to load background usage caps"), onSuccess: syncDrafts },
-  );
-  const saveAction = useAsyncAction(
-    async (patch: Partial<UsageCapsConfig>) => {
-      if (!snapshot) return;
-      const cfg: UsageCapsConfig = { ...snapshot.config, ...patch };
-      if (cfg.enabled && !cfg.dailyTokenLimit && !cfg.weeklyTokenLimit && !cfg.dailyCostUsdLimit && !cfg.weeklyCostUsdLimit) cfg.dailyTokenLimit = 1_000_000;
-      try {
-        const updated = await kuloRest.saveUsageCaps({ expectedRevision: snapshot.revision, config: cfg });
-        setSnapshot(updated);
-        syncDrafts(updated);
-      } catch (err) {
-        if (is409(err)) await reload();
-        throw err;
-      }
-    },
-    { fallbackError: t("保存失败", "Save failed") },
-  );
-  const scopeOptions: ReadonlyArray<{ value: UsageCapsScope; label: string }> = [
-    { value: "all_background", label: t("全部无人值守后台", "All unattended background") },
-    { value: "schedules_only", label: t("仅定时任务", "Scheduled tasks only") },
-    { value: "assistant_only", label: t("仅个人助理云端分拣", "Assistant cloud sorting only") },
-  ];
-  const progress = snapshot ? primaryProgress(snapshot) : null;
-  const statusText = snapshot
-    ? snapshot.capped ? t("已触发后台暂停", "Background paused")
-      : progress?.label ?? (snapshot.today.calls > 0 ? `${fmtTokens(snapshot.today.totalTokens)} Tokens` : undefined)
-    : undefined;
-  const error = saveAction.error ?? loadError;
-  const limitFields = [
-    ["dailyK", t("每日云端 Token 上限", "Daily token limit"), 1_000_000, 50, "k", (v: number) => ({ dailyTokenLimit: v > 0 ? Math.round(v) * 1000 : null })],
-    ["weeklyK", t("每周云端 Token 上限", "Weekly token limit"), 1_000_000, 100, "k", (v: number) => ({ weeklyTokenLimit: v > 0 ? Math.round(v) * 1000 : null })],
-    ["dailyCost", t("每日费用上限", "Daily cost limit"), 100_000, 0.5, "USD", (v: number) => ({ dailyCostUsdLimit: v > 0 ? v : null })],
-  ] as const;
-  return (
-    <SettingsSection
-      title={t("后台用量保护", "Background usage caps")}
-      status={loading ? <Spinner size="sm" aria-label={t("加载后台用量保护", "Loading usage caps")} /> : undefined}
-      action={statusText ? <span className="text-sm tabular-nums text-muted" role="status">{statusText}</span> : undefined}
-    >
-      {progress && snapshot && progressTrack({
-        "aria-label": t("后台用量进度", "Background usage progress"), value: progress.pct,
-        color: snapshot.capped ? "danger" : progress.pct >= 80 ? "warning" : "accent",
-      })}
-      {snapshot && (
-        <SettingsList label={t("后台用量保护", "Background usage caps")}>
-          <SwitchRow
-            label={t("启用后台额度上限", "Enable background usage caps")}
-            labelAction={(
-              <HelpTip
-                inSwitch label={t("后台用量保护说明", "About background usage caps")}
-                text={t(
-                  "仅限制云端模型的无人值守后台消耗；本机免费模型、前台手动对话与安防告警始终不受影响。设为 0 表示不限制该项。",
-                  "Caps unattended cloud model usage only. Local models, foreground chats, and Home Assistant security alerts are never blocked. Set 0 for no limit.",
-                )}
-              />
-            )}
-            isSelected={snapshot.config.enabled} isReadOnly={saveAction.busy}
-            onChange={(enabled) => void saveAction.run({ enabled })}
-          />
-          {snapshot.config.enabled && (
-            <>
-              <SelectField
-                label={t("达上限后暂停范围", "Pause scope")} layout="settings" choice variant="secondary"
-                value={snapshot.config.scope} options={scopeOptions} isDisabled={saveAction.busy}
-                onChange={(scope) => void saveAction.run({ scope })}
-              />
-              {limitFields.map(([key, label, max, step, unit, toPatch]) => (
-                <SettingsNumberField
-                  key={key} label={label} value={drafts[key]} minValue={0} maxValue={max} step={step} unit={unit}
-                  isPending={saveAction.busy} onChange={(v) => setDrafts((p) => ({ ...p, [key]: v }))}
-                  onCommit={(v) => saveAction.run(toPatch(v))}
-                />
-              ))}
-            </>
-          )}
-        </SettingsList>
-      )}
-      {error && (
-        <StatusAlert status="danger" className="rounded-2xl p-3" action={actionBtn(t("重试", "Retry"), () => void reload())}>
-          {error}
-        </StatusAlert>
-      )}
-    </SettingsSection>
   );
 }

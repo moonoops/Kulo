@@ -46,7 +46,7 @@ const LITELLM_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const PURPOSE_MAP: Readonly<Record<string, P.ModelPurpose | "skip">> = {
-  embedding: "skip", rerank: "skip", moderation: "skip", video: "skip",
+  embedding: "embedding", rerank: "rerank", moderation: "skip", video: "skip",
   video_generation: "skip", ocr: "skip", search: "skip", completion: "skip",
   image: "image", image_generation: "image", speech: "tts", tts: "tts", audio_speech: "tts",
   transcription: "asr", asr: "asr", audio_transcription: "asr", realtime: "live", live: "live", chat: "chat", responses: "chat",
@@ -54,11 +54,58 @@ const PURPOSE_MAP: Readonly<Record<string, P.ModelPurpose | "skip">> = {
 
 const VALID_EFFORTS = new Set<string>(["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const ORDERED_EFFORTS: readonly P.BuiltinThinkingEffort[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const MODALITY_ORDER: readonly P.ModelModality[] = ["text", "image", "audio", "video", "pdf"];
+const RESELLER_PROVIDERS = new Set<string>(["openrouter", "azure", "amazon-bedrock", "google-vertex", "groq", "openai-codex"]);
+const PROVIDER_FAMILY: Readonly<Record<string, string>> = {
+  "moonshotai-cn": "moonshotai", moonshot: "moonshotai",
+  "minimax-cn": "minimax",
+  "zai-coding-plan": "zai", zhipuai: "zai", zhipu: "zai", "z-ai": "zai",
+  "alibaba-cn": "alibaba", qwen: "alibaba",
+};
+const FAMILY_MODEL_PREFIXES: ReadonlyArray<readonly [string, RegExp]> = [
+  ["openai", /^(?:gpt-|o[134](?:-|$)|chatgpt-|codex-)/],
+  ["anthropic", /^claude-/],
+  ["google", /^(?:gemini-|gemma-|imagen-|veo-|genie-)/],
+  ["xai", /^grok-/],
+  ["deepseek", /^deepseek-/],
+  ["moonshotai", /^(?:kimi-|moonshot-)/],
+  ["zai", /^glm-/],
+  ["minimax", /^(?:minimax-|abab|speech-\d)/],
+  ["alibaba", /^(?:qwen|qwq|qvq|wan)/],
+  ["mistral", /^(?:mistral-|ministral-|pixtral-|codestral-|magistral-|voxtral-|devstral-)/],
+];
 const OPEN_AI_LIKE_APIS = new Set<P.CustomProviderApi>(["openai-responses", "openai-codex-responses", "azure-openai-responses", "openai-completions", "mistral-conversations"]);
 const LITELLM_PREFIX_RE = /^(?:vertex_ai|gemini|anthropic|openai|deepseek|xai|moonshot|minimax|zhipu|zai|dashscope|groq|mistral|azure_ai|azure|bedrock_converse|bedrock)\//;
 const LITELLM_REGION_RE = /^(?:us|eu|ap|apac|au|ca|jp|uk|global|regional|eastus\d*|westus\d*|swedencentral|northcentralus|southcentralus|australiaeast|canadacentral|francecentral|japaneast|koreacentral|norwayeast|polandcentral|spaincentral|switzerlandnorth|uaenorth|uksouth)[./-]/i;
 const VERSION_DATE_STRIPS = [/@[a-z0-9._-]+$/, /-\d{4}-\d{2}-\d{2}$/, /-\d{8}$/, /-latest$/] as const;
-const CANDIDATE_STRIPS = [/@[a-z0-9._-]+$/, /-\d{4}-\d{2}-\d{2}$/, /-\d{8}$/, /-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/, /-latest$/, /-\d{3}$/, /-(?:preview|exp)(?:-\d{2}-\d{4}|-\d{4})?$/] as const;
+const CANDIDATE_STRIPS = [
+  /:(?:free|batch|extended|nitro|floor|online|thinking|exacto)$/,
+  /@[a-z0-9._-]+$/, /-\d{4}-\d{2}-\d{2}$/, /-\d{8}$/, /-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/,
+  /-latest$/, /-\d{3}$/, /-(?:preview|exp)(?:-\d{2}-\d{4}|-\d{4})?$/,
+] as const;
+
+const normFamily = (p: string) => PROVIDER_FAMILY[p] ?? p;
+const isCanonicalModelOwner = (providerId: string, bareId: string, canonicalModelId?: string): boolean => {
+  if (RESELLER_PROVIDERS.has(providerId)) return false;
+  const fam = normFamily(providerId);
+  if (canonicalModelId && canonicalModelId.includes("/")) {
+    return normFamily(canonicalModelId.slice(0, canonicalModelId.indexOf("/")).trim().toLowerCase()) === fam;
+  }
+  return FAMILY_MODEL_PREFIXES.some(([f, re]) => f === fam && re.test(bareId));
+};
+const providerModelPriority = (providerId: string, bareId: string, canonicalModelId?: string): number => {
+  if (isCanonicalModelOwner(providerId, bareId, canonicalModelId)) return 4;
+  if (providerId === "google-vertex" && FAMILY_MODEL_PREFIXES.some(([f, re]) => f === "google" && re.test(bareId))) return 3;
+  if (!RESELLER_PROVIDERS.has(providerId) || providerId === "openrouter") return 2;
+  return 1;
+};
+function mergeModalities(a?: readonly P.ModelModality[], b?: readonly P.ModelModality[]): P.ModelModality[] | undefined {
+  if (!a?.length && !b?.length) return undefined;
+  if (!a?.length) return [...b!];
+  if (!b?.length) return [...a];
+  const seen = new Set<P.ModelModality>([...a, ...b]);
+  return MODALITY_ORDER.filter((m) => seen.has(m));
+}
 
 const positiveInt = (v: unknown): number | undefined => {
   if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
@@ -95,6 +142,50 @@ function parseReasoningOptions(raw: unknown, enabled: boolean): Pick<ModelMetada
   });
 }
 
+function parseLiteLLMReasoningOptions(
+  item: Record<string, unknown>, enabled: boolean,
+): Pick<ModelMetadataEntry, "reasoningEfforts" | "reasoningToggle" | "reasoningAlwaysOn"> {
+  if (!enabled) return {};
+  const alwaysOnFlag = item.thinking_always_on === true;
+  const noneFlag = typeof item.supports_none_reasoning_effort === "boolean" ? item.supports_none_reasoning_effort : undefined;
+  if (Array.isArray(item.reasoning_effort_levels) && item.reasoning_effort_levels.length) {
+    const efforts: string[] = [];
+    for (const v of item.reasoning_effort_levels) {
+      const lo = typeof v === "string" ? v.trim().toLowerCase() : "";
+      if (VALID_EFFORTS.has(lo) && !efforts.includes(lo)) efforts.push(lo);
+    }
+    if (efforts.length) {
+      const reasoningToggle = !alwaysOnFlag && (efforts.includes("none") || efforts.includes("off") || noneFlag === true);
+      const reasoningAlwaysOn = alwaysOnFlag || (!reasoningToggle && noneFlag === false);
+      return compact({
+        reasoningEfforts: efforts,
+        reasoningToggle: reasoningToggle ? true : undefined,
+        reasoningAlwaysOn: reasoningAlwaysOn ? true : undefined,
+      });
+    }
+  }
+  const hasEffortHint = alwaysOnFlag || noneFlag !== undefined
+    || typeof item.supports_minimal_reasoning_effort === "boolean"
+    || typeof item.supports_low_reasoning_effort === "boolean"
+    || typeof item.supports_xhigh_reasoning_effort === "boolean"
+    || typeof item.supports_max_reasoning_effort === "boolean";
+  if (!hasEffortHint) return {};
+  const efforts: string[] = [];
+  if (noneFlag === true && !alwaysOnFlag) efforts.push("none");
+  if (item.supports_minimal_reasoning_effort === true) efforts.push("minimal");
+  if (item.supports_low_reasoning_effort !== false) efforts.push("low");
+  efforts.push("medium", "high");
+  if (item.supports_xhigh_reasoning_effort === true) efforts.push("xhigh");
+  if (item.supports_max_reasoning_effort === true) efforts.push("max");
+  const reasoningAlwaysOn = alwaysOnFlag || noneFlag === false;
+  const reasoningToggle = !reasoningAlwaysOn && noneFlag === true;
+  return compact({
+    reasoningEfforts: efforts,
+    reasoningToggle: reasoningToggle ? true : undefined,
+    reasoningAlwaysOn: reasoningAlwaysOn ? true : undefined,
+  });
+}
+
 export function normalizeModelIdCandidates(rawId: string): string[] {
   const trimmed = rawId.trim().toLowerCase();
   if (!trimmed) return [];
@@ -117,20 +208,29 @@ export function normalizeModelIdCandidates(rawId: string): string[] {
   return [...seen];
 }
 
-function mergeEntry(primary: ModelMetadataEntry | undefined, secondary: ModelMetadataEntry): ModelMetadataEntry {
+function mergeEntry(
+  primary: ModelMetadataEntry | undefined, secondary: ModelMetadataEntry, opts?: { unionModalities?: boolean },
+): ModelMetadataEntry {
   if (!primary) return { ...secondary };
   const contextWindow = primary.contextWindow ?? secondary.contextWindow;
   const rawMax = primary.maxTokens ?? secondary.maxTokens;
   const maxTokens = contextWindow && rawMax ? Math.min(rawMax, contextWindow) : rawMax;
   const pickArr = <T>(a?: T[], b?: T[]) => (a?.length ? [...a] : b?.length ? [...b] : undefined);
+  const inputModalities = opts?.unionModalities
+    ? mergeModalities(primary.inputModalities, secondary.inputModalities)
+    : pickArr(primary.inputModalities, secondary.inputModalities);
+  const reasoningAlwaysOn = primary.reasoningAlwaysOn ? true
+    : primary.reasoningToggle ? undefined
+    : secondary.reasoningAlwaysOn ? true : undefined;
+  const reasoningToggle = primary.reasoningToggle ? true
+    : primary.reasoningAlwaysOn ? undefined
+    : secondary.reasoningToggle ? true : undefined;
   return compact({
     name: primary.name || secondary.name || undefined, contextWindow, maxTokens,
-    inputModalities: pickArr(primary.inputModalities, secondary.inputModalities),
-    outputModalities: pickArr(primary.outputModalities, secondary.outputModalities),
+    inputModalities, outputModalities: pickArr(primary.outputModalities, secondary.outputModalities),
     reasoning: primary.reasoning ?? secondary.reasoning,
     reasoningEfforts: pickArr(primary.reasoningEfforts, secondary.reasoningEfforts),
-    reasoningToggle: primary.reasoningToggle || secondary.reasoningToggle ? true : undefined,
-    reasoningAlwaysOn: (primary.reasoningAlwaysOn ?? secondary.reasoningAlwaysOn) ? true : undefined,
+    reasoningToggle, reasoningAlwaysOn,
     webSearch: primary.webSearch || secondary.webSearch ? true : undefined,
     purpose: primary.purpose ?? secondary.purpose, source: primary.source,
   });
@@ -139,6 +239,7 @@ function mergeEntry(primary: ModelMetadataEntry | undefined, secondary: ModelMet
 function parseModelsDevCatalog(raw: unknown): CatalogBuckets {
   const providers: CatalogBuckets["providers"] = {};
   const models: CatalogBuckets["models"] = {};
+  const modelPriority = new Map<string, number>();
   if (!isRecord(raw)) return { providers, models };
   for (const [providerId, providerValue] of Object.entries(raw)) {
     if (!REGISTRY_PROVIDER_KEYS.has(providerId)) continue;
@@ -157,7 +258,7 @@ function parseModelsDevCatalog(raw: unknown): CatalogBuckets {
       const rawOutput = positiveInt(limit?.output);
       const maxTokens = contextWindow && rawOutput ? Math.min(rawOutput, contextWindow) : rawOutput;
       const mods = asRecord(item.modalities);
-      const inputModalities = sanitizeModalitiesList(mods?.input);
+      const inputModalities = sanitizeModalitiesList(mods?.input, { mapFileToPdf: true });
       const outputModalities = sanitizeModalitiesList(mods?.output);
       const inferred = P.inferModelPurpose(compact({ id, purpose: explicitPurpose, outputModalities }));
       const purpose = explicitPurpose && explicitPurpose !== "chat" ? explicitPurpose : inferred !== "chat" ? inferred : undefined;
@@ -176,8 +277,14 @@ function parseModelsDevCatalog(raw: unknown): CatalogBuckets {
       });
       bucket[id] = entry;
       const bare = id.includes("/") ? id.slice(id.indexOf("/") + 1) : id;
-      if (providerId !== "openrouter" || !models[bare]) {
-        models[bare] = providerId === "openrouter" ? mergeEntry(models[bare], entry) : mergeEntry(entry, models[bare] ?? entry);
+      const canonicalId = typeof item.canonical_model_id === "string" ? item.canonical_model_id : undefined;
+      const prio = providerModelPriority(providerId, bare, canonicalId);
+      const prevPrio = modelPriority.get(bare) ?? -1;
+      if (prio > prevPrio) {
+        models[bare] = mergeEntry(entry, models[bare] ?? entry);
+        modelPriority.set(bare, prio);
+      } else {
+        models[bare] = mergeEntry(models[bare], entry);
       }
     }
     if (Object.keys(bucket).length) providers[providerId] = bucket;
@@ -207,7 +314,8 @@ function mergeLiteLLMCatalog(base: CatalogBuckets, rawLiteLLM: unknown): Catalog
     const lowerKey = rawKey.trim().toLowerCase();
     const id = providerId === "openrouter" ? lowerKey.replace(/^openrouter\//, "") : lowerKey.replace(LITELLM_PREFIX_RE, "");
     if (!id || id.includes("*") || LITELLM_REGION_RE.test(id)) continue;
-    if ((providerId === "amazon-bedrock" || providerId === "azure") && /[/:.]/.test(id)) continue;
+    if (providerId === "azure" && /[/:]/.test(id)) continue;
+    if (providerId === "amazon-bedrock" && (id.includes("/") || (!base.providers[providerId]?.[id] && /[:.]/.test(id)))) continue;
     if ((/-(?:\d{4}-\d{2}-\d{2}|\d{8})$/.test(id) || /@\d{6,8}$/.test(id)) && !base.providers[providerId]?.[id]) {
       if (item.supports_web_search === true) noteSearch(providerId, id);
       continue;
@@ -216,28 +324,36 @@ function mergeLiteLLMCatalog(base: CatalogBuckets, rawLiteLLM: unknown): Catalog
     const rawOut = positiveInt(item.max_output_tokens) ?? positiveInt(item.max_tokens);
     const maxTokens = rawOut && contextWindow && rawOut === contextWindow && contextWindow >= 500_000
       ? undefined : rawOut && contextWindow ? Math.min(rawOut, contextWindow) : rawOut;
-    const mods: P.ModelModality[] = ["text"];
-    if (item.supports_vision === true) mods.push("image");
-    if (item.supports_audio_input === true) mods.push("audio");
-    if (item.supports_video_input === true) mods.push("video");
-    if (item.supports_pdf_input === true) mods.push("pdf");
+    const modSet = new Set<P.ModelModality>(sanitizeModalitiesList(item.supported_modalities, { mapFileToPdf: true }) ?? []);
+    if (item.supports_vision === true) modSet.add("image");
+    if (item.supports_audio_input === true) modSet.add("audio");
+    if (item.supports_video_input === true) modSet.add("video");
+    if (item.supports_pdf_input === true) modSet.add("pdf");
+    if (!Array.isArray(item.supported_modalities) && modSet.size > 0 && modePurpose !== "asr" && modePurpose !== "tts") modSet.add("text");
+    const inputModalities = modSet.size > 0 ? MODALITY_ORDER.filter((m) => modSet.has(m)) : undefined;
+    const rawOutMods = sanitizeModalitiesList(item.supported_output_modalities);
+    const outputModalities = modePurpose && modePurpose !== "chat" ? rawOutMods : undefined;
+    const reasoning = typeof item.supports_reasoning === "boolean" ? item.supports_reasoning : undefined;
+    const reasoningOpts = parseLiteLLMReasoningOptions(item, reasoning === true);
     const webSearch = item.supports_web_search === true ? true : undefined;
     if (webSearch) noteSearch(providerId, id);
     parsed.push({
       providerId, id,
       entry: compact({
-        contextWindow, maxTokens, inputModalities: mods.length > 1 ? mods : undefined,
-        reasoning: typeof item.supports_reasoning === "boolean" ? item.supports_reasoning : undefined,
+        contextWindow, maxTokens, inputModalities, outputModalities,
+        reasoning, ...reasoningOpts,
         webSearch, purpose: modePurpose && modePurpose !== "chat" ? modePurpose : undefined, source: "litellm" as const,
       }),
     });
   }
   for (const { providerId, id, entry } of parsed) {
     base.providers[providerId] ??= {};
-    base.providers[providerId]![id] = mergeEntry(base.providers[providerId]![id], entry);
+    base.providers[providerId]![id] = mergeEntry(base.providers[providerId]![id], entry, { unionModalities: true });
     const bare = id.includes("/") ? id.slice(id.indexOf("/") + 1) : id;
     if (providerId !== "openrouter" && providerId !== "amazon-bedrock" && providerId !== "azure") {
-      base.models[bare] = mergeEntry(base.models[bare], entry);
+      const existing = base.models[bare];
+      const union = !existing || isCanonicalModelOwner(providerId, bare);
+      base.models[bare] = mergeEntry(existing, entry, { unionModalities: union });
     }
   }
   for (const [pid, bucket] of Object.entries(base.providers)) {
@@ -246,6 +362,54 @@ function mergeLiteLLMCatalog(base: CatalogBuckets, rawLiteLLM: unknown): Catalog
   }
   for (const [id, e] of Object.entries(base.models)) if (!e.webSearch && globalSearch.has(stripVersionDate(id))) e.webSearch = true;
   return base;
+}
+
+function mergeBucketWithPrevious(
+  fresh: Record<string, ModelMetadataEntry> | undefined,
+  prev: Record<string, ModelMetadataEntry> | undefined,
+): Record<string, ModelMetadataEntry> {
+  const out: Record<string, ModelMetadataEntry> = { ...fresh };
+  for (const [id, prevEntry] of Object.entries(prev ?? {})) {
+    if (out[id]) out[id] = mergeEntry(out[id], prevEntry, { unionModalities: true });
+    else if (prevEntry.source === "litellm") out[id] = { ...prevEntry };
+  }
+  return out;
+}
+
+function mergeBucketWithLiteLLM(
+  cur: Record<string, ModelMetadataEntry> | undefined,
+  lite: Record<string, ModelMetadataEntry> | undefined,
+): Record<string, ModelMetadataEntry> {
+  const out: Record<string, ModelMetadataEntry> = { ...cur };
+  for (const [id, liteEntry] of Object.entries(lite ?? {})) {
+    const existing = out[id];
+    out[id] = !existing || existing.source === "litellm"
+      ? { ...liteEntry }
+      : mergeEntry(existing, liteEntry, { unionModalities: true });
+  }
+  return out;
+}
+
+export function overlayCatalogPreservingLiteLLM(
+  fresh: ModelMetadataCatalog, previous: ModelMetadataCatalog,
+): ModelMetadataCatalog {
+  const providers: ModelMetadataCatalog["providers"] = {};
+  for (const pid of new Set([...Object.keys(fresh.providers), ...Object.keys(previous.providers)])) {
+    const merged = mergeBucketWithPrevious(fresh.providers[pid], previous.providers[pid]);
+    if (Object.keys(merged).length) providers[pid] = merged;
+  }
+  return { version: 1, generatedAt: fresh.generatedAt, providers, models: mergeBucketWithPrevious(fresh.models, previous.models) };
+}
+
+export function overlayLiteLLMIntoCatalog(
+  current: ModelMetadataCatalog, lite: ModelMetadataCatalog, now: number,
+): ModelMetadataCatalog {
+  const providers: ModelMetadataCatalog["providers"] = {};
+  for (const pid of new Set([...Object.keys(current.providers), ...Object.keys(lite.providers)])) {
+    const merged = mergeBucketWithLiteLLM(current.providers[pid], lite.providers[pid]);
+    if (Object.keys(merged).length) providers[pid] = merged;
+  }
+  return { version: 1, generatedAt: now, providers, models: mergeBucketWithLiteLLM(current.models, lite.models) };
 }
 
 export function buildNormalizedCatalog(rawModelsDev: unknown, rawLiteLLM?: unknown, now = Date.now()): ModelMetadataCatalog {

@@ -145,7 +145,7 @@ export function createOrchestratorSections(options: {
       : "当前要求优先于已确认偏好。回答往事必须有当前对话、已确认记忆或用户原话支持。原话只作证据，助手发言只证明助手说过什么。据原话回答时，结尾另起一行照抄对应的完整[查看原话]链接。缺少所问细节时，用带问号的完整问题在同一范围补查一次，仍缺就明说并停止。严禁猜测、虚构来源或列举无关内容。";
     return [
       "## Long-Term Memory (Built-in)", evidence,
-      "kulo_history_search (scope personal/project), kulo_memory_recall (`after`/`before` `YYYY-MM-DD` and date-only scans). Verify dates, counts and corrections with kulo_history_read(ref). Never pass private data to Workers. kulo_memory_retain suggests facts only. Never claim pending_review is saved.",
+      "kulo_history_search (scope personal/project), kulo_memory_recall (`after`/`before` `YYYY-MM-DD` and date-only scans), kulo_memory_retain (concise facts only; no secrets/health). Verify dates, counts and corrections with kulo_history_read(ref). Never pass private data to Workers.",
     ].join("\n");
   });
 

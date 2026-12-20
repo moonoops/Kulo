@@ -388,6 +388,26 @@ export class ExternalClientAdminService {
     if (this.#receipts.size > 128) this.#receipts.delete(this.#receipts.keys().next().value!);
     return result;
   }
+  async renameClient(clientId: string, label: string, expectedRevision?: number, ctx: Context = BG) {
+    const id = reqClientId(clientId);
+    const clean = typeof label === "string" ? label.trim() : "";
+    if (!clean || clean.length > 120 || /[\x00-\x1f\x7f]/.test(clean)) adminErr(400, "请输入 1 至 120 字符的有效名称。");
+    const { view } = await this.#commitSettings(ctx, async (_tx, doc) => {
+      const clients = P.deriveConnectedExternalClients(doc.roles, doc.externalClients);
+      const existing = clients.find((c) => c.id === id);
+      if (!existing) adminErr(400, "外部客户端尚未连接。");
+      const now = Date.now();
+      const upsert = doc.externalClients?.[id] ? undefined : { [id]: { ...existing, label: clean, updatedAt: now } };
+      applySettingsBlockUpdate(doc, "roles", expectedRevision ?? doc.revisions.roles, doc.roles, {
+        externalAgents: true,
+        ...(upsert ? { upsertClients: upsert } : { clientPatches: { [id]: { label: clean, updatedAt: now } } }),
+        summaryOverride: `重命名外部客户端（${clean}）`,
+      });
+    });
+    const client = view.externalClients?.[id] ?? P.deriveConnectedExternalClients(view.blocks.roles.value, view.externalClients).find((c) => c.id === id);
+    if (!client) adminErr(400, "外部客户端尚未连接。");
+    return { settings: view, client };
+  }
   async removeClient(clientId: string, expectedRevision?: number, ctx: Context = BG) {
     const id = reqClientId(clientId);
     const { view } = await this.#commitSettings(ctx, async (tx, doc) => {

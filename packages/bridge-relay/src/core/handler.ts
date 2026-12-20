@@ -8,6 +8,8 @@ import {
   type BridgeRelayErrorCode,
   CHALLENGE_TTL_MS,
   DEFAULT_FORWARD_TIMEOUT_MS,
+  EDGE_CONTROL_CSP_HEADER,
+  EDGE_HSTS_HEADER,
   isBridgeRelayError,
   isValidRouteId,
   MAX_BRIDGE_BODY_BYTES,
@@ -105,6 +107,19 @@ const DEFAULT_RATE_LIMITS: Record<BridgeRateBucket, number> = {
 
 const ALLOWED_FORWARD_METHODS = new Set(["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"]);
 
+function secureJsonResponse(body: object, status = 200, retryAfterMs?: number): Response {
+  const headers: Record<string, string> = {
+    "cache-control": "no-store",
+    "strict-transport-security": EDGE_HSTS_HEADER,
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "content-security-policy": EDGE_CONTROL_CSP_HEADER,
+  };
+  if (retryAfterMs !== undefined) headers["retry-after"] = String(Math.ceil(retryAfterMs / 1000));
+  return Response.json(body, { status, headers });
+}
+
 function extractTunnelToken(request: Request): string | undefined {
   const explicit = request.headers.get(BRIDGE_TUNNEL_TOKEN_HEADER)?.trim();
   if (explicit) return explicit;
@@ -150,7 +165,7 @@ export function createBridgeRelayHandler(deps: BridgeRelayHandlerDeps): BridgeRe
       if (request.method !== "GET") throw new BridgeRelayError(405, "method_not_allowed");
       return {
         event: "healthz",
-        response: E.jsonResponse({ ok: true, ready: true, service: "kulo-bridge-relay" }),
+        response: secureJsonResponse({ ok: true, ready: true, service: "kulo-bridge-relay" }),
       };
     }
 
@@ -171,7 +186,7 @@ export function createBridgeRelayHandler(deps: BridgeRelayHandlerDeps): BridgeRe
       await deps.authStore.issueChallenge({ challenge, expiresAt, now: issued });
       return {
         event: "challenge",
-        response: E.jsonResponse({ challenge, expiresAt }),
+        response: secureJsonResponse({ challenge, expiresAt }),
       };
     }
 
@@ -225,7 +240,7 @@ export function createBridgeRelayHandler(deps: BridgeRelayHandlerDeps): BridgeRe
       );
       return {
         event: "register",
-        response: E.jsonResponse({ routeId: derivedRouteId, tunnelToken, expiresAt }),
+        response: secureJsonResponse({ routeId: derivedRouteId, tunnelToken, expiresAt }),
       };
     }
 
@@ -269,11 +284,15 @@ export function createBridgeRelayHandler(deps: BridgeRelayHandlerDeps): BridgeRe
         headers: sanitizeForwardHeaders(request.headers),
         body: reqBody,
       });
-      const resHeaders = sanitizeResponseHeaders(forwarded.headers);
+      const resHeaders = sanitizeResponseHeaders(forwarded.headers, {
+        subpath: parsed.subpath,
+        routeId: parsed.routeId,
+      });
+      const isNullBody = request.method === "HEAD" || forwarded.status === 204 || forwarded.status === 304 || forwarded.body.byteLength === 0;
       return {
         event: "forward",
         response: new Response(
-          request.method === "HEAD" ? null : E.toArrayBufferBytes(forwarded.body),
+          isNullBody ? null : E.toArrayBufferBytes(forwarded.body),
           { status: forwarded.status, headers: resHeaders },
         ),
       };
@@ -293,7 +312,7 @@ export function createBridgeRelayHandler(deps: BridgeRelayHandlerDeps): BridgeRe
     } catch (err) {
       const f = isBridgeRelayError(err) ? err : new BridgeRelayError(500, "internal_error");
       code = f.code;
-      response = E.jsonResponse(
+      response = secureJsonResponse(
         { ok: false, code, ...(f.retryAfterMs !== undefined ? { retryAfterMs: f.retryAfterMs } : {}) },
         f.status,
         f.retryAfterMs,

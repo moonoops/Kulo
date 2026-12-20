@@ -45,7 +45,7 @@ export function BackgroundModelSection({
     enabled: !initialView, connected, load: (signal) => backgroundModelApi.get({ signal }),
     pollMs: 2_000, poll: assistantBusy || pollActive || busyMode === "restart", assistantBusy,
     deps: [modelRevision, providersSignature, refreshToken],
-    fallbackError: t("加载后台处理模型失败", "Failed to load background processing model"),
+    fallbackError: t("加载后台模型失败", "Failed to load background model"),
   });
 
   const view = initialView ?? snap.snapshot;
@@ -88,7 +88,7 @@ export function BackgroundModelSection({
     } catch (cause) {
       const fb = restart
         ? t("启动托管模型失败", "Failed to start managed model")
-        : t("保存后台处理模型失败", "Failed to save background processing model");
+        : t("保存后台模型失败", "Failed to save background model");
       setActionError(formatRedactedError(cause, fb));
       if (restart) void snap.refresh();
     } finally { setBusyMode(null); }
@@ -100,8 +100,8 @@ export function BackgroundModelSection({
 
   return (
     <SettingsSection
-      title={t("后台处理模型", "Background processing model")}
-      status={((snap.loading && !view) || busy) ? <Spinner size="sm" aria-label={t("正在同步后台处理模型", "Syncing background processing model")} /> : undefined}
+      title={t("后台模型", "Background model")}
+      status={((snap.loading && !view) || busy) ? <Spinner size="sm" aria-label={t("正在同步后台模型", "Syncing background model")} /> : undefined}
     >
       <p className="text-sm text-muted">
         {t(
@@ -109,9 +109,9 @@ export function BackgroundModelSection({
           "Runs continuously in the background to triage notifications and handle background tasks, which may consume significant quota. Complex tasks automatically wake the main model, so a lower-cost or local model is recommended.",
         )}
       </p>
-      <SettingsList label={t("后台处理模型", "Background processing model")}>
+      <SettingsList label={t("后台模型", "Background model")}>
         <ProviderSelect
-          ariaLabel={t("后台处理供应商", "Background processing provider")}
+          ariaLabel={t("后台模型供应商", "Background model provider")}
           placeholder={snap.loading && !view ? t("加载中…", "Loading…") : t("跟随默认模型", "Follow default model")}
           value={selectValue} fallbackText={effectiveProv ? unavailableLabel : undefined}
           isDisabled={!connected || !view || loadingProviders || busy}
@@ -149,8 +149,8 @@ export function BackgroundModelSection({
         )}
         {!isLocal && (draftProviderId !== null || bg?.mode === "kulo-provider") && (
           <ModelComboBox
-            providerKey={effectiveProv} ariaLabel={t("后台处理模型", "Background processing model")}
-            triggerLabel={t("展开后台处理模型列表", "Open background processing model list")}
+            providerKey={effectiveProv} ariaLabel={t("后台模型", "Background model")}
+            triggerLabel={t("展开后台模型列表", "Open background model list")}
             models={models} selectedId={matchedModel?.id ?? null} activeId={activeModelId}
             placeholder={comboPlaceholder} layout="settings" isDisabled={!connected || saving || !selectedGroup || !models.length}
             onSelect={(id) => {

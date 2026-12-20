@@ -1,4 +1,4 @@
-import { useState, type Key, type ReactNode } from "react";
+import { useEffect, useRef, useState, type Key, type ReactNode } from "react";
 import { Button, Chip, ListBox, SearchField, Spinner } from "@heroui/react";
 import {
   defaultProtocolAdapterForModel, defaultVoicesForAdapter, getImageModelPreset, inferModelPurpose,
@@ -20,6 +20,7 @@ const NATIVE_SEARCH_APIS = new Set(["openai-responses", "azure-openai-responses"
 const IMAGE_FORMATS: readonly MediaOutputFormat[] = ["png", "jpeg", "webp", "gif", "svg"];
 const PURPOSES: ReadonlyArray<readonly [ModelPurpose, string]> = [
   ["chat", "Chat"], ["image", "Image"], ["tts", "TTS"], ["asr", "ASR"], ["live", "Live"],
+  ["embedding", "Embedding"], ["rerank", "Rerank"],
 ];
 const PURPOSE_OPTS = PURPOSES.map(([value, label]) => ({ value, label }));
 const ADAPTERS: Record<Exclude<ModelPurpose, "chat">, ReadonlyArray<readonly [ModelProtocolAdapter, string]>> = {
@@ -27,6 +28,8 @@ const ADAPTERS: Record<Exclude<ModelPurpose, "chat">, ReadonlyArray<readonly [Mo
   tts: [["openai-speech", "OpenAI Speech"], ["minimax-t2a", "MiniMax T2A"], ["gemini-tts", "Gemini TTS"], ["fish-tts", "Fish Audio TTS"]],
   asr: [["openai-asr", "OpenAI Transcriptions"]],
   live: [["openai-realtime", "OpenAI Realtime"], ["gemini-live", "Gemini Live"], ["vertex-live", "Vertex Live"]],
+  embedding: [["openai-embedding", "OpenAI Embeddings"], ["gemini-embedding", "Gemini Embeddings"], ["vertex-embedding", "Vertex AI Embeddings"]],
+  rerank: [["standard-rerank", "Standard Rerank (/rerank)"], ["dashscope-rerank", "DashScope Rerank"]],
 };
 
 export const toggleListItem = <T,>(list: readonly T[], value: T): T[] =>
@@ -67,9 +70,21 @@ function buildNonChat(
     ...(img ? { imageProfile: src?.imageProfile ?? img.profile } : {}), ...(imageDefaults ? { imageDefaults } : {}),
     ...(src?.customImageAdapter ? { customImageAdapter: src.customImageAdapter } : {}),
     outputModalities: src?.outputModalities?.length
-      ? [...src.outputModalities] : [purpose === "image" ? "image" : purpose === "asr" ? "text" : "audio"],
+      ? [...src.outputModalities] : [purpose === "image" ? "image" : (purpose === "asr" || purpose === "embedding" || purpose === "rerank") ? "text" : "audio"],
     ...(src?.name && src.name !== id ? { name: src.name } : {}),
   };
+}
+
+function thinkingLevelsFromCatalogItem(item: ProviderModelItem, api: CustomProviderApi): ThinkingLevelOption[] {
+  if (item.thinkingLevels?.length) return item.thinkingLevels.map((l) => ({ ...l }));
+  if (item.reasoning !== false && item.supportedThinkingLevels?.length) {
+    return item.supportedThinkingLevels.map((id) => {
+      const rawWire = id === "off" ? "off" : item.thinkingLevelMap?.[id as keyof NonNullable<ProviderModelItem["thinkingLevelMap"]>];
+      const value = typeof rawWire === "string" && rawWire.trim() ? rawWire.trim() : id;
+      return { id, label: id, value };
+    });
+  }
+  return getModelThinkingLevels(item, api);
 }
 
 export function modelConfigFromCatalog(
@@ -87,7 +102,7 @@ export function modelConfigFromCatalog(
     contextWindow: item.contextWindow || DEFAULT_MODEL_CONTEXT_WINDOW, maxTokens: item.maxTokens || DEFAULT_MODEL_MAX_TOKENS,
     reasoning, thinkingEnabled: item.thinkingEnabled ?? reasoning,
     ...(item.thinkingLevelMap ? { thinkingLevelMap: item.thinkingLevelMap } : {}),
-    thinkingLevels: getModelThinkingLevels(item, api),
+    thinkingLevels: thinkingLevelsFromCatalogItem(item, api),
     ...(opts?.officialSource !== false && item.nativeTools ? { nativeTools: { ...item.nativeTools } } : {}),
   };
 }
@@ -144,7 +159,8 @@ interface BasePaneProps {
   purposeFilter?: ModelPurposeFilter; onPurposeFilterChange?: (v: ModelPurposeFilter) => void;
 }
 interface ModelPolicyProps {
-  allowPurposeChange?: boolean; allowProtocolSelect?: boolean; officialSource?: boolean; presetId?: string;
+  allowPurposeChange?: boolean; allowProtocolSelect?: boolean; officialSource?: boolean;
+  presetId?: string; providerId?: string; baseUrl?: string;
 }
 
 function InlineAddField({ variant, rowClass, ariaLabel, placeholder, value, onChange, onAdd, disabled, maxLength }: {
@@ -258,13 +274,20 @@ function TogglePillRow<T extends string>({ label, items, active, isLocked, disab
 
 function ModelParametersDialog({
   model, availableModels, api, disabled, allowPurposeChange = true, allowProtocolSelect = false,
-  officialSource = true, presetId, onUpdate, onClose,
+  officialSource = true, presetId, providerId, baseUrl, onUpdate, onClose,
 }: ModelPolicyProps & {
   model: CustomModelConfig | undefined; availableModels: ProviderModelItem[]; api: CustomProviderApi;
   disabled: boolean; onUpdate: (id: string, patch: Partial<CustomModelConfig>) => void; onClose: () => void;
 }) {
   const { t } = useI18n();
   const [newVoice, setNewVoice] = useState("");
+  const [resetting, setResetting] = useState(false);
+  const resetGenRef = useRef(0);
+  useEffect(() => {
+    resetGenRef.current += 1;
+    setResetting(false);
+    return () => { resetGenRef.current += 1; };
+  }, [model?.id]);
   if (!model) return null;
 
   const patch = (p: Partial<CustomModelConfig>) => onUpdate(model.id, p);
@@ -281,14 +304,34 @@ function ModelParametersDialog({
   const imgFormats = baseImg?.formats?.length ? baseImg.formats : img?.profile.formats ?? ["png", "jpeg", "webp"];
   const supportsEdit = baseImg?.supportsEdit ?? true;
   const thinkingOn = model.thinkingEnabled ?? model.reasoning ?? true;
+  const thinkingAlwaysOn = (model.thinkingLevelMap ?? known?.thinkingLevelMap)?.off === null;
 
-  const resetChat = (clearNonChat: boolean) => {
-    const base = modelConfigFromCatalog({ ...(known ?? { id: model.id }), purpose: "chat" } as ProviderModelItem, api, { presetId, officialSource });
+  const applyChatReset = (source: ProviderModelItem | undefined, clearNonChat: boolean) => {
+    const base = modelConfigFromCatalog({ ...(source ?? { id: model.id }), purpose: "chat" } as ProviderModelItem, api, { presetId, officialSource });
     patch({
-      ...base, thinkingLevelMap: known?.thinkingLevelMap,
+      ...base, thinkingLevelMap: source?.thinkingLevelMap,
       ...(clearNonChat
         ? { protocolAdapter: undefined, voices: undefined, imageProfile: undefined, imageDefaults: undefined, customImageAdapter: undefined, outputModalities: ["text" as const] }
-        : { nativeTools: officialSource && known?.nativeTools ? { ...known.nativeTools } : undefined }),
+        : { nativeTools: officialSource && source?.nativeTools ? { ...source.nativeTools } : undefined }),
+    });
+  };
+  const resetChat = (clearNonChat: boolean) => {
+    if (known) return applyChatReset(known, clearNonChat);
+    const gen = ++resetGenRef.current;
+    const cleanUrl = baseUrl?.trim();
+    setResetting(true);
+    void kuloRest.resolveModelMetadata({
+      modelId: model.id, api,
+      ...(providerId ? { providerId } : {}),
+      ...(presetId ? { preset: presetId } : {}),
+      ...(cleanUrl ? { baseUrl: cleanUrl } : {}),
+    }).then((res) => {
+      if (gen !== resetGenRef.current) return;
+      applyChatReset(res?.model && res.model.metadataSource !== "default" ? res.model : undefined, clearNonChat);
+    }).catch(() => {
+      if (gen === resetGenRef.current) applyChatReset(undefined, clearNonChat);
+    }).finally(() => {
+      if (gen === resetGenRef.current) setResetting(false);
     });
   };
   const updateLevel = (id: string, p: Partial<ThinkingLevelOption>) =>
@@ -333,7 +376,7 @@ function ModelParametersDialog({
         <>
           <div className="flex items-center justify-between gap-3">
             <span className="text-sm font-semibold text-foreground">{t("模型参数", "Model parameters")}</span>
-            <Button size="sm" variant="ghost" isDisabled={disabled} onPress={() => resetChat(false)}>{t("重置参数", "Reset parameters")}</Button>
+            <Button size="sm" variant="ghost" isPending={resetting} isDisabled={disabled || resetting} onPress={() => resetChat(false)}>{t("重置参数", "Reset parameters")}</Button>
           </div>
           <TogglePillRow label={t("输入类型", "Input types")} active={modalities} disabled={disabled}
             items={MODALITIES.map((m) => ({ value: m.value, label: settingsBuiltinLabel(m.label) }))}
@@ -353,8 +396,11 @@ function ModelParametersDialog({
           </div>
           <ModelNativeToolsFields model={model} api={known?.api ?? api} disabled={disabled} officialSource={officialSource} presetId={presetId} onUpdate={onUpdate} />
           <SwitchRow layout="form" label={t("思考强度", "Thinking effort")} ariaLabel={mAria("思考强度", "Thinking effort")}
-            isSelected={thinkingOn} isDisabled={disabled}
-            onChange={(on) => patch({ ...(on ? { reasoning: true } : {}), thinkingEnabled: on, thinkingLevels: levels })} />
+            isSelected={thinkingOn} isDisabled={disabled || (thinkingAlwaysOn && thinkingOn)}
+            onChange={(on) => {
+              if (!on && thinkingAlwaysOn) return;
+              patch({ ...(on ? { reasoning: true } : {}), thinkingEnabled: on, thinkingLevels: levels });
+            }} />
           {thinkingOn && (
             <div className="flex flex-col gap-2">
               <div className="kulo-thinking-level-row px-1 text-xs font-medium text-muted" aria-hidden="true">
@@ -474,7 +520,8 @@ export function AddedModelsPane(props: BasePaneProps & ModelPolicyProps & {
       <ModelParametersDialog
         model={expandedModel} availableModels={availableModels} api={api} disabled={disabled}
         allowPurposeChange={props.allowPurposeChange} allowProtocolSelect={props.allowProtocolSelect}
-        officialSource={props.officialSource} presetId={props.presetId} onUpdate={onUpdate} onClose={() => onExpandedChange(null)}
+        officialSource={props.officialSource} presetId={props.presetId} providerId={props.providerId} baseUrl={props.baseUrl}
+        onUpdate={onUpdate} onClose={() => onExpandedChange(null)}
       />
     </>
   );

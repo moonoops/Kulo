@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { AssistantEntry, defineEntry, type ConversationId, type JsonObject } from "@earendil-works/pi-durable";
 import type { MemoryPreferencesView, ProjectRecord } from "@kulo/protocol";
-import { capturePreferences, capturePreferencesInTx, preferenceMarkdown, readPreferences, updatePreferences, validPreferenceIds } from "../packages/hub/src/memory-preferences.js";
+import { capturePreferences, preferenceMarkdown, readPreferences, updatePreferences, validPreferenceIds } from "../packages/hub/src/memory-preferences.js";
 import { BuiltinMemoryDoc, invalidateMovedSummary } from "../packages/hub/src/summary-source-doc.js";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
@@ -51,7 +51,7 @@ async function fixture() {
 }
 
 describe("P3 confirmed memory preferences", () => {
-  it("treats an agent's private retain as a proposal and never promotes a contradictory tool call", async () => {
+  it("saves private retain tool calls directly to built-in memory without queueing preference proposals", async () => {
     const calls: string[] = [];
     const f = await createHubFixture({ respond: req => {
       const results = req.messages.filter(m => m.role === "toolResult");
@@ -63,13 +63,15 @@ describe("P3 confirmed memory preferences", () => {
     const d = { harness: f.hub.harness, memory, redact: (t: string) => t };
     const t = await f.hub.createTopic("简报");
     await sendAndWait(f.hub, "我通常用英文读简报", { topicId: t.id });
-    expect(calls[0]).toContain("pending_review");
-    await expect.poll(() => readPreferences(d)).toMatchObject({ entries: [], proposals: [{ text: "简报用英文" }] });
+    expect(calls[0]).toContain("saved");
+    expect(calls[0]).not.toContain("pending_review");
+    expect(await memory.recallForTool({ bank: "private", caller: { role: "router", conversationId: "root" }, query: "简报用英文" }))
+      .toMatchObject([{ content: "简报用英文", scopeKind: "global" }]);
+    expect(await readPreferences(d)).toMatchObject({ entries: [], proposals: [] });
     const other = await f.hub.createTopic("消息");
     await sendAndWait(f.hub, "以后简报用中文", { topicId: other.id });
     await expect.poll(async () => (await readPreferences(d)).entries.map(x => x.text)).toEqual(["简报用中文"]);
     expect((await d.harness.snapshot(BuiltinMemoryDoc, BG))?.preferences?.proposals).toEqual([]);
-    expect(await memory.recallForTool({ bank: "private", caller: { role: "router", conversationId: "root" }, query: "简报用英文" })).toEqual([]);
   });
 
   it("masks legacy private hits even when plan revocation and physical cleanup fail", async () => {
@@ -117,34 +119,23 @@ describe("P3 confirmed memory preferences", () => {
     expect(await preferenceMarkdown(d, {})).not.toContain("简报用中文");
   });
 
-  it("keeps conflicting or sensitive values pending, rejects stale suggestions and deduplicates dismissals", async () => {
-    const { get, save, post, cid, d } = await fixture();
+  it("supersedes explicit updates in place, skips sensitive or tentative statements, and keeps preference ids for schedules", async () => {
+    const { get, save, cid, d } = await fixture();
     await save(cid, "以后简报用中文");
-    const once = await save(cid, "以后简报用英文");
+    await save(cid, "以后简报改用英文");
     const first = await get();
-    expect(first.proposals).toMatchObject([{ text: "简报用英文", current: "简报用中文" }]);
-    const reject = { action: "once", id: first.proposals[0]!.id, expectedRevision: first.revision };
-    expect((await post(reject)).status).toBe(200);
-    await capturePreferences(d, cid, [once]);
-    expect((await get()).proposals).toHaveLength(0);
-    await save(cid, "以后简报用英文");
-    const again = await get();
-    expect(again.proposals).toHaveLength(1);
-    expect((await post({ action: "dismiss", id: again.proposals[0]!.id, expectedRevision: again.revision })).status).toBe(200);
-    await save(cid, "以后简报用英文");
-    expect((await get()).proposals).toHaveLength(0);
-    await save(cid, "以后简报用日文");
-    const second = await get();
-    expect((await post({ action: "edit", id: second.entries[0]!.id, text: "简报用汉语", expectedRevision: second.revision })).status).toBe(200);
-    expect((await post({ action: "accept", id: second.proposals[0]!.id, expectedRevision: second.revision })).status).toBe(409);
+    expect(first.proposals).toEqual([]);
+    expect(first.entries).toMatchObject([{ text: "简报改用英文", version: 2, previous: [{ text: "简报用中文" }] }]);
+    expect(await preferenceMarkdown(d, {})).toContain("简报改用英文");
+    expect(await preferenceMarkdown(d, {})).not.toContain("简报用中文");
+    await save(cid, "以后可能简报用日文");
+    expect((await get()).entries).toMatchObject([{ text: "简报改用英文", version: 2 }]);
+    expect((await get()).proposals).toEqual([]);
     await save(cid, "记住我的收货地址在北区");
-    const last = await get();
-    expect(last.proposals).toHaveLength(1);
+    expect((await get()).proposals).toEqual([]);
     expect(await preferenceMarkdown(d, {})).not.toContain("北区");
-    expect((await post({ action: "accept", id: last.proposals[0]!.id, expectedRevision: last.revision })).status).toBe(200);
-    expect(await preferenceMarkdown(d, {}, "帮我总结这份邮件")).not.toContain("北区");
-    expect(await preferenceMarkdown(d, {}, "我的收货地址是什么")).toContain("北区");
-    expect(await preferenceMarkdown(d, {}, "每天定时发送简报")).toContain("preference_id=" + second.entries[0]!.id);
+    expect(await preferenceMarkdown(d, {}, "我的收货地址是什么")).not.toContain("北区");
+    expect(await preferenceMarkdown(d, {}, "每天定时发送简报")).toContain("preference_id=" + first.entries[0]!.id);
   });
 
   it("revokes the old quote immediately through the owner API and keeps the unrelated source", async () => {
@@ -223,20 +214,14 @@ describe("P3 confirmed memory preferences", () => {
     expect((await get()).entries).toEqual([]);
   });
 
-  it("never overwrites an edit with a delayed inference, nor reimports a disabled or cleared turn", async () => {
+  it("ignores non-explicit chat lines and never reimports a disabled or cleared turn", async () => {
     const { d, save, get, append, post, cid } = await fixture();
     const id = await append(cid, "日常邮件经常先列结论");
-    const extract = (revision: number) => d.harness.commit(tx => capturePreferencesInTx(tx, d, cid, [id], {
-      revision, records: [{ provenance: { entryId: id }, category: "fact", bucketId: "global", summary: "邮件先列结论",
-        evidenceLevel: "user_decision", status: "active" } as never],
-    }), BG);
+    await capturePreferences(d, cid, [id]);
+    expect(await get()).toMatchObject({ entries: [], proposals: [] });
     await save(cid, "以后简报用中文");
     const view = await get();
     await post({ id: view.entries[0]!.id, action: "edit", text: "简报用英文", expectedRevision: view.revision });
-    await extract(1);
-    expect((await get()).proposals).toHaveLength(0);
-    await extract((await d.harness.snapshot(BuiltinMemoryDoc, BG))!.preferences!.revision);
-    expect((await get()).proposals).toMatchObject([{ text: "邮件先列结论" }]);
     expect(await preferenceMarkdown(d, {})).not.toContain("先列结论");
     const off = await d.memory.setEnabled(false, (await d.memory.getStateView()).revision);
     const disabled = await save(cid, "以后叫我小明");

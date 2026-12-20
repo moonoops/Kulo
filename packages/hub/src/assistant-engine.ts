@@ -115,7 +115,6 @@ interface SorterOptions {
   onAnalyzed?: (events: readonly StoredAssistantEvent[]) => Promise<void>;
   onUnanalyzed?: (events: readonly StoredAssistantEvent[], rules: readonly P.AssistantWatchRule[]) => Promise<void>;
   getWatchConfig?: () => Promise<{ rules: P.AssistantWatchRule[]; quietHours?: P.AssistantQuietHours }>;
-  shouldSkipCloudModel?: () => Promise<boolean>; isCloudCapped?: () => boolean;
   coalesceWindowMs?: number; maxCoalesceMs?: number; maxCallsPerMinute?: number;
 }
 export const MAX_SORTER_PROMPT_EVENTS = 12;
@@ -255,7 +254,7 @@ export class AssistantSorter {
     const wEval = Pr.evaluateWatchRulesForEvents((await this.opt.getWatchConfig?.().catch(() => undefined))?.rules, events, now);
     const detIds = wEval.deterministicMatches.map((r) => r.id);
     this.#calls = this.#calls.filter((t) => now - t < 60_000);
-    const skip = detIds.length > 0 || this.#calls.length >= this.#maxPerMin || Boolean(await this.opt.shouldSkipCloudModel?.());
+    const skip = detIds.length > 0 || this.#calls.length >= this.#maxPerMin;
     let parsed: S.SorterParsedResult | undefined;
     if (!skip) {
       this.#calls.push(now);
@@ -263,7 +262,7 @@ export class AssistantSorter {
       parsed = await withTimeout(this.#ctrls, 18_000, (signal) => this.opt.ambientModel.completeZeroToolJson({
         systemPrompt: S.SORTER_SYSTEM_PROMPT,
         userContent: `${rp ? `${rp}\n` : ""}${sorterEventText(events)}`,
-        maxTokens: 400, signal, allowCloudFallback: !this.opt.isCloudCapped?.(),
+        maxTokens: 400, signal,
       })).then((raw) => S.parseSorterOutput(raw, sample, new Set(wEval.semanticCandidates.map((r) => r.id)))).catch(() => undefined);
     }
     const rulesOnly = !parsed;
@@ -310,7 +309,7 @@ interface CoordinatorHost {
   available?: import("./ongoing-plan.js").PlanAuthority;
   harness: Harness; ledger: AssistantLedger; ambientModel: AmbientModelService;
   agentName(): string; redact(t: string): string; envDisplayName(id: string): string | undefined;
-  isForegroundBusy(): boolean; canMutateState?(): boolean; shouldSkipCloudModel?(): Promise<boolean>; isCloudCapped?(): boolean;
+  isForegroundBusy(): boolean; canMutateState?(): boolean;
   createDetachedOrchestratorConversation(ctx: Context): Promise<{ id: ConversationId }>;
   onItemsChanged(rev: number, items: P.AssistantItemView[]): void;
   onTopicsChanged(topics: P.TopicSummary[]): void; onTopicContentChanged?(id: string): void;
@@ -486,9 +485,6 @@ export class AssistantCoordinator {
     if (input.decision) {
       dec = { action: input.decision.suggested === "verify" ? "wake_chat" : "upsert_card",
         kind: hasDet || d.urgency === "high" ? "alert" : "fyi", title: input.decision.title, summary: d.digest };
-    } else if (await h.shouldSkipCloudModel?.()) {
-      if (d.appId !== "home-assistant" && d.category !== "security" && !preIds.length) return;
-      dec = { action: "wake_chat", kind: "alert", title: d.appLabel, summary: d.digest };
     } else {
       const { items: recentDigests, truncated } = await h.ledger.recentDigests({ sinceMs: now - 8 * 3_600_000, limit: 60 });
       const userContent = S.buildCoordinatorPromptPayload(compact({
@@ -496,7 +492,7 @@ export class AssistantCoordinator {
         watchRulesPrompt: Pr.formatWatchRulesForPrompt(activeRules) || undefined, matchedRuleIds: preIds.length ? preIds : undefined,
       }));
       dec = await withTimeout(this.#ctrls, 25_000, (signal) => h.ambientModel.completeZeroToolJson({
-        systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900, signal, allowCloudFallback: !h.isCloudCapped?.(),
+        systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900, signal,
       })).then((raw) => S.parseCoordinatorDecision(raw, new Set(ruleById.keys())))
         .catch(() => S.fallbackCoordinatorDecision(d, { hasMatchedRule: preIds.length > 0 }));
     }

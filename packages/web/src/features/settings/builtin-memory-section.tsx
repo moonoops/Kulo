@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { BuiltinMemoryClearRequest as ClearReq, BuiltinMemoryEnabledRequest as EnabledReq, BuiltinMemoryStateView as State } from "@kulo/protocol";
+import type {
+  BuiltinMemoryClearRequest as ClearReq, BuiltinMemoryEnabledRequest as EnabledReq,
+  BuiltinMemoryStateView as State, KuloSettingsView, RawRagStateView,
+} from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError, rest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { createMiniEventBus, formatRedactedError, generateClientId, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { MemoryHistoryRow } from "./memory-history-row";
-import { MemoryPreferences } from "./memory-preferences";
+import { MemoryRawRagRow } from "./memory-rawrag-row";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { actionBtn, is409, statusChip } from "./settings-shared-utils";
 
@@ -37,8 +40,9 @@ const DEF: State = {
 };
 type LoadStatus = "ready" | "loading" | "error" | "forbidden";
 
-export function BuiltinMemorySection({ connected = true, initialState, onBusyChange }: {
-  connected?: boolean; initialState?: State; onBusyChange?: (busy: boolean) => void;
+export function BuiltinMemorySection({ connected = true, settings, initialState, initialRawRag, onBusyChange, onOpenModels }: {
+  connected?: boolean; settings?: KuloSettingsView | null; initialState?: State; initialRawRag?: RawRagStateView;
+  onBusyChange?: (busy: boolean) => void; onOpenModels?: () => void;
 }) {
   useI18n();
   const [state, setState] = useState<State>(() => initialState ?? DEF);
@@ -105,8 +109,8 @@ export function BuiltinMemorySection({ connected = true, initialState, onBusyCha
   const captureFocus = () => { focusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
   const clearLabel = t("清空内置记忆", "Clear built-in memory");
   const clearDesc = t(
-    "将永久清空个人与项目的内置记忆和个人偏好，原话引用会失效。依赖这些记忆的任务会暂停，独立计划和聊天记录保留。已发给第三方的副本不受影响。",
-    "Permanently clears built-in personal and project memories and preferences. Chat references will expire and dependent tasks will pause. Independent schedules and chat records stay. Copies already shared with third parties are unaffected.",
+    "将永久清空个人与项目的内置记忆，原话引用会失效。依赖这些记忆的任务会暂停，独立计划和聊天记录保留。已发给第三方的副本不受影响。",
+    "Permanently clears built-in personal and project memories. Chat references will expire and dependent tasks will pause. Independent schedules and chat records stay. Copies already shared with third parties are unaffected.",
   );
 
   const runClear = () => {
@@ -144,6 +148,15 @@ export function BuiltinMemorySection({ connected = true, initialState, onBusyCha
             }}
           />
           {active && connected && <MemoryHistoryRow key={"history-" + state.engineEpoch} disabled={locked} />}
+          {active && connected && (
+            <MemoryRawRagRow
+              key={"rawrag-" + state.engineEpoch}
+              disabled={locked}
+              settings={settings}
+              initialData={initialRawRag}
+              onOpenModels={onOpenModels}
+            />
+          )}
           <div className="kulo-settings-row kulo-settings-row--toggle">
             <span className="kulo-field-label text-sm font-normal text-foreground">{t("本地长期记忆", "Local long-term memory")}</span>
             <div className="justify-self-end">
@@ -180,13 +193,16 @@ export function BuiltinMemorySection({ connected = true, initialState, onBusyCha
   );
 }
 
-export function MemorySettingsPanel({ connected = true, initialState, onDirtyChange, onBusyChange }: {
-  connected?: boolean; initialState?: State; onDirtyChange?: (dirty: boolean) => void; onBusyChange?: (busy: boolean) => void;
+export function MemorySettingsPanel({ connected = true, settings, initialState, initialRawRag, onBusyChange, onOpenModels }: {
+  connected?: boolean; settings?: KuloSettingsView | null; initialState?: State; initialRawRag?: RawRagStateView;
+  onBusyChange?: (busy: boolean) => void; onOpenModels?: () => void;
 }) {
   return (
     <div className="kulo-settings-form gap-7">
-      <BuiltinMemorySection connected={connected} initialState={initialState} onBusyChange={onBusyChange} />
-      <MemoryPreferences connected={connected} onDirtyChange={onDirtyChange} />
+      <BuiltinMemorySection
+        connected={connected} settings={settings} initialState={initialState} initialRawRag={initialRawRag}
+        onBusyChange={onBusyChange} onOpenModels={onOpenModels}
+      />
     </div>
   );
 }

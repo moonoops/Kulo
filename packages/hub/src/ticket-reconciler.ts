@@ -30,7 +30,7 @@ import { formatConnectionRequestMessage, formatWorkerRelayMessage } from "./prom
 import { formatWorkerInitialPrompt } from "./prompts/external-agent.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import { RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
-import { applyCapDefer, type createWorkerTicketTask } from "./scheduler.js";
+import type { createWorkerTicketTask } from "./scheduler.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
 import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import * as S from "./state.js";
@@ -41,7 +41,6 @@ import { abortTicketConversations } from "./ticket-stop.js";
 import type { SteerTicketParams } from "./tools-router.js";
 import { sanitizeDiskFilename } from "./uploads.js";
 import { canUseUploadSource } from "./upload-access.js";
-import { computeCapDeferredDueAt, type KuloUsageCaps } from "./usage-caps.js";
 
 const BG = BACKGROUND_CONTEXT;
 const SETTLED_MEDIA = new Set(["completed", "failed", "stopped", "needs_user", "needs_reconciliation"]);
@@ -51,7 +50,6 @@ const canPark = (t: Readonly<P.TicketRecord> | undefined): t is Readonly<P.Ticke
   Boolean(t && S.isTicketUnfinished(t) && t.status !== "waiting" && t.status !== "blocked");
 
 type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "connectionManager" | "runtimeGates"> & {
-  usageCaps: KuloUsageCaps;
   ports: {
     watchdog: Pick<HubWatchdog, "untrack">;
     computer: Pick<HubComputerController, "buildTicketSessionCleanupTasks">;
@@ -86,12 +84,6 @@ export class TicketReconciler {
       const st = await tx.doc(S.KuloStateDoc), live = st.tickets[id];
       if (live) fn(live, st);
     }, ctx);
-  }
-
-  scheduledWakeDeferUntil(t: Readonly<P.TicketRecord>, now: number) {
-    if (!t.schedule || TD.missedScheduledWrite(t, now)) return null;
-    const s = this.d.usageCaps.isCappedFor("schedule");
-    return s.capped && s.resetAt != null ? computeCapDeferredDueAt(t, s.resetAt, now) : null;
   }
 
   queueWaitReconcile() {
@@ -379,16 +371,6 @@ export class TicketReconciler {
       });
       await runtimeGates.broadcastTickets(ctx);
       return;
-    }
-    if (!t.wakePending && t.schedule) {
-      const defer = this.scheduledWakeDeferUntil(t, now);
-      if (defer != null && defer > now) {
-        await this.#editTicket(ticketId, ctx, (live) => {
-          if (live.runEpoch === t.runEpoch && live.status === "waiting" && live.schedule) applyCapDefer(live, defer);
-        });
-        await runtimeGates.broadcastTickets(ctx);
-        return;
-      }
     }
     if (!this.#online(t)) {
       if (wr === "time") {

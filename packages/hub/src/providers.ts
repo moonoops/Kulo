@@ -388,6 +388,7 @@ export class KuloProviderManager {
       authSource: check?.source, credential: stored,
       modelIds: builtin && liveIds ? liveIds : configuredIds, configuredModelIds: configuredIds,
       supportsModelDiscovery: api ? supportsApiModelDiscovery(api) : Boolean(p.refreshModels),
+      lookupMetadata: (id: string, hints?: { preset?: string; api?: P.CustomProviderApi }) => this.metadataRegistry.lookup(id, hints),
       modelCatalogSource: (api === "google-vertex" && P.isOfficialVertexBaseUrl(p.baseUrl ?? "") ? "official-documentation"
         : builtin ? (liveIds ? "remote" : configuredIds.size ? "configured" : "preset") : "configured") as P.ProviderCatalogItem["modelCatalogSource"],
     }));
@@ -406,7 +407,10 @@ export class KuloProviderManager {
   #buildModelEnricher(presetMeta: PC.MainstreamProviderPreset | undefined, targetApi: P.CustomProviderApi, officialSource: boolean) {
     const presetById = new Map((presetMeta?.builtinId ? this.models.getModels(presetMeta.builtinId) : []).map((m) => [m.id.toLowerCase(), m]));
     const globalById = new Map<string, Model<Api>>();
-    for (const id of this.#builtinIds) {
+    const isAgg = (id: string) => id === "openrouter" || id === "github-copilot" || id === "amazon-bedrock" || id === "vercel-ai-gateway";
+    const sortedBuiltins = [...this.#builtinIds].sort((a, b) =>
+      (isAgg(a) ? 1 : 0) - (isAgg(b) ? 1 : 0) || (FEATURED_RANK.get(a) ?? 999) - (FEATURED_RANK.get(b) ?? 999));
+    for (const id of sortedBuiltins) {
       for (const m of this.models.getModels(id)) {
         const lo = m.id.toLowerCase();
         if (!globalById.has(lo)) globalById.set(lo, m);
@@ -414,6 +418,8 @@ export class KuloProviderManager {
         if (s > 0 && !globalById.has(lo.slice(s + 1))) globalById.set(lo.slice(s + 1), m);
       }
     }
+    const isExplicitMap = (map: P.ThinkingLevelMapConfig | undefined) =>
+      Boolean(map && (["low", "medium", "high"] as const).every((k) => Object.hasOwn(map, k)));
     return (raw: RawDiscoveredModel): P.ProviderModelItem => {
       const cands = MP.normalizeModelIdCandidates(raw.id);
       const match = cands.map((c) => presetById.get(c)).find(Boolean) ?? cands.map((c) => globalById.get(c)).find(Boolean);
@@ -445,11 +451,17 @@ export class KuloProviderManager {
       let supportedThinkingLevels: P.ThinkingEffort[] = ["off"];
       let thinkingLevels: P.ProviderModelItem["thinkingLevels"];
       if (reasoning) {
-        if (base && match?.api === api && (base.thinkingLevelMap || !reg?.reasoningEfforts?.length)) {
+        const useBaseThinking = Boolean(base && match?.api === api && (isExplicitMap(base.thinkingLevelMap) || !reg?.reasoningEfforts?.length));
+        if (useBaseThinking && base) {
           thinkingLevelMap = PC.sanitizeThinkingLevelMapForApi(base.thinkingLevelMap, api);
           const allowed = PC.allowedThinkingWireValuesForApi(api);
           supportedThinkingLevels = allowed ? base.supportedThinkingLevels.filter((l) => allowed.includes(l)) : [...base.supportedThinkingLevels];
           if (!supportedThinkingLevels.length) supportedThinkingLevels = ["medium", "high"];
+          thinkingLevels = supportedThinkingLevels.map((l) => {
+            const rawWire = l === "off" ? "off" : thinkingLevelMap?.[l as P.BuiltinThinkingEffort];
+            const value = typeof rawWire === "string" && rawWire.trim() ? rawWire.trim() : l;
+            return { id: l, label: l, value };
+          });
         } else if (reg) ({ thinkingLevelMap, supportedThinkingLevels, thinkingLevels } = MP.buildThinkingConfigFromRegistry(api, reg));
         else supportedThinkingLevels = PC.GOOGLE_APIS.has(api) ? ["off", "low", "medium", "high"] : ["off", "low", "medium", "high", "xhigh"];
       }
@@ -562,7 +574,7 @@ export class KuloProviderManager {
     const protocolAdapter = model.protocolAdapter ?? P.defaultProtocolAdapterForModel(P.inferModelPurpose(model), cleanId, src.api, src.preset);
     return compact({
       providerId, modelId: cleanId, baseUrl: src.baseUrl, api: src.api,
-      preset: src.preset, vertexProject: src.vertexProject, vertexLocation: src.vertexLocation,
+      preset: src.preset, authMode: src.authMode, vertexProject: src.vertexProject, vertexLocation: src.vertexLocation,
       model, protocolAdapter, voices: model.voices?.length ? [...model.voices] : P.defaultVoicesForAdapter(protocolAdapter, cleanId),
       apiKey: await this.resolveServiceApiKey(providerId, cleanId, src.baseUrl),
     });

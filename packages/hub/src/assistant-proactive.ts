@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  AgentDoc, AssistantEntry, InboxDoc, LiveDoc, type Conversation, type ConversationHandle, type ConversationId,
-  type EntryId, type EntryRecord, type Harness, type JsonObject, type ModelRef, type SubmissionId, type Tx,
+  AssistantEntry, InboxDoc, LiveDoc, type Conversation, type ConversationHandle, type ConversationId,
+  type EntryId, type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
 import {
   escapeUntrustedText, isAssistantDecisionItem, isMainBrainProviderId, MAX_ASSISTANT_WATCH_RULES,
@@ -289,7 +289,6 @@ export interface ProactiveWakeHost {
   available?: import("./ongoing-plan.js").PlanAuthority;
   harness: Harness; redact(t: string): string; agentName(): string;
   canMutateState(): boolean; isVoiceCallActive(): boolean;
-  shouldSkipCloudWake(target?: ModelRef | null, usesExternalAgent?: boolean): Promise<boolean>;
   queueChat<T>(topicId: string, fn: () => Promise<T>): Promise<T>;
   resolveWatchedTopic(topicId: string, ctx: Context): Promise<{ topicId: string; conversation: Conversation }>;
   resumeIfNotRecovering(): void; onItemsChanged(rev: number, items: AssistantItemView[]): void;
@@ -510,20 +509,13 @@ export class AssistantProactiveWakeService {
     }
 
     const cooled = !input.isCritical && !hasRule && priorSit?.lastWokenAt !== undefined && now - priorSit.lastWokenAt < cooldownMs;
-    const early = cooled || isDup ? "suppress" : h.isVoiceCallActive() ? "voice" : await h.shouldSkipCloudWake();
+    const early = cooled || isDup ? "suppress" : h.isVoiceCallActive() ? "voice" : undefined;
     if (early) {
-      const cardOnly = early === true;
-      const saved = await this.#cardOnly(input, cardOnly || (early === "voice" && input.isCritical), cardOnly ? now : undefined, validatePriv, candTopic);
+      const saved = await this.#cardOnly(input, early === "voice" && input.isCritical, undefined, validatePriv, candTopic);
       if (early === "suppress") return { status: isDup ? "deduplicated" : "cooled_down" };
       if (typeof saved === "string") return { status: saved };
-      if (early === "voice") {
-        if (input.isCritical && saved) this.#notifyCard(notif, candTopic);
-        return { status: "deferred_by_voice" };
-      }
-      if (!saved) return { status: "dismissed" };
-      this.#recordRecent(input, now);
-      this.#notifyCard(notif, candTopic);
-      return { status: "fallback_notified", topicId: candTopic, reason: "usage_capped" };
+      if (input.isCritical && saved) this.#notifyCard(notif, candTopic);
+      return { status: "deferred_by_voice" };
     }
 
     type Attempt = ExecuteProactiveWakeOutcome | { status: "fallback_root" };
@@ -575,11 +567,6 @@ export class AssistantProactiveWakeService {
           const itemsChanged = updateWakeCard(doc, input, ts, ts, reqTopic);
           if (ruleIds.length) recordWatchRulesTriggeredInDoc(doc, ruleIds, ts, sitId);
           if (paused || failedInbox) return { kind: "fallback" as const, reason: paused ? "chat_paused" : "failed_inbox_kept", itemsChanged };
-          // The target can change while this wake waits behind an active conversation.
-          const target = (await tx.doc(AgentDoc, watched.conversation.id)).model;
-          const assistant = await resolveConversationAssistant(tx, convId);
-          const blocked = await h.shouldSkipCloudWake(target ?? null, Boolean(assistant.mainBrain));
-          if (blocked) return { kind: "fallback" as const, reason: "usage_capped", itemsChanged };
           const entryData = compact({
             eventKind: "assistant_proactive_wake" as const, wakeId, situationId: sitId,
             wakeUrgency: (input.isCritical ? "critical" : "high") as "critical" | "high",

@@ -121,7 +121,7 @@ export type TicketEnvBinding =
   | "project" | "workspace_dir" | "topic_target" | "message_target" | "message_named"
   | "agent_bound" | "sender_local" | "hub_local" | "pool_fallback";
 export type DispatchTargetScope = "hub_local" | "sender_device";
-export type TicketQuotaPauseKind = "provider_quota" | "external_quota" | "rate_limit_exhausted" | "usage_cap";
+export type TicketQuotaPauseKind = "provider_quota" | "external_quota" | "rate_limit_exhausted";
 export type TicketRunHealthStuckKind = "doom_loop" | "judge_stuck";
 
 export interface WorkerReportRecord {
@@ -256,19 +256,3 @@ export function applyTicketBoardDelta(current: TicketCardView[], delta: TicketBo
   while (next < updated.length) result.push(updated[next++]!);
   return result;
 }
-
-// --- Background Usage Caps ---
-
-export type UsageCapsScope = "all_background" | "schedules_only" | "assistant_only";
-export type UsageCapReason = "daily_tokens" | "weekly_tokens" | "daily_cost" | "weekly_cost";
-export interface UsageCapsConfig {
-  enabled: boolean; dailyTokenLimit: number | null; weeklyTokenLimit: number | null;
-  dailyCostUsdLimit: number | null; weeklyCostUsdLimit: number | null; scope: UsageCapsScope;
-}
-export interface UsageBucketTotals { inputTokens: number; outputTokens: number; totalTokens: number; costUsd: number; calls: number }
-export interface UsageCapsSnapshot {
-  revision: number; config: UsageCapsConfig; todayKey: string; weekKey: string;
-  today: UsageBucketTotals; week: UsageBucketTotals; capped: boolean; capReason?: UsageCapReason;
-  resetAt: number | null; updatedAt: number;
-}
-export interface UsageCapsUpdateInput { expectedRevision: number; config: UsageCapsConfig }

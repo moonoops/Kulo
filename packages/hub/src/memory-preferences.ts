@@ -13,14 +13,14 @@ import { asRecord, compact } from "./core/validation.js";
 import { isSafeMemoryText, plainJson } from "./memory-helpers.js";
 import { historyQuery } from "./history-relevance.js";
 import { hasAppleHealthPrivateMarkers } from "./living-summary.js";
-import { isTemporaryRequest, preferenceInstruction, preferenceSubject, tidyPreference as tidy } from "./memory-preference-language.js";
+import { preferenceInstruction, preferenceSubject, tidyPreference as tidy } from "./memory-preference-language.js";
 import type { PreferenceRecord, PreferenceSource, PreferenceState, PreferenceVersion } from "./memory-preferences-state.js";
 import { findMatchingForgottenTerm, normalizeForgetTerm, PersonalityDoc } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { KuloStateDoc, isOrchestratorConversation, resolveActiveRootConversationId } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
-import { isSuspiciousMemoryInstruction, type WorkingMemoryRecord } from "./working-memory.js";
+import { isSuspiciousMemoryInstruction } from "./working-memory.js";
 
 export { preferenceInstruction };
 
@@ -177,9 +177,9 @@ function add(p: PreferenceState, key: string, text: string, source: PreferenceSo
   p.entries.push({ id: randomUUID(), key, text, sources: [source], version: 1, previous: [], updatedAt: Date.now() });
 }
 
-function propose(c: Current, a: Access, source: PreferenceSource, text: string, explicit: boolean) {
-  if (!explicit && isTemporaryRequest(text)) return;
+function recordExplicitPreference(c: Current, a: Access, source: PreferenceSource, text: string) {
   if (!safe(text, a.redact) || c.forgotten(text, source.cid) || [...text].length < 2 || [...text].length > 120) return;
+  if (sensitive.test(text) || /可能|也许|考虑|或许|好像|maybe|perhaps/i.test(text)) return;
   c.doc.preferences ??= newState();
   const p = c.doc.preferences;
   const canonical = preferenceKey(text, source.grant);
@@ -187,15 +187,14 @@ function propose(c: Current, a: Access, source: PreferenceSource, text: string, 
   const key = existing?.key ?? canonical;
   const seen = (s: PreferenceSource) => s.cid === source.cid && s.entry === source.entry;
   if (p.dismissed[hash("once", source.cid, source.entry)] || p.dismissed[hash(key, text, existing?.version ?? 0)]) return;
-  if (p.entries.some(e => e.sources.some(seen) || e.previous.some(v => v.sources.some(seen))) || p.proposals.some(e => seen(e.source))) return;
+  if (p.entries.some(e => e.sources.some(seen) || e.previous.some(v => v.sources.some(seen)))) return;
   if (existing?.text === text) {
-    if (!explicit) return;
     existing.sources.push(source);
-  } else if (explicit && !existing && !sensitive.test(text) && !/可能|也许|考虑|或许|好像|改成|改为|改用|maybe|perhaps/i.test(text)) {
-    add(p, key, text, source);
+  } else if (existing) {
+    replace(p, existing, text, [source], false);
+    c.doc.summaryRevision = (c.doc.summaryRevision ?? 0) + 1;
   } else {
-    if (p.dismissed[hash(key, text)] || p.proposals.some(e => e.key === key && e.text === text) || p.proposals.length >= 100) return;
-    p.proposals.push({ id: randomUUID(), key, text, source, baseVersion: existing?.version ?? 0 });
+    add(p, key, text, source);
   }
   p.revision++;
 }
@@ -203,12 +202,9 @@ function propose(c: Current, a: Access, source: PreferenceSource, text: string, 
 /** Read committed input, never the rendered prompt or the model's description of the user. */
 export async function capturePreferencesInTx(
   tx: Tx, access: Access, cid: number, entries?: readonly number[],
-  extraction?: { revision: number; records: readonly WorkingMemoryRecord[] },
-  hint?: ToolSuggestion,
 ) {
   const c = await context(tx), origin = c.topic(cid);
   if (!origin || !usable(c, access, origin.grant) || !c.doc.autoSummaryFloors) return;
-  if (extraction && extraction.revision !== (c.doc.preferences?.revision ?? 0)) return;
   const floor = Math.max(c.doc.historyFloors?.[String(cid)] ?? 0, c.doc.autoSummaryFloors[String(cid)] ?? 0);
   const ids = entries?.filter(n => n > floor && Number.isSafeInteger(n));
   if (ids && !ids.length) return;
@@ -228,48 +224,12 @@ export async function capturePreferencesInTx(
     const at = asRecord(first.data)?.createdAt ?? first.model?.[0]?.timestamp;
     const source = { cid, entry, grant: origin.grant, at: typeof at === "number" ? at : Date.now() };
     const instruction = preferenceInstruction(raw);
-    if (instruction) propose(c, access, source, instruction, true);
-    else if ((extraction || hint) && !isTemporaryRequest(raw)) {
-      const consent = c.doc.historyConsent, grant = consent?.grants[cid];
-      if (!consent || consent.disabled || consent.pausedAt || grant && (entry <= grant.through
-        || grant.gaps?.some(([from, to]) => entry > from && entry <= to))) continue;
-      if (hint && hint.entry === entry && hint.revision === c.revision()) propose(c, access, source, hint.text, false);
-      const suggestion = extraction?.records.find(e => e.provenance.entryId === entry && e.evidenceLevel === "user_decision"
-        && e.status === "active" && e.category !== "commitment" && (e.bucketId === "global" || e.category === "decision" || origin.grant));
-      if (suggestion) propose(c, access, source, tidy(suggestion.summary), false);
-    }
+    if (instruction) recordExplicitPreference(c, access, source, instruction);
   }
 }
 
-interface ToolSuggestion { revision: string; entry: number; text: string }
-// Tool arguments have no authority. Keep at most one uncommitted suggestion per conversation
-// until the whole turn can be checked for private material and the original source re-read.
-const inFlight = new WeakMap<Access["memory"], Map<number, ToolSuggestion>>();
-export async function suggestFromTool(d: PreferenceAccess, conversation: string | number, content: string) {
-  if (!safe(content, d.redact) || [...content].length > 120 || [...content].length < 2) throw invalid();
-  const candidate = await d.harness.commit(async tx => {
-    const cid = conversation === "root" ? Number(resolveActiveRootConversationId(await tx.doc(KuloStateDoc))) : Number(conversation);
-    const c = await context(tx), origin = c.topic(cid);
-    if (!origin || !usable(c, d, origin.grant) || origin.topic.archived || c.forgotten(content, cid)) return;
-    const page = await tx.scanEntries({ conversationId: cid as ConversationId, order: "descending" }, 128);
-    const rows = [...page.items].reverse(), turn = transcriptPrivacyTurns(rows).at(-1);
-    if (!turn || turn.private || rows.slice(turn.from).some(restricted) || isNonToolCallAssistantEntry(rows[turn.to - 1]!)) return;
-    const first = rows[turn.from]!;
-    if (!sourceText(c, d, first, origin.grant)) return;
-    return { cid, entry: Number(first.id), revision: c.revision(), text: tidy(content) };
-  }, BG);
-  if (!candidate) throw conflict();
-  const map = inFlight.get(d.memory) ?? new Map<number, ToolSuggestion>();
-  inFlight.set(d.memory, map);
-  map.set(candidate.cid, candidate);
-  if (map.size > 128) map.delete(map.keys().next().value!);
-}
-
 export async function capturePreferences(d: PreferenceAccess, cid: number, ids?: readonly number[]) {
-  const map = inFlight.get(d.memory), hint = map?.get(cid);
-  map?.delete(cid);
-  if (d.memory.isEffectiveActive()) await d.harness.commit(tx => capturePreferencesInTx(tx, d, cid, ids, undefined, hint), BG);
-  return !!hint && (!ids || ids.includes(hint.entry));
+  if (d.memory.isEffectiveActive()) await d.harness.commit(tx => capturePreferencesInTx(tx, d, cid, ids), BG);
 }
 
 function relevance(text: string, terms: string[]) {

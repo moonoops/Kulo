@@ -194,15 +194,20 @@ describe("VoiceCall UI", () => {
     });
 
     const video = { camera: true, screen: true, busy: false };
-    it("lets the user cancel a pending camera without indicating an active share", () => {
+    it("lets the user cancel a pending camera without indicating an active share or losing camera icon identity", () => {
       for (const state of ["connecting", "listening"] as const) {
         const html = renderPanel({ state, video: { ...video, pending: "camera", busy: true } });
         expect(html).toContain(state === "connecting" ? "正在连接视频通话" : "正在开启摄像头");
         expect(html).not.toMatch(/<video|正在共享摄像头/);
-        const cancel = controlsIn(html)!.match(/<button\b[^>]*aria-label="取消开启摄像头"[^>]*>/)?.[0];
+        const cancel = controlsIn(html)!.match(/<button\b[^>]*aria-label="取消开启摄像头"[^>]*>[\s\S]*?<\/button>/)?.[0];
         expect(cancel).toBeDefined();
-        expect(cancel).not.toMatch(/disabled=""|data-pending="true"/);
+        expect(cancel).toContain('data-requesting="true"');
+        expect(cancel).toContain("kulo-voice-call-pending-ring");
+        expect(cancel).toContain(KULO_ICONS.video);
+        expect(cancel).not.toContain(KULO_ICONS.close);
+        expect(cancel).not.toMatch(/disabled=""|data-pending="true"|aria-pressed="true"/);
       }
+      expect(renderPanel({ state: "listening", video: { ...video, pending: "screen", busy: true } })).toContain("正在开启共享屏幕");
     });
     it("names the active and alternative video actions in English", () => {
       const previous = getLanguage();
@@ -248,6 +253,8 @@ describe("VoiceCall UI", () => {
       expect(html).toContain(sharing);
       expect(controlsIn(html)).toContain(`aria-label="${stop}" aria-pressed="true"`);
       expect(controlsIn(html)).toContain(`aria-label="${other}" aria-pressed="false"`);
+      expect(controlsIn(html)).toContain(KULO_ICONS[source === "camera" ? "video" : "screen-share"]);
+      expect(controlsIn(html)).not.toContain(KULO_ICONS.stop);
       expect(renderPanel({ state: "ended", video: active })).not.toMatch(/<video|共享|摄像头/);
 
       const call: ActiveVoiceCall = { ...baseCall, video: active, minimized: true };
@@ -288,7 +295,10 @@ describe("VoiceCall UI", () => {
         permissionRequired: "microphone" })).toContain('aria-label="检查麦克风权限"');
       expect(renderPanel({ state: "ended" },
         true).match(/<button\b[^>]*aria-label="重新通话"[^>]*>/)?.[0]).toContain('disabled=""');
-      expect(renderPanel({ state: "connecting", startedAt: undefined })).toContain(">00:00");
+      const dialing = renderPanel({ state: "connecting", startedAt: undefined });
+      expect(dialing).not.toContain('role="timer"');
+      expect(dialing).not.toContain(`title="${baseCall.target.title}"`);
+      expect(renderPanel({ state: "listening", startedAt: 1_190_000 })).toContain(">00:00");
       expect(voiceCallStatus({ state: "reconnecting", muted: true })).toBe("正在重连");
       expect(render(<VoiceCallPanel call={null} {...handlers()} />)).toBe("");
     });

@@ -31,7 +31,7 @@ interface ShellState {
   runtime?: NodeService<RuntimeReady>; devServer?: NodeService<string>; dev?: cfg.DevelopmentMode;
   watcher?: fs.FSWatcher; origin?: string; csp?: string; token?: string; conn?: DesktopFileConnection;
   failure?: Error; recovery?: RecoveryManager; attempt?: Awaited<ReturnType<RecoveryManager["prepareLaunch"]>>;
-  recoveryFor?: string; requestId: string; transition: Promise<void>;
+  recoveryFor?: string; rolledBackFrom?: string; requestId: string; transition: Promise<void>;
   quitting: boolean; booting: boolean; ready: boolean; dialog: boolean; attached: boolean;
 }
 
@@ -192,7 +192,13 @@ function createWindow(): BrowserWindow {
   configureDesktopUiFailureHandler({
     contents: wc, rendererOrigin: () => st.origin, isBooting: () => st.booting, isQuitting: () => st.quitting,
     failStartup: (e) => { st.failure = e; bootIntentQueue.clear(); uiReady.cancel(e); },
-    recover, checkFailed: () => log("界面状态检查未完成。"),
+    reload: () => {
+      const target = liveWin();
+      if (!target || !st.origin || target.isDestroyed()) throw new Error("窗口不可用。");
+      closeCtrl.clearPendingReload();
+      return target.loadURL(st.origin);
+    },
+    recover, checkFailed: () => log("界面状态检查未完成。"), onErrorLog: log,
   });
   wc.setWindowOpenHandler(({ url }) => { void openExternal(url); return { action: "deny" }; });
   wc.on("will-navigate", (e, url) => { if (!trusted(url)) { e.preventDefault(); void openExternal(url); } });
@@ -394,7 +400,20 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
     },
   })) return;
   flushPendingBootIntent();
-  log(`${appName} 已启动（${status.mode}）。`);
+  const rolledFrom = st.rolledBackFrom;
+  const rolledBack = Boolean(st.attempt?.recovered || rolledFrom);
+  st.rolledBackFrom = undefined;
+  const verTag = st.attempt ? `，版本 ${st.attempt.releaseId}${rolledBack ? "（已自动回退）" : ""}` : "";
+  log(`${appName} 已启动（${status.mode}${verTag}）。`);
+  if (rolledBack && !mode && Notification.isSupported()) {
+    const body = locale() === "en"
+      ? "An error occurred in the previous version, so Kulo temporarily fell back to an earlier version. Check desktop.log for details."
+      : `${rolledFrom ? `版本 ${rolledFrom} ` : "当前版本"}发生异常，已自动回退到上一可用版本，详情请查看桌面日志。`;
+    const n = new Notification({ title: appName, body });
+    activeNotifs.add(n);
+    const drop = () => activeNotifs.delete(n);
+    n.on("click", () => { drop(); focusWindow(); }); n.on("close", drop); n.show();
+  }
 }
 
 async function recover(message: string) {
@@ -417,7 +436,12 @@ async function recordFailed(error: unknown) {
   const failed = st.attempt; await stopServices(false);
   if (!failed || !st.recovery) return false;
   st.attempt = undefined;
-  return (await st.recovery.markFailed(failed.attemptId, error)) !== null;
+  const next = await st.recovery.markFailed(failed.attemptId, error);
+  if (next) st.rolledBackFrom = failed.releaseId;
+  log(next
+    ? `版本 ${failed.releaseId} 异常（${errMsg(error)}），已回退到 ${next.id}。`
+    : `版本 ${failed.releaseId} 异常（${errMsg(error)}），无可用回退版本。`);
+  return next !== null;
 }
 function requestStart(mode: cfg.DevelopmentMode | undefined, failure?: { attemptId: string; error: Error }) {
   st.transition = st.transition.then(async () => {
@@ -430,7 +454,7 @@ function requestStart(mode: cfg.DevelopmentMode | undefined, failure?: { attempt
         catch (e) { st.booting = false; bootIntentQueue.clear(); if (mode || !await recordFailed(e) || i === 2) throw e; }
       }
     } catch (e) {
-      st.booting = false; bootIntentQueue.clear();
+      st.booting = false; st.rolledBackFrom = undefined; bootIntentQueue.clear();
       await stopServices().catch((c: unknown) => log(errMsg(c, "后台关闭失败。")));
       log(errMsg(e, "Kulo 启动失败。")); flushLog();
       if (!st.quitting) await showRecoveryDialog();

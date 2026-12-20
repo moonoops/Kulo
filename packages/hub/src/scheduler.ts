@@ -43,7 +43,6 @@ export interface WorkerTicketTaskDependencies {
   isTicketRunnable?: (ticket: RO, state: Readonly<S.KuloDurableState>) => boolean;
   onTicketWaiting?: (ticketId: string, reason: P.TicketWait["reason"]) => void;
   resumeWaitingTicket?: (ticketId: string, context: Context) => Promise<unknown>;
-  scheduledWakeDeferUntil?: (ticket: RO, now: number) => number | null;
   prepareTicketRelease?: TAsync<{ cleanupPending: boolean }>;
   redact?: (text: string) => string; ticketAgentBlock?: (ticket: RO) => string | undefined;
   getProjectMeta?: (projectId: string, context: Context) => Promise<{ id: string; name: string; workspaceDir: string } | undefined>;
@@ -117,12 +116,6 @@ function normalizeDeps(init: WorkerTicketTaskInit): WorkerTicketTaskDependencies
   };
 }
 
-export function applyCapDefer(t: P.TicketRecord, capDefer: number, now = Date.now()) {
-  t.schedule!.nextRunAt = capDefer;
-  t.waiting = { reason: "time", since: now, until: capDefer, detail: "已达后台用量上限，推迟至额度重置后继续" };
-  t.updatedAt = now;
-}
-
 function applyAgentBlock(t: P.TicketRecord, agentBlock: string, now: number) {
   const q = "请恢复指定 Agent 的可用状态，或明确选择其他 Agent。";
   t.latestReport = { state: "blocked", summary: agentBlock, question: q, at: now };
@@ -145,7 +138,6 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
   const deps = normalizeDeps(init);
   const redact = (v: string) => deps.redact?.(v) ?? v;
   const online = (t: RO) => TD.isOnlineTicket(deps.envManager, t);
-  const deferOf = (t: RO | undefined, now: number) => (t?.schedule && !t.wakePending ? deps.scheduledWakeDeferUntil?.(t, now) ?? null : null);
   const releaseAndAbort = async (rt: RT, ctx: Context, ticketId: string, runEpoch: number, taskId?: number) => {
     let released = false;
     await commitT(rt, ctx, ticketId, async (cur, st) => {
@@ -198,11 +190,6 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
               if (S.hasActiveSubagents(st, t!.id)) return pauseSubs();
               return park(t!.waiting.reason, t!.waiting.reason === "quota" ? false : !S.hasPendingWorkspaceApply(t!));
             }
-            const capDefer = deferOf(t, now);
-            if (capDefer != null && capDefer > now) {
-              applyCapDefer(t!, capDefer, now);
-              return park("time");
-            }
             const agentBlock = deps.ticketAgentBlock?.(t!);
             if (agentBlock) return applyAgentBlock(t!, agentBlock, now);
             if (!online(t!)) {
@@ -239,9 +226,8 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             if (await S.waitForSlotWake(rt.setTimer.bind(rt), ctx.abortSignal, 2_000)) return;
             const snap = await rt.snapshot(S.KuloStateDoc, ctx);
             const cur = snap?.tickets[ticketId];
-            const capDefer = deferOf(cur, rt.now());
             if (
-              !cur || cur.status !== "queued" || cur.runEpoch !== runEpoch || cur.waiting || (capDefer != null && capDefer > rt.now())
+              !cur || cur.status !== "queued" || cur.runEpoch !== runEpoch || cur.waiting
               || deps.ticketAgentBlock?.(cur) || !online(cur) || snap.slots.holders.includes(cur.id) || snap.slots.holders.length < deps.getMaxConcurrentWorkers()
             ) break;
           }
@@ -526,18 +512,6 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         if (until > rt.now()) return rt.sleepUntil(until, { phase: "wait_until" }, ctx);
         if (S.hasPendingWorkspaceApply(t)) {
           return rt.sleepUntil(rt.now() + 5_000, { phase: "wait_until" }, ctx);
-        }
-        const capDefer = deferOf(t, rt.now());
-        if (capDefer != null && capDefer > rt.now()) {
-          await commitT(rt, ctx, t.id, async (live) => {
-            if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || !live.schedule) {
-              return ABORTED;
-            }
-            applyCapDefer(live, capDefer, rt.now());
-            return sleepPhase(capDefer, { phase: "wait_until" });
-          });
-          deps.onTicketsChanged?.();
-          return;
         }
         if (!deps.resumeWaitingTicket) {
           throw new Error("Timed Worker waits require a host resumeWaitingTicket handler");

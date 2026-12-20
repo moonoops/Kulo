@@ -6,7 +6,7 @@ import type { Harness } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
 import {
-  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, isExactModelId, redactSensitiveText,
+  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, isExactModelId, normalizeExternalAudioMimeType, redactSensitiveText,
   type AgentCapabilityHints, type AgentTaskKind, type DispatchTargetScope, type ExternalAgentInputAttachment,
   type ExternalAgentKind, type ExternalWorkspaceMode, type MainBrainMcpToolName,
   type MainBrainPosture, type TicketCardView, type TicketRecord,
@@ -24,7 +24,8 @@ import { readIdentityContext } from "./identity-files.js";
 import { MainBrainAcpRunner, type MainBrainAuthorizedTurn, type MainBrainSettingsSlice, type MainBrainToolScope } from "./main-brain-acp-runner.js";
 import { createMainBrainAutoRecall } from "./main-brain-auto-recall.js";
 import { voiceFactContext } from "./voice-facts.js";
-import { selectMainBrainInlineImageIds, type MainBrainUploadReader } from "./main-brain-delta-sync.js";
+import { selectMainBrainInlineAudioIds, selectMainBrainInlineImageIds, type MainBrainUploadReader } from "./main-brain-delta-sync.js";
+import { extractVideoAudioTrack, extractVideoFallbackFrames } from "./media-transcode.js";
 import { createMainBrainMemoryBridge, dispatchMainBrainMemory, type MainBrainMemoryDeps } from "./main-brain-memory-bridge.js";
 import { MainBrainScopeError, resolveMainBrainScope } from "./main-brain-scope.js";
 import { buildMainBrainEnvironmentView } from "./prompts/main-brain-acp.js";
@@ -411,24 +412,44 @@ async function* readChunks(h: fs.promises.FileHandle, size: number): AsyncGenera
   }
 }
 
+async function* singleChunk(buf: Buffer) {
+  for (let off = 0; off < buf.byteLength; off += EXECUTION_FILE_CHUNK_BYTES) {
+    yield buf.subarray(off, Math.min(buf.byteLength, off + EXECUTION_FILE_CHUNK_BYTES));
+  }
+}
+
 async function materializeImages(
   envMgr: EnvManager, uploads: Pick<KuloUploadStore, "getUpload">,
-  envId: string, convId: number, attIds: readonly string[], epoch: number, assertActive: () => Promise<void> = async () => {},
+  envId: string, convId: number, attIds: readonly string[], epoch: number,
+  assertActive: () => Promise<void> = async () => {}, caps?: AgentCapabilityHints,
 ): Promise<ExternalAgentInputAttachment[]> {
-  const { eligibleIds } = attIds.length ? selectMainBrainInlineImageIds(uploads, attIds) : { eligibleIds: [] };
-  const desc = eligibleIds.length ? envMgr.getEnvDescriptor(envId) : undefined;
-  if (!eligibleIds.length || !desc?.online || !desc.rootDir) return [];
+  const allowImg = caps?.imageInput !== false;
+  const allowAud = caps?.audioInput === true;
+  const { eligibleIds: imgIds } = allowImg && attIds.length ? selectMainBrainInlineImageIds(uploads, attIds) : { eligibleIds: [] };
+  const { eligibleIds: audIds } = allowAud && attIds.length ? selectMainBrainInlineAudioIds(uploads, attIds) : { eligibleIds: [] };
+  const videoIds: string[] = [];
+  if ((allowImg || allowAud) && attIds.length) {
+    const seenV = new Set<string>();
+    for (const id of attIds) {
+      if (!id || seenV.has(id) || videoIds.length >= 2) continue;
+      seenV.add(id);
+      const l = uploads.getUpload(id);
+      if (l && !l.record.internalOnly && l.record.kind === "video") videoIds.push(id);
+    }
+  }
+  const hasAny = imgIds.length > 0 || audIds.length > 0 || videoIds.length > 0;
+  const desc = hasAny ? envMgr.getEnvDescriptor(envId) : undefined;
+  if (!hasAny || !desc?.online || !desc.rootDir) return [];
   const pApi = desc.platform === "win32" ? path.win32 : path.posix;
   const scratch = pApi.join(desc.rootDir.replace(/[\\/]+$/, "") || desc.rootDir, "scratch", `main-brain-conv-${convId}`);
   const inputsDir = pApi.join(scratch, "inputs"), env = envMgr.createExecutionEnv(envId, scratch);
   try { getOrThrow(await env.createDir(inputsDir, { recursive: true }, BACKGROUND_CONTEXT)); } catch { return []; }
 
   const out: ExternalAgentInputAttachment[] = [];
-  for (const [idx, id] of eligibleIds.entries()) {
+  const writeStreamed = async (id: string, targetName: string, kind: "image" | "audio", mimeOverride?: string) => {
     await assertActive();
     const loaded = uploads.getUpload(id);
-    if (!loaded || loaded.record.kind !== "image" || loaded.record.internalOnly) continue;
-    const name = `e${Math.max(1, epoch)}-${String(idx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`;
+    if (!loaded || loaded.record.kind !== kind || loaded.record.internalOnly) return;
     let h: fs.promises.FileHandle | undefined;
     try {
       h = await fs.promises.open(loaded.filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -440,12 +461,62 @@ async function materializeImages(
         sha = hasher.digest("hex");
       }
       const written = await writeExecutionFile({
-        env, root: scratch, target: pApi.join(inputsDir, name), size, hash: sha,
+        env, root: scratch, target: pApi.join(inputsDir, targetName), size, hash: sha,
         chunks: readChunks(h, size), overwrite: true, assertActive, context: BACKGROUND_CONTEXT,
       });
-      out.push({ id: loaded.record.id, name: loaded.record.name, mimeType: loaded.record.mimeType, path: written.path, size, sha256: sha });
+      out.push({ id: loaded.record.id, name: loaded.record.name, mimeType: mimeOverride ?? loaded.record.mimeType, path: written.path, size, sha256: sha });
     } catch (err) { if (err instanceof MainBrainScopeError) throw err; }
     finally { await h?.close().catch(() => {}); }
+  };
+  const writeBuf = async (id: string, name: string, targetName: string, mimeType: string, bytes: Buffer) => {
+    await assertActive();
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    try {
+      const written = await writeExecutionFile({
+        env, root: scratch, target: pApi.join(inputsDir, targetName), size: bytes.byteLength, hash: sha,
+        chunks: singleChunk(bytes), overwrite: true, assertActive, context: BACKGROUND_CONTEXT,
+      });
+      out.push({ id, name, mimeType, path: written.path, size: bytes.byteLength, sha256: sha });
+    } catch (err) { if (err instanceof MainBrainScopeError) throw err; }
+  };
+
+  const ep = Math.max(1, epoch);
+  for (const [idx, id] of imgIds.entries()) {
+    const loaded = uploads.getUpload(id);
+    if (loaded) await writeStreamed(id, `e${ep}-${String(idx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`, "image");
+  }
+  for (const [idx, id] of audIds.entries()) {
+    const loaded = uploads.getUpload(id);
+    const mime = loaded ? normalizeExternalAudioMimeType(loaded.record.mimeType) : undefined;
+    if (loaded && mime) await writeStreamed(id, `e${ep}-a${String(idx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`, "audio", mime);
+  }
+  let remImgSlots = Math.max(0, 4 - imgIds.length);
+  for (const [vIdx, vid] of videoIds.entries()) {
+    await assertActive();
+    const loaded = uploads.getUpload(vid);
+    if (!loaded || loaded.record.internalOnly || loaded.record.kind !== "video") continue;
+    const cacheKey = loaded.record.sha256 || `${loaded.record.id}:${loaded.record.size}`;
+    if (allowImg && remImgSlots > 0) {
+      const extracted = await extractVideoFallbackFrames(loaded.filePath, {
+        cacheKey, durationSec: loaded.record.duration, maxFrames: remImgSlots,
+      }).catch(() => undefined);
+      for (const [fIdx, frame] of (extracted?.frames ?? []).entries()) {
+        await writeBuf(
+          `${vid}:frame:${frame.label}`, `${loaded.record.name}#${frame.label}.jpg`,
+          `e${ep}-v${vIdx + 1}-f${fIdx + 1}.jpg`, frame.mimeType, frame.bytes,
+        );
+        remImgSlots--;
+      }
+    }
+    if (allowAud) {
+      const track = await extractVideoAudioTrack(loaded.filePath, { cacheKey }).catch(() => undefined);
+      if (track) {
+        await writeBuf(
+          `${vid}:audio`, `${loaded.record.name}.mp3`,
+          `e${ep}-v${vIdx + 1}-audio.mp3`, track.mimeType, track.bytes,
+        );
+      }
+    }
   }
   return out;
 }
@@ -497,7 +568,7 @@ export function createMainBrainWiring(d: {
       return docs;
     },
     getTopicMeta: async (tid) => (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.topics?.[tid],
-    materializeImageAttachments: (e, c, ids, ep, check) => materializeImages(d.envManager, d.uploads, e, c, ids, ep, check),
+    materializeImageAttachments: (e, c, ids, ep, check, caps) => materializeImages(d.envManager, d.uploads, e, c, ids, ep, check, caps),
     getTurnContext: async input => (await Promise.all([
       recall(input), voiceFactContext({ harness: d.harness, conversationId: input.conversationId, redact: d.redact }),
     ])).filter(Boolean).join("\n\n") || undefined,

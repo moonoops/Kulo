@@ -10,7 +10,7 @@ import { modelFetch, retainEnvironmentProxy } from "../packages/hub/src/http-tra
 import { assertResolvedLocalModelEndpoint, LOCAL_KEYLESS_SYNTHETIC_API_KEY as SYN_KEY } from "../packages/hub/src/local-model-endpoint.js";
 import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
 import { applySettingsBlockUpdate, hydrateSettingsFromConfig } from "../packages/hub/src/settings.js";
-import { isLoopbackBaseUrl } from "../packages/hub/src/usage-caps.js";
+import { isLoopbackBaseUrl } from "../packages/hub/src/local-model-endpoint.js";
 import { createPeerEndpointSelector, EndpointCooldownTracker as Cd, selectBestEndpoint as sel, type PeerRouteTarget } from "../packages/env/src/endpoint-selector.js";
 import type { ExternalDriver, ExternalDriverContext } from "../packages/env/src/external-agent-drivers.js";
 import { connectGrok, detectGrok } from "../packages/env/src/external-agent-grok.js";

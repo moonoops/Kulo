@@ -12,7 +12,7 @@ import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import { buildAugmentedHostPath, findHostExecutable as findExecutable } from "./host-path.js";
 import { findProviderConnection, KULO_GATEWAY_PROVIDER_ID } from "./provider-connections.js";
-import { isLoopbackBaseUrl } from "./usage-caps.js";
+import { isLoopbackBaseUrl } from "./local-model-endpoint.js";
 import { ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries } from "./zero-tool-thinking.js";
 
 const GIB = 1024 ** 3;

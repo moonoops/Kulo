@@ -108,9 +108,8 @@ export function TaskFailureActions({ ticket: tk, connected, canQueueActions, onR
 export function buildSameEngineResumeOptions({ ticket: tk, providers = [], externalClients: ext, envs = [], defaultProvider: defP, defaultModel: defM }: ResumeModelScope & { ticket: Partial<P.TicketCardView> }) {
   if (tk.requestedModelId) return [];
   const { quotaPause: qp, externalAgentKind: kind } = tk;
-  const isCap = qp?.kind === "usage_cap";
   const seen = new Set<string>();
-  const pick = (pid: string, pLbl: string, ms: readonly { id: string; name?: string }[], blk: boolean, cap: string, exId?: string, curId?: string) => {
+  const pick = (pid: string, pLbl: string, ms: readonly { id: string; name?: string }[], exId?: string, curId?: string) => {
     // Configured models take precedence over the same ID in the discovered catalog.
     const unique = ms.filter((m) => {
       const id = m.id.trim();
@@ -124,8 +123,8 @@ export function buildSameEngineResumeOptions({ ticket: tk, providers = [], exter
       const exhausted = id === exId;
       return {
         key: `${pid}::${id}`, provider: pid, modelId: id, label, pLbl, exhausted,
-        current: id === curId, disabled: exhausted || blk,
-        reason: blk ? cap : exhausted ? t("额度已耗尽", "Quota exhausted") : undefined,
+        current: id === curId, disabled: exhausted,
+        reason: exhausted ? t("额度已耗尽", "Quota exhausted") : undefined,
       };
     });
   };
@@ -139,19 +138,18 @@ export function buildSameEngineResumeOptions({ ticket: tk, providers = [], exter
     const curId = tk.externalModelId;
     const device = distinctLabels(envs, (e) => e.name, (e) => e.id).get(c.envId) ?? c.envId;
     const source = `${c.label?.trim() || externalClientDisplayName(c)} · ${device}`;
-    return pick(c.id, source, c.models, isCap, t("用量上限保护中", "Usage cap active"), qp ? qp.modelId ?? curId : undefined, curId);
+    return pick(c.id, source, c.models, qp ? qp.modelId ?? curId : undefined, curId);
   }
   const providerLabels = distinctLabels(providers, (p) => p.name, (p) => p.id);
   const curP = tk.providerOverride ?? defP;
   const curM = tk.modelOverride ?? defM;
   const exP = qp?.provider ?? curP;
   const exM = qp?.modelId ?? curM;
-  const cap = t("用量上限保护（可选本机模型）", "Usage cap active (local models allowed)");
   return providers.flatMap((p) => {
     const loc = Boolean(p.baseUrl && isPrivateLocalModelEndpoint(p.baseUrl));
     if (!p.authenticated && !loc && !p.configuredModels?.length && p.id !== curP && p.id !== exP) return [];
     const ms = (p.configuredModels?.length ? [...p.configuredModels, ...p.models] : p.models).filter(isConversationModel);
-    return pick(p.id, providerLabels.get(p.id)!, ms, isCap && !loc, cap, qp && (!exP || exP === p.id) ? exM : undefined, !curP || curP === p.id ? curM : undefined);
+    return pick(p.id, providerLabels.get(p.id)!, ms, qp && (!exP || exP === p.id) ? exM : undefined, !curP || curP === p.id ? curM : undefined);
   });
 }
 
@@ -220,9 +218,6 @@ export function QuotaResumePopover(p: ScopeProps & { mode: "quota" | "stuck"; is
       <Popover.Content placement="bottom start" className="w-72 max-w-[calc(100vw-24px)] p-0">
         <Popover.Dialog className="flex flex-col gap-2 p-3" aria-label={hdr}>
           <Popover.Heading>{hdr}</Popover.Heading>
-          {tk.quotaPause?.kind === "usage_cap" && (
-            <p className={MUTED}>{tr("当前处于用量上限保护，仅可切换本机模型，或放宽预算后重试。", "Usage cap is active. Switch to a local model or raise your cap before retrying.")}</p>
-          )}
           {error && <p className="break-words text-xs text-danger" role="alert">{error}</p>}
           {list}
         </Popover.Dialog>

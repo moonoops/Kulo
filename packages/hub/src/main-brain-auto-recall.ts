@@ -12,6 +12,7 @@ import { isChitchatRecallQuery, type BuiltinMemoryRecallHit } from "./builtin-me
 import { resolveMainBrainMemoryCaller } from "./main-brain-memory-bridge.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 import { AUTO_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
+import { asksAboutHistory } from "./history-relevance.js";
 
 export const MAIN_BRAIN_AUTO_RECALL = {
   timeoutMs: AUTO_RECALL_MS,
@@ -40,6 +41,7 @@ export interface MainBrainAutoRecallDeps {
   harness: Pick<Harness, "snapshot" | "conversation">;
   builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool"> & {
     history?: Pick<BuiltinMemoryService["history"], "evidence">;
+    rawRag?: Pick<BuiltinMemoryService["rawRag"], "isEnabled">;
   };
   redact?: (t: string) => string;
   timeoutMs?: number;
@@ -141,8 +143,11 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
     const extracted = await extractTurnQuery(input);
     if (!extracted || expired()) return undefined;
     const { cid, key, query } = extracted;
-    const evidence = input.inputEntryIds.length === 1
-      ? await bm.history?.evidence(cid, input.inputEntryIds[0]!, query, expired, BG) : undefined;
+    const evidence = input.inputEntryIds.length === 1 && bm.history
+      ? (bm.rawRag?.isEnabled() && asksAboutHistory(query)
+        ? await withinRecallBudget(evExpired => bm.history!.evidence(cid, input.inputEntryIds[0]!, query, evExpired, BG), 800)
+        : await bm.history.evidence(cid, input.inputEntryIds[0]!, query, expired, BG))
+      : undefined;
     if (expired() || !bm.isEffectiveActive()) return undefined;
     if (evidence) return evidence;
     const caller = await resolveMainBrainMemoryCaller(d.harness, input);

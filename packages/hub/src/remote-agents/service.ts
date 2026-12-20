@@ -199,6 +199,7 @@ export class RemoteAgentService {
       harness: options.harness,
       redact: (t) => options.secrets.redact(t),
       onChanged: (accountId) => options.onPersonalBotsChanged?.(accountId),
+      waitForInbox: (accountId, timeoutMs) => this.bridge.inboxWaiter.wait(accountId, timeoutMs),
       onInboundBotMessage: options.onInboundBotMessage,
       now: options.now,
     });
@@ -216,6 +217,7 @@ export class RemoteAgentService {
       chatHooks: {
         extraTools: PERSONAL_BOT_CHAT_MCP_TOOLS,
         onInitialize: (acc, clientName, ctx) => this.chat.recordHandshake(acc.accountId, clientName, ctx),
+        onSubscriptionsChanged: (accountId) => options.onPersonalBotsChanged?.(accountId),
         onExtraTool: (acc, name, args, ctx) => this.chat.handleChatMcpTool(acc, name, args, ctx),
         onTaskEvent: async (ev) => {
           if (ev.status === "claimed" || ev.status === "working") {
@@ -299,6 +301,7 @@ export class RemoteAgentService {
 
   async close(): Promise<void> {
     this.#deltaListeners.clear();
+    this.bridge.inboxWaiter.close();
     await this.ingress.close();
   }
 

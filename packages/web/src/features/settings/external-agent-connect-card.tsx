@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Button, Disclosure } from "@heroui/react";
 import type {
   AcpRegistryTemplate, EnvNodeDescriptor, ExternalAgentKind, ExternalAgentQuickConnectRequest,
-  ExternalAgentQuickConnectResult, ExternalAgentScanCandidate, ExternalAgentScanResult,
+  ExternalAgentQuickConnectResult, ExternalAgentScanCandidate, ExternalAgentScanResult, ExternalClientConnection,
 } from "@kulo/protocol";
 import { orderDevices } from "../../components/device-identity";
 import { AppModal, FormField, SelectField, StatusAlert } from "../../components/ui-primitives";
@@ -21,7 +21,8 @@ export interface ExternalAgentConnectApi {
 
 export interface ExternalAgentConnectCardProps {
   mode: "client" | "personal"; clientId: string; connected: boolean; disabled?: boolean;
-  envs: EnvNodeDescriptor[]; currentDeviceId?: string; api?: ExternalAgentConnectApi;
+  envs: EnvNodeDescriptor[]; existingClients?: readonly ExternalClientConnection[];
+  currentDeviceId?: string; api?: ExternalAgentConnectApi;
   initialScan?: ExternalAgentScanResult; onClose?: () => void; onConnected?: (result: ExternalAgentQuickConnectResult) => void;
 }
 export interface ExternalAgentConnectModalProps extends Omit<ExternalAgentConnectCardProps, "mode" | "onClose"> {
@@ -122,10 +123,11 @@ export function ExternalAgentConnectModal({ open, onClose, ...rest }: ExternalAg
 }
 
 function CandidateRow({
-  c, device, multiDevice, rowError, scanning, connecting, blocked, singleConnectable, clientId, onScan, onConnect,
+  c, device, multiDevice, rowError, scanning, connecting, blocked, singleConnectable, clientId, onScan, onConnect, onAddAnother,
 }: {
   c: ExternalAgentScanCandidate; device: string; multiDevice: boolean; rowError?: string; scanning: boolean;
-  connecting: boolean; blocked: boolean; singleConnectable: boolean; clientId: string; onScan: () => void; onConnect: () => void;
+  connecting: boolean; blocked: boolean; singleConnectable: boolean; clientId: string;
+  onScan: () => void; onConnect: () => void; onAddAnother?: () => void;
 }) {
   const { t } = useI18n();
   const isConn = c.alreadyConnected && c.connectedVerified, isPend = c.alreadyConnected && !c.connectedVerified, isUnauth = c.authenticated === false;
@@ -147,8 +149,17 @@ function CandidateRow({
         {meta && <span className="kulo-item-description break-words">{meta}</span>}
         {rowError && <Note tone="danger" alert>{rowError}</Note>}
       </div>
-      {isConn ? statusChip(t("已连接", "Connected"), "success")
-        : isUnauth ? (
+      {isConn ? (
+        <div className="flex shrink-0 items-center gap-1.5">
+          {statusChip(t("已连接", "Connected"), "success")}
+          {onAddAnother && (
+            <Button size="sm" variant="ghost" className="shrink-0" isDisabled={blocked || !clientId}
+              aria-label={actAria("再添一个", "Add another")} onPress={onAddAnother}>
+              {t("再添一个", "Add another")}
+            </Button>
+          )}
+        </div>
+      ) : isUnauth ? (
           <Button size="sm" variant="secondary" className="shrink-0" isPending={scanning} isDisabled={blocked} aria-label={actAria("重新检测", "Re-check")} onPress={onScan}>{t("重试", "Retry")}</Button>
         ) : (
           <Button size="sm" variant={singleConnectable ? "primary" : "secondary"} className="shrink-0"
@@ -161,7 +172,7 @@ function CandidateRow({
 }
 
 function LocalClientConnectInner({
-  surface, clientId, connected, disabled = false, envs, currentDeviceId,
+  surface, clientId, connected, disabled = false, envs, existingClients, currentDeviceId,
   api = kuloRest, initialScan, onClose, onConnected, onBusyChange,
 }: Omit<ExternalAgentConnectCardProps, "mode"> & { surface: "card" | "overlay"; onBusyChange?: (busy: boolean) => void }) {
   const { t } = useI18n();
@@ -211,20 +222,44 @@ function LocalClientConnectInner({
     } catch (e) { if (act.mounted.current) patchSt((cur) => ({ ...cur, rowErrors: { ...cur.rowErrors, [key]: formatRedactedError(e, failMsg()) } })); }
   };
 
-  const canSubmitManual = Boolean(!blocked && clientId && dev.selectedId && manual.executable.trim() && (!isCustomAcp || manual.agentRef.trim()));
+  const canSubmitManual = Boolean(
+    !blocked && clientId && dev.selectedId
+    && (!isCustomAcp || (manual.executable.trim() && manual.agentRef.trim())),
+  );
   const patchManual = (p: Partial<typeof EMPTY_MANUAL>) => {
     patchSt((cur) => ({ ...cur, manual: { ...cur.manual, ...p } }));
+    act.setError(undefined);
+  };
+  const openAddAnother = (c: ExternalAgentScanCandidate) => {
+    const displayLabel = c.label || metaForKind(c.kind)?.[1] || c.kind;
+    const sameCount = Math.max(existingClients?.filter((x) => x.kind === c.kind && x.envId === c.envId).length ?? 0, 1);
+    dev.pick(c.envId);
+    patchSt((cur) => ({
+      ...cur,
+      manualOpen: true,
+      manual: {
+        ...EMPTY_MANUAL,
+        kind: c.kind,
+        label: `${displayLabel} ${sameCount + 1}`,
+        executable: c.executable ?? "",
+      },
+    }));
     act.setError(undefined);
   };
   const submitManual = () => {
     if (!canSubmitManual) return;
     void act.run("manual", async () => {
       const args = isCustomAcp ? parseAcpArgsInput(manual.acpArgs) : [];
+      const executable = manual.executable.trim();
+      const agentRef = manual.agentRef.trim();
+      const label = manual.label.trim();
       const res = await api.connectExternalAgent({
-        clientId, kind: manual.kind, envId: dev.selectedId, executable: manual.executable.trim(),
-        ...(isCustomAcp ? { agentRef: manual.agentRef.trim() } : {}),
+        clientId, kind: manual.kind, envId: dev.selectedId,
+        ...(executable ? { executable } : {}),
+        ...(agentRef ? { agentRef } : {}),
+        ...(label ? { label } : {}),
         ...(isCustomAcp && args.length ? { acpArgs: args } : {}),
-        ...(isCustomAcp && manual.label.trim() ? { label: manual.label.trim() } : {}),
+        ...(!isCustomAcp && !agentRef ? { createInstance: true } : {}),
         commandId: generateClientId("agent-manual"), runTest: true,
       });
       patchSt((cur) => ({ ...cur, manual: { ...EMPTY_MANUAL, kind: cur.manual.kind }, manualOpen: false, connectedCount: cur.connectedCount + 1 }));
@@ -233,9 +268,11 @@ function LocalClientConnectInner({
     });
   };
 
+  const kindLabel = metaForKind(manual.kind)?.[1] ?? "Agent";
   const manualFields: ManualField[] = [
-    ...(isCustomAcp ? [["label", t("客户端名称", "Client name"), "Kimi Code"] as ManualField, ["agentRef", t("客户端标识", "Client ID"), "kimi-code", true, true] as ManualField] : []),
-    ["executable", t("可执行文件绝对路径", "Executable path"), metaForKind(manual.kind)?.[3] ?? "/usr/local/bin/agent", false, true, true],
+    ["label", isCustomAcp ? t("客户端名称", "Client name") : t("显示名称", "Display name"), isCustomAcp ? "Kimi Code" : `${kindLabel} 2`, false, false, false],
+    ["agentRef", isCustomAcp ? t("客户端标识", "Client ID") : t("实例标识", "Instance ID"), isCustomAcp ? "kimi-code" : t("可选，留空自动编号", "Optional, auto-numbered"), isCustomAcp, true, false],
+    ["executable", t("可执行文件绝对路径", "Executable path"), metaForKind(manual.kind)?.[3] ?? "/usr/local/bin/agent", isCustomAcp, true, true],
     ...(isCustomAcp ? [["acpArgs", t("启动参数", "Arguments"), "acp", false, true, true] as ManualField] : []),
   ];
 
@@ -253,7 +290,9 @@ function LocalClientConnectInner({
               <CandidateRow key={key} c={c} device={dev.labels.get(c.envId) || c.envName || c.envId} multiDevice={multiDevice}
                 rowError={rowErrors[key]} scanning={scanRes.loading}
                 connecting={act.busy === `one:${key}`} blocked={blocked} singleConnectable={connectable.length === 1}
-                clientId={clientId} onScan={runScan} onConnect={() => { if (!blocked && clientId) void act.run(`one:${key}`, () => connectOne(c), { keepError: true }); }} />
+                clientId={clientId} onScan={runScan}
+                onAddAnother={() => openAddAnother(c)}
+                onConnect={() => { if (!blocked && clientId) void act.run(`one:${key}`, () => connectOne(c), { keepError: true }); }} />
             );
           })}
         </div>
@@ -344,7 +383,7 @@ function PersonalAgentConnectCard({
     setSt((c) => ({ ...c, savedLabel: undefined }));
     const res = await api.connectExternalAgent({
       clientId, kind: "grok-bot", envId: dev.selectedId, commandId: generateClientId("agent-personal"),
-      runTest: false, experimental: true, cdpUrl: st.cdpUrl.trim(), agentRef: st.agentRef.trim(),
+      runTest: false, experimental: true, cdpUrl: st.cdpUrl.trim(), agentRef: st.agentRef.trim(), label: st.agentRef.trim(),
     });
     setSt((c) => ({ ...c, savedLabel: res.label }));
     onConnected?.(res);

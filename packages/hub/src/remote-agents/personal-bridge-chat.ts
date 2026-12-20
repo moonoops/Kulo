@@ -123,11 +123,37 @@ export const PERSONAL_BOT_CHAT_MCP_TOOLS = [
   },
   {
     name: "poll_messages",
-    description: "List unread or pending messages sent by the user to this Personal Bot from Kulo.",
+    description: "List unread or pending messages sent by the user to this Personal Bot from Kulo. Set mark_delivered=true to mark returned messages as delivered so they are not fetched twice.",
     inputSchema: {
       type: "object",
       properties: {
         include_acknowledged: { type: "boolean" },
+        mark_delivered: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ack_messages",
+    description: "Acknowledge specific user message IDs from Kulo as delivered/received so subsequent polls will not return them again.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message_ids: { type: "array", items: { type: "string" } },
+      },
+      required: ["message_ids"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "wait_for_message",
+    description: "Long-poll Kulo for up to 25 seconds until the user sends a new message to this Personal Bot, returning immediately when one arrives.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        timeout_seconds: { type: "number" },
+        include_acknowledged: { type: "boolean" },
+        mark_delivered: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -138,6 +164,7 @@ export interface PersonalBotChatOptions {
   harness: Harness;
   redact: (text: string) => string;
   onChanged?: (accountId: string) => void;
+  waitForInbox?: (accountId: string, timeoutMs: number) => Promise<boolean>;
   onInboundBotMessage?: (event: {
     accountId: string;
     botName: string;
@@ -435,21 +462,73 @@ export class PersonalBotChatStore {
 
     if (toolName === "poll_messages") {
       const includeAck = args.include_acknowledged === true;
+      const markDelivered = args.mark_delivered === true;
       await this.recordHandshake(account.accountId, undefined, ctx);
-      const msgs = await this.listMessages(account.accountId, 50, ctx);
-      const pending = msgs
-        .filter((m) => m.direction === "user" && (m.status === "queued" || (includeAck && m.status !== "replied")))
-        .map((m) => ({
-          message_id: m.id,
-          task_id: m.taskId,
-          text: m.text,
-          status: m.status,
-          created_at: m.createdAt,
-        }));
+      const pending = await this.#collectPendingMessages(account.accountId, includeAck, markDelivered, ctx);
       return { messages: pending };
     }
 
+    if (toolName === "ack_messages") {
+      const rawIds = Array.isArray(args.message_ids) ? args.message_ids : [];
+      const ids = new Set(rawIds.filter((v): v is string => typeof v === "string" && Boolean(v.trim())).map((v) => v.trim()));
+      const acknowledged = await this.acknowledgeUserMessages(account.accountId, ids, ctx);
+      return { ok: true, acknowledged };
+    }
+
+    if (toolName === "wait_for_message") {
+      const includeAck = args.include_acknowledged === true;
+      const markDelivered = args.mark_delivered === true;
+      const rawSec = typeof args.timeout_seconds === "number" && Number.isFinite(args.timeout_seconds) ? args.timeout_seconds : 20;
+      const timeoutMs = Math.max(1_000, Math.min(25_000, Math.floor(rawSec * 1_000)));
+      await this.recordHandshake(account.accountId, undefined, ctx);
+      let pending = await this.#collectPendingMessages(account.accountId, includeAck, markDelivered, ctx);
+      if (pending.length > 0 || !this.#o.waitForInbox) {
+        return { messages: pending, timed_out: false };
+      }
+      const woken = await this.#o.waitForInbox(account.accountId, timeoutMs);
+      pending = await this.#collectPendingMessages(account.accountId, includeAck, markDelivered, ctx);
+      return { messages: pending, timed_out: !woken && pending.length === 0 };
+    }
+
     return undefined;
+  }
+
+  async acknowledgeUserMessages(accountId: string, messageIds: ReadonlySet<string>, ctx: Context = BG): Promise<number> {
+    if (!messageIds.size) return 0;
+    const now = this.#now();
+    let count = 0;
+    await this.#o.harness.commit(async (tx) => {
+      const d = await tx.doc(PersonalBotChatDoc);
+      const arr = d.messages[accountId];
+      if (!arr?.length) return;
+      const next = arr.map((m) => {
+        if (m.direction === "user" && m.status === "queued" && messageIds.has(m.id)) {
+          count += 1;
+          return { ...m, status: "delivered" as const, updatedAt: now };
+        }
+        return m;
+      });
+      if (count > 0) d.messages[accountId] = next;
+      d.profiles[accountId] = compact({ ...(d.profiles[accountId] ?? {}), connected: true, lastSeenAt: now });
+    }, ctx);
+    if (count > 0) this.#o.onChanged?.(accountId);
+    return count;
+  }
+
+  async #collectPendingMessages(accountId: string, includeAck: boolean, markDelivered: boolean, ctx: Context) {
+    const msgs = await this.listMessages(accountId, 50, ctx);
+    const matched = msgs.filter((m) => m.direction === "user" && (m.status === "queued" || (includeAck && m.status !== "replied")));
+    if (markDelivered) {
+      const queuedIds = new Set(matched.filter((m) => m.status === "queued").map((m) => m.id));
+      if (queuedIds.size) await this.acknowledgeUserMessages(accountId, queuedIds, ctx);
+    }
+    return matched.map((m) => ({
+      message_id: m.id,
+      task_id: m.taskId,
+      text: m.text,
+      status: markDelivered && m.status === "queued" ? "delivered" : m.status,
+      created_at: m.createdAt,
+    }));
   }
 
   async deleteAccount(accountId: string, ctx: Context = BG): Promise<void> {
@@ -485,6 +564,23 @@ export function resolveBridgeEndpointBase(ingress: P.RemoteBridgeIngressStatus |
     : `${clean}${P.PERSONAL_BRIDGE_BASE_PATH}`;
 }
 
+export function buildPersonalBotWakeupPrompt(kind: P.PersonalExternalAgentKind, botName: string): string {
+  if (kind === "dots") {
+    return [
+      `订阅 Kulo（${botName}）连接器的 message.received 事件，收到来自 Kulo 的新消息时自动处理，并通过 post_message 回复结果（带 reply_to_task_id）。`,
+      "如果当前工作区未启用 MCP Events 触发器，请创建一个每 5 分钟运行的定时任务：调用 Kulo 的 poll_messages(mark_delivered=true) 检查新消息，有消息时处理并用 post_message 回复。",
+    ].join("\n");
+  }
+  if (kind === "grok-bot") {
+    return [
+      `为 Kulo（${botName}）连接器配置定时巡检 Routine（每 5 分钟）：调用 poll_messages(mark_delivered=true) 检查新消息，如有新消息则处理并通过 post_message(reply_to_task_id=...) 回复；首次同步可调用 sync_bot_profile。`,
+    ].join("\n");
+  }
+  return [
+    `Create a recurring scheduled check (every 5 minutes) for the Kulo (${botName}) MCP connector: call poll_messages with mark_delivered=true; if there are pending messages, handle them and reply via post_message (passing reply_to_task_id).`,
+  ].join("\n");
+}
+
 export function buildPersonalBotConnectGuide(input: {
   accountId: string;
   agentKind: P.PersonalExternalAgentKind;
@@ -500,6 +596,7 @@ export function buildPersonalBotConnectGuide(input: {
   const setupPrompt = mcpUrl && defaults.buildSetupPrompt
     ? defaults.buildSetupPrompt(mcpUrl, input.displayName)
     : undefined;
+  const wakeupPrompt = mcpUrl ? buildPersonalBotWakeupPrompt(input.agentKind, input.displayName) : undefined;
   return compact({
     accountId: input.accountId,
     agentKind: input.agentKind,
@@ -507,6 +604,7 @@ export function buildPersonalBotConnectGuide(input: {
     oauthReady: Boolean(mcpUrl),
     bearerToken: input.bearerToken,
     setupPrompt,
+    wakeupPrompt,
     platformSettingsUrl: defaults.platformSettingsUrl,
     transport: input.transport,
     localDetected: input.localDetected,
@@ -515,8 +613,15 @@ export function buildPersonalBotConnectGuide(input: {
 
 export interface PersonalBotsBridgePorts {
   getSnapshotView: (ctx?: Context) => Promise<P.RemoteBridgeSnapshotView>;
-  upsertAccount: (input: { accountId: string; agentKind: P.PersonalExternalAgentKind; label?: string; enabled?: boolean; privacyTier?: P.RemoteAgentPrivacyTier }, ctx?: Context) => Promise<{ account: P.PersonalBridgeAccountView; bearerToken?: string }>;
-  enqueueTask: (input: { runId: string; taskId: string; runEpoch: number; accountId: string; agentKind: P.PersonalExternalAgentKind; title: string; goal: string; scope: string; privacyTier: P.RemoteAgentPrivacyTier; viaOfficialRelay: boolean }, ctx?: Context) => Promise<unknown>;
+  upsertAccount: (input: {
+    accountId: string; agentKind: P.PersonalExternalAgentKind; label?: string; enabled?: boolean;
+    privacyTier?: P.RemoteAgentPrivacyTier; webhookUrl?: string; webhookSecret?: string; clearWebhook?: boolean;
+  }, ctx?: Context) => Promise<{ account: P.PersonalBridgeAccountView; bearerToken?: string }>;
+  enqueueTask: (input: {
+    runId: string; taskId: string; runEpoch: number; accountId: string; agentKind: P.PersonalExternalAgentKind;
+    title: string; goal: string; scope: string; privacyTier: P.RemoteAgentPrivacyTier; viaOfficialRelay: boolean;
+    eventType?: P.McpBridgeEventType; extraEventTypes?: readonly P.McpBridgeEventType[]; messageId?: string;
+  }, ctx?: Context) => Promise<unknown>;
   getIngressStatus: () => P.RemoteBridgeIngressStatus;
   configureIngress: (cfg: P.RemoteBridgeIngressConfig) => Promise<P.RemoteBridgeIngressStatus>;
   isOfficialRelayActive: () => boolean;
@@ -563,15 +668,30 @@ export async function updatePersonalBotFlow(
   chat: PersonalBotChatStore,
   ports: PersonalBotsBridgePorts,
   accountId: string,
-  patch: { displayName?: string; bio?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport; localCdpUrl?: string; localBotId?: string },
+  patch: {
+    displayName?: string; bio?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport;
+    localCdpUrl?: string; localBotId?: string; webhookUrl?: string; webhookSecret?: string; clearWebhook?: boolean;
+  },
   ctx: Context = BG,
 ): Promise<P.PersonalBridgeAccountView> {
   const snap = await ports.getSnapshotView(ctx);
   const cur = snap.accounts.find((a) => a.accountId === accountId);
   if (!cur) throw new KuloHttpError(404, "bridge_account_not_found", "未找到该个人助理。");
-  if (patch.enabled !== undefined || patch.displayName !== undefined) {
+  if (
+    patch.enabled !== undefined
+    || patch.displayName !== undefined
+    || patch.webhookUrl !== undefined
+    || patch.webhookSecret !== undefined
+    || patch.clearWebhook === true
+  ) {
     await ports.upsertAccount({
-      accountId, agentKind: cur.agentKind, label: patch.displayName?.trim() || cur.label, enabled: patch.enabled ?? cur.enabled,
+      accountId,
+      agentKind: cur.agentKind,
+      label: patch.displayName?.trim() || cur.label,
+      enabled: patch.enabled ?? cur.enabled,
+      webhookUrl: patch.webhookUrl,
+      webhookSecret: patch.webhookSecret,
+      clearWebhook: patch.clearWebhook,
     }, ctx);
   }
   await chat.updateProfile(accountId, patch, ctx);
@@ -600,6 +720,9 @@ export async function sendPersonalBotMessageFlow(
     title: clean.slice(0, 72), goal: clean, scope: "personal-bot-direct-chat",
     privacyTier: ports.isOfficialRelayActive() ? "public_safe" : bot.privacyTier,
     viaOfficialRelay: ports.isOfficialRelayActive(),
+    eventType: "message.received",
+    extraEventTypes: ["task.available"],
+    messageId: msg.id,
   }, ctx);
   return msg;
 }

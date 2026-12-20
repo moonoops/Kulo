@@ -26,7 +26,7 @@ import { cloneDurable as clone } from "./ticket-card-view.js";
 import { createTopicTitleJob } from "./hub-topic-manager.js";
 import { TurnAbortedEntry, buildTurnAbortedEntryDraft, formatLocalIsoTimestamp } from "./turn-aborted.js";
 import { KuloUserEntry } from "./ui-cards.js";
-import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
+import { parseUserEntryContent, type KuloUploadStore, type StoredUploadRecord } from "./uploads.js";
 
 type Att = P.ChatAttachment;
 type Reply = P.ChatReplyReference;
@@ -110,6 +110,8 @@ export interface HubChatPipelineDeps {
   envManager: Pick<EnvManager, "localEnvId" | "getEnvDescriptor" | "listEnvs">;
   connectionManager: Pick<KuloConnections, "processText" | "redact">;
   transcribeVoiceAsset: (id: string, o: CAD.ChatVoiceTarget, c: Ctx) => Promise<Att>;
+  canHandleNativeAudio?: (assistant: P.TopicAssistant, record: StoredUploadRecord) => boolean;
+  backgroundTranscribeVoiceAsset?: (id: string, o: CAD.ChatVoiceTarget) => void;
   pruneCompactionBaseline: (cid: ConvId, c: Ctx, f: boolean) => Promise<unknown>;
   mainBrainRunner?: MainBrainPort; getMainBrainRunner?: () => MainBrainPort | undefined;
 }
@@ -246,17 +248,27 @@ export class HubChatPipeline {
       agentDispatchIntent,
       voiceDelegation: o.voiceDelegation, receipt: intent && { key: intent.key, fingerprint: intent.fingerprint, action: intent.action },
     });
+    const voiceTarget: CAD.ChatVoiceTarget = {
+      topicId: tid, principalId: o.principalId || env.localEnvId, expectedProjectScope: projectScope, expectedConversationId: cid,
+    };
+    const bgAudioIds: string[] = [];
     for (const { record: r } of up.resolveAttachments(o.attachments)) {
       if (r.kind !== "audio") continue;
       await this.#tx((tx) => CAD.assertChatAttachmentSources(tx, up, draft), ctx);
-      await this.#d.transcribeVoiceAsset(r.id, {
-        topicId: tid, principalId: o.principalId || env.localEnvId, expectedProjectScope: projectScope, expectedConversationId: cid,
-      }, ctx);
+      if (this.#d.canHandleNativeAudio?.(assistant, r)) {
+        if (!r.transcript?.text || r.transcript.status === "failed") bgAudioIds.push(r.id);
+        continue;
+      }
+      await this.#d.transcribeVoiceAsset(r.id, voiceTarget, ctx);
     }
     // A one-time frame approval must not become a replayable pending upload
     // if delivery fails. Its grant and complete receipt still commit with admission.
     const pKey = draft.attachmentIds.length && !draft.voiceDelegation ? draft.receipt?.key : undefined;
-    return this.#submitDraft(c, pKey ? await CAD.stageChatAttachments(h, up, pKey, draft, ctx) : draft, ctx, pKey);
+    const sub = await this.#submitDraft(c, pKey ? await CAD.stageChatAttachments(h, up, pKey, draft, ctx) : draft, ctx, pKey);
+    if (bgAudioIds.length && this.#d.backgroundTranscribeVoiceAsset) {
+      for (const aid of bgAudioIds) this.#d.backgroundTranscribeVoiceAsset(aid, voiceTarget);
+    }
+    return sub;
   }
   async #handleRepeated(
     c: WatchedTopicCache, rep: { id: D.SubmissionId; type: string }, reqId: string,

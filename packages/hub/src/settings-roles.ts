@@ -178,6 +178,7 @@ export function assertConversationModelSelection(cfg: P.ModelGatewayConfig, prov
   if (!modelId) return;
   const purpose = P.inferModelPurpose(configuredModel(cfg, provider, modelId) ?? { id: modelId });
   if (purpose === "image") err(`模型「${modelId}」用于图像生成，请在工具技能的图像能力中配置。`);
+  if (purpose === "embedding" || purpose === "rerank") err(`模型「${modelId}」是向量或重排模型，请在记忆设置中配置，不能设为默认对话或智能体模型。`);
   if (purpose !== "chat") err(`模型「${modelId}」是语音或实时通话模型，不能设为默认对话或智能体模型。`);
 }
 

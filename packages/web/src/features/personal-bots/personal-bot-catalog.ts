@@ -121,6 +121,28 @@ export function personalBotMessageStatusLabel(status: P.PersonalBotMessageStatus
   }
 }
 
+export function personalBotDeliveryModeLabel(
+  bot: Pick<P.PersonalBridgeAccountView, "connected" | "lastSeenAt" | "deliveryMode" | "hasEventSubscription" | "hasWebhook">,
+): string {
+  if (!bot.connected && !bot.lastSeenAt) return "";
+  const mode = bot.deliveryMode ?? (bot.hasEventSubscription ? "push_events" : bot.hasWebhook ? "push_webhook" : "poll");
+  if (mode === "push_events" || mode === "push_webhook") return t("实时推送", "Live push");
+  return t("定时拉取", "Scheduled pull");
+}
+
+export function buildPersonalBotWakeupPrompt(kind: P.PersonalExternalAgentKind, botName: string): string {
+  if (kind === "dots") {
+    return [
+      `订阅 Kulo（${botName}）连接器的 message.received 事件，收到来自 Kulo 的新消息时自动处理，并通过 post_message 回复结果（带 reply_to_task_id）。`,
+      "如果当前工作区未启用 MCP Events 触发器，请创建一个每 5 分钟运行的定时任务：调用 Kulo 的 poll_messages(mark_delivered=true) 检查新消息，有消息时处理并用 post_message 回复。",
+    ].join("\n");
+  }
+  if (kind === "grok-bot") {
+    return `为 Kulo（${botName}）连接器配置定时巡检 Routine（每 5 分钟）：调用 poll_messages(mark_delivered=true) 检查新消息，如有新消息则处理并通过 post_message(reply_to_task_id=...) 回复；首次同步可调用 sync_bot_profile。`;
+  }
+  return `Create a recurring scheduled check (every 5 minutes) for the Kulo (${botName}) MCP connector: call poll_messages with mark_delivered=true; if there are pending messages, handle them and reply via post_message (passing reply_to_task_id).`;
+}
+
 export function buildMuseSetupPrompt(mcpUrl: string, botName: string): string {
   return [
     "Create a Custom Connector for a remote MCP server, then connect to it:",

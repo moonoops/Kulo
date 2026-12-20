@@ -10,8 +10,10 @@ import { SettingsList, SettingsSection } from "../settings/settings-layout";
 import { PersonalBotAvatar } from "./personal-bot-avatar";
 import {
   buildMuseSetupPrompt,
+  buildPersonalBotWakeupPrompt,
   PERSONAL_BOT_CATALOG,
   personalBotCatalogItem,
+  personalBotDeliveryModeLabel,
   personalBotDisplayName,
   personalBotStatusText,
   type PersonalBotCatalogItem,
@@ -41,6 +43,8 @@ export function PersonalBotsModule({
   const { bots, ingress, loading, error, refresh, connectBot, updateBot, deleteBot, configureIngress } = controller;
 
   const [addingKind, setAddingKind] = useState<P.PersonalExternalAgentKind | null>(null);
+  const [addName, setAddName] = useState("");
+  const [addBio, setAddBio] = useState("");
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [activeGuide, setActiveGuide] = useState<{
@@ -52,6 +56,9 @@ export function PersonalBotsModule({
   const [editingBot, setEditingBot] = useState<P.PersonalBridgeAccountView | null>(null);
   const [editName, setEditName] = useState("");
   const [editBio, setEditBio] = useState("");
+  const [editWebhookUrl, setEditWebhookUrl] = useState("");
+  const [editWebhookSecret, setEditWebhookSecret] = useState("");
+  const [editClearWebhook, setEditClearWebhook] = useState(false);
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
@@ -71,11 +78,21 @@ export function PersonalBotsModule({
   const liveGuideBot = activeGuide ? bots.find((b) => b.accountId === activeGuide.accountId) : undefined;
   const guideConnected = Boolean(liveGuideBot?.connected || liveGuideBot?.lastSeenAt);
 
-  const startConnect = async (kind: P.PersonalExternalAgentKind, enableOfficialRelay: boolean) => {
+  const startConnect = async (
+    kind: P.PersonalExternalAgentKind,
+    enableOfficialRelay: boolean,
+    displayName?: string,
+    bio?: string,
+  ) => {
     setConnectBusy(true);
     setConnectError(null);
     try {
-      const res = await connectBot({ agentKind: kind, enableOfficialRelay });
+      const res = await connectBot({
+        agentKind: kind,
+        enableOfficialRelay,
+        ...(displayName?.trim() ? { displayName: displayName.trim() } : {}),
+        ...(bio?.trim() ? { bio: bio.trim() } : {}),
+      });
       setAddingKind(null);
       setActiveGuide({ accountId: res.bot.accountId, agentKind: kind, guide: res.guide });
     } catch (e) {
@@ -86,11 +103,10 @@ export function PersonalBotsModule({
   };
 
   const onChoosePreset = (item: PersonalBotCatalogItem) => {
+    const existingCount = bots.filter((b) => b.agentKind === item.kind).length;
     setConnectError(null);
-    if (ingress && ingress.mode !== "none") {
-      void startConnect(item.kind, false);
-      return;
-    }
+    setAddName(existingCount > 0 ? `${item.name} ${existingCount + 1}` : item.name);
+    setAddBio("");
     setAddingKind(item.kind);
   };
 
@@ -107,6 +123,7 @@ export function PersonalBotsModule({
         mcpUrl,
         oauthReady: Boolean(mcpUrl),
         setupPrompt: mcpUrl && item.usesPromptSetup ? buildMuseSetupPrompt(mcpUrl, name) : undefined,
+        wakeupPrompt: mcpUrl ? buildPersonalBotWakeupPrompt(bot.agentKind, name) : undefined,
         platformSettingsUrl: item.platformUrl,
         transport: bot.transport ?? "remote_bridge",
       },
@@ -117,6 +134,9 @@ export function PersonalBotsModule({
     setEditingBot(bot);
     setEditName(personalBotDisplayName(bot));
     setEditBio(bot.bio ?? "");
+    setEditWebhookUrl(bot.webhookUrl ?? "");
+    setEditWebhookSecret("");
+    setEditClearWebhook(false);
     setEditError(null);
   };
 
@@ -125,7 +145,18 @@ export function PersonalBotsModule({
     setEditBusy(true);
     setEditError(null);
     try {
-      await updateBot(editingBot.accountId, { displayName: editName.trim(), bio: editBio.trim() });
+      const nextUrl = editWebhookUrl.trim();
+      const nextSecret = editWebhookSecret.trim();
+      const webhookChanged = editClearWebhook || nextUrl !== (editingBot.webhookUrl ?? "") || Boolean(nextSecret);
+      await updateBot(editingBot.accountId, {
+        displayName: editName.trim(),
+        bio: editBio.trim(),
+        ...(editClearWebhook
+          ? { clearWebhook: true }
+          : webhookChanged
+            ? { webhookUrl: nextUrl, ...(nextSecret ? { webhookSecret: nextSecret } : {}) }
+            : {}),
+      });
       setEditingBot(null);
       toast.success(t("已保存助理信息", "Saved bot details"));
     } catch (e) {
@@ -205,6 +236,7 @@ export function PersonalBotsModule({
             {bots.map((bot) => {
               const name = personalBotDisplayName(bot);
               const status = personalBotStatusText(bot);
+              const deliveryLabel = personalBotDeliveryModeLabel(bot);
               const cat = personalBotCatalogItem(bot.agentKind);
               return (
                 <div key={bot.accountId} className="kulo-personal-bot-row">
@@ -215,7 +247,9 @@ export function PersonalBotsModule({
                         <span className="kulo-item-title truncate">{name}</span>
                         <span className="inline-flex shrink-0 items-center gap-1.5">
                           <span className="kulo-personal-bot-dot" data-tone={status.tone} />
-                          <span className="kulo-item-description">{status.label}</span>
+                          <span className="kulo-item-description">
+                            {deliveryLabel ? `${status.label} · ${deliveryLabel}` : status.label}
+                          </span>
                         </span>
                       </div>
                       <p className="kulo-item-description m-0 truncate">{bot.bio || (language === "en" ? cat.enSummary : cat.zhSummary)}</p>
@@ -313,7 +347,7 @@ export function PersonalBotsModule({
       <AppModal
         open={Boolean(addingKind)}
         onClose={() => { if (!connectBusy) setAddingKind(null); }}
-        title={addingItem ? t(`连接 ${addingItem.name}`, `Connect ${addingItem.name}`) : ""}
+        title={addingItem ? t(`添加 ${addingItem.name}`, `Add ${addingItem.name}`) : ""}
         busy={connectBusy}
         size="sm"
         footer={(
@@ -324,27 +358,48 @@ export function PersonalBotsModule({
             <Button
               variant="primary"
               isPending={connectBusy}
-              isDisabled={!connected}
-              onPress={() => { if (addingKind) void startConnect(addingKind, true); }}
+              isDisabled={!connected || !addName.trim()}
+              onPress={() => {
+                if (addingKind) {
+                  void startConnect(addingKind, !ingress || ingress.mode === "none", addName, addBio);
+                }
+              }}
             >
-              {t("开启并继续", "Enable & continue")}
+              {!ingress || ingress.mode === "none" ? t("开启并继续", "Enable & continue") : t("创建并连接", "Create & link")}
             </Button>
           </>
         )}
       >
         <div className="kulo-form-stack">
-          <p className="m-0 text-sm text-foreground">
-            {t(
-              "Kulo 将自动建立加密中继通道，为你的云端个人助理生成专属连接地址，无需手动配置公网 IP 或端口。",
-              "Kulo will automatically start an encrypted relay so your cloud bot can reach this device without opening ports.",
-            )}
-          </p>
-          <p className="kulo-item-description m-0">
-            {t(
-              "中继仅转发加密消息与连接握手，不落盘日志。",
-              "The relay forwards encrypted traffic with zero disk logging.",
-            )}
-          </p>
+          <FormField
+            label={t("显示名称", "Display name")}
+            value={addName}
+            onChange={setAddName}
+            maxLength={80}
+            isRequired
+            isDisabled={connectBusy}
+            onEnter={() => {
+              if (addingKind && addName.trim() && connected && !connectBusy) {
+                void startConnect(addingKind, !ingress || ingress.mode === "none", addName, addBio);
+              }
+            }}
+          />
+          <FormField
+            label={t("简介（可选）", "Bio (optional)")}
+            value={addBio}
+            onChange={setAddBio}
+            maxLength={400}
+            placeholder={t("例如：负责早间邮件汇总与日程提醒", "e.g. Daily email & calendar briefing")}
+            isDisabled={connectBusy}
+          />
+          {(!ingress || ingress.mode === "none") && (
+            <p className="kulo-item-description m-0">
+              {t(
+                "首次添加将自动建立加密中继通道（不落盘日志），免配置公网 IP 或端口。",
+                "First cloud bot enables Kulo's zero-log encrypted relay with no port setup.",
+              )}
+            </p>
+          )}
           {connectError && <StatusAlert status="danger">{connectError}</StatusAlert>}
         </div>
       </AppModal>
@@ -421,6 +476,26 @@ export function PersonalBotsModule({
               </StatusAlert>
             )}
 
+            {activeGuide.guide.wakeupPrompt && (
+              <FoldSection title={t("让对方自动查收 Kulo 消息", "Let this bot receive Kulo messages")}>
+                <div className="kulo-personal-bot-codebox">{activeGuide.guide.wakeupPrompt}</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onPress={async () => {
+                      if (await copyText(activeGuide.guide.wakeupPrompt!)) {
+                        toast.success(t("已复制唤醒指令，请发送给对方助理", "Copied wakeup instruction"));
+                      }
+                    }}
+                  >
+                    <KuloIcon name="copy" size={16} />
+                    {t("复制唤醒指令", "Copy wakeup prompt")}
+                  </Button>
+                </div>
+              </FoldSection>
+            )}
+
             {activeGuide.guide.bearerToken && (
               <FoldSection title={t("备用静态令牌（通常无需使用）", "Fallback static token (rarely needed)")}>
                 <div className="kulo-personal-bot-codebox">{activeGuide.guide.bearerToken}</div>
@@ -475,6 +550,38 @@ export function PersonalBotsModule({
                 void updateBot(editingBot.accountId, { enabled });
               }}
             />
+            <FoldSection title={t("消息推送 Webhook（可选）", "Outbound webhook (optional)")}>
+              <FormField
+                label={t("Webhook 地址", "Webhook URL")}
+                value={editWebhookUrl}
+                onChange={(v) => { setEditWebhookUrl(v); setEditClearWebhook(false); }}
+                type="url"
+                code
+                placeholder="https://example.com/webhook"
+                isDisabled={editBusy}
+              />
+              <FormField
+                label={t("签名密钥（可选）", "Signing secret (optional)")}
+                value={editWebhookSecret}
+                onChange={(v) => { setEditWebhookSecret(v); setEditClearWebhook(false); }}
+                type="password"
+                code
+                placeholder={editingBot.hasWebhook ? t("留空保留现有密钥", "Leave blank to keep existing") : "whsec_..."}
+                isDisabled={editBusy}
+              />
+              {editingBot.hasWebhook && !editClearWebhook && (
+                <div className="flex justify-start">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    isDisabled={editBusy}
+                    onPress={() => { setEditWebhookUrl(""); setEditWebhookSecret(""); setEditClearWebhook(true); }}
+                  >
+                    {t("清除 Webhook", "Clear webhook")}
+                  </Button>
+                </div>
+              )}
+            </FoldSection>
             <div className="flex justify-start">
               <Button size="sm" variant="tertiary" onPress={() => { const b = editingBot; setEditingBot(null); openGuideForBot(b); }}>
                 {t("查看连接地址", "View connection link")}

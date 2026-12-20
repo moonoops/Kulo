@@ -71,7 +71,7 @@ export interface MainBrainRunnerDeps {
   getSkillBundlePaths?: (kind: P.ExternalAgentKind) => Promise<string[]>;
   resolveEnabledMcpTools?: (opts: { kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints }) => string[];
   uploads?: DS.MainBrainUploadReader; onLiveChange: (topicId: string, convId: number) => void;
-  materializeImageAttachments?: (envId: string, convId: number, ids: readonly string[], epoch: number, assertActive?: () => Promise<void>) => Promise<P.ExternalAgentInputAttachment[]>;
+  materializeImageAttachments?: (envId: string, convId: number, ids: readonly string[], epoch: number, assertActive?: () => Promise<void>, caps?: P.AgentCapabilityHints) => Promise<P.ExternalAgentInputAttachment[]>;
   /** Optional hub-side handler for any main-brain permission that parked in `waiting` (e.g. older remote env). */
   resolvePermission?: (input: {
     envId: string; runId: string; conversationId: number; topicId: string;
@@ -91,7 +91,7 @@ interface ActiveTurn {
   turnId: string; turnToken: string; topicId: string; conversationId: number; envId: string; runId: string; runEpoch?: number;
   inputEntryIds: number[]; sourceDeviceId?: string; privateHealth: boolean; cancelled: boolean; dispatched: boolean; committing: boolean;
   assertScope?: (finishing?: boolean) => Promise<void>; projectScope?: string; memoryScope?: string; relayIds: Set<string>; isWake: boolean; relayRequestId?: string;
-  assistant?: P.TopicAssistant; fingerprint?: string; detached?: boolean; assistantRevision?: number; verifying?: boolean;
+  assistant?: P.TopicAssistant; fingerprint?: string; detached?: boolean; assistantRevision?: number; verifying?: boolean; capabilityHints?: P.AgentCapabilityHints;
   preLaunchSteers: QueuedTurn[]; steerChain: Promise<void>; deferredSteers: QueuedTurn[];
   doneResolvers: Array<() => void>; cancelSnapshot?: P.ExternalAgentRun; cancelling?: Promise<void>; wakePoll?: () => void; finished: Promise<void>; resolveFinished: () => void;
 }
@@ -317,13 +317,13 @@ export class MainBrainAcpRunner {
   }
   async #prep(
     envId: string, cid: number, envs: readonly P.EnvNodeDescriptor[],
-    item: Pick<MainBrainEnqueueInput, "promptText" | "receivedAt" | "source" | "sourceDeviceId" | "attachments" | "attachmentIds">,
+    item: Pick<MainBrainEnqueueInput, "promptText" | "receivedAt" | "source" | "sourceDeviceId" | "attachments" | "attachmentIds">, caps?: P.AgentCapabilityHints,
   ) {
     const atts = item.attachments?.length ? [...item.attachments]
-      : item.attachmentIds?.length && this.#d.materializeImageAttachments ? await this.#d.materializeImageAttachments(envId, cid, item.attachmentIds, this.#nextEpoch(cid), this.#active.get(cid)?.assertScope) : [];
+      : item.attachmentIds?.length && this.#d.materializeImageAttachments ? await this.#d.materializeImageAttachments(envId, cid, item.attachmentIds, this.#nextEpoch(cid), this.#active.get(cid)?.assertScope, caps) : [];
     const matIds = new Set(atts.map((a) => a.id).filter((id): id is string => Boolean(id)));
     const attachmentContext = item.attachmentIds?.length
-      ? DS.buildMainBrainAttachmentPromptContext({ uploads: this.#d.uploads, attachmentIds: item.attachmentIds, materializedImageIds: matIds, redact: this.#redact }) : "";
+      ? DS.buildMainBrainAttachmentPromptContext({ uploads: this.#d.uploads, attachmentIds: item.attachmentIds, materializedImageIds: matIds, materializedAttachments: atts, redact: this.#redact }) : "";
     return { atts, prompt: formatMainBrainUserPrompt(item.promptText, { receivedAt: item.receivedAt, source: item.source, sourceDeviceId: item.sourceDeviceId, envs, attachmentContext, redact: this.#redact }) };
   }
   async #steer(a: ActiveTurn, item: QueuedTurn) {
@@ -332,7 +332,7 @@ export class MainBrainAcpRunner {
     try {
       assertQueuedProject(item.expectedProjectScope, a.projectScope);
       await a.assertScope?.();
-      const { atts, prompt } = await this.#prep(a.envId, a.conversationId, this.#d.envManager.listEnvs(), item);
+      const { atts, prompt } = await this.#prep(a.envId, a.conversationId, this.#d.envManager.listEnvs(), item, a.capabilityHints);
       if (a.cancelled || this.#closed) return resolveAll(item);
       await a.assertScope?.();
       await this.#req(a.envId, compact({ operation: "steer" as const, runId: a.runId, prompt, attachments: atts.length ? atts : undefined }));
@@ -486,7 +486,7 @@ export class MainBrainAcpRunner {
         && prev.projectScope === projectScope && prev.memoryScope === a.memoryScope && samePosture,
       );
       prevSessionId = sameClient ? prev?.sessionId : undefined;
-      a.envId = client.envId;
+      a.envId = client.envId; a.capabilityHints = client.capabilityHints;
       a.runId = `mb-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
       const getLivingSummaryFn = this.#d.getLivingSummary ?? settings.getLivingSummary;
 
@@ -528,7 +528,7 @@ export class MainBrainAcpRunner {
         loadDelta(),
         !a.detached ? this.#d.getPreferences?.(topicMeta?.projectId, query) : undefined,
         !a.detached ? this.#d.getTurnContext?.({ conversationId: cid, topicId: tid, inputEntryIds: [...a.inputEntryIds] }).catch(() => undefined) : undefined,
-        ...items.map((s) => this.#prep(client.envId, cid, envs, s)),
+        ...items.map((s) => this.#prep(client.envId, cid, envs, s, client.capabilityHints)),
       ]);
       if (stopped()) return;
       const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));
@@ -547,7 +547,7 @@ export class MainBrainAcpRunner {
         a.doneResolvers.push(s.resolveDone);
         steerTexts.push(s.promptText);
         assertQueuedProject(s.expectedProjectScope, projectScope);
-        const p = await this.#prep(client.envId, cid, envs, s);
+        const p = await this.#prep(client.envId, cid, envs, s, client.capabilityHints);
         attachments.push(...p.atts);
         promptParts.push(p.prompt);
       }

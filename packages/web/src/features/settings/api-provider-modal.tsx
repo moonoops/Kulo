@@ -278,6 +278,7 @@ export function ApiProviderModal({
       purposeFilter={isSubscription ? undefined : addedP} onPurposeFilterChange={isSubscription ? undefined : (p) => patchUi({ addedP: p })}
       allowPurposeChange={!isSubscription} allowProtocolSelect={draft.providerKind === "third-party" || isGateway}
       officialSource={officialSource} presetId={activePresetId}
+      providerId={active?.mode !== "create" ? active?.editingProviderId : undefined} baseUrl={draft.baseUrl}
     />
   );
 

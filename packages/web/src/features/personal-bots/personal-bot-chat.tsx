@@ -9,6 +9,7 @@ import { KuloMarkdown } from "../../kulo-markdown";
 import { PersonalBotAvatar } from "./personal-bot-avatar";
 import {
   personalBotCatalogItem,
+  personalBotDeliveryModeLabel,
   personalBotDisplayName,
   personalBotMessageStatusLabel,
   personalBotStatusText,
@@ -49,6 +50,7 @@ export function PersonalBotChatView({
 
   const name = personalBotDisplayName(bot);
   const status = personalBotStatusText(bot);
+  const deliveryLabel = personalBotDeliveryModeLabel(bot);
   const catalog = personalBotCatalogItem(bot.agentKind);
 
   const loadMessages = useCallback(async () => {
@@ -119,7 +121,9 @@ export function PersonalBotChatView({
         <div className="kulo-personal-bot-chat-meta shrink-0">
           <span className="inline-flex shrink-0 items-center gap-1.5">
             <span className="kulo-personal-bot-dot" data-tone={status.tone} />
-            <span className="kulo-item-description">{status.label}</span>
+            <span className="kulo-item-description">
+              {deliveryLabel ? `${status.label} · ${deliveryLabel}` : status.label}
+            </span>
           </span>
           {bioText && <span className="kulo-item-description min-w-0 flex-1 truncate">{bioText}</span>}
           {caps.length > 0 && (
@@ -168,7 +172,7 @@ export function PersonalBotChatView({
                 </p>
               </div>
               <span className="kulo-item-description">
-                {status.label} · {t("支持接收定时汇报与发送异步任务", "Receives proactive updates & async tasks")}
+                {[status.label, deliveryLabel].filter(Boolean).join(" · ")}
               </span>
             </div>
           ) : (

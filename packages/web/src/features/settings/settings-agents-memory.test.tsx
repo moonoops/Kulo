@@ -159,6 +159,17 @@ describe("external agents, connect cards, workers, and role mutations", () => {
       ...codexClient, kind: "acp" as const, id: `acp:mac:${agentRef}`, label: "Kimi", agentRef,
     }));
     has(rl(acp, {}, [device]), ["Kimi @ 开发电脑 · acp:mac:alpha", "Kimi @ 开发电脑 · acp:mac:beta"]);
+
+    // Multiple named non-ACP instances render their custom names distinctly and support "再添一个"
+    const namedCodex: P.ExternalClientConnection[] = [
+      { ...codexClient, id: "codex:mac", label: "个人 Codex" },
+      { ...codexClient, id: "codex:mac:2", agentRef: "2", label: "工作 Codex" },
+    ];
+    has(rl(namedCodex, {}, [device], true), ["个人 Codex @ 开发电脑", "工作 Codex @ 开发电脑"]);
+    const connectedScan = mkScan([device], [
+      cand("codex", "Codex", device, { alreadyConnected: true, connectedClientId: "codex:mac", connectedVerified: true, version: "1.0" }),
+    ]);
+    has(rc("client", { initialScan: connectedScan }), ["已连接", "再添一个"]);
   });
 
   it("renders ExternalClientsList/Module summaries and all client statuses", () => {
@@ -362,13 +373,31 @@ describe("built-in memory settings and IdentityModule", () => {
       enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null,
     };
     const built = ssr(<BuiltinMemorySection connected initialState={activeSt} />);
-    has(built, ["启用内置记忆", "跨话题检索历史对话", "清空内置记忆"], ["历史摘要", "选择话题", "选择旧对话", "Hindsight"]);
-    cnt(built, /role="switch"/g, 2);
+    has(built, ["启用内置记忆", "跨话题检索历史对话", "RawRAG", "清空内置记忆"], ["历史摘要", "选择话题", "选择旧对话", "Hindsight"]);
+    cnt(built, /role="switch"/g, 3);
     cnt(built, /<button\b/g, 1);
+    const enabledRawRag: P.RawRagStateView = {
+      config: {
+        enabled: true, revision: 2,
+        embedding: { source: "local", presetId: "local-e5-small" },
+        rerank: { source: "local", presetId: "local-bge-reranker-base" },
+      },
+      status: {
+        active: false, degradedReason: "Embedding 本机模型尚未准备，当前使用全文检索",
+        embedding: { state: "unprepared" }, rerank: { state: "unprepared" },
+        indexing: { pending: false, indexedChunks: 0, totalChunks: 0, indexedMemories: 0, totalMemories: 0 },
+      },
+      localPresets: {
+        embedding: [{ id: "local-e5-small", label: "multilingual-e5-small (int8)", sizeMb: 129, dim: 384 }],
+        rerank: [{ id: "local-bge-reranker-base", label: "bge-reranker-base (int8)", sizeMb: 282 }],
+      },
+    };
+    const withRawRag = ssr(<BuiltinMemorySection connected settings={makeSettings()} initialState={activeSt} initialRawRag={enabledRawRag} />);
+    has(withRawRag, ["RawRAG", "Embedding 模型", "Rerank 模型", "准备本地模型"], ["Hindsight"]);
     for (const state of [{ ...activeSt, enabled: false }, { ...activeSt, blocked: true }]) {
-      has(ssr(<BuiltinMemorySection connected initialState={state} />), [], ["跨话题检索历史对话", "选择旧对话", "历史摘要", "选择话题"]);
+      has(ssr(<BuiltinMemorySection connected initialState={state} />), [], ["跨话题检索历史对话", "RawRAG", "选择旧对话", "历史摘要", "选择话题"]);
     }
-    has(ssr(<BuiltinMemorySection connected={false} initialState={activeSt} />), [], ["跨话题检索历史对话", "选择旧对话", "选择话题"]);
+    has(ssr(<BuiltinMemorySection connected={false} initialState={activeSt} />), [], ["跨话题检索历史对话", "RawRAG", "选择旧对话", "选择话题"]);
     has(ssr(<BuiltinMemorySection connected initialState={{ ...activeSt, blocked: true, replicaPaused: true }} />),
       ["备机接管后无法核对最新授权", "清空内置记忆"], ["跨话题检索历史对话", "选择旧对话", "选择话题"]);
     const loadingHtml = ssr(<BuiltinMemorySection connected />);
@@ -376,7 +405,7 @@ describe("built-in memory settings and IdentityModule", () => {
     expect(loadingHtml.match(/<button\b[^>]*>清空内置记忆<\/button>/)?.[0]).toContain("disabled");
 
     const panelHtml = ssr(<MemorySettingsPanel connected initialState={activeSt} />);
-    has(panelHtml, ["内置记忆", "启用内置记忆", "清空内置记忆"], ["Hindsight"]);
+    has(panelHtml, ["内置记忆", "启用内置记忆", "清空内置记忆"], ["长期偏好", "还没有保存的偏好", "Hindsight"]);
 
     const idHtml = ssr(<IdentityModule settings={makeSettings()} onSettingsUpdated={noop} />);
     has(idHtml, ["身份约定", "协作关系", "长期记忆", "近期工作", "内置记忆"], ["工作台名称", "Hindsight"]);

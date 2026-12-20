@@ -5,10 +5,12 @@ import { Toast } from "@heroui/react";
 import { I18nProvider } from "react-aria-components";
 import "./kulo.css";
 import { App } from "./App";
+import { AppErrorBoundary } from "./app-error-boundary";
 import { useI18n } from "./kulo-i18n";
 import { installNavigationMotion } from "./features/shell/navigation-motion";
 
 let desktopReadyReported = false;
+const isDesktopStartupPending = () => Boolean(window.kuloDesktop?.ready) && !desktopReadyReported;
 
 function KuloApplication() {
   const { locale } = useI18n();
@@ -27,7 +29,13 @@ function KuloApplication() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<StrictMode><KuloApplication /></StrictMode>);
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <AppErrorBoundary isStartupPending={isDesktopStartupPending}>
+      <KuloApplication />
+    </AppErrorBoundary>
+  </StrictMode>,
+);
 
 if (import.meta.env.PROD) {
   if (!window.isSecureContext || !("serviceWorker" in navigator)) {

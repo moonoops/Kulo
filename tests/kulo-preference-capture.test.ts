@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
-import type { MemoryPreferencesView } from "@kulo/protocol";
 import { describe, expect, it } from "vitest";
 import { preferenceInstruction, preferenceMarkdown, readPreferences } from "../packages/hub/src/memory-preferences.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
@@ -22,14 +21,7 @@ async function setup(suggestion?: string) {
     await d.memory.history.drain();
     return prompt;
   };
-  const accept = async (view: MemoryPreferencesView) => {
-    const r = await f.api!.post<MemoryPreferencesView>("/api/builtin-memory/preferences", {
-      action: "accept", id: view.proposals[0]!.id, expectedRevision: view.revision,
-    }, { headers: { Origin: f.server!.url } });
-    expect(r.status).toBe(200);
-    return r.data;
-  };
-  return { hub, say, get: () => readPreferences(d), md: (q: string) => preferenceMarkdown(d, {}, q), accept };
+  return { hub, say, get: () => readPreferences(d), md: (q: string) => preferenceMarkdown(d, {}, q) };
 }
 
 describe("built-in preference capture from chat", () => {
@@ -82,8 +74,8 @@ describe("built-in preference capture from chat", () => {
     expect(await say("我的口味偏好是什么？")).not.toContain(marker);
   });
 
-  it("requires confirmation before changing a default without conflating other attributes", async () => {
-    const { say, get, accept, md } = await setup();
+  it("supersedes an explicit default in place without conflating other attributes or queueing proposals", async () => {
+    const { say, get, md } = await setup();
     await say("记住我喝咖啡不加糖");
     const previous = (await get()).entries[0]!;
     await say("记住我喝咖啡要加冰");
@@ -91,25 +83,25 @@ describe("built-in preference capture from chat", () => {
     await say("以后我喝咖啡要加糖");
     const view = await get();
     expect(view.entries).toHaveLength(3);
-    expect(view.proposals).toMatchObject([{ current: "我喝咖啡不加糖", text: "我喝咖啡要加糖" }]);
-    const prompt = await say("帮我选杯咖啡");
-    expect(prompt).toContain("我喝咖啡不加糖");
-    expect(prompt).not.toContain("我喝咖啡要加糖");
-    const changed = await accept(view);
-    expect(changed.entries.find(e => e.id === previous.id)).toMatchObject({
+    expect(view.proposals).toEqual([]);
+    expect(view.entries.find(e => e.id === previous.id)).toMatchObject({
       text: "我喝咖啡要加糖", version: 2, previous: [{ text: "我喝咖啡不加糖" }],
     });
+    const prompt = await say("帮我选杯咖啡");
+    expect(prompt).toContain("我喝咖啡要加糖");
+    expect(prompt).not.toContain("我喝咖啡不加糖");
     const text = await md("我喝咖啡不加糖吗？");
     expect(text).toContain("我喝咖啡要加糖");
     expect(text).not.toContain("我喝咖啡不加糖");
     expect(text).toContain("我喝咖啡要加冰");
     expect(text).toContain("我喝奶茶要加糖");
     await say("以后喝奶茶要三分糖");
-    expect((await get()).proposals).toMatchObject([{ current: "我喝奶茶要加糖", text: "喝奶茶要三分糖" }]);
+    expect((await get()).entries.map(e => e.text)).toContain("喝奶茶要三分糖");
+    expect((await get()).proposals).toEqual([]);
   });
 
-  it("binds a conflicting instruction to a previously stored preference without changing the id", async () => {
-    const { say, get, hub, accept } = await setup();
+  it("binds an updated instruction to a previously stored preference without changing the id", async () => {
+    const { say, get, hub } = await setup();
     await say("记住我喝红茶不要放糖");
     const before = (await get()).entries[0]!;
     await hub.harness.commit(async tx => {
@@ -117,17 +109,17 @@ describe("built-in preference capture from chat", () => {
       entry.key = createHash("sha256").update(JSON.stringify([null, "喝红茶不要放糖"])).digest("hex");
     }, BG);
     await say("以后我喝红茶要加糖");
-    const review = await get();
-    expect(review.proposals).toMatchObject([{ current: before.text, text: "我喝红茶要加糖" }]);
-    expect((await accept(review)).entries).toMatchObject([{ id: before.id, text: "我喝红茶要加糖" }]);
+    const updated = await get();
+    expect(updated.proposals).toEqual([]);
+    expect(updated.entries).toMatchObject([{ id: before.id, text: "我喝红茶要加糖", version: 2 }]);
   });
 
-  it("holds a reversed communication instruction for confirmation", async () => {
+  it("replaces a reversed communication instruction directly in chat", async () => {
     const { say, get } = await setup();
     await say("往后别给我发语音");
     await say("以后给我发语音");
     expect(await get()).toMatchObject({
-      entries: [{ text: "别给我发语音" }], proposals: [{ current: "别给我发语音", text: "给我发语音" }],
+      entries: [{ text: "给我发语音", version: 2, previous: [{ text: "别给我发语音" }] }], proposals: [],
     });
   });
 
@@ -135,16 +127,15 @@ describe("built-in preference capture from chat", () => {
     const { say, hub, md, get } = await setup();
     await say("记住我喝咖啡不加糖");
     await say("以后我喝咖啡要加糖");
-    // Recreate a pre-upgrade database with both sources marked as confirmed.
+    // Recreate a pre-upgrade database with both sources stored as separate entries.
     await hub.harness.commit(async tx => {
       const p = (await tx.doc(BuiltinMemoryDoc)).preferences!;
-      const old = p.entries[0]!, next = p.proposals[0]!;
+      const latest = p.entries[0]!, older = latest.previous[0]!;
       const key = (value: string) => createHash("sha256").update(JSON.stringify([null, value])).digest("hex");
-      old.key = key("喝咖啡不加糖");
-      p.entries.push({
-        id: randomUUID(), key: key("喝咖啡要加糖"), text: next.text, sources: [{ ...next.source }],
-        version: 1, previous: [], updatedAt: old.updatedAt + 1,
-      });
+      p.entries = [
+        { id: randomUUID(), key: key("喝咖啡不加糖"), text: older.text, sources: older.sources, version: 1, previous: [], updatedAt: latest.updatedAt - 1 },
+        { id: latest.id, key: key("喝咖啡要加糖"), text: latest.text, sources: latest.sources, version: 1, previous: [], updatedAt: latest.updatedAt },
+      ];
       p.proposals = [];
     }, BG);
     const text = await md("我喝咖啡不加糖吗？");

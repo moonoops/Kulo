@@ -15,8 +15,8 @@ export type HomeCollection = "schedules" | "archives";
 export const SETTINGS_PAGES = {
   appearance: ["general", "appearance", "通用", "General", "外观 主题 语言 字体 通知 打扰方式 后台运行", "sliders"],
   profile: ["general", "identity", "助理身份", "Assistant", "称呼 显示名称 身份约定 协作关系 近期工作", "psychology"],
-  memory: ["general", "identity", "记忆", "Memory", "长期记忆 偏好 内置记忆 历史 清除", "memory"],
-  models: ["ai", "models", "模型 & 订阅", "Models & subscriptions", "新话题默认 AI 默认模型 思考强度 第三方 Agent AI 应用 Codex Antigravity Claude API 提供商 额度 后台模型 云端分拣", "token"],
+  memory: ["general", "identity", "记忆", "Memory", "长期记忆 内置记忆 历史 清除 RawRAG embedding rerank 向量 重排", "memory"],
+  models: ["ai", "models", "模型 & 订阅", "Models & subscriptions", "API & 订阅 第三方 Agent AI 应用 Codex Antigravity Claude API 提供商 默认模型 新话题默认 AI 思考强度 后台模型 云端分拣", "token"],
   personalBots: ["ai", "workers", "个人助理", "Personal Bots", "第三方 Personal Bots GPT Dots Grokbot Grok Bot Meta Muse Gemini Agent Spark 个人智能体", "message"],
   roles: ["ai", "workers", "角色与运行", "Roles & runtime", "智能体 角色预设 并发 沙箱 运行设置 自动归档", "team"],
   capabilities: ["ai", "capabilities", "工具技能", "Tools & skills", "已连接工具 工具参数 自定义技能 Skills 图像 语音 通话 视频通话 Live 搜索 电脑操控", "tools"],

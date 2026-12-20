@@ -147,6 +147,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
 
   refreshExternalClientModels(cid: string, c = BG) { return this._rt.externalClientAdmin.refreshModels(cid, c); }
   verifyExternalClient(cid: string, o: { commandId?: string; expectedRevision?: number } = {}, c = BG) { return this._rt.externalClientAdmin.verifyClient(cid, o, c); }
+  renameExternalClient(cid: string, label: string, rev?: number, c = BG) { return this._rt.externalClientAdmin.renameClient(cid, label, rev, c); }
   removeExternalClient(cid: string, rev?: number, c = BG) { return this._rt.externalClientAdmin.removeClient(cid, rev, c); }
 
   rollbackSettings(toRev: number, expectedRev: number, c = BG, opts?: { allowTrustModeChange?: boolean }) {

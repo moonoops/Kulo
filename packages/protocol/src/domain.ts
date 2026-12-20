@@ -164,12 +164,14 @@ export interface ExecutorSlotsConfig {
 }
 
 export type ModelModality = "text" | "image" | "audio" | "video" | "pdf";
-export const MODEL_PURPOSES = ["chat", "image", "tts", "asr", "live"] as const;
+export const MODEL_PURPOSES = ["chat", "image", "tts", "asr", "live", "embedding", "rerank"] as const;
 export type ModelPurpose = (typeof MODEL_PURPOSES)[number];
 export const MODEL_PROTOCOL_ADAPTERS = [
   "openai-image", "gemini-image", "vertex-image", "custom-image",
   "openai-speech", "minimax-t2a", "gemini-tts", "fish-tts",
   "openai-asr", "openai-realtime", "gemini-live", "vertex-live",
+  "openai-embedding", "gemini-embedding", "vertex-embedding",
+  "standard-rerank", "dashscope-rerank",
 ] as const;
 export type ModelProtocolAdapter = (typeof MODEL_PROTOCOL_ADAPTERS)[number];
 
@@ -177,6 +179,8 @@ const IMAGE_MODEL_ID_PATTERN = /(?:^|\/)(?:gpt-image(?:-|$)|chatgpt-image(?:-|$)
 const LIVE_MODEL_ID_PATTERN = /(?:^|[/-])(?:gpt-realtime|gpt-4o-realtime|gpt-live|gemini-live|gemini-[^/]*-live|gemini-[^/]*-native-audio)(?:[-.@]|$)/i;
 const TTS_MODEL_ID_PATTERN = /(?:^|[/-])(?:tts-\d|gpt-4o[^/]*-tts|gpt-audio[^/]*-tts|gemini-[^/]*-tts|speech-\d[\d.]*|qwen\d*-tts|cosyvoice|fish-speech|s[23](?:\.\d+)?-pro(?:-free)?|kokoro)(?:[-.@]|$)/i;
 const ASR_MODEL_ID_PATTERN = /(?:^|[/-])(?:whisper(?:[-.@]|$)|gpt-4o[^/]*-transcribe|sensevoice|paraformer|funasr|canary-qwen)(?:[-.@]|$)/i;
+const RERANK_MODEL_ID_PATTERN = /(?:^|[/-])(?:rerank(?:er)?(?:[-.:@\d]|$)|bge-reranker|jina-reranker|qwen\d*-reranker|gte-rerank)/i;
+const EMBEDDING_MODEL_ID_PATTERN = /(?:^|[/-])(?:text-embedding|gemini-embedding|embedding(?:[-.\d:]|$)|embed-|bge-(?:large|base|small|m3)(?:[-.:@]|$)|jina-embeddings?|nomic-embed|mxbai-embed|snowflake-arctic-embed|multilingual-e5|qwen\d*-embedding|gte-(?:large|base|small|multilingual)|voyage-(?:3|2|large|lite|multilingual|code|finance|law))/i;
 
 export function inferModelPurpose(model: { id: string; purpose?: ModelPurpose; outputModalities?: readonly ModelModality[] }): ModelPurpose {
   if (model.purpose && (MODEL_PURPOSES as readonly string[]).includes(model.purpose)) return model.purpose;
@@ -184,6 +188,8 @@ export function inferModelPurpose(model: { id: string; purpose?: ModelPurpose; o
   if (LIVE_MODEL_ID_PATTERN.test(model.id)) return "live";
   if (TTS_MODEL_ID_PATTERN.test(model.id)) return "tts";
   if (ASR_MODEL_ID_PATTERN.test(model.id)) return "asr";
+  if (RERANK_MODEL_ID_PATTERN.test(model.id)) return "rerank";
+  if (EMBEDDING_MODEL_ID_PATTERN.test(model.id)) return "embedding";
   return "chat";
 }
 export const isImageGenerationModel = (model: { id: string; purpose?: ModelPurpose; outputModalities?: readonly ModelModality[] }) => inferModelPurpose(model) === "image";
@@ -201,6 +207,13 @@ export function defaultProtocolAdapterForModel(purpose: ModelPurpose, modelId: s
   }
   if (purpose === "asr") return "openai-asr";
   if (purpose === "live") return isVertex ? "vertex-live" : isGoogle || /(?:^|\/)gemini-/.test(lower) ? "gemini-live" : "openai-realtime";
+  if (purpose === "embedding") {
+    return isVertex ? "vertex-embedding"
+      : isGoogle || /(?:^|\/)(?:gemini-embedding|text-embedding-00\d|embedding-001)/.test(lower) ? "gemini-embedding" : "openai-embedding";
+  }
+  if (purpose === "rerank") {
+    return preset === "alibaba-cn" || preset === "qwen-token-plan-cn" || /(?:^|\/)gte-rerank/.test(lower) ? "dashscope-rerank" : "standard-rerank";
+  }
   return undefined;
 }
 

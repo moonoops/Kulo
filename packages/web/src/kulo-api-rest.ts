@@ -338,6 +338,8 @@ export const kuloRest = {
     rest.post<P.ExternalAgentQuickConnectResult>(`${API.ec}/connect`, body, opts),
   refreshExternalClient: idR<{ settings: SetV; client: P.ExternalClientConnection }>(API.ec, "/refresh"),
   verifyExternalClient: idOpt<{ commandId?: string; expectedRevision?: number }, P.ExternalAgentVerifyClientResult>(API.ec, "/verify"),
+  renameExternalClient: (id: string, body: { label: string; expectedRevision?: number }) =>
+    rest.patch<{ settings: SetV; client: P.ExternalClientConnection }>(`${API.ec}/${enc(id)}`, body),
   removeExternalClient: (id: string, expectedRevision?: number) => rest.del<{ settings: SetV }>(`${API.ec}/${enc(id)}${qs({ expectedRevision })}`),
   saveSettingsBlock: (block: P.SettingsBlockName, expectedRevision: number, value: unknown, opts?: SigOpt) =>
     syncSet(rest.post<SetRes>(`${API.set}/${block}`, { expectedRevision, value }, opts).then((r) => {
@@ -348,8 +350,6 @@ export const kuloRest = {
     syncSet(rest.post<SetRes>(`${API.set}/rollback`, { toRevision, expectedGlobalRevision })),
   listIdentityFiles: g<P.IdentityList>(`${API.id}/files`),
   getPersonality: g<P.PersonalitySnapshot>(API.per),
-  getUsageCaps: g<P.UsageCapsSnapshot>("/api/usage-caps"),
-  saveUsageCaps: pB<P.UsageCapsUpdateInput, P.UsageCapsSnapshot>("/api/usage-caps", "put"),
   resolveComputerHandoff: (id: string, action: "done" | "cancel", note?: string) =>
     rest.post<{ ok: boolean; status: string }>(`${API.tkt}/${enc(id)}/computer-handoff`, { action, ...(note ? { note } : {}) }),
   savePersonalitySettings: pB<P.PersonalitySettingsRequest, P.PersonalitySnapshot>(`${API.per}/settings`),
@@ -392,7 +392,7 @@ export const kuloRest = {
   }, { bot: P.PersonalBridgeAccountView; guide: P.PersonalBotConnectGuide; ingress: P.RemoteBridgeIngressStatus }>("/api/remote-agents/bots/connect"),
   updatePersonalBot: (accountId: string, patch: {
     displayName?: string; bio?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport;
-    localCdpUrl?: string; localBotId?: string;
+    localCdpUrl?: string; localBotId?: string; webhookUrl?: string; webhookSecret?: string; clearWebhook?: boolean;
   }) => rest.patch<P.PersonalBridgeAccountView>(`/api/remote-agents/bots/${enc(accountId)}`, patch),
   deletePersonalBot: (accountId: string) => rest.del<{ ok: boolean; accountId: string }>(`/api/remote-agents/bots/${enc(accountId)}`),
   listPersonalBotMessages: (accountId: string) =>

@@ -523,7 +523,7 @@ export async function connectAcp(
 
   const isResuming = Boolean(ctx.sessionId), runEpoch = ctx.runEpoch ?? 0;
   let sessionId = ctx.sessionId, activeGen = 0, activePromptId: string | undefined, lastMode: string | undefined;
-  let submitted = false, closed = false, cancelReq = false, permCancel = false, sawOut = false, settled = false, supportsImage = false, sawCmds = false, setupSucceeded = false;
+  let submitted = false, closed = false, cancelReq = false, permCancel = false, sawOut = false, settled = false, supportsImage = false, supportsAudio = false, sawCmds = false, setupSucceeded = false;
   let settleFn: ((reason: string, err?: string) => void) | undefined, replayKick: (() => void) | undefined;
   let stderrTail = "";
   const tools = new Map<string, string>(), bufCfg = new Map<string, unknown[]>();
@@ -654,7 +654,7 @@ export async function connectAcp(
     ctx.assertWorkspace?.();
     const gen = ++activeGen;
     const prompt = buildAcpPromptBlocks({
-      promptText, supportsImage, attachments, expectedInputsDir: ctx.inputsDir,
+      promptText, supportsImage, supportsAudio, attachments, expectedInputsDir: ctx.inputsDir,
       overlapsProtected: ctx.overlapsProtected, onSkip: (r) => ctx.event("state", r),
     });
     if (prompt.some((p) => p.type === "image")) ctx.observe?.({ sentImages: true });
@@ -728,7 +728,7 @@ export async function connectAcp(
       }, flavor?.initializeTimeoutMs ?? 30_000);
     const initModels = lease ? lease.initModels : extractModelsFromAcpInitialize(init);
     const caps = lease ? lease.agentCapabilities : asObj(init.agentCapabilities), sessCaps = asObj(caps.sessionCapabilities);
-    supportsImage = Boolean(asObj(caps.promptCapabilities).image);
+    supportsImage = Boolean(asObj(caps.promptCapabilities).image); supportsAudio = Boolean(asObj(caps.promptCapabilities).audio);
     const capabilityHints = buildAcpCapabilityHints(ctx.binding.kind, caps, posture);
     if (ctx.prewarmOnly) {
       setupSucceeded = true;

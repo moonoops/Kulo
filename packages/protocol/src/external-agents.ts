@@ -256,7 +256,18 @@ export function normalizeExternalContextUsage(input: { usedTokens?: unknown; con
 
 export interface AgentCapabilityHints {
   httpMcp?: boolean;
-  nativeWebSearch?: boolean; imageInput?: boolean; nativeBrowser?: boolean; posture?: MainBrainPosture;
+  nativeWebSearch?: boolean; imageInput?: boolean; audioInput?: boolean; nativeBrowser?: boolean; posture?: MainBrainPosture;
+}
+
+export const EXTERNAL_AUDIO_MIME_TYPES = new Set([
+  "audio/wav", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a",
+  "audio/aac", "audio/ogg", "audio/flac", "audio/webm", "audio/opus", "audio/aiff",
+]);
+
+export function normalizeExternalAudioMimeType(raw?: string): string | undefined {
+  const clean = typeof raw === "string" ? raw.trim().toLowerCase().split(";")[0]?.trim() ?? "" : "";
+  if (!EXTERNAL_AUDIO_MIME_TYPES.has(clean)) return undefined;
+  return clean === "audio/mp3" ? "audio/mpeg" : clean === "audio/m4a" ? "audio/mp4" : clean;
 }
 
 export interface CapabilityArbitrationInput {
@@ -319,9 +330,9 @@ export const EXTERNAL_CLIENT_KIND_LABELS: Readonly<Record<ExternalAgentKind, str
 };
 
 export const externalClientDisplayName = (client: Pick<ExternalClientConnection, "kind" | "label" | "agentRef">): string =>
-  client.kind === "acp" || client.kind === "a2a"
-    ? (client.label?.trim() || client.agentRef?.trim() || EXTERNAL_CLIENT_KIND_LABELS[client.kind])
-    : EXTERNAL_CLIENT_KIND_LABELS[client.kind];
+  client.label?.trim()
+  || (client.kind === "acp" || client.kind === "a2a" ? client.agentRef?.trim() : undefined)
+  || EXTERNAL_CLIENT_KIND_LABELS[client.kind];
 
 export const DIRECT_EXTERNAL_CLIENT_ROLE_PREFIX = "client:";
 export const directExternalClientRoleId = (clientId: string) => `${DIRECT_EXTERNAL_CLIENT_ROLE_PREFIX}${clientId}`;
@@ -526,7 +537,7 @@ export interface ExternalAgentScanCandidate {
 export interface ExternalAgentScanResult { scannedAt: number; devices: Array<{ id: string; name: string; online: boolean }>; candidates: ExternalAgentScanCandidate[] }
 export interface ExternalAgentQuickConnectRequest {
   kind: ExternalAgentKind; envId: string; commandId: string; runTest?: boolean; executable?: string;
-  acpArgs?: string[]; agentRef?: string; cdpUrl?: string; experimental?: boolean; label?: string;
+  acpArgs?: string[]; agentRef?: string; createInstance?: boolean; cdpUrl?: string; experimental?: boolean; label?: string;
   whenToUse?: string; prompt?: string; modelId?: string; thinkingLevel?: string;
   allowSubagents?: boolean; dispatchPolicy?: AgentDispatchPolicy;
 }

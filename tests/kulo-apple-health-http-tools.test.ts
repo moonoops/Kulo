@@ -1077,11 +1077,6 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
     await errMo(owner.post("/training/extract", { text: "b" }), 403, "health_ai_access_disabled");
     await putCfg(true);
     expect(priorGrant.canUseCloud()).toBe(false);
-    const capSpy = vi.spyOn(s.hub.usageCaps, "isCappedFor").mockImplementation((c) => ({ capped: c === "assistant",
-      resetAt: null }));
-    await poll(phone, "?v=2", (await startJ(phone, "?v=2", { text: "cap" })).jobId);
-    eq([capSpy.mock.calls[0]?.[0], s.mockEx!.mock.calls.at(-1)![0].allowCloudFallback], ["assistant", false]);
-    capSpy.mockRestore();
 
     await putCfg(false);
     const csvRes = await s.req("training/import?v=2&format=csv&source=strava&timezone=Asia%2FShanghai", {
@@ -1337,7 +1332,7 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
       const q = new KeyedSerialQueue();
       const s = new AssistantProactiveWakeService({
         harness, now: () => clk.at, agentName: () => "Kulo", redact: (t) => t,
-        canMutateState: () => true, isVoiceCallActive: () => false, shouldSkipCloudWake: async () => false,
+        canMutateState: () => true, isVoiceCallActive: () => false,
         queueChat: (t, fn) => q.enqueue(t, fn), resolveWatchedTopic: async (tid) => ({ topicId: tid, conversation: root }),
         resumeIfNotRecovering: () => harness.resume(), onItemsChanged: vi.fn(), onTopicsChanged: vi.fn(), emitNotification: notice, ...over,
       });
@@ -1357,9 +1352,8 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
     const okBr = new HealthWatchBridge({ harness, now: () => clk.at, eventLog: logPort,
       executeWake: (i) => svc.executeWake(i) });
     eq([await okBr.handleCommittedEvent(evs[0]!), await delivs()], [expect.objectContaining({ wokenCount: 1 }), bDel]);
-    mo(await mkWS({ shouldSkipCloudWake: async () => true }).executeWake({ ...delivered[0]!, matchedRules: [],
-      title: "priv-cuff", summary: "priv-cuff", dedupeExactKey: "cap" }), { status: "fallback_notified",
-      reason: "usage_capped" });
+    mo(await mkWS({ isVoiceCallActive: () => true }).executeWake({ ...delivered[0]!, isCritical: true, matchedRules: [],
+      title: "priv-cuff", summary: "priv-cuff", dedupeExactKey: "cap" }), { status: "deferred_by_voice" });
     expect(notice).toHaveBeenCalledWith(expect.objectContaining({ privateContext: true, summary: NEUTRAL_ZH }));
     no(notice.mock.calls, "priv-cuff");
     is(isAssistantSourceEnabled(await harness.snapshot(AssistantDoc, BG), "COM.APPLE.HEALTH"), true);

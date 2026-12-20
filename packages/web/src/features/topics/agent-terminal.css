@@ -1,7 +1,9 @@
 @reference "../../kulo.css";
 .kulo-agent-profile { min-width: 0; width: 100%; color: var(--foreground); }
+.kulo-agent-profile[data-calling="true"] { border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); background: var(--kulo-list-background); }
 .kulo-agent-profile-header { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; min-width: 0; border-radius: var(--kulo-list-radius);
   background: var(--surface-secondary); transition: background-color 100ms var(--ease-out); }
+:where(.kulo-agent-profile[data-calling="true"]) .kulo-agent-profile-header { border-radius: calc(var(--kulo-list-radius) - 1px) calc(var(--kulo-list-radius) - 1px) 0 0; background: transparent; }
 @media (hover: hover) {
   .kulo-agent-profile-header:has(> .kulo-agent-profile-overview:hover),
   .kulo-agent-profile-header:has(> .kulo-agent-profile-overview[data-hovered="true"]) { background: color-mix(in oklab, var(--foreground) 6%, var(--surface-secondary)); }
@@ -21,6 +23,6 @@
 @media (min-height: 640px) {
   .kulo-agent-profile-header[data-call-view="audio"] { --call-avatar-size: 88px; }
 }
-.kulo-agent-profile[data-calling="true"] .kulo-voice-call { border-block: 1px solid var(--border); }
+.kulo-agent-profile[data-calling="true"] .kulo-voice-call { border-top: 1px solid var(--separator); }
 @media (prefers-reduced-motion: reduce) { .kulo-agent-profile-header { transition: none; } }
 :root[data-reduce-motion="true"] .kulo-agent-profile-header { transition: none; }

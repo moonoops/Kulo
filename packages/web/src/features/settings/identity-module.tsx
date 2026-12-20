@@ -154,7 +154,7 @@ export function IdentityModule({
       </div>
     )],
     ["memory", t("长期记忆", "Long-term memory"), (
-      <MemorySettingsPanel connected={connected} onDirtyChange={handlers.dirty.memory} onBusyChange={handlers.busy.memory} />
+      <MemorySettingsPanel connected={connected} settings={settings} onBusyChange={handlers.busy.memory} />
     )],
     ["recent", t("近期工作", "Recent work"), <RecentWorkPanel controls={p} />],
   ];

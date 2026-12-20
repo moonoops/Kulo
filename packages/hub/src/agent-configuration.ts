@@ -117,7 +117,7 @@ const SHARED_KEYS = [
   "kind", "envId", "executable", "acpArgs", "agentRef", "cdpUrl", "experimental", "dispatchPolicy",
   "executionPlane", "bridgeTransport", "endpointUrl", "webhookRef", "credentialRef", "bridgeAccountId", "privacyTier",
 ] as const;
-const QUICK_CONNECT_KEYS = new Set<string>(["clientId", "commandId", "runTest", ...SHARED_KEYS]);
+const QUICK_CONNECT_KEYS = new Set<string>(["clientId", "commandId", "runTest", "createInstance", ...SHARED_KEYS]);
 const PATCH_KEYS = new Set<string>(["readOnly", ...SHARED_KEYS]);
 const TEXT_LIMITS = [["label", 120, false], ["whenToUse", 2000, true], ["prompt", 16_000, true], ["modelId", 512, false]] as const;
 const MSG_DEV = "请选择已连接的电脑执行设备。";
@@ -446,6 +446,7 @@ export class KuloAgentConfiguration {
     const ck = parseKind(input.kind);
     const envId = identifier(input.envId);
     if (input.runTest !== undefined && typeof input.runTest !== "boolean") fail(400, "invalid_agent_configuration", "测试参数无效。");
+    if (input.createInstance !== undefined && typeof input.createInstance !== "boolean") fail(400, "invalid_agent_configuration", "多实例参数无效。");
     const f = parseBindingPatch(input, ck);
     const executionPlane = f.executionPlane ?? (P.isCloudExternalAgentKind(ck) || envId === P.HUB_REMOTE_ENV_ID ? "hub" : undefined);
     const bridgeTransport = f.bridgeTransport ?? (P.isPersonalExternalAgentKind(ck) && envId === P.HUB_REMOTE_ENV_ID ? "remote_bridge" : undefined);
@@ -462,6 +463,8 @@ export class KuloAgentConfiguration {
       if (!P.isValidCustomAcpAgentRef(f.agentRef ?? "")) {
         fail(400, "invalid_agent_configuration", "自定义 ACP 客户端必须提供有效标识（以字母或数字开头，最多 64 字符）。");
       }
+    } else if (f.agentRef && ck !== "grok-bot" && !P.isValidCustomAcpAgentRef(f.agentRef)) {
+      fail(400, "invalid_agent_configuration", "客户端实例标识格式无效（以字母或数字开头，仅允许字母、数字及 . _ -，最多 64 字符）。");
     }
     return this.#runIdempotent<P.ExternalAgentQuickConnectResult>("quickConnect", clientId, commandId, input, guard, async ({ key, fp, state }) => {
       const committed = state?.clientCommits?.[key];
@@ -477,10 +480,29 @@ export class KuloAgentConfiguration {
         commit = committed;
         verificationLevel = commit.client.verifiedAt ? "roundtrip" : "protocol";
       } else {
-        const expectedRevision = this.#o.settings().blocks.roles.revision;
+        const curSettings = this.#o.settings();
+        const expectedRevision = curSettings.blocks.roles.revision;
+        let resolvedAgentRef = f.agentRef || undefined;
+        let autoSuffix: number | undefined;
+        if (input.createInstance === true && !resolvedAgentRef) {
+          const existingIds = new Set(
+            P.deriveConnectedExternalClients(curSettings.blocks.roles.value, curSettings.externalClients).map((c) => c.id),
+          );
+          if (existingIds.has(P.externalClientConnectionId({ kind: ck, envId }))) {
+            for (let i = 2; i < 1000; i += 1) {
+              const cand = String(i);
+              if (!existingIds.has(P.externalClientConnectionId({ kind: ck, envId, agentRef: cand }))) {
+                resolvedAgentRef = cand;
+                autoSuffix = i;
+                break;
+              }
+            }
+            if (!resolvedAgentRef) resolvedAgentRef = randomUUID().replace(/-/g, "").slice(0, 8);
+          }
+        }
         const binding: P.ExternalAgentBinding = compact({
           kind: ck, envId, executable: f.executable || undefined, acpArgs: f.acpArgs,
-          agentRef: f.agentRef || undefined, cdpUrl: f.cdpUrl || undefined, experimental: f.experimental,
+          agentRef: resolvedAgentRef, cdpUrl: f.cdpUrl || undefined, experimental: f.experimental,
           executionPlane, bridgeTransport,
           endpointUrl: f.endpointUrl || undefined, webhookRef: f.webhookRef || undefined,
           credentialRef: f.credentialRef || undefined, bridgeAccountId: f.bridgeAccountId || undefined,
@@ -492,8 +514,11 @@ export class KuloAgentConfiguration {
         if (d.authenticated === false) fail(409, "agent_not_authenticated", `${item.label} 尚未在 ${device.name} 完成登录，请先在原客户端登录后重试。`);
         if (d.version) binding.version = d.version;
         binding.capabilities = d.capabilities;
-        const lang = this.#o.settings().blocks?.presentation?.value?.language;
-        const resolvedLabel = f.label || (ck === "acp" && f.agentRef ? f.agentRef : item.label);
+        const lang = curSettings.blocks?.presentation?.value?.language;
+        const resolvedLabel = f.label?.trim()
+          || (autoSuffix ? `${item.label} ${autoSuffix}` : (ck === "acp" || ck === "a2a") && resolvedAgentRef ? resolvedAgentRef : item.label);
+        const explicitClientLabel = f.label?.trim()
+          || (autoSuffix ? `${item.label} ${autoSuffix}` : (binding.kind === "acp" || binding.kind === "a2a") ? resolvedLabel : undefined);
         verificationLevel = "protocol";
         if (input.runTest !== false && isStable) {
           const tempDraft: P.AgentConfigurationDraft = compact({
@@ -514,7 +539,7 @@ export class KuloAgentConfiguration {
         const client: P.ExternalClientConnection = {
           id: P.externalClientConnectionId(binding), ...cp(binding),
           ...(d.accountRef && binding.version === d.version ? { accountRef: d.accountRef } : {}),
-          ...((binding.kind === "acp" || binding.kind === "a2a") && resolvedLabel ? { label: resolvedLabel } : {}),
+          ...(explicitClientLabel ? { label: explicitClientLabel } : {}),
           ...(binding.version === d.version && detectedToolHints(d) ? { capabilityHints: detectedToolHints(d) } : {}),
           models: cp(d.models ?? []), updatedAt: Date.now(),
         };

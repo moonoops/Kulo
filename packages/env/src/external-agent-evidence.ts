@@ -92,10 +92,12 @@ export function attachMatchingHistory(d: P.ExternalAgentDetection, binding: P.Ex
 
 export function buildAcpCapabilityHints(kind: P.ExternalAgentKind, caps: RpcValue, postureOverride?: P.MainBrainPosture): P.AgentCapabilityHints {
   const flavor = getAcpFlavor(kind), hints = flavor?.capabilityHints;
+  const promptCaps = asObj(caps.promptCapabilities);
   return {
     httpMcp: Boolean(asObj(caps.mcpCapabilities).http || flavor?.supportsHttpMcpWithoutCap),
     nativeWebSearch: hints?.nativeWebSearch ?? false,
-    imageInput: Boolean(asObj(caps.promptCapabilities).image),
+    imageInput: Boolean(promptCaps.image),
+    ...(promptCaps.audio ? { audioInput: true } : {}),
     nativeBrowser: hints?.nativeBrowser ?? false,
     posture: hints?.posture ?? postureOverride ?? P.mainBrainPostureForKind(kind),
   };

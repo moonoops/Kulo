@@ -426,7 +426,13 @@ export async function prepareRuntimePayload(stage, opts = {}) {
     await trimPackage(d, extra);
   }
   const hubScripts = hb("scripts");
-  if (existsSync(hubScripts)) for (const n of await fs.readdir(hubScripts)) if (n !== "voice-asr-worker.cjs") await rmForce(join(hubScripts, n), true);
+  const keepHubScripts = new Set(["voice-asr-worker.cjs", "rawrag-model-worker.mjs"]);
+  if (existsSync(hubScripts)) for (const n of await fs.readdir(hubScripts)) if (!keepHubScripts.has(n)) await rmForce(join(hubScripts, n), true);
+  try {
+    const ortDist = dirname(createRequire(hb("package.json")).resolve("onnxruntime-web/ort-wasm-simd-threaded.wasm"));
+    const keepOrt = new Set(["ort.wasm.bundle.min.mjs", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]);
+    if (existsSync(ortDist)) for (const n of await fs.readdir(ortDist)) if (!keepOrt.has(n)) await rmForce(join(ortDist, n), true);
+  } catch { /* onnxruntime-web optional in non-hub layouts */ }
   await cpRec(join(srcRoot, "packages/web/dist"), st("web/dist"));
   for (const f of ["node_modules/.modules.yaml", "node_modules/.pnpm/lock.yaml", "node_modules/.pnpm-workspace-state-v1.json"]) await rmForce(st(f));
   if (isWin(plat)) await rmForce(st("node_modules/.pnpm"), true);

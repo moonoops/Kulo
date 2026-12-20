@@ -20,7 +20,7 @@ export interface RawDiscoveredModel {
 const MAX_PAGES = 100;
 const MAX_MODELS = 50_000;
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
-const GOOGLE_GEN_METHODS = new Set(["generateContent", "streamGenerateContent", "generateImages", "generateImage", "bidiGenerateContent"]);
+const GOOGLE_GEN_METHODS = new Set(["generateContent", "streamGenerateContent", "generateImages", "generateImage", "bidiGenerateContent", "embedContent", "batchEmbedContents"]);
 const DECOMPRESS: Record<string, (b: Buffer, o: { maxOutputLength: number }) => Buffer> = {
   gzip: gunzipSync, br: brotliDecompressSync, deflate: inflateSync,
 };
@@ -153,14 +153,13 @@ function responsePage(json: unknown, api: P.CustomProviderApi): { models: RawDis
     const resName = readNonEmptyString(item.name) ?? "";
     const id = readNonEmptyString(item.id) ?? resName.replace(/^(?:publishers\/[^/]+\/)?models\//, "");
     if (!id) throw new Error("模型列表响应包含无效的模型 ID。");
-    if (/(?:^|[/-])(?:text-embedding|gemini-embedding|embedding-\d|embed-)(?:[-.@\w]*)$/i.test(id)) return [];
     const methods = Array.isArray(item.supportedGenerationMethods) ? item.supportedGenerationMethods : undefined;
     if (api === "google-generative-ai" && methods && P.inferModelPurpose({ id }) === "chat" && !methods.some((m) => GOOGLE_GEN_METHODS.has(String(m)))) return [];
     const name = readNonEmptyString(item.display_name) ?? readNonEmptyString(item.displayName)
       ?? (resName && !/^(?:publishers\/[^/]+\/)?models\//.test(resName) ? resName : undefined);
     const top = asRecord(item.top_provider);
     const arch = asRecord(item.architecture);
-    const inputModalities = sanitizeModalitiesList(item.input_modalities ?? item.inputModalities ?? arch?.input_modalities);
+    const inputModalities = sanitizeModalitiesList(item.input_modalities ?? item.inputModalities ?? arch?.input_modalities, { mapFileToPdf: true });
     const outputModalities = sanitizeModalitiesList(item.output_modalities ?? item.outputModalities ?? arch?.output_modalities);
     const params = Array.isArray(item.supported_parameters) ? item.supported_parameters.filter((v): v is string => typeof v === "string") : undefined;
     const reasoning = typeof item.reasoning === "boolean" ? item.reasoning
@@ -170,6 +169,7 @@ function responsePage(json: unknown, api: P.CustomProviderApi): { models: RawDis
     const purpose: P.ModelPurpose | undefined =
       (methods?.some((m) => m === "generateImages" || m === "generateImage") || P.isImageGenerationModel(compact({ id, outputModalities }))) ? "image"
       : methods?.includes("bidiGenerateContent") && inferred === "chat" ? "live"
+      : methods?.some((m) => m === "embedContent" || m === "batchEmbedContents") && inferred === "chat" ? "embedding"
       : inferred !== "chat" ? inferred : undefined;
     const cw = item.context_window ?? item.context_length ?? item.inputTokenLimit ?? top?.context_length;
     const mt = item.max_tokens ?? item.max_output_tokens ?? item.outputTokenLimit ?? top?.max_completion_tokens;

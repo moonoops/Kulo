@@ -206,7 +206,7 @@ async function openFx(
     const t = await tkt(id);
     return t && pred(t) ? t : undefined;}, ms);
   const waitReady = (id: string) => waitSt(hub, id, "ready", { timeoutMs: 10_000 });
-  const setQuota = (id: string, kind: "provider_quota" | "usage_cap",
+  const setQuota = (id: string, kind: "provider_quota" | "external_quota",
     detail: string) => editT(id, (t) => {
     const now = Date.now();
     Object.assign(t, { status: "waiting", waiting: { reason: "quota", since: now, detail },
@@ -388,7 +388,7 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
       },
     );
     const { hub } = fx;
-    const { harness, envManager, projects, connectionManager, usageCaps } = hub;
+    const { harness, envManager, projects, connectionManager } = hub;
     const cId = `codex:${envManager.localEnvId}`;
     await hub.harness.commit(async (tx) => {
       const dDoc = await tx.doc(SetDoc);
@@ -430,7 +430,7 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
     const before = attempt1;
     let steers = 0;
     const noF = () => false;
-    const probe = new Reconciler({harness, envManager, projects, connectionManager, usageCaps,
+    const probe = new Reconciler({harness, envManager, projects, connectionManager,
       runtimeGates: { isClosed: noF, isRecovering: noF, isHandoverBarrierActive: noF,
         resumeIfNotRecovering: noop, broadcastTickets: anoop,
           recordTicketOutwardAction: anoop }, ports: {
@@ -470,7 +470,7 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
     const done3 = await fx.waitReady(d.id);
     eq([done3.runEpoch, resumedModels.at(-1)], [3, M3]);});
 
-  it("external ACP quota, usage_cap/project rev & stuck escalation", async () => {
+  it("external ACP quota, project rev & stuck escalation", async () => {
     let strong = 0;
     const [M1, M2] = ["gpt-5-codex", "gpt-5-codex-mini"];
     const extReqs: ExternalAgentRequest[] = [];
@@ -547,25 +547,13 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
     eq([extD.modelOverride, extD.externalExecution?.modelId,
       extReqs[1]?.modelId], [M2, M2, M2]);
 
-    const setCap = (dailyTokenLimit: number) => hub.usageCaps.updateConfig(hub.usageCaps.snapshot().revision,
-      {
-      enabled: true, dailyTokenLimit, weeklyTokenLimit: null, dailyCostUsdLimit: null,
-        weeklyCostUsdLimit: null, scope: "all_background",});
-    await setCap(100);
-    hub.usageCaps.recordUsage({ baseUrl: U_O, provider: O, id: G4 },
-      { input: 80, output: 50, totalTokens: 130 });
-    eq(hub.usageCaps.snapshot().capped, true);
-
     const proj = await hub.projects.create({ commandId: "proj-cap", name: "Cap",
       deviceId: localId, workspaceDir: tmpDir() }, ctx);
     const capC = await fx.disp("cmd-cap", { role: "codex_dev", projectId: proj.id });
     await fx.waitTkt(capC.id, (t) => t.status === "waiting");
-    await fx.setQuota(capC.id, "usage_cap", "cap");
+    await fx.setQuota(capC.id, "external_quota", "quota");
 
-    await rej(resOv(capC.id, { modelId: M2 }),
-      { status: 403, code: "usage_cap_bypass_denied" });
-
-    // Local-loopback usage_cap bypass & project revision conflict on resume-override
+    // Project revision conflict on resume-override for built-in and external tickets
     const lpbConv = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx);
     await fx.seed({
       "T-LPB": mkT("T-LPB", {
@@ -573,12 +561,10 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
         workerConversationId: Number(lpbConv.id), originConversationId: Number(hub.rootConversation.id),
         originTopicId: "root", directoryId: proj.directoryId, grantRevision: proj.grantRevision,
         workspaceDir: proj.workspaceDir, projectRevision: proj.revision,
-        status: "waiting", waiting: { reason: "quota", since: 1, detail: "cap" },
-        quotaPause: { kind: "usage_cap", provider: O, modelId: G4, errorMessage: "cap", pausedAt: 1 },
+        status: "waiting", waiting: { reason: "quota", since: 1, detail: "quota" },
+        quotaPause: { kind: "provider_quota", provider: O, modelId: G4, errorMessage: "quota", pausedAt: 1 },
       }),
     });
-    await rej(resOv("T-LPB", { provider: A, modelId: CS4 }),
-      { status: 403, code: "usage_cap_bypass_denied" });
     const bump = (d: number) => hub.harness.commit(
       async (tx) => { (await tx.doc(ProjDoc)).projects[proj.id]!.revision += d; }, ctx);
     await bump(1);
@@ -588,7 +574,6 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
     mo(await resOv("T-LPB", { commandId: "res-loc", provider: L, modelId: QW }), { resumed: true });
     await hub.stopTicket("T-LPB", "done", ctx);
 
-    await setCap(1_000_000);
     await bump(1);
     await rej(resOv(capC.id, { modelId: M2 }),
       { status: 409, code: "project_revision_changed" });

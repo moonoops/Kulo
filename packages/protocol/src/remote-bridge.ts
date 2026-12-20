@@ -74,6 +74,7 @@ export interface PersonalBridgeTaskEnvelope {
 }
 
 export const MCP_BRIDGE_EVENT_TYPES = [
+  "message.received",
   "task.available",
   "task.follow_up",
   "task.cancelled",
@@ -86,6 +87,8 @@ export interface McpEventSubscriptionRecord {
   callbackUrl: string;
   events: McpBridgeEventType[];
   signingSecretRef?: string;
+  protocol?: "sep3415" | "legacy";
+  expiresAt?: number;
   active: boolean;
   createdAt: number;
   updatedAt: number;
@@ -183,6 +186,11 @@ export interface PersonalBridgeAccountView {
   localCdpUrl?: string;
   localBotId?: string;
   mcpUrl?: string;
+  hasEventSubscription?: boolean;
+  deliveryMode?: "push_events" | "push_webhook" | "poll";
+  webhookUrl?: string;
+  lastPushAt?: number;
+  lastPushError?: string;
 }
 
 export interface PersonalBotConnectGuide {
@@ -192,6 +200,7 @@ export interface PersonalBotConnectGuide {
   oauthReady: boolean;
   bearerToken?: string;
   setupPrompt?: string;
+  wakeupPrompt?: string;
   platformSettingsUrl?: string;
   transport: PersonalBridgeTransport;
   localDetected?: boolean;

@@ -103,13 +103,13 @@ type HubAppleHealthOptions = Omit<AppleHealthServiceOptions, "saveConfig" | "sav
     vault?: HubXunjiOptions["vault"]; xunjiOptions?: Omit<HubXunjiOptions, "vault" | "canWrite" | "rememberSecrets" | "redact">;
     ambientModel?: Pick<AmbientModelService, "completeZeroToolMultimodalJson">;
     revokePlans?: () => Promise<void>;
-    uploads?: TrainingUploads; resolveExtractAsset?: HealthTrainingExtractManagerOptions["resolveAsset"]; isAssistantCloudCapped?: () => boolean;
+    uploads?: TrainingUploads; resolveExtractAsset?: HealthTrainingExtractManagerOptions["resolveAsset"];
   };
 
 export function createHubAppleHealthService(harness: Harness, options: HubAppleHealthOptions) {
   const {
     vault, rememberSecrets, redact, xunjiOptions, ambientModel, revokePlans,
-    uploads, resolveExtractAsset, isAssistantCloudCapped, ...serviceOptions
+    uploads, resolveExtractAsset, ...serviceOptions
   } = options;
   const service = new AppleHealthService({ ...serviceOptions, ...createHubHealthConfigPersistence(harness, revokePlans) });
   if (ambientModel) {
@@ -128,12 +128,12 @@ export function createHubAppleHealthService(harness: Harness, options: HubAppleH
           canUseCloud: () => {
             const config = service.getConfig();
             return !service.isDegraded() && config.enabled && config.aiAccessEnabled &&
-              service.getExtConfig().consentRevision === consentRevision && isAssistantCloudCapped?.() === false;
+              service.getExtConfig().consentRevision === consentRevision;
           },
         });
       },
       resolveAsset: resolveExtractAsset ?? uploadResolver, now: serviceOptions.now,
-    }), { canSendToModel: () => ({ allowed: true, allowCloudFallback: isAssistantCloudCapped?.() === false }) });
+    }));
   }
   if (vault) {
     service.attachXunjiConnector(createHubXunjiConnector(service, {

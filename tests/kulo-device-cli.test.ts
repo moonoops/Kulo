@@ -876,6 +876,47 @@ describe("Vertex public model directory", () => {
     await expect(okOrFail((u) => (u.pathname.endsWith("model-versions") || u.pathname.includes("/hop-") ? redir(`${GM}hop-${++hops}`) : htmlRes(basic.get(u.pathname)!)))).rejects.toThrow(/次数过多/);
   });
 
+  it("parses Month YYYY dates with start/end boundaries and isolates preview doc format drift", async () => {
+    const life = parseLife(lifeHtml([
+      { id: "gemini-month-live", released: "November 2026", retired: "November 2026" },
+      { id: "gemini-month-future", released: "December 2026" },
+      { id: "gemini-month-expired", released: "May 2023", retired: "October 2026" },
+    ]), now);
+    expect([life.models.map((m) => m.id), [...life.retiredIds]]).toEqual([["gemini-month-live"], ["gemini-month-expired"]]);
+
+    expect([
+      parsePrev(detHtml(["gemini-decision-2"], { released: "November 2026" }), now).map((m) => m.id),
+      parsePrev(detHtml(["gemini-next-month"], { released: "December 2026" }), now).map((m) => m.id),
+      parsePrev(detHtml(["gemini-retiring-this-month"], { released: "August 2026", retired: "November 2026" }), now).map((m) => m.id),
+      parsePrev(detHtml(["gemini-retired-preview"], { released: "August 2026", retired: "October 2026" }), now).map((m) => m.id),
+    ]).toEqual([["gemini-decision-2"], [], ["gemini-retiring-this-month"], []]);
+    expect(() => parsePrev(detHtml(["gemini-bad-day"], { released: "February 30, 2026" }), now)).toThrow(/发布日期/);
+    expect(() => parsePrev(detHtml(["gemini-bad-rel"], { released: "TBD", retired: "January 28, 2027" }), now)).toThrow(/发布日期/);
+
+    const mixedDocs = new Map([
+      [`${GM}model-versions`, lifeHtml(ids("gemini-ga"))],
+      [`${GM}google-models`, ovHtml(["good-preview", "drifted-date", "drifted-table", "missing-body"])],
+      [`${GM}gemini/good-preview`, detHtml(["gemini-good-preview"], { released: "January 2026" })],
+      [`${GM}gemini/drifted-date`, detHtml(["gemini-drifted-date"], { released: "Q2 2027" })],
+      [`${GM}gemini/drifted-table`, '<div class="devsite-article-body"><table><tr><th>Title</th><td>Changed</td></tr></table></div>'],
+      [`${GM}gemini/missing-body`, "<html><body><main>Redesigned</main></body></html>"],
+    ]);
+    const isolated = await fetchV(async (u) => htmlRes(mixedDocs.get(u.pathname)!), sig());
+    expect(isolated.map((m) => m.id)).toEqual(["gemini-ga", "gemini-good-preview"]);
+
+    const noPreviewSection = new Map([
+      [`${GM}model-versions`, lifeHtml(ids("gemini-ga-only"))],
+      [`${GM}google-models`, '<div class="devsite-article-body"><h2>Models</h2></div>'],
+    ]);
+    expect((await fetchV(async (u) => htmlRes(noPreviewSection.get(u.pathname)!), sig())).map((m) => m.id)).toEqual(["gemini-ga-only"]);
+
+    const tooManyPreviews = new Map([
+      [`${GM}model-versions`, lifeHtml(ids("gemini-ga-cap"))],
+      [`${GM}google-models`, ovHtml(Array.from({ length: 25 }, (_, i) => `p-${i}`))],
+    ]);
+    await expect(fetchV(async (u) => htmlRes(tooManyPreviews.get(u.pathname)!), sig())).rejects.toThrow(/上限/);
+  });
+
   it.each([
     "<table><tr><td>gemini-missing-body</td></tr></table>",
     '<div class="devsite-article-body"><table></table></div>',

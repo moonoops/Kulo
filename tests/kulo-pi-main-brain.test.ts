@@ -13,7 +13,7 @@ import {
 import {
   connectPi, detectPiAuthenticated, diagnosePiFailure, ExternalAgentService, extractPiModelEfforts, isValidPiSessionId,
   launchMainBrainAcpTurn, mapPiAvailableModels, normalizePiThinkingLevel, parsePiModelRef,
-  PI_CAPABILITY_HINTS, prepareMainBrainAcpLaunchConfig, preparePiRunDir,
+  PI_CAPABILITY_HINTS, prepareMainBrainAcpLaunchConfig, preparePiRunDir, refreshPiModelCatalogs,
 } from "@kulo/env";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { MainBrainAcpRunner, MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
@@ -217,6 +217,10 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     fs.mkdirSync(sourceAgentDir, { recursive: true });
     const authFile = path.join(sourceAgentDir, "auth.json");
     fs.writeFileSync(authFile, JSON.stringify({ "google-ai-ultra": { type: "oauth", access: "tok", refresh: "ref", expires: Date.now() + 3600_000 } }), { mode: 0o600 });
+    const modelsStoreFile = path.join(sourceAgentDir, "models-store.json");
+    fs.writeFileSync(modelsStoreFile, JSON.stringify({
+      "google-ai-ultra": { checkedAt: Date.now(), lastModified: Date.now(), models: [{ id: "gemini-helium", name: "Gemini Helium", provider: "google-ai-ultra" }] },
+    }), { mode: 0o600 });
 
     expect(detectPiAuthenticated({ homeDir: fakeHome, sourceAgentDir })).toBe(true);
 
@@ -248,13 +252,28 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
 
     if (process.platform !== "win32") {
       expect(fs.lstatSync(path.join(runDir.agentDir, "auth.json")).isSymbolicLink()).toBe(true);
+      expect(fs.lstatSync(path.join(runDir.agentDir, "models-store.json")).isSymbolicLink()).toBe(true);
+    } else {
+      expect(fs.existsSync(path.join(runDir.agentDir, "models-store.json"))).toBe(true);
     }
 
     runDir.cleanup();
     expect(fs.existsSync(runDir.agentDir)).toBe(false);
-    // Source auth.json MUST survive cleanup intact.
+    // Source auth.json & models-store.json MUST survive cleanup intact.
     expect(fs.existsSync(authFile)).toBe(true);
     expect(JSON.parse(fs.readFileSync(authFile, "utf8"))).toHaveProperty("google-ai-ultra");
+    expect(fs.existsSync(modelsStoreFile)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(modelsStoreFile, "utf8"))).toHaveProperty("google-ai-ultra");
+
+    // When models-store.json does not exist initially, syncModelsStore() attaches it once created by a catalog refresh.
+    fs.rmSync(modelsStoreFile);
+    const lateRunDir = preparePiRunDir({ stateDir, mode: "probe", homeDir: fakeHome, sourceAgentDir });
+    expect(fs.existsSync(path.join(lateRunDir.agentDir, "models-store.json"))).toBe(false);
+    fs.writeFileSync(modelsStoreFile, JSON.stringify({ "google-ai-ultra": { models: [{ id: "gemini-helium" }] } }), { mode: 0o600 });
+    expect(lateRunDir.syncModelsStore()).toBe(true);
+    expect(fs.existsSync(path.join(lateRunDir.agentDir, "models-store.json"))).toBe(true);
+    lateRunDir.cleanup();
+    expect(fs.existsSync(modelsStoreFile)).toBe(true);
   });
 
   it("drives Pi RPC lifecycle (probe, isolated main-brain turn, steer, compaction, contextUsage, extension_ui fail-closed)", async () => {
@@ -851,4 +870,176 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     expect(llmSnapshots[2]!.tools).toEqual(llmSnapshots[0]!.tools);
     expect(llmSnapshots[0]!.tools).toHaveLength(MAIN_BRAIN_MCP_TOOL_NAMES.length);
   }, 30_000);
+
+  it("refreshes Pi remote model catalog during probe (syncing models-store.json and failing open on refresh error)", async () => {
+    const root = useTempDir("kulo-pi-catalog-refresh-");
+    const fakeHome = path.join(root, "home");
+    const sourceAgentDir = path.join(fakeHome, ".pi", "agent");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(sourceAgentDir, { recursive: true });
+
+    let storeVisibleDuringPipe = false;
+    const { pipeFactory } = createMockPiPipe((cmd, emit) => {
+      const id = cmd.id as string;
+      if (cmd.type === "get_state") {
+        emit({ id, type: "response", command: "get_state", success: true, data: { model: { provider: "google-ai-ultra", id: "gemini-helium" } } });
+      } else if (cmd.type === "get_available_models") {
+        emit({
+          id, type: "response", command: "get_available_models", success: true,
+          data: {
+            models: [{
+              provider: "google-ai-ultra", id: "gemini-helium", name: "Gemini Helium", reasoning: true,
+              thinkingLevelMap: { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null },
+            }],
+          },
+        });
+      }
+    });
+
+    const spyPipe: typeof pipeFactory = async (spec) => {
+      const storePath = path.join(spec.env.PI_CODING_AGENT_DIR ?? "", "models-store.json");
+      storeVisibleDuringPipe = fs.existsSync(storePath);
+      return pipeFactory(spec);
+    };
+
+    let refreshedDir = "";
+    const probeRes = await connectPi({
+      binding: { kind: "pi", envId: "local" },
+      executable: "/usr/local/bin/pi",
+      cwd: root,
+      readOnly: true,
+      prompt: "",
+      timeoutMs: 10_000,
+      servers: [],
+      pipe: spyPipe,
+      event: () => {},
+      session: () => {},
+      submitted: () => {},
+      complete: () => {},
+      permission: async () => "",
+    }, true, {
+      stateDir,
+      homeDir: fakeHome,
+      sourceAgentDir,
+      refreshCatalog: (dir) => {
+        refreshedDir = dir;
+        fs.writeFileSync(path.join(dir, "models-store.json"), JSON.stringify({
+          "google-ai-ultra": { checkedAt: Date.now(), lastModified: Date.now(), models: [{ id: "gemini-helium" }] },
+        }), { mode: 0o600 });
+      },
+    });
+    await probeRes.driver.cleanup?.();
+    expect(refreshedDir).toBe(sourceAgentDir);
+    expect(storeVisibleDuringPipe).toBe(true);
+    expect(probeRes.models.map((m) => m.id)).toContain("google-ai-ultra/gemini-helium");
+
+    // Failing catalog refresh MUST NOT fail probe.
+    const fallbackRes = await connectPi({
+      binding: { kind: "pi", envId: "local" },
+      executable: "/usr/local/bin/pi",
+      cwd: root,
+      readOnly: true,
+      prompt: "",
+      timeoutMs: 10_000,
+      servers: [],
+      pipe: pipeFactory,
+      event: () => {},
+      session: () => {},
+      submitted: () => {},
+      complete: () => {},
+      permission: async () => "",
+    }, true, {
+      stateDir,
+      homeDir: fakeHome,
+      sourceAgentDir,
+      refreshCatalog: () => { throw new Error("network unreachable"); },
+    });
+    await fallbackRes.driver.cleanup?.();
+    expect(fallbackRes.authenticated).toBe(true);
+    expect(fallbackRes.models.map((m) => m.id)).toContain("google-ai-ultra/gemini-helium");
+
+    // Verify refreshPiModelCatalogs invokes `pi --agent-dir <dir> update --models` with PI_OFFLINE stripped.
+    if (process.platform !== "win32") {
+      const recordFile = path.join(root, "refresh-record.json");
+      const fakePi = path.join(root, "fake-pi.mjs");
+      fs.writeFileSync(fakePi, [
+        `#!${process.execPath}`,
+        `import fs from "node:fs";`,
+        `fs.writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ argv: process.argv.slice(2), agentDir: process.env.PI_CODING_AGENT_DIR, offline: process.env.PI_OFFLINE ?? null, skipVersion: process.env.PI_SKIP_VERSION_CHECK ?? null }));`,
+      ].join("\n"), { mode: 0o755 });
+      const ok = await refreshPiModelCatalogs({
+        executable: fakePi,
+        sourceAgentDir,
+        warmEnv: { PI_OFFLINE: "1" },
+        timeoutMs: 5_000,
+      });
+      expect(ok).toBe(true);
+      const rec = JSON.parse(fs.readFileSync(recordFile, "utf8")) as Record<string, unknown>;
+      expect(rec).toEqual({
+        argv: ["--agent-dir", sourceAgentDir, "update", "--models"],
+        agentDir: sourceAgentDir,
+        offline: null,
+        skipVersion: "1",
+      });
+    }
+  });
+
+  it.skipIf(!realPiBin)("LIVE with real pi binary: exposes remote catalog overlay models (e.g. google-ai-ultra/gemini-helium) from models-store.json", async () => {
+    const root = useTempDir("kulo-pi-helium-overlay-");
+    const fakeHome = path.join(root, "home");
+    const sourceAgentDir = path.join(fakeHome, ".pi", "agent");
+    const stateDir = path.join(root, "state");
+    const controlRoot = path.join(root, "control");
+    fs.mkdirSync(sourceAgentDir, { recursive: true });
+
+    fs.writeFileSync(path.join(sourceAgentDir, "auth.json"), JSON.stringify({
+      "google-ai-ultra": { type: "oauth", access: "mock-access", refresh: "mock-refresh", expires: Date.now() + 3600_000 },
+    }), { mode: 0o600 });
+    fs.writeFileSync(path.join(sourceAgentDir, "models-store.json"), JSON.stringify({
+      "google-ai-ultra": {
+        checkedAt: Date.now(),
+        // Must be newer than Pi's bundled model catalog timestamp so Pi overlays it.
+        lastModified: Date.now() + 365 * 24 * 60 * 60 * 1000,
+        models: [
+          {
+            id: "gemini-helium",
+            name: "Gemini Helium",
+            api: "google-interactions",
+            provider: "google-ai-ultra",
+            baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+            reasoning: true,
+            thinkingLevelMap: { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null },
+            input: ["text", "image"],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 1048576,
+            maxTokens: 65536,
+            type: "chat",
+          },
+        ],
+      },
+    }), { mode: 0o600 });
+
+    const pipeFactory = createExternalPipeFactory({ controlRoot, kind: "pi", trustMode: "sandboxed" });
+    const probeRes = await connectPi({
+      binding: { kind: "pi", envId: "local" },
+      executable: realPiBin!,
+      cwd: root,
+      readOnly: true,
+      prompt: "",
+      timeoutMs: 15_000,
+      servers: [],
+      pipe: pipeFactory,
+      event: () => {},
+      session: () => {},
+      submitted: () => {},
+      complete: () => {},
+      permission: async () => "",
+    }, true, { stateDir, homeDir: fakeHome, sourceAgentDir, refreshCatalog: false });
+    await probeRes.driver.cleanup?.();
+
+    const helium = probeRes.models.find((m) => m.id === "google-ai-ultra/gemini-helium");
+    expect(helium).toBeDefined();
+    expect(helium?.name).toBe("Gemini Helium (Google AI Ultra)");
+    expect(helium?.efforts).toEqual(["minimal", "low", "medium", "high", "xhigh"]);
+  }, 20_000);
 });

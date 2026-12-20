@@ -213,6 +213,17 @@ describe("transactional version switching, quotas, GC, and compatibility", () =>
     const b2 = await f2.pl("b2");
     await f2.init(b2);
     is((await f2.insp()).pending?.id, b2.id);
+    // Reinstalling a fresh baseline after an earlier baseline failed and rolled back to an unmanaged backup must activate the new baseline.
+    const b2Launch = await f2.mgr.prepareLaunch();
+    is(b2Launch.releaseId, b2.id);
+    is((await f2.mgr.markFailed(b2Launch.attemptId, new Error("ui-crash")))?.id, f2.base.id);
+    const b3 = await f2.pl("b3");
+    await f2.init(b3);
+    is((await f2.insp()).pending?.id, b3.id);
+    is((await runCycle(f2.mgr)).releaseId, b3.id);
+    // Re-registering the previously quarantined b2 must not schedule it again.
+    await f2.init(b2);
+    is((await f2.insp()).pending, null);
     const f3 = await initFx("v1");
     const db = j(f3.dataDir, "hub/kulo.sqlite");
     writeFile(db, "keep-db");

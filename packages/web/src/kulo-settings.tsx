@@ -11,7 +11,6 @@ import type { RecentWorkSource } from "./features/settings/recent-work-updates";
 import { ScheduledTasksModule, type ScheduledTaskActions } from "./features/settings/scheduled-tasks-module";
 import type { SettingsAssistantEntryIntent, SshCredentialPrefill } from "./features/settings/settings-assistant-actions";
 import { SETTINGS_MODULES, type SettingsModuleId } from "./features/settings/settings-helpers";
-import type { ModelsTab } from "./features/settings/models-module";
 import type { PersonalBotsController } from "./features/personal-bots/use-personal-bots";
 import type { SettingsPage } from "./features/settings/settings-pages";
 import type { SystemPermissionEntry } from "./features/system-permissions/system-permissions";
@@ -34,7 +33,6 @@ const MemorySettingsPanel = lazy(() => import("./features/settings/builtin-memor
 
 export interface KuloSettingsBoardProps {
   page?: SettingsPage; onSelectSettingsPage?: (page: SettingsPage) => void;
-  modelsTab?: ModelsTab; onModelsTabChange?: (tab: ModelsTab) => void;
   module: SettingsModuleId; settings: KuloSettingsView | null; envs: EnvNodeDescriptor[]; slots?: SlotSummary;
   tickets?: TicketCardView[]; ticketsLoaded?: boolean; scheduledTaskActions?: ScheduledTaskActions;
   topics?: TopicSummary[]; projects?: Pick<ProjectView, "id" | "name">[]; topicsLoaded?: boolean;
@@ -69,7 +67,6 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
   const { module, settings, envs, connected = true, projects = [], suppressHubOfflineAlert = false } = p;
   const localEnvId = envs.find((d) => d.kind === "local")?.id;
   const openModels = p.onOpenModels ?? (p.onSelectSettingsPage ? () => {
-    p.onModelsTabChange?.("api");
     p.onSelectSettingsPage!("models");
   } : p.onNavigateSettings ? () => { void p.onNavigateSettings!({ id: crypto.randomUUID(), module: "models" }).catch(NOOP); } : undefined);
   const openSshCredentials = p.onNavigateSettings ? (action: "create" | "verify", sshPrefill?: SshCredentialPrefill) => {
@@ -105,8 +102,7 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
         onRequest={p.onCapabilityRequest ?? NOOP} onRefresh={p.onCapabilitiesRefresh ?? NOOP} onDirtyChange={p.onDirtyChange} onOpenModels={openModels} />
     ),
     models: () => settings && (
-      <ModelsModule {...hubCommon} {...intent} settings={settings} envs={envs} assistantBusy={Boolean(p.assistantBusy)}
-        tab={p.modelsTab} onTabChange={p.onModelsTabChange} />
+      <ModelsModule {...hubCommon} {...intent} settings={settings} envs={envs} assistantBusy={Boolean(p.assistantBusy)} />
     ),
     workers: () => {
       if (page === "personalBots" && p.personalBots) {
@@ -118,7 +114,7 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
     },
     identity: () => {
       if (!settings) return null;
-      if (page === "memory") return <MemorySettingsPanel connected={connected} onDirtyChange={p.onDirtyChange} />;
+      if (page === "memory") return <MemorySettingsPanel connected={connected} settings={settings} onOpenModels={openModels} />;
       return <IdentityModule {...hubCommon} {...intent} profileOnly={page === "profile"} settings={settings} topicId={p.topicId} recentWorkSource={p.recentWorkSource} />;
     },
     machines: () => (

@@ -18,7 +18,6 @@ import { unfinishedTicket, type ProjectNavigationRequest } from "../projects/pro
 import { isAddImagePrompt, isImageRoutingPrompt, type CapabilityView, type ImageAssistantRequest } from "../settings/capability-views";
 import type { ConnectionPrepare } from "../settings/connections-module";
 import { syncPresentationLanguage } from "../settings/language-sync";
-import type { ModelsTab } from "../settings/models-module";
 import type { SettingsAssistantEntryIntent } from "../settings/settings-assistant-actions";
 import { acceptSettingsSnapshot, SETTINGS_MODULES, type SettingsModuleId } from "../settings/settings-helpers";
 import { isCollection, modulePage, SETTINGS_PAGES, settingsLink, type SettingsPage } from "../settings/settings-pages";
@@ -49,7 +48,7 @@ export const focusRef = (ref: RefObject<HTMLTextAreaElement | null>, preventScro
   void requestAnimationFrame(() => ref.current?.focus(preventScroll ? { preventScroll: true } : undefined));
 
 interface SettingsNav {
-  module: SettingsModuleId; page: SettingsPage; capView: CapabilityView; modelsTab: ModelsTab; voiceReq: boolean;
+  module: SettingsModuleId; page: SettingsPage; capView: CapabilityView; voiceReq: boolean;
   target?: SettingsAssistantContext["target"]; intent: SettingsAssistantEntryIntent | null;
   perm: SystemPermissionEntry | null; imgReq?: ImageAssistantRequest; focusSeq: number; epoch: number; prep: boolean;
 }
@@ -67,7 +66,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   const [railWidth, setRailWidth] = useState<number | null>(readSettingsRailWidth);
   const home = useHomeCollections(connected);
   const taskRefresh = useMemo(() => ({}), [hub.tickets, hub.assistantItems, hub.projects, hub.topics, hub.capabilitiesUpdateVersion, settings?.globalRevision]);
-  const [nav, setNav] = useState<SettingsNav>({ module: "appearance", page: "appearance", capView: "image", modelsTab: "external-agents", voiceReq: false, intent: null, perm: null, focusSeq: 0, epoch: 0, prep: false });
+  const [nav, setNav] = useState<SettingsNav>({ module: "appearance", page: "appearance", capView: "image", voiceReq: false, intent: null, perm: null, focusSeq: 0, epoch: 0, prep: false });
 
   const patchNav = useCallback((p: Partial<SettingsNav>) => setNav((c) => ({ ...c, ...p })), []);
   const navGuard = useSettingsNavigation(dirty, mode);
@@ -85,14 +84,13 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     setRightCollapsed(false);
     if (sizeClass !== "expanded") setSheet("right");
   };
-  const enterTarget = (module: SettingsModuleId, opts?: { page?: SettingsPage; voice?: boolean; intent?: SettingsAssistantEntryIntent | null; perm?: SystemPermissionEntry; capView?: CapabilityView; modelsTab?: ModelsTab }) => {
+  const enterTarget = (module: SettingsModuleId, opts?: { page?: SettingsPage; voice?: boolean; intent?: SettingsAssistantEntryIntent | null; perm?: SystemPermissionEntry; capView?: CapabilityView }) => {
     const page = opts?.page ?? modulePage(module, opts?.intent?.intent);
     if (isCollection(page)) return home.openCollection(page);
     resetShell(true);
     setNav((c) => ({
       ...c, page, module: SETTINGS_PAGES[page][1], epoch: dirty ? c.epoch + 1 : c.epoch, voiceReq: Boolean(opts?.voice), target: undefined,
       capView: opts?.capView ?? c.capView,
-      modelsTab: opts?.modelsTab ?? c.modelsTab,
       intent: opts?.intent ?? null,
       ...(opts?.perm ? { perm: opts.perm } : {}),
     }));
@@ -204,7 +202,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   };
 
   const enter = (module?: SettingsModuleId) => transitionSettingsLayout("enter", () => {
-    if (typeof module === "string") enterTarget(module, { page: modulePage(module), ...(module === "models" ? { modelsTab: "api" as const } : {}) });
+    if (typeof module === "string") enterTarget(module, { page: modulePage(module) });
     else resetShell(true);
   });
   const exit = () => runGuarded(() => transitionSettingsLayout("exit", () => resetShell(false)));
@@ -228,11 +226,11 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     firstChat: needsChatSetup ? { settings, clientId: asstCtrl.clientId, onSettingsUpdated: acceptSettings, onOpenSettings: enter } : undefined,
     openModels: () => {
       sh.setActionError(null);
-      runGuarded(() => enterTarget("models", { page: "models", modelsTab: "api" }));
+      runGuarded(() => enterTarget("models", { page: "models" }));
     },
     openVoice: () => runGuarded(() => enterTarget("capabilities", { voice: true, capView: "voice", page: "capabilities" })),
     boardProps: {
-      ...common, page: nav.page, onSelectSettingsPage: selectPage, modelsTab: nav.modelsTab, onModelsTabChange: (modelsTab: ModelsTab) => patchNav({ modelsTab }), voiceSettingsRequested: nav.voiceReq,
+      ...common, page: nav.page, onSelectSettingsPage: selectPage, voiceSettingsRequested: nav.voiceReq,
       scheduledTaskActions: {
         canQueue: hub.outboxReady,
         stop: (ticketId: string) => sendWsWithAck({ type: "schedule.stop", ticketId }).then(() => undefined),
