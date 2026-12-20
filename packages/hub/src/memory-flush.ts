@@ -308,7 +308,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
     if (resolveLiveTopic(await tx.doc(KuloStateDoc), convId)) {
       const cur = (await tx.doc(KuloWorkingMemoryDoc)).cursors[String(convId)];
       const pending = cur?.pendingTargetMaxEntryId ?? 0;
-      if (cur && pending > 0 && (outcome.status !== "aborted" || trigger === "idle" || pending > currentTarget)
+      // Archive targets stay durable until covered. Only hand off new work or a target queued behind an idle pass.
+      if (cur && pending > 0 && (trigger === "idle" || pending > currentTarget)
         && isCursorAhead(pending, 0, cur.lastFlushedEntryId ?? 0, cur.lastFlushedCharOffset ?? 0)) {
         const nextTrigger = cur.pendingTrigger ?? "compaction", nextHead = cur.pendingObservedCompactionHeadId ?? 0;
         delete cur.pendingObservedCompactionHeadId;
@@ -367,7 +368,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         if (!liveInfo) return stop();
         if (isEpochStale(task.input)) return finish(task.input.targetMaxEntryId);
         const before = host.proposePreferences && !host.useExternalMemory?.() ? await h.snapshot(BuiltinMemoryDoc, context) : undefined;
-        if (before && !before.enabled) return finish(task.input.targetMaxEntryId);
+        if (before && !before.enabled) return stop();
         const cursor = wmDoc?.cursors?.[convKey] ?? { lastFlushedEntryId: 0 };
         if (cursor.nextFlushEligibleAt && runtime.now() < cursor.nextFlushEligibleAt) return sleep(cursor.nextFlushEligibleAt);
         const baseFailures = cursor.nextFlushEligibleAt && runtime.now() >= cursor.nextFlushEligibleAt && (cursor.consecutiveFlushFailures ?? 0) >= 6
@@ -383,7 +384,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         }
         const startId = baseOff > 0 ? baseId : baseId + 1;
         if (startId > target) {
-          if (!isIdle && cursor.pendingTargetMaxEntryId !== undefined) await patchCursor(clearCoveredPending);
+          // A built-in floor can already cover an archive while the working-memory cursor still lags.
+          if (!isIdle && cursor.pendingTargetMaxEntryId !== undefined) await advanceEmpty(h, convId, trigger, task.input, target, false, context);
           await finish(target);
           return;
         }
