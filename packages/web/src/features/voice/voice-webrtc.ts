@@ -79,10 +79,10 @@ export class VoiceWebRtc {
         return;
       }
       if (state === "closed" && this.#opened) {
-        this.#clearDisconnectGrace();
+        this.#clearDisconnectGrace(false);
         this.cb.ended();
       } else if (state === "failed" || state === "closed") {
-        this.#clearDisconnectGrace();
+        this.#clearDisconnectGrace(false);
         this.#fail(disconnected());
       }
     };

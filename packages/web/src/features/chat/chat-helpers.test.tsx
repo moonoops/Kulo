@@ -278,6 +278,8 @@ it("voice bubbles, playback, summary & transcription", async () => {
     ["kulo-voice-summary-preview"]);
   const zeroTurnHtml = render(<VoiceCallSummaryCard summary={{ callId: "call_zero", durationMs: 4000, turnCount: 0, delegatedTicketIds: [] }} topicId="root" />);
   ok(zeroTurnHtml, ['data-voice-call-id="call_zero"', "kulo-voice-summary-note", "语音通话 · 4秒"], ["aria-expanded", "disclosure__indicator", "0 句交流"]);
+  const zeroTurnBriefHtml = render(<VoiceCallSummaryCard summary={{ callId: "call_fact", durationMs: 8000, turnCount: 0, delegatedTicketIds: [], brief: "已确认 蓝钥匙在左手抽屉" }} topicId="root" />);
+  ok(zeroTurnBriefHtml, ['data-voice-call-id="call_fact"', "kulo-voice-summary-static", "语音通话 · 8秒", "已确认：蓝钥匙在左手抽屉"], ["aria-expanded", "disclosure__indicator"]);
   const rowHtml = render(
     <ConversationMessageRow
       item={{ id: 42, role: "system_note", text: HL, voiceCallId: sum.callId, voiceSummary: sum }}
@@ -560,6 +562,39 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   ]);
   expect(seamOverlap).toHaveLength(1);
   expect(seamOverlap[0]!.voiceSummary).toMatchObject({ callId: "c30", durationMs: 25_000, turnCount: 4, segmentCount: 2, usage: { seconds: 25, estimatedUsd: 0.02 } });
+  // Partial overlap ([c32, c33] + [c33, c34]) never double-counts shared segments/duration/turns/cost
+  const partialOverlap = consolidateVoiceCallSummaries([
+    callNote(32, { callId: "c32", callGroupId: "grp-part", callIds: ["c32", "c33"], segmentCount: 2, durationMs: 30_000, turnCount: 5, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 30_000, usage: { seconds: 30, estimatedUsd: 0.03 } }),
+    callNote(33, { callId: "c33", callGroupId: "grp-part", callIds: ["c33", "c34"], segmentCount: 2, durationMs: 40_000, turnCount: 6, delegatedTicketIds: [], startedAt: t0 + 10_000, endedAt: t0 + 50_000, usage: { seconds: 40, estimatedUsd: 0.04 } }),
+  ]);
+  expect(partialOverlap).toHaveLength(1);
+  expect(partialOverlap[0]!.voiceSummary).toMatchObject({ callId: "c32", callIds: ["c32", "c33", "c34"], segmentCount: 3, durationMs: 40_000, turnCount: 6, usage: { seconds: 40, estimatedUsd: 0.04 } });
+  // Superset overlap rejects negative usage
+  const supersetBadUsage = consolidateVoiceCallSummaries([
+    callNote(34, { callId: "c34", callGroupId: "grp-sup", durationMs: 10_000, turnCount: 2, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 10_000, usage: { seconds: 10, estimatedUsd: 0.01 } }),
+    callNote(35, { callId: "c34", callGroupId: "grp-sup", callIds: ["c34", "c35"], segmentCount: 2, durationMs: 20_000, turnCount: 4, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 20_000, usage: { seconds: -5, estimatedUsd: -0.02 } }),
+  ]);
+  expect(supersetBadUsage).toHaveLength(1);
+  expect(supersetBadUsage[0]!.voiceSummary?.usage).toBeUndefined();
+  // Epoch <= 0 treated as missing (no false merge); backward clock skew beyond -60s rejected; small skew <= 60s allowed; endedAt clamped >= startedAt
+  expect(consolidateVoiceCallSummaries([
+    callNote(40, { callId: "c40", durationMs: 5000, turnCount: 1, delegatedTicketIds: [], startedAt: 0, endedAt: 0 }),
+    callNote(41, { callId: "c41", durationMs: 5000, turnCount: 1, delegatedTicketIds: [], startedAt: 0, endedAt: 0 }),
+  ])).toHaveLength(2);
+  expect(consolidateVoiceCallSummaries([
+    callNote(42, { callId: "c42", durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 10_000 }),
+    callNote(43, { callId: "c43", durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0 - 3 * 3600_000, endedAt: t0 - 3 * 3600_000 + 10_000 }),
+  ])).toHaveLength(2);
+  expect(consolidateVoiceCallSummaries([
+    callNote(44, { callId: "c44", durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 10_000 }),
+    callNote(45, { callId: "c45", durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0 - 30_000, endedAt: t0 - 20_000 }),
+  ])).toHaveLength(1);
+  const clamped = consolidateVoiceCallSummaries([
+    callNote(46, { callId: "c46", durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0 + 50_000, endedAt: t0 + 10_000 }),
+    callNote(47, { callId: "c47", durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0 + 60_000, endedAt: t0 + 70_000 }),
+  ]);
+  expect(clamped).toHaveLength(1);
+  expect(clamped[0]!.voiceSummary).toMatchObject({ startedAt: t0 + 50_000, endedAt: t0 + 70_000 });
   expect(consolidateVoiceCallSummaries([fragmented[0]!, fragmented[1]!])).toEqual([]);
   eq(mergeLocatedMessages([u(3, "prev"), as(5, "old")], [as(5, "cur")]),
     [u(3, "prev"), as(5, "cur")]);

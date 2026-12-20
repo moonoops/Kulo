@@ -331,7 +331,7 @@ describe("VoiceCallSummaryCard transcript refresh and seam loading", () => {
     expect(visibleText(refreshed)).toContain("第二段");
   });
 
-  it("never fetches transcripts for non-expandable 0-turn summaries", async () => {
+  it("never fetches transcripts for non-expandable 0-turn summaries or 0-turn delegated-ticket cards", async () => {
     const loadTranscript = vi.fn(async () => ({ callId: "c0", turns: [] }));
     const tree = renderWithHooks(() => VoiceCallSummaryCard({
       summary: { callId: "c0", durationMs: 3000, turnCount: 0, delegatedTicketIds: [] },
@@ -339,8 +339,20 @@ describe("VoiceCallSummaryCard transcript refresh and seam loading", () => {
       defaultExpanded: true,
       loadTranscript,
     }));
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
     expect(loadTranscript).not.toHaveBeenCalled();
     expect(findElements(tree, Disclosure)).toHaveLength(0);
+
+    resetReactHarness();
+    const ticketTree = renderWithHooks(() => VoiceCallSummaryCard({
+      summary: { callId: "c-ticket", durationMs: 5000, turnCount: 0, delegatedTicketIds: ["T-9"] },
+      topicId: "root",
+      defaultExpanded: true,
+      loadTranscript,
+    }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(loadTranscript).not.toHaveBeenCalled();
+    expect(findElements(ticketTree, Disclosure)).toHaveLength(1);
+    expect(visibleText(ticketTree)).toContain("T-9");
   });
 });

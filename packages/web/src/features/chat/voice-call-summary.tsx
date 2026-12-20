@@ -10,6 +10,7 @@ import { formatMessageTime } from "./message-actions";
 import "./chat-ui.css";
 
 export const VOICE_CALL_MERGE_GAP_MS = 15 * 60_000;
+export const VOICE_CALL_MERGE_BACKWARD_SKEW_MS = 60_000;
 
 export type VoiceMergedDisplayItem<T extends ChatDisplayItem = ChatDisplayItem> = T & {
   mergedMessageIds?: readonly number[];
@@ -17,6 +18,18 @@ export type VoiceMergedDisplayItem<T extends ChatDisplayItem = ChatDisplayItem> 
 
 const nonNegMs = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+
+const posEpochMs = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+
+const withinMergeGap = (prevAt: number | undefined, nextStart: number | undefined): boolean => {
+  if (prevAt === undefined || nextStart === undefined) return false;
+  const delta = nextStart - prevAt;
+  return delta >= -VOICE_CALL_MERGE_BACKWARD_SKEW_MS && delta <= VOICE_CALL_MERGE_GAP_MS;
+};
+
+const validUsage = (usage?: VoiceCallUsage): usage is VoiceCallUsage =>
+  Boolean(usage && Number.isFinite(usage.seconds) && usage.seconds >= 0 && Number.isFinite(usage.estimatedUsd) && usage.estimatedUsd >= 0);
 
 const clampTurns = (v: number): number => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
 
@@ -45,9 +58,12 @@ const summaryCallIds = (summary: VoiceCallSummaryView): string[] => {
 };
 
 const summaryBounds = (item: ChatDisplayItem, summary: VoiceCallSummaryView) => {
-  const start = nonNegMs(summary.startedAt) ?? nonNegMs(item.createdAt) ?? nonNegMs(summary.endedAt);
+  const start = posEpochMs(summary.startedAt) ?? posEpochMs(item.createdAt) ?? posEpochMs(summary.endedAt);
   const dur = nonNegMs(summary.durationMs) ?? 0;
-  const end = nonNegMs(summary.endedAt) ?? (start !== undefined ? start + dur : undefined) ?? start;
+  const rawEnd = posEpochMs(summary.endedAt);
+  const end = rawEnd !== undefined
+    ? (start !== undefined ? Math.max(start, rawEnd) : rawEnd)
+    : (start !== undefined ? start + dur : undefined);
   return { start, end };
 };
 
@@ -68,8 +84,8 @@ export function mergeVoiceTranscriptTurns(lists: ReadonlyArray<readonly VoiceCal
     }
   }
   indexed.sort((a, b) => {
-    const ta = nonNegMs(a.turn.createdAt);
-    const tb = nonNegMs(b.turn.createdAt);
+    const ta = posEpochMs(a.turn.createdAt);
+    const tb = posEpochMs(b.turn.createdAt);
     if (ta !== undefined && tb !== undefined && ta !== tb) return ta - tb;
     return a.order - b.order;
   });
@@ -117,7 +133,7 @@ function finalizeCluster<T extends ChatDisplayItem>(cluster: PendingCluster<T>):
     for (const tid of ids) if (tid.trim()) ticketSet.add(tid);
   };
   const addUsage = (usage?: VoiceCallUsage) => {
-    if (!usage || !Number.isFinite(usage.seconds) || usage.seconds < 0 || !Number.isFinite(usage.estimatedUsd) || usage.estimatedUsd < 0) return;
+    if (!validUsage(usage)) return;
     usageSeconds += usage.seconds;
     usageUsd += usage.estimatedUsd;
     hasUsage = true;
@@ -126,6 +142,7 @@ function finalizeCluster<T extends ChatDisplayItem>(cluster: PendingCluster<T>):
   for (const item of items) {
     const s = item.voiceSummary!;
     const ids = summaryCallIds(s);
+    const itemTurns = clampTurns(s.turnCount);
     const bounds = summaryBounds(item, s);
     if (bounds.start !== undefined) startedAt = startedAt === undefined ? bounds.start : Math.min(startedAt, bounds.start);
     if (bounds.end !== undefined) endedAt = endedAt === undefined ? bounds.end : Math.max(endedAt, bounds.end);
@@ -149,11 +166,17 @@ function finalizeCluster<T extends ChatDisplayItem>(cluster: PendingCluster<T>):
       if (nextCoversAll) {
         sumSegments = Math.max(ids.length, s.segmentCount ?? 1);
         durationMs = nonNegMs(s.durationMs) ?? 0;
-        turnCount = clampTurns(s.turnCount);
-        usageSeconds = s.usage && Number.isFinite(s.usage.seconds) && s.usage.seconds >= 0 ? s.usage.seconds : 0;
-        usageUsd = s.usage && Number.isFinite(s.usage.estimatedUsd) && s.usage.estimatedUsd >= 0 ? s.usage.estimatedUsd : 0;
-        hasUsage = Boolean(s.usage && Number.isFinite(s.usage.seconds) && Number.isFinite(s.usage.estimatedUsd));
-        if (s.turns?.length && s.turns.length >= clampTurns(s.turnCount)) {
+        turnCount = itemTurns;
+        if (validUsage(s.usage)) {
+          usageSeconds = s.usage.seconds;
+          usageUsd = s.usage.estimatedUsd;
+          hasUsage = true;
+        } else {
+          usageSeconds = 0;
+          usageUsd = 0;
+          hasUsage = false;
+        }
+        if (s.turns?.length && s.turns.length >= itemTurns) {
           inlineTurnLists.length = 0;
           inlineTurnLists.push(s.turns);
           allInlineComplete = true;
@@ -162,6 +185,22 @@ function finalizeCluster<T extends ChatDisplayItem>(cluster: PendingCluster<T>):
         }
         continue;
       }
+      // Partial overlap across pagination seams: avoid double-counting shared callIds.
+      sumSegments = Math.max(sumSegments, callIds.length);
+      durationMs = Math.max(durationMs, nonNegMs(s.durationMs) ?? 0);
+      if (validUsage(s.usage)) {
+        usageSeconds = Math.max(usageSeconds, s.usage.seconds);
+        usageUsd = Math.max(usageUsd, s.usage.estimatedUsd);
+        hasUsage = true;
+      }
+      if (allInlineComplete && s.turns?.length && s.turns.length >= itemTurns) {
+        inlineTurnLists.push(s.turns);
+        turnCount = Math.max(turnCount, itemTurns, mergeVoiceTranscriptTurns(inlineTurnLists).length);
+      } else {
+        allInlineComplete = false;
+        turnCount = Math.max(turnCount, itemTurns);
+      }
+      continue;
     }
 
     for (const id of ids) {
@@ -172,7 +211,6 @@ function finalizeCluster<T extends ChatDisplayItem>(cluster: PendingCluster<T>):
     }
     sumSegments += Math.max(ids.length, s.segmentCount ?? 1);
     durationMs += nonNegMs(s.durationMs) ?? 0;
-    const itemTurns = clampTurns(s.turnCount);
     turnCount += itemTurns;
     addUsage(s.usage);
     if (s.turns?.length && s.turns.length >= itemTurns) inlineTurnLists.push(s.turns);
@@ -240,8 +278,7 @@ export function consolidateVoiceCallSummaries<T extends ChatDisplayItem>(items: 
     if (isEmptyVoiceCallSummary(summary)) {
       if (cluster) {
         const distinctGroups = Boolean(cluster.groupId && groupId && cluster.groupId !== groupId);
-        const withinGap = cluster.lastActivityAt !== undefined && start !== undefined
-          && Math.max(0, start - cluster.lastActivityAt) <= VOICE_CALL_MERGE_GAP_MS;
+        const withinGap = withinMergeGap(cluster.lastActivityAt, start);
         if (!distinctGroups && (withinGap || (cluster.groupId && groupId === cluster.groupId) || summary.resumed)) {
           cluster.absorbedIds.push(...itemIds);
           if (end !== undefined) cluster.lastActivityAt = cluster.lastActivityAt === undefined ? end : Math.max(cluster.lastActivityAt, end);
@@ -261,8 +298,7 @@ export function consolidateVoiceCallSummaries<T extends ChatDisplayItem>(items: 
       const absorbed = [...itemIds];
       if (bridge) {
         const distinct = Boolean(bridge.groupId && groupId && bridge.groupId !== groupId);
-        const within = bridge.lastAt !== undefined && start !== undefined
-          && Math.max(0, start - bridge.lastAt) <= VOICE_CALL_MERGE_GAP_MS;
+        const within = withinMergeGap(bridge.lastAt, start);
         if (!distinct && (within || (bridge.groupId && bridge.groupId === groupId))) absorbed.unshift(...bridge.ids);
         bridge = null;
       }
@@ -272,8 +308,7 @@ export function consolidateVoiceCallSummaries<T extends ChatDisplayItem>(items: 
 
     const sameGroup = Boolean(cluster.groupId && groupId && cluster.groupId === groupId);
     const distinctGroups = Boolean(cluster.groupId && groupId && cluster.groupId !== groupId);
-    const withinGap = cluster.lastActivityAt !== undefined && start !== undefined
-      && Math.max(0, start - cluster.lastActivityAt) <= VOICE_CALL_MERGE_GAP_MS;
+    const withinGap = withinMergeGap(cluster.lastActivityAt, start);
     const canMerge = sameGroup || (!distinctGroups && (summary.resumed === true || withinGap));
 
     if (canMerge) {
@@ -349,12 +384,15 @@ export function formatVoiceCallSummaryPreview(brief: string | undefined, agentNa
 const pad2 = (v: number) => String(v).padStart(2, "0");
 
 export function formatVoiceCallTimeRange(startedAt?: number, endedAt?: number, now = new Date()): string | undefined {
-  const start = formatMessageTime(startedAt, now);
-  const end = formatMessageTime(endedAt, now);
+  const s = posEpochMs(startedAt);
+  const rawE = posEpochMs(endedAt);
+  const e = rawE !== undefined && s !== undefined ? Math.max(s, rawE) : rawE;
+  const start = formatMessageTime(s, now);
+  const end = formatMessageTime(e, now);
   if (!start || !end) return (end ?? start)?.label;
   if (start.label === end.label) return start.label;
-  const sd = new Date(startedAt!);
-  const ed = new Date(endedAt!);
+  const sd = new Date(s!);
+  const ed = new Date(e!);
   const sameDay = sd.getFullYear() === ed.getFullYear() && sd.getMonth() === ed.getMonth() && sd.getDate() === ed.getDate();
   return `${start.label} – ${sameDay ? `${pad2(ed.getHours())}:${pad2(ed.getMinutes())}` : end.label}`;
 }
@@ -385,16 +423,17 @@ export function VoiceCallSummaryCard({
   summary, topicId, agentName = "Kulo", createdAt, defaultExpanded = false, loadTranscript = voiceApi.getCallTranscript,
 }: VoiceCallSummaryCardProps) {
   const { language } = useI18n();
+  const turnCount = clampTurns(summary.turnCount);
   const expandable = isExpandableVoiceCallSummary(summary);
-  const hasCompleteInline = Boolean(summary.turns?.length && summary.turns.length >= clampTurns(summary.turnCount));
+  const hasCompleteInline = Boolean(summary.turns?.length && summary.turns.length >= turnCount);
   const callIdsKey = summaryCallIds(summary).join(",");
   const [expanded, setExpanded] = useState(defaultExpanded);
 
   const res = useAbortableResource(
     (signal) => loadConsolidatedTranscript(summary, topicId, loadTranscript, signal),
-    [summary.callId, topicId, hasCompleteInline, summary.turnCount, summary.endedAt ?? 0, callIdsKey],
+    [summary.callId, topicId, hasCompleteInline, turnCount, summary.endedAt ?? 0, callIdsKey],
     {
-      enabled: expandable && expanded && !hasCompleteInline && Boolean(summary.callId),
+      enabled: expandable && expanded && turnCount > 0 && !hasCompleteInline && Boolean(summary.callId),
       initialData: hasCompleteInline ? (summary.turns ?? null) : null,
       keepPreviousOnReload: false,
       fallbackError: tr("无法加载通话记录", "Unable to load call transcript"),
@@ -403,14 +442,32 @@ export function VoiceCallSummaryCard({
 
   useEffect(() => {
     if (hasCompleteInline) res.setData(summary.turns ?? null);
-    else if (!expanded) res.setData(null);
-  }, [hasCompleteInline, expanded, summary.turns, summary.turnCount, summary.endedAt, callIdsKey, res.setData]);
+    else if (!expanded || turnCount === 0) res.setData(null);
+  }, [hasCompleteInline, expanded, turnCount, summary.turns, summary.endedAt, callIdsKey, res.setData]);
 
   const headline = formatVoiceCallSummaryHeadline(summary);
-  const callTime = formatMessageTime(summary.endedAt ?? summary.startedAt ?? createdAt);
+  const callTime = formatMessageTime(posEpochMs(summary.endedAt) ?? posEpochMs(summary.startedAt) ?? posEpochMs(createdAt));
   const preview = useMemo(() => formatVoiceCallSummaryPreview(summary.brief, agentName), [summary.brief, agentName, language]);
 
   if (!expandable) {
+    if (preview) {
+      return (
+        <div className="kulo-voice-summary-card kulo-voice-summary-static" data-voice-call-id={summary.callId}>
+          <div className="kulo-voice-summary-header">
+            <span className="kulo-voice-summary-heading">
+              <KuloIcon name={summary.video ? "video" : "phone"} size={14} />
+              <span className="kulo-voice-summary-label">{headline}</span>
+            </span>
+            {callTime && (
+              <time className="kulo-voice-summary-time" dateTime={callTime.dateTime} title={callTime.title}>
+                {callTime.label}
+              </time>
+            )}
+          </div>
+          <p className="kulo-voice-summary-static-preview">{preview}</p>
+        </div>
+      );
+    }
     return (
       <div className="kulo-voice-summary-note-row">
         <div className="kulo-voice-summary-note" data-voice-call-id={summary.callId}>

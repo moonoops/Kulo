@@ -6,7 +6,7 @@ import { useVoiceCall, type VoiceCallMode } from "./use-voice-call";
 import type { CallUiSelection } from "./live-tools";
 import * as capture from "./live-frame";
 import { voiceApi } from "./voice-api";
-import { supportsVoiceWebRtc, WEBRTC_DISCONNECT_GRACE_MS } from "./voice-webrtc";
+import { supportsVoiceWebRtc, VoiceWebRtc, WEBRTC_DISCONNECT_GRACE_MS } from "./voice-webrtc";
 
 vi.mock("react", async (orig) => {
   const { mockReactModule } = await import("../../../test/helpers/react-harness");
@@ -326,6 +326,27 @@ describe("GPT-Live voice and video", () => {
     await vi.advanceTimersByTimeAsync(WEBRTC_DISCONNECT_GRACE_MS + 1000);
     expect(c.render().call).toBeNull();
     expect(c.closeCall).toHaveBeenCalledOnce();
+  });
+
+  it.each(["failed", "closed"] as const)("does not emit reconnecting(false) before %s during disconnect grace", async (terminal) => {
+    const c = setup();
+    const reconnecting = vi.fn();
+    const ended = vi.fn();
+    const fail = vi.fn();
+    const rtc = new VoiceWebRtc(c.ws as unknown as WebSocket, {
+      valid: () => true, opened: vi.fn(), ended, fail, video: vi.fn(), reconnecting,
+    });
+    await rtc.offer(new Stream([c.mic]) as unknown as MediaStream);
+    c.openChannel();
+    c.peer.connectionState = "disconnected";
+    c.peer.onconnectionstatechange?.();
+    expect(reconnecting.mock.calls).toEqual([[true]]);
+    c.peer.connectionState = terminal;
+    c.peer.onconnectionstatechange?.();
+    expect(reconnecting.mock.calls).toEqual([[true]]);
+    if (terminal === "closed") expect(ended).toHaveBeenCalledOnce();
+    else expect(fail).toHaveBeenCalledOnce();
+    rtc.close();
   });
 
   it.each(["hub", "channel"])("dials video only once after both signals (%s first), then switches in place", async (first) => {
