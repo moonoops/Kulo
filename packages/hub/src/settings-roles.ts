@@ -24,7 +24,10 @@ export interface RolesBlockUpdateOptions {
 const BUILTINS = new Map(builtinProviders().map((p) => [p.id, p]));
 const EXT_BINDING_KEYS = new Set([
   "kind", "envId", "executable", "acpArgs", "agentRef", "cdpUrl", "experimental", "version", "verifiedAt", "capabilities",
+  "executionPlane", "bridgeTransport", "endpointUrl", "webhookRef", "credentialRef", "bridgeAccountId", "privacyTier",
 ]);
+const SAFE_VAULT_REF_RE = /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,199}$/;
+const SAFE_BRIDGE_ACCOUNT_RE = /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}$/;
 const CAP_BOOL_KEYS = ["resume", "cancel", "models", "permissions", "collaboration"] as const;
 const CAP_ALL_KEYS = new Set<string>([...CAP_BOOL_KEYS, "terminalEvidence", "mainBrain"]);
 const LEGACY_IDS = new Set(["architect", "engineer", "writer", "scout", "coder", "checker", "designer", "reviewer", "explorer"]);
@@ -276,6 +279,10 @@ const bindingFields = (s: P.ExternalAgentBinding) => compact({
   acpArgs: s.kind === "acp" && s.acpArgs?.length ? [...s.acpArgs] : undefined,
   agentRef: s.agentRef || undefined, cdpUrl: s.cdpUrl || undefined, experimental: s.experimental,
   version: s.version || undefined, verifiedAt: s.verifiedAt, capabilities: s.capabilities ? PC.clonePlain(s.capabilities) : undefined,
+  executionPlane: s.executionPlane, bridgeTransport: s.bridgeTransport,
+  endpointUrl: s.endpointUrl || undefined, webhookRef: s.webhookRef || undefined,
+  credentialRef: s.credentialRef || undefined, bridgeAccountId: s.bridgeAccountId || undefined,
+  privacyTier: s.privacyTier,
 });
 
 export const bindingFromExternalClient = (c: P.ExternalClientConnection): P.ExternalAgentBinding =>
@@ -348,6 +355,41 @@ function validateExternalBinding(raw: P.ExternalAgentBinding): P.ExternalAgentBi
     if (typeof ext.cdpUrl !== "string") err("实验调试地址无效。");
     PC.checkGrokCdpUrl(ext.cdpUrl, ext.kind, (_c, m) => err(m));
   }
+  if (ext.executionPlane !== undefined && ext.executionPlane !== "env" && ext.executionPlane !== "hub") {
+    err("外部智能体执行平面无效。");
+  }
+  if (ext.bridgeTransport !== undefined && ext.bridgeTransport !== "remote_bridge" && ext.bridgeTransport !== "local_cdp") {
+    err("Personal Bridge 传输方式无效。");
+  }
+  if (ext.privacyTier !== undefined && ext.privacyTier !== "public_safe" && ext.privacyTier !== "enterprise_safe") {
+    err("云端智能体隐私级别无效。");
+  }
+  if (ext.endpointUrl !== undefined) {
+    const rawUrl = PC.checkPublicText(ext.endpointUrl, 2048);
+    const parsed = rawUrl ? URL.parse(rawUrl) : null;
+    if (!parsed || parsed.username || parsed.password || parsed.hash || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
+      err("云端智能体接口地址无效。");
+    }
+    ext.endpointUrl = parsed.href;
+  }
+  for (const refKey of ["webhookRef", "credentialRef"] as const) {
+    const val = ext[refKey];
+    if (val !== undefined) {
+      if (typeof val !== "string" || !SAFE_VAULT_REF_RE.test(val) || /^https?:/i.test(val)) {
+        err("凭据或 Webhook 引用格式无效（禁止写入明文地址或密钥）。");
+      }
+    }
+  }
+  if (ext.bridgeAccountId !== undefined && (typeof ext.bridgeAccountId !== "string" || !SAFE_BRIDGE_ACCOUNT_RE.test(ext.bridgeAccountId))) {
+    err("Personal Bridge 账号标识无效。");
+  }
+  if (P.isCloudExternalAgentKind(ext.kind)) {
+    if (ext.envId !== P.HUB_REMOTE_ENV_ID) err("云端外部智能体必须绑定到 hub 控制面。");
+    ext.executionPlane ??= "hub";
+  }
+  if (ext.executionPlane === "hub" && ext.envId !== P.HUB_REMOTE_ENV_ID) {
+    err("Hub Remote Plane 绑定必须将 envId 固定为 hub。");
+  }
   if (ext.capabilities !== undefined) {
     const c = ext.capabilities;
     if (!isRecord(c) || Object.keys(c).some((k) => !CAP_ALL_KEYS.has(k))
@@ -391,7 +433,7 @@ export function applyRolesBlockUpdate(doc: RoleSettingsTarget, val: Record<strin
       const connected = doc.externalClients?.[cid];
       if (!opts.externalAgents && !existing?.external && !connected) err("请通过右侧对话连接外部智能体。");
       if (!opts.externalAgents && connected) external = bindingFromExternalClient(connected);
-      if (r.enabled !== false && (!Number.isFinite(external.verifiedAt) || P.isPersonalExternalAgentKind(external.kind))) {
+      if (r.enabled !== false && (!Number.isFinite(external.verifiedAt) || !P.isStableExternalAgentBinding(external))) {
         err("此连接尚未完成稳定任务通信验证，不能启用自动派发。");
       }
       if (opts.externalAgents && (!existing?.external || !isDeepStrictEqual(existing.external, external))) updatedBindings.set(cid, PC.clonePlain(external));
@@ -424,7 +466,7 @@ export function applyRolesBlockUpdate(doc: RoleSettingsTarget, val: Record<strin
     for (const r of Object.values(nextRoles)) {
       if (!r.external) continue;
       const u = updatedBindings.get(r.externalClientId ?? P.externalClientConnectionId(r.external));
-      if (u) { r.external = PC.clonePlain(u); if (!Number.isFinite(u.verifiedAt) || P.isPersonalExternalAgentKind(u.kind)) r.enabled = false; }
+      if (u) { r.external = PC.clonePlain(u); if (!Number.isFinite(u.verifiedAt) || !P.isStableExternalAgentBinding(u)) r.enabled = false; }
     }
   }
   try { assertAgentDefaultScopes(nextRoles); }

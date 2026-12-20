@@ -23,7 +23,7 @@ const LLM_KEYS = new Set((
   "PERPLEXITY_API_KEY MOONSHOT_API_KEY KIMI_API_KEY DASHSCOPE_API_KEY ZHIPU_API_KEY " +
   "MINIMAX_API_KEY VOLCENGINE_API_KEY ARK_API_KEY"
 ).split(" "));
-const MULTI_VENDOR = new Set<ExternalAgentKind>(["opencode", "cursor", "acp", "hermes", "openclaw"]);
+const MULTI_VENDOR = new Set<ExternalAgentKind>(["opencode", "cursor", "acp", "hermes", "openclaw", "pi"]);
 const STALE_SSH = new Set(["SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"]);
 const truthy = (v?: string) => Boolean(v && /^(?:1|true|yes|on)$/i.test(v.trim()));
 

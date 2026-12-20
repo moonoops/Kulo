@@ -19,12 +19,10 @@ const BUILTIN_DESC: Readonly<Record<string, readonly [string, string]>> = {
   "genui-cards": ["使用 HeroUI v3 规范构建交互式结构化卡片（表单、表格、图表、标签页）。", "Layout rules for interactive structured HeroUI v3 cards (forms, tables, charts, tabs)."],
   "interactive-html": ["交付自包含离线交互式 HTML 作品，适配 Kulo 沙盒预览。", "Deliver self-contained offline interactive HTML deliverables for Kulo's preview."],
   "image-generation": ["使用图像能力生成或编辑图片、素材与 GIF，支持导出。", "Generate or edit images, assets, and GIFs with configured image capabilities."],
-  "video-generation": ["使用视频能力规划分镜、参考素材、长任务跟踪与交付。", "Plan prompts, reference assets, long-running jobs, and video delivery."],
   "browser-automation": ["在绑定设备上执行网页导航、读取、填表与快照核验。", "Automate web navigation, reading, form filling, and snapshot verification."],
   "desktop-automation": ["检查原生应用辅助功能树并执行点击、输入与核验。", "Inspect native accessibility trees, click, type, and verify across OSes."],
   "android-automation": ["通过类型化工具操作已绑定 Android 手机并核验权限。", "Operate bound Android phones via typed tools with verification."],
   "kulo-ui-customization": ["按用户要求安全修改 Kulo Web 界面源码与 HeroUI v3 约束。", "Safe workflow and HeroUI v3 invariants for customizing Kulo's Web UI."],
-  "hindsight-knowledge": ["使用 Pages、Mental Models 与 Reflect 整理 Hindsight 记忆。", "Organize Hindsight memory with Pages, Mental Models, and Reflect."],
   "capability-setup": ["在「工具技能」设置页检查并配置能力、电脑操控与技能。", "Inspect and configure capabilities, Computer Use, and Skills."],
   "agent-configuration": ["在「智能体」设置页引导连接外部 Agent 客户端与委派。", "Connect local external Agent clients and configure dispatch in Agents settings."],
 };

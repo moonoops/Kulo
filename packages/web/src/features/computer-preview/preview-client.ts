@@ -155,7 +155,7 @@ export class ComputerPreviewClient {
     let { selectedByTicket: by, selectedId } = st;
     const tid = t.ticketId;
     const cur = by[tid];
-    if (fresh && cur !== t.id && !(st.expanded && st.selectedId === cur) && (d.capturedAt ?? 0) >= (st.displays[cur ?? ""]?.capturedAt ?? 0)) {
+    if (fresh && cur !== t.id && !(st.expanded && cur !== undefined && st.selectedId === cur) && (d.capturedAt ?? 0) >= (st.displays[cur ?? ""]?.capturedAt ?? 0)) {
       by = { ...by, [tid]: t.id };
       if (!st.expanded && st.activeTicketId === tid) selectedId = t.id;
     }

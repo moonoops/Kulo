@@ -15,7 +15,7 @@ const DEVS_FILE = "devices.json";
 const KULO_DB = "kulo.sqlite";
 const STALE_REPLICA = "备用副本已过期，请重新同步后再切换为主机。";
 const PRESERVED_LOCAL = new Set([
-  ".secure", "managed-hindsight", "memory-llm-bridge.json", "voice", "cache", "runtime-token",
+  ".secure", "voice", "cache", "runtime-token",
   "device-id", "workspace", "extensions", ".kulo-hub.lock", ...E.KULO_RUNTIME_INSTANCE_FILES, ...E.HUB_STATE_LOCK_FILES,
 ]);
 

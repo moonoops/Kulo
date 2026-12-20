@@ -62,6 +62,7 @@ type WsHandlers = { [K in IncomingHubMsg["type"]]?: (msg: Extract<IncomingHubMsg
 const WS_HANDLERS: WsHandlers = {
   "hub.push_config_updated": (m) => emitWin("kulo:push-config-updated", { updatedAt: m.updatedAt }),
   "hub.cloud_p2p_updated": (m) => emitWin("kulo:cloud-p2p-updated", m),
+  "hub.personal_bots_updated": (m) => emitWin("kulo:personal-bots-updated", m),
   "hub.builtin_memory": (m) => emitWin("kulo:builtin-memory-changed", m.state),
   "hub.capabilities": (_m, { ops }) => ops.patch((s) => ({ ...s, capabilitiesUpdateVersion: s.capabilitiesUpdateVersion + 1 })),
   "hub.notification": (m, { r }) => r.notify.forEach((fn) => fn(m.event)),

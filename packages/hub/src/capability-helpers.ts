@@ -476,7 +476,7 @@ export const presetAllowsImageProfile = (p: P.ImageModelProfile, base: P.ImageMo
 export function resolveSyncedImageEntry(p: SyncedProviderImageSource, m: P.CustomModelConfig) {
   if (P.inferModelPurpose(m) !== "image") return undefined;
   const fb = P.defaultProtocolAdapterForModel("image", m.id, p.api, p.preset);
-  const adapter: Exclude<P.MediaAdapterId, "flow-browser"> = m.protocolAdapter === "custom-image" && m.customImageAdapter ? "custom-image"
+  const adapter: P.MediaAdapterId = m.protocolAdapter === "custom-image" && m.customImageAdapter ? "custom-image"
     : p.api === "google-vertex" && (!m.protocolAdapter || isGoogleImageAdapter(m.protocolAdapter)) ? "vertex-image"
     : (m.protocolAdapter === "vertex-image" || m.protocolAdapter === "gemini-image" || m.protocolAdapter === "openai-image") ? m.protocolAdapter
     : (fb === "vertex-image" || fb === "gemini-image" ? fb : "openai-image");

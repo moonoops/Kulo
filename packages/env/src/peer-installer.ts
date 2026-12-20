@@ -1,6 +1,6 @@
 export const PEER_RUNTIME_DEPS = [
-  "undici@8.14.1", "@anthropic-ai/claude-agent-sdk@0.3.337", "@earendil-works/pi-env@1.8.0",
-  "ws@8.23.1", "agent-browser@0.45.0", "agent-desktop@1.4.0",
+  "undici@8.14.1", "@anthropic-ai/claude-agent-sdk@0.3.353", "@earendil-works/pi-env@1.10.0",
+  "ws@8.23.4", "agent-browser@0.45.1", "agent-desktop@1.4.1",
 ] as const;
 
 export const INSTALL_STAGE_MARKER = "KULO-INSTALL-STAGE:";

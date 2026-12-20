@@ -40,7 +40,6 @@ kulo_host_action_decide|审批本机操作|Deciding host action
 tool_search|准备工具|Preparing tools
 kulo_skill_read|正在准备工具|Preparing tools|读取技能说明|Read skill guide
 kulo_generate_image|生成图片|Generating image
-kulo_generate_video|生成视频|Generating video
 kulo_synthesize_speech|合成语音|Synthesizing speech
 kulo_lark_bridge|访问飞书|Accessing Feishu
 lark_list_chats|查看飞书会话|Listing Feishu chats
@@ -83,7 +82,7 @@ generic_action|执行操作|Running action
 `.trim().split("\n");
 
 const parsePairs = (s: string): Record<string, string> => Object.fromEntries(s.split(" ").map((p) => p.split(":")));
-const ALIASES = parsePairs("kulo_tasks:kulo_status kulo_messages:kulo_assistant_digests kulo_schedule:assistant_watch_write search_web:web_search kulo_memory:memory_access hindsight_recall:memory_recall hindsight_reflect:memory_recall hindsight_search_pages:memory_recall hindsight_get_page_tree:memory_recall kulo_memory_recall:memory_recall hindsight_retain:memory_retain kulo_memory_retain:memory_retain");
+const ALIASES = parsePairs("kulo_tasks:kulo_status kulo_messages:kulo_assistant_digests kulo_schedule:assistant_watch_write search_web:web_search kulo_memory:memory_access kulo_memory_recall:memory_recall kulo_memory_retain:memory_retain");
 const IRREG = parsePairs("Reading:Read Running:Ran Showing:Shown Using:Used Updating:Updated Saving:Saved Removing:Removed Preparing:Prepared Generating:Generated Synthesizing:Synthesized Configuring:Configured Proposing:Proposed Deciding:Decided Creating:Created Handling:Handled Applying:Applied Controlling:Controlled");
 const toPast = (en: string) => en.replace(/^(\w+)/, (w) => IRREG[w] ?? (w.endsWith("ing") ? `${w.slice(0, -3)}ed` : w));
 

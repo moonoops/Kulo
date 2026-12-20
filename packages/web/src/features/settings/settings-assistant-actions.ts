@@ -12,8 +12,12 @@ export type SettingsAssistantShortcut = { id: string; label: string } & (
   | { kind: "model"; action: "connect" | "calibrate" | "diagnose"; prompt?: string }
   | { kind: "agent"; action: "client" | "personal" }
 );
+export interface SshCredentialPrefill {
+  name?: string; host?: string; port?: number; username?: string;
+}
 export interface SettingsAssistantEntryIntent {
   id: string; module: Mod; intent?: SettingsAssistantIntent; tab?: "app" | "credential" | "information";
+  sshPrefill?: SshCredentialPrefill;
 }
 
 const LOCAL_ZH = "请分析后台处理所在主机的硬件配置，为后台处理模型推荐合适的托管本机方案（如 oMLX / Ollama）与模型，"

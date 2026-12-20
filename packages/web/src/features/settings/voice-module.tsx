@@ -29,7 +29,7 @@ export interface VoiceSettingsEditorState { base: Snap; draft: VoiceSettingsDraf
 type Scope = VoiceFormScope;
 type TScope = VoiceToggleScope;
 type Prev = { ctrl: AbortController; audio?: HTMLAudioElement; url?: string };
-type ModProps = { simple?: boolean; settings?: KuloSettingsView | null; disabled?: boolean; onDirtyChange?: (d: boolean) => void; onOpenModels?: () => void };
+type ModProps = { settings?: KuloSettingsView | null; disabled?: boolean; onDirtyChange?: (d: boolean) => void; onOpenModels?: () => void };
 
 const LEGACY_KEY = "__legacy__";
 const LOCAL_ASR = "__local__";
@@ -50,7 +50,7 @@ const SEC_TEXT: Record<Scope, ReadonlyArray<readonly [string, string]>> = {
     ["添加 TTS 模型", "Add TTS model"], ["TTS 模型", "TTS model"], ["合成音色", "Voice"],
   ],
   call: [
-    ["通话", "Calls"], ["通话配置", "Call configuration"], ["启用通话", "Enable calls"],
+    ["音视频通话", "Voice & video calls"], ["音视频通话配置", "Voice & video call configuration"], ["启用音视频通话", "Enable voice & video calls"],
     ["添加 Live 模型", "Add Live model"], ["Live 模型", "Live model"], ["通话音色", "Call voice"],
   ],
 };
@@ -142,7 +142,7 @@ const enableSwitch = (label: string, on: boolean, onChange: (v: boolean) => void
   </div>
 );
 export function VoiceSettingsFields(p: {
-  simple?: boolean; snapshot: Snap; draft: VoiceSettingsDraft; ttsModels?: readonly Opt[]; liveModels?: readonly Opt[];
+  snapshot: Snap; draft: VoiceSettingsDraft; ttsModels?: readonly Opt[]; liveModels?: readonly Opt[];
   onChange: (n: VoiceSettingsDraft) => void; onToggle: (sc: Scope, on: boolean) => void; onSubmit?: (sc: Scope) => void;
   onOpenModels?: () => void; disabled?: boolean; busy?: boolean; switching?: Scope; togglesDisabled?: boolean;
 } & Partial<Record<`${Scope}${"Status" | "Action" | "Feedback" | "Footer"}`, ReactNode>>) {
@@ -164,7 +164,7 @@ export function VoiceSettingsFields(p: {
         const vSel = <SelectField label={vLbl} value={ch.activeVoice} options={ch.voices} placeholder={none} isDisabled={disabled || !ch.activeKey || !ch.voices.length} onChange={(voice) => setDraft({ voice })} />;
         const headAct = (
           <div className="kulo-voice-settings-header-actions">
-            {!p.simple && !models.length && p.onOpenModels && btn(addLbl, p.onOpenModels, { isDisabled: disabled })}
+            {!models.length && p.onOpenModels && btn(addLbl, p.onOpenModels, { isDisabled: disabled })}
             {slot("Action")}
             {enableSwitch(swLbl!, cur.enabled, (on) => onToggle(sc, on), { disabled: togglesDisabled || (!cur.enabled && !cur.modelId), busy, pending: p.switching === sc })}
           </div>
@@ -172,7 +172,7 @@ export function VoiceSettingsFields(p: {
         return (
           <SettingsSection key={sc} title={title!} status={slot("Status")} action={headAct}>
             {slot("Feedback")}
-            {!p.simple && <form className="kulo-form-stack" aria-label={formLbl} onSubmit={onForm(() => p.onSubmit?.(sc))}>
+            <form className="kulo-form-stack" aria-label={formLbl} onSubmit={onForm(() => p.onSubmit?.(sc))}>
               <div className="kulo-form-grid" inert={busy || undefined}>
                 <SelectField
                   label={modLbl} value={ch.activeKey} options={ch.opts} placeholder={none} isDisabled={disabled || !ch.opts.length}
@@ -181,15 +181,13 @@ export function VoiceSettingsFields(p: {
                     if (o) onChange({ ...draft, [sc]: isTts ? selectTtsModelOption(draft.tts, o) : selectCallModelOption(draft.call, o) });
                   }}
                 />
-                {isTts ? (
-                  <div className="kulo-form-grid">
-                    {vSel}
-                    <SelectField label={t("语速", "Speaking rate")} value={draft.tts.speed} options={speeds} isDisabled={disabled} onChange={(speed) => setDraft({ speed })} />
-                  </div>
-                ) : vSel}
+                {vSel}
+                {isTts && (
+                  <SelectField label={t("语速", "Speaking rate")} value={draft.tts.speed} options={speeds} isDisabled={disabled} onChange={(speed) => setDraft({ speed })} />
+                )}
               </div>
               {slot("Footer")}
-            </form>}
+            </form>
           </SettingsSection>
         );
       })}
@@ -197,7 +195,7 @@ export function VoiceSettingsFields(p: {
   );
 }
 
-function VoiceSettingsEditor({ simple, snapshot, settings, disabled = false, onDirtyChange, onOpenModels }: ModProps & { snapshot: Snap }) {
+function VoiceSettingsEditor({ snapshot, settings, disabled = false, onDirtyChange, onOpenModels }: ModProps & { snapshot: Snap }) {
   useI18n();
   const ws = useVoiceWorkspace()!;
   const act = useAct(t("语音设置操作失败", "Voice settings action failed"));
@@ -403,7 +401,7 @@ function VoiceSettingsEditor({ simple, snapshot, settings, disabled = false, onD
         title={t("语音转文本", "Speech to text")} action={asrAct}
         status={<>{chip(`${asrLbl}${asrPct}`, asrColor)}{!cloudAsr && asr.enabled && asr.status === "preparing" && <Spinner size="sm" />}</>}
       >
-        {!simple && (asrModels!.length > 0 || cloudAsr) && (
+        {(asrModels!.length > 0 || cloudAsr) && (
           <div className="kulo-form-grid" inert={busy || undefined}>
             <SelectField label={t("识别模型", "Recognition model")} value={asrKey} options={asrOpts} isDisabled={disabled || recOn} onChange={changeAsr} />
           </div>
@@ -411,7 +409,7 @@ function VoiceSettingsEditor({ simple, snapshot, settings, disabled = false, onD
         {feedback("asr", asr.enabled ? asr.error : undefined)}
       </SettingsSection>
       <VoiceSettingsFields
-        simple={simple} snapshot={saved} draft={draft} ttsModels={ttsModels} liveModels={liveModels} onOpenModels={onOpenModels}
+        snapshot={saved} draft={draft} ttsModels={ttsModels} liveModels={liveModels} onOpenModels={onOpenModels}
         onToggle={toggle} onSubmit={save} disabled={disabled} togglesDisabled={disabled || callOn} busy={busy}
         switching={bKind === "toggle" && bScope !== "asr" ? (bScope as Scope) : undefined}
         onChange={(next) => {
@@ -429,7 +427,7 @@ function VoiceSettingsEditor({ simple, snapshot, settings, disabled = false, onD
   );
 }
 
-export function VoiceModule({ simple, connected, settings, disabled = false, onDirtyChange, onOpenModels }: ModProps & { connected: boolean }) {
+export function VoiceModule({ connected, settings, disabled = false, onDirtyChange, onOpenModels }: ModProps & { connected: boolean }) {
   useI18n();
   const ws = useVoiceWorkspace();
   if (!ws) return <p className="text-sm text-muted" role="status">{t("语音配置正在加载", "Loading voice settings")}</p>;
@@ -440,7 +438,7 @@ export function VoiceModule({ simple, connected, settings, disabled = false, onD
   return (
     <>
       {err}
-      <VoiceSettingsEditor simple={simple} snapshot={ws.snapshot} settings={settings} disabled={!connected || disabled} onDirtyChange={onDirtyChange} onOpenModels={onOpenModels} />
+      <VoiceSettingsEditor snapshot={ws.snapshot} settings={settings} disabled={!connected || disabled} onDirtyChange={onDirtyChange} onOpenModels={onOpenModels} />
     </>
   );
 }

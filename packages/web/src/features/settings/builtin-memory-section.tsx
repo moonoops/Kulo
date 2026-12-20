@@ -6,7 +6,7 @@ import { KuloApiError, rest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { createMiniEventBus, formatRedactedError, generateClientId, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { MemoryHistoryRow } from "./memory-history-row";
-import { SummaryHistoryRow } from "./summary-history-row";
+import { MemoryPreferences } from "./memory-preferences";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { actionBtn, is409, statusChip } from "./settings-shared-utils";
 
@@ -33,15 +33,15 @@ export const builtinMemoryApi = {
 };
 
 const DEF: State = {
-  enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null, supersededByHindsight: false,
+  enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null,
 };
 type LoadStatus = "ready" | "loading" | "error" | "forbidden";
 
-export function BuiltinMemorySection({ connected = true, hindsightEnabled = false, initialState, onBusyChange }: {
-  connected?: boolean; hindsightEnabled?: boolean; initialState?: State; onBusyChange?: (busy: boolean) => void;
+export function BuiltinMemorySection({ connected = true, initialState, onBusyChange }: {
+  connected?: boolean; initialState?: State; onBusyChange?: (busy: boolean) => void;
 }) {
   useI18n();
-  const [state, setState] = useState<State>(() => initialState ?? { ...DEF, supersededByHindsight: hindsightEnabled });
+  const [state, setState] = useState<State>(() => initialState ?? DEF);
   const [ui, setUi] = useState<{ status: LoadStatus; cleared: boolean; confirmOp: string | null }>({
     status: initialState ? "ready" : "loading", cleared: false, confirmOp: null,
   });
@@ -81,10 +81,10 @@ export function BuiltinMemorySection({ connected = true, hindsightEnabled = fals
     const ctrl = new AbortController();
     void refresh(ctrl.signal);
     return () => ctrl.abort();
-  }, [connected, hindsightEnabled, initialState, refresh]);
+  }, [connected, initialState, refresh]);
 
   useEffect(() => subscribeBuiltinMemoryState((next) => {
-    setState((cur) => (next.revision >= cur.revision || next.supersededByHindsight !== cur.supersededByHindsight ? next : cur));
+    setState((cur) => (next.revision >= cur.revision ? next : cur));
     setUi((u) => ({ ...u, status: "ready" }));
   }), []);
 
@@ -97,17 +97,16 @@ export function BuiltinMemorySection({ connected = true, hindsightEnabled = fals
   useEffect(() => { if (block.conflict) void refresh(); }, [block.conflict, refresh]);
 
   const { status, cleared, confirmOp } = ui;
-  const ready = status === "ready", superseded = ready ? state.supersededByHindsight : hindsightEnabled;
-  const active = ready && state.enabled && !superseded && !state.blocked, locked = !connected || !ready || busy;
-  const badge = superseded ? statusChip(t("由 Hindsight 接管", "Managed by Hindsight"))
-    : status === "loading" ? undefined
-      : !ready || state.blocked ? statusChip(t("暂不可用", "Unavailable"), "warning")
-        : statusChip(active ? t("已启用", "Enabled") : t("未启用", "Disabled"), active ? "success" : "default");
+  const ready = status === "ready";
+  const active = ready && state.enabled && !state.blocked, locked = !connected || !ready || busy;
+  const badge = status === "loading" ? undefined
+    : !ready || state.blocked ? statusChip(t("暂不可用", "Unavailable"), "warning")
+      : statusChip(active ? t("已启用", "Enabled") : t("未启用", "Disabled"), active ? "success" : "default");
   const captureFocus = () => { focusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
   const clearLabel = t("清空内置记忆", "Clear built-in memory");
   const clearDesc = t(
-    "将永久清空个人与项目的内置记忆和个人偏好，原话引用会失效。依赖这些记忆的任务会暂停，独立计划和聊天记录保留。已发给第三方的副本和外部 Hindsight 服务不受影响。",
-    "Permanently clears built-in personal and project memories and preferences. Chat references will expire and dependent tasks will pause. Independent schedules and chat records stay. Copies already shared with third parties and external Hindsight services are unaffected.",
+    "将永久清空个人与项目的内置记忆和个人偏好，原话引用会失效。依赖这些记忆的任务会暂停，独立计划和聊天记录保留。已发给第三方的副本不受影响。",
+    "Permanently clears built-in personal and project memories and preferences. Chat references will expire and dependent tasks will pause. Independent schedules and chat records stay. Copies already shared with third parties are unaffected.",
   );
 
   const runClear = () => {
@@ -130,14 +129,14 @@ export function BuiltinMemorySection({ connected = true, hindsightEnabled = fals
   };
 
   return (
-    <div className="kulo-settings-form gap-4" aria-busy={busy || undefined}>
+    <div className="kulo-settings-stack gap-4" aria-busy={busy || undefined}>
       <SettingsSection title={t("内置记忆", "Built-in memory")} status={badge}>
         <SettingsList label={t("内置记忆选项", "Built-in memory options")}>
           <SwitchRow
             label={t("启用内置记忆", "Enable built-in memory")} ariaLabel={t("启用内置记忆", "Enable built-in memory")}
-            isSelected={ready && state.enabled} isDisabled={locked || superseded || state.replicaPaused} isPending={block.saving}
+            isSelected={ready && state.enabled} isDisabled={locked || state.replicaPaused} isPending={block.saving}
             onChange={(enabled) => {
-              if (locked || superseded) return;
+              if (locked) return;
               captureFocus();
               patchUi({ cleared: false });
               clearAct.setError(undefined);
@@ -145,7 +144,6 @@ export function BuiltinMemorySection({ connected = true, hindsightEnabled = fals
             }}
           />
           {active && connected && <MemoryHistoryRow key={"history-" + state.engineEpoch} disabled={locked} />}
-          {active && connected && <SummaryHistoryRow key={state.engineEpoch} disabled={locked} />}
           <div className="kulo-settings-row kulo-settings-row--toggle">
             <span className="kulo-field-label text-sm font-normal text-foreground">{t("本地长期记忆", "Local long-term memory")}</span>
             <div className="justify-self-end">
@@ -178,6 +176,17 @@ export function BuiltinMemorySection({ connected = true, hindsightEnabled = fals
         }}
         onConfirm={runClear}
       />
+    </div>
+  );
+}
+
+export function MemorySettingsPanel({ connected = true, initialState, onDirtyChange, onBusyChange }: {
+  connected?: boolean; initialState?: State; onDirtyChange?: (dirty: boolean) => void; onBusyChange?: (busy: boolean) => void;
+}) {
+  return (
+    <div className="kulo-settings-form gap-7">
+      <BuiltinMemorySection connected={connected} initialState={initialState} onBusyChange={onBusyChange} />
+      <MemoryPreferences connected={connected} onDirtyChange={onDirtyChange} />
     </div>
   );
 }

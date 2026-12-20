@@ -93,11 +93,14 @@ export interface WorkbenchTitlebarProps {
   activeTopicTaskCount: number; pendingResultCount?: number; rightExpanded: boolean; onToggleRightPanel: () => void;
   previewSessions: ComputerPreviewSessionView[]; selectedPreviewId?: string;
   onOpenPreviewModal: (sessionId: string) => void;
+  personalBotTitle?: string;
+  onOpenPersonalBotSettings?: () => void;
 }
 
 export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
-  const { settingsMode, projectedTicketId, projectedCard, activeTopic, activeTopicTaskCount, previewSessions } = p;
-  const inConv = !settingsMode && !projectedTicketId;
+  const { settingsMode, projectedTicketId, projectedCard, activeTopic, activeTopicTaskCount, previewSessions, personalBotTitle } = p;
+  const inPersonalBot = !settingsMode && !projectedTicketId && Boolean(personalBotTitle);
+  const inConv = !settingsMode && !projectedTicketId && !inPersonalBot;
   const pending = p.rightExpanded ? 0 : p.pendingResultCount ?? 0;
   const taskCountText = pending > 0
     ? t(`待查看 ${pending}`, `${pending} to review`)
@@ -113,10 +116,16 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
       <div className={projectedTicketId && !settingsMode ? "min-w-0 flex-1 kulo-task-heading" : "min-w-0 flex-1"}>
         <h1 className="kulo-page-title">
           {settingsMode ? (p.settingsPage ? pageTitle(p.settingsPage, p.language) : settingsModuleTitle(p.settingsModule, p.language))
-            : projectedTicketId ? previewText(projectedCard?.title || p.projectedTitle || "") || t("任务详情", "Task details") : p.activeTopicTitle}
+            : projectedTicketId ? previewText(projectedCard?.title || p.projectedTitle || "") || t("任务详情", "Task details")
+              : inPersonalBot ? personalBotTitle : p.activeTopicTitle}
         </h1>
         {projectedTicketId && projectedCard && !settingsMode && <TaskStatus {...projectedCard} />}
       </div>
+      {inPersonalBot && p.onOpenPersonalBotSettings && (
+        <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={t("管理个人助理", "Manage Personal Bots")} onPress={p.onOpenPersonalBotSettings}>
+          <KuloIcon name="settings" size={18} />
+        </Button>
+      )}
       {inConv && (
         <>
           {p.locatingMessage && <Spinner size="sm" aria-label={t("正在定位消息", "Locating message")} />}

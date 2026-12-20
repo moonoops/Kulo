@@ -36,7 +36,6 @@ function orchestratorGuard(opts: { trusted?: boolean; hasExternalWorkers?: () =>
     mainWorkspaceDir: mainWs,
     defaultIdentityDir: "/private/kulo/identity",
     getLiveIdentityDir: () => "/private/kulo/identity",
-    getLiveMemoryAuthFile: () => undefined,
     getExecutionTrustMode: () => (opts.trusted ? "trusted" : "sandboxed"),
     hasExternalWorkers: opts.hasExternalWorkers,
     envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },

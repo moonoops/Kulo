@@ -158,7 +158,7 @@ async function inventory(hub: KuloHub, conversationId: number) {
     healthRevision: hub.appleHealth.getProfile().subjectiveVersion,
     memory: {
       ...service.getClusterMeta(), revision: memory.revision, engineEpoch: memory.engineEpoch,
-      enabled: memory.enabled, userDisabled: memory.userExplicitlyDisabled, hindsight: settings.memory.enabled,
+      enabled: memory.enabled, userDisabled: memory.userExplicitlyDisabled,
       floors: memory.floorCursors, cutoff: service.getFloorCursor(conversationId)?.cutoffEntryId,
       clearedMatches: (await service.store.recall("zephyrold", { callerRole: "router", bank: "private" })).length,
     },
@@ -203,7 +203,7 @@ it("P0.1 restores a v0.2.0 Hub twice, preserving grants, paused plans and memory
     roles: [{ readOnly: true, externalClientId: "codex:primary" }],
     projects: [{ grantRevision: 4, pending: false }, { deviceId: "primary", grantRevision: 6, pending: true }],
     checkins: [{ enabled: false, pausedReason: "owner_paused", boundConversationId: conversationId }],
-    memory: { enabled: false, userDisabled: true, hindsight: false, clearTargetEpoch: 1, appliedClearEpoch: 1,
+    memory: { enabled: false, userDisabled: true, clearTargetEpoch: 1, appliedClearEpoch: 1,
       cutoff: before.userEntries[0], clearedMatches: 0 },
   });
   const planId = before.checkins[0]!.id;

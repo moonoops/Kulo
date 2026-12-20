@@ -5,7 +5,6 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { localDaemon } from "@earendil-works/pi-env";
 import * as P from "@kulo/protocol";
-import { FlowBrowserService } from "./browser.js";
 import { ComputerUseService, computerUseConfiguration } from "./computer-use.js";
 import { MacOsNotificationSensor } from "./connectors/macos-notifications.js";
 import { SparkMailConnector } from "./connectors/spark-mail.js";
@@ -24,7 +23,7 @@ import { cleanupRecordedExecutions, hasOrphanedExecution } from "./worker-superv
 
 export interface AgentStreamScope { workspaceDir?: string; scratchDir?: string; projectId?: string; executionKey?: string; controlDir?: string; }
 export interface LocalEnvServices {
-  projects: ProjectDirectoryRegistry; stagedWorkspaces: StagedWorkspaceService; browser: FlowBrowserService;
+  projects: ProjectDirectoryRegistry; stagedWorkspaces: StagedWorkspaceService;
   computer: ComputerUseService; hostActions: HostActionService; externalAgents: ExternalAgentService;
   notificationSensor: MacOsNotificationSensor | null; sparkConnector: SparkMailConnector;
 }
@@ -36,13 +35,13 @@ type SpawnDeps = {
 };
 
 export function buildNodeCapabilities(o: {
-  macosCap: string; extra?: readonly string[]; browserAvailable: boolean; computerCapabilities: readonly string[];
+  macosCap: string; extra?: readonly string[]; computerCapabilities: readonly string[];
 }): string[] {
   return [...new Set([
     "fs", "bash", ...(process.platform === "darwin" ? [o.macosCap, P.CONNECTORS_CAPABILITY] : []),
     P.TRUSTED_HOST_EXECUTION_CAPABILITY, ...EXTERNAL_AGENT_NODE_CAPABILITIES, "host-actions",
     ...workerIsolationCapabilities(), ...(o.extra ?? []),
-    ...(o.browserAvailable ? ["flow-browser"] : []), ...o.computerCapabilities,
+    ...o.computerCapabilities,
   ])];
 }
 
@@ -56,12 +55,12 @@ export function createLocalEnvServices(o: {
   envId: string; envName: string; rootDir: string; projectGrantFile?: string;
   getProtectedPaths: () => string[]; getCoreProtectedPaths: () => string[];
   getHostActionProtectedPaths?: (priv: string) => string[]; getExecutionTrustMode: () => P.ExecutionTrustMode;
-  getBlockedEnvNames?: () => Iterable<string>; browserService?: FlowBrowserService; computerUseService?: ComputerUseService;
+  getBlockedEnvNames?: () => Iterable<string>; computerUseService?: ComputerUseService;
   computerConfig?: ReturnType<typeof computerUseConfiguration>; externalAgentService?: ExternalAgentService;
   toolHandler?: ExternalAgentToolHandler; mainBrainToolHandler?: MainBrainToolHandler; notificationsDbPath?: string;
   onNotificationStatus: (st: P.ConnectorSourceStatus) => void;
   onNotificationBatch: (b: P.ConnectorEventBatch, s: MacOsNotificationSensor) => void;
-  onServiceRoots?: (browserRoot: string, computerRoot: string) => void;
+  onServiceRoots?: (computerRoot: string) => void;
 }): LocalEnvServices {
   const { envId, envName, rootDir, getProtectedPaths, getCoreProtectedPaths, getExecutionTrustMode, getBlockedEnvNames } = o;
   const projects = new ProjectDirectoryRegistry({
@@ -70,11 +69,10 @@ export function createLocalEnvServices(o: {
   });
   const priv = projects.privateDirectory;
   const stagedWorkspaces = new StagedWorkspaceService({ projectRegistry: projects });
-  const browser = o.browserService ?? new FlowBrowserService({ rootDir: path.join(priv, "browser") });
   const computer = o.computerUseService ?? new ComputerUseService({
     rootDir: path.join(priv, "computer-use"), getExecutionTrustMode, ...(o.computerConfig ?? computerUseConfiguration()),
   });
-  o.onServiceRoots?.(browser.rootDir, computer.rootDir);
+  o.onServiceRoots?.(computer.rootDir);
   const hostActions = new HostActionService(omitUndefined({
     controlRoot: path.join(priv, "executions"),
     getProtectedPaths: () => o.getHostActionProtectedPaths?.(priv) ?? [...getProtectedPaths(), priv],
@@ -93,7 +91,7 @@ export function createLocalEnvServices(o: {
     }));
     notificationSensor = sensor;
   }
-  return { projects, stagedWorkspaces, browser, computer, hostActions, externalAgents, notificationSensor, sparkConnector: new SparkMailConnector() };
+  return { projects, stagedWorkspaces, computer, hostActions, externalAgents, notificationSensor, sparkConnector: new SparkMailConnector() };
 }
 
 export function executeLocalProjectAction(

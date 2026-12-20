@@ -141,6 +141,7 @@ export class KuloConnections {
   }
 
   getConnectionRecord = (id: string): ConnectionRecordView | undefined => (this.#doc.connections[id] ? this.#view(this.#doc.connections[id]!) : undefined);
+  listSshConnectionRecords = (): ConnectionRecordView[] => vals(this.#doc.connections).filter((r) => r.kind === "ssh").map((r) => this.#view(r));
   getPendingInput = (id: string): ConnectionSetupInput | undefined => (this.#doc.inputs[id] ? cloneDoc(this.#doc.inputs[id]!) : undefined);
   setOnPersist = (hook: (() => void) | undefined): void => void (this.#onPersist = hook);
   setSshInUseGuard = (guard: ((id: string) => void) | undefined): void => void (this.#sshInUseGuard = guard);

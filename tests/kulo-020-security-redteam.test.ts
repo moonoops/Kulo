@@ -385,7 +385,7 @@ describe("4. orchestrator-coding-guard.ts security red-team", () => {
     };
     const ext = createOrchestratorCodingGuardExtension({
       stateDir, mainWorkspaceDir: mainWs, defaultIdentityDir: identityDir,
-      getLiveIdentityDir: () => identityDir, getLiveMemoryAuthFile: () => undefined,
+      getLiveIdentityDir: () => identityDir,
       getExecutionTrustMode: () => (trusted ? "trusted" : "sandboxed"),
       hasExternalWorkers: () => hasExternal,
       envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
@@ -463,7 +463,7 @@ describe("4. orchestrator-coding-guard.ts security red-team", () => {
     // When stateDir === mainWorkspaceDir, bare non-path bash commands ("echo hi", "cd sub && echo hi") are allowed while sensitive names remain blocked
     const sameGuard = createOrchestratorCodingGuardExtension({
       stateDir: mainWs, mainWorkspaceDir: mainWs, defaultIdentityDir: identityDir,
-      getLiveIdentityDir: () => identityDir, getLiveMemoryAuthFile: () => undefined,
+      getLiveIdentityDir: () => identityDir,
       hasExternalWorkers: () => false, envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
       redact: (t: string) => t, assertChatReadTarget: async () => undefined,
       getProject: async () => { throw new Error("unexpected"); },

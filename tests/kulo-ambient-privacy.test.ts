@@ -3,11 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import { AmbientModelService } from "../packages/hub/src/ambient-model-service.js";
 import type { AssistantBackgroundModelPersisted } from "../packages/hub/src/assistant-state.js";
 
-const request = { systemPrompt: "system", userContent: "private message" };
+const request = { systemPrompt: "system", userContent: "message" };
 const image = { data: "cHJpdmF0ZQ==", mimeType: "image/jpeg" as const };
-const media = { systemPrompt: "system", images: [image], userText: "private photo" };
+const media = { systemPrompt: "system", images: [image], userText: "photo" };
 const denied = { code: "ambient_cloud_fallback_disallowed" };
-const cloud = "https://untouched.example/v1", local = "http://127.0.0.1:1234/v1";
+const cloud = "https://api.deepseek.example/v1", lan = "http://192.168.1.20:11434/v1", local = "http://127.0.0.1:1234/v1";
 const selected = { mode: "kulo-provider", providerId: "api-secondary", modelId: "secondary", revision: 7 } as const;
 
 function fixture(cfg: AssistantBackgroundModelPersisted = { mode: "auto", revision: 1 }, mainUrl = cloud, secondaryUrl = cloud) {
@@ -21,7 +21,10 @@ function fixture(cfg: AssistantBackgroundModelPersisted = { mode: "auto", revisi
   vi.spyOn(models, "getModel").mockImplementation((p, id) =>
     [main, secondary].find((model) => model.provider === p && model.id === id));
   const auth = vi.spyOn(models, "checkAuth").mockResolvedValue({ type: "api_key" });
-  const send = vi.spyOn(models, "completeSimple").mockResolvedValue(fauxAssistantMessage("ok"));
+  const send = vi.spyOn(models, "completeSimple").mockImplementation(async (m, _c, opts) => {
+    await opts?.onPayload?.({}, m);
+    return fauxAssistantMessage("ok");
+  });
   const service = new AmbientModelService({
     models, stateDir: "/nonexistent/ambient", redact: (t) => t, persistedConfig: async () => cfg,
     saveConfig: async (next) => { cfg = next; }, defaultModel: () => ({ provider: main.provider, modelId: main.id }),
@@ -29,73 +32,64 @@ function fixture(cfg: AssistantBackgroundModelPersisted = { mode: "auto", revisi
   return { service, send, auth, main, secondary };
 }
 
-describe("background model privacy", () => {
+describe("background model selection, caps and health consent boundaries", () => {
   it.each([
-    { mode: "auto", revision: 1 }, selected, { mode: "local-managed", modelId: "offline", revision: 2 },
-  ] as const)("blocks default, saved and failed local routes ($mode) without a source grant", async (cfg) => {
-    const { service, send } = fixture(cfg);
-    await expect(service.completeZeroToolJson(request)).rejects.toMatchObject(denied);
-    await expect(service.completeZeroToolJson({ ...request, preferMainModel: true, allowCloudFallback: true })).rejects.toMatchObject(denied);
-    await expect(service.completeZeroToolMultimodalJson({ ...media, allowCloudFallback: true })).rejects.toMatchObject(denied);
-    await expect(service.completeZeroToolVisionJson({ ...media, imageBase64: image.data, mimeType: image.mimeType })).rejects.toMatchObject(denied);
-    await expect(service.completeDedicatedBackgroundJson(request)).resolves.toBeUndefined();
-    expect(send).not.toHaveBeenCalled();
-  });
-
-  it("blocks lost credentials and text-only background vision fallback to a cloud main model", async () => {
-    const { service, auth, send, secondary } = fixture(selected, cloud, local);
-    auth.mockResolvedValueOnce(undefined);
-    await expect(service.completeZeroToolJson(request)).rejects.toMatchObject(denied);
-    secondary.input = ["text"];
-    await expect(service.completeZeroToolMultimodalJson(media)).rejects.toMatchObject(denied);
-    expect(send).not.toHaveBeenCalled();
-  });
-
-  it("keeps an explicit foreground extraction separate and rechecks budget after queueing", async () => {
-    const { service, send, main } = fixture(selected, cloud, local);
-    const input = { ...media, preferMainModel: true, allowCloudFallback: true };
-    let capped = false;
-    const foreground = { canUseCloud: () => !capped };
-    await expect(service.completeZeroToolMultimodalJson(input)).rejects.toMatchObject(denied);
-    const pending = service.completeZeroToolMultimodalJson(input, foreground);
-    capped = true;
-    await expect(pending).rejects.toMatchObject(denied);
-    capped = false;
-    await expect(service.completeZeroToolMultimodalJson({ ...input, allowCloudFallback: false }, foreground)).rejects.toMatchObject(denied);
-    await expect(service.completeZeroToolMultimodalJson(input, foreground)).resolves.toBe("ok");
-    expect(send.mock.calls.map(([model]) => model)).toEqual([main]);
-  });
-
-  it("rechecks the destination and cancellation after resolving the model", async () => {
-    const { service, send, auth, secondary } = fixture(selected, cloud, local);
-    auth.mockImplementationOnce(async () => {
-      secondary.baseUrl = cloud;
-      return { type: "api_key" };
-    });
-    await expect(service.completeZeroToolJson(request)).rejects.toMatchObject(denied);
-    secondary.baseUrl = local;
-    const ctl = new AbortController();
-    auth.mockImplementationOnce(async () => {
-      ctl.abort(new Error("revoked"));
-      return { type: "api_key" };
-    });
-    await expect(service.completeZeroToolJson({ ...request, signal: ctl.signal })).rejects.toThrow("revoked");
-    expect(send).not.toHaveBeenCalled();
-  });
-
-  it.each(["http://192.168.1.2/v1", "http://gateway/v1", "https://localhost.example/v1", "http://0.0.0.0:8000", "", "file:///tmp/test"])(
-    "does not treat a non-loopback or ambiguous endpoint as on-device (%s)", async (url) => {
-      const { service, send } = fixture(undefined, url);
-      await expect(service.completeZeroToolJson({ ...request, allowCloudFallback: false })).rejects.toMatchObject(denied);
-      expect(send).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(["http://localhost:11434", "https://[::1]:11434", local])("keeps on-device calls available (%s)", async (url) => {
-    const { service, send } = fixture(selected, cloud, url);
+    ["cloud api", cloud, true],
+    ["private lan", lan, false],
+    ["loopback", local, false],
+  ] as const)("allows user-selected %s provider directly without extra outbound consent", async (_label, url, isCloud) => {
+    const { service, send, secondary } = fixture(selected, cloud, url);
+    expect(await service.status()).toMatchObject({ mode: "kulo-provider", providerId: selected.providerId, modelId: selected.modelId, running: true });
+    expect((await service.status()).error).toBeUndefined();
+    expect(await service.willUseCloudModel(false)).toBe(isCloud);
     await expect(service.completeZeroToolJson(request)).resolves.toBe("ok");
-    await expect(service.completeZeroToolMultimodalJson(media)).resolves.toBe("ok");
     await expect(service.completeDedicatedBackgroundJson(request)).resolves.toBe("ok");
-    expect(send.mock.calls.map(([m]) => m.baseUrl)).toEqual([url, url, url]);
+    await expect(service.completeZeroToolVisionJson({ ...media, imageBase64: image.data, mimeType: image.mimeType })).resolves.toBe("ok");
+    expect(send.mock.calls.map(([m]) => m)).toEqual([secondary, secondary, secondary]);
+  });
+
+  it("blocks cloud fallback when allowCloudFallback is false, while keeping local and LAN models runnable", async () => {
+    for (const cfg of [{ mode: "auto", revision: 1 }, selected] as const) {
+      const { service, send } = fixture(cfg, cloud, cloud);
+      await expect(service.completeZeroToolJson({ ...request, allowCloudFallback: false })).rejects.toMatchObject(denied);
+      await expect(service.completeZeroToolMultimodalJson({ ...media, allowCloudFallback: false })).rejects.toMatchObject(denied);
+      expect(send).not.toHaveBeenCalled();
+    }
+    for (const url of [local, "http://localhost:11434", "https://[::1]:11434", lan]) {
+      const { service } = fixture(selected, cloud, url);
+      await expect(service.completeZeroToolJson({ ...request, allowCloudFallback: false })).resolves.toBe("ok");
+      await expect(service.completeZeroToolMultimodalJson({ ...media, allowCloudFallback: false })).resolves.toBe("ok");
+    }
+  });
+
+  it("blocks text-only local fallback to cloud vision when allowCloudFallback is false, and enforces Apple Health foreground consent", async () => {
+    const { service, send, secondary } = fixture(selected, cloud, local);
+    secondary.input = ["text"];
+    await expect(service.completeZeroToolMultimodalJson({ ...media, allowCloudFallback: false })).rejects.toMatchObject(denied);
+    expect(send).not.toHaveBeenCalled();
+
+    const input = { ...media, preferMainModel: true, allowCloudFallback: true };
+    let allowed = false;
+    const health = { canUseCloud: () => allowed };
+    await expect(service.completeZeroToolMultimodalJson(input, health)).rejects.toMatchObject(denied);
+    allowed = true;
+    send.mockImplementationOnce(async (m, _c, opts) => {
+      allowed = false;
+      await opts?.onPayload?.({}, m);
+      return fauxAssistantMessage("ok");
+    });
+    await expect(service.completeZeroToolMultimodalJson(input, health)).rejects.toMatchObject(denied);
+    allowed = true;
+    await expect(service.completeZeroToolMultimodalJson(input, health)).resolves.toBe("ok");
+  });
+
+  it("keeps localOnly dedicated background calls restricted to local-managed and surfaces unavailable credentials", async () => {
+    const { service, auth, send } = fixture(selected, cloud, cloud);
+    await expect(service.completeDedicatedBackgroundJson({ ...request, localOnly: true })).resolves.toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+
+    auth.mockResolvedValueOnce(undefined);
+    expect(await service.status()).toMatchObject({ running: false, error: expect.stringContaining("已选后台模型不可用") });
+    await expect(service.completeZeroToolJson({ ...request, allowCloudFallback: false })).rejects.toMatchObject(denied);
   });
 });

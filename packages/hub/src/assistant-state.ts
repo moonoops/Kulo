@@ -5,7 +5,7 @@ import {
   escapeUntrustedText, isAssistantDecisionItem, isAssistantItemExpired, MAX_ASSISTANT_WATCH_RULES,
   safeJsonForXmlTag, type AmbientLocalEngine, type AppleHealthExtConfig, type AppleHealthOwnerConfig,
   type AssistantDismissTarget, type AssistantItemKind, type AssistantItemView, type AssistantPendingAction,
-  type AssistantQuietHours, type AssistantWatchRule, type AssistantWatchRuleStatus, type BackgroundTextSource,
+  type AssistantQuietHours, type AssistantWatchRule, type AssistantWatchRuleStatus,
   type HomeAssistantAnnounceConfig, type HomeAssistantSentinelConfig,
 } from "@kulo/protocol";
 import type { StoredAssistantDigest, StoredAssistantEvent } from "./assistant-ledger.js";
@@ -21,15 +21,10 @@ export type AssistantSituationRecord = {
 export type AssistantBackgroundModelPersisted = {
   mode: "auto" | "local-managed" | "kulo-provider";
   engine?: AmbientLocalEngine; modelId?: string; providerId?: string; port?: number; revision: number;
-  cloudGrant?: {
-    revision: number; grantedAt: number; targetId: string;
-    sources: BackgroundTextSource[]; dailyLimit: number;
-  };
 };
 export type AssistantDurableState = {
   revision: number; enabled: boolean; mutedApps: string[];
   backgroundModel: AssistantBackgroundModelPersisted;
-  backgroundCloudUsage?: { day: string; count: number };
   spark?: { enabled: boolean }; appleHealth?: AppleHealthOwnerConfig; appleHealthExt?: AppleHealthExtConfig;
   homeAssistant?: { enabled: boolean; baseUrl?: string; sentinel?: HomeAssistantSentinelConfig; announce?: HomeAssistantAnnounceConfig };
   lark?: { enabled: boolean; selectedProfiles: string[] };

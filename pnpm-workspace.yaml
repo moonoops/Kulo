@@ -9,7 +9,8 @@ allowBuilds:
   ffmpeg-static: true
   protobufjs: true
 minimumReleaseAgeExclude:
-  - pi-web-access@0.48.0
   - tar@8.1.4
 overrides:
   tar@^7.0.0: ^8.1.4
+  css-what@<8.1.0: ^8.1.0
+  minimatch@>=11.0.6 <=11.0.9: ^11.0.10

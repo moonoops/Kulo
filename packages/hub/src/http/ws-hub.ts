@@ -90,6 +90,7 @@ export function createHubWsHub(
     onEnvs: (envs) => bc({ type: "hub.envs", envs }),
     onExpression: (expression) => bc({ type: "hub.expression", expression }),
     onSettings: (settings) => bc({ type: "hub.settings", settings }),
+    onPersonalBotsUpdated: (accountId) => bc(compact({ type: "hub.personal_bots_updated" as const, accountId, updatedAt: Date.now() })),
     onSettingsAssistant: (snapshot) => sendMatching(JSON.stringify({ type: "hub.settings_assistant", snapshot }), (m) => Boolean(m.saId)),
     onTicketDelta: (delta, snapshot) => {
       if (!hasTopicWs() && !clientEvents.hasChannels) return;
@@ -103,7 +104,7 @@ export function createHubWsHub(
     },
     onUiCard: (card) => {
       const encoded = JSON.stringify({ type: "hub.ui_card", card });
-      sendMatching(encoded, (m) => m.topic === card.topicId);
+      if (card.topicId) sendMatching(encoded, (m) => m.topic === card.topicId);
       if (card.topicId?.startsWith("settings-")) sendMatching(encoded, (m) => Boolean(m.saId));
     },
     onTopicView: (topicId, messages, live, conversationId, viewOpts) => {

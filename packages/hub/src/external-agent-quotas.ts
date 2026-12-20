@@ -244,6 +244,7 @@ function reqClientId(id: string): string {
 
 export interface ExternalClientAdminDeps {
   harness: Harness; envManager: EnvManager; connectionManager: KuloConnections;
+  remoteAgents?: { request: (req: P.ExternalAgentRequest) => Promise<P.ExternalAgentResponse> };
   applyLiveSettings: (nextDoc: KuloDurableSettings, ctx: Context) => Promise<void>;
   getSettingsView: () => P.KuloSettingsView; emitSettings: (view: P.KuloSettingsView) => void;
 }
@@ -254,7 +255,10 @@ export class ExternalClientAdminService {
 
   constructor(deps: ExternalClientAdminDeps) { this.#d = deps; }
   clearReceipts() { this.#receipts.clear(); }
-  #reqExt(envId: string, body: Parameters<EnvManager["requestExternalAgent"]>[1]) { return this.#d.envManager.requestExternalAgent(envId, body); }
+  #reqExt(envId: string, body: Parameters<EnvManager["requestExternalAgent"]>[1]) {
+    if (envId === P.HUB_REMOTE_ENV_ID && this.#d.remoteAgents) return this.#d.remoteAgents.request(body);
+    return this.#d.envManager.requestExternalAgent(envId, body);
+  }
   async #commitSettings<T>(ctx: Context, fn: (tx: Tx, doc: KuloDurableSettings) => Promise<T> | T): Promise<{ view: P.KuloSettingsView; out: T }> {
     const { nextDoc, out } = await this.#d.harness.commit(async (tx) => {
       const doc = await tx.doc(KuloSettingsDoc);
@@ -273,9 +277,9 @@ export class ExternalClientAdminService {
     const snap = await harness.snapshot(KuloSettingsDoc, ctx);
     const existing = snap?.externalClients?.[cleanId];
     if (!existing) adminErr(400, "外部客户端尚未连接。");
-    if (isV && !P.isSupportedExternalAgentKind(existing.kind)) adminErr(409, "不支持通信验证。");
+    if (isV && !P.isStableExternalAgentBinding(existing)) adminErr(409, "不支持通信验证。");
     if (isV && opts.expectedRevision !== undefined && snap && snap.revisions.roles !== opts.expectedRevision) adminErr(409, "智能体配置已变动，请刷新重试。");
-    if (!envManager.getEnvDescriptor(existing.envId)?.online) adminErr(409, `设备离线，请连接后${isV ? "验证" : "刷新"}。`);
+    if (!P.isHubRemoteAgentBinding(existing) && !envManager.getEnvDescriptor(existing.envId)?.online) adminErr(409, `设备离线，请连接后${isV ? "验证" : "刷新"}。`);
     const res = await this.#reqExt(existing.envId, { operation: "probe", binding: bindingFromExternalClient(existing) });
     if (res.type !== "detection" || res.detection.kind !== existing.kind) adminErr(409, "协议检测结果无效。");
     const detection = cloneDurable(res.detection);
@@ -420,6 +424,20 @@ export class ExternalClientAdminService {
     const { envManager, connectionManager } = this.#d;
     const roundtripErr = (msg: string) =>
       new KuloHttpError(409, "agent_roundtrip_failed", connectionManager.redact(msg) || "连接测试失败。");
+    if (P.isHubRemoteAgentBinding(draft.binding)) {
+      await guard?.();
+      const check = await this.#reqExt(P.HUB_REMOTE_ENV_ID, compact({
+        operation: "probe" as const, binding: draft.binding, modelId: readNonEmptyString(draft.modelId),
+      }));
+      await guard?.();
+      if (check.type !== "detection" || !check.detection.installed || check.detection.error) {
+        throw roundtripErr(check.type === "detection" ? (check.detection.error || "云端连接探测失败。") : "云端连接探测结果无效。");
+      }
+      if (check.detection.authenticated === false) {
+        throw roundtripErr(check.detection.error || "云端智能体凭据尚未配置或无效。");
+      }
+      return { version: check.detection.version ?? draft.detection?.version };
+    }
     const env = envManager.getEnvDescriptor(draft.binding.envId);
     if (!env?.online || !env.rootDir) throw roundtripErr("连接测试需要在线执行设备。");
     const id = `agent-setup-${sha(`${draft.id}:${draft.revision}:${nonce}`, 24)}`;

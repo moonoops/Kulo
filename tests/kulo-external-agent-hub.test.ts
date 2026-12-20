@@ -67,7 +67,7 @@ import {
 import { KuloSkills } from "../packages/hub/src/skills.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { callMcpJsonRpc, createFakeAcpPipe, makeCodexRole, type FakeAcpHarnessOptions } from "./helpers/acp-harness.js";
-import { createTestVault, makeConnection, makeEnvDescriptor, makeHindsightConfig, makeRolePreset } from "./helpers/domain-fixtures.js";
+import { createTestVault, makeConnection, makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js";
 import {
   allToolResults, collectContextTools, createHubFixture, createScriptedModels,
   seedKuloTicket, textTurn, toolResultText, toolTurn, waitForTicketStatus,
@@ -157,14 +157,15 @@ const runResp = (t: TicketRecord, state: ExternalAgentRun["state"] = "cancelled"
     kind: "codex", state, text: "", events: [], permissions: [], nextSequence: 1, quiescent,
   },
 });
+const ORIG_SET_EXT_TOOL_HANDLER = EnvManager.prototype.setExternalAgentToolHandler;
+const REAL_EXISTS_SYNC = fs.existsSync;
 const captureToolHandler = () => {
   let fn: ExternalAgentToolHandler | undefined;
-  const orig = EnvManager.prototype.setExternalAgentToolHandler;
   vi.spyOn(EnvManager.prototype, "setExternalAgentToolHandler").mockImplementation(function (this: EnvManager, h) {
     if (h) {
       fn = h;
     }
-    orig.call(this, h);
+    ORIG_SET_EXT_TOOL_HANDLER.call(this, h);
   });
   return () => fn!;
 };
@@ -198,11 +199,10 @@ const bindExtSvc = (hub: KuloHub, root: string, pipeFactory: ExtSvcOpts["pipeFac
 };
 
 beforeEach(() => {
-  const orig = fs.existsSync;
-  vi.spyOn(fs, "existsSync").mockImplementation((p) => (path.basename(String(p)) === ".env" ? false : orig(p)));
+  vi.spyOn(fs, "existsSync").mockImplementation((p) => (path.basename(String(p)) === ".env" ? false : REAL_EXISTS_SYNC(p)));
   stubEnv({
     KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "",
-    OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "",
+    OPENAI_API_KEY: "", KULO_ENV_TOKENS: "",
   });
 });
 afterEach(() => vi.restoreAllMocks());
@@ -1061,34 +1061,6 @@ describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watch
     const [stateDir, projDir] = [j(root, "state"), j(root, "proj-mem")];
     writeTree(projDir, { "index.ts": "export const v = 1;\n" });
     const fakeCodex = makeExecutable(root, "codex", "#!/bin/sh\necho 'codex 0.1.0'\n");
-    const docs = [{ document_id: "doc-1", content: "架构约定：所有 API 错误统一返回 ProjectError code。", tags: ["scope:project"] }];
-    const [privHits, writes]: [string[], unknown[]] = [[], []];
-    const srv = await createMockHttpServer((req) => {
-      const role = req.headers.authorization === `Bearer ${R_MEM}` ? "router" : req.headers.authorization === `Bearer ${W_MEM}` ? "worker" : "";
-      if (!role) {
-        return { status: 401, body: {} };
-      }
-      const [p, isR] = [req.pathname, role === "router"];
-      if (p === "/v1/kulo/access") {
-        return { policyVersion: 1, role, banks: { private: { id: "private-bank", read: isR, write: isR }, shared: { id: "shared-bank", read: true, write: !isR } } };
-      }
-      if (p === "/v1/version") {
-        return { version: "1.3.1" };
-      }
-      if (p.includes("/private-bank/")) {
-        return isR ? (privHits.push(p), {}) : { status: 403, body: {} };
-      }
-      if (p.endsWith("/memories/recall")) {
-        return { results: docs.map((d) => ({ id: d.document_id, document_id: d.document_id, text: d.content, tags: d.tags, type: "experience" })) };
-      }
-      if (p.endsWith("/memories") && req.method === "POST") {
-        const b = req.json<{ operation_id?: string; items?: typeof docs }>();
-        writes.push(b);
-        docs.push(...(b.items ?? []));
-        return { status: 202, body: { operation_id: b.operation_id ?? "op-1", async: true, success: true, bank_id: "shared-bank" } };
-      }
-      return p.includes("/operations/") ? { operation_id: p.split("/").at(-1), status: "completed" } : { status: 404, body: {} };
-    });
     const secret = "sk-conn-sealed-secret-9876543210";
     const { vault } = createTestVault({ stateDir, seed: "lc-p3" });
     const execConn = vi.fn(async (_c: unknown, s: Record<string, string>, op: { kind: string }) => ({
@@ -1098,10 +1070,15 @@ describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watch
     const getH = captureToolHandler();
     const { hub } = await createHubFixture({
       fallback: "ok", enableLocalEnv: true, hubInit: { connectionManager: connMgr },
-      config: { stateDir, localEnvRoot: j(root, "workspace"), memory: makeHindsightConfig(srv.url, { routerApiKey: R_MEM, workerApiKey: W_MEM }), roles: { "codex-dev": makeCodexRole("codex-dev", fakeCodex, "test-model") } },
+      config: { stateDir, localEnvRoot: j(root, "workspace"), roles: { "codex-dev": makeCodexRole("codex-dev", fakeCodex, "test-model") } },
     });
     const conn = await connMgr.save(makeConnection({ url: "https://staging.example.test", secrets: { apiKey: secret } }));
     const proj = await hub.projects.create({ commandId: "proj-mem", name: "Mem", deviceId: "local", workspaceDir: projDir });
+    await hub.memoryRuntime.builtinMemory.store.retain({
+      callerRole: "worker", bank: "shared", scopeKind: "project", projectId: proj.id,
+      source: "tool", sourceId: "seed-doc-1", evidenceLevel: "ticket_outcome", category: "fact",
+      content: "架构约定：所有 API 错误统一返回 ProjectError code。",
+    });
     const out: any = {};
     const fake = createFakeAcpPipe({
       onCodexTurn: async (params, pipe) => {
@@ -1129,12 +1106,14 @@ describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watch
     hasAll(out.tools, CTX_T, REP_T, "kulo_memory_recall", "kulo_connections", "kulo_connection_use", "kulo_browser", "kulo_desktop", "kulo_skill", "kulo_living_summary");
     no(out.tools, "kulo_memory_ingest");
     no(out.tools, COL);
-    eq([out.privCode, out.ingestErr, privHits, execConn.mock.calls.length, done.latestReport?.attachments?.[0]?.name], [-32602, -32602, [], 1, "summary.html"]);
+    eq([out.privCode, out.ingestErr, execConn.mock.calls.length, done.latestReport?.attachments?.[0]?.name], [-32602, -32602, 1, "summary.html"]);
     ([[out.prompt, "ProjectError code"], [out.rec, "ProjectError code"], [out.cList, conn.id], [out.cUse, "secret_present=true"]] as const)
       .forEach(([val, sub]) => has(val, sub));
     no(out.cList, secret);
     no(out.cUse, secret);
-    await waitFor(async () => Object.values((await hub.harness.snapshot(MemoryLifecycleDoc, ctx))?.worklogs ?? {}).some((w) => w.ticketId === card.id) && writes.length >= 2);
+    await waitFor(async () => (await hub.memoryRuntime.builtinMemory.store.recall("staged 默认启用", {
+      callerRole: "worker", bank: "shared", projectId: proj.id, scopeFilter: "project", limit: 5,
+    })).length > 0);
   });
 
   it("preserves in-flight steer & Claude cache instructions, isolates review packs & effectiveReadOnly", async () => {

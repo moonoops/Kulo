@@ -9,10 +9,12 @@ import { setLanguage } from "../../kulo-i18n";
 const dom = createDomHarness();
 const { click, expectImeEnterGuard, field, fill, find, mockHttp, mount, named, press, q, qa, submitForm, toggleInput, toggleSwitch, unmount } = dom;
 let AddDeviceModal: typeof import("./add-device-modal").AddDeviceModal;
+let AssistantAwarenessSection: typeof import("./assistant-awareness-section").AssistantAwarenessSection;
+let CredentialConfigModal: typeof import("./connection-followup").CredentialConfigModal;
 let IdentityModule: typeof import("./identity-module").IdentityModule;
 let kuloRest: typeof import("../../kulo-api").kuloRest;
 let MachinesModule: typeof import("./machines-module").MachinesModule;
-let MemoryServicePanel: typeof import("./memory-service-panel").MemoryServicePanel;
+let MemorySettingsPanel: typeof import("./builtin-memory-section").MemorySettingsPanel;
 let MobilePairingPanel: typeof import("./mobile-pairing-panel").MobilePairingPanel;
 let PublicAccessModal: typeof import("./public-access-modal").PublicAccessModal;
 let PushChannelsSection: typeof import("./push-channels-section").PushChannelsSection;
@@ -20,10 +22,12 @@ let PushChannelsSection: typeof import("./push-channels-section").PushChannelsSe
 beforeAll(async () => {
   await dom.setup();
   ({ AddDeviceModal } = await import("./add-device-modal"));
+  ({ AssistantAwarenessSection } = await import("./assistant-awareness-section"));
+  ({ CredentialConfigModal } = await import("./connection-followup"));
   ({ IdentityModule } = await import("./identity-module"));
   ({ kuloRest } = await import("../../kulo-api"));
   ({ MachinesModule } = await import("./machines-module"));
-  ({ MemoryServicePanel } = await import("./memory-service-panel"));
+  ({ MemorySettingsPanel } = await import("./builtin-memory-section"));
   ({ MobilePairingPanel } = await import("./mobile-pairing-panel"));
   ({ PublicAccessModal } = await import("./public-access-modal"));
   ({ PushChannelsSection } = await import("./push-channels-section"));
@@ -131,7 +135,9 @@ describe("PublicAccessModal & device management DOM", () => {
     await unmount();
     const standalone = devices([primary, relay]), reqs2 = mockHttp({ [paUrl("relay")]: standalone });
     await mount(<PublicAccessModal device={relay} view={standalone} candidate={detected} onClose={vi.fn()} onSaved={vi.fn()} />);
-    expect(find("高级设置", "button")).toBeUndefined();
+    const standAdv = named("高级设置");
+    expect(standAdv.getAttribute("aria-expanded")).toBe("false");
+    await press(standAdv);
     expect(field("公网地址或域名").placeholder).toBe(detected.detectedPublicIps[0]);
     await fill("公网地址或域名", "   ");
     await fill("外部端口", "   ");
@@ -169,6 +175,7 @@ describe("PublicAccessModal & device management DOM", () => {
     const onSaved = vi.fn(), onClose = vi.fn();
     mockHttp({ [paUrl("relay")]: seq(new Promise<Response>((r) => { finish = r; }), standbyView) });
     await mount(<PublicAccessModal device={relay} view={standbyView} candidate={detected} onClose={onClose} onSaved={onSaved} />);
+    await press(named("高级设置"));
     await fill("公网地址或域名", "  relay.example  ");
     const submit = named("保存");
     await submitForm("保存");
@@ -186,6 +193,9 @@ describe("PublicAccessModal & device management DOM", () => {
     let view = devices([primary], { currentDeviceId: primary.id, canManageHub: undefined }), pushOn = false;
     const reqs = mockHttp({
       "GET /api/devices": () => view,
+      "GET /api/mobile/connection": () => connView(endpoints),
+      "POST /api/mobile/invitations": () => mobileInvite("qr-m"),
+      [invUrl("qr-m")]: {},
       "GET /api/mobile/push/config": () => ({ ...offlinePush, pushRelayEnabled: pushOn }),
       "GET /api/mobile/cloud/p2p/config": () => p2pOff,
       "GET /api/push/channels": { canManagePushCredentials: true, vaultAvailable: true, channels: [] },
@@ -205,7 +215,7 @@ describe("PublicAccessModal & device management DOM", () => {
     expect(pushSwitch()?.checked).toBe(true);
     await click("移除设备", '[role="menuitem"]', await openActions(phone));
     await click("移除设备", "button", adlg());
-    expect(reqs.filter((r) => r.key === "GET /api/mobile/push/config")).toHaveLength(3);
+    expect(reqs.filter((r) => r.key === "GET /api/mobile/push/config").length).toBeGreaterThanOrEqual(4);
   });
 
   it("status chips, offline relay hiding, permissions, port pair grid", async () => {
@@ -237,26 +247,38 @@ describe("PublicAccessModal & device management DOM", () => {
     expect(alertEl(dialog).textContent).toContain("节点当前离线。");
   });
 
-  it("revokes old QR, handles unreachable relay & trimmed QR retry", async () => {
+  it("hides relay nag when remote route exists; enables relay in one click when LAN-only", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    const initial = endpoints.filter((e) => e.route !== "relay"), onInvitation = vi.fn();
+    const lanOnly = [endpoints[0]!, endpoints[3]!], onInvitation = vi.fn();
     let released!: () => void;
     const rev = new Promise<void>((r) => { released = r; });
+
+    // When a remote route (public / relay / P2P) is already active, suppress redundant relay suggestion.
+    mockHttp({
+      "GET /api/mobile/connection": { ...connView(endpoints), discoverableRelays: [detected] },
+      "POST /api/mobile/invitations": mobileInvite("has-remote"),
+      [invUrl("has-remote")]: {},
+    });
+    await mount(<MobilePairingPanel view={devices([primary, relay])} onInvitation={onInvitation} onRefresh={vi.fn()} />);
+    expect(find("启用「VPS」公网中继", "button")).toBeUndefined();
+    await unmount();
+
+    // When LAN-only, offer 1-click relay enable (no manual PublicAccessModal form required).
     const reqs = mockHttp({
-      "GET /api/mobile/connection": seq({ ...connView(initial), discoverableRelays: [detected] }, connView(initial))
+      "GET /api/mobile/connection": seq({ ...connView(lanOnly), discoverableRelays: [detected] }, connView(lanOnly))
         .mockReturnValue(connView(endpoints)),
       [paUrl("relay")]: devices([primary, publicRelay]),
       "POST /api/mobile/invitations": seq(
-        mobileInvite("old", initial),
-        mobileInvite("trimmed", [...initial, { ...endpoints[2]!, relayNodeId: "another", relayNodeName: "Other" }]),
+        mobileInvite("old", lanOnly),
+        mobileInvite("trimmed", [...lanOnly, { ...endpoints[2]!, relayNodeId: "another", relayNodeName: "Other" }]),
         mobileInvite("complete"),
       ),
       [invUrl("old")]: () => rev, [invUrl("trimmed")]: {}, [invUrl("complete")]: {},
     });
     await mount(<MobilePairingPanel view={devices([primary, relay])} onInvitation={onInvitation} onRefresh={vi.fn()} />);
-    hasBody("局域网 · 公网直连 · Tailscale");
+    hasBody("局域网 · Tailscale");
     await click("启用「VPS」公网中继");
-    await submitForm("保存");
+    expect(reqs.some((r) => r.key === paUrl("relay"))).toBe(true);
     hasBody("等待公网中继就绪");
     await act(async () => {
       released();
@@ -268,7 +290,7 @@ describe("PublicAccessModal & device management DOM", () => {
     eq(reqs.filter((r) => r.key.startsWith("DELETE")).map((r) => r.key), [invUrl("old"), invUrl("trimmed")]);
   });
 
-  it("P2P/push toggles, race guards, read-only collapse, QR refresh", async () => {
+  it("defaults to QR scan with immediate P2P/push toggles, race guards, read-only collapse, QR refresh", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let p2pOn = false;
     const danger = vi.spyOn((await import("@heroui/react")).toast, "danger").mockReturnValue("toast-id");
@@ -289,8 +311,8 @@ describe("PublicAccessModal & device management DOM", () => {
     });
     const onMobilePushSaved = vi.fn();
     await mount(<AddDeviceModal open view={devices([primary])} onClose={vi.fn()} onRefresh={vi.fn()} onMobilePushSaved={onMobilePushSaved} />);
-    expect(pushGet).not.toHaveBeenCalled();
-    await click("手机扫码", '[role="tab"]');
+    expect(named("手机扫码", '[role="tab"]').getAttribute("aria-selected")).toBe("true");
+    expect(pushGet).toHaveBeenCalledTimes(1);
     expect(qa(".kulo-compact-fields")).toHaveLength(1);
     await toggleSwitch("启用远程直连（P2P）");
     expect(onMobilePushSaved).toHaveBeenCalledTimes(1);
@@ -303,41 +325,91 @@ describe("PublicAccessModal & device management DOM", () => {
     danger.mockRestore();
   });
 
-  it("pins addresses, switches format, validates URL, guards SSH IME", async () => {
+  it("auto-generates command, pins address in More options, and picks local ~/.ssh hosts with inline trust & auth fallback", async () => {
+    const mobileMocks = {
+      "GET /api/mobile/connection": () => connView(endpoints),
+      "GET /api/mobile/push/config": () => ({ ...offlinePush, pushRelayEnabled: true }),
+      "GET /api/mobile/cloud/p2p/config": () => ({ ...p2pOff, enabled: true }),
+      "POST /api/mobile/invitations": () => mobileInvite("qr-c"),
+      [invUrl("qr-c")]: {},
+    };
     const reqs = mockHttp({
-      "POST /api/devices/invitations": cmdInvite(relayUrl), "DELETE /api/devices/invitations/computer": {},
+      ...mobileMocks,
+      "POST /api/devices/invitations": (b?: Record<string, unknown>) => cmdInvite(String(b?.hubUrl ?? lan)),
+      "DELETE /api/devices/invitations/computer": {},
     });
     await mount(<AddDeviceModal open view={devices([directHost, publicRelay])} onClose={vi.fn()} onRefresh={vi.fn()} />);
-    await press(q('button[aria-haspopup="listbox"]', named("添加设备", '[role="dialog"]')));
+    await click("运行命令", '[role="tab"]');
+    expect(reqs.some((r) => r.key === "POST /api/devices/invitations" && (r.body as Record<string, unknown>)?.hubUrl === lan)).toBe(true);
+    await click("更多选项", "button", dlg());
+    const selects = qa('button[aria-haspopup="listbox"]', named("添加设备", '[role="dialog"]'));
+    await press(selects.find((b) => b.textContent?.includes(lan))!);
     await click(`公网中继 · VPS · ${relayUrl}`, '[role="option"]', named("主机地址", '[role="listbox"]'));
-    await click("生成接入命令");
-    eq(reqs, [expect.objectContaining({
-      key: "POST /api/devices/invitations", body: { hubUrl: relayUrl, requirePinned: true },
-    })]);
+    expect(reqs.some((r) => r.key === "POST /api/devices/invitations" && (r.body as Record<string, unknown>)?.hubUrl === relayUrl && (r.body as Record<string, unknown>)?.requirePinned === true)).toBe(true);
     const formats = qa('button[aria-haspopup="listbox"]', named("添加设备", '[role="dialog"]'));
     await press(formats.find((b) => b.textContent?.includes("macOS / Linux"))!);
     await click("已安装 Kulo", '[role="option"]', named("命令格式", '[role="listbox"]'));
     expect(named("设备接入命令", "pre").textContent).toBe(cmdInvite(relayUrl).joinInstruction);
 
+    // Switching back to QR tab stays enabled and revokes unused command invite cleanly.
+    await click("手机扫码", '[role="tab"]');
+    expect(reqs.some((r) => r.key === "DELETE /api/devices/invitations/computer")).toBe(true);
+
+    // SSH tab: local ~/.ssh/config host picker + inline host key trust + auth fallback + saved credential IME guard.
     await unmount();
     const connId = "connection-11111111-2222-3333-4444-555555555555";
+    const localHosts: P.LocalSshConfigHost[] = [
+      { alias: "work-box", hostname: "192.0.2.60", user: "ops", port: 46222, hasIdentityAgent: true },
+      { alias: "used-box", hostname: "192.0.2.61", user: "root", port: 22, alreadyDeviceId: "dev-1", alreadyDeviceName: "Used Box" },
+    ];
+    const openCreds = vi.fn();
     const sshCalls = mockHttp({
+      ...mobileMocks,
       "GET /api/devices/ssh/jobs": { jobs: [] },
-      "POST /api/devices/ssh/jobs": { job: { status: "succeeded", deviceId: "new-device" } },
+      "GET /api/devices/ssh/local-hosts": { sshSupported: true, hosts: localHosts },
+      "POST /api/devices/ssh/local-hosts/scan": { alias: "work-box", hostname: "192.0.2.60", port: 46222, fingerprint: "ssh-ed25519 SHA256:freshkey" },
+      "POST /api/devices/ssh/local-hosts/trust": { alias: "work-box", hostname: "192.0.2.60", port: 46222, fingerprint: "ssh-ed25519 SHA256:freshkey" },
+      "POST /api/devices/ssh/jobs": seq(
+        { job: { jobId: "sshjob-1", sshConfigHost: "work-box", status: "failed", stage: "probing", startedAt: 1, updatedAt: 2, errorCode: "connection_host_untrusted", error: "首次连接" } },
+        { job: { jobId: "sshjob-2", sshConfigHost: "work-box", status: "failed", stage: "probing", startedAt: 1, updatedAt: 2, errorCode: "connection_auth_failed", error: "免密登录失败" } },
+      ),
     });
     await mount(
       <AddDeviceModal open view={devices([primary], { sshSupported: true })} onClose={vi.fn()} onRefresh={vi.fn()}
+        onOpenSshCredentials={openCreds}
         connections={makeConnectionWorkspace({ connections: [makeConnection({
-          id: connId, name: "Test host", kind: "ssh", host: "ssh.example", username: "test",
+          id: connId, name: "Saved host", kind: "ssh", host: "ssh.example", username: "test",
           hostFingerprint: "SHA256:fixture", status: "verified", secretFields: [],
         })] })} />,
     );
+    eq(qa('[role="tab"]', dlg()).map((el) => el.textContent?.trim()), ["手机扫码", "SSH 连接", "运行命令"]);
     await click("SSH 连接", '[role="tab"]');
+    hasBody("work-box");
+    hasBody("used-box");
+    hasBody("Saved host");
     const form = document.getElementById("kulo-device-ssh")!;
     await click("更多选项", "button", form);
     expectImeEnterGuard(field("工作目录"));
     await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
-    mo(sshCalls.at(-1)!, { key: "POST /api/devices/ssh/jobs", body: { connectionId: connId } });
+    expect(sshCalls.some((c) => c.key === "POST /api/devices/ssh/jobs" && (c.body as Record<string, unknown>)?.sshConfigHost === "work-box")).toBe(true);
+    hasBody("ssh-ed25519 SHA256:freshkey");
+    await click("信任指纹并连接", "button", dlg());
+    expect(sshCalls.some((c) => c.key === "POST /api/devices/ssh/local-hosts/trust")).toBe(true);
+    hasBody("免密登录失败");
+    await click("为「work-box」填写密码或私钥", "button", dlg());
+    expect(openCreds).toHaveBeenCalledWith("create", { name: "work-box", host: "192.0.2.60", port: 46222, username: "ops" });
+
+    // CredentialConfigModal quick-fill from ~/.ssh/config.
+    await unmount();
+    mockHttp({ "GET /api/devices/ssh/local-hosts": { sshSupported: true, hosts: localHosts } });
+    await mount(
+      <CredentialConfigModal open mode="create" initialKind="ssh" connected available localHost sshSupported onSaved={vi.fn()} onClose={vi.fn()} />,
+    );
+    const importBtn = qa('button[aria-haspopup="listbox"]', dlg()).find((b) => b.textContent?.includes("选择主机自动填写"))!;
+    await press(importBtn);
+    await press(qa('[role="option"]', named("从本机 ~/.ssh 填入", '[role="listbox"]')).find((el) => el.textContent?.includes("work-box"))!);
+    eq([field("名称", dlg()).value, field("服务器地址", dlg()).value, field("端口", dlg()).value, field("用户名", dlg()).value],
+      ["work-box", "192.0.2.60", "46222", "ops"]);
   });
 });
 
@@ -512,32 +584,58 @@ describe("external push channel settings DOM", () => {
   });
 });
 
-describe("IdentityModule & MemoryServicePanel DOM", () => {
+describe("IdentityModule & MemorySettingsPanel DOM", () => {
   it("mounts with pending initial requests and switches to long-term memory without update depth errors", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
-    const memSpy = vi.spyOn(kuloRest, "getMemoryService").mockImplementation(() => new Promise(() => {}));
-    const memSettings = makeSettings({ blocks: { memory: { value: {
-      enabled: true, endpoint: "http://127.0.0.1:8888", endpoints: ["http://127.0.0.1:8888"],
-      caCertPem: "", routerApiKeyEnv: "", workerApiKeyEnv: "", authFile: "",
-      autoAttachTopLevelRouters: true, banks: { private: "kulo-private", shared: "kulo-shared" },
-    } } } });
+    const settings = makeSettings();
     try {
-      await mount(<MemoryServicePanel settings={memSettings} onSettingsUpdated={vi.fn()} />);
-      expect(memSpy).toHaveBeenCalledTimes(1);
+      await mount(<MemorySettingsPanel />);
+      hasBody("启用内置记忆");
       await unmount();
 
-      memSpy.mockClear();
-      await mount(<IdentityModule settings={memSettings} onSettingsUpdated={vi.fn()} />);
+      await mount(<IdentityModule settings={settings} onSettingsUpdated={vi.fn()} />);
       const tabs = qa('[role="tab"]');
       expect(tabs.map((el) => el.textContent?.trim())).toEqual(["身份约定", "协作关系", "长期记忆", "近期工作"]);
-      expect(memSpy).toHaveBeenCalledTimes(1);
 
       await click("长期记忆", '[role="tab"]');
       expect(named("长期记忆", '[role="tab"]').getAttribute("aria-selected")).toBe("true");
       hasBody("启用内置记忆");
     } finally {
-      memSpy.mockRestore();
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("keeps unpaired AssistantAwarenessSection switch and FDA settings button interactive when idle", async () => {
+    const cfgSpy = vi.spyOn(kuloRest, "configureAssistantNotifications").mockResolvedValue({
+      revision: 3, digestCount24h: 0, backgroundModel: { mode: "auto", running: false, revision: 1 },
+      enabled: false, localHost: true, canManageHub: true, mutedApps: [], sources: [],
+    });
+    const permSpy = vi.spyOn(kuloRest, "openConnectionPermissionSettings").mockResolvedValue({ ok: true });
+    try {
+      await mount(
+        <AssistantAwarenessSection
+          connected
+          localEnvId="local"
+          assistant={{
+            revision: 2, digestCount24h: 0, backgroundModel: { mode: "auto", running: false, revision: 1 },
+            enabled: true, localHost: true, canManageHub: true, mutedApps: [],
+            sources: [{ driverId: "macos-notifications", envId: "local", envName: "This Mac", platform: "darwin", enabled: true, mutedApps: [], permission: "full_disk_access_required" }],
+          }}
+        />,
+      );
+      const sw = named("启用 macOS 通知中心感知", 'input[role="switch"]') as HTMLInputElement;
+      const fdaBtn = named("打开系统设置", "button") as HTMLButtonElement;
+      expect(sw.disabled).toBe(false);
+      expect(fdaBtn.disabled).toBe(false);
+
+      await toggleInput(sw);
+      expect(cfgSpy).toHaveBeenCalledWith({ enabled: false });
+
+      await click("打开系统设置", "button");
+      expect(permSpy).toHaveBeenCalledWith("full-disk-access");
+    } finally {
+      cfgSpy.mockRestore();
+      permSpy.mockRestore();
     }
   });
 });

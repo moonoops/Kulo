@@ -141,7 +141,7 @@ export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highligh
     table: ({ children }) => <div className="kulo-chat-table-scroll" tabIndex={0} role="region" aria-label={tr("表格", "Table")}><table className="kulo-chat-table">{children}</table></div>,
     blockquote: ({ children, node }) => {
       const content = node?.children.flatMap((c) => (c.type === "element" ? c.children : [c])).map((c) => (c.type === "text" ? c.value : "")).join("") ?? "";
-      return <blockquote className={/🧠|Hindsight/.test(content) ? "kulo-chat-memory-callout" : undefined}>{children}</blockquote>;
+      return <blockquote className={/🧠/.test(content) ? "kulo-chat-memory-callout" : undefined}>{children}</blockquote>;
     },
     input: ({ checked }) => <span className="kulo-chat-task-mark" role="img" aria-label={checked ? tr("已完成", "Complete") : tr("未完成", "Incomplete")}>{checked ? "☑" : "☐"}</span>,
   }), [onPreviewImage, language, sourceMap]);

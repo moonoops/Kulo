@@ -57,7 +57,7 @@ const workspace: CapabilitiesWorkspaceSnapshot = {
   imageSetup: { providers: [], discovery: { id: "discovery-1", clientId: "tab-a", status: "ready", candidates: [], errors: [], createdAt: 10 } },
 };
 const render = (
-  ws = workspace, ctrl = makeAssistantControls(), view: "image" | "video" = "image", onChanged = vi.fn(),
+  ws = workspace, ctrl = makeAssistantControls(), view: "image" | "voice" = "image", onChanged = vi.fn(),
   opts: { connected?: boolean; busy?: boolean; active?: boolean; imageRequest?: ImageAssistantRequest; onImageRequestHandled?: (id: ImageAssistantRequest["id"]) => void } = {},
 ) => ssr(
   <SettingsAssistantPanel
@@ -118,7 +118,7 @@ describe("image configuration in the settings conversation", () => {
   it("scopes cards by clientId/recency, passes disabled state, avoids stale test images", () => {
     has(render(), ['data-image-discovery="discovery-1"']);
     has(render(workspace, makeAssistantControls({ clientId: "tab-b" })), [], ["共享模型勾选卡片"]);
-    has(render(workspace, makeAssistantControls(), "video"), [], ["共享模型勾选卡片"]);
+    has(render(workspace, makeAssistantControls(), "voice"), [], ["共享模型勾选卡片"]);
 
     const mkDraft = (id: string, clientId: string, updatedAt: number, name = "Banana") => ({
       ...workspace,

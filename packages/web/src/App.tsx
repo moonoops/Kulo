@@ -18,6 +18,8 @@ import { useChatSubmission } from "./features/chat/use-chat-submission";
 import { ClusterStatusBanner } from "./features/cluster/cluster-status-banner";
 import { useClusterFailover } from "./features/cluster/use-cluster-failover";
 import { useKuloNotifications } from "./features/notifications/use-kulo-notifications";
+import { personalBotDisplayName } from "./features/personal-bots/personal-bot-catalog";
+import { usePersonalBots } from "./features/personal-bots/use-personal-bots";
 import { useConversationState } from "./features/shell/use-conversation-state";
 import {
   errMsg, focusRef, readStoredPref, usePreviewCommandContextValue, useTicketProjection,
@@ -40,6 +42,7 @@ const KuloSettingsBoard = lazy(() => import("./kulo-settings").then((m) => ({ de
 const KuloSettingsRail = lazy(() => import("./features/settings/settings-rail").then((m) => ({ default: m.KuloSettingsRail })));
 const KuloTaskProjection = lazy(() => import("./kulo-tasks").then((m) => ({ default: m.KuloTaskProjection })));
 const KuloTaskReview = lazy(() => import("./kulo-tasks").then((m) => ({ default: m.KuloTaskReview })));
+const PersonalBotChatView = lazy(() => import("./features/personal-bots/personal-bot-chat").then((m) => ({ default: m.PersonalBotChatView })));
 const ComputerPreviewModal = lazy(() => import("./features/computer-preview/computer-preview").then((m) => ({ default: m.ComputerPreviewModal })));
 const SideQuestionDrawer = lazy(() => import("./features/chat/side-question-drawer").then((m) => ({ default: m.SideQuestionDrawer })));
 const ConversationSearchDialog = lazy(() => import("./features/chat/conversation-library").then((m) => ({ default: m.ConversationSearchDialog })));
@@ -78,7 +81,10 @@ function AppShell() {
   const [settingsMode, setSettingsMode] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [pid, setPid] = useState<string | undefined>();
+  const [activePersonalBotId, setActivePersonalBotId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const personalBots = usePersonalBots(connected);
+  const activePersonalBot = activePersonalBotId ? personalBots.enabledBots.find((b) => b.accountId === activePersonalBotId) ?? null : null;
 
   const pidRef = useRef(pid);
   pidRef.current = pid;
@@ -89,7 +95,15 @@ function AppShell() {
     setSettingsMode(false);
     setSettingsDirty(false);
     setPid(undefined);
+    setActivePersonalBotId(null);
     setSheet(undefined);
+  }, []);
+  const openPersonalBot = useCallback((accountId: string) => {
+    setSettingsMode(false);
+    setSettingsDirty(false);
+    setPid(undefined);
+    setSheet(undefined);
+    setActivePersonalBotId(accountId);
   }, []);
 
   const agentName = settings?.blocks.presentation.value.agentName ?? "Kulo";
@@ -194,9 +208,10 @@ function AppShell() {
       {settingsMode ? (
         <Suspense fallback={<CenterSpinner label={t("加载设置", "Loading settings")} />}>
           <KuloSettingsBoard
-            key={ws.epoch} {...ws.boardProps} onOpenProject={proj.openProject} topicId={s.activeTopicId} topics={s.topics} recentWorkSource={{ tickets, topics: s.topics, projects }}
+            key={ws.epoch} {...ws.boardProps} topicId={s.activeTopicId} topics={s.topics} recentWorkSource={{ tickets, topics: s.topics, projects }}
             clusterStatus={failover.status} suppressHubOfflineAlert={failover.hasFailoverOffer}
             onPromoteCandidate={failover.requestPromote} onRequestHandover={failover.requestHandover}
+            personalBots={personalBots} onOpenPersonalBot={openPersonalBot}
           />
         </Suspense>
       ) : pid ? (
@@ -221,6 +236,21 @@ function AppShell() {
             <KuloTaskReview key={pid} view={proj.reviewView} onClose={proj.close} onRetry={proj.retry} />
           </Suspense>
         )
+      ) : activePersonalBot ? (
+        <Suspense fallback={<CenterSpinner label={t("加载对话", "Loading conversation")} />}>
+          <PersonalBotChatView
+            bot={activePersonalBot}
+            connected={connected}
+            onMarkRead={personalBots.markRead}
+            onOpenSettings={() => ws.selectPage("personalBots")}
+            onHandOffToKulo={(prompt) => {
+              setActivePersonalBotId(null);
+              conv.openTopic(s.topics.find((i) => i.master)?.id ?? "root");
+              conv.setCurrentDraft(prompt);
+              focusRef(composerRef);
+            }}
+          />
+        </Suspense>
       ) : (
         <PreviewCommandProvider value={activePreviewCmd}>
           <ConversationScene
@@ -309,6 +339,8 @@ function AppShell() {
               onPatchTopic={conv.patchTopic} activeTopicTaskCount={proj.topicTaskCount} pendingResultCount={proj.pendingResultCount} rightExpanded={rightExpanded}
               onToggleRightPanel={() => togglePanel("right")} previewSessions={ov.preview.state.sessions}
               selectedPreviewId={ov.preview.state.selectedId} onOpenPreviewModal={ov.openPreview}
+              personalBotTitle={activePersonalBot ? personalBotDisplayName(activePersonalBot) : undefined}
+              onOpenPersonalBotSettings={() => ws.selectPage("personalBots")}
             />
           )}
           rightHeaderActions={settingsMode ? undefined : clearAll.headerAction}
@@ -316,14 +348,16 @@ function AppShell() {
           leftContent={(
             <TopicsSidebar
               agentName={agentName} connected={connected} terminalEntries={hub.terminalEntries} agentLive={hub.live}
-              onAgentClick={() => conv.openTopic(s.topics.find((i) => i.master)?.id ?? "root")}
+              onAgentClick={() => { setActivePersonalBotId(null); conv.openTopic(s.topics.find((i) => i.master)?.id ?? "root"); }}
+              personalBots={personalBots.enabledBots} activePersonalBotId={activePersonalBot?.accountId ?? null} onSelectPersonalBot={openPersonalBot}
               settingsMode={settingsMode} settingsModule={ws.module} settingsPage={ws.page} onSelectSettingsPage={ws.selectPage} onSelectSettingsModule={ws.selectModule}
               onEnterSettings={ws.enter} onExitSettings={ws.exit} topics={s.topics} projects={projects}
               onProjectsChange={hub.setProjects} onTopicsChange={hub.setTopics} activeTopicId={s.activeTopicId}
               activeProjectId={s.activeTopic?.projectId ?? undefined} projectedTicketId={pid} projectNavigation={proj.projectNav}
               onProjectNavigationHandled={proj.clearProjectNav} tickets={tickets} topicActivity={topicActivity} envs={envs}
               settings={settings} showProcess={hub.showProcess} onShowProcessChange={hub.setShowProcess}
-              onSettingsUpdated={ws.acceptSettings} onCreateTopic={conv.createTopic} onSelectTopic={conv.openTopic}
+              onSettingsUpdated={ws.acceptSettings} onCreateTopic={(projectId) => { setActivePersonalBotId(null); return conv.createTopic(projectId); }}
+              onSelectTopic={(id) => { setActivePersonalBotId(null); conv.openTopic(id); }}
               onPatchTopic={conv.patchTopic} currentTopic={s.activeTopic} onChangeAssistant={conv.changeAssistant} onDeleteTopic={conv.deleteTopic} searchFocusRequest={0}
               onSearchConversations={openAllSearch} searchQuery={searchQuery} onSearchQueryChange={setSearchQuery} messagesCount={conv.messages.length}
             />

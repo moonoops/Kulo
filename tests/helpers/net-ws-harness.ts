@@ -333,7 +333,7 @@ export async function createEnvWsHost(
     await new Promise<void>((r) => wss.close(() => server.close(() => r())));
   });
   const url = `ws://127.0.0.1:${port}`;
-  const connect = async (envId: string, token: string, capabilities = opts.capabilities ?? ["flow-browser"]) => {
+  const connect = async (envId: string, token: string, capabilities = opts.capabilities ?? ["fs", "bash"]) => {
     const cli = await connectWsClient<HubToEnvControlMessage>(url);
     cli.send({
       type: "env.register",

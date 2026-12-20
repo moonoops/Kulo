@@ -241,26 +241,10 @@ const router = createHubRouter<Ctx>([
     const result = await srch(c).test(pid(c), c.body.expectedRevision as number, c.signal);
     if (!c.res.destroyed) return { snapshot: await srch(c).snapshot(), result };
   }, { keys: ["expectedRevision"], err: () => projErr("invalid_search_test", "搜索测试参数无效。") }],
-  ["POST", "/api/capabilities/flow", async (c) => {
-    const clientId = reqStr(c.body.clientId, c.err, 120);
-    const envId = reqStr(c.body.envId, c.err, 180);
-    const commandId = reqStr(c.body.commandId, c.err, 180);
-    const name = optStr(c.body.name, c.err);
-    const ws = await caps(c).snapshot();
-    const conn = ws.connections.find((x) => x.adapter === "flow-browser" && x.browserEnvId === envId);
-    const cap = conn ? ws.capabilities.find((x) => x.connectionId === conn.id && x.kind === "video") : undefined;
-    const saved = await caps(c).configure(compact({
-      commandId, id: cap?.id, expectedRevision: cap?.revision, name: cap?.name ?? (name?.trim() || "Google Flow"),
-      adapter: "flow-browser" as const, modelId: "auto", browserEnvId: envId, enabled: true, allowTaskGeneration: true,
-    }));
-    const input = saved.status !== "ready" ? await caps(c).requestInput(saved.id, "browser", clientId) : undefined;
-    return compact({ capability: saved, input, snapshot: await c.hub.getCapabilitiesSnapshot(clientId) });
-  }, { keys: ["clientId", "envId", "commandId", "name"], err: () => capErr("invalid_capability_flow", "Google Flow 连接参数无效。") }],
-  ["POST", /^\/api\/capabilities\/inputs\/([^/]+)(\/browser)?$/, async (c) => {
+  ["POST", /^\/api\/capabilities\/inputs\/([^/]+)$/, async (c) => {
     const clientId = reqStr(c.body.clientId, c.err, 120);
     const secret = optStr(c.body.secret, c.err);
     const cancel = optBool(c.body.cancel, c.err);
-    if (c.match![2] && secret !== undefined) throw projErr("invalid_capability_input", "浏览器登录不接受密钥。");
     await caps(c).submitInput(decodeURIComponent(c.match![1]!), clientId, compact({ secret, cancel }));
     return c.hub.getCapabilitiesSnapshot(clientId);
   }, { keys: ["clientId", "secret", "cancel"], err: () => projErr("invalid_capability_input", "配置输入无效。") }],

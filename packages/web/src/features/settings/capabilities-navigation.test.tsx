@@ -39,24 +39,24 @@ describe("capability target navigation", () => {
     is(confirmOpen({ target: { kind: "skill", id: "another-skill" } }), false);
     expect(nav.navigate).not.toHaveBeenCalled();
 
-    const videoSnap = {
+    const imageSnap = {
       revision: 1, connections: [], skills: [], skillRevision: 1, jobs: [], inputs: [],
       capabilities: [{
-        id: "cap-video", name: "Flow", connectionId: "c1", kind: "video" as const, modelId: "veo",
-        formats: ["mp4" as const], supportsEdit: false, enabled: true, isDefault: false,
+        id: "cap-image", name: "GPT Image", connectionId: "c1", kind: "image" as const, modelId: "gpt-image-1",
+        formats: ["png" as const], supportsEdit: true, enabled: true, isDefault: true,
         allowTaskGeneration: true, maxOutputs: 1, revision: 1, status: "ready" as const, createdAt: 1, updatedAt: 1,
       }],
     };
-    const videoTarget = { kind: "capability" as const, id: "cap-video" };
-    render({ snapshot: videoSnap, target: videoTarget });
+    const imageTarget = { kind: "capability" as const, id: "cap-image" };
+    render({ snapshot: imageSnap, target: imageTarget });
     expect(nav.navigate).toHaveBeenCalledOnce();
     expect(viewChanged).not.toHaveBeenCalled();
-    is(confirmOpen({ snapshot: videoSnap, target: videoTarget }), true);
+    is(confirmOpen({ snapshot: imageSnap, target: imageTarget }), true);
     nav.navigate.mock.calls[0]![0]();
-    expect(viewChanged).toHaveBeenCalledWith("video");
+    expect(viewChanged).toHaveBeenCalledWith("image");
 
     nav.navigate.mockClear();
-    render({ snapshot: videoSnap, target: videoTarget, view: "voice" });
+    render({ snapshot: imageSnap, target: imageTarget, view: "voice" });
     expect(nav.navigate).not.toHaveBeenCalled();
   });
 });

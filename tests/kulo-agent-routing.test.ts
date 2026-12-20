@@ -117,7 +117,7 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
   vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
   stubEnv({
     KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
-    KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
+    KULO_API_KEY: "", OPENAI_API_KEY: "",
   });
   const actions = new Map<string, ToolAct | ToolAct[] | (() => Promise<ToolAct[]>)>();
   const inputs = new Map<string, string>();
@@ -436,8 +436,9 @@ describe("Agent Routing Intent, Resolution & Config", () => {
       "import { B } from '@heroui/react';", "@media (max-width: 640px) {}", "/** @param x */", "git@github.com:o/r.git",
     ]) eq(ext(code, roles), undefined, code);
     for (const [text, name] of [
-      ["@cursor 重构", "cursor"], ["**@cursor** fix", "cursor"], ["Tests failed; @devin fix", "devin"],
+      ["@cursor 重构", "cursor"], ["**@cursor** fix", "cursor"], ["Tests failed; @bolt fix", "bolt"],
     ] as const) eq(ext(text, roles), mkIntent(name));
+    eq(ext("Tests failed; @devin fix", roles)?.targets, [{ name: "Devin", kind: "devin" }]);
     eq(ext("让 ResearchBot Agent 处理", roles)?.targets, [{ name: "ResearchBot Agent" }]);
     eq(ext("让小明处理", roles), undefined);
 
@@ -625,13 +626,13 @@ describe("Multi-Device Env Routing Policy", () => {
       { ...macBook, info: { ...BASE_INFO, hostname: "Dev-Laptop.local", memoryBytes: 0, model: "MacBook Pro (14-inch, M3 Pro)" } },
     ];
     for (const [text, exp] of [
-      ["检查macmini本机hindsight", [["local"]]], ["把 Mac-mini 上的删掉", [["local"]]], ["在主脑上检查", [["local"]]],
+      ["检查macmini本机ollama", [["local"]]], ["把 Mac-mini 上的删掉", [["local"]]], ["在主脑上检查", [["local"]]],
       ["不要在 macmini 上执行", []], ["check local files in ~/Downloads", []],
       ["在 MacMini 和 Macbook 上测试", [["local"], ["device-mbp"]]], ["在 MacBook Pro 上打开计算器", [["device-mbp"]]],
     ] as Array<[string, string[][]]>) eq(namedDevs(text, envs), exp, text);
 
     const pM = [{ text: "检查macmini本机", sourceDeviceId: "device-mbp" }];
-    eq(resolveNamed({ currentText: "把 ~/.hindsight 删了", priorUserTurns: pM, envs, proposedEnvId: "local" }), { envId: "local", source: "context" });
+    eq(resolveNamed({ currentText: "把 ~/.ollama 删了", priorUserTurns: pM, envs, proposedEnvId: "local" }), { envId: "local", source: "context" });
     ok(hasSenderRef("检查这台电脑上的日志"));
     eq(resolveNamed({ currentText: "检查这台电脑上的日志", priorUserTurns: pM, envs, proposedEnvId: "local" }), undefined);
     eq(resolveNamed({ currentText: "在 MacMini 和 Macbook 上测试", envs, targetScope: "sender_device" }), undefined);
@@ -725,12 +726,12 @@ describe("Multi-Device Env Routing Policy", () => {
     await waitFor(() => !f.hub.envManager.getEnvDescriptor(laptop.deviceId)?.online);
 
     await runMatch(
-      "[m1]", "c-m1", { env_id: "local", goal: "Inspect Macmini.local ~/.hindsight" },
-      "检查macmini本机hindsight", "local", { envBinding: "message_named" },
+      "[m1]", "c-m1", { env_id: "local", goal: "Inspect Macmini.local ~/.ollama" },
+      "检查macmini本机ollama", "local", { envBinding: "message_named" },
     );
     await runMatch(
-      "[m2]", "c-m2", { env_id: "local", goal: "Inspect ~/.hindsight on Macmini.local" },
-      "顺便查 ~/.hindsight 占多大空间", "local", { envBinding: "message_named" },
+      "[m2]", "c-m2", { env_id: "local", goal: "Inspect ~/.ollama on Macmini.local" },
+      "顺便查 ~/.ollama 占多大空间", "local", { envBinding: "message_named" },
     );
 
     for (const [tag, call, reqId, text, errText, extra] of [

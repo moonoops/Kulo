@@ -82,7 +82,7 @@ async function selectDirectApp(hub: KuloHub) {
 beforeEach(() => {
   const exists = fs.existsSync;
   vi.spyOn(fs, "existsSync").mockImplementation((file) => (path.basename(String(file)) === ".env" ? false : exists(file)));
-  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "" });
+  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "" });
 });
 afterEach(() => {
   vi.restoreAllMocks();

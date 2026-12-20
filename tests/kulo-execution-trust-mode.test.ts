@@ -43,7 +43,7 @@ import {
   rollbackSettingsToSnapshot as rollbackSnap,
 } from "../packages/hub/src/settings.js";
 import { fetchWebPageViaEnv as fetchViaEnv } from "../packages/hub/src/web-content.js";
-import { makeEnvDescriptor as mkEnv, makeHindsightConfig as mkMem, MemoryKeyStore } from "./helpers/domain-fixtures.js";
+import { makeEnvDescriptor as mkEnv, MemoryKeyStore } from "./helpers/domain-fixtures.js";
 import {
   allUserText, collectContextTools, createHubFixture as openHub, createProjectAndDispatch as projDispatch,
   reportTurn, sendAndWait, setExecutionTrustMode as setTrust, textTurn, toolResults, toolTurn,
@@ -153,12 +153,12 @@ describe("C2: env stripping & MCP discovery env", () => {
     const trusted = trustedEnv({
       sourceEnv: {
         PATH: "/usr/bin:/bin", HOME: "/Users/ex", SSH_AUTH_SOCK: "/tmp/a.sock", GH_TOKEN: "gh-kept",
-        KULO_AUTH_TOKEN: "k", KULO_HINDSIGHT_API_KEY: "h", [R]: "r", [W]: "w", [S]: "s",
+        KULO_AUTH_TOKEN: "k", KULO_API_KEY: "h", [R]: "r", [W]: "w", [S]: "s",
       },
       blockedEnvNames: blocked, extraEnv: { [R]: "no", USER_TOOL_FLAG: "1" },
     });
     mo(trusted, { SSH_AUTH_SOCK: "/tmp/a.sock", GH_TOKEN: "gh-kept", USER_TOOL_FLAG: "1" });
-    for (const k of ["KULO_AUTH_TOKEN", "KULO_HINDSIGHT_API_KEY", ...blocked]) is(trusted[k], undefined);
+    for (const k of ["KULO_AUTH_TOKEN", "KULO_API_KEY", ...blocked]) is(trusted[k], undefined);
     eq(stripBlockedEnv({ custom_router_secret: "x", KEEP: "y" }, [R]), { KEEP: "y" });
     const workDir = tmpDir();
     stubEnv({ SYNTHETIC_HOST_LEAK_CANARY: "no-leak" });
@@ -527,24 +527,23 @@ describe("Hydrogen P0/P1 Hardening Regressions", () => {
     for (const f of ["credentials.json", "connection-vault.json"]) is(isProtAcp(`/tmp/kulo-state/${f}`, false, "codex", TR), true);
     const execBase = freshExec(EXEC_CFG);
     const model = { baseUrl: "http://127.0.0.1/v1", apiMode: "openai-completions", defaultModel: "m", thinkingLevel: "off", customProviders: [] };
-    const memory = mkMem("http://127.0.0.1:9", { enabled: false, routerApiKey: "", workerApiKey: "", banks: { private: "p", shared: "s" } });
     const prev = (executionTrustMode: TrustMode) => ({
       presentation: { agentName: "Kulo", workbenchName: "Table" },
-      executor: { ...execBase, executionTrustMode }, roles: {}, model, identityDirectory: "/tmp/id", memory,
+      executor: { ...execBase, executionTrustMode }, roles: {}, model, identityDirectory: "/tmp/id",
     });
     const baseDoc = {
-      globalRevision: 3, revisions: { presentation: 2, executor: 2, roles: 1, model: 1, identity: 1, memory: 1 },
+      globalRevision: 3, revisions: { presentation: 2, executor: 2, roles: 1, model: 1, identity: 1 },
       presentation: { agentName: "Renamed", workbenchName: "Table" }, executor: { ...execBase, executionTrustMode: SB },
-      roles: {}, model, identity: { directory: "/tmp/id", directoryRevision: 1 }, memory,
+      roles: {}, model, identity: { directory: "/tmp/id", directoryRevision: 1 },
       snapshots: [
         { revision: 1, block: "executor", summary: "mode", at: 1, previousState: prev(TR) },
         { revision: 2, block: "presentation", summary: "name", at: 2, previousState: prev(SB) },
       ],
     };
     const noTrust = { allowTrustModeChange: false };
-    thr(() => rollbackSnap(structuredClone(baseDoc) as never, 1, 3, undefined, noTrust), /主人设备控制台/);
+    thr(() => rollbackSnap(structuredClone(baseDoc) as never, 1, 3, noTrust), /主人设备控制台/);
     const cloned = structuredClone(baseDoc);
-    rollbackSnap(cloned as never, 2, 3, undefined, noTrust);
+    rollbackSnap(cloned as never, 2, 3, noTrust);
     eq([cloned.presentation.agentName, cloned.executor.executionTrustMode], ["Kulo", SB]);
     const lanUrl = `${LAN}/status`;
     const cited = selectCitedSources(

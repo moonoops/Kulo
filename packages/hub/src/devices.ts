@@ -4,7 +4,7 @@ import { collectDeviceSystemInfo, type EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { writeJsonFileAtomic } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
-import { isCredentialDeviceSshRecord, type DeviceSshRecord, type StoredDeviceSshRecord } from "./device-ssh.js";
+import { isCredentialDeviceSshRecord, isLocalConfigDeviceSshRecord, type DeviceSshRecord, type StoredDeviceSshRecord } from "./device-ssh.js";
 import * as H from "./device-helpers.js";
 import * as CS from "./device-cluster-state.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
@@ -80,6 +80,13 @@ export class DeviceInterconnectionManager {
 
   findSshDevicesByConnectionId(cid: string) {
     return this.#s.devices.filter((d) => !this.isRevoked(d.id) && d.ssh && isCredentialDeviceSshRecord(d.ssh) && d.ssh.connectionId === cid).map(({ id, name }) => ({ id, name }));
+  }
+  findSshDevicesByLocalHost(alias: string) {
+    return this.#s.devices.filter((d) => !this.isRevoked(d.id) && d.ssh && isLocalConfigDeviceSshRecord(d.ssh) && d.ssh.sshConfigHost === alias).map(({ id, name }) => ({ id, name }));
+  }
+  findSshResolvedHost(deviceId: string) {
+    const d = this.#find(deviceId);
+    return d?.ssh && isLocalConfigDeviceSshRecord(d.ssh) ? d.ssh.resolvedHost : undefined;
   }
   hasMobileClients() {
     const now = Date.now();

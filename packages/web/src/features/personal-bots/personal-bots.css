@@ -1,0 +1,155 @@
+/* Layout & domain surfaces for Personal Bots settings, sidebar switcher, and direct chat. */
+.kulo-personal-bot-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--border) 82%, transparent);
+  background: color-mix(in oklab, var(--surface-secondary) 88%, var(--foreground) 5%);
+  color: var(--foreground);
+}
+
+.kulo-personal-bot-grid-wrap {
+  container-type: inline-size;
+}
+
+.kulo-personal-bot-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@container (max-width: 580px) {
+  .kulo-personal-bot-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.kulo-personal-bot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in oklab, var(--border) 86%, transparent);
+  background: var(--surface);
+}
+
+.kulo-personal-bot-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  padding: 12px 16px;
+}
+
+.kulo-personal-bot-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.kulo-personal-bot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.kulo-personal-bot-row + .kulo-personal-bot-row {
+  border-top: 1px solid color-mix(in oklab, var(--border) 72%, transparent);
+}
+
+.kulo-personal-bot-chat-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid color-mix(in oklab, var(--border) 72%, transparent);
+}
+
+.kulo-personal-bot-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+
+.kulo-personal-bot-dot[data-tone="connected"] {
+  background: var(--success);
+}
+
+.kulo-personal-bot-dot[data-tone="pending"] {
+  background: var(--warning);
+}
+
+.kulo-personal-bot-unread {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--kulo-text-caption);
+  line-height: var(--kulo-leading-caption);
+  font-weight: 600;
+  background: var(--foreground);
+  color: var(--background);
+  flex-shrink: 0;
+}
+
+.kulo-personal-bot-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.kulo-personal-bot-codebox {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in oklab, var(--border) 85%, transparent);
+  background: var(--surface-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--kulo-text-caption);
+  line-height: var(--kulo-leading-caption);
+  word-break: break-all;
+  white-space: pre-wrap;
+  user-select: all;
+}
+
+.kulo-personal-bot-chat-bubble {
+  max-width: min(720px, 92%);
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in oklab, var(--border) 82%, transparent);
+  background: var(--surface);
+}
+
+.kulo-personal-bot-chat-bubble[data-direction="user"] {
+  align-self: flex-end;
+  background: var(--surface-secondary);
+}
+
+.kulo-personal-bot-chat-bubble[data-direction="bot"] {
+  align-self: flex-start;
+}
+
+.kulo-personal-bot-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 18px;
+  border: 1px solid color-mix(in oklab, var(--border) 88%, transparent);
+  background: var(--surface);
+}

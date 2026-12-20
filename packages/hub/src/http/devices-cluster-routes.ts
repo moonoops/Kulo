@@ -30,6 +30,7 @@ import {
 } from "./context.js";
 import {
   handleDeviceSshJobRoutes, isAsyncSshRequest, startAsyncSshFromLegacyRoute, toDeviceSshHttpError,
+  type LocalSshHostsController,
 } from "./device-ssh-routes.js";
 
 export const mobileFeatures = { supportsPresence: true, capabilities: [...P.MOBILE_HUB_CAPABILITIES] };
@@ -129,6 +130,7 @@ export function preparePrimaryDemotion(input: {
 
 export interface DevicesClusterRoutesDeps {
   devices: DeviceInterconnectionManager; sshDevices: DeviceSshConnector; sshJobs?: DeviceSshJobManager;
+  localSshHosts?: LocalSshHostsController;
   mobileConnector: MobileConnector;
   cloudP2p?: Pick<CloudP2pCoordinator, "enabled" | "getPolicy" | "createPairingSession" | "cancelPairingSession">;
   roleTransitions: E.DeviceRoleTransitions; clusterSync: ClusterSyncService; fenceMonitor: ClusterFenceMonitor;
@@ -629,6 +631,8 @@ const deviceRouter = createHubRouter<DeviceCtx>([
 
 export async function handleDevicesAndClusterRoutes(ctx: HubHttpRouteContext, deps: DevicesClusterRoutesDeps): Promise<boolean> {
   const c: DeviceCtx = { ...ctx, deps };
-  return (await handleDeviceSshJobRoutes(ctx, { sshJobs: deps.sshJobs, assertDeviceManageControl: (msg, code) => assertPerm(canManage(c), msg, code) }))
-    || runHubRouter(deviceRouter, c);
+  return (await handleDeviceSshJobRoutes(ctx, {
+    sshJobs: deps.sshJobs, localSshHosts: deps.localSshHosts,
+    assertDeviceManageControl: (msg, code) => assertPerm(canManage(c), msg, code),
+  })) || runHubRouter(deviceRouter, c);
 }

@@ -763,7 +763,6 @@ async function halfClosedMedia(f: Hub, orig: string, p: P.MobilePairingProfile) 
 describe.skipIf(!(process.platform === "darwin" && process.arch === "arm64") && !fs.existsSync(binary))("public ingress through real mobile TLS connector",
   () => {
   beforeEach(() => {
-    stubEnv({ KULO_HINDSIGHT_ENABLED: "false" });
     vi.spyOn(E, "collectDeviceSystemInfo").mockReturnValue(localInfo);
     vi.spyOn(E, "collectDevicePublicIps").mockReturnValue([]);
     const origStatus = MobileConnector.prototype.status;

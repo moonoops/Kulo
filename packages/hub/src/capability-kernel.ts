@@ -28,7 +28,7 @@ export interface CapabilityCallContext {
   skillRuntime?: {
     platform?: string; capabilities: readonly string[]; reactWorkspace?: boolean;
     executionDomain?: "computer" | "android"; mediaKinds?: readonly P.MediaKind[];
-    androidAvailable?: boolean; customizationEnabled?: boolean; memoryKnowledgeEnabled?: boolean;
+    androidAvailable?: boolean; customizationEnabled?: boolean;
   };
 }
 export interface CapabilityHandoffCardInput {

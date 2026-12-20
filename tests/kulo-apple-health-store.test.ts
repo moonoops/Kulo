@@ -52,7 +52,7 @@ import {
   computeDurationSimilarity, computeMultiIntervalIoU, computeSymmetricIoU,
   fuseTrainingSessionWithWorkouts, fuseWorkoutWithTrainingSessions, setManualWorkoutFusion as fMan,
 } from "../packages/hub/src/connectors/health-workout-fusion.js";
-import { isSafeMemoryText } from "../packages/hub/src/hindsight.js";
+import { isSafeMemoryText } from "../packages/hub/src/memory-helpers.js";
 import * as P from "@kulo/protocol";
 import { hasRequiredStartupSecrets } from "../packages/hub/src/connection-vault.js";
 import { APPLE_HEALTH_SCHEMA_V1, initHealthSchemaV2, migrateHealthSchemaV1ToV2 } from "../packages/hub/src/connectors/apple-health-schema.js";

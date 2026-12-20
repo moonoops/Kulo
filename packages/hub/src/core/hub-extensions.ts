@@ -19,7 +19,6 @@ import { createCredentialRedactionExtension } from "../credential-redaction.js";
 import { createDiagramPublisher } from "../asset-publication.js";
 import * as ER from "../env-routing-policy.js";
 import { createHubHealthExtensions } from "../health-wiring.js";
-import { resolveHindsightSharedReadToken, resolveHindsightToken } from "../hindsight.js";
 import { HubComputerController } from "../hub-computer-controller.js";
 import type { LiveSettingsStore } from "../hub-kernel-ports.js";
 import { MediaNoticesDoc } from "../hub-media-delivery.js";
@@ -28,17 +27,17 @@ import { isLoopbackHost } from "../mcp-presets.js";
 import { executeMemoryForget } from "../personality.js";
 import { preferenceMarkdown } from "../memory-preferences.js";
 import { createMemoryLifecycleExtension } from "../memory-lifecycle.js";
-import { createMemoryServiceExtension } from "../memory-service.js";
 import { resolveModelThinkingSelection } from "../models.js";
 import { createOrchestratorCodingGuardExtension } from "../orchestrator-coding-guard.js";
 import { createOrchestratorToolOverflowExtension } from "../orchestrator-tool-overflow.js";
 import { ProjectError } from "../projects.js";
 import { createOrchestratorSections } from "../prompts/orchestrator.js";
+import { createRemoteAgentsExtension } from "../remote-agents/wiring.js";
 import { createRunHealthController } from "../run-health-extension.js";
 import type { ExternalTicketTelemetry } from "../scheduler-external-settle.js";
 import { createWorkerTicketTask } from "../scheduler.js";
 import * as SA from "../settings-assistant.js";
-import { KuloSettingsDoc, SettingsUpdateError } from "../settings.js";
+import { KuloSettingsDoc } from "../settings.js";
 import { isAssistantAvailable } from "../topic-assistant.js";
 import { detectReactWorkspace, SkillRuntimeError } from "../skill-runtime.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished, resolveTicketExecutionScope, type KuloDurableState } from "../state.js";
@@ -57,7 +56,6 @@ import { DeviceJoinStaging, createDeviceToolsExtension } from "../tools-devices.
 import { createHistoryToolsExtension } from "../tools-history.js";
 import type { HostActionController } from "../tools-host-action.js";
 import { createMediaToolsExtension } from "../tools-media-export.js";
-import { createMemorySetupExtension } from "../tools-memory.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../tools-router.js";
 import { createVoiceToolsExtension } from "../tools-voice.js";
 import { closeRetiredWorkerInputs, syncWorkerInputs } from "../native-input-cards.js";
@@ -81,6 +79,7 @@ export interface KuloHubInitOptions {
   watchdogCheckIntervalMs?: number; watchdogStallMsOverride?: number; orchestratorBrowserIdleMs?: number;
   connectionManager?: KuloConnections; connectionVault?: LocalConnectionVault;
   credentialStore?: CredentialStore;
+  remoteAgentFetch?: typeof fetch; remoteAgentAllowPrivateNetwork?: boolean;
 }
 
 export interface HubEventListener {
@@ -99,6 +98,7 @@ export interface HubEventListener {
   onExpression?: (e: P.AgentExpressionState | null) => void;
   onSettings?: (s: P.KuloSettingsView) => void;
   onSettingsAssistant?: (s: P.SettingsAssistantSnapshot) => void;
+  onPersonalBotsUpdated?: (accountId?: string) => void;
   onUiCard?: (card: P.UiCardSnapshot) => void;
   onNotification?: (e: P.MainSessionNotificationEvent) => void;
 }
@@ -119,17 +119,6 @@ export const isLoopbackEndpointUrl = (rawUrl: string): boolean => {
     return false;
   }
 };
-
-export function assertMemoryIdentitySeparation(memory: P.HindsightMemoryConfig, config: KuloHubConfig, em?: EnvManager): void {
-  const reserved = new Set([config.authToken, ...Object.values(config.envTokens ?? {})].filter(Boolean));
-  const keys = [
-    resolveHindsightToken(memory, "router"), resolveHindsightToken(memory, "worker"),
-    resolveHindsightSharedReadToken(memory),
-  ].filter((k): k is string => Boolean(k));
-  if (new Set(keys).size !== keys.length || keys.some((k) => reserved.has(k) || em?.isNodeCredential(k))) {
-    throw new SettingsUpdateError(400, "主脑、Worker、Hub 管理和执行节点必须使用独立密钥。");
-  }
-}
 
 export const normalizeModelConfig = (m: P.ModelGatewayConfig): KuloModelConfig => ({
   ...m, contextWindow: m.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
@@ -258,7 +247,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const envDesc = (id: string) => em.getEnvDescriptor(id);
   const cidOf = (api: { conversationId: unknown }) => Number(api.conversationId);
   const mSrc = (api: { conversationId: unknown }) => h().mediaSource(cidOf(api));
-  const liveMem = () => gh()?._effectiveMemoryConfig(ss.getMemory()) ?? ss.getMemory();
   const liveIdDir = () => ss.getIdentityDir();
   const pr = () => h().projects;
   const sa = () => h().settingsAssistant;
@@ -277,8 +265,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const routerReadExt = defineExtension({ name: "kulo-router-read", tools: [createReadTool({ images })] });
   const orchestratorGuardExt = createOrchestratorCodingGuardExtension({
     stateDir: config.stateDir, mainWorkspaceDir, defaultIdentityDir: config.identityDir,
-    defaultMemoryAuthFile: config.memory.authFile, extraProtectedPaths: config.extraProtectedPaths,
-    getLiveIdentityDir: liveIdDir, getLiveMemoryAuthFile: () => liveMem().authFile,
+    extraProtectedPaths: config.extraProtectedPaths,
+    getLiveIdentityDir: liveIdDir,
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), envManager: em, redact,
     assertChatReadTarget: (cid, tid, envId, ctx, topic) => assertHubChatReadTarget(h(), cid, tid, envId, ctx, topic),
     getProject: (pid, ctx) => pr().get(pid, ctx),
@@ -294,7 +282,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
 
   const memoryRuntime = new HubMemoryRuntime({
     stateDir: config.stateDir, getHarness: () => h().harness, getRuntimeGates: () => hr().runtimeGates,
-    getMemoryLifecycle: () => memoryLifecycleExt, getEffectiveMemoryConfig: liveMem, getRawMemoryConfig: () => ss.get().memory,
     onBuiltinMemoryModeChanged: (st) => gh()?._onBuiltinMemoryModeChanged(st),
     onBuiltinMemoryStoreWrite: () => gh()?._notifyClusterDirty("memory"),
     onPreferencesRevoked: target => h().ongoingTasks.revoke(target),
@@ -309,7 +296,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const bm = () => memoryRuntime.builtinMemory;
   const memoryLifecycleExt = createMemoryLifecycleExtension({
-    getHarness: () => h().harness, getMemoryConfig: liveMem, getBuiltinMemory: bm, redact,
+    getHarness: () => h().harness, getBuiltinMemory: bm, redact,
   });
 
   const publishAsset = createAssetPublisher({
@@ -339,6 +326,11 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const workerTicketTask = createWorkerTicketTask({
     services: { envManager: em, uploads, settings: ss, redact }, recoveryTask: failureRecoveryTask,
+    remoteAgents: {
+      isRemoteTicket: (tk) => Boolean(gh()?.remoteAgents.isRemoteTicket(tk)),
+      request: (req, ctx) => h().remoteAgents.request(req, ctx),
+      onStreamDelta: (cb) => gh()?.remoteAgents.onStreamDelta(cb) ?? (() => {}),
+    },
     isTicketRunnable: (tk) => Boolean(gh()?._isTicketRunnable(tk)),
     onTicketWaiting: (id, r) => gh()?._onTicketWaiting(id, r),
     resumeWaitingTicket: async (id, ctx) => void (await gh()?._rt.ticketReconciler.resumeWaitingTicket(id, ctx)),
@@ -429,7 +421,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
         forgetFromRelationship: (t, r) => h().personality.forgetFromRelationship(t, r),
         forgetFromWorkingMemory: (t, r) => memoryRuntime.forgetFromWorkingMemory(t, r),
         forgetFromBuiltinMemory: (t) => memoryRuntime.forgetFromBuiltinMemory(t),
-        getMemoryConfig: liveMem,
       },
     }),
     handleBoardTool: (p, src, ctx) => C.handleBoardTool(h(), p, src, ctx),
@@ -438,7 +429,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const allSections = createOrchestratorSections({
     getAgentName: () => ss.getAgentName(), getLanguage: () => ss.getLanguage(), getRoles: () => ss.getRoles(),
     getExternalClients: () => ss.getExternalClients(), getEnvs: () => em.listEnvs(),
-    getExecutionTrustMode: () => ss.getExecutionTrustMode(), getIdentityDir: liveIdDir, getMemoryConfig: liveMem,
+    getExecutionTrustMode: () => ss.getExecutionTrustMode(), getIdentityDir: liveIdDir,
     getBuiltinMemoryState: () => ({ active: bm().isEffectiveActive(), sharedActive: bm().isSharedEffectiveActive() }),
     getMediaCapabilities: () => gh()?.capabilities.snapshot() ?? Promise.resolve(EMPTY_MEDIA),
     getPersonalityContext: pid => h().personality.context(pid),
@@ -448,7 +439,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     voiceFactContext({ harness: h().harness, conversationId: +conversationId, redact }, ctx)));
   const tailKeys = new Set(["kulo_envs", "kulo_projects", "kulo_voice_facts"]);
   const orchestratorExt = createOrchestratorToolsExtension(
-    controllerProxy, allSections.filter((s) => !tailKeys.has(s.key)), liveMem,
+    controllerProxy, allSections.filter((s) => !tailKeys.has(s.key)),
     () => h().search, memoryRuntime.createBuiltinMemoryTools("private"),
   );
   const orchestratorTailExt = defineExtension({ name: "kulo-orchestrator-tail", sections: allSections.filter((s) => tailKeys.has(s.key)) });
@@ -489,7 +480,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
         (await host.capabilities.snapshot()).capabilities.filter((c) => c.enabled && (!isW || c.allowTaskGeneration !== false)).map((c) => c.kind))];
       const androidChat = () => req.android && em.listEnvs().some((e) =>
         P.hasAndroidNativeCapability(e) && e.android?.enabled !== false && (req.catalogOnly || (e.online && !e.android?.paused)));
-      const mem = ss.getMemory(), memChat = mem.enabled && Boolean(mem.knowledgeGuidanceEnabled);
       const isOrch = isOrchestratorConversation(api.conversationId, st);
       if (isOrch || SA.isActiveSettingsConversation(cidOf(api), await host.harness.snapshot(SA.SettingsAssistantDoc, ctx))) {
         const target = isOrch && req.targetDevice
@@ -498,7 +488,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
         return {
           ...compact({ platform: target.platform }), capabilities: filterCaps(target.capabilities), reactWorkspace: false,
           mediaKinds: await mediaKinds(false), androidAvailable: androidChat(),
-          customizationEnabled: Boolean(config.customization), memoryKnowledgeEnabled: memChat,
+          customizationEnabled: Boolean(config.customization),
         };
       }
       const scope = resolveTicketExecutionScope(st, api.conversationId);
@@ -510,7 +500,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
         ...(dev?.online ? { platform: dev.platform, capabilities: filterCaps(dev.capabilities) } : { capabilities: [] as string[] }),
         executionDomain: "computer" as const, mediaKinds: await mediaKinds(true),
         androidAvailable: Boolean(scope.ticket.androidDeviceIds?.length),
-        memoryKnowledgeEnabled: Boolean(scope.ticket.projectId) && memChat && mem.accessMode !== "private-only",
       };
       if (!req.reactWorkspace || !dev?.online) return { ...base, reactWorkspace: false };
       try {
@@ -570,8 +559,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       else hr().topics.refreshTopic(src.topicId);
     },
   });
-  const memoryServiceExt = createMemoryServiceExtension(() => h().memoryService);
-  const memorySetupExt = createMemorySetupExtension(h);
   const historyExt = createHistoryToolsExtension(() => h().history, () => bm().history);
   const healthWiring = createHubHealthExtensions({
     getAppleHealth: () => h().appleHealth, getHarness: () => h().harness, getRuntimeGates: () => gh()?._rt.runtimeGates,
@@ -627,7 +614,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt,
     builtinMemoryRecallExt: memoryRuntime.builtinMemoryRecallExt,
     healthOrchestratorExts: healthWiring.orchestratorExtensions, runHealthExt: runHealth.extension,
-    mediaExt, voiceExt, memoryServiceExt, memorySetupExt, historyExt, assistantToolsExt,
+    mediaExt, voiceExt, historyExt, assistantToolsExt,
     globalSettingsExt, customizationExtensions, contextCompactionExt: contextCompaction.extension,
   };
   const settingsParts = {
@@ -635,22 +622,23 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     orchestratorExtensions: [
       orchestratorExt, routerReadExt, orchestratorGuardExt, toolSearchExt, contentExt, projectExt,
       skillExt, orchestratorTailExt, memoryRuntime.builtinMemoryRecallExt, mediaExt, voiceExt,
-      memoryServiceExt, historyExt, assistantToolsExt, contextCompaction.extension,
+      historyExt, assistantToolsExt, contextCompaction.extension,
     ],
     settingsTierExtension: settingsTierExt, capabilityExtensions: [capabilitySetupExt],
-    memoryExtensions: [memorySetupExt], appearanceExtensions: [appearanceCustomizationExt],
+    appearanceExtensions: [appearanceCustomizationExt],
     modelExtensions: [modelConfigurationExt], agentConfigurationExtensions: [agentConfigurationExt],
     deviceExtensions: [deviceToolsExt], securityExtensions: [redactionExt], customizationExtensions,
   };
+  const remoteAgentsExt = createRemoteAgentsExtension();
   const allExtensions = [...new Set<Extension>([
-    ...healthWiring.registryExtensions, memoryLifecycleExt, memoryRuntime.memoryFlushExt, memoryRuntime.builtinMemoryRecallExt,
+    ...healthWiring.registryExtensions, remoteAgentsExt, memoryLifecycleExt, memoryRuntime.memoryFlushExt, memoryRuntime.builtinMemoryRecallExt,
     schedulerExt, routerReadExt, settingsAssistantExt, settingsTierExt, capabilitySetupExt,
     appearanceCustomizationExt, modelConfigurationExt, agentConfigurationExt, deviceToolsExt,
     ...Object.values(orchestratorParts).flat(),
   ])];
   return {
     deviceJoinStaging, connections, hostActions, computerController, memoryRuntime, runHealth, healthWiring,
-    contextCompaction, workerTicketTask, failureRecoveryTask, redactionExt, memoryServiceExt,
+    contextCompaction, workerTicketTask, failureRecoveryTask, redactionExt,
     orchestratorParts, settingsParts, allExtensions,
   };
 }

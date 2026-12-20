@@ -16,7 +16,7 @@ export interface SkillSnapshot { revision: number; skills: SkillRecord[] }
 
 // --- Media & Image Capabilities ---
 
-export type MediaAdapterId = "openai-image" | "gemini-image" | "vertex-image" | "custom-image" | "flow-browser";
+export type MediaAdapterId = "openai-image" | "gemini-image" | "vertex-image" | "custom-image";
 export type MediaKind = "image" | "video";
 export type MediaOutputFormat = "png" | "jpeg" | "webp" | "gif" | "svg" | "mp4";
 export type ImageIntent = "generate" | "edit" | "animate" | "vector";
@@ -60,7 +60,7 @@ export interface CustomImageAdapter {
 export type CapabilityStatus = "unverified" | "ready" | "needs_auth" | "offline" | "missing_dependency" | "disabled" | "error";
 export interface MediaConnectionView {
   id: string; name: string; adapter: MediaAdapterId; baseUrl?: string; origin?: string;
-  browserEnvId?: string; profileRef?: string; credentialProviderId?: string;
+  credentialProviderId?: string;
   customAdapter?: CustomImageAdapter; hasCredential: boolean; revision: number;
 }
 export interface CapabilityRecord {
@@ -73,7 +73,7 @@ export interface CapabilityRecord {
 }
 export interface CapabilityConfigurationInput {
   commandId: string; id?: string; expectedRevision?: number; name: string; adapter: MediaAdapterId;
-  baseUrl?: string; modelId: string; browserEnvId?: string; profileRef?: string;
+  baseUrl?: string; modelId: string;
   credentialProviderId?: string | null; enabled?: boolean; isDefault?: boolean;
   allowTaskGeneration?: boolean; maxOutputs?: number; imageProfile?: ImageModelProfile;
   defaults?: ImageGenerationParameters; routing?: ImageCapabilityRouting; customAdapter?: CustomImageAdapter;
@@ -85,8 +85,8 @@ export interface CapabilitySnapshot {
   imageRouting?: ImageRoutingSettings; computerUse?: ComputerUseSettings;
 }
 export interface SetupInputRequest {
-  id: string; kind: "secret" | "browser"; label: string; clientId: string; capabilityId: string;
-  expectedRevision: number; envId?: string; status: "pending" | "completed" | "expired" | "cancelled";
+  id: string; kind: "secret"; label: string; clientId: string; capabilityId: string;
+  expectedRevision: number; status: "pending" | "completed" | "expired" | "cancelled";
   createdAt: number; expiresAt: number;
 }
 
@@ -115,21 +115,6 @@ export interface MediaJob extends MediaJobParamsBase {
 export interface CapabilitiesWorkspaceSnapshot extends CapabilitySnapshot {
   imageSetup?: ImageConfigurationWorkspace; search?: SearchSnapshot;
   skills: SkillRecord[]; skillRevision: number; jobs: MediaJob[]; inputs: SetupInputRequest[];
-}
-
-export type BrowserRequest =
-  | { action: "open"; profileRef: string }
-  | { action: "check"; profileRef: string; takeover?: boolean }
-  | { action: "prepare" | "submit"; profileRef: string; jobId: string; prompt: string; modelId?: string; durationSeconds?: number; referenceIds?: string[] }
-  | { action: "poll" | "download" | "stop"; profileRef: string; jobId: string }
-  | { action: "read"; profileRef: string; jobId: string; offset: number; length: number }
-  | { action: "upload"; profileRef: string; jobId: string; assetId: string; name: string; mimeType: string; data: string; offset: number; final: boolean };
-export interface BrowserResult {
-  status: "ready" | "needs_login" | "running" | "completed" | "needs_review" | "stopped";
-  profileRef: string; jobId?: string; remoteId?: string; remoteUrl?: string; message?: string;
-  models?: string[]; file?: { name: string; mimeType: string; size: number }; data?: string;
-  offset?: number; submitted?: boolean; prepared?: boolean; preparationSent?: boolean;
-  quote?: { credits: number; outputs: number; durationSeconds?: number; modelId?: string };
 }
 
 // --- Inline MCP Apps Protocol (2026-01-26) ---

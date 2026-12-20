@@ -20,7 +20,6 @@ import {
   ClusterSyncService, StandbyReplicator, ensureLocalClusterKeys, manifestEnvelopeResource,
   readReplicaState, sha256File, type ClusterSyncManifest,
 } from "../../packages/hub/src/cluster-sync.js";
-import { DEFAULT_MEMORY_CONFIG } from "../../packages/hub/src/config.js";
 import { LocalConnectionVault } from "../../packages/hub/src/connection-vault.js";
 import { KuloHub } from "../../packages/hub/src/hub.js";
 import { listSummarySources, updateSummarySource } from "../../packages/hub/src/living-summary-history.js";
@@ -85,7 +84,7 @@ async function openHub() {
     models, connectionVault: vault,
     config: {
       stateDir, identityDir: join(stateDir, "identity"), localEnvRoot: join(paths.dataDir, "ws"),
-      authToken: randomUUID(), enableLocalEnv: false, envTokens: {}, watchdogMinutes: 0, memory: DEFAULT_MEMORY_CONFIG,
+      authToken: randomUUID(), enableLocalEnv: false, envTokens: {}, watchdogMinutes: 0,
       model: { defaultProvider: "openai", defaultModel: "handover-fixture", thinkingLevel: "off", baseUrl: "http://127.0.0.1:9/v1" },
     },
   });

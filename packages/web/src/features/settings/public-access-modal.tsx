@@ -1,8 +1,8 @@
 import { useEffect, useId, useState } from "react";
-import { Disclosure, Modal, toast } from "@heroui/react";
+import { Modal, toast } from "@heroui/react";
 import { DEFAULT_PUBLIC_ACCESS_PORT, validateNodePublicAccessConfig } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
-import { StatusAlert, SwitchRow, FormField } from "../../components/ui-primitives";
+import { FoldSection, FormField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { deviceApi, errText, guardImeEnter, isPrimaryDevice } from "./device-api";
 import { actionBtn, modalFooter, onSubmitForm } from "./settings-shared-utils";
@@ -119,23 +119,23 @@ export function PublicAccessModal({ device, view, candidate, onClose, onSaved }:
               onSubmit={onSubmitForm(() => run("save"))} onKeyDown={guardImeEnter} onChange={() => act.setError(undefined)}
             >
               {sw("enabled", primary ? t("启用公网直连", "Enable public direct access") : t("启用公网中继", "Enable public relay"))}
-              {ff("host", t("公网地址或域名", "Public address or domain"), autoHost ?? t("自动检测", "Detect automatically"))}
-              <div className="kulo-form-grid kulo-form-grid--pair">
-                {ff("port", t("监听端口", "Listening port"), undefined, true)}
-                {ff("ext", t("外部端口", "External port"), port.trim() || String(defPort), true)}
-              </div>
-              {showRelay && (
-                <Disclosure>
-                  <Disclosure.Heading><Disclosure.Trigger>{t("高级设置", "Advanced settings")}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
-                  <Disclosure.Content><Disclosure.Body>{sw("allowRelay", t("降级后允许中继", "Allow relay after demotion"))}</Disclosure.Body></Disclosure.Content>
-                </Disclosure>
-              )}
               {showSt && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span role="status">{stLabel}</span>
                   {actionBtn(verifyLabel, () => run("verify"), { variant: "secondary", isPending: act.busy === "verify", isDisabled: busy || !sameEp })}
                 </div>
               )}
+              <FoldSection
+                title={t("高级设置", "Advanced settings")}
+                defaultExpanded={Boolean(saved?.customHost || saved?.externalPort || (saved?.port !== undefined && saved.port !== defPort) || status?.state === "unreachable")}
+              >
+                {ff("host", t("公网地址或域名", "Public address or domain"), autoHost ?? t("自动检测", "Detect automatically"))}
+                <div className="kulo-form-grid kulo-form-grid--pair">
+                  {ff("port", t("监听端口", "Listening port"), undefined, true)}
+                  {ff("ext", t("外部端口", "External port"), port.trim() || String(defPort), true)}
+                </div>
+                {showRelay && sw("allowRelay", t("降级后允许中继", "Allow relay after demotion"))}
+              </FoldSection>
               {alertMsg && (
                 <StatusAlert
                   status="danger" title={alertMsg}

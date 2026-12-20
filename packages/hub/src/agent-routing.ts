@@ -92,6 +92,10 @@ function bindingFromClient(c: P.ExternalClientConnection): P.ExternalAgentBindin
     agentRef: c.agentRef || undefined, cdpUrl: c.cdpUrl || undefined,
     experimental: c.experimental, version: c.version || undefined, verifiedAt: c.verifiedAt,
     capabilities: c.capabilities ? { ...c.capabilities } : undefined,
+    executionPlane: c.executionPlane, bridgeTransport: c.bridgeTransport,
+    endpointUrl: c.endpointUrl || undefined, webhookRef: c.webhookRef || undefined,
+    credentialRef: c.credentialRef || undefined, bridgeAccountId: c.bridgeAccountId || undefined,
+    privacyTier: c.privacyTier,
   });
 }
 
@@ -201,7 +205,7 @@ const rolesWithPolicies = (roles: Roles) =>
 export function assertAgentDefaultScopes(roles: Roles): void {
   const entries = rolesWithPolicies(roles);
   for (const { role } of entries) {
-    if (role.external && !STABLE.includes(role.external.kind)) {
+    if (role.external && !STABLE.includes(role.external.kind) && !P.isCloudExternalAgentKind(role.external.kind)) {
       fail("agent_default_kind_unsupported", `${display(role)} 的 ${role.external.kind} 接入尚未正式支持默认派发，请保留用户点名使用。`, 400);
     }
   }
@@ -235,10 +239,20 @@ const PLATFORM_ALIASES: Readonly<Record<P.ExternalAgentKind, readonly string[]>>
   dsh: ["DeepSeek Harness", "DeepSeekHarness", "DeepSeek-Harness", "DSH"],
   hermes: ["Hermes Agent", "Hermes", "hermes-agent"],
   openclaw: ["OpenClaw", "Open Claw", "openclaw"],
+  pi: ["Pi", "Pi AI", "Pi Agent", "Pi CLI", "pi-coding-agent"],
   acp: [],
   "grok-bot": ["Grok Bot", "GrokBot", "Grok机器人", "Grok 机器人"],
-  dots: ["GPT Dots", "GPTDots", "Dots"],
-  muse: ["Muse Agent", "Muse"],
+  dots: ["OpenAI Dots", "ChatGPT Dots", "GPT Dots", "GPTDots", "Dots"],
+  muse: ["Meta Muse", "Personal Muse", "Muse Agent", "Muse"],
+  "gemini-agent": ["Gemini Agent", "Gemini Spark", "GeminiApp", "Gemini App", "Gemini 个人助理"],
+  "gemini-deep-research": ["Gemini Deep Research", "Deep Research", "Gemini深度调研", "Gemini 深度调研"],
+  "google-jules": ["Google Jules", "Jules"],
+  manus: ["Manus", "Manus AI", "Manus Agent"],
+  "claude-managed": ["Claude Managed Agents", "Claude Managed Agent", "Claude Managed", "Claude云端"],
+  perplexity: ["Perplexity", "Perplexity Agent", "Perplexity Research", "Wide Research"],
+  "cursor-cloud": ["Cursor Cloud Agent", "Cursor Cloud", "Cursor云端"],
+  devin: ["Devin", "Devin AI", "Cognition Devin"],
+  a2a: ["A2A", "A2A Agent", "Google ADK", "Gemini Enterprise"],
 };
 
 const INTERNAL_ALIASES = ["内置 Worker", "内置Worker", "内置智能体", "Kulo Worker", "built-in Worker", "builtin worker", "internal worker"];
@@ -654,8 +668,12 @@ export function assertAgentDispatchAvailable(
   if (role.enabled === false) fail("agent_disabled", `${name} 已停用，请启用后重试或由用户明确选择其他智能体。`);
   if (!role.external) fail("builtin_worker_removed", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请连接并选择外部智能体。");
   const b = role.external;
-  if (!STABLE.includes(b.kind)) fail("agent_not_stable", `${name} 的 ${b.kind} 接入尚不支持稳定任务派发。`);
+  if (!P.isStableExternalAgentBinding(b)) fail("agent_not_stable", `${name} 的 ${b.kind} 接入尚不支持稳定任务派发。`);
   if (!Number.isFinite(b.verifiedAt) || !b.verifiedAt || b.verifiedAt < 0) fail("agent_unverified", `${name} 尚未完成本地任务通信验证，请在智能体设置页继续配置。`);
+  if (P.isHubRemoteAgentBinding(b)) {
+    if (opts.envId && opts.envId !== b.envId) fail("agent_device_conflict", `${name} 绑定控制面 ${b.envId}，不能改派到 ${opts.envId}。`);
+    return;
+  }
   if (opts.envId && opts.envId !== b.envId) fail("agent_device_conflict", `${name} 绑定设备 ${b.envId}，不能改派到 ${opts.envId}。`);
   const env = opts.envs.find((e) => e.id === b.envId);
   if (!env) fail("agent_device_unavailable", `${name} 绑定的设备 ${b.envId} 尚未接入。`);
@@ -683,11 +701,15 @@ export function evaluateTicketAgentBlock(
     if (
       !role.external || role.external.kind !== old.binding.kind || role.external.envId !== old.binding.envId ||
       role.external.executable !== old.binding.executable || role.external.agentRef !== old.binding.agentRef ||
+      role.external.executionPlane !== old.binding.executionPlane || role.external.bridgeTransport !== old.binding.bridgeTransport ||
+      role.external.endpointUrl !== old.binding.endpointUrl || role.external.webhookRef !== old.binding.webhookRef ||
+      role.external.credentialRef !== old.binding.credentialRef || role.external.bridgeAccountId !== old.binding.bridgeAccountId ||
+      role.external.privacyTier !== old.binding.privacyTier ||
       JSON.stringify(role.external.acpArgs ?? []) !== JSON.stringify(old.binding.acpArgs ?? []) ||
       changedWorkerModel(t, role, clients) || role.serviceTier !== old.serviceTier ||
       (old.modelRequirement && P.isDirectExternalClientRoleId(t.role) && Object.values(roles).some((r) => workerClientId(r) === role.externalClientId))
     ) return `任务指定的 Agent「${role.label}」配置已改变，请核对后重新指派。`;
-    if (!role.external.verifiedAt || P.isPersonalExternalAgentKind(role.external.kind)) {
+    if (!role.external.verifiedAt || !P.isStableExternalAgentBinding(role.external)) {
       return `任务指定的 Agent「${role.label}」尚未完成可用性验证，请先在智能体设置页完成验证。`;
     }
   }

@@ -28,7 +28,6 @@ import {
   createCredentialRedactionExtension, redactCredentialData,
   scrubStoredConversationSecrets, wrapRedactedStorage,
 } from "../packages/hub/src/credential-redaction.js";
-import { MemoryLlmBridge } from "../packages/hub/src/memory-llm-bridge.js";
 import {
   MAX_NATIVE_CONTENT_BYTES, addNativeWebSearch, nativeContentHash,
   supportsNativeWebSearch, withNativeToolsModels, type NativeSearchMessage,
@@ -40,7 +39,7 @@ import { migrateGoogleXhighOnHydrate } from "../packages/hub/src/settings-roles.
 import { KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { createOrchestratorToolsExtension } from "../packages/hub/src/tools-router.js";
 import {
-  makeEnvDescriptor, makeHindsightConfig, makeRolePreset, makeTicketCard,
+  makeEnvDescriptor, makeRolePreset, makeTicketCard,
 } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import {
@@ -809,7 +808,7 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
     eq(runs, 1);
   });
 
-  it("enforces compact kulo_status, external 0ms escalation, MemoryLlmBridge reasoning clamp", async () => {
+  it("enforces compact kulo_status & external 0ms escalation", async () => {
     const rep = {
       state: "ready" as const, summary: "摘要".repeat(200), deliverable: "x".repeat(5000), at: 1000,
       overflowAsset: { id: "asset_1", name: "r.md", totalChars: 5000 },
@@ -838,7 +837,7 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
       { get: (t, k) => (k in t ? (t as Record<PropertyKey, unknown>)[k] : unused) },
     );
     const statusTool = createOrchestratorToolsExtension(
-      deps as never, [], () => makeHindsightConfig("", { enabled: false, routerApiKey: "", workerApiKey: "" }),
+      deps as never, [],
     ).tools!.find((t) => t.name === "kulo_status")!;
     const runSt = async (args: Record<string, unknown>) =>
       ((await statusTool.execute(args, { now: () => 1_795_334_700_000 } as unknown as ToolExecutionApi, ctx)).output![0] as { text: string }).text;
@@ -874,39 +873,6 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
     await sendAndWait(extH, "use codex");
     const storedExt = Object.values((await extH.harness.snapshot(KuloStateDoc, ctx))?.tickets ?? {})[0]!;
     eq([Date.now() - tStart < 3_000, storedExt.deliveryClaim, (await brd(extH)).tickets.some((t) => t.id === storedExt.id)], [true, "escalated", true]);
-
-    const cap: Array<{ options: SimpleStreamOptions | undefined; payload: any }> = [];
-    const models = Object.fromEntries(([
-      ["api-vertex", "gemini-3.8-flash", "google-vertex", "https://aiplatform.googleapis.com/v1", 1_000_000, 65_536],
-      ["api-anthropic", "claude-sonnet-4-5", "anthropic-messages", "https://api.anthropic.com", 200_000, 16_384],
-    ] as Array<[string, string, Api, string, number, number]>).map(([provider, id, api, baseUrl, contextWindow, maxTokens]) => [
-      `${provider}:${id}`,
-      { id, name: id, api, provider, baseUrl, contextWindow, maxTokens, reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
-    ])) as Record<string, Model<Api>>;
-    const bridge = new MemoryLlmBridge({
-      stateDir: useTempDir("kulo-br-"),
-      models: {
-        getModel: (p: string, id: string) => models[`${p}:${id}`],
-        completeSimple: async (model: Model<Api>, _c: unknown, opts?: SimpleStreamOptions) => {
-          const sample = model.api === "google-vertex"
-            ? { config: { thinkingConfig: { includeThoughts: true, thinkingLevel: "LOW" } } }
-            : { max_tokens: opts?.maxTokens };
-          cap.push({ options: opts, payload: opts?.onPayload ? await opts.onPayload(sample, model) : sample });
-          const msg = fauxAssistantMessage([fauxText('{"ok":true}')]);
-          msg.usage.reasoning = 42;
-          return msg;
-        },
-      } as never,
-    });
-    const vRes = await bridge.handleCall({
-      providerId: "api-vertex", modelId: "gemini-3.8-flash", messages: [{ role: "user", content: "v" }], maxCompletionTokens: 16,
-    });
-    eq([vRes.usage.thoughtsTokens, cap[0]!.payload.config.thinkingConfig.includeThoughts], [42, false]);
-    mo(cap[0]!.options, { reasoning: "low", maxTokens: 16 + 2048 });
-    await bridge.handleCall({
-      providerId: "api-anthropic", modelId: "claude-sonnet-4-5", messages: [{ role: "user", content: "e" }], maxCompletionTokens: 512,
-    });
-    eq([cap[1]!.options?.reasoning, cap[1]!.options?.maxTokens], [undefined, 512]);
   }, 20_000);
 });
 
@@ -1577,7 +1543,7 @@ describe("Custom thinking strength levels & response format policy", () => {
       await sendAndWait(fx.hub, "q", { topicId: t.id });
       check(reqs.filter((r) => sec(r).kulo_orchestrator).at(-1)!);
       const conv = (await fx.hub.harness.conversation(t.conversationId as ConversationId, ctx))!;
-      eq((await conv.agent(ctx)).deferred.map((x) => x.name), ac(["kulo_ui_update", "kulo_media_capabilities", "kulo_generate_image", "kulo_generate_video"]));
+      eq((await conv.agent(ctx)).deferred.map((x) => x.name), ac(["kulo_ui_update", "kulo_media_capabilities", "kulo_generate_image"]));
       const s = fx.hub.getSettingsView().blocks.presentation;
       await fx.hub.updateSettingsBlock("presentation", s.revision, { ...s.value, agentName: "小墨" });
       await sendAndWait(fx.hub, "q", { topicId: t.id });

@@ -52,7 +52,7 @@ export interface WorkerTicketTaskDependencies {
   retainExternalMemory?: (ticket: RO, report: P.WorkerReportRecord, context: Context) => Promise<void>;
   consumeExternalPendingReports?: (ticket: RO, reports: readonly P.ExternalAgentPendingReport[], context: Context) => Promise<string[]>;
   hasTicketConnections?: (ticket: RO) => boolean; isExternalMemoryEnabled?: () => boolean;
-  getExternalMemoryMode?: () => "hindsight" | "builtin" | "none";
+  getExternalMemoryMode?: () => "builtin" | "none";
   syncWorkerConversation?: TAsync<void>;
   prepareBuiltInStagedWorkspace?: TAsync<{ stagedCwd: string; reused: boolean; warnings?: string[] }>;
   prepareWorkerCollaborationContext?: TAsync<{ boardContext?: string; reviewContext?: string; reviewMaterialized?: MaterializedExternalAttachment[] }>;
@@ -73,6 +73,11 @@ export interface WorkerTicketTaskDependencies {
   getCapabilityFlags?: (ticket: RO, context: Context) => Promise<{ browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean }>;
   commitProposedFacts?: (ticket: RO, facts: NonNullable<P.WorkerReportRecord["proposedFacts"]>, context: Context) => Promise<void>;
   onExternalStreamDelta?: (delta: P.ExternalAgentStreamDelta) => void;
+  remoteAgents?: {
+    isRemoteTicket: (t: Readonly<P.TicketRecord>) => boolean;
+    request: (req: P.ExternalAgentRequest, ctx?: Context) => Promise<P.ExternalAgentResponse>;
+    onStreamDelta?: (listener: (delta: P.ExternalAgentStreamDelta) => void) => () => void;
+  };
   workerTools?: unknown;
   getWorkerModelContext?: (ticket: RO) => {
     rolePreset?: Pick<P.RolePreset, "provider" | "modelId" | "thinkingLevel">; defaultModel?: WorkerModelSelection;
@@ -320,7 +325,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             builtInZeroDiscarded = true;
           }
         }
-        if (stg.kind === "external" && stg.active && stg.diff?.hasChanges === false && pending.externalExecution?.runId && willReady && !cleanup?.cleanupPending && !isTicketClosed(pending)) {
+        if (stg.kind === "external" && stg.active && stg.diff?.hasChanges === false && pending.externalExecution?.runId && willReady && !cleanup?.cleanupPending && !isTicketClosed(pending) && !deps.remoteAgents?.isRemoteTicket(pending)) {
           await deps.envManager.requestExternalAgent(pending.envId, { operation: "close", runId: pending.externalExecution.runId, discardStaged: true }).catch(() => {});
           extZeroDiscarded = true;
         }

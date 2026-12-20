@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-durable";
 import {
   getImageModelProfile, mergeImageGenerationParameters, normalizeImageGenerationParameters,
-  type BrowserRequest, type BrowserResult, type CapabilityRecord, type ChatAttachment,
+  type CapabilityRecord, type ChatAttachment,
   type MediaConnectionView, type MediaJob, type MediaJobRequest, type MediaJobSource,
   type MediaKind, type MediaOutputFormat,
 } from "@kulo/protocol";
@@ -13,12 +13,12 @@ import { CapabilityError } from "./capabilities.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import {
-  MEDIA_OUTPUT_MIMES, MediaAdapterError, customImageRequest, decodeMediaBase64,
+  MEDIA_OUTPUT_MIMES, MediaAdapterError, customImageRequest,
   downloadImageOutput, generateImage, imageParameters, validateImageParameters,
   type ImageOutput, type MediaInput,
 } from "./media-adapters.js";
 import { clonePlain as clone, sha256Json } from "./provider-connections.js";
-import { KuloUploadStore, MAX_MESSAGE_UPLOAD_BYTES, MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES } from "./uploads.js";
+import { KuloUploadStore, MAX_MESSAGE_UPLOAD_BYTES, MAX_UPLOAD_BYTES } from "./uploads.js";
 
 export interface MediaCapabilities {
   resolve(id: string | undefined, kind: MediaKind, format?: MediaOutputFormat, request?: Partial<MediaJobRequest>): Promise<{ capability: CapabilityRecord; connection: MediaConnectionView; selectionReason?: string }>;
@@ -29,7 +29,6 @@ export interface MediaCapabilities {
 
 export interface MediaJobsOptions {
   harness: Harness; capabilities: MediaCapabilities; uploads: KuloUploadStore;
-  browser: (envId: string, request: BrowserRequest) => Promise<BrowserResult>;
   validateSource?: (source: MediaJobSource, job?: MediaJob) => void | Promise<void>;
   validateInput?: (assetId: string, source: MediaJobSource) => void | Promise<void>;
   onChanged?: () => void | Promise<void>; onCreated?: (job: MediaJob) => void | Promise<void>;
@@ -64,10 +63,6 @@ const ctx = BACKGROUND_CONTEXT;
 const own = <T>(rec: Readonly<Record<string, T>> | undefined, key: string): T | undefined => (rec && Object.hasOwn(rec, key) ? rec[key] : undefined);
 const ACTIVE = new Set<MediaJob["status"]>(["queued", "submitting", "running", "collecting"]);
 const SETTLED = new Set<MediaJob["status"]>(["failed", "stopped", "needs_user", "needs_reconciliation"]);
-const FLOW_DEFAULTS = new Set(["auto", "default", "flow", "flowauto", "flowdefault", "默认", "网页默认", "flow默认", "flow网页默认"]);
-const FLOW_MISSING = "原 Flow 浏览器连接已移除，请通过右侧对话恢复原设备和会话后，继续取回本作业。";
-const FLOW_CHANGED = "Flow 浏览器连接已改变，请恢复原设备和会话后继续取回本作业。";
-const flowLabel = (v: string) => v.toLowerCase().replace(/[\s-]+/g, "");
 const intIn = (v: unknown, min: number, max: number) => Number.isInteger(v) && (v as number) >= min && (v as number) <= max;
 const strMax = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max;
 
@@ -98,7 +93,7 @@ const safeError = (err: unknown) =>
   err instanceof MediaAdapterError || err instanceof MediaJobError || err instanceof CapabilityError ? err.message : "媒体执行失败，请检查连接后继续原作业。";
 const sameConn = (a: MediaConnectionView, b: MediaConnectionView) =>
   a.id === b.id && a.adapter === b.adapter && a.baseUrl === b.baseUrl && a.origin === b.origin &&
-  a.browserEnvId === b.browserEnvId && a.profileRef === b.profileRef && JSON.stringify(a.customAdapter ?? null) === JSON.stringify(b.customAdapter ?? null);
+  JSON.stringify(a.customAdapter ?? null) === JSON.stringify(b.customAdapter ?? null);
 const sameTicket = (a: MediaJobSource, b: MediaJobSource) =>
   a.ticketId === b.ticketId && a.topicId === b.topicId && a.projectId === b.projectId && a.envId === b.envId;
 
@@ -142,11 +137,7 @@ export class KuloMediaJobs {
     return res;
   }
 
-  #flow(conn: MediaConnectionView, jobId: string, action: BrowserRequest["action"], extra: Record<string, unknown> = {}) {
-    return this.#o.browser(conn.browserEnvId!, { action, profileRef: conn.profileRef!, jobId, ...extra } as BrowserRequest);
-  }
-
-  async #loadConn(job: StoredMediaJob, missingMsg = FLOW_MISSING, changedMsg = FLOW_CHANGED): Promise<MediaConnectionView> {
+  async #loadConn(job: StoredMediaJob, missingMsg = "原图像接口已移除。", changedMsg = "原图像接口已改变，请恢复原配置后继续取回作业。"): Promise<MediaConnectionView> {
     let conn: MediaConnectionView;
     try { conn = await this.#o.capabilities.connection(job.connectionId); }
     catch (err) {
@@ -235,7 +226,7 @@ export class KuloMediaJobs {
           throw new MediaJobError(400, parameters.quality && !profile.qualities?.includes(parameters.quality) ? "invalid_quality" : "invalid_image_parameters", cause instanceof Error ? cause.message : "图像参数无效。");
         }
       }
-      for (const id of req.inputAssetIds ?? []) await this.#input(id, req.source, connection.adapter === "flow-browser");
+      for (const id of req.inputAssetIds ?? []) await this.#input(id, req.source);
       const now = Date.now();
       const record: StoredMediaJob = compact({
         id: `media_${randomUUID().replaceAll("-", "")}`, operationId: req.operationId, capabilityId: capability.id,
@@ -262,7 +253,7 @@ export class KuloMediaJobs {
   #validateRequest(req: MediaJobRequest): void {
     const fmt = req.format ?? req.parameters?.format;
     const okBase = strMax(req.operationId, 180) && !/[\x00-\x1f\x7f]/.test(req.operationId) && strMax(req.prompt, 32_000) &&
-      (req.kind === "image" || req.kind === "video") && req.source && Number.isSafeInteger(req.source.conversationId) &&
+      req.kind === "image" && req.source && Number.isSafeInteger(req.source.conversationId) &&
       req.source.conversationId >= 1 && typeof req.source.topicId === "string" && req.source.topicId.length > 0 && req.source.topicId.length <= 180;
     check(okBase, 400, "invalid_media_request", "生成请求缺少有效意图、内容或来源。");
     check(req.inputAssetIds === undefined || (Array.isArray(req.inputAssetIds) && req.inputAssetIds.length <= 16 &&
@@ -276,26 +267,23 @@ export class KuloMediaJobs {
       (req.preference === undefined || ["balanced", "speed", "quality", "cost"].includes(req.preference)), 400, "invalid_media_intent", "图像用途或偏好无效。");
     check(req.parameters === undefined || (req.parameters && typeof req.parameters === "object" && !Array.isArray(req.parameters) && JSON.stringify(req.parameters).length <= 16_000),
       400, "invalid_media_parameters", "图像参数无效或过长。");
-    check(req.kind !== "video" || (req.aspectRatio === undefined && req.quality === undefined && req.parameters === undefined && req.intent === undefined && req.preference === undefined),
-      400, "media_video_parameters_unsupported", "当前 Flow 视频生成仅支持网页默认画幅和质量，尚未提交。");
-    check(req.durationSeconds === undefined || (req.kind === "video" && intIn(req.durationSeconds, 1, 60)),
-      400, "invalid_media_duration", "视频时长必须为 1 到 60 秒，并符合当前网页模型的限制。");
+    check(req.durationSeconds === undefined, 400, "invalid_media_duration", "图像生成不使用视频时长参数。");
   }
 
-  async #input(id: string, source: MediaJobSource, allowVideo = false): Promise<MediaInput> {
+  async #input(id: string, source: MediaJobSource): Promise<MediaInput> {
     await this.#o.validateInput?.(id, source);
     const loaded = this.#o.uploads.getUpload(id);
     const scopes = new Set([`conversation:${source.conversationId}`, `topic:${source.topicId}`, ...(source.ticketId ? [`ticket:${source.ticketId}`] : [])]);
     check(loaded && !loaded.record.internalOnly && (this.#o.validateInput || this.#o.uploads.canReadUpload(id, `agent:${source.conversationId}`, (s) => scopes.has(s))),
       403, "media_reference_forbidden", "没有权限读取此参考资源。");
-    check(loaded.record.kind === "image" || (allowVideo && loaded.record.kind === "video"), 400, "media_reference_type", "参考资源需要可用图片或此能力支持的视频。");
+    check(loaded.record.kind === "image", 400, "media_reference_type", "参考资源需要可用图片。");
     return { id, name: loaded.record.name, mimeType: loaded.record.mimeType, bytes: this.#o.uploads.readUploadBytes(loaded) };
   }
 
   async resume(id: string, currentSource?: MediaJobSource): Promise<MediaJob> {
     const job = await this.#stored(id);
     check(job.status !== "stopped" && job.status !== "failed", 409, "media_job_terminal", "该作业已停止或失败；再次生成需明确创建新意图。");
-    check(job.status !== "needs_reconciliation" || job.adapter === "flow-browser" || (job.adapter === "custom-image" && job.remoteId && job.connection.customAdapter?.poll),
+    check(job.status !== "needs_reconciliation" || (job.adapter === "custom-image" && job.remoteId && job.connection.customAdapter?.poll),
       409, "media_submission_unknown", "原图片提交结果尚未确认，不能自动重新生成。");
     const source = currentSource ? clone(currentSource) : undefined;
     if (source) {
@@ -336,7 +324,6 @@ export class KuloMediaJobs {
     clearTimeout(this.#timers.get(id));
     this.#timers.delete(id);
     this.#controllers.get(id)?.abort();
-    if (job.adapter === "flow-browser" && job.connection.browserEnvId && job.connection.profileRef) await this.#flow(job.connection, id, "stop").catch(() => {});
     await this.#notifySettled(await this.#stored(id));
     return this.get(id);
   }
@@ -439,54 +426,15 @@ export class KuloMediaJobs {
     const inputs: MediaInput[] = [];
     let total = 0;
     for (const id of job.inputAssetIds) {
-      const asset = await this.#input(id, job.source, job.adapter === "flow-browser");
+      const asset = await this.#input(id, job.source);
       check((total += asset.bytes.length) <= MAX_MESSAGE_UPLOAD_BYTES, 400, "media_references_too_large", "参考素材总大小超过限制。");
       inputs.push(asset);
-    }
-    if (job.adapter === "flow-browser") {
-      check(connection.browserEnvId && connection.profileRef, 409, "media_browser_missing", "Flow 浏览器连接尚未完成。");
-      for (const a of inputs) {
-        for (let off = 0; off < a.bytes.length; off += 256 * 1024) {
-          const chunk = a.bytes.subarray(off, Math.min(off + 256 * 1024, a.bytes.length));
-          await this.#flow(connection, job.id, "upload", { assetId: a.id, name: a.name, mimeType: a.mimeType, data: chunk.toString("base64"), offset: off, final: off + chunk.length === a.bytes.length });
-        }
-      }
-      if (await this.#isStopped(job.id)) return;
-      const intent = { prompt: job.prompt, modelId: job.modelId, durationSeconds: job.durationSeconds, referenceIds: job.inputAssetIds };
-      let prepared: BrowserResult;
-      try { prepared = await this.#flow(connection, job.id, "prepare", intent); }
-      catch { throw new MediaJobError(409, "media_browser_prepare_failed", "Flow 准备中断，尚未批准生成；处理后可继续原作业。"); }
-      const current = await this.#stored(job.id);
-      if (current.status === "stopped" || this.#closed) return;
-      check(prepared.jobId === job.id && prepared.profileRef === connection.profileRef, 409, "media_browser_prepare_mismatch", "Flow 准备结果与原作业或会话不一致，未批准生成。");
-      if (prepared.submitted === true) {
-        await this.#change(job.id, (v) => { if (v.status !== "stopped") v.submitted = true; });
-        throw new MediaAdapterError("submission_unknown", "Flow 准备结果显示作业已提交，请核实原作业，不能再次批准。", true);
-      }
-      this.#validatePrepared(current, prepared);
-      if (!(await this.#claimSubmission(current)) || signal.aborted || this.#closed) return;
-      let result: BrowserResult;
-      try { result = await this.#flow(connection, job.id, "submit", intent); }
-      catch { throw new MediaAdapterError("submission_unknown", "Flow 提交中断，请先核实原作业，不能重复点击生成。", true); }
-      await this.#browserResult(job.id, result, true);
-      return;
     }
     const apiKey = await this.#o.capabilities.apiKey(connection.id, connection.origin);
     const current = await this.#stored(job.id);
     if (current.status === "stopped" || this.#closed || !(await this.#claimSubmission(current))) return;
     if (job.adapter === "custom-image") await this.#runCustom(job, connection, apiKey, { inputs, signal });
     else await this.#storeOutputs(job.id, await generateImage({ job, connection, apiKey, inputs, signal, fetcher: this.#o.fetcher }));
-  }
-
-  #validatePrepared(job: StoredMediaJob, r: BrowserResult): void {
-    const q = r.quote;
-    check(r.status !== "needs_login", 409, "media_browser_login_required", "Flow 需要在浏览器所在设备完成登录，尚未批准生成。");
-    check(r.status === "ready" && r.prepared === true, 409, "media_browser_not_prepared", "Flow 尚未准备好原生生成确认卡；处理后可继续原作业。");
-    check(q && Number.isFinite(q.credits) && q.credits >= 0 && q.credits <= Number.MAX_SAFE_INTEGER && q.outputs === 1 && q.outputs === job.count &&
-      (q.durationSeconds === undefined || intIn(q.durationSeconds, 1, 60)) && (q.modelId === undefined || strMax(q.modelId, 240)),
-      409, "media_browser_invalid_quote", "Flow 原生确认卡未提供有效点数和单个结果，未批准生成。");
-    check(job.durationSeconds === undefined || q.durationSeconds === job.durationSeconds, 409, "media_browser_quote_duration_mismatch", "Flow 原生确认卡无法核对请求的视频时长，未批准生成。");
-    check(FLOW_DEFAULTS.has(flowLabel(job.modelId)) || (q.modelId && flowLabel(q.modelId) === flowLabel(job.modelId)), 409, "media_browser_quote_model_mismatch", "Flow 原生确认卡无法核对请求的模型，未批准生成。");
   }
 
   async #claimSubmission(job: StoredMediaJob): Promise<boolean> {
@@ -512,25 +460,6 @@ export class KuloMediaJobs {
     } catch { this.#later(job.id); }
   }
 
-  async #browserResult(id: string, r: BrowserResult, submitting = false): Promise<void> {
-    if (r.jobId !== undefined && r.jobId !== id) throw new MediaAdapterError("browser_job_mismatch", "浏览器返回了其他作业的结果。", true);
-    await this.#change(id, (job) => {
-      if (job.status === "stopped") return;
-      if (r.profileRef !== job.connection.profileRef) throw new MediaAdapterError("browser_profile_mismatch", "浏览器返回了其他连接的结果。", true);
-      if (r.remoteId) job.remoteId = r.remoteId;
-      if (r.remoteUrl) {
-        const u = new URL(r.remoteUrl);
-        if ((u.origin === "https://labs.google" || u.origin === "https://flow.google.com") && !u.username && !u.password && !u.search && !u.hash) job.remoteUrl = u.toString();
-      }
-      if (r.status === "completed") job.status = "collecting";
-      else if (r.status === "running") { job.status = "running"; delete job.error; }
-      else if (r.status === "needs_login") { job.status = "needs_user"; job.error = "Flow 需要在浏览器所在设备完成登录。"; if (submitting) delete job.submitted; }
-      else if (r.status === "stopped") { job.status = "stopped"; job.error = "浏览器已停止后续处理。"; }
-      else if (r.submitted === false) { job.status = "needs_user"; delete job.submitted; job.error = "Flow 页面需要处理，尚未提交生成；处理后可继续原作业。"; }
-      else { job.status = "needs_reconciliation"; job.error = "Flow 作业结果需要在原浏览器页面核实。"; }
-    });
-  }
-
   async #poll(job: StoredMediaJob, signal?: AbortSignal): Promise<void> {
     if (job.adapter === "custom-image" && job.remoteId && job.connection.customAdapter?.poll) {
       const connection = await this.#loadConn(job, "原图像接口已移除。", "原图像接口已改变，请恢复原配置后继续取回作业。");
@@ -549,15 +478,7 @@ export class KuloMediaJobs {
       }
       return;
     }
-    if (job.adapter !== "flow-browser") throw new MediaAdapterError("submission_unknown", "图片生成状态未知，需要核实原请求。", true);
-    const conn = await this.#loadConn(job);
-    let res: BrowserResult;
-    try { res = await this.#flow(conn, job.id, "poll"); }
-    catch {
-      await this.#change(job.id, (v) => { if (v.status !== "stopped") v.error = "暂时无法查询浏览器，等待设备连接恢复。"; });
-      return;
-    }
-    await this.#browserResult(job.id, res);
+    throw new MediaAdapterError("submission_unknown", "图片生成状态未知，需要核实原请求。", true);
   }
 
   #stagePath(id: string): string {
@@ -572,43 +493,15 @@ export class KuloMediaJobs {
 
   async #collect(job: StoredMediaJob, signal: AbortSignal): Promise<void> {
     const artifacts: Array<{ name: string; mimeType: string; stream: AsyncIterable<Uint8Array> }> = [];
-    if (job.adapter === "flow-browser") {
-      const conn = await this.#loadConn(job);
-      const res = await this.#flow(conn, job.id, "download");
-      const file = res.file;
-      if (res.profileRef !== conn.profileRef || (res.jobId !== undefined && res.jobId !== job.id) || !file ||
-        !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_VIDEO_UPLOAD_BYTES || file.mimeType !== "video/mp4") {
-        throw new MediaAdapterError("invalid_browser_download", "Flow 尚未提供可取回的 MP4 产物。", true);
-      }
-      const readChunk = (offset: number, length: number) => this.#flow(conn, job.id, "read", { offset, length });
-      artifacts.push({
-        name: file.name, mimeType: file.mimeType,
-        stream: (async function* () {
-          for (let offset = 0; offset < file.size;) {
-            check(!signal.aborted, 499, "media_cancelled", "产物取回已停止。");
-            const length = Math.min(256 * 1024, file.size - offset);
-            const next = await readChunk(offset, length);
-            if (next.profileRef !== conn.profileRef || (next.jobId !== undefined && next.jobId !== job.id) || (next.offset !== undefined && next.offset !== offset)) {
-              throw new MediaAdapterError("invalid_browser_download", "浏览器下载位置不匹配。", true);
-            }
-            const bytes = decodeMediaBase64(next.data, length);
-            if (bytes.length > length) throw new MediaAdapterError("invalid_browser_download", "浏览器返回的下载数据超过请求范围。", true);
-            offset += bytes.length;
-            yield bytes;
-          }
-        })(),
-      });
-    } else {
-      if (!job.outputs?.length) throw new MediaAdapterError("missing_receipt", "缺少已生成结果的取回记录，不能重新提交。", true);
-      for (const rec of job.outputs) {
-        const bytes = rec.file && /^\d+\.bin$/.test(rec.file)
-          ? fs.readFileSync(path.join(this.#stageDir(job.id), rec.file))
-          : rec.url && job.connection.origin
-            ? await downloadImageOutput(rec.url, job.connection.origin, signal, this.#o.fetcher, job.connection.customAdapter?.outputOrigins)
-            : (() => { throw new MediaAdapterError("missing_receipt", "已生成结果的取回记录无效。", true); })();
-        if (bytes.length > MAX_UPLOAD_BYTES) throw new MediaAdapterError("result_too_large", "生成图片超过资源大小限制。", true);
-        artifacts.push({ name: rec.name, mimeType: rec.mimeType, stream: (async function* () { yield bytes; })() });
-      }
+    if (!job.outputs?.length) throw new MediaAdapterError("missing_receipt", "缺少已生成结果的取回记录，不能重新提交。", true);
+    for (const rec of job.outputs) {
+      const bytes = rec.file && /^\d+\.bin$/.test(rec.file)
+        ? fs.readFileSync(path.join(this.#stageDir(job.id), rec.file))
+        : rec.url && job.connection.origin
+          ? await downloadImageOutput(rec.url, job.connection.origin, signal, this.#o.fetcher, job.connection.customAdapter?.outputOrigins)
+          : (() => { throw new MediaAdapterError("missing_receipt", "已生成结果的取回记录无效。", true); })();
+      if (bytes.length > MAX_UPLOAD_BYTES) throw new MediaAdapterError("result_too_large", "生成图片超过资源大小限制。", true);
+      artifacts.push({ name: rec.name, mimeType: rec.mimeType, stream: (async function* () { yield bytes; })() });
     }
     const assets: ChatAttachment[] = [];
     const convScope = `conversation:${job.source.conversationId}`;

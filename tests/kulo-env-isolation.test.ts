@@ -189,7 +189,7 @@ describe("Worker Env isolation", () => {
   it.skipIf(!darwin)("loads Node dylibs, enforces sandbox & /var aliases", async () => {
     const S = "private-memory-sentinel";
     const f = envFix();
-    stubEnv({ KULO_HINDSIGHT_ROUTER_API_KEY: "router-canary", KULO_AUTH_TOKEN: "hub-canary", SSH_AUTH_SOCK: "/tmp/k-sock" });
+    stubEnv({ KULO_API_KEY: "router-canary", KULO_AUTH_TOKEN: "hub-canary", SSH_AUTH_SOCK: "/tmp/k-sock" });
     const { env } = await openLocalEnv(f, { scratchDir: f.scratchDir });
     const run = (c: string | readonly string[]) => execRun(env, c);
     const outside = j(f.rootDir, "outside.txt");
@@ -212,7 +212,7 @@ describe("Worker Env isolation", () => {
     is(await rOk(env, "priv-link"), false);
     const [cat, envOut, psOut] = [await run(["/bin/cat", f.secretPath]), await run(["/usr/bin/env"]), await run(["/bin/ps", "-p", String(process.pid)])];
     eq([cat.result.ok && cat.exitCode !== 0, cat.output.includes(S), envOut.exitCode, psOut.exitCode !== 0, psOut.output.includes("router-canary")], [true, false, 0, true, false]);
-    expect(envOut.output).not.toMatch(/router-canary|hub-canary|SSH_AUTH_SOCK|KULO_HINDSIGHT|KULO_AUTH_TOKEN/);
+    expect(envOut.output).not.toMatch(/router-canary|hub-canary|SSH_AUTH_SOCK|KULO_API_KEY|KULO_AUTH_TOKEN/);
     is(await wOk(env, j(f.scratchDir, "notes.txt"), "scratch"), true);
     const f2 = envFix();
     const toAlias = (p: string) => p.replace(/^\/private\/var\//, "/var/");
@@ -952,7 +952,6 @@ describe("project grants, daemon & native Env", () => {
     await runSeq([
       () => mgr.listProjectDirectories(PH), () => mgrAuth(mgr, PH, "p", "/p"),
       () => mgr.revokeProjectDirectory(PH, "p"), () => wRel(mgr, PH, "/p"),
-      () => mgr.requestBrowser(PH, { action: "check", profileRef: "p1" }),
     ], (fn) => rej(fn(), NO_PI));
     eq(c1.messages.map((m) => m.type), ["hub.registered", "hub.ping"]);
     const f1Closed = closedCode(c1.ws);

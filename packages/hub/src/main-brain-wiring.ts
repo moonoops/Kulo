@@ -8,7 +8,7 @@ import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
 import {
   AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, isExactModelId, redactSensitiveText,
   type AgentCapabilityHints, type AgentTaskKind, type DispatchTargetScope, type ExternalAgentInputAttachment,
-  type ExternalAgentKind, type ExternalWorkspaceMode, type HindsightMemoryConfig, type MainBrainMcpToolName,
+  type ExternalAgentKind, type ExternalWorkspaceMode, type MainBrainMcpToolName,
   type MainBrainPosture, type TicketCardView, type TicketRecord,
 } from "@kulo/protocol";
 import { canonicalFingerprint } from "./capability-helpers.js";
@@ -455,7 +455,6 @@ export function createMainBrainWiring(d: {
   harness: Harness; envManager: EnvManager; getSettings: () => MainBrainSettingsSlice; getIdentityDir: () => string;
   ambientModel: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
   memory: {
-    getEffectiveConfig: () => HindsightMemoryConfig;
     builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">
       & Partial<Pick<BuiltinMemoryService, "setExternalBusyCheck" | "history">>;
     getForgottenTerms: (projectId?: string, source?: "relationship") => Promise<ForgottenTermEntry[]>;
@@ -482,7 +481,7 @@ export function createMainBrainWiring(d: {
   onLiveChange: (topicId: string, convId: number) => void; redact: (t: string) => string;
 }): MainBrainWiring {
   const recall = createMainBrainAutoRecall({
-    harness: d.harness, builtinMemory: d.memory.builtinMemory, getEffectiveConfig: d.memory.getEffectiveConfig, redact: d.redact,
+    harness: d.harness, builtinMemory: d.memory.builtinMemory, redact: d.redact,
   });
   const runner = new MainBrainAcpRunner({
     ...d,
@@ -505,8 +504,8 @@ export function createMainBrainWiring(d: {
   });
   d.memory.builtinMemory.setExternalBusyCheck?.((cid) => runner.isBusy(cid));
   const memoryBridge = createMainBrainMemoryBridge({
-    harness: d.harness, getEffectiveConfig: d.memory.getEffectiveConfig, builtinMemory: d.memory.builtinMemory,
-    getForgottenTerms: d.memory.getForgottenTerms, history: d.history, authorizedHistory: d.memory.builtinMemory.history,
+    harness: d.harness, builtinMemory: d.memory.builtinMemory,
+    history: d.history, authorizedHistory: d.memory.builtinMemory.history,
   });
 
   d.envManager.setMainBrainToolHandler(createMainBrainMcpDispatcher({

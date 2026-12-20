@@ -4,7 +4,7 @@ import { ROOT_CONVERSATION_ID, defineDoc, type Harness, type JsonObject, type Tx
 import * as P from "@kulo/protocol";
 import { compact } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
-import { isSafeMemoryText } from "./hindsight.js";
+import { isSafeMemoryText } from "./memory-helpers.js";
 import { matchesForgottenTerm, type ForgottenTermEntry } from "./personality.js";
 import type { KuloProjectsState } from "./projects.js";
 import { isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";

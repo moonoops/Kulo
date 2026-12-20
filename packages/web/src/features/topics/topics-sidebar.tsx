@@ -11,6 +11,7 @@ import { SettingsNavigation } from "../settings/settings-navigation";
 import { modulePage, SETTINGS_PAGES, type SettingsPage } from "../settings/settings-pages";
 import { hasSidebarVoiceCall } from "../voice/voice-call-panel";
 import { useVoiceWorkspace } from "../voice/voice-context";
+import { PersonalBotSidebarList } from "../personal-bots/personal-bot-sidebar-list";
 import { AgentTerminal } from "./agent-terminal";
 import type { AgentTerminalEntry } from "./agent-terminal-state";
 import { ConversationModelSettings } from "./conversation-model-settings";
@@ -29,6 +30,9 @@ export interface TopicsSidebarProps extends SidebarSharedProps {
   onDeleteTopic: (topicId: string, stopTasks?: boolean) => Promise<void>;
   searchFocusRequest: number; searchQuery: string; onSearchQueryChange: (q: string) => void;
   onSearchConversations?: () => void; messagesCount: number;
+  personalBots?: readonly P.PersonalBridgeAccountView[];
+  activePersonalBotId?: string | null;
+  onSelectPersonalBot?: (accountId: string) => void;
 }
 
 export function TopicsSidebar(p: TopicsSidebarProps) {
@@ -156,7 +160,7 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
         </Tabs.ListContainer>
         <Tabs.Panel id="topics" className="mt-0 flex min-h-0 flex-1 flex-col gap-2 p-0">
           <nav className="kulo-navigation-list scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto" aria-label={t("话题列表", "Topics")}>
-            {topicRows(list, notices, act, ptid ? "" : tid, { onSelect: onSel, onPatch, onRequestDelete: onReqDel })}
+            {topicRows(list, notices, act, ptid || p.activePersonalBotId ? "" : tid, { onSelect: onSel, onPatch, onRequestDelete: onReqDel })}
             {!list.length && <p className="px-2 py-6 text-center text-sm text-muted">{q ? t("没有匹配的话题", "No matching topics") : t("暂无话题", "No topics yet")}</p>}
           </nav>
           <Button variant="ghost" size="sm" className="kulo-navigation-footer-action w-full shrink-0 justify-start gap-2 px-3" onPress={() => selectPage("archives")}>
@@ -206,8 +210,15 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
       {(!inSet || hasSidebarVoiceCall(voice?.call.call)) && (
         <div className="shrink-0">
           <AgentTerminal agentName={p.agentName} connected={conn} entries={p.terminalEntries} live={p.agentLive} activityScope={tid} tickets={tickets}
-            mainChatSelected={!inSet && !ptid && !!curTopic?.master} onAgentClick={p.onAgentClick} onOpenCallTopic={p.onSelectTopic} onCallClosed={onCallClosed} />
+            mainChatSelected={!inSet && !ptid && !p.activePersonalBotId && !!curTopic?.master} onAgentClick={p.onAgentClick} onOpenCallTopic={p.onSelectTopic} onCallClosed={onCallClosed} />
         </div>
+      )}
+      {!inSet && p.personalBots && p.personalBots.length > 0 && p.onSelectPersonalBot && (
+        <PersonalBotSidebarList
+          bots={p.personalBots}
+          selectedBotId={ptid ? null : (p.activePersonalBotId ?? null)}
+          onSelectBot={p.onSelectPersonalBot}
+        />
       )}
       {inSet ? settingsNav : mainNav}
       <DeleteConfirmDialog open={!!delTgt} title={t("删除会话？", "Delete conversation?")} stop={stop}

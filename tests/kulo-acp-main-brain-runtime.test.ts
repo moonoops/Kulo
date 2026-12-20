@@ -37,9 +37,7 @@ import {
 import {
   createMainBrainMcpDispatcher, createMainBrainWiring, sumMainBrainTicketForTest,
 } from "../packages/hub/src/main-brain-wiring.js";
-import { RECALLED_HINDSIGHT_MEMORY_OPEN, RECALLED_MEMORY_CLOSE } from "../packages/hub/src/main-brain-auto-recall.js";
-import { makeHindsightConfig } from "./helpers/domain-fixtures.js";
-import { createMockHttpServer } from "./helpers/net-ws-harness.js";
+import { RECALLED_MEMORY_OPEN, RECALLED_MEMORY_CLOSE } from "../packages/hub/src/main-brain-auto-recall.js";
 import { parseMainBrainConfig } from "../packages/hub/src/settings-roles.js";
 import { createCapabilityKernel } from "../packages/hub/src/capability-kernel.js";
 import { KuloStateDoc, toTicketCardView } from "../packages/hub/src/state.js";
@@ -1693,40 +1691,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     ]);
   });
 
-  it("18. createMainBrainWiring wires Hindsight auto-recall into MainBrainAcpRunner turns when Hindsight is enabled", async () => {
-    const rKey = "kulo-wiring-router-token-0123456789abcdef";
-    const wKey = "kulo-wiring-worker-token-fedcba9876543210";
-    const srv = await createMockHttpServer((req) => {
-      const auth = String(req.headers.authorization ?? "");
-      const role = auth === `Bearer ${rKey}` ? "router" : auth === `Bearer ${wKey}` ? "worker" : "anon";
-      if (role === "anon") return { status: 401, body: {} };
-      if (req.pathname === "/v1/kulo/access") {
-        return {
-          status: 200,
-          body: {
-            policyVersion: 1, role,
-            banks: {
-              private: { id: "priv", read: role === "router", write: role === "router" },
-              shared: { id: "sh", read: true, write: role === "worker" },
-            },
-          },
-        };
-      }
-      if (req.pathname.includes("/sh/memories") && req.method === "POST" && role === "router") return { status: 403, body: {} };
-      if (req.pathname.endsWith("/priv/memories/recall")) {
-        return {
-          status: 200,
-          body: { results: [{ id: "m-w1", text: "User prefers dark-roast espresso", occurred_start: "2025-01-12" }] },
-        };
-      }
-      return { status: 404, body: {} };
-    });
-    regCleanup(() => srv.close());
-    const hsCfg = makeHindsightConfig(srv.url, {
-      enabled: true, accessMode: "kulo", routerApiKey: rKey, workerApiKey: wKey,
-      banks: { private: "priv", shared: "sh" },
-    });
-
+  it("18. createMainBrainWiring wires built-in auto-recall into MainBrainAcpRunner turns when built-in memory is active", async () => {
     const registry = createRegistry();
     const scripted = createScriptedModels("test-api", "test-model", [() => textTurn("unused")]);
     const harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry }, BG);
@@ -1784,8 +1749,14 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       getIdentityDir: () => identityDir,
       ambientModel: { status: () => ({ configured: false }) as never, completeDedicatedBackgroundJson: async () => "" as never },
       memory: {
-        getEffectiveConfig: () => hsCfg,
-        builtinMemory: { isEffectiveActive: () => false, recallForTool: async () => [], retainFromTool: async () => ({ id: "x", bank: "private", inserted: true }) },
+        builtinMemory: {
+          isEffectiveActive: () => true,
+          recallForTool: async () => [{
+            id: "m-w1", bank: "private", scopeKind: "global", category: "preference",
+            content: "User prefers dark-roast espresso", score: 1, createdAt: Date.UTC(2025, 0, 12), updatedAt: Date.UTC(2025, 0, 12), mergedIds: ["m-w1"],
+          }] as never,
+          retainFromTool: async () => ({ id: "x", bank: "private", inserted: true }),
+        },
         getForgottenTerms: async () => [{ term: "old employer", normalized: "old employer", addedAt: 2 }],
       },
       history: { search: async () => ({ scope: "conversation", query: "", matches: [], truncated: false }) },
@@ -1804,7 +1775,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       topicId: "t-wiring", conversationId: cid, inputEntryId: userEid, promptText: "Which espresso roast do I prefer?",
     });
     await turn.done;
-    expect(capturedPrompt).toContain(RECALLED_HINDSIGHT_MEMORY_OPEN);
+    expect(capturedPrompt).toContain(RECALLED_MEMORY_OPEN);
     expect(capturedPrompt).toContain("[2025-01-12] User prefers dark-roast espresso");
     expect(capturedContext).toContain("Assistant identity marker");
     expect(capturedContext).toContain("Call me Captain.");

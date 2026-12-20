@@ -15,9 +15,10 @@ import { getFrozenTargetUnavailableReason, type ModalFooterComposerTarget, type 
 import { blockerDraftKey, newDeliveryId, type ChatViewItem, type PendingSubmissionBackup } from "../chat/reliable-outbox";
 import { ComputerPreviewClient, EMPTY_PREVIEW_STATE, type PreviewSocket } from "../computer-preview/preview-client";
 import { unfinishedTicket, type ProjectNavigationRequest } from "../projects/project-model";
-import { hasToolOptions, isAddImagePrompt, isImageRoutingPrompt, type CapabilityView, type ImageAssistantRequest } from "../settings/capability-views";
+import { isAddImagePrompt, isImageRoutingPrompt, type CapabilityView, type ImageAssistantRequest } from "../settings/capability-views";
 import type { ConnectionPrepare } from "../settings/connections-module";
 import { syncPresentationLanguage } from "../settings/language-sync";
+import type { ModelsTab } from "../settings/models-module";
 import type { SettingsAssistantEntryIntent } from "../settings/settings-assistant-actions";
 import { acceptSettingsSnapshot, SETTINGS_MODULES, type SettingsModuleId } from "../settings/settings-helpers";
 import { isCollection, modulePage, SETTINGS_PAGES, settingsLink, type SettingsPage } from "../settings/settings-pages";
@@ -47,18 +48,11 @@ export interface ShellNavState {
 export const focusRef = (ref: RefObject<HTMLTextAreaElement | null>, preventScroll = false) =>
   void requestAnimationFrame(() => ref.current?.focus(preventScroll ? { preventScroll: true } : undefined));
 
-function toolView(page: SettingsPage, previous: CapabilityView): CapabilityView {
-  if (page === "skills") return "skills";
-  if (previous === "skills" || (page === "toolOptions" && !hasToolOptions(previous))) return "image";
-  return previous;
-}
-
 interface SettingsNav {
-  module: SettingsModuleId; page: SettingsPage; capView: CapabilityView; voiceReq: boolean;
+  module: SettingsModuleId; page: SettingsPage; capView: CapabilityView; modelsTab: ModelsTab; voiceReq: boolean;
   target?: SettingsAssistantContext["target"]; intent: SettingsAssistantEntryIntent | null;
   perm: SystemPermissionEntry | null; imgReq?: ImageAssistantRequest; focusSeq: number; epoch: number; prep: boolean;
 }
-const MEM_INTENTS = new Set(["deploy", "configure", "uninstall"]);
 const PERMS = new Set(["microphone", "accessibility", "screen"]);
 const activeOutbox = (s: string) => s === "queued" || s === "sending";
 const fallbackDetail = (c: TicketCardView): TicketDetailSnapshot => ({
@@ -73,7 +67,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   const [railWidth, setRailWidth] = useState<number | null>(readSettingsRailWidth);
   const home = useHomeCollections(connected);
   const taskRefresh = useMemo(() => ({}), [hub.tickets, hub.assistantItems, hub.projects, hub.topics, hub.capabilitiesUpdateVersion, settings?.globalRevision]);
-  const [nav, setNav] = useState<SettingsNav>({ module: "appearance", page: "appearance", capView: "image", voiceReq: false, intent: null, perm: null, focusSeq: 0, epoch: 0, prep: false });
+  const [nav, setNav] = useState<SettingsNav>({ module: "appearance", page: "appearance", capView: "image", modelsTab: "external-agents", voiceReq: false, intent: null, perm: null, focusSeq: 0, epoch: 0, prep: false });
 
   const patchNav = useCallback((p: Partial<SettingsNav>) => setNav((c) => ({ ...c, ...p })), []);
   const navGuard = useSettingsNavigation(dirty, mode);
@@ -91,13 +85,14 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     setRightCollapsed(false);
     if (sizeClass !== "expanded") setSheet("right");
   };
-  const enterTarget = (module: SettingsModuleId, opts?: { page?: SettingsPage; voice?: boolean; intent?: SettingsAssistantEntryIntent | null; perm?: SystemPermissionEntry; capView?: CapabilityView }) => {
+  const enterTarget = (module: SettingsModuleId, opts?: { page?: SettingsPage; voice?: boolean; intent?: SettingsAssistantEntryIntent | null; perm?: SystemPermissionEntry; capView?: CapabilityView; modelsTab?: ModelsTab }) => {
     const page = opts?.page ?? modulePage(module, opts?.intent?.intent);
     if (isCollection(page)) return home.openCollection(page);
     resetShell(true);
     setNav((c) => ({
       ...c, page, module: SETTINGS_PAGES[page][1], epoch: dirty ? c.epoch + 1 : c.epoch, voiceReq: Boolean(opts?.voice), target: undefined,
-      capView: opts?.capView ?? toolView(page, c.capView),
+      capView: opts?.capView ?? c.capView,
+      modelsTab: opts?.modelsTab ?? c.modelsTab,
       intent: opts?.intent ?? null,
       ...(opts?.perm ? { perm: opts.perm } : {}),
     }));
@@ -129,16 +124,13 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     (e as BeforeUnloadEvent).returnValue = "";
   }]])), [mode]);
   useEffect(() => listenAll([
-    [window, "kulo:memory-service-intent", (e) => void (MEM_INTENTS.has((e as CustomEvent<string>).detail) && rt.current.revealAsst())],
-    [window, "kulo:memory-assistant-prefill", () => rt.current.revealAsst()],
-    [window, "kulo:memory-connection-focus", () => void (rt.current.sizeClass !== "expanded" && setSheet(undefined))],
     [window, "kulo:system-permission-help", (e) => {
       const d = (e as CustomEvent).detail as Partial<SystemPermissionEntry> | null;
       if (!d || typeof d !== "object" || !PERMS.has(d.kind ?? "")) return;
       if (d.envId !== undefined && (typeof d.envId !== "string" || !d.envId || d.envId.length > 256)) return;
       rt.current.runGuarded(() => rt.current.enterTarget("permissions", { intent: null, perm: { id: crypto.randomUUID(), kind: d.kind!, ...(d.envId ? { envId: d.envId } : {}) } }));
     }],
-  ]), [setSheet]);
+  ]), []);
   useEffect(() => {
     if (!connected || !settings) return;
     const hubLang = settings.blocks.presentation.value.language;
@@ -212,7 +204,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   };
 
   const enter = (module?: SettingsModuleId) => transitionSettingsLayout("enter", () => {
-    if (typeof module === "string") enterTarget(module, { page: module === "models" ? "api" : modulePage(module) });
+    if (typeof module === "string") enterTarget(module, { page: modulePage(module), ...(module === "models" ? { modelsTab: "api" as const } : {}) });
     else resetShell(true);
   });
   const exit = () => runGuarded(() => transitionSettingsLayout("exit", () => resetShell(false)));
@@ -236,11 +228,11 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     firstChat: needsChatSetup ? { settings, clientId: asstCtrl.clientId, onSettingsUpdated: acceptSettings, onOpenSettings: enter } : undefined,
     openModels: () => {
       sh.setActionError(null);
-      selectPage("defaultAI");
+      runGuarded(() => enterTarget("models", { page: "models", modelsTab: "api" }));
     },
-    openVoice: () => runGuarded(() => enterTarget("capabilities", { voice: true, capView: "voice", page: "toolOptions" })),
+    openVoice: () => runGuarded(() => enterTarget("capabilities", { voice: true, capView: "voice", page: "capabilities" })),
     boardProps: {
-      ...common, page: nav.page, onSelectSettingsPage: selectPage, projectAccess: hub.projects, voiceSettingsRequested: nav.voiceReq,
+      ...common, page: nav.page, onSelectSettingsPage: selectPage, modelsTab: nav.modelsTab, onModelsTabChange: (modelsTab: ModelsTab) => patchNav({ modelsTab }), voiceSettingsRequested: nav.voiceReq,
       scheduledTaskActions: {
         canQueue: hub.outboxReady,
         stop: (ticketId: string) => sendWsWithAck({ type: "schedule.stop", ticketId }).then(() => undefined),
@@ -253,9 +245,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
       permissionEntry: nav.perm, onPermissionEntryHandled: clearNav("perm", null), clientId: asstCtrl.clientId,
       capabilities: caps.snapshot, capabilitiesLoading: caps.loading, capabilitiesError: caps.error, capabilityTarget: nav.target,
       capabilityRequestsDisabled: sa.live.busy || asstCtrl.sending || asstCtrl.unconfirmedSend || !hub.settingsAssistantLoaded,
-      onCapabilityViewChange: (capView: CapabilityView) => patchNav({
-        capView, page: capView === "skills" ? "skills" : nav.page === "toolOptions" && hasToolOptions(capView) ? "toolOptions" : "capabilities",
-      }),
+      onCapabilityViewChange: (capView: CapabilityView) => patchNav({ capView }),
       onCapabilityRequest: reqCapAsst, onCapabilitiesRefresh: caps.refresh,
       connectionsLoading: conns.loading, connectionsError: conns.error, assistantWorkspace: asstWs.snapshot,
       onAssistantWorkspaceUpdated: asstWs.setSnapshot, assistantBusy: sa.live.busy, onNavigateSettings: onNavAsst,
@@ -376,7 +366,7 @@ export function useTicketProjection(
     onStop: (ticketId: string, reason?: string) => sendWsWithAck({ type: "ticket.stop", ticketId, reason: reason?.trim() || "手动停止" }).then(() => undefined),
     onResumeOverride: (ticketId: string, body: Parameters<typeof kuloRest.resumeTicketOverride>[1]) => kuloRest.resumeTicketOverride(ticketId, body).then(() => undefined),
   };
-  const errMatch = hub.inspectError?.ticketId === pid;
+  const errMatch = Boolean(pid && hub.inspectError?.ticketId === pid);
   const showProject = (projectId: string) => {
     setProjectNav((c) => ({ projectId, sequence: (c?.sequence ?? 0) + 1 }));
     if (sh.sizeClass === "compact") sh.setSheet("left");

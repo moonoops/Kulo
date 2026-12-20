@@ -459,6 +459,7 @@ describe("signed route updates and live standalone computer subscriptions", () =
     hubs: [{ nodeId: "primary", name: "Primary", role: "primary", priority: 0, online: true, ...(spki && { spkiSHA256: spki }), urls: endpoints.map((e) => e.origin), endpoints }],
   });
 
+  const ORIG_KULO_ENV_AGENT = envAgent.KuloEnvAgent;
   let f: SharedHub;
   beforeAll(async () => { f = await bootSharedHub([comp, legacy, revokable], { observeEndpoints: true, observeWaits: true }); });
   beforeEach(() => { f.publish([f.defaultCand], origPin); });
@@ -469,13 +470,12 @@ describe("signed route updates and live standalone computer subscriptions", () =
     const file = path.join(pDir, "cluster-peer.json");
     const cfg: DevicePeerConfig = { version: 1, hubId: pushHubId, deviceId: comp.id, name: comp.name, rootDir: pDir, envToken: comp.envToken, clientToken: comp.clientToken, hubUrl: active.origin, cluster: topo(origPin), hubSpkiSHA256: origPin, hubEndpoints: [relay], ...init };
     peerConfig.savePeerConfig(cfg, file);
-    const Orig = envAgent.KuloEnvAgent;
     let reg!: envAgent.KuloEnvAgentOptions;
     const reqs: Array<{ origin: string; path: string; pin?: string }> = [];
     const spies = [
       vi.spyOn(envAgent, "KuloEnvAgent").mockImplementation(function (o) {
         reg = o;
-        const a = new Orig(o);
+        const a = new ORIG_KULO_ENV_AGENT(o);
         vi.spyOn(a, "registered", "get").mockReturnValue(true);
         vi.spyOn(a, "start").mockImplementation(async () => { o.onHubRegistration?.({ hubId: pushHubId }); });
         vi.spyOn(a, "reconnectTransport").mockImplementation(() => {});

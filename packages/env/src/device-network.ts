@@ -102,7 +102,7 @@ export function parseLinuxNetworkInterfaces(out: string): DeviceNetworkInterface
   return recs.map((e) => ({
     name: e.ifname, active: up(e),
     lan: phys(e) && !e.flags?.includes("POINTOPOINT") &&
-      (kind(e) !== "bridge" || recs.some((m) => (m.master === e.ifname || m.master === e.ifindex) && phys(m) && up(m) && kind(m) !== "bridge")),
+      (kind(e) !== "bridge" || recs.some((m) => (m.master === e.ifname || (e.ifindex !== undefined && m.master === e.ifindex)) && phys(m) && up(m) && kind(m) !== "bridge")),
     addresses: (e.addr_info ?? []).map((a) => ({
       address: a.local, prefixLength: a.prefixlen, temporary: a.temporary || a.flags?.includes("temporary"),
       unusable: a.deprecated || a.tentative || a.dadfailed || a.preferred_life_time === 0 || a.flags?.some((f) => ["deprecated", "tentative", "dadfailed"].includes(f)),

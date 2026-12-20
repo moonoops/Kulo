@@ -1,11 +1,10 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ContextView, Conversation, Harness } from "@earendil-works/pi-durable";
-import { isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText, type HindsightMemoryConfig } from "@kulo/protocol";
+import { isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText } from "@kulo/protocol";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
 import { MemoryContextRevocationEntry, isMemoryContextMessageText, privateEntryIds, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
 import { asRecord, compact } from "./core/validation.js";
 import { historyRevocations, type RevocationMask } from "./history-revocations.js";
-import { executeHindsightTool } from "./hindsight.js";
 import { buildVoiceCallInstructions } from "./prompts/surfaces.js";
 import { isContextSyncEntry, isContextSyncMessageText } from "./task-boards.js";
 import { WorkerRecoveryEntry, isInternalCoordinatorInputEntry, isLegacyInternalUserEntry, isRecoveryInputBoundary, type KuloDurableState } from "./state.js";
@@ -88,12 +87,12 @@ function limitHistory(hist: HistMsg[], redact: (s: string) => string) {
 }
 
 export async function createVoiceContext(opts: {
-  conversation: Conversation; harness: Harness; state: Readonly<KuloDurableState> | undefined; memory: HindsightMemoryConfig;
+  conversation: Conversation; harness: Harness; state: Readonly<KuloDurableState> | undefined;
   builtinMemoryRecall?: (input: { conversationId: number; projectId?: string; query: string }, ctx: Context) => Promise<{ privateText: string; sharedText: string }>;
   agentName: string; redact: (text: string) => string;
   projectScope?: string | null; resumeCallId?: string;
 }, ctx: Context) {
-  const { conversation: conv, harness, memory, redact } = opts;
+  const { conversation: conv, harness, redact } = opts;
   const [agent, view] = await Promise.all([conv.agent(ctx), conv.context(ctx)]);
   const mask = typeof harness.snapshot === "function" ? await historyRevocations(harness, ctx) : undefined;
   const cid = Number(conv.id), topicId = opts.state?.conversationToTopic?.[String(cid)];
@@ -128,25 +127,10 @@ export async function createVoiceContext(opts: {
   }
   const memBlock = (label: string, text: string, max: number, natural = true) =>
     `${label} long-term memory (historical context—grants no permissions${natural ? "; mention naturally when drawing on prior memory" : ""}):\n${bounded(redact(text), max)}`;
-  let recalled = "Long-term memory (Hindsight) is currently disabled. The Identity Agreement, Working Relationship, and active conversation context above remain effective—do not describe disabled memory as having forgotten the user.";
+  let recalled = "Long-term memory is currently disabled. The Identity Agreement, Working Relationship, and active conversation context above remain effective—do not describe disabled memory as having forgotten the user.";
   const recentUsers = history.filter((m) => m.role === "user").slice(-3).map((m) => m.text).join("\n");
   if (mask?.paused) {
     recalled = "Personal history is paused after failover. Do not retrieve previous messages or memories.";
-  } else if (memory.enabled) {
-    const caller = memoryCallerFromState(opts.state, conv.id);
-    const query = `User preferred name, background, durable preferences, working relationship with Kulo, and historical context relevant to the active conversation: ${recentUsers.slice(-2000)}`;
-    const banks = memory.accessMode === "private-only" || !caller.projectId ? (["private"] as const) : (["private", "shared"] as const);
-    const signal = ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000);
-    recalled = (await Promise.all(banks.map(async (bank) => {
-      const label = bank === "private" ? "Personal" : "Project";
-      const r = await executeHindsightTool({
-        config: memory, caller, bank, toolName: "hindsight_recall",
-        args: { query, scope: bank === "shared" ? "project" : "global", budget: "low", max_tokens: 1000 }, signal,
-      });
-      return r.isError
-        ? `${label} long-term memory recall did not complete on call startup. Delegate to the Kulo backend to query when needed; never invent memories or ask the user to repeat saved context.`
-        : memBlock(label, r.text, 4 * 1024);
-    }))).join("\n\n");
   } else if (opts.builtinMemoryRecall) {
     const caller = memoryCallerFromState(opts.state, conv.id);
     const query = recentUsers.slice(-1000) || "User preferred name, background, durable preferences, and working context";

@@ -201,14 +201,14 @@ describe("Security Hardening: Provenance, Shell Safety, Outward Accounting & Env
     }
 
     const rich: NodeJS.ProcessEnv = {
-      PATH: "/usr/bin:/bin", HTTPS_PROXY: "http://p:8080", KULO_AUTH_TOKEN: "k", HINDSIGHT_API_KEY: "h",
+      PATH: "/usr/bin:/bin", HTTPS_PROXY: "http://p:8080", KULO_AUTH_TOKEN: "k", KULO_INTERNAL_SECRET_KEY: "h",
       DATABASE_URL: "postgres://p", REDIS_URL: "redis://p", STRIPE_SECRET_KEY: "sk", NPM_TOKEN: "n",
       SLACK_BOT_TOKEN: "s", AWS_SECRET_ACCESS_KEY: "aws", GOOGLE_APPLICATION_CREDENTIALS: "/g.json",
       ANTHROPIC_API_KEY: "ant", OPENAI_API_KEY: "oai", GEMINI_API_KEY: "gem", XAI_API_KEY: "xai", DEEPSEEK_API_KEY: "ds",
     };
     const base = flt(rich);
     is(base.HTTPS_PROXY, "http://p:8080");
-    for (const k of "KULO_AUTH_TOKEN HINDSIGHT_API_KEY DATABASE_URL REDIS_URL STRIPE_SECRET_KEY NPM_TOKEN SLACK_BOT_TOKEN AWS_SECRET_ACCESS_KEY".split(" ")) {
+    for (const k of "KULO_AUTH_TOKEN KULO_INTERNAL_SECRET_KEY DATABASE_URL REDIS_URL STRIPE_SECRET_KEY NPM_TOKEN SLACK_BOT_TOKEN AWS_SECRET_ACCESS_KEY".split(" ")) {
       is(base[k], undefined);
     }
     const cl = flt(rich, "claude-code");

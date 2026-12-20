@@ -38,10 +38,10 @@ export function MemoryHistoryRow({ disabled }: { disabled: boolean }) {
     setFilter("all");
     change.setError(undefined);
   };
-  const submit = (action: "select" | "skip" | "toggle" | "retry") => {
+  const submit = (action: "select" | "skip" | "toggle" | "retry", nextEnabled?: boolean) => {
     if (!data || locked) return;
     const body = action === "retry" ? {} : {
-      revision: data.revision, action, ...(action === "toggle" ? { enabled: !data.enabled }
+      revision: data.revision, action, ...(action === "toggle" ? { enabled: nextEnabled ?? !data.enabled }
         : { topicIds: action === "skip" ? [] : [...selected] }),
     };
     void change.run(action, () => rest.post<MemoryHistoryOptions>(path + (action === "retry" ? "/retry" : ""), body), {
@@ -62,47 +62,58 @@ export function MemoryHistoryRow({ disabled }: { disabled: boolean }) {
   const choose = t("选择旧对话", "Choose past chats");
   const archived = t("已归档", "Archived");
   const retry = t("重试", "Retry");
-  const prompt = data?.prompt;
+  const prompt = !!data?.prompt;
+  const hasLegacyTopics = !!data?.enabled && topics.length > 0;
   const status = data?.cleaning ? t("正在清理", "Cleaning up")
     : data?.error ? t("暂时无法更新原话检索", "Chat search could not be updated")
-      : data && !data.enabled ? t("未启用", "Disabled")
-        : prompt ? t("只查你选的内容。以后可以在记忆设置里修改。", "Only chats you choose. Change this anytime in Memory settings.")
-          : undefined;
+      : undefined;
+  const needsRetry = Boolean(data?.error || (data?.cleaning && !data.pending));
   const allVisible = visible.every(s => selected.has(s.topicId));
-  return (
-    <div className={prompt ? "kulo-settings-row" : "kulo-settings-row kulo-settings-row--toggle"}>
-      <div className="flex min-w-0 flex-col gap-1">
-        <span className="kulo-field-label text-sm font-normal text-foreground">{prompt
-          ? t("允许 Kulo 在回答时查找以前的对话吗？", "Allow Kulo to search past chats when answering?")
-          : t("对话原文", "Chat history")}</span>
-        {status && <Note>{status}</Note>}
-        {!open && change.error && <Note tone="danger" alert>{change.error}</Note>}
+  return <>
+    <SwitchRow
+      label={t("跨话题检索历史对话", "Search past conversations")}
+      ariaLabel={t("跨话题检索历史对话", "Search past conversations")}
+      isSelected={Boolean(data?.enabled)}
+      isDisabled={locked || !data}
+      isPending={change.busy === "toggle"}
+      description={status}
+      onChange={(enabled) => submit("toggle", enabled)}
+    />
+    {(needsRetry || (!open && (change.error || list.error))) && (
+      <div className="kulo-settings-row kulo-settings-row--toggle">
+        <div className="flex min-w-0 flex-col gap-1">
+          {!open && (change.error || list.error) && <Note tone="danger" alert>{change.error ?? list.error}</Note>}
+        </div>
+        <div className="justify-self-end">
+          {(needsRetry || list.error) && actionBtn(retry, () => (list.error ? void list.reload() : submit("retry")), { isDisabled: locked, isPending: change.busy === "retry" })}
+        </div>
       </div>
-      <div className="flex flex-wrap justify-end gap-2">
-        {(data?.error || (data?.cleaning && !data.pending)) && actionBtn(retry, () => submit("retry"), {
-          isDisabled: locked, isPending: change.busy === "retry",
-        })}
-        {prompt && actionBtn(t("暂时跳过", "Skip for now"), () => submit("skip"), { isDisabled: locked, isPending: change.busy === "skip" })}
-        {actionBtn(choose, () => {
-          change.setError(undefined);
-          setOpen(true);
-          if (!list.loading) void list.reload();
-        }, { btnRef: trigger, variant: "secondary", isDisabled: disabled || !!change.busy })}
-      </div>
-      <AppModal open={open} title={choose} size="sm" busy={!!change.busy} returnFocusTo={trigger} onClose={close}
-        isDirty={dirty} confirmDiscardWhenDirty bodyClassName="kulo-form-stack"
-        footer={list.error ? actionBtn(retry, () => void list.reload(), { variant: "secondary" })
-          : data?.enabled && topics.length > 0 && !list.loading ? actionBtn(t("保存选择", "Save selection"), () => submit("select"), {
-            variant: "primary", isDisabled: locked || !dirty, isPending: change.busy === "select",
-          }) : null}>
-        {list.error ? <StatusAlert status="danger">{list.error}</StatusAlert>
-          : list.loading || !data ? <div role="status">{t("正在读取旧对话…", "Loading past chats…")}</div>
-            : <>
-              <SwitchRow layout="form" label={t("允许查找对话原文", "Allow chat search")}
-                isSelected={data.enabled} isDisabled={locked || dirty} isPending={change.busy === "toggle"}
-                onChange={() => submit("toggle")} description={data.enabled ? undefined
-                  : t("保留已选范围，关闭期间的原话不会补入。", "Your selection is kept. Chats during this pause stay excluded.")} />
-              {data.enabled && (!topics.length ? <Note>{t("暂无可选的旧对话", "No past chats available")}</Note> : <>
+    )}
+    {hasLegacyTopics && (
+      <div className={prompt ? "kulo-settings-row" : "kulo-settings-row kulo-settings-row--toggle"}>
+        <div className="flex min-w-0 flex-col gap-1">
+          <span className="kulo-field-label text-sm font-normal text-foreground">{prompt
+            ? t("是否将升级前的旧对话纳入检索？", "Include chats from before the upgrade in search?")
+            : t("升级前的旧对话", "Chats from before upgrade")}</span>
+          {prompt && <Note>{t("只查你选的内容，以后随时可改。", "Only chats you choose. Change this anytime.")}</Note>}
+        </div>
+        <div className="flex flex-wrap justify-end gap-2">
+          {prompt && actionBtn(t("暂时跳过", "Skip for now"), () => submit("skip"), { isDisabled: locked, isPending: change.busy === "skip" })}
+          {actionBtn(choose, () => {
+            change.setError(undefined);
+            setOpen(true);
+            if (!list.loading) void list.reload();
+          }, { btnRef: trigger, variant: "secondary", isDisabled: disabled || !!change.busy })}
+        </div>
+        <AppModal open={open} title={choose} size="sm" busy={!!change.busy} returnFocusTo={trigger} onClose={close}
+          isDirty={dirty} confirmDiscardWhenDirty bodyClassName="kulo-form-stack"
+          footer={list.error ? actionBtn(retry, () => void list.reload(), { variant: "secondary" })
+            : topics.length > 0 && !list.loading ? actionBtn(t("保存选择", "Save selection"), () => submit("select"), {
+              variant: "primary", isDisabled: locked || !dirty, isPending: change.busy === "select",
+            }) : null}>
+          {list.error ? <StatusAlert status="danger">{list.error}</StatusAlert>
+            : list.loading || !data ? <div role="status">{t("正在读取旧对话…", "Loading past chats…")}</div>
+              : !topics.length ? <Note>{t("暂无可选的旧对话", "No past chats available")}</Note> : <>
                 <SelectField label={t("筛选", "Filter")} value={filter} onChange={setFilter} variant="primary"
                   isDisabled={locked} options={[
                     { value: "all", label: t("全部", "All") },
@@ -122,10 +133,10 @@ export function MemoryHistoryRow({ disabled }: { disabled: boolean }) {
                       });
                     })}
                   </>}
-              </>)}
-            </>}
-        {!list.error && change.error && <StatusAlert status="danger">{change.error}</StatusAlert>}
-      </AppModal>
-    </div>
-  );
+              </>}
+          {!list.error && change.error && <StatusAlert status="danger">{change.error}</StatusAlert>}
+        </AppModal>
+      </div>
+    )}
+  </>;
 }

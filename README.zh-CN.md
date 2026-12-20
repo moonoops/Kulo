@@ -58,7 +58,7 @@
 - **主备热备容灾**：可配对一台备用 Hub 实时增量备份状态，主节点离线后自动接管，恢复后再无损回切，并具备防双主冲突机制，保证个人中枢长期在线不中断。
 - **全终端接入与多路径连接**：支持桌面、Web、命令行及 iPhone / Apple Watch / Android 接入。iOS 与 watchOS 负责对话交互、离线提醒与健康同步；**Android 端同时支持作为移动端执行环境（Env）受 Hub 细粒度权限控制**。连接自动按 **局域网 → 公网直连 → 官方 Cloudflare Workers 穿透/中继 → Tailscale** 择优切换。
 - **P2P 穿透与脱敏通知服务**：官方托管且支持自建的 [`@kulo/p2p-signal`](packages/p2p-signal/README.md) 仅协助建立点对点连接，不经手任何对话内容；[`@kulo/push-relay`](packages/push-relay/README.md) 通过端到端加密转发离线提醒，服务端不可见正文，同时支持直连 APNs 及 Bark / ntfy / Webhook。
-- **记忆存储与外部生态**：内置基于 SQLite（`pi-durable` + `memory.sqlite`）的持久化记忆，并支持接入 [Hindsight](integrations/hindsight/README.md) 实现私密库与共享库物理隔离；外部统一接入 10+ ACP 智能体、标准 MCP 工具及飞书、Spark 邮件、Home Assistant、Apple Health 等服务。
+- **记忆存储与外部生态**：内置基于 SQLite（`pi-durable` + `memory.sqlite`）的双库持久化记忆，在主脑层严格隔离私密个人记忆与项目共享记忆；外部统一接入 10+ ACP 智能体、标准 MCP 工具及飞书、Spark 邮件、Home Assistant、Apple Health 等服务。
 
 ---
 
@@ -69,16 +69,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-agent-flow-zh-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-agent-flow-zh-light.svg">
-    <img src="assets/readme/kulo-agent-flow-zh-light.svg" alt="Kulo 1 对 1 对 N 协作架构：用户多渠道对接主脑、本地小模型常驻兜底、并行派发 Worker、Hindsight 分库记忆与权限沙箱">
+    <img src="assets/readme/kulo-agent-flow-zh-light.svg" alt="Kulo 1 对 1 对 N 协作架构：用户多渠道对接主脑、本地小模型常驻兜底、并行派发 Worker、内置分库记忆与权限沙箱">
   </picture>
 </p>
 
 - **1 对 1 对 N 协作模式**：用户（**1**）通过任意终端始终与同一个常驻主脑（**1**）交互；主脑既可选用交互体验最好的大模型，也可直接通过 ACP 接入外部智能体担任主脑。复杂任务由主脑并行派发给后台多个执行单元（**N**），统筹 6 类内置专家角色与 10+ 外部 ACP 工具协同完成。
 - **大模型与本地小模型分工**：大模型专注于对话理解、任务拆解与最终验收；本地或轻量小模型（如 oMLX / Ollama）常驻后台，静默处理通知与飞书降噪、简报整理、话题标题润色、记忆提取与死循环巡检，既不打断主对话，也节省云端消耗。
 - **派单传递与结果复核**：主脑派发任务时附带清晰目标、约束与已读文件清单（避免重复检索），并仅注入当前任务所需工具；Worker 在系统沙箱与独立代码副本中执行，完成后仅提交变更差异（Diff）与摘要，自动唤醒主脑复核后再决定是否合入主仓库。
-- **Hindsight 分库记忆**：主脑与 Worker 共用记忆引擎，但在服务端严格物理分库：
-  - **私密库 `kulo-core`**（含个人身份与约定文档）：保存个人偏好、私人经历与长期约定，**仅主脑可读可写，Worker 与外部智能体完全无法访问**。
-  - **共享库 `kulo-shared`**（含项目工作记忆）：保存项目架构、技术规范与任务经验，**主脑只读，Worker 按当前任务授权读写**。
+- **内置分库记忆**：主脑与 Worker 共用本地 SQLite 记忆引擎（`memory.sqlite`），并在宿主层严格执行双库权限边界：
+  - **私密库（个人记忆 + 身份与约定文档）**：保存个人偏好、私人经历与长期约定，**仅主脑可读可写，Worker 与外部智能体完全无法访问**。
+  - **共享库（项目记忆 + 工作记忆）**：保存项目架构、技术规范与任务经验，**主脑只读，Worker 按当前任务作用域只读检索并通过候选事实提交主脑审核写入**。
 
 ---
 
@@ -97,7 +97,7 @@
 2. **Super Agent 非阻塞协同编排**：由一个交互体验优异的主脑统筹任务并分配给多个专业 Agent，解放用户注意力，告别多窗口人工搬运上下文。支持接入 Codex、Claude Code、Gemini CLI、Antigravity 等工具协同工作；对话全程非阻塞，运行中可随时插话纠偏，或通过 `/btw` 开启侧边支线追问而不打乱主记录。
 3. **复用现有 AI 订阅与多模态交互**：支持通过 ACP / CLI 直接接入 Google Antigravity、Codex、Claude Code 等已登录服务作为主控或执行模型，同时集成 TTS、全双工实时语音通话（Live）与生图/修图能力，充分利用已有的 Gemini / ChatGPT / Claude 订阅与 API 赠金，无需重复付费。
 4. **全终端接入与 Android 受控执行**：支持 macOS / Linux / Windows、Web、iPhone、Apple Watch（独立表端）与 Android 全终端接入及加密离线提醒。其中 **Android 端除日常交互外，还支持作为执行环境（Env）接入 Hub**，在细粒度授权下执行屏幕操作、应用控制、文件读取与状态获取。
-5. **多层持久化记忆与隐私分库**：通过基于 SQLite（`pi-durable` + 内置 `memory.sqlite`）的持久化方案实现跨对话记忆接续与混合检索；结合 Hindsight 将主 Agent 作为个人助理的私密长期记忆（`kulo-core`）与各专业 Agent 的共享工作记忆（`kulo-shared`）彻底隔离。
+5. **多层持久化记忆与隐私分库**：通过内置 SQLite（`pi-durable` + `memory.sqlite`）持久化方案实现跨对话记忆接续、原话检索与混合召回，在宿主边界将主脑私密长期记忆与项目共享工作记忆彻底隔离。
 6. **文档与可视化工作流优化**：内置 20 种生成式 UI 交互组件与内联矢量图，解决纯文本长段回复难读、难决策的问题；HTML、Word、多表 Excel、PPT 与 PDF 在对话页直接渲染预览，省去下载再切换外部软件的繁琐步骤，并可在预览弹窗底部直接追问或一键接管电脑画面。
 7. **本地小模型 24 小时主动助理**：本地或轻量小模型（oMLX / Ollama）常驻后台，持续分拣 macOS 通知中心、飞书增量消息、Spark 邮件、Home Assistant 智能家居与 Apple Health 运动健康数据，过滤噪音并仅将关键事项整理为提醒卡片。
 8. **权限沙箱与长时运行容错**：后台任务运行于系统沙箱（Seatbelt / Bubblewrap）及独立代码副本，日常零打扰，仅在敏感代码合入、外部工具授权、界面自定制与家居物理动作三条红线处弹窗确认；内置死循环检测、模型额度耗尽原地换模续跑与独立签名回滚工具 `kulo-rescue`。
@@ -171,7 +171,7 @@
 | 1 对 1 对 N 非阻塞对话 | ✅ 已支持 | ACP 主脑协同与遇卡升模 | 进行中 |
 | 外部 ACP 多工具协同 | ✅ 已支持 | 内联 MCP Apps 沙箱视图 | 进行中 |
 | 本地小模型主动助理 | ✅ 已支持 | Windows 包与 macOS 公证 | 进行中 |
-| SQLite + Hindsight 分库记忆 | ✅ 已支持 | 信息脱敏网关 | 未开始 |
+| 内置 SQLite 分库记忆 | ✅ 已支持 | 信息脱敏网关 | 未开始 |
 | 生成式 UI 与文档内联预览 | ✅ 已支持 | 桌面端应用内自动更新 | 未开始 |
 | 电脑实时预览与一键接管 | ✅ 已支持 | 语音、视频通话与屏幕共享，可在通话中切换（GPT-Live-1.2） | 预览版 |
 | 实时语音、TTS 与生图 | ✅ 已支持 | 可视化工作流与记忆编辑 | 未开始 |
@@ -266,7 +266,6 @@ pnpm --filter @kulo/env exec agent-browser install
 | [`packages/edge-core`](packages/edge-core) | Apache-2.0 | 穿透与推送服务共享基础库（设备硬件校验、加密令牌与限流） |
 | [`packages/p2p-signal`](packages/p2p-signal) | Apache-2.0 | P2P 穿透建连服务（支持 Cloudflare Workers 与 Node.js 22 独立部署） |
 | [`packages/push-relay`](packages/push-relay) | Apache-2.0 | 脱敏加密推送中继服务（支持 Cloudflare Workers、Node.js 22 与 Docker） |
-| [`integrations/hindsight`](integrations/hindsight) | AGPL-3.0 | Hindsight 1.2.1 双库记忆权限隔离扩展 |
 
 提交改动前请运行完整检查（类型检查、全仓构建与测试套件）：
 
@@ -274,16 +273,10 @@ pnpm --filter @kulo/env exec agent-browser install
 pnpm typecheck && pnpm build && pnpm test
 ```
 
-若修改了 Hindsight 扩展，请同时运行 Python 测试（需安装 `uv`）：
-
-```sh
-pnpm test:hindsight
-```
-
 ---
 
 ## 致谢与许可
 
-Kulo 得益于以下开源项目与社区的支持：[Pi](https://github.com/earendil-works/pi)、Vercel Labs（[json-render](https://github.com/vercel-labs/json-render) / [skills](https://github.com/vercel-labs/skills) / [agent-browser](https://github.com/vercel-labs/agent-browser) / [agent-desktop](https://github.com/vercel-labs/agent-desktop)）、[acp-kernel](https://github.com/ranxianglei/acp-kernel) 与 [Billion Context](https://github.com/ranxianglei/billion-context)、[Hindsight](https://github.com/vectorize-io/hindsight)、[HeroUI](https://github.com/heroui-inc/heroui)、[Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) 及 [LINUX DO](https://linux.do/) 社区。第三方依赖许可详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+Kulo 得益于以下开源项目与社区的支持：[Pi](https://github.com/earendil-works/pi)、Vercel Labs（[json-render](https://github.com/vercel-labs/json-render) / [skills](https://github.com/vercel-labs/skills) / [agent-browser](https://github.com/vercel-labs/agent-browser) / [agent-desktop](https://github.com/vercel-labs/agent-desktop)）、[acp-kernel](https://github.com/ranxianglei/acp-kernel) 与 [Billion Context](https://github.com/ranxianglei/billion-context)、[HeroUI](https://github.com/heroui-inc/heroui)、[Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) 及 [LINUX DO](https://linux.do/) 社区。第三方依赖许可详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 核心仓库原创代码采用 **GNU Affero General Public License v3.0 only ([LICENSE](LICENSE))**；P2P 穿透与推送中继相关子包（`packages/edge-core`、`packages/p2p-signal`、`packages/push-relay`）独立采用 **Apache-2.0** 许可。

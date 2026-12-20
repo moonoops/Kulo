@@ -161,17 +161,25 @@ export interface InterconnectedDevice {
   id: string; name: string; kind: "local" | "reverse-ws" | "ssh"; deviceKind?: DeviceClientKind;
   readonly companionDeviceId?: string; readonly connectionMode?: DeviceConnectionMode;
   status: "pending" | "online" | "offline"; rootDir: string; info?: DeviceSystemInfo;
-  lastSeenAt?: number; error?: string; sshConnectionId?: string; clusterRole?: ClusterRole;
+  lastSeenAt?: number; error?: string; sshConnectionId?: string; sshConfigHost?: string; clusterRole?: ClusterRole;
   isPreferredPrimary?: boolean; warmStandbyCapable?: boolean; syncStatus?: ClusterSyncStatus;
   publicAccess?: NodePublicAccessConfig; publicAccessStatus?: PublicAccessRuntimeStatus; publicRelayCapable?: boolean;
 }
+export interface LocalSshConfigHost {
+  alias: string; hostname: string; user?: string; port: number; source?: string;
+  hasIdentityAgent?: boolean; hasIdentityFile?: boolean; hasProxy?: boolean;
+  alreadyDeviceId?: string; alreadyDeviceName?: string; matchedConnectionId?: string;
+}
+export const LOCAL_SSH_ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,252}$/;
+export const isValidLocalSshAlias = (value: unknown): value is string =>
+  typeof value === "string" && LOCAL_SSH_ALIAS_RE.test(value);
 export type DeviceSshOnboardingStage = "probing" | "installing-node" | "opening-tunnel" | "downloading-peer" | "installing-deps" | "pairing";
 export type DeviceSshJobStatus = "running" | "cancelling" | "succeeded" | "failed" | "cancelled";
-export interface DeviceSshOnboardingStatus { connectionId: string; stage: DeviceSshOnboardingStage; startedAt: number; updatedAt: number; deviceId?: string; jobId?: string }
-export interface DeviceSshAddRequest { connectionId: string; name?: string; rootDir?: string }
+export interface DeviceSshOnboardingStatus { connectionId?: string; sshConfigHost?: string; stage: DeviceSshOnboardingStage; startedAt: number; updatedAt: number; deviceId?: string; jobId?: string }
+export interface DeviceSshAddRequest { connectionId?: string; sshConfigHost?: string; name?: string; rootDir?: string }
 export interface DeviceSshJobCreateRequest extends DeviceSshAddRequest { commandId?: string }
 export interface DeviceSshOnboardingJob {
-  jobId: string; connectionId: string; name?: string; rootDir?: string; status: DeviceSshJobStatus;
+  jobId: string; connectionId?: string; sshConfigHost?: string; name?: string; rootDir?: string; status: DeviceSshJobStatus;
   stage: DeviceSshOnboardingStage; startedAt: number; updatedAt: number; finishedAt?: number;
   deviceId?: string; device?: InterconnectedDevice; error?: string; errorCode?: string;
 }

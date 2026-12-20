@@ -185,7 +185,7 @@ export function useSettingsAssistant({
     setSetupCompletion({ request, sending: true });
     const sent = await sendMsg({
       type: "settings.assistant.send", expectedTopicId: snapshot.topicId,
-      content: request.kind === "secret" ? "密钥已保存，请继续配置这项能力。" : "主 Chrome 的 Flow 标签页已连接，请继续配置这项能力。",
+      content: "密钥已保存，请继续配置这项能力。",
       context: { ...l.context, module: "capabilities", target: { kind: "capability", id: request.capabilityId } },
       requestId: `settings-input-completed-${request.id}`,
     });

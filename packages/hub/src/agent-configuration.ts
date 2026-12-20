@@ -72,6 +72,9 @@ export type AgentConfigurationPatch = Partial<
 > & {
   kind?: P.ExternalAgentKind; envId?: string; executable?: string; acpArgs?: string[];
   agentRef?: string; cdpUrl?: string; experimental?: boolean; dispatchPolicy?: Partial<P.AgentDispatchPolicy>;
+  executionPlane?: P.ExternalAgentExecutionPlane; bridgeTransport?: P.PersonalBridgeTransport;
+  endpointUrl?: string; webhookRef?: string; credentialRef?: string; bridgeAccountId?: string;
+  privacyTier?: P.RemoteAgentPrivacyTier;
 };
 type Guard = () => Promise<unknown>;
 
@@ -88,10 +91,20 @@ const CATALOG_ROWS: ReadonlyArray<readonly [P.ExternalAgentKind, string, P.Exter
   ["dsh", "DeepSeek Harness", "supported", "连接 dsh --profile acp；协议初始化不代表模型凭据可用。"],
   ["hermes", "Hermes Agent", "supported", "连接 Hermes Agent 的 ACP 服务，支持作为外部执行智能体或联邦主脑协同。"],
   ["openclaw", "OpenClaw", "supported", "连接 OpenClaw 的 ACP 服务，支持作为外部执行智能体或联邦主脑协同。"],
+  ["pi", "Pi", "supported", "通过原生 RPC 模式连接本机已安装的 Pi CLI（@earendil-works/pi-coding-agent），轻量低开销，支持 Google AI Ultra 等多供应商独立额度。"],
   ["acp", "自定义 ACP", "supported", "仅在设置界面手动配置本地已安装的 ACP 兼容可执行文件与参数；不通过对话工具接收任意启动命令。"],
-  ["grok-bot", "Grok Bot", "experimental", "实验性本地客户端桥接；需要明确选择 Bot，不自动开启调试或重启客户端。"],
-  ["dots", "ChatGPT Dots", "reserved", "预留接入指导；尚无已验证的本地客户端控制驱动。"],
-  ["muse", "Meta Muse", "reserved", "预留个人 Muse 接入指导，与 Muse Code 分开；尚无已验证的本地客户端控制驱动。"],
+  ["gemini-deep-research", "Gemini Deep Research", "supported", "通过 Hub 云端直连 Gemini Interactions API 发起后台深度研究，复用 Google AI API 凭据，无需公网 IP。"],
+  ["google-jules", "Google Jules", "supported", "通过 Hub 云端直连 Google Jules API 发起异步云端编程任务，API Key 仅存于本地 Vault。"],
+  ["manus", "Manus", "supported", "通过 Hub 云端直连 Manus Task API（有公网入口时自动升级 Webhook，否则零配置轮询）。"],
+  ["claude-managed", "Claude Managed Agents", "supported", "通过 Hub 云端直连 Anthropic Managed Agents Sessions API，复用 Anthropic 凭据或 Vault 引用。"],
+  ["perplexity", "Perplexity Async", "supported", "通过 Hub 云端直连 Perplexity Async API 进行带引用的异步深度检索研究。"],
+  ["cursor-cloud", "Cursor Cloud Agents", "supported", "通过 Hub 云端直连 Cursor Background / Cloud Agents API 执行异步仓库开发任务。"],
+  ["devin", "Devin", "supported", "通过 Hub 云端直连 Cognition Devin Sessions API 执行异步软件工程任务。"],
+  ["a2a", "A2A Agent", "supported", "通过标准 Agent2Agent (A2A) 协议直连任意支持 AgentCard 与 JSON-RPC 任务接口的远端智能体。"],
+  ["grok-bot", "Grok Bot", "experimental", "支持 Hub Personal Bridge 远端 MCP+Webhook 桥接，以及实验性本地客户端 CDP 桥接。"],
+  ["dots", "ChatGPT Dots", "supported", "支持通过 Hub Personal Bridge 远端 StreamableHTTP MCP + OAuth 2.1 双向桥接。"],
+  ["muse", "Meta Muse", "supported", "支持通过 Hub Personal Bridge 远端 StreamableHTTP MCP + OAuth 2.1 双向桥接。"],
+  ["gemini-agent", "Gemini Agent", "supported", "支持通过 Hub Personal Bridge 远端 StreamableHTTP MCP + OAuth 2.1 接入 Gemini Connected Apps / Gemini Spark。"],
 ];
 
 export const EXTERNAL_AGENT_CATALOG: readonly P.ExternalAgentCatalogItem[] = CATALOG_ROWS.map(
@@ -102,6 +115,7 @@ const RESERVED_ROLES = new Set(["coder", "checker", "scout", "writer", "architec
 const SHARED_KEYS = [
   "label", "whenToUse", "prompt", "modelId", "thinkingLevel", "allowSubagents",
   "kind", "envId", "executable", "acpArgs", "agentRef", "cdpUrl", "experimental", "dispatchPolicy",
+  "executionPlane", "bridgeTransport", "endpointUrl", "webhookRef", "credentialRef", "bridgeAccountId", "privacyTier",
 ] as const;
 const QUICK_CONNECT_KEYS = new Set<string>(["clientId", "commandId", "runTest", ...SHARED_KEYS]);
 const PATCH_KEYS = new Set<string>(["readOnly", ...SHARED_KEYS]);
@@ -137,10 +151,18 @@ function assertRevision(draft: P.AgentConfigurationDraft | undefined, expected: 
   if (!Number.isSafeInteger(expected) || expected < 1) fail(400, "invalid_agent_configuration_revision", "智能体草稿版本无效。");
   if (!draft || draft.revision !== expected) fail(409, "agent_configuration_conflict", MSG_CONFLICT);
 }
-function assertAvailable(k: P.ExternalAgentKind, experimental?: boolean) {
+function assertAvailable(
+  k: P.ExternalAgentKind,
+  opts?: { experimental?: boolean; envId?: string; executionPlane?: P.ExternalAgentExecutionPlane; bridgeTransport?: P.PersonalBridgeTransport },
+) {
+  if (P.isStableExternalAgentBinding({ kind: k, envId: opts?.envId ?? "", executionPlane: opts?.executionPlane, bridgeTransport: opts?.bridgeTransport })) {
+    return;
+  }
   const item = catalogOf(k);
-  if (item.status === "reserved") fail(409, "agent_adapter_reserved", `${item.label} 尚无已验证的本地接入驱动，请先阅读接入指南。`);
-  if (item.status === "experimental" && !experimental) fail(409, "agent_experimental_opt_in", "Grok Bot 使用实验性客户端桥接，请先说明限制并由用户明确选择试用。");
+  if (item.status === "reserved" || (P.isPersonalExternalAgentKind(k) && k !== "grok-bot") || P.isCloudExternalAgentKind(k)) {
+    fail(409, "agent_adapter_reserved", `${item.label} 尚无已验证的本地接入驱动，请先阅读接入指南。`);
+  }
+  if (item.status === "experimental" && !opts?.experimental) fail(409, "agent_experimental_opt_in", "Grok Bot 使用实验性客户端桥接，请先说明限制并由用户明确选择试用。");
 }
 
 function parseBindingPatch(src: Record<string, unknown>, k: P.ExternalAgentKind) {
@@ -148,6 +170,9 @@ function parseBindingPatch(src: Record<string, unknown>, k: P.ExternalAgentKind)
     label?: string; whenToUse?: string; prompt?: string; modelId?: string; thinkingLevel?: string;
     executable?: string; agentRef?: string; acpArgs?: string[]; cdpUrl?: string;
     experimental?: boolean; allowSubagents?: boolean; readOnly?: boolean;
+    executionPlane?: P.ExternalAgentExecutionPlane; bridgeTransport?: P.PersonalBridgeTransport;
+    endpointUrl?: string; webhookRef?: string; credentialRef?: string; bridgeAccountId?: string;
+    privacyTier?: P.RemoteAgentPrivacyTier;
   } = {};
   for (const [f, limit, multi] of TEXT_LIMITS) if (src[f] !== undefined) out[f] = publicText(src[f], f, limit, multi);
   if (src.thinkingLevel !== undefined) out.thinkingLevel = nativeThinkingLevel(src.thinkingLevel);
@@ -166,6 +191,35 @@ function parseBindingPatch(src: Record<string, unknown>, k: P.ExternalAgentKind)
   if (src.cdpUrl !== undefined) {
     const v = publicText(src.cdpUrl, "本机调试地址", 2048);
     out.cdpUrl = v ? PC.checkGrokCdpUrl(v, k, (c, m) => fail(400, c, m)) : "";
+  }
+  if (src.executionPlane !== undefined) {
+    if (src.executionPlane !== "env" && src.executionPlane !== "hub") fail(400, "invalid_agent_configuration", "executionPlane 无效。");
+    out.executionPlane = src.executionPlane;
+  }
+  if (src.bridgeTransport !== undefined) {
+    if (src.bridgeTransport !== "local_cdp" && src.bridgeTransport !== "remote_bridge") fail(400, "invalid_agent_configuration", "bridgeTransport 无效。");
+    out.bridgeTransport = src.bridgeTransport;
+  }
+  if (src.endpointUrl !== undefined) {
+    const v = publicText(src.endpointUrl, "endpointUrl", 2048);
+    if (v) {
+      let parsed: URL;
+      try { parsed = new URL(v); } catch { fail(400, "invalid_agent_configuration", "远端服务地址格式无效。"); }
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") fail(400, "invalid_agent_configuration", "远端服务地址仅支持 HTTPS/HTTP。");
+      if (parsed.username || parsed.password) fail(400, "agent_configuration_contains_secret", "远端服务地址不得包含明文凭据。");
+    }
+    out.endpointUrl = v;
+  }
+  for (const [f, lbl] of [["webhookRef", "webhookRef"], ["credentialRef", "credentialRef"], ["bridgeAccountId", "bridgeAccountId"]] as const) {
+    if (src[f] !== undefined) {
+      const v = publicText(src[f], lbl, 240);
+      if (v && !/^[A-Za-z0-9._:/-]{1,240}$/.test(v)) fail(400, "invalid_agent_configuration", `${lbl} 必须为安全的引用标识。`);
+      out[f] = v;
+    }
+  }
+  if (src.privacyTier !== undefined) {
+    if (src.privacyTier !== "public_safe" && src.privacyTier !== "enterprise_safe") fail(400, "invalid_agent_configuration", "privacyTier 无效。");
+    out.privacyTier = src.privacyTier;
   }
   for (const [f, msg] of [["experimental", "实验接入选择无效。"], ["allowSubagents", "智能体开关无效。"], ["readOnly", "智能体开关无效。"]] as const) {
     if (src[f] !== undefined) { if (typeof src[f] !== "boolean") fail(400, "invalid_agent_configuration", msg); out[f] = src[f]; }
@@ -207,6 +261,7 @@ export class KuloAgentConfiguration {
     }
   }
   #device(envId: string) {
+    if (envId === P.HUB_REMOTE_ENV_ID) return { id: P.HUB_REMOTE_ENV_ID, name: "Hub Cloud", online: true } as P.EnvNodeDescriptor;
     const env = this.#computerEnvs().find((e) => e.id === envId);
     if (!env) fail(400, "agent_device_not_found", MSG_DEV);
     if (!env.online) fail(409, "agent_device_offline", "智能体所在设备离线，请连接后继续。");
@@ -392,8 +447,11 @@ export class KuloAgentConfiguration {
     const envId = identifier(input.envId);
     if (input.runTest !== undefined && typeof input.runTest !== "boolean") fail(400, "invalid_agent_configuration", "测试参数无效。");
     const f = parseBindingPatch(input, ck);
-    assertAvailable(ck, f.experimental);
-    if (ck === "grok-bot" && input.runTest === true) fail(409, "agent_roundtrip_unsupported", MSG_GROK_NO_RT);
+    const executionPlane = f.executionPlane ?? (P.isCloudExternalAgentKind(ck) || envId === P.HUB_REMOTE_ENV_ID ? "hub" : undefined);
+    const bridgeTransport = f.bridgeTransport ?? (P.isPersonalExternalAgentKind(ck) && envId === P.HUB_REMOTE_ENV_ID ? "remote_bridge" : undefined);
+    assertAvailable(ck, { experimental: f.experimental, envId, executionPlane, bridgeTransport });
+    const isStable = P.isStableExternalAgentBinding({ kind: ck, envId, executionPlane, bridgeTransport });
+    if (ck === "grok-bot" && !isStable && input.runTest === true) fail(409, "agent_roundtrip_unsupported", MSG_GROK_NO_RT);
     if (ck === "acp" && opts?.allowCustomAcpCommand !== true) {
       fail(403, "custom_acp_ui_only", "自定义 ACP 客户端只能在设置界面直接配置，不支持通过对话工具传入任意启动命令。");
     }
@@ -423,6 +481,10 @@ export class KuloAgentConfiguration {
         const binding: P.ExternalAgentBinding = compact({
           kind: ck, envId, executable: f.executable || undefined, acpArgs: f.acpArgs,
           agentRef: f.agentRef || undefined, cdpUrl: f.cdpUrl || undefined, experimental: f.experimental,
+          executionPlane, bridgeTransport,
+          endpointUrl: f.endpointUrl || undefined, webhookRef: f.webhookRef || undefined,
+          credentialRef: f.credentialRef || undefined, bridgeAccountId: f.bridgeAccountId || undefined,
+          privacyTier: f.privacyTier,
         });
         const d = await this.#probeDevice(envId, compact({ operation: "probe" as const, binding: cp(binding), modelId: f.modelId || undefined }), ck, clientId, guard);
         if (!d.installed) fail(409, "agent_not_installed", d.error || `未在 ${device.name} 上检测到 ${item.label}。`);
@@ -433,7 +495,7 @@ export class KuloAgentConfiguration {
         const lang = this.#o.settings().blocks?.presentation?.value?.language;
         const resolvedLabel = f.label || (ck === "acp" && f.agentRef ? f.agentRef : item.label);
         verificationLevel = "protocol";
-        if (input.runTest !== false && item.status === "supported") {
+        if (input.runTest !== false && isStable) {
           const tempDraft: P.AgentConfigurationDraft = compact({
             id: `agent-quick-${commandId}`, revision: 1, clientId, settingsRevision: expectedRevision,
             binding: cp(binding), label: resolvedLabel,
@@ -448,11 +510,11 @@ export class KuloAgentConfiguration {
           if (ev.version) binding.version = ev.version;
           verificationLevel = "roundtrip";
         }
-        if (verificationLevel !== "roundtrip" || item.status !== "supported") delete binding.verifiedAt;
+        if (verificationLevel !== "roundtrip" || !isStable) delete binding.verifiedAt;
         const client: P.ExternalClientConnection = {
           id: P.externalClientConnectionId(binding), ...cp(binding),
           ...(d.accountRef && binding.version === d.version ? { accountRef: d.accountRef } : {}),
-          ...(binding.kind === "acp" && resolvedLabel ? { label: resolvedLabel } : {}),
+          ...((binding.kind === "acp" || binding.kind === "a2a") && resolvedLabel ? { label: resolvedLabel } : {}),
           ...(binding.version === d.version && detectedToolHints(d) ? { capabilityHints: detectedToolHints(d) } : {}),
           models: cp(d.models ?? []), updatedAt: Date.now(),
         };
@@ -464,7 +526,7 @@ export class KuloAgentConfiguration {
       return {
         result: compact({
           clientId: commit.client.id, kind: ck, envId, label: P.externalClientDisplayName(commit.client),
-          enabled: Boolean(commit.client.verifiedAt && item.status === "supported"),
+          enabled: Boolean(commit.client.verifiedAt && P.isStableExternalAgentBinding(commit.client)),
           verificationLevel, version: commit.client.version || undefined, modelsCount: commit.client.models.length, settings,
         }),
       };
@@ -493,11 +555,17 @@ export class KuloAgentConfiguration {
       if (ck === "acp" && ex?.external && ex.external.kind !== "acp" && opts?.allowCustomAcpCommand !== true) {
         fail(403, "custom_acp_ui_only", "自定义 ACP 客户端只能在设置界面直接配置，不支持通过对话工具切换类型。");
       }
-      if (!this.#computerEnvs().some((e) => e.id === envId)) fail(400, "agent_device_not_found", MSG_DEV);
+      if (envId !== P.HUB_REMOTE_ENV_ID && !this.#computerEnvs().some((e) => e.id === envId)) fail(400, "agent_device_not_found", MSG_DEV);
       const item = catalogOf(ck);
       const lang = this.#o.settings().blocks?.presentation?.value?.language;
-      const binding: P.ExternalAgentBinding = ex?.external ? { ...cp(ex.external), kind: ck, envId } : { kind: ck, envId };
-      const keepV = Boolean(ex?.external?.verifiedAt && item.status === "supported" && ex.external.kind === ck && ex.external.envId === envId);
+      const binding: P.ExternalAgentBinding = ex?.external
+        ? { ...cp(ex.external), kind: ck, envId }
+        : compact({
+            kind: ck, envId,
+            executionPlane: P.isCloudExternalAgentKind(ck) || envId === P.HUB_REMOTE_ENV_ID ? "hub" as const : undefined,
+            bridgeTransport: P.isPersonalExternalAgentKind(ck) && envId === P.HUB_REMOTE_ENV_ID ? "remote_bridge" as const : undefined,
+          });
+      const keepV = Boolean(ex?.external?.verifiedAt && P.isStableExternalAgentBinding(binding) && ex.external.kind === ck && ex.external.envId === envId);
       if (!keepV) delete binding.verifiedAt;
       return this.#store(compact({
         id: `agent-draft-${randomUUID()}`, revision: 1, clientId, settingsRevision: roles.revision, agentId: ex?.id, binding,
@@ -535,7 +603,9 @@ export class KuloAgentConfiguration {
       if (patch.kind !== undefined) draft.binding.kind = parseKind(patch.kind);
       if (patch.envId !== undefined) {
         draft.binding.envId = identifier(patch.envId);
-        if (!this.#computerEnvs().some((e) => e.id === draft.binding.envId)) fail(400, "agent_device_not_found", MSG_DEV);
+        if (draft.binding.envId !== P.HUB_REMOTE_ENV_ID && !this.#computerEnvs().some((e) => e.id === draft.binding.envId)) {
+          fail(400, "agent_device_not_found", MSG_DEV);
+        }
       }
       const f = parseBindingPatch(patch as Record<string, unknown>, draft.binding.kind);
       for (const k of ["label", "whenToUse", "prompt", "modelId"] as const) {
@@ -552,7 +622,7 @@ export class KuloAgentConfiguration {
       if (patch.agentRef !== undefined && draft.binding.kind === "acp" && f.agentRef && !P.isValidCustomAcpAgentRef(f.agentRef)) {
         fail(400, "invalid_agent_configuration", "自定义 ACP 客户端标识格式无效。");
       }
-      for (const k of ["executable", "agentRef", "acpArgs", "cdpUrl"] as const) {
+      for (const k of ["executable", "agentRef", "acpArgs", "cdpUrl", "executionPlane", "bridgeTransport", "endpointUrl", "webhookRef", "credentialRef", "bridgeAccountId", "privacyTier"] as const) {
         if (patch[k] !== undefined) {
           if (f[k]) (draft.binding as unknown as Record<string, unknown>)[k] = f[k];
           else delete draft.binding[k];
@@ -579,7 +649,7 @@ export class KuloAgentConfiguration {
       await this.#guard(cid, g);
       const cur = await this.#draft(cid);
       assertRevision(cur, expectedRev);
-      assertAvailable(cur.binding.kind, cur.binding.experimental);
+      assertAvailable(cur.binding.kind, cur.binding);
       this.#device(cur.binding.envId);
       const req: P.ExternalAgentRequest = op === "detect"
         ? { operation: op, kind: cur.binding.kind, executable: cur.binding.executable }
@@ -626,9 +696,9 @@ export class KuloAgentConfiguration {
     return this.#runIdempotent<P.AgentConfigurationDraft>("verify", cid, input.commandId, input, guard, async ({ key, fp }) => {
       const cur = await this.#draft(cid);
       assertRevision(cur, input.expectedRevision);
-      assertAvailable(cur.binding.kind, cur.binding.experimental);
+      assertAvailable(cur.binding.kind, cur.binding);
       this.#device(cur.binding.envId);
-      if (cur.binding.kind === "grok-bot") fail(409, "agent_roundtrip_unsupported", MSG_GROK_NO_RT);
+      if (cur.binding.kind === "grok-bot" && !P.isStableExternalAgentBinding(cur.binding)) fail(409, "agent_roundtrip_unsupported", MSG_GROK_NO_RT);
       if (!cur.detection?.installed || !cur.verification) fail(409, "agent_protocol_not_verified", "请先检测客户端并检查协议连接。");
       await this.#recheckAccount(cur, guard);
       const ev = await this.#runRoundtrip(key, fp, cur, `KULO_AGENT_VERIFY_${PC.sha256Json([cur.id, cur.revision, input.commandId]).slice(0, 24)}`, cid, guard);
@@ -653,7 +723,7 @@ export class KuloAgentConfiguration {
       const thinkingLevel = cur?.thinkingLevel === undefined ? undefined : nativeThinkingLevel(cur.thinkingLevel);
       if (!committed) {
         assertRevision(cur, input.expectedRevision);
-        assertAvailable(cur.binding.kind, cur.binding.experimental);
+        assertAvailable(cur.binding.kind, cur.binding);
         if (!cur.label || !cur.whenToUse || !cur.prompt) {
           fail(400, "agent_configuration_incomplete", "请补充智能体名称、适用任务和执行提示词。");
         }
@@ -669,7 +739,7 @@ export class KuloAgentConfiguration {
         id: cur!.agentId ?? suggestRoleId(cur!.binding.kind, cur!.binding.envId, this.#o.settings().blocks.roles.value, cur!.binding.agentRef),
         label: cur!.label, whenToUse: cur!.whenToUse, prompt: cur!.prompt, readOnly: cur!.readOnly, allowSubagents: cur!.allowSubagents,
         modelId: cur!.modelId || undefined, thinkingLevel, dispatchPolicy: policy ? cp(policy) : undefined,
-        enabled: cur!.verification?.level === "roundtrip" && catalogOf(cur!.binding.kind).status === "supported",
+        enabled: cur!.verification?.level === "roundtrip" && P.isStableExternalAgentBinding(cur!.binding),
         externalClientId: P.externalClientConnectionId(cur!.binding), external: cp(cur!.binding),
       });
       if (!role.enabled && role.external) delete role.external.verifiedAt;

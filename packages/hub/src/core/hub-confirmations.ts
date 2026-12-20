@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   AssistantEntry, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID,
-  type ConversationId, type Harness, type JsonObject, type TaskId, type Tx,
+  type ConversationId, type JsonObject, type Tx,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import * as AC from "../action-confirmations.js";
@@ -17,9 +17,7 @@ import type { CustomizationCaller, KuloCustomizationService } from "../customiza
 import { entryTimestamp } from "../hub-display-projection.js";
 import { buildHostActionResultDraft } from "../hub-host-actions.js";
 import { canAnswerWorkerPermission } from "../scheduler-relay.js";
-import { isOnDeviceModelEndpoint } from "../local-model-endpoint.js";
 import { validateRelationshipReviewDecision } from "../personality.js";
-import { MemoryServiceDoc } from "../memory-service.js";
 import { KuloProjectsDoc, ProjectError } from "../projects.js";
 import { RELATIONSHIP_REVIEW_INSTRUCTIONS } from "../prompts/events-and-jobs.js";
 import { buildRecentWorkSnapshot } from "../task-boards.js";
@@ -45,7 +43,7 @@ const BG = BACKGROUND_CONTEXT;
 const MANUAL_TOOLS: Record<string, readonly string[]> = {
   host_action: ["kulo_host_action_decide"], external_permission: ["kulo_external_permission"],
   ticket_decision: ["kulo_ticket_ask_user"], staged_apply: ["kulo_apply_staged_changes"],
-  customization_validate: ["kulo_customization"], memory_service_operation: ["kulo_memory_service_read", "kulo_memory_service_prepare"],
+  customization_validate: ["kulo_customization"],
 };
 
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
@@ -128,11 +126,6 @@ export async function waitBriefly(work: Promise<unknown>, ms: number): Promise<v
   } finally {
     if (timer) clearTimeout(timer);
   }
-}
-
-export async function waitBrieflyForMemoryJob(harness: Harness, jobId: string, ms: number): Promise<void> {
-  const tid = (await harness.snapshot(MemoryServiceDoc, BG))?.jobs?.[jobId]?.taskId;
-  if (tid !== undefined) await waitBriefly(harness.waitForTask(tid as TaskId, BG), ms);
 }
 
 export async function confirmCustomizationValidate(
@@ -280,21 +273,6 @@ export async function askUserForTicket(
   };
 }
 
-export async function confirmMemoryServiceOperation(
-  rt: HubRuntime, inp: { conversationId: number; callId: string; job: P.MemoryServiceJob },
-): Promise<{ cardId: string; status: "pending" | "approved" | "denied" }> {
-  const { job } = inp, { operation } = job;
-  if (operation !== "deploy" && operation !== "configure" && operation !== "uninstall") throw new Error("当前记忆服务操作不需要交互确认卡。");
-  const topicId = (await rt.harness.snapshot(KuloStateDoc, BG))?.conversationToTopic?.[String(inp.conversationId)] ?? "root";
-  const c = await ensureCard(rt, {
-    cid: inp.conversationId, topicId, callId: inp.callId, kind: "memory_service_operation",
-    fp: AC.memoryServiceOperationFingerprint({ jobId: job.id, clientId: job.clientId, operation }),
-    built: AC.buildMemoryServiceConfirmCard({ operation, title: job.title, deviceName: job.deviceName, changes: job.changes }),
-    payload: { kind: "memory_service_operation", jobId: job.id, clientId: job.clientId, operation, deviceName: job.deviceName, title: job.title, changes: [...job.changes] },
-  });
-  return { cardId: c.cardId!, status: c.status === "pending_orchestrator" ? "pending" : c.status };
-}
-
 export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Promise<P.UiActionReceipt> {
   const card = await rt.uiCards.get(input.cardId);
   if (!card) throw new UiCardError("ui_card_not_found", "卡片不存在。", 404);
@@ -389,18 +367,6 @@ async function applyResolvedConfirmation(rt: HubRuntime, receipt: P.UiActionRece
       }
     }, BG);
     if (ticketId) await rt._broadcastTickets(BG);
-    return;
-  }
-  if (p.kind === "memory_service_operation") {
-    const decision = res.status === "approved" ? "confirm" : "reject";
-    try {
-      await rt.memoryService.decide(p.jobId, p.clientId, decision);
-      if (decision === "confirm") await waitBrieflyForMemoryJob(rt.harness, p.jobId, 4_000);
-      await rt.actionConfirmations.markExecuted(res.id);
-    } catch (e) {
-      warnSkip("Memory service operation skipped", e);
-    }
-    await injectTools(rt, cid, ["kulo_memory_service_read"]);
     return;
   }
   if (p.kind === "computer_handoff") return rt.resolveComputerHandoff(p.ticketId, res.status === "approved" ? "done" : "cancel", res.manualInstruction);
@@ -534,8 +500,6 @@ export async function reviewRelationship(rt: HubRuntime, inp: { current: string;
   if (!await canReviewRelationship(rt)) return { content: null, defer: true };
   if (!rt._rt.settingsStore.getModel().defaultModel.trim()) return { content: null, defer: true };
   const agent = rt._resolveOrchestratorAgent();
-  const onDevice = () => isOnDeviceModelEndpoint(rt._rt.models.getModel(agent.model.provider, agent.model.modelId)?.baseUrl);
-  if (!onDevice()) return { content: null, defer: true };
   const [st, pr, forgotten] = await Promise.all([
     rt.harness.snapshot(KuloStateDoc, BG), rt.harness.snapshot(KuloProjectsDoc, BG), rt.personality.getForgottenTerms(),
   ]);
@@ -551,7 +515,6 @@ export async function reviewRelationship(rt: HubRuntime, inp: { current: string;
   inp.signal.addEventListener("abort", abort, { once: true });
   try {
     if (inp.signal.aborted) throw new Error("协作关系更新已取消。");
-    if (!onDevice()) return { content: null, defer: true };
     const sub = await conv.submit({
       type: "input", whenBusy: "reject",
       content: JSON.stringify({

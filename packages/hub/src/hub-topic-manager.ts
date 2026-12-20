@@ -103,7 +103,6 @@ export interface HubTopicManagerDeps {
     extensions: (r: boolean) => D.Extension[]; tools: (r: boolean) => D.ToolRegistration[]; redactionExt: D.Extension; mainWorkspaceDir: string;
   };
   completeBackgroundTitle?: (i: { systemPrompt: string; userContent: string; signal?: AbortSignal }) => Promise<string | undefined>;
-  isOnDeviceModel(model: D.ModelRef): boolean;
   projection: {
     hydrateMessages: (es: readonly D.EntryRecord[], cid: number, c?: Ctx) => Promise<Msg[]>;
     projectTopicMessages: (v: D.ConversationView, cid: number) => Msg[]; projectTopicLiveState: (v: D.ConversationView, cid: number, c?: D.Conversation) => Live;
@@ -134,7 +133,7 @@ export class HubTopicManager {
     this.#d = deps;
     this.#tt = new KuloTopicTitles({
       harness: deps.harness, agent: () => deps.orchestrator.resolveAgent(), publish: (t) => this.emitTopics(t),
-      extensions: () => [deps.orchestrator.redactionExt], redact: this.#red, isOnDeviceModel: deps.isOnDeviceModel,
+      extensions: () => [deps.orchestrator.redactionExt], redact: this.#red,
       ...(deps.completeBackgroundTitle ? { completeBackgroundTitle: deps.completeBackgroundTitle } : {}),
     });
   }
@@ -681,7 +680,6 @@ const titleEligible = (st: Readonly<State> | undefined, id: string, reqP = true)
 };
 interface TopicTitleHost {
   harness: D.Harness; agent: () => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
-  isOnDeviceModel(model: D.ModelRef): boolean;
   publish: (ts: Topic[]) => void; extensions?: () => D.Extension[]; redact?: (t: string) => string;
   completeBackgroundTitle?: (i: { systemPrompt: string; userContent: string; signal?: AbortSignal; localOnly?: boolean }) => Promise<string | undefined>;
 }
@@ -740,14 +738,14 @@ export class KuloTopicTitles {
         const raw = await bg(compact({ systemPrompt: TITLE_INSTRUCTIONS, userContent: uc, signal: ctx.abortSignal, localOnly: job.localOnly }));
         if (raw) return this.#finish(id, "done", parseTopicTitle(raw));
       } catch {
-        // A separate title conversation is only eligible on this device.
+        // Fallback to a one-turn title conversation below.
       }
     }
     if (job.localOnly) return this.#closed ? undefined : this.#finish(id, "cancelled");
     let conv = job.conversationId == null ? undefined : await h.conversation(job.conversationId as D.ConversationId, ctx);
     if (!conv) {
       const selected = agent();
-      if (!this.#h.isOnDeviceModel(selected.model)) return this.#finish(id, "cancelled");
+      if (!selected.model.modelId.trim()) return this.#finish(id, "cancelled");
       conv = await h.createConversation({
         ownership: { kind: "ownerless" },
         agent: { ...selected, extensions: this.#h.extensions?.() ?? [], tools: [], modelTools: [], maxTurns: 1, instructions: TITLE_INSTRUCTIONS },
@@ -759,8 +757,6 @@ export class KuloTopicTitles {
         return true;
       }))) return void this.#pend.delete(id);
     }
-    const actual = (await conv.agent(ctx)).model;
-    if (!actual || !this.#h.isOnDeviceModel(actual)) return this.#finish(id, "cancelled");
     const sub = await conv.submit({ type: "input", whenBusy: "reject", requestId: `kulo:topic-title:${id}`, content: uc }, ctx);
     const settled = await sub.wait(ctx);
     const entry = (await conv.entries({}, 8, undefined, ctx)).items.find(D.AssistantEntry.is);

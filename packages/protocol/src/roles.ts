@@ -1,5 +1,5 @@
 import type { ChatDisplayItem, IdentityVersion, KuloLanguage, LiveStreamState, RolePreset, RoleThinkingEffort } from "./domain.js";
-import type { ExternalClientConnection } from "./external-agents.js";
+import { HUB_REMOTE_ENV_ID, isHubRemoteAgentBinding, type ExternalClientConnection } from "./external-agents.js";
 import type { AppearanceCustomization } from "./appearance.js";
 
 // --- Built-in Worker Role Presets & Localization ---
@@ -102,17 +102,18 @@ export function hasAvailableExternalWorker(
   onlineEnvIds?: ReadonlySet<string>,
 ): boolean {
   const isEnvAvailable = (envId: string | undefined): boolean =>
-    onlineEnvIds === undefined ? true : Boolean(envId && onlineEnvIds.has(envId));
+    envId === HUB_REMOTE_ENV_ID || (onlineEnvIds === undefined ? true : Boolean(envId && onlineEnvIds.has(envId)));
 
   for (const role of Object.values(roles ?? {})) {
     if (!role || role.enabled === false || !isExternalRolePreset(role)) continue;
+    if (isHubRemoteAgentBinding(role.external)) return true;
     const cid = role.externalClientId?.trim();
     const envId = role.external?.envId ?? (cid ? externalClients?.[cid]?.envId : undefined);
     if (isEnvAvailable(envId)) return true;
   }
 
   for (const client of Object.values(externalClients ?? {})) {
-    if (client && isEnvAvailable(client.envId)) return true;
+    if (client && (isHubRemoteAgentBinding(client) || isEnvAvailable(client.envId))) return true;
   }
 
   return false;

@@ -87,7 +87,7 @@ beforeEach(() => {
   vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
   stubEnv({
     KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "",
-    KULO_HINDSIGHT_API_KEY: "", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "",
+    HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "",
     NO_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "", no_proxy: "",
   });
 });

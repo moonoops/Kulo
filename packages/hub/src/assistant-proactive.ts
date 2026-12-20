@@ -289,7 +289,7 @@ export interface ProactiveWakeHost {
   available?: import("./ongoing-plan.js").PlanAuthority;
   harness: Harness; redact(t: string): string; agentName(): string;
   canMutateState(): boolean; isVoiceCallActive(): boolean;
-  shouldSkipCloudWake(target?: ModelRef | null, usesExternalAgent?: boolean): Promise<boolean | "background_cloud_not_authorized">;
+  shouldSkipCloudWake(target?: ModelRef | null, usesExternalAgent?: boolean): Promise<boolean>;
   queueChat<T>(topicId: string, fn: () => Promise<T>): Promise<T>;
   resolveWatchedTopic(topicId: string, ctx: Context): Promise<{ topicId: string; conversation: Conversation }>;
   resumeIfNotRecovering(): void; onItemsChanged(rev: number, items: AssistantItemView[]): void;
@@ -512,7 +512,7 @@ export class AssistantProactiveWakeService {
     const cooled = !input.isCritical && !hasRule && priorSit?.lastWokenAt !== undefined && now - priorSit.lastWokenAt < cooldownMs;
     const early = cooled || isDup ? "suppress" : h.isVoiceCallActive() ? "voice" : await h.shouldSkipCloudWake();
     if (early) {
-      const cardOnly = early === true || early === "background_cloud_not_authorized";
+      const cardOnly = early === true;
       const saved = await this.#cardOnly(input, cardOnly || (early === "voice" && input.isCritical), cardOnly ? now : undefined, validatePriv, candTopic);
       if (early === "suppress") return { status: isDup ? "deduplicated" : "cooled_down" };
       if (typeof saved === "string") return { status: saved };
@@ -523,7 +523,7 @@ export class AssistantProactiveWakeService {
       if (!saved) return { status: "dismissed" };
       this.#recordRecent(input, now);
       this.#notifyCard(notif, candTopic);
-      return { status: "fallback_notified", topicId: candTopic, reason: early === true ? "usage_capped" : early };
+      return { status: "fallback_notified", topicId: candTopic, reason: "usage_capped" };
     }
 
     type Attempt = ExecuteProactiveWakeOutcome | { status: "fallback_root" };
@@ -579,7 +579,7 @@ export class AssistantProactiveWakeService {
           const target = (await tx.doc(AgentDoc, watched.conversation.id)).model;
           const assistant = await resolveConversationAssistant(tx, convId);
           const blocked = await h.shouldSkipCloudWake(target ?? null, Boolean(assistant.mainBrain));
-          if (blocked) return { kind: "fallback" as const, reason: blocked === true ? "usage_capped" : blocked, itemsChanged };
+          if (blocked) return { kind: "fallback" as const, reason: "usage_capped", itemsChanged };
           const entryData = compact({
             eventKind: "assistant_proactive_wake" as const, wakeId, situationId: sitId,
             wakeUrgency: (input.isCritical ? "critical" : "high") as "critical" | "high",

@@ -77,7 +77,7 @@ function isolateEnv() {
   const exists = fs.existsSync;
   vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
   registerCleanup(() => vi.restoreAllMocks());
-  stubEnv(blankEnv("KULO_MODEL KULO_DEFAULT_PROVIDER KULO_API_KEY OPENAI_API_KEY KULO_SEARCH_API_KEY KULO_HINDSIGHT_API_KEY KULO_HINDSIGHT_ROUTER_API_KEY KULO_HINDSIGHT_WORKER_API_KEY KULO_HINDSIGHT_SHARED_READ_API_KEY"));
+  stubEnv(blankEnv("KULO_MODEL KULO_DEFAULT_PROVIDER KULO_API_KEY OPENAI_API_KEY KULO_SEARCH_API_KEY"));
 }
 
 function mockMcp(opts: { name: string; getTools: () => Tool[]; onCall: (n: string,

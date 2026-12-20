@@ -69,7 +69,7 @@ afterEach(() => vi.restoreAllMocks());
 
 async function mkHub(opts: {
   stateDir?: string; port?: number; bindHost?: string | false; enableLocalEnv?: boolean;
-  envTokens?: Record<string, string>; memory?: KuloHubConfigOverrides["memory"];
+  envTokens?: Record<string, string>;
   respond?: ScriptedFn; serverOpts?: KuloHubServerOptions; withTitleRouter?: boolean;
   roles?: Record<string, RolePreset>;
 } = {}) {
@@ -84,7 +84,7 @@ async function mkHub(opts: {
     http: { host: opts.bindHost === false ? undefined : (opts.bindHost ?? "0.0.0.0"),
       port: opts.port ?? 0, ...opts.serverOpts },
     config: { stateDir: dir, identityDir: j(dir, "identity"), localEnvRoot: j(dir,
-      "workspace"), envTokens: opts.envTokens ?? {}, workerEnvIds: [], memory: opts.memory,
+      "workspace"), envTokens: opts.envTokens ?? {}, workerEnvIds: [],
       ...(opts.roles ? { roles: opts.roles } : {}) },
   });
   const [hub, srv, api] = [fx.hub, fx.server!, fx.api!];
@@ -1004,10 +1004,10 @@ describe("capability workflow & multi-device skill worker resolution", () => {
     eq((await h2.capabilities.snapshot()).capabilities, []);
   }, 60_000);
 
-  it.skipIf(!NATIVE_WORKERS)("gates Skills by Computer Use toggles & memory knowledge guidance", async () => {
+  it.skipIf(!NATIVE_WORKERS)("gates Skills by Computer Use toggles", async () => {
     stubCleanEnv();
     stubEnv({ KULO_COMPUTER_USE: "browser,desktop" });
-    const runSkillHub = async (memory?: KuloHubConfigOverrides["memory"]) => {
+    const runSkillHub = async () => {
       const reqs: TranscriptContext[] = [];
       let mainOps: Array<{ name: string; args: Rec }> = [];
       let mainStep = 0;
@@ -1017,7 +1017,7 @@ describe("capability workflow & multi-device skill worker resolution", () => {
         x.finish("completed");
       };
       const f = await mkHub({
-        bindHost: "127.0.0.1", enableLocalEnv: true, memory,
+        bindHost: "127.0.0.1", enableLocalEnv: true,
         ...defaultMockRolesAndClients(),
         respond: (ctx) => {
           reqs.push(ctx);
@@ -1060,7 +1060,7 @@ describe("capability workflow & multi-device skill worker resolution", () => {
       { name: "kulo_skill_read", args: { id: "interactive-html" } },
     ]);
     ["browser-automation", "desktop-automation", "interactive-html"].forEach((id) => is(hasSkill(h1.reqs[0]!, id), true));
-    ["image-generation", "video-generation", "hindsight-knowledge"].forEach((id) => is(hasSkill(h1.reqs[0]!, id), false));
+    ["image-generation", "video-generation"].forEach((id) => is(hasSkill(h1.reqs[0]!, id), false));
     eq([mr1.length, mr1.every((r) => !r.isError)], [3, true]);
 
     let r1Mat: { id?: string; bundle?: { sourceDir: string } | null; content?: string } = {};
@@ -1115,30 +1115,6 @@ describe("capability workflow & multi-device skill worker resolution", () => {
       eOff.enabledMcpTools?.includes("kulo_desktop") ?? false,
       browserDenied, desktopDenied,
     ], [false, false, false, false, true, true]);
-
-    stubEnv({ KULO_COMPUTER_USE: "" });
-    const h2 = await runSkillHub({ enabled: true, knowledgeGuidanceEnabled: false,
-      endpoint: "http://127.0.0.1:19999", accessMode: "kulo", routerApiKey: "r".repeat(36),
-      workerApiKey: "w".repeat(36) });
-    const mOff = await h2.askMain("mem-off", [{ name: "kulo_skill_read", args: { id: "hindsight-knowledge" } }]);
-    const reqMemOff = h2.reqs.at(-1)!;
-    await h2.disp("mem-off-w", async (x) => {
-      await x.callHubTool(h2.hub, "kulo_task_report", { state: "ready", summary: "done" });
-      x.finish("completed");
-    });
-    const postM = await h2.api.post<{ connection: { knowledgeGuidanceEnabled?: boolean } }>("/api/memory/service/knowledge-guidance",
-      { enabled: true, expectedRevision: h2.hub.getSettingsView().blocks.memory.revision });
-    const mOn = await h2.askMain("mem-on", [{ name: "kulo_skill_read", args: { id: "hindsight-knowledge" } }]);
-    const reqMemOn = h2.reqs.at(-1)!;
-    await h2.disp("mem-on-w", async (x) => {
-      await x.callHubTool(h2.hub, "kulo_task_report", { state: "ready", summary: "done" });
-      x.finish("completed");
-    });
-    eq([hasSkill(reqMemOff, "hindsight-knowledge"), mOff[0]?.isError,
-      postM.status, postM.data.connection.knowledgeGuidanceEnabled,
-      hasSkill(reqMemOn, "hindsight-knowledge"), mOn[0]?.isError,
-      h2.extReqs.at(-1)?.memoryEnabled, h2.extReqs.at(-1)?.enabledMcpTools?.includes("kulo_memory_recall")],
-      [false, true, 200, true, true, false, true, true]);
   }, 60_000);
 
   it("resolves orchestrator multi-device Skills when online & denies on disconnect", async () => {

@@ -7,7 +7,6 @@ import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { evaluateTicketAgentBlock } from "../agent-routing.js";
 import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc, selectActiveAssistantItems } from "../assistant-state.js";
-import { dropDisabledCloudSources } from "../background-cloud-access.js";
 import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
 import type { KuloHubConfig } from "../config.js";
 import type { KuloConnections } from "../connections.js";
@@ -39,8 +38,8 @@ import * as VC from "../voice-call-summary.js";
 import type { KuloVoiceCallsOptions, VoiceCallSummaryInput } from "../voice-calls.js";
 import { VoiceError, type VoiceAsrEngine } from "../voice-service.js";
 import { closeHubRuntime, probeHubModel, providerModelSourcesOf, syncHubProviderVoiceModels } from "./hub-bootstrap.js";
-import { confirmMemoryServiceOperation, submitUiAction, transcribeHubVoiceAsset, waitBrieflyForMemoryJob } from "./hub-confirmations.js";
-import { isLoopbackEndpointUrl, normalizeModelConfig, resolveAgentModelAndThinking, type HubEventListener, type HubExtensionsBundle } from "./hub-extensions.js";
+import { submitUiAction, transcribeHubVoiceAsset } from "./hub-confirmations.js";
+import { normalizeModelConfig, resolveAgentModelAndThinking, type HubEventListener, type HubExtensionsBundle } from "./hub-extensions.js";
 import { createHubServices, type ClusterDirtyKind, type HubServiceRegistry, type HubServices } from "./hub-kernel.js";
 import { wireHubServices, type HubInternals } from "./hub-wiring.js";
 import { compact } from "./validation.js";
@@ -57,6 +56,7 @@ export interface HubRuntimeInit {
   ext: HubExtensionsBundle;
   voiceAsr?: VoiceAsrEngine; voiceOpenLive?: KuloVoiceCallsOptions["openLive"];
   watchdogCheckIntervalMs: number; watchdogStallMsOverride?: number;
+  remoteAgentFetch?: typeof fetch; remoteAgentAllowPrivateNetwork?: boolean;
   bootGate: BootGateStartResult; bootWasFailover: boolean; kuloScrubDigest?: string; hasCustomStorage?: boolean;
 }
 
@@ -189,14 +189,6 @@ export class HubRuntime {
     return (r.customizationInstance = svc);
   }
   submitUiAction(inp: P.UiActionInput, _opts?: { approverPrincipalId?: string }) { return submitUiAction(this, inp); }
-  async executeMemoryServiceJob(inp: { jobId: string; clientId: string }) {
-    await this.memoryService.decide(inp.jobId, inp.clientId, "confirm");
-    await waitBrieflyForMemoryJob(this.harness, inp.jobId, 4_000);
-    return this.memoryService.snapshot(inp.clientId);
-  }
-  confirmMemoryServiceOperation(inp: { conversationId: number; callId: string; job: P.MemoryServiceJob }) {
-    return confirmMemoryServiceOperation(this, inp);
-  }
   transcribeVoiceAsset(assetId: string, opts: ChatVoiceTarget, c = BG): Promise<P.ChatAttachment> {
     return transcribeHubVoiceAsset(this, assetId, opts, c);
   }
@@ -259,7 +251,6 @@ export class HubRuntime {
         const mute = inp.muteApp?.trim(), unmute = inp.unmuteApp?.trim();
         if (mute && mute.length <= 255) muteAssistantAppInDoc(doc, mute, Date.now());
         if (unmute) doc.mutedApps = doc.mutedApps.filter((a) => a !== unmute);
-        dropDisabledCloudSources(doc);
         doc.revision += 1;
         return { enabled: doc.enabled, mutedApps: [...doc.mutedApps], rev: doc.assistantRevision, items: cloneDurable(doc.items) };
       }, c);
@@ -357,21 +348,15 @@ export class HubRuntime {
     const owner = boundNodeId ?? ctx.legacyLocalNodeId;
     return Boolean(owner && owner !== ctx.localNodeId);
   }
-  _effectiveMemoryConfig(mem: Settings.KuloDurableSettings["memory"]): Settings.KuloDurableSettings["memory"] {
-    return mem.enabled && (this.memoryRuntime?.builtinMemory.replicaPaused
-      || (isLoopbackEndpointUrl(mem.endpoint) && this._isLoopbackPaused((mem as { boundNodeId?: string }).boundNodeId)))
-      ? { ...mem, enabled: false } : mem;
-  }
   _resolveOrchestratorAgent(assistant?: P.TopicAssistant) {
     const current = this._liveSettings.model;
     const m = assistant && !assistant.mainBrain ? { ...current, defaultProvider: assistant.defaultProvider, defaultModel: assistant.defaultModel, thinkingLevel: assistant.thinkingLevel } : current;
     return resolveAgentModelAndThinking(this._rt.models, this._rt.providerId, m.defaultProvider, m.defaultModel, m.thinkingLevel, m);
   }
   _surfaceRuntimeState(audience: TS.ToolSurfaceAudience, extra: Partial<Omit<TS.ToolSurfaceRuntimeState, "audience">> = {}): TS.ToolSurfaceRuntimeState {
-    const r = this._rt, mem = this._effectiveMemoryConfig(this._liveSettings.memory), bm = this.memoryRuntime.builtinMemory;
+    const r = this._rt, bm = this.memoryRuntime.builtinMemory;
     return {
-      audience, memoryEnabled: mem.enabled, sharedMemoryEnabled: mem.enabled && mem.accessMode !== "private-only",
-      builtinMemoryEnabled: bm.isEffectiveActive(), builtinSharedMemoryEnabled: bm.isSharedEffectiveActive(),
+      audience, memoryEnabled: bm.isEffectiveActive(), sharedMemoryEnabled: bm.isSharedEffectiveActive(),
       ttsEnabled: r.ttsEnabled, webSearchAvailable: r.webSearchAvailable, customizationEnabled: Boolean(this.config.customization),
       deviceInviteAvailable: r.deviceController?.view()?.role === "hub",
       computerUseBrowserEnabled: r.computer.settings.browserEnabled, computerUseDesktopEnabled: r.computer.settings.desktopEnabled,
@@ -418,13 +403,8 @@ export class HubRuntime {
     return view;
   }
   async _applyLiveSettings(nextDoc: Settings.KuloDurableSettings, c: Context) {
-    const r = this._rt, prevRaw = this._liveSettings.memory;
-    const prevEff = this._effectiveMemoryConfig(prevRaw).enabled, upd = r.settingsStore.replace(nextDoc);
+    const r = this._rt, upd = r.settingsStore.replace(nextDoc);
     if (!upd.applied) return;
-    const curMem = this._liveSettings.memory;
-    if (prevEff !== this._effectiveMemoryConfig(curMem).enabled || prevRaw.enabled !== curMem.enabled || prevRaw.accessMode !== curMem.accessMode) {
-      await this.memoryRuntime.builtinMemory.onExternalEngineChanged(c);
-    }
     this.externalClientQuotas.reconcileFromSettings(this._liveSettings.roles, this._liveSettings.externalClients);
     if (upd.protectedPathsChanged) this.envManager.retireIdleWorkerEnvironments();
     if (upd.executionTrustModeChanged) {
@@ -615,6 +595,7 @@ export class HubRuntime {
     this.#emit((l) => l.onAssistantItems?.(rev, active));
   }
   _emitSettings(settings: P.KuloSettingsView) { this.#emit((l) => l.onSettings?.(settings)); }
+  _emitPersonalBotsUpdated(accountId?: string) { this.#emit((l) => l.onPersonalBotsUpdated?.(accountId)); }
   releaseHandoverBarrier(): void {
     this._rt.handoverBarrierActive = false;
     if (this._rt.handoverBarrierTimer) {

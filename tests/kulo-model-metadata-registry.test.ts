@@ -36,7 +36,7 @@ const PDF3: ModelModality[] = ["text", "image", "pdf"];
 const LV3 = ["low", "medium", "high"];
 const LV4 = ["low", "medium", "high", "xhigh"];
 const LVL = (vs: string[]) => vs.map((v) => ({ id: v, label: v, value: v }));
-const ENV0 = Object.fromEntries(["KULO_MODEL", "KULO_DEFAULT_PROVIDER", "KULO_API_KEY", "OPENAI_API_KEY", "KULO_HINDSIGHT_API_KEY"].map((k) => [k, ""]));
+const ENV0 = Object.fromEntries(["KULO_MODEL", "KULO_DEFAULT_PROVIDER", "KULO_API_KEY", "OPENAI_API_KEY"].map((k) => [k, ""]));
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 const match = (a: unknown, b: unknown) => expect(a).toMatchObject(b as Record<string, unknown>);
 const oc = (o: Record<string, unknown>) => expect.objectContaining(o);

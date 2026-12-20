@@ -18,13 +18,24 @@ import { isWithinCanonicalDir as within } from "./platform-fs.js";
  * has to route them through `kulo_dispatch`, where worker permissions reach Kulo's approval cards.
  */
 
+const MAIN_BRAIN_MCP_SERVER_UNDERSCORE = MAIN_BRAIN_MCP_SERVER_NAME.replace(/-/g, "_");
 export const MAIN_BRAIN_ALLOWED_PERMISSIONS: ReadonlySet<string> = new Set([
   "search_web", "web_search",
-  ...MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [`mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`, `mcp__${MAIN_BRAIN_MCP_SERVER_NAME}__${t}`]),
+  ...MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [
+    `mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`,
+    `mcp__${MAIN_BRAIN_MCP_SERVER_NAME}__${t}`,
+    `mcp_${MAIN_BRAIN_MCP_SERVER_UNDERSCORE}_${t}`,
+    `mcp__${MAIN_BRAIN_MCP_SERVER_UNDERSCORE}__${t}`,
+  ]),
 ]);
 const FALLBACK_TITLES: ReadonlySet<string> = new Set([
   ...MAIN_BRAIN_ALLOWED_PERMISSIONS,
-  ...MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [`Run mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`, `Run mcp__${MAIN_BRAIN_MCP_SERVER_NAME}__${t}`]),
+  ...MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [
+    `Run mcp_${MAIN_BRAIN_MCP_SERVER_NAME}_${t}`,
+    `Run mcp__${MAIN_BRAIN_MCP_SERVER_NAME}__${t}`,
+    `Run mcp_${MAIN_BRAIN_MCP_SERVER_UNDERSCORE}_${t}`,
+    `Run mcp__${MAIN_BRAIN_MCP_SERVER_UNDERSCORE}__${t}`,
+  ]),
 ]);
 
 export const isAllowedMainBrainPermission = (title: string, toolName?: string): boolean =>

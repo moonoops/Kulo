@@ -152,14 +152,16 @@ function configureSession() {
   const ses = session.fromPartition(identity.sessionPartition);
   ses.webRequest.onHeadersReceived((d, cb) => {
     const responseHeaders = { ...d.responseHeaders };
-    if (st.csp && d.webContentsId === window?.webContents.id && trusted(d.url) && d.resourceType === "mainFrame") {
+    const w = liveWin();
+    if (st.csp && w && d.webContentsId === w.webContents.id && trusted(d.url) && d.resourceType === "mainFrame") {
       responseHeaders["Content-Security-Policy"] = [st.csp]; responseHeaders["Referrer-Policy"] = ["no-referrer"];
     }
     cb({ responseHeaders });
   });
   ses.webRequest.onBeforeSendHeaders((d, cb) => {
     const requestHeaders = { ...d.requestHeaders };
-    if (st.token && cfg.shouldAuthorizeDesktopRequest(d, st.origin, window?.webContents.id, window?.webContents.mainFrame)) {
+    const w = liveWin();
+    if (st.token && cfg.shouldAuthorizeDesktopRequest(d, st.origin, w?.webContents.id, w?.webContents.mainFrame)) {
       requestHeaders.Authorization = `Bearer ${st.token}`;
     }
     cb({ requestHeaders });

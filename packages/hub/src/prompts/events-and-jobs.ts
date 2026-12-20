@@ -19,13 +19,6 @@ export const NOTIFICATION_CLASSIFIER_INSTRUCTIONS = [
   "`important: true` pairs only with `retain`; `advertisement: true` pairs only with `clear`. Under default rules, allow only `retain` or `clear` (only for clear advertisements with `advertisement: true`). Only custom user rules may select `collect` or `notify`. Always output `0` for `repeatMinutes` and `clearAfterHours`.",
 ].join("\n");
 
-export const HINDSIGHT_RETAIN_MISSIONS = {
-  private:
-    "Extract durable user preferences, explicit decisions, and personal background. Distinguish direct user statements, verified facts, and assistant inferences; never store credentials or secrets.",
-  shared:
-    "Extract verified project facts, attempted approaches, outcomes, verification evidence, and reusable engineering lessons. Distinguish plans or hypotheses from verified results, preserve project/ticket provenance, and never infer personal user data or store secrets.",
-} as const;
-
 const cappedList = (items: readonly string[], limit = 20) =>
   `${items.slice(0, limit).join(", ")}${items.length > limit ? " ..." : ""}`;
 

@@ -424,12 +424,6 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   const hubScripts = hb("scripts");
   if (existsSync(hubScripts)) for (const n of await fs.readdir(hubScripts)) if (n !== "voice-asr-worker.cjs") await rmForce(join(hubScripts, n), true);
   await cpRec(join(srcRoot, "packages/web/dist"), st("web/dist"));
-  if (!isWin(plat)) {
-    const dst = resolve(hub, "../../integrations/hindsight");
-    await fs.mkdir(dst, { recursive: true });
-    await cpRec(join(srcRoot, "integrations/hindsight/src"), join(dst, "src"), { filter: (f) => !f.includes(`${sep}__pycache__`) && !f.endsWith(".pyc") });
-    await fs.copyFile(join(srcRoot, "integrations/hindsight/pyproject.toml"), join(dst, "pyproject.toml"));
-  }
   for (const f of ["node_modules/.modules.yaml", "node_modules/.pnpm/lock.yaml", "node_modules/.pnpm-workspace-state-v1.json"]) await rmForce(st(f));
   if (isWin(plat)) await rmForce(st("node_modules/.pnpm"), true);
 

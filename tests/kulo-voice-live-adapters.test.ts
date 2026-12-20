@@ -55,11 +55,6 @@ vi.mock("ws", async () => {
   };
 });
 
-vi.mock("../packages/hub/src/hindsight.js", async (load) => ({
-  ...(await load<typeof import("../packages/hub/src/hindsight.js")>()),
-  executeHindsightTool: memory.execute,
-}));
-
 const KEY = "syn-live-k";
 const NO_PROXY = Object.fromEntries(["HTTP", "HTTPS", "ALL", "NO"].flatMap((k) => [[`${k}_PROXY`, ""], [`${k.toLowerCase()}_proxy`, ""]]));
 const oc = (o: Record<string, unknown>) => expect.objectContaining(o);
@@ -360,45 +355,38 @@ function ctxFx(o: { enabled?: boolean, privateOnly?: boolean, project?: boolean,
     conversationToTicket: {}, conversationToSubagent: {}, conversationToTopic: { [cid]: "t1" },
     topics: { t1: { id: "t1", conversationId: cid, ...(o.project ? { projectId: "p1" } : {}) } }, tickets: {},
   } as unknown as KuloDurableState;
-  const settings = resolveHubConfig({ memory: { enabled: Boolean(o.enabled), ...(o.privateOnly ? { accessMode: "private-only" } : {}) } });
-  const options = { conversation, harness: {} as Harness, state, memory: settings.memory, agentName: "Kulo", redact: (t: string) => t.replaceAll("sec-c", "[redacted]") };
+  const builtinMemoryRecall = o.enabled
+    ? (input: { conversationId: number; projectId?: string; query: string }) => memory.execute(input)
+    : undefined;
+  const options = { conversation, harness: {} as Harness, state, builtinMemoryRecall, agentName: "Kulo", redact: (t: string) => t.replaceAll("sec-c", "[redacted]") };
   return { render, run: () => createVoiceContext(options, BG) };
 }
 
 describe("Live context and hidden speech history", () => {
   beforeEach(() => {
     memory.execute.mockReset();
-    memory.execute.mockResolvedValue({ text: js({ results: [{ text: "warm" }] }) });
+    memory.execute.mockResolvedValue({ privateText: "- [2025-01-01] warm", sharedText: "" });
   });
 
   it("reuses persona without Router tools, scopes recall, handles failures, bounds redaction", async () => {
     const off = ctxFx();
     const r0 = await off.run();
-    hasAll(r0.instructions, ["id-k", "rel-l", "p-light", "Long-term memory (Hindsight) is currently disabled"]);
+    hasAll(r0.instructions, ["id-k", "rel-l", "p-light", "Long-term memory is currently disabled"]);
     eq([off.render.mock.calls.length, memory.execute.mock.calls.length, r0.history.at(-1), r0.messageIds], [0, 0, { role: "user", text: "v0" }, [1, 2]]);
     expect(r0.instructions).not.toContain("r-rule");
 
+    memory.execute.mockResolvedValue({ privateText: "- [2025-01-01] warm", sharedText: "- [2025-01-02] proj-note" });
     const proj = await ctxFx({ enabled: true, project: true }).run();
-    expect(memory.execute).toHaveBeenCalledTimes(2);
-    for (const [bank, scope, ex] of [["private", "global", { conversationId: "77" }], ["shared", "project", {}]] as const) {
-      expect(memory.execute).toHaveBeenCalledWith(oc({
-        bank, toolName: "hindsight_recall", caller: oc({ role: "router", projectId: "p1", ...ex }),
-        args: oc({ scope }), signal: expect.any(AbortSignal),
-      }));
-    }
-    hasAll(proj.instructions, ["warm", "Keep private Identity Agreement, Working Relationship, and personal memory out of delegated Worker tasks"]);
-
-    memory.execute.mockClear();
-    await ctxFx({ enabled: true, privateOnly: true }).run();
     expect(memory.execute).toHaveBeenCalledOnce();
-    match(memory.execute.mock.calls[0]![0], { bank: "private", caller: { role: "router" } });
+    expect(memory.execute).toHaveBeenCalledWith(oc({ conversationId: 77, projectId: "p1" }));
+    hasAll(proj.instructions, ["warm", "proj-note", "Keep private Identity Agreement, Working Relationship, and personal memory out of delegated Worker tasks"]);
 
-    memory.execute.mockResolvedValue({ isError: true, text: js({ code: "ISOLATION_UNVERIFIED" }) });
+    memory.execute.mockRejectedValue(new Error("store unavailable"));
     const fail = await ctxFx({ enabled: true }).run();
-    hasAll(fail.instructions, ["rel-l", "did not complete on call startup", "delegate to the Kulo backend first"]);
+    hasAll(fail.instructions, ["rel-l", "Built-in long-term memory is active", "delegate to the Kulo backend first"]);
     expect(fail.instructions).not.toContain("warm");
 
-    memory.execute.mockResolvedValue({ text: js({ results: [{ text: `sec-c${"记忆😀".repeat(20000)}` }] }) });
+    memory.execute.mockResolvedValue({ privateText: `sec-c${"记忆😀".repeat(20000)}`, sharedText: "" });
     const big = await ctxFx({ enabled: true, oversized: true }).run();
     expect(Buffer.byteLength(big.instructions)).toBeLessThan(48 * 1024);
     hasAll(big.instructions, ["[redacted]", "Content truncated"]);

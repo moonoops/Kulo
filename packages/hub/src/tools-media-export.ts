@@ -207,7 +207,7 @@ export function createMediaToolsExtension(options: MediaToolsOptions) {
     name: "kulo-media",
     tools: [
       mediaTool("kulo_media_capabilities",
-        "Read enabled image/video capability IDs, models, formats, `imageProfile` parameter options, and routing rules (without credentials). Direct unconfigured capabilities to Capabilities & Skills. 关键词：生图能力 视频生成配置 查看画图模型参数",
+        "Read enabled image capability IDs, models, formats, `imageProfile` parameter options, and routing rules (without credentials). Direct unconfigured capabilities to Capabilities & Skills. 关键词：生图能力 查看画图模型参数",
         {}, async (_args, api, context) => {
           await options.scope(api);
           const snap = await options.capabilities();
@@ -222,23 +222,20 @@ export function createMediaToolsExtension(options: MediaToolsOptions) {
               adapter: snap.connections.find((c) => c.id === connectionId)?.adapter,
             })),
             imageRouting: snap.imageRouting,
-          }, await resolveDeferredAddTools(api, context, ["kulo_generate_image", "kulo_generate_video", "kulo_media_job"]));
+          }, await resolveDeferredAddTools(api, context, ["kulo_generate_image", "kulo_media_job"]));
         }),
       mediaTool("kulo_generate_image",
         "Create or resume a durable image generation/edit job. Claim completion only after a job completes and returns real assets; check existing `job_id` via `kulo_media_job` before retrying. 关键词：生成图片 画图 生图 AI绘画 海报 插画 修图",
         {
           ...BASE_MEDIA_PARAMS,
-          format: optEnum(["png", "jpeg", "webp", "gif", "svg", "mp4"] as const),
+          format: optEnum(["png", "jpeg", "webp", "gif", "svg"] as const),
           aspect_ratio: optStr(), quality: optStr(),
           parameters: optStr("Optional JSON object matching capability imageProfile (size, quality, background, complexity, outputCompression, frameCount, frameDurationMs, thinkingLevel, grounding, svgModel, svgReasoning, custom)."),
           intent: optEnum(["generate", "edit", "animate", "vector"] as const),
           preference: optEnum(["balanced", "speed", "quality", "cost"] as const),
         }, genExec("image")),
-      mediaTool("kulo_generate_video",
-        "Create or resume a durable video job via the configured Flow Chrome subscription connection (never silently switches to paid APIs). Claim completion only after real assets are returned. 关键词：生成视频 AI视频 制作短片 动画视频",
-        { ...BASE_MEDIA_PARAMS, format: optEnum(["mp4"] as const) }, genExec("video")),
       mediaTool("kulo_media_job",
-        "List, inspect, resume, or stop media jobs in the current conversation/ticket (`resume` retrieves/verifies the original job without re-billing). 关键词：查询生图进度 视频任务状态 恢复停止媒体作业",
+        "List, inspect, resume, or stop media jobs in the current conversation/ticket (`resume` retrieves/verifies the original job without re-billing). 关键词：查询生图进度 恢复停止媒体作业",
         { action: strEnum(["list", "get", "resume", "stop"] as const), job_id: optStr() },
         async (args, api) => {
           const source = await options.scope(api);

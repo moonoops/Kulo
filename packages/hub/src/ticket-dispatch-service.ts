@@ -293,8 +293,9 @@ export class TicketDispatchService {
       fail(409, "no_external_worker_available", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请连接并选择可用的外部智能体（或启用隔离主脑）。");
     }
     const isAndroid = executionDomain === "android";
+    const isHubRemote = P.isHubRemoteAgentBinding(extBind);
     const targetIsLocal = isLocal(targetEnvId) || targetEnvId === "local";
-    if (proj && proposedEnv && proposedEnv !== proj.deviceId) fail(400, "project_binding_conflict", "执行设备必须与项目所属设备一致。");
+    if (proj && !isHubRemote && proposedEnv && proposedEnv !== proj.deviceId) fail(400, "project_binding_conflict", "执行设备必须与项目所属设备一致。");
     const pathApi = proj?.platform === "win32" || TD.isWinPath(proj?.workspaceDir ?? "") ? path.win32 : path.posix;
     if (proj && nonEmpty(p.workspaceDir)) {
       const projRoot = pathApi.resolve(proj.workspaceDir);
@@ -335,7 +336,7 @@ export class TicketDispatchService {
       const phone = getEnv(id);
       if (!P.hasAndroidNativeCapability(phone) || !phone?.capabilities.includes("android-native-v1")) fail(409, "android_device_unavailable", `手机 ${id} 尚未接入原生控制协议。`);
     }
-    if (fixedTargetId) {
+    if (fixedTargetId && !isHubRemote) {
       if (fixedTarget?.executionKind === "native-device") {
         if (!androidDeviceIds.length || androidDeviceIds.some((id) => id !== fixedTargetId)) {
           fail(403, "target_device_conflict", "任务必须使用当前会话明确选择的手机。");
@@ -344,22 +345,22 @@ export class TicketDispatchService {
         fail(403, "target_device_conflict", "任务必须使用当前会话明确选择的电脑。");
       }
     }
-    if (!targetDesc && !proj) throw new Error(`Execution environment '${targetEnvId}' is not registered. Available: ${envs.map((e) => e.id).join(", ")}`);
+    if (!targetDesc && !proj && !isHubRemote) throw new Error(`Execution environment '${targetEnvId}' is not registered. Available: ${envs.map((e) => e.id).join(", ")}`);
 
     const sep = proj ? pathApi.sep : targetDesc?.platform === "win32" ? "\\" : "/";
-    const cleanRoot = isAndroid ? "" : (targetDesc?.rootDir ?? pathApi.dirname(proj!.workspaceDir)).replace(/[\\/]+$/, "");
+    const cleanRoot = isAndroid || isHubRemote ? "" : (targetDesc?.rootDir ?? pathApi.dirname(proj!.workspaceDir)).replace(/[\\/]+$/, "");
     const scratchRoot = proj?.scratchRoot ?? `${cleanRoot}${sep}scratch`;
     const parent = p.parentTicketId ? st0?.tickets[p.parentTicketId] : undefined;
     if (p.parentTicketId && (!parent?.externalExecution || parent.status !== "running" || parent.delegation?.mode === "standard" || !parent.externalExecution.allowSubagents || parent.projectId !== proj?.id)) {
       fail(403, "external_parent_invalid", "子任务的父级执行资格或项目范围已失效。");
     }
-    const reqRO = Boolean(reviewTarget || rolePreset?.readOnly || routing.readOnly || (parent && P.isEffectiveExternalReadOnly(parent)) || p.workspaceMode === "read_only");
+    const reqRO = Boolean(isHubRemote || reviewTarget || rolePreset?.readOnly || routing.readOnly || (parent && P.isEffectiveExternalReadOnly(parent)) || p.workspaceMode === "read_only");
     const isReadOnly = reqRO;
     const defWrite: P.ExternalWorkspaceMode = targetTrust === "trusted" ? "direct" : "staged";
     if (!reqRO && p.workspaceMode === "staged" && (!proj || extBind.kind === "grok-bot")) {
       fail(409, "staging_unavailable", "暂存需要支持隔离副本的项目，未改为直接写入。");
     }
-    const extWs: P.ExternalWorkspaceMode | undefined = !proj ? undefined : reqRO ? "read_only" : p.workspaceMode ?? defWrite;
+    const extWs: P.ExternalWorkspaceMode | undefined = isHubRemote || !proj ? undefined : reqRO ? "read_only" : p.workspaceMode ?? defWrite;
     const effExecMode = P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: targetDesc, isLocal: targetIsLocal });
     const clientId = workerClientId(rolePreset)!;
     const extClientModels = clients?.[clientId]?.models ?? [];
@@ -491,11 +492,11 @@ export class TicketDispatchService {
 
       const txTopicId = originTopicId;
       const ticketId = `T-${String(st.nextTicketNumber++).padStart(4, "0")}`;
-      const workspaceDir = isAndroid ? "" : proj?.workspaceDir || nonEmpty(p.workspaceDir) || (() => {
+      const workspaceDir = isAndroid || isHubRemote ? "" : proj?.workspaceDir || nonEmpty(p.workspaceDir) || (() => {
         const inf = inferWs();
         return inf.kind === "default" ? `${cleanRoot}${sep}table${sep}${ticketId}-${slug(p.title)}` : inf.dir;
       })();
-      const scratchDir = isAndroid ? undefined : `${scratchRoot}${sep}${ticketId}`;
+      const scratchDir = isAndroid || isHubRemote ? undefined : `${scratchRoot}${sep}${ticketId}`;
       const now = Date.now();
       const supersededIds: string[] = [];
       for (const sup of p.supersedes ?? []) {

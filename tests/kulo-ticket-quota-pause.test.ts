@@ -1114,7 +1114,7 @@ describe("Timing, Transcript, Display & Workspace", () => {
     vi.spyOn(fs,
       "existsSync").mockImplementation((file) => (path.basename(String(file)) === ".env" ? false : exists(file)));
     stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "",
-      OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "" });
+      OPENAI_API_KEY: "" });
     const HK = "completedTaskDisplayHours" as const;
     const mkDoc = () => {
       const d = SetDoc.definition.initial();

@@ -112,7 +112,7 @@ function makeWav() {
 async function openAndroidHub(textOnly = false) {
   const exists = fs.existsSync;
   vi.spyOn(fs, "existsSync").mockImplementation((p) => (path.basename(String(p)) === ".env" ? false : exists(p)));
-  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "" });
+  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_ENV_TOKENS: "" });
   const initial: string[][] = [];
   const baseExt = defaultMockRolesAndClients({ envId: "local", includeReadOnly: true });
   const roles = { ...baseExt.roles, coder: { ...baseExt.roles.coder!, allowSubagents: true } };
@@ -687,10 +687,14 @@ describe("native Android model tools (v3) & notification classifier", () => {
     const bgF = mkClassifier(RET, bg);
     eq([(await bgF.run({ notificationId: "1".repeat(64) })).decision, calls(bgF.complete)], [{ action: "clear", advertisement: true }, 0]);
     eq([(await bgF.run({ notificationId: "2".repeat(64) })).decision, calls(bg), calls(bgF.complete)], [{ action: "retain" }, 2, 1]);
-    const blocked = mkClassifier(RET, vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce("bad"));
-    blocked.getModel.mockReturnValue({ maxTokens: 4000, baseUrl: "https://untouched.example/v1" });
-    for (const key of ["3", "4"]) is((await blocked.run({ notificationId: key.repeat(64) })).error, "notification_model_required");
-    expect(blocked.complete).not.toHaveBeenCalled();
+    const remote = mkClassifier(RET, vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce("bad"));
+    remote.getModel.mockReturnValue({ maxTokens: 4000, baseUrl: "https://api.example/v1" });
+    for (const key of ["3", "4"]) eq((await remote.run({ notificationId: key.repeat(64) })).decision, { action: "retain" });
+    is(calls(remote.complete), 2);
+    const missing = mkClassifier(RET, vi.fn().mockResolvedValueOnce(undefined));
+    missing.getModel.mockReturnValue(undefined);
+    is((await missing.run({ notificationId: "5".repeat(64) })).error, "notification_model_required");
+    expect(missing.complete).not.toHaveBeenCalled();
     const f = mkClassifier();
     const sec = { notification: { ...sample.notification, text: "private-token" } };
     const first = await f.run(sec);

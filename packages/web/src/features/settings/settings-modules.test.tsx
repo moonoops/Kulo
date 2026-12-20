@@ -77,7 +77,7 @@ describe("capability workspace", () => {
     status: "pending", createdAt: 1, expiresAt: Date.now() + 60_000,
   };
   const dev = makeEnvNode({
-    id: "mac-one", name: "书房 Mac", capabilities: ["flow-browser"],
+    id: "mac-one", name: "书房 Mac", capabilities: ["agent-browser"],
   });
   const renWs = (
     next: CapabilitiesWorkspaceSnapshot | null = snap,
@@ -93,45 +93,29 @@ describe("capability workspace", () => {
       />,
     );
 
-  it("renders read-only views, statuses, and 6 tabs", () => {
+  it("renders read-only views, statuses, and 5 tabs", () => {
     const html = renWs();
     has(html, ["产品图片", "可用", "GIF", 'aria-label="管理产品图片"']);
     expect(html).not.toMatch(/<(input|select|form)\b/);
     cnt(html, /role="columnheader"/g, 5);
     eq([
       capabilityStatusLabel(cap),
-      capabilityStatusLabel({ ...cap, kind: "video", formats: ["mp4"] }),
       capabilityStatusLabel({ ...cap, allowTaskGeneration: false, status: "ready" }),
       capabilityStatusLabel({ ...cap, enabled: false }),
       skillStatusLabel(skill),
       skillStatusLabel({ ...skill, diagnostics: ["缺少依赖"] }),
-    ], ["可用", "待验证", "待授权", "已停用", "已启用", "需处理"]);
+    ], ["可用", "待授权", "已停用", "已启用", "需处理"]);
 
     has(renWs(snap, { kind: "skill", id: skill.id }), [
       'aria-label="编辑image-generation"', "导入技能",
     ]);
-    const vidSnap: CapabilitiesWorkspaceSnapshot = {
-      ...snap,
-      capabilities: [{
-        ...cap, id: "video-a", name: "Flow 视频", kind: "video",
-        formats: ["mp4"], modelId: "veo", status: "needs_auth",
-      }],
-      connections: [{
-        id: "connection-a", name: "Flow", adapter: "flow-browser",
-        browserEnvId: dev.id, profileRef: "flow-one",
-        hasCredential: false, revision: 1,
-      }],
-    };
-    has(
-      renWs(vidSnap, { kind: "capability", id: "video-a" }, "video"),
-      ["Google Flow · 会员网页", "书房 Mac", 'aria-pressed="true"'],
-    );
-    eq(capabilityTargetView({ kind: "capability", id: "video-a" }, vidSnap), "video");
+    eq(capabilityTargetView({ kind: "capability", id: cap.id }, snap), "image");
 
     ord(
       html,
-      ...["图像", "语音", "视频", "搜索", "电脑操控", "技能"].map((l) => `>${l}<`),
+      ...["图像", "语音与通话", "搜索", "电脑操控", "技能"].map((l) => `>${l}<`),
     );
+    has(html, [], [">视频<", "Google Flow"]);
     expect(renWs({ ...snap, computerUse: { browserEnabled: true, desktopEnabled: false } }, undefined, "computer"))
       .toContain("浏览器操控");
     expect(renWs(null, undefined, undefined, { loading: true })).toContain("加载中");
@@ -155,11 +139,8 @@ describe("capability workspace", () => {
     expect(store).not.toHaveBeenCalled();
 
     const submit = vi.spyOn(kuloRest, "submitCapabilityInput").mockResolvedValue(undefined);
-    const complete = vi.spyOn(kuloRest, "completeCapabilityBrowserInput").mockResolvedValue(undefined);
     await rej(submitSetupInput(secReq, "tab-b", "s"), "发起配置的窗口");
     await rej(submitSetupInput({ ...secReq, expiresAt: 0 }, "tab-a", "s"), "过期");
-    await submitSetupInput({ ...secReq, kind: "browser", envId: dev.id }, "tab-a", "");
-    expect(complete).toHaveBeenCalledWith(secReq.id, "tab-a");
     await submitSetupInput(secReq, "tab-a", "s", true);
     expect(submit).toHaveBeenCalledWith(secReq.id, { clientId: "tab-a", cancel: true });
     eq(safeSetupInputError(new Error("Rejected sample-credential"), " sample-credential "), "Rejected [已隐藏]");

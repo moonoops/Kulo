@@ -199,10 +199,6 @@ const router = createHubRouter<HubHttpRouteContext>([
     const mode = b.mode;
     const withWs = qStr(c, "includeWorkspace") === "1";
     const wrap = async (extra: Record<string, unknown>) => compact({ ...extra, snapshot: withWs ? await c.hub.getAssistantWorkspace() : undefined, ...hostFlags(c) });
-    if (b.action === "authorize_cloud" || b.action === "revoke_cloud") {
-      if (mode !== undefined) throw httpErr(400, "", "请分开设置模型与云端授权。");
-      return wrap({ backgroundModel: await c.hub.ambientModel.configureCloudAccess(b) });
-    }
     if (mode !== "auto" && mode !== "local-managed" && mode !== "kulo-provider") throw httpErr(400, "", "后台模型模式无效。");
     if (mode === "local-managed") {
       const adv = c.hub.ambientModel.advise();

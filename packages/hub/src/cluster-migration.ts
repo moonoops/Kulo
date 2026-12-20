@@ -1,6 +1,5 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
-import { KuloCapabilitiesDoc } from "./capabilities.js";
 import { compact, isRecord } from "./core/validation.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -67,9 +66,6 @@ export async function migrateLegacyLocalReferences(harness: Harness, legacyLocal
         }
       }
     }
-    const cap = await tx.doc(KuloCapabilitiesDoc);
-    for (const c of Object.values(cap.connections)) if (c.browserEnvId === "local") { c.browserEnvId = t; r.capabilitiesUpdated = r.migrated = true; }
-    for (const i of Object.values(cap.inputs)) if (i.envId === "local") { i.envId = t; r.capabilitiesUpdated = r.migrated = true; }
   }, context);
   return r;
 }

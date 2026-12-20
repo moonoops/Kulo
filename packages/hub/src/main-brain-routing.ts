@@ -56,6 +56,7 @@ const SAFE_RUNNER_PERM_TITLES = new Set([
   "search_web", "web_search",
   ...P.MAIN_BRAIN_MCP_TOOL_NAMES.flatMap((t) => [
     `mcp_kulo-brain_${t}`, `mcp__kulo-brain__${t}`, `Run mcp_kulo-brain_${t}`, `Run mcp__kulo-brain__${t}`,
+    `mcp_kulo_brain_${t}`, `mcp__kulo_brain__${t}`, `Run mcp_kulo_brain_${t}`, `Run mcp__kulo_brain__${t}`,
   ]),
 ]);
 export function pickRunnerFallbackPermissionChoice(perm: P.ExternalAgentPermission): string {

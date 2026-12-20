@@ -3,7 +3,7 @@ import path from "node:path";
 import type { StoredAssistantEvent } from "../../packages/hub/src/assistant-ledger.js";
 import type {
   AppleHealthSyncBatch, AppleHealthSyncBatchV2, ConnectionSaveRequest,
-  ConnectorEventBatch, DevicePeerConfig, EnvNodeDescriptor, HindsightMemoryConfig,
+  ConnectorEventBatch, DevicePeerConfig, EnvNodeDescriptor,
   RawConnectorEvent, RolePreset, TicketCardView, TopicSummary, UiCardInput,
 } from "@kulo/protocol";
 import {
@@ -154,26 +154,6 @@ export function makeTopicSummary(
     title: "Design review",
     createdAt: now,
     updatedAt: now,
-    ...overrides,
-  };
-}
-
-export function makeHindsightConfig(
-  endpoint: string,
-  overrides: Partial<HindsightMemoryConfig> = {},
-): HindsightMemoryConfig {
-  return {
-    enabled: true,
-    endpoint,
-    endpoints: [],
-    caCertPem: "",
-    routerApiKey: "r".repeat(36),
-    workerApiKey: "w".repeat(36),
-    routerApiKeyEnv: "",
-    workerApiKeyEnv: "",
-    authFile: "",
-    autoAttachTopLevelRouters: false,
-    banks: { private: "private-bank", shared: "shared-bank" },
     ...overrides,
   };
 }

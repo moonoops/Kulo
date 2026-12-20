@@ -83,7 +83,7 @@ beforeEach(() => {
   vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
   stubEnv({
     KULO_SEARCH_API_KEY: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
-    KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
+    KULO_API_KEY: "", OPENAI_API_KEY: "",
   });
   runM.mockReset().mockResolvedValue({ sources: [SRC] });
   fetchM.mockReset().mockResolvedValue(undefined);

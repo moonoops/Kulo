@@ -1,0 +1,27 @@
+name = "kulo-bridge-relay"
+main = "src/adapters/cloudflare-worker.ts"
+compatibility_date = "2026-02-24"
+workers_dev = false
+preview_urls = false
+
+# Single official Cloudflare environment. Replace with your own zone hostname when self-hosting.
+[[routes]]
+pattern = "bridge.kulo.dev"
+custom_domain = true
+
+[[durable_objects.bindings]]
+name = "BRIDGE_AUTH"
+class_name = "BridgeRelayAuthDurableObject"
+
+[[durable_objects.bindings]]
+name = "BRIDGE_TUNNEL"
+class_name = "BridgeRelayTunnelDurableObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BridgeRelayAuthDurableObject", "BridgeRelayTunnelDurableObject"]
+
+[vars]
+# Set BRIDGE_SEAL_KEYS via Wrangler secrets (32-byte Base64URL key ring, e.g. "k1:<b64url>").
+# Optional: BRIDGE_ACTIVE_SEAL_KID, BRIDGE_REGISTER_SECRET.
+BRIDGE_FORWARD_TIMEOUT_MS = "30000"

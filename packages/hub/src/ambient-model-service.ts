@@ -8,16 +8,11 @@ import type { Api, Model, Models, UserMessage } from "@earendil-works/pi-ai";
 import * as P from "@kulo/protocol";
 import { preserveWindowsCoreEnv } from "@kulo/env";
 import type { AssistantBackgroundModelPersisted } from "./assistant-state.js";
-import type { StoredAssistantEvent } from "./assistant-ledger.js";
-import {
-  admitBackgroundEvent, backgroundFetch, changeCloudGrant, checkBackgroundBatch, cloudStatus, cloudTarget, matchesSorterRequest,
-  reserveBackgroundCall, type BackgroundBatch, type BackgroundCloudHost,
-} from "./background-cloud-access.js";
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import { buildAugmentedHostPath, findHostExecutable as findExecutable } from "./host-path.js";
 import { findProviderConnection, KULO_GATEWAY_PROVIDER_ID } from "./provider-connections.js";
-import { isOnDeviceModelEndpoint } from "./local-model-endpoint.js";
+import { isLoopbackBaseUrl } from "./usage-caps.js";
 import { ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries } from "./zero-tool-thinking.js";
 
 const GIB = 1024 ** 3;
@@ -36,7 +31,6 @@ export interface CompleteZeroToolMultimodalJsonInput {
 }
 export interface AmbientModelServiceHost {
   stateDir: string; models: Models; defaultModel(): { provider: string; modelId: string };
-  cloud?: BackgroundCloudHost;
   modelConfig?: () => AmbientModelConfigSlice; persistedConfig(): Promise<AssistantBackgroundModelPersisted>;
   saveConfig(next: AssistantBackgroundModelPersisted): Promise<void>; redact(text: string): string; onStatusChanged?: () => void;
   commandRunner?: (cmd: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
@@ -172,17 +166,17 @@ export class AmbientModelService {
       return {
         ...hw,
         recommendedMode: "auto",
-        reason: `本机内存（${ram}GB）或剩余磁盘空间偏紧，建议使用本机规则，暂缓需要模型的分析。`,
+        reason: `本机可用内存（${ram}GB）或剩余磁盘空间偏紧，建议选用较便宜的在线模型或局域网模型，避免常驻本机模型拖慢系统。`,
       };
     }
     if (ramGiB >= 16 && diskGiB >= 10) {
       return local("ollama", ramGiB >= 30 ? "qwen3:8b" : "qwen3:4b", ramGiB >= 30 ? 5.5 : 3,
         `本机为 ${hw.platform}/${hw.arch}（${ram}GB 内存），推荐使用 Ollama 常驻轻量模型跑后台摘要。`);
     }
-    return { ...hw, recommendedMode: "auto", reason: "当前宿主机资源有限，建议使用本机规则，暂缓需要模型的分析。" };
+    return { ...hw, recommendedMode: "auto", reason: "当前宿主机资源有限，建议选用较便宜的在线模型或局域网模型进行后台处理。" };
   }
 
-  async #resolveProviderModel(providerId?: string, modelId?: string, background = false): Promise<{ model: Model<Api> } | { reason: string }> {
+  async #resolveProviderModel(providerId?: string, modelId?: string): Promise<{ model: Model<Api> } | { reason: string }> {
     const pid = providerId?.trim() ?? ""; const mid = modelId?.trim() ?? "";
     if (!pid || !mid) return { reason: "请选择有效的供应商与对话模型。" };
     if (!P.isConversationModel({ id: mid }) || NON_CHAT_RE.test(mid)) return { reason: "仅支持选择对话文本模型作为后台处理模型。" };
@@ -199,8 +193,6 @@ export class AmbientModelService {
     }
     const model = this.#h.models.getModel(pid, mid);
     if (!model) return { reason: "所选后台模型不可用或尚未注册。" };
-    // Do not refresh or inspect credentials for an ineligible background destination.
-    if (background && !isOnDeviceModelEndpoint(model.baseUrl)) return { model };
     if (typeof this.#h.models.checkAuth === "function") {
       const auth = await this.#h.models.checkAuth(pid).catch(() => undefined);
       if (!auth) return { reason: "所选供应商尚未认证或密钥已失效。" };
@@ -211,7 +203,7 @@ export class AmbientModelService {
 
   async #resolveActiveModel(cfg: AssistantBackgroundModelPersisted, preferMain: boolean) {
     if (!preferMain && cfg.mode === "kulo-provider" && cfg.providerId && cfg.modelId) {
-      const res = await this.#resolveProviderModel(cfg.providerId, cfg.modelId, true);
+      const res = await this.#resolveProviderModel(cfg.providerId, cfg.modelId);
       if ("model" in res) return res.model;
     }
     const fb = this.#h.defaultModel();
@@ -220,45 +212,17 @@ export class AmbientModelService {
 
   async status(): Promise<P.AssistantBackgroundModelStatus> {
     const cfg = await this.#h.persistedConfig();
-    let cloud: P.AssistantBackgroundModelStatus["cloud"];
     let running = cfg.mode === "local-managed" ? this.#running : true;
     let error = cfg.mode === "local-managed" ? this.#lastError : undefined;
-    if (cfg.mode === "kulo-provider") {
-      const selected = await this.#resolveProviderModel(cfg.providerId, cfg.modelId, true);
-      running = "model" in selected && isOnDeviceModelEndpoint(selected.model.baseUrl);
-      const host = this.#h.cloud, doc = await host?.snapshot();
-      if (host && doc && doc.backgroundModel.revision === cfg.revision) {
-        cloud = cloudStatus(doc, cloudTarget("model" in selected ? selected.model : undefined), host.capped());
-        running ||= Boolean(cloud?.grant?.active);
-      }
-      if (!running) error = "reason" in selected ? "已选后台模型不可用，继续使用本机规则。"
-        : cloud?.grant ? "当前云端授权或预算不可用，继续使用本机规则。" : "未授权后台外发，继续使用本机规则。";
-    } else if (cfg.mode === "auto") {
-      running = isOnDeviceModelEndpoint((await this.#resolveActiveModel(cfg, false))?.baseUrl);
+    if (cfg.mode === "kulo-provider" && "reason" in (await this.#resolveProviderModel(cfg.providerId, cfg.modelId))) {
+      running = false;
+      error = "已选后台模型不可用，当前临时回退至默认模型";
     }
     return compact({
       mode: cfg.mode, engine: cfg.engine, modelId: cfg.modelId, providerId: cfg.providerId, running,
       endpoint: cfg.mode === "local-managed" ? this.#endpoint : undefined, error,
-      job: this.#job ? { ...this.#job } : undefined, revision: cfg.revision, cloud,
+      job: this.#job ? { ...this.#job } : undefined, revision: cfg.revision,
     });
-  }
-
-  async configureCloudAccess(input: Record<string, unknown>) {
-    const host = this.#h.cloud;
-    if (!host || this.#closed) throw codedError("background_config_unavailable", 409);
-    const cfg = await this.#h.persistedConfig();
-    const selected = input.action === "authorize_cloud" ? await this.#resolveProviderModel(cfg.providerId, cfg.modelId, true) : undefined;
-    await host.commit((doc) => changeCloudGrant(doc, input, selected && "model" in selected ? selected.model : undefined));
-    this.#h.onStatusChanged?.();
-    return this.status();
-  }
-
-  async captureEventAccess(event: StoredAssistantEvent) {
-    const host = this.#h.cloud;
-    if (!host || this.#closed || host.capped()) return;
-    const doc = await host.snapshot(), cfg = doc?.backgroundModel;
-    if (!doc || !cfg?.cloudGrant || cfg.mode !== "kulo-provider" || !cfg.providerId || !cfg.modelId) return;
-    return admitBackgroundEvent(doc, event, cloudTarget(this.#h.models.getModel(cfg.providerId, cfg.modelId)));
   }
 
   async configureAutoOrProvider(input: { mode: "auto" | "kulo-provider"; providerId?: string; modelId?: string }) {
@@ -345,7 +309,7 @@ export class AmbientModelService {
     const cfg = await this.#h.persistedConfig();
     if (!preferMain && cfg.mode === "local-managed" && cfg.modelId && this.#running && this.#endpoint) return false;
     const m = await this.#resolveActiveModel(cfg, preferMain);
-    return !isOnDeviceModelEndpoint(m?.baseUrl);
+    return Boolean(m && !isLoopbackBaseUrl(m.baseUrl));
   }
 
   async completeDedicatedBackgroundJson(input: { systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal; localOnly?: boolean }) {
@@ -381,7 +345,7 @@ export class AmbientModelService {
     return undefined;
   }
 
-  async completeZeroToolJson(input: { systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal; preferMainModel?: boolean; allowCloudFallback?: boolean }, batch?: BackgroundBatch) {
+  async completeZeroToolJson(input: { systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal; preferMainModel?: boolean; allowCloudFallback?: boolean }) {
     const cfg = await this.#h.persistedConfig();
     if (!input.preferMainModel && cfg.mode === "local-managed") {
       const local = await this.#completeLocal(cfg, input.systemPrompt, this.#h.redact(input.userContent), input.maxTokens ?? 800, input.signal);
@@ -389,7 +353,7 @@ export class AmbientModelService {
     }
     const model = await this.#resolveActiveModel(cfg, Boolean(input.preferMainModel));
     if (!model) throw new Error("assistant_model_unavailable");
-    return this.#completeModel(model, input, input.userContent, input.maxTokens ?? 1_200, undefined, batch);
+    return this.#completeModel(model, input, input.userContent, input.maxTokens ?? 1_200);
   }
 
   async completeZeroToolMultimodalJson(
@@ -428,55 +392,31 @@ export class AmbientModelService {
 
   async #completeModel(
     model: Model<Api>, input: CompleteZeroToolMultimodalJsonInput, content: UserMessage["content"], baseTokens: number,
-    foregroundHealth?: { canUseCloud(): boolean }, batch?: BackgroundBatch,
+    foregroundHealth?: { canUseCloud(): boolean },
   ) {
     if (this.#closed) throw codedError("ambient_model_closed");
     input.signal?.throwIfAborted();
     const deny = () => codedError("ambient_cloud_fallback_disallowed");
-    const local = isOnDeviceModelEndpoint(model.baseUrl);
-    const foreground = input.preferMainModel === true && input.allowCloudFallback === true ? foregroundHealth : undefined;
-    const host = this.#h.cloud;
-    const current = () => cloudTarget(this.#h.models.getModel(model.provider, model.id))?.id;
-    if (!local && !foreground) {
-      if (!host || !batch || input.preferMainModel || host.capped() || !matchesSorterRequest(batch, input.systemPrompt, content)) throw deny();
-      const doc = await host.snapshot();
-      if (!doc || !checkBackgroundBatch(doc, batch, model)) throw deny();
-      const selected = await this.#resolveProviderModel(model.provider, model.id);
-      input.signal?.throwIfAborted();
-      if ("reason" in selected || cloudTarget(selected.model)?.id !== batch.permit.targetId || this.#closed) throw deny();
-      if (!await host.commit((state) => !host.capped() && !this.#closed && !input.signal?.aborted &&
-        current() === batch.permit.targetId && reserveBackgroundCall(state, batch, model))) throw deny();
-      if (host.capped() || this.#closed || current() !== batch.permit.targetId) throw deny();
-    } else if (!local && !foreground?.canUseCloud()) {
-      throw deny();
-    }
-    input.signal?.throwIfAborted();
+    const checkAllowed = (target: Model<Api>) => {
+      if (isLoopbackBaseUrl(target.baseUrl)) return;
+      if (input.allowCloudFallback === false) throw deny();
+      if (foregroundHealth && !foregroundHealth.canUseCloud()) throw deny();
+    };
+    checkAllowed(model);
     const minThinking = resolveZeroToolThinkingLevel(model, this.#h.models);
     const needsHeadroom = minThinking !== "off" || (Boolean(model.reasoning) && model.api !== "anthropic-messages");
     const targetTokens = baseTokens + (needsHeadroom ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0);
     const userContent = typeof content === "string" ? this.#h.redact(content) : content;
-    const recheck = async (resolved = model) => {
-      const doc = await host?.snapshot();
-      input.signal?.throwIfAborted();
-      if (!host || !batch || !doc || host.capped() || this.#closed || current() !== batch.permit.targetId ||
-        !checkBackgroundBatch(doc, batch, resolved, true)) throw deny();
-    };
     const msg = await this.#h.models.completeSimple(model, {
       systemPrompt: input.systemPrompt, messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
     }, {
       signal: input.signal, maxTokens: model.maxTokens > 0 ? Math.min(targetTokens, model.maxTokens) : targetTokens,
       cacheRetention: "none", disableNativeTools: true,
       ...(minThinking !== "off" ? { reasoning: minThinking } : {}),
-      ...(!local && !foreground ? { maxRetries: 0, transport: "sse", fetch: backgroundFetch(model, recheck) } : {}),
       onPayload: (payload: unknown, resolved: Model<Api> = model) => {
-        const prepare = () => isGoogleThinkingApi(model.api) ? suppressGoogleThoughtSummaries(model.api, payload) : undefined;
         input.signal?.throwIfAborted();
-        if (local) {
-          if (!isOnDeviceModelEndpoint(resolved.baseUrl)) throw deny();
-        } else if (foreground) {
-          if (!foreground.canUseCloud()) throw deny();
-        } else return recheck(resolved).then(prepare);
-        return prepare();
+        checkAllowed(resolved);
+        return isGoogleThinkingApi(model.api) ? suppressGoogleThoughtSummaries(model.api, payload) : undefined;
       },
     } as Parameters<Models["completeSimple"]>[2]);
     if (msg.stopReason !== "stop" || msg.content.some((p) => p.type === "toolCall")) {

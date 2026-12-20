@@ -839,7 +839,6 @@ async function startRtHub(opts: { directory?: string; publicIngress?: PublicIngr
   const directory = opts.directory ?? useTempDir("kulo-rt-");
   const [paths, ws] = [resolveClusterPaths(directory), j(directory, "workspace")];
   fs.mkdirSync(ws, { recursive: true });
-  vi.stubEnv("KULO_HINDSIGHT_ENABLED", "false");
   const fx = await createHubFixture({
     enableLocalEnv: false, modelId: "rt",
     config: { stateDir: paths.hubStateDir, localEnvRoot: ws, workerEnvIds: [], model: { defaultProvider: "openai", defaultModel: "rt", thinkingLevel: "off", baseUrl: "http://127.0.0.1:9/v1" } },

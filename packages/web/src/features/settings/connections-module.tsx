@@ -14,7 +14,7 @@ import { ComposioAppsModal, ComposioConfigModal, McpOAuthModal } from "./composi
 import { CredentialConfigModal, SshFollowupModal, type CredentialModalKind } from "./connection-followup";
 import { ConnectionIcon } from "./connection-icon";
 import { AddAppModal } from "./mcp-add-modal";
-import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
+import type { SettingsAssistantEntryIntent, SshCredentialPrefill } from "./settings-assistant-actions";
 import { ActionMenu, TabStrip } from "./model-selection-fields";
 import { SettingsSection } from "./settings-layout";
 import { actionBtn, focusLater, loadingRow, statusChip, TableCols, td } from "./settings-shared-utils";
@@ -26,7 +26,7 @@ type ActiveModal =
   | { kind: "oauth"; c: P.ConnectionRecordView; force: boolean }
   | { kind: "comp-cfg"; c: P.ConnectionRecordView | null }
   | { kind: "comp-apps" | "ssh"; c: P.ConnectionRecordView }
-  | { kind: "cred"; mode: "create"; init: CredentialModalKind }
+  | { kind: "cred"; mode: "create"; init: CredentialModalKind; sshPrefill?: SshCredentialPrefill }
   | { kind: "cred"; mode: "edit"; c: P.ConnectionRecordView }
   | { kind: "remove"; id: string; name: string; cat: P.ConnectionCategory; comp?: boolean };
 
@@ -124,7 +124,10 @@ export function ConnectionsModule(p: {
     if (it.intent === "add-ssh-credential" || it.intent === "add-connection") {
       setView("credential");
       act.setError(undefined);
-      setModal({ kind: "cred", mode: "create", init: it.intent === "add-ssh-credential" && sshOk ? "ssh" : "account" });
+      setModal({
+        kind: "cred", mode: "create", init: it.intent === "add-ssh-credential" && sshOk ? "ssh" : "account",
+        ...(it.sshPrefill ? { sshPrefill: it.sshPrefill } : {}),
+      });
       p.onIntentHandled?.(it.id);
     } else if (it.tab) p.onIntentHandled?.(it.id);
   }, [p.entryIntent?.id, p.entryIntent?.module, p.entryIntent?.intent, p.entryIntent?.tab, p.onIntentHandled]);
@@ -271,7 +274,7 @@ export function ConnectionsModule(p: {
     }
     if (modal.kind === "ssh" && snap) return <SshFollowupModal {...base} connection={modal.c} available={snap.vault.available} localHost={snap.localHost} onChanged={onRefresh} onClose={closeRef} />;
     if (modal.kind === "cred" && snap) {
-      return <CredentialConfigModal {...base} mode={modal.mode} initialKind={modal.mode === "create" ? modal.init : undefined} existing={modal.mode === "edit" ? modal.c : undefined} available={snap.vault.available} localHost={snap.localHost} sshSupported={sshOk} onSaved={onRefresh} onClose={closeRef} />;
+      return <CredentialConfigModal {...base} mode={modal.mode} initialKind={modal.mode === "create" ? modal.init : undefined} sshPrefill={modal.mode === "create" ? modal.sshPrefill : undefined} existing={modal.mode === "edit" ? modal.c : undefined} available={snap.vault.available} localHost={snap.localHost} sshSupported={sshOk} onSaved={onRefresh} onClose={closeRef} />;
     }
     if (modal.kind !== "remove") return null;
     const desc = modal.cat === "information" ? t("将移除本地保存的信息。", "Locally saved information will be removed.")

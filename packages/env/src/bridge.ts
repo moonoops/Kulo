@@ -8,7 +8,6 @@ import { Connection, localDaemon } from "@earendil-works/pi-env";
 import type { WebSocket } from "ws";
 import * as P from "@kulo/protocol";
 import { buildNodeCapabilities, createLocalEnvServices, executeLocalProjectAction, recoverLocalEnvServices, type LocalEnvServices } from "./agent-stream-spawn.js";
-import type { FlowBrowserService } from "./browser.js";
 import {
   createBridgeExecutionEnv, createBridgeWorkerExecutionEnv, invalidateAllWorkerConnections,
   pickBridgeDefaultWorkerEnvId, releaseBridgeWorkerEnv, retireIdleWorkerConnections, scopeHostActionForTarget,
@@ -36,7 +35,7 @@ const STDIO_RELAY_PATH = fileURLToPath(new URL("../bin/stdio-relay.mjs", import.
 export const BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST: readonly P.ExternalAgentMcpToolName[] = P.EXTERNAL_AGENT_MCP_TOOL_NAMES;
 type ProjReq<A extends P.ProjectEnvRequest["action"]> = Omit<Extract<P.ProjectEnvRequest, { action: A }>, "action">;
 const hasTrusted = P.hasTrustedHostExecutionCapability;
-const RPC_NAMES = ["android", "androidControl", "externalAgent", "project", "browser", "computer", "hostAction", "connector"] as const;
+const RPC_NAMES = ["android", "androidControl", "externalAgent", "project", "computer", "hostAction", "connector"] as const;
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 const hasTyped = (r: object, k: string, t: string) => k in r && typeof (r as Record<string, unknown>)[k] === t;
 function moveKey<V>(m: Map<string, V>, from: string, to: string, overwrite = true) {
@@ -48,7 +47,7 @@ function moveKey<V>(m: Map<string, V>, from: string, to: string, overwrite = tru
 
 export interface EnvManagerOptions {
   enableLocal?: boolean; localEnvId?: string; localRootDir?: string; localName?: string;
-  projectGrantFile?: string; browserService?: FlowBrowserService; computerUseService?: ComputerUseService;
+  projectGrantFile?: string; computerUseService?: ComputerUseService;
   authToken?: string; envTokens?: Record<string, string>; workerEnvIds?: string[];
   workerNetwork?: WorkerNetworkPolicy; getProtectedPaths?: () => string[];
   getCoreProtectedPaths?: () => string[]; getBlockedEnvNames?: () => Iterable<string>;
@@ -302,10 +301,10 @@ export class EnvManager {
         getProtectedPaths: () => this.#protPaths(this.#o.getProtectedPaths),
         getCoreProtectedPaths: () => this.#protPaths(this.#o.getCoreProtectedPaths),
         getExecutionTrustMode: () => s.executionTrustMode, getBlockedEnvNames: () => this.#o.getBlockedEnvNames?.() ?? [],
-        browserService: this.#o.browserService, computerUseService: this.#o.computerUseService,
+        computerUseService: this.#o.computerUseService,
         computerConfig: this.#compCfg, toolHandler: s.extTool, mainBrainToolHandler: s.mainTool,
         notificationsDbPath: this.#o.localNotificationsDbPath,
-        onServiceRoots: (b, c) => { this.#xp.add(b).add(c); },
+        onServiceRoots: (c) => { this.#xp.add(c); },
         onNotificationStatus: (st) => {
           s.cStat.set(`${s.localEnvId}:${st.driverId}`, st);
           s.connectors?.onStatus?.(s.localEnvId, st);
@@ -322,7 +321,7 @@ export class EnvManager {
         localDescriptor: {
           id: s.localEnvId, name: localName, kind: "local", online: true, platform: process.platform, arch: process.arch,
           rootDir, executionKind: "pi-env", connectedAt: now, lastSeenAt: now, info: collectDeviceSystemInfo(),
-          capabilities: buildNodeCapabilities({ macosCap: "macos-local", browserAvailable: local.browser.available, computerCapabilities: local.computer.capabilities() }),
+          capabilities: buildNodeCapabilities({ macosCap: "macos-local", computerCapabilities: local.computer.capabilities() }),
         } as P.EnvNodeDescriptor,
       });
       if (local.notificationSensor) {
@@ -500,30 +499,6 @@ export class EnvManager {
     return this.#s.rpc.project.send(p.ws, "hub.project_request", { request }, {
       envId: id, meta: undefined, timeoutMs: request.action.startsWith("staged_") ? 60_000 : 15_000,
       timeoutError: "Project device did not confirm the operation in time",
-    });
-  }
-  async requestBrowser(id: string, request: P.BrowserRequest): Promise<P.BrowserResult> {
-    this.#openPi(id);
-    if (
-      !request || typeof request.profileRef !== "string" ||
-      !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(request.profileRef) ||
-      JSON.stringify(request).length > 2 * 1024 * 1024
-    ) throw new Error("Invalid browser control request");
-    if ("takeover" in request && (request.action !== "check" || typeof request.takeover !== "boolean")) {
-      throw new Error("Invalid Flow browser takeover");
-    }
-    const desc = this.getEnvDescriptor(id);
-    if (!desc?.online) throw new Error("Flow browser device is offline");
-    if (!desc.capabilities.includes("flow-browser")) throw new Error("This device has no Flow browser capability");
-    if (this.isLocalEnv(id)) {
-      if (!this.#l?.browser) throw new Error("Local Flow browser is unavailable");
-      return this.#l.browser.request(request, () => !this.#s.closed);
-    }
-    const p = this.#s.peers.get(id);
-    if (!isOpenWs(p?.ws)) throw new Error("Flow requires an authenticated browser Env connection");
-    return this.#s.rpc.browser.send(p.ws, "hub.browser_request", { request }, {
-      envId: id, meta: { profileRef: request.profileRef, ...("jobId" in request ? { jobId: request.jobId } : {}) },
-      timeoutMs: 60_000, timeoutError: "Flow browser did not confirm the operation; check the original job before retrying",
     });
   }
   #runRpc<Q, R>(
@@ -726,10 +701,10 @@ export class EnvManager {
     failRpcMap(s.rpc, {
       android: before("Android operation completed"), androidControl: before("Android stop was confirmed"),
       computer: before("computer-use operation completed"), hostAction: before("host action completed"),
-      browser: before("browser operation completed"), externalAgent: "Env manager closed; inspect existing external runs before retrying",
+      externalAgent: "Env manager closed; inspect existing external runs before retrying",
       connector: () => codedErr("Env manager closed", "env_manager_closed"),
     });
-    const localCleanup = Promise.allSettled([this.#l?.browser.close(), this.#l?.computer.close(), this.#l?.hostActions.suspend(), this.#l?.externalAgents.close()]);
+    const localCleanup = Promise.allSettled([this.#l?.computer.close(), this.#l?.hostActions.suspend(), this.#l?.externalAgents.close()]);
     this.invalidateWorkerEnvironments();
     await Promise.all(s.cleanupTasks);
     s.rpc.project.fail(before("project operation completed"));

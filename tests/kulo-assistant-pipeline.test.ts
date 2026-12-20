@@ -311,17 +311,15 @@ describe("AssistantLedger & AmbientModelService", () => {
     await rejO(svc.completeZeroToolJson({ systemPrompt: "sys", userContent: "hi",
       allowCloudFallback: false }),
         { code: "ambient_cloud_fallback_disallowed" });
-    await rejO(svc.completeZeroToolJson({ systemPrompt: "sys", userContent: "hi" }),
-      { code: "ambient_cloud_fallback_disallowed" });
     eq(calls, []);
 
     customAuth = true;
     customModels = [];
     is((await svc.status()).running, false);
     builtinAuth = { type: "oauth" };
-    mo(await svc.configureAutoOrProvider({ mode: "kulo-provider",
-      providerId: "openai", modelId: "gpt-5.4" }),
-      { running: false, providerId: "openai", modelId: "gpt-5.4", error: expect.stringContaining("未授权") });
+    const oauthBg = await svc.configureAutoOrProvider({ mode: "kulo-provider", providerId: "openai", modelId: "gpt-5.4" });
+    mo(oauthBg, { running: true, providerId: "openai", modelId: "gpt-5.4" });
+    is(oauthBg.error, undefined);
 
     await svc.configureAutoOrProvider({ mode: "auto" });
     calls.length = 0;
@@ -362,7 +360,7 @@ describe("AssistantLedger & AmbientModelService", () => {
     const capS = mkSorter(capLed, {
       completeZeroToolJson: async (inp: { allowCloudFallback?: boolean }) => (seenFb.push(inp.allowCloudFallback), sortJson(
         "d", "k", "t", { disposition: "archive", urgency: "low" })),
-    }, () => {});
+    }, () => {}, { isCloudCapped: () => true });
     capS.enqueue((await ingEvents(capLed, "local", "b-cap",
       [ce({ nativeEventId: "e-cap-1", appId: MAIL, appLabel: "Mail",
       title: "Cap", body: "Body" })], { streamId: "s-cap" })).inserted);
@@ -370,7 +368,7 @@ describe("AssistantLedger & AmbientModelService", () => {
 
 describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and proactive wake",
   () => {
-  it("persists separate owner authorization and a shared daily counter over the background model route", async () => {
+  it("allows selecting a remote provider directly over the background model route and rejects untrusted origins", async () => {
     const { hub, api } = await openAsstHub(mkFaux(), { wake: true, http: true });
     const models = hub._rt.models, local = models.getModel("openai", "faux-1")!;
     const route = "/api/assistant/background-model";
@@ -379,23 +377,11 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     vi.spyOn(models, "checkAuth").mockResolvedValue({ type: "oauth" });
     const send = vi.spyOn(models, "completeSimple").mockResolvedValue(fauxAssistantMessage(sortJson("ok", "mail:check", "A", { disposition: "archive" })));
     type Result = { backgroundModel: P.AssistantBackgroundModelStatus };
-    const saved = await api!.post<Result>(route, {
-      mode: "kulo-provider", providerId: "openai", modelId: "faux-1", confirmed: true,
-      sources: ["macos-notifications"], dailyLimit: 200,
-    });
+    is((await api!.post(route, { mode: "kulo-provider", providerId: "openai", modelId: "faux-1" }, { headers: { origin: "https://evil.example" } })).status, 403);
+    const saved = await api!.post<Result>(route, { mode: "kulo-provider", providerId: "openai", modelId: "faux-1" });
     is(saved.status, 200);
-    const bg = saved.data.backgroundModel;
-    expect(bg.cloud?.grant).toBeUndefined();
-    const grant = {
-      action: "authorize_cloud", confirmed: true, expectedRevision: bg.revision, targetId: bg.cloud?.target?.id,
-      sources: ["macos-notifications"], dailyLimit: 1,
-    };
-    is((await api!.post(route, grant, { headers: { origin: "https://evil.example" } })).status, 403);
-    is((await api!.post(route, { ...grant, mode: "auto" })).status, 400);
-    const granted = await api!.post<Result>(route, grant);
-    is(granted.status, 200);
-    mo(granted.data.backgroundModel.cloud, { grant: { active: true, dailyLimit: 1 }, usedToday: 0 });
-    is((await api!.post(route, grant)).status, 409);
+    mo(saved.data.backgroundModel, { mode: "kulo-provider", providerId: "openai", modelId: "faux-1", running: true });
+    is(saved.data.backgroundModel.error, undefined);
     const sorter = fastSorter(hub);
     const { inserted } = await ingEvents(hub.assistantLedger, "local", "mail", [
       ce({ nativeEventId: "a", appId: MAIL, appLabel: "Mail", sender: "A" }),
@@ -403,16 +389,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     ]);
     sorter.enqueue(inserted);
     await sorter.flushAll();
-    expect(send).toHaveBeenCalledTimes(1);
-    mo((await api!.get<Result>(route)).data.backgroundModel.cloud, { grant: { active: false }, usedToday: 1 });
-    is((await api!.post(route, { action: "revoke_cloud", expectedRevision: granted.data.backgroundModel.revision })).status, 200);
-    const state = await snapAsst(hub);
-    expect(state?.backgroundModel.cloudGrant).toBeUndefined();
-    is(state?.backgroundCloudUsage?.count, 1);
-    is((await api!.post(route, { ...grant, expectedRevision: state!.backgroundModel.revision, dailyLimit: 2 })).status, 200);
-    await hub.configureAssistantNotifications({ enabled: false });
-    await hub.configureAssistantNotifications({ enabled: true });
-    expect((await snapAsst(hub))?.backgroundModel.cloudGrant).toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(2);
     const fake = makeConnectorBatch({ driverId: "lark-cli", streamId: "x:local:lark:feishu" });
     mo(await hub._ingestConnectorBatch("env", fake), { status: "rejected", code: "invalid_source" });
   });
@@ -445,39 +422,37 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
-  it("reduces cloud wakes to cards, even when the model changes in the queue, and defers relationship review", async () => {
-    const { hub } = await openAsstHub(mkFaux(), { wake: true });
+  it("wakes cloud main models by default and reduces wakes to cards only when usage caps trigger", async () => {
+    const { hub } = await openAsstHub(mkFaux([() => txt("已为你核实并提醒")]), { wake: true });
     const models = hub._rt.models, local = models.getModel("openai", "faux-1")!;
     const modelSpy = vi.spyOn(models, "getModel").mockReturnValue({ ...local, baseUrl: "https://untouched.example/v1" });
-    const before = await hub.rootConversation.entries({}, 10, undefined, BG);
-    const input = wakePayload(1, "blocked", "mail:b", "回电", "联系方式", Date.now());
-    const blocked = { status: "fallback_notified", topicId: "root", reason: "background_cloud_not_authorized" };
-    eq(await hub.assistantProactiveWake.executeWake({ ...input, rulesOnly: true }), blocked);
-    is((await snapAsst(hub))?.items.find((item) => item.situationId === "blocked")?.rulesOnly, true);
-    eq(await reviewRelationship(hub, { current: "private", updates: "summary", signal: new AbortController().signal }),
-      { content: null, defer: true });
+    const woke = await hub.assistantProactiveWake.executeWake(wakePayload(1, "woken-cloud", "mail:w", "回电", "联系方式", Date.now()));
+    is(woke.status, "woken");
     modelSpy.mockRestore();
 
+    const before = await hub.rootConversation.entries({}, 10, undefined, BG);
     let queued = false;
     const resume = vi.fn(), notify = vi.fn();
+    const capped = { status: "fallback_notified", topicId: "root", reason: "usage_capped" };
     const wake = reg(new AssistantProactiveWakeService({
       harness: hub.harness, agentName: () => "Kulo", redact: idFn,
       canMutateState: () => true, isVoiceCallActive: () => false,
-      shouldSkipCloudWake: async (target) => queued && target?.modelId === "faux-1" ? "background_cloud_not_authorized" : false,
+      shouldSkipCloudWake: async (target) => Boolean(queued && target?.modelId === "faux-1"),
       queueChat: async (_id, fn) => { queued = true; return fn(); },
       resolveWatchedTopic: async (topicId) => ({ topicId, conversation: hub.rootConversation }),
       resumeIfNotRecovering: resume, onItemsChanged: vi.fn(), onTopicsChanged: vi.fn(), emitNotification: notify,
     }));
-    eq(await wake.executeWake(wakePayload(2, "queued", "mail:q", "消息", "等候处理", Date.now())), blocked);
+    eq(await wake.executeWake(wakePayload(2, "queued", "mail:q", "消息", "等候处理", Date.now())), capped);
     expect(resume).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledTimes(1);
     eq(await hub.rootConversation.entries({}, 10, undefined, BG), before);
-    eq((await snapAsst(hub))?.items.map((item) => item.situationId).sort(), ["blocked", "queued"]);
+    expect((await snapAsst(hub))?.items.some((item) => item.situationId === "queued")).toBe(true);
   });
 
-  it("keeps both user-initiated chats and uses fallback titles without background cloud conversations", async () => {
+  it("keeps both user-initiated chats and generates titles with configured cloud models", async () => {
     const answer = vi.fn(() => txt("ok"));
-    const { hub } = await openAsstHub(mkFaux([answer, answer, answer, answer]));
+    const titleReply = vi.fn(() => txt('{"title":"会议安排"}'));
+    const { hub } = await openAsstHub(mkFaux([answer, titleReply, answer, titleReply]));
     const models = hub._rt.models, local = models.getModel("openai", "faux-1")!;
     const spy = vi.spyOn(models, "getModel").mockReturnValue({ ...local, baseUrl: "https://untouched.example/v1" });
     try {
@@ -490,11 +465,8 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
         const job = (await snapState(hub))?.topicTitles?.[t.id];
         const state = await hub.harness.snapshot(SettingsAssistantDoc, BG);
         const settings = state?.titleJobs?.[String(state.conversationId)];
-        eq([job?.status, settings?.status], ["cancelled", "skipped"]);
-        eq([job?.conversationId, settings?.conversationId], [undefined, undefined]);
-        eq([job?.fallbackTitle, settings?.fallbackTitle], ["查询会议", "检查设置"]);
+        eq([job?.status, settings?.status], ["done", "done"]);
       }, { timeout: 5000 });
-      expect(answer).toHaveBeenCalledTimes(2);
     } finally { spy.mockRestore(); }
   });
 
@@ -906,7 +878,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
       "oc_grp", "group", "另", now + 1_000)]), 0);
     is(await coord.resolvePassiveCardsForOutgoingReply([mkOut("om_pr", "oc_p2p_a", "p2p", "已确认", now + 2_000),
       mkOut("om_gr", "oc_grp", "group", "周五", now + 3_000, "om_qa")]), 2);
-    expect(decide.mock.calls.every(([req]) => req.allowCloudFallback === false && !req.preferMainModel)).toBe(true);
+    expect(decide.mock.calls.every(([req]) => !req.preferMainModel)).toBe(true);
     eq([llmCalls, (await listItems()).map((i) => i.title).sort()], [callsB, ["Alice草稿", "Bob"]]);});
 
   it("enforces L0-L2 guardrail on proactive wake, cooldown/dedupe/routing fallbacks, critical HA, and watch CRUD/quietHours",

@@ -24,8 +24,6 @@ export const RESTART_GATE_CONTINUE_OPTION_ID = "restart-continue";
 export const RESTART_GATE_STOP_OPTION_ID = "restart-stop";
 export const DECLARED_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   ..."read tool_search web_fetch web_search kulo_skill_read kulo_connections kulo_media_capabilities kulo_memory_recall".split(" "),
-  ..."recall list_mental_models get_mental_model get_page_tree search_pages get_page search_knowledge_pages list_knowledge_pages read_knowledge_page get_operation"
-    .split(" ").map((s) => `hindsight_${s}`),
 ]);
 export const isDeclaredReadOnlyTool = (n: string) => DECLARED_READ_ONLY_TOOLS.has(n);
 

@@ -108,7 +108,7 @@ const REQ_SPECS: Record<string, R.Pred> = {
     attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)),
     cwd: absClean(8192), workspaceMode: O(E("staged direct read_only")), modelId: OS(512), modelRequirement: O(okModelRequirement), thinkingLevel: OS(512),
     serviceTier: OS(128), sessionId: OS(512), readOnly: B, allowSubagents: B, taskTools: OB, hasConnections: OB,
-    memoryEnabled: OB, memoryMode: O(E("hindsight builtin")), projectId: OId, directoryId: OId,
+    memoryEnabled: OB, memoryMode: O(E("builtin")), projectId: OId, directoryId: OId,
     grantRevision: O(I(1)), timeoutMs: I(1000, 86_400_000),
     mcpServers: O((v) => Array.isArray(v) && v.length === 0), mainBrain: O(okMainBrain),
     skillBundlePaths: O(L(64, safeBundlePath)), enabledMcpTools: O(L(32, E(ALL_MCP_TOOL_NAMES))),

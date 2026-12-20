@@ -100,7 +100,7 @@ async function workerSupervisor(): Promise<void> {
       if (p.nonInteractiveSudo) env.SUDO_ASKPASS ||= "/usr/bin/false";
     } else { if (!getV("TEMP")) setV("TEMP", tmp); if (!getV("TMP")) setV("TMP", tmp); }
     for (const k of Object.keys(env)) {
-      if (/^(?:KULO|HINDSIGHT)_.*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|PEER.*CONFIG)/i.test(k) || blocked.has(k.toUpperCase())) delete env[k];
+      if (/^KULO_.*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|PEER.*CONFIG)/i.test(k) || blocked.has(k.toUpperCase())) delete env[k];
     }
     spawnEnv = env;
   }

@@ -25,11 +25,11 @@ const actionResultOf = (a: StoredSettingsAction) => compact({ action: cp(a.view)
 const findAct = (s: Readonly<SettingsAssistantState> | undefined, id: string) => s?.actions.find((i) => i.view.id === id);
 
 export const BLOCK_MODULE: Record<P.SettingsBlockName, P.SettingsAssistantModule> = {
-  model: "models", executor: "workers", roles: "workers", presentation: "identity", memory: "identity", identity: "identity",
+  model: "models", executor: "workers", roles: "workers", presentation: "identity", identity: "identity",
 };
 const SECTION_BLOCKS: Partial<Record<string, readonly P.SettingsBlockName[]>> = {
-  current: ["model", "executor", "roles", "memory", "identity", "presentation"],
-  models: ["model"], workers: ["executor", "roles"], identity: ["memory", "identity", "presentation"],
+  current: ["model", "executor", "roles", "identity", "presentation"],
+  models: ["model"], workers: ["executor", "roles"], identity: ["identity", "presentation"],
 };
 const BLOCK_FIELDS: Partial<Record<P.SettingsBlockName, readonly string[]>> = {
   model: ["defaultProvider", "defaultModel", "thinkingLevel"],
@@ -413,14 +413,14 @@ export async function readSettingsSection(
   }
   const models = async () => ({ settings: s.blocks.model, providers: await rt.host.providers() });
   const workers = { executor: s.blocks.executor, roles: s.blocks.roles };
-  const identity = { presentation: s.blocks.presentation, memory: s.blocks.memory, identity: s.blocks.identity };
+  const identity = { presentation: s.blocks.presentation, identity: s.blocks.identity };
   const machines = () => ({ ...rt.host.deviceController?.()?.view(ctx?.clientId), machines: rt.host.envs() });
   const cid = ctx?.clientId;
   switch (sel) {
     case "current": return { models: await models(), workers, identity, machines: machines() };
     case "models": return models();
     case "workers": return workers;
-    case "identity": return { ...identity, note: "身份文件修改必须在身份编辑器确认；本机 Hindsight 的状态查看、部署、模型配置、卸载，以及带健康检查的长期记忆启用/停用开关均可通过 kulo_memory_service_read 与 kulo_memory_service_prepare 直接办理（外部 Hindsight 连接地址与密钥录入仍通过设置页保密表单完成）。" };
+    case "identity": return { ...identity, note: "身份文件修改必须在身份编辑器确认；内置长期记忆的开关与清空操作可在设置页的长期记忆标签中直接管理。" };
     case "machines": return machines();
     case "permissions": return { note: "OS permissions are checked and granted via the left-hand System Permissions controls (microphone applies to the current client; accessibility/screen recording apply to the selected execution device). Never infer granted permissions from device connectivity; OS prompts must be confirmed directly by the user, and the Settings assistant cannot request or confirm them on the user's behalf." };
     case "appearance": {

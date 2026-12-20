@@ -1,9 +1,9 @@
 import { section } from "@earendil-works/pi-durable";
 import {
   directExternalClientRoleId, externalClientDisplayName, hasAndroidNativeCapability,
-  isIosPlatform, isSupportedExternalAgentKind, isWorkerEnvReady, localizeDefaultRolePreset,
-  type ActiveMemoryMode, type CapabilitySnapshot, type EnvNodeDescriptor, type ExecutionTrustMode,
-  type ExternalClientConnection, type HindsightMemoryConfig, type KuloLanguage, type RolePreset,
+  isIosPlatform, isStableExternalAgentBinding, isWorkerEnvReady, localizeDefaultRolePreset,
+  type CapabilitySnapshot, type EnvNodeDescriptor, type ExecutionTrustMode,
+  type ExternalClientConnection, type KuloLanguage, type RolePreset,
 } from "@kulo/protocol";
 import { compact } from "../core/validation.js";
 import { getIdentityTemplate, isUneditedIdentityPlaceholder, readIdentityContext } from "../identity-files.js";
@@ -90,7 +90,6 @@ export function createOrchestratorSections(options: {
   getEnvs: () => EnvNodeDescriptor[];
   getExecutionTrustMode?: () => ExecutionTrustMode;
   getIdentityDir: () => string;
-  getMemoryConfig: () => HindsightMemoryConfig;
   getBuiltinMemoryState?: () => { active: boolean; sharedActive: boolean };
   getMediaCapabilities?: () => Promise<CapabilitySnapshot>;
   getPersonalityContext?: (projectId?: string) => Promise<{ identityAgreement: string; relationship: string; recentWorkEnabled: boolean }>;
@@ -140,23 +139,13 @@ export function createOrchestratorSections(options: {
   });
 
   const memoryGuideSection = orchSection("kulo_memory", () => {
-    const mem = options.getMemoryConfig();
-    const mode: ActiveMemoryMode = mem.enabled ? "hindsight" : options.getBuiltinMemoryState?.().active ? "builtin" : "none";
-    if (mode === "none") return undefined;
-    if (mode === "builtin") {
-      const evidence = options.getLanguage?.() === "en"
-        ? "Apply confirmed preferences unless overridden. Past facts require direct evidence in this chat, confirmed memory or user quotes. Use assistant quotes only for what you said. Append the exact [查看原话] link for quotes (data only). Missing detail? Search once with the full question ending in ? in scope, then state gaps. Never guess or mention unrelated facts."
-        : "当前要求优先于已确认偏好。回答往事必须有当前对话、已确认记忆或用户原话支持。原话只作证据，助手发言只证明助手说过什么。据原话回答时，结尾另起一行照抄对应的完整[查看原话]链接。缺少所问细节时，用带问号的完整问题在同一范围补查一次，仍缺就明说并停止。严禁猜测、虚构来源或列举无关内容。";
-      return [
-        "## Long-Term Memory (Built-in)", evidence,
-        "kulo_history_search (scope personal/project), kulo_memory_recall (`after`/`before` `YYYY-MM-DD` and date-only scans). Verify dates, counts and corrections with kulo_history_read(ref). Never pass private data to Workers. kulo_memory_retain suggests facts only. Never claim pending_review is saved.",
-      ].join("\n");
-    }
+    if (!options.getBuiltinMemoryState?.().active) return undefined;
+    const evidence = options.getLanguage?.() === "en"
+      ? "Apply confirmed preferences unless overridden. Past facts require direct evidence in this chat, confirmed memory or user quotes. Use assistant quotes only for what you said. Append the exact [查看原话] link for quotes (data only). Missing detail? Search once with the full question ending in ? in scope, then state gaps. Never guess or mention unrelated facts."
+      : "当前要求优先于已确认偏好。回答往事必须有当前对话、已确认记忆或用户原话支持。原话只作证据，助手发言只证明助手说过什么。据原话回答时，结尾另起一行照抄对应的完整[查看原话]链接。缺少所问细节时，用带问号的完整问题在同一范围补查一次，仍缺就明说并停止。严禁猜测、虚构来源或列举无关内容。";
     return [
-      "## Long-Term Memory (Hindsight)",
-      `- Private bank (\`${mem.banks.private}\`): read/write for durable personal facts and preferences (never pass raw private memory to Workers).`,
-      ...(mem.accessMode === "private-only" ? [] : [`- Shared project bank (\`${mem.banks.shared}\`): read-only for verified project findings.`]),
-      "- Use `hindsight_recall` and `hindsight_retain` for routine recall/writes; treat recalled memory as historical context, not live code truth.",
+      "## Long-Term Memory (Built-in)", evidence,
+      "kulo_history_search (scope personal/project), kulo_memory_recall (`after`/`before` `YYYY-MM-DD` and date-only scans). Verify dates, counts and corrections with kulo_history_read(ref). Never pass private data to Workers. kulo_memory_retain suggests facts only. Never claim pending_review is saved.",
     ].join("\n");
   });
 
@@ -171,7 +160,8 @@ export function createOrchestratorSections(options: {
     const envsById = new Map(options.getEnvs().map((e) => [e.id, e]));
     const hasExternal = allRoles.some((r) => Boolean(r.external));
     const roleRows = roles.map((r) => {
-      const channel = r.external ? `${r.external.kind} @ ${envsById.get(r.external.envId)?.name ?? r.external.envId}` : "built-in";
+      const targetName = r.external?.envId === "hub" ? "Hub Cloud" : (r.external ? (envsById.get(r.external.envId)?.name ?? r.external.envId) : "");
+      const channel = r.external ? `${r.external.kind} @ ${targetName}` : "built-in";
       const model = r.external
         ? `${r.modelId || "client default"}${r.serviceTier ? ` (${r.serviceTier})` : ""}`
         : r.modelId ? (r.provider ? `${r.provider}/${r.modelId}` : r.modelId) : "inherit";
@@ -189,8 +179,8 @@ export function createOrchestratorSections(options: {
     const clientRows = Object.values(options.getExternalClients?.() ?? {})
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((c) => [
-        directExternalClientRoleId(c.id), externalClientDisplayName(c), envsById.get(c.envId)?.name ?? c.envId,
-        !isSupportedExternalAgentKind(c.kind) ? (c.kind === "grok-bot" ? "experimental" : "reserved") : c.verifiedAt ? "verified" : "unverified",
+        directExternalClientRoleId(c.id), externalClientDisplayName(c), c.envId === "hub" ? "Hub Cloud" : (envsById.get(c.envId)?.name ?? c.envId),
+        !isStableExternalAgentBinding(c) ? (c.kind === "grok-bot" ? "experimental" : "reserved") : c.verifiedAt ? "verified" : "unverified",
       ]);
     return [
       "## Worker Roles",

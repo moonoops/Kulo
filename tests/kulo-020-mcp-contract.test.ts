@@ -15,7 +15,7 @@ import {
   createMainBrainMcpDispatcher, MAIN_BRAIN_MCP_RESULT_MAX_BYTES, MainBrainMcpDispatchError,
 } from "../packages/hub/src/main-brain-wiring.js";
 import {
-  defaultRolePresets, EXTERNAL_AGENT_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES,
+  defaultRolePresets, EXTERNAL_AGENT_KINDS, isSupportedExternalAgentKind, MAIN_BRAIN_MCP_TOOL_NAMES,
   mainBrainPostureForKind, parseMainBrainProviderId,
   type CapabilityArbitrationInput, type EnvNodeDescriptor, type ExternalAgentKind,
   type ExternalAgentStreamDelta, type TicketRecord,
@@ -731,7 +731,8 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     }
     for (const kind of EXTERNAL_AGENT_KINDS) {
       expect(mainBrainPostureForKind(kind)).toBe(kind === "hermes" || kind === "openclaw" ? "federated_os" : "isolated_brain");
-      if (kind !== "grok-bot" && kind !== "dots" && kind !== "muse") expect(parseMainBrainProviderId(`acp:${kind}`)).toBe(kind);
+      if (isSupportedExternalAgentKind(kind)) expect(parseMainBrainProviderId(`acp:${kind}`)).toBe(kind);
+      else expect(parseMainBrainProviderId(`acp:${kind}`)).toBeUndefined();
     }
 
     const arbIn = (over: Partial<CapabilityArbitrationInput>): CapabilityArbitrationInput => ({

@@ -8,9 +8,6 @@ const MAX_PROPOSE = 2, MAX_PREVIEW = 400;
 const ALWAYS_ALLOWED = new Set([
   "tool_search", "kulo_assistant_digests", "kulo_assistant_event_read", "kulo_assistant_read",
   "kulo_history_search", "kulo_history_read", "kulo_status", "kulo_inspect", "kulo_memory_recall",
-  "hindsight_recall", "hindsight_search_pages", "hindsight_get_page_tree", "hindsight_get_page",
-  "hindsight_search_knowledge_pages", "hindsight_list_knowledge_pages", "hindsight_read_knowledge_page",
-  "hindsight_list_mental_models", "hindsight_get_mental_model",
 ]);
 const CONNECTORS: Record<string, { label: string; actions: ReadonlySet<string> }> = {
   kulo_lark_bridge: { label: "飞书", actions: new Set(["status", "list_chats", "read_chat", "search_messages", "propose_reply"]) },

@@ -56,11 +56,13 @@ afterEach(() => {
 const waitSig = (p: Promise<void>, sig?: AbortSignal) =>
   Promise.race([p, new Promise<void>((r) => (sig?.aborted ? r() : sig?.addEventListener("abort", () => r(), { once: true })))]);
 const isChildReq = (x: MockExternalRunHelpers) => x.req.developerInstructions?.includes("Subagent") || Boolean(x.req.prompt.includes("Goal: G:"));
+const REAL_EXISTS_SYNC = fs.existsSync;
 function spyClose(
   hub: KuloHub,
   onClose: (run: () => ReturnType<KuloHub["envManager"]["requestExternalAgent"]>, envId: string, req: Parameters<KuloHub["envManager"]["requestExternalAgent"]>[1]) => ReturnType<KuloHub["envManager"]["requestExternalAgent"]>,
 ) {
-  const orig = hub.envManager.requestExternalAgent.bind(hub.envManager);
+  const cur = hub.envManager.requestExternalAgent;
+  const orig = (vi.isMockFunction(cur) ? cur.getMockImplementation()! : cur).bind(hub.envManager);
   const spy = vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation((envId, req, sig) =>
     req.operation === "close" ? onClose(() => orig(envId, req, sig), envId, req) : orig(envId, req, sig));
   return { spy, orig };
@@ -739,9 +741,8 @@ describe("capability & skill workspace undo", () => {
   const NO_UNDO = { status: "applied", canUndo: false };
 
   async function undoFx(dir?: string) {
-    const exists = fs.existsSync;
-    vi.spyOn(fs, "existsSync").mockImplementation((p) => (path.basename(String(p)) === ".env" ? false : exists(p)));
-    stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "" });
+    vi.spyOn(fs, "existsSync").mockImplementation((p) => (path.basename(String(p)) === ".env" ? false : REAL_EXISTS_SYNC(p)));
+    stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "" });
     const root = dir ?? useTempDir("kulo-undo-");
     let respond = () => textTurn("已处理。");
     const fx = await createHubFixture({

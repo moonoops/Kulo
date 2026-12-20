@@ -224,7 +224,7 @@ function gitRepo(sub = false) {
 beforeEach(() => {
   const ex = fs.existsSync;
   vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
-  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "" });
+  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "" });
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -246,7 +246,7 @@ describe("managed skills, presets & direct HTTP", () => {
 
     const comp = await cat("worker", COMP_ALL);
     expect(comp).toEqual(expect.arrayContaining([BA, DA, IH]));
-    for (const h of ["image-generation", "video-generation", "android-automation", "hindsight-knowledge"]) expect(comp).not.toContain(h);
+    for (const h of ["image-generation", "video-generation", "android-automation"]) expect(comp).not.toContain(h);
     const refs = [[BA, SK, "kulo_browser"], [DA, "references/macos.md", "Accessibility (AX)"],
       [DA, "references/linux.md", "AT-SPI"], [DA, "references/windows.md", "UI Automation"], [DA, "PROVENANCE.json", "agent-desktop"],
     ] as const;
@@ -255,10 +255,8 @@ describe("managed skills, presets & direct HTTP", () => {
     const andRt = rtOf({ executionDomain: "android", androidAvailable: true });
     const gates: Array<["chat" | "worker" | "settings", Rt, string, string]> = [
       ["chat", rtOf({ mediaKinds: ["image"] }), "image-generation", ""],
-      ["worker", rtOf({ mediaKinds: ["video"] }), "video-generation", ""],
       ["worker", andRt, "android-automation", "android_screen"],
-      ["settings", rtOf({ customizationEnabled: true }), "kulo-ui-customization", "HeroUI v3"],
-      ["worker", rtOf({ memoryKnowledgeEnabled: true }), "hindsight-knowledge", "hindsight_get_page_tree"],];
+      ["settings", rtOf({ customizationEnabled: true }), "kulo-ui-customization", "HeroUI v3"],];
     for (const [aud, rt, id, txt] of gates) {
       expect(await cat(aud === "settings" ? "chat" : aud, rt)).toContain(id);
       if (txt) expect(await rd(id, SK, aud, undefined, rt)).toContain(txt);
@@ -685,7 +683,7 @@ describe("skill runtime detection, remote staging & official sources", () => {
     await rSm.dispose();
 
     const started = jp(f.root, "started");
-    withBin(mkShim(jp(f.root, "slow"), `require('node:fs').writeFileSync(${str(started)},'1');setTimeout(()=>process.exit(0),30000);`));
+    withBin(mkShim(jp(f.root, "slow"), `if(process.argv.includes('rev-parse'))process.exit(1);require('node:fs').writeFileSync(${str(started)},'1');setTimeout(()=>process.exit(0),30000);`));
     await rejC(instG(GIT_URL, f.stage, { timeoutMs: 100 }), "skill_source_timeout");
     fs.rmSync(started, { force: true });
     const ac = new AbortController();
@@ -695,7 +693,7 @@ describe("skill runtime detection, remote staging & official sources", () => {
     expect(await pend).toMatchObject({ code: "skill_source_cancelled" });
 
     const pidFile = jp(f.root, "pids.json");
-    const orphBin = mkShim(jp(f.root, "orph"), `require('node:fs').writeFileSync(${str(pidFile)},JSON.stringify({git:process.pid,worker:process.ppid}));setInterval(()=>{},1000);`);
+    const orphBin = mkShim(jp(f.root, "orph"), `if(process.argv.includes('rev-parse'))process.exit(1);require('node:fs').writeFileSync(${str(pidFile)},JSON.stringify({git:process.pid,worker:process.ppid}));setInterval(()=>{},1000);`);
     const orphStage = useTempDir("kulo-orph-");
     const child = spawn(process.execPath, tsxArgs(
       `try{await installSkillSource(parseSkillSource('${GIT_URL}'),{stagingDir:process.argv[1],timeoutMs:30000});}catch{process.exitCode=1;}`,

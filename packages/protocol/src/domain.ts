@@ -15,7 +15,7 @@ export type {
 export const KULO_VERSION = "0.2.0";
 
 export type ActionConfirmationKind =
-  | "customization_validate" | "external_permission" | "staged_apply" | "memory_service_operation"
+  | "customization_validate" | "external_permission" | "staged_apply"
   | "host_action" | "ticket_decision" | "computer_handoff";
 
 export type BuiltinThinkingEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -145,29 +145,8 @@ export interface IdentityList { configured: boolean; directory: string; director
 export interface IdentityWriteRequest { file: IdentityFile; expected: IdentityVersion; content: string; summary: string; dualSignConfirmed: true }
 export interface IdentityRollbackRequest { file: IdentityFile; expected: IdentityVersion; backupId: string; summary: string; dualSignConfirmed: true }
 
-// --- Hindsight Dual-Bank Memory ---
+// --- Built-in Dual-Bank Memory ---
 export type MemoryBank = "private" | "shared";
-export interface MemoryBanksConfig { private: string; shared: string }
-export interface HindsightMemoryConfig {
-  accessMode?: "kulo" | "scoped" | "private-only"; enabled: boolean; knowledgeGuidanceEnabled?: boolean;
-  endpoint: string; endpoints: string[]; caCertPem: string;
-  routerApiKey?: string; workerApiKey?: string; sharedReadApiKey?: string;
-  sharedReadApiKeyEnv?: string; sharedReadApiKeyDisabled?: boolean;
-  routerApiKeyEnv: string; workerApiKeyEnv: string;
-  routerApiKeyDisabled?: boolean; workerApiKeyDisabled?: boolean;
-  authFile: string; autoAttachTopLevelRouters: boolean; banks: MemoryBanksConfig;
-}
-export type PublicMemoryConfig = Omit<HindsightMemoryConfig, "routerApiKey" | "workerApiKey" | "sharedReadApiKey">;
-export interface HindsightEndpointStatus {
-  endpoint: string; status: "healthy" | "unavailable" | "unprobed";
-  version?: string; latencyMs?: number; detail?: string; isolationVerified?: boolean;
-}
-export interface HindsightProbeResult {
-  healthy: boolean; activeEndpoint?: string; version?: string;
-  privateBankOk?: boolean; sharedBankOk?: boolean; workerPrivateDenied?: boolean;
-  routerSharedWriteDenied?: boolean; isolationVerified?: boolean;
-  endpoints: HindsightEndpointStatus[]; checkedAt: number;
-}
 
 // --- Kulo Runtime Settings & Model Registry ---
 export type KuloLanguage = "zh-CN" | "en";
@@ -355,7 +334,7 @@ export interface ModelProbeResult {
   title?: string; error?: string; rawDetail?: string; checkedAt: number;
 }
 
-export type SettingsBlockName = "presentation" | "executor" | "roles" | "model" | "identity" | "memory";
+export type SettingsBlockName = "presentation" | "executor" | "roles" | "model" | "identity";
 export interface SettingsBlockEnvelope<T> { revision: number; value: T }
 export interface SettingsHistoryItem { revision: number; block: SettingsBlockName; summary: string; savedAt: number }
 
@@ -368,7 +347,6 @@ export interface KuloSettingsView {
     roles: SettingsBlockEnvelope<Record<string, RolePreset>>;
     model: SettingsBlockEnvelope<PublicModelGatewayConfig> & { hasApiKey: boolean };
     identity: SettingsBlockEnvelope<{ directory: string }> & { effectiveDirectory: string; directoryRevision: number };
-    memory: SettingsBlockEnvelope<PublicMemoryConfig> & { hasRouterApiKey: boolean; hasWorkerApiKey: boolean; hasSharedReadApiKey?: boolean };
   };
   history: SettingsHistoryItem[];
 }

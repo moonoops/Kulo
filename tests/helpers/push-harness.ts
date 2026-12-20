@@ -406,7 +406,7 @@ export function stubClearedApnsEnv(overrides: Record<string, string | undefined>
 export function stubCleanHubEnv() {
   stubEnv({
     KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
-    KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
+    KULO_API_KEY: "", OPENAI_API_KEY: "",
   });
 }
 

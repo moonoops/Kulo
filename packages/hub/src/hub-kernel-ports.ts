@@ -13,7 +13,7 @@ import { TurnAbortedEntry } from "./turn-aborted.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
 export interface LiveSettingsReplaceResult {
-  applied: boolean; oldIdentityDir: string; newIdentityDir: string; oldAuthFile?: string; newAuthFile?: string;
+  applied: boolean; oldIdentityDir: string; newIdentityDir: string;
   protectedPathsChanged: boolean; executionTrustModeChanged: boolean; tightenedTrustMode: boolean;
   relaxedTrustMode: boolean; newExecutionTrustMode: P.ExecutionTrustMode; executionTrustModeRevision: number;
 }
@@ -27,11 +27,9 @@ export class LiveSettingsStore {
     if (!this.#s) throw new Error("LiveSettingsStore accessed before settings hydration.");
     return this.#s;
   }
-  get #m() { return this.#s?.memory; }
   replace(next: DurSet): LiveSettingsReplaceResult {
     const s = this.#s;
     const od = this.getIdentityDir();
-    const oa = this.#m?.authFile;
     const ot = this.getExecutionTrustMode();
     const ok = !s || next.globalRevision >= s.globalRevision;
     if (ok) {
@@ -42,26 +40,21 @@ export class LiveSettingsStore {
       }
     }
     const nd = this.getIdentityDir();
-    const na = this.#m?.authFile;
     const nt = this.getExecutionTrustMode();
     return {
-      applied: ok, oldIdentityDir: od, newIdentityDir: nd, oldAuthFile: oa, newAuthFile: na,
-      protectedPathsChanged: ok && (od !== nd || oa !== na), executionTrustModeChanged: ok && ot !== nt,
+      applied: ok, oldIdentityDir: od, newIdentityDir: nd,
+      protectedPathsChanged: ok && od !== nd, executionTrustModeChanged: ok && ot !== nt,
       tightenedTrustMode: ok && ot === "trusted" && nt === "sandboxed", relaxedTrustMode: ok && ot === "sandboxed" && nt === "trusted",
       newExecutionTrustMode: nt, executionTrustModeRevision: this.getExecutionTrustModeRevision(),
     };
   }
   getExecutionTrustMode() { return P.parseExecutionTrustMode(this.#s?.executor?.executionTrustMode) ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE; }
   getExecutionTrustModeRevision() { return this.#s?.executionTrustModeRevision ?? 1; }
-  getBlockedSecretEnvNames() {
-    const m = this.#m ?? this.c.memory;
-    return [m?.routerApiKeyEnv, m?.workerApiKeyEnv, m?.sharedReadApiKeyEnv].filter((n): n is string => typeof n === "string" && !!n.trim()).map((n) => n.trim());
-  }
+  getBlockedSecretEnvNames(): string[] { return []; }
   setExpression(e: P.AgentExpressionState | null) { if (this.#s) this.#s.expression = e; }
   getModel() { return this.#s?.model ?? this.c.model; }
   getCompactionConfig() { return this.#s?.model.compaction ?? this.c.model.compaction ?? DEFAULT_COMPACTION_CONFIG; }
   getRoles() { return this.#s?.roles ?? this.c.roles; }
-  getMemory() { return this.#m ?? this.c.memory; }
   getIdentityDir() { return this.#s ? resolveEffectiveIdentityDir(this.#s, this.dir) : this.dir; }
   getIdentityDirectoryRevision() { return this.#s?.identity.directoryRevision ?? 1; }
   getMaxConcurrentWorkers() { return this.#s?.executor.maxConcurrentWorkers ?? this.c.maxConcurrentWorkers; }
@@ -69,11 +62,11 @@ export class LiveSettingsStore {
   getAgentName() { return this.#s?.presentation.agentName ?? this.c.presentation.agentName; }
   getLanguage() { return this.#s?.presentation.language ?? this.c.presentation.language; }
   getExternalClients() { return this.#s?.externalClients ?? {}; }
-  getProtectedSettingsPaths() { return [this.#s?.identity.directory, this.#m?.authFile && path.resolve(this.#m.authFile)].filter((v): v is string => !!v); }
+  getProtectedSettingsPaths() { return [this.#s?.identity.directory].filter((v): v is string => !!v); }
   getCoreProtectedPaths() {
     return buildCoreStateProtectedPaths({
       stateDir: this.c.stateDir, identityDir: this.getIdentityDir(),
-      memoryAuthFile: this.#m?.authFile || this.c.memory.authFile, extraProtectedPaths: [...(this.c.extraProtectedPaths ?? []), this.dir],
+      extraProtectedPaths: [...(this.c.extraProtectedPaths ?? []), this.dir],
     });
   }
 }

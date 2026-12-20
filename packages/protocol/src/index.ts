@@ -11,6 +11,7 @@ export * from "./health-training.js";
 export * from "./errors.js";
 export * from "./roles.js";
 export * from "./external-agents.js";
+export * from "./remote-bridge.js";
 export * from "./protocol.js";
 export * from "./appearance.js";
 export * from "./diagram-validator.js";

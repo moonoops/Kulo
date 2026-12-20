@@ -20,7 +20,7 @@ import { SkillSourceError } from "./skill-sources.js";
 export interface SkillRuntimeContext {
   platform?: string; capabilities: readonly string[]; reactWorkspace?: boolean;
   executionDomain?: "computer" | "android"; mediaKinds?: readonly MediaKind[];
-  androidAvailable?: boolean; customizationEnabled?: boolean; memoryKnowledgeEnabled?: boolean;
+  androidAvailable?: boolean; customizationEnabled?: boolean;
   diagnostics?: readonly string[];
 }
 export class SkillRuntimeError extends Error {
@@ -33,7 +33,7 @@ export interface StageProjectSkillOptions { stateDir: string; projects: KuloProj
 export interface ProjectableSkillBundle { id: string; name: string; description: string; sourceDir: string; digest: string }
 export interface SkillPresetCondition {
   capability?: "agent-browser" | "agent-desktop"; platform?: "darwin" | "linux" | "win32"; projectFramework?: "react";
-  mediaKind?: MediaKind; androidAvailable?: boolean; customizationEnabled?: boolean; memoryKnowledgeEnabled?: boolean;
+  mediaKind?: MediaKind; androidAvailable?: boolean; customizationEnabled?: boolean;
 }
 export interface SkillPreset {
   id: string; directory: string; audiences: SkillAudience[]; enabled: boolean; hidden?: boolean; condition: SkillPresetCondition;
@@ -44,12 +44,12 @@ type DirEntry = DirReader extends { next(...a: never[]): Promise<infer R> } ? R 
 
 export const SKILL_AUDIENCES: SkillAudience[] = ["settings", "chat", "worker"];
 export const COMPUTER_ONLY_SKILLS = kset("interactive-html diagram-design");
-const COND_KEYS = kset("capability platform projectFramework mediaKind androidAvailable customizationEnabled memoryKnowledgeEnabled");
+const COND_KEYS = kset("capability platform projectFramework mediaKind androidAvailable customizationEnabled");
 const COND_ENUMS: Record<string, ReadonlySet<string>> = {
   capability: kset("agent-browser agent-desktop"), platform: kset("darwin linux win32"),
   projectFramework: kset("react"), mediaKind: kset("image video"),
 };
-const COND_BOOLS = ["androidAvailable", "customizationEnabled", "memoryKnowledgeEnabled"] as const;
+const COND_BOOLS = ["androidAvailable", "customizationEnabled"] as const;
 const MAX_FILE = 4 * 1024 * 1024, MAX_TEXT = 256 * 1024;
 const DEP_KEYS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const;
 const ENV_SENSITIVE = /^(?:credentials?(?:\..+)?|auth(?:\..+)?|secrets?(?:\..+)?|tokens?(?:\..+)?|cookies?(?:\..+)?|api[-_]?keys?(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:key|pem|p12|pfx))$/i;

@@ -2,8 +2,7 @@ import { BACKGROUND_CONTEXT as BG, withAbortSignal, type Context as Ctx } from "
 import { ROOT_CONVERSATION_ID, type Conversation, type Harness } from "@earendil-works/pi-durable";
 
 const ROOT = +ROOT_CONVERSATION_ID;
-export const MEMORY_SERVICE_OPERATION_TASK_KIND = "kulo.memory-service-operation";
-export const PROTECTED_ROOT_SYSTEM_TASK_KINDS: ReadonlySet<string> = new Set([MEMORY_SERVICE_OPERATION_TASK_KIND]);
+export const PROTECTED_ROOT_SYSTEM_TASK_KINDS: ReadonlySet<string> = new Set();
 
 export async function abortConversationSafely(h: Harness, conv: Conversation, x: Ctx = BG) {
   if (+conv.id !== ROOT) {

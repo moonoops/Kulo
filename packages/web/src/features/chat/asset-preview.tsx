@@ -160,7 +160,8 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
   const setZoom = (next: number | null) => {
     const ns = next === null ? null : constrainPreviewScale(next, fit);
     const vis = ns ?? fit;
-    if ((document.activeElement === refs.current.out && vis <= Math.min(fit, 0.1)) || (document.activeElement === refs.current.in && vis >= MAX_SCALE)) {
+    const active = document.activeElement;
+    if (active && ((active === refs.current.out && vis <= Math.min(fit, 0.1)) || (active === refs.current.in && vis >= MAX_SCALE))) {
       stage?.focus({ preventScroll: true });
     }
     finishDrag();

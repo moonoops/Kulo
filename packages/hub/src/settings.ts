@@ -7,7 +7,6 @@ import * as P from "@kulo/protocol";
 import * as C from "./config.js";
 import { asRecord, compact, isRecord } from "./core/validation.js";
 import { invalidateClientVerification, sameClientBinding, withoutAccountRef } from "./external-client-evidence.js";
-import { resolveHindsightSharedReadToken, resolveHindsightToken } from "./hindsight.js";
 import { supportsKeylessLocalModel } from "./local-model-endpoint.js";
 import * as PC from "./provider-connections.js";
 import * as SR from "./settings-roles.js";
@@ -332,7 +331,7 @@ interface SettingsSnapshotRecord extends P.SettingsHistoryItem {
   previousState: {
     presentation: P.PresentationConfig; executor: P.ExecutorSlotsConfig; roles: Record<string, P.RolePreset>;
     externalClients?: Record<string, P.ExternalClientConnection>; model: P.ModelGatewayConfig;
-    identityDirectory: string; memory: P.HindsightMemoryConfig;
+    identityDirectory: string;
   };
 }
 export type KuloDurableSettings = {
@@ -340,7 +339,7 @@ export type KuloDurableSettings = {
   gatewayMigratedV2?: boolean; googleXhighMigratedV1?: boolean; executionTrustModeRevision?: number; globalRevision: number;
   revisions: Record<P.SettingsBlockName, number>; presentation: P.PresentationConfig; executor: P.ExecutorSlotsConfig;
   roles: Record<string, P.RolePreset>; externalClients?: Record<string, P.ExternalClientConnection>; model: P.ModelGatewayConfig;
-  identity: { directory: string; directoryRevision: number }; memory: P.HindsightMemoryConfig;
+  identity: { directory: string; directoryRevision: number };
   expression: P.AgentExpressionState | null; snapshots: SettingsSnapshotRecord[];
 };
 
@@ -356,7 +355,7 @@ export const KuloSettingsDoc = defineDoc<KuloDurableSettings & JsonObject>({
     googleXhighMigratedV1: true,
     executionTrustModeRevision: 1,
     globalRevision: 1,
-    revisions: { presentation: 1, executor: 1, roles: 1, model: 1, identity: 1, memory: 1 },
+    revisions: { presentation: 1, executor: 1, roles: 1, model: 1, identity: 1 },
     presentation: { agentName: "Kulo", workbenchName: "Kulo's table" },
     executor: createFreshExecutorConfig({
       maxConcurrentWorkers: 3, maxSubagentsPerTicket: 4, watchdogMinutes: 5, executionTrustMode: "trusted",
@@ -368,7 +367,6 @@ export const KuloSettingsDoc = defineDoc<KuloDurableSettings & JsonObject>({
       compaction: { ...C.DEFAULT_COMPACTION_CONFIG }, customProviders: [], gatewayDisabled: true,
     },
     identity: { directory: "", directoryRevision: 1 },
-    memory: PC.clonePlain(C.DEFAULT_MEMORY_CONFIG),
     expression: null,
     snapshots: [],
   }) as unknown as KuloDurableSettings & JsonObject,
@@ -377,48 +375,12 @@ export const KuloSettingsDoc = defineDoc<KuloDurableSettings & JsonObject>({
 
 const captureState = (d: KuloDurableSettings): SettingsSnapshotRecord["previousState"] => PC.clonePlain(compact({
   presentation: d.presentation, executor: d.executor, roles: d.roles, externalClients: d.externalClients,
-  model: d.model, identityDirectory: d.identity.directory, memory: d.memory,
+  model: d.model, identityDirectory: d.identity.directory,
 }));
 
 function rememberSnapshot(doc: KuloDurableSettings, snap: SettingsSnapshotRecord) {
   doc.snapshots.push(snap);
   if (doc.snapshots.length > 40) doc.snapshots = doc.snapshots.slice(-40);
-}
-
-export function normalizeMemoryConfig(v: P.HindsightMemoryConfig): P.HindsightMemoryConfig {
-  const leg = v as P.HindsightMemoryConfig & { apiKey?: string; apiKeyEnv?: string };
-  return compact({
-    ...C.DEFAULT_MEMORY_CONFIG,
-    accessMode: v.accessMode === "scoped" || v.accessMode === "private-only" ? v.accessMode : ("kulo" as const),
-    enabled: Boolean(v.enabled), knowledgeGuidanceEnabled: v.knowledgeGuidanceEnabled ? true : undefined,
-    endpoint: v.endpoint || C.DEFAULT_MEMORY_CONFIG.endpoint, endpoints: Array.isArray(v.endpoints) ? [...v.endpoints] : [],
-    caCertPem: v.caCertPem ?? "", routerApiKey: (v.routerApiKey ?? leg.apiKey) || undefined,
-    workerApiKey: v.workerApiKey || undefined, sharedReadApiKey: v.sharedReadApiKey || undefined,
-    sharedReadApiKeyEnv: v.sharedReadApiKeyEnv ?? C.DEFAULT_MEMORY_CONFIG.sharedReadApiKeyEnv,
-    sharedReadApiKeyDisabled: v.sharedReadApiKeyDisabled ? true : undefined,
-    routerApiKeyEnv: v.routerApiKeyEnv ?? leg.apiKeyEnv ?? C.DEFAULT_MEMORY_CONFIG.routerApiKeyEnv,
-    workerApiKeyEnv: v.workerApiKeyEnv ?? C.DEFAULT_MEMORY_CONFIG.workerApiKeyEnv,
-    routerApiKeyDisabled: v.routerApiKeyDisabled ? true : undefined,
-    workerApiKeyDisabled: v.workerApiKeyDisabled ? true : undefined,
-    authFile: v.authFile ?? "", autoAttachTopLevelRouters: v.autoAttachTopLevelRouters !== false,
-    banks: { private: v.banks?.private ?? "kulo-core", shared: v.banks?.shared ?? "kulo-shared" },
-  });
-}
-
-function memoryOrigins(m: Pick<P.HindsightMemoryConfig, "endpoint" | "endpoints">): string {
-  return [...new Set([m.endpoint, ...m.endpoints].map((raw) => {
-    try { new URL(raw); } catch { err("Hindsight 服务端点必须是有效的 HTTP/HTTPS 地址。"); }
-    const u = PC.parseStrictHttpUrl(raw);
-    if (!u) err("Hindsight 服务端点不能包含凭据、查询参数或片段。");
-    return u.origin;
-  }))].sort().join("\n");
-}
-
-function bindMemoryOrigins(m: P.HindsightMemoryConfig, rt: P.HindsightMemoryConfig) {
-  if (memoryOrigins(m) === memoryOrigins(rt)) return;
-  if (!m.routerApiKey) m.routerApiKeyDisabled = true;
-  if (!m.workerApiKey) m.workerApiKeyDisabled = true;
-  if (!m.sharedReadApiKey) m.sharedReadApiKeyDisabled = true;
 }
 
 export function hydrateSettingsFromConfig(doc: KuloDurableSettings, cfg: C.KuloHubConfig, opts?: { hasGatewayCredential?: boolean }) {
@@ -432,11 +394,12 @@ export function hydrateSettingsFromConfig(doc: KuloDurableSettings, cfg: C.KuloH
     SR.syncExternalClientsInSettings(doc);
     doc.model = PC.clonePlain(normalizeModelConfig(cfg.model));
     doc.identity = { directory: cfg.identityDir === defId ? "" : cfg.identityDir, directoryRevision: 1 };
-    doc.memory = normalizeMemoryConfig(cfg.memory);
     return;
   }
   doc.identity ??= { directory: cfg.identityDir === defId ? "" : cfg.identityDir, directoryRevision: 1 };
   doc.revisions.identity ??= 1; doc.executionTrustModeRevision ??= 1;
+  delete (doc as Record<string, unknown>).memory;
+  delete (doc.revisions as Record<string, unknown>).memory;
   doc.executor = normalizeExecutorConfig(doc.executor, cfg.maxConcurrentWorkers, cfg.watchdogMinutes, cfg.maxSubagentsPerTicket, cfg.completedTaskDisplayHours);
   doc.model = normalizeModelConfig(doc.model);
   SR.migrateSettingsRolesOnHydrate(doc);
@@ -452,12 +415,10 @@ export function hydrateSettingsFromConfig(doc: KuloDurableSettings, cfg: C.KuloH
     if (unused) doc.model.gatewayDisabled = true;
     doc.gatewayMigratedV2 = true;
   }
-  doc.memory = normalizeMemoryConfig(doc.memory);
-  if (memoryOrigins(doc.memory) === memoryOrigins(cfg.memory)) {
-    if (!doc.memory.routerApiKeyDisabled && !doc.memory.routerApiKey && cfg.memory.routerApiKey) doc.memory.routerApiKey = cfg.memory.routerApiKey;
-    if (!doc.memory.workerApiKeyDisabled && !doc.memory.workerApiKey && cfg.memory.workerApiKey) doc.memory.workerApiKey = cfg.memory.workerApiKey;
-  } else bindMemoryOrigins(doc.memory, cfg.memory);
-  for (const s of doc.snapshots) s.previousState.memory = normalizeMemoryConfig(s.previousState.memory);
+  if (Array.isArray(doc.snapshots)) {
+    doc.snapshots = doc.snapshots.filter((s) => (s.block as string) !== "memory");
+    for (const s of doc.snapshots) delete (s.previousState as Record<string, unknown>).memory;
+  }
 }
 
 export function resolveEffectiveIdentityDir(doc: Readonly<KuloDurableSettings>, defDir: string): string {
@@ -474,8 +435,6 @@ export function toPublicSettingsView(doc: Readonly<KuloDurableSettings>, defIdDi
   const pubModel = rawPubModel.mainBrain
     ? { ...rawPubModel, mainBrain: (({ postureExplicit: _pe, ...mb }) => mb)(rawPubModel.mainBrain) }
     : rawPubModel;
-  const mem = normalizeMemoryConfig(doc.memory);
-  const { routerApiKey: _r, workerApiKey: _w, sharedReadApiKey: _s, ...pubMem } = mem;
   return compact({
     globalRevision: doc.globalRevision,
     externalClients: doc.externalClients && Object.keys(doc.externalClients).length
@@ -486,14 +445,8 @@ export function toPublicSettingsView(doc: Readonly<KuloDurableSettings>, defIdDi
       roles: { revision: doc.revisions.roles, value: PC.clonePlain(doc.roles) },
       model: { revision: doc.revisions.model, value: PC.clonePlain(pubModel), hasApiKey: Boolean(modelKey || process.env.KULO_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim()) },
       identity: { revision: doc.revisions.identity, value: { directory: doc.identity.directory }, effectiveDirectory: resolveEffectiveIdentityDir(doc, defIdDir), directoryRevision: doc.identity.directoryRevision },
-      memory: {
-        revision: doc.revisions.memory, value: PC.clonePlain(pubMem),
-        hasRouterApiKey: Boolean(resolveHindsightToken(mem, "router")),
-        hasWorkerApiKey: Boolean(resolveHindsightToken(mem, "worker")),
-        hasSharedReadApiKey: Boolean(resolveHindsightSharedReadToken(mem)),
-      },
     },
-    history: doc.snapshots.slice(-20).reverse().map(({ revision, block, summary, savedAt }) => ({ revision, block, summary, savedAt })),
+    history: doc.snapshots.filter((s) => (s.block as string) !== "memory").slice(-20).reverse().map(({ revision, block, summary, savedAt }) => ({ revision, block, summary, savedAt })),
   });
 }
 
@@ -551,48 +504,6 @@ function updateModelBlock(doc: KuloDurableSettings, val: Record<string, unknown>
   return mainBrain ? `更新主对话模型（${mainBrainLabel}/${mainBrain.modelId}）` : `更新模型配置（${defaultProvider ? `${defaultProvider}/` : ""}${defaultModel || "未选择模型"}）`;
 }
 
-function updateMemoryBlock(doc: KuloDurableSettings, val: Record<string, unknown>): string {
-  const enabled = Boolean(val.enabled);
-  const endpoint = String(val.endpoint ?? C.DEFAULT_MEMORY_CONFIG.endpoint).trim() || C.DEFAULT_MEMORY_CONFIG.endpoint;
-  const endpoints = Array.isArray(val.endpoints) ? val.endpoints.map((e) => String(e).trim()).filter(Boolean).slice(0, 8) : [];
-  const banks = asRecord(val.banks) ?? {};
-  const priv = String(banks.private ?? "kulo-core").trim();
-  const shared = String(banks.shared ?? "kulo-shared").trim();
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(priv) || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(shared) || priv.toLowerCase() === shared.toLowerCase()) {
-    err("Hindsight 私有库（private）与共享库（shared）名称不能为空且必须互不相同。");
-  }
-  const prev = normalizeMemoryConfig(doc.memory);
-  const changedOrigin = memoryOrigins(prev) !== memoryOrigins({ endpoint, endpoints });
-  const next: P.HindsightMemoryConfig = compact({
-    accessMode: (val.accessMode === "scoped" || val.accessMode === "private-only" ? val.accessMode : "kulo") as P.HindsightMemoryConfig["accessMode"],
-    enabled, knowledgeGuidanceEnabled: (val.knowledgeGuidanceEnabled === undefined ? Boolean(prev.knowledgeGuidanceEnabled) : Boolean(val.knowledgeGuidanceEnabled)) ? true : undefined,
-    endpoint, endpoints, caCertPem: typeof val.caCertPem === "string" ? val.caCertPem : "",
-    routerApiKeyEnv: String(val.routerApiKeyEnv ?? prev.routerApiKeyEnv).trim(),
-    workerApiKeyEnv: String(val.workerApiKeyEnv ?? prev.workerApiKeyEnv).trim(),
-    sharedReadApiKeyEnv: String(val.sharedReadApiKeyEnv ?? prev.sharedReadApiKeyEnv ?? C.DEFAULT_MEMORY_CONFIG.sharedReadApiKeyEnv).trim(),
-    authFile: String(val.authFile ?? "").trim(), autoAttachTopLevelRouters: val.autoAttachTopLevelRouters !== false,
-    banks: { private: priv, shared },
-  });
-  for (const [kf, df, cf] of [["routerApiKey", "routerApiKeyDisabled", "clearRouterApiKey"], ["workerApiKey", "workerApiKeyDisabled", "clearWorkerApiKey"], ["sharedReadApiKey", "sharedReadApiKeyDisabled", "clearSharedReadApiKey"]] as const) {
-    const sup = typeof val[kf] === "string" ? (val[kf] as string).trim() : "";
-    if (sup && !/^[\x21-\x7e]{32,8192}$/.test(sup)) err("记忆密钥必须为 32–8192 位非空格 ASCII 字符。");
-    if (val[cf] === true) next[df] = true;
-    else if (sup) next[kf] = sup;
-    else if (changedOrigin || prev[df]) next[df] = true;
-    else if (prev[kf]) next[kf] = prev[kf];
-  }
-  const rk = resolveHindsightToken(next, "router");
-  const wk = resolveHindsightToken(next, "worker");
-  if (rk && wk && rk === wk) err("密钥与公开目录密钥必须不同。");
-  if (enabled && (!rk || (next.accessMode !== "private-only" && !wk))) {
-    err(`${changedOrigin ? "服务地址已变更，请重新填写" : "启用长期记忆前，请填写"}${next.accessMode === "private-only" ? "密钥" : "密钥和公开目录密钥"}。`);
-  }
-  const sk = resolveHindsightSharedReadToken(next);
-  if (next.accessMode === "scoped" && enabled && (!sk || sk === rk || sk === wk)) err("受限凭据模式需要独立的共享库只读密钥。");
-  doc.memory = next;
-  return `${enabled ? "启用" : "关闭"} Hindsight 长期记忆（${priv} / ${shared}）`;
-}
-
 export function applySettingsBlockUpdate(
   doc: KuloDurableSettings, block: P.SettingsBlockName, expectedRev: number, rawValue: unknown,
   opts: SR.RolesBlockUpdateOptions = {},
@@ -631,7 +542,7 @@ export function applySettingsBlockUpdate(
     if (dir && (!path.isAbsolute(dir) || dir.includes("\0"))) err("身份自定义目录必须为绝对路径（留空则使用默认目录）。");
     if (dir !== doc.identity.directory) { doc.identity.directory = dir; doc.identity.directoryRevision += 1; }
     summary = dir ? "切换自定义身份目录" : "恢复默认身份目录";
-  } else if (block === "memory") summary = updateMemoryBlock(doc, val);
+  }
   doc.globalRevision += 1;
   doc.revisions[block] += 1;
   rememberSnapshot(doc, { revision: doc.globalRevision, block, summary, savedAt: Date.now(), previousState: prevSnapshot });
@@ -640,7 +551,7 @@ export function applySettingsBlockUpdate(
 
 export function rollbackSettingsToSnapshot(
   doc: KuloDurableSettings, targetRev: number, expectedGlobalRev: number,
-  runtimeMemory?: P.HindsightMemoryConfig, opts?: { allowTrustModeChange?: boolean },
+  opts?: { allowTrustModeChange?: boolean },
 ): string {
   if (doc.globalRevision !== expectedGlobalRev) err("配置在撤销前已发生变动，请刷新后重试。", 409);
   const snap = doc.snapshots.find((s) => s.revision === targetRev);
@@ -663,8 +574,6 @@ export function rollbackSettingsToSnapshot(
   doc.model = normalizeModelConfig(PC.clonePlain(snap.previousState.model));
   const nextDir = snap.previousState.identityDirectory ?? "";
   if (doc.identity.directory !== nextDir) { doc.identity.directory = nextDir; doc.identity.directoryRevision += 1; }
-  doc.memory = normalizeMemoryConfig(snap.previousState.memory);
-  if (runtimeMemory) bindMemoryOrigins(doc.memory, runtimeMemory);
   doc.globalRevision += 1;
   for (const k of Object.keys(doc.revisions) as P.SettingsBlockName[]) doc.revisions[k] += 1;
   const summary = `撤销配置变更至 v${targetRev} 之前的状态`;

@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import * as P from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
 import * as H from "./device-helpers.js";
-import { isCredentialDeviceSshRecord, type StoredDeviceSshRecord } from "./device-ssh.js";
+import { isCredentialDeviceSshRecord, isLocalConfigDeviceSshRecord, type StoredDeviceSshRecord } from "./device-ssh.js";
 import { isStoredMobileIdentity, isStoredMobileInvitation, type StoredMobileIdentity, type StoredMobileInvitation } from "./mobile-pairing.js";
 import type { MobilePresenceRegistry } from "./mobile-presence.js";
 import { isDirectMobileEndpoint, orderedCandidates, standbyEndpoints } from "./public-endpoint-candidates.js";
@@ -159,7 +159,9 @@ export function buildClusterDeviceViews(
         status: env?.online || pres?.online ? "online" : !d.pairedAt ? "pending" : "offline",
         rootDir: env?.rootDir ?? d.rootDir, info: info && H.parseDeviceInfo(info),
         lastSeenAt: pres?.lastSeenAt === undefined ? seen : Math.max(seen ?? 0, pres.lastSeenAt),
-        error: d.error || undefined, sshConnectionId: d.ssh && isCredentialDeviceSshRecord(d.ssh) ? d.ssh.connectionId : undefined,
+        error: d.error || undefined,
+        sshConnectionId: d.ssh && isCredentialDeviceSshRecord(d.ssh) ? d.ssh.connectionId : undefined,
+        sshConfigHost: d.ssh && isLocalConfigDeviceSshRecord(d.ssh) ? d.ssh.sshConfigHost : undefined,
         clusterRole: sb ? "standby" : "peer", isPreferredPrimary: d.id === preferredId,
         warmStandbyCapable: Boolean(!d.mobile && d.kind !== "ssh" && (env?.capabilities.includes(P.WARM_STANDBY_CAPABILITY) || d.standbyPublicKey)),
         publicRelayCapable: !d.mobile && relayCap(env), publicAccess: d.publicAccess && { ...d.publicAccess },

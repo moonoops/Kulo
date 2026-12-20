@@ -109,9 +109,9 @@ const runSeq = async <T>(xs: readonly T[], fn: (x: T) => Promise<unknown>) => {
     await fn(x);
   }
 };
+const REAL_EXISTS_SYNC = fs.existsSync;
 const noDotEnv = (env: Record<string, string>) => {
-  const exists = fs.existsSync;
-  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
+  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : REAL_EXISTS_SYNC(f)));
   stubEnv(env);
 };
 const onCmd = (
@@ -205,7 +205,7 @@ async function openCuHub(
 ) {
   noDotEnv({
     KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "",
-    KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "", KULO_COMPUTER_USE: opts.computerUse ?? "browser",
+    KULO_ENV_TOKENS: "", KULO_COMPUTER_USE: opts.computerUse ?? "browser",
   });
   const { roles } = defaultMockRolesAndClients({ includeReadOnly: true });
   const extRoles = {

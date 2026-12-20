@@ -34,7 +34,7 @@ import type { SettingsAssistantState } from "../packages/hub/src/settings-doc.js
 import { resolveSurfaceTools, type ToolSurfaceRuntimeState } from "../packages/hub/src/tool-surface.js";
 import { createComputerUseTools, type ComputerUseScope } from "../packages/hub/src/tools-computer-use.js";
 import { createConnectionTools, type ConnectionToolController } from "../packages/hub/src/tools-connections.js";
-import { makeHindsightConfig, makeRolePreset } from "./helpers/domain-fixtures.js";
+import { makeRolePreset } from "./helpers/domain-fixtures.js";
 import { createHubFixture, createScriptedModels, textTurn } from "./helpers/hub-harness.js";
 import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
@@ -144,15 +144,14 @@ async function openAck(i: number, ack?: Partial<HubReg>) {
 function agentFx(opts: Partial<KuloEnvAgentOptions> = {}) {
   socks.length = 0;
   const rootDir = useTempDir("kulo-route-");
-  const browser = { rootDir: `${rootDir}/b`, available: false, suspend: vi.fn(async () => {}) };
   const computer = { rootDir: `${rootDir}/c`, capabilities: () => [], suspend: vi.fn(async () => {}) };
   const external = { hasActiveRuns: false, close: vi.fn(async () => {}), setStreamDeltaHandler: vi.fn() };
   const agent = new KuloEnvAgent({
     hubUrl: R1, spkiSHA256: PIN1, envId: ENV_ID, rootDir, heartbeatIdleMs: 0, heartbeatTimeoutMs: 0,
-    browserService: browser as never, computerUseService: computer as never, externalAgentService: external as never, ...opts,
+    computerUseService: computer as never, externalAgentService: external as never, ...opts,
   });
   registerCleanup(() => agent.stop());
-  return { agent, browser, computer, external };
+  return { agent, computer, external };
 }
 async function startReady(opts: Partial<KuloEnvAgentOptions> = {}, ack?: Partial<HubReg>) {
   const f = agentFx(opts);
@@ -431,7 +430,7 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
   });
 });
 
-describe("worker & subagent templates and Hindsight recall timeout", () => {
+describe("worker & subagent templates", () => {
   it("keeps external prompt guarantees, capability fences, budgets/escapes & redacts cleanly", async () => {
     const roles = defaultRolePresets("en");
     const cuExec = async () => ({ tool: "browser" as const, action: "status", ok: true });
@@ -550,56 +549,6 @@ describe("worker & subagent templates and Hindsight recall timeout", () => {
       }
     }
   });
-
-  it("persists Hindsight TIMEOUT receipt so same-epoch turns skip and next epoch recalls", async () => {
-    let hits = 0;
-    let hang = true;
-    const srv = await createMockHttpServer(async (req) => {
-      const tok = req.headers.authorization?.replace("Bearer ", "");
-      const role = tok === RK ? "router" : tok === WK ? "worker" : "anonymous";
-      const p = req.pathname;
-      if (p === "/v1/kulo/access") {
-        return { policyVersion: 1, role, banks: { private: { id: "private-bank", read: role === "router", write: role === "router" }, shared: { id: "shared-bank", read: true, write: role === "worker" } } };
-      }
-      if (p === "/v1/version") return { version: "1.3.1" };
-      if (!p.includes("/shared-bank/") && role !== "router") return { status: 403, body: {} };
-      if (p.endsWith("/documents")) return { items: [] };
-      if (!p.endsWith("/memories/recall")) return { status: 404 };
-      hits += 1;
-      if (!hang) return { results: [{ id: "m2", document_id: "d2", text: "recovered memory", tags: ["project:p1"], type: "experience" }] };
-      await new Promise<void>((resolve) => {
-        const tm = setTimeout(resolve, 2_000);
-        req.raw.on("close", () => {
-          clearTimeout(tm);
-          resolve();
-        });
-      });
-      return { results: [{ id: "m1", text: "late" }] };
-    });
-    const config = makeHindsightConfig(srv.url, { routerApiKey: RK, workerApiKey: WK });
-    const sc = createScriptedModels({ modelId: "m", fallback: [textTurn("t1"), textTurn("t2"), textTurn("e2")] });
-    let harness!: Harness;
-    const mem = createMemoryLifecycleExtension({ getHarness: () => harness, getMemoryConfig: () => config, recallTimeoutMs: 250 });
-    const worker = defineExtension({ name: "test-worker-stub", tools: [] });
-    const opened = await openWorkerHarness([worker, mem], "T-TIMEOUT", { models: sc.models, patch: { projectId: "p1", runEpoch: 1 } });
-    harness = opened.harness;
-    const { conv } = opened;
-    const runTurn = async (content: string) => (await conv.submit({ type: "input", content }, BG)).wait(BG);
-    const recall = async (ep: number) => (await harness.snapshot(MemoryLifecycleDoc, BG))?.recalls[`worker-start:${conv.id}:T-TIMEOUT:${ep}`];
-    const t0 = Date.now();
-    await runTurn("turn 1");
-    eq([Date.now() - t0 < 2_000, hits], [true, 1]);
-    mo(await recall(1), { text: "", error: "TIMEOUT" });
-    hang = false;
-    await runTurn("turn 2");
-    eq([hits, (await conv.entries({}, 50, undefined, BG)).items.some((e) => e.kind === MemoryContextEntry.kind)], [1, false]);
-    await harness.commit(async (tx) => {
-      (await tx.doc(KuloStateDoc)).tickets["T-TIMEOUT"]!.runEpoch = 2;
-    }, BG);
-    await runTurn("epoch 2");
-    eq(hits, 2);
-    has((await recall(2))?.text, "recovered memory");
-  });
 });
 
 describe("env agent route transport & stream resume", () => {
@@ -607,7 +556,7 @@ describe("env agent route transport & stream resume", () => {
     const [onHubRegistration, onClusterTopology] = [vi.fn(), vi.fn()];
     let mobilePin: string | undefined = PIN1;
     const hubEndpoints = [{ route: "public" as const, origin: "https://direct.example.test" }];
-    const { agent, browser, computer, external, s0 } = await startReady(
+    const { agent, computer, external, s0 } = await startReady(
       { selectTransport: vi.fn(async () => T1), onHubRegistration, onClusterTopology, mobileSpkiSHA256: PIN2, getMobileSpkiSHA256: () => mobilePin },
       { hubId: "hub", hubSpkiSHA256: PIN1, hubEndpoints, cluster: CLUSTER },
     );
@@ -646,7 +595,7 @@ describe("env agent route transport & stream resume", () => {
     eq(s1.chunks()[1]!.payload.toString(), `${pid}|after`);
     s1.receive({ type: "hub.cluster_topology", topology: { ...CLUSTER, epoch: 2 } });
     expect(onClusterTopology).toHaveBeenLastCalledWith({ ...CLUSTER, epoch: 2 });
-    eq(nCalls(browser.suspend, computer.suspend, external.close), [0, 0, 0]);
+    eq(nCalls(computer.suspend, external.close), [0, 0]);
 
     const f2 = await startReady();
     f2.s0.autoClose = false;
@@ -662,7 +611,7 @@ describe("env agent route transport & stream resume", () => {
     f3.agent.switchHub(R1, PIN1, true);
     const sw = await sockAt(1);
     sw.open();
-    eq([f3.s0.requestedClose, f3.agent.hasActiveExecution, "hubInstanceId" in sw.reg(), ...nCalls(f3.browser.suspend, f3.computer.suspend)], [1000, false, false, 1, 1]);
+    eq([f3.s0.requestedClose, f3.agent.hasActiveExecution, "hubInstanceId" in sw.reg(), ...nCalls(f3.computer.suspend)], [1000, false, false, 1]);
 
     const f4 = await startReady();
     openStream(f4.s0);
@@ -671,7 +620,7 @@ describe("env agent route transport & stream resume", () => {
     f4.agent.reconnectTransport(R2, PIN1);
     const rep = await openAck(1, { hubInstanceId: "restarted" });
     await waitFor(() => !f4.agent.hasActiveExecution);
-    eq([rep.chunks().length, ...nCalls(f4.browser.suspend)], [0, 1]);
+    eq([rep.chunks().length, ...nCalls(f4.computer.suspend)], [0, 1]);
   });
 
   it("handles route selection abort/wake, upgrade errors, obsolete callbacks & dialer cleanup", async () => {

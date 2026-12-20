@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Disclosure, Input, Label, Spinner, TextField } from "@heroui/react";
-import type { KuloSettingsView, MemoryPreferenceChange, MemoryPreferencesView, MemoryPreferenceView, PreferenceSourceView } from "@kulo/protocol";
+import type { MemoryPreferenceChange, MemoryPreferencesView, MemoryPreferenceView, PreferenceSourceView } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { StatusAlert } from "../../components/ui-primitives";
 import { ReviewDiffView } from "../../identity-document-editor";
@@ -45,8 +45,7 @@ function Versions({ entry }: { entry: MemoryPreferenceView }) {
 }
 
 export function MemoryPreferences({ connected, onDirtyChange }: {
-  settings: KuloSettingsView; connected: boolean; onSettingsUpdated: (settings: KuloSettingsView) => void;
-  onDirtyChange?: (dirty: boolean) => void;
+  connected: boolean; onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { t } = useI18n();
   const [view, setView] = useState<MemoryPreferencesView>();

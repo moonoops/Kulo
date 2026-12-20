@@ -46,7 +46,6 @@ export function imageParameters(job: ParameterJob): ImageGenerationParameters {
 }
 
 export function validateImageParameters(job: ParameterJob): void {
-  if (job.adapter === "flow-browser") return;
   check(MEDIA_OUTPUT_MIMES[job.format] && job.format !== "mp4", "unsupported_format", "该接口不支持此图片格式。");
   const profile = job.imageProfile ?? getImageModelProfile(job.adapter, job.modelId);
   const params = imageParameters(job);

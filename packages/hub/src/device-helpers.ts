@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import * as P from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
-import { isCredentialDeviceSshRecord, type StoredDeviceSshRecord } from "./device-ssh.js";
+import { isCredentialDeviceSshRecord, isLocalConfigDeviceSshRecord, type StoredDeviceSshRecord } from "./device-ssh.js";
 import { isLoopbackHost, stripBrackets } from "./net-policy.js";
 
 export class DeviceConnectionError extends KuloHttpError {
@@ -75,5 +75,10 @@ export function isValidStoredDeviceSshRecord(v: unknown): v is StoredDeviceSshRe
   if (typeof deviceId !== "string" || !NODE_ID_RE.test(deviceId) || !isPort(remotePort) || !isSafePath(remoteNodePath) || !remoteNodePath) return false;
   if (remoteShell !== undefined && !["cmd", "powershell", "git-bash"].includes(remoteShell as string)) return false;
   if (isCredentialDeviceSshRecord(v)) return (name === undefined || isDeviceName(name)) && (rootDir === undefined || isSafePath(rootDir));
+  if (isLocalConfigDeviceSshRecord(v)) {
+    const rh = v.resolvedHost;
+    return (rh === undefined || (typeof rh === "string" && rh.length > 0 && rh.length <= 253 && !CTRL.test(rh)))
+      && (name === undefined || isDeviceName(name)) && (rootDir === undefined || isSafePath(rootDir));
+  }
   return isRecord(target) && typeof target.host === "string" && target.host.length > 0;
 }

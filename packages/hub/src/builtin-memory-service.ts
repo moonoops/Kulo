@@ -15,7 +15,7 @@ import {
   redactSensitiveText,
   type ActiveMemoryMode, type BuiltinMemoryCategory, type BuiltinMemoryClusterMeta,
   type BuiltinMemoryScopeKind, type BuiltinMemoryStateView,
-  type ExternalMemoryMode, type HindsightMemoryConfig, type MemoryBank, type TicketRecord,
+  type ExternalMemoryMode, type MemoryBank, type TicketRecord,
 } from "@kulo/protocol";
 import {
   MemoryContextEntry, MemoryContextRevocationEntry, buildMemoryContextReplace, collectRevokedIds,
@@ -30,7 +30,7 @@ import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
-import { isSafeMemoryText, plainJson, type MemoryCallerContext } from "./hindsight.js";
+import { isSafeMemoryText, plainJson, type MemoryCallerContext } from "./memory-helpers.js";
 import { PersonalityDoc, findMatchingForgottenTerm, matchesForgottenTerm } from "./personality.js";
 import { forgottenForScope, type PersonalityState } from "./personality-doc.js";
 import { BuiltinMemoryDoc, markMemoryDeletion, type BuiltinMemoryDocState, type BuiltinMemoryFloorCursor, type BuiltinMemoryDeliveryItem, type BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
@@ -70,8 +70,7 @@ const fail = (status: number, code: string, msg: string): never => {
 };
 
 export interface BuiltinMemoryServiceDeps {
-  stateDir: string; getHarness: () => Harness; getEffectiveMemoryConfig: () => HindsightMemoryConfig;
-  getRawMemoryConfig?: () => HindsightMemoryConfig; redact: (text: string) => string;
+  stateDir: string; getHarness: () => Harness; redact: (text: string) => string;
   scheduleIdleFlush?: (input: { conversationId: number; headEntryId: number; clearEpoch: number; engineEpoch: number }, context: Context) => Promise<boolean>;
   abortIdleFlushTasks?: (context: Context) => Promise<void>;
   onModeChanged?: (state: BuiltinMemoryStateView) => void | Promise<void>;
@@ -184,7 +183,6 @@ export class BuiltinMemoryService {
 
   #h = () => this.#d.getHarness();
   #now = () => this.#d.now?.() ?? Date.now();
-  #extOn = () => Boolean(this.#d.getEffectiveMemoryConfig().enabled);
   #assertShared = () => {
     if (!this.isSharedEffectiveActive()) fail(403, "builtin_shared_disabled", "共享项目记忆当前未开启。");
   };
@@ -225,17 +223,10 @@ export class BuiltinMemoryService {
   /** Registers an external turn-busy predicate (e.g. `MainBrainAcpRunner.isBusy`) so idle flush skips active ACP turns. */
   setExternalBusyCheck = (fn: ((conversationId: number) => boolean) | undefined): void => void (this.#externalBusyCheck = fn);
   hydratePaused = (ctx: Context = BG) => this.#q.run(() => this.#readDoc(ctx).then(() => this.#syncMeta()));
-  isEffectiveActive = (): boolean => !this.#s.closed && !this.isBlocked && Boolean(this.#doc.enabled) && !this.#extOn();
-  /** Preserves Hindsight `private-only` scope if loopback Hindsight degrades after host failover. */
-  isSharedEffectiveActive = (): boolean => {
-    const raw = this.#d.getRawMemoryConfig?.() ?? this.#d.getEffectiveMemoryConfig();
-    return this.isEffectiveActive() && !(raw.enabled && raw.accessMode === "private-only");
-  };
-  getActiveMemoryMode = (): ActiveMemoryMode => (this.#extOn() ? "hindsight" : this.isEffectiveActive() ? "builtin" : "none");
-  getExternalMemoryMode = (): ExternalMemoryMode | "none" => {
-    const eff = this.#d.getEffectiveMemoryConfig();
-    return eff.enabled ? (eff.accessMode === "private-only" ? "none" : "hindsight") : this.isSharedEffectiveActive() ? "builtin" : "none";
-  };
+  isEffectiveActive = (): boolean => !this.#s.closed && !this.isBlocked && Boolean(this.#doc.enabled);
+  isSharedEffectiveActive = (): boolean => this.isEffectiveActive();
+  getActiveMemoryMode = (): ActiveMemoryMode => (this.isEffectiveActive() ? "builtin" : "none");
+  getExternalMemoryMode = (): ExternalMemoryMode | "none" => (this.isSharedEffectiveActive() ? "builtin" : "none");
   getCurrentEpochs = () => ({ clearTargetEpoch: this.#doc.clearTargetEpoch, engineEpoch: this.#doc.engineEpoch });
   getFloorCursor = (cid: number): BuiltinMemoryFloorCursor | undefined => this.#doc.floorCursors?.[String(cid)];
   getClusterMeta = (): BuiltinMemoryClusterMeta => ({
@@ -244,7 +235,6 @@ export class BuiltinMemoryService {
   buildStateView = (doc: BuiltinMemoryDocState = this.#doc): BuiltinMemoryStateView => compact({
     enabled: Boolean(doc.enabled), revision: doc.revision, clearTargetEpoch: doc.clearTargetEpoch,
     appliedClearEpoch: this.#s.appliedEpoch, engineEpoch: doc.engineEpoch, clearedAt: doc.clearedAt,
-    supersededByHindsight: this.#extOn(),
     blocked: this.isBlocked ? true : undefined, replicaPaused: this.replicaPaused || undefined,
     replicaClearConfirmed: this.#d.isClusterStandbyActive?.() && this.#replicaClearConfirmed !== undefined
       ? this.#replicaClearConfirmed : undefined,
@@ -263,7 +253,7 @@ export class BuiltinMemoryService {
       await this.#syncMeta();
       if (this.#s.appliedEpoch < doc.clearTargetEpoch) await this.#applyClear(doc.clearTargetEpoch, "clear_recovery", ctx);
       if (!doc.initializedWatermarks || !doc.historyFloors || !doc.autoSummaryFloors
-        || (doc.enabled && !this.#extOn() && !doc.historyConsent)) {
+        || (doc.enabled && !doc.historyConsent)) {
         await this.#commitDoc(async (cur, tx) => {
           // Old versions merged maintenance and revocation watermarks. If the engine
           // ever switched or cleared, use the stricter bound until a new turn arrives.
@@ -277,7 +267,7 @@ export class BuiltinMemoryService {
               cur.autoSummaryFloors[String(cid)] = Number(await tx.latestEntryId(cid as ConversationId) ?? 0);
             }
           }
-          await updateHistoryBoundary(tx, cur, cur.enabled && !this.#extOn());
+          await updateHistoryBoundary(tx, cur, Boolean(cur.enabled));
           if (cur.initializedWatermarks) return;
           await advanceFloors(tx, cur, undefined, false);
           cur.initializedWatermarks = true;
@@ -318,7 +308,7 @@ export class BuiltinMemoryService {
           await advanceFloors(tx, doc);
           doc.initializedWatermarks = true;
         }
-        await updateHistoryBoundary(tx, doc, enabled && !this.#extOn());
+        await updateHistoryBoundary(tx, doc, enabled);
         return true;
       }, ctx);
       const view = this.buildStateView();
@@ -330,15 +320,6 @@ export class BuiltinMemoryService {
       return view;
     });
   }
-  onExternalEngineChanged = (ctx: Context = BG) => this.#q.run(async () => {
-    await this.#commitDoc(async (doc, tx) => {
-      doc.engineEpoch += 1;
-      if (!this.#extOn() && doc.enabled) await advanceFloors(tx, doc);
-      await updateHistoryBoundary(tx, doc, doc.enabled && !this.#extOn());
-    }, ctx);
-    this.history.schedule();
-    await this.#d.onModeChanged?.(this.buildStateView());
-  });
 
   async clearAll(input: { confirm: true; expectedEpoch: number; operationId: string }, ctx: Context = BG): Promise<BuiltinMemoryStateView> {
     const opId = input.operationId?.trim();
@@ -363,7 +344,7 @@ export class BuiltinMemoryService {
         await advanceFloors(tx, doc);
         purgePreferences(doc);
         await clearNativeBindings(tx);
-        await updateHistoryBoundary(tx, doc, doc.enabled && !this.#extOn(), true);
+        await updateHistoryBoundary(tx, doc, Boolean(doc.enabled), true);
         return { dedup: false, targetEpoch: nextEpoch };
       }, ctx);
       this.#replicaClearConfirmed = this.#d.isClusterStandbyActive?.() ? false : undefined;

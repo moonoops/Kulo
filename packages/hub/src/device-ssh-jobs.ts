@@ -3,7 +3,7 @@ import type * as P from "@kulo/protocol";
 import { cloneJson } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { DeviceConnectionError } from "./device-helpers.js";
-import { validateDeviceSshAddRequest, type DeviceSshConnector, type DeviceSshRecord } from "./device-ssh.js";
+import { sshTargetKey, validateDeviceSshAddRequest, type DeviceSshConnector, type DeviceSshRecord } from "./device-ssh.js";
 
 type Job = P.DeviceSshOnboardingJob;
 type AddReq = P.DeviceSshAddRequest;
@@ -21,16 +21,19 @@ export class DeviceSshJobError extends DeviceConnectionError {
 export interface DeviceSshJobManagerDeps {
   connector: Pick<DeviceSshConnector, "add" | "isAddingConnection" | "remove">;
   inspectSshCredential: (id: string) => { connection?: { id: string; name: string }; boundDevice?: { id: string; name: string }; eligible: boolean; reason?: string };
+  inspectLocalSshHost?: (alias: string) => { boundDevice?: { id: string; name: string }; eligible: boolean; reason?: string };
   isEnabled: () => boolean; recordSsh: (r: DeviceSshRecord) => void; removeDevice: (id: string) => void;
   resolveDevice: (id: string) => P.InterconnectedDevice | undefined; toHttpError: (e: unknown) => DeviceConnectionError;
   onJobUpdate?: (job: Job) => void; retentionMs?: number; now?: () => number;
 }
-interface Entry { snap: Job; req: AddReq; cmdId?: string; ac: AbortController; done: Promise<void> }
+interface Entry { snap: Job; req: AddReq; key: string; cmdId?: string; ac: AbortController; done: Promise<void> }
 
 function jobErr(msg: string, status: number, code: string, d?: { jobId?: string; job?: Job }): never {
   throw new DeviceSshJobError(msg, status, code, d);
 }
-const sameReq = (a: AddReq, b: AddReq) => a.connectionId === b.connectionId && (a.name ?? "") === (b.name ?? "") && (a.rootDir ?? "") === (b.rootDir ?? "");
+const sameReq = (a: AddReq, b: AddReq) =>
+  (a.connectionId ?? "") === (b.connectionId ?? "") && (a.sshConfigHost ?? "") === (b.sshConfigHost ?? "")
+  && (a.name ?? "") === (b.name ?? "") && (a.rootDir ?? "") === (b.rootDir ?? "");
 const isTerm = (s: Job["status"]) => s === "succeeded" || s === "failed" || s === "cancelled";
 
 export class DeviceSshJobManager {
@@ -49,7 +52,7 @@ export class DeviceSshJobManager {
     const id = e.snap.jobId;
     this.#jobs.delete(id);
     if (e.cmdId && this.#byCmd.get(e.cmdId) === id) this.#byCmd.delete(e.cmdId);
-    if (this.#active.get(e.req.connectionId) === id) this.#active.delete(e.req.connectionId);
+    if (this.#active.get(e.key) === id) this.#active.delete(e.key);
   }
 
   #prune() {
@@ -87,7 +90,8 @@ export class DeviceSshJobManager {
         return { job: cloneJson(ex.snap), deduplicated: true };
       }
     }
-    const act = this.#jobs.get(this.#active.get(req.connectionId) ?? "");
+    const key = sshTargetKey(req);
+    const act = this.#jobs.get(this.#active.get(key) ?? "");
     if (act && !isTerm(act.snap.status)) {
       if (act.snap.status === "running" && sameReq(act.req, req)) {
         if (cmdId && !act.cmdId) { act.cmdId = cmdId; this.#byCmd.set(cmdId, act.snap.jobId); }
@@ -95,18 +99,32 @@ export class DeviceSshJobManager {
       }
       jobErr(act.snap.status === "cancelling" ? "正在取消上一次 SSH 装配，请稍候。" : ADDING_MSG, 409, "device_ssh_adding", { jobId: act.snap.jobId, job: cloneJson(act.snap) });
     }
-    if (this.#d.connector.isAddingConnection(req.connectionId)) jobErr(ADDING_MSG, 409, "device_ssh_adding");
+    if (this.#d.connector.isAddingConnection(key)) jobErr(ADDING_MSG, 409, "device_ssh_adding");
 
-    const check = this.#d.inspectSshCredential(req.connectionId);
-    if (!check.eligible) {
-      if (check.boundDevice) jobErr(check.reason ?? `此 SSH 凭据已关联设备「${check.boundDevice.name}」，请勿重复添加。`, 409, "device_ssh_credential_bound");
-      jobErr(check.reason ?? "请选择已验证的 SSH 凭据。", 400, "device_ssh_credential_ineligible");
+    let resolvedName = req.name;
+    if (req.connectionId) {
+      const check = this.#d.inspectSshCredential(req.connectionId);
+      if (!check.eligible) {
+        if (check.boundDevice) jobErr(check.reason ?? `此 SSH 凭据已关联设备「${check.boundDevice.name}」，请勿重复添加。`, 409, "device_ssh_credential_bound");
+        jobErr(check.reason ?? "请选择已验证的 SSH 凭据。", 400, "device_ssh_credential_ineligible");
+      }
+      resolvedName ??= check.connection?.name;
+    } else if (req.sshConfigHost) {
+      const check = this.#d.inspectLocalSshHost?.(req.sshConfigHost);
+      if (check && !check.eligible) {
+        if (check.boundDevice) jobErr(check.reason ?? `此本机 SSH 主机已关联设备「${check.boundDevice.name}」，请勿重复添加。`, 409, "device_ssh_local_host_bound");
+        jobErr(check.reason ?? "所选本机 SSH 主机暂不可用。", 400, "device_ssh_local_host_ineligible");
+      }
+      resolvedName ??= req.sshConfigHost;
     }
     const startedAt = this.#now(), jobId = `sshjob-${randomBytes(8).toString("hex")}`, ac = new AbortController();
-    const snap: Job = compact({ jobId, connectionId: req.connectionId, name: req.name ?? check.connection?.name, rootDir: req.rootDir, status: "running" as const, stage: "probing" as const, startedAt, updatedAt: startedAt });
+    const snap: Job = compact({
+      jobId, connectionId: req.connectionId, sshConfigHost: req.sshConfigHost, name: resolvedName, rootDir: req.rootDir,
+      status: "running" as const, stage: "probing" as const, startedAt, updatedAt: startedAt,
+    });
     let resolveDone!: () => void;
-    const entry: Entry = { snap, req, cmdId, ac, done: new Promise<void>((r) => { resolveDone = r; }) };
-    this.#jobs.set(jobId, entry); this.#active.set(req.connectionId, jobId);
+    const entry: Entry = { snap, req, key, cmdId, ac, done: new Promise<void>((r) => { resolveDone = r; }) };
+    this.#jobs.set(jobId, entry); this.#active.set(key, jobId);
     if (cmdId) this.#byCmd.set(cmdId, jobId);
     this.#emit(snap); void this.#run(entry, resolveDone);
     return { job: cloneJson(snap), deduplicated: false };
@@ -136,7 +154,7 @@ export class DeviceSshJobManager {
       const m = this.#d.toHttpError(err), cx = ac.signal.aborted || m.code === CX_CODE;
       finish({ status: cx ? "cancelled" : "failed", error: m.message, errorCode: cx ? CX_CODE : m.code });
     } finally {
-      if (this.#active.get(req.connectionId) === snap.jobId) this.#active.delete(req.connectionId);
+      if (this.#active.get(e.key) === snap.jobId) this.#active.delete(e.key);
       this.#emit(snap); this.#prune(); resolveDone();
     }
   }

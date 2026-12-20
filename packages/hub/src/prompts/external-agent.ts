@@ -1,6 +1,6 @@
 import {
   EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY,
-  isEffectiveExternalReadOnly, isPersonalExternalAgentKind,
+  isEffectiveExternalReadOnly, isHubRemoteAgentBinding, isPersonalExternalAgentKind,
   type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentRequest,
   type ExternalMemoryMode, type ExternalWorkspaceMode, type KuloLanguage, type TicketRecord,
 } from "@kulo/protocol";
@@ -249,9 +249,9 @@ function buildDeveloperInstructions(params: {
     : "`kulo_agents`, `kulo_request_collaboration`, `kulo_child_task`";
   const optionalTools = taskTools ? [
     ...(allowSubagents ? [`- Collaboration (${collabTools}): prefer solving directly with your own tools unless another Kulo agent's distinct capability or specialization is clearly needed. Reuse \`request_id\` on retry. If \`kulo_request_collaboration\` returns \`requiresParentYield: true\`, immediately stop and hand back to the coordinator — never poll \`kulo_child_task\` in a loop.`] : []),
-    ...(memoryEnabled && hasMcp("kulo_memory_recall") ? [memoryMode === "builtin"
-      ? "- Shared Project Memory (read-only — `kulo_memory_recall`): query shared project history when needed; project memory is read-only—submit newly verified non-secret project findings via `proposed_facts` in `kulo_task_report` instead of `kulo_memory_ingest`."
-      : "- Shared Project Memory (read-only — `kulo_memory_recall`, `kulo_memory_search_pages`, `kulo_memory_read_page`, `kulo_memory_reflect`): query shared project history when needed; project memory is read-only—submit newly verified non-secret project findings via `proposed_facts` in `kulo_task_report` instead of `kulo_memory_ingest`."] : []),
+    ...(memoryEnabled && hasMcp("kulo_memory_recall") ? [
+      "- Shared Project Memory (read-only — `kulo_memory_recall`): query shared project history when needed; project memory is read-only—submit newly verified non-secret project findings via `proposed_facts` in `kulo_task_report` instead of `kulo_memory_ingest`.",
+    ] : []),
     ...(hasConnections && hasMcp("kulo_connections") ? ["- Authorized Connections (`kulo_connections`, `kulo_connection_use`): inspect and invoke connections authorized for this task without requesting raw credentials."] : []),
     ...(hostCaps.length ? [`- Host Capabilities (${hostCaps.join(", ")}): invoke these Kulo host tools when needed within authorized task scope.`] : []),
   ] : [];
@@ -401,9 +401,9 @@ export function buildExternalAgentRunRequest(params: {
     external.workspaceMode === "read_only" || external.workspaceMode === "direct" ? external.workspaceMode : effectiveReadOnly ? "read_only" : "staged";
   const supportsStructured = Boolean(params.envCapabilities?.includes(EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY));
   const supportsMemoryMode = Boolean(params.envCapabilities?.includes(EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY));
-  const requestedMemoryMode: ExternalMemoryMode | "none" = params.memoryMode ?? (params.memoryEnabled ? "hindsight" : "none");
+  const requestedMemoryMode: ExternalMemoryMode | "none" = params.memoryMode ?? (params.memoryEnabled ? "builtin" : "none");
   // Old Env nodes without `external-memory-mode-v1` reject unknown `memoryMode`; omit and disable when built-in memory is active.
-  const canUseMemory = requestedMemoryMode === "hindsight" || (requestedMemoryMode === "builtin" && supportsMemoryMode);
+  const canUseMemory = requestedMemoryMode === "builtin" && supportsMemoryMode;
   const flags = resolveExternalFlags({
     ticket: params.ticket, bindingKind: external.binding.kind, workspaceMode,
     allowSubagents: Boolean(external.allowSubagents), memoryEnabled: canUseMemory,
@@ -427,7 +427,9 @@ export function buildExternalAgentRunRequest(params: {
   const prompt = params.isResumingNativeSession
     ? formatExternalAgentFollowUpPrompt({ ticket: params.ticket, followUp: params.followUpText!.trim(), materialized: params.materialized, taskTools: flags.effectiveTaskTools })
     : supportsStructured ? built.userPrompt : built.combinedPrompt;
-  const attachments = supportsStructured ? selectImageAttachmentCandidates(params.materialized) : [];
+  const attachments = isHubRemoteAgentBinding(external.binding)
+    ? params.materialized.map((item) => compact({ id: item.id, name: item.name, mimeType: item.mimeType, path: item.path, size: item.size, sha256: item.sha256 }))
+    : supportsStructured ? selectImageAttachmentCandidates(params.materialized) : [];
   const cwd = params.ticket.workspaceDir || params.ticket.scratchDir || params.fallbackCwd || "/";
   return compact({
     operation: "run" as const, binding: external.binding, taskId: params.ticket.id, runEpoch: params.runEpoch,

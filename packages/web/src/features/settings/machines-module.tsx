@@ -15,7 +15,7 @@ import { copyDeviceText } from "./device-clipboard";
 import { ActionMenu } from "./model-selection-fields";
 import { PublicAccessModal, publicAccessBadge } from "./public-access-modal";
 import { PushChannelsSection } from "./push-channels-section";
-import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
+import type { SettingsAssistantEntryIntent, SshCredentialPrefill } from "./settings-assistant-actions";
 import { SettingsSection } from "./settings-layout";
 import { actionBtn, focusLater, modalFooter, onSubmitForm, srSwitch, statusChip } from "./settings-shared-utils";
 import "./device-interconnection.css";
@@ -249,7 +249,8 @@ export function MachinesModule({
   envs: P.EnvNodeDescriptor[]; entryIntent?: SettingsAssistantEntryIntent | null; onIntentHandled?: (id: string) => void;
   onRoleChanged?: () => Promise<void> | void; clusterStatus?: P.ClusterLocalStatusView | null; suppressHubOfflineAlert?: boolean;
   onPromoteCandidate?: (c: P.ClusterFailoverCandidate) => void; onRequestHandover?: (id: string, name: string) => void;
-  connections?: P.ConnectionWorkspaceSnapshot | null; connectionsLoading?: boolean; onOpenSshCredentials?: (a: "create" | "verify") => void;
+  connections?: P.ConnectionWorkspaceSnapshot | null; connectionsLoading?: boolean;
+  onOpenSshCredentials?: (a: "create" | "verify", prefill?: SshCredentialPrefill) => void;
 }) {
   useI18n();
   const [pushRev, setPushRev] = useState(0);

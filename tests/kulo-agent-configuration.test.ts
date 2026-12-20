@@ -41,7 +41,7 @@ import { createAndroidTools } from "../packages/hub/src/tools-android.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../packages/hub/src/tools-router.js";
 import { createWebFetchTool } from "../packages/hub/src/web-fetch-tool.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
-import { makeEnvDescriptor, makeHindsightConfig, makeRolePreset, makeTopicSummary } from "./helpers/domain-fixtures.js";
+import { makeEnvDescriptor, makeRolePreset, makeTopicSummary } from "./helpers/domain-fixtures.js";
 import {
   allToolResults, allUserText, collectContextTools, createHubFixture, createProjectAndDispatch,
   createScriptedModels, reportTurn, sendAndWait, textTurn, toolResults, toolTurn,
@@ -93,12 +93,14 @@ const act = (commandId: string, taskKind: AgentTaskKind = "coding", x: Rec = {})
 const toolRes = (ctxs: TranscriptContext[], name = "kulo_dispatch") => (ctxs.at(-1) ? allToolResults(ctxs.at(-1)!, name) : []);
 const gates = () => [createGate(), createGate()] as const;
 
+const REAL_EXISTS_SYNC = fs.existsSync;
+const ORIG_SET_EXT_TOOL_HANDLER = EnvManager.prototype.setExternalAgentToolHandler;
+
 beforeEach(() => {
-  const ex = fs.existsSync;
-  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
+  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : REAL_EXISTS_SYNC(f)));
   stubEnv({
     KULO_AUTH_TOKEN: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
-    KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "",
+    KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_ENV_TOKENS: "",
   });
 });
 afterEach(() => vi.restoreAllMocks());
@@ -175,12 +177,11 @@ async function hubFixture(opts: {
   const routerContexts: TranscriptContext[] = [];
   let relayUsed = false;
   let taskHandler: ExternalAgentToolHandler | undefined;
-  const origInstall = EnvManager.prototype.setExternalAgentToolHandler;
   vi.spyOn(EnvManager.prototype, "setExternalAgentToolHandler").mockImplementation(function (this: EnvManager, h) {
     if (h) {
       taskHandler = h;
     }
-    origInstall.call(this, h);
+    ORIG_SET_EXT_TOOL_HANDLER.call(this, h);
   });
   const base = await createHubFixture({
     prefix: "kulo-assign-", modelId: "assign-m", enableLocalEnv: false,
@@ -439,7 +440,7 @@ describe("agent configuration & direct HTTP", () => {
     await asst.close();
 
     const hf = await createHubFixture({ prefix: "kulo-dir-http-", http: true, enableLocalEnv: false, config: { model: { defaultModel: "", apiKey: "" } } });
-    const mac = makeEnvDescriptor({ id: "mac-local", name: "Mac", capabilities: ["external-agents", "flow-browser", "worker-isolation"] });
+    const mac = makeEnvDescriptor({ id: "mac-local", name: "Mac", capabilities: ["external-agents", "worker-isolation"] });
     vi.spyOn(hf.hub.envManager, "listEnvs").mockImplementation(() => [clone(mac)]);
     vi.spyOn(hf.hub.envManager, "getEnvDescriptor").mockImplementation((id) => (id === mac.id ? clone(mac) : undefined));
     eq([(await hf.api!.post("/api/external-clients/scan", {}, { token: null })).status, (await hf.api!.post("/api/external-clients/scan", { bad: true })).status], [401, 400]);
@@ -683,7 +684,7 @@ const makeAndroid = (id: string, grants: string[], paused = false, name = "Phone
 });
 const parseBench = (pfx: string, raw: string) => raw.trim().split("\n").map((l) => {
   const [q, v] = l.split("=");
-  return [q!, v!.split("|").map((n) => (n.startsWith("hindsight_") ? n : pfx + n))] as const;
+  return [q!, v!.split("|").map((n) => pfx + n)] as const;
 });
 
 const ORCH_BENCH = parseBench("kulo_", `
@@ -695,8 +696,6 @@ const ORCH_BENCH = parseBench("kulo_", `
 把自动归档天数改一下=settings_update
 帮我打开设置页面去添加 API 密钥=settings_navigate
 跳转到长期记忆设置页配置=settings_navigate
-检查本机是否安装了 Hindsight 长期记忆服务=memory_service_read
-卸载删除本机 Hindsight 记忆服务=memory_service_prepare
 查看后台处理模型和本机小模型硬件建议=assistant_read
 切换后台处理模型到已接入的 kulo-provider 或部署本机小模型=assistant_configure
 注册局域网自建推理服务的免密 OpenAI 兼容模型（Ollama / vLLM）=local_model_register
@@ -733,11 +732,7 @@ const ORCH_BENCH = parseBench("kulo_", `
 画一个系统架构流程图或者柱状图 SVG 图表=ui_diagram
 把工作区里的报告文件作为附件发送发布到聊天=publish_asset
 打开浏览器访问动态渲染网页获取快照=browser
-对长期记忆做深度反思归纳历史原因=hindsight_reflect
-查看长期记忆里的心智模型列表和主题综述=hindsight_list_mental_models|hindsight_get_mental_model
-新建创建一个长期心智模型综述=hindsight_create_mental_model
-浏览长期记忆知识页目录树结构=hindsight_get_page_tree|hindsight_list_knowledge_pages
-把那条过时错误的旧记忆标记失效作废掉=hindsight_invalidate_memory
+忘掉之前保存过的旧个人记忆=memory_forget
 `);
 
 const AND_BENCH = parseBench("android_", `
@@ -829,7 +824,6 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
       provider: "surf-t", modelId: "m1", withTitleRouter: true, enableLocalEnv: true,
       config: {
         roles: mockRoles, externalClients: mockClients,
-        memory: makeHindsightConfig("http://127.0.0.1:19999", { enabled: false, accessMode: "kulo" }),
       },
       respond: (req) => {
         const offered = [...collectContextTools(req)];
@@ -869,7 +863,7 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
     await sendAndWait(hub, "cap 5");
     await hub.memoryRuntime.builtinMemory.setEnabled(false, 1, BG);
     is(hub.getSettingsView().blocks.executor.value.maxSubagentsPerTicket, 5);
-    hasNone(seenMain[0], ["hindsight_recall", "kulo_settings_read"]);
+    hasNone(seenMain[0], ["kulo_settings_read"]);
 
     await sendAndWait(hub, "diagram");
     eq([seenMain[4].includes("kulo_ui_diagram"), seenMain[5].includes("kulo_ui_diagram")], [false, true]);
@@ -890,14 +884,14 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
     await Promise.all([waitForTicketStatus(hub, disp.id, "waiting"), waitForTicketStatus(hub, ug.id, "waiting")]);
     no((extReqs[0]?.enabledMcpTools ?? []).includes("kulo_memory_recall"));
 
-    const mv = hub.getSettingsView().blocks.memory;
-    await hub.updateSettingsBlock("memory", mv.revision, { ...mv.value, enabled: true });
+    const bmState = await hub.memoryRuntime.builtinMemory.getStateView(BG);
+    await hub.memoryRuntime.builtinMemory.setEnabled(true, bmState.revision, BG);
     const allNames = async (cid: ConversationId) => {
       const a = await (await hub.harness.conversation(cid, BG))!.agent(BG);
       return [...a.tools, ...a.deferred].map((t) => t.name);
     };
     const sDoc = await hub.harness.snapshot(SettingsAssistantDoc, BG);
-    ok((await allNames(sDoc!.conversationId as ConversationId)).includes("hindsight_recall"));
+    ok((await allNames(sDoc!.conversationId as ConversationId)).includes("kulo_memory_recall"));
 
     const projDir2 = j(fx.dir, "proj2");
     fs.mkdirSync(projDir2, { recursive: true });
@@ -933,7 +927,6 @@ describe("Tool Search Bilingual Recall, Event Injection & Compaction Pruning", (
       config: {
         roles: recRoles, externalClients: recClients,
         customization: { repoRoot: useTempDir("kulo-rc-") } as never,
-        memory: makeHindsightConfig("http://127.0.0.1:19999", { accessMode: "kulo" }),
         model: { compaction: { enabled: true, reserveTokens: 256, keepRecentTokens: 120, backgroundTokens: 50_000 } },
       },
       respond: (req: TranscriptContext) => {
@@ -1038,7 +1031,6 @@ describe("Tool Step Summary, Prompt Budgets, Prefix Stability & OpenAI Responses
       ["kulo_history_search", { query: "d" }, { category: "read" }],
       ["kulo_history_read", { entry_id: 1 }, { category: "read" }],
       ["kulo_memory_recall", { query: "priv" }, { category: "read" }],
-      ["hindsight_recall", { query: "priv" }, { category: "read" }],
       ["mcp_kulo-brain_kulo_memory", { action: "recall" }, { labelKey: "memory_recall" }],
       ["mcp_kulo-brain_kulo_memory", { action: "retain" }, { labelKey: "memory_retain" }],
       ["mcp_kulo-brain_kulo_tasks", { action: "status" }, { labelKey: "kulo_status" }],

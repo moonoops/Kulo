@@ -10,7 +10,7 @@ import { ensurePrivateDir, isWithinCanonicalDir as within } from "./platform-fs.
 import type { ProjectDirectoryRegistry } from "./project-directories.js";
 import { connectClaude } from "./external-agent-claude.js";
 import { getAcpFlavor } from "./external-agent-acp.js";
-import { connectAcp, connectCodex, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
+import { connectAcp, connectCodex, connectPi, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { BAD_JSON, CTRL_RE, FORBIDDEN, ignore, isObj, parseJson, sha256 } from "./external-agent-rpc.js";
 import {
   startMainBrainMcp,
@@ -27,6 +27,7 @@ import {
 import type { WarmSessionPool } from "./warm-session-pool.js";
 import { prepareAgentSkillLaunch, resolveSkillSlugFromDir } from "./skill-projector.js";
 import { diagnoseHermesModelFailure, ensureHermesIsolationConfig } from "./hermes-isolation.js";
+import { diagnosePiFailure } from "./pi-isolation.js";
 
 export {
   cleanupHermesGatewaysForEnv, diagnoseHermesModelFailure, ensureHermesIsolationConfig, HERMES_ISOLATED_DISABLED_TOOLSETS,
@@ -290,6 +291,10 @@ export function prepareMainBrainAcpLaunchConfig(o: MainBrainWorkspace & {
   if (federatedCwd !== undefined) {
     cwd = federatedCwd;
     dirs = { workspaceDir: cwd, geminiDir: "", agentMdPath: "", mcpConfigPath: "" };
+    if (kind === "pi") {
+      const skillDirs = [...new Set(skillLaunch.nativeSkillDirs)];
+      if (skillDirs.length) extraArgs = skillDirs.flatMap((d) => ["--skill", d]);
+    }
   } else if (kind === "antigravity") {
     dirs = ensureMainBrainIsolationDirs(stateDir, agentName, home);
     cwd = dirs.workspaceDir;
@@ -429,7 +434,7 @@ export async function launchMainBrainAcpTurn(
     : prompt;
   const threePlaneTurn: ThreePlaneTurnPromptOptions | undefined = usesThreePlane && kind !== "claude-code"
     ? {
-        nativeSystemDelivered: kind === "antigravity" || hermesNativeSoul,
+        nativeSystemDelivered: kind === "antigravity" || kind === "pi" || hermesNativeSoul,
         reanchor, staticPrompt: staticBody, sessionSeed: mb.sessionSeed, contextDelta: mb.contextDelta, prompt,
       }
     : undefined;
@@ -448,6 +453,13 @@ export async function launchMainBrainAcpTurn(
           return;
         }
       }
+      if (kind === "pi" && state !== "completed" && error) {
+        const diag = diagnosePiFailure(error, modelId);
+        if (diag) {
+          o.complete(state, diag.message);
+          return;
+        }
+      }
       o.complete(state, error);
     },
     binding, modelRequirement: req.modelRequirement,
@@ -461,7 +473,7 @@ export async function launchMainBrainAcpTurn(
     warmPosture: prep.posture,
     warmIsolationKey: prep.warmIsolationKey,
     // A pooled process outlives its grant, even when the next cwd string matches.
-    warmPool: !req.projectId && kind !== "codex" && kind !== "claude-code" && !getAcpFlavor(kind)?.disableWarmPoolWithMcp && warmPool && mb.warmSession !== false ? warmPool : undefined,
+    warmPool: !req.projectId && kind !== "codex" && kind !== "claude-code" && kind !== "pi" && !getAcpFlavor(kind)?.disableWarmPoolWithMcp && warmPool && mb.warmSession !== false ? warmPool : undefined,
     systemPromptMetaAppend: kind === "antigravity" ? (usesThreePlane ? staticBody : combinedAppend) : undefined,
     developerInstructions: kind === "antigravity"
       ? undefined
@@ -523,7 +535,9 @@ export async function launchMainBrainAcpTurn(
       ? await connectClaude(ctx, false, claudeQueryFn)
       : kind === "codex" ? await connectCodex({
           ...ctx, dispatchServer: enabledTools?.includes("kulo_dispatch") ? mcp.server : undefined,
-        }) : await connectAcp(ctx);
+        })
+        : kind === "pi" ? await connectPi(ctx, false, { stateDir, homeDir })
+          : await connectAcp(ctx);
     st.active = driver;
     if (st.isoFail) {
       driver.close();
@@ -536,6 +550,10 @@ export async function launchMainBrainAcpTurn(
     if (st.isoFail) throw st.isoFail;
     if (kind === "hermes") {
       const diag = diagnoseHermesModelFailure(err, { hermesHome, modelId });
+      if (diag) throw diag;
+    }
+    if (kind === "pi") {
+      const diag = diagnosePiFailure(err, modelId);
       if (diag) throw diag;
     }
     throw err;

@@ -1,5 +1,5 @@
 import type { KeyboardEvent } from "react";
-import { isPeerConnectionEndpoint as isPeer } from "@kulo/protocol";
+import { isPeerConnectionEndpoint as isPeer, isValidLocalSshAlias } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { deviceDisplayKind } from "../../components/device-identity";
 import { KuloApiError } from "../../kulo-api";
@@ -121,18 +121,24 @@ export const deviceApi = {
   listSshJobs: get<{ jobs: P.DeviceSshOnboardingJob[] }>(`${B}/ssh/jobs`),
   getSshJob: (id: string, signal?: S) => rest.get<Job>(`${B}/ssh/jobs/${enc(id)}`, { signal }),
   cancelSshJob: (id: string) => rest.post<Job>(`${B}/ssh/jobs/${enc(id)}/cancel`, {}),
+  listLocalSshHosts: get<{ sshSupported: boolean; hosts: P.LocalSshConfigHost[] }>(`${B}/ssh/local-hosts`),
+  scanLocalSshHost: post<{ alias: string }, { alias: string; hostname: string; port: number; fingerprint: string }>(`${B}/ssh/local-hosts/scan`),
+  trustLocalSshHost: post<{ alias: string; fingerprint: string }, { alias: string; hostname: string; port: number; fingerprint: string }>(`${B}/ssh/local-hosts/trust`),
   rename: (id: string, name: string) => rest.patch<Dev>(idUrl(id), { name }),
   remove: (id: string, force = false) => rest.del<void>(idUrl(id, force ? "?force=true" : "")),
   join: (input: string, force = false, token?: string, s?: S, id?: string) =>
     transition("join", "joined", { input, force, ...(token && { token }) }, s, id).then(() => undefined),
   leave: (s?: S) => transition("leave", "hub", {}, s).then(() => undefined),
 };
-export function buildDeviceSshAddRequest(f: { connectionId: string; name: string; rootDir: string }): P.DeviceSshAddRequest {
-  const connectionId = f.connectionId.trim();
-  if (!/^connection-[a-f0-9-]{16,64}$/.test(connectionId)) throw new Error(t("请选择已验证的 SSH 凭据。", "Select a verified SSH credential."));
+export function buildDeviceSshAddRequest(f: { connectionId?: string; sshConfigHost?: string; name: string; rootDir: string }): P.DeviceSshAddRequest {
+  const connectionId = f.connectionId?.trim() ?? "";
+  const sshConfigHost = f.sshConfigHost?.trim() ?? "";
+  if (!connectionId && !sshConfigHost) throw new Error(t("请选择 SSH 主机或已验证的 SSH 凭据。", "Select an SSH host or a verified SSH credential."));
+  if (connectionId && !/^connection-[a-f0-9-]{16,64}$/.test(connectionId)) throw new Error(t("请选择已验证的 SSH 凭据。", "Select a verified SSH credential."));
+  if (sshConfigHost && !isValidLocalSshAlias(sshConfigHost)) throw new Error(t("无效的本机 SSH 主机名。", "Invalid local SSH host alias."));
   const name = f.name.trim();
   const rootDir = f.rootDir.trim();
-  return { connectionId, ...(name && { name }), ...(rootDir && { rootDir }) };
+  return { ...(connectionId ? { connectionId } : { sshConfigHost }), ...(name && { name }), ...(rootDir && { rootDir }) };
 }
 export function isShareableHubUrl(value: string): boolean {
   try {

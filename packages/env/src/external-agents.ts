@@ -27,7 +27,7 @@ import { applyStagedChanges, cloneStagedWorkspace, computeStagedDiff } from "./s
 import * as S from "./external-agent-persist.js";
 import * as Evidence from "./external-agent-evidence.js";
 import { answerInput, inputHandlers, type LiveInputs } from "./external-agent-input.js";
-import { prepareAgentSkillLaunch } from "./skill-projector.js";
+import { prepareAgentSkillLaunch, workerExtraArgsForSkillLaunch } from "./skill-projector.js";
 import { WarmSessionPool } from "./warm-session-pool.js";
 
 export { isExternalAgentRequest, isExternalAgentResponse };
@@ -301,7 +301,10 @@ export class ExternalAgentService {
     return R.defined({ stored, deadline: ms ? Date.now() + ms : undefined, submitted: false, pendingPipes: 0, launchCtl: new AbortController(), roBefore, perms: new Map(), questions: new Map(), evBytes: [], evBytesTotal: 0, deltaSeq: 0 });
   }
   #connectDriver(kind: P.ExternalAgentKind, ctx: D.ExternalDriverContext, probe: boolean) {
-    return kind === "codex" ? D.connectCodex(ctx, probe) : kind === "claude-code" ? C.connectClaude(ctx, probe) : D.connectAcp(ctx, probe);
+    return kind === "codex" ? D.connectCodex(ctx, probe)
+      : kind === "claude-code" ? C.connectClaude(ctx, probe)
+        : kind === "pi" ? D.connectPi(ctx, probe, { stateDir: this.rootDir })
+          : D.connectAcp(ctx, probe);
   }
 
   #start(req: RunReq): P.ExternalAgentRun {
@@ -402,7 +405,7 @@ export class ExternalAgentService {
     const { stored } = live;
     const { run } = stored;
     const kind = req.binding.kind;
-    if (kind === "dots" || kind === "muse") throw new Error(`${kind} is reserved`);
+    if (kind === "dots" || kind === "muse" || kind === "gemini-agent") throw new Error(`${kind} runs via Hub Personal Bridge`);
     if (kind !== "grok-bot" && !stored.executable) throw new Error("Local agent executable unavailable");
     const expired = () => this.#s.closed || this.#live.get(run.id) !== live || isTerm(run.state);
     let driver: D.ExternalDriver;
@@ -496,15 +499,7 @@ export class ExternalAgentService {
         skillBundlePaths: req.skillBundlePaths,
       })
       : undefined;
-    const workerExtraArgs = skillCfg
-      ? binding.kind === "claude-code"
-        ? skillCfg.claudePluginDirs.flatMap((d) => ["--plugin-dir", d])
-        : binding.kind === "antigravity"
-          ? skillCfg.agyAddDirs.flatMap((d) => ["--add-dir", d])
-          : binding.kind === "dsh" && skillCfg.dshPatchPath
-            ? ["--patch", skillCfg.dshPatchPath]
-            : undefined
-      : undefined;
+    const workerExtraArgs = workerExtraArgsForSkillLaunch(binding.kind, skillCfg);
     const mergedDevInstructions = [
       developerInstructions?.trim(),
       !isProbe && req.livingSummary?.trim() ? `# Living Summary\n${req.livingSummary.trim()}` : undefined,
@@ -732,10 +727,11 @@ export class ExternalAgentService {
     if (kind === "claude-code") {
       const s = await C.detectClaudeAuthStatus(exe, undefined, this.#o.getBlockedEnvNames?.());
       authenticated = s.loggedIn === true ? true : s.loggedIn === false ? (C.hasClaudeExtAuth() ? null : false) : null;
-    } else if (flavor?.detectAuth) authenticated = await flavor.detectAuth(exe, D.augmentedNativePath(process.env.PATH ?? ""));
+    } else if (kind === "pi") authenticated = D.detectPiAuthenticated();
+    else if (flavor?.detectAuth) authenticated = await flavor.detectAuth(exe, D.augmentedNativePath(process.env.PATH ?? ""));
     const capabilityHints = kind === "claude-code" || kind === "codex"
       ? { nativeWebSearch: true, imageInput: true, nativeBrowser: false, posture: "isolated_brain" as const }
-      : acpCapabilityHints(kind);
+      : kind === "pi" ? D.PI_CAPABILITY_HINTS : acpCapabilityHints(kind);
     return R.defined({ ...base, installed: true, executable: exe, version, authenticated, capabilityHints });
   }
 
@@ -794,7 +790,7 @@ export class ExternalAgentService {
     }
     const { exe, err } = this.#resolveExe(kind, req.binding.executable);
     if (!exe) return { ...base, error: err };
-    if (kind === "codex" || kind === "claude-code" || getAcpFlavor(kind)?.disableWarmPoolWithMcp) return this.#detect(kind, exe);
+    if (kind === "codex" || kind === "claude-code" || kind === "pi" || getAcpFlavor(kind)?.disableWarmPoolWithMcp) return this.#detect(kind, exe);
     if (sig?.aborted) throw new Error("Request aborted");
     const isMb = req.mainBrain?.mode === "main_brain";
     const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";

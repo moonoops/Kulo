@@ -11,7 +11,7 @@ import {
 export { isCursorAhead } from "./builtin-memory-entries.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
-import { isSafeMemoryText, stripJsonFence } from "./hindsight.js";
+import { isSafeMemoryText, stripJsonFence } from "./memory-helpers.js";
 import { DONE } from "./memory-lifecycle.js";
 import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
@@ -187,7 +187,6 @@ export const verifyFlushExtraction = (options: Parameters<typeof parseFlushExtra
 };
 
 export interface MemoryFlushHost {
-  useExternalMemory?: () => boolean;
   proposePreferences?: (tx: Tx, cid: number, revision: number, records: readonly WorkingMemoryRecord[]) => Promise<void>;
   getHarness: () => Harness;
   redact: (text: string) => string;
@@ -367,7 +366,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         const liveInfo = resolveLiveTopic(state, convId, settingsDoc, projects);
         if (!liveInfo) return stop();
         if (isEpochStale(task.input)) return finish(task.input.targetMaxEntryId);
-        const before = host.proposePreferences && !host.useExternalMemory?.() ? await h.snapshot(BuiltinMemoryDoc, context) : undefined;
+        const before = host.proposePreferences ? await h.snapshot(BuiltinMemoryDoc, context) : undefined;
         if (before && !before.enabled) return stop();
         const cursor = wmDoc?.cursors?.[convKey] ?? { lastFlushedEntryId: 0 };
         if (cursor.nextFlushEligibleAt && runtime.now() < cursor.nextFlushEligibleAt) return sleep(cursor.nextFlushEligibleAt);
@@ -410,8 +409,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           return;
         }
         const cap = host.isPersonalityCapped();
-        if (await host.willUseCloudModel()) {
-          const deferUntil = cap.capped && cap.resetAt && cap.resetAt > runtime.now() ? cap.resetAt : runtime.now() + 15 * 60_000;
+        if (cap.capped && (await host.willUseCloudModel())) {
+          const deferUntil = cap.resetAt && cap.resetAt > runtime.now() ? cap.resetAt : runtime.now() + 15 * 60_000;
           await patchCursor((c) => ({ ...c, nextFlushEligibleAt: deferUntil }));
           await sleep(deferUntil);
           return;
@@ -435,7 +434,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         try {
           rawJson = await host.completeZeroToolJson({
             systemPrompt: trigger === "archive" ? `${FLUSH_SYSTEM_PROMPT}\n${ARCHIVE_FLUSH_HINT}` : FLUSH_SYSTEM_PROMPT,
-            userContent, maxTokens: 1_000, signal: runtime.signal, allowCloudFallback: false,
+            userContent, maxTokens: 1_000, signal: runtime.signal, allowCloudFallback: !cap.capped,
           });
         } catch (err) {
           if (runtime.signal.aborted) throw err;
@@ -481,7 +480,6 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         }, async (tx) => {
           const txState = await tx.doc(KuloStateDoc), txLive = resolveLiveTopic(txState, convId);
           if (!txLive) return !(aborted = true);
-          if (host.proposePreferences && Boolean(before) === Boolean(host.useExternalMemory?.())) return !(aborted = true);
           if (before) {
             const memory = await tx.doc(BuiltinMemoryDoc);
             if (!memory.enabled || memory.clearTargetEpoch !== before.clearTargetEpoch || memory.engineEpoch !== before.engineEpoch

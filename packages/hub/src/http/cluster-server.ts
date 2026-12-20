@@ -155,6 +155,7 @@ export function createClusterServerRuntime(
       const cred = hub.connectionManager.getConnectionRecord(id);
       return cred?.kind === "ssh" && cred.status === "verified" ? cred.host : undefined;
     }),
+    getLocalSshHost: (deviceId) => devices.findSshResolvedHost(deviceId),
   });
 
   const peerHubRoutes = (): Pick<P.DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints"> => {

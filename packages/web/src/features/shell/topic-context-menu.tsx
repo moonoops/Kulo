@@ -32,7 +32,7 @@ function ArchiveMainDialog(p: {
     async (signal) => {
       try {
         const s = await builtinMemoryApi.getState(signal);
-        return Boolean(s.supersededByHindsight || (s.enabled && !s.blocked));
+        return Boolean(s.enabled && !s.blocked);
       } catch {
         return false;
       }

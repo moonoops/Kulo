@@ -1,18 +1,17 @@
 /**
  * Main Brain `kulo_memory` MCP bridge: argument parsing (keywords and/or UTC date window, `limit` <= 20, `scope`)
- * plus Builtin / Hindsight engine adapters bound to the live conversation + topic/project identity.
+ * plus Built-in Memory and authorized conversation history adapters bound to the live conversation + topic/project identity.
  */
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
-import { redactSensitiveText, type BuiltinMemoryScopeKind, type HindsightMemoryConfig, type MemoryHistoryScope, type MemoryHistoryRead } from "@kulo/protocol";
+import { redactSensitiveText, type BuiltinMemoryScopeKind, type MemoryHistoryScope, type MemoryHistoryRead } from "@kulo/protocol";
 import { formatMemoryDate, parseMemoryDateBound } from "./builtin-memory-entries.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { compact } from "./core/validation.js";
-import { executeHindsightTool, isSafeMemoryText, type MemoryCallerContext } from "./hindsight.js";
+import { isSafeMemoryText, type MemoryCallerContext } from "./memory-helpers.js";
 import type { MainBrainToolArgHelpers } from "./main-brain-tools.js";
-import { findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
 import { KuloStateDoc } from "./state.js";
 
 export const MAIN_BRAIN_MEMORY_FIELDS = ["action", "query", "content", "budget", "after", "before", "limit", "scope", "cursor", "ref", "offset", "max_chars", "mode"] as const;
@@ -102,9 +101,7 @@ export async function dispatchMainBrainMemory(
 
 export interface MainBrainMemoryBridgeDeps {
   harness: Pick<Harness, "snapshot">;
-  getEffectiveConfig: () => HindsightMemoryConfig;
   builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">;
-  getForgottenTerms: (projectId?: string) => Promise<ForgottenTermEntry[]>;
   history: Pick<KuloConversationHistory, "search">;
   authorizedHistory?: Pick<BuiltinMemoryService["history"], "search" | "read">;
 }
@@ -119,43 +116,12 @@ export async function resolveMainBrainMemoryCaller(
   return compact({ role: "router" as const, conversationId: String(c.conversationId), projectId });
 }
 
-/** Resolves the live Main Brain caller for Hindsight (`session:root` on root topic, `session:<cid>` otherwise, plus `project:<pid>`). */
-export async function resolveMainBrainHindsightCaller(
-  harness: Pick<Harness, "snapshot">, c: MainBrainMemoryCaller,
-): Promise<MemoryCallerContext> {
-  const state = await harness.snapshot(KuloStateDoc, BG).catch(() => undefined);
-  const tid = state?.conversationToTopic?.[String(c.conversationId)] ?? (c.topicId || undefined);
-  const projectId = (tid ? state?.topics?.[tid]?.projectId : undefined) || undefined;
-  return compact({ role: "router" as const, conversationId: tid === "root" ? "root" : String(c.conversationId), projectId });
-}
-
 export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<MainBrainMemoryDeps, "redact"> {
   const bm = d.builtinMemory, memOff = { ok: false, message: "长期记忆服务未启用。" };
-  const resolveHindsightCaller = (c: MainBrainMemoryCaller) => resolveMainBrainHindsightCaller(d.harness, c);
-  const runHs = async (
-    toolName: "hindsight_recall" | "hindsight_retain", args: Record<string, unknown>, config: HindsightMemoryConfig, caller: MemoryCallerContext,
-  ) => {
-    const res = await executeHindsightTool({ toolName, args, bank: "private", config, caller });
-    return compact({ engine: "hindsight", text: res.text, isError: res.isError ? true : undefined });
-  };
   return {
     memoryRecall: async (r) => {
       const limit = Math.min(MAIN_BRAIN_RECALL_LIMITS.max, r.limit ?? MAIN_BRAIN_RECALL_LIMITS[r.budget ?? "default"]);
       const window = r.after || r.before ? compact({ after: r.after, before: r.before }) : undefined;
-      const cfg = d.getEffectiveConfig();
-      if (cfg.enabled) {
-        const caller = await resolveHindsightCaller(r);
-        const query = r.query || ["memories", r.after ? `from ${r.after}` : "", r.before ? `until ${r.before}` : ""].filter(Boolean).join(" ");
-        const temporal = r.afterMs !== undefined || r.beforeMs !== undefined ? compact({
-          start: r.afterMs !== undefined ? new Date(r.afterMs).toISOString() : undefined,
-          end: r.beforeMs !== undefined ? new Date(r.beforeMs).toISOString() : undefined,
-        }) : undefined;
-        const budget = r.budget ?? (r.limit !== undefined ? (limit >= 15 ? "high" : limit >= 8 ? "mid" : "low") : undefined);
-        const max_tokens = r.limit !== undefined ? Math.min(8000, Math.max(500, limit * 250)) : r.budget === "high" ? 4000 : undefined;
-        return runHs("hindsight_recall", compact({
-          query, budget, scope: r.scope === "topic" ? "session" : r.scope, temporal_window: temporal, max_tokens,
-        }), cfg, caller);
-      }
       if (!bm.isEffectiveActive()) return memOff;
       const caller = await resolveMainBrainMemoryCaller(d.harness, r);
       let recallMeta: { totalMatched: number; truncated: boolean } | undefined;
@@ -182,14 +148,6 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
       });
     },
     memoryRetain: async (r) => {
-      const cfg = d.getEffectiveConfig();
-      if (cfg.enabled) {
-        const title = r.content.split(/\r?\n/, 1)[0]?.trim().slice(0, 80) || "个人记忆";
-        const caller = await resolveHindsightCaller(r);
-        const hit = findMatchingForgottenTerm(`${title}\n${r.content}`, await d.getForgottenTerms(caller.projectId));
-        if (hit) return { engine: "hindsight", isError: true, text: `拒绝写入私有记忆：命中已遗忘词条「${hit.term}」。` };
-        return runHs("hindsight_retain", { title, content: r.content }, cfg, caller);
-      }
       if (!bm.isEffectiveActive()) return memOff;
       const caller = await resolveMainBrainMemoryCaller(d.harness, r);
       const res = await bm.retainFromTool(compact({

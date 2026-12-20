@@ -282,11 +282,17 @@ export function lookupModelInCatalog(
     hints.push(...(PRESET_TO_PROVIDERS[key] ?? [key]));
   }
   for (const pid of options?.api ? (API_TO_PROVIDERS[options.api] ?? []) : []) if (!hints.includes(pid)) hints.push(pid);
-  for (const bucket of [...hints.map((pid) => catalog.providers[pid]), catalog.models, ...hints.map((pid) => CURATED_PROVIDERS[pid]), CURATED_GLOBAL]) {
-    if (!bucket) continue;
-    for (const c of candidates) if (Object.hasOwn(bucket, c)) return bucket[c];
-  }
-  return undefined;
+  const lookup = (buckets: ReadonlyArray<Readonly<Record<string, ModelMetadataEntry>> | undefined>) => {
+    for (const bucket of buckets) {
+      if (!bucket) continue;
+      for (const c of candidates) if (Object.hasOwn(bucket, c)) return bucket[c];
+    }
+    return undefined;
+  };
+  const live = lookup([...hints.map((pid) => catalog.providers[pid]), catalog.models]);
+  const curated = lookup([...hints.map((pid) => CURATED_PROVIDERS[pid]), CURATED_GLOBAL]);
+  if (live && curated) return { ...curated, ...live };
+  return live ?? curated;
 }
 
 export function isOfficialNativeSearchDefaultEligible(options: { api: P.CustomProviderApi; officialSource: boolean; presetId?: string }): boolean {

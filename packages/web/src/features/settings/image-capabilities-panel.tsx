@@ -5,7 +5,7 @@ import {
   type CapabilitiesWorkspaceSnapshot as Ws, type CapabilityRecord as Cap, type MediaJob, type SettingsAssistantContext as Ctx,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, SettingsTable, StatusAlert, FormField, SwitchRow } from "../../components/ui-primitives";
+import { AppModal, SettingsTable, StatusAlert, FormField } from "../../components/ui-primitives";
 import { kuloRest as api } from "../../kulo-api";
 import { AttachmentLightbox, type PreviewableImage } from "../../kulo-composer";
 import { translate as t, useI18n } from "../../kulo-i18n";
@@ -102,7 +102,7 @@ export function ImageTestModal(p: {
 }
 
 export function ImageCapabilitiesPanel(p: {
-  simple?: boolean; workspace: Ws | null; clientId: string; connected: boolean; disabled?: boolean; loading: boolean;
+  workspace: Ws | null; clientId: string; connected: boolean; disabled?: boolean; loading: boolean;
   error: string | null; target?: Target; onRequest: ReqFn; onRefresh: () => void; onOpenModels?: () => void;
 }) {
   useI18n();
@@ -146,18 +146,6 @@ export function ImageCapabilitiesPanel(p: {
     const patch = key === "approve" ? { allowTaskGeneration: !cap.allowTaskGeneration } : key === "default" ? { isDefault: true } : { enabled: !cap.enabled };
     void exec(`${key}:${cap.id}`, () => api.patchImageCapability(cap.id, { ...patch, expectedRevision: cap.revision, commandId: genId(`image-${key}`) }));
   };
-  if (p.simple) return (
-    <SettingsSection title={t("图像模型", "Image models")}>
-      {act.error && <StatusAlert status="danger">{act.error}</StatusAlert>}
-      {!records.length ? emptyState({ hasData: !!ws, connected, loading: p.loading, error: p.error, emptyLabel: t("尚未添加图像模型", "No image models added") })
-        : <SettingsList label={t("图像模型列表", "Image models")}>
-          {records.map((cap) => (
-            <SwitchRow key={cap.id} label={cap.name} description={cap.error ? redact(cap.error) : statusLabel(cap)}
-              isSelected={cap.enabled} isDisabled={blocked} onChange={() => onMenu(cap, "toggle")} />
-          ))}
-        </SettingsList>}
-    </SettingsSection>
-  );
   const headAct = (
     <div className="flex items-center gap-2">
       {p.onOpenModels && btn(t("模型设置", "Model settings"), p.onOpenModels, { isDisabled: blocked })}

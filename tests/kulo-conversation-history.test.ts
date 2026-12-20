@@ -1851,21 +1851,17 @@ describe("Main conversation Archive & Rotate", () => {
         topicId: "topic-arch-1", limit: 5 })).some((x) => x.topicId === "topic-arch-1"),
     ], ["topic-arch-1", true]);
 
-    const [prot, ord] = [sleepTask("kulo.memory-service-operation"), sleepTask("kulo.test-ordinary-bg")];
+    const ord = sleepTask("kulo.test-ordinary-bg");
     const reg = createRegistry();
-    reg.install(defineExtension({ name: "test-safe-abort", tasks: [prot, ord] }));
+    reg.install(defineExtension({ name: "test-safe-abort", tasks: [ord] }));
     const h = await Harness.open(new MemoryStorage(), { models: createModels(), registry: reg }, ctx);
     registerCleanup(() => h.close(ctx));
     const rootC = await h.root(ctx);
-    const ids = await h.commit(async (t) => ({
-      p: await t.createTask(prot, {}, { ownership: { kind: "conversation" },
-        conversationId: rootC.id, background: true }),
-      o: await t.createTask(ord, {}, { ownership: { kind: "conversation" },
-        conversationId: rootC.id, background: true }),
-    }), ctx);
+    const ordId = await h.commit(async (t) =>
+      t.createTask(ord, {}, { ownership: { kind: "conversation" }, conversationId: rootC.id, background: true }), ctx);
     await abortConversationSafely(h, rootC, ctx);
     const tIds = (await h.inspect(ctx)).tasks.map((t) => t.record.id);
-    eq([tIds.includes(ids.p), tIds.includes(ids.o)], [true, false]);
+    eq(tIds.includes(ordId), false);
   });
 });
 

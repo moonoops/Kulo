@@ -120,13 +120,13 @@ export function AssistantAwarenessSection(p: {
   const toggle = (key: string, label: string, aria: string, selected: boolean, b: Badge, fn: (on: boolean) => Promise<unknown>, err: string, pair?: string) => (
     <SwitchRow
       key={key} label={label} ariaLabel={aria} isSelected={selected}
-      isDisabled={!connected || act.busy === key || act.busy === pair} isPending={act.busy === key}
+      isDisabled={!connected || act.busy === key || (pair !== undefined && act.busy === pair)} isPending={act.busy === key}
       onChange={(on) => runOp(key, () => fn(on), err)}
       labelAction={<Chip size="sm" variant="soft" color={b.color}>{b.label}</Chip>}
     />
   );
   const btn = (key: string, label: string, fn: () => Promise<unknown>, err: string, aria?: string, pair?: string) => (
-    <Button className="shrink-0" size="sm" variant="secondary" aria-label={aria} isDisabled={!connected || act.busy === key || act.busy === pair} isPending={act.busy === key} onPress={() => runOp(key, fn, err)}>
+    <Button className="shrink-0" size="sm" variant="secondary" aria-label={aria} isDisabled={!connected || act.busy === key || (pair !== undefined && act.busy === pair)} isPending={act.busy === key} onPress={() => runOp(key, fn, err)}>
       {label}
     </Button>
   );

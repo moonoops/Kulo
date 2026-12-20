@@ -227,7 +227,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
 
     const extInvoked: string[] = [];
     const extMcp = await startExternalAgentMcp({
-      runId: "r-ext", taskId: "t-ext", runEpoch: 1, cwd, allowSubagents: true, memoryEnabled: true, memoryMode: "hindsight",
+      runId: "r-ext", taskId: "t-ext", runEpoch: 1, cwd, allowSubagents: true, memoryEnabled: true, memoryMode: "builtin",
       hasConnections: true, browserPoolEnabled: true, desktopEnabled: true, androidAvailable: true,
       enabledTools: ["kulo_task_context", "kulo_task_report", "kulo_living_summary", "kulo_browser"],
       handler: async (inv) => { extInvoked.push(inv.name); return { ok: true, tool: inv.name }; },
@@ -281,7 +281,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
 
     const ephWorker = arb({ kind: "codex", scope: "worker_ephemeral" });
     expect(ephWorker.enabledMcpTools).toContain("kulo_living_summary");
-    for (const blocked of ["kulo_memory", "kulo_memory_recall", "kulo_memory_search_pages", "kulo_memory_read_page", "kulo_memory_reflect", "kulo_memory_ingest"]) {
+    for (const blocked of ["kulo_memory", "kulo_memory_recall", "kulo_memory_ingest"]) {
       expect(ephWorker.enabledMcpTools).not.toContain(blocked);
       expect(ephWorker.suppressedReasons[blocked]).toBe("ephemeral_scope");
     }
@@ -432,7 +432,6 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
           retainExternalMcpMemory: async (i: { title?: string; content: string }) => { retained.push({ title: i.title, content: i.content }); },
         },
       } as never,
-      getEffectiveMemoryConfig: () => ({ enabled: false } as never),
       personality: { getForgottenTerms: async () => [] } as never,
       skills: {} as never, search: {} as never, uploads, uiCards: {} as never, voice: {} as never,
       mediaJobs: {} as never, appleHealth: {} as never, connectionsBridge: {} as never,
@@ -790,7 +789,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     let hasWorkers = false;
     const guardExt = createOrchestratorCodingGuardExtension({
       stateDir, mainWorkspaceDir: mainWs, defaultIdentityDir: identityDir,
-      getLiveIdentityDir: () => identityDir, getLiveMemoryAuthFile: () => undefined, getExecutionTrustMode: () => "sandboxed",
+      getLiveIdentityDir: () => identityDir, getExecutionTrustMode: () => "sandboxed",
       envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
       redact: (t) => t, assertChatReadTarget: async () => {},
       getProject: async (pid) => ({ id: pid, name: "P", workspaceDir: projWs, deviceId: "local" } as never),
@@ -1121,7 +1120,6 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
       } as never,
       ambientModel: {} as never,
       memoryRuntime: { builtinMemory: { isEffectiveActive: () => true, isSharedEffectiveActive: () => true } } as never,
-      getEffectiveMemoryConfig: () => ({ enabled: false } as never),
       personality: {} as never, skills: {} as never, search: {} as never, uploads: new KuloUploadStore(j(root, "up-w")),
       uiCards: {} as never, voice: {} as never, mediaJobs: {} as never, appleHealth: {} as never,
       connectionsBridge: {} as never, getAndroidHubId: () => "hub-1", redact: (t) => t,

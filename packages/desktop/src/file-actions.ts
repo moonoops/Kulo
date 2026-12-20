@@ -92,7 +92,8 @@ export function createDesktopFileActions(opts: {
     return previewOrigin ??= new Promise<string>((resolve, reject) => {
       const hostOf = () => { const a = server?.address(); return a && typeof a === "object" ? `127.0.0.1:${a.port}` : undefined; };
       server = createServer(async (req, res) => {
-        const html = req.url && req.headers.host === hostOf() ? docs.get(req.url) : undefined;
+        const host = hostOf();
+        const html = req.url && host !== undefined && req.headers.host === host ? docs.get(req.url) : undefined;
         if (!html || (req.method !== "GET" && req.method !== "HEAD")) { res.writeHead(404); res.end(); return; }
         let h: Awaited<ReturnType<typeof fs.open>> | undefined;
         try {

@@ -155,7 +155,6 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     noTools(tools, ["kulo_health_write", "kulo_ui_diagram", "kulo_synthesize_speech"]);
     const callable = (await f.hub.rootConversation.agent(ctx)).callable.map((t) => t.name);
     noTools(callable, ["kulo_skill_materialize", "kulo_device_invite", "kulo_synthesize_speech"]);
-    no(callable.some((t) => t.startsWith("hindsight_")));
     const [sLen, tLen] = [sysChars(first), toolSchemaChars(first)];
     ok(sLen > 2_000, sLen < 11_000, tLen > 3_000, tLen < 21_000, sLen + tLen < 30_500);
 

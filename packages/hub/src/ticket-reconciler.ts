@@ -17,7 +17,6 @@ import {
   type ExternalAgentCollaborationRequest, type ExternalAgentReportFile, type ExternalAgentToolHost,
   type ExternalAgentToolScope,
 } from "./external-agent-tools.js";
-import { executeHindsightTool } from "./hindsight.js";
 import type { HubComputerController } from "./hub-computer-controller.js";
 import type { HubConnectionsBridge } from "./hub-connections-bridge.js";
 import type { HubHostActions } from "./hub-host-actions.js";
@@ -59,6 +58,7 @@ type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projec
     hostActions: Pick<HubHostActions, "relayRequest">;
     connectionsBridge: Pick<HubConnectionsBridge, "resumeConnectionDecision">;
     stagedApply: Pick<TicketStagedApplyService, "discardTicketStagedWorkspace">;
+    remoteAgents?: { isRemoteTicket: (t: Readonly<P.TicketRecord>) => boolean; request: (req: P.ExternalAgentRequest) => Promise<P.ExternalAgentResponse> };
     mediaJobs: () => KuloMediaJobs;
     workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
     rescheduleStopped?: (ticketId: string, epoch: number) => Promise<boolean>;
@@ -225,12 +225,12 @@ export class TicketReconciler {
     try {
       let extPending = false;
       const ext = t.externalExecution, runId = ext?.runId, staged = stagedInfoOf(t);
-      if (runId) {
-        await Promise.allSettled([envManager.requestExternalAgent(t.envId, { operation: "cancel", runId })]);
+      const isRemote = Boolean(ports.remoteAgents?.isRemoteTicket(t));
+      if (runId && !(isRemote && opts.park)) {
+        const reqExt = (r: P.ExternalAgentRequest) => isRemote ? ports.remoteAgents!.request(r) : envManager.requestExternalAgent(t.envId, r);
+        await Promise.allSettled([reqExt({ operation: "cancel", runId })]);
         const discard = isTicketClosed(t) && staged.active;
-        const [closed] = await Promise.allSettled([
-          envManager.requestExternalAgent(t.envId, { operation: "close", runId, ...(discard ? { discardStaged: true } : {}) }),
-        ]);
+        const [closed] = await Promise.allSettled([reqExt({ operation: "close", runId, ...(discard ? { discardStaged: true } : {}) })]);
         extPending = closed!.status !== "fulfilled" || closed.value.type !== "run"
           || closed.value.run.id !== runId || closed.value.run.taskId !== t.id || closed.value.run.quiescent !== true
           || (t.delegation?.admission !== undefined && (closed.value.run.kind !== ext!.binding.kind
@@ -432,7 +432,6 @@ export interface ExternalCapabilityRuntime {
 
 type ExternalRuntimeDeps = Omit<TD.TicketCoreDeps, "projects"> & {
   stateDir: string; defaultIdentityDir: string;
-  getEffectiveMemoryConfig?: () => P.HindsightMemoryConfig;
   getBuiltinMemory?: () => Pick<BuiltinMemoryService, "isSharedEffectiveActive" | "recallForWorkerTicket" | "retainExternalMcpMemory"> | undefined;
   capabilities?: ExternalCapabilityRuntime;
   isCapabilityToolAllowed?: (ticket: Readonly<P.TicketRecord>, toolName: P.ExternalAgentMcpToolName) => boolean | Promise<boolean>;
@@ -576,37 +575,13 @@ export class TicketExternalRuntime {
       memory: async (scope, toolName, args) => {
         const t = await snapT(scope);
         if (!t.projectId) throw new Error("非项目独立任务不访问共享项目记忆库。");
-        if (toolName === "hindsight_retain") {
-          throw new ExternalAgentToolError(
-            "external_memory_readonly",
-            "后台 Worker 对项目记忆库只有只读权限；请通过 kulo_task_report 的 proposed_facts 字段提交记忆建议，由 Hub 主脑审核写入。",
-          );
-        }
-        const mem = d.getEffectiveMemoryConfig ? d.getEffectiveMemoryConfig() : d.liveSettings.get().memory;
-        if (mem.enabled) {
-          if (mem.accessMode === "private-only") throw new Error("Hindsight 共享记忆库当前未开启。");
-          const hash = sha256Hex(JSON.stringify({ runId: scope.runId, toolName, args })).slice(0, 24);
-          const res = await executeHindsightTool({
-            config: mem, bank: "shared", toolName, args,
-            caller: {
-              role: "worker", conversationId: String(t.workerConversationId), ticketId: t.id,
-              runEpoch: t.runEpoch, projectId: t.projectId, workerRole: t.role, sourceId: `external-mcp:${scope.runId}:${hash}`,
-            },
-          });
-          if (res.isError) throw new Error(res.text);
-          try {
-            return JSON.parse(res.text);
-          } catch {
-            return { text: res.text };
-          }
-        }
         const builtin = d.getBuiltinMemory?.();
         if (!builtin?.isSharedEffectiveActive()) throw new Error("共享项目记忆当前未开启。");
-        if (toolName === "hindsight_recall") {
+        if (toolName === "kulo_memory_recall") {
           const hits = await builtin.recallForWorkerTicket(t, String(args.query ?? ""), 6, BG);
           return { results: hits.map((h) => ({ id: h.id, text: h.content, score: h.score, occurred_start: new Date(h.updatedAt || h.createdAt).toISOString().slice(0, 10) })) };
         }
-        throw new Error("内置记忆不支持该高级知识页操作。");
+        throw new Error("不支持的记忆工具操作。");
       },
       connectionsList: async (scope) => {
         const list = await d.ports.connectionsBridge.list(this.#connCaller(await snapT(scope)), BG);

@@ -11,7 +11,7 @@ import { errMsg, omitUndefined } from "./rpc-channel.js";
 import { cleanSupervisedExecution, processFingerprint, supervisedCommand, type SupervisorEnvPolicy } from "./worker-supervisor.js";
 
 export const KULO_INTERNAL_SECRET_ENV_RE =
-  /^(?:KULO_APNS_PROXY_URL$|(?:KULO|HINDSIGHT)_.*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|PEER.*CONFIG))/i;
+  /^(?:KULO_APNS_PROXY_URL$|KULO_.*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|PEER.*CONFIG))/i;
 
 export const KULO_CORE_STATE_SENSITIVE_NAMES: readonly string[] = [
   ...["kulo", "memory", "assistant", "health", "conversation-history", "authorized-history"].flatMap((n) => [`${n}.sqlite`, `${n}.sqlite-wal`, `${n}.sqlite-shm`]),
@@ -196,12 +196,12 @@ export class TrustedLocalExecutionEnv extends LocalExecutionEnv {
 }
 
 export function buildCoreStateProtectedPaths(opts: {
-  stateDir?: string; identityDir?: string; memoryAuthFile?: string; extraProtectedPaths?: readonly string[]; controlDirs?: readonly string[];
+  stateDir?: string; identityDir?: string; extraProtectedPaths?: readonly string[]; controlDirs?: readonly string[];
 }): string[] {
   const out = new Set<string>();
   const add = (v?: string) => { if (v?.trim()) try { out.add(canonicalExecutionPath(v)); } catch { out.add(path.resolve(v)); } };
   if (opts.stateDir?.trim()) for (const n of KULO_CORE_STATE_SENSITIVE_NAMES) add(path.join(opts.stateDir.trim(), n));
-  for (const v of [opts.identityDir, opts.memoryAuthFile, ...(opts.extraProtectedPaths ?? []), ...(opts.controlDirs ?? [])]) add(v);
+  for (const v of [opts.identityDir, ...(opts.extraProtectedPaths ?? []), ...(opts.controlDirs ?? [])]) add(v);
   return [...out];
 }
 

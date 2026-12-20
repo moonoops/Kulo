@@ -14,7 +14,7 @@ import {
 import type { AppleHealthService } from "../connectors/apple-health-service.js";
 import type { AppleHealthQueryAction } from "../connectors/apple-health-store.js";
 import { assertExternalAgentScope } from "../external-agent-tools.js";
-import { executeHindsightTool, isSafeMemoryText } from "../hindsight.js";
+import { isSafeMemoryText } from "../memory-helpers.js";
 import type { HubComputerController } from "../hub-computer-controller.js";
 import type { HubConnectionsBridge } from "../hub-connections-bridge.js";
 import type { LiveSettingsStore } from "../hub-kernel-ports.js";
@@ -46,7 +46,6 @@ export interface HubCapabilityAssemblyDeps {
   settingsStore: LiveSettingsStore;
   ambientModel: AmbientModelService;
   memoryRuntime: HubMemoryRuntime;
-  getEffectiveMemoryConfig: () => P.HindsightMemoryConfig;
   personality: KuloPersonality;
   skills: KuloSkills;
   search: KuloSearch;
@@ -92,6 +91,7 @@ const DEFAULT_HINTS_BY_KIND: Partial<Record<P.ExternalAgentKind, P.AgentCapabili
   copilot: { nativeWebSearch: false, imageInput: true, nativeBrowser: false },
   hermes: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
   openclaw: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
+  pi: { httpMcp: true, nativeWebSearch: false, imageInput: true, nativeBrowser: false },
   dsh: { nativeWebSearch: false, imageInput: false, nativeBrowser: false },
 };
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
@@ -719,7 +719,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
   const resolveMainBrainMcpTools = (opts: {
     kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints;
   }) => {
-    const flags = getCapabilityFlags(), mem = d.getEffectiveMemoryConfig();
+    const flags = getCapabilityFlags();
     const hints = opts.capabilityHints ?? DEFAULT_HINTS_BY_KIND[opts.kind];
     return arbitrateCapabilities({
       kind: opts.kind, posture: opts.posture, scope: "main",
@@ -727,7 +727,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
         browserEnabled: flags.browserPoolEnabled, desktopEnabled: flags.desktopEnabled, androidOnline: flags.androidAvailable,
-        memoryEnabled: Boolean(mem.enabled || d.memoryRuntime.builtinMemory.isEffectiveActive()),
+        memoryEnabled: d.memoryRuntime.builtinMemory.isEffectiveActive(),
         hasConnections: true, allowCollab: false, hasSkills: true,
       },
     }).enabledMcpTools;
@@ -742,7 +742,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         ?? Object.values(clients).find((c) => c.kind === binding.kind && c.envId === binding.envId)
       : undefined;
     const hints = matchedClient?.capabilityHints ?? DEFAULT_HINTS_BY_KIND[kind];
-    const flags = getCapabilityFlags(), mem = d.getEffectiveMemoryConfig();
+    const flags = getCapabilityFlags();
     const role = d.settingsStore.getRoles()[ticket.role];
     const isAndroidDomain = ticket.executionDomain === "android";
     return arbitrateCapabilities({
@@ -754,7 +754,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       host: {
         browserEnabled: !isAndroidDomain && flags.browserPoolEnabled, desktopEnabled: !isAndroidDomain && flags.desktopEnabled,
         androidOnline: Boolean(ticket.androidDeviceIds?.length || flags.androidAvailable),
-        memoryEnabled: Boolean(mem.enabled || d.memoryRuntime.builtinMemory.isSharedEffectiveActive()),
+        memoryEnabled: d.memoryRuntime.builtinMemory.isSharedEffectiveActive(),
         hasConnections: Boolean(ticket.connectionIds?.length),
         allowCollab: Boolean(ticket.externalExecution?.allowSubagents && role?.allowSubagents), hasSkills: true,
       },
@@ -781,14 +781,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       if (!content || !isSafeMemoryText(content)) continue;
       const title = fact.title ? d.redact(P.redactSensitiveText(fact.title)).trim().slice(0, 240) : `${ticket.title} · Fact`;
       if (relayKey !== undefined && !await d.harness.commit((tx) => isWorkerRelayCommitted(tx, ticket.id, relayKey), context)) return;
-      const mem = d.getEffectiveMemoryConfig();
-      if (mem.enabled && mem.accessMode !== "private-only") {
-        await executeHindsightTool({
-          config: mem, bank: "shared", toolName: "hindsight_retain",
-          args: { title, content, ...(fact.category ? { category: fact.category } : {}) },
-          caller: { role: "worker", conversationId: String(ticket.workerConversationId), ticketId: ticket.id, runEpoch: ticket.runEpoch, projectId: ticket.projectId, workerRole: ticket.role, sourceId: `proposed-fact:${ticket.id}:${ticket.runEpoch}` },
-        }).catch(() => {});
-      } else if (bm.isSharedEffectiveActive()) {
+      if (bm.isSharedEffectiveActive()) {
         await bm.retainExternalMcpMemory({ ticket, runId: ticket.externalExecution?.runId ?? ticket.id, title, content }, context).catch(() => {});
       }
     }

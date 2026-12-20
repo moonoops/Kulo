@@ -41,6 +41,7 @@ const CLIENT_META: ReadonlyArray<readonly [ExternalAgentKind, string, string | u
   ["dsh", "DeepSeek Harness", "dsh", "/usr/local/bin/dsh"],
   ["hermes", "Hermes Agent", undefined, "/Users/you/.local/bin/hermes-acp"],
   ["openclaw", "OpenClaw", undefined, "/opt/homebrew/bin/openclaw"],
+  ["pi", "Pi", "pi auth login google-ai-ultra", "/Users/you/.local/bin/pi"],
   ["acp", "Custom ACP", undefined, "/opt/homebrew/bin/my-acp-agent"],
 ];
 const metaForKind = (kind: ExternalAgentKind) => CLIENT_META.find(([k]) => k === kind);

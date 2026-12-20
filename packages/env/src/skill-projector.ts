@@ -548,3 +548,15 @@ export function prepareAgentSkillLaunch(opts: {
     slugs,
   };
 }
+
+export function workerExtraArgsForSkillLaunch(
+  kind: P.ExternalAgentKind,
+  skillCfg: AgentSkillLaunchConfig | undefined,
+): string[] | undefined {
+  if (!skillCfg) return undefined;
+  if (kind === "claude-code") return skillCfg.claudePluginDirs.flatMap((d) => ["--plugin-dir", d]);
+  if (kind === "antigravity") return skillCfg.agyAddDirs.flatMap((d) => ["--add-dir", d]);
+  if (kind === "dsh" && skillCfg.dshPatchPath) return ["--patch", skillCfg.dshPatchPath];
+  if (kind === "pi" && skillCfg.nativeSkillDirs.length) return skillCfg.nativeSkillDirs.flatMap((d) => ["--skill", d]);
+  return undefined;
+}

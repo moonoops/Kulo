@@ -2,12 +2,11 @@ import type { CapabilitiesWorkspaceSnapshot as Ws, CapabilityRecord as Cap, Capa
 import { translate as t } from "../../kulo-i18n";
 
 export const CAPABILITY_VIEWS = [
-  { id: "image", label: "图像", englishLabel: "Images" }, { id: "voice", label: "语音", englishLabel: "Voice" },
-  { id: "video", label: "视频", englishLabel: "Video" }, { id: "search", label: "搜索", englishLabel: "Search" },
+  { id: "image", label: "图像", englishLabel: "Images" }, { id: "voice", label: "语音与通话", englishLabel: "Voice & calls" },
+  { id: "search", label: "搜索", englishLabel: "Search" },
   { id: "computer", label: "电脑操控", englishLabel: "Computer Use" }, { id: "skills", label: "技能", englishLabel: "Skills" },
 ] as const;
 export type CapabilityView = (typeof CAPABILITY_VIEWS)[number]["id"];
-export const hasToolOptions = (view: CapabilityView) => view === "image" || view === "voice" || view === "search";
 export interface ImageAssistantRequest { id: string | number; action: "configure" | "discover" | "routing"; capabilityId?: string }
 
 export const ADD_IMAGE_PROMPT = "添加图像模型。先读取当前图像配置和共享草稿；复用已有供应商时先搜索可用图像模型并展示勾选卡片，新增服务时根据模型或接口文档填写同一份共享配置。只补问缺少的信息，凭证使用保密输入。";
@@ -44,4 +43,4 @@ export const capabilityStatusColor = (c: Cap): "success" | "danger" | "default" 
 
 export const capabilityTargetView = (tgt: Ctx["target"], ws: Ws | null): CapabilityView | undefined =>
   tgt?.kind === "skill" ? "skills"
-    : tgt?.kind === "capability" ? ws?.capabilities.find((i) => i.id === tgt.id)?.kind : undefined;
+    : tgt?.kind === "capability" && ws?.capabilities.find((i) => i.id === tgt.id)?.kind === "image" ? "image" : undefined;

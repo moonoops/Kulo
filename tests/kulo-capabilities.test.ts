@@ -5,12 +5,11 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
 import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { BrowserRequest, BrowserResult, CapabilityConfigurationInput as CapIn } from "@kulo/protocol";
+import type { CapabilityConfigurationInput as CapIn } from "@kulo/protocol";
 import { KuloCapabilities, KuloCapabilitiesDoc, type KuloCapabilitiesOptions } from "../packages/hub/src/capabilities.js";
 import type { KuloModelConfig } from "../packages/hub/src/config.js";
 import { FileCredentialStore, KuloProviderManager } from "../packages/hub/src/providers.js";
-import { makeApiKeyCred, makeEnvDescriptor, makeOAuthCred } from "./helpers/domain-fixtures.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
+import { makeApiKeyCred, makeOAuthCred } from "./helpers/domain-fixtures.js";
 import { autoCleanup, useTempDir } from "./helpers/temp-env.js";
 
 const KEY = "media-key-1";
@@ -33,8 +32,6 @@ const runSeq = async <T>(xs: readonly T[], fn: (x: T) => Promise<unknown>) => {
 };
 const img = (commandId: string, x: Partial<CapIn> = {}): CapIn =>
   ({ commandId, name: "图", adapter: "openai-image", modelId: FLARE, ...x });
-const flowIn = (commandId: string, x: Partial<CapIn> = {}): CapIn =>
-  img(commandId, { adapter: "flow-browser", modelId: "default", browserEnvId: "b-mac", ...x });
 const mCfg = (baseUrl: string): KuloModelConfig => ({
   baseUrl, apiMode: "openai-completions", defaultModel: "tm", thinkingLevel: "off", contextWindow: 64_000, gatewayDisabled: true,
   compaction: { enabled: false, reserveTokens: 1, keepRecentTokens: 1, backgroundTokens: 1 },
@@ -51,7 +48,6 @@ afterEach(() => vi.restoreAllMocks());
 
 async function fx(o: {
   dir?: string; sqlite?: boolean; now?: () => number;
-  browser?: (e: string, r: BrowserRequest) => Promise<BrowserResult>;
   fetch?: typeof fetch; resolveProviderApiKey?: KuloCapabilitiesOptions["resolveProviderApiKey"];
 } = {}) {
   const dir = o.dir ?? useTempDir("kulo-cap-");
@@ -60,17 +56,15 @@ async function fx(o: {
   const close = autoCleanup(() => h.close(BG));
   await h.root(BG, { agent: { model: { provider: "cp", modelId: "t" } } });
   const creds = new FileCredentialStore(path.join(dir, "creds.json"));
-  const envs = [makeEnvDescriptor({ id: "b-mac", capabilities: ["flow-browser"] })];
-  const browser = o.browser ?? vi.fn(async (_e, r) => ({ status: "ready" as const, profileRef: r.profileRef }));
   const http = (o.fetch ?? vi.fn(async (u) => {
     const id = decodeURIComponent(String(u).split("/").at(-1)!);
     return new Response(str({ id }), { headers: { "content-type": "application/json" } });
   })) as typeof fetch;
   const caps = new KuloCapabilities({
-    harness: h, credentials: creds, envs: () => envs, browser, fetch: http, now: o.now, resolveProviderApiKey: o.resolveProviderApiKey,
+    harness: h, credentials: creds, fetch: http, now: o.now, resolveProviderApiKey: o.resolveProviderApiKey,
   });
   const cfg = (cmd: string, x?: Partial<CapIn>) => caps.configure(img(cmd, x));
-  const reqIn = (id: string, kind: "secret" | "browser" = "secret", c = "c-a") => caps.requestInput(id, kind, c);
+  const reqIn = (id: string, kind: "secret" = "secret", c = "c-a") => caps.requestInput(id, kind, c);
   const subIn = (id: string, c = "c-a", pay: Record<string, unknown> = { secret: KEY }) => caps.submitInput(id, c, pay);
   const auth = async (id: string, client = "c-a", secret = KEY) => {
     const inp = await reqIn(id, "secret", client);
@@ -80,10 +74,10 @@ async function fx(o: {
   const rev = async (id: string) => (await caps.snapshot()).capabilities.find((c) => c.id === id)!.revision;
   const resId = async (...a: Parameters<KuloCapabilities["resolve"]>) => (await caps.resolve(...a)).capability.id;
   const chk = async (id: string) => (await caps.check(id)).status;
-  return { dir, h, creds, envs, browser, http, caps, cfg, reqIn, subIn, auth, rev, resId, chk, close };
+  return { dir, h, creds, http, caps, cfg, reqIn, subIn, auth, rev, resId, chk, close };
 }
 
-describe("media capability registry & direct Flow HTTP", () => {
+describe("media capability registry", () => {
   it("validates profiles, formats, defaults, custom adapters & legacy hydration", async () => {
     const { caps, cfg, http, chk } = await fx();
     await rejC(cfg("no", { modelId: "fut" }), "image_profile_required");
@@ -312,57 +306,10 @@ describe("media capability registry & direct Flow HTTP", () => {
     await rejC(c.apiKey(cap.connectionId), "media_credential_missing");
     is(await chk(cap.id), "needs_auth");
 
-    let loggedIn = false;
-    let now = 1000;
-    const brw = vi.fn(async (_e: string, r: BrowserRequest): Promise<BrowserResult> => ({
-      status: r.action === "open" || !loggedIn ? "needs_login" : "ready", profileRef: r.profileRef,
-    }));
-    const ff = await fx({ browser: brw, now: () => now });
-    const fc = ff.caps;
-    await runSeq([
-      [() => {}, flowIn("fm", { browserEnvId: "miss" }), "browser_device_offline"],
-      [() => void (ff.envs[0]!.capabilities = []), flowIn("fi"), "browser_dependency_missing"],
-      [() => void (ff.envs[0]!.capabilities = ["flow-browser"]), flowIn("fo"), "browser_device_offline"],
-    ] as Array<[() => void, CapIn, string]>, async ([prep, req, code]) => {
-      prep();
-      req.commandId === "fo" && (ff.envs[0]!.online = false);
-      await rejC(fc.configure(req), code);
-    });
-    ff.envs[0]!.online = true;
-
-    const fl = await fc.configure(flowIn("flow", { allowTaskGeneration: true }));
-    mo(fl, { kind: "video", formats: ["mp4"], status: "unverified" });
-    await rejC(fc.apiKey(fl.connectionId), "browser_has_no_api_key");
-    await rejS(ff.reqIn(fl.id, "secret"), 400);
-    const bi = await ff.reqIn(fl.id, "browser");
-    await rejC(ff.subIn(bi.id, "c-b", {}), "capability_input_forbidden");
-    await rejC(ff.subIn(bi.id, "c-a", {}), "browser_login_pending");
-    loggedIn = true;
-    await ff.subIn(bi.id, "c-a", {});
-    is((await fc.resolve(fl.id, "video")).capability.status, "ready");
-    const bx = await ff.reqIn(fl.id, "browser");
-    now = bx.expiresAt + 1;
-    await rejC(ff.subIn(bx.id, "c-a", {}), "capability_input_expired");
-
-    await runSeq(["needs_auth", "offline"] as const, async (cached) => {
-      loggedIn = cached === "offline";
-      ff.envs[0]!.online = cached !== "offline";
-      is(await ff.chk(fl.id), cached);
-      loggedIn = true;
-      ff.envs[0]!.online = true;
-      is((await fc.resolve(undefined, "video", "mp4", { prompt: "v" })).capability.status, "ready");
-    });
-    ff.envs[0]!.online = false;
-    await rejC(fc.resolve(fl.id, "video"), "media_capability_offline");
-    is((await fc.setEnabled(fl.id, false, await ff.rev(fl.id), "do")).status, "disabled");
-
-    const fR = await fx({ browser: vi.fn(async (_e, r) => ({ status: "needs_review" as const, profileRef: r.profileRef })) });
-    const rv = await fR.caps.configure(flowIn("fr", { modelId: "Veo 3.1 - Quality" }));
-    await rejC(fR.caps.resolve(rv.id, "video"), "media_capability_unverified");
-
     const fv = await fx({
       resolveProviderApiKey: async (id, u) => (id === "api-v" && new URL(u).origin === VTX ? KEY : undefined),
     });
+    await rejC(fv.caps.configure({ commandId: "legacy-flow", name: "Flow", adapter: "flow-browser" as never, modelId: "auto" }), "unsupported_media_adapter");
     const vUrl = `${VTX}/v1/projects/demo-proj/locations/global`;
     const vc = await fv.cfg("v", { adapter: "vertex-image", modelId: `publishers/google/models/${NANO}`, baseUrl: vUrl, credentialProviderId: "api-v" });
     eq([vc.modelId, await fv.chk(vc.id), vi.mocked(fv.http).mock.calls.length], [NANO, "unverified", 0]);
@@ -385,6 +332,11 @@ describe("media capability registry & direct Flow HTTP", () => {
         ...baseCap, id: "cc", name: "C", connectionId: "cus-v", modelId: "cm",
         formats: ["png"], supportsEdit: false, status: "unverified", imageProfile: PNG_PROF,
       };
+      s.connections["legacy-flow-conn"] = { id: "legacy-flow-conn", name: "Flow", adapter: "flow-browser" as never, revision: 1 };
+      s.capabilities["legacy-flow-cap"] = {
+        ...baseCap, id: "legacy-flow-cap", name: "Flow", connectionId: "legacy-flow-conn",
+        kind: "video", modelId: "auto", formats: ["mp4"], supportsEdit: false, status: "unverified",
+      };
       s.revision++;
     }, BG);
     await fv.caps.initialize();
@@ -396,19 +348,7 @@ describe("media capability registry & direct Flow HTTP", () => {
     mo(vs.connections.find((x) => x.id === vId), { adapter: "vertex-image", baseUrl: vUrl });
     mo(vs.capabilities.find((x) => x.id === "cv"), { modelId: NANO, status: "unverified" });
     is(vs.connections.find((x) => x.id === "cus-v")?.baseUrl, `${VTX}/v1beta`);
-
-    const hf = await createHubFixture({
-      prefix: "kulo-fl-", http: true,
-      config: { enableLocalEnv: false, model: { defaultProvider: "openai", defaultModel: "", apiKey: "" } },
-    });
-    const dev = makeEnvDescriptor({ id: "mac-local", name: "Mac", capabilities: ["flow-browser"] });
-    vi.spyOn(hf.hub.envManager, "listEnvs").mockImplementation(() => [structuredClone(dev)]);
-    vi.spyOn(hf.hub.envManager, "getEnvDescriptor").mockImplementation((id) => (id === dev.id ? structuredClone(dev) : undefined));
-    const bSpy = vi.spyOn(hf.hub.envManager, "requestBrowser").mockResolvedValue({ status: "needs_login", profileRef: "f" });
-    const r = await hf.api!.post<{ capability: { allowTaskGeneration: boolean }; input?: object }>(
-      "/api/capabilities/flow", { clientId: "tab", envId: "mac-local", commandId: "df-1" },
-    );
-    eq([r.status, r.data.capability.allowTaskGeneration, bSpy.mock.calls.length > 0], [200, true, true]);
-    mo(r.data.input, { kind: "browser", envId: "mac-local" });
+    is(vs.connections.find((x) => x.id === "legacy-flow-conn"), undefined);
+    is(vs.capabilities.find((x) => x.id === "legacy-flow-cap"), undefined);
   });
 });

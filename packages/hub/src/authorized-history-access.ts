@@ -10,7 +10,7 @@ import { KuloUserEntry } from "./chat-submissions.js";
 import { historyEntryText } from "./conversation-history.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
-import { isSafeMemoryText } from "./hindsight.js";
+import { isSafeMemoryText } from "./memory-helpers.js";
 import { hasAppleHealthPrivateMarkers } from "./living-summary.js";
 import { PersonalityDoc, findMatchingForgottenTerm } from "./personality.js";
 import { forgottenForScope, type ForgottenTermEntry } from "./personality-doc.js";

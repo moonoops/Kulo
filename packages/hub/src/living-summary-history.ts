@@ -8,7 +8,7 @@ import { BuiltinMemoryError, type BuiltinMemoryService } from "./builtin-memory-
 import { projectScope } from "./chat-project-scope.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
-import { isSafeMemoryText } from "./hindsight.js";
+import { isSafeMemoryText } from "./memory-helpers.js";
 import { hasAppleHealthPrivateMarkers, type SummaryAccess, type SummaryScope } from "./living-summary.js";
 import { PersonalityDoc, findMatchingForgottenTerm } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
@@ -23,17 +23,17 @@ const RECENT_ENTRIES = 256;
 const MAX_EXCERPTS = 8;
 interface HistoryDeps {
   harness: Harness;
-  memory: Pick<BuiltinMemoryService, "isEffectiveActive" | "isSharedEffectiveActive" | "getActiveMemoryMode" | "getExternalMemoryMode">;
+  memory: Pick<BuiltinMemoryService, "isEffectiveActive" | "isSharedEffectiveActive">;
   redact: (text: string) => string;
 }
-async function scopeState(tx: Tx, d: HistoryDeps, live = false) {
+async function scopeState(tx: Tx, d: HistoryDeps, _live = false) {
   const doc = await tx.doc(BuiltinMemoryDoc);
   const builtin = d.memory.isEffectiveActive() && doc.enabled;
-  if (!doc.historyFloors || !(builtin || (live && d.memory.getActiveMemoryMode() === "hindsight"))) return;
+  if (!doc.historyFloors || !builtin) return;
   const state = await tx.doc(KuloStateDoc);
   const projects = await tx.doc(KuloProjectsDoc);
   const personality = await tx.doc(PersonalityDoc);
-  const shared = builtin ? d.memory.isSharedEffectiveActive() : d.memory.getExternalMemoryMode() === "hindsight";
+  const shared = d.memory.isSharedEffectiveActive();
   return { doc, state, projects, personality, shared, builtin };
 }
 type HistoryState = NonNullable<Awaited<ReturnType<typeof scopeState>>>;

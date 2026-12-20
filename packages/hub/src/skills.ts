@@ -447,7 +447,6 @@ export class KuloSkills {
       media: conds.some((c) => Boolean(c.mediaKind)),
       android: androidDomain || conds.some((c) => Boolean(c.androidAvailable)),
       customization: conds.some((c) => Boolean(c.customizationEnabled)),
-      memoryKnowledge: conds.some((c) => Boolean(c.memoryKnowledgeEnabled)),
     };
   }
   async catalog(audience: SkillAudience, runtime?: SkillRuntimeContext): Promise<SkillRecord[]> {

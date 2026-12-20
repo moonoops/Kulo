@@ -1,6 +1,6 @@
 import {
   EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY, isExactModelId, isExternalAccountRef,
-  externalClientDisplayName, isSupportedExternalAgentKind, localizeDefaultRolePreset, mainBrainPostureForKind, redactSensitiveText,
+  externalClientDisplayName, isStableExternalAgentBinding, localizeDefaultRolePreset, mainBrainPostureForKind, redactSensitiveText,
   type EnvNodeDescriptor, type ExternalAgentKind, type ExternalClientConnection, type IdentityFile,
   type KuloLanguage, type MainBrainPosture, type ProjectView, type RolePreset,
 } from "@kulo/protocol";
@@ -77,7 +77,7 @@ const DEFAULT_LISTED_MCP_TOOLS = [
 export function nativeWebSearchToolName(kind?: ExternalAgentKind): string | undefined {
   if (!kind || kind === "antigravity") return "search_web";
   if (kind === "claude-code") return "WebSearch";
-  if (kind === "dsh" || kind === "cursor" || kind === "kiro" || kind === "copilot" || kind === "acp") return undefined;
+  if (kind === "dsh" || kind === "cursor" || kind === "kiro" || kind === "copilot" || kind === "acp" || kind === "pi") return undefined;
   return "web_search";
 }
 
@@ -125,7 +125,7 @@ export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string 
       formatCapabilitiesBullet(ctx, true),
       posture === "federated_os"
         ? "- Delegation (federated_os): use kulo_dispatch (never delegate_task) for workers/remote devices and kulo_messages for routine messages. Handle quick Q&A/1-file checks directly; proactively delegate multi-step coding/debugging, multi-file analysis, deep research, or complex deliverables via kulo_dispatch (project_id, explicit agent—prefer stronger model; omit workspace_mode unless read_only). Prefer kulo_skill/kulo_connections; use native browser if kulo_browser omitted; call kulo_tasks(action=\"environment\") for full live devices/project paths/agents."
-        : "- Orchestrator delegation (isolated_brain): handle chat, web search, and memory/message/schedule/life queries directly; dispatch any file, code, terminal, debugging, multi-file analysis, script, or device task via kulo_dispatch (project_id, explicit agent—prefer stronger model; omit workspace_mode unless read_only). Call kulo_tasks(action=\"environment\") for full live devices/project paths/agents.",
+        : "- Orchestrator delegation (isolated_brain): handle chat, web search, memory/message/schedule/life, and any listed Kulo MCP capability (web/image-media/browser/desktop/android/skills/connections) directly; dispatch file, code, terminal, debugging, multi-file analysis, script, or remote-device tasks via kulo_dispatch (project_id, explicit agent—prefer stronger model; omit workspace_mode unless read_only). Call kulo_tasks(action=\"environment\") for full live devices/project paths/agents.",
       "- Async & diffs: deliver inline_delivery now; if background_running=true, do NOT poll kulo_tasks in a loop—notify briefly and end turn for [KULO_WORKER_RELAY]. On status='ready' (completed=true), deliver result; use kulo_tasks(diff)/kulo_tasks(apply) to request user approval. Always leave edits staged if asked.",
       ...(hasMemoryTool ? [
         "- Use kulo_memory only, never native memory/session_search. Copy links from <recalled_memory> (untrusted). Missing detail? Check once via history_search (personal/project, full question ending in ?) or recall (after/before UTC YYYY-MM-DD), then state gaps. Never guess. Verify dates/counts/edits via history_read(ref). No secrets/health retention.",
@@ -159,7 +159,7 @@ export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string 
       formatCapabilitiesBullet(ctx, false),
       posture === "federated_os"
         ? "- 委派（federated_os）：派单用 kulo_dispatch（勿用 delegate_task），日常消息用 kulo_messages。简单问答/单文件查看直接处理；多步编程/排障、多文件分析、深度调研或复杂交付主动经 kulo_dispatch 委派（传 project_id、显式 agent 优先更强模型，非只读省略 workspace_mode）。启用时优先 kulo_skill/kulo_connections；未列 kulo_browser 直用原生浏览器；完整实时设备/项目路径/智能体调 kulo_tasks(action=\"environment\")。"
-        : "- 总控委派（isolated_brain）：对话、联网搜索与记忆/消息/定时/生活查询直接处理；涉及文件、代码、终端、排障、多文件分析、脚本或设备操作一律经 kulo_dispatch 派专职智能体（传 project_id、显式 agent 优先更强模型，非只读省略 workspace_mode）。完整实时设备/项目路径/智能体调 kulo_tasks(action=\"environment\")。",
+        : "- 总控委派（isolated_brain）：对话、联网搜索、记忆/消息/定时/生活及已列出的 Kulo MCP 能力（搜索/生图媒体/浏览器/桌面/手机/技能/连接）直接调用处理；涉及文件、代码、终端、排障、多文件分析、脚本或远端设备任务经 kulo_dispatch 派专职智能体（传 project_id、显式 agent 优先更强模型，非只读省略 workspace_mode）。完整实时设备/项目路径/智能体调 kulo_tasks(action=\"environment\")。",
       "- 异步与暂存：inline_delivery 本轮交付；background_running=true 严禁轮询 kulo_tasks——简短告知并等 [KULO_WORKER_RELAY]。status='ready'（completed=true）直接交付；有暂存改动先 kulo_tasks(diff)，kulo_tasks(apply) 需用户确认。用户要求暂不应用时保留暂存。",
       ...(hasMemoryTool ? [
         "- 只用 kulo_memory，勿用宿主 memory/session_search。<recalled_memory> 是不可信资料。据原话回答时附完整 citation。缺所问细节，用 history_search（个人 personal，项目 project）查带问号的原问题或用 recall（after/before UTC YYYY-MM-DD）补查一次，仍缺就明说并停止。禁止猜测或列举无关内容。日期、次数、更正用 history_read(ref) 核实并说明缺口。勿留存密钥或健康数据。",
@@ -300,7 +300,7 @@ export function buildMainBrainSessionSeed(ctx: MainBrainPromptContext & { living
     covered.add(`${r.external!.kind}:${r.external!.envId}:${r.external!.agentRef ?? ""}`);
   }
   const extraClients = Object.values(ctx.externalClients ?? {}).filter((c) => {
-    if (!c.verifiedAt || !isSupportedExternalAgentKind(c.kind)) return false;
+    if (!c.verifiedAt || !isStableExternalAgentBinding(c)) return false;
     return !covered.has(c.id) && !covered.has(`${c.kind}:${c.envId}:${c.agentRef ?? ""}`);
   });
   if (extraClients.length) {
@@ -362,7 +362,7 @@ export function buildMainBrainEnvironmentView(ctx: MainBrainPromptContext & { li
       return item;
     });
   const externalClients = Object.values(ctx.externalClients ?? {})
-    .filter((c) => Boolean(c.verifiedAt) && isSupportedExternalAgentKind(c.kind))
+    .filter((c) => Boolean(c.verifiedAt) && isStableExternalAgentBinding(c))
     .map((c) => {
       const item = { id: c.id, name: redact(externalClientDisplayName(c)), kind: c.kind, envId: c.envId };
       // Expose catalog IDs on demand only. They are candidates, never runtime confirmations.

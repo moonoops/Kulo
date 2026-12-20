@@ -1,0 +1,179 @@
+import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
+import { defineExtension, type Harness } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import type { AcpMainBrainRelayDispatch } from "../chat-control.js";
+import type { KuloConnections } from "../connections.js";
+import { compact } from "../core/validation.js";
+import { dispatchPersonalBridgeSyntheticRequest } from "../http/agent-bridge-routes.js";
+import { formatWorkerRelayMessage } from "../prompts/events-and-jobs.js";
+import type { KuloProviderManager } from "../providers.js";
+import { isWorkerRelayOriginCurrent, workerRelayKey } from "../scheduler-relay.js";
+import * as S from "../state.js";
+import { cloneDurable, isTicketClosed } from "../ticket-card-view.js";
+import * as TD from "../ticket-dispatch.js";
+import type { KuloUploadStore } from "../uploads.js";
+import { RemoteAgentService, type ParkedRemoteSettlementInput } from "./service.js";
+import type { RemoteAgentSecretResolver } from "./types.js";
+
+export function createRemoteAgentsExtension() {
+  return defineExtension({
+    name: "kulo-remote-agents",
+  });
+}
+
+export interface WireHubRemoteAgentsOptions {
+  harness: Harness;
+  connectionManager: KuloConnections;
+  uploads: KuloUploadStore;
+  providerManager: KuloProviderManager | null;
+  hubId: () => string;
+  broadcastTickets: (ctx: Context) => Promise<void>;
+  resumeIfNotRecovering: () => void;
+  ensureTopicWatchedByConversation: (conversationId: number, ctx: Context) => Promise<void>;
+  onAcpMainBrainRelay: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<unknown> | void;
+  onTicketSettled?: (ticketId: string) => Promise<void> | void;
+  onPersonalBotsChanged?: (accountId?: string) => void;
+  baseFetch?: typeof fetch;
+  allowPrivateNetwork?: boolean;
+}
+
+export function createHubRemoteAgentsService(opts: WireHubRemoteAgentsOptions): RemoteAgentService {
+  const redact = (t: string) => opts.connectionManager.redact(t);
+  const secrets: RemoteAgentSecretResolver = {
+    getVaultSecret: (ref) => opts.connectionManager.localVault?.get(ref) ?? Promise.resolve(undefined),
+    resolveProviderApiKey: async (providerIds, expectedOrigin) => {
+      if (!opts.providerManager) return undefined;
+      for (const pid of providerIds) {
+        const key = await opts.providerManager.resolveProbeApiKey(pid, expectedOrigin ?? "");
+        if (key) return key;
+      }
+      return undefined;
+    },
+    isKnownSecret: (text) => opts.connectionManager.containsKnownSecret(text),
+    redact,
+  };
+
+  const settleParkedTicket = async (input: ParkedRemoteSettlementInput): Promise<void> => {
+    const snap = await opts.harness.snapshot(S.KuloStateDoc, BG);
+    const current = snap?.tickets?.[input.taskId];
+    if (!current || isTicketClosed(current) || current.externalExecution?.runId !== input.runId || current.runEpoch < input.runEpoch) return;
+    // If ticket is still actively running in workerTicketTask, external_wait will settle it via stream delta.
+    if (current.status === "running" || current.status === "queued") return;
+    if (current.status !== "waiting") return;
+
+    const origin = current.originConversationId
+      ? await opts.harness.conversation(TD.originConvIdOf(current), BG)
+      : undefined;
+    let acpRelay: AcpMainBrainRelayDispatch | undefined;
+    let settled = false;
+
+    await opts.harness.commit(async (tx) => {
+      const st = await tx.doc(S.KuloStateDoc);
+      const t = st.tickets[input.taskId];
+      if (!t || isTicketClosed(t) || t.externalExecution?.runId !== input.runId || t.runEpoch < input.runEpoch || t.status !== "waiting") return;
+      const now = input.at || Date.now();
+      const report: P.WorkerReportRecord = compact({
+        state: input.state,
+        summary: redact(input.summary).slice(0, 4000),
+        deliverable: input.deliverable ? redact(input.deliverable) : undefined,
+        question: input.state === "blocked" ? redact(input.attention?.detail || input.summary) : undefined,
+        options: input.attention?.options,
+        attachments: input.attachments,
+        at: now,
+      });
+      t.latestReport = cloneDurable(report);
+      t.updatedAt = now;
+      if (input.state === "blocked") {
+        const detail = input.attention?.actionUrl
+          ? `${input.attention.detail}\n\n操作链接：${input.attention.actionUrl}`
+          : (input.attention?.detail ?? input.summary);
+        t.waiting = compact({
+          reason: "user" as const,
+          since: now,
+          detail: redact(detail),
+          options: input.attention?.options?.map((o) => ({ id: o, label: o, value: o })),
+        });
+        settled = true;
+        return;
+      }
+      S.transitionTicketStatus(t, input.state === "ready" ? "ready" : "failed", now);
+      t.waiting = undefined;
+      S.releaseSlot(st, t.id);
+      settled = true;
+      if (origin && await isWorkerRelayOriginCurrent(tx, t)) {
+        const key = workerRelayKey(t);
+        t.finalRelay = { runEpoch: t.runEpoch, taskId: t.activeTaskId ?? 0, key, state: "submitted" };
+        delete t.finalRelayPending;
+        const submitted = await TD.submitOriginEventInTx(tx, origin, {
+          content: ({ isAcp }) => formatWorkerRelayMessage({
+            ticketId: t.id,
+            title: t.title,
+            role: t.role,
+            report,
+            acpMainBrain: isAcp,
+          }),
+          requestId: `kulo:remote-relay:${t.id}:${t.runEpoch}:${key}`,
+          entryKind: S.WorkerRelayEntry.kind,
+          entryData: {
+            ticketId: t.id,
+            title: t.title,
+            role: t.role,
+            state: report.state,
+            summary: report.summary,
+            deliverable: report.deliverable ?? null,
+          },
+          eventTools: report.attachments?.length ? ["kulo_inspect_asset", "kulo_publish_asset"] : undefined,
+        });
+        acpRelay = submitted.acpRelay;
+      }
+    }, BG);
+
+    if (!settled) return;
+    if (input.state !== "blocked") await opts.onTicketSettled?.(input.taskId);
+    if (acpRelay) {
+      await opts.ensureTopicWatchedByConversation(acpRelay.conversationId, BG).catch(() => {});
+      await Promise.resolve(opts.onAcpMainBrainRelay(acpRelay, BG)).catch(() => {});
+    }
+    opts.resumeIfNotRecovering();
+    await opts.broadcastTickets(BG);
+  };
+
+  return new RemoteAgentService({
+    harness: opts.harness,
+    vault: opts.connectionManager.localVault,
+    uploads: opts.uploads,
+    secrets,
+    hubId: opts.hubId,
+    rememberSecrets: (vals) => opts.connectionManager.rememberSecrets(vals),
+    dispatchBridgeRequest: (req, bridge, oauth, publicBaseUrl) =>
+      dispatchPersonalBridgeSyntheticRequest(req, { bridge, oauth, publicBaseUrl: () => publicBaseUrl, redact }),
+    onPersonalBotsChanged: opts.onPersonalBotsChanged,
+    onParkedSettlement: settleParkedTicket,
+    onArtifactsMaterialized: async (taskId, assets) => {
+      if (!assets.length) return;
+      await opts.harness.commit(async (tx) => {
+        const st = await tx.doc(S.KuloStateDoc);
+        if (!st.tickets[taskId]) return;
+        st.workerArtifacts ??= {};
+        const merged = new Map<string, P.ChatAttachment>((st.workerArtifacts[taskId] ?? []).map((a) => [a.id, a]));
+        for (const asset of assets) merged.set(asset.id, cloneDurable(asset));
+        st.workerArtifacts[taskId] = [...merged.values()];
+      }, BG);
+    },
+    getTicketSummaryMeta: async (taskId) => {
+      const tk = (await opts.harness.snapshot(S.KuloStateDoc, BG))?.tickets?.[taskId];
+      if (!tk) return undefined;
+      return compact({
+        title: tk.title,
+        goal: tk.goal,
+        scope: tk.scope,
+        acceptance: tk.acceptance,
+        contextSummary: tk.contextSummary,
+        workerConversationId: tk.workerConversationId,
+        originConversationId: tk.originConversationId,
+      });
+    },
+    baseFetch: opts.baseFetch,
+    allowPrivateNetwork: opts.allowPrivateNetwork,
+  });
+}

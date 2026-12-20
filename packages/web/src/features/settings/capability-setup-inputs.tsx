@@ -23,19 +23,16 @@ export async function submitSetupInput(req: Req, cid: string, val: string, cance
   if (req.clientId !== cid) throw new Error(t("请在发起配置的窗口继续。", "Continue in the window where setup was started."));
   if (req.status !== "pending" || req.expiresAt <= Date.now()) throw new Error(t("请求已过期，请重新发起。", "This request has expired. Please start again."));
   if (cancel) return void (await api.submitCapabilityInput(req.id, { clientId: cid, cancel: true }));
-  if (req.kind === "browser") return void (await api.completeCapabilityBrowserInput(req.id, cid));
   if (!val.trim()) throw new Error(t("请输入密钥。", "Enter a key."));
   await api.submitCapabilityInput(req.id, { clientId: cid, secret: val });
 }
 
-function SetupInput({ request: req, clientId: cid, connected, envs, onChanged, onCompleted }: Base & { request: Req }) {
+function SetupInput({ request: req, clientId: cid, connected, onChanged, onCompleted }: Base & { request: Req }) {
   useI18n();
   const act = useAct();
   const [secret, setSecret] = useState("");
   const [expired, setExpired] = useState(req.expiresAt <= Date.now());
   const locked = !connected || !!act.busy || expired;
-  const isSec = req.kind === "secret";
-  const dev = envs.find((e) => e.id === req.envId)?.name ?? req.envId;
   useEffect(() => {
     const expire = () => {
       setExpired(true);
@@ -62,18 +59,14 @@ function SetupInput({ request: req, clientId: cid, connected, envs, onChanged, o
       footer={
         <>
           <Button size="sm" variant="tertiary" isDisabled={locked} onPress={() => submit(true)}>{t("取消", "Cancel")}</Button>
-          {btn(isSec ? t("保存密钥", "Save key") : t("已连接", "Connected"), () => submit(), { variant: "secondary", isPending: !!act.busy, isDisabled: locked || (isSec && !secret.trim()) })}
+          {btn(t("保存密钥", "Save key"), () => submit(), { variant: "secondary", isPending: !!act.busy, isDisabled: locked || !secret.trim() })}
         </>
       }
     >
-      {isSec ? (
-        <FormField
-          layout="context" variant="primary" type="password" ariaLabel={req.label} value={secret} onChange={setSecret}
-          isDisabled={locked} autoComplete="new-password" placeholder={t("输入 API Key", "Enter an API key")} onEnter={() => submit()}
-        />
-      ) : (
-        <Note>{t(`在${dev ? ` ${dev} 的` : ""}主 Chrome 中授权 Flow 标签页`, `Authorize the Flow tab in primary Chrome${dev ? ` on ${dev}` : ""}`)}</Note>
-      )}
+      <FormField
+        layout="context" variant="primary" type="password" ariaLabel={req.label} value={secret} onChange={setSecret}
+        isDisabled={locked} autoComplete="new-password" placeholder={t("输入 API Key", "Enter an API key")} onEnter={() => submit()}
+      />
       {expired && <Note tone="warning">{t("请求已过期，请重新发起", "This request has expired. Please start again.")}</Note>}
       {act.error && <Note tone="danger" alert>{act.error}</Note>}
     </ActionCard>

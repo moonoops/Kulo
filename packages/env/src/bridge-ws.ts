@@ -31,7 +31,6 @@ export interface BridgeRpcChannels {
   androidControl: PendingRpcChannel<P.AndroidControlResult, P.AndroidCancel>;
   externalAgent: PendingRpcChannel<P.ExternalAgentResponse, P.ExternalAgentRequest>;
   project: PendingRpcChannel<ProjectResultValue>;
-  browser: PendingRpcChannel<P.BrowserResult, { profileRef: string; jobId?: string }>;
   computer: PendingRpcChannel<P.ComputerUseResult, P.ComputerUseRequest>;
   hostAction: PendingRpcChannel<P.HostActionResult, P.HostActionRequest>;
   connector: PendingRpcChannel<P.ConnectorCallResult>;
@@ -80,35 +79,6 @@ export const cancelNotifications = (s: BridgeState, id: string) => {
   const ws = s.peers.get(id)?.ws;
   if (ws) s.nTasks.abortAll(ws);
 };
-
-export function checkedBrowserResult(raw: unknown, profileRef: string, jobId?: string): P.BrowserResult {
-  if (!raw || typeof raw !== "object") throw new Error("Invalid Flow browser response");
-  const v = raw as P.BrowserResult;
-  const badData = v.data !== undefined && (!isStr(v.data, 1_398_104) || !/^[A-Za-z0-9+/]*={0,2}$/.test(v.data) || !isCount(v.offset));
-  const badFile = v.file !== undefined && (
-    !isStr(v.file.name, 255) || /[\\/\x00-\x1f]/.test(v.file.name) || v.file.mimeType !== "video/mp4" ||
-    !isCount(v.file.size) || v.file.size < 12 || v.file.size > 250 * 1024 * 1024
-  );
-  if (
-    v.profileRef !== profileRef || (jobId !== undefined && v.jobId !== jobId) ||
-    !has("ready needs_login running completed needs_review stopped", v.status) ||
-    !opt(v.message, (s) => isStr(s, 2000)) || !opt(v.remoteId, (s) => isStr(s, 200)) ||
-    !opt(v.submitted, (b) => typeof b === "boolean") || badData || badFile
-  ) {
-    throw new Error("Invalid Flow browser response");
-  }
-  if (v.remoteUrl !== undefined) {
-    const u = new URL(v.remoteUrl);
-    if (u.protocol !== "https:" || !["flow.google.com", "labs.google"].includes(u.hostname) || u.username || u.password) throw new Error("Invalid Flow task URL");
-  }
-  return omitUndefined({
-    status: v.status, profileRef, jobId: jobId || undefined, remoteId: v.remoteId ? String(v.remoteId).slice(0, 200) : undefined,
-    submitted: v.submitted, remoteUrl: v.remoteUrl || undefined, message: v.message || undefined,
-    file: v.file ? { name: v.file.name, mimeType: v.file.mimeType, size: v.file.size } : undefined,
-    data: v.data, offset: v.data !== undefined ? v.offset : undefined,
-    models: Array.isArray(v.models) ? v.models.filter((m) => isStr(m, 200)).slice(0, 100) : undefined,
-  });
-}
 
 function validRegMeta(m: EnvMsg<"env.register">) {
   return isStr(m.name, 100) && isStr(m.rootDir, 4096) && typeof m.platform === "string" && typeof m.arch === "string" &&
@@ -355,7 +325,6 @@ export function failEnvChannels(s: BridgeState, id: string, kind: "reconnected" 
     ? "External agent device disconnected; inspect the existing run after reconnecting"
     : kind === "removed" ? "External agent device removed before confirming the operation" : msg("External agent device");
   failRpcMap(s.rpc, {
-    ...(kind !== "credential" && kind !== "lease" ? { browser: msg("Browser device") } : {}),
     computer: msg("Computer-use device"),
     hostAction: kind === "reconnected" || kind === "disconnected" ? `Device ${kind} before confirming the host action` : msg("Device"),
     android: msg("Android device"), androidControl: msg("Android device"),
@@ -651,11 +620,6 @@ function dispatchEnvMsg(
       );
     case "env.host_action_result":
       return platReply(ch.hostAction, msg.requestId, msg.result, msg.error, P.isHostActionResult, P.HOST_ACTION_MAX_RESULT, "Invalid host action response", (e) => new Error(redactErr(e)));
-    case "env.browser_result":
-      return ch.browser.resolveReply(msg.requestId, envId, undefined, {
-        error: msg.error, mapError: () => new Error("Flow browser device could not complete the operation"),
-        parse: (m) => checkedBrowserResult(msg.result, m.profileRef, m.jobId), invalidError: "Invalid browser response",
-      });
     case "env.project_result":
       return ch.project.resolveReply(msg.requestId, envId, undefined, {
         error: msg.error, mapError: (e) => Object.assign(new Error(e.slice(0, 2000)), msg.errorCode && PROJECT_ERR_CODES.has(msg.errorCode) ? { code: msg.errorCode } : {}),

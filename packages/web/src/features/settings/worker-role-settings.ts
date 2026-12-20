@@ -1,6 +1,6 @@
 import {
-  defaultRolePresets, externalClientConnectionId, externalClientDisplayName,
-  isSupportedExternalAgentKind, type EnvNodeDescriptor, type ExternalAgentBinding,
+  defaultRolePresets, externalClientConnectionId, externalClientDisplayName, HUB_REMOTE_ENV_ID,
+  isHubRemoteAgentBinding, isStableExternalAgentBinding, type EnvNodeDescriptor, type ExternalAgentBinding,
   type ExternalAgentModelInfo, type ExternalClientConnection, type KuloLanguage,
   type KuloSettingsView, type RolePreset,
 } from "@kulo/protocol";
@@ -22,15 +22,25 @@ export const findExternalModel = (models: readonly ExternalAgentModelInfo[] | un
 };
 
 export function externalClientFlags(
-  target: { kind?: string; envId?: string; experimental?: boolean; verifiedAt?: number } | undefined,
+  target: {
+    kind?: string; envId?: string; experimental?: boolean; verifiedAt?: number;
+    executionPlane?: ExternalAgentBinding["executionPlane"]; bridgeTransport?: ExternalAgentBinding["bridgeTransport"];
+  } | undefined,
   envs?: readonly EnvNodeDescriptor[],
 ) {
   const kind = target?.kind;
-  const reserved = kind === "dots" || kind === "muse";
-  const experimental = Boolean(target?.experimental || kind === "grok-bot");
+  const binding = kind ? {
+    kind: kind as ExternalAgentBinding["kind"],
+    envId: target?.envId ?? "",
+    executionPlane: target?.executionPlane,
+    bridgeTransport: target?.bridgeTransport,
+  } : undefined;
+  const supported = Boolean(binding && isStableExternalAgentBinding(binding));
+  const reserved = !supported && (kind === "dots" || kind === "muse");
+  const experimental = !supported && Boolean(target?.experimental || kind === "grok-bot");
   const verified = Boolean(target?.verifiedAt);
-  const supported = Boolean(kind && isSupportedExternalAgentKind(kind));
-  const offline = Boolean(target?.envId && envs?.find((e) => e.id === target.envId)?.online === false);
+  const isHubRemote = Boolean(binding && isHubRemoteAgentBinding(binding));
+  const offline = !isHubRemote && Boolean(target?.envId && envs?.find((e) => e.id === target.envId)?.online === false);
   return { reserved, experimental, verified, supported, offline, ready: Boolean(verified && supported && !reserved && !experimental) };
 }
 
@@ -53,7 +63,7 @@ export const externalClientStatusLabel = (
 export const formatExternalClientTarget = (
   client: Pick<ExternalClientConnection, "kind" | "label" | "agentRef" | "envId">,
   envs?: readonly EnvNodeDescriptor[],
-): string => `${externalClientDisplayName(client)} @ ${envs?.find((e) => e.id === client.envId)?.name.trim() || client.envId}`;
+): string => `${externalClientDisplayName(client)} @ ${client.envId === HUB_REMOTE_ENV_ID ? "Hub Cloud" : (envs?.find((e) => e.id === client.envId)?.name.trim() || client.envId)}`;
 
 export const externalClientTargets = (clients: readonly ExternalClientConnection[], envs: readonly EnvNodeDescriptor[]) =>
   distinctLabels(clients, (client) => formatExternalClientTarget(client, envs), (client) => client.id);
@@ -73,6 +83,13 @@ export function switchRoleEngine(role: RolePreset, client: ExternalClientConnect
     ...(client.agentRef ? { agentRef: client.agentRef } : {}),
     ...(client.cdpUrl ? { cdpUrl: client.cdpUrl } : {}),
     ...(client.experimental !== undefined ? { experimental: client.experimental } : {}),
+    ...(client.executionPlane ? { executionPlane: client.executionPlane } : {}),
+    ...(client.bridgeTransport ? { bridgeTransport: client.bridgeTransport } : {}),
+    ...(client.endpointUrl ? { endpointUrl: client.endpointUrl } : {}),
+    ...(client.webhookRef ? { webhookRef: client.webhookRef } : {}),
+    ...(client.credentialRef ? { credentialRef: client.credentialRef } : {}),
+    ...(client.bridgeAccountId ? { bridgeAccountId: client.bridgeAccountId } : {}),
+    ...(client.privacyTier ? { privacyTier: client.privacyTier } : {}),
     ...(client.version ? { version: client.version } : {}),
     ...(client.verifiedAt !== undefined ? { verifiedAt: client.verifiedAt } : {}),
     ...(client.capabilities ? { capabilities: { ...client.capabilities } } : {}),

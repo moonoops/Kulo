@@ -2,13 +2,13 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-durable";
 import type {
-  HindsightMemoryConfig, IdentityProposal, IdentityRead, IdentitySaved, KuloLanguage,
+  IdentityProposal, IdentityRead, IdentitySaved, KuloLanguage,
   PersonalitySettings, PersonalitySnapshot, RelationshipRollbackRequest, RelationshipWriteRequest,
 } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { executeHindsightTool, isSafeMemoryText, plainJson, stripJsonFence, type MemoryCallerContext } from "./hindsight.js";
+import { isSafeMemoryText, plainJson, stripJsonFence, type MemoryCallerContext } from "./memory-helpers.js";
 import { IDENTITY_AGREEMENT_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import { PersonalityDoc, forgottenForScope, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
 export { PersonalityDoc, defaultPersonalitySettings, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
@@ -22,12 +22,10 @@ export interface MemoryForgetHost {
   forgetFromRelationship: (term: string, reason?: string) => Promise<{ removedLines: number }>;
   forgetFromWorkingMemory?: (term: string, reason?: string) => Promise<{ removedRecords: number }>;
   forgetFromBuiltinMemory?: (term: string) => Promise<{ removedRecords: number }>;
-  getMemoryConfig: () => HindsightMemoryConfig;
 }
 export interface MemoryForgetOutcome {
   term: string; tombstoneAdded: boolean; totalForgottenTerms: number; relationshipRemovedLines: number; relationshipFilePreserved: true;
   workingMemoryRemovedRecords?: number; builtinMemoryRemovedRecords?: number;
-  privateMemoriesScanned: number; privateMemoriesInvalidated: number; hindsightSkipped?: string;
 }
 
 export function normalizeForgetTerm(raw: string): { term: string; normalized: string } {
@@ -112,45 +110,12 @@ export async function executeMemoryForget(o: {
   const rel = await host.forgetFromRelationship(term, cleanReason);
   const wm = await host.forgetFromWorkingMemory?.(term, cleanReason);
   const builtin = await host.forgetFromBuiltinMemory?.(term);
-  const base = compact({
+  return compact({
     term: tombstone.entry.term, tombstoneAdded: tombstone.added, totalForgottenTerms: tombstone.total,
     relationshipRemovedLines: rel.removedLines, relationshipFilePreserved: true as const,
     workingMemoryRemovedRecords: wm?.removedRecords,
     builtinMemoryRemovedRecords: builtin?.removedRecords,
   });
-  const config = host.getMemoryConfig();
-  if (!config.enabled) return { ...base, privateMemoriesScanned: 0, privateMemoriesInvalidated: 0, hindsightSkipped: "memory_disabled" };
-  let scanned = 0;
-  let invalidated = 0;
-  let hindsightSkipped: string | undefined;
-  try {
-    const recall = await executeHindsightTool({
-      toolName: "hindsight_recall", bank: "private", args: { query: term, budget: "high", max_tokens: 4000 },
-      config, caller: o.caller, signal: o.signal,
-    });
-    if (recall.isError) {
-      hindsightSkipped = recall.text.slice(0, 200);
-    } else {
-      const parsed = JSON.parse(recall.text) as { results?: Array<{ id?: unknown; text?: unknown }> };
-      const items = Array.isArray(parsed.results) ? parsed.results : [];
-      scanned = items.length;
-      const seen = new Set<string>();
-      for (const item of items) {
-        if (invalidated >= 20) break;
-        const id = typeof item.id === "string" ? item.id.trim() : "";
-        if (!id || seen.has(id) || typeof item.text !== "string" || !matchesForgottenTerm(item.text, term)) continue;
-        seen.add(id);
-        const inv = await executeHindsightTool({
-          toolName: "hindsight_invalidate_memory", bank: "private",
-          args: { memory_id: id, reason: cleanReason ?? `用户要求遗忘「${term}」` }, config, caller: o.caller, signal: o.signal,
-        });
-        if (!inv.isError) invalidated += 1;
-      }
-    }
-  } catch (err) {
-    hindsightSkipped = err instanceof Error ? err.message.slice(0, 200) : "hindsight_unavailable";
-  }
-  return compact({ ...base, privateMemoriesScanned: scanned, privateMemoriesInvalidated: invalidated, hindsightSkipped });
 }
 
 const wellFormedUtf8 = (v: string) => Buffer.from(v, "utf8").toString("utf8") === v;

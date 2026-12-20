@@ -19,6 +19,10 @@ export function withoutAccountRef<T extends { accountRef?: string; kind?: P.Exte
 export function sameClientBinding(a: P.ExternalAgentBinding, b: P.ExternalAgentBinding): boolean {
   return a.kind === b.kind && a.envId === b.envId && a.executable === b.executable
     && a.agentRef === b.agentRef && a.cdpUrl === b.cdpUrl
+    && a.executionPlane === b.executionPlane && a.bridgeTransport === b.bridgeTransport
+    && a.endpointUrl === b.endpointUrl && a.webhookRef === b.webhookRef
+    && a.credentialRef === b.credentialRef && a.bridgeAccountId === b.bridgeAccountId
+    && a.privacyTier === b.privacyTier
     && JSON.stringify(a.acpArgs ?? []) === JSON.stringify(b.acpArgs ?? []);
 }
 

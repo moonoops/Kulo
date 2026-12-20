@@ -27,6 +27,7 @@ export interface PublicEndpointOptions extends PublicProbeTransport {
   getDeviceView: () => View;
   getClusterTopology?: () => P.ClusterTopology | undefined;
   getSshConnectionHost?: (connectionId: string) => string | undefined;
+  getLocalSshHost?: (deviceId: string) => string | undefined;
   getLocalPublicIps?: () => string[]; now?: () => number;
 }
 export interface PublicEndpointStatus extends P.PublicAccessRuntimeStatus { errorCode?: string }
@@ -86,7 +87,11 @@ export class PublicEndpointsService {
   #ips(d: Dev, e?: P.EnvNodeDescriptor) {
     return C.publicIps(d.kind === "local" ? (this.#o.getLocalPublicIps ?? collectDevicePublicIps)() : e?.publicIps);
   }
-  #ssh(d: Dev) { return d.sshConnectionId ? C.publicHost(this.#o.getSshConnectionHost?.(d.sshConnectionId)) : undefined; }
+  #ssh(d: Dev) {
+    if (d.sshConnectionId) return C.publicHost(this.#o.getSshConnectionHost?.(d.sshConnectionId));
+    if (d.sshConfigHost) return C.publicHost(this.#o.getLocalSshHost?.(d.id));
+    return undefined;
+  }
 
   #node(d: Dev, envs = this.#o.env.listEnvs()): NodeRt {
     const ips = this.#ips(d, envs.find((e) => e.id === d.id)), cfg = d.publicAccess;
@@ -137,7 +142,7 @@ export class PublicEndpointsService {
     const envs = this.#o.env.listEnvs();
     return v.devices.flatMap((d) => {
       if (d.kind === "local" || !this.#o.devices.isActivePairedPrincipal(d.id) || (d.deviceKind && d.deviceKind !== "computer") ||
-          !d.publicRelayCapable || d.publicAccess?.enabled || (d.status !== "online" && !d.sshConnectionId)) return [];
+          !d.publicRelayCapable || d.publicAccess?.enabled || (d.status !== "online" && !d.sshConnectionId && !d.sshConfigHost)) return [];
       const ips = this.#ips(d, envs.find((e) => e.id === d.id)), sshHost = this.#ssh(d);
       return ips.length || sshHost ? [compact({ deviceId: d.id, name: d.name, detectedPublicIps: ips, sshHost, defaultPort: P.DEFAULT_PUBLIC_ACCESS_PORT })] : [];
     });

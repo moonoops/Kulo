@@ -290,10 +290,10 @@ export function createModelConfigurationToolsExtension(options: ModelConfigurati
 }
 
 const SECTION_FOLLOWUPS: Record<string, readonly string[]> = {
-  current: ["kulo_settings_update", "kulo_local_model_register", "kulo_memory_service_read"],
+  current: ["kulo_settings_update", "kulo_local_model_register"],
   models: ["kulo_settings_update", "kulo_local_model_register"],
   workers: ["kulo_settings_update"],
-  identity: ["kulo_settings_update", "kulo_memory_service_read"],
+  identity: ["kulo_settings_update"],
   connections: ["kulo_connections", "kulo_connection_use"],
   appearance: ["kulo_settings_appearance"],
   capabilities: ["kulo_capability_manage", "kulo_skill_manage"],
@@ -325,7 +325,7 @@ export function createGlobalSettingsToolsExtension(get: () => SettingsAssistant)
         "kulo_settings_update",
         "Apply allowlisted settings changes immediately (`block` in `model`/`executor`/`presentation`/`roles`; "
         + "`changes` JSON object using `roleId.field` for `roles`; read settings first; excludes credentials, "
-        + "URLs, and Identity files—use `kulo_memory_service_*` for Hindsight setup and memory toggles). "
+        + "URLs, and Identity files). "
         + "关键词：修改设置 调整并发子智能体上限 切换默认模型 改名 角色配置 自动归档",
         toolObj({ block: strEnum(["model", "executor", "presentation", "roles"]), changes: str(), title: str() }),
         async (a, api) => get().update(a.block, a.changes, a.title, api.callId, Number(api.conversationId)),

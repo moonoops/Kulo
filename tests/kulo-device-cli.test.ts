@@ -663,6 +663,7 @@ describe("shareable device IP addresses & network collection", () => {
     ["Linux phys bridge", [
       linUp("br0", [la("192.168.20.1", 24)], lk("bridge", { ifindex: 5 })),
       linUp("enp3s0", [], { master: "br0" }),
+      linUp("enp4s0", []),
       linUp("br1", [la("192.168.30.1", 24)], lk("bridge")),
     ], ["192.168.20.1"]],
     ["Linux container", [lin("eth0", [la("172.20.0.2", 16)], lk("veth")), lin("veth123", [la("172.20.0.1", 16)], lk("veth"))], ["172.20.0.2"]],

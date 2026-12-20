@@ -3,11 +3,9 @@ import { Harness, MemoryStorage, createRegistry, type Tx } from "@earendil-works
 import type { TicketRecord } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BuiltinMemoryDoc, BuiltinMemoryService } from "../packages/hub/src/builtin-memory-service.js";
-import { DEFAULT_MEMORY_CONFIG } from "../packages/hub/src/config.js";
-import * as hindsight from "../packages/hub/src/hindsight.js";
 import { HubMemoryRuntime, type HubMemoryRuntimeDeps } from "../packages/hub/src/hub-memory-runtime.js";
 import { MainBrainStateDoc } from "../packages/hub/src/main-brain-state.js";
-import { createMemoryLifecycleExtension, MemoryLifecycleDoc } from "../packages/hub/src/memory-lifecycle.js";
+import { createMemoryLifecycleExtension } from "../packages/hub/src/memory-lifecycle.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
 import { isWorkerRelayCommitted, isWorkerRelayWakeCurrent, workerRelayOwnerKey } from "../packages/hub/src/scheduler-relay.js";
@@ -27,7 +25,7 @@ async function fixture(queueMemory = false) {
   const { models } = createScriptedModels();
   const registry = createRegistry();
   const memory = createMemoryLifecycleExtension({
-    getHarness: () => h, getMemoryConfig: () => ({ ...DEFAULT_MEMORY_CONFIG, enabled: true, accessMode: "kulo" }),
+    getHarness: () => h,
   });
   if (queueMemory) registry.install(memory);
   const h = await Harness.open(new MemoryStorage(), { models, registry }, ctx);
@@ -322,7 +320,7 @@ describe("worker report settlement and relay", () => {
     await f.run();
     const key = (await f.ticket())!.finalRelay!.key;
     const runtime = new HubMemoryRuntime({
-      stateDir: useTempDir(), getHarness: () => f.h, getEffectiveMemoryConfig: () => ({ enabled: false }),
+      stateDir: useTempDir(), getHarness: () => f.h,
       redact: (s: string) => s,
     } as unknown as HubMemoryRuntimeDeps);
     try {
@@ -359,7 +357,7 @@ describe("worker report settlement and relay", () => {
     await f.run();
     const ticket = (await f.ticket())!;
     const svc = new BuiltinMemoryService({
-      stateDir: useTempDir(), getHarness: () => f.h, getEffectiveMemoryConfig: () => ({ ...DEFAULT_MEMORY_CONFIG, enabled: false }),
+      stateDir: useTempDir(), getHarness: () => f.h,
       redact: (s) => s,
     });
     try {
@@ -375,22 +373,6 @@ describe("worker report settlement and relay", () => {
       expect((await f.h.snapshot(BuiltinMemoryDoc, ctx))?.pendingDeliveries).toEqual({});
       if (revoked) expect(await svc.retainWorkerOrExternalReport(input, ctx)).toBe(false);
     } finally { await svc.close(); }
-  });
-
-  it("cancels a queued external retain when the grant is revoked before submission", async () => {
-    const f = await fixture(true);
-    const submit = vi.spyOn(hindsight, "retainHindsightDocument").mockRejectedValue(new Error("unexpected retain"));
-    try {
-      await f.run();
-      const ticket = (await f.ticket())!;
-      await f.memory.retainExternalTicketReport(ticket, ticket.latestReport!, ctx);
-      const receipt = async () => Object.values((await f.h.snapshot(MemoryLifecycleDoc, ctx))?.worklogs ?? {})[0];
-      expect((await receipt())?.status).toBe("submitting");
-      await f.mutate(mutations["authorization revoked"]!);
-      f.h.resume();
-      await vi.waitFor(async () => expect(await receipt()).toMatchObject({ status: "cancelled", error: "RELAY_EXPIRED" }), { timeout: 5000 });
-      expect(submit).not.toHaveBeenCalled();
-    } finally { submit.mockRestore(); }
   });
 
   it("rechecks the pending permission and rejects answered or wrong-epoch wakes", async () => {

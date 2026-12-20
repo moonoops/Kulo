@@ -689,7 +689,6 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
 
     const thumb = j(sDir, "cache", "thumbnails", "att_oldcache1-0000000000000000.v1.webp");
     for (const [rel, val] of [
-      ["managed-hindsight/local.db", "hindsight-local"], ["memory-llm-bridge.json", '{"local":true}'],
       ["runtime-token", "local-standby-token"], ["mobile-connect/old.pem", "old-standalone-cert"],
       ["devices.json", JSON.stringify({ version: 1, hubId: "foreign-standalone-hub", enabled: false, devices: [] })],
       ["kulo.sqlite-wal", "STALE-CORRUPT-WAL"], ["kulo.sqlite.redaction-pending", "1"],
@@ -701,8 +700,8 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
     eq([prom.hubId, prom.epoch, Boolean(arch), ex(j(arch, "mobile-connect", "old.pem")), ex(j(arch, "cache"))],
       [c.hubId, 2, true, true, false]);
     for (const gone of ["mobile-connect", "kulo.sqlite-wal", "kulo.sqlite.redaction-pending"]) is(ex(j(sDir, gone)), false);
-    eq([rd(j(sDir, "managed-hindsight", "local.db")), ex(thumb), rd(j(sDir, "memory-llm-bridge.json")), rd(j(sDir, "runtime-token"))],
-      ["hindsight-local", true, '{"local":true}', "local-standby-token"]);
+    eq([ex(thumb), rd(j(sDir, "runtime-token"))],
+      [true, "local-standby-token"]);
 
     withDb(j(sDir, KDB), (pDb) => eq(pDb.prepare("SELECT body FROM items WHERE id = 1").get(), { body: "updated-row-1" }));
     const pLedger = new AssistantLedger({ stateDir: sDir });
@@ -928,25 +927,22 @@ describe("legacy 'local' cluster migration and physical localEnvId invariants", 
         external: { kind: "codex", envId: "local", verifiedAt: 1 },
       } as never];
       set.externalClients = { "codex:local": { id: "codex:local", kind: "codex", envId: "local", verifiedAt: 1 } as never };
-      const caps = await tx.doc(KuloCapabilitiesDoc);
-      caps.connections["conn-1"] = { id: "conn-1", browserEnvId: "local" } as never;
-      caps.inputs = { "inp-1": { id: "inp-1", envId: "local", createdAt: 1 } as never };
     }, BG);
 
     const t1 = "node-macmini-01";
     mo(await migrateLocal(hub.harness, t1, BG), {
-      migrated: true, projectsUpdated: 1, ticketsUpdated: 2, topicsUpdated: 1, settingsUpdated: true, capabilitiesUpdated: true,
+      migrated: true, projectsUpdated: 1, ticketsUpdated: 2, topicsUpdated: 1, settingsUpdated: true, capabilitiesUpdated: false,
     });
-    const [pS, sS, setS, cS] = await Promise.all([
+    const [pS, sS, setS] = await Promise.all([
       hub.harness.snapshot(KuloProjectsDoc, BG), hub.harness.snapshot(KuloStateDoc, BG),
-      hub.harness.snapshot(KuloSettingsDoc, BG), hub.harness.snapshot(KuloCapabilitiesDoc, BG),
+      hub.harness.snapshot(KuloSettingsDoc, BG),
     ]);
     eq([
       pS?.projects["proj-1"]?.deviceId, pS?.bindings["bind-1"]?.deviceId, pS?.cleanup["local:dir-1"], pS?.cleanup[`${t1}:dir-1`]?.deviceId,
       sS?.topics["topic-1"]?.targetDeviceId, sS?.tickets["tkt-done"]?.envId, sS?.tickets["tkt-sched"]?.envId, sS?.chatRequestTargets,
       setS?.roles[0]?.external?.envId, setS?.externalClients?.["codex:local"], setS?.externalClients?.[`codex:${t1}`]?.envId,
-      cS?.connections["conn-1"]?.browserEnvId, cS?.inputs?.["inp-1"]?.envId, (await migrateLocal(hub.harness, t1, BG)).migrated,
-    ], [t1, t1, undefined, t1, t1, t1, t1, { "req-1": t1, "req-2": "remote-peer" }, t1, undefined, t1, t1, t1, false]);
+      (await migrateLocal(hub.harness, t1, BG)).migrated,
+    ], [t1, t1, undefined, t1, t1, t1, t1, { "req-1": t1, "req-2": "remote-peer" }, t1, undefined, t1, false]);
     eq(sS?.tickets["tkt-sched"]?.externalExecution?.binding.envId, t1);
 
     await hub.harness.commit(async (tx) => {

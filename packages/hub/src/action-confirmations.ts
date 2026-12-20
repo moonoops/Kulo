@@ -188,9 +188,6 @@ export const ticketDecisionFingerprint = (i: {
 }): string => hashConfirmationValue([
   "ticket_decision", i.ticketId, i.runEpoch, i.question, i.options.map((o) => [o.id, o.label, o.value ?? null, o.action ?? "reply"]),
 ]);
-export const memoryServiceOperationFingerprint = (i: {
-  jobId: string; clientId: string; operation: "deploy" | "configure" | "uninstall";
-}): string => hashConfirmationValue(["memory_service_operation", i.jobId, i.clientId, i.operation]);
 export const computerHandoffFingerprint = (i: {
   ticketId: string; runEpoch: number; target: ComputerUseTool; sessionId: string; reason: string;
 }): string => hashConfirmationValue(["computer_handoff", i.ticketId, i.runEpoch, i.target, i.sessionId, i.reason.trim()]);
@@ -259,18 +256,6 @@ export function buildStagedApplyConfirmCard(i: {
     body, bodyOrder: ["tags", "files"], buttons: BINARY_BUTTONS(),
   });
 }
-export function buildMemoryServiceConfirmCard(i: {
-  operation: "deploy" | "configure" | "uninstall"; title: string; deviceName: string; changes: readonly string[];
-}) {
-  const label = i.operation === "uninstall" ? "允许卸载" : i.operation === "deploy" ? "允许部署" : "允许保存";
-  const text = i.changes.length ? i.changes.map((l) => `- ${l}`).join("\n") : `- ${i.deviceName}`;
-  return buildConfirmCard({
-    title: clip(i.title, 120), description: clip(`目标主机：${i.deviceName}`, 240),
-    fallbackText: `${i.title}（${i.deviceName}）`, body: { details: textEl(clip(text, 2000)) },
-    buttons: BINARY_BUTTONS(label),
-  });
-}
-
 export interface ActiveComputerHandoff {
   requestId: string; cardId?: string; ticketId: string; runEpoch: number; envId: string;
   tool: ComputerUseTool; sessionId: string; conversationId: number; originConversationId: number;
@@ -344,7 +329,6 @@ export type ActionConfirmationPayload =
   | { kind: "customization_validate"; sessionId: string; revision: number; summary: string; changedFiles: string[] }
   | { kind: "external_permission"; ticketId: string; runEpoch: number; permissionId: string; title: string; choices: Array<{ id: string; label: string }> }
   | { kind: "staged_apply"; expectedDigest?: string; ticketId: string; runEpoch: number; commandId: string; paths?: string[]; allowConflicts: boolean; sensitivePaths: string[]; conflictFiles: string[] }
-  | { kind: "memory_service_operation"; jobId: string; clientId: string; operation: "deploy" | "configure" | "uninstall"; deviceName: string; title: string; changes: string[] }
   | { kind: "host_action"; envId: string; envName: string; summary: string; commands: string[]; cwd?: string; timeoutMs?: number; ticketId?: string; runEpoch?: number; requestId?: string; executionMode?: ExecutionTrustMode }
   | { kind: "ticket_decision"; ticketId: string; runEpoch: number; question: string; options: TicketWaitOption[] }
   | { kind: "computer_handoff"; ticketId: string; runEpoch: number; envId: string; target: ComputerUseTool; sessionId: string; reason: string; url?: string; app?: string; expiresAt: number };

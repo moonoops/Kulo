@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "repository": "vercel-labs/agent-desktop",
-  "ref": "43d839c169979447d3f2773193fc99e41ee7fcde",
-  "version": "1.4.0",
+  "ref": "e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29",
+  "version": "1.4.1",
   "sourcePath": "crates/core/src/commands/skills.rs",
   "license": "Apache-2.0",
-  "sourceUrl": "https://github.com/vercel-labs/agent-desktop/blob/43d839c169979447d3f2773193fc99e41ee7fcde/crates/core/src/commands/skills.rs",
+  "sourceUrl": "https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/core/src/commands/skills.rs",
   "installer": {
     "package": "skills",
-    "version": "1.10.1",
+    "version": "1.11.0",
     "mode": "copy",
     "telemetry": false
   },

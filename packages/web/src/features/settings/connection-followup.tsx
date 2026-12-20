@@ -11,6 +11,8 @@ import {
   buildCheckedSaveRequest, clearConnectionDraftSecrets, connectionKindLabel, createConnectionDraft,
   CredentialFormFields, nativePermissionPromptMessage, safeConnectionInputError, switchDraftKind, useDraftFields,
 } from "./connection-setup-inputs";
+import { deviceApi } from "./device-api";
+import type { SshCredentialPrefill } from "./settings-assistant-actions";
 import { loadingRow, modalFooter, Note, onSubmitForm } from "./settings-shared-utils";
 
 export type ConnectionFollowupState =
@@ -180,13 +182,19 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
 }
 export const ConnectionFollowup = (props: FollowupProps) => <FollowupView {...props} mode="card" />;
 export const SshFollowupModal = (props: FollowupProps & { open: boolean }) => <FollowupView {...props} mode="modal" />;
-const makeCredInput = (kind: CredentialModalKind, ex?: P.ConnectionRecordView): P.ConnectionSetupInput => ({
+const makeCredInput = (kind: CredentialModalKind, ex?: P.ConnectionRecordView, prefill?: SshCredentialPrefill): P.ConnectionSetupInput => ({
   id: ex ? `credential-modal-edit-${ex.id}` : "credential-modal-create",
   clientId: "credential-modal", kind: ex?.kind ?? kind, category: "credential",
-  ...(ex ? { connectionId: ex.id, expectedRevision: ex.revision } : {}), status: "pending", createdAt: 0,
+  ...(ex ? { connectionId: ex.id, expectedRevision: ex.revision } : prefill && kind === "ssh" ? {
+    ...(prefill.name ? { name: prefill.name } : {}),
+    ...(prefill.host ? { host: prefill.host } : {}),
+    ...(prefill.port !== undefined ? { port: prefill.port } : {}),
+    ...(prefill.username ? { username: prefill.username } : {}),
+  } : {}),
+  status: "pending", createdAt: 0,
 });
 export function CredentialConfigModal(p: {
-  open: boolean; mode: "create" | "edit"; initialKind?: CredentialModalKind;
+  open: boolean; mode: "create" | "edit"; initialKind?: CredentialModalKind; sshPrefill?: SshCredentialPrefill;
   existing?: P.ConnectionRecordView; connected: boolean; available: boolean;
   localHost?: boolean; sshSupported?: boolean;
   onSaved: (saved: P.ConnectionRecordView) => void; onClose: () => void;
@@ -195,20 +203,32 @@ export function CredentialConfigModal(p: {
   const sshOk = p.sshSupported !== false, kinds = sshOk ? MODAL_KINDS : MODAL_KINDS.filter((k) => k !== "ssh");
   const initKind: CredentialModalKind = !sshOk && (p.initialKind ?? "ssh") === "ssh" ? "account" : (p.initialKind ?? "ssh");
   const effKind: CredentialModalKind = p.existing && MODAL_KINDS.includes(p.existing.kind as CredentialModalKind) ? (p.existing.kind as CredentialModalKind) : initKind;
-  const input = makeCredInput(effKind, p.existing);
+  const input = makeCredInput(effKind, p.existing, p.sshPrefill);
   const [initDraft, setInitDraft] = useState(() => createConnectionDraft(input, p.existing));
   const [draft, setDraft] = useState(() => createConnectionDraft(input, p.existing));
   const [followup, setFollowup] = useState<P.ConnectionRecordView | null>(null);
+  const [localHosts, setLocalHosts] = useState<P.LocalSshConfigHost[]>([]);
+  const [pickedAlias, setPickedAlias] = useState<string | null>(null);
   const act = useKeyedAction();
   const ops = useDraftFields(setDraft, draft, () => act.setError(undefined));
   useEffect(() => {
     if (!p.open) return;
-    const next = createConnectionDraft(makeCredInput(effKind, p.existing), p.existing);
+    const next = createConnectionDraft(makeCredInput(effKind, p.existing, p.sshPrefill), p.existing);
     setInitDraft(next);
     setDraft(next);
+    setPickedAlias(null);
     act.setError(undefined);
     setFollowup(null);
-  }, [p.open, p.mode, effKind, p.existing?.id, p.existing?.revision]);
+  }, [p.open, p.mode, effKind, p.existing?.id, p.existing?.revision, p.sshPrefill]);
+  useEffect(() => {
+    if (!p.open || p.mode !== "create" || !sshOk || !p.connected) return;
+    const ctrl = new AbortController();
+    void deviceApi.listLocalSshHosts(ctrl.signal).then(
+      ({ hosts }) => { if (!ctrl.signal.aborted) setLocalHosts(hosts); },
+      () => { if (!ctrl.signal.aborted) setLocalHosts([]); },
+    );
+    return () => ctrl.abort();
+  }, [p.open, p.mode, sshOk, p.connected]);
   useEffect(() => { if (!p.connected || !p.available) setDraft(clearConnectionDraftSecrets); }, [p.connected, p.available]);
   if (followup) {
     return (
@@ -255,6 +275,23 @@ export function CredentialConfigModal(p: {
             onChange={(k) => {
               act.setError(undefined);
               setDraft((c) => switchDraftKind(c, k));
+            }}
+          />
+        )}
+        {p.mode === "create" && draft.kind === "ssh" && localHosts.length > 0 && (
+          <SelectField
+            label={t("从本机 ~/.ssh 填入", "Fill from local ~/.ssh")} value={pickedAlias} isDisabled={off}
+            placeholder={t("选择主机自动填写", "Select a host to autofill")}
+            options={localHosts.map((h) => ({
+              value: h.alias, label: h.alias,
+              description: `${h.user ? `${h.user}@` : ""}${h.hostname}${h.port !== 22 ? `:${h.port}` : ""}`,
+            }))}
+            onChange={(alias) => {
+              const h = localHosts.find((x) => x.alias === alias);
+              if (!h) return;
+              setPickedAlias(alias);
+              act.setError(undefined);
+              setDraft((c) => ({ ...c, name: h.alias, host: h.hostname, port: String(h.port), username: h.user ?? "" }));
             }}
           />
         )}

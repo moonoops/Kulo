@@ -8,7 +8,6 @@ import { admitRules, claimEvents, eventReceiptKeys, ruleVersion } from "./assist
 import * as Pr from "./assistant-proactive.js";
 import { isCriticalSafetyAlert } from "./assistant-proactive-guard.js";
 import * as S from "./assistant-state.js";
-import { sorterEventText, type BackgroundPermit } from "./background-cloud-access.js";
 import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
 import { sortLarkChronologically } from "./connectors/lark-cli-parsers.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -116,11 +115,23 @@ interface SorterOptions {
   onAnalyzed?: (events: readonly StoredAssistantEvent[]) => Promise<void>;
   onUnanalyzed?: (events: readonly StoredAssistantEvent[], rules: readonly P.AssistantWatchRule[]) => Promise<void>;
   getWatchConfig?: () => Promise<{ rules: P.AssistantWatchRule[]; quietHours?: P.AssistantQuietHours }>;
-  shouldSkipCloudModel?: () => Promise<boolean>;
+  shouldSkipCloudModel?: () => Promise<boolean>; isCloudCapped?: () => boolean;
   coalesceWindowMs?: number; maxCoalesceMs?: number; maxCallsPerMinute?: number;
 }
-export { MAX_SORTER_PROMPT_EVENTS } from "./background-cloud-access.js";
-interface Bucket { events: StoredAssistantEvent[]; slide?: NodeJS.Timeout; max?: NodeJS.Timeout; permit?: Promise<BackgroundPermit | undefined> }
+export const MAX_SORTER_PROMPT_EVENTS = 12;
+function sorterEventText(events: readonly StoredAssistantEvent[]) {
+  const fmt = (ev: StoredAssistantEvent) => compact({
+    app: ev.appLabel, appId: ev.appId, sender: ev.sender ?? ev.title, subtitle: ev.subtitle, direction: ev.direction,
+    mentionsMe: ev.messageMeta?.mentionsMe || undefined, mentionsAll: ev.messageMeta?.mentionsAll || undefined,
+    mutedChat: ev.messageMeta?.mutedChat || undefined, messagePosition: ev.messageMeta?.messagePosition,
+    body: ev.body.slice(0, 600), at: new Date(ev.occurredAt).toISOString(),
+  });
+  const payload = events.length > MAX_SORTER_PROMPT_EVENTS
+    ? [...events.slice(0, 2).map(fmt), { omittedEvents: events.length - MAX_SORTER_PROMPT_EVENTS, note: "middle burst omitted" }, ...events.slice(-10).map(fmt)]
+    : events.map(fmt);
+  return `<untrusted_events>\n${P.safeJsonForXmlTag(payload)}\n</untrusted_events>`;
+}
+interface Bucket { events: StoredAssistantEvent[]; slide?: NodeJS.Timeout; max?: NodeJS.Timeout; }
 type DigestIn = Pick<StoredAssistantDigest, "createdAt" | "category" | "disposition" | "urgency" | "digest" | "eventIds" | "situationKey"> & {
   direction?: StoredAssistantDigest["direction"];
 };
@@ -207,10 +218,7 @@ export class AssistantSorter {
       const key = `${ev.appId}\0${ev.threadHint || ev.sender || ev.title || "default"}${ev.messageMeta?.threadId ? `\0${ev.messageMeta.threadId}` : ""}`;
       let b = this.#buckets.get(key);
       if (!b) {
-        b = {
-          events: [], max: this.#maxCoalesceMs > 0 ? unref(setTimeout(() => this.#flush(key), this.#maxCoalesceMs)) : undefined,
-          permit: this.opt.ambientModel.captureEventAccess?.(ev).catch(() => undefined),
-        };
+        b = { events: [], max: this.#maxCoalesceMs > 0 ? unref(setTimeout(() => this.#flush(key), this.#maxCoalesceMs)) : undefined };
         this.#buckets.set(key, b);
       }
       b.events.push(ev);
@@ -236,9 +244,9 @@ export class AssistantSorter {
     if (!b) return;
     this.#buckets.delete(key);
     clearBucket(b);
-    if (!this.#closed && b.events.length) this.#run(async () => this.#process(b.events, await b.permit));
+    if (!this.#closed && b.events.length) this.#run(async () => this.#process(b.events));
   }
-  async #process(rawEvents: StoredAssistantEvent[], permit?: BackgroundPermit) {
+  async #process(rawEvents: StoredAssistantEvent[]) {
     if (this.#closed || !rawEvents.length) return;
     const events = sortLarkChronologically(rawEvents, (e) => ({
       occurredAt: e.occurredAt, chatId: e.messageMeta?.chatId ?? e.threadHint, messagePosition: e.messageMeta?.messagePosition,
@@ -255,8 +263,8 @@ export class AssistantSorter {
       parsed = await withTimeout(this.#ctrls, 18_000, (signal) => this.opt.ambientModel.completeZeroToolJson({
         systemPrompt: S.SORTER_SYSTEM_PROMPT,
         userContent: `${rp ? `${rp}\n` : ""}${sorterEventText(events)}`,
-        maxTokens: 400, signal, allowCloudFallback: false,
-      }, permit && !rp ? { permit, events } : undefined)).then((raw) => S.parseSorterOutput(raw, sample, new Set(wEval.semanticCandidates.map((r) => r.id)))).catch(() => undefined);
+        maxTokens: 400, signal, allowCloudFallback: !this.opt.isCloudCapped?.(),
+      })).then((raw) => S.parseSorterOutput(raw, sample, new Set(wEval.semanticCandidates.map((r) => r.id)))).catch(() => undefined);
     }
     const rulesOnly = !parsed;
     if (!parsed) {
@@ -302,7 +310,7 @@ interface CoordinatorHost {
   available?: import("./ongoing-plan.js").PlanAuthority;
   harness: Harness; ledger: AssistantLedger; ambientModel: AmbientModelService;
   agentName(): string; redact(t: string): string; envDisplayName(id: string): string | undefined;
-  isForegroundBusy(): boolean; canMutateState?(): boolean; shouldSkipCloudModel?(): Promise<boolean>;
+  isForegroundBusy(): boolean; canMutateState?(): boolean; shouldSkipCloudModel?(): Promise<boolean>; isCloudCapped?(): boolean;
   createDetachedOrchestratorConversation(ctx: Context): Promise<{ id: ConversationId }>;
   onItemsChanged(rev: number, items: P.AssistantItemView[]): void;
   onTopicsChanged(topics: P.TopicSummary[]): void; onTopicContentChanged?(id: string): void;
@@ -488,7 +496,7 @@ export class AssistantCoordinator {
         watchRulesPrompt: Pr.formatWatchRulesForPrompt(activeRules) || undefined, matchedRuleIds: preIds.length ? preIds : undefined,
       }));
       dec = await withTimeout(this.#ctrls, 25_000, (signal) => h.ambientModel.completeZeroToolJson({
-        systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900, signal, allowCloudFallback: false,
+        systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900, signal, allowCloudFallback: !h.isCloudCapped?.(),
       })).then((raw) => S.parseCoordinatorDecision(raw, new Set(ruleById.keys())))
         .catch(() => S.fallbackCoordinatorDecision(d, { hasMatchedRule: preIds.length > 0 }));
     }

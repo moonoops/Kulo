@@ -11,7 +11,7 @@ import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 export const MEMORY_CONTEXT_PREFIX = "[KULO_MEMORY_CONTEXT ";
 export interface MemoryContextEntryData {
-  sourceId: string; text: string; engine?: "builtin" | "hindsight"; clearEpoch?: number; memoryIds?: string[]; targetEntryId?: number;
+  sourceId: string; text: string; engine?: "builtin"; clearEpoch?: number; memoryIds?: string[]; targetEntryId?: number;
 }
 export interface MemoryContextRevocationData { reason: string; targetEntryId: number; revokedSourceIds: string[] }
 export const MemoryContextEntry = defineEntry<MemoryContextEntryData & JsonObject>("kulo.memory-context");
@@ -21,7 +21,7 @@ export const BUILTIN_MEMORY_TOOL_NAMES = ["kulo_memory_recall", "kulo_memory_ret
 export const BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS: ReadonlySet<string> = new Set(BUILTIN_MEMORY_TOOL_NAMES);
 export const HEALTH_PRIVATE_TOOL_NAMES: ReadonlySet<string> = new Set(["kulo_apple_health", "kulo_health_write"]);
 export const MEMORY_TOOL_ECHO_SKIP_NAMES: ReadonlySet<string> = new Set([
-  ...HEALTH_PRIVATE_TOOL_NAMES, "kulo_memory_recall", "kulo_memory_retain", "hindsight_recall", "hindsight_retain",
+  ...HEALTH_PRIVATE_TOOL_NAMES, "kulo_memory_recall", "kulo_memory_retain",
 ]);
 
 export const messageUsesTool = (msg: Message, names: ReadonlySet<string>): boolean =>

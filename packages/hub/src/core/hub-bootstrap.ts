@@ -48,7 +48,7 @@ import { KuloUploadStore } from "../uploads.js";
 import { withUsageMeterModels } from "../usage-caps.js";
 import type { SyncedVoiceModelCandidate } from "../voice-service.js";
 import { reconcileDispatchedConfirmations } from "./hub-confirmations.js";
-import { assertMemoryIdentitySeparation, buildHubExtensions, normalizeModelConfig, resolveAgentModelAndThinking, type KuloHubInitOptions } from "./hub-extensions.js";
+import { buildHubExtensions, normalizeModelConfig, resolveAgentModelAndThinking, type KuloHubInitOptions } from "./hub-extensions.js";
 import type { HubRuntime, HubRuntimeInit } from "./hub-runtime.js";
 import { compact } from "./validation.js";
 
@@ -174,7 +174,7 @@ export function createConfigServices(d: {
     harness, settings, envs: () => em.listEnvs(), redact,
     connectedAccount: (id) => rt._rt.settingsStore.get().externalClients?.[id]?.accountRef,
     projects: async () => (await d.projects.list(BG)).map((pr) => ({ id: pr.id, name: pr.name, envId: pr.deviceId })),
-    request: (id, req) => em.requestExternalAgent(id, req),
+    request: (id, req) => id === P.HUB_REMOTE_ENV_ID ? rt.remoteAgents.request(req) : em.requestExternalAgent(id, req),
     verifyRoundtrip: (draft, nonce, guard) => d.getExternalClientAdmin().verifyRoundtrip(draft, nonce, guard),
     saveRole: ({ role, models: roleModels, expectedRevision, operationKey, fingerprint, commit }) =>
       commitAgentOp("commits", operationKey, fingerprint, commit, "此保存标识已用于其他智能体配置。", (doc) => {
@@ -198,8 +198,8 @@ export function createConfigServices(d: {
           if (extClientIdOf(r) !== client.id) continue;
           r.externalClientId = client.id;
           r.external = cloneDurable(binding);
-          if (!wasVerified && client.verifiedAt && P.isSupportedExternalAgentKind(client.kind) && r.enabled === false) r.enabled = true;
-          else if (!client.verifiedAt || !P.isSupportedExternalAgentKind(client.kind)) r.enabled = false;
+          if (!wasVerified && client.verifiedAt && P.isStableExternalAgentBinding(client) && r.enabled === false) r.enabled = true;
+          else if (!client.verifiedAt || !P.isStableExternalAgentBinding(client)) r.enabled = false;
         }
         Settings.applySettingsBlockUpdate(doc, "roles", expectedRevision, nextRoles, {
           externalAgents: true, upsertClients: { [client.id]: cloneDurable(client) }, summaryOverride: `连接外部客户端（${client.kind}）`,
@@ -344,7 +344,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     }),
   ]);
   rt.assistantActive = Boolean(asst?.enabled || asst?.spark?.enabled || asst?.homeAssistant?.enabled || asst?.lark?.enabled || hasLedger);
-  [hub.ambientModel.start(), hub.homeAssistant.start(), hub.larkConnector.start(), hub.assistantSorter.recoverUndigested(), hub.assistantLedger.pruneExpiredBodies()]
+  [hub.ambientModel.start(), hub.homeAssistant.start(), hub.larkConnector.start(), hub.remoteAgents.start(), hub.assistantSorter.recoverUndigested(), hub.assistantLedger.pruneExpiredBodies()]
     .forEach((bg) => void bg.catch(() => {}));
   if (asst?.enabled) hub.envManager.setConnectorConfig({ driverId: "macos-notifications", enabled: true, mutedApps: asst.mutedApps ?? [] });
   await rt.topics.ensureTopicWatched("root", o.rootConversation, ctx);
@@ -446,7 +446,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
     rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, hub.mainCheckins, hub.appleHealth,
     rt.customizationInstance, hub.voice, hub.mcpApps, hub.larkConnector, hub.homeAssistant, hub.assistantSorter,
     hub.assistantCoordinator, hub.assistantProactiveWake, hub.ambientModel, hub.assistantLedger,
-    rt.androidNotifications, hub.personality, hub.usageCaps, hub.mediaJobs, rt.mediaDelivery,
+    rt.androidNotifications, hub.personality, hub.usageCaps, hub.mediaJobs, rt.mediaDelivery, hub.remoteAgents,
   ];
   for (const svc of closeables) {
     if (svc) await finish(() => svc.close());
@@ -529,7 +529,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       envTokens: config.envTokens, workerEnvIds: config.workerEnvIds,
       getProtectedPaths: () => [
         config.stateDir, config.identityDir, ...(config.extraProtectedPaths ?? []), ...protectedRuntime,
-        ...ss.getProtectedSettingsPaths(), path.resolve(".env"), ...(config.memory.authFile ? [path.resolve(config.memory.authFile)] : []),
+        ...ss.getProtectedSettingsPaths(), path.resolve(".env"),
       ],
       getCoreProtectedPaths: () => ss.getCoreProtectedPaths(), getBlockedEnvNames: () => ss.getBlockedSecretEnvNames(),
       onChange: (envs) => hostRef?._onEnvsChanged(envs),
@@ -597,7 +597,6 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
         doc.executor.executionTrustMode = "sandboxed";
         doc.executionTrustModeRevision = (doc.executionTrustModeRevision ?? 1) + 1;
       }
-      assertMemoryIdentitySeparation(doc.memory, config, em);
       S.ensureDefaultRootTopic(stateDoc, doc.presentation.agentName);
       const bindings = await tx.doc(MainBrainStateDoc);
       for (const [cid, binding] of Object.entries(bindings.sessions ?? {})) {
@@ -639,7 +638,11 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       providerId, models, providerManager: pm, defaultIdentityDir, mainWorkspaceDir, settingsStore: ss,
       connectionManager: cm, credentialStore: credStore, ext,
       voiceAsr: init.voiceAsr, voiceOpenLive: init.voiceOpenLive, watchdogCheckIntervalMs: init.watchdogCheckIntervalMs ?? 30_000,
-      ...compact({ watchdogStallMsOverride: init.watchdogStallMsOverride }), bootGate, bootWasFailover: failover,
+      ...compact({
+        watchdogStallMsOverride: init.watchdogStallMsOverride,
+        remoteAgentFetch: init.remoteAgentFetch,
+        remoteAgentAllowPrivateNetwork: init.remoteAgentAllowPrivateNetwork,
+      }), bootGate, bootWasFailover: failover,
       kuloScrubDigest: scrubDigest, hasCustomStorage: Boolean(init.storage),
     });
     hostRef = runtime;

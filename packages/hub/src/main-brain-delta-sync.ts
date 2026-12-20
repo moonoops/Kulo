@@ -45,7 +45,7 @@ const REASON_MAP: Record<MainBrainErrorCategory, MainBrainFailureReason> = {
 };
 const ERROR_RULES: ReadonlyArray<readonly [MainBrainErrorCategory, readonly string[]]> = [
   ["isolation_failed", ["main_brain_isolation_failed", "isolation"]],
-  ["credential_refresh_failed", ["hermes_credential_refresh_failed", "desktop_config_unavailable", "google_refresh_transient"]],
+  ["credential_refresh_failed", ["hermes_credential_refresh_failed", "pi_credential_refresh_failed", "desktop_config_unavailable", "google_refresh_transient"]],
   ["auth_expired", ["-32000", "unauthenticated", "not logged in", "not authenticated", "auth_required", "login", "oauth", "401"]],
   ["quota_exhausted", ["quota", "rate limit", "rate_limit", "resource_exhausted", "429", "exhausted", "限流", "配额"]],
   ["model_unavailable", ["not advertised", "model_resolution_failed", "model_not_found", "model not found", "unknown model", "unsupported model", "未声明", "模型不可用"]],
@@ -64,10 +64,14 @@ function fallbackCopy(category: MainBrainErrorCategory, clientKind?: ExternalAge
   const zhBrand = brandLabel(clientKind, false), enBrand = brandLabel(clientKind, true);
   const authZh = clientKind === "antigravity"
     ? `${zhBrand} 登录态已过期，请执行 agy acp --login 后重试。`
-    : `${zhBrand} 登录态已过期，请检查登录状态后重试。`;
+    : clientKind === "pi"
+      ? `${zhBrand} 登录态已过期，请执行 pi auth login google-ai-ultra（或在 pi 中运行 /login）后重试。`
+      : `${zhBrand} 登录态已过期，请检查登录状态后重试。`;
   const authEn = clientKind === "antigravity"
     ? `${enBrand} sign-in expired. Run agy acp --login and retry.`
-    : `${enBrand} sign-in expired. Check authentication and retry.`;
+    : clientKind === "pi"
+      ? `${enBrand} sign-in expired. Run pi auth login google-ai-ultra (or /login in pi) and retry.`
+      : `${enBrand} sign-in expired. Check authentication and retry.`;
   switch (category) {
     case "quota_exhausted":
       return [

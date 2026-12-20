@@ -181,14 +181,14 @@ describe("credential-safe durable history", () => {
       type: "api_key", provider: "openai", role: "user", status: "running", connectionId: secret,
       text: `saved ${secret}`,
       details: { password: "opaque-unlabelled-value", refresh_token: secret, username: "admin" },
-      credentialRefs: { routerApiKey: "memory-service:connect-standard:routerApiKey", workerApiKey: secret },
+      credentialRefs: { routerApiKey: "connection:connect-standard:routerApiKey", workerApiKey: secret },
       bytes: new Uint8Array([1, 2]), secretFields: ["password", "apiKey"],
     };
     const next = redactCredentialData(data, redact);
     mo(next, {
       text: `saved ${MASK}`, type: "api_key", connectionId: secret, secretFields: data.secretFields,
       details: { password: MASK, refresh_token: MASK, username: "admin" },
-      credentialRefs: { routerApiKey: "memory-service:connect-standard:routerApiKey", workerApiKey: MASK },
+      credentialRefs: { routerApiKey: "connection:connect-standard:routerApiKey", workerApiKey: MASK },
     });
     expect(next.bytes).toBe(data.bytes);
     eq(data.details.password, "opaque-unlabelled-value");
@@ -200,12 +200,12 @@ describe("credential-safe durable history", () => {
       id: "entry-identity", type: "text", kind: "message", role: "user", status: "running",
       payload: { ...arbitrary, nested: [{ ...arbitrary }] },
       data: arbitrary, structuredOutput: arbitrary, details: arbitrary,
-      credentialRefs: { routerApiKey: "memory-service:existing-job:routerApiKey" },
+      credentialRefs: { routerApiKey: "connection:existing-job:routerApiKey" },
     }, redact);
     (["payload", "data", "structuredOutput", "details"] as const).forEach((ch) => no(str(wrapped[ch]), secret));
     mo(wrapped, {
       id: "entry-identity", type: "text", kind: "message", role: "user", status: "running",
-      credentialRefs: { routerApiKey: "memory-service:existing-job:routerApiKey" },
+      credentialRefs: { routerApiKey: "connection:existing-job:routerApiKey" },
     });
 
     const dyn = redactCredentialData({
@@ -1191,7 +1191,6 @@ describe("P0 foundation hardening", () => {
       mainWorkspaceDir: rootDir,
       defaultIdentityDir: j(rootDir, "identity"),
       getLiveIdentityDir: () => j(rootDir, "identity"),
-      getLiveMemoryAuthFile: () => undefined,
       hasExternalWorkers: () => false,
       envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
       redact: (text: string) => text,

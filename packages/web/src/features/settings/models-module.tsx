@@ -14,8 +14,9 @@ import { KuloIcon } from "../../kulo-icon";
 import { formatRedactedError, useAbortableResource, useAsyncAction, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { ApiProviderModal, type ApiProviderModalState, type ApiProviderSavePayload } from "./api-provider-modal";
 import { backgroundModelApi, BackgroundModelSection } from "./background-model-section";
+import { ExternalClientsModule } from "./external-agents-list";
 import { chatModelPicker } from "./main-brain-provider-options";
-import { ActionMenu, HelpTip, ModelSelectionFields } from "./model-selection-fields";
+import { ActionMenu, HelpTip, ModelSelectionFields, TabStrip } from "./model-selection-fields";
 import { OAuthSubscriptionModal } from "./oauth-modal";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import {
@@ -92,15 +93,23 @@ export function reconcileDefault(current: KuloSettingsView["blocks"]["model"]["v
   return { defaultProvider, defaultModel, ...(thinkingLevel !== undefined ? { thinkingLevel } : {}) };
 }
 
+export type ModelsTab = "external-agents" | "api" | "background";
+
 export function ModelsModule({
-  section, settings, envs, connected = true, assistantBusy = false, onSettingsUpdated, onDirtyChange, entryIntent, onIntentHandled,
+  tab, onTabChange, settings, envs, connected = true, assistantBusy = false, onSettingsUpdated, onDirtyChange, entryIntent, onIntentHandled,
 }: {
-  envs?: readonly Pick<EnvNodeDescriptor, "id" | "name">[];
-  section?: "defaultAI" | "background" | "api"; settings: KuloSettingsView; connected?: boolean; assistantBusy?: boolean;
+  envs?: EnvNodeDescriptor[];
+  tab?: ModelsTab; onTabChange?: (tab: ModelsTab) => void; settings: KuloSettingsView; connected?: boolean; assistantBusy?: boolean;
   onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
   entryIntent?: SettingsAssistantEntryIntent | null; onIntentHandled?: (id: string) => void;
 }) {
   const { t } = useI18n();
+  const [localTab, setLocalTab] = useState<ModelsTab>("external-agents");
+  const activeTab = tab ?? localTab;
+  const selectTab = (next: ModelsTab) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
   const modelBlock = settings.blocks.model, mv = modelBlock.value;
   const { providers, presets: livePresets, loading: loadingProviders, error: catalogError, refresh: loadProviders } = useProviderCatalog(settings);
   const activePresets = livePresets?.length ? livePresets : MAINSTREAM_PRESETS, firstPreset = activePresets[0] ?? MAINSTREAM_PRESETS[0]!;
@@ -112,7 +121,7 @@ export function ModelsModule({
   const [modalError, setModalError] = useState<string>();
   const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmState | null>(null);
   const [visibleBg, setBgStatus] = useState<AssistantBackgroundModelStatus | null>(null);
-  const deletingProvider = section === "api" && !!deleteConfirm;
+  const deletingProvider = activeTab !== "background" && !!deleteConfirm;
   const deletionCheck = useAbortableResource(async (signal) => {
     try {
       return { target: deleteConfirm, status: (await backgroundModelApi.get({ signal })).backgroundModel };
@@ -161,9 +170,13 @@ export function ModelsModule({
 
   useEffect(() => {
     if (!entryIntent || entryIntent.module !== "models") return;
-    if (entryIntent.intent === "add-api") openCreate();
-    else if (entryIntent.intent === "add-oauth") openAddSub();
-    else return;
+    if (entryIntent.intent === "add-api") {
+      selectTab("api");
+      openCreate();
+    } else if (entryIntent.intent === "add-oauth") {
+      selectTab("api");
+      openAddSub();
+    } else return;
     onIntentHandled?.(entryIntent.id);
   }, [entryIntent?.id, onIntentHandled]);
 
@@ -335,7 +348,7 @@ export function ModelsModule({
 
   return (
     <div className="kulo-settings-stack">
-      {(!section || section === "defaultAI") && <SettingsSection title={section ? t("新话题默认 AI", "Default AI for new topics") : t("默认模型", "Default model")} status={modelDraft.saving ? <Spinner size="sm" aria-label={t("保存中", "Saving")} /> : undefined}>
+      <SettingsSection title={t("新话题默认 AI", "Default AI for new topics")} status={modelDraft.saving ? <Spinner size="sm" aria-label={t("保存中", "Saving")} /> : undefined}>
         <SettingsList label={t("默认模型", "Default model")}>
           <ModelSelectionFields
             groups={picker.groups} providerId={picker.providerId} missingSource={picker.missing}
@@ -346,8 +359,8 @@ export function ModelsModule({
               if (!patch) {
                 const label = picker.groups.find((g) => g.providerId === p)?.label ?? p;
                 return modelDraft.setError(t(
-                  `${label} 客户端尚未同步可用模型，请先到 AI 应用刷新验证。`,
-                  `No models discovered on the ${label} client yet. Refresh it in AI apps first.`,
+                  `${label} 客户端尚未同步可用模型，请先在下方「第三方 Agent」刷新验证。`,
+                  `No models discovered on the ${label} client yet. Refresh it under Third-party Agents below.`,
                 ));
               }
               void persistModelBlock(patch);
@@ -362,44 +375,64 @@ export function ModelsModule({
             }}
           />
         </SettingsList>
-      </SettingsSection>}
-      {(!section || section === "background") && <BackgroundModelSection
-        groups={providerGroups} connected={connected} loadingProviders={loadingProviders} assistantBusy={assistantBusy}
-        modelRevision={modelBlock.revision} providersSignature={providersSig} refreshToken={bgRefreshToken} onStatusChange={setBgStatus}
-      />}
-      {(!section || section === "api") && <>
-      <SettingsSection
-        title={t("模型连接", "Model connections")}
-        status={loadingProviders ? <Spinner size="sm" aria-label={t("加载模型连接", "Loading model connections")} /> : undefined}
-        action={
-          <ActionMenu
-            ariaLabel={t("添加模型连接", "Add model connection")}
-            trigger={<Button size="sm" variant="secondary" isDisabled={loadingProviders || mutating || authBusy}><KuloIcon name="add" size={16} />{t("添加连接", "Add connection")}</Button>}
-            items={[{ id: "api", label: t("API 接入", "API connections") }, { id: "subscription", label: t("订阅接入", "Subscriptions") }]}
-            onAction={(k) => (k === "api" ? openCreate() : k === "subscription" ? openAddSub() : undefined)}
-          />
-        }
-      >
-        <div className="kulo-settings-stack">
-          <section className="kulo-settings-group" aria-labelledby="api-connections-heading">
-            <h3 id="api-connections-heading" className="kulo-group-title">API</h3>
-            <ProviderConnectionTable label={t("API 接入", "API connections")} emptyLabel={t("暂无 API 接入", "No API connections")} items={apiConns} loading={loadingProviders} />
-          </section>
-          <section className="kulo-settings-group" aria-labelledby="subscription-connections-heading">
-            <h3 id="subscription-connections-heading" className="kulo-group-title">{t("订阅", "Subscription")}</h3>
-            {!subConns.length
-              ? <p className="kulo-settings-empty" role={loadingProviders ? "status" : undefined}>{loadingProviders ? t("加载订阅连接…", "Loading subscriptions…") : t("暂无订阅接入", "No subscriptions")}</p>
-              : <ProviderConnectionTable label={t("订阅接入", "Subscriptions")} emptyLabel={t("暂无订阅接入", "No subscriptions")} items={subConns} loading={loadingProviders} />}
-          </section>
-        </div>
       </SettingsSection>
-      <UsageCapsSection />
-      </>}
       {(modelDraft.error || catalogError) && !providerModal?.open && !oauthModal?.open && (
         <StatusAlert status="danger" className="rounded-2xl p-3" action={!modelDraft.error ? actionBtn(t("重试", "Retry"), () => void loadProviders()) : undefined}>
           {modelDraft.error || (catalogError instanceof Error ? catalogError.message : t("加载模型连接失败", "Failed to load model connections"))}
         </StatusAlert>
       )}
+      <TabStrip<ModelsTab>
+        ariaLabel={t("模型与订阅视图", "Models and subscriptions views")} selectedKey={activeTab} onChange={selectTab}
+        rootClass="flex min-w-0 flex-col gap-6" panelClass="mt-0 min-w-0 p-0"
+        items={[
+          {
+            id: "external-agents", label: t("第三方 Agent", "Third-party Agents"),
+            content: <ExternalClientsModule connected={connected} settings={settings} envs={envs} onSettingsUpdated={onSettingsUpdated} />,
+          },
+          {
+            id: "api", label: t("API 与订阅", "API & subscriptions"),
+            content: (
+              <SettingsSection
+                title={t("模型连接", "Model connections")}
+                status={loadingProviders ? <Spinner size="sm" aria-label={t("加载模型连接", "Loading model connections")} /> : undefined}
+                action={
+                  <ActionMenu
+                    ariaLabel={t("添加模型连接", "Add model connection")}
+                    trigger={<Button size="sm" variant="secondary" isDisabled={loadingProviders || mutating || authBusy}><KuloIcon name="add" size={16} />{t("添加连接", "Add connection")}</Button>}
+                    items={[{ id: "api", label: t("API 接入", "API connections") }, { id: "subscription", label: t("订阅接入", "Subscriptions") }]}
+                    onAction={(k) => (k === "api" ? openCreate() : k === "subscription" ? openAddSub() : undefined)}
+                  />
+                }
+              >
+                <div className="kulo-settings-stack">
+                  <section className="kulo-settings-group" aria-labelledby="api-connections-heading">
+                    <h3 id="api-connections-heading" className="kulo-group-title">API</h3>
+                    <ProviderConnectionTable label={t("API 接入", "API connections")} emptyLabel={t("暂无 API 接入", "No API connections")} items={apiConns} loading={loadingProviders} />
+                  </section>
+                  <section className="kulo-settings-group" aria-labelledby="subscription-connections-heading">
+                    <h3 id="subscription-connections-heading" className="kulo-group-title">{t("订阅", "Subscription")}</h3>
+                    {!subConns.length
+                      ? <p className="kulo-settings-empty" role={loadingProviders ? "status" : undefined}>{loadingProviders ? t("加载订阅连接…", "Loading subscriptions…") : t("暂无订阅接入", "No subscriptions")}</p>
+                      : <ProviderConnectionTable label={t("订阅接入", "Subscriptions")} emptyLabel={t("暂无订阅接入", "No subscriptions")} items={subConns} loading={loadingProviders} />}
+                  </section>
+                </div>
+              </SettingsSection>
+            ),
+          },
+          {
+            id: "background", label: t("后台与额度", "Background & limits"),
+            content: (
+              <div className="kulo-settings-stack">
+                <BackgroundModelSection
+                  groups={providerGroups} connected={connected} loadingProviders={loadingProviders} assistantBusy={assistantBusy}
+                  modelRevision={modelBlock.revision} providersSignature={providersSig} refreshToken={bgRefreshToken} onStatusChange={setBgStatus}
+                />
+                <UsageCapsSection />
+              </div>
+            ),
+          },
+        ]}
+      />
       <ApiProviderModal
         state={providerModal} saving={mutating} externalError={modalError} presets={activePresets}
         onClose={() => {

@@ -120,7 +120,7 @@ beforeEach(() => {
   vi.spyOn(fs,
     "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
   stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "",
-    OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "" });});
+    OPENAI_API_KEY: "", KULO_ENV_TOKENS: "" });});
 afterEach(() => vi.restoreAllMocks());
 
 const runReq = (taskId: string, requestId: string, conversationId: number, turnToken: string,
@@ -1363,17 +1363,17 @@ async function enableMb(hub: KuloHub) {
   await hub.updateSettingsBlock("model", v.revision, { ...v.value, mainBrain: mb() },
     ctx);}
 
+const ORIG_SET_MB_HANDLER = EnvManager.prototype.setMainBrainToolHandler;
 async function createMbFx(opts: {
   enableMainBrain?: boolean; antigravityOnline?: boolean; enableLocalEnv?: boolean;
-  memoryConfig?: KuloHubConfigOverrides["memory"]; rejectSteer?: boolean;
+  rejectSteer?: boolean;
   onAcpTurn: (turn: FakeAcpTurnContext) => void | Promise<void>;}) {let [apiCalls,
     reqSeq] = [0, 0];
   let mbHandler: MainBrainToolHandler | undefined;
-  const origSet = EnvManager.prototype.setMainBrainToolHandler;
   vi.spyOn(EnvManager.prototype,
     "setMainBrainToolHandler").mockImplementation(function (this: EnvManager, h) {
     mbHandler = h;
-    origSet.call(this, h);});
+    ORIG_SET_MB_HANDLER.call(this, h);});
 
   const externalClients: Record<string, ExternalClientConnection> = {"antigravity:local": {
       id: "antigravity:local", kind: "antigravity", envId: "local", label: "Antigravity @ Local",
@@ -1386,8 +1386,7 @@ async function createMbFx(opts: {
       external: { kind: "codex", envId: "local", verifiedAt: Date.now() },},};
   const fx = await createHubFixture({prefix: "kulo-mb-e2e-", provider: "openai",
     modelId: "hub-model",
-      enableLocalEnv: opts.enableLocalEnv ?? false, config: {memory: opts.memoryConfig ??
-      ({ enabled: false } as KuloHubConfigOverrides["memory"]), model: { apiKey: "" },
+      enableLocalEnv: opts.enableLocalEnv ?? false, config: { model: { apiKey: "" },
         roles }, respond: () => ((apiCalls += 1), textTurn("got-polaris")),});
   const { hub, localEnvRoot: envRoot } = fx;
   await editDoc(hub, KuloSettingsDoc, (doc) => {
@@ -1777,9 +1776,6 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     async () => {
     let blockedRetain: Record<string, unknown> | undefined;
     const f = await createMbFx({enableLocalEnv: true,
-      memoryConfig: { enabled: true, baseUrl: "http://127.0.0.1:1",
-        privateBank: "kulo-core", sharedBank: "kulo-shared",
-        apiKey: "test-hindsight-key" } as KuloHubConfigOverrides["memory"],
           onAcpTurn: async (turn) => {
         if (turn.promptText.includes("taboo-alpha")) {
           blockedRetain = (await turnMcp(turn, 9, "kulo_memory",
@@ -1818,7 +1814,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
 
     await f.hub.personality.addForgottenTerm("taboo-alpha", "user requested forget");
     await f.ask("save taboo-alpha", "retain-tried");
-    hasAll(mcpTxt(blockedRetain), ["拒绝写入私有记忆", "taboo-alpha"]);
+    hasAll(mcpTxt(blockedRetain), ["拒绝写入已遗忘的内容"]);
     is(f.api(), 0);});
 
   it("steers active turns with originTurn and avoids busy bounce on race", async () => {

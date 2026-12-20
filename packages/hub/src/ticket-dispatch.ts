@@ -48,7 +48,7 @@ export const MAX_ORIGIN_TURN_INPUT_ENTRY_IDS = 64;
 const EVIDENCE_TOOLS = new Set(["read", "edit"]);
 const REVIEWABLE = new Set(["ready", "failed", "waiting"]);
 const PRIVATE_SEG = /(?:^|[\\/])(?:\.kulo-state|\.kulo-env|\.secure)(?:[\\/]|$)/i;
-const PROTECTED_WS_SEG = /(?:^|[\\/])(?:\.kulo-state|\.kulo-env|\.secure|\.ssh|\.gnupg|\.aws|\.kube|\.hermes|\.openclaw|\.claude|\.codex|\.gemini|\.opencode|\.dsh|Library[\\/]Keychains)(?:[\\/]|$)|^(?:\/(?:etc|System|private\/etc|proc|sys|dev|boot)(?:\/|$))/i;
+const PROTECTED_WS_SEG = /(?:^|[\\/])(?:\.kulo-state|\.kulo-env|\.secure|\.ssh|\.gnupg|\.aws|\.kube|\.hermes|\.openclaw|\.pi|\.claude|\.codex|\.gemini|\.opencode|\.dsh|Library[\\/]Keychains)(?:[\\/]|$)|^(?:\/(?:etc|System|private\/etc|proc|sys|dev|boot)(?:\/|$))/i;
 const SENSITIVE_READ_SEG = /(?:^|[\\/])(?:\.env(?:\.|$)|credentials\.json$)/i;
 const SENSITIVE_WRITE_SEG = /(?:^|[\\/])(?:\.git(?:[\\/]|$)|\.env(?:\.|$)|credentials\.json$|\.bashrc$|\.zshrc$|\.profile$|\.bash_profile$|\.zprofile$|\.github[\\/]workflows(?:[\\/]|$))/i;
 const EPHEMERAL_TABLE_RE = /(?:^|\/)table\/[A-Za-z0-9_-]+(?:-[a-z0-9-]{1,28})?$/i;
@@ -640,7 +640,7 @@ export interface DispatchSourceContext {
 }
 
 export const areTicketDevicesOnline = (t: Readonly<P.TicketRecord>, getEnv: (id: string) => P.EnvNodeDescriptor | undefined) =>
-  Boolean(getEnv(t.envId)?.online) && androidTargetsOf(t).every((id) => {
+  (t.envId === P.HUB_REMOTE_ENV_ID || P.isHubRemoteAgentBinding(t.externalExecution?.binding) || Boolean(getEnv(t.envId)?.online)) && androidTargetsOf(t).every((id) => {
     const d = getEnv(id);
     return Boolean(d?.online && P.hasAndroidNativeCapability(d) && d.android?.enabled && !d.android.paused);
   });
@@ -797,7 +797,8 @@ export function resolveDispatchAgentAndEnv(i: {
       : (AR.resolveRequestedAgentId(rawRole, i.activeRoles, i.activeExternalClients, { envId: boundEnv ?? d.proposedEnv, lang: i.activeLanguage }) ?? rawRole))
     : undefined;
   const proposedRole = findRole(reqRoleId);
-  if (!d.namedAgent && proposedRole?.external) {
+  const proposedIsHubRemote = P.isHubRemoteAgentBinding(proposedRole?.external);
+  if (!d.namedAgent && proposedRole?.external && !proposedIsHubRemote) {
     if (boundEnv && !proj && !isPhoneEnv(boundEnv) && proposedRole.external.envId !== boundEnv) {
       failProject(409, "agent_device_conflict", `指定的外部 Agent「${proposedRole.label}」绑定在设备 ${proposedRole.external.envId}，与当前目标设备 ${boundEnv} 不一致。`);
     }
@@ -828,19 +829,24 @@ export function resolveDispatchAgentAndEnv(i: {
   if (!externalBinding || !rolePreset) {
     failProject(409, "no_external_worker_available", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请连接并选择可用的外部智能体（或启用隔离主脑）。");
   }
-  if (!externalBinding.verifiedAt || P.isPersonalExternalAgentKind(externalBinding.kind)) {
+  if (!externalBinding.verifiedAt || !P.isStableExternalAgentBinding(externalBinding)) {
     failProject(409, "external_agent_unverified", `指定的外部 Agent「${rolePreset.label}」尚未完成稳定任务通信验证，请在智能体设置页继续配置。`);
   }
+  const isHubRemote = P.isHubRemoteAgentBinding(externalBinding);
   if (d.proposedEnv && !(d.executionDomain === "android" && isPhoneEnv(d.proposedEnv)) && d.proposedEnv !== externalBinding.envId) {
     failProject(400, "agent_device_conflict", `指定的 Agent「${rolePreset.label}」已绑定其他执行设备，请明确选择同设备的 Agent。`);
   }
-  if (proj && proj.deviceId !== externalBinding.envId) {
+  if (proj && !isHubRemote && proj.deviceId !== externalBinding.envId) {
     failProject(400, "agent_project_conflict", "外部智能体必须使用其绑定电脑上的授权项目。");
   }
 
   let targetEnvId: string, envBinding: P.TicketEnvBinding, waitForSource: boolean;
   const srcConflictMsg = `该消息默认在「${i.sender.source?.name}」上处理。请省略 env_id，或根据用户明确指定的设备重新派单。`;
-  if (d.executionDomain === "computer") {
+  if (isHubRemote) {
+    targetEnvId = externalBinding.envId;
+    envBinding = "agent_bound";
+    waitForSource = false;
+  } else if (d.executionDomain === "computer") {
     const resolved = ER.resolveComputerEnvBinding({
       projectDeviceId: proj?.deviceId, explicitWorkspaceDir: nonEmpty(p.workspaceDir),
       messageTargetDeviceId: !rec ? i.sender.targetDeviceId : undefined, topicTargetDeviceId: i.originTopic?.targetDeviceId,
@@ -863,7 +869,7 @@ export function resolveDispatchAgentAndEnv(i: {
     envBinding = !rec && i.sender.targetDeviceId ? "message_target" : i.originTopic?.targetDeviceId ? "topic_target" : d.namedEnv ? "message_named" : sourceEnv ? "sender_local" : "pool_fallback";
     waitForSource = false;
   }
-  const agentEnv = proj?.deviceId ?? targetEnvId ?? d.fixedTargetId;
+  const agentEnv = isHubRemote ? externalBinding.envId : (proj?.deviceId ?? targetEnvId ?? d.fixedTargetId);
   AR.assertAgentDispatchAvailable(rolePreset, { envs: i.envs, envId: agentEnv, allowOffline: waitForSource });
   return { routingEnv, routing, roleId, rolePreset, externalBinding, targetEnvId, envBinding, waitForSource, agentEnv, sourceEnv, resolvedRequestedRole: reqRoleId };
 }

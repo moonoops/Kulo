@@ -14,15 +14,15 @@ import {
 
 export type { SyncedProviderImageSource };
 
-const ADAPTERS: readonly P.MediaAdapterId[] = ["openai-image", "gemini-image", "vertex-image", "custom-image", "flow-browser"];
+const ADAPTERS: readonly P.MediaAdapterId[] = ["openai-image", "gemini-image", "vertex-image", "custom-image"];
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$/;
 const KEYS = {
-  cfg: kset("commandId id expectedRevision name adapter baseUrl modelId browserEnvId profileRef credentialProviderId enabled isDefault allowTaskGeneration maxOutputs imageProfile defaults routing customAdapter"),
+  cfg: kset("commandId id expectedRevision name adapter baseUrl modelId credentialProviderId enabled isDefault allowTaskGeneration maxOutputs imageProfile defaults routing customAdapter"),
   pref: kset("name enabled allowTaskGeneration maxOutputs"),
   input: kset("secret cancel"),
 };
 const IC = "invalid_capability", II = "invalid_image_configuration", IR = "invalid_image_routing", IN = "invalid_capability_input", RC = "capability_revision_conflict";
-const MSG = { offline: "浏览器所在设备离线。", noFlow: "该设备尚未提供 Flow 浏览器能力。", needKey: "需要填写此服务的 API Key。" };
+const MSG = { needKey: "需要填写此服务的 API Key。" };
 
 interface StoredConnection extends Omit<P.MediaConnectionView, "hasCredential"> { credentialRef?: string }
 interface StoredInput extends P.SetupInputRequest { connectionId: string; connectionRevision: number; origin?: string }
@@ -46,8 +46,7 @@ export class CapabilityError extends KuloHttpError {
 export interface KuloCapabilitiesOptions {
   harness: Harness; credentials: CredentialStore;
   resolveProviderApiKey?: (providerId: string, baseUrl: string) => Promise<string | undefined>;
-  envs: () => P.EnvNodeDescriptor[];
-  browser: (envId: string, request: P.BrowserRequest) => Promise<P.BrowserResult>;
+  envs?: () => P.EnvNodeDescriptor[];
   onChanged?: () => void | Promise<void>; fetch?: typeof globalThis.fetch; now?: () => number;
 }
 export interface CapabilityPreferenceValues { name: string; enabled: boolean; allowTaskGeneration: boolean; maxOutputs: number }
@@ -79,8 +78,8 @@ const sortCaps = (caps: P.CapabilityRecord[]) => caps.sort((a, b) => a.createdAt
 const cc = <T extends object>(v: T) => clone(compact(v as unknown as Record<string, unknown>)) as unknown as T;
 const normUrl = (value: unknown, adapter: P.MediaAdapterId) =>
   normCapabilityUrl(value, adapter, () => fail(400, "invalid_capability_url", "请填写自定义服务地址。"), () => fail(400, "invalid_capability_url", "服务地址无效。"));
-const connSpec = ({ adapter, baseUrl, browserEnvId, profileRef, credentialProviderId, customAdapter }: StoredConnection) =>
-  ({ adapter, baseUrl, browserEnvId, profileRef, credentialProviderId, customAdapter });
+const connSpec = ({ adapter, baseUrl, credentialProviderId, customAdapter }: StoredConnection) =>
+  ({ adapter, baseUrl, credentialProviderId, customAdapter });
 const imgVal = <T>(run: () => T): T => {
   try {
     return run();
@@ -141,7 +140,6 @@ export class KuloCapabilities {
   #changed = () => this.#o.onChanged?.();
   #state = () => this.#store.snap();
   #commit = <T>(fn: (s: KuloCapabilitiesState) => T | Promise<T>) => this.#store.commit(fn);
-  #env = (conn: StoredConnection) => this.#o.envs().find((e) => e.id === conn.browserEnvId);
   #runChanged = <T>(work: () => Promise<T>): Promise<T> => this.#store.runChanged(work);
   async #commitCmd<K extends "capability" | "routing" | "computerUse">(
     cmd: string, sig: string, field: K, fn: (s: KuloCapabilitiesState) => NonNullable<CommandReceipt[K]>, notify = false,
@@ -163,7 +161,13 @@ export class KuloCapabilities {
       await this.#commit((s) => {
         let changed = false;
         const migrated = new Set<string>();
+        const retiredFlowConns = new Set<string>();
         for (const conn of vals(s.connections)) {
+          if ((conn.adapter as string) === "flow-browser") {
+            retiredFlowConns.add(conn.id);
+            changed = true;
+            continue;
+          }
           if (conn.adapter !== "gemini-image" || !conn.baseUrl || !P.isOfficialVertexBaseUrl(conn.baseUrl)) continue;
           conn.adapter = "vertex-image";
           try {
@@ -172,6 +176,12 @@ export class KuloCapabilities {
           conn.revision++;
           migrated.add(conn.id);
           changed = true;
+        }
+        if (retiredFlowConns.size) {
+          for (const cap of vals(s.capabilities)) {
+            if (retiredFlowConns.has(cap.connectionId)) dropCap(s, cap.id);
+          }
+          this.#retireUnused(s);
         }
         for (const cap of vals(s.capabilities)) {
           let dirty = false;
@@ -196,12 +206,6 @@ export class KuloCapabilities {
     });
   }
 
-  #device(conn: StoredConnection) {
-    const dev = this.#env(conn);
-    cfl(dev?.online, "browser_device_offline", MSG.offline);
-    cfl(dev!.capabilities.includes("flow-browser"), "browser_dependency_missing", MSG.noFlow);
-    return dev!;
-  }
   async #boundKey(conn: StoredConnection) {
     if (!conn.origin || !conn.baseUrl || new URL(conn.baseUrl).origin !== conn.origin) return undefined;
     return conn.credentialProviderId
@@ -215,11 +219,7 @@ export class KuloCapabilities {
   async #capView(cap: P.CapabilityRecord, conn: StoredConnection): Promise<P.CapabilityRecord> {
     const res = clone(cap);
     if (!res.enabled) return Object.assign(res, { status: "disabled" as const, error: undefined }), delete res.error, res;
-    if (conn.adapter === "flow-browser") {
-      const dev = this.#env(conn);
-      if (!dev?.online) Object.assign(res, { status: "offline", error: MSG.offline });
-      else if (!dev.capabilities.includes("flow-browser")) Object.assign(res, { status: "missing_dependency", error: MSG.noFlow });
-    } else if (conn.customAdapter?.auth.type !== "none" && !await this.#boundKey(conn)) Object.assign(res, { status: "needs_auth", error: MSG.needKey });
+    if (conn.customAdapter?.auth.type !== "none" && !await this.#boundKey(conn)) Object.assign(res, { status: "needs_auth", error: MSG.needKey });
     return res;
   }
   async #afterCap(saved: P.CapabilityRecord): Promise<P.CapabilityRecord> {
@@ -262,11 +262,11 @@ export class KuloCapabilities {
   async configure(raw: P.CapabilityConfigurationInput): Promise<P.CapabilityRecord> {
     const saved = await this.#store.queue.run(async () => {
       chkKeys(raw, KEYS.cfg, IC, "配置包含不支持的字段，凭证必须使用保密输入。");
-      const cmd = idOf(raw.commandId, "操作标识"), adapter = raw.adapter, isFlow = adapter === "flow-browser";
+      const cmd = idOf(raw.commandId, "操作标识"), adapter = raw.adapter;
       bad(ADAPTERS.includes(adapter), "unsupported_media_adapter", "尚未支持该媒体接口。");
       const name = text(raw.name, "能力名称", 100), supplied = text(raw.modelId, "模型标识", 200);
       const modelId = isGoogleImageAdapter(adapter) ? P.cleanGoogleImageModelId(supplied) : supplied;
-      bad(isFlow || MODEL_RE.test(modelId), "invalid_capability_model", "模型标识无效。");
+      bad(MODEL_RE.test(modelId), "invalid_capability_model", "模型标识无效。");
       bad((["enabled", "isDefault", "allowTaskGeneration"] as const).every((k) => raw[k] === undefined || typeof raw[k] === "boolean"), IC, "能力开关无效。");
       bad(raw.maxOutputs === undefined || safeInt(raw.maxOutputs, 1, 8), IC, "生成数量上限应为 1 至 8。");
       const sig = fp({ action: "configure", input: { ...raw, commandId: cmd, name, modelId } });
@@ -279,36 +279,27 @@ export class KuloCapabilities {
       ([
         [adapter === "openai-image" && /^dall-e-/i.test(modelId), "unsupported_media_model", "尚未接入 DALL-E 协议。"],
         [adapter !== "custom-image" && raw.customAdapter !== undefined, II, "只有自定义图像接口使用请求映射。"],
-        [isFlow && (raw.imageProfile !== undefined || raw.defaults !== undefined), II, "Flow 视频不使用图像参数。"],
-        [isFlow && (raw.baseUrl !== undefined || raw.credentialProviderId !== undefined), IC, "浏览器连接不使用 API 地址或密钥。"],
-        [!isFlow && (raw.browserEnvId !== undefined || raw.profileRef !== undefined), IC, "API 连接不使用浏览器会话。"],
       ] as const).forEach(([cond, code, msg]) => bad(!cond, code, msg));
       const sameModel = sameAd && old?.modelId === modelId, preset = P.getImageModelPreset(adapter, modelId);
-      const profile = isFlow ? undefined : imgVal(() => P.validateImageModelProfile(
+      const profile = imgVal(() => P.validateImageModelProfile(
         raw.imageProfile ?? (sameModel ? old!.imageProfile : undefined) ?? preset?.profile
           ?? P.getImageModelProfile(adapter, modelId) ?? fail(400, "image_profile_required", "此模型尚无图像能力声明。"),
       ));
-      if (preset && profile) bad(presetAllowsImageProfile(profile, preset.profile), "invalid_image_profile", "模型声明超出预设支持能力。");
-      const defaults = profile ? imgVal(() => P.normalizeImageGenerationParameters(raw.defaults ?? (sameModel ? old!.defaults : undefined) ?? preset?.defaults ?? {}, profile, adapter)) : undefined;
+      if (preset) bad(presetAllowsImageProfile(profile, preset.profile), "invalid_image_profile", "模型声明超出预设支持能力。");
+      const defaults = imgVal(() => P.normalizeImageGenerationParameters(raw.defaults ?? (sameModel ? old!.defaults : undefined) ?? preset?.defaults ?? {}, profile, adapter));
       bad(!(defaults?.count !== undefined && defaults.count > (raw.maxOutputs ?? old?.maxOutputs ?? 1)), II, "默认图片数量超过输出上限。");
       const rawRt = raw.routing ?? old?.routing;
       if (rawRt !== undefined) validateCapabilityRouting(rawRt, (msg) => fail(400, IR, msg));
       const customAdapter = adapter === "custom-image" ? imgVal(() => P.validateCustomImageAdapter(raw.customAdapter ?? oldConn?.customAdapter!)) : undefined;
-      bad(!(customAdapter && profile?.supportsEdit && !customAdapter.edit), II, "请补充参考图编辑接口。");
-      const baseUrl = isFlow ? undefined : normUrl(raw.baseUrl ?? (sameAd ? oldConn.baseUrl : undefined), adapter);
+      bad(!(customAdapter && profile.supportsEdit && !customAdapter.edit), II, "请补充参考图编辑接口。");
+      const baseUrl = normUrl(raw.baseUrl ?? (sameAd ? oldConn.baseUrl : undefined), adapter);
       const credProv = raw.credentialProviderId === null ? undefined : raw.credentialProviderId !== undefined ? idOf(raw.credentialProviderId, "模型连接标识") : sameAd ? oldConn.credentialProviderId : undefined;
-      cfl(!credProv || await this.#o.resolveProviderApiKey?.(credProv, baseUrl!), "capability_provider_credential_unavailable", "模型连接无同源 API Key 可复用。");
-      const browserEnvId = isFlow ? idOf(raw.browserEnvId ?? oldConn?.browserEnvId, "浏览器设备") : undefined;
-      const exBr = isFlow ? vals(before?.connections).find((c) => c.adapter === adapter && c.browserEnvId === browserEnvId) : undefined;
-      const profileRef = isFlow ? raw.profileRef ?? (sameAd && oldConn.browserEnvId === browserEnvId ? oldConn.profileRef : exBr?.profileRef) ?? `flow-${randomUUID()}` : undefined;
-      bad(!profileRef || /^[A-Za-z0-9_-]{1,100}$/.test(profileRef), IC, "浏览器会话标识无效。");
-      if (isFlow) this.#device({ id: "", name, adapter, browserEnvId, profileRef, revision: 1 });
-      const baseSpec = { adapter, baseUrl, browserEnvId, profileRef, credentialProviderId: credProv, customAdapter };
+      cfl(!credProv || await this.#o.resolveProviderApiKey?.(credProv, baseUrl), "capability_provider_credential_unavailable", "模型连接无同源 API Key 可复用。");
+      const baseSpec = { adapter, baseUrl, credentialProviderId: credProv, customAdapter };
       const keepConn = raw.credentialProviderId !== null && Boolean(oldConn) && fp(connSpec(oldConn!)) === fp(baseSpec);
       const connectionId = keepConn ? oldConn!.id : `media-${fp(raw.credentialProviderId === null ? { ...baseSpec, newCredentialCommand: cmd } : baseSpec).slice(0, 24)}`;
       const capId = old?.id ?? `cap-${randomUUID()}`;
-      const meta: { kind: P.MediaKind; formats: P.MediaOutputFormat[]; supportsEdit: boolean } = isFlow
-        ? { kind: "video", formats: ["mp4"], supportsEdit: false } : { kind: "image", formats: [...profile!.formats], supportsEdit: profile!.supportsEdit };
+      const meta: { kind: P.MediaKind; formats: P.MediaOutputFormat[]; supportsEdit: boolean } = { kind: "image", formats: [...profile.formats], supportsEdit: profile.supportsEdit };
       const now = this.#now(), routing = rawRt ? clone(rawRt) : undefined;
       const out = await this.#commit((s) => {
         const receipt = readReceipt(s, cmd, sig, "capability");
@@ -317,9 +308,9 @@ export class KuloCapabilities {
         if (cur) assertRev(cur, revOf(raw.expectedRevision));
         else bad(Object.keys(s.capabilities).length < 128, "capability_limit", "能力数量已达上限。");
         if (!own(s.connections, connectionId)) {
-          const origin = baseUrl ? new URL(baseUrl).origin : undefined;
+          const origin = new URL(baseUrl).origin;
           const reuseRef = raw.credentialProviderId !== null && oldConn?.origin === origin && oldConn?.customAdapter?.auth.type === customAdapter?.auth.type;
-          const credentialRef = isFlow || credProv || customAdapter?.auth.type === "none" ? undefined : (reuseRef && oldConn?.credentialRef) || `media:${connectionId}`;
+          const credentialRef = credProv || customAdapter?.auth.type === "none" ? undefined : (reuseRef && oldConn?.credentialRef) || `media:${connectionId}`;
           s.connections[connectionId] = cc<StoredConnection>({ id: connectionId, name, ...baseSpec, origin, credentialRef, revision: 1 });
         }
         s.capabilities[capId] = buildCapRecord({
@@ -395,14 +386,12 @@ export class KuloCapabilities {
     return this.snapshot();
   }
 
-  async requestInput(id: string, kind: "secret" | "browser", clientId: string): Promise<P.SetupInputRequest> {
+  async requestInput(id: string, kind: "secret", clientId: string): Promise<P.SetupInputRequest> {
     const req = await this.#store.queue.run(async () => {
       const capId = idOf(id), client = idOf(clientId, "客户端标识");
-      bad(kind === "secret" || kind === "browser", IN, "不支持的配置输入。");
+      bad(kind === "secret", IN, "不支持的配置输入。");
       const s = await this.#state(), cap = reqCap(s, capId), conn = reqConn(s, cap.connectionId), now = this.#now();
-      bad((conn.adapter === "flow-browser") === (kind === "browser"), IN, "输入方式与连接不匹配。");
-      cfl(!(kind === "secret" && conn.credentialProviderId), "capability_credential_source_conflict", "请先选择使用独立新密钥。");
-      if (kind === "browser") this.#device(conn);
+      cfl(!conn.credentialProviderId, "capability_credential_source_conflict", "请先选择使用独立新密钥。");
       return this.#commit((d) => {
         assertRev(reqCap(d, capId), cap.revision);
         for (const ex of vals(d.inputs)) {
@@ -411,23 +400,15 @@ export class KuloCapabilities {
             return pubInput(ex);
         }
         const inp = cc<StoredInput>({
-          id: `input-${randomUUID()}`, kind, label: kind === "secret" ? "API Key" : "连接主 Chrome",
+          id: `input-${randomUUID()}`, kind, label: "API Key",
           clientId: client, capabilityId: capId, expectedRevision: cap.revision, connectionId: conn.id,
-          connectionRevision: conn.revision, origin: conn.origin, envId: conn.browserEnvId, status: "pending", createdAt: now, expiresAt: now + 900_000,
+          connectionRevision: conn.revision, origin: conn.origin, status: "pending", createdAt: now, expiresAt: now + 900_000,
         });
         d.inputs[inp.id] = inp;
         d.revision++;
         return pubInput(inp);
       });
     });
-    if (kind === "browser") {
-      const s = await this.#state(), conn = reqConn(s, reqCap(s, req.capabilityId).connectionId);
-      try {
-        await this.#o.browser(conn.browserEnvId!, { action: "open", profileRef: conn.profileRef! });
-      } catch {
-        fail(502, "browser_open_failed", "未能打开 Flow 浏览器。");
-      }
-    }
     await this.#changed();
     return req;
   }
@@ -463,11 +444,7 @@ export class KuloCapabilities {
         });
       if (values.cancel === true) return finish("cancelled");
       bad(values.cancel === undefined || typeof values.cancel === "boolean", IN, "配置输入无效。");
-      if (req.kind !== "secret") {
-        bad(values.secret === undefined, IN, "浏览器登录不需要提交凭证文本。");
-        cfl((await this.#checkInternal(cap.id, true)).status === "ready", "browser_login_pending", "Flow 标签页尚未连接。");
-        return finish("completed");
-      }
+      bad(req.kind === "secret", IN, "不支持的配置输入。");
       const sec = typeof values.secret === "string" ? values.secret.trim() : "";
       bad(sec && values.secret!.length <= 16_384 && !/[\x00-\x20\x7f]/.test(sec), "invalid_capability_secret", "API Key 无效。");
       bad(conn.credentialRef && conn.origin, IN, "此连接不能保存 API Key。");
@@ -484,28 +461,15 @@ export class KuloCapabilities {
     });
   }
 
-  async #checkInternal(id: string, takeover = false): Promise<P.CapabilityRecord> {
+  async #checkInternal(id: string): Promise<P.CapabilityRecord> {
     const s = await this.#state(), cap = reqCap(s, idOf(id)), conn = reqConn(s, cap.connectionId);
     if (!cap.enabled) return this.#capView(cap, conn);
     let status: P.CapabilityStatus = "unverified", error: string | undefined;
-    if (conn.adapter === "flow-browser") {
-      try {
-        this.#device(conn);
-        const res = await this.#o.browser(conn.browserEnvId!, compact({ action: "check" as const, profileRef: conn.profileRef!, takeover: takeover || undefined }));
-        if (res.profileRef !== conn.profileRef) fail(502, "browser_profile_mismatch", "浏览器会话不匹配。");
-        status = res.status === "ready" ? "ready" : res.status === "needs_login" ? "needs_auth" : "unverified";
-        if (status !== "ready") error = status === "needs_auth" ? "请在目标设备的主 Chrome 中连接 Flow 标签页。" : "Flow 会话需要检查。";
-      } catch (e) {
-        const c = e instanceof CapabilityError ? e.code : undefined;
-        [status, error] = c === "browser_device_offline" ? ["offline", MSG.offline] : c === "browser_dependency_missing" ? ["missing_dependency", MSG.noFlow] : ["error", "未能检查 Flow 浏览器连接。"];
-      }
-    } else {
-      const key = await this.#boundKey(conn);
-      if (!key && conn.customAdapter?.auth.type !== "none") [status, error] = ["needs_auth", MSG.needKey];
-      else if (conn.adapter === "custom-image") error = "接口已配置，尚未验证生成。";
-      else if (conn.adapter === "vertex-image") error = "Vertex AI API Key 不提供模型元数据预检，可通过试生成验证。";
-      else ({ status, error } = await probeImageModelEndpoint(conn.adapter, conn.baseUrl!, cap.modelId, key!, this.#o.fetch ?? globalThis.fetch, () => fail(502, "media_metadata_too_large", "模型信息过大。")));
-    }
+    const key = await this.#boundKey(conn);
+    if (!key && conn.customAdapter?.auth.type !== "none") [status, error] = ["needs_auth", MSG.needKey];
+    else if (conn.adapter === "custom-image") error = "接口已配置，尚未验证生成。";
+    else if (conn.adapter === "vertex-image") error = "Vertex AI API Key 不提供模型元数据预检，可通过试生成验证。";
+    else ({ status, error } = await probeImageModelEndpoint(conn.adapter, conn.baseUrl!, cap.modelId, key!, this.#o.fetch ?? globalThis.fetch, () => fail(502, "media_metadata_too_large", "模型信息过大。")));
     await this.#commit((d) => {
       const cur = reqCap(d, cap.id);
       assertRev(cur, cap.revision);
@@ -556,26 +520,20 @@ export class KuloCapabilities {
   }));
 
   async resolve(id: string | undefined, kind: P.MediaKind, format?: P.MediaOutputFormat, request?: Partial<P.MediaJobRequest>) {
-    bad(kind === "image" || kind === "video", "invalid_media_kind", "生成类型无效。");
-    let snap = await this.snapshot();
+    bad(kind === "image", "invalid_media_kind", "生成类型无效。");
+    const snap = await this.snapshot();
     const { chosen, fmt, selectionReason } = selectMediaCandidate(snap, id, kind, format, request);
     if (!chosen) fail(404, "media_capability_missing", "尚未配置支持此请求的生成能力。");
     bad(chosen.kind === kind && (!fmt || chosen.formats.includes(fmt)), "unsupported_media_format", "不支持此类型或格式。");
     cfl(chosen.enabled, "media_capability_disabled", "此生成能力已停用。");
-    if (snap.connections.find((c) => c.id === chosen.connectionId)?.adapter === "flow-browser") {
-      await this.check(chosen.id);
-      snap = await this.snapshot();
-    }
     const cap = snap.capabilities.find((c) => c.id === chosen.id) ?? fail(404, "capability_not_found", "能力不存在。");
     const conn = snap.connections.find((c) => c.id === cap.connectionId) ?? fail(404, "connection_not_found", "能力连接不存在。");
-    cfl(!(conn.adapter === "flow-browser" && cap.status !== "ready"), `media_capability_${cap.status}`, cap.error ?? "Flow 会话尚未就绪。");
     cfl(cap.status === "ready" || cap.status === "unverified", `media_capability_${cap.status}`, cap.error ?? "此生成能力暂不可用。");
     return { capability: clone(cap), connection: clone(conn), selectionReason };
   }
 
   async apiKey(connectionId: string, expectedOrigin?: string): Promise<string> {
     const conn = reqConn(await this.#state(), idOf(connectionId, "连接标识"));
-    bad(conn.adapter !== "flow-browser", "browser_has_no_api_key", "浏览器连接不使用 API Key。");
     cfl(expectedOrigin === undefined || conn.origin === expectedOrigin, "media_connection_changed", "服务地址已变化。");
     return conn.customAdapter?.auth.type === "none" ? "" : (await this.#boundKey(conn)) ?? fail(409, "media_credential_missing", "需要重新填写 API Key。");
   }

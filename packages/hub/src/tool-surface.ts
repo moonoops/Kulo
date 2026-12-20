@@ -10,7 +10,6 @@ export type ToolSurfaceScope = "global" | "window";
 export interface ToolSurfaceRuntimeState {
   audience: ToolSurfaceAudience; isRootTopic?: boolean;
   memoryEnabled: boolean; sharedMemoryEnabled: boolean;
-  builtinMemoryEnabled?: boolean; builtinSharedMemoryEnabled?: boolean;
   ttsEnabled: boolean; webSearchAvailable: boolean; customizationEnabled: boolean;
   deviceInviteAvailable: boolean; computerUseBrowserEnabled?: boolean; computerUseDesktopEnabled?: boolean;
   executionTrustMode?: P.ExecutionTrustMode; readOnly?: boolean; allowSubagents?: boolean;
@@ -57,8 +56,7 @@ const PAR: Aud = ["computer-worker", "android-worker"], WIN: Aud = ["settings"],
 const R = "resident" as const, D = "deferred" as const, E = "event" as const;
 
 const isComp = (a: ToolSurfaceAudience) => a === "computer-worker" || a === "computer-subagent";
-const memG = (s: S) => (isComp(s.audience) ? s.sharedMemoryEnabled : s.memoryEnabled);
-const biG = (s: S) => Boolean(isComp(s.audience) ? s.builtinSharedMemoryEnabled : s.builtinMemoryEnabled);
+const memG = (s: S) => Boolean(isComp(s.audience) ? s.sharedMemoryEnabled : s.memoryEnabled);
 const trust = (s: S) => s.audience !== "chat" || s.executionTrustMode === "trusted";
 const dSet = (s: S): ToolSurfaceTier => (s.audience === "settings" ? D : R);
 const rSet = (s: S): ToolSurfaceTier => (s.audience === "settings" ? R : D);
@@ -200,10 +198,7 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
   kulo_agents: { category: "read", labelKey: "kulo_agents" },
   kulo_request_collaboration: { category: "write", labelKey: "kulo_request_collaboration" },
   kulo_child_task: { category: "read", labelKey: "kulo_inspect" },
-  kulo_memory_search_pages: { category: "read", labelKey: "memory_recall", privateResult: true },
-  kulo_memory_read_page: { category: "read", labelKey: "memory_recall", privateResult: true },
   kulo_memory_ingest: { category: "write", labelKey: "memory_retain", privateResult: true },
-  kulo_memory_reflect: { category: "read", labelKey: "memory_recall", privateResult: true },
   kulo_living_summary: { category: "read", labelKey: "kulo_living_summary" },
   kulo_collab_call: { category: "write", labelKey: "kulo_collab_call" },
 };
@@ -234,7 +229,7 @@ const TD: Opts = { tierFor: dSet }, TR: Opts = { tierFor: rSet }, TI: Opts = { t
 const TC: Opts = { tierFor: rOn("connections") }, TM: Opts = { tierFor: rOn("connections", "models") };
 const kw = (settingsKeywords: string, extra?: Opts): Opts => ({ ...TD, settingsKeywords, ...extra });
 const od = (name: string, act?: ActRef, opts?: Opts) => t(name, O, D, act, opts);
-const unConn = dUn("connections"), unSched = dUn("schedules"), MEM: Opts = { requires: memG }, MEM_O: Opts = { requires: (s) => s.memoryEnabled };
+const unConn = dUn("connections"), unSched = dUn("schedules"), MEM: Opts = { requires: memG };
 
 const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   t("read", OC, R, { category: "read", target: "path" }, TD),
@@ -250,7 +245,7 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   ...g(pfx("kulo_", "external_permission ticket_ask_user host_action_decide connection_decide"), O, E, "c"),
   t("kulo_inspect_staged_diff", O, E, "r"), t("kulo_apply_staged_changes", O, E, "w"),
   od("kulo_identity_read", "r", TI), od("kulo_identity_propose", "c", TI), od("kulo_relationship_update", undefined, TI),
-  od("kulo_memory_forget", "mf", TI), od("kulo_memory_service_read", "sr", TI), od("kulo_memory_service_prepare", undefined, TI),
+  od("kulo_memory_forget", "mf", TI),
   od("kulo_expression"), t("kulo_device_invite", CH, D, undefined, { requires: (s) => s.deviceInviteAvailable }),
   ...g(["kulo_report", "kulo_wait"], PAR, R),
   t("kulo_subagent", PAR, R, undefined, { requires: (s) => Boolean(s.allowSubagents) }),
@@ -270,18 +265,12 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   t("kulo_connection_use", OC, D, BY_ACT.conn),
   t("kulo_connection_request", ["computer-worker"], D, { category: "confirm", target: "conn" }),
   od("kulo_connection_grant"), od("kulo_connection_describe", undefined, TC),
-  t("kulo_media_capabilities", OC, D, "sr"), ...g(["kulo_generate_image", "kulo_generate_video"], OC, D, "w"),
+  t("kulo_media_capabilities", OC, D, "sr"), t("kulo_generate_image", OC, D, "w"),
   t("kulo_media_job", OC, D, BY_ACT.media),
   t("kulo_synthesize_speech", OC, D, "w", { requires: (s) => s.ttsEnabled && !s.readOnly }),
   t("kulo_media_export", C, D, undefined, { requires: (s) => !s.readOnly }),
-  t("hindsight_retain", OC, R, "mwp", kw("保存记忆 写入长期记忆", MEM)),
-  t("hindsight_recall", OC, R, "mrp", kw("回忆 检索长期记忆", MEM)),
-  t("kulo_memory_retain", OC, R, "mwp", kw("保存记忆 写入内置长期记忆", { requires: biG })),
-  t("kulo_memory_recall", OC, R, "mrp", kw("回忆 检索内置长期记忆", { requires: biG })),
-  ...g(pfx("hindsight_", "search_knowledge_pages list_knowledge_pages read_knowledge_page reflect list_mental_models get_mental_model get_page_tree search_pages get_page get_operation"), OC, D, "mr", MEM),
-  ...g(pfx("hindsight_", "ingest_document capture_initiative create_page update_page_node"), OC, D, "mw", MEM),
-  ...g(pfx("hindsight_", "create_mental_model refresh_mental_model"), O, D, "mw", MEM_O),
-  od("hindsight_invalidate_memory", "mf", MEM_O),
+  t("kulo_memory_retain", OC, R, "mwp", kw("保存记忆 写入内置长期记忆", MEM)),
+  t("kulo_memory_recall", OC, R, "mrp", kw("回忆 检索内置长期记忆", MEM)),
   ...g(["kulo_customization", "kulo_official_update"], O, D, "sc", { requires: (s) => s.customizationEnabled }),
   od("kulo_settings_read", "sr", TR), od("kulo_settings_update", "sw", { tierFor: rOn("models", "workers", "identity") }),
   od("kulo_local_model_register", "sw"), od("kulo_settings_navigate", undefined, TR),
@@ -443,7 +432,7 @@ export async function pruneIdleDeferredToolsInTx(tx: Tx, conversationId: Convers
 const MCP_TOOL_NAME_PATTERN = [...new Set([...P.MAIN_BRAIN_MCP_TOOL_NAMES, ...P.EXTERNAL_AGENT_MCP_TOOL_NAMES])]
   .sort((a, b) => b.length - a.length)
   .join("|");
-const MCP_TOOL_RE = new RegExp(`^(?:run\\s+)?mcp(?:_kulo-(?:brain|task)_|__kulo-(?:brain|task)__)(${MCP_TOOL_NAME_PATTERN})\\b`, "i");
+const MCP_TOOL_RE = new RegExp(`^(?:run\\s+)?mcp(?:_kulo[-_](?:brain|task)_|__kulo[-_](?:brain|task)__)(${MCP_TOOL_NAME_PATTERN})\\b`, "i");
 
 export function normalizeToolActionName(raw: string): string {
   const s = raw.trim(), m = MCP_TOOL_RE.exec(s);
@@ -518,14 +507,14 @@ export interface OrchestratorExtensionParts extends CommonParts {
   handoverExt?: Extension;
   toolOverflowExt: Extension; orchestratorExt: Extension; orchestratorGuardExt: Extension; projectExt: Extension;
   orchestratorTailExt: Extension; builtinMemoryRecallExt?: Extension; healthOrchestratorExts: readonly Extension[];
-  memoryServiceExt: Extension; memorySetupExt: Extension; historyExt: Extension; assistantToolsExt: Extension;
+  historyExt: Extension; assistantToolsExt: Extension;
   globalSettingsExt: Extension; customizationExtensions: readonly Extension[];
 }
 
-export const composeOrchestratorExtensions = (p: OrchestratorExtensionParts, opts: { isRoot: boolean }): Extension[] => [
+export const composeOrchestratorExtensions = (p: OrchestratorExtensionParts, _opts?: { isRoot?: boolean }): Extension[] => [
   ...(p.handoverExt ? [p.handoverExt] : []), p.redactionExt, p.toolOverflowExt, p.orchestratorExt, p.codingToolsExt, p.orchestratorGuardExt,
   p.computerUseExt, p.toolSearchExt, p.contentExt, p.projectExt, p.skillExt, p.orchestratorTailExt,
   ...(p.builtinMemoryRecallExt ? [p.builtinMemoryRecallExt] : []), ...p.healthOrchestratorExts,
-  p.runHealthExt, p.mediaExt, p.voiceExt, ...(opts.isRoot ? [p.memoryServiceExt] : []),
-  p.memorySetupExt, p.historyExt, p.assistantToolsExt, p.globalSettingsExt, ...p.customizationExtensions, p.contextCompactionExt,
+  p.runHealthExt, p.mediaExt, p.voiceExt,
+  p.historyExt, p.assistantToolsExt, p.globalSettingsExt, ...p.customizationExtensions, p.contextCompactionExt,
 ];

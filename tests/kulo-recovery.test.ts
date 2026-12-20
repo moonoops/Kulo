@@ -651,7 +651,7 @@ describe("desktop recovery profiles, trust, backups, startup readiness, and mana
   it("keeps ordinary settings and managed customization reads side-effect free", async () => {
     const origExists = fs.existsSync;
     vi.spyOn(fs, "existsSync").mockImplementation((p) => (path.basename(String(p)) === ".env" ? false : origExists(p)));
-    stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "" });
+    stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "" });
     const root = td("kulo-mng-");
     const dataDir = j(root, "data");
     const fx = await createHubFixture({

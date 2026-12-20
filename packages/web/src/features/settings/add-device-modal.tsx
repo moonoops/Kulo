@@ -6,42 +6,22 @@ import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { generateClientId, usePolling } from "../../lib/async-hooks";
+import {
+  AddDeviceSshPanel, classifyLocalSshHostsForDevice, classifySshCredentialsForDevice,
+  credHostKey, formatOnboardingElapsed, localHostKey, sshOnboardingStageLabel,
+  type LocalSshTrustPrompt,
+} from "./add-device-ssh-panel";
 import { MobilePairingCloudToggles } from "./apns-push-section";
-import { buildDeviceSshAddRequest, deviceApi, deviceInvitationAddresses, errText, guardImeEnter, isIgnorableCancel, shareableInvitationOrigin, validUntil } from "./device-api";
+import { buildDeviceSshAddRequest, deviceApi, deviceInvitationAddresses, errText, isIgnorableCancel, shareableInvitationOrigin, validUntil } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
 import { MobilePairingPanel } from "./mobile-pairing-panel";
 import { TabStrip } from "./model-selection-fields";
-import { actionBtn, onSubmitForm } from "./settings-shared-utils";
+import type { SshCredentialPrefill } from "./settings-assistant-actions";
+import { actionBtn } from "./settings-shared-utils";
 
-const sshEp = (c: P.ConnectionRecordView) =>
-  c.host ? `${c.username ? `${c.username}@` : ""}${c.host}${c.port && c.port !== 22 ? `:${c.port}` : ""}` : "";
-const sshLbl = (c: P.ConnectionRecordView) => (sshEp(c) ? `${c.name} (${sshEp(c)})` : c.name);
-const isSshOk = (i: P.ConnectionRecordView) => i.status === "verified" && i.hasCredential && Boolean(i.host && i.username && i.hostFingerprint);
+export { classifySshCredentialsForDevice, formatOnboardingElapsed, sshOnboardingStageLabel };
+
 const isJobActive = (j?: P.DeviceSshOnboardingJob) => Boolean(j && (j.status === "running" || j.status === "cancelling"));
-
-export function classifySshCredentialsForDevice(connections: readonly P.ConnectionRecordView[], boundIds: ReadonlySet<string>) {
-  const all = connections.filter((i) => i.kind === "ssh");
-  const ok = (i: P.ConnectionRecordView) => isSshOk(i) && !boundIds.has(i.id);
-  return {
-    all, eligible: all.filter(ok), disabledKeys: all.filter((i) => !ok(i)).map((i) => i.id),
-    unverifiedCount: all.filter((i) => !boundIds.has(i.id) && !ok(i)).length,
-  };
-}
-const sshTag = (i: P.ConnectionRecordView, bound: ReadonlySet<string>) =>
-  bound.has(i.id) ? t("已接入", "Added") : i.status === "error" ? t("需要处理", "Needs attention") : !isSshOk(i) ? t("待验证", "Unverified") : null;
-const STAGES: Partial<Record<P.DeviceSshOnboardingStage, readonly [string, string]>> = {
-  "installing-node": ["正在安装远端 Node.js…", "Installing remote Node.js…"],
-  "opening-tunnel": ["正在建立安全隧道…", "Opening secure tunnel…"],
-  "downloading-peer": ["正在下载接入程序…", "Downloading peer runtime…"],
-  "installing-deps": ["正在安装远端运行依赖…", "Installing remote dependencies…"],
-  pairing: ["正在启动并配对设备…", "Starting and pairing device…"],
-};
-export const sshOnboardingStageLabel = (stage?: P.DeviceSshOnboardingStage) =>
-  stage && STAGES[stage] ? t(...STAGES[stage]!) : t("正在检查远端环境…", "Checking remote environment…");
-export function formatOnboardingElapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1_000));
-  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
-}
 const statusRow = (label: string, right?: ReactNode) => (
   <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted" role="status">
     <span className="inline-flex items-center gap-2"><Spinner size="sm" />{label}</span>{right}
@@ -49,12 +29,16 @@ const statusRow = (label: string, right?: ReactNode) => (
 );
 
 type ModalState = {
-  mode: string; platform: string; hubUrl: string; customAddr: boolean; name: string; connId: string; rootDir: string;
+  mode: string; platform: string; hubUrl: string; customAddr: boolean; name: string; sshKey: string; rootDir: string;
   cancelling: boolean; p2pRev: number; inv?: P.DeviceInvitation; sshDevId?: string;
   job?: P.DeviceSshOnboardingJob; mobileDevId?: string; busy?: string; error?: string;
+  localHosts: P.LocalSshConfigHost[]; localLoading: boolean; localLoaded: boolean; localError?: string;
+  trustPrompt?: LocalSshTrustPrompt; authFallbackHost?: P.LocalSshConfigHost;
 };
-const initState = (hubUrl = "", connId = ""): ModalState =>
-  ({ mode: "command", platform: "posix", hubUrl, customAddr: !hubUrl, name: "", connId, rootDir: "", cancelling: false, p2pRev: 0 });
+const initState = (hubUrl = "", sshKey = ""): ModalState => ({
+  mode: "mobile", platform: "posix", hubUrl, customAddr: !hubUrl, name: "", sshKey, rootDir: "",
+  cancelling: false, p2pRev: 0, localHosts: [], localLoading: false, localLoaded: false,
+});
 const PANEL_CLS = "m-0 pt-4 kulo-form-stack";
 const PRE_CLS = [
   "scrollbar m-0 max-h-[180px] overflow-auto p-4 font-mono text-xs text-foreground",
@@ -65,17 +49,23 @@ export function AddDeviceModal({
   open, view, pollError, connections, connectionsLoading = false, onOpenSshCredentials, onMobilePushSaved, onClose, onRefresh,
 }: {
   open: boolean; view: P.DeviceInterconnectionView; pollError?: string; connections?: P.ConnectionWorkspaceSnapshot | null;
-  connectionsLoading?: boolean; onOpenSshCredentials?: (a: "create" | "verify") => void;
+  connectionsLoading?: boolean; onOpenSshCredentials?: (a: "create" | "verify", prefill?: SshCredentialPrefill) => void;
   onMobilePushSaved?: () => void; onClose: () => void; onRefresh: () => Promise<void>;
 }) {
   useI18n();
   const [s, setS] = useState<ModalState>(() => initState());
   const [now, setNow] = useState(Date.now());
-  const r = useRef({ inv: undefined as P.DeviceInvitation | undefined, pinned: undefined as string | undefined, req: null as AbortController | null }).current;
+  const r = useRef({
+    inv: undefined as P.DeviceInvitation | undefined,
+    pinned: undefined as string | undefined,
+    req: null as AbortController | null,
+    localReq: null as AbortController | null,
+    autoTriedUrl: undefined as string | undefined,
+  }).current;
   const patch = (next: Partial<ModalState>) => setS((c) => ({ ...c, ...next }));
 
   const sshSupported = view.sshSupported !== false;
-  const mode = !sshSupported && s.mode === "ssh" ? "command" : s.mode;
+  const mode = !sshSupported && s.mode === "ssh" ? "mobile" : s.mode;
   const jobRunning = isJobActive(s.job);
   const addresses = deviceInvitationAddresses(view);
   const targetId = mode === "command" ? s.inv?.deviceId : mode === "mobile" ? s.mobileDevId : s.sshDevId;
@@ -86,18 +76,71 @@ export function AddDeviceModal({
   const origin = shareableInvitationOrigin(trimmedUrl);
   const selectedAddr = addresses.find((a) => a.url === origin);
   const addrValid = s.customAddr ? Boolean(origin) : Boolean(selectedAddr);
-  const boundIds = useMemo(() => new Set(view.devices.map((d) => d.sshConnectionId).filter((id): id is string => Boolean(id))), [view.devices]);
-  const ssh = useMemo(() => classifySshCredentialsForDevice(connections?.connections ?? [], boundIds), [connections?.connections, boundIds]);
-  const connId = !jobRunning && (!s.connId || !ssh.eligible.some((i) => i.id === s.connId)) ? (ssh.eligible[0]?.id ?? "") : s.connId;
-  const selSsh = ssh.eligible.find((i) => i.id === connId);
+
+  const boundCredIds = useMemo(() => new Set(view.devices.map((d) => d.sshConnectionId).filter((id): id is string => Boolean(id))), [view.devices]);
+  const boundAliases = useMemo(() => new Set(view.devices.map((d) => d.sshConfigHost).filter((a): a is string => Boolean(a))), [view.devices]);
+  const ssh = useMemo(() => classifySshCredentialsForDevice(connections?.connections ?? [], boundCredIds), [connections?.connections, boundCredIds]);
+  const local = useMemo(() => classifyLocalSshHostsForDevice(s.localHosts, boundAliases), [s.localHosts, boundAliases]);
+  const defaultSshKey = local.eligible[0] ? localHostKey(local.eligible[0].alias)
+    : ssh.eligible[0] ? credHostKey(ssh.eligible[0].id) : "";
+  const isSshKeyEligible = (key: string) => (
+    key.startsWith("local:") ? local.eligible.some((h) => localHostKey(h.alias) === key)
+      : key.startsWith("cred:") ? ssh.eligible.some((c) => credHostKey(c.id) === key) : false
+  );
+  const sshKey = !jobRunning && (!s.sshKey || !isSshKeyEligible(s.sshKey)) ? defaultSshKey : s.sshKey;
+  const selLocal = sshKey.startsWith("local:") ? local.eligible.find((h) => localHostKey(h.alias) === sshKey) : undefined;
+  const selCred = sshKey.startsWith("cred:") ? ssh.eligible.find((c) => credHostKey(c.id) === sshKey) : undefined;
+  const hasEligibleSsh = Boolean(selLocal || selCred);
+
   if (open && selectedAddr?.requirePinned) r.pinned = origin;
   else if (!open || r.pinned !== origin) r.pinned = undefined;
 
   const sshFailMsg = t("添加 SSH 设备失败", "Failed to add SSH device");
+  const loadLocalHosts = () => {
+    if (!sshSupported || view.canManageHub === false) return;
+    r.localReq?.abort();
+    const ctrl = (r.localReq = new AbortController());
+    patch({ localLoading: true, localError: undefined });
+    void deviceApi.listLocalSshHosts(ctrl.signal).then(({ hosts }) => {
+      if (ctrl.signal.aborted) return;
+      patch({ localHosts: hosts, localLoading: false, localLoaded: true, localError: undefined });
+    }, (err: unknown) => {
+      if (ctrl.signal.aborted) return;
+      if (err instanceof KuloApiError && (err.status === 403 || err.status === 404)) {
+        patch({ localHosts: [], localLoading: false, localLoaded: true, localError: undefined });
+        return;
+      }
+      patch({ localLoading: false, localLoaded: true, localError: errText(err, t("读取本机 ~/.ssh 配置失败", "Failed to read local ~/.ssh config")) });
+    });
+  };
+
+  const promptHostTrust = async (alias: string) => {
+    patch({ busy: "ssh-scan", error: undefined, trustPrompt: undefined, authFallbackHost: undefined });
+    const ctrl = (r.req = new AbortController());
+    try {
+      const scan = await deviceApi.scanLocalSshHost({ alias }, ctrl.signal);
+      if (r.req === ctrl && !ctrl.signal.aborted) patch({ trustPrompt: scan });
+    } catch (e) {
+      if (r.req === ctrl && !ctrl.signal.aborted) patch({ error: errText(e, t("未能读取服务器指纹", "Failed to scan server fingerprint")) });
+    } finally {
+      if (r.req === ctrl) {
+        r.req = null;
+        if (!ctrl.signal.aborted) patch({ busy: undefined });
+      }
+    }
+  };
+
   const applyJob = (job: P.DeviceSshOnboardingJob, refreshOnEnd = true) => {
     if (isJobActive(job)) return patch({ job });
+    if (job.status === "failed" && job.sshConfigHost && job.errorCode === "connection_host_untrusted") {
+      patch({ job: undefined, cancelling: false, error: undefined });
+      void promptHostTrust(job.sshConfigHost);
+      return;
+    }
+    const authHost = job.status === "failed" && job.sshConfigHost && job.errorCode === "connection_auth_failed"
+      ? s.localHosts.find((h) => h.alias === job.sshConfigHost) : undefined;
     patch({
-      job: undefined, cancelling: false,
+      job: undefined, cancelling: false, authFallbackHost: authHost,
       ...(job.status === "succeeded" && { sshDevId: job.deviceId ?? job.device?.id }),
       ...(job.status === "failed" && { error: job.error ?? sshFailMsg }),
     });
@@ -106,20 +149,33 @@ export function AddDeviceModal({
 
   useEffect(() => {
     if (!open) return;
-    setS(initState(addresses[0]?.url ?? "", ssh.eligible[0]?.id ?? ""));
+    r.autoTriedUrl = undefined;
+    setS(initState(addresses[0]?.url ?? ""));
     setNow(Date.now());
     if (!sshSupported || view.canManageHub === false) return;
     const ctrl = new AbortController();
     void deviceApi.listSshJobs(ctrl.signal).then(({ jobs }) => {
       const run = !ctrl.signal.aborted && jobs.find(isJobActive);
-      if (run) patch({ job: run, connId: run.connectionId, mode: "ssh" });
+      if (run) {
+        const key = run.connectionId ? credHostKey(run.connectionId) : run.sshConfigHost ? localHostKey(run.sshConfigHost) : "";
+        patch({ job: run, sshKey: key, mode: "ssh" });
+      }
     }, (err: unknown) => {
       if (!ctrl.signal.aborted && !(err instanceof KuloApiError && (err.status === 403 || err.status === 404))) {
         console.warn("[AddDeviceModal] failed to inspect active SSH jobs:", err);
       }
     });
-    return () => ctrl.abort();
+    return () => {
+      ctrl.abort();
+      r.localReq?.abort();
+    };
   }, [open]);
+
+  useEffect(() => {
+    if (!open || mode !== "ssh" || s.localLoaded || s.localLoading || !sshSupported || view.canManageHub === false) return;
+    loadLocalHosts();
+  }, [open, mode, s.localLoaded, s.localLoading, sshSupported, view.canManageHub]);
+
   usePolling(() => setNow(Date.now()), 1_000, { enabled: open && (Boolean(s.inv && !connected) || jobRunning), pauseWhenHidden: false });
   usePolling(async () => {
     if (!s.job) return;
@@ -131,6 +187,7 @@ export function AddDeviceModal({
       }
     }
   }, 1_200, { enabled: open && jobRunning, pauseWhenHidden: false });
+
   const revokeInvite = async (quiet = false) => {
     const cur = r.inv;
     if (!cur) return;
@@ -145,14 +202,18 @@ export function AddDeviceModal({
   };
   useEffect(() => () => {
     r.req?.abort();
+    r.localReq?.abort();
     void revokeInvite(true);
   }, []);
+
   const close = async () => {
     if (s.busy) return;
     patch({ busy: "close" });
     await revokeInvite(true);
     r.req?.abort();
     r.req = null;
+    r.localReq?.abort();
+    r.localReq = null;
     patch({ busy: undefined });
     onClose();
     void onRefresh();
@@ -170,14 +231,19 @@ export function AddDeviceModal({
       }
     }
   };
-  const generate = () => {
+  const generate = (overrideUrl?: string) => {
     if (s.busy) return;
-    if (!addrValid) return patch({ error: t("请选择或输入其他设备可访问的 HTTP 或 HTTPS 地址。", "Select or enter an HTTP or HTTPS URL reachable by other devices.") });
-    const pin = selectedAddr?.requirePinned || (origin !== undefined && r.pinned === origin);
+    const url = (overrideUrl ?? s.hubUrl).trim();
+    const effOrigin = shareableInvitationOrigin(url);
+    const effAddr = addresses.find((a) => a.url === effOrigin);
+    const valid = s.customAddr ? Boolean(effOrigin) : Boolean(effAddr);
+    if (!valid) return patch({ error: t("请选择或输入其他设备可访问的 HTTP 或 HTTPS 地址。", "Select or enter an HTTP or HTTPS URL reachable by other devices.") });
+    const pin = effAddr?.requirePinned || (effOrigin !== undefined && r.pinned === effOrigin);
+    r.autoTriedUrl = url;
     void runReq("invite", t("生成接入命令失败", "Failed to generate connection command"), async (ctrl) => {
       await revokeInvite();
       patch({ inv: undefined });
-      const next = await deviceApi.invite(trimmedUrl, s.name.trim() || undefined, ctrl.signal, pin ? { requirePinned: true } : undefined);
+      const next = await deviceApi.invite(url, s.name.trim() || undefined, ctrl.signal, pin ? { requirePinned: true } : undefined);
       if (ctrl.signal.aborted) return;
       r.inv = next;
       if (pin && !next.joinInstruction) {
@@ -189,14 +255,37 @@ export function AddDeviceModal({
       await onRefresh();
     });
   };
-  const addSsh = () => {
-    if (jobRunning || !selSsh) return;
+
+  useEffect(() => {
+    if (!open || mode !== "command" || s.customAddr || !addrValid || s.inv || s.busy || s.error) return;
+    if (r.autoTriedUrl === trimmedUrl) return;
+    generate(trimmedUrl);
+  }, [open, mode, s.customAddr, addrValid, trimmedUrl, s.inv, s.busy, s.error]);
+
+  const startSshTarget = (targetSel: { connectionId?: string; sshConfigHost?: string }) => {
     setNow(Date.now());
+    patch({ authFallbackHost: undefined, trustPrompt: undefined });
     void runReq("ssh-start", sshFailMsg, async (ctrl) => {
-      const req = buildDeviceSshAddRequest({ connectionId: selSsh.id, name: s.name, rootDir: s.rootDir });
+      const req = buildDeviceSshAddRequest({ ...targetSel, name: s.name, rootDir: s.rootDir });
       const { job } = await deviceApi.startSshJob({ ...req, commandId: generateClientId("web") }, ctrl.signal);
       if (r.req === ctrl && !ctrl.signal.aborted) await applyJob(job, false);
     });
+  };
+  const addSsh = () => {
+    if (jobRunning || !hasEligibleSsh) return;
+    startSshTarget(selLocal ? { sshConfigHost: selLocal.alias } : { connectionId: selCred!.id });
+  };
+  const trustAndRetry = async () => {
+    const tp = s.trustPrompt;
+    if (!tp || tp.trusting) return;
+    patch({ trustPrompt: { ...tp, trusting: true }, error: undefined });
+    try {
+      await deviceApi.trustLocalSshHost({ alias: tp.alias, fingerprint: tp.fingerprint });
+      patch({ trustPrompt: undefined });
+      startSshTarget({ sshConfigHost: tp.alias });
+    } catch (e) {
+      patch({ trustPrompt: { ...tp, trusting: false }, error: errText(e, t("信任服务器指纹失败", "Failed to trust server fingerprint")) });
+    }
   };
   const cancelJob = async () => {
     if (!s.job || s.cancelling) return;
@@ -208,39 +297,61 @@ export function AddDeviceModal({
     patch({ error: undefined });
     void copyDeviceText(value).then(() => toast.success(t("已复制", "Copied")), (e) => patch({ error: errText(e, t("复制失败", "Failed to copy")) }));
   };
+  const switchTab = (next: string) => {
+    if (next === mode) return;
+    if (mode === "command" && r.inv && !connected) {
+      r.autoTriedUrl = undefined;
+      void revokeInvite(true);
+    }
+    patch({ mode: next, inv: mode === "command" ? undefined : s.inv, error: undefined, trustPrompt: undefined, authFallbackHost: undefined });
+  };
 
   const busy = Boolean(s.busy), offerPin = s.inv ? Boolean(s.inv.joinInstruction) : Boolean(selectedAddr?.requirePinned);
   const format = s.platform === "kulo" && !offerPin ? "posix" : s.platform;
   const command = format === "kulo" ? s.inv?.joinInstruction : format === "windows" ? s.inv?.windowsCommand : s.inv?.command;
   const waiting = Boolean(targetId) && !connected && !expired && !target?.error;
-  const fieldsDis = Boolean(s.busy || s.inv || s.sshDevId), sshLocked = busy || jobRunning || Boolean(s.sshDevId);
+  const sshLocked = busy || jobRunning || Boolean(s.sshDevId);
   const sshCancelling = s.cancelling || s.job?.status === "cancelling";
   const formatOpts = [
     { value: "posix", label: "macOS / Linux" },
     { value: "windows", label: "Windows PowerShell" },
     ...(offerPin ? [{ value: "kulo", label: t("已安装 Kulo", "Kulo installed") }] : []),
   ];
-  const ff = (
-    k: "hubUrl" | "name" | "rootDir", label: string, isDisabled: boolean,
-    extra?: { placeholder?: string; maxLength?: number; spellCheck?: boolean; isInvalid?: boolean; errorMessage?: string },
-  ) => <FormField label={label} value={s[k]} isDisabled={isDisabled} onChange={(v) => patch({ [k]: v, error: undefined })} {...extra} />;
-  const credBtns = (variant?: "secondary", verifyFirst = false) => {
-    if (!onOpenSshCredentials) return null;
-    const go = (a: "create" | "verify") => { if (!s.busy) void close().then(() => onOpenSshCredentials(a)); };
-    const dis = busy || jobRunning;
-    const vBtn = ssh.unverifiedCount > 0 && actionBtn(t("前往验证", "Verify credentials"), () => go("verify"), { variant, isDisabled: dis });
-    const cBtn = actionBtn(<><KuloIcon name="add" size={14} />{t("添加 SSH 凭据", "Add SSH credential")}</>, () => go("create"), { variant, isDisabled: dis });
-    return <div className="flex flex-wrap items-center gap-2">{verifyFirst ? vBtn : cBtn}{verifyFirst ? cBtn : vBtn}</div>;
-  };
+  const openCredentials = onOpenSshCredentials
+    ? (action: "create" | "verify", prefill?: SshCredentialPrefill) => {
+      if (!s.busy) void close().then(() => onOpenSshCredentials(action, prefill));
+    }
+    : undefined;
   const tabs = [
+    { id: "mobile", label: t("手机扫码", "Scan with phone"), disabled: sshLocked },
+    ...(sshSupported ? [{ id: "ssh", label: t("SSH 连接", "SSH connection"), disabled: busy }] : []),
     { id: "command", label: t("运行命令", "Run command"), disabled: sshLocked },
-    { id: "mobile", label: t("手机扫码", "Scan with phone"), disabled: sshLocked || Boolean(s.inv) },
-    ...(sshSupported ? [{ id: "ssh", label: t("SSH 连接", "SSH connection"), disabled: busy || Boolean(s.inv) }] : []),
   ];
   const badUrl = Boolean(s.hubUrl) && !addrValid;
   const errAlert = (title: ReactNode, action?: ReactNode) => <StatusAlert status="danger" className="mt-4 break-words" title={title} action={action} />;
-  const emptySsh = ssh.all.length === 0 ? t("尚未添加 SSH 凭据", "No SSH credentials added")
-    : ssh.unverifiedCount > 0 ? t("暂无已验证的 SSH 凭据", "No verified SSH credentials") : t("已有 SSH 凭据均已接入", "All SSH credentials are already added");
+  const urlSelect = !s.customAddr ? (
+    <SelectField
+      label={t("主机地址", "Host URL")} value={addrValid ? s.hubUrl : null} placeholder={t("选择主机地址", "Select a host URL")} isDisabled={busy}
+      options={[...addresses.map(({ url, label }) => ({ value: url, label })), { value: "custom", label: t("自定义地址", "Custom URL") }]}
+      onChange={(v) => {
+        if (v === "custom") {
+          r.autoTriedUrl = undefined;
+          void revokeInvite(true);
+          patch({ customAddr: true, hubUrl: "", inv: undefined, error: undefined });
+        } else {
+          r.autoTriedUrl = undefined;
+          patch({ hubUrl: v, inv: undefined, error: undefined });
+        }
+      }}
+    />
+  ) : (
+    <FormField
+      label={t("主机地址", "Host URL")} value={s.hubUrl} isDisabled={busy}
+      isInvalid={badUrl} placeholder="http://192.168.1.10:7788" spellCheck={false}
+      errorMessage={badUrl ? t("请使用其他设备可访问的 HTTP 或 HTTPS 地址", "Use an HTTP or HTTPS URL reachable by other devices") : undefined}
+      onChange={(v) => patch({ hubUrl: v, error: undefined })}
+    />
+  );
 
   return (
     <AppModal
@@ -258,12 +369,12 @@ export function AddDeviceModal({
               <Button variant="primary" isDisabled={busy} onPress={() => command && copy(command)}><KuloIcon name="copy" size={16} />{t("复制命令", "Copy command")}</Button>
             </>
           ) : (
-            <Button variant="primary" isPending={s.busy === "invite"} isDisabled={busy || !addrValid} onPress={generate}>
+            <Button variant="primary" isPending={s.busy === "invite"} isDisabled={busy || !addrValid} onPress={() => generate()}>
               {expired ? t("重新生成", "Regenerate") : t("生成接入命令", "Generate connection command")}
             </Button>
           ))}
-          {!connected && sshSupported && mode === "ssh" && !s.sshDevId && ssh.eligible.length > 0 && (
-            <Button type="submit" form="kulo-device-ssh" variant="primary" isPending={s.busy === "ssh-start" || jobRunning} isDisabled={busy || jobRunning || !selSsh}>
+          {!connected && sshSupported && mode === "ssh" && !s.sshDevId && !s.trustPrompt && hasEligibleSsh && (
+            <Button type="submit" form="kulo-device-ssh" variant="primary" isPending={s.busy === "ssh-start" || jobRunning} isDisabled={busy || jobRunning}>
               {t("添加设备", "Add device")}
             </Button>
           )}
@@ -273,45 +384,12 @@ export function AddDeviceModal({
       {connected ? <StatusAlert status="success" title={`${target?.name ?? ""} ${t(" 已连接", " Connected")}`} /> : (
         <TabStrip
           rootClass="w-full min-w-0 gap-0" ariaLabel={t("设备接入方式", "Device connection method")}
-          selectedKey={mode} items={tabs} onChange={(next) => patch({ mode: next, error: undefined })}
+          selectedKey={mode} items={tabs} onChange={switchTab}
           beforePanels={(s.error || pollError) && errAlert(
             s.error ?? pollError,
             !s.error && <Button variant="tertiary" size="sm" onPress={() => void onRefresh()}>{t("刷新", "Refresh")}</Button>,
           )}
         >
-          <Tabs.Panel id="command" className={PANEL_CLS}>
-            <div className="kulo-form-grid">
-              {!s.customAddr ? (
-                <SelectField
-                  label={t("主机地址", "Host URL")} value={addrValid ? s.hubUrl : null} placeholder={t("选择主机地址", "Select a host URL")} isDisabled={fieldsDis}
-                  options={[...addresses.map(({ url, label }) => ({ value: url, label })), { value: "custom", label: t("自定义地址", "Custom URL") }]}
-                  onChange={(v) => patch(v === "custom" ? { customAddr: true, hubUrl: "", error: undefined } : { hubUrl: v, error: undefined })}
-                />
-              ) : ff("hubUrl", t("主机地址", "Host URL"), fieldsDis, {
-                isInvalid: badUrl, placeholder: "http://192.168.1.10:7788", spellCheck: false,
-                errorMessage: badUrl ? t("请使用其他设备可访问的 HTTP 或 HTTPS 地址", "Use an HTTP or HTTPS URL reachable by other devices") : undefined,
-              })}
-              <SelectField
-                label={offerPin ? t("命令格式", "Command format") : t("目标系统", "Target system")}
-                value={format} isDisabled={busy} options={formatOpts} onChange={(platform) => patch({ platform })}
-              />
-            </div>
-            <FoldSection title={t("更多选项", "More options")}>
-              {ff("name", t("设备名称", "Device name"), fieldsDis, { maxLength: 100, placeholder: t("自动识别", "Detect automatically") })}
-            </FoldSection>
-            {s.inv && (
-              <div className="min-w-0 overflow-hidden rounded-[14px] border border-border bg-surface-secondary">
-                <div className="flex min-h-11 items-center justify-between gap-3 border-b border-separator py-1 pr-2 pl-4 text-xs text-muted">
-                  <span>{t("接入命令", "Connection command")}</span>
-                  {!expired && actionBtn(<><KuloIcon name="refresh" size={14} />{t("重新生成", "Regenerate")}</>, generate, { isDisabled: busy, isPending: s.busy === "invite" })}
-                </div>
-                <pre className={PRE_CLS} tabIndex={0} aria-label={t("设备接入命令", "Device connection command")}>{command}</pre>
-              </div>
-            )}
-            {expired && <StatusAlert status="warning" title={t("接入命令已过期", "Connection command expired")} />}
-            {waiting && !pollError && statusRow(t("等待设备接入", "Waiting for device"), s.inv && <span className="text-xs tabular-nums">{validUntil(s.inv.expiresAt)}</span>)}
-          </Tabs.Panel>
-
           <Tabs.Panel id="mobile" className={PANEL_CLS}>
             {open && mode === "mobile" && (
               <MobilePairingPanel view={view} onInvitation={(mobileDevId) => patch({ mobileDevId })} onRefresh={onRefresh} refreshTrigger={s.p2pRev} />
@@ -327,42 +405,56 @@ export function AddDeviceModal({
 
           {sshSupported && (
             <Tabs.Panel id="ssh" className={PANEL_CLS}>
-              {connectionsLoading && !connections ? statusRow(t("正在读取 SSH 凭据…", "Loading SSH credentials…"))
-                : Boolean(connections && !connections.vault.available) ? (
-                  <StatusAlert status="warning" title={t("本地凭据库不可用", "Local credential vault unavailable")} />
-                ) : ssh.eligible.length > 0 ? (
-                  <form id="kulo-device-ssh" className="kulo-form-stack" onSubmit={onSubmitForm(addSsh)} onKeyDown={guardImeEnter}>
-                    <SelectField
-                      label={t("SSH 凭据", "SSH credential")} value={connId || null} isRequired isDisabled={sshLocked} disabledKeys={ssh.disabledKeys}
-                      valueText={selSsh ? sshLbl(selSsh) : t("选择已验证的 SSH 凭据", "Select a verified SSH credential")}
-                      options={ssh.all.map((i) => ({
-                        value: i.id, label: i.name, textValue: sshLbl(i),
-                        description: [sshEp(i), sshTag(i, boundIds)].filter(Boolean).join(" · ") || undefined,
-                      }))}
-                      onChange={(v) => patch({ connId: v, error: undefined })}
-                    />
-                    {!s.sshDevId && credBtns()}
-                    <FoldSection title={t("更多选项", "More options")}>
-                      {ff("rootDir", t("工作目录", "Working directory"), sshLocked, { placeholder: t("使用默认目录", "Use default directory"), spellCheck: false })}
-                      {ff("name", t("设备名称", "Device name"), sshLocked, { maxLength: 100, placeholder: selSsh?.name ?? t("自动识别", "Detect automatically") })}
-                    </FoldSection>
-                  </form>
-                ) : (
-                  <div className="flex flex-col items-start gap-3 rounded-[14px] border border-border bg-surface-secondary p-4">
-                    <span className="text-sm font-medium text-foreground">{emptySsh}</span>
-                    {credBtns("secondary", true)}
-                  </div>
-                )}
-              {jobRunning && s.job && statusRow(
-                s.job.status === "cancelling" ? t("正在取消安装…", "Cancelling setup…") : sshOnboardingStageLabel(s.job.stage),
-                <div className="flex items-center gap-2">
-                  <span className="text-xs tabular-nums" aria-hidden="true">{formatOnboardingElapsed(now - s.job.startedAt)}</span>
-                  {actionBtn(t("取消安装", "Cancel"), () => void cancelJob(), { isPending: sshCancelling, isDisabled: sshCancelling })}
-                </div>,
-              )}
-              {waiting && !pollError && statusRow(t("等待设备上线", "Waiting for device to come online"))}
+              <AddDeviceSshPanel
+                localHosts={s.localHosts} localLoading={s.localLoading} localError={s.localError} onRefreshLocal={loadLocalHosts}
+                connections={connections} connectionsLoading={connectionsLoading}
+                boundCredIds={boundCredIds} boundAliases={boundAliases}
+                selectedKey={sshKey} onSelectKey={(key) => patch({ sshKey: key, error: undefined, authFallbackHost: undefined })}
+                name={s.name} rootDir={s.rootDir} onChangeField={(k, v) => patch({ [k]: v, error: undefined })}
+                locked={sshLocked} busy={busy} jobRunning={jobRunning} job={s.job} now={now}
+                cancelling={sshCancelling} onCancelJob={() => void cancelJob()} waiting={waiting} pollError={pollError}
+                sshDevId={s.sshDevId} trustPrompt={s.trustPrompt}
+                onTrustAndRetry={() => void trustAndRetry()} onDismissTrust={() => patch({ trustPrompt: undefined })}
+                authFallbackHost={s.authFallbackHost} onOpenCredentials={openCredentials} onSubmit={addSsh}
+              />
             </Tabs.Panel>
           )}
+
+          <Tabs.Panel id="command" className={PANEL_CLS}>
+            {s.customAddr ? (
+              <div className="kulo-form-grid">
+                {urlSelect}
+                <SelectField
+                  label={offerPin ? t("命令格式", "Command format") : t("目标系统", "Target system")}
+                  value={format} isDisabled={busy} options={formatOpts} onChange={(platform) => patch({ platform })}
+                />
+              </div>
+            ) : (
+              <SelectField
+                label={offerPin ? t("命令格式", "Command format") : t("目标系统", "Target system")}
+                value={format} isDisabled={busy} options={formatOpts} onChange={(platform) => patch({ platform })}
+              />
+            )}
+            {s.busy === "invite" && !s.inv && statusRow(t("正在生成接入命令…", "Generating connection command…"))}
+            {s.inv && (
+              <div className="min-w-0 overflow-hidden rounded-[14px] border border-border bg-surface-secondary">
+                <div className="flex min-h-11 items-center justify-between gap-3 border-b border-separator py-1 pr-2 pl-4 text-xs text-muted">
+                  <span className="truncate">{trimmedUrl || t("接入命令", "Connection command")}</span>
+                  {!expired && actionBtn(<><KuloIcon name="refresh" size={14} />{t("重新生成", "Regenerate")}</>, () => generate(), { isDisabled: busy, isPending: s.busy === "invite" })}
+                </div>
+                <pre className={PRE_CLS} tabIndex={0} aria-label={t("设备接入命令", "Device connection command")}>{command}</pre>
+              </div>
+            )}
+            {expired && <StatusAlert status="warning" title={t("接入命令已过期", "Connection command expired")} />}
+            {waiting && !pollError && statusRow(t("等待设备接入", "Waiting for device"), s.inv && <span className="text-xs tabular-nums">{validUntil(s.inv.expiresAt)}</span>)}
+            <FoldSection title={t("更多选项", "More options")}>
+              {!s.customAddr && urlSelect}
+              <FormField
+                label={t("设备名称", "Device name")} value={s.name} isDisabled={busy} maxLength={100}
+                placeholder={t("自动识别", "Detect automatically")} onChange={(v) => patch({ name: v, error: undefined })}
+              />
+            </FoldSection>
+          </Tabs.Panel>
           {target?.error && errAlert(target.error)}
         </TabStrip>
       )}

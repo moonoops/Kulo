@@ -32,6 +32,13 @@ export {
   prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture,
 } from "./main-brain-acp-host.js";
 export {
+  connectPi, detectPiAuthenticated, extractPiModelEfforts, mapPiAvailableModels,
+  normalizePiThinkingLevel, parsePiModelRef, PI_CAPABILITY_HINTS,
+} from "./external-agent-pi.js";
+export {
+  diagnosePiFailure, isValidPiSessionId, piIsolatedRunsDirPath, piSessionsDirPath, preparePiRunDir,
+} from "./pi-isolation.js";
+export {
   formatAcpTransportError, OPENCLAW_GATEWAY_ERROR, resolveWarmAcpArgs, WarmSessionPool,
   type WarmPoolKey, type WarmSessionPoolOptions,
 } from "./warm-session-pool.js";

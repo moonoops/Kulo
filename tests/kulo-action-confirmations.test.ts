@@ -13,7 +13,7 @@ import { buildHostMaintenanceSandboxProfile as hostProf } from "../packages/env/
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   ActionConfirmationsDoc, KuloActionConfirmations, buildCustomizationConfirmCard, buildExternalPermissionCard,
-  buildHostActionConfirmCard, buildMemoryServiceConfirmCard, buildStagedApplyConfirmCard, buildTicketDecisionCard,
+  buildHostActionConfirmCard, buildStagedApplyConfirmCard, buildTicketDecisionCard,
   customizationValidateFingerprint, effectiveConfirmationEffect, ticketDecisionFingerprint,
   type PendingActionConfirmation as PendingConf,
 } from "../packages/hub/src/action-confirmations.js";
@@ -23,9 +23,7 @@ import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { isHomeAssistantPreDispatchError } from "../packages/hub/src/connectors/home-assistant.js";
 import { DeliveryReceiptDoc, clientDeliveryIntent, deliveryReceiptKey } from "../packages/hub/src/delivery-receipts.js";
 import { resolveHostActionTargetEnv as resolveTarget } from "../packages/hub/src/env-routing-policy.js";
-import { HindsightLocalService } from "../packages/hub/src/hindsight-service.js";
 import { executeApprovedHostAction as execApproved } from "../packages/hub/src/hub-host-actions.js";
-import { MemoryServiceDoc } from "../packages/hub/src/memory-service.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { injectEventToolsInTx } from "../packages/hub/src/tool-surface.js";
 import { KuloUiCards } from "../packages/hub/src/ui-cards.js";
@@ -53,7 +51,6 @@ const APP = "packages/web/src/App.tsx";
 const WF = ".github/workflows";
 const UI_ACT = "kulo.ui.action";
 const APPLY_T = "kulo_apply_staged_changes";
-const MEM_RD = "kulo_memory_service_read";
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
 const failCode = (p: Promise<unknown>, code: string, extra: Record<string, unknown> = {}) =>
@@ -78,8 +75,7 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
       [buildCustomizationConfirmCard("spacing", [APP]), defIds],
       [buildExternalPermissionCard("Run test?", [{ id: "allow-once", label: "Allow" }, { id: "deny", label: "Deny" }], "ext"), ["allow-once", "deny", "manual"]],
       [buildStagedApplyConfirmCard({ ticketId: "T-0001", sensitivePaths: [`${WF}/ci.yml`], conflictFiles: ["src/index.ts"], allowConflicts: true }), defIds],
-      [buildMemoryServiceConfirmCard({ operation: "uninstall", title: "Uninstall", deviceName: "Mac", changes: ["del"] }), defIds],
-      [buildHostActionConfirmCard({ envName: "Mac", summary: "Uninstall", commands: ["brew uninstall hindsight", "rm -rf ~/.hindsight"], cwd: "/Users/d", reason: "Deletes data" }), defIds],
+      [buildHostActionConfirmCard({ envName: "Mac", summary: "Uninstall", commands: ["brew uninstall demo-pkg", "rm -rf ~/.demo-pkg"], cwd: "/Users/d", reason: "Deletes data" }), defIds],
     ] as const) {
       expect(() => validateUiCardInput(built.input)).not.toThrow();
       eq(built.logicalIds, ids);
@@ -169,17 +165,8 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     eq(fs.readFileSync(relPath, "utf8"), "name: ReleaseCI\n");
   });
 
-  it("handles external permissions, customization validate & Hindsight uninstall/disable", async () => {
-    const st = { ext: "direct" as "direct" | "ask_user" | "chat_settle", customAsk: false, mem: "uninstall" as "uninstall" | "disable", step: 0, last: "", installed: true };
-    const hsBase = { platform: "darwin" as const, deviceName: "Macmini.local" };
-    vi.spyOn(HindsightLocalService.prototype, "inspect").mockImplementation(async () => ({
-      ...hsBase, installed: st.installed, running: st.installed,
-      ...(st.installed ? { endpoint: "http://127.0.0.1:18888", phase: "running" } : { phase: "absent" }),
-    }));
-    const unSpy = vi.spyOn(HindsightLocalService.prototype, "uninstall").mockImplementation(async () => {
-      st.installed = false;
-      return { ...hsBase, installed: false, running: false, phase: "absent" };
-    });
+  it("handles external permissions & customization validate", async () => {
+    const st = { ext: "direct" as "direct" | "ask_user" | "chat_settle", customAsk: false, last: "" };
     const fx = await createHubFixture({
       enableLocalEnv: true,
       config: { customization: { dataDir: useTempDir("kulo-cd-"), sourceRoot: useTempDir("kulo-cs-"), nodePath: process.execPath } },
@@ -188,12 +175,6 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
         const last = c.messages.at(-1);
         if (last?.role === "toolResult") {
           st.last = toolResultText(last);
-          if (last.toolName === "kulo_settings_read") return toolTurn(MEM_RD, {});
-          if (last.toolName === MEM_RD) {
-            return toolTurn("kulo_memory_service_prepare", st.mem === "uninstall"
-              ? { operation: "uninstall", config: JSON.stringify({ deleteData: true }) } : { operation: "disable" });
-          }
-          if (last.toolName === "tool_search") return toolTurn("kulo_settings_read", { section: "identity" });
           return st.last.includes(AWAIT) ? "confirm" : "[COORDINATOR_OK]";
         }
         if (user.includes("ext") || user.includes("deny")) {
@@ -202,13 +183,7 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
               : { permission_id: "perm-2", mode: "decide", choice_id: "deny" };
           return toolTurn("kulo_external_permission", { ticket_id: "T-EXT1", run_epoch: 1, ...permArgs });
         }
-        if (user.includes("custom")) {
-          return toolTurn("kulo_customization", { action: "validate", request: JSON.stringify(st.customAsk ? { session_id: "cs-1", ask_user: true } : { session_id: "cs-1" }) });
-        }
-        st.step += 1;
-        if (st.mem === "uninstall" && st.step === 1) return toolTurn("tool_search", { query: "读取设置 identity 长期记忆", limit: 3 });
-        if (st.mem === "uninstall" && st.step === 2) return toolTurn("kulo_settings_read", { section: "identity" });
-        return toolTurn(MEM_RD, {});
+        return toolTurn("kulo_customization", { action: "validate", request: JSON.stringify(st.customAsk ? { session_id: "cs-1", ask_user: true } : { session_id: "cs-1" }) });
       },
     });
     const h = fx.hub;
@@ -257,14 +232,6 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     st.customAsk = true;
     await sendAndWait(h, "custom ask");
     eq([valSpy.mock.calls.length, st.last.includes(AWAIT)], [1, true]);
-
-    await sendAndWait(h, "uninstall");
-    await waitFor(() => unSpy.mock.calls.length === 1 && !st.installed, 6_000);
-    const mDoc = await h.harness.snapshot(MemoryServiceDoc, ctx);
-    eq([unSpy.mock.calls[0]?.[0]?.deleteData, Object.values(mDoc?.jobs ?? {}).some((j) => j.view.operation === "uninstall" && j.view.status === "succeeded")], [true, true]);
-    st.mem = "disable";
-    await sendAndWait(h, "disable");
-    expect(st.last).toContain('"status":"disabled"');
   });
 
   it("enforces coordinator-first blocked judgment, kulo_ticket_ask_user, atomic stop & P0-1/2/4", async () => {
@@ -552,9 +519,9 @@ describe("Worker sandbox & HostActionService", () => {
     const list = defPriv(home);
     expect(list).not.toContain(j(home, ".config"));
     for (const rel of [".config/gh", ".config/gcloud", ".config/anthropic", ".ssh", ".aws"]) expect(list).toContain(j(home, rel));
-    expect(() => checkCmds(["brew uninstall hindsight"])).not.toThrow();
+    expect(() => checkCmds(["brew uninstall demo-pkg"])).not.toThrow();
     for (const [cmd, pat] of [
-      ["sudo brew uninstall hindsight", /sudo/], ["echo hi && doas rm -rf /tmp/x", /sudo/],
+      ["sudo brew uninstall demo-pkg", /sudo/], ["echo hi && doas rm -rf /tmp/x", /sudo/],
       ["osascript -e 'do shell script \"id\" with administrator privileges'", /sudo/],
       ["rm -rf /", /高危/], ["mkfs.ext4 /dev/sda1", /高危/],
     ] as const) expect(() => checkCmds([cmd])).toThrow(pat);
@@ -590,7 +557,7 @@ describe("Worker sandbox & HostActionService", () => {
   });
 
   it.skipIf(process.platform !== "darwin")("runs Seatbelt maintenance denying secrets & renames", async () => {
-    stubEnv({ KULO_AUTH_TOKEN: "hub-leak", KULO_HINDSIGHT_ROUTER_API_KEY: "rt-leak", SSH_AUTH_SOCK: "/tmp/s.sock" });
+    stubEnv({ KULO_AUTH_TOKEN: "hub-leak", KULO_API_KEY: "rt-leak", SSH_AUTH_SOCK: "/tmp/s.sock" });
     const root = useTempDir();
     const [tgt, sec] = [j(root, "inst"), j(root, "priv")];
     writeTree(root, { "inst/old.txt": "del", "priv/credentials.json": "top-secret" });

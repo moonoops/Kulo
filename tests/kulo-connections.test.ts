@@ -89,11 +89,11 @@ const noDiskLeak = (dir: string, secs: string[]) => {
   for (const buf of scanFiles(dir)) for (const s of secs) eq(buf.includes(Buffer.from(s)), false);
 };
 
+const REAL_EXISTS_SYNC = fs.existsSync;
 function isolateEnv() {
-  const exists = fs.existsSync;
-  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
+  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : REAL_EXISTS_SYNC(f)));
   registerCleanup(() => vi.restoreAllMocks());
-  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "" });
+  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "" });
 }
 
 describe("local connection vault", () => {
@@ -249,7 +249,7 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
     eq((await rbf.vGet(o1.id))?.apiKey, "synthetic-test-api-secret");
     const sf = connFx();
     for (const [k, v] of [
-      ["durable-secret:t", { value: "s-set" }], ["memory-service:t", { apiKey: "s-mem", origin: "https://mem.test" }],
+      ["durable-secret:t", { value: "s-set" }], ["service:t", { apiKey: "s-mem", origin: "https://mem.test" }],
       ["media:t", { key: "s-med", model: "m-mod" }],
       ["legacy-provider-backup:t", { format: "legacy-provider-temp-v1", name: "cred.tmp", chunks: '["c1"]', digest: "f".repeat(64) }],
     ] as Array<[string, StrMap]>) await sf.vault.set(k, v);

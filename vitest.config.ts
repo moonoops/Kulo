@@ -15,6 +15,7 @@ export default defineConfig({
       { find: "@kulo/protocol", replacement: path.join(rootDir, "packages/protocol/src/index.ts") },
       { find: "@kulo/push-relay", replacement: path.join(rootDir, "packages/push-relay/src/index.ts") },
       { find: "@kulo/p2p-signal", replacement: path.join(rootDir, "packages/p2p-signal/src/index.ts") },
+      { find: "@kulo/bridge-relay", replacement: path.join(rootDir, "packages/bridge-relay/src/index.ts") },
       { find: "@kulo/recovery", replacement: path.join(rootDir, "packages/recovery/src/index.ts") },
       { find: "@kulo/env", replacement: path.join(rootDir, "packages/env/src/index.ts") },
       { find: "@kulo/hub", replacement: path.join(rootDir, "packages/hub/src/index.ts") },

@@ -11,8 +11,8 @@ const HARD_REDLINE_CMD_RE = new RegExp([
 ].join("|"), "i");
 
 const HARD_SENSITIVE_PATH_RE = new RegExp([
-  String.raw`(?:~|\/Users\/[^/\s"'` + "`" + String.raw`]+|\/home\/[^/\s"'` + "`" + String.raw`]+|\$\{?HOME\}?)\/\.(?:ssh|aws|gnupg|hermes|openclaw|kube|docker|netrc|zshrc|bashrc|bash_profile|profile|zprofile)\b`,
-  String.raw`(?:^|[\s"'=:/])(?:\.ssh|\.aws|\.gnupg|\.hermes|\.openclaw|\.kulo-state|\.secure|Keychains|LaunchAgents|LaunchDaemons|credentials\.json|id_rsa|id_ed25519|authorized_keys)(?:[\s"'/:]|$)`,
+  String.raw`(?:~|\/Users\/[^/\s"'` + "`" + String.raw`]+|\/home\/[^/\s"'` + "`" + String.raw`]+|\$\{?HOME\}?)\/\.(?:ssh|aws|gnupg|hermes|openclaw|pi|kube|docker|netrc|zshrc|bashrc|bash_profile|profile|zprofile)\b`,
+  String.raw`(?:^|[\s"'=:/])(?:\.ssh|\.aws|\.gnupg|\.hermes|\.openclaw|\.pi|\.kulo-state|\.secure|Keychains|LaunchAgents|LaunchDaemons|credentials\.json|id_rsa|id_ed25519|authorized_keys)(?:[\s"'/:]|$)`,
   String.raw`(?:^|[\s"'=])\/etc\/(?:passwd|shadow|sudoers|hosts|ssh)\b`,
 ].join("|"), "i");
 

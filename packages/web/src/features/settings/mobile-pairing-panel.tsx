@@ -8,7 +8,7 @@ import { StatusAlert } from "../../components/ui-primitives";
 import { KuloIcon } from "../../kulo-icon";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { usePolling } from "../../lib/async-hooks";
-import { errText, isIgnorableCancel, isPrimaryDevice, mobileDeviceApi, validUntil, type MobileHostConnection } from "./device-api";
+import { deviceApi, errText, isIgnorableCancel, isPrimaryDevice, mobileDeviceApi, validUntil, type MobileHostConnection } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
 import { PublicAccessModal } from "./public-access-modal";
 import { actionBtn, focusLater } from "./settings-shared-utils";
@@ -102,10 +102,10 @@ export function MobilePairingPanel({ view, onInvitation, onRefresh, refreshTrigg
   useI18n();
   const [st, setSt] = useState<{
     conn?: MobileHostConnection; inv?: P.MobileInvitation; edit?: { id: string; cand?: P.DiscoverableRelayCandidate };
-    reqRelay?: string; busy: boolean; loginBusy: boolean; err?: string; pollErr?: string;
-  }>({ busy: true, loginBusy: false });
+    reqRelay?: string; busy: boolean; enablingRelay: boolean; loginBusy: boolean; err?: string; pollErr?: string;
+  }>({ busy: true, enablingRelay: false, loginBusy: false });
   const [now, setNow] = useState(Date.now());
-  const { conn, inv, edit, reqRelay, busy, loginBusy, err, pollErr } = st;
+  const { conn, inv, edit, reqRelay, busy, enablingRelay, loginBusy, err, pollErr } = st;
   const upd = (p: Partial<typeof st>) => setSt((c) => ({ ...c, ...p }));
   const routeEl = useRef<HTMLSpanElement>(null);
   const findDev = (id?: string) => view.devices.find((d) => d.id === id);
@@ -120,8 +120,12 @@ export function MobilePairingPanel({ view, onInvitation, onRefresh, refreshTrigg
   Object.assign(r, { onInvitation, onRefresh, paired });
   const isLive = (cur: MobileInvitationSession | null) => Boolean(cur && r.active && r.session === cur);
 
+  const hasRemoteRoute = Boolean(
+    conn?.cloudP2PPolicy?.enabled
+    || conn?.candidates.some((c) => c.route === "public" || c.route === "relay" || c.route === "p2p"),
+  );
   const discoverable = conn?.discoverableRelays?.length ? conn.discoverableRelays : view.discoverableRelays;
-  const relay = Boolean(view.canManagePublicAccess) && discoverable?.find((c) => view.devices.some((d) =>
+  const relay = Boolean(view.canManagePublicAccess) && !hasRemoteRoute && discoverable?.find((c) => view.devices.some((d) =>
     d.id === c.deviceId && !isPrimaryDevice(d) && deviceDisplayKind(d) === "computer" && !d.publicAccess?.enabled,
   ));
   const editDev = findDev(edit?.id);
@@ -191,6 +195,23 @@ export function MobilePairingPanel({ view, onInvitation, onRefresh, refreshTrigg
   }, 3_000, { enabled: owner && !busy, pauseWhenHidden: false });
   usePolling(() => setNow(Date.now()), 1_000, { pauseWhenHidden: false });
 
+  const enableRelayQuick = async (cand: P.DiscoverableRelayCandidate) => {
+    if (busy || enablingRelay) return;
+    upd({ enablingRelay: true, err: undefined });
+    try {
+      const next = await deviceApi.setPublicAccess(cand.deviceId, { enabled: true, port: cand.defaultPort, allowRelay: true });
+      if (!r.active) return;
+      const cfg = next.devices.find((d) => d.id === cand.deviceId)?.publicAccess;
+      const claimed = next.devices.some((d) => d.id === inv?.deviceId && d.status !== "pending");
+      if (cfg?.enabled && cfg.allowRelay !== false && !claimed) {
+        focusLater(() => routeEl.current?.focus({ preventScroll: true }));
+        upd({ reqRelay: cand.deviceId });
+        void generate(cand.deviceId);
+      } else await r.onRefresh();
+    } catch (c) {
+      if (r.active) upd({ err: errText(c, t("启用公网中继失败。", "Failed to enable public relay.")) });
+    } finally { if (r.active) upd({ enablingRelay: false }); }
+  };
   const login = async () => {
     if (loginBusy) return;
     const popup = window.open("about:blank", "_blank");
@@ -252,7 +273,7 @@ export function MobilePairingPanel({ view, onInvitation, onRefresh, refreshTrigg
           {summary && conn?.tailscale.state === "NeedsMachineAuth" && <span>{tsLabel(conn)}</span>}
           {relay && !paired && !reqRelay && secBtn(
             t(`启用「${relay.name}」公网中继`, `Enable public relay on ${relay.name}`),
-            () => upd({ edit: { id: relay.deviceId, cand: relay } }), { isDisabled: busy },
+            () => void enableRelayQuick(relay), { isDisabled: busy || enablingRelay, isPending: enablingRelay },
           )}
           {conn && (conn.tailscale.loginAvailable || conn.tailscale.state === "NeedsLogin") && secBtn(
             t("登录 Tailscale", "Sign in to Tailscale"), () => void login(), { isPending: loginBusy, isDisabled: busy || loginBusy },

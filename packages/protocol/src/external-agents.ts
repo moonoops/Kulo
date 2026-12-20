@@ -16,18 +16,66 @@ export interface AgentAssignment {
 
 export const AUTO_SCAN_EXTERNAL_AGENT_KINDS = [
   "codex", "claude-code", "antigravity", "grok", "cursor", "opencode", "gemini-cli", "kiro", "copilot", "dsh",
-  "hermes", "openclaw",
+  "hermes", "openclaw", "pi",
 ] as const;
 export const SUPPORTED_EXTERNAL_AGENT_KINDS = [...AUTO_SCAN_EXTERNAL_AGENT_KINDS, "acp"] as const;
-export const PERSONAL_EXTERNAL_AGENT_KINDS = ["grok-bot", "dots", "muse"] as const;
-export const EXTERNAL_AGENT_KINDS = [...SUPPORTED_EXTERNAL_AGENT_KINDS, ...PERSONAL_EXTERNAL_AGENT_KINDS] as const;
+export const PERSONAL_EXTERNAL_AGENT_KINDS = ["grok-bot", "dots", "muse", "gemini-agent"] as const;
+export type PersonalExternalAgentKind = typeof PERSONAL_EXTERNAL_AGENT_KINDS[number];
+export const CLOUD_EXTERNAL_AGENT_KINDS = [
+  "gemini-deep-research",
+  "google-jules",
+  "manus",
+  "claude-managed",
+  "perplexity",
+  "cursor-cloud",
+  "devin",
+  "a2a",
+] as const;
+export type CloudExternalAgentKind = typeof CLOUD_EXTERNAL_AGENT_KINDS[number];
+export const EXTERNAL_AGENT_KINDS = [
+  ...SUPPORTED_EXTERNAL_AGENT_KINDS,
+  ...PERSONAL_EXTERNAL_AGENT_KINDS,
+  ...CLOUD_EXTERNAL_AGENT_KINDS,
+] as const;
 export type ExternalAgentKind = typeof EXTERNAL_AGENT_KINDS[number];
-export const ASSISTANT_CONFIGURABLE_EXTERNAL_AGENT_KINDS = [...AUTO_SCAN_EXTERNAL_AGENT_KINDS, ...PERSONAL_EXTERNAL_AGENT_KINDS] as const;
+export const ASSISTANT_CONFIGURABLE_EXTERNAL_AGENT_KINDS = [
+  ...AUTO_SCAN_EXTERNAL_AGENT_KINDS,
+  ...PERSONAL_EXTERNAL_AGENT_KINDS,
+  ...CLOUD_EXTERNAL_AGENT_KINDS,
+] as const;
+
+export const HUB_REMOTE_ENV_ID = "hub" as const;
+export type ExternalAgentExecutionPlane = "env" | "hub";
+export type PersonalBridgeTransport = "remote_bridge" | "local_cdp";
+export type RemoteAgentPrivacyTier = "public_safe" | "enterprise_safe";
 
 export const isSupportedExternalAgentKind = (kind: unknown): kind is typeof SUPPORTED_EXTERNAL_AGENT_KINDS[number] =>
   typeof kind === "string" && (SUPPORTED_EXTERNAL_AGENT_KINDS as readonly string[]).includes(kind);
-export const isPersonalExternalAgentKind = (kind: unknown): kind is typeof PERSONAL_EXTERNAL_AGENT_KINDS[number] =>
+export const isPersonalExternalAgentKind = (kind: unknown): kind is PersonalExternalAgentKind =>
   typeof kind === "string" && (PERSONAL_EXTERNAL_AGENT_KINDS as readonly string[]).includes(kind);
+export const isCloudExternalAgentKind = (kind: unknown): kind is CloudExternalAgentKind =>
+  typeof kind === "string" && (CLOUD_EXTERNAL_AGENT_KINDS as readonly string[]).includes(kind);
+
+export function isHubRemoteAgentBinding(
+  binding: Pick<ExternalAgentBinding, "kind" | "envId" | "executionPlane" | "bridgeTransport"> | undefined,
+): boolean {
+  if (!binding) return false;
+  if (isCloudExternalAgentKind(binding.kind)) return true;
+  if (binding.executionPlane === "hub") return true;
+  return isPersonalExternalAgentKind(binding.kind) && binding.envId === HUB_REMOTE_ENV_ID && binding.bridgeTransport === "remote_bridge";
+}
+
+export function isStableExternalAgentBinding(
+  binding: Pick<ExternalAgentBinding, "kind" | "envId" | "executionPlane" | "bridgeTransport"> | undefined,
+): boolean {
+  if (!binding) return false;
+  if (isSupportedExternalAgentKind(binding.kind)) return true;
+  if (isCloudExternalAgentKind(binding.kind)) return binding.envId === HUB_REMOTE_ENV_ID;
+  return isPersonalExternalAgentKind(binding.kind)
+    && binding.envId === HUB_REMOTE_ENV_ID
+    && binding.executionPlane === "hub"
+    && binding.bridgeTransport === "remote_bridge";
+}
 
 export const CUSTOM_ACP_MAX_ARGS = 16;
 export const CUSTOM_ACP_MAX_ARG_LENGTH = 256;
@@ -70,8 +118,8 @@ export interface AcpRegistryTemplate {
 
 export const EXTERNAL_AGENT_MCP_TOOL_NAMES = [
   "kulo_task_context", "kulo_task_report", "kulo_agents", "kulo_request_collaboration", "kulo_child_task",
-  "kulo_memory_recall", "kulo_memory_search_pages", "kulo_memory_read_page", "kulo_memory_ingest",
-  "kulo_memory_reflect", "kulo_connections", "kulo_connection_use",
+  "kulo_memory_recall", "kulo_memory_ingest",
+  "kulo_connections", "kulo_connection_use",
   "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary", "kulo_collab_call",
 ] as const;
 export type ExternalAgentMcpToolName = typeof EXTERNAL_AGENT_MCP_TOOL_NAMES[number];
@@ -91,7 +139,7 @@ export const mainBrainPostureForKind = (kind: ExternalAgentKind): MainBrainPostu
   kind === "hermes" || kind === "openclaw" ? "federated_os" : "isolated_brain";
 
 export const MAIN_BRAIN_SUPPORTED_KINDS = [
-  "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp", "codex",
+  "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "pi", "acp", "codex",
 ] as const satisfies readonly ExternalAgentKind[];
 
 export const MAIN_BRAIN_PROVIDER_PREFIX = "acp:" as const;
@@ -139,6 +187,13 @@ export interface ExternalAgentCapabilities {
 export interface ExternalAgentBinding {
   kind: ExternalAgentKind; envId: string; executable?: string; acpArgs?: string[]; agentRef?: string;
   cdpUrl?: string; experimental?: boolean; version?: string; verifiedAt?: number; capabilities?: ExternalAgentCapabilities;
+  executionPlane?: ExternalAgentExecutionPlane;
+  bridgeTransport?: PersonalBridgeTransport;
+  endpointUrl?: string;
+  webhookRef?: string;
+  credentialRef?: string;
+  bridgeAccountId?: string;
+  privacyTier?: RemoteAgentPrivacyTier;
 }
 export interface ExternalAgentCatalogItem { kind: ExternalAgentKind; label: string; status: "supported" | "experimental" | "reserved"; guide: string; instructions: string }
 export interface ExternalAgentServiceTierInfo { id: string; name?: string; description?: string }
@@ -165,6 +220,7 @@ export const FALLBACK_EXTERNAL_EFFORTS: Readonly<Record<string, readonly string[
   cursor: DEFAULT_EFFORTS, opencode: DEFAULT_EFFORTS, "gemini-cli": DEFAULT_EFFORTS,
   kiro: DEFAULT_EFFORTS, copilot: DEFAULT_EFFORTS, dsh: DEFAULT_EFFORTS,
   hermes: DEFAULT_EFFORTS, openclaw: DEFAULT_EFFORTS, acp: DEFAULT_EFFORTS,
+  pi: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
 };
 
 export interface ExternalModelEffortPolicy {
@@ -249,12 +305,23 @@ export const EXTERNAL_CLIENT_KIND_LABELS: Readonly<Record<ExternalAgentKind, str
   codex: "Codex", "claude-code": "Claude Code", antigravity: "Antigravity", grok: "Grok Build",
   cursor: "Cursor Agent", opencode: "OpenCode", "gemini-cli": "Gemini CLI", kiro: "Kiro CLI",
   copilot: "GitHub Copilot", dsh: "DeepSeek Harness", hermes: "Hermes Agent", openclaw: "OpenClaw",
+  pi: "Pi",
   acp: "自定义 ACP",
-  "grok-bot": "Grok Bot", dots: "ChatGPT Dots", muse: "Meta Muse",
+  "grok-bot": "Grok Bot", dots: "ChatGPT Dots", muse: "Meta Muse", "gemini-agent": "Gemini Agent",
+  "gemini-deep-research": "Gemini Deep Research",
+  "google-jules": "Google Jules",
+  manus: "Manus",
+  "claude-managed": "Claude Managed",
+  perplexity: "Perplexity",
+  "cursor-cloud": "Cursor Cloud",
+  devin: "Devin",
+  a2a: "A2A Agent",
 };
 
 export const externalClientDisplayName = (client: Pick<ExternalClientConnection, "kind" | "label" | "agentRef">): string =>
-  client.kind === "acp" ? (client.label?.trim() || client.agentRef?.trim() || EXTERNAL_CLIENT_KIND_LABELS[client.kind]) : EXTERNAL_CLIENT_KIND_LABELS[client.kind];
+  client.kind === "acp" || client.kind === "a2a"
+    ? (client.label?.trim() || client.agentRef?.trim() || EXTERNAL_CLIENT_KIND_LABELS[client.kind])
+    : EXTERNAL_CLIENT_KIND_LABELS[client.kind];
 
 export const DIRECT_EXTERNAL_CLIENT_ROLE_PREFIX = "client:";
 export const directExternalClientRoleId = (clientId: string) => `${DIRECT_EXTERNAL_CLIENT_ROLE_PREFIX}${clientId}`;
@@ -290,6 +357,13 @@ export function deriveConnectedExternalClients(
       ...(ext.version ? { version: ext.version } : {}),
       ...(ext.verifiedAt !== undefined ? { verifiedAt: ext.verifiedAt } : {}),
       ...(ext.capabilities ? { capabilities: ext.capabilities } : {}),
+      ...(ext.executionPlane ? { executionPlane: ext.executionPlane } : {}),
+      ...(ext.bridgeTransport ? { bridgeTransport: ext.bridgeTransport } : {}),
+      ...(ext.endpointUrl ? { endpointUrl: ext.endpointUrl } : {}),
+      ...(ext.webhookRef ? { webhookRef: ext.webhookRef } : {}),
+      ...(ext.credentialRef ? { credentialRef: ext.credentialRef } : {}),
+      ...(ext.bridgeAccountId ? { bridgeAccountId: ext.bridgeAccountId } : {}),
+      ...(ext.privacyTier ? { privacyTier: ext.privacyTier } : {}),
     });
   }
   return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
@@ -412,7 +486,7 @@ export type ExternalAgentRequest =
   | { operation: "probe"; binding: ExternalAgentBinding; modelId?: string }
   | { operation: "quota"; binding: ExternalAgentBinding }
   | { operation: "prewarm"; binding: ExternalAgentBinding; mainBrain?: Pick<MainBrainRunOptions, "mode" | "agentName" | "posture">; cwd?: string; modelId?: string; thinkingLevel?: string; skillBundlePaths?: string[] }
-  | { operation: "run"; modelRequirement?: ExternalModelRequirement; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "hindsight" | "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
+  | { operation: "run"; modelRequirement?: ExternalModelRequirement; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
   | { operation: "inspect"; runId: string; afterSequence?: number; compact?: boolean; ackReportIds?: string[] }
   | { operation: "diff"; taskId: string; filePath?: string }
   | { operation: "apply"; expectedDigest?: string; taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }

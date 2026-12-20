@@ -187,7 +187,7 @@ function PlayableMedia({ asset, convKey, localPreview }: { asset: ChatAttachment
     return listenAll([
       [m, "enterpictureinpicture", () => set({ inPip: true })],
       [m, "leavepictureinpicture", () => set({ inPip: false })],
-      [document, "fullscreenchange", () => set({ native: document.fullscreenElement === mediaRef.current })],
+      [document, "fullscreenchange", () => set({ native: document.fullscreenElement === m })],
     ]);
   }, [source, vid]);
   useEffect(() => {
@@ -224,10 +224,14 @@ function PlayableMedia({ asset, convKey, localPreview }: { asset: ChatAttachment
   const style = vid ? ({ "--kulo-media-width": `${ratio < 1 ? Math.max(200, Math.round(400 * ratio)) : 480}px` } as CSSProperties) : undefined;
   const speedAria = tr("播放速度", "Playback speed");
   const trn = asset.transcript;
-  const togglePip = () => void runAction(
-    () => (document.pictureInPictureElement === mediaRef.current ? document.exitPictureInPicture() : mediaRef.current!.requestPictureInPicture().then(() => undefined)),
-    tr("画中画暂不可用", "Picture in picture unavailable"),
-  );
+  const togglePip = () => {
+    const m = mediaRef.current;
+    if (!m) return;
+    void runAction(
+      () => (document.pictureInPictureElement === m ? document.exitPictureInPicture() : m.requestPictureInPicture().then(() => undefined)),
+      tr("画中画暂不可用", "Picture in picture unavailable"),
+    );
+  };
   const enterFs = () => void runAction(() => {
     set({ native: true });
     return mediaRef.current!.requestFullscreen();

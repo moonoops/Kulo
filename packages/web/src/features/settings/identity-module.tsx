@@ -6,8 +6,7 @@ import { IdentityDocumentEditor } from "../../identity-document-editor";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { useDirtyEffect, useSettingsBlockDraft } from "../../lib/async-hooks";
-import { memoryEvents, requestMemoryConnectionFocus } from "./memory-service-models";
-import { MemoryServicePanel } from "./memory-service-panel";
+import { MemorySettingsPanel } from "./builtin-memory-section";
 import { RecentWorkPanel, usePersonalityControls } from "./personality-controls";
 import { recentWorkUpdateKey, type RecentWorkSource } from "./recent-work-updates";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
@@ -36,13 +35,10 @@ export function IdentityModule({
     [recentActive, topicId, recentWorkSource?.tickets, recentWorkSource?.topics, recentWorkSource?.projects],
   );
   const p = usePersonalityControls(topicId, recentActive, recentKey);
-  useEffect(() => profileOnly ? undefined : memoryEvents.on("focus", () => setView("memory")), [profileOnly]);
   useEffect(() => {
     if (entryIntent?.module !== "identity") return;
-    if (entryIntent.intent === "configure-memory" && !profileOnly) {
-      setView("memory");
-      requestMemoryConnectionFocus();
-    } else if (entryIntent.intent === "edit-identity") setView("identity");
+    if (entryIntent.intent === "configure-memory" && !profileOnly) setView("memory");
+    else if (entryIntent.intent === "edit-identity") setView("identity");
     else return;
     onIntentHandled?.(entryIntent.id);
   }, [entryIntent?.id, onIntentHandled]);
@@ -158,10 +154,7 @@ export function IdentityModule({
       </div>
     )],
     ["memory", t("长期记忆", "Long-term memory"), (
-      <MemoryServicePanel
-        settings={settings} connected={connected} onSettingsUpdated={onSettingsUpdated}
-        onDirtyChange={handlers.dirty.memory} onBusyChange={handlers.busy.memory}
-      />
+      <MemorySettingsPanel connected={connected} onDirtyChange={handlers.dirty.memory} onBusyChange={handlers.busy.memory} />
     )],
     ["recent", t("近期工作", "Recent work"), <RecentWorkPanel controls={p} />],
   ];

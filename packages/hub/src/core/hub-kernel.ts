@@ -24,11 +24,10 @@ import type { KuloImageConfiguration } from "../image-configuration.js";
 import type { MainCheckinScheduler } from "../main-checkin-scheduler.js";
 import type { McpAppBridgeService } from "../mcp-app-bridge.js";
 import type { KuloMediaJobs } from "../media-jobs.js";
-import type { MemoryLlmBridge } from "../memory-llm-bridge.js";
-import type { KuloMemoryService } from "../memory-service.js";
 import type { KuloModelConfiguration } from "../model-configuration.js";
 import type { KuloPersonality } from "../personality.js";
 import type { KuloProjects } from "../projects.js";
+import type { RemoteAgentService } from "../remote-agents/service.js";
 import type { KuloSearch } from "../search.js";
 import type { SettingsAssistant } from "../settings-assistant.js";
 import type { SideQuestionService } from "../side-questions.js";
@@ -65,7 +64,7 @@ export interface HubServiceRegistry {
   readonly modelConfiguration: KuloModelConfiguration; readonly agentConfiguration: KuloAgentConfiguration;
   readonly externalClientQuotas: ExternalAgentQuotaService; readonly usageCaps: KuloUsageCaps; readonly search: KuloSearch;
   readonly voice: KuloVoiceService; readonly voiceCalls: KuloVoiceCalls; readonly mediaJobs: KuloMediaJobs;
-  readonly memoryLlmBridge: MemoryLlmBridge; readonly memoryService: KuloMemoryService; readonly memoryRuntime: HubMemoryRuntime;
+  readonly memoryRuntime: HubMemoryRuntime;
   readonly history: KuloConversationHistory; readonly assistantLedger: AssistantLedger;
   readonly ambientModel: AmbientModelService; readonly mainCheckins: MainCheckinScheduler;
   readonly ongoingTasks: import("../ongoing-tasks.js").OngoingTasks;
@@ -75,6 +74,7 @@ export interface HubServiceRegistry {
   readonly larkConnector: LarkConnectorService; readonly connectionManager: KuloConnections; readonly mcpApps: McpAppBridgeService;
   readonly connections: ConnectionToolController; readonly deviceJoinStaging: DeviceJoinStaging;
   readonly assistantEchoSuppressor: AssistantEchoSuppressor;
+  readonly remoteAgents: RemoteAgentService;
 }
 
 export type HubServices = HubServiceRegistry & HubKernelPorts;

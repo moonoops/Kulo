@@ -5,7 +5,6 @@ import { BuiltinMemoryError } from "../builtin-memory-service.js";
 import { compact, readNonEmptyString } from "../core/validation.js";
 import { getIdentityTemplate } from "../identity-files.js";
 import { listSummarySources, updateSummarySource } from "../living-summary-history.js";
-import { MemoryServiceError } from "../memory-service.js";
 import { readPreferences, updatePreferences } from "../memory-preferences.js";
 import { ProjectError } from "../projects.js";
 import { MAINSTREAM_PROVIDER_PRESETS } from "../providers.js";
@@ -14,16 +13,14 @@ import {
   reqBool, reqStr, runHubRouter, type HubHttpRouteContext,
 } from "./context.js";
 
-const VALID_BLOCKS = new Set<string>(["presentation", "executor", "roles", "model", "identity", "memory"]);
+const VALID_BLOCKS = new Set<string>(["presentation", "executor", "roles", "model", "identity"]);
 const isValidApi = (api: unknown): api is P.CustomProviderApi => typeof api === "string" && (P.CUSTOM_PROVIDER_APIS as readonly string[]).includes(api);
 const agentBad = (m: string) => () => new AgentConfigurationError(400, "invalid_agent_configuration", m);
-const memBad = (code: string, m: string) => () => new MemoryServiceError(400, code, m);
 const bmErr = (code: string, m: string, status = 400) => new BuiltinMemoryError(status, code, m);
 const bm = (c: HubHttpRouteContext) => c.hub.memoryRuntime.builtinMemory;
 const summaryDeps = (c: HubHttpRouteContext) => ({
   harness: c.hub.harness, memory: bm(c), redact: (text: string) => c.hub.connectionManager.redact(text),
 });
-const ms = (c: HubHttpRouteContext) => c.hub.memoryService;
 const pers = (c: HubHttpRouteContext) => c.hub.personality;
 const idf = (c: HubHttpRouteContext) => c.hub.identityFiles;
 
@@ -229,20 +226,6 @@ const router = createHubRouter<HubHttpRouteContext>([
   ["GET", "/api/identity/backup", (c) => idf(c).readBackup(c.parsedUrl.searchParams.get("file"), c.parsedUrl.searchParams.get("backupId"))],
   ["POST", "/api/identity/save", (c) => idf(c).save(c.body), { json: "any" }],
   ["POST", "/api/identity/rollback", (c) => idf(c).rollback(c.body), { json: "any" }],
-  ["GET", "/api/memory/service", (c) => ms(c).snapshot(qStr(c, "clientId"))],
-  ["POST", "/api/memory/service/prepare", (c) => ms(c).prepare(c.body as never), { json: "obj" }],
-  ["POST", "/api/memory/service/connection", (c) => ms(c).updateConnection(c.body as never), { json: "obj" }],
-  ["POST", "/api/memory/service/connection/probe", (c) => ms(c).updateConnection(c.body as never, true), { json: "obj" }],
-  ["POST", "/api/memory/service/enabled", (c) => ms(c).setEnabled(c.body.enabled as boolean, c.body.expectedRevision as number),
-    { keys: ["enabled", "expectedRevision"], err: memBad("invalid_memory_request", "启用设置字段无效。") }],
-  ["POST", "/api/memory/service/knowledge-guidance", (c) => ms(c).setKnowledgeGuidanceEnabled(c.body.enabled as boolean, c.body.expectedRevision as number),
-    { keys: ["enabled", "expectedRevision"], err: memBad("invalid_memory_request", "知识整理指引字段无效。") }],
-  ["POST", "/api/memory/service/inputs/:id", (c) => ms(c).submitInput(
-    c.params.id!, c.body.clientId as string, { secret: c.body.secret as string | undefined, cancel: c.body.cancel as boolean | undefined },
-  ), { keys: ["clientId", "secret", "cancel"], err: memBad("invalid_memory_input", "保密输入字段无效。") }],
-  ["POST", "/api/memory/service/jobs/:id/decision", (c) => ms(c).decide(c.params.id!, c.body.clientId as string, c.body.decision as "confirm" | "reject"),
-    { keys: ["clientId", "decision"], err: memBad("invalid_memory_decision", "确认字段无效。") }],
-  ["POST", "/api/memory/probe", (c) => c.hub.probeMemory()],
   ["POST", "/api/model/probe", (c) => c.hub.probeModel(c.body as unknown as P.ModelProbeRequest), { json: "any" }],
   ["GET", "/api/providers", async (c) => ({
     providers: await c.hub.listProviders(),

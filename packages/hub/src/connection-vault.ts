@@ -20,7 +20,10 @@ export const isOptionalPushVaultRef = (ref: string): boolean =>
 /** Push and health connections can defer vault access until after the Hub starts. */
 export async function hasRequiredStartupSecrets(vault: Partial<Pick<LocalConnectionVault, "storedRefs" | "refs">>): Promise<boolean> {
   const stored = await (vault.storedRefs?.() ?? vault.refs?.() ?? []);
-  return stored.some((ref) => !isOptionalPushVaultRef(ref) && !ref.startsWith("health:") && !ref.startsWith("cloud-p2p:"));
+  return stored.some((ref) =>
+    !isOptionalPushVaultRef(ref) && !ref.startsWith("health:") && !ref.startsWith("cloud-p2p:")
+    && !ref.startsWith("remote-agent:") && !ref.startsWith("remote-bridge:"),
+  );
 }
 
 interface EncryptedEntry { iv: string; tag: string; data: string }

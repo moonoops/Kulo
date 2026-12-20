@@ -1,5 +1,5 @@
 import { isInternalCoordinatorPromptText, isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText } from "@kulo/protocol";
-import { isSafeMemoryText } from "./hindsight.js";
+import { isSafeMemoryText } from "./memory-helpers.js";
 import { hasAppleHealthPrivateMarkers } from "./living-summary.js";
 import { isSuspiciousMemoryInstruction } from "./working-memory.js";
 

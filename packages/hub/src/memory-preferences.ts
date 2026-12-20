@@ -10,7 +10,7 @@ import { projectScope } from "./chat-project-scope.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
-import { isSafeMemoryText, plainJson } from "./hindsight.js";
+import { isSafeMemoryText, plainJson } from "./memory-helpers.js";
 import { historyQuery } from "./history-relevance.js";
 import { hasAppleHealthPrivateMarkers } from "./living-summary.js";
 import { isTemporaryRequest, preferenceInstruction, preferenceSubject, tidyPreference as tidy } from "./memory-preference-language.js";

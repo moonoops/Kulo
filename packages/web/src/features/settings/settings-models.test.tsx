@@ -460,8 +460,8 @@ describe("configured model selection, catalog cache, modalities, background mode
   );
 
   it.each<readonly [string, P.AssistantBackgroundModelStatus, boolean, string[], string[]]>([
-    ["auto", { mode: "auto", running: true, revision: 1 }, true, ["后台处理模型", 'aria-label="后台处理模型说明"', "跟随默认模型"], ['data-slot="combo-box"', "思考强度"]],
-    ["kulo-provider", { mode: "kulo-provider", providerId: "api-deepseek", modelId: "deepseek-chat", running: true, revision: 2 }, true, ["DeepSeek", 'data-slot="combo-box"'], ["思考强度"]],
+    ["auto", { mode: "auto", running: true, revision: 1 }, true, ["后台处理模型", "跟随默认模型", "唤醒主模型", "本地模型"], ['data-slot="combo-box"', "思考强度", "云端授权"]],
+    ["kulo-provider", { mode: "kulo-provider", providerId: "api-deepseek", modelId: "deepseek-chat", running: true, revision: 2 }, true, ["DeepSeek", 'data-slot="combo-box"'], ["思考强度", "云端授权", "未授权后台外发"]],
     ["kulo-provider fallback",
       { mode: "kulo-provider", providerId: "api-removed", modelId: "old-mini", running: false, error: "已选后台模型不可用，当前临时回退至默认模型", revision: 3 }, true,
       ["api-removed（不可用）", "old-mini（未添加）", "已选后台模型不可用，当前临时回退至默认模型", "切回默认"], []],
@@ -470,15 +470,6 @@ describe("configured model selection, catalog cache, modalities, background mode
     ["host managed stopped", { mode: "local-managed", engine: "ollama", modelId: "qwen3:4b", running: false, error: "ollama 进程已退出", revision: 5 }, false,
       ["主机托管（Ollama）", "未运行", "重新启动", "ollama 进程已退出"], []],
   ])("renders background model %s", (_n, status, localHost, want, absent) => has(renderBg(status, localHost), want, absent));
-
-  it("keeps a saved remote model local until separate approval and exposes revoke even for a missing target", () => {
-    const selected = { mode: "kulo-provider", providerId: "api-deepseek", modelId: "deepseek-chat", running: false, revision: 4 } as const;
-    const cloud = { target: { id: "id", origin: "https://api.example" }, available: ["macos-notifications" as const], usedToday: 0 };
-    has(renderBg({ ...selected, cloud }), ["仅在本机检查", "云端授权"], ["撤销授权", "确认允许云端分拣"]);
-    has(renderBg({ ...selected, cloud: {
-      ...cloud, target: undefined, grant: { active: false, dailyLimit: 3, sources: ["macos-notifications"] },
-    } }), ["已暂停", "撤销授权"], ["确认允许云端分拣"]);
-  });
 
   it("keeps cancel-and-reset clickable while deploy job is running", () => {
     const html = renderBg({
@@ -509,7 +500,7 @@ describe("configured model selection, catalog cache, modalities, background mode
       "acp:local:kimi": { id: "acp:local:kimi", kind: "acp", agentRef: "kimi", label: "Kimi", envId: "local", verifiedAt: 1, updatedAt: 1, models: [{ id: "kimi-k2", name: "Kimi K2" }] },
     };
 
-    eq([...MAIN_BRAIN_SUPPORTED_KINDS], ["antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp", "codex"]);
+    eq([...MAIN_BRAIN_SUPPORTED_KINDS], ["antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "pi", "acp", "codex"]);
     eq(MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, "acp:antigravity");
     eq(MAIN_BRAIN_ANTIGRAVITY_LABEL, "Antigravity");
     expect(buildAntigravityMainBrainGroup(clients)).toBeUndefined();
@@ -552,7 +543,7 @@ describe("configured model selection, catalog cache, modalities, background mode
       externalClients: clients,
       blocks: { model: { value: hermesActive, hasApiKey: false } },
     });
-    has(ssr(<ModelsModule settings={keylessSettings} onSettingsUpdated={noop} />), [
+    has(ssr(<ModelsModule tab="api" settings={keylessSettings} onSettingsUpdated={noop} />), [
       "Hermes Agent · local", 'value="Hermes 4"', "加载模型连接", "加载订阅连接…",
     ], ["Antigravity"]);
   });

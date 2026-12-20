@@ -18,9 +18,9 @@ import type { KuloHub } from "@kulo/hub";
 import { KuloStateDoc, MediaRelayEntry } from "../packages/hub/src/state.js";
 import {
   escapeUntrustedText,
-  type BrowserRequest, type BrowserResult, type CapabilityRecord, type CustomImageAdapter,
+  type CapabilityRecord, type CustomImageAdapter,
   type MainSessionNotificationEvent, type MediaConnectionView, type MediaJobRequest,
-    type SettingsAssistantContext,
+  type SettingsAssistantContext,
 } from "@kulo/protocol";
 import { getHubScope, PeerMediaSessionStore, proxyPeerHttpRequest } from "../packages/env/src/peer-media-session.js";
 import { inspectAssetContent } from "../packages/hub/src/asset-publication.js";
@@ -53,8 +53,7 @@ const GEM_U = "https://generativelanguage.googleapis.com/v1beta";
 const VTX_O = "https://aiplatform.googleapis.com";
 const VTX_P = `${VTX_O}/v1/projects/demo-proj/locations/global`;
 const [FLARE, SUN, BAN] = ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gemini-nano-banana-2.1"];
-const [CMP, NU, NR, RUN, FB] = ["completed", "needs_user", "needs_reconciliation",
-  "running", "flow-browser"] as const;
+const [CMP, NU, NR, RUN] = ["completed", "needs_user", "needs_reconciliation", "running"] as const;
 const [IPNG, IJPG, IWEBP, AWAV, AJSON, RPT] = ["image/png", "image/jpeg", "image/webp",
   "audio/wav", "application/json", "report.txt"];
 const MR = "[KULO_MEDIA_RELAY]";
@@ -93,25 +92,6 @@ const vtxRes = (parts: unknown[]) => jRes({ candidates: [{ content: { role: "mod
 const mkReq = (extra: Partial<MediaJobRequest> = {}): MediaJobRequest =>
   ({ operationId: "hero-v1", kind: "image", prompt: P0, source: { conversationId: 1,
     topicId: "root" }, ...extra });
-const flowPrep = (r: Extract<BrowserRequest, { action: "prepare" }>): BrowserResult => ({
-  status: "ready", prepared: true, submitted: false, profileRef: r.profileRef, jobId: r.jobId,
-  quote: {
-    credits: 5, outputs: 1,
-    ...(r.durationSeconds !== undefined ? { durationSeconds: r.durationSeconds } : {}),
-    ...(r.modelId ? { modelId: r.modelId } : {}),
-  },
-});
-const flowReply = (r: BrowserRequest, poll: "running" | "completed" = CMP): BrowserResult => {
-  const base = { profileRef: r.profileRef, ...("jobId" in r ? { jobId: r.jobId } : {}) };
-  if (r.action === "prepare") return flowPrep(r);
-  if (r.action === "download") return { ...base, status: CMP, file: { name: "clip.mp4",
-    mimeType: "video/mp4", size: MP4.length } };
-  if (r.action === "read") return { ...base, status: CMP, offset: r.offset,
-    data: MP4.subarray(r.offset, r.offset + r.length).toString("base64") };
-  if (r.action === "submit") return { ...base, status: RUN, submitted: true, remoteId: "flow-remote-1" };
-  return r.action === "poll" ? { ...base, status: poll, submitted: true, remoteId: "flow-remote-1" } : { ...base,
-    status: "ready" };
-};
 const ADAPTERS = {
   "openai-image": { kind: "image", modelId: FLARE, formats: ["png", "gif"],
     maxOutputs: 4, origin: IMG_O, baseUrl: `${IMG_O}/v1` },
@@ -121,8 +101,6 @@ const ADAPTERS = {
     origin: "https://generativelanguage.googleapis.com", baseUrl: GEM_U },
   "vertex-image": { kind: "image", modelId: BAN, formats: ["jpeg", "png"], maxOutputs: 1,
     origin: VTX_O, baseUrl: VTX_P },
-  "flow-browser": { kind: "video", modelId: "flow-default", formats: ["mp4"],
-    maxOutputs: 1, origin: "", baseUrl: "" },
 } as const;
 
 function makeCfg(adapter: MediaConnectionView["adapter"] = "openai-image") {
@@ -130,14 +108,12 @@ function makeCfg(adapter: MediaConnectionView["adapter"] = "openai-image") {
   const capability: CapabilityRecord = {
     id: "cap-image", name: "图片", connectionId: "media-connection", kind: a.kind, modelId: a.modelId,
     formats: [...a.formats], supportsEdit: true, enabled: true, isDefault: true,
-      allowTaskGeneration: true,
+    allowTaskGeneration: true,
     maxOutputs: a.maxOutputs, revision: 1, status: "unverified", createdAt: 1, updatedAt: 1,
   };
   const connection: MediaConnectionView = {
-    id: "media-connection", name: "图片连接", adapter,
-    ...(adapter === FB ? { browserEnvId: "browser-mac", profileRef: "profile-test" } : { baseUrl: a.baseUrl,
-      origin: a.origin }),
-    hasCredential: adapter !== FB, revision: 1,
+    id: "media-connection", name: "图片连接", adapter, baseUrl: a.baseUrl, origin: a.origin,
+    hasCredential: true, revision: 1,
   };
   const capabilities: MediaCapabilities = {
     resolve: async (id, kind, fmt) => {
@@ -166,12 +142,11 @@ async function openJobs(opts: OpenOpts = {}) {
   const cfg = makeCfg(opts.adapter);
   const uploads = opts.uploads ?? new KuloUploadStore(path.join(dir, "uploads"));
   const fetcher = (opts.fetcher ?? vi.fn(async () => jRes({ data: [{ b64_json: PNG64 }] }))) as ReturnType<typeof vi.fn>;
-  const browser = opts.browser ?? vi.fn(async (_env: string, req: BrowserRequest) => flowReply(req, RUN));
   const jobs = new KuloMediaJobs({
-    harness, uploads, capabilities: opts.capabilities ?? cfg.capabilities, browser,
+    harness, uploads, capabilities: opts.capabilities ?? cfg.capabilities,
     fetcher: fetcher as unknown as typeof fetch, pollIntervalMs: 60_000,
     onCompleted: opts.onCompleted, validateInput: opts.validateInput, onSettled: opts.onSettled,
-      validateSource: opts.validateSource,
+    validateSource: opts.validateSource,
   });
   let closed = false;
   const close = async () => {
@@ -186,7 +161,6 @@ async function openJobs(opts: OpenOpts = {}) {
   const mk = (req: Partial<MediaJobRequest> = {}) => jobs.create(mkReq(req));
   const settled = (id: string) => jobs.drain().then(() => jobs.get(id));
   const run = (req: Partial<MediaJobRequest> = {}) => mk(req).then((j) => settled(j.id));
-  const runV = (req: Partial<MediaJobRequest> = {}) => run({ kind: "video", ...req });
   const bad = (req: Partial<MediaJobRequest>, code: string, extra?: Record<string, unknown>) => rej(mk(req), code, extra);
   const resume = (id: string, src?: MediaJobRequest["source"]) => jobs.resume(id,
     src).then(() => settled(id));
@@ -199,20 +173,8 @@ async function openJobs(opts: OpenOpts = {}) {
   const call = (idx = 0) => fetcher.mock.calls[idx] as [URL, RequestInit];
   const body = (idx = 0) => JSON.parse(String(call(idx)[1].body));
   const doc = () => harness.snapshot(KuloMediaJobsDoc, CTX);
-  return { ...cfg, dir, harness, uploads, jobs, fetcher, browser, close, mk,
-    settled, run, runV, bad, resume, addRef, call, body, doc };
-}
-const openFlow = (opts: OpenOpts = {}) => openJobs({ adapter: FB, autoStart: true, ...opts });
-
-async function attachFlowEnv(hub: KuloHub, handler: (req: BrowserRequest) => BrowserResult | Promise<BrowserResult>, commandId: string, profileRef: string) {
-  const envs = hub.envManager.listEnvs();
-  vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => envs.map((e) => ({ ...e,
-    capabilities: [...new Set([...e.capabilities, FB])] })));
-  vi.spyOn(hub.envManager, "requestBrowser").mockImplementation(async (_e, r) => handler(r));
-  const cap = await hub.capabilities.configure({ commandId, name: "Flow", adapter: FB,
-    modelId: "auto", browserEnvId: "local", profileRef, allowTaskGeneration: true });
-  await hub.capabilities.check(cap.id);
-  return cap;
+  return { ...cfg, dir, harness, uploads, jobs, fetcher, close, mk,
+    settled, run, bad, resume, addRef, call, body, doc };
 }
 
 async function checkReconcile(adapter: MediaConnectionView["adapter"], prefix: string, fns: Array<() => Promise<Response> | Response>) {
@@ -533,160 +495,37 @@ describe("durable media jobs", () => {
     times(later, 0);
   });
 
-  it("enforces Flow browser prepare/quote/model/stop/reconciliation, recovery, and epoch rebind", async () => {
-    const fBadP = await openFlow();
-    await each([{ aspectRatio: "16:9" }, { quality: "high" }], (p) => fBadP.bad({ kind: "video",
-      ...p }, "media_video_parameters_unsupported", { status: 400 }));
-    times(fBadP.browser, 0);
-    const seq: string[] = [];
-    const fFlow = await openFlow({ browser: vi.fn(async (_e, r) => (seq.push(r.action), flowReply(r, CMP))) });
-    const jFlow = await fFlow.runV({ inputAssetIds: [fFlow.addRef("s.png", { owner: "agent:1",
-      scope: null }).id], durationSeconds: 8 });
-    fFlow.capability.allowTaskGeneration = false;
-    mo(await fFlow.resume(jFlow.id), { status: CMP, assets: [expect.objectContaining({ kind: "video" })] });
-    eq([seq, fFlow.fetcher.mock.calls.length], [["upload", "prepare", "submit",
-      "poll", "download", "read"], 0]);
-    const badPreps: Array<Partial<BrowserResult>> = [
-      { status: "needs_login" }, { status: "needs_review" }, { prepared: undefined },
-        { quote: undefined },
-      { quote: { credits: 5, outputs: 2, durationSeconds: 8 } }, { quote: { credits: -5,
-        outputs: 1, durationSeconds: 8 } },
-      { quote: { credits: Number.NaN, outputs: 1, durationSeconds: 8 } }, { quote: { credits: 5, outputs: 1 } },
-      { quote: { credits: 5, outputs: 1, durationSeconds: 4 } }, { profileRef: "foreign" },
-        { jobId: "foreign" },
-    ];
-    let bpI = 0;
-    const fBp = await openFlow({
-      browser: vi.fn(async (_e, r) => (r.action === "prepare" ? { ...flowPrep(r),
-        ...badPreps[bpI++]! } : Promise.reject(new Error("must not submit")))),
-    });
-    await each(badPreps, async (_b, i) => is((await fBp.runV({ operationId: `bp-${i}`,
-      durationSeconds: 8 })).status, NU));
-    const mLabels: Array<[string | undefined, string]> = [[undefined, NU], ["Veo 3.1 Fast",
-      NU], ["Veo 3.1 Lite", RUN]];
-    let mlI = 0;
-    const fMl = await openFlow({
-      browser: vi.fn(async (_e, r) => (r.action === "prepare" ? { ...flowPrep(r),
-        quote: { credits: 5, outputs: 1, ...(mLabels[mlI++]![0] ? { modelId: mLabels[mlI - 1]![0] } : {}) } } : flowReply(r, RUN))),
-    });
-    fMl.capability.modelId = "veo-3.1-lite";
-    await each(mLabels, async ([, want], i) => is((await fMl.runV({ operationId: `ml-${i}` })).status, want));
-    await each(["permission", "capability", "stop", "source"] as const, async (kind) => {
-      const [ent, blk] = [createDeferred(), createGate()];
-      let [revSrc, preps] = [false, 0];
-      const fb = await openFlow({
-        validateSource: () => (revSrc ? Promise.reject(new MediaJobError(409, "media_source_revoked", "rev")) : Promise.resolve()),
-        browser: vi.fn(async (_e, r) => {
-          if (r.action === "prepare") {
-            if (++preps === 1) {
-              ent.resolve();
-              if (kind === "source") revSrc = true;
-              else await blk.promise;
-            }
-            return flowPrep(r);
-          }
-          return r.action === "stop" ? { status: "stopped", submitted: false,
-            profileRef: r.profileRef, jobId: r.jobId } : flowReply(r, RUN);
-        }),
-      });
-      const jb = await fb.mk({ kind: "video" });
-      await ent.promise;
-      if (kind === "permission") fb.capability.allowTaskGeneration = false;
-      else if (kind === "capability") fb.capability.enabled = false;
-      else if (kind === "stop") await fb.jobs.stop(jb.id);
-      blk.resolve();
-      is((await fb.settled(jb.id)).status, kind === "stop" || kind === "source" ? "stopped" : NU);
-      expect((await fb.doc())?.jobs[jb.id]?.submitted).not.toBe(true);
-    });
-    let subCnt = 0;
-    const fRec = await openFlow({
-      browser: vi.fn(async (_e, r) => (r.action === "submit" ? (subCnt++, Promise.reject(new Error("lost"))) : flowReply(r, RUN))),
-    });
-    const jRec = await fRec.runV();
-    eq([jRec.status, (await fRec.resume(jRec.id)).status, subCnt], [NR, RUN, 1]);
-    const fAlready = await openFlow({ browser: vi.fn(async (_e, r) => (r.action === "prepare" ? { ...flowPrep(r),
-      status: RUN, submitted: true } : flowReply(r, RUN))) });
-    is((await fAlready.runV()).status, NR);
-    let [prepFails, unsubTries] = [0, 0];
-    const fRetry = await openFlow({
-      browser: vi.fn(async (_e, r) => {
-        if (r.action === "prepare" && ++prepFails === 1) throw new Error("dc");
-        if (r.action === "submit" && ++unsubTries === 1) return { status: "needs_review",
-          submitted: false, profileRef: r.profileRef, jobId: r.jobId };
-        return flowReply(r, RUN);
-      }),
-    });
-    const jRt = await fRetry.runV();
-    eq([jRt.status, (await fRetry.resume(jRt.id)).status, (await fRetry.resume(jRt.id)).status,
-      unsubTries], [NU, NU, RUN, 2]);
-    const rbBrowser = vi.fn(async (_e: string, r: BrowserRequest) => flowReply(r, CMP));
-    const fReg = await openJobs({ adapter: FB, browser: rbBrowser });
-    const reg = new KuloCapabilities({ harness: fReg.harness, credentials: new FileCredentialStore(path.join(fReg.dir,
-      "c.json")), browser: rbBrowser, envs: () => [makeEnvDescriptor({ id: "browser-mac",
-      capabilities: [FB] })] });
-    const cap = await reg.configure({ commandId: "fc", name: "Flow", adapter: FB,
-      modelId: "auto", browserEnvId: "browser-mac", allowTaskGeneration: true });
-    const regJobs = new KuloMediaJobs({ harness: fReg.harness, uploads: fReg.uploads,
-      capabilities: reg, browser: rbBrowser, pollIntervalMs: 60_000 });
-    registerCleanup(() => regJobs.close());
-    await regJobs.start();
-    const jRg = await regJobs.create(mkReq({ kind: "video", capabilityId: cap.id }));
-    await regJobs.drain();
-    await reg.remove(cap.id, cap.revision, "rm");
-    await regJobs.resume(jRg.id);
-    await regJobs.drain();
-    is((await regJobs.get(jRg.id)).status, NU);
-    const recConn = await regJobs.recoveryConnection(jRg.id);
-    expect(recConn).not.toHaveProperty("apiKey");
-    recConn.profileRef = "mutated";
-    const realRec = await regJobs.recoveryConnection(jRg.id);
-    expect(realRec.profileRef).not.toBe("mutated");
-    const restored = await reg.configure({ commandId: "fr", name: "Restored",
-      adapter: realRec.adapter, modelId: cap.modelId, browserEnvId: realRec.browserEnvId,
-      profileRef: realRec.profileRef, allowTaskGeneration: false });
-    is(restored.connectionId, cap.connectionId);
-    await regJobs.resume(jRg.id);
-    await regJobs.drain();
-    eq([(await regJobs.get(jRg.id)).status, rbBrowser.mock.calls.filter((c) => c[1].action === "submit").length], [CMP, 1]);
-    let [liveEpoch, wSubs] = [1, 0];
-    const [upEntered, upGate] = [createDeferred(), createGate()];
-    const fEp = await openFlow({
+  it("enforces worker epoch rebind & rejects video media jobs", async () => {
+    const fBad = await openJobs({ autoStart: true });
+    await fBad.bad({ kind: "video" }, "invalid_media_request", { status: 400 });
+    await fBad.bad({ durationSeconds: 8 }, "invalid_media_duration", { status: 400 });
+    let liveEpoch = 1;
+    const [ent, gate] = [createDeferred(), createGate()];
+    const fEp = await openJobs({
+      autoStart: true,
       validateSource: async (s) => {
         if (s.ticketId && (s.ticketId !== "owned-t" || s.runEpoch !== liveEpoch)) throw new MediaJobError(409, "media_source_revoked", "expired");
       },
-      browser: vi.fn(async (_e, r) => {
-        if (r.action === "upload") {
-          upEntered.resolve();
-          await upGate.promise;
-          return { status: "ready", profileRef: r.profileRef, jobId: r.jobId };
-        }
-        return r.action === "submit" && ++wSubs === 1 ? { status: "needs_review",
-          submitted: false, profileRef: r.profileRef, jobId: r.jobId } : flowReply(r, RUN);
+      fetcher: vi.fn(async () => {
+        ent.resolve();
+        await gate.promise;
+        return jRes({ data: [{ b64_json: PNG64 }] });
       }),
     });
-    const wRef = fEp.addRef("w.png", { owner: "agent:7", scope: null });
-    const wSrc = { conversationId: 7, topicId: "owned-tp", ticketId: "owned-t",
-      envId: "dev-1", runEpoch: 1 };
-    const jEp = await fEp.mk({ kind: "video", source: wSrc, inputAssetIds: [wRef.id] });
-    await upEntered.promise;
+    const wSrc = { conversationId: 7, topicId: "owned-tp", ticketId: "owned-t", envId: "dev-1", runEpoch: 1 };
+    const jEp = await fEp.mk({ source: wSrc });
+    await ent.promise;
     liveEpoch = 3;
     const nextSrc = { ...wSrc, conversationId: 99, runEpoch: 3 };
     await each([
-      [{ ...nextSrc, ticketId: "bad" }, "media_job_forbidden"], [{ ...nextSrc,
-        topicId: "bad" }, "media_job_forbidden"],
-      [{ ...nextSrc, envId: "bad" }, "media_resume_scope_mismatch"], [{ conversationId: 1,
-        topicId: "owned-tp" }, "media_worker_resume_required"],
+      [{ ...nextSrc, ticketId: "bad" }, "media_job_forbidden"],
+      [{ ...nextSrc, topicId: "bad" }, "media_job_forbidden"],
+      [{ ...nextSrc, envId: "bad" }, "media_resume_scope_mismatch"],
     ] as const, ([badSrc, code]) => rej(fEp.jobs.resume(jEp.id, badSrc), code));
-    await fEp.jobs.resume(jEp.id, nextSrc);
-    upGate.resolve();
-    mo(await fEp.settled(jEp.id), { status: NU, source: { ...wSrc, runEpoch: 3 } });
-    eq([
-      (await fEp.doc())?.jobs[jEp.id]?.originalRunEpoch,
-      (await fEp.mk({ kind: "video", source: nextSrc, inputAssetIds: [wRef.id] })).id,
-      (await fEp.resume(jEp.id, nextSrc)).status,
-    ], [1, jEp.id, RUN]);
-    const fBack = await openJobs({ adapter: FB, validateSource: async () => {} });
-    const jBk = await fBack.mk({ kind: "video", source: wSrc });
+    gate.resolve();
+    await fEp.settled(jEp.id);
+    const fBack = await openJobs({ validateSource: async () => {} });
+    const jBk = await fBack.mk({ source: wSrc });
     await fBack.jobs.resume(jBk.id, { ...wSrc, runEpoch: 4 });
     await rej(fBack.jobs.resume(jBk.id, { ...wSrc, runEpoch: 3 }), "media_resume_scope_changed");
     is((await fBack.jobs.get(jBk.id)).source.runEpoch, 4);
@@ -893,17 +732,6 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     await imgJob(f2.hub, "sg", d1!.id, rSrc);
     await waitFor(async () => stopErr.length > 0 && (await idle(f2.hub)));
     has(stopErr, "后台巡检和回报不能代替用户停止任务");
-    let needsLogin = true;
-    const fc = await attachFlowEnv(f2.hub, (r) => (r.action === "submit" ? { ...flowReply(r),
-      status: needsLogin ? "needs_login" : CMP, submitted: !needsLogin } : flowReply(r,
-      CMP)), "fl", "fp");
-    f2.setFn(() => textTurn("同步"));
-    const fj = await f2.hub.mediaJobs.create({ operationId: "fl-dual", capabilityId: fc.id,
-      kind: "video", prompt: "叶", source: rSrc });
-    await waitFor(() => f2.relays.some((t) => t.includes(`job_id=${fj.id}`) && t.includes("status=needs_user")));
-    needsLogin = false;
-    await f2.hub.mediaJobs.resume(fj.id, rSrc);
-    await waitFor(() => f2.relays.some((t) => t.includes(`job_id=${fj.id}`) && t.includes("status=completed")));
     const rDir = useTempDir("kulo-relay-restart-");
     const fr1 = await relayHub({ dir: rDir });
     const rc1 = await addCap(fr1.hub, "rc1", "Flare", FLARE, base);
@@ -925,31 +753,46 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     len(await imgParts(fr2.hub), 1);
   });
 
-  it("recovers Hub media waits across unrelated user waits, login wakeups, and epoch steer", async () => {
+  it("recovers Hub media waits across unrelated user waits, auth wakeups, and epoch steer", async () => {
     const tkt = async (h: KuloHub, id: string) => (await h.inspectTicketDetail(id)).ticket;
     const disp = (h: KuloHub, commandId: string) => h.dispatchTicket({ commandId,
-      title: commandId, goal: "生视频", scope: "当前任务", role: "developer" });
+      title: commandId, goal: "生图", scope: "当前任务", role: "developer" });
     const waitUser = (h: KuloHub, id: string) => waitFor(async () => (await tkt(h,
       id)).waiting?.reason === "user");
     const job0 = async (h: KuloHub) => (await h.mediaJobs.list())[0]!;
+    const asyncCustom: CustomImageAdapter = {
+      auth: { type: "none" },
+      generate: { path: "jobs", body: { prompt: "{{prompt}}" } },
+      response: { imagesPath: "images", base64Path: "b64" },
+      poll: { path: "jobs/{{jobId}}", idPath: "id", statusPath: "status", completeValues: ["completed"], failedValues: ["failed"], intervalMs: 60_000 },
+    };
     async function waitHub(
-      browser: (r: BrowserRequest) => BrowserResult,
+      handler: {
+        onPost: () => { status?: number; body: Record<string, unknown> };
+        onPoll: () => { status?: number; body: Record<string, unknown> };
+      },
       onRun: (x: Parameters<NonNullable<Parameters<typeof installMockExternalWorker>[1]["onRun"]>>[0], hub: KuloHub, capId: string) => Promise<void>,
     ) {
+      const srv = await createMockHttpServer({
+        "POST /v1/jobs": () => handler.onPost(),
+        "GET /v1/jobs/rem-1": () => handler.onPoll(),
+      });
       const { roles } = defaultMockRolesAndClients();
       const extRoles = {
         coder: { ...roles.coder!, dispatchPolicy: undefined },
         developer: { ...roles.coder!, id: "developer", label: "External Developer", dispatchPolicy: undefined },
       };
-      let hub!: KuloHub;
-      let capId = "";
       const f = await createHubFixture({
         prefix: "kulo-media-wait-", enableLocalEnv: true, config: { roles: extRoles },
         orchestrator: () => textTurn("收到进度。"),
       });
-      hub = f.hub;
-      capId = (await attachFlowEnv(hub, browser, "fl-w", "wt")).id;
-      installMockExternalWorker(hub, { onRun: (x) => onRun(x, hub, capId) });
+      const hub = f.hub;
+      const cap = await hub.capabilities.configure({
+        commandId: "cw", name: "Async Image", adapter: "custom-image", baseUrl: `${srv.url}/v1`,
+        modelId: "async-1", allowTaskGeneration: true, customAdapter: asyncCustom,
+        imageProfile: { formats: ["png"], supportsEdit: false, maxReferences: 0 },
+      });
+      installMockExternalWorker(hub, { onRun: (x) => onRun(x, hub, cap.id) });
       return hub;
     }
     const parkWaiting = async (h: KuloHub, tid: string, wait: { reason: "user" | "external"; detail: string; externalJobIds?: string[] }) => {
@@ -958,12 +801,15 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
         t.waiting = { ...wait, since: Date.now() };
       }, CTX);
     };
-    const h1 = await waitHub((r) => flowReply(r, CMP), async (x, h, capId) => {
-      const tk = (await h.inspectTicketDetail(x.req.taskId)).ticket;
-      await h.mediaJobs.create({ operationId: "v1", capabilityId: capId, kind: "video", prompt: "叶", source: await h.mediaSource(tk.workerConversationId!) });
-      await parkWaiting(h, x.req.taskId, { reason: "user", detail: "剪辑" });
-      x.finish("completed");
-    });
+    const h1 = await waitHub(
+      { onPost: () => ({ body: { id: "rem-1", status: "running" } }), onPoll: () => ({ body: { status: "completed", images: [{ b64: PNG64 }] } }) },
+      async (x, h, capId) => {
+        const tk = (await h.inspectTicketDetail(x.req.taskId)).ticket;
+        await h.mediaJobs.create({ operationId: "i1", capabilityId: capId, kind: "image", prompt: "叶", source: await h.mediaSource(tk.workerConversationId!) });
+        await parkWaiting(h, x.req.taskId, { reason: "user", detail: "剪辑" });
+        x.finish("completed");
+      },
+    );
     const t1 = await disp(h1, "w1");
     await waitForTicketStatus(h1, t1.id, "waiting");
     const j1 = await job0(h1);
@@ -973,14 +819,17 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     const cur1 = await tkt(h1, t1.id);
     eq([(await h1.mediaJobs.get(j1.id)).status, cur1.waiting?.externalJobIds], [CMP, undefined]);
     mo(cur1, { status: "waiting", waiting: { reason: "user" } });
-    let [p2, needL, subs2] = [0, true, 0];
+
+    let [p2, needAuth, subs2] = [0, true, 0];
     const h2 = await waitHub(
-      (r) => (r.action === "submit" ? (subs2++, flowReply(r, RUN)) : r.action === "poll" && needL ? { ...flowReply(r),
-        status: "needs_login" } : flowReply(r, CMP)),
+      {
+        onPost: () => (subs2++, { body: { id: "rem-1", status: "running" } }),
+        onPoll: () => (needAuth ? { status: 401, body: { error: "auth" } } : { body: { status: "completed", images: [{ b64: PNG64 }] } }),
+      },
       async (x, h, capId) => {
         if (++p2 === 1) {
           const tk = (await h.inspectTicketDetail(x.req.taskId)).ticket;
-          const jb = await h.mediaJobs.create({ operationId: "v2", capabilityId: capId, kind: "video", prompt: "叶", source: await h.mediaSource(tk.workerConversationId!) });
+          const jb = await h.mediaJobs.create({ operationId: "i2", capabilityId: capId, kind: "image", prompt: "叶", source: await h.mediaSource(tk.workerConversationId!) });
           await parkWaiting(h, x.req.taskId, { reason: "external", detail: "等", externalJobIds: [jb.id] });
           x.finish("completed");
           return;
@@ -1000,39 +849,10 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     await h2.mediaJobs.resume(j2.id);
     await waitUser(h2, t2.id);
     expect((await tkt(h2, t2.id)).waiting?.externalJobIds).toContain(j2.id);
-    needL = false;
+    needAuth = false;
     await h2.mediaJobs.resume(j2.id);
     await waitForTicketStatus(h2, t2.id, "ready");
     is(subs2, 1);
-    let [p3, loggedIn, subs3, acc3] = [0, false, 0, 0];
-    const h3 = await waitHub(
-      (r) => (r.action !== "submit" ? flowReply(r, CMP) : (subs3++, loggedIn ? (acc3++, { ...flowReply(r),
-        status: CMP, submitted: true }) : { ...flowReply(r), status: "needs_login",
-        submitted: false })),
-      async (x, h, capId) => {
-        if (++p3 === 1) {
-          const tk = (await h.inspectTicketDetail(x.req.taskId)).ticket;
-          const jb = await h.mediaJobs.create({ operationId: "v3", capabilityId: capId, kind: "video", prompt: "花", source: await h.mediaSource(tk.workerConversationId!) });
-          await parkWaiting(h, x.req.taskId, { reason: "external", detail: "等", externalJobIds: [jb.id] });
-          x.finish("completed");
-          return;
-        }
-        if (p3 === 2) {
-          const jb = await h.mediaJobs.resume((await job0(h)).id, await h.mediaSource((await h.inspectTicketDetail(x.req.taskId)).ticket.workerConversationId!));
-          await parkWaiting(h, x.req.taskId, { reason: "external", detail: "等", externalJobIds: [jb.id] });
-          x.finish("completed");
-          return;
-        }
-        await x.callHubTool(h, "kulo_task_report", { state: "ready", summary: "完成" });
-        x.finish("completed");
-      },
-    );
-    const t3 = await disp(h3, "w3");
-    await waitUser(h3, t3.id);
-    loggedIn = true;
-    await h3.steerTicket({ ticketId: t3.id, commandId: "lc", text: "已登录" });
-    await waitForTicketStatus(h3, t3.id, "ready");
-    eq([(await h3.mediaJobs.list()).length, subs3, acc3, p3], [1, 2, 1, 3]);
   });
 
   it("scopes PeerMediaSessionStore across relay/LAN switches, discovery, invalidation, proxy", () => {

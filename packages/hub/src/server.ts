@@ -3,22 +3,22 @@ import http from "node:http";
 import path from "node:path";
 import { URL, fileURLToPath } from "node:url";
 import { DeviceRoleTransitions, PublicIngressManager, localListenerOrigin, type LocalInstanceOwner } from "@kulo/env";
-import { KULO_VERSION, type DevicePeerConfig, type NativeAppPermissionKind } from "@kulo/protocol";
+import { KULO_VERSION, PERSONAL_BRIDGE_BASE_PATH, type DevicePeerConfig, type NativeAppPermissionKind } from "@kulo/protocol";
 import { resolveClusterPaths, type ClusterPaths } from "./cluster-lifecycle.js";
 import { mediaUploadAccess } from "./upload-access.js";
 import { openNativePermissionSettings } from "./connection-applications.js";
 import type { ConnectionVaultKeyStore } from "./connection-vault.js";
-import { readJsonBody, readJsonObject, withRequestAbortSignal } from "./core/http-router.js";
+import { readJsonBody, readJsonObject } from "./core/http-router.js";
 import { DeviceConnectionError, DeviceInterconnectionManager } from "./devices.js";
 import type { KuloHub } from "./hub.js";
-import { MEMORY_LLM_BRIDGE_PATH, MemoryLlmBridgeError } from "./memory-llm-bridge.js";
 import { startMcpAppSandboxProxyServer, type McpAppSandboxProxyServer } from "./mcp-app-sandbox-proxy.js";
 import type { MobileConnectorOptions } from "./mobile-connector.js";
 import { createPushWiring } from "./push-wiring.js";
 import { handleAppRoutes } from "./http/app-routes.js";
+import { handlePersonalBridgeRoutes, handleRemoteAgentApiRoutes } from "./http/agent-bridge-routes.js";
 import { handleWatchClientRoutes } from "./http/client-commands.js";
 import { createClusterServerRuntime, type HubServerState } from "./http/cluster-server.js";
-import { closeHttpServer, errMsg, isJsonSyntaxError, sendHubHttpError, writeResponse, type HubHttpRouteContext } from "./http/context.js";
+import { closeHttpServer, errMsg, sendHubHttpError, writeResponse, type HubHttpRouteContext } from "./http/context.js";
 import { createDeviceSshRuntime } from "./http/device-ssh-routes.js";
 import {
   handleConnectionEntryRoutes, handleDevicesAndClusterRoutes,
@@ -167,6 +167,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
     getClusterEpoch: () => devices.clusterEpoch,
   });
   const sshRuntime = createDeviceSshRuntime({
+    stateDir: hub.config.stateDir,
     connections: hub.connectionManager, devices, hubPort: () => state.port,
     ensureEnabled: async () => {
       await cluster.applyInterconnectionEnabled(true, false, false);
@@ -176,11 +177,12 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   state.sshRuntime = sshRuntime;
 
   const tryServeStaticAsset = createStaticAssetHandler({ webDistDir, getMcpAppSandboxOrigin: () => mcpAppSandboxProxy?.origin });
-  const deviceRouteDeps = { ...cluster, sshDevices: sshRuntime.connector, sshJobs: sshRuntime.jobs, cloudP2p: pushWiring.cloudP2p };
+  const deviceRouteDeps = { ...cluster, sshDevices: sshRuntime.connector, sshJobs: sshRuntime.jobs, localSshHosts: sshRuntime.localHosts, cloudP2p: pushWiring.cloudP2p };
   const apiHandlers: ReadonlyArray<(ctx: HubHttpRouteContext) => Promise<boolean>> = [
     wsHub.handleAssistantStreamRoute, pushWiring.handlePushRoutes, handleVoiceAssistantConnectionsRoutes,
     (ctx) => handlePublicAccessRoutes(ctx, { ...cluster, getSandboxPort: () => mcpAppSandboxProxy?.port, disconnectRelay: (id) => cluster.relayBridge.disconnectDevice(id) }),
     (ctx) => handleDevicesAndClusterRoutes(ctx, deviceRouteDeps),
+    handleRemoteAgentApiRoutes,
     handleAppRoutes, handleSettingsProvidersRoutes,
   ];
 
@@ -198,27 +200,19 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
         if (!state.closing) hub.localInstance.proveLocalIdentity(req, res, authToken);
         return sendJson(res, 200, { ok: true, version: KULO_VERSION });
       }
-      if (req.method === "POST" && pathname === MEMORY_LLM_BRIDGE_PATH) {
-        if (state.closing || !hub.memoryLlmBridge.authenticate(req)) {
-          return sendJson(res, 401, { error: { code: "bridge_unauthorized", message: "未授权的记忆模型桥接请求。", retryable: false } });
-        }
-        await withRequestAbortSignal(req, res, async (signal) => {
-          try {
-            sendJson(res, 200, await hub.memoryLlmBridge.handleCall(await readJsonBody(req, 4 * 1024 * 1024), signal));
-          } catch (error) {
-            if (error instanceof MemoryLlmBridgeError) sendJson(res, error.status, { error: error.body });
-            else if (isJsonSyntaxError(error)) sendJson(res, 400, { error: { code: "invalid_request", message: "请求 JSON 格式无效。", retryable: false } });
-            else sendJson(res, 500, { error: { code: "upstream_error", message: hub.connectionManager.redact(error instanceof Error ? error.message : "记忆模型调用失败。"), retryable: true } });
-          }
-        });
-        return;
-      }
       const preCtx = { req, res, parsedUrl, pathname, readJsonBody, sendJson, requestOrigin: cluster.requestOrigin };
       if (await handleMobileEntryRoutes(preCtx, deviceRouteDeps)) return;
       if (await handlePreAuthClusterAndPairRoutes(preCtx, { ...cluster, hub, isClosing: () => state.closing })) return;
       if (await mediaHttp(req, res, parsedUrl)) return;
       const haTts = /^\/_ha-tts\/([a-f0-9]{64})$/.exec(pathname);
       if (haTts) return void hub.haLanAudio.handleRequest(req, res, haTts[1]!);
+      if (await handlePersonalBridgeRoutes(req, res, parsedUrl, pathname, {
+        bridge: hub.remoteAgents.bridge,
+        oauth: hub.remoteAgents.oauth,
+        publicBaseUrl: () => hub.remoteAgents.ingress.getBridgeEndpointBase() || `${cluster.requestOrigin(req)}${PERSONAL_BRIDGE_BASE_PATH}`,
+        redact: (text) => hub.connectionManager.redact(text),
+        isClosing: () => state.closing,
+      })) return;
       if (pathname.startsWith("/api/")) {
         const authority = cluster.requestAuthority(req, parsedUrl);
         const routeCtx: HubHttpRouteContext = {
@@ -285,7 +279,6 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
     try {
       httpServer.once("close", () => hub.setLanHttpEndpoint(undefined));
       httpServer.once("close", hub.localInstance.publish(bound));
-      httpServer.once("close", hub.memoryLlmBridge.publish(bound.port));
       if (options.runtimeOwner) httpServer.once("close", options.runtimeOwner.publish(bound));
     } catch (error) {
       await closeHttpServer(httpServer);

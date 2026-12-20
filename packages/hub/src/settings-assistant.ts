@@ -350,7 +350,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
   #agent(context?: P.SettingsAssistantContext) {
     const mod = context?.module;
     const modExts: Partial<Record<P.SettingsAssistantModule, CX.SettingsAssistantHost["modelExtensions"]>> = {
-      capabilities: this.#h.capabilityExtensions, identity: this.#h.memoryExtensions, appearance: this.#h.appearanceExtensions,
+      capabilities: this.#h.capabilityExtensions, appearance: this.#h.appearanceExtensions,
       models: this.#h.modelExtensions, workers: context?.active === true ? this.#h.agentConfigurationExtensions : undefined,
     };
     const extensions = [...new Set([

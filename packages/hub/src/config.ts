@@ -9,12 +9,6 @@ export const DEFAULT_MAX_TOKENS = 64_000;
 export const DEFAULT_COMPACTION_CONFIG: P.CompactionConfig = {
   enabled: true, reserveTokens: 16_384, keepRecentTokens: 24_000, backgroundTokens: 32_768,
 };
-export const DEFAULT_MEMORY_CONFIG: P.HindsightMemoryConfig = {
-  accessMode: "kulo", enabled: false, endpoint: "http://127.0.0.1:8888", endpoints: [], caCertPem: "",
-  routerApiKeyEnv: "KULO_HINDSIGHT_ROUTER_API_KEY", workerApiKeyEnv: "KULO_HINDSIGHT_WORKER_API_KEY",
-  sharedReadApiKeyEnv: "KULO_HINDSIGHT_SHARED_READ_API_KEY", authFile: "", autoAttachTopLevelRouters: true,
-  banks: { private: "kulo-core", shared: "kulo-shared" },
-};
 export const DEFAULT_SOFT_BACKGROUND_TRIGGER_TOKENS = 128_000;
 export const CANDIDATE_CHAT_SOFT_BACKGROUND_TRIGGER_TOKENS = 72_000;
 export const CANDIDATE_CHAT_KEEP_RECENT_TOKENS = 16_000;
@@ -100,7 +94,7 @@ export interface KuloHubConfig {
   localEnvId?: string; localEnvRoot?: string; localEnvName?: string; extraProtectedPaths?: string[];
   customization?: KuloCustomizationConfig; maxConcurrentWorkers: number; maxSubagentsPerTicket: number;
   watchdogMinutes: number; inlineDispatchWaitMs?: number; completedTaskDisplayHours?: P.CompletedTaskDisplayHours;
-  model: KuloModelConfig; roles: Record<string, P.RolePreset>; memory: P.HindsightMemoryConfig; presentation: P.PresentationConfig;
+  model: KuloModelConfig; roles: Record<string, P.RolePreset>; presentation: P.PresentationConfig;
 }
 export type KuloHubConfigOverrides = Omit<Partial<KuloHubConfig>, "model"> & { model?: Partial<KuloModelConfig>; normalSlots?: number };
 
@@ -148,11 +142,6 @@ function parseEnvTokens(raw: string | undefined): Record<string, string> {
   return result;
 }
 
-const parseBool = (raw: string | undefined, fb: boolean) => {
-  const lo = raw?.trim().toLowerCase();
-  return lo && ["1", "true", "yes", "on"].includes(lo) ? true : lo && ["0", "false", "no", "off"].includes(lo) ? false : fb;
-};
-
 export const parseThinking = (raw: string | undefined, fb: P.ThinkingEffort): P.ThinkingEffort => {
   const v = raw?.trim();
   return v && v !== "auto" && /^[a-zA-Z0-9_.:-]{1,96}$/.test(v) ? v : fb;
@@ -196,18 +185,6 @@ export function resolveHubConfig(overrides: KuloHubConfigOverrides = {}): KuloHu
     ...p, ...(p.api === "google-vertex" ? P.normalizeVertexConfig({ vertexProject, vertexLocation }) : undefined),
   }));
 
-  const mem = overrides.memory;
-  const memory: P.HindsightMemoryConfig = {
-    ...DEFAULT_MEMORY_CONFIG, ...mem,
-    enabled: mem?.enabled ?? parseBool(env.KULO_HINDSIGHT_ENABLED, false),
-    endpoint: mem?.endpoint ?? (env.KULO_HINDSIGHT_URL?.trim() || DEFAULT_MEMORY_CONFIG.endpoint),
-    endpoints: mem?.endpoints ?? (env.KULO_HINDSIGHT_ENDPOINTS?.trim() ?? "").split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
-    banks: {
-      private: mem?.banks?.private ?? (env.KULO_HINDSIGHT_PRIVATE_BANK?.trim() || "kulo-core"),
-      shared: mem?.banks?.shared ?? (env.KULO_HINDSIGHT_SHARED_BANK?.trim() || "kulo-shared"),
-    },
-  };
-
   const completedTaskDisplayHours = overrides.completedTaskDisplayHours === undefined ? 3 : overrides.completedTaskDisplayHours;
   if (completedTaskDisplayHours !== null && ![1, 3, 6].includes(completedTaskDisplayHours)) {
     throw new Error("已完成任务显示时长需为 1、3、6 小时或一直显示。");
@@ -239,7 +216,7 @@ export function resolveHubConfig(overrides: KuloHubConfigOverrides = {}): KuloHu
       }),
       ...(apiMode === "google-vertex" ? P.normalizeVertexConfig(m ?? {}) : undefined),
     },
-    roles, memory,
+    roles,
     presentation: compact({
       agentName: overrides.presentation?.agentName ?? "Kulo",
       workbenchName: overrides.presentation?.workbenchName ?? "Kulo's table",

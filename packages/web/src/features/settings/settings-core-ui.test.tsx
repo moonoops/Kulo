@@ -119,7 +119,7 @@ describe("settings controls and layout accessibility", () => {
     setLanguage("zh-CN");
 
     const identity = ssr(<IdentityModule settings={settings} onSettingsUpdated={noop} />);
-    expect(identity).toContain("启用长期记忆");
+    expect(identity).toContain("启用内置记忆");
     cnt(identity, /data-inert="true"/g, 3);
 
     for (const [autoArchiveEnabled, autoArchiveDays, count] of [[undefined, undefined, 4], [true, 14, 4], [false, 30, 3]] as const) {
@@ -257,7 +257,7 @@ describe("settings assistant boundaries and visible states", () => {
   const renderPanel = (module: Parameters<typeof SettingsAssistantPanel>[0]["module"], over: Partial<Parameters<typeof SettingsAssistantPanel>[0]> = {}) => ssr(
     <SettingsAssistantPanel module={module} agentName="Kulo" settings={over.settings ?? settings} envs={[]}
       snapshot={over.snapshot ?? EMPTY_SETTINGS_ASSISTANT} loaded={over.loaded ?? true} connected={over.connected ?? true}
-      error={over.error ?? null} controls={over.controls ?? mc()} memoryServiceSnapshot={over.memoryServiceSnapshot} />,
+      error={over.error ?? null} controls={over.controls ?? mc()} />,
   );
 
   it("offers direct controls with one chat app and keeps drafts, existing approvals and opt-in settings chat", () => {
@@ -392,17 +392,10 @@ describe("settings assistant boundaries and visible states", () => {
         },
       },
       error: "保存失败 api_key=secret-placeholder",
-      memoryServiceSnapshot: {
-        revision: 1, deviceName: "Mac", platform: "darwin", installed: true, running: false, connection: settings.blocks.memory.value,
-        jobs: [{ id: "j1", clientId: "tab-a", operation: "deploy", status: "failed", stage: "未完成", title: "部署 Hindsight", changes: [], deviceName: "Mac", createdAt: 1, updatedAt: 2 }],
-        inputs: [],
-      },
     });
     cnt(orderedHtml, /kulo-message-motion/g, 2);
     expect(orderedHtml.indexOf('aria-label="先前操作"')).toBeLessThan(orderedHtml.indexOf("第一轮"));
     expect(orderedHtml.indexOf("第一轮")).toBeLessThan(orderedHtml.indexOf('aria-label="本轮操作"'));
     has(orderedHtml, [], ["幽灵导航", "sk-testonly0000000000", "secret-placeholder"]);
-    expect(orderedHtml.indexOf('class="kulo-settings-assistant-pinned"'))
-      .toBeLessThan(orderedHtml.indexOf('class="kulo-settings-assistant-scroll"'));
   });
 });

@@ -37,6 +37,7 @@ import {
 } from "./warm-session-pool.js";
 export { augmentedNativePath, parseLoginShellPathOutput, primeLoginShellPath, resolveLoginShellPath };
 export { connectCodex, probeCodexQuota } from "./external-agent-codex.js";
+export { connectPi, detectPiAuthenticated, PI_CAPABILITY_HINTS } from "./external-agent-pi.js";
 
 type Kind = ExternalAgentKind;
 type Model = ExternalAgentModelInfo;
@@ -86,7 +87,7 @@ export const externalCapabilities = (kind: Kind): ExternalAgentCapabilities => {
   return { resume: s, cancel: s, models: s, permissions: s, collaboration: s, terminalEvidence: kind === "grok-bot" ? "observed" : s ? "native" : "none" };
 };
 export const kindBinary: Partial<Record<Kind, string>> = {
-  codex: "codex", "claude-code": "claude",
+  codex: "codex", "claude-code": "claude", pi: "pi",
   ...Object.fromEntries(Object.values(ACP_FLAVORS).filter((f): f is NonNullable<typeof f> => Boolean(f)).map((f) => [f.kind, f.binary])),
 };
 

@@ -16,7 +16,7 @@ export const PUSH_V2_SYNC_CAPABILITY = "push-v2" as const;
 export interface AgentTransportTarget { wsUrl: string; spkiSHA256?: string; }
 export type AgentTransportSelector = (signal: AbortSignal) => Promise<AgentTransportTarget>;
 
-const DETECTED_CAPS = new Set(["flow-browser", "agent-browser", "agent-browser-v2", "agent-desktop", PUSH_V2_SYNC_CAPABILITY]);
+const DETECTED_CAPS = new Set(["agent-browser", "agent-browser-v2", "agent-desktop", PUSH_V2_SYNC_CAPABILITY]);
 
 export class AgentTransportDialer {
   #attempt?: { controller: AbortController; selecting: boolean };
@@ -182,10 +182,10 @@ export interface AgentRegistrationOptions {
 
 export function buildPiEnvRegistration(
   opts: AgentRegistrationOptions,
-  state: { rootDir: string; hubInstanceId?: string; activeStreams: P.StreamResumeState[]; browserAvailable: boolean; computerCapabilities: readonly string[] },
+  state: { rootDir: string; hubInstanceId?: string; activeStreams: P.StreamResumeState[]; computerCapabilities: readonly string[] },
 ): EnvMsg<"env.register"> {
   const capabilities = buildNodeCapabilities({
-    macosCap: "macos-gui", browserAvailable: state.browserAvailable, computerCapabilities: state.computerCapabilities,
+    macosCap: "macos-gui", computerCapabilities: state.computerCapabilities,
     extra: [
       P.STREAM_RESUME_CAPABILITY, P.CLUSTER_FAILOVER_CAPABILITY, P.PUBLIC_RELAY_CAPABILITY,
       ...(opts.warmStandbyCapable ? [P.WARM_STANDBY_CAPABILITY, P.BUILTIN_MEMORY_SYNC_CAPABILITY, PUSH_V2_SYNC_CAPABILITY] : []),

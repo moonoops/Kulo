@@ -301,7 +301,7 @@ const validBaseScope = (o: { runId: string; taskId: string; runEpoch: number; cw
 
 export interface ExternalAgentMcpScope {
   runId: string; taskId: string; runEpoch: number; cwd: string; allowSubagents: boolean;
-  hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "hindsight" | "builtin";
+  hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "builtin";
   browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean;
   enabledTools?: readonly string[];
 }
@@ -311,7 +311,7 @@ export interface ExternalAgentMcpOptions extends ExternalAgentMcpScope {
 }
 export type ExternalAgentMcpServer = LoopbackMcpServer<string>;
 
-type ExtGroup = "core" | "collab" | "bmem" | "mem" | "conn" | "browser" | "desktop" | "android" | "skill" | "web" | "living";
+type ExtGroup = "core" | "collab" | "bmem" | "conn" | "browser" | "desktop" | "android" | "skill" | "web" | "living";
 const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpToolDef<K>] } = {
   kulo_task_context: ["core", T("kulo_task_context", "Read task metadata and workspace paths.", O({}), true)],
   kulo_task_report: ["core", T("kulo_task_report", "Report progress, blocked question, or final results/files.", O({
@@ -329,10 +329,7 @@ const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpTo
     mode: E(["sync_wait", "async_report"]), timeout_ms: I(1000, 300_000),
   }, ["request_id", "agent_id", "goal"]), false)],
   kulo_memory_recall: ["bmem", T("kulo_memory_recall", "Recall shared project memory.", O({ query: S(3000), budget: E(["low", "mid", "high"]), max_tokens: I(100, 4000) }, ["query"]), true)],
-  kulo_memory_search_pages: ["mem", T("kulo_memory_search_pages", "Search Knowledge Pages.", O({ query: S(2000) }, ["query"]), true)],
-  kulo_memory_read_page: ["mem", T("kulo_memory_read_page", "Read Knowledge Page by ID.", O({ page_id: S(240) }, ["page_id"]), true)],
   kulo_memory_ingest: ["bmem", T("kulo_memory_ingest", "Retain verified project facts.", O({ title: S(240), content: S(24_000) }, ["title", "content"]), false)],
-  kulo_memory_reflect: ["mem", T("kulo_memory_reflect", "Synthesize rationale from memory.", O({ query: S(2000), budget: E(["low", "mid", "high"]) }, ["query"]), true)],
   kulo_connections: ["conn", T("kulo_connections", "List authorized connections.", O({}), true)],
   kulo_connection_use: ["conn", T("kulo_connection_use", "Run authorized connection action.", O({
     connection_id: S(256), operation: E(["ssh", "http", "app", "mcp", "information"]),
@@ -362,7 +359,6 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
     if (g === "core") return true;
     if (g === "collab") return Boolean(o.allowSubagents);
     if (g === "bmem") return allowSet ? o.memoryEnabled !== false : Boolean(o.memoryEnabled);
-    if (g === "mem") return (allowSet ? o.memoryEnabled !== false : Boolean(o.memoryEnabled)) && o.memoryMode !== "builtin";
     if (g === "conn") return allowSet ? o.hasConnections !== false : Boolean(o.hasConnections);
     if (g === "browser") return allowSet ? o.browserPoolEnabled !== false : Boolean(o.browserPoolEnabled);
     if (g === "desktop") return allowSet ? o.desktopEnabled !== false : Boolean(o.desktopEnabled);

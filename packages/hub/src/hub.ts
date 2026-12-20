@@ -8,12 +8,11 @@ import type { ChatMessageSource } from "./chat-submissions.js";
 import { migrateLegacyLocalReferences } from "./cluster-migration.js";
 import { openHubRuntime } from "./core/hub-bootstrap.js";
 import { computeHubUsageStats } from "./core/hub-confirmations.js";
-import { assertMemoryIdentitySeparation, type HubEventListener, type KuloHubInitOptions } from "./core/hub-extensions.js";
+import type { HubEventListener, KuloHubInitOptions } from "./core/hub-extensions.js";
 import type { ClusterDirtyKind } from "./core/hub-kernel.js";
 import { buildImageTestOperationId, DEFAULT_IMAGE_TEST_PROMPT, HubRuntime, type HubRuntimeInit } from "./core/hub-runtime.js";
 import { compact } from "./core/validation.js";
 import * as DR from "./delivery-receipts.js";
-import { probeHindsightConnection } from "./hindsight.js";
 import { extractDisplayMessages, extractLiveState } from "./hub-display-projection.js";
 import type { TopicView } from "./hub-topic-manager.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
@@ -124,8 +123,8 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   updateSettingsBlock(block: P.SettingsBlockName, expectedRev: number, value: unknown, c = BG) {
     return this.#commitSettings(c, block === "executor", async (doc, tx) => {
       const draft = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-      const privatePath = String(block === "identity" ? draft.directory ?? "" : block === "memory" ? draft.authFile ?? "" : "").trim();
-      const changed = block === "identity" ? privatePath !== doc.identity.directory : block === "memory" && privatePath !== doc.memory.authFile;
+      const privatePath = String(block === "identity" ? draft.directory ?? "" : "").trim();
+      const changed = block === "identity" && privatePath !== doc.identity.directory;
       if (changed) {
         const tickets = Object.values((await tx.doc(KuloStateDoc)).tickets);
         if (tickets.some((t) => t.status === "running")) throw new S.SettingsUpdateError(400, "请先停止正在运行的后台任务，再切换私有文件路径。");
@@ -142,9 +141,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
           }
         }
       }
-      const msg = S.applySettingsBlockUpdate(doc, block, expectedRev, value);
-      if (block === "memory") assertMemoryIdentitySeparation(doc.memory, this.config, this.envManager);
-      return msg;
+      return S.applySettingsBlockUpdate(doc, block, expectedRev, value);
     });
   }
 
@@ -157,13 +154,10 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
       if (Object.values((await tx.doc(KuloStateDoc)).tickets).some((t) => t.status === "running")) {
         throw new S.SettingsUpdateError(400, "请先停止正在运行的后台任务，再恢复历史设置。");
       }
-      const msg = S.rollbackSettingsToSnapshot(doc, toRev, expectedRev, this.config.memory, opts);
-      assertMemoryIdentitySeparation(doc.memory, this.config, this.envManager);
-      return msg;
+      return S.rollbackSettingsToSnapshot(doc, toRev, expectedRev, opts);
     });
   }
 
-  probeMemory(sig?: AbortSignal) { return probeHindsightConnection(this._liveSettings.memory, sig); }
   computeUsageStats(range: "today" | "7" | "30" = "today", c = BG) { return computeHubUsageStats(this, range, c); }
 
   async getRecentWork(tid = "root", c = BG): Promise<P.RecentWorkSnapshot> {

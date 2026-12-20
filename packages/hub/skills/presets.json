@@ -19,21 +19,13 @@
       "condition": { "mediaKind": "image" }
     },
     {
-      "id": "video-generation",
-      "directory": "video-generation",
-      "audiences": ["chat", "worker"],
-      "enabled": true,
-      "hidden": true,
-      "condition": { "mediaKind": "video" }
-    },
-    {
       "id": "browser-automation",
       "directory": "browser-automation",
       "audiences": ["chat", "worker"],
       "enabled": true,
       "hidden": true,
       "condition": { "capability": "agent-browser" },
-      "upstream": { "repository": "vercel-labs/agent-browser", "ref": "f0a98351ec920bd826b22c98dacf8414f04b9832", "version": "0.45.0", "sourcePath": "skill-data/core", "license": "Apache-2.0" }
+      "upstream": { "repository": "vercel-labs/agent-browser", "ref": "d0f06133e8e30f699c6ac7d435e4dd04c899beea", "version": "0.45.1", "sourcePath": "skill-data/core", "license": "Apache-2.0" }
     },
     {
       "id": "desktop-automation",
@@ -42,7 +34,7 @@
       "enabled": true,
       "hidden": true,
       "condition": { "capability": "agent-desktop" },
-      "upstream": { "repository": "vercel-labs/agent-desktop", "ref": "43d839c169979447d3f2773193fc99e41ee7fcde", "version": "1.4.0", "sourcePath": "crates/core/src/commands/skills.rs", "license": "Apache-2.0" }
+      "upstream": { "repository": "vercel-labs/agent-desktop", "ref": "e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29", "version": "1.4.1", "sourcePath": "crates/core/src/commands/skills.rs", "license": "Apache-2.0" }
     },
     {
       "id": "android-automation",
@@ -59,14 +51,6 @@
       "enabled": true,
       "hidden": true,
       "condition": { "customizationEnabled": true }
-    },
-    {
-      "id": "hindsight-knowledge",
-      "directory": "hindsight-knowledge",
-      "audiences": ["chat", "worker"],
-      "enabled": true,
-      "hidden": true,
-      "condition": { "memoryKnowledgeEnabled": true }
     }
   ]
 }

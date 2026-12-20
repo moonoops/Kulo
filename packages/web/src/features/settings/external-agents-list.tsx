@@ -125,8 +125,8 @@ export function ExternalClientsList({
   );
 }
 
-export function ExternalClientsModule({ connected = true, appsPage = false, settings, envs = [], onSettingsUpdated }: {
-  appsPage?: boolean; connected?: boolean; settings: KuloSettingsView; envs?: EnvNodeDescriptor[]; onSettingsUpdated: (next: KuloSettingsView) => void;
+export function ExternalClientsModule({ connected = true, settings, envs = [], onSettingsUpdated }: {
+  connected?: boolean; settings: KuloSettingsView; envs?: EnvNodeDescriptor[]; onSettingsUpdated: (next: KuloSettingsView) => void;
 }) {
   const { t } = useI18n();
   const { value: roles, revision } = settings.blocks.roles;
@@ -165,10 +165,10 @@ export function ExternalClientsModule({ connected = true, appsPage = false, sett
     <div className="kulo-settings-form" aria-busy={busy}>
       <div inert={busy || undefined} className="flex min-w-0 flex-col gap-6">
         <SettingsSection
-          title={appsPage ? t("AI 应用", "AI apps") : t("第三方 Agent", "Third-party Agents")}
+          title={t("第三方 Agent", "Third-party Agents")}
           action={
             <Button ref={triggerRef} size="sm" variant="secondary" isDisabled={busy || !connected} onPress={() => setConnectOpen(true)}>
-              <KuloIcon name="add" size={16} />{appsPage ? t("连接应用", "Connect app") : t("连接客户端", "Connect client")}
+              <KuloIcon name="add" size={16} />{t("连接客户端", "Connect client")}
             </Button>
           }
         >

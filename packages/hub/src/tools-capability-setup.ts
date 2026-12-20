@@ -39,7 +39,7 @@ export interface AppearanceCustomizationHost {
   propose: (customization: P.AppearanceCustomization, commandId: string) => Promise<unknown>;
 }
 
-const CFG_KEYS = kset("id name adapter baseUrl modelId browserEnvId profileRef credentialProviderId enabled isDefault allowTaskGeneration maxOutputs imageProfile defaults routing customAdapter");
+const CFG_KEYS = kset("id name adapter baseUrl modelId credentialProviderId enabled isDefault allowTaskGeneration maxOutputs imageProfile defaults routing customAdapter");
 const CUSTOM_IMG = {
   adapter: "custom-image",
   imageProfile: {
@@ -63,7 +63,6 @@ const ADAPTERS = [
   { id: "openai-image", baseUrl: "https://api.openai.com/v1", input: "text, reference images", output: "image" },
   { id: "gemini-image", baseUrl: "https://generativelanguage.googleapis.com/v1beta", input: "text, reference images", output: "image" },
   { id: "vertex-image", baseUrl: "https://aiplatform.googleapis.com/v1", input: "text, reference images", output: "image" },
-  { id: "flow-browser", modelId: "auto", input: "text", output: "subscription web video", billing: "Flow membership credits only" },
 ];
 const LABELS = { remove: "移除能力", check: "检查能力连接", enable: "启用能力", disable: "停用能力" } as const;
 const prefs = ({ name, enabled, allowTaskGeneration, maxOutputs }: P.CapabilityRecord) =>
@@ -185,18 +184,11 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
           const expectedRevision = undo?.before.kind === "capability" ? undo.before.capability.revision : id ? prev.capabilities[id] : undefined;
           return act(api.callId, id ? "更新能力" : "添加能力", [String(val.name ?? "能力")], async () => {
             const client = await ctx(), h = get();
-            if (val.adapter !== "flow-browser") {
-              const draft = await h.imageConfiguration.updateDraft({
-                clientId: client.clientId, expectedRevision: prev.imageDraftRevision ?? 0,
-                config: { ...val, ...(id ? { expectedRevision } : {}) } as unknown as P.ImageCapabilityConfiguration,
-              });
-              return h.imageConfiguration.saveDraft({ clientId: client.clientId, expectedRevision: draft.revision, commandId: api.callId });
-            }
-            const saved = await h.capabilities.configure({
-              ...val, commandId: api.callId, ...(id ? { expectedRevision } : {}),
-            } as P.CapabilityConfigurationInput);
-            const input = saved.status !== "ready" ? await h.capabilities.requestInput(saved.id, "browser", client.clientId) : undefined;
-            return { capability: saved, ...(input ? { input } : {}) };
+            const draft = await h.imageConfiguration.updateDraft({
+              clientId: client.clientId, expectedRevision: prev.imageDraftRevision ?? 0,
+              config: { ...val, ...(id ? { expectedRevision } : {}) } as unknown as P.ImageCapabilityConfiguration,
+            });
+            return h.imageConfiguration.saveDraft({ clientId: client.clientId, expectedRevision: draft.revision, commandId: api.callId });
           }, undefined, undo);
         }),
       tool("kulo_image_models_discover", "Discover candidate image models from reusable API connections. 关键词：探测图像模型 发现画图模型列表",
@@ -251,8 +243,8 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
             undo,
           );
         }, true),
-      tool("kulo_capability_input", "Request in-chat `secret` or `browser` Flow input. 关键词：输入能力密钥 登录Flow浏览器",
-        { id: reqStr(), kind: strEnum(["secret", "browser"]) },
+      tool("kulo_capability_input", "Request in-chat `secret` capability input. 关键词：输入能力密钥",
+        { id: reqStr(), kind: strEnum(["secret"]) },
         async ({ id, kind }) => get().capabilities.requestInput(id, kind, (await ctx()).clientId), true),
       tool("kulo_skill_manage", "Manage Skills (`import`, `enable`, `disable`, `update`, `rollback`, `remove`). 关键词：导入管理技能 启用停用删除Skill",
         { action: strEnum(["import", "enable", "disable", "update", "rollback", "remove"]), id: optStr(), source: optStr(), audiences: opt(arr(oneOf(["settings", "chat", "worker"]))) },
@@ -351,7 +343,7 @@ export interface SkillToolsOptions {
   audience: (api: Pick<ToolExecutionApi, "conversationId">) => P.SkillAudience | Promise<P.SkillAudience>;
   runtimeContext?: (
     api: Pick<ToolExecutionApi, "conversationId" | "env"> & Partial<Pick<ToolExecutionApi, "taskId">>, context: Context,
-    requirements: { targetDevice: boolean; reactWorkspace: boolean; media: boolean; android: boolean; customization: boolean; memoryKnowledge: boolean; catalogOnly?: boolean },
+    requirements: { targetDevice: boolean; reactWorkspace: boolean; media: boolean; android: boolean; customization: boolean; catalogOnly?: boolean },
   ) => Promise<SkillRuntimeContext | undefined>;
   executionScope?: (api: ToolExecutionApi) => Promise<{ scratchDir: string; assertActive: () => Promise<void> }>;
 }

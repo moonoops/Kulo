@@ -58,7 +58,7 @@
 - **Active-Standby Failover**: Pair a Standby Hub for live incremental state sync and automatic failover if the primary host goes offline, with split-brain protection and lossless failback on recovery.
 - **All Clients + Android Env Control**: Desktop, Web, terminal CLI, iPhone, standalone Apple Watch, and Android all connect seamlessly. iOS and watchOS handle chat, encrypted notifications, and Apple Health sync; **Android can also operate as a Hub-controlled Execution Environment (Env)** under granular permission groups. Routing automatically prefers **LAN → Public → Official Cloudflare Workers P2P/Relay → Tailscale**.
 - **P2P & Private Push Services**: Official and self-hostable [`@kulo/p2p-signal`](packages/p2p-signal/README.md) assists only with P2P connection setup and never forwards payloads. [`@kulo/push-relay`](packages/push-relay/README.md) delivers end-to-end encrypted alerts without reading plaintext content, alongside direct APNs and Bark / ntfy / Webhook.
-- **Memory & Integrations**: Built-in SQLite memory (`pi-durable` + `memory.sqlite`) provides cross-chat continuity, with optional [Hindsight](integrations/hindsight/README.md) dual-bank isolation. Connects to 10+ external ACP agents, standard MCP servers, and personal apps (Lark/Feishu, Spark Mail, Home Assistant, Apple Health).
+- **Memory & Integrations**: Built-in SQLite memory (`pi-durable` + `memory.sqlite`) provides cross-chat continuity and dual-bank isolation between private personal memory and shared project memory. Connects to 10+ external ACP agents, standard MCP servers, and personal apps (Lark/Feishu, Spark Mail, Home Assistant, Apple Health).
 
 ---
 
@@ -69,16 +69,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-agent-flow-en-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-agent-flow-en-light.svg">
-    <img src="assets/readme/kulo-agent-flow-en-light.svg" alt="Kulo 1-to-1-to-N Agents, Model Tiering and Memory Split: multi-channel user input, Main Brain with Local Small Model backend, parallel Workers, Hindsight dual-bank permissions and sandbox">
+    <img src="assets/readme/kulo-agent-flow-en-light.svg" alt="Kulo 1-to-1-to-N Agents, Model Tiering and Memory Split: multi-channel user input, Main Brain with Local Small Model backend, parallel Workers, dual-bank memory permissions and sandbox">
   </picture>
 </p>
 
 - **1-to-1-to-N Model**: One user (**1**) connects across desktop, mobile, voice, or alerts to a single persistent Main Brain (**1**)—driven either by a frontier model or an external ACP agent acting as Main Brain. Complex goals fan out in parallel to **N** background workers across 6 built-in roles and 10+ external ACP tools.
 - **Frontier Brain + Local Small Model**: Frontier models handle planning, complex implementation, and verification. A local or lightweight model (oMLX / Ollama) runs silently in the background to triage notifications and Feishu messages, build proactive briefings, polish topic titles, extract memories, and patrol running tasks for loops—without blocking the main chat or wasting cloud tokens.
 - **Clean Task Handoff & Review**: Outbound tasks pass clear objectives, constraints, and already-read file lists to avoid redundant reads, injecting only task-scoped tools. Workers run inside OS sandboxes on isolated workspace copies and return staged diffs and summaries, automatically waking the main brain to review before merging.
-- **Hindsight Dual-Bank Memory**: The Main Brain and Workers share one memory engine split into two server-enforced banks:
-  - **Private Bank (`kulo-core` + identity docs)**: Stores personal preferences, agreements, and private history. **Main Brain: Read/Write · Workers & external agents: No access.**
-  - **Shared Bank (`kulo-shared` + working memory)**: Stores project architecture, conventions, and reusable task context. **Main Brain: Read-only · Workers: Task-scoped Read/Write.**
+- **Built-In Dual-Bank Memory**: The Main Brain and Workers share Kulo's local SQLite memory engine (`memory.sqlite`) split into two host-enforced banks:
+  - **Private Bank (`private` + identity docs)**: Stores personal preferences, agreements, and private history. **Main Brain: Read/Write · Workers & external agents: No access.**
+  - **Shared Bank (`shared` + working memory)**: Stores project architecture, conventions, and reusable task context. **Main Brain: Read-only · Workers: Task-scoped Read (proposed facts reviewed by the host).**
 
 ---
 
@@ -97,7 +97,7 @@
 2. **Super Agent Non-Blocking Orchestration**: One responsive main brain plans and delegates work to multiple agents simultaneously, freeing your attention from babysitting tabs. Coordinates Codex, Claude Code, Gemini CLI, and Antigravity in one workflow; interrupt or steer active tasks anytime, or open `/btw` side drawers without cluttering main history.
 3. **Reuse Existing AI Subscriptions & Multimodal Tools**: Connect Google Antigravity, Codex, Claude Code, and other logged-in tools via ACP/CLI as workers or the main brain, alongside TTS, full-duplex Live voice, and image generation—maximizing existing Gemini, ChatGPT, and Claude subscriptions and API credits.
 4. **All Clients + Controlled Android Execution**: Access Kulo from macOS, Linux, Windows, Web, iPhone, standalone Apple Watch, and Android with encrypted offline push alerts. **Android also doubles as a Hub-controlled Execution Environment (Env)** with granular permissions for screen actions, apps, files, notifications, and device state.
-5. **Layered Persistent & Split Memory**: SQLite persistence (`pi-durable` + built-in `memory.sqlite`) maintains continuity across topics and devices. Optional Hindsight splits private personal-assistant memory (`kulo-core`) from specialist worker memory (`kulo-shared`) at the server boundary.
+5. **Layered Persistent & Split Memory**: Built-in SQLite persistence (`pi-durable` + `memory.sqlite`) maintains continuity across topics and devices while strictly isolating private personal-assistant memory from shared project memory at the host boundary.
 6. **Generative UI & Inline Document Workflows**: 20 interactive Generative UI components and inline SVG diagrams replace dense Markdown walls. HTML, Word, multi-sheet Excel, PowerPoint, and PDF files render directly inside chat—no download-and-switch loops—with in-modal follow-up chat and one-click computer takeover.
 7. **Local Small-Model 24/7 Assistant**: Local or lightweight models (oMLX / Ollama) run quietly in the background to triage macOS notifications, Feishu messages, Spark Mail, Home Assistant states, and Apple Health data into concise actionable cards.
 8. **OS Sandboxes & Long-Run Resilience**: Workers execute inside Seatbelt/Bubblewrap sandboxes and isolated workspace copies. Routine actions run silently while three redlines (sensitive merges, external agent permissions, UI self-customization / physical smart-home actions) always require confirmation. Includes loop guards, in-place model swap on quota exhaustion, and standalone `kulo-rescue` rollback.
@@ -171,7 +171,7 @@ The monorepo spans **10 packages** (**~175k LOC TypeScript**, **133 test suites*
 | 1-to-1-to-N non-blocking chat | ✅ Supported | ACP brain & stall escalation | In Progress |
 | External ACP multi-agent coordination | ✅ Supported | Inline MCP Apps sandbox views | In Progress |
 | Local small-model proactive assistant | ✅ Supported | Windows installer & macOS notarization | In Progress |
-| SQLite + Hindsight split memory | ✅ Supported | PII redaction gateway | Not Started |
+| Built-in SQLite split memory | ✅ Supported | PII redaction gateway | Not Started |
 | GenUI & inline Office / PDF / HTML | ✅ Supported | In-app desktop auto-updater | Not Started |
 | Live computer preview & handoff | ✅ Supported | Switch between voice, video and screen sharing in a GPT-Live-1.2 call | Preview |
 | Live voice, TTS & image generation | ✅ Supported | Visual workflow & memory editor | Not Started |
@@ -266,7 +266,6 @@ pnpm --filter @kulo/env exec agent-browser install
 | [`packages/edge-core`](packages/edge-core) | Apache-2.0 | Shared utilities for P2P and push services (device attestation, sealed tokens & rate limits) |
 | [`packages/p2p-signal`](packages/p2p-signal) | Apache-2.0 | P2P connection signaling service (Cloudflare Workers or Node.js 22) |
 | [`packages/push-relay`](packages/push-relay) | Apache-2.0 | Encrypted blind push relay service (Cloudflare Workers, Node.js 22, or Docker) |
-| [`integrations/hindsight`](integrations/hindsight) | AGPL-3.0 | In-process dual-bank memory authorization extension for Hindsight 1.2.1 |
 
 Run the full verification suite before opening a PR (typecheck, build, and tests):
 
@@ -274,16 +273,10 @@ Run the full verification suite before opening a PR (typecheck, build, and tests
 pnpm typecheck && pnpm build && pnpm test
 ```
 
-If modifying the Hindsight extension, also run its Python test suite (requires `uv`):
-
-```sh
-pnpm test:hindsight
-```
-
 ---
 
 ## Acknowledgements & License
 
-Built on [Pi](https://github.com/earendil-works/pi), Vercel Labs ([json-render](https://github.com/vercel-labs/json-render) / [skills](https://github.com/vercel-labs/skills) / [agent-browser](https://github.com/vercel-labs/agent-browser) / [agent-desktop](https://github.com/vercel-labs/agent-desktop)), [acp-kernel](https://github.com/ranxianglei/acp-kernel) & [Billion Context](https://github.com/ranxianglei/billion-context), [Hindsight](https://github.com/vectorize-io/hindsight), [HeroUI](https://github.com/heroui-inc/heroui), [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx), and [LINUX DO](https://linux.do/). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for retained attributions.
+Built on [Pi](https://github.com/earendil-works/pi), Vercel Labs ([json-render](https://github.com/vercel-labs/json-render) / [skills](https://github.com/vercel-labs/skills) / [agent-browser](https://github.com/vercel-labs/agent-browser) / [agent-desktop](https://github.com/vercel-labs/agent-desktop)), [acp-kernel](https://github.com/ranxianglei/acp-kernel) & [Billion Context](https://github.com/ranxianglei/billion-context), [HeroUI](https://github.com/heroui-inc/heroui), [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx), and [LINUX DO](https://linux.do/). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for retained attributions.
 
 Core original code is licensed under **GNU Affero General Public License v3.0 only ([LICENSE](LICENSE))**. Standalone P2P signaling and push relay packages (`packages/edge-core`, `packages/p2p-signal`, `packages/push-relay`) are licensed under **Apache-2.0**.

@@ -183,7 +183,7 @@ export interface ImageProviderConnection {
   authenticated: boolean; imageSupported: boolean; reason?: string;
 }
 export interface ImageModelCandidate {
-  id: string; providerId: string; providerName: string; baseUrl: string; adapter: Exclude<MediaAdapterId, "flow-browser">;
+  id: string; providerId: string; providerName: string; baseUrl: string; adapter: MediaAdapterId;
   modelId: string; name: string; alreadyAdded: boolean; imageProfile?: ImageModelProfile;
   defaults?: ImageGenerationParameters; customAdapter?: CustomImageAdapter; maxOutputs?: number;
   needsConfiguration?: boolean; configurationReason?: string; evidence: "catalog" | "preset";

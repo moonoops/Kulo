@@ -4,7 +4,6 @@ import {
   type ConnectionUseOperation, type ExternalAgentMcpToolName, type RolePreset, type TicketRecord, type WorkerReportRecord,
 } from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
-import type { OfficialHindsightToolName } from "./hindsight.js";
 
 export const EXTERNAL_AGENT_TOOL_HANDLER_NAMES: readonly ExternalAgentMcpToolName[] = EXTERNAL_AGENT_MCP_TOOL_NAMES;
 const ALLOWED_TOOLS = new Set<string>(EXTERNAL_AGENT_TOOL_HANDLER_NAMES);
@@ -23,7 +22,7 @@ export interface ExternalAgentToolHost {
   report(s: ExternalAgentToolScope, r: WorkerReportRecord, files?: ExternalAgentReportFile[]): Promise<unknown>;
   delegate(s: ExternalAgentToolScope, req: ExternalAgentCollaborationRequest): Promise<unknown>;
   inspect(s: ExternalAgentToolScope, childTaskId: string): Promise<unknown>;
-  memory?(s: ExternalAgentToolScope, tool: OfficialHindsightToolName, args: Record<string, unknown>): Promise<unknown>;
+  memory?(s: ExternalAgentToolScope, tool: "kulo_memory_recall", args: Record<string, unknown>): Promise<unknown>;
   connectionsList?(s: ExternalAgentToolScope): Promise<unknown>;
   connectionUse?(s: ExternalAgentToolScope, i: { connectionId: string; operation: ConnectionUseOperation }): Promise<unknown>;
   browser?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
@@ -178,7 +177,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
   };
   const runGuarded = async (s: ExternalAgentToolScope, fn: () => Promise<unknown>) => { await read(s); return cleanResult(await fn()); };
   const noSecret = (code: string, msg: string, ...vals: Array<string | undefined>) => { if (vals.some((v) => v !== undefined && redact(v) !== v)) fail(code, msg); };
-  const runMem = (s: ExternalAgentToolScope, snap: ExternalAgentToolSnapshot, tool: OfficialHindsightToolName, args: Record<string, unknown>) => {
+  const runMem = (s: ExternalAgentToolScope, snap: ExternalAgentToolSnapshot, tool: "kulo_memory_recall", args: Record<string, unknown>) => {
     if (!host.memory) fail("external_memory_unavailable", "记忆服务未启用。");
     if (!snap.ticket.projectId) fail("external_memory_project_required", "非项目独立任务不访问共享项目记忆库。");
     return runGuarded(s, () => host.memory!(s, tool, args));
@@ -254,18 +253,10 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
       case "kulo_memory_recall": {
         const a = argsObj(call.args, ["query", "budget", "max_tokens"]);
         assertOptInt(a.max_tokens, 100, 4000, "长度无效。");
-        return runMem(scope, snap, "hindsight_recall", compact({ query: textArg(a.query, "检索词", 3000)!, scope: "project", budget: optBudget(a.budget), max_tokens: a.max_tokens }));
+        return runMem(scope, snap, "kulo_memory_recall", compact({ query: textArg(a.query, "检索词", 3000)!, scope: "project", budget: optBudget(a.budget), max_tokens: a.max_tokens }));
       }
-      case "kulo_memory_search_pages":
-        return runMem(scope, snap, "hindsight_search_pages", { query: textArg(argsObj(call.args, ["query"]).query, "搜索词", 2000)! });
-      case "kulo_memory_read_page":
-        return runMem(scope, snap, "hindsight_get_page", { page_id: textArg(argsObj(call.args, ["page_id"]).page_id, "页面", 240)! });
       case "kulo_memory_ingest":
         fail("external_memory_readonly", "Worker 项目记忆为只读：请将新事实通过 kulo_task_report 的 proposed_facts 字段提交由宿主验收后写入。");
-      case "kulo_memory_reflect": {
-        const a = argsObj(call.args, ["query", "budget"]);
-        return runMem(scope, snap, "hindsight_reflect", compact({ query: textArg(a.query, "问题", 2000)!, budget: optBudget(a.budget) }));
-      }
       case "kulo_connections":
         argsObj(call.args, []);
         if (!host.connectionsList || !snap.ticket.connectionIds?.length) fail("external_connection_denied", "未授权连接。");

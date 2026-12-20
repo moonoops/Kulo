@@ -14,7 +14,6 @@ import {
   notifyHubRegistration, probePublicEndpoint, type AgentHubRegistrationCallbacks,
   type AgentRegistrationOptions, type AgentTransportSelector, type AgentTransportTarget,
 } from "./agent-transport.js";
-import type { FlowBrowserService } from "./browser.js";
 import type { ComputerUseService } from "./computer-use.js";
 import { type ExternalAgentService, isExternalAgentRequest, type ExternalAgentToolPayload } from "./external-agents.js";
 import { canonicalExecutionPath, type WorkerSandbox } from "./isolation.js";
@@ -30,7 +29,7 @@ interface AgentStreamMeta { child: ChildProcessWithoutNullStreams; scope: AgentS
 export interface KuloEnvAgentOptions extends AgentRegistrationOptions, AgentHubRegistrationCallbacks {
   hubUrl: string; spkiSHA256?: string; selectTransport?: AgentTransportSelector; rootDir: string;
   protectedPaths?: string[]; getBlockedEnvNames?: () => Iterable<string>;
-  projectGrantFile?: string; browserService?: FlowBrowserService;
+  projectGrantFile?: string;
   computerUseService?: ComputerUseService; externalAgentService?: ExternalAgentService;
   notificationsDbPath?: string; reconnect?: boolean; streamResumeGraceMs?: number;
   handshakeTimeoutMs?: number; heartbeatIdleMs?: number; heartbeatTimeoutMs?: number;
@@ -86,10 +85,9 @@ export class KuloEnvAgent {
       getCoreProtectedPaths: () => this.#prot("core"), getHostActionProtectedPaths: (d) => this.#prot("sandbox", d),
       getExecutionTrustMode: () => this.#s.trustMode,
       getBlockedEnvNames: () => options.getBlockedEnvNames?.() ?? [],
-      browserService: options.browserService,
       computerUseService: options.computerUseService, externalAgentService: options.externalAgentService,
       toolHandler: (inv) => this.#reqExtTool(inv), notificationsDbPath: options.notificationsDbPath,
-      onServiceRoots: (b, c) => this.#launchProt.push(b, c),
+      onServiceRoots: (c) => this.#launchProt.push(c),
       onNotificationStatus: (status) => sendConn({ type: "env.connector_status", status }),
       onNotificationBatch: (batch) => sendConn({ type: "env.connector_events", batch }),
     });
@@ -128,7 +126,7 @@ export class KuloEnvAgent {
     await this.#v.externalAgents.close();
     this.#v.notificationSensor?.close();
     await this.#killAll();
-    const cleanup = Promise.allSettled([this.#v.browser.suspend(), this.#v.computer.suspend(), this.#v.hostActions.suspend()]);
+    const cleanup = Promise.allSettled([this.#v.computer.suspend(), this.#v.hostActions.suspend()]);
     await drained;
     if ((await cleanup).some((r) => r.status === "rejected")) throw new Error("Some owned browser or desktop sessions could not close");
   }
@@ -214,7 +212,7 @@ export class KuloEnvAgent {
       this.#lv.armProbeTimeout(ws, "Hub registration timed out");
       this.#send(ws, buildPiEnvRegistration(this.#o, {
         rootDir: this.#root, hubInstanceId: this.#s.hubId, activeStreams: this.#m.activeStates(),
-        browserAvailable: this.#v.browser.available, computerCapabilities: this.#v.computer.capabilities(),
+        computerCapabilities: this.#v.computer.capabilities(),
       }));
     });
     const rec = () => this.#lv.recordActivity(ws);
@@ -296,14 +294,6 @@ export class KuloEnvAgent {
           this.#send(ws, await runAgentProjectRequest(msg.requestId, msg.request, svc, this.#scopeMap(), (id) => this.#stopStream(id)));
         }).catch((e: unknown) => this.#log(errMsg(e, "Project control request failed")));
         return;
-      case "hub.browser_request":
-        return void (this.#isLive(ws) && svc.browser.request(msg.request, () => this.#isLive(ws)).then(
-          (result) => this.#send(ws, { type: "env.browser_result", requestId: msg.requestId, result }),
-          () => this.#send(ws, {
-            type: "env.browser_result", requestId: msg.requestId,
-            error: "Flow browser operation failed; check the original job before retrying",
-          }),
-        ));
       case "hub.computer_request":
         return void this.#runTaskRpc(ws, msg.requestId, msg.request, {
           tasks: this.#t.computer, limit: 32, resultType: "env.computer_result", invalidError: "Invalid computer-use request",
@@ -389,7 +379,7 @@ export class KuloEnvAgent {
   }
   async #suspend(notifyClosed = false) {
     this.#s.graceT = clearTimer(this.#s.graceT);
-    for (const r of await Promise.allSettled([this.#v.browser.suspend(), this.#v.computer.suspend(), this.#killAll(notifyClosed)])) {
+    for (const r of await Promise.allSettled([this.#v.computer.suspend(), this.#killAll(notifyClosed)])) {
       if (r.status === "rejected") this.#log(errMsg(r.reason, "Env session cleanup failed"));
     }
   }

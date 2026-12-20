@@ -66,7 +66,7 @@ export function ScheduledTasksModule({ tickets, loaded, connected, loadError, on
     focusBtn(task.id, action);
     try {
       await actions[action](task.id);
-      if (document.activeElement === listRef.current) focusBtn(action === "stop" ? task.id : tasks.find((i) => i.id !== task.id)?.id, action);
+      if (listRef.current && document.activeElement === listRef.current) focusBtn(action === "stop" ? task.id : tasks.find((i) => i.id !== task.id)?.id, action);
     } catch (c) {
       setError(formatRedactedError(c, t("操作未完成，请重试。", "Operation failed. Try again.")));
     } finally {

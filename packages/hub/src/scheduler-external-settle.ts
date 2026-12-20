@@ -35,6 +35,9 @@ type WorkerRuntime = TaskRuntime<WorkerTicketTaskInput, WorkerTicketTaskState, n
 type TxArg = Parameters<Parameters<WorkerRuntime["commit"]>[0]>[0];
 type PhaseRet = ReturnType<Parameters<WorkerRuntime["commit"]>[0]>;
 const TERMINAL_EXT = new Set(["completed", "failed", "cancelled", "uncertain"]);
+const isRemoteT = (deps: WorkerTicketTaskDependencies, t: Readonly<P.TicketRecord>) => Boolean(deps.remoteAgents?.isRemoteTicket(t));
+const reqExt = (deps: WorkerTicketTaskDependencies, t: Readonly<P.TicketRecord>, req: P.ExternalAgentRequest, ctx?: Context) =>
+  isRemoteT(deps, t) ? deps.remoteAgents!.request(req, ctx) : deps.envManager.requestExternalAgent(t.envId, req);
 const PHASE_LABELS: Partial<Record<P.WorkerExecutionPhase, string>> = {
   investigating: "正在排查分析…", editing: "正在编辑修改…", verifying: "正在运行验证…",
   responding: "正在整理回复…", waiting_permission: "等待客户端授权…",
@@ -97,8 +100,8 @@ async function stopForModel(rt: WorkerRuntime, ctx: Context, deps: WorkerTicketT
 async function blockIncompatibleRun(rt: WorkerRuntime, ctx: Context, deps: WorkerTicketTaskDependencies, t: Ticket, reason: string) {
   const runId = t.externalExecution?.runId;
   // Normal settlement cancels and closes the execution through prepareTicketRelease.
-  if (!deps.prepareTicketRelease && runId && deps.envManager.getEnvDescriptor(t.envId)?.online) {
-    await deps.envManager.requestExternalAgent(t.envId, { operation: "cancel", runId }).catch(() => {
+  if (!deps.prepareTicketRelease && runId && (isRemoteT(deps, t) || deps.envManager.getEnvDescriptor(t.envId)?.online)) {
+    await reqExt(deps, t, { operation: "cancel", runId }, ctx).catch(() => {
       console.warn("[KuloHub] Cannot confirm cancellation of unverified worker");
     });
   }
@@ -205,8 +208,8 @@ function collectRunFieldUpdates(ext: NonNullable<P.TicketRecord["externalExecuti
   return updates;
 }
 
-const isRunUnchanged = (ext: NonNullable<P.TicketRecord["externalExecution"]>, run: Readonly<P.ExternalAgentRun>) =>
-  !TERMINAL_EXT.has(run.state) && !run.events.length && !run.permissions.length && !run.clarifications?.length && !collectRunFieldUpdates(ext, run).length;
+const isRunUnchanged = (ext: NonNullable<P.TicketRecord["externalExecution"]>, run: Readonly<P.ExternalAgentRun>, remoteWaiting = false) =>
+  !TERMINAL_EXT.has(run.state) && !remoteWaiting && !run.events.length && !run.permissions.length && !run.clarifications?.length && !collectRunFieldUpdates(ext, run).length;
 
 function emitTelemetry(deps: WorkerTicketTaskDependencies, t: Readonly<P.TicketRecord>, runEpoch: number, run: Readonly<P.ExternalAgentRun>) {
   if (!run.contextUsage && !run.activeSessionMode) return;
@@ -301,8 +304,14 @@ function updateProgressReport(live: P.TicketRecord, run: Readonly<P.ExternalAgen
 function settleTerminalRun(
   live: P.TicketRecord, run: Readonly<P.ExternalAgentRun>, runEpoch: number,
   fallbackNatural: P.WorkerReportRecord | undefined, backfilledReady: P.WorkerReportRecord | undefined,
-  redact: (v: string) => string, now: number,
+  redact: (v: string) => string, now: number, isRemote = false,
 ): boolean {
+  if (isRemote && run.state === "waiting" && run.error) {
+    const detail = redact(run.error);
+    live.latestReport = { state: "blocked", summary: detail, question: detail, at: now };
+    live.waiting = { reason: "user", since: now, detail };
+    return true;
+  }
   if (!TERMINAL_EXT.has(run.state)) return false;
   const ext = live.externalExecution!;
   if (ext.interruptPending && live.wakePending && live.resumePrompt) {
@@ -383,7 +392,18 @@ export async function startExternalWorkerRun(
   const attIds = [...new Set([...(input.attachmentIds ?? []), ...(!isResuming ? (t.inputAttachmentIds ?? []) : []), ...consumedAtts])];
   let materialized;
   try {
-    materialized = attIds.length && deps.materializeExternalAttachments ? await deps.materializeExternalAttachments(t, attIds, ctx) : [];
+    if (attIds.length && isRemoteT(deps, t)) {
+      materialized = attIds.flatMap((id) => {
+        const loaded = deps.uploads.getUpload(id);
+        if (!loaded || loaded.record.internalOnly) return [];
+        return [compact({
+          id: loaded.record.id, name: loaded.record.name, mimeType: loaded.record.mimeType,
+          path: loaded.filePath, size: loaded.record.size, sha256: loaded.record.sha256,
+        })];
+      });
+    } else {
+      materialized = attIds.length && deps.materializeExternalAttachments ? await deps.materializeExternalAttachments(t, attIds, ctx) : [];
+    }
   } catch (err) {
     if (!(err instanceof WorkerModelError)) throw err;
     return stopForModel(rt, ctx, deps, t, err);
@@ -462,7 +482,7 @@ export async function startExternalWorkerRun(
   const launched = { ...t, externalExecution: { ...ext, runId } };
   try {
     if ((await readActiveRun(rt, ctx, deps, launched)).status !== "running") return;
-    const res = await deps.envManager.requestExternalAgent(t.envId, runReq);
+    const res = await reqExt(deps, launched, runReq, ctx);
     const run = assertExternalRunMatch(res, runId, t, input.runEpoch, "客户端未返回匹配的任务执行标识。", true);
     await checkExecutionModel(rt, ctx, deps, launched);
     if (ext.modelRequirement && !run.confirmedModelId) return commitLive(rt, ctx, launched, async (live) => {
@@ -526,12 +546,13 @@ export async function pollExternalWorkerRun(
   if (!ext?.runId) throw new Error("外部任务缺少已持久化的执行标识。");
   if (!await grantValid(rt, ctx, t)) return commitLive(rt, ctx, t, async (cur) => blockedWorker(cur, rt.now()));
   if (await hasExpiredContext(rt, ctx, t)) return commitLive(rt, ctx, t, async (cur) => blockedWorker(cur, rt.now(), memoryChanged));
-  if (!deps.envManager.getEnvDescriptor(t.envId)?.online || deps.envManager.getConnectionState?.(t.envId) === "reconnecting") {
+  if (!isRemoteT(deps, t) && (!deps.envManager.getEnvDescriptor(t.envId)?.online || deps.envManager.getConnectionState?.(t.envId) === "reconnecting")) {
     await rt.commit(async () => sleepPhase(rt.now() + 750, { phase: "external_wait" }), ctx);
     return;
   }
   try { await checkExecutionModel(rt, ctx, deps, t); }
   catch (err) { return stopForModel(rt, ctx, deps, t, err); }
+  const remote = isRemoteT(deps, t);
   let sawDelta = false;
   let notifyWaiter: (() => void) | undefined;
   let lastDeltaSeq = 0;
@@ -541,19 +562,17 @@ export async function pollExternalWorkerRun(
     lastDeltaSeq = delta.sequence;
     return true;
   };
-  const offInspectDelta = typeof deps.envManager.onExternalAgentStreamDelta === "function"
-    ? deps.envManager.onExternalAgentStreamDelta((delta) => {
-      if (!matchesDelta(delta)) return;
-      // Deltas have no independent model proof. For exact requests they wake
-      // the next inspection, whose scoped snapshot is authoritative.
-      if (!ext.modelRequirement) deps.onExternalStreamDelta?.(delta);
-      if (delta.event && !delta.state && ext.lastSequence !== undefined && delta.event.sequence <= ext.lastSequence) return;
-      sawDelta = true;
-      notifyWaiter?.();
-    })
-    : undefined;
+  const onDelta = (delta: P.ExternalAgentStreamDelta) => {
+    if (!matchesDelta(delta)) return;
+    if (!ext.modelRequirement) deps.onExternalStreamDelta?.(delta);
+    if (delta.event && !delta.state && ext.lastSequence !== undefined && delta.event.sequence <= ext.lastSequence) return;
+    sawDelta = true;
+    notifyWaiter?.();
+  };
+  const subscribeDelta = remote ? deps.remoteAgents?.onStreamDelta : deps.envManager.onExternalAgentStreamDelta?.bind(deps.envManager);
+  const offInspectDelta = typeof subscribeDelta === "function" ? subscribeDelta(onDelta) : undefined;
   try {
-    const res = await deps.envManager.requestExternalAgent(t.envId, { operation: "inspect", runId: ext.runId, afterSequence: ext.lastSequence });
+    const res = await reqExt(deps, t, { operation: "inspect", runId: ext.runId, afterSequence: ext.lastSequence }, ctx);
     if (res.type !== "run") throw new Error("外部任务状态无效。");
     let activeT = await readActiveRun(rt, ctx, deps, t);
     let run = assertExternalRunMatch(res, ext.runId, activeT, input.runEpoch, "外部任务执行归属不匹配。", true);
@@ -565,9 +584,9 @@ export async function pollExternalWorkerRun(
       const ackIds = await deps.consumeExternalPendingReports(activeT, run.pendingReports, ctx);
       if (ackIds.length) {
         await readActiveRun(rt, ctx, deps, t);
-        const ref = await deps.envManager.requestExternalAgent(activeT.envId, {
+        const ref = await reqExt(deps, activeT, {
           operation: "inspect", runId: ext.runId, afterSequence: Math.max(ext.lastSequence ?? 0, run.nextSequence - 1), ackReportIds: ackIds,
-        });
+        }, ctx);
         if (ref.type === "run" && ref.run.id === ext.runId && ref.run.taskId === activeT.id && ref.run.runEpoch === input.runEpoch && ref.run.kind === ext.binding.kind) {
           requireConfirmedWorkerModel(activeT, ref.run);
           const evBySeq = new Map<number, P.ExternalAgentRuntimeEvent>();
@@ -581,12 +600,13 @@ export async function pollExternalWorkerRun(
     if (run.latestQuota) deps.onExternalAgentQuota?.(ext.binding, run.latestQuota);
     emitTelemetry(deps, t, input.runEpoch, run);
     const admission = activeT.delegation?.admission;
-    if ((!admission || admission.acceptedAt) && isRunUnchanged(activeT.externalExecution!, run)) {
+    const remoteWaiting = remote && run.state === "waiting" && Boolean(run.error);
+    if ((!admission || admission.acceptedAt) && isRunUnchanged(activeT.externalExecution!, run, remoteWaiting)) {
       if (sawDelta) {
         offInspectDelta?.();
         return rt.commit(async () => sleepPhase(rt.now(), { phase: "external_wait" }), ctx);
       }
-      if (typeof deps.envManager.onExternalAgentStreamDelta !== "function") {
+      if (typeof subscribeDelta !== "function") {
         return rt.sleepUntil(rt.now() + 750, { phase: "external_wait" }, ctx);
       }
       const aborted = await new Promise<boolean>((res) => {
@@ -683,7 +703,7 @@ export async function pollExternalWorkerRun(
         }
       }
       updateProgressReport(live, run, input.runEpoch, redact, rt.now());
-      return settleTerminalRun(live, run, input.runEpoch, fallbackNaturalReport, backfilledExplicitReady, redact, rt.now())
+      return settleTerminalRun(live, run, input.runEpoch, fallbackNaturalReport, backfilledExplicitReady, redact, rt.now(), remote)
         ? runPhase({ phase: "deliver_report" }) : sleepPhase(rt.now() + 750, { phase: "external_wait" });
     });
     if (run.clarifications?.length || ext.pendingClarifications?.length) {

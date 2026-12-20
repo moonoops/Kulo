@@ -163,7 +163,7 @@ describe("Staged Workspace Primitives & Sandbox", () => {
 
   it("tracks >16 MiB, exec bits, empty dirs, ignores, limits, .git guards", () => {
     const expTools = [...MCP_TOOLS].sort();
-    expect(expTools).toContain("kulo_memory_reflect");
+    expect(expTools).toContain("kulo_memory_recall");
     [BRIDGE_TOOLS, DEF_TOOLS, HANDLER_TOOLS].forEach((list) => eq([...list].sort(), expTools));
 
     const root = useTempDir("k-r13-");
@@ -490,7 +490,8 @@ describe("Worker Staged Writes & Lifecycle", () => {
         return { appliedAdded: rec.added, appliedModified: [], appliedDeleted: [], cleanedUp: true };
       },
     });
-    const mockedReq = fx.hub.envManager.requestExternalAgent.bind(fx.hub.envManager);
+    const curReq = fx.hub.envManager.requestExternalAgent;
+    const mockedReq = (vi.isMockFunction(curReq) ? curReq.getMockImplementation()! : curReq).bind(fx.hub.envManager);
     vi.spyOn(fx.hub.envManager, "requestExternalAgent").mockImplementation(async (envId, req, sig) => {
       if (req.operation === "close" && req.discardStaged && req.runId.includes(":")) zeroDiscarded = true;
       return mockedReq(envId, req, sig);

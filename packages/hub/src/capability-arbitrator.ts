@@ -15,9 +15,6 @@ const MAIN_CORE_TOOLS = [
 
 const WORKER_PROJECT_MEMORY_TOOLS = [
   "kulo_memory_recall",
-  "kulo_memory_search_pages",
-  "kulo_memory_read_page",
-  "kulo_memory_reflect",
   "kulo_living_summary",
 ] as const;
 
@@ -31,9 +28,6 @@ const WORKER_COLLAB_TOOLS = [
 const EPHEMERAL_BLOCKED_MEMORY_TOOLS = [
   "kulo_memory",
   "kulo_memory_recall",
-  "kulo_memory_search_pages",
-  "kulo_memory_read_page",
-  "kulo_memory_reflect",
   "kulo_memory_ingest",
 ] as const;
 

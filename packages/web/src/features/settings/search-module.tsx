@@ -8,7 +8,7 @@ import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useKeyedAction, useRemoteSnapshot, useSettingsBlockDraft } from "../../lib/async-hooks";
-import { SettingsList, SettingsSection } from "./settings-layout";
+import { SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
 import { actionBtn, is409, loadingRow, modalFooter, onSubmitForm, runSnap, srSwitch, statusChip } from "./settings-shared-utils";
 
@@ -102,8 +102,8 @@ export function SearchPlanFields({ draft, onChange, disabled = false }: {
   );
 }
 
-export function SearchModule({ simple, snapshot: incoming, connected, disabled = false, onRefresh, onDirtyChange }: {
-  simple?: boolean; snapshot?: SearchSnapshot; connected: boolean; disabled?: boolean; onRefresh: () => void; onDirtyChange?: (dirty: boolean) => void;
+export function SearchModule({ snapshot: incoming, connected, disabled = false, onRefresh, onDirtyChange }: {
+  snapshot?: SearchSnapshot; connected: boolean; disabled?: boolean; onRefresh: () => void; onDirtyChange?: (dirty: boolean) => void;
 }) {
   useI18n();
   const { snapshot, accept, loading, error: loadError, refresh } = useRemoteSnapshot(
@@ -240,7 +240,7 @@ export function SearchModule({ simple, snapshot: incoming, connected, disabled =
       action={
         <div className="flex flex-wrap items-center gap-2">
           {actionBtn(t("刷新", "Refresh"), () => void refresh(), { ariaLabel: t("刷新搜索配置", "Refresh search settings"), isDisabled: !connected || anyBusy, isPending: loading })}
-          {!simple && actionBtn(t("添加搜索方案", "Add search plan"), () => openEd(), { variant: "secondary", isDisabled: blocked || !snapshot })}
+          {actionBtn(t("添加搜索方案", "Add search plan"), () => openEd(), { variant: "secondary", isDisabled: blocked || !snapshot })}
         </div>
       }
     >
@@ -252,15 +252,7 @@ export function SearchModule({ simple, snapshot: incoming, connected, disabled =
       )}
       {act.error && <StatusAlert status="danger" title={t("操作未完成", "Action failed")}>{act.error}</StatusAlert>}
       {loading && !snapshot && loadingRow(t("加载搜索配置…", "Loading search settings…"))}
-      {snapshot && (simple ? (
-        rowItems.length === 0 ? <p className="kulo-settings-empty">{t("尚未添加搜索方案", "No search plans added")}</p>
-          : <SettingsList label={t("搜索方案", "Search plans")}>
-            {rowItems.map((plan) => (
-              <SwitchRow key={plan.id} label={plan.name} description={stateText(plan.failure?.kind ?? plan.status)}
-                isSelected={plan.enabled} isDisabled={blocked} onChange={(enabled) => toggle(plan, enabled)} />
-            ))}
-          </SettingsList>
-      ) : (
+      {snapshot && (
         <div className="kulo-search-plan-scroll scrollbar" aria-busy={anyBusy || loading || undefined}>
           <div className={`${P}list`}>
             <div className={`${P}head kulo-table-header`} aria-hidden="true">
@@ -275,7 +267,7 @@ export function SearchModule({ simple, snapshot: incoming, connected, disabled =
             </GridList>
           </div>
         </div>
-      ))}
+      )}
       {act.busy === "order" && <span className="text-xs text-muted" role="status">{t("正在保存优先级…", "Saving priority…")}</span>}
       <AppModal
         open={Boolean(draft)} onClose={closeEd} size="sm" busy={anyBusy} isDirty={draftDirty} confirmDiscardWhenDirty

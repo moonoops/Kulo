@@ -134,7 +134,6 @@ type Ast = AssistantWorkspaceView;
 type AstConf = { requiresConfirmation?: boolean; snapshot: Ast; localHost?: boolean; canManageHub?: boolean };
 type SecretIn = { clientId: string; secret?: string; cancel?: boolean };
 type CapS = P.CapabilitiesWorkspaceSnapshot;
-type MemS = P.MemoryServiceSnapshot;
 type SrchS = P.SearchSnapshot;
 type SklS = P.SkillSnapshot;
 type IdS = P.IdentitySaved;
@@ -219,7 +218,7 @@ async function uploadFile(
 
 const API = {
   c: "/api/connections", ast: "/api/assistant", cap: "/api/capabilities", img: "/api/capabilities/image",
-  mem: "/api/memory/service", prov: "/api/providers", ec: "/api/external-clients", per: "/api/personality",
+  prov: "/api/providers", ec: "/api/external-clients", per: "/api/personality",
   id: "/api/identity", top: "/api/topics", prj: "/api/projects", tkt: "/api/tickets", srch: "/api/search",
   sk: "/api/skills", sd: "/api/side-questions", set: "/api/settings", sh: "/api/scheduled-tasks",
 };
@@ -283,14 +282,12 @@ export const kuloRest = {
   importSkill: pB<{ source: string; audiences?: P.SkillAudience[] } & RevCmd, SklS>(`${API.sk}/import`),
   updateSkill: idB<{ enabled: boolean; audiences?: P.SkillAudience[] } & RevCmd, SklS>(API.sk, "", "patch"),
   deleteSkill: idB<RevCmd, SklS>(API.sk, "", "del"),
-  connectGoogleFlow: pB<{ clientId: string; envId: string; commandId: string; name?: string }, CapRes & { snapshot: CapS }>(`${API.cap}/flow`),
   getSearch: g<SrchS>(API.srch),
   saveSearchPlan: pB<P.SearchPlanInput, SrchS>(`${API.srch}/plans`),
   reorderSearchPlans: (ids: string[], expectedRevision: number) => rest.patch<SrchS>(`${API.srch}/order`, { ids, expectedRevision }),
   deleteSearchPlan: (id: string, expectedRevision: number) => rest.del<SrchS>(`${API.srch}/plans/${enc(id)}${qs({ expectedRevision })}`),
   testSearchPlan: (id: string, expectedRevision: number) => rest.post<{ snapshot: SrchS; result: P.WebSearchResult }>(`${API.srch}/plans/${enc(id)}/test`, { expectedRevision }),
   submitCapabilityInput: idB<SecretIn, void>(`${API.cap}/inputs`),
-  completeCapabilityBrowserInput: idCli<void>(`${API.cap}/inputs`, "/browser"),
   getAsset: idR<{ attachment: P.ChatAttachment }>("/api/uploads", "/meta", "get"),
   getTicketDeliverables: (id: string, signal?: AbortSignal) =>
     rest.get<{ files: TicketDeliverable[]; missing?: string[] }>(`${API.tkt}/${enc(id)}/deliverables`, { signal }),
@@ -370,15 +367,6 @@ export const kuloRest = {
     rest.get<P.IdentityBackup & { content: string }>(`${API.id}/backup?file=${enc(file)}&backupId=${enc(backupId)}`),
   saveIdentityFile: pB<P.IdentityWriteRequest, IdS>(`${API.id}/save`),
   rollbackIdentityFile: pB<P.IdentityRollbackRequest, IdS>(`${API.id}/rollback`),
-  probeMemory: () => rest.post<P.HindsightProbeResult>("/api/memory/probe"),
-  getMemoryService: (clientId?: string) => rest.get<MemS>(`${API.mem}${qs({ clientId: clientId || undefined })}`),
-  prepareMemoryService: pB<P.MemoryServicePrepareRequest, MemS>(`${API.mem}/prepare`),
-  saveMemoryConnection: pB<P.MemoryConnectionUpdateRequest, P.MemoryConnectionUpdateResult>(`${API.mem}/connection`),
-  probeMemoryConnection: pB<P.MemoryConnectionUpdateRequest, P.MemoryConnectionUpdateResult>(`${API.mem}/connection/probe`),
-  submitMemoryServiceInput: idB<SecretIn, MemS>(`${API.mem}/inputs`),
-  decideMemoryService: idB<{ clientId: string; decision: "confirm" | "reject" }, MemS>(`${API.mem}/jobs`, "/decision"),
-  setMemoryEnabled: pB<{ enabled: boolean; expectedRevision: number }, MemS>(`${API.mem}/enabled`),
-  setMemoryKnowledgeGuidance: pB<{ enabled: boolean; expectedRevision: number }, MemS>(`${API.mem}/knowledge-guidance`),
   probeModel: (body?: P.ModelProbeRequest) => rest.post<P.ModelProbeResult>("/api/model/probe", body ?? {}),
   listProviders: g<{ providers: P.ProviderCatalogItem[]; presets?: Array<{ id: string; name: string; api: P.CustomProviderApi; baseUrl: string }> }>(API.prov),
   setProviderApiKey: (id: string, apiKey: string) =>
@@ -396,6 +384,23 @@ export const kuloRest = {
   respondProviderOAuth: (id: string, promptId: string | undefined, value: string) =>
     rest.post<ProvOAuth>(`${API.prov}/oauth/${enc(id)}/respond`, { promptId, value }),
   cancelProviderOAuth: idR<ProvOAuth>(`${API.prov}/oauth`, "/cancel"),
+  getPersonalBots: g<P.PersonalBotsWorkspaceSnapshot>("/api/remote-agents/bots"),
+  configurePersonalBridgeIngress: pB<P.RemoteBridgeIngressConfig, P.RemoteBridgeIngressStatus>("/api/remote-agents/bridge/ingress", "put"),
+  connectPersonalBot: pB<{
+    agentKind: P.PersonalExternalAgentKind; accountId?: string; displayName?: string; bio?: string;
+    enableOfficialRelay?: boolean; transport?: P.PersonalBridgeTransport; localCdpUrl?: string; localBotId?: string;
+  }, { bot: P.PersonalBridgeAccountView; guide: P.PersonalBotConnectGuide; ingress: P.RemoteBridgeIngressStatus }>("/api/remote-agents/bots/connect"),
+  updatePersonalBot: (accountId: string, patch: {
+    displayName?: string; bio?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport;
+    localCdpUrl?: string; localBotId?: string;
+  }) => rest.patch<P.PersonalBridgeAccountView>(`/api/remote-agents/bots/${enc(accountId)}`, patch),
+  deletePersonalBot: (accountId: string) => rest.del<{ ok: boolean; accountId: string }>(`/api/remote-agents/bots/${enc(accountId)}`),
+  listPersonalBotMessages: (accountId: string) =>
+    rest.get<{ bot: P.PersonalBridgeAccountView; messages: P.PersonalBotMessageRecord[] }>(`/api/remote-agents/bots/${enc(accountId)}/messages`),
+  sendPersonalBotMessage: (accountId: string, text: string) =>
+    rest.post<{ message: P.PersonalBotMessageRecord }>(`/api/remote-agents/bots/${enc(accountId)}/messages`, { text }),
+  markPersonalBotRead: (accountId: string) =>
+    rest.post<{ ok: boolean; accountId: string }>(`/api/remote-agents/bots/${enc(accountId)}/read`, {}),
 };
 
 export const providerCatalog = new ProviderCatalogCache(() => kuloRest.listProviders());

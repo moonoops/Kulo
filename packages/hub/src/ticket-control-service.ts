@@ -59,6 +59,7 @@ export interface TicketControlPorts {
   turnContext: TurnContextReader; reconciler: TicketReconciler; watchdog: Pick<HubWatchdog, "untrack">;
   computer: Pick<HubComputerController, "clearHandoff">; hostActions: Pick<HubHostActions, "execDeps">;
   stagedApply: Pick<TicketStagedApplyService, "discardTicketStagedWorkspace">;
+  remoteAgents?: { isRemoteTicket: (t: Readonly<P.TicketRecord>) => boolean; request: (req: P.ExternalAgentRequest, ctx?: Context) => Promise<P.ExternalAgentResponse> };
   ticketDispatch: Pick<TicketDispatchService, "agentDispatchSource">; mediaJobs: () => KuloMediaJobs;
   workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
   transcribeVoiceAsset: (assetId: string, opts: ChatVoiceTarget, ctx: Context) => Promise<unknown>;
@@ -321,7 +322,7 @@ export class TicketControlService {
     }
     const prepared = d.uploads.buildMultimodalContent(`【主控补充引导】\n${modelPrompt}`, p.attachments);
     const attIds = resolvedAtts.map((i) => i.record.id);
-    type SteerOut = { card: P.TicketCardView; created: boolean; injected: boolean; interruptTarget?: { envId: string; runId: string } };
+    type SteerOut = { card: P.TicketCardView; created: boolean; injected: boolean; interruptTarget?: { envId: string; runId: string }; remoteSteerRunId?: string };
     const res = await d.harness.commit<SteerOut>(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       const live = st.tickets[eff.ticketId];
@@ -353,8 +354,8 @@ export class TicketControlService {
       }
       S.recordProcessedCommand(st, cleanCmdId, live.id, "steer");
       await DR.writeDeliveryReceipt(tx, intent, { ticketId: live.id });
-      const noop = (interruptTarget?: { envId: string; runId: string }) =>
-        compact({ card: this.#card(live), created: false, injected: false, interruptTarget });
+      const noop = (interruptTarget?: { envId: string; runId: string }, remoteSteerRunId?: string) =>
+        compact({ card: this.#card(live), created: false, injected: false, interruptTarget, remoteSteerRunId });
       const parking = d.ports.reconciler.isParking(live.id);
       if (eff.decisionOptionId === RESTART_GATE_CONTINUE_OPTION_ID && (!live.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX) || live.wakePending === true)) {
         return noop();
@@ -371,7 +372,9 @@ export class TicketControlService {
         const interruptTarget = eff.interrupt && live.externalExecution.runId
           ? (live.externalExecution.interruptPending = true, { envId: live.envId, runId: live.externalExecution.runId })
           : undefined;
-        return noop(interruptTarget);
+        const remoteSteerRunId = !eff.interrupt && live.externalExecution.runId && d.ports.remoteAgents?.isRemoteTicket(live)
+          ? live.externalExecution.runId : undefined;
+        return noop(interruptTarget, remoteSteerRunId);
       }
       if ((live.schedule?.nextRunAt != null && live.schedule.nextRunAt > Date.now()) || live.status === "queued") return noop();
       live.wakePending = true;
@@ -385,11 +388,18 @@ export class TicketControlService {
     }, ctx);
 
     d.uploads.bindAttachments(p.attachments, `conversation:${Number(workerConv.id)}`, p.principalId);
-    if (res.interruptTarget && d.envManager.getEnvDescriptor(res.interruptTarget.envId)?.online) {
-      await d.envManager.requestExternalAgent(res.interruptTarget.envId, { operation: "cancel", runId: res.interruptTarget.runId }).catch(() => {});
+    if (res.remoteSteerRunId && d.ports.remoteAgents) {
+      await d.ports.remoteAgents.request({ operation: "steer", runId: res.remoteSteerRunId, prompt: modelPrompt }, ctx).catch(() => {});
+    }
+    if (res.interruptTarget) {
+      if (res.interruptTarget.envId === P.HUB_REMOTE_ENV_ID && d.ports.remoteAgents) {
+        await d.ports.remoteAgents.request({ operation: "cancel", runId: res.interruptTarget.runId }, ctx).catch(() => {});
+      } else if (d.envManager.getEnvDescriptor(res.interruptTarget.envId)?.online) {
+        await d.envManager.requestExternalAgent(res.interruptTarget.envId, { operation: "cancel", runId: res.interruptTarget.runId }).catch(() => {});
+      }
     }
     if (res.created || res.injected) d.runtimeGates.resumeIfNotRecovering();
-    if (!res.created && !res.injected && res.card.status === "waiting" && d.envManager.getEnvDescriptor(res.card.envId)?.online) {
+    if (!res.created && !res.injected && res.card.status === "waiting" && (res.card.envId === P.HUB_REMOTE_ENV_ID || d.envManager.getEnvDescriptor(res.card.envId)?.online)) {
       void d.ports.reconciler.queueEnvReconcile();
     }
     await d.runtimeGates.broadcastTickets(ctx);

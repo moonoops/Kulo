@@ -9,7 +9,7 @@ import type {
 } from "./tickets.js";
 import type { SettingsAssistantContext, SettingsAssistantDecision, SettingsAssistantSnapshot } from "./roles.js";
 import type { UiCardSnapshot } from "./genui.js";
-import type { BrowserRequest, BrowserResult, CapabilitiesWorkspaceSnapshot, McpAppInlineMeta } from "./capabilities.js";
+import type { CapabilitiesWorkspaceSnapshot, McpAppInlineMeta } from "./capabilities.js";
 import type { ComputerPreviewInputEvent, ComputerPreviewTarget, ComputerPreviewUpdate, ComputerUseRequest, ComputerUseResult, HostActionRequest, HostActionResult } from "./computer.js";
 import type { PeerConnectionEndpoint } from "./devices.js";
 import type { EnvPublicProbeResult, EnvRelayStatusReport, HubPublicProbeRequest, HubRelayConfigDirective } from "./cluster.js";
@@ -166,6 +166,7 @@ export type HubToClientMessage =
   | { type: "hub.notification"; event: MainSessionNotificationEvent }
   | { type: "hub.push_config_updated"; updatedAt?: number; pushRelayEnabled?: boolean; directReady?: boolean }
   | { type: "hub.cloud_p2p_updated"; enabled: boolean; signalOrigin?: string; hubGrantReady: boolean; roomId?: string; roomEpoch?: number; updatedAt?: number }
+  | { type: "hub.personal_bots_updated"; accountId?: string; updatedAt: number }
   | { type: "hub.read_cursors"; topicReadAt: Record<string, number> }
   | { type: "hub.live"; topicId?: string; conversationId?: number; selectionVersion?: number; live: LiveStreamState }
   | { type: "hub.messages"; topicId?: string; conversationId?: number; selectionVersion?: number; messages: ChatDisplayItem[]; historyBefore?: number }
@@ -216,7 +217,6 @@ export type EnvToHubControlMessage =
   | { type: "env.connector_call_result"; requestId: string; result: ConnectorCallResult }
   | { type: "env.computer_result"; requestId: string; result?: ComputerUseResult; error?: string }
   | { type: "env.host_action_result"; requestId: string; result?: HostActionResult; error?: string }
-  | { type: "env.browser_result"; requestId: string; result?: BrowserResult; error?: string }
   | {
       type: "env.project_result"; requestId: string;
       result?: ProjectDirectoryListing | ProjectDirectoryGrant | { cleanupPending: boolean } | StagedWorkspacePrepareResult
@@ -254,7 +254,6 @@ export type HubToEnvControlMessage =
   | { type: "hub.computer_cancel"; requestId: string }
   | { type: "hub.host_action_request"; requestId: string; request: HostActionRequest }
   | { type: "hub.host_action_cancel"; requestId: string }
-  | { type: "hub.browser_request"; requestId: string; request: BrowserRequest }
   | { type: "hub.project_request"; requestId: string; request: ProjectEnvRequest }
   | {
       type: "hub.registered"; envId: string; hubId?: string; hubSpkiSHA256?: string; hubEndpoints?: PeerConnectionEndpoint[];

@@ -34,10 +34,10 @@ export interface WorkerSandbox {
 }
 
 const SENSITIVE_CONFIG_SUBDIRS =
-  "gh gcloud rclone op 1Password sops hub configstore netlify vercel stripe doctl helm firebase aws azure codex claude anthropic openai kulo heroku tailscale fly railway supabase cloudflare wrangler docker kubernetes pip pypirc npm pnpm yarn cursor zed opencode github-copilot kiro grok hermes openclaw".split(" ");
+  "gh gcloud rclone op 1Password sops hub configstore netlify vercel stripe doctl helm firebase aws azure codex claude anthropic openai kulo heroku tailscale fly railway supabase cloudflare wrangler docker kubernetes pip pypirc npm pnpm yarn cursor zed opencode github-copilot kiro grok hermes openclaw pi".split(" ");
 const DEFAULT_PROTECTED_REL = [
   ".ssh", ".gnupg", ".kube", ".claude", ".codex", ".gemini", ".antigravity", ".agents", ".grok",
-  ".cursor", ".opencode", ".local/share/opencode", ".kiro", ".copilot", ".hermes", ".openclaw",
+  ".cursor", ".opencode", ".local/share/opencode", ".kiro", ".copilot", ".hermes", ".openclaw", ".pi",
   ".config/Kulo", ".config/Kulo Dev",
   ".kulo", ".dsh", ".aws", ".azure", ".netrc", ".git-credentials",
   "AppData/Roaming/Kulo", "AppData/Roaming/Kulo Dev",

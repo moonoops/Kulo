@@ -1183,7 +1183,7 @@ describe("push snapshot inventory, encrypted replication, standby promotion, and
     CLUSTER_PUSH_FILES.forEach((n) => is(fs.existsSync(path.join(root, n)), false));
     eq(fs.readdirSync(path.join(root, "cache")), ["keep.json"]);
 
-    const st = { rootDir: root, activeStreams: [], browserAvailable: false, computerCapabilities: [] };
+    const st = { rootDir: root, activeStreams: [], computerCapabilities: [] };
     [true, false, undefined].forEach((warm) =>
       eq(buildPiEnvRegistration({ envId: "a", warmStandbyCapable: warm }, st).capabilities?.filter((c) => c === PUSH_V2_SYNC_CAPABILITY),
         warm ? ["push-v2"] : []));

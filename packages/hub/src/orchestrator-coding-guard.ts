@@ -13,7 +13,7 @@ import * as S from "./state.js";
 const BASH_TIMEOUTS = { sandboxed: [60, 300], trusted: [120, 600] } as const;
 const HOME_SENSITIVE = [
   ".ssh", ".gnupg", ".kube", ".aws", ".claude", ".codex", ".gemini", ".antigravity",
-  ".grok", ".cursor", ".opencode", ".kiro", ".copilot", ".dsh", ".hermes", ".openclaw",
+  ".grok", ".cursor", ".opencode", ".kiro", ".copilot", ".dsh", ".hermes", ".openclaw", ".pi",
 ] as const;
 const REMOTE_CORE = [
   /(?:^|\/)(?:\.kulo-state|\.secure|\.kulo-env)(?:\/|$)/i,
@@ -32,9 +32,9 @@ export const isInsideCanonicalDir = (c: string, d: string) => Boolean(d) && with
 export const isRemoteKuloCorePath = (c: string) => REMOTE_CORE.some((re) => re.test(c.replace(/\\/g, "/")));
 
 export interface ProtectedPathCheckerConfig {
-  stateDir: string; mainWorkspaceDir: string; defaultIdentityDir: string; defaultMemoryAuthFile?: string;
+  stateDir: string; mainWorkspaceDir: string; defaultIdentityDir: string;
   extraProtectedPaths?: readonly string[]; getLiveIdentityDir: () => string;
-  getLiveMemoryAuthFile: () => string | undefined; getExecutionTrustMode?: () => ExecutionTrustMode;
+  getExecutionTrustMode?: () => ExecutionTrustMode;
 }
 
 export function createProtectedOrchestratorPathChecker(cfg: ProtectedPathCheckerConfig) {
@@ -44,7 +44,6 @@ export function createProtectedOrchestratorPathChecker(cfg: ProtectedPathChecker
   const homeSens = HOME_SENSITIVE.map((n) => safeCanonicalPath(path.join(os.homedir(), n)));
   const extra = (cfg.extraProtectedPaths ?? []).map((p) => safeCanonicalPath(path.resolve(p)));
   const coreState = KULO_CORE_STATE_SENSITIVE_NAMES.map((n) => safeCanonicalPath(path.join(cfg.stateDir, n)));
-  const canonOpt = (p?: string) => (p ? safeCanonicalPath(path.resolve(p)) : undefined);
 
   return (candidate: string, opts?: { forceSandboxed?: boolean }): string | undefined => {
     const trusted = !opts?.forceSandboxed && cfg.getExecutionTrustMode?.() === "trusted";
@@ -53,16 +52,15 @@ export function createProtectedOrchestratorPathChecker(cfg: ProtectedPathChecker
     if (withinResolved(canon, safeCanonicalPath(cfg.getLiveIdentityDir())) || withinResolved(canon, safeCanonicalPath(cfg.defaultIdentityDir))) {
       return "禁止直接读写私有身份目录；请使用 kulo_identity_read、kulo_identity_propose 或 kulo_relationship_update。";
     }
-    const isAuth = canon === canonOpt(cfg.getLiveMemoryAuthFile()) || canon === canonOpt(cfg.defaultMemoryAuthFile);
     const inMain = mainInState && withinResolved(canon, mainWs);
     if (trusted) {
       if (!inMain && (coreState.some((t) => withinResolved(canon, t)) || extra.some((d) => withinResolved(canon, d)))) {
         return "禁止经由文件工具直接读写 Kulo 运行时核心状态库或凭据目录。";
       }
-      return isAuth ? "禁止经由文件工具直接访问 Kulo 内部记忆认证文件。" : undefined;
+      return undefined;
     }
     if ((withinResolved(canon, stateDir) && !inMain) || extra.some((d) => withinResolved(canon, d))) return "主脑沙箱禁止直接访问 Kulo 状态库或凭据目录。";
-    if (canon === safeCanonicalPath(path.resolve(".env")) || isAuth || homeSens.some((d) => withinResolved(canon, d))) return "主脑沙箱禁止直接访问敏感密钥或凭据路径。";
+    if (canon === safeCanonicalPath(path.resolve(".env")) || homeSens.some((d) => withinResolved(canon, d))) return "主脑沙箱禁止直接访问敏感密钥或凭据路径。";
     return undefined;
   };
 }

@@ -47,17 +47,6 @@ export function makeSettings(o: MakeSettingsOverrides = {}): KuloSettingsView {
         effectiveDirectory: b.identity?.effectiveDirectory ?? "/tmp/kulo-identity",
         directoryRevision: b.identity?.directoryRevision ?? rev,
       },
-      memory: {
-        revision: b.memory?.revision ?? rev, hasRouterApiKey: b.memory?.hasRouterApiKey ?? false,
-        hasWorkerApiKey: b.memory?.hasWorkerApiKey ?? false,
-        ...(b.memory?.hasSharedReadApiKey !== undefined ? { hasSharedReadApiKey: b.memory.hasSharedReadApiKey } : {}),
-        value: {
-          enabled: false, endpoint: "http://127.0.0.1:8888", endpoints: ["http://127.0.0.1:8888"],
-          caCertPem: "", routerApiKeyEnv: "", workerApiKeyEnv: "", authFile: "",
-          autoAttachTopLevelRouters: true, banks: { private: "kulo-private", shared: "kulo-shared" },
-          ...b.memory?.value,
-        },
-      },
     },
     history: o.history ?? [],
   };
