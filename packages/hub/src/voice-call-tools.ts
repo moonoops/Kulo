@@ -25,13 +25,14 @@ function only(obj: Json, ...keys: string[]) {
 }
 
 const LIVE_CALL_ID_RE = /^call_[a-f0-9]{32}$/;
+const LIVE_GROUP_ID_RE = /^[A-Za-z0-9_.:-]{1,240}$/;
 
 export function parseLiveOffer(obj: Json): { mode?: LiveMode; resumeCallId?: string; callGroupId?: string } | undefined {
   if (!only(obj, "sdp", "mode", "resumeCallId", "callGroupId")) return;
   const { mode, resumeCallId, callGroupId } = obj;
   if (mode !== undefined && mode !== "voice" && mode !== "video") return;
   if (resumeCallId !== undefined && (typeof resumeCallId !== "string" || !LIVE_CALL_ID_RE.test(resumeCallId))) return;
-  if (callGroupId !== undefined && (typeof callGroupId !== "string" || !LIVE_CALL_ID_RE.test(callGroupId))) return;
+  if (callGroupId !== undefined && (typeof callGroupId !== "string" || !LIVE_GROUP_ID_RE.test(callGroupId))) return;
   return { mode, resumeCallId, callGroupId };
 }
 

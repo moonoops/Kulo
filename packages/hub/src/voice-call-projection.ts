@@ -64,7 +64,7 @@ const VOICE_DELEGATION_KIND = "kulo.voice.delegation";
 
 const isStr = (v: unknown): v is string => typeof v === "string";
 const clampInt = (v: number) => (!Number.isFinite(v) || v <= 0 ? 0 : Math.floor(v));
-const optNum = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+const posNum = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined);
 const nonEmpty = (v: unknown) => (isStr(v) && v.trim() ? v.trim() : undefined);
 const scopeOf = (v: unknown): string | null => (isStr(v) && v ? v : null);
 
@@ -200,8 +200,12 @@ function readSummaryMeta(d: VoiceCallSummaryData): SummaryMeta {
   const callId = nonEmpty(d.callId) ?? "";
   const callGroupId = nonEmpty(d.callGroupId);
   const durationMs = clampInt(d.durationMs);
-  const startedAt = optNum(d.startedAt) ?? optNum(d.endedAt) ?? 0;
-  const endedAt = optNum(d.endedAt) ?? (startedAt > 0 ? startedAt + durationMs : 0);
+  const rawStart = posNum(d.startedAt);
+  const rawEnd = posNum(d.endedAt);
+  const startedAt = rawStart ?? rawEnd ?? 0;
+  const endedAt = rawEnd !== undefined
+    ? (startedAt > 0 ? Math.max(startedAt, rawEnd) : rawEnd)
+    : (startedAt > 0 ? startedAt + durationMs : 0);
   return {
     callId,
     callGroupId,
@@ -221,16 +225,33 @@ interface TrackedCluster {
   lastActivityAt: number;
 }
 
+function matchesGroup(
+  cluster: { callIds: ReadonlySet<string>; callGroupId?: string },
+  callId: string,
+  callGroupId?: string,
+): boolean {
+  if (callGroupId && ((cluster.callGroupId && callGroupId === cluster.callGroupId) || cluster.callIds.has(callGroupId))) {
+    return true;
+  }
+  if (cluster.callGroupId && callId && callId === cluster.callGroupId) return true;
+  return false;
+}
+
+function hasConflictingGroup(
+  cluster: { callIds: ReadonlySet<string>; callGroupId?: string },
+  callId: string,
+  callGroupId?: string,
+): boolean {
+  return Boolean(cluster.callGroupId && callGroupId && !matchesGroup(cluster, callId, callGroupId));
+}
+
 function shouldMergeMeta(
   cluster: { callIds: ReadonlySet<string>; callGroupId?: string; projectScope: string | null; lastActivityAt: number },
   next: { callId: string; callGroupId?: string; projectScope: string | null; startedAt: number; resumed: boolean },
 ): boolean {
   if (cluster.projectScope !== next.projectScope) return false;
-  if (
-    next.callGroupId
-    && ((cluster.callGroupId && next.callGroupId === cluster.callGroupId) || cluster.callIds.has(next.callGroupId))
-  ) return true;
-  if (cluster.callGroupId && next.callId && next.callId === cluster.callGroupId) return true;
+  if (matchesGroup(cluster, next.callId, next.callGroupId)) return true;
+  if (hasConflictingGroup(cluster, next.callId, next.callGroupId)) return false;
   if (next.resumed) return true;
   return withinMergeGap(cluster.lastActivityAt, next.startedAt);
 }
@@ -282,12 +303,8 @@ export class VoiceCallClusterTracker {
         this.#summaryByCallId.set(meta.callId, { callGroupId: meta.callGroupId, projectScope: meta.projectScope });
       }
       if (meta.empty) {
-        if (this.#active && this.#active.projectScope === meta.projectScope) {
-          const sameGroup = Boolean(
-            meta.callGroupId
-            && ((this.#active.callGroupId && meta.callGroupId === this.#active.callGroupId) || this.#active.callIds.has(meta.callGroupId)),
-          );
-          if (sameGroup || withinMergeGap(this.#active.lastActivityAt, meta.startedAt)) {
+        if (this.#active && this.#active.projectScope === meta.projectScope && !hasConflictingGroup(this.#active, meta.callId, meta.callGroupId)) {
+          if (matchesGroup(this.#active, meta.callId, meta.callGroupId) || withinMergeGap(this.#active.lastActivityAt, meta.startedAt)) {
             this.#active.lastActivityAt = Math.max(this.#active.lastActivityAt, meta.endedAt);
           }
         }
@@ -581,11 +598,14 @@ function mergeItemCluster(cluster: ItemCluster, opts: ConsolidateVoiceCallOption
     if (!explicitGroupId && nonEmpty(s.callGroupId)) explicitGroupId = nonEmpty(s.callGroupId);
     durationMs += clampInt(s.durationMs);
     turnCount += clampInt(s.turnCount);
-    if (optNum(s.startedAt) !== undefined) {
-      startedAt = startedAt === undefined ? s.startedAt! : Math.min(startedAt, s.startedAt!);
+    const segStart = posNum(s.startedAt);
+    const segEndRaw = posNum(s.endedAt);
+    const segEnd = segEndRaw !== undefined && segStart !== undefined ? Math.max(segStart, segEndRaw) : segEndRaw;
+    if (segStart !== undefined) {
+      startedAt = startedAt === undefined ? segStart : Math.min(startedAt, segStart);
     }
-    if (optNum(s.endedAt) !== undefined) {
-      endedAt = endedAt === undefined ? s.endedAt! : Math.max(endedAt, s.endedAt!);
+    if (segEnd !== undefined) {
+      endedAt = endedAt === undefined ? segEnd : Math.max(endedAt, segEnd);
     }
     if (s.video === true) video = true;
     if (s.resumed === true) resumed = true;
@@ -599,6 +619,7 @@ function mergeItemCluster(cluster: ItemCluster, opts: ConsolidateVoiceCallOption
     }
   }
 
+  if (startedAt !== undefined && endedAt !== undefined && endedAt < startedAt) endedAt = startedAt;
   const delegatedTicketIds = [...tickets].slice(0, 64);
   const usage: VoiceCallUsage | undefined = hasUsage
     ? { seconds: usageSeconds, estimatedUsd: Number(usageUsd.toFixed(6)) }
@@ -685,17 +706,18 @@ export function consolidateVoiceCallSummaries(
     const cid = nonEmpty(s.callId) ?? "";
     const gid = nonEmpty(s.callGroupId);
     const dur = clampInt(s.durationMs);
-    const start = optNum(s.startedAt) ?? optNum(s.endedAt) ?? optNum(item.createdAt) ?? 0;
-    const end = optNum(s.endedAt) ?? (start > 0 ? start + dur : optNum(item.createdAt) ?? 0);
+    const rawStart = posNum(s.startedAt);
+    const rawEnd = posNum(s.endedAt);
+    const start = rawStart ?? rawEnd ?? posNum(item.createdAt) ?? 0;
+    const end = rawEnd !== undefined
+      ? (start > 0 ? Math.max(start, rawEnd) : rawEnd)
+      : (start > 0 ? start + dur : posNum(item.createdAt) ?? 0);
     const knownTurns = (cid ? opts.vTurns?.get(cid) : undefined) ?? s.turns;
     const empty = isEmptyVoiceCallSummary({ ...s, turns: knownTurns });
 
     if (empty) {
-      if (cluster && cluster.projectScope === scope) {
-        const sameGroup = Boolean(
-          gid && ((cluster.callGroupId && gid === cluster.callGroupId) || cluster.callIds.has(gid)),
-        );
-        if (sameGroup || withinMergeGap(cluster.lastActivityAt, start)) {
+      if (cluster && cluster.projectScope === scope && !hasConflictingGroup(cluster, cid, gid)) {
+        if (matchesGroup(cluster, cid, gid) || withinMergeGap(cluster.lastActivityAt, start)) {
           cluster.lastActivityAt = Math.max(cluster.lastActivityAt, end);
         }
       }

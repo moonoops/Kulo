@@ -536,4 +536,89 @@ describe("Voice call record consolidation (10-card screenshot reproduction + inv
     expect(once[0]!.voiceSummary?.brief).toContain("已确认 端口为 8080");
     expect(once[0]!.voiceSummary?.brief).not.toContain("能听到我说话吗");
   });
+
+  it("guards invalid/cross-topic resumeCallId, distinct callGroupIds, legacy callGroupId tokens, and inverted timestamps", async () => {
+    // 1. Invalid/unknown/cross-topic resumeCallId must NOT falsely resume an unrelated recent trailing call
+    const f = await createHubFixture({ enableLocalEnv: false });
+    const h = await seedVoiceHelpers(f);
+    const now = Date.now();
+    const recentCall = cid("91");
+    await h.addTurn(recentCall, "user", "最近一通无关通话", { callGroupId: recentCall, itemId: "u-recent" });
+    await h.addSummary({
+      topicId: "root", conversationId: h.convId, callId: recentCall, callGroupId: recentCall,
+      startedAt: now - 30_000, endedAt: now - 10_000, durationMs: 20_000, turnCount: 1,
+      delegatedTicketIds: [], hadDelegations: false, projectScope: null,
+    });
+    const badResumeCtx = await createVoiceContext({
+      conversation: h.target.conversation, harness: f.hub.harness,
+      state: await f.hub.harness.snapshot(KuloStateDoc, BG), agentName: "Kulo", redact: h.redact,
+      projectScope: null, resumeCallId: cid("fe"), now: () => now,
+    }, BG);
+    expect(badResumeCtx.resumed).toBeUndefined();
+    expect(badResumeCtx.instructions).not.toContain("Continuing an interrupted call");
+
+    // 2. Explicitly conflicting non-empty callGroupIds must NOT merge (even if resumed=true or within 15m)
+    //    and conflicting empty summaries must NOT bridge gaps across >15m
+    const t0 = 1_797_780_000_000;
+    const gA = cid("a0"), gB = cid("b0");
+    const conflictEntries: EntryRecord[] = [
+      {
+        id: 100, kind: VoiceCallSummaryEntry.kind,
+        data: { callId: cid("a1"), callGroupId: gA, durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 10_000 },
+      } as unknown as EntryRecord,
+      {
+        id: 101, kind: VoiceCallSummaryEntry.kind,
+        data: { callId: cid("b1"), callGroupId: gB, durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0 + 15_000, endedAt: t0 + 25_000, resumed: true },
+      } as unknown as EntryRecord,
+    ];
+    const conflictMsgs = extractDisplayMessages(conflictEntries);
+    expect(conflictMsgs).toHaveLength(2);
+    expect(conflictMsgs.map((m) => m.voiceSummary?.callGroupId)).toEqual([gA, gB]);
+    expect([...resolveVoiceCallClusterIds(conflictEntries, cid("a1"))]).toEqual([cid("a1")]);
+    expect([...resolveVoiceCallClusterIds(conflictEntries, cid("b1"))]).toEqual([cid("b1")]);
+
+    const bridgeConflict: EntryRecord[] = [
+      {
+        id: 110, kind: VoiceCallSummaryEntry.kind,
+        data: { callId: cid("a2"), callGroupId: gA, durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 10_000 },
+      } as unknown as EntryRecord,
+      {
+        id: 111, kind: VoiceCallSummaryEntry.kind,
+        data: { callId: cid("b2"), callGroupId: gB, durationMs: 4_000, turnCount: 0, delegatedTicketIds: [], startedAt: t0 + 600_000, endedAt: t0 + 604_000 },
+      } as unknown as EntryRecord,
+      {
+        id: 112, kind: VoiceCallSummaryEntry.kind,
+        data: { callId: cid("c2"), durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0 + 1_100_000, endedAt: t0 + 1_110_000 },
+      } as unknown as EntryRecord,
+    ];
+    expect(extractDisplayMessages(bridgeConflict)).toHaveLength(2);
+
+    // 3. parseLiveOffer accepts legacy safe voice tokens for callGroupId while rejecting unsafe chars
+    expect(parseLiveOffer({ sdp: OFFER, mode: "voice", callGroupId: "voice_call" })).toEqual({
+      mode: "voice", resumeCallId: undefined, callGroupId: "voice_call",
+    });
+    expect(parseLiveOffer({ sdp: OFFER, mode: "video", callGroupId: "legacy-call:1.2" })).toEqual({
+      mode: "video", resumeCallId: undefined, callGroupId: "legacy-call:1.2",
+    });
+    expect(parseLiveOffer({ sdp: OFFER, mode: "voice", callGroupId: "bad id" })).toBeUndefined();
+    expect(parseLiveOffer({ sdp: OFFER, mode: "voice", callGroupId: "" })).toBeUndefined();
+    expect(parseLiveOffer({ sdp: OFFER, mode: "voice", callGroupId: "a".repeat(241) })).toBeUndefined();
+
+    // 4. Malformed legacy entries with endedAt < startedAt are clamped so ranges never invert
+    const invertedEntries: EntryRecord[] = [
+      {
+        id: 200, kind: VoiceCallSummaryEntry.kind,
+        data: { callId: cid("d7"), durationMs: 5_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0 + 50_000, endedAt: t0 + 10_000 },
+      } as unknown as EntryRecord,
+      {
+        id: 201, kind: VoiceCallSummaryEntry.kind,
+        data: { callId: cid("d8"), durationMs: 5_000, turnCount: 1, delegatedTicketIds: [], startedAt: t0 + 55_000, endedAt: t0 + 40_000 },
+      } as unknown as EntryRecord,
+    ];
+    const clamped = extractDisplayMessages(invertedEntries);
+    expect(clamped).toHaveLength(1);
+    expect(clamped[0]!.voiceSummary?.startedAt).toBe(t0 + 50_000);
+    expect(clamped[0]!.voiceSummary?.endedAt).toBe(t0 + 55_000);
+    expect(clamped[0]!.voiceSummary!.endedAt!).toBeGreaterThanOrEqual(clamped[0]!.voiceSummary!.startedAt!);
+  });
 });

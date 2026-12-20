@@ -136,12 +136,13 @@ export async function createVoiceContext(opts: {
     });
   }
   const wantResume = Boolean(canResume && !mask?.paused && opts.resumeCallId);
+  const matchedExplicit = wantResume && resolvedGroup.explicitMatched === true;
   const matched: HistMsg[] = [];
   const ordinary = voiceHistory(view, redact, mask, {
     conversationId: cid, projectScope: scopeNull,
-    resumeCallId: wantResume ? opts.resumeCallId : undefined,
-    resumeGroupId: wantResume ? resolvedGroup.callGroupId : undefined,
-    resumeMatchIds: wantResume ? resolvedGroup.resumeMatchIds : undefined,
+    resumeCallId: matchedExplicit ? opts.resumeCallId : undefined,
+    resumeGroupId: matchedExplicit ? resolvedGroup.callGroupId : undefined,
+    resumeMatchIds: matchedExplicit ? resolvedGroup.resumeMatchIds : undefined,
     matched,
   });
   // Use only final, authorized, currently visible contributions, including edits.
