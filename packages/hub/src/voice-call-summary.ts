@@ -1,13 +1,17 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { defineEntry, type Conversation, type ConversationId, type Cursor, type Harness, type JsonObject } from "@earendil-works/pi-durable";
+import type { Conversation, ConversationId, Cursor, Harness, JsonObject } from "@earendil-works/pi-durable";
 import { redactSecrets, type TicketRecord, type VoiceCallEvent, type VoiceCallTranscriptTurn } from "@kulo/protocol";
 import { compact } from "./core/validation.js";
 import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent, workerRelayKey } from "./scheduler-relay.js";
 import { KuloStateDoc, summarizeTopicPreview } from "./state.js";
 import type { VoiceCallSummaryInput } from "./voice-calls.js";
-import { buildVoiceBrief, type VoiceBrief, type VoiceBriefInput } from "./voice-brief.js";
+import { buildVoiceBrief, type VoiceBriefInput } from "./voice-brief.js";
+import {
+  VoiceCallClusterTracker, VoiceCallSummaryEntry, formatVoiceCallSummaryText, type VoiceCallSummaryData,
+} from "./voice-call-projection.js";
 import { VoiceTranscriptEntry, type VoiceTranscriptData } from "./voice-transcripts.js";
 export { persistVoiceFact } from "./voice-facts.js";
+export { VoiceCallSummaryEntry, formatVoiceCallSummaryText, type VoiceCallSummaryData };
 
 export async function canAnnounceTicketUpdate(harness: Pick<Harness, "commit">, expected: Readonly<TicketRecord>) {
   const { finalRelay, runEpoch } = expected;
@@ -22,39 +26,31 @@ export async function canAnnounceTicketUpdate(harness: Pick<Harness, "commit">, 
   }, BACKGROUND_CONTEXT);
 }
 
-export interface VoiceCallSummaryData extends VoiceBrief {
-  callId: string; durationMs: number; turnCount: number; delegatedTicketIds: string[]; startedAt: number; endedAt: number;
-}
 export interface ResolvedVoiceConversation { conversation: Conversation; conversationId: number; topicId: string; archived: boolean }
-export const VoiceCallSummaryEntry = defineEntry<VoiceCallSummaryData & JsonObject>("kulo.voice.summary");
 
 const clampInt = (v: number) => (!Number.isFinite(v) || v <= 0 ? 0 : Math.floor(v));
 const cleanId = (v: string, redact: (t: string) => string, max: number) =>
   redact(redactSecrets(v)).replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, max);
 
 export function buildVoiceCallSummaryData(
-  input: { callId: string; durationMs: number; turnCount: number; delegatedTicketIds?: readonly string[]; startedAt: number; endedAt: number } & VoiceBriefInput,
+  input: {
+    callId: string; callGroupId?: string; durationMs: number; turnCount: number;
+    delegatedTicketIds?: readonly string[]; startedAt: number; endedAt: number;
+  } & VoiceBriefInput,
   redact: (text: string) => string,
 ): VoiceCallSummaryData {
   const delegatedTicketIds = [...new Set(
     (input.delegatedTicketIds ?? []).map((r) => (typeof r === "string" ? cleanId(r, redact, 160) : "")).filter(Boolean),
   )].slice(0, 64);
   const startedAt = clampInt(input.startedAt);
+  const callGroupId = typeof input.callGroupId === "string" ? cleanId(input.callGroupId, redact, 240) : "";
   return {
-    callId: cleanId(input.callId, redact, 240) || "voice_call", durationMs: clampInt(input.durationMs),
+    callId: cleanId(input.callId, redact, 240) || "voice_call",
+    ...(callGroupId ? { callGroupId } : {}),
+    durationMs: clampInt(input.durationMs),
     turnCount: clampInt(input.turnCount), delegatedTicketIds, startedAt, endedAt: Math.max(startedAt, clampInt(input.endedAt)),
     ...buildVoiceBrief(input, redact),
   };
-}
-export function formatVoiceCallSummaryText(s: Pick<VoiceCallSummaryData, "durationMs" | "turnCount" | "delegatedTicketIds"> & VoiceBrief): string {
-  const sec = Math.max(0, Math.round(clampInt(s.durationMs) / 1000));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const dur = sec < 60 ? `${sec}秒` : h > 0 ? (m > 0 ? `${h}小时${m}分` : `${h}小时`) : (sec % 60 > 0 ? `${m}分${sec % 60}秒` : `${m}分`);
-  const title = [s.video ? "视频通话" : "语音通话", s.resumed && "已续接", dur, `${clampInt(s.turnCount)} 句交流`,
-    s.delegatedTicketIds.length > 0 && `${s.delegatedTicketIds.length} 项任务`,
-    s.usage && `Live 预估 $${s.usage.estimatedUsd.toFixed(4)}`].filter(Boolean).join(" · ");
-  return s.brief ? `${title}\n${s.brief}` : title;
 }
 export async function resolveBoundVoiceConversation(
   harness: Harness, convId: number, allowArchived: boolean, ctx: Context = BACKGROUND_CONTEXT,
@@ -68,7 +64,8 @@ export async function resolveBoundVoiceConversation(
 }
 export async function persistVoiceTranscript(
   deps: {
-    target: ResolvedVoiceConversation; event: Extract<VoiceCallEvent, { type: "transcript" }>; callId: string; projectScope?: string | null;
+    target: ResolvedVoiceConversation; event: Extract<VoiceCallEvent, { type: "transcript" }>; callId: string;
+    callGroupId?: string; projectScope?: string | null;
     processUserText: (text: string) => Promise<string>; redact: (text: string) => string;
     refreshConversation: (conversationId: number) => void;
     recordTopicActivity: (topicId: string, preview: { preview: string; at?: number }, conversationId: number) => void;
@@ -79,8 +76,10 @@ export async function persistVoiceTranscript(
   const text = deps.redact(redactSecrets(ev.role === "user" ? await deps.processUserText(ev.text) : deps.redact(ev.text))).trim();
   if (!text) return false;
   const createdAt = Date.now();
+  const cleanGroupId = typeof deps.callGroupId === "string" ? cleanId(deps.callGroupId, deps.redact, 240) : "";
   const data: VoiceTranscriptData = compact({
-    callId: deps.redact(redactSecrets(callId)), role: ev.role, text, createdAt, itemId: ev.id || undefined, incomplete: ev.incomplete ? true : undefined,
+    callId: deps.redact(redactSecrets(callId)), callGroupId: cleanGroupId || undefined,
+    role: ev.role, text, createdAt, itemId: ev.id || undefined, incomplete: ev.incomplete ? true : undefined,
   });
   await target.conversation.submit({
     type: "write",
@@ -118,23 +117,33 @@ export async function readVoiceCallTranscriptTurns(
 ): Promise<VoiceCallTranscriptTurn[]> {
   const clean = callId.trim();
   if (!clean) return [];
-  const turns: VoiceCallTranscriptTurn[] = [];
+  const tracker = new VoiceCallClusterTracker();
+  const collected: Array<{ callId: string; turn: VoiceCallTranscriptTurn }> = [];
   let cursor: Cursor | undefined;
   let scanned = 0;
   do {
     const page = await conv.entries({ order: "ascending" }, 200, cursor, ctx);
     for (const e of page.items) {
-      if (!VoiceTranscriptEntry.is(e) || e.data.callId !== clean) continue;
+      tracker.push(e);
+      if (!VoiceTranscriptEntry.is(e)) continue;
+      const cid = typeof e.data.callId === "string" ? e.data.callId.trim() : "";
+      if (!cid) continue;
       const text = redact(redactSecrets(String(e.data.text ?? ""))).trim();
-      if (text) turns.push(compact({
-        id: typeof e.data.itemId === "string" && e.data.itemId ? e.data.itemId : undefined,
-        role: e.data.role === "assistant" ? ("assistant" as const) : ("user" as const), text,
-        createdAt: typeof e.data.createdAt === "number" && Number.isFinite(e.data.createdAt) ? e.data.createdAt : undefined,
-        incomplete: e.data.incomplete === true ? (true as const) : undefined,
-      }));
+      if (text) {
+        collected.push({
+          callId: cid,
+          turn: compact({
+            id: typeof e.data.itemId === "string" && e.data.itemId ? e.data.itemId : undefined,
+            role: e.data.role === "assistant" ? ("assistant" as const) : ("user" as const), text,
+            createdAt: typeof e.data.createdAt === "number" && Number.isFinite(e.data.createdAt) ? e.data.createdAt : undefined,
+            incomplete: e.data.incomplete === true ? (true as const) : undefined,
+          }),
+        });
+      }
     }
     scanned += page.items.length;
     cursor = page.next;
   } while (cursor && scanned < 4_000);
-  return turns;
+  const matchedIds = tracker.resolveClusterIds(clean);
+  return collected.filter((c) => matchedIds.has(c.callId)).map((c) => c.turn);
 }

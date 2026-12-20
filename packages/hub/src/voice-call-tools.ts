@@ -24,12 +24,15 @@ function only(obj: Json, ...keys: string[]) {
   return Object.keys(obj).every(k => k === "type" || keys.includes(k));
 }
 
-export function parseLiveOffer(obj: Json): { mode?: LiveMode; resumeCallId?: string } | undefined {
-  if (!only(obj, "sdp", "mode", "resumeCallId")) return;
-  const { mode, resumeCallId } = obj;
+const LIVE_CALL_ID_RE = /^call_[a-f0-9]{32}$/;
+
+export function parseLiveOffer(obj: Json): { mode?: LiveMode; resumeCallId?: string; callGroupId?: string } | undefined {
+  if (!only(obj, "sdp", "mode", "resumeCallId", "callGroupId")) return;
+  const { mode, resumeCallId, callGroupId } = obj;
   if (mode !== undefined && mode !== "voice" && mode !== "video") return;
-  if (resumeCallId !== undefined && (mode !== "voice" || typeof resumeCallId !== "string" || !/^call_[a-f0-9]{32}$/.test(resumeCallId))) return;
-  return { mode, resumeCallId };
+  if (resumeCallId !== undefined && (typeof resumeCallId !== "string" || !LIVE_CALL_ID_RE.test(resumeCallId))) return;
+  if (callGroupId !== undefined && (typeof callGroupId !== "string" || !LIVE_CALL_ID_RE.test(callGroupId))) return;
+  return { mode, resumeCallId, callGroupId };
 }
 
 // This is a list of UI state fields, never an arbitrary page dump. Restrict

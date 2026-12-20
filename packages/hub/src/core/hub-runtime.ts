@@ -470,18 +470,18 @@ export class HubRuntime {
     const cache = await this._voiceTopic(topicId, allowArchived);
     return { conversation: cache.conversation, conversationId: Number(cache.conversation.id), topicId: cache.topicId, archived: false };
   }
-  async _recordVoiceTranscript(topicId: string, event: Extract<P.VoiceCallEvent, { type: "transcript" }>, callId: string, cid?: number, projectScope?: string | null): Promise<boolean> {
+  async _recordVoiceTranscript(topicId: string, event: Extract<P.VoiceCallEvent, { type: "transcript" }>, callId: string, cid?: number, projectScope?: string | null, callGroupId?: string): Promise<boolean> {
     if (!event.final || !event.text.trim() || this._rt.closed) return false;
     const target = await this._resolveVoiceConversation(topicId, cid, true);
     if (!target) return false;
     return VC.persistVoiceTranscript({
-      target, event, callId, projectScope, processUserText: async (t) => (await this.connectionManager.processText(t)).text,
+      target, event, callId, callGroupId, projectScope, processUserText: async (t) => (await this.connectionManager.processText(t)).text,
       redact: (t) => this.#redact(t), refreshConversation: (id) => this._rt.topics.refreshByConversation(id),
       recordTopicActivity: (id, prev, convId) => this._rt.topics.recordTopicActivity(id, prev, convId),
     }, BG);
   }
   async _recordVoiceCallSummary(input: VoiceCallSummaryInput) {
-    if (this._rt.closed || (input.turnCount < 1 && !input.facts?.length && !input.hadDelegations && !input.usage)) return;
+    if (this._rt.closed || (input.turnCount < 1 && !input.facts?.length && !input.hadDelegations)) return;
     const target = await this._resolveVoiceConversation(input.topicId, input.conversationId, true);
     if (!target) return;
     await VC.persistVoiceCallSummary({

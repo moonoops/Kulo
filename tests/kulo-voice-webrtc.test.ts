@@ -159,7 +159,7 @@ describe("Live video over WebRTC", () => {
     for (const privateValue of [config.apiKey, "live_opaque", "Earlier conversation", "Call instructions"]) expect(events).not.toContain(privateValue);
     await f.end();
     expect(f.commands.at(-1)?.type).toBe("session.close");
-    expect(f.transcript).toHaveBeenCalledWith("topic", expect.objectContaining({ text: "已完成", final: true }), f.call.id, undefined, undefined);
+    expect(f.transcript).toHaveBeenCalledWith("topic", expect.objectContaining({ text: "已完成", final: true }), f.call.id, undefined, undefined, f.call.callGroupId);
     expect(f.summary).toHaveBeenCalledTimes(1);
   });
 
@@ -342,7 +342,7 @@ describe("negotiated Live call tools", () => {
     f.emit({ type: "session.closed", reason: "connection_lost", usage: { seconds: 25, active_seconds: 25, paused_seconds: 0 } });
     await vi.waitFor(() => expect(f.summary).toHaveBeenCalledTimes(1));
     expect(f.client.events).toContainEqual(expect.objectContaining({ code: "voice_live_disconnected" }));
-    expect(f.transcript).toHaveBeenLastCalledWith("topic", expect.objectContaining({ text: "还没", incomplete: true }), f.call.id, undefined, undefined);
+    expect(f.transcript).toHaveBeenLastCalledWith("topic", expect.objectContaining({ text: "还没", incomplete: true }), f.call.id, undefined, undefined, f.call.callGroupId);
     expect(f.summary).toHaveBeenCalledWith(expect.objectContaining({
       highlights: [{ role: "user", text: "完整的一句" }], usage: { seconds: 25, estimatedUsd: 0.020833 },
     }));

@@ -9,7 +9,7 @@ import { buildVoiceCallInstructions } from "./prompts/surfaces.js";
 import { isContextSyncEntry, isContextSyncMessageText } from "./task-boards.js";
 import { WorkerRecoveryEntry, isInternalCoordinatorInputEntry, isLegacyInternalUserEntry, isRecoveryInputBoundary, type KuloDurableState } from "./state.js";
 import { memoryCallerFromState } from "./tools-memory.js";
-import { VoiceCallSummaryEntry } from "./voice-call-summary.js";
+import { VoiceCallSummaryEntry, resolveVoiceCallGroupFromEntries, type ResolvedVoiceCallGroup } from "./voice-call-projection.js";
 import { voiceFactContext, VoiceFactEntry } from "./voice-facts.js";
 import { voiceSpeechEagerness } from "./voice-live-session.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
@@ -31,7 +31,11 @@ function bounded(text: string, limit: number): string {
 const textOf = (c: unknown) => typeof c === "string" ? c : Array.isArray(c) ? c.filter((p) => p?.type === "text").map((p) => String(p.text ?? "")).join("\n") : "";
 
 export function voiceHistory(view: ContextView, redact: (text: string) => string, mask?: RevocationMask,
-  scope?: { projectScope: string | null; conversationId: number; resumeCallId?: string; matched: HistMsg[] },
+  scope?: {
+    projectScope: string | null; conversationId: number;
+    resumeCallId?: string; resumeGroupId?: string; resumeMatchIds?: ReadonlySet<string>;
+    matched: HistMsg[];
+  },
 ): HistMsg[] {
   const hist: HistMsg[] = []; let rec = false;
   if (mask?.paused) return [];
@@ -58,7 +62,15 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
       if (t.trim()) {
         const item = { role: e.data.role, text: t };
         hist.push(item);
-        if (scope?.resumeCallId && e.data.callId === scope.resumeCallId) scope.matched.push(item);
+        const matchesResume = Boolean(
+          scope
+          && (
+            (scope.resumeMatchIds && scope.resumeMatchIds.has(e.data.callId))
+            || (scope.resumeGroupId && e.data.callGroupId === scope.resumeGroupId)
+            || (scope.resumeCallId && (e.data.callId === scope.resumeCallId || e.data.callGroupId === scope.resumeCallId))
+          ),
+        );
+        if (matchesResume) scope!.matched.push(item);
       }
       continue;
     }
@@ -90,7 +102,7 @@ export async function createVoiceContext(opts: {
   conversation: Conversation; harness: Harness; state: Readonly<KuloDurableState> | undefined;
   builtinMemoryRecall?: (input: { conversationId: number; projectId?: string; query: string }, ctx: Context) => Promise<{ privateText: string; sharedText: string }>;
   agentName: string; redact: (text: string) => string;
-  projectScope?: string | null; resumeCallId?: string;
+  projectScope?: string | null; resumeCallId?: string; callGroupId?: string; now?: () => number;
 }, ctx: Context) {
   const { conversation: conv, harness, redact } = opts;
   const [agent, view] = await Promise.all([conv.agent(ctx), conv.context(ctx)]);
@@ -99,10 +111,38 @@ export async function createVoiceContext(opts: {
   const topic = topicId && opts.state?.topics?.[topicId];
   const canResume = topic && !topic.archived && topic.deletedAt == null && topic.conversationId === cid
     && Boolean(topic.projectId) === Boolean(opts.projectScope);
+  const scopeNull = opts.projectScope ?? null;
+  let resolvedGroup: ResolvedVoiceCallGroup = {};
+  if (canResume && !mask?.paused) {
+    const boundary = view.entries.findLastIndex(e => {
+      const binding = asRecord(e.data)?.projectScope;
+      return binding !== undefined && binding !== scopeNull;
+    });
+    const turns = transcriptPrivacyTurns(view.entries);
+    if (mask) for (const t of turns) {
+      for (let i = t.from; !t.private && i < t.to; i++) {
+        t.private = mask.blocked(view.entries[i]!, (view.contributions[i] ?? []).map(m => textOf(m.content)).join(" "));
+      }
+    }
+    const privateIds = privateEntryIds(view.entries, turns);
+    const visibleEntries = view.entries.filter((e, i) =>
+      i > boundary && !privateIds.has(+e.id) && (e.conversationId == null || +e.conversationId === cid),
+    );
+    resolvedGroup = resolveVoiceCallGroupFromEntries(visibleEntries, {
+      projectScope: scopeNull,
+      resumeCallId: opts.resumeCallId,
+      callGroupId: opts.callGroupId,
+      now: opts.now?.() ?? Date.now(),
+    });
+  }
+  const wantResume = Boolean(canResume && !mask?.paused && opts.resumeCallId);
   const matched: HistMsg[] = [];
   const ordinary = voiceHistory(view, redact, mask, {
-    conversationId: cid, projectScope: opts.projectScope ?? null,
-    resumeCallId: canResume ? opts.resumeCallId : undefined, matched,
+    conversationId: cid, projectScope: scopeNull,
+    resumeCallId: wantResume ? opts.resumeCallId : undefined,
+    resumeGroupId: wantResume ? resolvedGroup.callGroupId : undefined,
+    resumeMatchIds: wantResume ? resolvedGroup.resumeMatchIds : undefined,
+    matched,
   });
   // Use only final, authorized, currently visible contributions, including edits.
   // Replaying raw storage or the display brief could resurrect deleted material.
@@ -147,6 +187,7 @@ export async function createVoiceContext(opts: {
   return {
     history, messageIds: view.entries.map((e) => e.id), speechEagerness,
     ...(resumed.length ? { resumed: true as const } : {}),
+    ...(resolvedGroup.callGroupId ? { callGroupId: resolvedGroup.callGroupId } : {}),
     instructions: buildVoiceCallInstructions({ agentName: bounded(redact(opts.agentName || "Kulo"), 256), personaSections: sections, recalledMemory: recalled }),
   };
 }

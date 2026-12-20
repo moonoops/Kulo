@@ -431,7 +431,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
     redact,
     checkTarget: async t => { await checkVoiceTarget(t.topicId, t.conversationId, t.projectScope); },
-    context: async (topicId, _principalId, resumeCallId) => {
+    context: async (topicId, _principalId, resumeCallId, callGroupId) => {
       const cache = await rt._voiceTopic(topicId), st = await harness.snapshot(KuloStateDoc, BG);
       const conversationId = Number(cache.conversation.id);
       const projectScope = await checkVoiceTarget(topicId, conversationId);
@@ -441,12 +441,12 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         }
       }
       const vc = await createVoiceContext({
-        conversation: cache.conversation, harness, state: st, agentName: live().presentation.agentName, projectScope, resumeCallId,
+        conversation: cache.conversation, harness, state: st, agentName: live().presentation.agentName, projectScope, resumeCallId, callGroupId,
         builtinMemoryRecall: bm.isEffectiveActive() ? (inp, ctx) => bm.recallForVoice(inp, ctx) : undefined, redact,
       }, BG);
       return { ...vc, projectScope, conversationId, ...(cache.live.runFailure ? { priorFailureTaskId: cache.live.runFailure.taskId ?? "router" } : {}) };
     },
-    transcript: (tid, ev, cid, convId, scope) => rt._recordVoiceTranscript(tid, ev, cid, convId, scope),
+    transcript: (tid, ev, cid, convId, scope, groupId) => rt._recordVoiceTranscript(tid, ev, cid, convId, scope, groupId),
     remember: async ({ topicId, conversationId, callId, text, projectScope }) => {
       const { conversation } = await rt._voiceTopic(topicId);
       if (conversationId !== Number(conversation.id)) return;

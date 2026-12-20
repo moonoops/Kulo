@@ -8,16 +8,20 @@ import { openVoiceLive, type VoiceLiveConnection } from "./voice-live-adapters.j
 import { parseLiveOffer, VoiceCallTools, type SpokenRequest, type VoiceFrame } from "./voice-call-tools.js";
 import { LiveMeter, type LiveMode, type SpeechEagerness } from "./voice-live-session.js";
 import { decodePcm16Base64, parseVoiceToken } from "./voice-tts.js";
+import { VOICE_CALL_MERGE_GAP_MS } from "./voice-call-projection.js";
 import { monitorLiveSocket, supportsLiveVideo, validVideoOffer } from "./voice-webrtc.js";
 
 export class VoiceCallsError extends KuloHttpError {
   constructor(status: number, code: string, message: string) { super(status, code, message); this.name = "VoiceCallsError"; }
 }
 export interface VoiceCallConfiguration { provider: VoiceLiveProvider; baseUrl?: string; modelId: string; voice: string; apiKey: string }
-export interface VoiceCallScope { topicId: string; clientId: string; principalId: string; commandId: string; webrtc?: boolean }
+export interface VoiceCallScope {
+  topicId: string; clientId: string; principalId: string; commandId: string;
+  webrtc?: boolean; resumeCallId?: string; callGroupId?: string;
+}
 type Transcript = Extract<VoiceCallEvent, { type: "transcript" }>;
 export interface VoiceCallSummaryInput {
-  topicId: string; conversationId?: number; callId: string; startedAt: number; endedAt: number;
+  topicId: string; conversationId?: number; callId: string; callGroupId?: string; startedAt: number; endedAt: number;
   durationMs: number; turnCount: number; delegatedTicketIds: string[]; hadDelegations: boolean;
   projectScope?: string | null; video?: true; resumed?: true; usage?: VoiceCallUsage;
   facts?: string[]; requests?: string[]; highlights?: Array<{ role: "user" | "assistant"; text: string }>;
@@ -25,15 +29,15 @@ export interface VoiceCallSummaryInput {
 type VoiceTarget = { topicId: string; conversationId?: number; projectScope?: string | null; callId: string };
 export interface KuloVoiceCallsOptions {
   voice: { liveConfig(): Promise<VoiceCallConfiguration> };
-  context(topicId: string, principalId: string, resumeCallId?: string): Promise<{
+  context(topicId: string, principalId: string, resumeCallId?: string, callGroupId?: string): Promise<{
     history: Array<{ role: "user" | "assistant"; text: string }>; instructions: string;
     conversationId?: number; messageIds?: Array<string | number>; priorFailureTaskId?: number | "router";
-    projectScope?: string | null; resumed?: true; speechEagerness?: SpeechEagerness;
+    projectScope?: string | null; resumed?: true; callGroupId?: string; speechEagerness?: SpeechEagerness;
   }>;
   redact?(text: string): string;
   checkTarget?(target: VoiceTarget): Promise<void>;
   remember?(input: VoiceTarget & { text: string }): Promise<string | undefined>;
-  transcript(topicId: string, event: Transcript, callId: string, conversationId?: number, projectScope?: string | null): Promise<boolean | void>;
+  transcript(topicId: string, event: Transcript, callId: string, conversationId?: number, projectScope?: string | null, callGroupId?: string): Promise<boolean | void>;
   delegate(input: VoiceTarget & { principalId: string; delegationId: string; text: string; frame?: VoiceFrame; uiContext?: string }): Promise<void | { ticketId?: string; ticketIds?: string[] }>;
   summary?(input: VoiceCallSummaryInput): Promise<void>;
   openLive?: typeof openVoiceLive; canCreateCall?: (topicId: string) => Promise<void> | void;
@@ -41,7 +45,7 @@ export interface KuloVoiceCallsOptions {
 }
 
 interface Call {
-  id: string; conversationId?: number; startedAt: number; scope: VoiceCallScope; cfgId: string;
+  id: string; callGroupId: string; conversationId?: number; startedAt: number; scope: VoiceCallScope; cfgId: string;
   ctx: Awaited<ReturnType<KuloVoiceCallsOptions["context"]>>; session: VoiceCallSession;
   ctl: AbortController; timer: ReturnType<typeof setTimeout>; closing: boolean; sealed: boolean;
   sock?: WebSocket; conn?: VoiceLiveConnection; opening?: Promise<void>; finishing?: Promise<void>;
@@ -69,6 +73,7 @@ export class KuloVoiceCalls {
   readonly #opts: KuloVoiceCallsOptions;
   readonly #calls = new Map<string, Call>();
   readonly #cmds = new Map<string, { id: string; topicId: string; at: number }>();
+  readonly #recentGroups = new Map<string, { callGroupId: string; topicId: string; conversationId?: number; projectScope: string | null; endedAt: number }>();
   readonly #topicMsgs = new Map<string, ChatDisplayItem[]>();
   readonly #topicTasks = new Map<string, Map<string, string>>();
   readonly #creating = new Set<string>();
@@ -81,9 +86,33 @@ export class KuloVoiceCalls {
     console.warn("[KuloVoiceLive]", JSON.stringify(compact({ phase, ...details })));
   }
 
+  #rememberGroup(c: Call, endedAt: number) {
+    if (c.revoked) return;
+    for (const [k, v] of this.#recentGroups) if (endedAt - v.endedAt > VOICE_CALL_MERGE_GAP_MS) this.#recentGroups.delete(k);
+    this.#recentGroups.set(c.id, {
+      callGroupId: c.callGroupId, topicId: c.scope.topicId, conversationId: c.conversationId,
+      projectScope: c.ctx.projectScope ?? null, endedAt,
+    });
+    if (this.#recentGroups.size > 64) this.#recentGroups.delete(this.#recentGroups.keys().next().value!);
+  }
+
+  #findRecentGroup(topicId: string, token: string | undefined, now: number, conversationId?: number, projectScope?: string | null): string | undefined {
+    if (!token) return undefined;
+    const rec = this.#recentGroups.get(token);
+    if (!rec || rec.topicId !== topicId || now - rec.endedAt > VOICE_CALL_MERGE_GAP_MS) return undefined;
+    if (conversationId !== undefined && rec.conversationId !== undefined && rec.conversationId !== conversationId) return undefined;
+    if (projectScope !== undefined && rec.projectScope !== (projectScope ?? null)) return undefined;
+    return rec.callGroupId;
+  }
+
   create(input: VoiceCallScope): Promise<VoiceCallSession> {
-    const scope: VoiceCallScope = { topicId: chkId(input?.topicId, "会话"), clientId: chkId(input?.clientId, "客户端"), principalId: chkId(input?.principalId, "设备"), commandId: chkId(input?.commandId, "请求标识") };
-    scope.webrtc = input.webrtc === true;
+    const scope: VoiceCallScope = compact({
+      topicId: chkId(input?.topicId, "会话"), clientId: chkId(input?.clientId, "客户端"),
+      principalId: chkId(input?.principalId, "设备"), commandId: chkId(input?.commandId, "请求标识"),
+      resumeCallId: input?.resumeCallId !== undefined ? chkId(input.resumeCallId, "续接通话标识") : undefined,
+      callGroupId: input?.callGroupId !== undefined ? chkId(input.callGroupId, "通话分组标识") : undefined,
+    });
+    scope.webrtc = input?.webrtc === true;
     return this.#q.run(async () => {
       if (this.#closed) fail(503, "voice_calls_closed", "语音服务已关闭。");
       const now = this.#now();
@@ -100,15 +129,21 @@ export class KuloVoiceCalls {
       await this.#opts.canCreateCall?.(scope.topicId);
       this.#creating.add(scope.topicId);
       let cfg: VoiceCallConfiguration, ctx: Awaited<ReturnType<KuloVoiceCallsOptions["context"]>>;
-      try { cfg = await this.#opts.voice.liveConfig(); ctx = await this.#opts.context(scope.topicId, scope.principalId); }
+      const recentHint = this.#findRecentGroup(scope.topicId, scope.resumeCallId ?? scope.callGroupId, now);
+      try {
+        cfg = await this.#opts.voice.liveConfig();
+        ctx = await this.#opts.context(scope.topicId, scope.principalId, scope.resumeCallId, scope.callGroupId ?? recentHint);
+      }
       finally { this.#creating.delete(scope.topicId); }
       if (this.#closed) fail(503, "voice_calls_closed", "语音服务已关闭。");
       const id = `call_${randomUUID().replaceAll("-", "")}`, startedAt = this.#now(), rate = cfg.provider === "openai" ? 24000 : 16000;
-      const session: VoiceCallSession = { id, wsPath: `/api/voice/calls/${id}/socket`, inputSampleRate: rate, outputSampleRate: 24000 };
+      const verifiedRecent = this.#findRecentGroup(scope.topicId, scope.resumeCallId ?? scope.callGroupId, startedAt, ctx.conversationId, ctx.projectScope ?? null);
+      const callGroupId = ctx.callGroupId ?? verifiedRecent ?? id;
+      const session: VoiceCallSession = { id, wsPath: `/api/voice/calls/${id}/socket`, inputSampleRate: rate, outputSampleRate: 24000, callGroupId };
       if (scope.webrtc && supportsLiveVideo(cfg)) { session.transport = "webrtc"; session.liveTools = true; }
       const tasks = this.#topicTasks.get(scope.topicId);
       const call: Call = {
-        id, ...(ctx.conversationId !== undefined ? { conversationId: ctx.conversationId } : {}), startedAt, scope, cfgId: cfgKey(cfg), ctx, session,
+        id, callGroupId, ...(ctx.conversationId !== undefined ? { conversationId: ctx.conversationId } : {}), startedAt, scope, cfgId: cfgKey(cfg), ctx, session,
         ctl: new AbortController(), timer: setTimeout(() => {
           this.#log("pending_timeout", { transport: call.session.transport ?? "pcm", attached: Boolean(call.sock) });
           void this.#finish(call);
@@ -139,16 +174,25 @@ export class KuloVoiceCalls {
     return this.#open(c);
   }
 
-  #open(c: Call, webrtcOffer?: string, liveMode?: LiveMode, resumeCallId?: string) {
+  #open(c: Call, webrtcOffer?: string, liveMode?: LiveMode, resumeCallId?: string, offerCallGroupId?: string) {
     clearTimeout(c.timer);
+    if (liveMode === "video") c.video = true;
     c.opening = (async () => {
       try {
-        if (resumeCallId && resumeCallId !== c.id) {
-          const ctx = await this.#opts.context(c.scope.topicId, c.scope.principalId, resumeCallId);
+        const effResume = resumeCallId ?? c.scope.resumeCallId;
+        const recentHint = this.#findRecentGroup(c.scope.topicId, effResume ?? offerCallGroupId ?? c.scope.callGroupId, this.#now(), c.conversationId, c.ctx.projectScope ?? null);
+        const effGroup = offerCallGroupId ?? c.scope.callGroupId ?? recentHint;
+        if ((resumeCallId && resumeCallId !== c.id) || (offerCallGroupId && offerCallGroupId !== c.callGroupId)) {
+          const ctx = await this.#opts.context(c.scope.topicId, c.scope.principalId, effResume, effGroup);
           if (ctx.conversationId !== c.conversationId || ctx.projectScope !== c.ctx.projectScope) {
             fail(409, "voice_topic_changed", "通话所属会话或项目授权已变更。");
           }
           c.ctx = ctx;
+          const nextGroup = ctx.callGroupId ?? recentHint;
+          if (nextGroup) {
+            c.callGroupId = nextGroup;
+            c.session.callGroupId = nextGroup;
+          }
           for (const mid of ctx.messageIds ?? []) c.seen.set(String(mid), "");
         }
         const cfg = await this.#opts.voice.liveConfig();
@@ -174,7 +218,7 @@ export class KuloVoiceCalls {
         });
         c.conn = conn;
         if (c.closing || c.sealed) { conn.close(); return; }
-        if (resumeCallId) this.#send(c, { type: "notice", message: c.ctx.resumed ? "已接续上次通话，画面共享已关闭。" : "上次通话暂不可恢复，已开始新通话。" });
+        if (effResume) this.#send(c, { type: "notice", message: c.ctx.resumed ? "已接续上次通话，画面共享已关闭。" : "上次通话暂不可恢复，已开始新通话。" });
         if (webrtcOffer && c.sock) {
           c.stopMonitor = monitorLiveSocket(c.sock, () => {
             this.#log("client_heartbeat_timeout", { transport: "webrtc" });
@@ -218,7 +262,7 @@ export class KuloVoiceCalls {
     const norm: Transcript = compact({ type: "transcript" as const, role: ev.role, text, final: true, id: itemId, incomplete: ev.incomplete ? true : undefined });
     this.#effect(c, async () => {
       if (c.revoked) return;
-      const saved = await this.#opts.transcript(c.scope.topicId, norm, c.id, c.conversationId, c.ctx.projectScope);
+      const saved = await this.#opts.transcript(c.scope.topicId, norm, c.id, c.conversationId, c.ctx.projectScope, c.callGroupId);
       if (saved === false) return;
       c.persistedCount++;
       if (!norm.incomplete && text.length <= 2048) {
@@ -336,7 +380,7 @@ export class KuloVoiceCalls {
     if (c.session.transport === "webrtc") {
       if (v.type === "webrtc.offer" && !c.opening && validVideoOffer(v.sdp)) {
         const offer = parseLiveOffer(v);
-        if (offer) { void this.#open(c, v.sdp, offer.mode, offer.resumeCallId); return; }
+        if (offer) { void this.#open(c, v.sdp, offer.mode, offer.resumeCallId, offer.callGroupId); return; }
       }
       if (c.conn && c.tools?.input(v)) return;
       if (v.type === "video" && c.conn && keys.length === 2 && (v.source === "camera" || v.source === "screen" || v.source === "off")) {
@@ -450,18 +494,18 @@ export class KuloVoiceCalls {
       }
       for (;;) { const cur = c.effects; await cur; if (c.effects === cur) break; }
       c.sealed = true; c.interim.clear();
-      if (!c.revoked && (c.persistedCount || c.facts.length || c.submitted || c.meter.usage) && this.#opts.summary) {
+      if (!c.revoked && (c.persistedCount || c.facts.length || c.submitted) && this.#opts.summary) {
         const endedAt = this.#now();
         try {
           await this.#opts.summary(compact({
-            topicId: c.scope.topicId, conversationId: c.conversationId, callId: c.id, startedAt: c.startedAt, endedAt,
+            topicId: c.scope.topicId, conversationId: c.conversationId, callId: c.id, callGroupId: c.callGroupId, startedAt: c.startedAt, endedAt,
             durationMs: Math.max(0, endedAt - c.startedAt), turnCount: c.persistedCount, delegatedTicketIds: [...c.tickets], hadDelegations: c.submitted > 0,
             projectScope: c.ctx.projectScope, video: c.video, usage: c.meter.usage, resumed: c.ctx.resumed,
             facts: c.facts, requests: c.requests, highlights: c.highlights,
           }));
         } catch { /* Summary errors must not block teardown. */ }
       }
-    }).finally(() => { c.sealed = true; this.#calls.delete(c.id); });
+    }).finally(() => { c.sealed = true; this.#rememberGroup(c, this.#now()); this.#calls.delete(c.id); });
     c.tools?.close();
     c.meter.update(this.#now(), { sharing: false, standby: false });
     this.#send(c, { type: "state", state: "ended" });
@@ -482,6 +526,6 @@ export class KuloVoiceCalls {
   async close() {
     this.#closed = true; await this.#q.drain();
     await Promise.all([...this.#calls.values()].map((c) => this.#finish(c)));
-    this.#cmds.clear(); this.#topicMsgs.clear(); this.#topicTasks.clear();
+    this.#cmds.clear(); this.#recentGroups.clear(); this.#topicMsgs.clear(); this.#topicTasks.clear();
   }
 }

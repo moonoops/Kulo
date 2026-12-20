@@ -162,11 +162,12 @@ const router = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/voice/calls", async (c) => {
     const topicId = reqStr(c.body.topicId, c.err), projectId = optStr(c.body.projectId, c.err);
     await assertMediaTarget(c.hub.harness, { topicId, projectId }, BACKGROUND_CONTEXT);
-    return jsonResponse(201, await c.hub.voiceCalls.create({
+    return jsonResponse(201, await c.hub.voiceCalls.create(compact({
       topicId, clientId: reqStr(c.body.clientId, c.err), webrtc: optBool(c.body.webrtc, c.err),
       commandId: reqStr(c.body.commandId, c.err), principalId: c.currentDevice(c.req, c.parsedUrl),
-    }));
-  }, { keys: ["topicId", "projectId", "clientId", "commandId", "webrtc"], err: () => new VoiceError(400, "invalid_voice_call", "通话请求无效。") }],
+      resumeCallId: optStr(c.body.resumeCallId, c.err), callGroupId: optStr(c.body.callGroupId, c.err),
+    })));
+  }, { keys: ["topicId", "projectId", "clientId", "commandId", "webrtc", "resumeCallId", "callGroupId"], err: () => new VoiceError(400, "invalid_voice_call", "通话请求无效。") }],
   ["GET", "/api/voice/calls/:callId/transcript", async (c) => ({ callId: c.params.callId!, turns: await c.hub.getVoiceCallTranscript(qStr(c, "topicId")?.trim() || "root", c.params.callId!) })],
   ["DELETE", "/api/voice/calls/:callId", async (c) => {
     await c.hub.voiceCalls.end(c.params.callId!, c.currentDevice(c.req, c.parsedUrl));

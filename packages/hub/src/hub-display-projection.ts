@@ -25,7 +25,9 @@ import { pruneIdleDeferredToolsInTx, resolveSettingsPreloadedTools, type ToolSur
 import { TurnAbortedEntry, formatTurnAbortedDisplayText } from "./turn-aborted.js";
 import { ContentPublicationEntry, KuloUserEntry, UiActionEntry, type KuloUiCards } from "./ui-cards.js";
 import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
-import { VoiceCallSummaryEntry, formatVoiceCallSummaryText } from "./voice-call-summary.js";
+import {
+  VoiceCallSummaryEntry, consolidateVoiceCallSummaries, formatVoiceCallSummaryText, type OrderedVoiceTurn,
+} from "./voice-call-projection.js";
 import { voiceBriefFields } from "./voice-brief.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
@@ -130,7 +132,8 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
   let mcps: P.McpAppInlineMeta[] = [];
   let recov = false, automatic: boolean | undefined;
   const cmds = new Map(es.filter(UiActionEntry.is).map((e) => [String(e.data.commandId), e.data.receipt as unknown as P.UiActionReceipt]));
-  const vTurns = new Map<string, P.VoiceCallTranscriptTurn[]>();
+  const vTurns = new Map<string, OrderedVoiceTurn[]>();
+  const vScopes = new Map<number, string | null>();
   const addSrc = (s: unknown) => { srcs = cleanSrcs([...srcs, ...cleanSrcs(s)]); };
   const addSug = (s: readonly string[]) => { sugs = [...new Set([...sugs, ...s])].slice(-4); };
   const cite = (c: P.WebSource[]) => ({ sources: c.length ? c : undefined, searchSuggestions: c.length && sugs.length ? sugs : undefined });
@@ -163,20 +166,23 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       if (text && cid) {
         if (!vTurns.has(cid)) vTurns.set(cid, []);
         const role = e.data.role === "assistant" ? ("assistant" as const) : ("user" as const);
-        vTurns.get(cid)!.push(compact({ id: nonBlank(e.data.itemId), role, text, createdAt: num(e.data.createdAt), incomplete: e.data.incomplete === true ? true : undefined }));
+        vTurns.get(cid)!.push({
+          entryId: id,
+          turn: compact({ id: nonBlank(e.data.itemId), role, text, createdAt: num(e.data.createdAt), incomplete: e.data.incomplete === true ? true : undefined }),
+        });
       }
     } else if (VoiceCallSummaryEntry.is(e)) {
       const d = e.data;
       const callId = isStr(d.callId) ? d.callId : "";
+      const callGroupId = nonEmpty(d.callGroupId);
       const durationMs = nonNeg(d.durationMs);
       const turnCount = nonNeg(d.turnCount);
       const delegatedTicketIds = Array.isArray(d.delegatedTicketIds) ? d.delegatedTicketIds.filter((x): x is string => isStr(x) && x.trim().length > 0) : [];
-      const m = callId ? vTurns.get(callId) : undefined;
-      const turns = m && m.length > 0 && m.length >= turnCount && m.length <= 32 ? m : undefined;
       const fields = voiceBriefFields(d, red);
+      vScopes.set(id, isStr(d.projectScope) && d.projectScope ? d.projectScope : null);
       note(formatVoiceCallSummaryText({ durationMs, turnCount, delegatedTicketIds, ...fields }), {
         voiceCallId: callId || undefined, createdAt: at ?? num(d.endedAt),
-        voiceSummary: compact({ callId, durationMs, turnCount, delegatedTicketIds, startedAt: num(d.startedAt), endedAt: num(d.endedAt), turns, ...fields }),
+        voiceSummary: compact({ callId, callGroupId, durationMs, turnCount, delegatedTicketIds, startedAt: num(d.startedAt), endedAt: num(d.endedAt), ...fields }),
       });
     } else if (ContentPublicationEntry.is(e)) {
       const md = e.data.parts.filter((p) => p.type === "markdown").map((p) => p.text).join("\n");
@@ -293,8 +299,9 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       }
     }
   }
+  const consolidated = consolidateVoiceCallSummaries(items, { vTurns, scopes: vScopes, redact: red });
   const { responseIds } = resolveResponseContext(es);
-  return items.map((it) => (responseIds.has(it.id) ? { ...it, responseId: responseIds.get(it.id) } : it));
+  return consolidated.map((it) => (responseIds.has(it.id) ? { ...it, responseId: responseIds.get(it.id) } : it));
 }
 function resolveCurrentResponseId(es: readonly Entry[], lastIdx: number) {
   let cur = lastIdx >= 0 ? Number(es[lastIdx]!.id) : undefined;
