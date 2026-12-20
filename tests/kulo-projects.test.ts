@@ -504,30 +504,59 @@ describe("project HTTP, WS sync, offline boundaries & stop replay", () => {
       fs.renameSync(ws, `${ws}-mv`);
       await failCode(h.projects.ensureAuthorized(proj.id), "project_directory_unavailable");
     }
-    const defEnv = vi.spyOn(h.envManager, "createExecutionEnv");
+    const createEnv = h.envManager.createExecutionEnv.bind(h.envManager);
+    const reads: Array<{ mock: { calls: unknown[] } }> = [];
+    const defEnv = vi.spyOn(h.envManager, "createExecutionEnv").mockImplementation((...args) => {
+      const env = createEnv(...args);
+      for (const op of ["openBinaryReader", "readBinaryFile", "openTextLineReader", "readTextLines", "readTextFile"] as const) {
+        reads.push(vi.spyOn(env, op));
+      }
+      return env;
+    });
     const prjEnv = vi.spyOn(h.envManager, "createWorkerExecutionEnv");
     const auth = vi.spyOn(h.envManager, "authorizeProjectDirectory");
+    if (mode === "directory-unavailable") {
+      const att = h.uploads.saveUpload({ name: "test.txt", bytes: Buffer.from("project draft"), ownerId: "local" });
+      const read = vi.spyOn(h.uploads, "readUploadBytes");
+      const before = f.scripted!.calls.length;
+      await failCode(h.sendUserMessage("读文件", { topicId: top.id, requestId: "blocked" }), "project_directory_unavailable");
+      await failCode(h.sendUserMessage("带附件", {
+        topicId: top.id, requestId: "blocked-file", attachments: [att],
+      }), "project_directory_unavailable");
+      expect(read).not.toHaveBeenCalled();
+      expect(defEnv).not.toHaveBeenCalled();
+      eq(f.scripted!.calls.length, before);
+      eq((await h.getTopicView(top.id)).messages, []);
+      eq(await h.hasSubmittedRequest(top.id, "blocked-file"), false);
+    }
+    // A revoked directory blocks new project turns. Authorized Hub metadata remains manageable from ordinary chat.
+    const management = mode === "offline" ? top : oth;
     const queries = ["kulo_projects", "kulo_project_conversations", "kulo_project_history", "kulo_project_update"];
-    await send(top.id, "查项目", [
+    await send(management.id, "查项目", [
       fauxAssistantMessage(queries.map((q) => fauxToolCall("tool_search", { query: q, limit: 3 })), { stopReason: "toolUse" }),
       toolTurn("kulo_projects", {}),
       toolTurn("kulo_project_conversations", { project_id: proj.id }),
       toolTurn("kulo_project_history", { project_id: proj.id, query: "off-needle" }),
-      toolTurn("kulo_project_update", { project_id: proj.id, expected_revision: proj.revision, notes: `notes-${mode}` }),
+      toolTurn("kulo_project_update", { project_id: proj.id, expected_revision: proj.revision, name: "Renamed", notes: `notes-${mode}` }),
       textTurn("done") ]);
-    const conv = (await h.harness.conversation(top.conversationId as ConversationId, BG))!;
+    const conv = (await h.harness.conversation(management.conversationId as ConversationId, BG))!;
     const res = allToolResults(await conv.context(BG)).filter((r) => r.toolName !== "tool_search");
     eq([res.map((r) => r.toolName), res.every((r) => !r.isError)], [queries, true]);
     eq(JSON.parse(toolResultText(res[0])), [oc({ id: proj.id, availability: mode === "offline" ? "offline" : "unavailable" })]);
     eq(JSON.parse(toolResultText(res[2])), [oc({ topicId: hist.id, excerpt: "off-needle 保留" })]);
-    eq([(await h.projects.get(proj.id)).notes, auth.mock.calls.length, defEnv.mock.calls.length, prjEnv.mock.calls.length], [`notes-${mode}`, 0, 0, 0]);
+    eq((await h.projects.get(proj.id)).name, "Renamed");
+    eq([(await h.projects.get(proj.id)).notes, auth.mock.calls.length, prjEnv.mock.calls.length], [`notes-${mode}`, 0, 0]);
 
-    await send(top.id, "读文件", [toolTurn("read", { path: "b.txt" }), textTurn("不可用")]);
-    const readRes = allToolResults(await conv.context(BG)).find((r) => r.toolName === "read")!;
-    eq(readRes.isError, true);
-    has(toolResultText(readRes), mode === "offline" ? "项目设备离线" : "项目目录不可用");
+    if (mode === "offline") {
+      expect(defEnv).not.toHaveBeenCalled();
+      await send(top.id, "读文件", [toolTurn("read", { path: "b.txt" }), textTurn("不可用")]);
+      const readRes = allToolResults(await conv.context(BG)).find((r) => r.toolName === "read")!;
+      eq(readRes.isError, true);
+      has(toolResultText(readRes), "项目设备离线");
+    }
+    expect(reads.flatMap((read) => read.mock.calls)).toEqual([]);
     noHas(JSON.stringify(allToolResults(await conv.context(BG))), "HUB_CANARY");
-    expect(auth).toHaveBeenCalledTimes(mode === "offline" ? 0 : 1);
+    expect(auth).not.toHaveBeenCalled();
   });
 
   it("replays interrupted topic-deletion & direct-stop cancellations across Hub restart", async () => {
@@ -620,9 +649,13 @@ describe("recent work context", () => {
   };
 
   it("scopes projects, keeps revisions stable, bounds untrusted text & prioritizes outcomes", () => {
+    const grant = (id: string) => {
+      const p = mkProj(id);
+      return { projectId: id, directoryId: p.directoryId, workspaceDir: p.workspaceDir, grantRevision: p.grantRevision };
+    };
     const a = rw({
-      own: mkT("own", { projectId: "p1", status: "waiting", waiting: { reason: "user", since: 9, detail: "确定颜色" } }),
-      other: mkT("other", { projectId: "p2", originTopicId: "root", title: "私密内容" }),
+      own: mkT("own", { ...grant("p1"), status: "waiting", waiting: { reason: "user", since: 9, detail: "确定颜色" } }),
+      other: mkT("other", { ...grant("p2"), originTopicId: "root", title: "私密内容" }),
     }, (s, p) => {
       s.topics!.root!.projectId = "p1";
       p.projects = { p1: mkProj("p1"), p2: mkProj("p2") };
@@ -633,9 +666,11 @@ describe("recent work context", () => {
     a.projects.projects.p1!.notes = "NOTES_OUT";
     a.state.tickets.own!.latestReport = { state: "progress", summary: "PROG", at: 9 };
     eq(a.build(), a.snap);
+    a.projects.projects.p1!.grantRevision++;
+    noHas(a.build().content, "确定颜色");
 
     const g = rw({
-      act: mkT("act", { projectId: "p1", originTopicId: "arch" }),
+      act: mkT("act", { ...grant("p1"), originTopicId: "arch" }),
       rdy: mkT("rdy", { status: "ready", latestReport: { state: "ready", summary: "方案", at: 10 } }),
       cls: mkT("cls", { status: "closed", title: "秘密" }),
       arR: mkT("arR", { status: "ready", originTopicId: "arch", title: "归档旧" }),

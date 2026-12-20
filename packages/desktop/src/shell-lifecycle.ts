@@ -18,17 +18,20 @@ export class DesktopStartupReady {
   cancel(error = new Error("Kulo 界面启动已取消。")) { this.#take()?.reject(error); }
 }
 
-export type DesktopBootIntent = { type: "notification-open"; topicId: string } | { type: "command"; command: DesktopAppCommand };
+export type DesktopBootIntent = { type: "notification-open"; topicId: string; eventId?: string } | { type: "command"; command: DesktopAppCommand };
 
 export function createDesktopIntentQueue() {
   let pending: DesktopBootIntent | undefined;
   return {
     enqueue(intent: DesktopBootIntent) {
-      const next: DesktopBootIntent | undefined = intent.type === "notification-open"
-        ? (typeof intent.topicId === "string" && /^[a-zA-Z0-9_-]{1,120}$/.test(intent.topicId.trim()) ? { type: "notification-open", topicId: intent.topicId.trim() } : undefined)
-        : intent.type === "command" && isDesktopAppCommand(intent.command) ? { type: "command", command: intent.command } : undefined;
-      if (!next) return false;
-      pending = next; return true;
+      if (intent.type === "notification-open") {
+        const { topicId, eventId } = intent;
+        if (typeof topicId !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/.test(topicId.trim())) return false;
+        if (eventId !== undefined && (typeof eventId !== "string" || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(eventId))) return false;
+        pending = { type: intent.type, topicId: topicId.trim(), ...(eventId ? { eventId } : {}) };
+      } else if (intent.type === "command" && isDesktopAppCommand(intent.command)) pending = { type: intent.type, command: intent.command };
+      else return false;
+      return true;
     },
     peek: (): DesktopBootIntent | undefined => (pending ? { ...pending } : undefined),
     hasPending: () => pending !== undefined,

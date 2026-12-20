@@ -271,7 +271,7 @@ function resolveExternalFlags(input: {
 }) {
   const effectiveReadOnly = input.workspaceMode === "read_only" || isEffectiveExternalReadOnly(input.ticket);
   const clientSupportsMcp = input.bindingKind !== "grok-bot";
-  const effectiveAllowSubagents = clientSupportsMcp && input.allowSubagents;
+  const effectiveAllowSubagents = clientSupportsMcp && input.allowSubagents && input.ticket.delegation?.mode !== "standard";
   const effectiveMemoryEnabled = clientSupportsMcp && Boolean(input.ticket.projectId) && input.memoryEnabled;
   const effectiveHasConnections = clientSupportsMcp && input.hasConnections;
   const lightweight = clientSupportsMcp && isLightweightStandaloneExternalTask({
@@ -411,7 +411,10 @@ export function buildExternalAgentRunRequest(params: {
   });
   const wireMemoryMode: ExternalMemoryMode | undefined =
     flags.effectiveMemoryEnabled && supportsMemoryMode && requestedMemoryMode !== "none" ? requestedMemoryMode : undefined;
-  const cleanLivingSummary = params.livingSummary?.replace(/\0/g, "").trim() || undefined;
+  const enabledMcpTools = params.ticket.delegation?.mode === "standard"
+    ? params.enabledMcpTools?.filter(name => !["kulo_agents", "kulo_collab_call", "kulo_request_collaboration", "kulo_child_task"].includes(name))
+    : params.enabledMcpTools;
+  const cleanLivingSummary = params.ticket.projectId ? params.livingSummary?.replace(/\0/g, "").trim() || undefined : undefined;
   const built = buildExternalAgentPrompt(compact({
     ticket: params.ticket, bindingKind: external.binding.kind, instructions: external.instructions, workspaceMode,
     projectName: params.projectName, recalledMemory: params.recalledMemory, boardContext: params.boardContext,
@@ -419,7 +422,7 @@ export function buildExternalAgentRunRequest(params: {
     localEnvId: params.localEnvId, allowSubagents: flags.effectiveAllowSubagents, memoryEnabled: flags.effectiveMemoryEnabled,
     memoryMode: flags.effectiveMemoryEnabled && requestedMemoryMode !== "none" ? requestedMemoryMode : undefined,
     hasConnections: flags.effectiveHasConnections, taskTools: flags.effectiveTaskTools,
-    livingSummary: cleanLivingSummary, enabledMcpTools: params.enabledMcpTools,
+    livingSummary: cleanLivingSummary, enabledMcpTools,
   }));
   const prompt = params.isResumingNativeSession
     ? formatExternalAgentFollowUpPrompt({ ticket: params.ticket, followUp: params.followUpText!.trim(), materialized: params.materialized, taskTools: flags.effectiveTaskTools })
@@ -431,15 +434,15 @@ export function buildExternalAgentRunRequest(params: {
     requestId: params.runId, prompt,
     developerInstructions: supportsStructured ? built.developerInstructions : undefined,
     attachments: attachments.length ? attachments : undefined,
-    cwd, workspaceMode: external.workspaceMode, modelId: external.modelId,
-    thinkingLevel: external.thinkingLevel, serviceTier: external.serviceTier, sessionId: external.sessionId,
+    cwd, workspaceMode: external.workspaceMode, modelId: external.modelId, modelRequirement: external.modelRequirement,
+    thinkingLevel: external.thinkingLevel, serviceTier: external.serviceTier, sessionId: params.isResumingNativeSession ? external.sessionId : undefined,
     readOnly: effectiveReadOnly, allowSubagents: flags.effectiveAllowSubagents, taskTools: flags.effectiveTaskTools,
     hasConnections: flags.effectiveHasConnections ? true : undefined,
     memoryEnabled: flags.effectiveMemoryEnabled ? true : undefined,
     memoryMode: wireMemoryMode, projectId: params.ticket.projectId, directoryId: params.ticket.directoryId,
     grantRevision: params.ticket.grantRevision, timeoutMs: params.timeoutMs ?? 30 * 60_000,
     skillBundlePaths: params.skillBundlePaths?.length ? [...params.skillBundlePaths] : undefined,
-    enabledMcpTools: params.enabledMcpTools?.length ? [...params.enabledMcpTools] : undefined,
+    enabledMcpTools: enabledMcpTools ? [...enabledMcpTools] : undefined,
     browserPoolEnabled: params.browserPoolEnabled,
     desktopEnabled: params.desktopEnabled,
     androidAvailable: params.androidAvailable,

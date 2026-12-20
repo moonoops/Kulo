@@ -5,7 +5,7 @@ import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
 import type { MemoryCallerContext } from "./hindsight.js";
-import type { ForgottenTermEntry, MemoryForgetOutcome } from "./personality.js";
+import { relationshipForModel, type ForgottenTermEntry, type MemoryForgetOutcome } from "./personality.js";
 import {
   KULO_DISPATCH_DESCRIPTION, KULO_DISPATCH_EXECUTE_AT_DESCRIPTION, KULO_DISPATCH_GOAL_DESCRIPTION,
   KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION, KULO_STOP_DESCRIPTION,
@@ -25,13 +25,13 @@ const BOARD_KINDS = ["verified", "decision", "constraint", "handoff", "correctio
 export interface DispatchTicketParams {
   commandId: string; title: string; userSummary?: string; goal: string; scope: string;
   acceptance?: string; assignment?: string; contextSummary?: string; attachmentIds?: string[];
-  workspaceMode?: P.ExternalWorkspaceMode; role?: string; providerOverride?: string; modelOverride?: string;
+  workspaceMode?: P.ExternalWorkspaceMode; role?: string; modelId?: string; providerOverride?: string; modelOverride?: string;
   taskKind?: P.AgentTaskKind; thinkingLevel?: P.ThinkingEffort; envId?: string; targetScope?: P.DispatchTargetScope;
   executionDomain?: "computer" | "android"; androidDeviceIds?: string[]; workspaceDir?: string; projectId?: string;
   connectionIds?: string[]; supersedes?: Array<{ ticketId: string; reason: string }>;
   originConversationId?: number; originToolTaskId?: number; sourceRequestId?: string; parentTicketId?: string;
   parentExternalRequest?: { runId: string; runEpoch: number; requestId: string; fingerprint: string };
-  executeAt?: string; repeatEverySeconds?: number; inlineWaitMs?: number;
+  executeAt?: string; repeatEverySeconds?: number; inlineWaitMs?: number; preferenceIds?: string[];
   boardId?: string; boardTitle?: string; reviewTicketId?: string; inheritBrowserSession?: boolean;
 }
 export interface BoardToolParams {
@@ -50,11 +50,13 @@ export interface DispatchTicketModelOutcome {
   browserSessionInherited?: boolean; browserSessionInheritReason?: string;
 }
 export interface SteerTicketParams {
+  reviewRequestId?: string;
   commandId: string; ticketId: string; text: string; replyTo?: P.ChatReplyReference; attachments?: P.ChatAttachment[];
   decisionOptionId?: string; principalId?: string; originConversationId?: number; originToolTaskId?: number;
   resetRecovery?: boolean; interrupt?: boolean; internalResume?: boolean;
 }
 export interface ApplyStagedChangesParams {
+  expectedRunEpoch?: number; expectedDigest?: string;
   commandId: string; ticketId: string; paths?: string[]; allowConflicts?: boolean; askUser?: boolean; originConversationId?: number;
 }
 export interface AskUserForTicketParams {
@@ -78,7 +80,7 @@ export interface OrchestratorController {
     origin?: { conversationId: number; toolTaskId: number },
   ): Promise<P.TicketCardView>;
   closeTicket(params: CloseTicketParams, context: Context): Promise<P.TicketCardView>;
-  inspectWorker(ticketId: string, context: Context): Promise<P.WorkerInspectResult>;
+  inspectWorker(ticketId: string, context: Context, originConversationId?: number): Promise<P.WorkerInspectResult>;
   respondExternalAgentPermission?(
     ticketId: string, permissionId: string, choiceId: string, runEpoch: number, context: Context,
   ): Promise<P.WorkerInspectResult>;
@@ -92,10 +94,9 @@ export interface OrchestratorController {
   applyStagedChangesFromTool?(
     params: ApplyStagedChangesParams, source: ToolSource, context: Context,
   ): Promise<P.StagedWorkspaceApplyResult | Record<string, unknown>>;
-  getBoardSnapshot(context: Context): Promise<{ tickets: P.TicketCardView[]; slots: P.SlotSummary; envs: P.EnvNodeDescriptor[] }>;
+  getBoardSnapshot(context: Context, originConversationId?: number): Promise<{ tickets: P.TicketCardView[]; slots: P.SlotSummary; envs: P.EnvNodeDescriptor[] }>;
   readIdentityFiles(file?: P.IdentityFile): Promise<P.IdentityList | P.IdentityRead>;
   proposeIdentity(content: string, summary: string): Promise<P.IdentityProposal>;
-  updateRelationship(request: P.RelationshipWriteRequest): Promise<P.IdentitySaved>;
   getForgottenTerms?(): Promise<ForgottenTermEntry[]>;
   forgetMemory?(
     term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal,
@@ -197,8 +198,8 @@ export function createOrchestratorToolsExtension(
       workspace_mode: optEnum(["direct", "staged", "read_only"] as const, { description: "'direct', 'staged', or 'read_only'." }),
       target_scope: optEnum(["hub_local", "sender_device"] as const, { description: "'hub_local' or 'sender_device'." }),
       execute_at: optStr(KULO_DISPATCH_EXECUTE_AT_DESCRIPTION),
-      repeat_every_seconds: optNum(KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION),
-      role: optStr("Worker or external role."), provider_override: optStr("Provider override."),
+      repeat_every_seconds: optNum(KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION), preference_ids: optStrArr("Required preference IDs for a scheduled task."),
+      role: optStr("Worker or external role."), model_id: optStr("Required exact worker model ID, with role."), provider_override: optStr("Provider override."),
       model_override: optStr("Model override."), task_kind: optEnum(P.AGENT_TASK_KINDS, { description: "Task kind." }),
       thinking_level: optEnum(THINKING_LEVELS, { description: "Thinking effort." }), env_id: optStr("Target device ID."),
       execution_domain: optEnum(["computer", "android"] as const, { description: "'computer' or 'android'." }),
@@ -216,8 +217,8 @@ export function createOrchestratorToolsExtension(
         commandId: a.command_id, title: a.title, userSummary: a.user_summary, goal: a.goal, scope: a.scope,
         acceptance: a.acceptance, assignment: a.assignment, contextSummary: a.context_summary,
         attachmentIds: a.attachment_ids, workspaceMode: a.workspace_mode as P.ExternalWorkspaceMode | undefined,
-        executeAt: a.execute_at, repeatEverySeconds: a.repeat_every_seconds, role: a.role,
-        providerOverride: a.provider_override, modelOverride: a.model_override, taskKind: a.task_kind,
+        executeAt: a.execute_at, repeatEverySeconds: a.repeat_every_seconds, role: a.role, preferenceIds: a.preference_ids,
+        providerOverride: a.provider_override, modelOverride: a.model_override, modelId: a.model_id, taskKind: a.task_kind,
         thinkingLevel: a.thinking_level as P.ThinkingEffort | undefined, envId: a.env_id, targetScope: a.target_scope,
         executionDomain: a.execution_domain, androidDeviceIds: a.android_device_ids, projectId: a.project_id,
         connectionIds: a.connection_ids, workspaceDir: a.workspace_dir, inlineWaitMs: a.inline_wait_ms,
@@ -298,7 +299,7 @@ export function createOrchestratorToolsExtension(
       limit: optNum("Max tickets (1-50, default 15)."),
     }),
     execute: async (a, api, ctx) => {
-      const board = await ctl.getBoardSnapshot(ctx);
+      const board = await ctl.getBoardSnapshot(ctx, Number(api.conversationId));
       const limit = a.limit !== undefined && Number.isFinite(a.limit)
         ? Math.max(1, Math.min(50, Math.trunc(a.limit))) : 15;
       const filtered = a.include_closed === true
@@ -322,7 +323,7 @@ export function createOrchestratorToolsExtension(
       + "run failures, and latest 10 transcript entries. Use upon [KULO_WORKER_WATCHDOG] or when asked what "
       + "a running Worker is doing. 关键词：查看工单详情 运行进度 子任务日志 检查工单",
     parameters: toolObj({ ticket_id: reqStr("Ticket ID.") }),
-    execute: async (a, _api, ctx) => pretty(await ctl.inspectWorker(a.ticket_id, ctx)),
+    execute: async (a, api, ctx) => pretty(await ctl.inspectWorker(a.ticket_id, ctx, Number(api.conversationId))),
   });
 
   const externalPermissionTool = defMain(
@@ -393,8 +394,8 @@ export function createOrchestratorToolsExtension(
   const applyStagedChangesTool = defMain(
     "kulo_apply_staged_changes",
     "Merge reviewed Worker or external Agent staged workspace changes back into the authorized project directory "
-    + "and clean up the staged clone. Executes with main-Agent authority once diff is verified; set `ask_user=true` "
-    + "only for risky changes or concurrent conflicts. 关键词：合并暂存改动 应用代码补丁 落地工作区修改",
+    + "only after the user confirms the exact reviewed version. Always leave edits staged when requested. "
+    + "关键词：合并暂存改动 应用代码补丁 落地工作区修改",
     {
       command_id: reqStr("Idempotency key."), ticket_id: reqStr("Settled Ticket ID."),
       paths: optStrArr("Subset of relative paths."), allow_conflicts: optBool("Override conflicts."),
@@ -417,14 +418,19 @@ export function createOrchestratorToolsExtension(
   const identityReadTool = defMain(
     "kulo_identity_read",
     "Read Kulo's Identity Agreement ('identity-agreement.md') or Working Relationship ('relationship.md') "
-    + "(Orchestrator only). Identity changes require `kulo_identity_propose`; explicit relationship edits use "
-    + "`kulo_relationship_update`. 关键词：读取身份协议 协作关系 身份文档 人设",
+    + "(Orchestrator only). Identity changes require `kulo_identity_propose`. The user edits collaboration in Settings. "
+    + "关键词：读取身份协议 协作关系 身份文档 人设",
     { file: optEnum(P.IDENTITY_FILES, { description: "Document to read, or omit to list." }) },
     true, "Forbidden: identity and relationship files are accessible only to the Kulo Orchestrator.",
     async (a, api, ctx) => {
       const data = await ctl.readIdentityFiles(a.file as P.IdentityFile | undefined);
-      const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose", "kulo_relationship_update"]);
-      return pretty(data, addTools.length ? { control: { addTools } } : undefined);
+      // Backup summaries can contain text since forgotten, even when listing documents.
+      const current = "files" in data
+        ? { ...data, files: data.files.map(file => ({ ...file, lastBackup: null })) }
+        : { ...data, lastBackup: null, content: data.file !== "relationship.md" ? data.content
+          : ctl.getForgottenTerms ? relationshipForModel(data.content, await ctl.getForgottenTerms()) : "" };
+      const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose"]);
+      return pretty(current, addTools.length ? { control: { addTools } } : undefined);
     },
     "safe",
   );
@@ -440,21 +446,16 @@ export function createOrchestratorToolsExtension(
 
   const relationshipUpdateTool = defMain(
     "kulo_relationship_update",
-    "Save relationship.md when the user explicitly asks to remember or correct their preferences or background. "
-    + "Read relationship.md first for its current version. Cannot change identity or principles. "
+    "Legacy action. Cannot write relationship.md. Direct the user to edit and save Collaboration in Settings. "
     + "关键词：更新协作关系 记住偏好 相处习惯 称呼背景",
     {
       content: reqStr(), summary: reqStr(), expected_directory_revision: num(),
       expected_sha256: reqStr("Last read SHA-256, or 'missing'."),
     },
-    true, "Forbidden: only the Kulo Orchestrator may edit working relationship.",
-    async (a) => H.jsonToolResult(await ctl.updateRelationship({
-      content: a.content, summary: a.summary,
-      expected: {
-        directoryRevision: a.expected_directory_revision as number,
-        sha256: a.expected_sha256 === "missing" ? null : a.expected_sha256,
-      },
-    })),
+    true, "Forbidden: only the Kulo Orchestrator may access working relationship.",
+    async () => H.jsonToolResult({
+      saved: false, requiresUserConfirmation: true, message: "协作关系由用户在设置中编辑和保存。本次未写入。",
+    }),
   );
 
   const expressionTool = defMain(

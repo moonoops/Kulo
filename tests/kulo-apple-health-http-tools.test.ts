@@ -1070,9 +1070,13 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
     for (const [tok, st] of [[null, 401], [s.peers.ssh.clientToken, 403], [s.peers.first.clientToken, 403]] as const) {
       await stIs(s.req("training/extract?v=2", { method: "POST", token: tok, body: { text: "b" } }), st);
     }
+    const priorGrant = s.mockEx!.mock.calls.at(-1)![1]!;
+    expect(priorGrant.canUseCloud()).toBe(true);
     await putCfg(false);
+    expect(priorGrant.canUseCloud()).toBe(false);
     await errMo(owner.post("/training/extract", { text: "b" }), 403, "health_ai_access_disabled");
     await putCfg(true);
+    expect(priorGrant.canUseCloud()).toBe(false);
     const capSpy = vi.spyOn(s.hub.usageCaps, "isCappedFor").mockImplementation((c) => ({ capped: c === "assistant",
       resetAt: null }));
     await poll(phone, "?v=2", (await startJ(phone, "?v=2", { text: "cap" })).jobId);

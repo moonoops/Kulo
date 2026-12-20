@@ -28,7 +28,7 @@ import { AssistantLedger,
   foldShadowedAssistantDigests} from "../packages/hub/src/assistant-ledger.js";
 import { findActiveProactiveWakeInDescending, findReplyWakeAttribution
     } from "../packages/hub/src/assistant-proactive-guard.js";
-import {evaluateWatchRulesForEvents, findMutedAppsConflict,
+import {AssistantProactiveWakeService, evaluateWatchRulesForEvents, findMutedAppsConflict,
   formatWatchRulesForPrompt, isWithinQuietHours,
   matchesRuleToken, sanitizeQuietHoursInput, sanitizeWatchRuleInput,
 } from "../packages/hub/src/assistant-proactive.js";
@@ -47,6 +47,7 @@ import {buildImConnectorEvent, extractCalendarEventsFromData, parseLarkAuthStatu
 import {LarkConnectorService, parseLarkProfileList, type LarkExecResult,
     type LarkExecRunner, type LarkSyncCursorRecord,} from "../packages/hub/src/connectors/lark-connector.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
+import { reviewRelationship } from "../packages/hub/src/core/hub-confirmations.js";
 import { CoordinatorEventEntry, KuloStateDoc,
   WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { createAssistantToolsExtension} from "../packages/hub/src/tools-assistant.js";
@@ -204,9 +205,9 @@ describe("AssistantLedger & AmbientModelService", () => {
     withSqliteDb(ledger.dbPath, (rawDb) => {
       is(
         (rawDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-          3);
+          4);
       const tables = (rawDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name);
-      eq(tables, expect.arrayContaining(["ha_sentinel_state", "ha_automation_backups", "lark_sync_cursors"]));
+      eq(tables, expect.arrayContaining(["ha_sentinel_state", "ha_automation_backups", "lark_sync_cursors", "assistant_dispatch"]));
       rawDb.exec("PRAGMA user_version = 99");});
     const future = reg(new AssistantLedger({ stateDir }));
     await rej(future.searchDigests({ query: "开会" }),
@@ -262,13 +263,13 @@ describe("AssistantLedger & AmbientModelService", () => {
         maxTokens: 4096 }, "openai/gpt-5.4": { api: "openai-responses",
         baseUrl: "https://api.openai.com/v1", reasoning: true,
         maxTokens: 8192 }, "api-vertex/gemini-3.8-flash": { api: "google-vertex",
-        baseUrl: "https://aiplatform.googleapis.com", reasoning: true,
+        baseUrl: "http://127.0.0.1:8181/v1", reasoning: true,
         maxTokens: 65536 },
           "api-anthropic/claude-sonnet-4-5": { api: "anthropic-messages",
-        baseUrl: "https://api.anthropic.com", reasoning: true,
+        baseUrl: "http://127.0.0.1:8182/v1", reasoning: true,
         maxTokens: 8192 },
           "api-openai/deepseek-reasoner": { api: "openai-completions",
-        baseUrl: "https://api.deepseek.com/v1", reasoning: true,
+        baseUrl: "http://127.0.0.1:8183/v1", reasoning: true,
         maxTokens: 8192 },};
     const svc = reg(new AmbientModelService({stateDir,
       models: {getModel: (p: string,
@@ -310,15 +311,17 @@ describe("AssistantLedger & AmbientModelService", () => {
     await rejO(svc.completeZeroToolJson({ systemPrompt: "sys", userContent: "hi",
       allowCloudFallback: false }),
         { code: "ambient_cloud_fallback_disallowed" });
-    await svc.completeZeroToolJson({ systemPrompt: "sys", userContent: "hi" });
-    eq(calls.map((c) => c.key), ["api-cloud/main-1"]);
+    await rejO(svc.completeZeroToolJson({ systemPrompt: "sys", userContent: "hi" }),
+      { code: "ambient_cloud_fallback_disallowed" });
+    eq(calls, []);
 
     customAuth = true;
     customModels = [];
     is((await svc.status()).running, false);
     builtinAuth = { type: "oauth" };
-    is((await svc.configureAutoOrProvider({ mode: "kulo-provider",
-      providerId: "openai", modelId: "gpt-5.4" })).running, true);
+    mo(await svc.configureAutoOrProvider({ mode: "kulo-provider",
+      providerId: "openai", modelId: "gpt-5.4" }),
+      { running: false, providerId: "openai", modelId: "gpt-5.4", error: expect.stringContaining("未授权") });
 
     await svc.configureAutoOrProvider({ mode: "auto" });
     calls.length = 0;
@@ -359,7 +362,7 @@ describe("AssistantLedger & AmbientModelService", () => {
     const capS = mkSorter(capLed, {
       completeZeroToolJson: async (inp: { allowCloudFallback?: boolean }) => (seenFb.push(inp.allowCloudFallback), sortJson(
         "d", "k", "t", { disposition: "archive", urgency: "low" })),
-    }, () => {}, { isCloudCapped: () => true });
+    }, () => {});
     capS.enqueue((await ingEvents(capLed, "local", "b-cap",
       [ce({ nativeEventId: "e-cap-1", appId: MAIL, appLabel: "Mail",
       title: "Cap", body: "Body" })], { streamId: "s-cap" })).inserted);
@@ -367,6 +370,134 @@ describe("AssistantLedger & AmbientModelService", () => {
 
 describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and proactive wake",
   () => {
+  it("persists separate owner authorization and a shared daily counter over the background model route", async () => {
+    const { hub, api } = await openAsstHub(mkFaux(), { wake: true, http: true });
+    const models = hub._rt.models, local = models.getModel("openai", "faux-1")!;
+    const route = "/api/assistant/background-model";
+    const model = { ...local, baseUrl: "https://untouched.invalid/v1" };
+    vi.spyOn(models, "getModel").mockReturnValue(model);
+    vi.spyOn(models, "checkAuth").mockResolvedValue({ type: "oauth" });
+    const send = vi.spyOn(models, "completeSimple").mockResolvedValue(fauxAssistantMessage(sortJson("ok", "mail:check", "A", { disposition: "archive" })));
+    type Result = { backgroundModel: P.AssistantBackgroundModelStatus };
+    const saved = await api!.post<Result>(route, {
+      mode: "kulo-provider", providerId: "openai", modelId: "faux-1", confirmed: true,
+      sources: ["macos-notifications"], dailyLimit: 200,
+    });
+    is(saved.status, 200);
+    const bg = saved.data.backgroundModel;
+    expect(bg.cloud?.grant).toBeUndefined();
+    const grant = {
+      action: "authorize_cloud", confirmed: true, expectedRevision: bg.revision, targetId: bg.cloud?.target?.id,
+      sources: ["macos-notifications"], dailyLimit: 1,
+    };
+    is((await api!.post(route, grant, { headers: { origin: "https://evil.example" } })).status, 403);
+    is((await api!.post(route, { ...grant, mode: "auto" })).status, 400);
+    const granted = await api!.post<Result>(route, grant);
+    is(granted.status, 200);
+    mo(granted.data.backgroundModel.cloud, { grant: { active: true, dailyLimit: 1 }, usedToday: 0 });
+    is((await api!.post(route, grant)).status, 409);
+    const sorter = fastSorter(hub);
+    const { inserted } = await ingEvents(hub.assistantLedger, "local", "mail", [
+      ce({ nativeEventId: "a", appId: MAIL, appLabel: "Mail", sender: "A" }),
+      ce({ nativeEventId: "b", appId: MAIL, appLabel: "Mail", sender: "B" }),
+    ]);
+    sorter.enqueue(inserted);
+    await sorter.flushAll();
+    expect(send).toHaveBeenCalledTimes(1);
+    mo((await api!.get<Result>(route)).data.backgroundModel.cloud, { grant: { active: false }, usedToday: 1 });
+    is((await api!.post(route, { action: "revoke_cloud", expectedRevision: granted.data.backgroundModel.revision })).status, 200);
+    const state = await snapAsst(hub);
+    expect(state?.backgroundModel.cloudGrant).toBeUndefined();
+    is(state?.backgroundCloudUsage?.count, 1);
+    is((await api!.post(route, { ...grant, expectedRevision: state!.backgroundModel.revision, dailyLimit: 2 })).status, 200);
+    await hub.configureAssistantNotifications({ enabled: false });
+    await hub.configureAssistantNotifications({ enabled: true });
+    expect((await snapAsst(hub))?.backgroundModel.cloudGrant).toBeUndefined();
+    const fake = makeConnectorBatch({ driverId: "lark-cli", streamId: "x:local:lark:feishu" });
+    mo(await hub._ingestConnectorBatch("env", fake), { status: "rejected", code: "invalid_source" });
+  });
+
+  it("keeps unclassified events pending and applies exact watch rules without a model", async () => {
+    const ledger = mkLed("kulo-ambient-pending-");
+    const notify = vi.fn();
+    const complete = vi.fn().mockRejectedValue(new Error("ambient_cloud_fallback_disallowed"));
+    const sorter = mkSorter(ledger, { completeZeroToolJson: complete }, notify, {
+      getWatchConfig: async () => ({ rules: [
+        makeRule({ id: "exact", keywords: ["发布"] }),
+        makeRule({ id: "semantic", condition: "我需要回复吗" }),
+      ] }),
+    });
+    const batch = await ingEvents(ledger, "local", "pending", [
+      ce({ nativeEventId: "watched", appId: MAIL, appLabel: "Mail", sender: "A", title: "A", body: "发布" }),
+      ce({ nativeEventId: "pending", appId: MAIL, appLabel: "Mail", sender: "B", title: "B", body: "需要我处理吗" }),
+    ]);
+    sorter.enqueue(batch.inserted);
+    await sorter.flushAll();
+    eq(notify.mock.calls.map(([result]) => result.deterministicRuleIds), [["exact"]]);
+    is(notify.mock.calls[0]![0].rulesOnly, true);
+    expect(complete).toHaveBeenCalledTimes(1);
+    await ledger.settleDispatch(notify.mock.calls[0]![0].dispatchIds, "delivered");
+    eq((await ledger.listUndigestedEvents()).map((e) => e.nativeEventId), ["pending"]);
+    complete.mockResolvedValue(sortJson("已处理", "mail:pending", "B", { disposition: "archive" }));
+    is(await sorter.recoverUndigested(), 1);
+    await sorter.flushAll();
+    eq(await ledger.listUndigestedEvents(), []);
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("reduces cloud wakes to cards, even when the model changes in the queue, and defers relationship review", async () => {
+    const { hub } = await openAsstHub(mkFaux(), { wake: true });
+    const models = hub._rt.models, local = models.getModel("openai", "faux-1")!;
+    const modelSpy = vi.spyOn(models, "getModel").mockReturnValue({ ...local, baseUrl: "https://untouched.example/v1" });
+    const before = await hub.rootConversation.entries({}, 10, undefined, BG);
+    const input = wakePayload(1, "blocked", "mail:b", "回电", "联系方式", Date.now());
+    const blocked = { status: "fallback_notified", topicId: "root", reason: "background_cloud_not_authorized" };
+    eq(await hub.assistantProactiveWake.executeWake({ ...input, rulesOnly: true }), blocked);
+    is((await snapAsst(hub))?.items.find((item) => item.situationId === "blocked")?.rulesOnly, true);
+    eq(await reviewRelationship(hub, { current: "private", updates: "summary", signal: new AbortController().signal }),
+      { content: null, defer: true });
+    modelSpy.mockRestore();
+
+    let queued = false;
+    const resume = vi.fn(), notify = vi.fn();
+    const wake = reg(new AssistantProactiveWakeService({
+      harness: hub.harness, agentName: () => "Kulo", redact: idFn,
+      canMutateState: () => true, isVoiceCallActive: () => false,
+      shouldSkipCloudWake: async (target) => queued && target?.modelId === "faux-1" ? "background_cloud_not_authorized" : false,
+      queueChat: async (_id, fn) => { queued = true; return fn(); },
+      resolveWatchedTopic: async (topicId) => ({ topicId, conversation: hub.rootConversation }),
+      resumeIfNotRecovering: resume, onItemsChanged: vi.fn(), onTopicsChanged: vi.fn(), emitNotification: notify,
+    }));
+    eq(await wake.executeWake(wakePayload(2, "queued", "mail:q", "消息", "等候处理", Date.now())), blocked);
+    expect(resume).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledTimes(1);
+    eq(await hub.rootConversation.entries({}, 10, undefined, BG), before);
+    eq((await snapAsst(hub))?.items.map((item) => item.situationId).sort(), ["blocked", "queued"]);
+  });
+
+  it("keeps both user-initiated chats and uses fallback titles without background cloud conversations", async () => {
+    const answer = vi.fn(() => txt("ok"));
+    const { hub } = await openAsstHub(mkFaux([answer, answer, answer, answer]));
+    const models = hub._rt.models, local = models.getModel("openai", "faux-1")!;
+    const spy = vi.spyOn(models, "getModel").mockReturnValue({ ...local, baseUrl: "https://untouched.example/v1" });
+    try {
+      const t = await hub.createTopic();
+      await (await hub.sendUserMessage("查询会议", { topicId: t.id })).wait(BG);
+      await hub.settingsAssistant.send("检查设置", {
+        module: "machines", hasUnsavedChanges: false, appearance: "dark", clientId: "privacy",
+      }, "privacy-settings");
+      await vi.waitFor(async () => {
+        const job = (await snapState(hub))?.topicTitles?.[t.id];
+        const state = await hub.harness.snapshot(SettingsAssistantDoc, BG);
+        const settings = state?.titleJobs?.[String(state.conversationId)];
+        eq([job?.status, settings?.status], ["cancelled", "skipped"]);
+        eq([job?.conversationId, settings?.conversationId], [undefined, undefined]);
+        eq([job?.fallbackTitle, settings?.fallbackTitle], ["查询会议", "检查设置"]);
+      }, { timeout: 5000 });
+      expect(answer).toHaveBeenCalledTimes(2);
+    } finally { spy.mockRestore(); }
+  });
+
   it("parses strict JSON, surfaces & promotes cards idempotently, blocks stale resurrection, and secures REST endpoints",
     async () => {thr(() => parseSorterOutput(
       '{"digest":"ok","category":"work","disposition":"archive","urgency":"low","situationKey":"a","title":"t","extra":1}',
@@ -376,12 +507,12 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
 
     let releaseDelay: (() => void) | null = null;
     let coordCalls = 0;
-    const mkC = (k: string, t: string, s: string) => () => ((coordCalls += 1), cardMsg(k, t, s));
+    const classified = (summary: string, key: string, title: string, urgency: string) => () =>
+      ((coordCalls += 1), sortMsg(summary, key, title, { urgency, suggested: "remind" }));
     const fix = await openAsstHub(mkFaux([
-      () => sortMsg("Q4 预算", "mail:q4", "Q4"), mkC("alert", "Q4 预算确认", "Q4"),
-      () => sortMsg("合同修改", "mail:cc", "合同"), mkC("fyi", "合同修改", "调整"), () => sortMsg("合同补充", "mail:cc", "补充"),
-      async () => ((coordCalls += 1), await new Promise<void>((r) => { releaseDelay = r; }), cardMsg(
-        "fyi", "不应复活", "ok")),]), { http: true });
+      classified("Q4 预算", "mail:q4", "Q4 预算确认", "high"), classified("合同修改", "mail:cc", "合同修改", "normal"),
+      async () => ((coordCalls += 1), await new Promise<void>((r) => { releaseDelay = r; }), sortMsg(
+        "合同补充", "mail:cc", "不应复活", { suggested: "remind" })),]), { http: true });
     const api = fix.api!;
     const ws = await connectWsClient<P.HubToClientMessage, P.ClientToHubMessage>(withHubTestAuth(fix.server!.clientWsUrl));
     eq((await waitMsg(ws, "hub.snapshot")).assistantItems, []);
@@ -680,9 +811,10 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     const alerts: Array<{ situationId: string; title: string }> = [];
     const resps: Array<() => string> = [];
     let [allowMutate, llmCalls] = [true, 0];
+    const decide = vi.fn(async (_input: Parameters<AmbientModelService["completeZeroToolJson"]>[0]) =>
+      ((llmCalls += 1), (resps.shift() ?? (() => { throw new Error("unexpected_call"); }))()));
     const coord = reg(new AssistantCoordinator({harness, ledger,
-      ambientModel: { completeZeroToolJson: async () => ((llmCalls += 1), (resps.shift() ??
-        (() => { throw new Error("unexpected_call"); }))()) } as never,
+      ambientModel: { completeZeroToolJson: decide } as never,
       agentName: () => "Kulo", envDisplayName: () => "MacBook",
         isForegroundBusy: () => false, canMutateState: () => allowMutate, redact: redactSecret,
         createDetachedOrchestratorConversation: async () => ({ id: 999 as never }),
@@ -774,14 +906,13 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
       "oc_grp", "group", "另", now + 1_000)]), 0);
     is(await coord.resolvePassiveCardsForOutgoingReply([mkOut("om_pr", "oc_p2p_a", "p2p", "已确认", now + 2_000),
       mkOut("om_gr", "oc_grp", "group", "周五", now + 3_000, "om_qa")]), 2);
+    expect(decide.mock.calls.every(([req]) => req.allowCloudFallback === false && !req.preferMainModel)).toBe(true);
     eq([llmCalls, (await listItems()).map((i) => i.title).sort()], [callsB, ["Alice草稿", "Bob"]]);});
 
   it("enforces L0-L2 guardrail on proactive wake, cooldown/dedupe/routing fallbacks, critical HA, and watch CRUD/quietHours",
     async () => {let phase = 0;
     const seen: Array<{toolName: string; isError?: boolean; text: string }> = [];
-    const hub = (await openAsstHub(mkFaux([() => sortMsg("发布清单", "lark:boss_rel", "清单"),
-      () => jsonMsg({ action: "wake_chat", kind: "alert", title: "清单",
-        summary: "发布清单" }),
+    const hub = (await openAsstHub(mkFaux([() => sortMsg("发布清单", "lark:boss_rel", "清单", { suggested: "verify" }),
       ...Array.from({ length: 12 },
         () => (req: TranscriptContext) => {for (const m of req.messages) {
           if (m.role !== "toolResult") {
@@ -864,7 +995,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     mo(await execWake(wakePayload(1, "sit_proj", "lark:p1", "王总询问项目发布时间",
       "项目发布时间确定了吗？", now, { sender: "王总", matchedRules: [rule] })),
         { status: "woken", topicId: bound.id });
-    is((await snapState(h2))?.topics[bound.id]?.archived, false);
+    is((await snapState(h2))?.topics[bound.id]?.archived, true);
     is((await execWake(wakePayload(2, "sit_proj", "lark:p1", "王总补充一条消息",
       "顺便看下文档", now + 5_000, { sender: "王总" }))).status, "cooled_down");
     is((await execWake(wakePayload(3, "sit_dup", "lark:dup", "王总询问项目发布时间", "项目发布时间确定了吗？", now + 60_000,
@@ -874,14 +1005,16 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     const mail = { appId: MAIL, appLabel: "邮件" };
     mo(await execWake(wakePayload(4, "sit_del", "mail:d", "报销", "审批",
       now + 70_000, { ...mail, sender: "CFO", matchedRules: [rule] })),
-        { status: "woken", topicId: "root" });
+        { status: "skipped" });
+    // Explicitly missing targets no longer inject a fallback turn into root.
+    await (await h2.sendUserMessage("今天没消息吗？")).wait(BG);
     await sleep(250);
     const arId = (await h2.archiveMainConversation({expectedConversationId: Number(h2.rootConversation.id),
       title: "旧主" })).archivedTopic.id;
     mo(await execWake(wakePayload(5, "sit_rot", "mail:r", "协议", "签字",
       now + 80_000, { ...mail, sender: "法务",
       matchedRules: [makeRule({ id: "wr_ar", label: "旧主",
-      targetTopicId: arId })] })), { status: "woken", topicId: "root" });
+      targetTopicId: arId })] })), { status: "skipped" });
     mo((await snapState(h2))?.topics[arId],
       { archived: true, archivedFromRoot: true });
 
@@ -928,13 +1061,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
         { query: "关注规则 主动提醒 安静时段", limit: 3 })),
       (r) => (collectW(r), (chatTurn += 1), call("kulo_assistant_watch",
         { action: "create", label: "张总", apps: ["飞书"], senders: ["张总"],
-          mode: "once" })), (r) => (collectW(r), txt("ok")), () => sortMsg("初稿", "lark:z_qh", "初稿",
-        { disposition: "digest_only", urgency: "low" }),
-        () => jsonMsg({ action: "ignore", title: "忽略", summary: "忽略" }),
-      () => sortMsg("终稿", "lark:z_live", "终稿",
-        { disposition: "digest_only", urgency: "low" }),
-        () => jsonMsg({ action: "ignore", title: "忽略", summary: "忽略" }),
-          () => txt("终稿！"),
+          mode: "once" })), (r) => (collectW(r), txt("ok")),
     ]), { wake: true })).hub;
     await h3.configureAssistantNotifications({ muteApp: LARK });
     await (await h3.sendUserMessage("张总发消息叫我")).wait(BG);
@@ -957,7 +1084,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
         [makeConnectorEvent({ nativeEventId: nid, sender: "张总", title: "张总",
         body, occurredAt: at })], { now: at })).inserted);
     await push("qh-1", "q1", "初稿", now);
-    const qhSit = situationIdFromKey("lark:z_qh");
+    const qhSit = situationIdFromKey(`${LARK}:张总`);
     await vi.waitFor(async () => is((await snapAsst(h3))?.items.some((i) => i.situationId === qhSit), true),
       { timeout: 8_000, interval: 30 });
     expect(n3).toHaveLength(0);
@@ -969,7 +1096,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     await push("lv-2", "q2", "终稿", now + 60_000);
     await vi.waitFor(() => expect(n3).toHaveLength(1),
       { timeout: 12_000, interval: 30 });
-    mo(n3[0], { kind: "reply_completed", urgency: "high", soundOverride: true });
+    mo(n3[0], { kind: "assistant_alert", urgency: "high", soundOverride: true });
     mo((await snapAsst(h3))?.watchRules[0],
       { status: "triggered", triggerCount: 1 });});});
 

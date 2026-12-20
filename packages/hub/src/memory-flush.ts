@@ -24,6 +24,7 @@ import {
 import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 import { VoiceCallSummaryEntry } from "./voice-call-summary.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import {
   KuloWorkingMemoryDoc, bucketIdForScope, commitWorkingMemory, computeMemoryFingerprint, formatLocalDate,
   isSuspiciousMemoryInstruction, normalizeMemorySummary, tryCommitWorkingMemory, upsertWorkingMemoryRecord,
@@ -185,6 +186,8 @@ export const verifyFlushExtraction = (options: Parameters<typeof parseFlushExtra
 };
 
 export interface MemoryFlushHost {
+  useExternalMemory?: () => boolean;
+  proposePreferences?: (tx: Tx, cid: number, revision: number, records: readonly WorkingMemoryRecord[]) => Promise<void>;
   getHarness: () => Harness;
   redact: (text: string) => string;
   isClosed: () => boolean;
@@ -362,13 +365,15 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         const liveInfo = resolveLiveTopic(state, convId, settingsDoc, projects);
         if (!liveInfo) return stop();
         if (isEpochStale(task.input)) return finish(task.input.targetMaxEntryId);
+        const before = host.proposePreferences && !host.useExternalMemory?.() ? await h.snapshot(BuiltinMemoryDoc, context) : undefined;
+        if (before && !before.enabled) return finish(task.input.targetMaxEntryId);
         const cursor = wmDoc?.cursors?.[convKey] ?? { lastFlushedEntryId: 0 };
         if (cursor.nextFlushEligibleAt && runtime.now() < cursor.nextFlushEligibleAt) return sleep(cursor.nextFlushEligibleAt);
         const baseFailures = cursor.nextFlushEligibleAt && runtime.now() >= cursor.nextFlushEligibleAt && (cursor.consecutiveFlushFailures ?? 0) >= 6
           ? 0 : (cursor.consecutiveFlushFailures ?? 0);
         const target = isIdle ? task.input.targetMaxEntryId : Math.max(task.input.targetMaxEntryId, cursor.pendingTargetMaxEntryId ?? 0);
         let baseId = cursor.lastFlushedEntryId, baseOff = cursor.lastFlushedCharOffset ?? 0;
-        if (isIdle) {
+        if (isIdle || before) {
           const floor = host.getBuiltinMemoryFloorCursor?.(convId);
           if (floor && isCursorAhead(floor.cutoffEntryId, floor.cutoffCharOffset ?? 0, baseId, baseOff)) {
             baseId = floor.cutoffEntryId;
@@ -402,8 +407,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           return;
         }
         const cap = host.isPersonalityCapped();
-        if (cap.capped && (await host.willUseCloudModel())) {
-          const deferUntil = cap.resetAt && cap.resetAt > runtime.now() ? cap.resetAt : runtime.now() + 15 * 60_000;
+        if (await host.willUseCloudModel()) {
+          const deferUntil = cap.capped && cap.resetAt && cap.resetAt > runtime.now() ? cap.resetAt : runtime.now() + 15 * 60_000;
           await patchCursor((c) => ({ ...c, nextFlushEligibleAt: deferUntil }));
           await sleep(deferUntil);
           return;
@@ -427,7 +432,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         try {
           rawJson = await host.completeZeroToolJson({
             systemPrompt: trigger === "archive" ? `${FLUSH_SYSTEM_PROMPT}\n${ARCHIVE_FLUSH_HINT}` : FLUSH_SYSTEM_PROMPT,
-            userContent, maxTokens: 1_000, signal: runtime.signal, allowCloudFallback: !cap.capped,
+            userContent, maxTokens: 1_000, signal: runtime.signal, allowCloudFallback: false,
           });
         } catch (err) {
           if (runtime.signal.aborted) throw err;
@@ -442,7 +447,10 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           projectId: liveNow.topic.projectId ?? undefined, redact: host.redact, forgottenTerms: personalityDoc?.forgottenTerms, now: now(),
         });
         if (!parsed.ok) return recordFailure(parsed.reason);
-        const verified = parsed.records;
+        // An idle model never writes an inferred fact into the active profile or the recall store.
+        // Short-lived task records still follow their original compaction path.
+        const verified = before ? parsed.records.filter(r => !isIdle && r.bucketId !== "global"
+          && (r.bucketId.startsWith("topic:") || r.category === "commitment" && r.evidenceLevel === "user_decision")) : parsed.records;
         if (isEpochStale(task.input)) return finish(target);
         const committed: WorkingMemoryRecord[] = [];
         let aborted = false, effTopic = liveNow.topic, activeRootId = resolveActiveRootConversationId(liveState);
@@ -457,8 +465,11 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           else Object.assign(cur, { consecutiveFlushFailures: 0, nextFlushEligibleAt: undefined });
           doc.cursors[convKey] = cur;
         }, context, async (tx) => {
+          if (before && parsed.records.length) {
+            await host.proposePreferences?.(tx, convId, before.preferences?.revision ?? 0, parsed.records);
+          }
           await host.onFlushCommitInTx?.(tx, compact({
-            conversationId: convId, trigger, verifiedRecords: verified, forgottenTerms: personalityDoc?.forgottenTerms ?? [],
+            conversationId: convId, trigger, verifiedRecords: before ? [] : verified, forgottenTerms: personalityDoc?.forgottenTerms ?? [],
             expectedClearEpoch: task.input.expectedClearEpoch, expectedEngineEpoch: task.input.expectedEngineEpoch,
             advanceIdleFloorEntryId: isIdle ? batch.nextLastFlushedEntryId : undefined,
             advanceIdleFloorCharOffset: isIdle ? batch.nextLastFlushedCharOffset : undefined,
@@ -466,6 +477,12 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         }, async (tx) => {
           const txState = await tx.doc(KuloStateDoc), txLive = resolveLiveTopic(txState, convId);
           if (!txLive) return !(aborted = true);
+          if (host.proposePreferences && Boolean(before) === Boolean(host.useExternalMemory?.())) return !(aborted = true);
+          if (before) {
+            const memory = await tx.doc(BuiltinMemoryDoc);
+            if (!memory.enabled || memory.clearTargetEpoch !== before.clearTargetEpoch || memory.engineEpoch !== before.engineEpoch
+              || txLive.topic.projectId !== liveInfo.topic.projectId) return !(aborted = true);
+          }
           if (txLive.topicId !== liveNow.topicId) {
             for (const rec of verified) {
               rec.provenance.topicId = txLive.topicId;

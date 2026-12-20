@@ -49,15 +49,23 @@ export function claudeServiceTierOptions(tier?: string): Pick<Options, "settings
 
 async function openClaudeQuery(cfg: {
   cwd: string; controlRoot?: string; projectId?: string; registerCleanup?: (c: () => Promise<boolean>) => void;
+  assertWorkspace?: ExternalDriverContext["assertWorkspace"];
   options: Options; buildMessage: () => SDKUserMessage; queryFn?: ClaudeQueryFn;
 }) {
   const queryFn = cfg.queryFn ?? (await import("@anthropic-ai/claude-agent-sdk")).query;
+  cfg.assertWorkspace?.();
   const ac = new AbortController();
   const st = { rel: (_go: boolean) => {}, child: undefined as ChildProcessWithoutNullStreams | undefined, cleanup: undefined as (() => Promise<boolean>) | undefined };
   const gate = new Promise<boolean>((r) => { st.rel = r; });
-  async function* prompt(): AsyncGenerator<SDKUserMessage> { if (await gate) yield cfg.buildMessage(); }
+  async function* prompt(): AsyncGenerator<SDKUserMessage> {
+    if (await gate) {
+      cfg.assertWorkspace?.();
+      yield cfg.buildMessage();
+    }
+  }
   const spawnClaudeCodeProcess: Options["spawnClaudeCodeProcess"] = (spec) => {
     if (!cfg.controlRoot) throw new Error("Claude process supervision unavailable");
+    cfg.assertWorkspace?.();
     const m = managedNativeProcess({ executable: spec.command, args: spec.args, cwd: cfg.cwd, env: spec.env, controlRoot: cfg.controlRoot, projectId: cfg.projectId });
     st.child = m.child;
     st.cleanup = m.cleanup;
@@ -134,7 +142,9 @@ export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
     if (ro && (RO_DISALLOWED as readonly string[]).includes(name)) return { behavior: "deny", message: "Write tools disabled in read-only mode" };
     const sug = (req.suggestions ?? []).filter((s) => !ro || (s as { type?: unknown }).type !== "setMode");
     const ch = [{ id: "allow", label: "Allow once" }, ...(sug.length ? [{ id: "allow-suggested", label: "Allow with suggested permissions" }] : []), { id: "deny", label: "Reject" }];
-    const c = await ctx.permission(`claude:${req.toolUseID}`, `${name}: ${JSON.stringify(input)}`, ch);
+    const projectBrain = ctx.projectId && ctx.warmPosture === "federated_os";
+    const c = await ctx.permission(`claude:${req.toolUseID}`, `${name}: ${JSON.stringify(input)}`, ch,
+      projectBrain ? name : undefined, projectBrain ? { rawInput: input } : undefined);
     return c === "allow" || c === "allow-suggested"
       ? { behavior: "allow", updatedInput: input, ...(c === "allow-suggested" && sug.length ? { updatedPermissions: sug } : {}) }
       : { behavior: "deny", message: "Tool request declined" };
@@ -165,7 +175,7 @@ export async function connectClaude(
   claudeServiceTierOptions(serviceTier);
   const st = { started: false, cancelReq: false, closed: false, imgs: [] as ResolvedExternalImage[] };
   const q = await openClaudeQuery({
-    cwd: ctx.cwd, controlRoot: ctx.controlRoot, projectId: ctx.projectId, registerCleanup: ctx.registerCleanup,
+    cwd: ctx.cwd, controlRoot: ctx.controlRoot, projectId: ctx.projectId, registerCleanup: ctx.registerCleanup, assertWorkspace: ctx.assertWorkspace,
     options: nativeClaudeOptions(ctx), queryFn,
     buildMessage: () => ({
       type: "user", parent_tool_use_id: null, session_id: ctx.sessionId ?? "",
@@ -214,7 +224,9 @@ export async function connectClaude(
     if (thinkingLevel === "adaptive" && !sel?.supportsAdaptiveThinking) throw new Error("Adaptive thinking is not supported by Claude Code");
     if (serviceTier === "fast" && !sel?.supportsFastMode) throw new Error("Fast service tier is not supported by Claude Code");
     if (!probe) {
+      ctx.assertWorkspace?.();
       st.imgs = resolveDriverImages(ctx, Math.floor(3.5 * 1024 * 1024), 10 * 1024 * 1024, true);
+      if (st.imgs.length) ctx.observe?.({ sentImages: true });
       st.started = true;
       ctx.submitted();
       q.release(true);
@@ -224,6 +236,8 @@ export async function connectClaude(
         try {
           for await (const msg of q.agent) {
             if ("session_id" in msg && typeof msg.session_id === "string") ctx.session(msg.session_id);
+            if (msg.type === "system" && msg.subtype === "init") ctx.observe?.({ version: msg.claude_code_version });
+            if (msg.type === "assistant") ctx.observe?.({ modelId: msg.message.model });
             if (msg.type === "stream_event") {
               const ev = msg.event;
               if (ev.type === "content_block_start" && ev.content_block.type === "tool_use") {

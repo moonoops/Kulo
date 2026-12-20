@@ -95,6 +95,7 @@ export async function packageMacApp(opts = {}) {
       extendInfo: {
         CFBundleDisplayName: appName, LSMinimumSystemVersion: "14.0",
         NSMicrophoneUsageDescription: "Kulo 使用麦克风进行语音输入和通话。",
+        NSCameraUsageDescription: "在你开启通话摄像头时，Kulo 将实时画面分享给所选模型。",
         NSLocalNetworkUsageDescription: "Kulo 按任务访问和诊断同一局域网内的设备与本地服务。",
         NSAppleEventsUsageDescription: "Kulo 在你连接消息和邮件后，按任务读取内容、发送消息或邮件。",
       },

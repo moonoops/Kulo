@@ -60,6 +60,7 @@ export interface MainSessionNotificationEvent {
 
 export interface TopicSummary {
   id: string; conversationId: number; title: string;
+  assistant?: TopicAssistant; assistantRevision?: number;
   master?: boolean; pinned?: boolean; archived?: boolean; archivedFromRoot?: boolean; draft?: boolean;
   origin?: "user" | "proactive"; situationId?: string; proactiveSeq?: number;
   createdAt: number; updatedAt: number; projectId?: string | null; targetDeviceId?: string;
@@ -121,7 +122,7 @@ export interface LiveStreamState {
   busy: boolean; responseId?: number; streamingText?: string; streamingThinking?: string;
   activeTools: Array<{ callId: string; name: string; outputTail?: string; actionMeta?: ToolActionMeta }>;
   queuedCount: number; retrying?: { attempt: number; at: number };
-  runFailure?: { taskId?: number; reason: string; detail?: string };
+  runFailure?: { taskId?: number; reason: string; detail?: string; provider?: string };
   context?: LiveContextState;
 }
 
@@ -233,8 +234,11 @@ const ADAPTER_DEFAULT_VOICES: Partial<Record<ModelProtocolAdapter, readonly stri
   "gemini-live": ["Aoede", "Kore", "Puck", "Charon", "Zephyr", "Fenrir", "Leda", "Orus"],
   "vertex-live": ["Aoede", "Kore", "Puck", "Charon", "Zephyr", "Fenrir", "Leda", "Orus"],
 };
-export const defaultVoicesForAdapter = (adapter: ModelProtocolAdapter | undefined): string[] =>
-  adapter && ADAPTER_DEFAULT_VOICES[adapter] ? [...ADAPTER_DEFAULT_VOICES[adapter]!] : [];
+export function defaultVoicesForAdapter(adapter: ModelProtocolAdapter | undefined, modelId?: string): string[] {
+  const voices = adapter ? [...(ADAPTER_DEFAULT_VOICES[adapter] ?? [])] : [];
+  if (adapter === "openai-realtime" && modelId === "gpt-live-1.2") voices.push("bailin", "tanyang");
+  return voices;
+}
 
 export interface ThinkingLevelOption { id: string; label: string; value: string }
 export interface ModelNativeTools { webSearch?: boolean }
@@ -256,8 +260,18 @@ export interface CustomProviderConfig {
 
 export interface CompactionConfig { enabled: boolean; reserveTokens: number; keepRecentTokens: number; backgroundTokens: number }
 export interface MainBrainConfig {
+  /** Present when the user selected one connected application on one device. */
+  clientId?: string;
   provider: MainBrainProviderId; modelId: string; thinkingLevel: ThinkingEffort;
   posture?: MainBrainPosture; postureExplicit?: true;
+}
+
+/** A chat destination, without provider credentials or unrelated gateway configuration. */
+export type TopicAssistant = Pick<ModelGatewayConfig, "mainBrain" | "defaultProvider" | "defaultModel" | "thinkingLevel">;
+export interface TopicAssistantChange {
+  assistant: TopicAssistant;
+  expectedConversationId: number;
+  expectedAssistantRevision: number;
 }
 
 export interface ModelGatewayConfig {

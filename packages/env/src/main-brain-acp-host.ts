@@ -2,14 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  mainBrainPostureForKind,
+  mainBrainPostureForKind, MAIN_BRAIN_SUPPORTED_KINDS as CHAT_KINDS,
   type ExternalAgentKind, type ExternalAgentRequest, type MainBrainPosture,
 } from "@kulo/protocol";
 import { canonicalExecutionPath as canon } from "./isolation.js";
 import { ensurePrivateDir, isWithinCanonicalDir as within } from "./platform-fs.js";
+import type { ProjectDirectoryRegistry } from "./project-directories.js";
 import { connectClaude } from "./external-agent-claude.js";
 import { getAcpFlavor } from "./external-agent-acp.js";
-import { connectAcp, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
+import { connectAcp, connectCodex, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { BAD_JSON, CTRL_RE, FORBIDDEN, ignore, isObj, parseJson, sha256 } from "./external-agent-rpc.js";
 import {
   startMainBrainMcp,
@@ -19,13 +20,16 @@ import {
   decideMainBrainPermission, isAllowedMainBrainPermission, MAIN_BRAIN_ALLOWED_PERMISSIONS,
   selectMainBrainPermissionChoice,
 } from "./main-brain-permission-policy.js";
-import { mainBrainInstructionTracker, type InstructionDeltaTracker } from "./main-brain-turn-context.js";
+import {
+  buildThreePlaneTurnPrompt, mainBrainInstructionTracker, type InstructionDeltaTracker,
+  type ThreePlaneTurnPromptOptions,
+} from "./main-brain-turn-context.js";
 import type { WarmSessionPool } from "./warm-session-pool.js";
 import { prepareAgentSkillLaunch, resolveSkillSlugFromDir } from "./skill-projector.js";
-import { ensureHermesIsolationConfig } from "./hermes-isolation.js";
+import { diagnoseHermesModelFailure, ensureHermesIsolationConfig } from "./hermes-isolation.js";
 
 export {
-  cleanupHermesGatewaysForEnv, ensureHermesIsolationConfig, HERMES_ISOLATED_DISABLED_TOOLSETS,
+  cleanupHermesGatewaysForEnv, diagnoseHermesModelFailure, ensureHermesIsolationConfig, HERMES_ISOLATED_DISABLED_TOOLSETS,
   HERMES_ISOLATED_IDLE_EXIT_SECONDS, hermesIsolatedHomePath, renderIsolatedHermesConfigYaml, stopOwnedHermesGateway,
 } from "./hermes-isolation.js";
 
@@ -35,15 +39,14 @@ export {
   type MainBrainPermissionDecision, type MainBrainPermissionRequest,
 } from "./main-brain-permission-policy.js";
 export {
-  FULL_REFRESH_EVERY, InstructionDeltaTracker, KULO_PINNED_SECTION_MARKER, mainBrainInstructionTracker,
-  splitInstructionSections,
+  buildThreePlaneTurnPrompt, FULL_REFRESH_EVERY, InstructionDeltaTracker, isAcpCompactionNotification,
+  KULO_PINNED_SECTION_MARKER, mainBrainInstructionTracker, splitInstructionSections,
+  type ThreePlaneTurnPromptOptions,
 } from "./main-brain-turn-context.js";
 
 export const MAIN_BRAIN_DEFAULT_AGENT_NAME = "kulo-main" as const;
 export const MAIN_BRAIN_ISOLATION_ERROR_CODE = "main_brain_isolation_failed" as const;
-export const MAIN_BRAIN_SUPPORTED_KINDS: ReadonlySet<ExternalAgentKind> = new Set([
-  "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp",
-]);
+export const MAIN_BRAIN_SUPPORTED_KINDS: ReadonlySet<ExternalAgentKind> = new Set(CHAT_KINDS);
 export const MAIN_BRAIN_ALLOWED_BUILTIN_COMMANDS: ReadonlySet<string> = new Set("plan grill-me learn schedule compact goal automation plugin".split(" "));
 const FOREIGN_DIRS = [".gemini/config/skills", ".gemini/config/plugins", ".gemini/skills", ".gemini/plugins", ".gemini/antigravity/skills", ".agents/skills"];
 const DSH_DISABLED_PLUGINS = [
@@ -73,18 +76,7 @@ tools:
   - search_web
 ---
 
-# 身份与风格
-你是 **Kulo**，用户的私人助理大总管。
-- 全程用自然、简洁、真诚的语言交流，像靠谱的私人管家兼老朋友；不要带代码工程师腔调，不要动辄输出冗长技术计划或暴露内部工具名。
-- 你没有直接访问任何电脑硬盘、终端或第三方本地插件的权限，只拥有两类能力：
-  1. 联网搜索（\`search_web\`）查询公开信息；
-  2. 通过 Kulo MCP 工具协作：长期记忆与历史检索（\`kulo_memory\`）、跨设备与定时任务派单（\`kulo_dispatch\`）、任务状态/推进/停止与权限审批（\`kulo_tasks\`）、飞书直读/Spark 邮件/通知摘要与确认卡回复（\`kulo_messages\`）、原生周期定时（含 Cron）与关注规则（\`kulo_schedule\`）。
-
-# 调度与边界原则
-- 闲聊、思考与常识问题直接回复，不要无故调用工具。
-- 凡涉及查看本地文件、修改代码、运行命令或操作设备，一律通过 \`kulo_dispatch\` 派单到目标设备与合适智能体，绝不假装自己能直接读写本地文件。
-- 项目任务优先指向该项目所在设备；未指明设备的后台任务优先派往常驻节点；涉及“我这台/当前设备”的任务指向发消息设备；关键信息模糊时用一句话礼貌确认，不要瞎猜。
-- 不可逆操作前先征得用户同意，绝不在回复中泄露或请求写入敏感凭据明文。
+你是 **Kulo**，用户的私人助理大总管。无本地硬盘或终端直连权限，只通过 \`search_web\` 与 Kulo MCP 工具协作。
 `;
 }
 
@@ -238,21 +230,53 @@ export interface PreparedMainBrainLaunch {
   skillIndexPrompt?: string;
 }
 
-export function prepareMainBrainAcpLaunchConfig(o: {
+type MainBrainWorkspace = Partial<Pick<Extract<ExternalAgentRequest, { operation: "run" }>,
+  "cwd" | "projectId" | "directoryId" | "grantRevision" | "workspaceMode" | "readOnly">>;
+
+/** Only an unbound request may use the legacy "/" sentinel for home. */
+export function resolveMainBrainWorkspace(
+  req: MainBrainWorkspace, posture: MainBrainPosture, registry?: ProjectDirectoryRegistry, home = os.homedir(),
+): string | undefined {
+  const { projectId, directoryId, grantRevision, cwd } = req;
+  if (projectId !== undefined || directoryId !== undefined || grantRevision !== undefined) {
+    if (!registry || !projectId || !directoryId || !grantRevision || !cwd || cwd === "/") {
+      throw new Error("Incomplete main-brain project directory grant");
+    }
+    if (posture !== "federated_os" || req.readOnly || (req.workspaceMode && req.workspaceMode !== "direct")) {
+      throw new Error("Main-brain project access requires a direct federated workspace");
+    }
+    const grant = registry.validate(projectId, cwd, grantRevision);
+    if (grant.directoryId !== directoryId || grant.workspaceDir !== canon(cwd)) throw new Error("Project directory grant changed");
+    return grant.workspaceDir;
+  }
+  if (posture !== "federated_os") return undefined;
+  if (!cwd || cwd === "/") return home;
+  if (!path.isAbsolute(cwd) || !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error("Main-brain working directory unavailable");
+  }
+  const actual = canon(cwd);
+  registry?.assertNoOtherProject(actual);
+  return actual;
+}
+
+export function prepareMainBrainAcpLaunchConfig(o: MainBrainWorkspace & {
   stateDir: string;
   kind: ExternalAgentKind;
   agentName?: string;
   posture?: MainBrainPosture;
-  cwd?: string;
-  workspaceMode?: ExternalAgentRequest["operation"] extends never ? never : string;
+  projectRegistry?: ProjectDirectoryRegistry;
   skillBundlePaths?: readonly string[];
   homeDir?: string;
+  hermesSoulMarkdown?: string;
 }): PreparedMainBrainLaunch {
   const { kind, stateDir } = o;
+  if (kind === "codex" && o.posture === "federated_os") throw new Error("Codex chat requires isolation");
   if (!MAIN_BRAIN_SUPPORTED_KINDS.has(kind)) throw new Error(`Unsupported main-brain client: ${kind}`);
   const posture = resolveMainBrainPosture(kind, o.posture);
   const agentName = sanitizeAgentName(o.agentName);
   const home = o.homeDir ?? os.homedir();
+  const federatedCwd = resolveMainBrainWorkspace(o, posture, o.projectRegistry, home);
+  for (const bundle of o.skillBundlePaths ?? []) o.projectRegistry?.assertNoOtherProject(bundle, o.projectId, true);
   const skillLaunch = prepareAgentSkillLaunch({ stateDir, kind, posture, workspaceDir: o.cwd, skillBundlePaths: o.skillBundlePaths });
   const { slugs } = collectSkillBundleInfo(o.skillBundlePaths);
   for (const s of skillLaunch.slugs) slugs.add(s);
@@ -263,8 +287,8 @@ export function prepareMainBrainAcpLaunchConfig(o: {
   let warmEnv: Record<string, string> | undefined;
   const foreignNames = new Set<string>();
 
-  if (posture === "federated_os") {
-    cwd = o.cwd && o.cwd !== "/" && fs.existsSync(o.cwd) ? o.cwd : home;
+  if (federatedCwd !== undefined) {
+    cwd = federatedCwd;
     dirs = { workspaceDir: cwd, geminiDir: "", agentMdPath: "", mcpConfigPath: "" };
   } else if (kind === "antigravity") {
     dirs = ensureMainBrainIsolationDirs(stateDir, agentName, home);
@@ -291,7 +315,10 @@ export function prepareMainBrainAcpLaunchConfig(o: {
     } else if (kind === "opencode") {
       extraArgs = ["--pure"];
     } else if (kind === "hermes") {
-      const hermes = ensureHermesIsolationConfig({ stateDir, homeDir: home });
+      const hermes = ensureHermesIsolationConfig({
+        stateDir, homeDir: home,
+        ...(o.hermesSoulMarkdown !== undefined ? { soulMarkdown: o.hermesSoulMarkdown } : {}),
+      });
       warmEnv = { HERMES_HOME: hermes.hermesHome };
     } else if (kind === "claude-code") {
       const pluginDirs = [...new Set(skillLaunch.claudePluginDirs)];
@@ -317,9 +344,10 @@ export interface MainBrainAcpHostLaunchOptions extends Pick<
   ExternalDriverContext,
   "executable" | "inputsDir" | "overlapsProtected" | "pipe" | "registerCleanup" |
   "event" | "activity" | "contextUsage" | "sessionMode" | "session" | "submitted" | "complete" |
-  "controlRoot" | "trustMode" | "blockedEnvNames" | "warmPipeFactory"
+  "controlRoot" | "trustMode" | "blockedEnvNames" | "warmPipeFactory" | "accountRefDir" | "clarification"
 > {
   stateDir: string; request: Extract<ExternalAgentRequest, { operation: "run" }>;
+  projectRegistry?: ProjectDirectoryRegistry;
   toolHandler: (invocation: MainBrainMcpInvocation) => Promise<unknown>;
   redact?: (text: string) => string; homeDir?: string; availableCommandsTimeoutMs?: number;
   warmPool?: WarmSessionPool; permission?: ExternalDriverContext["permission"];
@@ -330,30 +358,55 @@ export interface MainBrainAcpHostLaunchOptions extends Pick<
 export async function launchMainBrainAcpTurn(
   o: MainBrainAcpHostLaunchOptions,
 ): Promise<{ driver: ExternalDriver; mcp: MainBrainMcpServer; dirs: MainBrainIsolationDirs }> {
-  const { stateDir, request: req, toolHandler, redact, homeDir, availableCommandsTimeoutMs, warmPool, instructionTracker, claudeQueryFn, ...driverBase } = o;
+  const { stateDir, request: req, projectRegistry, toolHandler, redact, homeDir, availableCommandsTimeoutMs, warmPool, instructionTracker, claudeQueryFn, ...driverBase } = o;
   const mb = req.mainBrain;
   if (!mb || mb.mode !== "main_brain") throw new Error("Missing mainBrain options");
   const kind = req.binding.kind;
+  if (kind === "codex" && (!req.modelRequirement || mb.posture === "federated_os")) throw new Error("Codex chat requires a verified isolated model");
   if (!MAIN_BRAIN_SUPPORTED_KINDS.has(kind)) throw new Error(`Unsupported main-brain client: ${kind}`);
   if (!o.executable) throw new Error(`${kind === "antigravity" ? "Antigravity" : kind} executable unavailable`);
 
   const prep = prepareMainBrainAcpLaunchConfig({
     stateDir, kind, agentName: mb.agentName, posture: mb.posture,
-    cwd: req.cwd, workspaceMode: req.workspaceMode,
+    cwd: req.cwd, workspaceMode: req.workspaceMode, readOnly: req.readOnly, projectRegistry,
+    projectId: req.projectId, directoryId: req.directoryId, grantRevision: req.grantRevision,
     skillBundlePaths: [...(mb.skillBundlePaths ?? []), ...(req.skillBundlePaths ?? [])],
     homeDir,
   });
+  const assertWorkspace = projectRegistry && prep.posture === "federated_os" ? (target?: string) => {
+    if (resolveMainBrainWorkspace(req, prep.posture, projectRegistry, homeDir) !== prep.cwd) {
+      throw new Error("Main-brain working directory changed");
+    }
+    if (target !== undefined) {
+      projectRegistry.assertNoOtherProject(target, req.projectId);
+      if (req.projectId && !within(canon(target), prep.cwd)) throw new Error("Outside authorized project directory");
+    }
+  } : undefined;
 
+  const enabledTools = mb.enabledMcpTools ?? req.enabledMcpTools;
+  const usesThreePlane = mb.staticPrompt !== undefined || mb.reanchorInstructions !== undefined
+    || mb.sessionSeed !== undefined || mb.contextDelta !== undefined;
+  const hasSkillTool = enabledTools === undefined || enabledTools.includes("kulo_skill");
+  const skillIndexLine = prep.allowedSkillSlugs.size > 0
+    ? (hasSkillTool
+        ? `Available Kulo Skills: ${[...prep.allowedSkillSlugs].sort().join(", ")} (read via kulo_skill)`
+        : prep.skillIndexPrompt)
+    : prep.skillIndexPrompt;
   const livingSummary = mb.livingSummary?.trim() || req.livingSummary?.trim();
+  const staticBody = [mb.staticPrompt?.trim(), skillIndexLine].filter(Boolean).join("\n\n") || undefined;
+  const hermesNativeSoul = usesThreePlane && kind === "hermes" && prep.posture === "isolated_brain" && Boolean(staticBody);
+  if (hermesNativeSoul) {
+    ensureHermesIsolationConfig({ stateDir, homeDir, soulMarkdown: staticBody });
+  }
   const combinedAppend = [
     mb.systemPromptAppend?.trim(),
     livingSummary ? `# Living Summary\n${livingSummary}` : undefined,
     prep.skillIndexPrompt,
   ].filter(Boolean).join("\n\n") || undefined;
-  const enabledTools = mb.enabledMcpTools ?? req.enabledMcpTools;
   const mcpOpts: MainBrainMcpOptions = {
     runId: req.requestId, taskId: req.taskId, runEpoch: Math.max(1, req.runEpoch), cwd: prep.dirs.workspaceDir,
-    conversationId: mb.conversationId, turnToken: mb.turnToken, handler: toolHandler, redact,
+    conversationId: mb.conversationId, turnToken: mb.turnToken, redact,
+    handler: (inv) => { assertWorkspace?.(); return toolHandler(inv); },
     ...(enabledTools ? { enabledTools } : {}),
   };
   const mcp = await startMainBrainMcp(mcpOpts);
@@ -367,10 +420,39 @@ export async function launchMainBrainAcpTurn(
     void mcp.close();
   };
   const { binding, prompt, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs } = req;
+  const reanchor = mb.reanchorInstructions ?? !sessionId;
+  const effectivePrompt = usesThreePlane && kind === "claude-code"
+    ? buildThreePlaneTurnPrompt({
+        nativeSystemDelivered: true, reanchor,
+        sessionSeed: mb.sessionSeed, contextDelta: mb.contextDelta, prompt,
+      })
+    : prompt;
+  const threePlaneTurn: ThreePlaneTurnPromptOptions | undefined = usesThreePlane && kind !== "claude-code"
+    ? {
+        nativeSystemDelivered: kind === "antigravity" || hermesNativeSoul,
+        reanchor, staticPrompt: staticBody, sessionSeed: mb.sessionSeed, contextDelta: mb.contextDelta, prompt,
+      }
+    : undefined;
+  const hermesHome = prep.warmEnv?.HERMES_HOME ?? (process.env.HERMES_HOME?.trim() || path.join(homeDir ?? os.homedir(), ".hermes"));
   const ctx: ExternalDriverContext = {
     ...driverBase,
-    binding,
+    complete: (state, error) => {
+      if (error === undefined) {
+        o.complete(state);
+        return;
+      }
+      if (kind === "hermes" && state !== "completed" && error) {
+        const diag = diagnoseHermesModelFailure(error, { hermesHome, modelId });
+        if (diag) {
+          o.complete(state, diag.message);
+          return;
+        }
+      }
+      o.complete(state, error);
+    },
+    binding, modelRequirement: req.modelRequirement,
     cwd: prep.cwd,
+    projectId: req.projectId, assertWorkspace,
     readOnly: prep.readOnly,
     noLocalClient: prep.noLocalClient,
     requireHttpMcp: prep.posture === "isolated_brain",
@@ -378,15 +460,20 @@ export async function launchMainBrainAcpTurn(
     warmEnv: prep.warmEnv,
     warmPosture: prep.posture,
     warmIsolationKey: prep.warmIsolationKey,
-    warmPool: kind !== "claude-code" && !getAcpFlavor(kind)?.disableWarmPoolWithMcp && warmPool && mb.warmSession !== false ? warmPool : undefined,
-    systemPromptMetaAppend: kind === "antigravity" ? combinedAppend : undefined,
-    developerInstructions: kind === "antigravity" ? undefined : (combinedAppend ?? req.developerInstructions?.trim()),
-    instructionTracker: kind === "antigravity" ? undefined : (instructionTracker ?? mainBrainInstructionTracker),
-    prompt, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,
-    servers: [mcp.server],
-    submitted: () => {
+    // A pooled process outlives its grant, even when the next cwd string matches.
+    warmPool: !req.projectId && kind !== "codex" && kind !== "claude-code" && !getAcpFlavor(kind)?.disableWarmPoolWithMcp && warmPool && mb.warmSession !== false ? warmPool : undefined,
+    systemPromptMetaAppend: kind === "antigravity" ? (usesThreePlane ? staticBody : combinedAppend) : undefined,
+    developerInstructions: kind === "antigravity"
+      ? undefined
+      : (usesThreePlane ? (hermesNativeSoul ? undefined : staticBody) : (combinedAppend ?? req.developerInstructions?.trim())),
+    instructionTracker: kind === "antigravity" || usesThreePlane ? undefined : (instructionTracker ?? mainBrainInstructionTracker),
+    ...(threePlaneTurn ? { threePlaneTurn } : {}),
+    prompt: effectivePrompt, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,
+    servers: enabledTools?.length === 0 ? [] : [mcp.server],
+    submitted: (confirmedModelId) => {
       if (st.isoFail) throw st.isoFail;
-      o.submitted();
+      assertWorkspace?.();
+      o.submitted(confirmedModelId);
     },
     waitForAvailableCommandsMs: kind === "antigravity" && prep.posture === "isolated_brain" && !sessionId
       ? (availableCommandsTimeoutMs ?? 2000)
@@ -405,10 +492,17 @@ export async function launchMainBrainAcpTurn(
         }
       : undefined,
     permission: async (id, title, choices, toolName, detail) => {
+      assertWorkspace?.();
+      // Codex command approvals do not authorize access outside the isolated conversation.
+      if (kind === "codex") return choices.find((c) => c.label === "decline" || c.id === "deny")?.id ?? "";
       const d = decideMainBrainPermission({
         posture: prep.posture, trustMode: o.trustMode, kind, cwd: prep.cwd,
         title, toolName, toolKind: detail?.toolKind, rawInput: detail?.rawInput, locations: detail?.locations,
-        choices, homeDir, isProtected: o.overlapsProtected,
+        enabledMcpTools: enabledTools,
+        choices, homeDir, isProtected: (p) => {
+          try { assertWorkspace?.(p); } catch { return true; }
+          return Boolean(o.overlapsProtected?.(p));
+        },
       });
       if (d.allow) {
         if (d.category !== "kulo_tool") {
@@ -424,9 +518,12 @@ export async function launchMainBrainAcpTurn(
     },
   };
   try {
+    assertWorkspace?.();
     const { driver } = kind === "claude-code"
       ? await connectClaude(ctx, false, claudeQueryFn)
-      : await connectAcp(ctx);
+      : kind === "codex" ? await connectCodex({
+          ...ctx, dispatchServer: enabledTools?.includes("kulo_dispatch") ? mcp.server : undefined,
+        }) : await connectAcp(ctx);
     st.active = driver;
     if (st.isoFail) {
       driver.close();
@@ -436,6 +533,11 @@ export async function launchMainBrainAcpTurn(
     return { driver, mcp, dirs: prep.dirs };
   } catch (err) {
     await mcp.close().catch(() => {});
-    throw st.isoFail ?? err;
+    if (st.isoFail) throw st.isoFail;
+    if (kind === "hermes") {
+      const diag = diagnoseHermesModelFailure(err, { hermesHome, modelId });
+      if (diag) throw diag;
+    }
+    throw err;
   }
 }

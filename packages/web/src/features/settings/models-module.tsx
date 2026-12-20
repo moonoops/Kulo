@@ -3,21 +3,18 @@ import { Button, Chip, Spinner, Table } from "@heroui/react";
 import {
   isConversationModel, supportsKeylessLocalModel,
   type AssistantBackgroundModelStatus, type CustomModelConfig, type CustomProviderApi,
-  type CustomProviderConfig, type KuloSettingsView, type OAuthSessionView,
+  type CustomProviderConfig, type EnvNodeDescriptor, type KuloSettingsView, type OAuthSessionView,
   type ProviderModelItem, type ThinkingEffort, type UsageCapsConfig, type UsageCapsScope, type UsageCapsSnapshot,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { SelectField, SettingsTable, StatusAlert, SwitchRow } from "../../components/ui-primitives";
-import { kuloRest, providerCatalog } from "../../kulo-api";
+import { KuloApiError, kuloRest, providerCatalog } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { formatRedactedError, useAbortableResource, useAsyncAction, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { ApiProviderModal, type ApiProviderModalState, type ApiProviderSavePayload } from "./api-provider-modal";
 import { backgroundModelApi, BackgroundModelSection } from "./background-model-section";
-import {
-  buildMainModelChangePatch, buildMainProviderChangePatch, buildMainThinkingChangePatch,
-  resolveActiveMainModelSelection, withMainBrainProviderGroup,
-} from "./main-brain-provider-options";
+import { chatModelPicker } from "./main-brain-provider-options";
 import { ActionMenu, HelpTip, ModelSelectionFields } from "./model-selection-fields";
 import { OAuthSubscriptionModal } from "./oauth-modal";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
@@ -76,11 +73,13 @@ export function ProviderConnectionTable({ label, emptyLabel, items, loading = fa
 type DeleteConfirmState = { kind: "gateway"; label: string } | { kind: "custom" | "oauth"; id: string; label: string };
 type OAuthModalState = { open: boolean; initialProviderId: string; starting: boolean; session: OAuthSessionView | null; error?: string };
 
-function reconcileDefault(curProv: string, curModel: string, curThinking: ThinkingEffort, target: string, models: readonly CustomModelConfig[]) {
+export function reconcileDefault(current: KuloSettingsView["blocks"]["model"]["value"], target: string, models: readonly CustomModelConfig[]) {
+  const { defaultModel: curModel, thinkingLevel: curThinking } = current;
+  const curProv = selectedDefaultProvider(current);
   let defaultProvider = curProv;
   let defaultModel = curProv === target && curModel && !models.some((m) => m.id === curModel && isConversationModel(m)) ? "" : curModel;
   let thinkingLevel: ThinkingEffort | undefined;
-  if (!defaultModel.trim()) {
+  if (!current.mainBrain && !defaultModel.trim()) {
     const first = models.find(isConversationModel);
     if (first) {
       defaultProvider = target;
@@ -94,9 +93,10 @@ function reconcileDefault(curProv: string, curModel: string, curThinking: Thinki
 }
 
 export function ModelsModule({
-  settings, connected = true, assistantBusy = false, onSettingsUpdated, onDirtyChange, entryIntent, onIntentHandled,
+  section, settings, envs, connected = true, assistantBusy = false, onSettingsUpdated, onDirtyChange, entryIntent, onIntentHandled,
 }: {
-  settings: KuloSettingsView; connected?: boolean; assistantBusy?: boolean;
+  envs?: readonly Pick<EnvNodeDescriptor, "id" | "name">[];
+  section?: "defaultAI" | "background" | "api"; settings: KuloSettingsView; connected?: boolean; assistantBusy?: boolean;
   onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
   entryIntent?: SettingsAssistantEntryIntent | null; onIntentHandled?: (id: string) => void;
 }) {
@@ -111,7 +111,18 @@ export function ModelsModule({
   const op = useKeyedAction(t("保存失败", "Save failed"));
   const [modalError, setModalError] = useState<string>();
   const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmState | null>(null);
-  const [bgStatus, setBgStatus] = useState<AssistantBackgroundModelStatus | null>(null);
+  const [visibleBg, setBgStatus] = useState<AssistantBackgroundModelStatus | null>(null);
+  const deletingProvider = section === "api" && !!deleteConfirm;
+  const deletionCheck = useAbortableResource(async (signal) => {
+    try {
+      return { target: deleteConfirm, status: (await backgroundModelApi.get({ signal })).backgroundModel };
+    } catch (error) {
+      if (error instanceof KuloApiError && [404, 405].includes(error.status)) return { target: deleteConfirm, status: null };
+      throw error;
+    }
+  }, [deleteConfirm], { enabled: deletingProvider && connected, keepPreviousOnReload: false });
+  const checked = deletionCheck.data?.target === deleteConfirm ? deletionCheck.data : null;
+  const bgStatus = deletingProvider ? checked?.status : visibleBg;
   const [bgRefreshToken, setBgRefreshToken] = useState(0);
   const [oauthModal, setOauthModal] = useState<OAuthModalState | null>(null);
   const [providerModal, setProviderModal] = useState<ApiProviderModalState | null>(null);
@@ -125,8 +136,8 @@ export function ModelsModule({
   const providerById = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers]);
   const builtinIds = useMemo(() => new Set(providers.filter((p) => p.builtin && !p.isGateway).map((p) => p.id)), [providers]);
   const providerGroups = useMemo(() => buildProviderModelGroups(mv, providers), [mv, providers, t]);
-  const mainGroups = useMemo(() => withMainBrainProviderGroup(providerGroups, settings.externalClients, mv.mainBrain), [providerGroups, settings.externalClients, mv.mainBrain, t]);
-  const activeMain = resolveActiveMainModelSelection(mv);
+  const picker = useMemo(() => chatModelPicker(mv, providerGroups, settings.externalClients, envs),
+    [mv, providerGroups, settings.externalClients, envs, t]);
   const providersSig = useMemo(() => providers.map((p) => `${p.id}:${p.authenticated ? 1 : 0}:${p.authType ?? ""}:${p.models.length}`).join("|"), [providers]);
   const isOauthAuthed = (id: string) => Boolean(providerById.get(id)?.authenticated && providerById.get(id)?.authType === "oauth");
 
@@ -161,7 +172,7 @@ export function ModelsModule({
     setModalError(undefined);
     await op.run("save-provider", async () => {
       let targetId = providerModal.editingProviderId;
-      const rec = (id: string) => reconcileDefault(defaultProvider, mv.defaultModel, mv.thinkingLevel, id, draft.models);
+      const rec = (id: string) => reconcileDefault(mv, id, draft.models);
       let patch: Record<string, unknown>;
       if (providerModal.mode === "subscription" && targetId) {
         patch = { subscriptionModels: { ...mv.subscriptionModels, [targetId]: draft.models }, ...rec(targetId) };
@@ -201,13 +212,13 @@ export function ModelsModule({
   };
 
   const confirmDelete = async () => {
-    if (!deleteConfirm) return;
+    if (!deleteConfirm || !connected || (deletingProvider && !checked)) return;
     const target = deleteConfirm, pid = target.kind === "gateway" ? "kulo-gateway" : target.id;
     setDeleteConfirm(null);
     const clearDef = defaultProvider === pid ? { defaultProvider: "", defaultModel: "" } : {};
     const resetBg = async () => {
       if (bgStatus?.mode === "kulo-provider" && bgStatus.providerId === pid) {
-        await backgroundModelApi.configure({ mode: "auto" }).catch(() => {});
+        await backgroundModelApi.configure({ mode: "auto" });
         setBgRefreshToken((v) => v + 1);
       }
     };
@@ -220,9 +231,13 @@ export function ModelsModule({
       }, { keepError: true, onError: (_m, err) => modelDraft.setError(formatRedactedError(err, t("删除订阅接入失败", "Failed to remove subscription"))) });
       return;
     }
-    await resetBg();
-    const removePatch = target.kind === "gateway" ? { gatewayDisabled: true, clearApiKey: true } : { customProviders: customProviders.filter((c) => c.id !== pid) };
-    if (await persistModelBlock({ ...removePatch, ...clearDef })) void kuloRest.logoutProvider(pid).catch(() => {});
+    try {
+      await resetBg();
+      const removePatch = target.kind === "gateway" ? { gatewayDisabled: true, clearApiKey: true } : { customProviders: customProviders.filter((c) => c.id !== pid) };
+      if (await persistModelBlock({ ...removePatch, ...clearDef })) await kuloRest.logoutProvider(pid);
+    } catch (error) {
+      modelDraft.setError(formatRedactedError(error, t("未能完成连接清理", "Connection cleanup did not finish")));
+    }
   };
 
   const handleStartOAuth = async (pid: string) => {
@@ -254,7 +269,7 @@ export function ModelsModule({
   const handleOAuthDone = async () => {
     const pid = oauthModal?.session?.providerId ?? oauthModal?.initialProviderId;
     await loadProviders();
-    if (!pid || mv.defaultModel.trim()) return;
+    if (!pid || mv.mainBrain || mv.defaultModel.trim()) return;
     try {
       const { providers: fresh } = await kuloRest.listProviders();
       const first = buildProviderModelGroups(mv, fresh).find((g) => g.providerId === pid)?.models[0];
@@ -320,34 +335,39 @@ export function ModelsModule({
 
   return (
     <div className="kulo-settings-stack">
-      <SettingsSection title={t("默认模型", "Default model")} status={modelDraft.saving ? <Spinner size="sm" aria-label={t("保存中", "Saving")} /> : undefined}>
+      {(!section || section === "defaultAI") && <SettingsSection title={section ? t("新话题默认 AI", "Default AI for new topics") : t("默认模型", "Default model")} status={modelDraft.saving ? <Spinner size="sm" aria-label={t("保存中", "Saving")} /> : undefined}>
         <SettingsList label={t("默认模型", "Default model")}>
           <ModelSelectionFields
-            groups={mainGroups} providerId={activeMain.providerId} modelId={activeMain.modelId} thinkingLevel={activeMain.thinkingLevel}
+            groups={picker.groups} providerId={picker.providerId} missingSource={picker.missing}
+            modelId={picker.active.modelId} thinkingLevel={picker.active.thinkingLevel}
             defaults layout="settings" isDisabled={mutating} isLoading={loadingProviders}
             onProviderChange={(p) => {
-              const patch = buildMainProviderChangePatch(mv, p, mainGroups, settings.externalClients);
+              const patch = picker.changeProvider(p);
               if (!patch) {
-                const label = mainGroups.find((g) => g.providerId === p)?.label ?? p;
+                const label = picker.groups.find((g) => g.providerId === p)?.label ?? p;
                 return modelDraft.setError(t(
-                  `${label} 客户端尚未同步可用模型，请先在智能体页面刷新验证。`,
-                  `No models discovered on the ${label} client yet. Refresh it in Agents first.`,
+                  `${label} 客户端尚未同步可用模型，请先到 AI 应用刷新验证。`,
+                  `No models discovered on the ${label} client yet. Refresh it in AI apps first.`,
                 ));
               }
               void persistModelBlock(patch);
             }}
             onModelChange={(m) => {
-              const patch = buildMainModelChangePatch(mv, m, mainGroups);
+              const patch = picker.changeModel(m);
               if (patch) void persistModelBlock(patch);
             }}
-            onThinkingChange={(eff) => void persistModelBlock(buildMainThinkingChangePatch(mv, eff))}
+            onThinkingChange={(eff) => {
+              const patch = picker.changeThinking(eff);
+              if (patch) void persistModelBlock(patch);
+            }}
           />
         </SettingsList>
-      </SettingsSection>
-      <BackgroundModelSection
+      </SettingsSection>}
+      {(!section || section === "background") && <BackgroundModelSection
         groups={providerGroups} connected={connected} loadingProviders={loadingProviders} assistantBusy={assistantBusy}
         modelRevision={modelBlock.revision} providersSignature={providersSig} refreshToken={bgRefreshToken} onStatusChange={setBgStatus}
-      />
+      />}
+      {(!section || section === "api") && <>
       <SettingsSection
         title={t("模型连接", "Model connections")}
         status={loadingProviders ? <Spinner size="sm" aria-label={t("加载模型连接", "Loading model connections")} /> : undefined}
@@ -374,6 +394,7 @@ export function ModelsModule({
         </div>
       </SettingsSection>
       <UsageCapsSection />
+      </>}
       {(modelDraft.error || catalogError) && !providerModal?.open && !oauthModal?.open && (
         <StatusAlert status="danger" className="rounded-2xl p-3" action={!modelDraft.error ? actionBtn(t("重试", "Retry"), () => void loadProviders()) : undefined}>
           {modelDraft.error || (catalogError instanceof Error ? catalogError.message : t("加载模型连接失败", "Failed to load model connections"))}
@@ -396,9 +417,12 @@ export function ModelsModule({
       <ConfirmDialog
         open={Boolean(deleteConfirm)}
         title={isOauthDel ? t(`移除订阅接入「${delLbl}」？`, `Remove subscription “${delLbl}”?`) : t(`删除 API 接入「${delLbl}」？`, `Delete API connection “${delLbl}”?`)}
-        description={deleteConfirm ? `${isOauthDel
+        description={deleteConfirm ? <>{`${isOauthDel
           ? t(`将清除本地保存的「${delLbl}」OAuth 登录凭据；若当前默认模型来自该订阅，将清空默认模型选择。`, `This will clear the locally saved OAuth credentials for “${delLbl}”. If the default model uses this subscription, the default model selection will be cleared.`)
-          : t(`将移除「${delLbl}」及其已保存的 API 密钥配置；此操作不可恢复。`, `This will remove “${delLbl}” and its saved API key. This cannot be undone.`)}${bgSuffix}` : undefined}
+          : t(`将移除「${delLbl}」及其已保存的 API 密钥配置；此操作不可恢复。`, `This will remove “${delLbl}” and its saved API key. This cannot be undone.`)}${bgSuffix}`}
+          {deletingProvider && deletionCheck.error && <StatusAlert status="danger">{deletionCheck.error}</StatusAlert>}
+        </> : undefined}
+        isConfirmDisabled={!connected || (deletingProvider && (deletionCheck.loading || !checked))}
         confirmLabel={t("确认删除", "Confirm removal")} status="danger" isPending={modelDraft.saving || authBusy}
         onCancel={() => setDeleteConfirm(null)} onConfirm={() => void confirmDelete()}
       />

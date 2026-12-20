@@ -1,8 +1,8 @@
 import { act, useRef, useState } from "react";
-import { formatSideQuestionInsertDraft, type ChatAttachment, type ClientToHubMessage, type TopicSummary } from "@kulo/protocol";
+import { formatSideQuestionInsertDraft, type ChatAttachment, type ClientToHubMessage, type ProjectView, type TopicSummary } from "@kulo/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
-import { makeTopic } from "../../../test/helpers/fixtures";
+import { makeSettings, makeTopic } from "../../../test/helpers/fixtures";
 import { kuloRest } from "../../kulo-api";
 import { KuloComposer, type DraftAttachment } from "../../kulo-composer";
 import { setLanguage } from "../../kulo-i18n";
@@ -39,16 +39,21 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
 
   async function mountWorkbench(opts: {
     initialOutbox?: ReliableOutboxRecord[];
+    loadingSettings?: boolean;
+    project?: ProjectView;
+    targetDeviceId?: string;
     onSideQuestionSubmit?: (q: string) => Promise<boolean> | boolean;
   } = {}) {
     const enqueued: Array<{ envelope: ClientToHubMessage; metadata?: unknown }> = [];
     const discarded: string[] = [];
     const rootTopic: TopicSummary = makeTopic({ id: "root", master: true, title: "主会话", conversationId: 1 });
+    const activeTopic = opts.project ? makeTopic({ id: "a", conversationId: 2, projectId: opts.project.id, targetDeviceId: opts.targetDeviceId }) : rootTopic;
     let shellRenders = 0;
     let actionError: string | null = null;
     let convApi!: ReturnType<typeof useConversationState>;
     let subApi!: ReturnType<typeof useChatSubmission>;
     let setOutboxExternal!: (next: ReliableOutboxRecord[]) => void;
+    let setProjectExternal!: (next: ProjectView) => void;
 
     const clearError = vi.fn();
     const waitForQueuedAck = vi.fn(async () => ({}));
@@ -72,7 +77,9 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
 
     function Harness() {
       shellRenders++;
-      const [topics, setTopics] = useState<TopicSummary[]>([rootTopic]);
+      const [topics, setTopics] = useState<TopicSummary[]>(opts.project ? [rootTopic, activeTopic] : [rootTopic]);
+      const [activeProject, setProject] = useState(opts.project);
+      setProjectExternal = setProject;
       const [outboxRecords, setOutboxRecords] = useState<ReliableOutboxRecord[]>(opts.initialOutbox ?? []);
       const [, setErr] = useState<string | null>(null);
       setOutboxExternal = setOutboxRecords;
@@ -84,12 +91,13 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
 
       const hub = {
         connected: true,
+        settings: opts.loadingSettings ? null : makeSettings(),
         outboxReady: true,
         deliveryScope: "scope-1",
-        activeTopicId: "root",
+        activeTopicId: activeTopic.id,
         topics,
         setTopics,
-        projects: [],
+        projects: activeProject ? [activeProject] : [],
         messages: [],
         newMessageIds: new Set<number>(),
         conversationLoaded: true,
@@ -221,6 +229,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       getActionError: () => actionError,
       getConv: () => convApi,
       getSub: () => subApi,
+      setProject: (next: ProjectView) => act(() => setProjectExternal(next)),
       setOutbox: async (next: ReliableOutboxRecord[]) => {
         await act(async () => {
           setOutboxExternal(next);
@@ -229,6 +238,63 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       },
     };
   }
+
+  const project: ProjectView = {
+    id: "p", name: "Alpha", deviceId: "mac", deviceName: "Mac", directoryId: "d", workspaceDir: "/projects/a",
+    revision: 1, grantRevision: 1, notes: "", availability: "ready", createdAt: 1, updatedAt: 1,
+  };
+
+  it("keeps a cold-start draft local while the Hub's chat configuration is unknown", async () => {
+    const h = await mountWorkbench({ loadingSettings: true });
+    await h.typeText("先保留在输入框");
+    await h.pressEnter();
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.textarea().value).toBe("先保留在输入框");
+  });
+
+  it("keeps an unauthorized project draft private before titles, side questions, images and voice uploads", async () => {
+    const create = vi.spyOn(kuloRest, "createTopic").mockRejectedValue(new Error("unexpected request"));
+    const onSideQuestionSubmit = vi.fn(() => true);
+    const h = await mountWorkbench({ project: { ...project, availability: "unavailable" }, onSideQuestionSubmit });
+    await h.typeText("/btw 留在草稿");
+    await h.pressEnter();
+    expect(onSideQuestionSubmit).not.toHaveBeenCalled();
+    expect(h.textarea().value).toBe("/btw 留在草稿");
+    await act(() => h.getConv().createTopic(project.id));
+    await h.typeText("请核对项目状态");
+    await h.pressEnter();
+    expect(create).not.toHaveBeenCalled();
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.getActionError()).toContain("授权");
+    expect(h.textarea().value).toBe("请核对项目状态");
+    await h.enqueueImage();
+    expect(h.getConv().composerProps.attachments[0]).toMatchObject({ status: "error", error: expect.stringContaining("授权") });
+    await expect(h.getSub().transcribeVoice({ id: "rec", duration: 1, file: new File(["test"], "sample.webm") },
+      { signal: new AbortController().signal, onProgress: vi.fn() })).rejects.toThrow("授权");
+    expect(kuloRest.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it("rejects a project topic still pinned to another device and keeps the text editable", async () => {
+    const h = await mountWorkbench({ project, targetDeviceId: "other" });
+    await h.typeText("pending");
+    await h.pressEnter();
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.getActionError()).toContain("设备");
+    expect(h.textarea().value).toBe("pending");
+  });
+
+  it("preserves a typed draft after rebinding and sends only once the author edits it under the new grant", async () => {
+    const h = await mountWorkbench({ project });
+    await h.typeText("old draft");
+    await h.setProject({ ...project, grantRevision: 2 });
+    await h.pressEnter();
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.getActionError()).toContain("变更");
+    expect(h.textarea().value).toBe("old draft");
+    await h.typeText("edited draft");
+    await h.pressEnter();
+    expect(h.enqueued.map(({ envelope }) => envelope)).toEqual([expect.objectContaining({ topicId: "a", content: "edited draft" })]);
+  });
 
   it("sends image + text together on the first Enter when text is typed after uploading the image", async () => {
     const h = await mountWorkbench();

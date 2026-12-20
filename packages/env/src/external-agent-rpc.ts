@@ -1,8 +1,9 @@
 import path from "node:path";
+import os from "node:os";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
-import { resolveCrossPlatformSpawn } from "./platform-process.js";
+import { preserveWindowsCoreEnv, resolveCrossPlatformSpawn } from "./platform-process.js";
 
 export interface ExternalAgentPipe { write(data: string): void; close(): void; exited: Promise<number>; cleanup?: () => Promise<boolean>; }
 export interface ExternalAgentPipeOptions {
@@ -95,6 +96,12 @@ export function waitUntil(waiters: Set<() => void>, ms: number, check?: () => bo
     waiters.add(wake);
     if (check?.()) fin();
   });
+}
+export async function readExternalVersion(executable: string, nativePath: string, args: readonly string[] = ["--version"]) {
+  const r = await runBoundedProcess({
+    executable, args, env: preserveWindowsCoreEnv({ HOME: os.homedir(), PATH: nativePath }), timeoutMs: 10_000,
+  }).catch(() => undefined);
+  return r && !r.overflow && r.code === 0 ? (r.stdout.trim() || r.output.trim()) : "";
 }
 export function runBoundedProcess(o: {
   executable: string; args: readonly string[]; env: NodeJS.ProcessEnv; timeoutMs?: number;
@@ -193,6 +200,23 @@ export async function withRpcProbeSession<T>(
     await cleanupPipe(pipe).catch(() => false);
   }
 }
+function extractRpcErrorDetail(data: unknown): string {
+  if (typeof data === "string") return data.trim();
+  if (!isObj(data)) return "";
+  for (const key of ["details", "detail", "message", "error", "reason"] as const) {
+    const val = data[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
+
+function formatRpcError(e: RpcValue): Error {
+  const base = typeof e.message === "string" && e.message.trim() ? e.message.trim() : "RPC failed";
+  const detail = extractRpcErrorDetail(e.data);
+  const full = detail && !base.toLowerCase().includes(detail.toLowerCase()) ? `${base}: ${detail}` : base;
+  return Object.assign(new Error(full.slice(0, 2000)), typeof e.code === "number" ? { code: e.code } : {});
+}
+
 /** One protocol connection; late responses never resolve requests from a replacement process. */
 export class ExternalAgentRpc {
   #pipe?: ExternalAgentPipe;
@@ -232,7 +256,7 @@ export class ExternalAgentRpc {
         );
       } else if (typeof msg.id === "number") {
         const e = msg.error ? asObj(msg.error) : undefined;
-        this.#calls.settle(msg.id, e ? {} : asObj(msg.result), e && Object.assign(new Error(typeof e.message === "string" ? e.message.slice(0, 2000) : "RPC failed"), typeof e.code === "number" ? { code: e.code } : {}));
+        this.#calls.settle(msg.id, e ? {} : asObj(msg.result), e && formatRpcError(e));
       }
     }
   }

@@ -32,6 +32,7 @@ export interface HubHttpRouteContext {
   requestOrigin: (req: IncomingMessage) => string;
   currentDevice: (req: IncomingMessage, parsedUrl: URL) => string;
   hasLocalDeviceControl?: (req: IncomingMessage, parsedUrl: URL) => boolean;
+  requestAuthority?: (req: IncomingMessage, parsedUrl: URL) => HubRequestAuthority;
   hasOwnerHubControl?: (req: IncomingMessage, parsedUrl: URL) => boolean;
   isHubSecret: (candidate: string) => boolean;
   openNativePermissionSettings: (kind: NativeAppPermissionKind) => Promise<void>;

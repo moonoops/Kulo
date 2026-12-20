@@ -785,13 +785,16 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
       return { payload: payloads[0]!, id: (payloads[0]!.ticket as { id: string }).id, elapsed: Date.now() - t0 };
     };
 
+    const submitted = vi.spyOn(fh._rt.ticketDispatch, "dispatchTicketForModel");
     const fast = await runScen("fast", "fast");
     eq(["inline_delivery" in fast.payload, (await brd(fh)).tickets.some((t) => t.id === fast.id)], [false, true]);
     await waitRelay(fast.id);
     eq(runs, 1);
-    const rep = await fh.dispatchTicketForModel({
-      commandId: "cmd-fast", title: "t-fast", goal: "fast", scope: "ws", role: "coder", originConversationId: Number(fh.rootConversation.id),
-    });
+    const original = submitted.mock.calls[0]![0];
+    expect(original).toMatchObject({ commandId: "cmd-fast", goal: "cmd-fast", originToolTaskId: expect.any(Number) });
+    await expect(fh.dispatchTicketForModel({ ...original, goal: "different task" }))
+      .rejects.toMatchObject({ code: "dispatch_command_conflict" });
+    const rep = await fh.dispatchTicketForModel({ ...original });
     eq([rep.ticket.id, runs], [fast.id, 1]);
 
     const slow = await runScen("slow", "slow");

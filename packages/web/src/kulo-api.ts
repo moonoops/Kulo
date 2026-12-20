@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import type * as P from "@kulo/protocol";
 import { translate as t } from "./kulo-i18n";
+import { checkQueuedProjectBinding, queuedProjectBinding, type ChatRoutes } from "./features/chat/project-delivery";
 import {
   createIndexedDbOutboxStorage, deliveryIntentKey, isReliableEnvelope, mergeChatHistory,
   ReliableOutbox, sendWithAcknowledgement, withReliableId,
@@ -27,7 +28,7 @@ const EMPTY_TERMINAL: AgentTerminalState["entries"] = [];
 const SCOPE_KEY = "kulo:delivery-scope";
 const CMD_TYPES = new Set<P.ClientToHubMessage["type"]>(["ticket.steer", "ticket.retry", "ticket.stop", "ticket.close", "schedule.stop", "schedule.delete", "assistant.item_action"]);
 export const EMPTY_SETTINGS_ASSISTANT: P.SettingsAssistantSnapshot = { topicId: null, messages: [], live: EMPTY_LIVE, actions: [], conversations: [] };
-export interface TicketDetailSnapshot { ticket: P.TicketRecord; transcript: P.ChatDisplayItem[]; live: P.LiveStreamState; subagents?: P.SubagentCardView[] }
+export type TicketDetailSnapshot = Omit<Extract<P.HubToClientMessage, { type: "hub.ticket_detail" }>, "type">;
 export interface KuloWsAckResult { deduplicated?: boolean; topicId?: string; conversationId?: number; ticketId?: string; itemId?: string; submissionId?: number; delivery?: "queued" | "accepted" }
 export class KuloWsDisconnectedError extends Error {
   readonly isDisconnect = true;
@@ -78,7 +79,7 @@ const initHubState = () => ({
   ticketsLoaded: false, schedulesLoaded: false, ticketSnapshotVersion: 0,
   slots: { used: 0, max: 3, queuedCount: 0 } as P.SlotSummary, envs: [] as P.EnvNodeDescriptor[],
   cluster: null as P.ClusterClientSummary | null, expression: null as P.AgentExpressionState | null,
-  settings: null as P.KuloSettingsView | null, settingsAssistant: EMPTY_SETTINGS_ASSISTANT,
+  settings: null as P.KuloSettingsView | null, settingsLoadFailed: false, settingsAssistant: EMPTY_SETTINGS_ASSISTANT,
   settingsAssistantLoaded: false, settingsAssistantError: null as string | null,
   capabilitiesUpdateVersion: 0, voiceSnapshot: undefined as P.VoiceSnapshot | undefined,
   inspectedTicket: null as TicketDetailSnapshot | null, inspectError: null as { ticketId: string; message: string } | null,
@@ -115,7 +116,7 @@ function closeSocket(ws: WebSocket | null): void {
   ws.close();
 }
 
-function createStableActions(r: HubRuntime, patch: PatchHubState) {
+function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes: () => ChatRoutes & Pick<HubState, "connected" | "subscriptionsReady" | "ticketsLoaded">) {
   const field = <K extends keyof HubState>(key: K) => (next: SetStateAction<HubState[K]>) =>
     patch((s) => ({ ...s, [key]: typeof next === "function" ? (next as (c: HubState[K]) => HubState[K])(s[key]) : next }));
   const cancelLive = () => {
@@ -167,7 +168,11 @@ function createStableActions(r: HubRuntime, patch: PatchHubState) {
       outboxReady: false, outboxRecords: [], deliveryScope: scope, ...(warn ? { globalError: warn } : {}),
     });
     const next = new ReliableOutbox({
-      storage: createIndexedDbOutboxStorage(), scope, ownsStorage: true, transmit: transmitAck,
+      storage: createIndexedDbOutboxStorage(), scope, ownsStorage: true,
+      transmit: (msg, binding) => {
+        checkQueuedProjectBinding(readChatRoutes(), msg, binding);
+        return transmitAck(msg);
+      },
       isTransient: (e) => e instanceof KuloWsDisconnectedError || (e instanceof KuloApiError && (e.status === 0 || e.status === 408 || e.status === 429 || e.status >= 500)),
       onError: (e) => void (r.outbox === next && patch({ outboxReady: false, globalError: errMsg(e, "无法保存待发内容", "Unable to save pending content") })),
     });
@@ -226,8 +231,9 @@ function createStableActions(r: HubRuntime, patch: PatchHubState) {
   };
   const enqueueWs = async (message: P.ClientToHubMessage, metadata?: ReliableOutboxMetadata, expectedScope?: string) => {
     if (!isReliableEnvelope(message)) throw new Error(t("此操作不支持离线排队", "This action cannot be queued offline"));
+    const projectBinding = queuedProjectBinding(readChatRoutes(), message);
     const ob = await readyOutbox(expectedScope, () => new KuloWsDisconnectedError(t("中枢身份已改变，原草稿已保留", "The Hub identity changed. The original draft has been kept")));
-    return ob.enqueue(withReliableId(message), metadata);
+    return ob.enqueue(withReliableId(message), projectBinding === undefined ? metadata : { ...metadata, projectBinding });
   };
   const waitForQueuedAck = async (rec: ReliableOutboxRecord): Promise<KuloWsAckResult> => {
     const ob = r.outbox;
@@ -255,9 +261,10 @@ function createStableActions(r: HubRuntime, patch: PatchHubState) {
       if (recent) return Promise.resolve(recent.ack);
     }
     const op = (async () => {
+      const projectBinding = queuedProjectBinding(readChatRoutes(), msg);
       const ob = await readyOutbox();
       const match = semantic ? ob.getSnapshot().find((x) => x.state !== "accepted" && deliveryIntentKey(x.envelope) === deliveryIntentKey(msg)) : undefined;
-      return waitForQueuedAck(match?.state === "failed" ? await ob.retry(match.id) : match ?? await ob.enqueue(withReliableId(msg)));
+      return waitForQueuedAck(match?.state === "failed" ? await ob.retry(match.id) : match ?? await ob.enqueue(withReliableId(msg), projectBinding === undefined ? undefined : { projectBinding }));
     })();
     if (semantic) {
       r.flights.set(semantic, op);
@@ -297,7 +304,7 @@ function createStableActions(r: HubRuntime, patch: PatchHubState) {
   return {
     ops: { patch, cancelLive, selectTopic, sendTopicSelection, bindOutbox, applyDeliveryIdentity, transmitAck },
     public: {
-      enqueueWs, waitForQueuedAck, sendWs, sendWsWithAck, selectTopic, refreshSnapshot,
+      enqueueWs, waitForQueuedAck, sendWs, sendWsWithAck, selectTopic, refreshSnapshot, readChatRoutes,
       retryQueuedWs: async (id: string, scope?: string) => {
         const ob = outboxFor(scope);
         if (!ob) throw new Error(t("待发队列尚未就绪", "The pending queue is not ready"));
@@ -328,12 +335,19 @@ function createStableActions(r: HubRuntime, patch: PatchHubState) {
 
 export function useKuloHubConnection() {
   const [state, setState] = useState(initHubState);
-  const patch = useCallback<PatchHubState>((u) => setState((p) => (typeof u === "function" ? u(p) : { ...p, ...u })), []);
+  // Reconnect can drain IndexedDB before React renders the new snapshot. Publish each
+  // incoming change synchronously so the send gate always sees the latest grants.
+  const latest = useRef(state);
+  const patch = useCallback<PatchHubState>((u) => {
+    const prev = latest.current;
+    latest.current = typeof u === "function" ? u(prev) : { ...prev, ...u };
+    setState(latest.current);
+  }, []);
   useEffect(() => void (state.settings && providerCatalog.configure(state.settings)), [state.settings]);
   const boxRef = useRef<{ r: HubRuntime; actions: ReturnType<typeof createStableActions> } | null>(null);
   if (!boxRef.current) {
     const r = createRuntime(state.activeTopicId);
-    boxRef.current = { r, actions: createStableActions(r, patch) };
+    boxRef.current = { r, actions: createStableActions(r, patch, () => latest.current) };
   }
   const { r, actions } = boxRef.current;
   Object.assign(r, { topicsLoaded: state.topicsLoaded, schedulesLoaded: state.schedulesLoaded });
@@ -407,7 +421,12 @@ export function useKuloHubConnection() {
     };
     r.recovery = () => disconnect(t("等待中枢确认超时，正在重新连接", "Timed out waiting for Hub confirmation. Reconnecting"));
     const settingsFallback = setTimeout(() => {
-      if (!lc.closed && !lc.gotSettings) void kuloRest.getSettings().then((s) => ops.patch((c) => ({ ...c, settings: c.settings ?? s }))).catch(() => {});
+      if (lc.closed || lc.gotSettings) return;
+      void kuloRest.getSettings().then((s) => {
+        if (!lc.closed && !lc.gotSettings) ops.patch((c) => c.settings ? c : { ...c, settings: s, settingsLoadFailed: !s });
+      }, () => {
+        if (!lc.closed && !lc.gotSettings) ops.patch({ settingsLoadFailed: true });
+      });
     }, 1_500);
     const markSettings = () => {
       lc.gotSettings = true;
@@ -532,6 +551,7 @@ export function useKuloHubConnection() {
   const { topicErrors, globalError, recentMessages: _rm, historyBefore: _hb, historyPage: _hp, agentTerminal, ...pub } = state;
   return {
     ...pub, ...actions.public, messages, canLoadHistory, loadEarlierMessages,
+    settingsLoadFailed: !state.settings && state.settingsLoadFailed,
     terminalEntries: agentTerminal?.topicId === state.activeTopicId ? agentTerminal.entries : EMPTY_TERMINAL,
     lastError: topicErrors[state.activeTopicId] ?? globalError,
   };

@@ -53,6 +53,7 @@ import { detectSenderLocalSignals } from "../packages/hub/src/env-routing-policy
 import { buildMainBrainSystemPromptAppend,
   formatMainBrainUserPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
+import { workerRelayKey, workerRelayOwnerKey } from "../packages/hub/src/scheduler-relay.js";
 import {createMainBrainMcpDispatcher, MAIN_BRAIN_MCP_RESULT_MAX_BYTES,
   MainBrainMcpDispatchError, type MainBrainAuthorizedTurn,
     type MainBrainMcpDispatchDeps,} from "../packages/hub/src/main-brain-wiring.js";
@@ -83,7 +84,7 @@ const [NEON, CARB, OPUS, FAST] = ["gemini-4-neon", "gemini-4-carbon", "claude-op
 const [EFF3, EFF4] = [["low", "medium", "high"], ["low", "medium", "high", "xhigh"]];
 const AG_ERR = "请先在「智能体 → 第三方 Agent」连接 Antigravity 客户端。";
 const WAV_0 = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=", "base64");
-const TS_RE = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: /m;
+const TS_RE = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), [+-]\d{2}:\d{2}\) \| /m;
 const IPH = { deviceId: "device-iphone", name: "iPhone", kind: "ios" as const };
 const MBP = { deviceId: "device-mbp", name: "Macbook", kind: "computer" as const };
 const mb = (modelId = NEON, thinkingLevel = "medium",
@@ -339,7 +340,7 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
         { name: "kulo_dispatch",
           arguments: { goal: "check repo", target_device: "macbook" } })).status,
         mcpCalls,], [401, [...MAIN_BRAIN_MCP_TOOL_NAMES], -32602, 200,
-      [{ scopeKind: "main", runId: "run-1", taskId: "mc-42", runEpoch: 3,
+      [{ scopeKind: "main", callId: expect.stringMatching(/^[0-9a-f]{64}$/), runId: "run-1", taskId: "mc-42", runEpoch: 3,
         cwd: "/tmp/mb", allowSubagents: false, conversationId: 42, turnToken: "tok-42",
           name: "kulo_dispatch",
         args: { goal: "check repo", target_device: "macbook" } }],]);
@@ -974,8 +975,18 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
       ex: Record<string, unknown> = {}) => tdSvc.dispatchTicket(
         { commandId: cmd, title: "T", goal: "G", scope: "S", taskKind: "coding", originConversationId: cid,
           ...ex } as never, ctx);
-    const newC = () => hub.harness.createConversation({ ownership: { kind: "ownerless" } },
-      ctx);
+    const newC = async () => {
+      const conv = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx);
+      const cid = Number(conv.id), id = `dispatch-${cid}`;
+      await editDoc(hub, KuloStateDoc, (st) => {
+        st.topics[id] = { id, title: "Dispatch", conversationId: cid, createdAt: 1, updatedAt: 1 };
+        st.conversationToTopic[String(cid)] = id;
+      });
+      return conv;
+    };
+    const orphan = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx);
+    await rejC(dMan("missing-origin", 999999, { role: "codex-worker" }), "topic_deleted", 404);
+    await rejC(dMan("orphan-origin", Number(orphan.id), { role: "codex-worker" }), "topic_deleted", 404);
 
     const [convA, convB] = [await newC(), await newC()];
     const [cidA, cidB] = [Number(convA.id), Number(convB.id)];
@@ -998,6 +1009,19 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
     const modDir = await dMod("uninv", cid, [e1], { role: directId });
     eq([modDir.ticket.role, (await snapSt(hub))?.tickets[modDir.ticket.id]?.agentAssignment?.source],
       [directId, "orchestrator"]);
+    await wf(async () => (await snapSt(hub))?.tickets[modDir.ticket.id]?.activeTaskId === undefined ? true : undefined);
+    await editDoc(hub, KuloStateDoc, (st) => {
+      const t = (st as KuloDurableState).tickets[modDir.ticket.id]!;
+      delete t.waiting;
+      t.status = "ready";
+      t.deliveryClaim = "claimed_inline";
+      t.inlineResult = { state: "ready", summary: "inline-only" };
+      t.latestReport = { state: "ready", summary: t.inlineResult.summary, at: Date.now() };
+      t.finalRelay = { runEpoch: t.runEpoch, taskId: 9, key: workerRelayKey(t), state: "inline" };
+    });
+    is((await dMod("uninv", cid, [e1], { role: directId })).inlineDelivery?.summary, "inline-only");
+    await editDoc(hub, KuloStateDoc, (st) => { st.tickets[modDir.ticket.id].runEpoch++; });
+    await rejC(dMod("uninv", cid, [e1], { role: directId }), "ticket_relay_expired", 409);
     const manDir = await dMan("man-dir", cid, { role: directId });
     eq([manDir.role, (await snapSt(hub))?.tickets[manDir.id]?.agentAssignment?.source],
       [directId, "manual"]);
@@ -1050,6 +1074,8 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
       await dMan("s-1", cidRec, { role: "codex-worker" }),
       await dMan("s-2", cidRec, { role: "codex-worker" }),
     ];
+    // The stubbed worker parks asynchronously. Seed the recovery after it has released the ticket.
+    await wf(async () => (await snapSt(hub))?.tickets[first.id]?.activeTaskId === undefined ? true : undefined);
     const startedAt = Date.now();
     await editDoc(hub, KuloStateDoc, (s) => {
       const f = (s as KuloDurableState).tickets[first.id]!;
@@ -1157,8 +1183,8 @@ describe("B6: Async Wake Gate for ACP Main Brain", () => {
           const tid = r.operation === "run" ? r.taskId : "t";
           const ep = r.operation === "run" ? r.runEpoch : 1;
           return { type: "run",
-            run: { id: rid, taskId: tid, runEpoch: ep, state: "completed",
-            text: "收到。", sessionId: "acp-sess-1", events: [] } as never };},},
+            run: { id: rid, taskId: tid, runEpoch: ep, state: "completed", kind: "antigravity",
+            text: "收到。", sessionId: "acp-sess-1", events: [], permissions: [], nextSequence: 1 } };},},
               getSettings: () => ({
         model: { defaultProvider: "b6-api", defaultModel: "b6-model",
           thinkingLevel: "medium", mainBrain: mb() }, roles: {},
@@ -1226,6 +1252,9 @@ describe("B6: Async Wake Gate for ACP Main Brain", () => {
         updatedAt: Date.now(), accumulatedRunningMs: 0, originTopicId: "root",
           originConversationId: convId,};
       state.conversationToTicket[String(workerConv.id)] = ticketId;});
+    await hub.harness.commit(async tx => {
+      (await tx.doc(KuloStateDoc)).tickets[ticketId]!.relayOwnerKey = await workerRelayOwnerKey(tx, convId);
+    }, ctx);
 
     const hostActions = new HubHostActions({
       harness: hub.harness, envManager: hub.envManager, projects: hub.projects,
@@ -1378,6 +1407,13 @@ async function createMbFx(opts: {
   vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(
     async (_envId: string, r: ExternalAgentRequest,
       sig?: AbortSignal): Promise<ExternalAgentResponse> => {
+      if (r.operation === "probe" && r.binding.kind === "antigravity") return {
+        type: "detection", detection: {
+          kind: "antigravity", installed: true, authenticated: true, executable: process.execPath,
+          capabilities: { models: true, permissions: true, collaboration: true, resume: true, cancel: true, terminalEvidence: "native" },
+          models: externalClients["antigravity:local"]!.models,
+        },
+      };
       if (r.operation === "run" && r.binding.kind !== "antigravity") {
         extRuns.set(r.requestId,
           { taskId: r.taskId, runEpoch: r.runEpoch, kind: r.binding.kind });
@@ -1502,9 +1538,10 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       v.messages.filter((m) => m.role === "assistant").length >= 2);
     eq(strV.live.activeTools, []);
     await f.waitR("saved-and-dispatched");
+    expect(mcpTxt(retainR)).toContain("pending_review");
     eq([mcpTxt(retainR).includes("builtin"), mcpTxt(recallR).includes("hotpot-wed"),
       (badAttR?.result as { isError?: boolean })?.isError,
-        mcpTxt(dispR).includes("ticket"), ], [true, true, true, true]);
+        mcpTxt(dispR).includes("ticket"), ], [true, false, true, true]);
     mo(Object.values((await f.st())?.tickets ?? {})[0],
       { originConversationId: 1, goal: expect.stringContaining("check-local-log") });
 
@@ -1588,14 +1625,14 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       const conv = await origConv(id, c);
       if (!conv)
         return conv;
-      const origSub = conv.submit.bind(conv);
-      vi.spyOn(conv, "submit").mockImplementation(((first: unknown, second?: unknown) => {
-        const d = (second && typeof second === "object" &&
-          "type" in second ? second : first) as {
-          type?: string; entry?: { kind?: string } };
-        if (d?.type === "write" &&
-          d.entry?.kind === AssistantEntry.kind) return ((commitRejects += 1), Promise.reject(new Error("simulated commit storage failure")));
-        return origSub(first as never, second as never);}) as never);
+      const originalAdmit = conv.admit.bind(conv);
+      vi.spyOn(conv, "admit").mockImplementation(async (tx, data) => {
+        if (data.type === "write" && data.entry?.kind === AssistantEntry.kind) {
+          commitRejects++;
+          throw new Error("simulated commit storage failure");
+        }
+        return originalAdmit(tx, data);
+      });
       return conv;});
     await f.send("commit-err");
     const commitFail = await f.waitV((v) => !v.live.busy && commitRejects > 0 &&
@@ -1700,10 +1737,15 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     is(f.api(), 2);
 
     await enableMb(f.hub);
+    const configured = f.hub.getSettingsView().blocks.model.value.mainBrain!;
+    await f.hub.patchTopic("root", {
+      assistant: { mainBrain: { ...configured, clientId: "antigravity:local" }, defaultModel: "", thinkingLevel: configured.thinkingLevel },
+      expectedConversationId: 1, expectedAssistantRevision: 0,
+    }, ctx);
     await f.ask("recap?", "code-polaris-seen", { source: IPH });
     is(f.api(), 2);
-    expect(f.p(0)).toMatch(/\[用户\] \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: Macbook \(device-mbp\)\] api-turn: polaris/);
-    hasAll(f.p(0), ["<kulo_conversation_sync>", "got-polaris", "发消息设备: iPhone (device-iphone)",
+    expect(f.p(0)).toMatch(/\[用户\] \[\d{4}-\d{2}-\d{2} \d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), [+-]\d{2}:\d{2}\) \| Macbook\] api-turn: polaris/);
+    hasAll(f.p(0), ["<kulo_conversation_sync>", "got-polaris", "| iPhone]",
       "review-meeting-10am", `id=${voice.id}`]);
 
     await f.send("turn-1");
@@ -1749,7 +1791,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     const afterVoice = await f.ask("", "heard-voice",
       { attachments: [voice], source: IPH });
     hasAll(f.p(0),
-      ["发消息设备: iPhone (device-iphone)", "<kulo_attachments>", `id=${voice.id}`,
+      ["| iPhone]", "<kulo_attachments>", `id=${voice.id}`,
       "[语音消息]", "<audio_transcript", "voice-ctx-check"]);
     noSub(f.p(0), ["(请查看附件)", f.hub.uploads.dir]);
 
@@ -1815,16 +1857,14 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     const [u1Id, u2Id] = [view.messages[0]!.id, view.messages[1]!.id];
     eq([origTurns.length, origTurns[0]?.inputEntryIds], [1, expect.arrayContaining([u1Id, u2Id])]);
     expect((await f.mbSession(view.conversationId))?.syncedThroughEntryId).toBeGreaterThanOrEqual(u2Id);
-    eq([TS_RE.test(f.p(0)), f.p(0).includes("发消息设备: Macbook (device-macbook)"),
+    eq([TS_RE.test(f.p(0)), f.p(0).includes("| Macbook]"),
       TS_RE.test(f.p(1))], [true, true, true]);
 
     await f.ask("q-cache", "turn3-ok", { source: IPH });
     const cacheP = f.acp.seenPrompts.find((p) => p.includes("q-cache"))!;
-    const stripLiving = (s: string | undefined) =>
-      (s ?? "").replace(/\n\n# Living Summary\n[\s\S]*?(?=\n\nAvailable Kulo Skills:|$)/, "");
     const [a0, a1] = f.acp.seenSystemPromptAppends;
-    eq([TS_RE.test(cacheP), cacheP.includes("发消息设备: iPhone (device-iphone)"), cacheP.includes("steer-1+1"),
-        Boolean(a0 && a1 && stripLiving(a0) === stripLiving(a1)), f.api(),
+    eq([TS_RE.test(cacheP), cacheP.includes("| iPhone]"), cacheP.includes("steer-1+1"),
+        Boolean(a0 && a1 && a0 === a1), f.api(),
     ], [true, true, false, true, 0]);
 
     const [race1, race1Started] = [def(), def()];
@@ -1910,14 +1950,20 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       externalClients: clients });
     eq([appA === appB, appA.includes("- 当前本地时间："), appA.includes("- 当前发消息设备："),
       appA.includes("undefined")], [true, false, false, false]);
-    hasAll(appA, ["- Codex (id=codex:device-mbp, kind=codex, env=device-mbp)",
-        "- Antigravity (id=antigravity:device-mbp, kind=antigravity, env=device-mbp)",
-      "- My Custom ACP (id=acp:device-mbp:custom, kind=acp, env=device-mbp)",
-        "- my-acp-ref (id=acp:device-mbp:ref, kind=acp, env=device-mbp)",]);
+    hasAll(appA, ["- 其他客户端（agent=<id>）：Codex(id=codex:device-mbp, codex@device-mbp)",
+      "Antigravity(id=antigravity:device-mbp, antigravity@device-mbp)",
+      "My Custom ACP(id=acp:device-mbp:custom, acp@device-mbp)",
+      "my-acp-ref(id=acp:device-mbp:ref, acp@device-mbp)",
+      'kulo_tasks(action="environment")']);
     expect(formatMainBrainUserPrompt("check-desk",
       { receivedAt: Date.UTC(2026, 11, 4, 16, 56, 11), sourceDeviceId: "device-mbp",
         envs })).toMatch(
-      /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: Macbook \(device-mbp\)\]\ncheck-desk$/,
+      /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), [+-]\d{2}:\d{2}\) \| Macbook\]\ncheck-desk$/,
+    );
+    expect(formatMainBrainUserPrompt("id-fallback",
+      { receivedAt: Date.UTC(2026, 11, 4, 16, 56, 11), sourceDeviceId: "device-unknown",
+        envs })).toMatch(
+      /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), [+-]\d{2}:\d{2}\) \| device-unknown\]\nid-fallback$/,
     );
 
     const longWhen = "Use this specialist agent whenever you need deep repository-wide refactoring, multi-file migrations, or automated test diagnostics across monorepo packages.";
@@ -1935,18 +1981,15 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
         text: "Always stay calm; never leak sk-identitysecret1234567890." }],
       redact: (text) => text.replace(/custom-vault-secret/g, "[REDACTED]"),});
     hasAll(enPrompt, ["# Dynamic Runtime Context (Kulo Main Brain)", "Default to English", "server restart",
-      "workspace=/Users/owner/work/kulo-monorepo", ", read-only) — when: ", "Scout (id=scout,",]);
+      "Kulo Monorepo(proj-moco@device-mbp)", ", read-only)", "Scout (id=scout,", 'kulo_tasks(action="environment")']);
     eq([enPrompt.includes("侦察"), enPrompt.includes("sk-identitysecret1234567890"),
       enPrompt.length < 32_000], [false, false, true]);
-    const enWhen = enPrompt.split("\n").find((l) => l.includes("Codex Worker"))!.split(" — when: ")[1]!;
-    eq([Array.from(enWhen).length <= 80, enWhen.endsWith("…")], [true, true]);
 
     const zhPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh",
       projects, roles });
-    hasAll(zhPrompt, ["# 动态运行上下文（Kulo 主脑）", "默认使用中文回复", "workspace=/Users/owner/work/kulo-monorepo",
-      "，只读) — 适用："]);
-    const zhWhen = zhPrompt.split("\n").find((l) => l.includes("Codex Worker"))!.split(" — 适用：")[1]!;
-    eq([Array.from(zhWhen).length <= 80, zhPrompt.length < 32_000], [true, true]);});
+    hasAll(zhPrompt, ["# 动态运行上下文（Kulo 主脑）", "默认使用中文回复", "Kulo Monorepo(proj-moco@device-mbp)",
+      ", 只读)", 'kulo_tasks(action="environment")']);
+    eq([zhPrompt.length < 32_000], [true]);});
 
   it("wakes ACP main brain on retried/completed worker relay with 0 paid API calls and respects pausedChats", async () => {
     const relayPrompts: string[] = [];
@@ -1960,7 +2003,8 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
             turn.finish("end_turn");
             return;
           }
-          turn.emitText(turn.promptText.includes("log-ok") ? "后台巡检已完成：log-ok" : "后台任务失败已同步");
+          const relayBody = turn.promptText.slice(turn.promptText.lastIndexOf("[KULO_WORKER_RELAY]"));
+          turn.emitText(relayBody.includes("log-ok") ? "后台巡检已完成：log-ok" : "后台任务失败已同步");
         } else {
           turn.emitText("收到");
         }
@@ -1982,6 +2026,11 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       const live = st.tickets[ticket.id]!;
       live.status = "failed";
       live.latestReport = { state: "failed", summary: "no credits", at: Date.now() };
+    });
+    await rejC(f.hub.retryTicket(ticket.id, ctx, "cmd-acp-retry-stale"), "ticket_scope_denied", 403);
+    await editDoc(f.hub, KuloStateDoc, (st) => {
+      const live = st.tickets[ticket.id]!;
+      live.finalRelay!.key = workerRelayKey(live);
     });
     failRelayOnce = true;
     await f.hub.retryTicket(ticket.id, ctx, "cmd-acp-retry-1");
@@ -2055,6 +2104,12 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     let respondedWhenCardTurnStarted = -1;
     const f = await createMbFx({
       onAcpTurn: async (turn) => {
+        // A fresh session can carry older user requests in its history.
+        if (turn.promptText.includes("升级后刷新测试")) {
+          turn.emitText("新的会话已启动");
+          turn.finish("end_turn");
+          return;
+        }
         if (turn.promptText.includes("kulo.ui.action")) {
           respondedWhenCardTurnStarted = responded.length;
         }
@@ -2197,7 +2252,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       const cur = doc.sessions[String(topic.conversationId)];
       if (cur) doc.sessions[String(topic.conversationId)] = { clientId: cur.clientId, envId: cur.envId, sessionId: "stale-v1-session", syncedThroughEntryId: cur.syncedThroughEntryId };
     }, ctx);
-    await f.ask("升级后刷新测试", "好的", { topicId: topic.id });
+    await f.ask("升级后刷新测试", "新的会话已启动", { topicId: topic.id });
     const bindAfter = await f.mbSession(topic.conversationId);
     expect(bindAfter?.sessionId && bindAfter.sessionId !== "stale-v1-session").toBe(true);
     is(bindAfter?.toolSurfaceVersion, MAIN_BRAIN_TOOL_SURFACE_VERSION);

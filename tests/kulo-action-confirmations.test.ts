@@ -103,7 +103,7 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     expect(cfp).not.toBe(customizationValidateFingerprint("custom-1", 2, [APP, "packages/web/src/evil.ts"]));
   });
 
-  it("merges sensitive staged changes directly by default and escalates on ask_user", async () => {
+  it("requires explicit confirmation for sensitive staged changes with or without ask_user", async () => {
     const pDir = useTempDir("kulo-cfm-p-");
     writeFile(path.join(pDir, "README.md"), "# D\n");
     let mode: "direct" | "ask_user" = "direct";
@@ -138,6 +138,7 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
         writeFile(path.join(stagedDir, rel), content);
         stagedByTask.set(x.req.taskId, { rel, content });
         x.setStagedDiff({
+            digest: "a".repeat(64),
           hasChanges: true, added: [rel], modified: [], deleted: [], conflictFiles: [],
           sensitivePaths: [rel], unifiedPreview: `+ ${content}`, truncated: false,
         }, stagedDir);
@@ -152,15 +153,18 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     });
     pid = (await h.projects.create({ commandId: "p-cfm", name: "Cfm", deviceId: "local", workspaceDir: pDir })).id;
     await h.sendUserMessage("ci");
-    await waitFor(() => fs.existsSync(path.join(pDir, `${WF}/ci.yml`)), 12_000);
-    eq(await rootCards(h), []);
+    await waitFor(() => lastApply.includes(AWAIT), 12_000);
+    eq(fs.existsSync(path.join(pDir, `${WF}/ci.yml`)), false);
+    const directCard = (await rootCards(h))[0]!;
+    eq((await clickCard(h, directCard.cardId, "允许", "cfm-direct")).res.status, "submitted");
+    eq(fs.readFileSync(path.join(pDir, `${WF}/ci.yml`), "utf8"), "name: DirectCI\n");
     mode = "ask_user";
     lastApply = "";
     await h.sendUserMessage("release");
     await waitFor(() => lastApply.includes(AWAIT), 12_000);
     const relPath = path.join(pDir, `${WF}/release.yml`);
     eq(fs.existsSync(relPath), false);
-    const card = (await rootCards(h))[0]!;
+    const card = (await rootCards(h)).find(c => c.status === "ready" && c.cardId !== directCard.cardId)!;
     eq((await clickCard(h, card.cardId, "允许", "cfm-sens")).res.status, "submitted");
     eq(fs.readFileSync(relPath, "utf8"), "name: ReleaseCI\n");
   });
@@ -315,6 +319,7 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
           const stagedDir = useTempDir("kulo-p04-stg-");
           writeFile(path.join(stagedDir, `${WF}/p04.yml`), "name: P04\n");
           x.setStagedDiff({
+            digest: "a".repeat(64),
             hasChanges: true, added: [`${WF}/p04.yml`], modified: [], deleted: [], conflictFiles: [],
             sensitivePaths: [`${WF}/p04.yml`], unifiedPreview: "+ name: P04\n", truncated: false,
           }, stagedDir);

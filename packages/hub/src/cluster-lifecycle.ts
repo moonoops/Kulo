@@ -13,6 +13,7 @@ import { AppleHealthStore } from "./connectors/apple-health-store.js";
 
 const DEVS_FILE = "devices.json";
 const KULO_DB = "kulo.sqlite";
+const STALE_REPLICA = "备用副本已过期，请重新同步后再切换为主机。";
 const PRESERVED_LOCAL = new Set([
   ".secure", "managed-hindsight", "memory-llm-bridge.json", "voice", "cache", "runtime-token",
   "device-id", "workspace", "extensions", ".kulo-hub.lock", ...E.KULO_RUNTIME_INSTANCE_FILES, ...E.HUB_STATE_LOCK_FILES,
@@ -146,6 +147,7 @@ export async function applyReplicaForPromotion(
   const repDir = join(standbyDir, "replica"), jRep = (...p: string[]) => join(repDir, ...p), jHub = (...p: string[]) => join(hubStateDir, ...p);
   const rep = S.readReplicaState(repDir);
   if (!rep) fail("本地备用同步数据尚未就绪，无法提升为主机。");
+  if (!S.isNonNegInt(targetEpoch) || !S.isNonNegInt(rep.epoch) || targetEpoch <= rep.epoch) fail(STALE_REPLICA);
   if (!fs.existsSync(jRep(KULO_DB))) fail("备用副本缺少核心数据库，无法提升为主机。");
   S.verifyStagedHealthMeta(repDir, rep.healthMeta);
   for (const db of S.CLUSTER_SYNC_SQLITE_DBS) { const f = jRep(db); if (fs.existsSync(f)) S.verifySqliteQuickCheck(f, "数据库完整性校验失败："); }
@@ -156,6 +158,17 @@ export async function applyReplicaForPromotion(
 
   const savedMem = E.readClusterMembership(clusterMembershipPath);
   const existMem = savedMem?.hubId === hubId && savedMem.nodeId === nodeId ? savedMem : undefined;
+  const hubDevs = readDevs(jHub(DEVS_FILE));
+  const knownEpoch = Math.max(existMem?.epoch ?? 0, hubDevs?.hubId === hubId ? hubDevs.clusterEpoch ?? 0 : 0);
+  // A higher target cannot legitimize an old replica. Only a matching interrupted transition may resume copying.
+  const log = targetEpoch === knownEpoch ? readSafe<TransitionLog>(clusterTransitionPath) : null;
+  const applied = targetEpoch === knownEpoch && hubDevs?.hubId === hubId &&
+    hubDevs.primaryNodeId === nodeId && hubDevs.clusterEpoch === targetEpoch;
+  const resuming = applied && log?.version === 1 && log.action === "promote" && log.stage === "finalizing" &&
+    log.nodeId === nodeId && log.hubId === hubId && log.targetEpoch === targetEpoch && log.reason === reason;
+  const completed = applied && existMem?.myRole === "primary" && existMem.epoch === targetEpoch &&
+    fs.existsSync(jHub(KULO_DB)) && !fs.existsSync(peerConfigPath);
+  if (targetEpoch < knownEpoch || (rep.epoch < knownEpoch && !completed && !resuming)) fail(STALE_REPLICA);
   const existHubs = new Map((existMem?.hubs ?? []).map((h) => [h.nodeId, h]));
   const repSelf = repDevs.devices.find((d) => d.id === nodeId && d.pairedAt);
   const peer = repSelf?.publicAccess ? null : E.readPeerConfig(peerConfigPath);
@@ -165,9 +178,15 @@ export async function applyReplicaForPromotion(
     version: 1 as const, action: "promote" as const, hubId, nodeId, targetEpoch, reason, stage: s, startedAt: Date.now(), primaryIdentityPublicKey: o.primaryIdentityPublicKey,
   }));
 
-  const hubDevs = readDevs(jHub(DEVS_FILE));
   const foreign = Boolean((hubDevs && hubDevs.hubId !== hubId) || (!hubDevs && fs.existsSync(jHub(KULO_DB))));
   const hp = await resolveHealthPause(paths, hubId, foreign, hubDevs?.hubId === hubId, rep.healthMeta, o);
+  const preserveHealthPause = () => {
+    if (hp.pause) writeJson(hp.pauseFile, compact({ reason: "failover_health_clear_floor_unverified", hubId, unverified: hp.unknown ? true : undefined }));
+  };
+  if (completed) {
+    preserveHealthPause();
+    return { hubId, epoch: targetEpoch };
+  }
 
   stage("archiving");
   S.mkdir700(hubStateDir);
@@ -187,18 +206,23 @@ export async function applyReplicaForPromotion(
   const restoredPin = T.syncTlsIdentityFromVaultToHub(dataDir, hubId, hubStateDir, pubPin)
     ?? (hubDevs?.hubId === hubId ? T.syncTlsIdentityToVault(hubStateDir, dataDir, hubId, pubPin) : undefined);
   if (pubPin && !restoredPin) fail("找不到备用主机已公布的 TLS 身份，无法升为主机。");
-  if (hp.pause) writeJson(hp.pauseFile, compact({ reason: "failover_health_clear_floor_unverified", hubId, unverified: hp.unknown ? true : undefined }));
+  preserveHealthPause();
+  // Forced promotion has no acknowledgement of the former primary's last
+  // revocation. Even a consistent local database pair can predate a forget.
+  // Persist the fence before copying any resumable state. A coordinated
+  // handover already flushed the primary behind its write barrier.
+  const memPause = jHub(S.BUILTIN_MEMORY_FAILOVER_PAUSE_FILE);
+  if (reason === "failover" || !memCheck.ok) writeJson(memPause, { reason: memCheck.reason ?? "memory_consent_unverified", hubId });
   S.clearStalePromotionFiles(hubStateDir);
   S.rmf(jHub("health.sqlite-journal"));
   for (const d of ["identity", "skills", "connection-runtime"]) S.rmrf(jHub(d));
   copyTree(repDir, hubStateDir, new Set([
     "replica-state.json", "connection-vault.json", "vault-envelope.enc", ".connection-vault.lock",
-    "health.sqlite-journal", HEALTH_FAILOVER_PAUSE_FILE, DEVS_FILE, "uploads", "mobile-connect", "tls-identities",
+    "health.sqlite-journal", HEALTH_FAILOVER_PAUSE_FILE, S.BUILTIN_MEMORY_FAILOVER_PAUSE_FILE, DEVS_FILE, "uploads", "mobile-connect", "tls-identities",
     ...S.CLUSTER_SYNC_SQLITE_WAL_SHM, ...(hp.pause ? ["health.sqlite"] : []),
   ]));
   if (!hp.pause) S.rmf(hp.pauseFile);
-  const memPause = jHub(S.BUILTIN_MEMORY_FAILOVER_PAUSE_FILE);
-  if (!memCheck.ok) fs.writeFileSync(memPause, `${memCheck.reason ?? "unverified"}\n`, { mode: 0o600 }); else S.rmf(memPause);
+  if (reason === "handover" && memCheck.ok) S.rmf(memPause);
   normalizeIdentityBackups(jHub("identity"));
   S.enforceConnectionRuntimePermissions(hubStateDir);
   copyTree(jRep("uploads"), jHub("uploads"));
@@ -419,6 +443,11 @@ export function createStandbyHostBridge(o: CreateStandbyHostBridgeOptions): E.St
   const ensureKeys = async () => (keys ??= await S.ensureLocalClusterKeys({ dataDir, hubStateDir, standbyDir, keyStore: o.keyStore }));
   const repDevs = () => readDevs(join(repDir, DEVS_FILE));
   const activeDev = (id: string, sb = false) => { const d = repDevs(); return d && !d.revokedIds?.includes(id) ? d.devices.find((x) => x.id === id && x.pairedAt && (!sb || x.standby)) : undefined; };
+  const canPromote = () => {
+    const s = S.readReplicaState(repDir);
+    return Boolean(s && (!cfg || (s.hubId === cfg.hubId && s.primaryNodeId === cfg.primaryNodeId && s.epoch === cfg.epoch))
+      && fs.existsSync(join(repDir, KULO_DB)));
+  };
 
   return {
     ensureStandbyMobileIdentity: (hubId) => T.ensureStandbyTlsIdentity(dataDir, hubId, { hubStateDir }),
@@ -457,12 +486,16 @@ export function createStandbyHostBridge(o: CreateStandbyHostBridgeOptions): E.St
       const s = S.readReplicaState(repDir);
       return s ? compact({ state: (s.pendingVaultEnvelope ? "error" : "synced") as P.ClusterSyncStatus["state"], syncedGeneration: s.generation, syncedAt: s.syncedAt, vaultPending: s.pendingVaultEnvelope ? true : undefined }) : { state: "pending", syncedGeneration: 0 };
     },
-    canPromote() { const s = S.readReplicaState(repDir); return Boolean(s && (!cfg || s.hubId === cfg.hubId) && fs.existsSync(join(repDir, KULO_DB))); },
+    canPromote,
     resolveClusterClientSecret: (id) => activeDev(id)?.clientToken,
     resolveClusterSyncSecret: (id) => activeDev(id, true)?.syncToken,
     isRevokedDevice: (id) => Boolean(repDevs()?.revokedIds?.includes(id)),
     async preparePromotion(i) {
-      if (rep) { await rep.stop(); rep = null; }
+      if (!canPromote()) fail(STALE_REPLICA);
+      if (rep) {
+        await rep.stop(); rep = null;
+        if (!canPromote()) fail(STALE_REPLICA);
+      }
       await applyReplicaForPromotion(paths, { nodeId: cfg?.nodeId ?? E.readOrCreateNodeIdentity(paths.nodeIdentityPath), targetEpoch: i.targetEpoch, reason: i.reason, primaryIdentityPublicKey: cfg?.primaryIdentityPublicKey, keyStore: o.keyStore });
     },
     readConflictNotice: () => readConflictBackupNotice(paths),

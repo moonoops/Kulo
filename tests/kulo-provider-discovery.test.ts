@@ -255,7 +255,16 @@ describe("Live provider discovery, proxy transport, and pagination guards", () =
       return { data: [] };
     });
     const src = await createMockHttpServer(() => ({ status: 302, headers: { Location: `${dst.origin}/models` } }));
-    eq([(await d({ api: ANT, baseUrl: src.origin, apiKey: "rk" })).ok, hits], [false, 0]);
+    const rRedir = await d({ api: ANT, baseUrl: src.origin, apiKey: "rk" });
+    eq([rRedir.ok, hits], [false, 0]);
+    expect(rRedir.error).toContain("重定向");
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("dns"), { code: "ENOTFOUND" }),
+    })));
+    const dnsErr = await oai("k");
+    eq(dnsErr.ok, false);
+    expect(dnsErr.error).toContain("ENOTFOUND");
   });
 });
 

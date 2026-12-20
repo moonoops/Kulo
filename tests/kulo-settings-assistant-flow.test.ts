@@ -11,9 +11,10 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import * as P from "@kulo/protocol";
 import { KuloHub, startKuloHubServer } from "@kulo/hub";
 import { KuloIdentityFiles } from "../packages/hub/src/identity-files.js";
-import { KuloPersonality, PersonalityDoc, nextRelationshipRun } from "../packages/hub/src/personality.js";
+import { KuloPersonality, PersonalityDoc } from "../packages/hub/src/personality.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
 import {
   collectContextTools, contentText, createHubFixture, reportTurn, seedKuloTicket, sendAndWait,
@@ -24,7 +25,7 @@ import { connectWsClient } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { routeSettingsTitleRequests } from "./helpers/settings-title-provider.js";
 import {
-  autoCleanup, createDeferred as deferred, createGate, registerCleanup, stubEnv,
+  autoCleanup, createDeferred as deferred, registerCleanup, stubEnv,
   TINY_PNG as PNG, useTempDir, waitFor, writeFile,
 } from "./helpers/temp-env.js";
 
@@ -65,6 +66,18 @@ const setBlk = async (h: KuloHub, blk: "model" | "executor", patch: Rec) => {
   const b = h.getSettingsView().blocks[blk];
   await h.updateSettingsBlock(blk, b.revision, { ...b.value, ...patch });
 };
+const directClientId = "antigravity:local";
+const directBrain: P.MainBrainConfig = { clientId: directClientId, provider: "acp:antigravity", modelId: "neon", thinkingLevel: "medium" };
+async function selectDirectApp(hub: KuloHub) {
+  await hub.harness.commit(async (tx) => {
+    const doc = await tx.doc(KuloSettingsDoc);
+    doc.externalClients = { [directClientId]: {
+      id: directClientId, kind: "antigravity", envId: "local", verifiedAt: 1, updatedAt: 1,
+      models: [{ id: "neon", name: "Neon", efforts: ["medium"], isDefault: true }],
+    } };
+  }, BG);
+  await setBlk(hub, "model", { mainBrain: directBrain });
+}
 
 beforeEach(() => {
   const exists = fs.existsSync;
@@ -138,6 +151,76 @@ const settledText = (hub: KuloHub, sub: string) => settled(hub, (s) => s.message
 const until = (check: () => boolean | Promise<boolean>) => waitFor(check, { timeoutMs: 8_000, intervalMs: 20 });
 
 describe("settings assistant protocol flow, attachments, sessions, dispatch, and multi-device routing", () => {
+  it("keeps settings forms and connection removal usable with just a direct chat app", async () => {
+    const f = makeFixture({ enableLocalEnv: false, defaultProvider: "", defaultModel: "" });
+    const assistant = vi.fn(() => txt("settings-only"));
+    f.provider.setResponses([assistant]);
+    const hub = await openHub(f.init);
+    await selectDirectApp(hub);
+    const cl = await openClient(hub);
+    await cl.sa("subscribe", { context: ctx, requestId: "settings-direct" });
+    await setBlk(hub, "executor", { maxConcurrentWorkers: 3 });
+    is(exVal(hub).maxConcurrentWorkers, 3);
+    cl.send({
+      type: "settings.assistant.send", context: ctx, requestId: "old-client", content: "保留我的设置草稿", expectedTopicId: null,
+      attachments: [{ id: "absent", kind: "file", name: "draft.txt", size: 1, mimeType: "text/plain", url: "/api/uploads/absent" }],
+    });
+    mo(await cl.wait("hub.error", (m) => m.requestId === "old-client"), { code: "settings_form_required" });
+    mo(await snap(hub), { topicId: null, messages: [], conversations: [], actions: [] });
+    mo(modBlk(hub).value, { mainBrain: directBrain, defaultModel: "" });
+    expect(assistant).not.toHaveBeenCalled();
+    const revision = hub.getSettingsView().blocks.roles.revision;
+    await rej(hub.removeExternalClient(directClientId, revision + 1), { status: 409 });
+    expect(hub.getSettingsView().externalClients?.[directClientId]).toBeDefined();
+    await hub.removeExternalClient(directClientId, revision);
+    expect(hub.getSettingsView().externalClients?.[directClientId]).toBeUndefined();
+    is(modBlk(hub).value.defaultModel, "");
+    expect(assistant).not.toHaveBeenCalled();
+  });
+
+  it("keeps the configured settings assistant separate from direct chat and preserves undo after the model is cleared", async () => {
+    const f = makeFixture({ enableLocalEnv: false });
+    f.provider.setResponses([(c) => {
+      has(toolNames(c), "kulo_settings_update");
+      return updW(3);
+    }, () => txt("settings-only")]);
+    const hub = await openHub(f.init);
+    await selectDirectApp(hub);
+    await hub.settingsAssistant.send("设置并发", ctx, "sent");
+    const before = await settledText(hub, "settings-only");
+    const action = before.actions.find((a) => a.canUndo)!;
+    is(exVal(hub).maxConcurrentWorkers, 3);
+    await setBlk(hub, "model", { defaultProvider: "", defaultModel: "" });
+    await hub.settingsAssistant.send("设置并发", ctx, "sent");
+    await rej(hub.settingsAssistant.send("新草稿", ctx, "not-sent"), { code: "settings_form_required" });
+    await hub.settingsAssistant.decide(action.id, "undo", ctx.clientId);
+    is(exVal(hub).maxConcurrentWorkers, 2);
+    eq((await snap(hub)).topicId, before.topicId);
+    mo(modBlk(hub).value, { mainBrain: directBrain, defaultModel: "" });
+  });
+
+  it("only replaces a direct chat app after choosing an API model explicitly", async () => {
+    const hub = await openHub(makeFixture({ enableLocalEnv: false, defaultProvider: "", defaultModel: "" }).init);
+    await selectDirectApp(hub);
+    const mc = hub.modelConfiguration;
+    const clientId = ctx.clientId;
+    const draft = await mc.prepare({ clientId, name: "Local", api: "openai-completions", baseUrl: "http://127.0.0.1:9/v1" });
+    const save = async (d: P.ModelConfigurationDraft, commandId: string, defaultModelId?: string) => {
+      const updated = await mc.updateDraft({
+        clientId, draftId: d.id, expectedRevision: d.revision, selectedModelIds: ["local-chat"], defaultModelId,
+        provider: { ...d.provider, authMode: "none", models: [{ id: "local-chat" }] },
+      });
+      return mc.save({ clientId, draftId: updated.id, expectedRevision: updated.revision, commandId });
+    };
+    const first = await save(draft, "keep-direct");
+    is(first.defaultModelId, undefined);
+    mo(modBlk(hub).value, { mainBrain: directBrain, defaultModel: "" });
+    const edit = await mc.prepare({ clientId, providerId: first.providerId });
+    await save(edit, "switch-to-api", "local-chat");
+    mo(modBlk(hub).value, { defaultProvider: first.providerId, defaultModel: "local-chat" });
+    is(modBlk(hub).value.mainBrain, undefined);
+  });
+
   it("handles attachments, audio references, retries, and malformed/unauthorized rejections", async () => {
     const { provider, init } = makeFixture();
     const got: unknown[] = [];
@@ -930,70 +1013,28 @@ describe("settings session titles & appearance customization", () => {
   });
 });
 
-const [DAY, RETRY] = [86_400_000, 15 * 60_000];
 const [ID_F, REL_F, REL_H, PROP_TOOL] = ["identity-agreement.md", "relationship.md", "# 协作关系\n", "kulo_identity_propose"] as const;
 const REL_API = `/api/identity/file?file=${REL_F}`;
 const rs = (s: P.PersonalitySnapshot) => s.relationshipStatus;
 const writeAsst = async (hub: KuloHub, msg: AssistantMessage) =>
   (await hub.rootConversation.submit({ type: "write", entry: { kind: AssistantEntry.kind, model: [msg] } }, BG)).wait(BG);
 
-type ReviewResult = { content: string | null; summary?: string; defer?: boolean };
-
-async function unitFx(opts: {
-  dir?: string; dbPath?: string; now?: number; content?: string; due?: boolean; noCollect?: boolean;
-  canReview?: () => Promise<boolean>; review?: (i: { current: string; updates: string; signal: AbortSignal }) => Promise<ReviewResult>;
-} = {}) {
+async function unitFx(opts: { dir?: string; dbPath?: string } = {}) {
   const dir = opts.dir ?? useTempDir("kulo-pers-");
   const storage = opts.dbPath ? await openNodeSqliteStorage(opts.dbPath) : new MemoryStorage();
   const harness = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, BG);
   const closeHarness = autoCleanup(() => harness.close(BG));
   const files = new KuloIdentityFiles(() => ({ directory: dir, directoryRevision: 1 }));
-  let [now, input, reviews] = [opts.now ?? Date.parse("2026-11-16T00:00:00Z"), opts.content ?? "用户明确说明：希望称呼为阿卡。", 0];
-  const cursors: number[] = [];
-  const make = () => {
-    const p = new KuloPersonality({
-      harness, identityFiles: files, now: () => now, canReviewRelationship: opts.canReview,
-      collectRelationshipInput: async (since) => {
-        if (opts.noCollect) {
-          throw new Error("no collect");
-        }
-        cursors.push(since);
-        return { cursor: now, content: input };
-      },
-      reviewRelationship: async (req) => (++reviews, opts.review?.(req) ?? { content: `${REL_H}称呼：阿卡。`, summary: "更新" }),
-    });
-    registerCleanup(() => p.close());
-    return p;
-  };
-  const p = make();
+  const p = new KuloPersonality({ harness, identityFiles: files });
+  registerCleanup(() => p.close());
   const enable = async (over?: Partial<P.PersonalitySettings["relationshipUpdate"]>) => {
     const s = await p.snapshot();
     return p.updateSettings(s.revision, { ...s.settings, relationshipUpdate: { ...s.settings.relationshipUpdate, enabled: true, ...over } });
   };
   const [doc, rel] = [() => harness.snapshot(PersonalityDoc, BG), () => files.read(REL_F)];
-  const chk = async () => rs(await p.checkRelationship());
-  const saveId = (expected: string, content: string, summary = "s") =>
+  const saveId = (expected: P.IdentityVersion, content: string, summary = "s") =>
     files.save({ file: ID_F, expected, content, summary, dualSignConfirmed: true });
-  const patchDoc = (fn: (st: PersonalityDoc) => void) => harness.commit(async (tx) => fn(await tx.doc(PersonalityDoc)), BG);
-  const setPending = async (id: string, rev: number, content = `${REL_H}恢复。`, bump = false) => {
-    const expected = (await rel()).version;
-    await patchDoc((st) => {
-      if (bump) {
-        st.revision++;
-      }
-      st.pendingUpdate = { id, expected, content, summary: "恢复", cursor: now, checkedAt: now, settingsRevision: rev };
-    });
-    return expected;
-  };
-  let enabled: P.PersonalitySnapshot | undefined;
-  if (opts.due) {
-    enabled = await enable();
-    now = rs(enabled).nextRunAt!;
-  }
-  return {
-    p, files, harness, dir, enable, make, cursors, doc, rel, chk, saveId, patchDoc, setPending, enabled, closeHarness,
-    reviews: () => reviews, now: () => now, setNow: (v: number) => (now = v), setInput: (v: string) => (input = v),
-  };
+  return { p, files, harness, dir, enable, doc, rel, saveId, closeHarness };
 }
 
 async function httpFx(opts: {
@@ -1012,8 +1053,8 @@ async function httpFx(opts: {
 describe("KuloPersonality unit & durability", () => {
   it("validates files, presets, backups, concurrent proposal race & corrupt/oversized files", async () => {
     const f = await unitFx();
-    await f.chk();
-    is(f.reviews(), 0);
+    await f.p.start();
+    is(rs(await f.p.snapshot()).nextRunAt, null);
     await runSeq([1.5, 366], (d) => rejS(f.enable({ intervalDays: d }), 400));
     eq((await f.files.list()).files.map((e) => e.file), [ID_F, REL_F]);
     await runSeq(["identity.md", "principles.md", "focus.md"], (rm) => rejS(f.files.read(rm), 400));
@@ -1060,155 +1101,56 @@ describe("KuloPersonality unit & durability", () => {
     await rejS(f.files.saveRelationship({ content: "x".repeat(65_537), expected: (await f.rel()).version, summary: "big" }), 413);
   });
 
-  it("handles missed schedule, close/readiness/mid-review races, defer, empty/unchanged & errors", async () => {
-    const m = await unitFx({ due: true });
-    m.setNow(m.now() + 5 * DAY);
-    const res = await m.chk();
-    eq([res.lastResult, res.nextRunAt! > m.now(), (await m.rel()).content.includes("阿卡")], ["updated", true, true]);
-    const m2 = m.make();
-    eq(rs(await m2.snapshot()), res);
-    await m2.checkRelationship();
-    is(m.reviews(), 1);
-
-    const [cStart, cGate] = [deferred(), deferred<boolean>()];
-    const cl = await unitFx({ due: true, canReview: async () => (cStart.resolve(), cGate.promise) });
-    const clJob = cl.chk();
-    await cStart.promise;
-    const closing = cl.p.close();
-    cGate.resolve(true);
-    await closing;
-    const clSt = await clJob;
-    eq([clSt.lastCheckedAt, clSt.nextRunAt, cl.reviews()], [null, cl.now(), 0]);
-
-    let tries = 0;
-    const df = await unitFx({
-      due: true,
-      review: async () => (++tries === 1 ? { defer: true, content: null, summary: "稍后" } : { content: `${REL_H}完成。`, summary: "ok" }),
-    });
-    const post = await df.chk();
-    const due = df.now();
-    eq([post.nextRunAt, (await df.doc())?.sourceCursor, (await df.rel()).exists], [due + RETRY, 0, false]);
-    df.setNow(due + 14 * 60_000);
-    await df.chk();
-    is(df.reviews(), 1);
-    df.setNow(post.nextRunAt!);
-    eq([(await df.chk()).lastResult, df.cursors, (await df.doc())?.sourceCursor], ["updated", [0, 0], df.now()]);
-
-    await runSeq(["busy", "user-edit", "disable"] as const, async (kind) => {
-      let ready = true;
-      const [st, done] = [deferred(), deferred<ReviewResult>()];
-      const f = await unitFx({ due: true, canReview: async () => ready, review: async () => (st.resolve(), done.promise) });
-      const job = f.chk();
-      await st.promise;
-      if (kind === "busy") {
-        ready = false;
-      } else if (kind === "user-edit") {
-        await f.p.saveRelationship({ expected: (await f.rel()).version, content: "称呼小李。", summary: "u" });
-      } else {
-        const cur = f.enabled!;
-        await f.p.updateSettings(cur.revision, { ...cur.settings, relationshipUpdate: { ...cur.settings.relationshipUpdate, enabled: false } });
-      }
-      done.resolve({ content: "旧结论", summary: "s" });
-      const out = await job;
-      if (kind === "busy") {
-        eq([out.nextRunAt, (await f.rel()).exists, (await f.doc())?.pendingUpdate], [f.now() + RETRY, false, null]);
-      } else if (kind === "user-edit") {
-        eq([out.lastResult, out.lastError?.includes("用户已修改"), (await f.rel()).content.includes("小李"), (await f.doc())?.sourceCursor], ["skipped", true, true, 0]);
-      } else {
-        eq([(await f.rel()).exists, rs(await f.p.snapshot()).nextRunAt], [false, null]);
-      }
-    });
-
-    let rcReady = true;
-    const rc = await unitFx({ due: true, canReview: async () => rcReady });
-    const rcOrig = rc.files.read.bind(rc.files);
-    let reads = 0;
-    rc.files.read = async (file) => {
-      const cur = await rcOrig(file);
-      if (file === REL_F && ++reads === 2) {
-        rcReady = false;
-      }
-      return cur;
-    };
-    eq([(await rc.chk()).nextRunAt, (await rcOrig(REL_F)).exists, rc.reviews()], [rc.now() + RETRY, false, 1]);
-
-    const eu = await unitFx({ due: true, content: "", review: async () => ({ content: null }) });
-    const euVer = (await eu.rel()).version;
-    const emp = await eu.chk();
-    eq([emp.lastResult, eu.reviews()], ["skipped", 0]);
-    eu.setInput("无变化。");
-    eu.setNow(emp.nextRunAt!);
-    const unc = await eu.chk();
-    eq([unc.lastResult, unc.lastUpdatedAt, eu.reviews(), (await eu.rel()).version], ["unchanged", null, 1, euVer]);
-
-    const er = await unitFx({ due: true, review: () => Promise.reject(new Error("当前主模型不可用。")) });
-    mo(await er.chk(), { lastResult: "error", lastError: "当前主模型不可用。", nextRunAt: er.now() + DAY });
-    eq([(await er.rel()).exists, (await er.doc())?.sourceCursor], [false, 0]);
+  it("retires overdue legacy reviews and pending writes across a SQLite reopen without changing user files", async () => {
+    const dir = useTempDir("kulo-psql-"), dbPath = j(dir, "state.sqlite");
+    const first = await unitFx({ dir, dbPath });
+    const saved = await first.p.saveRelationship({ expected: (await first.rel()).version, content: "手动维护", summary: "手动" });
+    const savedBefore = await first.rel();
+    await first.harness.commit(async tx => {
+      const state = await tx.doc(PersonalityDoc);
+      Object.assign(state.settings.relationshipUpdate, { enabled: true, intervalDays: 2, time: "03:00", timeZone: "Asia/Shanghai" });
+      state.settings.recentWorkEnabled = false;
+      state.relationshipStatus.nextRunAt = 1;
+      state.pendingUpdate = { id: "legacy", expected: saved.version, content: "未经确认", summary: "恢复", cursor: 1, checkedAt: 1, settingsRevision: state.revision };
+    }, BG);
+    const revision = (await first.doc())!.revision;
+    await first.p.close();
+    await first.closeHarness();
+    const second = await unitFx({ dir, dbPath });
+    const collect = vi.spyOn(second.harness, "conversation");
+    await second.p.start();
+    const snapshot = await second.p.snapshot();
+    eq(snapshot.settings, { relationshipUpdate: { enabled: false, intervalDays: 2 }, recentWorkEnabled: false });
+    eq([snapshot.revision, rs(snapshot).nextRunAt, (await second.doc())?.pendingUpdate], [revision + 1, null, null]);
+    await second.p.start();
+    is((await second.p.snapshot()).revision, snapshot.revision);
+    await rejS(second.enable(), 400);
+    expect(collect).not.toHaveBeenCalled();
+    eq(await second.rel(), savedBefore);
   });
 
-  it("recovers pending decisions across SQLite reopen & migrates legacy fixed-clock schedules", async () => {
-    let ready = false;
-    const pr = await unitFx({ canReview: async () => ready });
-    await pr.setPending("fut", (await pr.enable()).revision);
-    const pr2 = pr.make();
-    await pr2.checkRelationship();
-    is((await pr.rel()).exists, false);
-    ready = true;
-    eq([rs(await pr2.checkRelationship()).lastResult, pr.reviews()], ["updated", 0]);
-
-    const pendFx = async (id: string, content?: string, bump = false) => {
-      const f = await unitFx({ due: true });
-      const ver = await f.setPending(id, f.enabled!.revision, content, bump);
-      return { f, ver };
-    };
-    const { f: tg } = await pendFx("tog");
-    const ch = await tg.p.updateSettings(tg.enabled!.revision, { ...tg.enabled!.settings, recentWorkEnabled: false });
-    eq([(await tg.doc())?.pendingUpdate, rs(ch).nextRunAt, rs(await tg.make().checkRelationship()).lastResult], [null, tg.now(), "updated"]);
-
-    const { f: sr } = await pendFx("stale", "过期", true);
-    await sr.chk();
-    eq([(await sr.doc())?.pendingUpdate, (await sr.chk()).lastResult], [null, "updated"]);
-
-    const { f: fc, ver } = await pendFx("pre", `${REL_H}已完成。`);
-    await fc.files.saveRelationship({ content: `${REL_H}已完成。`, expected: ver, summary: "w" });
-    const bVer = (await fc.rel()).version;
-    eq([(await fc.chk()).lastResult, fc.reviews(), (await fc.doc())?.pendingUpdate, (await fc.rel()).version], ["updated", 0, null, bVer]);
-
-    const sqlDir = useTempDir("kulo-psql-");
-    const [dbPath, idDir] = [j(sqlDir, "state.sqlite"), j(sqlDir, "id")];
-    fs.mkdirSync(idDir);
-    const f1 = await unitFx({ dir: idDir, dbPath, due: true });
-    await f1.setPending("sql", f1.enabled!.revision, `${REL_H}已完成主模型回顾。`);
-    const dueNow = f1.now();
-    await f1.p.close();
-    await f1.closeHarness();
-    const f2 = await unitFx({ dir: idDir, dbPath, now: dueNow, noCollect: true, review: () => Promise.reject(new Error("no review")) });
-    eq([(await f2.chk()).lastResult, (await f2.rel()).content.includes("已完成主模型回顾"), (await f2.doc())?.sourceCursor], ["updated", true, dueNow]);
-
-    const t0 = Date.parse("2026-03-07T12:34:56Z");
-    eq([nextRelationshipRun(t0, { enabled: true, intervalDays: 1 }), nextRelationshipRun(t0, { enabled: true, intervalDays: 3 })], [t0 + DAY, t0 + 3 * DAY]);
-
-    const lg = await unitFx();
-    const lgEn = await lg.enable();
-    const setLegacy = (nextRunAt: number, lastCheckedAt: number | null = null, time = "03:00") =>
-      lg.patchDoc((st) => {
-        Object.assign(st.settings.relationshipUpdate, { time, timeZone: "Asia/Shanghai" });
-        Object.assign(st.relationshipStatus, { lastCheckedAt, nextRunAt });
-      });
-    const chk = lg.now() - 4 * 3_600_000;
-    await setLegacy(lg.now() + 23 * 3_600_000, chk);
-    const mig = await lg.p.snapshot();
-    const ruDoc = (await lg.doc())!.settings.relationshipUpdate;
-    eq([mig.revision, rs(mig).nextRunAt, Object.hasOwn(ruDoc, "time"), Object.hasOwn(ruDoc, "timeZone")], [lgEn.revision + 1, chk + DAY, false, false]);
-    is((await lg.p.snapshot()).revision, mig.revision);
-    await runSeq([[lg.now() - 60_000, "bad", lg.now() - 60_000], [lg.now() + 60_000, "03:00", lg.now() + DAY]] as const, async ([nr, time, exp]) => {
-      await setLegacy(nr, null, time);
-      is(rs(await lg.p.snapshot()).nextRunAt, exp);
-    });
+  it("masks forgotten and revoked lines at read time, preserving the user file, version and rollback history", async () => {
+    const f = await unitFx();
+    const content = REL_H + "# Former Employer\n- former    EMPLOYER\n- 前**公司**\n- ~~已撤销~~\n- catalog\n- cat\n- 保留的约定";
+    await f.saveId((await f.p.readIdentity()).version, "身份由用户维护");
+    const save = async (text: string) => f.p.saveRelationship({ expected: (await f.rel()).version, content: text, summary: "u" });
+    await save(content);
+    const before = await f.rel();
+    await f.p.addForgottenTerm("former employer");
+    await f.p.addForgottenTerm("前公司");
+    eq(await f.p.forgetFromRelationship("cat"), { removedLines: 1 });
+    const safe = REL_H + "- catalog\n- 保留的约定";
+    eq(await f.p.context(), { identityAgreement: "身份由用户维护", relationship: safe, recentWorkEnabled: true });
+    eq(await f.rel(), before);
+    const edited = await save("新的约定");
+    const restored = await f.p.rollbackRelationship({ expected: edited.version, backupId: edited.backupId!, summary: "回滚" });
+    is(restored.version.sha256, before.version.sha256);
+    is((await f.rel()).content, content);
+    is((await f.p.context()).relationship, safe);
   });
 });
 
-describe("personality HTTP, main-model review, tool boundary & usage", () => {
+describe("personality HTTP, user-managed files, tool boundary & usage", () => {
   it("exposes settings CAS, proposals, relationship routes, recent-work & usage stats", async () => {
     const proposed = "# 身份约定\n自然直接。";
     const f = await httpFx({
@@ -1240,8 +1182,9 @@ describe("personality HTTP, main-model review, tool boundary & usage", () => {
     const init = await pSnap();
     mo(init.settings, { relationshipUpdate: { enabled: false, intervalDays: 1 }, recentWorkEnabled: true });
     is((await setReq(init, { relationshipUpdate: { enabled: true, intervalDays: 0 } })).status, 400);
-    const ch = await setReq(init, { relationshipUpdate: { enabled: true, intervalDays: 1 } });
-    eq([ch.status, typeof rs(ch.data).nextRunAt, (await setReq(init)).status], [200, "number", 409]);
+    is((await setReq(init, { relationshipUpdate: { enabled: true, intervalDays: 1 } })).status, 400);
+    const ch = await setReq(init, { relationshipUpdate: { enabled: false, intervalDays: 2 } });
+    eq([ch.status, rs(ch.data).nextRunAt, (await setReq(init)).status], [200, null, 409]);
 
     const id0 = (await get<P.IdentityRead>("/identity")).data;
     await sendAndWait(f.hub, "提出身份调整建议。");
@@ -1286,7 +1229,7 @@ describe("personality HTTP, main-model review, tool boundary & usage", () => {
     mo((await get<P.RecentWorkSnapshot>("/recent-work")).data, { enabled: false, content: "" });
   });
 
-  it("isolates personality tools from Workers and drives tool-free/deferred/late reviews", async () => {
+  it("isolates personality tools from Workers", async () => {
     const ext = defaultMockRolesAndClients();
     const f = await httpFx({
       localEnv: true,
@@ -1320,48 +1263,29 @@ describe("personality HTTP, main-model review, tool boundary & usage", () => {
     ], [false, false]));
     no(js(extReq), "kulo_relationship");
 
-    const gate = createGate();
-    const reviews: TranscriptContext[] = [];
-    let holdChat = true;
-    let mode: "defer" | "update" | "unchanged" = "defer";
-    const replies = {
-      defer: { defer: true, content: null, summary: "稍后" },
-      update: { content: `${REL_H}用户要求称呼小陈。`, summary: "称呼" },
-      unchanged: { content: null, summary: "无变化" },
-    };
-    const r = await httpFx({
-      reply: async (ctx) => {
-        if (js(ctx.messages).includes("You maintain Kulo's Working Relationship file")) {
-          reviews.push(JSON.parse(js(ctx)) as TranscriptContext);
-          return txt(js(replies[mode]));
-        }
-        if (holdChat) {
-          await gate.promise;
-        }
-        return txt("明白。");
-      },
-    });
-    const chk = async () => rs(await r.hub.personality.checkRelationship({ force: true }));
-    const empty = await chk();
-    eq([empty.lastResult, r.reqs.length], ["skipped", 0]);
-    await r.hub.sendUserMessage("以后请称呼我小陈 EVIDENCE_FOR_LATER。");
-    await waitFor(() => r.reqs.length === 1);
-    eq([(await chk()).lastCheckedAt, reviews.length], [empty.lastCheckedAt, 0]);
-    holdChat = false;
-    gate.resolve();
-    await r.hub.rootConversation.waitForIdle(BG);
+  });
 
-    await chk();
-    eq([reviews.length, [...collectContextTools(reviews[0]!)]], [1, []]);
-    const uPrompt = js(reviews[0]!.messages.find((m) => m.role === "user"));
-    ["currentActivity", "foregroundBusy", "No active or recent tickets in scope"].forEach((tok) => has(uPrompt, tok));
-
-    mode = "update";
-    const upd = await chk();
-    eq([upd.lastResult, js(reviews[1]).includes("EVIDENCE_FOR_LATER"), (await r.api.get<P.IdentityRead>(REL_API)).data.content.includes("小陈"), (await chk()).lastResult], ["updated", true, true, "skipped"]);
-
-    mode = "unchanged";
-    await writeAsst(r.hub, { ...txt("LATE_ASSISTANT_EVIDENCE"), timestamp: upd.lastCheckedAt! - 60_000 });
-    eq([(await chk()).lastResult, js(reviews[2]).includes("LATE_ASSISTANT_EVIDENCE"), (await chk()).lastResult], ["unchanged", true, "skipped"]);
+  it("never exposes forgotten lines or old backup summaries through assistant tools and refuses legacy writes", async () => {
+    const read = "kulo_identity_read", write = "kulo_relationship_update";
+    for (const [name, args] of [[read, { file: REL_F }], [read, {}], [write, {
+      expected_directory_revision: 1, expected_sha256: "missing", content: "替代文本", summary: "调整",
+    }]] as const) {
+      const f = await httpFx({
+        reply: ctx => ctx.messages.some(m => m.role === "toolResult" && m.toolName === name)
+          ? txt("完成。")
+          : collectContextTools(ctx).has(name) ? call(name, args) : call("tool_search", { query: name, limit: 3 }),
+      });
+      const before = await f.hub.identityFiles.read(REL_F);
+      const content = REL_H + "- 继续用中文\n- PRIVATE_MARKER";
+      const saved = await f.hub.personality.saveRelationship({ expected: before.version, content, summary: "PRIVATE_MARKER" });
+      await f.hub.personality.addForgottenTerm("PRIVATE_MARKER");
+      await sendAndWait(f.hub, "检查协作关系。");
+      const result = f.reqs.flatMap(req => req.messages).find(m => m.role === "toolResult" && m.toolName === name);
+      expect(result).toBeDefined();
+      no(js(f.reqs), "PRIVATE_MARKER");
+      if (name === write) has(js(result), "本次未写入");
+      else has(js(result), "file" in args ? "继续用中文" : REL_F);
+      mo(await f.hub.identityFiles.read(REL_F), { version: saved.version, content });
+    }
   });
 });

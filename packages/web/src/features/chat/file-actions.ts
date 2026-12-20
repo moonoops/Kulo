@@ -8,9 +8,10 @@ import type { AppShortcutCommand } from "../shortcuts/shortcuts";
 export interface DesktopFileBridge {
   ready?(): Promise<void>;
   onCommand?(listener: (command: AppShortcutCommand) => void): () => void;
+  onStopSharing?(listener: () => void): () => void;
   notify?(payload: { title: string; body?: string; topicId?: string; eventId?: string; dedupeKey?: string; force?: boolean; soundOverride?: boolean }): Promise<boolean | void>;
   setBadge?(count: number | boolean): Promise<void>;
-  onNotificationOpen?(listener: (target: { topicId: string }) => void): () => void;
+  onNotificationOpen?(listener: (target: { topicId: string; eventId?: string }) => void): () => void;
   preferences?: DesktopPreferencesBridge;
   systemPermissions?: DesktopSystemPermissionBridge;
   pickDirectory?(options?: { defaultPath?: string }): Promise<string | null>;

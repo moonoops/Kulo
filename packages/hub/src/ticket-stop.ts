@@ -64,6 +64,11 @@ export async function admitTicketStopInTx(
   const priorWaitingCardId = t.waiting?.cardId;
   if (p.commandId) S.recordProcessedCommand(st, p.commandId, p.ticketId, "stop");
   t.runEpoch += 1;
+  if (t.externalExecution) {
+    delete t.externalExecution.pendingPermissions;
+    delete t.externalExecution.pendingClarifications;
+    delete t.externalExecution.userPromptedPermissions;
+  }
   const now = Date.now();
   S.transitionTicketStatus(t, "stopped", now);
   for (const target of [t, ...collectSupersededAncestors(st, t)]) {

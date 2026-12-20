@@ -16,6 +16,7 @@ import { ImageCapabilitiesPanel, ImageTestModal } from "./image-capabilities-pan
 import * as ice from "./image-capability-editor";
 import { ImageProviderPicker, prepareImageCandidateDraft, selectableImageCandidateIds } from "./image-provider-picker";
 import { ImageRoutingEditor, moveImageRoutingRule } from "./image-routing-editor";
+import { imageModelOptions } from "./option-labels";
 
 const { presses, switches } = vi.hoisted(() => ({
   presses: new Map<string, (() => void) | undefined>(),
@@ -106,6 +107,13 @@ describe("image configuration UI and left workspace handoff", () => {
       }],
     };
     const fromCap = ice.imageConfigFromCapability(wsWithCap, cap);
+    const pair = imageModelOptions({
+      ...wsWithCap,
+      capabilities: [cap, { ...cap, id: "image-two", connectionId: "media-two" }],
+      connections: [...wsWithCap.connections, { ...wsWithCap.connections[0]!, id: "media-two", name: "第二个连接" }],
+    });
+    eq(pair.records.map(c => c.name), ["图片 · 共享服务", "图片 · 第二个连接"]);
+    is(cap.name, "图片");
     mo(fromCap, { id: "image-one", expectedRevision: 7, credentialProviderId: "api-key-provider" });
     is(ice.reloadImageDraftConfiguration(wsWithCap, {
       id: "d1", clientId: "client-a", revision: 2, updatedAt: 2, config: { ...fromCap, expectedRevision: 1, name: "过期" },
@@ -133,6 +141,10 @@ describe("image configuration UI and left workspace handoff", () => {
       name: "待确认模型", needsConfiguration: true, configurationReason: "确认协议",
     };
     const discWithCfg = { ...discovery, candidates: [...discovery.candidates, candidate] };
+    const another = { ...candidate, id: "second-source", providerId: "provider-b" };
+    const sameName = { ...discovery, candidates: [...discovery.candidates, another] };
+    has(ssr(<ImageProviderPicker workspace={{ ...workspace, imageSetup: { ...workspace.imageSetup!, discovery: sameName } }}
+      clientId="client-a" connected onChanged={vi.fn()} />), ["我的供应商 · provider-a", "我的供应商 · provider-b"]);
     eq(selectableImageCandidateIds(discWithCfg, [candidate.id, "candidate-a", "candidate-added"]), ["candidate-a"]);
     has(ssr(<ImageProviderPicker workspace={{ ...workspace, imageSetup: { ...workspace.imageSetup!, discovery: discWithCfg } }}
       clientId="client-a" connected onChanged={vi.fn()} />), ['aria-label="配置待确认模型"']);

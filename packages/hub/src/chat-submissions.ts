@@ -1,7 +1,11 @@
-import type { ConversationView, EntryRecord, InboxState } from "@earendil-works/pi-durable";
-import type { DeviceClientKind } from "@kulo/protocol";
+import { defineEntry, type ConversationView, type EntryRecord, type InboxState, type JsonObject } from "@earendil-works/pi-durable";
+import type { AgentDispatchIntent, ChatAttachment, ChatReplyReference, DeviceClientKind } from "@kulo/protocol";
 import { kset } from "./capability-helpers.js";
 import { asRecord, compact } from "./core/validation.js";
+
+export const KuloUserEntry = defineEntry<{
+  kuloContentVersion: 1; text: string; attachments: ChatAttachment[]; replyTo?: ChatReplyReference; agentDispatchIntent?: AgentDispatchIntent;
+} & JsonObject>("kulo.user");
 
 export interface ChatMessageSource { deviceId: string; name: string; kind: DeviceClientKind }
 export interface ChatReceiptData { requestId?: string; createdAt?: number }

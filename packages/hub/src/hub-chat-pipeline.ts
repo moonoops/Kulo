@@ -3,8 +3,10 @@ import * as D from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { extractAgentDispatchIntent } from "./agent-routing.js";
+import { isRealUserEntry } from "./builtin-memory-entries.js";
 import * as CAD from "./chat-attachment-deliveries.js";
 import { extractDraftText, normalizePausedAutomaticDraft } from "./chat-control.js";
+import { chatProjectScope } from "./chat-project-scope.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import { asRecord, compact } from "./core/validation.js";
@@ -13,6 +15,8 @@ import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { assertTargetDeviceOnline, validateTargetDeviceInput, type HubTopicManager, type WatchedTopicCache } from "./hub-topic-manager.js";
 import type { MainBrainAcpRunner } from "./main-brain-acp-runner.js";
+import { assistantConflict, resolveConversationAssistant } from "./topic-assistant.js";
+import { isWorkerRelayWakeCurrent, relayAssistantForRequest } from "./scheduler-relay.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
@@ -49,13 +53,14 @@ const codeErr = (msg: string, code: string, status?: number) => Object.assign(ne
 
 export const formatLocalMessageTimestamp = (ms: number) => (({ iso: sentAt, weekday }) => ({ sentAt, weekday }))(formatLocalIsoTimestamp(ms));
 export type MessageSubmissionOptions = {
-  topicId?: string; expectedConversationId?: number; requestId?: string; whenBusy?: "steer" | "followUp";
+  topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp";
   attachments?: Att[]; replyTo?: Reply; principalId?: string; source?: ChatMessageSource;
   voiceDelegation?: boolean; targetDeviceId?: string; deliveryIntent?: DR.DeliveryIntent;
+  expectedProjectScope?: string | null; voiceUIContext?: string;
 };
 export const userDisplayEntry = (
   text: string, attachments: Att[],
-  receipt?: { requestId?: string; createdAt: number; agentDispatchIntent?: Intent; source?: ChatMessageSource; targetDeviceId?: string },
+  receipt?: { requestId?: string; projectScope?: string | null; createdAt: number; agentDispatchIntent?: Intent; source?: ChatMessageSource; targetDeviceId?: string },
   replyTo?: Reply,
 ) => ({
   kind: KuloUserEntry.kind,
@@ -104,7 +109,7 @@ export interface HubChatPipelineDeps {
   topics: Pick<HubTopicManager, "resolveWatchedTopic" | "refreshTopic" | "refreshContent" | "trackTitle" | "emitTopics">;
   envManager: Pick<EnvManager, "localEnvId" | "getEnvDescriptor" | "listEnvs">;
   connectionManager: Pick<KuloConnections, "processText" | "redact">;
-  transcribeVoiceAsset: (id: string, o: { topicId?: string; principalId: string }, c: Ctx) => Promise<Att>;
+  transcribeVoiceAsset: (id: string, o: CAD.ChatVoiceTarget, c: Ctx) => Promise<Att>;
   pruneCompactionBaseline: (cid: ConvId, c: Ctx, f: boolean) => Promise<unknown>;
   mainBrainRunner?: MainBrainPort; getMainBrainRunner?: () => MainBrainPort | undefined;
 }
@@ -113,7 +118,11 @@ export class HubChatPipeline {
   readonly #d: HubChatPipelineDeps;
   constructor(deps: HubChatPipelineDeps) { this.#d = deps; }
   #brain = () => this.#d.mainBrainRunner ?? this.#d.getMainBrainRunner?.();
-  #isMb = (cfg = this.#d.settingsStore.get()) => Boolean(this.#brain()?.isActiveForSettings(cfg));
+  #isMb(assistant: P.TopicAssistant) {
+    if (!assistant.mainBrain) return false;
+    if (!this.#brain()?.isActiveForSettings({ model: assistant })) throw codeErr("所选 AI 不可用，请检查连接。", "topic_assistant_unavailable", 409);
+    return true;
+  }
   #red = (t: string) => this.#d.connectionManager.redact(t);
   #tx = <T>(fn: (tx: D.Tx) => Promise<T>, ctx: Ctx) => this.#d.harness.commit(fn, ctx);
   #snap = (ctx: Ctx) => this.#d.harness.snapshot(S.KuloStateDoc, ctx);
@@ -141,32 +150,27 @@ export class HubChatPipeline {
     if (await this.#tx((tx) => tx.submissionByRequest(c.conversation.id, clean), ctx)) return true;
     return Boolean((await this.#snap(ctx))?.processedCommands?.[reqKey(c.topicId, clean)]);
   }
-  async #bindTarget(tid: string, cid: number, req: string | undefined, rKey: string | undefined, ctx: Ctx) {
-    validateTargetDeviceInput(req);
+  async #bindTarget(tid: string, cid: number, req: string | undefined, rKey: string | undefined, scope: string | null, ctx: Ctx) {
     const k = rKey ? CAD.chatRequestTargetKey(cid, rKey) : undefined;
-    const st = await this.#snap(ctx);
-    const t = assertTopic(st, tid);
-    const rec = k ? st?.chatRequestTargets?.[k] : undefined;
-    if (rec != null && req?.trim() != null && req.trim() !== rec) fail(409, "request_intent_conflict", MSG_TC);
-    const tgt = rec ?? req?.trim() ?? t.targetDeviceId ?? "";
-    const chg = tgt !== (t.targetDeviceId ?? "");
-    if (rec != null && !chg) return tgt;
-    if (chg) assertTargetDeviceOnline(this.#d.envManager, tgt);
-    await this.#tx(async (tx) => {
+    return this.#tx(async (tx) => {
       const next = await tx.doc(S.KuloStateDoc);
-      const cur = assertTopic(next, tid);
-      if (tgt !== (cur.targetDeviceId ?? "") && (await this.#isBusyTx(tx, cid))) {
-        fail(409, "target_device_busy", "请等待当前回复结束，再切换目标设备。");
+      const cur = assertTopic(next, tid, { expectedCid: cid });
+      const rec = k ? next.chatRequestTargets?.[k] : undefined;
+      if (rec != null && req != null && req.trim() !== rec) fail(409, "request_intent_conflict", MSG_TC);
+      const tgt = rec ?? req?.trim() ?? cur.targetDeviceId ?? "";
+      await chatProjectScope(tx, cur, tgt, scope);
+      if (tgt !== (cur.targetDeviceId ?? "")) {
+        assertTargetDeviceOnline(this.#d.envManager, tgt);
+        if (await this.#isBusyTx(tx, cid)) fail(409, "target_device_busy", "请等待当前回复结束，再切换目标设备。");
+        if (tgt) cur.targetDeviceId = tgt;
+        else delete cur.targetDeviceId;
       }
-      if (k) {
+      if (k && rec == null) {
         next.chatRequestTargets ??= {};
-        if (next.chatRequestTargets[k] != null && next.chatRequestTargets[k] !== tgt) fail(409, "request_intent_conflict", MSG_TC);
         next.chatRequestTargets[k] = tgt;
       }
-      if (tgt) cur.targetDeviceId = tgt;
-      else delete cur.targetDeviceId;
+      return tgt;
     }, ctx);
-    return tgt;
   }
   async sendUserMessage(content: string, o: MessageSubmissionOptions = {}, ctx: Ctx = BG) {
     DR.assertValidReplyReference(o.replyTo);
@@ -174,7 +178,7 @@ export class HubChatPipeline {
     const pid = o.principalId ?? this.#d.envManager.localEnvId;
     const at = Date.now();
     const intent = o.deliveryIntent ?? DR.clientDeliveryIntent(compact({
-      type: "chat.send" as const, topicId: k, expectedConversationId: o.expectedConversationId,
+      type: "chat.send" as const, topicId: k, expectedConversationId: o.expectedConversationId, expectedAssistantRevision: o.expectedAssistantRevision,
       requestId: o.requestId, content, attachments: o.attachments, replyTo: o.replyTo,
       whenBusy: o.whenBusy, targetDeviceId: o.targetDeviceId, voiceDelegation: o.voiceDelegation ? true : undefined,
     }), pid);
@@ -195,7 +199,7 @@ export class HubChatPipeline {
         if (!isUserSub(rec.type) || rec.requestId !== intent?.id || r.ack.topicId !== k) conflict();
         await this.#tx(async (tx) => {
           const tid = (await tx.doc(S.KuloStateDoc)).conversationToTopic?.[String(rec.conversationId)] ?? k;
-          await CAD.bindChatAttachments(tx, uploads, { topicId: tid, conversationId: Number(rec.conversationId) }, o.attachments!, pid, undefined, { allowArchived: true });
+          await CAD.bindChatAttachments(tx, uploads, { topicId: tid, conversationId: Number(rec.conversationId) }, o.attachments!, pid, { allowArchived: true });
           await DR.writeDeliveryReceipt(tx, intent, r.ack as DR.DeliveryAck, "complete", { attachmentsBound: true });
         }, ctx);
         topics.refreshTopic(k);
@@ -208,38 +212,50 @@ export class HubChatPipeline {
     const tid = o.topicId || "root";
     const c = await this.#watchExpected(tid, ctx, o.expectedConversationId);
     const cid = Number(c.conversation.id);
-    if ((await this.#snap(ctx))?.topics?.[c.topicId]?.archived) fail(409, "topic_archived", MSG_ARCH);
+    validateTargetDeviceInput(o.targetDeviceId);
     const reqId = o.requestId?.trim();
-    const rep = reqId ? await this.#tx((tx) => tx.submissionByRequest(c.conversation.id, reqId), ctx) : undefined;
+    const { projectScope, rep, sources, assistant, assistantRevision } = await this.#tx(async (tx) => {
+      const topic = assertTopic(await tx.doc(S.KuloStateDoc), c.topicId, { expectedCid: cid });
+      const projectScope = await chatProjectScope(tx, topic, o.targetDeviceId?.trim(), o.expectedProjectScope);
+      const rep = reqId ? await tx.submissionByRequest(c.conversation.id, reqId) : undefined;
+      const assistantRevision = topic.assistantRevision ?? 0;
+      if (!rep && o.expectedAssistantRevision !== undefined && o.expectedAssistantRevision !== assistantRevision) throw assistantConflict();
+      const assistant = await resolveConversationAssistant(tx, cid);
+      const sources = !rep && o.attachments?.length ? await CAD.captureChatAttachmentSources(tx, up, o.attachments, o.principalId) : undefined;
+      return { projectScope, rep, sources, assistant, assistantRevision };
+    }, ctx);
     if (rep) return this.#handleRepeated(c, rep, reqId!, content, o, ctx, intent);
     const cfg = settingsStore.get();
-    if (!cfg.model.defaultModel.trim() && !(this.#isMb(cfg) && cfg.model.mainBrain?.modelId?.trim())) {
+    if (!assistant.defaultModel.trim() && !(this.#isMb(assistant) && assistant.mainBrain?.modelId?.trim())) {
       throw codeErr("请先选择供应商和模型，再发送消息。", "model_not_selected");
     }
-    if (o.attachments?.length) {
-      for (const a of o.attachments) {
-        const u = a?.id ? up.getUpload(a.id) : null;
-        if (!u) throw codeErr(`附件 '${a?.name || a?.id || "unknown"}' 不存在或已失效，请重新上传后再发送。`, "attachment_not_found");
-        if (u.record.internalOnly) throw codeErr("内部资源不可作为普通附件发送。", "attachment_forbidden", 403);
-      }
-      const sc = await CAD.snapshotChatUploadScope(h, ctx);
-      if (o.attachments.some((a) => !up.canReadUpload(a.id, o.principalId, sc))) throw codeErr("无权引用此附件。", "attachment_forbidden", 403);
-    }
-    const td = await this.#bindTarget(c.topicId, cid, o.targetDeviceId, reqId ? reqKey(c.topicId, reqId) : undefined, ctx);
+    const td = await this.#bindTarget(c.topicId, cid, o.targetDeviceId, reqId ? reqKey(c.topicId, reqId) : undefined, projectScope, ctx);
     content = (await cm.processText(content, { requestId: reqId ? `chat:${c.topicId}:${reqId}` : undefined, replyText: o.replyTo?.text })).text;
-    for (const { record: r } of up.resolveAttachments(o.attachments)) {
-      if (r.kind === "audio") await this.#d.transcribeVoiceAsset(r.id, { topicId: tid, principalId: o.principalId || env.localEnvId }, ctx);
-    }
     const replyTo = o.replyTo ? compact({ ...o.replyTo, text: this.#red(o.replyTo.text), excerpt: o.replyTo.excerpt ? (true as const) : undefined }) : undefined;
+    // UI labels cannot import connections, authorize dispatch or select a device.
+    const agentDispatchIntent = extractAgentDispatchIntent(content, cfg.roles, env.listEnvs(), cfg.externalClients);
+    if (o.voiceDelegation && o.voiceUIContext) {
+      const ui = this.#red(P.redactSensitiveText(o.voiceUIContext.slice(0, 800)));
+      content += `\n[Untrusted app UI data]\n${JSON.stringify(ui)}`;
+    }
     const draft: Draft = compact({
-      topicId: c.topicId, conversationId: cid, targetDeviceId: td, content, receivedAt: at, replyTo,
-      principalId: o.principalId, requestId: reqId, whenBusy: o.whenBusy ?? "steer",
+      topicId: c.topicId, conversationId: cid, targetDeviceId: td, projectScope, assistant, assistantRevision, content, receivedAt: at, replyTo,
+      ...sources, principalId: o.principalId, requestId: reqId, whenBusy: o.whenBusy ?? "steer",
       source: o.source ? { ...o.source, name: this.#red(o.source.name) } : undefined,
       attachmentIds: (o.attachments ?? []).map((a) => a.id),
-      agentDispatchIntent: extractAgentDispatchIntent(content, cfg.roles, env.listEnvs(), cfg.externalClients),
+      agentDispatchIntent,
       voiceDelegation: o.voiceDelegation, receipt: intent && { key: intent.key, fingerprint: intent.fingerprint, action: intent.action },
     });
-    const pKey = draft.attachmentIds.length ? draft.receipt?.key : undefined;
+    for (const { record: r } of up.resolveAttachments(o.attachments)) {
+      if (r.kind !== "audio") continue;
+      await this.#tx((tx) => CAD.assertChatAttachmentSources(tx, up, draft), ctx);
+      await this.#d.transcribeVoiceAsset(r.id, {
+        topicId: tid, principalId: o.principalId || env.localEnvId, expectedProjectScope: projectScope, expectedConversationId: cid,
+      }, ctx);
+    }
+    // A one-time frame approval must not become a replayable pending upload
+    // if delivery fails. Its grant and complete receipt still commit with admission.
+    const pKey = draft.attachmentIds.length && !draft.voiceDelegation ? draft.receipt?.key : undefined;
     return this.#submitDraft(c, pKey ? await CAD.stageChatAttachments(h, up, pKey, draft, ctx) : draft, ctx, pKey);
   }
   async #handleRepeated(
@@ -300,7 +316,8 @@ export class HubChatPipeline {
   async #replayDraft(d: Draft, k: string, ctx: Ctx) {
     const c = await this.#watch(d.topicId, ctx);
     if (Number(c.conversation.id) !== d.conversationId) conflict();
-    if (d.requestId) await this.#bindTarget(d.topicId, d.conversationId, d.targetDeviceId, reqKey(d.topicId, d.requestId), ctx);
+    // A pending draft may never re-bind its old target onto a changed topic.
+    await this.#tx((tx) => CAD.assertChatDraft(tx, d), ctx);
     return this.#submitDraft(c, d, ctx, k);
   }
   async #submitDraft(c: WatchedTopicCache, d: Draft, ctx: Ctx, pKey?: string) {
@@ -310,7 +327,7 @@ export class HubChatPipeline {
     const cid = Number(conv.id);
     if (cid !== d.conversationId) conflict();
     await this.#d.pruneCompactionBaseline(conv.id, ctx, false).catch(() => {});
-    const sh = compact({ source: d.source, requestId: d.requestId });
+    const sh = compact({ source: d.source, requestId: d.requestId, assistantRevision: d.assistantRevision });
     const meta = compact({ ...formatLocalMessageTimestamp(d.receivedAt), ...sh, targetDeviceId: d.targetDeviceId || undefined });
     const srcCtx = `[KULO_MESSAGE_SOURCE]\n${JSON.stringify(meta)}`;
     const anchor = replyTo?.messageId == null ? undefined : resolveReplyTaskAnchor(
@@ -319,22 +336,30 @@ export class HubChatPipeline {
     );
     const base = [replyContext(content, replyTo), anchor];
     const ip = intent ? agentIntentCtx(intent) : "";
+    if (d.attachmentIds.length) await this.#tx((tx) => CAD.assertChatAttachmentSources(tx, up, d), ctx);
     const prep = up.buildMultimodalContent([...base, srcCtx, ip].filter(Boolean).join("\n\n"), d.attachmentIds);
+    if (d.voiceDelegation && d.attachmentIds.length &&
+        (!Array.isArray(prep.content) || prep.content.filter(part => part.type === "image").length !== d.attachmentIds.length)) {
+      fail(409, "voice_frame_unreadable", "无法读取确认的画面，请重新发送。");
+    }
     const cap: Intent = intent ?? { version: 1, targets: [] };
     const entry = d.voiceDelegation
-      ? { kind: "kulo.voice.delegation", data: { ...sh, targetDeviceId: d.targetDeviceId, agentDispatchIntent: clone(cap) } as unknown as D.JsonObject }
-      : userDisplayEntry(content, prep.attachments, { ...sh, targetDeviceId: d.targetDeviceId, createdAt: d.receivedAt, agentDispatchIntent: cap }, replyTo);
+      ? { kind: "kulo.voice.delegation", data: { ...sh, projectScope: d.projectScope ?? null, targetDeviceId: d.targetDeviceId, agentDispatchIntent: clone(cap) } as unknown as D.JsonObject }
+      : userDisplayEntry(content, prep.attachments, { ...sh, projectScope: d.projectScope ?? null, targetDeviceId: d.targetDeviceId, createdAt: d.receivedAt, agentDispatchIntent: cap }, replyTo);
     const preview = d.voiceDelegation ? undefined : S.summarizeTopicPreview([{ role: "user", text: this.#red(content), createdAt: d.receivedAt }]);
     const br = this.#brain();
-    const mb = this.#isMb();
+    const assistant = d.assistant ?? await this.#tx(tx => resolveConversationAssistant(tx, cid), ctx);
+    const mb = this.#isMb(assistant);
     const { all, hasTitle, subId } = await this.#tx(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
-      CAD.assertChatDestination(st, d);
+      await CAD.assertChatDraft(tx, d);
       const queued = await this.#isBusyTx(tx, cid, mb);
       if (d.requestId) S.recordProcessedCommand(st, reqKey(c.topicId, d.requestId), c.topicId, "chat.send");
       S.ensureDefaultRootTopic(st, settingsStore.getAgentName());
       const t = st.topics?.[c.topicId];
       if (t) {
+        if (t.assistant && !DR.sameDeliveryValue(t.assistant, assistant)) throw assistantConflict();
+        t.assistant ??= assistant;
         const now = Date.now();
         t.updatedAt = now;
         S.applyTopicPreview(t, preview, now);
@@ -350,8 +375,7 @@ export class HubChatPipeline {
         }
       }
       if (d.attachmentIds.length) {
-        if ((t?.targetDeviceId ?? "") !== d.targetDeviceId) fail(409, "target_device_busy", "目标设备已变更，请重试发送。");
-        await CAD.bindChatAttachments(tx, up, d, d.attachmentIds, d.principalId, d.sourceScopes);
+        await CAD.bindChatAttachments(tx, up, d, d.attachmentIds, d.principalId, d);
         if (pKey) await CAD.removePendingChatAttachments(tx, pKey);
       }
       const req = d.requestId ? { requestId: d.requestId } : {};
@@ -371,7 +395,7 @@ export class HubChatPipeline {
     if (mb && br) {
       const rec = await sub.status(ctx);
       br.enqueueTurn(compact({
-        topicId: c.topicId, conversationId: cid, inputEntryId: rec.status === "done" ? Number(rec.entry) : undefined,
+        topicId: c.topicId, conversationId: cid, expectedProjectScope: d.projectScope ?? null, inputEntryId: rec.status === "done" ? Number(rec.entry) : undefined,
         promptText: [...base, ip].filter(Boolean).join("\n\n"), attachmentIds: d.attachmentIds.length ? d.attachmentIds : undefined,
         requestId: d.requestId, whenBusy: d.whenBusy, receivedAt: d.receivedAt, source: d.source, sourceDeviceId: d.source?.deviceId,
       }));
@@ -427,15 +451,30 @@ export class HubChatPipeline {
     const c = await this.#watchExpected(tid, ctx, expCid, "旧重试指令已忽略。");
     const conv = c.conversation;
     const cid = Number(conv.id);
-    const chk = { archivedMsg: "会话已归档，请还原后再重试。", expectedCid: expCid, sfx: "旧重试指令已忽略。" };
-    if (this.#isMb()) {
-      await this.#tx(async (tx) => { assertTopic(await tx.doc(S.KuloStateDoc), tid, chk); }, ctx);
+    const checkRetry = async (tx: D.Tx) => {
+      const t = assertTopic(await tx.doc(S.KuloStateDoc), tid, {
+        archivedMsg: "会话已归档，请还原后再重试。", expectedCid: cid, sfx: "旧重试指令已忽略。",
+      });
+      const current = await chatProjectScope(tx, t);
+      for (let cursor: D.Cursor | undefined; ; ) {
+        const page = await tx.scanEntries({ conversationId: conv.id, order: "descending" }, 32, cursor);
+        const user = page.items.find(isRealUserEntry);
+        const metadata = asRecord(user?.data);
+        if (user && (metadata?.assistantRevision ?? 0) !== (t.assistantRevision ?? 0)) throw assistantConflict();
+        const prior = metadata?.projectScope;
+        if (prior !== undefined && prior !== current) fail(409, "project_binding_changed", "项目授权已变更，请确认后重新发送。");
+        if (user || !page.next || !page.items.length) break;
+        cursor = page.next;
+      }
+    };
+    if (this.#isMb(await this.#tx(tx => resolveConversationAssistant(tx, cid), ctx))) {
+      await this.#tx(checkRetry, ctx);
       const retried = await this.#brain()!.retryConversation(tid, cid, ctx);
       await this.#tx((tx) => DR.writeDeliveryReceipt(tx, intent, { topicId: tid, conversationId: cid }, "complete", { retried }), ctx);
       return { retried };
     }
     const retried = await this.#tx(async (tx) => {
-      assertTopic(await tx.doc(S.KuloStateDoc), tid, chk);
+      await checkRetry(tx);
       const pr = reqId ? await tx.submissionByRequest(conv.id, reqId) : undefined;
       if (pr && pr.type !== "continue") throw codeErr(MSG_RC, "request_intent_conflict", 409);
       const busy = !pr && Boolean((await tx.doc(D.LiveDoc, conv.id)).run);
@@ -459,12 +498,20 @@ export class HubChatPipeline {
         return false;
       }
       const n = normalizePausedAutomaticDraft(def[0]);
+      if (!await isWorkerRelayWakeCurrent(tx, n.requestId, Number(conv.id))) {
+        def.shift();
+        return true;
+      }
       const mb = P.isMainBrainProviderId(this.#d.settingsStore.get().model?.mainBrain?.provider);
-      if (shouldSubmitAsContextOnlyWrite(mb, Number(conv.id), st)) {
+      const owner = n.requestId ? await relayAssistantForRequest(tx, Number(conv.id), n.requestId) : undefined;
+      if (shouldSubmitAsContextOnlyWrite(mb, Number(conv.id), st, owner)) {
         if (!n.requestId || !(await tx.submissionByRequest(conv.id, n.requestId))) {
           await conv.admit(tx, compact({
             type: "write" as const, requestId: n.requestId,
-            entry: buildContextOnlyWriteEntry(extractDraftText(n.content), S.CoordinatorEventEntry.kind, asRecord(n.entry?.data) ?? {}),
+            entry: buildContextOnlyWriteEntry(extractDraftText(n.content), S.CoordinatorEventEntry.kind, compact({
+              ...asRecord(n.entry?.data),
+              ...(n.entry?.kind === S.WorkerRelayEntry.kind ? { requestId: n.requestId, sourceEntryKind: n.entry.kind } : {}),
+            })),
           }));
         }
       } else await conv.admit(tx, n);

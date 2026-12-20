@@ -1,4 +1,5 @@
 import type { MainSessionNotificationEvent, TopicSummary } from "@kulo/protocol";
+import { previewText } from "@kulo/protocol";
 import { translate as t } from "../../kulo-i18n";
 
 export const NEUTRAL_HEALTH_SUMMARY_ZH = "你有一条新的健康与训练更新";
@@ -29,5 +30,5 @@ export function formatMainSessionNotification(
     : event.kind === "attention_required" ? (detail ? t(`需要确认：${detail}`, `Needs confirmation: ${detail}`) : t("需要你的确认", "Needs your confirmation"))
     : event.kind === "run_failed" ? (detail ? t(`执行失败：${detail}`, `Run failed: ${detail}`) : t("任务执行失败", "Task failed"))
     : summary || (topicFallback ? t(`已完成：${topicFallback}`, `Completed: ${topicFallback}`) : t("任务已完成", "Task completed"));
-  return { ...base, body };
+  return { ...base, body: previewText(body) };
 }

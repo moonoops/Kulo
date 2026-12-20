@@ -1799,7 +1799,7 @@ function mkExt(opts: Partial<ExtOpts> = {}) {
 describe("Ambient multimodal completions, async extraction, and deterministic CSV/JSON import", () => {
 
   it("enforces multimodal envelopes, async extraction limits/warnings/TTL, and CSV/JSON import parsing", async () => {
-    const { svc, complete, model, pCfg, runM } = mkAmb();
+    const { svc, complete, model, pCfg, runM } = mkAmb({ baseUrl: "http://127.0.0.1:8181/v1" });
     for (const [inp, code, status] of [
       [{ userText: " \t" }, "invalid_multimodal_input", 400],
       [{ images: Array(6).fill(mkImg()) }, "multimodal_image_limit_exceeded", 413],
@@ -1837,7 +1837,7 @@ describe("Ambient multimodal completions, async extraction, and deterministic CS
     ] as const) await rej(mkAmb(m as never, bg as never).runM({ images: [mkImg()], allowCloudFallback: false }), { code });
     is(await mkAmb({ baseUrl: "http://127.0.0.1:8181/v1" }).runM({ images: [mkImg()], allowCloudFallback: false }), "ok");
 
-    const ab = mkAmb({}, { input: ["text"] });
+    const ab = mkAmb({}, { input: ["text"], baseUrl: "http://127.0.0.1:8181/v1" });
     const [ent, rel] = [createDeferred<void>(), createDeferred<void>()];
     ab.checkAuth.mockImplementationOnce(async () => {
       ent.resolve();

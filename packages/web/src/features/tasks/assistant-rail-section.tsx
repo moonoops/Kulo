@@ -124,6 +124,7 @@ export function AssistantRailSection(p: {
       <Button variant="ghost" className="kulo-task-card-button" data-assistant-open="true" isDisabled={dis || !onAct} aria-label={aria("展开讨论：", "Open in topic: ")} onPress={() => runAct(it, "promote_to_topic")}>
         <strong className="kulo-task-title" title={title}>{title}</strong>
         {summary && <span className={`${CLAMP} text-muted`}>{locHealth(summary, t)}</span>}
+        {it.rulesOnly && <span className={`${TXT} text-muted`}>{t("仅完成规则检查", "Only rules were checked")}</span>}
         {pa?.previewText && <span className={PREV} title={pa.previewText}>{pa.previewText}</span>}
         {notice && <span className={PREV} role="status" title={notice}>{notice}</span>}
         <span className="kulo-task-card-foot">

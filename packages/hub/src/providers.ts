@@ -29,6 +29,7 @@ import * as MP from "./model-metadata-parser.js";
 import { KuloModelMetadataRegistry, type ModelMetadataRegistryOptions } from "./model-metadata-registry.js";
 import * as PC from "./provider-connections.js";
 import { fetchLiveProviderModels, supportsApiModelDiscovery, type RawDiscoveredModel } from "./provider-discovery.js";
+import { VERTEX_PUBLIC_CATALOG_URL } from "./vertex-public-catalog.js";
 
 export {
   localizeOAuthError, localizeOAuthProgress, localizeOAuthPrompt,
@@ -507,7 +508,7 @@ export class KuloProviderManager {
       return {
         ok: true, models: rawItems.map(this.#buildModelEnricher(presetMeta, api, officialSource)),
         latencyMs: Math.max(0, Date.now() - t0),
-        ...(publicVertex ? { source: "official-documentation" as const, sourceUrl: "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions?hl=en" } : {}),
+        ...(publicVertex ? { source: "official-documentation" as const, sourceUrl: VERTEX_PUBLIC_CATALOG_URL } : {}),
       };
     } catch (err) {
       return { ok: false, models: [], latencyMs: Math.max(0, Date.now() - t0), error: err instanceof Error ? err.message : String(err) };
@@ -562,7 +563,7 @@ export class KuloProviderManager {
     return compact({
       providerId, modelId: cleanId, baseUrl: src.baseUrl, api: src.api,
       preset: src.preset, vertexProject: src.vertexProject, vertexLocation: src.vertexLocation,
-      model, protocolAdapter, voices: model.voices?.length ? [...model.voices] : P.defaultVoicesForAdapter(protocolAdapter),
+      model, protocolAdapter, voices: model.voices?.length ? [...model.voices] : P.defaultVoicesForAdapter(protocolAdapter, cleanId),
       apiKey: await this.resolveServiceApiKey(providerId, cleanId, src.baseUrl),
     });
   }

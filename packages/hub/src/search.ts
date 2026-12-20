@@ -558,12 +558,22 @@ const isBoundary = (e: EntryRecord) => (UserEntry.is(e) && !isLegacyInternalUser
 
 function compactEvidence(entry: EntryRecord): EntryRecord | undefined {
   if (isRecoveryInputBoundary(entry)) {
-    const data = entry.kind === "kulo.worker_relay" && isRecord(entry.data)
+    const isCoord = CoordinatorEventEntry.is(entry) || isLegacyInternalUserEntry(entry);
+    const rawData = isRecord(entry.data) ? entry.data : undefined;
+    const sourceEntryKind = CoordinatorEventEntry.is(entry) && typeof rawData?.sourceEntryKind === "string"
+      ? rawData.sourceEntryKind
+      : undefined;
+    const isRelay = entry.kind === "kulo.worker_relay" || sourceEntryKind === "kulo.worker_relay";
+    const data = isRelay && rawData
       ? compact({
-        sources: sanitizeSearchSources(entry.data.sources),
-        searchSuggestions: Array.isArray(entry.data.searchSuggestions)
-          ? entry.data.searchSuggestions.filter((v) => typeof v === "string" && v.length <= 24_000).slice(-4) : undefined,
-      }) : undefined;
+        ...(sourceEntryKind ? { sourceEntryKind } : {}),
+        sources: sanitizeSearchSources(rawData.sources),
+        searchSuggestions: Array.isArray(rawData.searchSuggestions)
+          ? rawData.searchSuggestions.filter((v) => typeof v === "string" && v.length <= 24_000).slice(-4) : undefined,
+      })
+      : isCoord
+        ? compact({ ...(sourceEntryKind ? { sourceEntryKind } : {}) })
+        : undefined;
     return compact({
       id: entry.id, conversationId: entry.conversationId,
       kind: isLegacyInternalUserEntry(entry) ? CoordinatorEventEntry.kind : entry.kind,

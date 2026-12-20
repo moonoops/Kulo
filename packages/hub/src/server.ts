@@ -5,7 +5,7 @@ import { URL, fileURLToPath } from "node:url";
 import { DeviceRoleTransitions, PublicIngressManager, localListenerOrigin, type LocalInstanceOwner } from "@kulo/env";
 import { KULO_VERSION, type DevicePeerConfig, type NativeAppPermissionKind } from "@kulo/protocol";
 import { resolveClusterPaths, type ClusterPaths } from "./cluster-lifecycle.js";
-import { snapshotChatUploadScope } from "./chat-attachment-deliveries.js";
+import { mediaUploadAccess } from "./upload-access.js";
 import { openNativePermissionSettings } from "./connection-applications.js";
 import type { ConnectionVaultKeyStore } from "./connection-vault.js";
 import { readJsonBody, readJsonObject, withRequestAbortSignal } from "./core/http-router.js";
@@ -141,13 +141,13 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   const authenticatedDevice = (req: http.IncomingMessage, url: URL) => cluster.requestAuthority(req, url).principalId;
   const mediaHttp = createMediaHttpHandler({
     uploads: hub.uploads, thumbnailsDir: path.join(hub.config.stateDir, "cache", "thumbnails"),
-    authenticate: authenticatedDevice, isMobileConnector: cluster.isMobileConnector,
+    authenticate: authenticatedDevice, requestAuthority: cluster.requestAuthority, isMobileConnector: cluster.isMobileConnector,
     isPrincipalActive: (p) => devices.isLocalPrincipal(p) || devices.isActivePairedPrincipal(p),
-    resolveScopeChecker: () => snapshotChatUploadScope(hub.harness, BACKGROUND_CONTEXT),
+    ...mediaUploadAccess(hub.harness, hub.uploads, BACKGROUND_CONTEXT),
   });
   const wsHub = createHubWsHub(hub, cluster, state, () => pushWiring.apnsRuntime);
   const pushWiring = createPushWiring({
-    stateDir: hub.config.stateDir, hubId: devices.hubId, devices, connectionManager: hub.connectionManager,
+    stateDir: hub.config.stateDir, hubId: devices.hubId, devices, connectionManager: hub.connectionManager, harness: hub.harness,
     subscribe: (l) => hub.subscribe(l), getCurrentTicketBoard: () => hub.getCurrentTicketBoard(),
     listTopics: () => hub.listTopics(), getSettings: () => hub.getSettingsView(),
     isHandoverBarrierActive: () => hub.isHandoverBarrierActive,
@@ -223,7 +223,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
         const authority = cluster.requestAuthority(req, parsedUrl);
         const routeCtx: HubHttpRouteContext = {
           hub, req, res, parsedUrl, pathname, authority, readJsonObject, readJsonBody, sendJson,
-          requestOrigin: cluster.requestOrigin, currentDevice: (r, u) => authenticatedDevice(r, u) ?? devices.localNodeId,
+          requestAuthority: cluster.requestAuthority, requestOrigin: cluster.requestOrigin, currentDevice: (r, u) => authenticatedDevice(r, u) ?? devices.localNodeId,
           isHubSecret: (c) => [authToken, ...Object.values(hub.config.envTokens ?? {})].some((t) => Boolean(t) && t === c.trim()),
           openNativePermissionSettings: (k) => (options.openNativePermissionSettings ?? openNativePermissionSettings)(k),
         };

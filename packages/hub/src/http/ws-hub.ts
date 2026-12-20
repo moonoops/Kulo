@@ -9,7 +9,7 @@ import { compact } from "../core/validation.js";
 import type { KuloHub } from "../hub.js";
 import { ProjectError } from "../projects.js";
 import { topicActivity } from "../topic-activity.js";
-import { bearerToken, hasProxyForwardingHeaders, isDirectLocalHttpRequest, isSameOriginHttpRequest } from "./authority.js";
+import { bearerToken, hasPersonalAccess, hasProxyForwardingHeaders, isDirectLocalHttpRequest, isSameOriginHttpRequest } from "./authority.js";
 import {
   assertClientCommandAvailable, clientCommandAck, clientCommandError,
   clientCommandReference, dispatchClientCommand, isSharedClientCommand, type ClientCommandReceipt,
@@ -46,7 +46,9 @@ export function createHubWsHub(
   const clientWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024, perMessageDeflate: { serverNoContextTakeover: true, clientNoContextTakeover: true, threshold: 1024 } });
   const envWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   const probeWss = new WebSocketServer({ noServer: true, maxPayload: 2048 });
-  const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
+  // 256 KiB of approved JPEG as base64 + JSON. Other messages retain the
+  // lower limit in KuloVoiceCalls, including all legacy audio transports.
+  const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 352 * 1024 });
   const previewWss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
   const nonPreviewWss = [clientWss, envWss, voiceWss, probeWss] as const;
 
@@ -291,8 +293,14 @@ export function createHubWsHub(
           noteTopicClient(targetTopic);
           receipt = await hub.deliverClientMessage({ ...msg, topicId: targetTopic }, deviceId);
         } else if (msg.type === "ticket.inspect") {
+          if (msg.reviewKey !== undefined) {
+            const auth = requestAuthority(req, parsedUrl);
+            if (auth.principalId !== principal || !hasPersonalAccess(auth)) {
+              throw new ProjectError(403, "ticket_review_denied", "请在有权限的设备上查看结果。");
+            }
+          }
           meta.ticketId = msg.ticketId;
-          send({ type: "hub.ticket_detail", ...(await hub.inspectTicketDetail(msg.ticketId)) });
+          send({ type: "hub.ticket_detail", ...(await hub.inspectTicketDetail(msg.ticketId, undefined, msg.reviewKey)) });
           receipt = { ticketId: msg.ticketId };
         } else if (DELIVER_ACTIONS.has(msg.type)) receipt = await hub.deliverClientMessage(msg as never, deviceId);
         else if (msg.type !== "client.ping") throw Object.assign(new Error("当前中枢不支持此操作，请更新并重新启动中枢。"), { code: "unsupported_action" });

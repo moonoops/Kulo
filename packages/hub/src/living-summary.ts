@@ -3,10 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   APPLE_HEALTH_BODY_METRICS_V2, APPLE_HEALTH_DAILY_METRIC_KEYS_V2, APPLE_HEALTH_SLEEP_STAGES,
-  isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText,
+  isAutonomousCoordinatorPromptText, isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText,
 } from "@kulo/protocol";
 import { SerialQueue } from "./core/json-store.js";
-import { stripAllForgottenTermsFromMarkdown, type ForgottenTermEntry } from "./personality.js";
+import { findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
 
 export const MAX_LIVING_SUMMARY_BYTES = 2048;
 export type LivingSummaryScope = "main" | "worker_project" | "worker_ephemeral";
@@ -16,9 +16,22 @@ export interface LivingSummaryAmbientSummarizeInput {
 }
 export interface LivingSummaryTurnInput {
   projectId?: string; userText: string; assistantText: string; privateHealth?: boolean; containsSensitiveHealth?: boolean;
+  conversationId?: number; inputEntryIds?: readonly number[];
+  assertAccess?: () => Promise<void>;
+}
+export interface SummaryScope {
+  scope: LivingSummaryScope; projectId?: string; conversationId?: number; ticketId?: string;
+}
+export interface SummaryAccess {
+  read(scope: SummaryScope, epoch: number): Promise<{ files: string[]; selected: string[] } | undefined>;
+  target(scope: SummaryScope & { inputEntryIds?: readonly number[]; unusedRootFile?: boolean }, epoch: number, expectedFile?: string):
+    Promise<{ file: string; userText?: string } | undefined>;
 }
 export interface LivingSummaryServiceOptions {
   stateDir: string;
+  /** Undefined from this callback means the scope no longer has memory access. */
+  getClearEpoch?: (scope: LivingSummaryScope) => number | undefined;
+  access?: SummaryAccess;
   ambientSummarize?: (opts: LivingSummaryAmbientSummarizeInput) => Promise<string | undefined>;
   redact?: (text: string) => string; getForgottenTerms?: () => Promise<ForgottenTermEntry[]>; now?: () => number;
 }
@@ -35,7 +48,6 @@ const INTERNAL_BLOCK_RE = /<kulo_(?:conversation_sync|attachments)>[\s\S]*?<\/ku
 const INTERNAL_TAG_RE = /\[KULO_(?:WORKER_RELAY|EXTERNAL_PERMISSION|HOST_ACTION_REQUEST|MAIN_CHECKIN|ASSISTANT_WAKE|TURN_ABORTED)\]/g;
 const PROMPT_BREAKOUT_TAG_RE =
   /<\s*\/?\s*(?:living_summary|task|context_summary|task_board|review_pack|recalled_memory|attachments|follow_up|kulo_instructions|kulo_worker_project)\b[^>\r\n]*>?/gi;
-const SAFE_PROJECT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 function stripLoneSurrogates(text: string): string {
   return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
@@ -94,14 +106,6 @@ export function truncateUtf8Markdown(text: string, maxBytes = MAX_LIVING_SUMMARY
   return kept.join("\n").trimEnd();
 }
 
-function safeProjectSlug(projectId: string): string {
-  const trimmed = projectId.trim();
-  if (!trimmed) throw new Error("Project ID is required");
-  if (SAFE_PROJECT_RE.test(trimmed)) return trimmed;
-  const base = trimmed.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "project";
-  return `${base}-${createHash("sha256").update(trimmed).digest("hex").slice(0, 12)}`;
-}
-
 function assertSafeDir(dirPath: string, create: boolean): boolean {
   const st = fs.lstatSync(dirPath, { throwIfNoEntry: false });
   if (st) {
@@ -112,13 +116,12 @@ function assertSafeDir(dirPath: string, create: boolean): boolean {
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   const created = fs.lstatSync(dirPath);
   if (created.isSymbolicLink() || !created.isDirectory()) throw new Error(`Unsafe living summary directory: ${dirPath}`);
-  try { fs.chmodSync(dirPath, 0o700); } catch {}
   return true;
 }
 
 function assertRegularOrMissing(filePath: string): fs.Stats | undefined {
   const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (st && (st.isSymbolicLink() || !st.isFile())) throw new Error(`Unsafe living summary file: ${filePath}`);
+  if (st && (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1)) throw new Error(`Unsafe living summary file: ${filePath}`);
   return st;
 }
 
@@ -127,7 +130,8 @@ function readSafeMarkdownFile(filePath: string, parentDir: string, rootDir: stri
   if (!assertRegularOrMissing(filePath)) return "";
   const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
-    if (!fs.fstatSync(fd).isFile()) throw new Error(`Unsafe living summary file: ${filePath}`);
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.nlink !== 1) throw new Error(`Unsafe living summary file: ${filePath}`);
     return fs.readFileSync(fd, "utf8");
   } finally { fs.closeSync(fd); }
 }
@@ -157,15 +161,10 @@ function cleanTurnSnippet(text: string, maxChars: number): string {
   return chars.length <= maxChars ? stripped : `${chars.slice(0, Math.max(1, maxChars - 1)).join("").trimEnd()}…`;
 }
 
-function mergeDeterministicSummary(opts: {
-  scope: "global" | "project"; projectId?: string; existing: string; userText: string; assistantText: string; now: number;
-}): string {
-  const header = opts.scope === "global" ? "# Living Summary (Global)" : `# Living Summary (${safeProjectSlug(opts.projectId!)})`;
-  const u = cleanTurnSnippet(opts.userText, 120), a = cleanTurnSnippet(opts.assistantText, 160);
-  if (!u && !a) return truncateUtf8Markdown(opts.existing, MAX_LIVING_SUMMARY_BYTES);
-  const date = new Date(opts.now).toISOString().slice(0, 10);
-  const newBullet = `- [${date}] ${u && a ? `${u} → ${a}` : (a || u)}`;
-  const bullets = opts.existing.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean)
+function appendSummary(header: string, existing: string, text: string, now: number): string {
+  const date = new Date(now).toISOString().slice(0, 10);
+  const newBullet = `- [${date}] ${text}`;
+  const bullets = existing.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean)
     .filter((l) => !l.startsWith("#")).map((l) => (l.startsWith("- ") ? l : `- ${l}`));
   const normKey = (b: string) => b.replace(/^- \[\d{4}-\d{2}-\d{2}\]\s*/, "- ").toLowerCase();
   const deduped = [...bullets.filter((b) => normKey(b) !== normKey(newBullet)), newBullet];
@@ -185,113 +184,174 @@ function mergeDeterministicSummary(opts: {
   return truncateUtf8Markdown(combined, MAX_LIVING_SUMMARY_BYTES);
 }
 
-function packScopedSummaries(primary: string, secondary: string): string | undefined {
-  const p = truncateUtf8Markdown(primary, MAX_LIVING_SUMMARY_BYTES);
-  const s = truncateUtf8Markdown(secondary, MAX_LIVING_SUMMARY_BYTES);
-  if (!p && !s) return undefined;
-  if (!s) return p;
-  if (!p) return s;
-  const joined = `${p}\n\n${s}`;
-  if (Buffer.byteLength(joined, "utf8") <= MAX_LIVING_SUMMARY_BYTES) return joined;
-  const pClipped = truncateUtf8Markdown(p, Math.max(1200, MAX_LIVING_SUMMARY_BYTES - Buffer.byteLength(s, "utf8") - 2));
-  const remaining = MAX_LIVING_SUMMARY_BYTES - Buffer.byteLength(pClipped, "utf8") - 2;
-  if (remaining < 64) return pClipped;
-  const sClipped = truncateUtf8Markdown(s, remaining);
-  return sClipped ? `${pClipped}\n\n${sClipped}` : pClipped;
+interface SummaryTarget extends SummaryScope {
+  filePath: string; parentDir: string; header: string; epoch: number;
+}
+interface SummaryWrite extends SummaryScope {
+  action: "update" | "append"; summary: string; section?: string;
 }
 
-/**
- * Tier-0 Living Summary manager storing redacted, <=2KB Markdown snapshots
- * with strict Apple Health exclusion and symlink-safe atomic writes.
- */
+/** Redacted, <=2KB Markdown snapshots isolated by scope and memory clear epoch. */
 export class LivingSummaryService {
   readonly #rootDir: string;
-  readonly #projectsDir: string;
-  readonly #globalPath: string;
   readonly #queue = new SerialQueue();
   readonly #o: LivingSummaryServiceOptions;
 
   constructor(options: LivingSummaryServiceOptions) {
     this.#o = options;
-    this.#rootDir = path.join(path.resolve(options.stateDir), "living-summary");
-    this.#projectsDir = path.join(this.#rootDir, "projects");
-    this.#globalPath = path.join(this.#rootDir, "global.md");
+    // Legacy global and project files can both contain mixed scopes. Never import or overwrite them.
+    this.#rootDir = path.join(path.resolve(options.stateDir), "living-summary-v2");
   }
 
   #redact = (text: string): string => redactSecrets(redactSensitiveText(this.#o.redact?.(text) ?? text));
   #now = (): number => this.#o.now?.() ?? Date.now();
-  #sanitizeStored = (raw: string, forgotten: readonly ForgottenTermEntry[]): string => {
+  #epoch = (scope: LivingSummaryScope) => this.#o.getClearEpoch ? this.#o.getClearEpoch(scope) : 0;
+  #forgotten = async () => (await this.#o.getForgottenTerms?.()) ?? [];
+
+  #target({ scope, projectId }: SummaryScope): SummaryTarget | undefined {
+    if (scope !== "main" && scope !== "worker_project") return;
+    if (projectId === undefined) {
+      if (scope !== "main") return;
+    } else if (typeof projectId !== "string" || !projectId.trim() || stripLoneSurrogates(projectId) !== projectId) return;
+    const epoch = this.#epoch(scope);
+    if (epoch === undefined || !Number.isSafeInteger(epoch) || epoch < 0) return;
+    // Hash every ID, including already-safe ones, to avoid slug aliases and case-insensitive collisions.
+    const name = projectId ? createHash("sha256").update(projectId).digest("hex") : "global";
+    const parentDir = projectId ? path.join(this.#rootDir, "projects") : this.#rootDir;
+    const filePath = path.join(parentDir, `${name}${epoch ? `.${epoch}` : ""}.md`);
+    const header = projectId ? "# Living Summary (Project)" : "# Living Summary (Global)";
+    return { scope, projectId, filePath, parentDir, header, epoch };
+  }
+
+  #sourceFile(target: SummaryTarget, file: string): SummaryTarget {
+    if (!file) return target;
+    const tag = createHash("sha256").update(file).digest("hex");
+    return { ...target, filePath: target.filePath.replace(/\.md$/, `.${tag}.md`) };
+  }
+
+  #sanitizeStored(raw: string, forgotten: readonly ForgottenTermEntry[]): string {
     let clean = stripPromptBreakoutTags(stripLoneSurrogates(raw));
-    if (forgotten.length) clean = stripAllForgottenTermsFromMarkdown(clean, forgotten).content;
-    clean = stripPromptBreakoutTags(this.#redact(clean)).replace(/\n{3,}/g, "\n\n").trim();
-    if (!clean || !hasSummaryBodyLines(clean)) return "";
-    return truncateUtf8Markdown(clean, MAX_LIVING_SUMMARY_BYTES);
-  };
-  #projectPath(projectId: string): string {
-    const file = path.join(this.#projectsDir, `${safeProjectSlug(projectId)}.md`);
-    const rel = path.relative(this.#projectsDir, file);
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) throw new Error("Invalid project summary path");
-    return file;
+    if (hasAppleHealthPrivateMarkers(clean)) return "";
+    clean = stripPromptBreakoutTags(this.#redact(clean));
+    // Unlike fixed personality sections, model-generated headings can also contain forgotten facts.
+    if (forgotten.length) clean = clean.split(/\r\n?|\n/).filter(line => !findMatchingForgottenTerm(line, forgotten)).join("\n");
+    clean = truncateUtf8Markdown(clean.replace(/\n{3,}/g, "\n\n"));
+    return hasSummaryBodyLines(clean) && !hasAppleHealthPrivateMarkers(clean) ? clean : "";
+  }
+
+  #read(target: SummaryTarget, forgotten: readonly ForgottenTermEntry[]): string {
+    if (target.epoch !== this.#epoch(target.scope)) return "";
+    const raw = readSafeMarkdownFile(target.filePath, target.parentDir, this.#rootDir);
+    return raw ? this.#sanitizeStored(raw, forgotten) : "";
+  }
+
+  #write(target: SummaryTarget, next: string, forgotten: readonly ForgottenTermEntry[]): string | undefined {
+    if (target.epoch !== this.#epoch(target.scope)) return;
+    const clean = this.#sanitizeStored(next, forgotten);
+    if (!clean) return;
+    writeSafeMarkdownAtomic(target.filePath, target.parentDir, this.#rootDir, clean);
+    return clean;
   }
 
   async readGlobal(): Promise<string> {
-    const raw = readSafeMarkdownFile(this.#globalPath, this.#rootDir, this.#rootDir);
-    if (!raw) return "";
-    const forgotten = await this.#o.getForgottenTerms?.().catch(() => []) ?? [];
-    return this.#sanitizeStored(raw, forgotten);
+    return (await this.readForScope({ scope: "main" })) ?? "";
   }
 
   async readProject(projectId: string): Promise<string> {
-    if (!projectId?.trim()) return "";
-    const raw = readSafeMarkdownFile(this.#projectPath(projectId), this.#projectsDir, this.#rootDir);
-    if (!raw) return "";
-    const forgotten = await this.#o.getForgottenTerms?.().catch(() => []) ?? [];
-    return this.#sanitizeStored(raw, forgotten);
+    if (!projectId) return "";
+    return (await this.readForScope({ scope: "main", projectId })) ?? "";
   }
 
-  async readForScope(opts: { scope: LivingSummaryScope; projectId?: string }): Promise<string | undefined> {
-    if (opts.scope === "worker_ephemeral") return (await this.readGlobal()) || undefined;
-    const pid = opts.projectId?.trim();
-    const [globalText, projectText] = await Promise.all([this.readGlobal(), pid ? this.readProject(pid) : Promise.resolve("")]);
-    return opts.scope === "main" ? packScopedSummaries(globalText, projectText) : packScopedSummaries(projectText, globalText);
+  async readForScope(opts: SummaryScope, assertAccess?: () => Promise<void>): Promise<string | undefined> {
+    const target = this.#target(opts);
+    if (!target) return;
+    const forgotten = await this.#forgotten();
+    if (assertAccess) await assertAccess();
+    if (!this.#o.access) return this.#read(target, forgotten) || undefined;
+    const access = await this.#o.access.read(opts, target.epoch);
+    if (!access) return;
+    if (target.epoch !== this.#epoch(target.scope)) return;
+    let live = "";
+    for (const file of access.files) {
+      const text = this.#read(this.#sourceFile(target, file), forgotten);
+      if (!text) continue;
+      live = live ? truncateUtf8Markdown(`${live}\n${text.replace(target.header, "").trim()}`) : text;
+      if (Buffer.byteLength(live) >= MAX_LIVING_SUMMARY_BYTES) break;
+    }
+    // Keep revocable excerpts out of the file and out of automatic summarization.
+    const excerpts = access.selected.filter(text => !findMatchingForgottenTerm(text, forgotten))
+      .map(text => cleanTurnSnippet(text, 120)).filter(text => text && !live.includes(text));
+    if (!excerpts.length) return live || undefined;
+    const history = truncateUtf8Markdown(excerpts.map(text => `- ${text}`).join("\n"), live ? MAX_LIVING_SUMMARY_BYTES / 2 : MAX_LIVING_SUMMARY_BYTES);
+    const current = live ? truncateUtf8Markdown(live, MAX_LIVING_SUMMARY_BYTES - Buffer.byteLength(history) - 1) : target.header;
+    return this.#sanitizeStored(`${current}\n${history}`, forgotten) || undefined;
   }
 
-  async updateFromTurn(input: LivingSummaryTurnInput): Promise<void> {
-    if (input.privateHealth || input.containsSensitiveHealth) return;
-    if (hasAppleHealthPrivateMarkers(input.userText) || hasAppleHealthPrivateMarkers(input.assistantText)) return;
-    const cleanUser = stripPromptBreakoutTags(this.#redact(input.userText ?? ""), " ").trim();
-    const cleanAssistant = stripPromptBreakoutTags(this.#redact(input.assistantText ?? ""), " ").trim();
-    if ((!cleanUser && !cleanAssistant) || isSilentCoordinatorReplyText(cleanAssistant)) return;
-    if (hasAppleHealthPrivateMarkers(cleanUser) || hasAppleHealthPrivateMarkers(cleanAssistant)) return;
-    const projectId = input.projectId?.trim() || undefined;
-    await this.#queue.run(async () => {
-      const forgotten = await this.#o.getForgottenTerms?.().catch(() => []) ?? [];
-      await this.#updateTarget("global", undefined, this.#globalPath, this.#rootDir, cleanUser, cleanAssistant, forgotten);
-      if (projectId) {
-        await this.#updateTarget("project", projectId, this.#projectPath(projectId), this.#projectsDir, cleanUser, cleanAssistant, forgotten);
-      }
+  /** MCP writes and automatic updates share one queue and one resolver. */
+  async writeForScope(input: SummaryWrite, assertAccess?: () => Promise<void>): Promise<string | undefined> {
+    const base = this.#target(input);
+    if (!base || hasAppleHealthPrivateMarkers(input.summary)) return;
+    return this.#queue.run(async () => {
+      const forgotten = await this.#forgotten();
+      if (assertAccess) await assertAccess();
+      const entry = this.#sanitizeStored(input.summary, forgotten);
+      if (!entry) return;
+      const access = await this.#o.access?.target({ ...input, unusedRootFile: !base.projectId && !fs.existsSync(base.filePath) }, base.epoch);
+      if (this.#o.access && !access) return;
+      const target = access ? this.#sourceFile(base, access.file) : base;
+      const body = input.section ? `## ${input.section}\n${entry}` : entry;
+      const next = input.action === "append"
+        ? appendSummary(target.header, this.#read(target, forgotten), `${input.section ? `[${input.section}] ` : ""}${entry}`, this.#now())
+        : body.startsWith("#") ? body : `${target.header}\n${body}`;
+      return this.#write(target, next, forgotten);
     });
   }
 
-  async #updateTarget(
-    scope: "global" | "project", projectId: string | undefined, filePath: string, parentDir: string,
-    userText: string, assistantText: string, forgotten: readonly ForgottenTermEntry[],
-  ): Promise<void> {
-    const rawExisting = readSafeMarkdownFile(filePath, parentDir, this.#rootDir);
-    const existing = rawExisting ? this.#sanitizeStored(rawExisting, forgotten) : "";
-    let candidate: string | undefined;
-    if (this.#o.ambientSummarize) {
-      try { candidate = await this.#o.ambientSummarize({ scope, ...(projectId ? { projectId } : {}), existing, userText, assistantText }); }
-      catch { candidate = undefined; }
-    }
-    const cleanCandidate = candidate?.trim() ? stripPromptBreakoutTags(this.#redact(candidate)).trim() : "";
-    if (cleanCandidate && hasAppleHealthPrivateMarkers(cleanCandidate)) return;
-    let next = cleanCandidate
-      ? cleanCandidate
-      : mergeDeterministicSummary({ scope, projectId, existing, userText, assistantText, now: this.#now() });
-    if (hasAppleHealthPrivateMarkers(next)) return;
-    next = this.#sanitizeStored(next, forgotten);
-    if (!next || next === existing || hasAppleHealthPrivateMarkers(next)) return;
-    writeSafeMarkdownAtomic(filePath, parentDir, this.#rootDir, `${next}\n`);
+  async updateFromTurn(input: LivingSummaryTurnInput): Promise<void> {
+    if (input.privateHealth || input.containsSensitiveHealth || input.userText.split(/\r\n?|\n/).some(isAutonomousCoordinatorPromptText)) return;
+    if (hasAppleHealthPrivateMarkers(input.userText) || hasAppleHealthPrivateMarkers(input.assistantText)) return;
+    let userText = stripPromptBreakoutTags(this.#redact(input.userText ?? ""), " ").trim();
+    const reply = stripPromptBreakoutTags(this.#redact(input.assistantText ?? ""), " ").trim();
+    if (isSilentCoordinatorReplyText(reply)) return;
+    // A model reply can repeat an unselected, revoked or private source from its own context.
+    const assistantText = this.#o.access ? "" : reply;
+    if (!userText && !assistantText) return;
+    if (this.#o.access && input.conversationId !== undefined && !input.inputEntryIds?.length) return;
+    if (hasAppleHealthPrivateMarkers(userText) || hasAppleHealthPrivateMarkers(assistantText)) return;
+    const scope = { scope: "main" as const, projectId: input.projectId, conversationId: input.conversationId, inputEntryIds: input.inputEntryIds };
+    const base = this.#target(scope);
+    if (!base) return;
+    await this.#queue.run(async () => {
+      let forgotten = await this.#forgotten();
+      if (input.assertAccess) await input.assertAccess();
+      const access = await this.#o.access?.target({ ...scope, unusedRootFile: !base.projectId && !fs.existsSync(base.filePath) }, base.epoch);
+      if (this.#o.access && !access) return;
+      if (access?.userText !== undefined) userText = access.userText;
+      const target = access ? this.#sourceFile(base, access.file) : base;
+      if (target.epoch !== this.#epoch(target.scope)) return;
+      if (findMatchingForgottenTerm(userText, forgotten) || findMatchingForgottenTerm(assistantText, forgotten)) return;
+      const existing = this.#read(target, forgotten);
+      let candidate: string | undefined;
+      if (this.#o.ambientSummarize) {
+        const { projectId } = target;
+        try {
+          candidate = await this.#o.ambientSummarize({
+            scope: projectId ? "project" : "global", projectId, existing, userText, assistantText,
+          });
+        } catch { candidate = undefined; }
+        // The user may have cleared memory or forgotten a source while the local model was running.
+        forgotten = await this.#forgotten();
+        if (input.assertAccess) await input.assertAccess();
+        if (access && !await this.#o.access?.target(scope, base.epoch, access.file)) return;
+        if (findMatchingForgottenTerm(userText, forgotten) || findMatchingForgottenTerm(assistantText, forgotten)
+          || findMatchingForgottenTerm(existing, forgotten)) return;
+      }
+      if (!candidate?.trim()) {
+        const u = cleanTurnSnippet(userText, 120), a = cleanTurnSnippet(assistantText, 160);
+        if (!u && !a) return;
+        candidate = appendSummary(target.header, existing, u && a ? `${u} → ${a}` : a || u, this.#now());
+      }
+      this.#write(target, candidate, forgotten);
+    });
   }
 }

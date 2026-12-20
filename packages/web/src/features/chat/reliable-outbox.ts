@@ -13,7 +13,10 @@ export type ReliableEnvelope =
   | (Extract<ReliableEnvelopeInput, { type: ChatAct }> & { requestId: string; topicId: string })
   | (Extract<ReliableEnvelopeInput, { type: CmdAct }> & { commandId: string });
 export interface ReliableOutboxAck { deduplicated?: boolean; topicId?: string; conversationId?: number; ticketId?: string; submissionId?: number; delivery?: "queued" | "accepted" }
-export interface ReliableOutboxMetadata { topicId?: string; draftKey?: string; rawUserText?: string; draftAttachments?: DraftAttachment[]; replacesFailed?: { id: string; sequence: number; scope: string } }
+export interface ReliableOutboxMetadata {
+  topicId?: string; draftKey?: string; rawUserText?: string; draftAttachments?: DraftAttachment[];
+  replacesFailed?: { id: string; sequence: number; scope: string }; projectBinding?: string | null;
+}
 export interface ReliableOutboxRecord {
   id: string; scope: string; sequence: number; createdAt: number; envelope: ReliableEnvelope;
   metadata?: ReliableOutboxMetadata; state: "queued" | "sending" | "accepted" | "failed";
@@ -22,7 +25,8 @@ export interface ReliableOutboxRecord {
 export interface ReliableOutboxStorageEvent { scope: string; accepted?: { id: string; sequence: number; ack: ReliableOutboxAck }; removed?: { id: string; sequence: number } }
 export type ReliableOutboxStorage = ReturnType<typeof buildStorage>;
 export interface ReliableOutboxOptions {
-  storage: ReliableOutboxStorage; scope: string; transmit: (envelope: ReliableEnvelope) => Promise<ReliableOutboxAck>;
+  storage: ReliableOutboxStorage; scope: string;
+  transmit: (envelope: ReliableEnvelope, projectBinding?: string | null) => Promise<ReliableOutboxAck>;
   isTransient: (error: unknown) => boolean; onError?: (error: Error) => void; now?: () => number;
   retryBaseMs?: number; maxRetryMs?: number; leaseMs?: number; ownerId?: string; ownsStorage?: boolean;
 }
@@ -549,7 +553,7 @@ export class ReliableOutbox {
       try {
         let ack: ReliableOutboxAck | undefined;
         try {
-          ack = await this.o.transmit(rec.envelope);
+          ack = await this.o.transmit(rec.envelope, rec.metadata?.projectBinding);
         } catch (e) {
           const err = asErr(e, "发送失败");
           const code = "code" in err && typeof err.code === "string" ? err.code : undefined;
@@ -572,7 +576,7 @@ export type SubmissionState = "queued" | "sending" | "accepted" | "unconfirmed_d
 export interface SubmissionBackupInput {
   topicId: string; draftKey: string; rawUserText: string; draftAttachments: DraftAttachment[]; state: SubmissionState;
   envelope:
-    | { type: "chat.send"; topicId: string; expectedConversationId?: number; content: string; attachments?: ChatAttachment[]; replyTo?: ChatReplyReference; requestId: string; whenBusy: "steer"; targetDeviceId?: string }
+    | { type: "chat.send"; topicId: string; expectedConversationId?: number; expectedAssistantRevision?: number; content: string; attachments?: ChatAttachment[]; replyTo?: ChatReplyReference; requestId: string; whenBusy: "steer"; targetDeviceId?: string }
     | { type: "ticket.steer"; ticketId: string; text: string; attachments?: ChatAttachment[]; replyTo?: ChatReplyReference; decisionOptionId?: string; commandId: string };
 }
 export interface PendingSubmissionBackup extends SubmissionBackupInput { localMessageId: number; createdAt: number; localSequence?: number; outboxScope?: string; error?: string; errorCode?: string; submissionId?: number; conversationId?: number }

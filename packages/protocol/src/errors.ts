@@ -1,3 +1,4 @@
+import { EXTERNAL_CLIENT_KIND_LABELS, parseMainBrainProviderId } from "./external-agents.js";
 import { isRecord } from "./zod-common.js";
 
 export type FriendlyErrorKind =
@@ -5,7 +6,7 @@ export type FriendlyErrorKind =
   | "model_not_found" | "image_payload_invalid" | "multimodal_unsupported"
   | "context_overflow" | "rate_limit" | "gateway_unavailable" | "turn_limit"
   | "interrupted" | "unknown";
-export interface FriendlyErrorInput { reason?: string; detail?: string; rawMessage?: string; modelId?: string }
+export interface FriendlyErrorInput { reason?: string; detail?: string; rawMessage?: string; modelId?: string; provider?: string }
 export interface FriendlyErrorDescriptor {
   kind: FriendlyErrorKind; title: string; hint: string; statusCode?: number; rawDetail?: string;
   retryable: boolean; suggestModelSettings: boolean; isUserAbort: boolean;
@@ -71,13 +72,46 @@ export function parseTurnLimitStepCount(input: FriendlyErrorInput): number | und
   return undefined;
 }
 
-const MAIN_BRAIN_ERRORS: Record<string, [FriendlyErrorKind, string, string, boolean]> = {
-  main_brain_quota: ["quota", "主脑订阅额度暂时不足", "Antigravity 订阅额度暂时用完，未自动切换付费 API。请稍后重试，或在「模型设置」切换其他模型。", true],
-  main_brain_offline: ["gateway_unavailable", "主脑设备当前离线", "当前没有在线的 Antigravity 设备可用，未自动切换付费 API。请检查设备连接，或在「模型设置」切换其他模型。", true],
-  main_brain_auth: ["auth", "主脑登录状态已过期", "Antigravity 登录态已过期，请重新登录后重试，或在「模型设置」暂时切换其他模型。", true],
-  main_brain_isolation: ["forbidden", "主脑隔离校验未通过", "检测到 Antigravity 运行环境未通过安全隔离校验，已中止启动。请检查本机配置，或在「模型设置」切换其他模型。", false],
-  main_brain: ["unknown", "主脑未能完成本次回复", "Antigravity 主脑本次执行意外中断，未自动切换付费 API。请点击「重试」，或在「模型设置」切换其他模型。", true],
-};
+const BRAND_PREFIX_LABELS = [...new Set(Object.values(EXTERNAL_CLIENT_KIND_LABELS))]
+  .sort((a, b) => b.length - a.length);
+
+export function resolveMainBrainBrandLabel(input: Pick<FriendlyErrorInput, "provider" | "detail" | "rawMessage">): string | undefined {
+  const kind = parseMainBrainProviderId(input.provider);
+  if (kind) return EXTERNAL_CLIENT_KIND_LABELS[kind];
+  for (const raw of [input.detail, input.rawMessage]) {
+    const text = raw?.trim();
+    if (!text) continue;
+    for (const label of BRAND_PREFIX_LABELS) {
+      if (!text.startsWith(label)) continue;
+      const next = text.slice(label.length, label.length + 1);
+      if (!next || /^[\s'’.,:;!?，。：；！？、()（）\-—]$/u.test(next)) return label;
+    }
+  }
+  return undefined;
+}
+
+function resolveMainBrainErrorCopy(reason: string, brand?: string): [FriendlyErrorKind, string, string, boolean] | undefined {
+  const b = brand ?? "主脑";
+  const prefix = brand ? `${brand} ` : "主脑";
+  switch (reason) {
+    case "main_brain_quota":
+      return ["quota", `${prefix}订阅额度暂时不足`, `${b} 订阅额度暂时用完，未自动切换付费 API。请稍后重试，或在「模型设置」切换其他模型。`, true];
+    case "main_brain_offline":
+      return ["gateway_unavailable", `${prefix}设备当前离线`, `当前没有在线的 ${b} 设备可用，未自动切换付费 API。请检查设备连接，或在「模型设置」切换其他模型。`, true];
+    case "main_brain_auth":
+      return ["auth", `${prefix}登录状态已过期`, `${b} 登录态已过期，请重新登录后重试，或在「模型设置」暂时切换其他模型。`, true];
+    case "main_brain_credential_refresh":
+      return ["auth", `${prefix}凭据刷新失败`, `${b} 刷新登录授权失败或超时，未自动切换付费 API。请检查网络或代理规则后稍后重试，或在「模型设置」切换其他模型。`, true];
+    case "main_brain_isolation":
+      return ["forbidden", `${prefix}隔离校验未通过`, `检测到 ${b} 运行环境未通过安全隔离校验，已中止启动。请检查本机配置，或在「模型设置」切换其他模型。`, false];
+    case "main_brain_model":
+      return ["model_not_found", `${prefix}当前模型不可用`, `${b} 未能识别当前选中的模型，未自动切换付费 API。请刷新客户端模型列表，或在「模型设置」切换其他模型。`, true];
+    case "main_brain":
+      return ["unknown", `${prefix}未能完成本次回复`, `${b} 本次执行意外中断，未自动切换付费 API。请点击「重试」，或在「模型设置」切换其他模型。`, true];
+    default:
+      return undefined;
+  }
+}
 const IMAGE_CONTEXT_TERMS = ["image", "base64", "data:", "mime", "vision", "multimodal", "图片", "图像"];
 const IMAGE_PAYLOAD_DIRECT = ["invalid base64", "expected a base64-encoded", "invalid image", "unsupported image format", "image is too large", "could not process image", "corrupt image", "malformed image"];
 const IMAGE_PAYLOAD_CONTEXTUAL = ["invalid_value", "could not decode", "exceeds maximum", "too large", "url is not accessible", "error while downloading", "failed to download", "invalid data url", "not a valid base64"];
@@ -165,7 +199,7 @@ export function describeKuloError(input: FriendlyErrorInput): FriendlyErrorDescr
   if (reason === "interrupted" || reason === "restart_limit" || (reason === "aborted" && Boolean(detail))) {
     return make("interrupted", "回复生成意外中断", "运行中断或服务重启导致本轮未完成，点击「重试」即可继续生成。", true, false);
   }
-  const mainBrain = reason ? MAIN_BRAIN_ERRORS[reason] : undefined;
+  const mainBrain = reason ? resolveMainBrainErrorCopy(reason, resolveMainBrainBrandLabel(input)) : undefined;
   if (mainBrain) {
     const extraRaw = rawMessage && rawMessage !== detail ? truncateRedacted(rawMessage) : undefined;
     return make(mainBrain[0], mainBrain[1], (sourceText ? redactSecrets(sourceText) : "") || mainBrain[2], mainBrain[3], true, extraRaw ?? null);

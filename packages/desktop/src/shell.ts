@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import {
-  app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage,
+  app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage,
   nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray,
 } from "electron";
 import { RecoveryManager, readReleaseIdentity, verifyReleaseIdentity } from "@kulo/recovery";
@@ -19,6 +19,7 @@ import { createDesktopTrayController, loadDesktopTrayIcon } from "./desktop-tray
 import { createDesktopFileActions, type DesktopFileConnection } from "./file-actions.js";
 import { createDesktopNotifications, formatDockBadgeText, normalizeDesktopBadgeCount } from "./notifications.js";
 import { configureDesktopSystemPermissionHandlers, createDesktopSystemPermissions } from "./system-permissions.js";
+import { configureDesktopMediaPermissions } from "./media-permissions.js";
 import { createDesktopIntentQueue, DesktopStartupReady, tryAttachExternalHostRuntime, type DesktopBootIntent } from "./shell-lifecycle.js";
 import { configureDesktopUiFailureHandler } from "./ui-failure.js";
 import { createBufferedDesktopLogger } from "./desktop-log.js";
@@ -116,7 +117,7 @@ const notifs = createDesktopNotifications({
     const drop = () => activeNotifs.delete(n);
     n.on("click", () => { drop(); onClick(); }); n.on("close", drop); n.show();
   },
-  onFocusWindow: (topicId) => { focusWindow(); if (topicId) dispatchIntent({ type: "notification-open", topicId }); },
+  onFocusWindow: (topicId, eventId) => { focusWindow(); if (topicId) dispatchIntent({ type: "notification-open", topicId, eventId }); },
 });
 
 function focusWindow() {
@@ -132,7 +133,7 @@ function dispatchIntent(intent: DesktopBootIntent) {
     if (intent.type === "notification-open" || menu.shouldRevealWindowForCommand(intent.command)) bootIntentQueue.enqueue(intent);
     return;
   }
-  if (intent.type === "notification-open") { send("kulo:notification-open", { topicId: intent.topicId }); return; }
+  if (intent.type === "notification-open") { send("kulo:notification-open", { topicId: intent.topicId, eventId: intent.eventId }); return; }
   const w = liveWin();
   if (!w) return;
   if (!w.isVisible()) { if (!menu.shouldRevealWindowForCommand(intent.command)) return; focusWindow(); }
@@ -149,9 +150,6 @@ async function openExternal(value: string) {
 
 function configureSession() {
   const ses = session.fromPartition(identity.sessionPartition);
-  const isMain = (wc: unknown, origin: string | undefined, main: boolean) => wc === window?.webContents && trusted(origin) && main;
-  const allow = (p: string) => p === "fullscreen" || p === "clipboard-sanitized-write";
-  const micOk = () => (plat === "darwin" || plat === "win32" ? systemPreferences.getMediaAccessStatus("microphone") !== "denied" : true);
   ses.webRequest.onHeadersReceived((d, cb) => {
     const responseHeaders = { ...d.responseHeaders };
     if (st.csp && d.webContentsId === window?.webContents.id && trusted(d.url) && d.resourceType === "mainFrame") {
@@ -166,14 +164,9 @@ function configureSession() {
     }
     cb({ requestHeaders });
   });
-  ses.setPermissionCheckHandler((wc, p, origin, d) => isMain(wc, origin, d.isMainFrame) && (p === "media" ? d.mediaType === "audio" && micOk() : allow(p)));
-  ses.setPermissionRequestHandler((wc, p, cb, d) => {
-    if (!isMain(wc, d.requestingUrl, d.isMainFrame)) return cb(false);
-    if (p !== "media") return cb(allow(p));
-    const types = "mediaTypes" in d ? d.mediaTypes : undefined;
-    if (!types?.length || types.some((x) => x !== "audio")) return cb(false);
-    if (plat === "darwin") void systemPreferences.askForMediaAccess("microphone").then(cb).catch(() => cb(false));
-    else cb(micOk());
+  configureDesktopMediaPermissions(ses, {
+    platform: plat, owner: liveWin, trusted, locale, systemPreferences, desktopCapturer, log,
+    popup: (w, items, onClose) => Menu.buildFromTemplate(items).popup({ window: w, callback: onClose }),
   });
 }
 
@@ -227,7 +220,10 @@ function createWindow(): BrowserWindow {
     closeCtrl.handleWillPreventUnload(e, st.quitting, () => ask("reload", "reloadWarnTitle", "reloadWarnDetail"), bgRun(), () => ask("discardQuit", "quitWarnTitle", "quitWarnDetail"));
   });
   w.on("focus", () => applyBadge(0));
-  w.on("close", (e) => closeCtrl.handleClose(e, w, st.quitting, bgRun()));
+  // macOS can emit "hide" merely because another window covers this one.
+  w.on("close", (e) => closeCtrl.handleClose(e, w, st.quitting, bgRun(), () => {
+    if (liveWin() === w && !wc.isDestroyed()) send("kulo:stop-sharing", undefined);
+  }));
   w.on("leave-full-screen", () => closeCtrl.handleLeaveFullScreen(w, st.quitting));
   w.on("closed", () => { closeCtrl.clearPendingReload(); if (window === w) { window = undefined; st.ready = false; } });
   wc.on("render-process-gone", (_e, d) => { log(`界面进程退出：${d.reason}`); if (!st.quitting) void recover("界面进程已退出，请重新打开窗口。"); });

@@ -143,11 +143,12 @@ export function createMainWindowCloseController(reloadWindowMs = 2_000) {
   let hideAfterFs = false, pendingReload = false, timer: ReturnType<typeof setTimeout> | undefined;
   const clearPendingReload = () => { pendingReload = false; if (timer) { clearTimeout(timer); timer = undefined; } };
   return {
-    handleClose(e: { preventDefault(): void }, win: CloseWin, isQuitting: boolean, keepBg = true) {
+    handleClose(e: { preventDefault(): void }, win: CloseWin, isQuitting: boolean, keepBg = true, onBackgroundClose?: () => void) {
       if (isQuitting) return;
       if (!keepBg) { hideAfterFs = false; return; }
       e.preventDefault();
       if (win.isDestroyed()) return;
+      onBackgroundClose?.();
       if (win.isFullScreen()) { hideAfterFs = true; win.setFullScreen(false); } else { hideAfterFs = false; win.hide(); }
     },
     handleLeaveFullScreen(win: CloseWin, isQuitting: boolean) {

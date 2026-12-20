@@ -43,6 +43,8 @@ export const isSameOriginHttpRequest = (req: IncomingMessage, origin: (r: Incomi
   req.headers["sec-fetch-site"] !== "cross-site" && (!req.headers.origin || req.headers.origin === origin(req));
 export const isDesktopOwnerAuth = (a: HubRequestAuthority, url: URL): boolean =>
   a.hasOwnerHubControl && !a.isSshPrincipal && !a.isMobilePrincipal && a.authSource === "bearer" && !url.searchParams.has("token");
+export const hasPersonalAccess = (a: HubRequestAuthority): boolean =>
+  !a.isSshPrincipal && (a.hasOwnerHubControl || a.isTrustedMobilePeer === true);
 
 function connectorHttpsOrigin(value: string | string[] | undefined): string | undefined {
   if (typeof value !== "string" || value.length > 260) return;

@@ -1,7 +1,7 @@
 import http from "node:http";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
-  ANDROID_ACTIONS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText,
+  ANDROID_ACTIONS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, isExactModelId, redactSensitiveText,
   type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
 import { CTRL_RE, errMsg, FORBIDDEN, isObj } from "./external-agent-rpc.js";
@@ -74,7 +74,7 @@ export interface LoopbackMcpServer<N extends string = string> {
 async function startLoopbackMcp<N extends string>(cfg: {
   serverName: N; label: string; instructions: string; tools: readonly McpToolDef[];
   validateArgs: (name: string, args: unknown) => args is Record<string, unknown>;
-  invoke: (name: string, args: Record<string, unknown>) => Promise<unknown>;
+  invoke: (name: string, args: Record<string, unknown>, callId?: string) => Promise<unknown>;
   redact?: (text: string) => string; requestTimeoutMs: number;
 }): Promise<LoopbackMcpServer<N>> {
   const bearer = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
@@ -154,7 +154,8 @@ async function startLoopbackMcp<N extends string>(cfg: {
       return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
     }
     try {
-      const serialized = JSON.stringify(await cfg.invoke(params.name, args));
+      const callId = id == null ? undefined : createHash("sha256").update(JSON.stringify([typeof id, id])).digest("hex");
+      const serialized = JSON.stringify(await cfg.invoke(params.name, args, callId));
       if (serialized === undefined || Buffer.byteLength(serialized) > RESULT_LIMIT) {
         throw new Error(`${cfg.label} result unbounded`);
       }
@@ -399,6 +400,7 @@ export interface MainBrainMcpScope {
   runId: string; taskId: string; runEpoch: number; cwd: string; conversationId: number; turnToken: string;
 }
 export interface MainBrainMcpInvocation extends MainBrainMcpScope {
+  callId?: string;
   scopeKind: "main"; allowSubagents: false; name: MainBrainMcpToolName; args: Record<string, unknown>;
 }
 export interface MainBrainMcpOptions extends MainBrainMcpScope {
@@ -418,19 +420,20 @@ const LIFE_ACTIONS = [
 ] as const;
 
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
-  kulo_memory: T("kulo_memory", "Personal long-term memory. recall: distilled facts by keywords and/or UTC date window (after/before YYYY-MM-DD; query optional when dated; limit<=20; hits carry YYYY-MM-DD dates; avoid repeating >3-4 recall queries in one turn — narrow dates/scope or state plainly if no record exists). retain: save a durable fact (no secrets). history_search: verbatim past chat text (query<=256 chars).", O({
-    action: E(["recall", "retain", "history_search"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
-    after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation"]),
+  kulo_memory: T("kulo_memory", "Recall facts by query or UTC after/before (YYYY-MM-DD). Limit to 3-4 searches. Retain proposes one fact (2-120 chars, no secrets). Do not report pending_review as saved. For authorized quotes use history_search (query up to 256 chars, personal or project scope, nextCursor), then history_read by ref. Preserve citation, verify dates/counts and disclose gaps.", O({
+    action: E(["recall", "retain", "history_search", "history_read"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
+    after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),
+    mode: E(["phrase", "keywords"]), ref: S(40), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Dispatch device/code/file/analysis/research/terminal task to an external specialist agent (supports task_kind, project_id or validated workspace_dir, optional workspace_mode — omit for optimal host default — inline_wait_ms up to 24000, and delayed/repeating schedules). If the response has background_running=true (no inline_delivery), do NOT poll kulo_tasks in a loop — inform the user briefly and end your turn so Kulo wakes you via [KULO_WORKER_RELAY].", O({
+  kulo_dispatch: T("kulo_dispatch", "Delegate to an external specialist. For exact models use agent + model_id from kulo_tasks environment. Prefer default workspace_mode, inline_wait_ms up to 24000. If background_running, inform the user and end the turn. Do not poll. Await Kulo relay.", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
-    project_id: S(120), agent: S(120), task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
+    project_id: S(120), agent: S(200), model_id: S(256), task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
     read_only: B(), workspace_dir: S(4096), workspace_mode: E(["staged", "direct", "read_only"]),
     inline_wait_ms: I(0, 24_000), scope: S(4000),
-    acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000),
+    acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000), preference_ids: A(S(128), 16),
   }, ["goal"]), false),
-  kulo_tasks: T("kulo_tasks", "Inspect, steer, stop background tasks, inspect/apply staged diffs, or decide pending external permissions and host actions. Note: status='ready' (completed=true) means the worker has ALREADY finished — deliver the result (or apply staged diff if has_pending_staged_diff=true) instead of polling.", O({
-    action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action"]),
+  kulo_tasks: T("kulo_tasks", "Inspect, steer or stop tasks, review staged changes and approvals. Environment lists devices, projects and agents. Ready means finished. Check pending diffs before reporting applied.", O({
+    action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment"]),
     task_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
     file_path: S(4096), paths: A(S(4096), 256), allow_conflicts: B(), ask_user: B(), command_id: S(200),
     permission_id: S(200), run_epoch: I(1, 10_000), mode: E(["decide", "ask_user"]), choice_id: S(200),
@@ -447,12 +450,14 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     env_id: S(120), thread_id: S(200), folder: S(120), unread: B(),
     from: S(200), to: S(200), subject: S(240), body: S(8000),
   }, ["action"]), false),
-  kulo_schedule: T("kulo_schedule", "Manage native recurring check-ins (daily/weekly/interval/cron), watch rules, and quiet hours.", O({
+  kulo_schedule: T("kulo_schedule", "Manage recurring check-ins, watch rules and quiet hours. For checkin_skip/checkin_move pass plan_version=version, expected_at=nextRunAt, next_at (move only, epoch ms). Set sources for required connectors, preference_ids for confirmed dependencies. Use delivery=always for promised reports, lark_changes only for change-only Lark monitoring.", O({
     action: E([
-      "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete",
+      "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete", "checkin_skip", "checkin_move",
       "watch_list", "watch_create", "watch_update", "watch_pause", "watch_resume", "watch_delete", "set_quiet_hours",
     ]),
-    checkin_id: S(120), domain: E(["general", "health"]), current_topic_only: B(),
+    plan_version: I(1, Number.MAX_SAFE_INTEGER), expected_at: I(1, Number.MAX_SAFE_INTEGER), next_at: I(1, Number.MAX_SAFE_INTEGER),
+    checkin_id: S(120), domain: E(["general", "health"]), current_topic_only: B(), delivery: E(["always", "lark_changes"]),
+    sources: A(E(["lark", "spark", "home-assistant", "macos-notifications"]), 4), preference_ids: A(S(128), 16),
     title: S(120), instruction: S(1000), enabled: B(),
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7), every_seconds: I(1800, 2_592_000), cron_expr: S(120),
@@ -498,23 +503,42 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     duration_seconds: I(1, 60), count: I(1, 10),
   }, ["action"]), false),
 };
+// Leave repetitive string length hints off the model-facing copy. The full schema remains
+// authoritative for every call. Keep text budgets, enums, required keys and nested shapes.
+function advertisedSchema(field: SchemaField, name?: string): SchemaField {
+  const out = { ...field };
+  if (out.type === "string") {
+    delete out.minLength;
+    if (out.maxLength !== undefined && out.maxLength <= 256 && name !== "ref") delete out.maxLength;
+  }
+  if (out.items) out.items = advertisedSchema(out.items);
+  if (out.properties) out.properties = Object.fromEntries(Object.entries(out.properties).map(([k, f]) => [k, advertisedSchema(f, k)]));
+  return out;
+}
+const mainValidators = new Map<string, SchemaField>(MAIN_BRAIN_MCP_TOOL_NAMES.map(n => [n, MAIN_BRAIN_SPEC_MAP[n].inputSchema]));
 export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
-  MAIN_BRAIN_MCP_TOOL_NAMES.map((name) => MAIN_BRAIN_SPEC_MAP[name]);
+  MAIN_BRAIN_MCP_TOOL_NAMES.map(name => ({ ...MAIN_BRAIN_SPEC_MAP[name], inputSchema: advertisedSchema(MAIN_BRAIN_SPEC_MAP[name].inputSchema) }));
 
 export function validateMainBrainToolArguments(name: string, value: unknown): value is Record<string, unknown> {
-  const def = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === name);
-  if (!def || !isObj(value) || !validBySchema(value, def.inputSchema, true)) return false;
+  const schema = mainValidators.get(name);
+  if (!schema || !isObj(value) || !validBySchema(value, schema, true)) return false;
   if (name === "kulo_memory") {
+    if (value.action === "history_read") return typeof value.ref === "string" && /^[a-f0-9]{40}$/.test(value.ref)
+      && Object.keys(value).every(k => ["action", "ref", "offset", "max_chars"].includes(k));
+    if (value.ref !== undefined || value.offset !== undefined || value.max_chars !== undefined) return false;
+    if (value.action === "history_search") return typeof value.query === "string" && nonBlank(value.query) && value.query.length <= 256;
+    if (value.cursor !== undefined || value.mode !== undefined) return false;
     if (value.action === "retain") return nonBlank(value.content);
     return nonBlank(value.query) || (value.action === "recall" && (nonBlank(value.after) || nonBlank(value.before)));
   }
   if (name === "kulo_dispatch") {
     return nonBlank(value.goal) && (value.repeat_every_seconds === undefined || nonBlank(value.execute_at))
+      && (value.model_id === undefined || (nonBlank(value.agent) && isExactModelId(value.model_id)))
       && !(value.read_only === true && value.workspace_mode !== undefined && value.workspace_mode !== "read_only");
   }
   if (name === "kulo_tasks") {
     const act = value.action;
-    if (act === "status") return true;
+    if (act === "status" || act === "environment") return true;
     if (act === "inspect" || act === "stop" || act === "diff" || act === "apply") return nonBlank(value.task_id);
     if (act === "steer") return nonBlank(value.task_id) && nonBlank(value.text);
     if (act === "approve_permission") {
@@ -535,6 +559,8 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
   if (name === "kulo_schedule") {
     const act = value.action;
     if (act === "checkin_create") return nonBlank(value.title) && nonBlank(value.instruction) && nonBlank(value.schedule_kind);
+    if (act === "checkin_skip" || act === "checkin_move") return nonBlank(value.checkin_id) && value.plan_version !== undefined &&
+      value.expected_at !== undefined && (act === "checkin_move") === (value.next_at !== undefined);
     if (act === "checkin_update" || act === "checkin_pause" || act === "checkin_resume" || act === "checkin_delete") return nonBlank(value.checkin_id);
     if (act === "watch_update" || act === "watch_pause" || act === "watch_resume" || act === "watch_delete") return nonBlank(value.rule_id);
     return true;
@@ -594,8 +620,8 @@ export function startMainBrainMcp(o: MainBrainMcpOptions): Promise<MainBrainMcpS
     tools, redact: o.redact, requestTimeoutMs: 90_000,
     validateArgs: (name, args): args is Record<string, unknown> =>
       enabledNames.has(name) && validateMainBrainToolArguments(name, args),
-    invoke: (name, args) => o.handler({
-      scopeKind: "main", runId: o.runId, taskId: o.taskId, runEpoch: o.runEpoch, cwd: o.cwd,
+    invoke: (name, args, callId) => o.handler({
+      ...(callId && { callId }), scopeKind: "main", runId: o.runId, taskId: o.taskId, runEpoch: o.runEpoch, cwd: o.cwd,
       allowSubagents: false, conversationId: o.conversationId, turnToken: o.turnToken,
       name: name as MainBrainMcpToolName, args,
     }),

@@ -33,6 +33,7 @@ function listen<T>(ch: string, parse: (v: unknown) => T | null, cb: (v: T) => vo
 if (process.isMainFrame) {
   contextBridge.exposeInMainWorld("kuloDesktop", {
     ready: (): Promise<void> => ipcRenderer.invoke("kulo:ui-ready"),
+    onStopSharing: (cb: () => void) => listen<void>("kulo:stop-sharing", () => undefined, cb),
     onCommand: (cb: (cmd: DesktopAppCommand) => void) =>
       listen("kulo:app-command", (c) => (typeof c === "string" && APP_COMMANDS.has(c) ? (c as DesktopAppCommand) : null), cb),
     openFile: (id: string, target: "default" | "browser") => invoke<void>("kulo:open-file", "文件操作", id, target),
@@ -41,10 +42,12 @@ if (process.isMainFrame) {
       opts === undefined ? invoke<string | null>("kulo:pick-directory", "目录选择") : invoke<string | null>("kulo:pick-directory", "目录选择", opts),
     notify: (payload: DesktopNotificationPayload): Promise<boolean> => ipcRenderer.invoke("kulo:notify", payload),
     setBadge: (count: number | boolean): Promise<void> => ipcRenderer.invoke("kulo:badge-set", count),
-    onNotificationOpen: (cb: (target: { topicId: string }) => void) =>
+    onNotificationOpen: (cb: (target: { topicId: string; eventId?: string }) => void) =>
       listen("kulo:notification-open", (p) => {
-        const id = p && typeof p === "object" && !Array.isArray(p) ? (p as { topicId?: unknown }).topicId : undefined;
-        return typeof id === "string" && /^[a-zA-Z0-9_-]{1,120}$/.test(id) ? { topicId: id } : null;
+        if (!p || typeof p !== "object" || Array.isArray(p)) return null;
+        const { topicId, eventId } = p as Record<string, unknown>;
+        if (typeof topicId !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/.test(topicId)) return null;
+        return typeof eventId === "string" && /^[a-zA-Z0-9_.:-]{1,160}$/.test(eventId) ? { topicId, eventId } : { topicId };
       }, cb),
     preferences: {
       get: () => invoke<DesktopPreferences>(`${PREF}get`, "桌面偏好操作"),

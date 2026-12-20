@@ -40,6 +40,16 @@ function assertExpectedTopic(state: Readonly<SettingsAssistantState> | undefined
   if (topicId(state?.conversationId) !== expected) throw new Error("设置对话已更新，请重试当前操作。");
 }
 
+// Direct chat has no isolated settings tools. Only free-text turns require
+// the settings model. Forms, confirmations and revocations remain independent.
+function assertSettingsChat(model: Pick<P.ModelGatewayConfig, "defaultModel" | "mainBrain">) {
+  if (model.defaultModel.trim()) return;
+  if (P.isMainBrainProviderId(model.mainBrain?.provider)) {
+    throw Object.assign(new Error("当前 AI 不支持设置对话，请直接在设置页操作。"), { code: "settings_form_required" });
+  }
+  throw Object.assign(new Error("请先连接并选择一个模型。"), { code: "model_not_selected" });
+}
+
 export class SettingsAssistant implements DeviceAssistantHost {
   readonly #h: CX.SettingsAssistantHost;
   readonly #clients = new Map<string, ClientSlot>();
@@ -210,18 +220,19 @@ export class SettingsAssistant implements DeviceAssistantHost {
       const doc = await this.#snap();
       if (requestId && doc?.submitted.includes(requestId)) return;
       if (expectedTopicId !== undefined) assertExpectedTopic(doc, expectedTopicId);
-      if (!this.#h.settings().blocks.model.value.defaultModel.trim()) throw Object.assign(new Error("请先连接并选择一个模型。"), { code: "model_not_selected" });
+      assertSettingsChat(this.#h.settings().blocks.model.value);
       await CX.restoreSettingsHistory(this.#h.harness, this.#redact);
       const conv = (await this.#ensureConv(true))!;
       if (await this.#isBusy(conv)) throw new Error("设置助手正在处理上一条请求。");
       const text = this.#h.processText ? (await this.#h.processText(content, requestId ? `settings:${context.clientId}:${requestId}` : undefined)).text : content;
       const trimmed = text.trim();
-      const prepared = this.#h.prepareInput(trimmed, attachments, principalId);
-      const { sourceDevice: source } = CX.resolveSettingsDeviceContext({ principalId, deviceView: this.#h.deviceController?.()?.view(context.clientId), envs: this.#h.envs() });
-      const entry = CX.buildSettingsUserEntry({ text: trimmed, attachments: prepared.attachments, source, requestId });
       await this.#configureConv(conv, context, false, BG);
-      await this.#commitDoc(async (s, tx) => {
+      const bound = await this.#commitDoc(async (s, tx) => {
         const settings = await tx.doc(KuloSettingsDoc);
+        assertSettingsChat(settings.model);
+        const prepared = await this.#h.prepareInput(trimmed, attachments, principalId, tx);
+        const { sourceDevice: source } = CX.resolveSettingsDeviceContext({ principalId, deviceView: this.#h.deviceController?.()?.view(context.clientId), envs: this.#h.envs() });
+        const entry = CX.buildSettingsUserEntry({ text: trimmed, attachments: prepared.attachments, source, requestId });
         await conv.admit(tx, { type: "input", content: prepared.content, entry, whenBusy: "reject", ...(requestId ? { requestId } : {}) });
         Object.assign(s, { turnContext: cp(context), observedRevisions: cp(settings.revisions) });
         delete s.observedWorkspace;
@@ -233,8 +244,9 @@ export class SettingsAssistant implements DeviceAssistantHost {
         hist.view.module ??= context.module;
         hist.view.updatedAt = Date.now();
         if (requestId) s.submitted = [...s.submitted, requestId].slice(-256);
+        return prepared.attachments;
       });
-      this.#h.bindAttachments(prepared.attachments, Number(conv.id), principalId);
+      this.#h.bindAttachments(bound, Number(conv.id), principalId);
       await this.#emit();
     });
   }

@@ -61,7 +61,11 @@ describe("AgentProfileCard, AgentTerminal, and layout CSS", () => {
       target: { topicId: "design", title: "界面设计" }, state: "speaking",
       startedAt: Date.now(), muted: false, minimized: false, captionsEnabled: true, captions: [],
     }));
-    has(rTerm(true), ["界面设计", 'data-state="speaking"']);
+    has(rTerm(true), ["界面设计", 'data-state="speaking"', 'data-call-view="audio"', "正在说话"]);
+    mockVoice(callCtx({ ...call0, state: "listening", live: { standby: true, mode: "voice" } }));
+    has(rTerm(), ["待机中", "说话即可唤醒"], ["正在聆听"]);
+    mockVoice(callCtx({ ...call0, state: "listening", video: { source: "camera", stream: {}, camera: true, busy: false } }));
+    has(rTerm(), ['data-call-view="video"', 'aria-label="摄像头预览"'], ['data-call-view="audio"']);
 
     expect(css).toMatch(/\.kulo-agent-profile-header\s*\{[^}]*\bdisplay:\s*grid\b/);
     expect(css).toMatch(/\.kulo-agent-profile-header\s*>\s*\.kulo-cat-picker-trigger\s*\{[^}]*\bz-index:\s*1\b/);

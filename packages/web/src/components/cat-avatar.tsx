@@ -9,8 +9,30 @@ const pos = (col: CatFrame, row: number) => `${col * 100 / (CAT_SHEET_GRID - 1)}
 
 export function catFrameStyle(app: ReturnType<typeof getCatAppearance>, frame: CatFrame): CSSProperties {
   const [x, y, size] = getCatAppearanceCrop(app.id);
-  const scale = `${CAT_NATIVE_FRAME_SIZE / size * 100}%`;
-  return { backgroundImage: `url("${CAT_SHEET_URLS[app.sheet]}")`, backgroundPosition: pos(frame, app.row), width: scale, height: scale, left: `${-x / size * 100}%`, top: `${-y / size * 100}%` };
+  // Keep hats inside the circle. Center full-body poses and anchor portraits at the base.
+  const fullBody = size === CAT_NATIVE_FRAME_SIZE;
+  const target = fullBody ? 86 : 92;
+  const inset = (100 - target) / 2;
+  const scale = `${CAT_NATIVE_FRAME_SIZE / size * target}%`;
+  return {
+    backgroundImage: `url("${CAT_SHEET_URLS[app.sheet]}")`, backgroundPosition: pos(frame, app.row),
+    width: scale, height: scale, left: `${inset - x / size * target}%`,
+    top: `${(fullBody ? inset : 2 * inset) - y / size * target}%`,
+  };
+}
+
+function loadSheet(el: HTMLElement, sheet: number, onReady?: () => void) {
+  const img = new Image();
+  delete el.dataset.assetState;
+  const unbind = listenAll([
+    [img, "load", () => { el.dataset.assetState = "ready"; onReady?.(); }],
+    [img, "error", () => {
+      el.dataset.assetState = "error";
+      console.error(`Kulo cat image could not be loaded: ${CAT_SHEET_URLS[sheet]}`);
+    }],
+  ]);
+  img.src = CAT_SHEET_URLS[sheet]!;
+  return unbind;
 }
 
 export function CatAvatar({ state = "idle", appearance = "auto", animated = true, attentionTarget = null, reactionKey = 0, className = "" }: {
@@ -24,7 +46,6 @@ export function CatAvatar({ state = "idle", appearance = "auto", animated = true
   const initialFrame = catMotion(state, 0, { reduced: !animated || reduced }).frame;
 
   useEffect(() => {
-    if (!animated) return;
     const el = elRef.current!;
     const sprite = spriteRef.current!;
     const clock = timeline.current;
@@ -41,11 +62,13 @@ export function CatAvatar({ state = "idle", appearance = "auto", animated = true
     const still = reduced || getReducedContentMotion();
     el.dataset.reducedMotion = String(still);
     el.dataset.animated = "false";
-    if (still) return write(catMotion(state, now - clock.since, { reduced: true }).frame);
+    if (!animated || still) {
+      write(catMotion(state, now - clock.since, { reduced: true }).frame);
+      return loadSheet(el, selected.sheet);
+    }
 
     let loaded = false;
     let visible = typeof IntersectionObserver === "undefined";
-    let disposed = false;
     let hoverTimer: ReturnType<typeof setTimeout> | undefined;
     const loop = createCatAnimationLoop(() => {
       const at = performance.now();
@@ -73,32 +96,18 @@ export function CatAvatar({ state = "idle", appearance = "auto", animated = true
       if ((e as PointerEvent).pointerType !== "touch" && catCanReact(state)) hoverTimer = setTimeout(react, 650);
     };
     const target = el.closest("button") ?? el;
-    const img = new Image();
-    const onLoad = () => {
-      if (disposed) return;
-      loaded = true;
-      el.dataset.assetState = "ready";
-      update();
-    };
     const unbind = listenAll([
       [target, "pointerenter", hover], [target, "pointerleave", () => clearTimeout(hoverTimer)], [target, "focus", react],
-      [document, "visibilitychange", update], [img, "load", onLoad],
-      [img, "error", () => {
-        if (disposed) return;
-        el.dataset.assetState = "error";
-        console.error(`Kulo cat animation could not be loaded: ${CAT_SHEET_URLS[selected.sheet]}`);
-        loop.setActive(false);
-      }],
+      [document, "visibilitychange", update],
     ]);
     const obs = typeof IntersectionObserver !== "undefined" ? new IntersectionObserver(([entry]) => {
       visible = entry?.isIntersecting === true;
       update();
     }) : undefined;
     obs?.observe(el);
-    img.src = CAT_SHEET_URLS[selected.sheet]!;
-    if (img.complete && img.naturalWidth > 0) onLoad();
+    const unbindSheet = loadSheet(el, selected.sheet, () => { loaded = true; update(); });
     return () => {
-      disposed = true;
+      unbindSheet();
       clearTimeout(hoverTimer);
       loop.dispose();
       obs?.disconnect();

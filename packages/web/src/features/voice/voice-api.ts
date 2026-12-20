@@ -21,7 +21,7 @@ export const voiceApi = {
   probe: () => post<P.VoiceSnapshot>("/api/voice/call/probe"),
   transcribe: (body: { assetId: string; topicId?: string; projectId?: string; clientId: string }, signal?: AbortSignal) =>
     post<{ transcript: P.MediaTranscript }>("/api/voice/transcribe", body, signal),
-  createCall: (body: { topicId: string; projectId?: string; clientId: string; commandId: string }, signal?: AbortSignal) =>
+  createCall: (body: { topicId: string; projectId?: string; clientId: string; commandId: string; webrtc?: true }, signal?: AbortSignal) =>
     post<P.VoiceCallSession>("/api/voice/calls", body, signal),
   closeCall: (id: string, clientId: string) =>
     apiRequest<void>(`/api/voice/calls/${encodeURIComponent(id)}`, { method: "DELETE", body: { clientId } }),

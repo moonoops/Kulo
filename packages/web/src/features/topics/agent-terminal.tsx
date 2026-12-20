@@ -116,7 +116,8 @@ export function useAgentCompanion(p: Snap & { voice: VoiceWorkspace | null }) {
   let act = base.state === "success" && !doneId ? idleAct() : base;
   if (on) {
     if (calling && call) {
-      act = call.state === "speaking" ? mk("speaking", tr("正在说话", "Speaking")) : call.state === "listening" ? listenAct(call.muted)
+      act = call.live?.standby ? mk("idle", tr("待机中", "On standby"))
+        : call.state === "speaking" ? mk("speaking", tr("正在说话", "Speaking")) : call.state === "listening" ? listenAct(call.muted)
         : call.state === "working" ? thinkAct() : mk("idle", tr("连接中…", "Connecting…"));
     } else if (call?.error) act = mk("error", tr("通话中断", "Call interrupted"), undefined, "danger");
     else if (voice?.recordingActive) act = listenAct();
@@ -127,6 +128,7 @@ export function useAgentCompanion(p: Snap & { voice: VoiceWorkspace | null }) {
 }
 export function AgentProfileCard(p: {
   agentName: string; connected: boolean; activity: Act; selected?: boolean;
+  callView?: "audio" | "video";
   onOpenChat: () => void; buttonRef?: Ref<HTMLButtonElement>; attentionTarget?: HTMLElement | null;
 }) {
   const { agentName: name, connected: on } = p;
@@ -138,7 +140,7 @@ export function AgentProfileCard(p: {
     p.onOpenChat();
   };
   return (
-    <div className="kulo-agent-profile-header">
+    <div className="kulo-agent-profile-header" data-call-view={p.callView}>
       <CatPicker><CatAvatar state={p.activity.state} appearance={appearance} animated={animated}
         className="kulo-agent-profile-avatar" attentionTarget={p.attentionTarget} reactionKey={key} /></CatPicker>
       <Button ref={p.buttonRef} variant="ghost" className="kulo-agent-profile-overview"
@@ -150,7 +152,7 @@ export function AgentProfileCard(p: {
               <i data-connected={on} aria-hidden="true" className={`size-1.5 flex-none rounded-full ${on ? "bg-success" : "bg-muted"}`} />{on ? t("在线", "Online") : t("重连中", "Reconnecting")}
             </span>
           </span>
-          <span className="text-xs text-muted">{t("主会话", "Main chat")}</span>
+          <span className="text-xs text-muted">{p.callView && on ? p.activity.label : t("主会话", "Main chat")}</span>
         </span>
       </Button>
     </div>
@@ -172,17 +174,18 @@ export function AgentTerminal(p: Omit<Snap, "scope" | "tickets"> & {
     prev.current = !!sc;
   }, [!!sc, !!call]);
   const comp = useAgentCompanion({ scope: p.activityScope ?? "root", connected: on, entries, live, tickets, voice });
+  const callView = !sc || sc.state === "ended" ? undefined : sc.video?.source ? "video" : "audio";
   const off = !on || !!(voice?.loading || voice?.recordingActive);
   return (
     <section className="kulo-agent-profile" data-calling={!!sc} aria-label={t(`${name} 主会话与通话`, `${name} main chat and call`)}>
-      <AgentProfileCard {...comp} buttonRef={chatRef} agentName={name} connected={on} selected={p.mainChatSelected} onOpenChat={p.onAgentClick} />
+      <AgentProfileCard {...comp} callView={callView} buttonRef={chatRef} agentName={name} connected={on} selected={p.mainChatSelected} onOpenChat={p.onAgentClick} />
       {sc && voice && (
-        <VoiceCallPanel call={sc} agentName={name} onToggleMute={voice.call.toggleMute} retryDisabled={off}
+        <VoiceCallPanel call={sc} agentName={name} onToggleMute={voice.call.toggleMute} onToggleVideo={voice.call.toggleVideo} retryDisabled={off}
           onHangup={() => {
             voice.call.hangup();
             p.onCallClosed?.();
           }}
-          onRetry={() => { if (!off) void voice.call.start(sc.target); }} onOpenChat={() => p.onOpenCallTopic(sc.target.topicId)} />
+          onRetry={() => { if (!off) void voice.call.retry(); }} onOpenChat={() => p.onOpenCallTopic(sc.target.topicId)} />
       )}
     </section>
   );

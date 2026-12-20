@@ -3,13 +3,13 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useS
 import { Button, Spinner } from "@heroui/react";
 import { formatSideQuestionInsertDraft, isMainBrainProviderId } from "@kulo/protocol";
 import { ConfirmDialog } from "./components/confirm-dialog";
-import { StatusAlert } from "./components/ui-primitives";
 import { useKuloHubConnection } from "./kulo-api";
 import { useKuloAppearance } from "./kulo-appearance";
 import { AttachmentLightbox, composerPlaceholder, KuloComposer } from "./kulo-composer";
 import { translate as t, useI18n } from "./kulo-i18n";
 import { KuloIcon } from "./kulo-icon";
 import type { PendingSubmissionBackup } from "./features/chat/reliable-outbox";
+import { HistoryCitationContext } from "./features/chat/memory-source";
 import { ConversationMessageList } from "./features/chat/conversation-message-row";
 import { ConversationOutline, ConversationScene, KuloTurnErrorCard, visibleTaskSubmissionStatus } from "./features/chat/conversation-scene";
 import { listenAll } from "./features/chat/message-motion";
@@ -26,19 +26,20 @@ import {
 import { WorkbenchShell, type WindowSizeClass } from "./features/shell/workbench-shell";
 import { ArchivedTopicBar, ConversationBanners, WorkbenchTitlebar } from "./features/shell/workbench-titlebar";
 import { ShortcutSaveProvider, useShortcutSaveTrigger } from "./features/shortcuts/shortcuts";
-import type { TaskChatReturn } from "./features/tasks/task-model";
-import { KuloTaskRail } from "./features/tasks/task-rail";
-import { useTaskRailClearAllHost } from "./features/tasks/task-rail";
+import { taskComposerState, type TaskChatReturn } from "./features/tasks/task-model";
+import { KuloTaskRail, useTaskRailClearAllHost } from "./features/tasks/task-rail";
 import { conversationViewKey } from "./features/topics/topic-drafts";
 import { TopicsSidebar } from "./features/topics/topics-sidebar";
 import { useTopicActivity } from "./features/topics/use-topic-activity";
 import { VoiceCallErrorBanner } from "./features/voice/voice-call-error-banner";
-import { hasSidebarVoiceCall } from "./features/voice/voice-call-panel";
+import { hasSidebarVoiceCall, VoiceShareBanner } from "./features/voice/voice-call-panel";
 import { useVoiceWorkspace, VoiceProvider } from "./features/voice/voice-context";
 
+const HomeCollections = lazy(() => import("./features/tasks/home-collections").then((m) => ({ default: m.HomeCollections })));
 const KuloSettingsBoard = lazy(() => import("./kulo-settings").then((m) => ({ default: m.KuloSettingsBoard })));
 const KuloSettingsRail = lazy(() => import("./features/settings/settings-rail").then((m) => ({ default: m.KuloSettingsRail })));
 const KuloTaskProjection = lazy(() => import("./kulo-tasks").then((m) => ({ default: m.KuloTaskProjection })));
+const KuloTaskReview = lazy(() => import("./kulo-tasks").then((m) => ({ default: m.KuloTaskReview })));
 const ComputerPreviewModal = lazy(() => import("./features/computer-preview/computer-preview").then((m) => ({ default: m.ComputerPreviewModal })));
 const SideQuestionDrawer = lazy(() => import("./features/chat/side-question-drawer").then((m) => ({ default: m.SideQuestionDrawer })));
 const ConversationSearchDialog = lazy(() => import("./features/chat/conversation-library").then((m) => ({ default: m.ConversationSearchDialog })));
@@ -51,8 +52,7 @@ const CenterSpinner = ({ label, size = "lg" }: { label: string; size?: "sm" | "l
 
 function NavToggle({ expanded, onToggle }: { expanded: boolean; onToggle: () => void }) {
   useI18n();
-  const voice = useVoiceWorkspace();
-  const toCall = hasSidebarVoiceCall(voice?.call.call) && !expanded;
+  const voice = useVoiceWorkspace(), toCall = hasSidebarVoiceCall(voice?.call.call) && !expanded;
   const label = toCall ? t("展开通话卡片", "Expand call") : expanded ? t("收起导航", "Collapse navigation") : t("展开导航", "Expand navigation");
   return (
     <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={label} aria-expanded={expanded} onPress={() => {
@@ -93,10 +93,11 @@ function AppShell() {
   }, []);
 
   const agentName = settings?.blocks.presentation.value.agentName ?? "Kulo";
-  const modelId = settings?.blocks.model.value.mainBrain?.modelId || settings?.blocks.model.value.defaultModel;
+  const assistant = hub.topics.find(topic => topic.id === hub.activeTopicId)?.assistant ?? settings?.blocks.model.value;
+  const modelId = assistant?.mainBrain?.modelId || assistant?.defaultModel, providerId = assistant?.mainBrain?.provider || assistant?.defaultProvider;
   const sh = { sizeClass, settingsMode, setSettingsMode, settingsDirty, setSettingsDirty, setSheet, setProjectedTicketId: setPid, setActionError, leaveToChat };
   const ws = useWorkbenchSettings(hub, sh);
-  const conv = useConversationState(hub, { ...sh, language, agentName, currentModelId: modelId, actionError, projectedTicketId: pid, composerRef, chatScrollRef, returnChatScrollRef: retScrollRef }, ws);
+  const conv = useConversationState(hub, { ...sh, language, agentName, currentModelId: modelId, currentProviderId: providerId, actionError, projectedTicketId: pid, composerRef, chatScrollRef, returnChatScrollRef: retScrollRef }, ws);
   const s = conv.submissionSlice;
   const ml = conv.msgListProps;
   const proj = useTicketProjection(
@@ -105,7 +106,7 @@ function AppShell() {
     ws.runGuarded,
   );
   const topicActivity = useTopicActivity({ topics: s.topics, tickets, topicActivities: hub.topicActivities, activeTopicId: s.activeTopicId, viewingConversation: !settingsMode && !pid });
-  useKuloNotifications({ subscribeNotification: hub.subscribeNotification, topics: s.topics, agentName, onOpenTopic: conv.openFromNotify });
+  useKuloNotifications({ subscribeNotification: hub.subscribeNotification, readChatRoutes: hub.readChatRoutes, agentName, onOpenTopic: conv.openFromNotify });
 
   const leftExpanded = sizeClass === "compact" ? sheet === "left" : !collapsed.left;
   const rightExpanded = sizeClass === "expanded" ? !(settingsMode ? ws.rightCollapsed : collapsed.right) : sheet === "right";
@@ -152,7 +153,7 @@ function AppShell() {
 
   const sharedComposer = {
     ...conv.composerProps, onTranscribeVoice: sub.transcribeVoice, onOpenCall: openCallPanel,
-    onConfigure: settings && !modelId?.trim() ? ws.openModels : undefined, onConfigureVoice: ws.openVoice,
+    firstChat: s.activeTopic?.assistant ? undefined : ws.firstChat, onConfigureVoice: ws.openVoice,
     onPreviewImage: ov.setLightbox, onSubmit: () => sub.submitMessage(), connected, canQueueMessages: hub.outboxReady, placeholder: composerPlaceholder(),
   };
   const clearAll = useTaskRailClearAllHost({
@@ -174,6 +175,7 @@ function AppShell() {
   const centerNode = (
     <>
       <ClusterStatusBanner controller={failover} />
+      {!leftExpanded && <VoiceShareBanner />}
       <VoiceCallErrorBanner connected={connected} onOpenCall={openCallPanel}
         onErrorShown={() => void (sizeClass === "compact" && setSheet((c) => (c === "left" ? undefined : c)))}
         onAfterDismiss={() => void (!settingsMode && !pid && focusRef(composerRef, true))} />
@@ -192,7 +194,7 @@ function AppShell() {
       {settingsMode ? (
         <Suspense fallback={<CenterSpinner label={t("加载设置", "Loading settings")} />}>
           <KuloSettingsBoard
-            key={ws.epoch} {...ws.boardProps} topicId={s.activeTopicId} topics={s.topics} recentWorkSource={{ tickets, topics: s.topics, projects }}
+            key={ws.epoch} {...ws.boardProps} onOpenProject={proj.openProject} topicId={s.activeTopicId} topics={s.topics} recentWorkSource={{ tickets, topics: s.topics, projects }}
             clusterStatus={failover.status} suppressHubOfflineAlert={failover.hasFailoverOffer}
             onPromoteCandidate={failover.requestPromote} onRequestHandover={failover.requestHandover}
           />
@@ -211,28 +213,21 @@ function AppShell() {
               {proj.pendingSub && pendTaskText && (
                 <div className="flex min-w-0 items-center gap-2 text-xs text-muted" role="status"><span>{pendTaskText}</span><span className="truncate">{proj.pendingSub.rawUserText}</span></div>
               )}
-              <KuloComposer {...sharedComposer} conversationKey={`${s.activeTopicId}:ticket:${pid}`} voiceCallTarget={proj.voiceTarget} />
+              <KuloComposer {...sharedComposer} {...taskComposerState(proj.card)} conversationKey={`${s.activeTopicId}:ticket:${pid}`} voiceCallTarget={proj.voiceTarget} />
             </div>
           </PreviewCommandProvider>
-        ) : hub.inspectError?.ticketId === pid ? (
-          <div className="mx-auto flex w-full max-w-[520px] flex-1 flex-col items-center justify-center gap-3 px-4">
-            <StatusAlert status="danger" className="rounded-2xl p-4" title={t("无法加载任务详情", "Could not load task details")}>{hub.inspectError.message}</StatusAlert>
-            <div className="flex items-center gap-2">
-              <Button variant="ghost" size="sm" onPress={proj.close}>{t("返回对话", "Back to chat")}</Button>
-              <Button variant="secondary" size="sm" onPress={proj.retry}>{t("重试加载", "Retry")}</Button>
-            </div>
-          </div>
-        ) : <CenterSpinner label={t("加载任务详情", "Loading task details")} />
+        ) : (
+          <Suspense fallback={<CenterSpinner label={t("加载任务详情", "Loading task details")} />}>
+            <KuloTaskReview key={pid} view={proj.reviewView} onClose={proj.close} onRetry={proj.retry} />
+          </Suspense>
+        )
       ) : (
         <PreviewCommandProvider value={activePreviewCmd}>
           <ConversationScene
             conversationKey={composerKey}
             empty={!conv.messages.length && !ml.live.busy && !conv.runFailure && !conv.canLoadHistory && !hub.historyLoading}
             ready={Boolean(conv.localTopics.selected) || Boolean(s.viewingHistory) || hub.conversationLoaded || conv.messages.length > 0}
-            onChooseRecommendation={(task) => {
-              conv.setCurrentDraft(task.prompt);
-              focusRef(composerRef);
-            }}
+            onChooseRecommendation={(task) => { conv.setCurrentDraft(task.prompt); focusRef(composerRef); }}
             transcript={(
               <div className="kulo-chat-stage" data-has-outline={conv.turns.length > 1 || undefined}>
                 <div
@@ -251,7 +246,9 @@ function AppShell() {
                         {hub.historyLoading || conv.winLoading ? t("加载中…", "Loading…") : t("更早的消息", "Earlier messages")}
                       </Button>
                     )}
-                    <ConversationMessageList {...ml} {...rowHandlers} resumingQueuedTopic={sub.resumingQueuedTopic} onPreviewImage={ov.setLightbox} />
+                    <HistoryCitationContext.Provider value={{ topicId: s.activeTopicId, navigate: conv.navigate, input: composerRef }}>
+                      <ConversationMessageList {...ml} {...rowHandlers} resumingQueuedTopic={sub.resumingQueuedTopic} onPreviewImage={ov.setLightbox} />
+                    </HistoryCitationContext.Provider>
                     {conv.runFailure && (
                       <KuloTurnErrorCard descriptor={conv.runFailure.desc} modelId={modelId} retrying={conv.retryingTurn}
                         onRetry={() => void conv.retryTurn()} onOpenModelSettings={ws.openModels} onDismiss={() => conv.dismissFailure(conv.runFailure!.key)} />
@@ -287,7 +284,8 @@ function AppShell() {
   );
 
   return (
-    <VoiceProvider connected={connected} clientId={ws.clientId} incoming={hub.voiceSnapshot} agentName={agentName}>
+    <VoiceProvider connected={connected} clientId={ws.clientId} incoming={hub.voiceSnapshot} agentName={agentName}
+      ui={{ topicId: s.activeTopicId, projectId: s.activeTopic?.projectId, settings: settingsMode ? ws.page : undefined, model: modelId, client: providerId, task: pid ? { topicId: proj.card?.originTopicId, status: proj.card?.status } : undefined }}>
       <div className="mc-app">
         <WorkbenchShell
           settingsMode={settingsMode} sizeClass={sizeClass} leftCollapsed={collapsed.left}
@@ -297,18 +295,18 @@ function AppShell() {
           leftControl={<NavToggle expanded={leftExpanded} onToggle={() => togglePanel("left")} />}
           titlebarContent={(
             <WorkbenchTitlebar
-              settingsMode={settingsMode} settingsModule={ws.module} language={language} projectedTicketId={pid}
+              settingsMode={settingsMode} settingsModule={ws.module} settingsPage={ws.page} language={language} projectedTicketId={pid}
               projectedCard={proj.card} projectedTitle={proj.title} onCloseProjection={proj.close}
               activeTopicId={s.activeTopicId} activeTopicTitle={conv.activeTitle} activeTopic={s.activeTopic}
               locatingMessage={conv.locating} envs={envs} selectedTargetDeviceId={conv.targetDevice.selectedTargetDeviceId}
               targetDeviceSaving={conv.targetDevice.savingTargetDevice} connected={connected} liveBusy={ml.live.busy} liveContext={ml.live.context}
               isMainBrain={isMainBrainProviderId(settings?.blocks.model.value.mainBrain?.provider)}
-              hasMessages={conv.messages.length > 0 || conv.canLoadHistory}
+              hasMessages={conv.messages.length > 0 || conv.canLoadHistory} onTopicArchived={ws.onTopicArchived}
               hasPendingOutbox={hub.outboxRecords.some((r) => r.envelope.type === "chat.send" && r.envelope.topicId === s.activeTopicId && (r.state === "queued" || r.state === "sending"))}
               onSelectTargetDevice={conv.targetDevice.selectTargetDevice} onOpenConversationSearch={openAllSearch}
               deliveryScope={deliveryScope} filesRevision={`${hub.messages.at(-1)?.id ?? 0}:${hub.messages.length}`}
               isLocalTopic={Boolean(conv.localTopics.selected)} onNavigateConversation={conv.navigate}
-              onPatchTopic={conv.patchTopic} activeTopicTaskCount={proj.topicTaskCount} rightExpanded={rightExpanded}
+              onPatchTopic={conv.patchTopic} activeTopicTaskCount={proj.topicTaskCount} pendingResultCount={proj.pendingResultCount} rightExpanded={rightExpanded}
               onToggleRightPanel={() => togglePanel("right")} previewSessions={ov.preview.state.sessions}
               selectedPreviewId={ov.preview.state.selectedId} onOpenPreviewModal={ov.openPreview}
             />
@@ -319,14 +317,14 @@ function AppShell() {
             <TopicsSidebar
               agentName={agentName} connected={connected} terminalEntries={hub.terminalEntries} agentLive={hub.live}
               onAgentClick={() => conv.openTopic(s.topics.find((i) => i.master)?.id ?? "root")}
-              settingsMode={settingsMode} settingsModule={ws.module} onSelectSettingsModule={ws.selectModule}
+              settingsMode={settingsMode} settingsModule={ws.module} settingsPage={ws.page} onSelectSettingsPage={ws.selectPage} onSelectSettingsModule={ws.selectModule}
               onEnterSettings={ws.enter} onExitSettings={ws.exit} topics={s.topics} projects={projects}
               onProjectsChange={hub.setProjects} onTopicsChange={hub.setTopics} activeTopicId={s.activeTopicId}
               activeProjectId={s.activeTopic?.projectId ?? undefined} projectedTicketId={pid} projectNavigation={proj.projectNav}
               onProjectNavigationHandled={proj.clearProjectNav} tickets={tickets} topicActivity={topicActivity} envs={envs}
               settings={settings} showProcess={hub.showProcess} onShowProcessChange={hub.setShowProcess}
               onSettingsUpdated={ws.acceptSettings} onCreateTopic={conv.createTopic} onSelectTopic={conv.openTopic}
-              onPatchTopic={conv.patchTopic} onDeleteTopic={conv.deleteTopic} searchFocusRequest={0}
+              onPatchTopic={conv.patchTopic} currentTopic={s.activeTopic} onChangeAssistant={conv.changeAssistant} onDeleteTopic={conv.deleteTopic} searchFocusRequest={0}
               onSearchConversations={openAllSearch} searchQuery={searchQuery} onSearchQueryChange={setSearchQuery} messagesCount={conv.messages.length}
             />
           )}
@@ -340,6 +338,7 @@ function AppShell() {
         />
 
         <Suspense fallback={null}>
+          {ws.collectionProps && <HomeCollections key={deliveryScope} {...ws.boardProps} {...ws.collectionProps} refreshSignal={ws.taskRefresh} topics={s.topics} onOpenTopic={conv.openTopic} onDeleteTopic={conv.deleteTopic} />}
           {mounted.search && <ConversationSearchDialog isOpen={ov.searchOpen} onOpenChange={ov.setSearchOpen} topicId={s.activeTopicId}
             scopeKey={deliveryScope} initialScope={ov.searchScope} scopeVersion={ov.searchVer} onNavigate={conv.navigate} />}
           {mounted.sq && (

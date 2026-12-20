@@ -20,14 +20,18 @@ import {
   type HindsightAutoRecallClientOptions,
 } from "./main-brain-auto-recall.js";
 import { createMemoryFlushExtension, type MemoryFlushHost } from "./memory-flush.js";
+import { capturePreferences, capturePreferencesInTx } from "./memory-preferences.js";
 import type { createMemoryLifecycleExtension } from "./memory-lifecycle.js";
 import { PersonalityDoc } from "./personality.js";
+import { isWorkerRelayCommitted } from "./scheduler-relay.js";
 import type { ScrubWatermarkOptions } from "./scrub-watermark.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "./settings-doc.js";
 import { KuloStateDoc } from "./state.js";
+import type { BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
 import { createBuiltinMemoryTools, memoryCallerFromState } from "./tools-memory.js";
 import {
-  classifyTicketOutcome, purgeDeletedScopeWorkingMemory, recordTicketOutcomeToWorkingMemory, revokeWorkingMemoryTerm,
+  buildTicketOutcomeRecord, classifyTicketOutcome, commitWorkingMemory, purgeDeletedScopeWorkingMemory,
+  revokeWorkingMemoryTerm, upsertWorkingMemoryRecord,
 } from "./working-memory.js";
 
 export interface HubMemoryRuntimeDeps extends Pick<MemoryFlushHost, "isPersonalityCapped" | "willUseCloudModel" | "completeZeroToolJson"> {
@@ -39,6 +43,8 @@ export interface HubMemoryRuntimeDeps extends Pick<MemoryFlushHost, "isPersonali
   getRawMemoryConfig?: () => HindsightMemoryConfig;
   onBuiltinMemoryModeChanged?: (state: BuiltinMemoryStateView) => void | Promise<void>;
   onBuiltinMemoryStoreWrite?: () => void;
+  onPreferencesRevoked?: (target: { topicId: string } | { allPreferences: true }) => Promise<unknown>;
+  purgeLegacyHistory?: (ids?: readonly number[]) => Promise<void>;
   isClusterStandbyActive?: () => boolean;
   hindsightAutoRecall?: HindsightAutoRecallClientOptions;
   redact: (text: string) => string;
@@ -69,6 +75,22 @@ export class HubMemoryRuntime {
       abortIdleFlushTasks: (ctx: Context) => this.memoryFlushExt.abortIdleFlushTasks(ctx),
       onModeChanged: deps.onBuiltinMemoryModeChanged, onStoreWrite: deps.onBuiltinMemoryStoreWrite,
       isClusterStandbyActive: deps.isClusterStandbyActive,
+      historyPaused: () => this.#closing || deps.getRuntimeGates().isHandoverBarrierActive(),
+      onRevokeAll: async () => {
+        await deps.onPreferencesRevoked?.({ allPreferences: true });
+        await deps.purgeLegacyHistory?.();
+      },
+      onPurge: async (p: BuiltinMemoryPendingPurge, ctx: Context) => {
+        const harness = deps.getHarness();
+        const ids = p.conversationIds ?? [];
+        const topics = p.kind === "topic" ? [p.targetId] : Object.values((await harness.snapshot(KuloStateDoc, ctx))?.topics ?? {})
+          .filter(t => t.projectId === p.targetId || ids.includes(t.conversationId)).map(t => t.id);
+        for (const topicId of topics) await deps.onPreferencesRevoked?.({ topicId });
+        await deps.purgeLegacyHistory?.(ids);
+        await purgeDeletedScopeWorkingMemory(harness, deps.redact, {
+          ...(p.kind === "topic" ? { topicId: p.targetId } : { projectId: p.targetId }), conversationIds: ids,
+        }, ctx);
+      },
     }));
     this.builtinMemoryRecallExt = this.#createOrchestratorRecallExtension();
     this.memoryFlushExt = createMemoryFlushExtension({
@@ -79,6 +101,10 @@ export class HubMemoryRuntime {
       isPersonalityCapped: deps.isPersonalityCapped, willUseCloudModel: deps.willUseCloudModel,
       completeZeroToolJson: deps.completeZeroToolJson,
       getBuiltinMemoryEpochs: () => this.builtinMemory.getCurrentEpochs(),
+      useExternalMemory: () => this.#deps.getEffectiveMemoryConfig().enabled,
+      proposePreferences: (tx, cid, revision, records) => capturePreferencesInTx(tx, {
+        memory: this.builtinMemory, redact: deps.redact,
+      }, cid, records.flatMap(r => r.provenance.entryId ? [r.provenance.entryId] : []), { revision, records }),
       getBuiltinMemoryFloorCursor: (cid) => this.builtinMemory.getFloorCursor(cid),
       onFlushCommitInTx: async (tx, p) => {
         await this.builtinMemory.enqueueFlushDeliveriesInTx(tx, compact({
@@ -106,7 +132,20 @@ export class HubMemoryRuntime {
       while (emptyCache.size > MAIN_BRAIN_AUTO_RECALL.maxConversations) emptyCache.delete(emptyCache.keys().next().value!);
     };
     const hindsightHook = hook(GenerationTask, {
+      afterRun: async (_result, api, ctx) => {
+        if (!this.builtinMemory.isEffectiveActive() || this.#closing || ctx.abortSignal?.aborted) return undefined;
+        this.builtinMemory.history.schedule(Number(api.conversationId));
+        try {
+          await capturePreferences({
+            harness: this.#deps.getHarness(), memory: this.builtinMemory, redact: this.#deps.redact,
+          }, Number(api.conversationId));
+        } catch {
+          console.warn("[KuloPreferences] Could not verify the latest turn");
+        }
+        return undefined;
+      },
       beforeRequest: async (request, api, ctx) => {
+        const startedAt = Date.now();
         const cfg = this.#deps.getEffectiveMemoryConfig();
         if (!cfg.enabled || request.messages.at(-1)?.role !== "user" || hsClient.isCircuitOpen(cfg)) return undefined;
         const harness = this.#deps.getHarness();
@@ -130,7 +169,10 @@ export class HubMemoryRuntime {
         if (isChitchatRecallQuery(query)) return undefined;
         const personalityDoc = await api.snapshot(PersonalityDoc, ctx).catch(() => undefined);
         const caller = memoryCallerFromState(state, api.conversationId, undefined, settingsDoc);
+        const remaining = (this.#deps.hindsightAutoRecall?.timeoutMs ?? MAIN_BRAIN_AUTO_RECALL.hindsightTimeoutMs) - (Date.now() - startedAt);
+        if (remaining <= 0) return undefined;
         const hits = await hsClient.recall({
+          timeoutOverrideMs: remaining,
           config: cfg,
           caller,
           query,
@@ -174,7 +216,11 @@ export class HubMemoryRuntime {
   }
   isScrubClean = (): boolean => this.#scrubClean;
   startBuiltinMemory = (context: Context = BACKGROUND_CONTEXT) => this.builtinMemory.start(context);
-  forgetFromBuiltinMemory = (term: string, context: Context = BACKGROUND_CONTEXT) => this.builtinMemory.forgetPrivateTerm(term, context);
+  forgetFromBuiltinMemory = async (term: string, context: Context = BACKGROUND_CONTEXT) => {
+    const result = await this.builtinMemory.forgetPrivateTerm(term, context);
+    await this.#deps.purgeLegacyHistory?.();
+    return result;
+  };
   onTopicMoved = (topicId: string, nextProjectId: string | null, context: Context = BACKGROUND_CONTEXT) =>
     this.builtinMemory.onTopicMoved(topicId, nextProjectId, context).catch(() => {});
   scheduleForArchive = (conversationId: number, tailEntryId: number, context: Context = BACKGROUND_CONTEXT): Promise<MainArchiveFlushStatus> =>
@@ -186,12 +232,12 @@ export class HubMemoryRuntime {
     this.#closing = false;
     this.#scrubClean = false;
     const at = (f: string) => fs.existsSync(path.join(this.#deps.stateDir, f));
-    if (!this.#deps.getEffectiveMemoryConfig().enabled) void this.memoryFlushExt.recoverPendingArchiveFlushes(BACKGROUND_CONTEXT).catch(() => {});
-    if (at(BUILTIN_MEMORY_FAILOVER_PAUSE_FILE)) {
+    if (this.builtinMemory.replicaPaused || at(BUILTIN_MEMORY_FAILOVER_PAUSE_FILE)) {
       this.builtinMemory.setFailoverPaused(true);
-      await this.builtinMemory.hydratePaused(BACKGROUND_CONTEXT).catch(() => {});
+      await this.builtinMemory.hydratePaused(BACKGROUND_CONTEXT);
       return;
     }
+    if (!this.#deps.getEffectiveMemoryConfig().enabled) void this.memoryFlushExt.recoverPendingArchiveFlushes(BACKGROUND_CONTEXT).catch(() => {});
     if (!options?.hasCustomStorage && (at("memory.sqlite") || at(BUILTIN_MEMORY_REDACTION_PENDING_FILE))) {
       this.builtinMemory.setScrubBlocked(true);
       const scrubWork = this.builtinMemory.store.runExclusiveUnopened(() =>
@@ -224,7 +270,7 @@ export class HubMemoryRuntime {
   }
 
   async onCompactionCommitted(conversationId: ConversationId, firstKept: number, context: Context = BACKGROUND_CONTEXT): Promise<void> {
-    if (this.#deps.getEffectiveMemoryConfig().enabled) return;
+    if (this.builtinMemory.replicaPaused || this.#deps.getEffectiveMemoryConfig().enabled) return;
     try {
       const conv = await this.#deps.getHarness().conversation(conversationId, context);
       const compEntry = (await conv?.entries({}, 8, undefined, context))?.items.find((e) => CompactionEntry.is(e));
@@ -232,16 +278,23 @@ export class HubMemoryRuntime {
     } catch { /* best-effort */ }
   }
 
-  async onTicketSettled(ticketId: string, context: Context = BACKGROUND_CONTEXT): Promise<void> {
-    if (this.#deps.getEffectiveMemoryConfig().enabled) return;
+  async onTicketSettled(ticketId: string, key: string, context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    if (this.builtinMemory.replicaPaused || this.#deps.getEffectiveMemoryConfig().enabled) return;
     try {
-      const harness = this.#deps.getHarness();
-      const ticket = (await harness.snapshot(KuloStateDoc, context))?.tickets?.[ticketId];
-      const outcome = ticket && classifyTicketOutcome(ticket, { failed: ticket.latestReport?.state === "failed" && ticket.status !== "closed" });
-      if (ticket && outcome) {
-        await recordTicketOutcomeToWorkingMemory(harness, this.#deps.redact, ticket, outcome, { detail: ticket.latestReport?.summary ?? ticket.closure?.reason ?? ticket.stoppedReason }, context);
-      }
-    } catch { /* best-effort */ }
+      let record: ReturnType<typeof buildTicketOutcomeRecord>;
+      await commitWorkingMemory(this.#deps.getHarness(), this.#deps.redact, (doc) => {
+        upsertWorkingMemoryRecord(doc, record);
+      }, context, undefined, async (tx) => {
+        if (!await isWorkerRelayCommitted(tx, ticketId, key)) return false;
+        const ticket = (await tx.doc(KuloStateDoc)).tickets[ticketId]!;
+        const outcome = classifyTicketOutcome(ticket, { failed: ticket.latestReport?.state === "failed" });
+        if (!outcome) return false;
+        record = buildTicketOutcomeRecord(ticket, outcome);
+        return true;
+      });
+    } catch (error) {
+      console.warn("[KuloWorkingMemory] Ticket outcome skipped", this.#deps.redact(String(error)));
+    }
   }
 
   async forgetFromWorkingMemory(term: string, reason?: string, context: Context = BACKGROUND_CONTEXT): Promise<{ removedRecords: number }> {
@@ -251,8 +304,7 @@ export class HubMemoryRuntime {
   }
 
   async onTopicDeleted(topicId: string, conversationId: number, context: Context = BACKGROUND_CONTEXT): Promise<void> {
-    await purgeDeletedScopeWorkingMemory(this.#deps.getHarness(), this.#deps.redact, { topicId, conversationIds: [conversationId] }, context);
-    await this.builtinMemory.schedulePurgeScope({ kind: "topic", targetId: topicId, conversationIds: [conversationId] }, context).catch(() => {});
+    await this.builtinMemory.schedulePurgeScope({ kind: "topic", targetId: topicId, conversationIds: [conversationId] }, context);
   }
 
   async onProjectDeleted(projectId: string, conversationIds: readonly number[], context: Context = BACKGROUND_CONTEXT): Promise<void> {
@@ -261,7 +313,6 @@ export class HubMemoryRuntime {
       const conv = await harness.conversation(cid as ConversationId, context).catch(() => undefined);
       if (conv) await abortConversationSafely(harness, conv, context);
     }
-    await purgeDeletedScopeWorkingMemory(harness, this.#deps.redact, { projectId, conversationIds }, context);
-    await this.builtinMemory.schedulePurgeScope({ kind: "project", targetId: projectId, conversationIds }, context).catch(() => {});
+    await this.builtinMemory.schedulePurgeScope({ kind: "project", targetId: projectId, conversationIds }, context);
   }
 }

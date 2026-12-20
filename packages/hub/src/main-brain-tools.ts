@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  MainCheckinScheduleSpecSchema,
+  CheckinSourcesSchema, MainCheckinScheduleSpecSchema,
   type AssistantItemView, type AssistantPendingAction, type AssistantWatchRule,
   type AssistantWorkspaceSnapshot, type MainBrainMcpToolName, type MainCheckinScheduleSpec,
 } from "@kulo/protocol";
@@ -35,7 +35,7 @@ export interface MainBrainMessagesDeps {
 }
 
 export interface MainBrainScheduleDeps {
-  mainCheckins: Pick<MainCheckinScheduler, "list" | "create" | "update" | "pause" | "resume" | "delete" | "redact">;
+  mainCheckins: Pick<MainCheckinScheduler, "list" | "create" | "update" | "pause" | "resume" | "delete" | "redact" | "adjustNext">;
   watchRules: AssistantWatchRuleHost;
   workspaceSnapshot: () => Promise<AssistantWorkspaceSnapshot>;
   assistantDocSnapshot: (ctx?: Context) => Promise<Readonly<AssistantDurableState> | undefined>;
@@ -130,7 +130,7 @@ const MESSAGES_FIELDS = [
 ] as const;
 
 const SCHEDULE_FIELDS = [
-  "action", "checkin_id", "domain", "current_topic_only", "title", "instruction", "enabled",
+  "action", "checkin_id", "plan_version", "expected_at", "next_at", "domain", "current_topic_only", "title", "instruction", "enabled", "delivery", "sources", "preference_ids",
   "schedule_kind", "hour", "minute", "timezone", "days_of_week", "every_seconds", "cron_expr",
   "rule_id", "label", "mode", "apps", "senders", "keywords", "chat_ids", "condition",
   "bind_current_topic", "expires_in_hours", "quiet_enabled", "quiet_start", "quiet_end",
@@ -294,6 +294,10 @@ export async function dispatchMainBrainSchedule(
   const action = h.reqText(a.action, "action", 40);
   const domain = h.optText(a.domain, "domain", 20) as "general" | "health" | undefined;
   if (domain && domain !== "general" && domain !== "health") h.badArg("domain 仅支持 general 或 health。");
+  const delivery = h.optText(a.delivery, "delivery", 20) as "always" | "lark_changes" | undefined;
+  const sources = a.sources !== undefined ? CheckinSourcesSchema.parse(a.sources) : undefined;
+  const preferenceIds = h.optStrArr(a.preference_ids, "preference_ids", 16, 128);
+  if (delivery && delivery !== "always" && delivery !== "lark_changes") h.badArg("delivery 仅支持 always 或 lark_changes。");
 
   if (action === "checkin_list") {
     const curOnly = h.optBool(a.current_topic_only, "current_topic_only");
@@ -310,9 +314,19 @@ export async function dispatchMainBrainSchedule(
       checkin: await deps.mainCheckins.create({
         topicId: turn.topicId, boundConversationId: turn.conversationId, domain: domain ?? "general",
         title: deps.mainCheckins.redact(title), instruction: deps.mainCheckins.redact(instruction),
-        schedule, enabled: h.optBool(a.enabled, "enabled") ?? true,
+        schedule, enabled: h.optBool(a.enabled, "enabled") ?? true, ...compact({ delivery, sources, preferenceIds }),
       }, BACKGROUND_CONTEXT),
     };
+  }
+  if (action === "checkin_skip" || action === "checkin_move") {
+    const id = h.reqText(a.checkin_id, "checkin_id", 120);
+    const version = h.optInt(a.plan_version, "plan_version", 1, Number.MAX_SAFE_INTEGER);
+    const nextRunAt = h.optInt(a.expected_at, "expected_at", 1, Number.MAX_SAFE_INTEGER);
+    const at = h.optInt(a.next_at, "next_at", 1, Number.MAX_SAFE_INTEGER);
+    if (!version || !nextRunAt || (action === "checkin_move") !== (at !== undefined)) {
+      return h.badArg("请先查看计划，提交 plan_version、expected_at。只改下次执行时间时需提供 next_at（毫秒）。");
+    }
+    return { checkin: await deps.mainCheckins.adjustNext(id, { conversationId: turn.conversationId, version, nextRunAt }, at) };
   }
   if (action === "checkin_update" || action === "checkin_pause" || action === "checkin_resume" || action === "checkin_delete") {
     const id = h.reqText(a.checkin_id, "checkin_id", 120);
@@ -328,7 +342,7 @@ export async function dispatchMainBrainSchedule(
         title: title !== undefined ? deps.mainCheckins.redact(title) : undefined,
         instruction: instruction !== undefined ? deps.mainCheckins.redact(instruction) : undefined,
         enabled: h.optBool(a.enabled, "enabled"),
-        schedule: parseScheduleSpec(a, h),
+        schedule: parseScheduleSpec(a, h), delivery, sources, preferenceIds,
       });
       if (!Object.keys(patch).length) h.badArg("至少需提供一个更新字段。");
       checkin = await deps.mainCheckins.update(id, patch, BACKGROUND_CONTEXT);
@@ -359,6 +373,7 @@ export async function dispatchMainBrainSchedule(
     };
   };
   const toWatchDraft = (cur?: AssistantWatchRule, topic?: string) => sanitizeWatchRuleInput({
+    preferenceIds,
     label: h.optText(a.label, "label", 120) ?? cur?.label,
     mode: (h.optText(a.mode, "mode", 20) as AssistantWatchRule["mode"] | undefined) ?? cur?.mode,
     apps: h.optStrArr(a.apps, "apps", 16, 120) ?? cur?.apps,

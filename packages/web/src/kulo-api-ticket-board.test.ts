@@ -2,9 +2,10 @@ import { isValidElement } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ClientToHubMessage as C2H, TicketCardView as Card } from "@kulo/protocol";
 import { renderWithHooks as renderH, resetReactHarness as resetH } from "../test/helpers/react-harness";
-import { makeTicket, makeTopic, mockFetchRoutes } from "../test/helpers/fixtures";
+import { makeSettings, makeTicket, makeTopic, mockFetchRoutes } from "../test/helpers/fixtures";
 import { PUSH_CONFIG_UPDATED_EVENT } from "./features/settings/apns-api";
-import { useKuloHubConnection } from "./kulo-api";
+import { useTicketReview } from "./features/tasks/use-ticket-review";
+import { kuloRest, useKuloHubConnection } from "./kulo-api";
 
 void isValidElement;
 vi.mock("react", async (orig) => {
@@ -88,6 +89,20 @@ async function mount() {
   return WS.list[0]!;
 }
 
+it("exposes a failed cold-start settings load until the Hub supplies a configured snapshot", async () => {
+  const ws = await mount();
+  const fallback = vi.spyOn(kuloRest, "getSettings").mockRejectedValue(new Error("offline"));
+  try {
+    ws.rx(snap([]));
+    expect(ren().settingsLoadFailed).toBe(false);
+    await adv(1500);
+    expect(ren().settingsLoadFailed).toBe(true);
+    ws.rx(F("settings", { settings: makeSettings() }));
+    expect(ren().settingsLoadFailed).toBe(false);
+    expect(ren().settings?.blocks.model.value.defaultModel).toBe("gpt-4.1");
+  } finally { fallback.mockRestore(); }
+});
+
 it("push updates, delta gaps, reconnects, legacy boards", async () => {
   const ws = await mount();
   const up = vi.fn();
@@ -99,17 +114,100 @@ it("push updates, delta gaps, reconnects, legacy boards", async () => {
   eq(ren().tickets, [b, a]);
   ws.rx(dlt(11, [ed], ["B"]));
   const before = ren().tickets;
-  ws.rx(dlt(11, [b]), dlt(13, [b]), dlt(14, [a]));
+  // The missing frame can arrive after the gap was discovered. Do not merge
+  // it into the visible board while the authoritative sync is outstanding.
+  ws.rx(dlt(11, [b]), dlt(13, [b]), dlt(14, [a]), dlt(12, [b]));
   const syncs = ofT(ws, SS);
+  expect(ren().ticketsLoaded).toBe(false);
   eq([before, ren().tickets === before, syncs.length], [[ed], true, 1]);
   ws.rx(snap([b], 15), ak(SS, syncs[0]!.requestId), dlt(15, [ed]));
+  expect(ren().ticketsLoaded).toBe(true);
   eq(ren().tickets, [ed, b]);
   const w2 = await reconn(ws, 1, true, () => expect(ren().ticketsLoaded).toBe(false));
   w2.rx(snap([a], 1), dlt(1, [b], ["A"]));
   eq([ren().tickets, ren().ticketsLoaded, w2.sent], [[b], true, []]);
   const leg = await reconn(w2, 2);
   leg.rx(snap([a]), F("tickets", { tickets: [ed, b], slots: { ...slots, used: 2 } }));
-  eq([ren().tickets, ren().slots, leg.sent], [[ed, b], { ...slots, used: 2 }, []]);
+  eq([ren().tickets, ren().ticketsLoaded, ren().slots, leg.sent], [[ed, b], true, { ...slots, used: 2 }, []]);
+});
+
+it("waits for a complete board before opening a result, including after a sync acknowledgement", async () => {
+  const ws = await mount();
+  const tk = makeTicket({ status: "ready", resultReview: { state: "unread", key: "current" } });
+  const review = (id?: string) => renderH(() => {
+    const hub = useKuloHubConnection();
+    return useTicketReview(hub, id, hub.tickets[0]);
+  });
+  ws.rx(snap([tk], 4));
+  const click = review().open;
+  ws.rx(dlt(5, [tk]));
+  const sync = ofT(ws, SS)[0]!;
+  ws.rx(ak(SS, sync.requestId));
+  click(tk.id);
+  eq(review(tk.id).view, { state: "offline" });
+  expect(ofT(ws, "ticket.inspect")).toHaveLength(0);
+  ws.rx(snap([tk], 6));
+  eq(review(tk.id).view, { state: "changed" });
+  expect(ofT(ws, "ticket.inspect")).toHaveLength(0);
+  review(tk.id).open(tk.id);
+  eq(ofT(ws, "ticket.inspect"), [expect.objectContaining({ ticketId: tk.id, reviewKey: "current" })]);
+});
+
+it("requires an explicit result key and matching read status, then drops stale details on revocation", async () => {
+  const ws = await mount();
+  const tk = makeTicket({ status: "ready", resultReview: { state: "unread", key: "k1" } });
+  const reviewed = { ...tk, resultReview: { state: "read" as const, key: "k1" } };
+  const response = F("ticket_detail", { ticket: { ...tk, latestReport: { summary: "private" } }, resultReview: reviewed.resultReview, live: live(), transcript: [] });
+  const review = (id?: string) => renderH(() => {
+    const hub = useKuloHubConnection();
+    return useTicketReview(hub, id, hub.tickets.find((i) => i.id === id));
+  });
+  ws.rx(snap([tk], 1));
+  expect(review().view).toBeUndefined();
+  eq(ofT(ws, "ticket.inspect"), []);
+  review().open(tk.id);
+  eq(ofT(ws, "ticket.inspect"), [expect.objectContaining({ ticketId: tk.id, reviewKey: "k1" })]);
+  ws.rx(response);
+  eq(review(tk.id).view, { state: "loading" });
+  ws.rx(dlt(1, [reviewed]));
+  expect(review(tk.id).view).toMatchObject({ state: "read", ticket: { latestReport: { summary: "private" } } });
+  ws.rx(dlt(2, [{ ...tk, resultReview: { state: "unavailable" } }]), response);
+  eq(review(tk.id).view, { state: "unavailable" });
+  expect(ren().inspectedTicket).toBeNull();
+  ws.rx(dlt(3, [{ ...tk, resultReview: { state: "unread", key: "k2" } }]));
+  eq(review(tk.id).view, { state: "changed" });
+  expect(ofT(ws, "ticket.inspect")).toHaveLength(1);
+  review(tk.id).open(tk.id);
+  expect(ofT(ws, "ticket.inspect").at(-1)?.reviewKey).toBe("k2");
+  ws.rx(response);
+  eq(review(tk.id).view, { state: "unavailable" });
+  eq(review(tk.id).view, { state: "unavailable" });
+});
+
+it("prevents old or disconnected inspection attempts from claiming a replacement result", async () => {
+  const ws = await mount();
+  const tk = makeTicket({ status: "ready", resultReview: { state: "unread", key: "old" } });
+  const review = (id?: string) => renderH(() => {
+    const hub = useKuloHubConnection();
+    return useTicketReview(hub, id, hub.tickets[0]);
+  });
+  ws.rx(snap([tk], 1));
+  const stale = review();
+  ws.rx(dlt(1, [{ ...tk, resultReview: { state: "unread", key: "new" } }]));
+  stale.open(tk.id);
+  eq(review(tk.id).view, { state: "changed" });
+  expect(ofT(ws, "ticket.inspect")).toHaveLength(0);
+  review(tk.id).open(tk.id);
+  eq(review(tk.id).view, { state: "loading" });
+  await adv(15_001);
+  eq(review(tk.id).view, { state: "error" });
+  review(tk.id).open(tk.id);
+  ws.rx(F("error", { action: "ticket.inspect", ticketId: tk.id, message: "unsafe details" }));
+  eq(review(tk.id).view, { state: "error" });
+  ws.close();
+  eq(review(tk.id).view, { state: "offline" });
+  review(tk.id).open(tk.id);
+  expect(ofT(ws, "ticket.inspect")).toHaveLength(2);
 });
 
 it("versioned topic selection, ping, and reconnect", async () => {
@@ -151,4 +249,76 @@ it("legacy topic reassert, state.sync heartbeat, fallback", async () => {
   sel("removed");
   leg.rx(F("error", { action: TS, topicId: "removed", requestId: "select:3", code: "topic_not_found", message: "missing" }));
   eq([ren().activeTopicId, leg.sent.at(-1)], ["root", expect.objectContaining({ type: TS, topicId: "root" })]);
+});
+
+const project = { id: "project", deviceId: "mac", directoryId: "d", grantRevision: 1, availability: "ready" };
+const projectTopic = makeTopic({ id: "p", projectId: project.id, conversationId: 9 });
+const projectSnapshot = (override = {}) => vs(0, "p", { topics: [...topics, projectTopic], projects: [project], ...override });
+
+it("keeps a restricted project's body local on reconnect and manual retry", async () => {
+  const ws = await mount();
+  ws.rx(projectSnapshot());
+  await adv(0);
+  const next = await reconn(ws, 1, false);
+  const record = await ren().enqueueWs({ type: "chat.send", topicId: "p", content: "private", requestId: "blocked" });
+  next.open();
+  next.rx(projectSnapshot({ projects: [{ ...project, dataPolicy: "device_only" }] }));
+  await adv(0);
+  expect(ofT(next, "chat.send")).toHaveLength(0);
+  expect(ren().outboxRecords.find((x) => x.id === record.id)).toMatchObject({
+    state: "failed", errorCode: "project_data_policy_unsupported", envelope: { content: "private" },
+  });
+  await ren().retryQueuedWs(record.id);
+  await adv(0);
+  expect(ofT(next, "chat.send")).toHaveLength(0);
+});
+
+it("checks project grants against the reconnect snapshot before sending the queue, without holding up unrelated messages", async () => {
+  const ws = await mount();
+  ws.rx(projectSnapshot());
+  await adv(0);
+  const next = await reconn(ws, 1, false);
+  const record = await ren().enqueueWs({ type: "chat.send", topicId: "p", content: "private", requestId: "one" });
+  await ren().enqueueWs({ type: "chat.send", topicId: "root", content: "ordinary", requestId: "two" });
+  next.open();
+  next.rx(projectSnapshot({ projects: [{ ...project, grantRevision: 2 }] }));
+  await adv(0);
+  expect(ofT(next, "chat.send")).toEqual([{ type: "chat.send", topicId: "root", content: "ordinary", requestId: "two" }]);
+  expect(ren().outboxRecords.find((x) => x.id === record.id)).toMatchObject({
+    state: "failed", errorCode: "project_binding_changed", envelope: { content: "private" },
+  });
+  next.rx(ak("chat.send", "two"));
+  await ren().retryQueuedWs(record.id);
+  await adv(0);
+  expect(ofT(next, "chat.send")).toHaveLength(1);
+  await ren().enqueueWs({ type: "chat.send", topicId: "p", content: "edited", requestId: "three" },
+    { replacesFailed: { scope: record.scope, sequence: record.sequence, id: record.id } });
+  await adv(0);
+  expect(ofT(next, "chat.send").at(-1)).toEqual({ type: "chat.send", topicId: "p", content: "edited", requestId: "three" });
+  next.rx(ak("chat.send", "three"));
+  await adv(0);
+});
+
+it("blocks changed topic locations and stale ticket steering while allowing stops and valid offline sends", async () => {
+  const ws = await mount();
+  const ticket = makeTicket({ id: "ticket", projectId: project.id, originTopicId: "p", envId: project.deviceId });
+  ws.rx(projectSnapshot({ tickets: [ticket] }));
+  await adv(0);
+  const next = await reconn(ws, 1, false);
+  await ren().enqueueWs({ type: "chat.send", topicId: "p", content: "valid", requestId: "send" });
+  await ren().enqueueWs({ type: "chat.send", topicId: "A", content: "moved", requestId: "moved" });
+  await ren().enqueueWs({ type: "ticket.steer", ticketId: ticket.id, text: "private", commandId: "steer" });
+  await ren().enqueueWs({ type: "ticket.stop", ticketId: ticket.id, commandId: "stop" });
+  next.open();
+  next.rx(projectSnapshot({ tickets: [ticket], topics: [projectTopic, ...topics.map((x) => x.id === "A" ? { ...x, projectId: project.id } : x)] }));
+  await adv(0);
+  expect(ofT(next, "chat.send")).toEqual([{ type: "chat.send", topicId: "p", content: "valid", requestId: "send" }]);
+  next.rx(F("projects", { projects: [{ ...project, availability: "unavailable" }] }), ak("chat.send", "send"));
+  await adv(0);
+  expect(ofT(next, "ticket.steer")).toHaveLength(0);
+  expect(ofT(next, "chat.send")).toHaveLength(1);
+  expect(ofT(next, "ticket.stop")).toHaveLength(1);
+  expect(ren().outboxRecords.filter((x) => x.state === "failed").map((x) => x.id)).toEqual(["moved", "steer"]);
+  next.rx(ak("ticket.stop", "stop"));
+  await adv(0);
 });

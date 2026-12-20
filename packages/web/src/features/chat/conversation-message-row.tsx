@@ -9,6 +9,7 @@ import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useAbortableResource } from "../../lib/async-hooks";
 import { voiceApi } from "../voice/voice-api";
+import { liveCostLabel } from "../voice/live-tools";
 import type { PreviewableImage } from "./asset-preview";
 import { ConnectedMessageContent } from "./connected-message-content";
 import { conversationTurnId, isConversationTurn } from "./conversation-scene";
@@ -62,13 +63,17 @@ export function formatVoiceCallSummaryDuration(durationMs: number): string {
   return h > 0 ? (m ? tr(`${h}小时${m}分`, `${h}h ${m}m`) : tr(`${h}小时`, `${h}h`)) : (r ? tr(`${m}分${r}秒`, `${m}m ${r}s`) : tr(`${m}分`, `${m}m`));
 }
 
-export function formatVoiceCallSummaryHeadline(summary: Pick<VoiceCallSummaryView, "durationMs" | "turnCount" | "delegatedTicketIds">): string {
+export function formatVoiceCallSummaryHeadline(summary: Pick<VoiceCallSummaryView, "durationMs" | "turnCount" | "delegatedTicketIds" | "video" | "resumed" | "usage">): string {
   const turns = Math.max(0, Math.floor(summary.turnCount));
   const count = summary.delegatedTicketIds.length;
+  const cost = liveCostLabel(summary.usage);
   return [
-    tr("语音通话", "Voice call"), formatVoiceCallSummaryDuration(summary.durationMs),
+    summary.video ? tr("视频通话", "Video call") : tr("语音通话", "Voice call"),
+    ...(summary.resumed ? [tr("已续接", "Resumed")] : []),
+    formatVoiceCallSummaryDuration(summary.durationMs),
     tr(`${turns} 句交流`, turns === 1 ? "1 turn" : `${turns} turns`),
     ...(count ? [tr(`${count} 项任务`, count === 1 ? "1 task" : `${count} tasks`)] : []),
+    ...(cost ? [cost] : []),
   ].join(" · ");
 }
 
@@ -97,10 +102,11 @@ export function VoiceCallSummaryCard({ summary, topicId, agentName = "Kulo", def
     <Disclosure className="kulo-voice-summary-card" data-voice-call-id={summary.callId} isExpanded={expanded} onExpandedChange={setExpanded}>
       <Disclosure.Heading>
         <Disclosure.Trigger className="kulo-voice-summary-trigger">
-          <span className="kulo-voice-summary-heading"><KuloIcon name="phone" size={14} /><span className="kulo-voice-summary-label">{formatVoiceCallSummaryHeadline(summary)}</span></span>
+          <span className="kulo-voice-summary-heading"><KuloIcon name={summary.video ? "video" : "phone"} size={14} /><span className="kulo-voice-summary-label">{formatVoiceCallSummaryHeadline(summary)}</span></span>
           <Disclosure.Indicator />
         </Disclosure.Trigger>
       </Disclosure.Heading>
+      {summary.brief && <p className="mt-2 mb-0 whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{summary.brief}</p>}
       <Disclosure.Content>
         <Disclosure.Body className="kulo-voice-summary-body">
           {res.loading && !turns?.length ? <div className="kulo-voice-summary-status" role="status"><Spinner size="sm" /><span>{tr("加载通话记录", "Loading transcript")}</span></div>

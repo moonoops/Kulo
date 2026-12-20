@@ -7,6 +7,7 @@ import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethr
 import remarkGfm from "remark-gfm";
 import { AssetImage, safeContentUrl, type PreviewableImage } from "./features/chat/asset-preview";
 import { indexMessageSources, remarkSourceCitations, safeSourceUrl, shouldRenderCitationPill, type IndexedWebSource } from "./features/chat/citation-sources";
+import { MemorySourceCitation } from "./features/chat/memory-source";
 import { CodeBlock } from "./features/chat/code-block";
 import { translate as tr, useI18n } from "./kulo-i18n";
 import "./features/chat/chat-content.css";
@@ -125,6 +126,8 @@ export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highligh
     code: ({ children }) => <code className="kulo-chat-inline-code">{children}</code>,
     a: ({ href, children, node, ...rest }) => {
       if (!href) return <span>{children}</span>;
+      const source = /^#kulo-source-([0-9a-f]{40})$/.exec(href)?.[1];
+      if (source) return <MemorySourceCitation key={source} source={source} />;
       const normalized = safeSourceUrl(href);
       const citation = normalized ? sourceMap.get(normalized) : undefined;
       if (citation) {

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Alert, Button, Card, Popover, Table } from "@heroui/react";
 import {
-  inspectSensitiveText, redactSecrets, redactSensitiveText,
+  inspectSensitiveText, isMainBrainProviderId, redactSecrets, redactSensitiveText,
   type CapabilitiesWorkspaceSnapshot as CapWs, type ChatDisplayItem, type ConnectionRecordView as ConnRec,
   type ConnectionWorkspaceSnapshot as ConnWs, type EnvNodeDescriptor, type KuloSettingsView,
   type MemoryServiceSnapshot as MemSnap, type SettingsAssistantAction as Act,
@@ -36,6 +36,7 @@ import { memoryEvents, takeMemoryAssistantPrefill } from "./memory-service-model
 import { modelConfigurationApi, ModelConfigurationCard, readModelSaveEnvelope } from "./model-configuration-card";
 import { getSettingsAssistantShortcuts, settingsAssistantGreeting, type SettingsAssistantShortcut as Shortcut } from "./settings-assistant-actions";
 import "./settings-assistant-initial-state.css";
+import type { SettingsPage } from "./settings-pages";
 import { settingsModuleTitle, type SettingsModuleId } from "./settings-helpers";
 import { actionBtn, bindMapRef, focusLater, statusChip } from "./settings-shared-utils";
 import type { SettingsAssistantControls } from "./use-settings-assistant";
@@ -288,7 +289,7 @@ function SettingsAssistantHistory({ snapshot: { conversations, topicId }, loaded
 }
 
 export function SettingsAssistantPanel(p: {
-  module: SettingsModuleId; agentName: string; settings: KuloSettingsView | null; envs: EnvNodeDescriptor[];
+  page?: SettingsPage; module: SettingsModuleId; agentName: string; settings: KuloSettingsView | null; envs: EnvNodeDescriptor[];
   tickets?: TicketCardView[]; onProjectTicket?: (ticketId: string, title?: string) => void;
   onSettingsUpdated?: (next: KuloSettingsView) => void; snapshot: Snap; loaded: boolean; connected: boolean;
   error: string | null; controls: SettingsAssistantControls; capabilityInputs?: SetupInputRequest[];
@@ -338,12 +339,18 @@ export function SettingsAssistantPanel(p: {
 
   const busy = c.sending || switching || live.busy || c.unconfirmedSend, modelVal = settings?.blocks.model.value;
   const hasModel = Boolean(modelVal?.defaultModel.trim()), hasApiProvider = (modelVal?.customProviders?.length ?? 0) > 0;
+  const formsOnly = !hasModel && isMainBrainProviderId(modelVal?.mainBrain?.provider);
+  const hasDraft = Boolean(c.draft || c.attachments.length);
+  const isDark = (c.resolvedAppearance ?? c.appearance) === "dark";
   const visibleActions = actions.filter((a) => !(a.fromMainChat && a.kind === "navigate"));
   const hasConv = messages.length > 0 || visibleActions.length > 0 || live.busy;
   const modelRecKey = modelSt.saveKey ? `save:${modelSt.saveKey}` : (modelSt.draftKey ?? "");
-  const showModelCard = module === "models" && (Boolean(ui.model) || ((modelSt.draftKey !== null || Boolean(modelSt.saveKey)) && ui.dismissed !== modelRecKey));
+  const showModelCard = module === "models" && (!p.page || p.page === "api") && (Boolean(ui.model) || ((modelSt.draftKey !== null || Boolean(modelSt.saveKey)) && ui.dismissed !== modelRecKey));
   const convDisabled = !connected || !loaded || busy || pendingActionId !== null;
-  const shortcuts = getSettingsAssistantShortcuts(module, hasModel, c.appearance, p.capabilityView);
+  const shortcuts = getSettingsAssistantShortcuts(module, hasModel, c.appearance, p.capabilityView)
+    .filter((s) => !formsOnly || (s.kind !== "ask" && s.kind !== "prefill"))
+    .filter((s) => p.page !== "defaultAI" && (p.page !== "background" || s.id === "recommend-local-model")
+      && (p.page !== "capabilities" || s.id !== "image-routing"));
   const imageView = module === "capabilities" && (p.capabilityView ?? "image") === "image";
   const imageDraft = ws?.imageSetup?.draft?.clientId === clientId ? ws.imageSetup.draft : undefined;
   const imageDiscovery = ws?.imageSetup?.discovery?.clientId === clientId ? ws.imageSetup.discovery : undefined;
@@ -353,12 +360,13 @@ export function SettingsAssistantPanel(p: {
   const lastUser = [...messages].reverse().find((i) => i.role === "user");
   const activeConnInput = conns?.inputs.find((i) => i.clientId === clientId && i.status === "pending");
   const nativeConnInput = conns?.applications?.some((app) => app.id === activeConnInput?.appId && app.authentication === "macos") ? activeConnInput?.id : undefined;
-  const hasScrollContent = Boolean(
-    hasConv || showModelCard || (imageView && (imagePanel || ui.imgPrep || ui.imgErr))
-    || (module === "workers" && ui.agent) || c.localAppearance || (ui.info && (!ui.info.scope || ui.info.scope === module))
+  const hasForm = Boolean(
+    showModelCard || (imageView && (imagePanel || ui.imgPrep || ui.imgErr))
+    || (module === "workers" && ui.agent) || (ui.info && (!ui.info.scope || ui.info.scope === module))
     || (module === "connections" && (activeConnInput || ui.followup))
-    || (module === "capabilities" && (visibleSetupInputs(capabilityInputs, clientId, c.target).length > 0 || c.setupCompletion)),
+    || (module === "capabilities" && (visibleSetupInputs(capabilityInputs, clientId, c.target).length > 0 || (!formsOnly && c.setupCompletion))),
   );
+  const hasScrollContent = hasConv || hasForm || Boolean(c.localAppearance);
   const runFailure = !live.busy && live.runFailure
     ? describeLocalizedKuloError({ reason: live.runFailure.reason, detail: live.runFailure.detail, modelId: modelVal?.defaultModel }) : null;
   const failure = runFailure?.isUserAbort ? null : runFailure, safeError = error ? redactSecrets(error) : null;
@@ -535,8 +543,8 @@ export function SettingsAssistantPanel(p: {
   } : null;
 
   return (
-    <section className="kulo-settings-assistant" aria-label={t("设置对话", "Settings conversation")} data-conversation-ready={loaded || undefined}>
-      {module === "identity" && settings && (
+    <section className="kulo-settings-assistant" aria-label={formsOnly ? t("常用设置", "Quick settings") : t("设置对话", "Settings conversation")} data-conversation-ready={loaded || undefined}>
+      {module === "identity" && (!p.page || p.page === "service") && settings && (
         <MemoryServiceDialogue
           className="kulo-settings-assistant-pinned" {...ctxProps} settings={settings} initialSnapshot={p.memoryServiceSnapshot}
           refreshKey={`${settings.blocks.memory.revision}:${live.busy}:${actions.length}:${messages.length}`}
@@ -553,7 +561,15 @@ export function SettingsAssistantPanel(p: {
           if (el) nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
         }}
       >
-        {!hasConv && !showModelCard && !(imageView && imagePanel) && !(module === "workers" && ui.agent) && (
+        {formsOnly && !hasConv && !hasForm && (
+          <div className="kulo-settings-assistant-intro">
+            <p className="kulo-section-title">{t("常用设置", "Quick settings")}</p>
+            {secBtn(isDark ? t("切换为浅色", "Switch to light") : t("切换为深色", "Switch to dark"),
+              () => c.changeAppearance(isDark ? "light" : "dark"))}
+            {module !== "connections" && secBtn(t("管理授权", "Manage access"), () => openModule("connections", "access"))}
+          </div>
+        )}
+        {!formsOnly && !hasConv && !showModelCard && !(imageView && imagePanel) && !(module === "workers" && ui.agent) && (
           <div className="kulo-settings-assistant-intro">
             <p className="kulo-section-title">{settingsAssistantGreeting()}</p>
             {!hasModel && <p className="text-sm">{t("先连接一个模型，即可开始对话。", "Connect a model to start a conversation.")}</p>}
@@ -563,7 +579,7 @@ export function SettingsAssistantPanel(p: {
           {[...remaining.values()].map(renderAct)}
           {showModelCard && (
             <ModelConfigurationCard
-              {...ctxProps} hasDefaultModel={hasModel} disabled={busy} initialAction={ui.model ?? "calibrate"}
+              {...ctxProps} hasDefaultModel={hasModel || formsOnly} disabled={busy} initialAction={ui.model ?? "calibrate"}
               refreshKey={`${messages.length}:${live.busy}:${modelSt.refresh}`}
               onChanged={() => setModelSt((s) => ({ ...s, refresh: s.refresh + 1 }))} onClose={() => patch({ model: undefined, dismissed: modelRecKey })}
             />
@@ -640,11 +656,13 @@ export function SettingsAssistantPanel(p: {
                 const cap = ws?.capabilities.find((i) => i.id === req.capabilityId);
                 if (req.kind === "browser" && cap?.allowTaskGeneration) {
                   showInfo(t("Google Flow 已连接", "Google Flow connected"), t("Google Flow 已就绪。", "Google Flow is ready."), { scope: "capabilities" });
+                } else if (formsOnly) {
+                  showInfo(t("配置已保存", "Setup saved"), req.kind === "secret" ? t("密钥已保存", "API key saved") : t("Flow 标签页已连接", "Flow tab connected"), { scope: "capabilities" });
                 } else void c.sendSetupCompletion?.(req);
               }}
             />
           )}
-          {module === "capabilities" && c.setupCompletion && (
+          {!formsOnly && module === "capabilities" && c.setupCompletion && (
             <NoteCard
               label={t("继续能力配置", "Continue capability setup")} footerEnd err={c.setupCompletion.error}
               content={c.setupCompletion.request.kind === "secret" ? t("密钥已保存", "API key saved") : t("Flow 标签页已连接", "Flow tab connected")}
@@ -675,7 +693,7 @@ export function SettingsAssistantPanel(p: {
                 c.restoreInput(lastUser);
                 composerRef.current?.focus();
               })}
-              {failure?.suggestModelSettings && actionBtn(t("模型", "Models"), () => openModule("models", "repair"))}
+              {!formsOnly && failure?.suggestModelSettings && actionBtn(t("模型", "Models"), () => openModule("models", "repair"))}
             </div>
           </Alert>
         )}
@@ -692,28 +710,32 @@ export function SettingsAssistantPanel(p: {
             ))}
           </div>
         )}
-        <div className="flex items-center justify-end gap-2">
-          <Button
+        {(!formsOnly || snapshot.conversations.length > 0) && <div className="flex items-center justify-end gap-2">
+          {!formsOnly && <Button
             size="sm" variant="ghost" isIconOnly aria-label={t("新建设置对话", "New settings conversation")} isDisabled={convDisabled} isPending={switching}
             onPress={() => void c.createConversation().then((ok) => { if (ok) composerRef.current?.focus(); })}
-          ><span title={t("新建对话", "New conversation")}><KuloIcon name="chat-add" size={18} /></span></Button>
+          ><span title={t("新建对话", "New conversation")}><KuloIcon name="chat-add" size={18} /></span></Button>}
           <SettingsAssistantHistory
             snapshot={snapshot} loaded={loaded} disabled={convDisabled}
             error={safeError} onSelect={c.selectConversation} onDelete={c.deleteConversation}
           />
-        </div>
-        <KuloComposer
+        </div>}
+        {formsOnly && hasDraft && connected && !safeError && (
+          <p className="text-xs text-muted">{t("设置对话已暂停，草稿已保留。", "Settings chat is paused. Your draft is preserved.")}</p>
+        )}
+        {(!formsOnly || hasDraft || live.busy) && <KuloComposer
           textareaRef={composerRef} draftText={c.draft} onDraftTextChange={c.setDraft} attachments={c.attachments}
           onEnqueueFiles={c.enqueueFiles} onRemoveAttachment={c.removeAttachment} onRetryAttachment={c.retryAttachment}
           onCancelAttachment={c.cancelAttachment} onPreviewImage={preview} uploadMenuKinds={UPLOAD_MENU_KINDS}
-          allowVoice={false} busy={live.busy} connected={connected} placeholder={composerPlaceholder()} isSendDisabled={!loaded || busy}
+          allowVoice={false} allowAttachments={!formsOnly} busy={live.busy} connected={connected} placeholder={composerPlaceholder()} isSendDisabled={!loaded || busy || formsOnly}
           onSubmit={() => {
+            if (formsOnly) return;
             nearBottomRef.current = true;
             void c.send();
           }}
           onAbort={() => void c.abort()}
-          onConfigure={hasModel ? undefined : () => (module === "models" ? patch({ dismissed: undefined, model: "connect" }) : openModule("models", "connect"))}
-        />
+          onConfigure={hasModel || formsOnly ? undefined : () => (module === "models" && (!p.page || p.page === "api") ? patch({ dismissed: undefined, model: "connect" }) : openModule("models", "connect"))}
+        />}
       </div>
       <AttachmentLightbox image={ui.preview ?? null} onClose={() => patch({ preview: undefined })} />
       <ConfirmDialog

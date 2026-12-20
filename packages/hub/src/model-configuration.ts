@@ -18,7 +18,7 @@ export interface ModelConfigurationCommit {
   provider: P.CustomProviderConfig; defaultModelId?: string; verifications: P.ModelConfigurationVerification[];
 }
 interface Cleanup { clientId: string; draftId: string; draftRevision: number; providerId: string; }
-interface Baseline { provider: P.CustomProviderConfig | null; defaultProvider?: string; defaultModel?: string; }
+interface Baseline { provider: P.CustomProviderConfig | null; defaultProvider?: string; defaultModel?: string; mainBrain?: P.MainBrainConfig }
 type ReceiptVal = P.ModelConfigurationSaveResult | { draft: P.ModelConfigurationDraft; verification: P.ModelConfigurationVerification };
 interface ConfigState {
   drafts: Record<string, P.ModelConfigurationDraft>; baselines?: Record<string, Baseline>;
@@ -58,6 +58,8 @@ export interface ModelConfigurationOptions {
 }
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const firstDefault = (current: P.PublicModelGatewayConfig, provider: P.CustomProviderConfig) =>
+  current.mainBrain || current.defaultModel.trim() ? undefined : provider.models.find(P.isConversationModel)?.id;
 function fail(status: number, code: string, msg: string): never { throw new ModelConfigurationError(status, code, msg); }
 const validMods = (v: unknown) =>
   Array.isArray(v) && v.length > 0 && v.length <= 5
@@ -262,11 +264,14 @@ export class KuloModelConfiguration {
       return this.#store(compact({
         id: `model-draft-${randomUUID()}`, clientId: cid, revision: 1, settingsRevision: settings.revision, provider,
         existingProvider: Boolean(ex), selectedModelIds: provider.models.map((m) => m.id),
-        defaultModelId: settings.value.defaultProvider === provider.id && provider.models.some((m) => m.id === settings.value.defaultModel)
+        defaultModelId: !settings.value.mainBrain && settings.value.defaultProvider === provider.id && provider.models.some((m) => m.id === settings.value.defaultModel)
           ? settings.value.defaultModel : undefined,
         candidates: provider.models.map((model) => ({ model, evidence: "configured" as const })),
         verifications: [], hasCredential: false, updatedAt: Date.now(),
-      }), compact({ provider: ex ? cp(ex) : null, defaultProvider: settings.value.defaultProvider, defaultModel: settings.value.defaultModel }));
+      }), compact({
+        provider: ex ? cp(ex) : null, defaultProvider: settings.value.defaultProvider,
+        defaultModel: settings.value.defaultModel, mainBrain: settings.value.mainBrain,
+      }));
     });
   }
 
@@ -438,7 +443,8 @@ export class KuloModelConfiguration {
           const bl = snap?.baselines?.[cur.id];
           const liveP = live.value.customProviders?.find((i) => i.id === cur.provider.id) ?? null;
           const pOk = Boolean(bl) && same(liveP, bl!.provider);
-          const dOk = !cur.defaultModelId || (bl !== undefined && live.value.defaultProvider === bl.defaultProvider && live.value.defaultModel === bl.defaultModel);
+          const dOk = !cur.defaultModelId || (bl !== undefined && live.value.defaultProvider === bl.defaultProvider
+            && live.value.defaultModel === bl.defaultModel && same(live.value.mainBrain, bl.mainBrain));
           if (!pOk || !dOk) fail(409, "model_settings_changed", "模型设置已被其他操作修改，请重新创建草稿。");
           expectedRev = live.revision;
         }
@@ -456,11 +462,9 @@ export class KuloModelConfiguration {
           if (!hasKey) provider.authMode = "none";
         }
       }
-      const autoDef = !rem && !cur!.defaultModelId && !this.#o.settings().blocks.model.value.defaultModel.trim()
-        ? provider.models.find((m) => P.isConversationModel(m))?.id : undefined;
       const commit: ModelConfigurationCommit = rem ?? compact({
         fingerprint: fp, clientId: cid, draftId: cur!.id, draftRevision: cur!.revision, provider,
-        defaultModelId: cur!.defaultModelId ?? autoDef, verifications: cp(cur!.verifications),
+        defaultModelId: cur!.defaultModelId ?? firstDefault(this.#o.settings().blocks.model.value, provider), verifications: cp(cur!.verifications),
       });
       let settings: P.KuloSettingsView;
       try {
@@ -588,7 +592,7 @@ export class KuloModelConfiguration {
         id: providerId, name, api, baseUrl, authMode: hasKey ? undefined : ("none" as const), models: [...merged.values()].slice(0, 256),
       });
       validateProvider(provider);
-      const effectiveDefault = setDefaultId ?? (!liveBlock.value.defaultModel.trim() ? provider.models.find((m) => P.isConversationModel(m))?.id : undefined);
+      const effectiveDefault = setDefaultId ?? firstDefault(liveBlock.value, provider);
       const key = `local-register:${PC.sha256Json([input.commandId])}`;
       const fp = PC.sha256Json({ providerId, name, api, baseUrl, models: provider.models.map((m) => m.id), defaultModelId: effectiveDefault });
       const commit: ModelConfigurationCommit = compact({

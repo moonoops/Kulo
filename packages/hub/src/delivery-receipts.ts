@@ -79,6 +79,7 @@ export function validateReliableClientMessage(m: ReliableClientMessage): void {
   if ("topicId" in m && m.topicId !== undefined && !validId(m.topicId)) inv();
   if ("originDeviceId" in m && m.originDeviceId !== undefined && !validId(m.originDeviceId)) inv();
   if ("expectedConversationId" in m && m.expectedConversationId !== undefined && (!Number.isSafeInteger(m.expectedConversationId) || m.expectedConversationId < 1)) inv();
+  if (m.type === "chat.send" && m.expectedAssistantRevision !== undefined && (!Number.isSafeInteger(m.expectedAssistantRevision) || m.expectedAssistantRevision < 0)) inv();
   if ("ticketId" in m && !validId(m.ticketId)) inv();
   if ("attachments" in m && m.attachments !== undefined && (!Array.isArray(m.attachments) || m.attachments.length > 16)) inv();
   if (m.type === "chat.send" || m.type === "ticket.steer") assertValidReplyReference(m.replyTo);

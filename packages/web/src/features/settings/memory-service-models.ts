@@ -7,6 +7,7 @@ import {
 import { kuloRest } from "../../kulo-api";
 import { translate as t } from "../../kulo-i18n";
 import { createMiniEventBus } from "../../lib/async-hooks";
+import { distinctLabels } from "./option-labels";
 
 export type MemoryDialogueOperation = Extract<MemOp, "deploy" | "configure" | "uninstall">;
 export const isMemoryDialogueOperation = (op: MemOp): op is MemoryDialogueOperation =>
@@ -112,6 +113,10 @@ export function kuloMemoryConnections(settings?: KuloSettingsView, providers?: P
   const defP = mv?.defaultProvider;
   const defM = mv?.defaultModel.trim() ?? "";
   const convIds = (list?: ReadonlyArray<{ id: string }>) => (list ?? []).filter(isConversationModel).map((m) => m.id);
+  const withLabels = (options: MemoryKuloConnectionOption[]) => {
+    const labels = distinctLabels(options, o => o.label, o => o.id);
+    return options.map(o => ({ ...o, label: labels.get(o.id)! }));
+  };
   const mk = (
     id: string, label: string, authType: "api_key" | "oauth", ids: string[], baseUrl?: string, api?: string, fb = "",
   ): MemoryKuloConnectionOption => {
@@ -125,13 +130,13 @@ export function kuloMemoryConnections(settings?: KuloSettingsView, providers?: P
   };
   if (providers?.length) {
     const names = new Map((mv?.customProviders ?? []).map((cp) => [cp.id, cp.name?.trim()]));
-    return providers.flatMap((p) => {
+    return withLabels(providers.flatMap((p) => {
       if (!p.authenticated) return [];
       const fb = p.id === "kulo-gateway" ? mv?.gatewayName?.trim() : names.get(p.id);
       const label = p.name && p.name !== p.id ? p.name : (fb || p.name || p.id);
       const opt = mk(p.id, label, p.authType === "oauth" ? "oauth" : "api_key", p.models.map((m) => m.id), p.baseUrl, p.api);
       return opt.models.length ? [opt] : [];
-    });
+    }));
   }
   if (!settings || !mv) return [];
   const opts: MemoryKuloConnectionOption[] = [];
@@ -141,7 +146,7 @@ export function kuloMemoryConnections(settings?: KuloSettingsView, providers?: P
     if (gw.models.length) opts.push(gw);
   }
   for (const cp of mv.customProviders ?? []) opts.push(mk(cp.id, cp.name || cp.id, "api_key", convIds(cp.models), cp.baseUrl, cp.api));
-  return opts;
+  return withLabels(opts);
 }
 
 export function initialMemoryModelsDraft(

@@ -5,7 +5,7 @@ import {
   type ExecutionTrustMode, type ExternalAgentKind, type MainBrainPosture,
 } from "@kulo/protocol";
 import { isProtectedAcpPath, resolveAcpPath } from "./external-agent-drivers.js";
-import { MAIN_BRAIN_MCP_SERVER_NAME } from "./loopback-mcp-server.js";
+import { MAIN_BRAIN_MCP_SERVER_NAME, validateMainBrainToolArguments } from "./loopback-mcp-server.js";
 import { isWithinCanonicalDir as within } from "./platform-fs.js";
 
 /**
@@ -144,6 +144,7 @@ function safeResolve(p: string): string {
 export type MainBrainPermissionCategory = "kulo_tool" | "command" | "edit" | "read" | "other";
 export interface MainBrainPermissionRequest {
   posture: MainBrainPosture; trustMode?: ExecutionTrustMode; kind: ExternalAgentKind; cwd: string;
+  enabledMcpTools?: readonly string[];
   title: string; toolName?: string; toolKind?: string; rawInput?: unknown; locations?: readonly string[];
   choices: ReadonlyArray<PermissionChoice>; homeDir?: string; isProtected?: (p: string) => boolean;
 }
@@ -189,6 +190,20 @@ function classify(r: MainBrainPermissionRequest): { category: Exclude<MainBrainP
 export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBrainPermissionDecision {
   const decide = (allow: boolean, category: MainBrainPermissionCategory, reason: string, hardRedline = false): MainBrainPermissionDecision =>
     ({ allow, category, reason, hardRedline, choiceId: pickPermissionChoice(r.choices, allow) });
+  // agy 1.6 wraps MCP calls as "execute". Never let this wrapper fall through to native command approvals.
+  if (r.kind === "antigravity" && r.toolName === "call_mcp_tool") {
+    const raw = obj(r.rawInput), name = str(raw.ToolName);
+    const once = r.choices.filter(c => c.kind === "allow_once");
+    const id = pickPermissionChoice(once, true);
+    if (r.toolKind !== "execute" || r.locations?.length || r.title !== `MCP Tool ${name}` ||
+        raw.ServerName !== MAIN_BRAIN_MCP_SERVER_NAME || Object.keys(raw).length !== 3 ||
+        !validateMainBrainToolArguments(name, raw.Arguments) ||
+        (r.enabledMcpTools !== undefined && !r.enabledMcpTools.includes(name)) ||
+        !id || r.choices.filter(c => c.id === id).length !== 1) {
+      return decide(false, "other", "unverified MCP request or no single-use grant", true);
+    }
+    return { allow: true, category: "kulo_tool", reason: "Kulo MCP tool", hardRedline: false, choiceId: id };
+  }
   if (isAllowedMainBrainPermission(r.title, r.toolName)) return decide(true, "kulo_tool", "Kulo MCP tool");
   if (r.posture !== "federated_os") {
     return decide(false, "other", "isolated main brain may only use Kulo MCP tools and web search; dispatch local work with kulo_dispatch", true);

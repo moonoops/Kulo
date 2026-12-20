@@ -438,7 +438,7 @@ export class AppleHealthService {
   }
   async startTrainingExtract(input: P.TrainingExtractRequest): Promise<P.TrainingExtractJobStatus> {
     this.assertHealthy();
-    const extractor = this.#requireExtractor(), lifetime = this.#extractLifetime;
+    const extractor = this.#requireExtractor(), lifetime = this.#extractLifetime, { consentRevision } = this.#extConfig;
     const getCurrentClearEpoch = () => {
       if (this.#closed || extractor !== this.#trainingExtractor) throw new HealthTrainingExtractError(503, "extract_unavailable");
       if (lifetime.clearing || lifetime !== this.#extractLifetime) throw new HealthTrainingExtractError(409, "health_cleared");
@@ -446,7 +446,10 @@ export class AppleHealthService {
     };
     return extractor.startExtractJob(input, {
       clearEpoch: getCurrentClearEpoch(), getCurrentClearEpoch, canSendToModel: this.#canSendExtractToModel,
-      verifyConsent: () => ({ enabled: !this.isDegraded() && this.#config.enabled, aiAccessEnabled: this.#config.aiAccessEnabled }),
+      verifyConsent: () => ({
+        enabled: !this.isDegraded() && this.#config.enabled,
+        aiAccessEnabled: this.#config.aiAccessEnabled && consentRevision === this.#extConfig.consentRevision,
+      }),
     });
   }
   getTrainingExtractJob(jobId: string): P.TrainingExtractJobStatus | null { return this.isDegraded() ? null : this.#trainingExtractor?.getJob(jobId) ?? null; }

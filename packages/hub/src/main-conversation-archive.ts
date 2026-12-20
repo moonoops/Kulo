@@ -10,6 +10,8 @@ import type {
   MainArchiveFinalizeSteps, MainArchiveFlushStatus, TicketRecord, TopicSummary,
 } from "@kulo/protocol";
 import { ActionConfirmationsDoc, effectiveConfirmationEffect, type PendingActionConfirmation } from "./action-confirmations.js";
+import { KuloSettingsDoc } from "./settings.js";
+import { assistantFromModel } from "./topic-assistant.js";
 import { PendingChatAttachmentsDoc } from "./chat-attachment-deliveries.js";
 import type { KuloConnections } from "./connections.js";
 import type { HubContextGuard } from "./context-compaction.js";
@@ -46,7 +48,7 @@ interface ArchiveDeps {
   memoryRuntime: Pick<HubMemoryRuntime, "scheduleForArchive" | "rebindArchivedRootConversation">;
   connectionManager: Pick<KuloConnections, "hasPendingAccessRequest" | "redact">;
   orchestrator: {
-    resolveAgent: () => { model?: ModelRef; thinkingLevel?: ModelThinkingLevel };
+    resolveAgent: (assistant?: TopicSummary["assistant"]) => { model?: ModelRef; thinkingLevel?: ModelThinkingLevel };
     extensions: (isRoot: boolean) => readonly Extension[];
     tools: (isRoot: boolean) => readonly ToolRegistration[];
     mainWorkspaceDir: string;
@@ -105,8 +107,8 @@ export class MainConversationArchiveService {
     const g = this.#deps.runtimeGates;
     gate(g.isClosed() || g.isRecovering() || g.isHandoverBarrierActive(), "hub_unavailable", "中枢当前不可归档。", 503);
   }
-  #agentChange(isRoot: boolean): AgentChange {
-    const o = this.#deps.orchestrator, { model, thinkingLevel } = o.resolveAgent();
+  #agentChange(isRoot: boolean, assistant?: TopicSummary["assistant"]): AgentChange {
+    const o = this.#deps.orchestrator, { model, thinkingLevel } = o.resolveAgent(assistant);
     return { model, thinkingLevel, extensions: o.extensions(isRoot), tools: o.tools(isRoot), cwd: o.mainWorkspaceDir, maxTurns: ORCHESTRATOR_MAX_TURNS };
   }
 
@@ -161,6 +163,7 @@ export class MainConversationArchiveService {
           const archivedTopic: TopicSummary = compact({
             id: archivedTopicId, conversationId: oldId, title: archiveTitle(now, titles),
             createdAt: root.createdAt, updatedAt: now, archived: true, archivedFromRoot: true,
+            assistant: root.assistant, assistantRevision: root.assistantRevision,
             lastMessagePreview: root.lastMessagePreview, lastMessageAt: root.lastMessageAt,
           });
 
@@ -179,6 +182,10 @@ export class MainConversationArchiveService {
           state.topics ??= {}; state.conversationToTopic ??= {};
           state.topics[archivedTopicId] = archivedTopic;
           root.conversationId = newConvId; root.updatedAt = now;
+          const cfg = await tx.doc(KuloSettingsDoc);
+          delete root.assistantRevision;
+          if (cfg.model.mainBrain || cfg.model.defaultModel?.trim()) root.assistant = assistantFromModel(cfg.model, cfg.externalClients);
+          else delete root.assistant;
           delete root.lastMessagePreview; delete root.lastMessageAt;
           state.topics.root = root;
           state.conversationToTopic[oldKey] = archivedTopicId;
@@ -221,7 +228,7 @@ export class MainConversationArchiveService {
       const t = state.topics?.[pending.archivedTopicId];
       if (t && t.deletedAt === undefined) {
         const oldConv = await d.harness.conversation(pending.oldConvId as ConversationId, ctx);
-        if (oldConv) await oldConv.configure(this.#agentChange(false), ctx);
+        if (oldConv) await oldConv.configure(this.#agentChange(false, t.assistant), ctx);
       }
     });
     await step("watchedNew", async () => {

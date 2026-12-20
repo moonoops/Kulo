@@ -23,6 +23,7 @@ import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers
 import { connectWsClient, listenServer } from "./helpers/net-ws-harness.js";
 import { autoCleanup, createDeferred, registerCleanup, stubEnv, useTempDir, writeFile } from "./helpers/temp-env.js";
 import { FileCredentialStore } from "../packages/hub/src/providers.js";
+import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { createVoiceToolsExtension, KuloSpeechGenerationsDoc } from "../packages/hub/src/tools-voice.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
@@ -513,6 +514,36 @@ describe("Hub voice integration", () => {
     eq([dl.status, Buffer.from(await dl.arrayBuffer()).equals(WAV16), nC(synth)], [200, true, 1]);
   });
 
+  it("negotiates Live video only with a capable client and a configured Live 1.2 connection", async () => {
+    const f = await hubFx();
+    const api = f.api!;
+    const body = { topicId: "root", clientId: "web", commandId: "rtc" };
+    await f.enableCall("openai");
+    expect((await f.hub.voice.snapshot()).call.webrtc).toBeUndefined();
+    const config = await f.hub.voice.configure({
+      expectedRevision: (await f.hub.voice.snapshot()).revision,
+      call: { enabled: true, provider: "openai", modelId: "gpt-live-1.2", voice: "bailin", apiKey: KEY },
+    });
+    expect(config.call.webrtc).toBe(true);
+    expect((await api.post("/api/voice/calls", { ...body, webrtc: "true" })).status).toBe(400);
+    const legacy = await api.post<VoiceCallSession>("/api/voice/calls", { ...body, commandId: "old-client" });
+    expect(legacy.data.transport).toBeUndefined();
+    await api.del(`/api/voice/calls/${legacy.data.id}`);
+    const call = await api.post<VoiceCallSession>("/api/voice/calls", { ...body, webrtc: true });
+    expect(call.status).toBe(201);
+    expect(call.data.transport).toBe("webrtc");
+    noLeak([config, call.data], KEY);
+    const cli = await connectWsClient(`${f.server!.url}${call.data.wsPath}?token=${ADMIN}`, { headers: { origin: f.server!.url } });
+    expect(f.openLive).not.toHaveBeenCalled();
+    const sdp = "v=0\r\nm=audio 9 RTP/AVP 111\r\nm=video 9 RTP/AVP 102\r\na=rtpmap:102 H264/90000\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    cli.ws.send(js({ type: "webrtc.offer", sdp }));
+    await wf(() => expect(f.up()?.webrtcOffer).toBe(sdp));
+    cli.ws.send(js({ type: "video", source: "camera" }));
+    await wf(() => expect(f.conn.sendContext).toHaveBeenCalledWith(expect.stringContaining("camera")));
+    await api.del(`/api/voice/calls/${call.data.id}`);
+    expect(f.conn.close).toHaveBeenCalledTimes(1);
+  });
+
   it("route guards, persona/hidden speech, Router delegate, and old failures", async () => {
     const f = await hubFx();
     const api = f.api!;
@@ -577,6 +608,46 @@ describe("Hub voice integration", () => {
 });
 
 describe("Voice hangup drain, binding, redaction, summary", () => {
+  it("never sends pre-move history at attach or post-move replies to an existing call", async () => {
+    const f = await hubFx({ http: false });
+    await f.enableCall("openai");
+    const topic = await f.hub.createTopic("scoped");
+    const calls = f.hub.voiceCalls;
+    const rebind = (id: string | null) => f.hub.harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics![topic.id]!.projectId = id;
+      if (id) (await tx.doc(KuloProjectsDoc)).projects[id] = {
+        id, name: "test", deviceId: "local", directoryId: "test-folder", workspaceDir: f.localEnvRoot,
+        grantRevision: 1, revision: 1, createdAt: 1, updatedAt: 1, notes: "",
+      };
+    }, BG);
+    const create = (commandId: string) => calls.create({ topicId: topic.id, principalId: "local", clientId: "web", commandId });
+    const unbound = await create("before");
+    await rebind("project");
+    const blocked = new Sock();
+    await calls.attach(unbound.id, "local", blocked as unknown as WebSocket);
+    expect(blocked.sent).toContainEqual(oc({ type: "error", code: "voice_topic_changed" }));
+    expect(f.openLive).not.toHaveBeenCalled();
+    await calls.end(unbound.id, "local");
+    await rebind(null);
+    const active = await create("after"), socket = new Sock();
+    await calls.attach(active.id, "local", socket as unknown as WebSocket);
+    expect(f.openLive).toHaveBeenCalledTimes(1);
+    await rebind("project");
+    calls.topicUpdated(topic.id, [msg(999, "new project reply")], IDLE, topic.conversationId);
+    await wf(() => expect(socket.sent).toContainEqual(oc({ type: "error", code: "voice_topic_changed" })));
+    expect(f.conn.sendNotification).not.toHaveBeenCalled();
+    expect(f.conn.close).toHaveBeenCalledTimes(1);
+    await calls.end(active.id, "local");
+    await rebind(null);
+    f.openLive.mockResolvedValueOnce(mkConn().conn);
+    const moved = await create("move"), old = new Sock();
+    await calls.attach(moved.id, "local", old as unknown as WebSocket);
+    await f.hub.projects.moveTopic(topic.id, "project", BG);
+    expect(old.sent).toContainEqual(oc({ type: "error", code: "voice_topic_changed" }));
+    await calls.end(moved.id, "local");
+  });
+
   async function liveCase(mode: "openai" | "gemini", wsOpts: WsOpts, fxOpts: CallsOver, scope: Partial<VoiceCallScope>) {
     const srv = await startWs(mode, wsOpts);
     const fx = callsFx({ provider: mode, baseUrl: srv.baseUrl, realLive: true, ...fxOpts });

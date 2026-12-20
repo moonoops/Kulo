@@ -19,7 +19,7 @@ export const HERMES_ISOLATED_DISABLED_TOOLSETS = [
 
 export const HERMES_ISOLATED_IDLE_EXIT_SECONDS = 15;
 const STRIP_TOP_LEVEL_KEYS = new Set([
-  "platform_toolsets", "mcp_servers", "gateway", "skills", "memory", "plugins", "cron", "kanban", "hooks",
+  "platform_toolsets", "mcp_servers", "gateway", "skills", "memory", "plugins", "cron", "kanban", "hooks", "display",
 ]);
 
 export function hermesIsolatedHomePath(stateDir: string): string {
@@ -104,14 +104,19 @@ export function renderIsolatedHermesConfigYaml(sourceYaml: string): string {
     }
   }
 
+  const cleanedAgentLines = sawAgent
+    ? trimTrailingBlankLines(stripSubkeyBlock(stripSubkeyBlock(agentLines, "disabled_toolsets"), "system_prompt"))
+    : ["agent:"];
+  if (/^agent\s*:\s*(?:\{\}|null|~)\s*(?:#.*)?$/u.test(cleanedAgentLines[0] ?? "")) {
+    cleanedAgentLines[0] = "agent:";
+  }
+  const agentChildIndent = cleanedAgentLines.slice(1).map((l) => /^(\s+)(?![#\s-])/.exec(l)?.[1]).find(Boolean) ?? "  ";
   const disabledBlock = [
-    "  disabled_toolsets:",
-    ...HERMES_ISOLATED_DISABLED_TOOLSETS.map((ts) => `    - ${ts}`),
+    `${agentChildIndent}disabled_toolsets:`,
+    ...HERMES_ISOLATED_DISABLED_TOOLSETS.map((ts) => `${agentChildIndent}  - ${ts}`),
   ];
 
-  const finalAgentLines = sawAgent
-    ? [...trimTrailingBlankLines(stripSubkeyBlock(agentLines, "disabled_toolsets")), ...disabledBlock]
-    : ["agent:", ...disabledBlock];
+  const finalAgentLines = [...cleanedAgentLines, ...disabledBlock];
 
   let finalToolsLines: string[];
   if (sawTools) {
@@ -148,15 +153,18 @@ export function renderIsolatedHermesConfigYaml(sourceYaml: string): string {
   return `${body}\n`;
 }
 
-function syncPrivateFileCopy(src: string, dst: string): void {
+function syncPrivateFileCopy(src: string, dst: string, opts?: { onlyIfNewer?: boolean }): void {
   if (!fs.existsSync(src)) return;
   try {
     const srcStat = fs.statSync(src);
     if (!srcStat.isFile()) return;
     if (fs.existsSync(dst)) {
       const dstStat = fs.lstatSync(dst);
-      if (dstStat.isFile() && dstStat.size === srcStat.size && Math.floor(dstStat.mtimeMs) === Math.floor(srcStat.mtimeMs)) {
-        return;
+      if (dstStat.isFile()) {
+        const srcMtime = Math.floor(srcStat.mtimeMs);
+        const dstMtime = Math.floor(dstStat.mtimeMs);
+        if (opts?.onlyIfNewer && dstMtime >= srcMtime) return;
+        if (dstStat.size === srcStat.size && dstMtime === srcMtime) return;
       }
       if (dstStat.isSymbolicLink()) fs.unlinkSync(dst);
     }
@@ -168,6 +176,180 @@ function syncPrivateFileCopy(src: string, dst: string): void {
   } catch { /* non-fatal: provider may use env vars or alternate auth */ }
 }
 
+const stripYamlQuotes = (v: string): string => {
+  const t = v.trim();
+  return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1).trim() : t;
+};
+
+const stripInlineYamlComment = (line: string): string => {
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"') { i++; continue; }
+      if (ch === quote) quote = undefined;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]!))) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+};
+
+export function parseDisabledHermesPlugins(sourceYaml: string): Set<string> {
+  const out = new Set<string>();
+  if (!sourceYaml) return out;
+  const lines = sourceYaml.replace(/\r\n/g, "\n").split("\n");
+  let inPlugins = false;
+  let disabledIndent: number | undefined;
+  for (const raw of lines) {
+    const clean = stripInlineYamlComment(raw);
+    const trimmed = clean.trim();
+    if (!trimmed) continue;
+    const indent = raw.length - raw.trimStart().length;
+    const topKey = isTopLevelKeyLine(clean);
+    if (topKey !== undefined) {
+      inPlugins = topKey === "plugins";
+      disabledIndent = undefined;
+      continue;
+    }
+    if (!inPlugins) continue;
+    if (disabledIndent !== undefined) {
+      if (indent <= disabledIndent) {
+        disabledIndent = undefined;
+      } else {
+        const item = /^-\s*(.+)$/.exec(trimmed);
+        if (item?.[1]) {
+          const val = stripYamlQuotes(item[1]);
+          if (val) out.add(val);
+        }
+        continue;
+      }
+    }
+    const m = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(trimmed);
+    if (m && m[1] === "disabled") {
+      const rest = (m[2] ?? "").trim();
+      if (rest.startsWith("[") && rest.endsWith("]")) {
+        for (const part of rest.slice(1, -1).split(",")) {
+          const val = stripYamlQuotes(part);
+          if (val) out.add(val);
+        }
+      } else if (!rest) {
+        disabledIndent = indent;
+      }
+    }
+  }
+  return out;
+}
+
+export function readHermesPluginManifest(pluginDir: string): { kind?: string; name?: string } | undefined {
+  for (const file of ["plugin.yaml", "plugin.yml"]) {
+    const manifestPath = path.join(pluginDir, file);
+    if (!fs.existsSync(manifestPath)) continue;
+    try {
+      const st = fs.lstatSync(manifestPath);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      const lines = fs.readFileSync(manifestPath, "utf8").replace(/\r\n/g, "\n").split("\n");
+      let kind: string | undefined;
+      let name: string | undefined;
+      for (const raw of lines) {
+        const clean = stripInlineYamlComment(raw);
+        if (!clean.trim() || /^\s/.test(raw)) continue;
+        const m = /^([A-Za-z0-9_-]+)\s*:\s*(.+)$/.exec(clean.trim());
+        if (!m) continue;
+        if (m[1] === "kind") kind = stripYamlQuotes(m[2]!);
+        else if (m[1] === "name") name = stripYamlQuotes(m[2]!);
+      }
+      return { ...(kind ? { kind } : {}), ...(name ? { name } : {}) };
+    } catch { /* non-fatal */ }
+  }
+  return undefined;
+}
+
+const isSafePluginDirName = (name: string) =>
+  Boolean(name) && !name.startsWith(".") && !name.startsWith("_") && !name.includes("/") && !name.includes("\\") && name !== "..";
+
+const isValidDirTarget = (absPath: string): boolean => {
+  try { return fs.statSync(absPath).isDirectory(); }
+  catch { return false; }
+};
+
+function syncDirSymlink(src: string, dst: string): void {
+  try {
+    if (fs.existsSync(dst)) {
+      const lst = fs.lstatSync(dst);
+      if (!lst.isSymbolicLink()) return;
+      try {
+        if (canon(fs.realpathSync(dst)) === canon(src)) return;
+      } catch { /* broken symlink: replace below */ }
+      fs.unlinkSync(dst);
+    } else {
+      try {
+        const lst = fs.lstatSync(dst);
+        if (lst.isSymbolicLink()) fs.unlinkSync(dst);
+      } catch { /* does not exist */ }
+    }
+    fs.symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
+  } catch { /* non-fatal */ }
+}
+
+function pruneStaleSymlinks(dir: string, allowedNames: ReadonlySet<string>): void {
+  if (!fs.existsSync(dir)) return;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (allowedNames.has(name)) continue;
+      const entryPath = path.join(dir, name);
+      try {
+        if (fs.lstatSync(entryPath).isSymbolicLink()) fs.unlinkSync(entryPath);
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+
+export function syncHermesModelProviderPlugins(
+  sourceHome: string,
+  hermesHome: string,
+  disabled: ReadonlySet<string>,
+): void {
+  const dstPlugins = ensurePrivateDir(path.join(hermesHome, "plugins"));
+  const allowedFlat = new Set<string>();
+  const allowedNested = new Set<string>();
+  const srcPlugins = path.join(sourceHome, "plugins");
+  const isDisabled = (dirName: string, manifestName?: string) =>
+    disabled.has(dirName) || Boolean(manifestName && disabled.has(manifestName)) || disabled.has(`model-providers/${dirName}`);
+
+  if (isValidDirTarget(srcPlugins)) {
+    for (const entry of fs.readdirSync(srcPlugins, { withFileTypes: true })) {
+      if (!isSafePluginDirName(entry.name) || entry.name === "model-providers") continue;
+      const srcDir = path.join(srcPlugins, entry.name);
+      if (!isValidDirTarget(srcDir)) continue;
+      const manifest = readHermesPluginManifest(srcDir);
+      if (manifest?.kind !== "model-provider" || isDisabled(entry.name, manifest.name)) continue;
+      allowedFlat.add(entry.name);
+      syncDirSymlink(srcDir, path.join(dstPlugins, entry.name));
+    }
+
+    const srcModelProviders = path.join(srcPlugins, "model-providers");
+    if (isValidDirTarget(srcModelProviders)) {
+      const dstModelProviders = ensurePrivateDir(path.join(dstPlugins, "model-providers"));
+      for (const entry of fs.readdirSync(srcModelProviders, { withFileTypes: true })) {
+        if (!isSafePluginDirName(entry.name)) continue;
+        const srcDir = path.join(srcModelProviders, entry.name);
+        if (!isValidDirTarget(srcDir)) continue;
+        const manifest = readHermesPluginManifest(srcDir);
+        if ((manifest?.kind && manifest.kind !== "model-provider") || isDisabled(entry.name, manifest?.name)) continue;
+        allowedNested.add(entry.name);
+        syncDirSymlink(srcDir, path.join(dstModelProviders, entry.name));
+      }
+    }
+  }
+
+  pruneStaleSymlinks(dstPlugins, allowedFlat);
+  const dstModelProviders = path.join(dstPlugins, "model-providers");
+  if (fs.existsSync(dstModelProviders)) pruneStaleSymlinks(dstModelProviders, allowedNested);
+}
+
 /**
  * Prepares a persistent, isolated `HERMES_HOME` under `stateDir` that mirrors auth/provider routing
  * from the user's source Hermes home without mutating it and without symlinking `gateway.lock` or local state.
@@ -176,7 +358,8 @@ export function ensureHermesIsolationConfig(opts: {
   stateDir: string;
   homeDir?: string;
   sourceHermesHome?: string;
-}): { hermesHome: string; configPath: string } {
+  soulMarkdown?: string;
+}): { hermesHome: string; configPath: string; soulPath?: string } {
   const home = opts.homeDir ?? os.homedir();
   const hermesHome = ensurePrivateDir(hermesIsolatedHomePath(opts.stateDir));
   const cIso = canon(hermesHome);
@@ -200,12 +383,16 @@ export function ensureHermesIsolationConfig(opts: {
     : "";
   if (sourceExists) {
     syncPrivateFileCopy(path.join(sourceHome, ".env"), path.join(hermesHome, ".env"));
-    syncPrivateFileCopy(path.join(sourceHome, "auth.json"), path.join(hermesHome, "auth.json"));
+    syncPrivateFileCopy(path.join(sourceHome, "auth.json"), path.join(hermesHome, "auth.json"), { onlyIfNewer: true });
+    syncPrivateFileCopy(
+      path.join(sourceHome, "provider_models_cache.json"),
+      path.join(hermesHome, "provider_models_cache.json"),
+      { onlyIfNewer: true },
+    );
+    syncHermesModelProviderPlugins(sourceHome, hermesHome, parseDisabledHermesPlugins(sourceConfig));
     const srcCreds = path.join(sourceHome, "credentials");
     const dstCreds = path.join(hermesHome, "credentials");
-    if (fs.existsSync(srcCreds) && !fs.existsSync(dstCreds)) {
-      try { fs.symlinkSync(srcCreds, dstCreds, process.platform === "win32" ? "junction" : "dir"); } catch { /* ignore */ }
-    }
+    if (isValidDirTarget(srcCreds)) syncDirSymlink(srcCreds, dstCreds);
   }
 
   const configPath = path.join(hermesHome, "config.yaml");
@@ -213,7 +400,26 @@ export function ensureHermesIsolationConfig(opts: {
   if (!fs.existsSync(configPath) || fs.readFileSync(configPath, "utf8") !== yaml) {
     fs.writeFileSync(configPath, yaml, { mode: 0o600 });
   }
-  return { hermesHome, configPath };
+  let soulPath: string | undefined;
+  if (opts.soulMarkdown !== undefined) {
+    const targetSoul = path.join(hermesHome, "SOUL.md");
+    const trimmedSoul = opts.soulMarkdown.trim();
+    if (trimmedSoul) {
+      const desired = `${trimmedSoul}\n`;
+      const lst = fs.existsSync(targetSoul) ? fs.lstatSync(targetSoul) : undefined;
+      const cur = lst && !lst.isSymbolicLink() && lst.isFile() ? fs.readFileSync(targetSoul, "utf8") : undefined;
+      if (cur !== desired) {
+        if (lst?.isSymbolicLink()) fs.unlinkSync(targetSoul);
+        const tmp = `${targetSoul}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmp, desired, { mode: 0o600 });
+        fs.renameSync(tmp, targetSoul);
+      }
+      soulPath = targetSoul;
+    } else if (fs.existsSync(targetSoul)) {
+      try { fs.unlinkSync(targetSoul); } catch { /* ignore */ }
+    }
+  }
+  return { hermesHome, configPath, ...(soulPath ? { soulPath } : {}) };
 }
 
 interface HermesGatewayPidRecord {
@@ -299,5 +505,129 @@ export async function cleanupHermesGatewaysForEnv(
     if (seen.has(c) || c === defaultHome) continue;
     seen.add(c);
     await stopOwnedHermesGateway(trimmed, { requireIdleExit: true }).catch(() => {});
+  }
+}
+
+const HERMES_MODEL_FAILURE_RE = /\b(?:model_resolution_failed|model_not_found|model not found|not advertised)\b/i;
+
+function readPrivateJsonRecord(filePath: string): Record<string, unknown> | undefined {
+  try {
+    if (!fs.existsSync(filePath)) return undefined;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveHermesFailureProvider(modelId: string | undefined, authDoc: Record<string, unknown> | undefined): string | undefined {
+  const trimmed = modelId?.trim() ?? "";
+  if (trimmed && !/^custom:/i.test(trimmed)) {
+    const colon = trimmed.indexOf(":");
+    if (colon > 0 && colon < trimmed.length - 1) {
+      const prefix = trimmed.slice(0, colon).trim().toLowerCase();
+      const rest = trimmed.slice(colon + 1).trim();
+      if (prefix && rest) return prefix;
+    }
+  }
+  const active = authDoc?.active_provider;
+  return typeof active === "string" && active.trim() ? active.trim().toLowerCase() : undefined;
+}
+
+function parseResetAtMs(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw < 1e12 ? raw * 1000 : raw;
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const s = raw.trim();
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    return Number.isFinite(n) ? (n < 1e12 ? n * 1000 : n) : undefined;
+  }
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/**
+ * Inspects read-only non-secret status in `hermesHome` when Hermes fails with a model resolution
+ * or advertisement error, surfacing expired grants, quota exhaustion, or OAuth refresh failures
+ * instead of misreporting them as an unknown model.
+ */
+export function diagnoseHermesModelFailure(
+  error: unknown,
+  opts: { hermesHome: string; modelId?: string; nowMs?: number },
+): Error | undefined {
+  try {
+    const msg = error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "");
+    if (!msg || !HERMES_MODEL_FAILURE_RE.test(msg)) return undefined;
+
+    const authDoc = readPrivateJsonRecord(path.join(opts.hermesHome, "auth.json"));
+    const provider = resolveHermesFailureProvider(opts.modelId, authDoc);
+    if (!provider) return undefined;
+
+    const nowMs = opts.nowMs ?? Date.now();
+    const nowSec = nowMs / 1000;
+
+    if (provider === "google-ai-ultra") {
+      const gDoc = readPrivateJsonRecord(path.join(opts.hermesHome, "credentials", "google_accounts.json"));
+      const accounts = gDoc?.accounts;
+      if (accounts && typeof accounts === "object" && !Array.isArray(accounts)) {
+        const map = accounts as Record<string, unknown>;
+        const activeSub = typeof gDoc?.active_sub === "string" && gDoc.active_sub.trim() ? gDoc.active_sub.trim() : undefined;
+        const keys = Object.keys(map);
+        const rawAcct = activeSub ? map[activeSub] : (keys.length === 1 ? map[keys[0]!] : undefined);
+        if (rawAcct && typeof rawAcct === "object" && !Array.isArray(rawAcct)) {
+          const rtExp = (rawAcct as Record<string, unknown>).refresh_token_expires_at;
+          if (typeof rtExp === "number" && Number.isFinite(rtExp) && rtExp > 0 && rtExp <= Math.floor(nowMs / 1000)) {
+            return Object.assign(
+              new Error(`auth_required: Hermes provider "${provider}" 7-day sign-in grant expired`),
+              { code: "hermes_auth_expired" },
+            );
+          }
+        }
+      }
+    }
+
+    const poolRoot = authDoc?.credential_pool;
+    if (!poolRoot || typeof poolRoot !== "object" || Array.isArray(poolRoot)) return undefined;
+    const poolMap = poolRoot as Record<string, unknown>;
+    const rawEntries = poolMap[provider] ?? Object.entries(poolMap).find(([k]) => k.trim().toLowerCase() === provider)?.[1];
+    if (!Array.isArray(rawEntries)) return undefined;
+    const entries = rawEntries.filter((e): e is Record<string, unknown> => Boolean(e) && typeof e === "object" && !Array.isArray(e));
+    if (!entries.length) return undefined;
+
+    const isDead = (e: Record<string, unknown>) => e.last_status === "dead";
+    const isActiveExhausted = (e: Record<string, unknown>) => {
+      if (e.last_status !== "exhausted") return false;
+      const resetMs = parseResetAtMs(e.last_error_reset_at);
+      if (resetMs !== undefined) return resetMs > nowMs;
+      return typeof e.last_status_at === "number" && Number.isFinite(e.last_status_at) && (nowSec - e.last_status_at) <= 3600;
+    };
+
+    if (entries.every(isDead)) {
+      return Object.assign(
+        new Error(`auth_required: Hermes provider "${provider}" credentials are marked dead`),
+        { code: "hermes_auth_expired" },
+      );
+    }
+    if (!entries.every((e) => isDead(e) || isActiveExhausted(e))) return undefined;
+
+    const hasQuotaError = entries.some(
+      (e) =>
+        isActiveExhausted(e)
+        && (e.last_error_code === 429 || e.last_error_code === 402 || /quota|rate.?limit|billing/i.test(String(e.last_error_reason ?? ""))),
+    );
+    if (hasQuotaError) {
+      return Object.assign(
+        new Error(`quota_exhausted: Hermes provider "${provider}" credential pool is rate-limited or quota-exhausted`),
+        { code: "hermes_quota_exhausted" },
+      );
+    }
+    return Object.assign(
+      new Error(`hermes_credential_refresh_failed: Hermes provider "${provider}" credential refresh failed or timed out`),
+      { code: "hermes_credential_refresh_failed" },
+    );
+  } catch {
+    return undefined;
   }
 }

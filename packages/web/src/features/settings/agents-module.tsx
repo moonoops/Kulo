@@ -6,8 +6,8 @@ import { ExternalClientsModule } from "./external-agents-list";
 import { TabStrip } from "./model-selection-fields";
 import { WorkersModule } from "./workers-module";
 
-export function AgentsModule({ settings, slots, envs, projects, onSettingsUpdated, onDirtyChange }: {
-  settings: KuloSettingsView; slots?: SlotSummary; envs?: EnvNodeDescriptor[];
+export function AgentsModule({ advanced, settings, slots, envs, projects, onSettingsUpdated, onDirtyChange }: {
+  advanced?: boolean; settings: KuloSettingsView; slots?: SlotSummary; envs?: EnvNodeDescriptor[];
   projects?: Pick<ProjectView, "id" | "name">[];
   onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
 }) {
@@ -25,7 +25,7 @@ export function AgentsModule({ settings, slots, envs, projects, onSettingsUpdate
         { id: "agents", label: t("智能体", "Agents"), content: <WorkersModule settings={settings} envs={envs} projects={projects} onSettingsUpdated={onSettingsUpdated} onDirtyChange={setAgentsDirty} /> },
         { id: "external-agents", label: t("第三方 Agent", "Third-party Agents"), content: <ExternalClientsModule settings={settings} envs={envs} onSettingsUpdated={onSettingsUpdated} /> },
         { id: "runtime", label: t("运行设置", "Runtime"), content: <ConcurrencyModule settings={settings} slots={slots} onSettingsUpdated={onSettingsUpdated} onDirtyChange={setRuntimeDirty} /> },
-      ]}
+      ].filter((item) => !advanced || item.id !== "external-agents")}
     />
   );
 }

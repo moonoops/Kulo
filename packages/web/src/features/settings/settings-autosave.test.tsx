@@ -231,51 +231,28 @@ describe("personality preferences, display name, and recent-work invalidation", 
     };
   }
 
-  it("isolates schedule draft, blocks concurrent writes, validates range, retries 409 & failures", async () => {
-    let c = await loadPers();
-    c.setSchedule({ enabled: true, intervalDays: 8 });
-    c = hook();
-    const save = vi.spyOn(kuloRest, "savePersonalitySettings")
-      .mockResolvedValueOnce(pers(2, true, 1, false)).mockResolvedValueOnce(pers(3, true, 8, false));
-    await c.setRecentEnabled(false);
-    c = hook();
-    eq(save.mock.calls[0]?.[0], { expectedRevision: 1, relationshipUpdate: { enabled: true, intervalDays: 1 }, recentWorkEnabled: false });
-    eq([c.schedule.intervalDays, c.dirty], [8, true]);
-    await c.saveSchedule();
-    eq(save.mock.calls[1]?.[0], { expectedRevision: 2, relationshipUpdate: { enabled: true, intervalDays: 8 }, recentWorkEnabled: false });
-    expect(hook().dirty).toBe(false);
-
-    rh.resetReactHarness();
-    await loadPers();
+  it("never reactivates legacy relationship writes and preserves recent-work retries", async () => {
+    await loadPers(pers(1, true, 8));
     const pend = deferred<P.PersonalitySnapshot>();
-    save.mockReturnValueOnce(pend.promise);
+    const save = vi.spyOn(kuloRest, "savePersonalitySettings").mockReturnValueOnce(pend.promise);
     const req = hook().setRecentEnabled(false);
-    c = hook();
-    eq([c.saving, c.savingField], [true, "recentWorkEnabled"]);
-    expect(await c.setRelationshipEnabled(false)).toBe(false);
-    expect(save).toHaveBeenCalledTimes(3);
-    pend.resolve(pers(2, true, 1, false));
+    expect(hook().saving).toBe(true);
+    expect(await hook().setRecentEnabled(false)).toBe(false);
+    expect(save).toHaveBeenCalledTimes(1);
+    eq(save.mock.calls[0]?.[0], { expectedRevision: 1, relationshipUpdate: { enabled: false, intervalDays: 8 }, recentWorkEnabled: false });
+    pend.resolve(pers(2, false, 8, false));
     await req;
     expect(hook().snapshot?.settings.recentWorkEnabled).toBe(false);
 
-    hook().setSchedule({ enabled: true, intervalDays: NaN });
-    expect(await hook().saveSchedule()).toBe(false);
-    expect(hook().error).toContain("1至365");
+    vi.mocked(kuloRest.getPersonality).mockResolvedValue(pers(4, false, 3, false));
+    save.mockRejectedValueOnce(new KuloApiError(409, "Changed")).mockResolvedValueOnce(pers(5, false, 3, true));
+    await hook().setRecentEnabled(true);
+    expect(hook().recentError).toContain("Changed");
+    await hook().retryRecent();
+    eq(save.mock.calls.at(-1)?.[0], { expectedRevision: 4, relationshipUpdate: { enabled: false, intervalDays: 3 }, recentWorkEnabled: true });
+    eq([hook().snapshot?.settings.recentWorkEnabled, hook().recentError], [true, undefined]);
 
-    hook().setSchedule({ enabled: true, intervalDays: 9 });
-    vi.mocked(kuloRest.getPersonality).mockResolvedValue(pers(4, true, 3, false));
-    save.mockRejectedValueOnce(new KuloApiError(409, "Changed")).mockResolvedValueOnce(pers(5, true, 12, false));
-    await hook().saveSchedule();
-    c = hook();
-    eq([c.conflict, c.schedule.intervalDays], [true, 9]);
-    expect(await c.saveSchedule()).toBe(false);
-    c.setSchedule({ enabled: true, intervalDays: 12 });
-    await hook().retryRelationship();
-    eq([hook().schedule.intervalDays, hook().dirty], [12, false]);
-
-    rh.resetReactHarness();
-    await loadPers();
-    save.mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce(pers(2, true, 1, false));
+    save.mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce(pers(6, false, 3, false));
     await hook().setRecentEnabled(false);
     expect(hook().recentError).toBe("Offline");
     await hook().retryRecent();

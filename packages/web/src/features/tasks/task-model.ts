@@ -1,5 +1,6 @@
 import type { Dispatch, FocusEvent, PointerEvent, SetStateAction } from "react";
 import type * as P from "@kulo/protocol";
+import { previewText } from "@kulo/protocol";
 import { translate as t } from "../../kulo-i18n";
 
 type Tk = P.TicketCardView;
@@ -90,11 +91,18 @@ export function compactTaskPaths(text: string, { workspaceDir: w, scratchDir: s 
 }
 
 const isRec = (tk: StatusTk) => tk.status === "failed" && tk.recovery?.state === "recovering";
+export const hasUndeliveredResult = (tk: StatusTk) => tk.status === "ready" && tk.resultDelivery === "withheld";
+export const taskReviewTitle = (review: Tk["resultReview"]) =>
+  review?.state === "unread" ? t("有一项结果待查看", "One result to review")
+  : review?.state === "stopped" ? t("该任务已停止", "This task has stopped")
+  : review?.state === "unavailable" ? t("访问权限已变更", "Access changed")
+  : t("任务结果", "Task result");
 const needAttn = (tk: Tk) => Boolean(
-  tk.cleanupPending || tk.pendingWorkspaceApply || (tk.status === "failed" && !isRec(tk)) || isWaitingUser(tk)
+  tk.resultReview?.state === "unread" || tk.cleanupPending || tk.pendingWorkspaceApply || (tk.status === "failed" && !isRec(tk)) || isWaitingUser(tk)
   || isWaitingExternalPermissionUser(tk) || isTicketQuotaPaused(tk),
 );
-const doneAt = (tk: StatusTk) => tk.completedAt ?? (tk.status === "ready" && tk.latestReport?.state === "ready" ? tk.latestReport.at : undefined);
+const doneAt = (tk: StatusTk) => tk.completedAt ?? (tk.status === "ready" && tk.latestReport?.state === "ready" ? tk.latestReport.at : undefined)
+  ?? (tk.resultReview ? tk.updatedAt : undefined);
 const endedAt = (tk: StatusTk): number | undefined =>
   tk.status === "ready" ? doneAt(tk)
   : tk.status === "stopped" ? (tk.stoppedAt ?? tk.updatedAt)
@@ -120,18 +128,41 @@ export const ticketHasPendingWorkspaceApply = ({ status, workspaceStaging: w, ex
   );
 export const ticketWaitLabel = (w: Tk["waiting"]) => t(...(w?.reason && WAIT[w.reason] ? WAIT[w.reason]! : STATUS.waiting));
 export const ticketStatusLabel = (s: P.TicketStatus) => t(...STATUS[s]);
+export function handoffLabel(h: P.TicketHandoffView) {
+  const executor = h.confirmedModelId || h.executor;
+  switch (h.stage) {
+    case "queued": return t("等待接单", "Queued");
+    case "running": return executor ? t(`已交给 ${executor}`, `Assigned to ${executor}`) : t("执行中", "Running");
+    case "verifying": return t("正在核实上次执行", "Checking previous run");
+    case "needs_input": return t("需要补充信息", "Needs input");
+    case "needs_permission": return t("需要允许操作", "Needs permission");
+    case "reviewing": return t(`${h.owner || "负责人"} 正在验收`, `${h.owner || "Owner"} reviewing`);
+    case "staged": return t("已暂存，尚未应用", "Staged, not applied");
+    case "applied": return t("已应用到项目", "Applied to project");
+    case "delivered": return t("已交付", "Delivered");
+    case "failed": return t("执行失败", "Failed");
+    case "stopping": return t("正在停止", "Stopping");
+    case "stopped": return t("已停止", "Stopped");
+  }
+}
 export const taskStatusLabel = (tk: StatusTk) =>
-  tk.cleanupPending ? t("清理待确认", "Cleanup pending")
+  tk.resultReview?.state === "unread" ? t("待查看", "To review")
+  : tk.resultReview?.state === "read" ? t("已查看", "Reviewed")
+  : tk.resultReview?.state === "unavailable" ? t("不可用", "Unavailable")
+  : tk.resultReview?.state === "stopped" ? t("已停止", "Stopped")
+  : tk.handoff && !hasUndeliveredResult(tk) && !isTicketQuotaPaused(tk) && !isRec(tk) ? handoffLabel(tk.handoff)
+  : tk.cleanupPending ? t("清理待确认", "Cleanup pending")
   : isRec(tk) ? t("恢复中", "Recovering")
   : tk.status === "failed" && tk.recovery?.state === "exhausted" ? t("需处理", "Needs attention")
   : isPendingMerge(tk) ? t("待合入", "Pending merge")
+  : hasUndeliveredResult(tk) ? t("结果未回传", "Result not delivered")
   : isWaitingExternalPermissionUser(tk) ? t("等待确认", "Awaiting confirmation")
   : isWaitingExternalPermission(tk) ? t("等待授权", "Awaiting permission")
   : tk.status === "waiting" ? ticketWaitLabel(tk.waiting) : ticketStatusLabel(tk.status);
 export const ticketTone = (s: P.TicketStatus): TaskTone =>
   isRun(s) ? "run" : s === "blocked" ? "ask" : s === "failed" ? "fail" : s === "ready" ? "done" : "wait";
 export const taskRailTone = (tk: Tk): TaskTone =>
-  tk.cleanupPending || tk.pendingWorkspaceApply ? "ask" : isRec(tk) ? "run"
+  tk.cleanupPending || tk.pendingWorkspaceApply || hasUndeliveredResult(tk) ? "ask" : isRec(tk) ? "run"
   : tk.status === "failed" ? "fail" : needAttn(tk) ? "ask" : isWaitingExternalPermission(tk) ? "wait" : ticketTone(tk.status);
 export const taskHasExpired = (tk: Tk, now: number, hrs: number | null) =>
   hrs !== null && isExpirable(tk) && !needAttn(tk) && (endedAt(tk) ?? Infinity) + hrs * 3_600_000 <= now;
@@ -189,7 +220,16 @@ export function taskTimeLabel(tk: Timing, now: number) {
     : (act ? t("已运行 ", "Running for ") : t("用时 ", "Took ")) + el;
 }
 
-export const taskSummary = (tk: Tk) => tk.userSummary?.trim() || tk.title;
+export const taskSummary = (tk: Tk) => previewText(tk.userSummary?.trim() || tk.title);
+
+export function taskComposerState(card?: Tk) {
+  const handoff = card?.handoff;
+  if (!handoff) return {};
+  if (handoff.stage === "verifying" || handoff.stage === "stopping") {
+    return { placeholder: handoffLabel(handoff), isSendDisabled: true };
+  }
+  return handoff.actions.includes("steer") ? { placeholder: t("追加要求或追问进度…", "Add instructions or ask for progress…") } : {};
+}
 export const taskRank = (tk: Tk) =>
   needAttn(tk) ? 0 : isRec(tk) || isRun(tk.status) ? 1 : tk.status === "queued" ? 2 : tk.status === "waiting" ? 3 : 4;
 

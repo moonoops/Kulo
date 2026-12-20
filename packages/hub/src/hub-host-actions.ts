@@ -10,7 +10,7 @@ import {
   type KuloActionConfirmations, type PendingActionConfirmation,
 } from "./action-confirmations.js";
 import {
-  submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle, type AutomaticChatInputDraft,
+  isAcpMainBrainConversationInTx, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle, type AutomaticChatInputDraft,
 } from "./chat-control.js";
 import { chatRoutingData } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
@@ -91,8 +91,7 @@ export function buildHostActionResultDraft(p: {
 async function submitHostActionWakeInTx(
   tx: Tx, origin: ConversationHandle, draft: AutomaticChatInputDraft, injectTools?: () => Promise<void>,
 ): Promise<{ contextOnly: boolean; acpRelay?: AcpMainBrainRelayDispatch }> {
-  const [settings, state] = await Promise.all([tx.doc(KuloSettingsDoc), tx.doc(KuloStateDoc)]);
-  const isAcp = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), state);
+  const isAcp = await isAcpMainBrainConversationInTx(tx, Number(origin.id), draft.requestId);
   if (!isAcp) await injectTools?.();
   const submitted = await submitAutomaticChatInputWithMeta(tx, origin, draft);
   return compact({ contextOnly: isAcp, acpRelay: submitted.acpRelay });
@@ -271,7 +270,7 @@ export class HubHostActions {
     const [stSnap, cfgSnap] = await Promise.all([
       harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), harness.snapshot(KuloSettingsDoc, BACKGROUND_CONTEXT),
     ]);
-    const isAcpOrigin = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfgSnap?.model?.mainBrain?.provider), Number(origin.id), stSnap);
+    const isAcpOrigin = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfgSnap?.model?.mainBrain?.provider), Number(origin.id), stSnap, ticket.relayAssistant);
     const message = formatHostActionRequestMessage({
       requestId: confirmation.id, ticketId: ticket.id, title: ticket.title, envId: payload.envId,
       envName: safeEnvName, cwd: payload.cwd, summary: this.#redact(payload.summary), commands: payload.commands.map(this.#redact),

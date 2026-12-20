@@ -1,31 +1,21 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import {
-  AssistantEntry, UserEntry, defineDoc,
-  type ConversationId, type Cursor, type EntryId, type Harness, type JsonObject,
-} from "@earendil-works/pi-durable";
+import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-durable";
 import type {
-  HindsightMemoryConfig, IdentityProposal, IdentityRead, IdentitySaved, IdentityVersion, KuloLanguage,
-  PersonalitySettings, PersonalitySnapshot, RelationshipRollbackRequest, RelationshipUpdateSettings,
-  RelationshipUpdateStatus, RelationshipWriteRequest,
+  HindsightMemoryConfig, IdentityProposal, IdentityRead, IdentitySaved, KuloLanguage,
+  PersonalitySettings, PersonalitySnapshot, RelationshipRollbackRequest, RelationshipWriteRequest,
 } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { executeHindsightTool, isSafeMemoryText, plainJson, stripJsonFence, type MemoryCallerContext } from "./hindsight.js";
-import { entryTimestamp, extractDisplayMessages } from "./hub-display-projection.js";
-import { IDENTITY_AGREEMENT_FILE, IdentityFilesError, KuloIdentityFiles } from "./identity-files.js";
-import { KuloStateDoc, WorkerRelayEntry } from "./state.js";
-import { KuloUserEntry } from "./ui-cards.js";
-import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { IDENTITY_AGREEMENT_FILE, type KuloIdentityFiles } from "./identity-files.js";
+import { PersonalityDoc, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
+export { PersonalityDoc, defaultPersonalitySettings, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
 
 const BG = BACKGROUND_CONTEXT;
-const DAY_MS = 86_400_000;
-const DEFER_MS = 900_000;
 const ASCII_WORD_RE = /^[a-z0-9][a-z0-9 _.-]*[a-z0-9]$|^[a-z0-9]{2,}$/i;
-export const MAX_FORGOTTEN_TERMS = 64;
 
-export interface ForgottenTermEntry { term: string; normalized: string; reason?: string; addedAt: number }
 export interface RelationshipReviewDecision { content: string | null; summary?: string; defer?: boolean; skipReason?: string }
 export interface MemoryForgetHost {
   addForgottenTerm: (term: string, reason?: string) => Promise<{ added: boolean; entry: ForgottenTermEntry; total: number }>;
@@ -35,7 +25,7 @@ export interface MemoryForgetHost {
   getMemoryConfig: () => HindsightMemoryConfig;
 }
 export interface MemoryForgetOutcome {
-  term: string; tombstoneAdded: boolean; totalForgottenTerms: number; relationshipRemovedLines: number;
+  term: string; tombstoneAdded: boolean; totalForgottenTerms: number; relationshipRemovedLines: number; relationshipFilePreserved: true;
   workingMemoryRemovedRecords?: number; builtinMemoryRemovedRecords?: number;
   privateMemoriesScanned: number; privateMemoriesInvalidated: number; hindsightSkipped?: string;
 }
@@ -56,21 +46,26 @@ export function matchesForgottenTerm(text: string, term: string): boolean {
 export const findMatchingForgottenTerm = (text: string, terms: readonly ForgottenTermEntry[]) =>
   terms.find((e) => matchesForgottenTerm(text, e.term));
 
-export function stripForgottenLinesFromMarkdown(markdown: string, term: string): { content: string; removedLines: number } {
+function filterRelationshipLines(markdown: string, terms: readonly string[], hideRevoked = false) {
+  // Include headings and formatted text. A rollback can restore a previously revoked line.
+  const plain = (text: string) => text.normalize("NFKC").replace(/[\u200b-\u200d\ufeff*`~]|__/g, "").replace(/\s+/g, " ").trim();
+  const needles = terms.map(term => ({ term, plain: plain(term) }));
   let removedLines = 0;
   const kept = markdown.replace(/\r\n?/g, "\n").split("\n").filter((line) => {
-    const t = line.trim();
-    if (!t || t.startsWith("#") || !matchesForgottenTerm(line, term)) return true;
+    const revoked = hideRevoked && /(?<!~)~~(?!~).+?~~|<del\b/i.test(line);
+    const text = plain(line);
+    if (!revoked && !needles.some(n => matchesForgottenTerm(line, n.term) || matchesForgottenTerm(text, n.plain))) return true;
     removedLines += 1;
     return false;
   });
+  if (!removedLines) return { content: markdown, removedLines };
   return { content: kept.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + (markdown.endsWith("\n") ? "\n" : ""), removedLines };
 }
+export const stripForgottenLinesFromMarkdown = (markdown: string, term: string) => filterRelationshipLines(markdown, [term]);
 export const stripAllForgottenTermsFromMarkdown = (markdown: string, terms: readonly ForgottenTermEntry[]) =>
-  terms.reduce((acc, e) => {
-    const res = stripForgottenLinesFromMarkdown(acc.content, e.term);
-    return { content: res.content, removedLines: acc.removedLines + res.removedLines };
-  }, { content: markdown, removedLines: 0 });
+  filterRelationshipLines(markdown, terms.map(e => e.term));
+export const relationshipForModel = (markdown: string, terms: readonly ForgottenTermEntry[]) =>
+  filterRelationshipLines(markdown, terms.map(e => e.term), true).content;
 
 const substantiveLines = (md: string): string[] =>
   md.replace(/\r\n?/g, "\n").split("\n")
@@ -119,7 +114,8 @@ export async function executeMemoryForget(o: {
   const builtin = await host.forgetFromBuiltinMemory?.(term);
   const base = compact({
     term: tombstone.entry.term, tombstoneAdded: tombstone.added, totalForgottenTerms: tombstone.total,
-    relationshipRemovedLines: rel.removedLines, workingMemoryRemovedRecords: wm?.removedRecords,
+    relationshipRemovedLines: rel.removedLines, relationshipFilePreserved: true as const,
+    workingMemoryRemovedRecords: wm?.removedRecords,
     builtinMemoryRemovedRecords: builtin?.removedRecords,
   });
   const config = host.getMemoryConfig();
@@ -157,112 +153,18 @@ export async function executeMemoryForget(o: {
   return compact({ ...base, privateMemoriesScanned: scanned, privateMemoriesInvalidated: invalidated, hindsightSkipped });
 }
 
-export const defaultPersonalitySettings = (): PersonalitySettings => ({
-  relationshipUpdate: { enabled: false, intervalDays: 1 }, recentWorkEnabled: true,
-});
-export const nextRelationshipRun = (after: number, schedule: RelationshipUpdateSettings): number =>
-  after + schedule.intervalDays * DAY_MS;
-const hasLegacySchedule = (s: unknown): boolean => isRecord(s) && (Object.hasOwn(s, "time") || Object.hasOwn(s, "timeZone"));
 const wellFormedUtf8 = (v: string) => Buffer.from(v, "utf8").toString("utf8") === v;
 
-interface PendingRelationshipUpdate {
-  id: string; expected: IdentityVersion; content: string; summary: string;
-  cursor: number; checkedAt: number; settingsRevision: number;
-}
-export interface PersonalityState {
-  revision: number; settings: PersonalitySettings; relationshipStatus: RelationshipUpdateStatus;
-  sourceCursor: number; identityProposal: IdentityProposal | null;
-  pendingUpdate: PendingRelationshipUpdate | null; forgottenTerms?: ForgottenTermEntry[];
-}
-export interface RelationshipEvidenceProgress { cursor: number; entries: Record<string, number>; reports: Record<string, string> }
 export interface KuloPersonalityOptions {
   harness: Harness; identityFiles: KuloIdentityFiles; now?: () => number;
-  canReviewRelationship?: () => Promise<boolean>; isUsageCapped?: () => boolean;
-  collectRelationshipInput: (since: number) => Promise<{ cursor: number; content: string }>;
-  reviewRelationship: (input: { current: string; updates: string; signal: AbortSignal }) => Promise<RelationshipReviewDecision>;
-  onChanged?: () => void | Promise<void>; onError?: (error: unknown) => void;
+  onChanged?: () => void | Promise<void>;
 }
 
+// Older private review conversations still need to be excluded from user history.
 const cp16 = (_v: unknown, _o: unknown, i: { deltasSinceBase: number }) => i.deltasSinceBase >= 16;
-export const PersonalityDoc = defineDoc<PersonalityState & JsonObject>({
-  kind: "kulo.personality", version: 1, scope: "session", checkpointWhen: cp16,
-  initial: () => ({
-    revision: 1, settings: defaultPersonalitySettings(),
-    relationshipStatus: { lastCheckedAt: null, lastUpdatedAt: null, nextRunAt: null, lastResult: "never" as const },
-    sourceCursor: 0, identityProposal: null, pendingUpdate: null, forgottenTerms: [],
-  }) as unknown as PersonalityState & JsonObject,
-});
 export const RelationshipReviewsDoc = defineDoc<{ conversationIds: number[] } & JsonObject>({
   kind: "kulo.relationship-reviews", version: 1, scope: "session", initial: () => ({ conversationIds: [] }), checkpointWhen: cp16,
 });
-export const RelationshipEvidenceDoc = defineDoc<(RelationshipEvidenceProgress & { pending: RelationshipEvidenceProgress | null }) & JsonObject>({
-  kind: "kulo.relationship-evidence", version: 1, scope: "session", initial: () => ({ cursor: 0, entries: {}, reports: {}, pending: null }), checkpointWhen: cp16,
-});
-
-const isActiveTopic = (t: { deletedAt?: number; archived?: boolean; archivedFromRoot?: boolean } | undefined) =>
-  Boolean(t && !t.deletedAt && (!t.archived || t.archivedFromRoot));
-
-export async function collectRelationshipInput(harness: Harness, since: number): Promise<{ cursor: number; content: string }> {
-  const progress = await harness.commit(async (tx) => {
-    const doc = await tx.doc(RelationshipEvidenceDoc);
-    if (doc.pending?.cursor === since) Object.assign(doc, { cursor: since, entries: doc.pending.entries, reports: doc.pending.reports, pending: null });
-    if (doc.cursor !== since) throw new Error("协作关系的来源进度不一致，请重新检查。");
-    return { cursor: doc.cursor, entries: { ...doc.entries }, reports: { ...doc.reports } };
-  }, BG);
-  const state = await harness.snapshot(KuloStateDoc, BG);
-  const candidates: Array<{ key: string; ord: number; text: string; apply: () => void }> = [];
-
-  for (const topic of Object.values(state?.topics ?? {}).filter(isActiveTopic)) {
-    const conv = await harness.conversation(topic.conversationId as ConversationId, BG);
-    if (!conv) continue;
-    const cid = String(topic.conversationId);
-    let cursor: Cursor | undefined;
-    let scanned = 0;
-    do {
-      const page = await conv.entries({ minEntryId: ((progress.entries[cid] ?? 0) + 1) as EntryId, order: "ascending" }, 100, cursor, BG);
-      for (const entry of page.items) {
-        const ev = VoiceTranscriptEntry.is(entry)
-          ? [{ role: entry.data.role, text: entry.data.text }]
-          : UserEntry.is(entry) || KuloUserEntry.is(entry) || AssistantEntry.is(entry) || WorkerRelayEntry.is(entry)
-            ? extractDisplayMessages([entry]) : [];
-        const at = entryTimestamp(entry) ?? 0;
-        const text = ev
-          .filter((m) => ["user", "assistant", "relay"].includes(m.role) && m.text.trim() && isSafeMemoryText(m.text))
-          .map((m) => `[${topic.title} / ${m.role}${at ? ` / ${new Date(at).toISOString()}` : ""}]\n${m.text.slice(0, 2500)}`)
-          .join("\n\n");
-        const eid = Number(entry.id);
-        candidates.push({ key: cid, ord: eid, text, apply: () => void (progress.entries[cid] = eid) });
-      }
-      scanned += page.items.length;
-      cursor = page.next;
-    } while (cursor && scanned < 2000);
-  }
-  for (const ticket of Object.values(state?.tickets ?? {})) {
-    const report = ticket.latestReport;
-    const topic = ticket.originTopicId ? state?.topics?.[ticket.originTopicId] : undefined;
-    if (!report || (topic && !isActiveTopic(topic))) continue;
-    const reportKey = createHash("sha256").update(JSON.stringify([report.at, report.state, report.summary])).digest("hex");
-    if (progress.reports[ticket.id] === reportKey) continue;
-    const text = isSafeMemoryText(report.summary) ? `[任务 ${ticket.title} / ${report.state}]\n${report.summary.slice(0, 1200)}` : "";
-    candidates.push({ key: `~${ticket.id}`, ord: 0, text, apply: () => void (progress.reports[ticket.id] = reportKey) });
-  }
-  candidates.sort((a, b) => a.key.localeCompare(b.key) || a.ord - b.ord);
-  const selected: string[] = [];
-  let size = 0;
-  for (const c of candidates) {
-    if (size + c.text.length > 48_000 && selected.length) break;
-    c.apply();
-    if (c.text) {
-      selected.push(c.text);
-      size += c.text.length;
-    }
-  }
-  const nextCursor = Math.max(Date.now(), since + 1);
-  await harness.commit(async (tx) => {
-    (await tx.doc(RelationshipEvidenceDoc)).pending = { cursor: nextCursor, entries: progress.entries, reports: progress.reports };
-  }, BG);
-  return { cursor: nextCursor, content: selected.join("\n\n") };
-}
 
 export class PersonalityError extends KuloHttpError {
   constructor(status: number, code: string, message: string) {
@@ -285,45 +187,43 @@ function parseSettings(value: unknown): PersonalitySettings {
   if (typeof r.enabled !== "boolean" || typeof r.intervalDays !== "number" || !Number.isInteger(r.intervalDays) || r.intervalDays < 1 || r.intervalDays > 365) {
     invalid("请设置有效的更新间隔。");
   }
-  return { relationshipUpdate: { enabled: r.enabled, intervalDays: r.intervalDays }, recentWorkEnabled: value.recentWorkEnabled };
+  if (r.enabled) invalid("协作关系已改为手动维护，请在设置中审阅并保存。");
+  return { relationshipUpdate: { enabled: false, intervalDays: r.intervalDays }, recentWorkEnabled: value.recentWorkEnabled };
+}
+
+function hasLegacyReview(state: PersonalityState): boolean {
+  const schedule = state.settings.relationshipUpdate;
+  return schedule.enabled || Object.hasOwn(schedule, "time") || Object.hasOwn(schedule, "timeZone")
+    || !!state.pendingUpdate || state.relationshipStatus.nextRunAt != null;
+}
+
+function retireLegacyReview(state: PersonalityState): void {
+  if (!hasLegacyReview(state)) return;
+  // Never replay a machine-generated draft into the user-owned file, even on recovery.
+  state.settings.relationshipUpdate = { enabled: false, intervalDays: state.settings.relationshipUpdate.intervalDays };
+  state.relationshipStatus.nextRunAt = null;
+  state.pendingUpdate = null;
+  state.revision++;
 }
 
 export class KuloPersonality {
   readonly #o: KuloPersonalityOptions;
-  readonly #abort = new AbortController();
   readonly #q = new SerialQueue();
-  #timer: ReturnType<typeof setInterval> | undefined;
-  #active: Promise<PersonalitySnapshot> | undefined;
-  #closed = false;
 
   constructor(options: KuloPersonalityOptions) {
     this.#o = options;
   }
   #now = () => this.#o.now?.() ?? Date.now();
   #changed = async () => void (await this.#o.onChanged?.());
-  #ready = async () => !this.#closed && (await this.#o.canReviewRelationship?.() ?? true) && !this.#closed;
   #commit = <T>(fn: (state: PersonalityState) => T | Promise<T>) =>
     this.#o.harness.commit(async (tx) => fn(await tx.doc(PersonalityDoc) as unknown as PersonalityState), BG);
 
   async #state(): Promise<PersonalityState> {
     const state = await this.#o.harness.snapshot(PersonalityDoc, BG);
     if (!state) return plainJson(PersonalityDoc.definition.initial());
-    if (hasLegacySchedule(state.settings.relationshipUpdate)) {
-      await this.#commit((cur) => {
-        if (!hasLegacySchedule(cur.settings.relationshipUpdate)) return;
-        const prevRev = cur.revision;
-        const next = parseSettings(cur.settings);
-        const st = cur.relationshipStatus;
-        Object.assign(cur, { settings: next, revision: prevRev + 1 });
-        if (cur.pendingUpdate?.settingsRevision === prevRev) cur.pendingUpdate.settingsRevision = cur.revision;
-        st.nextRunAt = !next.relationshipUpdate.enabled ? null
-          : st.lastCheckedAt !== null ? nextRelationshipRun(st.lastCheckedAt, next.relationshipUpdate)
-          : st.nextRunAt !== null && st.nextRunAt <= this.#now() ? st.nextRunAt
-          : nextRelationshipRun(this.#now(), next.relationshipUpdate);
-      });
-      return plainJson((await this.#o.harness.snapshot(PersonalityDoc, BG))!);
-    }
-    return plainJson(state);
+    if (!hasLegacyReview(state)) return plainJson(state);
+    await this.#commit(retireLegacyReview);
+    return plainJson((await this.#o.harness.snapshot(PersonalityDoc, BG))!);
   }
   async snapshot(): Promise<PersonalitySnapshot> {
     return this.#snapshotFrom(await this.#state());
@@ -342,27 +242,9 @@ export class KuloPersonality {
     return { revision: state.revision, settings: state.settings, relationshipStatus: state.relationshipStatus, identityProposal: state.identityProposal };
   }
   async start(): Promise<void> {
-    if (this.#closed || this.#timer) return;
-    await this.#commit(() => {});
-    const tick = () => {
-      if (this.#closed || this.#active) return;
-      void this.#o.harness.snapshot(PersonalityDoc, BG).then((raw) => {
-        if (this.#closed || !raw) return;
-        const due = raw.pendingUpdate || (raw.relationshipStatus.nextRunAt !== null && raw.relationshipStatus.nextRunAt <= this.#now());
-        if (!hasLegacySchedule(raw.settings.relationshipUpdate) && (!raw.settings.relationshipUpdate.enabled || this.#o.isUsageCapped?.() || !due)) return;
-        return this.checkRelationship();
-      }).catch((err) => (this.#o.onError ? this.#o.onError(err) : console.error("Kulo 协作关系更新未完成。", err)));
-    };
-    this.#timer = setInterval(tick, 30_000);
-    this.#timer.unref();
-    tick();
+    await this.#commit(retireLegacyReview);
   }
   async close(): Promise<void> {
-    this.#closed = true;
-    if (this.#timer) clearInterval(this.#timer);
-    this.#timer = undefined;
-    this.#abort.abort();
-    await this.#active;
     await this.#q.drain();
   }
 
@@ -372,9 +254,7 @@ export class KuloPersonality {
       await this.#commit((state) => {
         if (expectedRevision !== state.revision) throw new PersonalityError(409, "personality_conflict", "个性设置已更新，当前草稿已保留。");
         if (JSON.stringify(state.settings) === JSON.stringify(next)) return;
-        const schedChanged = JSON.stringify(state.settings.relationshipUpdate) !== JSON.stringify(next.relationshipUpdate);
-        Object.assign(state, { settings: plainJson(next), revision: state.revision + 1, pendingUpdate: null });
-        if (schedChanged) state.relationshipStatus.nextRunAt = next.relationshipUpdate.enabled ? nextRelationshipRun(this.#now(), next.relationshipUpdate) : null;
+        Object.assign(state, { settings: plainJson(next), revision: state.revision + 1 });
       });
       await this.#changed();
       return this.snapshot();
@@ -384,8 +264,12 @@ export class KuloPersonality {
     return this.#o.identityFiles.read(IDENTITY_AGREEMENT_FILE, options);
   }
   async context(): Promise<{ identityAgreement: string; relationship: string; recentWorkEnabled: boolean }> {
-    const [identity, relationship, state] = await Promise.all([this.readIdentity(), this.#o.identityFiles.read("relationship.md"), this.#state()]);
-    return { identityAgreement: identity.content, relationship: relationship.content, recentWorkEnabled: state.settings.recentWorkEnabled };
+    const [identity, relationship] = await Promise.all([this.readIdentity(), this.#o.identityFiles.read("relationship.md")]);
+    const state = await this.#state();
+    return {
+      identityAgreement: identity.content, relationship: relationshipForModel(relationship.content, state.forgottenTerms ?? []),
+      recentWorkEnabled: state.settings.recentWorkEnabled,
+    };
   }
   async proposeIdentity(content: string, summary: string): Promise<IdentityProposal> {
     content = validateText(content, "身份约定", 65_536);
@@ -425,10 +309,11 @@ export class KuloPersonality {
     const { term, normalized } = normalizeForgetTerm(rawTerm), cleanReason = reason?.trim().slice(0, 200) || undefined;
     return this.#q.run(async () => {
       const outcome = await this.#commit((state) => {
-        const list = [...(state.forgottenTerms ?? [])], existing = list.find((item) => item.normalized === normalized);
+        const list = state.forgottenTerms ?? [], existing = list.find((item) => item.normalized === normalized);
         if (existing) return { added: false, entry: plainJson(existing), total: list.length };
         const entry: ForgottenTermEntry = compact({ term, normalized, reason: cleanReason, addedAt: this.#now() });
-        state.forgottenTerms = [...list, entry].slice(-MAX_FORGOTTEN_TERMS);
+        // Revocations must outlive every retained source that could be rebuilt from the conversation.
+        state.forgottenTerms = [...list, entry];
         return { added: true, entry: plainJson(entry), total: state.forgottenTerms.length };
       });
       if (outcome.added) await this.#changed();
@@ -436,100 +321,9 @@ export class KuloPersonality {
     });
   }
   async forgetFromRelationship(term: string, reason?: string): Promise<{ removedLines: number }> {
+    // The tombstone masks current and future reads, even after a user rollback or a directory change.
+    await this.addForgottenTerm(term, reason);
     const current = await this.#o.identityFiles.read("relationship.md");
-    if (!current.exists || !current.content.trim()) return { removedLines: 0 };
-    const { content, removedLines } = stripForgottenLinesFromMarkdown(current.content, term);
-    if (!removedLines) return { removedLines: 0 };
-    await this.saveRelationship({ expected: current.version, content, summary: reason ? `遗忘「${term}」（${reason.slice(0, 120)}）` : `遗忘关于「${term}」的记录` });
-    return { removedLines };
-  }
-  checkRelationship(options: { force?: boolean } = {}): Promise<PersonalitySnapshot> {
-    return (this.#active ??= this.#check(options.force === true).finally(() => void (this.#active = undefined)));
-  }
-
-  async #check(force: boolean): Promise<PersonalitySnapshot> {
-    const state = await this.#state();
-    if (this.#closed || (!force && (!state.settings.relationshipUpdate.enabled || this.#o.isUsageCapped?.()))) return this.#snapshotFrom(state);
-    if (!force && !state.pendingUpdate && (state.relationshipStatus.nextRunAt === null || state.relationshipStatus.nextRunAt > this.#now())) return this.#snapshotFrom(state);
-    const checkedAt = this.#now();
-    try {
-      if (!await this.#ready()) return this.#snapshotFrom(state);
-      if (state.pendingUpdate) return this.#q.run(() => this.#commitPending(state.pendingUpdate!));
-      const current = await this.#o.identityFiles.read("relationship.md");
-      const input = await this.#o.collectRelationshipInput(state.sourceCursor);
-      if (!Number.isFinite(input.cursor) || input.cursor < state.sourceCursor || typeof input.content !== "string") {
-        throw new PersonalityError(503, "invalid_relationship_input", "协作关系更新来源无效。");
-      }
-      if (!await this.#ready()) return this.#settle(state.revision, { defer: true });
-      if (!input.content.trim()) return this.#settle(state.revision, { result: "skipped", at: checkedAt, cursor: input.cursor });
-      const decision = await this.#o.reviewRelationship({ current: current.content, updates: input.content, signal: this.#abort.signal });
-      if (this.#closed) return this.snapshot();
-      if (decision.defer || !await this.#ready()) return this.#settle(state.revision, { defer: true });
-      if (decision.skipReason) return this.#settle(state.revision, { result: "skipped", at: checkedAt, cursor: input.cursor, error: decision.skipReason });
-      if (decision.content === null || decision.content.trim() === current.content.trim()) {
-        return this.#settle(state.revision, { result: "unchanged", at: checkedAt, cursor: input.cursor });
-      }
-      const pending: PendingRelationshipUpdate = {
-        id: randomUUID(), expected: current.version, content: validateText(decision.content, "协作关系", 65_536),
-        summary: validateText(decision.summary || "定期整理协作关系", "修改说明", 2_000).trim(),
-        cursor: input.cursor, checkedAt, settingsRevision: state.revision,
-      };
-      const accepted = await this.#commit((latest) => {
-        if (latest.revision !== state.revision) return false;
-        latest.pendingUpdate = pending;
-        return true;
-      });
-      return accepted ? this.#q.run(() => this.#commitPending(pending)) : this.snapshot();
-    } catch (err) {
-      return this.#closed ? this.snapshot() : this.#settle(state.revision, { result: "error", at: checkedAt, error: err instanceof Error ? err.message : "协作关系更新失败。" });
-    }
-  }
-  async #commitPending(pending: PendingRelationshipUpdate): Promise<PersonalitySnapshot> {
-    if (this.#closed) return this.snapshot();
-    const state = await this.#state();
-    if (state.pendingUpdate?.id !== pending.id) return this.snapshot();
-    if (state.revision !== pending.settingsRevision) {
-      await this.#commit((latest) => {
-        if (latest.pendingUpdate?.id === pending.id && latest.revision !== pending.settingsRevision) latest.pendingUpdate = null;
-      });
-      return this.snapshot();
-    }
-    try {
-      if (!await this.#ready()) return this.#settle(pending.settingsRevision, { defer: true, pendingId: pending.id });
-      const current = await this.#o.identityFiles.read("relationship.md");
-      if (!(current.content === pending.content && current.exists)) {
-        if (!await this.#ready()) return this.#settle(pending.settingsRevision, { defer: true, pendingId: pending.id });
-        await this.#o.identityFiles.saveRelationship({ expected: pending.expected, content: pending.content, summary: pending.summary });
-      }
-      return this.#settle(pending.settingsRevision, { result: "updated", at: pending.checkedAt, cursor: pending.cursor, pendingId: pending.id });
-    } catch (err) {
-      const isConflict = err instanceof IdentityFilesError && err.status === 409;
-      return this.#settle(pending.settingsRevision, {
-        result: isConflict ? "skipped" : "error", at: pending.checkedAt, pendingId: pending.id,
-        error: isConflict ? "用户已修改协作关系，本次自动更新已跳过。" : err instanceof Error ? err.message : "协作关系更新失败。",
-      });
-    }
-  }
-  async #settle(revision: number, opts: {
-    defer?: boolean; result?: RelationshipUpdateStatus["lastResult"]; at?: number; cursor?: number; error?: string; pendingId?: string;
-  }): Promise<PersonalitySnapshot> {
-    if (opts.defer && this.#closed) return this.snapshot();
-    await this.#commit((state) => {
-      if ((opts.defer && this.#closed) || state.revision !== revision || (opts.pendingId && state.pendingUpdate?.id !== opts.pendingId)) return;
-      state.pendingUpdate = null;
-      const st = state.relationshipStatus;
-      const sched = state.settings.relationshipUpdate;
-      if (opts.defer) {
-        st.nextRunAt = sched.enabled ? this.#now() + DEFER_MS : null;
-        return;
-      }
-      Object.assign(st, { lastCheckedAt: opts.at!, lastResult: opts.result!, ...(opts.result === "updated" ? { lastUpdatedAt: opts.at! } : {}) });
-      if (opts.error) st.lastError = opts.error;
-      else delete st.lastError;
-      if (opts.cursor !== undefined) state.sourceCursor = opts.cursor;
-      st.nextRunAt = sched.enabled ? nextRelationshipRun(this.#now(), sched) : null;
-    });
-    await this.#changed();
-    return this.snapshot();
+    return { removedLines: current.exists ? stripForgottenLinesFromMarkdown(current.content, term).removedLines : 0 };
   }
 }

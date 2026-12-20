@@ -726,7 +726,7 @@ describe("shareable device IP addresses & network collection", () => {
 describe("Vertex public model directory", () => {
   const now = new Date("2026-11-16T12:00:00Z");
   const D = "https://docs.cloud.google.com";
-  const GM = "/gemini-enterprise-agent-platform/models/";
+  const GM = "/gemini/platform/models/";
   const htmlRes = (h: string, status = 200) => new Response(h, { status, headers: { "Content-Type": "text/html" } });
   const sig = (ms = 2000) => AbortSignal.timeout(ms);
   const proxyKeys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
@@ -807,10 +807,47 @@ describe("Vertex public model directory", () => {
     for (const { url, init } of reqs) {
       const leak = /dummy-should-not-leave|secret-project|authorization|x-goog/i.test(JSON.stringify(init.headers));
       expect([url.origin, leak]).toEqual([D, false]);
-      expect(init).toMatchObject({ cache: "no-store", redirect: "error" });
+      expect(init).toMatchObject({ cache: "no-store", redirect: "manual" });
     }
     fetchMock.mockImplementation(async () => htmlRes("Unavailable", 503));
     await expect(fetchLiveProviderModels(req)).rejects.toThrow("HTTP 503");
+  });
+
+  it("follows bounded same-origin doc redirects and rejects unsafe redirect targets", async () => {
+    const redir = (loc?: string, status = 301) => new Response(null, { status, headers: loc !== undefined ? { Location: loc } : {} });
+    const nextBase = "/vertex-next/models";
+    const movedDocs = new Map([
+      [`${nextBase}/model-versions`, lifeHtml(ids("gemini-moved-ga"))],
+      [`${nextBase}/google-models`, ovHtml(["next-preview"], nextBase)],
+      [`${nextBase}/gemini/next-preview`, detHtml(["gemini-next-preview"])],
+    ]);
+    const requested: string[] = [];
+    const merged = await fetchV(async (u) => {
+      requested.push(u.href);
+      if (u.pathname === `${GM}model-versions`) return redir(`${nextBase}/model-versions`);
+      if (u.pathname === `${GM}google-models`) return redir(`${nextBase}/google-models`, 308);
+      if (u.pathname === `${nextBase}/gemini/next-preview` && !u.searchParams.has("hl")) return redir(`${nextBase}/gemini/next-preview?hl=en`);
+      const body = movedDocs.get(u.pathname);
+      if (!body) throw new Error(`Unexpected path: ${u.href}`);
+      return htmlRes(body);
+    }, sig());
+    expect(merged.map((m) => m.id)).toEqual(["gemini-moved-ga", "gemini-next-preview"]);
+    expect(requested.every((href) => href.startsWith(`${D}/`) && href.includes("hl=en"))).toBe(true);
+
+    const basic = catDocs();
+    const okOrFail = (fn: (u: URL) => Response) => fetchV(async (u) => fn(u), sig());
+    for (const [loc, re] of [
+      ["https://evil.example/models", /跨来源/],
+      ["http://docs.cloud.google.com/gemini/platform/models/model-versions?hl=en", /跨来源/],
+      ["https://u:p@docs.cloud.google.com/gemini/platform/models/model-versions?hl=en", /跨来源/],
+      [undefined, /缺少目标地址/],
+      [`${GM}model-versions`, /循环重定向/],
+    ] as const) {
+      await expect(okOrFail((u) => (u.pathname.endsWith("model-versions") ? redir(loc) : htmlRes(basic.get(u.pathname)!)))).rejects.toThrow(re);
+    }
+
+    let hops = 0;
+    await expect(okOrFail((u) => (u.pathname.endsWith("model-versions") || u.pathname.includes("/hop-") ? redir(`${GM}hop-${++hops}`) : htmlRes(basic.get(u.pathname)!)))).rejects.toThrow(/次数过多/);
   });
 
   it.each([

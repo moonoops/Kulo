@@ -1,0 +1,97 @@
+import type { Tx } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import { canonicalFingerprint as digest } from "./capability-helpers.js";
+import { KuloHttpError } from "./core/errors.js";
+import { compact } from "./core/validation.js";
+import { getMainBrainBinding } from "./main-brain-state.js";
+import { KuloSettingsDoc } from "./settings.js";
+import { KuloStateDoc } from "./state.js";
+import { cloneDurable } from "./ticket-card-view.js";
+import { assistantFromModel, resolveConversationAssistant } from "./topic-assistant.js";
+import { executorGrantKey } from "./worker-model.js";
+
+type ReadTx = Pick<Tx, "doc">;
+type Ticket = Readonly<P.TicketRecord>;
+
+function clientProof(c: P.ExternalClientConnection) {
+  return digest([c.id, c.kind, c.envId, c.version, c.accountRef ?? c.verifiedAt, c.executable, c.agentRef, c.acpArgs]);
+}
+function sessionProof(b: P.MainBrainSessionBinding) {
+  return digest([b.clientId, b.envId, b.sessionId]);
+}
+async function ownerKey(tx: ReadTx, t: Ticket) {
+  const st = await tx.doc(KuloStateDoc);
+  const topic = t.originTopicId ? st.topics?.[t.originTopicId] : undefined;
+  return "delegation:" + digest({
+    cid: t.originConversationId, topic: t.originTopicId, project: topic?.projectId ?? null, device: topic?.targetDeviceId,
+    assistant: t.relayAssistant, owner: t.delegation?.owner,
+  });
+}
+
+export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerprint: string, selected?: P.TopicAssistant) {
+  const [st, cfg] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc)]);
+  const cid = t.originConversationId!;
+  const current = await resolveConversationAssistant(tx, cid);
+  const a = assistantFromModel(selected ?? current, cfg.externalClients);
+  const mb = a.mainBrain;
+  if (selected && (!mb || mb.provider !== current.mainBrain?.provider || mb.modelId !== current.mainBrain.modelId
+    || (current.mainBrain.clientId && mb.clientId !== current.mainBrain.clientId))) {
+    throw new KuloHttpError(409, "topic_assistant_changed", "原话题的负责人已改变，无法继续派单。");
+  }
+  const binding = await getMainBrainBinding(tx, cid, a);
+  const clientId = mb?.clientId ?? binding?.clientId;
+  const c = clientId && cfg.externalClients?.[clientId] || undefined;
+  if (selected && mb?.clientId && (!c || !P.verifiedChatModel(c, mb))) {
+    throw new KuloHttpError(409, "assistant_unverified", "负责人已失去访问权限，请重新连接。");
+  }
+  if (mb && !mb.clientId && c) mb.clientId = c.id;
+  const ext = t.externalExecution!;
+  const executor = cfg.externalClients?.[ext.clientId!];
+  const prior = [...(t.supersedes ?? []), t.recovery?.rootTicketId, t.parentTicketId]
+    .flatMap(id => id && st.tickets[id]?.originConversationId === cid ? [st.tickets[id]!.delegation] : [])
+    .filter((d): d is P.TicketDelegation => !!d);
+  const rootTicketId = prior[0]?.rootTicketId ?? t.recovery?.rootTicketId ?? t.id;
+  const related = Object.values(st.tickets).filter(o => o.delegation?.rootTicketId === rootTicketId);
+  const reworkCount = Math.max(0, ...prior.map(x => x.reworkCount), ...related.map(x => x.delegation!.reworkCount));
+  // Only an explicitly enabled collaboration role can create children. An
+  // ordinary ACP handoff cannot opt into that privilege in its tool arguments.
+  const advanced = !!ext.allowSubagents && !selected && prior.every(d => d.mode === "advanced");
+  ext.allowSubagents = advanced;
+  t.relayAssistant = cloneDurable(a);
+  t.delegation = {
+    id: prior[0]?.id ?? digest([cid, t.commandId]), rootTicketId, fingerprint, reworkCount, mode: advanced ? "advanced" : "standard",
+    owner: compact({
+      provider: mb?.provider ?? a.defaultProvider ?? "", modelId: mb?.modelId ?? a.defaultModel,
+      clientId, envId: c?.envId ?? binding?.envId, version: c?.version, accountRef: c?.accountRef,
+      clientKey: c && clientProof(c), sessionKey: binding && sessionProof(binding),
+    }),
+    executor: compact({
+      clientId: ext.clientId!, envId: t.envId, role: t.role, modelId: ext.modelId, accountRef: executor?.accountRef,
+      bindingKey: executorGrantKey(t),
+    }),
+  };
+  t.relayOwnerKey = await ownerKey(tx, t);
+}
+
+/** A changed default can never claim an earlier result. Only a still verified
+ * native binding can review independently of the currently selected assistant. */
+export async function currentDelegationOwner(tx: ReadTx, t: Ticket) {
+  const a = t.relayAssistant, d = t.delegation, cid = t.originConversationId;
+  if (!a || !d || !cid || await ownerKey(tx, t) !== t.relayOwnerKey || d.executor.bindingKey !== executorGrantKey(t)) return;
+  const { owner, executor } = d;
+  const cfg = await tx.doc(KuloSettingsDoc);
+  if (executor.accountRef && executor.accountRef !== cfg.externalClients?.[executor.clientId]?.accountRef) return;
+  if (owner.sessionKey) {
+    const binding = await getMainBrainBinding(tx, cid, a);
+    if (!binding || sessionProof(binding) !== owner.sessionKey) return;
+  }
+  const mb = a.mainBrain;
+  if (mb && owner.clientKey && owner.clientId) {
+    const c = cfg.externalClients?.[owner.clientId];
+    if (!c || !P.verifiedChatModel(c, mb) || clientProof(c) !== owner.clientKey) return;
+  } else {
+    const current = await resolveConversationAssistant(tx, cid);
+    if (digest(assistantFromModel(current, cfg.externalClients)) !== digest(a)) return;
+  }
+  return t.relayOwnerKey;
+}

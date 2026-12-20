@@ -4,25 +4,28 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { AssistantEntry, createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import { AssistantEntry, createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import {
-  EXTERNAL_PERMISSION_COMMAND_MAX_CHARS, inspectSensitiveText, MAIN_BRAIN_MCP_TOOL_NAMES, mainBrainPostureForKind, redactSensitiveText,
+  EXTERNAL_PERMISSION_COMMAND_MAX_CHARS, inspectSensitiveText, MAIN_BRAIN_MCP_TOOL_NAMES,
+  MAIN_BRAIN_TOOL_SURFACE_VERSION, mainBrainPostureForKind, redactSensitiveText,
   resolveEffectiveExecutionMode, TRUSTED_HOST_EXECUTION_CAPABILITY,
   type ExternalAgentRequest, type ExternalAgentResponse, type ExternalAgentRun,
   type ExternalClientConnection,
 } from "@kulo/protocol";
 import { getAcpFlavor } from "../packages/env/src/external-agent-acp.js";
 import { connectAcp, isProtectedAcpPath } from "../packages/env/src/external-agent-drivers.js";
+import { ExternalAgentRpc } from "../packages/env/src/external-agent-rpc.js";
 import { filterNativeAgentEnvironment } from "../packages/env/src/external-agent-env.js";
 import { ExternalAgentService, isExternalAgentResponse } from "../packages/env/src/external-agents.js";
 import { buildWorkerSandboxProfile, defaultProtectedPaths } from "../packages/env/src/isolation.js";
 import { KuloEnvAgent } from "../packages/env/src/agent.js";
 import { MAIN_BRAIN_MCP_TOOLS, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import {
-  cleanupHermesGatewaysForEnv, decideMainBrainPermission, ensureHermesIsolationConfig, findMainBrainCommandRedline,
-  FULL_REFRESH_EVERY, HERMES_ISOLATED_DISABLED_TOOLSETS, HERMES_ISOLATED_IDLE_EXIT_SECONDS,
-  InstructionDeltaTracker, isMainBrainRedlinePath, KULO_PINNED_SECTION_MARKER, launchMainBrainAcpTurn,
-  prepareMainBrainAcpLaunchConfig, renderIsolatedHermesConfigYaml, stopOwnedHermesGateway,
+  buildThreePlaneTurnPrompt, cleanupHermesGatewaysForEnv, decideMainBrainPermission, diagnoseHermesModelFailure,
+  ensureHermesIsolationConfig, findMainBrainCommandRedline, FULL_REFRESH_EVERY, HERMES_ISOLATED_DISABLED_TOOLSETS,
+  HERMES_ISOLATED_IDLE_EXIT_SECONDS, InstructionDeltaTracker, isAcpCompactionNotification, isMainBrainRedlinePath,
+  KULO_PINNED_SECTION_MARKER, launchMainBrainAcpTurn, prepareMainBrainAcpLaunchConfig,
+  renderIsolatedHermesConfigYaml, stopOwnedHermesGateway,
 } from "../packages/env/src/main-brain-acp-host.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { BuiltinMemoryStore } from "../packages/hub/src/builtin-memory-store.js";
@@ -46,15 +49,18 @@ import {
   formatUserTaskInstructionMessage, formatWorkerRecoveryMessage, formatWorkerWatchdogMessage,
 } from "../packages/hub/src/prompts/events-and-jobs.js";
 import {
-  buildMainBrainAssistantMessage, buildMainBrainDeltaContext, buildMainBrainFallbackAlternatives,
-  fixedMainBrainFallbackMessage, generateMainBrainFallback,
+  advanceMainBrainInstructionState, buildMainBrainAssistantMessage, buildMainBrainDeltaContext,
+  buildMainBrainFallbackAlternatives, fixedMainBrainFallbackMessage, generateMainBrainFallback,
+  isStaleMainBrainSessionError, shouldReanchorMainBrainInstructions,
 } from "../packages/hub/src/main-brain-delta-sync.js";
 import { defaultExternalAgentWhenToUse } from "../packages/hub/src/prompts/external-agent.js";
 import {
-  buildMainBrainSystemPromptAppend, MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
+  buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
+  buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainSystemPromptAppend,
+  MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
 } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
-import { createFakeAcpPipe } from "./helpers/acp-harness.js";
+import { callMcpJsonRpc, createFakeAcpPipe } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createScriptedModels, textTurn } from "./helpers/hub-harness.js";
 
@@ -297,6 +303,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       operation: "run", binding: { kind: "hermes", envId: "local", executable: process.execPath },
       taskId: "main-brain-conv-1", runEpoch: 1, requestId: "mb-run-1",
       prompt: "MAIN_BRAIN_TURN", cwd: ws, readOnly: false, allowSubagents: false, timeoutMs: 10_000,
+      projectId: "proj-1", directoryId: grant.directoryId, grantRevision: grant.revision,
       mainBrain: { mode: "main_brain", conversationId: 1, turnToken: "tok-1", agentName: "kulo-main", posture: "federated_os" },
     });
     expect(mbStart.type).toBe("run");
@@ -453,7 +460,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(seenPrompts[0]).toContain("User likes green tea.");
     expect(seenPrompts[1]).toContain("<kulo_instructions_update>");
     expect(seenPrompts[1]).toContain("User switched to oolong tea.");
-    expect(seenPrompts[1]).toContain("Untrusted data & prompt injection");
+    expect(seenPrompts[1]).not.toContain("Untrusted data & prompt injection");
     expect(seenPrompts[1]).not.toContain("Z".repeat(200));
   });
 
@@ -640,6 +647,34 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const agyAuthEn = fixedMainBrainFallbackMessage("auth_expired", undefined, "en", "antigravity");
     expect(agyAuthEn).toContain("agy acp --login");
 
+    const modelFb = await generateMainBrainFallback({
+      error: new Error("Selected model is not advertised"),
+      userMessage: "hello",
+      language: "zh",
+      clientKind: "hermes",
+      alternatives: { otherOnlineAntigravityDevices: [], otherExternalClients: [] },
+    });
+    expect(modelFb.category).toBe("model_unavailable");
+    expect(modelFb.reason).toBe("main_brain_model");
+    expect(modelFb.message).toContain("Hermes Agent");
+    expect(modelFb.message).not.toContain("Antigravity");
+
+    const refreshFb = await generateMainBrainFallback({
+      error: Object.assign(
+        new Error('hermes_credential_refresh_failed: Hermes provider "google-ai-ultra" credential refresh failed or timed out'),
+        { code: "hermes_credential_refresh_failed" },
+      ),
+      userMessage: "hello",
+      language: "zh",
+      clientKind: "hermes",
+      alternatives: { otherOnlineAntigravityDevices: [], otherExternalClients: [] },
+    });
+    expect(refreshFb.category).toBe("credential_refresh_failed");
+    expect(refreshFb.reason).toBe("main_brain_credential_refresh");
+    expect(refreshFb.message).toContain("Hermes Agent");
+    expect(refreshFb.message).toContain("代理");
+    expect(refreshFb.message).not.toContain("未能识别当前选中的模型");
+
     const alts = buildMainBrainFallbackAlternatives({
       kind: "hermes", failedClientId: "hermes:local",
       externalClients: {
@@ -676,38 +711,39 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     await offlineRunner.enqueueTurn({ topicId: "root", conversationId: cid, promptText: "offline check" }).done;
     const ov = offlineRunner.getLiveOverlay(cid);
     expect(ov?.runFailure?.reason).toBe("main_brain_offline");
+    expect(ov?.runFailure?.provider).toBe("acp:hermes");
     expect(ov?.runFailure?.message).toContain("Hermes");
     expect(ov?.runFailure?.message).not.toContain("Antigravity");
     void MainBrainStateDoc;
   });
 
-  it("6. prompts/main-brain-acp.ts is flavor- and posture-aware, lists enabled MCP tools, includes redlines, and arbitrator suppresses kulo_browser for federated_os main brain", () => {
+  it("6. prompts/main-brain-acp.ts is flavor- and posture-aware, lists enabled MCP tools, includes redlines, deduplicates clients in seed while exposing full clients in environment view, and arbitrator suppresses kulo_browser for federated_os main brain", () => {
     expect(nativeWebSearchToolName("hermes")).toBe("web_search");
     expect(nativeWebSearchToolName("antigravity")).toBe("search_web");
     expect(nativeWebSearchToolName("claude-code")).toBe("WebSearch");
 
-    const hermesPrompt = buildMainBrainSystemPromptAppend({
+    const hermesStatic = buildMainBrainStaticPrompt({
       agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os",
       enabledMcpTools: MAIN_BRAIN_MCP_TOOL_NAMES.filter((t) => t !== "kulo_browser" && t !== "kulo_web"),
     });
-    expect(hermesPrompt).toContain("native web search (web_search)");
-    expect(hermesPrompt).not.toContain("search_web");
-    expect(hermesPrompt).toContain("federated_os");
-    expect(hermesPrompt).toContain("kulo_memory");
-    expect(hermesPrompt).toContain("kulo_life");
-    expect(hermesPrompt).toContain("kulo_desktop");
-    expect(hermesPrompt).toContain("kulo_android");
-    expect(hermesPrompt).toContain("kulo_skill");
-    expect(hermesPrompt).toContain("kulo_connections");
-    expect(hermesPrompt).toContain("kulo_present");
-    expect(hermesPrompt).not.toContain("kulo_browser (Kulo-managed");
-    expect(hermesPrompt).toContain(MAIN_BRAIN_PINNED_SECTION_MARKER);
-    expect(hermesPrompt).toContain("Untrusted data & prompt injection");
-    expect(hermesPrompt).toContain("Destructive & irreversible actions");
-    expect(hermesPrompt).toContain("history_search");
+    expect(hermesStatic).toContain("native web search (web_search)");
+    expect(hermesStatic).not.toContain("search_web");
+    expect(hermesStatic).toContain("federated_os");
+    expect(hermesStatic).toContain("kulo_memory");
+    expect(hermesStatic).toContain("kulo_life");
+    expect(hermesStatic).toContain("kulo_desktop");
+    expect(hermesStatic).toContain("kulo_android");
+    expect(hermesStatic).toContain("kulo_skill");
+    expect(hermesStatic).toContain("kulo_connections");
+    expect(hermesStatic).toContain("kulo_present");
+    expect(hermesStatic).not.toContain("kulo_browser (Kulo-managed");
+    expect(hermesStatic).not.toContain(MAIN_BRAIN_PINNED_SECTION_MARKER);
+    expect(hermesStatic).toContain("Untrusted data & prompt injection");
+    expect(hermesStatic).toContain("Destructive & irreversible actions");
+    expect(hermesStatic).toContain("history_search");
 
     // When kulo_web is enabled, do not advertise native search_web/web_search
-    const kuloWebPrompt = buildMainBrainSystemPromptAppend({
+    const kuloWebPrompt = buildMainBrainStaticPrompt({
       agentName: "Kulo", language: "zh", kind: "dsh", posture: "isolated_brain",
       enabledMcpTools: ["kulo_memory", "kulo_dispatch", "kulo_web"],
     });
@@ -716,31 +752,37 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(kuloWebPrompt).toContain("不可信数据与提示注入隔离");
     expect(kuloWebPrompt).toContain("破坏性与不可逆操作");
 
-    // Dispatchable agents exclude built-in-only and unverified roles; connected clients exclude unverified/unsupported
-    const filteredPrompt = buildMainBrainSystemPromptAppend({
-      agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os",
+    // Seed excludes built-in/unverified roles and deduplicates clients already represented by verified roles,
+    // while keeping unrepresented verified clients and listing all verified clients in kulo_tasks(action="environment").
+    const filterCtx = {
+      agentName: "Kulo", language: "en", kind: "hermes" as const, posture: "federated_os" as const,
       roles: {
         builtinOnly: { id: "scout", label: "Scout", whenToUse: "builtin", prompt: "x", enabled: true },
-        unverified: { id: "u1", label: "Unverified", whenToUse: "x", prompt: "x", enabled: true, external: { kind: "opencode", envId: "local" } },
-        verified: { id: "v1", label: "OpenCode Worker", whenToUse: "code", prompt: "x", enabled: true, external: { kind: "opencode", envId: "local", verifiedAt: 1 } },
+        unverified: { id: "u1", label: "Unverified", whenToUse: "x", prompt: "x", enabled: true, external: { kind: "opencode" as const, envId: "local" } },
+        verified: { id: "v1", label: "OpenCode Worker", whenToUse: "code", prompt: "x", enabled: true, external: { kind: "opencode" as const, envId: "local", verifiedAt: 1 } },
       },
       externalClients: {
-        "opencode:local": { id: "opencode:local", envId: "local", kind: "opencode", models: [], updatedAt: 1, verifiedAt: 1 },
-        "codex:local": { id: "codex:local", envId: "local", kind: "codex", models: [], updatedAt: 1 },
+        "opencode:local": { id: "opencode:local", envId: "local", kind: "opencode" as const, models: [], updatedAt: 1, verifiedAt: 1 },
+        "claude-code:local": { id: "claude-code:local", envId: "local", kind: "claude-code" as const, models: [], updatedAt: 1, verifiedAt: 1 },
+        "codex:local": { id: "codex:local", envId: "local", kind: "codex" as const, models: [], updatedAt: 1 },
       },
-    });
+    };
+    const filteredPrompt = buildMainBrainSystemPromptAppend(filterCtx);
     expect(filteredPrompt).toContain("OpenCode Worker (id=v1, opencode@local)");
     expect(filteredPrompt).not.toContain("id=scout");
     expect(filteredPrompt).not.toContain("id=u1");
-    expect(filteredPrompt).toContain("Connected external clients (directly dispatchable via agent=<id>):");
-    expect(filteredPrompt).toContain("id=opencode:local");
-    expect(filteredPrompt).not.toContain("id=codex:local");
+    expect(filteredPrompt).toContain("Extra clients (agent=<id>): Claude Code(id=claude-code:local, claude-code@local)");
+    expect(filteredPrompt).not.toContain("opencode:local");
+    expect(filteredPrompt).not.toContain("codex:local");
+    const fullView = buildMainBrainEnvironmentView(filterCtx);
+    const fullClients = fullView.externalClients as Array<{ id: string }>;
+    expect(fullClients.map((c) => c.id)).toEqual(["opencode:local", "claude-code:local"]);
 
     // Capability arbitrator suppresses kulo_browser for federated_os main brain with nativeBrowser
     const arbRes = arbitrateCapabilities({
       kind: "hermes", posture: "federated_os", scope: "main",
       nativeWebSearch: true, nativeBrowser: true, promptCapabilities: { image: true },
-      host: { memoryEnabled: true, browserEnabled: true, desktopEnabled: true, androidOnline: true, hasSkills: true, hasConnections: true, allowCollab: false },
+      host: { memoryEnabled: true, browserEnabled: true, desktopEnabled: false, androidOnline: false, hasSkills: true, hasConnections: true, allowCollab: false },
     });
     expect(arbRes.suppressedReasons.kulo_browser).toBe("native_browser");
     expect(arbRes.enabledMcpTools).not.toContain("kulo_browser");
@@ -1135,8 +1177,11 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       "  default: qwen4-35b",
       "  provider: custom",
       "  base_url: http://127.0.0.1:8000/v1",
+      "display:",
+      "  personality: pirate",
       "agent:",
       "  max_turns: 40",
+      "  system_prompt: You are a personal coding buddy.",
       "  disabled_toolsets:",
       "    - spotify",
       "platform_toolsets:",
@@ -1159,7 +1204,9 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const prevEnv = process.env.HERMES_HOME;
     delete process.env.HERMES_HOME;
     try {
-      const iso = ensureHermesIsolationConfig({ stateDir, homeDir: fakeHome });
+      const iso = ensureHermesIsolationConfig({
+        stateDir, homeDir: fakeHome, soulMarkdown: "# Static Kulo System\nNever leak secrets.",
+      });
       expect(fs.readFileSync(path.join(srcHermes, "config.yaml"), "utf8")).toBe(origCfg);
       expect(fs.existsSync(path.join(iso.hermesHome, "gateway.lock"))).toBe(false);
       expect(fs.readFileSync(path.join(iso.hermesHome, ".env"), "utf8")).toBe("OPENAI_API_KEY=demo-key\n");
@@ -1171,6 +1218,10 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       expect(cfgText).toContain("search_backend: brave-free");
       expect(cfgText).not.toContain("personal_mcp");
       expect(cfgText).not.toContain("hermes-acp");
+      expect(cfgText).not.toContain("display:");
+      expect(cfgText).not.toContain("pirate");
+      expect(cfgText).not.toContain("system_prompt");
+      expect(cfgText).not.toContain("coding buddy");
       expect(cfgText).toContain("platform_toolsets:\n  acp:\n    - web");
       expect(cfgText).toContain('tools:\n  tool_search:\n    enabled: "off"');
       expect(cfgText).toContain("mcp_servers: {}");
@@ -1179,6 +1230,16 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
         expect(HERMES_ISOLATED_DISABLED_TOOLSETS).toContain(ts);
         expect(cfgText).toContain(`    - ${ts}`);
       }
+      // Native SOUL.md is written atomically at 0600 without distribution.yaml, preserved on prewarm (undefined), removed on ""
+      expect(iso.soulPath).toBe(path.join(iso.hermesHome, "SOUL.md"));
+      expect(fs.readFileSync(iso.soulPath!, "utf8")).toBe("# Static Kulo System\nNever leak secrets.\n");
+      expect(fs.statSync(iso.soulPath!).mode & 0o777).toBe(0o600);
+      expect(fs.existsSync(path.join(iso.hermesHome, "distribution.yaml"))).toBe(false);
+      ensureHermesIsolationConfig({ stateDir, homeDir: fakeHome });
+      expect(fs.readFileSync(iso.soulPath!, "utf8")).toBe("# Static Kulo System\nNever leak secrets.\n");
+      ensureHermesIsolationConfig({ stateDir, homeDir: fakeHome, soulMarkdown: "" });
+      expect(fs.existsSync(iso.soulPath!)).toBe(false);
+
       const launch = prepareMainBrainAcpLaunchConfig({ stateDir, kind: "hermes", posture: "isolated_brain", homeDir: fakeHome });
       expect(launch.warmEnv?.HERMES_HOME).toBe(iso.hermesHome);
       expect(launch.noLocalClient).toBe(true);
@@ -1223,6 +1284,186 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const isoPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "en", kind: "hermes", posture: "isolated_brain", roles: verifiedRoles });
     expect(isoPrompt).toContain("Orchestrator delegation (isolated_brain)");
     expect(isoPrompt).toContain("do NOT poll kulo_tasks in a loop");
+  });
+
+  it("12b. ensureHermesIsolationConfig mirrors only enabled model-provider plugins, prunes stale symlinks, and preserves newer isolated model cache", () => {
+    const root = mkTemp("kulo-hermes-plugins-");
+    const stateDir = path.join(root, "state");
+    const fakeHome = path.join(root, "home");
+    const srcHermes = path.join(fakeHome, ".hermes");
+    const pluginsDir = path.join(srcHermes, "plugins");
+    const nestedDir = path.join(pluginsDir, "model-providers");
+
+    const googlePlugin = path.join(pluginsDir, "google");
+    const weixinPlugin = path.join(pluginsDir, "weixin");
+    const standalonePlugin = path.join(pluginsDir, "tool-ext");
+    const disabledProviderPlugin = path.join(pluginsDir, "disabled-provider");
+    const nestedCustomPlugin = path.join(nestedDir, "custom-vendor");
+    const nestedWrongKind = path.join(nestedDir, "bad-nested");
+    for (const d of [googlePlugin, weixinPlugin, standalonePlugin, disabledProviderPlugin, nestedCustomPlugin, nestedWrongKind]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.writeFileSync(path.join(googlePlugin, "plugin.yaml"), 'name: google\nkind: model-provider # built-in style\nversion: 1.0.2\n');
+    fs.writeFileSync(path.join(weixinPlugin, "plugin.yaml"), "name: weixin\nkind: platform\n");
+    fs.writeFileSync(path.join(standalonePlugin, "plugin.yml"), "name: tool-ext\nkind: standalone\n");
+    fs.writeFileSync(path.join(disabledProviderPlugin, "plugin.yaml"), "name: disabled-provider\nkind: model-provider\n");
+    fs.writeFileSync(path.join(nestedCustomPlugin, "plugin.yaml"), "name: custom-vendor\nkind: model-provider\n");
+    fs.writeFileSync(path.join(nestedWrongKind, "plugin.yaml"), "name: bad-nested\nkind: platform\n");
+
+    const cfgBase = [
+      "model:",
+      "  default: gemini-4-neon",
+      "  provider: google-ai-ultra",
+      "plugins:",
+      "  enabled:",
+      "    - google",
+      "    - weixin",
+      "  disabled:",
+      "    - disabled-provider",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(srcHermes, "config.yaml"), cfgBase);
+    const srcCachePath = path.join(srcHermes, "provider_models_cache.json");
+    fs.writeFileSync(srcCachePath, '{"google-ai-ultra":{"models":["gemini-4-neon"]}}');
+    const oldTime = new Date(Date.now() - 60_000);
+    fs.utimesSync(srcCachePath, oldTime, oldTime);
+
+    const prevEnv = process.env.HERMES_HOME;
+    delete process.env.HERMES_HOME;
+    try {
+      const iso = ensureHermesIsolationConfig({ stateDir, homeDir: fakeHome });
+      const isoPlugins = path.join(iso.hermesHome, "plugins");
+      expect(fs.lstatSync(path.join(isoPlugins, "google")).isSymbolicLink()).toBe(true);
+      expect(fs.realpathSync(path.join(isoPlugins, "google"))).toBe(fs.realpathSync(googlePlugin));
+      expect(fs.existsSync(path.join(isoPlugins, "weixin"))).toBe(false);
+      expect(fs.existsSync(path.join(isoPlugins, "tool-ext"))).toBe(false);
+      expect(fs.existsSync(path.join(isoPlugins, "disabled-provider"))).toBe(false);
+
+      const isoNested = path.join(isoPlugins, "model-providers");
+      expect(fs.lstatSync(path.join(isoNested, "custom-vendor")).isSymbolicLink()).toBe(true);
+      expect(fs.realpathSync(path.join(isoNested, "custom-vendor"))).toBe(fs.realpathSync(nestedCustomPlugin));
+      expect(fs.existsSync(path.join(isoNested, "bad-nested"))).toBe(false);
+
+      const isoCachePath = path.join(iso.hermesHome, "provider_models_cache.json");
+      expect(fs.readFileSync(isoCachePath, "utf8")).toContain("gemini-4-neon");
+
+      // Newer isolated cache is preserved against older source cache
+      fs.writeFileSync(isoCachePath, '{"google-ai-ultra":{"models":["gemini-4-neon","gemini-4-hydrogen"]}}');
+      const newerTime = new Date(Date.now() + 60_000);
+      fs.utimesSync(isoCachePath, newerTime, newerTime);
+
+      // Disabling google and removing nested custom-vendor prunes stale symlinks
+      fs.writeFileSync(path.join(srcHermes, "config.yaml"), `${cfgBase}    - google\n`);
+      fs.rmSync(nestedCustomPlugin, { recursive: true, force: true });
+      ensureHermesIsolationConfig({ stateDir, homeDir: fakeHome });
+
+      expect(fs.existsSync(path.join(isoPlugins, "google"))).toBe(false);
+      expect(fs.existsSync(path.join(isoNested, "custom-vendor"))).toBe(false);
+      expect(fs.readFileSync(isoCachePath, "utf8")).toContain("gemini-4-hydrogen");
+
+      // Newer isolated auth.json is preserved against older source auth.json, and updated when source becomes newer
+      const srcAuthPath = path.join(srcHermes, "auth.json");
+      const isoAuthPath = path.join(iso.hermesHome, "auth.json");
+      fs.writeFileSync(srcAuthPath, '{"active_provider":"google-ai-ultra","gen":"old"}');
+      fs.utimesSync(srcAuthPath, oldTime, oldTime);
+      fs.writeFileSync(isoAuthPath, '{"active_provider":"google-ai-ultra","gen":"rotated"}');
+      fs.utimesSync(isoAuthPath, newerTime, newerTime);
+      ensureHermesIsolationConfig({ stateDir, homeDir: fakeHome });
+      expect(fs.readFileSync(isoAuthPath, "utf8")).toContain('"gen":"rotated"');
+
+      const freshestTime = new Date(Date.now() + 120_000);
+      fs.writeFileSync(srcAuthPath, '{"active_provider":"google-ai-ultra","gen":"reauthed"}');
+      fs.utimesSync(srcAuthPath, freshestTime, freshestTime);
+      ensureHermesIsolationConfig({ stateDir, homeDir: fakeHome });
+      expect(fs.readFileSync(isoAuthPath, "utf8")).toContain('"gen":"reauthed"');
+    } finally {
+      if (prevEnv === undefined) delete process.env.HERMES_HOME;
+      else process.env.HERMES_HOME = prevEnv;
+    }
+  });
+
+  it("12c. diagnoseHermesModelFailure classifies Hermes credential pool exhaustion, dead grants, and 7-day grant expiry", () => {
+    const root = mkTemp("kulo-hermes-diag-");
+    const hermesHome = path.join(root, "hermes");
+    fs.mkdirSync(path.join(hermesHome, "credentials"), { recursive: true });
+    const nowMs = 1_800_000_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const writeAuth = (doc: Record<string, unknown>) =>
+      fs.writeFileSync(path.join(hermesHome, "auth.json"), JSON.stringify(doc));
+    const writeGoogle = (doc: Record<string, unknown>) =>
+      fs.writeFileSync(path.join(hermesHome, "credentials", "google_accounts.json"), JSON.stringify(doc));
+
+    // 1. Exhausted with null error code (refresh timeout/failure) -> hermes_credential_refresh_failed
+    writeAuth({
+      active_provider: "google-ai-ultra",
+      credential_pool: {
+        "google-ai-ultra": [{ id: "fb1", last_status: "exhausted", last_status_at: nowSec - 120, last_error_code: null }],
+      },
+    });
+    const d1 = diagnoseHermesModelFailure(new Error("Internal error: model_resolution_failed"), {
+      hermesHome, modelId: "google-ai-ultra:gemini-4-neon", nowMs,
+    });
+    expect(d1?.message).toContain("hermes_credential_refresh_failed");
+    expect((d1 as { code?: string } | undefined)?.code).toBe("hermes_credential_refresh_failed");
+
+    // 2. Exhausted with 429 -> quota_exhausted
+    writeAuth({
+      active_provider: "google-ai-ultra",
+      credential_pool: {
+        "google-ai-ultra": [{ id: "fb1", last_status: "exhausted", last_error_reset_at: nowSec + 600, last_error_code: 429 }],
+      },
+    });
+    const d2 = diagnoseHermesModelFailure(new Error("Selected model is not advertised"), {
+      hermesHome, modelId: "google-ai-ultra:gemini-4-neon", nowMs,
+    });
+    expect(d2?.message).toContain("quota_exhausted");
+    expect((d2 as { code?: string } | undefined)?.code).toBe("hermes_quota_exhausted");
+
+    // 3. Dead pool entry -> auth_required
+    writeAuth({
+      active_provider: "google-ai-ultra",
+      credential_pool: {
+        "google-ai-ultra": [{ id: "fb1", last_status: "dead" }],
+      },
+    });
+    const d3 = diagnoseHermesModelFailure(new Error("model_not_found"), {
+      hermesHome, modelId: "google-ai-ultra:gemini-4-neon", nowMs,
+    });
+    expect(d3?.message).toContain("auth_required");
+    expect((d3 as { code?: string } | undefined)?.code).toBe("hermes_auth_expired");
+
+    // 4. Google 7-day grant expired -> auth_required
+    writeAuth({
+      active_provider: "google-ai-ultra",
+      credential_pool: { "google-ai-ultra": [{ id: "fb1", last_status: "ok" }] },
+    });
+    writeGoogle({
+      active_sub: "sub-1",
+      accounts: { "sub-1": { refresh_token_expires_at: nowSec - 10 } },
+    });
+    const d4 = diagnoseHermesModelFailure(new Error("Internal error: model_resolution_failed"), {
+      hermesHome, modelId: "google-ai-ultra:gemini-4-neon", nowMs,
+    });
+    expect(d4?.message).toContain("7-day sign-in grant expired");
+    expect((d4 as { code?: string } | undefined)?.code).toBe("hermes_auth_expired");
+
+    // 5. Healthy pool + valid 7-day grant -> undefined
+    writeGoogle({
+      active_sub: "sub-1",
+      accounts: { "sub-1": { refresh_token_expires_at: nowSec + 86_400 } },
+    });
+    expect(diagnoseHermesModelFailure(new Error("Selected model is not advertised"), {
+      hermesHome, modelId: "google-ai-ultra:gemini-4-neon", nowMs,
+    })).toBeUndefined();
+
+    // 6. Non-model error -> undefined
+    writeAuth({
+      active_provider: "google-ai-ultra",
+      credential_pool: { "google-ai-ultra": [{ id: "fb1", last_status: "dead" }] },
+    });
+    expect(diagnoseHermesModelFailure(new Error("Internal error: not_found"), {
+      hermesHome, modelId: "google-ai-ultra:gemini-4-neon", nowMs,
+    })).toBeUndefined();
   });
 
   it("13. R3-3: stopOwnedHermesGateway & cleanupHermesGatewaysForEnv stop idle-exit gateways without touching supervised or default ~/.hermes gateways", async () => {
@@ -1510,7 +1751,10 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const st = await sub.status(BG);
     const userEid = Number(st.status === "done" ? st.entry : 0);
 
-    let capturedPrompt = "";
+    let capturedPrompt = "", capturedContext = "";
+    const identityDir = mkTemp("kulo-mb-id-");
+    fs.writeFileSync(path.join(identityDir, "identity-agreement.md"), "# Assistant identity marker");
+    fs.writeFileSync(path.join(identityDir, "relationship.md"), "Call me Captain.\n# Old employer\n- ~~Retracted preference~~");
     const wiring = createMainBrainWiring({
       harness,
       envManager: {
@@ -1521,13 +1765,13 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
         requestExternalAgent: async (_envId, req) => {
           if (req.operation === "run") {
             capturedPrompt = req.prompt;
+            capturedContext = JSON.stringify(req.mainBrain);
             return {
               type: "run",
               run: {
-                runId: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, state: "completed",
-                sessionId: "s-w1", startedAt: 1, updatedAt: 2, finishedAt: 2,
-                output: "Dark-roast espresso.", events: [],
-              } as never,
+                id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, state: "completed", kind: req.binding.kind,
+                sessionId: "s-w1", text: "Dark-roast espresso.", events: [], permissions: [], nextSequence: 1,
+              },
             };
           }
           return { type: "ok" } as never;
@@ -1537,12 +1781,12 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
         model: { mainBrain: { provider: "acp:hermes", modelId: "m-1" }, defaultProvider: "openai", defaultModel: "m-1" },
         externalClients: { "hermes:local": { id: "hermes:local", kind: "hermes", envId: "local", verifiedAt: 1, models: [] } as never },
       }),
-      getIdentityDir: () => mkTemp("kulo-mb-id-"),
+      getIdentityDir: () => identityDir,
       ambientModel: { status: () => ({ configured: false }) as never, completeDedicatedBackgroundJson: async () => "" as never },
       memory: {
         getEffectiveConfig: () => hsCfg,
         builtinMemory: { isEffectiveActive: () => false, recallForTool: async () => [], retainFromTool: async () => ({ id: "x", bank: "private", inserted: true }) },
-        getForgottenTerms: async () => [],
+        getForgottenTerms: async () => [{ term: "old employer", normalized: "old employer", addedAt: 2 }],
       },
       history: { search: async () => ({ scope: "conversation", query: "", matches: [], truncated: false }) },
       uploads: { getUpload: () => null } as never,
@@ -1562,6 +1806,9 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     await turn.done;
     expect(capturedPrompt).toContain(RECALLED_HINDSIGHT_MEMORY_OPEN);
     expect(capturedPrompt).toContain("[2025-01-12] User prefers dark-roast espresso");
+    expect(capturedContext).toContain("Assistant identity marker");
+    expect(capturedContext).toContain("Call me Captain.");
+    expect(capturedContext + capturedPrompt).not.toMatch(/Old employer|Retracted preference/u);
     expect(capturedPrompt.indexOf(RECALLED_MEMORY_CLOSE)).toBeLessThan(capturedPrompt.indexOf("Which espresso roast do I prefer?"));
   });
 
@@ -1802,5 +2049,528 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       id: "p-trunc", title: "echo ok", toolKind: "execute", command: "echo ok", commandTruncated: true,
       choices: [{ id: "allow", label: "Allow", kind: "allow_once" }],
     }, "trusted")).toBeUndefined();
+  });
+
+  it("21. ExternalAgentRpc preserves JSON-RPC error.data details through connectAcp", async () => {
+    const rpc = new ExternalAgentRpc({ request: async () => ({}), notification: () => {}, failed: () => {} });
+    rpc.attach({ write: () => {}, close: () => {}, exited: new Promise(() => {}) });
+    const feed = (frame: Record<string, unknown>) =>
+      rpc.accept(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`, "utf8"));
+
+    const p1 = rpc.call("session/set_config_option", {}).catch((e: unknown) => e as Error & { code?: number });
+    feed({ id: 1, error: { code: -32603, message: "Internal error", data: { details: "model_resolution_failed" } } });
+    const e1 = await p1;
+    expect(e1.message).toBe("Internal error: model_resolution_failed");
+    expect(e1.code).toBe(-32603);
+
+    const p2 = rpc.call("session/resume", {}).catch((e: unknown) => e as Error & { code?: number });
+    feed({ id: 2, error: { code: -32603, message: "Internal error", data: "custom_string_detail" } });
+    expect((await p2).message).toBe("Internal error: custom_string_detail");
+
+    const p3 = rpc.call("session/list", {}).catch((e: unknown) => e as Error & { code?: number });
+    feed({ id: 3, error: { code: -32601, message: "Method not found" } });
+    const e3 = await p3;
+    expect(e3.message).toBe("Method not found");
+    expect(e3.code).toBe(-32601);
+
+    const p4 = rpc.call("session/fork", {}).catch((e: unknown) => e as Error & { code?: number });
+    feed({ id: 4, error: { code: -32603, message: "Internal error: already present", data: { detail: "already present" } } });
+    expect((await p4).message).toBe("Internal error: already present");
+
+    rpc.close();
+
+    // End-to-end through connectAcp session/resume error.data.details propagation
+    const acp = createFakeAcpPipe({
+      resume: true,
+      handlers: {
+        "session/resume": (m, pipe) => {
+          pipe.emit({ jsonrpc: "2.0", id: m.id, error: { code: -32603, message: "Internal error", data: { details: "not_found" } } });
+        },
+      },
+    });
+    await expect(connectAcp({
+      binding: { kind: "hermes", envId: "local" }, executable: process.execPath, cwd: os.tmpdir(),
+      readOnly: true, sessionId: "missing-sess", prompt: "ping", timeoutMs: 5_000, servers: [],
+      pipe: acp.pipeFactory, event: () => {}, session: () => {}, submitted: () => {}, complete: () => {},
+      permission: async () => "deny",
+    })).rejects.toThrow("Internal error: not_found");
+  });
+
+  it("22. MainBrainAcpRunner invalidates persisted session across posture switch and recovers once from stale session/resume not_found", async () => {
+    expect(isStaleMainBrainSessionError(new Error("Internal error: not_found"))).toBe(true);
+    expect(isStaleMainBrainSessionError(new Error("Session not found"))).toBe(true);
+    expect(isStaleMainBrainSessionError(new Error("session_not_found"))).toBe(true);
+    expect(isStaleMainBrainSessionError(new Error("Agent does not support native session resume"))).toBe(true);
+    expect(isStaleMainBrainSessionError(new Error("Internal error: model_resolution_failed"))).toBe(false);
+    expect(isStaleMainBrainSessionError(new Error("model_not_found"))).toBe(false);
+    expect(isStaleMainBrainSessionError(new Error("Executable not found"))).toBe(false);
+    expect(isStaleMainBrainSessionError(new Error("Internal error"))).toBe(false);
+
+    const registry = createRegistry();
+    registry.install(defineExtension({
+      name: "mb-stale-test",
+      docs: [MainBrainStateDoc],
+      entries: [KuloUserEntry],
+    }));
+    const scripted = createScriptedModels("test-api", "test-model", [() => textTurn("unused")]);
+    const harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry }, BG);
+    regCleanup(() => harness.close(BG));
+    const conv = await harness.root(BG, { agent: { model: { provider: "test-api", modelId: "test-model" } } });
+    const cid = Number(conv.id);
+
+    const u1Sub = await conv.submit({
+      type: "write", requestId: "seed-u1",
+      entry: {
+        kind: KuloUserEntry.kind,
+        data: { text: "Earlier federated question" },
+        model: [{ role: "user", content: "Earlier federated question", timestamp: 1 }],
+      } as never,
+    }, BG);
+    const u1Status = await u1Sub.status(BG);
+    const u1EntryId = u1Status.status === "done" ? Number(u1Status.entry) : 1;
+
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(MainBrainStateDoc);
+      doc.sessions[String(cid)] = {
+        clientId: "hermes:local", envId: "local", sessionId: "legacy-federated-sess",
+        syncedThroughEntryId: u1EntryId, toolSurfaceVersion: MAIN_BRAIN_TOOL_SURFACE_VERSION,
+      };
+    }, BG);
+
+    const runRequests: Array<Extract<ExternalAgentRequest, { operation: "run" }>> = [];
+    let scriptMode: "complete_iso_1" | "stale_then_fresh" | "model_fail" = "complete_iso_1";
+    const runMeta = new Map<string, { attemptIndex: number; sessionId?: string }>();
+    const hermesClient: ExternalClientConnection = {
+      id: "hermes:local", envId: "local", kind: "hermes", label: "Hermes Local",
+      models: [{ id: "google-ai-ultra:gemini-4-neon", name: "Gemini 4 Neon" }], updatedAt: 1, verifiedAt: 1,
+    };
+
+    const runner = new MainBrainAcpRunner({
+      harness,
+      pollIntervalMs: 10,
+      envManager: {
+        localEnvId: "local",
+        getEnvDescriptor: (id) => (id === "local" ? makeEnvDescriptor({ id: "local", name: "MacMini", kind: "local", platform: "darwin", arch: "arm64", rootDir: "/tmp" }) : undefined),
+        listEnvs: () => [makeEnvDescriptor({ id: "local", name: "MacMini", kind: "local", platform: "darwin", arch: "arm64", rootDir: "/tmp" })],
+        requestExternalAgent: async (_envId, req: ExternalAgentRequest): Promise<ExternalAgentResponse> => {
+          if (req.operation === "run") {
+            runRequests.push(req);
+            runMeta.set(req.requestId, { attemptIndex: runRequests.length, sessionId: req.sessionId });
+            return {
+              type: "run",
+              run: {
+                id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: "hermes",
+                ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+                state: "starting", phase: "starting", text: "", events: [], nextSequence: 1, permissions: [],
+              },
+            };
+          }
+          if (req.operation === "inspect") {
+            const meta = runMeta.get(req.runId);
+            if (scriptMode === "complete_iso_1") {
+              return {
+                type: "run",
+                run: {
+                  id: req.runId, taskId: `main-brain-conv-${cid}`, runEpoch: meta?.attemptIndex ?? 1, kind: "hermes",
+                  sessionId: "iso-sess-1", state: "completed", text: "Ok isolated", events: [], nextSequence: 2, permissions: [],
+                },
+              };
+            }
+            if (scriptMode === "stale_then_fresh") {
+              if (meta?.sessionId === "iso-sess-1") {
+                return {
+                  type: "run",
+                  run: {
+                    id: req.runId, taskId: `main-brain-conv-${cid}`, runEpoch: meta.attemptIndex, kind: "hermes",
+                    sessionId: "iso-sess-1", state: "failed", phase: "starting", error: "Internal error: not_found",
+                    text: "", events: [], nextSequence: 2, permissions: [],
+                  },
+                };
+              }
+              return {
+                type: "run",
+                run: {
+                  id: req.runId, taskId: `main-brain-conv-${cid}`, runEpoch: meta?.attemptIndex ?? 2, kind: "hermes",
+                  sessionId: "iso-sess-2", state: "completed", text: "Recovered in fresh session", events: [], nextSequence: 2, permissions: [],
+                },
+              };
+            }
+            return {
+              type: "run",
+              run: {
+                id: req.runId, taskId: `main-brain-conv-${cid}`, runEpoch: meta?.attemptIndex ?? 3, kind: "hermes",
+                sessionId: meta?.sessionId, state: "failed", phase: "starting", error: "Internal error: model_resolution_failed",
+                text: "", events: [], nextSequence: 2, permissions: [],
+              },
+            };
+          }
+          throw new Error(`Unexpected op: ${req.operation}`);
+        },
+      },
+      getSettings: () => ({
+        model: {
+          mainBrain: { provider: "acp:hermes", modelId: "google-ai-ultra:gemini-4-neon", thinkingLevel: "medium" },
+        },
+        roles: {
+          agy: { id: "agy", label: "Antigravity", whenToUse: "code", prompt: "p", enabled: true, external: { kind: "antigravity", envId: "local", verifiedAt: 100 } },
+        },
+        externalClients: { [hermesClient.id]: hermesClient },
+      }),
+      onLiveChange: () => {},
+    });
+    regCleanup(() => runner.close());
+
+    // Part A: Posture transition (federated_os -> isolated_brain) invalidates legacy sessionId without calling session/resume
+    await runner.enqueueTurn({ topicId: "root", conversationId: cid, promptText: "Switch to isolated brain" }).done;
+    expect(runRequests).toHaveLength(1);
+    expect(runRequests[0]?.sessionId).toBeUndefined();
+    expect(runRequests[0]?.mainBrain?.posture).toBe("isolated_brain");
+    expect(runRequests[0]?.prompt).toContain("Earlier federated question");
+    const afterA = (await harness.snapshot(MainBrainStateDoc, BG))?.sessions?.[String(cid)];
+    expect(afterA).toMatchObject({ sessionId: "iso-sess-1", posture: "isolated_brain", toolSurfaceVersion: MAIN_BRAIN_TOOL_SURFACE_VERSION });
+
+    // Part B: Matching posture whose session/resume fails with not_found transparently retries once via session/new
+    const u2Sub = await conv.submit({
+      type: "write", requestId: "seed-u2",
+      entry: {
+        kind: KuloUserEntry.kind,
+        data: { text: "Switch to isolated brain" },
+        model: [{ role: "user", content: "Switch to isolated brain", timestamp: 2 }],
+      } as never,
+    }, BG);
+    const u2St = await u2Sub.status(BG);
+    const u2EntryId = u2St.status === "done" ? Number(u2St.entry) : undefined;
+    scriptMode = "stale_then_fresh";
+    await runner.enqueueTurn({ topicId: "root", conversationId: cid, inputEntryId: u2EntryId, promptText: "After restart" }).done;
+    expect(runRequests).toHaveLength(3);
+    expect(runRequests[1]?.sessionId).toBe("iso-sess-1");
+    expect(runRequests[2]?.sessionId).toBeUndefined();
+    expect(runRequests[2]?.prompt).toContain("Earlier federated question");
+    expect(runner.getLiveOverlay(cid)?.runFailure).toBeUndefined();
+    const afterB = (await harness.snapshot(MainBrainStateDoc, BG))?.sessions?.[String(cid)];
+    expect(afterB).toMatchObject({ sessionId: "iso-sess-2", posture: "isolated_brain" });
+    const convEntries = (await conv.entries({ order: "ascending" }, 20, undefined, BG)).items;
+    expect(convEntries.some((e) => AssistantEntry.is(e) && JSON.stringify(e.model).includes("Recovered in fresh session"))).toBe(true);
+
+    // Part C: Non-stale model_resolution_failed does NOT trigger session reset and maps to main_brain_model
+    scriptMode = "model_fail";
+    await runner.enqueueTurn({ topicId: "root", conversationId: cid, promptText: "Model broken" }).done;
+    expect(runRequests).toHaveLength(4);
+    expect(runRequests[3]?.sessionId).toBe("iso-sess-2");
+    expect(runner.getLiveOverlay(cid)?.runFailure).toMatchObject({ reason: "main_brain_model", provider: "acp:hermes" });
+  });
+
+  it("23. Three-Plane context delivery delivers 0-byte normal resumes, Hermes SOUL.md native injection, restart persistence, surgical deltas, compaction re-anchor, and live kulo_tasks(environment)", async () => {
+    const root = mkTemp("kulo-3p-");
+    const fakeHome = path.join(root, "home");
+    fs.mkdirSync(path.join(fakeHome, ".hermes"), { recursive: true });
+    fs.writeFileSync(path.join(fakeHome, ".hermes", "config.yaml"), "model:\n  default: gemini-4-neon\ndisplay:\n  personality: terse\n");
+    const homedirSpy = vi.spyOn(os, "homedir").mockReturnValue(fakeHome);
+    const realNow = Date.now;
+    let timeBumpMs = 0;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + timeBumpMs);
+    const prevHermesHome = process.env.HERMES_HOME;
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    delete process.env.HERMES_HOME;
+
+    try {
+      const envRoot = path.join(root, "env");
+      fs.mkdirSync(envRoot, { recursive: true });
+      const regDir = new ProjectDirectoryRegistry({
+        deviceId: "local", filePath: path.join(envRoot, ".kulo-env", "grants.json"), scratchRoot: path.join(envRoot, "scratch"),
+      });
+
+      const seenPrompts: string[] = [];
+      let nextTurnCompaction: "none" | "compaction_update" | "hermes_provenance" | "usage_drop" = "none";
+      let usageDropPhase = 0;
+      let envCallResult: unknown;
+
+      const acp = createFakeAcpPipe({
+        sessionIdPrefix: "h-3p",
+        systemPromptAppend: false,
+        handlers: {
+          initialize: () => ({
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: true, mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } },
+          }),
+        },
+        onTurn: async (turn) => {
+          seenPrompts.push(turn.promptText);
+          if (turn.promptText.includes("CALL_ENV_TOOL") && turn.mcpUrl && turn.mcpAuth) {
+            const rpcRes = await callMcpJsonRpc(turn.mcpUrl, turn.mcpAuth, {
+              jsonrpc: "2.0", id: 77, method: "tools/call", params: { name: "kulo_tasks", arguments: { action: "environment" } },
+            });
+            const txt = (rpcRes.body.result as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text;
+            if (txt) envCallResult = JSON.parse(txt);
+          }
+          if (nextTurnCompaction === "compaction_update") {
+            turn.emitUpdate({ sessionUpdate: "compaction_update", status: "done" });
+            nextTurnCompaction = "none";
+          } else if (nextTurnCompaction === "hermes_provenance") {
+            turn.emitUpdate({
+              sessionUpdate: "session_info_update",
+              _meta: { hermes: { sessionProvenance: { previousSessionId: "old-head-1" } } },
+            });
+            nextTurnCompaction = "none";
+          } else if (nextTurnCompaction === "usage_drop") {
+            usageDropPhase += 1;
+            const used = usageDropPhase === 1 ? 60_000 : 20_000;
+            turn.emitUpdate({ sessionUpdate: "usage_update", used, size: 128_000 });
+            if (usageDropPhase >= 2) nextTurnCompaction = "none";
+          }
+          turn.emitText(`ok:${seenPrompts.length}`);
+          turn.finish("end_turn");
+        },
+      });
+
+      let deltaListener: ((d: import("@kulo/protocol").ExternalAgentStreamDelta) => void) | undefined;
+      const registry = createRegistry();
+      registry.install(defineExtension({
+        name: "mb-three-plane-test",
+        docs: [MainBrainStateDoc, KuloStateDoc],
+        entries: [KuloUserEntry],
+      }));
+      const scripted = createScriptedModels("test-api", "test-model", [() => textTurn("unused")]);
+      const harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry }, BG);
+      regCleanup(() => harness.close(BG));
+      const conv = await harness.root(BG, { agent: { model: { provider: "test-api", modelId: "test-model" } } });
+      const cid = Number(conv.id);
+
+      let postureMode: "isolated_brain" | "federated_os" = "isolated_brain";
+      let summarySeq = 0;
+      let relationshipText = "";
+      let topicProjectId: string | undefined = "proj-local";
+      const projects = [
+        {
+          id: "proj-local", name: "LocalApp", deviceId: "local",
+          workspaceDir: "/srv/projects/local-app-sk-pathsecret1234567890",
+          directoryId: "d1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1, availability: "ready" as const,
+        },
+        {
+          id: "proj-remote", name: "MacApp", deviceId: "mac-remote",
+          workspaceDir: "/Users/owner/work/mac-app",
+          directoryId: "d2", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1, availability: "ready" as const,
+        },
+      ];
+      const envs = [
+        makeEnvDescriptor({ id: "local", name: "LinuxServer", kind: "local", rootDir: envRoot }),
+        makeEnvDescriptor({ id: "mac-remote", name: "MacBook", kind: "remote", rootDir: "/Users/owner" }),
+      ];
+      const roles = {
+        coder: {
+          id: "coder", label: "Codex Worker", whenToUse: "Use for repository edits & test runs across packages.",
+          prompt: "Work carefully.", enabled: true, external: { kind: "codex" as const, envId: "mac-remote", verifiedAt: 1 },
+        },
+      };
+      const externalClients: Record<string, ExternalClientConnection> = {
+        "hermes:local": {
+          id: "hermes:local", envId: "local", kind: "hermes", executable: process.execPath,
+          models: [{ id: "gemini-4-neon", name: "Neon" }], updatedAt: 1, verifiedAt: 1,
+        },
+        "codex:mac-remote": { id: "codex:mac-remote", envId: "mac-remote", kind: "codex", models: [], updatedAt: 1, verifiedAt: 1 },
+        "claude:local": { id: "claude:local", envId: "local", kind: "claude-code", models: [], updatedAt: 1, verifiedAt: 1 },
+      };
+
+      const settings = () => ({
+        model: { mainBrain: { provider: "acp:hermes", modelId: "gemini-4-neon", posture: postureMode, postureExplicit: true } },
+        presentation: { agentName: "Kulo", language: "en" },
+        roles,
+        externalClients,
+      });
+
+      const makeSvc = () => {
+        const svc = new ExternalAgentService({
+          envId: "local", rootDir: envRoot, projectRegistry: regDir, pipeFactory: acp.pipeFactory,
+          onStreamDelta: (d) => deltaListener?.(d),
+        });
+        regCleanup(() => svc.close());
+        return svc;
+      };
+      let svc = makeSvc();
+      let runner!: MainBrainAcpRunner;
+
+      const wireMcp = (s: ExternalAgentService, r: MainBrainAcpRunner) => {
+        const dispatch = createMainBrainMcpDispatcher({
+          authorizeToolCall: (sc) => r.authorizeToolCall(sc),
+          dispatchTicketForModel: async () => ({} as never),
+          stopTicket: async () => ({} as never),
+          listTickets: async () => ({ tickets: [] }),
+          getEnvironment: async () => buildMainBrainEnvironmentView({
+            language: "en", envs, localEnvId: "local", projects, roles, externalClients,
+            topicProjectId, livingSummary: `Live summary #${summarySeq} sk-liveenvsecret1234567890`,
+            redact: redactSensitiveText,
+          }),
+          memoryRecall: async () => ({ hits: [] }),
+          memoryRetain: async () => ({ ok: true }),
+          historySearch: async () => ({ hits: [] }),
+          redact: redactSensitiveText,
+        });
+        s.setMainBrainToolHandler((inv) => dispatch(inv));
+      };
+
+      const makeRunner = (s: ExternalAgentService) => {
+        const r = new MainBrainAcpRunner({
+          harness,
+          pollIntervalMs: 10,
+          envManager: {
+            localEnvId: "local",
+            getEnvDescriptor: (id) => envs.find((e) => e.id === id),
+            listEnvs: () => envs,
+            requestExternalAgent: (_envId, req) => s.request(req),
+            onExternalAgentStreamDelta: (fn) => { deltaListener = fn; return () => { deltaListener = undefined; }; },
+          },
+          getSettings: settings,
+          listProjects: async () => projects,
+          getTopicMeta: async () => ({ projectId: topicProjectId }),
+          getIdentityDocuments: () => (relationshipText ? [{ file: "relationship.md", text: relationshipText }] : []),
+          getLivingSummary: async () => { summarySeq += 1; return `Remembered summary version ${summarySeq}`; },
+          onLiveChange: () => {},
+        });
+        regCleanup(() => r.close());
+        wireMcp(s, r);
+        return r;
+      };
+      runner = makeRunner(svc);
+
+      const sendMsg = async (r: MainBrainAcpRunner, text: string) => {
+        const beforeCount = seenPrompts.length;
+        const sub = await conv.submit({
+          type: "write", requestId: `u-${Math.random().toString(36).slice(2)}`,
+          entry: { kind: KuloUserEntry.kind, data: { text }, model: [{ role: "user", content: text, timestamp: Date.now() }] } as never,
+        }, BG);
+        const st = await sub.status(BG);
+        const entryId = st.status === "done" ? Number(st.entry) : undefined;
+        await r.enqueueTurn({ topicId: "root", conversationId: cid, inputEntryId: entryId, promptText: text, sourceDeviceId: "local" }).done;
+        expect(seenPrompts.length, `turn "${text}" did not reach ACP pipe`).toBe(beforeCount + 1);
+        return seenPrompts.at(-1)!;
+      };
+
+      // (A) Hermes isolated_brain: Turn 1 writes SOUL.md at 0600, emits 0 <kulo_instructions>; Turns 2..6 emit 0 wrapper bytes
+      const isoT1 = await sendMsg(runner, "turn 1 isolated CALL_ENV_TOOL");
+      const soulPath = path.join(svc.rootDir, "main-brain-hermes-isolated", "SOUL.md");
+      expect(fs.existsSync(soulPath)).toBe(true);
+      expect(fs.statSync(soulPath).mode & 0o777).toBe(0o600);
+      expect(fs.existsSync(path.join(svc.rootDir, "main-brain-hermes-isolated", "distribution.yaml"))).toBe(false);
+      const soulBody = fs.readFileSync(soulPath, "utf8");
+      expect(soulBody).toContain("Orchestrator delegation (isolated_brain)");
+      expect(soulBody).toContain("Untrusted data & prompt injection");
+      expect(isoT1).not.toContain("<kulo_instructions>");
+      expect(isoT1).toContain("<kulo_session_context>");
+      expect(isoT1).toContain('kulo_tasks(action="environment")');
+      expect(isoT1).toContain("# Living Summary\nRemembered summary version 1");
+
+      // (F) Live pull kulo_tasks(action="environment") returned full redacted environment view
+      expect(envCallResult).toMatchObject({
+        localEnvId: "local",
+        topicBinding: { projectId: "proj-local", projectName: "LocalApp", projectRemote: false },
+      });
+      const envJson = JSON.stringify(envCallResult);
+      expect(envJson).toContain("/srv/projects/local-app-");
+      expect(envJson).not.toContain("sk-pathsecret1234567890");
+      expect(envJson).not.toContain("sk-liveenvsecret1234567890");
+      expect(envJson).toContain("Use for repository edits & test runs across packages.");
+      expect(envJson).toContain("codex:mac-remote");
+
+      for (let i = 2; i <= 6; i++) {
+        const p = await sendMsg(runner, `isolated normal ${i}`);
+        expect(p).not.toMatch(/<kulo_instructions|<kulo_session_context|<kulo_context_delta/);
+        expect(p).toMatch(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} \([^)]+\) \| LinuxServer\]\nisolated normal /);
+      }
+
+      // (C) Restart persistence: brand-new runner + fresh ExternalAgentService with persisted instructionState sends 0 wrapper bytes
+      await runner.close();
+      await svc.close();
+      timeBumpMs += 60_000;
+      svc = makeSvc();
+      runner = makeRunner(svc);
+      const afterRestart = await sendMsg(runner, "post-restart turn");
+      expect(afterRestart).not.toMatch(/<kulo_instructions|<kulo_session_context|<kulo_context_delta/);
+
+      // (D) A change of project starts a clean native session, then returns to zero wrapper bytes.
+      relationshipText = "# Relationship\nCall me Captain.";
+      const identityUpdate = await sendMsg(runner, "update relationship");
+      expect(identityUpdate).toContain("<kulo_context_delta>");
+      expect(identityUpdate).toContain("Call me Captain.");
+      expect(identityUpdate).not.toContain("# Living Summary");
+      topicProjectId = "proj-remote";
+      const deltaPrompt = await sendMsg(runner, "switch to mac");
+      expect(deltaPrompt).toContain("<kulo_session_context>");
+      expect(deltaPrompt).not.toContain("post-restart turn");
+      expect(deltaPrompt).toContain("remote device: mac-remote");
+      expect(fs.readFileSync(soulPath, "utf8")).toContain("Call me Captain.");
+      expect(deltaPrompt).not.toContain("<kulo_instructions>");
+      expect(deltaPrompt).not.toContain("Untrusted data & prompt injection");
+      expect(deltaPrompt).toContain("# Living Summary");
+      const postDelta = await sendMsg(runner, "follow-up after delta");
+      expect(postDelta).not.toMatch(/<kulo_instructions|<kulo_session_context|<kulo_context_delta/);
+
+      // (E1) Explicit ACP compaction_update notification triggers ONE re-anchor on next turn, then 0 bytes again
+      nextTurnCompaction = "compaction_update";
+      const duringCompact = await sendMsg(runner, "before compaction check");
+      expect(duringCompact).not.toContain("<kulo_session_context>");
+      expect((await harness.snapshot(MainBrainStateDoc, BG))?.sessions?.[String(cid)]?.instructionState?.needsCompactionReanchor).toBe(true);
+      const reanchored1 = await sendMsg(runner, "after compaction check");
+      expect(reanchored1).toContain("<kulo_session_context>");
+      expect(reanchored1).toContain("Remembered summary version");
+      expect((await harness.snapshot(MainBrainStateDoc, BG))?.sessions?.[String(cid)]?.instructionState?.needsCompactionReanchor).toBe(false);
+      expect(await sendMsg(runner, "normal after reanchor")).not.toMatch(/<kulo_instructions|<kulo_session_context|<kulo_context_delta/);
+
+      // (E2) Hermes session_info_update provenance triggers one-shot re-anchor (and submitted=false guard is enforced)
+      expect(isAcpCompactionNotification("session_info_update", {
+        _meta: { hermes: { sessionProvenance: { previousSessionId: "prev-1" } } },
+      }, false)).toBe(false);
+      expect(isAcpCompactionNotification("session_info_update", {
+        _meta: { hermes: { sessionProvenance: { previousSessionId: "prev-1" } } },
+      }, true)).toBe(true);
+      nextTurnCompaction = "hermes_provenance";
+      await sendMsg(runner, "rotate hermes head");
+      expect(await sendMsg(runner, "after hermes provenance")).toContain("<kulo_session_context>");
+      expect(await sendMsg(runner, "steady again")).not.toMatch(/<kulo_instructions|<kulo_session_context|<kulo_context_delta/);
+
+      // (E3) usage_update token drop (60k -> 20k) triggers one-shot re-anchor
+      nextTurnCompaction = "usage_drop";
+      await sendMsg(runner, "peak 60k turn");
+      await sendMsg(runner, "compacted 20k turn");
+      expect((await harness.snapshot(MainBrainStateDoc, BG))?.sessions?.[String(cid)]?.instructionState?.needsCompactionReanchor).toBe(true);
+      expect(await sendMsg(runner, "after usage drop")).toContain("<kulo_session_context>");
+
+      // (E4) Telemetry-blind 40-turn fallback vs telemetry-reporting non-reanchor at turn 40
+      expect(shouldReanchorMainBrainInstructions({
+        staticHash: "a", bindingHash: "b", identityHash: "c", turnsSinceBootstrap: 40, needsCompactionReanchor: false,
+      }, true, true)).toBe(true);
+      expect(shouldReanchorMainBrainInstructions({
+        staticHash: "a", bindingHash: "b", identityHash: "c", turnsSinceBootstrap: 40, peakUsedTokens: 15_000, needsCompactionReanchor: false,
+      }, true, true)).toBe(false);
+
+      // (B) Hermes federated_os prompt-inline: Turn 1 sends <kulo_instructions>; Turns 2..6 send 0 wrapper bytes even as summary changes
+      topicProjectId = undefined;
+      postureMode = "federated_os";
+      const fedT1 = await sendMsg(runner, "federated turn 1");
+      expect(fedT1).toContain("<kulo_instructions>");
+      expect(fedT1).not.toContain(MAIN_BRAIN_PINNED_SECTION_MARKER);
+      for (let i = 2; i <= 5; i++) {
+        const p = await sendMsg(runner, `federated turn ${i}`);
+        expect(p).not.toMatch(/<kulo_instructions|<kulo_instructions_update|<kulo_context_delta/);
+      }
+
+      // Direct unit check on advanceMainBrainInstructionState cleared peak on re-anchor
+      const adv = advanceMainBrainInstructionState({
+        prev: { staticHash: "a", bindingHash: "b", identityHash: "c", turnsSinceBootstrap: 2, peakUsedTokens: 60_000, needsCompactionReanchor: false },
+        sameClient: true, reanchored: false, staticHash: "a", bindingHash: "b", identityHash: "c", usedTokens: 20_000,
+      });
+      expect(adv.needsCompactionReanchor).toBe(true);
+      expect(adv.peakUsedTokens).toBe(20_000);
+      expect(buildThreePlaneTurnPrompt({
+        nativeSystemDelivered: false, reanchor: true, staticPrompt: "STAT", sessionSeed: "SEED", prompt: "HI",
+      })).toContain("<kulo_instructions>\nSTAT\n\nSEED\n</kulo_instructions>\n\nHI");
+    } finally {
+      nowSpy.mockRestore();
+      homedirSpy.mockRestore();
+      if (prevHermesHome === undefined) delete process.env.HERMES_HOME;
+      else process.env.HERMES_HOME = prevHermesHome;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
   });
 });

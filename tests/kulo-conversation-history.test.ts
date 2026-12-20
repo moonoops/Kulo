@@ -705,6 +705,8 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
     relGate.resolve();
     const runDet = await waitFor(async () => {
       const d = await fr.detail(runTk.id);
+      // The temporary projection while the result is being claimed hides conversation metadata.
+      if (!d.ticket.workerConversationId) return null;
       const msgs = await workerMsgs(fr.hub, d.ticket.workerConversationId!);
       return msgs.find((i) => i.replyTo) && wIn.join("\n").includes("原消息第一行") ? { d, msgs } : null;
     });

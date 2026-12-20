@@ -1,30 +1,40 @@
 import { randomUUID } from "node:crypto";
 import type { RawData, WebSocket } from "ws";
-import type { ChatDisplayItem, LiveStreamState, VoiceCallEvent, VoiceCallSession, VoiceLiveProvider } from "@kulo/protocol";
+import { redactSecrets, type ChatDisplayItem, type LiveStreamState, type VoiceCallEvent, type VoiceCallSession, type VoiceCallUsage, type VoiceLiveProvider } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { openVoiceLive, type VoiceLiveConnection } from "./voice-live-adapters.js";
+import { parseLiveOffer, VoiceCallTools, type SpokenRequest, type VoiceFrame } from "./voice-call-tools.js";
+import { LiveMeter, type LiveMode, type SpeechEagerness } from "./voice-live-session.js";
 import { decodePcm16Base64, parseVoiceToken } from "./voice-tts.js";
+import { monitorLiveSocket, supportsLiveVideo, validVideoOffer } from "./voice-webrtc.js";
 
 export class VoiceCallsError extends KuloHttpError {
   constructor(status: number, code: string, message: string) { super(status, code, message); this.name = "VoiceCallsError"; }
 }
 export interface VoiceCallConfiguration { provider: VoiceLiveProvider; baseUrl?: string; modelId: string; voice: string; apiKey: string }
-export interface VoiceCallScope { topicId: string; clientId: string; principalId: string; commandId: string }
+export interface VoiceCallScope { topicId: string; clientId: string; principalId: string; commandId: string; webrtc?: boolean }
 type Transcript = Extract<VoiceCallEvent, { type: "transcript" }>;
 export interface VoiceCallSummaryInput {
   topicId: string; conversationId?: number; callId: string; startedAt: number; endedAt: number;
   durationMs: number; turnCount: number; delegatedTicketIds: string[]; hadDelegations: boolean;
+  projectScope?: string | null; video?: true; resumed?: true; usage?: VoiceCallUsage;
+  facts?: string[]; requests?: string[]; highlights?: Array<{ role: "user" | "assistant"; text: string }>;
 }
+type VoiceTarget = { topicId: string; conversationId?: number; projectScope?: string | null; callId: string };
 export interface KuloVoiceCallsOptions {
   voice: { liveConfig(): Promise<VoiceCallConfiguration> };
-  context(topicId: string, principalId: string): Promise<{
+  context(topicId: string, principalId: string, resumeCallId?: string): Promise<{
     history: Array<{ role: "user" | "assistant"; text: string }>; instructions: string;
     conversationId?: number; messageIds?: Array<string | number>; priorFailureTaskId?: number | "router";
+    projectScope?: string | null; resumed?: true; speechEagerness?: SpeechEagerness;
   }>;
-  transcript(topicId: string, event: Transcript, callId: string, conversationId?: number): Promise<boolean | void>;
-  delegate(input: { topicId: string; conversationId?: number; principalId: string; callId: string; delegationId: string; text: string }): Promise<void | { ticketId?: string; ticketIds?: string[] }>;
+  redact?(text: string): string;
+  checkTarget?(target: VoiceTarget): Promise<void>;
+  remember?(input: VoiceTarget & { text: string }): Promise<string | undefined>;
+  transcript(topicId: string, event: Transcript, callId: string, conversationId?: number, projectScope?: string | null): Promise<boolean | void>;
+  delegate(input: VoiceTarget & { principalId: string; delegationId: string; text: string; frame?: VoiceFrame; uiContext?: string }): Promise<void | { ticketId?: string; ticketIds?: string[] }>;
   summary?(input: VoiceCallSummaryInput): Promise<void>;
   openLive?: typeof openVoiceLive; canCreateCall?: (topicId: string) => Promise<void> | void;
   pendingTimeoutMs?: number; drainTimeoutMs?: number; now?: () => number;
@@ -40,6 +50,11 @@ interface Call {
   finals: Map<string, string>; persistedCount: number;
   taskUpd: Map<string, string>; routerUpd: Map<string, { text: string; spoken: boolean }>;
   pendAudio: string[]; pendBytes: number; muted: boolean; budget: number; budgetAt: number;
+  sharing?: "camera" | "screen" | "off";
+  tools?: VoiceCallTools; video?: true; meter: LiveMeter;
+  highlights: NonNullable<VoiceCallSummaryInput["highlights"]>; requests: string[]; facts: string[]; submitted: number;
+  savingFact?: boolean; revoked?: boolean;
+  stopMonitor?: () => void;
 }
 
 const MAX_BUF = 2 * 1024 * 1024, MAX_FRAME = 96 * 1024, MAX_TXT = 64_000, MAX_RES = 1400;
@@ -65,6 +80,7 @@ export class KuloVoiceCalls {
 
   create(input: VoiceCallScope): Promise<VoiceCallSession> {
     const scope: VoiceCallScope = { topicId: chkId(input?.topicId, "会话"), clientId: chkId(input?.clientId, "客户端"), principalId: chkId(input?.principalId, "设备"), commandId: chkId(input?.commandId, "请求标识") };
+    scope.webrtc = input.webrtc === true;
     return this.#q.run(async () => {
       if (this.#closed) fail(503, "voice_calls_closed", "语音服务已关闭。");
       const now = this.#now();
@@ -86,6 +102,7 @@ export class KuloVoiceCalls {
       if (this.#closed) fail(503, "voice_calls_closed", "语音服务已关闭。");
       const id = `call_${randomUUID().replaceAll("-", "")}`, startedAt = this.#now(), rate = cfg.provider === "openai" ? 24000 : 16000;
       const session: VoiceCallSession = { id, wsPath: `/api/voice/calls/${id}/socket`, inputSampleRate: rate, outputSampleRate: 24000 };
+      if (scope.webrtc && supportsLiveVideo(cfg)) { session.transport = "webrtc"; session.liveTools = true; }
       const tasks = this.#topicTasks.get(scope.topicId);
       const call: Call = {
         id, ...(ctx.conversationId !== undefined ? { conversationId: ctx.conversationId } : {}), startedAt, scope, cfgId: cfgKey(cfg), ctx, session,
@@ -94,6 +111,7 @@ export class KuloVoiceCalls {
         seen: new Map((this.#topicMsgs.get(scope.topicId) ?? []).map((m) => [String(m.id), m.text])),
         interim: new Map(), finals: new Map(), persistedCount: 0, taskUpd: new Map(tasks), routerUpd: new Map(),
         pendAudio: [], pendBytes: 0, muted: false, budget: rate * 2 * 4, budgetAt: startedAt,
+        highlights: [], requests: [], facts: [], meter: new LiveMeter(), submitted: 0,
       };
       for (const mid of ctx.messageIds ?? []) call.seen.set(String(mid), "");
       if (ctx.priorFailureTaskId !== undefined) call.taskUpd.set(`failure:${ctx.priorFailureTaskId}`, "failed");
@@ -107,21 +125,54 @@ export class KuloVoiceCalls {
     if (!c || c.closing || c.sealed) fail(410, "voice_call_ended", "通话不存在或已经结束。");
     if (c.scope.principalId !== principalId) fail(403, "voice_call_forbidden", "无权访问此通话。");
     if (c.sock) fail(409, "voice_call_attached", "通话已连接。");
-    clearTimeout(c.timer); c.sock = sock;
+    c.sock = sock;
     sock.on("message", (d, bin) => this.#input(c, d, bin)).once("close", () => { void this.#finish(c); }).once("error", () => { void this.#finish(c); });
     this.#send(c, { type: "state", state: "connecting" });
+    // Keep the pending-call deadline in force until the first (and only) offer.
+    if (c.session.transport === "webrtc") return;
+    return this.#open(c);
+  }
+
+  #open(c: Call, webrtcOffer?: string, liveMode?: LiveMode, resumeCallId?: string) {
+    clearTimeout(c.timer);
     c.opening = (async () => {
       try {
+        if (resumeCallId && resumeCallId !== c.id) {
+          const ctx = await this.#opts.context(c.scope.topicId, c.scope.principalId, resumeCallId);
+          if (ctx.conversationId !== c.conversationId || ctx.projectScope !== c.ctx.projectScope) {
+            fail(409, "voice_topic_changed", "通话所属会话或项目授权已变更。");
+          }
+          c.ctx = ctx;
+          for (const mid of ctx.messageIds ?? []) c.seen.set(String(mid), "");
+        }
         const cfg = await this.#opts.voice.liveConfig();
         if (c.closing || c.sealed) return;
         if (cfgKey(cfg) !== c.cfgId) fail(409, "voice_call_settings_changed", "通话设置已变更，请重新连接。");
+        // HTTP creation and the authenticated offer can be many seconds apart.
+        if (!await this.#authorized(c) || c.closing) return;
+        if (liveMode) {
+          c.tools = new VoiceCallTools(liveMode, {
+            now: this.#now, send: ev => this.#send(c, ev), live: fn => this.#toLive(c, fn),
+            remember: text => this.#remember(c, text), submit: req => this.#submit(c, req), redact: this.#opts.redact,
+          });
+        }
         const conn = await (this.#opts.openLive ?? openVoiceLive)({
-          ...cfg, instructions: c.ctx.instructions, history: c.ctx.history, signal: c.ctl.signal,
+          ...cfg, instructions: c.ctx.instructions, history: c.ctx.history, signal: c.ctl.signal, webrtcOffer,
+          liveMode, speechEagerness: c.ctx.speechEagerness, viewEpoch: c.tools ? () => c.tools!.epoch : undefined,
+          onUsage: raw => {
+            if (c.sealed || !supportsLiveVideo(cfg)) return;
+            const usage = c.meter.sample(raw, this.#now());
+            if (usage && c.tools) this.#send(c, { type: "usage", ...usage });
+          },
           onEvent: (e) => this.#event(c, e), onDelegate: (r) => this.#delegate(c, r),
         });
         c.conn = conn;
         if (c.closing || c.sealed) { conn.close(); return; }
-        conn.setMuted(c.muted);
+        if (resumeCallId) this.#send(c, { type: "notice", message: c.ctx.resumed ? "已接续上次通话，画面共享已关闭。" : "上次通话暂不可恢复，已开始新通话。" });
+        if (webrtcOffer && c.sock) {
+          c.stopMonitor = monitorLiveSocket(c.sock, () => { void this.#finish(c); }, () => this.#send(c, { type: "heartbeat" }));
+        }
+        if (!webrtcOffer || c.muted) conn.setMuted(c.muted);
         for (const chunk of c.pendAudio.splice(0)) if (!c.muted) conn.sendAudio(chunk);
         c.pendBytes = 0;
         void conn.closed.then(() => this.#finish(c), () => this.#fail(c, "语音连接已断开。", "voice_upstream_closed"));
@@ -131,7 +182,7 @@ export class KuloVoiceCalls {
         await this.#fail(c, k?.message ?? "语音连接失败，请检查通话配置后重试。", k?.code ?? "voice_connection_failed");
       }
     })();
-    await c.opening;
+    return c.opening;
   }
 
   #send(c: Call, ev: VoiceCallEvent) {
@@ -148,18 +199,31 @@ export class KuloVoiceCalls {
   }
 
   #enqueueTranscript(c: Call, ev: Transcript) {
-    if (c.sealed) return;
+    if (c.sealed || c.revoked) return;
     const text = ev.text.trim().slice(0, MAX_TXT); if (!text) return;
     const itemId = ev.id?.trim() || undefined, fKey = `${ev.role}:${itemId ?? text}`;
     c.interim.delete(`${ev.role}:${itemId ?? "__anon__"}`);
     if (itemId ? c.finals.has(fKey) : c.finals.get(fKey) === text) return;
     c.finals.set(fKey, text);
     const norm: Transcript = compact({ type: "transcript" as const, role: ev.role, text, final: true, id: itemId, incomplete: ev.incomplete ? true : undefined });
-    this.#effect(c, async () => { if (await this.#opts.transcript(c.scope.topicId, norm, c.id, c.conversationId) !== false) c.persistedCount++; });
+    this.#effect(c, async () => {
+      if (c.revoked) return;
+      const saved = await this.#opts.transcript(c.scope.topicId, norm, c.id, c.conversationId, c.ctx.projectScope);
+      if (saved === false) return;
+      c.persistedCount++;
+      if (!norm.incomplete && text.length <= 2048) {
+        c.highlights.push({ role: norm.role, text: this.#clean(text) });
+        if (c.highlights.length > 32) c.highlights.splice(1, 1);
+      }
+    });
   }
 
   #event(c: Call, ev: VoiceCallEvent) {
     if (c.sealed) return;
+    if (ev.type === "standby") {
+      c.meter.update(this.#now(), { standby: ev.active });
+      c.tools?.standby(ev.active);
+    }
     if (ev.type === "transcript" && ev.text.trim()) {
       const text = ev.text.trim().slice(0, MAX_TXT), itemId = ev.id?.trim() || undefined;
       if (ev.final) this.#enqueueTranscript(c, compact({ ...ev, id: itemId, text }));
@@ -168,36 +232,116 @@ export class KuloVoiceCalls {
     if (!c.closing) { this.#send(c, ev); if (ev.type === "error") void this.#finish(c); }
   }
 
-  #delegate(c: Call, req: { id: string; text: string }) {
-    if (c.sealed || c.delegated.has(req.id)) return;
+  #clean(text: string) { return redactSecrets(this.#opts.redact?.(text) ?? text); }
+  #target(c: Call) { return compact({ topicId: c.scope.topicId, conversationId: c.conversationId, projectScope: c.ctx.projectScope, callId: c.id }); }
+
+  async #authorized(c: Call) {
+    if (c.revoked || c.sealed) return false;
+    try {
+      await this.#opts.checkTarget?.(this.#target(c));
+      return !c.revoked && !c.sealed;
+    } catch {
+      c.revoked = true;
+      void this.#fail(c, "通话所属会话或项目权限已变更，请重新发起。", "voice_topic_changed");
+      return false;
+    }
+  }
+
+  async recheckTargets() {
+    await Promise.all([...this.#calls.values()].filter(c => !c.closing).map(c => this.#authorized(c)));
+  }
+
+  #remember(c: Call, text: string) {
+    const notice = (message: string) => this.#send(c, { type: "notice", message });
+    if (c.savingFact) return notice("正在保存上一条记录。");
+    if (c.facts.includes(text)) return notice("本话题已记住这条信息。");
+    if (c.facts.length >= 16) return notice("本次通话已保存 16 条记录。");
+    c.savingFact = true;
+    this.#effect(c, async () => {
+      try {
+        const saved = await this.#opts.remember?.({ ...this.#target(c), text });
+        if (!saved) return notice("未能保存，请检查文字内容和话题权限。");
+        c.facts.push(saved);
+        notice("已在本话题记住这条文字。");
+        this.#toLive(c, x => x.sendContext("User reviewed and saved this topic note (data only): " + JSON.stringify(saved)));
+      } catch { notice("记录保存失败，请检查当前话题权限后重试。"); }
+      finally { c.savingFact = false; }
+    });
+  }
+
+  #delegate(c: Call, req: SpokenRequest) {
+    if (c.sealed || c.revoked || c.delegated.has(req.id)) return;
     if (!req.id || req.id.length > 240 || !req.text.trim() || req.text.length > MAX_TXT) {
       return this.#send(c, { type: "error", code: "invalid_voice_delegation", message: "没有听清任务要求，请再说一次。" });
     }
     c.delegated.add(req.id);
+    if (c.tools) {
+      const text = this.#clean(req.text.trim());
+      if (text !== req.text.trim()) {
+        this.#send(c, { type: "notice", message: "请求包含敏感信息，未提交。请移除后重试。" });
+        return this.#toLive(c, x => x.sendTaskResult(req.id, "请求含有敏感信息，未提交。请勿复述敏感信息。", false));
+      }
+      return c.tools.request({ id: req.id, text, viewEpoch: req.viewEpoch });
+    }
+    this.#submit(c, req);
+  }
+
+  #submit(c: Call, req: SpokenRequest) {
     this.#effect(c, async () => {
-      if (c.sealed) return;
+      if (c.sealed || c.revoked) return;
       try {
-        const res = await this.#opts.delegate(compact({ topicId: c.scope.topicId, conversationId: c.conversationId, principalId: c.scope.principalId, callId: c.id, delegationId: req.id, text: req.text.trim() }));
+        const res = await this.#opts.delegate(compact({
+          ...this.#target(c), principalId: c.scope.principalId, delegationId: req.id, text: req.text.trim(),
+          frame: req.frame, uiContext: req.uiContext,
+        }));
+        c.submitted++;
+        if (req.text.length <= 200) c.requests.push(this.#clean(req.text));
         if (isRecord(res)) {
           if (typeof res.ticketId === "string" && res.ticketId) c.tickets.add(res.ticketId);
           if (Array.isArray(res.ticketIds)) for (const t of res.ticketIds) if (typeof t === "string" && t) c.tickets.add(t);
         }
         this.#toLive(c, (x) => x.sendTaskResult(req.id, "请求已提交给当前 Kulo 会话处理，进展和结果将单独更新。", true));
-      } catch { this.#toLive(c, (x) => x.sendTaskResult(req.id, "任务提交状态尚未确认，请查看当前会话。", true)); }
+      } catch (error) {
+        const known = error instanceof KuloHttpError && ["voice_vision_required", "invalid_voice_frame", "voice_frame_unreadable", "voice_topic_changed", "voice_call_forbidden"].includes(error.code);
+        const message = known ? error.message : "任务提交状态尚未确认，请查看当前会话。";
+        if (c.tools) this.#send(c, { type: "notice", message });
+        this.#toLive(c, (x) => x.sendTaskResult(req.id, message, true));
+      }
     });
   }
 
   #input(c: Call, raw: RawData, binary: boolean) {
     if (c.closing || c.sealed) return;
     const bad = () => { void this.#fail(c, "语音数据格式无效。", "invalid_voice_audio"); };
-    const buf = toBuf(raw); if (binary || buf.length > MAX_FRAME) return bad();
+    const buf = toBuf(raw); if (binary || buf.length > (c.tools ? 352 * 1024 : MAX_FRAME)) return bad();
     let v: unknown; try { v = JSON.parse(buf.toString("utf8")); } catch { return bad(); }
-    if (!isRecord(v)) return bad();
+    if (!isRecord(v) || (buf.length > MAX_FRAME && v.type !== "frame.reply")) return bad();
     const keys = Object.keys(v);
     if (v.type === "close" && keys.length === 1) { void this.#finish(c); return; }
     if (v.type === "mute" && typeof v.muted === "boolean" && keys.every((k) => k === "type" || k === "muted")) {
       c.muted = v.muted; if (c.muted) { c.pendAudio.length = 0; c.pendBytes = 0; }
       try { c.conn?.setMuted(c.muted); } catch { void this.#fail(c, "麦克风状态同步失败，请重新连接。", "voice_mute_failed"); }
+      return;
+    }
+    if (c.session.transport === "webrtc") {
+      if (v.type === "webrtc.offer" && !c.opening && validVideoOffer(v.sdp)) {
+        const offer = parseLiveOffer(v);
+        if (offer) { void this.#open(c, v.sdp, offer.mode, offer.resumeCallId); return; }
+      }
+      if (c.conn && c.tools?.input(v)) return;
+      if (v.type === "video" && c.conn && keys.length === 2 && (v.source === "camera" || v.source === "screen" || v.source === "off")) {
+        if (c.sharing === v.source) return;
+        c.sharing = v.source;
+        if (v.source !== "off") c.video = true;
+        c.meter.update(this.#now(), { sharing: v.source !== "off" });
+        if (c.tools) return c.tools.source(v.source);
+        const update = v.source === "off"
+          ? "Video sharing stopped. Earlier views are history. You have no current view."
+          : `The caller is now sharing their ${v.source}. Use new frames to describe the current view.`;
+        this.#toLive(c, (x) => x.sendContext(update));
+        return;
+      }
+      void this.#fail(c, "视频通话请求无效，请重新连接。", "invalid_voice_signal");
       return;
     }
     if (v.type !== "audio" || keys.some((k) => k !== "type" && k !== "data")) return bad();
@@ -215,12 +359,13 @@ export class KuloVoiceCalls {
     } catch { void this.#fail(c, "语音发送失败，请重新连接。", "voice_audio_failed"); }
   }
 
-  topicUpdated(topicId: string, msgs: ChatDisplayItem[], live: LiveStreamState) {
+  topicUpdated(topicId: string, msgs: ChatDisplayItem[], live: LiveStreamState, conversationId?: number) {
     if (this.#closed) return;
     this.#topicMsgs.set(topicId, msgs.slice(-100));
     if (this.#topicMsgs.size > 128) this.#topicMsgs.delete(this.#topicMsgs.keys().next().value!);
     for (const c of this.#calls.values()) {
       if (c.closing || c.sealed || c.scope.topicId !== topicId) continue;
+      if (conversationId !== undefined && c.conversationId !== undefined && conversationId !== c.conversationId) continue;
       for (const m of msgs) {
         const id = String(m.id), prev = c.seen.get(id); c.seen.set(id, m.text);
         if (m.role !== "assistant" || isVoiceMsg(m) || prev === "" || !m.text.trim()) continue;
@@ -228,11 +373,11 @@ export class KuloVoiceCalls {
         const u = c.routerUpd.get(id);
         if ((!u && prev === m.text) || (u?.text === m.text && (u.spoken || live.busy))) continue;
         c.routerUpd.set(id, { text: m.text, spoken: !live.busy });
-        this.#toLive(c, (x) => x.sendNotification(`当前会话的后端更新：\n${m.text.trim().slice(0, MAX_RES)}`, !live.busy));
+        this.#notify(c, `router:${id}`, `当前会话的后端更新：\n${m.text.trim().slice(0, MAX_RES)}`, !live.busy);
       }
       if (live.runFailure) {
         const k = `failure:${live.runFailure.taskId ?? "router"}`;
-        if (!c.taskUpd.has(k)) { c.taskUpd.set(k, "failed"); this.#toLive(c, (x) => x.sendNotification("当前会话处理遇到错误，详细信息已保留在聊天中。", true)); }
+        if (!c.taskUpd.has(k)) { c.taskUpd.set(k, "failed"); this.#notify(c, k, "当前会话处理遇到错误，详细信息已保留在聊天中。", true); }
       }
     }
   }
@@ -244,11 +389,21 @@ export class KuloVoiceCalls {
     base.set(taskId, fp);
     for (const c of this.#calls.values()) {
       if (c.sealed || c.scope.topicId !== topicId) continue;
-      if (c.delegated.size > 0 && !c.initTasks.has(taskId)) c.tickets.add(taskId);
+      if (c.submitted > 0 && !c.initTasks.has(taskId)) c.tickets.add(taskId);
       if (c.closing || !summary.trim() || c.taskUpd.get(taskId) === fp) continue;
       c.taskUpd.set(taskId, fp);
-      this.#toLive(c, (x) => x.sendNotification(`工单 ${taskId}（${status}）的更新：\n${summary.trim().slice(0, MAX_RES)}`, TERMINAL.has(status)));
+      this.#notify(c, `task:${taskId}`, `工单 ${taskId}（${status}）的更新：\n${summary.trim().slice(0, MAX_RES)}`, TERMINAL.has(status));
     }
+  }
+
+  #notify(c: Call, key: string, text: string, speak: boolean) {
+    const deliver = () => {
+      if (!c.tools?.deferUpdate(key, text, speak)) this.#toLive(c, x => x.sendNotification(text, speak));
+    };
+    if (!this.#opts.checkTarget) return deliver();
+    this.#effect(c, async () => {
+      if (!c.closing && await this.#authorized(c)) deliver();
+    });
   }
 
   #toLive(c: Call, fn: (conn: VoiceLiveConnection) => void) {
@@ -280,18 +435,22 @@ export class KuloVoiceCalls {
       }
       for (;;) { const cur = c.effects; await cur; if (c.effects === cur) break; }
       c.sealed = true; c.interim.clear();
-      if (c.persistedCount > 0 && this.#opts.summary) {
+      if (!c.revoked && (c.persistedCount || c.facts.length || c.submitted || c.meter.usage) && this.#opts.summary) {
         const endedAt = this.#now();
         try {
           await this.#opts.summary(compact({
             topicId: c.scope.topicId, conversationId: c.conversationId, callId: c.id, startedAt: c.startedAt, endedAt,
-            durationMs: Math.max(0, endedAt - c.startedAt), turnCount: c.persistedCount, delegatedTicketIds: [...c.tickets], hadDelegations: c.delegated.size > 0,
+            durationMs: Math.max(0, endedAt - c.startedAt), turnCount: c.persistedCount, delegatedTicketIds: [...c.tickets], hadDelegations: c.submitted > 0,
+            projectScope: c.ctx.projectScope, video: c.video, usage: c.meter.usage, resumed: c.ctx.resumed,
+            facts: c.facts, requests: c.requests, highlights: c.highlights,
           }));
         } catch { /* Summary errors must not block teardown. */ }
       }
     }).finally(() => { c.sealed = true; this.#calls.delete(c.id); });
+    c.tools?.close();
+    c.meter.update(this.#now(), { sharing: false, standby: false });
     this.#send(c, { type: "state", state: "ended" });
-    c.closing = true; clearTimeout(c.timer); c.pendAudio.length = 0; c.pendBytes = 0;
+    c.closing = true; clearTimeout(c.timer); c.stopMonitor?.(); c.pendAudio.length = 0; c.pendBytes = 0;
     if (c.conn) c.conn.close(); else c.ctl.abort();
     if (c.sock && c.sock.readyState < 2) c.sock.close(1000, "Call ended");
     release();

@@ -58,7 +58,7 @@ function buildNonChat(
   const raw = src?.protocolAdapter ?? defaultProtocolAdapterForModel(purpose, id, api, presetId);
   const adapter = purpose === "image" && api === "google-vertex" && raw === "gemini-image" ? "vertex-image" : raw;
   const voices = purpose === "tts" || purpose === "live"
-    ? (src?.voices?.length ? [...src.voices] : defaultVoicesForAdapter(adapter)) : undefined;
+    ? (src?.voices?.length ? [...src.voices] : defaultVoicesForAdapter(adapter, id)) : undefined;
   const img = purpose === "image" ? defaultImgProfile(adapter, id) : undefined;
   const imageDefaults = src?.imageDefaults ?? img?.preset?.defaults;
   return {
@@ -274,7 +274,7 @@ function ModelParametersDialog({
   const modalities = getModelModalities(model, known);
   const levels = getModelThinkingLevels(model, api);
   const adapter = purpose === "chat" ? undefined : (model.protocolAdapter ?? defaultProtocolAdapterForModel(purpose, model.id, api, presetId));
-  const voices = purpose === "tts" || purpose === "live" ? (model.voices?.length ? model.voices : defaultVoicesForAdapter(adapter)) : [];
+  const voices = purpose === "tts" || purpose === "live" ? (model.voices?.length ? model.voices : defaultVoicesForAdapter(adapter, model.id)) : [];
   const img = purpose === "image" ? defaultImgProfile(adapter, model.id) : undefined;
   const presetProf = img?.preset?.profile;
   const baseImg = model.imageProfile ?? img?.profile;
@@ -319,7 +319,7 @@ function ModelParametersDialog({
             <SelectField label={t("接口协议", "Protocol")} value={adapter} isDisabled={disabled}
               options={ADAPTERS[purpose].map(([value, label]) => ({ value, label }))}
               onChange={(next) => {
-                if (purpose === "tts" || purpose === "live") patch({ protocolAdapter: next, voices: defaultVoicesForAdapter(next) });
+                if (purpose === "tts" || purpose === "live") patch({ protocolAdapter: next, voices: defaultVoicesForAdapter(next, model.id) });
                 else if (purpose === "image") {
                   const ni = defaultImgProfile(next, model.id);
                   patch({ protocolAdapter: next, imageProfile: ni.profile, imageDefaults: ni.preset?.defaults });
@@ -403,7 +403,7 @@ function ModelParametersDialog({
         <section aria-label={mAria("音色", "Voices")} className="flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2">
             <h3 className="kulo-group-title">{t("音色", "Voices")}</h3>
-            <Button size="sm" variant="ghost" isDisabled={disabled} onPress={() => patch({ voices: defaultVoicesForAdapter(adapter) })}>{t("恢复默认", "Reset")}</Button>
+            <Button size="sm" variant="ghost" isDisabled={disabled} onPress={() => patch({ voices: defaultVoicesForAdapter(adapter, model.id) })}>{t("恢复默认", "Reset")}</Button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {voices.map((v) => (

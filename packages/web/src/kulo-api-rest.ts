@@ -174,15 +174,17 @@ async function uploadFile(
   opts: {
     signal?: AbortSignal; onProgress?: (loaded: number, total: number) => void;
     presentation?: "voice"; recordedDuration?: number; idempotencyKey?: string;
+    checkTarget?: () => void | { projectId: string; topicId?: string };
   } = {},
 ): Promise<P.ChatAttachment> {
   const { signal, onProgress, presentation, recordedDuration, idempotencyKey } = opts;
   await ensureMediaSession();
   if (signal?.aborted) throw abortErr();
+  const target = opts.checkTarget?.();
   const name = (overrideName || file.name || "attachment").trim() || "attachment";
   return new Promise<P.ChatAttachment>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `/api/uploads${qs({ name, presentation, recordedDuration })}`);
+    xhr.open("POST", `/api/uploads${qs({ name, presentation, recordedDuration, projectId: target?.projectId, topicId: target?.topicId })}`);
     const tok = getAuthTokenFromUrl();
     const hdrs: [string, string | undefined][] = [
       ["Accept", "application/json"], ["Content-Type", file.type || "application/octet-stream"],
@@ -310,7 +312,7 @@ export const kuloRest = {
     rest.get<P.ProjectDirectoryListing>(`${API.prj}/directories${qs({ deviceId, path: path || undefined })}`, { signal }),
   createTopic: (title?: string, projectId?: string, opts?: { draft?: boolean }) =>
     rest.post<TopS>(API.top, { ...(title ? { title } : {}), ...(projectId ? { projectId } : {}), ...(opts?.draft !== undefined ? { draft: opts.draft } : {}) }),
-  patchTopic: idB<{ title?: string; pinned?: boolean; archived?: boolean; targetDeviceId?: string | null }, TopS>(API.top, "", "patch"),
+  patchTopic: idB<{ title?: string; pinned?: boolean; archived?: boolean; targetDeviceId?: string | null } | P.TopicAssistantChange, TopS>(API.top, "", "patch"),
   deleteTopic: delStop<{ deleted: string; topics: TopS[] }>(API.top),
   retryTopic: idR<{ retried: boolean }>(API.top, "/retry"),
   compactTopic: idR<P.TopicCompactResult>(API.top, "/compact"),
@@ -335,12 +337,13 @@ export const kuloRest = {
     rest.post<P.ExternalAgentScanResult>(`${API.ec}/scan`, body, opts),
   getAcpRegistryTemplates: (opts?: { refresh?: boolean; signal?: AbortSignal }) =>
     rest.get<{ templates: P.AcpRegistryTemplate[]; fetchedAt: number }>(`${API.ec}/acp-registry${opts?.refresh ? "?refresh=1" : ""}`, opts),
-  connectExternalAgent: pB<P.ExternalAgentQuickConnectRequest & { clientId: string }, P.ExternalAgentQuickConnectResult>(`${API.ec}/connect`),
+  connectExternalAgent: (body: P.ExternalAgentQuickConnectRequest & { clientId: string }, opts?: SigOpt) =>
+    rest.post<P.ExternalAgentQuickConnectResult>(`${API.ec}/connect`, body, opts),
   refreshExternalClient: idR<{ settings: SetV; client: P.ExternalClientConnection }>(API.ec, "/refresh"),
   verifyExternalClient: idOpt<{ commandId?: string; expectedRevision?: number }, P.ExternalAgentVerifyClientResult>(API.ec, "/verify"),
   removeExternalClient: (id: string, expectedRevision?: number) => rest.del<{ settings: SetV }>(`${API.ec}/${enc(id)}${qs({ expectedRevision })}`),
-  saveSettingsBlock: (block: P.SettingsBlockName, expectedRevision: number, value: unknown) =>
-    syncSet(rest.post<SetRes>(`${API.set}/${block}`, { expectedRevision, value }).then((r) => {
+  saveSettingsBlock: (block: P.SettingsBlockName, expectedRevision: number, value: unknown, opts?: SigOpt) =>
+    syncSet(rest.post<SetRes>(`${API.set}/${block}`, { expectedRevision, value }, opts).then((r) => {
       if (block === "model" && value !== null && typeof value === "object" && ("apiKey" in value || "clearApiKey" in value)) providerCatalog.invalidate();
       return r;
     })),

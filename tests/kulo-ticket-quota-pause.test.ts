@@ -1501,9 +1501,9 @@ describe("Durable Project Worker Scheduling", () => {
           return (relays.push(txt), textTurn(q));
         return textTurn("done");
       },
-      seed: (s, _r,
+      seed: (s, rId,
         [wId]) => ((s.conversationToTicket[String(wId)] = "T1"), [{ t: tkt("T1", "/s",
-        { workerConversationId: wId }) }]),});
+        { workerConversationId: wId, originConversationId: rId, originTopicId: "root" }) }]),});
     await m2.waitDone();
     await m2.root.waitForIdle(ctx);
     const s2 = await m2.snap();
@@ -1667,7 +1667,8 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     const otherT = await f.hub.createTopic("other");
     await rej(f.hub.dispatchTicket({ ...attP, originConversationId: otherT.conversationId }),
       { code: "dispatch_command_conflict" });
-    const attC = await f.hub.dispatchTicket({ ...attP, attachmentIds: [oth.id] });
+    await rej(f.hub.dispatchTicket({ ...attP, attachmentIds: [oth.id] }), { code: "dispatch_command_conflict" });
+    const attC = await f.hub.dispatchTicket(attP);
     const attW = (await f.snap()).tickets[attC.id]!.workerConversationId;
     eq(f.hub.uploads.getUpload(inp.id)?.record.referenceScopes,
       expect.arrayContaining([`conversation:${attW}`, `ticket:${attC.id}`]));

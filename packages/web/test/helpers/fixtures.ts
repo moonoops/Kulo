@@ -6,7 +6,6 @@ import type {
   RolePreset, SkillRecord, TicketCardView, TopicSummary,
 } from "@kulo/protocol";
 import type { SettingsAssistantControls } from "../../src/features/settings/use-settings-assistant";
-import type { PersonalityControls } from "../../src/features/settings/personality-controls";
 
 type B = KuloSettingsView["blocks"];
 export interface MakeSettingsOverrides {
@@ -159,22 +158,6 @@ export function mockFetchRoutes(
   }));
   return calls;
 }
-
-export const makePersonalityControls = (o: Partial<PersonalityControls> = {}): PersonalityControls => {
-  const ok = async () => true;
-  return {
-    snapshot: {
-      revision: 2, settings: { relationshipUpdate: { enabled: true, intervalDays: 1 }, recentWorkEnabled: true },
-      relationshipStatus: { lastCheckedAt: 1, lastUpdatedAt: 1, nextRunAt: 2, lastResult: "unchanged" },
-      identityProposal: null,
-    },
-    schedule: { enabled: true, intervalDays: 1 }, setSchedule: noop, loading: false, error: undefined,
-    conflict: false, saving: false, savingField: null, dirty: false, recent: null, recentLoading: false,
-    recentError: undefined, refresh: asyncNoop, loadRecent: asyncNoop, saveSchedule: ok,
-    setRelationshipEnabled: ok, setRecentEnabled: ok, retryRelationship: ok, retryRecent: ok,
-    dismissProposal: asyncNoop, discard: noop, reload: asyncNoop, ...o,
-  };
-};
 
 export const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 export const is = (a: unknown, b: unknown) => expect(a).toBe(b);

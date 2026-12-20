@@ -1,0 +1,155 @@
+import type { Tx } from "@earendil-works/pi-durable";
+import type * as P from "@kulo/protocol";
+import { canonicalFingerprint } from "./capability-helpers.js";
+import { KuloProjectsDoc, ProjectError, type KuloProjectsState } from "./projects.js";
+import { matchesWorkerRelayRun, workerRelayKey } from "./scheduler-relay.js";
+import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
+import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
+import { cloneDurable, ticketResultDelivery } from "./ticket-card-view.js";
+import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
+
+type Ticket = Readonly<P.TicketRecord>;
+export interface TicketReviewScope {
+  state: Readonly<KuloDurableState>;
+  projects?: Readonly<KuloProjectsState>;
+  settings?: Readonly<SettingsAssistantState>;
+}
+
+export async function ticketReviewScope(tx: Pick<Tx, "doc">): Promise<TicketReviewScope> {
+  const [state, projects, settings] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(KuloProjectsDoc), tx.doc(SettingsAssistantDoc)]);
+  return { state, projects, settings };
+}
+
+function originStatus({ state: st, settings }: TicketReviewScope, t: Ticket): "active" | "archived" | "missing" {
+  const cid = t.originConversationId;
+  const mapped = cid === undefined ? undefined : st.conversationToTopic?.[String(cid)];
+  const topicId = t.originTopicId ?? mapped;
+  if (cid !== undefined && (!Number.isSafeInteger(cid) || cid < 1 || st.conversationToTicket[String(cid)] || st.conversationToSubagent?.[String(cid)])) return "missing";
+  const sid = parseSettingsTopicConversationId(topicId);
+  if (sid !== null) {
+    if (mapped || (cid !== undefined && sid !== cid) || !isActiveSettingsConversation(sid, settings)) return "missing";
+    return settings?.archivedConversationIds?.includes(sid) ? "archived" : "active";
+  }
+  // No receipt and no recorded source is possible on historical, manually-created tasks.
+  if (!topicId && cid === undefined) return t.finalRelay ? "missing" : "active";
+  const topic = topicId && st.topics?.[topicId];
+  if (!topic) return !mapped && (!topicId || topicId === "root") && !Object.keys(st.topics ?? {}).length
+    && isActiveRootConversation(cid, st) ? "active" : "missing";
+  if (topic.deletedAt !== undefined || topic.id !== topicId || (cid !== undefined && (mapped !== topic.id || topic.conversationId !== cid))
+    || (topic.projectId && topic.projectId !== t.projectId)
+    || (t.originProjectId !== undefined && t.originProjectId !== (topic.projectId ?? null))) return "missing";
+  return topic.archived || topic.archivedFromRoot ? "archived" : "active";
+}
+
+// The key only pins the result that was selected. Access always comes from the live Hub
+// principal and current scope, and never from possession of the key itself.
+export function ticketResultReview(scope: TicketReviewScope, t: Ticket): P.TicketResultReview | undefined {
+  // Removing an already completed one-time schedule only removes the trigger.
+  const completedOnce = t.status === "ready" && !t.schedule?.repeatEverySeconds && t.finalRelay?.state !== "withheld";
+  if (t.status === "stopped" || (t.schedule?.deletedAt !== undefined && !completedOnce)) return { state: "stopped" };
+  const source = originStatus(scope, t);
+  const deny = { state: "unavailable" } as const;
+  if (source === "missing" || !matchesWorkerProjectGrant(scope.projects, t)) return deny;
+  const receipt = t.finalRelay;
+  if (!receipt) return;
+  // A fresh run clears its prior receipt. Only the timer spawned after applying
+  // a recurring result can own a different task id while retaining that result.
+  const repeatTimer = t.schedule?.repeatEverySeconds && t.status === "waiting" && t.waiting?.reason === "time"
+    && t.schedule.nextRunAt != null && t.schedule.nextRunAt === t.waiting.until;
+  if (receipt.runEpoch !== t.runEpoch || !t.latestReport || !t.originConversationId
+    || (t.activeTaskId !== undefined && t.activeTaskId !== receipt.taskId && !repeatTimer)) return deny;
+  const worker = scope.state.conversationToTicket[String(t.workerConversationId)];
+  if (worker && worker !== t.id) return deny;
+  const topic = t.originTopicId && scope.state.topics?.[t.originTopicId];
+  // Archiving the root re-labels its tickets while retaining the original conversation id.
+  // Only that explicit archive can prove the old receipt against the previous topic id.
+  const fingerprint = receipt.viewKey ?? receipt.key;
+  if (workerRelayKey(t) !== fingerprint && !(topic && topic.archivedFromRoot
+    && workerRelayKey({ ...t, originTopicId: "root" }) === fingerprint)) return deny;
+  if (receipt.state === "pending") return;
+  if ((receipt.state === "inline") !== (t.deliveryClaim === "claimed_inline") || t.deliveryClaim === "inline_waiting") return deny;
+  if (receipt.state !== "withheld" && source !== "archived") return;
+  if (t.status === "closed" && receipt.state === "withheld") return { state: "stopped" };
+  const key = canonicalFingerprint({ ticket: t.id, receipt: receipt.key, task: receipt.taskId, state: receipt.state, source: t.originTopicId });
+  return { state: receipt.state !== "withheld" || receipt.readKey === key ? "read" : "unread", key };
+}
+
+export const pendingTicketResult = (t: Ticket) => ticketResultDelivery(t) === "pending";
+
+export async function assertTicketOperationInTx(
+  tx: Pick<Tx, "doc">, expected: Ticket | string, originConversationId?: number,
+) {
+  const scope = await ticketReviewScope(tx);
+  const t = scope.state.tickets[typeof expected === "string" ? expected : expected.id];
+  if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
+  if (t.status === "stopped" || t.schedule?.deletedAt !== undefined) throw new ProjectError(409, "ticket_stopped", "任务已停止。");
+  if ((typeof expected !== "string" && (!matchesWorkerRelayRun(t, expected) || expected.finalRelay?.key !== t.finalRelay?.key))
+    || (originConversationId !== undefined && t.originConversationId !== originConversationId)
+    || originStatus(scope, t) !== "active" || ticketResultReview(scope, t) || pendingTicketResult(t)) {
+    throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
+  }
+}
+
+export function canReadTicketFiles(scope: TicketReviewScope, t: Ticket, personal: boolean): boolean {
+  const review = ticketResultReview(scope, t);
+  return !pendingTicketResult(t) && (!review || (personal && review.state === "read"));
+}
+
+/** Returns undefined for ordinary uploads. A conversation scope on a worker result cannot
+ * independently override a revoked ticket, including on old /api/uploads/... links. */
+export function canReadTicketUpload(
+  scope: TicketReviewScope, record: { id: string; referenceScopes?: readonly string[]; ownerId?: string; internalOnly?: boolean },
+  personal = true, materializingTicketId?: string,
+): boolean | undefined {
+  let allowed: boolean | undefined;
+  for (const ref of record.referenceScopes ?? []) {
+    if (!ref.startsWith("ticket:")) continue;
+    const t = scope.state.tickets[ref.slice(7)];
+    if (t?.inputAttachmentIds?.includes(record.id)) continue;
+    const result = t?.latestReport;
+    const attached = result?.overflowAsset?.id === record.id || result?.attachments?.some((a) => a.id === record.id);
+    if (!attached && !record.ownerId?.startsWith("agent:")) continue;
+    // Media jobs stage their result for the requesting worker before it can report it.
+    // This narrow exception is only for restoring that worker's live input queue.
+    if (!attached && t && t.id === materializingTicketId && !record.internalOnly && !personal
+      && t.status === "running" && !t.finalRelay && record.ownerId === `agent:${t.workerConversationId}`
+      && scope.state.workerArtifacts?.[t.id]?.some((a) => a.id === record.id)
+      && originStatus(scope, t) === "active" && !ticketResultReview(scope, t) && !pendingTicketResult(t)) continue;
+    if (!t || !attached || pendingTicketResult(t)) return false;
+    const review = ticketResultReview(scope, t);
+    // Ordinary worker drafts still require publication to an authorized conversation.
+    // A reviewed, withheld result has no conversation to publish into.
+    if (review && (!personal || review.state !== "read")) return false;
+    if (t.finalRelay?.state === "withheld" && review?.state === "read" && personal) allowed = true;
+  }
+  return allowed;
+}
+
+export function safeTicketCard(t: Ticket, resultReview?: P.TicketResultReview): P.TicketCardView {
+  return {
+    id: t.id, title: resultReview?.state === "stopped" ? "该任务已停止" : resultReview?.state === "unavailable" ? "访问权限已变更" : "任务结果",
+    role: "", roleLabel: "", status: t.status, envId: "", workspaceDir: "", createdAt: t.createdAt, updatedAt: t.updatedAt,
+    ...(resultReview?.state === "stopped" && { cleanupPending: Boolean(t.cleanupPending), stoppedAt: t.stoppedAt ?? t.updatedAt }),
+    ...(resultReview?.state === "stopped" && t.delegation && { handoff: {
+      stage: t.cleanupPending ? "stopping" as const : "stopped" as const, actions: [], runEpoch: t.runEpoch,
+      reworkCount: 0, evidence: "unverified" as const,
+    } }),
+    ...(resultReview?.state === "stopped" && t.schedule && { schedule: { ...t.schedule, nextRunAt: null } }),
+    ...(resultReview && { resultReview }), ...(ticketResultDelivery(t) && { resultDelivery: ticketResultDelivery(t) }),
+  };
+}
+
+export type TicketDetail = Omit<Extract<P.HubToClientMessage, { type: "hub.ticket_detail" }>, "type">;
+export function safeTicketDetail(t: Ticket, resultReview?: P.TicketResultReview, reveal = false): TicketDetail {
+  const { id, title, role, status, envId, workspaceDir, createdAt, updatedAt, schedule, handoff, cleanupPending } = safeTicketCard(t, resultReview);
+  return {
+    ticket: {
+      id, title, role, status, envId, workspaceDir, createdAt, updatedAt, commandId: "", goal: "", scope: "",
+      runEpoch: t.runEpoch, workerConversationId: 0,
+      ...(schedule && { schedule }), ...(handoff && { handoff, cleanupPending }),
+      ...(reveal && t.latestReport && { latestReport: cloneDurable(t.latestReport) }),
+    },
+    ...(resultReview && { resultReview }),
+    transcript: [], live: { busy: false, activeTools: [], queuedCount: 0 },
+  };
+}

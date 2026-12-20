@@ -4,6 +4,7 @@ import * as P from "@kulo/protocol";
 import { AgentRoutingError, assertAgentDefaultScopes, normalizeAgentDispatchPolicy } from "./agent-routing.js";
 import { DEFAULT_COMPACTION_CONFIG, parseThinking } from "./config.js";
 import { asRecord, compact, isRecord } from "./core/validation.js";
+import { invalidateClientVerification, sameClientBinding } from "./external-client-evidence.js";
 import * as PC from "./provider-connections.js";
 
 export const VALID_THINKING_KEYS = PC.THINKING_MAP_KEYS;
@@ -25,7 +26,7 @@ const EXT_BINDING_KEYS = new Set([
   "kind", "envId", "executable", "acpArgs", "agentRef", "cdpUrl", "experimental", "version", "verifiedAt", "capabilities",
 ]);
 const CAP_BOOL_KEYS = ["resume", "cancel", "models", "permissions", "collaboration"] as const;
-const CAP_ALL_KEYS = new Set<string>([...CAP_BOOL_KEYS, "terminalEvidence"]);
+const CAP_ALL_KEYS = new Set<string>([...CAP_BOOL_KEYS, "terminalEvidence", "mainBrain"]);
 const LEGACY_IDS = new Set(["architect", "engineer", "writer", "scout", "coder", "checker", "designer", "reviewer", "explorer"]);
 const LEGACY_MAP: Readonly<Record<string, string>> = { coder: "engineer", checker: "reviewer", scout: "explorer" };
 const GOOGLE_XHIGH_RE = /^gemini-4-(?:neon|hydrogen)(?:$|[-@])/i;
@@ -68,9 +69,7 @@ export function normalizeCompactionConfig(raw: unknown, fb = DEFAULT_COMPACTION_
   };
 }
 
-export const MAIN_BRAIN_KINDS: ReadonlySet<P.ExternalAgentKind> = new Set([
-  "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp",
-]);
+export const MAIN_BRAIN_KINDS: ReadonlySet<P.ExternalAgentKind> = new Set(P.MAIN_BRAIN_SUPPORTED_KINDS);
 const MAIN_BRAIN_POSTURES = new Set<P.MainBrainPosture>(["isolated_brain", "federated_os"]);
 
 function resolveMainBrainKind(rawProvider: unknown): P.ExternalAgentKind | undefined {
@@ -88,11 +87,16 @@ export function parseMainBrainConfig(
   if (raw == null) return undefined;
   const r = asRecord(raw);
   if (!r) err("主对话模型配置无效。");
-  if (Object.keys(r).some((k) => k !== "provider" && k !== "modelId" && k !== "thinkingLevel" && k !== "posture" && k !== "postureExplicit")) {
+  if (Object.keys(r).some((k) => k !== "provider" && k !== "clientId" && k !== "modelId" && k !== "thinkingLevel" && k !== "posture" && k !== "postureExplicit")) {
     err("主对话模型配置包含无效字段。");
   }
   const kind = resolveMainBrainKind(r.provider);
   if (!kind) err("不支持的主对话模型供应商。");
+  const clientId = r.clientId;
+  if (kind === "codex" && !clientId) err("请选择已验证可对话的 Codex 设备。");
+  if (clientId !== undefined && (typeof clientId !== "string" || !/^[A-Za-z0-9._:-]{1,180}$/.test(clientId))) {
+    err("所选 AI 连接无效，请重新选择。");
+  }
   const modelId = PC.checkPublicText(r.modelId, 200);
   if (!modelId) err("请填写有效的主对话模型 ID。");
   let thinkingLevel: P.ThinkingEffort = "medium";
@@ -115,9 +119,10 @@ export function parseMainBrainConfig(
   } else if (r.postureExplicit === true) {
     err("主对话模型的运行姿态无效。");
   }
-  return postureExplicit
-    ? { provider: P.mainBrainProviderId(kind), modelId, thinkingLevel, posture, postureExplicit: true }
-    : { provider: P.mainBrainProviderId(kind), modelId, thinkingLevel, posture };
+  return compact({
+    provider: P.mainBrainProviderId(kind), modelId, thinkingLevel, posture,
+    clientId, postureExplicit: postureExplicit ? true as const : undefined,
+  });
 }
 
 export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined, clientsMap?: Readonly<Record<string, P.ExternalClientConnection>>) {
@@ -125,7 +130,13 @@ export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined
   const parsed = parseMainBrainConfig(mainBrain)!;
   const kind = P.parseMainBrainProviderId(parsed.provider)!;
   const label = P.EXTERNAL_CLIENT_KIND_LABELS[kind] ?? kind;
-  const clients = Object.values(clientsMap ?? {}).filter((c) => c.kind === kind);
+  const clients = Object.values(clientsMap ?? {}).filter((c) => c.kind === kind && (!parsed.clientId || parsed.clientId === c.id));
+  if (parsed.clientId) {
+    const selected = clients[0];
+    if (clients.length !== 1 || !selected || clientsMap?.[parsed.clientId] !== selected || !P.verifiedChatModel(selected, parsed)) {
+      err("所选设备上的 AI 或型号尚未验证，请重新连接。");
+    }
+  }
   if (!clients.length) err(`请先在「智能体 → 第三方 Agent」连接 ${label} 客户端。`);
   if (!clients.some((c) => (c.models?.length ?? 0) > 0)) return;
   const matched = clients.flatMap((c) => { const m = (c.models ?? []).find((i) => i.id === parsed.modelId); return m ? [{ c, m }] : []; });
@@ -282,14 +293,27 @@ export function syncExternalClientsInSettings(
   for (const [id, patch] of Object.entries(clientPatches ?? {})) {
     if (ex[id]) ex[id] = stripBundledClaude({ ...ex[id]!, ...PC.clonePlain(patch), id: ex[id]!.id, kind: ex[id]!.kind, envId: ex[id]!.envId });
   }
+  for (const c of Object.values(ex)) {
+    if (c.kind !== "codex") delete c.accountRef;
+    else if (c.accountRef !== undefined && (!P.isExternalAccountRef(c.accountRef) || !c.version?.trim())) {
+      invalidateClientVerification(c, doc.roles);
+    }
+  }
   for (const r of Object.values(doc.roles)) {
     if (!r.external) continue;
     stripBundledClaude(r.external);
     const cid = r.externalClientId?.trim() || P.externalClientConnectionId(r.external);
     const prior = ex[cid];
     const supplied = clientModels?.[cid];
+    // A role only carries the launch binding. It cannot supply or transfer account evidence.
+    if (prior?.accountRef && (!sameClientBinding(prior, r.external)
+      || prior.version !== r.external.version || prior.verifiedAt !== r.external.verifiedAt)) {
+      invalidateClientVerification(prior, doc.roles);
+    }
     ex[cid] = compact({
       id: cid, kind: r.external.kind, envId: r.external.envId,
+      accountRef: prior?.accountRef,
+      capabilityHints: prior && sameClientBinding(prior, r.external) && prior.version === r.external.version ? prior.capabilityHints : undefined,
       label: prior?.label ?? (r.external.kind === "acp" ? r.label : undefined),
       ...bindingFields(r.external), models: supplied ? PC.clonePlain(supplied) : (prior?.models ?? []),
       updatedAt: clientPatches?.[cid]?.updatedAt ?? (supplied ? Date.now() : prior?.updatedAt ?? Date.now()),
@@ -327,6 +351,7 @@ function validateExternalBinding(raw: P.ExternalAgentBinding): P.ExternalAgentBi
   if (ext.capabilities !== undefined) {
     const c = ext.capabilities;
     if (!isRecord(c) || Object.keys(c).some((k) => !CAP_ALL_KEYS.has(k))
+      || (c.mainBrain !== undefined && typeof c.mainBrain !== "boolean")
       || CAP_BOOL_KEYS.some((k) => typeof c[k] !== "boolean") || !["native", "observed", "none"].includes(c.terminalEvidence)) {
       err("外部智能体能力声明无效。");
     }
@@ -350,6 +375,7 @@ export function applyRolesBlockUpdate(doc: RoleSettingsTarget, val: Record<strin
   for (const [roleId, entry] of Object.entries(val)) {
     const r = asRecord(entry);
     if (!/^[a-z][a-z0-9_-]{0,39}$/.test(roleId) || !r) err(`角色 ID "${roleId}" 格式非法（需小写字母开头，40 字符内）。`);
+    if ("accountRef" in r || (isRecord(r.external) && "accountRef" in r.external)) err("外部客户端账号只能由设备验证。");
     const existing = doc.roles[roleId];
     const explicitCid = typeof r.externalClientId === "string" && r.externalClientId.trim()
       ? r.externalClientId.trim() : r.external ? existing?.externalClientId?.trim() : undefined;
@@ -405,7 +431,11 @@ export function applyRolesBlockUpdate(doc: RoleSettingsTarget, val: Record<strin
   catch (e) { if (e instanceof AgentRoutingError) throw new PC.SettingsUpdateError(e.status, e.message); throw e; }
   const roleValues = Object.values(nextRoles);
   if (!roleValues.length) err("至少需要保留一个 Worker 角色预设。");
-  if (!roleValues.some((r) => r.enabled !== false)) err("至少需要保留一个启用状态的 Worker 角色。");
+  // The sole active worker may have just signed out. Never block revocation
+  // even though ordinary role edits must retain one enabled preset.
+  const revoked = opts.externalAgents && Object.values(opts.upsertClients ?? {}).some((c) =>
+    c.kind === "codex" && !c.verifiedAt && doc.externalClients?.[c.id]?.accountRef);
+  if (!revoked && !roleValues.some((r) => r.enabled !== false)) err("至少需要保留一个启用状态的 Worker 角色。");
   for (const r of roleValues) {
     if (r.external) continue;
     assertConversationModelSelection(doc.model, r.provider, r.modelId || doc.model.defaultModel);

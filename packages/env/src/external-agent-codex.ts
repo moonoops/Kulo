@@ -1,12 +1,78 @@
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import * as P from "@kulo/protocol";
 import { parseCodexRateLimitsSnapshot, quotaStatus, runQuotaProbe } from "./external-agent-quota.js";
 import * as R from "./external-agent-rpc.js";
-import { approvedAgentEnv, attachDriverPipe, createExternalPipeFactory, externalRuntimePaths, headersMap, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
+import { approvedAgentEnv, attachDriverPipe, augmentedNativePath, createExternalPipeFactory, externalRuntimePaths, headersMap, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { prependKuloInstructions, resolveDriverImages } from "./external-agent-validation.js";
+import { buildThreePlaneTurnPrompt } from "./main-brain-turn-context.js";
+import { MAIN_BRAIN_MCP_SERVER_NAME, type MainBrainMcpServer } from "./loopback-mcp-server.js";
+import { writeFileExclusive } from "./host-layout.js";
+import { hasForbiddenPosixPermissions, isOwnerMismatch } from "./platform-fs.js";
 
 const { arr, asObj, asStr, defined, trim } = R;
 const REASONING_EV = new Set(["item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/reasoning/summaryPartAdded"]);
 const EXEC_EV = new Set(["item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta", "turn/plan/updated", "turn/diff/updated"]);
+
+// Only account/read's canonical identity is suitable. Never infer it from an email, plan or API key.
+const isNativeAccountId = (v: unknown): v is string => typeof v === "string" && /^[a-zA-Z0-9_:-]{1,256}$/.test(v);
+function accountReference(ctx: ExternalDriverContext, snapshot: R.RpcValue): string | undefined {
+  const { userId, workspaceRouting } = snapshot;
+  if (!ctx.accountRefDir || asObj(snapshot.account).type !== "chatgpt" || !isNativeAccountId(userId)) return;
+  const workspace = asObj(workspaceRouting).chatgptAccountId;
+  if (workspaceRouting != null && !isNativeAccountId(workspace)) return;
+  try {
+    const dir = fs.lstatSync(ctx.accountRefDir);
+    if (!dir.isDirectory() || isOwnerMismatch(dir) || hasForbiddenPosixPermissions(dir)) return;
+    const name = path.join(ctx.accountRefDir, ".codex-account-key");
+    // Publish complete bytes once, then read the winning key even when two Env instances initialize concurrently.
+    if (!fs.lstatSync(name, { throwIfNoEntry: false })) writeFileExclusive(name, randomBytes(32).toString("hex"));
+    const file = fs.lstatSync(name);
+    if (!file.isFile()) return;
+    const fd = fs.openSync(name, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || file.dev !== st.dev || file.ino !== st.ino || st.size !== 64 || isOwnerMismatch(st) || hasForbiddenPosixPermissions(st)) return;
+      const key = fs.readFileSync(fd, "utf8");
+      if (!/^[0-9a-f]{64}$/.test(key)) return;
+      return createHmac("sha256", Buffer.from(key, "hex")).update(JSON.stringify(["codex", ctx.binding.envId, userId, workspace])).digest("hex");
+    } finally { fs.closeSync(fd); }
+  } catch { return undefined; } // An unreadable keystore disables exact selection without blocking a normal probe.
+}
+
+class ModelVerificationError extends Error {}
+
+async function askCodexQuestions(ctx: ExternalDriverContext, params: R.RpcValue, requestId: string | number) {
+  const raw = arr(params.questions);
+  if (!ctx.clarification || !raw.length || raw.length > 8 ||
+    !(R.V.clean(256)(requestId) || Number.isSafeInteger(requestId))) throw new Error("Codex clarification unavailable");
+  const seen = new Set<string>();
+  const questions = raw.map((item) => {
+    const q = asObj(item);
+    const id = asStr(q.id), header = asStr(q.header), question = asStr(q.question);
+    if (!R.V.clean(160)(id) || R.FORBIDDEN.has(id) || seen.has(id) || q.isSecret === true ||
+      !question.trim() || question.length > 4000 || header.length > 240 ||
+      (q.options != null && !Array.isArray(q.options)) || arr(q.options).length > 40) throw new Error("Unsupported Codex question");
+    seen.add(id);
+    const options = arr(q.options).map((item) => {
+      const opt = asObj(item), label = asStr(opt.label), description = asStr(opt.description);
+      if (!label.trim() || label.length > 240 || description.length > 600) throw new Error("Invalid Codex question option");
+      return { label, description };
+    });
+    return { id, header, question, isOther: q.isOther === true, options };
+  });
+  const request = { id: "input:" + randomUUID(), requestId, questions };
+  const reply = await ctx.clarification(request);
+  if (!reply || !P.validClarificationAnswers(request, reply)) throw new Error("Codex question cancelled or expired");
+  ctx.assertWorkspace?.();
+  return { answers: Object.fromEntries(questions.map((q) => {
+    const a = reply.find((a) => a.questionId === q.id)!;
+    const answers = a.optionIndex === undefined ? [] : [q.options[a.optionIndex]!.label];
+    if (a.text !== undefined) answers.push(a.text);
+    return [q.id, { answers }];
+  })) };
+}
 
 async function initCodexRpc(rpc: R.ExternalAgentRpc, ms?: number): Promise<void> {
   await rpc.call("initialize", { clientInfo: { name: "kulo", version: P.KULO_VERSION }, capabilities: { experimentalApi: true } }, ms);
@@ -18,9 +84,14 @@ function requestsWritePerms(perms: unknown): boolean {
   return (Array.isArray(fsP.write) && fsP.write.length > 0) || (Array.isArray(root.writableRoots) && root.writableRoots.length > 0) ||
     root.write === true || fsP.write === true || Object.keys(fsP).some((k) => /write|modify|delete|create/i.test(k));
 }
-const buildThreadConfig = (servers: ExternalDriverContext["servers"], withGrace: boolean): Record<string, unknown> | undefined =>
+type DispatchServer = MainBrainMcpServer["server"];
+const buildThreadConfig = (servers: ExternalDriverContext["servers"], withGrace: boolean, dispatch?: DispatchServer): Record<string, unknown> | undefined =>
   servers.length ? {
-    ...Object.fromEntries(servers.map((s) => [`mcp_servers.${s.name.replace(/[^A-Za-z0-9_-]/g, "_") || "kulo-task"}`, { enabled: true, url: s.url, http_headers: headersMap(s) }])),
+    ...Object.fromEntries(servers.map((s) => [`mcp_servers.${s.name.replace(/[^A-Za-z0-9_-]/g, "_") || "kulo-task"}`, {
+      enabled: true, url: s.url, http_headers: headersMap(s),
+      // Only the loopback server issued for this turn. Kulo still validates every dispatch at the Hub.
+      ...(s === dispatch ? { tools: { kulo_dispatch: { approval_mode: "approve" } } } : {}),
+    }])),
     ...(withGrace ? { mcp_optional_startup_grace_ms: 10_000 } : {}),
   } : undefined;
 function parseServiceTiers(v: R.RpcValue): P.ExternalAgentServiceTierInfo[] {
@@ -43,13 +114,22 @@ function assertServiceTier(model: R.RpcValue | undefined, tier?: string): void {
 }
 
 export async function connectCodex(
-  ctx: ExternalDriverContext, probe = false,
-): Promise<{ driver: ExternalDriver; models: P.ExternalAgentModelInfo[]; authenticated: boolean | null }> {
-  const { cwd, modelId, thinkingLevel, serviceTier, servers, event, activity, complete } = ctx;
+  ctx: ExternalDriverContext & { dispatchServer?: DispatchServer }, probe = false,
+): Promise<{ driver: ExternalDriver; models: P.ExternalAgentModelInfo[]; authenticated: boolean | null; accountRef?: string }> {
+  const { cwd, modelId, modelRequirement: required, thinkingLevel, serviceTier, servers, event, activity, complete } = ctx;
+  if (required && (probe || required.modelId !== modelId || !P.isExactModelId(modelId) || !P.isExternalAccountRef(required.accountRef))) {
+    throw new ModelVerificationError("Invalid exact Codex model requirement");
+  }
   const isResuming = Boolean(ctx.sessionId);
   const ro = Boolean(ctx.readOnly || ctx.workspaceMode === "read_only");
+  const dispatch = required && ro && ctx.noLocalClient && ctx.warmPosture === "isolated_brain" &&
+    servers.length === 1 && ctx.dispatchServer?.name === MAIN_BRAIN_MCP_SERVER_NAME &&
+    ctx.dispatchServer === servers[0] && /^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(ctx.dispatchServer.url)
+      ? ctx.dispatchServer : undefined;
+  if (ctx.connectionCheck && isResuming) throw new Error("连接测试不能续接已有会话。");
   const st = {
     sid: ctx.sessionId, turnId: undefined as string | undefined,
+    dispatchDenied: false, dispatchSucceeded: false,
     submitted: false, closed: false, sawDelta: false, cancelReq: false, pendingInt: false, permCancel: false, sawOut: false,
   };
   const flushInt = () => {
@@ -61,6 +141,7 @@ export async function connectCodex(
     ctx.permission(`codex:${R.sha256(key)}`, title, choices);
   const rpc = new R.ExternalAgentRpc({
     request: async (method, p, id) => {
+      if (required && !st.submitted) throw new ModelVerificationError("Codex model verification is pending");
       if (p.threadId && p.threadId !== st.sid) throw new Error("Stale Codex thread");
       if (method === "item/fileChange/requestApproval" && ro) {
         event("state", "Denied file change in read-only mode");
@@ -91,24 +172,13 @@ export async function connectCodex(
         return { permissions: ok ? p.permissions : {}, scope: c === "session" ? "session" : "turn" };
       }
       if (method === "item/tool/requestUserInput") {
-        const answers: Record<string, { answers: string[] }> = {};
-        for (const [qi, rawQ] of arr(p.questions).entries()) {
-          const q = asObj(rawQ);
-          const qId = asStr(q.id) || `q${qi}`;
-          const opts = arr(q.options).map(asObj).filter((o) => typeof o.label === "string" && o.label.length > 0);
-          const ch = opts.length
-            ? opts.map((o, i) => ({ id: String(i), label: asStr(o.description) ? `${asStr(o.label)} — ${asStr(o.description)}` : asStr(o.label) }))
-            : [{ id: "continue", label: "Proceed with best judgment" }, { id: "decline", label: "Cancel" }];
-          const c = await askPerm(`${String(id)}:${qId}`, [asStr(q.header), asStr(q.question)].filter(Boolean).join(": ") || "Codex input", ch);
-          const picked = opts.length ? (Number.isInteger(Number(c)) ? asStr(opts[Number(c)]?.label) : "") : (c === "continue" ? "Proceed with best judgment" : "");
-          if (!picked) st.permCancel = true;
-          answers[qId] = { answers: picked ? [picked] : [] };
-        }
-        return { answers };
+        if (!st.submitted || !st.sid || p.threadId !== st.sid || (p.turnId && st.turnId && p.turnId !== st.turnId)) throw new Error("Stale Codex question");
+        return askCodexQuestions(ctx, p, id);
       }
       throw new Error("Unsupported Codex request");
     },
     notification: (method, p) => {
+      if (required && !st.submitted) return;
       if (p.threadId && p.threadId !== st.sid) return;
       if (method === "item/agentMessage/delta") {
         st.sawDelta = true;
@@ -119,6 +189,13 @@ export async function connectCodex(
       else if (EXEC_EV.has(method)) activity?.("Executing...");
       else if (method === "item/started" || method === "item/completed") {
         const item = asObj(p.item);
+        if (dispatch && method === "item/completed" && item.type === "mcpToolCall" &&
+          item.server === dispatch.name && item.tool === "kulo_dispatch" && (!st.turnId || !p.turnId || p.turnId === st.turnId)) {
+          if (item.status === "completed") st.dispatchSucceeded = true;
+          if (item.status === "failed" && /MCP tool call requires approval/i.test(asStr(asObj(item.error).message))) {
+            st.dispatchDenied = true;
+          }
+        }
         if (item.type !== "agentMessage") {
           st.sawOut = true;
           event("tool", asStr(item.type) || "Tool update");
@@ -140,7 +217,9 @@ export async function connectCodex(
         const turn = asObj(p.turn);
         const status = asStr(turn.status);
         const err = asStr(asObj(turn.error).message) || undefined;
-        if (status === "completed") complete("completed", err);
+        if (status === "completed" && st.dispatchDenied && !st.dispatchSucceeded) {
+          complete("failed", "codex_dispatch_approval_required");
+        } else if (status === "completed") complete("completed", err);
         else if (status === "interrupted") {
           const [outcome, msg] = R.resolveCancelOutcome(
             st.cancelReq, st.permCancel, st.sawOut, err,
@@ -157,7 +236,14 @@ export async function connectCodex(
     },
     failed: (err) => { if (!st.closed && st.submitted) complete("uncertain", err.message); },
   });
-  const pipe = await attachDriverPipe(ctx, ["app-server"], ro, rpc);
+  if (required) {
+    const version = await R.readExternalVersion(ctx.executable, augmentedNativePath(process.env.PATH ?? ""));
+    if (!version || version !== required.version) throw new ModelVerificationError("Codex version changed or unavailable");
+  }
+  const launchArgs = ctx.noLocalClient ? ["app-server", "-c", "mcp_servers={}", "-c", 'sandbox_mode="read-only"'] : ["app-server"];
+  const pipe = await attachDriverPipe(ctx, launchArgs, ro, rpc, required ? (log) => {
+    if (st.submitted) event("error", log);
+  } : undefined);
   const driver: ExternalDriver = {
     cancel: async () => {
       st.cancelReq = true;
@@ -172,10 +258,20 @@ export async function connectCodex(
   };
   try {
     await initCodexRpc(rpc);
-    const [modelRes, account] = probe
-      ? await Promise.all([rpc.call("model/list", {}), rpc.call("account/read", { refreshToken: false }).catch(() => ({}))])
+    const readAccount = () => rpc.call("account/read", { refreshToken: false }).catch(() => ({} as R.RpcValue));
+    const [modelRes, account] = probe || required
+      ? await Promise.all([rpc.call("model/list", {}), readAccount()])
       : [modelId || thinkingLevel || serviceTier ? await rpc.call("model/list", {}) : {}, {}];
+    const accountRef = accountReference(ctx, account);
+    if (required && accountRef !== required.accountRef) throw new ModelVerificationError("Codex account changed or unavailable");
     const catalog = arr(modelRes.data).map(asObj);
+    if (required) {
+      const matches = catalog.filter((v) => v.id === required.modelId || v.model === required.modelId);
+      const record = matches[0];
+      if (matches.length !== 1 || record?.id !== required.modelId || (record.model !== undefined && record.model !== required.modelId)) {
+        throw new ModelVerificationError("Exact model is missing or ambiguous in the Codex catalog");
+      }
+    }
     const models: P.ExternalAgentModelInfo[] = catalog.filter((v) => typeof v.id === "string").map((v) => {
       const efforts = [...new Set(arr(v.supportedReasoningEfforts).map((i) => asStr(asObj(i).reasoningEffort)).filter(Boolean))];
       const tiers = parseServiceTiers(v);
@@ -185,14 +281,18 @@ export async function connectCodex(
         defaultServiceTier: trim(v.defaultServiceTier), isDefault: v.isDefault === true || undefined,
       });
     });
-    const authenticated = probe ? Boolean(approvedAgentEnv("codex").OPENAI_API_KEY || asObj(account).account) : null;
+    const authenticated = probe ? Boolean(asObj(account).account || approvedAgentEnv("codex").OPENAI_API_KEY) : null;
     if (modelId && models.length && !models.some((m) => m.id === modelId)) throw new Error("Selected model is not advertised by Codex");
     if (!probe) {
       const findModel = (id?: unknown) => catalog.find((v) => (v.model ?? v.id) === id) ?? (!modelId ? catalog.find((v) => v.isDefault) : undefined);
       assertServiceTier(findModel(modelId), serviceTier);
-      const openThread = (grace: boolean) => rpc.call(st.sid ? "thread/resume" : "thread/start", defined({
-        threadId: st.sid || undefined, cwd, model: modelId || undefined, serviceTier: serviceTier || undefined, config: buildThreadConfig(servers, grace),
-      }));
+      const openThread = (grace: boolean) => {
+        ctx.assertWorkspace?.();
+        return rpc.call(st.sid ? "thread/resume" : "thread/start", defined({
+          threadId: st.sid || undefined, cwd, model: modelId || undefined, serviceTier: serviceTier || undefined,
+          ephemeral: ctx.connectionCheck || undefined, config: buildThreadConfig(servers, grace, dispatch),
+        }));
+      };
       let thread: R.RpcValue;
       try {
         thread = await openThread(true);
@@ -202,18 +302,30 @@ export async function connectCodex(
         if (servers.length && (code === -32600 || code === -32602 || /failed to load configuration|mcp_optional_startup_grace_ms|invalid params/i.test(msg))) thread = await openThread(false);
         else throw err;
       }
-      const sel = findModel(modelId ?? thread.model);
+      if (ctx.connectionCheck && (asObj(thread.thread).ephemeral !== true || asObj(thread.thread).path != null)) {
+        throw new ModelVerificationError("Codex 未确认临时会话，已停止连接测试。");
+      }
+      const confirmed = required ? asStr(thread.model) : undefined;
+      if (required && confirmed !== required.modelId) throw new ModelVerificationError("Codex did not confirm the exact model");
+      const sel = findModel(confirmed ?? modelId ?? thread.model);
       if (thinkingLevel && (!sel || !arr(sel.supportedReasoningEfforts).some((v) => asObj(v).reasoningEffort === thinkingLevel))) {
         throw new Error("Selected thinking level is not advertised by Codex");
       }
       assertServiceTier(sel, serviceTier);
+      if (required && accountReference(ctx, await readAccount()) !== required.accountRef) {
+        throw new ModelVerificationError("Codex account changed while opening the thread");
+      }
+      ctx.assertWorkspace?.();
       st.sid = asStr(asObj(thread.thread).id);
+      if (required && ctx.sessionId && st.sid !== ctx.sessionId) throw new ModelVerificationError("Codex resumed a different thread");
       if (!st.sid) throw new Error("Codex returned no thread ID");
-      ctx.session(st.sid);
-      const text = isResuming ? ctx.prompt : prependKuloInstructions(ctx.developerInstructions, ctx.prompt);
+      if (!ctx.connectionCheck) ctx.session(st.sid);
+      const text = ctx.threePlaneTurn ? buildThreePlaneTurnPrompt(ctx.threePlaneTurn)
+        : isResuming ? ctx.prompt : prependKuloInstructions(ctx.developerInstructions, ctx.prompt);
       const imgs = resolveDriverImages(ctx, 10 * 1024 * 1024, 40 * 1024 * 1024, false);
+      ctx.observe?.({ version: required?.version, modelId: thread.model, accountRef: required?.accountRef, sentImages: !!imgs.length });
+      ctx.submitted(confirmed);
       st.submitted = true;
-      ctx.submitted();
       const turn = await rpc.call("turn/start", defined({
         threadId: st.sid, cwd,
         input: [{ type: "text", text, text_elements: [] }, ...imgs.map((i) => ({ type: "localImage", path: i.path }))],
@@ -223,9 +335,10 @@ export async function connectCodex(
       st.turnId = asStr(asObj(turn.turn).id) || st.turnId;
       flushInt();
     }
-    return { driver, models, authenticated };
+    return defined({ driver, models, authenticated, accountRef: probe ? accountRef : undefined });
   } catch (err) {
     driver.close();
+    if (required && !st.submitted && !(err instanceof ModelVerificationError)) throw new ModelVerificationError("Codex exact model verification failed before submission");
     throw err;
   }
 }

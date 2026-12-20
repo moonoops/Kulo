@@ -15,7 +15,7 @@ import { ExternalAgentConnectModal } from "./external-agent-connect-card";
 import { ActionMenu, ExpandableRow } from "./model-selection-fields";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
-import { externalClientFlags, externalClientStatusLabel, formatExternalClientTarget, roleExternalClientId } from "./worker-role-settings";
+import { externalClientFlags, externalClientStatusLabel, externalClientTargets, roleExternalClientId } from "./worker-role-settings";
 
 export { externalClientDisplayName };
 
@@ -37,10 +37,11 @@ export function ExternalClientsList({
     return <div className="kulo-list-surface px-4 py-3 text-sm text-muted">{t("暂无已连接的第三方 Agent。", "No connected third-party agents yet.")}</div>;
   }
 
+  const targets = externalClientTargets(clients, envs);
   return (
     <SettingsList label={t("第三方 Agent", "Third-party Agents")}>
       {clients.map((c) => {
-        const bound = boundRolesFor(roles, c.id), f = externalClientFlags(c, envs), title = formatExternalClientTarget(c, envs);
+        const bound = boundRolesFor(roles, c.id), f = externalClientFlags(c, envs), title = targets.get(c.id)!;
         const meta = [
           c.version || "",
           c.models.length ? t(`${c.models.length} 个模型`, `${c.models.length} models`) : "",
@@ -124,8 +125,8 @@ export function ExternalClientsList({
   );
 }
 
-export function ExternalClientsModule({ settings, envs = [], onSettingsUpdated }: {
-  settings: KuloSettingsView; envs?: EnvNodeDescriptor[]; onSettingsUpdated: (next: KuloSettingsView) => void;
+export function ExternalClientsModule({ connected = true, appsPage = false, settings, envs = [], onSettingsUpdated }: {
+  appsPage?: boolean; connected?: boolean; settings: KuloSettingsView; envs?: EnvNodeDescriptor[]; onSettingsUpdated: (next: KuloSettingsView) => void;
 }) {
   const { t } = useI18n();
   const { value: roles, revision } = settings.blocks.roles;
@@ -158,22 +159,23 @@ export function ExternalClientsModule({ settings, envs = [], onSettingsUpdated }
   };
 
   const bound = removeTarget ? boundRolesFor(roles, removeTarget.id) : [];
-  const removeTitle = removeTarget ? formatExternalClientTarget(removeTarget, envs) : "";
+  const removeTitle = removeTarget ? externalClientTargets(clients, envs).get(removeTarget.id) ?? removeTarget.id : "";
 
   return (
     <div className="kulo-settings-form" aria-busy={busy}>
       <div inert={busy || undefined} className="flex min-w-0 flex-col gap-6">
         <SettingsSection
-          title={t("第三方 Agent", "Third-party Agents")}
+          title={appsPage ? t("AI 应用", "AI apps") : t("第三方 Agent", "Third-party Agents")}
           action={
-            <Button ref={triggerRef} size="sm" variant="secondary" isDisabled={busy} onPress={() => setConnectOpen(true)}>
-              <KuloIcon name="add" size={16} />{t("连接客户端", "Connect client")}
+            <Button ref={triggerRef} size="sm" variant="secondary" isDisabled={busy || !connected} onPress={() => setConnectOpen(true)}>
+              <KuloIcon name="add" size={16} />{appsPage ? t("连接应用", "Connect app") : t("连接客户端", "Connect client")}
             </Button>
           }
         >
+          {!connected && <StatusAlert status="warning">{t("与中枢连接已断开", "Disconnected from the hub")}</StatusAlert>}
           {error && <StatusAlert status="danger" className="mb-4 rounded-2xl p-3">{error}</StatusAlert>}
           <ExternalClientsList
-            clients={clients} roles={roles} envs={envs} busy={busy}
+            clients={clients} roles={roles} envs={envs} busy={busy || !connected}
             refreshingClientId={activeOp?.kind === "refresh" ? activeOp.id : null}
             verifyingClientId={activeOp?.kind === "verify" ? activeOp.id : null}
             onRefreshClient={(id) => void runAction({ kind: "refresh", id }, () => kuloRest.refreshExternalClient(id), t("已刷新客户端模型目录", "Client model catalog refreshed"), t("刷新客户端模型目录失败", "Failed to refresh client model catalog"))}
@@ -182,7 +184,7 @@ export function ExternalClientsModule({ settings, envs = [], onSettingsUpdated }
           />
         </SettingsSection>
       </div>
-      <ExternalAgentConnectModal open={connectOpen} clientId={connectClientId} connected disabled={busy} envs={envs}
+      <ExternalAgentConnectModal open={connectOpen} clientId={connectClientId} connected={connected} disabled={busy || !connected} envs={envs}
         onClose={() => { setConnectOpen(false); requestAnimationFrame(() => triggerRef.current?.focus({ preventScroll: true })); }}
         onConnected={(res) => onSettingsUpdated(res.settings)} />
       <ConfirmDialog
@@ -191,7 +193,7 @@ export function ExternalClientsModule({ settings, envs = [], onSettingsUpdated }
           ? t(`移除「${removeTitle}」后，正在使用该连接的 ${bound.length} 个智能体（${bound.map((r) => r.label).join("、")}）将解除绑定；原客户端本身与账号不会被卸载。`,
               `Removing “${removeTitle}” will detach ${bound.length} assigned agent(s) (${bound.map((r) => r.label).join(", ")}). The local client and account will not be uninstalled.`)
           : t(`移除「${removeTitle}」？原客户端本身与账号不会被卸载。`, `Remove “${removeTitle}”? The local client and account will not be uninstalled.`)) : undefined}
-        confirmLabel={t("移除连接", "Remove connection")} status="danger" onCancel={() => setRemoveTarget(null)}
+        isConfirmDisabled={!connected} confirmLabel={t("移除连接", "Remove connection")} status="danger" onCancel={() => setRemoveTarget(null)}
         onConfirm={() => {
           if (!removeTarget) return;
           const target = removeTarget; setRemoveTarget(null);

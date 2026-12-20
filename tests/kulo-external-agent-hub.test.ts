@@ -555,7 +555,8 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
       config: { stateDir: f.stateDir, identityDir: f.identityDir, localEnvRoot: f.localEnvRoot },
     });
     const spy = vi.spyOn(rest.hub.envManager, "requestExternalAgent").mockRejectedValue(new Error("Must not rerun"));
-    is((await rest.hub.dispatchTicket({ commandId: "def-model", title: "s", goal: "s", scope: "s", role: "codex" })).id, c1.id);
+    await rej(rest.hub.dispatchTicket({ commandId: "def-model", title: "s", goal: "s", scope: "s", role: "codex" }), { code: "dispatch_command_conflict" });
+    is((await rest.hub.dispatchTicket({ commandId: "def-model", title: "def-model", goal: "g", scope: "ws", role: "codex", projectId: boundProj.id })).id, c1.id);
     called(spy, 0);
   });
 
@@ -1757,12 +1758,16 @@ describe("Native Codex, Claude Code & ACP drivers", () => {
     eq([p.hasMethod("model/list"), p.hasMethod("account/read"), p.res.authenticated], [true, true, true]);
 
     const decisions = ["decline", { acceptWithExecpolicyAmendment: { execpolicyAmendment: ["node"] } }];
-    const tuned = await runDrv("codex", {}, { modelId: "native-model", thinkingLevel: "high", serviceTier: "ultrafast", permission: vi.fn(async () => "1") });
+    const permission = vi.fn(async () => "1");
+    const clarification = vi.fn(async () => [{ questionId: "q1", optionIndex: 1 }]);
+    const tuned = await runDrv("codex", {}, { modelId: "native-model", thinkingLevel: "high", serviceTier: "ultrafast", permission, clarification });
     mo(tuned.res.models[0], { id: "native-model", defaultServiceTier: "default" });
     mo(tuned.sentParams("thread/start"), { model: "native-model", serviceTier: "ultrafast" });
     mo(tuned.sentParams("turn/start"), { model: "native-model", effort: "high", serviceTier: "ultrafast" });
     eq((await tuned.rpc(700, "item/commandExecution/requestApproval", { threadId: tuned.fake.latestThreadId, command: "node build.js", availableDecisions: decisions })).result, { decision: decisions[1] });
+    const approvals = permission.mock.calls.length;
     eq((await tuned.rpc(701, "item/tool/requestUserInput", { threadId: tuned.fake.latestThreadId, questions: [{ id: "q1", header: "Target", question: "Pick?", options: [{ label: "A" }, { label: "B" }] }] })).result, { answers: { q1: { answers: ["B"] } } });
+    eq([permission.mock.calls.length, clarification.mock.calls.length], [approvals, 1]);
     for (const [patch, err] of [[{ modelId: "native-model", serviceTier: "bad" }, "service tier"], [{ thinkingLevel: "unsupported" }, "thinking level"]] as const) {
       const bad = makeDriver("codex", {}, patch);
       await rej(connectCodex(bad.ctx), new RegExp(err));

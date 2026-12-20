@@ -4,11 +4,12 @@ import { compact } from "./core/validation.js";
 import type { RawDiscoveredModel } from "./provider-discovery.js";
 
 const DOCS_ORIGIN = "https://docs.cloud.google.com";
-const MODEL_BASE = `${DOCS_ORIGIN}/gemini-enterprise-agent-platform/models`;
-const VERTEX_PUBLIC_CATALOG_URL = `${MODEL_BASE}/model-versions?hl=en`;
+const MODEL_BASE = `${DOCS_ORIGIN}/gemini/platform/models`;
+export const VERTEX_PUBLIC_CATALOG_URL = `${MODEL_BASE}/model-versions?hl=en`;
 const GOOGLE_MODELS_URL = `${MODEL_BASE}/google-models?hl=en`;
-const GEMINI_DETAIL_PATH = /^\/gemini-enterprise-agent-platform\/models\/gemini\/[a-z0-9-]+$/;
 const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MONTHS = "January February March April May June July August September October November December".split(" ");
 const DATE_RE = new RegExp(`\\b(${MONTHS.join("|")})\\s+(\\d{1,2}),\\s+(\\d{4})\\b`);
 
@@ -76,15 +77,21 @@ export function parseVertexModelLifecycle(html: string, now = new Date()): { mod
   return { models: [...models.values()], retiredIds };
 }
 
-export function vertexPreviewDocumentUrls(html: string): URL[] {
+function isGeminiDetailPath(pathname: string, baseUrl: URL): boolean {
+  const baseDir = baseUrl.pathname.replace(/\/+$/, "").replace(/\/[^/]*$/, "");
+  const prefix = `${baseDir}/gemini/`;
+  return pathname.startsWith(prefix) && /^[a-z0-9-]+$/.test(pathname.slice(prefix.length));
+}
+
+export function vertexPreviewDocumentUrls(html: string, baseUrl: URL = new URL(GOOGLE_MODELS_URL)): URL[] {
   const heading = article(html).querySelector("#preview-gemini-models");
   if (!heading) docErr("模型文档缺少 Preview 模型分区。");
   const urls = new Map<string, URL>();
   for (let el = heading.nextElementSibling; el && !/^h[12]$/.test(el.localName); el = el.nextElementSibling) {
     for (const link of el.querySelectorAll("a[href]")) {
       let url: URL;
-      try { url = new URL(link.getAttribute("href")!, GOOGLE_MODELS_URL); } catch { docErr(" Preview 模型文档链接无效。"); }
-      if (url.origin !== DOCS_ORIGIN || !GEMINI_DETAIL_PATH.test(url.pathname) || url.username || url.password) continue;
+      try { url = new URL(link.getAttribute("href")!, baseUrl); } catch { docErr(" Preview 模型文档链接无效。"); }
+      if (url.origin !== DOCS_ORIGIN || !isGeminiDetailPath(url.pathname, baseUrl) || url.username || url.password) continue;
       url.hash = ""; url.search = "?hl=en";
       urls.set(url.href, url);
     }
@@ -126,9 +133,29 @@ export function parseVertexPreviewModels(html: string, now = new Date()): RawDis
   return [...ids].filter((id) => !future.has(id) && belongsToDir(id)).map((id) => discoveredModel(id, extra));
 }
 
-async function readDocument(url: URL, fetchPage: DocumentFetcher, signal: AbortSignal): Promise<string> {
-  signal.throwIfAborted();
-  const res = await fetchPage(url, signal);
+async function readDocument(initialUrl: URL, fetchPage: DocumentFetcher, signal: AbortSignal): Promise<{ html: string; finalUrl: URL }> {
+  let current = initialUrl;
+  const visited = new Set<string>([current.href]);
+  let res!: Response;
+  for (let hop = 0; ; hop++) {
+    signal.throwIfAborted();
+    res = await fetchPage(current, signal);
+    if (!REDIRECT_STATUSES.has(res.status)) break;
+    void res.body?.cancel().catch(() => undefined);
+    if (hop >= MAX_REDIRECTS) docErr("模型文档重定向次数过多，已停止请求。");
+    const location = res.headers.get("location")?.trim();
+    if (!location) docErr(`模型文档重定向缺少目标地址 (HTTP ${res.status})。`);
+    let next: URL;
+    try { next = new URL(location, current); } catch { docErr("模型文档重定向地址无效。"); }
+    if (next.origin !== DOCS_ORIGIN || next.username || next.password) {
+      docErr(`模型文档发生跨来源重定向 (HTTP ${res.status})，已停止请求。`);
+    }
+    next.hash = "";
+    next.searchParams.set("hl", "en");
+    if (visited.has(next.href)) docErr("模型文档发生循环重定向，已停止请求。");
+    visited.add(next.href);
+    current = next;
+  }
   if (!res.ok) throw new Error(`获取 Google 官方模型文档失败 (HTTP ${res.status})。`);
   if (!/\b(?:text\/html|application\/xhtml\+xml)\b/i.test(res.headers.get("content-type") ?? "")) docErr("模型文档未返回 HTML 页面。");
   if (Number(res.headers.get("content-length")) > MAX_DOCUMENT_BYTES) docErr("模型文档超过大小限制。");
@@ -147,7 +174,7 @@ async function readDocument(url: URL, fetchPage: DocumentFetcher, signal: AbortS
     }
     signal.throwIfAborted();
   } finally { signal.removeEventListener("abort", onAbort); reader.releaseLock(); }
-  return Buffer.concat(chunks).toString("utf8");
+  return { html: Buffer.concat(chunks).toString("utf8"), finalUrl: current };
 }
 
 export async function fetchVertexPublicModels(fetchPage: DocumentFetcher, callerSignal: AbortSignal): Promise<RawDiscoveredModel[]> {
@@ -159,11 +186,11 @@ export async function fetchVertexPublicModels(fetchPage: DocumentFetcher, caller
       readDocument(new URL(GOOGLE_MODELS_URL), fetchPage, signal),
     ]);
     const now = new Date();
-    const parsed = parseVertexModelLifecycle(lifecycle, now);
-    const urls = vertexPreviewDocumentUrls(overview);
+    const parsed = parseVertexModelLifecycle(lifecycle.html, now);
+    const urls = vertexPreviewDocumentUrls(overview.html, overview.finalUrl);
     const models = new Map(parsed.models.map((m) => [m.id, m]));
     for (let i = 0; i < urls.length; i += 3) {
-      const details = await Promise.all(urls.slice(i, i + 3).map(async (u) => parseVertexPreviewModels(await readDocument(u, fetchPage, signal), now)));
+      const details = await Promise.all(urls.slice(i, i + 3).map(async (u) => parseVertexPreviewModels((await readDocument(u, fetchPage, signal)).html, now)));
       for (const m of details.flat()) if (!parsed.retiredIds.has(m.id)) models.set(m.id, m);
     }
     if (!models.size || models.size > 2_000) docErr("模型目录为空或超过获取上限。");

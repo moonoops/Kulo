@@ -10,6 +10,7 @@ import { kuloRest } from "../../kulo-api";
 import { translate, useI18n } from "../../kulo-i18n";
 import { formatRedactedError, generateClientId, useAbortableResource, useAsyncAction, useCurrentDeviceId, useKeyedAction } from "../../lib/async-hooks";
 import { ActionCard } from "./model-selection-fields";
+import { distinctLabels } from "./option-labels";
 import { actionBtn, loadingRow, Note, statusChip } from "./settings-shared-utils";
 
 export interface ExternalAgentConnectApi {
@@ -99,7 +100,9 @@ function useEnvDevicePicker(connected: boolean, envs: readonly EnvNodeDescriptor
     if (!devices.length) return setPickSt((c) => (c.id ? { ...c, id: "" } : c));
     if (!devices.some((d) => d.id === pickSt.id) || (!pickSt.picked && resolvedId && devices[0]!.id !== pickSt.id)) setPickSt((c) => ({ ...c, id: devices[0]!.id }));
   }, [devices, pickSt.id, pickSt.picked, resolvedId]);
-  return { ...part, devices, selectedId: pickSt.id || devices[0]?.id || "", pick: (id: string) => setPickSt({ id, picked: true }) };
+  const labels = distinctLabels(devices, (d) => d.name, (d) => d.id);
+  const deviceOptions = devices.map((d) => ({ value: d.id, label: labels.get(d.id)! }));
+  return { ...part, devices, labels, deviceOptions, selectedId: pickSt.id || devices[0]?.id || "", pick: (id: string) => setPickSt({ id, picked: true }) };
 }
 
 export function ExternalAgentConnectCard(props: ExternalAgentConnectCardProps) {
@@ -118,17 +121,17 @@ export function ExternalAgentConnectModal({ open, onClose, ...rest }: ExternalAg
 }
 
 function CandidateRow({
-  c, multiDevice, rowError, scanning, connecting, blocked, singleConnectable, clientId, onScan, onConnect,
+  c, device, multiDevice, rowError, scanning, connecting, blocked, singleConnectable, clientId, onScan, onConnect,
 }: {
-  c: ExternalAgentScanCandidate; multiDevice: boolean; rowError?: string; scanning: boolean;
+  c: ExternalAgentScanCandidate; device: string; multiDevice: boolean; rowError?: string; scanning: boolean;
   connecting: boolean; blocked: boolean; singleConnectable: boolean; clientId: string; onScan: () => void; onConnect: () => void;
 }) {
   const { t } = useI18n();
   const isConn = c.alreadyConnected && c.connectedVerified, isPend = c.alreadyConnected && !c.connectedVerified, isUnauth = c.authenticated === false;
   const displayLabel = c.label || metaForKind(c.kind)?.[1] || c.kind;
-  const actAria = (zh: string, en: string) => t(`${zh} ${displayLabel}（${c.envName}）`, `${en} ${displayLabel} on ${c.envName}`);
+  const actAria = (zh: string, en: string) => t(`${zh} ${displayLabel}（${device}）`, `${en} ${displayLabel} on ${device}`);
   const meta = [
-    multiDevice ? c.envName : "", c.version,
+    multiDevice ? device : "", c.version,
     isUnauth ? [t("未登录", "Not signed in"), metaForKind(c.kind)?.[2]].filter(Boolean).join(" · ") : "",
   ].filter(Boolean).join(" · ");
 
@@ -246,7 +249,8 @@ function LocalClientConnectInner({
           {installed.map((c) => {
             const key = candidateKey(c);
             return (
-              <CandidateRow key={key} c={c} multiDevice={multiDevice} rowError={rowErrors[key]} scanning={scanRes.loading}
+              <CandidateRow key={key} c={c} device={dev.labels.get(c.envId) || c.envName || c.envId} multiDevice={multiDevice}
+                rowError={rowErrors[key]} scanning={scanRes.loading}
                 connecting={act.busy === `one:${key}`} blocked={blocked} singleConnectable={connectable.length === 1}
                 clientId={clientId} onScan={runScan} onConnect={() => { if (!blocked && clientId) void act.run(`one:${key}`, () => connectOne(c), { keepError: true }); }} />
             );
@@ -270,7 +274,7 @@ function LocalClientConnectInner({
                 options={CLIENT_META.map(([kind, name]) => ({ value: kind, label: kind === "acp" ? t("自定义 ACP", name) : name }))} onChange={(kind) => patchManual({ kind })} />
               {dev.devices.length > 1 && (
                 <SelectField label={t("所在设备", "Device")} variant={fieldVariant} value={dev.selectedId || null} isDisabled={blocked}
-                  options={dev.devices.map((d) => ({ value: d.id, label: d.name }))}
+                  options={dev.deviceOptions}
                   onChange={(id) => {
                     dev.pick(id);
                     act.setError(undefined);
@@ -362,7 +366,7 @@ function PersonalAgentConnectCard({
       <div className="kulo-form-stack">
         {dev.devices.length > 1 && (
           <SelectField label={t("所在设备", "Device")} variant="primary" value={dev.selectedId || null} isDisabled={blocked}
-            options={dev.devices.map((d) => ({ value: d.id, label: d.name }))} onChange={dev.pick} />
+            options={dev.deviceOptions} onChange={dev.pick} />
         )}
         <FormField variant="primary" label={t("本机调试地址", "Local debug URL")} type="url" placeholder="http://127.0.0.1:9333/" value={st.cdpUrl} isDisabled={blocked || !dev.devices.length} onChange={(cdpUrl) => setSt((c) => ({ ...c, cdpUrl }))} />
         <FormField variant="primary" label={t("Bot 名称", "Bot name")} code value={st.agentRef} isDisabled={blocked || !dev.devices.length} onChange={(agentRef) => setSt((c) => ({ ...c, agentRef }))} />

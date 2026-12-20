@@ -2,6 +2,8 @@ import type * as D from "@earendil-works/pi-durable";
 import { isMainBrainProviderId } from "@kulo/protocol";
 import { asRecord, compact } from "./core/validation.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
+import { isDetachedOwner } from "./main-brain-state.js";
+import { isWorkerDecisionRequest, isWorkerRelayWakeCurrent, relayAssistantForRequest } from "./scheduler-relay.js";
 import { KuloSettingsDoc } from "./settings.js";
 import * as S from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
@@ -35,7 +37,8 @@ export function normalizePausedAutomaticDraft(d: D.InputSubmissionDraft): D.Inpu
   const data = { eventKind: ek, createdAt: Date.now() } as unknown as D.JsonObject;
   return { ...d, entry: { kind: S.CoordinatorEventEntry.kind, data } };
 }
-export async function submitAutomaticChatInput(tx: D.Tx, conv: D.ConversationHandle, d: AutomaticChatInputDraft): Promise<D.SubmissionId | undefined> {
+export async function submitAutomaticChatInput(tx: D.Tx, conv: D.ConversationHandle, d: AutomaticChatInputDraft,
+  options?: { independentPlan?: boolean }): Promise<D.SubmissionId | undefined> {
   const k = d.entry?.kind;
   if (!k || !ALLOWED.has(k)) {
     throw new Error(`submitAutomaticChatInput requires an internal coordinator entry kind; received '${String(k ?? "none")}'.`);
@@ -44,16 +47,22 @@ export async function submitAutomaticChatInput(tx: D.Tx, conv: D.ConversationHan
   const ck = String(conv.id);
   const tid = st.conversationToTopic?.[ck];
   const t = tid ? st.topics?.[tid] : undefined;
-  if (t && (t.deletedAt != null || t.archived)) return;
+  const event = asRecord(d.entry.data)?.eventKind;
+  const authorizedPlan = options?.independentPlan && k === S.CoordinatorEventEntry.kind &&
+    (event === "main_scheduled_checkin" || event === "assistant_proactive_wake");
+  if (t && (t.deletedAt != null || t.archivedFromRoot || (t.archived && !authorizedPlan))) return;
   const def = st.pausedChats?.[ck];
   const dropPaused = k === S.WorkerWatchdogEntry.kind || (k === S.CoordinatorEventEntry.kind && asRecord(d.entry.data)?.eventKind === "main_scheduled_checkin");
   if (def && dropPaused) return;
-  const cfg = await tx.doc(KuloSettingsDoc);
   const reqId = d.requestId;
-  if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfg.model?.mainBrain?.provider), Number(conv.id), st)) {
+  if (isWorkerDecisionRequest(reqId) && !await isWorkerRelayWakeCurrent(tx, reqId, Number(conv.id))) return;
+  const { native, detached } = await automaticRoute(tx, Number(conv.id), reqId);
+  if (native) {
     if (reqId && (await tx.submissionByRequest(conv.id, reqId))) return;
     const data: Record<string, unknown> = { ...(asRecord(d.entry.data) ?? {}) };
+    if (isWorkerDecisionRequest(reqId)) data.requestId = reqId;
     if (k !== S.CoordinatorEventEntry.kind && data.sourceEntryKind === undefined) data.sourceEntryKind = k;
+    if (detached) data.detachedReview = true;
     const entry = buildContextOnlyWriteEntry(extractDraftText(d.content), S.CoordinatorEventEntry.kind, data);
     return conv.admit(tx, compact({ type: "write" as const, requestId: reqId, entry }));
   }
@@ -65,17 +74,25 @@ export interface AcpMainBrainRelayDispatch {
   topicId: string; conversationId: number; submissionId: number; promptText: string; requestId: string; receivedAt: number;
 }
 export type AcpMainBrainRelayTurnHandle = { turnId: string; done: Promise<void> };
-export async function isAcpMainBrainConversationInTx(tx: D.Tx, conversationId: number): Promise<boolean> {
+async function automaticRoute(tx: D.Tx, cid: number, requestId?: string) {
   const [st, cfg] = await Promise.all([tx.doc(S.KuloStateDoc), tx.doc(KuloSettingsDoc)]);
-  return shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfg.model?.mainBrain?.provider), conversationId, st);
+  const owner = requestId ? await relayAssistantForRequest(tx, cid, requestId) : undefined;
+  const current = st.topics?.[st.conversationToTopic?.[String(cid)] ?? ""]?.assistant ?? cfg.model;
+  return {
+    native: shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfg.model?.mainBrain?.provider), cid, st, owner),
+    detached: isDetachedOwner(cid, current, owner),
+  };
+}
+export async function isAcpMainBrainConversationInTx(tx: D.Tx, conversationId: number, requestId?: string): Promise<boolean> {
+  return (await automaticRoute(tx, conversationId, requestId)).native;
 }
 export async function submitAutomaticChatInputWithMeta(
   tx: D.Tx, conv: D.ConversationHandle, d: AutomaticChatInputDraft, now = Date.now(),
 ): Promise<{ submissionId?: D.SubmissionId; acpRelay?: AcpMainBrainRelayDispatch; isAcp?: boolean }> {
-  const [st, cfg] = await Promise.all([tx.doc(S.KuloStateDoc), tx.doc(KuloSettingsDoc)]);
+  const st = await tx.doc(S.KuloStateDoc);
   const ck = String(conv.id);
   const paused = Boolean(st.pausedChats?.[ck]);
-  const isAcp = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfg.model?.mainBrain?.provider), Number(conv.id), st);
+  const isAcp = await isAcpMainBrainConversationInTx(tx, Number(conv.id), d.requestId);
   const submissionId = await submitAutomaticChatInput(tx, conv, d);
   const acpRelay = isAcp && !paused && submissionId !== undefined && d.requestId
     ? {

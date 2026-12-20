@@ -35,7 +35,7 @@ export interface LarkImMessage {
 }
 export interface ParsedImMessagesPage {
   messages: LarkImMessage[]; hasMore: boolean; pageToken?: string;
-  pendingMessageIds: string[]; pendingThreadIds: string[]; note?: string; notice?: string; partial: boolean;
+  pendingMessageIds: string[]; pendingThreadIds: string[]; note?: string; notice?: string; partial: boolean; incomplete?: boolean;
 }
 
 const optStr = (v: unknown) => (typeof v === "string" ? v : undefined);
@@ -81,16 +81,16 @@ export function classifyOrganizationKind(name: string, brand?: string): "persona
   return /(?:corp|work|ent|company|org|team|企业|公司|工作)/i.test(lower) ? "enterprise" : "unknown";
 }
 
-export function parseLarkProfileList(raw: string): string[] {
+export function parseLarkProfileList(raw: string, allowDefault = true): string[] {
   const trimmed = raw.trim();
-  if (!trimmed) return ["default"];
+  if (!trimmed) return allowDefault ? ["default"] : [];
   const parsed = tryParseJson(trimmed);
   const names = parsed !== undefined
     ? extractList(parsed, "profiles", "data").map((i) => (typeof i === "string" ? i : optStr(asRecord(i)?.name) ?? "").trim())
     : trimmed.split(/\r?\n/).map((l) => l.replace(/^[*•\-\s]+/, "").split(/\s+/)[0]?.trim() ?? "")
         .filter((n) => !["name", "profile", "profiles"].includes(n.toLowerCase()));
   const valid = [...new Set(names.filter((n) => SAFE_PROFILE_RE.test(n)))];
-  return valid.length ? valid : ["default"];
+  return valid.length || !allowDefault ? valid : ["default"];
 }
 
 function extractStructuredError(
@@ -314,9 +314,11 @@ export function extractImMessagesFromData(
   const seen = new Set<string>();
   const pendingThreadIds: string[] = [];
   const rawEntries = extractList(data, "messages", "items");
+  let incomplete = !Array.isArray(data) && !Array.isArray(obj?.messages) && !Array.isArray(obj?.items) && !Array.isArray(obj?.message_ids);
   const entries = defaults?.sourceOrder === "desc" ? [...rawEntries].reverse() : rawEntries;
   for (const entry of entries) {
     const parsed = parseSingleImMessage(entry, defaults);
+    if (!parsed.message || parsed.message.occurredAt === undefined || parsed.replies.some((m) => m.occurredAt === undefined)) incomplete = true;
     for (const msg of [...(parsed.message ? [parsed.message] : []), ...parsed.replies]) {
       if (seen.has(msg.messageId)) continue;
       seen.add(msg.messageId);
@@ -324,13 +326,17 @@ export function extractImMessagesFromData(
     }
     if (parsed.pendingThreadId && !pendingThreadIds.includes(parsed.pendingThreadId)) pendingThreadIds.push(parsed.pendingThreadId);
   }
-  const pendingMessageIds = !messages.length ? strArr(obj?.message_ids) : [];
+  const pendingMessageIds = strArr(obj?.message_ids).filter((id) => !seen.has(id));
+  if (obj?.partial || obj?.truncated || (obj?.has_more !== undefined && typeof obj.has_more !== "boolean") ||
+      (obj?.has_more && !readNonEmptyString(obj.page_token)) ||
+      (obj?.message_ids !== undefined && !Array.isArray(obj.message_ids))) incomplete = true;
   const note = readNonEmptyString(obj?.note);
   const notice = readNonEmptyString(obj?.notice);
   return compact({
     messages, hasMore: Boolean(obj?.has_more), pageToken: readNonEmptyString(obj?.page_token),
     pendingMessageIds, pendingThreadIds, note, notice,
-    partial: pendingMessageIds.length > 0 || pendingThreadIds.length > 0 || Boolean(note) || Boolean(notice),
+    incomplete: incomplete || undefined,
+    partial: incomplete || pendingMessageIds.length > 0 || pendingThreadIds.length > 0 || Boolean(note) || Boolean(notice),
   });
 }
 

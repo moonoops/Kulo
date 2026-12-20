@@ -25,15 +25,47 @@ const DECOMPRESS: Record<string, (b: Buffer, o: { maxOutputLength: number }) => 
   gzip: gunzipSync, br: brotliDecompressSync, deflate: inflateSync,
 };
 
-async function fetchModelListPage(url: URL, headers: Record<string, string>, signal: AbortSignal): Promise<Response> {
+const MANUAL_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function toHeaders(raw: Record<string, string | string[] | undefined>): Headers {
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(raw)) {
+    if (Array.isArray(v)) v.forEach((e) => headers.append(k, e));
+    else if (v !== undefined) headers.set(k, v);
+  }
+  return headers;
+}
+
+function formatDirectFetchError(err: unknown, signal: AbortSignal): Error {
+  if (signal.aborted) return new Error("获取模型列表已取消或超时。");
+  const cause = err instanceof Error ? err.cause : undefined;
+  const causeMsg = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
+  if (/unexpected redirect/i.test(causeMsg)) return new Error("模型列表接口发生重定向，已停止请求。");
+  const code = (cause as NodeJS.ErrnoException | undefined)?.code ?? (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code && /^[A-Z_\d]+$/.test(code)) return new Error(`获取模型列表网络请求失败 (${code})，请检查网络连接。`);
+  if (err instanceof Error && err.message === "fetch failed" && causeMsg) return new Error(`获取模型列表失败：${causeMsg}`);
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+async function fetchModelListPage(
+  url: URL, headers: Record<string, string>, signal: AbortSignal, opts?: { allowManualRedirect?: boolean },
+): Promise<Response> {
   signal.throwIfAborted();
   const localDirect = isPrivateLocalModelEndpoint(url.href);
   let proxy: URL | undefined;
   try { proxy = localDirect ? undefined : resolveHttpProxyUrlForTarget(url); }
   catch { throw new Error("HTTP 代理配置无效或不支持，请检查代理地址。"); }
-  const init = { method: "GET", headers, cache: "no-store" as const, redirect: "error" as const, signal };
+  const manualRedirect = opts?.allowManualRedirect === true;
+  const init = {
+    method: "GET", headers, cache: "no-store" as const,
+    redirect: manualRedirect ? ("manual" as const) : ("error" as const), signal,
+  };
   if (!proxy) {
-    return globalThis.fetch(url, localDirect ? ({ ...init, dispatcher: getDirectDispatcher() } as unknown as RequestInit) : init);
+    try {
+      return await globalThis.fetch(url, localDirect ? ({ ...init, dispatcher: getDirectDispatcher() } as unknown as RequestInit) : init);
+    } catch (err) {
+      throw formatDirectFetchError(err, signal);
+    }
   }
   let agent: HttpsProxyAgent<string>;
   try { agent = new HttpsProxyAgent(proxy); }
@@ -60,6 +92,9 @@ async function fetchModelListPage(url: URL, headers: Record<string, string>, sig
         const status = inc.statusCode ?? 500;
         if (status >= 300 && status < 400) {
           inc.resume();
+          if (manualRedirect && MANUAL_REDIRECT_STATUSES.has(status)) {
+            return finish(new Response(null, { status, headers: toHeaders(inc.headers) }));
+          }
           return finish(new Error(`模型列表接口发生重定向 (HTTP ${status})，已停止请求。`));
         }
         const chunks: Buffer[] = [];
@@ -77,12 +112,7 @@ async function fetchModelListPage(url: URL, headers: Record<string, string>, sig
               if (!DECOMPRESS[enc]) throw new Error("不支持的响应压缩格式。");
               bytes = DECOMPRESS[enc]!(bytes, { maxOutputLength: MAX_RESPONSE_BYTES });
             }
-            const resHeaders = new Headers();
-            for (const [k, v] of Object.entries(inc.headers)) {
-              if (Array.isArray(v)) v.forEach((e) => resHeaders.append(k, e));
-              else if (v !== undefined) resHeaders.set(k, v);
-            }
-            finish(new Response(status === 204 || status === 205 ? null : new Uint8Array(bytes), { status, headers: resHeaders }));
+            finish(new Response(status === 204 || status === 205 ? null : new Uint8Array(bytes), { status, headers: toHeaders(inc.headers) }));
           } catch { finish(new Error("模型列表响应无法读取或超过大小限制。")); }
         });
       });
@@ -181,7 +211,10 @@ export async function fetchLiveProviderModels(options: {
       return await fetchFishAudioModels({ baseUrl: options.baseUrl, apiKey: options.apiKey, fetchPage: fetchModelListPage, signal });
     }
     if (options.api === "google-vertex" && P.isOfficialVertexBaseUrl(options.baseUrl)) {
-      return await fetchVertexPublicModels((url, s) => fetchModelListPage(url, { Accept: "text/html", "Cache-Control": "no-cache, no-store" }, s), signal);
+      return await fetchVertexPublicModels(
+        (url, s) => fetchModelListPage(url, { Accept: "text/html", "Cache-Control": "no-cache, no-store" }, s, { allowManualRedirect: true }),
+        signal,
+      );
     }
     const primary = discoveryRequest(options.baseUrl, options.api, options.apiKey);
     if (primary.url.username || primary.url.password) throw new Error("BaseURL 不能包含用户名或密码。");

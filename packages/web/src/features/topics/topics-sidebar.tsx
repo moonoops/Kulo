@@ -6,7 +6,9 @@ import { useI18n } from "../../kulo-i18n";
 import { useAsyncAction } from "../../lib/async-hooks";
 import { ordinaryTopics, unfinishedTicket, type SidebarSharedProps } from "../projects/project-model";
 import { ProjectsSidebar } from "../projects/projects-sidebar";
-import { SETTINGS_MODULES, settingsModuleTitle, type SettingsModuleId } from "../settings/settings-helpers";
+import type { SettingsModuleId } from "../settings/settings-helpers";
+import { SettingsNavigation } from "../settings/settings-navigation";
+import { modulePage, SETTINGS_PAGES, type SettingsPage } from "../settings/settings-pages";
 import { hasSidebarVoiceCall } from "../voice/voice-call-panel";
 import { useVoiceWorkspace } from "../voice/voice-context";
 import { AgentTerminal } from "./agent-terminal";
@@ -17,23 +19,23 @@ import { UsageStatsPopover } from "./usage-stats-popover";
 import { focusEl, indexTopicNotifications, isObj, raf, readStorage, writeStorage } from "./use-topic-activity";
 
 const PROJ_SEARCH_KEY = "kulo:projects:search";
-const NAV_ITEM_CLS = "kulo-settings-navigation-item flex w-full cursor-pointer items-center gap-3 rounded-xl border-0 px-3 text-left text-sm transition-colors"
-  + " focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
-
 export interface TopicsSidebarProps extends SidebarSharedProps {
   agentName: string; terminalEntries: readonly AgentTerminalEntry[]; agentLive?: P.LiveStreamState;
-  onAgentClick: () => void; settingsMode: boolean; settingsModule: SettingsModuleId;
+  onAgentClick: () => void; settingsMode: boolean; settingsModule: SettingsModuleId; settingsPage?: SettingsPage; onSelectSettingsPage?: (id: SettingsPage) => void;
   onSelectSettingsModule: (id: SettingsModuleId) => void; onEnterSettings: () => void; onExitSettings: () => void;
   activeProjectId?: string; settings: P.KuloSettingsView | null;
   showProcess: boolean; onShowProcessChange: (next: boolean) => void; onSettingsUpdated: (settings: P.KuloSettingsView) => void;
+  currentTopic?: P.TopicSummary; onChangeAssistant?: (topicId: string, change: P.TopicAssistantChange) => Promise<void>;
   onDeleteTopic: (topicId: string, stopTasks?: boolean) => Promise<void>;
   searchFocusRequest: number; searchQuery: string; onSearchQueryChange: (q: string) => void;
   onSearchConversations?: () => void; messagesCount: number;
 }
 
 export function TopicsSidebar(p: TopicsSidebarProps) {
-  const { t, language } = useI18n();
+  const { t } = useI18n();
   const voice = useVoiceWorkspace();
+  const videoCall = voice?.call.call?.video;
+  const navClass = `flex flex-1 flex-col gap-2 ${voice?.call.call?.live ? "min-h-32 pointer-coarse:min-h-40" : videoCall ? "min-h-40" : "min-h-0"}`;
   const {
     topics, projects, tickets, topicActivity: act = {}, connected: conn, settingsMode: inSet, searchQuery: sQ, activeTopicId: tid, projectedTicketId: ptid,
     searchFocusRequest: qReq, projectNavigation: nav, onSelectSettingsModule: onMod, onSearchQueryChange: onSQ, onEnterSettings: onSet,
@@ -44,7 +46,7 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
   const activePid = p.activeProjectId ?? curTopic?.projectId ?? undefined;
   const [tab, setTab] = useState<"topics" | "projects">(() => (activePid || nav ? "projects" : "topics"));
   const [selPid, setSelPid] = useState<string | undefined>(() => nav?.projectId ?? activePid);
-  const selProj = projects.find((pr) => pr.id === selPid && !pr.deletedAt);
+  const selProj = projects.find((pr) => pr.id === selPid && !pr.deletedAt && pr.dataPolicy === undefined);
   const [creating, setCreating] = useState(false);
   const [pQuery, setPQuery] = useState(() => ((s) => (isObj(s) && typeof s.query === "string" ? s.query : ""))(readStorage(PROJ_SEARCH_KEY)));
   const [qOpen, setQOpen] = useState(false);
@@ -113,20 +115,11 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
   const newLbl = t("新建话题", "New topic");
   const setLbl = t("设置", "Settings");
   const curQ = isTp ? sQ : pQuery;
+  const selectPage = p.onSelectSettingsPage ?? ((id: SettingsPage) => onMod(SETTINGS_PAGES[id][1]));
   const settingsNav = (
-    <div className="flex min-h-0 flex-1 flex-col gap-2">
+    <div className={navClass}>
       <Button variant="ghost" className="mb-3 justify-start gap-2 px-3 py-2 text-sm font-medium" onPress={p.onExitSettings}>{icon("arrow-left", 18)}{setLbl}</Button>
-      <nav className="scrollbar flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto" aria-label={t("设置模块", "Settings sections")}>
-        {SETTINGS_MODULES.map((m) => {
-          const sel = p.settingsModule === m.id;
-          return (
-            <button key={m.id} type="button" aria-current={sel ? "page" : undefined} onClick={() => onMod(m.id)}
-              className={`${NAV_ITEM_CLS} ${sel ? "bg-default font-medium text-default-foreground" : "bg-transparent text-foreground hover:bg-surface-secondary"}`}>
-              {icon(m.icon, 20, undefined, sel)}<span>{settingsModuleTitle(m.id, language)}</span>
-            </button>
-          );
-        })}
-      </nav>
+      <SettingsNavigation page={p.settingsPage ?? modulePage(p.settingsModule)} onSelect={selectPage} />
     </div>
   );
   const searchCtl = isTp && p.onSearchConversations ? (
@@ -147,7 +140,10 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
   );
   const mainNav = (
     <>
-      <Tabs data-kulo-sidebar-tabs variant="secondary" selectedKey={tab} onSelectionChange={(k) => setTab(k as "topics" | "projects")} className="flex min-h-0 flex-1 flex-col gap-2">
+      <Button variant="ghost" size="sm" className="kulo-navigation-footer-action w-full shrink-0 justify-start gap-2 px-3" onPress={() => selectPage("schedules")}>
+        {icon("schedule")}{t("持续任务", "Ongoing tasks")}
+      </Button>
+      <Tabs data-kulo-sidebar-tabs variant="secondary" selectedKey={tab} onSelectionChange={(k) => setTab(k as "topics" | "projects")} className={navClass}>
         <Tabs.ListContainer className="kulo-navigation-tabs-container w-full max-w-full min-w-0 shrink-0">
           <Tabs.List aria-label={t("导航", "Navigation")} className="kulo-navigation-tabs w-full">
             <Tabs.Tab id="topics" className="kulo-navigation-tab w-0 min-w-0 flex-1 whitespace-nowrap gap-2">
@@ -163,6 +159,9 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
             {topicRows(list, notices, act, ptid ? "" : tid, { onSelect: onSel, onPatch, onRequestDelete: onReqDel })}
             {!list.length && <p className="px-2 py-6 text-center text-sm text-muted">{q ? t("没有匹配的话题", "No matching topics") : t("暂无话题", "No topics yet")}</p>}
           </nav>
+          <Button variant="ghost" size="sm" className="kulo-navigation-footer-action w-full shrink-0 justify-start gap-2 px-3" onPress={() => selectPage("archives")}>
+            {icon("archive")}{t("已归档", "Archived")}
+          </Button>
         </Tabs.Panel>
         <Tabs.Panel id="projects" shouldForceMount className="mt-0 flex min-h-0 flex-1 flex-col gap-2 p-0 data-[inert=true]:hidden">
           {!isTp && (
@@ -184,7 +183,8 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
         <div className="flex items-center justify-between gap-2">
           <Button size="sm" variant="ghost" className="kulo-navigation-footer-action min-w-0 justify-start gap-2 px-3" onPress={onSet}>{icon("settings")}{setLbl}</Button>
           <div className="flex items-center gap-1">
-            <ConversationModelSettings settings={p.settings} onSettingsUpdated={p.onSettingsUpdated} showProcess={p.showProcess} onShowProcessChange={p.onShowProcessChange} />
+            <ConversationModelSettings settings={p.settings} topic={p.currentTopic ?? curTopic} envs={p.envs} onChangeAssistant={p.onChangeAssistant}
+              disabled={!conn || !!ptid} showProcess={p.showProcess} onShowProcessChange={p.onShowProcessChange} />
             <UsageStatsPopover settings={p.settings} envs={p.envs} messagesCount={p.messagesCount} />
           </div>
         </div>
@@ -202,7 +202,7 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
     if (id !== undefined) focusRow(id);
   };
   return (
-    <div ref={sbRef} className="kulo-sidebar flex h-full min-h-0 flex-col gap-2">
+    <div ref={sbRef} className={`kulo-sidebar flex h-full min-h-0 flex-col gap-2 ${videoCall ? "kulo-sidebar--video scrollbar overflow-y-auto" : ""}`}>
       {(!inSet || hasSidebarVoiceCall(voice?.call.call)) && (
         <div className="shrink-0">
           <AgentTerminal agentName={p.agentName} connected={conn} entries={p.terminalEntries} live={p.agentLive} activityScope={tid} tickets={tickets}

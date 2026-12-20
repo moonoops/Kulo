@@ -4,6 +4,8 @@ import { ROOT_CONVERSATION_ID, type Conversation } from "@earendil-works/pi-dura
 import * as P from "@kulo/protocol";
 import { KuloActionConfirmations } from "../action-confirmations.js";
 import { AmbientModelService } from "../ambient-model-service.js";
+import { dropDisabledCloudSources } from "../background-cloud-access.js";
+import { isOnDeviceModelEndpoint } from "../local-model-endpoint.js";
 import { KuloAndroidNotifications } from "../android-notifications.js";
 import { AssistantEchoSuppressor } from "../assistant-engine.js";
 import { AssistantCoordinator, AssistantSorter } from "../assistant-engine.js";
@@ -16,11 +18,13 @@ import {
 } from "../assistant-state.js";
 import { KuloCapabilities } from "../capabilities.js";
 import type { AcpMainBrainRelayDispatch } from "../chat-control.js";
+import { chatProjectScope } from "../chat-project-scope.js";
 import { HaLanAudioRelay } from "../connectors/ha-lan-audio.js";
 import { HomeAssistantService } from "../connectors/home-assistant.js";
 import { LarkConnectorService } from "../connectors/lark-connector.js";
 import { SparkMailService } from "../connectors/spark-mail-service.js";
 import { HubContextGuard } from "../context-compaction.js";
+import { historyRevocations } from "../history-revocations.js";
 import { KuloConversationHistory } from "../conversation-history.js";
 import type { KuloCustomizationService } from "../customization.js";
 import { ExternalAgentQuotaService } from "../external-agent-quotas.js";
@@ -38,7 +42,6 @@ import { HubMediaDelivery } from "../hub-media-delivery.js";
 import { HubTopicManager } from "../hub-topic-manager.js";
 import { HubFailureRecovery, HubWatchdog } from "../restart-gate.js";
 import { KuloImageConfiguration } from "../image-configuration.js";
-import { isPrivateLocalModelEndpoint } from "../local-model-endpoint.js";
 import { createMainBrainWiring } from "../main-brain-wiring.js";
 import { MainConversationArchiveService } from "../main-conversation-archive.js";
 import { McpAppBridgeService } from "../mcp-app-bridge.js";
@@ -46,14 +49,19 @@ import { KuloMediaJobs } from "../media-jobs.js";
 import { MemoryLlmBridge } from "../memory-llm-bridge.js";
 import { KuloMemoryService } from "../memory-service.js";
 import { KuloPersonality } from "../personality.js";
+import { capturePreferences, preferenceInstruction, preferenceMarkdown } from "../memory-preferences.js";
 import { KuloProjects } from "../projects.js";
 import type { KuloProviderManager } from "../providers.js";
-import { collectRelationshipInput } from "../personality.js";
 import type { BootGateStartResult } from "../restart-gate.js";
 import { PROACTIVE_WAKE_MAX_TURNS } from "../run-health-policy.js";
 import { ExternalTelemetryCache } from "../scheduler-external-settle.js";
 import { KuloSearch } from "../search.js";
 import { SettingsAssistant } from "../settings-assistant.js";
+import { OngoingTasks } from "../ongoing-tasks.js";
+import { planError, planProblem, reasonText, watchSources, type PlanAuthority } from "../ongoing-plan.js";
+import { isAssistantAvailable } from "../topic-assistant.js";
+import { ticketReviewScope } from "../ticket-review.js";
+import { canUseUploadSource } from "../upload-access.js";
 import * as S from "../settings.js";
 import { SideQuestionService } from "../side-questions.js";
 import { stageProjectSkillSource } from "../skill-runtime.js";
@@ -78,10 +86,12 @@ import { KuloUsageCaps } from "../usage-caps.js";
 import { LocalVoiceAsr } from "../voice-asr.js";
 import { KuloVoiceCalls } from "../voice-calls.js";
 import { createVoiceContext } from "../voice-context.js";
+import { persistVoiceFact } from "../voice-facts.js";
+import { delegateVoiceRequest } from "../voice-delegation.js";
 import { KuloVoiceService, VoiceError } from "../voice-service.js";
 import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstrap.js";
 import { createHubCapabilityAssembly, type HubCapabilityAssembly } from "./hub-capabilities-wiring.js";
-import { canReviewRelationship, executeAssistantPendingAction, handleExternalAgentPermission, reviewRelationship } from "./hub-confirmations.js";
+import { executeAssistantPendingAction, handleExternalAgentPermission } from "./hub-confirmations.js";
 import {
   assertMemoryIdentitySeparation, isLoopbackEndpointUrl,
   resolveHubOrchestratorTargetEnvId, type HubEventListener, type HubExtensionsBundle,
@@ -144,6 +154,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const bcastCaps = () => rt._broadcastCapabilities(), bcastVoice = () => rt._broadcastVoice();
   const steer = (req: SteerTicketParams, ctx?: Context) => rt.steerTicket(req, ctx);
   const orchAgent = () => rt._resolveOrchestratorAgent(), effMem = () => rt._effectiveMemoryConfig(live().memory);
+  const isOnDeviceModel = ({ provider, modelId }: { provider: string; modelId: string }) =>
+    isOnDeviceModelEndpoint(models.getModel(provider, modelId)?.baseUrl);
   const settingsView = () => rt.getSettingsView(), providers = () => rt.listProviders(), envs = () => em.listEnvs();
   const logErr = (tag: string) => (e: unknown) => console.error(tag, redact(e instanceof Error ? e.message : String(e)));
 
@@ -178,13 +190,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   };
 
   const usageCaps = new KuloUsageCaps({ harness });
-  const personality = new KuloPersonality({
-    harness, identityFiles, collectRelationshipInput: (since) => collectRelationshipInput(harness, since),
-    canReviewRelationship: () => canReviewRelationship(rt),
-    isUsageCapped: () => usageCaps.isCappedFor("personality").capped,
-    reviewRelationship: (inp) => reviewRelationship(rt, inp),
-    onError: (e) => console.error("[KuloPersonality]", e),
-  });
+  const personality = new KuloPersonality({ harness, identityFiles });
   const androidNotifications = new KuloAndroidNotifications({
     stateDir: config.stateDir, models, agent: orchAgent, hubId: () => _rt.androidHubId, redact,
     completeBackgroundJson: (inp) => rt.ambientModel?.completeDedicatedBackgroundJson(inp),
@@ -219,7 +225,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     onAcpMainBrainRelay: acpRelay,
   });
 
-  const history = new KuloConversationHistory({ harness, stateDir: config.stateDir });
+  const history = new KuloConversationHistory({ harness, stateDir: config.stateDir, revocations: x => historyRevocations(harness, x) });
   const assistantLedger = new AssistantLedger({ stateDir: config.stateDir });
   assistantLedger.setOnWrite(() => dirty("assistant"));
   const snapAsst = () => harness.snapshot(AssistantDoc, BG);
@@ -237,7 +243,11 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const ambientModel = new AmbientModelService({
     stateDir: config.stateDir, models, defaultModel: () => orchAgent().model, modelConfig: () => live().model, redact: redactAsst,
     persistedConfig: async () => (await snapAsst())?.backgroundModel ?? { mode: "auto", revision: 1 },
-    saveConfig: (next) => patchAsst((doc) => { doc.backgroundModel = next; }),
+    saveConfig: (next) => patchAsst((doc) => { doc.backgroundModel = { ...next, revision: doc.backgroundModel.revision + 1 }; }),
+    cloud: {
+      snapshot: snapAsst, commit: commitAsst,
+      capped: () => _rt.closed || !_rt.acceptingNewWork || _rt.recovering || _rt.handoverBarrierActive || usageCaps.isCappedFor("assistant").capped,
+    },
   });
   const sparkMail = new SparkMailService({
     listOnlineEnvs: envs, callConnector: (envId, req, timeoutMs) => em.callConnector(envId, req, timeoutMs),
@@ -245,11 +255,15 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   const larkConnector = new LarkConnectorService({
     persistedConfig: async () => (await snapAsst())?.lark ?? { enabled: false, selectedProfiles: [] },
-    saveConfig: (next) => patchAsst((doc) => { doc.lark = { enabled: next.enabled, selectedProfiles: [...next.selectedProfiles] }; }),
+    saveConfig: (next) => patchAsst((doc) => {
+      doc.lark = { enabled: next.enabled, selectedProfiles: [...next.selectedProfiles] };
+      dropDisabledCloudSources(doc);
+    }),
     cursorStore: assistantLedger.larkCursorStore(), redact: redactAsst,
     onEvents: (prof, evs) => rt._ingestInternalAssistantEvents("lark-cli", evs, `lark:${prof}`),
   });
   const appleHealth = createHubAppleHealthService(harness, {
+    revokePlans: async () => { await ongoingTasks.revoke({ source: "apple-health" }); },
     stateDir: config.stateDir, identityDir: config.identityDir,
     getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir),
     ambientModel, uploads, isAssistantCloudCapped: () => usageCaps.isCappedFor("assistant").capped,
@@ -268,9 +282,11 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     saveConfig: (next) => patchAsst((doc) => {
       const hc = _rt.clusterHostContext;
       const boundNodeId = next.baseUrl && isLoopbackEndpointUrl(next.baseUrl) && hc && hc.localNodeId !== "local" ? hc.localNodeId : undefined;
+      const homeChanged = doc.homeAssistant?.baseUrl !== next.baseUrl;
       doc.homeAssistant = compact({
         enabled: next.enabled, baseUrl: next.baseUrl || undefined, sentinel: next.sentinel, announce: next.announce, boundNodeId,
       }) as typeof doc.homeAssistant;
+      dropDisabledCloudSources(doc, homeChanged);
     }),
     onAlertEvent: (ev) => void rt._ingestInternalAssistantEvents("home-assistant", [ev]).catch(() => {}),
     onSituationResolved: (key) => void assistantCoordinator.resolveSituationByKey(key).catch(() => {}),
@@ -281,7 +297,10 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   if (homeAssistant.sentinel) em.protectPaths([homeAssistant.sentinel.snapshotDir]);
 
   const isAsstCloudCapped = () => usageCaps.isCappedFor("assistant").capped;
+  const available: PlanAuthority = async (tx, topic) =>
+    !topic.assistant || isAssistantAvailable(topic.assistant, await tx.doc(S.KuloSettingsDoc), envs());
   const asstShared = {
+    available,
     harness, redact: redactAsst, agentName: () => live().presentation.agentName,
     canMutateState: () => !_rt.closed && !_rt.recovering && !_rt.handoverBarrierActive,
     isVoiceCallActive: () => voiceCalls.hasActiveCalls(),
@@ -294,11 +313,10 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   };
   const assistantProactiveWake = new AssistantProactiveWakeService({
     ...asstShared,
-    shouldSkipCloudWake: async () => {
-      if (_rt.mainBrain?.runner.isActiveForSettings()) return false;
-      if (!isAsstCloudCapped()) return false;
-      const a = orchAgent(), m = models.getModel(a.model.provider, a.model.modelId);
-      return !Boolean(m?.baseUrl && isPrivateLocalModelEndpoint(m.baseUrl));
+    shouldSkipCloudWake: async (target = orchAgent().model, usesExternalAgent) => {
+      // A foreground chat selection never authorizes background disclosure.
+      if (usesExternalAgent ?? _rt.mainBrain?.runner.isActiveForSettings()) return "background_cloud_not_authorized";
+      return target && isOnDeviceModel(target) ? false : "background_cloud_not_authorized";
     },
     recordSelfNotification: (body) => assistantEchoSuppressor.recordSelfNotification(body),
     onAcpMainBrainRelay: acpRelay,
@@ -317,7 +335,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       }, ctx)).id,
     }),
     envDisplayName: (envId) => em.getEnvDescriptor(envId)?.name,
-    shouldSkipCloudModel: async () => isAsstCloudCapped() && (await ambientModel.willUseCloudModel(true)),
+    shouldSkipCloudModel: async () => isAsstCloudCapped() && (await ambientModel.willUseCloudModel(false)),
     materializeSnapshot: async (snapshotRef, convId) => {
       const s = homeAssistant.sentinel?.readTemporarySnapshot(snapshotRef);
       if (!s) return undefined;
@@ -345,16 +363,31 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours });
     },
     shouldSkipCloudModel: async () => isAsstCloudCapped() && (await ambientModel.willUseCloudModel(false)),
-    isCloudCapped: isAsstCloudCapped,
     onNotifyBrain: (payload) => assistantCoordinator.enqueueEscalation(payload),
+    onAnalyzed: (events) => assistantCoordinator.clearUnanalyzed(events),
+    onUnanalyzed: (events, rules) => assistantCoordinator.noteUnanalyzed(events, rules),
   });
   const assistantWatchRules: AssistantWatchRuleHost = {
     list: async () => {
       const s = await snapAsst();
       return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours, mutedApps: s?.mutedApps ? [...s.mutedApps] : [] });
     },
-    create: (draft) => commitAsst((doc) => createWatchRuleInDoc(doc, draft, Date.now())),
-    update: (ruleId, patch) => commitAsst((doc) => updateWatchRuleInDoc(doc, ruleId, patch, Date.now())),
+    create: (draft) => harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      const topic = (await tx.doc(KuloStateDoc)).topics?.[draft.targetTopicId ?? "root"];
+      const issue = await planProblem(tx, topic, draft.plan, [], doc, available);
+      if (issue) throw planError(reasonText[issue]);
+      return createWatchRuleInDoc(doc, { ...draft, plan: { ...draft.plan, revision: 1, assistantRevision: topic?.assistantRevision ?? 0 } }, Date.now());
+    }, BG),
+    update: (ruleId, patch) => harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc), rule = updateWatchRuleInDoc(doc, ruleId, patch, Date.now());
+      if (rule && rule.status === "active") {
+        const topic = (await tx.doc(KuloStateDoc)).topics?.[rule.targetTopicId ?? "root"];
+        const issue = await planProblem(tx, topic, rule.plan, patch.status === "active" ? watchSources(rule) : [], doc, available);
+        if (issue) throw planError(reasonText[issue]);
+      }
+      return rule;
+    }, BG),
     remove: (ruleId) => commitAsst((doc) => deleteWatchRuleInDoc(doc, ruleId)),
     setQuietHours: (qh) => commitAsst((doc) => setQuietHoursInDoc(doc, qh)),
   };
@@ -381,7 +414,10 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   const projects = new KuloProjects({
     harness, envManager: em, stopTicket: (id, r) => rt.stopTicket(id, r),
-    onChanged: () => void rt._broadcastProjects().catch((e) => console.error("[KuloProjects]", e)),
+    onChanged: async () => {
+      await voiceCalls.recheckTargets();
+      void rt._broadcastProjects().catch((e) => console.error("[KuloProjects]", e));
+    },
     onProjectDeleted: (id, cids, ctx) => mr.onProjectDeleted(id, cids, ctx),
     onTopicMoved: (id, pid, ctx) => mr.onTopicMoved(id, pid, ctx),
   });
@@ -418,6 +454,14 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     resolveModel: (pid, mid) => pm?.resolveConfiguredModel(pid, mid) ?? Promise.resolve(undefined),
     asr: p.voiceAsr ?? new LocalVoiceAsr({ stateDir: config.stateDir, onStatus: () => void bcastVoice().catch(logErr("[KuloVoice]")) }),
   });
+  const checkVoiceTarget = (topicId: string, conversationId: number | undefined, expected?: string | null) =>
+    harness.commit(async tx => {
+      const topic = (await tx.doc(KuloStateDoc)).topics?.[topicId];
+      if (!topic || topic.conversationId !== conversationId || topic.archived || topic.deletedAt) {
+        throw new VoiceError(409, "voice_topic_changed", "通话所属会话已变更。");
+      }
+      return chatProjectScope(tx, topic, undefined, expected);
+    }, BG);
   const voiceCalls = new KuloVoiceCalls({
     voice, openLive: p.voiceOpenLive,
     canCreateCall: async (topicId) => {
@@ -428,31 +472,35 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       if (!topic || topic.deletedAt) throw new VoiceError(404, "voice_topic_not_found", "通话所属会话不存在或已删除。");
       if (topic.archived) throw new VoiceError(409, "topic_archived", "会话已归档，请还原后再发起语音通话。");
     },
-    context: async (topicId) => {
+    redact,
+    checkTarget: async t => { await checkVoiceTarget(t.topicId, t.conversationId, t.projectScope); },
+    context: async (topicId, _principalId, resumeCallId) => {
       const cache = await rt._voiceTopic(topicId), st = await harness.snapshot(KuloStateDoc, BG);
+      const conversationId = Number(cache.conversation.id);
+      const projectScope = await checkVoiceTarget(topicId, conversationId);
       for (const tk of Object.values(st?.tickets ?? {})) {
         if (tk.originTopicId === topicId && tk.latestReport?.summary && !isSilentRecoveryFailure(st!, tk)) {
           voiceCalls.taskUpdated(topicId, tk.id, redact(tk.latestReport.summary), tk.status);
         }
       }
       const vc = await createVoiceContext({
-        conversation: cache.conversation, harness, state: st, memory: effMem(), agentName: live().presentation.agentName,
+        conversation: cache.conversation, harness, state: st, memory: effMem(), agentName: live().presentation.agentName, projectScope, resumeCallId,
         builtinMemoryRecall: bm.isEffectiveActive() ? (inp, ctx) => bm.recallForVoice(inp, ctx) : undefined, redact,
       }, BG);
-      return { ...vc, conversationId: Number(cache.conversation.id), ...(cache.live.runFailure ? { priorFailureTaskId: cache.live.runFailure.taskId ?? "router" } : {}) };
+      return { ...vc, projectScope, conversationId, ...(cache.live.runFailure ? { priorFailureTaskId: cache.live.runFailure.taskId ?? "router" } : {}) };
     },
-    transcript: (tid, ev, cid, convId) => rt._recordVoiceTranscript(tid, ev, cid, convId),
-    delegate: async ({ topicId, conversationId, principalId, callId, delegationId, text }) => {
-      const target = await rt._resolveVoiceConversation(topicId, conversationId, false);
-      if (!target || target.archived) return;
-      const prompt = `[Voice Call Request]\n${text}\nFulfill this spoken request in the active conversation context `
-        + "(delegate complex work via kulo_dispatch, or update existing work via kulo_steer). "
-        + "Publish full deliverables to this chat and reply with concise, verified facts and status suitable for spoken summary.";
-      await rt.sendUserMessage(prompt, {
-        topicId: target.topicId, expectedConversationId: target.conversationId, principalId,
-        requestId: `voice:${callId}:${delegationId}`, voiceDelegation: true,
-      });
+    transcript: (tid, ev, cid, convId, scope) => rt._recordVoiceTranscript(tid, ev, cid, convId, scope),
+    remember: async ({ topicId, conversationId, callId, text, projectScope }) => {
+      const { conversation } = await rt._voiceTopic(topicId);
+      if (conversationId !== Number(conversation.id)) return;
+      return persistVoiceFact({
+        harness, target: { topicId, conversationId, conversation, archived: false }, callId, text, projectScope,
+        redact, refreshConversation: id => topics.refreshByConversation(id),
+      }, BG);
     },
+    delegate: input => delegateVoiceRequest({
+      harness, uploads, models, providerId, envs, sendUserMessage: (text, opts) => rt.sendUserMessage(text, opts),
+    }, input),
     summary: (inp) => rt._recordVoiceCallSummary(inp),
   });
   const mediaJobs: KuloMediaJobs = new KuloMediaJobs({
@@ -491,16 +539,18 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     getMainBrainLiveOverlay: (cid) => mainBrain?.runner.getLiveOverlay(cid), getSettingsSurfaceState: saSurface,
   });
   const settingsAssistant: SettingsAssistant = new SettingsAssistant({
-    harness, cwd: mainWorkspaceDir, ...ext.settingsParts, connections: cm, settings: settingsView, providers, envs, agent: orchAgent,
+    harness, isOnDeviceModel, cwd: mainWorkspaceDir, ...ext.settingsParts, connections: cm, settings: settingsView, providers, envs, agent: orchAgent,
     registerLocalModel: (inp, sig) => modelConfiguration.registerLocalProvider(inp, sig),
     processText: async (text, reqId) => cm.processText(ext.deviceJoinStaging.sealText(text, (v) => cm.rememberSecrets(v)).text, { requestId: reqId }),
-    prepareInput: (text, atts, pid) => {
+    prepareInput: async (text, atts, pid, tx) => {
+      const scope = atts.length ? await ticketReviewScope(tx) : undefined;
+      const forbidden = () => Object.assign(new Error("无权引用此附件。"), { code: "attachment_forbidden", status: 403 });
       for (const att of atts) {
-        const loaded = typeof att?.id === "string" ? uploads.getUpload(att.id) : null;
+        const loaded = typeof att?.id === "string" ? uploads.getUpload(att.id, (r) => {
+          if (r.internalOnly || !scope || canUseUploadSource(scope, r) === false) throw forbidden();
+        }) : null;
         if (!loaded) throw Object.assign(new Error("附件不存在或已失效，请重新上传后再发送。"), { code: "attachment_not_found" });
-        if (loaded.record.internalOnly || !uploads.canReadUpload(att.id, pid)) {
-          throw Object.assign(new Error("无权引用此附件。"), { code: "attachment_forbidden", status: 403 });
-        }
+        if (!uploads.canReadUpload(att.id, pid)) throw forbidden();
       }
       return uploads.buildMultimodalContent(text, atts);
     },
@@ -543,12 +593,14 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     onContextUpdated: (cid) => topics?.refreshByConversation(cid),
   });
   const topics: HubTopicManager = new HubTopicManager({
-    ...core, listeners, voiceCalls,
+    ...core, listeners, voiceCalls, isOnDeviceModel,
     contextCompaction: {
+      isCompacting: cid => contextGuard.isCompacting(cid),
       pruneCommittedBaseline: (cid, ctx, f) => ext.contextCompaction.pruneCommittedBaseline(cid, ctx, f),
     },
     onTopicIdle: (tid, cid, lv, val) => {
-      if (!mainBrain?.runner.isActiveForSettings()) void contextGuard.maybeTriggerEarlyCompaction(tid, cid, lv.context, val, BG).catch(() => {});
+      bm.history.schedule(Number(cid));
+      void contextGuard.maybeTriggerEarlyCompaction(tid, cid, lv.context, val, BG).catch(() => {});
       mediaDelivery?.onConversationIdle(cid);
     },
     isMainBrainBusy: (cid) => mainBrain?.runner.isBusy(cid) ?? false,
@@ -559,7 +611,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       return dec;
     },
     orchestrator: {
-      resolveAgent: orchAgent, extensions: (r) => rt._orchestratorExtensions(r),
+      resolveAgent: (assistant) => rt._resolveOrchestratorAgent(assistant), extensions: (r) => rt._orchestratorExtensions(r),
       tools: (r) => rt._orchestratorTools(r), redactionExt: ext.redactionExt, mainWorkspaceDir,
     },
     completeBackgroundTitle: (inp) => ambientModel.completeDedicatedBackgroundJson({ ...inp, maxTokens: 160 }),
@@ -612,7 +664,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const mainArchive: MainConversationArchiveService = new MainConversationArchiveService({
     ...core, topics, voiceCalls, contextGuard, memoryRuntime: mr,
     orchestrator: {
-      resolveAgent: orchAgent, extensions: (r) => rt._orchestratorExtensions(r), tools: (r) => rt._orchestratorTools(r),
+      resolveAgent: (assistant) => rt._resolveOrchestratorAgent(assistant), extensions: (r) => rt._orchestratorExtensions(r), tools: (r) => rt._orchestratorTools(r),
       mainWorkspaceDir,
     },
     hooks: {
@@ -630,6 +682,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const ticketReconciler: TicketReconciler = new TicketReconciler({
     ...core, usageCaps,
     ports: {
+      rescheduleStopped: (id, epoch) => ongoingTasks.rescheduleStopped(id, epoch),
       ...sharedTicketPorts, connectionsBridge, notifyInlineWaiters: (tid) => inlineWaiters.notify(tid),
       ensureTopicWatchedByConversation: (cid, ctx) => topics.ensureTopicWatchedByConversation(cid, ctx),
       broadcastProjects: () => rt._broadcastProjects(), steerTicket: steer, onAcpMainBrainRelay: acpRelay,
@@ -672,12 +725,22 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   em.setExternalAgentToolHandler(externalRuntime.createToolHandler());
   const mainBrain: ReturnType<typeof createMainBrainWiring> = createMainBrainWiring({
-    ...core, getSettings: live, getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir), ambientModel,
+    ...core, uiCards, getSettings: live, getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir), ambientModel,
     memory: { getEffectiveConfig: effMem, builtinMemory: bm, getForgottenTerms: () => personality.getForgottenTerms() },
     history,
     capabilities: capAssembly.mainBrainCapabilities,
-    getLivingSummary: (pid) => capAssembly.livingSummary.readForScope({ scope: "main", projectId: pid }),
-    updateLivingSummary: (inp) => capAssembly.livingSummary.updateFromTurn(inp),
+    getPreferences: (pid, query) => preferenceMarkdown({ harness, memory: bm, redact }, { projectId: pid }, query),
+    getLivingSummary: pid => capAssembly.livingSummary.readForScope({ scope: "main", projectId: pid }),
+    updateLivingSummary: async (inp) => {
+      if (inp.privateHealth || inp.containsSensitiveHealth) return;
+      if (inp.conversationId && inp.inputEntryIds?.length) {
+        await inp.assertAccess?.();
+        const suggested = await capturePreferences({ harness, memory: bm, redact }, inp.conversationId, inp.inputEntryIds);
+        // A conflict or temporary exception must not become current via the short-term summary.
+        if (suggested || preferenceInstruction(inp.userText)) return;
+      }
+      await capAssembly.livingSummary.updateFromTurn(inp);
+    },
     getSkillBundlePaths: (kind) => capAssembly.getSkillBundlePathsForAgent(kind),
     resolveEnabledMcpTools: (o) => capAssembly.resolveMainBrainMcpTools(o),
     tickets: {
@@ -687,7 +750,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         const tk = (await harness.snapshot(KuloStateDoc, ctx))?.tickets?.[taskId];
         if (!tk) throw new Error(`未找到任务 ${taskId}。`);
         if ((tk.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== convId) throw new Error("该任务不属于当前会话。");
-        return ticketInspection.inspectWorker(taskId, ctx);
+        return ticketInspection.inspectWorker(taskId, ctx, convId);
       },
       inspectStagedDiff: async (convId, taskId, filePath, ctx = BG) => {
         const tk = (await harness.snapshot(KuloStateDoc, ctx))?.tickets?.[taskId];
@@ -729,6 +792,15 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     getExternalTelemetry: (tk) => externalTelemetry.get(tk.id, compact({ envId: tk.envId, runEpoch: tk.runEpoch, sessionId: tk.externalExecution?.sessionId })),
   });
 
+  const ongoingTasks = new OngoingTasks({
+    harness, scheduler: ext.healthWiring.mainCheckins, workerTask: ext.workerTicketTask, redact,
+    canMutate: asstShared.canMutateState, stopDeps: () => ticketControl.finalizeTicketStopDeps(),
+    available,
+    isRelayPending: (cid, id) => mainBrain.runner.isRelayPending(cid, id),
+    suppressWake: (id) => assistantProactiveWake.markWakeNotified(id),
+    abortRelay: (cid, id) => mainBrain.runner.abortRelay(cid, id),
+    changed: async () => { runtimeGates.resumeIfNotRecovering(); await rt._broadcastTickets(BG); },
+  });
   Object.assign(_rt, {
     runtimeGates, closeHealthBridge, androidNotifications, capAssembly, watchdog, failureRecovery,
     projection, contextGuard, topics, chat, connectionsBridge, hostActions, stagedApply, ticketDispatch,
@@ -740,7 +812,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     uiCards, actionConfirmations, projects, skills, capabilities, imageConfiguration, modelConfiguration,
     agentConfiguration, externalClientQuotas, usageCaps, search, voice, voiceCalls, mediaJobs, memoryLlmBridge,
     memoryService, memoryRuntime: mr, history, assistantLedger, ambientModel, appleHealth,
-    mainCheckins: ext.healthWiring.mainCheckins, assistantProactiveWake, assistantWatchRules, assistantSorter,
+    mainCheckins: ext.healthWiring.mainCheckins, ongoingTasks, assistantProactiveWake, assistantWatchRules, assistantSorter,
     assistantCoordinator, sparkMail, haLanAudio, homeAssistant, larkConnector, connectionManager: cm,
     mcpApps, connections: ext.connections, deviceJoinStaging: ext.deviceJoinStaging, assistantEchoSuppressor, _rt,
   };

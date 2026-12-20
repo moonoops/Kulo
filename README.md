@@ -173,7 +173,7 @@ The monorepo spans **10 packages** (**~175k LOC TypeScript**, **133 test suites*
 | Local small-model proactive assistant | ✅ Supported | Windows installer & macOS notarization | In Progress |
 | SQLite + Hindsight split memory | ✅ Supported | PII redaction gateway | Not Started |
 | GenUI & inline Office / PDF / HTML | ✅ Supported | In-app desktop auto-updater | Not Started |
-| Live computer preview & handoff | ✅ Supported | Voice + live screen/camera vision | Not Started |
+| Live computer preview & handoff | ✅ Supported | Switch between voice, video and screen sharing in a GPT-Live-1.2 call | Preview |
 | Live voice, TTS & image generation | ✅ Supported | Visual workflow & memory editor | Not Started |
 
 ---

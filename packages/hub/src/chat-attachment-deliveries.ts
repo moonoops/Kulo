@@ -1,19 +1,28 @@
 import type { Context as Ctx } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
-import { sha256, vals } from "./capability-helpers.js";
+import { sha256 } from "./capability-helpers.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
 import * as DR from "./delivery-receipts.js";
+import { chatProjectScope } from "./chat-project-scope.js";
 import { ProjectError } from "./projects.js";
-import { SettingsAssistantDoc, isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
+import { ticketReviewScope, type TicketReviewScope } from "./ticket-review.js";
+import { canUseUploadSource, conversationUploadScope } from "./upload-access.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import { KuloUserEntry } from "./ui-cards.js";
-import { UploadError, type KuloUploadStore } from "./uploads.js";
+import { UploadError, type KuloUploadStore, type StoredUploadRecord } from "./uploads.js";
+
+export interface ChatVoiceTarget {
+  topicId?: string; projectId?: string; principalId: string;
+  expectedProjectScope?: string | null; expectedConversationId?: number;
+}
 
 export interface ChatDeliveryDraft {
+  assistant?: P.TopicAssistant; assistantRevision?: number;
   topicId: string; conversationId: number; targetDeviceId: string; content: string; attachmentIds: string[];
+  projectScope?: string | null; sourceProjectScopes?: Record<string, string>;
   sourceScopes?: Record<string, string[]>; principalId: string; source?: ChatMessageSource; requestId?: string;
   receivedAt: number; whenBusy: "steer" | "followUp"; replyTo?: P.ChatReplyReference;
   agentDispatchIntent?: P.AgentDispatchIntent; voiceDelegation?: boolean; receipt?: DR.DeliveryReceiptIdentity;
@@ -44,27 +53,64 @@ export function assertChatDestination(st: Readonly<KuloDurableState>, d: Pick<Ch
   const t = st.topics?.[d.topicId];
   if (!t || t.deletedAt != null || t.conversationId !== d.conversationId) fail(404, "topic_deleted", "会话已删除。");
   if (!o?.allowArchived && t.archived) fail(409, "topic_archived", "会话已归档，请还原后再继续发送。");
+  return t;
 }
+
+export async function assertChatDraft(tx: D.Tx, d: ChatDeliveryDraft) {
+  const t = assertChatDestination(await tx.doc(KuloStateDoc), d);
+  if ((d.assistantRevision ?? 0) !== (t.assistantRevision ?? 0)) fail(409, "topic_assistant_changed", "本话题使用的 AI 已变更。请确认当前选择后再试。");
+  await chatProjectScope(tx, t, d.targetDeviceId, d.projectScope ?? null);
+  if ((t.targetDeviceId ?? "") !== d.targetDeviceId) fail(409, "target_device_busy", "目标设备已变更，请重试发送。");
+}
+
 export const chatRequestTargetKey = (cid: number, reqKey: string) => sha256(`${cid}:${reqKey}`);
-const uploadScope = (st?: Readonly<KuloDurableState>, cfg?: Readonly<SettingsAssistantState>) => (sc: string) => {
-  const m = /^conversation:(\d+)$/.exec(sc);
-  if (!m) return false;
-  const id = Number(m[1]);
-  return vals(st?.topics).some((t) => t.deletedAt == null && t.conversationId === id) || isActiveSettingsConversation(id, cfg);
+const assertSource = (scope: TicketReviewScope) => (r: StoredUploadRecord) => {
+  if (canUseUploadSource(scope, r) === false) forbidden();
 };
-export async function snapshotChatUploadScope(h: D.Harness, ctx: Ctx) {
-  const [st, cfg] = await Promise.all([h.snapshot(KuloStateDoc, ctx), h.snapshot(SettingsAssistantDoc, ctx)]);
-  return uploadScope(st, cfg);
+
+// Pin accessible source conversations before async redaction or transcription can race a rebind.
+export async function captureChatAttachmentSources(tx: D.Tx, up: KuloUploadStore, atts: P.ChatAttachment[], principalId: string) {
+  const sourceScopes: Record<string, string[]> = {}, sourceProjectScopes: Record<string, string> = {};
+  const scope = await ticketReviewScope(tx);
+  const canRead = conversationUploadScope(scope, { capture: sourceProjectScopes });
+  for (const a of atts) {
+    const r = a?.id ? up.getUpload(a.id, assertSource(scope))?.record : undefined;
+    if (!r) fail(400, "attachment_not_found", `附件 '${a?.name || a?.id || "unknown"}' 不存在或已失效，请重新上传后再发送。`);
+    if (r.internalOnly) fail(403, "attachment_forbidden", "内部资源不可作为普通附件发送。");
+    if (up.isUploadOwner(r, principalId)) continue;
+    const srcs = r.referenceScopes?.filter(canRead);
+    if (!srcs?.length) forbidden();
+    sourceScopes[a.id] = srcs!;
+  }
+  return { sourceScopes, sourceProjectScopes };
+}
+
+type ChatSources = Pick<ChatDeliveryDraft, "sourceScopes" | "sourceProjectScopes">;
+const transferGrants = (d: ChatSources) => d.sourceScopes ? { pinned: d.sourceProjectScopes ?? {} } : undefined;
+
+export async function assertChatAttachmentSources(tx: D.Tx, up: KuloUploadStore, d: ChatDeliveryDraft) {
+  await assertChatDraft(tx, d);
+  const scope = await ticketReviewScope(tx);
+  const canRead = conversationUploadScope(scope, transferGrants(d));
+  for (const id of d.attachmentIds) {
+    const orig = d.sourceScopes?.[id];
+    // A temporarily missing file must leave the admitted request recoverable.
+    if (!up.getUpload(id, assertSource(scope))) throw new UploadError("附件不存在", 404);
+    if (!up.canReadUpload(id, d.principalId, (s) => (!orig || orig.includes(s)) && canRead(s))) forbidden();
+  }
 }
 export async function bindChatAttachments(
   tx: D.Tx, up: KuloUploadStore, dest: Pick<ChatDeliveryDraft, "topicId" | "conversationId">,
   atts: Array<string | Pick<P.ChatAttachment, "id">>, pr: string,
-  ss?: ChatDeliveryDraft["sourceScopes"], o?: { allowArchived?: boolean },
+  o: ChatSources & { allowArchived?: boolean } = {},
 ) {
   const st = await tx.doc(KuloStateDoc);
-  assertChatDestination(st, dest, o);
-  const canRead = uploadScope(st, await tx.doc(SettingsAssistantDoc));
-  for (const [id, orig] of Object.entries(ss ?? {})) {
+  const topic = assertChatDestination(st, dest, o);
+  await chatProjectScope(tx, topic);
+  const scope = await ticketReviewScope(tx);
+  const canRead = conversationUploadScope(scope, transferGrants(o));
+  for (const a of atts) up.getUpload(typeof a === "string" ? a : a.id, assertSource(scope));
+  for (const [id, orig] of Object.entries(o.sourceScopes ?? {})) {
     if (!up.canReadUpload(id, pr, (s) => orig.includes(s) && canRead(s))) forbidden();
   }
   const elig = up.attachmentsForBinding(atts, pr, canRead);
@@ -79,23 +125,10 @@ export async function bindChatAttachments(
 }
 export async function stageChatAttachments(h: D.Harness, up: KuloUploadStore, k: string, d: ChatDeliveryDraft, ctx: Ctx): Promise<ChatDeliveryDraft> {
   return h.commit(async (tx) => {
-    const st = await tx.doc(KuloStateDoc);
-    assertChatDestination(st, d);
-    if ((st.topics?.[d.topicId]?.targetDeviceId ?? "") !== d.targetDeviceId) fail(409, "target_device_busy", "目标设备已变更，请重试发送。");
-    const canRead = uploadScope(st, await tx.doc(SettingsAssistantDoc));
-    const sourceScopes: Record<string, string[]> = {};
-    for (const id of d.attachmentIds) {
-      const r = up.getUpload(id)?.record;
-      if (!r) throw new UploadError("附件不存在", 404);
-      if (r.ownerId == null || r.ownerId === d.principalId) continue;
-      const srcs = r.referenceScopes?.filter(canRead);
-      if (!srcs?.length) forbidden();
-      sourceScopes[id] = srcs!;
-    }
-    const adm = { ...d, sourceScopes };
-    (await tx.doc(PendingChatAttachmentsDoc)).messages[k] = clone(adm);
+    await assertChatAttachmentSources(tx, up, d);
+    (await tx.doc(PendingChatAttachmentsDoc)).messages[k] = clone(d);
     await DR.writeDeliveryReceipt(tx, d.receipt, { topicId: d.topicId }, "admitted");
-    return adm;
+    return d;
   }, ctx);
 }
 export async function removePendingChatAttachments(tx: D.Tx, k: string) {
@@ -137,7 +170,10 @@ export async function repairHistoricalChatAttachments(h: D.Harness, up: KuloUplo
       const owners = new Set(["local", ...recs.flatMap((x) => (x?.ownerId ? [x.ownerId] : []))]);
       const owner = originalSender({ topicId: tid, requestId: reqId, content: text, attachments: atts, replyTo }, owners, st.chatRequestTargets?.[tk], r.fingerprint);
       if (!owner) return;
-      const canRead = uploadScope(st, await tx.doc(SettingsAssistantDoc));
+      const scope = await ticketReviewScope(tx);
+      if (recs.some((r) => r && canUseUploadSource(scope, r) === false)) return;
+      const canRead = conversationUploadScope(scope);
+      if (!canRead(sc)) return;
       if (atts.some((a) => !up.canReadUpload(a.id, owner, canRead))) return;
       await bindChatAttachments(tx, up, { topicId: tid, conversationId: cid }, atts, owner);
       (await tx.doc(DR.DeliveryReceiptDoc, k, {})).continuation.attachmentsBound = true;

@@ -8,7 +8,8 @@ import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { PROTO_KEYS, cloneDoc as clone, kset, own, readSafeText, vals } from "./capability-helpers.js";
 import { KuloStateDoc, hasPendingWorkspaceApply, isLegacyInternalUserEntry, transitionTicketStatus } from "./state.js";
-import { KuloUserEntry } from "./ui-cards.js";
+import { invalidateMovedSummary, markMemoryDeletion } from "./summary-source-doc.js";
+import { KuloUserEntry } from "./chat-submissions.js";
 
 export function lazyProjectEnvironment(id: string, cwd: string, resolve: () => Promise<ExecutionEnv>): ExecutionEnv {
   return new Proxy({ id, cwd } as ExecutionEnv, {
@@ -56,7 +57,7 @@ export const KuloProjectsDoc = defineDoc<KuloProjectsState & JsonObject>({
 });
 export interface ProjectHistoryMatch { topicId: string; title: string; entryId: number; role: "user" | "assistant"; excerpt: string }
 export interface RemoveProjectResult { deleted: string; projects: P.ProjectView[]; topics: P.TopicSummary[]; cleanupPending: boolean }
-export interface ProjectPatch { name?: string; notes?: string; workspaceDir?: string; deviceId?: string; expectedRevision?: number }
+export interface ProjectPatch { name?: string; notes?: string; workspaceDir?: string; deviceId?: string; expectedRevision?: number; dataPolicy?: P.ProjectRecord["dataPolicy"] }
 export interface KuloProjectsDependencies {
   harness: Harness; envManager: ProjectEnvManager; stopTicket: (id: string, reason: string) => Promise<unknown>;
   onChanged?: () => void | Promise<void>;
@@ -74,6 +75,13 @@ function revErr(): never {
 }
 function notFound(msg = "项目不存在。"): never {
   err(404, "project_not_found", msg);
+}
+// A local Env cannot certify Hub storage, inference, replicas, indexing, logs and notifications.
+// Refuse the policy before saving even an idempotency record or requesting directory access.
+export function assertProjectDataPolicy(policy: unknown): void {
+  if (policy !== undefined) {
+    err(409, "project_data_policy_unsupported", "当前无法保证资料只留在这台设备，已暂停。");
+  }
 }
 const clean = (v: string, name: string, max: number) => readSafeText(v, max, () => err(400, "invalid_project", `${name}无效。`));
 const isActiveTicket = (t: P.TicketRecord) => UNFINISHED.has(t.status) || hasPendingWorkspaceApply(t);
@@ -95,6 +103,7 @@ function reqPatchable(s: KuloProjectsState, id: string, expected: number): P.Pro
 export function assertProjectBinding(state: Readonly<KuloProjectsState> | undefined, id: string, expectedRevision?: number): P.ProjectRecord {
   const project = own(state?.projects, id);
   if (!project || project.deletedAt !== undefined) notFound("项目不存在或已删除。");
+  assertProjectDataPolicy(project.dataPolicy);
   if (state?.bindings[id]) err(409, "project_binding_pending", "项目目录正在重新关联，请稍后重试。");
   if (expectedRevision !== undefined && project.revision !== expectedRevision) revErr();
   return clone(project);
@@ -121,6 +130,13 @@ export class KuloProjects {
     });
 
   #view(project: P.ProjectRecord, state?: Readonly<KuloProjectsState>): P.ProjectView {
+    if (project.dataPolicy !== undefined) {
+      return {
+        id: project.id, dataPolicy: "device_only", availability: "unavailable", error: "当前无法保证资料只留在这台设备，已暂停。",
+        name: "已暂停的项目", deviceId: "", deviceName: "", workspaceDir: "", directoryId: "", notes: "",
+        grantRevision: 0, revision: 0, createdAt: 0, updatedAt: 0,
+      };
+    }
     const trust = this.#d.envManager.getExecutionTrustMode?.() ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
     const dev = this.#d.envManager.getEnvDescriptor(project.deviceId);
     const devReady = !dev || P.isWorkerEnvReady(dev, trust, { isLocal: Boolean(this.#d.envManager.isLocalEnv?.(dev.id)) });
@@ -152,16 +168,19 @@ export class KuloProjects {
     const [state, projects] = await Promise.all([this.#d.harness.snapshot(KuloStateDoc, ctx), this.#snap(ctx)]);
     return sortDesc(vals(state?.topics).filter((t) =>
       (projectId === undefined || (t.projectId ?? null) === projectId)
+      && (!t.projectId || own(projects?.projects, t.projectId)?.dataPolicy === undefined)
       && (includeDeleted || (t.deletedAt === undefined && (!t.projectId || own(projects?.projects, t.projectId)?.deletedAt === undefined))),
     )).map(clone);
   }
   async get(id: string, ctx: Context = BG, includeDeleted = false): Promise<P.ProjectRecord> {
     const s = await this.#snap(ctx);
+    if (includeDeleted) assertProjectDataPolicy(own(s?.projects, id)?.dataPolicy);
     return includeDeleted ? clone(own(s?.projects, id) ?? notFound()) : assertProjectBinding(s, id);
   }
 
   create(input: P.CreateProjectInput, ctx: Context = BG): Promise<P.ProjectView> {
     return this.#q.run(async () => {
+      assertProjectDataPolicy(input.dataPolicy);
       const req: P.CreateProjectInput = compact({
         commandId: clean(input.commandId, "操作编号", 256), name: clean(input.name, "项目名称", 120),
         deviceId: clean(input.deviceId, "设备", 100), workspaceDir: clean(input.workspaceDir, "项目目录", 4096),
@@ -209,6 +228,7 @@ export class KuloProjects {
 
   patch(id: string, patch: ProjectPatch, ctx: Context = BG): Promise<P.ProjectView> {
     return this.#q.run(async () => {
+      assertProjectDataPolicy(patch.dataPolicy);
       const project = await this.get(id, ctx, true);
       if (project.deletedAt !== undefined) notFound("项目不存在或已删除。");
       const prevBind = (await this.#snap(ctx))?.bindings[id];
@@ -323,6 +343,7 @@ export class KuloProjects {
       const now = Date.now();
       if (project.deletedAt === undefined) {
         Object.assign(project, { deletedAt: now, deletionId: `project-delete-${randomUUID()}`, revision: project.revision + 1, updatedAt: now });
+        await markMemoryDeletion(tx, { id: project.deletionId!, kind: "project", targetId: id, conversationIds: [...convIds], createdAt: now });
       }
       const bind = own(s.bindings, id);
       if (bind && bind.deviceId !== project.deviceId) addCleanup(s, bind.deviceId, id, now);
@@ -365,6 +386,7 @@ export class KuloProjects {
   async restore(id: string, ctx: Context = BG): Promise<P.ProjectView> {
     const project = await this.#mutate(ctx, async (s, tx) => {
       const cur = own(s.projects, id) ?? notFound();
+      assertProjectDataPolicy(cur.dataPolicy);
       this.#assertUnique(s, id, cur.deviceId, cur.directoryId);
       if (cur.deletedAt === undefined) return clone(cur);
       const delId = cur.deletionId, now = Date.now();
@@ -458,9 +480,11 @@ export class KuloProjects {
         const st = await tx.doc(KuloStateDoc);
         const cur = own(st.topics, topicId);
         if (!cur || cur.deletedAt !== undefined) err(404, "topic_not_found", "会话不存在或已删除。");
+        if (cur.projectId) assertProjectDataPolicy(own(projects.projects, cur.projectId)?.dataPolicy);
         if (cur.master) err(409, "master_topic_immutable", "默认主会话不能移入项目。");
         if ((cur.projectId ?? null) === projectId) return clone(cur);
         this.#assertNoTickets(vals(st.tickets), (t) => t.originTopicId === topicId || t.originConversationId === cur.conversationId);
+        await invalidateMovedSummary(tx, cur.conversationId);
         cur.projectId = projectId;
         cur.updatedAt = Date.now();
         return clone(cur);

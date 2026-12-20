@@ -6,6 +6,7 @@ import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import type { KuloIconName } from "../../kulo-icons";
 import { modelEffortOptions, type ProviderModelGroup } from "./settings-helpers";
+import { distinctLabels } from "./option-labels";
 
 const ROLE_ICONS: Readonly<Record<string, KuloIconName>> = {
   scout: "search", architect: "psychology", coder: "task-alt", checker: "shield", designer: "palette", writer: "edit",
@@ -143,9 +144,9 @@ export const ExpandableRow = ({
 };
 
 export function ProviderSelect({
-  ariaLabel, value, fallbackText, placeholder, options, isDisabled = false, layout = "settings", onChange,
+  label, ariaLabel, value, fallbackText, placeholder, options, isDisabled = false, layout = "settings", onChange,
 }: {
-  ariaLabel: string; value: string | null; fallbackText?: string; placeholder: string;
+  label?: string; ariaLabel: string; value: string | null; fallbackText?: string; placeholder: string;
   options: ReadonlyArray<{ value: string; label: string }>; isDisabled?: boolean;
   layout?: FieldLayout3; onChange: (key: string | null) => void;
 }) {
@@ -154,13 +155,17 @@ export function ProviderSelect({
   return (
     <Select aria-label={ariaLabel} variant="secondary" fullWidth className={fieldClass}
       placeholder={placeholder} value={value} isDisabled={isDisabled} onChange={(k) => onChange(k === null ? null : String(k))}>
-      <Label className="text-sm font-normal text-foreground">{t("供应商", "Provider")}</Label>
+      <Label className="text-sm font-normal text-foreground">{label ?? t("供应商", "Provider")}</Label>
       <Select.Trigger>
         <Select.Value className="truncate">{value === null && fallbackText ? fallbackText : undefined}</Select.Value>
         <Select.Indicator />
       </Select.Trigger>
       <Select.Popover className="motion-reduce:animate-none">
-        <ListBox>{options.map((i) => <ListBox.Item key={i.value} id={i.value} textValue={i.label}>{i.label}<ListBox.ItemIndicator /></ListBox.Item>)}</ListBox>
+        <ListBox>{options.map((i) => (
+          <ListBox.Item key={i.value} id={i.value} textValue={i.label}>
+            <span className="min-w-0 whitespace-normal break-words">{i.label}</span><ListBox.ItemIndicator />
+          </ListBox.Item>
+        ))}</ListBox>
       </Select.Popover>
     </Select>
   );
@@ -176,9 +181,12 @@ export function ModelComboBox({
 }) {
   const { t } = useI18n();
   const fieldClass = layout === "settings" ? "kulo-settings-row" : layout === "compact" ? "kulo-compact-row" : "kulo-form-field";
+  const names = distinctLabels(models, m => m.name || m.id, m => m.id);
+  const searchable = new Map(models.map(m => [names.get(m.id)!, `${m.name ?? ""} ${m.id}`.toLocaleLowerCase()]));
   return (
     <ComboBox key={providerKey} aria-label={ariaLabel} selectedKey={selectedId} variant="secondary" fullWidth
       menuTrigger="focus" className={fieldClass} isDisabled={isDisabled}
+      defaultFilter={(label, query) => query.toLocaleLowerCase().trim().split(/\s+/).every(term => searchable.get(label)?.includes(term))}
       onSelectionChange={(k) => { if (k !== null && models.some((m) => m.id === String(k))) onSelect(String(k)); }}>
       <Label className="text-sm font-normal text-foreground">{t("模型", "Model")}</Label>
       <ComboBox.InputGroup>
@@ -187,7 +195,18 @@ export function ModelComboBox({
       </ComboBox.InputGroup>
       <ComboBox.Popover className="motion-reduce:animate-none">
         <ListBox renderEmptyState={() => <span className="p-3 text-sm text-muted">{t("无匹配模型", "No matching models")}</span>}>
-          {models.map((i) => <ListBox.Item key={i.id} id={i.id} textValue={i.id}><span className="min-w-0 whitespace-normal break-all">{i.id}</span><ListBox.ItemIndicator /></ListBox.Item>)}
+          {models.map(i => {
+            const label = names.get(i.id)!;
+            return (
+              <ListBox.Item key={i.id} id={i.id} textValue={label}>
+                <span className="flex min-w-0 flex-col whitespace-normal break-all">
+                  <span>{label}</span>
+                  {label !== i.id && label === i.name && <span className="kulo-item-description">{i.id}</span>}
+                </span>
+                <ListBox.ItemIndicator />
+              </ListBox.Item>
+            );
+          })}
         </ListBox>
       </ComboBox.Popover>
     </ComboBox>
@@ -195,13 +214,13 @@ export function ModelComboBox({
 }
 
 export function ModelSelectionFields({
-  groups, providerId, modelId, thinkingLevel, onProviderChange, onModelChange, onThinkingChange,
-  isDisabled = false, isLoading = false, defaults = false, layout = "form",
+  groups, providerId, missingSource, modelId, thinkingLevel, onProviderChange, onModelChange, onThinkingChange,
+  isDisabled = false, isLoading = false, defaults = false, allowClear = true, layout = "form",
 }: {
-  groups: ProviderModelGroup[]; providerId: string; modelId: string; thinkingLevel: ThinkingEffort;
+  groups: ProviderModelGroup[]; providerId: string; missingSource?: string; modelId: string; thinkingLevel: ThinkingEffort;
   onProviderChange: (provider: string) => void; onModelChange: (model: string) => void;
   onThinkingChange: (effort: ThinkingEffort) => void;
-  isDisabled?: boolean; isLoading?: boolean; defaults?: boolean; layout?: FieldLayout3;
+  isDisabled?: boolean; isLoading?: boolean; defaults?: boolean; allowClear?: boolean; layout?: FieldLayout3;
 }) {
   const { t } = useI18n();
   const group = groups.find((i) => i.providerId === providerId);
@@ -209,20 +228,22 @@ export function ModelSelectionFields({
   const model = models.find((i) => i.id === modelId);
   const efforts = modelEffortOptions(model);
   const prefix = defaults ? t("默认", "Default ") : "";
+  const hasApps = Boolean(missingSource) || groups.some(g => g.providerId.startsWith("client:"));
   const unavailable = providerId === "kulo-gateway" ? t("兼容网关", "Compatible gateway") : providerId;
-  const placeholder = modelId && !model ? t(`${modelId}（未添加）`, `${modelId} (not added)`)
+  const placeholder = missingSource ? modelId : modelId && !model ? t(`${modelId}（未添加）`, `${modelId} (not added)`)
     : group && !models.length ? t("暂无已添加模型", "No models added") : t("未选择", "Not selected");
 
   return (
     <>
       <ProviderSelect
-        ariaLabel={t(`${prefix}供应商`, `${prefix}provider`)} layout={layout}
+        label={hasApps ? t("来源", "Source") : undefined}
+        ariaLabel={hasApps ? t(`${prefix}模型来源`, `${prefix}model source`) : t(`${prefix}供应商`, `${prefix}provider`)} layout={layout}
         placeholder={isLoading ? t("加载中…", "Loading…") : t("未选择", "Not selected")}
-        value={group ? providerId : null} fallbackText={providerId ? unavailable : undefined} isDisabled={isDisabled || isLoading}
-        options={[{ value: UNSELECTED, label: t("未选择", "Not selected") }, ...groups.map((i) => ({ value: i.providerId, label: i.label }))]}
+        value={group ? providerId : null} fallbackText={missingSource ?? (providerId ? unavailable : undefined)} isDisabled={isDisabled || isLoading}
+        options={[...(allowClear ? [{ value: UNSELECTED, label: t("未选择", "Not selected") }] : []), ...groups.map((i) => ({ value: i.providerId, label: i.label }))]}
         onChange={(k) => {
           const next = k === UNSELECTED || k === null ? "" : k;
-          if (next !== providerId) onProviderChange(next);
+          if (next !== providerId || (missingSource && k === UNSELECTED)) onProviderChange(next);
         }}
       />
       <ModelComboBox

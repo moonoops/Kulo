@@ -171,10 +171,11 @@ export const customizationValidateFingerprint = (sessionId: string, revision: nu
 export const externalPermissionFingerprint = (ticketId: string, runEpoch: number, permissionId: string): string =>
   hashConfirmationValue(["external_permission", ticketId, runEpoch, permissionId]);
 export const stagedApplyFingerprint = (i: {
+  expectedDigest?: string;
   ticketId: string; runEpoch: number; paths?: readonly string[];
   allowConflicts: boolean; sensitivePaths: readonly string[]; conflictFiles: readonly string[];
 }): string => hashConfirmationValue([
-  "staged_apply", i.ticketId, i.runEpoch, i.paths ? [...i.paths].sort() : null,
+  "staged_apply", i.ticketId, i.runEpoch, i.expectedDigest ?? null, i.paths ? [...i.paths].sort() : null,
   i.allowConflicts, [...i.sensitivePaths].sort(), [...i.conflictFiles].sort(),
 ]);
 export const hostActionFingerprint = (i: {
@@ -342,7 +343,7 @@ export class ActiveComputerHandoffTracker {
 export type ActionConfirmationPayload =
   | { kind: "customization_validate"; sessionId: string; revision: number; summary: string; changedFiles: string[] }
   | { kind: "external_permission"; ticketId: string; runEpoch: number; permissionId: string; title: string; choices: Array<{ id: string; label: string }> }
-  | { kind: "staged_apply"; ticketId: string; runEpoch: number; commandId: string; paths?: string[]; allowConflicts: boolean; sensitivePaths: string[]; conflictFiles: string[] }
+  | { kind: "staged_apply"; expectedDigest?: string; ticketId: string; runEpoch: number; commandId: string; paths?: string[]; allowConflicts: boolean; sensitivePaths: string[]; conflictFiles: string[] }
   | { kind: "memory_service_operation"; jobId: string; clientId: string; operation: "deploy" | "configure" | "uninstall"; deviceName: string; title: string; changes: string[] }
   | { kind: "host_action"; envId: string; envName: string; summary: string; commands: string[]; cwd?: string; timeoutMs?: number; ticketId?: string; runEpoch?: number; requestId?: string; executionMode?: ExecutionTrustMode }
   | { kind: "ticket_decision"; ticketId: string; runEpoch: number; question: string; options: TicketWaitOption[] }

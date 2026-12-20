@@ -15,8 +15,9 @@ import { createExternalAgentToolHandler } from "../packages/hub/src/external-age
 import { MainBrainAcpRunner, MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
 import { applyExternalRunSnapshotToTicket, pollExternalWorkerRun } from "../packages/hub/src/scheduler-external-settle.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
-import { KuloSettingsDoc } from "../packages/hub/src/settings-doc.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
+import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { createFakeAcpPipe } from "./helpers/acp-harness.js";
@@ -380,6 +381,7 @@ describe("3. MainBrainAcpRunner, scheduler-external-settle & kulo_collab_call ch
     fx.emitDelta(mkD(1, 1, "alpha-"));
     fx.emitDelta(mkD(2, 2, "beta-"));
     fx.emitDelta(mkD(2, 2, "beta-"));
+    await waitFor(() => fx.runner.getLiveOverlay(fx.convId)?.streamingText === "alpha-beta-gamma-");
     expect(fx.runner.getLiveOverlay(fx.convId)?.streamingText).toBe("alpha-beta-gamma-");
     fx.emitDelta(mkD(4, 4, "delta", "completed"));
     await t1.done;
@@ -630,10 +632,14 @@ describe("3. MainBrainAcpRunner, scheduler-external-settle & kulo_collab_call ch
     // Timeout settlement via pollExternalWorkerRun sets blocked report with preserved sessionId cleanly
     const toTicket: TicketRecord = {
       ...tkC1, id: "T-TO", status: "running", runEpoch: 1,
-      externalExecution: { ...tkC1.externalExecution!, runId: "run-to", binding: { kind: "codex", envId: "local", verifiedAt: 1 } },
+      externalExecution: { ...tkC1.externalExecution!, runId: "run-to" },
+      delegation: { ...tkC1.delegation!, admission: { runId: "run-to", runEpoch: 1, sentAt: 1 } },
     };
     const toState = { tickets: { "T-TO": toTicket } };
-    const toCommit = vi.fn(async (fn: (tx: { doc: () => Promise<typeof toState> }) => Promise<unknown>) => fn({ doc: async () => toState }));
+    const projectState = await fx.hub.harness.snapshot(KuloProjectsDoc, BG);
+    const settings = await fx.hub.harness.snapshot(KuloSettingsDoc, BG);
+    const readDoc = async (doc: unknown) => doc === KuloProjectsDoc ? projectState : doc === KuloSettingsDoc ? settings : toState;
+    const toCommit = vi.fn(async (fn: (tx: { doc: typeof readDoc }) => Promise<unknown>) => fn({ doc: readDoc }));
     await pollExternalWorkerRun({
       envManager: {
         getEnvDescriptor: () => makeEnvDescriptor({ id: "local", rootDir: ws }),
@@ -642,7 +648,7 @@ describe("3. MainBrainAcpRunner, scheduler-external-settle & kulo_collab_call ch
       } as never,
       uploads: new KuloUploadStore(j(root, "u3")), getMaxConcurrentWorkers: () => 2,
     }, { ticketId: "T-TO", runEpoch: 1, promptOverride: null }, 0, {
-      commit: toCommit, snapshot: async () => toState, now: () => Date.now(), setTimer: () => () => {},
+      commit: toCommit, snapshot: readDoc, now: () => Date.now(), setTimer: () => () => {},
     } as never, {} as never);
     expect(toTicket.latestReport?.state).toBe("blocked");
     expect(toTicket.latestReport?.summary).toContain("sessionId");

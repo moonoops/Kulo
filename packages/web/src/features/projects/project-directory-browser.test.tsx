@@ -42,6 +42,32 @@ const baseOpts = (patch: Partial<UseCreateProjectDialogOptions> = {}): UseCreate
 });
 
 describe("useCreateProjectDialog", () => {
+  it("never sends names or paths in device-only mode, including stale callbacks and in-flight browsing", async () => {
+    let finish!: (v: ProjectDirectoryListing) => void;
+    const list = vi.fn(() => new Promise<ProjectDirectoryListing>((resolve) => { finish = resolve; }));
+    const opts = baseOpts({ listDirectories: list });
+    let form = renderHook(opts);
+    form.setNameValue("private");
+    form.setDirectoryValue("/private");
+    form = renderHook(opts);
+    const old = form;
+    const pending = form.browse();
+    form.setDeviceOnly(true);
+    expect(opts.listDirectories).toHaveBeenCalledTimes(1);
+    finish(listing);
+    await pending;
+    form = renderHook(opts);
+    expect(form).toMatchObject({ deviceOnly: true, name: "private", directory: "/private", browsing: false, listing: undefined });
+    for (const attempt of [old, form]) {
+      await attempt.browse("/private");
+      await attempt.create();
+    }
+    expect(opts.listDirectories).toHaveBeenCalledTimes(1);
+    expect(opts.createProject).not.toHaveBeenCalled();
+    form.setDeviceOnly(false);
+    expect(renderHook(opts)).toMatchObject({ deviceOnly: false, name: "private", directory: "/private" });
+  });
+
   it("uses native Finder picker for current device, auto-fills safely, preserves manual edits, and skips auto-fill in new mode", async () => {
     const pickDirectory = vi.fn() .mockResolvedValueOnce("/Users/demo/Documents/FirstRepo")
       .mockResolvedValueOnce("/Users/demo/Documents/SecondRepo") .mockResolvedValueOnce("/Users/demo/Documents/ThirdRepo")

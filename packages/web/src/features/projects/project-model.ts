@@ -30,7 +30,7 @@ export function projectTickets(projectId: string, topics: readonly P.TopicSummar
 type KnownDev = Pick<P.InterconnectedDevice, "id" | "name" | "status" | "rootDir" | "deviceKind" | "info">;
 export function projectDevices(envs: readonly P.EnvNodeDescriptor[], projects: readonly P.ProjectView[], known: readonly KnownDev[] = [], currentDeviceId?: string): ProjectDevice[] {
   const m = new Map<string, ProjectDevice>(
-    projects.map((p) => [p.deviceId, { id: p.deviceId, name: p.deviceName, online: p.availability === "ready", rootDir: "" }]),
+    projects.filter((p) => p.dataPolicy === undefined).map((p) => [p.deviceId, { id: p.deviceId, name: p.deviceName, online: p.availability === "ready", rootDir: "" }]),
   );
   const nm = new Map(known.map((d) => [d.id, d.name]));
   for (const d of known) m.set(d.id, { id: d.id, name: d.name, online: d.status === "online", rootDir: d.rootDir });

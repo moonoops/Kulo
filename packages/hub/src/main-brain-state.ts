@@ -1,0 +1,64 @@
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import * as D from "@earendil-works/pi-durable";
+import type * as P from "@kulo/protocol";
+
+type Sessions = Record<string, P.MainBrainSessionBinding>;
+type BindingState = { sessions: Sessions; byAssistant?: Sessions } & D.JsonObject;
+export const MainBrainStateDoc = D.defineDoc<BindingState>({
+  kind: "kulo.main_brain", version: 1, scope: "session",
+  initial: () => ({ sessions: {} }) as BindingState,
+  checkpointWhen: (_v, _o, i) => i.deltasSinceBase >= 16,
+});
+
+export function bindingKey(cid: number, assistant: P.TopicAssistant) {
+  const mb = assistant.mainBrain;
+  return JSON.stringify([cid, mb?.provider, mb?.clientId, mb?.modelId]);
+}
+
+export function isDetachedOwner(cid: number, current?: P.TopicAssistant, owner?: P.TopicAssistant) {
+  return Boolean(owner && (!current || bindingKey(cid, current) !== bindingKey(cid, owner)));
+}
+
+/** Keep an independent review in the transcript without handing it to an API owner. */
+export async function writeDetachedAnswer(tx: D.Tx, cid: number, requestId: string, draft: D.EntryDraft) {
+  const conversationId = cid as D.ConversationId;
+  if (await tx.submissionByRequest(conversationId, requestId)) return;
+  const entry = await tx.appendEntry(conversationId, draft);
+  await tx.appendEntry(conversationId, { kind: "kulo.topic.review-scope", edits: [{ target: entry.id, action: "omit" }] });
+  await tx.createSubmission({ type: "write", status: "done", conversationId, requestId, entry: entry.id });
+}
+
+export async function getMainBrainBinding(tx: Pick<D.Tx, "doc">, cid: number, assistant: P.TopicAssistant) {
+  if (!assistant.mainBrain) return undefined;
+  const doc = await tx.doc(MainBrainStateDoc);
+  const binding = doc.sessions?.[String(cid)];
+  const key = bindingKey(cid, assistant);
+  if (binding?.assistant && bindingKey(cid, binding.assistant) === key) return binding;
+  if (!assistant.mainBrain.clientId && binding?.assistant?.mainBrain?.provider === assistant.mainBrain.provider
+      && binding.assistant.mainBrain.modelId === assistant.mainBrain.modelId) return binding;
+  if (binding && !binding.assistant && (!assistant.mainBrain.clientId || binding.clientId === assistant.mainBrain.clientId)) return binding;
+  return doc.byAssistant?.[key] as P.MainBrainSessionBinding | undefined;
+}
+
+export async function forgetMainBrainSession(tx: Pick<D.Tx, "doc">, cid: number, sessionId: string) {
+  const doc = await tx.doc(MainBrainStateDoc);
+  if (doc.sessions[String(cid)]?.sessionId === sessionId) delete doc.sessions[String(cid)];
+  for (const [key, binding] of Object.entries(doc.byAssistant ?? {})) {
+    if (key.startsWith(`[${cid},`) && binding.sessionId === sessionId) delete doc.byAssistant![key];
+  }
+}
+
+const BINDING_KEYS = ["clientId", "envId", "sessionId", "syncedThroughEntryId", "toolSurfaceVersion", "posture", "projectScope", "memoryScope", "fingerprint", "assistantRevision"] as const;
+export async function saveMainBrainBinding(
+  harness: D.Harness, cid: number, prev: P.MainBrainSessionBinding | undefined, next: P.MainBrainSessionBinding, detached = false,
+) {
+  if (prev && BINDING_KEYS.every((k) => prev[k] === next[k])
+    && JSON.stringify(prev.assistant) === JSON.stringify(next.assistant)
+    && JSON.stringify(prev.instructionState ?? null) === JSON.stringify(next.instructionState ?? null)) return;
+  await harness.commit(async (tx) => {
+    const doc = await tx.doc(MainBrainStateDoc);
+    doc.sessions ??= {};
+    if (next.assistant) (doc.byAssistant ??= {})[bindingKey(cid, next.assistant)] = next;
+    if (!detached) doc.sessions[String(cid)] = next;
+  }, BG);
+}

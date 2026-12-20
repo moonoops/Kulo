@@ -1,0 +1,100 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
+import * as P from "@kulo/protocol";
+
+export class MainBrainScopeError extends Error {}
+export type MainBrainTopicMeta = Partial<Pick<P.TopicSummary, "projectId" | "targetDeviceId" | "archived" | "deletedAt" | "conversationId">>;
+interface ScopeReader {
+  getTopicMeta?: (topicId: string) => Promise<MainBrainTopicMeta | undefined>;
+  listProjects?: () => Promise<P.ProjectView[]>;
+}
+const changed = "话题或项目的访问权限已变更，请重新打开话题后再试。";
+
+export function assertPinnedChatClient(
+  settings: { model: Pick<P.ModelGatewayConfig, "mainBrain">; externalClients?: Readonly<Record<string, P.ExternalClientConnection>> },
+  chosen: P.MainBrainConfig, previous: P.ExternalClientConnection,
+) {
+  if (!chosen.clientId) return;
+  const selection = settings.model.mainBrain;
+  const current = settings.externalClients?.[chosen.clientId];
+  if (!selection || selection.clientId !== chosen.clientId || selection.modelId !== chosen.modelId
+    || !current || !P.verifiedChatModel(current, selection) || current.kind !== previous.kind
+    || current.envId !== previous.envId || current.version !== previous.version || current.verifiedAt !== previous.verifiedAt
+    || current.accountRef !== previous.accountRef || current.executable !== previous.executable || current.agentRef !== previous.agentRef) {
+    throw new MainBrainScopeError("所选 AI 连接已变化，请重新确认后发送。");
+  }
+}
+
+export function hasValidProjectGrant(project: P.ProjectRecord): boolean {
+  return Boolean(project.dataPolicy === undefined && project.id && project.deletedAt == null && project.deviceId && project.directoryId
+    && Number.isSafeInteger(project.grantRevision) && project.grantRevision > 0
+    && typeof project.workspaceDir === "string" && !project.workspaceDir.includes("\0")
+    && (project.platform === "win32" ? path.win32 : path.posix).isAbsolute(project.workspaceDir)
+    && !project.workspaceDir.split(/[\\/]/).includes(".."));
+}
+
+export function projectScopeKey(project: P.ProjectRecord): string {
+  return createHash("sha256").update(JSON.stringify([
+    project.id, project.deviceId, project.directoryId, project.workspaceDir, project.grantRevision,
+  ])).digest("hex");
+}
+
+export function resolveMainBrainScope(meta: MainBrainTopicMeta | undefined, cid: number, projects: P.ProjectView[]) {
+  if (!meta || meta.archived || meta.deletedAt != null || (meta.conversationId !== undefined && meta.conversationId !== cid)) {
+    throw new MainBrainScopeError(changed);
+  }
+  const topicMeta = { projectId: meta.projectId ?? undefined, targetDeviceId: meta.targetDeviceId };
+  const project = topicMeta.projectId ? projects.find((p) => p.id === topicMeta.projectId) : undefined;
+  if (topicMeta.projectId !== undefined) {
+    if (project?.dataPolicy !== undefined) throw new MainBrainScopeError("当前无法保证资料只留在这台设备，已暂停。");
+    if (!project || project.error || !hasValidProjectGrant(project)) throw new MainBrainScopeError(changed);
+    if (project.availability === "offline") throw new MainBrainScopeError("项目设备离线，请等它上线后再试。");
+    if (project.availability !== "ready") throw new MainBrainScopeError(changed);
+    if (topicMeta.targetDeviceId && topicMeta.targetDeviceId !== project.deviceId) {
+      throw new MainBrainScopeError("指定设备与项目所在设备不一致，请先确认执行设备。");
+    }
+  }
+  const projectScope = project ? projectScopeKey(project) : undefined;
+  return { topicMeta, project, projectScope, projects: project ? [project] : projects.filter((p) => p.dataPolicy === undefined) };
+}
+
+export async function readMainBrainScope(d: ScopeReader, tid: string, cid: number) {
+  try {
+    const meta = d.getTopicMeta ? await d.getTopicMeta(tid) : {};
+    const projects = await d.listProjects?.() ?? [];
+    return resolveMainBrainScope(meta, cid, projects);
+  } catch (err) {
+    if (err instanceof MainBrainScopeError) throw err;
+    throw new MainBrainScopeError("暂时无法核实话题和项目权限，请稍后重试。");
+  }
+}
+
+type Scope = ReturnType<typeof resolveMainBrainScope>;
+
+export function mainBrainWorkspace(scope: Scope, federated: boolean, env: P.EnvNodeDescriptor | undefined, localId: string) {
+  const p = scope.project;
+  if (p) {
+    if (!env?.online || (env.id !== p.deviceId && (federated || env.id !== localId))) {
+      throw new MainBrainScopeError("项目设备上的 AI 暂不可用，请检查设备连接和 AI 设置。");
+    }
+    if (federated) {
+      if (!env.capabilities.includes(P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY)) {
+        throw new MainBrainScopeError("这台设备还不能核对项目目录权限，请先更新 Kulo。");
+      }
+      return { cwd: p.workspaceDir, projectId: p.id, directoryId: p.directoryId, grantRevision: p.grantRevision };
+    }
+  }
+  return { cwd: federated && env?.rootDir && path.isAbsolute(env.rootDir) ? env.rootDir : "/" };
+}
+
+export async function assertMainBrainScopeCurrent(
+  d: ScopeReader, tid: string, cid: number, expected: Scope,
+  federated: boolean, env: () => P.EnvNodeDescriptor | undefined, localId: string,
+) {
+  if (!d.getTopicMeta) return;
+  const current = await readMainBrainScope(d, tid, cid);
+  if (current.projectScope !== expected.projectScope || current.topicMeta.targetDeviceId !== expected.topicMeta.targetDeviceId) {
+    throw new MainBrainScopeError(changed);
+  }
+  mainBrainWorkspace(current, federated, env(), localId);
+}

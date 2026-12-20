@@ -217,7 +217,7 @@ function mkToolFx(textOnly = false) {
 function mkClassifier(output = '{"action":"retain"}', bg?: ReturnType<typeof vi.fn>) {
   const dir = useTempDir("kulo-notif-");
   const complete = vi.fn().mockImplementation(async () => ({ stopReason: "stop", content: [{ type: "text", text: output }] }));
-  const getModel = vi.fn().mockReturnValue({ maxTokens: 4000 });
+  const getModel = vi.fn().mockReturnValue({ maxTokens: 4000, baseUrl: "http://127.0.0.1:8080/v1" });
   const selected = { model: { provider: "p1", modelId: "m1" } };
   const host = {
     stateDir: dir, models: { getModel, completeSimple: complete } as unknown as Models,
@@ -687,6 +687,10 @@ describe("native Android model tools (v3) & notification classifier", () => {
     const bgF = mkClassifier(RET, bg);
     eq([(await bgF.run({ notificationId: "1".repeat(64) })).decision, calls(bgF.complete)], [{ action: "clear", advertisement: true }, 0]);
     eq([(await bgF.run({ notificationId: "2".repeat(64) })).decision, calls(bg), calls(bgF.complete)], [{ action: "retain" }, 2, 1]);
+    const blocked = mkClassifier(RET, vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce("bad"));
+    blocked.getModel.mockReturnValue({ maxTokens: 4000, baseUrl: "https://untouched.example/v1" });
+    for (const key of ["3", "4"]) is((await blocked.run({ notificationId: key.repeat(64) })).error, "notification_model_required");
+    expect(blocked.complete).not.toHaveBeenCalled();
     const f = mkClassifier();
     const sec = { notification: { ...sample.notification, text: "private-token" } };
     const first = await f.run(sec);

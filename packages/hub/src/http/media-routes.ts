@@ -11,11 +11,12 @@ import { KuloHttpError } from "../core/errors.js";
 import { readJsonObject, withRequestAbortSignal } from "../core/http-router.js";
 import { compact } from "../core/validation.js";
 import { MediaThumbnailCache } from "../media-thumbnails.js";
+import type { MediaTargetScope } from "../upload-access.js";
 import {
   KuloUploadStore, MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES, MEDIA_UPLOAD_LIMITS,
   UploadError, VISION_IMAGE_MIMES, type LoadedUpload, type UploadPresentationInput,
 } from "../uploads.js";
-import { resolveHttpRequestOrigin } from "./authority.js";
+import { hasPersonalAccess, resolveHttpRequestOrigin, type HubRequestAuthority } from "./authority.js";
 import { decodeUriParam, encodeDispositionFilename, writeResponse } from "./context.js";
 import { matchesIfNoneMatch } from "./static-assets.js";
 
@@ -24,8 +25,11 @@ export { matchesIfNoneMatch };
 export interface MediaHttpOptions {
   uploads: KuloUploadStore; thumbnailsDir?: string; thumbnailCache?: MediaThumbnailCache;
   authenticate: (req: IncomingMessage, url: URL) => string | undefined;
+  requestAuthority?: (req: IncomingMessage, url: URL) => HubRequestAuthority;
   isMobileConnector?: (req: IncomingMessage) => boolean;
   isPrincipalActive?: (principalId: string) => boolean;
+  assertUploadTarget?: (target: MediaTargetScope) => Promise<string | undefined>;
+  resolveReadChecker?: (principalId: string, personal: boolean) => Promise<(record: LoadedUpload["record"]) => boolean>;
   canReadScope?: (principalId: string, scopeId: string) => boolean | Promise<boolean>;
   resolveScopeChecker?: (principalId: string) => Promise<(scopeId: string) => boolean>;
   sessionTtlMs?: number; now?: () => number;
@@ -138,7 +142,11 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
   const now = options.now ?? Date.now;
   const ttl = options.sessionTtlMs ?? 30 * 60 * 1000;
   if (!Number.isFinite(ttl) || ttl < 1000 || ttl > 24 * 60 * 60 * 1000) throw new Error("Invalid media session lifetime");
-  const sessions = new Map<string, { principalId: string; expiresAt: number }>();
+  const sessions = new Map<string, { principalId: string; expiresAt: number; personal: boolean }>();
+  const personalAccess = (req: IncomingMessage, url: URL, principal: string) => {
+    const auth = options.requestAuthority?.(req, url);
+    return !!auth && auth.principalId === principal && hasPersonalAccess(auth);
+  };
   const ownsThumbs = !options.thumbnailCache && Boolean(options.thumbnailsDir);
   const thumbs = options.thumbnailCache ??
     (options.thumbnailsDir ? new MediaThumbnailCache({ dir: options.thumbnailsDir, uploadsDir: options.uploads.dir, now }) : undefined);
@@ -155,7 +163,7 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
     }
     return true;
   };
-  const fromCookie = (req: IncomingMessage): string | undefined => {
+  const fromCookie = (req: IncomingMessage) => {
     const raw = req.headers.cookie;
     const id = raw && raw.length <= 8192 ? COOKIE_RE.exec(raw)?.[1] : undefined;
     const s = id ? sessions.get(id) : undefined;
@@ -163,7 +171,7 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
       if (id) sessions.delete(id);
       return;
     }
-    return s.principalId;
+    return s;
   };
   const reqAuth = (p: string | undefined) => (!p || !active(p) ? upErr("Unauthorized", 401) : p);
   const handleSession = (req: IncomingMessage, res: ServerResponse, url: URL): void => {
@@ -177,15 +185,40 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
     if (sessions.size >= 256) sessions.delete(sessions.keys().next().value!);
     const id = crypto.randomBytes(24).toString("hex");
     const expiresAt = now() + ttl;
-    sessions.set(id, { principalId: principal, expiresAt });
+    sessions.set(id, { principalId: principal, expiresAt, personal: personalAccess(req, bearerUrl, principal) });
     res.setHeader("set-cookie", `${COOKIE_NAME}=${id}; Path=/api/uploads/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(ttl / 1000)}${reqOrigin.startsWith("https://") ? "; Secure" : ""}`);
     sendMediaJson(res, 200, { expiresAt, limits: MEDIA_UPLOAD_LIMITS });
   };
+  const accessCheck = async (principal: string, personal: boolean) => {
+    const check = await options.resolveReadChecker?.(principal, personal);
+    return check && ((record: LoadedUpload["record"]) => {
+      if (!check(record)) upErr("无权访问此资源", 403);
+    });
+  };
   const handleUpload = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
     const principal = reqAuth(options.authenticate(req, url));
+    const scope: MediaTargetScope = {};
+    let sourceProjectId: string | undefined;
+    const checkTarget = async (fields: Record<string, unknown>) => {
+      for (const key of ["projectId", "topicId"] as const) {
+        const value = fields[key];
+        if (value === undefined) continue;
+        if (typeof value !== "string" || !value.trim() || (scope[key] !== undefined && scope[key] !== value)) upErr("无效的附件目标");
+        scope[key] = value;
+      }
+      if (fields.dataPolicy !== undefined || fields.data_policy !== undefined) {
+        scope.dataPolicy = fields.dataPolicy !== undefined ? fields.dataPolicy : fields.data_policy;
+      }
+      if (Object.keys(scope).length) sourceProjectId = await options.assertUploadTarget?.(scope);
+    };
+    for (const key of ["projectId", "topicId", "dataPolicy"]) {
+      if (url.searchParams.getAll(key).length > 1) upErr("重复的附件目标");
+    }
+    await checkTarget(Object.fromEntries(url.searchParams));
     const uploadId = req.headers["x-upload-id"];
     if (uploadId !== undefined && (typeof uploadId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(uploadId))) upErr("无效的上传标识");
     const idempotencyKey = uploadId === undefined ? undefined : `upload:${JSON.stringify([principal, uploadId])}`;
+    const checkReuse = idempotencyKey ? await accessCheck(principal, false) : undefined;
     const presentation = url.searchParams.get("presentation") ?? undefined;
     if (presentation !== undefined && presentation !== "voice") upErr("无效的附件展示类型");
     const rawDur = url.searchParams.get("recordedDuration");
@@ -199,6 +232,7 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
         if (err instanceof KuloHttpError && err.status === 413) upErr("Base64 上传过大，请使用文件上传", 413);
         upErr("无效的上传内容");
       });
+      await checkTarget(body);
       const raw = typeof body.dataBase64 === "string" ? body.dataBase64.trim() : "";
       const dataUrl = /^data:([^;,\s]+)?(?:;[^,]+)?,([\s\S]+)$/i.exec(raw);
       const encoded = (dataUrl ? dataUrl[2] ?? "" : raw).replace(/\s+/g, "");
@@ -209,7 +243,7 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
         attachment: options.uploads.saveUpload({
           name: typeof body.name === "string" ? body.name : undefined,
           mimeType: typeof body.mimeType === "string" ? body.mimeType : dataUrl?.[1],
-          bytes, ownerId: principal, idempotencyKey, ...voice,
+          bytes, ownerId: principal, sourceProjectId, idempotencyKey, checkReuse, ...voice,
         }),
       });
     }
@@ -220,18 +254,20 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
       const attachment = await options.uploads.saveUploadStream({
         name, mimeType: url.searchParams.get("mimeType") ?? (ct || undefined),
         stream: req.iterator({ destroyOnReturn: false }), ownerId: principal,
-        signal: req.aborted ? AbortSignal.abort() : signal, idempotencyKey, ...voice,
+        signal: req.aborted ? AbortSignal.abort() : signal, sourceProjectId, idempotencyKey, checkReuse, ...voice,
       });
       if (!req.readableEnded) req.resume();
       sendMediaJson(res, 201, { attachment });
     });
   };
   const handleRead = async (req: IncomingMessage, res: ServerResponse, url: URL, rawId: string, sub?: string): Promise<void> => {
-    const principal = reqAuth(options.authenticate(req, url) ?? fromCookie(req));
-    const loaded = options.uploads.getUpload(decodeUriParam(rawId, () => new UploadError("无效的资源标识", 400)));
+    const authenticated = options.authenticate(req, url), session = authenticated ? undefined : fromCookie(req);
+    const principal = reqAuth(authenticated ?? session?.principalId);
+    const check = await accessCheck(principal, session?.personal ?? personalAccess(req, url, principal));
+    const loaded = options.uploads.getUpload(decodeUriParam(rawId, () => new UploadError("无效的资源标识", 400)), check);
     if (!loaded) upErr("Attachment not found", 404);
     if (loaded.record.internalOnly) upErr("内部资源不可直接访问", 403);
-    if (!await authorizeRead(loaded, principal)) upErr("无权访问此资源", 403);
+    if (!check && !await authorizeRead(loaded, principal)) upErr("无权访问此资源", 403);
     if (sub === "/preview" || sub === "/view") return serveHtmlPreview(req, res, loaded, sub === "/view");
     if (sub === "/meta") {
       if (req.method === "HEAD") writeResponse(res, 200, { "cache-control": "no-store", "content-type": "application/json; charset=utf-8" });
@@ -281,14 +317,14 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
         return true;
       } catch (error) {
         if (req.aborted) return true;
-        if (!(error instanceof UploadError)) throw error;
+        if (!(error instanceof UploadError || error instanceof KuloHttpError)) throw error;
         if (res.headersSent) res.destroy(error);
         else {
           if (!req.complete && req.method === "POST") {
             res.setHeader("connection", "close");
             req.resume();
           }
-          sendMediaJson(res, error.status, { error: error.message });
+          sendMediaJson(res, error.status, { error: error.message, ...(error instanceof KuloHttpError && { code: error.code }) });
         }
         return true;
       }

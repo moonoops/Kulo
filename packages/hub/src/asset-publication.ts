@@ -22,6 +22,8 @@ import {
   isOrchestratorConversation, resolveTicketExecutionScope, type KuloDurableState,
 } from "./state.js";
 import { UiCardError, type KuloUiCards, type UiAssetPublicationInput, type UiCardSource, type UiDiagramPublicationInput } from "./ui-cards.js";
+import { ticketReviewScope, type TicketReviewScope } from "./ticket-review.js";
+import { assertMediaSourcePolicy, canUseUploadSource, snapshotUploadScope } from "./upload-access.js";
 import { KuloUploadStore, UploadError, VISION_IMAGE_MIMES } from "./uploads.js";
 
 export interface AssetInspectionInput { assetId: string; offset?: number; limit?: number }
@@ -305,12 +307,11 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
     }
   };
 
-  const receivedAsset = (
-    state: KuloDurableState | undefined, settings: Readonly<SettingsAssistantState> | undefined,
-    api: ToolExecutionApi, input: UiAssetPublicationInput,
-  ) => {
+  const receivedAsset = (scope: TicketReviewScope, api: ToolExecutionApi, input: UiAssetPublicationInput) => {
+    const { state, settings } = scope;
     const caller = callerSource(state, settings, api);
     if (input.ticketId) ownedTicket(state, input.ticketId, caller);
+    assertMediaSourcePolicy(scope, caller.source);
     const actor = Number(api.conversationId);
     const scopes = new Set([`conversation:${actor}`]);
     const tickets = caller.ticket
@@ -324,7 +325,9 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
       scopes.add(`conversation:${t.originConversationId ?? Number(ROOT_CONVERSATION_ID)}`);
     }
     for (const c of vals(state?.subagents)) if (tids.has(c.ticketId)) scopes.add(`conversation:${c.conversationId}`);
-    const loaded = opts.uploads.getUpload(input.assetId!);
+    const loaded = opts.uploads.getUpload(input.assetId!, (r) => {
+      checkCard(canUseUploadSource(scope, r) !== false, "asset_reference_denied", "无权使用这份附件。", 403);
+    });
     const canReadScope = (s: string) => scopes.has(s);
     checkCard(loaded && opts.uploads.canReadUpload(loaded.record.id, `agent:${actor}`, canReadScope), "asset_reference_denied", "当前聊天或任务尚未收到这份附件，无法发送。", 403);
     const isInternalOverflow = Boolean(
@@ -383,15 +386,14 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
 
       if (input.assetId) {
         checkCard(input.path === `asset:${input.assetId}`, "invalid_asset_publication", "path 和 asset_id 只能选择一个。");
-        const { state, settings } = await snapBoth(api, ctx);
-        const init = receivedAsset(state, settings, api, input);
+        const init = receivedAsset(await snapshotUploadScope(api, ctx), api, input);
         checkCard(
           reviewOnly || !init.isInternalOverflow, "internal_overflow_asset_not_publishable",
           "该资产属于内部超长汇报溢出文本，仅供主 Agent 使用 kulo_inspect_asset 分页审阅，不可直接发布给用户。", 403,
         );
         return await runStageOrPub(Boolean(init.ticket), init.source, async () => init.asset, async (tx, asset) => {
           const doc = await tx.doc(KuloStateDoc);
-          const cur = receivedAsset(doc, await tx.doc(SettingsAssistantDoc), api, input);
+          const cur = receivedAsset(await ticketReviewScope(tx), api, input);
           checkScope(cur.source.conversationId === init.source.conversationId && cur.ticket?.runEpoch === init.ticket?.runEpoch, "附件发送期间任务归属或执行资格已变化。");
           finalizeCommit(doc, asset, cur.source.conversationId, actor, cur.ticket, Boolean(cur.ticket), reviewOnly, input, cur.canReadScope);
         });
@@ -469,12 +471,13 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
   };
 
   const inspectAsset = async (input: UiAssetPublicationInput & { offset?: number; limit?: number }, api: ToolExecutionApi, ctx: Context) => {
-    const { state, settings } = await snapBoth(api, ctx);
+    const scope = await snapshotUploadScope(api, ctx);
+    const { state, settings } = scope;
     checkCard(
       isOrchestratorConversation(api.conversationId, state) || isActiveSettingsConversation(api.conversationId, settings),
       "asset_review_denied", "只有主 Agent 可以审核待交付产物。", 403,
     );
-    const asset = input.assetId ? receivedAsset(state, settings, api, input).asset : await publish(input, api, ctx, true);
+    const asset = input.assetId ? receivedAsset(scope, api, input).asset : await publish(input, api, ctx, true);
     if (asset.kind === "image") {
       const agent = await api.agent(ctx);
       const model = agent.model && api.models.getModel(agent.model.provider, agent.model.modelId);
@@ -482,6 +485,7 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
         model?.input.includes("image"), "asset_review_vision_required",
         "当前主模型不支持图片审阅；如为用户明确请求的手机原图截图，可直接调用 kulo_publish_asset 发布，无需先审阅。", 409,
       );
+      if (input.assetId) receivedAsset(await snapshotUploadScope(api, ctx), api, input);
     }
     return inspectAssetContent({ assetId: asset.id, offset: input.offset, limit: input.limit }, opts.uploads);
   };

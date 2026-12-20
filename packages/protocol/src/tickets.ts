@@ -49,12 +49,14 @@ export function resolveEffectiveExecutionMode(input: EffectiveExecutionModeInput
 // --- Projects & Wait Options ---
 
 export interface ProjectRecord {
+  /** A strict request must never be silently treated as an ordinary directory grant. */
+  dataPolicy?: "device_only";
   id: string; name: string; deviceId: string; workspaceDir: string; directoryId: string;
   revision: number; grantRevision: number; notes: string; scratchRoot?: string; platform?: string;
   createdAt: number; updatedAt: number; deletedAt?: number; deletionId?: string;
 }
 export interface ProjectView extends ProjectRecord { availability: "ready" | "offline" | "unavailable"; deviceName: string; error?: string }
-export interface CreateProjectInput { commandId: string; name: string; deviceId: string; workspaceDir: string; createDirectory?: boolean }
+export interface CreateProjectInput { commandId: string; name: string; deviceId: string; workspaceDir: string; createDirectory?: boolean; dataPolicy?: ProjectRecord["dataPolicy"] }
 export interface ProjectDirectoryEntry { name: string; path: string }
 export interface ProjectDirectoryListing { deviceId: string; path: string; parentPath: string | null; entries: ProjectDirectoryEntry[] }
 export interface ProjectDirectoryGrant { projectId: string; workspaceDir: string; directoryId: string; revision: number; scratchRoot?: string; platform?: string }
@@ -100,6 +102,8 @@ export interface TaskBoardEntry {
 }
 export interface TaskBoardRecord {
   id: string; title: string; goal: string; status: TaskBoardStatus; projectId?: string;
+  /** Directory grant at creation or explicit project attachment. */
+  projectScope?: string;
   originTopicId: string; originConversationId: number; keywords: string[]; ticketIds: string[];
   entries: TaskBoardEntry[]; nextEntrySeq: number; createdAt: number; updatedAt: number; lastEntryAt: number; archivedAt?: number;
 }
@@ -132,7 +136,10 @@ export interface TicketRecoveryRecord {
   state: "recovering" | "exhausted"; attempts: number; startedAt: number; deadlineAt: number;
   nextAttemptAt?: number; lastError?: string; notifiedAt?: number; rootTicketId?: string;
 }
-export interface TicketSchedule { executeAt: number; repeatEverySeconds?: number; nextRunAt: number | null; deletedAt?: number }
+export interface TicketSchedule {
+  executeAt: number; repeatEverySeconds?: number; nextRunAt: number | null; deletedAt?: number;
+  plan?: import("./ongoing-tasks.js").OngoingPlanControl;
+}
 export interface TicketWorkspaceStaging {
   mode: import("./external-agents.js").ExternalWorkspaceMode; stagedCwd?: string;
   stagedDiff?: import("./external-agents.js").StagedWorkspaceDiffSummary;
@@ -153,7 +160,28 @@ export interface TicketModelEscalation {
 export interface TicketResumeOverrideRequest { commandId?: string; provider?: string; modelId?: string; thinkingLevel?: RoleThinkingEffort; note?: string }
 export interface TicketResumeOverrideResponse { ticket: TicketCardView; resumed: boolean; warning?: string }
 
+export interface TicketHandoffView {
+  stage: "queued" | "running" | "verifying" | "needs_input" | "needs_permission" | "reviewing"
+    | "staged" | "applied" | "delivered" | "failed" | "stopping" | "stopped";
+  runEpoch: number; executor?: string; confirmedModelId?: string; owner?: string; reworkCount: number;
+  evidence: "unverified" | "reported" | "reviewed";
+  actions: Array<"inspect" | "steer" | "stop" | "answer" | "authorize" | "diff" | "apply" | "discard" | "open_origin">;
+}
+
+/** Private delegation snapshot. Never send the owner identity or account evidence to clients. */
+export interface TicketDelegation {
+  id: string; fingerprint: string; rootTicketId: string; mode: "standard" | "advanced"; reworkCount: number;
+  owner: {
+    provider: string; modelId?: string; clientId?: string; envId?: string; version?: string;
+    accountRef?: string; clientKey?: string; sessionKey?: string;
+  };
+  executor: { clientId: string; envId: string; role: string; modelId?: string; accountRef?: string; bindingKey: string };
+  admission?: { runEpoch: number; runId: string; sentAt: number; acceptedAt?: number };
+  review?: { runEpoch: number; at: number };
+}
+
 export interface TicketRecord {
+  handoff?: TicketHandoffView; delegation?: TicketDelegation; relayAssistant?: import("./domain.js").TopicAssistant;
   id: string; commandId: string; title: string; userSummary?: string; goal: string; scope: string;
   acceptance?: string; assignment?: string; contextSummary?: string; inputAttachmentIds?: string[];
   role: string; providerOverride?: string; modelOverride?: string; thinkingOverride?: RoleThinkingEffort;
@@ -169,6 +197,8 @@ export interface TicketRecord {
   latestReport?: WorkerReportRecord; stoppedReason?: string; closure?: TicketClosureRecord;
   recovery?: TicketRecoveryRecord; autoRecoverySuppressed?: boolean; outwardActions?: TicketOutwardAction[];
   supersedes?: string[]; originTopicId?: string; originConversationId?: number; finalRelayPending?: boolean;
+  finalRelay?: { runEpoch: number; taskId: number; key: string; state: "pending" | "inline" | "submitted" | "withheld"; readKey?: string; viewKey?: string };
+  relayOwnerKey?: string; originProjectId?: string | null;
   projectId?: string; projectRevision?: number; directoryId?: string; grantRevision?: number;
   waiting?: TicketWait; queuedAt?: number; cleanupPending?: boolean; resumePrompt?: string;
   wakePending?: boolean; resumeAttachmentIds?: string[]; connectionIds?: string[];
@@ -180,13 +210,17 @@ export interface TicketRecord {
     stagedDiff?: import("./external-agents.js").StagedWorkspaceDiffSummary;
     stagedAssets?: Array<{ id: string; name: string; mimeType: string }>;
   };
-  boardId?: string; reviewTicketId?: string;
+  boardId?: string; reviewTicketId?: string; reviewSourceKey?: string;
   collabDepth?: number; collabAncestors?: string[]; collabMode?: "sync_wait" | "async_report";
 }
 
+export type TicketResultReview = { state: "unread" | "read"; key: string } | { state: "stopped" | "unavailable" };
 export interface TicketCardView {
+  handoff?: TicketHandoffView;
+  resultReview?: TicketResultReview;
+  resultDelivery?: "pending" | "withheld" | "submitted" | "inline";
   externalAgentKind?: import("./external-agents.js").ExternalAgentKind;
-  externalClientId?: string; externalModelId?: string;
+  externalClientId?: string; externalModelId?: string; requestedModelId?: string;
   providerOverride?: string; modelOverride?: string; thinkingOverride?: RoleThinkingEffort;
   modelEscalation?: TicketModelEscalation; quotaPause?: TicketQuotaPause; runHealthStuck?: TicketRunHealthStuck;
   pendingWorkspaceApply?: boolean; subagentSummary?: TicketSubagentSummary;

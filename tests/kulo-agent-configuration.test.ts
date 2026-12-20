@@ -545,7 +545,12 @@ describe("Hub Agent assignment", () => {
 
     const fr = await hubFixture({ plans: [{ needle: "rel", steps: [act("r1")] }], relayAction: act("r2", "review", { role: "coder" }) });
     await fr.send("[rel] 让 Codex 改并核实。", { requestId: "rel" });
-    ok((await fr.ready(2)).every((t) => t.role === CX));
+    // A relay can steer the original delegation, but cannot create a second task for rework.
+    const reviews = await waitFor(() => toolRes(fr.routerContexts).length === 2 && toolRes(fr.routerContexts));
+    expect(reviews[1]).toMatchObject({ isError: true });
+    expect(js(reviews[1])).toMatch(/rework_same_ticket|原委托内追加要求/);
+    expect(await fr.ready(1)).toMatchObject([{ role: CX, commandId: "r1" }]);
+    expect(fr.runCalls()).toHaveLength(1);
 
     let tid = "";
     const steer = (command_id: string): Action => ({ name: "kulo_steer", args: { command_id, ticket_id: tid, text: "继续" } });

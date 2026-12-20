@@ -1,18 +1,23 @@
-import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   AssistantEntry, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID,
-  type ConversationId, type Harness, type JsonObject, type TaskId,
+  type ConversationId, type Harness, type JsonObject, type TaskId, type Tx,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import * as AC from "../action-confirmations.js";
 import { resolveValidatedAndroidInput } from "../android-delivery.js";
 import { LARK_BUNDLES } from "../assistant-state.js";
+import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
+import { ticketReviewScope } from "../ticket-review.js";
+import { canUseUploadSource } from "../upload-access.js";
+import { chatProjectScope } from "../chat-project-scope.js";
 import { submitAutomaticChatInputWithMeta } from "../chat-control.js";
 import { isHomeAssistantPreDispatchError, sanitizeServiceData } from "../connectors/home-assistant.js";
 import type { CustomizationCaller, KuloCustomizationService } from "../customization.js";
 import { entryTimestamp } from "../hub-display-projection.js";
 import { buildHostActionResultDraft } from "../hub-host-actions.js";
+import { canAnswerWorkerPermission } from "../scheduler-relay.js";
+import { isOnDeviceModelEndpoint } from "../local-model-endpoint.js";
 import { validateRelationshipReviewDecision } from "../personality.js";
 import { MemoryServiceDoc } from "../memory-service.js";
 import { KuloProjectsDoc, ProjectError } from "../projects.js";
@@ -21,14 +26,17 @@ import { buildRecentWorkSnapshot } from "../task-boards.js";
 import { RelationshipReviewsDoc } from "../personality.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "../settings-assistant.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished } from "../state.js";
-import { formatTaskBoardWorkerContext, readTaskBoard, searchTaskBoards, writeTaskBoardInTx } from "../task-boards.js";
-import { collectReviewPackAssets, formatReviewPromptSection, writeReviewPackToScratchEnv } from "../ticket-inspection.js";
+import { workerBoardContext, readTaskBoard, searchTaskBoards, writeTaskBoardInTx } from "../task-boards.js";
+import { collectReviewPackAssets, writeReviewPackToScratchEnv } from "../ticket-inspection.js";
+import { currentReviewSource } from "../ticket-review-source.js";
+import { cloneDurable } from "../ticket-card-view.js";
 import { evaluateInScopeWorkerPermission } from "../ticket-dispatch.js";
 import { admitTicketStopInTx, canDirectStopTicket, finalizeTicketStop, resolveDirectStopCardTarget, type AdmittedTicketStop } from "../ticket-stop.js";
 import { injectEventToolsInTx } from "../tool-surface.js";
 import type { AndroidToolScope } from "../tools-android.js";
 import type { AskUserForTicketParams, BoardToolParams } from "../tools-router.js";
-import { UiCardError } from "../ui-cards.js";
+import { submitNativeInput } from "../native-input-cards.js";
+import { cardProjectScope, isNativeInputCard, UiCardError } from "../ui-cards.js";
 import { VoiceError } from "../voice-service.js";
 import type { HubRuntime } from "./hub-runtime.js";
 import { asRecord, compact, readNonEmptyString } from "./validation.js";
@@ -170,6 +178,9 @@ export async function handleExternalAgentPermission(
   if (!tk || !exec?.runId || tk.status !== "running" || tk.waiting || tk.runEpoch !== runEpoch) throw new Error("外部任务的执行资格已改变，请重新查看待授权操作。");
   const pending = exec.pendingPermissions?.find((p) => p.id === permissionId);
   if (!pending?.choices.length) throw new Error("待授权操作或选项已失效，请重新查看。");
+  if (tk.originConversationId !== src.conversationId || !await rt.harness.commit((tx) => canAnswerWorkerPermission(tx, tk, permissionId), ctx)) {
+    throw new Error("外部任务的执行资格已改变，请重新查看待授权操作。");
+  }
   const redact = (t: string) => rt.connectionManager.redact(t);
   const choices = pending.choices.map((c) => ({ id: c.id, label: redact(c.label) })), title = redact(pending.title);
   const c = await ensureCard(rt, {
@@ -205,6 +216,7 @@ export async function ensureExternalPermissionUserFallback(
   if (rt._rt.closed) return false;
   const st = await rt.harness.snapshot(KuloStateDoc, ctx), tk = st?.tickets[inp.ticketId], exec = tk?.externalExecution;
   if (!tk || !exec?.runId || tk.status !== "running" || tk.waiting || tk.runEpoch !== inp.runEpoch) return false;
+  if (tk.originConversationId !== inp.conversationId || !await rt.harness.commit((tx) => canAnswerWorkerPermission(tx, tk, inp.permissionId), ctx)) return false;
   const pending = exec.pendingPermissions?.find((p) => p.id === inp.permissionId && p.choices.length > 0);
   if (!pending) return false;
   const fp = AC.externalPermissionFingerprint(inp.ticketId, inp.runEpoch, inp.permissionId);
@@ -215,7 +227,9 @@ export async function ensureExternalPermissionUserFallback(
     try {
       await rt.respondExternalAgentPermission(inp.ticketId, inp.permissionId, autoChoice, inp.runEpoch, ctx);
       return true;
-    } catch { /* fall through to confirmation card */ }
+    } catch {
+      if (!await rt.harness.commit((tx) => canAnswerWorkerPermission(tx, tk, inp.permissionId), ctx)) return false;
+    }
   }
   await handleExternalAgentPermission(
     rt,
@@ -285,8 +299,9 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   const card = await rt.uiCards.get(input.cardId);
   if (!card) throw new UiCardError("ui_card_not_found", "卡片不存在。", 404);
   const modelCfg = rt._rt.settingsStore.get().model;
-  if (!modelCfg.defaultModel.trim() && !P.isMainBrainProviderId(modelCfg.mainBrain?.provider)) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
+  if (!isNativeInputCard(input.cardId) && !modelCfg.defaultModel.trim() && !P.isMainBrainProviderId(modelCfg.mainBrain?.provider)) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
   const st = await rt.harness.snapshot(KuloStateDoc, BG), cid = card.originConversationId;
+  const directStop = resolveDirectStopCardTarget(await rt.actionConfirmations.getByCardId(input.cardId), input.actionId);
   if (!isOrchestratorConversation(cid, st)) {
     if (!isActiveSettingsConversation(cid, await rt.harness.snapshot(SettingsAssistantDoc, BG))) {
       throw new UiCardError("content_scope_denied", "请在主对话中提交卡片。", 403);
@@ -294,9 +309,12 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   } else {
     const topic = st?.topics?.[st.conversationToTopic?.[String(cid)] ?? ""];
     if (topic?.deletedAt) throw new UiCardError("content_scope_denied", "当前对话已删除。", 403);
-    if (topic?.projectId) await rt.projects.ensureAuthorized(topic.projectId, BG);
+    if (topic?.projectId && card.status === "ready" && !directStop) {
+      await rt.harness.commit((tx) => cardProjectScope(tx, cid, card), BG);
+      await rt.projects.ensureAuthorized(topic.projectId, BG);
+    }
   }
-  const directStop = resolveDirectStopCardTarget(await rt.actionConfirmations.getByCardId(input.cardId), input.actionId);
+  if (isNativeInputCard(input.cardId)) return submitNativeInput(rt.uiCards, card, input);
   if (!directStop) {
     return rt.uiCards.submit(input, { conversationId: cid }, {
       afterSubmitBeforeAcpTurn: async (receipt) => {
@@ -308,6 +326,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   return rt._rt.delivery.queueTicket(ticketId, async () => {
     let admitted: AdmittedTicketStop | undefined;
     return rt.uiCards.submit(input, { conversationId: cid }, {
+      directStop: true,
       beforeConversationSubmit: async (tx, ctx) => {
         await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);
         const t = (await tx.doc(KuloStateDoc)).tickets[ticketId];
@@ -406,7 +425,7 @@ async function applyResolvedConfirmation(rt: HubRuntime, receipt: P.UiActionRece
       () => rt.respondExternalAgentPermission(p.ticketId, p.permissionId, res.selectedChoiceId!, p.runEpoch));
   } else if (p.kind === "staged_apply") {
     await runDispatched(rt, res.id, "Staged apply execution skipped", "应用暂存更改失败",
-      () => rt.applyStagedChanges({ commandId: p.commandId, ticketId: p.ticketId, paths: p.paths, allowConflicts: p.allowConflicts, originConversationId: cid }),
+      () => rt.applyStagedChanges({ expectedRunEpoch: p.runEpoch, expectedDigest: p.expectedDigest, commandId: p.commandId, ticketId: p.ticketId, paths: p.paths, allowConflicts: p.allowConflicts, originConversationId: cid }),
       (e) => ((e as { code?: unknown })?.code === "staged_conflict" || (e as { code?: unknown })?.code === "env_offline" ? "failed_pre_dispatch" : "unknown"));
   } else if (p.kind === "customization_validate") {
     await injectTools(rt, cid, ["kulo_customization"]);
@@ -469,33 +488,17 @@ export async function handleBoardTool(rt: HubRuntime, params: BoardToolParams, s
 
 export async function prepareWorkerCollaborationContext(rt: HubRuntime, tk: Readonly<P.TicketRecord>, ctx: Context) {
   if (!tk.boardId && !tk.reviewTicketId) return {};
-  const st = await rt.harness.snapshot(KuloStateDoc, ctx), redact = (t: string) => rt.connectionManager.redact(t);
-  const boardContext = formatTaskBoardWorkerContext(tk.boardId ? st?.boards?.[tk.boardId] : undefined, redact);
-  let reviewContext: string | undefined;
-  let reviewMaterialized: Array<{ id: string; name: string; mimeType: string; path: string }> | undefined;
-  const target = tk.reviewTicketId ? st?.tickets?.[tk.reviewTicketId] : undefined;
-  if (target) {
-    const col = await collectReviewPackAssets({ target, inspectStagedDiff: (tid, fp) => rt.inspectStagedDiff(tid, fp, ctx), redact });
-    if (tk.externalExecution) {
-      const safe = target.id.replace(/[^A-Za-z0-9._-]/g, "_"), owner = `agent:${tk.workerConversationId}`;
-      const uploadIds = col.assets.map((a) => {
-        const saved = rt.uploads.saveUpload({
-          name: `review-${safe}-${a.name.replace(/\//g, "_")}`, mimeType: a.mimeType, bytes: a.bytes,
-          ownerId: owner, idempotencyKey: `reviewpack:${tk.id}:${tk.runEpoch}:${target.id}:${a.name}`, internalOnly: true,
-        });
-        rt.uploads.bindAttachments([saved], `ticket:${tk.id}`, owner);
-        return saved.id;
-      });
-      reviewMaterialized = await rt._rt.externalRuntime.materializeAttachments(tk, uploadIds, ctx, { subdir: `review-${safe}` });
-      const hint = reviewMaterialized[0]?.path ? path.posix.dirname(reviewMaterialized[0].path.replace(/\\/g, "/")) : "inputs";
-      reviewContext = formatReviewPromptSection({ target, locationHint: hint, snapshotNote: col.snapshotNote });
-    } else {
-      reviewContext = (await writeReviewPackToScratchEnv({
-        reviewTicket: tk, target, assets: col.assets, snapshotNote: col.snapshotNote, envManager: rt.envManager, context: ctx,
-      })).promptSection;
-    }
-  }
-  return compact({ boardContext, reviewContext, reviewMaterialized: reviewMaterialized?.length ? reviewMaterialized : undefined });
+  const redact = (t: string) => rt.connectionManager.redact(t);
+  const boardContext = tk.boardId ? await rt.harness.commit(async tx =>
+    workerBoardContext(await tx.doc(KuloStateDoc), await tx.doc(KuloProjectsDoc), tk, redact), ctx) : undefined;
+  if (!tk.reviewTicketId) return compact({ boardContext });
+  const target = await rt.harness.commit(async (tx) => cloneDurable(await currentReviewSource(tx, tk)), ctx);
+  const col = await collectReviewPackAssets({ target, inspectStagedDiff: (tid, fp) => rt.inspectStagedDiff(tid, fp, ctx), redact });
+  const pack = await writeReviewPackToScratchEnv({
+    reviewTicket: tk, target, assets: col.assets, snapshotNote: col.snapshotNote, envManager: rt.envManager, context: ctx,
+    assertActive: () => rt.harness.commit(async (tx) => { await currentReviewSource(tx, tk); }, ctx),
+  });
+  return compact({ boardContext, reviewContext: pack.promptSection, reviewMaterialized: tk.externalExecution ? pack.materialized : undefined });
 }
 
 export async function resolveAndroidInput(rt: HubRuntime, scope: AndroidToolScope & { deviceId: string }, action: P.AndroidAction, args: Record<string, unknown>) {
@@ -529,13 +532,16 @@ export async function canReviewRelationship(rt: HubRuntime): Promise<boolean> {
 export async function reviewRelationship(rt: HubRuntime, inp: { current: string; updates: string; signal: AbortSignal }) {
   if (inp.signal.aborted) throw new Error("协作关系更新已取消。");
   if (!await canReviewRelationship(rt)) return { content: null, defer: true };
-  if (!rt._rt.settingsStore.getModel().defaultModel.trim()) throw new Error("请先配置主模型，再更新协作关系。");
+  if (!rt._rt.settingsStore.getModel().defaultModel.trim()) return { content: null, defer: true };
+  const agent = rt._resolveOrchestratorAgent();
+  const onDevice = () => isOnDeviceModelEndpoint(rt._rt.models.getModel(agent.model.provider, agent.model.modelId)?.baseUrl);
+  if (!onDevice()) return { content: null, defer: true };
   const [st, pr, forgotten] = await Promise.all([
     rt.harness.snapshot(KuloStateDoc, BG), rt.harness.snapshot(KuloProjectsDoc, BG), rt.personality.getForgottenTerms(),
   ]);
   const conv = await rt.harness.createConversation({
     ownership: { kind: "ownerless" },
-    agent: { ...rt._resolveOrchestratorAgent(), extensions: [rt._rt.ext.redactionExt], maxTurns: 1, instructions: RELATIONSHIP_REVIEW_INSTRUCTIONS },
+    agent: { ...agent, extensions: [rt._rt.ext.redactionExt], maxTurns: 1, instructions: RELATIONSHIP_REVIEW_INSTRUCTIONS },
   }, BG);
   await rt.harness.commit(async (tx) => {
     const r = await tx.doc(RelationshipReviewsDoc);
@@ -545,6 +551,7 @@ export async function reviewRelationship(rt: HubRuntime, inp: { current: string;
   inp.signal.addEventListener("abort", abort, { once: true });
   try {
     if (inp.signal.aborted) throw new Error("协作关系更新已取消。");
+    if (!onDevice()) return { content: null, defer: true };
     const sub = await conv.submit({
       type: "input", whenBusy: "reject",
       content: JSON.stringify({
@@ -619,20 +626,55 @@ export async function computeHubUsageStats(rt: HubRuntime, range: "today" | "7" 
 }
 
 export async function transcribeHubVoiceAsset(
-  rt: HubRuntime, assetId: string, opts: { topicId?: string; principalId: string }, c: Context = BG,
+  rt: HubRuntime, assetId: string, opts: ChatVoiceTarget, c: Context = BG,
 ): Promise<P.ChatAttachment> {
-  const cache = await rt._voiceTopic(opts.topicId || "root", true), loaded = rt.uploads.getUpload(assetId);
-  if (!loaded || loaded.record.kind !== "audio") throw new VoiceError(404, "voice_asset_not_found", "语音资源不存在。");
-  if (!rt.uploads.canReadUpload(assetId, opts.principalId, (s) => s === `conversation:${Number(cache.conversation.id)}`)) {
-    throw new VoiceError(403, "voice_asset_forbidden", "无权读取这段语音。");
-  }
+  // A new project draft has no conversation yet. It cannot inherit the root chat's media grants.
+  const topicId = opts.topicId || (opts.projectId === undefined ? "root" : undefined);
+  const readTarget = async (tx: Tx) => {
+    const t = topicId ? (await tx.doc(KuloStateDoc)).topics?.[topicId] : undefined;
+    if (topicId && (!t || t.deletedAt != null)) throw new VoiceError(404, "voice_topic_not_found", "通话所属会话不存在或已删除。");
+    if ((opts.expectedConversationId != null && opts.expectedConversationId !== t?.conversationId)
+      || (opts.projectId !== undefined && t?.projectId != null && opts.projectId !== t.projectId)) {
+      throw new ProjectError(409, "project_binding_changed", "会话或项目已变更，请确认后重试。");
+    }
+    const projectId = opts.projectId ?? t?.projectId;
+    const scope = await chatProjectScope(tx, { projectId, targetDeviceId: t?.targetDeviceId }, undefined, opts.expectedProjectScope);
+    return { scope, cid: t?.conversationId, topicProject: t?.projectId ?? null };
+  };
+  const dest = await rt.harness.commit(readTarget, c);
+  const recheck = () => rt.harness.commit(async (tx) => {
+    const cur = await readTarget(tx);
+    if (cur.cid !== dest.cid || cur.scope !== dest.scope || cur.topicProject !== dest.topicProject) {
+      throw new ProjectError(409, "project_binding_changed", "会话或项目已变更，请确认后重试。");
+    }
+    const access = await ticketReviewScope(tx);
+    const sameTopic = cur.cid !== undefined && (opts.projectId === undefined || opts.projectId === cur.topicProject);
+    const loaded = rt.uploads.getUpload(assetId, (r) => {
+      const granted = rt.uploads.isUploadOwner(r, opts.principalId) || (sameTopic && r.referenceScopes?.includes(`conversation:${cur.cid}`));
+      if (r.internalOnly || !granted || canUseUploadSource(access, r) === false) {
+        throw new VoiceError(403, "voice_asset_forbidden", "无权读取这段语音。");
+      }
+    });
+    if (!loaded || loaded.record.kind !== "audio") throw new VoiceError(404, "voice_asset_not_found", "语音资源不存在。");
+    return loaded;
+  }, c);
+  if (topicId) await rt._voiceTopic(topicId, true);
+  const loaded = await recheck();
   if (loaded.record.transcript?.text && loaded.record.transcript.status !== "failed") return rt.uploads.toChatAttachment(loaded.record);
   if (!(await rt.voice.snapshot()).asr.enabled) throw new VoiceError(409, "voice_asr_disabled", "请先开启语音转文本。");
+  await recheck();
   const existing = rt._rt.voiceTranscriptions.get(assetId);
-  if (existing) return existing;
+  if (existing) {
+    const result = await existing;
+    await recheck();
+    return result;
+  }
   const job = (async () => {
     c.abortSignal?.throwIfAborted();
-    const text = (await rt.connectionManager.processText(await rt.voice.transcribe(loaded.filePath, c.abortSignal))).text;
+    const transcript = await rt.voice.transcribe(loaded.filePath, c.abortSignal);
+    await recheck();
+    const text = (await rt.connectionManager.processText(transcript)).text;
+    await recheck();
     const att = rt.uploads.saveTranscript(assetId, { text, status: "ready" });
     rt._rt.topics.refreshAll();
     return att;

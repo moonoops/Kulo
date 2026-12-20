@@ -13,6 +13,7 @@ import { kuloRest as api } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { formatRedactedError, generateClientId as genId, useKeyedAction as useAct } from "../../lib/async-hooks";
 import { CapabilitySetupInputs, safeSetupInputError } from "./capability-setup-inputs";
+import { distinctLabels } from "./option-labels";
 import { FORMAT_ITEMS, splitTags, type ImageConfigurationCardProps as CardProps } from "./image-provider-picker";
 import { actionBtn as btn, biOpts, CheckGroup, is409, Note, toggleSetItem, withDefaultOpt } from "./settings-shared-utils";
 
@@ -150,6 +151,7 @@ export function ImageCapabilityFields(p: {
 }) {
   useI18n();
   const { config: cfg, providers, onChange, disabled = false } = p;
+  const providerNames = distinctLabels(providers, x => x.name, x => x.id);
   const credId = cfg.credentialProviderId;
   const isCustom = cfg.adapter === "custom-image";
   const [src, setSrc] = useState<"existing" | "api" | "subscription">(credId ? "existing" : "api");
@@ -259,7 +261,7 @@ export function ImageCapabilityFields(p: {
         <div className="flex flex-col gap-2" role="status">
           <p className="text-sm">{t("当前订阅授权未提供可接入的生图接口", "No image endpoint is available through current subscription authorization")}</p>
           {providers.filter((x) => x.authType === "oauth").map((x) => (
-            <p key={x.id} className="break-words text-xs text-muted">{x.name} · {x.reason ?? t("此授权暂不支持生图", "Image generation is unavailable with this authorization")}</p>
+            <p key={x.id} className="break-words text-xs text-muted">{providerNames.get(x.id)} · {x.reason ?? t("此授权暂不支持生图", "Image generation is unavailable with this authorization")}</p>
           ))}
         </div>
       </div>
@@ -298,7 +300,7 @@ export function ImageCapabilityFields(p: {
       {radio}
       {src === "existing" && (
         <>
-          {sel("服务连接", "Service connection", credId ?? null, providers.filter((x) => x.authType === "api_key").map((x) => ({ value: x.id, label: x.name, disabled: !usable(x) })), selectProvider)}
+          {sel("服务连接", "Service connection", credId ?? null, providers.filter((x) => x.authType === "api_key").map((x) => ({ value: x.id, label: providerNames.get(x.id)!, disabled: !usable(x) })), selectProvider)}
           {!providers.some(usable) && <Note tone="warning">{t("暂无可复用的 API 连接", "No reusable API connections")}</Note>}
         </>
       )}

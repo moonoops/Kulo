@@ -2,7 +2,21 @@
 .kulo-cat-picker-trigger { width: 64px; height: 64px; min-width: 0; flex: none; padding: 0; }
 .kulo-cat-picker-popover { width: max-content; max-width: calc(100vw - 32px); }
 .kulo-cat-picker-dialog { display: flex; min-width: 0; flex-direction: column; gap: var(--kulo-form-gap); padding: var(--kulo-space-4); }
-.kulo-cat-picker-gallery { @apply scrollbar; display: grid; grid-template-columns: repeat(4, 68px); gap: var(--kulo-control-gap); max-height: min(448px, max(68px, calc(var(--available-height, 100dvh) - 34px))); overflow: auto; }
-.kulo-cat-picker-choice { display: flex; width: 68px; min-width: 0; height: 68px; padding: 0; }
+.kulo-cat-picker-gallery {
+  @apply scrollbar;
+  display: grid; grid-template-columns: repeat(4, 68px); gap: var(--kulo-control-gap); overflow: auto;
+  /* Reserve the focus ring inside the scrollport without widening the popover. */
+  padding: var(--kulo-space-1); margin: calc(-1 * var(--kulo-space-1)); scroll-padding: var(--kulo-space-1);
+  max-height: min(456px, max(76px, calc(var(--available-height, 100dvh) - 26px)));
+}
+.kulo-cat-picker-choice { position: relative; display: flex; width: 68px; min-width: 0; height: 68px; padding: 0; }
+.kulo-cat-picker-check {
+  display: grid; place-items: center; position: absolute; right: 2px; bottom: 2px; width: 20px; height: 20px;
+  border-radius: 50%; background: var(--foreground); color: var(--overlay); border: 1px solid var(--overlay);
+}
 .kulo-cat-picker-thumbnail { width: 64px; height: 64px; flex: none; }
+.kulo-cat-picker-thumbnail[data-asset-state="error"] { display: none; }
+.kulo-cat-picker-choice:has(> [data-asset-state="error"])::before {
+  content: attr(aria-label); white-space: normal; overflow-wrap: anywhere;
+}
 @media (max-width: 400px) { .kulo-cat-picker-gallery { grid-template-columns: repeat(3, 68px); } }

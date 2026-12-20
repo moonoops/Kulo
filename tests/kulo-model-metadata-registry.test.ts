@@ -147,6 +147,8 @@ describe("Model metadata registry, ETag cache, and live discovery", () => {
       fetcher: vi.fn().mockRejectedValue(new Error("down")) as never, refreshTtlMs: 0 });
     eq([(await off.refresh({ force: true })).updated, off.lookup("gpt-9", { preset: "openai" })?.contextWindow], [false, 2_000_000]);
 
+    // Route only this synthetic discovery through the stub, even with a process-wide proxy.
+    stubEnv({ NO_PROXY: "openrouter.ai", no_proxy: "openrouter.ai" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(j200({ data: [{
         id: "v/mm", context_length: 512_000, top_provider: { max_completion_tokens: 32_768 },
         architecture: { input_modalities: PDF3, output_modalities: ["text"] }, supported_parameters: ["temperature", "reasoning"],
@@ -232,6 +234,27 @@ describe("Model configuration workspace state machine", () => {
       docJson: async () => JSON.stringify(await harness.snapshot(ModelConfigurationDoc, BG)),
     };
   }
+
+  it("keeps the selected direct app when registering local models or editing an existing API", async () => {
+    const f = await mkCfg();
+    const model = f.state.settings.blocks.model;
+    const mainBrain = { provider: "acp:antigravity", clientId: "antigravity:local", modelId: "neon", thinkingLevel: "medium" } as const;
+    model.value.mainBrain = mainBrain;
+    const edit = await f.prep({ clientId: "existing", providerId: EX });
+    expect(edit.defaultModelId).toBeUndefined();
+    const saved = await f.save(edit, "keep-api");
+    expect(saved.defaultModelId).toBeUndefined();
+    model.value.defaultModel = "";
+    model.value.defaultProvider = "";
+    const input = { name: "Local", baseUrl: "http://127.0.0.1:9/v1", commandId: "register" };
+    expect((await f.svc.registerLocalProvider(input)).defaultModelId).toBeUndefined();
+    expect((await f.svc.registerLocalProvider({ ...input, commandId: "choose", setDefaultModelId: "chat" })).defaultModelId).toBe("chat");
+    expect(f.probe).not.toHaveBeenCalled();
+    const draft = await f.selected();
+    model.value.mainBrain = { ...mainBrain, clientId: "antigravity:other" };
+    model.revision++;
+    await rejC(f.save(draft, "changed-app"), "model_settings_changed");
+  });
 
   it("isolates drafts, enforces preset/Google/endpoint/credential guards, and scrubs echoes", async () => {
     const f = await mkCfg();

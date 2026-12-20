@@ -87,9 +87,10 @@ export interface CapabilityKernelDeps {
   materializeSkill?: (ctx: CapabilityCallContext, input: { id?: string }) => Promise<unknown>;
   search?: Pick<KuloSearch, "search" | "fetch">; allowPrivateWebFetch?: (ctx: CapabilityCallContext) => boolean;
   presentation?: PresentationHandlerFn | PresentationPort;
-  readLivingSummary?: (input: LivingSummaryReadInput) => Promise<string | undefined> | string | undefined;
+  readLivingSummary?: (input: LivingSummaryReadInput, ctx: CapabilityCallContext) => Promise<string | undefined> | string | undefined;
   writeLivingSummary?: (
     input: LivingSummaryReadInput & { action: "update" | "append"; summary: string; section?: string },
+    ctx: CapabilityCallContext,
   ) => Promise<unknown>;
 }
 export interface CapabilityKernel {
@@ -430,20 +431,26 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
     async livingSummary(ctx, rawArgs) {
       const args = assertSafeObject(rawArgs, "livingSummary args"), action = optStr(args.action) ?? "read";
       const reqTicketId = optStr(args.ticket_id ?? args.ticketId);
-      if (reqTicketId && ctx.ticketId && reqTicketId !== ctx.ticketId) {
+      // Only the host's verified context can select a summary. A missing worker ticket never implies main.
+      if ((ctx.scope !== "main" && ctx.scope !== "worker")
+        || (ctx.scope === "worker" && !optStr(ctx.ticketId))
+        || (ctx.scope === "main" && ctx.ticketId !== undefined)
+        || (ctx.projectId !== undefined && !optStr(ctx.projectId))
+        || (reqTicketId && reqTicketId !== ctx.ticketId)) {
         fail("capability_forbidden", "只能访问当前任务所属的 Living Summary。");
       }
       const section = optStr(args.section);
       if (section !== undefined && !["progress", "decisions", "findings", "blockers", "handoff"].includes(section)) {
         fail("invalid_arguments", "section 仅支持 progress/decisions/findings/blockers/handoff。");
       }
-      const scope: LivingSummaryReadInput["scope"] = ctx.ticketId ? (ctx.projectId ? "worker_project" : "worker_ephemeral") : "main";
+      const scope: LivingSummaryReadInput["scope"] = ctx.scope === "main" ? "main" : ctx.projectId ? "worker_project" : "worker_ephemeral";
       const target: LivingSummaryReadInput = compact({
         scope, projectId: scope === "worker_ephemeral" ? undefined : ctx.projectId, ticketId: ctx.ticketId, conversationId: ctx.conversationId,
       });
       if (action === "read") {
+        if (scope === "worker_ephemeral") return { scope, summary: "" };
         const readFn = reqPort(deps.readLivingSummary, "Living Summary 读取端口未启用。");
-        return toJson(compact({ scope, projectId: target.projectId, summary: (await readFn(target)) ?? "" }));
+        return toJson(compact({ scope, projectId: target.projectId, summary: (await readFn(target, ctx)) ?? "" }));
       }
       if (action === "update" || action === "append") {
         if (ctx.readOnly || scope === "worker_ephemeral" || !deps.writeLivingSummary) {
@@ -453,7 +460,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
         if (summary.length > 16_000) fail("invalid_arguments", "summary 长度超出限制。");
         return toJson(await deps.writeLivingSummary(compact({
           ...target, action: action as "update" | "append", summary, section,
-        })));
+        }), ctx));
       }
       fail("invalid_arguments", `不支持的 livingSummary 操作 '${action}'。`);
     },

@@ -45,6 +45,12 @@ const renderSidebar = (projects = [project], topics = [projectTopic],
   );
 
 describe("ProjectsSidebar, CreateProjectDialog, and ProjectDirectoryBrowser SSR", () => {
+  it("shows only the reason for pausing a device-only project without exposing topic or directory details", () => {
+    const html = renderSidebar([{ ...project, dataPolicy: "device_only", availability: "ready" }]);
+    expect(html).toContain("已暂停");
+    expect(html).toContain("资料");
+    for (const text of [project.workspaceDir, projectTopic.title, "项目操作", "新建会话"]) expect(html).not.toContain(text);
+  });
   it("renders empty/no-match copy, scoped failures, offline projects, and hides dot directories",
     () => {
     expect(renderSidebar([], [])).toMatch(/<div class="[^"]*\btext-sm\b[^"]*">[^]*?<span>暂无项目<\/span><\/div>/);

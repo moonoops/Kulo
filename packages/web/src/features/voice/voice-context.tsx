@@ -1,10 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { redactSecrets, type VoiceSettingsInput, type VoiceSnapshot } from "@kulo/protocol";
+import { redactSecrets, supportsLiveVideo, type VoiceSettingsInput, type VoiceSnapshot } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { useAbortableResource, usePolling } from "../../lib/async-hooks";
 import { pauseOtherMedia } from "../chat/media-message";
 import { useVoiceCall } from "./use-voice-call";
 import { voiceApi } from "./voice-api";
+import { LiveFrameDialog } from "./live-controls";
+import type { CallUiSelection } from "./live-tools";
 
 export type VoiceSpeechState = { key: string; phase: "loading" | "playing" | "error"; error?: string };
 export const voiceTtsFingerprint = (s: VoiceSnapshot) => JSON.stringify([s.revision, s.tts.providerId ?? "", s.tts.provider ?? "", s.tts.modelId, s.tts.voice, s.tts.speed]);
@@ -24,8 +26,9 @@ export function useVoiceWorkspace(): VoiceWorkspace | null {
   return useContext(VoiceContext);
 }
 
-export function VoiceProvider({ children, connected, clientId, updateVersion = 0, incoming }: {
+export function VoiceProvider({ children, connected, clientId, updateVersion = 0, incoming, ui }: {
   children: ReactNode; connected: boolean; clientId: string; updateVersion?: number; incoming?: VoiceSnapshot; agentName?: string;
+  ui?: CallUiSelection;
 }) {
   useI18n();
   const [snapshot, setSnapshot] = useState<VoiceSnapshot | null>(null);
@@ -58,8 +61,8 @@ export function VoiceProvider({ children, connected, clientId, updateVersion = 0
     if (ref.current.mounted) setSpeech(null);
   }, []);
 
-  const rawCall = useVoiceCall(clientId, stopSpeech);
-  const call = useMemo(() => ({ ...rawCall }), [rawCall.call, rawCall.active, rawCall.start, rawCall.hangup, rawCall.toggleMute, rawCall.toggleCaptions, rawCall.minimize, rawCall.expand]);
+  const rawCall = useVoiceCall(clientId, stopSpeech, snapshot?.call.webrtc === true && supportsLiveVideo(snapshot.call), ui);
+  const call = useMemo(() => ({ ...rawCall }), [rawCall.call, rawCall.active, rawCall.canStartVideo, rawCall.start, rawCall.retry, rawCall.hangup, rawCall.toggleMute, rawCall.toggleVideo, rawCall.toggleCaptions, rawCall.minimize, rawCall.expand]);
   const fp = snapshot ? voiceTtsFingerprint(snapshot) : "";
   const res = useAbortableResource(voiceApi.get, [updateVersion], {
     enabled: connected, keepPreviousOnReload: true, fallbackError: tr("语音配置加载失败", "Unable to load voice settings"), onSuccess: accept,
@@ -144,5 +147,11 @@ export function VoiceProvider({ children, connected, clientId, updateVersion = 0
     () => ({ clientId, connected, snapshot, loading: res.loading, error: res.error, refresh, save, prepare, probe, call, recordingActive, setRecordingActive, speech, speak, stopSpeech }),
     [clientId, connected, snapshot, res.loading, res.error, refresh, save, prepare, probe, call, recordingActive, speech, speak, stopSpeech],
   );
-  return <VoiceContext.Provider value={value}>{children}</VoiceContext.Provider>;
+  const live = call.call?.live;
+  return (
+    <VoiceContext.Provider value={value}>
+      {children}
+      {call.call && live?.frame && <LiveFrameDialog key={live.frame.id} live={live} frame={live.frame} topic={call.call.target.title} />}
+    </VoiceContext.Provider>
+  );
 }

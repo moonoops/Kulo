@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as P from "@kulo/protocol";
 import { compact, readNonEmptyString as nonEmpty } from "./core/validation.js";
+import { ticketHandoff } from "./ticket-handoff.js";
 import { clampTicketCardReport } from "./report-overflow.js";
 
 export const cloneDurable = <T>(val: T): T => JSON.parse(JSON.stringify(val)) as T;
@@ -97,6 +98,10 @@ export function hasPendingWorkspaceApply(t: Pick<P.TicketRecord, "status" | "wor
   );
 }
 
+// A receipt can change after settlement without changing the ticket's status or timestamp.
+export const ticketResultDelivery = (t: Readonly<P.TicketRecord>): P.TicketCardView["resultDelivery"] =>
+  t.finalRelay && t.finalRelay.runEpoch === t.runEpoch ? t.finalRelay.state : t.finalRelayPending ? "pending" : undefined;
+
 const DIRECT = ["id", "title", "role", "status", "envId", "workspaceDir", "createdAt", "updatedAt", "startedRunningAt", "accumulatedRunningMs"] as const;
 const OPT_STR = ["providerOverride", "modelOverride", "thinkingOverride", "boardId", "reviewTicketId", "userSummary", "executionDomain", "stoppedReason", "originTopicId", "projectId"] as const;
 const OPT_OBJ = ["quotaPause", "runHealthStuck", "closure", "recovery", "waiting", "schedule"] as const;
@@ -112,7 +117,7 @@ export function toTicketCardView(
     : directId && ext ? P.externalClientDisplayName({ kind: ext.binding.kind, agentRef: ext.binding.agentRef }) : undefined;
   const roleLabel = roles[t.role]?.label ?? directLabel ?? P.resolveRolePresetFromPool(roles, t.role).preset?.label ?? t.role;
   const externalClientId = ext
-    ? (t.quotaPause?.externalClientId ?? directId ?? nonEmpty(roles[t.role]?.externalClientId) ?? P.externalClientConnectionId(ext.binding))
+    ? (ext.clientId ?? t.quotaPause?.externalClientId ?? directId ?? nonEmpty(roles[t.role]?.externalClientId) ?? P.externalClientConnectionId(ext.binding))
     : undefined;
   const pendingPerms = t.status === "running" && ext?.pendingPermissions?.length ? ext.pendingPermissions : undefined;
   const promptedPerms = pendingPerms && ext?.userPromptedPermissions?.length ? new Set(ext.userPromptedPermissions) : undefined;
@@ -124,7 +129,12 @@ export function toTicketCardView(
       })
     : undefined;
   const out: Record<string, unknown> = compact({
-    roleLabel, externalAgentKind: ext?.binding.kind, externalClientId, externalModelId: ext?.modelId || undefined,
+    handoff: ticketHandoff(t), roleLabel, externalAgentKind: ext?.binding.kind, externalClientId,
+    requestedModelId: ext?.modelRequirement?.modelId,
+    externalModelId: ext?.modelRequirement
+      ? (ext.confirmedModelId === ext.modelRequirement.modelId ? ext.confirmedModelId : undefined)
+      : ext?.confirmedModelId || (t.delegation ? undefined : ext?.modelId || undefined),
+    resultDelivery: ticketResultDelivery(t),
     modelEscalation: t.modelEscalation ? { ...t.modelEscalation, escalatedModel: { ...t.modelEscalation.escalatedModel } } : undefined,
     pendingWorkspaceApply: hasPendingWorkspaceApply(t) ? true : undefined,
     pendingExternalPermission,

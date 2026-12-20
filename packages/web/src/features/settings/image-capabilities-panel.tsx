@@ -5,13 +5,14 @@ import {
   type CapabilitiesWorkspaceSnapshot as Ws, type CapabilityRecord as Cap, type MediaJob, type SettingsAssistantContext as Ctx,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, SettingsTable, StatusAlert, FormField } from "../../components/ui-primitives";
+import { AppModal, SettingsTable, StatusAlert, FormField, SwitchRow } from "../../components/ui-primitives";
 import { kuloRest as api } from "../../kulo-api";
 import { AttachmentLightbox, type PreviewableImage } from "../../kulo-composer";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { MediaMessage } from "../chat/media-message";
 import { capabilityStatusColor as statusColor, capabilityStatusLabel as statusLabel, getAddImagePrompt, getImageRoutingPrompt } from "./capability-views";
 import { SettingsList, SettingsSection } from "./settings-layout";
+import { imageModelOptions } from "./option-labels";
 import {
   actionBtn as btn, bindMapRef, emptyTableState as emptyState, focusLater,
   modalFooter as mFooter, Note, onSubmitForm as onForm, statusChip as chip, TableCols, td,
@@ -101,7 +102,7 @@ export function ImageTestModal(p: {
 }
 
 export function ImageCapabilitiesPanel(p: {
-  workspace: Ws | null; clientId: string; connected: boolean; disabled?: boolean; loading: boolean;
+  simple?: boolean; workspace: Ws | null; clientId: string; connected: boolean; disabled?: boolean; loading: boolean;
   error: string | null; target?: Target; onRequest: ReqFn; onRefresh: () => void; onOpenModels?: () => void;
 }) {
   useI18n();
@@ -119,7 +120,7 @@ export function ImageCapabilitiesPanel(p: {
     onRefresh();
   }, onError ? { keepError: true, onError } : undefined);
 
-  const records = ws?.capabilities.filter((c) => c.kind === "image") ?? [];
+  const { records, connections } = imageModelOptions(ws);
   const activeCap = test.cap ? records.find((i) => i.id === test.cap!.id) ?? test.cap : undefined;
   const activeJob = (test.id ? ws?.jobs.find((j) => j.id === test.id) : undefined) ?? test.snap;
   const testBusy = !!(activeCap && act.busy === `test:${activeCap.id}`);
@@ -145,6 +146,18 @@ export function ImageCapabilitiesPanel(p: {
     const patch = key === "approve" ? { allowTaskGeneration: !cap.allowTaskGeneration } : key === "default" ? { isDefault: true } : { enabled: !cap.enabled };
     void exec(`${key}:${cap.id}`, () => api.patchImageCapability(cap.id, { ...patch, expectedRevision: cap.revision, commandId: genId(`image-${key}`) }));
   };
+  if (p.simple) return (
+    <SettingsSection title={t("图像模型", "Image models")}>
+      {act.error && <StatusAlert status="danger">{act.error}</StatusAlert>}
+      {!records.length ? emptyState({ hasData: !!ws, connected, loading: p.loading, error: p.error, emptyLabel: t("尚未添加图像模型", "No image models added") })
+        : <SettingsList label={t("图像模型列表", "Image models")}>
+          {records.map((cap) => (
+            <SwitchRow key={cap.id} label={cap.name} description={cap.error ? redact(cap.error) : statusLabel(cap)}
+              isSelected={cap.enabled} isDisabled={blocked} onChange={() => onMenu(cap, "toggle")} />
+          ))}
+        </SettingsList>}
+    </SettingsSection>
+  );
   const headAct = (
     <div className="flex items-center gap-2">
       {p.onOpenModels && btn(t("模型设置", "Model settings"), p.onOpenModels, { isDisabled: blocked })}
@@ -167,9 +180,8 @@ export function ImageCapabilitiesPanel(p: {
           )}
         >
           {records.map((cap) => {
-            const conn = ws?.connections.find((i) => i.id === cap.connectionId);
             const fmts = cap.formats.map((f) => f.toUpperCase()).join(" · ");
-            const detail = ws?.imageSetup?.providers.find((x) => x.id === conn?.credentialProviderId)?.name ?? conn?.name ?? "—";
+            const detail = connections.get(cap.connectionId) ?? "—";
             const off = !cap.enabled;
             const items: Array<[string, string, boolean?]> = [
               ["test", t("试生成", "Test generation"), off],

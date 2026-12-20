@@ -9,7 +9,7 @@ import { AppModal, SelectField, SettingsTable, StatusAlert } from "../../compone
 import { kuloRest as api } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { generateClientId as genId, useDirtyEffect, useKeyedAction as useAct } from "../../lib/async-hooks";
-import { CAPABILITY_VIEWS, capabilityTargetView, type CapabilityView } from "./capability-views";
+import { CAPABILITY_VIEWS, capabilityTargetView, hasToolOptions, type CapabilityView } from "./capability-views";
 import { ComputerUseModule } from "./computer-use-module";
 import { CapRow, ImageCapabilitiesPanel } from "./image-capabilities-panel";
 import { TabStrip } from "./model-selection-fields";
@@ -28,6 +28,7 @@ export type CapabilityAssistantRequest = (target?: CapabilityTarget, prompt?: st
 export function CapabilitiesModule(p: {
   snapshot: Ws | null; settings?: Settings | null; loading: boolean; error: string | null;
   connected: boolean; clientId?: string; requestsDisabled?: boolean; localHost?: boolean;
+  section?: "capabilities" | "toolOptions" | "skills"; onOpenAdvanced?: () => void;
   envs: Env[]; target?: CapabilityTarget; view?: CapabilityView; onViewChange?: (v: CapabilityView) => void;
   voiceSettingsRequested?: boolean; onRequest: CapabilityAssistantRequest; onRefresh: () => void;
   onDirtyChange?: (dirty: boolean) => void; onOpenModels?: () => void;
@@ -39,6 +40,9 @@ export function CapabilitiesModule(p: {
   const flowFormId = useId();
   const [localView, setLocalView] = useState<CapabilityView>(() => (p.voiceSettingsRequested ? "voice" : capabilityTargetView(target, ws) ?? "image"));
   const view = p.view ?? localView;
+  const simple = p.section === "capabilities";
+  const views = CAPABILITY_VIEWS.filter(({ id }) => p.section === "skills" ? id === "skills"
+    : p.section === "toolOptions" ? hasToolOptions(id) : !simple || id !== "skills");
   const [dirtyMap, setDirtyMap] = useState<Record<string, boolean>>({});
   const [flowEnv, setFlowEnv] = useState<string | null>(null);
   const flow = useAct(t("连接 Google Flow 失败，请重试。", "Failed to connect Google Flow. Please retry."));
@@ -82,11 +86,11 @@ export function CapabilitiesModule(p: {
   const panels: Record<CapabilityView, ReactNode> = {
     image: (
       <ImageCapabilitiesPanel
-        workspace={ws} clientId={cid} loading={loading} error={error}
+        simple={simple} workspace={ws} clientId={cid} loading={loading} error={error}
         target={target} onRequest={onRequest} onOpenModels={onOpenModels} {...base}
       />
     ),
-    voice: <VoiceModule connected={connected} settings={p.settings} disabled={reqOff} onDirtyChange={mark("voice")} onOpenModels={onOpenModels} />,
+    voice: <VoiceModule simple={simple} connected={connected} settings={p.settings} disabled={reqOff} onDirtyChange={mark("voice")} onOpenModels={onOpenModels} />,
     video: (
       <SettingsSection
         title={t("视频连接", "Video connections")}
@@ -118,7 +122,7 @@ export function CapabilitiesModule(p: {
         </SettingsTable>
       </SettingsSection>
     ),
-    search: <SearchModule snapshot={ws?.search} onDirtyChange={mark("search")} {...base} />,
+    search: <SearchModule simple={simple} snapshot={ws?.search} onDirtyChange={mark("search")} {...base} />,
     computer: (
       <ComputerUseModule
         state={ws ? { revision: ws.revision, computerUse: ws.computerUse ?? { browserEnabled: true, desktopEnabled: true } } : null}
@@ -133,24 +137,30 @@ export function CapabilitiesModule(p: {
     ),
   };
 
+  const alerts = <>
+    {error && (
+      <StatusAlert
+        status="danger" title={ws ? t("刷新失败", "Refresh failed") : t("加载失败", "Failed to load")}
+        action={btn(t("重试", "Retry"), onRefresh, { variant: "secondary", isDisabled: !connected || loading })}
+      >
+        {redact(error)}
+      </StatusAlert>
+    )}
+    {!connected && <StatusAlert status="warning">{t("与中枢连接已断开", "Disconnected from hub")}</StatusAlert>}
+  </>;
+  if (p.section === "skills") return <>{alerts}{panels.skills}</>;
   return (
     <section className="@container flex min-w-0 flex-col gap-6" aria-label={t("工具技能", "Tools and skills")}>
       <TabStrip<CapabilityView>
         rootClass="flex min-w-0 flex-col gap-6" selectedKey={view} ariaLabel={t("工具技能视图", "Tools and skills views")}
-        items={CAPABILITY_VIEWS.map(({ id, label, englishLabel }) => ({ id, label: t(label, englishLabel) }))}
+        items={views.map(({ id, label, englishLabel }) => ({ id, label: t(label, englishLabel) }))}
         onChange={(next) => { if (next !== view) nav.navigate(() => selectView(next)); }}
       >
-        {error && (
-          <StatusAlert
-            status="danger" title={ws ? t("刷新失败", "Refresh failed") : t("加载失败", "Failed to load")}
-            action={btn(t("重试", "Retry"), onRefresh, { variant: "secondary", isDisabled: !connected || loading })}
-          >
-            {redact(error)}
-          </StatusAlert>
-        )}
-        {!connected && <StatusAlert status="warning">{t("与中枢连接已断开", "Disconnected from hub")}</StatusAlert>}
-        {CAPABILITY_VIEWS.map(({ id }) => <Tabs.Panel key={id} id={id}>{panels[id]}</Tabs.Panel>)}
+        {alerts}
+        {views.map(({ id }) => <Tabs.Panel key={id} id={id}>{panels[id]}</Tabs.Panel>)}
       </TabStrip>
+      {simple && p.onOpenAdvanced && hasToolOptions(view) &&
+        <div>{btn(t("工具参数", "Tool settings"), p.onOpenAdvanced, { variant: "secondary" })}</div>}
       <AppModal
         open={open} onClose={() => { if (!flowBusy) setFlowEnv(null); }} busy={flowBusy} size="sm"
         title={t("连接 Google Flow", "Connect Google Flow")} returnFocusTo={flowBtn} bodyClassName="flex min-w-0 flex-col gap-4"

@@ -60,9 +60,9 @@ function modelSettings(overrides: { model?: Partial<KuloSettingsView["blocks"]["
   } as unknown as KuloSettingsView;
 }
 
-const renderModelSettings = (settings: KuloSettingsView | null, showProcess = false, onShowProcessChange = vi.fn(), onSettingsUpdated = vi.fn()) => {
+const renderModelSettings = (settings: KuloSettingsView | null, showProcess = false, onShowProcessChange = vi.fn(), onChangeAssistant = vi.fn(), topic = makeTopic({ id: "topic-choice", conversationId: 23, assistantRevision: 5 })) => {
   harness.current!.reset();
-  const tree = ConversationModelSettings({ settings, onSettingsUpdated, showProcess, onShowProcessChange });
+  const tree = ConversationModelSettings({ settings, topic, onChangeAssistant, showProcess, onShowProcessChange });
   harness.current!.flushEffects();
   return tree;
 };
@@ -73,7 +73,7 @@ describe("ConversationModelSettings", () => {
     vi.restoreAllMocks();
   });
 
-  it("omits deprecated permission select, wires process switch, and exposes unified Antigravity mainBrain", () => {
+  it("omits deprecated permission select, wires process switch, and distinguishes connected devices for a topic", () => {
     const onShowProcessChange = vi.fn();
     const emptyTree = renderModelSettings(modelSettings({ model: { defaultProvider: "", defaultModel: "", thinkingLevel: "medium", customProviders: [] } }), true, onShowProcessChange);
     expect(findElements<ComponentProps<typeof Select>>(emptyTree, Select)).toHaveLength(0);
@@ -84,48 +84,81 @@ describe("ConversationModelSettings", () => {
 
     const agTree = renderModelSettings(modelSettings({
       externalClients: antigravityClients(),
-      model: { mainBrain: { provider: "acp:antigravity", modelId: "gemini-4-neon", thinkingLevel: "xhigh" } },
+      model: { mainBrain: { provider: "acp:antigravity", clientId: "antigravity:macmini", modelId: "gemini-4-neon", thinkingLevel: "xhigh" } },
     }));
     const fields = findElements<ComponentProps<typeof ModelSelectionFields>>(agTree, ModelSelectionFields)[0]!;
-    const ag = fields.props.groups.filter((g) => g.providerId === "acp:antigravity");
-    expect(ag).toHaveLength(1);
+    const ag = fields.props.groups.filter((g) => g.providerId.startsWith("client:antigravity:"));
+    expect(ag.map(g => g.label)).toEqual(["Antigravity · macmini", "Antigravity · macbook"]);
     expect(ag[0]?.models.map((m) => m.id)).toEqual(["gemini-4-neon", "claude-opus-5-5"]);
-    expect(fields.props.providerId).toBe("acp:antigravity");
+    expect(fields.props.providerId).toBe("client:antigravity:macmini");
     expect(fields.props.modelId).toBe("gemini-4-neon");
     expect(fields.props.thinkingLevel).toBe("xhigh");
 
     const tooltip = findElements<ComponentProps<typeof Tooltip>>(agTree, Tooltip)[0]!;
     expect(tooltip.props.delay).toBe(350);
-    expect(findElements<ComponentProps<typeof Tooltip.Content>>(agTree, Tooltip.Content)[0]!.props.children).toBe("Gemini 4 Neon · 超高");
-    expect(findElements<ComponentProps<typeof Button>>(tooltip, Button)[0]!.props["aria-label"]).toBe("模型选择 · Gemini 4 Neon · 超高");
+    expect(findElements<ComponentProps<typeof Tooltip.Content>>(agTree, Tooltip.Content)[0]!.props.children).toBe("本话题使用 · Antigravity · macmini · Gemini 4 Neon · 超高");
+    expect(findElements<ComponentProps<typeof Button>>(tooltip, Button)[0]!.props["aria-label"]).toBe("本话题使用 · Antigravity · macmini · Gemini 4 Neon · 超高");
 
     const nullTree = renderModelSettings(null);
-    expect(findElements<ComponentProps<typeof Tooltip.Content>>(nullTree, Tooltip.Content)[0]!.props.children).toBe("模型选择");
-    expect(findElements<ComponentProps<typeof Button>>(nullTree, Button)[0]!.props["aria-label"]).toBe("模型选择");
+    expect(findElements<ComponentProps<typeof Tooltip.Content>>(nullTree, Tooltip.Content)[0]!.props.children).toBe("本话题使用");
+    expect(findElements<ComponentProps<typeof Button>>(nullTree, Button)[0]!.props["aria-label"]).toBe("本话题使用");
   });
 
-  it("saves mainBrain transitions without mutating default API model and clears mainBrain with null", async () => {
-    const initial = modelSettings({ externalClients: antigravityClients() });
-    const afterAg = modelSettings({
+  it("does not display another device as the active AI when the selected connection is gone", () => {
+    const others = Object.values(antigravityClients()).filter(c => c.id !== "antigravity:macmini");
+    const settings = modelSettings({ externalClients: Object.fromEntries(others.map(c => [c.id, c])) });
+    const active = makeTopic({ assistant: {
+      defaultModel: "", thinkingLevel: "high",
+      mainBrain: { provider: "acp:antigravity", clientId: "antigravity:macmini", modelId: "gemini-4-neon", thinkingLevel: "high" },
+    } });
+    const tree = renderModelSettings(settings, false, vi.fn(), vi.fn(), active);
+    const fields = findElements<ComponentProps<typeof ModelSelectionFields>>(tree, ModelSelectionFields)[0]!.props;
+    expect(fields.groups.find(g => g.providerId === "client:antigravity:macbook")?.label).toBe("Antigravity · macbook");
+    expect(fields.providerId).toBe("");
+    expect(findElements<ComponentProps<typeof Tooltip.Content>>(tree, Tooltip.Content)[0]!.props.children).toContain("连接已失效");
+  });
+
+  it("requires a device choice when an unbound topic model is available on two machines", () => {
+    const save = vi.fn();
+    const tree = renderModelSettings(modelSettings({
       externalClients: antigravityClients(),
       model: { mainBrain: { provider: "acp:antigravity", modelId: "gemini-4-neon", thinkingLevel: "high" } },
-    });
-    const saveSpy = vi.spyOn(kuloRest, "saveSettingsBlock").mockResolvedValue({ settings: afterAg, summary: "ok" });
+    }), false, vi.fn(), save);
+    const fields = findElements<ComponentProps<typeof ModelSelectionFields>>(tree, ModelSelectionFields)[0]!.props;
+    expect(fields.providerId).toBe("");
+    expect(fields.missingSource).toBe("请选择设备");
+    fields.onThinkingChange("low");
+    fields.onModelChange("claude-opus-5-5");
+    expect(save).not.toHaveBeenCalled();
+  });
 
-    const cases: Array<[KuloSettingsView, (f: ComponentProps<typeof ModelSelectionFields>) => void, Record<string, unknown>]> = [
-      [initial, (f) => f.onProviderChange("acp:antigravity"), { defaultProvider: "api-openai", mainBrain: { provider: "acp:antigravity", modelId: "gemini-4-neon", thinkingLevel: "high" } }],
-      [afterAg, (f) => f.onThinkingChange("xhigh"), { defaultProvider: "api-openai", mainBrain: { provider: "acp:antigravity", modelId: "gemini-4-neon", thinkingLevel: "xhigh" } }],
-      [afterAg, (f) => f.onModelChange("claude-opus-5-5"), { defaultProvider: "api-openai", mainBrain: { provider: "acp:antigravity", modelId: "claude-opus-5-5", thinkingLevel: "high" } }],
-      [afterAg, (f) => f.onProviderChange("api-anthropic"), { mainBrain: null, defaultProvider: "api-anthropic", defaultModel: "claude-sonnet-4" }],
+  it("saves the topic destination with its revision and no global settings, credentials or gateway data", async () => {
+    const initial = modelSettings({ externalClients: antigravityClients() });
+    const mainBrain = { provider: "acp:antigravity" as const, clientId: "antigravity:macmini", modelId: "gemini-4-neon", thinkingLevel: "high" };
+    const active = makeTopic({ id: "topic-choice", conversationId: 23, assistantRevision: 5,
+      assistant: { defaultModel: "", thinkingLevel: "high", mainBrain } });
+    const save = vi.fn();
+    const global = vi.spyOn(kuloRest, "saveSettingsBlock");
+    const cases: Array<[(f: ComponentProps<typeof ModelSelectionFields>) => void, Record<string, unknown>]> = [
+      [f => f.onProviderChange("client:antigravity:macbook"), { mainBrain: { ...mainBrain, clientId: "antigravity:macbook" } }],
+      [f => f.onThinkingChange("xhigh"), { mainBrain: { ...mainBrain, thinkingLevel: "xhigh" } }],
+      [f => f.onModelChange("claude-opus-5-5"), { mainBrain: { ...mainBrain, modelId: "claude-opus-5-5" } }],
+      [f => f.onProviderChange("api-anthropic"), { defaultProvider: "api-anthropic", defaultModel: "claude-sonnet-4" }],
     ];
-    for (const [idx, [cfg, act, expected]] of cases.entries()) {
-      const tree = renderModelSettings(cfg);
-      act(findElements<ComponentProps<typeof ModelSelectionFields>>(tree, ModelSelectionFields)[0]!.props);
+    for (const [idx, [act, expected]] of cases.entries()) {
+      const tree = renderModelSettings(initial, false, vi.fn(), save, active);
+      const fields = findElements<ComponentProps<typeof ModelSelectionFields>>(tree, ModelSelectionFields)[0]!.props;
+      expect(fields.providerId).toBe("client:antigravity:macmini");
+      act(fields);
       await Promise.resolve();
       await Promise.resolve();
-      expect(saveSpy).toHaveBeenNthCalledWith(idx + 1, "model", 3, expect.objectContaining(expected));
+      expect(save).toHaveBeenNthCalledWith(idx + 1, "topic-choice", {
+        assistant: expect.objectContaining(expected), expectedConversationId: 23, expectedAssistantRevision: 5,
+      });
+      expect(JSON.stringify(save.mock.calls[idx])).not.toMatch(/apiKey|baseUrl|customProviders|gatewayModels/);
     }
-    expect((saveSpy.mock.calls[3]?.[2] as Record<string, unknown>).mainBrain).toBeNull();
+    expect(save.mock.calls[3]?.[1].assistant.mainBrain).toBeUndefined();
+    expect(global).not.toHaveBeenCalled();
   });
 });
 

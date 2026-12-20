@@ -109,7 +109,7 @@ export function formatStagedDiffRelayLines(stagedDiff: {
     ...(stagedDiff.sensitivePaths?.length ? [`[HIGH-SENSITIVITY PATHS] Changes touch executable mode bits, symlinks, or auto-exec repo configs (${cappedList(stagedDiff.sensitivePaths)}) — ask explicit user confirmation before calling ${applyTool}.`] : []),
     ...(stagedDiff.conflictFiles.length ? [`WARNING — concurrent live-workspace conflicts in: ${stagedDiff.conflictFiles.join(", ")} (ask user confirmation before merging)`] : []),
     ...(stagedDiff.unifiedPreview ? ["Diff Preview:", stagedDiff.unifiedPreview.slice(0, 6000)] : []),
-    `Inspect full file diffs with ${inspectTool} if needed; call ${applyTool} when in-scope, sensitivity-free, and conflict-free, or ask the user first on out-of-scope edits, unexpected deletions, [HIGH-SENSITIVITY PATHS], or conflictFiles (or steer the Worker to revise in place).`,
+    `Inspect full file diffs with ${inspectTool} if needed. Calling ${applyTool} requests user approval of this version. If asked to wait, keep the changes staged until the user asks to apply them.`,
   ];
 }
 

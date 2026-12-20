@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import type {
   AssistantMessageDirection, LarkChannelDiagnostics, LarkConnectorSnapshot, LarkProfileView, RawConnectorEvent,
 } from "@kulo/protocol";
 import { isSensitiveNotificationPayload } from "@kulo/protocol";
-import { compact } from "../core/validation.js";
+import { asRecord, compact } from "../core/validation.js";
 import { buildAugmentedHostPath, findHostExecutable } from "../host-path.js";
 import {
   buildImConnectorEvent, classifyOrganizationKind, extractCalendarEventsFromData, extractChatDirectoryFromData,
@@ -36,11 +37,16 @@ export interface LarkRouteState {
 }
 export interface LarkSyncCursorRecord {
   accountKey: string; channel: "im" | "calendar"; completedUntilMs?: number;
+  verifiedSinceMs?: number; calendarRevision?: string;
   pendingWindow?: LarkPendingWindow; chatCursors?: Record<string, number>; routeState?: LarkRouteState; updatedAt: number;
 }
 export interface LarkSyncCursorStore {
   get(accountKey: string, channel: "im" | "calendar"): Promise<LarkSyncCursorRecord | undefined>;
   save(record: LarkSyncCursorRecord): Promise<void>;
+  inspectEvents?(profiles: string[], since: number, until: number): Promise<{ lastId?: string; pending: boolean; due: boolean }>;
+}
+export interface LarkCheckinObservation {
+  revision: string; through: number; covered: boolean; empty: boolean; needsReview: boolean;
 }
 export interface LarkProfileSyncReport {
   profile: string; ok: boolean; calendar?: LarkChannelDiagnostics; im?: LarkChannelDiagnostics; error?: string;
@@ -57,6 +63,12 @@ export interface LarkConnectorServiceHost {
 }
 type DirEntry = { chats: Map<string, LarkChatSummary>; mutedChatIds: Set<string>; hasMore: boolean; refreshedAt: number };
 type SyncAcc = { fetched: number; ingested: number; dedup: number };
+const accountOf = (profile: string, auth: ParsedLarkAuthStatus) => {
+  const app = auth.appId?.trim() || profile;
+  return auth.openId?.trim() ? `${app}:${auth.openId.trim()}` : app;
+};
+const scopeOf = (auth: ParsedLarkAuthStatus) => `${auth.grantedAt ?? ""}|${[...new Set(auth.scopes)].sort().join(",")}`;
+const revisionOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 const clampLimit = (n?: number) => Math.max(1, Math.min(50, Math.floor(n ?? 25)));
 const winStart = (since: number | undefined, now: number) => Math.max((since ?? now - INITIAL_LOOKBACK_MS) - OVERLAP_MS, now - MAX_LOOKBACK_MS);
@@ -156,6 +168,10 @@ export class LarkConnectorService {
   async #ingest(profile: string, events: RawConnectorEvent[]): Promise<LarkIngestResult> {
     if (!events.length) return { inserted: 0, deduplicated: 0 };
     const res = await this.#host.onEvents(profile, events);
+    if (this.#cursorStore.inspectEvents && (!res || !Number.isSafeInteger(res.inserted) || res.inserted < 0 ||
+      !Number.isSafeInteger(res.deduplicated) || res.deduplicated < 0 || res.inserted + res.deduplicated !== events.length)) {
+      throw Error("飞书事件未全部入账，保留同步位置。");
+    }
     return res && typeof res === "object" && typeof res.inserted === "number"
       ? { inserted: Math.max(0, res.inserted), deduplicated: Math.max(0, res.deduplicated ?? 0) }
       : { inserted: events.length, deduplicated: 0 };
@@ -214,15 +230,19 @@ export class LarkConnectorService {
     profile: string, auth: ParsedLarkAuthStatus, remMsgs: string[], remThreads: string[],
     dirEntry: DirEntry | undefined, backfill: boolean, now: number, acc: SyncAcc,
   ): Promise<LarkCliParsedError | undefined> {
-    const runBatch = async (args: string[], sourceOrder: "asc" | "desc") => {
+    const runBatch = async (args: string[], sourceOrder: "asc" | "desc", expected?: string[]) => {
       const env = await this.#runCli(args, 15_000);
       if (!env.ok) return env.error;
-      await this.#ingestImMessages(profile, auth, extractImMessagesFromData(env.data, { sourceOrder }).messages, dirEntry, backfill, now, acc);
+      const page = extractImMessagesFromData(env.data, { sourceOrder });
+      await this.#ingestImMessages(profile, auth, page.messages, dirEntry, backfill, now, acc);
+      if (page.partial || page.hasMore || expected?.some((id) => !page.messages.some((m) => m.messageId === id))) {
+        return { kind: "cli_error" as const, missingScopes: [], message: "飞书补查尚未完整返回" };
+      }
       return undefined;
     };
     if (remMsgs.length) {
       const batch = remMsgs.slice(0, 50);
-      const err = await runBatch(larkImArgs(profile, "+messages-mget", ["--message-ids", batch.join(",")]), "desc");
+      const err = await runBatch(larkImArgs(profile, "+messages-mget", ["--message-ids", batch.join(",")]), "desc", batch);
       if (err) return err;
       remMsgs.splice(0, batch.length);
     }
@@ -266,7 +286,7 @@ export class LarkConnectorService {
         }
         pushUnique(pendingThreads, page.pendingThreadIds);
         await this.#ingestImMessages(profile, auth, page.messages, dirOut.entry, isColdStart, now, acc);
-        chatCursors[chat.chatId] = now;
+        if (!page.hasMore && !page.partial) chatCursors[chat.chatId] = now;
       }
     }
     if (pendingThreads.length) {
@@ -281,19 +301,19 @@ export class LarkConnectorService {
       await this.#cursorStore.save({ ...cursor, routeState, updatedAt: now });
       return larkErrorDiag(firstError);
     }
-    await this.#cursorStore.save({
-      accountKey: cursor.accountKey, channel: "im", completedUntilMs: now, chatCursors, routeState: { ...routeState, mode: "chat_list" }, updatedAt: now,
-    });
+    partial ||= Boolean(firstError || dirOut.error);
+    await this.#cursorStore.save(compact({
+      accountKey: cursor.accountKey, channel: "im" as const, completedUntilMs: partial ? cursor.completedUntilMs : now,
+      chatCursors, routeState: { ...routeState, mode: "chat_list" as const }, updatedAt: now,
+    }));
     const note = partial
       ? (partialByCap ? `降级逐会话同步，覆盖最近活跃的 ${targetChats.length} 个会话` : "部分会话达到分页或线程上限，将在后续轮次补齐") : undefined;
-    return imDiag(acc, partial, { pendingCount, note });
+    return imDiag(acc, partial, { pendingCount, note, error: firstError?.message ?? dirOut.error?.message });
   }
 
   async #syncImChannel(profile: string, auth: ParsedLarkAuthStatus): Promise<LarkChannelDiagnostics> {
     const now = this.#now();
-    const appId = auth.appId?.trim() || profile;
-    const accountKey = auth.openId?.trim() ? `${appId}:${auth.openId.trim()}` : appId;
-    const scopesFp = `${auth.grantedAt ?? ""}|${[...new Set(auth.scopes)].sort().join(",")}`;
+    const accountKey = accountOf(profile, auth), scopesFp = scopeOf(auth);
     const cursor: LarkSyncCursorRecord = (await this.#cursorStore.get(accountKey, "im")) ?? { accountKey, channel: "im", updatedAt: now };
     const routeState: LarkRouteState = cursor.routeState?.scopesFingerprint === scopesFp ? { ...cursor.routeState } : { scopesFingerprint: scopesFp };
     const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: true });
@@ -349,6 +369,10 @@ export class LarkConnectorService {
       const needsDir = page.messages.some((m) => !m.chatName && !dirOut.entry?.chats.has(m.chatId));
       const effectiveDir = needsDir ? (await this.#refreshDirectory(profile, { force: true, includeMutedDiff: true })).entry ?? dirOut.entry : dirOut.entry;
       await this.#ingestImMessages(profile, auth, page.messages, effectiveDir, Boolean(win.backfill), now, acc);
+      if (page.incomplete) {
+        await savePending();
+        return imDiag(acc, true, { pendingCount: 1, note: "消息内容或分页信息不完整，下轮继续补查" });
+      }
       pageToken = page.hasMore ? page.pageToken : undefined;
       if (!page.hasMore || !pageToken) {
         finishedWindow = true;
@@ -364,7 +388,12 @@ export class LarkConnectorService {
         note: partialNote || "单轮消息数超过分页上限，剩余区间将在下一轮自动补齐",
       });
     }
-    await this.#cursorStore.save({ accountKey, channel: "im", completedUntilMs: win.endMs, routeState: { ...routeState, mode: "search" }, updatedAt: now });
+    const connected = cursor.routeState?.scopesFingerprint === scopesFp && cursor.routeState.mode === "search" &&
+      cursor.verifiedSinceMs !== undefined && (cursor.completedUntilMs ?? 0) >= win.startMs;
+    await this.#cursorStore.save(compact({
+      accountKey, channel: "im" as const, completedUntilMs: win.endMs, routeState: { ...routeState, mode: "search" as const }, updatedAt: now,
+      verifiedSinceMs: partialNote ? undefined : connected ? cursor.verifiedSinceMs : win.startMs,
+    }));
     return imDiag(acc, Boolean(partialNote), { note: partialNote });
   }
 
@@ -436,6 +465,46 @@ export class LarkConnectorService {
     return (this.#syncPromise ??= this.#runSyncNow().finally(() => { this.#syncPromise = null; }));
   }
 
+  // A poll with zero insertions is insufficient. An intervening poll can have
+  // advanced the ledger, and a partially completed search can still have gaps.
+  async inspectCheckin(since: number, until: number): Promise<LarkCheckinObservation | undefined> {
+    if (!this.#cursorStore.inspectEvents || this.#closed || since > until) return;
+    const sync = await this.syncNow();
+    if (sync.error || !sync.profiles.length || sync.profiles.some((p) => !p.ok || p.error ||
+      [p.im, p.calendar].some((d) => d?.status !== "ok" || d.coverage !== "complete" || d.error || d.pendingCount))) return;
+    const config = await this.#host.persistedConfig();
+    if (!config.enabled || this.#closed) return;
+    let profiles = [...config.selectedProfiles];
+    if (!profiles.length) {
+      const list = await this.#exec(["profile", "list"], 6_000);
+      if (!list.ok || !list.stdout.trim()) return;
+      profiles = parseLarkProfileList(list.stdout, false);
+    }
+    profiles.sort();
+    if (profiles.length !== sync.profiles.length || profiles.some((name) => !sync.profiles.some((p) => p.profile === name))) return;
+    const stamps = [];
+    let through = Infinity, covered = true, emptyAgenda = true;
+    for (const profile of profiles) {
+      const auth = this.#authCache.get(profile);
+      if (!auth?.view.ready || !auth.openId || !auth.appId) return;
+      const account = accountOf(profile, auth), scopes = scopeOf(auth);
+      const [im, cal] = await Promise.all([this.#cursorStore.get(account, "im"), this.#cursorStore.get(account, "calendar")]);
+      if (!im || im.pendingWindow || im.routeState?.mode !== "search" || im.routeState.scopesFingerprint !== scopes ||
+        !cal?.calendarRevision || !Number.isSafeInteger(im.verifiedSinceMs) ||
+        !Number.isSafeInteger(im.completedUntilMs) || !Number.isSafeInteger(cal.completedUntilMs)) return;
+      through = Math.min(through, im.completedUntilMs!, cal.completedUntilMs!);
+      if (through < until) return;
+      covered &&= im.verifiedSinceMs! <= since;
+      emptyAgenda &&= cal.calendarRevision === revisionOf([]);
+      stamps.push([profile, account, scopes, cal.calendarRevision]);
+    }
+    const { lastId, pending, due } = await this.#cursorStore.inspectEvents(profiles, since, through);
+    return {
+      revision: revisionOf([stamps, lastId]), through, covered, empty: !lastId && emptyAgenda,
+      needsReview: pending || due || sync.ingestedCount > 0,
+    };
+  }
+
   async #runSyncNow(): Promise<LarkSyncSummary> {
     const cfg = await this.#host.persistedConfig();
     const empty = (error?: string): LarkSyncSummary => {
@@ -460,7 +529,7 @@ export class LarkConnectorService {
           profiles.push({ profile, ok: false, error: errMsg });
           continue;
         }
-        const calDiag = await safeDiag(this.#syncCalendarChannel(profile), "飞书日历同步失败");
+        const calDiag = await safeDiag(this.#syncCalendarChannel(profile, auth), "飞书日历同步失败");
         const imDiagRes = await safeDiag(this.#syncImChannel(profile, auth), "飞书消息同步失败");
         this.#profileChannels.set(profile, { calendar: calDiag, im: imDiagRes });
         ingestedCount += (calDiag.ingestedCount ?? 0) + (imDiagRes.ingestedCount ?? 0);
@@ -486,7 +555,8 @@ export class LarkConnectorService {
     return compact({ syncedProfiles, ingestedCount, deduplicatedCount, profiles, error: this.#lastError });
   }
 
-  async #syncCalendarChannel(profile: string): Promise<LarkChannelDiagnostics> {
+  async #syncCalendarChannel(profile: string, auth: ParsedLarkAuthStatus): Promise<LarkChannelDiagnostics> {
+    const now = this.#now();
     const env = await this.#runCli(larkProfileArgs(profile, "calendar", "+agenda", "--as", "user", "--format", "json"));
     if (!env.ok) return larkErrorDiag(env.error, {}, "日历");
     const extracted = extractCalendarEventsFromData(profile, env.data, this.#host.redact);
@@ -510,10 +580,18 @@ export class LarkConnectorService {
       for (const k of candidateKeys) this.#seenCalendarKeys.add(k);
       if (this.#seenCalendarKeys.size > 4_000) this.#seenCalendarKeys = new Set([...this.#seenCalendarKeys].slice(-2_000));
     }
+    const data = asRecord(env.data);
+    const complete = (Array.isArray(env.data) || Array.isArray(data?.items) || Array.isArray(data?.events)) &&
+      !data?.has_more && !data?.partial && !data?.truncated && !data?.note && !data?.notice &&
+      extracted.skippedUnparseable === 0 && extracted.fetchedCount <= 50;
+    if (complete) await this.#cursorStore.save({
+      accountKey: accountOf(profile, auth), channel: "calendar", completedUntilMs: now, updatedAt: now,
+      calendarRevision: revisionOf(extracted.events.map((ev) => revisionOf(ev)).sort()),
+    });
     return compact({
-      status: extracted.skippedUnparseable > 0 && !extracted.events.length ? ("partial" as const) : ("ok" as const),
+      status: complete ? ("ok" as const) : ("partial" as const),
       fetchedCount: extracted.fetchedCount, ingestedCount, deduplicatedCount,
-      coverage: extracted.skippedUnparseable > 0 ? ("partial" as const) : ("complete" as const),
+      coverage: complete ? ("complete" as const) : ("partial" as const),
       note: extracted.skippedUnparseable > 0 ? `跳过 ${extracted.skippedUnparseable} 条时间格式无法解析的日程` : undefined,
     });
   }

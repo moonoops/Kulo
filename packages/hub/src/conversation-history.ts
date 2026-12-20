@@ -10,6 +10,7 @@ import { kset, own, safeInt, sha256, vals } from "./capability-helpers.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { asRecord } from "./core/validation.js";
+import type { RevocationMask } from "./history-revocations.js";
 import { KuloProjectsDoc } from "./projects.js";
 import * as SD from "./settings-doc.js";
 import * as ST from "./state.js";
@@ -171,11 +172,13 @@ export function invalidateDeviceInvitationSearchIndex(dir: string) {
 
 export class KuloConversationHistory {
   #h: D.Harness;
+  readonly #revocations?: (x: Context) => Promise<RevocationMask>;
   #db: SqliteDb;
   #q = new SerialQueue();
   #closing?: Promise<void>;
 
-  constructor(o: { harness: D.Harness; stateDir: string }) {
+  constructor(o: { harness: D.Harness; stateDir: string; revocations?: (x: Context) => Promise<RevocationMask> }) {
+    this.#revocations = o.revocations;
     this.#h = o.harness;
     this.#db = new SqliteDb({
       filePath: indexFile(o.stateDir), foreignKeys: false,
@@ -203,6 +206,8 @@ export class KuloConversationHistory {
   }
   async #scope(cid: number, req: HistoryScope, x: Context) {
     reqInt(cid, "主会话编号", 1);
+    const mask = await this.#revocations?.(x);
+    if (mask?.paused) forb("接管后无法确认记忆权限，原话检索已暂停。");
     const st = await this.#h.snapshot(ST.KuloStateDoc, x);
     const k = `${cid}`;
     if (!ST.isOrchestratorConversation(cId(cid), st)) {
@@ -211,7 +216,7 @@ export class KuloConversationHistory {
       if (req === "project") err(403, "history_project_required", "当前会话没有关联项目。");
       const v = ss?.conversations?.[k]?.view;
       const summary: P.TopicSummary = { id: SD.settingsTopicId(cid), conversationId: cid, title: v?.title || "设置对话", createdAt: v?.createdAt ?? 0, updatedAt: v?.updatedAt ?? 0 };
-      return { ts: new Map<number, P.TopicSummary>([[cid, summary]]), sig: digest([cid, req, null, [cid]]) };
+      return { ts: new Map<number, P.TopicSummary>([[cid, summary]]), mask: undefined, sig: digest([cid, req, null, [cid]]) };
     }
     const tid = st?.conversationToTopic?.[k] ?? (ST.isActiveRootConversation(cid, st) ? "root" : undefined);
     const cur = tid ? own(st?.topics, tid) : undefined;
@@ -225,21 +230,21 @@ export class KuloConversationHistory {
         if (t.projectId === cur.projectId && t.deletedAt == null && ST.isOrchestratorConversation(cId(t.conversationId), st)) ts.set(t.conversationId, t);
       }
     } else ts.set(cid, cur);
-    return { ts, sig: digest([cid, req, cur.projectId ?? null, [...ts.keys()].sort((a, b) => a - b)]) };
+    return { ts, mask, sig: digest([cid, req, cur.projectId ?? null, [...ts.keys()].sort((a, b) => a - b), mask?.revision]) };
   }
   async #sameScope(cid: number, sc: HistoryScope, sig: string, verb: string, x: Context) {
     if ((await this.#scope(cid, sc, x)).sig !== sig) err(409, "history_scope_changed", `会话范围已变化，请重新${verb}。`);
   }
   async #conv(id: number, x: Context) { return (await this.#h.conversation(cId(id), x)) ?? err(404, "history_not_found", "历史会话不存在。"); }
-  #put(cid: number, e: Rec) {
+  #put(cid: number, e: Rec, mask?: RevocationMask) {
     const s = historyEntryText(e);
-    if (!s) return;
+    if (!s || mask?.blocked(e, s.searchable)) return;
     this.#p("INSERT INTO history_entries(conversation_id,entry_id,created_at,normalized) VALUES(?,?,?,?) "
       + "ON CONFLICT(conversation_id,entry_id) DO UPDATE SET created_at=excluded.created_at,normalized=excluded.normalized "
       + "WHERE history_entries.normalized<>excluded.normalized OR history_entries.created_at<>excluded.created_at")
       .run(cid, +e.id, s.createdAt, norm(s.searchable));
   }
-  async #sync(id: number, cv: Conv, x: Context) {
+  async #sync(id: number, cv: Conv, x: Context, mask?: RevocationMask) {
     const cut = +((await cv.entries({}, 1, undefined, x)).items[0]?.id ?? 0);
     let aft = (this.#p("SELECT entry_id e FROM history_cursors WHERE conversation_id=?").get(id) as { e: number } | undefined)?.e ?? 0;
     if (cut < aft) {
@@ -257,7 +262,7 @@ export class KuloConversationHistory {
       this.#db.transaction(() => {
         if (pv.eraseFrom != null) this.#del(" AND entry_id BETWEEN ? AND ?").run(id, pv.eraseFrom, +pg.items[0]!.id - 1);
         if (open != null) this.#del(" AND entry_id>=?").run(id, open);
-        for (const e of pg.items) if (+e.id <= nx && !pv.privateIds.has(+e.id)) this.#put(id, e);
+        for (const e of pg.items) if (+e.id <= nx && !pv.privateIds.has(+e.id)) this.#put(id, e, mask);
         this.#p("INSERT INTO history_cursors(conversation_id,entry_id) VALUES(?,?) ON CONFLICT(conversation_id) DO UPDATE SET entry_id=excluded.entry_id").run(id, nx);
       });
       aft = nx;
@@ -293,7 +298,7 @@ export class KuloConversationHistory {
     for (const id of vw.ts.keys()) {
       const c = await this.#conv(id, x);
       convs.set(id, c);
-      await this.#sync(id, c, x);
+      await this.#sync(id, c, x, vw.mask);
       ins.run(id);
     }
     const fts = terms.filter((t) => [...t].length >= 3);
@@ -318,7 +323,7 @@ export class KuloConversationHistory {
         pos = { e: eid, c: cid };
         const e = await this.#entry(convs.get(cid)!, eid, x);
         const s = e && historyEntryText(e);
-        if (!e || !s) {
+        if (!e || !s || vw.mask?.blocked(e, s.searchable)) {
           this.#del(" AND entry_id=?").run(cid, eid);
           continue;
         }
@@ -361,11 +366,11 @@ export class KuloConversationHistory {
       const vw = await this.#scope(me, sc, x);
       const t = vw.ts.get(tid) ?? forb("不能读取当前会话及所属项目以外的历史。");
       const cv = await this.#conv(tid, x);
-      await this.#sync(tid, cv, x);
+      await this.#sync(tid, cv, x, vw.mask);
       const exists = this.#p("SELECT 1 FROM history_entries WHERE conversation_id=? AND entry_id=?").get(tid, eid);
       const e = exists ? await this.#entry(cv, eid, x) : undefined;
       const s = e && historyEntryText(e);
-      if (!e || !s) err(404, "history_not_found", "历史原文不存在或不可回填。");
+      if (!e || !s || vw.mask?.blocked(e, s.searchable)) err(404, "history_not_found", "历史原文不存在或不可回填。");
       const len = s.text.length;
       if (off > len) err(400, "invalid_history_offset", "原文偏移超出记录长度。");
       await this.#sameScope(me, sc, vw.sig, "读取", x);
@@ -375,6 +380,21 @@ export class KuloConversationHistory {
         ...this.#src(tid, e, s, t), text, offset: off, totalLength: len,
         ...(nx < len ? { nextOffset: nx } : {}), ...(s.attachments ? { attachments: s.attachments } : {}),
       };
+    });
+  }
+  purge(ids?: readonly number[]) {
+    if (ids && !ids.length) return Promise.resolve();
+    return this.#ser(async () => {
+      this.#db.exec("PRAGMA secure_delete=ON");
+      this.#db.transaction(db => {
+        if (!ids) db.exec("DELETE FROM history_entries; DELETE FROM history_cursors");
+        else for (const id of ids) {
+          this.#del().run(id);
+          db.prepare("DELETE FROM history_cursors WHERE conversation_id=?").run(id);
+        }
+        db.exec("INSERT INTO history_search(history_search) VALUES('rebuild')");
+      });
+      if (this.#p("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy !== 0) err(409, "history_index_busy", "原话索引正在使用。");
     });
   }
   close() { return (this.#closing ??= this.#q.drain().then(() => this.#db.close())); }

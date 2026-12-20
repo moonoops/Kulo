@@ -19,8 +19,7 @@ import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { ProjectError, type KuloProjects, type KuloProjectsState } from "./projects.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
-import { isActiveSettingsConversation, parseSettingsTopicConversationId } from "./settings-assistant.js";
-import { SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
+import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
 import * as S from "./state.js";
 import { evaluateExecuteWorkerPermission } from "./worker-permission-policy.js";
@@ -33,8 +32,10 @@ import type { DispatchTicketParams } from "./tools-router.js";
 import { TurnAbortedEntry } from "./turn-aborted.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import type { KuloUploadStore } from "./uploads.js";
+import { matchesTicketProjectBinding } from "./worker-project-scope.js";
+import { requireConfirmedWorkerModel } from "./worker-model.js";
 
-export { discardStagedMetadataInTx, stagedInfoOf };
+export { discardStagedMetadataInTx, matchesTicketProjectBinding, stagedInfoOf };
 
 export interface TicketCoreDeps {
   harness: Harness; envManager: EnvManager; projects: KuloProjects; uploads: KuloUploadStore;
@@ -104,12 +105,16 @@ export function createTicketWorkerEnv(
 
 export function assertExternalRunMatch(
   res: P.ExternalAgentResponse, runId: string, t: Readonly<P.TicketRecord>,
-  runEpoch?: number, msg = "客户端返回了不匹配的执行回执。",
+  runEpoch?: number, msg = "客户端返回了不匹配的执行回执。", allowStarting = false,
 ): P.ExternalAgentRun {
   const r = res.type === "run" ? res.run : undefined;
-  if (!r || r.id !== runId || r.taskId !== t.id || r.kind !== t.externalExecution!.binding.kind || (runEpoch !== undefined && r.runEpoch !== runEpoch)) {
+  if (!r || r.id !== runId || r.taskId !== t.id || r.kind !== t.externalExecution!.binding.kind || (runEpoch !== undefined && r.runEpoch !== runEpoch)
+    || (t.externalExecution!.modelRequirement && r.runEpoch !== t.runEpoch)) {
     throw new Error(msg);
   }
+  if (!(allowStarting && r.state === "starting" && !t.externalExecution!.confirmedModelId && r.confirmedModelId === undefined
+    && !r.text && !r.streamingThinking && !r.permissions.length && !r.clarifications?.length && !r.pendingReports?.length && !r.stagedDiff
+    && r.events.every((event) => event.type === "state"))) requireConfirmedWorkerModel(t, r);
   return r;
 }
 
@@ -148,11 +153,6 @@ export async function spawnWorkerTaskInTx(
     { ownership: { kind: "conversation" }, conversationId: originConvIdOf(t), background: true },
   ));
 }
-
-export const matchesTicketProjectBinding = (
-  p: Pick<P.ProjectRecord, "grantRevision" | "directoryId" | "deviceId" | "workspaceDir">,
-  t: Readonly<P.TicketRecord>, checkWs = true,
-) => p.grantRevision === t.grantRevision && p.directoryId === t.directoryId && p.deviceId === t.envId && (!checkWs || p.workspaceDir === t.workspaceDir);
 
 export async function assertTicketProjectAuthorized(
   projects: Pick<KuloProjects, "get" | "ensureAuthorized">, env: Pick<EnvManager, "getEnvDescriptor">,
@@ -216,13 +216,32 @@ export async function submitOriginEventInTx(
   },
 ): Promise<{ submissionId?: import("@earendil-works/pi-durable").SubmissionId; acpRelay?: AcpMainBrainRelayDispatch }> {
   const settings = await tx.doc(KuloSettingsDoc), st = await tx.doc(S.KuloStateDoc);
-  const isAcp = shouldSubmitAsContextOnlyWrite(P.isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), st);
+  const isAcp = shouldSubmitAsContextOnlyWrite(P.isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), st,
+    typeof opts.entryData.ticketId === "string" ? st.tickets[opts.entryData.ticketId]?.relayAssistant : undefined);
   if (!isAcp && opts.eventTools?.length) await injectEventToolsInTx(tx, origin.id, opts.eventTools);
   const content = typeof opts.content === "function" ? opts.content({ isAcp }) : opts.content;
   return submitAutomaticChatInputWithMeta(tx, origin, {
     type: "input", content, whenBusy: "followUp", requestId: opts.requestId,
     entry: { kind: opts.entryKind, data: opts.entryData as JsonObject },
   });
+}
+
+// A scheduled worker can write unless it is explicitly read-only. Allow a
+// minute of timer jitter. A known external action cannot be retried offline.
+export function missedScheduledWrite(t: Readonly<P.TicketRecord>, now: number, offline = false) {
+  const due = t.schedule?.nextRunAt;
+  return t.status === "waiting" && due != null && due <= now && (offline && Boolean(t.outwardActions?.length) || now - due >= 60_000) &&
+    (!t.readOnly || Boolean(t.outwardActions?.length));
+}
+
+export function pauseMissedWrite(t: P.TicketRecord, now: number) {
+  const schedule = t.schedule!;
+  const plan = { ...schedule.plan, revision: (schedule.plan?.revision ?? 0) + 1, pauseReason: "已错过可能对外操作的时间，请确认后重新安排。" };
+  schedule.plan = plan;
+  schedule.nextRunAt = null;
+  t.activeTaskId = t.wakePending = undefined;
+  t.waiting = { reason: "time", since: now, detail: plan.pauseReason };
+  t.updatedAt = now;
 }
 
 export async function requeueTicketRunInTx(
@@ -233,6 +252,11 @@ export async function requeueTicketRunInTx(
     execMode?: P.ExecutionTrustMode; preserveEscalation?: boolean;
   },
 ) {
+  if (t.schedule?.plan?.pauseReason || t.schedule?.plan?.cancelledAt) return { created: false };
+  if (missedScheduledWrite(t, o.now, !o.devicesOnline)) {
+    pauseMissedWrite(t, o.now);
+    return { created: false };
+  }
   if (!o.devicesOnline || o.cleanupPending || S.hasActiveSubagents(st, t.id)) {
     t.resumePrompt = o.prompt;
     if (o.attachmentIds) t.resumeAttachmentIds = o.attachmentIds;
@@ -243,9 +267,12 @@ export async function requeueTicketRunInTx(
     return { created: false };
   }
   const prev = t.runEpoch, next = prev + 1;
+  if (t.delegation) { delete t.delegation.admission; delete t.delegation.review; }
   if (t.externalExecution) {
     delete t.externalExecution.runId;
+    delete t.externalExecution.confirmedModelId;
     delete t.externalExecution.pendingPermissions;
+    delete t.externalExecution.pendingClarifications;
     delete t.externalExecution.userPromptedPermissions;
     delete t.externalExecution.stagedAppliedAt;
   }
@@ -259,6 +286,8 @@ export async function requeueTicketRunInTx(
   t.waiting = t.resumePrompt = t.resumeAttachmentIds = t.wakePending = undefined;
   if (t.schedule) t.schedule.nextRunAt = null;
   t.cleanupPending = false;
+  delete t.finalRelay;
+  delete t.finalRelayPending;
   t.latestReport = { state: "progress", summary: o.summary, at: o.now };
   return { created: true };
 }
@@ -272,7 +301,7 @@ export async function scheduleNextRepeatInTx(
   tx: Tx, st: S.KuloDurableState, t: P.TicketRecord, now: number,
   opts: { requireUnarchived?: boolean; resetNextRun?: boolean; taskId?: number; workerTask?: ReturnType<typeof createWorkerTicketTask> },
 ): Promise<{ scheduled: boolean; waiting: boolean; nextRunAt?: number }> {
-  if (t.status !== "ready" || !t.schedule?.repeatEverySeconds || t.schedule.deletedAt !== undefined) {
+  if (t.status !== "ready" || !t.schedule?.repeatEverySeconds || t.schedule.deletedAt !== undefined || t.schedule.plan?.pauseReason) {
     return { scheduled: false, waiting: false };
   }
   if (!isTicketOriginTopicAlive(st, await tx.doc(SettingsAssistantDoc), t.originTopicId, Boolean(opts.requireUnarchived))) {
@@ -294,11 +323,11 @@ export function validateReviewTargetTicket(
 ) {
   const target = st?.tickets?.[targetId.trim()];
   if (!target) failProject(404, "review_ticket_not_found", `待评审任务 '${targetId}' 不存在。`);
-  if (!canAccessTicketInScope(target, resolveBoardCallerScope(st, projs, sets, callerConvId), st, projs)) {
-    failProject(403, "ticket_scope_denied", "当前会话无权评审该任务。");
-  }
   if (!REVIEWABLE.has(target.status)) {
     failProject(409, "review_ticket_not_ready", `任务 '${target.id}' 当前状态为 ${target.status}；只能评审已落定的非运行任务（ready / failed / waiting）。`);
+  }
+  if (!canAccessTicketInScope(target, resolveBoardCallerScope(st, projs, sets, callerConvId), st, projs)) {
+    failProject(403, "ticket_scope_denied", "当前会话无权评审该任务。");
   }
   return target;
 }
@@ -392,6 +421,18 @@ function pickSingleUseAllowChoice(choices: Readonly<P.ExternalAgentPermission["c
     && !UNSAFE_CHOICE_RE.test(`${c.id} ${c.label}`),
   );
   return safe?.id;
+}
+
+/** Before structured questions, Codex input masqueraded as a permission.
+ * A real command decision or a scoped privilege request is still actionable. */
+export function isLegacyCodexQuestion(
+  kind: P.ExternalAgentKind, capabilities: readonly string[] | undefined, perm: Readonly<P.ExternalAgentPermission>,
+) {
+  if (kind !== "codex" || capabilities?.includes(P.EXTERNAL_AGENT_CLARIFICATION_CAPABILITY)
+      || !/^codex:[a-f0-9]{64}$/.test(perm.id)) return false;
+  if (perm.choices.some((c) => c.id === "continue" && c.label === "Proceed with best judgment")) return true;
+  return !!perm.choices.length && perm.choices.every((c, i) => c.id === String(i))
+    && !perm.choices.some((c) => /^(accept|acceptForSession|decline|cancel)$|^\{"(acceptWithExecpolicyAmendment|applyNetworkPolicyAmendment)":/.test(c.label));
 }
 
 /**
@@ -544,7 +585,7 @@ export function inferDispatchWorkspace(i: {
 }
 
 export interface ModelOriginTurn { conversationId: number; inputEntryIds: readonly number[]; }
-export type DispatchTicketInput = DispatchTicketParams & { originTurn?: ModelOriginTurn; collabMode?: "sync_wait" | "async_report" };
+export type DispatchTicketInput = DispatchTicketParams & { ownerAssistant?: P.TopicAssistant; originTurn?: ModelOriginTurn; collabMode?: "sync_wait" | "async_report" };
 export const hasModelDispatchOrigin = (p: Pick<DispatchTicketInput, "originToolTaskId" | "originTurn">) =>
   p.originToolTaskId !== undefined || p.originTurn !== undefined;
 export const isModelDispatch = (p: Pick<DispatchTicketInput, "parentTicketId" | "originToolTaskId" | "originTurn">) =>
@@ -595,7 +636,7 @@ export function collectPriorUserTurns(
 type DurableTopic = NonNullable<S.KuloDurableState["topics"]>[string];
 export interface DispatchSourceContext {
   intent?: P.AgentDispatchIntent; entryId?: number; inheritedAssignment?: P.AgentAssignment;
-  relaySettledReady?: boolean; input?: EntryRecord; continuing?: boolean;
+  relaySettledReady?: boolean; relayTicketId?: string; relayRequestId?: string; input?: EntryRecord; continuing?: boolean;
 }
 
 export const areTicketDevicesOnline = (t: Readonly<P.TicketRecord>, getEnv: (id: string) => P.EnvNodeDescriptor | undefined) =>

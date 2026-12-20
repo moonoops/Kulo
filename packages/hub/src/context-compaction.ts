@@ -309,6 +309,11 @@ export class HubContextGuard {
     return this.compactConversationAtomic(t.conversationId, x);
   }
   async #compact(cid: Cid, x: Context): Promise<P.TopicCompactResult> {
+    const state = await this.d.harness.snapshot(KuloStateDoc, x);
+    const topic = own(state?.topics, state?.conversationToTopic?.[String(cid)] ?? "");
+    if ((topic?.assistant ?? this.d.settingsStore.peek()?.model)?.mainBrain) {
+      guardErr(409, "topic_assistant_native", "当前 AI 会自行管理上下文。");
+    }
     const cv = await this.d.harness.conversation(cid, x);
     if (!cv) guardErr(404, "conversation_missing", "会话引用的对话记录不存在。");
     const lv = await this.d.harness.snapshot(D.LiveDoc, cid, x);

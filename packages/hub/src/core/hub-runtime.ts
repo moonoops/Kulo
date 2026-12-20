@@ -7,6 +7,8 @@ import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { evaluateTicketAgentBlock } from "../agent-routing.js";
 import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc, selectActiveAssistantItems } from "../assistant-state.js";
+import { dropDisabledCloudSources } from "../background-cloud-access.js";
+import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
 import type { KuloHubConfig } from "../config.js";
 import type { KuloConnections } from "../connections.js";
 import { createDesktopCustomizationService } from "../customization.js";
@@ -92,7 +94,12 @@ export class HubRuntime {
     if (isActiveSettingsConversation(cid, await this.harness.snapshot(SettingsAssistantDoc, BG))) return "settings";
     return (await this.mediaSource(cid)).ticketId ? "worker" : "chat";
   }
-  async patchTopic(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; targetDeviceId?: string | null }, c = BG) {
+  async patchTopic(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; targetDeviceId?: string | null } | P.TopicAssistantChange, c = BG) {
+    if ("assistant" in patch) {
+      const topic = await this._rt.delivery.queueChat(id, () => this._rt.topics.changeAssistant(id, patch, c));
+      await this.ongoingTasks.revoke({ changedOwner: id });
+      return topic;
+    }
     return this._rt.topics.patchTopic(id, patch, c);
   }
   async sendUserMessage(content: string, opts: MessageSubmissionOptions = {}, c = BG) {
@@ -112,7 +119,7 @@ export class HubRuntime {
     return this._rt.ticketControl.stopTicket(id, reason, c, cmdOrOrigin, origin, i);
   }
   async closeTicket(p: CloseTicketParams, c = BG, i?: DeliveryIntent) { return this._rt.ticketControl.closeTicket(p, c, i); }
-  async inspectWorker(id: string, c = BG) { return this._rt.ticketInspection.inspectWorker(id, c); }
+  async inspectWorker(id: string, c = BG, origin?: number) { return this._rt.ticketInspection.inspectWorker(id, c, origin); }
   async respondExternalAgentPermission(tid: string, pid: string, cid: string, ep: number, c = BG) {
     return this._rt.externalRuntime.respondPermission(tid, pid, cid, ep, c);
   }
@@ -121,11 +128,11 @@ export class HubRuntime {
   async resolveComputerHandoff(tid: string, act: "done" | "cancel" | "expired", man?: string, c = BG) {
     return this._rt.computer.resolveComputerHandoff(tid, act, man, c);
   }
-  async getBoardSnapshot(c = BG) {
+  async getBoardSnapshot(c = BG, origin?: number) {
     c.abortSignal?.throwIfAborted();
     if (this._rt.closed) throw new Error("Hub is closed");
     this._refreshTicketState();
-    return { ...this._rt.ticketBoard.snapshot(), envs: this.envManager.listEnvs() };
+    return { ...this._rt.ticketBoard.snapshot(origin), envs: this.envManager.listEnvs() };
   }
   async readIdentityFiles(file?: P.IdentityFile): Promise<P.IdentityList | P.IdentityRead> {
     if (file === "identity-agreement.md") return this.personality.readIdentity();
@@ -190,7 +197,7 @@ export class HubRuntime {
   confirmMemoryServiceOperation(inp: { conversationId: number; callId: string; job: P.MemoryServiceJob }) {
     return confirmMemoryServiceOperation(this, inp);
   }
-  transcribeVoiceAsset(assetId: string, opts: { topicId?: string; principalId: string }, c = BG): Promise<P.ChatAttachment> {
+  transcribeVoiceAsset(assetId: string, opts: ChatVoiceTarget, c = BG): Promise<P.ChatAttachment> {
     return transcribeHubVoiceAsset(this, assetId, opts, c);
   }
 
@@ -209,7 +216,19 @@ export class HubRuntime {
     };
   }
   async #withAssistantRefresh<T>(c: Context, work: () => Promise<T>): Promise<T> {
+    const prior = await this.harness.snapshot(AssistantDoc, c);
     const res = await work();
+    const fresh = await this.harness.snapshot(AssistantDoc, c);
+    if (prior?.enabled && !fresh?.enabled) await this.ongoingTasks.revoke({ source: "macos-notifications" });
+    if (prior?.spark?.enabled && !fresh?.spark?.enabled) await this.ongoingTasks.revoke({ source: "spark" });
+    if (prior?.homeAssistant?.enabled && !fresh?.homeAssistant?.enabled) await this.ongoingTasks.revoke({ source: "home-assistant" });
+    if (prior?.lark?.enabled && (!fresh?.lark?.enabled ||
+      JSON.stringify([...prior.lark.selectedProfiles].sort()) !== JSON.stringify([...fresh.lark.selectedProfiles].sort()))) {
+      await this.ongoingTasks.revoke({ source: "lark" });
+    }
+    for (const mutedApp of fresh?.mutedApps ?? []) {
+      if (!prior?.mutedApps?.includes(mutedApp)) await this.ongoingTasks.revoke({ mutedApp });
+    }
     await this._refreshAssistantActiveFlag(c);
     return res;
   }
@@ -240,6 +259,7 @@ export class HubRuntime {
         const mute = inp.muteApp?.trim(), unmute = inp.unmuteApp?.trim();
         if (mute && mute.length <= 255) muteAssistantAppInDoc(doc, mute, Date.now());
         if (unmute) doc.mutedApps = doc.mutedApps.filter((a) => a !== unmute);
+        dropDisabledCloudSources(doc);
         doc.revision += 1;
         return { enabled: doc.enabled, mutedApps: [...doc.mutedApps], rev: doc.assistantRevision, items: cloneDurable(doc.items) };
       }, c);
@@ -301,7 +321,6 @@ export class HubRuntime {
     r.watchdog.untrack(tid);
     await r.ext.runHealth.onTicketSettled(tid);
     await r.ticketControl.settleStaleTicketConfirmations(tid);
-    void this.memoryRuntime.onTicketSettled(tid).catch(() => {});
   }
   _onExternalTelemetry(telemetry: ExternalTicketTelemetry) {
     if (this._rt.closed) return;
@@ -339,11 +358,13 @@ export class HubRuntime {
     return Boolean(owner && owner !== ctx.localNodeId);
   }
   _effectiveMemoryConfig(mem: Settings.KuloDurableSettings["memory"]): Settings.KuloDurableSettings["memory"] {
-    return mem.enabled && isLoopbackEndpointUrl(mem.endpoint) && this._isLoopbackPaused((mem as { boundNodeId?: string }).boundNodeId)
+    return mem.enabled && (this.memoryRuntime?.builtinMemory.replicaPaused
+      || (isLoopbackEndpointUrl(mem.endpoint) && this._isLoopbackPaused((mem as { boundNodeId?: string }).boundNodeId)))
       ? { ...mem, enabled: false } : mem;
   }
-  _resolveOrchestratorAgent() {
-    const m = this._liveSettings.model;
+  _resolveOrchestratorAgent(assistant?: P.TopicAssistant) {
+    const current = this._liveSettings.model;
+    const m = assistant && !assistant.mainBrain ? { ...current, defaultProvider: assistant.defaultProvider, defaultModel: assistant.defaultModel, thinkingLevel: assistant.thinkingLevel } : current;
     return resolveAgentModelAndThinking(this._rt.models, this._rt.providerId, m.defaultProvider, m.defaultModel, m.thinkingLevel, m);
   }
   _surfaceRuntimeState(audience: TS.ToolSurfaceAudience, extra: Partial<Omit<TS.ToolSurfaceRuntimeState, "audience">> = {}): TS.ToolSurfaceRuntimeState {
@@ -371,14 +392,14 @@ export class HubRuntime {
     await this.settingsAssistant.reconfigureActiveConversation(c);
   }
   async _reconfigureOrchestratorConversations(c: Context) {
-    const r = this._rt, agent = this._resolveOrchestratorAgent();
+    const r = this._rt;
     const configureOne = async (cache: WatchedTopicCache) => {
       const st = await this.harness.snapshot(S.KuloStateDoc, c), topic = st?.topics?.[cache.topicId];
       if (!topic || topic.deletedAt || topic.conversationId !== Number(cache.conversation.id)) return;
       const isRoot = S.isActiveRootConversation(Number(cache.conversation.id), st);
       const cwd = topic.projectId ? (await this.projects.get(topic.projectId, c)).workspaceDir : r.mainWorkspaceDir;
       await cache.conversation.configure({
-        ...agent, extensions: this._orchestratorExtensions(isRoot), tools: this._orchestratorTools(isRoot), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS,
+        ...this._resolveOrchestratorAgent(topic.assistant), extensions: this._orchestratorExtensions(isRoot), tools: this._orchestratorTools(isRoot), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS,
       }, c);
     };
     for (const cache of r.topics.listWatchedCaches()) {
@@ -469,18 +490,18 @@ export class HubRuntime {
     const cache = await this._voiceTopic(topicId, allowArchived);
     return { conversation: cache.conversation, conversationId: Number(cache.conversation.id), topicId: cache.topicId, archived: false };
   }
-  async _recordVoiceTranscript(topicId: string, event: Extract<P.VoiceCallEvent, { type: "transcript" }>, callId: string, cid?: number): Promise<boolean> {
+  async _recordVoiceTranscript(topicId: string, event: Extract<P.VoiceCallEvent, { type: "transcript" }>, callId: string, cid?: number, projectScope?: string | null): Promise<boolean> {
     if (!event.final || !event.text.trim() || this._rt.closed) return false;
     const target = await this._resolveVoiceConversation(topicId, cid, true);
     if (!target) return false;
     return VC.persistVoiceTranscript({
-      target, event, callId, processUserText: async (t) => (await this.connectionManager.processText(t)).text,
+      target, event, callId, projectScope, processUserText: async (t) => (await this.connectionManager.processText(t)).text,
       redact: (t) => this.#redact(t), refreshConversation: (id) => this._rt.topics.refreshByConversation(id),
       recordTopicActivity: (id, prev, convId) => this._rt.topics.recordTopicActivity(id, prev, convId),
     }, BG);
   }
   async _recordVoiceCallSummary(input: VoiceCallSummaryInput) {
-    if (this._rt.closed || input.turnCount < 1) return;
+    if (this._rt.closed || (input.turnCount < 1 && !input.facts?.length && !input.hadDelegations && !input.usage)) return;
     const target = await this._resolveVoiceConversation(input.topicId, input.conversationId, true);
     if (!target) return;
     await VC.persistVoiceCallSummary({
@@ -512,6 +533,8 @@ export class HubRuntime {
   }
   async _ingestConnectorBatch(envId: string, batch: P.ConnectorEventBatch): Promise<P.ConnectorBatchAck> {
     const base = { batchId: batch.batchId, driverId: batch.driverId, streamId: batch.streamId, sourceEpoch: batch.sourceEpoch, cursorAfter: batch.cursorAfter };
+    // Lark and Home Assistant batches originate on the Hub, never from an Env.
+    if (batch.driverId !== "macos-notifications") return { ...base, status: "rejected", code: "invalid_source" };
     const snap = await this.harness.snapshot(AssistantDoc, BG);
     if (!snap?.enabled) return { ...base, status: "rejected", code: "source_disabled" };
     const muted = new Set(snap.mutedApps ?? []);
@@ -554,7 +577,14 @@ export class HubRuntime {
     for (const id of voiceChanges) {
       const tk = state.tickets[id];
       if (tk?.originTopicId && tk.latestReport?.summary && !isSilentRecoveryFailure(state, tk, (p) => r.ticketBoard.replacementsOf(p))) {
-        this.voiceCalls.taskUpdated(tk.originTopicId, id, redact(tk.latestReport.summary), tk.status);
+        const { originTopicId, latestReport } = tk;
+        if (!this.voiceCalls.hasActiveOrPendingCallForTopic(originTopicId)) {
+          this.voiceCalls.taskUpdated(originTopicId, id, "", tk.status);
+          continue;
+        }
+        void VC.canAnnounceTicketUpdate(this.harness, tk).then((allowed) => {
+          if (allowed && !r.closed) this.voiceCalls.taskUpdated(originTopicId, id, redact(latestReport.summary), tk.status);
+        }).catch(() => { if (!r.closed) console.warn("Voice update authorization could not be verified."); });
       }
     }
     this.#emit((l) => {

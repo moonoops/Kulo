@@ -8,6 +8,7 @@ import {
 } from "@kulo/protocol";
 import { writeFileAtomic } from "./core/json-store.js";
 import { isRecord } from "./core/validation.js";
+import { isOnDeviceModelEndpoint } from "./local-model-endpoint.js";
 import { NOTIFICATION_CLASSIFIER_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import {
   ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries,
@@ -121,7 +122,7 @@ export class KuloAndroidNotifications {
         }
       }
       const sel = this.#host.agent().model, model = this.#host.models.getModel(sel.provider, sel.modelId);
-      if (!model) throw new Error("notification_model_required");
+      if (!model || !isOnDeviceModelEndpoint(model.baseUrl)) throw new Error("notification_model_required");
       const think = resolveZeroToolThinkingLevel(model, this.#host.models);
       const target = 1500 + (think !== "off" || (Boolean(model.reasoning) && model.api !== "anthropic-messages") ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0);
       const comp = this.#host.models.completeSimple(model, { messages: [

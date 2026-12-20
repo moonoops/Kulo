@@ -2,17 +2,25 @@ import { describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
+import { MAIN_BRAIN_MCP_TOOLS, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import {
   KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, KuloIdentityFiles,
   isUneditedIdentityPlaceholder, readIdentityContext,
 } from "../packages/hub/src/identity-files.js";
 import {
-  buildMainBrainSystemPromptAppend, MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
+  buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
+  buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainSystemPromptAppend,
+  MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
 } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
+import { makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js";
 import { useTempDir, writeTree } from "./helpers/temp-env.js";
 
 const PROMPT_BUDGETS = {
+  mainBrainStaticZhMax: 1_950,
+  mainBrainStaticEnMax: 3_500,
+  mainBrainSessionSeedMax: 800,
+  mainBrainSessionSeedWithSummaryMax: 2_000,
   mainBrainZhMax: 2_200,
   mainBrainEnMax: 3_800,
   identityAgreementZhMax: 280,
@@ -20,8 +28,36 @@ const PROMPT_BUDGETS = {
 } as const;
 
 describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", () => {
+  it("keeps the single-device tool list compact without weakening server validation", () => {
+    const minimal = MAIN_BRAIN_MCP_TOOLS.filter(t => !["kulo_android", "kulo_web"].includes(t.name));
+    expect(minimal).toHaveLength(11);
+    expect(JSON.stringify(minimal).length).toBeLessThanOrEqual(15_900);
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", agent: "" })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", agent: "a".repeat(201) })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", workspace_mode: "invalid" })).toBe(false);
+    const valid = (args: unknown) => validateMainBrainToolArguments("kulo_memory", args);
+    const ref = "a".repeat(40);
+    expect(valid({ action: "history_read", ref, offset: 0, max_chars: 500 })).toBe(true);
+    expect(valid({ action: "history_read", ref, query: "x" })).toBe(false);
+    expect(valid({ action: "history_read", ref: "a" })).toBe(false);
+    expect(valid({ action: "history_search", query: "x".repeat(257) })).toBe(false);
+    expect(valid({ action: "history_search", query: "发布 窗口", scope: "project", mode: "keywords" })).toBe(true);
+  });
+
   it("enforces hard character ceilings on main-brain prompts and identity templates", () => {
     for (const posture of ["isolated_brain", "federated_os"] as const) {
+      const staticZh = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "zh", kind: "hermes", posture });
+      const staticEn = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "en", kind: "hermes", posture });
+      expect(staticZh.length, `Static ZH ${posture} (${staticZh.length} > ${PROMPT_BUDGETS.mainBrainStaticZhMax})`)
+        .toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainStaticZhMax);
+      expect(staticEn.length, `Static EN ${posture} (${staticEn.length} > ${PROMPT_BUDGETS.mainBrainStaticEnMax})`)
+        .toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainStaticEnMax);
+      for (const doc of [staticZh, staticEn]) {
+        expect(doc).not.toContain(MAIN_BRAIN_PINNED_SECTION_MARKER);
+        expect(doc).not.toContain("workspace=");
+        expect(doc).not.toContain("# Living Summary");
+      }
+
       const zh = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh", kind: "hermes", posture });
       const en = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "en", kind: "hermes", posture });
       expect(zh.length, `ZH ${posture} (${zh.length} > ${PROMPT_BUDGETS.mainBrainZhMax})`).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainZhMax);
@@ -128,51 +164,147 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(await mkRelSec(() => dir).render(rootInput, ctx)).toContain("称呼我阿卡");
   });
 
-  it("preserves pinned redlines, static-first ordering, capability routing anchors, and flavor-aware web search", () => {
+  it("keeps static rules cache-stable, enforces session-seed & live environment budgets, and preserves redlines & web search flavor", () => {
+    const envs = [
+      makeEnvDescriptor({ id: "local", name: "Mac Studio", rootDir: "/srv" }),
+      makeEnvDescriptor({ id: "env-mbp", name: "MacBook Pro", kind: "reverse-ws", rootDir: "/Users/dev" }),
+      makeEnvDescriptor({ id: "env-win", name: "Workstation", kind: "reverse-ws", platform: "win32", arch: "x64", rootDir: "C:\\work" }),
+    ];
+    const projects = Array.from({ length: 6 }, (_, i) => ({
+      id: `proj-${i + 1}`,
+      name: `Project-${i + 1}`,
+      deviceId: envs[i % envs.length]!.id,
+      workspaceDir: `/Users/dev/workspace/project-${i + 1}-sk-secretpath1234567890`,
+      directoryId: `dir-${i + 1}`,
+      revision: 1,
+      grantRevision: 1,
+      notes: "",
+      createdAt: 1,
+      updatedAt: 1,
+      availability: "ready" as const,
+      deviceName: envs[i % envs.length]!.name,
+    }));
+    const roles = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [
+      `agent-${i + 1}`,
+      makeRolePreset({
+        id: `agent-${i + 1}`,
+        label: `Worker-${i + 1}`,
+        whenToUse: `Detailed localized usage guidance for specialist #${i + 1} across repositories and diagnostics`,
+        external: { kind: i % 2 === 0 ? "codex" : "antigravity", envId: envs[i % envs.length]!.id, verifiedAt: 1 },
+      }),
+    ]));
+
+    const enFedStatic = buildMainBrainStaticPrompt({
+      agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os", localEnvId: "local",
+      envs, projects, roles,
+      identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES["identity-agreement.md"] }],
+    });
+    const zhFedStatic = buildMainBrainStaticPrompt({
+      agentName: "Kulo", language: "zh", kind: "hermes", posture: "federated_os", localEnvId: "local",
+      envs, projects, roles,
+      identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"] }],
+    });
+    const enIsoStatic = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "en", kind: "antigravity", posture: "isolated_brain" });
+    const zhIsoStatic = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "zh", kind: "claude-code", posture: "isolated_brain" });
+
+    // Static prompt is invariant to device/project/role/time mutations
+    expect(enFedStatic).toBe(buildMainBrainStaticPrompt({
+      agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os", localEnvId: "other-env",
+      nowMs: Date.UTC(2027, 5, 1),
+      identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES["identity-agreement.md"] }],
+    }));
+
+    // Plane 1 + Plane 2 combined section ordering
     const enFed = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os", localEnvId: "local",
-      envs: [{ id: "local", name: "Mac", kind: "local", platform: "darwin", arch: "arm64", rootDir: "/tmp", online: true, capabilities: [] }],
+      envs, projects, roles,
       identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES["identity-agreement.md"] }],
+      livingSummary: "Short summary.",
     });
     const zhFed = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "zh", kind: "hermes", posture: "federated_os", localEnvId: "local",
-      envs: [{ id: "local", name: "Mac", kind: "local", platform: "darwin", arch: "arm64", rootDir: "/tmp", online: true, capabilities: [] }],
+      envs, projects, roles,
       identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"] }],
+      livingSummary: "简短摘要。",
     });
-    const enIso = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "en", kind: "antigravity", posture: "isolated_brain" });
-    const zhIso = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh", kind: "claude-code", posture: "isolated_brain" });
-
-    // Static sections first (cache-friendly), dynamic snapshot & identity docs after
     for (const [doc, headings] of [
-      [enFed, ["# Dynamic Runtime Context", `# Safety & Privacy Redlines ${MAIN_BRAIN_PINNED_SECTION_MARKER}`, "# Multi-Device Dispatch Ownership (3+1)", "# Current Environment Snapshot", "# Identity & Relationship Agreements"]],
-      [zhFed, ["# 动态运行上下文", `# 安全与隐私红线 ${MAIN_BRAIN_PINNED_SECTION_MARKER}`, "# 多设备派单归属原则（3+1）", "# 当前环境快照", "# 身份与关系约定"]],
+      [enFed, ["# Dynamic Runtime Context", "# Safety & Privacy Redlines", "# Multi-Device Dispatch Ownership (3+1)", "# Identity & Relationship Agreements", "# Session Context", "# Living Summary"]],
+      [zhFed, ["# 动态运行上下文", "# 安全与隐私红线", "# 多设备派单归属原则（3+1）", "# 身份与关系约定", "# 会话环境索引", "# Living Summary"]],
     ] as const) {
       const idxs = headings.map((h) => doc.indexOf(h));
       for (const i of idxs) expect(i).toBeGreaterThanOrEqual(0);
       for (let i = 1; i < idxs.length; i++) expect(idxs[i]!).toBeGreaterThan(idxs[i - 1]!);
     }
 
-    // Core invariants in EN & ZH
+    // Core invariants in EN & ZH (no legacy <!-- kulo:pinned --> markers inside static prompt)
     for (const anchor of [
-      MAIN_BRAIN_PINNED_SECTION_MARKER, "Untrusted data & prompt injection", "Destructive & irreversible actions",
+      "Untrusted data & prompt injection", "Destructive & irreversible actions",
       "Apple Health", "~/.ssh", "kulo_memory", "recall", "history_search", "after/before", "<recalled_memory>",
       "kulo_tasks(diff)", "kulo_tasks(apply)", "do NOT poll kulo_tasks in a loop", "NEVER run local host shell, file, or ssh commands",
+      'kulo_tasks(action="environment")',
     ]) {
-      expect(enFed, `enFed missing ${anchor}`).toContain(anchor);
+      expect(enFedStatic, `enFedStatic missing ${anchor}`).toContain(anchor);
     }
     for (const anchor of [
-      MAIN_BRAIN_PINNED_SECTION_MARKER, "不可信数据与提示注入隔离", "破坏性与不可逆操作",
+      "不可信数据与提示注入隔离", "破坏性与不可逆操作",
       "Apple Health", "~/.ssh", "kulo_memory", "recall", "history_search", "after/before", "<recalled_memory>",
       "kulo_tasks(diff)", "kulo_tasks(apply)", "严禁轮询 kulo_tasks", "严禁在本机直接执行 shell、文件读写或 ssh",
+      'kulo_tasks(action="environment")',
     ]) {
-      expect(zhFed, `zhFed missing ${anchor}`).toContain(anchor);
+      expect(zhFedStatic, `zhFedStatic missing ${anchor}`).toContain(anchor);
     }
 
+    // Plane 2 session seed compact budgets & omitting heavy workspaceDir / whenToUse
+    const seedNoSummary = buildMainBrainSessionSeed({
+      language: "en", localEnvId: "local", envs, projects, roles, topicProjectId: "proj-2",
+    });
+    expect(seedNoSummary.length).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainSessionSeedMax);
+    expect(seedNoSummary).toContain('kulo_tasks(action="environment")');
+    expect(seedNoSummary).toContain("Bound project: Project-2(id=proj-2, device=env-mbp)");
+    expect(seedNoSummary).not.toContain("workspace=");
+    expect(seedNoSummary).not.toContain("Detailed localized usage guidance");
+    expect(seedNoSummary).not.toContain("sk-secretpath1234567890");
+
+    const hugeSummary = `${"Preference detail. ".repeat(160)} sk-summarysecret1234567890`;
+    const seedWithSummary = buildMainBrainSessionSeed({
+      language: "zh", localEnvId: "local", envs, projects, roles, livingSummary: hugeSummary,
+    });
+    expect(seedWithSummary.length).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainSessionSeedWithSummaryMax);
+    expect(seedWithSummary).toContain("# Living Summary");
+    expect(seedWithSummary).toContain("…(truncated)");
+    expect(seedWithSummary).not.toContain("sk-summarysecret1234567890");
+
+    // Live pull view via kulo_tasks(action="environment") carries full redacted workspaceDir + localized whenToUse
+    const envView = buildMainBrainEnvironmentView({
+      language: "en", localEnvId: "local", envs, projects, roles,
+      topicProjectId: "proj-2", topicTargetDeviceId: "env-mbp",
+      externalClients: {
+        "codex:env-mbp": { id: "codex:env-mbp", envId: "env-mbp", kind: "codex", models: [], updatedAt: 1, verifiedAt: 1 },
+      },
+      livingSummary: "Active branch sk-envsummary1234567890.",
+    });
+    const envJson = JSON.stringify(envView);
+    expect(envJson).toContain("/Users/dev/workspace/project-1-");
+    expect(envJson).toContain("Detailed localized usage guidance for specialist #1");
+    expect(envJson).toContain("codex:env-mbp");
+    expect(envJson).not.toContain("sk-secretpath1234567890");
+    expect(envJson).not.toContain("sk-envsummary1234567890");
+
+    // Plane 3 surgical deltas
+    const bindingDelta = buildMainBrainBindingDelta({
+      language: "zh", localEnvId: "local", projects, topicProjectId: "proj-2", topicTargetDeviceId: "env-mbp",
+    });
+    expect(bindingDelta.length).toBeLessThanOrEqual(400);
+    expect(bindingDelta).toContain("# 话题绑定已更新");
+    expect(bindingDelta).toContain("kulo_dispatch");
+    expect(buildMainBrainIdentityDelta({ language: "en", identityDocuments: [] }, { emitClearedWhenEmpty: true }))
+      .toBe("# Identity & Relationship Agreements\n(cleared)");
+
     // Posture & flavor-aware web search tool naming
-    expect(enIso).toContain("Orchestrator delegation (isolated_brain)");
-    expect(enIso).toContain(`native web search (${nativeWebSearchToolName("antigravity")})`);
-    expect(zhIso).toContain("总控委派（isolated_brain）");
-    expect(zhIso).toContain(`原生联网搜索（${nativeWebSearchToolName("claude-code")}）`);
-    expect(enFed).toContain(`native web search (${nativeWebSearchToolName("hermes")})`);
+    expect(enIsoStatic).toContain("Orchestrator delegation (isolated_brain)");
+    expect(enIsoStatic).toContain(`native web search (${nativeWebSearchToolName("antigravity")})`);
+    expect(zhIsoStatic).toContain("总控委派（isolated_brain）");
+    expect(zhIsoStatic).toContain(`原生联网搜索（${nativeWebSearchToolName("claude-code")}）`);
+    expect(enFedStatic).toContain(`native web search (${nativeWebSearchToolName("hermes")})`);
   });
 });

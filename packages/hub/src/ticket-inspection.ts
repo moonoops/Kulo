@@ -2,10 +2,13 @@ import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Op } from "@earendil-works/chord/delta";
 import { LiveDoc, type ConversationId, type EntryRecord, type Harness } from "@earendil-works/pi-durable";
+import { getOrThrow } from "@earendil-works/pi-durable/env";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
+import { assertExactWorkerAccess } from "./agent-routing.js";
 import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS } from "./builtin-memory-entries.js";
 import { compact } from "./core/validation.js";
+import { writeExecutionFile } from "./execution-files.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import {
   listTaskDeliverables, readTaskDeliverable, reportFileReferences, taskDeliverableError,
@@ -15,12 +18,19 @@ import { extractLiveState, summarizeEntryForInspect, type DisplayMessageOptions 
 import type { HubWatchdog } from "./restart-gate.js";
 import { boundInspectResult, inferBuiltInWorkerPhaseAndFiles } from "./report-overflow.js";
 import { sanitizeExternalSessionMode } from "./scheduler-external-settle.js";
-import { SettingsAssistantDoc } from "./settings-assistant.js";
-import { resolveEffectiveIdentityDir } from "./settings.js";
+import { SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
+import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
+import { isWorkerRelayCommitted, matchesWorkerRelayRun } from "./scheduler-relay.js";
+import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import * as S from "./state.js";
 import { aggregateTicketSubagentSummaries, buildTicketSubagentViews } from "./ticket-subagent-compat.js";
-import { cloneDurable, stagedInfoOf } from "./ticket-card-view.js";
+import { cloneDurable, sha256Hex, stagedInfoOf } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
+import { projectHandoff } from "./ticket-handoff.js";
+import {
+  canReadTicketFiles, pendingTicketResult, safeTicketCard, safeTicketDetail, ticketResultReview, ticketReviewScope,
+  type TicketDetail,
+} from "./ticket-review.js";
 
 export { validateReviewTargetTicket } from "./ticket-dispatch.js";
 
@@ -102,40 +112,43 @@ export const formatReviewPromptSection = (opts: { target: Readonly<P.TicketRecor
 
 export async function writeReviewPackToScratchEnv(options: {
   reviewTicket: Readonly<P.TicketRecord>; target: Readonly<P.TicketRecord>; assets: readonly ReviewAsset[];
-  snapshotNote: string; envManager: EnvManager; context: Context;
+  snapshotNote: string; envManager: EnvManager; context: Context; assertActive: () => Promise<void>;
 }) {
-  const { reviewTicket: rt, target, assets, snapshotNote, envManager, context } = options;
+  const { reviewTicket: rt, target, assets, snapshotNote, envManager, context, assertActive } = options;
+  if (!rt.scratchDir || rt.executionDomain === "android") throw new Error("评审任务缺少独立工作目录。");
   const reviewDirRelative = `review-${target.id.replace(/[^A-Za-z0-9._-]/g, "_")}`;
-  let filesWritten = 0;
-  if (rt.scratchDir && rt.executionDomain !== "android") {
-    const execEnv = TD.createTicketWorkerEnv(envManager, rt, { readOnly: true });
-    for (const asset of assets) {
-      const segs = [rt.scratchDir, reviewDirRelative, ...asset.name.split("/").filter(Boolean)];
-      const joined = await execEnv.joinPath(segs, context);
-      if (!joined.ok) continue;
-      const parent = await execEnv.joinPath(segs.slice(0, -1), context);
-      if (parent.ok) await execEnv.createDir(parent.value, { recursive: true }, context);
-      if ((await execEnv.writeFile(joined.value, asset.bytes.toString("utf8"), context)).ok) {
-        filesWritten += 1;
-      }
-    }
+  const env = rt.externalExecution ? envManager.createExecutionEnv(rt.envId, rt.scratchDir) : TD.createTicketWorkerEnv(envManager, rt, { readOnly: true });
+  const api = TD.pathApiForPlatform(envManager.getEnvDescriptor(rt.envId)?.platform);
+  const dir = api.join(rt.scratchDir, ...(rt.externalExecution ? ["inputs"] : []), reviewDirRelative);
+  const materialized: Array<{ name: string; mimeType: string; path: string }> = [];
+  await assertActive();
+  getOrThrow(await env.createDir(rt.scratchDir, { recursive: true }, context));
+  for (const [index, asset] of assets.entries()) {
+    const filename = rt.externalExecution ? `${String(index + 1).padStart(2, "0")}-${asset.name}` : asset.name;
+    // Private review material never enters the general upload store. Each transfer
+    // rechecks the current reviewer and upstream report, including between chunks.
+    const written = await writeExecutionFile({
+      env, root: rt.scratchDir, target: api.join(dir, filename), size: asset.bytes.length, hash: sha256Hex(asset.bytes),
+      chunks: (async function* () { yield asset.bytes; })(), overwrite: true, assertActive, context,
+    });
+    materialized.push({ name: asset.name, mimeType: asset.mimeType, path: written.path });
   }
-  const locationHint = rt.scratchDir ? `${rt.scratchDir}/${reviewDirRelative}` : reviewDirRelative;
-  return {
-    promptSection: formatReviewPromptSection({ target, locationHint, snapshotNote }),
-    reviewDirRelative, filesWritten, hasFullPatch: assets.some((a) => a.name === "changes.patch"),
-  };
+  await assertActive();
+  return { promptSection: formatReviewPromptSection({ target, locationHint: dir, snapshotNote }), materialized };
 }
 
 const sameVoiceFields = (a: P.TicketCardView, b: P.TicketCardView) =>
-  a.status === b.status && a.stoppedReason === b.stoppedReason && a.pendingWorkspaceApply === b.pendingWorkspaceApply
+  a.status === b.status && a.resultDelivery === b.resultDelivery
+  && a.stoppedReason === b.stoppedReason && a.pendingWorkspaceApply === b.pendingWorkspaceApply
   && isDeepStrictEqual(a.latestReport, b.latestReport) && isDeepStrictEqual(a.waiting, b.waiting)
   && isDeepStrictEqual(a.closure, b.closure) && isDeepStrictEqual(a.recovery, b.recovery);
 
 export class TicketBoardProjection {
   #state?: Readonly<S.KuloDurableState>;
   #lastProjected?: Readonly<S.KuloDurableState>;
-  #observation?: { detach(): void };
+  #observations: { detach(): void }[] = [];
+  #projects?: Readonly<KuloProjectsState>;
+  #settings?: Readonly<SettingsAssistantState>;
   #failure?: Error;
   #dirty?: Set<string>;
   #roles?: Record<string, P.RolePreset>;
@@ -151,21 +164,35 @@ export class TicketBoardProjection {
   #wake?: NodeJS.Immediate;
 
   async open(harness: Harness, changed: () => void, ctx: Context): Promise<void> {
+    const wake = () => {
+      if (this.#wake) return;
+      this.#wake = setImmediate(() => { this.#wake = undefined; changed(); });
+    };
+    const invalidate = () => { this.#dirty = undefined; wake(); };
+    const fail = () => { this.#failure = new Error("Ticket access observation ended"); };
+    await harness.commit(ticketReviewScope, ctx);
+    const projects = await harness.observeDoc(KuloProjectsDoc, {
+      advance: (c) => { if (c.kind === "value") { this.#projects = c.value; invalidate(); } }, end: fail,
+    }, ctx);
+    if (!projects) throw new Error("Ticket project state is missing");
+    this.#observations.push(projects);
+    this.#projects ??= projects.value;
+    const settings = await harness.observeDoc(SettingsAssistantDoc, {
+      advance: (c) => { if (c.kind === "value") { this.#settings = c.value; invalidate(); } }, end: fail,
+    }, ctx);
+    if (!settings) throw new Error("Ticket settings state is missing");
+    this.#observations.push(settings);
+    this.#settings ??= settings.value;
     const obs = await harness.observeDoc(S.KuloStateDoc, {
       advance: (call) => {
         if (call.kind !== "value") return;
         this.#state = call.value;
-        if (this.#recordChanges(call.ops) && !this.#wake) {
-          this.#wake = setImmediate(() => {
-            this.#wake = undefined;
-            changed();
-          });
-        }
+        if (this.#recordChanges(call.ops)) wake();
       },
       end: (end) => { this.#failure = end.kind === "failed" && end.error instanceof Error ? end.error : new Error("Ticket board observation ended"); },
     }, ctx);
     if (!obs) throw new Error("Ticket board state is missing");
-    this.#observation = obs;
+    this.#observations.push(obs);
     this.#state ??= obs.value;
   }
 
@@ -177,6 +204,11 @@ export class TicketBoardProjection {
         return true;
       }
       const [field, id] = op[1];
+      if (field === "conversationToTopic" || field === "conversationToTicket" ||
+          (field === "topics" && (op[1].length <= 2 || ["projectId", "conversationId", "deletedAt", "archived", "archivedFromRoot"].includes(String(op[1][2]))))) {
+        this.#dirty = undefined;
+        return true;
+      }
       if (field === "tickets" && typeof id === "string") {
         this.#dirty?.add(id);
         changed = true;
@@ -216,7 +248,9 @@ export class TicketBoardProjection {
           if (this.#cards.has(id)) removed.push(id);
           continue;
         }
-        const card = redactCredentialData(S.toTicketCardView(t, roles, clients, subSums.get(id)), redact);
+        const review = ticketResultReview({ state: st, projects: this.#projects, settings: this.#settings }, t);
+        const card = review || pendingTicketResult(t) ? safeTicketCard(t, review)
+          : redactCredentialData(S.toTicketCardView(t, roles, clients, subSums.get(id)), redact);
         if (!isDeepStrictEqual(this.#cards.get(id), card)) upsert.push(card);
       }
       const now = currentRedactionRev();
@@ -271,12 +305,15 @@ export class TicketBoardProjection {
     return { state: st, delta, voiceChanges };
   }
 
-  snapshot() {
+  snapshot(originConversationId?: number) {
+    if (this.#failure) throw this.#failure;
     this.#ordered ??= [...this.#cards.values()].sort(P.compareTicketCards);
-    return structuredClone({ tickets: this.#ordered, slots: this.#slots, ticketRevision: this.#revision });
+    const tickets = originConversationId === undefined ? this.#ordered : this.#ordered.filter((card) =>
+      !card.resultReview && card.resultDelivery !== "pending" && this.#state?.tickets[card.id]?.originConversationId === originConversationId);
+    return structuredClone({ tickets, slots: this.#slots, ticketRevision: this.#revision });
   }
   close(): void {
-    this.#observation?.detach();
+    for (const obs of this.#observations) obs.detach();
     if (this.#wake) clearImmediate(this.#wake);
   }
 }
@@ -300,29 +337,30 @@ export class TicketInspectionService {
     };
   }
 
-  async #deliverableOptions(ticketId: string, ctx: Context): Promise<TaskDeliverableOptions> {
+  async #assertReadableFiles(t: Readonly<P.TicketRecord>, ctx: Context, personal: boolean) {
+    await this.d.harness.commit(async (tx) => {
+      const scope = await ticketReviewScope(tx);
+      const live = scope.state.tickets[t.id];
+      if (!live || live.scratchDir !== t.scratchDir || !matchesWorkerRelayRun(live, t)
+        || t.finalRelay?.key !== live.finalRelay?.key || !canReadTicketFiles(scope, live, personal)) {
+        delivErr(403, "task_deliverable_scope_changed", "任务文件授权已变化。");
+      }
+    }, ctx);
+  }
+
+  async #deliverableOptions(ticketId: string, ctx: Context, personal: boolean): Promise<TaskDeliverableOptions> {
     const { harness, envManager, projects, liveSettings, stateDir, defaultIdentityDir } = this.d;
     const t = (await harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
     if (!t) delivErr(404, "ticket_not_found", "任务不存在。");
+    await this.#assertReadableFiles(t, ctx, personal);
     if (t.executionDomain === "android") delivErr(409, "task_deliverable_unavailable", "手机任务没有可读取的工作区文件。");
     if (!envManager.getEnvDescriptor(t.envId)?.online) {
       delivErr(503, "task_deliverable_device_offline", "任务设备离线，连接后可查看交付文件。");
     }
     const assertAuthorized = async () => {
       if (ctx.abortSignal?.aborted) delivErr(499, "task_deliverable_aborted", "文件读取已取消。");
-      const st = await harness.snapshot(S.KuloStateDoc, ctx);
-      const cur = st?.tickets[ticketId];
-      if (!cur || cur.workspaceDir !== t.workspaceDir || cur.scratchDir !== t.scratchDir || cur.envId !== t.envId || cur.projectId !== t.projectId || cur.grantRevision !== t.grantRevision) {
-        delivErr(403, "task_deliverable_scope_changed", "任务文件授权已变化。");
-      }
-      if (!TD.isTicketOriginTopicAlive(st!, await harness.snapshot(SettingsAssistantDoc, ctx), cur.originTopicId)) {
-        delivErr(403, "task_deliverable_scope_changed", "任务所属会话已删除。");
-      }
-      if (cur.projectId && !TD.matchesTicketProjectBinding(await projects.get(cur.projectId, ctx), cur)) {
-        delivErr(403, "task_deliverable_scope_changed", "项目目录授权已变化，请重新关联。");
-      }
+      await this.#assertReadableFiles(t, ctx, personal);
     };
-    await assertAuthorized();
     if (t.projectId) await projects.ensureAuthorized(t.projectId, ctx);
     await assertAuthorized();
     const activeStaged = S.getActiveStagedCwd(t);
@@ -337,17 +375,18 @@ export class TicketInspectionService {
     return { env, ticket: { ...t, workspaceDir: effDir }, protectedPaths, assertAuthorized, context: ctx };
   }
 
-  async #runDeliverables<T>(ticketId: string, ctx: Context, fn: (opts: TaskDeliverableOptions) => Promise<T>): Promise<T> {
+  async #runDeliverables<T>(ticketId: string, ctx: Context, personal: boolean, fn: (opts: TaskDeliverableOptions) => Promise<T>): Promise<T> {
     try {
-      return await fn(await this.#deliverableOptions(ticketId, ctx));
+      return await fn(await this.#deliverableOptions(ticketId, ctx, personal));
     } catch (e) {
       return taskDeliverableError(e);
     }
   }
 
-  async listTicketDeliverables(ticketId: string, ctx: Context = BG) {
+  async listTicketDeliverables(ticketId: string, ctx: Context = BG, personal = true) {
     const t = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
     if (!t) delivErr(404, "ticket_not_found", "任务不存在。");
+    await this.#assertReadableFiles(t, ctx, personal);
     if (t.latestReport?.attachments?.length) {
       const files = [], missing = [], overflowId = t.latestReport.overflowAsset?.id;
       for (const att of t.latestReport.attachments) {
@@ -366,20 +405,44 @@ export class TicketInspectionService {
       }
       return compact({ files, missing: missing.length ? missing : undefined });
     }
-    return reportFileReferences(t.latestReport).length ? this.#runDeliverables(ticketId, ctx, listTaskDeliverables) : { files: [] };
+    return reportFileReferences(t.latestReport).length ? this.#runDeliverables(ticketId, ctx, personal, listTaskDeliverables) : { files: [] };
   }
 
-  readTicketDeliverable(ticketId: string, fileId: string, ctx: Context = BG) {
-    return this.#runDeliverables(ticketId, ctx, (o) => readTaskDeliverable(o, fileId));
+  readTicketDeliverable(ticketId: string, fileId: string, ctx: Context = BG, personal = true) {
+    return this.#runDeliverables(ticketId, ctx, personal, (o) => readTaskDeliverable(o, fileId));
   }
 
-  async inspectTicketDetail(
-    ticketId: string, ctx: Context = BG,
-  ): Promise<{ ticket: P.TicketRecord; transcript: P.ChatDisplayItem[]; live: P.LiveStreamState; subagents?: P.SubagentCardView[] }> {
-    const { harness, hydrateMessages } = this.d, redact = this.#redact;
-    const state = await harness.snapshot(S.KuloStateDoc, ctx);
+  #review(expected: Readonly<P.TicketRecord>, ctx: Context, key?: string) {
+    return this.d.harness.commit(async (tx) => {
+      const scope = await ticketReviewScope(tx), t = scope.state.tickets[expected.id];
+      if (!t || !matchesWorkerRelayRun(t, expected) || expected.finalRelay?.key !== t.finalRelay?.key) {
+        return safeTicketDetail(expected, { state: "unavailable" });
+      }
+      const review = ticketResultReview(scope, t);
+      if (review?.state === "unavailable" || review?.state === "stopped") return safeTicketDetail(t, review);
+      if (key !== undefined) {
+        if (!review || !("key" in review) || review.key !== key || !t.finalRelay) return safeTicketDetail(t, { state: "unavailable" });
+        if (review.state === "unread") t.finalRelay.readKey = key;
+        return redactCredentialData(safeTicketDetail(t, { state: "read", key }, true), this.#redact);
+      }
+      return review || pendingTicketResult(t) ? safeTicketDetail(t, review) : undefined;
+    }, ctx);
+  }
+
+  async inspectTicketDetail(ticketId: string, ctx: Context = BG, reviewKey?: string): Promise<TicketDetail> {
+    const state = await this.d.harness.snapshot(S.KuloStateDoc, ctx);
     const t = state?.tickets[ticketId];
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
+    const restricted = await this.#review(t, ctx, reviewKey);
+    if (restricted) return restricted;
+    const detail = await this.#loadDetail(state, t, ctx);
+    // Native inspections and transcript hydration may span a deletion or revocation.
+    return await this.#review(t, ctx) ?? detail;
+  }
+
+  async #loadDetail(state: Readonly<S.KuloDurableState>, t: Readonly<P.TicketRecord>, ctx: Context): Promise<TicketDetail> {
+    const { harness, hydrateMessages } = this.d, redact = this.#redact;
+    const ticketId = t.id;
     const subagents = buildTicketSubagentViews(state, ticketId, redact);
     const subField = subagents.length ? { subagents } : {};
     if (t.externalExecution) {
@@ -407,7 +470,7 @@ export class TicketInspectionService {
         ...perms.map((p) => ({ callId: p.id, name: redact(p.title).slice(0, 120), outputTail: "等待授权" })),
         ...(latestTool && !perms.length ? [{ callId: `ext-tool-${latestTool.sequence}`, name: redact(latestTool.text).slice(0, 120) }] : []),
       ];
-      const projected = cloneDurable(t);
+      const projected = projectHandoff(cloneDurable(t));
       const { liveUsage, liveMode } = this.#extTelemetry(t, run);
       if (liveUsage) projected.externalExecution!.contextUsage = liveUsage;
       if (liveMode) projected.externalExecution!.activeSessionMode = liveMode;
@@ -421,12 +484,12 @@ export class TicketInspectionService {
     }
     const conv = await harness.conversation(t.workerConversationId as ConversationId, ctx);
     if (!conv) {
-      return { ticket: { ...t }, transcript: [], ...subField, live: { busy: false, activeTools: [], queuedCount: 0 } };
+      return { ticket: projectHandoff(cloneDurable(t)), transcript: [], ...subField, live: { busy: false, activeTools: [], queuedCount: 0 } };
     }
     const watch = await conv.watch(ctx, { min: 80, max: 160 }), view = watch.value;
     await watch.stop();
     return {
-      ticket: { ...t }, transcript: await hydrateMessages(view.entries, Number(conv.id), { includeToolResults: true, redactToolText: redact }),
+      ticket: projectHandoff(cloneDurable(t)), transcript: await hydrateMessages(view.entries, Number(conv.id), { includeToolResults: true, redactToolText: redact }),
       ...subField, live: extractLiveState(view),
     };
   }
@@ -434,18 +497,42 @@ export class TicketInspectionService {
   async #externalRunView(t: Readonly<P.TicketRecord>, opts?: { compact?: boolean }): Promise<{ run?: P.ExternalAgentRun; error?: string }> {
     const ext = t.externalExecution;
     if (!ext?.runId) return {};
+    if (ext.modelRequirement && !ext.confirmedModelId && (t.status !== "running" || t.waiting)) return {};
     if (!this.d.envManager.getEnvDescriptor(t.envId)?.online) return { error: "等待执行设备上线后核对原会话。" };
     try {
+      const check = async () => {
+        if (ext.modelRequirement || t.delegation) assertExactWorkerAccess(t, await this.d.harness.snapshot(KuloSettingsDoc, BG), this.d.envManager.getEnvDescriptor(t.envId));
+      };
+      await check();
       const res = await this.d.envManager.requestExternalAgent(t.envId, compact({ operation: "inspect" as const, runId: ext.runId, compact: opts?.compact || undefined }));
-      return { run: redactCredentialData(TD.assertExternalRunMatch(res, ext.runId, t), this.#redact) };
+      await check();
+      const run = TD.assertExternalRunMatch(res, ext.runId, t, undefined, undefined, true);
+      if (ext.modelRequirement && !run.confirmedModelId) return {};
+      return { run: redactCredentialData(run, this.#redact) };
     } catch (e) {
       return { error: this.#redact(e instanceof Error ? e.message : "客户端状态暂时无法读取。") };
     }
   }
 
-  async inspectWorker(ticketId: string, ctx: Context = BG): Promise<P.WorkerInspectResult> {
+  async inspectWorker(ticketId: string, ctx: Context = BG, originConversationId?: number): Promise<P.WorkerInspectResult> {
     const t = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
+    const check = () => this.d.harness.commit(async (tx) => {
+      const scope = await ticketReviewScope(tx), live = scope.state.tickets[ticketId];
+      if (!live || !matchesWorkerRelayRun(live, t) || (originConversationId !== undefined && live.originConversationId !== originConversationId)
+        || t.finalRelay?.key !== live.finalRelay?.key || ticketResultReview(scope, live) || pendingTicketResult(live)
+        || (live.finalRelay?.runEpoch === live.runEpoch && !await isWorkerRelayCommitted(tx, ticketId, live.finalRelay.key))) {
+        TD.failProject(403, "ticket_scope_denied", "当前会话无法读取本次任务结果。");
+      }
+    }, ctx);
+    await check();
+    const result = await this.#inspectWorker(t, ctx);
+    await check();
+    return result;
+  }
+
+  async #inspectWorker(t: Readonly<P.TicketRecord>, ctx: Context): Promise<P.WorkerInspectResult> {
+    const ticketId = t.id;
     const secSince = (ts: number) => Math.max(0, Math.round((Date.now() - ts) / 1000));
     const base = { ticketId: t.id, title: t.title, role: t.role, status: t.status, runEpoch: t.runEpoch, startedRunningAt: t.startedRunningAt };
     if (t.externalExecution) {

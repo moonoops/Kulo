@@ -1,3 +1,4 @@
+import { previewText } from "@kulo/protocol";
 import type { ReactNode } from "react";
 import { Button, Chip, Dropdown, Label, Spinner } from "@heroui/react";
 import type {
@@ -12,6 +13,7 @@ import { useAsyncAction } from "../../lib/async-hooks";
 import { ConversationFilesButton, type ConversationDestination } from "../chat/conversation-files-button";
 import type { PendingSubmissionBackup } from "../chat/reliable-outbox";
 import { ChatTargetDeviceMenu } from "../chat/target-device-menu";
+import { pageTitle, type SettingsPage } from "../settings/settings-pages";
 import { settingsModuleTitle, type SettingsModuleId } from "../settings/settings-helpers";
 import { TopicContextMenu } from "./topic-context-menu";
 
@@ -77,18 +79,18 @@ export function ConversationBanners(p: {
 }
 
 export interface WorkbenchTitlebarProps {
-  settingsMode: boolean; settingsModule: SettingsModuleId; language: KuloLanguage;
+  settingsMode: boolean; settingsModule: SettingsModuleId; settingsPage?: SettingsPage; language: KuloLanguage;
   projectedTicketId?: string; projectedCard?: TicketCardView; projectedTitle: string;
   onCloseProjection: () => void; activeTopicId: string; activeTopicTitle: string;
   activeTopic?: TopicSummary; locatingMessage: boolean; envs: EnvNodeDescriptor[];
   selectedTargetDeviceId: string; targetDeviceSaving?: boolean; connected: boolean;
   liveBusy: boolean; liveContext?: LiveContextState; isMainBrain?: boolean;
-  hasMessages?: boolean; hasPendingOutbox?: boolean; longTermMemoryActive?: boolean;
+  onTopicArchived?: (id: string) => void; hasMessages?: boolean; hasPendingOutbox?: boolean; longTermMemoryActive?: boolean;
   onSelectTargetDevice: (deviceId: string) => void; onOpenConversationSearch: () => void;
   deliveryScope?: string; filesRevision: string; isLocalTopic: boolean;
   onNavigateConversation: (destination: ConversationDestination) => void;
   onPatchTopic: (topicId: string, patch: { pinned?: boolean; archived?: boolean }) => Promise<void> | void;
-  activeTopicTaskCount: number; rightExpanded: boolean; onToggleRightPanel: () => void;
+  activeTopicTaskCount: number; pendingResultCount?: number; rightExpanded: boolean; onToggleRightPanel: () => void;
   previewSessions: ComputerPreviewSessionView[]; selectedPreviewId?: string;
   onOpenPreviewModal: (sessionId: string) => void;
 }
@@ -96,7 +98,10 @@ export interface WorkbenchTitlebarProps {
 export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
   const { settingsMode, projectedTicketId, projectedCard, activeTopic, activeTopicTaskCount, previewSessions } = p;
   const inConv = !settingsMode && !projectedTicketId;
-  const taskCountText = t(`${activeTopicTaskCount} 个任务`, `${activeTopicTaskCount} ${activeTopicTaskCount === 1 ? "task" : "tasks"}`);
+  const pending = p.rightExpanded ? 0 : p.pendingResultCount ?? 0;
+  const taskCountText = pending > 0
+    ? t(`待查看 ${pending}`, `${pending} to review`)
+    : t(`${activeTopicTaskCount} 个任务`, `${activeTopicTaskCount} ${activeTopicTaskCount === 1 ? "task" : "tasks"}`);
   const primaryPreview = !settingsMode && !p.rightExpanded && previewSessions.length > 0
     ? (previewSessions.find((item) => item.id === p.selectedPreviewId) ?? previewSessions[0]!) : undefined;
 
@@ -107,8 +112,8 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
       )}
       <div className={projectedTicketId && !settingsMode ? "min-w-0 flex-1 kulo-task-heading" : "min-w-0 flex-1"}>
         <h1 className="kulo-page-title">
-          {settingsMode ? settingsModuleTitle(p.settingsModule, p.language)
-            : projectedTicketId ? projectedCard?.title || p.projectedTitle || t("任务详情", "Task details") : p.activeTopicTitle}
+          {settingsMode ? (p.settingsPage ? pageTitle(p.settingsPage, p.language) : settingsModuleTitle(p.settingsModule, p.language))
+            : projectedTicketId ? previewText(projectedCard?.title || p.projectedTitle || "") || t("任务详情", "Task details") : p.activeTopicTitle}
         </h1>
         {projectedTicketId && projectedCard && !settingsMode && <TaskStatus {...projectedCard} />}
       </div>
@@ -124,7 +129,7 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
             topicId={p.activeTopicId} conversationId={activeTopic?.conversationId} isMasterTopic={Boolean(activeTopic?.master || p.activeTopicId === "root")}
             isArchivedTopic={Boolean(activeTopic?.archived && !activeTopic?.master)} isLocalTopic={p.isLocalTopic} isMainBrain={Boolean(p.isMainBrain)}
             connected={p.connected} liveBusy={p.liveBusy} hasMessages={p.hasMessages ?? true} hasPendingOutbox={Boolean(p.hasPendingOutbox)}
-            longTermMemoryActive={p.longTermMemoryActive} context={p.liveContext}
+            longTermMemoryActive={p.longTermMemoryActive} context={p.liveContext} onMainArchived={(res) => { if (res.archived) p.onTopicArchived?.("root"); }}
           />
         </>
       )}
@@ -146,11 +151,12 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
           </Dropdown.Popover>
         </Dropdown>
       )}
-      {inConv && activeTopicTaskCount > 0 && (p.rightExpanded ? (
+      {inConv && (pending > 0 || activeTopicTaskCount > 0) && (p.rightExpanded ? (
         <Chip size="sm" variant="soft" color="accent" className="hidden sm:inline-flex">{taskCountText}</Chip>
       ) : (
         <Button type="button" size="sm" variant="secondary" className="kulo-window-control shrink-0" onPress={p.onToggleRightPanel}
-          aria-label={t(`展开任务栏，当前话题有 ${activeTopicTaskCount} 个进行中任务`, `Open task panel, ${activeTopicTaskCount} active ${activeTopicTaskCount === 1 ? "task" : "tasks"} in this topic`)}>{taskCountText}</Button>
+          aria-label={pending > 0 ? t(`展开任务栏，有 ${pending} 项结果待查看`, `Open task panel, ${pending} to review`)
+            : t(`展开任务栏，当前话题有 ${activeTopicTaskCount} 个进行中任务`, `Open task panel, ${activeTopicTaskCount} active ${activeTopicTaskCount === 1 ? "task" : "tasks"} in this topic`)}>{taskCountText}</Button>
       ))}
       {primaryPreview && (
         <Button type="button" size="sm" variant="secondary" className="kulo-window-control kulo-preview-titlebar-trigger"

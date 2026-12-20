@@ -176,6 +176,8 @@ interface CachedUpload { loaded: LoadedUpload; metaSig: string; fileSig: string 
 export interface StoredUploadRecord extends MediaMetadata {
   id: string; name: string; mimeType: string; size: number; fileName: string; createdAt: number;
   version?: 2; sha256?: string; ownerId?: string; referenceScopes?: string[];
+  /** Restricts unsent drafts without conferring a read grant. */
+  sourceProjectId?: string;
   posterUrl?: string; transcript?: ChatAttachment["transcript"]; captions?: ChatAttachment["captions"];
   presentation?: "voice" | "diagram"; diagramMotion?: "none" | "reveal" | "step";
   recordedDuration?: number; internalOnly?: boolean; internalKind?: "tool-overflow";
@@ -243,6 +245,7 @@ function isValidRecord(r: StoredUploadRecord, id: string): boolean {
     (r.duration === undefined || (Number.isFinite(r.duration) && r.duration > 0)) &&
     (r.version !== 2 || r.metadataStatus === "ready" || r.metadataStatus === "unavailable") &&
     (r.ownerId === undefined || str240(r.ownerId)) && (r.internalOnly === undefined || typeof r.internalOnly === "boolean") &&
+    (r.sourceProjectId === undefined || str240(r.sourceProjectId)) &&
     (r.internalKind === undefined || r.internalKind === "tool-overflow") &&
     (r.referenceScopes === undefined || (Array.isArray(r.referenceScopes) && r.referenceScopes.every(str240))),
   );
@@ -250,7 +253,10 @@ function isValidRecord(r: StoredUploadRecord, id: string): boolean {
 
 type CleanupOptions = { now?: number; incompleteBefore?: number; draftsBefore?: number; overflowMaxAgeMs?: number; expiredConversationIds?: ReadonlySet<number> };
 type CleanupModes = { draftsBefore?: number; incompleteBefore?: number; overflow?: { now: number; maxAgeMs: number; expiredConvs?: ReadonlySet<number> } };
-type UploadMetaIn = { name?: string; mimeType?: string; ownerId?: string; idempotencyKey?: string; internalOnly?: boolean; internalKind?: "tool-overflow" } & UploadPresentationInput;
+type UploadMetaIn = {
+  name?: string; mimeType?: string; ownerId?: string; idempotencyKey?: string; sourceProjectId?: string;
+  internalOnly?: boolean; internalKind?: "tool-overflow"; checkReuse?: (record: StoredUploadRecord) => void;
+} & UploadPresentationInput;
 type StreamUploadInput = UploadMetaIn & { stream: AsyncIterable<Uint8Array>; signal?: AbortSignal };
 type UploadRef = Pick<ChatAttachment, "id"> | string;
 
@@ -295,19 +301,20 @@ export class KuloUploadStore {
   }
   #buildRec(i: UploadMetaIn & { id: string; name: string; fileName: string; size: number; sha256: string }, meta: MediaMetadata): StoredUploadRecord {
     failUpload(i.ownerId === undefined || str240(i.ownerId), "无效的上传归属");
+    failUpload(i.sourceProjectId === undefined || str240(i.sourceProjectId), "无效的上传项目");
     validatePresentation(i, { kind: meta.kind, name: i.name, mimeType: meta.mimeType });
     const diag = i.presentation === "diagram";
     return {
       ...meta, id: i.id, name: i.name, fileName: i.fileName, size: i.size, sha256: i.sha256, version: 2, createdAt: Date.now(), referenceScopes: [],
       ...compact({
-        ownerId: i.ownerId, presentation: i.presentation, recordedDuration: i.presentation === "voice" ? i.recordedDuration : undefined,
+        ownerId: i.ownerId, sourceProjectId: i.sourceProjectId, presentation: i.presentation, recordedDuration: i.presentation === "voice" ? i.recordedDuration : undefined,
         diagramMotion: diag ? i.diagramMotion : undefined, width: diag ? i.width : meta.width, height: diag ? i.height : meta.height,
         internalOnly: i.internalOnly ? true : undefined, internalKind: i.internalKind,
       }),
     };
   }
-  #reuse(id: string, ownerId?: string) {
-    const prev = this.getUpload(id);
+  #reuse(id: string, { ownerId, checkReuse }: UploadMetaIn) {
+    const prev = this.getUpload(id, checkReuse);
     if (!prev) return undefined;
     failUpload(prev.record.ownerId === ownerId, "资源发布归属不匹配", 409);
     return this.toChatAttachment(prev.record);
@@ -319,7 +326,7 @@ export class KuloUploadStore {
     failUpload(Buffer.isBuffer(bytes) && bytes.byteLength > 0, "上传文件不能为空");
     this.#ensureDir();
     const id = createUploadId(input.idempotencyKey);
-    const reused = input.idempotencyKey ? this.#reuse(id, input.ownerId) : undefined;
+    const reused = input.idempotencyKey ? this.#reuse(id, input) : undefined;
     if (reused) return reused;
     const { name, mimeType, fileName, filePath } = this.#target(id, input.name, input.mimeType);
     const meta = inspectMediaPrefix(bytes.subarray(0, PREFIX_BYTES), mimeType, bytes.length);
@@ -351,7 +358,7 @@ export class KuloUploadStore {
   }
 
   async #persistStream(input: StreamUploadInput, id: string) {
-    const reused = input.idempotencyKey ? this.#reuse(id, input.ownerId) : undefined;
+    const reused = input.idempotencyKey ? this.#reuse(id, input) : undefined;
     if (reused) return reused;
     const { name, mimeType, fileName, filePath, temp } = this.#target(id, input.name, input.mimeType);
     const hash = crypto.createHash("sha256");
@@ -401,11 +408,15 @@ export class KuloUploadStore {
     }
   }
 
-  getUpload(id: string): LoadedUpload | null {
-    const stored = this.#readStored(id);
+  getUpload(id: string, check?: (record: StoredUploadRecord) => void): LoadedUpload | null {
     const chat = this.#scopes[id];
-    if (!stored || !chat?.length) return stored;
-    return { ...stored, record: { ...stored.record, referenceScopes: [...new Set([...(stored.record.referenceScopes ?? []), ...chat])] } };
+    const withScopes = (record: StoredUploadRecord) => chat?.length
+      ? { ...record, referenceScopes: [...new Set([...(record.referenceScopes ?? []), ...chat])] } : record;
+    const stored = this.#readStored(id, check && ((r) => check(withScopes(r))));
+    if (!stored) return null;
+    const record = withScopes(stored.record);
+    check?.(record);
+    return record === stored.record ? stored : { ...stored, record };
   }
 
   #statReg(fp: string, msg: string, expectedSize?: number, dropId?: string) {
@@ -425,7 +436,7 @@ export class KuloUploadStore {
     } finally { fs.closeSync(fd); }
   }
 
-  #readStored(id: string): LoadedUpload | null {
+  #readStored(id: string, beforeMigration?: (record: StoredUploadRecord) => void): LoadedUpload | null {
     if (!UPLOAD_ID_RE.test(id)) return null;
     const metaPath = path.join(this.dir, `${id}.meta.json`);
     const cached = this.#cache.get(id);
@@ -454,6 +465,8 @@ export class KuloUploadStore {
     if (!stat) return null;
     const migrated = parsed.version !== 2;
     if (migrated) {
+      // Migrating a legacy record reads the file, so authorize its original metadata first.
+      beforeMigration?.(parsed);
       const prefix = Buffer.alloc(Math.min(PREFIX_BYTES, Number(stat.size)));
       this.#withNoFollowFd(resolvedFile, (fd) => fs.readSync(fd, prefix, 0, prefix.length, 0));
       parsed = { ...parsed, ...inspectMediaPrefix(prefix, parsed.mimeType, Number(stat.size)), version: 2 };

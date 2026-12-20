@@ -391,7 +391,7 @@ export function toProviderModelItem(m: Model<Api>, customCfg?: P.CustomModelConf
   const inferred = P.inferModelPurpose(customCfg ?? m);
   const purpose = customCfg?.purpose ?? (inferred !== "chat" ? inferred : undefined);
   const protocolAdapter = customCfg?.protocolAdapter ?? (purpose && purpose !== "chat" ? P.defaultProtocolAdapterForModel(purpose, m.id, m.api, preset) : undefined);
-  const voices = customCfg?.voices?.length ? [...customCfg.voices] : protocolAdapter ? P.defaultVoicesForAdapter(protocolAdapter) : undefined;
+  const voices = customCfg?.voices?.length ? [...customCfg.voices] : protocolAdapter ? P.defaultVoicesForAdapter(protocolAdapter, m.id) : undefined;
   return compact({
     id: m.id, purpose, protocolAdapter, voices: voices?.length ? voices : undefined,
     ...commonModelFields(customCfg, modalities),
@@ -408,7 +408,7 @@ export function nonChatConfigToProviderModelItem(cfg: P.CustomModelConfig, provi
   const purpose = P.inferModelPurpose(cfg);
   const raw = cfg.protocolAdapter ?? P.defaultProtocolAdapterForModel(purpose, cfg.id, providerApi, preset);
   const protocolAdapter = purpose === "image" && providerApi === "google-vertex" && raw === "gemini-image" ? "vertex-image" : raw;
-  const defVoices = P.defaultVoicesForAdapter(protocolAdapter);
+  const defVoices = P.defaultVoicesForAdapter(protocolAdapter, cfg.id);
   const imagePreset = purpose === "image" && ["openai-image", "gemini-image", "vertex-image"].includes(protocolAdapter ?? "")
     ? P.getImageModelPreset(protocolAdapter as "openai-image" | "gemini-image" | "vertex-image", cfg.id) : undefined;
   const modalities: P.ModelModality[] = cfg.modalities?.length ? [...cfg.modalities] : ["text"];

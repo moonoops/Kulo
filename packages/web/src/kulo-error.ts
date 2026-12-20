@@ -1,19 +1,42 @@
-import { describeKuloError, parseTurnLimitStepCount, redactSecrets, type FriendlyErrorDescriptor, type FriendlyErrorInput, type FriendlyErrorKind } from "@kulo/protocol";
+import {
+  describeKuloError, parseTurnLimitStepCount, redactSecrets, resolveMainBrainBrandLabel,
+  type FriendlyErrorDescriptor, type FriendlyErrorInput, type FriendlyErrorKind,
+} from "@kulo/protocol";
 import { getLanguage } from "./kulo-i18n";
 
-type MainBrainReason = "main_brain_quota" | "main_brain_offline" | "main_brain_auth" | "main_brain_isolation" | "main_brain";
-const MAIN_BRAIN_MESSAGES: Record<MainBrainReason, readonly [FriendlyErrorKind, boolean, string, string, string, string]> = {
-  main_brain_quota: ["quota", true, "Antigravity 配额已达上限", "Antigravity 订阅额度暂时用完，未自动切换付费 API。请稍后重试，或在「模型设置」切换其他模型。",
-    "Antigravity quota reached", "Antigravity subscription quota is temporarily exhausted. Wait for quota to refresh, or switch models in Models."],
-  main_brain_offline: ["gateway_unavailable", true, "Antigravity 设备离线", "当前没有在线的 Antigravity 设备可响应主对话。请检查设备连接，或在「模型设置」切换其他模型。",
-    "Antigravity device offline", "No online Antigravity device is available for main chat. Check device connectivity, or switch models in Models."],
-  main_brain_auth: ["auth", true, "Antigravity 登录已过期", "Antigravity 账号登录态已过期，请重新登录后重试，或在「模型设置」切换其他模型。",
-    "Antigravity sign-in expired", "Antigravity authentication has expired. Sign in again on the host device, or switch models in Models."],
-  main_brain_isolation: ["forbidden", false, "Antigravity 隔离校验未通过", "主脑运行环境未通过安全隔离校验，已中止启动。请检查本机配置，或在「模型设置」切回其他模型。",
-    "Antigravity isolation check failed", "Antigravity main-brain launch was blocked by the safety isolation check. Check local configuration, or switch models in Models."],
-  main_brain: ["unknown", true, "Antigravity 主对话中断", "Antigravity 主对话执行意外中断。你可以直接重试，或在「模型设置」切换其他模型。",
-    "Antigravity main chat interrupted", "The Antigravity main chat session was interrupted. Retry, or switch models in Models."],
-};
+type MainBrainReason = "main_brain_quota" | "main_brain_offline" | "main_brain_auth" | "main_brain_credential_refresh" | "main_brain_isolation" | "main_brain_model" | "main_brain";
+function resolveLocalizedMainBrainMessage(
+  reason: MainBrainReason,
+  brand?: string,
+): readonly [FriendlyErrorKind, boolean, string, string, string, string] {
+  const zhPrefix = brand ? `${brand} ` : "主脑";
+  const zhBrand = brand ?? "主脑";
+  const enBrand = brand ?? "Main brain";
+  switch (reason) {
+    case "main_brain_quota":
+      return ["quota", true, `${zhPrefix}配额已达上限`, `${zhBrand} 订阅额度暂时用完，未自动切换付费 API。请稍后重试，或在「模型设置」切换其他模型。`,
+        `${enBrand} quota reached`, `${enBrand} subscription quota is temporarily exhausted. Wait for quota to refresh, or switch models in Models.`];
+    case "main_brain_offline":
+      return ["gateway_unavailable", true, `${zhPrefix}设备离线`, `当前没有在线的 ${zhBrand} 设备可响应主对话。请检查设备连接，或在「模型设置」切换其他模型。`,
+        `${enBrand} device offline`, `No online ${enBrand} device is available for main chat. Check device connectivity, or switch models in Models.`];
+    case "main_brain_auth":
+      return ["auth", true, `${zhPrefix}登录已过期`, `${zhBrand} 账号登录态已过期，请重新登录后重试，或在「模型设置」切换其他模型。`,
+        `${enBrand} sign-in expired`, `${enBrand} authentication has expired. Sign in again on the host device, or switch models in Models.`];
+    case "main_brain_credential_refresh":
+      return ["auth", true, `${zhPrefix}凭据刷新失败`, `${zhBrand} 刷新登录授权失败或超时，未自动切换付费 API。请检查网络或代理规则后稍后重试，或在「模型设置」切换其他模型。`,
+        `${enBrand} credential refresh failed`, `${enBrand} failed or timed out while refreshing credentials. Check network/proxy rules and retry shortly, or switch models in Models.`];
+    case "main_brain_isolation":
+      return ["forbidden", false, `${zhPrefix}隔离校验未通过`, `${zhBrand} 运行环境未通过安全隔离校验，已中止启动。请检查本机配置，或在「模型设置」切回其他模型。`,
+        `${enBrand} isolation check failed`, `${enBrand} main-brain launch was blocked by the safety isolation check. Check local configuration, or switch models in Models.`];
+    case "main_brain_model":
+      return ["model_not_found", true, `${zhPrefix}当前模型不可用`, `${zhBrand} 未能识别当前选中的模型，未自动切换付费 API。请刷新模型列表，或在「模型设置」切换其他模型。`,
+        `${enBrand} model unavailable`, `${enBrand} does not advertise the selected model. Refresh models or switch models in Models.`];
+    case "main_brain":
+      return ["unknown", true, `${zhPrefix}主对话中断`, `${zhBrand} 主对话执行意外中断。你可以直接重试，或在「模型设置」切换其他模型。`,
+        `${enBrand} main chat interrupted`, `The ${enBrand} main chat session was interrupted. Retry, or switch models in Models.`];
+  }
+}
+const MAIN_BRAIN_REASONS = new Set<string>(["main_brain_quota", "main_brain_offline", "main_brain_auth", "main_brain_credential_refresh", "main_brain_isolation", "main_brain_model", "main_brain"]);
 
 const EN_STATIC: Partial<Record<FriendlyErrorKind, readonly [string, string]>> = {
   user_abort: ["Generation stopped", "This reply was stopped manually."],
@@ -34,8 +57,11 @@ const EN_STATIC: Partial<Record<FriendlyErrorKind, readonly [string, string]>> =
 export function describeLocalizedKuloError(input: FriendlyErrorInput): FriendlyErrorDescriptor {
   const error = describeKuloError(input);
   const reason = input.reason?.trim();
-  if (reason && Object.hasOwn(MAIN_BRAIN_MESSAGES, reason)) {
-    const [kind, retryable, zhTitle, zhHint, enTitle, enHint] = MAIN_BRAIN_MESSAGES[reason as MainBrainReason];
+  if (reason && MAIN_BRAIN_REASONS.has(reason)) {
+    const [kind, retryable, zhTitle, zhHint, enTitle, enHint] = resolveLocalizedMainBrainMessage(
+      reason as MainBrainReason,
+      resolveMainBrainBrandLabel(input),
+    );
     const en = getLanguage() === "en";
     const raw = input.detail?.trim() || input.rawMessage?.trim() || "";
     return {

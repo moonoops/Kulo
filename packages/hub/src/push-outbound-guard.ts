@@ -7,6 +7,7 @@ import { checkServerIdentity, type ConnectionOptions } from "node:tls";
 import { resolveHttpProxyUrlForTarget } from "@earendil-works/pi-ai/utils/node-http-proxy";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { isCloudMetadataHostOrIp, isFakeIpAddress, isLoopbackHost, isPrivateOrLoopbackHost } from "./net-policy.js";
+import type { PushAuthorization } from "./push-ticket-authorization.js";
 import { proxyBasicAuth, raceAbort, stripBrackets } from "./push-vault-store.js";
 
 export interface PushOutboundHttpRequest {
@@ -14,7 +15,7 @@ export interface PushOutboundHttpRequest {
 }
 type OutboundFail = { ok: false; code: "invalid_target" | "outbound_blocked" | "transport_error" | "timeout" | "http_error"; status?: number; detail?: string };
 export type PushOutboundHttpResult = { ok: true; status: number; bodyText: string } | OutboundFail;
-export type PushOutboundRequester = (req: PushOutboundHttpRequest, signal?: AbortSignal) => Promise<PushOutboundHttpResult>;
+export type PushOutboundRequester = (req: PushOutboundHttpRequest, signal?: AbortSignal, authorize?: PushAuthorization) => Promise<PushOutboundHttpResult>;
 export interface PushOutboundGuardOptions {
   getForbiddenSelfPorts: () => ReadonlySet<number>; getSelfIps?: () => ReadonlySet<string>;
   lookup?: (host: string, opts: { all: true; verbatim: true }) => Promise<readonly { address: string; family: number }[]>;
@@ -109,7 +110,7 @@ function readRes(inc: IncomingMessage, limit: number, resolve: (r: PushOutboundH
     .once("end", () => { if (len <= limit) resolve(ok ? { ok: true, status: st, bodyText: Buffer.concat(chunks, len).toString("utf8") } : fail("http_error", st)); });
 }
 
-async function sendPinned(req: PushOutboundHttpRequest, t: CheckedTarget, opts: PushOutboundGuardOptions, sig: AbortSignal): Promise<PushOutboundHttpResult> {
+async function sendPinned(req: PushOutboundHttpRequest, t: CheckedTarget, opts: PushOutboundGuardOptions, sig: AbortSignal, authorize?: PushAuthorization): Promise<PushOutboundHttpResult> {
   const { url } = t, host = stripBrackets(url.hostname), ca = opts.tlsOptions?.ca;
   const proxy = t.direct ? undefined : (opts.resolveProxy ?? resolveHttpProxyUrlForTarget)(new URL(url.href));
   if (proxy && proxy.protocol !== "http:" && proxy.protocol !== "https:") return fail("transport_error");
@@ -139,18 +140,30 @@ async function sendPinned(req: PushOutboundHttpRequest, t: CheckedTarget, opts: 
         method: "POST", headers, agent: agent ?? false, lookup, signal: sig, ca, rejectUnauthorized: true, servername,
         checkServerIdentity: (_n, cert) => checkServerIdentity(host, cert),
       }, (inc) => readRes(inc, limit, resolve, reject));
-      r.once("error", reject).once("upgrade", (res, sock) => { sock.destroy(); resolve(fail("http_error", res.statusCode)); }).end(req.body);
+      r.once("error", reject).once("upgrade", (res, sock) => { sock.destroy(); resolve(fail("http_error", res.statusCode)); });
+      if (!authorize) { r.end(req.body); return; }
+      // A queued request may have waited for DNS, a proxy tunnel or TLS. Check again before writing any body.
+      const send = async () => {
+        try {
+          if (!await authorize() || sig.aborted || r.destroyed) { resolve(fail("outbound_blocked")); r.destroy(); return; }
+          r.end(req.body);
+        } catch (e) { r.destroy(); reject(e); }
+      };
+      r.once("socket", (s) => {
+        if (s.connecting) s.once(url.protocol === "https:" ? "secureConnect" : "connect", send);
+        else void send();
+      });
     });
   } finally { agent?.destroy(); }
 }
 
 export function createPushOutboundRequester(opts: PushOutboundGuardOptions): PushOutboundRequester {
-  return async (req, extSig) => {
+  return async (req, extSig, authorize) => {
     if (req.method !== "POST" || typeof req.body !== "string") return fail("invalid_target");
     const ms = Number.isFinite(req.timeoutMs) ? Math.min(2_147_483_647, Math.floor(req.timeoutMs!)) : DEF_TIMEOUT;
     if (ms <= 0) return fail("timeout");
     const dl = AbortSignal.timeout(ms), sig = extSig ? AbortSignal.any([extSig, dl]) : dl;
-    try { const t = await validatePushOutboundTarget(req.url, opts, sig); return t.ok ? await sendPinned(req, t, opts, sig) : t; }
+    try { const t = await validatePushOutboundTarget(req.url, opts, sig); return t.ok ? await sendPinned(req, t, opts, sig, authorize) : t; }
     catch (e) { return netFail(sig, e); }
   };
 }

@@ -49,6 +49,7 @@ export interface SettingsAssistantControls {
   enqueueFiles: (files: FileList | File[]) => void; removeAttachment: (localId: string) => void;
   retryAttachment: (localId: string) => void; cancelAttachment: (localId: string) => void;
   restoreInput: (message: ChatDisplayItem) => void; clientId: string; appearance: AppMode;
+  resolvedAppearance?: "light" | "dark";
   sending: boolean; switchingConversation: boolean; pendingActionId: string | null; unconfirmedSend: boolean;
   localAppearance: { appearance: AppMode; previous: AppMode } | null;
   send: (content?: string, target?: Ctx["target"] | null) => Promise<void>;
@@ -76,7 +77,7 @@ export function useSettingsAssistant({
   const att = useTopicAttachments();
   const attachments = att.getAttachments(ATT_KEY);
   const [clientId] = useState(readClientId);
-  const { mode: appearance, setMode, customization: appearanceCustomization } = useKuloAppearance();
+  const { mode: appearance, resolved: resolvedAppearance, setMode, customization: appearanceCustomization } = useKuloAppearance();
   const [op, setOp] = useState({ sending: false, switching: false, pendingActionId: null as string | null, unconfirmed: false });
   const patchOp = (p: Partial<typeof op>) => setOp((s) => ({ ...s, ...p }));
   const [localAppearance, setLocalAppearance] = useState<SettingsAssistantControls["localAppearance"]>(null);
@@ -307,7 +308,7 @@ export function useSettingsAssistant({
   }, [snapshot.actions, snapshot.topicId, connected, enabled, clientId, appearance, setMode, setError]);
 
   return {
-    draft, setDraft, attachments, restoreInput, clientId, appearance, localAppearance, target, focusRequest,
+    draft, setDraft, attachments, restoreInput, clientId, appearance, resolvedAppearance, localAppearance, target, focusRequest,
     sending: op.sending, switchingConversation: op.switching, pendingActionId: op.pendingActionId, unconfirmedSend: op.unconfirmed,
     clearTarget: onClearTarget, send, retrySend, subscribe, abort, sendSetupCompletion, setupCompletion, decide, navigate: onNavigate,
     enqueueFiles: (files) => att.enqueueFiles(ATT_KEY, files), removeAttachment: (id) => att.removeAttachment(ATT_KEY, id),

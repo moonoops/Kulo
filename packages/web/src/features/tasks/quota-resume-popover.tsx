@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Button, Popover, Spinner, Tooltip } from "@heroui/react";
-import { isConversationModel, isPrivateLocalModelEndpoint } from "@kulo/protocol";
+import { externalClientDisplayName, isConversationModel, isPrivateLocalModelEndpoint } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { providerCatalog } from "../../kulo-api-rest";
 import { translate as t, useI18n } from "../../kulo-i18n";
@@ -8,6 +8,7 @@ import { KuloIcon } from "../../kulo-icon";
 import type { KuloIconName } from "../../kulo-icons";
 import { useAsyncAction, usePolling } from "../../lib/async-hooks";
 import { newDeliveryId } from "../chat/reliable-outbox";
+import { distinctLabels } from "../settings/option-labels";
 import { isTicketQuotaPaused, isTicketRunHealthStuck, labelFor } from "./task-model";
 
 type Fn = () => Promise<void> | void;
@@ -18,6 +19,7 @@ export type TicketResumeOverrideAction = (ticketId: string, body: P.TicketResume
 export interface ResumeModelScope {
   providers?: readonly P.ProviderCatalogItem[];
   externalClients?: Readonly<Record<string, P.ExternalClientConnection>>;
+  envs?: readonly Pick<P.EnvNodeDescriptor, "id" | "name">[];
   defaultProvider?: string;
   defaultModel?: string;
 }
@@ -103,30 +105,43 @@ export function TaskFailureActions({ ticket: tk, connected, canQueueActions, onR
   return <ActionButtons items={items} canQueue={canQueueActions ?? connected ?? true} cls={`flex min-w-0 flex-col gap-2${className ? ` ${className}` : ""}`} />;
 }
 
-export function buildSameEngineResumeOptions({ ticket: tk, providers = [], externalClients: ext, defaultProvider: defP, defaultModel: defM }: ResumeModelScope & { ticket: Partial<P.TicketCardView> }) {
+export function buildSameEngineResumeOptions({ ticket: tk, providers = [], externalClients: ext, envs = [], defaultProvider: defP, defaultModel: defM }: ResumeModelScope & { ticket: Partial<P.TicketCardView> }) {
+  if (tk.requestedModelId) return [];
   const { quotaPause: qp, externalAgentKind: kind } = tk;
   const isCap = qp?.kind === "usage_cap";
   const seen = new Set<string>();
-  const pick = (pid: string, pLbl: string, ms: readonly { id: string; name?: string }[], blk: boolean, cap: string, exId?: string, curId?: string) =>
-    ms.flatMap((m) => {
+  const pick = (pid: string, pLbl: string, ms: readonly { id: string; name?: string }[], blk: boolean, cap: string, exId?: string, curId?: string) => {
+    // Configured models take precedence over the same ID in the discovered catalog.
+    const unique = ms.filter((m) => {
       const id = m.id.trim();
       const key = `${pid}::${id}`;
-      if (!id || seen.has(key)) return [];
+      if (!id || seen.has(key)) return false;
       seen.add(key);
+      return true;
+    });
+    const labels = distinctLabels(unique, (m) => m.name ?? "", (m) => m.id.trim());
+    return Array.from(labels, ([id, label]) => {
       const exhausted = id === exId;
-      return [{
-        key, provider: pid, modelId: id, label: m.name?.trim() || id, pLbl, exhausted,
+      return {
+        key: `${pid}::${id}`, provider: pid, modelId: id, label, pLbl, exhausted,
         current: id === curId, disabled: exhausted || blk,
         reason: blk ? cap : exhausted ? t("额度已耗尽", "Quota exhausted") : undefined,
-      }];
+      };
     });
+  };
   if (kind) {
     const cid = tk.externalClientId ?? qp?.externalClientId;
-    const byKind = Object.values(ext ?? {}).filter((x) => x.kind === kind);
-    const c = (cid && ext?.[cid]) || byKind.find((x) => !tk.envId || x.envId === tk.envId) || byKind[0];
-    const curId = tk.externalModelId ?? tk.modelOverride;
-    return c ? pick(c.id, c.label?.trim() || c.kind, c.models, isCap, t("用量上限保护中", "Usage cap active"), qp ? qp.modelId ?? curId : undefined, curId) : [];
+    // Older cards may lack a client ID. Only an unambiguous match can supply the catalog.
+    const matches = Object.entries(ext ?? {}).filter(([id, c]) => id === c.id && c.kind === kind &&
+      (cid ? id === cid : !tk.envId || c.envId === tk.envId));
+    if (matches.length !== 1) return [];
+    const c = matches[0]![1];
+    const curId = tk.externalModelId;
+    const device = distinctLabels(envs, (e) => e.name, (e) => e.id).get(c.envId) ?? c.envId;
+    const source = `${c.label?.trim() || externalClientDisplayName(c)} · ${device}`;
+    return pick(c.id, source, c.models, isCap, t("用量上限保护中", "Usage cap active"), qp ? qp.modelId ?? curId : undefined, curId);
   }
+  const providerLabels = distinctLabels(providers, (p) => p.name, (p) => p.id);
   const curP = tk.providerOverride ?? defP;
   const curM = tk.modelOverride ?? defM;
   const exP = qp?.provider ?? curP;
@@ -136,7 +151,7 @@ export function buildSameEngineResumeOptions({ ticket: tk, providers = [], exter
     const loc = Boolean(p.baseUrl && isPrivateLocalModelEndpoint(p.baseUrl));
     if (!p.authenticated && !loc && !p.configuredModels?.length && p.id !== curP && p.id !== exP) return [];
     const ms = (p.configuredModels?.length ? [...p.configuredModels, ...p.models] : p.models).filter(isConversationModel);
-    return pick(p.id, p.name?.trim() || p.id, ms, isCap && !loc, cap, qp && (!exP || exP === p.id) ? exM : undefined, !curP || curP === p.id ? curM : undefined);
+    return pick(p.id, providerLabels.get(p.id)!, ms, isCap && !loc, cap, qp && (!exP || exP === p.id) ? exM : undefined, !curP || curP === p.id ? curM : undefined);
   });
 }
 
@@ -151,7 +166,8 @@ export function QuotaResumePopover(p: ScopeProps & { mode: "quota" | "stuck"; is
   const busy = pending !== null;
   useEffect(() => void (open && !p.providers && !ext && providerCatalog.ensure()), [open, p.providers, ext]);
   const provs = p.providers ?? snap.providers;
-  const opts = useMemo(() => buildSameEngineResumeOptions({ ...p, providers: provs }), [tk, provs, p.externalClients, p.defaultProvider, p.defaultModel]);
+  const opts = useMemo(() => buildSameEngineResumeOptions({ ...p, providers: provs }), [tk, provs, p.externalClients, p.envs, p.defaultProvider, p.defaultModel]);
+  if (tk.requestedModelId) return null;
   const stuck = p.mode === "stuck";
   const lbl = stuck ? tr("换更强模型继续", "Switch to stronger model") : tr("换模型继续", "Switch model");
   const hdr = stuck ? tr("选择更强模型继续", "Choose a stronger model") : tr("选择同引擎模型继续", "Choose a same-engine model");
@@ -160,7 +176,7 @@ export function QuotaResumePopover(p: ScopeProps & { mode: "quota" | "stuck"; is
     void exec(o.key, async () => {
       await p.onResumeOverride(tk.id, {
         commandId: newDeliveryId(`resume:${tk.id}:${o.modelId}`),
-        ...(!ext && { provider: o.provider }),
+        provider: o.provider,
         modelId: o.modelId,
       });
       setOpen(false);
@@ -174,15 +190,15 @@ export function QuotaResumePopover(p: ScopeProps & { mode: "quota" | "stuck"; is
   ) : (
     <div className="scrollbar flex max-h-60 flex-col gap-1 overflow-y-auto" role="group" aria-label={tr("可选模型列表", "Available models")}>
       {opts.map((o) => {
-        const sub = o.reason ?? (o.current ? `${o.pLbl} · ${tr("当前", "Current")}` : o.pLbl);
+        const sub = [o.pLbl, o.reason ?? (o.current && tr("当前", "Current"))].filter(Boolean).join(" · ");
         return (
           <Button
-            key={o.key} size="sm" variant="ghost" className="w-full min-w-0 justify-between text-left"
+            key={o.key} size="sm" variant="ghost" className="h-auto w-full min-w-0 justify-between py-1 text-left"
             isDisabled={o.disabled || busy} isPending={pending === o.key} onPress={() => select(o)}
           >
-            <span className="flex min-w-0 flex-1 flex-col items-start text-xs">
-              <span className="w-full truncate font-medium">{o.label}</span>
-              {sub && <span className="w-full truncate text-muted">{sub}</span>}
+            <span className="flex min-w-0 flex-1 flex-col items-start whitespace-normal break-words">
+              <span className="w-full font-medium">{o.label}</span>
+              <span className="w-full text-xs text-muted">{sub}</span>
             </span>
           </Button>
         );
@@ -220,7 +236,7 @@ export function TaskQuotaActions(p: ScopeProps & { onStop?: TicketAction; classN
   const { ticket: tk, canQueueActions: canQ = true } = p;
   const quota = isTicketQuotaPaused(tk);
   if (!quota && !isTicketRunHealthStuck(tk)) return null;
-  const items: ActionBtn<"retry" | "stop">[] = quota ? [
+  const items: ActionBtn<"retry" | "stop">[] = quota || tk.requestedModelId ? [
     retryBtn(tk, () => p.onResumeOverride(tk.id, { commandId: newDeliveryId(`quota-retry:${tk.id}`) })),
     ...(p.onStop ? [["stop", "ghost", "stop", labelFor("停止任务：", "Stop task: ", tk.title), tr("停止", "Stop"), () => p.onStop!(tk.id), tr("停止任务失败，请重试。", "Failed to stop task. Try again.")] as const] : []),
   ] : [];
@@ -228,7 +244,7 @@ export function TaskQuotaActions(p: ScopeProps & { onStop?: TicketAction; classN
     <ActionButtons
       items={items} canQueue={canQ} iconSize={14}
       cls={`flex flex-col gap-1.5${p.className ? ` ${p.className}` : ""}`} rowCls="flex flex-wrap items-center gap-1.5"
-      prefix={(busy) => <QuotaResumePopover {...p} mode={quota ? "quota" : "stuck"} canQueueActions={canQ} isDisabled={busy} />}
+      prefix={tk.requestedModelId ? undefined : (busy) => <QuotaResumePopover {...p} mode={quota ? "quota" : "stuck"} canQueueActions={canQ} isDisabled={busy} />}
     />
   );
 }

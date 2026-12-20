@@ -763,5 +763,25 @@ describe("citations, web_search tool & evidence history", () => {
       .mockResolvedValueOnce({ items: [res, mkU(1)], next: "old" });
     const r2v = await restore(paged);
     eq([paged.mock.calls.length, /secret-req|secret-page/.test(str(r2v.pref)), pSrc(r2v.h), pSrc(r3.h)], [2, false, [SRC], undefined]);
+
+    // Pre-window CoordinatorEventEntry (e.g. scheduled check-in or legacy relay/recovery) must preserve data and never throw
+    const hCoord = new SearchEvidenceHistory();
+    const coordCheckin = mkE(10, "kulo.coordinator_event", [{ role: "user", content: "[KULO_MAIN_CHECKIN]", timestamp: 1 }], {
+      eventKind: "main_scheduled_checkin", checkinId: "c1", contextOnly: true,
+    });
+    const coordRelay = mkE(11, "kulo.coordinator_event", [{ role: "user", content: "[KULO_WORKER_RELAY]", timestamp: 2 }], {
+      sourceEntryKind: "kulo.worker_relay", ticketId: "T-1", state: "ready", sources: [SRC],
+    });
+    const legacyInternal = mkE(12, "pi.user", [{ role: "user", content: "[KULO_MAIN_CHECKIN]\nCheck.", timestamp: 3 }]);
+    hCoord.remember([coordCheckin, coordRelay, legacyInternal]);
+    const hRecov = new SearchEvidenceHistory();
+    const coordRecovery = mkE(13, "kulo.coordinator_event", [{ role: "user", content: "[KULO_RECOVERY]", timestamp: 4 }], {
+      sourceEntryKind: "kulo.worker_recovery", ticketId: "T-2", rootTicketId: "T-2",
+    });
+    hRecov.remember([coordRecovery]);
+    const hiddenAsst = mkA("hidden-recovery-reply", 199);
+    expect(() => proj(hCoord, [A200])).not.toThrow();
+    eq(proj(hCoord, [A200])[0]?.sources, [SRC]);
+    expect(proj(hRecov, [hiddenAsst, A200]).some((m) => m.id === 199)).toBe(false);
   });
 });

@@ -202,7 +202,7 @@ export function createHindsightTools(options: {
     ...(options.forgetMemory
       ? [defineJsonTool({
           name: "kulo_memory_forget", deferred: true, replay: "safe", outputLimits: { maxBytes: 4_000, maxLines: 80 },
-          description: "Permanently forget a personal fact (tombstone + strip relationship.md + invalidate private memories). 关键词：忘掉 别再记住 清除记忆 遗忘黑名单 删除个人偏好",
+          description: "Permanently forget a personal fact (hide matching lines in assistant context, preserve user files and invalidate private memories). 关键词：忘掉 别再记住 清除记忆 遗忘黑名单 删除个人偏好",
           parameters: toolObj({ term: reqStr(), reason: optStr() }),
           catchError: catchErr("遗忘记忆失败。"),
           execute: async (args, api, ctx) => options.forgetMemory!(args.term, args.reason, await resolveCaller(api, ctx), ctx.abortSignal),
@@ -217,7 +217,7 @@ export interface BuiltinMemoryToolPort {
   retainFromTool: (input: {
     caller: MemoryCallerContext; bank: MemoryBank; content: string;
     scope?: BuiltinMemoryScopeKind; category?: BuiltinMemoryCategory; callId: string;
-  }) => Promise<{ id: string; bank: MemoryBank; inserted: boolean }>;
+  }) => Promise<{ id: string; bank: MemoryBank; inserted: boolean; status?: "pending_review" }>;
   recallForTool: (input: {
     caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind;
     limit?: number; afterMs?: number; beforeMs?: number;
@@ -242,13 +242,13 @@ export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort;
   return [
     defineJsonTool({
       name: "kulo_memory_retain", replay: "safe", outputLimits: { maxBytes: 2_000, maxLines: 40 }, guard,
-      description: "Save a durable fact/decision to built-in memory (no secrets). 关键词：记住 保存记忆 写入长期记忆",
+      description: "Propose one fact for review (2–120 chars, no secrets). Never say pending_review is saved. 关键词：记住 保存记忆 写入长期记忆",
       parameters: toolObj({ content: reqStr(), bank: bankParam, scope: scopeParam, category: optEnum(["commitment", "decision", "fact"] as const) }),
       catchError: catchErr("写入内置记忆失败。"),
       execute: async (args, api, ctx) => {
         const { caller, bank } = await resolveAccess(api, ctx, args.bank, true);
         const saved = await options.port.retainFromTool(compact({ caller, bank, content: args.content, scope: args.scope, category: args.category, callId: api.callId }));
-        return { status: "saved", id: saved.id, bank: saved.bank };
+        return { status: saved.status ?? "saved", id: saved.id, bank: saved.bank };
       },
     }),
     defineJsonTool({

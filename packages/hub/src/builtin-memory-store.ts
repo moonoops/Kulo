@@ -15,6 +15,8 @@ import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact } from "./core/validation.js";
 import { matchesForgottenTerm } from "./personality.js";
+import type { BuiltinMemoryRetainInput } from "./summary-source-doc.js";
+export type { BuiltinMemoryRetainInput } from "./summary-source-doc.js";
 
 const DAY_MS = 86_400_000, SCHEMA_VERSION = 1, MAX_ACTIVE_PER_BANK = 5_000;
 const FTS_LIMIT = 36, EXACT_LIMIT = 24, VECTOR_LIMIT = 36, VECTOR_MIN_COSINE = 0.52, MAX_PER_REPLY_CHUNKS = 2;
@@ -214,15 +216,6 @@ function fail(code: StoreErrCode, msg: string): never {
   throw new BuiltinMemoryStoreError(code, msg);
 }
 
-export interface BuiltinMemoryRetainInput {
-  callerRole: "router" | "worker"; bank: MemoryBank; scopeKind: BuiltinMemoryScopeKind;
-  projectId?: string; topicId?: string; conversationId?: number; ticketId?: string;
-  source: BuiltinMemorySource; sourceId: string; sourceEntryId?: number;
-  evidenceLevel: BuiltinMemoryEvidenceLevel; category: BuiltinMemoryCategory;
-  status?: BuiltinMemoryStatus; supersedesId?: string; durability?: BuiltinMemoryDurability;
-  importance?: number; content: string; embedding?: Float32Array; embeddingModel?: string;
-  expectedAppliedClearEpoch?: number; now?: number;
-}
 export interface BuiltinMemoryRetainResult { id: string; seq: number; inserted: boolean; bank: MemoryBank }
 export interface BuiltinMemoryTopicLiveState { deleted: boolean; projectId?: string | null }
 export interface BuiltinMemoryRecallScope {

@@ -126,13 +126,13 @@ export class StagedWorkspaceService {
     return { ...detail, unifiedPreview: this.#redact(detail.unifiedPreview).slice(0, 24 * 1024), diff: this.#redact(detail.diff).slice(0, 128 * 1024) };
   }
 
-  apply(input: { taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }): StagedWorkspaceApplyResult {
+  apply(input: { expectedDigest?: string; taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }): StagedWorkspaceApplyResult {
     const r = this.#requireActive(input.taskId, input.projectId, true);
     if (r.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
     const grant = this.#reg.validate(input.projectId, r.sourceDir, input.grantRevision);
     if (input.directoryId && grant.directoryId !== input.directoryId) throw new Error("Project directory identity changed before staged merge");
     if (!fs.existsSync(r.stagedDir)) throw new Error("Staged workspace directory is no longer available");
-    const applied = applyStagedChanges({ sourceDir: r.sourceDir, stagedDir: r.stagedDir, baseline: r.baseline, paths: input.paths, allowConflicts: input.allowConflicts });
+    const applied = applyStagedChanges({ sourceDir: r.sourceDir, stagedDir: r.stagedDir, baseline: r.baseline, paths: input.paths, allowConflicts: input.allowConflicts, expectedDigest: input.expectedDigest });
     if (applied.cleanedUp) r.appliedAt = Date.now();
     this.#persist(r);
     return applied;

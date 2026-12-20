@@ -26,6 +26,10 @@ import { LocalConnectionVault, createStandbyVaultNamespace as sbNs } from "../pa
 import { KuloIdentityFiles } from "../packages/hub/src/identity-files.js";
 import type { KuloHubServerOptions } from "../packages/hub/src/server.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "../packages/hub/src/cluster-sync-extras.js";
+import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
+import { MainBrainStateDoc } from "../packages/hub/src/main-brain-state.js";
+import { nativeMemoryScope } from "../packages/hub/src/native-memory-scope.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   ApnsPushConfigViewSchema, compareAuthorityTuples, isAuthorityHigher,
@@ -210,6 +214,7 @@ async function setupPair(opts: { withPhone?: boolean; sql?: string } = {}) {
     backupLedger?: (d: string) => Promise<boolean>;
     backupDb?: ConstructorParameters<typeof ClusterSyncService>[0]["backupSqliteDb"];
     getHealthMeta?: () => ReturnType<AppleHealthStore["getClusterMeta"]>;
+    getBuiltinMemoryMeta?: ConstructorParameters<typeof ClusterSyncService>[0]["getBuiltinMemoryMeta"];
     onPages?: (pages: number[]) => void; skipManifest?: boolean;
   } = {}) => {
     const [src, dst, tok, ep] = [cfg.src ?? p, cfg.dst ?? s, cfg.tok ?? syncTok, cfg.ep ?? 1];
@@ -220,6 +225,7 @@ async function setupPair(opts: { withPhone?: boolean; sql?: string } = {}) {
       backupAssistantLedger: cfg.backupLedger ?? (async () => false),
       ...(cfg.backupDb ? { backupSqliteDb: cfg.backupDb } : {}),
       ...(cfg.getHealthMeta ? { getHealthMeta: cfg.getHealthMeta } : {}),
+      ...(cfg.getBuiltinMemoryMeta ? { getBuiltinMemoryMeta: cfg.getBuiltinMemoryMeta } : {}),
       readVaultEntries: () => (cfg.vault ? cfg.vault.entries() : Promise.resolve([])),
       getSenderKeys: () => src.keys,
       resolveStandbyPublicKey: (id) => (id === dst.id ? dst.keys.x25519PublicKey : undefined),
@@ -329,6 +335,73 @@ const waitSynced = (c: HubApiClient, id: string, extra?: () => boolean) => poll(
 });
 
 describe("warm-standby tiered sync engine and crash-idempotent promotion", () => {
+  it.each(["handover", "failover"] as const)("protects historical consent and native sessions on %s", async reason => {
+    const c = await setupPair();
+    const primary = await c.p.openHub();
+    const cid = primary.rootConversation.id;
+    const memory = primary.memoryRuntime.builtinMemory;
+    await memory.start();
+    await memory.clearAll({ confirm: true, expectedEpoch: 0, operationId: "old-reset" });
+    const id = await primary.harness.commit(async tx => {
+      const bindings = await tx.doc(MainBrainStateDoc);
+      bindings.sessions[cid] = { sessionId: "old-native" } as never;
+      bindings.byAssistant = { old: { sessionId: "old-native" } as never };
+      const e = await tx.appendEntry(KuloUserEntry, cid, {
+        data: { kuloContentVersion: 1, text: "撤权前的行程", attachments: [], projectScope: null, createdAt: 100 },
+        model: [{ role: "user", content: "撤权前的行程", timestamp: 100 }],
+      });
+      return Number(e.id);
+    }, BG);
+    await memory.history.drain();
+    const previousScope = await nativeMemoryScope(primary.harness, BG);
+    const query = { query: "撤权前" };
+    const old = (await memory.history.search(+cid, query)).matches[0]!;
+    expect(old.ref).toBeTruthy();
+    const { peer, svc } = await c.startMock({ skipManifest: true, backupDb: (name, dest) => primary.backupSyncSqlite(name, dest),
+      getBuiltinMemoryMeta: () => memory.getClusterMeta() });
+    const manifest = await svc.flushNow();
+    expect(manifest.builtinMemoryMeta).toBeDefined();
+    await peer.syncForHandover(manifest.generation);
+    await peer.stop();
+    if (reason === "failover") await primary.personality.addForgottenTerm("撤权前");
+    for (const f of ["authorized-history.sqlite", "conversation-history.sqlite-wal"]) writeFile(j(c.s.dir, f), "stale");
+    await c.promote(reason);
+    for (const f of ["authorized-history.sqlite", "conversation-history.sqlite-wal"]) expect(ex(j(c.s.dir, f))).toBe(false);
+    const marker = j(c.s.dir, BUILTIN_MEMORY_FAILOVER_PAUSE_FILE);
+    expect(ex(marker)).toBe(reason === "failover");
+    const promoted = await c.s.openHub();
+    const bm = promoted.memoryRuntime.builtinMemory;
+    if (reason === "handover") {
+      await poll(async () => bm.isEffectiveActive() || false);
+      await bm.history.drain();
+      expect((await bm.history.search(+cid, query)).matches[0]?.excerpt).toBe("撤权前的行程");
+      expect((await promoted.harness.snapshot(MainBrainStateDoc, BG))?.sessions[cid]?.sessionId).toBe("old-native");
+      expect(await nativeMemoryScope(promoted.harness, BG)).toBe(previousScope);
+      return;
+    }
+    expect(modeOf(marker)).toBe(0o600);
+    expect((await bm.getStateView()).replicaPaused).toBe(true);
+    expect(await nativeMemoryScope(promoted.harness, BG)).not.toBe(previousScope);
+    expect(await promoted.harness.snapshot(MainBrainStateDoc, BG)).toEqual({ sessions: {} });
+    await expect(bm.history.search(+cid, query)).rejects.toMatchObject({ status: 403 });
+    await expect(bm.history.original({ ref: old.ref })).rejects.toMatchObject({ status: 403 });
+    await expect(promoted.history.search(+cid, query)).rejects.toMatchObject({ status: 403 });
+    await expect(promoted.history.read(+cid, { entryId: id })).rejects.toMatchObject({ status: 403 });
+    await promoted.close();
+    fs.unlinkSync(marker);
+    const restarted = await c.s.openHub();
+    const recovered = restarted.memoryRuntime.builtinMemory;
+    expect((await recovered.getStateView()).replicaPaused).toBe(true);
+    await expect(restarted.history.read(+cid, { entryId: id })).rejects.toMatchObject({ status: 403 });
+    await expect(recovered.clearAll({ confirm: true, expectedEpoch: 0, operationId: "old-reset" })).rejects.toMatchObject({ status: 409 });
+    expect((await recovered.getStateView()).replicaPaused).toBe(true);
+    await recovered.clearAll({ confirm: true, expectedEpoch: 1, operationId: "confirmed-reset" });
+    expect(recovered.isEffectiveActive()).toBe(true);
+    await recovered.history.drain();
+    expect((await recovered.history.search(+cid, query)).matches).toEqual([]);
+    expect((await restarted.history.search(+cid, query)).matches).toEqual([]);
+  });
+
   it("boots a promoted Hub with replicated Health clear floor, samples, APNs registration and vault key", async () => {
     const c = await setupPair({ withPhone: true });
     vi.spyOn(MobileConnector.prototype, "ensure").mockResolvedValue({
@@ -846,7 +919,8 @@ describe("legacy 'local' cluster migration and physical localEnvId invariants", 
       st.topics["topic-1"] = { id: "topic-1", title: "Work", conversationId: 10, targetDeviceId: "local", ...ts1 } as never;
       const base = { role: "developer", roleLabel: "开发", envId: "local", workspaceDir: wd, originTopicId: "topic-1", ...ts1 };
       st.tickets["tkt-done"] = { ...base, id: "tkt-done", title: "Finished", status: "done" } as never;
-      st.tickets["tkt-sched"] = { ...base, id: "tkt-sched", title: "Scheduled", status: "waiting" } as never;
+      st.tickets["tkt-sched"] = { ...base, id: "tkt-sched", title: "Scheduled", status: "waiting",
+        externalExecution: { binding: { envId: "local", kind: "codex" } } } as never;
       st.chatRequestTargets = { "req-1": "local", "req-2": "remote-peer" };
       const set = await tx.doc(KuloSettingsDoc);
       set.roles = [{
@@ -873,6 +947,7 @@ describe("legacy 'local' cluster migration and physical localEnvId invariants", 
       setS?.roles[0]?.external?.envId, setS?.externalClients?.["codex:local"], setS?.externalClients?.[`codex:${t1}`]?.envId,
       cS?.connections["conn-1"]?.browserEnvId, cS?.inputs?.["inp-1"]?.envId, (await migrateLocal(hub.harness, t1, BG)).migrated,
     ], [t1, t1, undefined, t1, t1, t1, t1, { "req-1": t1, "req-2": "remote-peer" }, t1, undefined, t1, t1, t1, false]);
+    eq(sS?.tickets["tkt-sched"]?.externalExecution?.binding.envId, t1);
 
     await hub.harness.commit(async (tx) => {
       const set = await tx.doc(KuloSettingsDoc);

@@ -33,7 +33,11 @@ export async function migrateLegacyLocalReferences(harness: Harness, legacyLocal
     const sDoc = await tx.doc(KuloStateDoc);
     for (const tk of Object.values(sDoc.tickets)) {
       let hit = false;
-      if (tk.envId === "local") { tk.envId = t; hit = true; }
+      if (tk.envId === "local") {
+        tk.envId = t;
+        if (tk.externalExecution?.binding.envId === "local") tk.externalExecution.binding.envId = t;
+        hit = true;
+      }
       if (tk.senderSource?.deviceId === "local") { tk.senderSource = { ...tk.senderSource, deviceId: t }; hit = true; }
       if (hit) { r.ticketsUpdated++; r.migrated = true; }
     }

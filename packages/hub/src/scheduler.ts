@@ -1,15 +1,16 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { defineTask, ROOT_CONVERSATION_ID, type TaskRuntime } from "@earendil-works/pi-durable";
+import { defineTask, type TaskRuntime } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
-import { evaluateInlineClaim } from "./android-delivery.js";
-import { isAcpMainBrainConversationInTx, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
+import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
 import type { MaterializedExternalAttachment } from "./prompts/external-agent.js";
-import { formatStagedDiffRelayLines, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
 import * as ES from "./scheduler-external-settle.js";
-import { selectCitedSources } from "./search-sources.js";
+import {
+  isWorkerRelayCommitted, matchesWorkerRelayRun, resolveWorkerRelayOrigin, workerRelayKey,
+} from "./scheduler-relay.js";
+import { deliverWorkerRelay, type WorkerReportDelivery } from "./scheduler-report.js";
 import * as S from "./state.js";
 import { settlePendingSubagentsInTx } from "./ticket-subagent-compat.js";
 import {
@@ -19,7 +20,6 @@ import {
 import { applyQuotaPauseInTx, cloneDurable, discardStagedMetadataInTx, isTicketClosed, stagedInfoOf, type WorkerModelSelection } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
 import { classifyQuotaPauseFromUnanswered, isQuotaPauseCheckpoint } from "./ticket-quota-pause.js";
-import { injectEventToolsInTx } from "./tool-surface.js";
 import type { KuloUploadStore } from "./uploads.js";
 
 export type WorkerTicketTaskInput = { ticketId: string; runEpoch: number; promptOverride: string | null; attachmentIds?: string[] };
@@ -39,6 +39,7 @@ export interface WorkerTicketTaskDependencies {
   onTicketsChanged?: () => void; onInlineCandidateSettled?: (ticketId: string) => void;
   onTicketRunning?: (ticketId: string, workerConversationId: number, runEpoch: number) => void;
   onTicketSettled?: (ticketId: string) => void | Promise<void>;
+  onTicketRelayCommitted?: (ticketId: string, key: string, context: Context) => Promise<void>;
   isTicketRunnable?: (ticket: RO, state: Readonly<S.KuloDurableState>) => boolean;
   onTicketWaiting?: (ticketId: string, reason: P.TicketWait["reason"]) => void;
   resumeWaitingTicket?: (ticketId: string, context: Context) => Promise<unknown>;
@@ -59,6 +60,7 @@ export interface WorkerTicketTaskDependencies {
   discardBuiltInStagedWorkspace?: TAsync<void>;
   onOriginConversationRelayed?: (originConversationId: number, context: Context) => Promise<void>;
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<unknown> | void;
+  syncWorkerInputs?: (t: RO, run: Readonly<P.ExternalAgentRun>) => Promise<void>;
   onAcpExternalPermission?: (
     item: { ticketId: string; runEpoch: number; permissionId: string; conversationId: number; relay?: AcpMainBrainRelayDispatch },
     context: Context,
@@ -128,6 +130,12 @@ function attachBuiltInDiff(t: P.TicketRecord, diff: P.StagedWorkspaceDiffSummary
   if (diff && ws?.mode === "staged" && !ws.appliedAt && !ws.discardedAt) ws.stagedDiff = cloneDurable(diff);
 }
 
+function releasePendingRelay(t: P.TicketRecord | undefined, runEpoch: number, taskId: number) {
+  if (!t?.finalRelayPending || t.finalRelay?.runEpoch !== runEpoch || t.finalRelay.taskId !== taskId) return;
+  if (t.finalRelay.state === "pending") t.finalRelay.state = "withheld";
+  delete t.finalRelayPending;
+}
+
 export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
   const deps = normalizeDeps(init);
   const redact = (v: string) => deps.redact?.(v) ?? v;
@@ -136,7 +144,8 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
   const releaseAndAbort = async (rt: RT, ctx: Context, ticketId: string, runEpoch: number, taskId?: number) => {
     let released = false;
     await commitT(rt, ctx, ticketId, async (cur, st) => {
-      if (cur?.runEpoch === runEpoch) {
+      if (taskId !== undefined) releasePendingRelay(cur, runEpoch, taskId);
+      if (cur?.runEpoch === runEpoch && (taskId === undefined || cur.activeTaskId === undefined || cur.activeTaskId === taskId)) {
         S.releaseSlot(st, ticketId);
         if (taskId !== undefined && cur.activeTaskId === taskId) cur.activeTaskId = undefined;
         released = true;
@@ -267,10 +276,16 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
 
       deliver_report: async (task, rt, ctx) => {
         const { ticketId, runEpoch } = task.input, cp = task.state.checkpoint;
+        const taskId = Number(task.id);
         const snap = await rt.snapshot(S.KuloStateDoc, ctx);
         const pending = snap?.tickets[ticketId];
-        if (!pending || pending.runEpoch !== runEpoch) {
-          await commitVal(rt, ctx, ABORTED);
+        if (!pending || pending.runEpoch !== runEpoch || (pending.activeTaskId !== undefined && pending.activeTaskId !== taskId)) {
+          await commitT(rt, ctx, ticketId, async (t) => { releasePendingRelay(t, runEpoch, taskId); return ABORTED; });
+          return;
+        }
+        const prior = pending.finalRelay?.runEpoch === runEpoch ? pending.finalRelay : undefined;
+        if (prior && (prior.taskId !== taskId || (prior.state !== "pending" && !pending.finalRelayPending))) {
+          await commitVal(rt, ctx, COMPLETED);
           return;
         }
         const quotaCp = isQuotaPauseCheckpoint(cp);
@@ -284,19 +299,15 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           return;
         }
         const relTarget = !pending.waiting && quotaCp ? { ...pending, waiting: { reason: "quota" as const, since: rt.now() } } : pending;
-        const cleanup = await deps.prepareTicketRelease?.(relTarget, ctx);
+        const cleanup = prior ? undefined : await deps.prepareTicketRelease?.(relTarget, ctx);
         let builtInDiff: P.StagedWorkspaceDiffSummary | undefined;
         let builtInZeroDiscarded = false;
         let extZeroDiscarded = false;
         let parked = false;
         let interruptedContinue = false;
-        let settledRun = false;
+        let settledRun = false, finishingRelay = false;
         let waitingReason: P.TicketWait["reason"] | undefined;
-        let relay: {
-          ticketId: string; title: string; role: string; boardId?: string; reviewTicketId?: string; originConvId?: number;
-          report: P.WorkerReportRecord; stagedDiff?: P.StagedWorkspaceDiffSummary;
-          uncertainReason?: P.ExternalAgentUncertainReason; hasNativeSession?: boolean;
-        } | undefined;
+        let relay: WorkerReportDelivery | undefined;
         const willReady = !pending.waiting && !cp.unansweredReason && (!pending.latestReport || pending.latestReport.state === "ready" || pending.latestReport.state === "progress");
         const stg = stagedInfoOf(pending);
         if (
@@ -313,12 +324,16 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           await deps.envManager.requestExternalAgent(pending.envId, { operation: "close", runId: pending.externalExecution.runId, discardStaged: true }).catch(() => {});
           extZeroDiscarded = true;
         }
-        const { evidence, availableSources } = ES.collectSearchEvidence(
+        const searchEvidence = ES.collectSearchEvidence(
           pending.workerConversationId ? (await rt.context(pending.workerConversationId as never, ctx)).entries : [],
         );
 
         await commitT(rt, ctx, ticketId, async (t, st, tx) => {
-          if (!t || t.runEpoch !== runEpoch) return COMPLETED;
+          if (!t || !matchesWorkerRelayRun(t, pending) || (t.activeTaskId !== undefined && t.activeTaskId !== taskId)) return COMPLETED;
+          if (t.finalRelay?.runEpoch === runEpoch && (t.finalRelay.taskId !== taskId || t.finalRelay.state !== "pending")) {
+            finishingRelay = t.finalRelay.taskId === taskId && Boolean(t.finalRelayPending);
+            return finishingRelay ? undefined : COMPLETED;
+          }
           if (cleanup) t.cleanupPending = cleanup.cleanupPending;
           settledRun = true;
           if (t.activeTaskId === (task.id as number)) t.activeTaskId = undefined;
@@ -326,6 +341,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           t.updatedAt = now;
           if (isTicketClosed(t)) {
             S.releaseSlot(st, t.id);
+            parked = true;
             return COMPLETED;
           }
           if (t.externalExecution?.interruptPending && t.wakePending && t.resumePrompt) {
@@ -405,6 +421,21 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             t.waiting = undefined;
           }
           S.releaseSlot(st, t.id, { releaseWrite: !S.hasPendingWorkspaceApply(t) });
+          const ownerKey = await resolveWorkerRelayOrigin(tx, pending);
+          if (ownerKey && t.originConversationId) {
+            const mapped = st.conversationToTopic?.[String(t.originConversationId)];
+            if (!t.originTopicId && mapped) t.originTopicId = mapped;
+            if (!prior || !t.relayOwnerKey) t.relayOwnerKey = ownerKey;
+          }
+          let key = workerRelayKey(t);
+          if (!ownerKey || !t.originConversationId || (prior && prior.key !== key)) {
+            t.finalRelay = { runEpoch, taskId, key, state: "withheld" };
+            delete t.finalRelayPending;
+            if (t.deliveryClaim === "inline_waiting") t.deliveryClaim = "escalated";
+            waitingReason = undefined;
+            parked = true;
+            return COMPLETED;
+          }
           if (finalReport.state === "ready") resolveSupersededTickets(st, t, now);
           if (t.externalExecution && finalReport.state === "failed" && deps.recoveryTask) {
             if (t.autoRecoverySuppressed) {
@@ -420,6 +451,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
               if (!finalReport.summary.includes(warning)) {
                 finalReport = { ...finalReport, summary: `${finalReport.summary}\n\n${warning}` };
                 t.latestReport = finalReport;
+                key = workerRelayKey(t);
               }
               t.recovery = undefined;
             } else {
@@ -433,9 +465,10 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             }
           }
           t.finalRelayPending = true;
+          t.finalRelay = { runEpoch, taskId, key, state: "pending" };
           const activeDiff = S.hasPendingWorkspaceApply(t) ? (t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff) : undefined;
           relay = compact({
-            ticketId: String(t.id), title: String(t.title), role: String(t.role), boardId: t.boardId, reviewTicketId: t.reviewTicketId,
+            key, title: String(t.title), role: String(t.role), boardId: t.boardId, reviewTicketId: t.reviewTicketId,
             originConvId: t.originConversationId, stagedDiff: activeDiff ? cloneDurable(activeDiff) : undefined,
             uncertainReason: t.externalExecution?.uncertainReason, hasNativeSession: t.externalExecution?.sessionId ? true : undefined,
             report: cloneDurable(finalReport),
@@ -443,98 +476,34 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           return undefined;
         });
 
+        if (!settledRun && !finishingRelay) return;
         if (settledRun) {
           await deps.onTicketSettled?.(ticketId);
-          if (waitingReason) deps.onTicketWaiting?.(ticketId, waitingReason);
-          deps.onTicketsChanged?.();
+          if (waitingReason && !relay) deps.onTicketWaiting?.(ticketId, waitingReason);
+          if (!relay) deps.onTicketsChanged?.();
         }
         if (parked) {
           deps.onInlineCandidateSettled?.(ticketId);
           if (interruptedContinue) await deps.resumeWaitingTicket?.(ticketId, ctx);
           return;
         }
-        if (!relay) deps.onInlineCandidateSettled?.(ticketId);
-        if (pending.externalExecution && relay) {
-          if (relay.report.state === "ready" && relay.report.proposedFacts?.length && deps.commitProposedFacts) {
-            await deps.commitProposedFacts(pending, relay.report.proposedFacts, ctx).catch(() => {});
-          }
-          if (deps.retainExternalMemory) {
-            await deps.retainExternalMemory(pending, relay.report, ctx).catch(() => {});
-          }
-        }
-        if (relay) {
-          const targetConv = (await rt.conversation((relay.originConvId ?? ROOT_CONVERSATION_ID) as never, ctx))
-            ?? (await rt.conversation(ROOT_CONVERSATION_ID, ctx));
-          if (targetConv) {
-            const { title, role, boardId, reviewTicketId, report, stagedDiff, uncertainReason, hasNativeSession } = relay;
-            const sources = selectCitedSources([report.summary, report.deliverable ?? ""].join("\n"), availableSources);
-            const searchSuggestions = sources.length
-              ? [...new Set(evidence.flatMap((d) => (typeof d?.searchSuggestions === "string" && d.searchSuggestions.length <= 24_000 ? [d.searchSuggestions] : [])))].slice(-3) : [];
-            const eventTools = ES.resolveRelayEventTools(stagedDiff, boardId, report);
-            if (deps.onOriginConversationRelayed) {
-              await deps.onOriginConversationRelayed(Number(targetConv.id), ctx).catch(() => {});
-            }
-            let notifyInline = false;
-            let acpRelay: AcpMainBrainRelayDispatch | undefined;
-            await commitT(rt, ctx, ticketId, async (cur, st, tx) => {
-              if (cur?.deliveryClaim === "claimed_inline") return undefined;
-              const isAcpOrigin = await isAcpMainBrainConversationInTx(tx, Number(targetConv.id));
-              if (cur?.deliveryClaim === "inline_waiting") {
-                const ev = evaluateInlineClaim({ ticket: cur, report, stagedDiff, workerArtifacts: st.workerArtifacts?.[ticketId], sources });
-                notifyInline = true;
-                if (ev.canClaimInline && ev.inlineResult) {
-                  if (!isAcpOrigin && ev.inlineTools.length) await injectEventToolsInTx(tx, targetConv.id, ev.inlineTools);
-                  cur.deliveryClaim = "claimed_inline";
-                  cur.inlineResult = ev.inlineResult;
-                  return undefined;
-                }
-                cur.deliveryClaim = "escalated";
-              }
-              if (!isAcpOrigin && eventTools.length) await injectEventToolsInTx(tx, targetConv.id, eventTools);
-              const stagedLines = stagedDiff ? formatStagedDiffRelayLines(stagedDiff, { acpMainBrain: isAcpOrigin, ticketId }) : [];
-              const relayText = formatWorkerRelayMessage(compact({
-                ticketId, title, role, boardId, reviewTicketId, report, stagedLines, sources, uncertainReason, hasNativeSession,
-                acpMainBrain: isAcpOrigin,
-              }));
-              const submitted = await submitAutomaticChatInputWithMeta(tx, targetConv, {
-                type: "input", content: relayText, whenBusy: "followUp", requestId: `kulo:relay:${ticketId}:${runEpoch}`,
-                entry: {
-                  kind: S.WorkerRelayEntry.kind,
-                  data: compact({
-                    ticketId, title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
-                    pendingAssets: report.attachments?.length ? report.attachments.map((a) => a.id) : undefined,
-                    question: report.question ?? null, sources: sources.length ? sources : undefined,
-                    searchSuggestions: searchSuggestions.length ? searchSuggestions : undefined,
-                  }),
-                },
-              }, rt.now());
-              acpRelay = submitted.acpRelay;
-              return undefined;
-            });
-            if (notifyInline) deps.onInlineCandidateSettled?.(ticketId);
-            if (acpRelay && deps.onAcpMainBrainRelay) {
-              await Promise.resolve(deps.onAcpMainBrainRelay(acpRelay, ctx)).catch(() => {});
-            }
-          }
-        }
+        if (!relay && settledRun) deps.onInlineCandidateSettled?.(ticketId);
+        if (relay) await deliverWorkerRelay(rt, ctx, deps, taskId, pending, relay, searchEvidence, waitingReason);
 
         let repeated = false, continueExternal = false;
         await commitT(rt, ctx, ticketId, async (t, st, tx) => {
-          if (t?.runEpoch === runEpoch) delete t.finalRelayPending;
-          if (t?.runEpoch === runEpoch && t.status === "ready" && t.externalExecution && t.wakePending && t.resumePrompt && !t.cleanupPending) {
+          releasePendingRelay(t, runEpoch, taskId);
+          if (!t || t.runEpoch !== runEpoch || t.finalRelay?.taskId !== taskId || t.finalRelay.runEpoch !== runEpoch) return COMPLETED;
+          if (!await isWorkerRelayCommitted(tx, ticketId, t.finalRelay.key)) return COMPLETED;
+          if (t.status === "ready" && t.externalExecution && t.wakePending && t.resumePrompt && !t.cleanupPending) {
             S.transitionTicketStatus(t, "waiting", rt.now());
             t.waiting = { reason: "time", since: rt.now(), until: rt.now(), detail: "继续已收到的补充要求" };
             continueExternal = true;
             return COMPLETED;
           }
-          if (t?.runEpoch === runEpoch) {
-            const rep = await TD.scheduleNextRepeatInTx(tx, st, t, rt.now(), { requireUnarchived: true, resetNextRun: true, taskId: Number(task.id) });
-            if (rep.scheduled) {
-              repeated = true;
-              return rep.waiting ? sleepPhase(rep.nextRunAt!, { phase: "wait_until" }) : COMPLETED;
-            }
-          }
-          return COMPLETED;
+          const rep = await TD.scheduleNextRepeatInTx(tx, st, t, rt.now(), { requireUnarchived: true, resetNextRun: true, taskId });
+          repeated = rep.scheduled;
+          return rep.waiting ? sleepPhase(rep.nextRunAt!, { phase: "wait_until" }) : COMPLETED;
         });
         if (repeated) deps.onTicketsChanged?.();
         if (continueExternal) await deps.resumeWaitingTicket?.(ticketId, ctx);
@@ -543,7 +512,8 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
       wait_until: async (task, rt, ctx) => {
         const { ticketId, runEpoch } = task.input;
         const t = (await rt.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
-        if (!t || t.runEpoch !== runEpoch || t.status !== "waiting" || t.waiting?.reason !== "time") {
+        if (!t || t.runEpoch !== runEpoch || t.status !== "waiting" || t.waiting?.reason !== "time" ||
+          t.schedule?.plan?.pauseReason || t.schedule?.plan?.cancelledAt) {
           await commitVal(rt, ctx, ABORTED);
           return;
         }
@@ -569,7 +539,8 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         }
         let shouldResume = false;
         await commitT(rt, ctx, t.id, async (live) => {
-          if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || live.waiting?.reason !== "time") {
+          if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || live.waiting?.reason !== "time" ||
+            live.schedule?.plan?.pauseReason || live.schedule?.plan?.cancelledAt) {
             return ABORTED;
           }
           live.wakePending = true;

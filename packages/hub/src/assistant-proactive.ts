@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, InboxDoc, LiveDoc, type Conversation, type ConversationHandle, type ConversationId,
-  type EntryId, type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx,
+  AgentDoc, AssistantEntry, InboxDoc, LiveDoc, type Conversation, type ConversationHandle, type ConversationId,
+  type EntryId, type EntryRecord, type Harness, type JsonObject, type ModelRef, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
 import {
   escapeUntrustedText, isAssistantDecisionItem, isMainBrainProviderId, MAX_ASSISTANT_WATCH_RULES,
-  safeJsonForXmlTag, type AssistantItemView, type AssistantQuietHours, type AssistantWatchRule,
+  PlanPreferenceIdsSchema, safeJsonForXmlTag, type AssistantItemView, type AssistantQuietHours, type AssistantWatchRule,
   type AssistantWatchRuleMode, type MainSessionNotificationEvent, type TopicSummary,
 } from "@kulo/protocol";
 import {
@@ -24,14 +24,15 @@ import {
   type AssistantDurableState,
 } from "./assistant-state.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
+import { admitRules, claimEvents } from "./assistant-delivery.js";
 import { submitAutomaticChatInput, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle } from "./chat-control.js";
 import { compact, readNonEmptyString } from "./core/validation.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { ProjectError } from "./projects.js";
-import { KuloSettingsDoc } from "./settings.js";
+import { resolveConversationAssistant } from "./topic-assistant.js";
 import {
-  CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc, listSortedTopics, type KuloDurableState,
+  CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc, type KuloDurableState,
 } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 
@@ -41,9 +42,9 @@ export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH };
 
 export async function submitWakeOrContextOnly(
   tx: Tx, conv: ConversationHandle, state: Readonly<KuloDurableState>,
-  opts: { requestId: string; content: string; entryData: JsonObject; preloadTools?: readonly string[]; now?: number },
+  opts: { requestId: string; content: string; entryData: JsonObject; preloadTools?: readonly string[]; now?: number; independentPlan?: boolean },
 ): Promise<{ submissionId: SubmissionId | undefined; contextOnly: boolean; acpRelay?: AcpMainBrainRelayDispatch }> {
-  const provider = (await tx.doc(KuloSettingsDoc)).model?.mainBrain?.provider;
+  const provider = (await resolveConversationAssistant(tx, Number(conv.id))).mainBrain?.provider;
   const contextOnly = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(provider), Number(conv.id), state);
   if (contextOnly) {
     if (await tx.submissionByRequest(conv.id, opts.requestId)) return { submissionId: undefined, contextOnly: true };
@@ -69,7 +70,7 @@ export async function submitWakeOrContextOnly(
   const submissionId = await submitAutomaticChatInput(tx, conv, {
     type: "input", whenBusy: "followUp", requestId: opts.requestId, content: opts.content,
     entry: { kind: CoordinatorEventEntry.kind, data: opts.entryData },
-  });
+  }, { independentPlan: opts.independentPlan });
   return { submissionId, contextOnly: false };
 }
 
@@ -87,6 +88,7 @@ const APP_ALIASES: ReadonlyArray<readonly [string, readonly string[], (readonly 
 
 export interface WatchRuleEvaluation { deterministicMatches: AssistantWatchRule[]; semanticCandidates: AssistantWatchRule[]; }
 export interface SanitizedWatchRuleDraft {
+  plan?: AssistantWatchRule["plan"];
   label: string; mode: AssistantWatchRuleMode;
   apps?: string[]; senders?: string[]; keywords?: string[]; chatIds?: string[];
   condition?: string; targetTopicId?: string; expiresAt?: number;
@@ -123,7 +125,7 @@ export function matchesWatchRuleApp(ruleApp: string, appId: string, appLabel?: s
 export const isAppleHealthWatchApp = (apps?: readonly string[]) => Boolean(apps?.some((a) => matchesWatchRuleApp(a, "apple-health", "Apple Health")));
 export const findMutedAppsConflict = (ruleApps?: readonly string[], muted?: readonly string[]) =>
   ruleApps?.length && muted?.length ? [...new Set(muted.filter((m) => ruleApps.some((a) => matchesWatchRuleApp(a, m, m))))] : [];
-export const isWatchRuleActiveAt = (r: AssistantWatchRule, now: number) => r.status === "active" && (r.expiresAt === undefined || now < r.expiresAt);
+export const isWatchRuleActiveAt = (r: AssistantWatchRule, now: number) => r.status === "active" && !r.plan?.cancelledAt && !r.plan?.pauseReason && (r.expiresAt === undefined || now < r.expiresAt);
 
 export function evaluateWatchRulesForEvents(
   rules: readonly AssistantWatchRule[] | undefined, events: readonly StoredAssistantEvent[], now = Date.now(),
@@ -240,7 +242,7 @@ export function sanitizeWatchRuleInput(
   i: {
     label?: string; mode?: string; apps?: readonly string[]; senders?: readonly string[];
     keywords?: readonly string[]; chatIds?: readonly string[]; condition?: string;
-    targetTopicId?: string; expiresInHours?: number; expiresAt?: number;
+    targetTopicId?: string; expiresInHours?: number; expiresAt?: number; preferenceIds?: readonly string[];
   },
   redact: (t: string) => string, now = Date.now(),
 ): SanitizedWatchRuleDraft {
@@ -259,6 +261,7 @@ export function sanitizeWatchRuleInput(
   const topic = readNonEmptyString(i.targetTopicId);
   return compact({
     label, mode, apps, senders, keywords, chatIds, condition,
+    plan: i.preferenceIds && { revision: 1, preferenceIds: PlanPreferenceIdsSchema.parse(i.preferenceIds) },
     targetTopicId: topic && topic !== "root" ? topic.slice(0, 120) : undefined, expiresAt,
   });
 }
@@ -283,8 +286,10 @@ const COOLDOWN_MS = 5 * 60_000, CROSS_MS = 5 * 60_000, NOTIFIED_TTL = 15 * 60_00
 const FALLBACK_MS = 60_000, QUEUED_GRACE = 60_000, POST_DONE_MS = 2_000;
 
 export interface ProactiveWakeHost {
+  available?: import("./ongoing-plan.js").PlanAuthority;
   harness: Harness; redact(t: string): string; agentName(): string;
-  canMutateState(): boolean; isVoiceCallActive(): boolean; shouldSkipCloudWake(): Promise<boolean>;
+  canMutateState(): boolean; isVoiceCallActive(): boolean;
+  shouldSkipCloudWake(target?: ModelRef | null, usesExternalAgent?: boolean): Promise<boolean | "background_cloud_not_authorized">;
   queueChat<T>(topicId: string, fn: () => Promise<T>): Promise<T>;
   resolveWatchedTopic(topicId: string, ctx: Context): Promise<{ topicId: string; conversation: Conversation }>;
   resumeIfNotRecovering(): void; onItemsChanged(rev: number, items: AssistantItemView[]): void;
@@ -299,7 +304,8 @@ export interface ExecuteProactiveWakeInput {
   matchedRules: readonly AssistantWatchRule[]; isCritical: boolean;
   priorStatus?: "open" | "resolved" | "dismissed"; priorUpdatedAt: number;
   wakeEnvelopeOverride?: string; dedupeExactKey?: string; skipAssistantCard?: boolean;
-  privateContext?: boolean; isHealthEpochCurrent?: () => boolean;
+  privateContext?: boolean; isHealthEpochCurrent?: () => boolean; rulesOnly?: boolean;
+  receiptKeys?: string[];
 }
 export type ExecuteProactiveWakeOutcome =
   | { status: "woken"; topicId: string; wakeId: string; deliveredRuleIds?: readonly string[] }
@@ -360,7 +366,7 @@ function updateWakeCard(doc: AssistantDurableState, i: ExecuteProactiveWakeInput
   upsertAssistantCardInDoc(doc, {
     situationId: i.situationId, situationKey: i.situationKey, kind: "alert",
     sourceApp: i.digest.appId, sourceLabel: i.digest.appLabel, envName: i.envName,
-    title: i.title, summary: i.summary, snapshotRef: i.snapshotRef,
+    title: i.title, summary: i.summary, snapshotRef: i.snapshotRef, rulesOnly: i.rulesOnly,
     linkedTopicId: topicId === "root" ? undefined : topicId, lastWokenAt: wokenAt, now,
   });
   return { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, now) };
@@ -457,7 +463,7 @@ export class AssistantProactiveWakeService {
     const h = this.#host, d = input.digest, sitId = input.situationId, now = this.#now();
     const cooldownMs = h.cooldownMs ?? COOLDOWN_MS, ruleIds = input.matchedRules.map((r) => r.id), hasRule = ruleIds.length > 0;
     const triggerChatId = input.events.at(-1)?.messageMeta?.chatId?.trim() || undefined;
-    const isDup = (Boolean(input.dedupeExactKey) || !input.isCritical) && this.#isCrossDup(input, now);
+    const isDup = !input.receiptKeys && (Boolean(input.dedupeExactKey) || !input.isCritical) && this.#isCrossDup(input, now);
     const isPriv = input.privateContext === true || d.appId === "apple-health";
     const notif: CardNotif = {
       situationId: sitId, isCritical: input.isCritical, privateContext: isPriv,
@@ -470,11 +476,11 @@ export class AssistantProactiveWakeService {
     if (!isAssistantAppActive(asstSnap, d.appId)) return { status: "skipped" };
 
     const priorSit = asstSnap!.situations?.[sitId];
-    const okTopic = (id?: string): id is string => Boolean(id && id !== "root" && topicLive(stateSnap?.topics?.[id]));
     const candTopic = isPriv
       ? (input.matchedRules[0]?.targetTopicId ?? "root")
-      : (input.matchedRules.find((r) => okTopic(r.targetTopicId))?.targetTopicId ?? (okTopic(priorSit?.linkedTopicId) ? priorSit!.linkedTopicId! : "root"));
+      : priorSit?.linkedTopicId ?? input.matchedRules.find((r) => r.targetTopicId)?.targetTopicId ?? "root";
     const bound = stateSnap?.topics?.[candTopic];
+    if (candTopic !== "root" && !topicLive(bound)) return { status: "skipped" };
     const healthOk = (st: Readonly<KuloDurableState> | undefined, topicId: string, convId?: number) => {
       const t = st?.topics?.[topicId];
       return Boolean(topicLive(t) && !t.archived && t.conversationId === bound?.conversationId &&
@@ -486,6 +492,11 @@ export class AssistantProactiveWakeService {
       const st = await tx.doc(KuloStateDoc);
       if (this.#gate() || !healthOk(st, candTopic, bound?.conversationId) || input.isHealthEpochCurrent?.() === false || !isAssistantAppActive(doc, d.appId)) return "skipped";
       if (!canAdmitHealthWatchRules(doc, input.matchedRules, input.events, candTopic, at, after)) return "health_rules_changed";
+    } : input.receiptKeys ? async (tx, doc, at, after) => {
+      const live = (await tx.doc(KuloStateDoc)).topics?.[candTopic];
+      if (!live || live.conversationId !== bound?.conversationId || this.#gate() || !isAssistantAppActive(doc, d.appId) ||
+          !await admitRules(tx, doc, input.matchedRules, candTopic, at, h.available, after)) return "skipped";
+      if (!after && !await claimEvents(tx, input.receiptKeys, at)) return "skipped";
     } : undefined;
 
     const stableWakeId = isPriv && input.dedupeExactKey ? healthWakeId(input.dedupeExactKey) : undefined;
@@ -499,19 +510,20 @@ export class AssistantProactiveWakeService {
     }
 
     const cooled = !input.isCritical && !hasRule && priorSit?.lastWokenAt !== undefined && now - priorSit.lastWokenAt < cooldownMs;
-    const early = cooled || isDup ? "suppress" : h.isVoiceCallActive() ? "voice" : (await h.shouldSkipCloudWake()) ? "capped" : undefined;
+    const early = cooled || isDup ? "suppress" : h.isVoiceCallActive() ? "voice" : await h.shouldSkipCloudWake();
     if (early) {
-      const saved = await this.#cardOnly(input, early === "capped" || (early === "voice" && input.isCritical), early === "capped" ? now : undefined, validatePriv);
+      const cardOnly = early === true || early === "background_cloud_not_authorized";
+      const saved = await this.#cardOnly(input, cardOnly || (early === "voice" && input.isCritical), cardOnly ? now : undefined, validatePriv, candTopic);
       if (early === "suppress") return { status: isDup ? "deduplicated" : "cooled_down" };
       if (typeof saved === "string") return { status: saved };
       if (early === "voice") {
-        if (input.isCritical && (saved || !isPriv)) this.#notifyCard(notif, candTopic);
+        if (input.isCritical && saved) this.#notifyCard(notif, candTopic);
         return { status: "deferred_by_voice" };
       }
       if (!saved) return { status: "dismissed" };
       this.#recordRecent(input, now);
       this.#notifyCard(notif, candTopic);
-      return { status: "fallback_notified", topicId: candTopic, reason: "usage_capped" };
+      return { status: "fallback_notified", topicId: candTopic, reason: early === true ? "usage_capped" : early };
     }
 
     type Attempt = ExecuteProactiveWakeOutcome | { status: "fallback_root" };
@@ -522,16 +534,6 @@ export class AssistantProactiveWakeService {
         const stSnap = await h.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), fresh = stSnap?.topics?.[reqTopic];
         if (isPriv && !healthOk(stSnap, reqTopic)) return { status: "skipped" } as const;
         if (reqTopic !== "root" && !topicLive(fresh)) return { status: "fallback_root" } as const;
-        if (reqTopic !== "root" && fresh?.archived) {
-          const updated = await h.harness.commit(async (tx) => {
-            const st = await tx.doc(KuloStateDoc), t = st.topics?.[reqTopic];
-            if (!topicLive(t) || !t.archived) return null;
-            t.archived = false;
-            t.updatedAt = this.#now();
-            return listSortedTopics(st);
-          }, BACKGROUND_CONTEXT);
-          if (updated) h.onTopicsChanged(updated);
-        }
 
         let watched: { topicId: string; conversation: Conversation };
         try { watched = await h.resolveWatchedTopic(reqTopic, BACKGROUND_CONTEXT); }
@@ -561,10 +563,7 @@ export class AssistantProactiveWakeService {
           if (isPriv && !healthOk(state, reqTopic, convId)) return { kind: "skipped" as const };
           const liveTopic = state.topics?.[reqTopic];
           if (!liveTopic || liveTopic.deletedAt !== undefined || Number(liveTopic.conversationId) !== convId) return { kind: "retry_root" as const };
-          if (liveTopic.archived && !liveTopic.archivedFromRoot) {
-            liveTopic.archived = false;
-            liveTopic.updatedAt = ts;
-          }
+          if (liveTopic.archivedFromRoot || liveTopic.conversationId !== bound?.conversationId) return { kind: "skipped" as const };
           const paused = Boolean(state.pausedChats?.[String(convId)]);
           let failedInbox = false;
           if (!paused) {
@@ -574,8 +573,13 @@ export class AssistantProactiveWakeService {
           const denied = await validatePriv?.(tx, doc, ts);
           if (denied) return { kind: denied };
           const itemsChanged = updateWakeCard(doc, input, ts, ts, reqTopic);
-          if (ruleIds.length) recordWatchRulesTriggeredInDoc(doc, ruleIds, ts);
+          if (ruleIds.length) recordWatchRulesTriggeredInDoc(doc, ruleIds, ts, sitId);
           if (paused || failedInbox) return { kind: "fallback" as const, reason: paused ? "chat_paused" : "failed_inbox_kept", itemsChanged };
+          // The target can change while this wake waits behind an active conversation.
+          const target = (await tx.doc(AgentDoc, watched.conversation.id)).model;
+          const assistant = await resolveConversationAssistant(tx, convId);
+          const blocked = await h.shouldSkipCloudWake(target ?? null, Boolean(assistant.mainBrain));
+          if (blocked) return { kind: "fallback" as const, reason: blocked === true ? "usage_capped" : blocked, itemsChanged };
           const entryData = compact({
             eventKind: "assistant_proactive_wake" as const, wakeId, situationId: sitId,
             wakeUrgency: (input.isCritical ? "critical" : "high") as "critical" | "high",
@@ -583,8 +587,14 @@ export class AssistantProactiveWakeService {
             privateContext: isPriv ? true : undefined, healthWatchRuleIds: stableWakeId ? ruleIds : undefined, createdAt: ts,
           }) as unknown as JsonObject;
           const { submissionId, contextOnly, acpRelay } = await submitWakeOrContextOnly(tx, watched.conversation, state, {
+            independentPlan: !isPriv && (hasRule || Boolean(priorSit?.linkedTopicId)),
             requestId: `kulo:assistant-wake:${wakeId}`, content, entryData, preloadTools: readOnlyToolsForWakeSource(d.appId), now: ts,
           });
+          if (submissionId !== undefined && !isPriv) {
+            for (const r of doc.watchRules ?? []) if (r.plan && ruleIds.includes(r.id)) {
+              r.plan.lastWake = { conversationId: convId, topicId: reqTopic, requestId: `kulo:assistant-wake:${wakeId}` };
+            }
+          }
           return {
             kind: submissionId !== undefined ? ("woken" as const) : ("fallback" as const),
             reason: submissionId !== undefined ? (contextOnly ? "context_only" : "submitted") : "submit_deferred",
@@ -623,8 +633,7 @@ export class AssistantProactiveWakeService {
 
     const first = await runTopic(candTopic);
     if (first.status !== "fallback_root") return first;
-    const retry = await runTopic("root");
-    return retry.status === "fallback_root" ? { status: "deferred_by_gate" } : retry;
+    return { status: "skipped" };
   }
 
   async close() {
@@ -633,7 +642,7 @@ export class AssistantProactiveWakeService {
     if (this.#waiters.size) await Promise.race([Promise.allSettled([...this.#waiters]), new Promise<void>((r) => { setTimeout(r, 1_000).unref(); })]);
   }
 
-  async #cardOnly(input: ExecuteProactiveWakeInput, markRules: boolean, wokenAt?: number, validatePriv?: PrivateCheck) {
+  async #cardOnly(input: ExecuteProactiveWakeInput, markRules: boolean, wokenAt?: number, validatePriv?: PrivateCheck, topicId?: string) {
     const ruleIds = input.matchedRules.map((r) => r.id);
     const out = await this.#host.harness.commit(async (tx) => {
       const doc = await tx.doc(AssistantDoc);
@@ -641,8 +650,8 @@ export class AssistantProactiveWakeService {
       if (!isAssistantAppActive(doc, input.digest.appId) || dismissedSince(doc, input)) return null;
       const ts = this.#now(), denied = await validatePriv?.(tx, doc, ts);
       if (denied) return denied;
-      const itemsChanged = updateWakeCard(doc, input, ts, wokenAt);
-      if (markRules && ruleIds.length) recordWatchRulesTriggeredInDoc(doc, ruleIds, ts);
+      const itemsChanged = updateWakeCard(doc, input, ts, wokenAt, topicId);
+      if (markRules && ruleIds.length) recordWatchRulesTriggeredInDoc(doc, ruleIds, ts, input.situationId);
       return { itemsChanged };
     }, BACKGROUND_CONTEXT);
     if (!out) return false;

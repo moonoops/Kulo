@@ -5,10 +5,10 @@ import {
 import { toast } from "@heroui/react";
 import {
   parseStandaloneDeviceInvitation, type ChatReplyReference, type ConversationMessageWindow,
-  type KuloLanguage, type LiveStreamState, type SideQuestionView, type TopicSummary,
+  type KuloLanguage, type LiveStreamState, type SideQuestionView, type TopicAssistantChange, type TopicSummary,
   type UiCardSnapshot, type UiValues,
 } from "@kulo/protocol";
-import { errMsg, kuloRest, readStored, writeStored } from "../../kulo-api";
+import { errMsg, KuloApiError, kuloRest, readStored, writeStored } from "../../kulo-api";
 import { useTopicAttachments } from "../../kulo-composer";
 import { describeLocalizedKuloError } from "../../kulo-error";
 import { translate as t } from "../../kulo-i18n";
@@ -17,6 +17,7 @@ import { mergeResponseMessages } from "../chat/conversation-message-row";
 import { buildConversationTurns, useDeliveryStatusClock } from "../chat/conversation-scene";
 import { restoreReplyDraft, type ReplyDrafts } from "../chat/message-actions";
 import { listenAll, useLiveResponseEntryMotion, useMessageEntryMotion } from "../chat/message-motion";
+import { checkChatTarget, composerProjectBinding, type CheckChatTarget } from "../chat/project-delivery";
 import {
   consumedOutboxReceipts, mergeChatSubmissions, newDeliveryId, outboxSubmissions,
   restoreDraftAttachments, splitChatTimeline, submissionKey, type PendingSubmissionBackup,
@@ -38,6 +39,7 @@ const EMPTY_SIDE: SideState = { open: false, sideQuestion: null, loading: false,
 
 function useSideQuestion(params: {
   activeTopicId: string; activeTopicConvId?: number; deliveryScope?: string;
+  checkTarget: CheckChatTarget;
   connected: boolean; topicDrafts: Pick<TopicDraftStore, "isLocal" | "ensure">;
 }) {
   const [st, setSt] = useState(EMPTY_SIDE);
@@ -76,22 +78,21 @@ function useSideQuestion(params: {
     };
     const start = async (body: Parameters<typeof kuloRest.createSideQuestion>[1]) => {
       const gen = ++r.gen;
-      const { activeTopicId: tid0, activeTopicConvId: cid, topicDrafts } = r.params;
+      const { activeTopicId: tid0, activeTopicConvId: cid, topicDrafts, checkTarget } = r.params;
       r.idlePolls = 0;
       r.json = null;
       setSt({ ...EMPTY_SIDE, open: true, loading: true });
-      await run(gen, "loading", t("开启支线提问失败", "Could not start the side question"), async () => {
+      return run(gen, "loading", t("开启支线提问失败", "Could not start the side question"), async () => {
+        checkTarget(tid0);
         const tid = topicDrafts.isLocal(tid0) ? (await topicDrafts.ensure(tid0, { draft: true })).id : tid0;
+        checkTarget(tid0);
         return r.gen === gen ? kuloRest.createSideQuestion(tid, { ...body, ...(cid !== undefined ? { expectedParentConversationId: cid } : {}) }) : null;
       });
     };
     return {
       patch, applyView, resetState,
       api: {
-        openFromBtw: async (q: string) => {
-          await start({ ...(q.trim() ? { question: q.trim() } : {}), requestId: newDeliveryId("sideq") });
-          return true;
-        },
+        openFromBtw: (q: string) => start({ ...(q.trim() ? { question: q.trim() } : {}), requestId: newDeliveryId("sideq") }),
         openFromSelection: ({ quoteSnippet, sourceMessageId }: { quoteSnippet: string; sourceMessageId?: number }) => {
           const snippet = quoteSnippet.trim();
           if (snippet) void start({ quoteSnippet: snippet, ...(sourceMessageId && sourceMessageId > 0 ? { sourceMessageId } : {}) });
@@ -102,8 +103,10 @@ function useSideQuestion(params: {
           if (!question || !cur) return false;
           r.idlePolls = 0;
           patch({ submitting: true, error: null });
-          return run(r.gen, "submitting", t("发送支线追问失败", "Could not send the side question"), () =>
-            kuloRest.sendSideQuestionMessage(cur.record.id, { question, requestId: newDeliveryId("sideq") }));
+          return run(r.gen, "submitting", t("发送支线追问失败", "Could not send the side question"), () => {
+            r.params.checkTarget(cur.record.parentTopicId);
+            return kuloRest.sendSideQuestionMessage(cur.record.id, { question, requestId: newDeliveryId("sideq") });
+          });
         },
         hideDrawer: () => patch({ open: false }),
         closeAndDiscard: async () => {
@@ -178,11 +181,11 @@ const toastErr = (zh: string, en: string) => (e: unknown) => void toast.danger(e
 export function useConversationState(
   hub: HubConnection,
   sh: ShellNavState & {
-    language: KuloLanguage; agentName: string; currentModelId?: string; actionError: string | null;
+    language: KuloLanguage; agentName: string; currentModelId?: string; currentProviderId?: string; actionError: string | null;
     projectedTicketId?: string; composerRef: RefObject<HTMLTextAreaElement | null>;
     chatScrollRef: RefObject<HTMLDivElement | null>; returnChatScrollRef: MutableRefObject<TaskChatReturn | null>;
   },
-  ws: { module: string; bumpEpoch: () => void; runGuarded: (action: () => void, onCancelled?: () => void) => void },
+  ws: { module: string; onTopicArchived?: (id: string) => void; bumpEpoch: () => void; runGuarded: (action: () => void, onCancelled?: () => void) => void },
 ) {
   const { connected, deliveryScope: scope, topics: persistedTopics, setTopics, projects, outboxRecords: outbox } = hub;
   const { settingsMode: mode, settingsDirty: dirty, projectedTicketId: pid, composerRef, chatScrollRef: scrollRef, returnChatScrollRef: retRef, setActionError, leaveToChat } = sh;
@@ -199,6 +202,7 @@ export function useConversationState(
   const rt = useRef({
     timer: undefined as ReturnType<typeof setTimeout> | undefined, view: "", scope, firstScope: undefined as string | undefined,
     drafts: {} as Record<string, string>, topics: [] as TopicSummary[], draftKey: "", canJoin: false, joinDraft: "", hasAttachments: false,
+    draftBindings: new Map<string, string | null>(), binding: null as string | null,
     prevRootConv: undefined as number | undefined, rotOutbox: new Set<string>(),
   });
   rt.current.scope = scope;
@@ -260,6 +264,19 @@ export function useConversationState(
   }, [activeId, projects, topics, selectTopic, topicDrafts]);
   const convDraftKey = composerDraftKey(activeId, pid), draftKey = scopedKey(convDraftKey);
   rt.current.draftKey = draftKey;
+  rt.current.binding = composerProjectBinding(hub, activeTopic, pid);
+  const checkTarget: CheckChatTarget = (topicId, ticketId) => {
+    const prior = topicId === activeId && ticketId === pid ? rt.current.draftBindings.get(draftKey) : undefined;
+    const saved = !ticketId && localTopics.selected?.id === topicId ? topicDrafts.savedTopicId(topicId) : undefined;
+    checkChatTarget(hub, hub.readChatRoutes?.() ?? hub, topicId, ticketId, localTopics.selected, prior, saved);
+  };
+  const checkComposer = () => {
+    checkTarget(activeId, pid);
+    const ticket = pid ? hub.tickets.find((t) => t.id === pid) : undefined;
+    const topicId = ticket ? (ticket.originTopicId ?? "root") : activeId;
+    const projectId = ticket?.projectId ?? topics.find((t) => t.id === topicId)?.projectId;
+    return projectId ? { projectId, topicId: topicDrafts.isLocal(topicId) ? undefined : topicId } : undefined;
+  };
   const draft = rt.current.drafts[draftKey] ?? "", reply = replyDrafts[draftKey];
   const setReply = useCallback((r: ChatReplyReference | undefined) => {
     editRevRef.current++;
@@ -275,6 +292,8 @@ export function useConversationState(
   const editDraft = (val: string, force: boolean) => {
     const k = rt.current.draftKey;
     editRevRef.current++;
+    if (val) rt.current.draftBindings.set(k, rt.current.binding);
+    else if (!rt.current.hasAttachments) rt.current.draftBindings.delete(k);
     if (!val && !rt.current.hasAttachments) editSubRef.current.delete(k);
     if (force) return setDrafts((c) => ({ ...c, [k]: val }));
     rt.current.drafts = { ...rt.current.drafts, [k]: val };
@@ -289,6 +308,7 @@ export function useConversationState(
 
   const atts = useTopicAttachments();
   const curAtts = atts.getAttachments(draftKey);
+  if (!draft && !curAtts.length) rt.current.draftBindings.delete(draftKey);
   const canJoin = !mode && !pid && !reply && !curAtts.length;
   const joinDraft = inviteDraft(draft, draftKey, canJoin);
   Object.assign(rt.current, { canJoin, joinDraft, hasAttachments: curAtts.length > 0 });
@@ -309,7 +329,7 @@ export function useConversationState(
     patchTopicTarget: (id, targetDeviceId) => kuloRest.patchTopic(id, { targetDeviceId }),
     onError: (m) => void toast.danger(m),
   });
-  const sideQuestion = useSideQuestion({ activeTopicId: activeId, activeTopicConvId: convId, deliveryScope: scope, connected, topicDrafts });
+  const sideQuestion = useSideQuestion({ activeTopicId: activeId, activeTopicConvId: convId, deliveryScope: scope, connected, topicDrafts, checkTarget });
   const entryReady = Boolean(localTopics.selected) || hub.conversationLoaded;
   const animMsg = useMessageEntryMotion(draftKey, messages, hub.newMessageIds, entryReady);
   const animLive = useLiveResponseEntryMotion(draftKey, live, entryReady);
@@ -368,11 +388,14 @@ export function useConversationState(
   const lastMsgId = messages.at(-1)?.id ?? 0;
   const runFailure = useMemo(() => {
     if (live.busy || !live.runFailure) return null;
-    const desc = describeLocalizedKuloError({ reason: live.runFailure.reason, detail: live.runFailure.detail, modelId: sh.currentModelId });
+    const desc = describeLocalizedKuloError({
+      reason: live.runFailure.reason, detail: live.runFailure.detail,
+      modelId: sh.currentModelId, provider: live.runFailure.provider ?? sh.currentProviderId,
+    });
     if (desc.isUserAbort) return null;
     const key = `${activeId}:${live.runFailure.taskId ?? `${lastMsgId}:${live.runFailure.reason}:${(live.runFailure.detail ?? "").slice(0, 120)}`}`;
     return dismissed.includes(key) ? null : { key, desc };
-  }, [live.busy, live.runFailure, sh.currentModelId, activeId, lastMsgId, dismissed, sh.language]);
+  }, [live.busy, live.runFailure, sh.currentModelId, sh.currentProviderId, activeId, lastMsgId, dismissed, sh.language]);
 
   useChatAutoScroll(
     { scrollRef, nearBottomRef, enabled: !mode && !pid, skipRef: skipAnchorRef, scrollingToLatestRef: scrollLatestRef },
@@ -515,12 +538,14 @@ export function useConversationState(
         .finally(() => void (navReq.current === ctrl && setNav((c) => ({ ...c, locating: false }))));
     });
   };
-  const openFromNotify = useCallback((id: string) => {
-    const target = id === "root" || rt.current.topics.some((i) => i.id === id && !i.deletedAt) ? id : "root";
+  const openFromNotify = useCallback((id: string, current: () => boolean) => {
+    const expired = () => void toast.danger(t("通知已失效或访问权限已变更。", "The notification expired or access changed."));
+    if (!current()) return expired();
     ws.runGuarded(() => {
+      if (!current()) return expired();
       if (dirty) ws.bumpEpoch();
       leaveToChat();
-      selectTopic(target);
+      selectTopic(id);
       focusComposerIfUnblocked(composerRef);
     });
   }, [ws.runGuarded, dirty, ws.bumpEpoch, leaveToChat, selectTopic, composerRef]);
@@ -529,11 +554,29 @@ export function useConversationState(
     leaveToChat();
     focusRef(composerRef, true);
   };
+  const changeAssistant = async (id: string, change: TopicAssistantChange) => {
+    const draft = topicDrafts.isLocal(id) ? await topicDrafts.ensure(id, { draft: true }) : undefined;
+    const tid = draft?.id ?? id;
+    const accept = (topic: TopicSummary) => setTopics(c => c.map(i => {
+      if (i.id !== tid || i.conversationId !== topic.conversationId || (i.assistantRevision ?? 0) > (topic.assistantRevision ?? 0)) return i;
+      return topic;
+    }));
+    try {
+      accept(await kuloRest.patchTopic(tid, draft ? { ...change, expectedConversationId: draft.conversationId } : change));
+    } catch (error) {
+      if (error instanceof KuloApiError && error.code === "topic_assistant_changed") {
+        const current = (await kuloRest.listTopics()).items.find(i => i.id === tid);
+        if (current) accept(current);
+      }
+      throw error;
+    }
+  };
   const patchTopic = async (id: string, p: { title?: string; pinned?: boolean; archived?: boolean }) => {
     try {
       const tid = topicDrafts.isLocal(id) ? (await topicDrafts.ensure(id)).id : id;
       const updated = await kuloRest.patchTopic(tid, p);
       setTopics((c) => c.map((i) => (i.id === tid ? updated : i)));
+      if (p.archived && updated.archived) ws.onTopicArchived?.(tid);
       if (p.archived && id === activeId) selectTopic("root");
     } catch (e) {
       toast.danger(errMsg(e, "更新话题失败", "Could not update the topic"));
@@ -573,6 +616,7 @@ export function useConversationState(
     focusRef(composerRef);
   }, [setCurrentDraft, composerRef]);
   const voiceTarget = async () => {
+    checkComposer();
     const topic = topicDrafts.isLocal(activeId) ? await topicDrafts.ensure(activeId) : activeTopic;
     return { topicId: topic?.id ?? activeId, title: topic?.title ?? activeTitle, ...(topic?.projectId ? { projectId: topic.projectId } : {}) };
   };
@@ -582,9 +626,9 @@ export function useConversationState(
     localTopics, convId, mainTitle, activeTitle, canLoadHistory, winLoading: nav.loading, locating: nav.locating,
     messages, turns, orphanSub, setCurrentDraft, scopedKey, targetDevice, sideQuestion, showToBottom,
     chatNavRef, scrollLatestRef, runFailure, dismissFailure, retryingTurn, topError, onScroll, toLatest,
-    loadEarlier, recoverSub, openTopic, navigate, openFromNotify, createTopic, patchTopic, deleteTopic, retryTurn, abort, voiceTarget,
+    loadEarlier, recoverSub, openTopic, navigate, openFromNotify, createTopic, changeAssistant, patchTopic, deleteTopic, retryTurn, abort, voiceTarget,
     submissionSlice: {
-      connected, outboxReady: hub.outboxReady, deliveryScope: scope, activeTopicId: activeId, activeTopic, topics,
+      connected, outboxReady: hub.outboxReady, deliveryScope: scope, activeTopicId: activeId, activeTopic, topics, checkTarget,
       rootConversationId: rootConvId, topicDrafts, currentDraftKey: draftKey, currentConversationDraftKey: convDraftKey,
       getCurrentDraft,
       currentReply: reply, currentAttachments: curAtts, draftEditRevisionRef: editRevRef, editingSubmissionRef: editSubRef,
@@ -597,14 +641,18 @@ export function useConversationState(
       discardFailedWs: hub.discardFailedWs, sendWsWithAck: hub.sendWsWithAck, deviceJoin, onSideQuestionSubmit: sideQuestion.openFromBtw,
     },
     composerProps: {
+      isSendDisabled: !hub.settings,
       textareaRef: composerRef, draftText: draft, draftRevision: draftRev, replyTo: reply, onCancelReply: () => setReply(undefined),
-      onDraftTextChange: onDraftChange, attachments: curAtts,
-      onEnqueueFiles: (files: FileList | File[]) => atts.enqueueFiles(draftKey, files),
+      onDraftTextChange: onDraftChange, attachments: curAtts, checkVoiceTarget: checkComposer,
+      onEnqueueFiles: (files: FileList | File[]) => {
+        if (!rt.current.draftBindings.has(draftKey)) rt.current.draftBindings.set(draftKey, rt.current.binding);
+        atts.enqueueFiles(draftKey, files, checkComposer);
+      },
       onRemoveAttachment: (id: string) => {
         atts.removeAttachment(draftKey, id);
         if (!rt.current.drafts[draftKey] && curAtts.every((a) => a.localId === id)) editSubRef.current.delete(draftKey);
       },
-      onRetryAttachment: (id: string) => atts.retryAttachment(draftKey, id),
+      onRetryAttachment: (id: string) => atts.retryAttachment(draftKey, id, checkComposer),
       onCancelAttachment: (id: string) => atts.cancelAttachment(draftKey, id),
     },
     msgListProps: {

@@ -13,6 +13,7 @@ import { composerDraftKey } from "../tasks/task-model";
 import { deriveDraftTopicTitle, type TopicDraftStore } from "../topics/topic-drafts";
 import { consumeReplyDraft, type ReplyDrafts } from "./message-actions";
 import { getFrozenTargetUnavailableReason, resolveModalComposerRoute, type ModalFooterComposerTarget } from "./modal-footer-composer";
+import type { CheckChatTarget } from "./project-delivery";
 import {
   consumePersistedDraft, newDeliveryId, redactChatInvitation, submissionKey,
   type PendingSubmissionBackup, type ReliableOutboxMetadata, type ReliableOutboxRecord, type SubmissionBackupInput,
@@ -213,6 +214,7 @@ export interface UseChatSubmissionParams {
   selectedTargetDeviceId: string; persistedTargetDeviceId: string;
   topicTargetOverrides: Record<string, string>; setTopicTargetOverrides: Dispatch<SetStateAction<Record<string, string>>>;
   waitForPendingTargetDevice?: (topicId: string) => Promise<void>;
+  checkTarget?: CheckChatTarget;
   viewingHistory: boolean; clearMessageWindow: () => void;
   nearBottomRef: MutableRefObject<boolean>; setShowToBottom: Dispatch<SetStateAction<boolean>>;
   setComposerDrafts: Dispatch<SetStateAction<Record<string, string>>>; setReplyDrafts: Dispatch<SetStateAction<ReplyDrafts>>;
@@ -230,9 +232,10 @@ export interface UseChatSubmissionParams {
 
 const notReady = () => t("待发队列尚未就绪，输入草稿已保留", "The send queue is not ready. Your draft is saved.");
 const errMsg = (e: unknown, fb: string) => (e instanceof Error ? e.message : fb);
-const chatEnv = (topicId: string, content: string, ex?: { expectedConversationId?: number; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; targetDeviceId?: string }) => ({
+const chatEnv = (topicId: string, content: string, ex?: { expectedConversationId?: number; expectedAssistantRevision?: number; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; targetDeviceId?: string }) => ({
   type: "chat.send" as const, topicId, content, requestId: newDeliveryId("web"), whenBusy: "steer" as const,
   ...(ex?.expectedConversationId !== undefined ? { expectedConversationId: ex.expectedConversationId } : {}),
+  ...(ex?.expectedAssistantRevision !== undefined ? { expectedAssistantRevision: ex.expectedAssistantRevision } : {}),
   ...(ex?.replyTo ? { replyTo: ex.replyTo } : {}),
   ...(ex?.attachments?.length ? { attachments: ex.attachments } : {}),
   ...(ex?.targetDeviceId !== undefined ? { targetDeviceId: ex.targetDeviceId } : {}),
@@ -251,9 +254,12 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
   const { setActionError, enqueueWs, waitForQueuedAck } = p;
   const projectedTicket = () => (p.projectedTicketId ? (p.ticketById.get(p.projectedTicketId) ?? (p.inspectedTicket?.ticket.id === p.projectedTicketId ? p.inspectedTicket.ticket : undefined)) : undefined);
   const ensureTopic = async (topicId: string, rawText: string, files: string[] = []) => {
+    p.checkTarget?.(topicId);
     if (!p.topicDrafts.isLocal(topicId)) return topicId;
     const title = deriveDraftTopicTitle(redactSecrets(rawText), files);
-    return (await p.topicDrafts.ensure(topicId, { ...(title ? { title } : {}), draft: true })).id;
+    const topic = await p.topicDrafts.ensure(topicId, { ...(title ? { title } : {}), draft: true });
+    p.checkTarget?.(topicId);
+    return topic.id;
   };
   const clearDraft = (key: string, text: string, reply?: ChatReplyReference, atts: DraftAttachment[] = []) => {
     p.setComposerDrafts((cur) => consumePersistedDraft(cur, key, text));
@@ -262,6 +268,8 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
   };
   const dispatchSubmissionWithAck = async (input: SubmissionBackupInput | PendingSubmissionBackup) => {
     await p.waitForPendingTargetDevice?.(input.topicId);
+    if (input.envelope.type === "ticket.steer") p.checkTarget?.(input.topicId, input.envelope.ticketId);
+    else p.checkTarget?.(p.topicDrafts.draftTopicId(input.topicId) === p.activeTopicId ? p.activeTopicId : input.topicId);
     const key = submissionKey(input), backup = "localMessageId" in input ? input : undefined;
     const repl = backup ? resolveFailedChatRetryEnvelope({
       backup, activeTopicId: p.activeTopicId, isProjectTopic: Boolean(p.activeTopic?.projectId),
@@ -312,7 +320,11 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       if (attachments.length) return setActionError(t("支线提问暂不支持附件，请移除附件后再试", "Side questions do not support attachments yet."));
       refs.current.flight = true;
       const key = p.currentDraftKey;
-      try { if (await p.onSideQuestionSubmit!(btw.question)) clearDraft(key, liveDraft, srcReply); }
+      try {
+        p.checkTarget?.(p.activeTopicId);
+        if (await p.onSideQuestionSubmit!(btw.question)) clearDraft(key, liveDraft, srcReply);
+      }
+      catch (e) { setActionError(errMsg(e, t("开启支线提问失败", "Could not start the side question"))); }
       finally { refs.current.flight = false; }
       return;
     }
@@ -331,9 +343,12 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       if (isDraft) clearDraft(srcKey, liveDraft, srcReply, readyDrafts);
     };
     const sendChat = (topicId: string, text: string, expectedConversationId?: number, targetDeviceId?: string) =>
-      dispatchSubmissionWithAck({ ...draftMeta(topicId, text, composerDraftKey(topicId), readyDrafts), state: "sending", envelope: chatEnv(topicId, text, { expectedConversationId, replyTo, attachments, targetDeviceId }) });
+      dispatchSubmissionWithAck({ ...draftMeta(topicId, text, composerDraftKey(topicId), readyDrafts), state: "sending", envelope: chatEnv(topicId, text, { expectedConversationId, replyTo, attachments, targetDeviceId,
+        expectedAssistantRevision: (topicId === p.activeTopicId ? p.activeTopic : p.topics?.find(t => t.id === topicId))?.assistantRevision ?? 0,
+      }) });
     try {
       const ticket = projectedTicket();
+      if (p.projectedTicketId && isDraft) p.checkTarget?.(p.activeTopicId, p.projectedTicketId);
       const targetTopic = p.projectedTicketId && isDraft ? (ticket?.originTopicId ?? "root") : await ensureTopic(p.activeTopicId, raw, attachments.map((a) => a.name));
       if (p.projectedTicketId && isDraft) {
         if (ticket?.status === "stopped" || ticket?.status === "closed") {
@@ -363,8 +378,11 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
   };
   const transcribeVoice: TranscribeVoice = async (recording, options) => {
     if (!p.connected) throw new KuloWsDisconnectedError(t("当前与中枢连接已断开，录音已保留", "Disconnected from the hub. Your recording is saved."));
-    const topicId = p.projectedTicketId ? (projectedTicket()?.originTopicId ?? "root") : p.topicDrafts.isLocal(p.activeTopicId) ? undefined : p.activeTopicId;
-    return transcribeVoiceRecording(recording, { topicId, clientId: p.clientId }, options);
+    const ticket = projectedTicket();
+    const topicId = p.projectedTicketId ? (ticket?.originTopicId ?? "root") : p.topicDrafts.isLocal(p.activeTopicId) ? undefined : p.activeTopicId;
+    const topic = p.projectedTicketId ? p.topics?.find((x) => x.id === topicId) : p.activeTopic;
+    const projectId = ticket?.projectId ?? topic?.projectId ?? undefined;
+    return transcribeVoiceRecording(recording, { topicId, projectId, clientId: p.clientId }, options, () => p.checkTarget?.(p.activeTopicId, p.projectedTicketId));
   };
   const sendFrozen = async (
     target: ModalFooterComposerTarget, rawText: string, check: { topics?: readonly TopicSummary[]; tickets?: readonly TicketCardView[] },
@@ -373,9 +391,11 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     const unavailable = getFrozenTargetUnavailableReason(target, { connected: p.connected, ...check });
     if (unavailable) throw new Error(unavailable);
     if (!p.outboxReady) throw new Error(notReady());
+    p.checkTarget?.(target.topicId, check.tickets ? target.ticketId : undefined);
     const raw = redactChatInvitation(rawText, undefined).content.trim();
     if (!raw) return;
     const { envelope, metadata } = await build(raw);
+    p.checkTarget?.(target.topicId, check.tickets ? target.ticketId : undefined);
     const record = await enqueueWs(envelope, metadata, p.deliveryScope);
     try { await waitForQueuedAck(record); }
     catch (err) {
@@ -389,7 +409,7 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       await p.waitForPendingTargetDevice?.(topicId);
       const label = target.targetKind === "file" ? target.fileLabel?.trim() : "";
       const text = label ? t(`[关于文件「${label}」]\n${raw}`, `[About file "${label}"]\n${raw}`) : raw;
-      return { envelope: chatEnv(topicId, text, { expectedConversationId: target.conversationId }), metadata: draftMeta(topicId, text) };
+      return { envelope: chatEnv(topicId, text, { expectedConversationId: target.conversationId, expectedAssistantRevision: p.topics?.find(t => t.id === topicId)?.assistantRevision ?? 0 }), metadata: draftMeta(topicId, text) };
     });
   const steerFrozenTicket = async (target: ModalFooterComposerTarget, rawText: string) => {
     if (resolveModalComposerRoute(target, "message") === "send_to_topic") return sendToFrozenTopic(target, rawText);

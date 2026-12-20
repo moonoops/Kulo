@@ -152,6 +152,13 @@ async function handlePrompt(id, params) {
     return;
   }
 
+  if (promptText.includes("Turn 3 Fresh Topic")) {
+    const seedHasAlpha = promptText.includes("<kulo_session_context>") && promptText.includes("AlphaMilestoneWAL");
+    textReply(sid, "TURN3_ACK|seedHasAlpha=" + seedHasAlpha);
+    emit({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+    return;
+  }
+
   if (promptText.includes("E2E_PRIMARY_WORKER")) {
     const peerMatch = /\\[PEER=([^\\]]+)\\]/.exec(promptText);
     const peerId = peerMatch ? peerMatch[1] : "peer-reviewer";
@@ -188,10 +195,13 @@ async function handlePrompt(id, params) {
   }
 
   if (promptText.includes("Turn 2 Check Summary")) {
-    const promptHasAlpha = sysPrompt.includes("AlphaMilestoneWAL");
+    const zeroWrapper = !promptText.includes("<kulo_instructions") && !promptText.includes("<kulo_session_context");
+    const envRes = await callMcp(ctx.mcp, "kulo_tasks", { action: "environment" }).catch((e) => ({ err: String(e) }));
+    const envText = envRes?.result?.content?.[0]?.text ?? "";
+    const envHasAlpha = !envRes?.err && !envRes?.error && !envRes?.result?.isError && envText.includes("AlphaMilestoneWAL");
     const memRes = await callMcp(ctx.mcp, "kulo_memory", { action: "recall", query: "WAL" }).catch((e) => ({ err: String(e) }));
     const mcpOk = !memRes?.err && !memRes?.error && !memRes?.result?.isError;
-    textReply(sid, "TURN2_ACK|promptHasAlpha=" + promptHasAlpha + "|mcpOk=" + mcpOk);
+    textReply(sid, "TURN2_ACK|zeroWrapper=" + zeroWrapper + "|envHasAlpha=" + envHasAlpha + "|mcpOk=" + mcpOk);
     emit({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
     return;
   }
@@ -226,7 +236,9 @@ rl.on("line", (line) => {
     const mcp = Array.isArray(params?.mcpServers) ? params.mcpServers[0] : sessions.get(sid)?.mcp;
     const systemAppend = params?.systemPrompt?.text ?? params?._meta?.antigravity?.systemPrompt?.append ?? sessions.get(sid)?.systemAppend;
     sessions.set(sid, { mcp, systemAppend });
-    emit({ jsonrpc: "2.0", id, result: { sessionId: sid, configOptions: [] } });
+    emit({ jsonrpc: "2.0", id, result: { sessionId: sid, configOptions: [],
+      models: { currentModelId: "e2e-model", availableModels: [{ modelId: "e2e-model", name: "E2E Model" }] },
+    } });
   } else if ((method === "session/set_config_option" || method === "session/set_model") && id !== undefined) {
     emit({ jsonrpc: "2.0", id, result: { configOptions: [] } });
   } else if (method === "session/prompt" && id !== undefined) {
@@ -559,6 +571,7 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     }, { headers: sameOrigin });
     expect(mbConnect.status, JSON.stringify(mbConnect.data)).toBe(200);
     sView = mbConnect.data.settings;
+    expect(sView.externalClients?.[mbConnect.data.clientId]?.models?.map(m => m.id)).toContain("e2e-model");
     const rolesRes = await api.post<{ settings: P.KuloSettingsView }>("/api/settings/roles", {
       expectedRevision: sView.blocks.roles.revision,
       value: {
@@ -579,7 +592,7 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
       expectedRevision: sView.blocks.model.revision,
       value: {
         ...sView.blocks.model.value,
-        mainBrain: { provider: P.mainBrainProviderId("opencode"), modelId: "e2e-model", posture: "isolated_brain" },
+        mainBrain: { provider: P.mainBrainProviderId("opencode"), clientId: mbConnect.data.clientId, modelId: "e2e-model", posture: "isolated_brain" },
       },
     });
     expect(mbRes.status).toBe(200);
@@ -628,12 +641,12 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
       diagnose: async () => ({ topic: await hub.getTopicView("root"), wsMessages: wsClient.messages.slice(-4), envLogs: envLogs.slice(-15) }),
     });
     await waitFor(
-      () => fs.readFileSync(j(stateDir, "living-summary", "global.md"), "utf8").includes("AlphaMilestoneWAL"),
+      () => fs.readFileSync(j(stateDir, "living-summary-v2", "global.md"), "utf8").includes("AlphaMilestoneWAL"),
       10_000,
     ).catch(() => {});
     const summaryDisk = await waitFor(async () => {
       try {
-        const txt = fs.readFileSync(j(stateDir, "living-summary", "global.md"), "utf8");
+        const txt = fs.readFileSync(j(stateDir, "living-summary-v2", "global.md"), "utf8");
         return txt.includes("AlphaMilestoneWAL") ? txt : false;
       } catch {
         return false;
@@ -654,7 +667,23 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
       20_000,
     );
     const ackMsg = turn2.messages.find((m) => m.role === "assistant" && m.text.includes("TURN2_ACK|"));
-    expect(ackMsg?.text).toContain("TURN2_ACK|promptHasAlpha=true|mcpOk=true");
+    expect(ackMsg?.text).toContain("TURN2_ACK|zeroWrapper=true|envHasAlpha=true|mcpOk=true");
+
+    const freshTopic = await hub.createTopic("Fresh Summary Topic");
+    wsClient.send({
+      type: "chat.send",
+      topicId: freshTopic.id,
+      requestId: "e2e-turn-3",
+      content: "Turn 3 Fresh Topic",
+    });
+    const turn3 = await waitForTopicSettled(
+      hub,
+      freshTopic.id,
+      (v) => v.messages.some((m) => m.role === "assistant" && m.text.includes("TURN3_ACK|")),
+      20_000,
+    );
+    const ack3 = turn3.messages.find((m) => m.role === "assistant" && m.text.includes("TURN3_ACK|"));
+    expect(ack3?.text).toContain("TURN3_ACK|seedHasAlpha=true");
   }, 60_000);
 
   it("3. Built CLI --help/--version + live installed agent detect/posture/warm-pool/probe smoke", async () => {

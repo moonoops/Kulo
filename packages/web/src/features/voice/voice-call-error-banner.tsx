@@ -18,7 +18,7 @@ export function VoiceCallErrorAlert({ call, retryDisabled = false, onRetry, onDi
     <div className="shrink-0 px-4 pt-3">
       <StatusAlert
         status="danger" role="alert" className="flex flex-wrap items-start gap-3 rounded-2xl p-3"
-        title={call.startedAt !== undefined ? tr("语音通话已中断", "Voice call interrupted") : tr("无法开始语音通话", "Could not start voice call")}
+        title={call.startedAt !== undefined ? tr("通话已中断", "Call interrupted") : tr("无法开始通话", "Could not start call")}
         action={(
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             {call.permissionRequired && <Button size="sm" variant="secondary" onPress={() => requestSystemPermissionHelp({ kind: "microphone" })}>{tr("检查权限", "Check permissions")}</Button>}
@@ -60,7 +60,7 @@ export function VoiceCallErrorBanner({ connected, onOpenCall, onErrorShown, onAf
       onRetry={() => {
         if (retryDisabled) return;
         onOpenCall?.();
-        void voice.call.start(failed.target);
+        void voice.call.retry();
       }}
       onDismiss={() => {
         voice.call.hangup();

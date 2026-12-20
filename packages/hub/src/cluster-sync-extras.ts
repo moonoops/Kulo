@@ -24,7 +24,7 @@ export const CLUSTER_SYNC_SQLITE_WAL_SHM: readonly string[] = walShm(CLUSTER_SYN
 export const CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS: readonly string[] = [
   ...CLUSTER_SYNC_SQLITE_DBS, ...CLUSTER_SYNC_SQLITE_WAL_SHM, ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE,
   "kulo.sqlite.redaction-pending", "memory.sqlite.redaction-pending",
-  "conversation-history.sqlite", ...walShm(["conversation-history.sqlite"]), "backups",
+  "conversation-history.sqlite", "authorized-history.sqlite", ...walShm(["conversation-history.sqlite", "authorized-history.sqlite"]), "backups",
 ];
 export const CLUSTER_CONFLICT_CORE_FILES: readonly string[] = [
   ...CLUSTER_SYNC_SQLITE_DBS, ...CLUSTER_SYNC_SQLITE_WAL_SHM, "devices.json", "connections.json", SYNC_META_FILE,

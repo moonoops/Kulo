@@ -10,10 +10,13 @@ import type { KuloHub } from "../hub.js";
 import { imageSetupIdentifier } from "../image-configuration.js";
 import { McpAppError } from "../mcp-app-bridge.js";
 import { ModelConfigurationError } from "../model-configuration.js";
-import { ProjectError } from "../projects.js";
+import { assertProjectDataPolicy, ProjectError } from "../projects.js";
 import { SideQuestionError } from "../side-questions.js";
 import { SkillError } from "../skills.js";
+import { assertTicketOperationInTx } from "../ticket-review.js";
 import { UiCardError } from "../ui-cards.js";
+import { hasPersonalAccess } from "./authority.js";
+import { stagedReviewRoutes } from "./staged-review.js";
 import {
   assertAllowedKeys, assertHttpSameOrigin, createHubRouter, decodeUriParam,
   encodeDispositionFilename, jsonResponse, optBool, optStr, parseOptionalPosInt,
@@ -136,6 +139,7 @@ function parseOptFields(b: Record<string, unknown>, specs: ReadonlyArray<readonl
 }
 
 const router = createHubRouter<Ctx>([
+  ...stagedReviewRoutes,
   ["GET", "/api/capabilities", (c) => c.hub.getCapabilitiesSnapshot(qStr(c, "clientId"))],
   ["PUT", "/api/capabilities/computer-use", (c) => c.hub.configureComputerUse({
     browserEnabled: reqBool(c.body.browserEnabled, c.err), desktopEnabled: reqBool(c.body.desktopEnabled, c.err),
@@ -306,12 +310,15 @@ const router = createHubRouter<Ctx>([
     return { sideQuestion: await sq(c).sendMessage(pid(c), compact({ question, requestId }), BG) };
   }, { json: "obj", maxBytes: 64 * 1024, sameOrigin: { code: "side_question_origin_required", message: "请在 Kulo 中发送支线消息。" } }],
   ["GET", "/api/projects/directories", (c) => {
+    assertProjectDataPolicy(qStr(c, "dataPolicy") ?? qStr(c, "data_policy"));
     const deviceId = qStr(c, "deviceId")?.trim();
     if (!deviceId) throw projErr("invalid_device", "请选择设备。");
     return c.hub.envManager.listProjectDirectories(deviceId, qStr(c, "path"));
   }],
   ["GET", "/api/projects", async (c) => ({ projects: await prj(c).list() })],
   ["POST", "/api/projects", async (c) => {
+    assertProjectDataPolicy(c.body.dataPolicy);
+    assertProjectDataPolicy(c.body.data_policy);
     const bad = () => projErr("invalid_project", "项目名称、设备和目录无效。");
     return jsonResponse(201, {
       project: await prj(c).create({
@@ -321,6 +328,8 @@ const router = createHubRouter<Ctx>([
     });
   }, { json: "obj" }],
   ["PATCH", "/api/projects/:id", async (c) => {
+    assertProjectDataPolicy(c.body.dataPolicy);
+    assertProjectDataPolicy(c.body.data_policy);
     if (c.body.deviceId !== undefined || c.body.workspaceDir !== undefined) throw projErr("project_binding_tool_required", "请通过 Kulo 重新关联项目目录。");
     const bad = () => projErr("invalid_project", "项目修改参数无效。");
     return {
@@ -336,18 +345,19 @@ const router = createHubRouter<Ctx>([
     parseOptFields(c.body, [["commandId", 256], ["provider", 200], ["modelId", 300], ["thinkingLevel", 64], ["note", 2000, true]], resumeErr) as never,
     BG, c.authority.principalId,
   ), { json: "obj", maxBytes: 32 * 1024, sameOrigin: { code: "ticket_resume_origin_required", message: "请在 Kulo 中恢复任务。" } }],
-  ["GET", "/api/tickets/:id/deliverables", (c) => c.hub.listTicketDeliverables(pid(c), qCtx(c))],
+  ["GET", "/api/tickets/:id/deliverables", (c) => c.hub.listTicketDeliverables(pid(c), qCtx(c), hasPersonalAccess(c.authority))],
   ["GET", "/api/tickets/:id/deliverables/:fileId", async (c) => {
-    const { file, bytes } = await c.hub.readTicketDeliverable(pid(c), c.params.fileId!, qCtx(c));
+    const { file, bytes } = await c.hub.readTicketDeliverable(pid(c), c.params.fileId!, qCtx(c), hasPersonalAccess(c.authority));
     writeResponse(c.res, 200, {
       "content-type": file.mimeType, "content-length": bytes.byteLength, "cache-control": "no-store",
       "content-disposition": `attachment; filename*=UTF-8''${encodeDispositionFilename(file.name)}`,
       "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox",
     }, bytes);
   }],
-  ["POST", "/api/tickets/:id/computer-handoff", (c) => {
+  ["POST", "/api/tickets/:id/computer-handoff", async (c) => {
     const action = c.body.action === "done" || c.body.action === "cancel" ? c.body.action : undefined;
     if (!action) return jsonResponse(400, { error: "无效的人工接管操作。" });
+    await c.hub.harness.commit((tx) => assertTicketOperationInTx(tx, pid(c)), BG);
     return c.hub.resolveComputerHandoff(pid(c), action, typeof c.body.note === "string" ? c.body.note.slice(0, 1000) : undefined);
   }, { json: "obj" }],
   ["POST", "/api/tickets/:id/retry", async (c) => ({ ticket: await c.hub.retryTicket(pid(c)) })],

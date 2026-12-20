@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +34,7 @@ import { createOrchestratorCodingGuardExtension } from "../packages/hub/src/orch
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloStateDoc, WorkerRelayEntry, type KuloDurableState } from "../packages/hub/src/state.js";
+import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { callMcpJsonRpc, createFakeAcpPipe } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
@@ -296,6 +298,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     await svc.updateFromTurn({ projectId: "alpha", userText: "Sleep?", assistantText: "Deep sleep 1h 40m resting heart rate 58 bpm" });
     expect([await svc.readGlobal(), await svc.readProject("alpha")]).toEqual(["", ""]);
 
+    await svc.updateFromTurn({ userText: "Personal preference", assistantText: "Noted" });
     await svc.updateFromTurn({ projectId: "alpha", userText: "Forget ProjectApollo milestone", assistantText: "Noted" });
     for (let i = 0; i < 25; i++) {
       await svc.updateFromTurn({
@@ -306,22 +309,25 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     }
     const globalText = await svc.readGlobal();
     const projectText = await svc.readProject("alpha");
-    const globalDisk = fs.readFileSync(j(stateDir, "living-summary", "global.md"), "utf8");
-    const projectDisk = fs.readFileSync(j(stateDir, "living-summary", "projects", "alpha.md"), "utf8");
+    const globalDisk = fs.readFileSync(j(stateDir, "living-summary-v2", "global.md"), "utf8");
+    const projectFile = `${createHash("sha256").update("alpha").digest("hex")}.md`;
+    const projectDisk = fs.readFileSync(j(stateDir, "living-summary-v2", "projects", projectFile), "utf8");
 
     for (const txt of [globalDisk, projectDisk, globalText, projectText]) {
       expect(Buffer.byteLength(txt, "utf8")).toBeLessThanOrEqual(2048);
+      expect(txt).not.toContain("ProjectApollo");
+      expect(txt).not.toContain("sk-ant-api03");
     }
-    expect(globalText).toContain("第24轮");
+    expect(globalText).toContain("Personal preference");
+    expect(globalText).not.toContain("第24轮");
     expect(projectText).toContain("第24轮");
-    expect(globalText).not.toContain("ProjectApollo");
-    expect(globalText).not.toContain("sk-ant-api03");
+    expect(projectText).not.toContain("Personal preference");
 
-    expect(await svc.readForScope({ scope: "worker_ephemeral", projectId: "alpha" })).toBe(globalText);
+    expect(await svc.readForScope({ scope: "worker_ephemeral", projectId: "alpha" })).toBeUndefined();
     const projScope = await svc.readForScope({ scope: "worker_project", projectId: "alpha" });
     const mainScope = await svc.readForScope({ scope: "main", projectId: "alpha" });
-    expect(Buffer.byteLength(projScope!, "utf8")).toBeLessThanOrEqual(2048);
-    expect(Buffer.byteLength(mainScope!, "utf8")).toBeLessThanOrEqual(2048);
+    expect(projScope).toBe(projectText);
+    expect(mainScope).toBe(projectText);
 
     const sneakySvc = new LivingSummaryService({ stateDir, ambientSummarize: async () => "# Living Summary\n- HRV dropped to 42 ms at 72 bpm" });
     await sneakySvc.updateFromTurn({ projectId: "alpha", userText: "hello", assistantText: "world" });
@@ -390,8 +396,13 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     let tReadyId = 0;
     await root.commit(async (tx) => {
       const s = await tx.doc(KuloStateDoc);
+      (await tx.doc(KuloProjectsDoc)).projects["proj-1"] = {
+        id: "proj-1", name: "Test", notes: "", workspaceDir: dir, directoryId: "dir", deviceId: "local",
+        grantRevision: 1, revision: 1, createdAt: 1, updatedAt: 1,
+      };
       const mkSeed = (id: string, facts: NonNullable<WorkerReportRecord["proposedFacts"]>) => makeTicket({
         id, status: "queued", workspaceDir: dir, workerConversationId: Number(root.id), originConversationId: Number(root.id),
+        projectRevision: 1, grantRevision: 1, directoryId: "dir",
         externalExecution: {
           binding: { kind: "codex", envId: "local", verifiedAt: 1 },
           explicitReadyReport: { state: "ready", summary: "ok", proposedFacts: facts, at: 1, runEpoch: 1, version: 1 },

@@ -278,7 +278,7 @@ describe("Worker Staged Writes & Lifecycle", () => {
       toolTurn("kulo_dispatch", { command_id, title, goal: title, scope, role: "coder", project_id: projectId, ...x });
 
     const fx = await createHubFixture({
-      enableLocalEnv: true, config: { inlineDispatchWaitMs: 12_000, maxConcurrentWorkers: 4, roles: mkExtRoles() },
+      http: true, enableLocalEnv: true, config: { inlineDispatchWaitMs: 12_000, maxConcurrentWorkers: 4, roles: mkExtRoles() },
       orchestrator: (req: TranscriptContext) => {
         oTurn += 1;
         const names = collectContextTools(req);
@@ -351,7 +351,7 @@ describe("Worker Staged Writes & Lifecycle", () => {
         });
         x.setStagedDiff({
           hasChanges: true, added: ["helper.ts"], modified: ["index.ts"], deleted: [], conflictFiles: [],
-          unifiedPreview: "+v=2;\n+h=1;\n", truncated: false,
+          unifiedPreview: "+v=2;\n+h=1;\n", truncated: false, digest: "b".repeat(64),
         }, sDir1);
         await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "Updated" });
         x.finish("completed");
@@ -390,7 +390,21 @@ describe("Worker Staged Writes & Lifecycle", () => {
     await rej(fx.hub.projects.patch(projectId, { workspaceDir: pDir, expectedRevision: project.revision }, ctx), { code: "project_tasks_running" });
     await rej(fx.hub.projects.remove(projectId, {}, ctx), { code: "project_tasks_running" });
 
-    ok((await fx.hub.applyStagedChanges({ commandId: "ap-t1", ticketId: firstId }, ctx)).cleanedUp);
+    const expectedRunEpoch = (await snapState(fx.hub)).tickets[firstId]!.runEpoch;
+    const auth = { headers: { Origin: fx.server!.url } }, url = "/api/tickets/" + firstId + "/staged-";
+    const inspected = await fx.api!.post<typeof diff>(url + "diff", { expectedRunEpoch }, auth);
+    eq(inspected.status, 200);
+    eq(inspected.headers.get("cache-control"), "no-store");
+    expect(inspected.data.digest).toMatch(/^[a-f0-9]{64}$/);
+    const approval = { expectedRunEpoch, expectedDigest: inspected.data.digest, confirm: true };
+    const apply = (changes = {}) => fx.api!.post<{ cleanedUp: boolean }>(url + "apply", { ...approval, ...changes }, auth);
+    eq((await fx.api!.post(url + "apply", approval, { headers: { Origin: "https://other.invalid" } })).status, 403);
+    eq((await apply({ expectedRunEpoch: expectedRunEpoch + 1 })).status, 409);
+    eq((await apply({ expectedDigest: "a".repeat(64) })).status, 409);
+    eq((await apply({ confirm: false })).status, 400);
+    eq((await apply({ allowConflicts: true })).status, 400);
+    expect(rd(pDir, "index.ts")).not.toBe("v=2;\n");
+    ok((await apply()).data.cleanedUp);
     eq([rd(pDir, "index.ts"), rd(pDir, "helper.ts")], ["v=2;\n", "h=1;\n"]);
 
     await waitReady(fx.hub, secondId);
@@ -1184,9 +1198,30 @@ describe("Worker Artifacts Review Gate & Deliverables", () => {
     no(scPath.startsWith(proj.workspaceDir));
     await f.expectPriv(tSc.id, (await f.staged(tkSc.id))[0]!);
 
-    await f.hub.projects.patch(proj.id, { workspaceDir: rDir, expectedRevision: proj.revision });
     const rSpy = vi.spyOn(f.hub.envManager, "createWorkerExecutionEnv");
     eq([(await f.inspPub(tP.id, artHtml)).assetId, rSpy.mock.calls.length], [pAsset!.id, 0]);
+    eq((await f.read(pAsset!)).status, 200);
+    const stale = (await f.staged(tkSt.id))[0]!;
+    await f.hub.projects.patch(proj.id, { workspaceDir: rDir, expectedRevision: proj.revision });
+    const reads = vi.spyOn(f.hub.uploads, "readUploadBytes");
+    eq((await f.read(pAsset!)).status, 403);
+    const denied: boolean[] = [];
+    f.routerSteps([
+      () => wInsp({ asset_id: stale.id }),
+      (req) => {
+        denied.push(toolData(req, "kulo_inspect_asset", true).raw.isError === true);
+        return wPub({ asset_id: stale.id });
+      },
+      (req) => {
+        denied.push(toolData(req, "kulo_publish_asset", true).raw.isError === true);
+        return textTurn("done");
+      },
+    ]);
+    await sendAndWait(f.hub, "review", { topicId: tSt.id });
+    eq(denied, [true, true]);
+    await f.expectPriv(tSt.id, stale);
+    expect(reads).not.toHaveBeenCalled();
+    reads.mockRestore();
     await f.expectPubFail(tSt.id, { ticket_id: tkSt.id, path: "stale.html" }, "old", "授权已变化");
 
     let inspF = false;
@@ -1399,6 +1434,10 @@ describe("Worker Artifacts Review Gate & Deliverables", () => {
 
     const att = fx.hub.uploads.saveUpload({ name: "发.html", mimeType: "text/html", bytes: Buffer.from("<!doctype html>") });
     await edit((s) => void (s.tickets["T-1"]!.latestReport!.attachments = [att]));
+    await rej(fx.hub.listTicketDeliverables("T-1"), { status: 403, code: "task_deliverable_scope_changed" });
+    await seedKuloTicket(fx.hub, "rem", "T-1", {
+      status: "ready", workspaceDir: ws, workerConversationId: 900, latestReport: { state: "ready", summary: "text", at: 3, attachments: [att] },
+    });
     mo((await fx.hub.listTicketDeliverables("T-1")).files, [{ id: att.id, url: att.url, name: att.name, previewable: true }]);
     expect(crEnv).not.toHaveBeenCalled();
   });

@@ -15,7 +15,8 @@ import {
   mainBrainPostureForKind, normalizeExternalContextUsage, resolveExternalModelEffortPolicy, validateCustomAcpArgs,
   type AgentCapabilityHints, type ExecutionTrustMode, type ExternalAgentBinding, type ExternalAgentCapabilities,
   type ExternalAgentContextUsage, type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentModelInfo,
-  type ExternalAgentQuotaProbeResult, type ExternalWorkspaceMode, type MainBrainPosture,
+  type ExternalAgentQuotaProbeResult, type ExternalModelRequirement, type ExternalWorkspaceMode, type MainBrainPosture,
+  type ExternalAgentAnswer, type ExternalAgentClarification,
 } from "@kulo/protocol";
 import {
   ACP_FLAVORS, acpReadableSkillSubdirs, extractModelsFromAcpInitialize, extractModelsFromAcpModelState,
@@ -23,8 +24,10 @@ import {
 } from "./external-agent-acp.js";
 import { filterNativeAgentEnvironment, type NativeAgentEnvOptions } from "./external-agent-env.js";
 import { resolveCrossPlatformSpawn } from "./platform-process.js";
+import { buildAcpCapabilityHints, type DriverEvidence } from "./external-agent-evidence.js";
+export { buildAcpCapabilityHints };
 import { buildAcpPromptBlocks, prependKuloInstructions } from "./external-agent-validation.js";
-import type { InstructionDeltaTracker } from "./main-brain-turn-context.js";
+import { buildThreePlaneTurnPrompt, isAcpCompactionNotification, type InstructionDeltaTracker, type ThreePlaneTurnPromptOptions } from "./main-brain-turn-context.js";
 import {
   augmentedNativePath, isValidAbsolutePathSegment, KULO_CORE_STATE_SENSITIVE_NAMES,
   parseLoginShellPathOutput, primeLoginShellPath, resolveLoginShellPath, stripBlockedEnv,
@@ -43,6 +46,8 @@ export interface ExternalDriverContext {
   overlapsProtected?: (p: string) => boolean; readOnly: boolean; prompt: string;
   developerInstructions?: string; attachments?: ExternalAgentInputAttachment[];
   modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string;
+  modelRequirement?: ExternalModelRequirement; accountRefDir?: string;
+  connectionCheck?: boolean;
   runEpoch?: number; timeoutMs: number;
   servers: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>;
   pipe: ExternalAgentPipeFactory;
@@ -50,10 +55,13 @@ export interface ExternalDriverContext {
   activity?(label?: string): void; quota?(snapshot: ExternalAgentQuotaProbeResult): void;
   contextUsage?(u: ExternalAgentContextUsage, s: { envId: string; sessionId: string; runEpoch: number }): void;
   sessionMode?(mode: string, s: { envId: string; sessionId: string; runEpoch: number }): void;
-  session(id: string): void; submitted(): void;
+  observe?(evidence: DriverEvidence): void;
+  session(id: string): void; submitted(confirmedModelId?: string): void;
+  clarification?(request: ExternalAgentClarification): Promise<ExternalAgentAnswer[] | undefined>;
   complete(state: "completed" | "failed" | "cancelled" | "uncertain", error?: string): void;
   permission(id: string, title: string, choices: Array<{ id: string; label: string; kind?: string }>, toolName?: string, detail?: AcpPermissionDetail): Promise<string>;
   controlRoot?: string; projectId?: string; trustMode?: ExecutionTrustMode; blockedEnvNames?: Iterable<string>;
+  assertWorkspace?: (target?: string) => void;
   registerCleanup?: (cleanup: () => Promise<boolean>) => void;
   noLocalClient?: boolean; requireHttpMcp?: boolean; extraArgs?: string[]; systemPromptMetaAppend?: string;
   onAvailableCommands?: (names: string[]) => void; waitForAvailableCommandsMs?: number;
@@ -61,6 +69,8 @@ export interface ExternalDriverContext {
   warmIsolationKey?: string; warmEnv?: Record<string, string>; warmPipeFactory?: ExternalAgentPipeFactory;
   /** Re-deliver changed instruction sections on resumed turns when the agent ignores `systemPrompt`. */
   instructionTracker?: InstructionDeltaTracker;
+  threePlaneTurn?: ThreePlaneTurnPromptOptions;
+  compacted?: () => void;
 }
 /** Structured ACP `toolCall` fields forwarded with a permission request (all optional, untrusted). */
 export interface AcpPermissionDetail { toolKind?: string; locations?: string[]; rawInput?: unknown }
@@ -263,6 +273,7 @@ export async function attachDriverPipe(
   ctx: ExternalDriverContext, args: string[], readOnly: boolean, rpc: ExternalAgentRpc,
   onStderrText?: (text: string) => void,
 ): Promise<ExternalAgentPipe> {
+  ctx.assertWorkspace?.();
   const pipe = await ctx.pipe({
     executable: ctx.executable, args, cwd: ctx.cwd, env: ctx.warmEnv ?? {}, isolated: false, readOnly,
     runtimePaths: externalRuntimePaths(ctx.executable),
@@ -329,6 +340,7 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
   const checkedPath = (raw: unknown, write: boolean): string => {
     chk(typeof raw === "string" && path.isAbsolute(raw), "ACP file path must be absolute");
     const t = resolveAcpPath(raw as string);
+    ctx.assertWorkspace?.(t);
     chk(!(isProtectedAcpPath(t, write, ctx.binding.kind, ctx.trustMode) || ctx.overlapsProtected?.(t)), "ACP file access denied for protected path");
     return t;
   };
@@ -348,6 +360,7 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
         if (ctx.readOnly || ctx.workspaceMode === "read_only") chk(inNotes, "Read-only task cannot write outside scratch notes");
         else if (ctx.workspaceMode === "staged") chk(inDir(target, ctx.cwd) || inNotes, "Staged task cannot write outside staged workspace");
         await fs.promises.mkdir(path.dirname(target), { recursive: true });
+        ctx.assertWorkspace?.(target);
         await fs.promises.writeFile(target, p.content as string, "utf8");
         return {};
       }
@@ -362,9 +375,11 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
         }
         const limit = p.outputByteLimit === undefined ? 1024 * 1024 : Number(p.outputByteLimit);
         chk(Number.isSafeInteger(limit) && limit >= 0, "Invalid ACP output byte limit");
+        const cwd = typeof p.cwd === "string" ? (ctx.assertWorkspace ? resolveAcpPath(p.cwd) : p.cwd) : ctx.cwd;
+        ctx.assertWorkspace?.(cwd);
         const managed = managedNativeProcess({
           executable: p.command as string, args: (p.args ?? []) as string[],
-          cwd: typeof p.cwd === "string" ? p.cwd : ctx.cwd, env, controlRoot: ctx.controlRoot!, projectId: ctx.projectId,
+          cwd, env, controlRoot: ctx.controlRoot!, projectId: ctx.projectId,
         });
         const term: Term = { ...managed, output: Buffer.alloc(0), limit, truncated: false, exited: Promise.resolve({ exitCode: null, signal: null }) };
         const append = (d: Buffer) => {
@@ -385,6 +400,7 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
         return { terminalId };
       }
       if (method === "terminal/output") {
+        ctx.assertWorkspace?.();
         const t = getTerm(p);
         return { output: t.output.toString("utf8"), truncated: t.truncated, ...(t.status ? { exitStatus: t.status } : {}) };
       }
@@ -461,19 +477,6 @@ function extractXaiComplete(method: string, params: RpcValue) {
   return {
     sessionId: sid, promptId: asStr(src.promptId) || asStr(src.requestId) || undefined,
     stopReason: asStr(src.stopReason) || "end_turn", error: asStr(asObj(src.error).message) || (typeof src.error === "string" ? src.error : undefined),
-  };
-}
-
-export function buildAcpCapabilityHints(
-  kind: Kind, caps: RpcValue, postureOverride?: MainBrainPosture,
-): AgentCapabilityHints {
-  const flavor = getAcpFlavor(kind);
-  const hints = flavor?.capabilityHints;
-  return {
-    nativeWebSearch: hints?.nativeWebSearch ?? false,
-    imageInput: Boolean(asObj(caps.promptCapabilities).image),
-    nativeBrowser: hints?.nativeBrowser ?? false,
-    posture: hints?.posture ?? postureOverride ?? mainBrainPostureForKind(kind),
   };
 }
 
@@ -569,6 +572,7 @@ export async function connectAcp(
     }
     if (method !== "session/update") return;
     const u = asObj(params.update), kind = asStr(u.sessionUpdate), nSid = asStr(params.sessionId);
+    if (isAcpCompactionNotification(kind, u, submitted) && (!sessionId || nSid === sessionId)) ctx.compacted?.();
     if (kind === "usage_update") {
       const used = firstNum(u.used, u.usedTokens, u.contextTokens, u.tokens);
       if (used !== undefined) {
@@ -646,11 +650,13 @@ export async function connectAcp(
 
   const sendPrompt = (promptText: string, attachments?: readonly ExternalAgentInputAttachment[]): boolean => {
     if (closed || settled || cancelReq || !submitted || !sessionId) return false;
+    ctx.assertWorkspace?.();
     const gen = ++activeGen;
     const prompt = buildAcpPromptBlocks({
       promptText, supportsImage, attachments, expectedInputsDir: ctx.inputsDir,
       overlapsProtected: ctx.overlapsProtected, onSkip: (r) => ctx.event("state", r),
     });
+    if (prompt.some((p) => p.type === "image")) ctx.observe?.({ sentImages: true });
     const params: RpcValue = { sessionId, prompt };
     if (flavor?.xaiPromptCompletionFallback) {
       activePromptId = `kulo-xai-prompt-${randomUUID()}`;
@@ -748,6 +754,7 @@ export async function connectAcp(
     let session: RpcValue;
     if (lease) await lease.beginHandshake(sessionId);
     try {
+      ctx.assertWorkspace?.();
       if (sessionId) {
         const canResume = Boolean(sessCaps.resume);
         if (!caps.loadSession && !canResume) throw new Error("Agent does not support native session resume");
@@ -783,7 +790,7 @@ export async function connectAcp(
       await waitUntil(waiters, flavor!.modelAdvertisementGraceMs!, () => { mergeCfg(); parsed = modelsFromConfig(session); return parsed.models.length > 0; });
     }
     let models = parsed.models.length ? parsed.models : initModels.models, curModel = parsed.currentModelId ?? initModels.currentModelId;
-    let effortModelIds = parsed.effortModelIds;
+    let effortModelIds = parsed.effortModelIds, observed = parsed.currentModelId;
     const { configId, thoughtConfigId } = parsed;
     const useSetModel = flavor?.preferSetSessionModel || (!configId && (ctx.modelId || (ctx.thinkingLevel && !thoughtConfigId)));
     if (ctx.modelId && ((useSetModel ? models.length > 0 : true) && (!models.some((m) => m.id === ctx.modelId) || (!useSetModel && !configId)))) {
@@ -795,6 +802,7 @@ export async function connectAcp(
       const variantId = effModel && effThink ? effortModelIds?.[effModel]?.[effThink.toLowerCase()] : undefined;
       const needsModelSwitch = Boolean(ctx.modelId && (!curModel || ctx.modelId !== curModel));
       if ((needsModelSwitch || Boolean(effThink)) && effModel) {
+        observed = undefined;
         await rpc.call("session/set_model", {
           sessionId, modelId: variantId ?? effModel,
           ...(effThink && !variantId ? { _meta: { reasoningEffort: effThink } } : {}),
@@ -804,10 +812,12 @@ export async function connectAcp(
       }
     } else {
       if (ctx.modelId && configId) {
+        observed = undefined;
         const upd = await rpc.call("session/set_config_option", { sessionId, configId, value: ctx.modelId });
         if (Array.isArray(upd.configOptions)) {
           session = { ...session, configOptions: upd.configOptions };
           const ref = modelsFromConfig(session, { hadThoughtConfig: Boolean(thoughtConfigId) });
+          observed = modelsFromConfig({ configOptions: upd.configOptions }).currentModelId;
           if (ref.models.length) models = ref.models; if (ref.currentModelId) curModel = ref.currentModelId;
           if (ref.currentModeId) emitMode(ref.currentModeId, sessionId);
           if (ref.effortModelIds) effortModelIds = ref.effortModelIds;
@@ -822,6 +832,7 @@ export async function connectAcp(
           const baseModel = ctx.modelId || curModel || models.find((m) => m.isDefault)?.id;
           const variantId = baseModel ? effortModelIds?.[baseModel]?.[effThink.toLowerCase()] : undefined;
           if (variantId) {
+            observed = undefined;
             await rpc.call("session/set_model", { sessionId, modelId: variantId });
           } else if (baseModel && !thoughtConfigId && !opt && !flavor?.ignoresSetModelReasoningEffort) {
             try {
@@ -841,6 +852,7 @@ export async function connectAcp(
 
     if (!probe) {
       submitted = true;
+      ctx.observe?.({ modelId: observed, version: asObj(init.agentInfo).version });
       ctx.submitted();
       settleFn = (reason: string, err?: string) => {
         if (settled) return;
@@ -860,7 +872,9 @@ export async function connectAcp(
       };
       let promptText = ctx.prompt;
       let instrPlan: { commit(): void } | undefined;
-      if (!sessCaps.systemPrompt) {
+      if (ctx.threePlaneTurn) {
+        promptText = buildThreePlaneTurnPrompt({ ...ctx.threePlaneTurn, reanchor: ctx.threePlaneTurn.reanchor || !isResuming, nativeSystemDelivered: ctx.threePlaneTurn.nativeSystemDelivered || Boolean(sessCaps.systemPrompt), prompt: ctx.prompt });
+      } else if (!sessCaps.systemPrompt) {
         if (ctx.instructionTracker && sessionId) {
           const plan = ctx.instructionTracker.plan({
             sessionId, resuming: isResuming, instructions: ctx.developerInstructions, prompt: ctx.prompt,

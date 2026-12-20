@@ -6,6 +6,7 @@ import type {
 import { defaultProtocolAdapterForModel, defaultVoicesForAdapter, inferModelPurpose, isConversationModel } from "@kulo/protocol";
 import type { KuloIconName } from "../../kulo-icons";
 import { getLanguage, translate, type KuloLanguage } from "../../kulo-i18n";
+import { distinctLabels } from "./option-labels";
 
 /** A delayed HTTP acknowledgement must not replace a newer settings broadcast. */
 export function acceptSettingsSnapshot(current: KuloSettingsView | null, next: KuloSettingsView): KuloSettingsView {
@@ -236,19 +237,22 @@ export function buildConfiguredModelsForPurpose(
     })),
   ];
   const options: ConfiguredPurposeModelOption[] = [];
+  const providerLabels = distinctLabels(sources, s => s.providerName, s => s.providerId);
   for (const src of sources) {
     const seen = new Set<string>();
-    for (const cm of src.models) {
+    const matching = src.models.filter(cm => cm.id?.trim() && inferModelPurpose(cm) === purpose);
+    const names = distinctLabels(matching, cm => cm.name || cm.id, cm => cm.id.trim());
+    for (const cm of matching) {
       const cleanId = cm.id?.trim();
-      if (!cleanId || seen.has(cleanId) || inferModelPurpose(cm) !== purpose) continue;
+      if (!cleanId || seen.has(cleanId)) continue;
       seen.add(cleanId);
       const protocolAdapter = cm.protocolAdapter ?? defaultProtocolAdapterForModel(purpose, cleanId, src.api, src.preset);
       const modelName = cm.name?.trim() || cleanId;
       options.push({
         selectionKey: `${src.providerId}::${cleanId}`, providerId: src.providerId, providerName: src.providerName,
-        modelId: cleanId, modelName, label: `${modelName} · ${src.providerName}`, api: src.api, baseUrl: src.baseUrl,
+        modelId: cleanId, modelName, label: `${names.get(cleanId)} · ${providerLabels.get(src.providerId)}`, api: src.api, baseUrl: src.baseUrl,
         ...(src.preset ? { preset: src.preset } : {}), ...(protocolAdapter ? { protocolAdapter } : {}),
-        voices: cm.voices?.length ? [...cm.voices] : defaultVoicesForAdapter(protocolAdapter), authenticated: src.authenticated,
+        voices: cm.voices?.length ? [...cm.voices] : defaultVoicesForAdapter(protocolAdapter, cleanId), authenticated: src.authenticated,
       });
     }
   }
@@ -299,7 +303,8 @@ export function buildProviderModelGroups(
     if (cat) pushSub(cat, sub.label);
   }
   for (const p of providers) if (p.builtin && !p.isGateway) pushSub(p, p.name);
-  return groups;
+  const labels = distinctLabels(groups, g => g.label, g => g.providerId);
+  return groups.map(g => ({ ...g, label: labels.get(g.providerId)! }));
 }
 
 const OAUTH_PROGRESS_RULES: ReadonlyArray<readonly [RegExp, string, string]> = [

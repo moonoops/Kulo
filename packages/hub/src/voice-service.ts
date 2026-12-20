@@ -11,6 +11,7 @@ import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { transcribeCloudAudio } from "./voice-asr.js";
+import { supportsLiveVideo } from "./voice-webrtc.js";
 import {
   MAX_VOICE_TTS_RAW_TEXT, MAX_VOICE_TTS_TEXT, VOICE_TTS_ORIGINS, cloneDoc, parseVoiceToken,
   prepareSpeechText, synthesizeVoice, type VoiceSynthesisOutput,
@@ -24,7 +25,7 @@ const DEF_CALL = { enabled: false, modelId: "", voice: "", status: "unverified" 
 
 interface StoredCred { credentialRef?: string; credentialOrigin?: string }
 type StoredTts = Omit<VoiceSnapshot["tts"], "hasCredential"> & StoredCred;
-type StoredCall = Omit<VoiceSnapshot["call"], "hasCredential"> & StoredCred;
+type StoredCall = Omit<VoiceSnapshot["call"], "hasCredential" | "webrtc"> & StoredCred;
 export interface KuloVoiceState {
   revision: number; defaultsMigratedV2?: boolean; asrEnabled: boolean;
   asrSource?: VoiceAsrSource; asrProviderId?: string; asrModelId?: string;
@@ -195,7 +196,10 @@ export class KuloVoiceService {
         ...(this.#asrErr && cur.status !== "preparing" && cur.status !== "ready" ? { status: "error" as const, error: this.#asrErr } : {}),
       };
     }
-    return { revision: st.revision, asr, tts: { ...tts, hasCredential: ttsKey }, call: { ...call, hasCredential: callKey } };
+    return {
+      revision: st.revision, asr, tts: { ...tts, hasCredential: ttsKey },
+      call: { ...call, hasCredential: callKey, ...(supportsLiveVideo(call) ? { webrtc: true } : {}) },
+    };
   }
 
   async #parseEp<P extends string>(

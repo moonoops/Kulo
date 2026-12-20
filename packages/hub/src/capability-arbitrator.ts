@@ -121,5 +121,9 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
   if (isMain || input.promptCapabilities?.image === false) enable("kulo_present");
   else suppress("kulo_present", "worker_with_vision");
 
+  if (input.httpMcp === false) {
+    for (const tool of enabled) suppress(tool, "http_mcp_unavailable");
+    return { enabledMcpTools: [], suppressedReasons };
+  }
   return { enabledMcpTools: enabled, suppressedReasons };
 }

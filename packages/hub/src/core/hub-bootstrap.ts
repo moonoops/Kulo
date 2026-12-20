@@ -1,3 +1,7 @@
+import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "../cluster-sync-extras.js";
+import { quarantineReplicaMemory } from "../native-memory-scope.js";
+import { MainBrainStateDoc } from "../main-brain-state.js";
+import { legacyAssistant } from "../topic-assistant.js";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,7 +31,7 @@ import { withNativeToolsModels } from "../model-native-tools.js";
 import { KULO_GATEWAY_PROVIDER_ID, KULO_PROVIDER_ID, probeOpenAICompatibleGateway, withThinkingLevelModels } from "../models.js";
 import { selectOrchestratorDefaultEnv } from "../env-routing-policy.js";
 import { lazyProjectEnvironment } from "../projects.js";
-import { ProjectError, type KuloProjects } from "../projects.js";
+import { assertProjectDataPolicy, KuloProjectsDoc, ProjectError, type KuloProjects } from "../projects.js";
 import { API_KEY_ORIGIN_ENV, KuloProviderManager } from "../providers.js";
 import * as RG from "../restart-gate.js";
 import { ORCHESTRATOR_MAX_TURNS } from "../run-health-policy.js";
@@ -168,16 +172,21 @@ export function createConfigServices(d: {
 
   const agentConfiguration = new KuloAgentConfiguration({
     harness, settings, envs: () => em.listEnvs(), redact,
+    connectedAccount: (id) => rt._rt.settingsStore.get().externalClients?.[id]?.accountRef,
     projects: async () => (await d.projects.list(BG)).map((pr) => ({ id: pr.id, name: pr.name, envId: pr.deviceId })),
     request: (id, req) => em.requestExternalAgent(id, req),
-    verifyRoundtrip: (draft, nonce) => d.getExternalClientAdmin().verifyRoundtrip(draft, nonce),
+    verifyRoundtrip: (draft, nonce, guard) => d.getExternalClientAdmin().verifyRoundtrip(draft, nonce, guard),
     saveRole: ({ role, models: roleModels, expectedRevision, operationKey, fingerprint, commit }) =>
       commitAgentOp("commits", operationKey, fingerprint, commit, "此保存标识已用于其他智能体配置。", (doc) => {
         const cid = role.externalClientId, oldCid = extClientIdOf(doc.roles[role.id]);
         const nextRoles = { ...cloneDurable(doc.roles), [role.id]: role };
         const removeIds = oldCid && oldCid !== cid && !hasRoleWithClient(nextRoles, oldCid) ? [oldCid] : undefined;
+        const client = cid && role.external?.kind === "codex" ? compact({
+          ...role.external, id: cid, accountRef: commit.accountRef, models: roleModels ?? [], updatedAt: Date.now(),
+        }) : undefined;
         Settings.applySettingsBlockUpdate(doc, "roles", expectedRevision, nextRoles, compact({
           externalAgents: true, clientModels: cid && roleModels ? { [cid]: roleModels } : undefined, removeClientIds: removeIds,
+          upsertClients: client ? { [client.id]: client } : undefined,
         }));
       }),
     saveClient: ({ client, expectedRevision, operationKey, fingerprint, commit }) =>
@@ -575,6 +584,10 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       },
     }, ctx);
     closePartialStorage = () => harness.close(BG);
+    // A future or restored database may require guarantees this Hub cannot offer.
+    // Stop before resuming jobs, creating a replica or exposing an older client to private data.
+    const projects = await harness.snapshot(KuloProjectsDoc, ctx);
+    for (const p of Object.values(projects?.projects ?? {})) assertProjectDataPolicy(p.dataPolicy);
 
     const hasGwCred = Boolean(await credStore.read(KULO_GATEWAY_PROVIDER_ID)), failover = hasFailoverTrustGuard(config.stateDir);
     const hydrated = await harness.commit(async (tx) => {
@@ -586,6 +599,15 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       }
       assertMemoryIdentitySeparation(doc.memory, config, em);
       S.ensureDefaultRootTopic(stateDoc, doc.presentation.agentName);
+      const bindings = await tx.doc(MainBrainStateDoc);
+      for (const [cid, binding] of Object.entries(bindings.sessions ?? {})) {
+        const topic = stateDoc.topics?.[stateDoc.conversationToTopic?.[cid] ?? ""];
+        if (!topic || topic.assistant || topic.deletedAt || topic.conversationId !== Number(cid)) continue;
+        const prior = legacyAssistant(binding, doc);
+        if (prior) topic.assistant = cloneDurable(prior);
+      }
+      const paused = await quarantineReplicaMemory(tx, fs.existsSync(path.join(config.stateDir, BUILTIN_MEMORY_FAILOVER_PAUSE_FILE)));
+      ext.memoryRuntime.builtinMemory.setFailoverPaused(paused);
       return cloneDurable(doc) as Settings.KuloDurableSettings;
     }, ctx);
     if (failover) clearFailoverTrustGuard(config.stateDir);
@@ -602,8 +624,11 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     }
 
     const m = hydrated.model;
-    const orchAgent = resolveAgentModelAndThinking(models, providerId, m.defaultProvider, m.defaultModel, m.thinkingLevel, m);
-    const activeRootConvId = S.resolveActiveRootConversationId(await harness.snapshot(S.KuloStateDoc, ctx));
+    const rootState = await harness.snapshot(S.KuloStateDoc, ctx);
+    const chosen = rootState?.topics?.root?.assistant;
+    const apiModel = chosen && !chosen.mainBrain ? chosen : m;
+    const orchAgent = resolveAgentModelAndThinking(models, providerId, apiModel.defaultProvider, apiModel.defaultModel, apiModel.thinkingLevel, m);
+    const activeRootConvId = S.resolveActiveRootConversationId(rootState);
     const rootAgent = { ...orchAgent, extensions: composeOrchestratorExtensions(ext.orchestratorParts, { isRoot: true }), cwd: mainWorkspaceDir, maxTurns: ORCHESTRATOR_MAX_TURNS };
     const initRoot = await harness.root(ctx, activeRootConvId === Number(ROOT_CONVERSATION_ID) ? { agent: rootAgent } : undefined);
     const rootConversation = activeRootConvId === Number(ROOT_CONVERSATION_ID) ? initRoot : (await harness.conversation(activeRootConvId as ConversationId, ctx)) ?? initRoot;

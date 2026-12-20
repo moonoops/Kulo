@@ -22,6 +22,8 @@ import {
   isTicketUnfinished, resolveTicketExecutionScope, summarizeTopicPreview, type KuloDurableState, type MediaRelayJobSummary,
 } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
+import { ticketReviewScope } from "./ticket-review.js";
+import { assertMediaSourcePolicy, canUseUploadSource, snapshotUploadScope } from "./upload-access.js";
 import { ContentPublicationEntry, UiCardError, type ContentPublicationData, type KuloUiCards } from "./ui-cards.js";
 import type { KuloUploadStore } from "./uploads.js";
 
@@ -270,14 +272,15 @@ export class HubMediaDelivery {
   }
 
   async mediaSource(cid: number): Promise<MediaJobSource> {
-    const state = await this.#snap(KuloStateDoc);
+    const access = await snapshotUploadScope(this.#d.harness, BACKGROUND_CONTEXT);
+    assertMediaSourcePolicy(access, { conversationId: cid });
+    const { state, settings } = access;
     if (isOrchestratorConversation(cid as ConversationId, state)) {
       const topicId = state?.conversationToTopic?.[String(cid)] ?? "root";
       const topic = state?.topics?.[topicId];
       if (!topic || topic.deletedAt) throw new Error("会话已删除。");
       return compact({ conversationId: cid, topicId, projectId: topic.projectId ?? undefined });
     }
-    const settings = await this.#snap(SettingsAssistantDoc);
     if (isActiveSettingsConversation(cid, settings)) return { conversationId: cid, topicId: settingsTopicId(cid) };
     const scope = resolveTicketExecutionScope(state, cid as ConversationId);
     if (!scope || scope.ticket.status !== "running") throw new Error("当前任务没有有效执行资格。");
@@ -286,7 +289,9 @@ export class HubMediaDelivery {
   }
 
   async validateMediaInput(assetId: string, src: MediaJobSource): Promise<void> {
-    const state = await this.#snap(KuloStateDoc);
+    const access = await snapshotUploadScope(this.#d.harness, BACKGROUND_CONTEXT);
+    assertMediaSourcePolicy(access, src);
+    const { state } = access;
     const scopes = new Set([`conversation:${src.conversationId}`]);
     if (src.ticketId) {
       const t = state?.tickets[src.ticketId];
@@ -294,17 +299,22 @@ export class HubMediaDelivery {
       scopes.add(`conversation:${t.workerConversationId}`);
       if (t.originConversationId !== undefined) scopes.add(`conversation:${t.originConversationId}`);
     }
-    if (this.#d.uploads.getUpload(assetId)?.record.internalOnly) throw new Error("内部溢出资产不可作为媒体参考素材。");
+    this.#d.uploads.getUpload(assetId, (r) => {
+      if (r.internalOnly) throw new Error("内部溢出资产不可作为媒体参考素材。");
+      if (canUseUploadSource(access, r) === false) throw new Error("无权使用此参考素材。");
+    });
     if (!this.#d.uploads.canReadUpload(assetId, `agent:${src.conversationId}`, (s) => scopes.has(s))) throw new Error("无权使用此参考素材。");
   }
 
   async validateMediaSource(src: MediaJobSource, job?: MediaJob): Promise<void> {
+    const access = await snapshotUploadScope(this.#d.harness, BACKGROUND_CONTEXT);
+    assertMediaSourcePolicy(access, src);
     if (src.setupClientId) {
       imageSetupIdentifier(src.setupClientId, "窗口标识");
       if (src.topicId !== "root" || src.ticketId) throw new Error("图像测试来源无效。");
       return;
     }
-    const [state, settings] = await this.#snapPair();
+    const { state, settings } = access;
     const originCid = activeOriginCid(state, settings, src.topicId);
     if (originCid === undefined) throw new Error("生成来源会话已删除。");
     if (!src.ticketId) {
@@ -389,7 +399,9 @@ export class HubMediaDelivery {
   async onMediaCompleted(job: MediaJob): Promise<void> {
     const { uploads, uiCards, mediaJobs } = this.#d;
     if (job.source.setupClientId) return mediaJobs().markDelivered(job.id);
-    const [state, settingsDoc] = await this.#snapPair();
+    const access = await snapshotUploadScope(this.#d.harness, BACKGROUND_CONTEXT);
+    assertMediaSourcePolicy(access, job.source);
+    const { state, settings: settingsDoc } = access;
     const { settingsCid, ticket, targetCid } = resolveTarget(state, settingsDoc, job.source);
     if (targetCid === undefined) return mediaJobs().markDelivered(job.id);
     const isMainDirect = !ticket && settingsCid === null;
@@ -399,6 +411,7 @@ export class HubMediaDelivery {
         await this.stageWorkerArtifact(asset, job.source, `media-result:${job.id}:${asset.id}`);
         continue;
       }
+      await this.validateMediaInput(asset.id, job.source);
       uploads.bindAttachments([asset], `conversation:${targetCid}`, `agent:${job.source.conversationId}`, (s) => s === `conversation:${job.source.conversationId}`);
       const pubSrc = { conversationId: targetCid, callId: `media-result:${job.id}:${asset.id}`, topicId: job.source.topicId };
       if (!(await uiCards.hasPublishedOperation(pubSrc))) {
@@ -568,7 +581,12 @@ export class HubMediaDelivery {
       { conversationId: ticket!.workerConversationId, callId, ticketId: ticket!.id, topicId: src.topicId },
       async () => asset,
       async (tx, staged) => {
-        const [state, settingsDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(SettingsAssistantDoc)]);
+        const access = await ticketReviewScope(tx);
+        assertMediaSourcePolicy(access, src);
+        this.#d.uploads.getUpload(staged.id, (r) => {
+          if (canUseUploadSource(access, r) === false) throw new UiCardError("content_scope_denied", "无权使用这份附件。", 403);
+        });
+        const state = await tx.doc(KuloStateDoc), settingsDoc = access.settings;
         const cur = state.tickets[ticket!.id];
         if (!checkTicket(cur, state, settingsDoc, ticket)) throw new UiCardError("content_scope_denied", "产物所属任务已变更。", 403);
         const canRead = (s: string) => s === `conversation:${src.conversationId}`;

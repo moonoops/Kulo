@@ -11,6 +11,7 @@ import { FormField } from "../../components/ui-primitives";
 import { kuloRest as api } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { generateClientId as genId, useKeyedAction as useAct } from "../../lib/async-hooks";
+import { distinctLabels } from "./option-labels";
 import { ActionCard } from "./model-selection-fields";
 import { actionBtn as btn, checkItem, Note, toggleSetItem } from "./settings-shared-utils";
 
@@ -79,7 +80,8 @@ function OwnedPicker({ workspace: ws, clientId: cid, connected, disabled = false
   }, [connected, cid, disabled, disc]);
 
   const term = q.trim().toLocaleLowerCase();
-  const list = (disc?.candidates ?? []).filter((c) => !term || `${c.name} ${c.modelId} ${c.providerName}`.toLocaleLowerCase().includes(term));
+  const providers = distinctLabels([...(disc?.candidates ?? []), ...(disc?.errors ?? [])], x => x.providerName, x => x.providerId);
+  const list = (disc?.candidates ?? []).filter((c) => !term || `${c.name} ${c.modelId} ${providers.get(c.providerId)}`.toLocaleLowerCase().includes(term));
   const ids = disc ? selectableImageCandidateIds(disc, sel) : [];
   const importSel = () => {
     if (!disc || !ids.length) return;
@@ -132,7 +134,7 @@ function OwnedPicker({ workspace: ws, clientId: cid, connected, disabled = false
                   <Checkbox.Control className="mt-1"><Checkbox.Indicator /></Checkbox.Control>
                   <span className="flex min-w-0 flex-col gap-1">
                     <span className="kulo-item-title break-words">{c.name}</span>
-                    <span className="kulo-item-description break-words">{[c.providerName, c.modelId, tag].filter(Boolean).join(" · ")}</span>
+                    <span className="kulo-item-description break-words">{[providers.get(c.providerId), c.modelId, tag].filter(Boolean).join(" · ")}</span>
                     {needCfg && c.configurationReason && <span className="text-xs text-muted">{redact(c.configurationReason)}</span>}
                   </span>
                 </Checkbox.Content>
@@ -146,7 +148,7 @@ function OwnedPicker({ workspace: ws, clientId: cid, connected, disabled = false
         })}
       </div>
       {checkItem({ variant: "primary", isSelected: autoUse, onChange: setAutoUse, isDisabled: blocked, children: t("允许 Kulo 按需调用所选模型", "Allow Kulo to use selected models as needed") })}
-      {disc?.errors.map((f) => <Note key={f.providerId} tone="warning">{f.providerName}：{redact(f.error)}</Note>)}
+      {disc?.errors.map((f) => <Note key={f.providerId} tone="warning">{providers.get(f.providerId)}：{redact(f.error)}</Note>)}
       {[...(act.error ? [act.error] : []), ...res.errs].map((m) => <Note key={m} tone="danger" alert>{m}</Note>)}
       {!!res.added && <Note>{t(`已添加 ${res.added} 个图像模型`, `Added ${res.added} image models`)}</Note>}
     </ActionCard>

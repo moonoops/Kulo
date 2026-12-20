@@ -1,12 +1,14 @@
+import { createHash } from "node:crypto";
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import { AssistantEntry, UserEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import {
   EXTERNAL_CLIENT_KIND_LABELS, externalClientDisplayName, isMainBrainProviderId, isVisionImageMime, redactSensitiveText,
   type ChatAttachment, type ChatReplyReference, type EnvNodeDescriptor,
-  type ExternalAgentBinding, type ExternalAgentKind, type ExternalAgentRun, type ExternalClientConnection, type LiveStreamState,
+  type ExternalAgentBinding, type ExternalAgentKind, type ExternalAgentRun, type ExternalClientConnection,
+  type LiveStreamState, type MainBrainInstructionDeliveryState,
 } from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
+import { isRealUserEntry, marksPrivateHealthTurn, privateEntryIds } from "./builtin-memory-entries.js";
 import { chatReceiptData, chatRoutingData, type ChatMessageSource } from "./chat-submissions.js";
 import { compact, isRecord } from "./core/validation.js";
 import { formatMainBrainMessageHeader } from "./prompts/main-brain-acp.js";
@@ -21,8 +23,8 @@ import {
 
 // --- Local-Managed Ambient Fallback (never calls paid cloud APIs) ---
 
-export type MainBrainErrorCategory = "quota_exhausted" | "offline" | "auth_expired" | "isolation_failed" | "runtime_error";
-export type MainBrainFailureReason = "main_brain_quota" | "main_brain_offline" | "main_brain_auth" | "main_brain_isolation" | "main_brain";
+export type MainBrainErrorCategory = "quota_exhausted" | "offline" | "auth_expired" | "credential_refresh_failed" | "isolation_failed" | "model_unavailable" | "runtime_error";
+export type MainBrainFailureReason = "main_brain_quota" | "main_brain_offline" | "main_brain_auth" | "main_brain_credential_refresh" | "main_brain_isolation" | "main_brain_model" | "main_brain";
 export interface MainBrainFallbackAlternatives {
   otherOnlineAntigravityDevices: string[]; otherOnlineSameKindDevices?: string[];
   otherExternalClients: string[]; apiProviderLabel?: string;
@@ -38,12 +40,15 @@ export interface MainBrainFallbackResult {
 
 const REASON_MAP: Record<MainBrainErrorCategory, MainBrainFailureReason> = {
   quota_exhausted: "main_brain_quota", offline: "main_brain_offline", auth_expired: "main_brain_auth",
-  isolation_failed: "main_brain_isolation", runtime_error: "main_brain",
+  credential_refresh_failed: "main_brain_credential_refresh", isolation_failed: "main_brain_isolation",
+  model_unavailable: "main_brain_model", runtime_error: "main_brain",
 };
 const ERROR_RULES: ReadonlyArray<readonly [MainBrainErrorCategory, readonly string[]]> = [
   ["isolation_failed", ["main_brain_isolation_failed", "isolation"]],
+  ["credential_refresh_failed", ["hermes_credential_refresh_failed", "desktop_config_unavailable", "google_refresh_transient"]],
   ["auth_expired", ["-32000", "unauthenticated", "not logged in", "not authenticated", "auth_required", "login", "oauth", "401"]],
   ["quota_exhausted", ["quota", "rate limit", "rate_limit", "resource_exhausted", "429", "exhausted", "限流", "配额"]],
+  ["model_unavailable", ["not advertised", "model_resolution_failed", "model_not_found", "model not found", "unknown model", "unsupported model", "未声明", "模型不可用"]],
   ["offline", ["no_online_antigravity", "offline", "not connected", "unavailable", "econnrefused", "离线", "未连接"]],
 ];
 
@@ -82,11 +87,23 @@ function fallbackCopy(category: MainBrainErrorCategory, clientKind?: ExternalAge
         authZh, authEn,
         `期间可${ZH_SW}`, ` You can also ${EN_SW}`,
       ];
+    case "credential_refresh_failed":
+      return [
+        `${zhBrand} 凭据刷新失败`, `${enBrand} credential refresh failed`,
+        `${zhBrand} 刷新当前模型供应商的登录授权失败或超时，${ZH_NO_API}`, `${enBrand} failed or timed out while refreshing credentials for the selected provider${EN_NO_API}`,
+        `请检查网络与代理规则后稍等 1 分钟重试，${ZH_SW}`, ` Check network/proxy rules and retry in a minute, ${EN_SW}`,
+      ];
     case "isolation_failed":
       return [
         `${zhBrand} 未通过隔离校验`, `${enBrand} isolation check failed`,
         `${zhBrand} 主脑未通过隔离校验，已中止启动。`, `${enBrand} startup blocked by safety isolation checks.`,
         `请检查配置，${ZH_SW}`, ` Check config, ${EN_SW}`, true,
+      ];
+    case "model_unavailable":
+      return [
+        `${zhBrand} 当前模型不可用`, `${enBrand} model unavailable`,
+        `${zhBrand} 未能识别当前选中的模型，${ZH_NO_API}`, `${enBrand} does not advertise the selected model${EN_NO_API}`,
+        `请刷新客户端模型列表，${ZH_SW}`, ` Refresh the client model list, ${EN_SW}`,
       ];
     default:
       return [
@@ -101,6 +118,17 @@ function classifyError(error: unknown): MainBrainErrorCategory {
   const code = isRecord(error) && typeof error.code === "string" ? error.code : "";
   const raw = `${code} ${error instanceof Error ? error.message : String(error ?? "")}`.toLowerCase();
   return ERROR_RULES.find(([, needles]) => needles.some((n) => raw.includes(n)))?.[0] ?? "runtime_error";
+}
+
+const NON_SESSION_MISSING_RE = /\b(?:model[_\s-]*not[_\s-]*found|model_resolution_failed|executable\b.*not\s+found|file\b.*not\s+found|directory\b.*not\s+found|command\b.*not\s+found|tool\b.*not\s+found|run\s+not\s+found)\b/i;
+const STALE_SESSION_RE = /\b(?:session[_\s-]*not[_\s-]*found|unknown[_\s-]*session|invalid[_\s-]*session|no[_\s-]*such[_\s-]*session|session\b[^\n]{0,40}\b(?:expired|missing|does not exist|not found)|does not support native session resume)\b/i;
+const BARE_NOT_FOUND_CODE_RE = /(?:^|[:\s(])not_found(?=$|[\s),.!])/;
+
+/** Returns true when a pre-submission session/resume error indicates the persisted session no longer exists. */
+export function isStaleMainBrainSessionError(error: unknown): boolean {
+  const raw = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
+  if (!raw || NON_SESSION_MISSING_RE.test(raw)) return false;
+  return STALE_SESSION_RE.test(raw) || BARE_NOT_FOUND_CODE_RE.test(raw);
 }
 const isEnLang = (lang?: string) => lang?.trim().toLowerCase().startsWith("en") ?? false;
 
@@ -127,6 +155,12 @@ export function fixedMainBrainFallbackMessage(
 
 export async function generateMainBrainFallback(input: MainBrainFallbackInput): Promise<MainBrainFallbackResult> {
   const category = classifyError(input.error), reason = REASON_MAP[category] ?? "main_brain";
+  if (input.clientKind === "codex" && input.error instanceof Error && input.error.message === "codex_dispatch_approval_required") {
+    const message = isEnLang(input.language)
+      ? "Codex requires approval to delegate this task. The current session cannot request it, so the task was not sent."
+      : "Codex 交办这项任务需要审批，当前会话无法申请审批。任务未发出。";
+    return { category, reason, message, usedLocalModel: false };
+  }
   const en = isEnLang(input.language), altSummary = summarizeAlts(input.alternatives, en, input.clientKind);
   const redact = (v: string) => redactSensitiveText(input.redact?.(v) ?? v), c = fallbackCopy(category, input.clientKind);
   const brand = brandLabel(input.clientKind, en);
@@ -153,7 +187,7 @@ export async function generateMainBrainFallback(input: MainBrainFallbackInput): 
 // --- Attachment Prompt Context & Inline Image Selection ---
 
 const MAX_IMG = 4, MAX_IMG_FILE = 3 * 1024 * 1024, MAX_IMG_TOTAL = 4 * 1024 * 1024;
-const MAX_ATT_CHARS = 36_000, DELTA_MAX_CHARS = 24_000, ATT_PREFIX = "<!--kulo-attachment-context-->";
+const MAX_ATT_CHARS = 36_000, DELTA_MAX_CHARS = 24_000, RESET_DELTA_MAX_CHARS = 8_000, RESET_DELTA_MAX_ENTRIES = 12, ATT_PREFIX = "<!--kulo-attachment-context-->";
 const TEXT_MIMES = new Set([
   "application/json", "application/ld+json", "application/xml", "application/javascript",
   "application/typescript", "application/x-ndjson", "application/yaml", "application/x-yaml", "application/toml", "image/svg+xml",
@@ -283,7 +317,7 @@ export function buildMainBrainAttachmentPromptContext(opts: {
 export interface MainBrainLiveOverlay {
   busy: boolean; responseId?: string; streamingText: string; streamingThinking: string;
   activeTools: Array<{ id: string; name: string; status: string }>;
-  queuedCount?: number; runFailure?: { reason?: MainBrainFailureReason; message: string; at: number };
+  queuedCount?: number; runFailure?: { reason?: MainBrainFailureReason; message: string; provider?: string; at: number };
 }
 
 export function mergeMainBrainLiveOverlay(base: LiveStreamState, overlay: MainBrainLiveOverlay | undefined): LiveStreamState {
@@ -297,7 +331,9 @@ export function mergeMainBrainLiveOverlay(base: LiveStreamState, overlay: MainBr
       ...overlay.activeTools.map((t) => { const name = normalizeToolActionName(t.name); return { callId: t.id, name, actionMeta: buildLiveToolActionMeta(name) }; }),
     ],
     queuedCount: Math.max(base.queuedCount, overlay.queuedCount ?? 0),
-    runFailure: overlay.runFailure ? { reason: overlay.runFailure.reason ?? "main_brain", detail: overlay.runFailure.message } : base.runFailure,
+    runFailure: overlay.runFailure
+      ? compact({ reason: overlay.runFailure.reason ?? "main_brain", detail: overlay.runFailure.message, provider: overlay.runFailure.provider })
+      : base.runFailure,
   }) as LiveStreamState;
 }
 
@@ -400,11 +436,13 @@ export const buildMainBrainAssistantMessage = (
 export function buildMainBrainDeltaContext(opts: {
   orderedEntries: readonly EntryRecord[]; excludeEntryIds: ReadonlySet<number>; queuedInputEntryIds: ReadonlySet<number>;
   resetSession: boolean; envs: readonly EnvNodeDescriptor[]; uploads?: MainBrainUploadReader; redact: (t: string) => string;
+  onReplay?: (entry: EntryRecord) => void; handover?: boolean;
 }): { deltaPrefix: string; fallbackInputEntryId?: number; highestReplayedEntryId?: number; hasPrivateHealth: boolean } {
   const { orderedEntries, excludeEntryIds: excl, queuedInputEntryIds: queued, resetSession, envs, uploads, redact } = opts;
   const minQ = queued.size ? Math.min(...queued) : undefined, maxEx = excl.size ? Math.max(...excl) : undefined;
   let fallbackInputEntryId: number | undefined, hasPrivateHealth = false;
-  const cands: Array<{ id: number; line: string; priv: boolean }> = [];
+  const cands: Array<{ entry: EntryRecord; id: number; line: string; priv: boolean }> = [];
+  const privateIds = opts.handover ? privateEntryIds(orderedEntries) : undefined;
 
   for (const entry of orderedEntries) {
     const id = Number(entry.id);
@@ -414,26 +452,95 @@ export function buildMainBrainDeltaContext(opts: {
     if (isUser && maxEx !== undefined && id > maxEx) continue;
     if (isUser) fallbackInputEntryId = id;
     const assistantProvider = AssistantEntry.is(entry) ? (entry.model?.[0] as { provider?: unknown } | undefined)?.provider : undefined;
-    if (!resetSession && isMainBrainProviderId(assistantProvider)) continue;
-    const ext = extractMainBrainEntryPlainText(entry, { uploads, redact });
+    if (opts.handover) {
+      if ((isUser ? !isRealUserEntry(entry) : !AssistantEntry.is(entry)) || privateIds?.has(id) || marksPrivateHealthTurn(entry)) continue;
+      if (KuloUserEntry.is(entry) && entry.data.text?.startsWith('{"type":"kulo.ui.action"')) continue;
+      if (isRecord(entry.data) && Array.isArray(entry.data.relayRequestIds)) continue;
+    } else if (!resetSession && isMainBrainProviderId(assistantProvider)) continue;
+    const voice = opts.handover && KuloUserEntry.is(entry) && Array.isArray(entry.data.attachments)
+      && entry.data.attachments.length && entry.data.attachments.every(a => isRecord(a) && a.kind === "audio");
+    const ext = extractMainBrainEntryPlainText(entry, { uploads: opts.handover && !voice ? undefined : uploads, redact });
     if (!ext) continue;
+    if (opts.handover && ext.isUser && !voice) {
+      if (!ext.retryPromptText) continue;
+      ext.text = ext.retryPromptText;
+    }
     const head = ext.isUser ? formatMainBrainMessageHeader({ receivedAt: ext.createdAt, source: ext.source, envs, redact, fallbackToNow: false }) : "";
-    cands.push({ id, priv: marksPrivateHealthTurn(entry), line: head ? `[${ext.role}] ${head} ${redact(ext.text)}` : `[${ext.role}] ${redact(ext.text)}` });
+    cands.push({ entry, id, priv: marksPrivateHealthTurn(entry), line: head ? `[${ext.role}] ${head} ${redact(ext.text)}` : `[${ext.role}] ${redact(ext.text)}` });
   }
 
+  const maxChars = resetSession ? RESET_DELTA_MAX_CHARS : DELTA_MAX_CHARS;
+  const maxEntries = resetSession ? RESET_DELTA_MAX_ENTRIES : Number.POSITIVE_INFINITY;
   const keptRev: typeof cands = [];
   for (let i = cands.length - 1, chars = 0; i >= 0; i--) {
+    if (keptRev.length >= maxEntries) break;
     const item = cands[i]!;
-    if (!keptRev.length && item.line.length > DELTA_MAX_CHARS) { keptRev.push({ ...item, line: item.line.slice(-DELTA_MAX_CHARS) }); break; }
-    if (chars + item.line.length > DELTA_MAX_CHARS) break;
+    if (!keptRev.length && item.line.length > maxChars) { keptRev.push({ ...item, line: item.line.slice(-maxChars) }); break; }
+    if (chars + item.line.length > maxChars) break;
     keptRev.push(item); chars += item.line.length;
   }
 
   const kept = keptRev.reverse();
   let highestReplayedEntryId: number | undefined;
-  for (const item of kept) { if (item.priv) hasPrivateHealth = true; highestReplayedEntryId = Math.max(highestReplayedEntryId ?? 0, item.id); }
+  for (const item of kept) {
+    opts.onReplay?.(item.entry);
+    if (item.priv) hasPrivateHealth = true;
+    highestReplayedEntryId = Math.max(highestReplayedEntryId ?? 0, item.id);
+  }
+  const truncated = resetSession && kept.length < cands.length;
+  const header = truncated
+    ? "以下为本次会话未同步的历史或后台事件（更早历史可用 kulo_memory(history_search) 查询），请自然衔接上下文（勿复述此标记）："
+    : "以下为本次会话未同步的历史或后台事件，请自然衔接上下文（勿复述此标记）：";
   const deltaPrefix = kept.length
-    ? `<kulo_conversation_sync>\n以下为本次会话未同步的历史或后台事件，请自然衔接上下文（勿复述此标记）：\n${kept.map((i) => i.line).join("\n")}\n</kulo_conversation_sync>`
+    ? `<kulo_conversation_sync>\n${header}\n${kept.map((i) => i.line).join("\n")}\n</kulo_conversation_sync>`
     : "";
   return { deltaPrefix, fallbackInputEntryId, highestReplayedEntryId, hasPrivateHealth };
+}
+
+export const MAIN_BRAIN_COMPACTION_FALLBACK_TURNS = 40;
+export const shortPromptHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
+
+export function shouldReanchorMainBrainInstructions(
+  prev: MainBrainInstructionDeliveryState | undefined,
+  sameClient: boolean,
+  hasSession: boolean,
+): boolean {
+  if (!sameClient || !hasSession || !prev) return true;
+  if (prev.needsCompactionReanchor) return true;
+  return prev.peakUsedTokens === undefined && prev.turnsSinceBootstrap >= MAIN_BRAIN_COMPACTION_FALLBACK_TURNS;
+}
+
+export function advanceMainBrainInstructionState(opts: {
+  prev?: MainBrainInstructionDeliveryState;
+  sameClient: boolean;
+  reanchored: boolean;
+  staticHash: string;
+  bindingHash: string;
+  identityHash: string;
+  preferencesHash?: string;
+  compacted?: boolean;
+  usedTokens?: number;
+}): MainBrainInstructionDeliveryState {
+  const prev = opts.sameClient ? opts.prev : undefined;
+  const used = opts.usedTokens;
+  const prevPeak = prev?.peakUsedTokens ?? 0;
+  const tokenDropped = !opts.reanchored && used !== undefined && prevPeak >= 24_000
+    && used <= prevPeak * 0.65 && (prevPeak - used) >= 12_000;
+  const compactedNow = Boolean(opts.compacted || tokenDropped);
+  const turnsSinceBootstrap = opts.reanchored ? 1 : (prev?.turnsSinceBootstrap ?? 0) + 1;
+  const peakUsedTokens = compactedNow || opts.reanchored
+    ? used
+    : used !== undefined ? Math.max(prevPeak, used) : prev?.peakUsedTokens;
+  const lastUsedTokens = used ?? (opts.reanchored ? undefined : prev?.lastUsedTokens);
+  const needsCompactionReanchor = compactedNow ? true : opts.reanchored ? false : Boolean(prev?.needsCompactionReanchor);
+  return {
+    staticHash: opts.staticHash,
+    bindingHash: opts.bindingHash,
+    identityHash: opts.identityHash,
+    ...(opts.preferencesHash ? { preferencesHash: opts.preferencesHash } : {}),
+    turnsSinceBootstrap,
+    ...(peakUsedTokens !== undefined ? { peakUsedTokens } : {}),
+    ...(lastUsedTokens !== undefined ? { lastUsedTokens } : {}),
+    needsCompactionReanchor,
+  };
 }

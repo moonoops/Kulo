@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Button, Label, ListBox, Radio, RadioGroup, Select, Spinner } from "@heroui/react";
+import { Button, Checkbox, Label, ListBox, Radio, RadioGroup, Select, Spinner } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { DeviceName, DevicePresence, formatDeviceLabel, orderDevices } from "../../components/device-identity";
-import { AppModal, FormField } from "../../components/ui-primitives";
+import { AppModal, FormField, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { formatRedactedError } from "../../lib/async-hooks";
@@ -81,10 +81,10 @@ export function useCreateProjectDialog(o: UseCreateProjectDialogOptions) {
   const curId = o.currentDeviceId ?? fetched;
   const ordered = orderDevices(o.devices, { currentDeviceId: curId });
   const [s, setS] = useState(() => ({
-    deviceId: o.initialDeviceId ?? "", name: "", mode: "existing", directory: "", folderName: "", commandId: uid(),
+    deviceId: o.initialDeviceId ?? "", deviceOnly: false, name: "", mode: "existing", directory: "", folderName: "", commandId: uid(),
     listing: undefined as P.ProjectDirectoryListing | undefined, browsing: false, pickingNative: false, creating: false, error: undefined as string | undefined,
   }));
-  const r = useRef({ mounted: true, ctrl: undefined as AbortController | undefined, picking: false, auto: false }).current;
+  const r = useRef({ mounted: true, ctrl: undefined as AbortController | undefined, picking: false, auto: false, deviceOnly: false }).current;
   const isCur = (id: string) => !!curId && id === curId;
   const dev = ordered.find((d) => d.id === s.deviceId);
   const hasNative = typeof pickDir === "function";
@@ -113,7 +113,7 @@ export function useCreateProjectDialog(o: UseCreateProjectDialogOptions) {
     setField({ name });
   };
   const browse = async (path?: string) => {
-    if (!s.deviceId || !dev?.online || s.creating || r.picking) return;
+    if (r.deviceOnly || !s.deviceId || !dev?.online || s.creating || r.picking) return;
     abort();
     const ctrl = (r.ctrl = new AbortController());
     const sig = ctrl.signal;
@@ -159,7 +159,7 @@ export function useCreateProjectDialog(o: UseCreateProjectDialogOptions) {
   const create = async () => {
     const nm = s.name.trim();
     const dir = s.directory.trim();
-    if (locked || r.picking || s.browsing || !dev?.online || !nm || !dir) return;
+    if (r.deviceOnly || locked || r.picking || s.browsing || !dev?.online || !nm || !dir) return;
     patch({ creating: true, error: undefined });
     try {
       const ws = s.mode === "new" ? joinProjectDirectory(dir, s.folderName.trim() || nm) : dir;
@@ -171,6 +171,11 @@ export function useCreateProjectDialog(o: UseCreateProjectDialogOptions) {
   };
   return {
     orderedDevices: ordered, ...s, device: dev, isCurrent: isCur, canPickNativeDirectory: canPick, locked, setNameValue, browse, create,
+    setDeviceOnly: (deviceOnly: boolean) => {
+      if (locked || r.picking) return;
+      r.deviceOnly = deviceOnly;
+      setField({ deviceOnly }, true);
+    },
     selectDevice: (deviceId: string) => setField({ deviceId, directory: "" }, true),
     setModeValue: (mode: string) => setField({ mode }),
     setDirectoryValue: (directory: string) => setField({ directory }, true),
@@ -203,7 +208,8 @@ export function CreateProjectDialog(p: Pick<UseCreateProjectDialogOptions, "devi
   return (
     <AppModal open onClose={p.onClose} title={t("新建项目", "New project")} closeLabel={t("关闭新建项目", "Close new project")} busy={locked} dialogClassName="min-w-0"
       bodyClassName="kulo-form-stack"
-      footer={<ModalActions busy={locked} pending={s.creating} ok={ok} label={t("授权并创建", "Authorize and create")} onCancel={p.onClose} onSubmit={() => void s.create()} />}>
+      footer={s.deviceOnly ? <Button variant="tertiary" onPress={p.onClose}>{t("取消", "Cancel")}</Button> :
+        <ModalActions busy={locked} pending={s.creating} ok={ok} label={t("授权并创建", "Authorize and create")} onCancel={p.onClose} onSubmit={() => void s.create()} />}>
       {s.error && <ErrAlert title={s.error} />}
       <Select className="kulo-form-field" variant="secondary" fullWidth value={s.deviceId || null} isDisabled={locked}
         placeholder={t("选择设备", "Select device")} disabledKeys={s.orderedDevices.filter((d) => !d.online).map((d) => d.id)} onChange={(v) => s.selectDevice(String(v ?? ""))}>
@@ -217,6 +223,14 @@ export function CreateProjectDialog(p: Pick<UseCreateProjectDialogOptions, "devi
           ))}
         </ListBox></Select.Popover>
       </Select>
+      <Checkbox variant="secondary" isSelected={s.deviceOnly} isDisabled={locked} onChange={s.setDeviceOnly}>
+        <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+          {t("资料仅留在这台设备", "Keep data on this device only")}
+        </Checkbox.Content>
+      </Checkbox>
+      {s.deviceOnly ? (
+        <StatusAlert status="warning" title={t("当前无法保证资料只留在这台设备，未创建项目。", "This device cannot keep all project data local. No project was created.")} />
+      ) : <>
       <FormField label={nmLbl} value={s.name} onChange={s.setNameValue} isDisabled={locked} isRequired autoFocus maxLength={120} autoComplete="off" />
       <RadioGroup aria-label={t("项目目录方式", "Project directory mode")} orientation="horizontal" value={s.mode} onChange={s.setModeValue} isDisabled={locked}>
         {([["existing", t("已有目录", "Existing directory")], ["new", t("新建目录", "New directory")]] as const).map(([v, l]) => (
@@ -236,6 +250,7 @@ export function CreateProjectDialog(p: Pick<UseCreateProjectDialogOptions, "devi
         <FormField label={t("目录名称", "Directory name")} value={s.folderName} onChange={s.setFolderNameValue} isDisabled={locked} placeholder={s.name || nmLbl} autoComplete="off" />
       )}
       {!s.canPickNativeDirectory && s.listing && <ProjectDirectoryBrowser listing={s.listing} browsing={s.browsing} creating={s.creating} onBrowse={(p) => void s.browse(p)} />}
+      </>}
     </AppModal>
   );
 }

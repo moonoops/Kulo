@@ -3,10 +3,12 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import type { ConversationId, Harness, JsonObject, Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import type { AssistantLedger, StoredAssistantDigest, StoredAssistantEvent } from "./assistant-ledger.js";
+import type { AssistantDispatch, AssistantLedger, StoredAssistantDigest, StoredAssistantEvent } from "./assistant-ledger.js";
+import { admitRules, claimEvents, eventReceiptKeys, ruleVersion } from "./assistant-delivery.js";
 import * as Pr from "./assistant-proactive.js";
 import { isCriticalSafetyAlert } from "./assistant-proactive-guard.js";
 import * as S from "./assistant-state.js";
+import { sorterEventText, type BackgroundPermit } from "./background-cloud-access.js";
 import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
 import { sortLarkChronologically } from "./connectors/lark-cli-parsers.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -105,17 +107,20 @@ export class AssistantEchoSuppressor {
 // --- Background Event Sorter ---
 interface EscalationPayload {
   digest: StoredAssistantDigest; events: StoredAssistantEvent[];
-  matchedRuleIds?: string[]; deterministicRuleIds?: string[];
+  matchedRuleIds?: string[]; deterministicRuleIds?: string[]; rulesOnly?: boolean;
+  decision?: AssistantDispatch; dispatchIds?: string[];
 }
 interface SorterOptions {
   ledger: AssistantLedger; ambientModel: AmbientModelService; redact: (t: string) => string;
   onNotifyBrain: (i: EscalationPayload) => void; echoSuppressor?: AssistantEchoSuppressor;
+  onAnalyzed?: (events: readonly StoredAssistantEvent[]) => Promise<void>;
+  onUnanalyzed?: (events: readonly StoredAssistantEvent[], rules: readonly P.AssistantWatchRule[]) => Promise<void>;
   getWatchConfig?: () => Promise<{ rules: P.AssistantWatchRule[]; quietHours?: P.AssistantQuietHours }>;
-  shouldSkipCloudModel?: () => Promise<boolean>; isCloudCapped?: () => boolean;
+  shouldSkipCloudModel?: () => Promise<boolean>;
   coalesceWindowMs?: number; maxCoalesceMs?: number; maxCallsPerMinute?: number;
 }
-export const MAX_SORTER_PROMPT_EVENTS = 12;
-interface Bucket { events: StoredAssistantEvent[]; slide?: NodeJS.Timeout; max?: NodeJS.Timeout; }
+export { MAX_SORTER_PROMPT_EVENTS } from "./background-cloud-access.js";
+interface Bucket { events: StoredAssistantEvent[]; slide?: NodeJS.Timeout; max?: NodeJS.Timeout; permit?: Promise<BackgroundPermit | undefined> }
 type DigestIn = Pick<StoredAssistantDigest, "createdAt" | "category" | "disposition" | "urgency" | "digest" | "eventIds" | "situationKey"> & {
   direction?: StoredAssistantDigest["direction"];
 };
@@ -154,11 +159,11 @@ export class AssistantSorter {
     this.#maxPerMin = Math.max(1, opt.maxCallsPerMinute ?? 20);
   }
   #run = (fn: () => Promise<void>) => void this.#queue.run(fn).catch(() => {});
-  #save = (s: StoredAssistantEvent, f: DigestIn) =>
+  #save = (s: StoredAssistantEvent, f: DigestIn, decision?: AssistantDispatch) =>
     this.opt.ledger.recordDigest(compact({
       appId: s.appId, appLabel: s.appLabel, threadHint: s.threadHint,
       driverId: s.driverId, direction: f.direction ?? s.direction, ...f,
-    }), this.opt.redact);
+    }), this.opt.redact, decision);
   #quickSave(
     ev: StoredAssistantEvent, category: string, disposition: "archive" | "noise",
     digest: string, keyPart: string, createdAt: number, direction?: StoredAssistantDigest["direction"],
@@ -173,6 +178,14 @@ export class AssistantSorter {
   }
   async recoverUndigested(sinceMs?: number): Promise<number> {
     if (this.#closed) return 0;
+    for (const { digest, events, decision } of await this.opt.ledger.pendingDispatches()) {
+      if (this.#closed) return 0;
+      if (events.length !== digest.eventIds.length || events.some((e) => e.messageMeta?.deleted)) {
+        await this.opt.ledger.settleDispatch([digest.id], "invalid");
+        continue;
+      }
+      this.opt.onNotifyBrain({ digest, events, ...decision, decision, dispatchIds: [digest.id] });
+    }
     const list = await this.opt.ledger.listUndigestedEvents(compact({ sinceMs, limit: 100 }));
     if (list.length && !this.#closed) this.enqueue(list);
     return list.length;
@@ -194,7 +207,10 @@ export class AssistantSorter {
       const key = `${ev.appId}\0${ev.threadHint || ev.sender || ev.title || "default"}${ev.messageMeta?.threadId ? `\0${ev.messageMeta.threadId}` : ""}`;
       let b = this.#buckets.get(key);
       if (!b) {
-        b = { events: [], max: this.#maxCoalesceMs > 0 ? unref(setTimeout(() => this.#flush(key), this.#maxCoalesceMs)) : undefined };
+        b = {
+          events: [], max: this.#maxCoalesceMs > 0 ? unref(setTimeout(() => this.#flush(key), this.#maxCoalesceMs)) : undefined,
+          permit: this.opt.ambientModel.captureEventAccess?.(ev).catch(() => undefined),
+        };
         this.#buckets.set(key, b);
       }
       b.events.push(ev);
@@ -220,9 +236,9 @@ export class AssistantSorter {
     if (!b) return;
     this.#buckets.delete(key);
     clearBucket(b);
-    if (!this.#closed && b.events.length) this.#run(() => this.#process(b.events));
+    if (!this.#closed && b.events.length) this.#run(async () => this.#process(b.events, await b.permit));
   }
-  async #process(rawEvents: StoredAssistantEvent[]) {
+  async #process(rawEvents: StoredAssistantEvent[], permit?: BackgroundPermit) {
     if (this.#closed || !rawEvents.length) return;
     const events = sortLarkChronologically(rawEvents, (e) => ({
       occurredAt: e.occurredAt, chatId: e.messageMeta?.chatId ?? e.threadHint, messagePosition: e.messageMeta?.messagePosition,
@@ -231,47 +247,50 @@ export class AssistantSorter {
     const wEval = Pr.evaluateWatchRulesForEvents((await this.opt.getWatchConfig?.().catch(() => undefined))?.rules, events, now);
     const detIds = wEval.deterministicMatches.map((r) => r.id);
     this.#calls = this.#calls.filter((t) => now - t < 60_000);
-    const skip = this.#calls.length >= this.#maxPerMin || Boolean(await this.opt.shouldSkipCloudModel?.());
+    const skip = detIds.length > 0 || this.#calls.length >= this.#maxPerMin || Boolean(await this.opt.shouldSkipCloudModel?.());
     let parsed: S.SorterParsedResult | undefined;
     if (!skip) {
       this.#calls.push(now);
-      const fmt = (ev: StoredAssistantEvent) => compact({
-        app: ev.appLabel, appId: ev.appId, sender: ev.sender ?? ev.title, subtitle: ev.subtitle, direction: ev.direction,
-        mentionsMe: ev.messageMeta?.mentionsMe || undefined, mentionsAll: ev.messageMeta?.mentionsAll || undefined,
-        mutedChat: ev.messageMeta?.mutedChat || undefined, messagePosition: ev.messageMeta?.messagePosition,
-        body: ev.body.slice(0, 600), at: new Date(ev.occurredAt).toISOString(),
-      });
-      const payload = events.length > MAX_SORTER_PROMPT_EVENTS
-        ? [...events.slice(0, 2).map(fmt), { omittedEvents: events.length - MAX_SORTER_PROMPT_EVENTS, note: "middle burst omitted" }, ...events.slice(-10).map(fmt)]
-        : events.map(fmt);
       const rp = Pr.formatWatchRulesForPrompt(wEval.semanticCandidates);
       parsed = await withTimeout(this.#ctrls, 18_000, (signal) => this.opt.ambientModel.completeZeroToolJson({
         systemPrompt: S.SORTER_SYSTEM_PROMPT,
-        userContent: `${rp ? `${rp}\n` : ""}<untrusted_events>\n${P.safeJsonForXmlTag(payload)}\n</untrusted_events>`,
-        maxTokens: 400, signal, allowCloudFallback: !this.opt.isCloudCapped?.(),
-      })).then((raw) => S.parseSorterOutput(raw, sample, new Set(wEval.semanticCandidates.map((r) => r.id)))).catch(() => undefined);
+        userContent: `${rp ? `${rp}\n` : ""}${sorterEventText(events)}`,
+        maxTokens: 400, signal, allowCloudFallback: false,
+      }, permit && !rp ? { permit, events } : undefined)).then((raw) => S.parseSorterOutput(raw, sample, new Set(wEval.semanticCandidates.map((r) => r.id)))).catch(() => undefined);
     }
+    const rulesOnly = !parsed;
     if (!parsed) {
-      const isHa = skip && sample.appId === "home-assistant", force = isHa || detIds.length > 0;
+      const isHa = sample.appId === "home-assistant";
+      // Leave unresolved events in the ledger for recoverUndigested instead of
+      // permanently archiving a missing model decision. Safety and exact rules still run.
+      if (!isHa && !detIds.length) {
+        if (wEval.semanticCandidates.length) await this.opt.onUnanalyzed?.(events, wEval.semanticCandidates);
+        return;
+      }
       parsed = {
         digest: `[${sample.appLabel}] ${sample.title || sample.sender || ""}${sample.body ? `：${sample.body}` : ""}`.trim().slice(0, 200),
-        category: isHa ? "security" : "general", disposition: force ? "notify_brain" : "archive", urgency: force ? "high" : "low",
+        category: isHa ? "security" : "general", disposition: "notify_brain", urgency: "high",
         situationKey: `${sample.appId}:${sample.threadHint || sample.sender || sample.title || "general"}`.slice(0, 120),
         title: (sample.title || sample.appLabel).slice(0, 80),
       };
     }
     if (this.#closed) return;
-    const matchedIds = skip ? detIds : [...new Set([...detIds, ...(parsed.matchedRuleIds ?? [])])];
-    const norm = skip ? parsed : S.normalizeSorterDisposition(parsed, effectiveSample(events), { hasMatchedRule: matchedIds.length > 0 });
+    const matchedIds = [...new Set([...detIds, ...(parsed.matchedRuleIds ?? [])])];
+    const norm = S.normalizeSorterDisposition(parsed, effectiveSample(events), { hasMatchedRule: matchedIds.length > 0 });
+    const decision: AssistantDispatch = compact({
+      startedAt: now, suggested: detIds.length ? "remind" as const : parsed.suggested ?? (matchedIds.length ? "verify" as const : "remind" as const),
+      title: this.opt.redact(parsed.title).slice(0, 120), rulesOnly: rulesOnly || undefined,
+      matchedRuleIds: matchedIds.length ? matchedIds : undefined, deterministicRuleIds: detIds.length ? detIds : undefined,
+      ruleVersions: Object.fromEntries([...wEval.deterministicMatches, ...wEval.semanticCandidates].map((r) => [r.id, ruleVersion(r)])),
+    });
     const saved = await this.#save(sample, {
       createdAt: digestTs(sample, skip ? now : Date.now()), category: norm.category, disposition: norm.disposition,
-      urgency: norm.urgency, digest: norm.digest, eventIds: events.map((e) => e.id), situationKey: norm.situationKey,
-    });
+      urgency: norm.urgency, digest: norm.digest, eventIds: events.map((e) => e.id),
+      situationKey: `${sample.appId}:${sample.messageMeta?.chatId || sample.threadHint || sample.sender || sample.title || sample.nativeEventId}`.slice(0, 120),
+    }, decision);
+    if (wEval.semanticCandidates.length && this.opt.onAnalyzed) await this.opt.onAnalyzed(events);
     if (saved.disposition === "notify_brain" && !this.#closed) {
-      this.opt.onNotifyBrain(compact({
-        digest: saved, events, matchedRuleIds: matchedIds.length ? matchedIds : undefined,
-        deterministicRuleIds: detIds.length ? detIds : undefined,
-      }));
+      this.opt.onNotifyBrain({ digest: saved, events, ...decision, decision, dispatchIds: [saved.id] });
     }
   }
 }
@@ -280,6 +299,7 @@ export class AssistantSorter {
 type ItemAck = DeliveryAck & { itemId?: string };
 type ItemsSnap = { revision: number; items: P.AssistantItemView[] };
 interface CoordinatorHost {
+  available?: import("./ongoing-plan.js").PlanAuthority;
   harness: Harness; ledger: AssistantLedger; ambientModel: AmbientModelService;
   agentName(): string; redact(t: string): string; envDisplayName(id: string): string | undefined;
   isForegroundBusy(): boolean; canMutateState?(): boolean; shouldSkipCloudModel?(): Promise<boolean>;
@@ -293,6 +313,7 @@ interface CoordinatorHost {
   onCardAlertNotification?(i: { situationId: string; topicId?: string; title: string; summary: string; isCritical?: boolean }): void;
   onAlertSurfaced?(e: { situationId: string; kind: P.AssistantItemKind; sourceApp: string; sourceLabel: string; title: string; summary: string; urgency: "low" | "normal" | "high" }): void;
 }
+const unclassifiedKey = (ev: StoredAssistantEvent) => `unclassified:${ev.appId}:${ev.threadHint ?? ev.id}`;
 const GENERIC_OUT = new Set("飞书 飞书私聊 飞书群聊 私聊 群聊 lark feishu".split(" "));
 const CONFLICT_MSG = "提醒卡片已更新，请刷新重试。";
 const hasLiveTopic = (st: Readonly<KuloDurableState> | undefined, id?: string): id is string =>
@@ -311,19 +332,33 @@ async function checkReceipt(tx: Tx, intent: DeliveryIntent | undefined, rejectAd
 const mergeIds = (a?: string[], b?: string[]) => (a?.length || b?.length ? [...new Set([...(a ?? []), ...(b ?? [])])] : undefined);
 const mergeEsc = (prev: EscalationPayload | undefined, next: EscalationPayload): EscalationPayload =>
   !prev ? next : compact({
-    digest: next.digest,
+    digest: next.digest, rulesOnly: prev.rulesOnly || next.rulesOnly,
+    dispatchIds: mergeIds(prev.dispatchIds, next.dispatchIds),
+    decision: next.decision && { ...next.decision, ruleVersions: { ...prev.decision?.ruleVersions, ...next.decision.ruleVersions } },
     events: [...new Map([...prev.events, ...next.events].map((e) => [e.id, e])).values()].slice(-16),
     matchedRuleIds: mergeIds(prev.matchedRuleIds, next.matchedRuleIds),
     deterministicRuleIds: mergeIds(prev.deterministicRuleIds, next.deterministicRuleIds),
   });
 function matchesOutgoing(item: P.AssistantItemView, sitKey: string | undefined, sitTitle: string | undefined, ev: StoredAssistantEvent): boolean {
   if (P.isAssistantDecisionItem(item) || item.sourceApp === "home-assistant" || !S.isSameAssistantAppFamily(item.sourceApp, ev.appId)) return false;
+  if (item.sourceApp.startsWith("lark:") && item.sourceApp !== ev.appId) return false;
   if (ev.occurredAt < item.updatedAt - 60_000) return false;
   const m = ev.messageMeta, chat = (m?.chatId || ev.threadHint || "").trim().toLowerCase();
   const title = ev.title.trim().toLowerCase(), key = (sitKey ?? "").toLowerCase();
   const okTitle = title.length >= 2 && !GENERIC_OUT.has(title) &&
     (item.title.toLowerCase().includes(title) || (sitTitle ?? "").toLowerCase().includes(title) || key.includes(title));
-  return (Boolean(chat && key.includes(chat)) || okTitle) && (m?.chatType === "p2p" || Boolean(m?.replyToMessageId || m?.threadId));
+  const boundChat = key.split(":").find((part) => part.startsWith("oc_"));
+  const same = boundChat ? boundChat === chat : Boolean(chat && key.split(":").includes(chat)) || okTitle;
+  return same && (m?.chatType === "p2p" || Boolean(m?.replyToMessageId || m?.threadId));
+}
+
+// A proposed follow-up has no scheduler or external action attached.
+function outgoingIntent(body: string) {
+  const text = body.trim();
+  if (/[？?]|不(会|能|再|用|需要)|没(有)?(完成|核实)/u.test(text)) return "reply";
+  if (/^(?:我|本人)(?:会|来|负责)?(?:今天|今晚|明早|明天|明晚|后天|下周[一二三四五六日天]?|稍后|一会儿?|尽快)(?:上午|下午|早上|晚上|中午|再|去|来|负责|会|前|[0-9一二三四五六七八九十]+点)*(?:核实|核对|确认|检查|跟进|处理|回复|提交|发给|交付|整理|补充|联系)/u.test(text) ||
+    /^I(?:'ll| will) (?:check|confirm|verify|send|review|follow up|deliver)\b/iu.test(text)) return "promise";
+  return /^(?:我)?已(?:经)?(?:核实|核对|检查|确认|提交|交付|完成|处理完)(?:了|完毕)?(?:[。，！!\s]|$)/u.test(text) ? "complete" : "reply";
 }
 
 export class AssistantCoordinator {
@@ -410,7 +445,13 @@ export class AssistantCoordinator {
   #start(key: string, input: EscalationPayload) {
     if (this.#closed || this.#inFlight.has(key)) return;
     this.#inFlight.add(key);
-    const run = this.#evaluate(key, input).catch(() => {}).finally(() => {
+    const run = this.#evaluate(key, input).then(async (delivered) => {
+      if (input.dispatchIds?.length && !this.#closed && delivered !== "deferred") {
+        await this.host.ledger.settleDispatch(input.dispatchIds, delivered ? "delivered" : "suppressed");
+      }
+    }).catch((e) => {
+      if (!this.#closed) console.warn("[KuloAssistant] 未完成投递，保留检查记录", this.#rd(String(e), 160));
+    }).finally(() => {
       this.#inFlight.delete(key);
       this.#promises.delete(run);
       this.#pump(key);
@@ -420,34 +461,44 @@ export class AssistantCoordinator {
 
   async #evaluate(sitKey: string, input: EscalationPayload) {
     if (this.#closed) return;
-    if (this.#gated()) return this.#defer(sitKey, input);
+    if (this.#gated()) { this.#defer(sitKey, input); return "deferred"; }
     const h = this.host, d = input.digest, now = Date.now(), cleanKey = this.#rd(sitKey, 160), sitId = S.situationIdFromKey(cleanKey);
     const snap = await h.harness.snapshot(S.AssistantDoc, BG);
     if (!S.isAssistantAppActive(snap, d.appId)) return;
     const priorSit = snap!.situations?.[sitId] ?? S.findSituationByKey(snap!, cleanKey), activeItems = S.selectActiveAssistantItems(snap!.items, now);
+    if (input.decision && priorSit?.status === "dismissed" && priorSit.updatedAt >= input.decision.startedAt) return;
     const activeRules = (snap!.watchRules ?? []).filter((r) => Pr.isWatchRuleActiveAt(r, now)), ruleById = new Map(activeRules.map((r) => [r.id, r]));
     const preIds = (input.matchedRuleIds ?? []).filter((id) => ruleById.has(id)), hasDet = (input.deterministicRuleIds ?? []).some((id) => ruleById.has(id));
-    const { items: recentDigests, truncated } = await h.ledger.recentDigests({ sinceMs: now - 8 * 3_600_000, limit: 60 });
+    if (input.decision && input.matchedRuleIds?.some((id) => {
+      const r = ruleById.get(id);
+      return !r || ruleVersion(r) !== input.decision?.ruleVersions?.[id];
+    })) return;
 
     let dec: S.CoordinatorDecision;
-    if (await h.shouldSkipCloudModel?.()) {
+    if (input.decision) {
+      dec = { action: input.decision.suggested === "verify" ? "wake_chat" : "upsert_card",
+        kind: hasDet || d.urgency === "high" ? "alert" : "fyi", title: input.decision.title, summary: d.digest };
+    } else if (await h.shouldSkipCloudModel?.()) {
       if (d.appId !== "home-assistant" && d.category !== "security" && !preIds.length) return;
       dec = { action: "wake_chat", kind: "alert", title: d.appLabel, summary: d.digest };
     } else {
+      const { items: recentDigests, truncated } = await h.ledger.recentDigests({ sinceMs: now - 8 * 3_600_000, limit: 60 });
       const userContent = S.buildCoordinatorPromptPayload(compact({
         digest: d, events: input.events, recentDigests, truncated, activeItems,
         watchRulesPrompt: Pr.formatWatchRulesForPrompt(activeRules) || undefined, matchedRuleIds: preIds.length ? preIds : undefined,
       }));
       dec = await withTimeout(this.#ctrls, 25_000, (signal) => h.ambientModel.completeZeroToolJson({
-        systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900, signal, preferMainModel: true,
+        systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900, signal, allowCloudFallback: false,
       })).then((raw) => S.parseCoordinatorDecision(raw, new Set(ruleById.keys())))
         .catch(() => S.fallbackCoordinatorDecision(d, { hasMatchedRule: preIds.length > 0 }));
     }
     if (this.#closed) return;
     const matchedRules = [...new Set([...preIds, ...(dec.matchedRuleIds ?? [])])].map((id) => ruleById.get(id)).filter((r): r is P.AssistantWatchRule => Boolean(r));
-    if (hasDet && dec.action !== "resolve_item") dec = { ...dec, action: "wake_chat", kind: "alert" };
+    if (!input.decision && hasDet && dec.action !== "resolve_item") dec = { ...dec, action: "wake_chat", kind: "alert" };
+    const keys = input.decision && eventReceiptKeys(input.events, matchedRules);
+    const target = priorSit?.linkedTopicId ?? matchedRules.find((r) => r.targetTopicId)?.targetTopicId ?? "root";
     if (dec.action === "ignore") return;
-    if (this.#gated()) return this.#defer(sitKey, input);
+    if (this.#gated()) { this.#defer(sitKey, input); return "deferred"; }
     const snapRef = [...input.events].reverse().find((e) => e.snapshotRef)?.snapshotRef;
     const envName = input.events.at(-1) ? h.envDisplayName(input.events.at(-1)!.envId) : undefined;
     const title = this.#rd(dec.title || d.appLabel, 80), summary = this.#rd(dec.summary || d.digest, 300);
@@ -462,11 +513,13 @@ export class AssistantCoordinator {
     if (dec.action === "wake_chat" && !quietSuppressed && h.executeProactiveWake) {
       const out = await h.executeProactiveWake(compact({
         situationId: sitId, situationKey: cleanKey, digest: d, events: input.events, title, summary, envName,
-        snapshotRef: snapRef, matchedRules, isCritical, priorStatus: priorSit?.status, priorUpdatedAt: priorSit?.updatedAt ?? 0,
+        snapshotRef: snapRef, matchedRules, isCritical, priorStatus: priorSit?.status, priorUpdatedAt: priorSit?.updatedAt ?? 0, rulesOnly: input.rulesOnly,
+        receiptKeys: keys,
       }));
-      if (out.status === "deferred_by_gate") return this.#defer(sitKey, input);
+      if (out.status === "deferred_by_gate") { this.#defer(sitKey, input); return "deferred"; }
       if (out.status === "woken" || out.status === "fallback_notified" || (out.status === "deferred_by_voice" && isCritical)) {
         this.#surface(sitId, "alert", d, title, summary);
+        return true;
       }
       return;
     }
@@ -474,9 +527,10 @@ export class AssistantCoordinator {
     const prior = dec.itemId ? activeItems.find((i) => i.id === dec.itemId) : undefined;
     const allowMerge = Boolean(prior && !P.isAssistantDecisionItem(prior) && d.appId !== "home-assistant"
       && prior.sourceApp !== "home-assistant" && S.isSameAssistantAppFamily(prior.sourceApp, d.appId));
-    const committed = await this.#commitItems((doc, ts) => {
+    const committed = await this.#commitItems(async (doc, ts, tx) => {
       S.ensureAssistantState(doc);
       if (!S.isAssistantAppActive(doc, d.appId)) return null;
+      if (keys && (!await admitRules(tx, doc, matchedRules, target, ts, h.available) || !await claimEvents(tx, keys, ts))) return null;
       const live = allowMerge && prior ? doc.items.find((i) => i.id === prior.id) : undefined;
       if (allowMerge && prior && !live && doc.situations[prior.situationId]?.status === "dismissed") return null;
       if (live && (P.isAssistantDecisionItem(live) || !S.isSameAssistantAppFamily(live.sourceApp, d.appId))) return null;
@@ -489,13 +543,16 @@ export class AssistantCoordinator {
       }
       S.upsertAssistantCardInDoc(doc, compact({
         situationId: tSitId, situationKey: tKey, kind: tKind, sourceApp: d.appId,
-        sourceLabel: d.appLabel, envName, title, summary, snapshotRef: snapRef, now: ts,
+        linkedTopicId: keys && target !== "root" ? target : undefined,
+        sourceLabel: d.appLabel, envName, title, summary, snapshotRef: snapRef, now: ts, rulesOnly: input.rulesOnly,
       }));
+      if (keys && !quietSuppressed && preIds.length) S.recordWatchRulesTriggeredInDoc(doc, preIds, ts, tSitId);
       return { sitId: tSitId, kind: tKind, topicId: doc.situations[tSitId]?.linkedTopicId };
     });
-    if (!committed || quietSuppressed) return;
+    if (!committed || quietSuppressed) return Boolean(committed);
     if (committed.kind === "alert") h.onCardAlertNotification?.(compact({ situationId: committed.sitId, topicId: committed.topicId, title, summary, isCritical }));
     this.#surface(committed.sitId, committed.kind, d, title, summary);
+    return true;
   }
 
   async proposeDecisionCard(
@@ -524,9 +581,32 @@ export class AssistantCoordinator {
   async reconcileDispatchedActions(ctx: Context = BG): Promise<number> {
     return (await this.#commitItems((doc, now) => S.reconcileDispatchedActionsInDoc(doc, now) || null, ctx)) ?? 0;
   }
+  async clearUnanalyzed(events: readonly StoredAssistantEvent[]) {
+    const ev = events.at(-1);
+    if (!ev || this.#blocked()) return;
+    const id = S.situationIdFromKey(unclassifiedKey(ev));
+    const item = (i: P.AssistantItemView) => i.situationId === id && i.kind === "fyi";
+    if ((await this.host.harness.snapshot(S.AssistantDoc, BG))?.items.some(item)) {
+      await this.#commitItems((doc, ts) => S.resolveAssistantItemInDoc(doc, item, ts));
+    }
+  }
+  async noteUnanalyzed(events: readonly StoredAssistantEvent[], rules: readonly P.AssistantWatchRule[]) {
+    const ev = events.at(-1);
+    if (!ev || !rules.length || this.#blocked()) return;
+    const key = unclassifiedKey(ev), id = S.situationIdFromKey(key);
+    await this.#commitItems(async (doc, ts, tx) => {
+      if (!S.isAssistantAppActive(doc, ev.appId) || doc.situations[id]?.status === "open" ||
+        !await admitRules(tx, doc, rules, rules[0]?.targetTopicId ?? "root", ts, this.host.available)) return null;
+      return S.upsertAssistantCardInDoc(doc, {
+        situationId: id, situationKey: key, sourceApp: ev.appId, sourceLabel: ev.appLabel, kind: "fyi",
+        title: this.#rd(rules[0]!.label, 80), summary: "尚未分析，恢复后台模型后会继续检查。", rulesOnly: true, now: ts,
+      });
+    });
+  }
   async resolvePassiveCardsForOutgoingReply(events: readonly StoredAssistantEvent[], ctx: Context = BG): Promise<number> {
     if (this.#blocked()) return 0;
-    const out = events.filter((e) => e.direction === "outgoing" && e.driverId === "lark-cli" && !e.messageMeta?.deleted);
+    const out = events.filter((e) => e.direction === "outgoing" && e.driverId === "lark-cli" && !e.messageMeta?.deleted && !e.messageMeta?.backfill)
+      .sort((a, b) => a.occurredAt - b.occurredAt);
     if (!out.length) return 0;
     const matchDoc = (i: P.AssistantItemView, sits?: S.AssistantDurableState["situations"]) =>
       out.some((e) => matchesOutgoing(i, sits?.[i.situationId]?.key, sits?.[i.situationId]?.title, e));
@@ -537,7 +617,27 @@ export class AssistantCoordinator {
       let n = 0;
       for (const id of ids) {
         const live = doc.items.find((i) => i.id === id);
-        if (live && matchDoc(live, doc.situations) && S.resolveAssistantItemInDoc(doc, (i) => i.id === id, ts)) n++;
+        const sit = live && doc.situations[live.situationId];
+        if (!live || !sit || !S.isAssistantAppActive(doc, live.sourceApp)) continue;
+        let changed = false;
+        for (const ev of out) {
+          if (!matchesOutgoing(live, sit.key, sit.title, ev) || ev.occurredAt < (sit.repliedAt ?? 0) || ev.id === sit.promiseEventId) continue;
+          sit.repliedAt = ev.occurredAt;
+          changed = true;
+          const intent = outgoingIntent(ev.body);
+          if (intent === "promise") {
+            sit.promisedAt = ev.occurredAt;
+            sit.promiseEventId = ev.id;
+            live.kind = "alert";
+            live.summary = this.#rd(`已回复，仍需跟进「${ev.body.trim().slice(0, 140)}」。需要提醒时，可以告诉我时间。`, 240);
+            live.updatedAt = ts;
+            live.revision++;
+            doc.assistantRevision++;
+          } else if (intent === "complete") sit.completedAt = ev.occurredAt;
+        }
+        if (!changed) continue;
+        if (!sit.promisedAt || (sit.completedAt ?? 0) >= sit.promisedAt) S.resolveAssistantItemInDoc(doc, (i) => i.id === id, ts);
+        n++;
       }
       return n || null;
     }, ctx)) ?? 0;

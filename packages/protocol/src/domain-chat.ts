@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CheckinSourcesSchema, PlanPreferenceIdsSchema } from "./ongoing-tasks.js";
 import type { ChatAttachment, ChatDisplayItem, LiveStreamState, TopicSummary } from "./domain.js";
 import { nonempty, timestampMs } from "./zod-common.js";
 
@@ -24,7 +25,7 @@ export const MAIN_CHECKIN_DOMAINS = ["health", "general"] as const;
 export const MainCheckinDomainSchema = z.enum(MAIN_CHECKIN_DOMAINS);
 export type MainCheckinDomain = z.infer<typeof MainCheckinDomainSchema>;
 
-export const MAIN_CHECKIN_PAUSED_REASONS = ["owner_paused", "topic_archived", "topic_deleted", "root_rotated"] as const;
+export const MAIN_CHECKIN_PAUSED_REASONS = ["owner_paused", "topic_archived", "topic_deleted", "root_rotated", "source_revoked", "owner_unavailable", "preference_changed"] as const;
 export const MainCheckinPausedReasonSchema = z.enum(MAIN_CHECKIN_PAUSED_REASONS);
 export type MainCheckinPausedReason = z.infer<typeof MainCheckinPausedReasonSchema>;
 
@@ -113,6 +114,8 @@ export type MainCheckinScheduleSpec = z.infer<typeof MainCheckinScheduleSpecSche
 
 export const MainCheckinSchema = z.strictObject({
   id: nonempty.max(64), version: z.int().min(1), domain: MainCheckinDomainSchema, title: nonempty.max(120),
+  delivery: z.enum(["always", "lark_changes"]).optional(),
+  sources: CheckinSourcesSchema.optional(), preferenceIds: PlanPreferenceIdsSchema.optional(),
   topicId: nonempty.max(128), boundConversationId: z.int().positive(), schedule: MainCheckinScheduleSpecSchema,
   instruction: nonempty.max(1000), enabled: z.boolean(), pausedReason: MainCheckinPausedReasonSchema.optional(),
   nextRunAt: timestampMs.optional(), lastRunAt: timestampMs.optional(), lastOutcome: MainCheckinOutcomeSchema.optional(),
@@ -120,7 +123,7 @@ export const MainCheckinSchema = z.strictObject({
 });
 export type MainCheckin = z.infer<typeof MainCheckinSchema>;
 
-const editableCheckin = { title: true, schedule: true, instruction: true, enabled: true } as const;
+const editableCheckin = { title: true, schedule: true, instruction: true, enabled: true, delivery: true, sources: true, preferenceIds: true } as const;
 export const MainCheckinCreateInputSchema = MainCheckinSchema
   .pick({ ...editableCheckin, domain: true, topicId: true, boundConversationId: true })
   .extend({ enabled: z.boolean().default(false) });

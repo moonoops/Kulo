@@ -58,6 +58,13 @@ describe("TopicContextMenu & WorkbenchTitlebar", () => {
     has(menu({ context: { ...c128, tokens: 100_000, source: "usage", compactionError: "超时" } }), ["上下文整理异常", "text-danger"]);
   });
 
+  it("offers pending results only while the task panel is hidden and a result is waiting", () => {
+    has(bar({ pendingResultCount: 2 }), [al("展开任务栏，有 2 项结果待查看"), "待查看 2"]);
+    has(bar({ pendingResultCount: 2, rightExpanded: true }), [], ["待查看"]);
+    has(bar({ pendingResultCount: 0 }), [], ["待查看"]);
+    has(bar({ pendingResultCount: 1, settingsMode: true }), [], ["待查看"]);
+  });
+
   it("marks titlebar buttons as kulo-window-control", () => {
     const shared: Partial<BarP> = {
       activeTopicId: "t1", activeTopicTitle: "排查", activeTopicTaskCount: 2, activeTopic: top("t1", 2),

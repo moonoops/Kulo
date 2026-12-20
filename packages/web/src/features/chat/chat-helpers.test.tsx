@@ -258,6 +258,9 @@ it("voice bubbles, playback, summary & transcription", async () => {
   eq([fmtHead(sum), fmtHead({ ...sum, delegatedTicketIds: ["T-1", "T-2"] })], [HL, `${HL} · 2 项任务`]);
   ok(render(<VoiceCallSummaryCard summary={sum} topicId="root" agentName="Kulo" />),
     ['data-voice-call-id="call_demo_001"', HL, 'aria-expanded="false"']);
+  const continued: VoiceCallSummaryView = { ...sum, video: true, resumed: true, brief: "看进度\n已完成。", usage: { seconds: 192, estimatedUsd: 0.31415 } };
+  ok(render(<VoiceCallSummaryCard summary={continued} topicId="root" />),
+    ["视频通话 · 已续接 · 3分12秒 · 6 句交流 · Live 预估 $0.3141", "看进度\n已完成。", 'aria-expanded="false"']);
   ok(render(<VoiceCallSummaryCard summary={{ ...sum, turnCount: 3, delegatedTicketIds: ["t-a1", "t-b2"] }} topicId="root" agentName="Kulo" defaultExpanded />),
     ['aria-expanded="true"', "看进度", "已完成。", "另外", "未说完", "t-a1", "t-b2", "kulo-voice-summary-turns scrollbar"]);
   setLanguage("en");
@@ -427,7 +430,7 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
     u(8, "动画"), u(9, "[KULO_WORKER_WATCHDOG] x"), u(10, "[KULO_MEDIA_RELAY] x"),
     u(11, "[KULO_HOST_ACTION_REQUEST]\n问", { requestId: "r1" }),
   ]), [{ id: 2, label: "标题 正文", preview: "看 导航，跳。" }, { id: 8, label: "动画", preview: "" },
-    { id: 11, label: "[KULOHOSTACTIONREQUEST] 问", preview: "" }]);
+    { id: 11, label: "[KULO_HOST_ACTION_REQUEST] 问", preview: "" }]);
   eq(turnsOf([
     u(10, "", { attachments: [att({ id: "i", name: "a.png", kind: "image", mimeType: PNG, size: 1 })] }),
     as(11, "旧", { parts: [{ partId: "a", type: "markdown", text: "已析" }] }),

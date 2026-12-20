@@ -21,7 +21,7 @@ import {
   extractCurrentTurnAssistantText, pruneClosedSubagentsInTx, settlePendingSubagentsInTx,
 } from "../packages/hub/src/ticket-subagent-compat.js";
 import {
-  buildRecentWorkSnapshot, canAccessTaskBoard, formatTaskBoardWorkerContext, readTaskBoard,
+  buildRecentWorkSnapshot, canAccessTaskBoard, formatTaskBoardWorkerContext, workerBoardContext, readTaskBoard,
   resolveBoardCallerScope, resolveReplyTaskAnchor, searchTaskBoards, writeTaskBoardInTx,
 } from "../packages/hub/src/task-boards.js";
 import { collectReviewPackAssets, validateReviewTargetTicket } from "../packages/hub/src/ticket-inspection.js";
@@ -166,7 +166,9 @@ const mkT = (id = T42, patch: Partial<TicketRecord> = {}): TicketRecord => ({
   id, commandId: `cmd-${id}`, title: `任务 ${id}`, goal: `目标 ${id}`, scope: "packages/hub", role: "coder",
   status: "ready", readOnly: false, envId: "local", workspaceDir: "/project", scratchDir: `/tmp/scratch/${id}`,
   workerConversationId: 200, runEpoch: 1, createdAt: 100, updatedAt: 100,
-  originTopicId: "root", originConversationId: Number(ROOT_CONVERSATION_ID), ...patch,
+  originTopicId: "root", originConversationId: Number(ROOT_CONVERSATION_ID),
+  ...(patch.projectId && { directoryId: patch.projectId, grantRevision: 1, workspaceDir: `/projects/${patch.projectId}` }),
+  ...patch,
 });
 const mkS = (id: string, patch: Partial<SubagentRecord> = {}): SubagentRecord => ({
   id, name: `sub-${id}`, role: "scout", roleLabel: "侦察员", ticketId: "T-0001", parentConversationId: 200,
@@ -293,6 +295,41 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     );
   });
 
+  it("binds independent project boards to the original directory grant across searches, reads and recent work", () => {
+    const { state, projects, rc } = baseState();
+    const marker = "private-board-text";
+    const write = { commandId: "old", conversationId: 13, boardTitle: marker, note: marker, now: 100 };
+    const { board } = wb(state, projects, write);
+    const p = projects.projects.p1!;
+    const worker = putT(state, "T-worker", { projectId: p.id, boardId: board.id, originTopicId: "topic-p1", originConversationId: 13 });
+    const context = () => workerBoardContext(state, projects, worker, t => t);
+    expect(context()).toBeUndefined();
+    state.boards![board.id]!.ticketIds.push(worker.id);
+    expect(context()).toContain(marker);
+    expect(workerBoardContext(state, projects, { ...worker, projectId: undefined }, t => t)).toBeUndefined();
+    p.name = "renamed";
+    p.revision++;
+    const read = () => readTaskBoard(state, projects, undefined, 13, board.id, t => t);
+    expect(read().title).toBe(marker);
+    const denied = () => {
+      expect(context()).toBeUndefined();
+      expect(() => read()).toThrow(/无权访问/);
+      expect(searchTaskBoards(state, projects, undefined, rc, marker)).toEqual([]);
+      expect(buildRecentWorkSnapshot({ state, projects, conversationId: rc }).content).not.toContain(marker);
+      expect(() => wb(state, projects, { ...write, boardId: board.id })).toThrow();
+    };
+    p.dataPolicy = "device_only";
+    denied();
+    delete p.dataPolicy;
+    p.grantRevision++;
+    worker.grantRevision = p.grantRevision;
+    denied();
+    const replacement = wb(state, projects, { ...write, commandId: "new", boardTitle: "new project", note: "new" }).board;
+    expect(readTaskBoard(state, projects, undefined, 13, replacement.id, t => t).title).toBe("new project");
+    delete state.boards![replacement.id]!.projectScope;
+    expect(searchTaskBoards(state, projects, undefined, 13, "new project")).toEqual([]);
+  });
+
   it("enforces Task Board idempotency, path separation, isolation, recent-work & review", async () => {
     const { state: st, projects: pr, rc } = baseState();
     const w = (commandId: string, conversationId: number, rest: Omit<Parameters<typeof writeTaskBoardInTx>[3], "commandId" | "conversationId">) =>
@@ -374,7 +411,7 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
       prefix: "kulo-collab-", modelId: "gpt-4o", enableLocalEnv: true, fallback: textTurn("done"),
       config: { roles: mockRoles, externalClients: mockClients },
     })).hub;
-    installMockExternalWorker(hf);
+    const reviewer = installMockExternalWorker(hf);
     await hf.harness.commit(async (tx) => {
       const s = await tx.doc(KuloStateDoc);
       s.nextTicketNumber = 2;
@@ -386,6 +423,7 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     const snap = (await hf.harness.snapshot(KuloStateDoc, BG))!;
     const rt = snap.tickets[revCard.id]!;
     eq([rt.readOnly, rt.reviewTicketId, rt.connectionIds, snap.boards![rt.boardId!]!.ticketIds], [true, "T-0001", undefined, ["T-0001", rt.id]]);
+    await waitFor(() => [...reviewer.runs.values()].some((run) => run.taskId === rt.id));
     const prom = await hf.harness.commit(async (tx) => wb(await tx.doc(KuloStateDoc), undefined, { commandId: "dbw-1", conversationId: rc, boardId: rt.boardId!, ticketId: rt.id, kind: "verified", note: "复核通过", now: 900 }), BG);
     eq([prom.deduplicated, prom.board.entries[0]!.note], [false, "复核通过"]);
     const topA = await hf.createTopic("独立话题");

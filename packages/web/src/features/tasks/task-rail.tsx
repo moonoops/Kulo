@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { Button, Card, Chip, Spinner } from "@heroui/react";
 import type * as P from "@kulo/protocol";
+import { previewText } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { getLanguage, translate, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
@@ -62,7 +63,8 @@ export function TaskRailClearAllAction(p: ClearProps) {
   const hrs = rawHrs === undefined ? 3 : rawHrs, now = useTaskClock();
   const [open, setOpen] = useState(false), [locClr, setLocClr] = useState(false);
   const clr = p.clearingAll ?? locClr, setClr = p.onClearingAllChange ?? setLocClr;
-  const vis = useMemo(() => M.visibleTaskCards(p.tickets, now, hrs, M.idSet([p.projectedTicketId])), [p.tickets, now, hrs, p.projectedTicketId]);
+  const vis = useMemo(() => M.visibleTaskCards(p.tickets, now, hrs, M.idSet([p.projectedTicketId]))
+    .filter((tk) => !tk.resultReview || tk.resultReview.state === "read"), [p.tickets, now, hrs, p.projectedTicketId]);
   useEffect(() => {
     if (vis.length || clr) return;
     setOpen(false);
@@ -136,7 +138,7 @@ function pinOrder(prev: readonly M.TaskRow[], want: readonly Tk[], pinned: M.IdS
 }
 
 function Foot({ tk, src, dev, dur, ended, pv }: { tk: Tk; src?: string; dev?: string; dur?: string; ended?: M.TaskEndedTimeInfo; pv?: boolean }) {
-  const lbl = M.isWaitingUser(tk) || M.isWaitingExternalPermissionUser(tk) ? translate("待确认", "Needs confirmation") : M.taskStatusLabel(tk);
+  const lbl = !tk.handoff && (M.isWaitingUser(tk) || M.isWaitingExternalPermissionUser(tk)) ? translate("待确认", "Needs confirmation") : M.taskStatusLabel(tk);
   const tone = M.taskRailTone(tk);
   const subs = tk.subagentSummary?.running ?? 0;
   const Tag = pv ? "div" : "span";
@@ -328,16 +330,17 @@ export function KuloTaskRail(p: RailProps) {
 
   const renderRow = (row: M.TaskRow, isOther: boolean) => {
     const { ticket: tk } = row;
-    const { id, title } = tk;
+    const { id, resultReview } = tk;
+    const title = resultReview ? M.taskReviewTitle(resultReview) : previewText(tk.title);
     const endedTs = M.taskEndedAt(tk);
     const endedInfo = M.formatTaskEndedAt(tk, now);
-    const src = isOther ? p.topicTitles?.get(norm(tk.originTopicId))?.trim() || undefined : undefined;
+    const src = isOther && !resultReview ? p.topicTitles?.get(norm(tk.originTopicId))?.trim() || undefined : undefined;
     const age = (tk.status === "ready" || tk.status === "stopped") && !M.taskNeedsAttention(tk) && endedTs !== undefined && hrs !== null
       ? Math.min(1, Math.max(0, (now - endedTs) / (hrs * 3_600_000))) : 0;
     const rem = rmMap[id];
     const ok = canQ && !clr && !rem;
     const sel = p.projectedTicketId === id;
-    const pvs = pvCtx ? pvMap.get(id) : undefined;
+    const pvs = pvCtx && !resultReview ? pvMap.get(id) : undefined;
     const pvb = pvCtx && pvs ? { ...pvCtx, ticketId: id, ticketTitle: title, bodyId: `${railId}-preview-${id}` } : null;
     const spv = pvs && Pv.resolveCardPreviewSession(pvCtx!.state, id, pvs);
     const foot = <Foot tk={tk} src={src} dur={M.taskCardDurationLabel(tk, now)} ended={endedInfo} pv={Boolean(pvb)} dev={spv?.deviceName} />;
@@ -354,8 +357,10 @@ export function KuloTaskRail(p: RailProps) {
       </>
     ) : (
       <div className="kulo-task-card-main">
-        {btn(foot)}
-        {p.onArchive && (
+        {btn(resultReview && resultReview.state !== "read"
+          ? endedInfo && <time className="kulo-task-time kulo-item-description" dateTime={endedInfo.dateTime}>{endedInfo.timeText}</time>
+          : foot)}
+        {p.onArchive && (!resultReview || resultReview.state === "read") && (
           <TipIconButton
             cls="kulo-task-archive-button" icon="archive" tip={t("归档", "Archive")}
             label={M.labelFor("归档任务：", "Archive task: ", title)} dis={!ok} pend={rem === "archive"} onPress={() => onArch(tk)}
@@ -378,13 +383,13 @@ export function KuloTaskRail(p: RailProps) {
             >
               <Card.Content className="kulo-task-card-content">
                 {head}
-                {tk.status === "failed" && p.onRetry && p.onIgnore && (
+                {!resultReview && tk.status === "failed" && p.onRetry && p.onIgnore && (
                   <TaskFailureActions ticket={tk} canQueueActions={ok} onRetry={act(p.onRetry)!} onIgnore={act(p.onIgnore, true)!} className="px-4 pb-3" />
                 )}
-                {p.onResumeOverride && (
+                {!resultReview && p.onResumeOverride && (
                   <TaskQuotaActions {...p} onResumeOverride={p.onResumeOverride} ticket={tk} canQueueActions={ok} onStop={act(p.onStop)} className="px-4 pb-3" />
                 )}
-                {M.isPendingMerge(tk) && p.onIgnore && (
+                {!resultReview && M.isPendingMerge(tk) && p.onIgnore && (
                   <div className="px-4 pb-3">
                     <Button size="sm" variant="tertiary" isDisabled={!ok} isPending={rem === "discard"} aria-label={M.labelFor("丢弃并关闭任务：", "Discard and close task: ", title)} onPress={() => setDlg({ kind: "discard", ticket: tk })}>
                       {discLbl}
@@ -451,14 +456,15 @@ export function relativeTime(ts: number): string {
   return hrs < 24 ? translate(`${hrs} 小时前`, `${hrs} hr ago`) : new Date(ts).toLocaleDateString(getLanguage(), { month: "numeric", day: "numeric" });
 }
 
-type TaskStatusProps = Pick<Tk, "status" | "waiting" | "cleanupPending" | "recovery" | "externalAgentKind" | "pendingWorkspaceApply" | "pendingExternalPermission">;
+type TaskStatusProps = Pick<Tk, "status" | "handoff" | "waiting" | "cleanupPending" | "recovery" | "externalAgentKind" | "pendingWorkspaceApply" | "pendingExternalPermission" | "resultDelivery" | "resultReview">;
 
 export function TaskStatus(props: TaskStatusProps) {
   const { t } = useI18n();
   const { status, waiting, cleanupPending, recovery, pendingWorkspaceApply } = props;
   const recovering = M.taskIsRecovering({ status, recovery });
   const waitingUser = (status === "waiting" && (waiting?.reason === "user" || waiting?.reason === "quota")) || M.isWaitingExternalPermissionUser(props);
-  const tone: M.TaskTone = cleanupPending || pendingWorkspaceApply || waitingUser ? "ask" : recovering ? "run" : M.isWaitingExternalPermission(props) ? "wait" : M.ticketTone(status);
+  const tone: M.TaskTone = cleanupPending || pendingWorkspaceApply || waitingUser || M.hasUndeliveredResult(props)
+    ? "ask" : recovering ? "run" : M.isWaitingExternalPermission(props) ? "wait" : M.ticketTone(status);
   const runLabel = recovering ? t("正在恢复", "Recovering") : status === "pausing" ? t("正在暂停", "Pausing") : t("运行中", "Running");
   return (
     <Chip size="sm" variant="soft" color={TONE_COLOR[tone]} className="inline-flex shrink-0 items-center gap-1.5 font-medium">
@@ -472,8 +478,8 @@ export function TaskDispatchCard({ dispatch, liveTicket, onProject }: {
   dispatch: P.DispatchCardMeta; liveTicket?: Tk; onProject: (ticketId: string, title?: string) => void;
 }) {
   const { t } = useI18n();
-  const title = liveTicket?.title ?? dispatch.title;
-  const summary = liveTicket?.userSummary ?? dispatch.userSummary;
+  const title = liveTicket?.resultReview ? M.taskReviewTitle(liveTicket.resultReview) : previewText(liveTicket?.title ?? dispatch.title);
+  const summary = liveTicket?.resultReview ? undefined : previewText(liveTicket?.userSummary ?? dispatch.userSummary ?? "");
   return (
     <Card variant="secondary" className="kulo-dispatch-card">
       <Card.Content className="flex flex-row items-center gap-3">

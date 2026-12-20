@@ -27,6 +27,7 @@ export class TopicDraftStore {
   getSnapshot = () => this.snap;
   isLocal = (id: string) => this.d.has(id);
   draftTopicId = (id: string) => this.al.get(id) ?? id;
+  savedTopicId = (id: string) => this.sv.get(id)?.id;
   leave() { this.pick(); }
   select(id: string) {
     if (!this.d.has(id)) return false;

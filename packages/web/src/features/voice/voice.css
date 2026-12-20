@@ -4,6 +4,16 @@
 .kulo-voice-settings-header-actions { display: flex; flex: none; align-items: center; gap: var(--kulo-space-2); margin-left: auto; }
 .kulo-voice-call-topic { display: flex; flex: 1; min-width: 0; height: 44px; min-height: 44px; justify-content: flex-start; align-items: center; gap: var(--kulo-space-2); padding: 0; font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); }
 .kulo-voice-call-controls { display: flex; align-items: center; justify-content: center; gap: var(--kulo-space-4); }
+.kulo-voice-call-controls[data-video] { flex-wrap: wrap; gap: var(--kulo-control-gap); }
+.kulo-sidebar--video .kulo-navigation-list { margin-inline: 0; }
+.kulo-voice-call-preview {
+  width: 100%; aspect-ratio: 16 / 9; max-height: clamp(48px, 100dvh - 560px, 144px); object-fit: contain;
+  background: var(--surface-secondary); border-radius: var(--kulo-control-radius);
+}
+@media (max-height: 800px) {
+  .kulo-voice-call[data-live] { gap: var(--kulo-space-1); }
+  .kulo-voice-call[data-live] .kulo-voice-call-preview { max-height: clamp(64px, 100dvh - 650px, 144px); }
+}
 .kulo-voice-call-circle { flex: none; width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0; }
 .kulo-voice-call-circle > svg { width: 22px; height: 22px; }
 .kulo-voice-transcript-expanded { display: flex; align-items: flex-end; flex-direction: column; max-width: min(440px, 100%); padding: var(--kulo-space-2) 0; }

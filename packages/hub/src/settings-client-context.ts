@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as BG, withCancel, type Context } from "@earendil-wo
 import type { UserMessage } from "@earendil-works/pi-ai";
 import {
   AssistantEntry, ToolResultEntry, UserEntry, type Conversation, type ConversationId, type ConversationView,
-  type ConversationWindow, type EntryRecord, type Harness, type JsonObject, type Observation, type ToolRegistration, type defineExtension,
+  type ConversationWindow, type EntryRecord, type Harness, type JsonObject, type ModelRef, type Observation, type ToolRegistration, type defineExtension,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { ChatMessageSource } from "./chat-submissions.js";
@@ -26,6 +26,7 @@ export type SettingsTx = Parameters<Parameters<Harness["commit"]>[0]>[0];
 export interface SettingsAssistantHost {
   harness: Harness; extension: Ext; globalExtension?: Ext; settingsTierExtension?: Ext; cwd?: string;
   agent: () => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
+  isOnDeviceModel(model: ModelRef): boolean;
   tools?: (context?: P.SettingsAssistantContext, extensions?: readonly Ext[]) => readonly ToolRegistration[] | null;
   preloadedToolNames?: (context?: P.SettingsAssistantContext) => readonly string[];
   settings: () => P.KuloSettingsView; providers: () => Promise<P.ProviderCatalogItem[]>; envs: () => P.EnvNodeDescriptor[];
@@ -37,7 +38,8 @@ export interface SettingsAssistantHost {
   appearanceExtensions?: Ext[]; modelExtensions?: Ext[]; agentConfigurationExtensions?: Ext[];
   deviceExtensions?: Ext[]; securityExtensions?: Ext[]; customizationExtensions?: Ext[];
   processText?: (content: string, requestId?: string) => Promise<{ text: string }>;
-  prepareInput: (content: string, attachments: P.ChatAttachment[], principalId: string) => { content: UserMessage["content"]; attachments: P.ChatAttachment[] };
+  prepareInput: (content: string, attachments: P.ChatAttachment[], principalId: string, tx: SettingsTx) =>
+    Promise<{ content: UserMessage["content"]; attachments: P.ChatAttachment[] }>;
   bindAttachments: (attachments: P.ChatAttachment[], conversationId: number, principalId: string) => void;
   connections?: KuloConnections; workspaceRead?: (clientId: string) => Promise<unknown>;
   scheduledTasks?: () => Promise<P.TicketCardView[]>;
@@ -379,6 +381,7 @@ export class SettingsTitleRunner {
     if (!conv) {
       const sel = this.#h.agent();
       if (!sel.model.modelId.trim()) return this.#finish(id, "failed");
+      if (!this.#h.isOnDeviceModel(sel.model)) return this.#finish(id, "skipped");
       conv = await this.#h.harness.createConversation({
         ownership: { kind: "ownerless" },
         agent: { ...sel, extensions: [...(this.#h.securityExtensions ?? [])], tools: [], modelTools: [], maxTurns: 1, instructions: SETTINGS_TITLE_INSTRUCTIONS },
@@ -390,6 +393,8 @@ export class SettingsTitleRunner {
         return titleEligible(cur, id);
       }, ctx))) return;
     }
+    const actual = (await conv.agent(ctx)).model;
+    if (!actual || !this.#h.isOnDeviceModel(actual)) return this.#finish(id, "skipped");
     const sub = await conv.submit({
       type: "input", whenBusy: "reject", requestId: `kulo:settings-title:${id}`,
       content: JSON.stringify({ user: ct(job.userText), attachments: job.attachmentNames.map((n) => ct(n, 240)), assistant: ct(job.assistantText ?? "") }),

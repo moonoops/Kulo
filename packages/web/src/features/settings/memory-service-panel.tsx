@@ -278,8 +278,8 @@ export function MemoryConnectionForm(p: MemoryConnectionFormProps) {
   );
 }
 
-export function MemoryServicePanel({ settings, connected = true, onSettingsUpdated, onDirtyChange, onBusyChange }: {
-  settings: KuloSettingsView; connected?: boolean; onSettingsUpdated: (settings: KuloSettingsView) => void;
+export function MemoryServicePanel({ standalone, settings, connected = true, onSettingsUpdated, onDirtyChange, onBusyChange }: {
+  standalone?: boolean; settings: KuloSettingsView; connected?: boolean; onSettingsUpdated: (settings: KuloSettingsView) => void;
   onDirtyChange?: (dirty: boolean) => void; onBusyChange?: (busy: boolean) => void;
 }) {
   useI18n();
@@ -296,7 +296,7 @@ export function MemoryServicePanel({ settings, connected = true, onSettingsUpdat
   }));
   const [uninstall, setUninstall] = useState({ open: false, deleteData: false, jobId: null as string | null });
   const [builtinBusy, setBuiltinBusy] = useState(false);
-  const [expanded, setExpanded] = useState(() => Boolean(settings.blocks.memory.value.enabled));
+  const [expanded, setExpanded] = useState(() => Boolean(standalone || settings.blocks.memory.value.enabled));
   const [enabledErr, setEnabledErr] = useState<{
     msg: string; retry: { kind: "enabled" | "knowledge"; enabled: boolean; rev: number } | "sync";
   }>();
@@ -316,7 +316,7 @@ export function MemoryServicePanel({ settings, connected = true, onSettingsUpdat
   const bump = () => setTick((v) => v + 1);
   const loadErr = (c: unknown) => fmtErr(c, "读取配置失败", "Failed to load settings");
   useSettingsPending(pending === "save" || pending === "enabled" || pending === "knowledge" || local.busy);
-  useDirtyEffect(memoryConnectionDirty(conn.editor), onDirtyChange);
+  useDirtyEffect(memoryConnectionDirty(conn.editor) || local.dirty, onDirtyChange);
   useDirtyEffect(busy, onBusyChange);
 
   const remember = useCallback((block: MemoryBlock) => {
@@ -482,7 +482,7 @@ export function MemoryServicePanel({ settings, connected = true, onSettingsUpdat
 
   return (
     <div ref={formRef} className="kulo-settings-form gap-7">
-      <BuiltinMemorySection connected={connected} hindsightEnabled={savedMem.value.enabled} onBusyChange={setBuiltinBusy} />
+      {!standalone && <BuiltinMemorySection connected={connected} hindsightEnabled={savedMem.value.enabled} onBusyChange={setBuiltinBusy} />}
       <Disclosure isExpanded={expanded} onExpandedChange={setExpanded} className="min-w-0">
         <Disclosure.Heading level={2}>
           <Disclosure.Trigger className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-xl py-2 text-left">

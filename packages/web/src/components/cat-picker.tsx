@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Button, Popover } from "@heroui/react";
 import { useI18n } from "../kulo-i18n";
+import { KuloIcon } from "../kulo-icon";
 import { CatAvatar } from "./cat-avatar";
 import { CAT_APPEARANCES, type CatAppearanceId } from "./cat-catalog";
 import { saveCatPreferences, useCatPreferences } from "./cat-preferences";
@@ -28,8 +29,9 @@ export function CatPicker({ children }: { children: ReactNode }) {
             {CAT_APPEARANCES.map((a) => {
               const selected = preferences.appearance === a.id;
               return (
-                <Button key={a.id} size="sm" variant={selected ? "secondary" : "ghost"} className="kulo-cat-picker-choice" aria-label={t(a.labelZh, a.labelEn)} aria-pressed={selected} autoFocus={selected || (preferences.appearance === "auto" && a.id === "sunglasses")} onPress={() => choose(a.id)}>
+                <Button key={a.id} size="sm" variant="ghost" className="kulo-cat-picker-choice" aria-label={t(a.labelZh, a.labelEn)} aria-pressed={selected} autoFocus={selected || (preferences.appearance === "auto" && a.id === "sunglasses")} onPress={() => choose(a.id)}>
                   <CatAvatar appearance={a.id} animated={false} className="kulo-cat-picker-thumbnail" />
+                  {selected && <span className="kulo-cat-picker-check"><KuloIcon name="check" size={14} /></span>}
                 </Button>
               );
             })}

@@ -18,6 +18,7 @@ import {
   type MemoryCallerContext,
 } from "./hindsight.js";
 import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
+import { isWorkerRelayCommitted } from "./scheduler-relay.js";
 import { KuloStateDoc, resolveTicketExecutionScope } from "./state.js";
 import { memoryCallerFromState } from "./tools-memory.js";
 import { KuloWorkingMemoryDoc, isSuspiciousMemoryInstruction, type WorkingMemoryRecord } from "./working-memory.js";
@@ -52,7 +53,7 @@ export const MEMORY_PRIVATE_RETAIN_TASK_NAME = "kulo.memory-private-retain";
 
 interface WorklogInput {
   sourceId: string; caller: Omit<MemoryCallerContext, "isValidTicket">; title: string; content: string;
-  timestamp: number; operationId: string; connection: string;
+  timestamp: number; operationId: string; connection: string; relayKey?: string;
 }
 interface PrivateRetainInput {
   sourceId: string; recordId: string; conversationId: number; title: string; content: string;
@@ -163,8 +164,8 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
             if (!auth.authorized) {
               await commitReceipt(runtime, sourceId, context, (r, _d, now) => {
                 if (r) {
-                  setRec(r, "revoked", now, auth.reason ?? "REVOKED");
-                  r.revokedAt ??= now;
+                  setRec(r, spec.source === "worklog" ? "cancelled" : "revoked", now, auth.reason ?? "REVOKED");
+                  if (spec.source !== "worklog") r.revokedAt ??= now;
                 }
                 return DONE;
               });
@@ -196,7 +197,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
         },
         poll: async (task, runtime, context) => {
           const config = host.getMemoryConfig(), { sourceId } = task.input;
-          const auth = spec.checkAuth ? await spec.checkAuth(task.input, context) : { authorized: true };
+          const auth = spec.source !== "worklog" && spec.checkAuth ? await spec.checkAuth(task.input, context) : { authorized: true };
           if (!config.enabled || connFingerprint(config, spec.role) !== task.input.connection) {
             await cancel(runtime, sourceId, config, context);
             return;
@@ -217,7 +218,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
               if (terminal) pruneReceipts(doc);
               return terminal ? DONE : { status: "sleeping", until: now + nextDelay, checkpoint: { phase: "poll", polls: polls + 1 } };
             }, false);
-            if (changed || terminal || spec.checkAuth) host.onChange?.();
+            if (changed || terminal || spec.source !== "worklog") host.onChange?.();
           } catch (error) {
             if (!(error instanceof HindsightAccessError) || runtime.signal.aborted) throw error;
             let changed = false;
@@ -229,7 +230,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
               }
               return error.diagnostic.retryable ? { status: "sleeping", until: now + 30_000, checkpoint: { phase: "poll", polls: polls + 1 } } : DONE;
             }, false);
-            if (changed || !error.diagnostic.retryable || spec.checkAuth) host.onChange?.();
+            if (changed || !error.diagnostic.retryable || spec.source !== "worklog") host.onChange?.();
           }
         },
       },
@@ -246,6 +247,12 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     name: "kulo.memory-worklog", bank: "shared", role: "worker", source: "worklog",
     getCaller: (i) => i.caller, getReceipt: (d, sid) => d.worklogs[sid],
     isSubmitEnabled: (c) => c.enabled && c.accessMode !== "private-only",
+    checkAuth: async ({ relayKey, caller }, ctx) => {
+      if (relayKey === undefined) return { authorized: true };
+      const ticketId = caller.ticketId;
+      const authorized = Boolean(ticketId && await host.getHarness().commit((tx) => isWorkerRelayCommitted(tx, ticketId, relayKey), ctx));
+      return { authorized, reason: "RELAY_EXPIRED" };
+    },
   });
   const privateRetainTask = createRetainTask<PrivateRetainInput>({
     name: MEMORY_PRIVATE_RETAIN_TASK_NAME, bank: "private", role: "router", source: "document",
@@ -266,7 +273,9 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
       return;
     }
     const operationId = memoryOperationId(params.sourceId), documentId = memoryDocumentId(params.caller, title);
+    const relayKey = params.source === "external_report" ? params.ticket.finalRelay?.key : undefined;
     await host.getHarness().commit(async (tx) => {
+      if (relayKey !== undefined && !await isWorkerRelayCommitted(tx, params.ticket.id, relayKey)) return;
       const doc = await tx.doc(MemoryLifecycleDoc);
       if (doc.worklogs[params.sourceId]) return;
       const timestamp = Date.now();
@@ -282,7 +291,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
       }
       receipt.taskId = Number(await tx.createTask(
         worklogTask,
-        { sourceId: params.sourceId, caller: params.caller, title, content: params.content, timestamp, operationId, connection: connFingerprint(engine.config) },
+        compact({ sourceId: params.sourceId, caller: params.caller, title, content: params.content, timestamp, operationId, connection: connFingerprint(engine.config), relayKey }),
         { ownership: { kind: "conversation" }, conversationId: params.conversationId as never, background: true },
       ));
       pruneReceipts(doc);

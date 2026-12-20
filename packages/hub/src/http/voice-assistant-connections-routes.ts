@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type http from "node:http";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as P from "@kulo/protocol";
 import {
   COMPOSIO_PRESET_ID, createComposioConnectLink, createComposioSession, disconnectComposioAccount,
@@ -9,6 +10,7 @@ import type { KuloConnections } from "../connections.js";
 import { KuloHttpError } from "../core/errors.js";
 import { compact, isRecord, readNonEmptyString } from "../core/validation.js";
 import { isNonPublicMcpUrl } from "../mcp-presets.js";
+import { assertMediaTarget } from "../upload-access.js";
 import { VoiceError } from "../voice-service.js";
 import {
   assertHttpSameOrigin, createHubRouter, jsonResponse, optBool, optStr, qStr,
@@ -147,7 +149,7 @@ const router = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/voice/call/probe", (c) => c.hub.voice.probeCall()],
   ["POST", "/api/voice/transcribe", async (c) => ({
     transcript: (await c.hub.transcribeVoiceAsset(reqStr(c.body.assetId, c.err), {
-      topicId: optStr(c.body.topicId, c.err), principalId: c.currentDevice(c.req, c.parsedUrl),
+      topicId: optStr(c.body.topicId, c.err), projectId: optStr(c.body.projectId, c.err), principalId: c.currentDevice(c.req, c.parsedUrl),
     })).transcript,
   }), { keys: ["assetId", "topicId", "projectId", "clientId"], err: () => new VoiceError(400, "invalid_voice_transcription", "语音转文字请求无效。") }],
   ["POST", "/api/voice/synthesize", async (c) => {
@@ -157,15 +159,29 @@ const router = createHubRouter<HubHttpRouteContext>([
       writeResponse(c.res, 200, { "content-type": audio.mimeType, "content-length": audio.bytes.length, "x-content-type-options": "nosniff", "cache-control": "no-store" }, audio.bytes);
     }
   }, { keys: ["text", "clientId", "preview"], err: () => new VoiceError(400, "invalid_voice_synthesis", "语音合成请求无效。") }],
-  ["POST", "/api/voice/calls", async (c) => jsonResponse(201, await c.hub.voiceCalls.create({
-    topicId: reqStr(c.body.topicId, c.err), clientId: reqStr(c.body.clientId, c.err),
-    commandId: reqStr(c.body.commandId, c.err), principalId: c.currentDevice(c.req, c.parsedUrl),
-  })), { keys: ["topicId", "projectId", "clientId", "commandId"], err: () => new VoiceError(400, "invalid_voice_call", "通话请求无效。") }],
+  ["POST", "/api/voice/calls", async (c) => {
+    const topicId = reqStr(c.body.topicId, c.err), projectId = optStr(c.body.projectId, c.err);
+    await assertMediaTarget(c.hub.harness, { topicId, projectId }, BACKGROUND_CONTEXT);
+    return jsonResponse(201, await c.hub.voiceCalls.create({
+      topicId, clientId: reqStr(c.body.clientId, c.err), webrtc: optBool(c.body.webrtc, c.err),
+      commandId: reqStr(c.body.commandId, c.err), principalId: c.currentDevice(c.req, c.parsedUrl),
+    }));
+  }, { keys: ["topicId", "projectId", "clientId", "commandId", "webrtc"], err: () => new VoiceError(400, "invalid_voice_call", "通话请求无效。") }],
   ["GET", "/api/voice/calls/:callId/transcript", async (c) => ({ callId: c.params.callId!, turns: await c.hub.getVoiceCallTranscript(qStr(c, "topicId")?.trim() || "root", c.params.callId!) })],
   ["DELETE", "/api/voice/calls/:callId", async (c) => {
     await c.hub.voiceCalls.end(c.params.callId!, c.currentDevice(c.req, c.parsedUrl));
     return { ok: true };
   }],
+  ["GET", "/api/ongoing-tasks", async (c) => {
+    if (c.authority.isSshPrincipal || (!c.authority.hasOwnerHubControl && !c.authority.isTrustedMobilePeer)) {
+      throw httpErr(403, "assistant_forbidden", "请通过受信任的 Kulo 客户端查看持续任务。");
+    }
+    return c.hub.ongoingTasks.list();
+  }],
+  ["POST", "/api/ongoing-tasks/action", async (c) => {
+    assertAsst(c, true, "请在 Kulo 中修改持续任务。", "请通过受信任的 Kulo 客户端修改持续任务。");
+    return c.hub.ongoingTasks.act(c.body);
+  }, { json: "obj", maxBytes: 4096 }],
   ["GET", "/api/assistant", async (c) => ({ ...(await c.hub.getAssistantWorkspace()), ...hostFlags(c) })],
   asstCfg("configure", "助手通知配置", 64 * 1024, async (c) =>
     await c.hub.configureAssistantNotifications(compact({
@@ -181,9 +197,13 @@ const router = createHubRouter<HubHttpRouteContext>([
     assertAsst(c, false, "请在 Kulo 中修改后台处理模型。", "请通过受信任的 Kulo 客户端修改后台处理模型。", false);
     const b = c.body;
     const mode = b.mode;
-    if (mode !== "auto" && mode !== "local-managed" && mode !== "kulo-provider") throw httpErr(400, "", "后台模型模式无效。");
     const withWs = qStr(c, "includeWorkspace") === "1";
     const wrap = async (extra: Record<string, unknown>) => compact({ ...extra, snapshot: withWs ? await c.hub.getAssistantWorkspace() : undefined, ...hostFlags(c) });
+    if (b.action === "authorize_cloud" || b.action === "revoke_cloud") {
+      if (mode !== undefined) throw httpErr(400, "", "请分开设置模型与云端授权。");
+      return wrap({ backgroundModel: await c.hub.ambientModel.configureCloudAccess(b) });
+    }
+    if (mode !== "auto" && mode !== "local-managed" && mode !== "kulo-provider") throw httpErr(400, "", "后台模型模式无效。");
     if (mode === "local-managed") {
       const adv = c.hub.ambientModel.advise();
       const engine = b.engine === "omlx" || b.engine === "ollama" ? b.engine : (adv.recommendedEngine ?? "omlx");

@@ -21,6 +21,7 @@ export interface ApnsRelaySendOptions {
 export interface ApnsRelaySendInput {
   relayOrigin: string; request: PushRelaySendRequest; createdAt: number;
   generation?: number; proxyUrl?: string; shouldSend?: () => boolean;
+  authorize?: () => Promise<boolean>;
 }
 export interface ApnsRelaySendResult {
   ok: boolean; status?: number; reason?: string; apnsId?: string;
@@ -105,7 +106,7 @@ const addrOf = (u: URL) => {
 
 function postRelay(
   { url, proxy }: { url: URL; proxy?: URL }, body: Buffer, opts: ApnsRelaySendOptions,
-  signal: AbortSignal, gate: () => string | undefined, now: () => number, deadline: number,
+  signal: AbortSignal, gate: () => string | undefined, now: () => number, deadline: number, authorize?: ApnsRelaySendInput["authorize"],
 ): Promise<{ result: ApnsRelaySendResult; retryable: boolean }> {
   return new Promise((resolve) => {
     let tunnel: net.Socket | undefined, sock: net.Socket | undefined, req: http.ClientRequest | undefined;
@@ -144,9 +145,11 @@ function postRelay(
           method: "POST", maxHeaderSize: MAX_RES, createConnection: () => dst,
           headers: { host: url.host, accept: "application/json", "content-type": "application/json; charset=utf-8", "content-length": body.length },
         }, onRes).on("error", fail).once("close", () => { if (!received?.complete) closed(); }).once("finish", () => { wrote = true; });
-        req.once("socket", () => {
+        req.once("socket", async () => {
           if (settled) return;
           try {
+            if (authorize && !await authorize()) return fail(new RelayErr("DispatchSuppressed"));
+            if (settled) return;
             const stop = gate();
             if (stop) return fail(new RelayErr(stop));
             if (dst.destroyed || !dst.writable) return closed();
@@ -218,7 +221,7 @@ export class ApnsRelaySender {
       if (estimateRelayApnsBytes(p.data, p.data.enc) > APNS_MAX_PAYLOAD_BYTES) return { ok: false, reason: "PayloadTooLarge" };
       const body = Buffer.from(JSON.stringify(p.data));
       for (let retry = 0; ; retry++) {
-        const { result, retryable } = await postRelay(target, body, this.#opts, sig, gate, this.#now, deadline);
+        const { result, retryable } = await postRelay(target, body, this.#opts, sig, gate, this.#now, deadline, input.authorize);
         if ((result.status === 403 && (result.reason === "InvalidProviderToken" || result.reason === "MissingProviderToken")) ||
             (result.status === 503 && CIRCUIT.has(result.reason ?? ""))) {
           if (!sig.aborted && gen === this.#gen) this.#breakerUntil = this.#now() + 60_000;

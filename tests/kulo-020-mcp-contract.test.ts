@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { AssistantEntry, defineEntry, type JsonObject, type ConversationId } from "@earendil-works/pi-durable";
 import {
   EnvManager, isValidExternalStreamDelta,
   type ExternalAgentToolHandler, type MainBrainToolHandler,
@@ -98,7 +99,8 @@ async function seedProjectAndTicket(hub: KuloHub, opts: {
   androidDeviceIds?: string[]; connectionIds?: string[]; allowSubagents?: boolean;
   collabDepth?: number; collabAncestors?: string[]; role?: string; kind?: ExternalAgentKind;
 }) {
-  const ws = useTempDir(`kulo-ws-${opts.id}-`);
+  const project = opts.projectId ? await hub.projects.get(opts.projectId, BG) : undefined;
+  const ws = project?.workspaceDir ?? useTempDir(`kulo-ws-${opts.id}-`);
   const scratch = useTempDir(`kulo-scr-${opts.id}-`);
   const runId = `run-${opts.id}`;
   await hub.harness.commit(async (tx) => {
@@ -107,6 +109,7 @@ async function seedProjectAndTicket(hub: KuloHub, opts: {
       id: opts.id, commandId: `cmd-${opts.id}`, title: `Ticket ${opts.id}`, goal: "Verify MCP contract",
       scope: ws, role: opts.role ?? (opts.readOnly ? "scout" : "coder"), status: "running",
       envId: opts.envId ?? "local", workspaceDir: ws, scratchDir: scratch, projectId: opts.projectId,
+      directoryId: project?.directoryId, grantRevision: project?.grantRevision, projectRevision: project?.revision,
       workerConversationId: opts.convId, originConversationId: 1, originTopicId: "root",
       runEpoch: 1, readOnly: opts.readOnly, createdAt: 1, updatedAt: 1,
       ...(opts.androidDeviceIds ? { androidDeviceIds: opts.androidDeviceIds, executionDomain: "android" as const } : {}),
@@ -193,8 +196,9 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     const connGrantSpy = vi.spyOn(bridge, "grant").mockResolvedValue({ ticketId: "T-CONN", connectionIds: ["conn-1"] } as never);
     const connUseSpy = vi.spyOn(bridge, "use").mockResolvedValue({ kind: "mcp", output: "ok" } as never);
 
-    let turnToken = "";
+    let turnToken = "", runId = "", taskId = "", runEpoch = 0;
     let permTaskId = "";
+    let permKind: ExternalAgentKind = "codex";
     const respondReqs: unknown[] = [];
     let releaseRun!: () => void;
     const runHold = new Promise<void>((r) => void (releaseRun = r));
@@ -202,6 +206,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (_envId, req) => {
       if (req.operation === "run" && req.mainBrain) {
         turnToken = req.mainBrain.turnToken;
+        ({ requestId: runId, taskId, runEpoch } = req);
         return {
           type: "run",
           run: { id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: "antigravity", state: "running", text: "", events: [], permissions: [], nextSequence: 1, quiescent: false },
@@ -211,7 +216,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
         respondReqs.push(req);
         return {
           type: "run",
-          run: { id: req.runId, taskId: permTaskId, runEpoch: 1, kind: "codex", state: "running", text: "", events: [], permissions: [], nextSequence: 2, quiescent: false },
+          run: { id: req.runId, taskId: permTaskId, runEpoch: 1, kind: permKind, state: "running", text: "", events: [], permissions: [], nextSequence: 2, quiescent: false },
         };
       }
       if (req.operation === "inspect" && req.runId.startsWith("mb-")) await runHold;
@@ -227,10 +232,20 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       };
     });
 
+    const other = await hub.createTopic("Earlier discussion");
+    await hub.harness.commit(async tx => {
+      const cid = other.conversationId as ConversationId, text = "核对原话，周会时间改为九点半";
+      await tx.appendEntry(KuloUserEntry, cid, {
+        data: { kuloContentVersion: 1, text, attachments: [], projectScope: null, createdAt: 1 },
+        model: [{ role: "user", content: text, timestamp: 1 }],
+      });
+      await tx.appendEntry(defineEntry<JsonObject>(AssistantEntry.kind), cid, { data: {}, model: [textTurn("收到")] });
+    }, BG);
+    await hub.memoryRuntime.builtinMemory.history.drain();
     const msgPromise = hub.sendUserMessage("Run full capability audit", {}, BG);
     await waitFor(() => turnToken.length > 0);
     const mbMcp = await startMainBrainMcp({
-      runId: "r-mb", taskId: "main-brain-conv-1", runEpoch: 1, cwd: dir, conversationId: 1, turnToken,
+      runId, taskId, runEpoch, cwd: dir, conversationId: 1, turnToken,
       handler: (inv) => cap.getMb()({ ...inv, envId: "local" }),
     });
     registerCleanup(() => mbMcp.close());
@@ -242,10 +257,18 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect((await cli.call("kulo_task", { action: "status" })).error?.code).toBe(-32602);
 
     // 1. kulo_memory (retain, recall, history_search, secret block)
-    expect((await cli.call("kulo_memory", { action: "retain", content: "User prefers dark mode" })).isError).toBe(false);
+    const suggestion = await cli.call("kulo_memory", { action: "retain", content: "User prefers dark mode" });
+    expect(suggestion.isError).toBe(false);
+    expect(suggestion.json).toMatchObject({ status: "pending_review", inserted: false });
     expect((await cli.call("kulo_memory", { action: "retain", content: "Bearer sk-ant-api03-1234567890abcdef1234567890" })).isError).toBe(true);
     expect((await cli.call("kulo_memory", { action: "recall", query: "dark mode", budget: "low" })).json.engine).toBe("builtin");
     expect((await cli.call("kulo_memory", { action: "history_search", query: "capability" })).isError).toBe(false);
+    const quotes = await cli.call("kulo_memory", { action: "history_search", query: "核对原话 周会", mode: "keywords", scope: "personal" });
+    expect(quotes.json?.matches).toHaveLength(1);
+    const ref = quotes.json.matches[0].ref;
+    const original = await cli.call("kulo_memory", { action: "history_read", ref, offset: 0, max_chars: 100 });
+    expect(original.json?.text).toContain("周会时间改为九点半");
+    expect(original.json).not.toHaveProperty("messageId");
 
     // 2. kulo_dispatch + 3. kulo_tasks
     const disp = await cli.call("kulo_dispatch", {
@@ -269,13 +292,18 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       tk.status = "running";
       delete tk.waiting;
       tk.runEpoch = 1;
+      delete tk.finalRelay;
+      delete tk.finalRelayPending;
+      delete tk.deliveryClaim;
+      permKind = tk.externalExecution!.binding.kind;
       tk.externalExecution = {
+        ...tk.externalExecution!,
         runId: "r-perm",
-        binding: { kind: "codex", envId: "local", verifiedAt: 1 },
         pendingPermissions: [{ id: "p-1", title: "Allow?", choices: [{ id: "c-1", label: "Yes" }] }],
       };
     }, BG);
-    expect((await cli.call("kulo_tasks", { action: "approve_permission", task_id: tid, permission_id: "p-1", run_epoch: 1, mode: "decide", choice_id: "c-1" })).isError).toBe(false);
+    const permission = await cli.call("kulo_tasks", { action: "approve_permission", task_id: tid, permission_id: "p-1", run_epoch: 1, mode: "decide", choice_id: "c-1" });
+    expect(permission.isError, permission.text).toBe(false);
     expect(respondReqs.length).toBeGreaterThan(0);
     const hostDecideSpy = vi.spyOn(hub._rt.hostActions, "decide").mockResolvedValue({ ok: true } as never);
     expect((await cli.call("kulo_tasks", { action: "decide_host_action", request_id: "h-1", decision: "approve" })).isError).toBe(false);
@@ -294,6 +322,15 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     });
     expect(chk.isError).toBe(false);
     const chkId = chk.json.checkin.id as string;
+    const skip = { action: "checkin_skip", checkin_id: chkId, plan_version: chk.json.checkin.version, expected_at: chk.json.checkin.nextRunAt };
+    const next = await cli.call("kulo_schedule", skip);
+    expect(next.isError).toBe(false);
+    expect(next.json.checkin.nextRunAt).toBeGreaterThan(skip.expected_at);
+    expect((await cli.call("kulo_schedule", skip)).isError).toBe(true);
+    const move = { action: "checkin_move", checkin_id: chkId, plan_version: next.json.checkin.version, expected_at: next.json.checkin.nextRunAt };
+    const nextAt = move.expected_at + 1800000;
+    expect((await cli.call("kulo_schedule", move)).error).toMatchObject({ code: -32602 });
+    expect((await cli.call("kulo_schedule", { ...move, next_at: nextAt })).json.checkin).toMatchObject({ id: chkId, nextRunAt: nextAt });
     expect((await cli.call("kulo_schedule", { action: "checkin_pause", checkin_id: chkId })).isError).toBe(false);
     expect((await cli.call("kulo_schedule", { action: "checkin_resume", checkin_id: chkId })).isError).toBe(false);
     expect((await cli.call("kulo_schedule", { action: "checkin_delete", checkin_id: chkId })).json.deleted).toBe(true);
@@ -436,6 +473,17 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     const projA = await hub.projects.create({ name: "ProjA", deviceId: "local", workspaceDir: useTempDir("kulo-pa-"), commandId: "pa-1" }, BG);
     const projB = await hub.projects.create({ name: "ProjB", deviceId: "local", workspaceDir: useTempDir("kulo-pb-"), commandId: "pb-1" }, BG);
 
+    // Exercise the actual reset before seeding synthetic worker conversations.
+    const memory = hub.memoryRuntime.builtinMemory;
+    const capAssembly = hub._rt.capAssembly!;
+    await capAssembly.livingSummary.updateFromTurn({ userText: "Old preference", assistantText: "Noted" });
+    await capAssembly.livingSummary.updateFromTurn({ projectId: projA.id, userText: "Old project milestone", assistantText: "Noted" });
+    expect(await capAssembly.livingSummary.readGlobal()).toContain("Old preference");
+    expect(await capAssembly.livingSummary.readProject(projA.id)).toContain("Old project milestone");
+    await memory.clearAll({ confirm: true, expectedEpoch: memory.getCurrentEpochs().clearTargetEpoch, operationId: "reset-summaries" });
+    expect(await capAssembly.livingSummary.readGlobal()).toBe("");
+    expect(await capAssembly.livingSummary.readProject(projA.id)).toBe("");
+
     const wProj = await seedProjectAndTicket(hub, { id: "T-PROJ", convId: 2, projectId: projA.id, readOnly: false, allowSubagents: true });
     const wRo = await seedProjectAndTicket(hub, { id: "T-RO", convId: 3, projectId: projA.id, readOnly: true, allowSubagents: true });
     const wAndRo = await seedProjectAndTicket(hub, { id: "T-ANDRO", convId: 8, readOnly: true, androidDeviceIds: ["phone-1"] });
@@ -488,24 +536,28 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect((await mcEph.call("kulo_web", { action: "search", query: "kulo" })).isError).toBe(true);
 
     // LivingSummary: Main Brain + worker_project + worker_ephemeral isolation + no health/secret writes
-    const capAssembly = hub._rt.capAssembly!;
     await capAssembly.capabilityKernel.livingSummary({ scope: "main", conversationId: 1 }, { action: "update", summary: "Global baseline pref" });
     expect((await mcProj.call("kulo_living_summary", { action: "update", summary: "Alpha schema ready", section: "decisions" })).isError).toBe(false);
     expect((await mcProj.call("kulo_living_summary", { action: "append", summary: "Alpha tests green", section: "progress" })).isError).toBe(false);
+    await capAssembly.livingSummary.updateFromTurn({ projectId: projA.id, userText: "Alpha milestones", assistantText: "Ready" });
 
     const projRead = (await mcProj.call("kulo_living_summary", { action: "read" })).json;
     expect(projRead.scope).toBe("worker_project");
     expect(projRead.summary).toContain("Alpha schema ready");
     expect(projRead.summary).toContain("Alpha tests green");
-    expect(projRead.summary).toContain("Global baseline pref");
+    expect(projRead.summary).toContain("Alpha milestones");
+    expect(projRead.summary).not.toContain("Global baseline pref");
+    expect(await capAssembly.livingSummary.readForScope({ scope: "main", projectId: projA.id })).toBe(projRead.summary);
+    const personal = await capAssembly.livingSummary.readGlobal();
+    expect(personal).toContain("Global baseline pref");
+    expect(personal).not.toContain("Alpha");
 
     const ephRead = (await mcEph.call("kulo_living_summary", { action: "read" })).json;
     expect(ephRead.scope).toBe("worker_ephemeral");
-    expect(ephRead.summary).toContain("Global baseline pref");
-    expect(ephRead.summary).not.toContain("Alpha schema ready");
+    expect(ephRead.summary).toBe("");
 
     const projBRead = (await mcProjB.call("kulo_living_summary", { action: "read" })).json;
-    expect(projBRead.summary).not.toContain("Alpha schema ready");
+    expect(projBRead.summary).toBe("");
 
     // Ephemeral & ReadOnly cannot write; health/secrets blocked
     expect((await mcRo.call("kulo_living_summary", { action: "update", summary: "blocked ro" })).isError).toBe(true);
@@ -513,6 +565,21 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect((await mcProj.call("kulo_living_summary", { action: "append", summary: "HRV 54ms and 68 bpm", section: "findings" })).isError).toBe(true);
     expect((await mcProj.call("kulo_living_summary", { action: "append", summary: "Token sk-ant-api03-1234567890abcdef1234567890", section: "findings" })).isError).toBe(true);
     expect(await capAssembly.livingSummary.readProject(projA.id)).not.toContain("HRV");
+
+    const privateMode = vi.spyOn(memory, "getExternalMemoryMode").mockReturnValue("none");
+    expect((await mcProj.call("kulo_living_summary", { action: "read" })).json.summary).toBe("");
+    expect((await mcProj.call("kulo_living_summary", { action: "append", summary: "Blocked write" })).isError).toBe(true);
+    expect(await capAssembly.livingSummary.readProject(projA.id)).toBe(projRead.summary);
+    privateMode.mockRestore();
+    await hub.harness.commit(async (tx) => {
+      (await tx.doc(KuloStateDoc)).tickets["T-PROJ"]!.grantRevision = projA.grantRevision + 1;
+    }, BG);
+    expect((await mcProj.call("kulo_living_summary", { action: "read" })).isError).toBe(true);
+    expect((await mcProj.call("kulo_living_summary", { action: "update", summary: "Stale grant" })).isError).toBe(true);
+    expect(await capAssembly.livingSummary.readProject(projA.id)).toBe(projRead.summary);
+    await hub.harness.commit(async (tx) => {
+      (await tx.doc(KuloStateDoc)).tickets["T-PROJ"]!.grantRevision = projA.grantRevision;
+    }, BG);
 
     // Collab call: dispatch, depth=2 limit, cycle detection
     const dispSpy = vi.spyOn(hub._rt.ticketDispatch, "dispatchTicket").mockResolvedValue({ id: "T-SUB", status: "queued" } as never);
@@ -580,6 +647,11 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     await expect(kernel.present({ scope: "main" }, { action: "bogus" })).rejects.toMatchObject({ code: "invalid_arguments" });
     await expect(kernel.livingSummary({ scope: "main" }, { action: "read", section: "invalid_sec" })).rejects.toMatchObject({ code: "invalid_arguments" });
     await expect(kernel.livingSummary({ scope: "worker", ticketId: "T-1", projectId: "P-1" }, { action: "read", ticket_id: "T-2" })).rejects.toMatchObject({ code: "capability_forbidden" });
+    await expect(kernel.livingSummary({ scope: "worker" }, { action: "read" })).rejects.toMatchObject({ code: "capability_forbidden" });
+    await expect(kernel.livingSummary({ scope: "worker", ticketId: "T-1" }, { action: "read", projectId: "P-1" }))
+      .resolves.toMatchObject({ scope: "worker_ephemeral", summary: "" });
+    await expect(kernel.livingSummary({ scope: "main", projectId: " " }, { action: "update", summary: "x" }))
+      .rejects.toMatchObject({ code: "capability_forbidden" });
 
     // readOnly enforcement across every capability
     const roCtx = { scope: "worker" as const, ticketId: "T-1", projectId: "P-1", readOnly: true, androidDeviceIds: ["p1"] };
@@ -736,6 +808,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     let mode: "fast_ready" | "slow" | "prelaunch_reject" | "perm_auto" = "slow";
     const respondedPerms: Array<{ runId: string; permissionId: string; choiceId: string }> = [];
     const stagedDiffSummary = {
+      digest: "a".repeat(64),
       hasChanges: true, added: ["new.ts"], modified: ["app.ts"], deleted: [], conflictFiles: [],
       unifiedPreview: "--- a/app.ts\n+++ b/app.ts\n-export const v = 1;\n+export const v = 2;\n", truncated: false,
     };
@@ -885,7 +958,9 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
 
     const applyRes = await cli.call("kulo_tasks", { action: "apply", task_id: stagedTid });
     expect(applyRes.isError).toBe(false);
-    expect(applyRes.json.appliedModified).toEqual(["app.ts"]);
+    expect(applyRes.json.status).toBe("awaiting_user_confirmation");
+    expect(applyRes.json.requestId).toBe(askRes.json.requestId);
+    expect(applyRes.json.appliedModified).toBeUndefined();
 
     // Clear earlier slow tickets so 4F/4G/4H have immediate free slots and no write conflicts on proj.id
     for (const tid of [dAlt.json.ticket.id, dRawCli.json.ticket.id, dInf.json.ticket.id, dWsManaged.json.ticket.id]) {
@@ -966,6 +1041,17 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       id: "r-fallback-1", taskId: dPerm.json.ticket.id, runEpoch: 1, kind: "opencode",
       state: "waiting", text: "", events: [], permissions: [], nextSequence: 3, quiescent: false,
     });
+    // Replacing a run id cannot reopen a settled inline delivery or authorize its permission.
+    expect(await ensureExternalPermissionUserFallback(hub, {
+      ticketId: dPerm.json.ticket.id, permissionId: "perm-fb-in-scope", runEpoch: 1, conversationId: convId,
+    }, BG)).toBe(false);
+    expect(respondedPerms.some((r) => r.permissionId === "perm-fb-in-scope")).toBe(false);
+    await hub.harness.commit(async (tx) => {
+      const tk = (await tx.doc(KuloStateDoc)).tickets[dPerm.json.ticket.id]!;
+      delete tk.finalRelay;
+      delete tk.finalRelayPending;
+      delete tk.deliveryClaim;
+    }, BG);
     expect(await ensureExternalPermissionUserFallback(hub, {
       ticketId: dPerm.json.ticket.id, permissionId: "perm-fb-in-scope", runEpoch: 1, conversationId: convId,
     }, BG)).toBe(true);

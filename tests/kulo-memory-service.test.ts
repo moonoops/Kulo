@@ -57,6 +57,7 @@ import { MainBrainAcpRunner } from "../packages/hub/src/main-brain-acp-runner.js
 import {
   RECALLED_HINDSIGHT_MEMORY_OPEN, RECALLED_MEMORY_CLOSE, RECALLED_MEMORY_OPEN,
   createMainBrainAutoRecall, formatHindsightRecalledMemoryBlock, formatRecalledMemoryBlock,
+  isShortDeicticFollowUp,
 } from "../packages/hub/src/main-brain-auto-recall.js";
 import { createMainBrainMemoryBridge, resolveMainBrainHindsightCaller } from "../packages/hub/src/main-brain-memory-bridge.js";
 import { HubMemoryRuntime } from "../packages/hub/src/hub-memory-runtime.js";
@@ -1486,8 +1487,9 @@ const retain = (s: BuiltinMemoryStore, content: string, o: Partial<RetainIn> = {
     sourceId: `s-${++seq}`, evidenceLevel: "user_decision", category: "fact", content, ...o });
 const recall = (s: BuiltinMemoryStore, q: string, o: Partial<RecallIn> = {}) => s.recall(q, { callerRole: "router",
   bank: "private", ...o });
-const tRet = (s: BuiltinMemoryService, content: string, callId: string) => s.retainFromTool({ caller: BM_ROUTER,
-  bank: "private", content, callId }, BG);
+// Seed a previously approved legacy record for clear/revoke/recall tests. New AI proposals cannot write this bank directly.
+const tRet = (s: BuiltinMemoryService, content: string, callId: string) => retain(s.store, content,
+  { sourceId: "tool:private:" + callId, expectedAppliedClearEpoch: s.getCurrentEpochs().clearTargetEpoch });
 const tRec = (s: BuiltinMemoryService, query: string) => s.recallForTool({ caller: BM_ROUTER, bank: "private", query }, BG);
 const clr = (s: BuiltinMemoryService, expectedEpoch: number, operationId: string) => s.clearAll({ confirm: true,
   expectedEpoch, operationId }, BG);
@@ -2253,10 +2255,10 @@ describe("Shared Memory Isolation, Dual-Bank Probe & Lightweight External Dispat
     const gSvc = new ExternalAgentService({ envId: "local", rootDir: j(gDir, "ws"), projectRegistry: gReg,
       toolHandler: vi.fn(async () => ({})) });
     registerCleanup(() => gSvc.close());
-    const started = await gSvc.request({ ...gReq, cwd: gGrant.workspaceDir, directoryId: gGrant.directoryId,
-      grantRevision: gGrant.revision } as Extract<ExternalAgentRequest, { operation: "run" }>);
-    eq([started.type === "run" ? started.run.stagedCwd : undefined, fs.existsSync(j(gReg.scratchRoot, "T-0023/staged"))],
-      [undefined, false]);
+    const grokRun = { ...gReq, cwd: gGrant.workspaceDir, directoryId: gGrant.directoryId,
+      grantRevision: gGrant.revision } as Extract<ExternalAgentRequest, { operation: "run" }>;
+    await expect(gSvc.request(grokRun)).rejects.toThrow("Staged workspace requires a project and supported ticket execution");
+    expect(fs.existsSync(j(gReg.scratchRoot, "T-0023/staged"))).toBe(false);
 
     const seenReqs: ExternalAgentRequest[] = [];
     const ext = defaultMockRolesAndClients({ includeReadOnly: true });
@@ -2449,6 +2451,8 @@ describe("BuiltinMemory auto-recall wiring, stopword FTS, UTC date bounds & memo
 
 describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & idle busy guard", () => {
   it("strips structured message/date prefixes and stops boosting bare years/dates as exact identifiers", async () => {
+    eq(stripStructuredQueryPrefixes("[2026-12-10 14:54 (Thu, +08:00) | MacBook]\nWhat espresso machine did I buy?"),
+      "What espresso machine did I buy?");
     eq(stripStructuredQueryPrefixes("[2026-12-10 14:54:40 (Thu, UTC+08:00) | 发消息设备: MacBook (mac-1)]\nWhat espresso machine did I buy?"),
       "What espresso machine did I buy?");
     eq(stripStructuredQueryPrefixes("[2026-12-10 14:54:40 (Thu, UTC+08:00) | 发消息设备: Mac]\nCurrent date: 2023/05/30 (Tue) 12:34\nWhich show did I enjoy?"),
@@ -2551,11 +2555,13 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
     const call = (args: Record<string, unknown>, cid = activeTurn.conversationId) =>
       dispatch({ scopeKind: "main", allowSubagents: false, envId: "local", conversationId: cid, turnToken: "tok", name: "kulo_memory", args });
 
-    // 1. Scoped retain writes real topicId + numeric conversationId + projectId (not "main-brain"/global)
-    const retTopic = await call({ action: "retain", content: "Alpha prefers oat milk latte", scope: "topic" }) as { engine: string; id: string };
-    is(retTopic.engine, "builtin");
-    const retDefault = await call({ action: "retain", content: "Alpha uses pnpm 11 in repo" }) as { engine: string; id: string };
-    is(retDefault.engine, "builtin");
+    // 1. An unverified legacy turn cannot silently create a user decision via retain.
+    await expect(call({ action: "retain", content: "Alpha prefers oat milk latte", scope: "topic" })).rejects.toMatchObject({ status: 409 });
+    await expect(call({ action: "retain", content: "Alpha uses pnpm 11 in repo" })).rejects.toMatchObject({ status: 409 });
+    // Existing, approved v0.2.0 rows remain scoped, searchable and removable.
+    for (const [scopeKind, content] of [["topic", "Alpha prefers oat milk latte"], ["project", "Alpha uses pnpm 11 in repo"]] as const) {
+      await retain(svc.store, content, { scopeKind, projectId: "proj-alpha", topicId: "topic-alpha", conversationId: cidA });
+    }
 
     // Verify stored metadata via scope-filtered recall & topic purge
     const topicOnly = await call({ action: "recall", query: "oat milk latte", scope: "topic" }) as {
@@ -2705,6 +2711,8 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
     has(framed, RECALLED_MEMORY_CLOSE);
     has(framed, "[2023-05-24]");
     has(framed, "[REDACTED]");
+    expect(framed.length).toBeLessThanOrEqual(800);
+    expect(framed).not.toContain("Relevant prior facts retrieved automatically");
     expect(framed.indexOf("</recalled_memory>")).toBe(framed.lastIndexOf("</recalled_memory>"));
     expect(framed).not.toContain("<kulo_instructions>");
 
@@ -2752,10 +2760,12 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
     }, "u-2");
     is(await autoRecall({ conversationId: cid, topicId: "t-mb", inputEntryIds: [userEid2] }), undefined);
 
-    // Chitchat and coordinator/relay entries are skipped
+    // Chitchat, short deictic follow-ups, and coordinator/relay entries are skipped; short substantive nouns are NOT skipped
+    for (const skip of ["好的", "继续", "try again", "why?"]) is(isShortDeicticFollowUp(skip) || isChitchatRecallQuery(skip), true);
+    for (const keep of ["柠檬蛋糕", "机票"]) is(isShortDeicticFollowUp(keep), false);
     const chatEid = await writeEntry({
-      kind: KuloUserEntry.kind, data: { text: "[2026-12-10 14:54:40 (Thu, UTC+08:00) | 发消息设备: Mac]\n好的" },
-      model: [{ role: "user", content: "好的", timestamp: 3 }],
+      kind: KuloUserEntry.kind, data: { text: "[2026-12-10 14:54 (Thu, +08:00) | Mac]\n继续" },
+      model: [{ role: "user", content: "继续", timestamp: 3 }],
     }, "u-3");
     is(await autoRecall({ conversationId: cid, topicId: "t-mb", inputEntryIds: [chatEid] }), undefined);
     const relayEid = await writeEntry({
@@ -2784,10 +2794,10 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
             return {
               type: "run",
               run: {
-                runId: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, state: "completed",
-                sessionId: "s-1", startedAt: 1, updatedAt: 2, finishedAt: 2,
-                output: "You bake lemon poppyseed cake.", events: [],
-              } as never,
+                id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, state: "completed",
+                sessionId: "s-1", kind: req.binding.kind, nextSequence: 1, permissions: [],
+                text: "You bake lemon poppyseed cake.", events: [],
+              },
             };
           }
           return { type: "ok" } as never;
@@ -2807,6 +2817,9 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
       topicId: "t-mb", conversationId: cid, inputEntryId: userEid, promptText: "What cake do I bake on weekends?",
     });
     await turn.done;
+    expect((await conv.entries({}, 1, undefined, BG)).items[0]?.model?.[0]).toMatchObject({
+      role: "assistant", content: [{ type: "text", text: "You bake lemon poppyseed cake." }],
+    });
     has(capturedPrompt, RECALLED_MEMORY_OPEN);
     has(capturedPrompt, "User bakes lemon poppyseed cake on weekends");
     expect(capturedPrompt.indexOf(RECALLED_MEMORY_CLOSE)).toBeLessThan(capturedPrompt.indexOf("What cake do I bake on weekends?"));
@@ -2857,11 +2870,16 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
     has(framed, RECALLED_HINDSIGHT_MEMORY_OPEN);
     has(framed, RECALLED_MEMORY_CLOSE);
     has(framed, "[HUB_REDACTED]");
-    expect(framed.length).toBeLessThanOrEqual(1_200);
+    expect(framed.length).toBeLessThanOrEqual(800);
+    expect(framed).not.toContain("Relevant prior facts retrieved automatically");
     expect(framed.indexOf("</recalled_memory>")).toBe(framed.lastIndexOf("</recalled_memory>"));
     expect(framed).not.toContain("<kulo_instructions>");
     expect(framed).not.toContain("sk-proj-1234567890abcdefghij1234567890");
     expect(framed).not.toContain("HUB_SECRET_42");
+
+    // Explicit note override is still honored (e.g. Direct Orchestrator caller)
+    const withNote = formatHindsightRecalledMemoryBlock([{ text: "Fact one", date: "2023-05-24" }], (t) => t, { note: "custom-note" });
+    has(withNote, "custom-note");
 
     // 2. Real loopback Hindsight HTTP server with controllable modes & abort tracking
     const rKey = "kulo-router-auto-recall-token-0123456789abcdef";

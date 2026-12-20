@@ -23,7 +23,7 @@
     border-radius: 50%;
   }
   .kulo-ui .kulo-composer-configure { border-radius: 999px; }
-  .kulo-ui :is(.kulo-cat-picker-trigger, .kulo-cat-picker-choice) { border-radius: 20%; }
+  .kulo-ui :is(.kulo-cat-picker-trigger, .kulo-cat-picker-choice) { border-radius: 50%; }
   .kulo-ui .kulo-agent-profile-overview { border-radius: var(--kulo-list-radius); }
   .kulo-ui :is(.kulo-composer-control, .kulo-voice-call-circle:not(.button--danger)) {
     --button-bg: color-mix(in oklab, var(--foreground) 8%, var(--surface-tertiary));

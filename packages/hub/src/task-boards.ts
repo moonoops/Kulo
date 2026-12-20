@@ -1,11 +1,15 @@
 import { defineEntry, ROOT_CONVERSATION_ID, ToolResultEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
+import { projectScope } from "./chat-project-scope.js";
+import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { compact } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { ProjectError, type KuloProjectsState } from "./projects.js";
+import { workerRelayKey } from "./scheduler-relay.js";
 import { isActiveSettingsConversation, isSettingsTopicDeleted, type SettingsAssistantState } from "./settings-doc.js";
 import * as S from "./state.js";
 import { cloneDurable, sha256Hex } from "./ticket-card-view.js";
+import { pendingTicketResult, ticketResultReview } from "./ticket-review.js";
 
 export const MAX_TASK_BOARDS = 64;
 export const MAX_TASK_BOARD_ENTRIES = 16;
@@ -60,13 +64,22 @@ const setBoardStatus = (b: P.TaskBoardRecord, status: P.TaskBoardStatus, now: nu
   return true;
 };
 
+function currentProjectKey(projectId: string, projs: Projs) {
+  try {
+    return projectScope({ projectId }, projs);
+  } catch (err) {
+    if (err instanceof ProjectError) return null;
+    throw err;
+  }
+}
+
 export function resolveBoardCallerScope(st: St, projs: Projs, sets: Sets, convId: number): BoardCallerScope {
   const isActiveSettings = isActiveSettingsConversation(convId, sets);
   const tid = st?.conversationToTopic?.[String(convId)];
   const topic = tid ? st?.topics?.[tid] : undefined;
   const currentTopic = topic?.deletedAt === undefined ? topic : undefined;
-  const proj = currentTopic?.projectId ? projs?.projects?.[currentTopic.projectId] : undefined;
-  const currentProject = proj?.deletedAt === undefined ? proj : undefined;
+  const pid = currentTopic?.projectId;
+  const currentProject = pid && currentProjectKey(pid, projs) ? projs?.projects[pid] : undefined;
   return compact({
     conversationId: convId, topicId: currentTopic?.id, currentTopic, currentProject,
     missingProject: Boolean(currentTopic?.projectId && !currentProject), isActiveSettings,
@@ -75,8 +88,8 @@ export function resolveBoardCallerScope(st: St, projs: Projs, sets: Sets, convId
 }
 
 const unavailable = (b: Readonly<P.TaskBoardRecord>, st: St, projs: Projs) =>
-  b.projectId ? (!projs?.projects?.[b.projectId] || projs.projects[b.projectId]!.deletedAt !== undefined)
-    : st?.topics?.[b.originTopicId]?.deletedAt !== undefined;
+  b.projectId !== undefined ? (!b.projectScope || b.projectScope !== currentProjectKey(b.projectId, projs))
+    : Boolean(b.projectScope) || st?.topics?.[b.originTopicId]?.deletedAt !== undefined;
 
 export function canAccessTaskBoard(b: Readonly<P.TaskBoardRecord>, sc: Readonly<BoardCallerScope>, st: St, projs: Projs) {
   if (sc.isActiveSettings || sc.missingProject || unavailable(b, st, projs)) return false;
@@ -86,13 +99,14 @@ export function canAccessTaskBoard(b: Readonly<P.TaskBoardRecord>, sc: Readonly<
 
 export function canAccessTicketInScope(t: Readonly<P.TicketRecord>, sc: Readonly<BoardCallerScope>, st: St, projs: Projs) {
   if (sc.isActiveSettings || sc.missingProject) return false;
+  if (st && (pendingTicketResult(t) || ticketResultReview({ state: st, projects: projs }, t))) return false;
   if (t.projectId && projs?.projects?.[t.projectId]?.deletedAt !== undefined) return false;
   if (t.originTopicId && st?.topics?.[t.originTopicId]?.deletedAt !== undefined) return false;
   if (sc.currentProject) return t.projectId === sc.currentProject.id || sameConvOrTopic(t.originConversationId, t.originTopicId, sc.conversationId, sc.currentTopic?.id);
   return sc.isGlobalChatScope || sameConvOrTopic(t.originConversationId ?? Number(ROOT_CONVERSATION_ID), t.originTopicId, sc.conversationId, sc.currentTopic?.id);
 }
 
-function lockBoardProject(b: P.TaskBoardRecord, projId: string | undefined, originConvId: number, st: Readonly<S.KuloDurableState>) {
+function lockBoardProject(b: P.TaskBoardRecord, projId: string | undefined, originConvId: number, st: Readonly<S.KuloDurableState>, projs: Projs) {
   if (b.projectId) {
     if (projId !== b.projectId) throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 已锁定至项目 '${b.projectId}'，不能挂载不同项目或无项目工单。`);
     return;
@@ -106,6 +120,7 @@ function lockBoardProject(b: P.TaskBoardRecord, projId: string | undefined, orig
       throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 属于其他会话的无项目任务，不能直接升级锁定至当前项目。`);
     }
   }
+  b.projectScope = projectScope({ projectId: projId }, projs)!;
   b.projectId = projId;
 }
 
@@ -129,7 +144,13 @@ const hasActiveTicket = (st: St, b: Readonly<P.TaskBoardRecord>) =>
   b.ticketIds.some((id) => Boolean(st?.tickets?.[id] && ACTIVE.has(st.tickets[id]!.status)));
 const linkTicket = (b: P.TaskBoardRecord, tid: string, kw: readonly (string | undefined)[], t?: P.TicketRecord) => {
   b.ticketIds = [...b.ticketIds.filter((i) => i !== tid), tid].slice(-32);
-  if (t) t.boardId = b.id;
+  if (t && t.boardId !== b.id) {
+    const receipt = t.finalRelay;
+    const valid = receipt && (receipt.state === "submitted" || receipt.state === "inline") && receipt.runEpoch === t.runEpoch
+      && workerRelayKey(t) === (receipt.viewKey ?? receipt.key);
+    t.boardId = b.id;
+    if (valid) receipt.viewKey = workerRelayKey(t);
+  }
   b.keywords = mergeKw(b.keywords, kw);
 };
 
@@ -138,8 +159,8 @@ function requireBoard<T extends Readonly<P.TaskBoardRecord>>(b: T | undefined, i
   return b;
 }
 
-export function createTaskBoardInTx(
-  st: S.KuloDurableState,
+function createTaskBoardInTx(
+  st: S.KuloDurableState, projs: Projs,
   p: { title: string; goal?: string; projectId?: string; originTopicId: string; originConversationId: number; now: number },
   redact: Redact,
 ): P.TaskBoardRecord {
@@ -151,6 +172,7 @@ export function createTaskBoardInTx(
   const goal = cleanText(p.goal ?? p.title, redact, 240);
   st.boards[id] = compact({
     id, title, goal, status: "active" as const, projectId: p.projectId, originTopicId: p.originTopicId,
+    projectScope: projectScope(p, projs) ?? undefined,
     originConversationId: p.originConversationId, keywords: extractKeywords([title, goal]),
     ticketIds: [] as string[], entries: [] as P.TaskBoardEntry[], nextEntrySeq: 1,
     createdAt: p.now, updatedAt: p.now, lastEntryAt: p.now,
@@ -180,14 +202,14 @@ export function attachDispatchedTicketToBoardInTx(
   const btitle = p.requestedBoardTitle?.trim();
   if (bid) {
     const b = requireBoard(st.boards?.[bid], bid, sc, st, projs);
-    lockBoardProject(b, p.ticketProjectId, p.originConversationId, st);
+    lockBoardProject(b, p.ticketProjectId, p.originConversationId, st, projs);
     if (setBoardStatus(b, "active", p.now)) b.lastEntryAt = p.now;
     linkTicket(b, p.ticketId, [p.ticketTitle, p.ticketGoal]);
     b.updatedAt = p.now;
     return b.id;
   }
   if (!btitle && !p.reviewTicket) return undefined;
-  const b = createTaskBoardInTx(st, compact({
+  const b = createTaskBoardInTx(st, projs, compact({
     title: btitle || p.reviewTicket!.title, goal: p.reviewTicket ? p.reviewTicket.goal : p.ticketGoal,
     projectId: p.ticketProjectId ?? p.reviewTicket?.projectId, originTopicId: p.originTopicId,
     originConversationId: p.originConversationId, now: p.now,
@@ -223,6 +245,7 @@ export function writeTaskBoardInTx(
   const cmd = p.commandId.trim();
   if (!cmd) throw new ProjectError(400, "invalid_command_id", "写入交接板需要有效的 command_id。");
   const sc = resolveBoardCallerScope(st, projs, sets, p.conversationId);
+  if (sc.missingProject) throw new ProjectError(403, "board_forbidden", "当前项目不可用。");
   if (sc.isActiveSettings) throw new ProjectError(403, "board_forbidden", "设置助手会话不能操作任务交接板。");
 
   const prior = st.processedCommands?.[cmd];
@@ -241,14 +264,14 @@ export function writeTaskBoardInTx(
     : (() => {
         const title = p.boardTitle?.trim() || linked?.title;
         if (!title) throw new ProjectError(400, "board_title_required", "新建交接板须提供 board_title 或 ticket_id。");
-        return createTaskBoardInTx(st, compact({
+        return createTaskBoardInTx(st, projs, compact({
           title, goal: p.goal?.trim() || linked?.goal || title, projectId: linked?.projectId ?? sc.currentProject?.id,
           originTopicId: sc.topicId ?? linked?.originTopicId ?? "root", originConversationId: p.conversationId, now: p.now,
         }), redact);
       })();
 
   if (linked) {
-    lockBoardProject(b, linked.projectId, p.conversationId, st);
+    lockBoardProject(b, linked.projectId, p.conversationId, st, projs);
     linkTicket(b, linked.id, [linked.title], linked);
   }
   if (p.boardTitle?.trim()) b.title = cleanText(p.boardTitle, redact, 60) || b.title;
@@ -328,6 +351,13 @@ function entryLine(e: Readonly<P.TaskBoardEntry>, redact: Redact) {
   return parts.join(" ");
 }
 
+export function workerBoardContext(st: St, projs: Projs, ticket: Readonly<P.TicketRecord>, redact: Redact) {
+  const board = ticket.boardId ? st?.boards?.[ticket.boardId] : undefined;
+  if (!board || board.projectId !== ticket.projectId || !board.ticketIds.includes(ticket.id)
+    || unavailable(board, st, projs) || !matchesWorkerProjectGrant(projs, ticket)) return;
+  return formatTaskBoardWorkerContext(board, redact);
+}
+
 export function formatTaskBoardWorkerContext(b: Readonly<P.TaskBoardRecord> | undefined, redact: Redact = (v) => v): string | undefined {
   if (!b) return undefined;
   const active = b.entries.filter((e) => e.supersededBySeq === undefined);
@@ -405,10 +435,13 @@ export function resolveReplyTaskAnchor(entries: readonly EntryRecord[], replyId:
 }
 
 function recentTicketLines(t: P.TicketRecord) {
+  if (t.status === "stopped") {
+    const note = !t.finalRelay && t.stoppedReason ? ` · ${clip(t.stoppedReason, 80)}` : "";
+    return `- ${clip(t.id, 48)} · stopped${note}`;
+  }
   const lines = [`- ${clip(t.id, 48)} · ${clip(t.title, 48)} · ${RW_STATUS[t.status]}`];
   const wait = t.waiting?.detail ?? t.latestReport?.question ?? (t.latestReport?.state === "blocked" ? t.latestReport.summary : undefined);
   if (wait && (t.status === "waiting" || t.status === "blocked" || t.status === "pausing")) lines.push(`  Waiting: ${clip(wait, 80)}`);
-  else if (t.status === "stopped" && t.stoppedReason) lines.push(`  Stopped: ${clip(t.stoppedReason, 80)}`);
   else if (RESULTS.has(t.status) && t.latestReport?.summary) lines.push(`  Report: ${clip(t.latestReport.summary, 80)}`);
   if (t.goal && t.goal.trim() !== t.title.trim()) lines.push(`  Goal: ${clip(t.goal, 60)}`);
   return cap(lines.join("\n"), 200);
@@ -428,6 +461,7 @@ export function buildRecentWorkSnapshot(input: {
   const curTid = caller.currentTopic?.id, curPid = caller.currentProject?.id;
   const tickets = Object.values(st?.tickets ?? {}).filter((t) => {
     if (t.status === "closed" || caller.missingProject || isSettingsTopicDeleted(t.originTopicId, sets)) return false;
+    if (st && (pendingTicketResult(t) || (t.status !== "stopped" && ticketResultReview({ state: st, projects: projs, settings: sets }, t)))) return false;
     const origin = t.originTopicId ? st?.topics?.[t.originTopicId] : undefined;
     if (origin?.deletedAt !== undefined || (origin?.archived && !ACTIVE.has(t.status) && origin.id !== curTid)) return false;
     if (t.projectId && projs?.projects[t.projectId]?.deletedAt !== undefined) return false;

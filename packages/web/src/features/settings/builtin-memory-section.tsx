@@ -5,6 +5,8 @@ import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError, rest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { createMiniEventBus, formatRedactedError, generateClientId, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
+import { MemoryHistoryRow } from "./memory-history-row";
+import { SummaryHistoryRow } from "./summary-history-row";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { actionBtn, is409, statusChip } from "./settings-shared-utils";
 
@@ -104,8 +106,8 @@ export function BuiltinMemorySection({ connected = true, hindsightEnabled = fals
   const captureFocus = () => { focusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
   const clearLabel = t("清空内置记忆", "Clear built-in memory");
   const clearDesc = t(
-    "将永久清空个人及项目共享的内置长期记忆。聊天记录、近期工作、身份约定、协作关系及外部 Hindsight 服务会保留。",
-    "Permanently clears personal and shared project built-in long-term memory. Chat history, recent work, identity agreement, working relationship, and external Hindsight services will be kept.",
+    "将永久清空个人与项目的内置记忆和个人偏好，原话引用会失效。依赖这些记忆的任务会暂停，独立计划和聊天记录保留。已发给第三方的副本和外部 Hindsight 服务不受影响。",
+    "Permanently clears built-in personal and project memories and preferences. Chat references will expire and dependent tasks will pause. Independent schedules and chat records stay. Copies already shared with third parties and external Hindsight services are unaffected.",
   );
 
   const runClear = () => {
@@ -133,7 +135,7 @@ export function BuiltinMemorySection({ connected = true, hindsightEnabled = fals
         <SettingsList label={t("内置记忆选项", "Built-in memory options")}>
           <SwitchRow
             label={t("启用内置记忆", "Enable built-in memory")} ariaLabel={t("启用内置记忆", "Enable built-in memory")}
-            isSelected={ready && state.enabled} isDisabled={locked || superseded} isPending={block.saving}
+            isSelected={ready && state.enabled} isDisabled={locked || superseded || state.replicaPaused} isPending={block.saving}
             onChange={(enabled) => {
               if (locked || superseded) return;
               captureFocus();
@@ -142,6 +144,8 @@ export function BuiltinMemorySection({ connected = true, hindsightEnabled = fals
               void block.saveDraft(enabled, state.revision);
             }}
           />
+          {active && connected && <MemoryHistoryRow key={"history-" + state.engineEpoch} disabled={locked} />}
+          {active && connected && <SummaryHistoryRow key={state.engineEpoch} disabled={locked} />}
           <div className="kulo-settings-row kulo-settings-row--toggle">
             <span className="kulo-field-label text-sm font-normal text-foreground">{t("本地长期记忆", "Local long-term memory")}</span>
             <div className="justify-self-end">
@@ -156,6 +160,10 @@ export function BuiltinMemorySection({ connected = true, hindsightEnabled = fals
           </div>
         </SettingsList>
       </SettingsSection>
+      {state.replicaPaused && <StatusAlert status="warning">{t(
+        "备机接管后无法核对最新授权，记忆和原话检索已暂停。清空内置记忆可重新开始，聊天记录保留。",
+        "The standby could not verify recent permissions. Memory and chat search are paused. Clear built-in memory to start over and keep chat records.",
+      )}</StatusAlert>}
       {!confirmOp && err && <StatusAlert status="danger">{err}</StatusAlert>}
       {!err && cleared && <StatusAlert status="success" role="status">{t("内置记忆已清空", "Built-in memory cleared")}</StatusAlert>}
       <ConfirmDialog

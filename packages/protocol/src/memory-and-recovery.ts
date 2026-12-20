@@ -60,10 +60,17 @@ export type ExternalMemoryMode = "hindsight" | "builtin";
 export interface BuiltinMemoryStateView {
   enabled: boolean; revision: number; clearTargetEpoch: number; appliedClearEpoch: number;
   engineEpoch: number; clearedAt: number | null; supersededByHindsight: boolean;
-  blocked?: boolean; replicaClearConfirmed?: boolean;
+  blocked?: boolean; replicaClearConfirmed?: boolean; replicaPaused?: boolean;
 }
 export interface BuiltinMemoryEnabledRequest { enabled: boolean; expectedRevision: number }
 export interface BuiltinMemoryClearRequest { confirm: true; expectedEpoch: number; operationId: string }
+export interface SummaryTopicOption {
+  topicId: string; title: string; projectName?: string; archived: boolean; included: boolean; revision: string;
+}
+export interface SummaryRebuildRequest {
+  topicId: string; expectedRevision: string; confirm: true; action: "rebuild" | "remove";
+}
+export interface SummaryRebuildResult { included: boolean; count: number }
 export interface BuiltinMemoryClusterMeta { clearTargetEpoch: number; appliedClearEpoch: number; lastAppliedSeq: number }
 
 // --- Release Recovery ---

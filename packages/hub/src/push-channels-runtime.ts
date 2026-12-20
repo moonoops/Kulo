@@ -13,6 +13,7 @@ import { buildNtfyRequest } from "./push-channel-adapters/bark.js";
 import { buildWebhookBody, buildWebhookRequest, type WebhookAdapterPayload } from "./push-channel-adapters/bark.js";
 import type { PushOutboundHttpResult, PushOutboundRequester } from "./push-outbound-guard.js";
 import type { PushPrivacyPort } from "./push-privacy.js";
+import type { PushAuthorization } from "./push-ticket-authorization.js";
 import {
   RecentDedupeCache, bumpAt, raceAbort, readPushJson, requireReadyVault, vaultUnavailableError, writePushJson, type PushVault,
 } from "./push-vault-store.js";
@@ -28,6 +29,7 @@ export interface PushChannelAlert {
   eventId: string; category: P.ApnsPushCategory; createdAt: number; destination?: P.ApnsPushDestination;
   title?: string; subtitle?: string; summary?: string; dedupeKey?: string;
   urgent?: boolean; breakthrough?: boolean; privateContext?: boolean; locale?: "zh" | "en";
+  authorize?: PushAuthorization;
 }
 export class PushChannelStoreError extends KuloHttpError {
   constructor(status: number, code: string, message: string) {
@@ -68,6 +70,7 @@ const MAX_CHANNELS = 32;
 const TTL = 5 * 60_000;
 const optBarkKey = P.BarkPushChannelConfigSchema.partial({ deviceKey: true });
 const INTERRUPTED = { ok: false, code: "transport_error" } as const;
+const REVOKED = { ok: false, code: "outbound_blocked" } as const;
 const RETRY_ST = new Set([429, 502, 503, 504]);
 
 function fail(s: number, c: string, m: string): never { throw new PushChannelStoreError(s, c, m); }
@@ -411,14 +414,15 @@ export class PushChannelsRuntime {
     const out: Projection = { category: a.category, timestamp: a.createdAt, urgent: Boolean(a.urgent), contentPreview: cp, genericBody, title: "Kulo", body: genericBody };
     if (cp === "none") return out;
     const hub = cfg.type === "webhook" ? this.#opts.getHubName() : "";
+    const preview = (value: string) => redact(P.previewText(redact(value)));
     return compact({
-      ...out, title: redact(a.title || "Kulo"), body: redact(cp === "full" && a.summary ? a.summary : genericBody),
-      subtitle: cp === "full" && a.subtitle ? redact(a.subtitle) : undefined,
+      ...out, title: preview(a.title || "Kulo"), body: preview(cp === "full" && a.summary ? a.summary : genericBody),
+      subtitle: cp === "full" && a.subtitle ? preview(a.subtitle) : undefined,
       hubName: hub && !privacy.mentionsHealth(hub) ? redact(hub) : undefined,
       destination: cfg.type === "webhook" && dst ? { ...dst } : undefined,
     });
   }
-  async #attempt(cfg: P.PushChannelConfig, req: PushChannelOutboundRequest, parent: AbortSignal): Promise<Res> {
+  async #attempt(cfg: P.PushChannelConfig, req: PushChannelOutboundRequest, parent: AbortSignal, authorize?: PushAuthorization): Promise<Res> {
     if (parent.aborted) return INTERRUPTED;
     const timeoutMs = this.#opts.timeoutMs ?? 8_000;
     const maxResponseBytes = this.#opts.maxResponseBytes ?? 65_536;
@@ -427,7 +431,7 @@ export class PushChannelsRuntime {
     const timer = setTimeout(() => to.abort(), timeoutMs);
     const onFail = () => ({ ok: false, code: to.signal.aborted ? "timeout" : "transport_error" } as const);
     let res: PushOutboundHttpResult;
-    try { res = await raceAbort(() => this.#opts.requester({ ...req, timeoutMs, maxResponseBytes }, sig), sig, onFail); }
+    try { res = await raceAbort(() => this.#opts.requester({ ...req, timeoutMs, maxResponseBytes }, sig, authorize), sig, onFail); }
     catch { return onFail(); }
     finally { clearTimeout(timer); }
     if (!res.ok) return compact({ ok: false as const, code: res.code, status: res.status });
@@ -447,7 +451,7 @@ export class PushChannelsRuntime {
     return new Promise((resolve, reject) => {
       const finish = (r: Res) => {
         try {
-          if (this.#queues.get(id) === q) this.#record(id, r);
+          if (r !== REVOKED && this.#queues.get(id) === q) this.#record(id, r);
           resolve(r);
         } catch (e) { reject(e); }
       };
@@ -482,23 +486,24 @@ export class PushChannelsRuntime {
   }
   async #deliver(id: string, a: PushChannelAlert, modes: readonly P.PushChannelTriggerMode[], sig: AbortSignal): Promise<Res> {
     const active = () => !sig.aborted && this.#canDispatch(a);
+    if (a.authorize && !await a.authorize()) return REVOKED;
     const ch = this.store.getResolvedChannel(id);
     if (!ch || !active() || !subscribed(ch, a.category, modes)) return INTERRUPTED;
     if (!ch.config) return unavailable(ch);
     const proj = this.#project(ch.config, a);
     const req = makeReq(ch.config, proj, this.#now());
-    const first = await this.#attempt(ch.config, req, sig);
+    const first = await this.#attempt(ch.config, req, sig, a.authorize);
     if (!isRetryable(first) || !active()) return first;
     const ms = this.#opts.retryDelayMs ?? 1_000;
     if (ms > 0) {
       try { await delay(ms, undefined, { signal: sig }); }
       catch (e) { if (!sig.aborted) throw e; }
     }
-    if (!active()) return first;
+    if ((a.authorize && !await a.authorize()) || !active()) return first;
     const cur = this.store.getResolvedChannel(id);
     if (!cur?.config || !subscribed(cur, a.category, modes) || !isDeepStrictEqual(targetKey(cur.config), targetKey(ch.config)) ||
         !isDeepStrictEqual(this.#project(cur.config, a), proj)) return first;
-    return this.#attempt(cur.config, req, sig);
+    return this.#attempt(cur.config, req, sig, a.authorize);
   }
   async dispatchAlert(a: PushChannelAlert, opts: { triggerModes: readonly P.PushChannelTriggerMode[] }) {
     if (!this.#canDispatch(a) || !P.ApnsPushCategorySchema.safeParse(a.category).success) return [];

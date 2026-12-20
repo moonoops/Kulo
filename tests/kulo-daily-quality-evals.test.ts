@@ -16,7 +16,10 @@ import { MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js"
 import { buildMainBrainDeltaContext, mergeMainBrainLiveOverlay } from "../packages/hub/src/main-brain-delta-sync.js";
 import { generateMainBrainFallback } from "../packages/hub/src/main-brain-delta-sync.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "../packages/hub/src/main-brain-wake-gate.js";
-import { buildMainBrainSystemPromptAppend } from "../packages/hub/src/prompts/main-brain-acp.js";
+import {
+  buildMainBrainEnvironmentView, buildMainBrainSessionSeed, buildMainBrainStaticPrompt,
+  buildMainBrainSystemPromptAppend,
+} from "../packages/hub/src/prompts/main-brain-acp.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
 import { buildLiveToolActionMeta, finalizeToolActionMeta } from "../packages/hub/src/tool-surface.js";
@@ -288,17 +291,17 @@ describe("daily-quality behavioral evals (W4.2)", () => {
     const cSpy = vi.spyOn(fx.hub.harness, "conversation").mockImplementation(async (id, c) => {
       const conv = await origConv(id, c);
       if (!conv) return conv;
-      const origSub = conv.submit.bind(conv);
+      const originalAdmit = conv.admit.bind(conv);
       return new Proxy(conv, {
-        get: (tgt, prop) => (prop !== "submit"
+        get: (tgt, prop) => (prop !== "admit"
           ? ((v) => (typeof v === "function" ? v.bind(tgt) : v))(Reflect.get(tgt, prop, tgt))
-          : (a: any, b?: any) => {
-              const d = b && typeof b === "object" && "type" in b ? b : a;
-              if (d?.type === "write" && d.entry?.kind === AssistantEntry.kind) {
+          : (...args: Parameters<typeof originalAdmit>) => {
+              const d = args[1];
+              if (d.type === "write" && d.entry?.kind === AssistantEntry.kind) {
                 rejects += 1;
                 return Promise.reject(new Error("commit rejected"));
               }
-              return origSub(a, b);
+              return originalAdmit(...args);
             }),
       });
     });
@@ -346,12 +349,20 @@ describe("daily-quality behavioral evals (W4.2)", () => {
       identityDocuments: [{ file: "SOUL.md", text: "Stay calm. Secret sk-docsecret1234567890 must be masked." }],
       redact: (t) => t.replace(/custom-token/g, "[REDACTED]"),
     });
-    has(enP, ["# Multi-Device Dispatch Ownership (3+1)", "local/always-on", "Default to English", "workspace=/Users/dev/Documents/Moco-", "Scout (id=scout,"]);
+    has(enP, ["# Multi-Device Dispatch Ownership (3+1)", "local/always-on", "Default to English", "Kulo(proj-kulo@env-mbp)", "Scout (id=scout,", 'kulo_tasks(action="environment")']);
     expect(enP).not.toMatch(/sk-secretpath1234567890|tok_rolesecret1234567890|sk-docsecret1234567890|侦察/);
-    ok(Array.from(enP.split("\n").find((l) => l.includes("Codex Worker"))!.split(" — when: ")[1]!).length <= 80);
+    const enEnv = JSON.stringify(buildMainBrainEnvironmentView({
+      language: "en", localEnvId: "env-studio", envs,
+      projects: [{ ...projects[0]!, workspaceDir: "/Users/dev/Documents/Moco-sk-secretpath1234567890" }],
+      roles: { codex: { ...roles.codex!, whenToUse: "Use for reviews without leaking Bearer tok_rolesecret1234567890 across packages." } },
+    }));
+    has(enEnv, ["/Users/dev/Documents/Moco-", "Use for reviews without leaking"]);
+    expect(enEnv).not.toMatch(/sk-secretpath1234567890|tok_rolesecret1234567890/);
+    expect(buildMainBrainStaticPrompt({ agentName: "Kulo", language: "en", kind: "hermes", posture: "isolated_brain" })).toContain("local/always-on");
+    expect(buildMainBrainSessionSeed({ language: "en", localEnvId: "env-studio", envs, projects, roles })).toContain("Kulo(proj-kulo@env-mbp)");
 
     const zhP = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh", localEnvId: "env-studio", envs, projects, roles });
-    has(zhP, ["# 多设备派单归属原则（3+1）", "本机/常驻", "默认使用中文回复", "workspace=/Users/dev/Documents/Moco"]);
+    has(zhP, ["# 多设备派单归属原则（3+1）", "本机/常驻", "默认使用中文回复", "Kulo(proj-kulo@env-mbp)"]);
     eq(extractAgentDispatchIntent("@codex 帮我检查构建日志", roles, envs)?.targets, [expect.objectContaining({ agentId: "codex", kind: "codex" })]);
 
     const fx = await openEvalHub({ onAcpTurn: reply("agent-assigned-ok") });

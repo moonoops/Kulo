@@ -5,7 +5,7 @@ import {
   escapeUntrustedText, isAssistantDecisionItem, isAssistantItemExpired, MAX_ASSISTANT_WATCH_RULES,
   safeJsonForXmlTag, type AmbientLocalEngine, type AppleHealthExtConfig, type AppleHealthOwnerConfig,
   type AssistantDismissTarget, type AssistantItemKind, type AssistantItemView, type AssistantPendingAction,
-  type AssistantQuietHours, type AssistantWatchRule, type AssistantWatchRuleStatus,
+  type AssistantQuietHours, type AssistantWatchRule, type AssistantWatchRuleStatus, type BackgroundTextSource,
   type HomeAssistantAnnounceConfig, type HomeAssistantSentinelConfig,
 } from "@kulo/protocol";
 import type { StoredAssistantDigest, StoredAssistantEvent } from "./assistant-ledger.js";
@@ -16,14 +16,20 @@ export type AssistantSituationRecord = {
   id: string; key: string; title: string; sourceApp: string; sourceLabel: string;
   status: "open" | "resolved" | "dismissed";
   linkedTopicId?: string; snapshotRef?: string; lastEscalatedAt?: number; lastWokenAt?: number; updatedAt: number;
+  readAt?: number; repliedAt?: number; promisedAt?: number; completedAt?: number; promiseEventId?: string;
 };
 export type AssistantBackgroundModelPersisted = {
   mode: "auto" | "local-managed" | "kulo-provider";
   engine?: AmbientLocalEngine; modelId?: string; providerId?: string; port?: number; revision: number;
+  cloudGrant?: {
+    revision: number; grantedAt: number; targetId: string;
+    sources: BackgroundTextSource[]; dailyLimit: number;
+  };
 };
 export type AssistantDurableState = {
   revision: number; enabled: boolean; mutedApps: string[];
   backgroundModel: AssistantBackgroundModelPersisted;
+  backgroundCloudUsage?: { day: string; count: number };
   spark?: { enabled: boolean }; appleHealth?: AppleHealthOwnerConfig; appleHealthExt?: AppleHealthExtConfig;
   homeAssistant?: { enabled: boolean; baseUrl?: string; sentinel?: HomeAssistantSentinelConfig; announce?: HomeAssistantAnnounceConfig };
   lark?: { enabled: boolean; selectedProfiles: string[] };
@@ -31,6 +37,7 @@ export type AssistantDurableState = {
   assistantRevision: number; situations: Record<string, AssistantSituationRecord>; items: AssistantItemView[];
 };
 export interface SorterParsedResult {
+  suggested?: "remind" | "verify";
   digest: string; category: string; disposition: "noise" | "archive" | "notify_brain";
   urgency: "low" | "normal" | "high"; situationKey: string; title: string; matchedRuleIds?: string[];
 }
@@ -103,6 +110,7 @@ function setSit(doc: AssistantDurableState, sitId: string, status: "resolved" | 
   const s = doc.situations[sitId];
   if (!s || (onlyOpen && s.status !== "open")) return;
   s.status = status;
+  if (status === "dismissed") s.readAt = now;
   s.updatedAt = now;
 }
 function removeAt(doc: AssistantDurableState, idx: number, status: "resolved" | "dismissed", now: number, onlyOpen = false) {
@@ -152,7 +160,7 @@ export function upsertAssistantCardInDoc(
     situationId: string; situationKey: string; kind: AssistantItemKind; sourceApp: string; sourceLabel: string;
     envName?: string; title: string; summary: string; primaryActionLabel?: string;
     pendingAction?: AssistantPendingAction; linkedTopicId?: string; snapshotRef?: string;
-    lastWokenAt?: number; expiresAt?: number; now: number;
+    lastWokenAt?: number; expiresAt?: number; now: number; rulesOnly?: boolean;
   },
 ): AssistantItemView {
   ensureAssistantState(doc);
@@ -163,6 +171,8 @@ export function upsertAssistantCardInDoc(
   stripExpired(doc, i.now, i.situationId);
   const curSit = doc.situations[i.situationId];
   doc.situations[i.situationId] = compact({
+    readAt: curSit?.readAt, repliedAt: curSit?.repliedAt, promisedAt: curSit?.promisedAt,
+    completedAt: curSit?.completedAt, promiseEventId: curSit?.promiseEventId,
     id: i.situationId, key: i.situationKey, title: i.title.slice(0, 120),
     sourceApp: i.sourceApp, sourceLabel: i.sourceLabel, status: "open" as const,
     linkedTopicId: i.linkedTopicId ?? curSit?.linkedTopicId, snapshotRef: i.snapshotRef ?? curSit?.snapshotRef,
@@ -181,7 +191,7 @@ export function upsertAssistantCardInDoc(
     ...base, revision: prev ? prev.revision + 1 : 1, kind: (nextDec ? "decision" : i.kind) as AssistantItemKind,
     sourceApp: i.sourceApp, sourceLabel: i.sourceLabel, envName: i.envName,
     title: i.title.slice(0, 120), summary: i.summary.slice(0, 400), primaryActionLabel: i.primaryActionLabel?.slice(0, 40),
-    pendingAction, linkedTopicId: i.linkedTopicId ?? prev?.linkedTopicId, updatedAt: i.now, expiresAt,
+    pendingAction, linkedTopicId: i.linkedTopicId ?? prev?.linkedTopicId, updatedAt: i.now, expiresAt, rulesOnly: i.rulesOnly || undefined,
   }) as AssistantItemView;
 
   if (idx >= 0) doc.items.splice(idx, 1);
@@ -325,16 +335,16 @@ export function finalizePendingActionInDoc(doc: AssistantDurableState, itemId: s
 }
 export const listEffectiveWatchRules = (rules: readonly AssistantWatchRule[] | undefined, now = Date.now()): AssistantWatchRule[] =>
   Array.isArray(rules) && rules.length
-    ? rules.map((r) => plainJson(r.status === "active" && r.expiresAt !== undefined && now >= r.expiresAt ? { ...r, status: "expired" as AssistantWatchRuleStatus } : r)) : [];
+    ? rules.filter((r) => !r.plan?.cancelledAt).map((r) => plainJson(r.status === "active" && r.expiresAt !== undefined && now >= r.expiresAt ? { ...r, status: "expired" as AssistantWatchRuleStatus } : r)) : [];
 export function createWatchRuleInDoc(
   doc: AssistantDurableState, draft: Omit<AssistantWatchRule, "id" | "status" | "createdAt" | "updatedAt">, now: number,
 ): AssistantWatchRule {
   ensureAssistantState(doc);
   const rules = Array.isArray(doc.watchRules) ? [...doc.watchRules] : [];
   for (const r of rules) if (r.status === "active" && r.expiresAt !== undefined && now >= r.expiresAt) Object.assign(r, { status: "expired", updatedAt: now });
-  if (rules.filter((r) => r.status === "active" || r.status === "paused").length >= MAX_ASSISTANT_WATCH_RULES) throw new Error(`关注规则已达上限（${MAX_ASSISTANT_WATCH_RULES} 条）。`);
+  if (rules.filter((r) => !r.plan?.cancelledAt && (r.status === "active" || r.status === "paused")).length >= MAX_ASSISTANT_WATCH_RULES) throw new Error(`关注规则已达上限（${MAX_ASSISTANT_WATCH_RULES} 条）。`);
   while (rules.length >= MAX_ASSISTANT_WATCH_RULES) {
-    const idx = rules.findIndex((r) => r.status === "triggered" || r.status === "expired");
+    const idx = rules.findLastIndex((r) => r.status === "triggered" || r.status === "expired" || r.plan?.cancelledAt);
     if (idx < 0) break;
     rules.splice(idx, 1);
   }
@@ -346,11 +356,16 @@ export function createWatchRuleInDoc(
 }
 export function updateWatchRuleInDoc(
   doc: AssistantDurableState, ruleId: string,
-  patch: Partial<Pick<AssistantWatchRule, "label" | "mode" | "status" | "apps" | "senders" | "keywords" | "chatIds" | "condition" | "targetTopicId" | "expiresAt">>, now: number,
+  patch: Partial<Pick<AssistantWatchRule, "label" | "mode" | "status" | "apps" | "senders" | "keywords" | "chatIds" | "condition" | "targetTopicId" | "expiresAt" | "plan">>, now: number,
 ): AssistantWatchRule | null {
   ensureAssistantState(doc);
   const t = Array.isArray(doc.watchRules) ? doc.watchRules.find((r) => r.id === ruleId) : undefined;
-  if (!t) return null;
+  if (!t || t.plan?.cancelledAt) return null;
+  t.plan ??= { revision: 0 };
+  const plan = t.plan;
+  plan.revision++;
+  if (patch.plan?.preferenceIds) plan.preferenceIds = [...patch.plan.preferenceIds];
+  if (patch.status === "active") delete plan.pauseReason;
   if (patch.label !== undefined) t.label = patch.label;
   if (patch.mode !== undefined) t.mode = patch.mode;
   if (patch.status !== undefined) t.status = patch.status;
@@ -386,12 +401,19 @@ export function setQuietHoursInDoc(doc: AssistantDurableState, qh: AssistantQuie
   doc.revision++;
   return plainJson(doc.quietHours);
 }
-export function recordWatchRulesTriggeredInDoc(doc: AssistantDurableState, ruleIds: readonly string[], now: number): string[] {
+export function recordWatchRulesTriggeredInDoc(doc: AssistantDurableState, ruleIds: readonly string[], now: number, situationId?: string): string[] {
   ensureAssistantState(doc);
   if (!Array.isArray(doc.watchRules) || !ruleIds.length) return [];
   const idSet = new Set(ruleIds), updated: string[] = [];
   for (const r of doc.watchRules) {
     if (!idSet.has(r.id) || r.status !== "active") continue;
+    if (situationId) {
+      r.plan ??= { revision: 1 };
+      const plan = r.plan;
+      plan.lastSituationId = situationId;
+      delete plan.lastWake;
+      delete plan.stopRequestedAt;
+    }
     Object.assign(r, { lastTriggeredAt: now, triggerCount: (r.triggerCount ?? 0) + 1, updatedAt: now, ...(r.mode === "once" ? { status: "triggered" } : {}) });
     updated.push(r.id);
   }
@@ -415,7 +437,8 @@ export const SORTER_SYSTEM_PROMPT = [
   "noise (ads/likes/sync), archive (DEFAULT: routine chat/@all/bot/outgoing/IDE/terminal), "
   + "notify_brain (STRICT: matched rules, imminent meetings, urgent deadlines/@mentions, payment/delivery/security, HA safety/offline).",
   'JSON only: {"digest":"<=80 zh","category":"message|work|schedule|finance|delivery|security|system|noise",'
-  + '"disposition":"noise|archive|notify_brain","urgency":"low|normal|high","situationKey":"app:topic","title":"<=40","matchedRuleIds":[]}',
+  + '"disposition":"noise|archive|notify_brain","urgency":"low|normal|high","situationKey":"app:topic","title":"<=40","matchedRuleIds":[],"suggested":"remind|verify"}',
+  "Prefer remind for simple alerts. Use verify only when a result needs investigation. Never select a recipient.",
 ].join("\n");
 
 export const COORDINATOR_SYSTEM_PROMPT = [
@@ -434,7 +457,7 @@ const PASSIVE_DEV_IDS = new Set([
 ]);
 const PASSIVE_DEV_LABEL_RE = /^(?:antigravity|cursor|vs\s*code|visual studio code|windsurf|zed|xcode|iterm2?|warp|terminal|ghostty|wezterm|kitty|alacritty|jetbrains|intellij|webstorm|pycharm|goland|clion|rustrover|android studio)$/iu;
 const PASSIVE_DEV_ID_RE = /(?:^|\.)(?:antigravity|cursor|vscode|vscodeinsiders|windsurf|xcode|iterm2?|terminal|ghostty|wezterm|kitty|alacritty)$|^com\.jetbrains\./iu;
-const SORTER_KEYS = new Set(["digest", "category", "disposition", "urgency", "situationKey", "title", "matchedRuleIds"]);
+const SORTER_KEYS = new Set(["digest", "category", "disposition", "urgency", "situationKey", "title", "matchedRuleIds", "suggested"]);
 const COORD_KEYS = new Set(["action", "itemId", "kind", "title", "summary", "briefingMarkdown", "matchedRuleIds"]);
 
 export const situationIdFromKey = (key: string) => createHash("sha256").update(key.trim().toLowerCase()).digest("hex").slice(0, 16);
@@ -484,7 +507,7 @@ export function parseSorterOutput(
   return compact({
     digest: readNonEmptyString(o.digest)?.slice(0, 240) ?? `[${fb.appLabel}] ${fb.title || fb.sender || ""}: ${fb.body}`.trim().slice(0, 240),
     category: cat && /^[a-z0-9_-]{1,32}$/i.test(cat) ? cat.toLowerCase() : "general",
-    disposition, urgency,
+    disposition, urgency, suggested: o.suggested === "verify" ? "verify" as const : o.suggested === "remind" ? "remind" as const : undefined,
     situationKey: (readNonEmptyString(o.situationKey) ?? `${fb.appId}:${fb.sender || fb.title || "general"}`).replace(/[\x00-\x1f\x7f]/gu, "").slice(0, 120),
     title: (readNonEmptyString(o.title) ?? (fb.title || fb.appLabel)).slice(0, 80),
     matchedRuleIds: parseRuleIds(o.matchedRuleIds, allowedRuleIds),

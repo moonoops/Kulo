@@ -31,7 +31,7 @@ export function ProjectsSidebar(p: ProjectsSidebarProps) {
     currentDeviceId: curDev, creating, projectNavigation: nav, onSelectedProjectChange: onSelPr, onCreatingChange: onAdd, onProjectsChange: setPrs, onCreateTopic: addTp,
   } = p;
   const activePid = tps.find((tp) => tp.id === tid)?.projectId;
-  const [filter, setFilter] = useState<string | undefined>(() => savedFilter() ?? prs.find((pr) => pr.id === activePid)?.deviceId);
+  const [filter, setFilter] = useState<string | undefined>(() => savedFilter() ?? prs.find((pr) => pr.id === activePid && pr.dataPolicy === undefined)?.deviceId);
   const [exp, setExp] = useState<Record<string, boolean>>(() => {
     const raw = readStorage(EXPANDED_KEY);
     const s = isObj(raw) ? Object.fromEntries(Object.entries(raw).filter((e): e is [string, boolean] => typeof e[1] === "boolean")) : {};
@@ -50,7 +50,7 @@ export function ProjectsSidebar(p: ProjectsSidebarProps) {
   });
   const reveal = (pr: P.ProjectView) => {
     setOpen(pr.id, true);
-    setFilter((c) => (c === ALL ? c : pr.deviceId));
+    setFilter((c) => (c === ALL || pr.dataPolicy !== undefined ? ALL : pr.deviceId));
   };
   useEffect(() => {
     const prev = r.add;
@@ -113,8 +113,10 @@ export function ProjectsSidebar(p: ProjectsSidebarProps) {
   const selLbl = selDev ? dLbl(selDev) : devRes.loading && !filter ? t("读取设备…", "Loading devices…") : allLbl;
   const selTitle = selDev ? `${selLbl} · ${selDev.online ? t("在线", "Online") : offLbl}` : selLbl;
   const q = query.trim().toLowerCase();
+  const pausedLabel = t("已暂停的项目", "Paused project");
+  const paused = prs.filter((pr) => pr.dataPolicy !== undefined && !pr.deletedAt && (!q || pausedLabel.toLowerCase().includes(q)));
   const matching = useMemo(() => prs
-    .filter((pr) => !pr.deletedAt && (all || pr.deviceId === filter)
+    .filter((pr) => pr.dataPolicy === undefined && !pr.deletedAt && (all || pr.deviceId === filter)
       && (!q || pr.name.toLowerCase().includes(q) || (byProj.get(pr.id) ?? []).some((tp) => tp.title.toLowerCase().includes(q))))
     .sort((a, b) => b.updatedAt - a.updatedAt), [prs, all, filter, q, byProj]);
   useEffect(() => {
@@ -248,7 +250,20 @@ export function ProjectsSidebar(p: ProjectsSidebarProps) {
             {g.projects.map(renderProj)}
           </div>
         ))}
-        {!matching.length && (
+        {all && paused.map((pr) => (
+          <Disclosure key={pr.id} data-project-id={pr.id} className="flex min-w-0 flex-col" isExpanded={!!exp[pr.id]} onExpandedChange={(v) => setOpen(pr.id, v)}>
+            <Disclosure.Heading>
+              <Disclosure.Trigger data-project-trigger className="kulo-project-trigger">
+                <Disclosure.Indicator className="ms-0 size-3.5 -rotate-90 text-muted data-[expanded=true]:rotate-0" />
+                {icon("folder", 18, true)}<span className="truncate">{pausedLabel}</span>
+              </Disclosure.Trigger>
+            </Disclosure.Heading>
+            <Disclosure.Content><Disclosure.Body className="px-2 text-sm text-muted">
+              {t("当前无法保证资料只留在这台设备，项目已暂停。", "This project is paused because its data cannot be kept on this device.")}
+            </Disclosure.Body></Disclosure.Content>
+          </Disclosure>
+        ))}
+        {!matching.length && !(all && paused.length) && (
           <div className="flex flex-col items-center gap-2 py-8 text-sm text-muted">
             {devRes.loading ? <Spinner size="sm" /> : icon("folder", 22)}<span>{q ? t("没有匹配的项目", "No matching projects") : t("暂无项目", "No projects yet")}</span>
           </div>

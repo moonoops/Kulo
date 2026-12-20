@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
@@ -6,30 +6,36 @@ import type { Harness } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
 import {
-  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText,
+  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, isExactModelId, redactSensitiveText,
   type AgentCapabilityHints, type AgentTaskKind, type DispatchTargetScope, type ExternalAgentInputAttachment,
   type ExternalAgentKind, type ExternalWorkspaceMode, type HindsightMemoryConfig, type MainBrainMcpToolName,
   type MainBrainPosture, type TicketCardView, type TicketRecord,
 } from "@kulo/protocol";
+import { canonicalFingerprint } from "./capability-helpers.js";
+import { visibleAssistantTickets } from "./assistant-ticket-access.js";
 import { inferAgentTaskKind } from "./agent-routing.js";
+import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
 import { readIdentityContext } from "./identity-files.js";
-import { MainBrainAcpRunner, type MainBrainAuthorizedTurn, type MainBrainSettingsSlice } from "./main-brain-acp-runner.js";
+import { MainBrainAcpRunner, type MainBrainAuthorizedTurn, type MainBrainSettingsSlice, type MainBrainToolScope } from "./main-brain-acp-runner.js";
 import { createMainBrainAutoRecall } from "./main-brain-auto-recall.js";
+import { voiceFactContext } from "./voice-facts.js";
 import { selectMainBrainInlineImageIds, type MainBrainUploadReader } from "./main-brain-delta-sync.js";
 import { createMainBrainMemoryBridge, dispatchMainBrainMemory, type MainBrainMemoryDeps } from "./main-brain-memory-bridge.js";
+import { MainBrainScopeError, resolveMainBrainScope } from "./main-brain-scope.js";
+import { buildMainBrainEnvironmentView } from "./prompts/main-brain-acp.js";
 import {
   dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
   type MainBrainCapabilitiesDeps, type MainBrainCapabilityHandler, type MainBrainCapabilitySource,
   type MainBrainCapabilityToolName, type MainBrainMessagesDeps, type MainBrainScheduleDeps, type MainBrainToolArgHelpers,
 } from "./main-brain-tools.js";
-import type { ForgottenTermEntry } from "./personality.js";
+import { relationshipForModel, type ForgottenTermEntry } from "./personality.js";
 import type { KuloProjects } from "./projects.js";
-import { KuloStateDoc, isTicketUnfinished } from "./state.js";
+import { KuloStateDoc } from "./state.js";
 import type { StopTicketOrigin, TicketControlService } from "./ticket-control-service.js";
 import type { DispatchTicketInput, ModelOriginTurn, TicketDispatchService } from "./ticket-dispatch-service.js";
 import type { DispatchTicketModelOutcome, SteerTicketParams } from "./tools-router.js";
@@ -44,10 +50,11 @@ const ALLOWED_TOOLS = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface MainBrainMcpDispatchDeps {
-  authorizeToolCall(scope: { envId: string; conversationId: number; turnToken: string }): MainBrainAuthorizedTurn | undefined;
+  authorizeToolCall(scope: MainBrainToolScope): MainBrainAuthorizedTurn | undefined | Promise<MainBrainAuthorizedTurn | undefined>;
   dispatchTicketForModel(params: DispatchTicketInput, ctx?: Context): Promise<DispatchTicketModelOutcome>;
   stopTicket(id: string, reason: string | undefined, ctx?: Context, origin?: StopTicketOrigin): Promise<TicketCardView>;
-  listTickets(convId: number, taskId?: string): Promise<unknown>;
+  listTickets(convId: number, taskId?: string, assistant?: MainBrainAuthorizedTurn["assistant"]): Promise<unknown>;
+  assertTaskAccess?(turn: MainBrainAuthorizedTurn, taskId: string): Promise<void>;
   inspectWorker?(convId: number, taskId: string, ctx?: Context): Promise<unknown>;
   inspectStagedDiff?(convId: number, taskId: string, filePath?: string, ctx?: Context): Promise<unknown>;
   applyStagedChanges?(
@@ -63,12 +70,14 @@ export interface MainBrainMcpDispatchDeps {
     input: { requestId: string; decision: "approve" | "deny" | "ask_user"; reason?: string },
     source: { conversationId: number; callId: string }, ctx?: Context,
   ): Promise<unknown>;
+  getEnvironment?(convId: number, topicId: string, ctx?: Context): Promise<unknown>;
   messages?: MainBrainMessagesDeps;
   schedule?: MainBrainScheduleDeps;
   capabilities?: MainBrainCapabilitiesDeps;
   memoryRecall: MainBrainMemoryDeps["memoryRecall"];
   memoryRetain: MainBrainMemoryDeps["memoryRetain"];
   historySearch: MainBrainMemoryDeps["historySearch"];
+  historyRead?: MainBrainMemoryDeps["historyRead"];
   redact(t: string): string;
 }
 export class MainBrainMcpDispatchError extends Error {
@@ -121,23 +130,41 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         typeof inv.turnToken !== "string" || !inv.turnToken.trim()) {
       fail("main_brain_scope_invalid", "上下文无效。");
     }
-    const turn = deps.authorizeToolCall({ envId: inv.envId, conversationId: inv.conversationId, turnToken: inv.turnToken });
+    const turn = await deps.authorizeToolCall(inv);
     if (!turn || turn.conversationId !== inv.conversationId || turn.envId !== inv.envId || !Array.isArray(turn.inputEntryIds) || !turn.inputEntryIds.length) {
       fail("main_brain_scope_invalid", "授权无效或过期。");
     }
+    await turn.assertScope?.();
     if (!ALLOWED_TOOLS.has(inv.name)) fail("main_brain_tool_unknown", "不支持此工具。");
     const originTurn = { conversationId: turn.conversationId, inputEntryIds: [...turn.inputEntryIds] };
 
+    const callId = () => canonicalFingerprint([originTurn, inv.name, inv.callId ?? inv.args]);
+    const review = /^kulo:relay:([^:]+):\d+$/.exec(turn.relayRequestId ?? "");
+    if (turn.detached) {
+      const args = isRecord(inv.args) ? inv.args : {};
+      const permission = /^kulo:external-permission:([^:]+):(\d+):(.+)$/.exec(turn.relayRequestId ?? "");
+      const allowed = (review && args.task_id === review[1] && ["status", "inspect", "diff", "steer"].includes(String(args.action)))
+        || (permission && args.task_id === permission[1] && args.run_epoch === Number(permission[2])
+          && args.permission_id === permission[3] && args.action === "approve_permission")
+        || (args.action === "decide_host_action" && typeof args.request_id === "string"
+          && turn.relayRequestId === `kulo:host-action-request:${args.request_id}`);
+      if (inv.name !== "kulo_tasks" || !allowed) fail("review_scope_denied", "本次验收只能处理原委托。");
+    }
     switch (inv.name as MainBrainMcpToolName) {
       case "kulo_memory": {
         return clean(await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS, () => fail("main_brain_memory_secret", "禁止写入凭据明文。")));
       }
       case "kulo_dispatch": {
+        if (review) fail("rework_same_ticket", "请用 steer 在原任务内返工一次，仍有问题请交由用户决定。");
         const a = argsObj(inv.args, [
-          "goal", "target_device", "target_scope", "project_id", "agent", "task_kind", "read_only",
+          "goal", "target_device", "target_scope", "project_id", "agent", "model_id", "task_kind", "read_only",
           "workspace_dir", "workspace_mode", "inline_wait_ms",
-          "scope", "acceptance", "attachments", "execute_at", "repeat_every_seconds",
+          "scope", "acceptance", "attachments", "execute_at", "repeat_every_seconds", "preference_ids",
         ]);
+        const role = optText(a.agent, "智能体", 200);
+        if (a.model_id !== undefined && !isExactModelId(a.model_id)) badArg("model_id 无效，请使用客户端返回的完整型号 ID。");
+        const modelId = a.model_id;
+        if (modelId && !role) badArg("指定 model_id 时请同时指定 agent。");
         const readOnly = optBool(a.read_only, "read_only");
         const workspaceModeRaw = optText(a.workspace_mode, "workspace_mode", 20);
         if (workspaceModeRaw !== undefined && workspaceModeRaw !== "staged" && workspaceModeRaw !== "direct" && workspaceModeRaw !== "read_only") {
@@ -170,15 +197,16 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
             ? (taskKindRaw as AgentTaskKind)
             : inferAgentTaskKind(`${goal}\n${scope ?? ""}`, workspaceMode === "read_only");
         const out = await deps.dispatchTicketForModel(compact({
-          commandId: `main-brain:${turn.conversationId}:${randomUUID()}`,
+          commandId: `main-brain:${turn.conversationId}:${callId()}`,
           title: goal.split(/\r?\n/, 1)[0]?.replace(/\s+/g, " ").trim().slice(0, 60) || "后台任务",
           goal, scope: scope ? redact(scope) : goal, acceptance: acc ? redact(acc) : undefined,
           envId: optText(a.target_device, "设备", 120),
           targetScope: targetScopeRaw as DispatchTargetScope | undefined,
           projectId: optText(a.project_id, "项目", 120),
-          role: optText(a.agent, "智能体", 120), taskKind, workspaceDir, workspaceMode, inlineWaitMs,
+          role, modelId, taskKind, workspaceDir, workspaceMode, inlineWaitMs,
           attachmentIds: atts?.length ? atts : undefined, executeAt, repeatEverySeconds,
-          originConversationId: turn.conversationId, originTurn,
+          preferenceIds: optStrArr(a.preference_ids, "preference_ids", 16, 128),
+          originConversationId: turn.conversationId, originTurn, ownerAssistant: turn.assistant,
         }), BACKGROUND_CONTEXT);
         const backgroundRunning = !out.inlineDelivery && !out.blockedByPendingMerge
           && (out.ticket.status === "running" || out.ticket.status === "queued" || Boolean(out.ticket.schedule));
@@ -196,22 +224,32 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           "action", "task_id", "reason", "text", "interrupt", "file_path", "paths", "allow_conflicts",
           "ask_user", "command_id", "permission_id", "run_epoch", "mode", "choice_id", "request_id", "decision",
         ]);
-        if (a.action === "status") return clean(await deps.listTickets(turn.conversationId, optText(a.task_id, "任务", 120)));
+        if (a.action === "status") {
+          const id = optText(a.task_id, "任务", 120);
+          return clean(await (turn.assistant ? deps.listTickets(turn.conversationId, id, turn.assistant) : deps.listTickets(turn.conversationId, id)));
+        }
+        if (a.task_id !== undefined) await deps.assertTaskAccess?.(turn, reqText(a.task_id, "任务", 120));
+        if (a.action === "environment") {
+          if (!deps.getEnvironment) fail("main_brain_tool_unavailable", "实时环境查询暂不可用。");
+          return clean(await deps.getEnvironment(turn.conversationId, turn.topicId, BACKGROUND_CONTEXT));
+        }
         if (a.action === "inspect") {
           if (!deps.inspectWorker) fail("main_brain_tool_unavailable", "任务详情查询暂不可用。");
           const inspected = await deps.inspectWorker(turn.conversationId, reqText(a.task_id, "任务", 120), BACKGROUND_CONTEXT);
+          await deps.assertTaskAccess?.(turn, reqText(a.task_id, "任务", 120));
           return clean(enrichInspectResult(inspected));
         }
         if (a.action === "diff") {
           if (!deps.inspectStagedDiff) fail("main_brain_tool_unavailable", "暂存差异查看暂不可用。");
-          return clean(await deps.inspectStagedDiff(
-            turn.conversationId, reqText(a.task_id, "任务", 120), optText(a.file_path, "文件路径", 4096), BACKGROUND_CONTEXT,
-          ));
+          const id = reqText(a.task_id, "任务", 120);
+          const diff = await deps.inspectStagedDiff(turn.conversationId, id, optText(a.file_path, "文件路径", 4096), BACKGROUND_CONTEXT);
+          await deps.assertTaskAccess?.(turn, id);
+          return clean(diff);
         }
         if (a.action === "apply") {
           if (!deps.applyStagedChanges) fail("main_brain_tool_unavailable", "暂存变更合并暂不可用。");
           const ticketId = reqText(a.task_id, "任务", 120);
-          const commandId = optText(a.command_id, "command_id", 200) ?? `main-brain-apply:${turn.conversationId}:${ticketId}:${randomUUID()}`;
+          const commandId = optText(a.command_id, "command_id", 200) ?? `main-brain-apply:${turn.conversationId}:${ticketId}:${callId()}`;
           const paths = optStrArr(a.paths, "路径", 256, 4096);
           const allowConflicts = optBool(a.allow_conflicts, "allow_conflicts");
           const askUser = optBool(a.ask_user, "ask_user");
@@ -225,10 +263,10 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           if (!deps.steerTicket) fail("main_brain_tool_unavailable", "任务推进能力暂不可用。");
           return clean({
             ticket: await deps.steerTicket(compact({
-              commandId: `main-brain-steer:${turn.conversationId}:${randomUUID()}`,
+              commandId: `main-brain-steer:${turn.conversationId}:${callId()}`,
               ticketId: reqText(a.task_id, "任务", 120),
               text: redact(reqText(a.text, "指令", 8000)),
-              interrupt: optBool(a.interrupt, "interrupt"),
+              interrupt: optBool(a.interrupt, "interrupt"), reviewRequestId: review ? turn.relayRequestId : undefined,
               originConversationId: turn.conversationId, originTurn,
             }), BACKGROUND_CONTEXT),
           });
@@ -270,7 +308,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
             BACKGROUND_CONTEXT,
           ));
         }
-        fail("main_brain_task_action_denied", "仅支持 status、inspect、diff、apply、steer、stop、approve_permission 与 decide_host_action。");
+        fail("main_brain_task_action_denied", "仅支持 status、environment、inspect、diff、apply、steer、stop、approve_permission 与 decide_host_action。");
       }
       case "kulo_messages": {
         if (!deps.messages) fail("main_brain_tool_unavailable", "消息与通知桥接暂不可用。");
@@ -375,7 +413,7 @@ async function* readChunks(h: fs.promises.FileHandle, size: number): AsyncGenera
 
 async function materializeImages(
   envMgr: EnvManager, uploads: Pick<KuloUploadStore, "getUpload">,
-  envId: string, convId: number, attIds: readonly string[], epoch: number,
+  envId: string, convId: number, attIds: readonly string[], epoch: number, assertActive: () => Promise<void> = async () => {},
 ): Promise<ExternalAgentInputAttachment[]> {
   const { eligibleIds } = attIds.length ? selectMainBrainInlineImageIds(uploads, attIds) : { eligibleIds: [] };
   const desc = eligibleIds.length ? envMgr.getEnvDescriptor(envId) : undefined;
@@ -387,6 +425,7 @@ async function materializeImages(
 
   const out: ExternalAgentInputAttachment[] = [];
   for (const [idx, id] of eligibleIds.entries()) {
+    await assertActive();
     const loaded = uploads.getUpload(id);
     if (!loaded || loaded.record.kind !== "image" || loaded.record.internalOnly) continue;
     const name = `e${Math.max(1, epoch)}-${String(idx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`;
@@ -402,22 +441,23 @@ async function materializeImages(
       }
       const written = await writeExecutionFile({
         env, root: scratch, target: pApi.join(inputsDir, name), size, hash: sha,
-        chunks: readChunks(h, size), overwrite: true, assertActive: async () => {}, context: BACKGROUND_CONTEXT,
+        chunks: readChunks(h, size), overwrite: true, assertActive, context: BACKGROUND_CONTEXT,
       });
       out.push({ id: loaded.record.id, name: loaded.record.name, mimeType: loaded.record.mimeType, path: written.path, size, sha256: sha });
-    } catch { /* non-fatal */ }
+    } catch (err) { if (err instanceof MainBrainScopeError) throw err; }
     finally { await h?.close().catch(() => {}); }
   }
   return out;
 }
 
 export function createMainBrainWiring(d: {
+  uiCards?: import("./ui-cards.js").KuloUiCards;
   harness: Harness; envManager: EnvManager; getSettings: () => MainBrainSettingsSlice; getIdentityDir: () => string;
   ambientModel: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
   memory: {
     getEffectiveConfig: () => HindsightMemoryConfig;
     builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">
-      & Partial<Pick<BuiltinMemoryService, "setExternalBusyCheck">>;
+      & Partial<Pick<BuiltinMemoryService, "setExternalBusyCheck" | "history">>;
     getForgottenTerms: () => Promise<ForgottenTermEntry[]>;
   };
   history: Pick<KuloConversationHistory, "search">; uploads: MainBrainUploadReader; projects: Pick<KuloProjects, "list">;
@@ -434,12 +474,16 @@ export function createMainBrainWiring(d: {
   messages?: MainBrainMessagesDeps;
   schedule?: MainBrainScheduleDeps;
   capabilities?: MainBrainCapabilitiesDeps;
-  getLivingSummary?: (projectId?: string) => Promise<string | undefined>;
-  updateLivingSummary?: (input: { projectId?: string; userText: string; assistantText: string; privateHealth?: boolean }) => Promise<void>;
+  getLivingSummary?: (projectId?: string, query?: string) => Promise<string | undefined>;
+  getPreferences?: (projectId?: string, query?: string) => Promise<string | undefined>;
+  updateLivingSummary?: (input: LivingSummaryTurnInput) => Promise<void>;
   getSkillBundlePaths?: (kind: ExternalAgentKind) => Promise<string[]>;
   resolveEnabledMcpTools?: (opts: { kind: ExternalAgentKind; posture: MainBrainPosture; capabilityHints?: AgentCapabilityHints }) => string[];
   onLiveChange: (topicId: string, convId: number) => void; redact: (t: string) => string;
 }): MainBrainWiring {
+  const recall = createMainBrainAutoRecall({
+    harness: d.harness, builtinMemory: d.memory.builtinMemory, getEffectiveConfig: d.memory.getEffectiveConfig, redact: d.redact,
+  });
   const runner = new MainBrainAcpRunner({
     ...d,
     getLivingSummary: d.getLivingSummary,
@@ -447,23 +491,22 @@ export function createMainBrainWiring(d: {
     getSkillBundlePaths: d.getSkillBundlePaths,
     resolveEnabledMcpTools: d.resolveEnabledMcpTools,
     listProjects: () => d.projects.list(BACKGROUND_CONTEXT),
-    getIdentityDocuments: () => { try { return readIdentityContext(d.getIdentityDir()); } catch { return []; } },
-    getTopicMeta: async (tid) => {
-      const t = (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.topics?.[tid];
-      return t ? { projectId: t.projectId ?? undefined, targetDeviceId: t.targetDeviceId } : undefined;
+    getIdentityDocuments: async () => {
+      const docs = readIdentityContext(d.getIdentityDir());
+      const relationship = docs.find(doc => doc.file === "relationship.md");
+      if (relationship) relationship.text = relationshipForModel(relationship.text, await d.memory.getForgottenTerms());
+      return docs;
     },
-    materializeImageAttachments: (e, c, ids, ep) => materializeImages(d.envManager, d.uploads, e, c, ids, ep),
-    getTurnContext: createMainBrainAutoRecall({
-      harness: d.harness,
-      builtinMemory: d.memory.builtinMemory,
-      getEffectiveConfig: d.memory.getEffectiveConfig,
-      redact: d.redact,
-    }),
+    getTopicMeta: async (tid) => (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.topics?.[tid],
+    materializeImageAttachments: (e, c, ids, ep, check) => materializeImages(d.envManager, d.uploads, e, c, ids, ep, check),
+    getTurnContext: async input => (await Promise.all([
+      recall(input), voiceFactContext({ harness: d.harness, conversationId: input.conversationId, redact: d.redact }),
+    ])).filter(Boolean).join("\n\n") || undefined,
   });
   d.memory.builtinMemory.setExternalBusyCheck?.((cid) => runner.isBusy(cid));
   const memoryBridge = createMainBrainMemoryBridge({
     harness: d.harness, getEffectiveConfig: d.memory.getEffectiveConfig, builtinMemory: d.memory.builtinMemory,
-    getForgottenTerms: d.memory.getForgottenTerms, history: d.history,
+    getForgottenTerms: d.memory.getForgottenTerms, history: d.history, authorizedHistory: d.memory.builtinMemory.history,
   });
 
   d.envManager.setMainBrainToolHandler(createMainBrainMcpDispatcher({
@@ -479,16 +522,37 @@ export function createMainBrainWiring(d: {
     messages: d.messages,
     schedule: d.schedule,
     capabilities: d.capabilities,
-    listTickets: async (convId, taskId) => {
-      const state = await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-      if (taskId) {
-        const found = state?.tickets?.[taskId];
-        return found ? { tickets: [sumTicket(found, d.redact)] } : { tickets: [], message: `未找到任务 ${taskId}。` };
-      }
-      const list = Object.values(state?.tickets ?? {})
-        .filter((t) => t.originConversationId === convId || isTicketUnfinished(t))
-        .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 15).map((t) => sumTicket(t, d.redact));
-      return { tickets: list };
+    assertTaskAccess: async (turn, id) => {
+      const ok = await d.harness.commit(async tx =>
+        (await visibleAssistantTickets(tx, turn.conversationId, id, turn.assistant)).length > 0, BACKGROUND_CONTEXT);
+      if (!ok) fail("ticket_scope_denied", "这项任务不属于当前负责人，或权限已变化。");
+    },
+    listTickets: (cid, id, actor) => d.harness.commit(async tx => {
+      const tickets = (await visibleAssistantTickets(tx, cid, id, actor)).map(t => sumTicket(t, d.redact));
+      return id && !tickets.length ? { tickets, message: "未找到可查看的任务。" } : { tickets };
+    }, BACKGROUND_CONTEXT),
+    getEnvironment: async (convId, topicId, ctx = BACKGROUND_CONTEXT) => {
+      const settings = d.getSettings();
+      const [state, projects] = await Promise.all([
+        d.harness.snapshot(KuloStateDoc, ctx),
+        d.projects.list(ctx).catch(() => []),
+      ]);
+      const scope = resolveMainBrainScope(state?.topics?.[topicId], convId, projects);
+      const topic = scope.topicMeta;
+      const getSummary = d.getLivingSummary ?? settings.getLivingSummary;
+      const livingSummary = getSummary ? await getSummary(topic?.projectId ?? undefined).catch(() => undefined) : undefined;
+      return buildMainBrainEnvironmentView({
+        language: settings.presentation?.language,
+        envs: d.envManager.listEnvs(),
+        localEnvId: d.envManager.localEnvId,
+        projects: scope.projects,
+        roles: settings.roles,
+        externalClients: settings.externalClients,
+        topicProjectId: topic?.projectId ?? undefined,
+        topicTargetDeviceId: topic?.targetDeviceId,
+        livingSummary,
+        redact: d.redact,
+      });
     },
     ...memoryBridge,
     redact: d.redact,

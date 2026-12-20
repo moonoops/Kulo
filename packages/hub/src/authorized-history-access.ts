@@ -1,0 +1,200 @@
+import { createHash } from "node:crypto";
+import { UserEntry, type ConversationId, type EntryRecord, type Tx } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
+import {
+  MEMORY_TOOL_ECHO_SKIP_NAMES, MemoryContextEntry, marksPrivateHealthTurn, messageUsesTool, startsTranscriptTurn,
+} from "./builtin-memory-entries.js";
+import { projectScope } from "./chat-project-scope.js";
+import { KuloUserEntry } from "./chat-submissions.js";
+import { historyEntryText } from "./conversation-history.js";
+import { KuloHttpError } from "./core/errors.js";
+import { asRecord, compact } from "./core/validation.js";
+import { isSafeMemoryText } from "./hindsight.js";
+import { hasAppleHealthPrivateMarkers } from "./living-summary.js";
+import { PersonalityDoc, findMatchingForgottenTerm } from "./personality.js";
+import { KuloProjectsDoc, ProjectError } from "./projects.js";
+import { KuloStateDoc, WorkerRelayEntry, isOrchestratorConversation } from "./state.js";
+import { BuiltinMemoryDoc, type BuiltinMemoryDocState, type HistoryGrant } from "./summary-source-doc.js";
+import { ContentPublicationEntry } from "./ui-cards.js";
+import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
+import { isSuspiciousMemoryInstruction } from "./working-memory.js";
+
+const memoryTools = new Set([...MEMORY_TOOL_ECHO_SKIP_NAMES, "kulo_memory", "kulo_history_search", "kulo_history_read"]);
+export const signature = (fields: unknown) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+export function denied(): never {
+  throw new KuloHttpError(403, "history_access_changed", "原话不存在或已不可用，请重新查询。");
+}
+export function invalid(): never {
+  throw new KuloHttpError(400, "invalid_memory_history", "原话检索参数无效。");
+}
+export function conflict(): never {
+  throw new KuloHttpError(409, "history_revision_changed", "记忆权限或话题已更新，请刷新后重试。");
+}
+
+/** Called in the transaction changing the switch. Disabled intervals must survive re-enable. */
+export async function updateHistoryBoundary(tx: Tx, doc: BuiltinMemoryDocState, enabled: boolean, clear = false) {
+  const old = doc.historyConsent;
+  enabled = enabled && !old?.disabled;
+  if (!clear && (old ? !!old.pausedAt === !enabled : !enabled)) return;
+  const topics = Object.values((await tx.doc(KuloStateDoc)).topics ?? {}).filter(t => t.deletedAt == null);
+  const heads: Record<string, number> = {};
+  for (const t of topics) heads[t.conversationId] = Number(await tx.latestEntryId(t.conversationId as ConversationId) ?? 0);
+  if (!old || clear) {
+    doc.historyConsent = {
+      revision: clear ? (old?.revision ?? 0) + 1 : 0, grants: {},
+      ...(clear ? { answered: true, cleanup: true } : {}),
+      ...(old?.disabled ? { disabled: true } : {}),
+      ...(!enabled ? { pausedAt: heads } : {}),
+    };
+    for (const [cid, through] of Object.entries(heads)) {
+      doc.historyConsent.grants[cid] = { through, floor: clear ? through : doc.historyFloors?.[cid] ?? 0, revision: 0 };
+    }
+    return;
+  }
+  old.revision++;
+  old.cleanup = true;
+  if (!enabled) { old.pausedAt = heads; return; }
+  for (const [cid, through] of Object.entries(heads)) {
+    const from = old.pausedAt?.[cid] ?? 0;
+    if (from >= through) continue;
+    old.grants[cid] ??= { through: 0, floor: 0, revision: old.revision };
+    const grant = old.grants[cid]!;
+    grant.gaps ??= [];
+    grant.gaps.push([from, through]);
+    grant.revision = old.revision;
+  }
+  delete old.pausedAt;
+}
+
+export interface HistorySourceAccess {
+  topic: P.TopicSummary;
+  projectName?: string;
+  grant: HistoryGrant;
+  cid: number;
+  scope: string | null;
+  version: string;
+  selected: boolean;
+  floor: number;
+}
+export interface HistoryAccessDeps {
+  active: () => boolean;
+  shared: () => boolean;
+  redact: (text: string) => string;
+}
+
+export async function historyAccess(tx: Tx, deps: HistoryAccessDeps) {
+  const memory = await tx.doc(BuiltinMemoryDoc);
+  const consent = memory.historyConsent;
+  const state = await tx.doc(KuloStateDoc);
+  const projects = await tx.doc(KuloProjectsDoc);
+  const forgotten = (await tx.doc(PersonalityDoc)).forgottenTerms ?? [];
+  const active = deps.active() && !memory.unverifiedReplica && memory.enabled && !!consent && (!consent.pausedAt || !!consent.disabled);
+  const shared = deps.shared();
+  const allowed = new Map<number, HistorySourceAccess>();
+  const revoked = memory.preferences?.revokedSources ?? {};
+  const policy = signature([3, memory.clearTargetEpoch, memory.engineEpoch, consent?.generation, forgotten.map(f => [f.normalized, f.addedAt]), revoked]);
+  if (active) for (const topic of Object.values(state.topics ?? {})) {
+    const cid = topic.conversationId;
+    if (topic.deletedAt != null || topic.draft || topic.origin === "proactive"
+      || !Number.isSafeInteger(cid) || cid <= 0 || !isOrchestratorConversation(cid, state)
+      || state.conversationToTopic?.[cid] !== topic.id || (topic.projectId && !shared)) continue;
+    let scope;
+    try { scope = projectScope(topic, projects); }
+    catch (err) { if (err instanceof ProjectError) continue; throw err; }
+    const grant = consent.grants[cid] ?? { through: 0, floor: 0, revision: 0 };
+    const selected = grant.selected === true && grant.scope === scope;
+    const floor = selected ? grant.floor : Math.max(grant.through, grant.floor);
+    allowed.set(cid, {
+      topic, cid, scope, grant, selected, floor,
+      projectName: topic.projectId ? projects.projects[topic.projectId]?.name : undefined,
+      version: signature([policy, cid, scope, grant, selected]),
+    });
+  }
+  return { memory, consent, state, projects, forgotten, allowed, revoked, active, policy, redact: deps.redact };
+}
+export type HistoryAccess = Awaited<ReturnType<typeof historyAccess>>;
+
+export function visibleSources(access: HistoryAccess, caller: number, scope: P.MemoryHistoryScope, ownerRead = false) {
+  const here = access.allowed.get(caller);
+  if (!access.active || access.consent?.disabled || !here || (!ownerRead && here.topic.archived)) denied();
+  if ((scope === "project" && here.scope === null) || (scope === "personal" && here.scope !== null)) denied();
+  return [...access.allowed.values()].filter(s => scope === "conversation" ? s.cid === caller : s.scope === here.scope);
+}
+
+export function choices(access: HistoryAccess) {
+  const topics = [...access.allowed.values()].filter(s => s.grant.through > s.grant.floor);
+  topics.sort((a, b) => b.topic.updatedAt - a.topic.updatedAt || a.cid - b.cid);
+  const revision = signature([access.consent?.revision, access.policy, topics.map(s => [s.topic.id, s.version, s.topic.title]).sort()]);
+  return {
+    revision,
+    prompt: !!topics.length && !access.consent?.answered && !access.consent?.disabled,
+    topics: topics.map(({ topic, projectName, selected }) => compact({
+      topicId: topic.id, title: topic.title, archived: !!topic.archived, projectId: topic.projectId ?? undefined,
+      projectName, included: selected,
+    })),
+  };
+}
+
+export function entryGranted(grant: HistoryGrant, id: number, floor: number) {
+  return id > floor && !grant.gaps?.some(([from, through]) => id > from && id <= through);
+}
+
+function safe(t: string, ctx: HistoryAccess) {
+  return !!t.trim() && !t.includes("\0") && !hasAppleHealthPrivateMarkers(t)
+    && !t.split(/\r?\n/).some(P.isInternalCoordinatorPromptText)
+    && !/\[(?:已隐藏|redacted)\]|\[KULO_|kulo\.ui\.action|#kulo-source-|<\/?recalled_memory\b/i.test(t)
+    && !P.isSilentCoordinatorReplyText(t) && !isSuspiciousMemoryInstruction(t)
+    && !findMatchingForgottenTerm(t.replace(/\s+/g, " "), ctx.forgotten)
+    && P.redactSecrets(P.redactSensitiveText(ctx.redact(t))) === t;
+}
+
+export interface AuthorizedText {
+  id: number; start: number; end: number; text: string; role: "user" | "assistant"; createdAt: number;
+}
+
+/** Authorize complete turns. An assistant never gets a broader grant than its input.
+ * Raw tool messages, substituted contributions, attachments and internal prompts are never indexed. */
+export function authorizedTurn(ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]): AuthorizedText[] {
+  const { cid, scope, topic, grant, floor } = source;
+  const first = turn[0], last = turn.at(-1);
+  if (!first || !last || turn.some(e => {
+    const data = asRecord(e.data);
+    return +e.conversationId !== cid || !entryGranted(grant, +e.id, floor) || ctx.revoked[cid + ":" + e.id]
+      || marksPrivateHealthTurn(e) || data?.privateContext || data?.excludeFromMemory || data?.relayRequestIds;
+  })) return [];
+  const output: AuthorizedText[] = [];
+  const append = (e: EntryRecord, role: "user" | "assistant", text: string, createdAt: number) => {
+    if (safe(text, ctx)) output.push({ id: +e.id, start: +first.id, end: +last.id, text, role, createdAt });
+  };
+  if (WorkerRelayEntry.is(first)) {
+    const ticket = ctx.state.tickets[first.data.ticketId];
+    if (ticket?.originConversationId === cid && ticket.originTopicId === topic.id && ticket.projectId === topic.projectId
+      && (!ticket.projectId || matchesWorkerProjectGrant(ctx.projects, ticket)) && first.data.state === "ready") {
+      append(first, "assistant", first.data.summary, ticket.updatedAt);
+    }
+    return output;
+  }
+  const originalRoot = topic.archivedFromRoot || (topic.id === "root" && topic.master);
+  if (VoiceTranscriptEntry.is(first)) {
+    // Voice transcript storage and cross-topic use are independent permissions.
+    for (const e of turn) if (VoiceTranscriptEntry.is(e) && !e.data.incomplete && e.data.memoryAuthorized === true
+      && e.data.projectScope === scope) append(e, e.data.role, e.data.text, e.data.createdAt);
+    return output;
+  }
+  if (!startsTranscriptTurn(first) || !(KuloUserEntry.is(first) || (UserEntry.is(first) && originalRoot))) return [];
+  const data = asRecord(first.data);
+  if (data?.projectScope !== scope && !(data?.projectScope === undefined && scope === null && originalRoot)) return [];
+  if (typeof data?.requestId === "string" && data.requestId.startsWith("kulo:")) return [];
+  const input = historyEntryText(first);
+  if (!input?.text || !isSafeMemoryText(input.text) || !safe(input.text, ctx)) return [];
+  output.push({ id: +first.id, start: +first.id, end: +last.id, text: input.text, role: "user", createdAt: input.createdAt });
+  if (turn.some(e => MemoryContextEntry.is(e) || e.model?.some(m => messageUsesTool(m, memoryTools)))) return output;
+  for (const e of turn) {
+    if (!isNonToolCallAssistantEntry(e) && !ContentPublicationEntry.is(e)) continue;
+    const s = historyEntryText(e);
+    if (s?.role === "assistant") append(e, s.role, s.text, s.createdAt);
+  }
+  return output;
+}

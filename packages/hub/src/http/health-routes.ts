@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as P from "@kulo/protocol";
-import { snapshotChatUploadScope } from "../chat-attachment-deliveries.js";
+import { uploadReadChecker } from "../upload-access.js";
 import { AppleHealthImportError } from "../connectors/apple-health-import.js";
 import { AppleHealthProfileError } from "../connectors/apple-health-profile.js";
 import { AppleHealthSchemaVersionError, AppleHealthStoreError, type AppleHealthQueryAction } from "../connectors/apple-health-store.js";
@@ -105,17 +105,11 @@ function assertClearEpoch(c: HealthCtx, startEpoch: number): void {
 async function authorizeExtractAssets(c: HealthCtx, assetIds: string[]): Promise<void> {
   const { uploads, harness } = c.hub;
   const principalId = c.authority.principalId;
-  let canReadScope: ((scope: string) => boolean) | undefined;
+  const denied = () => new HealthTrainingExtractError(403, "extract_asset_forbidden", "Training image is unavailable.");
+  if (!principalId) throw denied();
+  const check = await uploadReadChecker(harness, uploads, principalId, BACKGROUND_CONTEXT);
   for (const id of assetIds) {
-    const rec = uploads.getUpload(id)?.record;
-    if (rec && !rec.internalOnly && principalId) {
-      if (uploads.isUploadOwner(rec, principalId)) continue;
-      if (rec.referenceScopes?.length) {
-        canReadScope ??= await snapshotChatUploadScope(harness, BACKGROUND_CONTEXT);
-        if (rec.referenceScopes.some(canReadScope)) continue;
-      }
-    }
-    throw new HealthTrainingExtractError(403, "extract_asset_forbidden", "Training image is unavailable.");
+    if (!uploads.getUpload(id, (r) => { if (!check(r)) throw denied(); })) throw denied();
   }
 }
 

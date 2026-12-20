@@ -9,11 +9,11 @@ import {
   MAIN_BRAIN_ANTIGRAVITY_LABEL, MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, MAIN_BRAIN_SUPPORTED_KINDS,
   buildAntigravityMainBrainGroup, buildMainBrainProviderGroups, buildMainModelChangePatch,
   buildMainProviderChangePatch, buildMainThinkingChangePatch, resolveActiveMainModelSelection,
-  withMainBrainProviderGroup,
+  chatModelPicker, withMainBrainProviderGroup,
 } from "./main-brain-provider-options";
 import { canUseModelCredential, modelCredentialScope } from "./model-configuration-card";
 import { ModelSelectionFields } from "./model-selection-fields";
-import { ModelsModule, ProviderConnectionTable, type ProviderConnectionItem } from "./models-module";
+import { ModelsModule, ProviderConnectionTable, reconcileDefault, type ProviderConnectionItem } from "./models-module";
 import { ProviderCatalogCache, providerCatalogSettingsKey } from "./provider-catalog";
 import * as sh from "./settings-helpers";
 
@@ -182,6 +182,42 @@ describe("configured model selection, catalog cache, modalities, background mode
   }));
   const oauthSub = (over: Partial<P.ProviderCatalogItem> = {}) => ({ ...catalog[2]!, id: "openai-codex", authType: "oauth" as const, ...over });
   const noApis = { ...baseModel, gatewayDisabled: true, customProviders: [] };
+  it("keeps each app's device, model set and effort independent, including legacy selections", () => {
+    const app = (id: string, other: string): P.ExternalClientConnection => ({
+      id, kind: "hermes", envId: id, verifiedAt: 1, updatedAt: 1,
+      models: [{ id: "shared", name: "Opus" }, { id: other, name: "Opus", isDefault: true }],
+    });
+    const clients = { a: app("a", "one"), b: app("b", "two"), invalid: { ...app("invalid", "none"), verifiedAt: 0 } };
+    const envs = ["a", "b"].map(id => ({ id, name: "Mac" }));
+    const brain: P.MainBrainConfig = { provider: "acp:hermes", modelId: "shared", thinkingLevel: "high", posture: "federated_os" };
+    const picker = (over: Partial<P.MainBrainConfig>) => chatModelPicker({ ...noApis, mainBrain: { ...brain, ...over } }, [], clients, envs);
+    const legacy = picker({});
+    expect(legacy.selected).toBeUndefined();
+    expect(legacy.changeThinking("low")).toBeNull();
+    expect(legacy.changeModel("two")).toBeNull();
+    eq(legacy.groups.map(g => g.models.map(m => m.id)), [["shared", "one"], ["shared", "two"]]);
+    expect(new Set(legacy.groups.map(g => g.label)).size).toBe(2);
+    expect(legacy.groups.every(g => g.label.startsWith("Hermes Agent · Mac"))).toBe(true);
+    const pinned = picker({ clientId: "b" });
+    eq(pinned.providerId, "client:b");
+    eq(pinned.changeModel("one"), null);
+    eq(pinned.changeModel("two"), { mainBrain: { ...brain, clientId: "b", modelId: "two" } });
+    eq(pinned.changeProvider("client:a"), { mainBrain: { provider: brain.provider, clientId: "a", modelId: "one", thinkingLevel: "high" } });
+    eq(pinned.changeProvider("client:invalid"), null);
+    eq(picker({ clientId: "missing" }).changeModel("shared"), null);
+    eq(picker({ modelId: "one" }).changeThinking("low"), { mainBrain: { ...brain, modelId: "one", thinkingLevel: "low", clientId: "a" } });
+  });
+
+  it("distinguishes equally named providers and speech models without changing their keys", () => {
+    const model = { ...noApis, customProviders: ["a", "b"].map(id => ({
+      id, name: "Same", api: baseModel.apiMode, baseUrl: baseModel.baseUrl,
+      models: ["v1", "v2"].map(id => ({ id, name: "Voice", purpose: "tts" as const })),
+    })) };
+    eq(sh.buildProviderModelGroups(model, []).map(g => g.label), ["Same · a", "Same · b"]);
+    const speech = sh.buildConfiguredModelsForPurpose(model, [], "tts");
+    eq(speech.map(m => m.selectionKey), ["a::v1", "a::v2", "b::v1", "b::v2"]);
+    expect(new Set(speech.map(m => m.label)).size).toBe(4);
+  });
   const groupIds = (groups: sh.ProviderModelGroup[]) => groups.map((g) => [g.providerId, g.models.map((m) => m.id)]);
   const renderSel = (
     groups: sh.ProviderModelGroup[], providerId: string, modelId: string,
@@ -191,6 +227,18 @@ describe("configured model selection, catalog cache, modalities, background mode
       groups={groups} providerId={providerId} modelId={modelId} thinkingLevel="high" defaults={defaults}
       layout={layout} onProviderChange={noop} onModelChange={noop} onThinkingChange={noop} />,
   );
+
+  it("does not silently enable a gateway when adding a provider alongside a direct chat app", () => {
+    const direct = { ...baseModel, defaultProvider: "", defaultModel: "", mainBrain: {
+      clientId: "antigravity:local", provider: "acp:antigravity", modelId: "neon", thinkingLevel: "medium",
+    } as const };
+    const models = [{ id: "new" }];
+    eq(reconcileDefault(direct, "api-new", models), { defaultProvider: "", defaultModel: "" });
+    eq(reconcileDefault({ ...baseModel, mainBrain: direct.mainBrain }, "api-new", models),
+      { defaultProvider: "api-demo", defaultModel: "stale-model" });
+    mo(reconcileDefault({ ...direct, mainBrain: undefined }, "api-new", models),
+      { defaultProvider: "api-new", defaultModel: "new" });
+  });
 
   it("filters image outputs, deduplicates models, honors saved overrides", () => {
     const media = {
@@ -423,6 +471,15 @@ describe("configured model selection, catalog cache, modalities, background mode
       ["主机托管（Ollama）", "未运行", "重新启动", "ollama 进程已退出"], []],
   ])("renders background model %s", (_n, status, localHost, want, absent) => has(renderBg(status, localHost), want, absent));
 
+  it("keeps a saved remote model local until separate approval and exposes revoke even for a missing target", () => {
+    const selected = { mode: "kulo-provider", providerId: "api-deepseek", modelId: "deepseek-chat", running: false, revision: 4 } as const;
+    const cloud = { target: { id: "id", origin: "https://api.example" }, available: ["macos-notifications" as const], usedToday: 0 };
+    has(renderBg({ ...selected, cloud }), ["仅在本机检查", "云端授权"], ["撤销授权", "确认允许云端分拣"]);
+    has(renderBg({ ...selected, cloud: {
+      ...cloud, target: undefined, grant: { active: false, dailyLimit: 3, sources: ["macos-notifications"] },
+    } }), ["已暂停", "撤销授权"], ["确认允许云端分拣"]);
+  });
+
   it("keeps cancel-and-reset clickable while deploy job is running", () => {
     const html = renderBg({
       mode: "auto", engine: "omlx", modelId: "mlx-community/Qwen3-4B-Instruct-2507-4bit", running: false, revision: 6,
@@ -452,7 +509,7 @@ describe("configured model selection, catalog cache, modalities, background mode
       "acp:local:kimi": { id: "acp:local:kimi", kind: "acp", agentRef: "kimi", label: "Kimi", envId: "local", verifiedAt: 1, updatedAt: 1, models: [{ id: "kimi-k2", name: "Kimi K2" }] },
     };
 
-    eq([...MAIN_BRAIN_SUPPORTED_KINDS], ["antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp"]);
+    eq([...MAIN_BRAIN_SUPPORTED_KINDS], ["antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp", "codex"]);
     eq(MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, "acp:antigravity");
     eq(MAIN_BRAIN_ANTIGRAVITY_LABEL, "Antigravity");
     expect(buildAntigravityMainBrainGroup(clients)).toBeUndefined();
@@ -488,7 +545,7 @@ describe("configured model selection, catalog cache, modalities, background mode
     });
 
     has(renderSel(allGroups, "acp:hermes", "hermes-4", "settings"), [
-      "Hermes Agent", 'value="hermes-4"', "Claude Code", "DeepSeek Harness", "OpenClaw", "OpenCode", "自定义 ACP",
+      "Hermes Agent", 'value="Hermes 4"', 'title="hermes-4"', "Claude Code", "DeepSeek Harness", "OpenClaw", "OpenCode", "自定义 ACP",
     ], ["Antigravity", "Codex"]);
 
     const keylessSettings = makeSettings({
@@ -496,7 +553,7 @@ describe("configured model selection, catalog cache, modalities, background mode
       blocks: { model: { value: hermesActive, hasApiKey: false } },
     });
     has(ssr(<ModelsModule settings={keylessSettings} onSettingsUpdated={noop} />), [
-      "Hermes Agent", 'value="hermes-4"', "加载模型连接", "加载订阅连接…",
+      "Hermes Agent · local", 'value="Hermes 4"', "加载模型连接", "加载订阅连接…",
     ], ["Antigravity"]);
   });
 });

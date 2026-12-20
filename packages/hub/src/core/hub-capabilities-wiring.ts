@@ -1,6 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { SharedBrowserPool, type EnvManager } from "@kulo/env";
@@ -15,26 +13,29 @@ import {
 } from "../capability-kernel.js";
 import type { AppleHealthService } from "../connectors/apple-health-service.js";
 import type { AppleHealthQueryAction } from "../connectors/apple-health-store.js";
-import { SerialQueue } from "../core/json-store.js";
+import { assertExternalAgentScope } from "../external-agent-tools.js";
 import { executeHindsightTool, isSafeMemoryText } from "../hindsight.js";
 import type { HubComputerController } from "../hub-computer-controller.js";
 import type { HubConnectionsBridge } from "../hub-connections-bridge.js";
 import type { LiveSettingsStore } from "../hub-kernel-ports.js";
 import type { HubMediaDelivery } from "../hub-media-delivery.js";
 import type { HubMemoryRuntime } from "../hub-memory-runtime.js";
-import {
-  LivingSummaryService, MAX_LIVING_SUMMARY_BYTES, hasAppleHealthPrivateMarkers, truncateUtf8Markdown,
-} from "../living-summary.js";
+import { LivingSummaryService, hasAppleHealthPrivateMarkers } from "../living-summary.js";
+import { summaryAccess } from "../living-summary-history.js";
 import type { MainBrainCapabilitiesDeps, MainBrainCapabilitySource } from "../main-brain-tools.js";
 import { MediaJobError, type KuloMediaJobs } from "../media-jobs.js";
-import { stripAllForgottenTermsFromMarkdown, type KuloPersonality } from "../personality.js";
+import type { KuloPersonality } from "../personality.js";
+import { isWorkerRelayCommitted } from "../scheduler-relay.js";
 import type { KuloSearch } from "../search.js";
 import type { KuloSkills } from "../skills.js";
 import type { ExternalCapabilityRuntime } from "../ticket-reconciler.js";
 import { computerUseSessionId } from "../tools-computer-use.js";
 import { UiCardError, type KuloUiCards } from "../ui-cards.js";
 import { UploadError, type KuloUploadStore } from "../uploads.js";
+import { ticketReviewScope, type TicketReviewScope } from "../ticket-review.js";
+import { assertMediaSourcePolicy, canUseUploadSource, snapshotUploadScope } from "../upload-access.js";
 import type { KuloVoiceService } from "../voice-service.js";
+import { isWorkerProjectGrantCurrent } from "../worker-project-scope.js";
 import { compact, isRecord } from "./validation.js";
 
 export interface HubCapabilityAssemblyDeps {
@@ -96,7 +97,6 @@ const DEFAULT_HINTS_BY_KIND: Partial<Record<P.ExternalAgentKind, P.AgentCapabili
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 const MEDIA_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9!#$%&'*+.^_`|~-]*\/[A-Za-z0-9][A-Za-z0-9!#$%&'*+.^_`|~-]*(?: *; *[A-Za-z0-9!#$%&'*+.^_`|~-]+=(?:[A-Za-z0-9!#$%&'*+.^_`|~:-]+|"[\x20-\x21\x23-\x5b\x5d-\x7e]*"))*$/u;
-const SAFE_PROJECT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const LIFE_READ_QUERIES = new Set(["summary", "trends", "sleep", "sleep_stages", "workouts", "workout_detail", "timeseries"]);
 const LIFE_HEALTH_WRITES = new Set(["profile_update", "log_training", "update_training", "fuse_workout", "sync_training"]);
 const LIFE_HA_ACTIONS = new Set([
@@ -168,44 +168,6 @@ function parseCardActions(raw: unknown): P.UiActionDefinition[] {
     }
     return compact({ id, label, kind, fields }) as P.UiActionDefinition;
   });
-}
-function safeProjectSlug(projectId: string): string {
-  const trimmed = projectId.trim();
-  if (!trimmed) return badArg("projectId 无效。");
-  if (SAFE_PROJECT_RE.test(trimmed)) return trimmed;
-  const base = trimmed.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "project";
-  return `${base}-${createHash("sha256").update(trimmed).digest("hex").slice(0, 12)}`;
-}
-function readLivingFileSafe(filePath: string): string {
-  const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (!st) return "";
-  if (st.isSymbolicLink() || !st.isFile()) return forbid("不安全的 Living Summary 文件路径。");
-  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  try {
-    if (!fs.fstatSync(fd).isFile()) return forbid("不安全的 Living Summary 文件。");
-    return fs.readFileSync(fd, "utf8");
-  } finally { fs.closeSync(fd); }
-}
-function writeLivingFileAtomic(filePath: string, rootDir: string, content: string): void {
-  const ensureDir = (dir: string) => {
-    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
-    if (st) { if (st.isSymbolicLink() || !st.isDirectory()) forbid("不安全的 Living Summary 目录。"); return; }
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const created = fs.lstatSync(dir);
-    if (created.isSymbolicLink() || !created.isDirectory()) forbid("不安全的 Living Summary 目录。");
-  };
-  ensureDir(rootDir);
-  ensureDir(path.dirname(filePath));
-  const curSt = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (curSt && (curSt.isSymbolicLink() || !curSt.isFile())) forbid("不安全的 Living Summary 文件。");
-  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
-  try {
-    try { fs.writeFileSync(fd, content, "utf8"); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    const again = fs.lstatSync(filePath, { throwIfNoEntry: false });
-    if (again && (again.isSymbolicLink() || !again.isFile())) forbid("不安全的 Living Summary 文件。");
-    fs.renameSync(tmp, filePath);
-  } finally { fs.rmSync(tmp, { force: true }); }
 }
 
 function capCtxFromMain(src: MainBrainCapabilitySource): CapabilityCallContext {
@@ -279,9 +241,14 @@ function buildConnectionUseOp(args: Record<string, unknown>): P.ConnectionUseOpe
 
 /** Assembles 0.2.0 unified capabilities, Living Summary, SharedBrowserPool, and MCP arbitration. */
 export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCapabilityAssembly {
-  const livingWriteQueue = new SerialQueue();
   const livingSummary = new LivingSummaryService({
     stateDir: d.stateDir, redact: d.redact, getForgottenTerms: () => d.personality.getForgottenTerms(),
+    access: summaryAccess({ harness: d.harness, memory: d.memoryRuntime.builtinMemory, redact: d.redact }),
+    getClearEpoch: (scope) => {
+      const memory = d.memoryRuntime.builtinMemory;
+      const mode = scope === "main" ? memory.getActiveMemoryMode() : memory.getExternalMemoryMode();
+      return mode === "none" || memory.isBlocked ? undefined : memory.getCurrentEpochs().clearTargetEpoch;
+    },
     ambientSummarize: async ({ scope, projectId, existing, userText, assistantText }) => {
       if (existing.length <= 1000 && (userText.trim().length + assistantText.trim().length) < 160) return undefined;
       if (await d.ambientModel.willUseCloudModel(false).catch(() => true)) return undefined;
@@ -298,6 +265,20 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       } catch { return txt; }
     },
   });
+
+  // MCP calls can wait behind a local model. Recheck the live grant inside the summary queue.
+  const summaryGuard = (ctx: CapabilityCallContext, write: boolean) => {
+    if (ctx.scope === "main") return;
+    return async () => {
+      const { ticketId, runId, runEpoch, envId, projectId } = ctx;
+      if (!ticketId || !runId || !runEpoch || !envId || !projectId) return forbid("缺少项目任务身份。");
+      await d.harness.commit(async (tx) => {
+        const ticket = assertExternalAgentScope({ taskId: ticketId, runId, runEpoch, envId }, (await tx.doc(KuloStateDoc)).tickets);
+        if (ticket.projectId !== projectId || (write && P.isEffectiveExternalReadOnly(ticket))
+          || !(await isWorkerProjectGrantCurrent(tx, ticket))) return forbid("项目或任务授权已变更。");
+      }, BACKGROUND_CONTEXT);
+    };
+  };
 
   const sharedBrowserPool = new SharedBrowserPool({
     port: {
@@ -340,12 +321,15 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     return ctx.conversationId;
   };
 
-  const checkAuthorizedUpload = async (ctx: CapabilityCallContext, assetId: string) => {
+  const checkAuthorizedUpload = (ctx: CapabilityCallContext, assetId: string, scope: TicketReviewScope) => {
     const cid = requireMainChat(ctx, "仅主对话可以审阅或发布资产。");
-    const up = d.uploads.getUpload(assetId);
+    assertMediaSourcePolicy(scope, ctx);
+    const up = d.uploads.getUpload(assetId, (r) => {
+      if (canUseUploadSource(scope, r) === false) forbid("无权使用这份附件。");
+    });
     if (!up) return undefined;
     if (up.record.internalOnly) return forbid("内部受限资产不可通过此接口读取或发布。");
-    const st = await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT).catch(() => undefined);
+    const st = scope.state;
     const scopes = new Set([`conversation:${cid}`]);
     const tids = new Set<string>();
     for (const t of Object.values(st?.tickets ?? {})) {
@@ -490,9 +474,13 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         if (isRecord(res.data)) {
           const assets = [...(res.data.attachment ? [res.data.attachment] : []), ...(Array.isArray(res.data.attachments) ? res.data.attachments : [])];
           if (assets.length > 8) throw new Error("手机返回的资源数量过多。");
+          const scope = assets.length ? await snapshotUploadScope(d.harness, BACKGROUND_CONTEXT) : undefined;
+          if (scope) assertMediaSourcePolicy(scope, ctx);
           for (const a of assets) {
             if (!isRecord(a) || typeof a.id !== "string") throw new Error("手机资源引用无效。");
-            const loaded = d.uploads.getUpload(a.id);
+            const loaded = d.uploads.getUpload(a.id, (r) => {
+              if (!scope || canUseUploadSource(scope, r) === false) forbid("无权使用这份附件。");
+            });
             if (!loaded || loaded.record.ownerId !== deviceId) throw new Error("手机资源不属于本次操作的目标设备。");
             if (ctx.conversationId !== undefined) d.uploads.bindAttachments([a.id], `conversation:${ctx.conversationId}`, loaded.record.ownerId);
           }
@@ -502,8 +490,8 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     },
     skills: d.skills, search: d.search,
     allowPrivateWebFetch: (ctx) => d.settingsStore.getExecutionTrustMode() === "trusted" && ctx.executionMode !== "sandboxed",
-    readLivingSummary: (inp) => livingSummary.readForScope(inp),
-    writeLivingSummary: (inp) => livingWriteQueue.run(async () => {
+    readLivingSummary: (inp, ctx) => livingSummary.readForScope(inp, summaryGuard(ctx, false)),
+    writeLivingSummary: async (inp, ctx) => {
       if (hasAppleHealthPrivateMarkers(inp.summary) || (inp.section && hasAppleHealthPrivateMarkers(inp.section))) {
         throw new CapabilityKernelError("living_summary_forbidden", "Living Summary 禁止写入个人健康遥测数据。");
       }
@@ -511,42 +499,10 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         throw new CapabilityKernelError("living_summary_secret", "Living Summary 禁止写入凭据或密钥。");
       }
       if (inp.scope === "worker_ephemeral") throw new CapabilityKernelError("living_summary_readonly", "临时任务不可修改全局 Living Summary。");
-      const rootDir = path.join(path.resolve(d.stateDir), "living-summary");
-      const isProj = Boolean(inp.projectId?.trim());
-      if (inp.scope === "worker_project" && !isProj) return badArg("worker_project 缺少 projectId。");
-      const slug = isProj ? safeProjectSlug(inp.projectId!) : undefined;
-      const targetPath = slug ? path.join(rootDir, "projects", `${slug}.md`) : path.join(rootDir, "global.md");
-      const header = slug ? `# Living Summary (${slug})` : "# Living Summary (Global)";
-      const forgotten = await d.personality.getForgottenTerms().catch(() => []);
-      let entryText = d.redact(P.redactSensitiveText(inp.summary));
-      if (forgotten.length) entryText = stripAllForgottenTermsFromMarkdown(entryText, forgotten).content;
-      entryText = entryText.trim();
-      if (!entryText || hasAppleHealthPrivateMarkers(entryText)) {
-        throw new CapabilityKernelError("living_summary_forbidden", "Living Summary 内容无效或包含受限健康标记。");
-      }
-      const existing = truncateUtf8Markdown(readLivingFileSafe(targetPath), MAX_LIVING_SUMMARY_BYTES);
-      const secTag = inp.section ? `[${inp.section}] ` : "";
-      let next: string;
-      if (inp.action === "append") {
-        const bullets = existing.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))
-          .map((l) => (l.startsWith("- ") ? l : `- ${l}`));
-        const line = `- [${new Date().toISOString().slice(0, 10)}] ${secTag}${entryText}`;
-        const hBytes = Buffer.byteLength(`${header}\n`, "utf8");
-        const kept: string[] = [];
-        for (let i = bullets.length - 1, used = hBytes + Buffer.byteLength(line, "utf8") + (bullets.length ? 1 : 0); i >= 0; i--) {
-          const b = bullets[i]!, need = Buffer.byteLength(b, "utf8") + (kept.length ? 1 : 0);
-          if (used + need > MAX_LIVING_SUMMARY_BYTES) break;
-          kept.push(b); used += need;
-        }
-        next = truncateUtf8Markdown(`${header}\n${[...kept.reverse(), line].join("\n")}`, MAX_LIVING_SUMMARY_BYTES);
-      } else {
-        const body = inp.section ? `## ${inp.section}\n${entryText}` : entryText;
-        next = truncateUtf8Markdown(body.startsWith("#") ? body : `${header}\n${body}`, MAX_LIVING_SUMMARY_BYTES);
-      }
-      if (!next || hasAppleHealthPrivateMarkers(next)) throw new CapabilityKernelError("living_summary_forbidden", "Living Summary 内容包含受限健康标记。");
-      writeLivingFileAtomic(targetPath, rootDir, `${next}\n`);
-      return { ok: true, action: inp.action, scope: inp.scope, ...(slug ? { projectId: inp.projectId } : {}), summary: next };
-    }),
+      const summary = await livingSummary.writeForScope(inp, summaryGuard(ctx, true));
+      if (!summary) throw new CapabilityKernelError("living_summary_forbidden", "摘要内容无效或当前记忆范围不可用。");
+      return compact({ ok: true, action: inp.action, scope: inp.scope, projectId: inp.projectId, summary });
+    },
     presentation: {
       uiShow: async (ctx, a) => {
         const input = parseCardInput(a), cid = requireMainChat(ctx, "仅主对话可以展示交互卡片。");
@@ -584,14 +540,18 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         if (a.path !== undefined) return unavail("按路径发布工作区文件需要受保护的沙箱发布通道，请提供已托管的 asset_id。");
         const assetId = reqCapStr(a.asset_id, "asset_id", 200);
         if (typeof d.uiCards?.publishAsset !== "function") return unavail("资产发布服务未启用。");
-        const found = await checkAuthorizedUpload(ctx, assetId);
+        const found = checkAuthorizedUpload(ctx, assetId, await snapshotUploadScope(d.harness, BACKGROUND_CONTEXT));
         if (!found) return badArg("未找到要发布的资产。");
         const { cid, up } = found, callId = ctx.callId ?? `publish:${randomUUID()}`;
-        d.uploads.bindAttachments([assetId], `conversation:${cid}`, up.record.ownerId);
         const published = await d.uiCards.publishAsset(
           compact({ path: `asset:${assetId}`, assetId, name: optCapStr(a.name, "name", 240), mimeType: optCapStr(a.mime_type, "mime_type", 120), caption: optCapStr(a.caption, "caption", 500) }),
           { conversationId: cid, topicId: ctx.topicId ?? "root", callId, toolCallId: callId },
           async () => d.uploads.toChatAttachment(up.record),
+          async (tx) => {
+            const current = checkAuthorizedUpload(ctx, assetId, await ticketReviewScope(tx));
+            if (!current) return forbid("无权使用这份附件。");
+            d.uploads.bindAttachments([assetId], `conversation:${cid}`, current.up.record.ownerId);
+          },
         );
         return { ...published, status: "published" };
       },
@@ -599,7 +559,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         const assetId = reqCapStr(a.asset_id, "asset_id", 200);
         const offset = a.offset === undefined ? undefined : reqCapInt(a.offset, "offset", 0, 10_000_000);
         const limit = a.limit === undefined ? undefined : reqCapInt(a.limit, "limit", 1, 24_000);
-        const found = await checkAuthorizedUpload(ctx, assetId);
+        const found = checkAuthorizedUpload(ctx, assetId, await snapshotUploadScope(d.harness, BACKGROUND_CONTEXT));
         if (!found) return { ok: false, message: "未找到资产。" };
         if (typeof d.uploads.readUploadBytes !== "function") return { asset: found.up.record };
         try {
@@ -750,7 +710,10 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     android: async (s, args) => capKernel.android(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
     skill: async (s, args) => capKernel.skill(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
     web: async (s, args) => capKernel.web(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
-    livingSummary: async (s, args) => capKernel.livingSummary(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
+    livingSummary: async (s, args) => {
+      const ticket = assertExternalAgentScope(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets);
+      return capKernel.livingSummary({ ...capCtxFromWorker(s, ticket), envId: s.envId }, args);
+    },
   };
 
   const resolveMainBrainMcpTools = (opts: {
@@ -760,7 +723,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     const hints = opts.capabilityHints ?? DEFAULT_HINTS_BY_KIND[opts.kind];
     return arbitrateCapabilities({
       kind: opts.kind, posture: opts.posture, scope: "main",
-      nativeWebSearch: hints?.nativeWebSearch, nativeBrowser: hints?.nativeBrowser,
+      httpMcp: hints?.httpMcp, nativeWebSearch: hints?.nativeWebSearch, nativeBrowser: hints?.nativeBrowser,
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
         browserEnabled: flags.browserPoolEnabled, desktopEnabled: flags.desktopEnabled, androidOnline: flags.androidAvailable,
@@ -785,7 +748,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     return arbitrateCapabilities({
       kind, posture: P.mainBrainPostureForKind(kind),
       scope: ticket.projectId ? "worker_project" : "worker_ephemeral",
-      nativeWebSearch: hints?.nativeWebSearch,
+      httpMcp: hints?.httpMcp, nativeWebSearch: hints?.nativeWebSearch,
       nativeBrowser: ticket.inheritedBrowserSession ? false : hints?.nativeBrowser,
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
@@ -811,11 +774,14 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     ticket: Readonly<P.TicketRecord>, facts: NonNullable<P.WorkerReportRecord["proposedFacts"]>, context: Context,
   ) => {
     if (!ticket.projectId || !facts.length) return;
-    const mem = d.getEffectiveMemoryConfig(), bm = d.memoryRuntime.builtinMemory;
+    const relayKey = ticket.finalRelay?.key;
+    const bm = d.memoryRuntime.builtinMemory;
     for (const fact of facts) {
       const content = d.redact(P.redactSensitiveText(fact.content)).trim();
       if (!content || !isSafeMemoryText(content)) continue;
       const title = fact.title ? d.redact(P.redactSensitiveText(fact.title)).trim().slice(0, 240) : `${ticket.title} · Fact`;
+      if (relayKey !== undefined && !await d.harness.commit((tx) => isWorkerRelayCommitted(tx, ticket.id, relayKey), context)) return;
+      const mem = d.getEffectiveMemoryConfig();
       if (mem.enabled && mem.accessMode !== "private-only") {
         await executeHindsightTool({
           config: mem, bank: "shared", toolName: "hindsight_retain",

@@ -24,6 +24,7 @@ export type KuloDurableState = {
   chatRequestTargets?: Rec; pausedChats?: Rec<D.InputSubmissionDraft[]>; conversationToTicket: Rec;
   subagents?: Rec<P.SubagentRecord>; conversationToSubagent?: Rec; nextBoardNumber?: number; boards?: Rec<P.TaskBoardRecord>;
   topics?: Rec<P.TopicSummary>; conversationToTopic?: Rec; topicTitles?: Rec<TopicTitleJob>;
+  voiceFactEntryIds?: Rec<number[]>;
   fileDeliveryFailures?: Rec<{ runEpoch: number; errors: Rec }>; ticketExecutionModes?: Rec<{ runEpoch: number; mode: P.ExecutionTrustMode }>;
   workerArtifacts?: Rec<P.ChatAttachment[]>; pendingMainArchiveFinalize?: P.MainArchiveFinalizeRecord;
   slots: { holders: string[]; writeHolders?: string[] };
@@ -289,7 +290,7 @@ function rSl(s: S, id: string, o: { force?: boolean; releaseWrite?: boolean } = 
 export { rWr as releaseProjectWrite, rSl as releaseSlot };
 export const computeSlotSummary = (s: RS, max: number, qc = vals(s.tickets).reduce((n, t) => n + +(t.status === "queued"), 0)): P.SlotSummary =>
   ({ used: legH(s.slots as LegS).length, max, queuedCount: qc });
-export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map((t) => ({ ...t }))
+export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map(t => t.assistant ? clone(t) : { ...t })
   .sort((a, b) => +!!b.pinned - +!!a.pinned || b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
 export function summarizeTopicPreview(ms: readonly { role?: string; text?: string; createdAt?: number }[], max = 140) {
   for (let i = ms.length - 1; i >= 0; i--) {
@@ -332,6 +333,7 @@ const mT = (t: T, tid: string, cid?: number) => t.originTopicId === tid || (cid 
 export { mT as matchesTopicTicket };
 export const findBlockingTopicTickets = (s: RS, tid: string, cid?: number) => vals(s.tickets).filter((t) => mT(t, tid, cid) && (isUnf(t) || hasApply(t)));
 export function closeSettledTicketsForDeletedTopic(s: S, tid: string, now: number, cid?: number) {
+  if (cid != null && s.voiceFactEntryIds) delete s.voiceFactEntryIds[String(cid)];
   let closedCount = 0;
   const stagedToDiscard: T[] = [];
   for (const t of vals(s.tickets)) {

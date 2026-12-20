@@ -9,6 +9,7 @@ import type { KuloConnections } from "./connections.js";
 import { KuloHttpError } from "./core/errors.js";
 import { readBoundedResponseText } from "./core/http-client.js";
 import { asRecord, compact, readNonEmptyString } from "./core/validation.js";
+import { detectedToolHints, matchesAccountProbe, probeAccount, sameClientBinding, withoutAccountRef } from "./external-client-evidence.js";
 import {
   applySettingsBlockUpdate, bindingFromExternalClient, KuloSettingsDoc,
   SettingsUpdateError, syncExternalClientsInSettings, type KuloDurableSettings,
@@ -41,9 +42,9 @@ export interface ExternalAgentQuotaServiceOptions {
 
 export { bindingFromExternalClient as bindingFromClientConnection } from "./settings.js";
 export const computeQuotaBindingFingerprint = (
-  b: Pick<P.ExternalAgentBinding, "kind" | "envId" | "executable" | "agentRef" | "acpArgs" | "cdpUrl">,
+  b: Pick<P.ExternalClientConnection, "kind" | "envId" | "executable" | "agentRef" | "acpArgs" | "cdpUrl" | "accountRef">,
 ): string => sha(JSON.stringify({
-  kind: b.kind, envId: b.envId, executable: b.executable ?? "",
+  kind: b.kind, envId: b.envId, executable: b.executable ?? "", accountRef: b.accountRef,
   agentRef: b.agentRef ?? "", acpArgs: b.acpArgs ?? [], cdpUrl: b.cdpUrl ?? "",
 }));
 
@@ -90,7 +91,10 @@ export class ExternalAgentQuotaService {
     const target = clients.find((c) => c.id === P.externalClientConnectionId(binding)) ?? (same.length === 1 ? same[0] : undefined);
     if (!target) return false;
     const targetFp = computeQuotaBindingFingerprint(target);
-    if (computeQuotaBindingFingerprint(binding) !== targetFp) return false;
+    // Runtime bindings intentionally omit accountRef. Accept passive updates
+    // only from the same verification before attaching the current cache key.
+    if (!sameClientBinding(binding, target) || (target.accountRef && (!target.verifiedAt
+      || binding.verifiedAt !== target.verifiedAt || binding.version !== target.version))) return false;
     const prev = this.#cache.get(target.id);
     if (prev?.lastOk && quota.fetchedAt < prev.lastOk.fetchedAt) return false;
     const merged = mergeQuotaProbeResults(prev?.lastOk, quota);
@@ -150,7 +154,7 @@ export class ExternalAgentQuotaService {
     const existing = this.#inFlight.get(client.id);
     if (existing) return existing;
     const binding = bindingFromExternalClient(client);
-    const fp = computeQuotaBindingFingerprint(binding);
+    const fp = computeQuotaBindingFingerprint(client);
     const sameBinding = () => this.#o.getClients().some((c) => c.id === client.id && computeQuotaBindingFingerprint(c) === fp);
     const aborted = () => this.#abort.signal.aborted;
     const maxConc = Math.max(1, this.#o.maxConcurrency ?? QUOTA_MAX_GLOBAL_CONCURRENCY);
@@ -275,40 +279,62 @@ export class ExternalClientAdminService {
     const res = await this.#reqExt(existing.envId, { operation: "probe", binding: bindingFromExternalClient(existing) });
     if (res.type !== "detection" || res.detection.kind !== existing.kind) adminErr(409, "协议检测结果无效。");
     const detection = cloneDurable(res.detection);
+    if (!probeAccount(detection)) delete detection.accountRef;
+    const rolesRevision = snap?.revisions.roles ?? 1;
+    if (existing.accountRef && !matchesAccountProbe(existing, detection)
+      && (isV || !detection.installed || detection.error || detection.authenticated === false)) {
+      await this.#revokeAccount(existing, rolesRevision, ctx);
+      adminErr(409, "Codex 账号或版本已变更，原验证已失效，请重新验证。");
+    }
     if (!detection.installed || detection.error) adminErr(409, connectionManager.redact(detection.error || (isV ? "检测未通过。" : "未能读取模型列表。")));
     if (detection.authenticated === false) adminErr(409, `本地客户端尚未登录，请先登录后${isV ? "验证" : "刷新"}。`);
-    return { existing, detection, rolesRevision: snap?.revisions.roles ?? 1 };
+    return { existing, detection, rolesRevision };
+  }
+
+  async #revokeAccount(existing: P.ExternalClientConnection, expectedRevision: number, ctx: Context) {
+    await this.#commitPatch(existing.id, existing, undefined, {
+      expectedRevision, conflictMsg: "账号验证期间配置已变动。", summary: () => "撤销原 Codex 账号的连接验证",
+    }, ctx);
   }
   async #commitPatch(
-    cleanId: string, existing: P.ExternalClientConnection, detection: P.ExternalAgentDetection,
-    opts: { version?: string; verifiedAt?: number; expectedRevision?: number; conflictMsg: string; summary: (k: string) => string; enableIfUnverified?: boolean },
+    cleanId: string, existing: P.ExternalClientConnection, detection: P.ExternalAgentDetection | undefined,
+    opts: { version?: string; verifiedAt?: number; expectedRevision: number; conflictMsg: string; summary: (k: string) => string; enableIfUnverified?: boolean },
     ctx: Context,
   ) {
     const now = opts.verifiedAt ?? Date.now();
     const { view, out } = await this.#commitSettings(ctx, (_tx, doc) => {
       const current = doc.externalClients?.[cleanId];
       if (!current) adminErr(400, "外部客户端已移除。");
-      if (computeQuotaBindingFingerprint(current) !== computeQuotaBindingFingerprint(existing)) adminErr(409, opts.conflictMsg);
+      if (!sameClientBinding(current, existing) || current.accountRef !== existing.accountRef || current.verifiedAt !== existing.verifiedAt
+        || current.version !== existing.version || doc.revisions.roles !== opts.expectedRevision) adminErr(409, opts.conflictMsg);
       const wasV = Boolean(current.verifiedAt);
-      const patch: Partial<P.ExternalClientConnection> = compact({
-        version: opts.version, verifiedAt: opts.verifiedAt,
-        capabilities: cloneDurable(detection.capabilities), models: cloneDurable(detection.models), updatedAt: now,
+      const revoke = Boolean(current.accountRef) && (!detection || !matchesAccountProbe(current, detection));
+      // Legacy verification still permits ordinary use. A catalog refresh alone
+      // cannot bind that old test to a newly discovered account.
+      const legacy = wasV && !current.accountRef && opts.verifiedAt === undefined;
+      const merged: P.ExternalClientConnection = compact({
+        ...current, version: opts.version ?? current.version,
+        verifiedAt: revoke ? undefined : opts.verifiedAt ?? current.verifiedAt,
+        accountRef: legacy ? undefined : probeAccount(detection),
+        capabilities: detection ? cloneDurable(detection.capabilities) : current.capabilities,
+        capabilityHints: detection ? detectedToolHints(detection) : undefined,
+        models: detection ? cloneDurable(detection.models) : [], updatedAt: now,
       });
-      const merged: P.ExternalClientConnection = { ...current, ...patch };
       const nextRoles = cloneDurable(doc.roles);
       const enabledRoleIds: string[] = [];
       for (const role of Object.values(nextRoles)) {
         if (!isRoleBound(role, cleanId)) continue;
         role.externalClientId = cleanId;
         role.external = bindingFromExternalClient(merged);
-        if (opts.enableIfUnverified && !wasV && role.enabled === false) {
+        if (revoke) role.enabled = false;
+        else if (opts.enableIfUnverified && !wasV && role.enabled === false) {
           role.enabled = true;
           enabledRoleIds.push(role.id);
         }
       }
-      applySettingsBlockUpdate(doc, "roles", opts.expectedRevision ?? doc.revisions.roles, nextRoles, {
-        externalAgents: true, clientModels: { [cleanId]: cloneDurable(detection.models) },
-        clientPatches: { [cleanId]: patch }, summaryOverride: opts.summary(merged.kind),
+      applySettingsBlockUpdate(doc, "roles", opts.expectedRevision, nextRoles, {
+        externalAgents: true, clientModels: { [cleanId]: merged.models },
+        upsertClients: { [cleanId]: merged }, summaryOverride: opts.summary(merged.kind),
       });
       return { updated: cloneDurable(doc.externalClients?.[cleanId] ?? merged), enabledRoleIds };
     });
@@ -316,11 +342,11 @@ export class ExternalClientAdminService {
   }
   async refreshModels(clientId: string, ctx: Context = BG) {
     const id = reqClientId(clientId);
-    const { existing, detection } = await this.#probe(id, { mode: "refresh" }, ctx);
+    const { existing, detection, rolesRevision } = await this.#probe(id, { mode: "refresh" }, ctx);
     const { view, updated } = await this.#commitPatch(id, existing, detection, {
-      version: detection.version, conflictMsg: "刷新期间配置已变动。", summary: (k) => `刷新外部客户端模型列表（${k}）`,
+      version: detection.version, expectedRevision: rolesRevision, conflictMsg: "刷新期间配置已变动。", summary: (k) => `刷新外部客户端模型列表（${k}）`,
     }, ctx);
-    return { settings: view, client: updated };
+    return { settings: view, client: withoutAccountRef(updated) };
   }
   async verifyClient(
     clientId: string, opts: { commandId?: string; expectedRevision?: number } = {}, ctx: Context = BG,
@@ -329,7 +355,13 @@ export class ExternalClientAdminService {
     const cmdId = readNonEmptyString(opts.commandId)?.slice(0, 180) ?? `verify-client-${randomUUID()}`;
     const key = `${id}:${cmdId}`;
     const cached = this.#receipts.get(key);
-    if (cached) return cloneDurable(cached);
+    if (cached) {
+      const snap = await this.#d.harness.snapshot(KuloSettingsDoc, ctx);
+      if (snap?.revisions.roles !== cached.settings.blocks.roles.revision || snap?.externalClients?.[id]?.verifiedAt !== cached.verifiedAt) {
+        adminErr(409, "原验证记录已失效，请刷新后重新验证。");
+      }
+      return cloneDurable(cached);
+    }
     const { existing, detection, rolesRevision } = await this.#probe(id, { mode: "verify", expectedRevision: opts.expectedRevision }, ctx);
     const nonce = `KULO_AGENT_VERIFY_${sha(`verify-client:${id}:${cmdId}`, 24)}`;
     const ev = await this.verifyRoundtrip({
@@ -342,7 +374,7 @@ export class ExternalClientAdminService {
     const verifiedAt = Date.now();
     const version = ev.version ?? detection.version;
     const { view, enabledRoleIds } = await this.#commitPatch(id, existing, detection, {
-      version: version ?? existing.version, verifiedAt, expectedRevision: opts.expectedRevision, enableIfUnverified: true,
+      version: version ?? existing.version, verifiedAt, expectedRevision: rolesRevision, enableIfUnverified: true,
       conflictMsg: "验证期间配置已变动。", summary: (k) => `完成外部客户端连接验证（${k}）`,
     }, ctx);
     const result: P.ExternalAgentVerifyClientResult = compact({
@@ -363,6 +395,8 @@ export class ExternalClientAdminService {
         isTicketUnfinished(t) && (boundIds.includes(t.role) || t.role === directId || (t.externalExecution && P.externalClientConnectionId(t.externalExecution.binding) === id)),
       );
       if (active) adminErr(409, "请先停止该客户端下未结束任务。");
+      const chat = doc.model.mainBrain;
+      const removedKind = doc.externalClients?.[id]?.kind;
       const nextRoles = cloneDurable(doc.roles);
       for (const rid of boundIds) {
         const r = nextRoles[rid];
@@ -373,10 +407,16 @@ export class ExternalClientAdminService {
       applySettingsBlockUpdate(doc, "roles", expectedRevision ?? doc.revisions.roles, nextRoles, {
         externalAgents: true, removeClientIds: [id], summaryOverride: `移除外部客户端连接（${id}）`,
       });
+      // With no substitute configured, reopen the first-chat choice. Never silently switch to an API.
+      if (chat && !doc.model.defaultModel.trim() && (chat.clientId === id ||
+        (!chat.clientId && removedKind && P.parseMainBrainProviderId(chat.provider) === removedKind
+          && !Object.values(doc.externalClients ?? {}).some(c => c.kind === removedKind)))) {
+        applySettingsBlockUpdate(doc, "model", doc.revisions.model, { mainBrain: null });
+      }
     });
     return { settings: view };
   }
-  async verifyRoundtrip(draft: P.AgentConfigurationDraft, nonce: string): Promise<{ sessionId?: string; version?: string }> {
+  async verifyRoundtrip(draft: P.AgentConfigurationDraft, nonce: string, guard?: () => Promise<unknown>): Promise<{ sessionId?: string; version?: string }> {
     const { envManager, connectionManager } = this.#d;
     const roundtripErr = (msg: string) =>
       new KuloHttpError(409, "agent_roundtrip_failed", connectionManager.redact(msg) || "连接测试失败。");
@@ -396,11 +436,15 @@ export class ExternalClientAdminService {
         throw roundtripErr(err instanceof Error ? err.message : String(err));
       }
     };
+    await guard?.();
+    const account = probeAccount(draft.detection);
+    const exact = account && draft.detection?.capabilities.mainBrain && env.capabilities?.includes(P.EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY)
+      && P.isExactModelId(verifyModelId) ? { accountRef: account, modelId: verifyModelId, version: draft.detection.version! } : undefined;
     let res = await reqExt(compact({
-      operation: "run" as const, binding: draft.binding, taskId: id, runEpoch: draft.revision, requestId,
+      operation: "run" as const, binding: draft.binding, modelRequirement: exact, taskId: id, runEpoch: draft.revision, requestId,
       prompt: `Authorized external client connectivity check. Reply with the exact verification token below only—do not call tools or read/modify any files:\n${nonce}`,
       cwd: (env.platform === "win32" ? path.win32 : path.posix).join(env.rootDir, "table", id),
-      modelId: verifyModelId, thinkingLevel: draft.thinkingLevel, readOnly: false, allowSubagents: false, timeoutMs: 60_000,
+      modelId: verifyModelId, thinkingLevel: draft.thinkingLevel, readOnly: !!exact, allowSubagents: false, timeoutMs: 60_000,
     }));
     if (res.type !== "run") throw roundtripErr("未返回测试执行标识。");
     const deadline = Date.now() + 60_000;
@@ -410,12 +454,26 @@ export class ExternalClientAdminService {
     };
     try {
       while (["starting", "running", "waiting"].includes(res.run.state) && Date.now() < deadline) {
+        if (res.run.clarifications?.length) throw roundtripErr("通信测试请求了额外输入，未自动回答。");
         if (res.run.permissions.length) throw roundtripErr("通信测试请求了额外工具授权，未自动批准。");
         await new Promise((r) => setTimeout(r, 200));
+        await guard?.();
         res = await reqExt({ operation: "inspect", runId: requestId });
         if (res.type !== "run") throw roundtripErr("测试执行状态无效。");
       }
       if (res.run.state !== "completed" || !match(res.run.text)) throw roundtripErr(res.run.error || "客户端未确认正确测试回复。");
+      if (exact && res.run.confirmedModelId !== exact.modelId) throw roundtripErr("客户端未确认测试使用的型号，请重新连接。");
+      if (account) {
+        await guard?.();
+        const check = await reqExt(compact({ operation: "probe" as const, binding: draft.binding, modelId: verifyModelId }));
+        await guard?.();
+        if (check.type !== "detection" || probeAccount(check.detection) !== account
+          || check.detection.version !== draft.detection?.version || check.detection.executable !== draft.detection?.executable) {
+          const current = (await this.#d.harness.snapshot(KuloSettingsDoc, BG))?.externalClients?.[P.externalClientConnectionId(draft.binding)];
+          if (current?.accountRef === account && sameClientBinding(current, draft.binding)) await this.#revokeAccount(current, draft.settingsRevision, BG);
+          throw roundtripErr("通信测试期间账号或版本发生变化，请重新验证。");
+        }
+      }
       return { sessionId: res.run.sessionId, version: draft.detection?.version };
     } finally {
       await this.#reqExt(env.id, { operation: "close", runId: requestId, discardStaged: true }).catch(() => {});

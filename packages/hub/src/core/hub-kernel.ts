@@ -68,6 +68,7 @@ export interface HubServiceRegistry {
   readonly memoryLlmBridge: MemoryLlmBridge; readonly memoryService: KuloMemoryService; readonly memoryRuntime: HubMemoryRuntime;
   readonly history: KuloConversationHistory; readonly assistantLedger: AssistantLedger;
   readonly ambientModel: AmbientModelService; readonly mainCheckins: MainCheckinScheduler;
+  readonly ongoingTasks: import("../ongoing-tasks.js").OngoingTasks;
   readonly assistantProactiveWake: AssistantProactiveWakeService; readonly assistantWatchRules: AssistantWatchRuleHost;
   readonly assistantSorter: AssistantSorter; readonly assistantCoordinator: AssistantCoordinator;
   readonly sparkMail: SparkMailService; readonly haLanAudio: HaLanAudioRelay; readonly homeAssistant: HomeAssistantService;

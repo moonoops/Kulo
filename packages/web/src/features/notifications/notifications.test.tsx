@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import type { TopicSummary } from "@kulo/protocol";
+import type { ProjectView, TopicSummary } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setLanguage } from "../../kulo-i18n";
 import { AppearanceModule } from "../settings/appearance-module";
@@ -9,7 +9,7 @@ import { DEFAULT_NOTIFICATION_PREFERENCES, NOTIFICATION_PREFERENCES_STORAGE_KEY,
 import { formatMainSessionNotification, NEUTRAL_HEALTH_SUMMARY_EN,
   NEUTRAL_HEALTH_SUMMARY_ZH,
 } from "./session-notification-format";
-import { createBrowserBadgeController } from "./use-kulo-notifications";
+import { createBrowserBadgeController, notificationDestinations } from "./use-kulo-notifications";
 
 afterEach(() => {
   setLanguage("zh-CN");
@@ -74,6 +74,39 @@ describe("main-session notification formatting", () => {
     { id: "root", conversationId: 1, title: "主会话", master: true, createdAt: 1, updatedAt: 1 },
     { id: "topic_1", conversationId: 2, title: "重构通知方案", createdAt: 1, updatedAt: 2 },
   ];
+
+  it("opens only the original notification target, including across root rotation and project reauthorization", () => {
+    const project: ProjectView = {
+      id: "p", name: "Test", deviceId: "dev", deviceName: "Mac", workspaceDir: "/work", directoryId: "dir",
+      grantRevision: 1, revision: 1, availability: "ready", notes: "", createdAt: 1, updatedAt: 2,
+    };
+    const origin = { ...topics[1]!, projectId: project.id };
+    const base = { deliveryScope: "hub-A", connected: true, subscriptionsReady: true, topics: [topics[0]!, origin], projects: [project], tickets: [] };
+    let routes = base;
+    const links = notificationDestinations(() => routes);
+    expect(links.capture("root", "a")).toBe(true);
+    expect(links.capture(origin.id, "b")).toBe(true);
+    expect(links.capture("root", "b")).toBe(false);
+    expect(links.current("root", "a")).toBe(true);
+    expect(links.current("root", "b")).toBe(false);
+    expect(links.current(origin.id)).toBe(false);
+    routes = { ...base, topics: [{ ...topics[0]!, conversationId: 99 }, origin] };
+    expect(links.current("root", "a")).toBe(false);
+    expect(links.current(origin.id, "b")).toBe(true);
+    for (const change of [
+      { connected: false }, { subscriptionsReady: false }, { deliveryScope: "hub-B" },
+      { topics: [topics[0]!] }, { topics: [{ ...origin, archived: true }] }, { topics: [{ ...origin, deletedAt: 123 }] },
+      { topics: [{ ...origin, targetDeviceId: "other" }] }, { projects: [] }, { projects: [{ ...project, grantRevision: 2 }] },
+    ]) {
+      routes = { ...base, ...change };
+      expect(links.current(origin.id, "b")).toBe(false);
+    }
+    routes = { ...base, projects: [] };
+    expect(links.capture(origin.id, "c")).toBe(false);
+    routes = base;
+    links.clear();
+    expect(links.current(origin.id, "b")).toBe(false);
+  });
 
   it("formats reply_completed, attention_required, run_failed, alerts, and localized neutral health summaries", () => {
     expect(formatMainSessionNotification({ id: "e1", kind: "reply_completed", topicId: "root", summary: "测试已通过", createdAt: 1 }, { topics, agentName: "Kulo" }))

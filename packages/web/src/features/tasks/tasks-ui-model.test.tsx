@@ -2,11 +2,12 @@ import { describe, expect, it } from "vitest";
 import * as P from "@kulo/protocol";
 import { asyncNoop, eq, is, len, makeProvider, makeProviderModel, makeTicket, makeTopic, mo, noop, rej } from "../../../test/helpers/fixtures";
 import { btn, has, ord, ssr } from "../../../test/helpers/ssr-harness";
-import { KuloTaskProjection, TaskStatus, TaskSubagents } from "../../kulo-tasks";
+import { KuloTaskProjection, KuloTaskReview, TaskStatus, TaskSubagents } from "../../kulo-tasks";
 import { partitionAssistantItems, visibleAssistantItems } from "./assistant-rail-section";
 import { QuotaResumePopover, TaskFailureActions, TaskQuotaActions, buildSameEngineResumeOptions } from "./quota-resume-popover";
 import * as tm from "./task-model";
-import { KuloTaskRail, TaskRailClearAllAction, archiveTicketsBatch, buildClearAllDescription } from "./task-rail";
+import { HandoffStage, StagedReview } from "./staged-review";
+import { KuloTaskRail, TaskDispatchCard, TaskRailClearAllAction, archiveTicketsBatch, buildClearAllDescription } from "./task-rail";
 
 const recOf = (
   id: string, title: string, role: string, workerConversationId: number, extra: Partial<P.TicketRecord> = {},
@@ -24,6 +25,33 @@ const projOf = (
       roleLabel={roleLabel} onAnswerBlocker={asyncNoop} onStop={noop} onRetry={asyncNoop}
       onResumeOverride={asyncNoop} onArchiveClose={asyncNoop} onDefer={noop} {...extra} />,
   );
+
+describe("delegation progress and plain-text previews", () => {
+  it("keeps identifiers in Markdown and hides link destinations", () => {
+    expect(P.previewText("## **进展**\n- [x] 已改 [项目](https://example.org/path_(x)) 的 _名称_ 和 \x60tool_run_id\x60"))
+      .toBe("进展 已改 项目 的 名称 和 tool_run_id");
+    expect(P.previewText("| 文件 | 状态 |\n| --- | --- |\n| a_b_c | **待应用** |")).toBe("文件 · 状态 a_b_c · 待应用");
+  });
+  it("distinguishes reports from approval and blocks steering during reconciliation", () => {
+    const handoff: P.TicketHandoffView = { stage: "verifying", actions: ["inspect"], runEpoch: 1,
+      reworkCount: 0, confirmedModelId: "Astra", owner: "Neon", evidence: "reported" };
+    const ticket = { ...recOf("t", "t", "worker", 1, { handoff }), roleLabel: "执行" };
+    expect(tm.taskComposerState(ticket)).toMatchObject({ isSendDisabled: true, placeholder: "正在核实上次执行" });
+    handoff.stage = "running";
+    handoff.actions.push("steer");
+    expect(tm.taskComposerState(ticket).placeholder).toContain("追加要求");
+    expect(tm.handoffLabel(handoff)).toContain("Astra");
+    handoff.stage = "reviewing";
+    const review = ssr(<HandoffStage ticket={ticket} deviceName="本机" />);
+    expect(review).toContain("Neon 正在验收");
+    expect(review).toContain("执行者已报告，待复核");
+    handoff.stage = "staged";
+    handoff.actions = ["diff", "apply"];
+    const changes = ssr(<StagedReview ticket={ticket} device="本机" project="甲" blocked={false} />);
+    expect(changes).toContain("查看差异");
+    expect(changes).not.toContain("应用到项目");
+  });
+});
 
 describe("quota pause & run-health stuck UI", () => {
   const mp = (
@@ -96,6 +124,49 @@ describe("quota pause & run-health stuck UI", () => {
     is(extOpts[1]?.disabled, false);
   });
 
+  it("never borrows another client's catalog when resuming a task", () => {
+    const local = externalClients["codex:local"]!;
+    const remote = { ...local, id: "codex:remote", envId: "remote", models: [{ id: "v1", name: "Neon" }, { id: "v2", name: "Neon" }] };
+    const scope = { externalClients: { ...externalClients, [remote.id]: remote }, envs: [{ id: "remote", name: "Studio" }] };
+    const ticket = { externalAgentKind: "codex" as const, externalClientId: remote.id };
+    const opts = buildSameEngineResumeOptions({ ticket, ...scope });
+    eq(opts.map((o) => [o.label, o.pLbl, o.provider, o.modelId]), [
+      ["Neon · v1", "Codex · Studio", remote.id, "v1"], ["Neon · v2", "Codex · Studio", remote.id, "v2"],
+    ]);
+    eq(buildSameEngineResumeOptions({ ticket, externalClients }), []);
+    eq(buildSameEngineResumeOptions({ ticket: { ...ticket, externalClientId: "claude-code:local" }, ...scope }), []);
+    const legacy = { externalAgentKind: "codex" as const };
+    eq(buildSameEngineResumeOptions({ ticket: legacy, ...scope }), []);
+    eq(buildSameEngineResumeOptions({ ticket: { ...legacy, envId: "remote" }, ...scope }), opts);
+    eq(buildSameEngineResumeOptions({ ticket: { ...legacy, envId: "gone" }, ...scope }), []);
+  });
+
+  it("distinguishes provider names without duplicating configured model IDs", () => {
+    const a = mp("a", [["gpt-4o", "Test"]], { name: "API", configuredModels: [makeProviderModel({ id: "gpt-4o", name: "Test" })] });
+    const b = mp("b", [["gpt-4o", "Test"]], { name: "API" });
+    const opts = buildSameEngineResumeOptions({ ticket: baseCard, providers: [a, b] });
+    eq(opts.map((o) => [o.label, o.pLbl]), [["Test", "API · a"], ["Test", "API · b"]]);
+  });
+
+  it("keeps same-model retry and stop for explicitly named models, including before task inspection completes", () => {
+    const pinned: P.TicketCardView = { ...baseCard, externalAgentKind: "codex", externalClientId: "codex:local", requestedModelId: "astra" };
+    const noSwitch = ["换模型继续", "换更强模型继续", "astra"];
+    eq(buildSameEngineResumeOptions({ ticket: pinned, providers, externalClients }), []);
+    eq(ssr(<QuotaResumePopover ticket={pinned} mode="quota" externalClients={externalClients} onResumeOverride={asyncNoop} />), "");
+    for (const card of [pinned, { ...pinned, status: "running" as const, waiting: undefined, quotaPause: undefined,
+      runHealthStuck: { kind: "doom_loop" as const, reason: "重复执行", at: 2 } }]) {
+      has(ssr(<KuloTaskRail tickets={[card]} externalClients={externalClients} onProject={noop} onResumeOverride={asyncNoop} onStop={asyncNoop} />),
+        ["重试", "停止"], noSwitch);
+      const pending = recOf(card.id, card.title, card.role, 5, card);
+      has(projOf(pending, "开发智能体", { externalClients }), ["重试", "停止"], noSwitch);
+      const exec = { binding: { kind: "codex" as const, envId: "local" }, requestedModelId: "astra", modelId: "astra" };
+      has(projOf({ ...pending, externalExecution: exec }, "开发智能体", { externalClients }), ["重试", "停止"], noSwitch);
+    }
+    const unconfirmed = { ...pinned, requestedModelId: undefined, modelOverride: "gpt-5-codex" };
+    expect(buildSameEngineResumeOptions({ ticket: unconfirmed, externalClients }).some((o) => o.current)).toBe(false);
+    expect(buildSameEngineResumeOptions({ ticket: { ...unconfirmed, externalModelId: "gpt-5-codex" }, externalClients })[0]?.current).toBe(true);
+  });
+
   it("renders quota and run-health stuck controls on rail, detail, standalone", () => {
     has(ssr(<KuloTaskRail tickets={[baseCard]} providers={providers} externalClients={externalClients}
       defaultProvider="openai" defaultModel="gpt-4o" onProject={noop} onResumeOverride={asyncNoop} onStop={asyncNoop} />),
@@ -124,6 +195,43 @@ describe("task model & lifecycle", () => {
   const HOUR = 3_600_000;
   const tk = (id: string, o: Partial<P.TicketCardView> = {}) =>
     makeTicket({ id, title: id, role: "developer", roleLabel: "开发智能体", workspaceDir: "/project", createdAt: 1, updatedAt: 1, ...o });
+
+  it("shows a withheld result without replacing stopped or pending merge status", () => {
+    const held = tk("held", { status: "ready", resultDelivery: "withheld" });
+    has(ssr(<TaskStatus {...held} />), ["结果未回传"]);
+    eq([tm.taskStatusLabel(held), tm.taskRailTone(held), tm.taskStatusLabel({ ...held, status: "stopped" }),
+      tm.taskStatusLabel({ ...held, resultDelivery: "submitted" }), tm.taskStatusLabel({ ...held, pendingWorkspaceApply: true })],
+    ["结果未回传", "ask", "已停止", "已完成", "待合入"]);
+  });
+
+  it("keeps unread results visible without disclosing titles, old actions, report text or source topics", () => {
+    const held = tk("held", {
+      status: "ready", title: "private title", userSummary: "private summary", originTopicId: "other",
+      resultDelivery: "withheld", resultReview: { state: "unread", key: "result-key" },
+      latestReport: { state: "ready", summary: "private report", at: 1 },
+    });
+    const rail = ssr(<KuloTaskRail tickets={[held]} activeTopicId="root" topicTitles={new Map([["other", "private topic"]])} onProject={noop} onArchive={noop} />);
+    has(rail, ["有一项结果待查看"], ["private", "result-key", "归档任务", "暂无后台任务"]);
+    const dispatch = { ticketId: held.id, title: held.title, userSummary: held.userSummary, actionLabel: "任务" };
+    has(ssr(<TaskDispatchCard dispatch={dispatch} liveTicket={held} onProject={noop} />), ["有一项结果待查看"], ["private", "result-key"]);
+    eq(ssr(<TaskRailClearAllAction tickets={[held]} onArchiveAll={noop} />), "");
+    eq(tm.visibleTaskCards([held], 99_000_000, 1), [held]);
+    eq(tm.visibleTaskCards([{ ...held, latestReport: undefined, resultReview: { state: "read", key: "result-key" } }], 99_000_000, 1), []);
+  });
+
+  it("shows only the authorized result or safe fallback, without a composer or previous task operations", () => {
+    const show = (view: Parameters<typeof KuloTaskReview>[0]["view"]) => ssr(<KuloTaskReview view={view} onClose={noop} onRetry={noop} />);
+    const ticket = recOf("held", "private title", "role", 1, {
+      status: "ready", latestReport: { state: "ready", summary: "Result", deliverable: "**Approved**", at: 1 },
+    });
+    has(show({ state: "read", ticket }), ["交付结果", "<strong>Approved</strong>"], ["private title", "执行过程记录", "关闭任务", "textarea"]);
+    has(show({ state: "read", ticket: { ...ticket, status: "failed", latestReport: { state: "failed", summary: "Failure report", at: 1 } } }), ["Failure report"], ["重试任务"]);
+    has(show({ state: "stopped" }), ["该任务已停止"], ["重试加载", "查看结果"]);
+    has(show({ state: "unavailable" }), ["访问权限已变更"], ["重试加载", "查看结果"]);
+    has(show({ state: "offline" }), ["连接中枢"], ["重试加载"]);
+    has(show({ state: "changed" }), ["查看结果"], ["Approved"]);
+    has(show({ state: "error" }), ["重试加载"], ["Approved"]);
+  });
 
   it("computes labels, attention, recovery, ordering, expiration, duration", () => {
     const nat = tk("native", { status: "ready", externalAgentKind: "codex" });
@@ -331,6 +439,8 @@ describe("background task rail", () => {
       envName: "MacBook Pro", title: "Q4 预算表待确认", primaryActionLabel: "展开讨论",
     });
     const combined = rail({ tickets: [card], assistantItems: [alert], onAssistantItemAction: asyncNoop });
+    has(combined, [], ["仅完成规则检查"]);
+    has(rail({ assistantItems: [{ ...alert, rulesOnly: true }], onAssistantItemAction: asyncNoop }), ["仅完成规则检查"]);
     has(combined, ['data-has-tasks="true"', "邮件 · MacBook Pro"]);
     ord(combined, "kulo-assistant-rail-section", 'class="kulo-task-list"');
     has(combined.slice(combined.indexOf('class="kulo-task-list"')), [], ['data-assistant-item-id="asst-1"']);

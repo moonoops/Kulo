@@ -26,12 +26,15 @@ const noNull = (max: number, min = 1): R.Pred => (v) => S(max, min)(v) && !(v as
 const okPosture = E("isolated_brain federated_os");
 const ALL_MCP_TOOL_NAMES = [...new Set([...P.MAIN_BRAIN_MCP_TOOL_NAMES, ...P.EXTERNAL_AGENT_MCP_TOOL_NAMES])];
 const okCapabilityHints = H({
-  nativeWebSearch: OB, imageInput: OB, nativeBrowser: OB, posture: O(okPosture),
+  httpMcp: OB, nativeWebSearch: OB, imageInput: OB, nativeBrowser: OB, posture: O(okPosture),
 }, true);
 
 const okBinding = (v: unknown): v is P.ExternalAgentBinding =>
   H({ kind: isKind, envId: isSafeId, executable: OS(), agentRef: OS(), cdpUrl: OS() })(v) &&
   ((v as R.RpcValue).acpArgs === undefined || ((v as R.RpcValue).kind === "acp" && P.validateCustomAcpArgs((v as R.RpcValue).acpArgs).ok));
+const okModelRequirement = H({
+  modelId: P.isExactModelId, version: (v) => C(200)(v) && R.trim(v) === v, accountRef: P.isExternalAccountRef,
+}, true);
 const okDiff = H({
   hasChanges: B, truncated: B, unifiedPreview: S(64_000, 0), added: PL, modified: PL, deleted: PL, conflictFiles: PL,
   emptyDirsAdded: OP, emptyDirsDeleted: OP, modeChanged: OP, sensitivePaths: OP, autoExecPaths: OP,
@@ -58,6 +61,10 @@ const okMainBrain = H({
   skillBundlePaths: O(L(64, safeBundlePath)),
   enabledMcpTools: O(L(32, E(P.MAIN_BRAIN_MCP_TOOL_NAMES))),
   livingSummary: O(noNull(64_000, 0)),
+  staticPrompt: O(noNull(64_000, 0)),
+  sessionSeed: O(noNull(32_000, 0)),
+  contextDelta: O(noNull(16_000, 0)),
+  reanchorInstructions: OB,
 }, true);
 const okPrewarmMainBrain = H({
   mode: (v) => v === "main_brain", agentName: Re(/^[a-zA-Z0-9_-]{1,64}$/, true), posture: O(okPosture),
@@ -70,7 +77,8 @@ export function isValidExternalContextUsage(v: unknown): v is P.ExternalAgentCon
 }
 export function isValidExternalToolRequestMessage(msg: unknown, rawBytes?: number): boolean {
   if (!isObj(msg) || (rawBytes !== undefined && rawBytes > 130_000) || !okToolBase(msg)) return false;
-  if (msg.scopeKind === "main") return E(P.MAIN_BRAIN_MCP_TOOL_NAMES)(msg.name) && I(0)(msg.conversationId) && Re(TOKEN_RE)(msg.turnToken);
+  if (msg.scopeKind === "main") return E(P.MAIN_BRAIN_MCP_TOOL_NAMES)(msg.name) && I(0)(msg.conversationId) && Re(TOKEN_RE)(msg.turnToken)
+    && O(C(256))(msg.callId);
   return (msg.scopeKind === undefined || msg.scopeKind === "ticket") &&
     msg.conversationId === undefined && msg.turnToken === undefined && E(P.EXTERNAL_AGENT_MCP_TOOL_NAMES)(msg.name);
 }
@@ -86,17 +94,19 @@ const REQ_SPECS: Record<string, R.Pred> = {
     skillBundlePaths: O(L(64, safeBundlePath)),
   }),
   diff: req({ taskId: isSafeId, filePath: OS(4096) }),
-  apply: req({ taskId: isSafeId, projectId: isSafeId, directoryId: OId, grantRevision: O(I(1)), allowConflicts: OB, paths: O(L(2000, noNull(4096))) }),
+  apply: req({ taskId: isSafeId, projectId: isSafeId, directoryId: OId, grantRevision: O(I(1)), allowConflicts: OB, expectedDigest: O(shaStr), paths: O(L(2000, noNull(4096))) }),
   inspect: runReq({ afterSequence: O(I(0)), compact: OB, ackReportIds: O(L(32, isSafeId)) }),
   cancel: runReq(),
   close: runReq({ discardStaged: OB }),
   steer: runReq({ prompt: noNull(256_000), attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)) }),
   respond: runReq({ permissionId: isSafeId, choiceId: noNull(200) }),
+  answer: runReq({ clarificationId: isSafeId, cancel: OB,
+    answers: L(8, H({ questionId: C(160), optionIndex: O(I(0, 39)), text: O(noNull(4000)) }, true)) }),
   run: req({
     binding: okBinding, taskId: isSafeId, runEpoch: I(0), requestId: isSafeId, prompt: S(256_000, 0),
     developerInstructions: O(noNull(EXTERNAL_DEVELOPER_INSTRUCTIONS_MAX_CHARS, 0)),
     attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)),
-    cwd: absClean(8192), workspaceMode: O(E("staged direct read_only")), modelId: OS(512), thinkingLevel: OS(512),
+    cwd: absClean(8192), workspaceMode: O(E("staged direct read_only")), modelId: OS(512), modelRequirement: O(okModelRequirement), thinkingLevel: OS(512),
     serviceTier: OS(128), sessionId: OS(512), readOnly: B, allowSubagents: B, taskTools: OB, hasConnections: OB,
     memoryEnabled: OB, memoryMode: O(E("hindsight builtin")), projectId: OId, directoryId: OId,
     grantRevision: O(I(1)), timeoutMs: I(1000, 86_400_000),
@@ -106,20 +116,34 @@ const REQ_SPECS: Record<string, R.Pred> = {
   }),
 };
 export const isExternalAgentRequest = (v: unknown): v is P.ExternalAgentRequest =>
-  isObj(v) && typeof v.operation === "string" && Boolean(REQ_SPECS[v.operation]?.(v));
+  isObj(v) && typeof v.operation === "string" && Boolean(REQ_SPECS[v.operation]?.(v)) &&
+  (v.operation !== "answer" || Array.isArray(v.answers) && (v.cancel === true ? !v.answers.length : v.answers.length > 0)) &&
+  (v.operation !== "run" || !v.mainBrain || R.asObj(v.binding).kind !== "codex" || (v.modelRequirement !== undefined && R.asObj(v.mainBrain).posture !== "federated_os")) &&
+  (v.modelRequirement === undefined || (v.operation === "run" && isObj(v.binding) &&
+    v.binding.kind === "codex" && isObj(v.modelRequirement) && v.modelRequirement.modelId === v.modelId &&
+    (v.binding.version === undefined || v.binding.version === v.modelRequirement.version)));
 
 const okModel = H({
+  observations: O(L(5, H({
+    mode: E("direct read_only staged isolated_brain federated_os"),
+    verified: H(Object.fromEntries(P.EXTERNAL_AGENT_FEATURES.map((name) => [name, O(I(1))])), true),
+  }, true))),
   id: S(4096), name: S(4096, 0), isDefault: OB, effortCapability: O(E("unknown unsupported supported")),
   defaultServiceTier: O(S(128)), efforts: O(L(32, S(64))),
   serviceTiers: O(L(32, H({ id: S(64), name: O(S(128, 0)), description: O(S(512, 0)) }))),
 });
 const okDetection = H({
   kind: isKind, installed: B, desktopAppInstalled: OB, authenticated: (v) => v === null || typeof v === "boolean",
-  executable: OS(), version: OS(200), error: OS(4000), models: L(1000, okModel),
-  capabilities: H({ resume: B, cancel: B, models: B, permissions: B, collaboration: B, terminalEvidence: E("native observed none") }),
+  executable: OS(), version: OS(200), accountRef: O(P.isExternalAccountRef), error: OS(4000), models: L(1000, okModel),
+  capabilities: H({ resume: B, cancel: B, models: B, permissions: B, collaboration: B, mainBrain: OB, terminalEvidence: E("native observed none") }),
   capabilityHints: O(okCapabilityHints),
 });
 const okRun = H({
+  clarifications: O(L(8, H({
+    id: isSafeId, requestId: (v) => C(256)(v) || I()(v),
+    questions: L(8, H({ id: C(160), header: S(240, 0), question: S(4000), isOther: B,
+      options: L(40, H({ label: S(240), description: S(600, 0) }, true)) }, true), 1),
+  }, true))),
   id: isSafeId, taskId: isSafeId, runEpoch: I(0), kind: isKind, state: E("starting running waiting completed failed cancelled uncertain"),
   text: S(256_000, 0), streamingThinking: O(S(128_000, 0)), events: (v) => Array.isArray(v) && v.length <= 401,
   permissions: L(64, H({
@@ -127,12 +151,13 @@ const okRun = H({
     choices: L(20, H({ id: S(200), label: S(500, 0), kind: OS(64) }), 1),
     toolKind: OS(64), locations: O(paths(16, 4096)), command: OS(P.EXTERNAL_PERMISSION_COMMAND_MAX_CHARS), commandTruncated: OB,
   })),
-  nextSequence: I(1), quiescent: OB, sessionId: OS(512), stagedCwd: OS(8192), scratchNotesDir: OS(8192), stagedDiff: O(okDiff),
+  nextSequence: I(1), quiescent: OB, sessionId: OS(512), confirmedModelId: O(P.isExactModelId),
+  stagedCwd: OS(8192), scratchNotesDir: OS(8192), stagedDiff: O(okDiff),
   uncertainReason: O(E("timeout disconnect env_restart closed")),
   phase: O(E("starting investigating editing verifying responding waiting_permission")),
   touchedFiles: O(paths(25, 1024)), readOnlyViolation: O(H({ mutatedPaths: paths(50), totalCount: I(1), discardedFromClone: B })),
   pendingReports: O(L(16, okReport)), latestQuota: O(isValidQuotaProbeResult),
-  contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128), error: OS(4000),
+  contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128), compacted: OB, error: OS(4000),
 });
 const okEvType = E("message thought tool permission state error");
 const okStreamEvent = H({ sequence: I(1), at: F(0), type: okEvType, text: S(16_000, 0) }, true);
@@ -140,7 +165,7 @@ const okStreamDelta = H({
   envId: isSafeId, runId: isSafeId, taskId: isSafeId, runEpoch: I(0), sequence: I(0),
   event: O(okStreamEvent), state: O(E("starting running waiting completed failed cancelled uncertain")),
   sessionId: OS(512), textDelta: O(S(256_000, 0)), thinkingDelta: O(S(128_000, 0)),
-  error: OS(4000), contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128),
+  error: OS(4000), contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128), compacted: OB,
 }, true);
 export function isValidExternalStreamDelta(v: unknown): v is P.ExternalAgentStreamDelta {
   return okStreamDelta(v);
@@ -150,12 +175,24 @@ const okApplyResp = H({ cleanedUp: B, appliedAdded: PL, appliedModified: PL, app
 
 export function isExternalAgentResponse(v: unknown): v is P.ExternalAgentResponse {
   if (!isObj(v)) return false;
-  if (v.type === "detection") return okDetection(v.detection);
+  if (v.type === "detection") return okDetection(v.detection) &&
+    (R.asObj(v.detection).accountRef === undefined || R.asObj(v.detection).kind === "codex");
   if (v.type === "quota") return okQuotaResp(v);
   if (v.type === "diff") return isObj(v.diff) && S(256_000, 0)(v.diff.diff) && OS(4096)(v.diff.filteredPath) && okDiff(v.diff);
   if (v.type === "apply") return okApplyResp(v.applied);
   if (v.type !== "run" || !okRun(v.run)) return false;
   const r = v.run as R.RpcValue;
+  if (r.clarifications !== undefined) {
+    if (r.kind !== "codex" || r.state !== "waiting") return false;
+    const groups = r.clarifications as P.ExternalAgentClarification[];
+    if (!groups.length || new Set(groups.map((q) => q.id)).size !== groups.length
+      || new Set(groups.map((q) => q.requestId)).size !== groups.length) return false;
+    for (const group of groups) {
+      if (new Set(group.questions.map((q) => q.id)).size !== group.questions.length
+        || group.questions.some((q) => R.FORBIDDEN.has(q.id) || !q.question.trim() || q.options.some((o) => !o.label.trim()))) return false;
+    }
+  }
+  if (r.confirmedModelId !== undefined && r.kind !== "codex") return false;
   let prev = 0;
   for (const ev of r.events as unknown[]) {
     if (!isObj(ev) || !I(prev + 1, Number(r.nextSequence) - 1)(ev.sequence) || !F()(ev.at) || !okEvType(ev.type) || !S(16_000, 0)(ev.text)) return false;
@@ -195,6 +232,12 @@ export function resolveSafeExternalImages(opts: {
   const { attachments, expectedInputsDir: dir, overlapsProtected, maxCount, maxFileBytes, maxTotalBytes, readBytes, onSkip } = opts;
   const root = attachments?.length && dir && maxCount > 0 && fs.existsSync(dir) ? R.tryOr(() => canonicalExecutionPath(dir), "") : "";
   if (!root) return [];
+  // Env builds this path under its already canonical scratch root. Re-resolving a
+  // replaced task or inputs directory must not authorize the symlink destination.
+  if (path.relative(dir!, root)) {
+    onSkip?.("Skipped images: task inputs directory changed");
+    return [];
+  }
   const out: ResolvedExternalImage[] = [];
   const seen = new Set<string>();
   let total = 0;

@@ -1,13 +1,14 @@
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import viteConfig from "../../../vite.config";
+import { getLanguage, setLanguage } from "../../kulo-i18n";
 import { KULO_ICONS } from "../../kulo-icons";
 import { CallStatusIcon } from "./call-status-icon";
 import { decodePcm16, formatVoiceCallError, mergeVoiceCaption, MicrophoneActivity,
   pcm16Base64, Pcm16Resampler, rootMeanSquare, VOICE_CAPTURE_WORKLET_URL, VoicePlayback, type ActiveVoiceCall,
 } from "./use-voice-call";
 import { VoiceCallErrorAlert, VoiceCallErrorBanner } from "./voice-call-error-banner";
-import { VoiceCallPanel, voiceCallStatus } from "./voice-call-panel";
+import { VoiceCallPanel, voiceCallStatus, VoiceShareBanner } from "./voice-call-panel";
 import * as voiceContext from "./voice-context";
 
 describe("voice capture worklet, error formatting, and PCM transport", () => {
@@ -46,6 +47,20 @@ describe("voice capture worklet, error formatting, and PCM transport", () => {
     expect(() => new Pcm16Resampler(0, 16000)).toThrow("采样率");
     expect(() => decodePcm16(btoa("odd"))).toThrow("格式");
     expect(() => decodePcm16("A".repeat(2 * 1024 * 1024 + 1))).toThrow("过大");
+  });
+
+  it("merges interleaved anonymous captions without overwriting older turns at the rolling limit", () => {
+    let caps: ActiveVoiceCall["captions"] = [];
+    for (let i = 0; i < 90; i++) {
+      caps = mergeVoiceCaption(caps, { type: "transcript", role: "user", text: String(i), final: true });
+    }
+    expect(caps).toHaveLength(80);
+    expect(new Set(caps.map((c) => c.id)).size).toBe(80);
+    expect(caps.at(-2)?.text).toBe("88");
+    caps = mergeVoiceCaption(caps, { type: "transcript", role: "user", text: "打", final: false });
+    caps = mergeVoiceCaption(caps, { type: "transcript", role: "assistant", text: "好", final: false });
+    caps = mergeVoiceCaption(caps, { type: "transcript", role: "user", text: "打开", final: true });
+    expect(caps.slice(-2).map((c) => c.text)).toEqual(["打开", "好"]);
   });
 
   it("schedules/interrupts playback, tracks sustained mic activity, and merges captions", () => {
@@ -101,7 +116,7 @@ describe("VoiceCall UI", () => {
     captions: [{ id: "u1", role: "user", text: "先把今天的安排过一遍。", final: true }], minimized: false,
   };
   const handlers = () =>
-    ({ onHangup: vi.fn(), onToggleMute: vi.fn(), onRetry: vi.fn(), onOpenChat: vi.fn() });
+    ({ onHangup: vi.fn(), onToggleMute: vi.fn(), onToggleVideo: vi.fn(), onRetry: vi.fn(), onOpenChat: vi.fn() });
   const renderPanel = (patch: Partial<ActiveVoiceCall> = {}, retryDisabled = false) =>
     render(<VoiceCallPanel call={{ ...baseCall, ...patch }} retryDisabled={retryDisabled} {...handlers()} />);
   const controlsIn = (html: string) =>
@@ -136,13 +151,13 @@ describe("VoiceCall UI", () => {
 
     it("renders startup, interrupted, and microphone permission alerts cleanly", () => {
       const startup = render(<VoiceCallErrorAlert call={failed} onRetry={vi.fn()} onDismiss={vi.fn()} />);
-      for (const tok of ['role="alert"', "alert--danger", "无法开始语音通话", "scrollbar", "max-h-24",
+      for (const tok of ['role="alert"', "alert--danger", "无法开始通话", "scrollbar", "max-h-24",
         "overflow-y-auto",
         "重新通话", "关闭"]) expect(startup).toContain(tok);
       expect(startup).not.toContain("检查权限");
 
       expect(render(<VoiceCallErrorAlert call={{ ...failed, startedAt: 1_000_000,
-        error: "通话连接已断开" }} onRetry={vi.fn()} onDismiss={vi.fn()} />)).toContain("语音通话已中断");
+        error: "通话连接已断开" }} onRetry={vi.fn()} onDismiss={vi.fn()} />)).toContain("通话已中断");
       expect(render(<VoiceCallErrorAlert call={{ ...failed, error: "麦克风访问未获允许",
         permissionRequired: "microphone" }} onRetry={vi.fn()} onDismiss={vi.fn()} />)).toContain("检查权限");
       expect(render(<VoiceCallErrorAlert call={null} onRetry={vi.fn()} onDismiss={vi.fn()} />)).toBe("");
@@ -166,6 +181,88 @@ describe("VoiceCall UI", () => {
   });
 
   describe("VoiceCallPanel", () => {
+    it("shows the most recent caption for each participant, standby and the Live estimate", () => {
+      const live = { mode: "voice" as const, standby: true, usage: { seconds: 50, estimatedUsd: 0.02468 },
+        notice: "已记住", watch: vi.fn(), remember: vi.fn(), reply: vi.fn() };
+      const captions = [...baseCall.captions, { role: "assistant" as const, text: "明天上午", final: false, id: "1" },
+        { role: "user" as const, text: "好，继续", final: true, id: "2" }];
+      const html = renderPanel({ captions, captionsEnabled: true, live });
+      for (const label of ["字幕", "明天上午", "好，继续", "待机中，说话即可唤醒", "Live 预估 $0.0247", "已记住"]) expect(html).toContain(label);
+      expect(html).not.toContain(baseCall.captions[0]!.text);
+      expect(html).not.toContain("通话工具");
+      expect(renderPanel({ captions, live })).not.toContain("明天上午");
+    });
+
+    const video = { camera: true, screen: true, busy: false };
+    it("lets the user cancel a pending camera without indicating an active share", () => {
+      for (const state of ["connecting", "listening"] as const) {
+        const html = renderPanel({ state, video: { ...video, pending: "camera", busy: true } });
+        expect(html).toContain(state === "connecting" ? "正在连接视频通话" : "正在开启摄像头");
+        expect(html).not.toMatch(/<video|正在共享摄像头/);
+        const cancel = controlsIn(html)!.match(/<button\b[^>]*aria-label="取消开启摄像头"[^>]*>/)?.[0];
+        expect(cancel).toBeDefined();
+        expect(cancel).not.toMatch(/disabled=""|data-pending="true"/);
+      }
+    });
+    it("names the active and alternative video actions in English", () => {
+      const previous = getLanguage();
+      try {
+        setLanguage("en");
+        const html = renderPanel({ video: { ...video, source: "screen", stream: {} as MediaStream } });
+        expect(html).toContain('aria-label="Turn on camera"');
+        expect(html).toContain('aria-label="Stop sharing screen"');
+        expect(html).toContain('aria-label="Screen share preview"');
+        expect(html).toContain("Sharing screen");
+      } finally { setLanguage(previous); }
+    });
+
+    it("only offers negotiated video sources, keeping voice controls live through permission prompts and denial", () => {
+      const cameraOnly = renderPanel({ video: { ...video, screen: false } });
+      expect(cameraOnly).toContain('aria-label="开启摄像头"');
+      expect(cameraOnly).not.toMatch(/共享屏幕|<video/);
+      const busy = renderPanel({ video: { ...video, busy: true } });
+      expect(busy).toContain("正在准备画面");
+      const controls = controlsIn(busy)!.match(/<button\b[^>]*>/g)!;
+      expect(controls.map((b) => b.includes('data-pending="true"'))).toEqual([false, true, true, false]);
+      expect(controls.every((b) => !b.includes(' disabled=""'))).toBe(true);
+      const denied = renderPanel({ video: { ...video, error: "请允许访问摄像头" } });
+      expect(denied).toContain('role="alert">请允许访问摄像头');
+      expect(denied).toContain('aria-label="挂断通话"');
+      expect(denied).not.toMatch(/重新通话|<video|disabled=""/);
+      const unavailable = renderPanel({ video: { camera: false, screen: false, busy: false, error: "视频不可用" } });
+      expect(controlsIn(unavailable)!.match(/<button\b/g)).toHaveLength(2);
+      expect(unavailable).toContain("视频不可用");
+    });
+
+    it.each([
+      ["camera", "正在共享摄像头", "关闭摄像头", "共享屏幕", "摄像头预览"],
+      ["screen", "正在共享屏幕", "停止共享屏幕", "开启摄像头", "共享屏幕预览"],
+    ] as const)("previews %s privately and keeps a stop action when the sidebar collapses", (source, sharing, stop, other, preview) => {
+      const active = { ...video, source, stream: {} as MediaStream };
+      const html = renderPanel({ video: active, muted: true });
+      const tag = html.match(/<video\b[^>]*>/)?.[0];
+      expect(tag).toContain(preview);
+      expect(tag).toMatch(/\bmuted=/i);
+      expect(tag).toMatch(/\bplaysinline=/i);
+      expect(tag).not.toMatch(/\b(src|controls)=/);
+      expect(html).toContain(sharing);
+      expect(controlsIn(html)).toContain(`aria-label="${stop}" aria-pressed="true"`);
+      expect(controlsIn(html)).toContain(`aria-label="${other}" aria-pressed="false"`);
+      expect(renderPanel({ state: "ended", video: active })).not.toMatch(/<video|共享|摄像头/);
+
+      const call: ActiveVoiceCall = { ...baseCall, video: active, minimized: true };
+      vi.spyOn(voiceContext, "useVoiceWorkspace").mockReturnValue({ call: { call, toggleVideo: vi.fn() } } as unknown as voiceContext.VoiceWorkspace);
+      const banner = render(<VoiceShareBanner />);
+      expect(banner).toContain(sharing);
+      expect(banner).toContain(`>${stop}</button>`);
+      expect(banner).not.toContain("<video");
+      call.state = "ended";
+      expect(render(<VoiceShareBanner />)).toBe("");
+      call.state = "listening";
+      call.video = video;
+      expect(render(<VoiceShareBanner />)).toBe("");
+    });
+
     it.each(["connecting", "listening", "speaking", "working",
       "reconnecting"] as const)("renders compact topic, timer, and controls for %s", (state) => {
       const html = renderPanel({ state, captionsEnabled: true });

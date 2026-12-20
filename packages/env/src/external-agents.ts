@@ -1,3 +1,4 @@
+import { checkRunAdmission } from "./external-agent-admission.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,14 +18,15 @@ import {
 } from "./loopback-mcp-server.js";
 import {
   cleanupHermesGatewaysForEnv, ensureMainBrainIsolationDirs, launchMainBrainAcpTurn,
-  prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture,
+  prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture, resolveMainBrainWorkspace,
 } from "./main-brain-acp-host.js";
 import * as Q from "./external-agent-quota.js";
 import * as R from "./external-agent-rpc.js";
 import { isExternalAgentRequest, isExternalAgentResponse } from "./external-agent-validation.js";
-import { preserveWindowsCoreEnv } from "./platform-process.js";
 import { applyStagedChanges, cloneStagedWorkspace, computeStagedDiff } from "./staged-workspace.js";
 import * as S from "./external-agent-persist.js";
+import * as Evidence from "./external-agent-evidence.js";
+import { answerInput, inputHandlers, type LiveInputs } from "./external-agent-input.js";
 import { prepareAgentSkillLaunch } from "./skill-projector.js";
 import { WarmSessionPool } from "./warm-session-pool.js";
 
@@ -32,18 +34,20 @@ export { isExternalAgentRequest, isExternalAgentResponse };
 export type { ClaudeAuthStatusProbe } from "./external-agent-claude.js";
 export const EXTERNAL_AGENT_NODE_CAPABILITIES = [
   "external-agents", P.EXTERNAL_AGENT_QUOTA_CAPABILITY, P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, P.EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY,
+  P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY, P.EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY,
+  P.EXTERNAL_AGENT_CLARIFICATION_CAPABILITY, P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY,
 ] as const;
 export type ExternalAgentToolPayload = ExternalAgentMcpInvocation | MainBrainMcpInvocation;
 export type ExternalAgentToolHandler = (inv: ExternalAgentToolPayload & { envId: string }) => Promise<unknown>;
 export type MainBrainToolHandler = (inv: MainBrainMcpInvocation & { envId: string }) => Promise<unknown>;
 type RunReq = Extract<P.ExternalAgentRequest, { operation: "run" }>;
-interface LiveRun {
+interface LiveRun extends LiveInputs {
+  sentImages?: boolean; requestedStop?: boolean; resumedSession?: string;
   stored: S.StoredRun; deadline?: number; lastHb?: number; driver?: D.ExternalDriver;
   mcp?: ExternalAgentMcpServer | MainBrainMcpServer; submitted: boolean; launched?: boolean;
   launchDone?: boolean; launchPromise?: Promise<void>; launchCtl?: AbortController; pendingPipes: number;
   roBefore?: S.RoSnap; cleanups?: Array<() => Promise<boolean>>;
   termW?: Set<() => void>; drvW?: Set<() => void>; timer?: NodeJS.Timeout;
-  perms: Map<string, { choices: Set<string>; resolve: (v: string) => void }>;
   evBytes: number[]; evBytesTotal: number; deltaSeq: number; settling?: Promise<boolean>;
 }
 const isTerm = S.isTermState;
@@ -152,13 +156,20 @@ export class ExternalAgentService {
     if (!st) throw new Error("Run not found");
     const live = this.#live.get(req.runId);
     const { run } = st;
-    if (req.operation === "respond") {
+    if (req.operation === "answer") {
+      if (st.projectId) this.#reg.validate(st.projectId, st.cwd, st.grantRevision);
+      answerInput(live, run, req);
+      if (!req.cancel) Evidence.markObserved(st, "clarification");
+      await this.#p.flush(st);
+    } else if (req.operation === "respond") {
       const p = live?.perms.get(req.permissionId);
       if (!p || !p.choices.has(req.choiceId)) throw new Error("Permission is no longer active");
+      if (st.projectId) this.#reg.validate(st.projectId, st.cwd, st.grantRevision);
       live!.perms.delete(req.permissionId);
       p.resolve(req.choiceId);
+      Evidence.markObserved(st, "approval");
       run.permissions = run.permissions.filter((x) => x.id !== req.permissionId);
-      if (!run.permissions.length && !isTerm(run.state)) Object.assign(run, { state: "running", phase: "investigating" });
+      if (!run.permissions.length && !run.clarifications?.length && !isTerm(run.state)) Object.assign(run, { state: "running", phase: "investigating" });
       await this.#p.flush(st);
     } else if (req.operation === "steer") {
       if (!live || isTerm(run.state)) throw new Error("Run is no longer active");
@@ -171,6 +182,7 @@ export class ExternalAgentService {
     } else if (req.operation === "cancel") {
       if (live?.driver && !isTerm(run.state)) {
         try {
+          live.requestedStop = true;
           await live.driver.cancel();
         } catch (err) {
           if (!isTerm(run.state)) this.#finish(live, "uncertain", R.errMsg(err, "Cancellation failed"), "disconnect");
@@ -216,8 +228,9 @@ export class ExternalAgentService {
       blockedEnvNames: blocked ?? this.#o.getBlockedEnvNames?.(),
     });
   }
-  #workspace(req: RunReq): string {
+  #workspace(req: RunReq, expected?: string): string {
     const actual = canon(req.cwd);
+    if (expected && (expected !== actual || !fs.existsSync(actual))) throw new Error("Workspace changed");
     if (req.projectId) {
       const g = this.#reg.validate(req.projectId, actual, req.grantRevision);
       if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Directory grant changed");
@@ -251,7 +264,7 @@ export class ExternalAgentService {
     const g = this.#reg.validate(req.projectId, s.sourceDir, req.grantRevision);
     if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Project directory changed");
     if (!fs.existsSync(s.stagedDir)) throw new Error("Staged workspace unavailable");
-    const res = applyStagedChanges({ sourceDir: s.sourceDir, stagedDir: s.stagedDir, baseline: s.baseline, paths: req.paths, allowConflicts: req.allowConflicts });
+    const res = applyStagedChanges({ sourceDir: s.sourceDir, stagedDir: s.stagedDir, baseline: s.baseline, paths: req.paths, allowConflicts: req.allowConflicts, expectedDigest: req.expectedDigest });
     if (res.cleanedUp) s.appliedAt = Date.now();
     this.#persistStaged(s);
     return res;
@@ -285,7 +298,7 @@ export class ExternalAgentService {
     return !(reqIso && entIso && entry.run.taskId !== req.taskId);
   }
   #mkLive(stored: S.StoredRun, ms?: number, roBefore?: S.RoSnap): LiveRun {
-    return R.defined({ stored, deadline: ms ? Date.now() + ms : undefined, submitted: false, pendingPipes: 0, launchCtl: new AbortController(), roBefore, perms: new Map(), evBytes: [], evBytesTotal: 0, deltaSeq: 0 });
+    return R.defined({ stored, deadline: ms ? Date.now() + ms : undefined, submitted: false, pendingPipes: 0, launchCtl: new AbortController(), roBefore, perms: new Map(), questions: new Map(), evBytes: [], evBytesTotal: 0, deltaSeq: 0 });
   }
   #connectDriver(kind: P.ExternalAgentKind, ctx: D.ExternalDriverContext, probe: boolean) {
     return kind === "codex" ? D.connectCodex(ctx, probe) : kind === "claude-code" ? C.connectClaude(ctx, probe) : D.connectAcp(ctx, probe);
@@ -295,16 +308,16 @@ export class ExternalAgentService {
     const { binding, taskId, runEpoch, requestId, projectId, directoryId, grantRevision, readOnly, timeoutMs, sessionId } = req;
     this.#bindingEnv(binding);
     const isMb = req.mainBrain?.mode === "main_brain";
+    if (req.workspaceMode === "staged" && (isMb || !projectId || runEpoch < 1 || binding.kind === "grok-bot")) {
+      throw new Error("Staged workspace requires a project and supported ticket execution");
+    }
     let cwd = "";
     let startupErr: Error | undefined;
     if (isMb) {
       try {
         const posture = resolveMainBrainPosture(binding.kind, req.mainBrain!.posture);
-        if (posture === "federated_os") {
-          cwd = req.cwd && req.cwd !== "/" && fs.existsSync(req.cwd) ? req.cwd : os.homedir();
-        } else {
-          cwd = ensureMainBrainIsolationDirs(this.rootDir, req.mainBrain!.agentName).workspaceDir;
-        }
+        cwd = resolveMainBrainWorkspace(req, posture, this.#reg)
+          ?? ensureMainBrainIsolationDirs(this.rootDir, req.mainBrain!.agentName).workspaceDir;
       } catch (e) {
         cwd = path.join(this.rootDir, "main-brain-workspace");
         startupErr = e instanceof Error ? e : new Error("Main-brain isolation failed");
@@ -320,19 +333,18 @@ export class ExternalAgentService {
         startupErr = new Error(`Local ${binding.kind} client could not start: ${R.errMsg(e, "Agent executable unavailable")}. No task was submitted.`);
       }
     }
-    const fp = R.sha256(JSON.stringify({ ...req, binding: { ...binding, verifiedAt: undefined, capabilities: undefined }, cwd, executable }));
-    if (existing) {
-      if (existing.fingerprint !== fp) throw new Error("Request ID was reused with a different task");
-      return this.#snapshot(existing);
-    }
+    const fp = checkRunAdmission(req, this.#runs, cwd, executable);
+    if (existing) return this.#snapshot(existing);
     const runs = [...this.#runs.values()];
-    if (runs.some((i) => i.run.taskId === taskId && i.run.runEpoch === runEpoch)) throw new Error("Task epoch already has a receipt");
     if (!isMb && runs.some((s) => s.run.quiescent !== true && this.#conflicts(s, cwd, req))) throw new Error("Previous execution cleanup is pending for this workspace");
     if (!isMb && [...this.#live.values()].some((l) => !isTerm(l.stored.run.state) && this.#conflicts(l.stored, cwd, req))) throw new Error("Another task owns write access");
-    if (!isMb && sessionId && !startupErr && !runs.some((i) =>
-      i.run.sessionId === sessionId && i.run.taskId === taskId && i.run.kind === binding.kind &&
-      i.run.quiescent === true && i.projectId === projectId && i.directoryId === directoryId && i.cwd === cwd && i.executable === executable && isTerm(i.run.state))) {
-      throw new Error("Native session does not belong to this task and workspace");
+    if (sessionId && !startupErr) {
+      const previous = runs.filter((i) => i.run.sessionId === sessionId && i.run.kind === binding.kind);
+      if ((!isMb || binding.kind === "codex" || projectId || previous.some((i) => i.projectId)) && !previous.some((i) =>
+        Evidence.matchesChatThread(i, req, executable) && i.run.taskId === taskId && i.run.quiescent === true && isTerm(i.run.state) && i.cwd === cwd && i.executable === executable &&
+        i.projectId === projectId && i.directoryId === directoryId && i.grantRevision === grantRevision)) {
+        throw new Error("Native session does not belong to this task and workspace");
+      }
     }
     const prep = startupErr || isMb ? { executionCwd: cwd } : this.#prepareWs(req, cwd);
     const roSnap = !startupErr && !isMb && readOnly && prep.executionCwd === cwd ? S.captureRoSnapshot(cwd, prep.scratchNotesDir) : undefined;
@@ -345,14 +357,16 @@ export class ExternalAgentService {
         stagedCwd: prep.executionCwd !== cwd ? prep.executionCwd : undefined, scratchNotesDir: prep.scratchNotesDir,
       }),
     };
+    stored.evidence = Evidence.initialEvidence(req, executable);
+    this.#p.admit(stored);
     const live = this.#mkLive(stored, timeoutMs, roSnap);
+    live.resumedSession = sessionId;
     if (isMb) {
       this.#mbRuns.add(requestId);
       while (this.#mbRuns.size > 512) this.#mbRuns.delete(this.#mbRuns.values().next().value!);
     }
     this.#runs.set(requestId, stored);
     this.#live.set(requestId, live);
-    this.#p.writeSyncIfIdle(stored);
     if (startupErr) {
       this.#finish(live, "failed", startupErr.message);
       return this.#snapshot(stored);
@@ -399,7 +413,7 @@ export class ExternalAgentService {
       const rawWarmFactory = this.#pipeFactory(kind, req.projectId, trustMode, blockedEnvNames);
       const launched = await launchMainBrainAcpTurn({
         ...this.#context(live, req), permission: undefined, stateDir: this.rootDir, request: req, redact: this.#redact,
-        warmPool: this.#warmPool,
+        projectRegistry: this.#reg, warmPool: this.#warmPool,
         warmPipeFactory: async (spec) => {
           if (expired() || live.launchCtl?.signal.aborted) {
             throw Object.assign(new Error("Scope expired during launch"), { externalAgentQuiescent: true });
@@ -417,10 +431,12 @@ export class ExternalAgentService {
           }
         },
         toolHandler: async (inv) => {
-          if (expired()) throw new Error("Main-brain turn expired");
+          if (expired() || (kind === "codex" && !live.submitted)) throw new Error("Main-brain turn expired");
           const fn = this.#s.mbHandler ?? this.#s.handler;
           if (!fn) throw new Error("Main-brain handler unavailable");
-          return fn({ ...inv, envId: this.#o.envId });
+          const result = await fn({ ...inv, envId: this.#o.envId });
+          if (inv.name === "kulo_dispatch" && R.asObj(result).ticket) Evidence.markObserved(stored, "delegation");
+          return result;
         },
       });
       live.mcp = launched.mcp;
@@ -435,8 +451,8 @@ export class ExternalAgentService {
           enabledTools: req.enabledMcpTools, browserPoolEnabled: req.browserPoolEnabled,
           desktopEnabled: req.desktopEnabled, androidAvailable: req.androidAvailable,
           handler: async (inv: ExternalAgentMcpInvocation) => {
-            if (expired()) throw new Error("Collaboration scope expired");
-            this.#workspace(req);
+            if (expired() || (req.modelRequirement && !live.submitted)) throw new Error("Collaboration scope expired");
+            this.#workspace(req, stored.cwd);
             try {
               return await this.#s.handler!({ ...inv, envId: this.#o.envId });
             } catch (err) {
@@ -471,6 +487,9 @@ export class ExternalAgentService {
     const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";
     const blockedEnvNames = [...(this.#o.getBlockedEnvNames?.() ?? [])];
     const isProbe = stored.fingerprint === "probe";
+    const assertWorkspace = !isProbe && projectId && !req.mainBrain ? () => { this.#workspace(req, stored.cwd); } : undefined;
+    assertWorkspace?.();
+    if (!isProbe && !req.mainBrain) for (const bundle of req.skillBundlePaths ?? []) this.#reg.assertNoOtherProject(bundle, projectId, true);
     const skillCfg = !isProbe && req.mainBrain?.mode !== "main_brain" && req.skillBundlePaths?.length
       ? prepareAgentSkillLaunch({
         stateDir: this.rootDir, kind: binding.kind, workspaceDir: stored.executionCwd ?? stored.cwd,
@@ -496,10 +515,12 @@ export class ExternalAgentService {
     return {
       binding, executable: stored.executable, cwd: stored.executionCwd ?? stored.cwd,
       workspaceMode: stored.workspaceMode, scratchNotesDir: stored.scratchNotesDir, controlRoot: this.#ctl,
-      projectId, readOnly, trustMode, blockedEnvNames, prompt: [req.prompt, roNote].filter(Boolean).join("\n\n"),
+      projectId, assertWorkspace, readOnly, trustMode, blockedEnvNames, prompt: [req.prompt, roNote].filter(Boolean).join("\n\n"),
       ...(workerExtraArgs?.length ? { extraArgs: workerExtraArgs } : {}),
       developerInstructions: mergedDevInstructions, attachments, inputsDir: path.join(this.#reg.scratchRoot, S.safeSeg(req.taskId), "inputs"),
       overlapsProtected: this.#overlaps, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,
+      modelRequirement: req.modelRequirement, accountRefDir: this.rootDir,
+      connectionCheck: req.taskId.startsWith("agent-setup-") && req.requestId === req.taskId + ":verify",
       servers: live.mcp ? [live.mcp.server] : [],
       pipe: async (spec) => {
         if (isTerm(run.state) || this.#s.closed || live.launchCtl?.signal.aborted) {
@@ -536,52 +557,31 @@ export class ExternalAgentService {
       },
       contextUsage: (u, s) => this.#setScoped(live, s, "contextUsage", P.normalizeExternalContextUsage(u)),
       sessionMode: (m, s) => this.#setScoped(live, s, "activeSessionMode", R.stripCtrl(this.#redact(m), 128) || undefined),
+      compacted: () => { if (!isTerm(run.state) && !run.compacted) { run.compacted = true; this.#emitDelta(live, { compacted: true }); void this.#p.flush(stored); } },
       session: (sid) => {
         if (typeof sid !== "string" || !sid || sid.length > 512) throw new Error("Invalid session ID");
         run.sessionId = sid;
         this.#emitDelta(live, { state: run.state, sessionId: sid });
         void this.#p.flush(stored);
       },
-      submitted: () => {
+      observe: (ev) => {
+        Evidence.recordNativeIdentity(stored, ev);
+        if (ev.sentImages) live.sentImages = true;
+      },
+      submitted: (confirmedModelId) => {
         if (isTerm(run.state) || Date.now() >= (live.deadline ?? Infinity)) throw new Error("Run expired");
+        if (req.modelRequirement && req.modelRequirement.modelId !== confirmedModelId) throw new Error("Exact model not confirmed");
+        if (confirmedModelId) run.confirmedModelId = confirmedModelId;
         live.submitted = true;
         run.state = "running";
         if (!run.phase || run.phase === "starting") run.phase = "investigating";
         this.#event(live, "state", "Task accepted");
       },
-      complete: (st, err) => this.#finish(live, st, err, st === "uncertain" ? "disconnect" : undefined),
-      permission: async (id, title, choices, _toolName, detail) => {
-        if (isTerm(run.state)) throw new Error("Permission scope expired");
-        if (live.perms.has(id)) throw new Error("Duplicate permission");
-        return new Promise<string>((resolve) => {
-          live.perms.set(id, { choices: new Set(choices.map((c) => c.id)), resolve });
-          Object.assign(run, { state: "waiting", phase: "waiting_permission" });
-          const permChoices = choices.map((c) => ({
-            id: c.id, label: this.#redact(c.label).slice(0, 500),
-            ...(c.kind ? { kind: c.kind.slice(0, 64) } : {}),
-          }));
-          const locs = detail?.locations?.map((p) => p.slice(0, 4096)).filter(Boolean).slice(0, 16);
-          const rawIn = detail?.rawInput && typeof detail.rawInput === "object" ? detail.rawInput as Record<string, unknown> : undefined;
-          const rawCmd = typeof rawIn?.command === "string" ? rawIn.command : typeof rawIn?.cmd === "string" ? rawIn.cmd
-            : typeof rawIn?.commandLine === "string" ? rawIn.commandLine : typeof rawIn?.CommandLine === "string" ? rawIn.CommandLine
-              : typeof rawIn?.script === "string" ? rawIn.script
-                : Array.isArray(rawIn?.argv) ? rawIn.argv.filter((x): x is string => typeof x === "string").join(" ") : undefined;
-          const redactedCmd = rawCmd?.trim() ? this.#redact(rawCmd.trim()) : undefined;
-          const redactedTitle = this.#redact(title);
-          const commandTruncated = redactedCmd !== undefined
-            ? redactedCmd.length > P.EXTERNAL_PERMISSION_COMMAND_MAX_CHARS
-            : redactedTitle.length > 4000;
-          const cmd = redactedCmd ? redactedCmd.slice(0, P.EXTERNAL_PERMISSION_COMMAND_MAX_CHARS) : undefined;
-          run.permissions.push({
-            id, title: redactedTitle.slice(0, 4000), choices: permChoices,
-            ...(detail?.toolKind ? { toolKind: detail.toolKind.slice(0, 64) } : {}),
-            ...(locs?.length ? { locations: locs } : {}),
-            ...(cmd ? { command: cmd } : {}),
-            ...(commandTruncated ? { commandTruncated: true } : {}),
-          });
-          this.#event(live, "permission", title);
-        });
+      complete: (st, err) => {
+        if (st === "cancelled" && live.requestedStop && !isTerm(run.state)) Evidence.markObserved(stored, "stop");
+        this.#finish(live, st, err, st === "uncertain" ? "disconnect" : undefined);
       },
+      ...inputHandlers(live, run, assertWorkspace, this.#redact, (type, text) => this.#event(live, type, text)),
     };
   }
 
@@ -646,9 +646,13 @@ export class ExternalAgentService {
     R.wakeAll(live.termW, true);
     R.wakeAll(live.drvW, true);
     run.error = error ? this.#redact(error).slice(0, 4000) : undefined;
+    Evidence.recordCompletion(stored, !!live.resumedSession && live.resumedSession === run.sessionId, !!live.sentImages);
     run.permissions = [];
     for (const p of live.perms.values()) p.resolve("");
     live.perms.clear();
+    delete run.clarifications;
+    for (const resolve of live.questions.values()) resolve(undefined);
+    live.questions.clear();
     clearTimeout(live.timer);
     S.recordFinishWorkspaceDiff(stored, this.#staged.get(run.taskId), live.roBefore, this.#redact);
     const finEv = { sequence: run.nextSequence++, at: Date.now(), type: state === "failed" || state === "uncertain" ? "error" : "state", text: run.error ?? state } as const;
@@ -656,6 +660,7 @@ export class ExternalAgentService {
     this.#emitDelta(live, {
       event: finEv, state: run.state,
       ...(run.sessionId ? { sessionId: run.sessionId } : {}),
+      ...(run.contextUsage ? { contextUsage: run.contextUsage } : {}), ...(run.compacted ? { compacted: true } : {}),
       ...(run.error ? { error: run.error } : {}),
     });
     if (!live.launched) this.#p.writeSyncIfIdle(stored);
@@ -721,11 +726,7 @@ export class ExternalAgentService {
     const { exe, err } = this.#resolveExe(kind, requested);
     if (!exe) return { ...base, error: err };
     const flavor = getAcpFlavor(kind);
-    const r = await R.runBoundedProcess({
-      executable: exe, args: [...(flavor?.versionArgs ?? ["--version"])],
-      env: preserveWindowsCoreEnv({ HOME: os.homedir(), PATH: D.augmentedNativePath(process.env.PATH ?? "") }), timeoutMs: 10_000,
-    }).catch(() => undefined);
-    const rawVersion = r && !r.overflow && r.code === 0 ? (r.stdout.trim() || r.output.trim()) : "";
+    const rawVersion = await R.readExternalVersion(exe, D.augmentedNativePath(process.env.PATH ?? ""), flavor?.versionArgs);
     const version = rawVersion ? this.#redact(rawVersion).slice(0, 200) : undefined;
     let authenticated: boolean | null = null;
     if (kind === "claude-code") {
@@ -762,14 +763,20 @@ export class ExternalAgentService {
       const res = await this.#connectDriver(val.kind, this.#context(live, req), true);
       driver = res.driver;
       det.models = res.models;
+      if ("accountRef" in res && P.isExternalAccountRef(res.accountRef)) det.accountRef = res.accountRef;
       if ("authenticated" in res && typeof res.authenticated === "boolean") det.authenticated = res.authenticated;
-      if ("capabilityHints" in res && res.capabilityHints) det.capabilityHints = res.capabilityHints;
+      if ("capabilityHints" in res && res.capabilityHints) Evidence.setWireHints(det, res.capabilityHints);
     } catch (err) {
       if (val.kind !== "codex" && val.kind !== "claude-code" && isAcpAuthRequiredError(err)) det.authenticated = false;
       else det.error = this.#redact(R.errMsg(err, "Protocol probe failed"));
     } finally {
       driver?.close();
       if (live.cleanups?.length && !(await runCleanups(live.cleanups))) det.error ??= "Local protocol process cleanup is pending";
+      if (det.error) delete det.accountRef;
+      Evidence.attachMatchingHistory(det, val, this.#runs.values());
+      if (val.kind === "codex" && det.authenticated === true && det.accountRef && det.version && det.models.some((m) => P.isExactModelId(m.id))) {
+        det.capabilities.mainBrain = true;
+      }
     }
     return det;
   }
@@ -780,6 +787,7 @@ export class ExternalAgentService {
     this.#bindingEnv(req.binding);
     await D.primeLoginShellPath();
     const { kind } = req.binding;
+    if (req.mainBrain) resolveMainBrainWorkspace(req, resolveMainBrainPosture(kind, req.mainBrain.posture), this.#reg);
     const base = emptyDet(kind);
     if (P.isPersonalExternalAgentKind(kind)) {
       return { ...base, error: kind === "grok-bot" ? "Experimental: specify local CDP endpoint and Bot ID" : "Reserved local adapter" };
@@ -794,7 +802,7 @@ export class ExternalAgentService {
     const prep = isMb
       ? prepareMainBrainAcpLaunchConfig({
         stateDir: this.rootDir, kind, agentName: req.mainBrain!.agentName, posture: req.mainBrain!.posture,
-        cwd: req.cwd, skillBundlePaths: req.skillBundlePaths,
+        cwd: req.cwd, skillBundlePaths: req.skillBundlePaths, projectRegistry: this.#reg,
       })
       : undefined;
     const cwd = prep?.cwd ?? privDir(path.join(this.#o.rootDir, "external-agent-check"));
@@ -819,7 +827,7 @@ export class ExternalAgentService {
         permission: async () => "",
       }, false);
       det.models = res.models;
-      if (res.capabilityHints) det.capabilityHints = res.capabilityHints;
+      if (res.capabilityHints) Evidence.setWireHints(det, res.capabilityHints);
     } catch (e) {
       if (isAcpAuthRequiredError(e)) det.authenticated = false;
       else det.error = this.#redact(R.errMsg(e, "Prewarm failed"));

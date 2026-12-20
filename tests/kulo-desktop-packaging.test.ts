@@ -1193,11 +1193,11 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
       if (exp) mo(shown.at(-1), exp);
     }
     shown[1]!.click();
-    expect(onFocusWindow).toHaveBeenCalledWith("t1");
+    expect(onFocusWindow).toHaveBeenCalledWith("t1", "e-1");
     n1.dispose();
 
     [focused, enabled] = [false, true];
-    const { shown: coal, mgr: n2 } = mkNotif(1_000, true);
+    const { shown: coal, mgr: n2, onFocusWindow: openLatest } = mkNotif(1_000, true);
     const ded = (title: string, body: string, topicId: string, eventId: string) =>
       np(title, body, { topicId, eventId, dedupeKey: `topic:${topicId}` });
     n2.notify(ded("回复", "A", "t1", "e1"));
@@ -1207,6 +1207,8 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
     clock += 1_400;
     adv(1_000);
     mo(coal[0], { title: "确认", body: "A·cmd", silent: false });
+    coal[0]!.click();
+    expect(openLatest).toHaveBeenCalledWith("t1", "e2");
     for (const [dt, p, silent] of [[1_000, ded("回复", "B", "t2", "e3"), true], [3_500, ded("回复", "C", "t3", "e4"), false]] as const) {
       clock += dt;
       n2.notify(p);
@@ -1232,6 +1234,10 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
       is(q.enqueue(bad), false);
     }
     eq([q.peek(), q.flush((i) => out.push(i)), q.flush((i) => out.push(i)), out], [nOpen("topic_safe"), true, false, [nOpen("topic_safe")]]);
+    const event = { ...nOpen("topic_safe"), eventId: "alert:17" };
+    is(q.enqueue(event), true);
+    is(q.enqueue({ ...event, eventId: "../tamper" }), false);
+    eq(q.peek(), event);
     for (let i = 0; i < 25; i++) is(q.enqueue(nOpen(`topic_${i}`)), true);
     is(q.enqueue(nCmd("open-settings")), true);
     const failFn = vi.fn(() => {

@@ -1,6 +1,7 @@
 import dns from "node:dns/promises";
 import net from "node:net";
 import { isAllowedPrivateModelIp, isIpLiteralHost, isPrivateLocalModelEndpoint, unwrapIpv4MappedIpv6 } from "@kulo/protocol";
+import { isLoopbackHost } from "./net-policy.js";
 
 export {
   isAllowedPrivateModelIp, isIpLiteralHost, isPrivateLocalModelEndpoint,
@@ -8,6 +9,9 @@ export {
 } from "@kulo/protocol";
 
 export const LOCAL_KEYLESS_SYNTHETIC_API_KEY = "kulo-local-no-auth";
+// LAN endpoints may be exempt from usage caps, but still leave the device.
+export const isOnDeviceModelEndpoint = (rawUrl?: string): boolean =>
+  Boolean(rawUrl && isPrivateLocalModelEndpoint(rawUrl) && isLoopbackHost(new URL(rawUrl).hostname));
 export type LocalModelDnsLookup = (hostname: string) => Promise<Array<{ address: string }>>;
 
 const defaultLookup: LocalModelDnsLookup = async (host) =>

@@ -66,33 +66,49 @@ describe("kulo-api URL auth & media session", () => {
 
 describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
   const AG = "Antigravity";
+  const HA = "Hermes Agent";
   const MBP = "MacBook Pro";
   const longZh = `${MBP}：${"请切模型。".repeat(36)}`;
   const longEn = `${MBP}: ${"switch model.".repeat(14)}`;
   const acp = [["main_brain_quota", "quota", true, "配额已达上限", "quota reached"],
     ["main_brain_offline", "gateway_unavailable", true, "设备离线", "device offline"],
     ["main_brain_auth", "auth", true, "登录已过期", "sign-in expired"],
+    ["main_brain_credential_refresh", "auth", true, "凭据刷新失败", "credential refresh failed"],
     ["main_brain_isolation", "forbidden", false, "隔离校验未通过", "isolation check failed"],
+    ["main_brain_model", "model_not_found", true, "当前模型不可用", "model unavailable"],
     ["main_brain", "unknown", true, "主对话中断", "main chat interrupted"],] as const;
 
   it.each(acp)("ACP %s", (reason, kind, retryable, zhT, enT) => {
     setLanguage("zh-CN");
-    const zh = errDesc({ reason, detail: longZh, modelId: "gemini-4-neon" });
+    const zh = errDesc({ reason, detail: longZh, modelId: "gemini-4-neon", provider: "acp:antigravity" });
     expect(zh).toMatchObject({ kind,
       title: `${AG} ${zhT}`, hint: longZh, retryable, suggestModelSettings: true, isUserAbort: false });
     expect(zh.hint.length).toBeGreaterThan(180);
     setLanguage("en");
-    const en = errDesc({ reason, detail: longEn, modelId: "gemini-4-neon" });
+    const en = errDesc({ reason, detail: longEn, modelId: "gemini-4-neon", provider: "acp:antigravity" });
     expect(en).toMatchObject({ kind, title: `${AG} ${enT}`, hint: longEn, retryable, suggestModelSettings: true });
     eq([en.hint.includes(MBP), zh.rawDetail, en.rawDetail], [true, undefined, undefined]);
+
+    setLanguage("zh-CN");
+    const hZh = errDesc({ reason, modelId: "google-ai-ultra:gemini-4-neon", provider: "acp:hermes" });
+    expect(hZh).toMatchObject({ kind, title: `${HA} ${zhT}`, retryable, suggestModelSettings: true });
+    expect(hZh.hint).toContain(HA);
+    expect(hZh.hint).not.toContain(AG);
+    setLanguage("en");
+    const hEn = errDesc({ reason, modelId: "google-ai-ultra:gemini-4-neon", provider: "acp:hermes" });
+    expect(hEn).toMatchObject({ kind, title: `${HA} ${enT}`, retryable, suggestModelSettings: true });
+    expect(hEn.hint).toContain(HA);
+    expect(hEn.hint).not.toContain(AG);
   });
 
   it("errors & i18n", () => {
     setLanguage("en");
     const SK = "sk-secretkey1234567890";
     const empty = errDesc({ reason: "main_brain_offline" });
-    eq([empty.title, empty.hint.includes(AG), /[\u4e00-\u9fff]/.test(empty.hint), empty.rawDetail],
-      [`${AG} device offline`, true, false, undefined]);
+    eq([empty.title, empty.hint.includes("Main brain"), empty.hint.includes(AG), /[\u4e00-\u9fff]/.test(empty.hint), empty.rawDetail],
+      ["Main brain device offline", true, false, false, undefined]);
+    const inferred = errDesc({ reason: "main_brain", detail: "Hermes Agent connection was interrupted." });
+    expect(inferred.title).toBe(`${HA} main chat interrupted`);
     const sec = errDesc({ reason: "main_brain_auth", detail: `Expired for ${SK}.` });
     ok(sec.hint, ["sk-••••"], [SK]);
     eq(sec.rawDetail, undefined);
@@ -138,7 +154,7 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
     expect(html).not.toMatch(/<div\b[^>]*role="button"[^>]*>\s*<button\b/);
     const ids = Array.from(html.matchAll(/\sid="([^"]+)"/g), (m) => m[1]);
     eq(new Set(ids).size, ids.length);
-    ["添加附件", "模型选择", "使用统计"].forEach((l) => {
+    ["添加附件", "本话题使用", "使用统计"].forEach((l) => {
       const hits = btns.filter((b) => b.includes(`aria-label="${l}"`));
       eq([hits.length, hits[0]?.includes('aria-expanded="false"')], [1, true]);
     });

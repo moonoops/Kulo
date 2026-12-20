@@ -10,14 +10,20 @@ import { assertAgentDefaultScopes, normalizeAgentDispatchPolicy } from "./agent-
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
+import { detectedToolHints, probeAccount } from "./external-client-evidence.js";
 import { defaultExternalAgentRolePrompt, defaultExternalAgentWhenToUse } from "./prompts/external-agent.js";
 import * as PC from "./provider-connections.js";
 
 const cp = PC.clonePlain;
+function publicDraft(draft: P.AgentConfigurationDraft) {
+  const result = cp(draft);
+  if (result.detection) delete result.detection.accountRef;
+  return result;
+}
 
 export interface AgentConfigurationCommit {
   fingerprint: string; clientId: string; draftId: string; draftRevision: number;
-  expectedRevision: number; role: P.RolePreset; models?: P.ExternalAgentModelInfo[];
+  expectedRevision: number; role: P.RolePreset; models?: P.ExternalAgentModelInfo[]; accountRef?: string;
 }
 export interface AgentConfigurationClientCommit {
   fingerprint: string; clientId: string; expectedRevision: number; client: P.ExternalClientConnection;
@@ -51,12 +57,13 @@ export class AgentConfigurationError extends KuloHttpError {
 type OpMeta<C> = { expectedRevision: number; commandId: string; operationKey: string; fingerprint: string; commit: C };
 export interface AgentConfigurationOptions {
   harness: Harness; settings: () => P.KuloSettingsView; envs: () => P.EnvNodeDescriptor[];
+  connectedAccount?: (clientId: string) => string | undefined;
   projects?: () => Promise<NonNullable<P.AgentConfigurationWorkspace["projects"]>>;
   request: (envId: string, request: P.ExternalAgentRequest) => Promise<P.ExternalAgentResponse>;
   saveRole: (input: OpMeta<AgentConfigurationCommit> & { role: P.RolePreset; models?: P.ExternalAgentModelInfo[] }) => Promise<P.KuloSettingsView>;
   saveClient?: (input: OpMeta<AgentConfigurationClientCommit> & { client: P.ExternalClientConnection }) => Promise<P.KuloSettingsView>;
   removeRole?: (input: OpMeta<AgentConfigurationRemovalCommit> & { agentId: string }) => Promise<P.KuloSettingsView>;
-  verifyRoundtrip?: (draft: P.AgentConfigurationDraft, nonce: string) => Promise<{ sessionId?: string; version?: string }>;
+  verifyRoundtrip?: (draft: P.AgentConfigurationDraft, nonce: string, guard?: Guard) => Promise<{ sessionId?: string; version?: string }>;
   assertContext?: (clientId: string) => Promise<unknown>; redact?: (text: string) => string; onChanged?: () => void | Promise<void>;
 }
 
@@ -211,8 +218,21 @@ export class KuloAgentConfiguration {
     await this.#guard(cid, g);
     if (res.type !== "detection" || res.detection.kind !== expectedKind) fail(502, "agent_probe_invalid", "执行设备返回的客户端检测结果无效。");
     const d = cp(res.detection);
+    if (req.operation !== "probe" || !probeAccount(d)) delete d.accountRef;
     this.#public(d);
     return d;
+  }
+
+  async #recheckAccount(draft: P.AgentConfigurationDraft, g?: Guard) {
+    const prior = draft.detection;
+    if (!prior?.accountRef) return prior;
+    const current = await this.#probeDevice(draft.binding.envId, compact({
+      operation: "probe" as const, binding: cp(draft.binding), modelId: draft.modelId,
+    }), draft.binding.kind, draft.clientId, g);
+    if (probeAccount(current) !== prior.accountRef || current.version !== prior.version || current.executable !== prior.executable) {
+      fail(409, "agent_account_changed", "客户端账号或版本已变更，请重新检测并验证。");
+    }
+    return current;
   }
 
   async #store(draft: P.AgentConfigurationDraft, g?: Guard) {
@@ -225,7 +245,7 @@ export class KuloAgentConfiguration {
       s.drafts[draft.clientId] = cp(draft);
     });
     await this.#o.onChanged?.();
-    return cp(draft);
+    return publicDraft(draft);
   }
 
   async #validateDispatchPolicy(draft: P.AgentConfigurationDraft, g?: Guard) {
@@ -269,7 +289,13 @@ export class KuloAgentConfiguration {
       const prev = state?.receipts[key];
       if (prev && prev.fingerprint !== fp) fail(409, "agent_configuration_command_conflict", MSG_CMD_CONFLICT);
       if (prev && prev.state !== "complete") fail(409, "agent_test_unconfirmed", "上次测试的接收状态待确认，请检查原会话；不会自动重发测试。");
-      if (prev?.result) return cp(prev.result) as T;
+      if (prev?.result) {
+        const saved = prev.result;
+        if ("enabled" in saved && saved.enabled && saved.settings.blocks.roles.revision !== this.#o.settings().blocks.roles.revision) {
+          fail(409, "agent_settings_changed", "原连接验证记录已过期，请读取最新配置。");
+        }
+        return cp(saved) as T;
+      }
       const { result, onComplete } = await work({ key, fp, state });
       this.#public(result);
       await this.#remember(key, fp, "complete", result);
@@ -283,7 +309,7 @@ export class KuloAgentConfiguration {
     if (!this.#o.verifyRoundtrip) fail(409, "agent_roundtrip_unavailable", "当前执行设备尚不支持受控收发测试。");
     await this.#remember(key, fp, "pending");
     try {
-      const ev = await this.#o.verifyRoundtrip(cp(draft), nonce);
+      const ev = await this.#o.verifyRoundtrip(cp(draft), nonce, g);
       await this.#guard(cid, g);
       return ev;
     } catch (cause) { await this.#remember(key, fp, "uncertain"); throw cause; }
@@ -301,7 +327,7 @@ export class KuloAgentConfiguration {
       projects,
       agents: Object.values(this.#o.settings().blocks.roles.value).filter((r) => r.external)
         .map((r) => compact({ id: r.id, label: r.label, enabled: r.enabled !== false, binding: r.external!, dispatchPolicy: r.dispatchPolicy })),
-      draft,
+      draft: draft && publicDraft(draft),
     }));
   }
 
@@ -314,19 +340,17 @@ export class KuloAgentConfiguration {
     const scoped = envId ? allDevices.filter((e) => e.id === envId) : allDevices;
     const kinds = opts.kinds?.length ? [...new Set(opts.kinds.map(parseKind))] : [...P.AUTO_SCAN_EXTERNAL_AGENT_KINDS];
     const sv = this.#o.settings();
-    const conn = new Map<string, { clientId: string; verified: boolean }>();
-    const mark = (k: string, id: string, v: boolean) => { const p = conn.get(k); conn.set(k, { clientId: p?.clientId ?? id, verified: Boolean(p?.verified || v) }); };
-    for (const c of Object.values(sv.externalClients ?? {})) mark(`${c.kind}:${c.envId}`, c.id, Boolean(c.verifiedAt));
-    for (const r of Object.values(sv.blocks.roles.value)) {
-      if (r.external) mark(`${r.external.kind}:${r.external.envId}`, r.externalClientId?.trim() || P.externalClientConnectionId(r.external), Boolean(r.external.verifiedAt));
-    }
+    // Scan finds the standard app. A custom profile on the same machine cannot verify it.
+    const conn = new Map(P.deriveConnectedExternalClients(sv.blocks.roles.value, sv.externalClients).map(c => [c.id, c]));
     const redactMsg = (v: string) => P.redactSensitiveText(this.#o.redact?.(v) ?? v).slice(0, 400);
     const resolved = await Promise.all(scoped.filter((e) => e.online).flatMap((dev, di) => kinds.map(async (ck, ki) => {
       const item = catalogOf(ck);
-      const ex = conn.get(`${ck}:${dev.id}`);
+      const saved = conn.get(P.externalClientConnectionId({ kind: ck, envId: dev.id }));
+      const ex = saved?.kind === ck && saved.envId === dev.id && !saved.agentRef ? saved : undefined;
       const base = compact({
         kind: ck, label: item.label, status: item.status, envId: dev.id, envName: dev.name, online: true,
-        alreadyConnected: Boolean(ex), connectedClientId: ex?.clientId, connectedVerified: ex?.verified,
+        canChat: ck === "codex" ? dev.capabilities.includes(P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY) : undefined,
+        alreadyConnected: Boolean(ex), connectedClientId: ex?.id, connectedVerified: ex ? false : undefined,
       });
       let candidate: P.ExternalAgentScanCandidate;
       try {
@@ -336,7 +360,10 @@ export class KuloAgentConfiguration {
           const d = cp(res.detection);
           this.#public(d);
           candidate = compact({
-            ...base, installed: Boolean(d.installed), desktopAppInstalled: d.desktopAppInstalled ? true : undefined,
+            ...base,
+            connectedVerified: ex ? Boolean(ex.verifiedAt && d.installed && !d.error && d.authenticated !== false
+              && ex.version === d.version && (!ex.executable || ex.executable === d.executable)) : undefined,
+            installed: Boolean(d.installed), desktopAppInstalled: d.desktopAppInstalled ? true : undefined,
             authenticated: d.authenticated, executable: d.executable || undefined, version: d.version || undefined,
             error: d.error ? redactMsg(d.error) : undefined,
           });
@@ -386,9 +413,13 @@ export class KuloAgentConfiguration {
       let commit: AgentConfigurationClientCommit;
       let verificationLevel: "protocol" | "roundtrip";
       if (committed) {
+        if (committed.client.accountRef && committed.expectedRevision + 1 !== this.#o.settings().blocks.roles.revision) {
+          fail(409, "agent_settings_changed", "原连接验证记录已过期，请读取最新配置。");
+        }
         commit = committed;
         verificationLevel = commit.client.verifiedAt ? "roundtrip" : "protocol";
       } else {
+        const expectedRevision = this.#o.settings().blocks.roles.revision;
         const binding: P.ExternalAgentBinding = compact({
           kind: ck, envId, executable: f.executable || undefined, acpArgs: f.acpArgs,
           agentRef: f.agentRef || undefined, cdpUrl: f.cdpUrl || undefined, experimental: f.experimental,
@@ -404,7 +435,7 @@ export class KuloAgentConfiguration {
         verificationLevel = "protocol";
         if (input.runTest !== false && item.status === "supported") {
           const tempDraft: P.AgentConfigurationDraft = compact({
-            id: `agent-quick-${commandId}`, revision: 1, clientId, settingsRevision: this.#o.settings().blocks.roles.revision,
+            id: `agent-quick-${commandId}`, revision: 1, clientId, settingsRevision: expectedRevision,
             binding: cp(binding), label: resolvedLabel,
             whenToUse: f.whenToUse || defaultExternalAgentWhenToUse(ck, lang),
             prompt: f.prompt || defaultExternalAgentRolePrompt(lang),
@@ -420,10 +451,12 @@ export class KuloAgentConfiguration {
         if (verificationLevel !== "roundtrip" || item.status !== "supported") delete binding.verifiedAt;
         const client: P.ExternalClientConnection = {
           id: P.externalClientConnectionId(binding), ...cp(binding),
+          ...(d.accountRef && binding.version === d.version ? { accountRef: d.accountRef } : {}),
           ...(binding.kind === "acp" && resolvedLabel ? { label: resolvedLabel } : {}),
+          ...(binding.version === d.version && detectedToolHints(d) ? { capabilityHints: detectedToolHints(d) } : {}),
           models: cp(d.models ?? []), updatedAt: Date.now(),
         };
-        commit = { fingerprint: fp, clientId, expectedRevision: this.#o.settings().blocks.roles.revision, client };
+        commit = { fingerprint: fp, clientId, expectedRevision, client };
       }
       await this.#guard(clientId, guard);
       if (!this.#o.saveClient) fail(500, "agent_client_save_unavailable", "当前运行时不支持单独保存外部客户端连接。");
@@ -451,7 +484,7 @@ export class KuloAgentConfiguration {
       await this.#guard(clientId, guard);
       const cur = await this.#draft(clientId);
       if (cur) {
-        if (cur.binding.kind === ck && cur.binding.envId === envId && cur.agentId === input.agentId) return cp(cur);
+        if (cur.binding.kind === ck && cur.binding.envId === envId && cur.agentId === input.agentId) return publicDraft(cur);
         fail(409, "agent_draft_exists", "已有智能体草稿，请继续、修改或取消当前草稿。");
       }
       const roles = this.#o.settings().blocks.roles;
@@ -557,7 +590,9 @@ export class KuloAgentConfiguration {
         binding: { ...cur.binding, ...(d.version ? { version: d.version } : {}), capabilities: d.capabilities },
         revision: cur.revision + 1, updatedAt: Date.now(),
       };
+      const priorAccount = cur.detection ? probeAccount(cur.detection) : this.#o.connectedAccount?.(P.externalClientConnectionId(cur.binding));
       const retain = cur.verification?.level === "roundtrip" && d.installed && !d.error && d.authenticated !== false
+        && (cur.binding.kind !== "codex" || priorAccount === probeAccount(d))
         && d.version === cur.verification.version && (!cur.binding.executable || d.executable === cur.binding.executable);
       if (!retain) {
         delete draft.verification;
@@ -595,6 +630,7 @@ export class KuloAgentConfiguration {
       this.#device(cur.binding.envId);
       if (cur.binding.kind === "grok-bot") fail(409, "agent_roundtrip_unsupported", MSG_GROK_NO_RT);
       if (!cur.detection?.installed || !cur.verification) fail(409, "agent_protocol_not_verified", "请先检测客户端并检查协议连接。");
+      await this.#recheckAccount(cur, guard);
       const ev = await this.#runRoundtrip(key, fp, cur, `KULO_AGENT_VERIFY_${PC.sha256Json([cur.id, cur.revision, input.commandId]).slice(0, 24)}`, cid, guard);
       return {
         result: await this.#store({
@@ -637,10 +673,11 @@ export class KuloAgentConfiguration {
         externalClientId: P.externalClientConnectionId(cur!.binding), external: cp(cur!.binding),
       });
       if (!role.enabled && role.external) delete role.external.verifiedAt;
-      const models = committed?.models ?? cur!.detection?.models;
+      const detection = committed ? undefined : await this.#recheckAccount(cur!, guard);
+      const models = committed?.models ?? detection?.models;
       const commit: AgentConfigurationCommit = committed ?? compact({
         fingerprint: fp, clientId: cid, draftId: cur!.id, draftRevision: cur!.revision, expectedRevision: cur!.settingsRevision,
-        role: cp(role), models: models ? cp(models) : undefined,
+        role: cp(role), models: models ? cp(models) : undefined, accountRef: probeAccount(detection),
       });
       await this.#guard(cid, guard);
       const settings = await this.#o.saveRole(compact({

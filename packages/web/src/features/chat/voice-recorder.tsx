@@ -29,13 +29,23 @@ const stopTracks = (s?: MediaStream) => s?.getTracks().forEach((t) => t.stop());
 const rerecord = (zh: string, en: string) => tr(`${zh}，请重新录制`, `${en}. Please record again.`);
 
 export async function transcribeVoiceRecording(
-  recording: VoiceRecording, target: { topicId?: string; clientId: string }, options: Parameters<TranscribeVoice>[1],
+  recording: VoiceRecording, target: { topicId?: string; projectId?: string; clientId: string }, options: Parameters<TranscribeVoice>[1],
+  checkTarget?: () => void,
 ): Promise<string> {
   options.signal.throwIfAborted();
-  const asset = await kuloRest.uploadFile(recording.file, recording.file.name, { signal: options.signal, onProgress: options.onProgress, idempotencyKey: recording.id });
+  checkTarget?.();
+  const checkUpload = target.projectId ? () => {
+    checkTarget?.();
+    return { projectId: target.projectId!, topicId: target.topicId };
+  } : checkTarget;
+  const asset = await kuloRest.uploadFile(recording.file, recording.file.name, {
+    ...options, idempotencyKey: recording.id, ...(checkUpload ? { checkTarget: checkUpload } : {}),
+  });
   options.signal.throwIfAborted();
+  checkTarget?.();
   const { transcript } = await voiceApi.transcribe({ assetId: asset.id, ...target }, options.signal);
   options.signal.throwIfAborted();
+  checkTarget?.();
   if (transcript?.status === "failed") throw new Error(transcript.error || tr("语音转写失败，请重试", "Voice transcription failed. Try again"));
   const text = transcript?.text.trim();
   if (!text || transcript.status === "processing") throw new Error(tr("没有识别到文字，请重新录制", "No speech was recognized. Record again"));
@@ -82,13 +92,13 @@ export function useVoiceRecorder(conversationKey: string | undefined, onTranscri
       r.ctrl?.abort();
       r.ctrl = r.pending = undefined;
     };
-    const transcribe = async (rec: VoiceRecording, op: number) => {
+    const transcribe = async (rec: VoiceRecording, op: number, send = r.onTranscribe) => {
       if (op !== r.op) return;
       const ac = (r.ctrl = new AbortController());
       set({ phase: "transcribing", error: undefined, progress: 0, canRetry: false });
       try {
-        if (!r.onTranscribe) throw new Error(tr("语音转写尚未就绪", "Voice transcription is not ready"));
-        const text = (await r.onTranscribe(rec, {
+        if (!send) throw new Error(tr("语音转写尚未就绪", "Voice transcription is not ready"));
+        const text = (await send(rec, {
           signal: ac.signal,
           onProgress: (loaded, total) => void (op === r.op && total > 0 && set({ progress: Math.min(100, Math.round((loaded / total) * 100)) })),
         })).trim();
@@ -105,6 +115,7 @@ export function useVoiceRecorder(conversationKey: string | undefined, onTranscri
     };
     const start = async () => {
       if (!r.onTranscribe || r.pending || (r.phase !== "idle" && r.phase !== "error")) return;
+      const send = r.onTranscribe;
       cleanup();
       const op = r.op;
       r.stopAt = undefined;
@@ -161,7 +172,7 @@ export function useVoiceRecorder(conversationKey: string | undefined, onTranscri
           const duration = Math.max(0, (r.stopAt - r.startedAt) / 1000);
           r.pending = { id: `recording-${crypto.randomUUID()}`, file: new File(chunks, tr(`语音输入.${ext}`, `Voice input.${ext}`), { type: mime }), duration };
           set({ duration });
-          void transcribe(r.pending, op);
+          void transcribe(r.pending, op, send);
         };
         rec.start(1000);
         r.startedAt = performance.now();

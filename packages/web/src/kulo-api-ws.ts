@@ -202,12 +202,13 @@ const WS_HANDLERS: WsHandlers = {
   },
   "hub.ticket_delta": (m, ctx) => {
     const { sock, ws, r, ops } = ctx;
-    if (sock.rev !== undefined && m.ticketRevision <= sock.rev) return;
+    if (sock.resyncing || (sock.rev !== undefined && m.ticketRevision <= sock.rev)) return;
     if (m.previousRevision !== sock.rev) {
-      if (!sock.resyncing) {
-        sock.resyncing = true;
-        void ops.transmitAck({ type: "state.sync" }, 10_000).catch(() => void (sock.resyncing && !ctx.isClosed() && r.ws === ws && ctx.disconnect(t("正在重新同步任务", "Reconnecting to sync tasks"))));
-      }
+      sock.resyncing = true;
+      // A missing delta can contain a revocation. Only a snapshot, never an
+      // acknowledgement or late delta, restores the board's authority.
+      ops.patch({ ticketsLoaded: false });
+      void ops.transmitAck({ type: "state.sync" }, 10_000).catch(() => void (sock.resyncing && !ctx.isClosed() && r.ws === ws && ctx.disconnect(t("正在重新同步任务", "Reconnecting to sync tasks"))));
       return;
     }
     sock.rev = m.ticketRevision;
@@ -219,7 +220,10 @@ const WS_HANDLERS: WsHandlers = {
   },
   "hub.ticket_detail": (m, { ops }) => ops.patch((s) => ({
     ...s, inspectError: s.inspectError?.ticketId === m.ticket.id ? null : s.inspectError,
-    inspectedTicket: { ticket: m.ticket, transcript: m.transcript, live: m.live, ...(m.subagents?.length ? { subagents: m.subagents } : {}) },
+    inspectedTicket: {
+      ticket: m.ticket, transcript: m.transcript, live: m.live, ...(m.subagents?.length ? { subagents: m.subagents } : {}),
+      ...(m.resultReview ? { resultReview: m.resultReview } : {}),
+    },
   })),
   "hub.ticket_telemetry": (m, { ops }) => ops.patch((s) => {
     const cur = s.inspectedTicket;

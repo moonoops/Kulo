@@ -10,6 +10,7 @@ import { useI18n } from "../../kulo-i18n";
 import { formatRedactedError, generateClientId, useAbortSlot, useKeyedAction } from "../../lib/async-hooks";
 import { enrichManualModelMetadata, nativeSearchAvailable, toggleListItem } from "./api-model-list";
 import { ActionCard, TabStrip } from "./model-selection-fields";
+import { distinctLabels } from "./option-labels";
 import { CUSTOM_API_OPTIONS, MODALITIES, getModelThinkingLevels, isOfficialPresetOrigin } from "./settings-helpers";
 import { actionBtn, checkItem, Note, statusChip, TableCols, td } from "./settings-shared-utils";
 
@@ -37,6 +38,8 @@ type SaveEnvelope = Parameters<ModelConfigurationApi["save"]>[0];
 const receiptKey = (id: string) => `kulo:model-configuration-save:${id}`;
 const draftList = (ws?: ModelConfigurationWorkspace) => (ws?.drafts?.length ? ws.drafts : ws?.draft ? [ws.draft] : []);
 const draftCore = (d: ModelConfigurationDraft) => ({ provider: d.provider, selectedModelIds: d.selectedModelIds, defaultModelId: d.defaultModelId });
+const namedOptions = (items: readonly { id: string; name?: string }[]) =>
+  Array.from(distinctLabels(items, (i) => i.name ?? "", (i) => i.id), ([value, label]) => ({ value, label }));
 
 export function modelCredentialScope(draft: Pick<ModelConfigurationDraft, "id" | "provider">): string | undefined {
   try {
@@ -204,6 +207,7 @@ function OwnedModelConfigurationCard({
   });
 
   const prov = draft?.provider, selectedIds = new Set(draft?.selectedModelIds ?? []), q = st.query.toLocaleLowerCase().trim();
+  const draftLabels = distinctLabels(drafts, (d) => d.provider.name, (d) => d.provider.id);
   const filtered = (prov?.models ?? []).filter((m) => `${m.name ?? ""} ${m.id}`.toLocaleLowerCase().includes(q));
   const canRead = Boolean(prov?.baseUrl.trim());
   const officialSource = Boolean(prov?.preset && isOfficialPresetOrigin(prov.preset, prov.baseUrl, workspace?.presets));
@@ -356,7 +360,7 @@ function OwnedModelConfigurationCard({
     >
       {drafts.length > 1 && draft && (
         <TabStrip ariaLabel={t("待保存的模型草稿", "Pending model drafts")} size="sm" selectedKey={draft.id}
-          items={drafts.map((i) => ({ id: i.id, label: i.provider.name || i.provider.id }))}
+          items={drafts.map((i) => ({ id: i.id, label: draftLabels.get(i.provider.id)! }))}
           onChange={(key) => {
             const next = drafts.find((i) => i.id === key);
             if (!blocked && next && next.id !== draft.id) {
@@ -375,7 +379,7 @@ function OwnedModelConfigurationCard({
       {!draft && !saved && !saveUnconfirmed && initialAction !== "connect" && (
         <div className="kulo-form-stack">
           <SelectField label={t("选择 API 连接", "Choose an API connection")} variant="primary" value={st.selectedProvider || null} isDisabled={blocked}
-            options={(workspace?.providers ?? []).filter((p) => p.authType !== "oauth").map((p) => ({ value: p.id, label: p.name }))}
+            options={namedOptions((workspace?.providers ?? []).filter((p) => p.authType !== "oauth"))}
             onChange={(selectedProvider) => patchSt({ selectedProvider })} />
           {actionBtn(t("读取连接配置", "Read connection configuration"), prepare, { variant: "secondary", isDisabled: blocked || !st.selectedProvider, isPending: act.busy === "prepare" })}
         </div>
@@ -425,7 +429,8 @@ function OwnedModelConfigurationCard({
               <FormField layout="context" variant="primary" ariaLabel={t("搜索模型", "Search models")} type="search" placeholder={t("搜索模型", "Search models")} value={st.query} onChange={(query) => patchSt({ query })} isDisabled={blocked} />
               <SettingsTable ariaLabel={t("选择并校准模型", "Select and calibrate models")} wide columns={<TableCols cols={cols} />}>{filtered.map(renderRow)}</SettingsTable>
               <SelectField label={t("默认模型", "Default model")} variant="primary" value={draft.defaultModelId ?? KEEP_DEFAULT} isDisabled={blocked}
-                options={[{ value: KEEP_DEFAULT, label: t("保留当前默认模型", "Keep current default model") }, ...prov.models.filter((m) => selectedIds.has(m.id) && isConversationModel(m)).map((m) => ({ value: m.id, label: m.name ?? m.id }))]}
+                options={[{ value: KEEP_DEFAULT, label: t("保留当前默认模型", "Keep current default model") },
+                  ...namedOptions(prov.models.filter((m) => selectedIds.has(m.id) && isConversationModel(m)))]}
                 onChange={(val) => setDraft({ ...draft, defaultModelId: val === KEEP_DEFAULT ? undefined : val })} />
             </>
           )}

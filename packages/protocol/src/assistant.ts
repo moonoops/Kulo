@@ -56,6 +56,7 @@ export interface AssistantPendingAction {
 }
 export interface AssistantItemView {
   id: string; revision: number; situationId: string; kind: AssistantItemKind; sourceApp: string;
+  rulesOnly?: boolean;
   sourceLabel: string; envName?: string; title: string; summary: string; primaryActionLabel?: string;
   pendingAction?: AssistantPendingAction; linkedTopicId?: string; createdAt: number; updatedAt: number; expiresAt?: number;
 }
@@ -74,7 +75,17 @@ export interface AssistantBackgroundModelJob {
 export interface AssistantBackgroundModelStatus {
   mode: "auto" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string;
   providerId?: string; running: boolean; endpoint?: string; error?: string; job?: AssistantBackgroundModelJob; revision: number;
+  cloud?: {
+    target?: { id: string; origin: string };
+    available: BackgroundTextSource[]; usedToday: number;
+    grant?: { sources: BackgroundTextSource[]; dailyLimit: number; active: boolean };
+  };
 }
+export type BackgroundTextSource = "macos-notifications" | "home-assistant" | `lark:${string}`;
+export const BACKGROUND_DAILY_CALL_LIMIT = 1000;
+export type BackgroundCloudChange =
+  | { action: "authorize_cloud"; confirmed: true; expectedRevision: number; targetId: string; sources: BackgroundTextSource[]; dailyLimit: number }
+  | { action: "revoke_cloud"; expectedRevision: number };
 export interface SparkConnectorSnapshot {
   enabled: boolean; available: boolean; envId?: string; envName?: string;
   accessTier?: "off" | "read" | "triage" | "send" | "unknown"; accountCount?: number; error?: string;
@@ -127,6 +138,7 @@ export interface AssistantWorkspaceSnapshot {
 export type AssistantWatchRuleMode = "once" | "continuous";
 export type AssistantWatchRuleStatus = "active" | "paused" | "triggered" | "expired";
 export interface AssistantWatchRule {
+  plan?: import("./ongoing-tasks.js").OngoingPlanControl;
   id: string; label: string; status: AssistantWatchRuleStatus; mode: AssistantWatchRuleMode;
   apps?: string[]; senders?: string[]; keywords?: string[]; chatIds?: string[]; condition?: string;
   targetTopicId?: string; expiresAt?: number; createdAt: number; updatedAt: number; lastTriggeredAt?: number; triggerCount?: number;

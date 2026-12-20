@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -126,6 +127,13 @@ it("cat preferences storage & tab sync", async () => {
   expect(s3.st.setItem).not.toHaveBeenCalled();
 });
 
+it("clips the cat, its paper and its trigger to a matching circle with space for keyboard focus", () => {
+  const css = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
+  expect(css("./cat-avatar.css")).toMatch(/\.kulo-cat-avatar\s*\{[^}]*overflow:\s*hidden;[^}]*border-radius:\s*50%/);
+  expect(css("../kulo-controls.css")).toMatch(/\.kulo-cat-picker-trigger,\s*\.kulo-cat-picker-choice\)\s*\{[^}]*border-radius:\s*50%/);
+  expect(css("./cat-picker.css")).toMatch(/\.kulo-cat-picker-gallery\s*\{[^}]*padding:\s*var\(--kulo-space-1\);[^}]*scroll-padding:/);
+});
+
 it("cat avatar crops, image picker & device identity", () => {
   const DA = (id: string) => `data-appearance="${id}"`;
   const AF = 'data-animated="false"';
@@ -142,10 +150,14 @@ it("cat avatar crops, image picker & device identity", () => {
           .split(";").filter((d) => /^(?:width|height|left|top):/.test(d)),);
       const [x, y, sz] = crop(a.id);
       eq([cs[1], cs[2], sz >= 256, y + sz < NATIVE], [cs[0], cs[0], true, true]);
-      expect(cs[0]).toEqual(expect.arrayContaining([`left:${-x / sz * 100}%`, `top:${-y / sz * 100}%`]));
+      const frame = vp[0]!;
+      const scale = parseFloat(String(frame.width)) / NATIVE;
+      expect(parseFloat(String(frame.left)) + (x + sz / 2) * scale).toBeCloseTo(50);
+      expect(parseFloat(String(frame.top)) + y * scale).toBeCloseTo(8);
+      expect(parseFloat(String(frame.top)) + (y + sz) * scale).toBeCloseTo(100);
     } else {
       eq(crop(a.id), [0, 0, NATIVE]);
-      ok(html, ["width:100%;height:100%;left:0%;top:0%"]);
+      ok(html, ["width:86%;height:86%;left:7%;top:7%"]);
     }
   }
   ok(av({ appearance: "hat-scarf", state: "working" }), [DA("hat-scarf"), 'data-frame="2"']);
@@ -162,6 +174,9 @@ it("cat avatar crops, image picker & device identity", () => {
   const btns = html.match(/<button\b[\s\S]*?<\/button>/g) ?? [];
   eq([btns.length, html.replace(/<[^>]+>/g, "")], [25, ""]);
   ok(btns[0]!, ['aria-label="更换 Kulo 形象"']);
+  const checked = btns.filter((button) => button.includes("kulo-cat-picker-check"));
+  expect(checked).toHaveLength(1);
+  ok(checked[0]!, ['aria-pressed="true"', KULO_ICONS.check], ["button--secondary"]);
   CATS.forEach((a) => ok(btns.find((b) => b.includes(`aria-label="${a.labelZh}"`))!,
     [DA(a.id), `aria-pressed="${a.id === "programmer"}"`, AF],));
   ok(html, [], ["palette", "跟随状态", 'role="switch"']);

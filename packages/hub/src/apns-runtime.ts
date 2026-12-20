@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  PUSH_RELAY_TOKEN_RENEWAL_WINDOW_DAYS, notificationCollapseId,
+  PUSH_RELAY_TOKEN_RENEWAL_WINDOW_DAYS, notificationCollapseId, previewText,
   type ApnsEnvironment, type ApnsPushCategory, type ApnsPushDestination, type ApnsTestPushRequest,
   type ApnsTestPushResponse, type ChatDisplayItem, type ClientPresenceState, type LiveStreamState,
   type MainSessionNotificationEvent, type PushRelaySendRequest, type TicketBoardDelta, type TicketCardView,
@@ -18,6 +18,7 @@ import { compact } from "./core/validation.js";
 import { DeviceConnectionError } from "./device-helpers.js";
 import type { MobilePresenceRegistry } from "./mobile-presence.js";
 import { isPrivateTopicView, mentionsHealth, type PushPrivacyPort } from "./push-privacy.js";
+import { ticketPushSummary, type BindTicketPush, type PushAuthorization } from "./push-ticket-authorization.js";
 import { RecentDedupeCache } from "./push-vault-store.js";
 
 type StoreOpts = ConstructorParameters<typeof ApnsStore>[0];
@@ -51,6 +52,7 @@ export type PushAlertInput = {
   eventId: string; category: ApnsPushCategory; destination: ApnsPushDestination; collapseId: string; createdAt: number;
   title?: string; subtitle?: string; summary?: string; dedupeKey?: string; collapseRawId?: string;
   breakthrough?: boolean; urgent?: boolean; privateContext?: boolean; explicitPrivateContext?: boolean; test?: boolean;
+  authorize?: PushAuthorization;
 };
 export type NativeDispatchStatus = "no_ready_device" | "delivered" | "all_failed" | "unknown" | "suppressed";
 type Suppression = "foreground" | "read" | "muted" | "duplicate" | "expired" | "superseded" | "handover";
@@ -69,7 +71,7 @@ type BuiltRelay = {
   kind: "hub" | "blocked"; collapseRawId: string; inner: PushE2eeInnerPayload;
   outer: Omit<PushRelaySendRequest, "relayToken" | "collapseIdHash" | "notificationId" | "expiration" | "enc">;
 };
-type SendJob = { permitted(): boolean; build(d: StoredApnsDevice): BuiltRelay | undefined; expiration?: number };
+type SendJob = { permitted(): boolean; build(d: StoredApnsDevice): BuiltRelay | undefined; expiration?: number; authorize?: PushAuthorization };
 type Job<T> = { collapseId: string; run(): Promise<T> | T; settle(r: T | ApnsDispatchFailure): void };
 
 const TTL = 5 * 60_000, DAY = 86_400_000;
@@ -93,6 +95,7 @@ const NOTICES: Record<ApnsPushCategory, readonly [string, string]> = {
 const loc = (d: StoredApnsDevice, t: readonly [string, string]) => t[d.locale === "en" ? 0 : 1];
 const needsAttn = (c?: TicketCardView) => c?.status === "blocked" || (c?.status === "waiting" && c.waiting?.reason === "user");
 const isFailed = (c?: TicketCardView) => c?.status === "failed" && c.recovery?.state !== "recovering";
+const canNotify = (c?: TicketCardView) => c?.resultDelivery === undefined || c.resultDelivery === "submitted";
 const sameGrant = (a: ResolvedPushRoute | undefined, b: ResolvedPushRoute): a is ResolvedPushRoute =>
   Boolean(a && a.relayToken === b.relayToken && a.generation === b.generation && a.expiresAt === b.expiresAt);
 
@@ -350,10 +353,13 @@ export class ApnsPushRuntime {
     }
   }
 
-  handleTicketDelta(delta: Pick<TicketBoardDelta, "upsert" | "removed">, pub?: Publish) {
+  handleTicketDelta(delta: Pick<TicketBoardDelta, "upsert" | "removed">, pub?: Publish, bind?: BindTicketPush) {
     for (const c of delta.upsert) {
       const prev = this.#tickets.get(c.id); this.#rememberTicket(c);
-      const attn = needsAttn(c) && !needsAttn(prev), fail = isFailed(c) && !isFailed(prev);
+      if (!canNotify(c) || (c.resultDelivery && !bind)) continue;
+      const newlyCommitted = c.resultDelivery === "submitted" && prev?.resultDelivery !== "submitted";
+      const attn = needsAttn(c) && (newlyCommitted || !needsAttn(prev) || !canNotify(prev));
+      const fail = isFailed(c) && (newlyCommitted || !isFailed(prev) || !canNotify(prev));
       if (!attn && !fail) continue;
       const id = (attn ? "blocked." : "failed.") + c.id + "." + c.updatedAt;
       this.#publish({
@@ -361,7 +367,7 @@ export class ApnsPushRuntime {
         destination: { kind: "task", hubId: this.#ports.hubId, ticketId: c.id },
         collapseId: notificationCollapseId(attn ? "blocked" : "hub", attn ? c.id : id), collapseRawId: attn ? c.id : id,
         createdAt: c.updatedAt, title: c.title, urgent: attn, privateContext: this.isTicketPrivate(c.id),
-        summary: c.latestReport?.question || c.waiting?.detail || c.latestReport?.summary || c.userSummary,
+        summary: ticketPushSummary(c), authorize: bind?.(c),
       }, pub);
     }
     for (const id of delta.removed) { this.#tickets.delete(id); this.#privTickets.delete(id); }
@@ -432,13 +438,13 @@ export class ApnsPushRuntime {
     const kind = alert.category === "ticket_attention" ? "blocked" : "hub";
     const collapseRawId = alert.collapseRawId || (alert.collapseId.startsWith(kind + ".") ? alert.collapseId.slice(kind.length + 1) : undefined) || alert.eventId;
     return this.#dispatchDevice(d, alert.collapseId, alert.createdAt, {
-      permitted: () => !skipped(), expiration: alert.test ? 0 : undefined,
+      permitted: () => !skipped(), expiration: alert.test ? 0 : undefined, authorize: alert.authorize,
       build: (cur) => {
         const now = this.#now(), keys = [alert.eventId, ...(alert.dedupeKey ? [alert.dedupeKey] : [])].map((k) => `${cur.deviceId}\0${k}`);
         if (this.#recent.hasAny(keys, now)) return;
         const agent = this.#ports.getSettings().blocks.presentation.value.agentName, globalP = this.store.getContentPreview();
         const preview = privPub || this.#dstPriv(dst) || this.#mentionsHealth(alert.title, alert.subtitle, alert.summary, agent) ? "none" : globalP;
-        const redact = (s: string) => this.#ports.connectionManager.redact(s);
+        const redact = (s: string) => this.#ports.connectionManager.redact(previewText(this.#ports.connectionManager.redact(s)));
         const badge = Math.min(99, this.store.getDeviceState(cur.deviceId).pendingBadgeCount + 1);
         const privNotice = alert.explicitPrivateContext && globalP !== "none" ? HEALTH_PRIV : GENERIC;
         this.store.updateDeviceState(cur.deviceId, { pendingBadgeCount: badge });
@@ -548,18 +554,19 @@ export class ApnsPushRuntime {
     };
     const permitted = () => current() && job.permitted() && this.#now() - createdAt <= TTL;
     return this.#q.enqueue(id, collapseId, async () => {
+      if (job.authorize && !await job.authorize()) return SUPPRESSED;
       if (!permitted()) return this.#now() - createdAt > TTL ? { ok: false, reason: "EventExpired" } : SUPPRESSED;
       const devNow = this.store.getDevice(id)!, route = this.#route(devNow);
       if (!sameGrant(route, init)) return SUPPRESSED;
       const built = job.build(devNow);
       if (!built) return { ok: false, reason: "Duplicate" };
-      return this.#sendRelay(this.store.getDevice(id)!, route, built, createdAt, job.expiration, current, permitted);
+      return this.#sendRelay(this.store.getDevice(id)!, route, built, createdAt, job.expiration, current, permitted, job.authorize);
     });
   }
 
   async #sendRelay(
     d: StoredApnsDevice, route: ResolvedPushRoute, built: BuiltRelay, createdAt: number,
-    expiration: number | undefined, current: () => boolean, permitted: () => boolean,
+    expiration: number | undefined, current: () => boolean, permitted: () => boolean, authorize?: PushAuthorization,
   ): Promise<Attempt> {
     const key = route.e2ee, id = randomUUID();
     const cid = key ? await blindCollapseId(built.kind, built.collapseRawId, key.pushKey) : randomBlindCollapseId(built.kind);
@@ -572,8 +579,8 @@ export class ApnsPushRuntime {
     const bound = (at?: number) => { const t = this.#route(this.store.getDevice(d.deviceId), at); return current() && sameGrant(t, route) ? t : undefined; };
     const active = () => { const t = bound(); return Boolean(t && t.e2ee?.kid === key?.kid && t.e2ee?.keyVersion === key?.keyVersion && t.e2ee?.pushKeyB64Url === key?.pushKeyB64Url); };
     const shouldSend = () => permitted() && active(), sentAt = this.#now();
-    if (!shouldSend()) return SUPPRESSED;
-    const res = await this.#relay.send({ relayOrigin: route.relayOrigin, generation: this.store.credentialGeneration, request, createdAt, shouldSend });
+    if ((authorize && !await authorize()) || !shouldSend()) return SUPPRESSED;
+    const res = await this.#relay.send({ relayOrigin: route.relayOrigin, generation: this.store.credentialGeneration, request, createdAt, shouldSend, authorize });
     const bad = !res.ok && !res.uncertain && res.status === 400 && res.reason === "BadDeviceToken";
     const badGrant = !res.ok && !res.uncertain && Boolean(res.reason) && BAD_GRANT.has(res.reason!) && (res.status === 401 || (res.status === 403 && res.reason === "sandbox_disabled"));
     const rejected = !res.ok && !res.uncertain && (res.status === 410 || badGrant || bad);

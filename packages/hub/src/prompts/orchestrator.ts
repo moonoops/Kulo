@@ -94,6 +94,7 @@ export function createOrchestratorSections(options: {
   getBuiltinMemoryState?: () => { active: boolean; sharedActive: boolean };
   getMediaCapabilities?: () => Promise<CapabilitySnapshot>;
   getPersonalityContext?: () => Promise<{ identityAgreement: string; relationship: string; recentWorkEnabled: boolean }>;
+  getPreferences?: (conversationId: number) => Promise<string | undefined>;
 }) {
   const personality = async () => {
     if (options.getPersonalityContext) return options.getPersonalityContext();
@@ -130,11 +131,11 @@ export function createOrchestratorSections(options: {
       : buildPhilosophyPrompt(agentName, language, options.getExecutionTrustMode?.() ?? "trusted");
   }, { tag: false });
 
-  const relationshipSection = orchSection("kulo_relationship", async () => {
+  const relationshipSection = orchSection("kulo_relationship", async ({ input }) => {
     const { relationship } = await personality();
-    return isUneditedIdentityPlaceholder("relationship.md", relationship)
-      ? undefined
-      : `Private to you (shapes tone and defaults; current user requests take precedence):\n\n${relationship}`;
+    const text = [isUneditedIdentityPlaceholder("relationship.md", relationship) ? "" : relationship,
+      await options.getPreferences?.(Number(input.conversationId))].filter(Boolean).join("\n\n");
+    return text ? `Private to you (shapes tone and defaults; current user requests take precedence):\n\n${text}` : undefined;
   });
 
   const memoryGuideSection = orchSection("kulo_memory", () => {
@@ -142,7 +143,7 @@ export function createOrchestratorSections(options: {
     const mode: ActiveMemoryMode = mem.enabled ? "hindsight" : options.getBuiltinMemoryState?.().active ? "builtin" : "none";
     if (mode === "none") return undefined;
     if (mode === "builtin") {
-      return "## Long-Term Memory (Built-in)\n- Use `kulo_memory_recall` for cross-session facts, preferences, and dated history (supports `after`/`before` `YYYY-MM-DD` and date-only scans; check it whenever prior chats or personal context may help, including if `kulo_history_search` returns nothing), and `kulo_memory_retain` to save durable facts/preferences. Never pass raw private memory into Workers.";
+      return "## Long-Term Memory (Built-in)\n- Use `kulo_memory_recall` for cross-session facts, preferences, and dated history (supports `after`/`before` `YYYY-MM-DD` and date-only scans; check it whenever prior chats or personal context may help, including if `kulo_history_search` returns nothing), and `kulo_memory_retain` only to suggest facts for review. Never claim pending_review is saved. For past decisions use kulo_history_search (scope personal/project), verify dates, counts and corrections with kulo_history_read(ref), include citation unchanged and disclose coverage gaps. Never pass raw private memory into Workers.";
     }
     return [
       "## Long-Term Memory (Hindsight)",

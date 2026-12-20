@@ -26,6 +26,7 @@ export interface StoredStagedTask {
   scratchNotesDir: string; workspaceMode: P.ExternalWorkspaceMode; baseline: WorkspaceManifest; appliedAt?: number;
 }
 export interface StoredRun {
+  evidence?: import("./external-agent-evidence.js").RunEvidence;
   version: 1; managedProcesses?: boolean; fingerprint: string; cwd: string; executionCwd?: string;
   workspaceMode?: P.ExternalWorkspaceMode; scratchNotesDir?: string; executable: string; projectId?: string;
   directoryId?: string; grantRevision?: number; readOnly: boolean; pendingReports?: Report[]; run: Run;
@@ -60,6 +61,12 @@ export class RunReceiptPersister<T extends { fingerprint: string; run: { id: str
   #clear(s: Slot<T>): void {
     clearTimeout(s.timer);
     s.timer = undefined;
+  }
+  // Publish the first receipt to durable storage before the driver or its tools
+  // can execute. A failed write must never leave a phantom in-memory admission.
+  admit(st: T): void {
+    if (this.#slots.has(st.run.id)) throw new Error("Task receipt already pending");
+    writePrivateJsonAtomic(this.#file(st.run.id), st, { pretty: false, fsync: true });
   }
   writeSyncIfIdle(st: T): void {
     if (st.fingerprint === "probe") return;
@@ -150,8 +157,10 @@ export function loadStoredReceipts(
       dirty = true;
     };
     fix(!Array.isArray(run.permissions) || run.permissions.length > 0, () => { run.permissions = []; });
+    fix(run.clarifications !== undefined, () => { delete run.clarifications; });
     fix(run.latestQuota !== undefined && !isValidQuotaProbeResult(run.latestQuota), () => { delete run.latestQuota; });
     fix(run.contextUsage !== undefined && !isValidExternalContextUsage(run.contextUsage), () => { delete run.contextUsage; });
+    fix(run.confirmedModelId !== undefined && (run.kind !== "codex" || !P.isExactModelId(run.confirmedModelId)), () => { delete run.confirmedModelId; });
     fix(run.activeSessionMode !== undefined && (typeof run.activeSessionMode !== "string" || !run.activeSessionMode.trim() || run.activeSessionMode.length > 128), () => { delete run.activeSessionMode; });
     fix(!isTermState(run.state), () => Object.assign(run, { state: "uncertain", uncertainReason: "env_restart", quiescent: false, error: "Env restarted before terminal result" }));
     runs.set(run.id, st);

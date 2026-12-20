@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
-import type { MainSessionNotificationEvent, TopicSummary } from "@kulo/protocol";
+import type { MainSessionNotificationEvent } from "@kulo/protocol";
+import { chatProjectBinding, type ChatRoutes } from "../chat/project-delivery";
 import { useNotificationPreferences } from "./notification-preferences";
 import { formatMainSessionNotification } from "./session-notification-format";
 
@@ -108,7 +109,7 @@ function playChime() {
 
 function deliverBrowserNotification(
   p: { title: string; body?: string; topicId?: string; eventId?: string; dedupeKey?: string },
-  opts: { sound: boolean; force?: boolean; onOpen?: (topicId: string) => void },
+  opts: { sound: boolean; force?: boolean; onOpen?: (topicId: string, eventId?: string) => void },
 ): boolean {
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
   if (!opts.force && p.eventId) {
@@ -119,7 +120,7 @@ function deliverBrowserNotification(
     const n = new Notification(p.title, { ...(p.body ? { body: p.body } : {}), ...(p.dedupeKey ? { tag: p.dedupeKey } : {}), silent: !opts.sound });
     n.onclick = () => {
       window.focus();
-      if (p.topicId) opts.onOpen?.(p.topicId);
+      if (p.topicId) opts.onOpen?.(p.topicId, p.eventId);
       n.close();
     };
     if (opts.sound) playChime();
@@ -129,13 +130,45 @@ function deliverBrowserNotification(
 
 const isBg = () => typeof document !== "undefined" && (document.hidden || !document.hasFocus());
 
-export function useKuloNotifications({ subscribeNotification, topics, agentName, onOpenTopic }: {
+type ReadRoutes = () => ChatRoutes & { connected: boolean; subscriptionsReady: boolean };
+
+// Keep a small, in-memory index of destinations only. A topic id alone cannot
+// distinguish an old root conversation, another Hub or a reauthorized project.
+export function notificationDestinations(read: ReadRoutes) {
+  const seen = new Map<string, string>();
+  const fingerprint = (id: string) => {
+    const routes = read(), topic = routes.topics.find((tp) => tp.id === id);
+    if (!routes.connected || !routes.subscriptionsReady || !routes.deliveryScope || !topic || !Number.isSafeInteger(topic.conversationId)) return;
+    try {
+      return JSON.stringify([routes.deliveryScope, id, topic.conversationId, topic.targetDeviceId, chatProjectBinding(routes, { topicId: id })]);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error)) throw error;
+      return undefined;
+    }
+  };
+  return {
+    capture(id: string, eventId: string) {
+      const stamp = fingerprint(id);
+      if (!stamp || !eventId || seen.has(eventId)) return false;
+      seen.set(eventId, stamp);
+      if (seen.size > 200) seen.delete(seen.keys().next().value!);
+      return true;
+    },
+    current(id: string, eventId?: string) {
+      const stamp = eventId && seen.get(eventId);
+      return Boolean(stamp && stamp === fingerprint(id));
+    },
+    clear: () => seen.clear(),
+  };
+}
+
+export function useKuloNotifications({ subscribeNotification, readChatRoutes, agentName, onOpenTopic }: {
   subscribeNotification: (listener: (event: MainSessionNotificationEvent) => void) => () => void;
-  topics: readonly TopicSummary[]; agentName: string; onOpenTopic: (topicId: string) => void;
+  readChatRoutes: ReadRoutes; agentName: string; onOpenTopic: (topicId: string, current: () => boolean) => void;
 }): void {
   const { preferences, isDesktop } = useNotificationPreferences();
-  const latest = useRef({ preferences, topics, agentName, onOpenTopic });
-  latest.current = { preferences, topics, agentName, onOpenTopic };
+  const latest = useRef({ preferences, agentName, onOpenTopic });
+  latest.current = { preferences, agentName, onOpenTopic };
   const st = useRef({ badge: null as BrowserBadgeController | null, unread: 0, counted: new Set<string>() });
   const pushBadge = (n: number) => (isDesktop ? void window.kuloDesktop?.setBadge?.(n).catch((e: unknown) => { if (n > 0) console.warn("[KuloNotify] Desktop badge update failed", e); }) : st.current.badge?.set(n));
   const clearBadge = () => {
@@ -145,26 +178,29 @@ export function useKuloNotifications({ subscribeNotification, topics, agentName,
   useEffect(() => {
     const badge = isDesktop ? null : createBrowserBadgeController();
     st.current.badge = badge;
-    const open = (id: string) => {
+    const destinations = notificationDestinations(readChatRoutes);
+    const open = (id: string, eventId?: string) => {
       clearBadge();
-      latest.current.onOpenTopic(id);
+      latest.current.onOpenTopic(id, () => destinations.current(id, eventId));
     };
     const onActive = () => { if (!isBg()) clearBadge(); };
     window.addEventListener("focus", onActive);
     document.addEventListener("visibilitychange", onActive);
-    const unsubDesk = window.kuloDesktop?.onNotificationOpen?.(({ topicId }) => open(topicId));
+    const unsubDesk = window.kuloDesktop?.onNotificationOpen?.(({ topicId, eventId }) => open(topicId, eventId));
     const unsubHub = subscribeNotification((ev) => {
       const bg = isBg();
       const force = ev.breakthroughForeground === true;
       if (!bg && !force) return;
-      const { preferences: prefs, topics: tps, agentName: name } = latest.current;
-      const msg = formatMainSessionNotification(ev, { topics: tps, agentName: name });
+      if (!destinations.capture(ev.topicId, ev.id)) return;
+      const { preferences: prefs, agentName: name } = latest.current;
+      const msg = formatMainSessionNotification(ev, { topics: readChatRoutes().topics, agentName: name });
       if (bg && prefs.badge && remember(st.current.counted, ev.id)) pushBadge(++st.current.unread);
       if (!prefs.enabled && !force) return;
       if (isDesktop) void window.kuloDesktop?.notify?.(msg).catch((e: unknown) => console.warn("[KuloNotify] Desktop notification failed", e));
       else deliverBrowserNotification(msg, { sound: prefs.sound || msg.soundOverride === true, force, onOpen: open });
     });
     return () => {
+      destinations.clear();
       unsubHub();
       unsubDesk?.();
       window.removeEventListener("focus", onActive);
@@ -173,6 +209,6 @@ export function useKuloNotifications({ subscribeNotification, topics, agentName,
       st.current.badge = null;
       st.current.unread = 0;
     };
-  }, [isDesktop, subscribeNotification]);
+  }, [isDesktop, subscribeNotification, readChatRoutes]);
   useEffect(() => { if (!preferences.badge) clearBadge(); }, [isDesktop, preferences.badge]);
 }

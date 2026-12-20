@@ -8,7 +8,12 @@ import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as HEALTH_SUMMARY } from "./assistant-state.js";
 import { HEALTH_PRIVATE_TOOL_NAMES as HEALTH_TOOLS, marksPrivateHealthTurn, startsTranscriptTurn } from "./builtin-memory-entries.js";
 import { own, safeInt, vals } from "./capability-helpers.js";
-import { repairHistoricalChatAttachments } from "./chat-attachment-deliveries.js";
+import { startApiContext } from "./topic-api-handover.js";
+import { assistantConflict, assistantFromModel, assistantFingerprint, validateTopicAssistant, isAssistantAvailable } from "./topic-assistant.js";
+import { mainBrainWorkspace, resolveMainBrainScope } from "./main-brain-scope.js";
+import { clientToExternalBinding } from "./main-brain-delta-sync.js";
+import { chatProjectScope } from "./chat-project-scope.js";
+import { PendingChatAttachmentsDoc, repairHistoricalChatAttachments } from "./chat-attachment-deliveries.js";
 import { chatReceiptData, queuedChatEntries } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import { abortConversationSafely } from "./conversation-abort.js";
@@ -17,11 +22,12 @@ import { compact, isRecord } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { entryTimestamp } from "./hub-display-projection.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
-import { KuloProjects, KuloProjectsDoc, ProjectError, assertProjectBinding } from "./projects.js";
+import { KuloProjects, KuloProjectsDoc, ProjectError, assertProjectBinding, assertProjectDataPolicy } from "./projects.js";
 import { TITLE_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import { ORCHESTRATOR_MAX_TURNS } from "./run-health-policy.js";
 import { createTopicNotificationBaseline, detectMainSessionNotification, type TopicNotificationBaseline } from "./session-notifications.js";
 import { KuloSettingsDoc } from "./settings.js";
+import { markMemoryDeletion } from "./summary-source-doc.js";
 import { abortSideQuestionConversations, offlineSideQuestionsInTx } from "./side-questions.js";
 import * as S from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
@@ -81,19 +87,23 @@ export interface TopicEventListener {
   onRootView?: (m: Msg[], l: Live) => void; onTopics?: (t: Topic[]) => void; onNotification?: (e: P.MainSessionNotificationEvent) => void;
 }
 export interface HubTopicManagerDeps {
-  harness: D.Harness; settingsStore: LiveSettingsStore; envManager: Pick<EnvManager, "getEnvDescriptor">;
+  harness: D.Harness; settingsStore: LiveSettingsStore; envManager: Pick<EnvManager, "getEnvDescriptor"> & Partial<Pick<EnvManager, "requestExternalAgent" | "localEnvId">>;
   runtimeGates: Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive" | "resumeIfNotRecovering" | "broadcastTickets">;
   uploads: KuloUploadStore; projects: KuloProjects; connectionManager: Pick<KuloConnections, "redact" | "redactionRevision">;
   listeners: ReadonlySet<TopicEventListener>; voiceCalls: Pick<KuloVoiceCalls, "topicUpdated">;
-  contextCompaction: { pruneCommittedBaseline: (id: D.ConversationId, c: Ctx, f: boolean) => Promise<unknown> };
+  contextCompaction: {
+    isCompacting?: (cid: number) => boolean;
+    pruneCommittedBaseline: (id: D.ConversationId, c: Ctx, f: boolean) => Promise<unknown>;
+  };
   onTopicIdle?: (id: string, cid: number, l: Live, v: D.ConversationView) => void;
   isMainBrainBusy?: (cid: number) => boolean; hasPendingMediaRelay?: (cid: number) => boolean;
   decorateNotification?: (e: P.MainSessionNotificationEvent, es: readonly D.EntryRecord[], maxId: number) => P.MainSessionNotificationEvent | null;
   orchestrator: {
-    resolveAgent: () => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
+    resolveAgent: (assistant?: P.TopicAssistant) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
     extensions: (r: boolean) => D.Extension[]; tools: (r: boolean) => D.ToolRegistration[]; redactionExt: D.Extension; mainWorkspaceDir: string;
   };
   completeBackgroundTitle?: (i: { systemPrompt: string; userContent: string; signal?: AbortSignal }) => Promise<string | undefined>;
+  isOnDeviceModel(model: D.ModelRef): boolean;
   projection: {
     hydrateMessages: (es: readonly D.EntryRecord[], cid: number, c?: Ctx) => Promise<Msg[]>;
     projectTopicMessages: (v: D.ConversationView, cid: number) => Msg[]; projectTopicLiveState: (v: D.ConversationView, cid: number, c?: D.Conversation) => Live;
@@ -124,7 +134,7 @@ export class HubTopicManager {
     this.#d = deps;
     this.#tt = new KuloTopicTitles({
       harness: deps.harness, agent: () => deps.orchestrator.resolveAgent(), publish: (t) => this.emitTopics(t),
-      extensions: () => [deps.orchestrator.redactionExt], redact: this.#red,
+      extensions: () => [deps.orchestrator.redactionExt], redact: this.#red, isOnDeviceModel: deps.isOnDeviceModel,
       ...(deps.completeBackgroundTitle ? { completeBackgroundTitle: deps.completeBackgroundTitle } : {}),
     });
   }
@@ -141,7 +151,7 @@ export class HubTopicManager {
   }
   #offSq = (tx: D.Tx, id: string, cid: number, r: string, now = Date.now()) => offlineSideQuestionsInTx(tx, { topicId: id, conversationId: cid, reason: r, now, redact: this.#red });
   #abortSq = (ids: number[], ctx: Ctx) => (ids.length ? abortSideQuestionConversations(this.#d.harness, ids, ctx) : Promise.resolve());
-  #spec = (r: boolean, cwd: string) => ({ ...this.#d.orchestrator.resolveAgent(), extensions: this.#d.orchestrator.extensions(r), tools: this.#d.orchestrator.tools(r), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS });
+  #spec = (r: boolean, cwd: string, assistant?: P.TopicAssistant) => ({ ...this.#d.orchestrator.resolveAgent(assistant), extensions: this.#d.orchestrator.extensions(r), tools: this.#d.orchestrator.tools(r), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS });
   async #drop(id: string, c: WatchedTopicCache, abortCtx?: Ctx) {
     if (abortCtx) {
       await abortConversationSafely(this.#d.harness, c.conversation, abortCtx);
@@ -214,7 +224,13 @@ export class HubTopicManager {
     this.refreshContent(cache);
     return cache;
   }
-  listTopics(ctx: Ctx = BG): Promise<Topic[]> { return this.#snap(ctx).then((st) => (st ? this.#enrich(S.listSortedTopics(st)) : [])); }
+  async listTopics(ctx: Ctx = BG): Promise<Topic[]> {
+    const st = await this.#snap(ctx);
+    if (!st) return [];
+    const topics = S.listSortedTopics(st);
+    const pr = topics.some((t) => t.projectId) ? await this.#d.harness.snapshot(KuloProjectsDoc, ctx) : undefined;
+    return this.#enrich(topics.filter((t) => !t.projectId || own(pr?.projects, t.projectId)?.dataPolicy === undefined));
+  }
   async archiveInactiveTopics(ctx: Ctx = BG): Promise<Topic[]> {
     if (this.#closed()) return [];
     if (this.#ar) return this.#ar;
@@ -273,9 +289,12 @@ export class HubTopicManager {
       const st = await tx.doc(S.KuloStateDoc);
       S.ensureDefaultRootTopic(st, this.#d.settingsStore.getAgentName());
       if (proj) assertProjectBinding(await tx.doc(KuloProjectsDoc), proj.id, proj.revision);
+      const cfg = await tx.doc(KuloSettingsDoc);
+      const assistant = cfg.model.mainBrain || cfg.model.defaultModel?.trim() ? assistantFromModel(cfg.model, cfg.externalClients) : undefined;
+      if (assistant && !assistant.mainBrain) await D.configure(tx, conv.id, this.#d.orchestrator.resolveAgent(assistant));
       const clean = title?.trim();
       const rec: Topic = compact({
-        id, conversationId: conv.id as number, title: clean || "新对话",
+        id, conversationId: conv.id as number, title: clean || "新对话", assistant,
         draft: !clean || opts?.draft ? (true as const) : undefined, createdAt: now, updatedAt: now, projectId: proj?.id,
       });
       st.topics![id] = rec;
@@ -285,6 +304,67 @@ export class HubTopicManager {
     await this.ensureTopicWatched(id, conv, ctx);
     this.emitTopics(allTopics);
     return topic;
+  }
+  async changeAssistant(id: string, patch: P.TopicAssistantChange, ctx: Ctx = BG) {
+    const env = this.#d.envManager;
+    const check = async (tx: D.Tx) => {
+      const st = await tx.doc(S.KuloStateDoc);
+      const topic = liveTopic(st, id);
+      const cid = topic.conversationId;
+      if (cid !== patch.expectedConversationId || (topic.assistantRevision ?? 0) !== patch.expectedAssistantRevision) throw assistantConflict();
+      if (topic.archived) fail(409, "topic_archived", "请先还原话题，再切换 AI。");
+      const projectScope = await chatProjectScope(tx, topic);
+      if (this.#d.contextCompaction.isCompacting?.(cid) || await this.#busy(tx, cid, st)
+          || (await tx.doc(D.LiveDoc, cid as D.ConversationId)).compactions?.length
+          || Object.values((await tx.doc(PendingChatAttachmentsDoc)).messages).some(d => d.conversationId === cid)) {
+        fail(409, "topic_assistant_busy", "请等待当前回复结束，或停止后再切换 AI。");
+      }
+      const cfg = await tx.doc(KuloSettingsDoc);
+      const assistant = validateTopicAssistant(patch.assistant, cfg);
+      const mb = assistant.mainBrain, client = mb?.clientId ? cfg.externalClients?.[mb.clientId] : undefined;
+      const device = client && env.getEnvDescriptor(client.envId);
+      if (!isAssistantAvailable(assistant, cfg, device ? [device] : [])) fail(409, "topic_assistant_unavailable", "所选 AI 暂不可用，请检查设备和连接。");
+      const token = JSON.stringify([projectScope, topic.targetDeviceId, cfg.revisions.model,
+        client && mb && assistantFingerprint(client, mb), client?.verifiedAt]);
+      return { st, topic, assistant, client, token, projectScope };
+    };
+    const first = await this.#tx(async tx => {
+      const { topic, assistant, client, token } = await check(tx);
+      return clone(compact({ topic, assistant, client, token }));
+    }, ctx);
+    const { client, assistant: { mainBrain: mb } } = first;
+    if (mb && client) {
+      if (first.topic.projectId) {
+        const scope = resolveMainBrainScope(first.topic, first.topic.conversationId, await this.#d.projects.list(ctx));
+        mainBrainWorkspace(scope, mb.posture === "federated_os", env.getEnvDescriptor(client.envId), env.localEnvId ?? "");
+      }
+      const unavailable = () => fail(409, "topic_assistant_probe_failed", "无法确认所选 AI 可用，已保留原选择。请检查连接后重试。");
+      const result = await env.requestExternalAgent?.(client.envId, {
+        operation: "probe", binding: clientToExternalBinding(client), modelId: mb.modelId,
+      }).catch(unavailable);
+      const info = result?.type === "detection" ? result.detection : undefined;
+      if (!info || !info.installed || info.authenticated === false || info.error || info.kind !== client.kind
+        || (client.version && info.version !== client.version) || (client.accountRef && info.accountRef !== client.accountRef)
+        || (client.executable && info.executable !== client.executable) || !info.models?.some(m => m.id === mb.modelId)
+        || (client.kind === "codex" && !info.capabilities?.mainBrain)) unavailable();
+    }
+    const result = await this.#tx(async tx => {
+      const { st, topic, assistant, token, projectScope } = await check(tx);
+      if (first.token !== token) throw assistantConflict();
+      if (!assistant.mainBrain) {
+        const prior = topic.assistant;
+        if (prior?.mainBrain || prior?.defaultProvider !== assistant.defaultProvider || prior?.defaultModel !== assistant.defaultModel) {
+          await startApiContext(tx, topic.conversationId, projectScope);
+        }
+        await D.configure(tx, topic.conversationId as D.ConversationId, this.#d.orchestrator.resolveAgent(assistant));
+      }
+      topic.assistant = assistant;
+      topic.assistantRevision = (topic.assistantRevision ?? 0) + 1;
+      topic.updatedAt = Date.now();
+      return { topic: clone(topic), all: S.listSortedTopics(st) };
+    }, ctx);
+    this.emitTopics(result.all);
+    return result.topic;
   }
   async patchTopic(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; targetDeviceId?: string | null }, ctx: Ctx = BG): Promise<Topic> {
     validateTargetDeviceInput(patch.targetDeviceId);
@@ -342,6 +422,7 @@ export class HubTopicManager {
       if (unf.length && !opts.stopTasks) fail(409, "topic_tasks_running", "会话仍有进行中或待合入的任务，请停止或合并相关任务后删除。", { activeTickets: unf.map((x) => x.id) });
       const at = Date.now();
       Object.assign(t, { deletedAt: at, deletionId: randomUUID(), updatedAt: at });
+      await markMemoryDeletion(tx, { id: t.deletionId!, kind: "topic", targetId: id, conversationIds: [t.conversationId], createdAt: at });
       const sqIds = await this.#offSq(tx, id, t.conversationId, reason, at);
       cancelTitle(st, id);
       const projects = await tx.doc(KuloProjectsDoc);
@@ -368,7 +449,7 @@ export class HubTopicManager {
     await this.unwatchTopic(id, ctx);
     const conv = !wasWatched ? await this.#conv(cid, ctx).catch(() => undefined) : undefined;
     if (conv) await abortConversationSafely(this.#d.harness, conv, ctx).catch(() => {});
-    await this.#d.cleanup.onTopicDeleted?.(id, cid, ctx).catch(() => {});
+    await this.#d.cleanup.onTopicDeleted?.(id, cid, ctx);
     if (changed) await this.#d.runtimeGates.broadcastTickets(ctx);
     const topics = await this.listTopics(ctx);
     this.emitTopics(topics);
@@ -407,7 +488,8 @@ export class HubTopicManager {
         if (!st) return [];
         return S.listSortedTopics(st).filter((t) => {
           const p = t.projectId ? own(pr?.projects, t.projectId) : undefined;
-          return S.isOrchestratorConversation(t.conversationId, st) && st.conversationToTopic?.[String(t.conversationId)] === t.id && (!t.projectId || (p != null && p.deletedAt == null));
+          return S.isOrchestratorConversation(t.conversationId, st) && st.conversationToTopic?.[String(t.conversationId)] === t.id
+            && (!t.projectId || (p != null && p.deletedAt == null && p.dataPolicy === undefined));
         }).map((t) => ({ ...t, title: this.#red(t.title) }));
       },
       conversation: (id, ctx) => this.#conv(id, ctx),
@@ -423,12 +505,13 @@ export class HubTopicManager {
   listTopicFiles(id: string, i: { cursor?: string; limit?: number } = {}, ctx: Ctx = BG) { return this.#qsvc().files(id, i, ctx); }
   async resolveWatchedTopic(id: string, ctx: Ctx): Promise<WatchedTopicCache> {
     const t = requireTopic(await this.#snap(ctx), id);
+    if (t.projectId) assertProjectDataPolicy((await this.#d.harness.snapshot(KuloProjectsDoc, ctx))?.projects[t.projectId]?.dataPolicy);
     const cur = await this.#matchOrDrop(id, t.conversationId);
     if (cur) return cur;
     const conv = await this.#conv(t.conversationId, ctx);
     if (!conv) fail(500, "conversation_missing", "会话引用的对话记录不存在。");
     const cwd = t.projectId ? (await this.#d.projects.get(t.projectId, ctx)).workspaceDir : this.#d.orchestrator.mainWorkspaceDir;
-    await conv.configure(this.#spec(id === "root", cwd), ctx);
+    await conv.configure(this.#spec(id === "root", cwd, t.assistant), ctx);
     return this.ensureTopicWatched(id, conv, ctx);
   }
   async ensureTopicWatched(id: string, conv: D.Conversation, ctx: Ctx): Promise<WatchedTopicCache> {
@@ -507,7 +590,7 @@ export class HubTopicManager {
       this.recordTopicActivity(c.topicId, preview, cid);
       this.#d.onTopicIdle?.(c.topicId, cid, c.live, v);
     }
-    this.#d.voiceCalls.topicUpdated(c.topicId, messages, c.live);
+    this.#d.voiceCalls.topicUpdated(c.topicId, messages, c.live, cid);
     if (needsMeta || Boolean(c.live.runFailure)) this.#tt.observe(c.topicId, messages, c.live.busy || Boolean(c.live.runFailure));
     for (const l of this.#d.listeners) {
       l.onTopicView?.(c.topicId, messages, c.live, cid, { messagesChanged });
@@ -598,6 +681,7 @@ const titleEligible = (st: Readonly<State> | undefined, id: string, reqP = true)
 };
 interface TopicTitleHost {
   harness: D.Harness; agent: () => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
+  isOnDeviceModel(model: D.ModelRef): boolean;
   publish: (ts: Topic[]) => void; extensions?: () => D.Extension[]; redact?: (t: string) => string;
   completeBackgroundTitle?: (i: { systemPrompt: string; userContent: string; signal?: AbortSignal; localOnly?: boolean }) => Promise<string | undefined>;
 }
@@ -656,15 +740,17 @@ export class KuloTopicTitles {
         const raw = await bg(compact({ systemPrompt: TITLE_INSTRUCTIONS, userContent: uc, signal: ctx.abortSignal, localOnly: job.localOnly }));
         if (raw) return this.#finish(id, "done", parseTopicTitle(raw));
       } catch {
-        // fallback to durable title conversation
+        // A separate title conversation is only eligible on this device.
       }
     }
     if (job.localOnly) return this.#closed ? undefined : this.#finish(id, "cancelled");
     let conv = job.conversationId == null ? undefined : await h.conversation(job.conversationId as D.ConversationId, ctx);
     if (!conv) {
+      const selected = agent();
+      if (!this.#h.isOnDeviceModel(selected.model)) return this.#finish(id, "cancelled");
       conv = await h.createConversation({
         ownership: { kind: "ownerless" },
-        agent: { ...agent(), extensions: this.#h.extensions?.() ?? [], tools: [], modelTools: [], maxTurns: 1, instructions: TITLE_INSTRUCTIONS },
+        agent: { ...selected, extensions: this.#h.extensions?.() ?? [], tools: [], modelTools: [], maxTurns: 1, instructions: TITLE_INSTRUCTIONS },
       }, ctx);
       const cid = Number(conv.id);
       if (!(await this.#tx((st) => {
@@ -673,6 +759,8 @@ export class KuloTopicTitles {
         return true;
       }))) return void this.#pend.delete(id);
     }
+    const actual = (await conv.agent(ctx)).model;
+    if (!actual || !this.#h.isOnDeviceModel(actual)) return this.#finish(id, "cancelled");
     const sub = await conv.submit({ type: "input", whenBusy: "reject", requestId: `kulo:topic-title:${id}`, content: uc }, ctx);
     const settled = await sub.wait(ctx);
     const entry = (await conv.entries({}, 8, undefined, ctx)).items.find(D.AssistantEntry.is);

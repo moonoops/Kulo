@@ -414,8 +414,16 @@ export function computeStagedDiff({ sourceDir, stagedDir, baseline, filePath, ma
     diff += chunk; used += bytes;
   }
   const sensitivePaths = [...sensitiveSet].sort(), autoExecPaths = [...autoExecSet].sort();
+  // The preview may be truncated, text-redacted or filtered. Bind approval
+  // to all changed entries on both sides, including mode and symlink changes.
+  const digest = createHash("sha256");
+  for (const rel of changed) {
+    digest.update(JSON.stringify([rel, ...[baseline[rel], source[rel], staged[rel]].map(
+      e => e && [e.kind, e.sha256, e.mode, e.symlinkTarget],
+    )]));
+  }
   return {
-    hasChanges: changed.length > 0, added, modified, deleted, conflictFiles,
+    digest: digest.digest("hex"), hasChanges: changed.length > 0, added, modified, deleted, conflictFiles,
     ...(emptyDirsAdded.length ? { emptyDirsAdded } : {}), ...(emptyDirsDeleted.length ? { emptyDirsDeleted } : {}),
     ...(modeChanged.length ? { modeChanged } : {}), ...(sensitivePaths.length ? { sensitivePaths } : {}),
     ...(autoExecPaths.length ? { autoExecPaths } : {}),
@@ -423,10 +431,12 @@ export function computeStagedDiff({ sourceDir, stagedDir, baseline, filePath, ma
   };
 }
 
-export function applyStagedChanges({ sourceDir, stagedDir, baseline, paths, allowConflicts }: {
+export function applyStagedChanges({ sourceDir, stagedDir, baseline, paths, allowConflicts, expectedDigest }: {
+  expectedDigest?: string;
   sourceDir: string; stagedDir: string; baseline: WorkspaceManifest; paths?: string[]; allowConflicts?: boolean;
 }): StagedWorkspaceApplyResult {
   const detail = computeStagedDiff({ sourceDir, stagedDir, baseline, maxPreviewBytes: 4096 });
+  if (expectedDigest !== undefined && expectedDigest !== detail.digest) throw new Error("暂存内容或原项目已变化，请重新查看差异后确认。");
   const filterSet = paths?.length
     ? new Set(paths.map((p) => { const c = toPosix(p.trim()).replace(/^\/+/, ""); assertSafeRel(c); return c; }))
     : undefined;

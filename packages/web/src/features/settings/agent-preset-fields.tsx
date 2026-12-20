@@ -8,7 +8,7 @@ import {
 import { FormField, SelectField, SwitchRow } from "../../components/ui-primitives";
 import { useI18n } from "../../kulo-i18n";
 import { ROLE_EFFORT_OPTIONS, clampModelEffort, effortLabel, modelEffortOptions, selectedDefaultProvider, type ProviderModelGroup } from "./settings-helpers";
-import { externalClientFlags, externalClientStatusLabel, findExternalModel, formatExternalClientTarget, roleExternalClientId, switchRoleEngine } from "./worker-role-settings";
+import { externalClientFlags, externalClientStatusLabel, externalClientTargets, findExternalModel, roleExternalClientId, switchRoleEngine } from "./worker-role-settings";
 
 const DEFAULT_MODEL_KEY = "__default__";
 const ESCALATION_DISABLED_KEY = "__disabled__";
@@ -77,10 +77,13 @@ function GroupedModelSelect({ label, value, noneKey, noneLabel, missingId, group
   label: string; value: string; noneKey: string; noneLabel: string; missingId?: string; groups: ProviderModelGroup[]; onChange: (key: string) => void;
 }) {
   const { t } = useI18n();
+  const selected = parseModelKey(value, groups);
+  const source = groups.find((g) => g.providerId === selected?.provider)?.label ?? selected?.provider;
+  const display = selected?.model && source ? `${selected.modelId} · ${source}` : undefined;
   return (
     <Select variant="primary" value={value} onChange={(k) => onChange(String(k ?? noneKey))} fullWidth className="kulo-form-field">
       <Label className="text-sm text-foreground">{label}</Label>
-      <Select.Trigger><Select.Value className="truncate" /><Select.Indicator /></Select.Trigger>
+      <Select.Trigger><Select.Value className="truncate">{display}</Select.Value><Select.Indicator /></Select.Trigger>
       <Select.Popover>
         <ListBox>
           <ListBox.Item id={noneKey} textValue={noneLabel}>{noneLabel}<ListBox.ItemIndicator /></ListBox.Item>
@@ -94,7 +97,7 @@ function GroupedModelSelect({ label, value, noneKey, noneLabel, missingId, group
             <ListBox.Section key={g.providerId}>
               <Header>{g.label}</Header>
               {g.models.map((item) => (
-                <ListBox.Item key={item.id} id={`${g.providerId}::${item.id}`} textValue={item.id}>
+                <ListBox.Item key={item.id} id={`${g.providerId}::${item.id}`} textValue={`${item.id} · ${g.label}`}>
                   <span className="min-w-0 whitespace-normal break-all">{item.id}</span><ListBox.ItemIndicator />
                 </ListBox.Item>
               ))}
@@ -160,6 +163,7 @@ export function AgentPresetFields({
     ...availTiers.map((tier) => ({ value: tier.id, label: externalServiceTierLabel(tier, t) })),
     ...(curTier && !availTiers.some((tier) => tier.id === curTier) ? [{ value: curTier, label: externalServiceTierLabel(curTier, t) }] : []),
   ];
+  const targets = externalClientTargets(engineClients, envs);
   const engineOptions = [
     ...(!isExternal && !isCreating
       ? [{ value: BUILTIN_ENGINE_KEY, label: t("内置引擎（已停用）", "Built-in engine (retired)"), disabled: true }]
@@ -168,7 +172,7 @@ export function AgentPresetFields({
       const f = externalClientFlags(c, envs);
       return {
         value: c.id,
-        label: `${formatExternalClientTarget(c, envs)}${externalClientStatusLabel(f, t, "suffix")}`,
+        label: `${targets.get(c.id)!}${externalClientStatusLabel(f, t, "suffix")}`,
         disabled: !f.ready && c.id !== selectedEngineKey,
       };
     }),

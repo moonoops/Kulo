@@ -4,7 +4,9 @@ import { AgentConfigurationError } from "../agent-configuration.js";
 import { BuiltinMemoryError } from "../builtin-memory-service.js";
 import { compact, readNonEmptyString } from "../core/validation.js";
 import { getIdentityTemplate } from "../identity-files.js";
+import { listSummarySources, updateSummarySource } from "../living-summary-history.js";
 import { MemoryServiceError } from "../memory-service.js";
+import { readPreferences, updatePreferences } from "../memory-preferences.js";
 import { ProjectError } from "../projects.js";
 import { MAINSTREAM_PROVIDER_PRESETS } from "../providers.js";
 import {
@@ -18,6 +20,9 @@ const agentBad = (m: string) => () => new AgentConfigurationError(400, "invalid_
 const memBad = (code: string, m: string) => () => new MemoryServiceError(400, code, m);
 const bmErr = (code: string, m: string, status = 400) => new BuiltinMemoryError(status, code, m);
 const bm = (c: HubHttpRouteContext) => c.hub.memoryRuntime.builtinMemory;
+const summaryDeps = (c: HubHttpRouteContext) => ({
+  harness: c.hub.harness, memory: bm(c), redact: (text: string) => c.hub.connectionManager.redact(text),
+});
 const ms = (c: HubHttpRouteContext) => c.hub.memoryService;
 const pers = (c: HubHttpRouteContext) => c.hub.personality;
 const idf = (c: HubHttpRouteContext) => c.hub.identityFiles;
@@ -30,10 +35,77 @@ function assertBuiltinMemoryOwner(ctx: HubHttpRouteContext, mutation: boolean): 
 }
 
 const builtinMemoryRouter = createHubRouter<HubHttpRouteContext>([
+  ["GET", "/api/builtin-memory/history", (c) => {
+    assertBuiltinMemoryOwner(c, false);
+    return bm(c).history.options();
+  }],
+  ["POST", "/api/builtin-memory/history", (c) => {
+    assertBuiltinMemoryOwner(c, true);
+    const bad = () => bmErr("invalid_memory_history", "请选择有效的旧对话。");
+    if (c.hub.isHandoverBarrierActive) throw bmErr("cluster_handover_in_progress", "主机正在切换，请稍候。", 409);
+    const { action, topicIds } = c.body;
+    const revision = reqStr(c.body.revision, bad, 64);
+    if (action === "toggle") return bm(c).history.setEnabled(reqBool(c.body.enabled, bad), revision);
+    if ((action !== "select" && action !== "skip") || !Array.isArray(topicIds)) throw bad();
+    return bm(c).history.select({ revision, action, topicIds });
+  }, { keys: ["revision", "action", "topicIds", "enabled"], maxBytes: 1024 * 1024, err: () => bmErr("invalid_memory_history", "原话选择参数无效。") }],
+  ["POST", "/api/builtin-memory/history/read", (c) => {
+    assertBuiltinMemoryOwner(c, true);
+    const bad = () => bmErr("invalid_memory_history", "原话引用无效。");
+    const { offset, limit } = c.body;
+    if ((offset != null && typeof offset !== "number") || (limit != null && typeof limit !== "number")) throw bad();
+    return bm(c).history.original(compact({ ref: reqStr(c.body.ref, bad, 40), offset: offset ?? undefined, limit: limit ?? undefined }), reqStr(c.body.topicId, bad, 128));
+  }, { keys: ["ref", "topicId", "offset", "limit"], maxBytes: 2048, err: () => bmErr("invalid_memory_history", "原话引用无效。") }],
+  ["POST", "/api/builtin-memory/history/retry", async (c) => {
+    assertBuiltinMemoryOwner(c, true);
+    if (c.hub.isHandoverBarrierActive) throw bmErr("cluster_handover_in_progress", "主机正在切换，请稍候。", 409);
+    await bm(c).retryCleanup();
+    return bm(c).history.options();
+  }, { keys: [], err: () => bmErr("invalid_memory_history", "请求无效。") }],
+  ["GET", "/api/builtin-memory/preferences", (c) => {
+    assertBuiltinMemoryOwner(c, false);
+    return readPreferences(summaryDeps(c));
+  }],
+  ["POST", "/api/builtin-memory/preferences", (c) => {
+    assertBuiltinMemoryOwner(c, true);
+    if (c.hub.isHandoverBarrierActive) throw bmErr("cluster_handover_in_progress", "主机正在切换，请稍候。", 409);
+    const bad = () => bmErr("preference_invalid", "请选择偏好并确认修改。");
+    const { action, confirm } = c.body;
+    const expectedRevision = reqStr(c.body.expectedRevision, bad, 64);
+    const id = action === "cleanup" ? "" : reqStr(c.body.id, bad, 64);
+    const change: P.MemoryPreferenceChange = action === "cleanup" ? { action, expectedRevision }
+      : action === "edit" ? { action, expectedRevision, id, text: reqStr(c.body.text, bad, 480) }
+      : action === "forget" && confirm === true ? { action, expectedRevision, id, confirm }
+      : action === "accept" || action === "dismiss" || action === "once" ? { action, expectedRevision, id }
+      : (() => { throw bad(); })();
+    return updatePreferences({
+      ...summaryDeps(c),
+      revokePlans: preferenceIds => c.hub.ongoingTasks.revoke({ preferenceIds }),
+      invalidateHistory: () => bm(c).history.schedule(),
+      cleanupTerm: async term => {
+        await c.hub.memoryRuntime.forgetFromBuiltinMemory(term);
+        await c.hub.memoryRuntime.forgetFromWorkingMemory(term);
+      },
+    }, change);
+  }, { keys: ["action", "id", "expectedRevision", "text", "confirm"], maxBytes: 4096, err: () => bmErr("preference_invalid", "偏好参数无效。") }],
   ["GET", "/api/builtin-memory", (c) => {
     assertBuiltinMemoryOwner(c, false);
     return bm(c).getStateView();
   }],
+  ["GET", "/api/builtin-memory/summary-sources", (c) => {
+    assertBuiltinMemoryOwner(c, false);
+    return listSummarySources(summaryDeps(c));
+  }],
+  ["POST", "/api/builtin-memory/summary-rebuild", (c) => {
+    assertBuiltinMemoryOwner(c, true);
+    if (c.hub.isHandoverBarrierActive) throw bmErr("cluster_handover_in_progress", "主机正在切换，请稍候。", 409);
+    const bad = () => bmErr("invalid_summary_request", "请选择话题并确认。");
+    const { action, confirm, topicId, expectedRevision } = c.body;
+    if (confirm !== true || (action !== "rebuild" && action !== "remove")) throw bad();
+    return updateSummarySource(summaryDeps(c), {
+      confirm, action, topicId: reqStr(topicId, bad, 200), expectedRevision: reqStr(expectedRevision, bad, 64),
+    });
+  }, { keys: ["topicId", "action", "confirm", "expectedRevision"], maxBytes: 4096, err: () => bmErr("invalid_summary_request", "摘要参数无效。") }],
   ["POST", "/api/builtin-memory/enabled", (c) => {
     assertBuiltinMemoryOwner(c, true);
     const bad = () => bmErr("invalid_builtin_memory_request", "内置记忆参数类型无效。");
@@ -49,7 +121,7 @@ const builtinMemoryRouter = createHubRouter<HubHttpRouteContext>([
 ]);
 
 export async function handleBuiltinMemoryRoutes(ctx: HubHttpRouteContext): Promise<boolean> {
-  if (ctx.pathname !== "/api/builtin-memory" && ctx.pathname !== "/api/builtin-memory/enabled" && ctx.pathname !== "/api/builtin-memory/clear") return false;
+  if (ctx.pathname !== "/api/builtin-memory" && !ctx.pathname.startsWith("/api/builtin-memory/")) return false;
   if (typeof ctx.res.setHeader === "function") ctx.res.setHeader("cache-control", "no-store");
   try {
     return await runHubRouter(builtinMemoryRouter, ctx);
@@ -96,13 +168,19 @@ const router = createHubRouter<HubHttpRouteContext>([
     if (!c.authority.hasOwnerHubControl || c.authority.isSshPrincipal) {
       throw new AgentConfigurationError(403, "agent_owner_required", "仅主人设备控制台可连接外部智能体。");
     }
-    return c.hub.agentConfiguration.quickConnect(c.body as never, undefined, { allowCustomAcpCommand: true });
+    return c.hub.agentConfiguration.quickConnect(c.body as never, async () => {
+      if (c.signal.aborted || c.res.destroyed) throw new AgentConfigurationError(499, "agent_connect_cancelled", "已取消连接。");
+      const live = c.requestAuthority?.(c.req, c.parsedUrl) ?? c.authority;
+      if (!live.hasOwnerHubControl || live.isSshPrincipal || live.principalId !== c.authority.principalId) {
+        throw new AgentConfigurationError(403, "agent_owner_required", "连接权限已变更。");
+      }
+    }, { allowCustomAcpCommand: true });
   }, { json: "obj" }],
-  ["POST", "/api/external-clients/:id/refresh", (c) => c.hub.refreshExternalClientModels(c.params.id!)],
+  ["POST", "/api/external-clients/:id/refresh", (c) => c.hub.refreshExternalClientModels(c.params.id!), { keys: [], err: agentBad("刷新参数无效。") }],
   ["POST", "/api/external-clients/:id/verify", (c) => {
     const rev = typeof c.body.expectedRevision === "number" && Number.isSafeInteger(c.body.expectedRevision) ? c.body.expectedRevision : undefined;
     return c.hub.verifyExternalClient(c.params.id!, compact({ commandId: readNonEmptyString(c.body.commandId), expectedRevision: rev }));
-  }, { json: "obj" }],
+  }, { keys: ["commandId", "expectedRevision"], err: agentBad("验证参数无效。") }],
   ["DELETE", "/api/external-clients/:id", (c) => {
     const raw = qStr(c, "expectedRevision");
     const rev = raw ? Number(raw) : undefined;

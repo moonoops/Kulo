@@ -254,11 +254,35 @@ describe("settings assistant boundaries and visible states", () => {
     id: "appearance-1", kind: "appearance", title: "切换深色", changes: ["浅色 → 深色"],
     status: "pending", requiresConfirmation: false, canUndo: false, clientId: "tab-a", appearance: "dark", previousAppearance: "light",
   };
-  const renderPanel = (module: "models" | "workers" | "identity", over: Partial<Parameters<typeof SettingsAssistantPanel>[0]> = {}) => ssr(
+  const renderPanel = (module: Parameters<typeof SettingsAssistantPanel>[0]["module"], over: Partial<Parameters<typeof SettingsAssistantPanel>[0]> = {}) => ssr(
     <SettingsAssistantPanel module={module} agentName="Kulo" settings={over.settings ?? settings} envs={[]}
       snapshot={over.snapshot ?? EMPTY_SETTINGS_ASSISTANT} loaded={over.loaded ?? true} connected={over.connected ?? true}
       error={over.error ?? null} controls={over.controls ?? mc()} memoryServiceSnapshot={over.memoryServiceSnapshot} />,
   );
+
+  it("offers direct controls with one chat app and keeps drafts, existing approvals and opt-in settings chat", () => {
+    const mainBrain: P.MainBrainConfig = { provider: "acp:antigravity", modelId: "neon", thinkingLevel: "medium" };
+    const direct = makeSettings({ blocks: { model: { value: { ...settings.blocks.model.value, mainBrain, defaultProvider: "" } } } });
+    const fresh = { settings: direct, controls: mc({ draft: "" }) };
+    const noChat = ["先连接一个模型", "连接模型", "新建设置对话", "创建我的配色", "推荐本机模型"];
+    has(renderPanel("appearance", fresh), ["切换为浅色", "管理授权"], [...noChat, "<textarea", "设置对话历史"]);
+    has(renderPanel("connections", fresh), ["切换为浅色"], [...noChat, "管理授权"]);
+    has(renderPanel("workers", fresh), ["连接 Agent 客户端"], noChat);
+    has(renderPanel("models", fresh), ["自动接入供应商"], noChat);
+    const preserved = renderPanel("appearance", {
+      settings: direct, snapshot: {
+        ...EMPTY_SETTINGS_ASSISTANT, topicId: "settings:1",
+        conversations: [{ topicId: "settings:1", title: "旧会话", createdAt: 1, updatedAt: 2 }],
+        actions: [{ id: "old", kind: "settings", status: "pending", requiresConfirmation: true, canUndo: false, title: "移除连接", changes: [] }],
+      },
+    });
+    has(preserved, ["保留我的设置需求", "设置对话历史", "查看并确认", "取消", "草稿已保留"], noChat);
+    expect(bDis(preserved, "发送")).toBe(true);
+    const both = makeSettings({ blocks: { model: { value: { ...direct.blocks.model.value, defaultModel: "test-model" } } } });
+    const chat = renderPanel("appearance", { settings: both });
+    has(chat, ["创建我的配色", "新建设置对话", "保留我的设置需求"], ["管理授权"]);
+    expect(bDis(chat, "发送")).toBe(false);
+  });
 
   it("scopes shortcuts and gates client auto-execution + undo", () => {
     for (const mode of ["light", "dark", "system"] as const) {

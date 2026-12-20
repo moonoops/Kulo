@@ -1,17 +1,21 @@
 /// <reference types="vite/client" />
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { redactSecrets, type VoiceCallEvent, type VoiceCallSession, type VoiceCallState } from "@kulo/protocol";
 import { translate as t } from "../../kulo-i18n";
 import { pauseOtherMedia } from "../chat/media-message";
 import { isMicrophonePermissionFailure, microphonePermissionFailureMessage } from "../system-permissions/permission-recovery";
 import { noteMicrophoneAccess } from "../system-permissions/system-permissions";
 import { voiceApi, voiceSocketUrl } from "./voice-api";
+import { LiveTools, voiceUiContext, type CallUiSelection, type LiveState } from "./live-tools";
+import { supportsVoiceWebRtc, videoUnavailable, VoiceWebRtc, type CallVideo, type VideoSource } from "./voice-webrtc";
 import voiceCaptureWorkletUrl from "./voice-capture.worklet.js?url&no-inline";
 
-export type VoiceCallTarget = { topicId: string; title: string; projectId?: string };
+export type VoiceCallMode = "audio" | "video";
+export type VoiceCallTarget = { topicId: string; title: string; projectId?: string; checkTarget?: () => void };
 export type VoiceCaption = { id: string; role: "user" | "assistant"; text: string; final: boolean };
 export interface ActiveVoiceCall {
   target: VoiceCallTarget; state: VoiceCallState; startedAt?: number; muted: boolean;
+  video?: CallVideo; live?: LiveState;
   captionsEnabled: boolean; captions: VoiceCaption[]; minimized: boolean; error?: string; permissionRequired?: "microphone";
 }
 export const VOICE_CAPTURE_WORKLET_URL = voiceCaptureWorkletUrl;
@@ -108,8 +112,14 @@ export class VoicePlayback {
 }
 
 export function mergeVoiceCaption(prev: VoiceCaption[], ev: Extract<VoiceCallEvent, { type: "transcript" }>): VoiceCaption[] {
-  const last = prev.at(-1);
-  const id = ev.id ?? (last?.role === ev.role && !last.final ? last.id : `${ev.role}-${prev.length}`);
+  const last = prev.findLast((c) => c.role === ev.role);
+  let id = ev.id ?? (last && !last.final ? last.id : undefined);
+  if (id === undefined) {
+    // At the rolling limit, length alone would repeatedly overwrite the same turn.
+    const occupied = new Set(prev.map((c) => c.id));
+    let n = prev.length;
+    do { id = `${ev.role}-${n++}`; } while (occupied.has(id));
+  }
   const idx = prev.findIndex((c) => c.id === id && c.role === ev.role);
   return idx < 0
     ? [...prev.slice(-79), { id, role: ev.role, text: ev.text, final: ev.final }]
@@ -125,26 +135,51 @@ export function formatVoiceCallError(err: unknown): string {
 }
 
 interface CallRes {
-  op: number; ctrl: AbortController; ctx: AudioContext; session?: VoiceCallSession;
+  op: number; ctrl: AbortController; ctx?: AudioContext; session?: VoiceCallSession;
+  live?: LiveTools; topicId: string;
+  rtc?: VoiceWebRtc; cameraOnConnect: boolean; removeSharingListener?: () => void; guard?: () => boolean; guardTimer?: ReturnType<typeof setInterval>;
   stream?: MediaStream; src?: MediaStreamAudioSourceNode; cap?: AudioWorkletNode; ws?: WebSocket;
-  pb: VoicePlayback; timer?: ReturnType<typeof setTimeout>; ready: boolean; muted: boolean; playing: boolean; act: MicrophoneActivity;
+  pb?: VoicePlayback; timer?: ReturnType<typeof setTimeout>; ready: boolean; muted: boolean; playing: boolean; act: MicrophoneActivity;
 }
 
 const sendWs = (ws: WebSocket | undefined, msg: Record<string, unknown>) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg)); };
 const setTrackMute = (stream: MediaStream | undefined, muted: boolean) => stream?.getAudioTracks().forEach((tr) => { tr.enabled = !muted; });
 
-export function useVoiceCall(clientId: string, beforeStart: () => void) {
+async function loadCaptureWorklet(ctx: AudioContext) {
+  try {
+    const url = new URL(voiceCaptureWorkletUrl, window.location.href);
+    if (url.origin !== window.location.origin) throw new Error("Cross-origin voice capture worklet");
+    await ctx.audioWorklet.addModule(url.href);
+  } catch (err) {
+    console.warn("Voice capture worklet failed to load", formatVoiceCallError(err));
+    throw new Error(t("无法初始化语音采集模块，请刷新页面后重试", "Unable to initialize voice capture. Refresh and try again"));
+  }
+}
+
+export function useVoiceCall(clientId: string, beforeStart: () => void, allowWebRtc = false, ui?: CallUiSelection) {
   const [call, setCall] = useState<ActiveVoiceCall | null>(null);
+  const canStartVideo = useMemo(() => allowWebRtc && typeof window !== "undefined" && window.isSecureContext &&
+    typeof navigator.mediaDevices?.getUserMedia === "function" && supportsVoiceWebRtc(), [allowWebRtc]);
   const resRef = useRef<CallRes | undefined>(undefined);
+  const uiRef = useRef(ui);
+  const dropped = useRef<{ id: string; topicId: string } | undefined>(undefined);
+  useEffect(() => {
+    uiRef.current = ui;
+    const cur = resRef.current;
+    if (cur?.live && cur.ready) cur.live.ui(voiceUiContext(cur.topicId, ui));
+  }, [ui]);
   const meta = useRef({ op: 0, mounted: true });
   const patch = (p: Partial<ActiveVoiceCall> | ((prev: ActiveVoiceCall) => ActiveVoiceCall)) =>
     setCall((prev) => (!prev ? prev : typeof p === "function" ? p(prev) : { ...prev, ...p }));
 
-  const release = useCallback((remote = true) => {
+  const release = useCallback((remote = true, drain = false) => {
     const cur = resRef.current;
     resRef.current = undefined;
     if (!cur) return;
     clearTimeout(cur.timer);
+    clearInterval(cur.guardTimer);
+    cur.live?.close();
+    cur.removeSharingListener?.();
     cur.ctrl.abort();
     cur.ready = false;
     if (cur.cap) {
@@ -154,118 +189,251 @@ export function useVoiceCall(clientId: string, beforeStart: () => void) {
     }
     cur.src?.disconnect();
     cur.stream?.getTracks().forEach((tr) => tr.stop());
-    cur.pb.interrupt();
+    cur.pb?.interrupt();
+    cur.rtc?.close(drain);
     if (cur.ws) {
       cur.ws.onopen = cur.ws.onmessage = cur.ws.onerror = cur.ws.onclose = null;
       sendWs(cur.ws, { type: "close" });
       cur.ws.close();
     }
     const onErr = (err: unknown) => { if (meta.current.mounted && meta.current.op === cur.op) patch({ error: formatVoiceCallError(err) }); };
-    if (cur.ctx.state !== "closed") void cur.ctx.close().catch(onErr);
+    if (cur.ctx && cur.ctx.state !== "closed") void cur.ctx.close().catch(onErr);
     if (remote && cur.session) void voiceApi.closeCall(cur.session.id, clientId).catch(onErr);
   }, [clientId]);
 
   const stopCall = useCallback((failed?: { error: string; permissionRequired?: "microphone" }) => {
     meta.current.op++;
-    release();
+    release(true, !failed);
     if (!failed) setCall(null);
-    else if (meta.current.mounted) patch({ state: "ended", minimized: false, ...failed });
+    else if (meta.current.mounted) patch({ state: "ended", video: undefined, live: undefined, minimized: false, ...failed });
   }, [release]);
-  const hangup = useCallback(() => stopCall(), [stopCall]);
+  const hangup = useCallback(() => { dropped.current = undefined; stopCall(); }, [stopCall]);
   const fail = useCallback((error: string, permissionRequired?: "microphone") => stopCall({ error, permissionRequired }), [stopCall]);
-  const start = useCallback(async (target: VoiceCallTarget) => {
+  const cancelPendingCamera = useCallback(() => {
+    const cur = resRef.current;
+    if (cur?.cameraOnConnect) {
+      cur.cameraOnConnect = false;
+      patch({ video: undefined });
+    } else cur?.rtc?.cancelPendingCamera();
+  }, []);
+
+  const dial = useCallback(async (target: VoiceCallTarget, mode: VoiceCallMode, retry = false) => {
     if (resRef.current) return patch({ minimized: false });
+    const resumeCallId = retry && dropped.current?.topicId === target.topicId ? dropped.current.id : undefined;
+    dropped.current = undefined;
     beforeStart();
     pauseOtherMedia();
     const op = ++meta.current.op;
-    setCall({ target, state: "connecting", muted: false, captionsEnabled: false, captions: [], minimized: false });
+    const cameraOnConnect = mode === "video" && !window.document?.hidden;
+    setCall({ target, state: "connecting", muted: false, captionsEnabled: false, captions: [], minimized: false,
+      video: cameraOnConnect ? { camera: true, screen: false, busy: true, pending: "camera" } : undefined });
     try {
+      target.checkTarget?.();
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error(t("通话需要 HTTPS 或本机地址，并允许麦克风访问", "Calls require HTTPS or localhost and microphone access"));
-      if (typeof AudioContext === "undefined" || typeof AudioWorkletNode === "undefined") throw new Error(t("当前浏览器不支持实时语音", "This browser does not support real-time voice"));
-      const ctx = new AudioContext({ latencyHint: "interactive" });
-      const pb = new VoicePlayback(ctx, (playing) => {
-        const live = resRef.current;
-        if (!live || live.op !== op) return;
-        live.playing = playing;
-        if (meta.current.mounted) patch((p) => (p.state === "ended" ? p : { ...p, state: playing ? "speaking" : p.state === "speaking" ? "listening" : p.state }));
-      });
-      const cur: CallRes = { op, ctrl: new AbortController(), ctx, pb, ready: false, muted: false, playing: false, act: new MicrophoneActivity() };
+      const webrtc = canStartVideo;
+      const cur: CallRes = { op, topicId: target.topicId, ctrl: new AbortController(), cameraOnConnect, ready: false, muted: false, playing: false, act: new MicrophoneActivity() };
       resRef.current = cur;
-      await ctx.resume();
-      if (op !== meta.current.op) return;
+      const interrupted = (message: string) => {
+        if (resRef.current !== cur) return;
+        if (cur.ready && cur.live && cur.session) dropped.current = { id: cur.session.id, topicId: cur.topicId };
+        fail(message);
+      };
+      if (webrtc) {
+        const stop = window.kuloDesktop?.onStopSharing?.(() => {
+          if (resRef.current !== cur) return;
+          cancelPendingCamera();
+          cur.rtc?.stopSharing();
+        });
+        const onVisibility = () => {
+          if (window.document.hidden && resRef.current === cur) {
+            cur.live?.clearFrame();
+            cancelPendingCamera();
+          }
+        };
+        window.document?.addEventListener("visibilitychange", onVisibility);
+        cur.removeSharingListener = () => {
+          stop?.();
+          window.document?.removeEventListener("visibilitychange", onVisibility);
+        };
+      }
+      let lastHubMessage = 0;
+      const valid = () => {
+        if (resRef.current !== cur) return false;
+        // WebRTC can continue capturing even after a silent loss of the Hub socket.
+        if (cur.rtc && cur.ready && performance.now() - lastHubMessage >= 20_000) {
+          interrupted(t("通话控制连接已中断，请重新连接", "Call control connection lost. Reconnect to continue."));
+          return false;
+        }
+        try { target.checkTarget?.(); return true; }
+        catch (err) { fail(formatVoiceCallError(err)); return false; }
+      };
+      const preparePcm = async () => {
+        if (typeof AudioContext === "undefined" || typeof AudioWorkletNode === "undefined") throw new Error(t("当前浏览器不支持实时语音", "This browser does not support real-time voice"));
+        const ctx = cur.ctx = new AudioContext({ latencyHint: "interactive" });
+        cur.pb = new VoicePlayback(ctx, (playing) => {
+          if (resRef.current !== cur) return;
+          cur.playing = playing;
+          if (meta.current.mounted) patch((p) => (p.state === "ended" ? p : { ...p, state: playing ? "speaking" : p.state === "speaking" ? "listening" : p.state }));
+        });
+        await ctx.resume();
+      };
+      if (!webrtc) await preparePcm();
+      if (!valid()) return;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
       noteMicrophoneAccess(true);
       if (op !== meta.current.op) return stream.getTracks().forEach((tr) => tr.stop());
       cur.stream = stream;
-      setTrackMute(stream, cur.muted);
-      try {
-        const url = new URL(voiceCaptureWorkletUrl, window.location.href);
-        if (url.origin !== window.location.origin) throw new Error("Cross-origin voice capture worklet");
-        await ctx.audioWorklet.addModule(url.href);
-      } catch (wErr) {
-        console.warn("Voice capture worklet failed to load", formatVoiceCallError(wErr));
-        throw new Error(t("无法初始化语音采集模块，请刷新页面后重试", "Unable to initialize voice capture. Refresh and try again"));
-      }
-      if (op !== meta.current.op) return;
-      const session = await voiceApi.createCall({ topicId: target.topicId, ...(target.projectId ? { projectId: target.projectId } : {}), clientId, commandId: `voice-${crypto.randomUUID()}` }, cur.ctrl.signal);
+      setTrackMute(stream, webrtc || cur.muted);
+      if (cur.ctx) await loadCaptureWorklet(cur.ctx);
+      if (!valid()) return;
+      const session = await voiceApi.createCall({
+        topicId: target.topicId, ...(target.projectId ? { projectId: target.projectId } : {}), clientId,
+        commandId: `voice-${crypto.randomUUID()}`, ...(webrtc ? { webrtc: true } : {}),
+      }, cur.ctrl.signal);
       cur.session = session;
       if (op !== meta.current.op) return void voiceApi.closeCall(session.id, clientId).catch((e: unknown) => console.warn("Voice session cleanup failed", formatVoiceCallError(e)));
-      const ws = new WebSocket(voiceSocketUrl(session.wsPath, clientId));
-      const cap = new AudioWorkletNode(ctx, "kulo-voice-capture", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
-      const src = ctx.createMediaStreamSource(stream);
-      Object.assign(cur, { ws, cap, src });
-      const resampler = new Pcm16Resampler(ctx.sampleRate, session.inputSampleRate);
-      cap.port.onmessage = (ev: MessageEvent<Float32Array>) => {
-        if (resRef.current !== cur || !cur.ready || cur.muted || ws.readyState !== WebSocket.OPEN || !(ev.data instanceof Float32Array)) return;
-        if (cur.act.observe(ev.data, ctx.sampleRate, performance.now()) && cur.playing) pb.interrupt();
-        const pcm = resampler.push(ev.data);
-        if (!pcm.length) return;
-        if (ws.bufferedAmount > 512 * 1024) return fail(t("通话网络拥堵，请重新连接", "The call network is congested. Reconnect to continue"));
-        sendWs(ws, { type: "audio", data: pcm16Base64(pcm) });
+      if (!valid()) return;
+      if (session.transport !== "webrtc" && !cur.ctx) {
+        await preparePcm();
+        if (!valid()) return;
+        setTrackMute(stream, cur.muted);
+        await loadCaptureWorklet(cur.ctx!);
+        if (!valid()) return;
+      }
+      const ws = cur.ws = new WebSocket(voiceSocketUrl(session.wsPath, clientId));
+      const enhanced = session.transport === "webrtc" && session.liveTools === true;
+      const liveMode = mode === "video" ? "video" : "voice";
+      // The Hub may report initial status before the WebRTC channel opens.
+      // Keep just the latest status of each kind, never a command or a frame.
+      const initialStatus = new Map<string, VoiceCallEvent>();
+      const ended = () => {
+        if (resRef.current !== cur) return;
+        release(false);
+        patch({ state: "ended", video: undefined, live: undefined });
       };
-      src.connect(cap).connect(ctx.destination);
+      let hubState: VoiceCallState = "connecting";
+      let hubListening = false;
+      const updateState = () => {
+        if (!valid()) return;
+        const state = hubState;
+        if (state === "ended") return ended();
+        if (state === "connecting" || state === "reconnecting") {
+          if (cur.rtc && cur.ready) return interrupted(t("实时通话连接中断，请重试", "Live call disconnected. Try again."));
+          hubListening = false;
+          if (state === "reconnecting") cancelPendingCamera();
+          cur.ready = false;
+        } else if (!cur.ready) {
+          if (cur.rtc && (!cur.rtc.opened || !hubListening)) return;
+          lastHubMessage = performance.now();
+          cur.ready = true;
+          clearTimeout(cur.timer);
+          if (!cur.rtc || cur.muted) sendWs(ws, { type: "mute", muted: cur.muted });
+          setTrackMute(stream, cur.muted);
+          const startCamera = cur.cameraOnConnect;
+          cur.cameraOnConnect = false;
+          if (enhanced) {
+            cur.live = new LiveTools(liveMode, (command) => {
+              if (!cur.ready || !valid() || ws.readyState !== WebSocket.OPEN) return false;
+              try { sendWs(ws, command); return true; }
+              catch { interrupted(t("通话控制连接已中断，请重新连接", "Call control connection lost. Reconnect to continue.")); return false; }
+            }, (live) => { if (resRef.current === cur) patch({ live }); });
+            for (const status of initialStatus.values()) cur.live.receive(status);
+            initialStatus.clear();
+            cur.live.ui(voiceUiContext(cur.topicId, uiRef.current));
+            if (resRef.current !== cur) return;
+          }
+          if (cur.rtc) cur.rtc.activate(startCamera);
+          else if (startCamera) patch({ video: videoUnavailable() });
+        }
+        patch((p) => ({ ...p, state: cur.playing ? "speaking" : state, startedAt: p.startedAt ?? (cur.ready ? Date.now() : undefined) }));
+      };
+      if (session.transport === "webrtc") {
+        if (!webrtc) throw new Error(t("通话连接方式无效", "Invalid call transport"));
+        // Direct tracks bypass the PCM callback, including while the microphone is muted.
+        cur.guard = valid;
+        cur.guardTimer = setInterval(valid, 250);
+        const rtc = cur.rtc = new VoiceWebRtc(ws, {
+          valid, opened: updateState, fail: interrupted,
+          ended: () => enhanced ? interrupted(t("实时通话连接中断，请重试", "Live call disconnected. Try again.")) : ended(),
+          video: (video) => {
+            if (resRef.current !== cur || cur.cameraOnConnect) return;
+            cur.live?.video(video);
+            patch({ video });
+          },
+        }, enhanced ? { mode: liveMode, ...(resumeCallId ? { resumeCallId } : {}) } : undefined);
+        ws.onopen = () => { void rtc.offer(stream); };
+      } else {
+        const ctx = cur.ctx!, pb = cur.pb!;
+        const cap = cur.cap = new AudioWorkletNode(ctx, "kulo-voice-capture", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+        const src = cur.src = ctx.createMediaStreamSource(stream);
+        const resampler = new Pcm16Resampler(ctx.sampleRate, session.inputSampleRate);
+        cap.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+          if (!cur.ready || cur.muted || ws.readyState !== WebSocket.OPEN || !(ev.data instanceof Float32Array) || !valid()) return;
+          if (cur.act.observe(ev.data, ctx.sampleRate, performance.now()) && cur.playing) pb.interrupt();
+          const pcm = resampler.push(ev.data);
+          if (!pcm.length) return;
+          if (ws.bufferedAmount > 512 * 1024) return fail(t("通话网络拥堵，请重新连接", "The call network is congested. Reconnect to continue"));
+          sendWs(ws, { type: "audio", data: pcm16Base64(pcm) });
+        };
+        src.connect(cap).connect(ctx.destination);
+      }
       cur.timer = setTimeout(() => { if (!cur.ready && resRef.current === cur) fail(t("通话连接超时，请重试", "The call connection timed out. Try again")); }, 30_000);
       ws.onmessage = (ev) => {
         if (resRef.current !== cur) return;
         try {
           const msg = JSON.parse(String(ev.data)) as VoiceCallEvent;
+          if (cur.rtc) lastHubMessage = performance.now();
           if (msg.type === "state") {
-            if (msg.state === "ended") {
-              release(false);
-              return patch({ state: "ended" });
-            }
-            if (msg.state !== "connecting" && msg.state !== "reconnecting") {
-              if (!cur.ready) sendWs(ws, { type: "mute", muted: cur.muted });
-              cur.ready = true;
-              clearTimeout(cur.timer);
-            }
-            patch((p) => ({ ...p, state: cur.playing ? "speaking" : msg.state, startedAt: p.startedAt ?? (cur.ready ? Date.now() : undefined) }));
-          } else if (msg.type === "audio") { if (!cur.act.isSpeaking(performance.now())) pb.enqueue(msg.data, msg.sampleRate); }
-          else if (msg.type === "interrupted") pb.interrupt();
+            hubState = msg.state;
+            if (hubState === "listening") hubListening = true;
+            updateState();
+          } else if (msg.type === "webrtc.answer") {
+            if (!cur.rtc) return fail(t("通话连接方式无效", "Invalid call transport"));
+            void cur.rtc.answer(msg.sdp);
+          } else if (msg.type === "audio") { if (!cur.act.isSpeaking(performance.now())) cur.pb?.enqueue(msg.data, msg.sampleRate); }
+          else if (msg.type === "interrupted") cur.pb?.interrupt();
           else if (msg.type === "transcript") patch((p) => ({ ...p, captions: mergeVoiceCaption(p.captions, msg) }));
-          else if (msg.type === "error") fail(formatVoiceCallError(new Error(msg.message)));
+          else if (msg.type === "error") {
+            const error = formatVoiceCallError(new Error(msg.message));
+            if (enhanced && (msg.code === "voice_live_disconnected" || msg.code === "voice_upstream_closed")) interrupted(error);
+            else fail(error);
+          }
+          else if (cur.ready) cur.live?.receive(msg);
+          else if (enhanced && (msg.type === "notice" || msg.type === "standby" || msg.type === "usage")) initialStatus.set(msg.type, msg);
         } catch (err) { fail(formatVoiceCallError(err)); }
       };
-      ws.onerror = () => fail(t("通话连接中断，请重试", "The call connection was interrupted. Try again"));
-      ws.onclose = () => { if (resRef.current === cur) fail(t("通话连接已断开", "The call connection was closed")); };
+      ws.onerror = () => interrupted(t("通话连接中断，请重试", "The call connection was interrupted. Try again"));
+      ws.onclose = () => interrupted(t("通话连接已断开", "The call connection was closed"));
     } catch (err) {
       if (op !== meta.current.op) return;
       const needsPerm = isMicrophonePermissionFailure(err);
       if (needsPerm) noteMicrophoneAccess(false);
       fail(formatVoiceCallError(err), needsPerm ? "microphone" : undefined);
     }
-  }, [clientId, beforeStart, fail, release]);
+  }, [clientId, beforeStart, fail, release, canStartVideo, cancelPendingCamera]);
 
+  const start = useCallback((target: VoiceCallTarget, mode: VoiceCallMode = "audio") => dial(target, mode), [dial]);
+  const retry = useCallback(() => {
+    if (call?.state === "ended") return dial(call.target, "audio", true);
+  }, [call, dial]);
+  useEffect(() => { resRef.current?.guard?.(); });
+  const toggleVideo = useCallback((source: VideoSource) => {
+    if (source === "camera" && resRef.current?.cameraOnConnect) return cancelPendingCamera();
+    void resRef.current?.rtc?.toggleVideo(source);
+  }, [cancelPendingCamera]);
   const toggleMute = useCallback(() => {
     const cur = resRef.current;
-    if (!cur) return;
+    if (!cur || (cur.guard && !cur.guard())) return;
     cur.muted = !cur.muted;
     cur.act.reset();
-    setTrackMute(cur.stream, cur.muted);
+    setTrackMute(cur.stream, cur.muted || !cur.ready);
     if (cur.ready) sendWs(cur.ws, { type: "mute", muted: cur.muted });
     patch({ muted: cur.muted });
   }, []);
-  const minimize = useCallback(() => patch({ minimized: true }), []);
+  const minimize = useCallback(() => {
+    cancelPendingCamera();
+    patch({ minimized: true });
+  }, [cancelPendingCamera]);
   const expand = useCallback(() => patch({ minimized: false }), []);
   const toggleCaptions = useCallback(() => patch((p) => ({ ...p, captionsEnabled: !p.captionsEnabled })), []);
   useEffect(() => {
@@ -276,5 +444,5 @@ export function useVoiceCall(clientId: string, beforeStart: () => void) {
       release();
     };
   }, [release]);
-  return { call, active: Boolean(call && call.state !== "ended"), start, hangup, toggleMute, toggleCaptions, minimize, expand };
+  return { call, active: Boolean(call && call.state !== "ended"), canStartVideo, start, retry, hangup, toggleMute, toggleVideo, toggleCaptions, minimize, expand };
 }

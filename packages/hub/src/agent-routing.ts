@@ -3,6 +3,7 @@ import { KuloHttpError } from "./core/errors.js";
 import { cloneJson } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { defaultExternalAgentRolePrompt, defaultExternalAgentWhenToUse } from "./prompts/external-agent.js";
+import { changedWorkerModel, requireWorkerModelDevice, workerClientId, WorkerModelError } from "./worker-model.js";
 
 type Roles = Readonly<Record<string, P.RolePreset>>;
 type Clients = Readonly<Record<string, P.ExternalClientConnection>>;
@@ -119,17 +120,24 @@ export function resolveRoleOrDirectClient(roleId: string | undefined, roles: Rol
  * Returns undefined when nothing matches; throws when the reference is ambiguous.
  */
 export function resolveRequestedAgentId(
-  ref: string | undefined, roles: Roles, clients?: Clients, opts: { envId?: string; lang?: P.KuloLanguage } = {},
+  ref: string | undefined, roles: Roles, clients?: Clients, opts: { envId?: string; lang?: P.KuloLanguage; exactModel?: boolean } = {},
 ): string | undefined {
   const clean = ref?.trim();
   if (!clean) return undefined;
-  if (resolveRoleOrDirectClient(clean, roles, clients, opts.lang)) return clean;
+  if (ownRole(roles, clean) || (!opts.exactModel && resolveRoleOrDirectClient(clean, roles, clients, opts.lang))) return clean;
   const key = canonical(clean), inEnv = (envId: string) => !opts.envId || envId === opts.envId;
   const ext = Object.values(roles).filter((r) => r.external && r.enabled !== false);
   const viaClient = (c: P.ExternalClientConnection) => {
+    if (opts.exactModel) {
+      const bound = Object.values(roles).filter((r) => workerClientId(r) === c.id);
+      if (bound.length > 1) fail("agent_selection_ambiguous", "该客户端绑定了多个角色，请指定具体角色后再选择型号。");
+      return bound[0]?.id ?? P.directExternalClientRoleId(c.id);
+    }
     const bound = ext.filter((r) => r.externalClientId === c.id && r.external!.envId === c.envId && !r.readOnly);
     return bound.length === 1 ? bound[0]!.id : P.directExternalClientRoleId(c.id);
   };
+  const direct = P.parseDirectExternalClientRoleId(clean);
+  if (direct && clients && Object.hasOwn(clients, direct)) return viaClient(clients[direct]!);
   if (clients && Object.hasOwn(clients, clean)) return viaClient(clients[clean]!);
   const pick = (ids: readonly string[]) => {
     const uniq = [...new Set(ids)];
@@ -518,10 +526,7 @@ function resolveIsolatedMainBrainClient(
     (onlineEnvIds === undefined || onlineEnvIds.has(c.envId)),
   );
   if (!candidates.length) return undefined;
-  if (mainBrain.clientId) {
-    const exact = candidates.find((c) => c.id === mainBrain.clientId);
-    if (exact) return exact;
-  }
+  if (mainBrain.clientId) return candidates.find((c) => c.id === mainBrain.clientId);
   return candidates.find((c) => c.envId === "local") ?? candidates.sort((a, b) => (b.verifiedAt ?? 0) - (a.verifiedAt ?? 0))[0];
 }
 
@@ -669,22 +674,40 @@ export function evaluateTicketAgentBlock(
   t: Readonly<P.TicketRecord>, roles: Roles, clients?: Clients, lang?: P.KuloLanguage,
 ): string | undefined {
   if (!t.externalExecution) return undefined;
-  if (!t.agentAssignment && !t.externalExecution) return;
   const role = resolveRoleOrDirectClient(t.role, roles, clients, lang);
   if (!role) return "原任务绑定的 Agent 已被移除，请明确选择其他 Agent 后新建任务。";
   if (t.agentAssignment && t.agentAssignment.agentId !== t.role) return "任务的 Agent 绑定已改变，请重新指派。";
   if (role.enabled === false) return `任务指定的 Agent「${role.label}」已停用，请启用它或明确选择其他 Agent。`;
   if (t.externalExecution) {
-    const old = t.externalExecution, expModel = t.modelOverride?.trim() || role.modelId;
+    const old = t.externalExecution;
     if (
       !role.external || role.external.kind !== old.binding.kind || role.external.envId !== old.binding.envId ||
       role.external.executable !== old.binding.executable || role.external.agentRef !== old.binding.agentRef ||
       JSON.stringify(role.external.acpArgs ?? []) !== JSON.stringify(old.binding.acpArgs ?? []) ||
-      expModel !== old.modelId || role.serviceTier !== old.serviceTier
+      changedWorkerModel(t, role, clients) || role.serviceTier !== old.serviceTier ||
+      (old.modelRequirement && P.isDirectExternalClientRoleId(t.role) && Object.values(roles).some((r) => workerClientId(r) === role.externalClientId))
     ) return `任务指定的 Agent「${role.label}」配置已改变，请核对后重新指派。`;
     if (!role.external.verifiedAt || P.isPersonalExternalAgentKind(role.external.kind)) {
       return `任务指定的 Agent「${role.label}」尚未完成可用性验证，请先在智能体设置页完成验证。`;
     }
   }
   return undefined;
+}
+
+export function assertExactWorkerAccess(
+  t: Readonly<P.TicketRecord>, settings: { roles: Roles; externalClients?: Clients } | undefined,
+  env: P.EnvNodeDescriptor | undefined, requireConfirmation = false,
+) {
+  const e = t.externalExecution;
+  if (e?.modelRequirement === undefined) {
+    if (t.delegation && (!settings?.roles || evaluateTicketAgentBlock(t, settings.roles, settings.externalClients))) {
+      throw new WorkerModelError(409, "worker_binding_changed", "执行客户端或原任务授权已变化，请核对后再继续。");
+    }
+    return;
+  }
+  requireWorkerModelDevice(env, t.envId);
+  if (!settings?.roles || e.binding.envId !== t.envId || evaluateTicketAgentBlock(t, settings.roles, settings.externalClients)
+    || (requireConfirmation && (!e.confirmedModelId || e.confirmedModelId !== e.modelRequirement.modelId))) {
+    throw new WorkerModelError(409, "external_model_changed", "指定型号、账号或客户端验证已改变，请核对原任务后重新派单。");
+  }
 }

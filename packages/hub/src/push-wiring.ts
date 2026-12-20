@@ -1,4 +1,5 @@
 import type { IncomingMessage, Server } from "node:http";
+import type { Harness } from "@earendil-works/pi-durable";
 import type { PushChannelCreateRequest, PushChannelUpdateRequest } from "@kulo/protocol";
 import { ApnsPushRuntime, type ApnsRuntimeOptions, type NativeDispatchSummary, type PushAlertInput } from "./apns-runtime.js";
 import { ApnsRelayStore, type ApnsRelayStoreOptions } from "./apns-store.js";
@@ -11,6 +12,7 @@ import { PushChannelsRuntime, type PushChannelAlert } from "./push-channels-runt
 import { PushChannelStoreError, PushChannelsStore, type PushChannelsStoreOptions } from "./push-channels-runtime.js";
 import { createPushOutboundRequester, validatePushOutboundTarget, type PushOutboundGuardOptions } from "./push-outbound-guard.js";
 import { PushPrivacyTracker } from "./push-privacy.js";
+import { bindTicketPushAuthorization, type BindTicketPush } from "./push-ticket-authorization.js";
 import { RecentDedupeCache } from "./push-vault-store.js";
 
 const TTL = 5 * 60_000;
@@ -20,11 +22,13 @@ type TargetEdit = Extract<PushChannelUpdateRequest, { type: string }>;
 export interface PushConfigUpdate { updatedAt: number; pushRelayEnabled: boolean; directReady: boolean }
 export interface PushCoordinatorOptions {
   apnsRuntime: ApnsPushRuntime; channelsRuntime: PushChannelsRuntime; privacyTracker: PushPrivacyTracker;
+  bindTicketPush?: BindTicketPush;
   subscribe: NonNullable<ApnsRuntimeOptions["subscribe"]>; isHandoverBarrierActive(): boolean;
   broadcastPushConfigUpdated(update: PushConfigUpdate): void; now?: () => number; fallbackSoftTimeoutMs?: number;
 }
 interface PushWiringOptions extends Pick<ApnsRuntimeOptions,
   "stateDir" | "hubId" | "devices" | "getCurrentTicketBoard" | "listTopics" | "getSettings" | "isHandoverBarrierActive"> {
+  harness: Pick<Harness, "commit">;
   connectionManager: ApnsRuntimeOptions["connectionManager"] & ApnsRelayStoreOptions["connectionManager"];
   subscribe: PushCoordinatorOptions["subscribe"]; broadcastPushConfigUpdated: PushCoordinatorOptions["broadcastPushConfigUpdated"];
   broadcastCloudP2pUpdated?: CloudP2pCoordinatorOptions["broadcastCloudP2pUpdated"];
@@ -54,7 +58,7 @@ export class PushCoordinator {
       onNotification: (e) => apns.handleNotification(e, pub),
       onTicketDelta: (d) => {
         for (const t of d.upsert) priv.observeTicket(t);
-        apns.handleTicketDelta(d, pub);
+        apns.handleTicketDelta(d, pub, options.bindTicketPush);
         for (const { id } of d.upsert) if (!priv.isTicketPrivate(id) && apns.hasPrivateTicketProvenance(id)) priv.markTicketPrivate(id);
       },
       onTopics: (topics) => {
@@ -84,6 +88,7 @@ export class PushCoordinator {
   }
 
   async dispatchAlert(a: PushAlertInput): Promise<NativeDispatchSummary> {
+    if (a.authorize && !await a.authorize()) return suppressed("superseded");
     if (this.#closed || this.#opts.isHandoverBarrierActive()) return suppressed("handover");
     const now = this.#now();
     if (now - a.createdAt > TTL) return suppressed("expired");
@@ -171,6 +176,7 @@ export function createPushWiring(o: PushWiringOptions) {
   });
   const coordinator = new PushCoordinator({
     apnsRuntime, channelsRuntime, privacyTracker, subscribe: o.subscribe,
+    bindTicketPush: bindTicketPushAuthorization(o.harness, (s) => o.connectionManager.redact(s)),
     isHandoverBarrierActive: o.isHandoverBarrierActive, broadcastPushConfigUpdated: o.broadcastPushConfigUpdated,
   });
   const cloudP2p = new CloudP2pCoordinator({

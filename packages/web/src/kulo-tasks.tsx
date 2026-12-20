@@ -1,7 +1,7 @@
 /** Kulo Task Projections: Center Task Projection, deliverables, subagents, & re-exports. */
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Button, Chip, ProgressBar, Spinner, TextArea } from "@heroui/react";
-import type { ChatReplyReference, ExternalClientConnection, ProviderCatalogItem, SubagentCardView, TicketRecord, TicketWaitOption } from "@kulo/protocol";
+import type { ChatReplyReference, SubagentCardView, TicketCardView, TicketRecord, TicketWaitOption } from "@kulo/protocol";
 import { ConfirmDialog } from "./components/confirm-dialog";
 import { AppModal, StatusAlert } from "./components/ui-primitives";
 import { formatAssetSize } from "./features/chat/asset-preview";
@@ -9,13 +9,15 @@ import { downloadBlob, fetchAuthFile } from "./features/chat/file-actions";
 import { newDeliveryId } from "./features/chat/reliable-outbox";
 import {
   TaskFailureActions, TaskQuotaActions, useTaskClock,
-  type TicketAction, type TicketResumeOverrideAction,
+  type ResumeModelScope, type TicketAction, type TicketResumeOverrideAction,
 } from "./features/tasks/quota-resume-popover";
 import {
   compactTaskPaths, formatExternalContextUsage, formatExternalSessionMode, formatTaskEndedAt, isTicketQuotaPaused,
   isTicketRunHealthStuck, labelFor, taskIsRecovering, taskStatusLabel, taskTimeLabel, ticketHasPendingWorkspaceApply,
 } from "./features/tasks/task-model";
 import { TaskFold, TaskTimeline } from "./features/tasks/task-timeline";
+import { HandoffStage, StagedReview } from "./features/tasks/staged-review";
+import type { TaskReviewView } from "./features/tasks/use-ticket-review";
 import { kuloRest, type TicketDeliverable, type TicketDetailSnapshot } from "./kulo-api";
 import type { PreviewableImage } from "./kulo-composer";
 import { useI18n } from "./kulo-i18n";
@@ -170,6 +172,66 @@ function TaskDeliverables({ ticket: tk, connected: conn }: { ticket: TicketRecor
   );
 }
 
+function TaskResult({ ticket, summary, connected }: { ticket: TicketRecord; summary?: string; connected: boolean }) {
+  const { t } = useI18n();
+  const completed = ticket.status === "ready" || ticket.status === "closed";
+  const reportSummary = ticket.latestReport?.summary ?? ticket.userSummary ?? ticket.goal;
+  const deliv = ticket.latestReport?.deliverable;
+  const detailedFiles = completed && Boolean(deliv && compactTaskPaths(deliv, ticket) !== deliv);
+  const trimmed = deliv?.trim();
+  const result = completed || summary === undefined ? (detailedFiles ? reportSummary : trimmed || reportSummary)
+    : trimmed && trimmed !== summary.trim() && trimmed !== reportSummary.trim() ? deliv : undefined;
+  if (!result) return null;
+  const display = compactTaskPaths(result, ticket);
+  const fullReport = detailedFiles ? deliv : display !== result ? result : undefined;
+  return (
+    <section className="kulo-task-detail-result" aria-labelledby="task-result-heading">
+      <h2 id="task-result-heading" className="kulo-group-title">{completed && (!ticket.handoff || ticket.handoff.stage === "delivered") ? t("交付结果", "Deliverables") : t("执行结果", "Execution result")}</h2>
+      {completed && <TaskDeliverables ticket={ticket} connected={connected} />}
+      <article className="kulo-task-result-content"><KuloMarkdown text={display} /></article>
+      {fullReport && fullReport !== display && (
+        <TaskFold level={3} tCls="kulo-task-detail-trigger" bCls="kulo-task-result-content" trigger={<span>{t("交付说明", "Delivery notes")}</span>}>
+          <KuloMarkdown text={fullReport} />
+        </TaskFold>
+      )}
+    </section>
+  );
+}
+
+export function KuloTaskReview({ view, onClose, onRetry }: { view: TaskReviewView; onClose: () => void; onRetry: () => void }) {
+  const { t } = useI18n();
+  const target = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const id = requestAnimationFrame(() => target.current?.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(id);
+  }, [view.state]);
+  if (view.state === "read") return (
+    <div className="mc-projection-scroll" ref={target} tabIndex={-1} aria-label={t("任务结果", "Task result")}>
+      <div className="kulo-task-detail">
+        <TaskResult ticket={view.ticket} connected />
+      </div>
+    </div>
+  );
+  const text = view.state === "stopped" ? t("该任务已停止", "This task has stopped")
+    : view.state === "unavailable" ? t("访问权限已变更", "Access changed")
+    : view.state === "offline" ? t("连接中枢后可重新核实访问权限。", "Reconnect to the Hub to verify access.")
+    : view.state === "changed" ? t("请重新查看当前结果。", "Open the current result to verify access.")
+    : t("无法加载任务详情", "Could not load task details");
+  return (
+    <div ref={target} tabIndex={-1} className="mx-auto flex w-full max-w-[520px] flex-1 flex-col items-center justify-center gap-3 px-4">
+      {view.state === "loading" ? <Spinner size="lg" aria-label={t("加载任务详情", "Loading task details")} />
+        : view.state === "error" ? <StatusAlert status="danger" className="rounded-2xl p-4" title={text}>{view.message}</StatusAlert>
+        : <p className="text-sm" role="status">{text}</p>}
+      <div className="flex items-center gap-2">
+        <Button variant="ghost" size="sm" onPress={onClose}>{t("返回对话", "Back to chat")}</Button>
+        {(view.state === "error" || view.state === "changed") && (
+          <Button variant="secondary" size="sm" onPress={onRetry}>{view.state === "changed" ? t("查看结果", "View result") : t("重试加载", "Retry")}</Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const WarnSection = ({ label, chip, children }: { label?: string; chip: string; children: ReactNode }) => (
   <section className="flex flex-col gap-3 rounded-2xl border border-warning/40 bg-warning-soft/30 p-4" aria-label={label}>
     <div className="flex items-center gap-2"><Chip size="sm" variant="soft" color="warning"><KuloIcon name="help" filled size={14} /><span>{chip}</span></Chip></div>
@@ -177,13 +239,12 @@ const WarnSection = ({ label, chip, children }: { label?: string; chip: string; 
   </section>
 );
 
-export interface KuloTaskProjectionProps {
+export interface KuloTaskProjectionProps extends ResumeModelScope {
   detail: TicketDetailSnapshot; detailLoading?: boolean; detailError?: string | null; onRetryInspect?: () => void;
   connected?: boolean; canQueueActions?: boolean; pendingAnswer?: { text: string; commandId: string }; pendingStop?: boolean;
   roleLabel: string; onAnswerBlocker: (ticketId: string, answer: string, commandId: string, decisionOptionId?: string) => Promise<void>;
   onStop: (ticketId: string, reason?: string) => Promise<void> | void; onRetry: TicketAction;
-  onResumeOverride?: TicketResumeOverrideAction; providers?: readonly ProviderCatalogItem[];
-  externalClients?: Readonly<Record<string, ExternalClientConnection>>; defaultProvider?: string; defaultModel?: string;
+  onResumeOverride?: TicketResumeOverrideAction;
   onArchiveClose: TicketAction; onDefer: () => void; onOpenOrigin?: () => void; onOpenProject?: () => void;
   projectName?: string; deviceName?: string; onPreviewImage?: (image: PreviewableImage) => void;
   onReply?: (reply: ChatReplyReference) => void;
@@ -227,17 +288,10 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
   const options: readonly TicketWaitOption[] = ticket.waiting?.options ?? [];
   const recovering = taskIsRecovering(ticket);
   const pendingApply = ticketHasPendingWorkspaceApply(ticket);
+  const checking = ticket.handoff?.stage === "verifying" || ticket.handoff?.stage === "stopping";
   const failed = ticket.status === "failed";
-  const deliv = ticket.latestReport?.deliverable;
   const needsAnswer = ticket.status === "blocked" || (ticket.status === "waiting" && ticket.waiting?.reason === "user");
   const completed = ticket.status === "ready" || ticket.status === "closed";
-  const detailedFiles = completed && Boolean(deliv && compactTaskPaths(deliv, ticket) !== deliv);
-  const trimmedDeliv = deliv?.trim();
-  const result = completed
-    ? (detailedFiles ? reportSummary : trimmedDeliv || reportSummary)
-    : trimmedDeliv && trimmedDeliv !== summary.trim() && trimmedDeliv !== reportSummary.trim() ? deliv : undefined;
-  const displayResult = result ? compactTaskPaths(result, ticket) : undefined;
-  const fullReport = detailedFiles ? deliv : displayResult !== result ? result : undefined;
 
   const setOp = (id: string, op?: PendingOp) => setPendingOps((cur) => {
     const next = { ...cur };
@@ -284,6 +338,12 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
 
   const quotaPaused = isTicketQuotaPaused(ticket);
   const runStuck = isTicketRunHealthStuck(ticket);
+  const ext = ticket.externalExecution;
+  // While inspection is loading, the projected ticket is the card itself.
+  const resumeTicket: TicketRecord & Partial<TicketCardView> = ext ? {
+    ...ticket, externalAgentKind: ext.binding.kind, externalClientId: ext.clientId ?? ticket.quotaPause?.externalClientId,
+    requestedModelId: ext.requestedModelId ?? ext.modelRequirement?.modelId, externalModelId: ext.confirmedModelId,
+  } : ticket;
   const endedInfo = formatTaskEndedAt(ticket, now);
   const metrics = [
     [t("任务编号", "Task ID"), ticket.id], [t("执行角色", "Execution role"), roleLabel],
@@ -307,13 +367,14 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
     <div className="mc-projection-scroll" data-kulo-navigation-key={`task:${ticket.id}`} data-kulo-navigation="content">
       <div className="kulo-task-detail">
         <section className="kulo-task-overview" aria-label={t("任务概况", "Task overview")}>
+          <HandoffStage ticket={ticket} deviceName={p.deviceName} />
           <dl className="kulo-task-detail-metrics">{metrics.map(([l, v]) => <div key={l}><dt className="sr-only">{l}</dt><dd>{v}</dd></div>)}</dl>
           <div className="kulo-task-detail-controls">
             <div className="kulo-task-detail-links">
               {p.onOpenOrigin && <Button size="sm" variant="ghost" onPress={p.onOpenOrigin}><KuloIcon name="forum" size={15} />{t("原会话", "Original conversation")}</Button>}
               {p.onOpenProject && <Button size="sm" variant="ghost" onPress={p.onOpenProject}><KuloIcon name="folder" size={15} /><span className="truncate">{p.projectName || t("目标项目", "Target project")}</span></Button>}
             </div>
-            {failed ? (
+            {failed && !checking ? (
               <TaskFailureActions
                 key={ticket.id} ticket={ticket} connected={connected} canQueueActions={canQueueActions} onIgnore={p.onArchiveClose}
                 onRetry={async (id) => {
@@ -331,7 +392,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
                     {pendingCtrl === "stop" && !stopOptId && <Spinner size="sm" color="current" />}{t("停止任务", "Stop task")}
                   </Button>
                 )}
-                {ticket.status === "blocked" && (
+                {ticket.status === "blocked" && !checking && (
                   <Button
                     size="sm" variant="secondary" aria-label={labelFor("重试任务：", "Retry task: ", ticket.title)}
                     isDisabled={disabled} isPending={pendingCtrl === "retry"} onPress={() => void runControl("retry", p.onRetry)}
@@ -363,11 +424,13 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
             <p className="text-sm text-foreground">
               {quotaPaused
                 ? (ticket.quotaPause?.errorMessage ?? ticket.waiting?.detail ?? t("当前模型额度已耗尽，任务已暂停并保留既有改动。", "Model quota exhausted. Progress and staged changes are preserved."))
-                : (ticket.runHealthStuck?.reason ?? t("检测到任务连续重复或停滞，可切换更强模型继续。", "Repeated loop or stall detected. Switch to a stronger model to continue."))}
+                : (ticket.runHealthStuck?.reason ?? (resumeTicket.requestedModelId
+                  ? t("任务持续重复或停滞，请重试。", "The task stalled or repeated steps. Try again.")
+                  : t("检测到任务连续重复或停滞，可切换更强模型继续。", "Repeated loop or stall detected. Switch to a stronger model to continue.")))}
             </p>
             <TaskQuotaActions
-              ticket={{ ...ticket, externalAgentKind: ticket.externalExecution?.binding.kind, externalClientId: ticket.quotaPause?.externalClientId, externalModelId: ticket.externalExecution?.modelId }}
-              providers={p.providers} externalClients={p.externalClients} defaultProvider={p.defaultProvider} defaultModel={p.defaultModel}
+              ticket={resumeTicket}
+              providers={p.providers} externalClients={p.externalClients} envs={p.envs} defaultProvider={p.defaultProvider} defaultModel={p.defaultModel}
               canQueueActions={!disabled} onResumeOverride={p.onResumeOverride} onStop={quotaPaused ? (id) => runControl("stop", (tid) => p.onStop(tid)) : undefined}
             />
           </WarnSection>
@@ -381,7 +444,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
                 {recovering ? t("正在尝试其他方案", "Trying another approach") : failed ? t("失败原因", "Failure reason") : (ticket.status === "waiting" || ticket.status === "stopped") ? taskStatusLabel(ticket) : t("最新进展", "Latest progress")}
               </h2>
             </div>
-            <p className="kulo-task-detail-summary">{summary}</p>
+            <div className="kulo-task-detail-summary"><KuloMarkdown text={summary} /></div>
             {(ticket.status === "running" || ticket.status === "pausing" || recovering) && (
               <ProgressBar aria-label={recovering ? t("正在恢复任务", "Recovering task") : t("任务执行中", "Task running")} isIndeterminate size="sm" className="w-full">
                 <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
@@ -390,7 +453,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
           </section>
         )}
 
-        {needsAnswer && (
+        {needsAnswer && !checking && (
           <WarnSection chip={t("问题待确认", "Needs your decision")}>
             <blockquote className="text-sm font-medium text-foreground">{question}</blockquote>
             {ui.submitted ? (
@@ -448,18 +511,11 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
           </WarnSection>
         )}
 
-        {result && (
-          <section className="kulo-task-detail-result" aria-labelledby="task-result-heading">
-            <h2 id="task-result-heading" className="kulo-group-title">{completed ? t("交付结果", "Deliverables") : t("执行结果", "Execution result")}</h2>
-            {completed && <TaskDeliverables ticket={ticket} connected={connected} />}
-            <article className="kulo-task-result-content"><KuloMarkdown text={displayResult!} /></article>
-            {fullReport && fullReport !== displayResult && (
-              <TaskFold level={3} tCls="kulo-task-detail-trigger" bCls="kulo-task-result-content" trigger={<span>{t("交付说明", "Delivery notes")}</span>}>
-                <KuloMarkdown text={fullReport} />
-              </TaskFold>
-            )}
-          </section>
+        {pendingApply && connected && !detailLoading && !detailError && ticket.status === "ready" && !checking && (
+          <StagedReview key={ticket.id + ":" + ticket.runEpoch + ":" + ticket.updatedAt} ticket={ticket}
+            project={p.projectName ?? ticket.workspaceDir} device={p.deviceName ?? ticket.envId} blocked={disabled} refresh={p.onRetryInspect} />
         )}
+        <TaskResult ticket={ticket} summary={summary} connected={connected} />
 
         <TaskSubagents subagents={detail.subagents} />
         <TaskFold level={2} cls="kulo-task-detail-disclosure" tCls="kulo-task-detail-trigger" bCls="kulo-task-detail-info" trigger={<span>{t("任务信息", "Task information")}</span>}>

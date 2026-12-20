@@ -8,7 +8,7 @@ import { translate as t, useI18n } from "../../kulo-i18n";
 import { useDirtyEffect, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { memoryEvents, requestMemoryConnectionFocus } from "./memory-service-models";
 import { MemoryServicePanel } from "./memory-service-panel";
-import { RecentWorkPanel, RelationshipUpdateControls, usePersonalityControls } from "./personality-controls";
+import { RecentWorkPanel, usePersonalityControls } from "./personality-controls";
 import { recentWorkUpdateKey, type RecentWorkSource } from "./recent-work-updates";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import { SettingsList } from "./settings-layout";
@@ -20,9 +20,9 @@ type ChildKey = "identity" | "relationship" | "memory";
 const conflictMsg = () => t("显示名称已被其他会话更新，本地修改已保留。", "The display name changed in another window. Your draft is preserved.");
 
 export function IdentityModule({
-  settings, onSettingsUpdated, onDirtyChange, entryIntent, onIntentHandled, topicId, recentWorkSource, connected = true,
+  profileOnly, settings, onSettingsUpdated, onDirtyChange, entryIntent, onIntentHandled, topicId, recentWorkSource, connected = true,
 }: {
-  settings: KuloSettingsView; onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
+  profileOnly?: boolean; settings: KuloSettingsView; onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
   entryIntent?: SettingsAssistantEntryIntent | null; onIntentHandled?: (id: string) => void;
   topicId?: string; recentWorkSource?: RecentWorkSource; connected?: boolean;
 }) {
@@ -36,10 +36,10 @@ export function IdentityModule({
     [recentActive, topicId, recentWorkSource?.tickets, recentWorkSource?.topics, recentWorkSource?.projects],
   );
   const p = usePersonalityControls(topicId, recentActive, recentKey);
-  useEffect(() => memoryEvents.on("focus", () => setView("memory")), []);
+  useEffect(() => profileOnly ? undefined : memoryEvents.on("focus", () => setView("memory")), [profileOnly]);
   useEffect(() => {
     if (entryIntent?.module !== "identity") return;
-    if (entryIntent.intent === "configure-memory") {
+    if (entryIntent.intent === "configure-memory" && !profileOnly) {
       setView("memory");
       requestMemoryConnectionFocus();
     } else if (entryIntent.intent === "edit-identity") setView("identity");
@@ -66,7 +66,7 @@ export function IdentityModule({
   }, []);
   const tabBusy = Object.values(flags.b).some(Boolean);
   useSettingsPending(p.saving || pres.busy);
-  useDirtyEffect(pres.dirty || Object.values(flags.d).some(Boolean) || p.dirty, onDirtyChange);
+  useDirtyEffect(pres.dirty || Object.values(flags.d).some(Boolean), onDirtyChange);
 
   const savePres = async (retry = false) => {
     const cur = presRef.current;
@@ -150,7 +150,6 @@ export function IdentityModule({
     )],
     ["relationship", t("协作关系", "Collaboration"), (
       <div className="kulo-settings-form gap-7">
-        <RelationshipUpdateControls controls={p} />
         <IdentityDocumentEditor
           directoryRevision={idBlock.directoryRevision} file="relationship.md" directSave onSaved={onSaved}
           refreshKey={p.snapshot?.relationshipStatus.lastUpdatedAt ?? undefined}
@@ -166,16 +165,17 @@ export function IdentityModule({
     )],
     ["recent", t("近期工作", "Recent work"), <RecentWorkPanel controls={p} />],
   ];
+  const visible = panels.filter(([id]) => !profileOnly || id !== "memory");
   return (
     <Tabs selectedKey={view} onSelectionChange={(k) => setView(String(k) as View)} className="kulo-settings-form kulo-identity-tabs gap-7">
       <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0" inert={tabBusy || undefined} aria-busy={tabBusy || undefined}>
         <Tabs.List aria-label={t("记忆视图", "Memory views")} className="w-max">
-          {panels.map(([id, label]) => (
+          {visible.map(([id, label]) => (
             <Tabs.Tab key={id} id={id} className="w-auto shrink-0 whitespace-nowrap px-1.5 text-sm sm:px-3">{label}<Tabs.Indicator /></Tabs.Tab>
           ))}
         </Tabs.List>
       </Tabs.ListContainer>
-      {panels.map(([id, , content]) => <Tabs.Panel key={id} id={id} shouldForceMount className="min-h-0 flex-1 data-[inert=true]:hidden">{content}</Tabs.Panel>)}
+      {visible.map(([id, , content]) => <Tabs.Panel key={id} id={id} shouldForceMount className="min-h-0 flex-1 data-[inert=true]:hidden">{content}</Tabs.Panel>)}
     </Tabs>
   );
 }

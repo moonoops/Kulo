@@ -5,6 +5,7 @@ import {
   type KuloSettingsView, type RolePreset,
 } from "@kulo/protocol";
 import { translate as t } from "../../kulo-i18n";
+import { distinctLabels } from "./option-labels";
 
 export type RoleMutation =
   | { kind: "enabled"; id: string; enabled: boolean }
@@ -52,7 +53,10 @@ export const externalClientStatusLabel = (
 export const formatExternalClientTarget = (
   client: Pick<ExternalClientConnection, "kind" | "label" | "agentRef" | "envId">,
   envs?: readonly EnvNodeDescriptor[],
-): string => `${externalClientDisplayName(client)} @ ${envs?.find((e) => e.id === client.envId)?.name ?? client.envId}`;
+): string => `${externalClientDisplayName(client)} @ ${envs?.find((e) => e.id === client.envId)?.name.trim() || client.envId}`;
+
+export const externalClientTargets = (clients: readonly ExternalClientConnection[], envs: readonly EnvNodeDescriptor[]) =>
+  distinctLabels(clients, (client) => formatExternalClientTarget(client, envs), (client) => client.id);
 
 export function switchRoleEngine(role: RolePreset, client: ExternalClientConnection | undefined): RolePreset {
   const { provider: _p, escalationModel: _e, ...rest } = role;

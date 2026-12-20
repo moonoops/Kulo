@@ -146,6 +146,7 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
     privateResult: true,
     classify: ({ action }) =>
       action === "recall" ? ar("read", "memory_recall") : action === "history_search" ? ar("read", "kulo_history_search")
+        : action === "history_read" ? ar("read", "kulo_history_read")
         : action === "retain" ? ar("write", "memory_retain") : action === "forget" ? ar("write", "memory_forget") : ar("other", "memory_access"),
   },
   kulo_tasks: {
@@ -514,6 +515,7 @@ interface CommonParts {
   contentExt: Extension; skillExt: Extension; runHealthExt: Extension; mediaExt: Extension; voiceExt: Extension; contextCompactionExt: Extension;
 }
 export interface OrchestratorExtensionParts extends CommonParts {
+  handoverExt?: Extension;
   toolOverflowExt: Extension; orchestratorExt: Extension; orchestratorGuardExt: Extension; projectExt: Extension;
   orchestratorTailExt: Extension; builtinMemoryRecallExt?: Extension; healthOrchestratorExts: readonly Extension[];
   memoryServiceExt: Extension; memorySetupExt: Extension; historyExt: Extension; assistantToolsExt: Extension;
@@ -521,7 +523,7 @@ export interface OrchestratorExtensionParts extends CommonParts {
 }
 
 export const composeOrchestratorExtensions = (p: OrchestratorExtensionParts, opts: { isRoot: boolean }): Extension[] => [
-  p.redactionExt, p.toolOverflowExt, p.orchestratorExt, p.codingToolsExt, p.orchestratorGuardExt,
+  ...(p.handoverExt ? [p.handoverExt] : []), p.redactionExt, p.toolOverflowExt, p.orchestratorExt, p.codingToolsExt, p.orchestratorGuardExt,
   p.computerUseExt, p.toolSearchExt, p.contentExt, p.projectExt, p.skillExt, p.orchestratorTailExt,
   ...(p.builtinMemoryRecallExt ? [p.builtinMemoryRecallExt] : []), ...p.healthOrchestratorExts,
   p.runHealthExt, p.mediaExt, p.voiceExt, ...(opts.isRoot ? [p.memoryServiceExt] : []),

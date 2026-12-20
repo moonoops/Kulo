@@ -65,7 +65,7 @@ describe("KuloComposer voice call and device join actions", () => {
   ];
   const DEF = {
     act: false, cs: "listening" as ActiveVoiceCall["state"], mut: false, rec: false, con: true,
-    ld: false, cfg: true, nm: false, wt: true, tx: "", av: true, bsy: false, att: [] as DraftAttachment[],
+    ld: false, cfg: true, video: false, nm: false, wt: true, tx: "", av: true, bsy: false, att: [] as DraftAttachment[],
   };
   type O = Partial<typeof DEF>;
 
@@ -75,7 +75,7 @@ describe("KuloComposer voice call and device join actions", () => {
       recordingActive: o.rec,
       loading: o.ld,
       snapshot: { call: { enabled: o.cfg, hasCredential: o.cfg } },
-      call: { active: o.act, call: o.act ? { state: o.cs, muted: o.mut } : null },
+      call: { active: o.act, canStartVideo: o.video, call: o.act ? { state: o.cs, muted: o.mut } : null },
     } as voiceCtx.VoiceWorkspace);
     return ssr(
       <KuloComposer
@@ -105,6 +105,10 @@ describe("KuloComposer voice call and device join actions", () => {
     const A = { act: true };
     const cases: C[] = [
       [{}, ['data-composer-action="call"'], [SEND], [[VC, [CTRL], [DIS]], ["语音输入", [], [DIS]]]],
+      [{ video: true }, [], [SEND], [["选择通话方式", [CTRL, 'aria-haspopup="true"'], [DIS]]]],
+      [{ video: true, con: false }, [], [SEND], [["选择通话方式", [DIS], []]]],
+      [{ video: true, ...A }, [], ["选择通话方式"], [[RET, [CTRL], [DIS]]]],
+      [{ video: true, cfg: false }, [], ["选择通话方式"], [["设置语音通话", [], [DIS]]]],
       [{ tx: "草稿" }, ["草稿</textarea>"], [CALL], [["发送", [], [DIS]]]],
       [{ bsy: true, ...A }, [], [SEND, CALL], [["停止生成", [PRI], [DIS]]]],
       [{ tx: "下条", bsy: true, ...A }, ["下条</textarea>"], [CALL], [["停止生成", [CTRL], [DIS]], ["发送", [PRI], [DIS]]]],

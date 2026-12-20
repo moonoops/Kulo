@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { Alert, Button, Chip, Disclosure, Skeleton, toast, Tooltip } from "@heroui/react";
-import { getMessageParts, isLegacyRelayDisplayText, type ChatDisplayItem, type FriendlyErrorDescriptor } from "@kulo/protocol";
+import { previewText, getMessageParts, isLegacyRelayDisplayText, type ChatDisplayItem, type FriendlyErrorDescriptor } from "@kulo/protocol";
 import { useFocusVisible } from "react-aria";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
@@ -113,9 +113,6 @@ export const TURN_SCROLL_PADDING = 24;
 export const isConversationTurn = (item: ChatDisplayItem) => item.role === "user" && !(!item.requestId && isLegacyRelayDisplayText(item.text));
 export const conversationTurnId = (topicId: string, messageId: number) => `kulo-chat-turn-${encodeURIComponent(topicId)}-${messageId}`;
 
-const plainText = (text: string) => text
-  .replace(/```[^\n]*\n?/g, "").replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-  .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/gm, "").replace(/[*_~`]/g, "").replace(/\s+/g, " ").trim();
 const FALLBACK_LABELS: Record<string, readonly [string, string]> = { image: ["图片", "Image"], audio: ["语音", "Voice"], video: ["视频", "Video"], file: ["文件", "File"] };
 const truncate = (s: string, len: number) => (s.length > len ? `${s.slice(0, len).trimEnd()}…` : s);
 
@@ -125,7 +122,7 @@ function messagePreview(item: ChatDisplayItem): string {
     p.type === "markdown" ? [p.text] : p.type === "code" ? [p.code] : p.type === "ui" || p.type === "mcp-app" ? [p.fallbackText]
       : p.type === "device-invitation" ? [t(`邀请设备加入 ${p.hubName}`, `Invite a device to ${p.hubName}`)] : p.caption ? [p.caption] : []
   )).join("\n");
-  if (text.trim()) return plainText(text);
+  if (text.trim()) return previewText(text);
   return parts.flatMap((p) => (FALLBACK_LABELS[p.type] ? [("asset" in p && p.asset?.name) || t(...FALLBACK_LABELS[p.type]!)] : [])).join(" · ");
 }
 

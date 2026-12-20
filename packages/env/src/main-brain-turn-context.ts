@@ -4,14 +4,11 @@ import { prependKuloInstructions } from "./external-agent-validation.js";
 /**
  * Per-turn delivery of Kulo runtime instructions to ACP agents that ignore `systemPrompt`
  * (e.g. `hermes-acp`). Turn 1 carries the full `<kulo_instructions>` block; resumed turns carry only
- * the sections whose content changed (living summary, device topology, …) plus sections pinned with
- * {@link KULO_PINNED_SECTION_MARKER} (safety redlines), so updated context and redlines reach the brain
- * every turn without re-sending ~30 KB. A full re-send happens every {@link FULL_REFRESH_EVERY} resumed
- * turns and whenever the env lost its per-session record, so agent-side compaction cannot erase the
- * standing instructions for long.
+ * the sections whose content changed (or surgical deltas in Three-Plane mode), with fallback full
+ * refresh at {@link FULL_REFRESH_EVERY} turns for telemetry-blind agents.
  */
 export const KULO_PINNED_SECTION_MARKER = "<!-- kulo:pinned -->";
-export const FULL_REFRESH_EVERY = 8;
+export const FULL_REFRESH_EVERY = 40;
 const MAX_SESSIONS = 256;
 
 export interface InstructionSection { key: string; text: string; hash: string; pinned: boolean }
@@ -75,6 +72,47 @@ export class InstructionDeltaTracker {
     const block = `<kulo_instructions_update>\n${body}\n</kulo_instructions_update>`;
     return { text: `${block}\n\n${o.prompt}`, mode: "delta", deliveredBytes: Buffer.byteLength(body), commit: () => store(rec.turnsSinceFull + 1) };
   }
+}
+
+/** Detects explicit ACP compaction / Hermes session-head rotation notifications. */
+export function isAcpCompactionNotification(kind: string, update: Record<string, unknown>, submitted: boolean): boolean {
+  if (kind === "compaction_update" || kind === "compaction_summary_chunk") return true;
+  if (!submitted) return false;
+  const meta = update._meta;
+  const hermes = meta && typeof meta === "object" && !Array.isArray(meta)
+    ? (meta as Record<string, unknown>).hermes
+    : undefined;
+  if (!hermes || typeof hermes !== "object" || Array.isArray(hermes)) return false;
+  const h = hermes as Record<string, unknown>;
+  if (h.compactionSummary === true) return true;
+  if (kind === "session_info_update" && h.sessionProvenance && typeof h.sessionProvenance === "object" && !Array.isArray(h.sessionProvenance)) {
+    const prev = (h.sessionProvenance as Record<string, unknown>).previousSessionId;
+    return typeof prev === "string" && prev.trim().length > 0;
+  }
+  return false;
+}
+
+export interface ThreePlaneTurnPromptOptions {
+  nativeSystemDelivered: boolean;
+  reanchor: boolean;
+  staticPrompt?: string;
+  sessionSeed?: string;
+  contextDelta?: string;
+  prompt: string;
+}
+
+/** Builds the minimal per-turn user prompt payload across Three-Plane delivery channels. */
+export function buildThreePlaneTurnPrompt(opts: ThreePlaneTurnPromptOptions): string {
+  const seed = opts.sessionSeed?.trim();
+  if (opts.reanchor) {
+    if (opts.nativeSystemDelivered) {
+      return seed ? `<kulo_session_context>\n${seed}\n</kulo_session_context>\n\n${opts.prompt}` : opts.prompt;
+    }
+    const combined = [opts.staticPrompt?.trim(), seed].filter(Boolean).join("\n\n");
+    return combined ? prependKuloInstructions(combined, opts.prompt) : opts.prompt;
+  }
+  const delta = opts.contextDelta?.trim();
+  return delta ? `<kulo_context_delta>\n${delta}\n</kulo_context_delta>\n\n${opts.prompt}` : opts.prompt;
 }
 
 /** Process-wide tracker shared by main-brain turns on this env node. */

@@ -31,7 +31,7 @@ export function createDesktopNotifications(opts: {
   isSupported: () => boolean; isWindowFocused: () => boolean; getPreferences?: () => { enabled: boolean; sound: boolean };
   coalesceMs?: number; soundCooldownMs?: number; now?: () => number;
   showNotification: (payload: RenderedDesktopNotificationPayload, onClick: () => void) => void;
-  onFocusWindow: (topicId?: string) => void;
+  onFocusWindow: (topicId?: string, eventId?: string) => void;
 }) {
   const seen = new Set<string>(), pending = new Map<string, ReturnType<typeof setTimeout>>();
   const coalesceMs = opts.coalesceMs ?? 1_200, cooldownMs = opts.soundCooldownMs ?? 3_000, now = opts.now ?? Date.now;
@@ -47,7 +47,7 @@ export function createDesktopNotifications(opts: {
     const ts = now(), wantsSound = prefs.sound || (p.soundOverride === true && (prefs.enabled || p.force === true));
     const silent = !wantsSound || (!p.force && ts - lastSoundAt < cooldownMs);
     if (!silent) lastSoundAt = ts;
-    opts.showNotification({ ...p, silent }, () => opts.onFocusWindow(p.topicId));
+    opts.showNotification({ ...p, silent }, () => opts.onFocusWindow(p.topicId, p.eventId));
     return true;
   };
   return {

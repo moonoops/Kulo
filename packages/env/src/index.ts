@@ -28,7 +28,7 @@ export {
   ExternalAgentService, type ExternalAgentServiceOptions, type MainBrainToolHandler,
 } from "./external-agents.js";
 export {
-  ensureMainBrainIsolationDirs, launchMainBrainAcpTurn, MAIN_BRAIN_SUPPORTED_KINDS,
+  diagnoseHermesModelFailure, ensureMainBrainIsolationDirs, launchMainBrainAcpTurn, MAIN_BRAIN_SUPPORTED_KINDS,
   prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture,
 } from "./main-brain-acp-host.js";
 export {

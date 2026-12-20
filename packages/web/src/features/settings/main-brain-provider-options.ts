@@ -1,17 +1,16 @@
 import {
-  EXTERNAL_CLIENT_KIND_LABELS, FALLBACK_EXTERNAL_EFFORTS, isMainBrainProviderId,
+  canUseExternalChat, EXTERNAL_CLIENT_KIND_LABELS, FALLBACK_EXTERNAL_EFFORTS, isMainBrainProviderId, MAIN_BRAIN_SUPPORTED_KINDS,
   mainBrainProviderId, parseMainBrainProviderId, resolveExternalModelEffortPolicy,
-  type ExternalAgentKind, type ExternalClientConnection, type MainBrainConfig, type MainBrainProviderId,
+  type EnvNodeDescriptor, type ExternalAgentKind, type ExternalClientConnection, type MainBrainConfig, type MainBrainProviderId,
   type ProviderModelItem, type PublicModelGatewayConfig, type ThinkingEffort,
 } from "@kulo/protocol";
 import { translate } from "../../kulo-i18n";
+import { distinctLabels } from "./option-labels";
 import { clampModelEffort, effortLabel, selectedDefaultProvider, type ProviderModelGroup } from "./settings-helpers";
 
 export const MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID: MainBrainProviderId = "acp:antigravity";
 export const MAIN_BRAIN_ANTIGRAVITY_LABEL = "Antigravity";
-export const MAIN_BRAIN_SUPPORTED_KINDS = [
-  "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp",
-] as const satisfies readonly ExternalAgentKind[];
+export { MAIN_BRAIN_SUPPORTED_KINDS };
 const MAIN_BRAIN_KIND_SET = new Set<string>(MAIN_BRAIN_SUPPORTED_KINDS);
 
 type ModelSelectionSnapshot = Pick<
@@ -24,7 +23,7 @@ export interface ActiveMainModelSelection {
 
 const clientsForKind = (kind: ExternalAgentKind, clients?: Readonly<Record<string, ExternalClientConnection>>) =>
   Object.values(clients ?? {})
-    .filter((c) => c.kind === kind)
+    .filter((c) => c.kind === kind && canUseExternalChat(c))
     .sort((a, b) => (a.envId === "local") !== (b.envId === "local")
       ? (a.envId === "local" ? -1 : 1) : a.id.localeCompare(b.id));
 
@@ -42,8 +41,9 @@ function buildMainBrainGroupForKind(
   externalClients?: Readonly<Record<string, ExternalClientConnection>>,
   mainBrain?: MainBrainConfig,
 ): ProviderModelGroup | undefined {
-  const clients = clientsForKind(kind, externalClients);
   const selectedKind = mainBrain ? parseMainBrainProviderId(mainBrain.provider) : undefined;
+  const binding = selectedKind === kind ? mainBrain?.clientId : undefined;
+  const clients = clientsForKind(kind, externalClients).filter((c) => !binding || c.id === binding);
   if (!clients.length && selectedKind !== kind) return undefined;
 
   const byId = new Map<string, { name: string; efforts: Set<string>; caps: Set<string> }>();
@@ -134,17 +134,37 @@ export function resolveActiveMainModelSelection(mv: ModelSelectionSnapshot): Act
   };
 }
 
+function mainBrainSelection(
+  mv: ModelSelectionSnapshot, provider: MainBrainProviderId, models: readonly ProviderModelItem[],
+  externalClients?: Readonly<Record<string, ExternalClientConnection>>,
+  clientId = mv.mainBrain?.provider === provider ? mv.mainBrain.clientId : undefined,
+): { mainBrain: MainBrainConfig } | null {
+  if (!clientId && provider === "acp:codex") {
+    const clients = clientsForKind("codex", externalClients);
+    if (clients.length !== 1) return null;
+    clientId = clients[0]!.id;
+  }
+  const client = clientId ? externalClients?.[clientId] : undefined;
+  if (clientId && (!client || mainBrainProviderId(client.kind) !== provider)) return null;
+  const chosen = pickDefaultMainBrainModel(models, client ? { [client.id]: client } : externalClients, provider);
+  if (!chosen) return null;
+  const thinkingLevel = clampModelEffort(mv.mainBrain?.thinkingLevel ?? mv.thinkingLevel, chosen);
+  return { mainBrain: { provider, modelId: chosen.id, thinkingLevel, ...(clientId ? { clientId } : {}) } };
+}
+
+export function firstChatModelPatch(mv: ModelSelectionSnapshot, client: ExternalClientConnection) {
+  if (!canUseExternalChat(client)) return null;
+  const clients = { [client.id]: client };
+  const group = buildMainBrainGroupForKind(client.kind, clients);
+  return group ? mainBrainSelection(mv, mainBrainProviderId(client.kind), group.models, clients, client.id) : null;
+}
+
 export function buildMainProviderChangePatch(
   mv: ModelSelectionSnapshot, nextProviderId: string, groups: readonly ProviderModelGroup[],
   externalClients?: Readonly<Record<string, ExternalClientConnection>>,
 ): Record<string, unknown> | null {
   const models = groups.find((g) => g.providerId === nextProviderId)?.models ?? [];
-  if (isMainBrainProviderId(nextProviderId)) {
-    const chosen = pickDefaultMainBrainModel(models, externalClients, nextProviderId);
-    return chosen
-      ? { mainBrain: { provider: nextProviderId, modelId: chosen.id, thinkingLevel: clampModelEffort(mv.mainBrain?.thinkingLevel ?? mv.thinkingLevel, chosen) } }
-      : null;
-  }
+  if (isMainBrainProviderId(nextProviderId)) return mainBrainSelection(mv, nextProviderId, models, externalClients);
   if (!nextProviderId) return { mainBrain: null, defaultProvider: "", defaultModel: "" };
   const keep = nextProviderId === selectedDefaultProvider(mv as PublicModelGatewayConfig) && mv.defaultModel
     ? models.find((m) => m.id === mv.defaultModel) : undefined;
@@ -164,8 +184,7 @@ export function buildMainModelChangePatch(
   return active.isMainBrain && isMainBrainProviderId(active.providerId)
     ? {
         mainBrain: {
-          provider: active.providerId, modelId: meta.id, thinkingLevel,
-          ...(mv.mainBrain?.posture ? { posture: mv.mainBrain.posture } : {}),
+          ...mv.mainBrain, provider: active.providerId, modelId: meta.id, thinkingLevel,
         },
       }
     : { defaultProvider: active.providerId, defaultModel: meta.id, thinkingLevel };
@@ -175,3 +194,60 @@ export const buildMainThinkingChangePatch = (mv: ModelSelectionSnapshot, nextEff
   mv.mainBrain && isMainBrainProviderId(mv.mainBrain.provider)
     ? { mainBrain: { ...mv.mainBrain, thinkingLevel: nextEffort } }
     : { thinkingLevel: nextEffort };
+
+/** A picker key identifies one connection. Only canonical provider and client IDs go on the wire. */
+export function chatModelPicker(
+  model: ModelSelectionSnapshot, providers: readonly ProviderModelGroup[],
+  clients?: Readonly<Record<string, ExternalClientConnection>>,
+  envs?: readonly Pick<EnvNodeDescriptor, "id" | "name">[],
+) {
+  const active = resolveActiveMainModelSelection(model);
+  const brain = model.mainBrain;
+  const groups = providers.filter(g => !isMainBrainProviderId(g.providerId));
+  const apps = new Map<string, ExternalClientConnection>();
+  const devices = new Map(envs?.map(e => [e.id, e.name.trim()]));
+  for (const [id, app] of Object.entries(clients ?? {})) {
+    const key = `client:${id}`;
+    if (!id || id !== app.id || !app.envId?.trim() || !Number.isFinite(app.verifiedAt) || (app.verifiedAt ?? 0) <= 0
+        || !canUseExternalChat(app) || groups.some(g => g.providerId === key)) continue;
+    const group = buildMainBrainGroupForKind(app.kind, { [id]: app });
+    if (!group?.models.length) continue;
+    const name = app.kind === "acp" ? app.label?.trim() || app.agentRef?.trim() || group.label : group.label;
+    const device = devices.get(app.envId) || app.envId;
+    groups.push({ ...group, providerId: key, label: `${name} · ${device}` });
+    apps.set(key, app);
+  }
+  const labels = distinctLabels(groups, g => g.label, g => g.providerId);
+  const choices = groups.map(g => ({ ...g, label: labels.get(g.providerId)! }));
+  // Legacy settings sometimes omit the device. An ambiguous model must be
+  // selected explicitly instead of silently routing to the first online app.
+  const matches = brain ? choices.filter(g => {
+    const client = apps.get(g.providerId);
+    return client && mainBrainProviderId(client.kind) === brain.provider &&
+      (brain.clientId ? client.id === brain.clientId : g.models.some(m => m.id === brain.modelId));
+  }) : [];
+  const matched = matches.length === 1 ? matches[0] : undefined;
+  const providerId = brain ? matched?.providerId ?? "" : active.providerId;
+  const selected = choices.find(g => g.providerId === providerId);
+  const missing = !brain || matched ? undefined : matches.length
+    ? translate("请选择设备", "Choose a device") : translate("连接已失效", "Disconnected AI");
+  const bound = brain && matched
+    ? { ...model, mainBrain: { ...brain, clientId: apps.get(matched.providerId)!.id } } : model;
+  return {
+    active, providerId, groups: choices, selected, missing,
+    changeProvider(key: string) {
+      const app = apps.get(key);
+      if (app) return firstChatModelPatch(model, app);
+      if (key && !groups.some(g => g.providerId === key)) return null;
+      return buildMainProviderChangePatch(model, key, groups);
+    },
+    changeModel(id: string) {
+      if (!selected || missing) return null;
+      return buildMainModelChangePatch(bound, id, [{ ...selected, providerId: active.providerId }]);
+    },
+    changeThinking(effort: ThinkingEffort) {
+      if (!selected || missing || !selected.models.some(m => m.id === active.modelId)) return null;
+      return buildMainThinkingChangePatch(bound, effort);
+    },
+  };
+}

@@ -11,9 +11,12 @@ import { assertProjectBinding, KuloProjectsDoc } from "./projects.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
 import * as S from "./state.js";
 import { KuloSettingsDoc } from "./settings.js";
+import { checkWorkerModelInTx } from "./worker-model-runtime.js";
 import { cloneDurable, isTicketClosed, resolveTicketExecMode, resolveWorkerEffectiveModel, sha256Hex, stagedInfoOf, type WorkerModelSelection } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
 import type { TicketReconciler } from "./ticket-reconciler.js";
+import { assertTicketOperationInTx, pendingTicketResult, safeTicketCard, ticketResultReview, ticketReviewScope } from "./ticket-review.js";
+import { workerRelayKey } from "./scheduler-relay.js";
 import { abortTicketConversations } from "./ticket-stop.js";
 import type { ApplyStagedChangesParams } from "./tools-router.js";
 import { isLoopbackBaseUrl, type KuloUsageCaps } from "./usage-caps.js";
@@ -120,9 +123,12 @@ export class TicketQuotaResumeService {
   }
 
   async #replayReceipt(r: Readonly<DR.DeliveryReceipt>, ctx: Context) {
-    const t = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[String(r.ack.ticketId)];
-    if (!t) fail(404, "ticket_not_found", "任务不存在。");
-    return { ticket: this.#card(t), resumed: false };
+    return this.d.harness.commit(async (tx) => {
+      const scope = await ticketReviewScope(tx), t = scope.state.tickets[String(r.ack.ticketId)];
+      if (!t) fail(404, "ticket_not_found", "任务不存在。");
+      const review = ticketResultReview(scope, t);
+      return { ticket: review || pendingTicketResult(t) ? safeTicketCard(t, review) : this.#card(t), resumed: false };
+    }, ctx);
   }
 
   resumeWithOverride(ticketId: string, input: P.TicketResumeOverrideRequest, ctx: Context = BG, principalId = "local") {
@@ -147,7 +153,6 @@ export class TicketQuotaResumeService {
     const t = snap?.tickets[ticketId];
     if (!t) fail(404, "ticket_not_found", "任务不存在。");
     if (isTicketClosed(t)) fail(409, "ticket_stopped", "任务已停止或已关闭，不能恢复。");
-
     const reqP = nonEmpty(input.provider);
     const reqM = nonEmpty(input.modelId);
     const reqT = nonEmpty(input.thinkingLevel) as P.RoleThinkingEffort | undefined;
@@ -155,14 +160,21 @@ export class TicketQuotaResumeService {
     const isQuotaPaused = t.status === "waiting" && t.waiting?.reason === "quota";
     if (!isResumable(t)) {
       const recent = this.#recent.get(ticketId);
-      if (recent && Date.now() - recent.at <= RECENT_RESUME_DEDUP_MS && recent.key === dedupKey && (t.status === "queued" || t.status === "running" || t.wakePending)) {
-        if (intent) {
-          await d.harness.commit((tx) => DR.writeDeliveryReceipt(tx, intent, { ticketId }), ctx);
-        }
-        return { ticket: this.#card(t), resumed: false };
+      if (recent && recent.epoch === t.runEpoch && Date.now() - recent.at <= RECENT_RESUME_DEDUP_MS
+        && recent.key === dedupKey && (t.status === "queued" || t.status === "running" || t.wakePending)) {
+        // The admitted worker may have acquired a run id since the first click. Check the
+        // current epoch and grants atomically. This branch never starts a second run.
+        return d.harness.commit(async (tx) => {
+          const scope = await ticketReviewScope(tx), live = scope.state.tickets[ticketId];
+          if (!live || live.runEpoch !== recent.epoch) fail(409, "ticket_not_resumable", "执行已变化，请重新查看任务。");
+          const review = ticketResultReview(scope, live);
+          if (intent) await DR.writeDeliveryReceipt(tx, intent, { ticketId });
+          return { ticket: review || pendingTicketResult(live) ? safeTicketCard(live, review) : this.#card(live), resumed: false };
+        }, ctx);
       }
       fail(409, "ticket_not_resumable", "当前任务未处于额度暂停或停滞告警状态，不能执行换模型恢复。");
     }
+    await d.harness.commit((tx) => assertTicketOperationInTx(tx, t), ctx);
     await TD.assertTicketProjectAuthorized(d.projects, d.envManager, t, ctx, { checkRevision: true, bindingMsg: "项目位置或授权已变更，请创建新任务。" });
 
     const rolePreset = cfg.roles[t.role];
@@ -171,6 +183,12 @@ export class TicketQuotaResumeService {
     let modelChanged = false;
     if (t.externalExecution) {
       const ext = t.externalExecution;
+      if (ext.modelRequirement) {
+        if (input.modelId !== undefined && input.modelId !== ext.modelRequirement.modelId) {
+          fail(409, "external_model_role_conflict", "恢复任务不能更换已指定的型号，请重新派单。");
+        }
+        await d.harness.commit((tx) => checkWorkerModelInTx(tx, d.envManager, t), ctx);
+      }
       const clientId = P.parseDirectExternalClientRoleId(t.role) ?? nonEmpty(rolePreset?.externalClientId) ?? P.externalClientConnectionId(ext.binding);
       if (reqP && reqP !== clientId && reqP !== ext.binding.kind) {
         fail(409, "cross_engine_resume_denied", "同一任务不支持跨引擎切换；请在当前外部客户端内选择模型，或新建替代任务。");
@@ -233,6 +251,8 @@ export class TicketQuotaResumeService {
       const st = await tx.doc(S.KuloStateDoc), live = st.tickets[ticketId];
       if (!live) fail(404, "ticket_not_found", "任务不存在。");
       if (isTicketClosed(live)) fail(409, "ticket_stopped", "任务已停止或已关闭，不能恢复。");
+      await assertTicketOperationInTx(tx, t);
+      await checkWorkerModelInTx(tx, d.envManager, live);
       if (live.projectId) {
         const proj = assertProjectBinding(await tx.doc(KuloProjectsDoc), live.projectId);
         if (!TD.matchesTicketProjectBinding(proj, live)) {
@@ -304,7 +324,7 @@ function filterStagedDiff(prev: P.StagedWorkspaceDiffSummary, appliedSet: Readon
   const emptyDirsAdded = keep(prev.emptyDirsAdded);
   const emptyDirsDeleted = keep(prev.emptyDirsDeleted);
   return {
-    ...prev, added, modified, deleted, emptyDirsAdded, emptyDirsDeleted,
+    ...prev, digest: undefined, added, modified, deleted, emptyDirsAdded, emptyDirsDeleted,
     hasChanges: added.length + modified.length + deleted.length + (emptyDirsAdded?.length ?? 0) + (emptyDirsDeleted?.length ?? 0) > 0,
     modeChanged: keep(prev.modeChanged), sensitivePaths: keep(prev.sensitivePaths), autoExecPaths: keep(prev.autoExecPaths),
     conflictFiles: drop(prev.conflictFiles),
@@ -336,7 +356,7 @@ export class TicketStagedApplyService {
     }
     const r = redactCredentialData(await this.d.envManager.inspectStagedWorkspaceDiff(t.envId, t.id), this.#redact);
     return compact({
-      hasChanges: r.hasChanges, added: r.added, modified: r.modified, deleted: r.deleted,
+      digest: r.digest, hasChanges: r.hasChanges, added: r.added, modified: r.modified, deleted: r.deleted,
       emptyDirsAdded: r.emptyDirsAdded?.length ? r.emptyDirsAdded : undefined, emptyDirsDeleted: r.emptyDirsDeleted?.length ? r.emptyDirsDeleted : undefined,
       modeChanged: r.modeChanged?.length ? r.modeChanged : undefined, sensitivePaths: r.sensitivePaths?.length ? r.sensitivePaths : undefined,
       autoExecPaths: r.autoExecPaths?.length ? r.autoExecPaths : undefined, conflictFiles: r.conflictFiles,
@@ -368,32 +388,27 @@ export class TicketStagedApplyService {
     const st = await d.harness.snapshot(S.KuloStateDoc, ctx);
     const t = st?.tickets[params.ticketId];
     const info = t ? stagedInfoOf(t) : { active: false as const };
-    if (!t || !info.kind || info.appliedAt) return this.applyStagedChanges(params, ctx);
-    if (params.askUser !== true) {
-      const applied = await this.applyStagedChanges(params, ctx);
-      for (const item of await d.actionConfirmations.listPendingForConversation(source.conversationId, ctx)) {
-        if (item.payload.kind === "staged_apply" && item.payload.ticketId === t.id) {
-          await d.actionConfirmations.resolveProgrammatically(item.id, { status: "approved", selectedChoiceId: "confirm", resultSummary: "已通过对话合并", markExecuted: true }, ctx);
-        }
-      }
-      const reviewers = Object.values(st?.tickets ?? {}).filter((o) => o.reviewTicketId === t.id && S.isTicketUnfinished(o)).map((o) => o.id);
-      return reviewers.length ? { ...applied, activeReviewers: reviewers, note: `合并已完成；请注意独立评审任务 ${reviewers.join(", ")} 仍在基于合并前快照继续复核。` } : applied;
-    }
-    let stagedDiff = info.diff;
-    if (!stagedDiff && !S.isTicketUnfinished(t) && !isTicketClosed(t)) {
-      try {
-        stagedDiff = await this.inspectStagedDiff(t.id, undefined, ctx);
-      } catch { /* ignore */ }
+    if (!t || !info.kind) fail(409, "staged_unavailable", "该任务没有可供应用的隔离副本。");
+    if (info.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
+    await d.harness.commit((tx) => assertTicketOperationInTx(tx, t, source.conversationId), ctx);
+    // Only the user's explicit confirmation can apply a staged copy. A second
+    // model call without askUser must not bypass the pending decision.
+    if (P.isEffectiveExternalReadOnly(t)) fail(403, "staged_read_only", "只读任务不能应用暂存变更。");
+    if (S.isTicketUnfinished(t) || isTicketClosed(t) || t.cleanupPending) fail(409, "staged_unavailable", "当前任务尚不能应用暂存变更。");
+    const stagedDiff = info.diff?.digest ? info.diff : await this.inspectStagedDiff(t.id, undefined, ctx);
+    const expectedDigest = stagedDiff.digest;
+    if (!expectedDigest || !/^[a-f0-9]{64}$/.test(expectedDigest)) {
+      fail(409, "staged_digest_unavailable", "执行设备尚不支持核对暂存内容，请升级后重新确认。");
     }
     const sel = params.paths?.length ? new Set(params.paths) : undefined;
     const sensitivePaths = (stagedDiff?.sensitivePaths ?? []).filter((e) => !sel || sel.has(e));
     const conflictFiles = (stagedDiff?.conflictFiles ?? []).filter((e) => !sel || sel.has(e));
     const fingerprint = stagedApplyFingerprint({
-      ticketId: t.id, runEpoch: t.runEpoch, paths: params.paths, allowConflicts: Boolean(params.allowConflicts), sensitivePaths, conflictFiles,
+      ticketId: t.id, runEpoch: t.runEpoch, expectedDigest, paths: params.paths, allowConflicts: Boolean(params.allowConflicts), sensitivePaths, conflictFiles,
     });
     const existing = await d.actionConfirmations.lookup(source.conversationId, "staged_apply", fingerprint, ctx);
     if (existing?.status === "approved") {
-      const applied = await this.applyStagedChanges(params, ctx);
+      const applied = await this.applyStagedChanges({ ...params, expectedRunEpoch: t.runEpoch, expectedDigest }, ctx);
       await d.actionConfirmations.markExecuted(existing.id, ctx);
       return applied;
     }
@@ -403,16 +418,16 @@ export class TicketStagedApplyService {
       conversationId: source.conversationId, topicId: topicId || undefined, ticketId: t.id, callId: source.callId,
       kind: "staged_apply" as const, fingerprint, cardInput: built.input, logicalIds: built.logicalIds,
       payload: compact({
-        kind: "staged_apply" as const, ticketId: t.id, runEpoch: t.runEpoch, commandId: params.commandId,
+        kind: "staged_apply" as const, ticketId: t.id, runEpoch: t.runEpoch, expectedDigest, commandId: params.commandId,
         paths: params.paths?.length ? [...params.paths] : undefined, allowConflicts: Boolean(params.allowConflicts), sensitivePaths, conflictFiles,
       }),
     }), ctx);
-    const applyToolName = P.isMainBrainProviderId((await d.harness.snapshot(KuloSettingsDoc, ctx))?.model?.mainBrain?.provider)
+    const applyToolName = P.isMainBrainProviderId((t.relayAssistant ?? (await d.harness.snapshot(KuloSettingsDoc, ctx))?.model)?.mainBrain?.provider)
       ? "kulo_tasks(action='apply')"
       : "kulo_apply_staged_changes";
     return {
       status: "awaiting_user_confirmation", cardId: confirmation.cardId, requestId: confirmation.id, ticketId: t.id, sensitivePaths, conflictFiles,
-      message: `已向用户展示合并确认卡片（含允许/拒绝/手动输入），对话不阻塞；若用户直接在聊天中同意，你可以直接调用 ${applyToolName} 完成合并并自动收口卡片。`,
+      message: `已请用户确认本次暂存变更。请等待确认结果，重复调用 ${applyToolName} 不会代替用户授权。`,
     };
   }
 
@@ -429,15 +444,19 @@ export class TicketStagedApplyService {
     const d = this.d, { t, info } = await this.#loadStaged(ticketId, ctx);
     if (info.appliedAt) fail(409, "staged_already_applied", "该任务的隔离副本变更已经合并回项目目录。");
     if (info.discardedAt) fail(409, "staged_already_discarded", "该任务的隔离副本已被清理或丢弃。");
+    await d.harness.commit((tx) => assertTicketOperationInTx(tx, t), ctx);
     if (!d.envManager.getEnvDescriptor(t.envId)?.online) {
       fail(503, "device_offline", "执行设备离线，暂时无法读取隔离副本差异。");
     }
     if (info.kind === "external") {
       const res = await d.envManager.requestExternalAgent(t.envId, compact({ operation: "diff" as const, taskId: t.id, filePath: filePath?.trim() || undefined }));
       if (res.type !== "diff") throw new Error("客户端未返回有效的差异结果。");
+      await d.harness.commit((tx) => assertTicketOperationInTx(tx, t), ctx);
       return redactCredentialData(res.diff, this.#redact);
     }
-    return redactCredentialData(await d.envManager.inspectStagedWorkspaceDiff(t.envId, t.id, filePath), this.#redact);
+    const diff = await d.envManager.inspectStagedWorkspaceDiff(t.envId, t.id, filePath);
+    await d.harness.commit((tx) => assertTicketOperationInTx(tx, t), ctx);
+    return redactCredentialData(diff, this.#redact);
   }
 
   async applyStagedChanges(params: ApplyStagedChangesParams, ctx: Context = BG): Promise<P.StagedWorkspaceApplyResult> {
@@ -446,6 +465,12 @@ export class TicketStagedApplyService {
     return this.d.delivery.queueTicket(params.ticketId, async () => {
       const d = this.d;
       const { snap, t, info } = await this.#loadStaged(params.ticketId, ctx);
+      if (params.expectedRunEpoch !== undefined && params.expectedRunEpoch !== t.runEpoch) {
+        fail(409, "staged_run_changed", "任务已重新执行，请查看最新差异后再确认。");
+      }
+      if ((params.expectedRunEpoch !== undefined || params.expectedDigest !== undefined) && !/^[a-f0-9]{64}$/.test(params.expectedDigest ?? "")) {
+        fail(409, "staged_digest_invalid", "无法核对暂存内容，请重新查看差异。");
+      }
       if (params.originConversationId !== undefined && TD.originConvIdOf(t) !== params.originConversationId) {
         fail(403, "ticket_scope_denied", "不能跨会话合并其他对话的任务变更。");
       }
@@ -457,7 +482,8 @@ export class TicketStagedApplyService {
         return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
       }
       if (info.discardedAt) fail(409, "staged_already_discarded", "该任务的隔离副本已被清理或丢弃。");
-      if (S.isTicketUnfinished(t)) fail(409, "ticket_still_running", "请等待任务结束当前轮执行后再合并变更。");
+      if (P.isEffectiveExternalReadOnly(t)) fail(403, "staged_read_only", "只读任务不能应用暂存变更。");
+      if (S.isTicketUnfinished(t) || t.cleanupPending) fail(409, "ticket_still_running", "请等待任务结束当前轮执行后再合并变更。");
       if (isTicketClosed(t)) fail(409, "ticket_stopped", "已停止或关闭的任务不能再合并隔离副本。");
       if (!t.projectId) fail(400, "project_required", "隔离副本合并需要绑定的项目。");
       if (!d.envManager.getEnvDescriptor(t.envId)?.online) {
@@ -467,8 +493,15 @@ export class TicketStagedApplyService {
       if (!TD.matchesTicketProjectBinding(proj, t)) {
         fail(409, "project_binding_changed", "项目目录或授权版本已变化，不能将旧副本覆盖到新目录。");
       }
+      if (params.originConversationId !== undefined && params.expectedDigest) {
+        const current = await this.inspectStagedDiff(t.id, undefined, ctx);
+        if (!current.hasChanges || current.digest !== params.expectedDigest) {
+          fail(409, "staged_review_changed", "暂存内容或原项目已变化，请重新查看差异后确认。");
+        }
+      }
+      await d.harness.commit((tx) => assertTicketOperationInTx(tx, t, params.originConversationId), ctx);
       const req = compact({
-        taskId: t.id, projectId: proj.id, directoryId: proj.directoryId, grantRevision: proj.grantRevision,
+        taskId: t.id, projectId: proj.id, directoryId: proj.directoryId, grantRevision: proj.grantRevision, expectedDigest: params.expectedDigest,
         paths: params.paths?.length ? params.paths : undefined, allowConflicts: params.allowConflicts ? true : undefined,
       });
       let applied: P.StagedWorkspaceApplyResult;
@@ -484,6 +517,7 @@ export class TicketStagedApplyService {
       await d.harness.commit(async (tx) => {
         const st = await tx.doc(S.KuloStateDoc), cur = st.tickets[t.id];
         if (!cur) return;
+        await assertTicketOperationInTx(tx, t, params.originConversationId);
         S.recordProcessedCommand(st, cleanCmdId, t.id, "apply_staged");
         const now = Date.now();
         const appliedSet = new Set([...applied.appliedAdded, ...applied.appliedModified, ...applied.appliedDeleted]);
@@ -501,6 +535,9 @@ export class TicketStagedApplyService {
             delete target.obj.stagedDiff;
           } else if (target.obj.stagedDiff) target.obj.stagedDiff = filterStagedDiff(target.obj.stagedDiff, appliedSet);
         }
+        // Merging changes deliberately changes the staged diff in the receipt's fingerprint.
+        // Preserve the original delivery key and pin the authorized post-merge view separately.
+        if (cur.finalRelay?.runEpoch === cur.runEpoch) cur.finalRelay.viewKey = workerRelayKey(cur);
         if (!S.hasPendingWorkspaceApply(cur)) {
           S.releaseProjectWrite(st, cur.id);
           unlocked = true;

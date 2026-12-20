@@ -18,7 +18,7 @@ import { useSettingsPending } from "./settings-save-activity";
 import { actionBtn, bindMapRef, is409, onSubmitForm, statusChip } from "./settings-shared-utils";
 import { useProviderCatalog } from "./use-provider-catalog";
 import {
-  commitRoleMutation, externalClientFlags, findExternalModel, formatExternalClientTarget,
+  commitRoleMutation, externalClientFlags, externalClientTargets, findExternalModel, formatExternalClientTarget,
   rebaseRoleDrafts, roleExternalClientId, switchRoleEngine, type RoleMutation,
 } from "./worker-role-settings";
 
@@ -30,18 +30,18 @@ type CreateState = { open: false } | { open: true; initial: RolePreset; role: Ro
 
 function buildRoleSubtitle(
   role: RolePreset, isExternal: boolean, client: ExternalClientConnection | undefined,
-  envs: readonly EnvNodeDescriptor[], groups: readonly ProviderModelGroup[],
+  target: string | undefined, groups: readonly ProviderModelGroup[],
   mv: KuloSettingsView["blocks"]["model"]["value"], t: (zh: string, en: string) => string,
 ): string {
   if (!isExternal) {
     const prov = role.provider?.trim() || selectedDefaultProvider(mv);
-    const meta = groups.find((g) => g.providerId === prov)?.models.find((m) => m.id === (role.modelId?.trim() || mv.defaultModel));
-    return [role.modelId?.trim() || t("默认模型", "Default model"), effortLabel(role.thinkingLevel, meta)].filter(Boolean).join(" · ");
+    const group = groups.find((g) => g.providerId === prov);
+    const meta = group?.models.find((m) => m.id === (role.modelId?.trim() || mv.defaultModel));
+    return [role.modelId?.trim() && (group?.label || prov), role.modelId?.trim() || t("默认模型", "Default model"), effortLabel(role.thinkingLevel, meta)].filter(Boolean).join(" · ");
   }
   const matched = findExternalModel(client?.models, role.modelId);
   const policy = resolveExternalModelEffortPolicy(matched, client?.kind ?? role.external?.kind, client?.models);
   const tierId = role.serviceTier?.trim(), matchedTier = tierId ? (matched?.serviceTiers?.find((x) => x.id === tierId) ?? tierId) : undefined;
-  const target = client ? formatExternalClientTarget(client, envs) : role.external ? formatExternalClientTarget(role.external, envs) : undefined;
   return [
     target, role.modelId?.trim() || t("客户端默认", "Client default"),
     policy.showSelector ? externalEffortLabel(role.thinkingLevel ?? "auto", t) : "",
@@ -82,6 +82,7 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
   const providerError = catalogError ? formatRedactedError(catalogError, t("读取模型目录失败", "Failed to load model catalog")) : undefined;
   const externalClients = useMemo(() => deriveConnectedExternalClients(roles, settings.externalClients), [roles, settings.externalClients]);
   const externalById = useMemo(() => new Map(externalClients.map((c) => [c.id, c])), [externalClients]);
+  const targets = useMemo(() => externalClientTargets(externalClients, envs), [externalClients, envs]);
   const readyExternalClients = useMemo(() => externalClients.filter((c) => externalClientFlags(c, envs).ready), [externalClients, envs]);
   const providerGroups = useMemo(() => buildProviderModelGroups(modelBlock.value, providers), [modelBlock.value, providers, t]);
 
@@ -233,6 +234,7 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
               {roleEntries.map(([id, role]) => {
                 const enabled = (localizedBase[id] ?? role).enabled !== false, disableOff = enabled && enabledCount <= 1;
                 const cid = roleExternalClientId(role), client = cid ? externalById.get(cid) : undefined;
+                const target = client ? targets.get(client.id) : role.external ? formatExternalClientTarget(role.external, envs) : cid;
                 const isExt = Boolean(client || role.external || role.externalClientId), f = externalClientFlags(client ?? role.external, envs);
                 const badges: Array<[boolean, string, "warning"?]> = [
                   [Boolean(role.readOnly), t("只读", "Read-only")],
@@ -246,7 +248,7 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
                     key={id} open={openRole === id} onOpenChange={(n) => setOpenRole(n ? id : null)}
                     rowRef={bindMapRef({ current: refs.rows }, id)} busy={mut.busy === `enabled:${id}`}
                     avatarId={id} avatarLabel={role.label} title={role.label} titleTip={role.whenToUse}
-                    subtitle={buildRoleSubtitle(role, isExt, client, envs, providerGroups, modelBlock.value, t)}
+                    subtitle={buildRoleSubtitle(role, isExt, client, target, providerGroups, modelBlock.value, t)}
                     badges={badges.filter(([show]) => show).map(([, text, color]) => <span key={text}>{statusChip(text, color, "")}</span>)}
                     controls={
                       <>

@@ -320,7 +320,7 @@ export class HubWatchdog {
       for (const id of [...this.#tr.keys()]) if (st.tickets[id]?.status !== "running") this.untrack(id);
       for (const t of vals(st.tickets)) {
         const ext = t.externalExecution;
-        if (t.status !== "running" || (ext?.pendingPermissions?.length ?? 0) > 0) continue;
+        if (t.status !== "running" || ext?.pendingPermissions?.length || ext?.pendingClarifications?.length) continue;
         if (!ext && this.#tr.get(t.id)?.runEpoch !== t.runEpoch) await this.trackRunning(t.id, t.workerConversationId, t.runEpoch);
         const start = t.startedRunningAt ?? t.updatedAt ?? t.createdAt;
         const idle = max(0, now - max(ext ? (ext.lastActivityAt ?? 0) : (this.#tr.get(t.id)?.lastActivityAt ?? 0), start, t.latestReport?.at ?? 0));

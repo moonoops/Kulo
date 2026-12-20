@@ -10,7 +10,7 @@ import type { KuloConnections } from "./connections.js";
 import type { HubContextGuard } from "./context-compaction.js";
 import { asRecord, compact, isRecord, readNonEmptyString as nonBlank } from "./core/validation.js";
 import { redactCredentialData as redactData } from "./credential-redaction.js";
-import { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-brain-acp-runner.js";
+import { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-brain-delta-sync.js";
 import { containsToolOverflowMarker } from "./orchestrator-tool-overflow.js";
 import { isContextSyncEntry } from "./task-boards.js";
 import { resolveResponseContext } from "./response-context.js";
@@ -26,6 +26,7 @@ import { TurnAbortedEntry, formatTurnAbortedDisplayText } from "./turn-aborted.j
 import { ContentPublicationEntry, KuloUserEntry, UiActionEntry, type KuloUiCards } from "./ui-cards.js";
 import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
 import { VoiceCallSummaryEntry, formatVoiceCallSummaryText } from "./voice-call-summary.js";
+import { voiceBriefFields } from "./voice-brief.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 type Entry = D.EntryRecord;
@@ -39,8 +40,10 @@ type ToolMsg = {
 const DISPATCH: Readonly<Record<string, string>> = { kulo_dispatch: "派发任务", kulo_steer: "推进任务", kulo_stop: "停止任务", kulo_close: "收口任务" };
 const SILENT = kset("kulo_dispatch kulo_steer kulo_stop kulo_close kulo_task_board kulo_status kulo_inspect kulo_expression");
 const SUM_KEYS = "command path file_path target_path query url action summary title".split(" ");
-const ACKS = "[WATCHDOG_OK] [COORDINATOR_OK] [RECOVERY_OK]".split(" ");
 const CONF_TOOLS: Readonly<Record<string, string>> = { host_action: "kulo_host_action_decide", external_permission: "kulo_external_permission", ticket_decision: "kulo_ticket_ask_user" };
+const isApprovalTool = (name: string) => Object.values(CONF_TOOLS).includes(name);
+const isAutomaticInput = (e: Entry) => S.isAutomaticSystemInputEntry(e) ||
+  (S.isLegacyAutonomousUserEntry(e) && !chatReceiptData(e.data).requestId);
 const isStr = (v: unknown): v is string => typeof v === "string";
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 const nonNeg = (v: unknown) => Math.max(0, Math.floor(num(v) ?? 0));
@@ -125,7 +128,7 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
   let srcs: P.WebSource[] = [];
   let sugs: string[] = [];
   let mcps: P.McpAppInlineMeta[] = [];
-  let recov = false;
+  let recov = false, automatic: boolean | undefined;
   const cmds = new Map(es.filter(UiActionEntry.is).map((e) => [String(e.data.commandId), e.data.receipt as unknown as P.UiActionReceipt]));
   const vTurns = new Map<string, P.VoiceCallTranscriptTurn[]>();
   const addSrc = (s: unknown) => { srcs = cleanSrcs([...srcs, ...cleanSrcs(s)]); };
@@ -133,7 +136,8 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
   const cite = (c: P.WebSource[]) => ({ sources: c.length ? c : undefined, searchSuggestions: c.length && sugs.length ? sugs : undefined });
 
   for (const e of es) {
-    if (S.WorkerRecoveryEntry.is(e) || (S.CoordinatorEventEntry.is(e) && e.data.sourceEntryKind === S.WorkerRecoveryEntry.kind)) {
+    if (S.isRecoveryInputBoundary(e)) automatic = isAutomaticInput(e);
+    if (S.WorkerRecoveryEntry.is(e) || (S.CoordinatorEventEntry.is(e) && e.data?.sourceEntryKind === S.WorkerRecoveryEntry.kind)) {
       recov = true;
       continue;
     }
@@ -142,7 +146,7 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
     if (e.kind === "kulo.memory-context" || e.kind === MemoryContextRevocationEntry.kind || isContextSyncEntry(e)) continue;
     if (S.WorkerWatchdogEntry.is(e) || S.MediaRelayEntry.is(e)) continue;
     if (S.CoordinatorEventEntry.is(e)) {
-      if (e.data.sourceEntryKind === S.WorkerRelayEntry.kind) {
+      if (isRecord(e.data) && e.data.sourceEntryKind === S.WorkerRelayEntry.kind) {
         addSrc(e.data.sources);
         if (e.data.searchSuggestions) addSug(e.data.searchSuggestions.filter((v) => isStr(v) && v.length <= 24_000));
       }
@@ -169,9 +173,10 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       const delegatedTicketIds = Array.isArray(d.delegatedTicketIds) ? d.delegatedTicketIds.filter((x): x is string => isStr(x) && x.trim().length > 0) : [];
       const m = callId ? vTurns.get(callId) : undefined;
       const turns = m && m.length > 0 && m.length >= turnCount && m.length <= 32 ? m : undefined;
-      note(formatVoiceCallSummaryText({ durationMs, turnCount, delegatedTicketIds }), {
+      const fields = voiceBriefFields(d, red);
+      note(formatVoiceCallSummaryText({ durationMs, turnCount, delegatedTicketIds, ...fields }), {
         voiceCallId: callId || undefined, createdAt: at ?? num(d.endedAt),
-        voiceSummary: compact({ callId, durationMs, turnCount, delegatedTicketIds, startedAt: num(d.startedAt), endedAt: num(d.endedAt), turns }),
+        voiceSummary: compact({ callId, durationMs, turnCount, delegatedTicketIds, startedAt: num(d.startedAt), endedAt: num(d.endedAt), turns, ...fields }),
       });
     } else if (ContentPublicationEntry.is(e)) {
       const md = e.data.parts.filter((p) => p.type === "markdown").map((p) => p.text).join("\n");
@@ -269,7 +274,7 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
           pend.set(call.id, call);
         }
       }
-      const silent = P.isSilentCoordinatorReplyText(txts.join("\n").trim());
+      const silent = (automatic ?? calls.some((c) => isApprovalTool(c.name))) && P.isSilentCoordinatorReplyText(txts.join("\n"));
       if (silent && !calls.length) continue;
       const text = silent ? "" : P.sanitizeMarkdownTrackingLinks(txts.join("\n"));
       const hasText = text.trim().length > 0;
@@ -321,7 +326,8 @@ export function extractLiveState(v: View, respEs: readonly Entry[] = v.entries):
   }
   const raw = tx.length ? tx.join("") : undefined;
   const trim = raw?.trim() ?? "";
-  const isAck = trim.length >= 2 && ACKS.some((a) => a.startsWith(trim));
+  const automatic = lastIdx >= 0 ? isAutomaticInput(respEs[lastIdx]!) : live?.tools?.some((t) => isApprovalTool(t.name));
+  const isAck = automatic && trim.length >= 2 && P.SILENT_COORDINATOR_REPLY_TOKENS.some((a) => a.startsWith(trim));
   const activeTools = (live?.tools ?? []).filter((t) => t.status !== "done" && !SILENT.has(t.name)).map((t) => compact({
     callId: t.callId, name: t.name, actionMeta: buildLiveToolActionMeta(t.name), outputTail: t.output && !RED_TOOLS.has(t.name) ? t.output.slice(-400) : undefined,
   }));
@@ -332,7 +338,10 @@ export function extractLiveState(v: View, respEs: readonly Entry[] = v.entries):
     streamingText: raw && !isAck ? P.sanitizeMarkdownTrackingLinks(raw) : undefined,
     streamingThinking: th.length ? th.join("") : undefined, activeTools, queuedCount,
     retrying: busy && live?.generation?.retry ? { attempt: live.generation.attempt, at: live.generation.retry.at } : undefined,
-    runFailure: rf ? compact({ taskId: typeof rf.taskId === "number" ? Number(rf.taskId) : undefined, reason: rf.reason, detail: rf.detail }) : undefined,
+    runFailure: rf ? compact({
+      taskId: typeof rf.taskId === "number" ? Number(rf.taskId) : undefined, reason: rf.reason, detail: rf.detail,
+      provider: isRecord(rf) && isStr((rf as Record<string, unknown>).provider) ? String((rf as Record<string, unknown>).provider) : undefined,
+    }) : undefined,
   });
 }
 export interface HubMessageProjectionDeps {

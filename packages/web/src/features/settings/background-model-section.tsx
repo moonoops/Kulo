@@ -1,20 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { Button, Chip, Spinner } from "@heroui/react";
-import { redactSensitiveText, type AmbientLocalEngine, type AssistantBackgroundModelAdvice, type AssistantBackgroundModelStatus } from "@kulo/protocol";
+import {
+  BACKGROUND_DAILY_CALL_LIMIT, redactSensitiveText, type AmbientLocalEngine, type AssistantBackgroundModelAdvice,
+  type AssistantBackgroundModelStatus, type BackgroundCloudChange, type BackgroundTextSource,
+} from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
 import { rest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { formatRedactedError, useWorkspaceSnapshot } from "../../lib/async-hooks";
 import { HelpTip, ModelComboBox, ProviderSelect } from "./model-selection-fields";
 import type { ProviderModelGroup } from "./settings-helpers";
-import { SettingsList, SettingsSection } from "./settings-layout";
+import { SettingsList, SettingsNumberField, SettingsSection } from "./settings-layout";
+import { checkItem, focusLater } from "./settings-shared-utils";
 
 export interface BackgroundModelView {
   backgroundModel: AssistantBackgroundModelStatus; advice?: AssistantBackgroundModelAdvice; localHost?: boolean; canManageHub?: boolean;
 }
 type BackgroundModelConfigBody = {
   mode: "auto" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string; providerId?: string; confirmed?: boolean;
-};
+} | BackgroundCloudChange;
 const BG_PATH = "/api/assistant/background-model";
 export const backgroundModelApi = {
   get: (options?: { includeAdvice?: boolean; signal?: AbortSignal }) =>
@@ -38,6 +42,7 @@ export function BackgroundModelSection({
   const [draftProviderId, setDraftProviderId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pollActive, setPollActive] = useState(false);
+  const cloudTrigger = useRef<HTMLButtonElement>(null);
   const onStatusRef = useRef(onStatusChange);
   onStatusRef.current = onStatusChange;
 
@@ -85,12 +90,13 @@ export function BackgroundModelSection({
       if (!restart) setDraftProviderId(null);
       snap.setSnapshot(next);
       onStatusRef.current?.(next.backgroundModel);
+      if ("action" in payload) focusLater(() => cloudTrigger.current?.focus());
     } catch (cause) {
       const fb = restart
         ? t("启动托管模型失败", "Failed to start managed model")
         : t("保存后台处理模型失败", "Failed to save background processing model");
       setActionError(formatRedactedError(cause, fb));
-      if (restart) void snap.refresh();
+      if (restart || "action" in payload) void snap.refresh();
     } finally { setBusyMode(null); }
   };
 
@@ -104,8 +110,8 @@ export function BackgroundModelSection({
       status={
         <>
           <HelpTip label={t("后台处理模型说明", "About background processing model")} text={t(
-            "用于静默处理实时通知、消息分拣与工作记忆整理，仅在需要判断或执行任务时唤起主智能体。未单独指定时跟随默认模型。",
-            "Silently handles live notifications, message triage, and working-memory extraction, waking the main agent only when judgment or action is needed. Follows the default model unless specified.",
+            "默认只在本机分拣消息。模型不可用时继续按规则检查。选择云端模型后，还需单独授权来源与每日上限。",
+            "Messages are sorted locally by default. Rules still run when the model is unavailable. Cloud processing requires separate approval of sources and a daily limit.",
           )} />
           {((snap.loading && !view) || busy) && <Spinner size="sm" aria-label={t("正在同步后台处理模型", "Syncing background processing model")} />}
         </>
@@ -114,11 +120,11 @@ export function BackgroundModelSection({
       <SettingsList label={t("后台处理模型", "Background processing model")}>
         <ProviderSelect
           ariaLabel={t("后台处理供应商", "Background processing provider")}
-          placeholder={snap.loading && !view ? t("加载中…", "Loading…") : t("跟随默认模型", "Follow default model")}
+          placeholder={snap.loading && !view ? t("加载中…", "Loading…") : t("跟随默认模型（仅本机）", "Follow default model (local only)")}
           value={selectValue} fallbackText={effectiveProv ? unavailableLabel : undefined}
           isDisabled={!connected || !view || loadingProviders || busy}
           options={[
-            { value: AUTO_KEY, label: t("跟随默认模型", "Follow default model") },
+            { value: AUTO_KEY, label: t("跟随默认模型（仅本机）", "Follow default model (local only)") },
             ...(isLocal ? [{ value: LOCAL_MANAGED_KEY, label: managedLabel }] : []),
             ...groups.map((i) => ({ value: i.providerId, label: i.label })),
           ]}
@@ -162,6 +168,11 @@ export function BackgroundModelSection({
             }}
           />
         )}
+        {!isLocal && draftProviderId === null && bg?.mode === "kulo-provider" && bg.cloud && (
+          <CloudAccess key={`${bg.revision}:${bg.cloud.target?.id}`} cloud={bg.cloud} model={bg.modelId}
+            provider={bg.providerId} revision={bg.revision} disabled={!connected || busy || snap.loading}
+            triggerRef={cloudTrigger} save={persistConfig} />
+        )}
       </SettingsList>
       {(actionError || snap.error) && (
         <StatusAlert
@@ -175,7 +186,7 @@ export function BackgroundModelSection({
           {actionError || snap.error}
         </StatusAlert>
       )}
-      {bg?.error && !jobRunning && !restarting && (
+      {bg?.error && !jobRunning && !restarting && (!bg.cloud?.target || bg.cloud.grant) && (
         <StatusAlert
           status="warning"
           action={bg.mode !== "auto" ? (
@@ -189,4 +200,61 @@ export function BackgroundModelSection({
       )}
     </SettingsSection>
   );
+}
+
+function CloudAccess({ cloud, model, provider, revision, disabled, triggerRef, save }: {
+  cloud: NonNullable<AssistantBackgroundModelStatus["cloud"]>; model?: string; provider?: string; revision: number;
+  triggerRef: RefObject<HTMLButtonElement | null>;
+  disabled: boolean; save: (change: BackgroundCloudChange) => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const { target, grant, available, usedToday } = cloud;
+  const [open, setOpen] = useState(false);
+  const [sources, setSources] = useState<BackgroundTextSource[]>([]);
+  const [dailyLimit, setDailyLimit] = useState(10);
+  const label = (source: BackgroundTextSource) => source === "macos-notifications" ? t("macOS 通知", "macOS notifications")
+    : source === "home-assistant" ? t("智能家居告警", "Home Assistant alerts")
+    : t(`飞书 · ${source.slice(5)}`, `Lark · ${source.slice(5)}`);
+  const ready = sources.length > 0 && sources.every((s) => available.includes(s)) && Number.isSafeInteger(dailyLimit)
+    && dailyLimit > 0 && dailyLimit <= BACKGROUND_DAILY_CALL_LIMIT;
+  return <>
+    <div className="kulo-settings-list-row flex-wrap justify-between">
+      <span className="min-w-0 break-words text-sm text-muted">
+        {grant
+          ? t(`${grant.active ? "云端分拣" : "已暂停"} · 今日 ${usedToday}/${grant.dailyLimit} 次`, `${grant.active ? "Cloud triage" : "Paused"} · ${usedToday}/${grant.dailyLimit} today`)
+          : t("仅在本机检查", "Local checks only")}
+      </span>
+      <div className="flex flex-wrap items-center gap-2">
+        {grant && <Button size="sm" variant="secondary" isDisabled={disabled}
+          onPress={() => void save({ action: "revoke_cloud", expectedRevision: revision })}>{t("撤销授权", "Revoke")}</Button>}
+        {target && <Button ref={triggerRef} size="sm" variant="ghost" isDisabled={disabled} aria-expanded={open}
+          onPress={() => setOpen(!open)}>{open ? t("收起", "Collapse") : t("云端授权", "Cloud access")}</Button>}
+      </div>
+    </div>
+    {open && target && <>
+      <div className="kulo-settings-list-row">
+        <div className="min-w-0 break-words text-sm">
+          <p className="break-all">{provider} · {model} · {target.origin}</p>
+          <p className="text-muted">{t("发送所选来源的新消息文字、应用、发件人、时间和提及信息，可能产生费用。图片和跨来源摘要留在本机。", "New message text, app, sender, time and mention details from selected sources may be sent. Charges may apply. Images and cross-source summaries stay local.")}</p>
+          {grant && <p>{t("已授权", "Approved")} · {grant.sources.map(label).join("、")}</p>}
+        </div>
+      </div>
+      {available.length ? <>
+        <div className="kulo-settings-list-row flex-wrap">
+          {available.map((s) => checkItem({
+            key: s, value: s, ariaLabel: label(s), isSelected: sources.includes(s), isDisabled: disabled, children: label(s),
+            onChange: (checked) => setSources((prev) => checked ? [...prev, s] : prev.filter((it) => it !== s)),
+          }))}
+        </div>
+        <SettingsNumberField label={t("每日调用上限（UTC）", "Daily call limit (UTC)")} value={dailyLimit}
+          onChange={setDailyLimit} onCommit={setDailyLimit} minValue={1} maxValue={BACKGROUND_DAILY_CALL_LIMIT} isDisabled={disabled} />
+        <div className="kulo-settings-list-row justify-end">
+          <Button size="sm" variant="primary" isDisabled={!ready || disabled}
+            onPress={() => void save({ action: "authorize_cloud", confirmed: true, expectedRevision: revision, targetId: target.id, sources, dailyLimit })}>
+            {grant ? t("确认替换授权", "Replace access") : t("确认允许云端分拣", "Allow cloud triage")}
+          </Button>
+        </div>
+      </> : <div className="kulo-settings-list-row text-sm text-muted">{t("请先启用通知、飞书或智能家居。", "Enable notifications, Lark or Home Assistant first.")}</div>}
+    </>}
+  </>;
 }

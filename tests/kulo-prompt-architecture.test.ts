@@ -396,10 +396,15 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
         root: top("root", 1, { master: true }), "t-a": top("t-a", 10), "t-b": top("t-b", 11),
         "t-p1": top("t-p1", 20, { projectId: "p1" }), "t-del": top("t-del", 30, { projectId: "p-del" }),
       },
-      tickets: { "T-A": tk("T-A", "t-a", 10), "T-P1": tk("T-P1", "t-p1", 20, { projectId: "p1" }) },
+      tickets: { "T-A": tk("T-A", "t-a", 10), "T-P1": tk("T-P1", "t-p1", 20, {
+        projectId: "p1", directoryId: "p1", workspaceDir: "/p1", grantRevision: 1,
+      }) },
       slots: { holders: [], max: 3 },
     };
-    const projects = { projects: { p1: proj("p1"), "p-del": proj("p-del", { deletedAt: 99 }) }, cancellations: {} };
+    const projects = {
+      projects: { p1: proj("p1"), "p-del": proj("p-del", { deletedAt: 99 }) }, cancellations: {},
+      bindings: {}, cleanup: {}, needsAuthorization: {}, errors: {},
+    };
     const settings = {
       conversationId: 50, actions: [], turnContext: null, observedRevisions: {},
       conversations: { "50": { view: { topicId: "settings-50", title: "S", createdAt: 1, updatedAt: 1 }, actions: [], turnContext: null, observedRevisions: {} } },
@@ -526,7 +531,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
 
 const [VTX, GW, OD, HOST, DOCS] = ["google-vertex" as const, "kulo-gateway", "official-documentation", "aiplatform.googleapis.com", "https://docs.cloud.google.com"];
 const OFF = `https://${HOST}`;
-const DOC_URL = `${DOCS}/gemini-enterprise-agent-platform/models/model-versions?hl=en`;
+const DOC_URL = `${DOCS}/gemini/platform/models/model-versions?hl=en`;
 const [PROJ, NP] = [{ vertexProject: "kulo-proj", vertexLocation: "global" }, { vertexProject: "123456789012", vertexLocation: "us-central1" }];
 const P_PATH = "/v1/projects/kulo-proj/locations/global";
 const MODEL = "gemini-2.5-pro";

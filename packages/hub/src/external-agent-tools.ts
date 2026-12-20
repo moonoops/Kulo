@@ -166,7 +166,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
     if (!isTicketScopeMatch(snap.ticket, scope)) fail("external_task_scope_expired", "任务已结束或资格改变。");
     return snap;
   };
-  const assertCollab = (s: ExternalAgentToolSnapshot) => { if (!s.role?.allowSubagents || s.role.enabled === false) fail("external_collaboration_disabled", "未开启 Hub 协作。"); };
+  const assertCollab = (s: ExternalAgentToolSnapshot) => { if (s.ticket.delegation?.mode === "standard" || !s.role?.allowSubagents || s.role.enabled === false) fail("external_collaboration_disabled", "未开启 Hub 协作。"); };
   const candidates = async (s: ExternalAgentToolScope, snap: ExternalAgentToolSnapshot) => {
     const ro = isEffectiveExternalReadOnly(snap.ticket);
     return (await host.agents(s)).filter((a) => a.available !== false && (!a.envId || a.envId === snap.ticket.envId) && (!ro || a.readOnly));
@@ -208,7 +208,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
           workspaceDir: t.externalExecution?.stagedCwd ?? t.workspaceDir, workspaceMode: t.externalExecution?.workspaceMode,
           stagedCwd: t.externalExecution?.stagedCwd, scratchNotesDir: t.scratchDir ? `${t.scratchDir}/notes` : undefined,
           readOnly: isEffectiveExternalReadOnly(t), role: snap.role?.label,
-          allowSubagents: Boolean(snap.role?.allowSubagents && snap.role.enabled !== false),
+          allowSubagents: Boolean(snap.ticket.delegation?.mode !== "standard" && snap.role?.allowSubagents && snap.role.enabled !== false),
           hasConnections: Boolean(t.connectionIds?.length), children: Object.values(snap.children).map((c) => c.taskId),
         }));
       }

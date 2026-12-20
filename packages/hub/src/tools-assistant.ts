@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { defineExtension, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, int, opt, str, type Static } from "@earendil-works/pi-schema";
 import {
-  MainCheckinScheduleSpecSchema, type AmbientLocalEngine, type AssistantItemView, type AssistantPendingAction,
+  CheckinSourcesSchema, MainCheckinScheduleSpecSchema, type AmbientLocalEngine, type AssistantItemView, type AssistantPendingAction,
   type AssistantQuietHours, type AssistantWatchRule, type AssistantWorkspaceSnapshot,
   type HomeAssistantAnnounceConfig, type HomeAssistantSentinelConfig, type HomeAssistantSnapshot,
   type LarkConnectorSnapshot, type MainCheckinScheduleSpec, type SparkConnectorSnapshot,
@@ -36,7 +36,7 @@ interface WatchToolHost {
   watchRules?: AssistantWatchRuleHost; redact(t: string): string;
   workspaceSnapshot(): Promise<AssistantWorkspaceSnapshot>;
 }
-type CheckinToolHost = Pick<MainCheckinScheduler, "list" | "create" | "update" | "pause" | "resume" | "delete" | "redact">;
+type CheckinToolHost = Pick<MainCheckinScheduler, "list" | "create" | "update" | "pause" | "resume" | "delete" | "redact" | "adjustNext">;
 interface AssistantToolsHost extends WatchToolHost {
   ledger: AssistantLedger; sparkMail: SparkMailService;
   homeAssistant: HomeAssistantService; larkConnector: LarkConnectorService;
@@ -104,7 +104,7 @@ export function createAssistantWatchTool(get: () => WatchToolHost) {
     parameters: toolObj({
       action: strEnum(["list", "create", "update", "pause", "resume", "delete", "set_quiet_hours"]),
       rule_id: s(), label: s(), mode: e(["once", "continuous"]),
-      apps: sa(), senders: sa(), keywords: sa(), chat_ids: sa(), condition: s(),
+      apps: sa(), senders: sa(), keywords: sa(), chat_ids: sa(), condition: s(), preference_ids: sa(),
       bind_current_topic: b(), expires_in_hours: n("0-2160"),
       quiet_enabled: b(), quiet_start: s("HH:MM"), quiet_end: s("HH:MM"), quiet_timezone: s("IANA"), allow_watch_rules: b(),
     }),
@@ -114,7 +114,7 @@ export function createAssistantWatchTool(get: () => WatchToolHost) {
       const host = get(), wr = host.watchRules;
       if (!wr) return fail("未初始化关注规则服务。");
       const toDraft = (cur?: AssistantWatchRule, topic?: string) => sanitizeWatchRuleInput({
-        label: a.label ?? cur?.label, mode: a.mode ?? cur?.mode, apps: a.apps ?? cur?.apps,
+        label: a.label ?? cur?.label, mode: a.mode ?? cur?.mode, apps: a.apps ?? cur?.apps, preferenceIds: a.preference_ids,
         senders: a.senders ?? cur?.senders, keywords: a.keywords ?? cur?.keywords,
         chatIds: a.chat_ids ?? cur?.chatIds, condition: a.condition ?? cur?.condition,
         targetTopicId: cur ? cur.targetTopicId : topic, expiresInHours: a.expires_in_hours,
@@ -173,8 +173,10 @@ export function createAssistantWatchTool(get: () => WatchToolHost) {
 }
 
 const checkinParams = toolObj({
-  action: strEnum(["list", "create", "update", "pause", "resume", "delete"]),
+  action: strEnum(["list", "create", "update", "pause", "resume", "delete", "skip", "move"]),
+  plan_version: opt(int({ minimum: 1 })), expected_at: opt(int({ minimum: 1 })), next_at: opt(int({ minimum: 1 })),
   checkin_id: s(), domain: e(["health", "general"]), current_topic_only: b(),
+  delivery: e(["always", "lark_changes"]), sources: sa(), preference_ids: sa(),
   title: opt(str({ minLength: 1, maxLength: 120 })), instruction: opt(str({ minLength: 1, maxLength: 1000 })),
   enabled: b(), schedule_kind: e(["daily", "weekly", "interval", "cron"]),
   hour: opt(int({ minimum: 0, maximum: 23 })), minute: opt(int({ minimum: 0, maximum: 59 })),
@@ -195,7 +197,7 @@ const readSchedule = (a: Static<typeof checkinParams>): MainCheckinScheduleSpec 
 export function createMainCheckinTool(get: () => CheckinToolHost) {
   return defineJsonTool({
     name: "kulo_main_checkin",
-    description: "Recurring check-ins. 关键词：定时复盘 健康复盘 定期提醒 主动跟进",
+    description: "Recurring check-ins. Skip/move the next occurrence using plan_version=version, expected_at=nextRunAt, next_at (move only, epoch ms). Set sources (lark, spark, home-assistant, macos-notifications) and preference_ids for required dependencies. Use delivery=always for promised reports, lark_changes only for change-only Lark monitoring. 关键词：定时复盘 健康复盘 定期提醒 主动跟进",
     parameters: checkinParams, deferred: true, replay: "unsafe", outputLimits: LIMITS,
     catchError: redactCatch(get, "定时复盘操作失败。"),
     execute: async (a, api, ctx) => {
@@ -214,19 +216,29 @@ export function createMainCheckinTool(get: () => CheckinToolHost) {
         if (!title || !instruction || !schedule) return fail("需要 title、instruction 和 schedule_kind。");
         return {
           checkin: await host.create({
-            topicId, boundConversationId: Number(api.conversationId), domain: a.domain ?? "health",
+            topicId, boundConversationId: Number(api.conversationId), domain: a.domain ?? (a.delivery || a.sources ? "general" : "health"),
+            ...compact({ delivery: a.delivery, sources: a.sources && CheckinSourcesSchema.parse(a.sources), preferenceIds: a.preference_ids }),
             title: host.redact(title), instruction: host.redact(instruction), schedule, enabled: a.enabled ?? true,
           }),
         };
       }
       const id = req(a.checkin_id, "需要 checkin_id。"), missing = `未找到 '${id}'。`;
+      if (a.action === "skip" || a.action === "move") {
+        if (!a.plan_version || !a.expected_at || (a.action === "move") !== (a.next_at !== undefined)) {
+          return fail("请提交 plan_version、expected_at。只改下次执行时间时需提供 next_at（毫秒）。");
+        }
+        return { checkin: await host.adjustNext(id, {
+          conversationId: Number(api.conversationId), version: a.plan_version, nextRunAt: a.expected_at,
+        }, a.next_at) };
+      }
       if (a.action === "delete") return (await host.delete(id)) ? { deleted: true, checkinId: id } : fail(missing);
       let checkin;
       if (a.action === "update") {
         const patch = compact({
           title: a.title !== undefined ? host.redact(a.title.trim()) : undefined,
           instruction: a.instruction !== undefined ? host.redact(a.instruction.trim()) : undefined,
-          enabled: a.enabled, schedule: readSchedule(a),
+          enabled: a.enabled, schedule: readSchedule(a), delivery: a.delivery, preferenceIds: a.preference_ids,
+          sources: a.sources && CheckinSourcesSchema.parse(a.sources),
         });
         if (!Object.keys(patch).length) return fail("至少需一个更新字段。");
         checkin = await host.update(id, patch);

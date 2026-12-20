@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { Button, Tooltip } from "@heroui/react";
-import { translate as tr, useI18n } from "../../kulo-i18n";
+import { translate as tr } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { requestSystemPermissionHelp } from "../system-permissions/system-permissions";
 import { CallStatusIcon } from "./call-status-icon";
+import { LiveControls, WatchStatus } from "./live-controls";
+import { liveCostLabel } from "./live-tools";
 import type { ActiveVoiceCall } from "./use-voice-call";
 import { isFailedVoiceCall } from "./voice-call-error-banner";
+import { useVoiceWorkspace } from "./voice-context";
+import type { VideoSource } from "./voice-webrtc";
 import "./voice.css";
 
 export const hasSidebarVoiceCall = (call: ActiveVoiceCall | null | undefined): call is ActiveVoiceCall => Boolean(call && !isFailedVoiceCall(call));
@@ -14,17 +18,59 @@ export const voiceCallStatus = (call: Pick<ActiveVoiceCall, "state" | "muted">) 
   STATUS_LABELS[call.state] ? tr(...STATUS_LABELS[call.state]!) : call.muted ? tr("麦克风已静音", "Microphone muted") : tr("通话中", "In call");
 const elapsedLabel = (ms: number) => `${String(Math.floor(Math.max(0, Math.floor(ms / 1000)) / 60)).padStart(2, "0")}:${String(Math.max(0, Math.floor(ms / 1000)) % 60).padStart(2, "0")}`;
 
-const CallButton = (p: { label: string; onPress: () => void; children: ReactNode; variant?: "secondary" | "primary" | "danger"; pressed?: boolean; disabled?: boolean; buttonRef?: Ref<HTMLButtonElement>; className?: string }) => (
+const CallButton = (p: { label: string; onPress: () => void; children: ReactNode; variant?: "secondary" | "primary" | "danger"; pressed?: boolean; disabled?: boolean; pending?: boolean; buttonRef?: Ref<HTMLButtonElement>; className?: string }) => (
   <Tooltip delay={350}>
-    <Button ref={p.buttonRef} isIconOnly isDisabled={p.disabled} variant={p.variant ?? "secondary"} className={`kulo-voice-call-circle ${p.className ?? ""}`} aria-label={p.label} aria-pressed={p.pressed} onPress={p.onPress}>{p.children}</Button>
+    <Button ref={p.buttonRef} isIconOnly isDisabled={p.disabled} isPending={p.pending} variant={p.variant ?? "secondary"} className={`kulo-voice-call-circle ${p.className ?? ""}`} aria-label={p.label} aria-pressed={p.pressed} onPress={p.onPress}>{p.children}</Button>
     <Tooltip.Content>{p.label}</Tooltip.Content>
   </Tooltip>
 );
 
-export function VoiceCallPanel({ call, agentName = "Kulo", onHangup, onToggleMute, onRetry, onOpenChat, retryDisabled = false }: {
+const sharingLabel = (source: VideoSource) => source === "camera" ? tr("正在共享摄像头", "Sharing camera") : tr("正在共享屏幕", "Sharing screen");
+const stopLabel = (source: VideoSource) => source === "camera" ? tr("关闭摄像头", "Turn off camera") : tr("停止共享屏幕", "Stop sharing screen");
+
+function VideoPreview({ source, stream }: { source: VideoSource; stream: MediaStream }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = ref.current;
+    if (!video) return;
+    video.srcObject = stream;
+    return () => { video.srcObject = null; };
+  }, [stream]);
+  return (
+    <video ref={ref} className="kulo-voice-call-preview" autoPlay muted playsInline disablePictureInPicture disableRemotePlayback
+      aria-label={source === "camera" ? tr("摄像头预览", "Camera preview") : tr("共享屏幕预览", "Screen share preview")} />
+  );
+}
+
+export function VoiceShareBanner() {
+  const voice = useVoiceWorkspace();
+  const call = voice?.call.call, source = call?.video?.source;
+  const { active, minimize, expand } = voice?.call ?? {};
+  // The banner replaces the call panel when navigation collapses. Keep a
+  // visible stop action for live shares, but never start a camera out of sight.
+  useEffect(() => {
+    if (!active) return;
+    minimize?.();
+    return expand;
+  }, [active, minimize, expand]);
+  if (!voice || !call || call.state === "ended" || !source) return null;
+  return (
+    <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 px-2 py-1">
+      <span role="status" className="inline-flex min-w-0 items-center gap-2 text-sm">
+        <KuloIcon name={source === "camera" ? "video" : "screen-share"} size={16} />{sharingLabel(source)}
+      </span>
+      <Button size="sm" variant="secondary" className="shrink-0" isDisabled={call.video?.busy}
+        onPress={() => voice.call.toggleVideo(source)}>{stopLabel(source)}</Button>
+      {call.live && call.video?.stream && <WatchStatus live={call.live} stream={call.video.stream} />}
+    </div>
+  );
+}
+
+export function VoiceCallPanel({ call, agentName = "Kulo", onHangup, onToggleMute, onToggleVideo, onRetry, onOpenChat, retryDisabled = false }: {
   call: ActiveVoiceCall | null; agentName?: string; onHangup: () => void; onToggleMute: () => void; onRetry: () => void; onOpenChat?: () => void; retryDisabled?: boolean;
+  onToggleVideo: (source: VideoSource) => void;
 }) {
-  useI18n();
+  const voice = useVoiceWorkspace();
   const [now, setNow] = useState(Date.now);
   const muteRef = useRef<HTMLButtonElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -44,20 +90,30 @@ export function VoiceCallPanel({ call, agentName = "Kulo", onHangup, onToggleMut
   }, [Boolean(call), ended]);
 
   if (!call) return null;
-  const status = STATUS_LABELS[call.state] ? voiceCallStatus(call) : null;
+  const video = ended ? undefined : call.video;
+  const status = video?.pending === "camera"
+    ? call.state === "connecting" ? tr("正在连接视频通话", "Connecting video call") : tr("正在开启摄像头", "Starting camera")
+    : STATUS_LABELS[call.state] ? voiceCallStatus(call) : video?.source ? sharingLabel(video.source)
+    : video?.busy ? tr("正在准备画面", "Preparing video") : null;
+  const error = call.error ?? video?.error;
+  const cost = !ended && liveCostLabel(call.live?.usage);
   const topic = <><CallStatusIcon state={call.state} muted={call.muted} size={16} /><span className="min-w-0 truncate" title={call.target.title}>{call.target.title}</span></>;
 
   return (
-    <section className="kulo-voice-call flex w-full min-w-0 flex-col gap-2 px-3 pb-2 text-foreground" role="region" aria-label={tr(`与${agentName}的通话`, `Call with ${agentName}`)}>
+    <section className="kulo-voice-call flex w-full min-w-0 flex-col gap-2 px-3 pb-2 text-foreground" data-live={!!call.live || undefined} role="region" aria-label={tr(`与${agentName}的通话`, `Call with ${agentName}`)}>
       <div className="flex w-full min-w-0 items-center gap-2">
         {onOpenChat
           ? <Button variant="ghost" className="kulo-voice-call-topic" aria-label={tr(`返回通话话题：${call.target.title}`, `Return to call topic: ${call.target.title}`)} onPress={onOpenChat}>{topic}</Button>
           : <span className="kulo-voice-call-topic" title={call.target.title}>{topic}</span>}
         <span className="flex-none text-xs tabular-nums text-muted" role="timer" aria-label={tr("通话时长", "Call duration")} aria-live="off">{elapsedLabel(call.startedAt === undefined ? 0 : now - call.startedAt)}</span>
       </div>
-      {status && <p className="m-0 max-w-full text-center text-xs text-muted [overflow-wrap:anywhere]" role="status" aria-atomic="true">{status}</p>}
-      {call.error && <p className="scrollbar m-0 max-h-[5.5rem] max-w-full overflow-y-auto text-center text-xs text-danger [overflow-wrap:anywhere]" role="alert">{call.error}</p>}
-      <div className="kulo-voice-call-controls" role="group" aria-label={ended ? tr("通话恢复", "Call recovery") : tr("通话控制", "Call controls")}>
+      {video?.source && video.stream && <VideoPreview source={video.source} stream={video.stream} />}
+      {status && <div className="flex max-w-full flex-wrap items-center justify-center gap-x-2 text-center text-xs text-muted [overflow-wrap:anywhere]">
+        <span role="status" aria-atomic="true">{status}</span>
+        {video?.stream && cost && <span className="tabular-nums">{cost}</span>}
+      </div>}
+      {error && <p className="scrollbar m-0 max-h-[5.5rem] max-w-full overflow-y-auto text-center text-xs text-danger [overflow-wrap:anywhere]" role="alert">{error}</p>}
+      <div className="kulo-voice-call-controls" data-video={video?.camera || video?.screen || undefined} role="group" aria-label={ended ? tr("通话恢复", "Call recovery") : tr("通话控制", "Call controls")}>
         {ended ? (
           <>
             {call.permissionRequired && <CallButton label={tr("检查麦克风权限", "Check microphone permissions")} onPress={() => requestSystemPermissionHelp({ kind: "microphone" })}><KuloIcon name="key" /></CallButton>}
@@ -67,10 +123,22 @@ export function VoiceCallPanel({ call, agentName = "Kulo", onHangup, onToggleMut
         ) : (
           <>
             <CallButton buttonRef={muteRef} className="kulo-voice-call-mute" label={call.muted ? tr("取消静音", "Unmute") : tr("静音麦克风", "Mute microphone")} pressed={call.muted} onPress={onToggleMute}><KuloIcon name={call.muted ? "muted" : "microphone"} size={22} /></CallButton>
+            {(["camera", "screen"] as const).map((source) => {
+              if (!video?.[source]) return null;
+              const active = video.source === source, requesting = video.pending === source;
+              const label = requesting ? (source === "camera" ? tr("取消开启摄像头", "Cancel camera") : tr("取消共享屏幕", "Cancel screen sharing"))
+                : active ? stopLabel(source) : source === "camera" ? tr("开启摄像头", "Turn on camera") : tr("共享屏幕", "Share screen");
+              return (
+                <CallButton key={source} label={label} pressed={active} pending={video.busy && !requesting} onPress={() => onToggleVideo(source)}>
+                  {requesting ? <KuloIcon name="close" /> : active ? <KuloIcon name="stop" fill="currentColor" stroke="none" /> : <KuloIcon name={source === "camera" ? "video" : "screen-share"} />}
+                </CallButton>
+              );
+            })}
             <CallButton label={tr("挂断通话", "Hang up")} variant="danger" onPress={onHangup}><KuloIcon name="hangup" size={22} /></CallButton>
           </>
         )}
       </div>
+      {call.live && !ended && <LiveControls call={call} live={call.live} agentName={agentName} onToggleCaptions={voice?.call.toggleCaptions} />}
     </section>
   );
 }

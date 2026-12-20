@@ -6,6 +6,7 @@ import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import * as P from "@kulo/protocol";
 import * as C from "./config.js";
 import { asRecord, compact, isRecord } from "./core/validation.js";
+import { invalidateClientVerification, sameClientBinding, withoutAccountRef } from "./external-client-evidence.js";
 import { resolveHindsightSharedReadToken, resolveHindsightToken } from "./hindsight.js";
 import { supportsKeylessLocalModel } from "./local-model-endpoint.js";
 import * as PC from "./provider-connections.js";
@@ -477,7 +478,8 @@ export function toPublicSettingsView(doc: Readonly<KuloDurableSettings>, defIdDi
   const { routerApiKey: _r, workerApiKey: _w, sharedReadApiKey: _s, ...pubMem } = mem;
   return compact({
     globalRevision: doc.globalRevision,
-    externalClients: doc.externalClients && Object.keys(doc.externalClients).length ? PC.clonePlain(doc.externalClients) : undefined,
+    externalClients: doc.externalClients && Object.keys(doc.externalClients).length
+      ? Object.fromEntries(Object.entries(PC.clonePlain(doc.externalClients)).map(([id, c]) => [id, withoutAccountRef(c)])) : undefined,
     blocks: {
       presentation: { revision: doc.revisions.presentation, value: { ...doc.presentation } },
       executor: { revision: doc.revisions.executor, value: normalizeExecutorConfig(doc.executor) },
@@ -651,6 +653,13 @@ export function rollbackSettingsToSnapshot(
   if (rolled.trustModeChanged) doc.executionTrustModeRevision = (doc.executionTrustModeRevision ?? 1) + 1;
   doc.roles = PC.clonePlain(snap.previousState.roles);
   doc.externalClients = snap.previousState.externalClients ? PC.clonePlain(snap.previousState.externalClients) : undefined;
+  // Undo may restore configuration, but never a prior account's authority.
+  for (const c of Object.values(doc.externalClients ?? {})) {
+    const current = prevSnapshot.externalClients?.[c.id];
+    if (c.kind !== "codex" || (!c.accountRef && !current?.accountRef)) continue;
+    if (!current || !sameClientBinding(current, c) || current.accountRef !== c.accountRef
+      || c.verifiedAt !== current.verifiedAt || c.version !== current.version) invalidateClientVerification(c, doc.roles);
+  }
   doc.model = normalizeModelConfig(PC.clonePlain(snap.previousState.model));
   const nextDir = snap.previousState.identityDirectory ?? "";
   if (doc.identity.directory !== nextDir) { doc.identity.directory = nextDir; doc.identity.directoryRevision += 1; }

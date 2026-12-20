@@ -81,13 +81,18 @@ export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
   "kulo_connections", "kulo_web", "kulo_present",
 ] as const;
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 3;
+// Rebuild old native sessions for scoped memory and the revised dispatch/check-in tool schemas.
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 6;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 
 export type MainBrainPosture = "isolated_brain" | "federated_os";
 export const mainBrainPostureForKind = (kind: ExternalAgentKind): MainBrainPosture =>
   kind === "hermes" || kind === "openclaw" ? "federated_os" : "isolated_brain";
+
+export const MAIN_BRAIN_SUPPORTED_KINDS = [
+  "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "acp", "codex",
+] as const satisfies readonly ExternalAgentKind[];
 
 export const MAIN_BRAIN_PROVIDER_PREFIX = "acp:" as const;
 export type MainBrainProviderId = `acp:${ExternalAgentKind}`;
@@ -102,16 +107,32 @@ export function parseMainBrainProviderId(value: unknown): typeof SUPPORTED_EXTER
 export const isMainBrainProviderId = (value: unknown): value is MainBrainProviderId =>
   parseMainBrainProviderId(value) !== undefined;
 
-export interface MainBrainSessionBinding { clientId: string; envId: string; sessionId: string; syncedThroughEntryId?: number; toolSurfaceVersion?: number }
+export interface MainBrainInstructionDeliveryState {
+  staticHash: string;
+  bindingHash?: string;
+  identityHash?: string;
+  preferencesHash?: string;
+  turnsSinceBootstrap: number;
+  peakUsedTokens?: number;
+  lastUsedTokens?: number;
+  needsCompactionReanchor?: boolean;
+}
+export interface MainBrainSessionBinding {
+  clientId: string; envId: string; sessionId: string; syncedThroughEntryId?: number;
+  assistant?: import("./domain.js").TopicAssistant; fingerprint?: string; assistantRevision?: number;
+  toolSurfaceVersion?: number; posture?: MainBrainPosture; instructionState?: MainBrainInstructionDeliveryState;
+  projectScope?: string; memoryScope?: string;
+}
 export interface MainBrainRunOptions {
   mode: "main_brain"; conversationId: number; turnToken: string; systemPromptAppend?: string; agentName: string;
   posture?: MainBrainPosture; warmSession?: boolean; skillBundlePaths?: string[]; enabledMcpTools?: string[];
-  livingSummary?: string;
+  livingSummary?: string; staticPrompt?: string; sessionSeed?: string; contextDelta?: string; reanchorInstructions?: boolean;
 }
 export type WorkerExecutionPhase = "starting" | "investigating" | "editing" | "verifying" | "responding" | "waiting_permission";
 export type ExternalAgentUncertainReason = "timeout" | "disconnect" | "env_restart" | "closed";
 export interface ReadOnlyViolationSummary { mutatedPaths: string[]; totalCount: number; discardedFromClone: boolean }
 export interface ExternalAgentCapabilities {
+  mainBrain?: boolean;
   resume: boolean; cancel: boolean; models: boolean; permissions: boolean;
   collaboration: boolean; terminalEvidence: "native" | "observed" | "none";
 }
@@ -122,7 +143,15 @@ export interface ExternalAgentBinding {
 export interface ExternalAgentCatalogItem { kind: ExternalAgentKind; label: string; status: "supported" | "experimental" | "reserved"; guide: string; instructions: string }
 export interface ExternalAgentServiceTierInfo { id: string; name?: string; description?: string }
 export type ExternalAgentEffortCapability = "unknown" | "unsupported" | "supported";
+export const EXTERNAL_AGENT_FEATURES = ["chat", "execute", "attachments", "clarification", "approval", "stop", "resume", "delegation"] as const;
+export type ExternalAgentFeature = typeof EXTERNAL_AGENT_FEATURES[number];
+/** Only successful native exchanges count. Missing capabilities have no evidence. */
+export interface ExternalCapabilityObservation {
+  mode: MainBrainPosture | ExternalWorkspaceMode;
+  verified: Partial<Record<ExternalAgentFeature, number>>;
+}
 export interface ExternalAgentModelInfo {
+  observations?: ExternalCapabilityObservation[];
   id: string; name: string; efforts?: string[]; effortCapability?: ExternalAgentEffortCapability;
   serviceTiers?: ExternalAgentServiceTierInfo[]; defaultServiceTier?: string; isDefault?: boolean;
 }
@@ -170,10 +199,12 @@ export function normalizeExternalContextUsage(input: { usedTokens?: unknown; con
 }
 
 export interface AgentCapabilityHints {
+  httpMcp?: boolean;
   nativeWebSearch?: boolean; imageInput?: boolean; nativeBrowser?: boolean; posture?: MainBrainPosture;
 }
 
 export interface CapabilityArbitrationInput {
+  httpMcp?: boolean;
   kind: ExternalAgentKind | "native-api";
   posture: MainBrainPosture;
   scope: "main" | "worker_project" | "worker_ephemeral";
@@ -186,9 +217,32 @@ export interface CapabilityArbitrationInput {
   };
 }
 
+/** Probe-derived evidence pinned at dispatch. Never populate from a model response or user-provided defaults. */
+export interface ExternalModelRequirement {
+  modelId: string; version: string; accountRef: string;
+}
+export const isExactModelId = (v: unknown): v is string =>
+  typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\s\p{C}]/u.test(v);
+export const isExternalAccountRef = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+
 export interface ExternalClientConnection extends ExternalAgentBinding {
+  accountRef?: string;
   id: string; label?: string; models: ExternalAgentModelInfo[]; updatedAt: number;
   capabilityHints?: AgentCapabilityHints;
+}
+
+export function canUseExternalChat(client: Pick<ExternalClientConnection, "kind" | "capabilities" | "verifiedAt" | "version">): boolean {
+  if (!MAIN_BRAIN_SUPPORTED_KINDS.some(k => k === client.kind)) return false;
+  return client.kind !== "codex" || Boolean(client.capabilities?.mainBrain && client.version?.trim()
+    && Number.isFinite(client.verifiedAt) && (client.verifiedAt ?? 0) > 0);
+}
+
+/** A pinned selection must never be satisfied by another device's catalog. */
+export function verifiedChatModel(client: ExternalClientConnection, selection: { clientId?: string; provider: string; modelId: string }): boolean {
+  return client.id === selection.clientId && client.kind === parseMainBrainProviderId(selection.provider)
+    && canUseExternalChat(client) && (client.kind !== "codex" || (isExternalAccountRef(client.accountRef) && isExactModelId(selection.modelId)))
+    && Number.isFinite(client.verifiedAt) && (client.verifiedAt ?? 0) > 0
+    && client.models?.some(m => m.id === selection.modelId);
 }
 
 export const EXTERNAL_CLIENT_KIND_LABELS: Readonly<Record<ExternalAgentKind, string>> = {
@@ -244,6 +298,10 @@ export function deriveConnectedExternalClients(
 export const EXTERNAL_AGENT_QUOTA_CAPABILITY = "external-agent-quota" as const;
 export const EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY = "external-agent-structured-dispatch" as const;
 export const EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY = "external-memory-mode-v1" as const;
+export const EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY = "external-exact-model-v1" as const;
+export const EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY = "external-codex-chat-v1" as const;
+export const EXTERNAL_AGENT_CLARIFICATION_CAPABILITY = "external-clarification-v1" as const;
+export const EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY = "external-project-brain-v1" as const;
 export interface ExternalAgentInputAttachment { id?: string; name: string; mimeType: string; path: string; size?: number; sha256?: string }
 
 export const EXTERNAL_AGENT_QUOTA_SUPPORTED_KINDS = ["codex", "claude-code", "grok"] as const;
@@ -280,11 +338,33 @@ export function isBundledClaudeSdkExecutable(filePath?: string): boolean {
 // --- Runtime, Workspace Staging & Configuration DTOs ---
 
 export interface ExternalAgentDetection {
+  accountRef?: string;
   kind: ExternalAgentKind; installed: boolean; desktopAppInstalled?: boolean; executable?: string;
   version?: string; authenticated: boolean | null; models: ExternalAgentModelInfo[];
   capabilities: ExternalAgentCapabilities; capabilityHints?: AgentCapabilityHints; error?: string;
 }
 export interface ExternalAgentRuntimeEvent { sequence: number; at: number; type: "message" | "thought" | "tool" | "permission" | "state" | "error"; text: string }
+export interface ExternalAgentQuestion {
+  id: string; header: string; question: string; isOther: boolean;
+  options: Array<{ label: string; description: string }>;
+}
+export interface ExternalAgentClarification {
+  id: string; requestId: string | number; questions: ExternalAgentQuestion[];
+}
+export interface ExternalAgentAnswer { questionId: string; optionIndex?: number; text?: string }
+export function validClarificationAnswers(request: ExternalAgentClarification, answers: ExternalAgentAnswer[]): boolean {
+  if (!request.questions.length || answers.length !== request.questions.length) return false;
+  const byId = new Map(answers.map((answer) => [answer.questionId, answer]));
+  if (byId.size !== answers.length) return false;
+  return request.questions.every((q) => {
+    const answer = byId.get(q.id);
+    if (!answer) return false;
+    const { optionIndex, text } = answer;
+    if (optionIndex !== undefined && (!Number.isSafeInteger(optionIndex) || !q.options[optionIndex])) return false;
+    if (text !== undefined && (!text.trim() || text.length > 4000 || text.includes("\0") || (q.options.length && !q.isOther))) return false;
+    return optionIndex !== undefined || text !== undefined;
+  });
+}
 export const EXTERNAL_PERMISSION_COMMAND_MAX_CHARS = 16_000;
 export interface ExternalAgentPermission {
   id: string; title: string; choices: Array<{ id: string; label: string; kind?: string }>;
@@ -293,6 +373,7 @@ export interface ExternalAgentPermission {
 export type ExternalWorkspaceMode = "staged" | "direct" | "read_only";
 
 export interface StagedWorkspaceDiffSummary {
+  digest?: string;
   hasChanges: boolean; added: string[]; modified: string[]; deleted: string[]; conflictFiles: string[];
   emptyDirsAdded?: string[]; emptyDirsDeleted?: string[]; modeChanged?: string[];
   sensitivePaths?: string[]; autoExecPaths?: string[]; unifiedPreview: string; truncated: boolean;
@@ -306,6 +387,8 @@ export interface ExternalAgentPendingReport {
   deliverable?: string; question?: string; files?: ExternalAgentPendingReportFile[]; at: number;
 }
 export interface ExternalAgentRun {
+  clarifications?: ExternalAgentClarification[];
+  confirmedModelId?: string;
   id: string; taskId: string; runEpoch: number; kind: ExternalAgentKind; sessionId?: string;
   state: "starting" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "uncertain";
   uncertainReason?: ExternalAgentUncertainReason; phase?: WorkerExecutionPhase; touchedFiles?: string[];
@@ -314,14 +397,14 @@ export interface ExternalAgentRun {
   stagedCwd?: string; scratchNotesDir?: string; stagedDiff?: StagedWorkspaceDiffSummary;
   readOnlyViolation?: ReadOnlyViolationSummary; pendingReports?: ExternalAgentPendingReport[];
   latestQuota?: ExternalAgentQuotaProbeResult; contextUsage?: ExternalAgentContextUsage;
-  activeSessionMode?: string; error?: string;
+  activeSessionMode?: string; compacted?: boolean; error?: string;
 }
 
 export interface ExternalAgentStreamDelta {
   envId: string; runId: string; taskId: string; runEpoch: number; sequence: number;
   event?: ExternalAgentRuntimeEvent; state?: ExternalAgentRun["state"]; sessionId?: string;
   textDelta?: string; thinkingDelta?: string; error?: string;
-  contextUsage?: ExternalAgentContextUsage; activeSessionMode?: string;
+  contextUsage?: ExternalAgentContextUsage; activeSessionMode?: string; compacted?: boolean;
 }
 
 export type ExternalAgentRequest =
@@ -329,13 +412,14 @@ export type ExternalAgentRequest =
   | { operation: "probe"; binding: ExternalAgentBinding; modelId?: string }
   | { operation: "quota"; binding: ExternalAgentBinding }
   | { operation: "prewarm"; binding: ExternalAgentBinding; mainBrain?: Pick<MainBrainRunOptions, "mode" | "agentName" | "posture">; cwd?: string; modelId?: string; thinkingLevel?: string; skillBundlePaths?: string[] }
-  | { operation: "run"; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "hindsight" | "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
+  | { operation: "run"; modelRequirement?: ExternalModelRequirement; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "hindsight" | "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
   | { operation: "inspect"; runId: string; afterSequence?: number; compact?: boolean; ackReportIds?: string[] }
   | { operation: "diff"; taskId: string; filePath?: string }
-  | { operation: "apply"; taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }
+  | { operation: "apply"; expectedDigest?: string; taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }
   | { operation: "cancel"; runId: string }
   | { operation: "steer"; runId: string; prompt: string; attachments?: ExternalAgentInputAttachment[] }
   | { operation: "respond"; runId: string; permissionId: string; choiceId: string }
+  | { operation: "answer"; runId: string; clarificationId: string; answers: ExternalAgentAnswer[]; cancel?: boolean }
   | { operation: "close"; runId: string; discardStaged?: boolean };
 
 export type ExternalAgentResponse =
@@ -359,6 +443,7 @@ export interface AgentConfigurationWorkspace {
   draft?: AgentConfigurationDraft;
 }
 export interface ExternalAgentScanCandidate {
+  canChat?: boolean;
   kind: ExternalAgentKind; label: string; status: "supported" | "experimental" | "reserved";
   envId: string; envName: string; online: boolean; installed: boolean; desktopAppInstalled?: boolean;
   authenticated?: boolean | null; alreadyConnected: boolean; connectedClientId?: string;
@@ -380,10 +465,16 @@ export interface ExternalAgentVerifyClientResult {
   modelsCount: number; enabledRoleIds: string[]; settings: KuloSettingsView;
 }
 export interface ExternalTicketExecution {
+  pendingClarifications?: ExternalAgentClarification[];
+  clientId?: string; configuredModelId?: string | null;
+  /** Public projection of the requested model, with no account evidence. */
+  requestedModelId?: string;
+  modelRequirement?: ExternalModelRequirement; confirmedModelId?: string;
   binding: ExternalAgentBinding; modelId?: string; thinkingLevel?: string; serviceTier?: string;
   workspaceMode?: ExternalWorkspaceMode; stagedCwd?: string; stagedDiff?: StagedWorkspaceDiffSummary;
   stagedAppliedAt?: number; lastActivityAt?: number; interruptPending?: boolean; runId?: string;
   sessionId?: string; lastSequence?: number; phase?: WorkerExecutionPhase; touchedFiles?: string[];
+  sessionScope?: string; memoryScope?: string;
   recentEvents?: ExternalAgentRuntimeEvent[]; uncertainReason?: ExternalAgentUncertainReason;
   readOnlyViolation?: ReadOnlyViolationSummary;
   explicitReadyReport?: WorkerReportRecord & { runEpoch: number; version: number };

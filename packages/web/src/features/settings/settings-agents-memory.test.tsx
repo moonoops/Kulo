@@ -13,7 +13,6 @@ import { IdentityModule } from "./identity-module";
 import * as msd from "./memory-service-dialogue";
 import * as msm from "./memory-service-models";
 import * as msp from "./memory-service-panel";
-import { RelationshipUpdateControls } from "./personality-controls";
 import { advanceSettingsAssistantPageScope, getSettingsAssistantShortcuts } from "./settings-assistant-actions";
 import { SETTINGS_MODULES, toProviderModelItem, type ProviderModelGroup } from "./settings-helpers";
 import * as wrs from "./worker-role-settings";
@@ -144,6 +143,24 @@ describe("external agents, connect cards, workers, and role mutations", () => {
     eq(card.parseAcpArgsInput('acp --profile "my profile" --fast'), ["acp", "--profile", "my profile", "--fast"]);
   });
 
+  it("distinguishes identically named devices and clients during setup and in role options", () => {
+    const other = dev("studio", device.name);
+    const envs = [device, other];
+    const clients = [codexClient, { ...codexClient, id: "codex:studio", envId: "studio" }];
+    const initialScan = mkScan(envs, envs.map((d) => cand("codex", "Codex", d)));
+    has(rc("client", { initialScan, envs }), ["连接 Codex（开发电脑 · mac）", "连接 Codex（开发电脑 · studio）"]);
+    const names = ["Codex @ 开发电脑 · codex:mac", "Codex @ 开发电脑 · codex:studio"];
+    has(rl(clients, {}, envs, true), names);
+    has(ssr(<AgentPresetFields value={extRole0} externalClients={clients} envs={envs} onChange={noop} />), names);
+    const settings = sFix({ blocks: { roles: { revision: 1, value: { [extRole0.id]: extRole0 } } },
+      externalClients: Object.fromEntries(clients.map((c) => [c.id, c])) });
+    has(ssr(<WorkersModule settings={settings} envs={envs} onSettingsUpdated={noop} />), ["Codex @ 开发电脑 · codex:mac · astra"]);
+    const acp = ["alpha", "beta"].map((agentRef) => ({
+      ...codexClient, kind: "acp" as const, id: `acp:mac:${agentRef}`, label: "Kimi", agentRef,
+    }));
+    has(rl(acp, {}, [device]), ["Kimi @ 开发电脑 · acp:mac:alpha", "Kimi @ 开发电脑 · acp:mac:beta"]);
+  });
+
   it("renders ExternalClientsList/Module summaries and all client statuses", () => {
     const tester = makeRole("codex-tester", "Codex 测试员", { externalClientId: "codex:mac", external: codexExt });
     const hermesClient: P.ExternalClientConnection = {
@@ -220,6 +237,8 @@ describe("external agents, connect cards, workers, and role mutations", () => {
     has(edit, [], ["智能体标识"]);
     has(rf({ value: { ...agent, thinkingLevel: "auto" } }), ["自动"]);
     has(rf({ value: { ...agent, thinkingLevel: "careful" } }), ["仔细思考"]);
+    has(rf({ value: { ...agent, modelId: "demo-model" } }), ["demo-model · Demo"]);
+    has(rf({ value: { ...agent, modelId: "missing-model" } }), ["missing-model（未添加）"]);
     has(rf({ value: { ...agent, provider: "api-missing", modelId: "saved-model", thinkingLevel: "saved-effort" }, groups: [] }),
       ["saved-model", "saved-effort"]);
 
@@ -424,6 +443,11 @@ describe("memory service connection, models, and progressive disclosure", () => 
     for (const f of rcf(settings, snapshot, undefined, { connected: false }).match(/<input\b[^>]*>/g) ?? []) expect(f).toContain("disabled");
   });
 
+  it("keeps equally named reusable memory connections distinguishable", () => {
+    const choices = msm.kuloMemoryConnections(settings, catalog.map(p => ({ ...p, name: "共享连接" })));
+    eq(choices.map(c => [c.id, c.label]), [["api-vertex", "共享连接 · api-vertex"], ["openai-codex", "共享连接 · openai-codex"]]);
+  });
+
   it("collapses ONNX disclosure with summary and auto-expands on custom config or errors", () => {
     eq(msm.kuloMemoryConnections(settings, catalog).map((c) => c.id), ["api-vertex", "openai-codex"]);
     const defDraft = msm.initialMemoryModelsDraft(undefined, settings, catalog);
@@ -578,11 +602,17 @@ describe("memory service connection, models, and progressive disclosure", () => 
       enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null, supersededByHindsight: false,
     };
     const built = ssr(<BuiltinMemorySection connected initialState={activeSt} />);
-    has(built, ["启用内置记忆", "清空内置记忆"]);
+    has(built, ["启用内置记忆", "选择旧对话", "历史摘要", "选择话题", "清空内置记忆"]);
     cnt(built, /role="switch"/g, 1);
-    cnt(built, /<button\b/g, 1);
+    cnt(built, /<button\b/g, 3);
+    for (const state of [{ ...activeSt, enabled: false }, { ...activeSt, blocked: true }]) {
+      has(ssr(<BuiltinMemorySection connected initialState={state} />), [], ["选择旧对话", "历史摘要", "选择话题"]);
+    }
+    has(ssr(<BuiltinMemorySection connected={false} initialState={activeSt} />), [], ["选择旧对话", "选择话题"]);
+    has(ssr(<BuiltinMemorySection connected initialState={{ ...activeSt, blocked: true, replicaPaused: true }} />),
+      ["备机接管后无法核对最新授权", "清空内置记忆"], ["选择旧对话", "选择话题"]);
     const takeover = ssr(<BuiltinMemorySection connected hindsightEnabled initialState={{ ...activeSt, supersededByHindsight: true }} />);
-    has(takeover, ["由 Hindsight 接管"]);
+    has(takeover, ["由 Hindsight 接管"], ["选择旧对话", "选择话题"]);
     expect(takeover.match(/<input\b[^>]*role="switch"[^>]*>/)?.[0]).toContain("disabled");
     const failover = ssr(<BuiltinMemorySection connected hindsightEnabled initialState={activeSt} />);
     has(failover, [], ["由 Hindsight 接管"]);
@@ -602,6 +632,6 @@ describe("memory service connection, models, and progressive disclosure", () => 
     })} onSettingsUpdated={noop} />);
     has(idHtml, ["身份约定", "协作关系", "长期记忆", "近期工作", "备用地址 1", "备用地址 2"], ["工作台名称"]);
     cnt(idHtml, /data-inert="true"/g, 3);
-    has(ssr(<RelationshipUpdateControls controls={fx.makePersonalityControls()} />), ["更新间隔"], ["无需更新"]);
+    has(idHtml, [], ["自动更新协作关系", "更新间隔"]);
   });
 });

@@ -192,7 +192,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
       const tid = m.topicId || "root";
       const sub = await this.sendUserMessage(m.content, compact({
         topicId: tid, requestId: m.requestId, attachments: m.attachments, replyTo: m.replyTo, whenBusy: m.whenBusy,
-        targetDeviceId: m.targetDeviceId, expectedConversationId: m.expectedConversationId, principalId: pid, source, deliveryIntent: intent,
+        targetDeviceId: m.targetDeviceId, expectedConversationId: m.expectedConversationId, expectedAssistantRevision: m.expectedAssistantRevision, principalId: pid, source, deliveryIntent: intent,
       }), c);
       const st = await sub.status(c);
       fb = { topicId: tid, conversationId: Number(st.conversationId), submissionId: Number(st.id), delivery: st.status === "queued" ? "queued" : "accepted" };
@@ -268,9 +268,9 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   }
 
   setLanHttpEndpoint(p: (() => { lanReachable: boolean; port: number } | undefined) | undefined) { this._rt.lanHttpEndpointProvider = p; }
-  listTicketDeliverables(id: string, c = BG) { return this._rt.ticketInspection.listTicketDeliverables(id, c); }
-  readTicketDeliverable(id: string, fid: string, c = BG) { return this._rt.ticketInspection.readTicketDeliverable(id, fid, c); }
-  inspectTicketDetail(id: string, c = BG) { return this._rt.ticketInspection.inspectTicketDetail(id, c); }
+  listTicketDeliverables(id: string, c = BG, personal = true) { return this._rt.ticketInspection.listTicketDeliverables(id, c, personal); }
+  readTicketDeliverable(id: string, fid: string, c = BG, personal = true) { return this._rt.ticketInspection.readTicketDeliverable(id, fid, c, personal); }
+  inspectTicketDetail(id: string, c = BG, reviewKey?: string) { return this._rt.ticketInspection.inspectTicketDetail(id, c, reviewKey); }
 
   async #mutateProviderCred<T>(work: (pm: NonNullable<HubRuntime["_rt"]["providerManager"]>) => Promise<T>): Promise<T> {
     const item = await work(this._requireProviderManager("Current Models instance does not manage provider credentials"));

@@ -1,11 +1,13 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
-import { defineExtension, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Storage } from "@earendil-works/pi-durable";
+import { defineExtension, section, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Storage } from "@earendil-works/pi-durable";
 import { FileError } from "@earendil-works/pi-durable/env";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createCodingTools, createReadTool, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
+import { createTopicHandoverExtension } from "../topic-api-handover.js";
+import { voiceFactContext } from "../voice-facts.js";
 import { createAssetPublisher } from "../asset-publication.js";
 import { chatRoutingData } from "../chat-submissions.js";
 import { createRedactedCompactionController } from "../compaction-redaction.js";
@@ -24,6 +26,7 @@ import { MediaNoticesDoc } from "../hub-media-delivery.js";
 import { HubMemoryRuntime } from "../hub-memory-runtime.js";
 import { isLoopbackHost } from "../mcp-presets.js";
 import { executeMemoryForget } from "../personality.js";
+import { preferenceMarkdown } from "../memory-preferences.js";
 import { createMemoryLifecycleExtension } from "../memory-lifecycle.js";
 import { createMemoryServiceExtension } from "../memory-service.js";
 import { resolveModelThinkingSelection } from "../models.js";
@@ -35,7 +38,8 @@ import { createRunHealthController } from "../run-health-extension.js";
 import type { ExternalTicketTelemetry } from "../scheduler-external-settle.js";
 import { createWorkerTicketTask } from "../scheduler.js";
 import * as SA from "../settings-assistant.js";
-import { SettingsUpdateError } from "../settings.js";
+import { KuloSettingsDoc, SettingsUpdateError } from "../settings.js";
+import { isAssistantAvailable } from "../topic-assistant.js";
 import { detectReactWorkspace, SkillRuntimeError } from "../skill-runtime.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished, resolveTicketExecutionScope, type KuloDurableState } from "../state.js";
 import { createFailureRecoveryTask } from "../task-recovery.js";
@@ -56,6 +60,7 @@ import { createMediaToolsExtension } from "../tools-media-export.js";
 import { createMemorySetupExtension } from "../tools-memory.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../tools-router.js";
 import { createVoiceToolsExtension } from "../tools-voice.js";
+import { closeRetiredWorkerInputs, syncWorkerInputs } from "../native-input-cards.js";
 import { ContentPublicationEntry, UiCardError, type ContentPublicationData } from "../ui-cards.js";
 import type { KuloUploadStore } from "../uploads.js";
 import type { KuloVoiceCallsOptions } from "../voice-calls.js";
@@ -262,6 +267,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     if (!host) return;
     void host._broadcastTickets(BG).catch((err) => console.error("[KuloTickets]", err));
     void host._rt.ticketReconciler.queueWaitReconcile();
+    void closeRetiredWorkerInputs(host.uiCards, host.harness).catch((err) => console.error("[KuloInputs]", err));
   };
 
   const deviceJoinStaging = new DeviceJoinStaging();
@@ -291,6 +297,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     getMemoryLifecycle: () => memoryLifecycleExt, getEffectiveMemoryConfig: liveMem, getRawMemoryConfig: () => ss.get().memory,
     onBuiltinMemoryModeChanged: (st) => gh()?._onBuiltinMemoryModeChanged(st),
     onBuiltinMemoryStoreWrite: () => gh()?._notifyClusterDirty("memory"),
+    onPreferencesRevoked: target => h().ongoingTasks.revoke(target),
+    purgeLegacyHistory: ids => h().history.purge(ids),
     isClusterStandbyActive: () => Boolean(gh()?._rt.hasRemoteStandbys?.()), redact,
     isPersonalityCapped: () => {
       const c = h().usageCaps.isCappedFor("personality");
@@ -346,9 +354,9 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     isExternalMemoryEnabled: () => bm().getExternalMemoryMode() !== "none",
     getExternalMemoryMode: () => bm().getExternalMemoryMode(),
     prepareWorkerCollaborationContext: (tk, ctx) => C.prepareWorkerCollaborationContext(h(), tk, ctx),
-    getLivingSummary: async (o) => gh()?._rt.capAssembly?.livingSummary.readForScope({
-      scope: o.projectId ? "worker_project" : "worker_ephemeral", projectId: o.projectId,
-    }),
+    getLivingSummary: async ({ projectId }) => projectId
+      ? gh()?._rt.capAssembly?.livingSummary.readForScope({ scope: "worker_project", projectId })
+      : undefined,
     getSkillBundlePaths: async (tk) => {
       const cap = gh()?._rt.capAssembly;
       if (!cap || !tk.externalExecution) return [];
@@ -360,6 +368,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onTicketsChanged: notifyTickets,
     onTicketRunning: (tid, cid, ep) => gh()?._onTicketRunning(tid, cid, ep),
     onTicketSettled: async (tid) => void (await gh()?._onTicketSettled(tid)),
+    onTicketRelayCommitted: (tid, key, ctx) => memoryRuntime.onTicketSettled(tid, key, ctx),
     onInlineCandidateSettled: (tid) => gh()?._rt.inlineWaiters.notify(tid),
     onOriginConversationRelayed: async (cid, ctx) => void (await gh()?._rt.topics.ensureTopicWatchedByConversation(cid, ctx)),
     onAcpMainBrainRelay: async (relay, ctx) => {
@@ -368,6 +377,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       await host._rt.topics?.ensureTopicWatchedByConversation(relay.conversationId, ctx).catch(() => {});
       await host._rt.mainBrain?.runner.enqueueRelay(relay, ctx);
     },
+    syncWorkerInputs: (t, run) => syncWorkerInputs(h().uiCards, h().harness, em, t, run),
     onAcpExternalPermission: async (item, ctx) => {
       const host = gh();
       if (!host) return;
@@ -391,7 +401,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const orchMethods = new Set<PropertyKey>([
     "dispatchTicket", "dispatchTicketForModel", "steerTicket", "stopTicket", "closeTicket", "inspectWorker",
     "respondExternalAgentPermission", "inspectStagedDiff", "applyStagedChanges", "getBoardSnapshot",
-    "readIdentityFiles", "proposeIdentity", "updateRelationship", "setAgentExpression",
+    "readIdentityFiles", "proposeIdentity", "setAgentExpression",
   ]);
   const controllerProxy = lazyProxy<OrchestratorController>(() => h() as unknown as OrchestratorController, {
     connections, hostActions,
@@ -432,8 +442,11 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     getBuiltinMemoryState: () => ({ active: bm().isEffectiveActive(), sharedActive: bm().isSharedEffectiveActive() }),
     getMediaCapabilities: () => gh()?.capabilities.snapshot() ?? Promise.resolve(EMPTY_MEDIA),
     getPersonalityContext: () => h().personality.context(),
+    getPreferences: conversationId => preferenceMarkdown({ harness: h().harness, memory: bm(), redact }, { conversationId }),
   });
-  const tailKeys = new Set(["kulo_envs", "kulo_projects"]);
+  allSections.push(section("kulo_voice_facts", ({ conversationId }, ctx) =>
+    voiceFactContext({ harness: h().harness, conversationId: +conversationId, redact }, ctx)));
+  const tailKeys = new Set(["kulo_envs", "kulo_projects", "kulo_voice_facts"]);
   const orchestratorExt = createOrchestratorToolsExtension(
     controllerProxy, allSections.filter((s) => !tailKeys.has(s.key)), liveMem,
     () => h().search, memoryRuntime.createBuiltinMemoryTools("private"),
@@ -559,9 +572,11 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const memoryServiceExt = createMemoryServiceExtension(() => h().memoryService);
   const memorySetupExt = createMemorySetupExtension(h);
-  const historyExt = createHistoryToolsExtension(() => h().history);
+  const historyExt = createHistoryToolsExtension(() => h().history, () => bm().history);
   const healthWiring = createHubHealthExtensions({
     getAppleHealth: () => h().appleHealth, getHarness: () => h().harness, getRuntimeGates: () => gh()?._rt.runtimeGates,
+    inspectLark: (since, until) => h().larkConnector.inspectCheckin(since, until),
+    available: async (tx, topic) => !topic.assistant || isAssistantAvailable(topic.assistant, await tx.doc(KuloSettingsDoc), em.listEnvs()),
     redact, queueChat: (tid, work) => hr().delivery.queueChat(tid, work), resolveWatchedTopic: (tid, ctx) => hr().topics.resolveWatchedTopic(tid, ctx),
     onAcpMainBrainRelay: async (relay, ctx) => {
       const host = gh();
@@ -607,6 +622,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
 
   const customizationExtensions = customizationExt ? [customizationExt] : [];
   const orchestratorParts: OrchestratorExtensionParts = {
+    handoverExt: createTopicHandoverExtension(redact),
     redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt, computerUseExt,
     toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt,
     builtinMemoryRecallExt: memoryRuntime.builtinMemoryRecallExt,

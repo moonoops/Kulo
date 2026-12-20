@@ -3,7 +3,7 @@ import { defineExtension, defineTask, type ConversationId, type Harness } from "
 import { redactSensitiveText, type AppleHealthExtConfig, type AppleHealthOwnerConfig } from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import type { AssistantProactiveWakeService } from "./assistant-proactive.js";
-import { AssistantDoc, ensureAssistantState } from "./assistant-state.js";
+import { AssistantDoc, ensureAssistantState, isAssistantSourceEnabled } from "./assistant-state.js";
 import { AppleHealthService, hasDeliveredCanonicalSessionWake, type AppleHealthServiceOptions } from "./connectors/apple-health-service.js";
 import { AppleHealthStoreError } from "./connectors/apple-health-store.js";
 import {
@@ -27,15 +27,21 @@ import type { KuloUploadStore } from "./uploads.js";
 
 export type { MainCheckinScheduler } from "./main-checkin-scheduler.js";
 
-export function createHubHealthConfigPersistence(harness: Harness) {
+export function createHubHealthConfigPersistence(harness: Harness, revokePlans?: () => Promise<void>) {
   const save = (config?: AppleHealthOwnerConfig, ext?: AppleHealthExtConfig) =>
     harness.commit(async (tx) => {
       const doc = await tx.doc(AssistantDoc);
       ensureAssistantState(doc);
+      const before = isAssistantSourceEnabled(doc, "apple-health");
+      const categories = [...(doc.appleHealth?.allowedCategories ?? [])];
+      const extra = [...(doc.appleHealthExt?.extAllowedCategories ?? [])];
       if (config) doc.appleHealth = config;
       if (ext) doc.appleHealthExt = ext;
       doc.revision += 1;
-    }, BACKGROUND_CONTEXT);
+      return before && (!isAssistantSourceEnabled(doc, "apple-health") ||
+        categories.some((k) => !doc.appleHealth?.allowedCategories.includes(k)) ||
+        extra.some((k) => !doc.appleHealthExt?.extAllowedCategories.includes(k)));
+    }, BACKGROUND_CONTEXT).then(async (lost) => { if (lost) await revokePlans?.(); });
   return {
     saveConfig: (c: AppleHealthOwnerConfig) => save(c),
     saveExtConfig: (e: AppleHealthExtConfig) => save(undefined, e),
@@ -96,15 +102,16 @@ type HubAppleHealthOptions = Omit<AppleHealthServiceOptions, "saveConfig" | "sav
   & Pick<HubXunjiOptions, "rememberSecrets" | "redact"> & {
     vault?: HubXunjiOptions["vault"]; xunjiOptions?: Omit<HubXunjiOptions, "vault" | "canWrite" | "rememberSecrets" | "redact">;
     ambientModel?: Pick<AmbientModelService, "completeZeroToolMultimodalJson">;
+    revokePlans?: () => Promise<void>;
     uploads?: TrainingUploads; resolveExtractAsset?: HealthTrainingExtractManagerOptions["resolveAsset"]; isAssistantCloudCapped?: () => boolean;
   };
 
 export function createHubAppleHealthService(harness: Harness, options: HubAppleHealthOptions) {
   const {
-    vault, rememberSecrets, redact, xunjiOptions, ambientModel,
+    vault, rememberSecrets, redact, xunjiOptions, ambientModel, revokePlans,
     uploads, resolveExtractAsset, isAssistantCloudCapped, ...serviceOptions
   } = options;
-  const service = new AppleHealthService({ ...serviceOptions, ...createHubHealthConfigPersistence(harness) });
+  const service = new AppleHealthService({ ...serviceOptions, ...createHubHealthConfigPersistence(harness, revokePlans) });
   if (ambientModel) {
     const uploadResolver: HealthTrainingExtractManagerOptions["resolveAsset"] | undefined = uploads && ((assetId, signal) => {
       signal.throwIfAborted();
@@ -114,9 +121,19 @@ export function createHubAppleHealthService(harness: Harness, options: HubAppleH
       return mimeType ? { mimeType, data: uploads.readUploadBytes(u).toString("base64") } : null;
     });
     service.attachTrainingExtractor(new HealthTrainingExtractManager({
-      completeMultimodalJson: (input) => ambientModel.completeZeroToolMultimodalJson(input),
+      // Only user-initiated extraction reaches here, after the manager's consent checks.
+      completeMultimodalJson: (input) => {
+        const { consentRevision } = service.getExtConfig();
+        return ambientModel.completeZeroToolMultimodalJson(input, {
+          canUseCloud: () => {
+            const config = service.getConfig();
+            return !service.isDegraded() && config.enabled && config.aiAccessEnabled &&
+              service.getExtConfig().consentRevision === consentRevision && isAssistantCloudCapped?.() === false;
+          },
+        });
+      },
       resolveAsset: resolveExtractAsset ?? uploadResolver, now: serviceOptions.now,
-    }), { canSendToModel: () => ({ allowed: true, allowCloudFallback: !(isAssistantCloudCapped?.() ?? false) }) });
+    }), { canSendToModel: () => ({ allowed: true, allowCloudFallback: isAssistantCloudCapped?.() === false }) });
   }
   if (vault) {
     service.attachXunjiConnector(createHubXunjiConnector(service, {
@@ -128,9 +145,11 @@ export function createHubAppleHealthService(harness: Harness, options: HubAppleH
 }
 
 interface HubHealthExtensionDeps {
+  available?: import("./ongoing-plan.js").PlanAuthority;
   getAppleHealth(): AppleHealthService; getHarness(): Harness;
   getRuntimeGates(): Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive" | "resumeIfNotRecovering"> | undefined;
   queueChat<T>(topicId: string, work: () => Promise<T>): Promise<T>;
+  inspectLark?: (since: number, until: number) => Promise<import("./connectors/lark-connector.js").LarkCheckinObservation | undefined>;
   resolveWatchedTopic(topicId: string, ctx: Context): Promise<{ conversation: { id: ConversationId } }>;
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<unknown> | void;
   redact(text: string): string;
@@ -142,7 +161,7 @@ export function createHubHealthExtensions(deps: HubHealthExtensionDeps) {
     isClosed: () => deps.getRuntimeGates()?.isClosed() ?? true,
     isRecovering: () => deps.getRuntimeGates()?.isRecovering() ?? true,
     canMutateState: () => deps.getRuntimeGates()?.isHandoverBarrierActive() === false,
-    redact: (text) => deps.redact(redactSensitiveText(text)), queueChat: deps.queueChat,
+    redact: (text) => deps.redact(redactSensitiveText(text)), queueChat: deps.queueChat, inspectLark: deps.inspectLark, available: deps.available,
     ensureConversationWatched: async (topicId, boundId, ctx) => {
       if (Number((await deps.resolveWatchedTopic(topicId, ctx)).conversation.id) !== boundId) throw new Error("The check-in topic binding changed.");
     },

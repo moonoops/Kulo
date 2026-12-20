@@ -58,6 +58,8 @@ export function messagePartFallback(part: MessagePart): string {
 
 export type VoiceTtsProvider = "minimax-cn" | "minimax-global" | "gemini" | "openai" | "fish-audio";
 export type VoiceLiveProvider = "openai" | "gemini" | "vertex";
+export const supportsLiveVideo = (cfg: { provider?: string; modelId: string }) =>
+  cfg.provider === "openai" && cfg.modelId === "gpt-live-1.2";
 export type VoiceSpeed = "slow" | "normal" | "fast";
 export type VoiceAsrStatus = "unprepared" | "preparing" | "ready" | "error";
 export type VoiceAsrSource = "local" | "provider";
@@ -67,7 +69,7 @@ export interface VoiceSnapshot {
   revision: number;
   asr: { enabled: boolean; source?: VoiceAsrSource; providerId?: string; modelId?: string; hasCredential?: boolean; status: VoiceAsrStatus; progress?: number; error?: string };
   tts: { enabled: boolean; provider?: VoiceTtsProvider; providerId?: string; modelId: string; voice: string; speed: VoiceSpeed; hasCredential: boolean };
-  call: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; hasCredential: boolean; status: "unverified" | "ready" | "error"; lastCheckedAt?: number; error?: string };
+  call: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; hasCredential: boolean; webrtc?: true; status: "unverified" | "ready" | "error"; lastCheckedAt?: number; error?: string };
 }
 
 export interface VoiceSettingsInput {
@@ -77,8 +79,22 @@ export interface VoiceSettingsInput {
   call?: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; apiKey?: string };
 }
 
+export type VoiceCallUsage = { seconds: number; estimatedUsd: number };
+export type VoiceUiContext = {
+  platform: "web" | "desktop" | "ios" | "android";
+  page: "chat" | "project" | "tasks" | "settings" | "models" | "home" | "other";
+  model?: string; client?: string; task?: string;
+};
 export type VoiceCallEvent =
   | { type: "state"; state: VoiceCallState }
+  | { type: "webrtc.answer"; sdp: string }
+  | { type: "heartbeat" }
+  | { type: "frame.request"; id: string; text: string; source: "camera" | "screen"; expiresInMs: number }
+  | { type: "frame.closed"; id: string }
+  | { type: "watch"; goal: string; id?: string }
+  | { type: "standby"; active: boolean }
+  | ({ type: "usage" } & VoiceCallUsage)
+  | { type: "notice"; message: string }
   | { type: "audio"; data: string; sampleRate: number }
   | { type: "interrupted" }
   | { type: "transcript"; role: "user" | "assistant"; text: string; final: boolean; id?: string; incomplete?: boolean }
@@ -88,8 +104,9 @@ export interface VoiceCallTranscriptTurn { id?: string; role: "user" | "assistan
 export interface VoiceCallSummaryView {
   callId: string; durationMs: number; turnCount: number; delegatedTicketIds: string[];
   startedAt?: number; endedAt?: number; turns?: VoiceCallTranscriptTurn[];
+  video?: true; brief?: string; usage?: VoiceCallUsage; resumed?: true;
 }
-export interface VoiceCallSession { id: string; wsPath: string; inputSampleRate: number; outputSampleRate: number }
+export interface VoiceCallSession { id: string; wsPath: string; inputSampleRate: number; outputSampleRate: number; transport?: "webrtc"; liveTools?: true }
 
 // --- Client <-> Hub WebSocket Protocol (/ws/client) ---
 
@@ -106,7 +123,7 @@ export type ClientToHubMessage =
   | { type: "settings.assistant.delete"; topicId: string; expectedTopicId: string | null; requestId?: string }
   | { type: "settings.assistant.action"; actionId: string; decision: SettingsAssistantDecision; clientId: string; error?: string; expectedTopicId?: string | null; requestId?: string }
   | { type: "topic.select"; topicId: string; selectionVersion?: number; requestId?: string }
-  | { type: "chat.send"; content: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
+  | { type: "chat.send"; content: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
   | { type: "chat.abort"; topicId?: string; expectedConversationId?: number; requestId?: string; originDeviceId?: string }
   | { type: "chat.retry"; topicId?: string; expectedConversationId?: number; requestId?: string }
   | { type: "ticket.steer"; ticketId: string; text: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; decisionOptionId?: string; commandId?: string }
@@ -115,7 +132,7 @@ export type ClientToHubMessage =
   | { type: "ticket.close"; ticketId: string; kind: TicketClosureKind; reason: string; replacementTicketId?: string; commandId?: string }
   | { type: "schedule.stop"; ticketId: string; commandId?: string }
   | { type: "schedule.delete"; ticketId: string; commandId?: string }
-  | { type: "ticket.inspect"; ticketId: string; requestId?: string }
+  | { type: "ticket.inspect"; ticketId: string; requestId?: string; reviewKey?: string }
   | { type: "assistant.item_action"; itemId: string; expectedRevision: number; action: AssistantItemAction; commandId?: string; requestId?: string }
   | { type: "client.ping"; requestId?: string }
   | ClientPresenceMessage
@@ -159,7 +176,7 @@ export type HubToClientMessage =
   | { type: "hub.expression"; expression: AgentExpressionState | null }
   | { type: "hub.settings"; settings: KuloSettingsView }
   | { type: "hub.builtin_memory"; state: import("./memory-and-recovery.js").BuiltinMemoryStateView }
-  | { type: "hub.ticket_detail"; ticket: TicketRecord; transcript: ChatDisplayItem[]; live: LiveStreamState; subagents?: SubagentCardView[] }
+  | { type: "hub.ticket_detail"; ticket: TicketRecord; transcript: ChatDisplayItem[]; live: LiveStreamState; subagents?: SubagentCardView[]; resultReview?: TicketCardView["resultReview"] }
   | { type: "hub.ticket_telemetry"; ticketId: string; runEpoch: number; sessionId?: string; contextUsage?: import("./external-agents.js").ExternalAgentContextUsage; activeSessionMode?: string }
   | { type: "hub.ack"; action: ClientWsActionType; requestId?: string; commandId?: string; topicId?: string; conversationId?: number; ticketId?: string; itemId?: string; deduplicated?: boolean; submissionId?: number; delivery?: "queued" | "accepted" }
   | { type: "hub.error"; message: string; code?: string; status?: number; retryable?: boolean; action?: ClientWsActionType; requestId?: string; commandId?: string; topicId?: string; conversationId?: number; ticketId?: string };

@@ -3,8 +3,11 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { defineDoc, defineEntry, type ConversationId as ConvId, type Harness, type JsonObject, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { kset, safeInt, sha256, vals } from "./capability-helpers.js";
+import { chatProjectScope } from "./chat-project-scope.js";
+import { KuloUserEntry } from "./chat-submissions.js";
 import { compact } from "./core/validation.js";
 import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
+import { ProjectError } from "./projects.js";
 import { KuloStateDoc } from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
 
@@ -15,19 +18,19 @@ type ImpFn = () => Promise<Att>;
 type FinFn = (tx: Tx, a: Att) => Promise<void>;
 const MEDIA = kset("image audio video file");
 
-export interface UiCardSource { conversationId: number; callId: string; toolCallId?: string; topicId?: string; ticketId?: string }
+export const isNativeInputCard = (id: string) => id.startsWith("uic_input_");
+export interface UiCardSource { nativeInput?: true; conversationId: number; callId: string; toolCallId?: string; topicId?: string; ticketId?: string }
 export interface UiAssetPublicationInput { path: string; assetId?: string; name?: string; mimeType?: string; caption?: string; ticketId?: string }
 export interface UiDiagramPublicationInput { title: string; svg: string; fallbackText: string; caption?: string; motion?: P.DiagramMotionMode; allowGeometryWarnings?: boolean }
 export interface ContentPublicationData { parts: P.MessagePart[]; fallbackText: string; createdAt?: number; source?: { conversationId: number; callId: string } }
 export const ContentPublicationEntry = defineEntry<ContentPublicationData & JsonObject>("kulo.content_publication");
 export const UiActionEntry = defineEntry<JsonObject>("kulo.ui_action");
-export const KuloUserEntry = defineEntry<{
-  kuloContentVersion: 1; text: string; attachments: Att[]; replyTo?: P.ChatReplyReference; agentDispatchIntent?: P.AgentDispatchIntent;
-} & JsonObject>("kulo.user");
+export { KuloUserEntry };
 type Op = { fingerprint: string; result: { kind: "card"; card: Card } | { kind: "asset"; asset: Att } | { kind: "device-invitation" } };
 type Outcome = { ok: true; receipt: P.UiActionReceipt } | { ok: false; error: { code: string; message: string; status: number; card: Card } };
 export interface UiCardsState {
   namespace?: string; cards: Record<string, Card>; operations: Record<string, Op>;
+  projectScopes?: Record<string, string>;
   receipts: Record<string, { fingerprint: string; outcome: Outcome }>; publicationFailures?: Record<string, string>;
 }
 export const UiCardsDoc = defineDoc<UiCardsState & JsonObject>({
@@ -45,6 +48,15 @@ export class UiCardError extends Error {
 }
 function fail(code: string, msg: string, status = 400, card?: Card): never {
   throw new UiCardError(code, msg, status, card);
+}
+export async function cardProjectScope(tx: Tx, cid: number, card?: Card) {
+  const st = await tx.doc(KuloStateDoc);
+  const tid = st.conversationToTopic?.[String(cid)];
+  const t = tid ? st.topics?.[tid] : vals(st.topics).find((topic) => topic.conversationId === cid);
+  if ((tid && t?.conversationId !== cid) || t?.deletedAt != null) fail("topic_deleted", "会话已删除。", 404, card);
+  if (t?.archived) fail("topic_archived", "会话已归档，请还原后再操作卡片。", 409, card);
+  const expected = card ? (await tx.doc(UiCardsDoc)).projectScopes?.[card.cardId] ?? null : undefined;
+  return chatProjectScope(tx, t ?? {}, undefined, expected);
 }
 function canonical(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
@@ -94,11 +106,13 @@ function normalize(i: P.UiCardInput, id: string): Pick<Card, "title" | "spec" | 
   }
 }
 export interface UiSubmitOptions {
+  directStop?: true;
   beforeConversationSubmit?: (tx: Tx, c: { card: Card; action: P.UiActionDefinition; values: P.UiValues }) => Promise<{ resultSummary?: string; systemEffect?: JsonObject } | void>;
   afterSubmitBeforeAcpTurn?: (receipt: P.UiActionReceipt) => Promise<void>;
 }
 export interface AcpMainBrainCardTurnInput {
   topicId: string; conversationId: number; inputEntryId?: number; promptText: string; requestId?: string; whenBusy?: "steer" | "followUp"; receivedAt?: number;
+  expectedProjectScope?: string | null; expectedAssistantRevision?: number;
 }
 export interface KuloUiCardsOptions {
   harness: Harness; onChange?: (c: Card) => void | Promise<void>; validateAssetReferences?: (spec: P.UiSpec, s: Src) => void;
@@ -144,12 +158,18 @@ export class KuloUiCards {
       return card;
     });
   }
-  show(raw: P.UiCardInput, s: Src): Promise<Card> {
+  show(raw: P.UiCardInput, s: Src, assertOrigin?: (tx: Tx) => Promise<void>): Promise<Card> {
     checkSource(s);
     const i = parseCard(raw);
     return this.#upsertCard(s, hash({ type: "show", input: i }), async (tx, doc) => {
+      await assertOrigin?.(tx);
       doc.namespace ??= randomUUID();
-      const cardId = `uic_${hash([doc.namespace, s.conversationId, s.callId]).slice(0, 32)}`;
+      const cardId = `uic_${s.nativeInput ? "input_" : ""}${hash([doc.namespace, s.conversationId, s.callId]).slice(0, 32)}`;
+      const scope = await cardProjectScope(tx, s.conversationId);
+      if (scope) {
+        doc.projectScopes ??= {};
+        doc.projectScopes[cardId] = scope;
+      }
       const vs = normalize(i, cardId);
       this.#h.validateAssetReferences?.(vs.spec, s);
       const card: Card = compact({
@@ -164,10 +184,12 @@ export class KuloUiCards {
   update(raw: P.UiCardInput & { cardId: string; revision: number }, s: Src): Promise<Card> {
     checkSource(s);
     const { cardId, revision, ...def } = raw;
+    if (typeof cardId === "string" && isNativeInputCard(cardId)) fail("content_scope_denied", "原生问题不能替换。", 403);
     if (typeof cardId !== "string" || !safeInt(revision, 1)) fail("invalid_ui_revision", "卡片版本无效。");
     const i = parseCard(def);
-    return this.#upsertCard(s, hash({ type: "update", cardId, revision, input: i }), async (_tx, doc) => {
+    return this.#upsertCard(s, hash({ type: "update", cardId, revision, input: i }), async (tx, doc) => {
       const cur = this.#scope(doc.cards[cardId], s.conversationId);
+      await cardProjectScope(tx, s.conversationId, cur);
       if (cur.revision !== revision || cur.status !== "ready") fail("ui_revision_conflict", "卡片已更新，请查看最新内容。", 409, cur);
       const card: Card = { ...clone(cur), ...normalize(i, cardId), revision: revision + 1 };
       this.#h.validateAssetReferences?.(card.spec, s);
@@ -178,13 +200,14 @@ export class KuloUiCards {
     const p = P.UiActionInputSchema.safeParse(raw);
     if (!p.success) fail("invalid_ui_action", "卡片操作格式无效。");
     const { cardId, commandId, revision, actionId, values } = p.data;
+    if (isNativeInputCard(cardId)) fail("content_scope_denied", "请在原问题中提交回答。", 403);
     const cid = actor.conversationId;
     const conv = await this.#h.harness.conversation(cid as ConvId, BG);
     if (!conv) fail("ui_card_not_found", "卡片所在对话不存在。", 404);
     const fp = hash(p.data);
     const cmdKey = `command_${hash([cid, commandId])}`;
     let chg = false;
-    let acp: { topicId: string; subId: SubmissionId; promptText: string; requestId: string; receivedAt: number } | undefined;
+    let acp: { topicId: string; subId: SubmissionId; promptText: string; requestId: string; receivedAt: number; projectScope: string | null; assistantRevision: number } | undefined;
     const out = await this.#tx<Outcome>(async (tx) => {
       const [doc, st] = await Promise.all([tx.doc(UiCardsDoc), tx.doc(KuloStateDoc)]);
       const cur = this.#scope(doc.cards[cardId], cid);
@@ -194,9 +217,13 @@ export class KuloUiCards {
         return pr.outcome.ok ? { ok: true, receipt: { ...clone(pr.outcome.receipt), deduplicated: true } } : clone(pr.outcome);
       }
       const tid = st.conversationToTopic?.[String(cid)];
-      const t = tid ? st.topics?.[tid] : undefined;
-      if (t?.deletedAt != null) fail("topic_deleted", "会话已删除。", 404, cur);
-      if (t?.archived) fail("topic_archived", "会话已归档，请还原后再操作卡片。", 409, cur);
+      let projectScope: string | null | undefined;
+      try {
+        projectScope = await cardProjectScope(tx, cid, cur);
+      } catch (err) {
+        // A direct stop can settle locally without sending the stale form to a model.
+        if (!(err instanceof ProjectError) || !opts?.directStop || !opts.beforeConversationSubmit) throw err;
+      }
       const rej = (code: string, message: string, status: number): Outcome => {
         const err: Outcome = { ok: false, error: { code, message, status, card: clone(cur) } };
         doc.receipts[cmdKey] = { fingerprint: fp, outcome: clone(err) };
@@ -214,24 +241,27 @@ export class KuloUiCards {
       };
       const hk = await opts?.beforeConversationSubmit?.(tx, { card: clone(card), action: clone(act), values: clone(vr.data) });
       if (hk?.resultSummary) card.resultSummary = hk.resultSummary;
+      const receipt: P.UiActionReceipt = { commandId, cardId, revision: card.revision, status: card.status, card: clone(card) };
+      doc.cards[cardId] = clone(card);
+      doc.receipts[cmdKey] = { fingerprint: fp, outcome: { ok: true, receipt: clone(receipt) } };
+      chg = true;
+      if (projectScope === undefined) return { ok: true, receipt };
       const body = compact({
         type: "kulo.ui.action", schemaVersion: 1, cardId, revision, title: card.title,
         action: { id: act.id, label: act.label, kind: act.kind }, values: vr.data, commandId, systemEffect: hk?.systemEffect,
       });
       const text = JSON.stringify(body);
       const isAcp = shouldSubmitAsContextOnlyWrite(Boolean(this.#h.isAcpMainBrainActive?.()), cid, st);
+      const assistantRevision = (tid ? st.topics?.[tid]?.assistantRevision : undefined) ?? 0;
       const reqId = `kulo:ui-action:${cid}:${commandId}`;
       const at = Date.now();
-      const entry = { kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text, attachments: [], ...(isAcp ? { requestId: reqId, createdAt: at } : {}) } };
+      const entry = { kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text, attachments: [], projectScope, assistantRevision,
+        ...(isAcp ? { requestId: reqId, createdAt: at } : {}) } };
       const subId = await conv.admit(tx, isAcp
         ? { type: "write", requestId: reqId, entry: { ...entry, model: [{ role: "user", content: text, timestamp: at }] } }
         : { type: "input", content: text, whenBusy: "followUp", entry });
-      const receipt: P.UiActionReceipt = { commandId, cardId, revision: card.revision, status: card.status, card: clone(card) };
-      doc.cards[cardId] = clone(card);
-      doc.receipts[cmdKey] = { fingerprint: fp, outcome: { ok: true, receipt: clone(receipt) } };
       await tx.appendEntry(UiActionEntry, cid as ConvId, { data: { ...body, submissionId: Number(subId), receipt: clone(receipt) } as unknown as JsonObject });
-      chg = true;
-      if (isAcp) acp = { topicId: tid ?? "root", subId, promptText: text, requestId: reqId, receivedAt: at };
+      if (isAcp) acp = { topicId: tid ?? "root", subId, promptText: text, requestId: reqId, receivedAt: at, projectScope, assistantRevision };
       return { ok: true, receipt };
     });
     if (!out.ok) fail(out.error.code, out.error.message, out.error.status, out.error.card);
@@ -242,6 +272,7 @@ export class KuloUiCards {
       this.#h.onAcpMainBrainCardTurn?.(compact({
         topicId: acp.topicId, conversationId: cid, inputEntryId: rec?.status === "done" && rec.entry != null ? Number(rec.entry) : undefined,
         promptText: acp.promptText, requestId: acp.requestId, whenBusy: "followUp" as const, receivedAt: acp.receivedAt,
+        expectedProjectScope: acp.projectScope, expectedAssistantRevision: acp.assistantRevision,
       }));
     }
     return clone(out.receipt);

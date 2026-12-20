@@ -142,6 +142,17 @@ export class ProjectDirectoryRegistry {
       throw new Error("Requires explicit project authorization");
     }
   }
+  // A plain Env root can contain projects. Entering one, or projecting its
+  // contents as a skill, still requires its own verified grant after revocation.
+  assertNoOtherProject(candidate: string, authorizedProject?: string, recursive = false): void {
+    const real = absDir(candidate);
+    for (const g of Object.values(this.#state.grants)) {
+      if (g.projectId === authorizedProject) continue;
+      if (within(real, g.workspaceDir) || (recursive && within(g.workspaceDir, real))) {
+        throw new Error("Requires explicit project authorization");
+      }
+    }
+  }
   revoke(projectId: string) {
     checkId(projectId, "project ID");
     const g = this.#state.grants[projectId];

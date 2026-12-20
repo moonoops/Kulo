@@ -7,6 +7,7 @@ import { translate as t, useI18n } from "../../kulo-i18n";
 import { generateClientId as genId, useKeyedAction as useAct } from "../../lib/async-hooks";
 import { FORMAT_ITEMS, splitTags, type ImageConfigurationCardProps as CardProps } from "./image-provider-picker";
 import { ActionCard } from "./model-selection-fields";
+import { imageModelOptions } from "./option-labels";
 import { actionBtn as btn, biOpts, CheckGroup, Note, TableCols, td, withDefaultOpt } from "./settings-shared-utils";
 
 export const DEFAULT_IMAGE_ROUTING: Routing = { mode: "auto", preference: "balanced", instructions: "", rules: [] };
@@ -36,7 +37,7 @@ export function ImageRoutingEditor({ workspace: ws, connected, disabled = false,
   const { cfg, rev, dirty, edit } = st;
   const stale = ws.revision !== rev;
   const blocked = !connected || disabled || !!act.busy;
-  const caps = ws.capabilities.filter((c) => c.kind === "image");
+  const { records: caps } = imageModelOptions(ws);
   const prefs = biOpts(PREFS);
   const intents = INTENTS.map(([id, z, e]) => ({ id, label: t(z, e) }));
   const update = (next: Routing, nextEdit?: string | null) => {
