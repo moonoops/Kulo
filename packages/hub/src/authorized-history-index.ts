@@ -106,6 +106,7 @@ export class AuthorizedHistoryIndex {
   close() { this.#db.close(); }
   /** Upgrade old caches in bounded idle pages, retaining previously issued citations. */
   backfill() {
+    this.#db.open();
     if (this.#backfill < 0) return false;
     const rows = this.#db.prepare("SELECT id,cid,eid,project,role,created,first_id,last_id,digest,offset,normalized FROM fragments WHERE id>? ORDER BY id LIMIT 128")
       .all(this.#backfill) as Array<{

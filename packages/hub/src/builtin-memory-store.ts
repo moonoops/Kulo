@@ -15,7 +15,6 @@ import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact } from "./core/validation.js";
 import { matchesForgottenTerm } from "./personality.js";
-import { filterAdaptiveVectorHits } from "./rawrag-ranking.js";
 import type { BuiltinMemoryRetainInput } from "./summary-source-doc.js";
 export type { BuiltinMemoryRetainInput } from "./summary-source-doc.js";
 
@@ -595,22 +594,24 @@ export class BuiltinMemoryStore {
       const normQ = scope.queryVector && scope.embeddingModel ? l2Normalize(scope.queryVector) : null;
       if (normQ && scope.embeddingModel) {
         const minCos = scope.minCosine ?? VECTOR_MIN_COSINE;
+        const relDrop = scope.relativeDrop;
         const rawScored = [...this.#ensureVectorCache(db, scope.bank).values()]
           .filter((e) => e.model === scope.embeddingModel && !scope.excludeIds?.has(e.id))
           .map((e) => ({ id: e.id, score: dotProduct(normQ, e.vector) }))
+          .filter((x) => Number.isFinite(x.score) && x.score >= minCos)
           .sort((a, b) => b.score - a.score);
-        const scored = filterAdaptiveVectorHits(rawScored, {
-          minCosine: minCos,
-          topK: Math.max(VECTOR_LIMIT * 2, 72),
-          relativeDrop: scope.relativeDrop,
-        });
         const fetchRow = db.prepare(`SELECT m.* FROM memories m WHERE m.id = ? AND m.bank = ? AND m.status = 'active'${dateSql}`);
         let rank = 0;
-        for (const c of scored) {
+        let topAuthScore: number | undefined;
+        for (const c of rawScored) {
+          if (topAuthScore !== undefined && relDrop !== undefined && relDrop > 0 && c.score < Math.max(minCos, topAuthScore - relDrop)) {
+            break;
+          }
           if (!rowById.has(c.id)) {
             const fetched = fetchRow.get(c.id, scope.bank, ...dateParams) as unknown as MemoryRow | undefined;
             if (!fetched || !accept(fetched)) continue;
           }
+          if (topAuthScore === undefined) topAuthScore = c.score;
           vecRankMap.set(c.id, ++rank);
           if (rank >= VECTOR_LIMIT) break;
         }

@@ -95,6 +95,7 @@ const IDLE_TTL_MS = 5 * 60_000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 const HARD_RPC_WATCHDOG_MS = 30_000;
 const HARD_LOAD_WATCHDOG_MS = 60_000;
+const MAX_CONSECUTIVE_INTERACTIVE = 5;
 
 export function findLocalRawRagPreset(role: LocalRawRagRole, presetId?: string): LocalRawRagPresetSpec | undefined {
   if (!presetId) return undefined;
@@ -107,10 +108,13 @@ export function isAllowedHfDownloadHost(hostname: string): boolean {
   return h === "huggingface.co" || h.endsWith(".huggingface.co") || h.endsWith(".hf.co");
 }
 
-function childEnv(): NodeJS.ProcessEnv {
+function childEnv(forceSingleThread = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { LANG: "C.UTF-8" };
   for (const k of ["PATH", "HOME", "SystemRoot", "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "KULO_RAWRAG_WASM_THREADS"]) {
     if (process.env[k]) env[k] = process.env[k];
+  }
+  if (forceSingleThread && !env.KULO_RAWRAG_WASM_THREADS) {
+    env.KULO_RAWRAG_WASM_THREADS = "1";
   }
   return env;
 }
@@ -193,6 +197,8 @@ export class LocalRawRagRuntime {
   #pending = new Map<number, PendingRpc>();
   #drainResolvers: Array<() => void> = [];
   #activeRpc = false;
+  #interactiveStreak = 0;
+  #forceSingleThread = false;
   #nextId = 1;
   #loadedRole = new Map<LocalRawRagRole, string>();
   #idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -389,13 +395,13 @@ export class LocalRawRagRuntime {
     }
   }
 
-  #killWorker(reason: string): void {
+  #killWorker(reason: string, opts: { preserveLoadInflight?: boolean } = {}): void {
     if (this.#idleTimer) clearTimeout(this.#idleTimer);
     this.#idleTimer = null;
     const child = this.#child;
     this.#child = null;
     this.#loadedRole.clear();
-    this.#loadInflight.clear();
+    if (!opts.preserveLoadInflight) this.#loadInflight.clear();
     if (child && !child.killed) {
       try { child.kill("SIGKILL"); } catch {}
     }
@@ -411,17 +417,19 @@ export class LocalRawRagRuntime {
         p.entry.reject(err);
       }
     }
-    if (this.#closed) {
-      for (const q of [this.#interactiveQueue, this.#backgroundQueue]) {
-        while (q.length) {
-          const entry = q.shift()!;
-          this.#clearEntryTimers(entry);
-          if (!entry.settled) {
-            entry.settled = true;
-            entry.reject(err);
-          }
+    for (const q of [this.#interactiveQueue, this.#backgroundQueue]) {
+      for (let i = q.length - 1; i >= 0; i--) {
+        const entry = q[i]!;
+        if (!this.#closed && entry.payload.op === "load") continue;
+        q.splice(i, 1);
+        this.#clearEntryTimers(entry);
+        if (!entry.settled) {
+          entry.settled = true;
+          entry.reject(err);
         }
       }
+    }
+    if (this.#closed) {
       this.#notifyDrainedIfIdle();
       return;
     }
@@ -432,7 +440,7 @@ export class LocalRawRagRuntime {
     if (this.#child && !this.#child.killed && this.#child.exitCode === null) return this.#child;
     const script = this.#opts.workerScript ?? WORKER_FILE;
     const child = spawn(process.execPath, [script], {
-      env: childEnv(),
+      env: childEnv(this.#forceSingleThread),
       stdio: ["pipe", "pipe", "ignore"],
       shell: false,
       windowsHide: true,
@@ -468,14 +476,24 @@ export class LocalRawRagRuntime {
     return child;
   }
 
+  #pruneDeadHead(q: QueuedRpc[]): boolean {
+    while (q.length && (q[0]!.cancelled || q[0]!.settled)) q.shift();
+    return q.length > 0;
+  }
+
   #dequeueNext(): QueuedRpc | undefined {
-    for (const q of [this.#interactiveQueue, this.#backgroundQueue]) {
-      while (q.length) {
-        const next = q.shift()!;
-        if (!next.cancelled && !next.settled) return next;
-      }
+    const hasInteractive = this.#pruneDeadHead(this.#interactiveQueue);
+    const hasBackground = this.#pruneDeadHead(this.#backgroundQueue);
+    if (hasInteractive && hasBackground && this.#interactiveStreak >= MAX_CONSECUTIVE_INTERACTIVE) {
+      this.#interactiveStreak = 0;
+      return this.#backgroundQueue.shift();
     }
-    return undefined;
+    if (hasInteractive) {
+      this.#interactiveStreak += 1;
+      return this.#interactiveQueue.shift();
+    }
+    this.#interactiveStreak = 0;
+    return hasBackground ? this.#backgroundQueue.shift() : undefined;
   }
 
   #pumpQueue(): void {
@@ -504,7 +522,7 @@ export class LocalRawRagRuntime {
     hardTimer.unref?.();
     this.#pending.set(id, { entry, hardTimer });
     child.stdin!.write(JSON.stringify({ id, ...entry.payload }) + "\n", (err) => {
-      if (!err) return;
+      if (!err || this.#pending.get(id)?.entry !== entry) return;
       clearTimeout(hardTimer);
       this.#pending.delete(id);
       this.#clearEntryTimers(entry);
@@ -573,13 +591,30 @@ export class LocalRawRagRuntime {
     }
     let inflight = this.#loadInflight.get(spec.role);
     if (!inflight || inflight.presetId !== spec.id) {
-      const loadPromise = this.#rpc(
-        { op: "load", role: spec.role, dir, mode: spec.mode },
-        { priority: opts.priority ?? "interactive", hardTimeoutMs: Math.max(HARD_LOAD_WATCHDOG_MS, timeoutMs) },
-      ).then((res) => {
+      const hardTimeoutMs = Math.max(HARD_LOAD_WATCHDOG_MS, timeoutMs);
+      const runLoad = async (): Promise<{ dim?: number }> => {
+        const doLoad = () => this.#rpc(
+          { op: "load", role: spec.role, dir, mode: spec.mode },
+          { priority: "interactive", hardTimeoutMs },
+        );
+        let res: Record<string, unknown>;
+        try {
+          res = await doLoad();
+        } catch (err) {
+          // onnxruntime-web permanently caches a failed threaded WASM init promise in-process;
+          // respawn a clean single-thread worker once when not explicitly pinned via env.
+          const retryable = !this.#closed && !this.#forceSingleThread && !process.env.KULO_RAWRAG_WASM_THREADS
+            && err instanceof LocalRawRagError
+            && (err.code === "rawrag_worker_error" || err.code === "rawrag_worker_stopped");
+          if (!retryable) throw err;
+          this.#forceSingleThread = true;
+          this.#killWorker("wasm_single_thread_fallback", { preserveLoadInflight: true });
+          res = await doLoad();
+        }
         this.#loadedRole.set(spec.role, spec.id);
         return { dim: typeof res.dim === "number" && res.dim > 0 ? res.dim : spec.dim };
-      }).finally(() => {
+      };
+      const loadPromise = runLoad().finally(() => {
         if (this.#loadInflight.get(spec.role)?.promise === loadPromise) {
           this.#loadInflight.delete(spec.role);
         }

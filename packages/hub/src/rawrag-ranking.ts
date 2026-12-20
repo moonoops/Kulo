@@ -40,6 +40,7 @@ export function filterAdaptiveVectorHits<T extends { score: number }>(
   scored: readonly T[],
   opts: { minCosine: number; topK: number; relativeDrop?: number },
 ): T[] {
+  if (opts.topK <= 0) return [];
   const passed = scored.filter((item) => Number.isFinite(item.score) && item.score >= opts.minCosine);
   if (!passed.length) return [];
   const top1 = passed[0]!.score;
@@ -162,11 +163,22 @@ export function rankMemoryRerankHits<T extends { id: string; exactHit?: boolean;
     });
   }
   if (!scored.length) return pool.slice(0, limit);
-  scored.sort((a, b) =>
-    (Math.abs(b.score - a.score) >= 0.04 ? b.score - a.score : b.ts - a.ts || b.score - a.score)
-    || a.idx - b.idx,
-  );
-  let selected = scored.slice(0, limit).map((s) => s.hit);
+  // Strict weak ordering first, then group contiguous near-ties (< 0.04 from cluster anchor)
+  // and order each cluster by recency so output is 100% deterministic & permutation-invariant.
+  scored.sort((a, b) => b.score - a.score || b.ts - a.ts || a.idx - b.idx);
+  const ordered: typeof scored = [];
+  for (let i = 0; i < scored.length;) {
+    const anchor = scored[i]!.score;
+    let j = i + 1;
+    while (j < scored.length && anchor - scored[j]!.score < 0.04) j += 1;
+    const cluster = scored.slice(i, j);
+    if (cluster.length > 1) {
+      cluster.sort((a, b) => b.ts - a.ts || b.score - a.score || a.idx - b.idx);
+    }
+    ordered.push(...cluster);
+    i = j;
+  }
+  let selected = ordered.slice(0, limit).map((s) => s.hit);
   const exact = pool.find((h) => h.exactHit);
   if (exact && limit >= 1 && !selected.some((h) => h.id === exact.id)) {
     selected = [...selected.slice(0, limit - 1), exact];

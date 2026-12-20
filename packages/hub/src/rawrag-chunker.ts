@@ -29,11 +29,35 @@ function formatChunkDate(ts?: number): string {
     : "";
 }
 
+const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
+
+/** Avoid slicing between a UTF-16 high and low surrogate pair at the end of a slice. */
+function safeSliceEnd(str: string, end: number): number {
+  const clamped = Math.max(0, Math.min(str.length, end));
+  if (clamped > 0 && clamped < str.length
+    && isHighSurrogate(str.charCodeAt(clamped - 1)) && isLowSurrogate(str.charCodeAt(clamped))) {
+    return clamped - 1;
+  }
+  return clamped;
+}
+
+/** Avoid slicing between a UTF-16 high and low surrogate pair at the start of a slice. */
+function safeSliceStart(str: string, start: number): number {
+  const clamped = Math.max(0, Math.min(str.length, start));
+  if (clamped > 0 && clamped < str.length
+    && isLowSurrogate(str.charCodeAt(clamped)) && isHighSurrogate(str.charCodeAt(clamped - 1))) {
+    return clamped + 1;
+  }
+  return clamped;
+}
+
 export function truncateNeighborSnippet(raw: string, maxChars = RAWRAG_NEIGHBOR_SNIPPET_MAX_CHARS): string {
   const clean = raw.replace(/\s+/g, " ").trim();
   if (!clean) return "";
   if (clean.length <= maxChars) return clean;
-  return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  const cut = safeSliceEnd(clean, Math.max(1, maxChars - 1));
+  return `${clean.slice(0, cut).trimEnd()}…`;
 }
 
 function buildHeaderPrefix(meta?: RawRagChunkMeta): string {
@@ -68,9 +92,10 @@ export function chunkForRawRag(raw: string, meta?: RawRagChunkMeta): RawRagChunk
 
   const out: RawRagChunk[] = [];
   for (let pos = 0; pos < clean.length;) {
-    let end = Math.min(clean.length, pos + RAWRAG_CHUNK_WIN);
+    let end = safeSliceEnd(clean, pos + RAWRAG_CHUNK_WIN);
+    if (end <= pos) end = Math.min(clean.length, pos + 2);
     if (end < clean.length) {
-      const floor = pos + Math.floor(RAWRAG_CHUNK_WIN * 0.6);
+      const floor = safeSliceStart(clean, pos + Math.floor(RAWRAG_CHUNK_WIN * 0.6));
       const slice = clean.slice(floor, end);
       const hit = Math.max(
         slice.lastIndexOf("\n"),
@@ -81,12 +106,14 @@ export function chunkForRawRag(raw: string, meta?: RawRagChunkMeta): RawRagChunk
         slice.lastIndexOf("! "),
         slice.lastIndexOf("? "),
       );
-      if (hit >= 0) end = floor + hit + 1;
+      if (hit >= 0) end = safeSliceEnd(clean, floor + hit + 1);
     }
     const piece = clean.slice(pos, end).trim();
     if (piece) out.push({ offset: pos, text: decorate(piece, pos) });
     if (end >= clean.length) break;
-    pos = Math.max(pos + 64, end - (RAWRAG_CHUNK_WIN - RAWRAG_CHUNK_STEP));
+    const rawNext = Math.max(pos + 64, end - (RAWRAG_CHUNK_WIN - RAWRAG_CHUNK_STEP));
+    pos = safeSliceStart(clean, rawNext);
+    if (pos <= 0) break;
   }
   return out;
 }

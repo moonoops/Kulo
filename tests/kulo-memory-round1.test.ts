@@ -19,7 +19,7 @@ import { extractEntryTextAndRole, parseFlushExtraction } from "../packages/hub/s
 import { projectScopeKey } from "../packages/hub/src/main-brain-scope.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { createCustomModelEntry } from "../packages/hub/src/provider-connections.js";
-import { chunkForRawRag } from "../packages/hub/src/rawrag-chunker.js";
+import { chunkForRawRag, truncateNeighborSnippet } from "../packages/hub/src/rawrag-chunker.js";
 import {
   LOCAL_EMBEDDING_PRESETS, LocalRawRagError, LocalRawRagRuntime,
 } from "../packages/hub/src/rawrag-local-runtime.js";
@@ -95,10 +95,20 @@ rl.on("line", (line) => {
     const rt = new LocalRawRagRuntime({ stateDir: tmp, workerScript: mockWorker });
     cleanups.push(() => rt.close());
 
-    // 1. Warm load, then enqueue a slow background batch + a second background batch + an interactive query.
+    // 1. Warm load, start a slow background RPC, wait until the worker begins it, then queue bg2 before fg1.
     await rt.embed("local-e5-small", ["warmup"], "query");
-    const bg1 = rt.embed("local-e5-small", ["delay:120:bg1"], "document");
+    const waitLog = async (substr: string) => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(orderFile) && fs.readFileSync(orderFile, "utf8").includes(substr)) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`Timed out waiting for ${substr}`);
+    };
+    const bg1 = rt.embed("local-e5-small", ["delay:250:bg1"], "document");
+    await waitLog('"bg1"');
     const bg2 = rt.embed("local-e5-small", ["bg2"], "document");
+    await new Promise((r) => setTimeout(r, 25));
     const fg1 = rt.embed("local-e5-small", ["fg1"], "query");
     await Promise.all([bg1, bg2, fg1]);
 
@@ -195,6 +205,81 @@ rl.on("line", (line) => {
     expect(cached?.queryVector).toBeDefined();
     expect(afterCalls).toBe(beforeCalls);
   });
+
+  it("bounds interactive priority starvation, rejects queued embed on worker crash, and falls back to single-thread worker on load failure", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-r1-fair-"));
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    createPreparedPresetStub(tmp, "local-e5-small");
+
+    // 1. Fairness bound: background RPC runs after bounded consecutive interactive streak (not starved).
+    const orderFile = path.join(tmp, "fair-order.jsonl");
+    const fairWorker = path.join(tmp, "fair-worker.mjs");
+    fs.writeFileSync(fairWorker, `
+import fs from "node:fs";
+import readline from "node:readline";
+const orderFile = ${JSON.stringify(orderFile)};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let chain = Promise.resolve();
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  chain = chain.then(async () => {
+    const req = JSON.parse(line);
+    if (req.op === "load") {
+      if (process.env.KULO_RAWRAG_WASM_THREADS !== "1" && !fs.existsSync(${JSON.stringify(path.join(tmp, "loaded-once"))})) {
+        fs.writeFileSync(${JSON.stringify(path.join(tmp, "loaded-once"))}, "1");
+        process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: "simulated threaded wasm init error" }) + "\\n");
+        return;
+      }
+      fs.appendFileSync(orderFile, JSON.stringify({ op: "load", threads: process.env.KULO_RAWRAG_WASM_THREADS ?? "auto" }) + "\\n");
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, dim: 4 }) + "\\n");
+      return;
+    }
+    if (req.op === "embed") {
+      const label = String(req.texts?.[0] ?? "");
+      fs.appendFileSync(orderFile, JSON.stringify({ op: "embed", label }) + "\\n");
+      if (label === "crash-now") {
+        await new Promise((r) => setTimeout(r, 40));
+        process.exit(1);
+      }
+      if (label === "hold") await new Promise((r) => setTimeout(r, 200));
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, dim: 4, vectors: req.texts.map(() => [0.6, 0.8, 0, 0]) }) + "\\n");
+    }
+  });
+});
+`, "utf8");
+
+    const rt = new LocalRawRagRuntime({ stateDir: tmp, workerScript: fairWorker });
+    cleanups.push(() => rt.close());
+
+    // First load simulates threaded WASM init failure -> runtime respawns fresh worker with KULO_RAWRAG_WASM_THREADS=1!
+    await rt.embed("local-e5-small", ["warmup"], "query");
+    const waitLog = async (substr: string) => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(orderFile) && fs.readFileSync(orderFile, "utf8").includes(substr)) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`Timed out waiting for ${substr}`);
+    };
+    // Hold worker busy, enqueue 8 interactive + 1 background: fairness bound guarantees background runs before fg-7.
+    const holdP = rt.embed("local-e5-small", ["hold"], "query");
+    await waitLog('"hold"');
+    const bgP = rt.embed("local-e5-small", ["bg-fair"], "document");
+    const fgPs = Array.from({ length: 8 }, (_, i) => rt.embed("local-e5-small", [`fg-${i}`], "query"));
+    await Promise.all([holdP, bgP, ...fgPs]);
+
+    const log = fs.readFileSync(orderFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { op: string; label?: string; threads?: string });
+    expect(log.find((e) => e.op === "load")?.threads).toBe("1");
+    const embedLabels = log.filter((e) => e.op === "embed").map((e) => e.label);
+    expect(embedLabels.indexOf("bg-fair")).toBeLessThan(embedLabels.indexOf("fg-7"));
+
+    // Unexpected worker crash must reject queued non-load RPCs with rawrag_worker_stopped (not dispatch to unloaded slot).
+    const crashP = rt.embed("local-e5-small", ["crash-now"], "query");
+    await waitLog('"crash-now"');
+    const queuedP = rt.embed("local-e5-small", ["queued-after-crash"], "query");
+    await expect(crashP).rejects.toMatchObject({ code: "rawrag_worker_stopped" });
+    await expect(queuedP).rejects.toMatchObject({ code: "rawrag_worker_stopped" });
+  });
 });
 
 describe("Round 1 (R1.2) RawRAG cosine calibration, soft rerank fusion, and role-aware FTS", () => {
@@ -216,6 +301,9 @@ describe("Round 1 (R1.2) RawRAG cosine calibration, soft rerank fusion, and role
       minCosine: 0.68, topK: 10, relativeDrop: resolveVectorRelativeDrop("e5", false),
     });
     expect(kept.map((h) => h.id)).toEqual([1, 2]);
+    // Zero or negative topK must return empty array (never slice from end).
+    expect(filterAdaptiveVectorHits(hits, { minCosine: 0.68, topK: 0 })).toEqual([]);
+    expect(filterAdaptiveVectorHits(hits, { minCosine: 0.68, topK: -2 })).toEqual([]);
   });
 
   it("removes the 0.12 guillotine in search mode while keeping light 0.06 floor in evidence mode", () => {
@@ -251,6 +339,21 @@ describe("Round 1 (R1.2) RawRAG cosine calibration, soft rerank fusion, and role
       { index: 2, score: 0.10 },
     ], 2);
     expect(ranked.map((r) => r.id)).toEqual(["new", "exact"]);
+
+    // Permutation invariance on chained near-ties A(0.85,100), B(0.82,200), C(0.79,300) (transitive cluster ordering).
+    const items = [
+      { id: "A", updatedAt: 100, score: 0.85 },
+      { id: "B", updatedAt: 200, score: 0.82 },
+      { id: "C", updatedAt: 300, score: 0.79 },
+    ];
+    const perms = [
+      [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+    ];
+    for (const p of perms) {
+      const permPool = p.map((i) => ({ id: items[i]!.id, updatedAt: items[i]!.updatedAt }));
+      const permScores = p.map((i, idx) => ({ index: idx, score: items[i]!.score }));
+      expect(rankMemoryRerankHits(permPool, permScores, 3).map((r) => r.id)).toEqual(["B", "A", "C"]);
+    }
   });
 
   it("unlocks assistant turns in FTS related() for 3rd-person queries while gating 1st-person claims", () => {
@@ -286,6 +389,14 @@ describe("Round 1 (R1.3) Enriched chunks, user_version=3 migration, match-center
       createdAt: ts, role: "assistant", prevTurnContext: "明天早上去机场坐地铁",
     });
     expect(ack[0]!.text).toBe("[2024-07-12 | assistant] 好的，已记下");
+
+    // UTF-16 surrogate pairs (emojis) must never be split by truncation or multi-chunk slicing.
+    const emojiHeavy = "a".repeat(158) + "🚀🎉🔥" + "b".repeat(400) + "🚀🎉🔥".repeat(80);
+    const trunc = truncateNeighborSnippet(emojiHeavy, 160);
+    expect(trunc.isWellFormed()).toBe(true);
+    const chunks = chunkForRawRag(emojiHeavy, { createdAt: ts, role: "user", prevTurnContext: emojiHeavy });
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    for (const ch of chunks) expect(ch.text.isWellFormed()).toBe(true);
   });
 
   it("migrates user_version=2 to v3 preserving links and centers previewTexts on match position", () => {
@@ -326,6 +437,18 @@ describe("Round 1 (R1.3) Enriched chunks, user_version=3 migration, match-center
     expect(chunk0.text).toContain("[Prev: what mountain trail did we plan?]");
     afterDb.close();
     index.close();
+
+    // Calling backfill() first on an already-v3 DB must lazily open and return false without rewriting semantic_chunks.
+    const rawCheck = new DatabaseSync(file);
+    rawCheck.exec("UPDATE semantic_chunks SET text='marker-v3-preserved' WHERE cid=1 AND eid=2 AND offset=0;");
+    rawCheck.close();
+    const freshV3 = new AuthorizedHistoryIndex(dir);
+    expect(freshV3.backfill()).toBe(false);
+    freshV3.close();
+    const verifyV3 = new DatabaseSync(file);
+    const preserved = verifyV3.prepare("SELECT text FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string };
+    expect(preserved.text).toBe("marker-v3-preserved");
+    verifyV3.close();
   });
 
   it("keeps history.read text verbatim while returning authorized prevContext/nextContext neighbor snippets", async () => {
@@ -401,6 +524,26 @@ describe("Round 1 (R1.4) Cross-topic personal L2 visibility, event timestamps, s
       callerRole: "router", bank: "private", topicId: "t-personal-2",
       resolveTopicState: (tid) => (tid === "t-personal-1" ? { deleted: false, projectId: "proj-a" } : undefined),
     })).toEqual([]);
+
+    // Unauthorized project-B high cosine (0.99) must NEVER raise relativeDrop floor to suppress authorized project-A (0.78).
+    const qVec = Float32Array.from([1, 0, 0, 0]);
+    const projBVec = Float32Array.from([0.99, Math.sqrt(1 - 0.99 * 0.99), 0, 0]);
+    const projAVec = Float32Array.from([0.78, Math.sqrt(1 - 0.78 * 0.78), 0, 0]);
+    await store.retain({
+      callerRole: "router", bank: "private", scopeKind: "project", projectId: "proj-b", topicId: "tb-vec",
+      source: "tool", sourceId: "vec:pb", evidenceLevel: "user_decision", category: "fact",
+      content: "Secret project B vector note", embedding: projBVec, embeddingModel: "rr:test", now: Date.UTC(2024, 4, 1),
+    });
+    await store.retain({
+      callerRole: "router", bank: "private", scopeKind: "project", projectId: "proj-a", topicId: "ta-vec",
+      source: "tool", sourceId: "vec:pa", evidenceLevel: "user_decision", category: "fact",
+      content: "Authorized project A semantic note", embedding: projAVec, embeddingModel: "rr:test", now: Date.UTC(2024, 4, 1),
+    });
+    const vecRecall = await store.recall("unrelated lexical wording", {
+      callerRole: "router", bank: "private", projectId: "proj-a", topicId: "ta-vec",
+      queryVector: qVec, embeddingModel: "rr:test", minCosine: 0.68, relativeDrop: 0.14,
+    });
+    expect(vecRecall.map((h) => h.content)).toEqual(["Authorized project A semantic note"]);
   });
 
   it("extracts KuloUserEntry.data.createdAt, propagates anchor event timestamps, and blocks unsafe supersedesId", () => {

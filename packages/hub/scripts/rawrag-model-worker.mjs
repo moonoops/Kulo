@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { createRequire } from "node:module";
-import * as ort from "onnxruntime-web/wasm";
+import { pathToFileURL } from "node:url";
+import * as ort from "onnxruntime-web";
 
 const require = createRequire(import.meta.url);
 const MAX_SEQ_LEN = 512;
@@ -12,7 +13,8 @@ const EMBED_BATCH_SIZE = 8;
 const RERANK_BATCH_SIZE = 4;
 
 const wasmPath = require.resolve("onnxruntime-web/ort-wasm-simd-threaded.wasm");
-let wasmInitMode = "single";
+const mjsPath = path.join(path.dirname(wasmPath), "ort-wasm-simd-threaded.mjs");
+const threadedGlueExists = fs.existsSync(mjsPath);
 
 function resolveWasmThreads() {
   const envVal = Number(process.env.KULO_RAWRAG_WASM_THREADS);
@@ -27,38 +29,19 @@ function fallbackSingleThreadOrtWasm() {
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.proxy = false;
   ort.env.logLevel = "error";
-  wasmInitMode = "single";
 }
 
 function initOrtWasm() {
   const threads = resolveWasmThreads();
   ort.env.wasm.proxy = false;
   ort.env.logLevel = "error";
-  if (threads > 1) {
+  if (threads > 1 && threadedGlueExists) {
     ort.env.wasm.wasmBinary = undefined;
-    ort.env.wasm.wasmPaths = path.dirname(wasmPath) + "/";
+    // Pass file:// URL for ESM import(mjs) (Windows + POSIX) and native fs path for wasm locateFile.
+    ort.env.wasm.wasmPaths = { mjs: pathToFileURL(mjsPath).href, wasm: wasmPath };
     ort.env.wasm.numThreads = threads;
-    wasmInitMode = "threaded";
   } else {
     fallbackSingleThreadOrtWasm();
-  }
-}
-
-async function createSessionWithFallback(modelBytes) {
-  try {
-    return await ort.InferenceSession.create(modelBytes, {
-      executionProviders: ["wasm"],
-      graphOptimizationLevel: "all",
-    });
-  } catch (err) {
-    if (wasmInitMode === "threaded" && ort.env.wasm.numThreads > 1) {
-      fallbackSingleThreadOrtWasm();
-      return await ort.InferenceSession.create(modelBytes, {
-        executionProviders: ["wasm"],
-        graphOptimizationLevel: "all",
-      });
-    }
-    throw err;
   }
 }
 
@@ -271,7 +254,10 @@ async function handle(req) {
     const tokPath = path.join(req.dir, "tokenizer.json");
     const tokenizer = loadUnigramTokenizer(tokPath);
     const modelBytes = fs.readFileSync(modelPath);
-    const session = await createSessionWithFallback(modelBytes);
+    const session = await ort.InferenceSession.create(modelBytes, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
     let dim = 0;
     if (role === "embedding") {
       const seq = [tokenizer.encodeSingle(req.mode === "e5" ? "query: ping" : "ping", 32)];

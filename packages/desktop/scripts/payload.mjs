@@ -430,7 +430,7 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   if (existsSync(hubScripts)) for (const n of await fs.readdir(hubScripts)) if (!keepHubScripts.has(n)) await rmForce(join(hubScripts, n), true);
   try {
     const ortDist = dirname(createRequire(hb("package.json")).resolve("onnxruntime-web/ort-wasm-simd-threaded.wasm"));
-    const keepOrt = new Set(["ort.wasm.bundle.min.mjs", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]);
+    const keepOrt = new Set(["ort.node.min.mjs", "ort.wasm.bundle.min.mjs", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]);
     if (existsSync(ortDist)) for (const n of await fs.readdir(ortDist)) if (!keepOrt.has(n)) await rmForce(join(ortDist, n), true);
   } catch { /* onnxruntime-web optional in non-hub layouts */ }
   await cpRec(join(srcRoot, "packages/web/dist"), st("web/dist"));
