@@ -396,7 +396,11 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   check((await readJson(join(srcRoot, "package.json"))).name === "kulo-monorepo", "候选源码不是 Kulo 工作区。");
   check(["darwin", "linux", "win32"].includes(plat), `不支持的运行制品构建平台：${plat}`);
 
-  const pnpm = resolvePnpmInvocation(srcRoot), env = isWin(plat) ? { ...process.env, pnpm_config_node_linker: "hoisted" } : process.env;
+  const pnpm = resolvePnpmInvocation(srcRoot), env = {
+    ...process.env,
+    pnpm_config_hoist_workspace_packages: "false",
+    ...(isWin(plat) ? { pnpm_config_node_linker: "hoisted" } : {}),
+  };
   await withPreservedWorkspaceState(srcRoot, async () => {
     try {
       await run(pnpm.command, [...pnpm.prefixArgs, "--filter", "@kulo/desktop", "deploy", "--legacy", "--prod", stage],
