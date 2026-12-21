@@ -540,6 +540,15 @@ describe("packaged release identity, recovery runtime, links, broker, and CLI dr
     const smokeRt = td();
     writeTree(smokeRt, { "recovery/package.json": '{"type":"module"}', "recovery/index.js": "export {};\n" });
     is(await runPackagedSmokeTest(process.execPath, piStage, smokeRt), undefined);
+    if (process.platform !== "win32") {
+      const llamaBin = j(piStage, `node_modules/@kulo/hub/native/llama-${process.platform}-${process.arch}/llama-server`);
+      md(path.dirname(llamaBin));
+      fs.writeFileSync(llamaBin, "#!/bin/sh\necho 'version: 1.2.0-test' >&2\n", { mode: 0o755 });
+      is(await runPackagedSmokeTest(process.execPath, piStage, smokeRt), undefined);
+      fs.writeFileSync(llamaBin, "#!/bin/sh\necho 'broken' >&2\nexit 1\n", { mode: 0o755 });
+      await rej(runPackagedSmokeTest(process.execPath, piStage, smokeRt), "内置 GPU 推理引擎自检失败");
+      rm(path.dirname(llamaBin), { recursive: true });
+    }
     const savedWasm = fs.readFileSync(piWasm);
     fs.writeFileSync(piWasm, "not-valid-wasm");
     await rej(runPackagedSmokeTest(process.execPath, piStage, smokeRt));
