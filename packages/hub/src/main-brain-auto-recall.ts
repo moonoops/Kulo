@@ -98,7 +98,7 @@ export function formatRecalledMemoryBlock(hits: readonly BuiltinMemoryRecallHit[
     hits.map((h) => ({ text: h.content, date: formatMemoryDate(h) || undefined })),
     {
       openTag: RECALLED_MEMORY_OPEN,
-      note: "Partial preview (not exhaustive; verify exact speaker/entity/scope match, abstain on mismatch, search history for lists/counts).",
+      note: "Partial preview of L2 summaries (not exhaustive; prefer verbatim history on conflict — verify exact dates/counts/speaker via history_search/read; abstain on mismatch).",
       redact,
     },
   );

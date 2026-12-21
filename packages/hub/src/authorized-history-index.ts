@@ -5,9 +5,12 @@ import { denied, signature, type AuthorizedText, type HistorySourceAccess } from
 import { blobToFloat32, dotProduct, float32ToBlob, l2Normalize, tokenizeForMemoryFts } from "./memory-text-tokens.js";
 import type { HistoryQuery } from "./history-relevance.js";
 import { rankHistory, type HistoryFragment } from "./history-ranking.js";
-import { chunkForRawRag } from "./rawrag-chunker.js";
+import {
+  RAWRAG_WINDOW_MAX_CHARS, RAWRAG_WINDOW_MAX_GAP_MS, chunkDialogueTurnsForRawRag,
+  type RawRagDialogueTurn,
+} from "./rawrag-chunker.js";
 import { diversifyByGroup, filterAdaptiveVectorHits } from "./rawrag-ranking.js";
-export { chunkForRawRag } from "./rawrag-chunker.js";
+export { chunkDialogueTurnsForRawRag, chunkForRawRag } from "./rawrag-chunker.js";
 
 const schema = `
 CREATE TABLE IF NOT EXISTS positions(
@@ -42,7 +45,7 @@ CREATE TABLE IF NOT EXISTS semantic_chunks(
   id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES positions(cid) ON DELETE CASCADE,
   eid INTEGER NOT NULL, project TEXT, role TEXT NOT NULL, created INTEGER NOT NULL,
   first_id INTEGER NOT NULL, last_id INTEGER NOT NULL, digest TEXT NOT NULL,
-  offset INTEGER NOT NULL, text TEXT NOT NULL, UNIQUE(cid,eid,offset)
+  offset INTEGER NOT NULL, text TEXT NOT NULL, window_eids TEXT, UNIQUE(cid,eid,offset)
 );
 CREATE INDEX IF NOT EXISTS idx_semantic_chunks_scope ON semantic_chunks(cid,role,created);
 CREATE TABLE IF NOT EXISTS chunk_vectors(
@@ -53,14 +56,20 @@ CREATE INDEX IF NOT EXISTS idx_chunk_vectors_model ON chunk_vectors(model_key,ch
 CREATE TEMP TABLE selected(cid INTEGER PRIMARY KEY, version TEXT NOT NULL);
 `;
 
-const PREV_TURN_MAX_GAP_MS = 6 * 3_600_000;
-const withinTurnContextGap = (prevCreated: number, curCreated: number): boolean =>
-  !prevCreated || !curCreated || Math.abs(curCreated - prevCreated) <= PREV_TURN_MAX_GAP_MS;
+function parseWindowEids(raw: string | null | undefined, fallbackEid: number): number[] {
+  if (!raw) return [fallbackEid];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      const ids = parsed.filter((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0);
+      if (ids.length) return ids;
+    }
+  } catch { /* ignore */ }
+  return [fallbackEid];
+}
 
 export type HistoryPosition = { cid: number; version: string; last: number };
-export type HistoryCandidate = {
-  cid: number; eid: number; first_id: number; last_id: number; digest: string; version: string;
-};
+export type HistoryCandidate = { cid: number; eid: number; first_id: number; last_id: number; digest: string; version: string };
 export type HistoryLink = HistoryCandidate & { caller: number; scope: P.MemoryHistoryScope; offset: number; policy: string };
 export const normalizeHistory = (t: string) => t.normalize("NFKC").toLowerCase();
 // Skip other projects' posting lists early. This hint is never an access grant.
@@ -77,16 +86,20 @@ export class AuthorizedHistoryIndex {
       filePath: path.join(dir, "authorized-history.sqlite"), secureDelete: true,
       onOpen: db => {
         db.exec(schema);
+        const cols = db.prepare("PRAGMA table_info(semantic_chunks)").all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === "window_eids")) {
+          db.exec("ALTER TABLE semantic_chunks ADD COLUMN window_eids TEXT");
+        }
         const ver = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-        if (ver >= 4) {
+        if (ver >= 5) {
           this.#backfill = -1;
         } else {
           const hasFragments = Boolean(db.prepare("SELECT 1 FROM fragments LIMIT 1").get());
           if (!hasFragments) {
-            db.exec("PRAGMA user_version = 4");
+            db.exec("PRAGMA user_version = 5");
             this.#backfill = -1;
           } else {
-            // Rebuild semantic_chunks with tail-anchored conditional context while preserving fragments and links.
+            // Rebuild semantic_chunks with multi-turn sliding-window dialogue chunks while preserving fragments and links.
             db.exec("DELETE FROM semantic_chunks");
             this.#backfill = 0;
           }
@@ -107,13 +120,12 @@ export class AuthorizedHistoryIndex {
     this.#db.transaction(db => {
       const add = db.prepare("INSERT OR REPLACE INTO lexemes(rowid,terms) VALUES(?,?)");
       const addChunk = db.prepare(`INSERT OR IGNORE INTO semantic_chunks
-        (cid,eid,project,role,created,first_id,last_id,digest,offset,text) VALUES(?,?,?,?,?,?,?,?,?,?)`);
+        (cid,eid,project,role,created,first_id,last_id,digest,offset,text,window_eids) VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
       const allFrags = db.prepare("SELECT offset,normalized FROM fragments WHERE cid=? AND eid=? ORDER BY offset ASC");
-      const prevFrag = db.prepare("SELECT created,normalized FROM fragments WHERE cid=? AND eid<? AND offset=0 ORDER BY eid DESC LIMIT 1");
-      for (const row of rows) {
-        add.run(row.id, lexemes(row.normalized, partition(row.project)));
-        if (row.offset !== 0) continue;
-        const frags = allFrags.all(row.cid, row.eid) as Array<{ offset: number; normalized: string }>;
+      const prevFrag = db.prepare("SELECT eid,role,created,normalized FROM fragments WHERE cid=? AND eid<? AND offset=0 ORDER BY eid DESC LIMIT 1");
+      const existingAnchor = db.prepare("SELECT 1 FROM semantic_chunks WHERE cid=? AND eid=? LIMIT 1");
+      const reconstruct = (cid: number, eid: number, fallback: string) => {
+        const frags = allFrags.all(cid, eid) as Array<{ offset: number; normalized: string }>;
         let full = "";
         for (const f of frags) {
           if (!full) full = f.normalized;
@@ -122,14 +134,50 @@ export class AuthorizedHistoryIndex {
             full += f.normalized.slice(overlap);
           }
         }
-        const prev = prevFrag.get(row.cid, row.eid) as { created: number; normalized: string } | undefined;
-        const prevTurnContext = prev && withinTurnContextGap(prev.created, row.created) ? prev.normalized : undefined;
+        return full || fallback;
+      };
+      type TurnMeta = {
+        cid: number; eid: number; project: string | null; role: "user" | "assistant"; created: number;
+        first_id: number; last_id: number; digest: string; text: string;
+      };
+      const byCid = new Map<number, TurnMeta[]>();
+      for (const row of rows) {
+        add.run(row.id, lexemes(row.normalized, partition(row.project)));
+        if (row.offset !== 0) continue;
         const role: "user" | "assistant" = row.role === "assistant" ? "assistant" : "user";
-        for (const ch of chunkForRawRag(full || row.normalized, { createdAt: row.created, role, prevTurnContext })) {
-          addChunk.run(row.cid, row.eid, row.project, role, row.created, row.first_id, row.last_id, row.digest, ch.offset, ch.text);
+        const list = byCid.get(row.cid) ?? [];
+        list.push({
+          cid: row.cid, eid: row.eid, project: row.project, role, created: row.created,
+          first_id: row.first_id, last_id: row.last_id, digest: row.digest,
+          text: reconstruct(row.cid, row.eid, row.normalized),
+        });
+        byCid.set(row.cid, list);
+      }
+      for (const [cid, list] of byCid) {
+        list.sort((a, b) => a.eid - b.eid);
+        const byEid = new Map(list.map((t) => [t.eid, t]));
+        const turns: RawRagDialogueTurn[] = [];
+        const usedAnchors = new Set<number>();
+        const emitOnly = new Set(list.map((t) => t.eid));
+        const prior = prevFrag.get(cid, list[0]!.eid) as { eid: number; role: string; created: number; normalized: string } | undefined;
+        if (prior && (!prior.created || !list[0]!.created || Math.abs(list[0]!.created - prior.created) <= RAWRAG_WINDOW_MAX_GAP_MS)) {
+          const priorText = reconstruct(cid, prior.eid, prior.normalized);
+          if (priorText.length <= RAWRAG_WINDOW_MAX_CHARS) {
+            turns.push({ eid: prior.eid, role: prior.role === "assistant" ? "assistant" : "user", createdAt: prior.created, text: priorText });
+            if (existingAnchor.get(cid, prior.eid)) usedAnchors.add(prior.eid);
+          }
+        }
+        for (const t of list) turns.push({ eid: t.eid, role: t.role, createdAt: t.created, text: t.text });
+        for (const ch of chunkDialogueTurnsForRawRag(turns, { usedAnchorEids: usedAnchors, emitOnlyEids: emitOnly })) {
+          const meta = byEid.get(ch.anchorEid);
+          if (!meta) continue;
+          addChunk.run(
+            cid, meta.eid, meta.project, meta.role, meta.created, meta.first_id, meta.last_id,
+            meta.digest, ch.offset, ch.text, JSON.stringify(ch.windowEids),
+          );
         }
       }
-      if (rows.length < 128) db.exec("PRAGMA user_version = 4");
+      if (rows.length < 128) db.exec("PRAGMA user_version = 5");
     });
     this.#backfill = rows.length < 128 ? -1 : rows.at(-1)!.id;
     return this.#backfill >= 0;
@@ -161,17 +209,13 @@ export class AuthorizedHistoryIndex {
       const add = db.prepare(`INSERT OR IGNORE INTO fragments
         (cid,eid,project,role,created,first_id,last_id,digest,offset,normalized) VALUES(?,?,?,?,?,?,?,?,?,?)`);
       const addChunk = db.prepare(`INSERT OR IGNORE INTO semantic_chunks
-        (cid,eid,project,role,created,first_id,last_id,digest,offset,text) VALUES(?,?,?,?,?,?,?,?,?,?)`);
+        (cid,eid,project,role,created,first_id,last_id,digest,offset,text,window_eids) VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
       const index = db.prepare("INSERT INTO lexemes(rowid,terms) VALUES(?,?)");
       const bucket = partition(source.topic.projectId);
-      let prev: { text: string; createdAt: number } | undefined;
-      if (items.length) {
-        const prior = db.prepare("SELECT created,normalized FROM fragments WHERE cid=? AND eid<? AND offset=0 ORDER BY eid DESC LIMIT 1")
-          .get(cid, items[0]!.id) as { created: number; normalized: string } | undefined;
-        if (prior) prev = { text: prior.normalized, createdAt: prior.created };
-      }
+      const itemMeta = new Map<number, { item: AuthorizedText; digest: string }>();
       for (const item of items) {
         const digest = signature(item);
+        itemMeta.set(item.id, { item, digest });
         // Every valid phrase (<=256 code units) fits in at least one window.
         for (let offset = 0; offset < item.text.length; offset += 768) {
           const end = offset + 1024;
@@ -181,12 +225,30 @@ export class AuthorizedHistoryIndex {
           if (changes) index.run(lastInsertRowid, lexemes(text, bucket));
           if (end >= item.text.length) break;
         }
-        const prevTurnContext = prev && withinTurnContextGap(prev.createdAt, item.createdAt) ? prev.text : undefined;
-        for (const ch of chunkForRawRag(item.text, { createdAt: item.createdAt, role: item.role, prevTurnContext })) {
-          addChunk.run(cid, item.id, source.topic.projectId ?? null, item.role, item.createdAt,
-            item.start, item.end, digest, ch.offset, ch.text);
+      }
+      if (items.length) {
+        const turns: RawRagDialogueTurn[] = [];
+        const usedAnchors = new Set<number>();
+        const emitOnly = new Set(items.map((i) => i.id));
+        const prior = db.prepare("SELECT eid,role,created,normalized FROM fragments WHERE cid=? AND eid<? AND offset=0 ORDER BY eid DESC LIMIT 1")
+          .get(cid, items[0]!.id) as { eid: number; role: string; created: number; normalized: string } | undefined;
+        if (prior && (!prior.created || !items[0]!.createdAt || Math.abs(items[0]!.createdAt - prior.created) <= RAWRAG_WINDOW_MAX_GAP_MS)) {
+          if (prior.normalized.length <= RAWRAG_WINDOW_MAX_CHARS) {
+            turns.push({ eid: prior.eid, role: prior.role === "assistant" ? "assistant" : "user", createdAt: prior.created, text: prior.normalized });
+            if (db.prepare("SELECT 1 FROM semantic_chunks WHERE cid=? AND eid=? LIMIT 1").get(cid, prior.eid)) {
+              usedAnchors.add(prior.eid);
+            }
+          }
         }
-        prev = { text: item.text, createdAt: item.createdAt };
+        for (const item of items) turns.push({ eid: item.id, role: item.role, createdAt: item.createdAt, text: item.text });
+        for (const ch of chunkDialogueTurnsForRawRag(turns, { usedAnchorEids: usedAnchors, emitOnlyEids: emitOnly })) {
+          const entry = itemMeta.get(ch.anchorEid);
+          if (!entry) continue;
+          addChunk.run(
+            cid, entry.item.id, source.topic.projectId ?? null, entry.item.role, entry.item.createdAt,
+            entry.item.start, entry.item.end, entry.digest, ch.offset, ch.text, JSON.stringify(ch.windowEids),
+          );
+        }
       }
     });
   }
@@ -325,6 +387,17 @@ export class AuthorizedHistoryIndex {
       WHERE f.cid=? AND f.eid>? AND f.offset=0 ORDER BY f.eid ASC LIMIT 1`).get(cid, eid) as HistoryCandidate | undefined;
     return { prev, next };
   }
+  candidatesByEids(cid: number, eids: readonly number[]): Map<number, HistoryCandidate> {
+    const out = new Map<number, HistoryCandidate>();
+    const clean = [...new Set(eids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (!clean.length) return out;
+    const rows = this.#db.prepare(`SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,p.version
+      FROM fragments f JOIN positions p ON p.cid=f.cid
+      WHERE f.cid=? AND f.offset=0 AND f.eid IN (SELECT value FROM json_each(?))`)
+      .all(cid, JSON.stringify(clean)) as HistoryCandidate[];
+    for (const r of rows) out.set(r.eid, r);
+    return out;
+  }
   previewTexts(items: ReadonlyArray<{ cid: number; eid: number; position?: number }>): Map<number, string> {
     const out = new Map<number, string>();
     if (!items.length) return out;
@@ -351,7 +424,7 @@ export class AuthorizedHistoryIndex {
     queryVector: Float32Array,
     modelKey: string,
     opts: { limit: number; role?: "user" | "all"; after?: number; before?: number; excluded?: ReadonlySet<number>; minCosine?: number; relativeDrop?: number },
-  ): Array<HistoryCandidate & { position: number; text: string; score: number; role: "user" | "assistant"; created: number }> {
+  ): Array<HistoryCandidate & { position: number; text: string; score: number; role: "user" | "assistant"; created: number; windowEids: number[] }> {
     const normQ = l2Normalize(queryVector);
     if (!sources.length || !normQ) return [];
     this.#select(sources);
@@ -361,17 +434,18 @@ export class AuthorizedHistoryIndex {
       opts.before != null ? " AND sc.created<?" : "",
     ].join("");
     const bounds = [opts.after, opts.before].filter((v): v is number => v != null);
-    const rows = this.#db.prepare(`SELECT sc.cid,sc.eid,sc.first_id,sc.last_id,sc.digest,s.version,sc.offset,sc.text,sc.role,sc.created,v.vector
+    const rows = this.#db.prepare(`SELECT sc.cid,sc.eid,sc.first_id,sc.last_id,sc.digest,s.version,sc.offset,sc.text,sc.role,sc.created,sc.window_eids,v.vector
       FROM semantic_chunks sc
       JOIN selected s ON s.cid=sc.cid
       JOIN positions p ON p.cid=s.cid AND p.version=s.version
       JOIN chunk_vectors v ON v.chunk_id=sc.id
       WHERE v.model_key=?${filters}`)
-      .all(modelKey, ...bounds) as Array<HistoryCandidate & { offset: number; text: string; role: "user" | "assistant"; created: number; vector: Uint8Array }>;
+      .all(modelKey, ...bounds) as Array<HistoryCandidate & { offset: number; text: string; role: "user" | "assistant"; created: number; window_eids: string | null; vector: Uint8Array }>;
     const minCos = opts.minCosine ?? 0.35;
-    const byEid = new Map<number, HistoryCandidate & { position: number; text: string; score: number; role: "user" | "assistant"; created: number }>();
+    const byEid = new Map<number, HistoryCandidate & { position: number; text: string; score: number; role: "user" | "assistant"; created: number; windowEids: number[] }>();
     for (const r of rows) {
-      if (opts.excluded?.has(r.eid)) continue;
+      const windowEids = parseWindowEids(r.window_eids, r.eid);
+      if (opts.excluded?.has(r.eid) && !windowEids.some((id) => !opts.excluded!.has(id))) continue;
       const vec = blobToFloat32(r.vector);
       if (!vec || vec.length !== normQ.length) continue;
       const score = dotProduct(normQ, vec);
@@ -380,7 +454,7 @@ export class AuthorizedHistoryIndex {
       if (!prev || score > prev.score) {
         byEid.set(r.eid, {
           cid: r.cid, eid: r.eid, first_id: r.first_id, last_id: r.last_id, digest: r.digest,
-          version: r.version, position: r.offset, text: r.text, score, role: r.role, created: r.created,
+          version: r.version, windowEids, position: r.offset, text: r.text, score, role: r.role, created: r.created,
         });
       }
     }
@@ -396,7 +470,9 @@ export class AuthorizedHistoryIndex {
       relativeDrop: opts.relativeDrop,
     });
     if (sources.length >= 2) {
-      const maxPerGroup = sources.length >= 6 ? 4 : Math.max(3, Math.ceil(opts.limit / 4));
+      const maxPerGroup = sources.length >= 6
+        ? Math.max(4, Math.ceil(opts.limit / Math.min(sources.length, 16)))
+        : Math.max(3, Math.ceil(opts.limit / 4));
       return diversifyByGroup(filtered, (x) => x.cid, { maxPerGroup, limit: opts.limit });
     }
     return filtered;

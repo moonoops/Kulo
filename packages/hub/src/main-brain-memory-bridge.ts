@@ -14,10 +14,10 @@ import { isSafeMemoryText, type MemoryCallerContext } from "./memory-helpers.js"
 import type { MainBrainToolArgHelpers } from "./main-brain-tools.js";
 import { KuloStateDoc } from "./state.js";
 
-export const MAIN_BRAIN_MEMORY_FIELDS = ["action", "query", "content", "budget", "after", "before", "limit", "scope", "cursor", "ref", "offset", "max_chars", "mode"] as const;
+export const MAIN_BRAIN_MEMORY_FIELDS = ["action", "query", "content", "budget", "after", "before", "limit", "scope", "cursor", "ref", "offset", "max_chars", "mode", "sort"] as const;
 /** Default recall sizes per budget (`limit` overrides; hard cap 20, matching the v0.1.15 orchestrator tool). */
 export const MAIN_BRAIN_RECALL_LIMITS = { low: 5, mid: 10, high: 20, default: 10, max: 20 } as const;
-export const MAIN_BRAIN_HISTORY_LIMITS = { default: 8, max: 20, maxQueryChars: 256, maxNaturalQueryChars: 1024 } as const;
+export const MAIN_BRAIN_HISTORY_LIMITS = { default: 12, max: 20, maxQueryChars: 256, maxNaturalQueryChars: 1024 } as const;
 
 export type MainBrainMemoryBudget = "low" | "mid" | "high";
 export interface MainBrainMemoryCaller { conversationId: number; topicId: string }
@@ -26,7 +26,7 @@ export interface MainBrainMemoryRecallInput extends MainBrainMemoryCaller {
   after?: string; before?: string; afterMs?: number; beforeMs?: number;
 }
 export interface MainBrainMemoryRetainInput extends MainBrainMemoryCaller { content: string; scope?: BuiltinMemoryScopeKind }
-export interface MainBrainHistorySearchOptions { scope?: MemoryHistoryScope; mode?: "phrase" | "keywords"; afterMs?: number; beforeMs?: number; limit?: number; cursor?: string }
+export interface MainBrainHistorySearchOptions { scope?: MemoryHistoryScope; mode?: "phrase" | "keywords"; sort?: "relevance" | "chronological"; afterMs?: number; beforeMs?: number; limit?: number; cursor?: string }
 export interface MainBrainMemoryDeps {
   memoryRecall(input: MainBrainMemoryRecallInput): Promise<unknown>;
   memoryRetain(input: MainBrainMemoryRetainInput): Promise<unknown>;
@@ -66,7 +66,7 @@ export async function dispatchMainBrainMemory(
       ref, offset: h.optInt(a.offset, "offset", 0, Number.MAX_SAFE_INTEGER), limit: h.optInt(a.max_chars, "max_chars", 1, 6000),
     }));
   }
-  if (a.ref !== undefined || a.offset !== undefined || a.max_chars !== undefined || ((a.cursor !== undefined || a.mode !== undefined) && a.action !== "history_search")) {
+  if (a.ref !== undefined || a.offset !== undefined || a.max_chars !== undefined || ((a.cursor !== undefined || a.mode !== undefined || a.sort !== undefined) && a.action !== "history_search")) {
     return h.badArg("引用或分页参数不适用于此操作。");
   }
   const scopeRaw = h.optText(a.scope, "scope", 32);
@@ -89,11 +89,12 @@ export async function dispatchMainBrainMemory(
   }
   if (a.action === "history_search") {
     const mode: MainBrainHistorySearchOptions["mode"] = a.mode === undefined ? undefined : a.mode === "keywords" || a.mode === "phrase" ? a.mode : h.badArg("请选择 phrase 或 keywords。");
+    const sort: MainBrainHistorySearchOptions["sort"] = a.sort === undefined ? undefined : a.sort === "relevance" || a.sort === "chronological" ? a.sort : h.badArg("请选择 relevance 或 chronological。");
     const query = h.reqText(a.query, "检索词", mode === "phrase" ? MAIN_BRAIN_HISTORY_LIMITS.maxQueryChars : MAIN_BRAIN_HISTORY_LIMITS.maxNaturalQueryChars);
     const scope: MemoryHistoryScope | undefined = scopeRaw === undefined ? undefined : scopeRaw === "conversation" || scopeRaw === "topic" ? "conversation" as const
       : scopeRaw === "project" || scopeRaw === "personal" ? scopeRaw : h.badArg("请选择 conversation、personal 或 project 范围。");
     const { afterMs, beforeMs } = dateBounds(a, h);
-    const opts: MainBrainHistorySearchOptions = compact({ scope, afterMs, beforeMs, mode, cursor: h.optText(a.cursor, "cursor", 1024), limit: h.optInt(a.limit, "limit", 1, MAIN_BRAIN_HISTORY_LIMITS.max) });
+    const opts: MainBrainHistorySearchOptions = compact({ scope, afterMs, beforeMs, mode, sort, cursor: h.optText(a.cursor, "cursor", 1024), limit: h.optInt(a.limit, "limit", 1, MAIN_BRAIN_HISTORY_LIMITS.max) });
     return Object.keys(opts).length ? deps.historySearch(turn.conversationId, query, opts) : deps.historySearch(turn.conversationId, query);
   }
   return h.badArg("仅支持 recall/retain/history_search/history_read。");
@@ -160,7 +161,7 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
       const limit = o?.limit ?? MAIN_BRAIN_HISTORY_LIMITS.default;
       if (d.authorizedHistory && (bm.isEffectiveActive() || o?.scope === "personal" || o?.scope === "project")) {
         return d.authorizedHistory.search(convId, compact({
-          query, scope: o?.scope, limit, cursor: o?.cursor, mode: o?.mode,
+          query, scope: o?.scope, limit, cursor: o?.cursor, mode: o?.mode, sort: o?.sort,
           after: o?.afterMs, before: o?.beforeMs === undefined ? undefined : o.beforeMs + 1,
         }));
       }
@@ -175,10 +176,14 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
           ? `Showing ${res.matches.length} matches (more exist). Retry with limit=${MAIN_BRAIN_HISTORY_LIMITS.max} and/or narrower after/before (YYYY-MM-DD) dates if the needed turn is missing.`
           : `Showing ${res.matches.length} matches (more exist). Retry with narrower after/before (YYYY-MM-DD) dates or a more specific query if the needed turn is missing.`)
         : undefined;
+      const matches = res.matches.map((m) => compact({ ...m, date: formatMemoryDate({ createdAt: m.createdAt, updatedAt: m.createdAt }) || undefined }));
+      if (o?.sort === "chronological" && matches.length > 1) {
+        matches.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      }
       return {
         ...res,
         ...(truncated ? { truncated: true, hint } : {}),
-        matches: res.matches.map((m) => compact({ ...m, date: formatMemoryDate({ createdAt: m.createdAt, updatedAt: m.createdAt }) || undefined })),
+        matches,
       };
     },
   };

@@ -555,7 +555,7 @@ export class RawRagService {
 
   async enhanceHistoryHits(
     input: RawRagHistoryCandidateInput,
-  ): Promise<Array<HistoryCandidate & { position: number; semantic: boolean }> | undefined> {
+  ): Promise<Array<HistoryCandidate & { position: number; semantic: boolean; windowEids?: number[] }> | undefined> {
     if (!this.isEnabled() || input.expired?.()) return undefined;
     const isDeep = input.mode === "search";
     const emb = await this.embedQueryForRecall(input.query, {
@@ -566,8 +566,8 @@ export class RawRagService {
 
     const hasRerank = this.hasRerank();
     const candLimit = this.#cfg.rerank
-      ? (this.#cfg.rerank.source === "local" ? (isDeep ? 28 : 10) : (isDeep ? 64 : 16))
-      : Math.max(input.limit * 2, 24);
+      ? (this.#cfg.rerank.source === "local" ? (isDeep ? 36 : 10) : (isDeep ? 128 : 16))
+      : Math.max(input.limit * 2, 36);
     const vecFilter = this.getVectorFilter(hasRerank);
     const vecHits = this.#d.historyIndex.vectorSearch(input.sources, emb.queryVector, emb.embeddingModel, {
       limit: candLimit,
@@ -583,7 +583,7 @@ export class RawRagService {
     const ftsRank = new Map<number, number>();
     const vecRank = new Map<number, number>();
     const byEid = new Map<number, HistoryCandidate & {
-      position: number; text?: string; semantic: boolean; role?: "user" | "assistant"; created?: number;
+      position: number; text?: string; semantic: boolean; role?: "user" | "assistant"; created?: number; windowEids?: number[];
     }>();
 
     input.ftsHits.forEach((h, i) => {
@@ -601,10 +601,11 @@ export class RawRagService {
         prev.semantic = true;
         prev.role ??= v.role;
         prev.created ??= v.created;
+        prev.windowEids ??= v.windowEids;
       } else {
         byEid.set(v.eid, {
           cid: v.cid, eid: v.eid, first_id: v.first_id, last_id: v.last_id, digest: v.digest, version: v.version,
-          position: v.position, text: v.text, semantic: true, role: v.role, created: v.created,
+          position: v.position, text: v.text, semantic: true, role: v.role, created: v.created, windowEids: v.windowEids,
         });
       }
     });
@@ -619,7 +620,9 @@ export class RawRagService {
       || Number(b.role === "user") - Number(a.role === "user")
       || (b.item.created ?? 0) - (a.item.created ?? 0),
     );
-    const poolMaxPerGroup = input.sources.length >= 6 ? 4 : Math.max(3, Math.ceil(candLimit / 4));
+    const poolMaxPerGroup = input.sources.length >= 6
+      ? Math.max(4, Math.ceil(candLimit / Math.min(input.sources.length, 16)))
+      : Math.max(3, Math.ceil(candLimit / 4));
     const merged = input.sources.length >= 2
       ? diversifyByGroup(mergedSorted, (m) => m.item.cid, { maxPerGroup: poolMaxPerGroup, limit: candLimit })
       : mergedSorted.slice(0, candLimit);
@@ -645,6 +648,7 @@ export class RawRagService {
         return fused.map((item) => ({
           cid: item.cid, eid: item.eid, first_id: item.first_id, last_id: item.last_id,
           digest: item.digest, version: item.version, position: item.position, semantic: item.semantic,
+          ...(item.windowEids ? { windowEids: item.windowEids } : {}),
         }));
       }
     }
@@ -655,6 +659,7 @@ export class RawRagService {
     return fallback.map((m) => ({
       cid: m.item.cid, eid: m.item.eid, first_id: m.item.first_id, last_id: m.item.last_id,
       digest: m.item.digest, version: m.item.version, position: m.item.position, semantic: m.item.semantic,
+      ...(m.item.windowEids ? { windowEids: m.item.windowEids } : {}),
     }));
   }
 

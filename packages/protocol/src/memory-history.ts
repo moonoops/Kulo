@@ -13,7 +13,7 @@ export interface MemoryHistorySelection {
 }
 export interface MemoryHistorySearch {
   query: string; scope?: MemoryHistoryScope; limit?: number; cursor?: string;
-  mode?: "phrase" | "keywords"; after?: number; before?: number;
+  mode?: "phrase" | "keywords"; sort?: "relevance" | "chronological"; after?: number; before?: number;
 }
 export interface MemoryHistoryNeighborSnippet {
   role: "user" | "assistant"; date: string; text: string;

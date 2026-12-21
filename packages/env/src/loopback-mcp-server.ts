@@ -416,10 +416,10 @@ const LIFE_ACTIONS = [
 ] as const;
 
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
-  kulo_memory: T("kulo_memory", "Recall facts by query or UTC after/before (YYYY-MM-DD). Limit to 3-4 searches. Retain saves one concise fact (no secrets/health). For authorized quotes use history_search (query <=1024 chars, phrase <=256, personal/project, nextCursor), then history_read by ref. Preserve citation, verify dates/counts and disclose gaps.", O({
+  kulo_memory: T("kulo_memory", "Recall facts by query or UTC after/before (YYYY-MM-DD). Limit 3-4 calls. Retain saves one concise fact (no secrets/health). Use history_search (query <=1024, phrase <=256, personal/project, sort=chronological for timelines, nextCursor) & history_read(ref) for exact quotes. Keep citation, verify dates/counts, state gaps.", O({
     action: E(["recall", "retain", "history_search", "history_read"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),
-    mode: E(["phrase", "keywords"]), ref: S(40), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
+    mode: E(["phrase", "keywords"]), sort: E(["relevance", "chronological"]), ref: S(40), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
   }, ["action"]), false),
   kulo_dispatch: T("kulo_dispatch", "Delegate to an external specialist. For exact models use agent + model_id from kulo_tasks environment. Prefer default workspace_mode, inline_wait_ms up to 24000. If background_running, inform the user and end the turn. Do not poll. Await Kulo relay.", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
@@ -526,7 +526,7 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
       const maxLen = value.mode === "phrase" ? 256 : 1024;
       return typeof value.query === "string" && nonBlank(value.query) && value.query.length <= maxLen;
     }
-    if (value.cursor !== undefined || value.mode !== undefined) return false;
+    if (value.cursor !== undefined || value.mode !== undefined || value.sort !== undefined) return false;
     if (value.action === "retain") return nonBlank(value.content);
     return nonBlank(value.query) || (value.action === "recall" && (nonBlank(value.after) || nonBlank(value.before)));
   }

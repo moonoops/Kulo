@@ -399,7 +399,7 @@ describe("Round 1 (R1.3) Enriched chunks, user_version migration, match-centered
     for (const ch of chunks) expect(ch.text.isWellFormed()).toBe(true);
   });
 
-  it("migrates legacy user_version to v4 preserving links and centers previewTexts on match position", () => {
+  it("migrates legacy user_version to v5 preserving links and centers previewTexts on match position", () => {
     const dir = useTempDir("r1-v3-mig-");
     const file = path.join(dir, "authorized-history.sqlite");
     const src = { cid: 1, version: "v1", topic: {} } as HistorySourceAccess;
@@ -422,7 +422,7 @@ describe("Round 1 (R1.3) Enriched chunks, user_version migration, match-centered
     expect(previews.get(2)).toContain("Mount Rainier");
     index.close();
 
-    // Downgrade to v2 with bare chunks and reopen to verify v4 backfill preserves links & enriches chunks.
+    // Downgrade to v2 with bare chunks and reopen to verify v5 backfill preserves links & enriches chunks.
     const rawDb = new DatabaseSync(file);
     rawDb.exec("UPDATE semantic_chunks SET text='stale bare chunk'; PRAGMA user_version = 2;");
     rawDb.close();
@@ -431,24 +431,27 @@ describe("Round 1 (R1.3) Enriched chunks, user_version migration, match-centered
     expect(index.backfill()).toBe(false);
     expect(index.resolve(ref)).toMatchObject({ cid: 1, eid: 2 });
     const afterDb = new DatabaseSync(file);
-    expect(Number(afterDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(4);
-    const chunk0 = afterDb.prepare("SELECT text FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string };
+    expect(Number(afterDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(5);
+    const chunk0 = afterDb.prepare("SELECT text, window_eids FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string; window_eids: string };
     expect(chunk0.text).toContain("[2024-02-10 | assistant]");
-    expect(chunk0.text).toContain("[Replying to: what mountain trail did we plan?]");
+    expect(chunk0.window_eids).toBe("[2]");
+    const chunk1 = afterDb.prepare("SELECT text, window_eids FROM semantic_chunks WHERE cid=1 AND eid=1 AND offset=0").get() as { text: string; window_eids: string };
+    expect(chunk1.text).toBe("[2024-02-10 | user] what mountain trail did we plan?");
+    expect(chunk1.window_eids).toBe("[1]");
     afterDb.close();
     index.close();
 
-    // Calling backfill() first on an already-v4 DB must lazily open and return false without rewriting semantic_chunks.
+    // Calling backfill() first on an already-v5 DB must lazily open and return false without rewriting semantic_chunks.
     const rawCheck = new DatabaseSync(file);
-    rawCheck.exec("UPDATE semantic_chunks SET text='marker-v4-preserved' WHERE cid=1 AND eid=2 AND offset=0;");
+    rawCheck.exec("UPDATE semantic_chunks SET text='marker-v5-preserved' WHERE cid=1 AND eid=2 AND offset=0;");
     rawCheck.close();
-    const freshV4 = new AuthorizedHistoryIndex(dir);
-    expect(freshV4.backfill()).toBe(false);
-    freshV4.close();
-    const verifyV4 = new DatabaseSync(file);
-    const preserved = verifyV4.prepare("SELECT text FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string };
-    expect(preserved.text).toBe("marker-v4-preserved");
-    verifyV4.close();
+    const freshV5 = new AuthorizedHistoryIndex(dir);
+    expect(freshV5.backfill()).toBe(false);
+    freshV5.close();
+    const verifyV5 = new DatabaseSync(file);
+    const preserved = verifyV5.prepare("SELECT text FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string };
+    expect(preserved.text).toBe("marker-v5-preserved");
+    verifyV5.close();
   });
 
   it("keeps history.read text verbatim while returning authorized prevContext/nextContext neighbor snippets", async () => {

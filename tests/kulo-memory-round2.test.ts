@@ -642,8 +642,8 @@ describe("Round 2 (R2.6) Speaker-Safe Framing, Tail-Anchored Conditional Chunkin
     expect(anaphChunks[0]!.text.startsWith(`[2025-04-10 | user] ${longAnaphoric} [Replying to: `)).toBe(true);
   });
 
-  it("migrates user_version=3 DB to v4 preserving links while re-chunking with tail-anchored conditional context", () => {
-    const dir = useTempDir("kulo-r26-v4-mig-");
+  it("migrates user_version=3 DB to v5 preserving links while re-chunking into multi-turn sliding windows", () => {
+    const dir = useTempDir("kulo-r26-v5-mig-");
     const file = path.join(dir, "authorized-history.sqlite");
     const src = { cid: 1, version: "v1", topic: {} } as HistorySourceAccess;
     const t0 = Date.UTC(2025, 4, 1, 10, 0, 0);
@@ -659,16 +659,17 @@ describe("Round 2 (R2.6) Speaker-Safe Framing, Tail-Anchored Conditional Chunkin
 
     // Simulate a v3 database with old front-anchored [Prev: ...] chunk
     const raw = new DatabaseSync(file);
-    raw.exec("UPDATE semantic_chunks SET text='[2025-05-01 | assistant] [Prev: alice went hiking near banff.] yes, she went in june.' WHERE cid=1 AND eid=2; PRAGMA user_version = 3;");
+    raw.exec("UPDATE semantic_chunks SET text='[2025-05-01 | assistant] [Prev: alice went hiking near banff.] yes, she went in june.' WHERE cid=1 AND eid=1; PRAGMA user_version = 3;");
     raw.close();
 
     index = new AuthorizedHistoryIndex(dir);
     expect(index.backfill()).toBe(false);
     expect(index.resolve(ref)).toMatchObject({ cid: 1, eid: 1 });
     const after = new DatabaseSync(file);
-    expect(Number(after.prepare("PRAGMA user_version").get()?.user_version)).toBe(4);
-    const chunk = after.prepare("SELECT text FROM semantic_chunks WHERE cid=1 AND eid=2 AND offset=0").get() as { text: string };
-    expect(chunk.text).toBe("[2025-05-01 | assistant] yes, she went in june. [Replying to: alice went hiking near banff.]");
+    expect(Number(after.prepare("PRAGMA user_version").get()?.user_version)).toBe(5);
+    const chunk = after.prepare("SELECT text, window_eids FROM semantic_chunks WHERE cid=1 AND eid=1 AND offset=0").get() as { text: string; window_eids: string };
+    expect(chunk.text).toBe("[2025-05-01 | user] alice went hiking near banff.\n[2025-05-01 | assistant] yes, she went in june.");
+    expect(chunk.window_eids).toBe("[1,2]");
     after.close();
     index.close();
   });
@@ -680,8 +681,8 @@ describe("Round 2 (R2.6) Speaker-Safe Framing, Tail-Anchored Conditional Chunkin
     const caller = await hub.createTopic("Ask");
     const t0 = Date.UTC(2025, 4, 24, 10, 0, 0);
 
-    const longEvan = `Evan: ${"Last month was packed with work meetings and errands around town. ".repeat(14)}We finally took my family on a road trip to Jasper National Park to see the turquoise glaciers.`;
-    expect(longEvan.length).toBeGreaterThan(720);
+    const longEvan = `Evan: ${"Last month was packed with work meetings and errands around town. ".repeat(22)}We finally took my family on a road trip to Jasper National Park to see the turquoise glaciers.`;
+    expect(longEvan.length).toBeGreaterThan(1200);
 
     await hub.harness.commit(async (tx) => {
       await tx.appendEntry(KuloUserEntry, src.conversationId as ConversationId, {
@@ -790,8 +791,8 @@ describe("Round 2 (R2.6) Speaker-Safe Framing, Tail-Anchored Conditional Chunkin
       });
       await tx.appendEntry(assistant, src.conversationId as ConversationId, { data: {}, model: [{ ...textTurn("Noted privately."), timestamp: t0 - 9_000 }] });
 
-      // Turn 2: Authorized normal prev turn (with emoji boundary test > 200c)
-      const prevText = `When does the Zurich mountain cable car depart? ${"Detail ".repeat(22)}🚀🎉 end`;
+      // Turn 2: Authorized normal prev turn (with emoji boundary test > 360c)
+      const prevText = `When does the Zurich mountain cable car depart? ${"Detail ".repeat(55)}🚀🎉 end`;
       await tx.appendEntry(KuloUserEntry, src.conversationId as ConversationId, {
         data: { kuloContentVersion: 1, text: prevText, attachments: [], createdAt: t0, projectScope: null },
         model: [{ role: "user", content: prevText, timestamp: t0 }],
@@ -813,14 +814,14 @@ describe("Round 2 (R2.6) Speaker-Safe Framing, Tail-Anchored Conditional Chunkin
     }, BG);
     await history.drain();
 
-    // Match Turn 3: excerpt stays verbatim, prevContext & nextContext populated (<= 200c, UTF-16 well-formed)
+    // Match Turn 3: excerpt stays verbatim, prevContext & nextContext populated (<= 360c, UTF-16 well-formed)
     const res3 = await history.search(caller.conversationId, { query: "Station Alpine-7", scope: "personal" });
     expect(res3.matches).toHaveLength(1);
     const m3 = res3.matches[0]!;
     expect(m3.excerpt).toBe("It departs at 09:30 from Station Alpine-7.");
     expect(m3.prevContext).toMatchObject({ role: "user", date: "2025-06-01" });
     expect(m3.prevContext!.text).toContain("Zurich mountain cable car");
-    expect(m3.prevContext!.text.length).toBeLessThanOrEqual(200);
+    expect(m3.prevContext!.text.length).toBeLessThanOrEqual(360);
     expect((m3.prevContext!.text as string & { isWellFormed(): boolean }).isWellFormed()).toBe(true);
     expect(m3.nextContext).toMatchObject({ role: "user", date: "2025-06-01" });
     expect(m3.nextContext!.text).toContain("Lukas at the lower gondola");

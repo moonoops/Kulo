@@ -38,9 +38,9 @@ export interface HistoryRawRagHook {
     excluded?: ReadonlySet<number>;
     expired?: () => boolean;
     diversify?: boolean;
-  }): Promise<Array<HistoryCandidate & { position: number; semantic: boolean }> | undefined>;
+  }): Promise<Array<HistoryCandidate & { position: number; semantic: boolean; windowEids?: number[] }> | undefined>;
 }
-const PAGE = 128, MAX_TURN = 1024, EVIDENCE_EXCERPT_WIN = 160, SEARCH_EXCERPT_WIN = 720;
+const PAGE = 128, MAX_TURN = 1024, EVIDENCE_EXCERPT_WIN = 160, SEARCH_EXCERPT_WIN = 1200;
 const uint = (value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 const policy = (caller: HistorySourceAccess, source: HistorySourceAccess, scope: P.MemoryHistoryScope) =>
@@ -54,6 +54,8 @@ function sliceSpeakerSafeExcerpt(
   rawOffset: number,
   maxChars: number,
   collapseWhitespace: boolean,
+  snapBoundary = false,
+  minMatchEnd = 0,
 ): { offset: number; excerpt: string; truncatedEnd: boolean } {
   let offset = safeSliceStart(fullText, Math.max(0, rawOffset));
   let prefix = "";
@@ -65,7 +67,26 @@ function sliceSpeakerSafeExcerpt(
     }
   }
   const bodyBudget = Math.max(16, maxChars - prefix.length);
-  const end = safeSliceEnd(fullText, offset + bodyBudget);
+  if (prefix && offset + maxChars >= fullText.length && fullText.length > bodyBudget) {
+    offset = safeSliceStart(fullText, Math.max(offset, fullText.length - bodyBudget));
+  }
+  let end = safeSliceEnd(fullText, offset + bodyBudget);
+  if (snapBoundary && end < fullText.length && bodyBudget >= 120) {
+    const floor = safeSliceStart(fullText, Math.max(offset + Math.floor(bodyBudget * 0.8), minMatchEnd));
+    if (floor < end) {
+      const tail = fullText.slice(floor, end);
+      const hit = Math.max(
+        tail.lastIndexOf("\n"),
+        tail.lastIndexOf("。"),
+        tail.lastIndexOf("！"),
+        tail.lastIndexOf("？"),
+        tail.lastIndexOf(". "),
+        tail.lastIndexOf("! "),
+        tail.lastIndexOf("? "),
+      );
+      if (hit >= 0) end = safeSliceEnd(fullText, floor + hit + 1);
+    }
+  }
   const rawBody = fullText.slice(offset, end);
   const body = collapseWhitespace ? rawBody.replace(/\s+/g, " ").trim() : rawBody;
   return { offset, excerpt: body ? (prefix ? `${prefix}${body}` : body) : "", truncatedEnd: end < fullText.length };
@@ -304,18 +325,28 @@ export class AuthorizedHistory {
       const allowedSet = new Set(visibleSources(access, caller, scope).map((s) => s.cid));
       const collected: Array<{ item: AuthorizedText; hit: HistoryCandidate & { position: number }; offset: number; excerpt: string; truncatedEnd: boolean }> = [];
       const excerpts = new Set<string>();
+      const seenEids = new Set<number>();
       for (const hit of hits) {
         if (expired()) return;
-        if (prep.excluded.has(hit.eid) || !allowedSet.has(hit.cid)) continue;
+        if (!allowedSet.has(hit.cid)) continue;
         const source = access.allowed.get(hit.cid);
         if (!source) continue;
-        const item = await currentText(tx, access, source, hit);
-        if (!item || (userOnly && item.role !== "user") || (!query?.reply && isOnlyQuestion(item.text))) continue;
-        const rawOffset = Math.max(0, Math.min(item.text.length - EVIDENCE_EXCERPT_WIN, hit.position - 60));
+        const verified = await this.#verifyWindowTurns(tx, access, source, hit, prep.excluded);
+        const eligible = verified.filter((v) =>
+          !seenEids.has(v.cand.eid)
+          && (!userOnly || v.item.role === "user")
+          && (query?.reply || !isOnlyQuestion(v.item.text)),
+        );
+        const chosen = eligible.find((v) => v.cand.eid === hit.eid) ?? eligible[0];
+        if (!chosen) continue;
+        const { cand, item } = chosen;
+        const pos = cand.eid === hit.eid ? hit.position : 0;
+        const rawOffset = Math.max(0, Math.min(item.text.length - EVIDENCE_EXCERPT_WIN, pos - 60));
         const { offset, excerpt, truncatedEnd } = sliceSpeakerSafeExcerpt(item.text, rawOffset, EVIDENCE_EXCERPT_WIN, true);
         if (!excerpt || excerpts.has(excerpt)) continue;
         excerpts.add(excerpt);
-        collected.push({ item, hit, offset, excerpt, truncatedEnd });
+        seenEids.add(cand.eid);
+        collected.push({ item, hit: { ...cand, position: pos }, offset, excerpt, truncatedEnd });
         if (collected.length === 3) break;
       }
       if (!collected.length || expired() || !this.#d.active() || this.#d.paused?.()) return;
@@ -348,13 +379,14 @@ export class AuthorizedHistory {
     }, ctx);
   }
   async search(caller: number, input: P.MemoryHistorySearch, ctx: Context = BG): Promise<P.MemoryHistoryResult> {
-    const limit = input?.limit ?? 8;
+    const limit = input?.limit ?? 12;
     const maxQueryLen = input?.mode === "phrase" ? 256 : 1024;
     if (!input || !uint(caller, 1)
       || (input.scope != null && !["conversation", "project", "personal"].includes(input.scope))
       || !uint(limit, 1, 20)
       || typeof input.query !== "string" || !input.query.trim() || input.query.length > maxQueryLen || input.query.includes("\0")
       || (input.mode != null && !["phrase", "keywords"].includes(input.mode))
+      || (input.sort != null && !["relevance", "chronological"].includes(input.sort))
       || (input.after != null && !uint(input.after)) || (input.before != null && !uint(input.before))) invalid();
     const normalized = normalizeHistory(input.query.trim());
     const terms = input.mode === "phrase" ? [normalized] : [...new Set(normalized.split(/\s+/))];
@@ -375,11 +407,11 @@ export class AuthorizedHistory {
         else if (!this.#processing.has(s.cid) && !this.#timer) this.schedule(s.cid);
         scopeVersion.push([s.cid, s.version, mark?.last]);
       }
-      const fingerprint = signature([caller, scope, directQuery?.normalized ?? terms, input.mode, input.after, input.before, scopeVersion, allowRawRag]);
+      const fingerprint = signature([caller, scope, directQuery?.normalized ?? terms, input.mode, input.sort, input.after, input.before, scopeVersion, allowRawRag]);
       const page = input.cursor ? this.#cursors.get(input.cursor) : undefined;
       if (input.cursor !== undefined && page?.signature !== fingerprint) conflict();
       const start = page?.offset ?? 0;
-      const fetchN = allowRawRag ? Math.max(start + limit + 1, 32) : start + limit + 1;
+      const fetchN = allowRawRag ? Math.max(start + limit + 1, 48) : start + limit + 1;
       let usedRelated = Boolean(directQuery);
       let ftsHits: Array<HistoryCandidate & { position?: number; role?: "user" | "assistant"; created?: number }>;
       if (directQuery) {
@@ -412,7 +444,7 @@ export class AuthorizedHistory {
       return { scope, sources, indexed, fingerprint, start, ftsHits, usedRelated };
     }, ctx);
 
-    let hits: Array<HistoryCandidate & { position?: number; semantic?: boolean }>;
+    let hits: Array<HistoryCandidate & { position?: number; semantic?: boolean; windowEids?: number[] }>;
     let usedSemantic = false;
     if (allowRawRag) {
       const enhanced = await this.#rawRag!.enhanceHistoryHits({
@@ -435,25 +467,38 @@ export class AuthorizedHistory {
       const sources = visibleSources(access, caller, scope), here = access.allowed.get(caller)!;
       const allowedSet = new Set(sources.map((s) => s.cid));
       const matches: P.MemoryHistoryMatch[] = [];
+      const seenEids = new Set<number>();
       for (const hit of hits.slice(0, limit)) {
         if (!allowedSet.has(hit.cid)) continue;
         const source = access.allowed.get(hit.cid);
         if (!source) continue;
-        const item = await currentText(tx, access, source, hit);
-        if (!item) continue;
+        const verified = await this.#verifyWindowTurns(tx, access, source, hit);
+        const unvisited = verified.filter((v) => !seenEids.has(v.cand.eid));
+        const active = unvisited.find((v) => v.cand.eid === hit.eid)
+          ?? unvisited.find((v) => v.item.role === "user")
+          ?? unvisited[0];
+        if (!active) continue;
+        const { cand, item } = active;
         const text = normalizeHistory(item.text);
         if (!prep.usedRelated && !usedSemantic && terms.some(t => !text.includes(t))) continue;
+        seenEids.add(cand.eid);
         const termIdx = terms.map(t => text.indexOf(t)).filter(i => i >= 0);
-        const anchor = typeof hit.position === "number" && hit.position > 0
-          ? hit.position : termIdx.length ? Math.min(...termIdx) : (hit.position ?? 0);
+        const hitPos = cand.eid === hit.eid ? hit.position : undefined;
+        const anchor = typeof hitPos === "number" && hitPos > 0
+          ? hitPos : termIdx.length ? Math.min(...termIdx) : (hitPos ?? 0);
         const rawOffset = Math.max(0, Math.min(Math.max(0, item.text.length - SEARCH_EXCERPT_WIN), Math.max(0, anchor - 120)));
-        const { offset, excerpt } = sliceSpeakerSafeExcerpt(item.text, rawOffset, SEARCH_EXCERPT_WIN, false);
-        const ref = this.#index.link(hit, caller, scope, policy(here, source, scope), offset);
-        const { prevContext, nextContext } = await this.#neighborSnippets(tx, access, source, item, RAWRAG_SEARCH_NEIGHBOR_MAX_CHARS);
+        const { offset, excerpt } = sliceSpeakerSafeExcerpt(item.text, rawOffset, SEARCH_EXCERPT_WIN, false, true, anchor + 120);
+        const ref = this.#index.link(cand, caller, scope, policy(here, source, scope), offset);
+        const { prevContext, nextContext } = await this.#windowOrNeighborSnippets(
+          tx, access, source, item, verified, RAWRAG_SEARCH_NEIGHBOR_MAX_CHARS,
+        );
         matches.push(compact({
           ref, citation: citation(ref), role: item.role, createdAt: item.createdAt, date: date(item.createdAt),
           offset, excerpt, totalLength: item.text.length, prevContext, nextContext,
         }));
+      }
+      if (input.sort === "chronological" && matches.length > 1) {
+        matches.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.offset - b.offset);
       }
       let nextCursor;
       if (hits.length > limit) {
@@ -465,12 +510,57 @@ export class AuthorizedHistory {
       const coverage = { scope, eligible: sources.length, indexed: prep.indexed, pending: prep.indexed < sources.length, excluded };
       return compact({
         matches, coverage, nextCursor,
-        hint: "用户事实以 role=user 原话为准，assistant 只证明助理说过，不能补充用户未说的细节。引用保留 citation。核对日期、次数或更正用 history_read，按 nextCursor 翻页。"
+        hint: "用户事实以 role=user 原话为准，assistant 只证明助理说过，不能补充用户未说的细节。引用保留 citation。核对日期、次数或更正用 history_read，时间线/变更可传 sort=\"chronological\"，按 nextCursor 翻页。"
           + (prep.usedRelated || usedSemantic ? "按各自发送日换算相对日期，更正取最新有效值，累计值不能重复相加。同一事件的多次提及只计一次。" : "")
           + (coverage.pending || excluded || nextCursor ? "当前结果仅覆盖部分记录，不能据此推断总数。" : "")
           + (nextCursor ? "" : "若结果只涉及其他人物/主体/范围，立即停止搜索并先明确说明没有所问人物/主体的记录（勿继续循环检索）；多跳、计数或变更追问最多组合补查 3 次，仍缺即明说并停止。"),
       });
     }, ctx);
+  }
+  async #verifyWindowTurns(
+    tx: Tx, access: HistoryAccess, source: HistorySourceAccess,
+    hit: HistoryCandidate & { windowEids?: number[] }, excluded?: ReadonlySet<number>,
+  ): Promise<Array<{ cand: HistoryCandidate; item: AuthorizedText }>> {
+    const eids = hit.windowEids && hit.windowEids.length > 1 ? hit.windowEids : [hit.eid];
+    const candMap = eids.length > 1
+      ? this.#index.candidatesByEids(hit.cid, eids)
+      : new Map<number, HistoryCandidate>([[hit.eid, hit]]);
+    candMap.set(hit.eid, hit);
+    const verified: Array<{ cand: HistoryCandidate; item: AuthorizedText }> = [];
+    for (const weid of eids) {
+      if (excluded?.has(weid)) continue;
+      const cand = candMap.get(weid);
+      if (!cand) continue;
+      const item = await currentText(tx, access, source, cand);
+      if (item) verified.push({ cand, item });
+    }
+    return verified;
+  }
+  async #windowOrNeighborSnippets(
+    tx: Tx, access: HistoryAccess, source: HistorySourceAccess, item: AuthorizedText,
+    verifiedWindow: ReadonlyArray<{ cand: HistoryCandidate; item: AuthorizedText }>, maxChars: number,
+  ): Promise<{ prevContext?: P.MemoryHistoryNeighborSnippet; nextContext?: P.MemoryHistoryNeighborSnippet }> {
+    const withinWindow = (other: AuthorizedText) =>
+      !isTrivialAck(other.text)
+      && (!item.createdAt || !other.createdAt || Math.abs(other.createdAt - item.createdAt) <= 6 * 3_600_000);
+    const prevTurns = verifiedWindow.map((v) => v.item).filter((t) => t.id < item.id && withinWindow(t)).sort((a, b) => a.id - b.id);
+    const nextTurns = verifiedWindow.map((v) => v.item).filter((t) => t.id > item.id && withinWindow(t)).sort((a, b) => a.id - b.id);
+    const packTurns = (turns: AuthorizedText[], primary: AuthorizedText): P.MemoryHistoryNeighborSnippet | undefined => {
+      if (!turns.length) return undefined;
+      const joined = turns.length === 1
+        ? turns[0]!.text
+        : turns.map((t, i) => (i === 0 || t.role === primary.role ? t.text : `[${t.role}] ${t.text}`)).join(" | ");
+      const snippet = truncateNeighborSnippet(joined, maxChars);
+      return snippet ? { role: primary.role, date: date(primary.createdAt), text: snippet } : undefined;
+    };
+    let prevContext = prevTurns.length ? packTurns(prevTurns, prevTurns.at(-1)!) : undefined;
+    let nextContext = nextTurns.length ? packTurns(nextTurns, nextTurns[0]!) : undefined;
+    if (!prevContext || !nextContext) {
+      const fallback = await this.#neighborSnippets(tx, access, source, item, maxChars);
+      prevContext ??= fallback.prevContext;
+      nextContext ??= fallback.nextContext;
+    }
+    return { prevContext, nextContext };
   }
   async #neighborSnippets(
     tx: Tx, access: HistoryAccess, source: HistorySourceAccess, item: AuthorizedText, maxChars: number,

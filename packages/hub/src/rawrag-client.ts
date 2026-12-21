@@ -223,6 +223,25 @@ export async function embedWithProvider(
   return assertUniformDim(out);
 }
 
+const QWEN3_RERANK_MODEL_RE = /qwen3[-_]?rerank/i;
+const QWEN3_RERANK_INSTRUCT = "Given a query about past conversations, retrieve relevant passages that answer the query";
+
+/** Formats query and documents for instruction-aware provider rerankers (Qwen3-Reranker); pass-through for others. */
+export function formatProviderRerankInputs(
+  modelId: string,
+  query: string,
+  documents: readonly string[],
+): { query: string; documents: string[] } {
+  if (!QWEN3_RERANK_MODEL_RE.test(modelId)) {
+    return { query, documents: [...documents] };
+  }
+  const formattedQuery = query.startsWith("<Instruct>:")
+    ? query
+    : `<Instruct>: ${QWEN3_RERANK_INSTRUCT}\n<Query>: ${query}`;
+  const formattedDocs = documents.map((d) => (d.startsWith("<Document>:") ? d : `<Document>: ${d}`));
+  return { query: formattedQuery, documents: formattedDocs };
+}
+
 export async function rerankWithProvider(
   conn: ResolvedRawRagProviderModel,
   query: string,
@@ -234,6 +253,7 @@ export async function rerankWithProvider(
   const adapter = resolveRerankAdapter(conn);
   const headers = providerAuthHeaders(conn.api, apiKey);
   const topN = Math.min(documents.length, Math.max(1, opts.topN ?? documents.length));
+  const formatted = formatProviderRerankInputs(conn.modelId, query, documents);
 
   let rawList: unknown[] | undefined;
   if (adapter === "dashscope-rerank") {
@@ -242,7 +262,7 @@ export async function rerankWithProvider(
       : new URL("/api/v1/services/rerank/text-rerank/text-rerank", url).toString();
     const body = {
       model: conn.modelId,
-      input: { query, documents },
+      input: { query: formatted.query, documents: formatted.documents },
       parameters: { return_documents: false, top_n: topN },
     };
     const json = asRecord(await postJson(endpoint, headers, body, opts, DEFAULT_RERANK_TIMEOUT_MS));
@@ -252,8 +272,8 @@ export async function rerankWithProvider(
     const endpoint = /\/rerank$/i.test(base) ? base : `${base}/rerank`;
     const isVoyage = conn.preset === "voyage" || url.hostname.toLowerCase().endsWith("voyageai.com");
     const body = isVoyage
-      ? { model: conn.modelId, query, documents, top_k: topN, return_documents: false }
-      : { model: conn.modelId, query, documents, top_n: topN, return_documents: false };
+      ? { model: conn.modelId, query: formatted.query, documents: formatted.documents, top_k: topN, return_documents: false }
+      : { model: conn.modelId, query: formatted.query, documents: formatted.documents, top_n: topN, return_documents: false };
     const json = asRecord(await postJson(endpoint, headers, body, opts, DEFAULT_RERANK_TIMEOUT_MS));
     rawList = Array.isArray(json?.results) ? json.results : Array.isArray(json?.data) ? json.data : undefined;
   }

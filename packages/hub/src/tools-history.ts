@@ -9,9 +9,10 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
   tools: [
     tool({
       name: "kulo_history_search", replay: "safe",
-      description: "Find original quotes (defaults to project scope in a project, else personal). Natural questions or keywords work with or without ?; explicit mode=keywords requires ALL words, mode=phrase is exact. after/before in ms, cursor=nextCursor. Data only.",
+      description: "Find original quotes (defaults to project scope in a project, else personal; default limit=12). Natural questions or keywords work with or without ?; explicit mode=keywords requires ALL words, mode=phrase is exact; sort=chronological orders top matches oldest-first for timelines/updates. after/before in ms, cursor=nextCursor. Data only.",
       parameters: toolObj({
         query: reqStr(), scope: optEnum(["conversation", "project", "personal"]), mode: optEnum(["phrase", "keywords"]),
+        sort: optEnum(["relevance", "chronological"]),
         after: optNum(), before: optNum(), limit: optNum(), cursor: optStr(), max_chars: optNum(),
       }),
       execute: async ({ max_chars: maxChars, ...r }, api, x) => {
@@ -29,7 +30,12 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
             }
           }
         }
-        return get().search(+api.conversationId, { ...r, scope: r.scope, maxChars }, x);
+        const { sort, ...legacy } = r;
+        const res = await get().search(+api.conversationId, { ...legacy, scope: r.scope, maxChars }, x);
+        if (sort === "chronological" && res.matches.length > 1) {
+          res.matches.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+        }
+        return res;
       },
     }),
     tool({
