@@ -5,6 +5,11 @@ import {
   previewText, redactDeviceInvitationText, type AssistantItemAction, type AssistantItemView, type ConnectionWorkspaceSnapshot,
   type KuloSettingsView, type LiveStreamState, type SettingsAssistantContext, type TicketCardView, type TopicSummary,
 } from "@kulo/protocol";
+import { isCatAppearance } from "../../components/cat-catalog";
+import { getCatPreferences, saveCatPreferences } from "../../components/cat-preferences";
+import {
+  DEFAULT_USER_AVATAR, getUserProfilePreferences, isUserAvatarValue, saveUserProfilePreferences,
+} from "../../components/user-profile-preferences";
 import { errMsg, getAuthTokenFromUrl, kuloRest, readStored, writeStored, type AssistantWorkspaceView, type TicketDetailSnapshot, type useKuloHubConnection } from "../../kulo-api";
 import type { PreviewableImage } from "../../kulo-composer";
 import { getLanguage, hasStoredLanguage, setLanguage, translate as t } from "../../kulo-i18n";
@@ -96,7 +101,13 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     }));
   };
 
-  const rt = useRef({ imgSeq: 0, dirty, synced: false, adopted: false, sizeClass, revealAsst, enterTarget, runGuarded });
+  const rt = useRef({
+    imgSeq: 0, dirty, synced: false, adopted: false,
+    adoptedAvatar: undefined as string | undefined,
+    adoptedUserAvatar: undefined as string | undefined,
+    adoptedUserName: undefined as string | undefined,
+    sizeClass, revealAsst, enterTarget, runGuarded,
+  });
   Object.assign(rt.current, { dirty, sizeClass, revealAsst, enterTarget, runGuarded });
 
   useEffect(() => {
@@ -141,6 +152,26 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     } else if (!rt.current.synced) {
       rt.current.synced = true;
       void syncPresentationLanguage(settings, getLanguage(), acceptSettings);
+    }
+    const hubAvatar = settings.blocks.presentation.value.avatar;
+    if (hubAvatar && isCatAppearance(hubAvatar) && hubAvatar !== rt.current.adoptedAvatar) {
+      rt.current.adoptedAvatar = hubAvatar;
+      if (getCatPreferences().appearance !== hubAvatar) saveCatPreferences({ appearance: hubAvatar });
+    }
+    const hubUserAvatar = settings.blocks.presentation.value.userAvatar;
+    const resolvedUserAvatar = isUserAvatarValue(hubUserAvatar) ? hubUserAvatar : DEFAULT_USER_AVATAR;
+    if (hubUserAvatar !== rt.current.adoptedUserAvatar) {
+      rt.current.adoptedUserAvatar = hubUserAvatar;
+      if (getUserProfilePreferences().userAvatar !== resolvedUserAvatar) {
+        saveUserProfilePreferences({ userAvatar: resolvedUserAvatar });
+      }
+    }
+    const hubUserName = settings.blocks.presentation.value.userName ?? "";
+    if (hubUserName !== rt.current.adoptedUserName) {
+      rt.current.adoptedUserName = hubUserName;
+      if (getUserProfilePreferences().userName !== hubUserName) {
+        saveUserProfilePreferences({ userName: hubUserName });
+      }
     }
   }, [connected, settings, acceptSettings]);
 

@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID, type Conversation } from "@earendil-works/pi-durable";
+import { canPiModelHandleNativeMedia } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { KuloActionConfirmations } from "../action-confirmations.js";
 import { AmbientModelService } from "../ambient-model-service.js";
@@ -85,7 +86,7 @@ import { LocalVoiceAsr } from "../voice-asr.js";
 import { KuloVoiceCalls } from "../voice-calls.js";
 import { createVoiceContext } from "../voice-context.js";
 import { persistVoiceFact } from "../voice-facts.js";
-import { delegateVoiceRequest } from "../voice-delegation.js";
+import { conversationAcceptsVoiceImage, delegateVoiceRequest } from "../voice-delegation.js";
 import { KuloVoiceService, VoiceError } from "../voice-service.js";
 import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstrap.js";
 import { createHubCapabilityAssembly, type HubCapabilityAssembly } from "./hub-capabilities-wiring.js";
@@ -431,6 +432,9 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
     redact,
     checkTarget: async t => { await checkVoiceTarget(t.topicId, t.conversationId, t.projectScope); },
+    acceptsImage: (t) => t.conversationId !== undefined
+      ? conversationAcceptsVoiceImage({ harness, models, providerId, envs }, t.conversationId)
+      : Promise.resolve(true),
     context: async (topicId, _principalId, resumeCallId, callGroupId) => {
       const cache = await rt._voiceTopic(topicId), st = await harness.snapshot(KuloStateDoc, BG);
       const conversationId = Number(cache.conversation.id);
@@ -440,8 +444,28 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
           voiceCalls.taskUpdated(topicId, tk.id, redact(tk.latestReport.summary), tk.status);
         }
       }
+      const settings = live();
+      let connTimer: ReturnType<typeof setTimeout> | undefined;
+      const connectedApps = await Promise.race([
+        cm.snapshot().then(
+          (snap) => snap.connections
+            .filter((c) => ((c.kind === "app" && c.status === "verified")
+              || (c.kind === "mcp" && !c.mcpDisabled && c.status === "verified"
+                && !(c.mcpTransport === "http" && (c.mcpAuthMode ?? "oauth") === "oauth" && !c.mcpOAuthAuthorized)))
+              && Boolean(c.name.trim()))
+            .map((c) => c.name.trim()),
+          () => [] as string[],
+        ),
+        new Promise<string[]>((resolve) => { connTimer = setTimeout(() => resolve([]), 250); connTimer.unref?.(); }),
+      ]).finally(() => { if (connTimer) clearTimeout(connTimer); });
       const vc = await createVoiceContext({
-        conversation: cache.conversation, harness, state: st, agentName: live().presentation.agentName, projectScope, resumeCallId, callGroupId,
+        conversation: cache.conversation, harness, state: st,
+        agentName: settings.presentation.agentName, userName: settings.presentation.userName,
+        projectScope, resumeCallId, callGroupId,
+        envs: envs(), localEnvId: em.localEnvId,
+        roles: settings.roles, externalClients: settings.externalClients,
+        executionTrustMode: ss.getExecutionTrustMode(),
+        webSearchAvailable: _rt.webSearchAvailable, connectedApps,
         builtinMemoryRecall: bm.isEffectiveActive() ? (inp, ctx) => bm.recallForVoice(inp, ctx) : undefined, redact,
       }, BG);
       return { ...vc, projectScope, conversationId, ...(cache.live.runFailure ? { priorFailureTaskId: cache.live.runFailure.taskId ?? "router" } : {}) };
@@ -601,7 +625,9 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         const chosen = assistant.mainBrain.clientId
           ? clients.find((c) => P.verifiedChatModel(c, assistant.mainBrain!))
           : clients.find((c) => c.envId === em.localEnvId) ?? clients[0];
-        return Boolean(chosen?.capabilityHints?.audioInput);
+        if (!chosen) return false;
+        if (chosen.kind === "pi") return canPiModelHandleNativeMedia("pi", assistant.mainBrain.modelId, record);
+        return Boolean(chosen.capabilityHints?.audioInput);
       }
       const model = models.getModel(assistant.defaultProvider?.trim() || providerId, unwrapThinkingModelId(assistant.defaultModel));
       if (!model) return false;

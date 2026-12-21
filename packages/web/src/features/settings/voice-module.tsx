@@ -5,7 +5,7 @@ import {
   type VoiceLiveProvider as LiveProv, type VoiceSettingsInput as Inp, type VoiceSnapshot as Snap,
   type VoiceSpeed, type VoiceTtsProvider as TtsProv,
 } from "@kulo/protocol";
-import { SelectField, StatusAlert, type SelectOption } from "../../components/ui-primitives";
+import { SelectField, StatusAlert, SwitchRow, type SelectOption } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
@@ -84,6 +84,10 @@ export function voiceToggleInput(s: Snap, sc: TScope, enabled: boolean): Inp {
   const { source, providerId, modelId } = s.asr;
   return { expectedRevision: s.revision, asr: { enabled, ...defined({ source, providerId, modelId }) } };
 }
+export function voiceCallAutoAttachInput(s: Snap, autoAttachFrame: boolean): Inp {
+  const base = scopePayload(s, "call", s.call.enabled, voiceSettingsDraft(s).call);
+  return { ...base, call: { ...base.call!, autoAttachFrame } };
+}
 export const voiceAsrSourceInput = (s: Snap, opt?: Pick<Opt, "providerId" | "modelId">): Inp => ({
   expectedRevision: s.revision,
   asr: opt
@@ -143,8 +147,9 @@ const enableSwitch = (label: string, on: boolean, onChange: (v: boolean) => void
 );
 export function VoiceSettingsFields(p: {
   snapshot: Snap; draft: VoiceSettingsDraft; ttsModels?: readonly Opt[]; liveModels?: readonly Opt[];
-  onChange: (n: VoiceSettingsDraft) => void; onToggle: (sc: Scope, on: boolean) => void; onSubmit?: (sc: Scope) => void;
-  onOpenModels?: () => void; disabled?: boolean; busy?: boolean; switching?: Scope; togglesDisabled?: boolean;
+  onChange: (n: VoiceSettingsDraft) => void; onToggle: (sc: Scope, on: boolean) => void; onToggleAutoAttachFrame?: (on: boolean) => void;
+  onSubmit?: (sc: Scope) => void; onOpenModels?: () => void; disabled?: boolean; busy?: boolean;
+  switching?: Scope; autoAttachPending?: boolean; togglesDisabled?: boolean;
 } & Partial<Record<`${Scope}${"Status" | "Action" | "Feedback" | "Footer"}`, ReactNode>>) {
   useI18n();
   const { snapshot: snap, draft, onChange, onToggle, disabled = false, busy = false, togglesDisabled = disabled } = p;
@@ -188,6 +193,17 @@ export function VoiceSettingsFields(p: {
               </div>
               {slot("Footer")}
             </form>
+            {!isTts && p.onToggleAutoAttachFrame && (
+              <SwitchRow
+                layout="form"
+                label={t("视频任务自动附带画面", "Auto-attach frame for video tasks")}
+                isSelected={snap.call.autoAttachFrame !== false}
+                isDisabled={togglesDisabled}
+                isReadOnly={busy}
+                isPending={p.autoAttachPending}
+                onChange={p.onToggleAutoAttachFrame}
+              />
+            )}
           </SettingsSection>
         );
       })}
@@ -231,7 +247,7 @@ function VoiceSettingsEditor({ snapshot, settings, disabled = false, onDirtyChan
   const recOn = ws.recordingActive;
   const isDirty = (sc: Scope, e = edRef.current) => voiceFormDirty(e.draft, e.base, sc);
   const dirty = { tts: isDirty("tts", ed), call: isDirty("call", ed) };
-  useSettingsPending(bKind === "toggle" || bKind === "save" || bKind === "asr-source");
+  useSettingsPending(bKind === "toggle" || bKind === "auto-frame" || bKind === "save" || bKind === "asr-source");
 
   const updEd = (fn: (cur: VoiceSettingsEditorState) => VoiceSettingsEditorState) => {
     const next = fn(edRef.current);
@@ -283,6 +299,12 @@ function VoiceSettingsEditor({ snapshot, settings, disabled = false, onDirtyChan
     if (cur[sc].enabled === on) return clrErr(sc);
     stopPreview();
     runSnap("toggle", sc, () => ws.save(voiceToggleInput(cur, sc, on)), { expectedRevision: cur.revision }, on);
+  };
+  const toggleAutoAttachFrame = (on: boolean) => {
+    if (locked("call")) return;
+    const cur = latest();
+    if ((cur.call.autoAttachFrame !== false) === on) return clrErr("call");
+    runSnap("auto-frame", "call", () => ws.save(voiceCallAutoAttachInput(cur, on)), { expectedRevision: cur.revision });
   };
   const changeAsr = (key: string) => {
     if (locked("asr")) return;
@@ -410,8 +432,10 @@ function VoiceSettingsEditor({ snapshot, settings, disabled = false, onDirtyChan
       </SettingsSection>
       <VoiceSettingsFields
         snapshot={saved} draft={draft} ttsModels={ttsModels} liveModels={liveModels} onOpenModels={onOpenModels}
-        onToggle={toggle} onSubmit={save} disabled={disabled} togglesDisabled={disabled || callOn} busy={busy}
+        onToggle={toggle} onToggleAutoAttachFrame={toggleAutoAttachFrame} onSubmit={save} disabled={disabled}
+        togglesDisabled={disabled || callOn} busy={busy}
         switching={bKind === "toggle" && bScope !== "asr" ? (bScope as Scope) : undefined}
+        autoAttachPending={bKind === "auto-frame" && bScope === "call"}
         onChange={(next) => {
           if (act.lockRef.current) return;
           stopPreview();

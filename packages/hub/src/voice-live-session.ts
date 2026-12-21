@@ -22,7 +22,7 @@ export function liveSessionOptions(mode?: LiveMode, preference?: SpeechEagerness
   };
 }
 
-const seconds = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= 86400 * 31;
+const seconds = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 86400 * 31;
 
 // The API supplies cumulative seconds, not a money amount. Its duration
 // already includes initialization. Video time is observed on the Hub.
@@ -32,6 +32,7 @@ export class LiveMeter {
   #standby = false;
   #pausedMs = 0;
   #videoMs = 0;
+  #rawSeconds = -1;
   #usage?: VoiceCallUsage;
   get usage() { return this.#usage; }
 
@@ -45,8 +46,9 @@ export class LiveMeter {
   }
 
   sample(raw: unknown, at: number): VoiceCallUsage | undefined {
-    if (!isRecord(raw) || !seconds(raw.seconds) || raw.seconds < (this.#usage?.seconds ?? 0)) return;
+    if (!isRecord(raw) || !seconds(raw.seconds) || raw.seconds < this.#rawSeconds) return;
     this.update(at);
+    this.#rawSeconds = raw.seconds;
     const total = raw.seconds;
     const paused = seconds(raw.paused_seconds) && raw.paused_seconds <= total ? raw.paused_seconds
       : seconds(raw.active_seconds) && raw.active_seconds <= total ? total - raw.active_seconds
@@ -54,8 +56,9 @@ export class LiveMeter {
     const active = total - paused, video = Math.min(active, this.#videoMs / 1000);
     // OpenAI public GPT-Live-1.2 rates in USD/min. Backend work is separate.
     const estimatedUsd = Number(((active * 0.05 + paused * 0.02 + video * 0.02) / 60).toFixed(6));
-    if (this.#usage?.seconds === total && this.#usage.estimatedUsd === estimatedUsd) return;
-    return this.#usage = { seconds: total, estimatedUsd };
+    const roundedSeconds = Math.round(total);
+    if (this.#usage?.seconds === roundedSeconds && this.#usage.estimatedUsd === estimatedUsd) return;
+    return this.#usage = { seconds: roundedSeconds, estimatedUsd };
   }
 }
 

@@ -19,7 +19,7 @@
     --button-bg: transparent; --button-bg-hover: var(--kulo-control-hover); --button-bg-pressed: var(--kulo-control-pressed);
     --button-fg: var(--foreground);
   }
-  .kulo-ui :is(.kulo-composer-button, .kulo-voice-call-circle, .kulo-composer-attachment-action, .kulo-composer-retry-upload, .kulo-jump-to-latest, .kulo-projection-close) {
+  .kulo-ui :is(.kulo-composer-button, .kulo-voice-call-circle, .kulo-composer-attachment-action, .kulo-composer-retry-upload, .kulo-jump-to-latest, .kulo-projection-close, .kulo-cat-picker-remove) {
     border-radius: 50%;
   }
   .kulo-ui .kulo-composer-configure { border-radius: 999px; }
@@ -34,7 +34,7 @@
     --tw-shadow: 0 1px 2px color-mix(in oklab, var(--foreground) 5%, transparent);
     box-shadow: var(--tw-inset-shadow, 0 0 transparent), var(--tw-inset-ring-shadow, 0 0 transparent), var(--tw-ring-offset-shadow, 0 0 transparent), var(--tw-ring-shadow, 0 0 transparent), var(--tw-shadow);
   }
-  .kulo-ui :is(.kulo-voice-bubble, .kulo-jump-to-latest, .kulo-composer-attachment-action, .kulo-composer-retry-upload) {
+  .kulo-ui :is(.kulo-voice-bubble, .kulo-jump-to-latest, .kulo-composer-attachment-action, .kulo-composer-retry-upload, .kulo-cat-picker-remove) {
     --button-bg: var(--default); --button-bg-hover: var(--default-hover); --button-bg-pressed: var(--default-hover); border: 0;
   }
   .kulo-ui .kulo-jump-to-latest { @apply shadow-md; }

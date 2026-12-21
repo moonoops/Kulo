@@ -9,10 +9,15 @@ import {
   type ExternalClientConnection, type LiveStreamState, type MainBrainInstructionDeliveryState,
 } from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import { isRealUserEntry, marksPrivateHealthTurn, privateEntryIds } from "./builtin-memory-entries.js";
+import { isRealUserEntry, marksPrivateHealthTurn, privateEntryIds, stripVoiceDelegationScaffolding } from "./builtin-memory-entries.js";
+export { stripVoiceDelegationScaffolding };
 import { chatReceiptData, chatRoutingData, type ChatMessageSource } from "./chat-submissions.js";
 import { compact, isRecord } from "./core/validation.js";
-import { formatMainBrainMessageHeader } from "./prompts/main-brain-acp.js";
+import {
+  buildMainBrainBindingDelta, buildMainBrainIdentityDelta, buildMainBrainRolesDelta,
+  buildMainBrainSessionSeed, buildMainBrainStaticPrompt, formatMainBrainMessageHeader,
+  type MainBrainPromptContext,
+} from "./prompts/main-brain-acp.js";
 import { CoordinatorEventEntry } from "./state.js";
 import { buildLiveToolActionMeta, normalizeToolActionName } from "./tool-surface.js";
 import { TurnAbortedEntry, formatTurnAbortedModelContent } from "./turn-aborted.js";
@@ -21,6 +26,7 @@ import {
   MAX_INLINE_TEXT_BYTES, MAX_INLINE_TEXT_CHARS, parseUserEntryContent,
   type KuloUploadStore, type StoredUploadRecord,
 } from "./uploads.js";
+import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 // --- Local-Managed Ambient Fallback (never calls paid cloud APIs) ---
 
@@ -267,7 +273,7 @@ export function buildMainBrainAttachmentPromptContext(opts: {
   materializedAttachments?: readonly ExternalAgentInputAttachment[]; redact?: (t: string) => string;
 }): string {
   const redact = opts.redact ?? ((t: string) => t), mat = opts.materializedImageIds;
-  const matAudioIds = new Set<string>(), videoFrameLabels = new Map<string, string[]>(), videoHasAudio = new Set<string>();
+  const matAudioIds = new Set<string>(), matVideoIds = new Set<string>(), videoFrameLabels = new Map<string, string[]>(), videoHasAudio = new Set<string>();
   for (const ma of opts.materializedAttachments ?? []) {
     if (!ma.id) continue;
     const mime = ma.mimeType.toLowerCase();
@@ -280,6 +286,8 @@ export function buildMainBrainAttachmentPromptContext(opts: {
       videoHasAudio.add(ma.id.slice(0, -6));
     } else if (mime.startsWith("audio/")) {
       matAudioIds.add(ma.id);
+    } else if (mime.startsWith("video/")) {
+      matVideoIds.add(ma.id);
     }
   }
   const fbMap = new Map<string, ChatAttachment>(), ids: string[] = [], seen = new Set<string>();
@@ -329,7 +337,7 @@ export function buildMainBrainAttachmentPromptContext(opts: {
       lines.push(line(nativeAudio ? `${baseLabel} · 已附带原生音频输入` : baseLabel));
       const tr = rec.transcript ?? fb?.transcript;
       const text = (tr?.status !== "failed" ? tr?.text?.trim() : "") || fbSnip.audios[audioIdx++] || "";
-      if (text) {
+      if (!nativeAudio && text) {
         if (budget > 0) emitBlock("audio_transcript", `id="${escAttr(rec.id)}"`, text, budget, "…");
         else lines.push(`  (语音转写预算已满，id=${rec.id})`);
       } else if (!nativeAudio) lines.push(`  (${tr?.status === "failed" ? `转写失败${tr.error ? `：${redact(tr.error)}` : ""}` : "无语音转写"}；${hint})`);
@@ -344,14 +352,16 @@ export function buildMainBrainAttachmentPromptContext(opts: {
     } else if (rec.kind === "video") {
       const frames = videoFrameLabels.get(rec.id);
       const hasAud = videoHasAudio.has(rec.id);
-      if (frames?.length || hasAud) {
+      if (matVideoIds.has(rec.id)) {
+        lines.push(line(`视频 · 已附带原生视频输入，${hint}`));
+      } else if (frames?.length || hasAud) {
         const parts: string[] = [];
         if (frames?.length) parts.push(`已回退为 ${frames.length} 帧关键画面（时间点：${frames.join("、")}）`);
         if (hasAud) parts.push("并附带视频原声音频轨");
         lines.push(line(`视频 · ${parts.join("")}，${hint}`));
       } else lines.push(line(`视频 · 未内联，${hint}`));
       const tr = rec.transcript ?? fb?.transcript;
-      if (tr?.status !== "failed" && tr?.text?.trim() && budget > 0) emitBlock("video_transcript", `id="${escAttr(rec.id)}"`, tr.text.trim(), Math.min(MAX_INLINE_TEXT_CHARS, budget));
+      if (!matVideoIds.has(rec.id) && tr?.status !== "failed" && tr?.text?.trim() && budget > 0) emitBlock("video_transcript", `id="${escAttr(rec.id)}"`, tr.text.trim(), Math.min(MAX_INLINE_TEXT_CHARS, budget));
     } else {
       const inlineText = readInline(loaded, rec);
       if (inlineText !== undefined) emitFile("文本文件 · 内容已内联", inlineText);
@@ -434,6 +444,41 @@ export function extractMainBrainEntryPlainText(
   const first = entry.model?.[0] as { timestamp?: unknown; content?: unknown } | undefined;
   const fallbackTs = typeof first?.timestamp === "number" && Number.isFinite(first.timestamp) && first.timestamp > 0 ? first.timestamp : undefined;
 
+  if (VoiceTranscriptEntry.is(entry)) {
+    if (entry.data.incomplete === true) return undefined;
+    const raw = typeof entry.data.text === "string" ? entry.data.text.trim() : "";
+    const text = raw ? redact(raw).trim() : "";
+    if (!text) return undefined;
+    const createdAt = typeof entry.data.createdAt === "number" && Number.isFinite(entry.data.createdAt) && entry.data.createdAt > 0
+      ? entry.data.createdAt : fallbackTs;
+    return compact({
+      role: entry.data.role === "assistant" ? "Kulo（通话）" : "用户（通话）",
+      isUser: entry.data.role === "user",
+      text,
+      createdAt,
+    });
+  }
+  if (entry.kind === "kulo.voice.delegation") {
+    const modelContent = first?.content as UserMessage["content"] | undefined;
+    const parsed = modelContent !== undefined ? parseUserEntryContent(modelContent) : undefined;
+    const rawStored = isRecord(entry.data) && typeof entry.data.rawUserText === "string" ? entry.data.rawUserText.trim() : "";
+    const cleanText = redact(rawStored || (parsed ? stripVoiceDelegationScaffolding(parsed.text) : "")).trim();
+    const dataAtts = isRecord(entry.data) && Array.isArray(entry.data.attachments)
+      ? (entry.data.attachments as readonly unknown[]).filter((a): a is ChatAttachment => isRecord(a) && typeof a.id === "string")
+      : [];
+    const atts = dataAtts.length ? dataAtts : (parsed?.attachments ?? []);
+    const attachmentIds = atts.map((a) => a.id);
+    const attCtx = attachmentIds.length
+      ? buildMainBrainAttachmentPromptContext({ uploads: options?.uploads, attachmentIds, fallbackAttachments: atts, modelContent, redact })
+      : "";
+    const text = [cleanText, attCtx].filter(Boolean).join("\n\n");
+    return text ? compact({
+      role: "用户（通话委派）", isUser: true, text, retryPromptText: cleanText || undefined,
+      attachmentIds: attachmentIds.length ? attachmentIds : undefined,
+      createdAt: chatReceiptData(entry.data).createdAt ?? fallbackTs,
+      source: chatRoutingData(entry).source,
+    }) : undefined;
+  }
   if (KuloUserEntry.is(entry) || UserEntry.is(entry)) {
     const isKulo = KuloUserEntry.is(entry), modelContent = first?.content as UserMessage["content"] | undefined;
     if (!isKulo && modelContent === undefined) return undefined;
@@ -485,24 +530,34 @@ export const buildMainBrainAssistantMessage = (
 export function buildMainBrainDeltaContext(opts: {
   orderedEntries: readonly EntryRecord[]; excludeEntryIds: ReadonlySet<number>; queuedInputEntryIds: ReadonlySet<number>;
   resetSession: boolean; envs: readonly EnvNodeDescriptor[]; uploads?: MainBrainUploadReader; redact: (t: string) => string;
-  onReplay?: (entry: EntryRecord) => void; handover?: boolean;
+  onReplay?: (entry: EntryRecord) => void; handover?: boolean; projectScope?: string | null;
 }): { deltaPrefix: string; fallbackInputEntryId?: number; highestReplayedEntryId?: number; hasPrivateHealth: boolean } {
   const { orderedEntries, excludeEntryIds: excl, queuedInputEntryIds: queued, resetSession, envs, uploads, redact } = opts;
   const minQ = queued.size ? Math.min(...queued) : undefined, maxEx = excl.size ? Math.max(...excl) : undefined;
   let fallbackInputEntryId: number | undefined, hasPrivateHealth = false;
   const cands: Array<{ entry: EntryRecord; id: number; line: string; priv: boolean }> = [];
-  const privateIds = opts.handover ? privateEntryIds(orderedEntries) : undefined;
+  const privateIds = privateEntryIds(orderedEntries);
 
   for (const entry of orderedEntries) {
     const id = Number(entry.id);
     if (queued.has(id) || (minQ !== undefined && id >= minQ)) continue;
-    const isUser = KuloUserEntry.is(entry) || UserEntry.is(entry);
+    const isVoiceDelegation = entry.kind === "kulo.voice.delegation";
+    const isVoiceTranscript = VoiceTranscriptEntry.is(entry);
+    const isUser = KuloUserEntry.is(entry) || UserEntry.is(entry) || isVoiceDelegation;
     if (excl.has(id)) { if (marksPrivateHealthTurn(entry)) hasPrivateHealth = true; continue; }
     if (isUser && maxEx !== undefined && id > maxEx) continue;
     if (isUser) fallbackInputEntryId = id;
+    if (isVoiceTranscript) {
+      if (entry.data.incomplete === true || privateIds.has(id) || marksPrivateHealthTurn(entry)) continue;
+      if (opts.projectScope !== undefined) {
+        const txScope = isRecord(entry.data) && (entry.data.projectScope === null || typeof entry.data.projectScope === "string")
+          ? entry.data.projectScope : undefined;
+        if (opts.projectScope ? txScope !== opts.projectScope : txScope !== undefined && txScope !== null) continue;
+      }
+    }
     const assistantProvider = AssistantEntry.is(entry) ? (entry.model?.[0] as { provider?: unknown } | undefined)?.provider : undefined;
     if (opts.handover) {
-      if ((isUser ? !isRealUserEntry(entry) : !AssistantEntry.is(entry)) || privateIds?.has(id) || marksPrivateHealthTurn(entry)) continue;
+      if ((isUser ? !isRealUserEntry(entry) : (!AssistantEntry.is(entry) && !isVoiceTranscript)) || privateIds.has(id) || marksPrivateHealthTurn(entry)) continue;
       if (KuloUserEntry.is(entry) && entry.data.text?.startsWith('{"type":"kulo.ui.action"')) continue;
       if (isRecord(entry.data) && Array.isArray(entry.data.relayRequestIds)) continue;
     } else if (!resetSession && isMainBrainProviderId(assistantProvider)) continue;
@@ -510,7 +565,7 @@ export function buildMainBrainDeltaContext(opts: {
       && entry.data.attachments.length && entry.data.attachments.every(a => isRecord(a) && a.kind === "audio");
     const ext = extractMainBrainEntryPlainText(entry, { uploads: opts.handover && !voice ? undefined : uploads, redact });
     if (!ext) continue;
-    if (opts.handover && ext.isUser && !voice) {
+    if (opts.handover && ext.isUser && !voice && !isVoiceTranscript) {
       if (!ext.retryPromptText) continue;
       ext.text = ext.retryPromptText;
     }
@@ -549,6 +604,53 @@ export function buildMainBrainDeltaContext(opts: {
 export const MAIN_BRAIN_COMPACTION_FALLBACK_TURNS = 40;
 export const shortPromptHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
 
+export const computeMainBrainRolesHash = (
+  ctx: Pick<MainBrainPromptContext, "language" | "envs" | "roles" | "externalClients" | "redact">,
+): string => shortPromptHash(buildMainBrainRolesDelta(ctx));
+
+export function planMainBrainTurnInstructions(opts: {
+  promptCtx: MainBrainPromptContext;
+  reanchor: boolean;
+  prev?: MainBrainInstructionDeliveryState;
+  preferences?: string;
+  preferencesHash?: string;
+  livingSummary?: string;
+}): {
+  staticPrompt: string;
+  staticHash: string;
+  bindingHash: string;
+  identityHash: string;
+  rolesHash: string;
+  sessionSeed?: string;
+  contextDelta?: string;
+} {
+  const { promptCtx, reanchor, prev, preferences, preferencesHash, livingSummary } = opts;
+  const staticPrompt = buildMainBrainStaticPrompt(promptCtx);
+  const staticHash = shortPromptHash(staticPrompt);
+  const bindingHash = shortPromptHash(JSON.stringify({ p: promptCtx.topicProjectId ?? "", d: promptCtx.topicTargetDeviceId ?? "" }));
+  const identityDelta = buildMainBrainIdentityDelta(
+    { language: promptCtx.language, userName: promptCtx.userName, identityDocuments: promptCtx.identityDocuments, redact: promptCtx.redact },
+    { emitClearedWhenEmpty: true },
+  );
+  const identityHash = shortPromptHash(identityDelta);
+  const rolesDelta = buildMainBrainRolesDelta(promptCtx);
+  const rolesHash = shortPromptHash(rolesDelta);
+  const sessionSeed = reanchor ? (buildMainBrainSessionSeed({ ...promptCtx, livingSummary }) || undefined) : undefined;
+  const deltaParts: string[] = [];
+  if (!reanchor && preferences && prev?.preferencesHash !== preferencesHash) deltaParts.push(preferences);
+  if (!reanchor && prev?.bindingHash !== undefined && prev.bindingHash !== bindingHash) {
+    deltaParts.push(buildMainBrainBindingDelta(promptCtx));
+  }
+  if (!reanchor && prev?.identityHash !== undefined && prev.identityHash !== identityHash) {
+    deltaParts.push(identityDelta);
+  }
+  if (!reanchor && prev?.rolesHash !== undefined && prev.rolesHash !== rolesHash) {
+    deltaParts.push(rolesDelta);
+  }
+  const contextDelta = deltaParts.filter(Boolean).join("\n\n") || undefined;
+  return { staticPrompt, staticHash, bindingHash, identityHash, rolesHash, sessionSeed, contextDelta };
+}
+
 export function shouldReanchorMainBrainInstructions(
   prev: MainBrainInstructionDeliveryState | undefined,
   sameClient: boolean,
@@ -566,6 +668,7 @@ export function advanceMainBrainInstructionState(opts: {
   staticHash: string;
   bindingHash: string;
   identityHash: string;
+  rolesHash?: string;
   preferencesHash?: string;
   compacted?: boolean;
   usedTokens?: number;
@@ -586,6 +689,7 @@ export function advanceMainBrainInstructionState(opts: {
     staticHash: opts.staticHash,
     bindingHash: opts.bindingHash,
     identityHash: opts.identityHash,
+    ...(opts.rolesHash ? { rolesHash: opts.rolesHash } : {}),
     ...(opts.preferencesHash ? { preferencesHash: opts.preferencesHash } : {}),
     turnsSinceBootstrap,
     ...(peakUsedTokens !== undefined ? { peakUsedTokens } : {}),

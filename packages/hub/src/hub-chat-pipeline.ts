@@ -32,7 +32,7 @@ type Att = P.ChatAttachment;
 type Reply = P.ChatReplyReference;
 type Intent = P.AgentDispatchIntent;
 type ConvId = D.ConversationId;
-type Draft = CAD.ChatDeliveryDraft;
+type Draft = CAD.ChatDeliveryDraft & { voiceRawText?: string };
 type UserContent = Parameters<typeof parseUserEntryContent>[0];
 const isUserSub = (t: string) => t === "input" || t === "write";
 const ATT_KEYS = ["id", "name", "kind", "mimeType", "size", "url"] as const;
@@ -56,7 +56,7 @@ export type MessageSubmissionOptions = {
   topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp";
   attachments?: Att[]; replyTo?: Reply; principalId?: string; source?: ChatMessageSource;
   voiceDelegation?: boolean; targetDeviceId?: string; deliveryIntent?: DR.DeliveryIntent;
-  expectedProjectScope?: string | null; voiceUIContext?: string;
+  expectedProjectScope?: string | null; voiceUIContext?: string; voiceRawText?: string;
 };
 export const userDisplayEntry = (
   text: string, attachments: Att[],
@@ -240,13 +240,17 @@ export class HubChatPipeline {
       const ui = this.#red(P.redactSensitiveText(o.voiceUIContext.slice(0, 800)));
       content += `\n[Untrusted app UI data]\n${JSON.stringify(ui)}`;
     }
+    const voiceRawText = o.voiceDelegation && typeof o.voiceRawText === "string" && o.voiceRawText.trim()
+      ? (this.#red(P.redactSensitiveText(o.voiceRawText.trim())).trim() || undefined)
+      : undefined;
     const draft: Draft = compact({
       topicId: c.topicId, conversationId: cid, targetDeviceId: td, projectScope, assistant, assistantRevision, content, receivedAt: at, replyTo,
       ...sources, principalId: o.principalId, requestId: reqId, whenBusy: o.whenBusy ?? "steer",
       source: o.source ? { ...o.source, name: this.#red(o.source.name) } : undefined,
       attachmentIds: (o.attachments ?? []).map((a) => a.id),
       agentDispatchIntent,
-      voiceDelegation: o.voiceDelegation, receipt: intent && { key: intent.key, fingerprint: intent.fingerprint, action: intent.action },
+      voiceDelegation: o.voiceDelegation, voiceRawText,
+      receipt: intent && { key: intent.key, fingerprint: intent.fingerprint, action: intent.action },
     });
     const voiceTarget: CAD.ChatVoiceTarget = {
       topicId: tid, principalId: o.principalId || env.localEnvId, expectedProjectScope: projectScope, expectedConversationId: cid,
@@ -356,7 +360,13 @@ export class HubChatPipeline {
     }
     const cap: Intent = intent ?? { version: 1, targets: [] };
     const entry = d.voiceDelegation
-      ? { kind: "kulo.voice.delegation", data: { ...sh, projectScope: d.projectScope ?? null, targetDeviceId: d.targetDeviceId, agentDispatchIntent: clone(cap) } as unknown as D.JsonObject }
+      ? {
+        kind: "kulo.voice.delegation",
+        data: compact({
+          ...sh, projectScope: d.projectScope ?? null, targetDeviceId: d.targetDeviceId,
+          agentDispatchIntent: clone(cap), rawUserText: d.voiceRawText,
+        }) as unknown as D.JsonObject,
+      }
       : userDisplayEntry(content, prep.attachments, { ...sh, projectScope: d.projectScope ?? null, targetDeviceId: d.targetDeviceId, createdAt: d.receivedAt, agentDispatchIntent: cap }, replyTo);
     const preview = d.voiceDelegation ? undefined : S.summarizeTopicPreview([{ role: "user", text: this.#red(content), createdAt: d.receivedAt }]);
     const br = this.#brain();

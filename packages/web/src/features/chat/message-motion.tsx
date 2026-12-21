@@ -3,7 +3,9 @@ import type { ChatDisplayItem, LiveStreamState } from "@kulo/protocol";
 import { translate as tr } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
 import type { PreviewableImage } from "./asset-preview";
+import { splitBubbleMarkdownSegments } from "./chat-bubble-layout";
 import type { ChatViewItem } from "./reliable-outbox";
+import "./chat-bubbles.css";
 import "./chat-ui.css";
 
 export type EventBind = [EventTarget, string, EventListener, (boolean | AddEventListenerOptions)?];
@@ -196,13 +198,16 @@ export function MessageMotion({ animateEntry = false, scopeKey, className = "", 
 
 const STREAM_CONTAINERS = new Set(["UL", "OL", "BLOCKQUOTE"]);
 
-export function StreamingMessage({ text, onPreviewImage }: { text: string; onPreviewImage?: (image: PreviewableImage) => void }) {
+export function StreamingMessage({ text, onPreviewImage, bubbleMode = false }: { text: string; onPreviewImage?: (image: PreviewableImage) => void; bubbleMode?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const rt = useRef({ seen: new WeakSet<Element>(), running: new Set<Animation>(), count: 0, last: null as Element | null });
   const reduced = useReducedContentMotion();
 
   useLayoutEffect(() => {
-    const md = !reduced && !getReducedContentMotion() ? ref.current?.firstElementChild : null;
+    const markdowns = !reduced && !getReducedContentMotion()
+      ? ref.current?.querySelectorAll(".kulo-chat-markdown")
+      : null;
+    const md = markdowns && markdowns.length ? markdowns[markdowns.length - 1]! : null;
     if (!md) return;
     const r = rt.current;
     const last = md.lastElementChild;
@@ -227,5 +232,17 @@ export function StreamingMessage({ text, onPreviewImage }: { text: string; onPre
   }, [text, reduced]);
 
   useEffect(() => () => rt.current.running.forEach((a) => a.cancel()), []);
+  if (bubbleMode) {
+    const segments = splitBubbleMarkdownSegments(text);
+    return (
+      <div ref={ref} className="kulo-streaming-message kulo-chat-bubble-stack">
+        {segments.map((seg, idx) => (
+          <div key={idx} className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
+            <KuloMarkdown text={seg.text} streaming onPreviewImage={onPreviewImage} />
+          </div>
+        ))}
+      </div>
+    );
+  }
   return <div ref={ref} className="kulo-streaming-message"><KuloMarkdown text={text} streaming onPreviewImage={onPreviewImage} /></div>;
 }

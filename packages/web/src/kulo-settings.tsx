@@ -123,7 +123,7 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
         connectionsLoading={Boolean(p.connectionsLoading)} onOpenSshCredentials={openSshCredentials} />
     ),
     permissions: () => <SystemPermissionsModule envs={envs} connected={connected} entry={p.permissionEntry} onEntryHandled={p.onPermissionEntryHandled} />,
-    appearance: () => <AppearanceModule settings={settings} connected={connected} onSettingsUpdated={p.onSettingsUpdated} />,
+    appearance: () => <AppearanceModule settings={settings} connected={connected} onSettingsUpdated={p.onSettingsUpdated} onDirtyChange={p.onDirtyChange} />,
   };
 
   const content = renderers[module]();

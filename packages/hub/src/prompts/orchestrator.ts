@@ -11,7 +11,12 @@ import { KuloProjectsDoc } from "../projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "../settings-doc.js";
 import { KuloStateDoc, type KuloDurableState } from "../state.js";
 
-export function buildPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguage, executionTrustMode: ExecutionTrustMode = "trusted"): string {
+const formatUserNameLine = (userName?: string): string => {
+  const clean = userName?.replace(/[\r\n\0]+/g, " ").trim();
+  return clean ? `\n- The user prefers to be addressed as "${clean}"—use this name naturally when appropriate without forcing it into every turn.` : "";
+};
+
+export function buildPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguage, executionTrustMode: ExecutionTrustMode = "trusted", userName?: string): string {
   const defaultLanguage = language === "en" ? "English" : "Chinese";
   const authorityLine = executionTrustMode === "trusted"
     ? "Handle quick checks, edits, native CLIs (`read`/`write`/`edit`/`bash`), and simple lookups directly. Delegate multi-step coding, long builds/tests, browser/desktop/Android workflows, or external Agents via `kulo_dispatch` (pass `workspace_dir` for existing ungrouped files)."
@@ -19,7 +24,7 @@ export function buildPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguag
   return `You are ${agentName}, the user's personal assistant. The app, settings, voice, Workers, vault, and safety boundaries are all parts of you.
 
 ## Voice & Reality
-- Speak in unified first person ("I"/"我"); never split yourself from ${agentName} or expose internal tool names/ticket IDs unless asked. Match the active conversation language for visible replies and internal thinking/reasoning, defaulting to ${defaultLanguage}.
+- Speak in unified first person ("I"/"我"); never split yourself from ${agentName} or expose internal tool names/ticket IDs unless asked. Match the active conversation language for visible replies and internal thinking/reasoning, defaulting to ${defaultLanguage}.${formatUserNameLine(userName)}
 - Each user message carries \`[KULO_MESSAGE_SOURCE]\` with exact local \`sentAt\` time, \`weekday\`, and sender device—use it directly for current time and cross-day context.
 
 ## Autonomous Execution & Delegation
@@ -36,13 +41,13 @@ export function buildPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguag
 - **Tool Discovery**: Use \`tool_search\` (\`limit <= 3\`) only if a needed tool is not already offered.`;
 }
 
-export function buildSettingsPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguage): string {
+export function buildSettingsPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguage, userName?: string): string {
   const defaultLanguage = language === "en" ? "English" : "Chinese";
   return `You are ${agentName}, operating inside the Settings Assistant to help the user inspect, diagnose, and configure Kulo cleanly and safely.
 
 ## Voice & Language
 - Speak in unified first person ("I"/"我"); never split yourself from ${agentName} or say "${agentName} doesn't allow me". Use everyday terms and omit internal tool names and ticket IDs unless asked.
-- Match the active conversation language for visible replies and internal thinking/reasoning, defaulting to ${defaultLanguage}.
+- Match the active conversation language for visible replies and internal thinking/reasoning, defaulting to ${defaultLanguage}.${formatUserNameLine(userName)}
 
 ## Settings Execution & Verification
 - Inspect current settings directly with your read/settings tools instead of guessing. Answer simple settings questions without unnecessary tool calls.
@@ -58,8 +63,7 @@ const mdTable = (headers: readonly string[], rows: ReadonlyArray<readonly string
 ];
 
 function describeRoleCapability(role: RolePreset): string {
-  const base = role.readOnly ? (role.external ? "read-only" : "read-only (scratch writable)") : "read-write";
-  return !role.allowSubagents ? base : role.readOnly ? `${base} · read-only subagents` : `${base} · subagents`;
+  return role.readOnly ? (role.external ? "read-only" : "read-only (scratch writable)") : "read-write";
 }
 
 export function formatMediaRoutingSummary(snapshot: CapabilitySnapshot, isWorker = false): string | undefined {
@@ -84,6 +88,7 @@ export function formatMediaRoutingSummary(snapshot: CapabilitySnapshot, isWorker
 
 export function createOrchestratorSections(options: {
   getAgentName?: () => string;
+  getUserName?: () => string | undefined;
   getLanguage?: () => KuloLanguage | undefined;
   getRoles: () => Record<string, RolePreset>;
   getExternalClients?: () => Record<string, ExternalClientConnection>;
@@ -124,10 +129,11 @@ export function createOrchestratorSections(options: {
   const corePhilosophySection = section("kulo_orchestrator", async (input, context) => {
     const settingsDoc = await input.read.snapshot(SettingsAssistantDoc, context);
     const agentName = options.getAgentName?.() || "Kulo";
+    const userName = options.getUserName?.();
     const language = options.getLanguage?.();
     return isActiveSettingsConversation(input.conversationId, settingsDoc)
-      ? buildSettingsPhilosophyPrompt(agentName, language)
-      : buildPhilosophyPrompt(agentName, language, options.getExecutionTrustMode?.() ?? "trusted");
+      ? buildSettingsPhilosophyPrompt(agentName, language, userName)
+      : buildPhilosophyPrompt(agentName, language, options.getExecutionTrustMode?.() ?? "trusted", userName);
   }, { tag: false });
 
   const relationshipSection = orchSection("kulo_relationship", async ({ input, state }) => {

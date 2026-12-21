@@ -34,13 +34,13 @@ const SECTION_BLOCKS: Partial<Record<string, readonly P.SettingsBlockName[]>> = 
 const BLOCK_FIELDS: Partial<Record<P.SettingsBlockName, readonly string[]>> = {
   model: ["defaultProvider", "defaultModel", "thinkingLevel"],
   executor: ["maxConcurrentWorkers", "maxSubagentsPerTicket", "watchdogMinutes", "paused", "completedTaskDisplayHours", "autoArchiveEnabled", "autoArchiveDays"],
-  presentation: ["agentName"],
+  presentation: ["agentName", "userName"],
 };
 const FIELD_LABELS: Record<string, string> = {
   defaultProvider: "默认供应商", defaultModel: "默认模型", thinkingLevel: "思考强度",
   maxConcurrentWorkers: "并发上限", maxSubagentsPerTicket: "子智能体上限", watchdogMinutes: "巡检超时", paused: "暂停新任务",
   completedTaskDisplayHours: "已完成任务显示时长", autoArchiveEnabled: "自动归档", autoArchiveDays: "未活动天数",
-  agentName: "智能体名称", enabled: "启用", label: "名称", whenToUse: "适用任务", prompt: "角色指令",
+  agentName: "智能体名称", userName: "用户称呼", enabled: "启用", label: "名称", whenToUse: "适用任务", prompt: "角色指令",
   readOnly: "只读", allowSubagents: "允许子智能体", provider: "供应商", modelId: "模型",
 };
 const BOOL_FIELDS = new Set(["enabled", "readOnly", "allowSubagents", "paused", "autoArchiveEnabled"]);
@@ -201,7 +201,7 @@ export function parseSettingsUpdateChanges(block: P.SettingsBlockName, rawChange
     if (value !== null && !["string", "number", "boolean"].includes(typeof value)) throw new Error("设置值必须为文本、数字或开关。");
     const name = key.split(".").at(-1)!;
     if (value === null) {
-      if (block === "executor" && name === "completedTaskDisplayHours") continue;
+      if ((block === "executor" && name === "completedTaskDisplayHours") || (block === "presentation" && name === "userName")) continue;
       throw new Error("设置值不能为空。");
     }
     const exp = BOOL_FIELDS.has(name) ? "boolean" : NUM_FIELDS.has(name) ? "number" : "string";

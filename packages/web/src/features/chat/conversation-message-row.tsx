@@ -4,8 +4,15 @@ import {
   getMessageParts, type ChatDisplayItem, type ChatReplyReference, type KuloLanguage,
   type LiveStreamState, type ToolActionStatus, type UiCardSnapshot, type UiValues,
 } from "@kulo/protocol";
+import { CatAvatar } from "../../components/cat-avatar";
+import type { CatAppearance } from "../../components/cat-catalog";
+import { useCatPreferences } from "../../components/cat-preferences";
+import { UserAvatar } from "../../components/user-avatar";
+import { useUserProfilePreferences, type UserAvatarValue } from "../../components/user-profile-preferences";
 import { useI18n } from "../../kulo-i18n";
 import type { PreviewableImage } from "./asset-preview";
+import { resolveChatGroupFlags } from "./chat-bubble-layout";
+import { useChatDisplayPreferences } from "./chat-display-preferences";
 import { ConnectedMessageContent } from "./connected-message-content";
 import { conversationTurnId, isConversationTurn } from "./conversation-scene";
 import { UserDeliveryStatus, visibleChatDeliveryLabel } from "./conversation-scene";
@@ -14,6 +21,7 @@ import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage
 import { submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./reliable-outbox";
 import { KuloThinkingIndicator } from "./thinking-indicator";
 import { VoiceCallSummaryCard } from "./voice-call-summary";
+import "./chat-bubbles.css";
 import "./chat-ui.css";
 
 export {
@@ -168,7 +176,7 @@ export function localizeSystemNoteText(text: string, t: (zh: string, en: string)
   return text;
 }
 
-export function KuloLiveWaitRow({ live, topicKey, showProcess }: { live: LiveStreamState; topicKey: string; showProcess: boolean }) {
+export function KuloLiveWaitRow({ live, topicKey, showProcess, bubbleMode = false }: { live: LiveStreamState; topicKey: string; showProcess: boolean; bubbleMode?: boolean }) {
   const waiting = Boolean(live.busy && !live.streamingText && !live.retrying && !live.activeTools.length && !live.streamingThinking?.trim());
   const [elapsed, setElapsed] = useState(0);
   useEffect(() => {
@@ -179,7 +187,7 @@ export function KuloLiveWaitRow({ live, topicKey, showProcess }: { live: LiveStr
   }, [waiting, topicKey]);
   const st = resolveLiveWaitStatus(live, { elapsedSeconds: elapsed, showProcess });
   return (
-    <div className="flex items-center gap-2.5 py-2 text-xs text-muted">
+    <div className={bubbleMode ? "kulo-live-wait-pill text-xs text-muted" : "flex items-center gap-2.5 py-2 text-xs text-muted"}>
       <KuloThinkingIndicator decorative={Boolean(st.label)} />
       {st.label && (
         <span className="inline-flex min-w-0 items-baseline truncate">
@@ -202,25 +210,47 @@ export interface ConversationMessageRowProps extends RowSharedProps {
   item: ChatViewItem; motionKey: string; animateEntry: boolean; deliveryStatus?: string;
   backup?: PendingSubmissionBackup; editing: boolean; isLastPaused: boolean;
   resumingPaused: boolean; liveBusy: boolean; isLiveTurn: boolean; activeToolIds?: ReadonlySet<string>; trailingContent?: ReactNode;
+  bubbleMode?: boolean; continued?: boolean; hasNextSame?: boolean;
+  agentAvatar?: CatAppearance; agentAnimated?: boolean; userAvatar?: UserAvatarValue; userName?: string;
 }
+
+const isVisibleRow = (item: ChatViewItem, showProcess: boolean): boolean => {
+  if (isSkipped(item.role)) return false;
+  if (item.role === "user") return isConversationTurn(item);
+  if (item.role === "system_note") return true;
+  return Boolean(item.text || item.parts?.length || item.attachments?.length || (showProcess && (item.thinking || item.toolCalls?.length)));
+};
 
 export const ConversationMessageRow = memo(function ConversationMessageRow(p: ConversationMessageRowProps) {
   const { t } = useI18n();
-  const { item, activeTopicId: tid, showProcess: proc, motionKey, animateEntry, isLiveTurn } = p;
+  const { item, activeTopicId: tid, showProcess: proc, motionKey, animateEntry, isLiveTurn, bubbleMode = false, continued = false, hasNextSame = false } = p;
   const contentProps = {
-    item, connected: p.connected, conversationKey: tid, deliveryScope: p.deliveryScope,
+    item, connected: p.connected, conversationKey: tid, deliveryScope: p.deliveryScope, bubbleMode,
     onPreviewImage: p.onPreviewImage, onReply: p.onReply, onSideQuestion: p.onSideQuestion, onNavigateReply: p.onNavigateReply,
   };
   if (item.role === "user") {
     if (!isConversationTurn(item)) return null;
+    const body = (
+      <>
+        <MessageMotion className="w-full" scopeKey={motionKey} animateEntry={animateEntry}><ConnectedMessageContent {...contentProps} /></MessageMotion>
+        <UserDeliveryStatus item={item} status={p.deliveryStatus} backup={p.backup} outboxReady={p.outboxReady} editing={p.editing} isLastPaused={p.isLastPaused} resumingPaused={p.resumingPaused} liveBusy={p.liveBusy} onRetry={p.onRetrySubmission} onEdit={p.onEditSubmission} onResumePaused={p.onResumePaused} />
+      </>
+    );
     return (
       <div
         id={conversationTurnId(tid, item.id)} data-message-id={item.id} data-role="user" tabIndex={-1}
+        data-continued={bubbleMode && continued ? "true" : undefined}
         data-request-id={item.requestId} data-delivery={item.clientSubmission?.state ?? item.delivery}
         className="kulo-message-target flex flex-col items-end gap-1.5"
       >
-        <MessageMotion className="w-full" scopeKey={motionKey} animateEntry={animateEntry}><ConnectedMessageContent {...contentProps} /></MessageMotion>
-        <UserDeliveryStatus item={item} status={p.deliveryStatus} backup={p.backup} outboxReady={p.outboxReady} editing={p.editing} isLastPaused={p.isLastPaused} resumingPaused={p.resumingPaused} liveBusy={p.liveBusy} onRetry={p.onRetrySubmission} onEdit={p.onEditSubmission} onResumePaused={p.onResumePaused} />
+        {bubbleMode ? (
+          <div className="kulo-chat-row" data-role="user" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
+            <div className="kulo-chat-row-body">{body}</div>
+            <div className="kulo-chat-row-avatar" data-spacer={continued || undefined} aria-hidden="true">
+              {!continued && <UserAvatar avatar={p.userAvatar} name={p.userName || t("我", "Me")} size={32} />}
+            </div>
+          </div>
+        ) : body}
       </div>
     );
   }
@@ -235,26 +265,47 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
       : <div className="max-w-full self-center break-words rounded-2xl bg-surface-secondary px-3 py-1 text-center text-xs text-muted">{localizeSystemNoteText(item.text, t)}</div>;
   }
   if (!(item.text || item.parts?.length || item.attachments?.length || (proc && (item.thinking || item.toolCalls?.length)))) return null;
+  const article = (
+    <MessageMotion as="article" scopeKey={motionKey} animateEntry={animateEntry} className="flex w-full min-w-0 flex-col gap-2.5">
+      {proc && item.thinking && (
+        <Disclosure className="rounded-xl border border-border bg-surface-secondary px-3 py-2">
+          <Disclosure.Heading>
+            <Disclosure.Trigger className="flex items-center gap-1.5 text-xs font-medium text-muted hover:text-foreground">
+              <Disclosure.Indicator />{t("思考过程", "Thinking")}
+            </Disclosure.Trigger>
+          </Disclosure.Heading>
+          <Disclosure.Content>
+            <Disclosure.Body className="mt-1.5">
+              <pre className="scrollbar max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-muted">{item.thinking}</pre>
+            </Disclosure.Body>
+          </Disclosure.Content>
+        </Disclosure>
+      )}
+      {proc && item.toolCalls?.length ? <ChatToolStepList toolCalls={item.toolCalls} activeToolIds={isLiveTurn ? p.activeToolIds : undefined} liveBusy={isLiveTurn} /> : null}
+      <ConnectedMessageContent {...contentProps} trailingContent={p.trailingContent} onAdjust={p.onAdjustCard} />
+    </MessageMotion>
+  );
   return (
-    <div data-message-id={item.id} tabIndex={-1} className="kulo-message-target">
-      <MessageMotion as="article" scopeKey={motionKey} animateEntry={animateEntry} className="flex flex-col gap-2.5">
-        {proc && item.thinking && (
-          <Disclosure className="rounded-xl border border-border bg-surface-secondary px-3 py-2">
-            <Disclosure.Heading>
-              <Disclosure.Trigger className="flex items-center gap-1.5 text-xs font-medium text-muted hover:text-foreground">
-                <Disclosure.Indicator />{t("思考过程", "Thinking")}
-              </Disclosure.Trigger>
-            </Disclosure.Heading>
-            <Disclosure.Content>
-              <Disclosure.Body className="mt-1.5">
-                <pre className="scrollbar max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-muted">{item.thinking}</pre>
-              </Disclosure.Body>
-            </Disclosure.Content>
-          </Disclosure>
-        )}
-        {proc && item.toolCalls?.length ? <ChatToolStepList toolCalls={item.toolCalls} activeToolIds={isLiveTurn ? p.activeToolIds : undefined} liveBusy={isLiveTurn} /> : null}
-        <ConnectedMessageContent {...contentProps} trailingContent={p.trailingContent} onAdjust={p.onAdjustCard} />
-      </MessageMotion>
+    <div
+      data-message-id={item.id} data-role="assistant" tabIndex={-1}
+      data-continued={bubbleMode && continued ? "true" : undefined}
+      className="kulo-message-target"
+    >
+      {bubbleMode ? (
+        <div className="kulo-chat-row" data-role="assistant" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
+          <div className="kulo-chat-row-avatar" data-spacer={continued || undefined} aria-hidden="true" title={p.agentName}>
+            {!continued && (
+              <CatAvatar
+                appearance={p.agentAvatar ?? "auto"}
+                animated={Boolean(isLiveTurn && p.agentAnimated)}
+                state={isLiveTurn ? "speaking" : "idle"}
+                className="kulo-chat-cat-avatar"
+              />
+            )}
+          </div>
+          <div className="kulo-chat-row-body">{article}</div>
+        </div>
+      ) : article}
     </div>
   );
 });
@@ -268,16 +319,73 @@ export interface ConversationMessageListProps extends RowSharedProps {
 export function ConversationMessageList(p: ConversationMessageListProps) {
   const { responseMessages, pendingMessages, pendingSubmissions, viewingHistory, live, deliveryStatusNow, lastPausedMessageId, resumingQueuedTopic, animateMessageEntry, animateLiveEntry, isEditingSubmission, ...shared } = p;
   const { activeTopicId: tid, showProcess: proc } = shared;
+  const { chatStyle } = useChatDisplayPreferences();
+  const cat = useCatPreferences();
+  const userProfile = useUserProfilePreferences();
+  const bubbleMode = chatStyle === "bubble";
   const liveId = !viewingHistory ? liveResponseMessageId(responseMessages, live) : undefined;
+  const hasStandaloneLive = !viewingHistory && live.busy && liveId === undefined;
   const toolIds = useMemo(() => new Set(live.activeTools.map((x) => x.callId)), [live.activeTools]);
   const scopes = useMemo(() => responseMotionScopes(responseMessages, pendingMessages, live), [responseMessages, pendingMessages, live.responseId]);
   const pendingMap = useMemo(() => new Map(pendingSubmissions.map((s) => [submissionKey(s), s])), [pendingSubmissions]);
-  const liveNode = !viewingHistory && live.busy ? (
-    <MessageMotion key={scopes.live} as={liveId === undefined ? "article" : "div"} className="flex flex-col gap-2" scopeKey={scopes.live} animateEntry={animateLiveEntry && liveId === undefined}>
-      {live.streamingText ? <StreamingMessage text={live.streamingText} onPreviewImage={shared.onPreviewImage} /> : <KuloLiveWaitRow live={live} topicKey={tid} showProcess={proc} />}
+
+  const groupMeta = useMemo(() => {
+    const visibleResponse = responseMessages.filter((item) => isVisibleRow(item, proc));
+    const visiblePending = pendingMessages.filter((item) => isVisibleRow(item, proc));
+    const speakers: Array<"user" | "assistant" | "system"> = [
+      ...visibleResponse.map((i) => (i.role === "user" ? "user" as const : i.role === "system_note" ? "system" as const : "assistant" as const)),
+      ...(hasStandaloneLive ? ["assistant" as const] : []),
+      ...visiblePending.map((i) => (i.role === "user" ? "user" as const : i.role === "system_note" ? "system" as const : "assistant" as const)),
+    ];
+    const flags = resolveChatGroupFlags(speakers);
+    const byKey = new Map<string, { continued: boolean; hasNextSame: boolean }>();
+    let idx = 0;
+    for (const item of visibleResponse) byKey.set(`r:${item.id}:${item.requestId ?? ""}`, flags[idx++]!);
+    const liveFlags = hasStandaloneLive ? flags[idx++]! : { continued: false, hasNextSame: false };
+    for (const item of visiblePending) byKey.set(`p:${item.id}:${item.requestId ?? ""}`, flags[idx++]!);
+    return { byKey, liveFlags };
+  }, [responseMessages, pendingMessages, proc, hasStandaloneLive]);
+
+  const liveInner = !viewingHistory && live.busy ? (
+    <MessageMotion key={scopes.live} as={liveId === undefined ? "article" : "div"} className="flex w-full min-w-0 flex-col gap-2" scopeKey={scopes.live} animateEntry={animateLiveEntry && liveId === undefined}>
+      {live.streamingText
+        ? <StreamingMessage text={live.streamingText} bubbleMode={bubbleMode} onPreviewImage={shared.onPreviewImage} />
+        : <KuloLiveWaitRow live={live} topicKey={tid} showProcess={proc} bubbleMode={bubbleMode} />}
     </MessageMotion>
   ) : null;
-  const renderRow = (item: ChatViewItem) => {
+
+  const standaloneLiveNode = hasStandaloneLive && liveInner ? (
+    bubbleMode ? (
+      <div
+        key={`live-wrap:${scopes.live}`}
+        data-role="assistant"
+        data-continued={groupMeta.liveFlags.continued || undefined}
+        className="kulo-message-target"
+      >
+        <div
+          className="kulo-chat-row"
+          data-role="assistant"
+          data-bubble="true"
+          data-continued={groupMeta.liveFlags.continued || undefined}
+          data-has-next-same={groupMeta.liveFlags.hasNextSame || undefined}
+        >
+          <div className="kulo-chat-row-avatar" data-spacer={groupMeta.liveFlags.continued || undefined} aria-hidden="true" title={shared.agentName}>
+            {!groupMeta.liveFlags.continued && (
+              <CatAvatar
+                appearance={cat.appearance}
+                animated={cat.animated}
+                state={live.streamingText ? "speaking" : "thinking"}
+                className="kulo-chat-cat-avatar"
+              />
+            )}
+          </div>
+          <div className="kulo-chat-row-body">{liveInner}</div>
+        </div>
+      </div>
+    ) : liveInner
+  ) : null;
+
+  const renderRow = (bucket: "r" | "p") => (item: ChatViewItem) => {
     if (isSkipped(item.role)) return null;
     const user = item.role === "user";
     const sys = item.role === "system_note";
@@ -287,6 +395,7 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     const paused = user && item.id === lastPausedMessageId;
     const isLive = Boolean(asst && proc && item.toolCalls?.length && !viewingHistory && live.busy
       && (item.id === liveId || (live.responseId !== undefined && item.responseId === live.responseId) || item.toolCalls.some((tc) => toolIds.has(tc.id))));
+    const g = groupMeta.byKey.get(`${bucket}:${item.id}:${item.requestId ?? ""}`);
     return (
       <ConversationMessageRow
         key={rowKey} {...shared} item={item} motionKey={String(rowKey)} animateEntry={animateMessageEntry(item)}
@@ -294,9 +403,12 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
         backup={backup} editing={Boolean(backup && isEditingSubmission(backup))} isLastPaused={paused}
         resumingPaused={paused && resumingQueuedTopic === tid} liveBusy={paused && live.busy}
         isLiveTurn={isLive} activeToolIds={isLive ? toolIds : undefined}
-        trailingContent={asst && item.id === liveId ? liveNode : undefined}
+        trailingContent={asst && item.id === liveId ? liveInner : undefined}
+        bubbleMode={bubbleMode} continued={g?.continued} hasNextSame={g?.hasNextSame}
+        agentAvatar={cat.appearance} agentAnimated={cat.animated}
+        userAvatar={userProfile.userAvatar} userName={userProfile.userName}
       />
     );
   };
-  return <>{responseMessages.map(renderRow)}{liveId !== undefined ? null : liveNode}{pendingMessages.map(renderRow)}</>;
+  return <>{responseMessages.map(renderRow("r"))}{standaloneLiveNode}{pendingMessages.map(renderRow("p"))}</>;
 }

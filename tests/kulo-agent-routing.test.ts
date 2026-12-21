@@ -40,6 +40,7 @@ import { userDisplayEntry } from "../packages/hub/src/hub-chat-pipeline.js";
 import { extractDisplayMessages } from "../packages/hub/src/hub-display-projection.js";
 import { formatWorkerRecoveryMessage as fmtRec } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { formatCrossDeviceGuard } from "../packages/hub/src/prompts/external-agent.js";
+import { checkDispatchAdmission } from "../packages/hub/src/ticket-dispatch.js";
 import { createAgentConfigurationToolsExtension, type AgentConfigurationToolsOptions } from "../packages/hub/src/tools-agent-configuration.js";
 import { computerUseSessionId, createComputerUseTools, type ComputerUseScope } from "../packages/hub/src/tools-computer-use.js";
 import { ComputerPreviewClient, type PreviewSocket } from "../packages/web/src/features/computer-preview/preview-client.js";
@@ -479,6 +480,191 @@ describe("Agent Routing Intent, Resolution & Config", () => {
     eq(inferAgentTaskKind("Research SQLite WAL tuning"), "research");
     eq(inferAgentTaskKind("Check disk usage", true), "research");
     eq(inferAgentTaskKind("Update configuration file", false), "coding");
+  });
+
+  it("auto-routes zero-config verified online roles by task kind, readOnly safety, device scope & actionable ambiguity", () => {
+    const base = defaultRolePresets("zh-CN");
+    const bindExt = (id: string, over: Partial<RolePreset> = {}): RolePreset => ({
+      ...base[id]!,
+      external: { kind: "codex", envId: "mac", verifiedAt: 100 },
+      ...over,
+    });
+    const sixRoles: Record<string, RolePreset> = {
+      scout: bindExt("scout"),
+      architect: bindExt("architect"),
+      coder: bindExt("coder"),
+      checker: bindExt("checker"),
+      designer: bindExt("designer"),
+      writer: bindExt("writer"),
+    };
+    const onlineMac = new Set(["mac"]);
+
+    // 1. All 7 task kinds + omitted taskKind defaults on standard 6 verified online roles (zero dispatchPolicy)
+    for (const [taskKind, expectedRole, expectedRo] of [
+      ["research", "scout", true],
+      ["review", "checker", true],
+      ["architecture", "architect", false],
+      ["design", "designer", false],
+      ["writing", "writer", false],
+      ["coding", "coder", false],
+      ["debugging", "coder", false],
+    ] as const) {
+      mo(
+        res({ roles: sixRoles, taskKind, onlineEnvIds: onlineMac }),
+        { role: expectedRole, source: "default", taskKind, readOnly: expectedRo },
+      );
+    }
+    mo(res({ roles: sixRoles, onlineEnvIds: onlineMac }), { role: "coder", source: "default", taskKind: "coding", readOnly: false });
+    mo(
+      res({ roles: sixRoles, workspaceMode: "read_only", onlineEnvIds: onlineMac }),
+      { role: "scout", source: "default", taskKind: "research", readOnly: true },
+    );
+
+    // 2. Priority preservation: explicit mention > explicit role > dispatchPolicy > zero-config auto-match
+    mo(
+      res({ roles: sixRoles, intent: mkIntent("设计师", "designer"), taskKind: "coding", onlineEnvIds: onlineMac }),
+      { role: "designer", source: "explicit", taskKind: "coding", readOnly: false },
+    );
+    mo(
+      res({ roles: sixRoles, requestedRole: "designer", taskKind: "coding", onlineEnvIds: onlineMac }),
+      { role: "designer", source: "orchestrator", taskKind: "coding", readOnly: false },
+    );
+    const withPolicy: Record<string, RolePreset> = {
+      ...sixRoles,
+      architect: { ...sixRoles.architect!, ...pol(["coding"]) },
+    };
+    mo(res({ roles: withPolicy, taskKind: "coding", onlineEnvIds: onlineMac }), { role: "architect", source: "default", taskKind: "coding" });
+    // Uncovered taskKind under partial dispatchPolicy still falls back cleanly to zero-config auto-match
+    mo(res({ roles: withPolicy, taskKind: "design", onlineEnvIds: onlineMac }), { role: "designer", source: "default", taskKind: "design" });
+    // Explicit legacy built-in role without external binding still fails with builtin_worker_removed
+    const partialExt: Record<string, RolePreset> = { ...base, coder: bindExt("coder") };
+    mo(catchErr(() => res({ roles: partialExt, requestedRole: "checker", onlineEnvIds: onlineMac })), { code: "builtin_worker_removed" });
+
+    // 3. Disabled role fallback across ladders
+    for (const [disabledId, taskKind, expectedRole, expectedRo] of [
+      ["coder", "coding", "architect", false],
+      ["coder", "debugging", "architect", false],
+      ["designer", "design", "coder", false],
+      ["writer", "writing", "coder", false],
+      ["architect", "architecture", "coder", false],
+      ["scout", "research", "checker", true],
+      ["checker", "review", "scout", true],
+    ] as const) {
+      const pool = { ...sixRoles, [disabledId]: { ...sixRoles[disabledId]!, enabled: false } };
+      mo(res({ roles: pool, taskKind, onlineEnvIds: onlineMac }), { role: expectedRole, source: "default", taskKind, readOnly: expectedRo });
+    }
+
+    // 4. Read-only safety invariant: write tasks NEVER auto-route to readOnly roles
+    const readOnlyOnly: Record<string, RolePreset> = { scout: sixRoles.scout!, checker: sixRoles.checker! };
+    for (const writeKind of ["coding", "debugging", "architecture", "design", "writing"] as const) {
+      const err = catchErr(() => res({ roles: readOnlyOnly, taskKind: writeKind, onlineEnvIds: onlineMac }));
+      mo(err, { code: "no_external_worker_available", status: 409 });
+      has(String(err), "scout");
+      has(String(err), "checker");
+      has(String(err), "只读");
+    }
+    // Even if `coder` is flipped to readOnly: true, write task skips it and falls back to writable `architect`
+    const roCoderPool = { ...sixRoles, coder: { ...sixRoles.coder!, readOnly: true } };
+    mo(res({ roles: roCoderPool, taskKind: "coding", onlineEnvIds: onlineMac }), { role: "architect", source: "default", taskKind: "coding", readOnly: false });
+
+    // When all read-only roles are disabled:
+    // - Multiple writable roles do NOT guess blindly on research/review -> actionable error listing online agents
+    const writableOnly: Record<string, RolePreset> = {
+      ...sixRoles,
+      scout: { ...sixRoles.scout!, enabled: false },
+      checker: { ...sixRoles.checker!, enabled: false },
+    };
+    const revErr = catchErr(() => res({ roles: writableOnly, taskKind: "review", onlineEnvIds: onlineMac }));
+    mo(revErr, { code: "no_external_worker_available", status: 409 });
+    has(String(revErr), "coder");
+    has(String(revErr), "architect");
+    // - Explicit workspaceMode="read_only" + taskKind="coding" picks `coder` with forced readOnly=true
+    mo(
+      res({ roles: writableOnly, taskKind: "coding", workspaceMode: "read_only", onlineEnvIds: onlineMac }),
+      { role: "coder", source: "default", taskKind: "coding", readOnly: true },
+    );
+
+    // 5. Offline device, unverified, personal bot exclusion & hub-remote cloud role handling
+    const mixedHealth: Record<string, RolePreset> = {
+      coder: bindExt("coder", { external: { kind: "codex", envId: "office", verifiedAt: 100 } }),
+      architect: bindExt("architect", { external: { kind: "codex", envId: "mac" } }), // unverified
+      "grok-personal": extRole("grok-personal", "grok-bot", {
+        label: "Grok Bot",
+        external: { kind: "grok-bot", envId: "hub", executionPlane: "hub", bridgeTransport: "remote_bridge", verifiedAt: 100 },
+      }),
+      designer: bindExt("designer"),
+      "gemini-dr": extRole("gemini-dr", "gemini-deep-research", {
+        label: "Gemini Deep Research",
+        external: { kind: "gemini-deep-research", envId: "hub", executionPlane: "hub", verifiedAt: 100 },
+      }),
+    };
+    // office is offline, architect is unverified, grok-personal is explicit-only, gemini-dr is hub-remote (effectively read-only)
+    // -> only writable online role is `designer`, and only read-only online role is `gemini-dr`!
+    mo(res({ roles: mixedHealth, taskKind: "coding", onlineEnvIds: onlineMac }), { role: "designer", source: "default", taskKind: "coding", readOnly: false });
+    mo(res({ roles: mixedHealth, taskKind: "research", onlineEnvIds: new Set() }), { role: "gemini-dr", source: "default", taskKind: "research", readOnly: true });
+    // Filtering by envId="mac" excludes hub-remote `gemini-dr`, so research falls back to sole online mac role `designer` with readOnly=true
+    mo(res({ roles: mixedHealth, taskKind: "research", envId: "mac", onlineEnvIds: onlineMac }), { role: "designer", source: "default", taskKind: "research", readOnly: true });
+
+    // 6. Single custom role auto-match (writable vs read-only)
+    const soloWritable = { "solo-bot": extRole("solo-bot", "codex", { label: "全能助手", readOnly: false }) };
+    mo(res({ roles: soloWritable, taskKind: "coding", onlineEnvIds: onlineMac }), { role: "solo-bot", source: "default", taskKind: "coding", readOnly: false });
+    mo(res({ roles: soloWritable, taskKind: "research", onlineEnvIds: onlineMac }), { role: "solo-bot", source: "default", taskKind: "research", readOnly: true });
+    mo(res({ roles: soloWritable, taskKind: "review", onlineEnvIds: onlineMac }), { role: "solo-bot", source: "default", taskKind: "review", readOnly: true });
+    mo(res({ roles: soloWritable, workspaceMode: "read_only", onlineEnvIds: onlineMac }), { role: "solo-bot", source: "default", taskKind: "research", readOnly: true });
+
+    const soloReadOnly = { "solo-ro": extRole("solo-ro", "codex", { label: "只读审计", readOnly: true }) };
+    mo(res({ roles: soloReadOnly, taskKind: "research", onlineEnvIds: onlineMac }), { role: "solo-ro", source: "default", taskKind: "research", readOnly: true });
+    mo(res({ roles: soloReadOnly, taskKind: "review", onlineEnvIds: onlineMac }), { role: "solo-ro", source: "default", taskKind: "review", readOnly: true });
+    mo(catchErr(() => res({ roles: soloReadOnly, taskKind: "coding", onlineEnvIds: onlineMac })), { code: "no_external_worker_available" });
+
+    // 7. Ambiguous custom roles -> actionable error listing available online agent IDs & labels; disambiguated by envId or offline filtering
+    const multiDevCustom: Record<string, RolePreset> = {
+      "backend-bot": extRole("backend-bot", "codex", { label: "后端助手", external: { kind: "codex", envId: "mac", verifiedAt: 100 } }),
+      "frontend-bot": extRole("frontend-bot", "claude-code", { label: "前端助手", external: { kind: "claude-code", envId: "office", verifiedAt: 100 } }),
+    };
+    const ambErr = catchErr(() => res({ roles: multiDevCustom, taskKind: "coding", onlineEnvIds: new Set(["mac", "office"]) }));
+    mo(ambErr, { code: "no_external_worker_available", status: 409 });
+    has(String(ambErr), "后端助手 (backend-bot)");
+    has(String(ambErr), "前端助手 (frontend-bot)");
+    mo(
+      res({ roles: multiDevCustom, taskKind: "coding", envId: "office", onlineEnvIds: new Set(["mac", "office"]) }),
+      { role: "frontend-bot", source: "default", taskKind: "coding", readOnly: false },
+    );
+    mo(
+      res({ roles: multiDevCustom, taskKind: "coding", onlineEnvIds: new Set(["mac"]) }),
+      { role: "backend-bot", source: "default", taskKind: "coding", readOnly: false },
+    );
+
+    // 8. isolated_brain self-dispatch preserved when no configured external roles are online, while online configured roles take precedence
+    const agyClient: ExternalClientConnection = {
+      id: "antigravity:mac", kind: "antigravity", envId: "mac", verifiedAt: 100, models: [], updatedAt: 100,
+    };
+    const isoBrain = { enabled: true, provider: "acp:antigravity" as const, posture: "isolated_brain" as const, clientId: agyClient.id, envId: "mac" };
+    mo(
+      res({
+        roles: { coder: bindExt("coder", { enabled: false }) },
+        externalClients: { [agyClient.id]: agyClient },
+        envId: "mac", onlineEnvIds: onlineMac, mainBrain: isoBrain,
+      }),
+      { role: `client:${agyClient.id}`, source: "default", taskKind: "coding", readOnly: false },
+    );
+    mo(
+      res({
+        roles: sixRoles,
+        externalClients: { [agyClient.id]: agyClient },
+        envId: "mac", onlineEnvIds: onlineMac, mainBrain: isoBrain, taskKind: "review",
+      }),
+      { role: "checker", source: "default", taskKind: "review", readOnly: true },
+    );
+
+    // 9. Paused dispatch error reflects current UI path (角色与运行 -> 运行设置)
+    const pausedErr = catchErr(() => checkDispatchAdmission({
+      state: undefined, paused: true,
+      params: { commandId: "cmd-paused", title: "t", goal: "g", scope: "s" },
+      originConversationId: 1, dispatchSource: {}, activeRoles: sixRoles,
+    }));
+    has(String(pausedErr), "角色与运行 -> 运行设置");
+    noHas(String(pausedErr), "设置 -> 并发与运行");
   });
 
   it("adapts opaque call IDs, replays once, validates IDs", async () => {

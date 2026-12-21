@@ -211,6 +211,7 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
       {(!inSet || hasSidebarVoiceCall(voice?.call.call)) && (
         <div className="shrink-0">
           <AgentTerminal agentName={p.agentName} connected={conn} entries={p.terminalEntries} live={p.agentLive} activityScope={tid} tickets={tickets}
+            settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}
             mainChatSelected={!inSet && !ptid && !p.activePersonalBotId && !!curTopic?.master} onAgentClick={p.onAgentClick} onOpenCallTopic={p.onSelectTopic} onCallClosed={onCallClosed} />
         </div>
       )}

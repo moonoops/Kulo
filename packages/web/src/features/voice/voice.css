@@ -9,13 +9,16 @@ span.kulo-voice-call-topic { min-height: var(--kulo-control-height-compact); pad
 .kulo-voice-call-controls { display: flex; align-items: center; justify-content: center; gap: var(--kulo-space-4); }
 .kulo-voice-call-controls[data-video] { flex-wrap: wrap; gap: var(--kulo-control-gap); }
 .kulo-sidebar--video .kulo-navigation-list { margin-inline: 0; }
+.kulo-voice-call-preview-frame {
+  position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden;
+  background: var(--surface-secondary); border: 1px solid var(--kulo-card-edge); border-radius: var(--kulo-control-radius);
+}
+.kulo-voice-call-preview-frame[data-source="screen"] { aspect-ratio: 16 / 10; }
 .kulo-voice-call-preview {
-  width: 100%; aspect-ratio: 16 / 9; max-height: clamp(48px, 100dvh - 560px, 144px); object-fit: contain;
-  background: var(--background); border: 1px solid var(--kulo-card-edge); border-radius: var(--kulo-control-radius);
+  display: block; width: 100%; height: 100%; object-fit: cover; object-position: center;
 }
 @media (max-height: 800px) {
   .kulo-voice-call[data-live] { gap: var(--kulo-space-1); }
-  .kulo-voice-call[data-live] .kulo-voice-call-preview { max-height: clamp(64px, 100dvh - 650px, 144px); }
 }
 .kulo-voice-call-circle { position: relative; flex: none; width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0; }
 .kulo-voice-call-circle > svg { width: 22px; height: 22px; }

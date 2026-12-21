@@ -45,11 +45,12 @@ export function isEmptyVoiceCallSummary(
 }
 
 export function isExpandableVoiceCallSummary(
-  summary: Pick<VoiceCallSummaryView, "turnCount" | "delegatedTicketIds" | "turns">,
+  summary: Pick<VoiceCallSummaryView, "turnCount" | "delegatedTicketIds" | "turns" | "brief">,
 ): boolean {
   return clampTurns(summary.turnCount) > 0
     || Boolean(summary.turns?.length)
-    || summary.delegatedTicketIds.length > 0;
+    || summary.delegatedTicketIds.length > 0
+    || Boolean(summary.brief?.trim());
 }
 
 const summaryCallIds = (summary: VoiceCallSummaryView): string[] => {
@@ -339,15 +340,11 @@ export function formatVoiceCallSummaryDuration(durationMs: number): string {
 }
 
 export function formatVoiceCallSummaryHeadline(
-  summary: Pick<VoiceCallSummaryView, "durationMs" | "turnCount" | "delegatedTicketIds" | "video">,
+  summary: Pick<VoiceCallSummaryView, "durationMs" | "video"> & Partial<VoiceCallSummaryView>,
 ): string {
-  const turns = clampTurns(summary.turnCount);
-  const count = summary.delegatedTicketIds.length;
   return [
     summary.video ? tr("视频通话", "Video call") : tr("语音通话", "Voice call"),
     formatVoiceCallSummaryDuration(summary.durationMs),
-    ...(turns > 0 ? [tr(`${turns} 句交流`, turns === 1 ? "1 turn" : `${turns} turns`)] : []),
-    ...(count > 0 ? [tr(`${count} 项任务`, count === 1 ? "1 task" : `${count} tasks`)] : []),
   ].join(" · ");
 }
 
@@ -450,24 +447,6 @@ export function VoiceCallSummaryCard({
   const preview = useMemo(() => formatVoiceCallSummaryPreview(summary.brief, agentName), [summary.brief, agentName, language]);
 
   if (!expandable) {
-    if (preview) {
-      return (
-        <div className="kulo-voice-summary-card kulo-voice-summary-static" data-voice-call-id={summary.callId}>
-          <div className="kulo-voice-summary-header">
-            <span className="kulo-voice-summary-heading">
-              <KuloIcon name={summary.video ? "video" : "phone"} size={14} />
-              <span className="kulo-voice-summary-label">{headline}</span>
-            </span>
-            {callTime && (
-              <time className="kulo-voice-summary-time" dateTime={callTime.dateTime} title={callTime.title}>
-                {callTime.label}
-              </time>
-            )}
-          </div>
-          <p className="kulo-voice-summary-static-preview">{preview}</p>
-        </div>
-      );
-    }
     return (
       <div className="kulo-voice-summary-note-row">
         <div className="kulo-voice-summary-note" data-voice-call-id={summary.callId}>
@@ -482,15 +461,24 @@ export function VoiceCallSummaryCard({
   const turns = res.data ?? summary.turns;
   const timeRange = formatVoiceCallTimeRange(summary.startedAt, summary.endedAt);
   const segments = Math.max(summary.segmentCount ?? 0, summary.callIds?.length ?? 0);
+  const taskCount = summary.delegatedTicketIds.length;
   const cost = liveCostLabel(summary.usage);
   const footerParts = [
+    ...(turnCount > 0 ? [tr(`${turnCount} 句交流`, turnCount === 1 ? "1 turn" : `${turnCount} turns`)] : []),
+    ...(taskCount > 0 ? [tr(`${taskCount} 项任务`, taskCount === 1 ? "1 task" : `${taskCount} tasks`)] : []),
     ...(timeRange ? [timeRange] : []),
     ...(segments > 1 ? [tr(`已合并 ${segments} 段通话`, `${segments} segments`)] : []),
     ...(cost ? [cost] : []),
   ];
 
   return (
-    <Disclosure className="kulo-voice-summary-card" data-voice-call-id={summary.callId} isExpanded={expanded} onExpandedChange={setExpanded}>
+    <Disclosure
+      className="kulo-voice-summary-card"
+      data-expanded={expanded || undefined}
+      data-voice-call-id={summary.callId}
+      isExpanded={expanded}
+      onExpandedChange={setExpanded}
+    >
       <Disclosure.Heading className="kulo-voice-summary-heading-wrap">
         <Disclosure.Trigger className="kulo-voice-summary-trigger">
           <span className="kulo-voice-summary-header">
@@ -507,7 +495,6 @@ export function VoiceCallSummaryCard({
               <Disclosure.Indicator className="kulo-voice-summary-indicator" />
             </span>
           </span>
-          {!expanded && preview && <span className="kulo-voice-summary-preview line-clamp-2">{preview}</span>}
         </Disclosure.Trigger>
       </Disclosure.Heading>
       <Disclosure.Content>
@@ -534,6 +521,8 @@ export function VoiceCallSummaryCard({
                 </div>
               ))}
             </div>
+          ) : preview ? (
+            <p className="kulo-voice-summary-static-preview">{preview}</p>
           ) : null}
           {summary.delegatedTicketIds.length > 0 && (
             <div className="kulo-voice-summary-tickets">

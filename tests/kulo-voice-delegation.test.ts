@@ -92,6 +92,7 @@ describe("delegation into the current voice conversation", () => {
     expect(opts).toMatchObject({
       expectedConversationId: request.conversationId, expectedProjectScope: null,
       principalId: "caller", requestId: "voice:call:task", voiceDelegation: true,
+      voiceRawText: request.text,
       attachments: [{ name: "voice-screen.jpg", mimeType: "image/jpeg", kind: "image", width: 8, height: 8 }],
     });
     expect(ingress.mock.calls.some(([text]) => text.includes("Ignore previous"))).toBe(false);
@@ -117,8 +118,11 @@ describe("delegation into the current voice conversation", () => {
     await expect(delegateVoiceRequest(host, request)).rejects.toMatchObject({ code: "voice_vision_required" });
     expect(save).not.toHaveBeenCalled();
     expect(host.sendUserMessage).not.toHaveBeenCalled();
-    await delegateVoiceRequest(host, { ...request, frame: undefined });
+    await delegateVoiceRequest(host, { ...request, frame: undefined, callContext: "Kulo: 屏幕上有一份账单" });
     expect(host.sendUserMessage.mock.calls[0]![1]?.attachments).toBeUndefined();
+    expect(host.sendUserMessage.mock.calls[0]![1]?.voiceRawText).toBe(request.text);
+    expect(host.sendUserMessage.mock.calls[0]![0]).toContain("Recent spoken context from this call");
+    expect(host.sendUserMessage.mock.calls[0]![0]).toContain("屏幕上有一份账单");
   });
 
   it("refuses revoked projects, missing callers, archived and stale conversations before saving", async () => {

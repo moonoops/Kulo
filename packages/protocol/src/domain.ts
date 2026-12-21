@@ -152,7 +152,24 @@ export type MemoryBank = "private" | "shared";
 export type KuloLanguage = "zh-CN" | "en";
 export const normalizeKuloLanguage = (value: unknown): KuloLanguage | undefined => (value === "zh-CN" || value === "en" ? value : undefined);
 
-export interface PresentationConfig { agentName: string; workbenchName: string; language?: KuloLanguage }
+export const KULO_AVATAR_UPLOAD_RE = /^\/api\/uploads\/(att_[a-z0-9_]{6,48})$/;
+export const KULO_AVATAR_PRESET_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const MAX_KULO_CUSTOM_AVATARS = 8;
+export const isKuloUploadedAvatarUrl = (value: unknown): value is string =>
+  typeof value === "string" && KULO_AVATAR_UPLOAD_RE.test(value);
+export const extractKuloAvatarUploadId = (value: unknown): string | undefined =>
+  typeof value === "string" ? KULO_AVATAR_UPLOAD_RE.exec(value)?.[1] : undefined;
+
+export interface PresentationConfig {
+  agentName: string;
+  workbenchName: string;
+  language?: KuloLanguage;
+  avatar?: string;
+  customAvatars?: string[];
+  userName?: string;
+  userAvatar?: string;
+  userCustomAvatars?: string[];
+}
 export type CompletedTaskDisplayHours = 1 | 3 | 6 | null;
 export type HostActionPermission = "ask" | "always";
 

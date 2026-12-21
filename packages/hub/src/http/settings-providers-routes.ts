@@ -208,7 +208,7 @@ const router = createHubRouter<HubHttpRouteContext>([
         return jsonResponse(403, { error: "仅主人设备控制台可修改执行权限模式。" });
       }
     }
-    return c.hub.updateSettingsBlock(block, Number(c.body.expectedRevision), c.body.value);
+    return c.hub.updateSettingsBlock(block, Number(c.body.expectedRevision), c.body.value, undefined, { ownerId: c.authority.principalId });
   }, { json: "any" }],
   ["GET", "/api/personality", (c) => pers(c).snapshot()],
   ["POST", "/api/personality/settings", (c) => pers(c).updateSettings(Number(c.body.expectedRevision), c.body), { json: "obj" }],

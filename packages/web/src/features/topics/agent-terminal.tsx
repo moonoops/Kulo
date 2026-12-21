@@ -133,6 +133,7 @@ export function useAgentCompanion(p: Snap & { voice: VoiceWorkspace | null }) {
 export function AgentProfileCard(p: {
   agentName: string; connected: boolean; activity: Act; selected?: boolean;
   callView?: "audio" | "video";
+  settings?: P.KuloSettingsView | null; onSettingsUpdated?: (next: P.KuloSettingsView) => void;
   onOpenChat: () => void; buttonRef?: Ref<HTMLButtonElement>; attentionTarget?: HTMLElement | null;
 }) {
   const { agentName: name, connected: on } = p;
@@ -145,8 +146,10 @@ export function AgentProfileCard(p: {
   };
   return (
     <div className="kulo-agent-profile-header" data-call-view={p.callView}>
-      <CatPicker><CatAvatar state={p.activity.state} appearance={appearance} animated={animated}
-        className="kulo-agent-profile-avatar" attentionTarget={p.attentionTarget} reactionKey={key} /></CatPicker>
+      <CatPicker connected={on} settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}>
+        <CatAvatar state={p.activity.state} appearance={appearance} animated={animated}
+          className="kulo-agent-profile-avatar" attentionTarget={p.attentionTarget} reactionKey={key} />
+      </CatPicker>
       <Button ref={p.buttonRef} variant="ghost" className="kulo-agent-profile-overview"
         aria-label={t(`${name} 主会话`, `${name} main chat`)} aria-current={p.selected ? "page" : undefined} onPress={open}>
         <span className="flex w-full min-w-0 flex-1 flex-col items-start gap-1">
@@ -166,6 +169,7 @@ export function AgentProfileCard(p: {
 }
 export function AgentTerminal(p: Omit<Snap, "scope" | "tickets"> & {
   agentName: string; tickets?: readonly P.TicketCardView[]; activityScope?: string; mainChatSelected?: boolean;
+  settings?: P.KuloSettingsView | null; onSettingsUpdated?: (next: P.KuloSettingsView) => void;
   onAgentClick: () => void; onOpenCallTopic: (topicId: string) => void; onCallClosed?: () => void;
 }) {
   const { agentName: name, connected: on, entries, live, tickets = [] } = p;
@@ -184,7 +188,9 @@ export function AgentTerminal(p: Omit<Snap, "scope" | "tickets"> & {
   const off = !on || !!(voice?.loading || voice?.recordingActive);
   return (
     <section className="kulo-agent-profile" data-calling={!!sc} aria-label={t(`${name} 主会话与通话`, `${name} main chat and call`)}>
-      <AgentProfileCard {...comp} callView={callView} buttonRef={chatRef} agentName={name} connected={on} selected={p.mainChatSelected} onOpenChat={p.onAgentClick} />
+      <AgentProfileCard {...comp} callView={callView} buttonRef={chatRef} agentName={name} connected={on}
+        settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}
+        selected={p.mainChatSelected} onOpenChat={p.onAgentClick} />
       {sc && voice && (
         <VoiceCallPanel call={sc} agentName={name} hideConnectionStatus={Boolean(callView && on)} onToggleMute={voice.call.toggleMute} onToggleVideo={voice.call.toggleVideo} retryDisabled={off}
           onHangup={() => {

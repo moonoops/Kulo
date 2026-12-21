@@ -5,6 +5,7 @@ import {
   type ChatAttachment, type ChatDisplayItem, type ChatReplyReference,
 } from "@kulo/protocol";
 import { createPortal } from "react-dom";
+import { useUserProfilePreferences } from "../../components/user-profile-preferences";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useVoiceWorkspace } from "../voice/voice-context";
@@ -50,7 +51,8 @@ export function formatMessageTime(createdAt: number | undefined, now = new Date(
 
 export function MessageReply({ reply, onNavigateReply }: { reply: ChatReplyReference; onNavigateReply?: (messageId: number) => void }) {
   const { t } = useI18n();
-  const author = reply.role === "user" ? t("你", "You") : "Kulo";
+  const { userName } = useUserProfilePreferences();
+  const author = reply.role === "user" ? (userName || t("你", "You")) : "Kulo";
   const preview = replyPreview(reply);
   const content = <><span className="kulo-message-reply-author">{author}</span><span className="kulo-message-reply-text">{preview}</span></>;
   return (

@@ -39,6 +39,15 @@ export {
   diagnosePiFailure, isValidPiSessionId, piIsolatedRunsDirPath, piSessionsDirPath, preparePiRunDir,
 } from "./pi-isolation.js";
 export {
+  applyPiNativeMediaPatchCapabilities, canPiModelHandleNativeMedia, createPiNativeMediaPatchSession,
+  hasPiNativeRpcMediaSupport, isPiNativeMediaPatchEnabled, normalizePiAudioMimeType, normalizePiVideoMimeType,
+  PI_NATIVE_MEDIA_MAX_FILE_BYTES, PI_NATIVE_MEDIA_MAX_TOTAL_BYTES, PI_NATIVE_MEDIA_PATCH_DISABLE_ENV,
+  PI_NATIVE_MEDIA_PATCH_MANIFEST_ENV, renderPiNativeMediaPatchExtensionSource, resolvePiModelNativeMediaSupport,
+  resolvePiPatchMediaAttachments, sanitizePiSurrogates,
+  type MainBrainEffectiveCapabilityHints, type PiNativeMediaItem, type PiNativeMediaManifest,
+  type PiNativeMediaPatchSession, type PiNativeMediaSupport,
+} from "./pi-native-media-patch.js";
+export {
   formatAcpTransportError, OPENCLAW_GATEWAY_ERROR, resolveWarmAcpArgs, WarmSessionPool,
   type WarmPoolKey, type WarmSessionPoolOptions,
 } from "./warm-session-pool.js";

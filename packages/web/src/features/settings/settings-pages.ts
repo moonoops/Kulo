@@ -13,7 +13,7 @@ export type HomeCollection = "schedules" | "archives";
 
 // The Hub and settings assistant keep their original module IDs.
 export const SETTINGS_PAGES = {
-  appearance: ["general", "appearance", "通用", "General", "外观 主题 语言 字体 通知 打扰方式 后台运行", "sliders"],
+  appearance: ["general", "appearance", "通用", "General", "外观 主题 语言 字体 对话样式 气泡 气泡底色 我的资料 头像 约定称呼 用户名 通知 打扰方式 后台运行", "sliders"],
   profile: ["general", "identity", "助理身份", "Assistant", "称呼 显示名称 身份约定 协作关系 近期工作", "psychology"],
   memory: ["general", "identity", "记忆", "Memory", "长期记忆 内置记忆 历史 清除 RawRAG embedding rerank 向量 重排", "memory"],
   models: ["ai", "models", "模型 & 订阅", "Models & subscriptions", "API & 订阅 第三方 Agent AI 应用 Codex Antigravity Claude API 提供商 默认模型 新话题默认 AI 思考强度 后台模型 云端分拣", "token"],

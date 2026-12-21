@@ -1,0 +1,100 @@
+/* Settings controls for chat bubble tints, live preview, and user profile row. */
+.kulo-bubble-swatch-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--kulo-control-gap);
+}
+
+.kulo-bubble-swatch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in oklab, var(--foreground) 18%, transparent);
+  background: var(--kulo-swatch-color);
+  color: var(--kulo-swatch-check, #ffffff);
+  cursor: pointer;
+  transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease;
+}
+
+.kulo-bubble-swatch:hover {
+  transform: scale(1.08);
+  border-color: color-mix(in oklab, var(--foreground) 40%, transparent);
+}
+
+.kulo-bubble-swatch[aria-checked="true"] {
+  border-color: var(--foreground);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--foreground);
+}
+
+.kulo-bubble-swatch:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+
+.kulo-chat-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--kulo-space-3);
+  padding: var(--kulo-space-4);
+  border: 1px solid var(--kulo-list-edge);
+  border-radius: var(--kulo-list-radius);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.kulo-chat-preview-user {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+  min-width: 0;
+}
+
+.kulo-chat-preview-assistant {
+  display: flex;
+  justify-content: flex-start;
+  width: 100%;
+  min-width: 0;
+}
+
+.kulo-user-profile-avatar-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--kulo-space-3);
+}
+
+@container kulo-settings-fields (max-width: 640px) {
+  .kulo-bubble-swatch-group,
+  .kulo-user-profile-avatar-control {
+    justify-content: flex-start;
+  }
+}
+
+@media (pointer: coarse) {
+  .kulo-bubble-swatch {
+    width: 32px;
+    height: 32px;
+  }
+  .kulo-bubble-swatch::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kulo-bubble-swatch {
+    transition: none;
+  }
+  .kulo-bubble-swatch:hover {
+    transform: none;
+  }
+}

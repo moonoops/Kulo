@@ -42,15 +42,44 @@ const stopLabel = (source: VideoSource) => source === "camera" ? tr("关闭摄�
 
 function VideoPreview({ source, stream }: { source: VideoSource; stream: MediaStream }) {
   const ref = useRef<HTMLVideoElement>(null);
+  const [ratio, setRatio] = useState<number>();
   useEffect(() => {
+    setRatio(undefined);
     const video = ref.current;
     if (!video) return;
+    const syncRatio = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setRatio(Math.min(21 / 9, Math.max(4 / 3, video.videoWidth / video.videoHeight)));
+      }
+    };
     video.srcObject = stream;
-    return () => { video.srcObject = null; };
+    video.addEventListener("loadedmetadata", syncRatio);
+    video.addEventListener("resize", syncRatio);
+    syncRatio();
+    return () => {
+      video.removeEventListener("loadedmetadata", syncRatio);
+      video.removeEventListener("resize", syncRatio);
+      video.srcObject = null;
+    };
   }, [stream]);
   return (
-    <video ref={ref} className="kulo-voice-call-preview" autoPlay muted playsInline disablePictureInPicture disableRemotePlayback
-      aria-label={source === "camera" ? tr("摄像头预览", "Camera preview") : tr("共享屏幕预览", "Screen share preview")} />
+    <div
+      className="kulo-voice-call-preview-frame"
+      data-source={source}
+      style={source === "screen" && ratio ? { aspectRatio: String(ratio) } : undefined}
+    >
+      <video
+        ref={ref}
+        className="kulo-voice-call-preview"
+        data-source={source}
+        autoPlay
+        muted
+        playsInline
+        disablePictureInPicture
+        disableRemotePlayback
+        aria-label={source === "camera" ? tr("摄像头预览", "Camera preview") : tr("共享屏幕预览", "Screen share preview")}
+      />
+    </div>
   );
 }
 

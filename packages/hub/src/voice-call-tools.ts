@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { redactSecrets, redactSensitiveText, type VoiceCallEvent } from "@kulo/protocol";
 import { validVoiceFrame } from "./voice-delegation.js";
+import { isClearlyNonVisualRequest } from "./voice-frame-policy.js";
 import type { VoiceLiveConnection } from "./voice-live-adapters.js";
 import type { LiveMode } from "./voice-live-session.js";
 
@@ -9,7 +10,7 @@ export type SpokenRequest = { id: string; text: string; viewEpoch?: number; uiCo
 type Source = VoiceFrame["source"] | "off";
 type Json = Record<string, unknown>;
 type Review = { id: string; task: SpokenRequest; source: VoiceFrame["source"]; until: number; timer: ReturnType<typeof setTimeout> };
-const REVIEW_MS = 30_000;
+const REVIEW_MS = 30_000, MAX_QUEUED_REVIEWS = 3;
 
 interface ToolHost {
   now(): number;
@@ -17,6 +18,7 @@ interface ToolHost {
   live(fn: (conn: VoiceLiveConnection) => void): void;
   remember(text: string): void;
   submit(request: SpokenRequest): void;
+  autoAttachFrame?(): boolean;
   redact?(text: string): string;
 }
 
@@ -62,6 +64,7 @@ export class VoiceCallTools {
   #epoch = 0;
   #source: Source = "off";
   #review?: Review;
+  readonly #queue: SpokenRequest[] = [];
   #watchVersion = 0;
   #watchId?: string;
   #goal = "";
@@ -116,7 +119,10 @@ export class VoiceCallTools {
     if (this.#closed || this.#source === next) return;
     this.#epoch++;
     this.#source = next;
-    this.#cancel("Sharing changed. Discard the pending task and all prior frames.");
+    this.#cancel("Sharing changed. Discard the pending task and all prior frames.", false);
+    for (const queued of this.#queue.splice(0)) {
+      this.#dismiss(queued, "Sharing changed. Discard the pending task and all prior frames.");
+    }
     if (this.#goal) this.#watch("", this.#watchId);
     this.#sourceDirty = true;
     this.#syncSource();
@@ -170,25 +176,93 @@ export class VoiceCallTools {
     });
   }
 
+  submitTextOnly(request: SpokenRequest) {
+    if (this.#closed) return;
+    const task = { ...request, uiContext: this.#ui };
+    if (!isClearlyNonVisualRequest(task.text) && task.viewEpoch !== undefined && task.viewEpoch !== this.#epoch) {
+      this.#dismiss(task, "Sharing changed. Ask the caller to repeat the request.");
+      return;
+    }
+    this.#host.submit(task);
+  }
+
   request(request: SpokenRequest) {
     if (this.#closed) return;
     const task = { ...request, uiContext: this.#ui };
+    if (isClearlyNonVisualRequest(task.text)) {
+      this.#host.submit(task);
+      return;
+    }
     if (task.viewEpoch !== undefined && task.viewEpoch !== this.#epoch) {
       this.#dismiss(task, "Sharing changed. Ask the caller to repeat the request.");
       return;
     }
     if (this.#source === "off") return this.#host.submit(task);
-    if (this.#review) return this.#dismiss(task, "A task is still waiting for approval. Do not submit another task.");
+    if (this.#review) {
+      const autoSend = this.#host.autoAttachFrame?.() === true;
+      if (this.#queue.length >= MAX_QUEUED_REVIEWS) {
+        return this.#dismiss(
+          task,
+          autoSend
+            ? "Too many frame capture requests are already queued. Ask the caller to wait a moment and try again."
+            : "Too many tasks are waiting for frame approval. Ask the caller to finish the current review first.",
+        );
+      }
+      this.#queue.push(task);
+      this.#host.live(c => c.sendTaskResult(
+        task.id,
+        autoSend
+          ? "Queued behind the current frame capture. Will capture the next frame automatically."
+          : "Queued behind the current frame review. Waiting for the caller to finish the previous approval.",
+        false,
+      ));
+      return;
+    }
+    this.#beginReview(task);
+  }
+
+  #beginReview(task: SpokenRequest) {
+    if (this.#closed) return;
+    if (task.viewEpoch !== undefined && task.viewEpoch !== this.#epoch) {
+      this.#dismiss(task, "Sharing changed. Ask the caller to repeat the request.");
+      return;
+    }
+    if (this.#source === "off") return this.#host.submit(task);
+    const autoSend = this.#host.autoAttachFrame?.() === true;
     const id = randomUUID();
-    const timer = setTimeout(() => this.#cancel("Approval expired. No task was sent."), REVIEW_MS);
+    const timer = setTimeout(() => this.#cancel(autoSend ? "Frame capture timed out. No task was sent." : "Approval expired. No task was sent."), REVIEW_MS);
     timer.unref?.();
     this.#review = { id, task, source: this.#source, timer, until: this.#host.now() + REVIEW_MS };
-    this.#host.live(c => c.sendTaskResult(task.id, "Waiting for the caller to approve a single frame, send text only or cancel. Nothing has been submitted yet.", false));
-    this.#host.send({ type: "frame.request", id, text: task.text, source: this.#source, expiresInMs: REVIEW_MS });
+    this.#host.live(c => c.sendTaskResult(
+      task.id,
+      autoSend
+        ? "Capturing the current frame for the backend task."
+        : "Waiting for the caller to approve a single frame, send text only or cancel. Nothing has been submitted yet.",
+      false,
+    ));
+    this.#host.send({
+      type: "frame.request", id, text: task.text, source: this.#source, expiresInMs: REVIEW_MS,
+      ...(autoSend ? { autoSend: true } : {}),
+    });
+  }
+
+  #advanceQueue() {
+    while (!this.#closed && !this.#review && this.#queue.length) {
+      const next = this.#queue.shift()!;
+      if (next.viewEpoch !== undefined && next.viewEpoch !== this.#epoch) {
+        this.#dismiss(next, "Sharing changed. Ask the caller to repeat the request.");
+        continue;
+      }
+      if (this.#source === "off") {
+        this.#host.submit(next);
+        continue;
+      }
+      this.#beginReview(next);
+    }
   }
 
   #dismiss(task: SpokenRequest, reason: string) {
-    this.#host.live(c => c.sendTaskResult(task.id, reason, false));
+    this.#host.live(c => c.sendTaskResult(task.id, reason, true, { silent: true }));
   }
 
   #clear() {
@@ -199,11 +273,12 @@ export class VoiceCallTools {
     this.#host.send({ type: "frame.closed", id });
   }
 
-  #cancel(reason: string) {
+  #cancel(reason: string, advance = true) {
     if (!this.#review) return;
     const { task } = this.#review;
     this.#clear();
     this.#dismiss(task, reason);
+    if (advance) this.#advanceQueue();
   }
 
   #answer(v: Json) {
@@ -212,14 +287,27 @@ export class VoiceCallTools {
     if (review.source !== this.#source || this.#host.now() >= review.until) return this.#cancel("Approval expired.");
     const { task, source } = review;
     this.#clear();
-    if (v.action === "cancel") return this.#dismiss(task, "The caller cancelled this task. Do not retry it.");
-    if (v.action === "text" && only(v, "id", "action")) return this.#host.submit(task);
+    if (v.action === "cancel") {
+      this.#dismiss(task, "The caller cancelled this task. Do not retry it.");
+      this.#advanceQueue();
+      return;
+    }
+    if (v.action === "text" && only(v, "id", "action")) {
+      this.#host.submit(task);
+      this.#advanceQueue();
+      return;
+    }
     if (v.action === "send" && only(v, "id", "action", "jpeg") && typeof v.jpeg === "string" && v.jpeg.length <= 349528) {
       const jpeg = Buffer.from(v.jpeg, "base64");
-      if (jpeg.toString("base64") === v.jpeg && validVoiceFrame(jpeg)) return this.#host.submit({ ...task, frame: { jpeg, source } });
+      if (jpeg.toString("base64") === v.jpeg && validVoiceFrame(jpeg)) {
+        this.#host.submit({ ...task, frame: { jpeg, source } });
+        this.#advanceQueue();
+        return;
+      }
     }
     this.#dismiss(task, "Invalid image or missing permission. No task was sent.");
     this.#notice("无法验证这张画面，任务未提交。请重试或只发文字。");
+    this.#advanceQueue();
   }
 
   input(v: Json): boolean {
@@ -263,6 +351,7 @@ export class VoiceCallTools {
     this.#closed = true;
     clearTimeout(this.#uiTimer);
     this.#clear();
+    this.#queue.length = 0;
     this.#goal = this.#confirmed = "";
     this.#updates.clear();
     this.#ui = this.#sentUi = undefined;

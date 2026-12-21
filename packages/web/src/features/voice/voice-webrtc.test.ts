@@ -192,8 +192,62 @@ describe("GPT-Live voice and video", () => {
     await tick();
     c.hub({ type: "watch", goal: "提醒" });
     expect(c.render().call!.live!.goal).toBeUndefined();
-    expect(c.sent.slice(-3)).toEqual([{ type: "watch", id: expect.any(String), goal: "提醒" }, { type: "video", source: "off" }, { type: "video", source: "screen" }]);
+    expect(c.sent.slice(-4)).toEqual([
+      { type: "watch", id: expect.any(String), goal: "提醒" },
+      { type: "frame.reply", id: "1", action: "cancel" },
+      { type: "video", source: "off" },
+      { type: "video", source: "screen" },
+    ]);
     expect(call.live!.remember(call.video!.stream!, "旧画面")).toBe(false);
+  });
+
+  it("keeps autoSend screen capture alive on visibilitychange to hidden while cancelling manual reviews and hidden camera autoSend", async () => {
+    const c = setup(true, true);
+    const jpeg = btoa("screen-frame");
+    const inFlight = deferred<string | undefined>();
+    const captureSpy = vi.spyOn(capture, "captureLiveFrame").mockReturnValueOnce(inFlight.promise);
+    await c.connect("video");
+    c.render().toggleVideo("screen");
+    await tick();
+
+    // 1. In-flight autoSend screen capture continues across visibilitychange -> hidden
+    c.hub({ type: "frame.request", id: "s1", text: "看屏幕", source: "screen", expiresInMs: 30_000, autoSend: true });
+    c.visibility.hidden = true;
+    c.visibility.dispatchEvent(new Event("visibilitychange"));
+    expect(c.sent.some((m) => m.type === "frame.reply")).toBe(false);
+    expect(captureSpy.mock.calls[0]![1].aborted).toBe(false);
+    inFlight.resolve(jpeg);
+    await tick();
+    expect(c.sent.at(-1)).toEqual({ type: "frame.reply", id: "s1", action: "send", jpeg });
+
+    // 2. Subsequent autoSend screen capture while already hidden still captures and sends
+    captureSpy.mockResolvedValueOnce(jpeg);
+    c.hub({ type: "frame.request", id: "s2", text: "继续看屏幕", source: "screen", expiresInMs: 30_000, autoSend: true });
+    await tick();
+    expect(c.sent.at(-1)).toEqual({ type: "frame.reply", id: "s2", action: "send", jpeg });
+
+    // 3. Manual screen review while visible cancels cleanly with frame.reply(cancel) on visibilitychange -> hidden
+    c.visibility.hidden = false;
+    const manualDelay = deferred<string | undefined>();
+    captureSpy.mockReturnValueOnce(manualDelay.promise);
+    c.hub({ type: "frame.request", id: "s3", text: "确认发图", source: "screen", expiresInMs: 30_000 });
+    c.visibility.hidden = true;
+    c.visibility.dispatchEvent(new Event("visibilitychange"));
+    expect(captureSpy.mock.calls[2]![1].aborted).toBe(true);
+    expect(c.sent.at(-1)).toEqual({ type: "frame.reply", id: "s3", action: "cancel" });
+
+    // 4. Camera autoSend aborts on visibilitychange -> hidden and falls back to text
+    c.visibility.hidden = false;
+    c.camera.readyState = "live";
+    c.render().toggleVideo("camera");
+    await tick();
+    const camDelay = deferred<string | undefined>();
+    captureSpy.mockReturnValueOnce(camDelay.promise);
+    c.hub({ type: "frame.request", id: "c1", text: "看摄像头", source: "camera", expiresInMs: 30_000, autoSend: true });
+    c.visibility.hidden = true;
+    c.visibility.dispatchEvent(new Event("visibilitychange"));
+    expect(captureSpy.mock.calls[3]![1].aborted).toBe(true);
+    expect(c.sent.at(-1)).toEqual({ type: "frame.reply", id: "c1", action: "text" });
   });
 
   it("keeps initial standby, usage and resume notice until the media channel opens", async () => {

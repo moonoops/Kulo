@@ -13,6 +13,7 @@ import { useAbortableResource } from "../../lib/async-hooks";
 import { McpAppFrame } from "../genui/mcp-app-frame";
 import { deviceApi } from "../settings/device-api";
 import { AssetImageGallery, type PreviewableImage } from "./asset-preview";
+import { splitBubbleMarkdownSegments } from "./chat-bubble-layout";
 import { CodeBlock } from "./code-block";
 import { MediaMessage } from "./media-message";
 import { MessageActions, MessageReply } from "./message-actions";
@@ -20,6 +21,7 @@ import { MessageSources } from "./message-sources";
 import { deviceInvitationCopies, type IssuedInvitation } from "./use-chat-submission";
 import { ContentPresence } from "./message-motion";
 import { VoiceMessage } from "./voice-message";
+import "./chat-bubbles.css";
 import "./chat-content.css";
 
 const LazyGeneratedCard = lazy(() => import("../genui/generated-card").then((m) => ({ default: m.GeneratedCard })));
@@ -129,12 +131,12 @@ export function stableUserParts(item: Pick<ChatDisplayItem, "role" | "requestId"
   });
 }
 
-export function MessageContent({ item, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply }: {
+export function MessageContent({ item, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false }: {
   item: ChatDisplayItem; onPreviewImage?: (image: PreviewableImage) => void;
   renderUiPart?: (part: Extract<MessagePart, { type: "ui" }>) => ReactNode;
   renderMcpAppPart?: (part: Extract<MessagePart, { type: "mcp-app" }>) => ReactNode;
   renderDeviceInvitation?: (part: Extract<MessagePart, { type: "device-invitation" }>) => ReactNode;
-  conversationKey?: string; animateEntry?: boolean; onNavigateReply?: (messageId: number) => void;
+  conversationKey?: string; animateEntry?: boolean; onNavigateReply?: (messageId: number) => void; bubbleMode?: boolean;
 }) {
   useI18n();
   const groups = useMemo(() => groupMessageParts(stableUserParts(item, getMessageParts(item))), [item.id, item.role, item.requestId, item.text, item.parts, item.attachments]);
@@ -149,9 +151,21 @@ export function MessageContent({ item, onPreviewImage, renderUiPart, renderMcpAp
   const renderGroup = (group: ContentGroup) => {
     const part = group.parts[0]!;
     if (part.type === "markdown") {
-      return item.role === "user"
-        ? <div className="mc-user-message kulo-chat-user-text">{part.text}</div>
-        : <KuloMarkdown text={part.text} sources={sources} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={sources ? setHighlightedSourceUrl : undefined} onPreviewImage={onPreviewImage} />;
+      if (item.role === "user") return <div className="mc-user-message kulo-chat-user-text">{part.text}</div>;
+      if (bubbleMode && item.role === "assistant") {
+        const segments = splitBubbleMarkdownSegments(part.text);
+        if (!segments.length) return null;
+        return (
+          <div className="kulo-chat-bubble-stack">
+            {segments.map((seg, idx) => (
+              <div key={`${part.partId}:seg:${idx}`} className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
+                <KuloMarkdown text={seg.text} sources={sources} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={sources ? setHighlightedSourceUrl : undefined} onPreviewImage={onPreviewImage} />
+              </div>
+            ))}
+          </div>
+        );
+      }
+      return <KuloMarkdown text={part.text} sources={sources} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={sources ? setHighlightedSourceUrl : undefined} onPreviewImage={onPreviewImage} />;
     }
     if (part.type === "code") return <CodeBlock code={part.code} language={part.language} fileName={part.fileName} />;
     if (part.type === "ui") return renderUiPart ? renderUiPart(part) : <KuloMarkdown text={part.fallbackText} sources={sources} onPreviewImage={onPreviewImage} />;
@@ -256,15 +270,15 @@ function ConnectedCard({ part, connected, conversationKey, onAdjust, onPreviewIm
   );
 }
 
-export function ConnectedMessageContent({ connected = true, conversationKey = "root", deliveryScope, onAdjust, onReply, onSideQuestion, contentOnly = false, trailingContent, ...rest }: {
+export function ConnectedMessageContent({ connected = true, conversationKey = "root", deliveryScope, onAdjust, onReply, onSideQuestion, contentOnly = false, trailingContent, bubbleMode = false, ...rest }: {
   item: ChatDisplayItem; connected?: boolean; conversationKey?: string; deliveryScope?: string;
   onPreviewImage?: (image: PreviewableImage) => void; onAdjust?: (card: UiCardSnapshot, values: UiValues) => void;
-  animateEntry?: boolean; contentOnly?: boolean; trailingContent?: ReactNode;
+  animateEntry?: boolean; contentOnly?: boolean; trailingContent?: ReactNode; bubbleMode?: boolean;
   onReply?: (reply: ChatReplyReference) => void; onSideQuestion?: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; onNavigateReply?: (messageId: number) => void;
 }) {
   const content = (
     <MessageContent
-      {...rest} conversationKey={conversationKey}
+      {...rest} conversationKey={conversationKey} bubbleMode={bubbleMode}
       renderDeviceInvitation={(p) => <DeviceInvitationCopy key={`${deliveryScope ?? ""}:${conversationKey}:${p.hubId}`} hubId={p.hubId} hubName={p.hubName} partId={p.partId} connected={connected} deliveryScope={deliveryScope} />}
       renderUiPart={(p) => <ConnectedCard part={p} connected={connected} conversationKey={conversationKey} onPreviewImage={rest.onPreviewImage} onAdjust={onAdjust} />}
       renderMcpAppPart={(p) => <McpAppFrame key={p.partId} partId={p.partId} mcpApp={p.mcpApp} fallbackText={p.fallbackText} connected={connected} conversationKey={conversationKey} />}

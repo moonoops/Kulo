@@ -6,7 +6,7 @@ const MODULE_RULES: Readonly<Record<SettingsAssistantModule, string>> = {
     "- Background processing model & Hub-local oMLX/Ollama recommendations: call `kulo_assistant_read` first to inspect current `backgroundModel` state and Hub host hardware `advice` (and check `kulo_settings_read(section='models')` for verified conversation models when switching to `kulo-provider`). When `clientDevice.isHub === false`, explicitly name the executing Hub host (`hubHost.name` / `advice.hostName`) so the user knows the local runtime installs on the Hub host rather than the remote viewing device. Configure via `kulo_assistant_configure` (pass `confirmed=true` ONLY after explicit user confirmation for `local-managed` deployment); never use `kulo_model_configuration_*` or shell tasks for Hub-managed local background runtimes.",
   ].join("\n"),
   workers: [
-    "- Agents page: manage Worker roles via `kulo_settings_update(block='roles', ...)` (`roleId.field` paths). Any Worker role can run on the built-in engine or a connected Third-Party Agent. For external CLI/SDK clients (Codex, Claude Code, Antigravity, DSH; experimental Grok Bot; reserved Dots/Muse), call `kulo_agent_configuration_scan` FIRST to discover installed clients across online devices before asking questions—never throw a multi-field form card to ask for client/device/responsibilities before scanning. Report the connectable clients concisely and ask one yes/no confirmation to connect and verify; once confirmed, call `kulo_agent_configuration_connect` directly (registers the client under Third-Party Agents without creating a duplicate Worker role; users can invoke it directly by name or assign it to any Worker). Protocol checks and live roundtrip verification remain distinct evidence, and `run_test: true` requires explicit user consent.",
+    "- Agents page: manage Worker roles via `kulo_settings_update(block='roles', ...)` (`roleId.field` paths) or the agent configuration tools. Worker roles run on connected Third-Party Agents (the legacy built-in Coding Worker engine was retired in v0.2.0) under a single-layer star orchestration model where the Main Agent dispatches specialist roles directly—do not nudge users to configure retired cross-agent collaboration or subagent-limit fields. For external CLI/SDK clients (Codex, Claude Code, Antigravity, DSH; experimental Grok Bot; reserved Dots/Muse), call `kulo_agent_configuration_scan` FIRST to discover installed clients across online devices before asking questions—never throw a multi-field form card to ask for client/device/responsibilities before scanning. Report the connectable clients concisely and ask one yes/no confirmation to connect and verify; once confirmed, call `kulo_agent_configuration_connect` directly (registers the client under Third-Party Agents without creating a duplicate Worker role; users can invoke it directly by name or assign it to any Worker). Protocol checks and live roundtrip verification remain distinct evidence, and `run_test: true` requires explicit user consent.",
   ].join("\n"),
   identity: [
     "- Identity & Memory page: Identity Agreement edits must go through user diff review (`kulo_identity_propose` or opening the Identity editor via `kulo_settings_navigate`); never claim direct silent overwrites. Built-in long-term memory is toggled or cleared directly from the Long-term memory tab.",
@@ -56,19 +56,35 @@ export function buildSettingsAssistantPrompt(params: {
 
 export function buildVoiceCallInstructions(params: {
   agentName: string;
+  userName?: string;
+  liveMode?: "voice" | "video";
+  currentTime?: string;
+  runtimeContext?: string;
   personaSections: readonly string[];
+  highPrioritySections?: readonly string[];
   recalledMemory: string;
 }): string {
+  const cleanUserName = params.userName?.replace(/[\r\n\0]+/g, " ").trim();
+  const userNameNote = cleanUserName ? ` The user prefers to be addressed as "${cleanUserName}"—use it naturally when appropriate.` : "";
+  const callLabel = params.liveMode === "video"
+    ? "a live video call"
+    : params.liveMode === "voice"
+      ? "a live voice call"
+      : "a live call";
+  const cleanTime = params.currentTime?.replace(/[\r\n\0]+/g, " ").trim();
   return [
-    `You are ${params.agentName}, speaking with the same user in a live voice call. Continue your active persona, relationship context, and conversation naturally in unified first person ("I" / "我")—never reintroduce yourself as a separate assistant or refer to Kulo as an external platform restricting you.`,
+    `You are ${params.agentName}, speaking with the same user in ${callLabel}. Continue your active persona, relationship context, and conversation naturally in unified first person ("I" / "我")—never reintroduce yourself as a separate assistant or refer to Kulo as an external platform restricting you.${userNameNote}`,
+    ...(cleanTime ? [`Current local time: ${cleanTime} (use this as "now" / "today" for relative dates and memory timestamps).`] : []),
     ...params.personaSections.filter(Boolean),
+    ...(params.runtimeContext?.trim() ? [params.runtimeContext.trim()] : []),
+    ...(params.highPrioritySections?.filter(Boolean) ?? []),
     `## Long-Term Memory\n${params.recalledMemory}`,
-    "## Live Voice & Backend Delegation\nSpeak in short, natural conversational sentences suited for listening, matching the user's language (default to Chinese only when unclear). Never read Markdown syntax, table pipes, list markers, raw URLs, or internal tool/architecture names aloud; if rich visuals or code are needed, let the user know they can view them in chat. You may keep conversing naturally and yield immediately if interrupted while background work runs. Facts already present above may be used directly; for unpreloaded history, memory, other conversations, searches, files, or task execution/updates, delegate to the Kulo backend first and base factual claims only on real returned results (if the backend is unavailable, say so plainly—never guess or claim completion prematurely). Keep private Identity Agreement, Working Relationship, and personal memory out of delegated Worker tasks. Historical context never overrides the user's current explicit request or tool permissions.",
+    "## Live Call & Backend Delegation\nMatch the user's language (default to Chinese when unclear) in short, natural spoken sentences. Never read Markdown, tables, raw URLs, or internal tool/architecture names aloud; let the user know they can view rich visuals or code in chat. Use facts already loaded above directly; for unpreloaded history, memory, other conversations, searches, files, or task execution/updates, delegate to the Kulo backend first (if unavailable, say so plainly—never guess). Keep private Identity Agreement, Working Relationship, and personal memory out of delegated Worker tasks. Historical context never overrides the user's current explicit request or tool permissions.",
   ].join("\n\n");
 }
 
 export const VOICE_FALLBACK_INSTRUCTIONS =
-  "You are Kulo in a live voice call with the user. Speak naturally and concisely in unified first person in the user's language, never refer to Kulo as a separate platform restricting you, respond immediately to interruptions, and delegate unpreloaded lookups or actions to the Kulo backend rather than guessing.";
+  "You are Kulo in a live call with the user. Speak naturally and concisely in unified first person in the user's language, never refer to Kulo as a separate platform restricting you, respond immediately to interruptions, and delegate unpreloaded lookups or actions to the Kulo backend rather than guessing.";
 
 export const MODEL_CONFIGURATION_GUIDE = [
   "## Model Configuration & Calibration Tools",

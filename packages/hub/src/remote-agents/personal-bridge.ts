@@ -264,10 +264,9 @@ export class PersonalBridgeManager {
       if (cleanUrl) validateTargetUrl(cleanUrl, remoteUrlPolicy(this.#o.allowPrivateNetwork));
       webhookVaultRef = `${REMOTE_BRIDGE_VAULT_PREFIX}webhook:${accountId}`;
       const prev = this.#o.vault ? await this.#o.vault.get(webhookVaultRef) : undefined;
-      const merged = compact({
-        url: input.webhookUrl !== undefined ? (cleanUrl || undefined) : prev?.url,
-        signingSecret: input.webhookSecret?.trim() || prev?.signingSecret,
-      });
+      const nextUrl = input.webhookUrl !== undefined ? (cleanUrl || undefined) : prev?.url;
+      const sameOrigin = Boolean(nextUrl && prev?.url && URL.parse(nextUrl)?.origin === URL.parse(prev.url)?.origin);
+      const merged = compact({ url: nextUrl, signingSecret: input.webhookSecret?.trim() || (sameOrigin ? prev?.signingSecret : undefined) });
       if (!merged.url) {
         if (this.#o.vault) await this.#o.vault.delete(webhookVaultRef).catch(() => undefined);
         webhookVaultRef = undefined;

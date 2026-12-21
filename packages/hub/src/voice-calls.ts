@@ -9,12 +9,14 @@ import { parseLiveOffer, VoiceCallTools, type SpokenRequest, type VoiceFrame } f
 import { LiveMeter, type LiveMode, type SpeechEagerness } from "./voice-live-session.js";
 import { decodePcm16Base64, parseVoiceToken } from "./voice-tts.js";
 import { VOICE_CALL_MERGE_GAP_MS } from "./voice-call-projection.js";
+import { containsHighRiskSecret, isClearlyNonVisualRequest } from "./voice-frame-policy.js";
+import { formatVoiceReply } from "./voice-reply-format.js";
 import { monitorLiveSocket, supportsLiveVideo, validVideoOffer } from "./voice-webrtc.js";
 
 export class VoiceCallsError extends KuloHttpError {
   constructor(status: number, code: string, message: string) { super(status, code, message); this.name = "VoiceCallsError"; }
 }
-export interface VoiceCallConfiguration { provider: VoiceLiveProvider; baseUrl?: string; modelId: string; voice: string; apiKey: string }
+export interface VoiceCallConfiguration { provider: VoiceLiveProvider; baseUrl?: string; modelId: string; voice: string; apiKey: string; autoAttachFrame?: boolean }
 export interface VoiceCallScope {
   topicId: string; clientId: string; principalId: string; commandId: string;
   webrtc?: boolean; resumeCallId?: string; callGroupId?: string;
@@ -36,9 +38,10 @@ export interface KuloVoiceCallsOptions {
   }>;
   redact?(text: string): string;
   checkTarget?(target: VoiceTarget): Promise<void>;
+  acceptsImage?(target: VoiceTarget): Promise<boolean>;
   remember?(input: VoiceTarget & { text: string }): Promise<string | undefined>;
   transcript(topicId: string, event: Transcript, callId: string, conversationId?: number, projectScope?: string | null, callGroupId?: string): Promise<boolean | void>;
-  delegate(input: VoiceTarget & { principalId: string; delegationId: string; text: string; frame?: VoiceFrame; uiContext?: string }): Promise<void | { ticketId?: string; ticketIds?: string[] }>;
+  delegate(input: VoiceTarget & { principalId: string; delegationId: string; text: string; frame?: VoiceFrame; uiContext?: string; callContext?: string }): Promise<void | { ticketId?: string; ticketIds?: string[] }>;
   summary?(input: VoiceCallSummaryInput): Promise<void>;
   openLive?: typeof openVoiceLive; canCreateCall?: (topicId: string) => Promise<void> | void;
   pendingTimeoutMs?: number; drainTimeoutMs?: number; now?: () => number;
@@ -49,14 +52,19 @@ interface Call {
   ctx: Awaited<ReturnType<KuloVoiceCallsOptions["context"]>>; session: VoiceCallSession;
   ctl: AbortController; timer: ReturnType<typeof setTimeout>; closing: boolean; sealed: boolean;
   sock?: WebSocket; conn?: VoiceLiveConnection; opening?: Promise<void>; finishing?: Promise<void>;
-  effects: Promise<void>; delegated: Set<string>; initTasks: Set<string>; tickets: Set<string>;
+  effects: Promise<void>; transcriptEffects: Promise<void>; transcriptFailed: boolean;
+  delegated: Set<string>; openDelegations: string[]; initTasks: Set<string>; tickets: Set<string>;
   seen: Map<string, string>; interim: Map<string, { role: "user" | "assistant"; id?: string; text: string }>;
   finals: Map<string, string>; persistedCount: number;
-  taskUpd: Map<string, string>; routerUpd: Map<string, { text: string; spoken: boolean }>;
+  taskUpd: Map<string, string>; routerUpd: Map<string, { text: string; spoken: boolean; thinking?: boolean }>;
   pendAudio: string[]; pendBytes: number; muted: boolean; budget: number; budgetAt: number;
+  provider: VoiceLiveProvider; liveMode?: LiveMode;
   sharing?: "camera" | "screen" | "off";
+  autoAttachFrame: boolean;
   tools?: VoiceCallTools; video?: true; meter: LiveMeter;
-  highlights: NonNullable<VoiceCallSummaryInput["highlights"]>; requests: string[]; facts: string[]; submitted: number;
+  highlights: NonNullable<VoiceCallSummaryInput["highlights"]>;
+  recentTurns: Array<{ role: "user" | "assistant"; text: string }>;
+  requests: string[]; facts: string[]; submitted: number;
   savingFact?: boolean; revoked?: boolean;
   stopMonitor?: () => void;
 }
@@ -148,11 +156,12 @@ export class KuloVoiceCalls {
           this.#log("pending_timeout", { transport: call.session.transport ?? "pcm", attached: Boolean(call.sock) });
           void this.#finish(call);
         }, this.#opts.pendingTimeoutMs ?? 30_000),
-        closing: false, sealed: false, effects: Promise.resolve(), delegated: new Set(), initTasks: new Set(tasks?.keys()), tickets: new Set(),
+        closing: false, sealed: false, effects: Promise.resolve(), transcriptEffects: Promise.resolve(), transcriptFailed: false,
+        delegated: new Set(), openDelegations: [], initTasks: new Set(tasks?.keys()), tickets: new Set(),
         seen: new Map((this.#topicMsgs.get(scope.topicId) ?? []).map((m) => [String(m.id), m.text])),
         interim: new Map(), finals: new Map(), persistedCount: 0, taskUpd: new Map(tasks), routerUpd: new Map(),
-        pendAudio: [], pendBytes: 0, muted: false, budget: rate * 2 * 4, budgetAt: startedAt,
-        highlights: [], requests: [], facts: [], meter: new LiveMeter(), submitted: 0,
+        pendAudio: [], pendBytes: 0, muted: false, budget: rate * 2 * 4, budgetAt: startedAt, provider: cfg.provider,
+        highlights: [], recentTurns: [], requests: [], facts: [], meter: new LiveMeter(), submitted: 0, autoAttachFrame: cfg.autoAttachFrame === true,
       };
       for (const mid of ctx.messageIds ?? []) call.seen.set(String(mid), "");
       if (ctx.priorFailureTaskId !== undefined) call.taskUpd.set(`failure:${ctx.priorFailureTaskId}`, "failed");
@@ -198,17 +207,22 @@ export class KuloVoiceCalls {
         const cfg = await this.#opts.voice.liveConfig();
         if (c.closing || c.sealed) return;
         if (cfgKey(cfg) !== c.cfgId) fail(409, "voice_call_settings_changed", "通话设置已变更，请重新连接。");
+        c.provider = cfg.provider;
+        c.liveMode = liveMode;
+        c.autoAttachFrame = cfg.autoAttachFrame === true;
         // HTTP creation and the authenticated offer can be many seconds apart.
         if (!await this.#authorized(c) || c.closing) return;
         if (liveMode) {
           c.tools = new VoiceCallTools(liveMode, {
             now: this.#now, send: ev => this.#send(c, ev), live: fn => this.#toLive(c, fn),
-            remember: text => this.#remember(c, text), submit: req => this.#submit(c, req), redact: this.#opts.redact,
+            remember: text => this.#remember(c, text), submit: req => this.#submit(c, req),
+            autoAttachFrame: () => c.autoAttachFrame, redact: this.#opts.redact,
           });
         }
         const conn = await (this.#opts.openLive ?? openVoiceLive)({
           ...cfg, instructions: c.ctx.instructions, history: c.ctx.history, signal: c.ctl.signal, webrtcOffer,
-          liveMode, speechEagerness: c.ctx.speechEagerness, viewEpoch: c.tools ? () => c.tools!.epoch : undefined,
+          liveMode, speechEagerness: c.ctx.speechEagerness, autoAttachFrame: c.autoAttachFrame,
+          viewEpoch: c.tools ? () => c.tools!.epoch : undefined,
           onUsage: raw => {
             if (c.sealed || !supportsLiveVideo(cfg)) return;
             const usage = c.meter.sample(raw, this.#now());
@@ -245,11 +259,49 @@ export class KuloVoiceCalls {
     try { c.sock.send(JSON.stringify(ev)); } catch { void this.#finish(c); }
   }
 
+  #isOpenAiLive(c: Call) {
+    return c.provider === "openai" && Boolean(c.liveMode);
+  }
+
   #effect(c: Call, work: () => Promise<void>) {
     c.effects = c.effects.then(work).catch(() => {
-      this.#send(c, { type: "error", code: "voice_history_failed", message: "保存通话记录失败，请重试。" });
-      queueMicrotask(() => { void this.#finish(c); });
+      this.#log("call_effect_failed", { callId: c.id });
     });
+  }
+
+  #transcriptEffect(c: Call, role: "user" | "assistant", work: () => Promise<void>) {
+    c.transcriptEffects = c.transcriptEffects.then(async () => {
+      await work();
+      c.transcriptFailed = false;
+    }).catch(() => {
+      c.transcriptFailed = true;
+      this.#log("transcript_persist_failed", { callId: c.id, role });
+      this.#send(c, { type: "notice", message: "保存通话记录失败，当前通话可继续。" });
+    });
+  }
+
+  async #waitForTranscripts(c: Call, timeoutMs: number): Promise<boolean> {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        c.transcriptEffects.then(() => { settled = true; }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return settled && !c.transcriptFailed;
+  }
+
+  #fallbackCallContext(c: Call, currentRequest: string): string | undefined {
+    const cleanReq = currentRequest.trim();
+    const turns = c.recentTurns.filter((t, idx) => !(idx === c.recentTurns.length - 1 && t.role === "user" && t.text === cleanReq));
+    if (!turns.length) return undefined;
+    return turns.slice(-2).map((t) => `${t.role === "assistant" ? "Kulo" : "User"}: ${t.text}`).join("\n");
   }
 
   #enqueueTranscript(c: Call, ev: Transcript) {
@@ -259,8 +311,13 @@ export class KuloVoiceCalls {
     c.interim.delete(`${ev.role}:${itemId ?? "__anon__"}`);
     if (itemId ? c.finals.has(fKey) : c.finals.get(fKey) === text) return;
     c.finals.set(fKey, text);
+    const cleanedSnippet = this.#clean(text).slice(0, 400);
+    if (!ev.incomplete && cleanedSnippet) {
+      c.recentTurns.push({ role: ev.role, text: cleanedSnippet });
+      if (c.recentTurns.length > 4) c.recentTurns.splice(0, c.recentTurns.length - 4);
+    }
     const norm: Transcript = compact({ type: "transcript" as const, role: ev.role, text, final: true, id: itemId, incomplete: ev.incomplete ? true : undefined });
-    this.#effect(c, async () => {
+    this.#transcriptEffect(c, norm.role, async () => {
       if (c.revoked) return;
       const saved = await this.#opts.transcript(c.scope.topicId, norm, c.id, c.conversationId, c.ctx.projectScope, c.callGroupId);
       if (saved === false) return;
@@ -330,12 +387,28 @@ export class KuloVoiceCalls {
     }
     c.delegated.add(req.id);
     if (c.tools) {
-      const text = this.#clean(req.text.trim());
-      if (text !== req.text.trim()) {
+      const raw = req.text.trim();
+      if (containsHighRiskSecret(raw)) {
         this.#send(c, { type: "notice", message: "请求包含敏感信息，未提交。请移除后重试。" });
-        return this.#toLive(c, x => x.sendTaskResult(req.id, "请求含有敏感信息，未提交。请勿复述敏感信息。", false));
+        return this.#toLive(c, x => x.sendTaskResult(req.id, "请求含有敏感信息，未提交。请勿复述敏感信息。", true, { silent: true }));
       }
-      return c.tools.request({ id: req.id, text, viewEpoch: req.viewEpoch });
+      const text = this.#clean(raw);
+      const spoken: SpokenRequest = { id: req.id, text, viewEpoch: req.viewEpoch };
+      if (c.sharing && c.sharing !== "off" && !isClearlyNonVisualRequest(text) && this.#opts.acceptsImage) {
+        void this.#opts.acceptsImage(this.#target(c)).then(
+          (ok) => {
+            if (c.sealed || c.revoked || c.closing) return;
+            if (ok) c.tools?.request(spoken);
+            else c.tools?.submitTextOnly(spoken);
+          },
+          () => {
+            if (c.sealed || c.revoked || c.closing) return;
+            c.tools?.request(spoken);
+          },
+        );
+        return;
+      }
+      return c.tools.request(spoken);
     }
     this.#submit(c, req);
   }
@@ -343,10 +416,15 @@ export class KuloVoiceCalls {
   #submit(c: Call, req: SpokenRequest) {
     this.#effect(c, async () => {
       if (c.sealed || c.revoked) return;
+      const transcriptsSynced = await this.#waitForTranscripts(c, 400);
+      if (c.sealed || c.revoked) return;
+      const openAiLive = this.#isOpenAiLive(c);
+      if (openAiLive && !c.openDelegations.includes(req.id)) c.openDelegations.push(req.id);
+      const callContext = transcriptsSynced ? undefined : this.#fallbackCallContext(c, req.text);
       try {
         const res = await this.#opts.delegate(compact({
           ...this.#target(c), principalId: c.scope.principalId, delegationId: req.id, text: req.text.trim(),
-          frame: req.frame, uiContext: req.uiContext,
+          frame: req.frame, uiContext: req.uiContext, callContext,
         }));
         c.submitted++;
         if (req.text.length <= 200) c.requests.push(this.#clean(req.text));
@@ -354,8 +432,18 @@ export class KuloVoiceCalls {
           if (typeof res.ticketId === "string" && res.ticketId) c.tickets.add(res.ticketId);
           if (Array.isArray(res.ticketIds)) for (const t of res.ticketIds) if (typeof t === "string" && t) c.tickets.add(t);
         }
-        this.#toLive(c, (x) => x.sendTaskResult(req.id, "请求已提交给当前 Kulo 会话处理，进展和结果将单独更新。", true));
+        if (openAiLive) {
+          if (c.openDelegations.includes(req.id)) {
+            this.#toLive(c, (x) => x.sendTaskResult(req.id, "请求已提交给当前 Kulo 会话处理，进展和结果将单独更新。", false));
+          }
+        } else {
+          this.#toLive(c, (x) => x.sendTaskResult(req.id, "请求已提交给当前 Kulo 会话处理，进展和结果将单独更新。", true));
+        }
       } catch (error) {
+        if (openAiLive) {
+          const idx = c.openDelegations.indexOf(req.id);
+          if (idx >= 0) c.openDelegations.splice(idx, 1);
+        }
         const known = error instanceof KuloHttpError && ["voice_vision_required", "invalid_voice_frame", "voice_frame_unreadable", "voice_topic_changed", "voice_call_forbidden"].includes(error.code);
         const message = known ? error.message : "任务提交状态尚未确认，请查看当前会话。";
         if (c.tools) this.#send(c, { type: "notice", message });
@@ -425,18 +513,52 @@ export class KuloVoiceCalls {
     for (const c of this.#calls.values()) {
       if (c.closing || c.sealed || c.scope.topicId !== topicId) continue;
       if (conversationId !== undefined && c.conversationId !== undefined && conversationId !== c.conversationId) continue;
+      const eligible: Array<{ id: string; text: string }> = [];
       for (const m of msgs) {
         const id = String(m.id), prev = c.seen.get(id); c.seen.set(id, m.text);
         if (m.role !== "assistant" || isVoiceMsg(m) || prev === "" || !m.text.trim()) continue;
         if (!c.ctx.messageIds && prev === undefined && c.ctx.history.some((h) => h.role === "assistant" && h.text === m.text)) continue;
         const u = c.routerUpd.get(id);
-        if ((!u && prev === m.text) || (u?.text === m.text && (u.spoken || live.busy))) continue;
-        c.routerUpd.set(id, { text: m.text, spoken: !live.busy });
-        this.#notify(c, `router:${id}`, `当前会话的后端更新：\n${m.text.trim().slice(0, MAX_RES)}`, !live.busy);
+        if (!u && prev === m.text) continue;
+        if (u?.text === m.text && u.spoken) continue;
+        eligible.push({ id, text: m.text });
+      }
+      if (eligible.length) {
+        // Older intermediate assistant messages in the same turn are never replayed aloud.
+        for (let i = 0; i < eligible.length - 1; i++) {
+          const older = eligible[i]!;
+          c.routerUpd.set(older.id, { text: older.text, spoken: true, thinking: true });
+        }
+        const latest = eligible.at(-1)!;
+        const prevUpd = c.routerUpd.get(latest.id);
+        if (live.busy) {
+          // Only relay intermediate text as thinking when tools are actively running;
+          // when activeTools is empty (e.g. ACP commit right before clearing busy overlay),
+          // hold it so the final answer is spoken once without duplicate injection.
+          const hasTools = live.activeTools.length > 0;
+          if (hasTools && !(prevUpd?.text === latest.text && prevUpd.thinking)) {
+            c.routerUpd.set(latest.id, { text: latest.text, spoken: false, thinking: true });
+            const formatted = formatVoiceReply(latest.text, MAX_RES);
+            this.#notify(c, `router:${latest.id}`, `当前会话的后端更新：\n${formatted}`, false);
+          } else if (!prevUpd || prevUpd.text !== latest.text) {
+            c.routerUpd.set(latest.id, { text: latest.text, spoken: false, thinking: false });
+          }
+        } else {
+          c.routerUpd.set(latest.id, { text: latest.text, spoken: true, thinking: true });
+          const formatted = formatVoiceReply(latest.text, MAX_RES);
+          this.#notify(c, `router:${latest.id}`, `当前会话的后端更新：\n${formatted}`, true, {
+            completeDelegation: true, queuedCount: live.queuedCount,
+          });
+        }
       }
       if (live.runFailure) {
         const k = `failure:${live.runFailure.taskId ?? "router"}`;
-        if (!c.taskUpd.has(k)) { c.taskUpd.set(k, "failed"); this.#notify(c, k, "当前会话处理遇到错误，详细信息已保留在聊天中。", true); }
+        if (!c.taskUpd.has(k)) {
+          c.taskUpd.set(k, "failed");
+          this.#notify(c, k, "当前会话处理遇到错误，详细信息已保留在聊天中。", true, {
+            completeDelegation: true, queuedCount: live.queuedCount,
+          });
+        }
       }
     }
   }
@@ -451,13 +573,32 @@ export class KuloVoiceCalls {
       if (c.submitted > 0 && !c.initTasks.has(taskId)) c.tickets.add(taskId);
       if (c.closing || !summary.trim() || c.taskUpd.get(taskId) === fp) continue;
       c.taskUpd.set(taskId, fp);
-      this.#notify(c, `task:${taskId}`, `工单 ${taskId}（${status}）的更新：\n${summary.trim().slice(0, MAX_RES)}`, TERMINAL.has(status));
+      const formatted = formatVoiceReply(summary, MAX_RES);
+      this.#notify(c, `task:${taskId}`, `工单 ${taskId}（${status}）的更新：\n${formatted}`, TERMINAL.has(status));
     }
   }
 
-  #notify(c: Call, key: string, text: string, speak: boolean) {
+  #notify(c: Call, key: string, text: string, speak: boolean, opts?: { completeDelegation?: boolean; queuedCount?: number }) {
     const deliver = () => {
-      if (!c.tools?.deferUpdate(key, text, speak)) this.#toLive(c, x => x.sendNotification(text, speak));
+      if (c.tools?.deferUpdate(key, text, speak)) {
+        if (opts?.completeDelegation && this.#isOpenAiLive(c) && (opts.queuedCount ?? 0) === 0 && c.openDelegations.length) {
+          for (const id of c.openDelegations.splice(0)) {
+            this.#toLive(c, x => x.sendTaskResult(id, "通话待机中，结果将在唤醒后播报。", true, { silent: true }));
+          }
+        }
+        return;
+      }
+      if (opts?.completeDelegation && speak && this.#isOpenAiLive(c) && c.openDelegations.length) {
+        const activeId = c.openDelegations.shift()!;
+        this.#toLive(c, x => x.sendTaskResult(activeId, text, true));
+        if ((opts.queuedCount ?? 0) === 0 && c.openDelegations.length) {
+          for (const extraId of c.openDelegations.splice(0)) {
+            this.#toLive(c, x => x.sendTaskResult(extraId, "请求已合并到最新后端回复处理完成。", true, { silent: true }));
+          }
+        }
+        return;
+      }
+      this.#toLive(c, x => x.sendNotification(text, speak));
     };
     if (!this.#opts.checkTarget) return deliver();
     this.#effect(c, async () => {
@@ -492,7 +633,11 @@ export class KuloVoiceCalls {
         for (const i of [...c.interim.values()]) this.#enqueueTranscript(c, compact({ type: "transcript" as const, role: i.role, id: i.id, text: i.text, final: true, incomplete: true }));
         c.interim.clear();
       }
-      for (;;) { const cur = c.effects; await cur; if (c.effects === cur) break; }
+      for (;;) {
+        const curEffects = c.effects, curTx = c.transcriptEffects;
+        await Promise.all([curTx, curEffects]);
+        if (c.effects === curEffects && c.transcriptEffects === curTx) break;
+      }
       c.sealed = true; c.interim.clear();
       if (!c.revoked && (c.persistedCount || c.facts.length || c.submitted) && this.#opts.summary) {
         const endedAt = this.#now();

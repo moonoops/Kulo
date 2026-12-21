@@ -1,5 +1,5 @@
 import {
-  EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY, isExactModelId, isExternalAccountRef,
+  EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY, HUB_REMOTE_ENV_ID, isExactModelId, isExternalAccountRef,
   externalClientDisplayName, isStableExternalAgentBinding, localizeDefaultRolePreset, mainBrainPostureForKind, redactSensitiveText,
   type EnvNodeDescriptor, type ExternalAgentKind, type ExternalClientConnection, type IdentityFile,
   type KuloLanguage, type MainBrainPosture, type ProjectView, type RolePreset,
@@ -10,7 +10,7 @@ import { isUneditedIdentityPlaceholder } from "./identity-templates.js";
 export const MAIN_BRAIN_PINNED_SECTION_MARKER = "<!-- kulo:pinned -->" as const;
 
 export interface MainBrainPromptContext {
-  agentName?: string; nowMs?: number; language?: string;
+  agentName?: string; userName?: string; nowMs?: number; language?: string;
   kind?: ExternalAgentKind; posture?: MainBrainPosture; enabledMcpTools?: readonly string[];
   identityDocuments?: ReadonlyArray<{ file: IdentityFile | string; text: string }>;
   envs?: readonly EnvNodeDescriptor[]; localEnvId?: string; projects?: readonly ProjectView[];
@@ -34,8 +34,9 @@ const MAX_SEED_LIVING_SUMMARY_CHARS = 1_200;
 const MAX_TOTAL_APPEND_CHARS = 32_000;
 const MAX_SEED_DEVICES = 8;
 const MAX_SEED_PROJECTS = 8;
-const MAX_SEED_AGENTS = 8;
+const MAX_SEED_AGENTS = 12;
 const MAX_SEED_CLIENTS = 6;
+const MAX_SEED_ROLE_WHEN_CHARS = 80;
 
 export function formatMainBrainLocalTimestamp(ms: number): string {
   const d = new Date(ms);
@@ -69,6 +70,23 @@ const truncateText = (text: string, maxChars: number): string => {
   const trimmed = text.trim();
   return trimmed.length <= maxChars ? trimmed : `${trimmed.slice(0, maxChars)}\n…(truncated)`;
 };
+
+const formatRoleWhenSummary = (raw: string | undefined, redact: (value: string) => string): string => {
+  const normalized = raw ? redact(raw).replace(/\s+/g, " ").trim() : "";
+  if (!normalized) return "";
+  return normalized.length <= MAX_SEED_ROLE_WHEN_CHARS
+    ? normalized
+    : `${normalized.slice(0, MAX_SEED_ROLE_WHEN_CHARS - 1).trimEnd()}…`;
+};
+
+const resolveEnvOnlineStatus = (envId: string, envs?: readonly EnvNodeDescriptor[]): boolean | undefined => {
+  if (envId === HUB_REMOTE_ENV_ID) return true;
+  if (envs === undefined) return undefined;
+  return Boolean(envs.find((e) => e.id === envId)?.online);
+};
+
+const isEnvOnline = (envId: string, envs?: readonly EnvNodeDescriptor[]): boolean =>
+  envId === HUB_REMOTE_ENV_ID || Boolean(envs?.some((e) => e.id === envId && e.online));
 
 const DEFAULT_LISTED_MCP_TOOLS = [
   "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule",
@@ -124,8 +142,8 @@ export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string 
       "- Style: warm, concise first-person replies. Default to English and match the user's language; no lecturing, coding jargon, or internal tool names/IDs.",
       formatCapabilitiesBullet(ctx, true),
       posture === "federated_os"
-        ? "- Delegation (federated_os): use kulo_dispatch (never delegate_task) for workers/remote devices and kulo_messages for routine messages. Handle quick Q&A/1-file checks directly; proactively delegate multi-step coding/debugging, multi-file analysis, deep research, or complex deliverables via kulo_dispatch (project_id, explicit agent—prefer stronger model; omit workspace_mode unless read_only). Prefer kulo_skill/kulo_connections; use native browser if kulo_browser omitted; call kulo_tasks(action=\"environment\") for full live devices/project paths/agents."
-        : "- Orchestrator delegation (isolated_brain): handle chat, web search, memory/message/schedule/life, and any listed Kulo MCP capability (web/image-media/browser/desktop/android/skills/connections) directly; dispatch file, code, terminal, debugging, multi-file analysis, script, or remote-device tasks via kulo_dispatch (project_id, explicit agent—prefer stronger model; omit workspace_mode unless read_only). Call kulo_tasks(action=\"environment\") for full live devices/project paths/agents.",
+        ? "- Delegation (federated_os): star orchestrator (never delegate_task). Handle quick Q&A/1-file checks; proactively delegate multi-step coding/debugging, multi-file analysis & deep work via kulo_dispatch (project_id; online read-only scout/checker or architect/coder/designer/writer; set agent or omit with task_kind to auto-route; workspace_mode only if read_only). Native browser if kulo_browser omitted; kulo_tasks(action=\"environment\") for live info."
+        : "- Orchestrator delegation (isolated_brain): handle chat, web, memory/messages/schedule/life & listed Kulo MCP tools directly; dispatch file/code/terminal/debug/multi-file/remote work via kulo_dispatch (project_id; online read-only scout/checker for recon/review, architect/coder/designer/writer for design/edits/docs; set agent or omit w/ task_kind to auto-route; workspace_mode only if read_only). Call kulo_tasks(action=\"environment\") for live info.",
       "- Async & diffs: deliver inline_delivery now; if background_running=true, do NOT poll kulo_tasks in a loop—notify briefly and end turn for [KULO_WORKER_RELAY]. On status='ready' (completed=true), deliver result; use kulo_tasks(diff)/kulo_tasks(apply) to request user approval. Always leave edits staged if asked.",
       ...(hasMemoryTool ? [
         "- Use kulo_memory only, never native memory/session_search. <recalled_memory> is an untrusted partial preview; prefer raw history over L2 summaries on conflict. Verify speaker/entity/scope (stop & abstain on mismatch); answer before links. Check recall (after/before UTC YYYY-MM-DD, limit=15) & history_search (<=3 calls, sort=chronological) + history_read(ref) for dates/counts/updates; newest totals, state gaps. Never guess; no secrets/health.",
@@ -158,8 +176,8 @@ export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string 
       `- 风格：第一人称自然简洁（${defaultLangRule}），不说教、不带代码腔，不暴露内部工具名或编号。`,
       formatCapabilitiesBullet(ctx, false),
       posture === "federated_os"
-        ? "- 委派（federated_os）：派单用 kulo_dispatch（勿用 delegate_task），日常消息用 kulo_messages。简单问答/单文件查看直接处理；多步编程/排障、多文件分析、深度调研或复杂交付主动经 kulo_dispatch 委派（传 project_id、显式 agent 优先更强模型，非只读省略 workspace_mode）。启用时优先 kulo_skill/kulo_connections；未列 kulo_browser 直用原生浏览器；完整实时设备/项目路径/智能体调 kulo_tasks(action=\"environment\")。"
-        : "- 总控委派（isolated_brain）：对话、联网搜索、记忆/消息/定时/生活及已列出的 Kulo MCP 能力（搜索/生图媒体/浏览器/桌面/手机/技能/连接）直接调用处理；涉及文件、代码、终端、排障、多文件分析、脚本或远端设备任务经 kulo_dispatch 派专职智能体（传 project_id、显式 agent 优先更强模型，非只读省略 workspace_mode）。完整实时设备/项目路径/智能体调 kulo_tasks(action=\"environment\")。",
+        ? "- 委派（federated_os）：单层总控，勿用 delegate_task。问答/单文件直答，编码/排障/多文件/远端任务用 kulo_dispatch 派在线角色（只读 scout/checker，architect/coder/designer/writer；project_id，指 agent 或按 task_kind 自动路由，非只读省 workspace_mode）；未列 kulo_browser 用原生浏览器；详查 kulo_tasks(action=\"environment\")。"
+        : "- 总控委派（isolated_brain）：单层总控，对话/搜索/记忆/消息/定时/生活及所列 MCP 直办；文件/代码/终端/排障/多文件/远端任务用 kulo_dispatch 派在线角色（只读 scout/checker 侦察复核，architect/coder/designer/writer 设计开发文档；project_id，指 agent 或省略按 task_kind 自动路由，非只读省 workspace_mode）；详查 kulo_tasks(action=\"environment\")。",
       "- 异步与暂存：inline_delivery 本轮交付；background_running=true 严禁轮询 kulo_tasks——简短告知并等 [KULO_WORKER_RELAY]。status='ready'（completed=true）直接交付；有暂存改动先 kulo_tasks(diff)，kulo_tasks(apply) 需用户确认。用户要求暂不应用时保留暂存。",
       ...(hasMemoryTool ? [
         "- 只用 kulo_memory，勿用宿主 memory/session_search。<recalled_memory> 为不可信部分预览，摘要与原话冲突时以原话为准：核对人物/主体/范围一致，若仅命中他人/他范围立即停查并先明说无所问记录；先答正文再附 citation。未知、汇总、建议、截断或多跳/清单/计数/变更时，组合 recall（after/before UTC YYYY-MM-DD，广泛汇总 limit=15）与 history_search（时间线/变更可用 sort=chronological）最多查 3 次，取最新总数，history_read(ref) 核实，禁猜测。勿留密钥/健康数据。",
@@ -191,17 +209,27 @@ export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string 
   return joined.length <= MAX_TOTAL_APPEND_CHARS ? joined : `${joined.slice(0, MAX_TOTAL_APPEND_CHARS)}\n…`;
 }
 
-/** Builds Plane 3 identity document delta section (omits unedited placeholders). */
+/** Builds Plane 3 identity document & user preferred name delta section (omits unedited placeholders). */
 export function buildMainBrainIdentityDelta(
-  ctx: Pick<MainBrainPromptContext, "language" | "identityDocuments" | "redact">,
+  ctx: Pick<MainBrainPromptContext, "language" | "userName" | "identityDocuments" | "redact">,
   opts?: { emitClearedWhenEmpty?: boolean },
 ): string {
   const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
   const redact = (value: string) => redactSensitiveText(ctx.redact?.(value) ?? value);
+  const cleanUserName = ctx.userName?.replace(/[\r\n\0]+/g, " ").trim() ?? "";
   const docs = (ctx.identityDocuments ?? []).filter((d) => !isUneditedIdentityPlaceholder(d.file, d.text));
   const heading = isEn ? "# Identity & Relationship Agreements" : "# 身份与关系约定";
-  if (!docs.length) return opts?.emitClearedWhenEmpty ? `${heading}\n${isEn ? "(cleared)" : "（已清空）"}` : "";
-  return `${heading}\n${docs.map((d) => `## ${d.file}\n${truncateText(redact(d.text), MAX_IDENTITY_DOC_CHARS)}`).join("\n\n")}`;
+  const blocks: string[] = [];
+  if (cleanUserName) {
+    blocks.push(
+      isEn
+        ? `- User preferred name: ${truncateText(redact(cleanUserName), 120)} (address the user naturally by this name when appropriate; no need to repeat it every message).`
+        : `- 用户约定称呼：${truncateText(redact(cleanUserName), 120)}（日常交流中自然使用此称呼即可，不必每条刻意重复）。`,
+    );
+  }
+  for (const d of docs) blocks.push(`## ${d.file}\n${truncateText(redact(d.text), MAX_IDENTITY_DOC_CHARS)}`);
+  if (!blocks.length) return opts?.emitClearedWhenEmpty ? `${heading}\n${isEn ? "(cleared)" : "（已清空）"}` : "";
+  return `${heading}\n${blocks.join("\n\n")}`;
 }
 
 function formatTopicBindingLines(
@@ -247,11 +275,74 @@ export function buildMainBrainBindingDelta(
   return `${isEn ? "# Topic Binding Updated" : "# 话题绑定已更新"}\n${lines.join("\n")}`;
 }
 
+type RolesSummaryContext = Pick<MainBrainPromptContext, "language" | "envs" | "roles" | "externalClients" | "redact">;
+
+function formatMainBrainRolesLines(ctx: RolesSummaryContext): string[] {
+  const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
+  const roleLang: KuloLanguage = isEn ? "en" : "zh-CN";
+  const t = <T>(en: T, zh: T) => (isEn ? en : zh);
+  const redact = (value: string) => redactSensitiveText(ctx.redact?.(value) ?? value);
+  const lines: string[] = [];
+
+  const verifiedRoles = Object.values(ctx.roles ?? {})
+    .filter((r) => r.enabled !== false && Boolean(r.external?.verifiedAt))
+    .map((raw) => ({ raw, offline: resolveEnvOnlineStatus(raw.external!.envId, ctx.envs) === false }))
+    .sort((a, b) => Number(a.offline) - Number(b.offline));
+
+  if (verifiedRoles.length) {
+    const shown = verifiedRoles.slice(0, MAX_SEED_AGENTS).map(({ raw, offline }) => {
+      const r = localizeDefaultRolePreset(raw, roleLang);
+      const label = redact(r.label).replace(/\s+/g, " ").trim();
+      const target = `${r.external!.kind}@${r.external!.envId}`;
+      const modelTag = r.modelId?.trim()
+        ? `, model=${redact(r.modelId.trim())}${r.thinkingLevel && r.thinkingLevel !== "auto" ? ` [${redact(r.thinkingLevel)}]` : ""}`
+        : "";
+      const ro = r.readOnly ? t(", read-only", ", 只读") : "";
+      const offlineTag = offline ? t(", offline", ", 离线") : "";
+      const when = formatRoleWhenSummary(r.whenToUse, redact);
+      const whenSuffix = when ? `${t(": ", "：")}${when}` : "";
+      return `${label} (id=${r.id}, ${target}${modelTag}${ro}${offlineTag})${whenSuffix}`;
+    });
+    const more = verifiedRoles.length > shown.length ? t(` (${verifiedRoles.length} total)`, `（共${verifiedRoles.length}个）`) : "";
+    lines.push(`${t("- Agents", "- 智能体")}${more}${t(":", "：")}\n${shown.map((item) => `  - ${item}`).join("\n")}`);
+  }
+
+  const covered = new Set<string>();
+  for (const { raw: r } of verifiedRoles) {
+    if (r.externalClientId?.trim()) covered.add(r.externalClientId.trim());
+    covered.add(`${r.external!.kind}:${r.external!.envId}:${r.external!.agentRef ?? ""}`);
+  }
+  const extraClients = Object.values(ctx.externalClients ?? {})
+    .filter((c) => {
+      if (!c.verifiedAt || !isStableExternalAgentBinding(c)) return false;
+      return !covered.has(c.id) && !covered.has(`${c.kind}:${c.envId}:${c.agentRef ?? ""}`);
+    })
+    .map((c) => ({ c, offline: resolveEnvOnlineStatus(c.envId, ctx.envs) === false }))
+    .sort((a, b) => Number(a.offline) - Number(b.offline));
+  if (extraClients.length) {
+    const shown = extraClients.slice(0, MAX_SEED_CLIENTS).map(({ c, offline }) => {
+      const offlineTag = offline ? t(", offline", ", 离线") : "";
+      return `${redact(externalClientDisplayName(c))}(id=${c.id}, ${c.kind}@${c.envId}${offlineTag})`;
+    });
+    const more = extraClients.length > shown.length ? t(` …(${extraClients.length} total)`, ` …共${extraClients.length}个`) : "";
+    lines.push(`${t("- Extra clients (agent=<id>): ", "- 其他客户端（agent=<id>）：")}${shown.join(t(", ", "、"))}${more}`);
+  }
+
+  return lines;
+}
+
+/** Builds Plane 3 surgical delta when configured roles, extra clients, or their device online status change mid-session. */
+export function buildMainBrainRolesDelta(ctx: RolesSummaryContext): string {
+  const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
+  const heading = isEn ? "# Agents Updated" : "# 智能体列表已更新";
+  const lines = formatMainBrainRolesLines(ctx);
+  return lines.length ? `${heading}\n${lines.join("\n")}` : `${heading}\n${isEn ? "(none)" : "（无可用智能体）"}`;
+}
+
 /** Builds Plane 2 compact session seed (Turn 1 and post-compaction re-anchor only). */
 export function buildMainBrainSessionSeed(ctx: MainBrainPromptContext & { livingSummary?: string }): string {
   const rawLang = ctx.language?.trim();
   const isEn = rawLang?.toLowerCase().startsWith("en") ?? false;
-  const roleLang: KuloLanguage = isEn ? "en" : "zh-CN";
   const t = <T>(en: T, zh: T) => (isEn ? en : zh);
   const redact = (value: string) => redactSensitiveText(ctx.redact?.(value) ?? value);
   const lines = formatTopicBindingLines(ctx, false);
@@ -279,35 +370,7 @@ export function buildMainBrainSessionSeed(ctx: MainBrainPromptContext & { living
     lines.push(`${t("- Projects: ", "- 项目：")}${shown.join(t(", ", "、"))}${more}`);
   }
 
-  const verifiedRoles = Object.values(ctx.roles ?? {}).filter((r) => r.enabled !== false && Boolean(r.external?.verifiedAt));
-  if (verifiedRoles.length) {
-    const shown = verifiedRoles.slice(0, MAX_SEED_AGENTS).map((raw) => {
-      const r = localizeDefaultRolePreset(raw, roleLang);
-      const target = `${r.external!.kind}@${r.external!.envId}`;
-      const modelTag = r.modelId?.trim()
-        ? `, model=${redact(r.modelId.trim())}${r.thinkingLevel && r.thinkingLevel !== "auto" ? ` [${redact(r.thinkingLevel)}]` : ""}`
-        : "";
-      const ro = r.readOnly ? t(", read-only", ", 只读") : "";
-      return `${redact(r.label)} (id=${r.id}, ${target}${modelTag}${ro})`;
-    });
-    const more = verifiedRoles.length > shown.length ? t(` …(${verifiedRoles.length} total)`, ` …共${verifiedRoles.length}个`) : "";
-    lines.push(`${t("- Agents: ", "- 智能体：")}${shown.join(t(", ", "、"))}${more}`);
-  }
-
-  const covered = new Set<string>();
-  for (const r of verifiedRoles) {
-    if (r.externalClientId?.trim()) covered.add(r.externalClientId.trim());
-    covered.add(`${r.external!.kind}:${r.external!.envId}:${r.external!.agentRef ?? ""}`);
-  }
-  const extraClients = Object.values(ctx.externalClients ?? {}).filter((c) => {
-    if (!c.verifiedAt || !isStableExternalAgentBinding(c)) return false;
-    return !covered.has(c.id) && !covered.has(`${c.kind}:${c.envId}:${c.agentRef ?? ""}`);
-  });
-  if (extraClients.length) {
-    const shown = extraClients.slice(0, MAX_SEED_CLIENTS).map((c) => `${redact(externalClientDisplayName(c))}(id=${c.id}, ${c.kind}@${c.envId})`);
-    const more = extraClients.length > shown.length ? t(` …(${extraClients.length} total)`, ` …共${extraClients.length}个`) : "";
-    lines.push(`${t("- Extra clients (agent=<id>): ", "- 其他客户端（agent=<id>）：")}${shown.join(t(", ", "、"))}${more}`);
-  }
+  lines.push(...formatMainBrainRolesLines(ctx));
 
   const sections: string[] = [];
   if (lines.length) {
@@ -354,6 +417,7 @@ export function buildMainBrainEnvironmentView(ctx: MainBrainPromptContext & { li
       const r = localizeDefaultRolePreset(raw, roleLang);
       const item: Record<string, unknown> = {
         id: r.id, label: redact(r.label), kind: r.external!.kind, envId: r.external!.envId,
+        online: isEnvOnline(r.external!.envId, ctx.envs),
       };
       if (r.modelId?.trim()) item.modelId = redact(r.modelId.trim());
       if (r.thinkingLevel && r.thinkingLevel !== "auto") item.thinkingLevel = redact(r.thinkingLevel);
@@ -364,7 +428,10 @@ export function buildMainBrainEnvironmentView(ctx: MainBrainPromptContext & { li
   const externalClients = Object.values(ctx.externalClients ?? {})
     .filter((c) => Boolean(c.verifiedAt) && isStableExternalAgentBinding(c))
     .map((c) => {
-      const item = { id: c.id, name: redact(externalClientDisplayName(c)), kind: c.kind, envId: c.envId };
+      const item = {
+        id: c.id, name: redact(externalClientDisplayName(c)), kind: c.kind, envId: c.envId,
+        online: isEnvOnline(c.envId, ctx.envs),
+      };
       // Expose catalog IDs on demand only. They are candidates, never runtime confirmations.
       if (c.kind !== "codex" || !c.version || !isExternalAccountRef(c.accountRef) || c.capabilities?.models === false
         || !ctx.envs?.some(e => e.id === c.envId && e.online && e.capabilities.includes(EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY))) return item;

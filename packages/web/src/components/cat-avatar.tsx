@@ -1,11 +1,20 @@
-import { useEffect, useRef, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { getReducedContentMotion, listenAll, useReducedContentMotion } from "../features/chat/message-motion";
-import { CAT_NATIVE_FRAME_SIZE, CAT_SHEET_GRID, CAT_SHEET_URLS, getCatAppearance, getCatAppearanceCrop, type CatAppearance } from "./cat-catalog";
-import { CAT_REACTION_COOLDOWN_MS, catAppearanceForState, catCanReact, catIsSleeping, catMotion, createCatAnimationLoop, type CatFrame, type CatState } from "./cat-motion";
+import { ensureMediaSession, resolveAssetUrl } from "../kulo-api";
+import {
+  CAT_NATIVE_FRAME_SIZE, CAT_SHEET_GRID, CAT_SHEET_URLS,
+  getAnimalAvatar, getCatAppearance, getCatAppearanceCrop, isCustomAvatarUrl,
+  type CatAppearance,
+} from "./cat-catalog";
+import {
+  CAT_REACTION_COOLDOWN_MS, catAppearanceForState, catCanReact, catIsSleeping,
+  catMotion, createCatAnimationLoop, type CatFrame, type CatState,
+} from "./cat-motion";
 import "./cat-avatar.css";
 
 export type { CatState } from "./cat-motion";
 const pos = (col: CatFrame, row: number) => `${col * 100 / (CAT_SHEET_GRID - 1)}% ${row * 100 / (CAT_SHEET_GRID - 1)}%`;
+const IMAGE_REACT_MS = 540;
 
 export function catFrameStyle(app: ReturnType<typeof getCatAppearance>, frame: CatFrame): CSSProperties {
   const [x, y, size] = getCatAppearanceCrop(app.id);
@@ -35,8 +44,116 @@ function loadSheet(el: HTMLElement, sheet: number, onReady?: () => void) {
   return unbind;
 }
 
-export function CatAvatar({ state = "idle", appearance = "auto", animated = true, attentionTarget = null, reactionKey = 0, className = "" }: {
-  state?: CatState; appearance?: CatAppearance; animated?: boolean; attentionTarget?: HTMLElement | null; reactionKey?: number; className?: string;
+function ImageMascotAvatar({
+  kind, styleId, appearance, src, state, animated, reactionKey, className,
+}: {
+  kind: "animal" | "custom"; styleId?: string; appearance: string; src: string;
+  state: CatState; animated: boolean; reactionKey: number; className: string;
+}) {
+  const reduced = useReducedContentMotion();
+  const elRef = useRef<HTMLSpanElement>(null);
+  const lastReactAt = useRef(-Infinity);
+  const lastReactionKey = useRef(reactionKey);
+  const [loadState, setLoadState] = useState<{ src: string; status?: "ready" | "error"; retried: boolean; retryKey: number }>({
+    src,
+    retried: false,
+    retryKey: 0,
+  });
+  const [reacting, setReacting] = useState(false);
+  const cur = loadState.src === src ? loadState : { src, retried: false, retryKey: 0 };
+  const still = !animated || reduced || getReducedContentMotion();
+
+  useEffect(() => {
+    if (kind === "custom" && src.startsWith("/api/uploads/")) {
+      void ensureMediaSession().catch(() => undefined);
+    }
+  }, [kind, src]);
+
+  useEffect(() => {
+    if (still) {
+      setReacting(false);
+      return;
+    }
+    const el = elRef.current;
+    if (!el) return;
+    let reactTimer: ReturnType<typeof setTimeout> | undefined;
+    let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+    const triggerReact = (force = false) => {
+      const now = performance.now();
+      if (!force && (!catCanReact(state) || now - lastReactAt.current < CAT_REACTION_COOLDOWN_MS)) return;
+      lastReactAt.current = now;
+      setReacting(true);
+      clearTimeout(reactTimer);
+      reactTimer = setTimeout(() => setReacting(false), IMAGE_REACT_MS);
+    };
+    if (lastReactionKey.current !== reactionKey) {
+      lastReactionKey.current = reactionKey;
+      triggerReact();
+    } else if (state === "success") {
+      triggerReact(true);
+    }
+    const hover = (e: Event) => {
+      clearTimeout(hoverTimer);
+      if ((e as PointerEvent).pointerType !== "touch" && catCanReact(state)) hoverTimer = setTimeout(() => triggerReact(), 650);
+    };
+    const target = el.closest("button") ?? el;
+    const unbind = listenAll([
+      [target, "pointerenter", hover],
+      [target, "pointerleave", () => clearTimeout(hoverTimer)],
+      [target, "focus", () => triggerReact()],
+    ]);
+    return () => {
+      clearTimeout(reactTimer);
+      clearTimeout(hoverTimer);
+      unbind();
+    };
+  }, [still, state, reactionKey]);
+
+  const activeMotion = !still && (reacting || state === "thinking" || state === "working" || state === "listening" || state === "speaking");
+  const handleError = () => {
+    if (kind === "custom" && src.startsWith("/api/uploads/") && !cur.retried) {
+      void ensureMediaSession(true)
+        .then(() => setLoadState({ src, retried: true, retryKey: cur.retryKey + 1 }))
+        .catch(() => setLoadState({ src, status: "error", retried: true, retryKey: cur.retryKey }));
+      return;
+    }
+    setLoadState({ src, status: "error", retried: true, retryKey: cur.retryKey });
+  };
+
+  return (
+    <span
+      ref={elRef}
+      className={`kulo-cat-avatar ${className}`.trim()}
+      data-state={state}
+      data-appearance={appearance}
+      data-avatar-kind={kind}
+      data-avatar-style={styleId}
+      data-asset-state={cur.status}
+      data-animated={String(activeMotion)}
+      data-reacting={reacting && !still ? "true" : undefined}
+      data-reduced-motion={String(still)}
+      aria-hidden="true"
+    >
+      {src && (
+        <img
+          key={`${src}:${cur.retryKey}`}
+          src={src}
+          alt=""
+          className="kulo-cat-avatar-image"
+          draggable={false}
+          onLoad={() => setLoadState({ src, status: "ready", retried: cur.retried, retryKey: cur.retryKey })}
+          onError={handleError}
+        />
+      )}
+    </span>
+  );
+}
+
+function SpriteCatAvatar({
+  state, appearance, animated, attentionTarget, reactionKey, className,
+}: {
+  state: CatState; appearance: CatAppearance; animated: boolean;
+  attentionTarget: HTMLElement | null; reactionKey: number; className: string;
 }) {
   const reduced = useReducedContentMotion();
   const timeline = useRef({ state, since: -1, reactionKey: 0, reactionSince: -Infinity });
@@ -119,5 +236,48 @@ export function CatAvatar({ state = "idle", appearance = "auto", animated = true
     <span ref={elRef} className={`kulo-cat-avatar ${className}`.trim()} data-state={state} data-appearance={selected.id} data-frame={initialFrame} data-animated="false" aria-hidden="true">
       <span ref={spriteRef} className="kulo-cat-avatar-sprite" style={catFrameStyle(selected, initialFrame)} />
     </span>
+  );
+}
+
+export function CatAvatar({ state = "idle", appearance = "auto", animated = true, attentionTarget = null, reactionKey = 0, className = "" }: {
+  state?: CatState; appearance?: CatAppearance; animated?: boolean; attentionTarget?: HTMLElement | null; reactionKey?: number; className?: string;
+}) {
+  const animal = getAnimalAvatar(appearance);
+  if (animal) {
+    return (
+      <ImageMascotAvatar
+        kind="animal"
+        styleId={animal.style}
+        appearance={animal.id}
+        src={animal.src}
+        state={state}
+        animated={animated}
+        reactionKey={reactionKey}
+        className={className}
+      />
+    );
+  }
+  if (isCustomAvatarUrl(appearance)) {
+    return (
+      <ImageMascotAvatar
+        kind="custom"
+        appearance={appearance}
+        src={resolveAssetUrl(appearance)}
+        state={state}
+        animated={animated}
+        reactionKey={reactionKey}
+        className={className}
+      />
+    );
+  }
+  return (
+    <SpriteCatAvatar
+      state={state}
+      appearance={appearance}
+      animated={animated}
+      attentionTarget={attentionTarget}
+      reactionKey={reactionKey}
+      className={className}
+    />
   );
 }

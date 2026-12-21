@@ -9,8 +9,8 @@ import {
 } from "../packages/hub/src/identity-files.js";
 import {
   buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
-  buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainSystemPromptAppend,
-  MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
+  buildMainBrainRolesDelta, buildMainBrainSessionSeed, buildMainBrainStaticPrompt,
+  buildMainBrainSystemPromptAppend, MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
 } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
 import { makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js";
@@ -19,8 +19,8 @@ import { useTempDir, writeTree } from "./helpers/temp-env.js";
 const PROMPT_BUDGETS = {
   mainBrainStaticZhMax: 1_950,
   mainBrainStaticEnMax: 3_500,
-  mainBrainSessionSeedMax: 800,
-  mainBrainSessionSeedWithSummaryMax: 2_000,
+  mainBrainSessionSeedMax: 1_400,
+  mainBrainSessionSeedWithSummaryMax: 2_600,
   mainBrainZhMax: 2_200,
   mainBrainEnMax: 3_800,
   identityAgreementZhMax: 280,
@@ -256,7 +256,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       expect(zhFedStatic, `zhFedStatic missing ${anchor}`).toContain(anchor);
     }
 
-    // Plane 2 session seed compact budgets & omitting heavy workspaceDir / whenToUse
+    // Plane 2 session seed compact budgets: includes concise truncated whenToUse while omitting heavy workspaceDir
     const seedNoSummary = buildMainBrainSessionSeed({
       language: "en", localEnvId: "local", envs, projects, roles, topicProjectId: "proj-2",
     });
@@ -264,7 +264,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(seedNoSummary).toContain('kulo_tasks(action="environment")');
     expect(seedNoSummary).toContain("Bound project: Project-2(id=proj-2, device=env-mbp)");
     expect(seedNoSummary).not.toContain("workspace=");
-    expect(seedNoSummary).not.toContain("Detailed localized usage guidance");
+    expect(seedNoSummary).toContain("Detailed localized usage guidance for specialist #1");
+    expect(seedNoSummary).not.toContain("and diagnostics");
     expect(seedNoSummary).not.toContain("sk-secretpath1234567890");
 
     const hugeSummary = `${"Preference detail. ".repeat(160)} sk-summarysecret1234567890`;
@@ -301,6 +302,11 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(bindingDelta).toContain("kulo_dispatch");
     expect(buildMainBrainIdentityDelta({ language: "en", identityDocuments: [] }, { emitClearedWhenEmpty: true }))
       .toBe("# Identity & Relationship Agreements\n(cleared)");
+    const rolesDelta = buildMainBrainRolesDelta({ language: "zh", envs, roles });
+    expect(rolesDelta).toContain("# 智能体列表已更新");
+    expect(rolesDelta.length).toBeLessThanOrEqual(1_000);
+    expect(buildMainBrainRolesDelta({ language: "en", envs, roles: {} })).toBe("# Agents Updated\n(none)");
+    expect(buildMainBrainRolesDelta({ language: "zh", envs, roles: {} })).toBe("# 智能体列表已更新\n（无可用智能体）");
 
     // Posture & flavor-aware web search tool naming
     expect(enIsoStatic).toContain("Orchestrator delegation (isolated_brain)");

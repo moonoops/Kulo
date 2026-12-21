@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "../../../test/helpers/react-harness";
+import { captureLiveFrame } from "./live-frame";
 import { LiveTools, voiceUiContext, type LiveState } from "./live-tools";
 
 const request = { type: "frame.request", text: "帮我分析这一页", id: "frame-1", source: "camera", expiresInMs: 30_000 } as const;
@@ -118,15 +119,19 @@ describe("Live delegated task review", () => {
     expect(c.send).not.toHaveBeenCalled();
   });
 
-  it("never starts a capture when hidden or mismatched and aborts pending capture on stop", async () => {
+  it("never starts a capture when hidden or mismatched, cancels hidden manual review, and aborts pending capture on stop", async () => {
     const c = prepare();
     const delay = deferred<void>();
     c.video.play.mockReturnValueOnce(delay.promise);
     c.document.hidden = true;
     c.tools.receive(request);
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: request.id, action: "cancel" }]]);
+    expect(c.state().frame).toBeUndefined();
+    c.send.mockClear();
     c.document.hidden = false;
     c.tools.receive({ ...request, source: "screen" });
     expect(c.video.play).not.toHaveBeenCalled();
+    expect(c.send).not.toHaveBeenCalled();
     c.tools.receive(request);
     expect(c.video.srcObject).toBe(c.stream);
     c.tools.video({ ...c.share, source: undefined, stream: undefined });
@@ -135,6 +140,195 @@ describe("Live delegated task review", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(c.drawImage).not.toHaveBeenCalled();
     expect(c.state().frame).toBeUndefined();
+  });
+
+  it("cancels an in-flight or open manual review with frame.reply(cancel) when hidden", async () => {
+    const c = prepare();
+    const delay = deferred<void>();
+    c.video.play.mockReturnValueOnce(delay.promise);
+    c.tools.receive({ ...request, id: "in-flight-hidden" });
+    c.document.hidden = true;
+    delay.resolve(undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.state().frame).toBeUndefined();
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: "in-flight-hidden", action: "cancel" }]]);
+
+    c.send.mockClear();
+    c.document.hidden = false;
+    c.tools.receive({ ...request, id: "open-hidden" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.state().frame?.id).toBe("open-hidden");
+    c.document.hidden = true;
+    c.tools.handleVisibilityHidden();
+    c.tools.handleVisibilityHidden();
+    expect(c.state().frame).toBeUndefined();
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: "open-hidden", action: "cancel" }]]);
+  });
+
+  it("auto-captures silently without opening a confirmation dialog and falls back to text when hidden camera or capture fails", async () => {
+    const c = prepare();
+    c.tools.receive({ ...request, autoSend: true });
+    expect(c.state().frame).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.state().frame).toBeUndefined();
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: request.id, action: "send", jpeg }]]);
+    expect(c.state().notice).toBe("已附带当前画面");
+
+    c.send.mockClear();
+    c.document.hidden = true;
+    c.tools.receive({ ...request, id: "hidden-auto", autoSend: true });
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: "hidden-auto", action: "text" }]]);
+
+    c.send.mockClear();
+    c.document.hidden = false;
+    c.track.muted = true;
+    c.tools.receive({ ...request, id: "muted-auto", autoSend: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: "muted-auto", action: "text" }]]);
+  });
+
+  it("captures autoSend screen frames while hidden and keeps in-flight autoSend screen capture alive on visibility hide", async () => {
+    const c = prepare();
+    c.tools.video({ ...c.share, source: "screen" });
+    c.document.hidden = true;
+    c.tools.receive({ ...request, id: "bg-screen-1", source: "screen", autoSend: true });
+    expect(c.state().frame).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: "bg-screen-1", action: "send", jpeg }]]);
+    expect(c.state().notice).toBe("已附带当前画面");
+
+    // In-flight autoSend screen capture survives handleVisibilityHidden()
+    c.send.mockClear();
+    c.document.hidden = false;
+    const delay = deferred<void>();
+    c.video.play.mockReturnValueOnce(delay.promise);
+    c.tools.receive({ ...request, id: "bg-screen-2", source: "screen", autoSend: true });
+    c.document.hidden = true;
+    c.tools.handleVisibilityHidden();
+    expect(c.send).not.toHaveBeenCalled();
+    delay.resolve(undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: "bg-screen-2", action: "send", jpeg }]]);
+
+    // Hidden screen share still falls back to text when track is unusable
+    c.send.mockClear();
+    c.track.muted = true;
+    c.tools.receive({ ...request, id: "bg-screen-muted", source: "screen", autoSend: true });
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: "bg-screen-muted", action: "text" }]]);
+
+    // Manual review on screen while hidden cancels immediately instead of stalling Hub
+    c.send.mockClear();
+    c.track.muted = false;
+    c.tools.receive({ ...request, id: "bg-screen-manual", source: "screen" });
+    expect(c.state().frame).toBeUndefined();
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: "bg-screen-manual", action: "cancel" }]]);
+  });
+
+  it("aborts an in-flight autoSend camera capture on visibility hide and falls back to text", async () => {
+    const c = prepare();
+    const delay = deferred<void>();
+    c.video.play.mockReturnValueOnce(delay.promise);
+    c.tools.receive({ ...request, id: "cam-auto-hide", source: "camera", autoSend: true });
+    c.document.hidden = true;
+    c.tools.handleVisibilityHidden();
+    expect(c.video.srcObject).toBeNull();
+    expect(c.send.mock.calls).toEqual([[{ type: "frame.reply", id: "cam-auto-hide", action: "text" }]]);
+    delay.resolve(undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.send).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("captureLiveFrame ImageCapture fast path and video fallback", () => {
+  it("uses ImageCapture.grabFrame() when available, scales to 1280px, enforces 256 KiB cap, and closes ImageBitmap", async () => {
+    const c = prepare();
+    c.document.hidden = true;
+    c.canvas.toDataURL.mockReturnValueOnce(tooLarge);
+    const close = vi.fn();
+    const bitmap = { width: 2560, height: 1440, close } as unknown as ImageBitmap;
+    const grabFrame = vi.fn(async () => bitmap);
+    const ctorSpy = vi.fn();
+    vi.stubGlobal("ImageCapture", class {
+      constructor(track: MediaStreamTrack) { ctorSpy(track); }
+      grabFrame = grabFrame;
+    });
+
+    const result = await captureLiveFrame(c.stream, new AbortController().signal);
+    expect(result).toBe(jpeg);
+    expect(ctorSpy).toHaveBeenCalledWith(c.track);
+    expect(grabFrame).toHaveBeenCalledOnce();
+    expect(c.drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 1280, 720);
+    expect(c.canvas.toDataURL).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledOnce();
+    expect(c.video.play).not.toHaveBeenCalled();
+  });
+
+  it("does not resample via video when ImageBitmap exceeds 256 KiB at all qualities", async () => {
+    const c = prepare();
+    c.canvas.toDataURL.mockReturnValue(tooLarge);
+    const close = vi.fn();
+    const bitmap = { width: 1280, height: 720, close } as unknown as ImageBitmap;
+    vi.stubGlobal("ImageCapture", class {
+      grabFrame = vi.fn(async () => bitmap);
+    });
+
+    const result = await captureLiveFrame(c.stream, new AbortController().signal);
+    expect(result).toBeUndefined();
+    expect(close).toHaveBeenCalledOnce();
+    expect(c.video.play).not.toHaveBeenCalled();
+  });
+
+  it.each(["ctor", "reject", "timeout", "draw"] as const)("falls back to <video> when ImageCapture fails (%s)", async (mode) => {
+    const c = prepare();
+    const late = deferred<ImageBitmap>();
+    const lateClose = vi.fn();
+    const drawClose = vi.fn();
+    const drawBitmap = { width: 640, height: 480, close: drawClose } as unknown as ImageBitmap;
+    if (mode === "draw") {
+      c.drawImage.mockImplementationOnce(() => { throw new Error("detached bitmap"); });
+    }
+    vi.stubGlobal("ImageCapture", class {
+      constructor() {
+        if (mode === "ctor") throw new Error("unsupported track");
+      }
+      grabFrame() {
+        if (mode === "reject") return Promise.reject(new Error("grab failed"));
+        if (mode === "timeout") return late.promise;
+        return Promise.resolve(drawBitmap);
+      }
+    });
+
+    const promise = captureLiveFrame(c.stream, new AbortController().signal);
+    if (mode === "timeout") await vi.advanceTimersByTimeAsync(1500);
+    const result = await promise;
+    expect(result).toBe(jpeg);
+    expect(c.video.play).toHaveBeenCalledOnce();
+    expect(c.drawImage).toHaveBeenLastCalledWith(c.video, 0, 0, 1280, 720);
+    if (mode === "draw") expect(drawClose).toHaveBeenCalledOnce();
+    if (mode === "timeout") {
+      late.resolve({ width: 640, height: 480, close: lateClose } as unknown as ImageBitmap);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lateClose).toHaveBeenCalledOnce();
+    }
+  });
+
+  it("aborts promptly during ImageCapture.grabFrame() without falling back to <video> and closes any late bitmap", async () => {
+    const c = prepare();
+    const pending = deferred<ImageBitmap>();
+    const lateClose = vi.fn();
+    vi.stubGlobal("ImageCapture", class {
+      grabFrame = () => pending.promise;
+    });
+    const controller = new AbortController();
+    const promise = captureLiveFrame(c.stream, controller.signal);
+    controller.abort();
+    const result = await promise;
+    expect(result).toBeUndefined();
+    expect(c.video.play).not.toHaveBeenCalled();
+
+    pending.resolve({ width: 800, height: 600, close: lateClose } as unknown as ImageBitmap);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lateClose).toHaveBeenCalledOnce();
   });
 });
 

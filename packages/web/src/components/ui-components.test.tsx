@@ -4,7 +4,7 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { KULO_ICONS } from "../kulo-icons";
 import { CatAvatar, catFrameStyle } from "./cat-avatar";
-import { CAT_APPEARANCES as CATS, CAT_NATIVE_FRAME_SIZE as NATIVE, getCatAppearanceCrop as crop } from "./cat-catalog";
+import { ANIMAL_AVATARS, ANIMAL_AVATARS_BY_STYLE, CAT_APPEARANCES as CATS, CAT_NATIVE_FRAME_SIZE as NATIVE, getCatAppearanceCrop as crop } from "./cat-catalog";
 import { CAT_REACTION_MS, CAT_SUCCESS_MS, catAppearanceForState as look, catMotion as motion, createCatAnimationLoop as animLoop, type CatState } from "./cat-motion";
 import { CatPicker } from "./cat-picker";
 import * as prefs from "./cat-preferences";
@@ -124,7 +124,13 @@ it("cat preferences storage & tab sync", async () => {
   const a3 = await load();
   eq(a3.getCatPreferences(), pref("auto", true, "read"));
   expect(() => a3.saveCatPreferences({ appearance: "../unknown" } as never)).toThrow(TypeError);
+  expect(() => a3.saveCatPreferences({ appearance: "https://evil.example/a.png" } as never)).toThrow(TypeError);
+  expect(() => a3.saveCatPreferences({ appearance: "data:image/png;base64,abc" } as never)).toThrow(TypeError);
   expect(s3.st.setItem).not.toHaveBeenCalled();
+  expect(a3.saveCatPreferences({ appearance: "paper-capybara" })).toBe(true);
+  eq(a3.getCatPreferences(), pref("paper-capybara", true, null));
+  expect(a3.saveCatPreferences({ appearance: "/api/uploads/att_avatar_001" })).toBe(true);
+  eq(a3.getCatPreferences(), pref("/api/uploads/att_avatar_001", true, null));
 });
 
 it("clips the cat, its paper and its trigger to a matching circle with space for keyboard focus", () => {
@@ -165,22 +171,63 @@ it("cat avatar crops, image picker & device identity", () => {
   expect(av()).not.toMatch(/kulo-cat-avatar" style=/);
   const [, top, sz] = crop("sunglasses");
   eq(top + sz, 297);
+  for (const a of ANIMAL_AVATARS) {
+    const html = av({ appearance: a.id });
+    ok(html, [DA(a.id), 'data-avatar-kind="animal"', `data-avatar-style="${a.style}"`, `/mascots/animals/${a.id}.webp`, 'class="kulo-cat-avatar-image"', AF]);
+  }
+  ok(av({ appearance: "/api/uploads/att_custom_01" }), [
+    DA("/api/uploads/att_custom_01"), 'data-avatar-kind="custom"', 'src="/api/uploads/att_custom_01"', AF,
+  ]);
   const spy = vi.spyOn(prefs, "useCatPreferences");
-  const setP = (e: string | null = null) =>
-    spy.mockReturnValue(pref("programmer", true, e) as ReturnType<typeof prefs.useCatPreferences>);
+  const setP = (appearance = "programmer", e: string | null = null) =>
+    spy.mockReturnValue(pref(appearance, true, e) as ReturnType<typeof prefs.useCatPreferences>);
   setP();
-  const pk = () => render(<CatPicker><CatAvatar animated={false} /></CatPicker>);
+  const pk = (props: Partial<Parameters<typeof CatPicker>[0]> = {}) =>
+    render(<CatPicker {...props}><CatAvatar animated={false} /></CatPicker>);
   const html = pk();
   const btns = html.match(/<button\b[\s\S]*?<\/button>/g) ?? [];
-  eq([btns.length, html.replace(/<[^>]+>/g, "")], [25, ""]);
+  const choiceBtns = btns.filter((b) => b.includes("kulo-cat-picker-choice"));
+  eq(choiceBtns.length, 24);
+  ok(html, ["黑猫", "纸绘", "水彩", "粘土", "上传头像"], ["palette", "跟随状态", 'role="switch"']);
   ok(btns[0]!, ['aria-label="更换 Kulo 形象"']);
   const checked = btns.filter((button) => button.includes("kulo-cat-picker-check"));
   expect(checked).toHaveLength(1);
   ok(checked[0]!, ['aria-pressed="true"', KULO_ICONS.check], ["button--secondary"]);
-  CATS.forEach((a) => ok(btns.find((b) => b.includes(`aria-label="${a.labelZh}"`))!,
+  CATS.forEach((a) => ok(choiceBtns.find((b) => b.includes(`aria-label="${a.labelZh}"`))!,
     [DA(a.id), `aria-pressed="${a.id === "programmer"}"`, AF],));
-  ok(html, [], ["palette", "跟随状态", 'role="switch"']);
-  setP("save");
+
+  setP("paper-capybara");
+  const paperHtml = pk();
+  const paperChoices = (paperHtml.match(/<button\b[\s\S]*?<\/button>/g) ?? []).filter((b) => b.includes("kulo-cat-picker-choice"));
+  eq(paperChoices.length, ANIMAL_AVATARS_BY_STYLE.paper.length);
+  ok(paperChoices.find((b) => b.includes('aria-label="水豚"'))!, [DA("paper-capybara"), 'aria-pressed="true"', "kulo-cat-picker-check"]);
+
+  setP("/api/uploads/att_custom_01");
+  const customHtml = pk({
+    connected: true,
+    settings: {
+      globalRevision: 1,
+      blocks: {
+        presentation: {
+          revision: 1,
+          value: {
+            agentName: "Kulo",
+            workbenchName: "Kulo",
+            avatar: "/api/uploads/att_custom_01",
+            customAvatars: ["/api/uploads/att_custom_01", "/api/uploads/att_custom_02"],
+          },
+        },
+        executor: { revision: 1, value: {} as never },
+        roles: { revision: 1, value: {} },
+        model: { revision: 1, value: {} as never, hasApiKey: false },
+        identity: { revision: 1, value: { directory: "" }, effectiveDirectory: "", directoryRevision: 1 },
+      },
+      history: [],
+    },
+  });
+  ok(customHtml, ['aria-label="已上传头像"', 'aria-label="自定义头像 1"', 'aria-label="删除自定义头像 1"', 'src="/api/uploads/att_custom_01"', 'src="/api/uploads/att_custom_02"']);
+
+  setP("programmer", "save");
   ok(pk(), ["无法保存形象偏好"]);
   const info = { hostname: "w", platform: "watchOS", arch: "", release: "", cpu: "", memoryBytes: 0, ips: [] };
   eq([kind({ deviceKind: "watchos" }), kind({ deviceKind: "android", info }), kind({ info: { ...info, platform: "iOS" } })],

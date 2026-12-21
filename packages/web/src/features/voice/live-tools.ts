@@ -56,7 +56,14 @@ type LiveCommand =
 export class LiveTools {
   #state: LiveState;
   #share?: { stream: MediaStream; source: VideoSource };
-  #pending?: { id: string; controller: AbortController; timer: ReturnType<typeof setTimeout>; expires: number };
+  #pending?: {
+    id: string;
+    source: VideoSource;
+    autoSend: boolean;
+    controller: AbortController;
+    timer: ReturnType<typeof setTimeout>;
+    expires: number;
+  };
   #lastUi?: string;
   #requestedGoal?: { id: string; goal: string };
   #closed = false;
@@ -95,6 +102,14 @@ export class LiveTools {
 
   #sharing(stream: MediaStream) {
     return !this.#closed && stream === this.#share?.stream && !window.document.hidden && usableShare(stream);
+  }
+
+  #canCaptureForAutoSend(stream: MediaStream, source: VideoSource) {
+    return !this.#closed
+      && stream === this.#share?.stream
+      && source === this.#share?.source
+      && usableShare(stream)
+      && (source === "screen" || !window.document.hidden);
   }
 
   #watch = (stream: MediaStream, value: string) => {
@@ -139,19 +154,58 @@ export class LiveTools {
     }
   }
 
-  #review({ id, text, source, expiresInMs }: FrameRequest) {
+  #review({ id, text, source, expiresInMs, autoSend }: FrameRequest) {
     const share = this.#share;
-    if (!share || this.#pending || source !== share.source || window.document.hidden ||
+    if (!share || this.#pending || source !== share.source ||
         typeof id !== "string" || !id || typeof text !== "string" || !text.trim() ||
         !Number.isFinite(expiresInMs) || expiresInMs <= 0) return;
+    if (autoSend) {
+      if (!this.#canCaptureForAutoSend(share.stream, source)) {
+        this.send({ type: "frame.reply", id, action: "text" });
+        return;
+      }
+      const delay = Math.min(30_000, expiresInMs);
+      const controller = new AbortController();
+      this.#pending = {
+        id, source, autoSend: true, controller, expires: Date.now() + delay,
+        timer: setTimeout(() => this.clearFrame(), delay),
+      };
+      const finishAuto = (jpeg?: string) => {
+        if (this.#pending?.controller !== controller) return;
+        const stillValid = !this.#closed && Date.now() < this.#pending.expires && this.#share === share;
+        this.clearFrame();
+        if (!stillValid) return;
+        if (jpeg && this.#canCaptureForAutoSend(share.stream, source)) {
+          if (this.send({ type: "frame.reply", id, action: "send", jpeg })) {
+            this.#notice(t("已附带当前画面", "Attached current frame"));
+          }
+        } else {
+          this.send({ type: "frame.reply", id, action: "text" });
+        }
+      };
+      void captureLiveFrame(share.stream, controller.signal).then(finishAuto, () => finishAuto());
+      return;
+    }
+    if (window.document.hidden) {
+      this.send({ type: "frame.reply", id, action: "cancel" });
+      return;
+    }
     const delay = Math.min(30_000, expiresInMs);
     const controller = new AbortController();
-    this.#pending = { id, controller, expires: Date.now() + delay, timer: setTimeout(() => this.clearFrame(), delay) };
+    this.#pending = {
+      id, source, autoSend: false, controller, expires: Date.now() + delay,
+      timer: setTimeout(() => this.clearFrame(), delay),
+    };
     // A display capture can include Kulo itself. Snapshot before opening its dialog.
     if (source !== "screen") this.#patch({ frame: { id, text, source, loading: true } });
     const ready = (jpeg?: string) => {
       if (this.#pending?.controller !== controller) return;
-      if (window.document.hidden || Date.now() >= this.#pending.expires) return this.clearFrame();
+      if (Date.now() >= this.#pending.expires) return this.clearFrame();
+      if (window.document.hidden) {
+        this.clearFrame();
+        this.send({ type: "frame.reply", id, action: "cancel" });
+        return;
+      }
       this.#patch({ frame: { id, text, source, loading: false, jpeg } });
     };
     // A denied or unreadable frame still permits a text-only decision.
@@ -165,6 +219,16 @@ export class LiveTools {
     this.clearFrame();
     this.send({ type: "frame.reply", id: frame.id, action, ...(action === "send" ? { jpeg: frame.jpeg } : {}) });
   };
+
+  handleVisibilityHidden() {
+    const pending = this.#pending;
+    if (this.#closed || !pending) return;
+    if (pending.autoSend && pending.source === "screen") return;
+    const expired = Date.now() >= pending.expires;
+    const action: Reply = pending.autoSend ? "text" : "cancel";
+    this.clearFrame();
+    if (!expired) this.send({ type: "frame.reply", id: pending.id, action });
+  }
 
   clearFrame() {
     if (!this.#pending) return;

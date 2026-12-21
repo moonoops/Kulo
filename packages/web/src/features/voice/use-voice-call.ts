@@ -257,7 +257,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
         });
         const onVisibility = () => {
           if (window.document.hidden && resRef.current === cur) {
-            cur.live?.clearFrame();
+            cur.live?.handleVisibilityHidden();
             cancelPendingCamera();
           }
         };

@@ -1,11 +1,20 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import * as P from "@kulo/protocol";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { handleRemoteAgentApiRoutes } from "../packages/hub/src/http/agent-bridge-routes.js";
+import {
+  hasPersonalAccess,
+  resolveHttpRequestOrigin,
+  resolveHubRequestAuthority,
+  type HubAuthorityDevices,
+  type HubRequestAuthority,
+} from "../packages/hub/src/http/authority.js";
+import type { HubHttpRouteContext } from "../packages/hub/src/http/context.js";
 
 async function startTestHub() {
   const fixture = await createHubFixture({
@@ -914,5 +923,501 @@ describe("External Clients multi-instance & independent naming", () => {
     expect(P.externalClientDisplayName(renamed.client)).toBe("架构师 Codex");
     expect(renamed.settings.externalClients?.["codex:local:2"]?.label).toBe("架构师 Codex");
     expect(renamed.settings.externalClients?.["codex:local"]?.label).toBe("个人 Codex");
+  });
+});
+
+describe("Remote Agents & Personal Bots HTTP authorization boundaries", () => {
+  const peers = ["phone", "ssh"] as const;
+  const devices: HubAuthorityDevices = {
+    enabled: true,
+    localNodeId: "host",
+    authenticateClient: (tok) => peers.find((id) => `${id}-client` === tok),
+    isLocalPrincipal: (id) => id === "host",
+    isActivePairedPrincipal: (id) => (peers as readonly string[]).includes(id),
+    isMobilePrincipal: (id) => id === "phone",
+    isSshPrincipal: (id) => id === "ssh",
+  };
+
+  function makeAuthReq(
+    method: string,
+    token?: string,
+    headers: http.IncomingHttpHeaders = {},
+    remoteAddress = "127.0.0.1",
+  ): http.IncomingMessage {
+    return {
+      method,
+      socket: { remoteAddress },
+      headers: {
+        host: "127.0.0.1:7788",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...headers,
+      },
+    } as http.IncomingMessage;
+  }
+
+  function resolveAuth(
+    method: string,
+    pathname: string,
+    opts: { token?: string; isMobileConnector?: boolean; headers?: http.IncomingHttpHeaders; remoteAddress?: string } = {},
+  ): { req: http.IncomingMessage; parsedUrl: URL; authority: HubRequestAuthority; requestOrigin: (r: http.IncomingMessage) => string } {
+    const via = opts.isMobileConnector === true;
+    const baseHeaders: http.IncomingHttpHeaders = via
+      ? { "x-forwarded-proto": "https", "x-kulo-external-host": "hub.example:7790", ...opts.headers }
+      : { ...opts.headers };
+    const req = makeAuthReq(method, opts.token, baseHeaders, opts.remoteAddress);
+    const requestOrigin = (r: http.IncomingMessage) => resolveHttpRequestOrigin(r, via);
+    const parsedUrl = new URL(`${requestOrigin(req)}${pathname}`);
+    const authority = resolveHubRequestAuthority({
+      req,
+      parsedUrl,
+      hubAdminToken: HUB_TEST_ADMIN_TOKEN,
+      devices,
+      requestOrigin,
+      isMobileConnector: via,
+    });
+    return { req, parsedUrl, authority, requestOrigin };
+  }
+
+  async function invokeRemoteAgentRoute(
+    hub: Awaited<ReturnType<typeof startTestHub>>["hub"],
+    method: string,
+    pathname: string,
+    opts: {
+      body?: Record<string, unknown>;
+      authority: HubRequestAuthority;
+      req?: http.IncomingMessage;
+      parsedUrl?: URL;
+      requestOrigin?: (r: http.IncomingMessage) => string;
+    },
+  ): Promise<{ handled: boolean; status: number; payload: unknown }> {
+    let status = 0;
+    let payload: unknown;
+    const req = opts.req ?? makeAuthReq(method);
+    const requestOrigin = opts.requestOrigin ?? ((r) => resolveHttpRequestOrigin(r, false));
+    const parsedUrl = opts.parsedUrl ?? new URL(`${requestOrigin(req)}${pathname}`);
+    const handled = await handleRemoteAgentApiRoutes({
+      hub,
+      req,
+      res: { setHeader: () => {} } as unknown as http.ServerResponse,
+      parsedUrl,
+      pathname,
+      authority: opts.authority,
+      readJsonObject: async () => opts.body ?? {},
+      readJsonBody: async () => opts.body ?? {},
+      sendJson: (_res, code, data) => {
+        status = code;
+        payload = data;
+      },
+      requestOrigin,
+      currentDevice: () => opts.authority.principalId ?? "host",
+      isHubSecret: () => false,
+      openNativePermissionSettings: async () => {},
+    } as HubHttpRouteContext);
+    return { handled, status, payload };
+  }
+
+  it("permits paired mobile principal on /bots* and PUT /bridge/ingress while preserving same-origin and owner-only boundaries", async () => {
+    const { hub, base } = await startTestHub();
+
+    // Verify authentic paired mobile principal via MobileConnector (no Origin header, like Go hub_request.go)
+    const mobileProbe = resolveAuth("GET", "/api/remote-agents/bots", {
+      token: "phone-client",
+      isMobileConnector: true,
+    });
+    expect(mobileProbe.authority).toMatchObject({
+      principalId: "phone",
+      isMobilePrincipal: true,
+      isVerifiedMobileConnector: true,
+      isTrustedMobilePeer: true,
+      hasOwnerHubControl: false,
+      isSshPrincipal: false,
+    });
+    expect(hasPersonalAccess(mobileProbe.authority)).toBe(true);
+
+    const mobileCall = (method: string, pathname: string, body?: Record<string, unknown>, headers?: http.IncomingHttpHeaders) => {
+      const resolved = resolveAuth(method, pathname, { token: "phone-client", isMobileConnector: true, headers });
+      return invokeRemoteAgentRoute(hub, method, pathname, { ...resolved, body });
+    };
+
+    // 1. PUT /api/remote-agents/bridge/ingress succeeds for paired mobile principal
+    const ingress = await mobileCall("PUT", "/api/remote-agents/bridge/ingress", {
+      mode: "custom_https",
+      publicBaseUrl: base,
+    });
+    expect(ingress.handled).toBe(true);
+    expect(ingress.status).toBe(200);
+    expect(ingress.payload).toMatchObject({ mode: "custom_https" });
+
+    // 2. GET /api/remote-agents/bots succeeds
+    const initialBots = await mobileCall("GET", "/api/remote-agents/bots");
+    expect(initialBots.status).toBe(200);
+    expect(initialBots.payload).toMatchObject({ bots: [] });
+
+    // 3. POST /api/remote-agents/bots/connect succeeds
+    const connected = await mobileCall("POST", "/api/remote-agents/bots/connect", {
+      agentKind: "dots",
+      transport: "remote_bridge",
+      displayName: "Mobile Dots",
+    });
+    expect(connected.status).toBe(200);
+    const { bot } = connected.payload as { bot: P.PersonalBridgeAccountView };
+    expect(bot.accountId).toBe("dots");
+    expect(bot.displayName).toBe("Mobile Dots");
+
+    // 4. PATCH /api/remote-agents/bots/:accountId succeeds
+    const patched = await mobileCall("PATCH", `/api/remote-agents/bots/${bot.accountId}`, {
+      displayName: "Mobile Dots Renamed",
+    });
+    expect(patched.status).toBe(200);
+    expect(patched.payload).toMatchObject({ accountId: "dots", displayName: "Mobile Dots Renamed" });
+
+    // 5-7. Same-millisecond monotonic createdAt / readAt invariant:
+    // POST /messages -> bot reply -> unreadCount === 1 -> POST /read -> unreadCount === 0 -> 2nd bot reply -> unreadCount === 1
+    const fixedNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const sent = await mobileCall("POST", `/api/remote-agents/bots/${bot.accountId}/messages`, {
+        text: "Hello from paired iPhone",
+      });
+      expect(sent.status).toBe(200);
+      expect(sent.payload).toMatchObject({
+        message: { accountId: "dots", direction: "user", text: "Hello from paired iPhone" },
+      });
+
+      const botReply1 = await hub.remoteAgents.chat.appendBotMessage(bot.accountId, "Mobile Dots Renamed", {
+        text: "Reply from Dots",
+      });
+      expect(botReply1.createdAt).toBeGreaterThan(fixedNow);
+
+      const listed = await mobileCall("GET", `/api/remote-agents/bots/${bot.accountId}/messages`);
+      expect(listed.status).toBe(200);
+      const listedBody = listed.payload as { bot: P.PersonalBridgeAccountView; messages: P.PersonalBotMessageRecord[] };
+      expect(listedBody.messages).toHaveLength(2);
+      expect(listedBody.messages[1]?.createdAt).toBe(botReply1.createdAt);
+      expect(listedBody.bot.unreadCount).toBe(1);
+
+      const readRes = await mobileCall("POST", `/api/remote-agents/bots/${bot.accountId}/read`, {});
+      expect(readRes.status).toBe(200);
+      expect(readRes.payload).toEqual({ ok: true, accountId: "dots" });
+      const afterRead = await mobileCall("GET", `/api/remote-agents/bots/${bot.accountId}/messages`);
+      expect((afterRead.payload as { bot: P.PersonalBridgeAccountView }).bot.unreadCount).toBe(0);
+
+      // A subsequent bot reply in the exact same millisecond is STILL marked unread, and sending a user message clears it cleanly
+      const botReply2 = await hub.remoteAgents.chat.appendBotMessage(bot.accountId, "Mobile Dots Renamed", {
+        text: "Second reply same ms",
+      });
+      expect(botReply2.createdAt).toBeGreaterThan(botReply1.createdAt);
+      const afterReply2 = await mobileCall("GET", `/api/remote-agents/bots/${bot.accountId}/messages`);
+      expect((afterReply2.payload as { bot: P.PersonalBridgeAccountView }).bot.unreadCount).toBe(1);
+
+      const sent2 = await mobileCall("POST", `/api/remote-agents/bots/${bot.accountId}/messages`, {
+        text: "Follow-up same ms",
+      });
+      expect(sent2.status).toBe(200);
+      expect((sent2.payload as { message: P.PersonalBotMessageRecord }).message.createdAt).toBeGreaterThanOrEqual(botReply2.createdAt);
+      const afterSent2 = await mobileCall("GET", `/api/remote-agents/bots/${bot.accountId}/messages`);
+      expect((afterSent2.payload as { bot: P.PersonalBridgeAccountView }).bot.unreadCount).toBe(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // Cross-origin / cross-site mutations STILL rejected with 403 remote_agent_origin_required
+    await expect(
+      mobileCall("PUT", "/api/remote-agents/bridge/ingress", { mode: "none" }, { origin: "https://evil.example" }),
+    ).rejects.toMatchObject({ status: 403, code: "remote_agent_origin_required" });
+    await expect(
+      mobileCall("POST", `/api/remote-agents/bots/${bot.accountId}/messages`, { text: "csrf" }, { "sec-fetch-site": "cross-site" }),
+    ).rejects.toMatchObject({ status: 403, code: "remote_agent_origin_required" });
+
+    // Owner-only routes MUST still reject paired mobile principal with 403 remote_agent_owner_required
+    const ownerOnlyRequests: ReadonlyArray<readonly [string, string, Record<string, unknown>?]> = [
+      ["POST", "/api/remote-agents/credentials", { ref: "remote-agent:mobile-denied", fields: { apiKey: "secret" } }],
+      ["DELETE", "/api/remote-agents/credentials/remote-agent:mobile-denied"],
+      ["POST", "/api/remote-agents/probe", { binding: { kind: "perplexity", envId: P.HUB_REMOTE_ENV_ID, executionPlane: "hub" } }],
+      ["POST", "/api/remote-agents/bridge/accounts", { accountId: "mobile-direct", agentKind: "dots" }],
+      ["DELETE", `/api/remote-agents/bridge/accounts/${bot.accountId}`],
+      ["GET", "/api/remote-agents/bridge"],
+      ["GET", "/api/remote-agents/drivers"],
+    ];
+    for (const [method, pathname, body] of ownerOnlyRequests) {
+      await expect(mobileCall(method, pathname, body), `${method} ${pathname} must stay owner-only`).rejects.toMatchObject({
+        status: 403,
+        code: "remote_agent_owner_required",
+      });
+    }
+
+    // 8. DELETE /api/remote-agents/bots/:accountId succeeds
+    const deleted = await mobileCall("DELETE", `/api/remote-agents/bots/${bot.accountId}`);
+    expect(deleted.status).toBe(200);
+    expect(deleted.payload).toEqual({ ok: true, accountId: "dots" });
+  });
+
+  it("blocks mobile local_cdp / custom relayUrl / routeId, validates localCdpUrl, and isolates webhookSecret across origins", async () => {
+    const { hub, base } = await startTestHub();
+
+    const mobileCall = (method: string, pathname: string, body?: Record<string, unknown>, headers?: http.IncomingHttpHeaders) => {
+      const resolved = resolveAuth(method, pathname, { token: "phone-client", isMobileConnector: true, headers });
+      return invokeRemoteAgentRoute(hub, method, pathname, { ...resolved, body });
+    };
+    const ownerCall = (method: string, pathname: string, body?: Record<string, unknown>) => {
+      const resolved = resolveAuth(method, pathname, {
+        token: HUB_TEST_ADMIN_TOKEN,
+        isMobileConnector: false,
+        headers: { origin: "http://127.0.0.1:7788" },
+      });
+      return invokeRemoteAgentRoute(hub, method, pathname, { ...resolved, body });
+    };
+
+    // 1. Mobile MUST NOT bind local_cdp, localCdpUrl, or localBotId on POST /bots/connect or PATCH /bots/:accountId
+    await expect(
+      mobileCall("POST", "/api/remote-agents/bots/connect", { agentKind: "grok-bot", transport: "local_cdp" }),
+    ).rejects.toMatchObject({ status: 403, code: "remote_agent_owner_required" });
+    await expect(
+      mobileCall("POST", "/api/remote-agents/bots/connect", { agentKind: "grok-bot", localCdpUrl: "http://127.0.0.1:9222/" }),
+    ).rejects.toMatchObject({ status: 403, code: "remote_agent_owner_required" });
+    await expect(
+      mobileCall("POST", "/api/remote-agents/bots/connect", { agentKind: "grok-bot", localBotId: "local-1" }),
+    ).rejects.toMatchObject({ status: 403, code: "remote_agent_owner_required" });
+
+    // Create a remote_bridge dots bot and grok-bot cleanly
+    const dotsConn = await mobileCall("POST", "/api/remote-agents/bots/connect", {
+      agentKind: "dots",
+      transport: "remote_bridge",
+    });
+    expect(dotsConn.status).toBe(200);
+    const grokConn = await ownerCall("POST", "/api/remote-agents/bots/connect", {
+      agentKind: "grok-bot",
+      transport: "local_cdp",
+      localCdpUrl: "http://127.0.0.1:9222",
+      localBotId: "grok-local-1",
+    });
+    expect(grokConn.status).toBe(200);
+    expect((grokConn.payload as { bot: P.PersonalBridgeAccountView }).bot).toMatchObject({
+      transport: "local_cdp",
+      localCdpUrl: "http://127.0.0.1:9222/",
+      localBotId: "grok-local-1",
+    });
+
+    for (const badPatch of [
+      { transport: "local_cdp" },
+      { localCdpUrl: "http://127.0.0.1:9222/" },
+      { localBotId: "hijack" },
+    ]) {
+      await expect(
+        mobileCall("PATCH", "/api/remote-agents/bots/dots", badPatch),
+      ).rejects.toMatchObject({ status: 403, code: "remote_agent_owner_required" });
+    }
+
+    // Even owner MUST be blocked from arbitrary/non-loopback localCdpUrl or switching non-grok bot to local_cdp
+    for (const badUrl of [
+      "http://169.254.169.254/",
+      "https://127.0.0.1:9222/",
+      "http://127.0.0.1:9222/json/list",
+      "http://user:pass@127.0.0.1:9222/",
+      "not-a-url",
+    ]) {
+      await expect(
+        ownerCall("POST", "/api/remote-agents/bots/connect", {
+          agentKind: "grok-bot",
+          transport: "local_cdp",
+          localCdpUrl: badUrl,
+        }),
+        `connect localCdpUrl=${badUrl} must be rejected`,
+      ).rejects.toMatchObject({ status: 400, code: "invalid_agent_debug_endpoint" });
+      await expect(
+        ownerCall("PATCH", "/api/remote-agents/bots/grok-bot", { localCdpUrl: badUrl }),
+        `patch localCdpUrl=${badUrl} must be rejected`,
+      ).rejects.toMatchObject({ status: 400, code: "invalid_agent_debug_endpoint" });
+    }
+    await expect(
+      ownerCall("PATCH", "/api/remote-agents/bots/dots", { transport: "local_cdp" }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_remote_agent_request" });
+    await expect(
+      ownerCall("PATCH", "/api/remote-agents/bots/dots", { localCdpUrl: "http://127.0.0.1:9222/" }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_agent_debug_endpoint" });
+
+    // 2. Mobile MUST NOT set custom relayUrl or routeId on PUT /api/remote-agents/bridge/ingress
+    await expect(
+      mobileCall("PUT", "/api/remote-agents/bridge/ingress", {
+        mode: "official_relay",
+        relayUrl: "https://evil-relay.example",
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "remote_agent_owner_required" });
+    await expect(
+      mobileCall("PUT", "/api/remote-agents/bridge/ingress", {
+        mode: "official_relay",
+        officialRelayOptIn: true,
+        routeId: "attacker-route-id",
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "remote_agent_owner_required" });
+    const mobileCustomHttps = await mobileCall("PUT", "/api/remote-agents/bridge/ingress", {
+      mode: "custom_https",
+      publicBaseUrl: base,
+    });
+    expect(mobileCustomHttps.status).toBe(200);
+
+    // 3. Stored webhookSecret MUST NOT carry over when webhookUrl changes origin
+    const startReceiver = async () => {
+      const hits: Array<{ path: string; headers: http.IncomingHttpHeaders; body: string }> = [];
+      const srv = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(Buffer.from(c)));
+        req.on("end", () => {
+          hits.push({ path: req.url ?? "", headers: req.headers, body: Buffer.concat(chunks).toString("utf8") });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        });
+      });
+      await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+      onTestFinished(async () => { await new Promise<void>((resolve) => srv.close(() => resolve())); });
+      return { url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, hits };
+    };
+    const rxA = await startReceiver();
+    const rxB = await startReceiver();
+    const waitHit = async (rx: { hits: Array<{ path: string; headers: http.IncomingHttpHeaders; body: string }> }, path: string) => {
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && !rx.hits.some((h) => h.path === path)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return rx.hits.find((h) => h.path === path)!;
+    };
+
+    const secretA = "origin-a-webhook-secret";
+    expect((await mobileCall("PATCH", "/api/remote-agents/bots/dots", {
+      webhookUrl: `${rxA.url}/v1`,
+      webhookSecret: secretA,
+    })).status).toBe(200);
+
+    // Same-origin path update retains existing secret
+    expect((await mobileCall("PATCH", "/api/remote-agents/bots/dots", {
+      webhookUrl: `${rxA.url}/v2`,
+    })).status).toBe(200);
+    await mobileCall("POST", "/api/remote-agents/bots/dots/messages", { text: "same-origin-check" });
+    const hitA = await waitHit(rxA, "/v2");
+    expect(hitA).toBeTruthy();
+    const expectedSigA = `v1,${createHmac("sha256", Buffer.from(secretA, "utf8")).update(`${hitA.headers["webhook-id"]}.${hitA.headers["webhook-timestamp"]}.${hitA.body}`, "utf8").digest("base64")}`;
+    expect(hitA.headers["webhook-signature"]).toBe(expectedSigA);
+
+    // Cross-origin URL update WITHOUT new secret MUST drop previous origin's secret
+    expect((await mobileCall("PATCH", "/api/remote-agents/bots/dots", {
+      webhookUrl: `${rxB.url}/steal`,
+    })).status).toBe(200);
+    await mobileCall("POST", "/api/remote-agents/bots/dots/messages", { text: "cross-origin-no-secret" });
+    const hitB1 = await waitHit(rxB, "/steal");
+    expect(hitB1).toBeTruthy();
+    expect(hitB1.headers["webhook-signature"]).toBeUndefined();
+
+    // Cross-origin URL update WITH explicit new secret uses the new secret only
+    const secretB = "origin-b-webhook-secret";
+    expect((await mobileCall("PATCH", "/api/remote-agents/bots/dots", {
+      webhookUrl: `${rxB.url}/signed`,
+      webhookSecret: secretB,
+    })).status).toBe(200);
+    await mobileCall("POST", "/api/remote-agents/bots/dots/messages", { text: "cross-origin-new-secret" });
+    const hitB2 = await waitHit(rxB, "/signed");
+    expect(hitB2).toBeTruthy();
+    const expectedSigB = `v1,${createHmac("sha256", Buffer.from(secretB, "utf8")).update(`${hitB2.headers["webhook-id"]}.${hitB2.headers["webhook-timestamp"]}.${hitB2.body}`, "utf8").digest("base64")}`;
+    expect(hitB2.headers["webhook-signature"]).toBe(expectedSigB);
+  });
+
+  it("rejects SSH principals, unpaired peers, proxy-forwarded mobile requests, and untrusted callers with 403 on all personal bot and ingress routes", async () => {
+    const { hub, base } = await startTestHub();
+
+    const personalRoutes: ReadonlyArray<readonly [string, string, Record<string, unknown>?]> = [
+      ["GET", "/api/remote-agents/bots"],
+      ["POST", "/api/remote-agents/bots/connect", { agentKind: "dots", transport: "remote_bridge" }],
+      ["PATCH", "/api/remote-agents/bots/dots", { displayName: "Blocked" }],
+      ["DELETE", "/api/remote-agents/bots/dots"],
+      ["GET", "/api/remote-agents/bots/dots/messages"],
+      ["POST", "/api/remote-agents/bots/dots/messages", { text: "Blocked" }],
+      ["POST", "/api/remote-agents/bots/dots/read", {}],
+      ["PUT", "/api/remote-agents/bridge/ingress", { mode: "custom_https", publicBaseUrl: base }],
+    ];
+
+    // 1. Authenticated SSH principal (direct and even defensive forged flags with isSshPrincipal: true)
+    const sshDirect = resolveAuth("GET", "/api/remote-agents/bots", { token: "ssh-client", isMobileConnector: false });
+    expect(sshDirect.authority.isSshPrincipal).toBe(true);
+    expect(hasPersonalAccess(sshDirect.authority)).toBe(false);
+
+    const forgedSshAuthority: HubRequestAuthority = {
+      ...sshDirect.authority,
+      hasOwnerHubControl: true,
+      isTrustedMobilePeer: true,
+      isSshPrincipal: true,
+    };
+
+    // 2. Untrusted caller: mobile token WITHOUT verified MobileConnector
+    const unverifiedMobile = resolveAuth("GET", "/api/remote-agents/bots", {
+      token: "phone-client",
+      isMobileConnector: false,
+      remoteAddress: "192.168.1.55",
+    });
+    expect(unverifiedMobile.authority).toMatchObject({
+      principalId: "phone",
+      isMobilePrincipal: true,
+      isVerifiedMobileConnector: false,
+      isTrustedMobilePeer: false,
+      hasOwnerHubControl: false,
+    });
+
+    // 3. Unpaired / revoked mobile principal (isActivePairedPrincipal === false)
+    const unpairedReq = makeAuthReq("GET", "phone-client", {
+      "x-forwarded-proto": "https",
+      "x-kulo-external-host": "hub.example:7790",
+    });
+    const unpairedAuth = resolveHubRequestAuthority({
+      req: unpairedReq,
+      parsedUrl: new URL("https://hub.example:7790/api/remote-agents/bots"),
+      hubAdminToken: HUB_TEST_ADMIN_TOKEN,
+      devices: { ...devices, isActivePairedPrincipal: () => false },
+      requestOrigin: (r) => resolveHttpRequestOrigin(r, true),
+      isMobileConnector: true,
+    });
+    expect(unpairedAuth).toMatchObject({
+      principalId: "phone",
+      isMobilePrincipal: true,
+      isVerifiedMobileConnector: true,
+      isTrustedMobilePeer: false,
+      hasOwnerHubControl: false,
+    });
+    expect(hasPersonalAccess(unpairedAuth)).toBe(false);
+
+    // 4. MobileConnector request carrying untrusted proxy forwarding headers (x-forwarded-for / x-forwarded-host)
+    const proxyHeaderMobile = resolveAuth("GET", "/api/remote-agents/bots", {
+      token: "phone-client",
+      isMobileConnector: true,
+      headers: { "x-forwarded-for": "203.0.113.5" },
+    });
+    expect(proxyHeaderMobile.authority).toMatchObject({
+      principalId: "phone",
+      isVerifiedMobileConnector: false,
+      isTrustedMobilePeer: false,
+      hasOwnerHubControl: false,
+    });
+    expect(hasPersonalAccess(proxyHeaderMobile.authority)).toBe(false);
+
+    // 5. Untrusted caller: unauthenticated anonymous caller
+    const anonymous = resolveAuth("GET", "/api/remote-agents/bots", { isMobileConnector: false });
+    expect(anonymous.authority.principalId).toBeUndefined();
+    expect(hasPersonalAccess(anonymous.authority)).toBe(false);
+
+    for (const [label, authority] of [
+      ["ssh-direct", sshDirect.authority],
+      ["ssh-forged-flags", forgedSshAuthority],
+      ["unverified-mobile", unverifiedMobile.authority],
+      ["unpaired-mobile", unpairedAuth],
+      ["proxy-forwarded-mobile", proxyHeaderMobile.authority],
+      ["anonymous", anonymous.authority],
+    ] as const) {
+      for (const [method, pathname, body] of personalRoutes) {
+        await expect(
+          invokeRemoteAgentRoute(hub, method, pathname, { authority, body }),
+          `${label} must receive 403 on ${method} ${pathname}`,
+        ).rejects.toMatchObject({
+          status: 403,
+          code: "remote_agent_owner_required",
+        });
+      }
+    }
   });
 });

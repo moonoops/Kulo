@@ -1,0 +1,39 @@
+.kulo-user-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--surface-secondary);
+  border: 1px solid color-mix(in oklab, var(--foreground) 10%, transparent);
+  isolation: isolate;
+  contain: layout paint;
+}
+
+.kulo-user-avatar-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  user-select: none;
+  pointer-events: none;
+}
+
+.kulo-user-avatar-picker-trigger {
+  width: 44px;
+  height: 44px;
+  min-width: 0;
+  flex: none;
+  padding: 0;
+}
+
+.kulo-user-avatar-picker-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--kulo-control-gap);
+}

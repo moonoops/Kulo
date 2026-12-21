@@ -259,27 +259,27 @@ it("voice bubbles, playback, summary & transcription", async () => {
       { id: "u-2", role: "user", text: "另外", incomplete: true }],
   };
   eq([fmtDur(0), fmtDur(45_000), fmtDur(120_000), fmtDur(192_000)], ["0秒", "45秒", "2分", "3分12秒"]);
-  const HL = "语音通话 · 3分12秒 · 6 句交流";
+  const HL = "语音通话 · 3分12秒";
   eq([fmtHead(sum), fmtHead({ ...sum, delegatedTicketIds: ["T-1", "T-2"] }), fmtHead({ ...sum, turnCount: 0 })],
-    [HL, `${HL} · 2 项任务`, "语音通话 · 3分12秒"]);
+    [HL, HL, HL]);
   ok(render(<VoiceCallSummaryCard summary={sum} topicId="root" agentName="Kulo" />),
-    ['data-voice-call-id="call_demo_001"', HL, 'aria-expanded="false"'], ["Live 预估", "已续接"]);
+    ['data-voice-call-id="call_demo_001"', HL, 'aria-expanded="false"'], ["Live 预估", "已续接", "kulo-voice-summary-preview"]);
   const continued: VoiceCallSummaryView = {
     ...sum, video: true, resumed: true, segmentCount: 3, callIds: ["call_demo_001", "call_demo_002", "call_demo_003"],
     brief: "用户提到 看进度\nKulo 回复 已完成。", usage: { seconds: 192, estimatedUsd: 0.31415 },
   };
   const collapsedHtml = render(<VoiceCallSummaryCard summary={continued} topicId="root" agentName="Momo" />);
   ok(collapsedHtml,
-    ["视频通话 · 3分12秒 · 6 句交流", "kulo-voice-summary-preview line-clamp-2", "你：看进度\nMomo：已完成。", 'aria-expanded="false"', "已合并 3 段通话", "Live 预估 $0.3141"],
-    ["视频通话 · 已续接", "Kulo 回复"]);
+    ["视频通话 · 3分12秒", 'aria-expanded="false"', "6 句交流", "已合并 3 段通话", "Live 预估 $0.3141"],
+    ["视频通话 · 已续接", "Kulo 回复", "kulo-voice-summary-preview", "你：看进度"]);
   const expandedHtml = render(<VoiceCallSummaryCard summary={{ ...continued, turnCount: 3, delegatedTicketIds: ["t-a1", "t-b2"] }} topicId="root" agentName="Momo" defaultExpanded />);
   ok(expandedHtml,
-    ['aria-expanded="true"', "看进度", "已完成。", "另外", "未说完", "t-a1", "t-b2", "kulo-voice-summary-turns scrollbar", "kulo-voice-summary-footer", "已合并 3 段通话", "Live 预估 $0.3141"],
+    ['aria-expanded="true"', 'data-expanded="true"', "看进度", "已完成。", "另外", "未说完", "t-a1", "t-b2", "3 句交流", "2 项任务", "kulo-voice-summary-turns scrollbar", "kulo-voice-summary-footer", "已合并 3 段通话", "Live 预估 $0.3141"],
     ["kulo-voice-summary-preview"]);
   const zeroTurnHtml = render(<VoiceCallSummaryCard summary={{ callId: "call_zero", durationMs: 4000, turnCount: 0, delegatedTicketIds: [] }} topicId="root" />);
   ok(zeroTurnHtml, ['data-voice-call-id="call_zero"', "kulo-voice-summary-note", "语音通话 · 4秒"], ["aria-expanded", "disclosure__indicator", "0 句交流"]);
-  const zeroTurnBriefHtml = render(<VoiceCallSummaryCard summary={{ callId: "call_fact", durationMs: 8000, turnCount: 0, delegatedTicketIds: [], brief: "已确认 蓝钥匙在左手抽屉" }} topicId="root" />);
-  ok(zeroTurnBriefHtml, ['data-voice-call-id="call_fact"', "kulo-voice-summary-static", "语音通话 · 8秒", "已确认：蓝钥匙在左手抽屉"], ["aria-expanded", "disclosure__indicator"]);
+  const zeroTurnBriefHtml = render(<VoiceCallSummaryCard summary={{ callId: "call_fact", durationMs: 8000, turnCount: 0, delegatedTicketIds: [], brief: "已确认 蓝钥匙在左手抽屉" }} topicId="root" defaultExpanded />);
+  ok(zeroTurnBriefHtml, ['data-voice-call-id="call_fact"', 'aria-expanded="true"', "语音通话 · 8秒", "已确认：蓝钥匙在左手抽屉"]);
   const rowHtml = render(
     <ConversationMessageRow
       item={{ id: 42, role: "system_note", text: HL, voiceCallId: sum.callId, voiceSummary: sum }}
@@ -294,9 +294,9 @@ it("voice bubbles, playback, summary & transcription", async () => {
   eq(fmtPrev("用户提到 你好\nKulo 回复 在这里", "Momo"), "你：你好\nMomo：在这里");
   setLanguage("en");
   eq([fmtHead(sum), fmtHead({ ...sum, turnCount: 1, delegatedTicketIds: ["T-1"] }), fmtPrev("用户提到 hi\nKulo 回复 ok", "Momo")],
-    ["Voice call · 3m 12s · 6 turns", "Voice call · 3m 12s · 1 turn · 1 task", "You: hi\nMomo: ok"]);
+    ["Voice call · 3m 12s", "Voice call · 3m 12s", "You: hi\nMomo: ok"]);
   ok(render(<VoiceCallSummaryCard summary={continued} topicId="root" agentName="Momo" defaultExpanded />),
-    ["3 segments", "Live est. $0.3141"]);
+    ["6 turns", "3 segments", "Live est. $0.3141"]);
   setLanguage("zh-CN");
   const rec: VoiceRecording = { id: "rec-1", file: new File(["a"], "语音.webm", { type: WEBM }), duration: 5 };
   const asset = att({ id: "a-1", name: rec.file.name, size: 1, url: "/u/a-1" });

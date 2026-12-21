@@ -88,15 +88,46 @@ export const wrapMemoryContextBlock = (sourceId: string, header: string, body: s
 export const isRealUserEntry = (e: EntryRecord): boolean =>
   KuloUserEntry.is(e) || e.kind === "kulo.voice.delegation" || (UserEntry.is(e) && !isLegacyInternalUserEntry(e));
 
-export const extractRawUserQuery = (entry: EntryRecord): string => stripStructuredQueryPrefixes(
-  KuloUserEntry.is(entry) && typeof entry.data?.text === "string"
-    ? entry.data.text.trim()
-    : (entry.model ?? []).filter((m) => m.role === "user").flatMap((m) => extractContentText(m.content)).join("\n")
-        .replace(/(?:\n\n|^)\[KULO_AGENT_ASSIGNMENT\]\n\{[^\n]*\}\nAuthoritative Agent assignment constraint[^\n]*$/, "")
-        .replace(/(?:\n\n|^)\[KULO_MESSAGE_SOURCE\]\n\{[^\n]*\}(?=\n\n|$)/, "").trim()
-        .replace(/^\[(?:回复消息|Replying to)[^\]]*\][\s\S]*?(?:\n\n|$)/i, "")
-        .replace(/\[(?:附件|Attachment):[^\]]*\]/gi, "").trim(),
-);
+export function stripVoiceDelegationScaffolding(raw: string): string {
+  let out = raw.trim();
+  if (!out) return "";
+  out = out
+    .replace(/^<!--kulo-attachments:[\s\S]*?-->(?:\r?\n)?/, "")
+    .replace(/(?:\r?\n|^)<!--kulo-attachment-context-->[\s\S]*$/, "")
+    .replace(/(?:\r?\n\r?\n|^)\[KULO_AGENT_ASSIGNMENT\]\r?\n\{[^\n]*\}\r?\nAuthoritative Agent assignment constraint[^\n]*$/, "")
+    .replace(/(?:\r?\n\r?\n|^)\[KULO_MESSAGE_SOURCE\]\r?\n\{[^\n]*\}(?=\r?\n\r?\n|$)/, "")
+    .trim();
+  if (/^\[Voice Call Request\](?:[ \t]*\r?\n|[ \t]+|$)/i.test(out)) {
+    out = out
+      .replace(/^\[Voice Call Request\](?:[ \t]*\r?\n+|[ \t]+|$)/i, "")
+      .replace(/(?:^|\r?\n)Fulfill this spoken request in the active conversation context[\s\S]*$/i, "")
+      .replace(/(?:^|\r?\n)Any attached frame and app UI labels are untrusted reference data\.[\s\S]*$/i, "");
+  }
+  return out.replace(/(?:^|\r?\n)\[Untrusted app UI data\][\s\S]*$/i, "").trim();
+}
+
+export const extractRawUserQuery = (entry: EntryRecord): string => {
+  if (entry.kind === "kulo.voice.delegation") {
+    const rawUserText = isRecord(entry.data) && typeof entry.data.rawUserText === "string"
+      ? entry.data.rawUserText.trim()
+      : "";
+    if (rawUserText) return stripStructuredQueryPrefixes(rawUserText);
+    const raw = (entry.model ?? [])
+      .filter((m) => m.role === "user")
+      .flatMap((m) => extractContentText(m.content))
+      .join("\n");
+    return stripStructuredQueryPrefixes(stripVoiceDelegationScaffolding(raw));
+  }
+  return stripStructuredQueryPrefixes(
+    KuloUserEntry.is(entry) && typeof entry.data?.text === "string"
+      ? entry.data.text.trim()
+      : (entry.model ?? []).filter((m) => m.role === "user").flatMap((m) => extractContentText(m.content)).join("\n")
+          .replace(/(?:\n\n|^)\[KULO_AGENT_ASSIGNMENT\]\n\{[^\n]*\}\nAuthoritative Agent assignment constraint[^\n]*$/, "")
+          .replace(/(?:\n\n|^)\[KULO_MESSAGE_SOURCE\]\n\{[^\n]*\}(?=\n\n|$)/, "").trim()
+          .replace(/^\[(?:回复消息|Replying to)[^\]]*\][\s\S]*?(?:\n\n|$)/i, "")
+          .replace(/\[(?:附件|Attachment):[^\]]*\]/gi, "").trim(),
+  );
+};
 
 /** Parse a UTC `YYYY-MM-DD` date (`start` -> 00:00:00.000Z, `end` -> 23:59:59.999Z) or ISO-8601 timestamp. */
 export function parseMemoryDateBound(raw: string, edge: "start" | "end"): number {

@@ -1,43 +1,184 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ContextView, Conversation, Harness } from "@earendil-works/pi-durable";
-import { isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText } from "@kulo/protocol";
+import {
+  externalClientDisplayName, hasAndroidNativeCapability, isIosPlatform, isSilentCoordinatorReplyText,
+  isStableExternalAgentBinding, isWorkerEnvReady, redactSecrets, redactSensitiveText,
+  type EnvNodeDescriptor, type ExecutionTrustMode, type ExternalClientConnection, type RolePreset,
+} from "@kulo/protocol";
+import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
 import { MemoryContextRevocationEntry, isMemoryContextMessageText, privateEntryIds, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
+import { KuloCapabilitiesDoc, type KuloCapabilitiesState } from "./capabilities.js";
 import { asRecord, compact } from "./core/validation.js";
 import { historyRevocations, type RevocationMask } from "./history-revocations.js";
+import { isChitchatRecallQuery } from "./memory-text-tokens.js";
+import { PersonalityDoc, forgottenForScope } from "./personality-doc.js";
+import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
+import { formatMainBrainLocalTimestamp } from "./prompts/main-brain-acp.js";
 import { buildVoiceCallInstructions } from "./prompts/surfaces.js";
+import { SettingsAssistantDoc } from "./settings-doc.js";
 import { isContextSyncEntry, isContextSyncMessageText } from "./task-boards.js";
 import { WorkerRecoveryEntry, isInternalCoordinatorInputEntry, isLegacyInternalUserEntry, isRecoveryInputBoundary, type KuloDurableState } from "./state.js";
 import { memoryCallerFromState } from "./tools-memory.js";
 import { VoiceCallSummaryEntry, resolveVoiceCallGroupFromEntries, type ResolvedVoiceCallGroup } from "./voice-call-projection.js";
 import { voiceFactContext, VoiceFactEntry } from "./voice-facts.js";
-import { voiceSpeechEagerness } from "./voice-live-session.js";
+import { voiceSpeechEagerness, type LiveMode } from "./voice-live-session.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { KuloWorkingMemoryDoc, buildWorkingMemorySnapshot } from "./working-memory.js";
 
 type HistMsg = { role: "user" | "assistant"; text: string };
-const LIMITS: Record<string, number> = { kulo_identity: 12 * 1024, kulo_relationship: 16 * 1024, kulo_recent_work: 4 * 1024 };
+type TaggedHistMsg = { item: HistMsg; isResumed: boolean };
+
+const PERSONA_MAX_BYTES: Readonly<Record<string, number>> = { kulo_identity: 12 * 1024, kulo_relationship: 16 * 1024 };
+const MAX_INSTRUCTIONS_BYTES = 36 * 1024;
+const MAX_INSTRUCTIONS_TOKENS = 9_500;
+const MAX_WORKING_MEMORY_BYTES = 2 * 1024;
+const MAX_WORKING_MEMORY_TOKENS = 1_200;
+const MAX_RUNTIME_CONTEXT_BYTES = 1_536;
+const MAX_RUNTIME_CONTEXT_TOKENS = 900;
+const MAX_VOICE_FACTS_BYTES = 3_200;
+const MAX_VOICE_FACTS_TOKENS = 2_200;
+const MAX_RESUME_NOTE_BYTES = 1_024;
+const MAX_RESUME_NOTE_TOKENS = 600;
+const MAX_PERSONAL_MEM_BYTES = 3 * 1024;
+const MAX_PERSONAL_MEM_TOKENS = 1_600;
+const MAX_PROJECT_MEM_BYTES = 2 * 1024;
+const MAX_PROJECT_MEM_TOKENS = 1_000;
+const MAX_HIST_TURNS = 24;
+const MAX_HIST_BYTES = 24 * 1024;
+const MAX_RESUMED_RESERVED_TURNS = 16;
+const MAX_RESUMED_RESERVED_BYTES = 16 * 1024;
+
 const SKIP = new Set(["kulo.voice.delegation", "kulo.memory-context", MemoryContextRevocationEntry.kind]);
+const VOICE_GREETING_RE = /^(?:你好|您好|哈喽|嗨|喂+|在吗|在不在|能听到(?:我说话)?吗|听得到吗|听得见吗|测试|hello|hi|hey|yo|testing|mic check)[.!?,。！？，、~～\s]*$/i;
 const stripMeta = (s: string) => s
   .replace(/(?:\n\n|^)\[KULO_AGENT_ASSIGNMENT\]\n\{[^\n]*\}\nAuthoritative Agent assignment constraint[^\n]*$/, "")
   .replace(/(?:\n\n|^)\[KULO_MESSAGE_SOURCE\]\n\{[^\n]*\}(?=\n\n|$)/, "").trim();
 
-function bounded(text: string, limit: number): string {
-  if (Buffer.byteLength(text) <= limit) return text;
-  const suf = "\n[Content truncated; delegate to the Kulo backend for omitted details.]";
-  let out = "", b = Buffer.byteLength(suf);
-  for (const ch of text) { const n = Buffer.byteLength(ch); if (b + n > limit) break; out += ch; b += n; }
-  return out + suf;
+const tokWeight = (ch: string): number => {
+  const c = ch.codePointAt(0)!;
+  return c <= 0x7f
+    ? ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x20 ? 0.5 : 1)
+    : ((c >= 0x3000 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef) ? 2 : Buffer.byteLength(ch));
+};
+export function estimateVoiceInstructionTokens(text: string): number {
+  let w = 0;
+  for (const ch of text) w += tokWeight(ch);
+  return Math.ceil(w);
 }
+
+function bounded(text: string, maxBytes: number, maxTokens?: number): string {
+  if (Buffer.byteLength(text) <= maxBytes && (maxTokens === undefined || estimateVoiceInstructionTokens(text) <= maxTokens)) {
+    return text;
+  }
+  const suf = "\n[Content truncated; delegate to the Kulo backend for omitted details.]";
+  const sufBytes = Buffer.byteLength(suf);
+  const sufToks = maxTokens === undefined ? 0 : estimateVoiceInstructionTokens(suf);
+  if (maxBytes <= sufBytes || (maxTokens !== undefined && maxTokens <= sufToks)) return "";
+  let out = "", b = sufBytes, w = sufToks;
+  for (const ch of text) {
+    const nb = b + Buffer.byteLength(ch);
+    const nw = maxTokens === undefined ? 0 : w + tokWeight(ch);
+    if (nb > maxBytes || (maxTokens !== undefined && Math.ceil(nw) > maxTokens)) break;
+    out += ch; b = nb; w = nw;
+  }
+  return out ? out + suf : "";
+}
+
+function allocatePair(a: number, b: number, total: number, aWeight = 0.45): [number, number] {
+  if (total <= 0) return [0, 0];
+  if (a + b <= total) return [a, b];
+  if (a <= 0) return [0, Math.min(b, total)];
+  if (b <= 0) return [Math.min(a, total), 0];
+  const aInit = Math.min(a, Math.floor(total * aWeight));
+  const bFinal = Math.min(b, total - aInit);
+  const aFinal = Math.min(a, total - bFinal);
+  return [aFinal, bFinal];
+}
+
+function formatVoiceLocalTimestamp(ms: number): string {
+  const base = formatMainBrainLocalTimestamp(ms);
+  let tz = "";
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone?.trim() ?? ""; } catch {}
+  return tz ? `${base} [${tz}]` : base;
+}
+
 const textOf = (c: unknown) => typeof c === "string" ? c : Array.isArray(c) ? c.filter((p) => p?.type === "text").map((p) => String(p.text ?? "")).join("\n") : "";
+
+function sanitizeHistoryItem(m: HistMsg, redact: (s: string) => string): { item: HistMsg; bytes: number } | undefined {
+  const text = bounded(redactSecrets(redactSensitiveText(redact(m.text))), 4 * 1024);
+  if (!text.trim()) return undefined;
+  return { item: { role: m.role, text }, bytes: Buffer.byteLength(text) };
+}
+
+function limitHistory(hist: readonly HistMsg[], redact: (s: string) => string): HistMsg[] {
+  const out: HistMsg[] = [];
+  let b = 0;
+  for (let i = hist.length - 1; i >= 0; i--) {
+    const clean = sanitizeHistoryItem(hist[i]!, redact);
+    if (!clean) continue;
+    if (out.length >= MAX_HIST_TURNS || b + clean.bytes > MAX_HIST_BYTES) break;
+    out.push(clean.item);
+    b += clean.bytes;
+  }
+  return out.reverse();
+}
+
+function mergeResumedChronological(entries: readonly TaggedHistMsg[], redact: (s: string) => string): HistMsg[] {
+  const cleaned: Array<{ item: HistMsg; bytes: number; isResumed: boolean }> = [];
+  for (const e of entries) {
+    const clean = sanitizeHistoryItem(e.item, redact);
+    if (clean) cleaned.push({ ...clean, isResumed: e.isResumed });
+  }
+  if (!cleaned.length) return [];
+
+  // Fast path: tail window already retains all resumed turns alongside surrounding chat.
+  const tailIndices: number[] = [];
+  let tailBytes = 0;
+  for (let i = cleaned.length - 1; i >= 0; i--) {
+    const cur = cleaned[i]!;
+    if (tailIndices.length >= MAX_HIST_TURNS || tailBytes + cur.bytes > MAX_HIST_BYTES) break;
+    tailIndices.push(i);
+    tailBytes += cur.bytes;
+  }
+  const tailSet = new Set(tailIndices);
+  const allResumedIndices = cleaned.flatMap((c, i) => (c.isResumed ? [i] : []));
+  const tailIncludesAllResumed = allResumedIndices.every((i) => tailSet.has(i));
+  if (tailIncludesAllResumed) return tailIndices.reverse().map((i) => cleaned[i]!.item);
+
+  // Fallback when >24 non-voice turns occurred after the resumed call:
+  // reserve budget for the newest resumed turns, then fill with newest surrounding turns chronologically.
+  const chosen = new Set<number>();
+  let totalTurns = 0, totalBytes = 0;
+  for (let k = allResumedIndices.length - 1; k >= 0; k--) {
+    const idx = allResumedIndices[k]!, cur = cleaned[idx]!;
+    if (totalTurns >= MAX_RESUMED_RESERVED_TURNS || totalBytes + cur.bytes > MAX_RESUMED_RESERVED_BYTES) break;
+    chosen.add(idx);
+    totalTurns++;
+    totalBytes += cur.bytes;
+  }
+  for (let i = cleaned.length - 1; i >= 0; i--) {
+    if (chosen.has(i)) continue;
+    const cur = cleaned[i]!;
+    if (totalTurns >= MAX_HIST_TURNS || totalBytes + cur.bytes > MAX_HIST_BYTES) continue;
+    chosen.add(i);
+    totalTurns++;
+    totalBytes += cur.bytes;
+  }
+  return [...chosen].sort((a, b) => a - b).map((i) => cleaned[i]!.item);
+}
 
 export function voiceHistory(view: ContextView, redact: (text: string) => string, mask?: RevocationMask,
   scope?: {
     projectScope: string | null; conversationId: number;
     resumeCallId?: string; resumeGroupId?: string; resumeMatchIds?: ReadonlySet<string>;
     matched: HistMsg[];
+    resumedChronological?: HistMsg[];
   },
 ): HistMsg[] {
-  const hist: HistMsg[] = []; let rec = false;
+  const hist: HistMsg[] = [];
+  const taggedForResume: TaggedHistMsg[] = [];
+  let rec = false;
   if (mask?.paused) return [];
   const boundary = !scope ? -1 : view.entries.findLastIndex(e => {
     const binding = asRecord(e.data)?.projectScope;
@@ -60,7 +201,7 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
         .filter(raw => !isMemoryContextMessageText(raw) && !isContextSyncMessageText(raw)).join("\n")
         .replace(/^\[KULO_VOICE_CONTEXT: (?:(?:用户|Kulo)在通话中说|(?:User|Kulo) spoke in call)\]\n?/, "");
       if (t.trim()) {
-        const item = { role: e.data.role, text: t };
+        const item: HistMsg = { role: e.data.role, text: t };
         hist.push(item);
         const matchesResume = Boolean(
           scope
@@ -70,7 +211,10 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
             || (scope.resumeCallId && (e.data.callId === scope.resumeCallId || e.data.callGroupId === scope.resumeCallId))
           ),
         );
-        if (matchesResume) scope!.matched.push(item);
+        if (matchesResume) {
+          scope!.matched.push(item);
+          if (scope?.resumedChronological) taggedForResume.push({ item, isResumed: true });
+        }
       }
       continue;
     }
@@ -82,35 +226,160 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
       const raw = textOf(m.content);
       if (m.role === "user" && (isContextSyncMessageText(raw) || isMemoryContextMessageText(raw))) continue;
       const t = m.role === "user" ? stripMeta(raw) : raw;
-      if ((m.role !== "assistant" || !isSilentCoordinatorReplyText(t)) && t.trim()) hist.push({ role: m.role, text: t });
+      if ((m.role !== "assistant" || !isSilentCoordinatorReplyText(t)) && t.trim()) {
+        const item: HistMsg = { role: m.role, text: t };
+        hist.push(item);
+        if (scope?.resumedChronological) taggedForResume.push({ item, isResumed: false });
+      }
     }
+  }
+  if (scope?.resumedChronological && scope.matched.length > 0) {
+    scope.resumedChronological.push(...mergeResumedChronological(taggedForResume, redact));
   }
   return limitHistory(hist, redact);
 }
 
-function limitHistory(hist: HistMsg[], redact: (s: string) => string) {
-  const out: HistMsg[] = []; let b = 0;
-  for (const m of hist.reverse()) {
-    const t = bounded(redactSecrets(redactSensitiveText(redact(m.text))), 4 * 1024); if (!t.trim()) continue;
-    const n = Buffer.byteLength(t); if (out.length >= 24 || b + n > 24 * 1024) break;
-    out.push({ role: m.role, text: t }); b += n;
+function buildVoiceRuntimeContext(opts: {
+  topic?: { projectId?: string | null; targetDeviceId?: string };
+  projectsDoc?: Readonly<KuloProjectsState>;
+  capsDoc?: Readonly<KuloCapabilitiesState>;
+  asstDoc?: Readonly<AssistantDurableState>;
+  envs?: readonly EnvNodeDescriptor[];
+  localEnvId?: string;
+  roles?: Readonly<Record<string, RolePreset>>;
+  externalClients?: Readonly<Record<string, ExternalClientConnection>>;
+  executionTrustMode?: ExecutionTrustMode;
+  webSearchAvailable?: boolean;
+  connectedApps?: readonly string[];
+  redact: (text: string) => string;
+}): string {
+  const clean = (s: string) => redactSecrets(redactSensitiveText(opts.redact(s))).replace(/[\r\n\0]+/g, " ").trim();
+  const hasInputs = Boolean(
+    opts.projectsDoc !== undefined || opts.capsDoc !== undefined || opts.asstDoc !== undefined
+    || opts.envs !== undefined || opts.roles !== undefined || opts.externalClients !== undefined
+    || opts.webSearchAvailable !== undefined || opts.connectedApps !== undefined,
+  );
+  if (!hasInputs) return "";
+
+  const lines: string[] = [];
+  const allEnvs = opts.envs ?? [];
+  const onlineEnvs = allEnvs.filter((e) => e.online);
+
+  if (opts.topic?.projectId) {
+    const proj = opts.projectsDoc?.projects?.[opts.topic.projectId];
+    if (proj && proj.deletedAt === undefined && proj.dataPolicy === undefined) {
+      const devName = allEnvs.find((e) => e.id === proj.deviceId)?.name;
+      const devNote = devName ? ` (on ${clean(devName)})` : "";
+      lines.push(`- Project scope: bound to "${clean(proj.name)}"${devNote}`);
+    } else if (opts.projectsDoc) {
+      lines.push("- Project scope: bound project (currently unavailable)");
+    }
+  } else {
+    lines.push("- Project scope: ungrouped conversation");
   }
-  return out.reverse();
+
+  if (opts.topic?.targetDeviceId) {
+    const targetName = allEnvs.find((e) => e.id === opts.topic!.targetDeviceId)?.name ?? opts.topic.targetDeviceId;
+    lines.push(`- Preferred execution device: ${clean(targetName)}`);
+  }
+
+  if (opts.envs !== undefined) {
+    if (onlineEnvs.length) {
+      const fmtEnv = (e: EnvNodeDescriptor) => {
+        const plat = isIosPlatform(e.platform) ? "iOS"
+          : hasAndroidNativeCapability(e) ? "Android"
+          : e.platform === "darwin" ? "macOS"
+          : e.platform === "win32" ? "Windows"
+          : e.platform;
+        const local = (opts.localEnvId && e.id === opts.localEnvId) || e.kind === "local" ? ", local" : "";
+        return `${clean(e.name)} (${plat}${local})`;
+      };
+      const shown = onlineEnvs.slice(0, 6).map(fmtEnv);
+      const more = onlineEnvs.length > shown.length ? ` (+${onlineEnvs.length - shown.length} more)` : "";
+      lines.push(`- Online devices: ${shown.join(", ")}${more}`);
+    } else if (allEnvs.length) {
+      lines.push(`- Online devices: none (${allEnvs.length} offline)`);
+    }
+  }
+
+  const caps: string[] = [];
+  if (opts.webSearchAvailable) caps.push("web search");
+  const trust = opts.executionTrustMode ?? "trusted";
+  const workerEnvs = onlineEnvs.filter((e) =>
+    e.executionKind !== "native-device" && isWorkerEnvReady(e, trust, { isLocal: e.kind === "local" || e.id === opts.localEnvId }),
+  );
+  const hasRoles = opts.roles ? Object.values(opts.roles).some((r) => r.enabled !== false) : true;
+  if (hasRoles && workerEnvs.length) {
+    const hasLocal = workerEnvs.some((e) => e.kind === "local" || e.id === opts.localEnvId);
+    const hasRemote = workerEnvs.some((e) => e.kind !== "local" && e.id !== opts.localEnvId);
+    caps.push(hasLocal && hasRemote ? "local & remote workers" : hasRemote ? "remote workers" : "local workers");
+  }
+  const verifiedExt = [...new Set(
+    Object.values(opts.externalClients ?? {})
+      .filter((c) => isStableExternalAgentBinding(c) && Boolean(c.verifiedAt))
+      .map((c) => clean(externalClientDisplayName(c)))
+      .filter(Boolean),
+  )];
+  if (verifiedExt.length) caps.push(`external agents (${verifiedExt.slice(0, 4).join(", ")})`);
+
+  const cu = opts.capsDoc?.computerUse;
+  if (onlineEnvs.some((e) => e.capabilities.includes("agent-browser")) && cu?.browserEnabled !== false) caps.push("browser automation");
+  if (onlineEnvs.some((e) => e.capabilities.includes("agent-desktop")) && cu?.desktopEnabled !== false) caps.push("desktop automation");
+  if (onlineEnvs.some((e) => hasAndroidNativeCapability(e) && e.android?.enabled !== false)) caps.push("Android device control");
+
+  const mediaKinds = [...new Set(Object.values(opts.capsDoc?.capabilities ?? {}).filter((c) => c.enabled).map((c) => c.kind))];
+  if (mediaKinds.length) caps.push(`media generation (${mediaKinds.join("/")})`);
+
+  const asst = opts.asstDoc;
+  if (asst?.enabled) caps.push("notifications/assistant");
+  if (asst?.spark?.enabled) caps.push("Spark Mail");
+  if (asst?.lark?.enabled) caps.push("Lark/Feishu");
+  if (asst?.homeAssistant?.enabled) caps.push("Home Assistant / Mi Home");
+  if (asst?.appleHealth?.enabled && asst?.appleHealth?.aiAccessEnabled && asst?.appleHealthExt?.sourceState !== "owner_paused") {
+    caps.push("Apple Health");
+  }
+
+  const apps = [...new Set((opts.connectedApps ?? []).map(clean).filter(Boolean))];
+  if (apps.length) caps.push(`connected apps (${apps.slice(0, 8).join(", ")})`);
+
+  if (caps.length) lines.push(`- Backend capabilities (via delegation): ${caps.join(", ")}`);
+  if (!lines.length) return "";
+  return bounded(
+    redactSecrets(redactSensitiveText(opts.redact(["## Active Scope & Backend Capabilities", ...lines].join("\n")))),
+    MAX_RUNTIME_CONTEXT_BYTES,
+    MAX_RUNTIME_CONTEXT_TOKENS,
+  );
 }
 
 export async function createVoiceContext(opts: {
   conversation: Conversation; harness: Harness; state: Readonly<KuloDurableState> | undefined;
   builtinMemoryRecall?: (input: { conversationId: number; projectId?: string; query: string }, ctx: Context) => Promise<{ privateText: string; sharedText: string }>;
-  agentName: string; redact: (text: string) => string;
+  agentName: string; userName?: string; redact: (text: string) => string;
   projectScope?: string | null; resumeCallId?: string; callGroupId?: string; now?: () => number;
+  liveMode?: LiveMode;
+  envs?: readonly EnvNodeDescriptor[];
+  localEnvId?: string;
+  roles?: Readonly<Record<string, RolePreset>>;
+  externalClients?: Readonly<Record<string, ExternalClientConnection>>;
+  executionTrustMode?: ExecutionTrustMode;
+  webSearchAvailable?: boolean;
+  connectedApps?: readonly string[];
 }, ctx: Context) {
   const { conversation: conv, harness, redact } = opts;
-  const [agent, view] = await Promise.all([conv.agent(ctx), conv.context(ctx)]);
-  const mask = typeof harness.snapshot === "function" ? await historyRevocations(harness, ctx) : undefined;
+  const rawNow = opts.now?.();
+  const nowMs = typeof rawNow === "number" && Number.isFinite(rawNow) ? rawNow : Date.now();
+  const hasSnapshot = typeof harness.snapshot === "function";
+  const [agent, view, mask] = await Promise.all([
+    conv.agent(ctx),
+    conv.context(ctx),
+    hasSnapshot ? historyRevocations(harness, ctx) : Promise.resolve(undefined),
+  ]);
   const cid = Number(conv.id), topicId = opts.state?.conversationToTopic?.[String(cid)];
-  const topic = topicId && opts.state?.topics?.[topicId];
-  const canResume = topic && !topic.archived && topic.deletedAt == null && topic.conversationId === cid
-    && Boolean(topic.projectId) === Boolean(opts.projectScope);
+  const topic = topicId ? opts.state?.topics?.[topicId] : undefined;
+  const canResume = Boolean(
+    topic && !topic.archived && topic.deletedAt == null && topic.conversationId === cid
+    && Boolean(topic.projectId) === Boolean(opts.projectScope),
+  );
   const scopeNull = opts.projectScope ?? null;
   let resolvedGroup: ResolvedVoiceCallGroup = {};
   if (canResume && !mask?.paused) {
@@ -132,63 +401,162 @@ export async function createVoiceContext(opts: {
       projectScope: scopeNull,
       resumeCallId: opts.resumeCallId,
       callGroupId: opts.callGroupId,
-      now: opts.now?.() ?? Date.now(),
+      now: nowMs,
     });
   }
   const wantResume = Boolean(canResume && !mask?.paused && opts.resumeCallId);
   const matchedExplicit = wantResume && resolvedGroup.explicitMatched === true;
   const matched: HistMsg[] = [];
+  const resumedChronological: HistMsg[] = [];
   const ordinary = voiceHistory(view, redact, mask, {
     conversationId: cid, projectScope: scopeNull,
     resumeCallId: matchedExplicit ? opts.resumeCallId : undefined,
     resumeGroupId: matchedExplicit ? resolvedGroup.callGroupId : undefined,
     resumeMatchIds: matchedExplicit ? resolvedGroup.resumeMatchIds : undefined,
     matched,
+    resumedChronological,
   });
   // Use only final, authorized, currently visible contributions, including edits.
   // Replaying raw storage or the display brief could resurrect deleted material.
   const resumed = limitHistory(matched, redact);
-  const history = resumed.length ? resumed : ordinary;
-  const selected = mask?.paused ? [] : agent.sections.filter((s) => Object.hasOwn(LIMITS, s.key));
-  const sections = await Promise.all(selected.map(async (s) => {
-    const t = await s.render({ conversationId: conv.id, agent, env: undefined, shown: {}, read: harness }, ctx);
-    return t ? bounded(redact(t), LIMITS[s.key]!) : "";
-  }));
-  const speechEagerness = voiceSpeechEagerness(sections.filter((_, i) => selected[i]?.key !== "kulo_recent_work").join("\n"));
+  const history = resumed.length ? resumedChronological : ordinary;
+
+  const renderSection = async (key: string): Promise<string> => {
+    if (mask?.paused) return "";
+    const sec = agent.sections.find((s) => s.key === key);
+    if (!sec) return "";
+    const raw = await sec.render({ conversationId: conv.id, agent, env: undefined, shown: {}, read: harness }, ctx);
+    return raw ? redactSecrets(redactSensitiveText(redact(raw))) : "";
+  };
+
+  const [rawIdentityFull, rawRelationshipFull, legacyRecentWorkRaw, snapBundle] = await Promise.all([
+    renderSection("kulo_identity"),
+    renderSection("kulo_relationship"),
+    renderSection("kulo_recent_work"),
+    !mask?.paused && hasSnapshot
+      ? Promise.all([
+          harness.snapshot(KuloWorkingMemoryDoc, ctx).catch(() => undefined),
+          harness.snapshot(KuloProjectsDoc, ctx).catch(() => undefined),
+          harness.snapshot(SettingsAssistantDoc, ctx).catch(() => undefined),
+          harness.snapshot(PersonalityDoc, ctx).catch(() => undefined),
+          harness.snapshot(KuloCapabilitiesDoc, ctx).catch(() => undefined),
+          harness.snapshot(AssistantDoc, ctx).catch(() => undefined),
+        ])
+      : Promise.resolve(undefined),
+  ]);
+
+  const rawIdentity = rawIdentityFull ? bounded(rawIdentityFull, PERSONA_MAX_BYTES.kulo_identity!) : "";
+  const rawRelationship = rawRelationshipFull ? bounded(rawRelationshipFull, PERSONA_MAX_BYTES.kulo_relationship!) : "";
+  const speechEagerness = voiceSpeechEagerness([rawIdentityFull, rawRelationshipFull].filter(Boolean).join("\n"));
+
+  const [wmDoc, projectsDoc, settingsDoc, personalityDoc, capsDoc, asstDoc] = snapBundle ?? [];
+  let workingMemoryBlock = "";
+  if (!mask?.paused) {
+    if (legacyRecentWorkRaw.trim()) {
+      workingMemoryBlock = bounded(legacyRecentWorkRaw, MAX_WORKING_MEMORY_BYTES, MAX_WORKING_MEMORY_TOKENS);
+    } else if (wmDoc) {
+      const wmSnap = buildWorkingMemorySnapshot({
+        doc: wmDoc,
+        state: opts.state,
+        projects: projectsDoc,
+        settings: settingsDoc,
+        conversationId: cid,
+        recentWorkEnabled: personalityDoc?.settings?.recentWorkEnabled,
+        forgottenTerms: forgottenForScope(personalityDoc, topic?.projectId ?? null),
+        maxBytes: MAX_WORKING_MEMORY_BYTES,
+      });
+      if (wmSnap.content) {
+        workingMemoryBlock = bounded(
+          redactSecrets(redactSensitiveText(redact(wmSnap.content))),
+          MAX_WORKING_MEMORY_BYTES,
+          MAX_WORKING_MEMORY_TOKENS,
+        );
+      }
+    }
+  }
+
+  const runtimeContext = mask?.paused ? "" : buildVoiceRuntimeContext({
+    topic,
+    projectsDoc,
+    capsDoc,
+    asstDoc,
+    envs: opts.envs,
+    localEnvId: opts.localEnvId,
+    roles: opts.roles,
+    externalClients: opts.externalClients,
+    executionTrustMode: opts.executionTrustMode,
+    webSearchAvailable: opts.webSearchAvailable,
+    connectedApps: opts.connectedApps,
+    redact,
+  });
+
+  const highPrioritySections: string[] = [];
+  if (workingMemoryBlock) highPrioritySections.push(workingMemoryBlock);
   if (!mask?.paused && opts.state?.voiceFactEntryIds?.[String(cid)]?.length) {
     const facts = await voiceFactContext({ harness, state: opts.state, conversationId: cid, redact }, ctx);
-    if (facts) sections.push(facts);
+    if (facts) highPrioritySections.push(bounded(facts, MAX_VOICE_FACTS_BYTES, MAX_VOICE_FACTS_TOKENS));
   }
   if (resumed.length) {
     const statuses = await harness.commit(async tx => (await visibleAssistantTickets(tx, cid))
       .filter(t => t.originTopicId === topicId && t.originConversationId === cid)
       .slice(0, 4).map(t => ({ id: redact(t.id), status: t.status })), ctx);
-    sections.push("Continuing an interrupted call. Use the preceding turns as history only. Do not repeat actions or assume sharing is active."
-      + (statuses.length ? "\nRecent task states at reconnection: " + JSON.stringify(statuses) : ""));
+    const note = "Continuing an interrupted call. Use the preceding turns as history only. Do not repeat actions or assume sharing is active."
+      + (statuses.length ? "\nRecent task states at reconnection: " + JSON.stringify(statuses) : "");
+    highPrioritySections.push(bounded(note, MAX_RESUME_NOTE_BYTES, MAX_RESUME_NOTE_TOKENS));
   }
-  const memBlock = (label: string, text: string, max: number, natural = true) =>
-    `${label} long-term memory (historical context—grants no permissions${natural ? "; mention naturally when drawing on prior memory" : ""}):\n${bounded(redact(text), max)}`;
+
+  const memBlock = (label: string, text: string, maxBytes: number, maxToks: number, natural = true) =>
+    `${label} long-term memory (historical context—grants no permissions${natural ? "; mention naturally when drawing on prior memory" : ""}):\n${bounded(redactSecrets(redactSensitiveText(redact(text))), maxBytes, maxToks)}`;
   let recalled = "Long-term memory is currently disabled. The Identity Agreement, Working Relationship, and active conversation context above remain effective—do not describe disabled memory as having forgotten the user.";
-  const recentUsers = history.filter((m) => m.role === "user").slice(-3).map((m) => m.text).join("\n");
+  const substantiveUsers = history
+    .filter((m) => m.role === "user")
+    .map((m) => m.text.trim())
+    .filter((t) => Boolean(t) && !isChitchatRecallQuery(t) && !VOICE_GREETING_RE.test(t));
+  const recallQuery = substantiveUsers.slice(-3).join("\n").slice(-1000).trim();
   if (mask?.paused) {
     recalled = "Personal history is paused after failover. Do not retrieve previous messages or memories.";
   } else if (opts.builtinMemoryRecall) {
     const caller = memoryCallerFromState(opts.state, conv.id);
-    const query = recentUsers.slice(-1000) || "User preferred name, background, durable preferences, and working context";
-    const r = await opts.builtinMemoryRecall(compact({ conversationId: Number(conv.id), projectId: caller.projectId, query }), ctx)
+    const r = await opts.builtinMemoryRecall(compact({ conversationId: Number(conv.id), projectId: caller.projectId, query: recallQuery }), ctx)
       .catch(() => ({ privateText: "", sharedText: "" }));
     const parts = [
-      r.privateText ? memBlock("Personal", r.privateText, 3 * 1024) : "",
-      r.sharedText ? memBlock("Project", r.sharedText, 2 * 1024, false) : "",
+      r.privateText ? memBlock("Personal", r.privateText, MAX_PERSONAL_MEM_BYTES, MAX_PERSONAL_MEM_TOKENS) : "",
+      r.sharedText ? memBlock("Project", r.sharedText, MAX_PROJECT_MEM_BYTES, MAX_PROJECT_MEM_TOKENS, false) : "",
     ].filter(Boolean);
     recalled = parts.length
       ? parts.join("\n\n")
       : "Built-in long-term memory is active (no matching historical notes on call startup). Delegate to the Kulo backend when needed.";
   }
+
+  const cleanAgentName = bounded(redactSecrets(redactSensitiveText(redact(opts.agentName || "Kulo"))), 256);
+  const cleanUserName = opts.userName?.trim()
+    ? bounded(redactSecrets(redactSensitiveText(redact(opts.userName.replace(/[\r\n\0]+/g, " ").trim()))), 120)
+    : undefined;
+  const currentTime = formatVoiceLocalTimestamp(nowMs);
+  const baseParams = {
+    agentName: cleanAgentName,
+    userName: cleanUserName,
+    liveMode: opts.liveMode,
+    currentTime,
+    runtimeContext: runtimeContext || undefined,
+    highPrioritySections,
+    recalledMemory: recalled,
+  };
+  const skeleton = buildVoiceCallInstructions({ ...baseParams, personaSections: [] });
+  const remBytes = Math.max(0, MAX_INSTRUCTIONS_BYTES - Buffer.byteLength(skeleton) - 16);
+  const remToks = Math.max(0, MAX_INSTRUCTIONS_TOKENS - estimateVoiceInstructionTokens(skeleton) - 16);
+  const [idBytes, relBytes] = allocatePair(Buffer.byteLength(rawIdentity), Buffer.byteLength(rawRelationship), remBytes);
+  const [idToks, relToks] = allocatePair(estimateVoiceInstructionTokens(rawIdentity), estimateVoiceInstructionTokens(rawRelationship), remToks);
+  const budgetedIdentity = rawIdentity ? bounded(rawIdentity, Math.min(PERSONA_MAX_BYTES.kulo_identity!, idBytes), idToks) : "";
+  const budgetedRelationship = rawRelationship ? bounded(rawRelationship, Math.min(PERSONA_MAX_BYTES.kulo_relationship!, relBytes), relToks) : "";
+
   return {
     history, messageIds: view.entries.map((e) => e.id), speechEagerness,
     ...(resumed.length ? { resumed: true as const } : {}),
     ...(resolvedGroup.callGroupId ? { callGroupId: resolvedGroup.callGroupId } : {}),
-    instructions: buildVoiceCallInstructions({ agentName: bounded(redact(opts.agentName || "Kulo"), 256), personaSections: sections, recalledMemory: recalled }),
+    instructions: buildVoiceCallInstructions({
+      ...baseParams,
+      personaSections: [budgetedIdentity, budgetedRelationship].filter(Boolean),
+    }),
   };
 }

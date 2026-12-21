@@ -74,9 +74,13 @@ describe("settings controls and layout accessibility", () => {
 
   it("renders appearance, named sections, role switches, runtime/identity, shell", () => {
     const app = ssr(<AppearanceModule />);
-    cnt(app, /aria-haspopup="listbox"/g, 3);
-    cnt(app, /class="[^"]*\bkulo-settings-row\b/g, 8);
-    has(app, ["跟随系统", "中 · 14 px", "中文", "自动切换形象", "系统通知"], ['type="radio"', 'type="range"']);
+    cnt(app, /aria-haspopup="listbox"/g, 4);
+    cnt(app, /class="[^"]*\bkulo-settings-row\b/g, 12);
+    has(
+      app,
+      ["跟随系统", "中 · 14 px", "中文", "对话样式", "文档", "我的气泡底色", "我的资料", "我的头像", "更换头像", "约定称呼", "自动切换形象", "系统通知"],
+      ['type="radio"', 'type="range"', "对方气泡底色"],
+    );
 
     const sections = ssr(
       <>
@@ -111,18 +115,26 @@ describe("settings controls and layout accessibility", () => {
     expect(ssr(<ExternalClientsModule settings={withExt} onSettingsUpdated={noop} />)).toContain("连接客户端");
 
     const conc = ssr(<ConcurrencyModule settings={settings} onSettingsUpdated={noop} />);
-    cnt(conc, /<input\b[^>]*inputMode="numeric"[^>]*>/gi, 4);
+    cnt(conc, /<input\b[^>]*inputMode="numeric"[^>]*>/gi, 3);
     cnt(conc, /<button\b/g, 4);
-    has(conc, ["接收新任务", "执行权限", "执行权限说明", "协作并发上限", "超时检查说明", "已完成任务显示时长"], ['aria-invalid="true"', "并发子智能体上限"]);
+    has(
+      conc,
+      ["接收新任务", "执行权限", "执行权限说明", "并发智能体上限", "超时检查说明", "已完成任务显示时长"],
+      ['aria-invalid="true"', "协作并发上限", "并发子智能体上限"],
+    );
     setLanguage("en");
-    has(ssr(<ConcurrencyModule settings={settings} onSettingsUpdated={noop} />), ["Collaboration concurrency limit"], ["Concurrent subagent limit"]);
+    has(
+      ssr(<ConcurrencyModule settings={settings} onSettingsUpdated={noop} />),
+      ["Accept new tasks", "Execution permission", "About execution permissions", "Concurrent agent limit"],
+      ["Collaboration concurrency limit", "Concurrent subagent limit"],
+    );
     setLanguage("zh-CN");
 
     const identity = ssr(<IdentityModule settings={settings} onSettingsUpdated={noop} />);
     expect(identity).toContain("启用内置记忆");
     cnt(identity, /data-inert="true"/g, 3);
 
-    for (const [autoArchiveEnabled, autoArchiveDays, count] of [[undefined, undefined, 4], [true, 14, 4], [false, 30, 3]] as const) {
+    for (const [autoArchiveEnabled, autoArchiveDays, count] of [[undefined, undefined, 3], [true, 14, 3], [false, 30, 2]] as const) {
       const s = makeSettings({
         blocks: { executor: { value: { ...settings.blocks.executor.value, autoArchiveEnabled, autoArchiveDays } } },
       });

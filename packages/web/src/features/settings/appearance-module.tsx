@@ -1,17 +1,21 @@
-import type { ComponentProps, ReactNode } from "react";
+import { useState, type ComponentProps, type ReactNode } from "react";
 import { Button } from "@heroui/react";
 import type { KuloSettingsView } from "@kulo/protocol";
+import { syncPresentationAvatar } from "../../components/avatar-sync";
 import { isCatAppearance } from "../../components/cat-catalog";
 import { saveCatPreferences, useCatPreferences } from "../../components/cat-preferences";
 import { SelectField, StatusAlert, SwitchRow, type SelectOption } from "../../components/ui-primitives";
 import { CHAT_FONT_SIZE_OPTIONS, useKuloAppearance, type KuloModePreference } from "../../kulo-appearance";
 import { LANGUAGE_OPTIONS, translate as t, useI18n, type KuloLanguage } from "../../kulo-i18n";
 import { useSettingsBlockDraft } from "../../lib/async-hooks";
+import { useChatDisplayPreferences, type ChatDisplayStyle } from "../chat/chat-display-preferences";
 import { useNotificationPreferences } from "../notifications/notification-preferences";
+import { AssistantBubbleColorRow, ChatDisplayPreview, UserBubbleColorRow } from "./chat-bubble-settings";
 import { useDesktopPreferences } from "./desktop-preferences";
 import { syncDesktopLocale, syncPresentationLanguage } from "./language-sync";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { biOpts } from "./settings-shared-utils";
+import { UserProfileSection } from "./user-profile-section";
 
 const sw = (label: string, p: Omit<ComponentProps<typeof SwitchRow>, "label" | "ariaLabel">) =>
   <SwitchRow key={label} ariaLabel={label} label={label} {...p} />;
@@ -29,14 +33,24 @@ const MODES: ReadonlyArray<readonly [KuloModePreference, string, string]> = [
   ["light", "浅色", "Light"],
   ["dark", "深色", "Dark"],
 ];
+const CHAT_STYLES: ReadonlyArray<readonly [ChatDisplayStyle, string, string]> = [
+  ["document", "文档", "Document"],
+  ["bubble", "气泡", "Bubble"],
+];
 const FONT_LBL = [["小", "Small"], ["中", "Medium"], ["大", "Large"], ["超大", "Extra large"]] as const;
 
-export function AppearanceModule({ settings, connected = true, onSettingsUpdated }: {
-  settings?: KuloSettingsView | null; connected?: boolean; onSettingsUpdated?: (next: KuloSettingsView) => void;
+export function AppearanceModule({ settings, connected = true, onSettingsUpdated, onDirtyChange }: {
+  settings?: KuloSettingsView | null; connected?: boolean;
+  onSettingsUpdated?: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
 } = {}) {
   const {
-    mode, setMode, chatFontSize, setChatFontSize, customization: cust, resetCustomization, appearanceError,
+    mode, resolved, setMode, chatFontSize, setChatFontSize, customization: cust, resetCustomization, appearanceError,
   } = useKuloAppearance();
+  const {
+    chatStyle, userBubbleColor, assistantBubbleColor,
+    setChatStyle, setUserBubbleColor, setAssistantBubbleColor, error: chatDisplayError,
+  } = useChatDisplayPreferences();
+  const [previewUserName, setPreviewUserName] = useState<string | undefined>();
   const { language, setLanguage } = useI18n();
   const cat = useCatPreferences();
   const desktop = useDesktopPreferences();
@@ -60,15 +74,24 @@ export function AppearanceModule({ settings, connected = true, onSettingsUpdated
     else void syncDesktopLocale(next);
   };
   const setAutoCat = (auto: boolean) => {
-    if (auto || cat.appearance !== "auto") return saveCatPreferences({ appearance: auto ? "auto" : cat.appearance });
-    const shown = typeof document === "undefined" ? null
-      : document.querySelector(".kulo-agent-profile-avatar[data-appearance]")?.getAttribute("data-appearance");
-    saveCatPreferences({ appearance: isCatAppearance(shown) && shown !== "auto" ? shown : "sunglasses" });
+    let next = auto ? ("auto" as const) : cat.appearance;
+    if (!auto && cat.appearance === "auto") {
+      const shown = typeof document === "undefined" ? null
+        : document.querySelector(".kulo-agent-profile-avatar[data-appearance]")?.getAttribute("data-appearance");
+      next = isCatAppearance(shown) && shown !== "auto" ? shown : "sunglasses";
+    }
+    if (!saveCatPreferences({ appearance: next })) return;
+    if (connected && settings) {
+      void syncPresentationAvatar(settings, { avatar: next }, onSettingsUpdated).catch((err) => {
+        console.warn("[Kulo] Failed to sync avatar preference:", err);
+      });
+    }
   };
   const fontOpts = CHAT_FONT_SIZE_OPTIONS.map((o, i) => ({
     value: String(o.value), label: `${t(FONT_LBL[i]![0], FONT_LBL[i]![1])} · ${o.value} px`,
   }));
   const nOff = nl || !nr;
+  const agentName = settings?.blocks.presentation.value.agentName ?? "Kulo";
 
   return (
     <>
@@ -76,7 +99,27 @@ export function AppearanceModule({ settings, connected = true, onSettingsUpdated
         {sel(t("明暗模式", "Theme"), mode, biOpts(MODES), setMode)}
         {sel(t("语言", "Language"), language, LANGUAGE_OPTIONS, onLang)}
         {sel(t("对话字号", "Chat font size"), String(chatFontSize), fontOpts, (v) => setChatFontSize(Number(v)))}
+        {sel(t("对话样式", "Chat style"), chatStyle, biOpts(CHAT_STYLES), setChatStyle)}
+        <UserBubbleColorRow value={userBubbleColor} resolvedTheme={resolved} onChange={setUserBubbleColor} />
+        {chatStyle === "bubble" && (
+          <AssistantBubbleColorRow value={assistantBubbleColor} resolvedTheme={resolved} onChange={setAssistantBubbleColor} />
+        )}
+      </>, <>
+        <ChatDisplayPreview chatStyle={chatStyle} agentName={agentName} userNameOverride={previewUserName} />
+        {chatDisplayError && (
+          <p className="text-sm text-danger" role="alert">
+            {t(`无法${chatDisplayError === "read" ? "读取" : "保存"}对话样式偏好，请检查浏览器存储权限。`,
+              `Cannot ${chatDisplayError === "read" ? "read" : "save"} chat style preferences.`)}
+          </p>
+        )}
       </>)}
+      <UserProfileSection
+        settings={settings}
+        connected={connected}
+        onSettingsUpdated={onSettingsUpdated}
+        onDirtyChange={onDirtyChange}
+        onPreviewNameChange={setPreviewUserName}
+      />
       {group("Kulo 形象", "Kulo appearance", <>
         {sw(t("自动切换形象", "Automatically switch appearance"), { isSelected: cat.appearance === "auto", onChange: setAutoCat })}
         {sw(t("动态", "Animate"), { isSelected: cat.animated, onChange: (animated) => saveCatPreferences({ animated }) })}

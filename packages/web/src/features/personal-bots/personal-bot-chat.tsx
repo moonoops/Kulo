@@ -1,16 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
+import { UserAvatar } from "../../components/user-avatar";
+import { useUserProfilePreferences, type UserAvatarValue } from "../../components/user-profile-preferences";
 import { errMsg, kuloRest } from "../../kulo-api";
 import { KuloComposer, type DraftAttachment, type PreviewableImage } from "../../kulo-composer";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
+import { resolveChatGroupFlags, splitBubbleMarkdownSegments } from "../chat/chat-bubble-layout";
+import { useChatDisplayPreferences } from "../chat/chat-display-preferences";
 import { ConversationScene } from "../chat/conversation-scene";
 import { formatMessageTime } from "../chat/message-actions";
 import { useClipboardCopy } from "../chat/message-motion";
+import { PersonalBotAvatar } from "./personal-bot-avatar";
 import { personalBotDisplayName, personalBotMessageStatusLabel } from "./personal-bot-catalog";
+import "../chat/chat-bubbles.css";
 import "../chat/chat-content.css";
 import "../chat/chat-ui.css";
 import "./personal-bots.css";
@@ -37,12 +43,24 @@ function mergeServerMessages(
 
 function PersonalBotMessageRow({
   msg,
+  bot,
   botName,
+  bubbleMode,
+  continued,
+  hasNextSame,
+  userAvatar,
+  userName,
   onPreviewImage,
   onHandOffToKulo,
 }: {
   msg: DisplayPersonalBotMessage;
+  bot: P.PersonalBridgeAccountView;
   botName: string;
+  bubbleMode: boolean;
+  continued: boolean;
+  hasNextSame: boolean;
+  userAvatar: UserAvatarValue;
+  userName: string;
   onPreviewImage?: (image: PreviewableImage) => void;
   onHandOffToKulo: (prompt: string) => void;
 }) {
@@ -60,123 +78,174 @@ function PersonalBotMessageRow({
 
   if (msg.direction === "user") {
     const statusNote = msg.optimistic ? t("发送中…", "Sending…") : personalBotMessageStatusLabel(msg.status);
+    const userContent = (
+      <div className="kulo-message-with-actions" data-role="user">
+        <div className="kulo-chat-content" data-role="user">
+          <div className="flex w-full max-w-full flex-col items-end gap-1">
+            <div className="mc-user-message kulo-chat-user-text">{msg.text}</div>
+            {statusNote && (
+              <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
+                <span
+                  className={msg.status === "failed" ? "min-w-0 max-w-full break-words text-danger" : undefined}
+                  role={msg.status === "failed" ? "alert" : "status"}
+                >
+                  {statusNote}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+        {(ts || msg.text) && (
+          <div className="kulo-message-footer">
+            {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
+            {msg.text && (
+              <div className="kulo-message-actions">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="kulo-message-action"
+                  aria-label={t("复制消息", "Copy message")}
+                  onPress={() => copy(msg.text)}
+                >
+                  <KuloIcon name="copy" size={12} />
+                  {copied ? t("已复制", "Copied") : t("复制", "Copy")}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
     return (
-      <div data-role="user" className="kulo-message-target flex flex-col items-end">
-        <div className="kulo-message-with-actions" data-role="user">
-          <div className="kulo-chat-content" data-role="user">
-            <div className="flex w-full max-w-full flex-col items-end gap-1">
-              <div className="mc-user-message kulo-chat-user-text">{msg.text}</div>
-              {statusNote && (
-                <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
-                  <span
-                    className={msg.status === "failed" ? "min-w-0 max-w-full break-words text-danger" : undefined}
-                    role={msg.status === "failed" ? "alert" : "status"}
-                  >
-                    {statusNote}
-                  </span>
-                </div>
-              )}
+      <div
+        data-role="user"
+        data-continued={bubbleMode && continued ? "true" : undefined}
+        className="kulo-message-target flex flex-col items-end"
+      >
+        {bubbleMode ? (
+          <div className="kulo-chat-row" data-role="user" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
+            <div className="kulo-chat-row-body">{userContent}</div>
+            <div className="kulo-chat-row-avatar" data-spacer={continued || undefined} aria-hidden="true">
+              {!continued && <UserAvatar avatar={userAvatar} name={userName || t("我", "Me")} size={32} />}
             </div>
           </div>
-          {(ts || msg.text) && (
-            <div className="kulo-message-footer">
-              {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
-              {msg.text && (
-                <div className="kulo-message-actions">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="kulo-message-action"
-                    aria-label={t("复制消息", "Copy message")}
-                    onPress={() => copy(msg.text)}
-                  >
-                    <KuloIcon name="copy" size={12} />
-                    {copied ? t("已复制", "Copied") : t("复制", "Copy")}
-                  </Button>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        ) : userContent}
       </div>
     );
   }
 
   const copyPayload = msg.title ? `${msg.title}\n\n${msg.text}` : msg.text;
+  const bubbleSegments = bubbleMode ? splitBubbleMarkdownSegments(msg.text) : null;
+  const firstProseIndex = bubbleSegments ? bubbleSegments.findIndex((s) => s.kind === "prose") : -1;
 
-  return (
-    <div data-role="assistant" className="kulo-message-target">
-      <article className="flex flex-col gap-2.5">
-        <div className="kulo-message-with-actions" data-role="assistant">
-          <div className="kulo-chat-content" data-role="assistant">
-            {msg.title && <h3 className="kulo-section-title m-0">{msg.title}</h3>}
-            <KuloMarkdown text={msg.text} onPreviewImage={onPreviewImage} />
-            {msg.artifacts && msg.artifacts.length > 0 && (
-              <div className="kulo-personal-bot-artifacts">
-                {msg.artifacts.map((art, idx) => (
-                  art.url ? (
-                    <a
-                      key={`${art.name}-${idx}`}
-                      href={art.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="kulo-chat-prose-link text-xs"
-                    >
-                      {art.name}
-                    </a>
-                  ) : (
-                    <span key={`${art.name}-${idx}`} className="text-xs text-muted">{art.name}</span>
-                  )
-                ))}
-              </div>
-            )}
-            {msg.actionUrl && (
-              <div>
+  const botArticle = (
+    <article className="flex w-full min-w-0 flex-col gap-2.5">
+      <div className="kulo-message-with-actions" data-role="assistant">
+        <div className="kulo-chat-content" data-role="assistant">
+          {bubbleSegments ? (
+            <div className="kulo-chat-bubble-stack">
+              {msg.title && firstProseIndex !== 0 && (
+                <div className="kulo-assistant-bubble">
+                  <h3 className="kulo-section-title m-0">{msg.title}</h3>
+                </div>
+              )}
+              {bubbleSegments.map((seg, idx) => (
+                <div key={`${msg.id}:seg:${idx}`} className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
+                  {idx === 0 && seg.kind === "prose" && msg.title && (
+                    <h3 className="kulo-section-title kulo-assistant-bubble-title">{msg.title}</h3>
+                  )}
+                  <KuloMarkdown text={seg.text} onPreviewImage={onPreviewImage} />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <>
+              {msg.title && <h3 className="kulo-section-title m-0">{msg.title}</h3>}
+              <KuloMarkdown text={msg.text} onPreviewImage={onPreviewImage} />
+            </>
+          )}
+          {msg.artifacts && msg.artifacts.length > 0 && (
+            <div className="kulo-personal-bot-artifacts">
+              {msg.artifacts.map((art, idx) => (
+                art.url ? (
+                  <a
+                    key={`${art.name}-${idx}`}
+                    href={art.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="kulo-chat-prose-link text-xs"
+                  >
+                    {art.name}
+                  </a>
+                ) : (
+                  <span key={`${art.name}-${idx}`} className="text-xs text-muted">{art.name}</span>
+                )
+              ))}
+            </div>
+          )}
+          {msg.actionUrl && (
+            <div>
+              <Button
+                size="sm"
+                variant="secondary"
+                onPress={() => window.open(msg.actionUrl, "_blank", "noopener,noreferrer")}
+              >
+                {t("去处理", "Open")}
+              </Button>
+            </div>
+          )}
+        </div>
+        {(ts || copyPayload) && (
+          <div className="kulo-message-footer">
+            {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
+            {copyPayload && (
+              <div className="kulo-message-actions">
                 <Button
                   size="sm"
-                  variant="secondary"
-                  onPress={() => window.open(msg.actionUrl, "_blank", "noopener,noreferrer")}
+                  variant="ghost"
+                  className="kulo-message-action"
+                  aria-label={t("复制消息", "Copy message")}
+                  onPress={() => copy(copyPayload)}
                 >
-                  {t("去处理", "Open")}
+                  <KuloIcon name="copy" size={12} />
+                  {copied ? t("已复制", "Copied") : t("复制", "Copy")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="kulo-message-action"
+                  aria-label={t("转交 Kulo", "Send to Kulo")}
+                  onPress={() => onHandOffToKulo(
+                    t(
+                      `来自 ${botName}${msg.title ? `（${msg.title}）` : ""} 的内容，请帮我跟进处理：\n\n${msg.text}`,
+                      `From ${botName}${msg.title ? ` (${msg.title})` : ""} — please follow up:\n\n${msg.text}`,
+                    ),
+                  )}
+                >
+                  {t("转交 Kulo", "Send to Kulo")}
                 </Button>
               </div>
             )}
           </div>
-          {(ts || copyPayload) && (
-            <div className="kulo-message-footer">
-              {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
-              {copyPayload && (
-                <div className="kulo-message-actions">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="kulo-message-action"
-                    aria-label={t("复制消息", "Copy message")}
-                    onPress={() => copy(copyPayload)}
-                  >
-                    <KuloIcon name="copy" size={12} />
-                    {copied ? t("已复制", "Copied") : t("复制", "Copy")}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="kulo-message-action"
-                    aria-label={t("转交 Kulo", "Send to Kulo")}
-                    onPress={() => onHandOffToKulo(
-                      t(
-                        `来自 ${botName}${msg.title ? `（${msg.title}）` : ""} 的内容，请帮我跟进处理：\n\n${msg.text}`,
-                        `From ${botName}${msg.title ? ` (${msg.title})` : ""} — please follow up:\n\n${msg.text}`,
-                      ),
-                    )}
-                  >
-                    {t("转交 Kulo", "Send to Kulo")}
-                  </Button>
-                </div>
-              )}
-            </div>
-          )}
+        )}
+      </div>
+    </article>
+  );
+
+  return (
+    <div
+      data-role="assistant"
+      data-continued={bubbleMode && continued ? "true" : undefined}
+      className="kulo-message-target"
+    >
+      {bubbleMode ? (
+        <div className="kulo-chat-row" data-role="assistant" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
+          <div className="kulo-chat-row-avatar" data-spacer={continued || undefined} aria-hidden="true" title={botName}>
+            {!continued && <PersonalBotAvatar kind={bot.agentKind} name={botName} avatarUrl={bot.avatarUrl} size={32} />}
+          </div>
+          <div className="kulo-chat-row-body">{botArticle}</div>
         </div>
-      </article>
+      ) : botArticle}
     </div>
   );
 }
@@ -199,6 +268,9 @@ export function PersonalBotChatView({
   initialMessages?: readonly P.PersonalBotMessageRecord[];
 }) {
   const { t } = useI18n();
+  const { chatStyle } = useChatDisplayPreferences();
+  const userProfile = useUserProfilePreferences();
+  const bubbleMode = chatStyle === "bubble";
   const [messages, setMessages] = useState<P.PersonalBotMessageRecord[]>(() => (initialMessages ? [...initialMessages] : []));
   const [pendingMessages, setPendingMessages] = useState<DisplayPersonalBotMessage[]>([]);
   const [loading, setLoading] = useState(() => initialMessages === undefined);
@@ -275,6 +347,10 @@ export function PersonalBotChatView({
   const displayMessages: DisplayPersonalBotMessage[] = pendingMessages.length
     ? [...messages, ...pendingMessages]
     : messages;
+  const groupFlags = useMemo(
+    () => resolveChatGroupFlags(displayMessages.map((m) => (m.direction === "user" ? "user" : m.direction === "system" ? "system" : "assistant"))),
+    [displayMessages],
+  );
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -374,11 +450,17 @@ export function PersonalBotChatView({
               onScroll={handleScroll}
             >
               <div key={bot.accountId} className="kulo-conversation-stream">
-                {displayMessages.map((msg) => (
+                {displayMessages.map((msg, idx) => (
                   <PersonalBotMessageRow
                     key={msg.id}
                     msg={msg}
+                    bot={bot}
                     botName={name}
+                    bubbleMode={bubbleMode}
+                    continued={groupFlags[idx]?.continued ?? false}
+                    hasNextSame={groupFlags[idx]?.hasNextSame ?? false}
+                    userAvatar={userProfile.userAvatar}
+                    userName={userProfile.userName}
                     onPreviewImage={onPreviewImage}
                     onHandOffToKulo={onHandOffToKulo}
                   />

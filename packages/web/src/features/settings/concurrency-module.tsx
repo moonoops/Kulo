@@ -11,9 +11,9 @@ import { SettingsList, SettingsNumberField, SettingsSection } from "./settings-l
 import { useSettingsPending } from "./settings-save-activity";
 import { actionBtn, focusLater, is409 } from "./settings-shared-utils";
 
-export type ExecutorSetting = Exclude<keyof ExecutorSlotsConfig, "hostActionPermission">;
+export type ExecutorSetting = Exclude<keyof ExecutorSlotsConfig, "hostActionPermission" | "maxSubagentsPerTicket">;
 const EXEC_DEFAULTS: Partial<ExecutorSlotsConfig> = {
-  maxSubagentsPerTicket: 4, watchdogMinutes: 5, completedTaskDisplayHours: 3,
+  watchdogMinutes: 5, completedTaskDisplayHours: 3,
   autoArchiveEnabled: true, autoArchiveDays: 7, executionTrustMode: "sandboxed",
 };
 export const executorSettingValue = <K extends ExecutorSetting>(v: ExecutorSlotsConfig, k: K): ExecutorSlotsConfig[K] =>
@@ -66,16 +66,16 @@ export class ExecutorSettingWriter {
   }
 }
 
-type NumKey = "maxConcurrentWorkers" | "maxSubagentsPerTicket" | "watchdogMinutes" | "autoArchiveDays";
+type NumKey = "maxConcurrentWorkers" | "watchdogMinutes" | "autoArchiveDays";
 type NumDraft = { value: number; base: number };
 type Failure = { value: ExecutorSlotsConfig[ExecutorSetting]; message: string; conflict: boolean };
 
 const RANGES: Record<NumKey, readonly [number, number]> = {
-  maxConcurrentWorkers: [1, 16], maxSubagentsPerTicket: [1, 8], watchdogMinutes: [0, 60], autoArchiveDays: [1, 3650],
+  maxConcurrentWorkers: [1, 16], watchdogMinutes: [0, 60], autoArchiveDays: [1, 3650],
 };
 const LABELS: Record<ExecutorSetting, readonly [string, string]> = {
   paused: ["接收新任务", "Accept new tasks"], executionTrustMode: ["执行权限", "Execution permission"],
-  maxConcurrentWorkers: ["并发智能体上限", "Concurrent agent limit"], maxSubagentsPerTicket: ["协作并发上限", "Collaboration concurrency limit"],
+  maxConcurrentWorkers: ["并发智能体上限", "Concurrent agent limit"],
   watchdogMinutes: ["超时检查", "Inactivity check"], completedTaskDisplayHours: ["已完成任务显示时长", "Show completed tasks for"],
   autoArchiveEnabled: ["自动归档", "Auto-archive"], autoArchiveDays: ["未活动超过", "Inactive for more than"],
 };
@@ -259,9 +259,11 @@ export function ConcurrencyModule({ settings, slots, onSettingsUpdated, onDirtyC
             if (next === "trusted" && trustMode === "sandboxed") setConfirmTrusted(true);
             else void saveSetting("executionTrustMode", next);
           }, tip(t("执行权限说明", "About execution permissions"),
-            t("本机信任直接使用用户环境、本地命令行与系统钥匙串；隔离沙箱仅限授权目录并隔离凭据。", "Trusted host uses native environment and keychain; Sandboxed isolates credentials.")))}
+            t(
+              "隔离沙箱在暂存副本中执行并隔离敏感凭据与受保护路径；本机信任直接在原目录读写并使用本地工具与钥匙串。",
+              "Sandboxed runs in a staged copy and isolates sensitive credentials and protected paths; Trusted host edits in place with local CLIs and keychain.",
+            )))}
           {numField("maxConcurrentWorkers", t("个", ""))}
-          {numField("maxSubagentsPerTicket", t("个", ""))}
           {numField("watchdogMinutes", t("分钟", "minutes"), {
             labelAction: tip(t("超时检查说明", "About inactivity checks"), t("智能体持续无进展时主智能体主动检查状态，0 表示关闭。", "Main agent checks task status after inactivity. 0 disables.")),
           })}

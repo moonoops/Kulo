@@ -328,6 +328,73 @@ describe("Live voice adapters", () => {
     cap.socket.receive({ type: "session.started", session: { id: "bounded" } });
     await closeC(await cap.promise);
   });
+
+  it("flushes transcripts on interruption and before delegation, retries delayed ASR, relaxes intra-turn pause, and keeps working state accurate", async () => {
+    let epoch = 1;
+    const s = await ready("openai", "gpt-live-1.2", {
+      liveMode: "video",
+      viewEpoch: () => epoch,
+      instructions: "Base persona\n\n## Live Voice & Backend Delegation\nKeep it concise.",
+    });
+    // De-duplicated instructions should not repeat surface speech-brevity rules when already provided,
+    // while keeping adapter interruption and verified-result rules intact.
+    const sentInstr = String(s.socket.sent[0]!.session.instructions);
+    expect(sentInstr).toContain("Stop speaking when interrupted. Interruptions and hanging up do not cancel backend tasks. Report an action as complete only after Kulo returns a verified result.");
+    expect(sentInstr).not.toContain("Keep spoken replies brief.");
+
+    // 1. Interruption immediately finalizes pending assistant visual description.
+    s.socket.receive({ type: "session.output_audio.delta", delta: pcm(2400) });
+    s.socket.receive({ type: "session.output_transcript.delta", delta: "画面里是部署脚本", start_ms: 100, end_ms: 400 });
+    inDelta(s.socket, "等一下", 450, 650);
+    expect(s.events).toContainEqual(oc({ type: "transcript", role: "assistant", text: "画面里是部署脚本", final: true }));
+    expect(s.events).toContainEqual({ type: "interrupted" });
+
+    // 2. Intra-turn pause up to 2800ms merges consecutive segments and flushes both assistant & user before delegation.
+    s.socket.receive({ type: "session.output_transcript.delta", delta: "看到报错日志了", start_ms: 4200, end_ms: 4500 });
+    inDelta(s.socket, "帮我查一下", 5000, 5300);
+    inDelta(s.socket, "那个上周的报告", 7600, 7900); // 2300ms intra-turn pause (<= 2800ms)
+    const countBefore = s.events.length;
+    delEvt(s.socket, "d-pause", 8100);
+    await vi.advanceTimersByTimeAsync(150);
+    const flushedAfter = s.events.slice(countBefore);
+    expect(flushedAfter).toContainEqual(oc({ type: "transcript", role: "assistant", text: "看到报错日志了", final: true }));
+    expect(flushedAfter).toContainEqual(oc({ type: "transcript", role: "user", text: expect.stringContaining("那个上周的报告"), final: true }));
+    expect(s.delegated).toHaveBeenCalledWith({ id: "d-pause", text: "帮我查一下那个上周的报告", viewEpoch: 1 });
+    expect(s.events.at(-1)).toEqual({ type: "state", state: "working" });
+
+    // 3. Interim final=false updates do NOT flip state out of "working"; only final=true does.
+    s.conn.sendTaskResult("d-pause", "Capturing frame", false);
+    s.conn.sendTaskResult("d-pause", "请求已提交", false);
+    expect(s.events.filter((e) => e.type === "state").at(-1)).toEqual({ type: "state", state: "working" });
+    s.conn.sendTaskResult("d-pause", "查到了最终结果", true);
+    match(s.socket.sent.at(-1), { type: "session.commentary.append", delegation_id: "d-pause", content: "查到了最终结果" });
+    expect(s.events.filter((e) => e.type === "state").at(-1)).toEqual({ type: "state", state: "listening" });
+
+    // 4. Delayed ASR delta arriving after 150ms is captured by the +200ms retry.
+    delEvt(s.socket, "d-late", 10_000);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(s.delegated).toHaveBeenCalledTimes(1);
+    inDelta(s.socket, "帮我查一下明天北京天气", 9700, 9950);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(s.delegated).toHaveBeenCalledTimes(2);
+    expect(s.delegated).toHaveBeenLastCalledWith({ id: "d-late", text: "帮我查一下明天北京天气", viewEpoch: 1 });
+
+    // 5. Silent final dismissal sends thinking.append AND returns state from "working" to "listening".
+    s.conn.sendTaskResult("d-late", "Cancelled by caller", true, { silent: true });
+    match(s.socket.sent.at(-1), { type: "session.thinking.append", delegation_id: "d-late", content: "Cancelled by caller" });
+    expect(s.events.filter((e) => e.type === "state").at(-1)).toEqual({ type: "state", state: "listening" });
+
+    // 6. Non-visual request survives a viewEpoch change, while visual request is still rejected.
+    inDelta(s.socket, "帮我查一下明天上海天气", 12_000, 12_200);
+    epoch = 2;
+    delEvt(s.socket, "d-nonvis-epoch", 12_300);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(s.delegated).toHaveBeenCalledTimes(3);
+    expect(s.delegated).toHaveBeenLastCalledWith({ id: "d-nonvis-epoch", text: "帮我查一下明天上海天气", viewEpoch: 2 });
+    s.conn.sendTaskResult("d-nonvis-epoch", "晴天", true);
+
+    await closeC(s.conn);
+  });
 });
 
 function cv(items: Array<{ kind?: string, role?: "user" | "assistant", text: string, speaker?: "user" | "assistant" }>): ContextView {

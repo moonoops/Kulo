@@ -544,6 +544,103 @@ function resolveIsolatedMainBrainClient(
   return candidates.find((c) => c.envId === "local") ?? candidates.sort((a, b) => (b.verifiedAt ?? 0) - (a.verifiedAt ?? 0))[0];
 }
 
+const AUTO_FALLBACK_LADDERS: Readonly<Record<P.AgentTaskKind, readonly string[]>> = {
+  research: ["scout", "explorer", "checker", "reviewer"],
+  review: ["checker", "reviewer", "code-reviewer", "scout", "explorer"],
+  architecture: ["architect", "coder", "engineer"],
+  design: ["designer", "ui-designer", "coder", "engineer"],
+  writing: ["writer", "coder", "engineer"],
+  coding: ["coder", "engineer", "architect"],
+  debugging: ["coder", "engineer", "architect"],
+};
+const READ_ONLY_FALLBACK_LADDER: readonly string[] = ["scout", "explorer", "checker", "reviewer", "code-reviewer"];
+const isAutoFallbackReadOnlyRole = (r: P.RolePreset) => Boolean(r.readOnly || P.isHubRemoteAgentBinding(r.external));
+
+function listEligibleAutoFallbackRoles(
+  roles: Roles,
+  envId: string | undefined,
+  onlineEnvIds: ReadonlySet<string> | undefined,
+): P.RolePreset[] {
+  return Object.values(roles).filter((r) => {
+    const b = r.external;
+    if (!b || r.enabled === false) return false;
+    if (typeof b.verifiedAt !== "number" || !Number.isFinite(b.verifiedAt) || b.verifiedAt <= 0) return false;
+    if (!P.isStableExternalAgentBinding(b) || P.isPersonalExternalAgentKind(b.kind)) return false;
+    if (envId && b.envId !== envId) return false;
+    if (onlineEnvIds !== undefined && !P.isHubRemoteAgentBinding(b) && !onlineEnvIds.has(b.envId)) return false;
+    return true;
+  });
+}
+
+function pickByLadder(pool: readonly P.RolePreset[], ladder: readonly string[]): P.RolePreset | undefined {
+  for (const id of ladder) {
+    const hits = pool.filter((r) => canonical(r.id) === id);
+    if (hits.length === 1) return hits[0];
+    if (hits.length > 1) return undefined;
+  }
+  return pool.length === 1 ? pool[0] : undefined;
+}
+
+function selectZeroConfigFallbackRole(
+  eligible: readonly P.RolePreset[],
+  effectiveKind: P.AgentTaskKind,
+  wantsReadOnly: boolean,
+): { role: P.RolePreset; forceReadOnly: boolean } | undefined {
+  if (!eligible.length) return undefined;
+  const readOnlyPool = eligible.filter(isAutoFallbackReadOnlyRole);
+  const writablePool = eligible.filter((r) => !isAutoFallbackReadOnlyRole(r));
+  const isReadOnlyKind = effectiveKind === "research" || effectiveKind === "review";
+
+  if (wantsReadOnly || isReadOnlyKind) {
+    if (readOnlyPool.length) {
+      const picked = pickByLadder(readOnlyPool, isReadOnlyKind ? AUTO_FALLBACK_LADDERS[effectiveKind] : READ_ONLY_FALLBACK_LADDER);
+      return picked ? { role: picked, forceReadOnly: true } : undefined;
+    }
+    const picked = wantsReadOnly && !isReadOnlyKind
+      ? pickByLadder(writablePool, AUTO_FALLBACK_LADDERS[effectiveKind])
+      : writablePool.length === 1 ? writablePool[0] : undefined;
+    return picked ? { role: picked, forceReadOnly: true } : undefined;
+  }
+
+  // Write task (!wantsReadOnly && !isReadOnlyKind): never auto-route to a read-only role.
+  const picked = pickByLadder(writablePool, AUTO_FALLBACK_LADDERS[effectiveKind]);
+  return picked ? { role: picked, forceReadOnly: false } : undefined;
+}
+
+function formatNoAutoMatchError(
+  eligible: readonly P.RolePreset[],
+  clients: Clients | undefined,
+  envId: string | undefined,
+  onlineEnvIds: ReadonlySet<string> | undefined,
+  effectiveKind: P.AgentTaskKind,
+  wantsReadOnly: boolean,
+): string {
+  const summarize = (items: readonly string[]) =>
+    items.length > 12 ? `${items.slice(0, 12).join("、")} 等共 ${items.length} 个` : items.join("、");
+  if (eligible.length) {
+    const sorted = [...eligible].sort((a, b) => a.id.localeCompare(b.id));
+    const list = summarize(sorted.map((r) => `${display(r)}${isAutoFallbackReadOnlyRole(r) ? " [只读]" : ""}`));
+    const isReadOnlyKind = effectiveKind === "research" || effectiveKind === "review";
+    if (!wantsReadOnly && !isReadOnlyKind && sorted.every(isAutoFallbackReadOnlyRole)) {
+      return `当前在线的外部智能体均为只读角色（${list}），写入类任务（${effectiveKind}）不会自动派发到只读角色；请启用可写角色或显式指定智能体。`;
+    }
+    return `未能自动匹配默认的外部智能体角色（当前在线可用：${list}），请显式指定其中一个智能体 id 或为其配置默认承接范围。`;
+  }
+  const onlineClients = Object.values(clients ?? {})
+    .filter((c) =>
+      typeof c.verifiedAt === "number" && Number.isFinite(c.verifiedAt) && c.verifiedAt > 0 &&
+      P.isStableExternalAgentBinding(c) && !P.isPersonalExternalAgentKind(c.kind) &&
+      (!envId || c.envId === envId) &&
+      (onlineEnvIds === undefined || P.isHubRemoteAgentBinding(c) || onlineEnvIds.has(c.envId)),
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (onlineClients.length) {
+    const list = summarize(onlineClients.map((c) => `${P.externalClientDisplayName(c)} (${P.directExternalClientRoleId(c.id)})`));
+    return `未能自动匹配默认的外部智能体角色（当前在线已连接客户端：${list}），请显式指定外部智能体或为其配置角色预设。`;
+  }
+  return "未能自动匹配默认的外部智能体角色，请显式指定外部智能体或为其配置默认承接范围。";
+}
+
 export function resolveAgentDispatch(input: {
   roles: Roles; externalClients?: Clients; language?: P.KuloLanguage; intent?: P.AgentDispatchIntent;
   inheritedAssignment?: P.AgentAssignment; relaySettledReady?: boolean; workspaceMode?: "staged" | "direct" | "read_only";
@@ -562,8 +659,13 @@ export function resolveAgentDispatch(input: {
   }
   const reqKind = req && !req.external ? BUILTIN_KINDS[req.id] : undefined;
   const candsOf = (t: P.AgentRoutingTarget) => targetCandidates(roles, clients, t, input.envId, lang);
-  const finish = (r: P.RolePreset, source: "explicit" | "default" | "orchestrator" | "manual" | "legacy", taskKind?: P.AgentTaskKind, requestedName?: string) =>
-    compact({ role: r.id, source, taskKind, requestedName, readOnly: Boolean(r.readOnly || req?.readOnly) });
+  const finish = (
+    r: P.RolePreset,
+    source: "explicit" | "default" | "orchestrator" | "manual" | "legacy",
+    taskKind?: P.AgentTaskKind,
+    requestedName?: string,
+    forceReadOnly = false,
+  ) => compact({ role: r.id, source, taskKind, requestedName, readOnly: Boolean(r.readOnly || req?.readOnly || forceReadOnly) });
 
   if (input.taskKind !== undefined && !(P.AGENT_TASK_KINDS as readonly string[]).includes(input.taskKind)) fail("invalid_agent_task_kind", "智能体任务类型无效。", 400);
   if (input.intent !== undefined && !isValidIntent(input.intent, true)) fail("invalid_agent_dispatch_intent", "智能体点名记录无效，请重新指定智能体。", 400);
@@ -641,6 +743,16 @@ export function resolveAgentDispatch(input: {
   if (prio.length > 1) fail("agent_default_ambiguous", `${taskKind} 对应多个同优先级默认智能体（${prio.map(({ role }) => display(role)).join("、")}），请指定智能体或执行设备。`);
   if (prio.length === 1) return finish(prio[0]!.role, "default", taskKind);
 
+  // Zero-config fallback routing: when no agent was named and no explicit dispatchPolicy matched,
+  // deterministically match an eligible online verified external role by taskKind & read-only safety.
+  const wantsReadOnly = input.workspaceMode === "read_only";
+  const effectiveKind: P.AgentTaskKind = taskKind ?? (wantsReadOnly ? "research" : "coding");
+  const autoEligible = !req ? listEligibleAutoFallbackRoles(roles, input.envId, input.onlineEnvIds) : [];
+  if (!req) {
+    const autoPicked = selectZeroConfigFallbackRole(autoEligible, effectiveKind, wantsReadOnly);
+    if (autoPicked) return finish(autoPicked.role, "default", effectiveKind, undefined, autoPicked.forceReadOnly);
+  }
+
   // Decision #2 Self-Dispatch: when no dedicated external worker is available,
   // an isolated_brain Main Brain with a connected external client dispatches to
   // a dedicated external worker session bound to that Main Brain client/env.
@@ -657,7 +769,7 @@ export function resolveAgentDispatch(input: {
   if (req && !req.external) {
     fail("builtin_worker_removed", "内置 Coding Worker 已在 Kulo 0.2.0 移除，请将任务派单给已配置的外部智能体。");
   }
-  fail("no_external_worker_available", "未能自动匹配默认的外部智能体角色，请显式指定外部智能体或为其配置默认承接范围。");
+  fail("no_external_worker_available", formatNoAutoMatchError(autoEligible, clients, input.envId, input.onlineEnvIds, effectiveKind, wantsReadOnly));
 }
 
 export function assertAgentDispatchAvailable(

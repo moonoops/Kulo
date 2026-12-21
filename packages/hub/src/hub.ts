@@ -16,6 +16,7 @@ import * as DR from "./delivery-receipts.js";
 import { extractDisplayMessages, extractLiveState } from "./hub-display-projection.js";
 import type { TopicView } from "./hub-topic-manager.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
+import { bindPresentationAvatarUploads } from "./presentation-avatar.js";
 import { buildRecentWorkSnapshot } from "./task-boards.js";
 import * as S from "./settings.js";
 import { KuloStateDoc } from "./state.js";
@@ -120,7 +121,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     return { settings, summary };
   }
 
-  updateSettingsBlock(block: P.SettingsBlockName, expectedRev: number, value: unknown, c = BG) {
+  updateSettingsBlock(block: P.SettingsBlockName, expectedRev: number, value: unknown, c = BG, opts?: { ownerId?: string }) {
     return this.#commitSettings(c, block === "executor", async (doc, tx) => {
       const draft = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
       const privatePath = String(block === "identity" ? draft.directory ?? "" : "").trim();
@@ -141,7 +142,9 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
           }
         }
       }
-      return S.applySettingsBlockUpdate(doc, block, expectedRev, value);
+      const summary = S.applySettingsBlockUpdate(doc, block, expectedRev, value);
+      if (block === "presentation") bindPresentationAvatarUploads(this.uploads, doc.presentation, opts?.ownerId);
+      return summary;
     });
   }
 

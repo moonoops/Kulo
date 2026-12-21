@@ -5,6 +5,7 @@ import { formatSideQuestionInsertDraft, isMainBrainProviderId } from "@kulo/prot
 import { ConfirmDialog } from "./components/confirm-dialog";
 import { useKuloHubConnection } from "./kulo-api";
 import { useKuloAppearance } from "./kulo-appearance";
+import { useSyncChatDisplayToRoot } from "./features/chat/chat-display-preferences";
 import { AttachmentLightbox, composerPlaceholder, KuloComposer } from "./kulo-composer";
 import { translate as t, useI18n } from "./kulo-i18n";
 import { KuloIcon } from "./kulo-icon";
@@ -68,7 +69,8 @@ function NavToggle({ expanded, onToggle }: { expanded: boolean; onToggle: () => 
 export const App = () => <ShortcutSaveProvider><AppShell /></ShortcutSaveProvider>;
 
 function AppShell() {
-  useKuloAppearance();
+  const { resolved: resolvedTheme } = useKuloAppearance();
+  useSyncChatDisplayToRoot(resolvedTheme);
   const { language } = useI18n();
   const saveActive = useShortcutSaveTrigger();
   const hub = useKuloHubConnection();

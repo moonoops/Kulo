@@ -4,6 +4,7 @@ import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-dur
 import * as P from "@kulo/protocol";
 import { KuloHttpError } from "../core/errors.js";
 import { compact, isRecord } from "../core/validation.js";
+import { checkGrokCdpUrl } from "../provider-connections.js";
 import { cloneDurable } from "../ticket-card-view.js";
 import { assertRemotePrivacyGuard } from "./types.js";
 
@@ -327,9 +328,12 @@ export class PersonalBotChatStore {
     await this.#o.harness.commit(async (tx) => {
       const d = await tx.doc(PersonalBotChatDoc);
       const prevReadAt = d.readAt[accountId] ?? 0;
-      const hasUnread = (d.messages[accountId] ?? []).some((m) => m.direction === "bot" && m.createdAt > prevReadAt);
-      if (!hasUnread) return;
-      d.readAt[accountId] = now;
+      let maxBotCreatedAt = 0;
+      for (const m of d.messages[accountId] ?? []) {
+        if (m.direction === "bot" && m.createdAt > maxBotCreatedAt) maxBotCreatedAt = m.createdAt;
+      }
+      if (maxBotCreatedAt <= prevReadAt) return;
+      d.readAt[accountId] = Math.max(now, prevReadAt, maxBotCreatedAt);
       changed = true;
     }, ctx);
     if (changed) this.#o.onChanged?.(accountId);
@@ -346,7 +350,7 @@ export class PersonalBotChatStore {
     ctx: Context = BG,
   ): Promise<P.PersonalBotMessageRecord> {
     const now = this.#now();
-    const msg: P.PersonalBotMessageRecord = compact({
+    const baseMsg: P.PersonalBotMessageRecord = compact({
       id: `pbm_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
       accountId,
       direction: "user" as const,
@@ -356,14 +360,20 @@ export class PersonalBotChatStore {
       createdAt: now,
       updatedAt: now,
     });
+    let committed = baseMsg;
     await this.#o.harness.commit(async (tx) => {
       const d = await tx.doc(PersonalBotChatDoc);
-      const next = [...(d.messages[accountId] ?? []), msg].slice(-MAX_MESSAGES_PER_BOT);
+      const prevMsgs = d.messages[accountId] ?? [];
+      const prevReadAt = d.readAt[accountId] ?? 0;
+      const maxMsgAt = prevMsgs.reduce((max, m) => Math.max(max, m.createdAt), 0);
+      const at = Math.max(now, prevReadAt, maxMsgAt);
+      committed = { ...baseMsg, createdAt: at, updatedAt: at };
+      const next = [...prevMsgs, committed].slice(-MAX_MESSAGES_PER_BOT);
       d.messages[accountId] = next;
-      d.readAt[accountId] = now;
+      d.readAt[accountId] = at;
     }, ctx);
     if (opts?.notifyChanged !== false) this.#o.onChanged?.(accountId);
-    return cloneDurable(msg);
+    return cloneDurable(committed);
   }
 
   async updateMessageStatusByTask(
@@ -411,7 +421,7 @@ export class PersonalBotChatStore {
     const now = this.#now();
     const cleanText = this.#o.redact(input.text).trim().slice(0, 24_000);
     const cleanTitle = input.title ? this.#o.redact(input.title).trim().slice(0, 160) : undefined;
-    const msg: P.PersonalBotMessageRecord = compact({
+    const baseMsg: P.PersonalBotMessageRecord = compact({
       id: `pbm_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
       accountId,
       direction: "bot" as const,
@@ -425,9 +435,14 @@ export class PersonalBotChatStore {
       createdAt: now,
       updatedAt: now,
     });
+    let committed = baseMsg;
     await this.#o.harness.commit(async (tx) => {
       const d = await tx.doc(PersonalBotChatDoc);
       const next = (d.messages[accountId] ?? []).map((m) => ({ ...m }));
+      const prevReadAt = d.readAt[accountId] ?? 0;
+      const maxMsgAt = next.reduce((max, m) => Math.max(max, m.createdAt), 0);
+      const at = Math.max(now, prevReadAt + 1, maxMsgAt);
+      committed = { ...baseMsg, createdAt: at, updatedAt: at };
       if (input.taskId) {
         const targetStatus: P.PersonalBotMessageStatus =
           input.status === "failed" ? "failed" : input.status === "attention" ? "attention" : "replied";
@@ -435,18 +450,22 @@ export class PersonalBotChatStore {
           const prev = next[i]!;
           if (prev.direction === "user" && prev.taskId === input.taskId) {
             prev.status = targetStatus;
-            prev.updatedAt = now;
+            prev.updatedAt = Math.max(now, prev.updatedAt);
             break;
           }
         }
       }
-      next.push(msg);
+      next.push(committed);
       d.messages[accountId] = next.slice(-MAX_MESSAGES_PER_BOT);
-      d.profiles[accountId] = compact({ ...(d.profiles[accountId] ?? {}), connected: true, lastSeenAt: now });
+      d.profiles[accountId] = compact({
+        ...(d.profiles[accountId] ?? {}),
+        connected: true,
+        lastSeenAt: Math.max(now, d.profiles[accountId]?.lastSeenAt ?? 0),
+      });
     }, ctx);
     this.#o.onChanged?.(accountId);
-    this.#o.onInboundBotMessage?.({ accountId, botName, title: cleanTitle, text: cleanText, at: now });
-    return cloneDurable(msg);
+    this.#o.onInboundBotMessage?.({ accountId, botName, title: cleanTitle, text: cleanText, at: committed.createdAt });
+    return cloneDurable(committed);
   }
 
   async handleChatMcpTool(
@@ -692,6 +711,9 @@ export async function connectPersonalBotFlow(
   ctx: Context = BG,
 ): Promise<{ bot: P.PersonalBridgeAccountView; guide: P.PersonalBotConnectGuide; ingress: P.RemoteBridgeIngressStatus }> {
   const transport: P.PersonalBridgeTransport = input.agentKind === "grok-bot" && input.transport === "local_cdp" ? "local_cdp" : "remote_bridge";
+  const localCdpUrl = input.localCdpUrl?.trim()
+    ? checkGrokCdpUrl(input.localCdpUrl.trim(), input.agentKind, (code, msg) => { throw new KuloHttpError(400, code, msg); })
+    : input.localCdpUrl;
   const normalizedAvatar = input.avatarUrl !== undefined ? normalizeOwnerAvatarUrl(input.avatarUrl) : undefined;
   let ingress = ports.getIngressStatus();
   if (transport === "remote_bridge" && ingress.mode === "none" && input.enableOfficialRelay) {
@@ -716,7 +738,7 @@ export async function connectPersonalBotFlow(
     ...(normalizedAvatar ? { avatarUrl: normalizedAvatar.avatarUrl ?? "", customAvatarUrl: Boolean(normalizedAvatar.avatarUrl) } : {}),
     ...(customDisplayName ? { customDisplayName: true } : {}),
     transport,
-    localCdpUrl: input.localCdpUrl,
+    localCdpUrl,
     localBotId: input.localBotId,
   }, ctx);
   const snap = await ports.getSnapshotView(ctx);
@@ -744,6 +766,12 @@ export async function updatePersonalBotFlow(
   const snap = await ports.getSnapshotView(ctx);
   const cur = snap.accounts.find((a) => a.accountId === accountId);
   if (!cur) throw new KuloHttpError(404, "bridge_account_not_found", "未找到该个人助理。");
+  if (patch.transport === "local_cdp" && cur.agentKind !== "grok-bot") {
+    throw new KuloHttpError(400, "invalid_remote_agent_request", "仅 Grok Bot 支持本机调试连接模式。");
+  }
+  const localCdpUrl = patch.localCdpUrl?.trim()
+    ? checkGrokCdpUrl(patch.localCdpUrl.trim(), cur.agentKind, (code, msg) => { throw new KuloHttpError(400, code, msg); })
+    : patch.localCdpUrl;
   const normalizedAvatar = patch.avatarUrl !== undefined ? normalizeOwnerAvatarUrl(patch.avatarUrl) : undefined;
   if (normalizedAvatar?.uploadId) {
     ports.bindAvatarUpload?.(normalizedAvatar.uploadId, accountId, patch.ownerId);
@@ -767,6 +795,7 @@ export async function updatePersonalBotFlow(
   }
   await chat.updateProfile(accountId, {
     ...patch,
+    ...(patch.localCdpUrl !== undefined ? { localCdpUrl } : {}),
     ...(patch.displayName !== undefined ? { customDisplayName: Boolean(patch.displayName.trim()) } : {}),
     ...(normalizedAvatar !== undefined ? { avatarUrl: normalizedAvatar.avatarUrl ?? "", customAvatarUrl: true } : {}),
   }, ctx);

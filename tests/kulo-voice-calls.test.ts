@@ -338,12 +338,22 @@ describe("Hub voice calls", () => {
     await ord.end(os.id);
     eq(ord.order.slice(0, 2), want);
 
-    const fail = callsFx({ transcript: async () => Promise.reject(new Error(KEY)) });
-    const { sock: fsock } = await fail.start();
-    fail.emitTx("assistant", "hi", "t2");
-    await wfC(fail.conn.close);
-    hasEq(fsock.sent, { type: "error", code: "voice_history_failed", message: "保存通话记录失败，请重试。" });
-    noLeak(fsock.sent, KEY);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const fail = callsFx({ transcript: async () => Promise.reject(new Error(KEY)) });
+      const { session: fsess, sock: fsock } = await fail.start();
+      fail.emitTx("assistant", "hi", "t2");
+      await wf(() => hasEq(fsock.sent, { type: "notice", message: "保存通话记录失败，当前通话可继续。" }));
+      is(nC(fail.conn.close), 0);
+      noLeak(fsock.sent, KEY);
+      noLeak(warn.mock.calls, KEY);
+      await fail.del("d-after", "继续处理");
+      await wf(() => eq(fail.dels.at(-1), { id: "d-after", text: "继续处理", cid: undefined }));
+      expect(fail.delegate).toHaveBeenLastCalledWith(oc({ delegationId: "d-after", text: "继续处理", callContext: "Kulo: hi" }));
+      await fail.end(fsess.id);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("relays Router/task updates, speaks once on settle, and seeds task baselines", async () => {
@@ -385,7 +395,53 @@ describe("Hub voice calls", () => {
     const mb = [...ma, msg(3, "B")];
     const busy = { ...IDLE, busy: true };
     for (const [m, lv] of [[ma, busy], [ma, IDLE], [ma, busy], [mb, busy], [mb, IDLE]] as const) st.topic(m, lv);
-    eq(st.notifs(), [[rUpd("A"), false], [rUpd("A"), true], [rUpd("B"), false], [rUpd("B"), true]]);
+    // ACP busy -> idle transition must speak each final answer exactly once without duplicate thinking+commentary injection.
+    eq(st.notifs(), [[rUpd("A"), true], [rUpd("B"), true]]);
+
+    // Multi-step tool-call loop: intermediate preambles are sent silently during activeTools and never replayed aloud on settle.
+    const tl = callsFx();
+    await tl.start();
+    const busyTools: LiveStreamState = { busy: true, activeTools: [{ id: "tool-1", name: "web_search", startedAt: 1 }], queuedCount: 0 };
+    const step1 = [msg(1, "旧"), msg(2, "让我先查一下")];
+    const step2 = [...step1, msg(3, "正在整理结果")];
+    const done = [...step2, msg(4, "最终结论：明天22度。")];
+    tl.topic(step1, busyTools);
+    tl.topic(step2, busyTools);
+    tl.topic(done, IDLE);
+    eq(tl.notifs(), [[rUpd("让我先查一下"), false], [rUpd("正在整理结果"), false], [rUpd("最终结论：明天22度。"), true]]);
+
+    // If an assistant message emitted during activeTools turns out to be the final reply on settle, speak it once.
+    const lastOnly = callsFx();
+    await lastOnly.start();
+    lastOnly.topic([msg(1, "旧"), msg(2, "已查完并同步完成。")], busyTools);
+    lastOnly.topic([msg(1, "旧"), msg(2, "已查完并同步完成。")], IDLE);
+    eq(lastOnly.notifs(), [[rUpd("已查完并同步完成。"), false], [rUpd("已查完并同步完成。"), true]]);
+
+    // Voice-friendly reply formatting strips code blocks, markdown tables, [查看原话] links, raw URLs, and keeps opening + closing conclusion.
+    const fmt = callsFx();
+    await fmt.start();
+    const rich = [
+      "## 汇总结果",
+      "开篇结论：本次检查全部通过。",
+      "```ts\nconst secret = 123;\nconsole.log(secret);\n```",
+      "| 项目 | 状态 |\n| --- | --- |\n| API | OK |",
+      "参考 [查看原话](kulo://msg/12) 和 [官方文档](https://example.com/docs) https://example.com/raw",
+      "中间详细过程：".concat("测试段落😀".repeat(260)),
+      "最终建议：明天上午直接上线即可。",
+    ].join("\n\n");
+    fmt.topic([msg(1, "旧"), msg(2, rich)], IDLE);
+    const relayed = String(fmt.notifs().at(-1)?.[0] ?? "");
+    has(relayed, "开篇结论：本次检查全部通过。");
+    has(relayed, "[代码已发送到聊天]");
+    has(relayed, "[表格已发送到聊天]");
+    has(relayed, "官方文档");
+    has(relayed, "最终建议：明天上午直接上线即可。");
+    expect(relayed).not.toContain("console.log");
+    expect(relayed).not.toContain("查看原话");
+    expect(relayed).not.toContain("https://example.com");
+    expect(relayed).not.toContain("| --- |");
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(relayed)).toBe(false);
+    expect(relayed.length).toBeLessThanOrEqual("当前会话的后端更新：\n".length + 1400);
 
     let mgr!: KuloVoiceCalls;
     const seed = callsFx({
@@ -928,7 +984,7 @@ describe("voice settings and isolation", () => {
   it("defaults empty models, enforces selection, migrates, and syncs bindings", async () => {
     const f = await mkSvc();
     const s0 = await f.snap();
-    match(s0, { revision: 0, asr: { enabled: true, status: "unprepared" }, tts: { ...EMPTY, speed: "normal", hasCredential: false }, call: { ...EMPTY, hasCredential: false, status: "unverified" } });
+    match(s0, { revision: 0, asr: { enabled: true, status: "unprepared" }, tts: { ...EMPTY, speed: "normal", hasCredential: false }, call: { ...EMPTY, autoAttachFrame: true, hasCredential: false, status: "unverified" } });
     eq([s0.tts.provider, s0.call.provider, nC(f.asr.prepare)], [undefined, undefined, 0]);
     await f.svc.initialize();
     await wfC(f.asr.prepare);
@@ -971,7 +1027,7 @@ describe("voice settings and isolation", () => {
     match(saved, { revision: 1, tts: { hasCredential: true }, call: { hasCredential: true } });
     noKey(saved);
     noKey(await f.doc());
-    const live = { provider: "openai", modelId: "gpt-live-1", voice: "marin", apiKey: KEY };
+    const live = { provider: "openai", modelId: "gpt-live-1", voice: "marin", apiKey: KEY, autoAttachFrame: true };
     eq(await f.svc.liveConfig(), live);
     await f.close();
 
@@ -979,15 +1035,15 @@ describe("voice settings and isolation", () => {
     eq([await r.snap(), await r.svc.liveConfig()], [saved, live]);
     match(await r.creds.read("api-google-vertex"), { type: "api_key", key: "main-k" });
     eq((await r.svc.probeCall()).call.status, "ready");
-    match((await r.cfg(1, { call: { ...CALL, apiKey: "", enabled: false } })).call, { enabled: false, hasCredential: true, status: "ready" });
+    match((await r.cfg(1, { call: { ...CALL, apiKey: "", enabled: false, autoAttachFrame: false } })).call, { enabled: false, hasCredential: true, status: "ready", autoAttachFrame: false });
     await rejC(r.cfg(1, { asr: { enabled: false } }), "voice_revision_conflict", { status: 409 });
     await rejC(r.svc.liveConfig(), "voice_call_disabled");
-    match(await r.svc.liveConfig({ allowDisabled: true }), { apiKey: KEY });
+    match(await r.svc.liveConfig({ allowDisabled: true }), { apiKey: KEY, autoAttachFrame: false });
 
     const vx = { ...CALL, provider: "vertex" as const, modelId: "gemini-3.8-live", voice: "Kore", apiKey: "" };
     await rejC(r.cfg(2, { call: vx }), "voice_credential_required");
     eq((await r.snap()).call.provider, "openai");
-    match(await r.cfg(2, { call: { ...vx, enabled: false } }), { call: { provider: "vertex", hasCredential: false, status: "unverified" }, tts: { hasCredential: true } });
+    match(await r.cfg(2, { call: { ...vx, enabled: false } }), { call: { provider: "vertex", hasCredential: false, status: "unverified", autoAttachFrame: false }, tts: { hasCredential: true } });
     is((await r.creds.list()).length, 2);
     await rejC(r.svc.liveConfig({ allowDisabled: true }), "voice_credential_required");
 

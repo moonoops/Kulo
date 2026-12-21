@@ -678,7 +678,7 @@ export function checkDispatchAdmission(i: {
   const exId = i.state && Object.hasOwn(i.state.commandIndex, p.commandId) ? i.state.commandIndex[p.commandId] : undefined;
   const prior = exId ? i.state?.tickets[exId] : undefined;
   if (!prior) {
-    if (i.paused) throw new Error("新任务派发当前已暂停，请先在「设置 -> 并发与运行」中恢复处理。");
+    if (i.paused) throw new Error("新任务派发当前已暂停，请先在「角色与运行 -> 运行设置」中恢复处理。");
     if (!nonEmpty(p.commandId) || BAD_KEYS.has(p.commandId)) failProject(400, "invalid_command_id", "派单标识无效。");
     return undefined;
   }

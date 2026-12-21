@@ -9,6 +9,9 @@ import { buildThreePlaneTurnPrompt } from "./main-brain-turn-context.js";
 import {
   detectPiStoredAuth, diagnosePiFailure, isValidPiSessionId, preparePiRunDir,
 } from "./pi-isolation.js";
+import {
+  createPiNativeMediaPatchSession, hasPiNativeRpcMediaSupport,
+} from "./pi-native-media-patch.js";
 
 const { arr, asObj, asStr, defined, trim } = R;
 
@@ -144,6 +147,7 @@ function buildPiLaunchArgs(opts: {
   modelRef?: PiModelRef;
   thinkingLevel?: string;
   extraArgs?: readonly string[];
+  extraExtensionPaths?: readonly string[];
 }): string[] {
   const args: string[] = ["--mode", "rpc", "--offline", "--agent-dir", opts.agentDir];
   if (opts.probe) {
@@ -165,6 +169,7 @@ function buildPiLaunchArgs(opts: {
       "--no-builtin-tools",
       "--no-extensions",
       ...(opts.hasMcp ? ["-e", "builtin:mcp"] : []),
+      ...(opts.extraExtensionPaths ?? []).flatMap((p) => ["-e", p]),
       "--no-skills",
       "--no-prompt-templates",
       "--no-themes",
@@ -182,6 +187,7 @@ function buildPiLaunchArgs(opts: {
     args.push(
       "--no-extensions",
       ...(opts.hasMcp ? ["-e", "builtin:mcp"] : []),
+      ...(opts.extraExtensionPaths ?? []).flatMap((p) => ["-e", p]),
       "--no-prompt-templates",
       "--no-themes",
     );
@@ -317,6 +323,17 @@ export async function connectPi(
     } catch { /* best-effort catalog refresh; fall back to cached or bundled models */ }
   }
 
+  // Optional isolated patch module for native audio/video on supported Pi models (no-op for other models).
+  const mediaPatch = !probe
+    ? createPiNativeMediaPatchSession({
+        agentDir: runDir.agentDir,
+        modelId: ctx.modelId,
+        inputsDir: ctx.inputsDir,
+        overlapsProtected: ctx.overlapsProtected,
+        onSkip: (r) => ctx.event("state", r),
+      })
+    : undefined;
+
   const args = buildPiLaunchArgs({
     probe,
     noLocalClient: Boolean(ctx.noLocalClient),
@@ -329,6 +346,7 @@ export async function connectPi(
     modelRef: requestedModel,
     thinkingLevel: requestedThinking,
     extraArgs: ctx.extraArgs,
+    extraExtensionPaths: mediaPatch ? [mediaPatch.extensionPath] : undefined,
   });
 
   const pending = new Map<string, PendingRpc>();
@@ -555,7 +573,8 @@ export async function connectPi(
         ? resolveDriverImages({ ...ctx, attachments }, 4 * 1024 * 1024, 12 * 1024 * 1024, true)
         : [];
       const images = imgs.filter((i) => i.base64).map((i) => ({ type: "image", data: i.base64!, mimeType: i.mimeType }));
-      if (images.length > 0) ctx.observe?.({ sentImages: true });
+      const patchedMedia = mediaPatch?.registerTurnMedia(promptText, attachments) ?? [];
+      if (images.length > 0 || patchedMedia.length > 0) ctx.observe?.({ sentImages: true });
       try {
         await sendCommand({
           type: "steer",
@@ -589,6 +608,7 @@ export async function connectPi(
       cwd: ctx.cwd,
       env: {
         ...(ctx.warmEnv ?? {}),
+        ...(mediaPatch?.env ?? {}),
         PI_CODING_AGENT_DIR: runDir.agentDir,
         PI_OFFLINE: "1",
         PI_SKIP_VERSION_CHECK: "1",
@@ -636,6 +656,7 @@ export async function connectPi(
 
     const stateRes = await sendCommand({ type: "get_state" }, 15_000);
     const state = asObj(stateRes.data);
+    if (mediaPatch && hasPiNativeRpcMediaSupport(state)) mediaPatch.disable();
     const activeModel = asObj(state.model);
     if (typeof activeModel.contextWindow === "number" && activeModel.contextWindow > 0) {
       st.contextWindow = activeModel.contextWindow;
@@ -691,6 +712,9 @@ export async function connectPi(
     const effectivePrompt = ctx.threePlaneTurn
       ? buildThreePlaneTurnPrompt({ ...ctx.threePlaneTurn, nativeSystemDelivered: true })
       : ctx.prompt;
+
+    const patchedMedia = mediaPatch?.registerTurnMedia(effectivePrompt, ctx.attachments) ?? [];
+    if (patchedMedia.length > 0) ctx.observe?.({ sentImages: true });
 
     await sendCommand(
       {

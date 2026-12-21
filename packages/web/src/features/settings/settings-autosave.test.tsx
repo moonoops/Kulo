@@ -6,23 +6,30 @@ import { eq, fakeKeyEvent, makeSettings, makeTicket, makeTopic, mo } from "../..
 import * as rh from "../../../test/helpers/react-harness";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { AppModal, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
-import { KuloApiError, kuloRest } from "../../kulo-api";
+import { KuloApiError, kuloRest, providerCatalog } from "../../kulo-api";
+import { AgentPresetFields } from "./agent-preset-fields";
 import { ConcurrencyModule, ExecutorSettingConflict, ExecutorSettingWriter, executorSettingValue } from "./concurrency-module";
 import { IdentityModule } from "./identity-module";
+import { HelpTip } from "./model-selection-fields";
 import { usePersonalityControls } from "./personality-controls";
 import { recentWorkUpdateKey } from "./recent-work-updates";
 import { SearchModule, SearchPlanFields, searchPlanDraft, searchPlanDraftDirty } from "./search-module";
 import { SettingsNumberField } from "./settings-layout";
 import { SkillSettingsFields, SkillsModule, skillDraftDirty } from "./skills-module";
+import { WorkersModule } from "./workers-module";
 
 void isValidElement;
-const state = vi.hoisted(() => ({ pending: false }));
+const state = vi.hoisted(() => ({ pending: false, lang: "zh" as "zh" | "en" }));
 const { deferred, resetReactHarness } = rh;
 vi.mock("react", async (orig) => {
   const { mockReactModule } = await import("../../../test/helpers/react-harness");
   return mockReactModule(await orig<typeof import("react")>());
 });
-vi.mock("../../kulo-i18n", async (orig) => (await import("../../../test/helpers/fixtures")).mockI18nModule(await orig()));
+vi.mock("../../kulo-i18n", async (orig) => {
+  const actual = await orig<typeof import("../../kulo-i18n")>();
+  const t = (zh: string, en: string) => (state.lang === "en" ? en : zh);
+  return { ...actual, translate: t, useI18n: () => ({ t, language: state.lang === "en" ? "en" : "zh-CN", locale: state.lang }) };
+});
 vi.mock("./settings-save-activity", () => ({
   useSettingsPending: (p: boolean) => { state.pending = p; },
 }));
@@ -34,6 +41,7 @@ vi.mock("react-aria-components", async (orig) => ({
 beforeEach(() => {
   rh.resetReactHarness();
   state.pending = false;
+  state.lang = "zh";
   vi.restoreAllMocks();
   vi.stubGlobal("requestAnimationFrame", () => 0);
 });
@@ -61,6 +69,7 @@ describe("ExecutorSettingWriter and ConcurrencyModule autosave", () => {
         num: rh.findElements<ComponentProps<typeof SettingsNumberField>>(tree, SettingsNumberField),
         sw: rh.findElements<ComponentProps<typeof SwitchRow>>(tree, SwitchRow),
         trust: selects[0]!,
+        trustTip: rh.findElements<ComponentProps<typeof HelpTip>>(selects[0]!.props.labelAction, HelpTip)[0]!,
         sel: selects[1]!,
         selCount: selects.length,
         confirm: rh.findElements<ComponentProps<typeof ConfirmDialog>>(tree, ConfirmDialog)[0]!,
@@ -122,8 +131,8 @@ describe("ExecutorSettingWriter and ConcurrencyModule autosave", () => {
 
     const legacy = { maxConcurrentWorkers: 3, paused: false } as P.ExecutorSlotsConfig;
     for (const [k, v] of [
-      ["maxSubagentsPerTicket", 4], ["watchdogMinutes", 5], ["completedTaskDisplayHours", 3],
-      ["autoArchiveEnabled", true], ["autoArchiveDays", 7],
+      ["watchdogMinutes", 5], ["completedTaskDisplayHours", 3],
+      ["autoArchiveEnabled", true], ["autoArchiveDays", 7], ["executionTrustMode", "sandboxed"],
     ] as const) expect(executorSettingValue(legacy, k)).toBe(v);
     expect(executorSettingValue({ ...baseVal, completedTaskDisplayHours: null }, "completedTaskDisplayHours")).toBeNull();
   });
@@ -131,8 +140,19 @@ describe("ExecutorSettingWriter and ConcurrencyModule autosave", () => {
   it("isolates drafts, commits selects, handles failures/409s, confirms trust escalation", async () => {
     const save = vi.spyOn(kuloRest, "saveSettingsBlock").mockImplementation(okSave);
     const { ui, onDirty, waitUpd } = page();
+    eq(ui().num.map((n) => n.props.label), ["并发智能体上限", "超时检查", "未活动超过"]);
+    eq([ui().trustTip.props.label, ui().trustTip.props.text], [
+      "执行权限说明",
+      "隔离沙箱在暂存副本中执行并隔离敏感凭据与受保护路径；本机信任直接在原目录读写并使用本地工具与钥匙串。",
+    ]);
+    state.lang = "en";
+    eq([ui().trustTip.props.label, ui().trustTip.props.text], [
+      "About execution permissions",
+      "Sandboxed runs in a staged copy and isolates sensitive credentials and protected paths; Trusted host edits in place with local CLIs and keychain.",
+    ]);
+    state.lang = "zh";
     ui().num[0]!.props.onChange(6);
-    ui().num[2]!.props.onChange(12);
+    ui().num[1]!.props.onChange(12);
     ui();
     expect(save).not.toHaveBeenCalled();
     expect(onDirty).toHaveBeenLastCalledWith(true);
@@ -141,7 +161,7 @@ describe("ExecutorSettingWriter and ConcurrencyModule autosave", () => {
     await waitUpd();
     eq(save.mock.calls[0], ["executor", 1, { ...baseVal, paused: true }]);
     await ui().num[0]!.props.onCommit(6);
-    await ui().num[2]!.props.onCommit(12);
+    await ui().num[1]!.props.onCommit(12);
     ui();
     expect(onDirty).toHaveBeenLastCalledWith(false);
 
@@ -198,6 +218,41 @@ describe("ExecutorSettingWriter and ConcurrencyModule autosave", () => {
     p3.ui().trust.props.onChange("sandboxed");
     await p3.waitUpd(2);
     eq(save.mock.calls.at(-1), ["executor", 2, { ...baseVal, executionTrustMode: "sandboxed" }]);
+  });
+
+  it("keeps persisted role allowSubagents clean on load and preserves it across saves", async () => {
+    vi.spyOn(providerCatalog, "configure").mockResolvedValue(undefined as never);
+    const role: P.RolePreset = {
+      id: "coder", label: "开发者", whenToUse: "编码", prompt: "实现功能",
+      enabled: true, readOnly: false, allowSubagents: true, thinkingLevel: "auto",
+      externalClientId: "codex:local", external: { kind: "codex", envId: "local", verifiedAt: 1 },
+    };
+    const initial = makeSettings({
+      globalRevision: 1,
+      externalClients: { "codex:local": { id: "codex:local", kind: "codex", envId: "local", verifiedAt: 1, models: [], updatedAt: 1 } },
+      blocks: { roles: { revision: 3, value: { coder: role } } },
+    });
+    const onDirty = vi.fn();
+    const onUpdated = vi.fn();
+    const renderWorkers = () => rh.renderWithHooks(() =>
+      WorkersModule({ settings: initial, onSettingsUpdated: onUpdated, onDirtyChange: onDirty }));
+
+    const tree0 = renderWorkers();
+    expect(onDirty).toHaveBeenLastCalledWith(false);
+
+    const fields = rh.findElements<ComponentProps<typeof AgentPresetFields>>(tree0, AgentPresetFields)[0]!;
+    fields.props.onChange({ ...fields.props.value, label: "高级开发者" });
+    const tree1 = renderWorkers();
+    expect(onDirty).toHaveBeenLastCalledWith(true);
+
+    const save = vi.spyOn(kuloRest, "saveSettingsBlock").mockImplementation(async (_k, rev, val) => ({
+      settings: makeSettings({ globalRevision: 2, blocks: { roles: { revision: rev + 1, value: val as Record<string, P.RolePreset> } } }),
+      summary: "saved",
+    }));
+    const form = rh.findElements<ComponentProps<"form">>(tree1, "form").find((f) => f.props["aria-label"] === "智能体配置")!;
+    form.props.onSubmit?.({ preventDefault() {} } as never);
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+    eq(save.mock.calls[0], ["roles", 3, { coder: { ...role, label: "高级开发者", allowSubagents: true } }]);
   });
 });
 

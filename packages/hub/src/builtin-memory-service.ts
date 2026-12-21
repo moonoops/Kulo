@@ -20,7 +20,7 @@ import {
 } from "./builtin-memory-entries.js";
 import { createBuiltinMemoryRecallExtension } from "./builtin-memory-recall.js";
 import {
-  BuiltinMemoryStore, BuiltinMemoryStoreError,
+  BuiltinMemoryStore, BuiltinMemoryStoreError, isChitchatRecallQuery,
   type BuiltinMemoryRecallHit, type BuiltinMemoryRetainInput,
 } from "./builtin-memory-store.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
@@ -35,7 +35,7 @@ import { RAW_RAG_EMBED_RECALL_MS } from "./auto-recall-budget.js";
 import { AuthorizedHistory } from "./authorized-history.js";
 import { updateHistoryBoundary } from "./authorized-history-access.js";
 import { clearNativeBindings } from "./native-memory-scope.js";
-import { recallDefaults } from "./memory-preferences.js";
+import { preferenceMarkdown, recallDefaults } from "./memory-preferences.js";
 import { purgePreferences } from "./memory-preferences-state.js";
 import type { ResolvedRawRagProviderModel } from "./rawrag-client.js";
 import type { LocalRawRagRuntime } from "./rawrag-local-runtime.js";
@@ -53,6 +53,35 @@ export { buildMemoryContextReplace, findTrailingUserContribution } from "./built
 
 const BG = BACKGROUND_CONTEXT;
 const CFG = { scanMs: 180_000, quietMs: 300_000, minChars: 200, maxDeliveries: 512 };
+const GENERIC_VOICE_RECALL_RE = /^(?:user preferred name,?\s*background,?\s*durable preferences,?\s*(?:and\s+)?working context|你好|您好|哈喽|嗨|喂+|在吗|在不在|能听到(?:我说话)?吗|听得到吗|听得见吗|测试|hello|hi|hey|yo|testing|mic check)[.!?,。！？，、~～\s]*$/i;
+const isColdVoiceRecallQuery = (raw: string): boolean => {
+  const lines = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  return !lines.length || lines.every((line) => isChitchatRecallQuery(line) || GENERIC_VOICE_RECALL_RE.test(line));
+};
+function selectColdVoiceHits(hits: readonly BuiltinMemoryRecallHit[], limit: number): BuiltinMemoryRecallHit[] {
+  if (hits.length <= limit) return [...hits];
+  const isDurable = (h: BuiltinMemoryRecallHit) => h.durability === "permanent" || h.category === "decision" || h.category === "commitment";
+  const picked: BuiltinMemoryRecallHit[] = [], seen = new Set<string>(), durableCap = Math.ceil(limit / 2);
+  for (const h of hits) if (picked.length < durableCap && isDurable(h)) { picked.push(h); seen.add(h.id); }
+  for (const h of hits) if (picked.length < limit && !seen.has(h.id)) { picked.push(h); seen.add(h.id); }
+  return picked;
+}
+function mergeColdVoicePrivateHits(defaults: readonly BuiltinMemoryRecallHit[], recent: readonly BuiltinMemoryRecallHit[], limit: number): BuiltinMemoryRecallHit[] {
+  const out: BuiltinMemoryRecallHit[] = [], seen = new Set<string>();
+  const add = (items: readonly BuiltinMemoryRecallHit[], cap: number) => {
+    for (const h of items) {
+      if (out.length >= cap) break;
+      const key = h.content.replace(/\s+/g, " ").trim().toLocaleLowerCase("en-US");
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(h);
+    }
+  };
+  add(defaults, Math.min(3, limit));
+  add(selectColdVoiceHits(recent, limit), limit);
+  if (out.length < limit) add(defaults, limit);
+  return out;
+}
 
 const topicStateResolver = (
   topics: Readonly<Record<string, { deletedAt?: number; projectId?: string | null }>> = {},
@@ -651,15 +680,66 @@ export class BuiltinMemoryService {
     !this.isSharedEffectiveActive() || !ticket.projectId
       ? Promise.resolve([])
       : this.store.recall(query, { callerRole: "worker", bank: "shared", projectId: ticket.projectId, scopeFilter: "project", limit, now: this.#now() });
+  async #recallVoiceDefaults(
+    input: { conversationId: number; projectId?: string; query: string },
+    epoch: number,
+    cold: boolean,
+    ctx: Context,
+  ): Promise<BuiltinMemoryRecallHit[]> {
+    const access = { harness: this.#h(), memory: this, redact: this.#d.redact };
+    const matched = !cold && input.query.trim()
+      ? await recallDefaults(access, String(input.conversationId), input.projectId, input.query).catch(() => [])
+      : [];
+    if (!this.isEffectiveActive() || epoch !== this.#doc.clearTargetEpoch) return [];
+    if (matched.length) return matched;
+    const md = await preferenceMarkdown(access, { conversationId: input.conversationId, projectId: input.projectId }, cold ? "" : input.query)
+      .catch(() => undefined);
+    if (!md || !this.isEffectiveActive() || epoch !== this.#doc.clearTargetEpoch) return [];
+    const mask = privateRecallMask(await this.#h().snapshot(PersonalityDoc, ctx), input.projectId);
+    return md.split("\n").flatMap((line, idx): BuiltinMemoryRecallHit[] => {
+      if (!line.startsWith("- ")) return [];
+      const content = line.slice(2).replace(/\s*\(preference_id=[^)]+\)\s*$/, "").trim();
+      if (!content || mask?.(content, input.projectId)) return [];
+      return [{
+        id: `pref:${idx}`, mergedIds: [], sourceCount: 1, bank: "private",
+        scopeKind: input.projectId ? "project" : "global", ...(input.projectId ? { projectId: input.projectId } : {}),
+        category: "decision", durability: "permanent", evidenceLevel: "user_decision",
+        content, score: 1, exactHit: false, createdAt: 0, updatedAt: 0,
+      }];
+    });
+  }
   async recallForVoice(input: { conversationId: number; projectId?: string; query: string }, ctx: Context = BG): Promise<{ privateText: string; sharedText: string }> {
     if (!this.isEffectiveActive()) return { privateText: "", sharedText: "" };
-    const run = (bank: MemoryBank, extra: { conversationId?: number; scopeFilter?: BuiltinMemoryScopeKind; limit: number }) =>
-      this.#recallScoped(input.query, { callerRole: "router", bank, projectId: input.projectId, ...extra }, ctx);
-    const fmt = (hits: readonly BuiltinMemoryRecallHit[]) =>
-      hits.map((h) => `- [${new Date(h.updatedAt || h.createdAt).toISOString().slice(0, 10)}] ${this.#d.redact(h.content)}`).join("\n");
+    const epoch = this.#doc.clearTargetEpoch, rawQuery = input.query?.trim() ?? "";
+    const cold = isColdVoiceRecallQuery(rawQuery);
+    const topicId = await this.#topicIdFor(input.conversationId, ctx);
+    const privScope: BuiltinMemoryScopeKind | undefined = !input.projectId && !topicId ? "global" : undefined;
+    const run = (bank: MemoryBank, query: string, extra: { conversationId?: number; scopeFilter?: BuiltinMemoryScopeKind; limit: number; afterMs?: number }) =>
+      this.#recallScoped(query, { callerRole: "router", bank, projectId: input.projectId, ...extra }, ctx);
+    const fmt = (hits: readonly BuiltinMemoryRecallHit[]) => hits.map((h) => {
+      const clean = this.#d.redact(redactSecrets(redactSensitiveText(h.content))), ts = h.updatedAt || h.createdAt;
+      return ts > 0 ? `- [${new Date(ts).toISOString().slice(0, 10)}] ${clean}` : `- [preference] ${clean}`;
+    }).join("\n");
+
+    let privateHits = cold ? [] : await run("private", rawQuery, { conversationId: input.conversationId, scopeFilter: privScope, limit: 6 });
+    if (!privateHits.length && this.isEffectiveActive() && epoch === this.#doc.clearTargetEpoch) {
+      const [defaults, recent] = await Promise.all([
+        this.#recallVoiceDefaults({ conversationId: input.conversationId, projectId: input.projectId, query: rawQuery }, epoch, cold, ctx),
+        run("private", "", { conversationId: input.conversationId, scopeFilter: privScope, limit: 16, afterMs: 0 }),
+      ]);
+      privateHits = mergeColdVoicePrivateHits(defaults, recent, 6);
+    }
+    let sharedHits: BuiltinMemoryRecallHit[] = [];
+    if (input.projectId && this.isSharedEffectiveActive() && epoch === this.#doc.clearTargetEpoch) {
+      sharedHits = cold ? [] : await run("shared", rawQuery, { scopeFilter: "project", limit: 4 });
+      if (!sharedHits.length && this.isSharedEffectiveActive() && epoch === this.#doc.clearTargetEpoch) {
+        sharedHits = selectColdVoiceHits(await run("shared", "", { scopeFilter: "project", limit: 12, afterMs: 0 }), 4);
+      }
+    }
+    if (!this.isEffectiveActive() || epoch !== this.#doc.clearTargetEpoch) return { privateText: "", sharedText: "" };
     return {
-      privateText: fmt(await run("private", { conversationId: input.conversationId, limit: 6 })),
-      sharedText: input.projectId && this.isSharedEffectiveActive() ? fmt(await run("shared", { scopeFilter: "project", limit: 4 })) : "",
+      privateText: fmt(privateHits),
+      sharedText: input.projectId && this.isSharedEffectiveActive() ? fmt(sharedHits) : "",
     };
   }
   forgetPrivateTerm = (term: string, ctx: Context = BG, projectId?: string | null): Promise<{ removedRecords: number }> =>

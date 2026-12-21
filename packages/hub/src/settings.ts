@@ -440,7 +440,7 @@ export function toPublicSettingsView(doc: Readonly<KuloDurableSettings>, defIdDi
     externalClients: doc.externalClients && Object.keys(doc.externalClients).length
       ? Object.fromEntries(Object.entries(PC.clonePlain(doc.externalClients)).map(([id, c]) => [id, withoutAccountRef(c)])) : undefined,
     blocks: {
-      presentation: { revision: doc.revisions.presentation, value: { ...doc.presentation } },
+      presentation: { revision: doc.revisions.presentation, value: PC.clonePlain(doc.presentation) },
       executor: { revision: doc.revisions.executor, value: normalizeExecutorConfig(doc.executor) },
       roles: { revision: doc.revisions.roles, value: PC.clonePlain(doc.roles) },
       model: { revision: doc.revisions.model, value: PC.clonePlain(pubModel), hasApiKey: Boolean(modelKey || process.env.KULO_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim()) },
@@ -524,12 +524,80 @@ export function applySettingsBlockUpdate(
     if (!agentName || agentName.length > 80 || !workbenchName || workbenchName.length > 120) {
       err("显示名称不能为空且长度需在限制范围内。");
     }
+    const parseAvatarValue = (raw: unknown, label: string): string | undefined => {
+      if (raw === undefined || raw === null || raw === "") return undefined;
+      if (typeof raw !== "string") err(`${label}配置无效。`);
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      if (P.KULO_AVATAR_PRESET_RE.test(trimmed) || P.KULO_AVATAR_UPLOAD_RE.test(trimmed)) return trimmed;
+      err(`${label}标识无效，请选择内置形象或上传图片。`);
+    };
+    const parseCustomAvatarList = (raw: unknown, label: string): string[] | undefined => {
+      if (raw === undefined || raw === null) return undefined;
+      if (!Array.isArray(raw)) err(`${label}列表格式无效。`);
+      const seen = new Set<string>();
+      const list: string[] = [];
+      for (const item of raw) {
+        if (typeof item !== "string") err(`${label}地址无效。`);
+        const trimmed = item.trim();
+        if (!P.isKuloUploadedAvatarUrl(trimmed)) err(`${label}必须是已上传的图片地址。`);
+        if (seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        list.push(trimmed);
+      }
+      if (list.length > P.MAX_KULO_CUSTOM_AVATARS) err(`${label}最多保留 ${P.MAX_KULO_CUSTOM_AVATARS} 个。`);
+      return list.length ? list : undefined;
+    };
+    const hasAvatar = Object.hasOwn(val, "avatar");
+    const avatar = hasAvatar ? parseAvatarValue(val.avatar, "头像") : doc.presentation.avatar;
+    const hasCustomAvatars = Object.hasOwn(val, "customAvatars");
+    let customAvatars = hasCustomAvatars ? parseCustomAvatarList(val.customAvatars, "自定义头像") : doc.presentation.customAvatars;
+    if (avatar && P.isKuloUploadedAvatarUrl(avatar) && !(customAvatars ?? []).includes(avatar) && !hasCustomAvatars) {
+      customAvatars = [avatar, ...(customAvatars ?? [])].slice(0, P.MAX_KULO_CUSTOM_AVATARS);
+    }
+    const hasUserName = Object.hasOwn(val, "userName");
+    let userName = doc.presentation.userName;
+    if (hasUserName) {
+      if (val.userName === undefined || val.userName === null || val.userName === "") userName = undefined;
+      else if (typeof val.userName !== "string") err("用户称呼格式无效。");
+      else {
+        const trimmed = val.userName.trim();
+        if (!trimmed) userName = undefined;
+        else if (trimmed.length > 80 || /[\r\n\0]/.test(trimmed)) err("用户称呼不能超过 80 个字符且不能包含换行。");
+        else userName = trimmed;
+      }
+    }
+    const hasUserAvatar = Object.hasOwn(val, "userAvatar");
+    const userAvatar = hasUserAvatar ? parseAvatarValue(val.userAvatar, "用户头像") : doc.presentation.userAvatar;
+    const hasUserCustomAvatars = Object.hasOwn(val, "userCustomAvatars");
+    let userCustomAvatars = hasUserCustomAvatars
+      ? parseCustomAvatarList(val.userCustomAvatars, "自定义用户头像")
+      : doc.presentation.userCustomAvatars;
+    if (userAvatar && P.isKuloUploadedAvatarUrl(userAvatar) && !(userCustomAvatars ?? []).includes(userAvatar) && !hasUserCustomAvatars) {
+      userCustomAvatars = [userAvatar, ...(userCustomAvatars ?? [])].slice(0, P.MAX_KULO_CUSTOM_AVATARS);
+    }
     const prevName = doc.presentation.agentName;
     const prevLang = doc.presentation.language;
-    doc.presentation = compact({ agentName, workbenchName, language });
+    const prevWorkbench = doc.presentation.workbenchName;
+    const prevUserName = doc.presentation.userName;
+    const avatarChanged = avatar !== doc.presentation.avatar
+      || JSON.stringify(customAvatars ?? []) !== JSON.stringify(doc.presentation.customAvatars ?? []);
+    const userAvatarChanged = userAvatar !== doc.presentation.userAvatar
+      || JSON.stringify(userCustomAvatars ?? []) !== JSON.stringify(doc.presentation.userCustomAvatars ?? []);
+    const userNameChanged = userName !== prevUserName;
+    doc.presentation = compact({
+      agentName, workbenchName, language, avatar, customAvatars, userName, userAvatar, userCustomAvatars,
+    });
+    const baseSame = agentName === prevName && workbenchName === prevWorkbench && language === prevLang;
     summary = hasLang && language !== prevLang && agentName === prevName
       ? `更新界面语言为「${language === "en" ? "English" : "中文"}」`
-      : `更新智能体名称为「${agentName}」`;
+      : baseSame && userNameChanged && !avatarChanged
+        ? (userName ? `更新用户称呼为「${userName}」` : "清除用户称呼")
+        : baseSame && userAvatarChanged && !avatarChanged
+          ? "更新我的头像"
+          : avatarChanged && baseSame
+            ? "更新 Kulo 形象"
+            : `更新智能体名称为「${agentName}」`;
   } else if (block === "executor") {
     const res = applyExecutorBlockUpdate(doc.executor, val);
     doc.executor = res.next;

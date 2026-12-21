@@ -45,7 +45,7 @@ import { useCapabilitiesWorkspace } from "./use-capabilities-workspace";
 import {
   VoiceModule, VoiceSettingsFields, acceptVoiceSettings,
   createVoiceSettingsEditor, discardVoiceSettingsScope,
-  selectCallModelOption, selectTtsModelOption, voiceAsrSourceInput,
+  selectCallModelOption, selectTtsModelOption, voiceAsrSourceInput, voiceCallAutoAttachInput,
   voiceFormDirty, voiceSettingsDraft, voiceSettingsInput,
   voiceToggleInput, voiceTtsStatusLabel,
 } from "./voice-module";
@@ -456,6 +456,7 @@ describe("voice configuration UI and save policy", () => {
       expect(a).toContain("button--ghost");
       ord(a, "<button", 'role="switch"');
     }
+    expect(html).toContain("视频任务自动附带画面");
     vi.spyOn(voiceCtx, "useVoiceWorkspace").mockReturnValue({ snapshot, clientId: "voice-settings", call: { active: false } } as unknown as voiceCtx.VoiceWorkspace);
     has(ssr(<VoiceModule connected />).match(/<section\b[^>]*>([\s\S]*?)<\/section>/)?.[1] ?? "", ["本地可用"], ["<button"]);
   });
@@ -517,6 +518,10 @@ describe("voice configuration UI and save policy", () => {
       tts: { enabled: false, provider: "gemini", providerId: "api-google", modelId: "gemini-3.8-flash-tts", voice: "Puck", speed: "normal" },
     });
     expect(JSON.stringify(voiceSettingsInput(ed.draft, baseSnap, "call"))).not.toMatch(/apiKey|hasCredential|status/);
+    eq(voiceCallAutoAttachInput(baseSnap, false), {
+      expectedRevision: 4,
+      call: { enabled: false, provider: "vertex", providerId: "api-vertex", modelId: "gemini-3.8-live", voice: "Aoede", autoAttachFrame: false },
+    });
     eq(voiceAsrSourceInput(baseSnap), { expectedRevision: 4, asr: { enabled: false, source: "local", providerId: "", modelId: "" } });
     eq(voiceAsrSourceInput(baseSnap, { providerId: "api-openai", modelId: "gpt-4o-transcribe" }).asr?.source, "provider");
     eq(selectTtsModelOption(createVoiceSettingsEditor(baseSnap).draft.tts, { providerId: "api-fish", modelId: "s3", protocolAdapter: "fish-tts", preset: "fish-audio", voices: ["default"] }).provider, "fish-audio");

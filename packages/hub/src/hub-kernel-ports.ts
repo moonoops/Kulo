@@ -60,6 +60,7 @@ export class LiveSettingsStore {
   getMaxConcurrentWorkers() { return this.#s?.executor.maxConcurrentWorkers ?? this.c.maxConcurrentWorkers; }
   getMaxSubagentsPerTicket() { return this.#s?.executor.maxSubagentsPerTicket ?? this.c.maxSubagentsPerTicket; }
   getAgentName() { return this.#s?.presentation.agentName ?? this.c.presentation.agentName; }
+  getUserName() { return this.#s?.presentation.userName ?? this.c.presentation.userName; }
   getLanguage() { return this.#s?.presentation.language ?? this.c.presentation.language; }
   getExternalClients() { return this.#s?.externalClients ?? {}; }
   getProtectedSettingsPaths() { return [this.#s?.identity.directory].filter((v): v is string => !!v); }

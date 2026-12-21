@@ -310,7 +310,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     expect(lwRunReq.enabledMcpTools).toContain("kulo_web");
   });
 
-  it("enforces self-ref, bilingual roles, recent-work, V1-V5 migration", () => {
+  it("enforces self-ref, bilingual roles, recent-work, V1-V5 migration", async () => {
     const main = buildPhilosophyPrompt("Kulo", "zh-CN");
     const mainEn = buildPhilosophyPrompt("Kulo", "en");
     const renamed = buildPhilosophyPrompt("小墨", "zh-CN");
@@ -328,6 +328,18 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     has(buildSettingsAssistantPrompt({ promptContext: "activeModule=models", module: "models" }), [
       "kulo_assistant_read", "kulo_assistant_configure", "kulo_settings_read(section='models')",
     ]);
+    const sWorkers = buildSettingsAssistantPrompt({ promptContext: "activeModule=workers", module: "workers" });
+    has(sWorkers, ["Third-Party Agents", "single-layer star"]);
+    lacks(sWorkers, ["run on the built-in engine"]);
+    const roleSec = orchSecs(useTempDir("kulo-roles-cap-"), {
+      getRoles: () => ({
+        coder: { ...defaultRolePresets("en").coder!, allowSubagents: true, external: { kind: "codex", envId: "local", verifiedAt: 1 } },
+        checker: { ...defaultRolePresets("en").checker!, allowSubagents: true, readOnly: true, external: { kind: "codex", envId: "local", verifiedAt: 1 } },
+      }),
+    }).find((s) => s.key === "kulo_roles")!;
+    const renderedRoles = String(await roleSec.render({ conversationId: Number(ROOT_CONVERSATION_ID), read: { snapshot: async () => undefined } } as never, ctx));
+    has(renderedRoles, ["read-write", "read-only"]);
+    lacks(renderedRoles, ["· subagents", "· read-only subagents"]);
     has(TPL_ZH["identity-agreement.md"], ["统一身份表述"]);
     has(TPL_EN["identity-agreement.md"], ["Unified self-reference"]);
 

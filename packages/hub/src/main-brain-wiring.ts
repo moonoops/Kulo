@@ -4,7 +4,10 @@ import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
-import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
+import {
+  normalizePiVideoMimeType, PI_NATIVE_MEDIA_MAX_FILE_BYTES, PI_NATIVE_MEDIA_MAX_TOTAL_BYTES,
+  type EnvManager, type MainBrainEffectiveCapabilityHints, type MainBrainToolHandler,
+} from "@kulo/env";
 import {
   AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, isExactModelId, normalizeExternalAudioMimeType, redactSensitiveText,
   type AgentCapabilityHints, type AgentTaskKind, type DispatchTargetScope, type ExternalAgentInputAttachment,
@@ -421,14 +424,15 @@ async function* singleChunk(buf: Buffer) {
 async function materializeImages(
   envMgr: EnvManager, uploads: Pick<KuloUploadStore, "getUpload">,
   envId: string, convId: number, attIds: readonly string[], epoch: number,
-  assertActive: () => Promise<void> = async () => {}, caps?: AgentCapabilityHints,
+  assertActive: () => Promise<void> = async () => {}, caps?: MainBrainEffectiveCapabilityHints,
 ): Promise<ExternalAgentInputAttachment[]> {
   const allowImg = caps?.imageInput !== false;
   const allowAud = caps?.audioInput === true;
+  const allowVid = caps?.videoInput === true;
   const { eligibleIds: imgIds } = allowImg && attIds.length ? selectMainBrainInlineImageIds(uploads, attIds) : { eligibleIds: [] };
   const { eligibleIds: audIds } = allowAud && attIds.length ? selectMainBrainInlineAudioIds(uploads, attIds) : { eligibleIds: [] };
   const videoIds: string[] = [];
-  if ((allowImg || allowAud) && attIds.length) {
+  if ((allowImg || allowAud || allowVid) && attIds.length) {
     const seenV = new Set<string>();
     for (const id of attIds) {
       if (!id || seenV.has(id) || videoIds.length >= 2) continue;
@@ -446,10 +450,10 @@ async function materializeImages(
   try { getOrThrow(await env.createDir(inputsDir, { recursive: true }, BACKGROUND_CONTEXT)); } catch { return []; }
 
   const out: ExternalAgentInputAttachment[] = [];
-  const writeStreamed = async (id: string, targetName: string, kind: "image" | "audio", mimeOverride?: string) => {
+  const writeStreamed = async (id: string, targetName: string, kind: "image" | "audio" | "video", mimeOverride?: string): Promise<number> => {
     await assertActive();
     const loaded = uploads.getUpload(id);
-    if (!loaded || loaded.record.kind !== kind || loaded.record.internalOnly) return;
+    if (!loaded || loaded.record.kind !== kind || loaded.record.internalOnly) return 0;
     let h: fs.promises.FileHandle | undefined;
     try {
       h = await fs.promises.open(loaded.filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -465,7 +469,8 @@ async function materializeImages(
         chunks: readChunks(h, size), overwrite: true, assertActive, context: BACKGROUND_CONTEXT,
       });
       out.push({ id: loaded.record.id, name: loaded.record.name, mimeType: mimeOverride ?? loaded.record.mimeType, path: written.path, size, sha256: sha });
-    } catch (err) { if (err instanceof MainBrainScopeError) throw err; }
+      return size;
+    } catch (err) { if (err instanceof MainBrainScopeError) throw err; return 0; }
     finally { await h?.close().catch(() => {}); }
   };
   const writeBuf = async (id: string, name: string, targetName: string, mimeType: string, bytes: Buffer) => {
@@ -485,16 +490,30 @@ async function materializeImages(
     const loaded = uploads.getUpload(id);
     if (loaded) await writeStreamed(id, `e${ep}-${String(idx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`, "image");
   }
+  let mediaBytesUsed = 0;
   for (const [idx, id] of audIds.entries()) {
     const loaded = uploads.getUpload(id);
     const mime = loaded ? normalizeExternalAudioMimeType(loaded.record.mimeType) : undefined;
-    if (loaded && mime) await writeStreamed(id, `e${ep}-a${String(idx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`, "audio", mime);
+    if (loaded && mime && (!caps?.audioMimeTypes || caps.audioMimeTypes.has(mime))) {
+      if (allowVid && mediaBytesUsed + loaded.record.size > PI_NATIVE_MEDIA_MAX_TOTAL_BYTES) continue;
+      mediaBytesUsed += await writeStreamed(id, `e${ep}-a${String(idx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`, "audio", mime);
+    }
   }
   let remImgSlots = Math.max(0, 4 - imgIds.length);
   for (const [vIdx, vid] of videoIds.entries()) {
     await assertActive();
     const loaded = uploads.getUpload(vid);
     if (!loaded || loaded.record.internalOnly || loaded.record.kind !== "video") continue;
+    const rawVideoMime = allowVid ? normalizePiVideoMimeType(loaded.record.mimeType) : undefined;
+    if (rawVideoMime && (!caps?.videoMimeTypes || caps.videoMimeTypes.has(rawVideoMime))
+      && loaded.record.size <= PI_NATIVE_MEDIA_MAX_FILE_BYTES
+      && mediaBytesUsed + loaded.record.size <= PI_NATIVE_MEDIA_MAX_TOTAL_BYTES) {
+      const writtenSize = await writeStreamed(vid, `e${ep}-v${String(vIdx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`, "video", rawVideoMime);
+      if (writtenSize > 0) {
+        mediaBytesUsed += writtenSize;
+        continue;
+      }
+    }
     const cacheKey = loaded.record.sha256 || `${loaded.record.id}:${loaded.record.size}`;
     if (allowImg && remImgSlots > 0) {
       const extracted = await extractVideoFallbackFrames(loaded.filePath, {
@@ -510,11 +529,13 @@ async function materializeImages(
     }
     if (allowAud) {
       const track = await extractVideoAudioTrack(loaded.filePath, { cacheKey }).catch(() => undefined);
-      if (track) {
+      if (track && (!caps?.audioMimeTypes || caps.audioMimeTypes.has(track.mimeType))
+        && (!allowVid || mediaBytesUsed + track.bytes.byteLength <= PI_NATIVE_MEDIA_MAX_TOTAL_BYTES)) {
         await writeBuf(
           `${vid}:audio`, `${loaded.record.name}.mp3`,
           `e${ep}-v${vIdx + 1}-audio.mp3`, track.mimeType, track.bytes,
         );
+        mediaBytesUsed += track.bytes.byteLength;
       }
     }
   }

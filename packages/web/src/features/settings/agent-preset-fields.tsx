@@ -11,7 +11,6 @@ import { ROLE_EFFORT_OPTIONS, clampModelEffort, effortLabel, modelEffortOptions,
 import { externalClientFlags, externalClientStatusLabel, externalClientTargets, findExternalModel, roleExternalClientId, switchRoleEngine } from "./worker-role-settings";
 
 const DEFAULT_MODEL_KEY = "__default__";
-const ESCALATION_DISABLED_KEY = "__disabled__";
 const BUILTIN_ENGINE_KEY = "__builtin__";
 const CLIENT_DEFAULT_KEY = "__client_default__";
 const TIER_LABELS: Record<string, string> = {
@@ -24,18 +23,6 @@ function parseModelKey(key: string, groups: readonly ProviderModelGroup[]) {
   const provider = key.slice(0, sep).trim(), modelId = key.slice(sep + 2).trim();
   if (!provider || !modelId) return null;
   return { provider, modelId, model: groups.find((g) => g.providerId === provider)?.models.find((m) => m.id === modelId) };
-}
-
-export function applyEscalationModelChange(value: RolePreset, key: string, groups: readonly ProviderModelGroup[]): RolePreset {
-  if (!key || key === ESCALATION_DISABLED_KEY) {
-    const { escalationModel: _e, ...rest } = value;
-    return rest;
-  }
-  const parsed = parseModelKey(key, groups);
-  if (!parsed) return value;
-  const prev = value.escalationModel?.thinkingLevel;
-  const thinkingLevel = prev && prev !== "auto" && parsed.model ? clampModelEffort(prev, parsed.model) : prev;
-  return { ...value, escalationModel: { provider: parsed.provider, modelId: parsed.modelId, ...(thinkingLevel ? { thinkingLevel } : {}) } };
 }
 
 export function applyExternalModelChange(
@@ -132,7 +119,6 @@ export function AgentPresetFields({
   const providerId = value.provider?.trim() || (defaultModel ? selectedDefaultProvider(defaultModel) : "");
   const modelId = value.modelId?.trim() || "";
   const model = groups.find((g) => g.providerId === providerId)?.models.find((m) => m.id === (modelId || defaultModel?.defaultModel));
-  const escProv = value.escalationModel?.provider?.trim() || "", escModelId = value.escalationModel?.modelId?.trim() || "";
 
   const extModels = resolvedClient?.models ?? [], extKind = resolvedClient?.kind ?? value.external?.kind;
   const matchedExt = findExternalModel(extModels, modelId);
@@ -200,10 +186,7 @@ export function AgentPresetFields({
             onChange={(key) => onChange(switchRoleEngine(value, key === BUILTIN_ENGINE_KEY ? undefined : engineClients.find((i) => i.id === key)))}
           />
         )}
-        <div className="flex flex-col gap-1">
-          <SwitchRow layout="form" label={t("只读模式", "Read-only mode")} isSelected={Boolean(value.readOnly)} onChange={(readOnly) => patch({ readOnly })} />
-          <SwitchRow layout="form" label={t("允许跨智能体协作", "Allow cross-agent collaboration")} isSelected={Boolean(value.allowSubagents)} onChange={(allowSubagents) => patch({ allowSubagents })} />
-        </div>
+        <SwitchRow layout="form" label={t("只读模式", "Read-only mode")} isSelected={Boolean(value.readOnly)} onChange={(readOnly) => patch({ readOnly })} />
       </GroupSection>
 
       <GroupSection title={t("模型与思考", "Model and thinking")} disabled={isDisabled} divider>
@@ -248,11 +231,6 @@ export function AgentPresetFields({
             label={t("默认思考强度", "Default thinking effort")} variant="primary"
             value={value.thinkingLevel ?? "auto"} options={efforts} onChange={(thinkingLevel) => patch({ thinkingLevel })}
           />
-        )}
-        {!isExternal && (
-          <GroupedModelSelect label={t("遇卡升级模型", "Auto-escalate model")} value={escProv && escModelId ? `${escProv}::${escModelId}` : ESCALATION_DISABLED_KEY}
-            noneKey={ESCALATION_DISABLED_KEY} noneLabel={t("关闭", "Off")} missingId={escModelId && !hasGroupModel(escProv, escModelId) ? escModelId : undefined}
-            groups={groups} onChange={(key) => onChange(applyEscalationModelChange(value, key, groups))} />
         )}
         {isExternal && (availTiers.length > 0 || Boolean(curTier)) && (
           <SelectField label={t("服务档位", "Service tier")} variant="primary" value={curTier || CLIENT_DEFAULT_KEY} options={tierOptions}

@@ -1,0 +1,225 @@
+{
+  "formatVersion": 1,
+  "displaySize": 64,
+  "pixelRatio": 5.0,
+  "count": 24,
+  "runtimeImageBytes": 372192,
+  "avatars": [
+    {
+      "id": "paper-shiba",
+      "style": "paper",
+      "file": "paper-shiba.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 16298,
+      "sha256": "4fe2989f08490ba64093508bae1776e182d1f3ad7df59fc0c352986e19ebc4ff"
+    },
+    {
+      "id": "paper-capybara",
+      "style": "paper",
+      "file": "paper-capybara.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 16736,
+      "sha256": "a3420caa26e88dc2344b233fdcca038ac11c1cdceed372ac00d06cb210ab78bc"
+    },
+    {
+      "id": "paper-red-panda",
+      "style": "paper",
+      "file": "paper-red-panda.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 18120,
+      "sha256": "db42cd6e2cf2ab159b2704d06abd081cd6ac06e39d9db9a592b6dc0de1cafe91"
+    },
+    {
+      "id": "paper-bunny",
+      "style": "paper",
+      "file": "paper-bunny.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 15796,
+      "sha256": "f79dcdd3f5618eb719c0aa1ce0ce13329c76b720fcaaa65b491ecf3fbacf2397"
+    },
+    {
+      "id": "paper-orange-cat",
+      "style": "paper",
+      "file": "paper-orange-cat.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 20382,
+      "sha256": "01a0cd412a87f45d90ef3b7c6c4e424bc9bcced7b14fd7434f46fdcb519a122e"
+    },
+    {
+      "id": "paper-fox",
+      "style": "paper",
+      "file": "paper-fox.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 16520,
+      "sha256": "4e030135e74a5be48e37bb604cbe73fe83574b0e7b4e725c329ccc3cf6a903bb"
+    },
+    {
+      "id": "paper-otter",
+      "style": "paper",
+      "file": "paper-otter.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 16832,
+      "sha256": "334882d798379e6794efd14c775c3c327acf7e472aa526968606dc33cae5efeb"
+    },
+    {
+      "id": "paper-penguin",
+      "style": "paper",
+      "file": "paper-penguin.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 17958,
+      "sha256": "e15c9b478f3aa7d0b03f8bf884fe3ce00acfb3050375b9d7da01b43f5a142652"
+    },
+    {
+      "id": "wc-corgi",
+      "style": "watercolor",
+      "file": "wc-corgi.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 19554,
+      "sha256": "9175e1e1acb11452b3b3bc92894825574fc1bd37d2009c376cb712b5a1692e9e"
+    },
+    {
+      "id": "wc-calico",
+      "style": "watercolor",
+      "file": "wc-calico.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 17444,
+      "sha256": "0eabf3274f1c258e91173af9c91f78fe097b6dcb0ce510d04f5bc6e73d26a463"
+    },
+    {
+      "id": "wc-bear",
+      "style": "watercolor",
+      "file": "wc-bear.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 20510,
+      "sha256": "9c15c6c444644cda9b1e0595178c21e5bb0845385b270846444f933c8cc77f41"
+    },
+    {
+      "id": "wc-hamster",
+      "style": "watercolor",
+      "file": "wc-hamster.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 17284,
+      "sha256": "933db5385fa8525cb8b4912d1613d27f895c23b1385dba6ca73db4d826c75a4d"
+    },
+    {
+      "id": "wc-deer",
+      "style": "watercolor",
+      "file": "wc-deer.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 18832,
+      "sha256": "8098b8e1fc0b56cddda39dcb8a661193175240dd21ac8b2d7605007ff773cdc6"
+    },
+    {
+      "id": "wc-owl",
+      "style": "watercolor",
+      "file": "wc-owl.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 22954,
+      "sha256": "5ff6b2c7c2aa95b9368863eee5e96d25dbdba81631b94cc249ef93ea6e952646"
+    },
+    {
+      "id": "wc-koala",
+      "style": "watercolor",
+      "file": "wc-koala.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 20344,
+      "sha256": "02fdf216087faa92020aa95590e0db1b656acc7b1f74db734fad85179599a251"
+    },
+    {
+      "id": "wc-seal",
+      "style": "watercolor",
+      "file": "wc-seal.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 14814,
+      "sha256": "0bc439ab8501b0d0d7f4f4f41fccbfa775994c9f655bc4bb979f399dc41255a4"
+    },
+    {
+      "id": "clay-panda",
+      "style": "clay",
+      "file": "clay-panda.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 12416,
+      "sha256": "1781ba7ae2d7ea8dc104d76bfd9f89ae8c6a62751c774b37b576ed66771dabab"
+    },
+    {
+      "id": "clay-shiba",
+      "style": "clay",
+      "file": "clay-shiba.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 12286,
+      "sha256": "fad8b8faa2b03ca66b847474af4b28a9348b480aeb412466cfd0008713e22015"
+    },
+    {
+      "id": "clay-capybara",
+      "style": "clay",
+      "file": "clay-capybara.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 10434,
+      "sha256": "1d122de5785430e0e779efe0b0aaeab4dfce452fc085a174c65704f0782c687c"
+    },
+    {
+      "id": "clay-bunny",
+      "style": "clay",
+      "file": "clay-bunny.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 8950,
+      "sha256": "aae144140c3c35d0bfc9c1bc51f8e5d6fd442a2f125fa06e84fc5f55993463a5"
+    },
+    {
+      "id": "clay-cat",
+      "style": "clay",
+      "file": "clay-cat.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 8898,
+      "sha256": "6a5e0f23500d88fc3dddba72967ab1dbc34cb22d260d48680b8f57bf2e8d45d1"
+    },
+    {
+      "id": "clay-hedgehog",
+      "style": "clay",
+      "file": "clay-hedgehog.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 15268,
+      "sha256": "13ef966220b826e41fe4c55a4e3a32b0f7870231c654aab1d02732c667719859"
+    },
+    {
+      "id": "clay-duck",
+      "style": "clay",
+      "file": "clay-duck.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 7712,
+      "sha256": "e7dfbcc30e6d8c767ae540b27867ef3bd5a042e34af36b157451ab4356b92fd9"
+    },
+    {
+      "id": "clay-frog",
+      "style": "clay",
+      "file": "clay-frog.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 5850,
+      "sha256": "97d796c1a316f833abcee7df8a023d4c8654a830bf871de91fa7fad8f5a2028c"
+    }
+  ]
+}

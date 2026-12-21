@@ -1,4 +1,31 @@
 .kulo-cat-avatar { position: relative; display: inline-block; width: 48px; height: 48px; flex: none; overflow: hidden; border-radius: 50%; background-image: url("/mascots/cat/paper.webp"); background-size: cover; isolation: isolate; contain: layout paint; }
+.kulo-cat-avatar[data-avatar-kind] { background-image: none; background-color: var(--surface-secondary); }
 .kulo-cat-avatar-sprite { position: absolute; display: block; background-size: 400% 400%; background-repeat: no-repeat; }
+.kulo-cat-avatar-image { display: block; width: 100%; height: 100%; object-fit: cover; object-position: center; user-select: none; pointer-events: none; transform-origin: center 62%; }
+.kulo-cat-avatar[data-state="offline"] .kulo-cat-avatar-image { opacity: 0.72; }
+.kulo-cat-avatar[data-animated="true"][data-state="thinking"] .kulo-cat-avatar-image,
+.kulo-cat-avatar[data-animated="true"][data-state="working"] .kulo-cat-avatar-image { animation: kulo-mascot-breathe 2.6s ease-in-out infinite; }
+.kulo-cat-avatar[data-animated="true"][data-state="listening"] .kulo-cat-avatar-image,
+.kulo-cat-avatar[data-animated="true"][data-state="speaking"] .kulo-cat-avatar-image { animation: kulo-mascot-listen 2s ease-in-out infinite; }
+.kulo-cat-avatar[data-animated="true"][data-reacting="true"] .kulo-cat-avatar-image { animation: kulo-mascot-react 520ms cubic-bezier(0.22, 1, 0.36, 1) 1; }
 .kulo-cat-avatar[data-asset-state="error"] { background-image: url("/kulo-icon.png"); }
-.kulo-cat-avatar[data-asset-state="error"] .kulo-cat-avatar-sprite { visibility: hidden; }
+.kulo-cat-avatar[data-asset-state="error"] .kulo-cat-avatar-sprite,
+.kulo-cat-avatar[data-asset-state="error"] .kulo-cat-avatar-image { visibility: hidden; }
+@keyframes kulo-mascot-breathe {
+  0%, 100% { transform: scale(1) translateY(0); }
+  50% { transform: scale(1.045) translateY(-1px); }
+}
+@keyframes kulo-mascot-listen {
+  0%, 100% { transform: scale(1) rotate(0deg); }
+  50% { transform: scale(1.04) rotate(1.6deg); }
+}
+@keyframes kulo-mascot-react {
+  0% { transform: scale(1) rotate(0deg); }
+  32% { transform: scale(1.07) rotate(-4deg); }
+  68% { transform: scale(1.04) rotate(3deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .kulo-cat-avatar .kulo-cat-avatar-image { animation: none; transform: none; }
+}
+:root[data-reduce-motion="true"] .kulo-cat-avatar .kulo-cat-avatar-image { animation: none; transform: none; }

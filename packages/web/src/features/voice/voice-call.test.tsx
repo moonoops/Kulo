@@ -246,6 +246,8 @@ describe("VoiceCall UI", () => {
       const active = { ...video, source, stream: {} as MediaStream };
       const html = renderPanel({ video: active, muted: true });
       const tag = html.match(/<video\b[^>]*>/)?.[0];
+      expect(html).toContain(`class="kulo-voice-call-preview-frame" data-source="${source}"`);
+      expect(tag).toContain(`data-source="${source}"`);
       expect(tag).toContain(preview);
       expect(tag).toMatch(/\bmuted=/i);
       expect(tag).toMatch(/\bplaysinline=/i);

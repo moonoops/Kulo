@@ -1,0 +1,159 @@
+/* Plan C adaptive chat bubble layout, avatar rail, and breakout alignment. */
+.kulo-chat-row {
+  --kulo-chat-avatar-size: 32px;
+  --kulo-chat-avatar-gap: 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--kulo-chat-avatar-gap);
+  width: 100%;
+  min-width: 0;
+}
+
+.kulo-chat-row[data-role="user"] {
+  justify-content: flex-end;
+}
+
+.kulo-chat-row-avatar {
+  flex: none;
+  width: var(--kulo-chat-avatar-size);
+  height: var(--kulo-chat-avatar-size);
+  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.kulo-chat-row-avatar[data-spacer="true"] {
+  height: 0;
+  margin-top: 0;
+  pointer-events: none;
+}
+
+.kulo-chat-row-avatar .kulo-user-avatar {
+  width: var(--kulo-chat-avatar-size);
+  height: var(--kulo-chat-avatar-size);
+}
+
+.kulo-chat-row-avatar .kulo-cat-avatar.kulo-chat-cat-avatar {
+  width: var(--kulo-chat-avatar-size);
+  height: var(--kulo-chat-avatar-size);
+  border: 1px solid color-mix(in oklab, var(--foreground) 10%, transparent);
+}
+
+.kulo-chat-row-avatar .kulo-personal-bot-avatar {
+  width: var(--kulo-chat-avatar-size);
+  height: var(--kulo-chat-avatar-size);
+}
+
+.kulo-chat-row-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: var(--kulo-space-2);
+}
+
+.kulo-chat-row[data-role="user"] > .kulo-chat-row-body {
+  align-items: flex-end;
+}
+
+.kulo-chat-row[data-role="assistant"] > .kulo-chat-row-body {
+  align-items: flex-start;
+}
+
+/* Assistant adaptive bubble surface (text/markdown only; heavy cards break out cleanly). */
+.kulo-assistant-bubble {
+  width: fit-content;
+  max-width: min(100%, 660px);
+  min-width: 0;
+  padding: 10px 14px;
+  border-radius: 18px 18px 18px 5px;
+  background: var(--kulo-assistant-bubble-bg, var(--surface-secondary));
+  color: var(--kulo-assistant-bubble-fg, var(--foreground));
+  border: 1px solid var(--kulo-assistant-bubble-border, color-mix(in oklab, var(--foreground) 8%, transparent));
+  overflow-wrap: anywhere;
+}
+
+.kulo-assistant-bubble > .kulo-chat-markdown {
+  width: auto;
+  color: inherit;
+}
+
+.kulo-assistant-bubble .kulo-chat-inline-code {
+  background: color-mix(in oklab, var(--foreground) 9%, transparent);
+  border-color: color-mix(in oklab, var(--foreground) 14%, transparent);
+}
+
+.kulo-assistant-bubble .kulo-chat-markdown blockquote {
+  border-inline-start-color: color-mix(in oklab, var(--foreground) 30%, transparent);
+}
+
+.kulo-assistant-bubble .kulo-chat-markdown hr {
+  border-top-color: color-mix(in oklab, var(--foreground) 14%, transparent);
+}
+
+.kulo-assistant-bubble-title {
+  margin: 0 0 var(--kulo-space-2);
+}
+
+.kulo-chat-bubble-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--kulo-space-2);
+  width: 100%;
+  min-width: 0;
+}
+
+.kulo-chat-breakout {
+  width: 100%;
+  min-width: 0;
+}
+
+.kulo-chat-breakout > .kulo-chat-markdown > .kulo-chat-code,
+.kulo-chat-breakout > .kulo-chat-markdown > .kulo-chat-table-scroll {
+  margin-block: 0;
+}
+
+.kulo-live-wait-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--kulo-space-2);
+  padding: 8px 14px;
+  border-radius: 18px 18px 18px 5px;
+  background: var(--kulo-assistant-bubble-bg, var(--surface-secondary));
+  border: 1px solid var(--kulo-assistant-bubble-border, color-mix(in oklab, var(--foreground) 8%, transparent));
+}
+
+/* Consecutive message rhythm & iMessage-inspired corner grouping */
+.kulo-conversation-stream > .kulo-message-target[data-role][data-continued="true"]:not(:first-child) {
+  margin-top: -6px;
+}
+
+.kulo-chat-row[data-role="user"][data-continued="true"] .kulo-chat-user-text {
+  border-top-right-radius: 8px;
+}
+
+.kulo-chat-row[data-role="user"][data-has-next-same="true"] .kulo-chat-user-text {
+  border-bottom-right-radius: 8px;
+}
+
+.kulo-chat-row[data-role="assistant"][data-continued="true"] .kulo-assistant-bubble {
+  border-top-left-radius: 8px;
+}
+
+.kulo-chat-row[data-role="assistant"][data-has-next-same="true"] .kulo-assistant-bubble {
+  border-bottom-left-radius: 8px;
+}
+
+@media (max-width: 480px) {
+  .kulo-chat-row {
+    --kulo-chat-avatar-size: 28px;
+    --kulo-chat-avatar-gap: 8px;
+  }
+
+  .kulo-assistant-bubble {
+    max-width: 100%;
+    padding: 9px 12px;
+  }
+}

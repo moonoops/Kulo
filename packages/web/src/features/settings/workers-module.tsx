@@ -238,7 +238,6 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
                 const isExt = Boolean(client || role.external || role.externalClientId), f = externalClientFlags(client ?? role.external, envs);
                 const badges: Array<[boolean, string, "warning"?]> = [
                   [Boolean(role.readOnly), t("只读", "Read-only")],
-                  [Boolean(role.allowSubagents), t("跨智能体协作", "Cross-agent collaboration")],
                   [isExt && f.reserved, t("待支持", "Reserved")], [isExt && f.experimental, t("实验", "Experimental"), "warning"],
                   [isExt && !f.reserved && !f.experimental && !f.verified, t("待验证", "Unverified")],
                   [isExt && f.offline, t("设备离线", "Device offline")], [!enabled, t("已停用", "Disabled")],

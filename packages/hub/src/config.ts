@@ -221,6 +221,11 @@ export function resolveHubConfig(overrides: KuloHubConfigOverrides = {}): KuloHu
       agentName: overrides.presentation?.agentName ?? "Kulo",
       workbenchName: overrides.presentation?.workbenchName ?? "Kulo's table",
       language: P.normalizeKuloLanguage(overrides.presentation?.language),
+      avatar: overrides.presentation?.avatar,
+      customAvatars: overrides.presentation?.customAvatars,
+      userName: overrides.presentation?.userName,
+      userAvatar: overrides.presentation?.userAvatar,
+      userCustomAvatars: overrides.presentation?.userCustomAvatars,
     }),
   });
 }

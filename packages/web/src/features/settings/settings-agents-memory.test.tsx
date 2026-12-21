@@ -4,7 +4,7 @@ import * as fx from "../../../test/helpers/fixtures";
 import { cnt, has, ssr } from "../../../test/helpers/ssr-harness";
 import { kuloRest } from "../../kulo-api";
 import { setLanguage } from "../../kulo-i18n";
-import { AgentPresetFields, applyEscalationModelChange, applyExternalModelChange } from "./agent-preset-fields";
+import { AgentPresetFields, applyExternalModelChange } from "./agent-preset-fields";
 import { AgentsModule } from "./agents-module";
 import { BuiltinMemorySection, MemorySettingsPanel } from "./builtin-memory-section";
 import * as card from "./external-agent-connect-card";
@@ -227,22 +227,28 @@ describe("external agents, connect cards, workers, and role mutations", () => {
     has(wHtml, ["架构师", "Codex @ 开发电脑 · astra · 高 · Ultra Fast", "新建智能体"], ["外部客户端", "恢复默认"]);
     has(ssr(<WorkersModule settings={sFix({ blocks: { roles: { revision: 1, value: {} } } })} envs={[device]} onSettingsUpdated={vi.fn()} />),
       ["暂无已配置的外部智能体"], ["新建智能体", "恢复默认"]);
-    has(ssr(<WorkersModule settings={sFix({
-      blocks: { roles: { revision: 2, value: { [extRole0.id]: { ...extRole0, allowSubagents: true } } } },
+    const persistedLegacy = sFix({
+      blocks: { roles: { revision: 2, value: { [extRole0.id]: { ...extRole0, readOnly: true, allowSubagents: true } } } },
       externalClients: { [codexClient.id]: codexClient },
-    })} envs={[device]} onSettingsUpdated={vi.fn()} />), ["跨智能体协作"]);
+    });
+    has(ssr(<WorkersModule settings={persistedLegacy} envs={[device]} onSettingsUpdated={vi.fn()} />),
+      ["只读"], ["跨智能体协作"]);
+    setLanguage("en");
+    has(ssr(<WorkersModule settings={persistedLegacy} envs={[device]} onSettingsUpdated={vi.fn()} />),
+      ["Read-only"], ["Cross-agent collaboration"]);
+    setLanguage("zh-CN");
 
     const [edit, create] = [rf(), rf({ isCreating: true })];
     for (const html of [edit, create]) {
       has(html, [
-        "智能体名称", "只读模式", "允许跨智能体协作", "智能体模型", "默认思考强度", "遇卡升级模型",
+        "智能体名称", "只读模式", "智能体模型", "默认思考强度",
         "负责任务", "智能体系统提示词", agent.label, agent.whenToUse, agent.prompt, "kulo-form-field",
-      ], ["kulo-settings-list", "kulo-settings-row", 'role="radio', "允许子智能体"]);
-      cnt(html, /role="switch"/g, 2);
-      cnt(html, /aria-haspopup="listbox"/g, 3);
+      ], ["kulo-settings-list", "kulo-settings-row", 'role="radio', "允许跨智能体协作", "允许子智能体", "遇卡升级模型"]);
+      cnt(html, /role="switch"/g, 1);
+      cnt(html, /aria-haspopup="listbox"/g, 2);
     }
     setLanguage("en");
-    has(rf(), ["Allow cross-agent collaboration"], ["Allow subagents"]);
+    has(rf(), ["Read-only mode"], ["Allow cross-agent collaboration", "Allow subagents", "Auto-escalate model"]);
     setLanguage("zh-CN");
     has(create, ["智能体标识"]);
     has(edit, [], ["智能体标识"]);
@@ -267,7 +273,7 @@ describe("external agents, connect cards, workers, and role mutations", () => {
     expect(titles).not.toContain("Worker 配置");
   });
 
-  it("switches engines, hides unsupported efforts, updates auto-escalation", () => {
+  it("switches engines and hides unsupported efforts", () => {
     const toExt = wrs.switchRoleEngine(P.defaultRolePresets().coder!, codexClient);
     mo(toExt, { externalClientId: codexClient.id, external: { kind: "codex" } });
     eq([toExt.provider, toExt.modelId], [undefined, undefined]);
@@ -293,17 +299,9 @@ describe("external agents, connect cards, workers, and role mutations", () => {
     is(applyExternalModelChange(agyRole, "flash",
       [{ id: "flash", name: "Flash", efforts: ["low", "medium"], effortCapability: "supported" }], "antigravity").thinkingLevel, "auto");
     has(rf({ value: { ...agyRole, modelId: undefined, thinkingLevel: "xhigh" }, externalClient: { ...agy, models: [] } }),
-      ["默认思考强度"], ["遇卡升级模型"]);
-
-    const strong: ProviderModelGroup[] = [
-      ...groups,
-      { providerId: "anthropic-cloud", label: "Anthropic", models: [toProviderModelItem({ id: "claude-opus-4", reasoning: true })] },
-    ];
-    const esc = applyEscalationModelChange(agent, "anthropic-cloud::claude-opus-4", strong);
-    eq(esc.escalationModel, { provider: "anthropic-cloud", modelId: "claude-opus-4" });
-    has(rf({ value: esc, groups: strong }), ["claude-opus-4"]);
-    has(rf({ value: esc, groups: [] }), ["claude-opus-4"]);
-    is(applyEscalationModelChange(esc, "__disabled__", strong).escalationModel, undefined);
+      ["默认思考强度"], ["遇卡升级模型", "允许跨智能体协作"]);
+    has(rf({ value: { ...agent, escalationModel: { provider: "anthropic-cloud", modelId: "claude-opus-4" } } }),
+      ["只读模式"], ["遇卡升级模型", "claude-opus-4"]);
   });
 
   it("commits role mutations, rebases drafts, rejects invalid/failing mutations", async () => {

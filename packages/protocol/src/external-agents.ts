@@ -159,6 +159,7 @@ export interface MainBrainInstructionDeliveryState {
   staticHash: string;
   bindingHash?: string;
   identityHash?: string;
+  rolesHash?: string;
   preferencesHash?: string;
   turnsSinceBootstrap: number;
   peakUsedTokens?: number;

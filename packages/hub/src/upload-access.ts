@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { vals } from "./capability-helpers.js";
 import { projectScope } from "./chat-project-scope.js";
+import { KULO_AVATAR_SCOPE } from "./presentation-avatar.js";
 import { assertProjectDataPolicy, KuloProjectsDoc, ProjectError } from "./projects.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { KuloStateDoc, resolveTicketExecutionScope } from "./state.js";
@@ -82,7 +83,7 @@ export async function uploadReadChecker(h: Harness, uploads: KuloUploadStore, pr
     if (r.internalOnly || !principal) return false;
     return canUseUploadSource(scope, r, personal)
       ?? (uploads.isUploadOwner(r, principal)
-        || !!r.referenceScopes?.some((sc) => sc.startsWith("personal-bot:") || canReadConv(sc)));
+        || !!r.referenceScopes?.some((sc) => sc.startsWith("personal-bot:") || sc === KULO_AVATAR_SCOPE || canReadConv(sc)));
   };
 }
 

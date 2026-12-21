@@ -21,7 +21,7 @@ const CALL_ORIGINS: Readonly<Record<VoiceLiveProvider, string>> = {
   openai: "https://api.openai.com", gemini: "https://generativelanguage.googleapis.com", vertex: "https://aiplatform.googleapis.com",
 };
 const DEF_TTS = { enabled: false, modelId: "", voice: "", speed: "normal" as const };
-const DEF_CALL = { enabled: false, modelId: "", voice: "", status: "unverified" as const };
+const DEF_CALL = { enabled: false, modelId: "", voice: "", autoAttachFrame: true, status: "unverified" as const };
 
 interface StoredCred { credentialRef?: string; credentialOrigin?: string }
 type StoredTts = Omit<VoiceSnapshot["tts"], "hasCredential"> & StoredCred;
@@ -50,7 +50,7 @@ export interface SyncedVoiceModelCandidate {
   purpose: "asr" | "tts" | "live"; providerId: string; modelId: string;
   protocolAdapter?: ModelProtocolAdapter; preset?: string; voices?: string[]; authenticated?: boolean;
 }
-export interface VoiceLiveConfiguration { provider: VoiceLiveProvider; baseUrl?: string; modelId: string; voice: string; apiKey: string }
+export interface VoiceLiveConfiguration { provider: VoiceLiveProvider; baseUrl?: string; modelId: string; voice: string; apiKey: string; autoAttachFrame?: boolean }
 export interface KuloVoiceOptions {
   harness: Harness; credentials: CredentialStore; asr: VoiceAsrEngine;
   resolveModel?: (providerId: string, modelId: string) => Promise<ResolvedVoiceModelConnection | undefined>;
@@ -154,8 +154,8 @@ export class KuloVoiceService {
       resetAsr: st.asrSource === "provider" && !by.asr.some((c) => c.providerId === st.asrProviderId && c.modelId === st.asrModelId),
       tts: syncSection(st.tts, by.tts, "tts", () => ({ ...DEF_TTS, speed: st.tts.speed ?? "normal" }),
         (c, provider, voice) => ({ enabled: false, provider, providerId: c.providerId, modelId: c.modelId, voice, speed: st.tts.speed ?? "normal" }), ttsProv),
-      call: syncSection<VoiceLiveProvider, StoredCall>(st.call, by.live, "live", () => ({ ...DEF_CALL }),
-        (c, provider, voice) => ({ enabled: false, provider, providerId: c.providerId, modelId: c.modelId, voice, status: "unverified" as const }), (a) => liveProv(a)),
+      call: syncSection<VoiceLiveProvider, StoredCall>(st.call, by.live, "live", () => ({ ...DEF_CALL, autoAttachFrame: st.call.autoAttachFrame !== false }),
+        (c, provider, voice) => ({ enabled: false, provider, providerId: c.providerId, modelId: c.modelId, voice, autoAttachFrame: st.call.autoAttachFrame !== false, status: "unverified" as const }), (a) => liveProv(a)),
     });
     let changed = false;
     await this.#q.run(async () => {
@@ -198,7 +198,7 @@ export class KuloVoiceService {
     }
     return {
       revision: st.revision, asr, tts: { ...tts, hasCredential: ttsKey },
-      call: { ...call, hasCredential: callKey, ...(supportsLiveVideo(call) ? { webrtc: true } : {}) },
+      call: { ...call, autoAttachFrame: call.autoAttachFrame !== false, hasCredential: callKey, ...(supportsLiveVideo(call) ? { webrtc: true } : {}) },
     };
   }
 
@@ -243,9 +243,10 @@ export class KuloVoiceService {
       const p = await this.#parseEp("tts", raw.tts, VOICE_TTS_ORIGINS, ttsProv);
       ttsKey = p.key; nextTts = p.cfg ? { ...p.cfg, speed: raw.tts.speed } : { ...DEF_TTS, speed: raw.tts.speed };
     }
-    let nextCall: Omit<StoredCall, keyof StoredCred> | undefined, callKey: string | undefined;
+    let nextCall: Omit<StoredCall, keyof StoredCred> | undefined, callKey: string | undefined, nextCallAutoAttachFrame: boolean | undefined;
     if (raw.call !== undefined) {
-      assertFields(raw.call, ["enabled", "provider", "providerId", "modelId", "voice", "apiKey"]);
+      assertFields(raw.call, ["enabled", "provider", "providerId", "modelId", "voice", "autoAttachFrame", "apiKey"]);
+      if (raw.call.autoAttachFrame !== undefined) nextCallAutoAttachFrame = chkBool(raw.call.autoAttachFrame);
       const p = await this.#parseEp("live", raw.call, CALL_ORIGINS, (a) => liveProv(a));
       callKey = p.key; nextCall = p.cfg ? { ...p.cfg, status: "unverified" } : { ...DEF_CALL };
     }
@@ -276,7 +277,10 @@ export class KuloVoiceService {
         ? await replace<StoredTts>(before.tts, nextTts, ttsKey, nextTts.provider ? VOICE_TTS_ORIGINS[nextTts.provider] : undefined)
         : cloneDoc(before.tts);
       const call = nextCall
-        ? await replace<StoredCall>(before.call, nextCall, callKey, nextCall.provider ? CALL_ORIGINS[nextCall.provider] : undefined)
+        ? {
+            ...await replace<StoredCall>(before.call, nextCall, callKey, nextCall.provider ? CALL_ORIGINS[nextCall.provider] : undefined),
+            autoAttachFrame: nextCallAutoAttachFrame ?? (before.call.autoAttachFrame !== false),
+          }
         : cloneDoc(before.call);
       if (nextCall && !callKey && callIdOf(call) === callIdOf(before.call)) {
         call.status = before.call.status;
@@ -373,11 +377,12 @@ export class KuloVoiceService {
     const { call } = await this.#state();
     if (!opts.allowDisabled && !call.enabled) fail(409, "voice_call_disabled", "通话已关闭。");
     const { resolved: r, apiKey } = await this.#resolveActive("通话", call, CALL_ORIGINS);
+    const autoAttachFrame = call.autoAttachFrame !== false;
     if (r) {
       const provider = liveProv(r.protocolAdapter ?? defaultProtocolAdapterForModel("live", call.modelId, undefined, r.preset));
-      return compact({ provider, baseUrl: new URL(r.baseUrl).origin !== CALL_ORIGINS[provider] ? r.baseUrl : undefined, modelId: call.modelId, voice: call.voice, apiKey });
+      return compact({ provider, baseUrl: new URL(r.baseUrl).origin !== CALL_ORIGINS[provider] ? r.baseUrl : undefined, modelId: call.modelId, voice: call.voice, apiKey, autoAttachFrame });
     }
-    return { provider: call.provider!, modelId: call.modelId, voice: call.voice, apiKey };
+    return { provider: call.provider!, modelId: call.modelId, voice: call.voice, apiKey, autoAttachFrame };
   }
 
   async probeCall(sig?: AbortSignal): Promise<VoiceSnapshot> {

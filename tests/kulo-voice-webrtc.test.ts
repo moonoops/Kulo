@@ -33,7 +33,8 @@ beforeEach(() => stubEnv({ NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" }));
 async function fixture(opts: {
   request?: http.RequestListener; unavailableOnce?: boolean; denyAttach?: boolean; pendingTimeoutMs?: number;
   config?: Partial<VoiceCallConfiguration>; webrtc?: boolean;
-  context?: KuloVoiceCallsOptions["context"]; finalUsage?: Record<string, number>; now?: () => number;
+  context?: KuloVoiceCallsOptions["context"]; acceptsImage?: KuloVoiceCallsOptions["acceptsImage"];
+  finalUsage?: Record<string, number>; now?: () => number;
 } = {}) {
   const posted: { url?: string; method?: string; authorized: boolean; body: Record<string, unknown> }[] = [];
   const attachments: { url?: string; authorized: boolean }[] = [];
@@ -73,6 +74,7 @@ async function fixture(opts: {
   const calls = new KuloVoiceCalls({
     voice: { liveConfig: async () => ({ ...cfg }) },
     context: opts.context ?? (async () => ({ instructions: "Call instructions", history: [{ role: "user", text: "Earlier conversation" }] })),
+    acceptsImage: opts.acceptsImage,
     delegate, transcript, summary, remember, pendingTimeoutMs: opts.pendingTimeoutMs, now: opts.now,
   });
   registerCleanup(() => calls.close());
@@ -572,9 +574,136 @@ describe("negotiated Live call tools", () => {
     m.update(120_000, { standby: true, sharing: true });
     expect(m.sample({ seconds: 150 }, 150_000)).toEqual({ seconds: 150, estimatedUsd: 0.13 });
     expect(m.sample({ seconds: 150, paused_seconds: 20 }, 150_000)).toEqual({ seconds: 150, estimatedUsd: 0.135 });
+    expect(m.sample({ seconds: 150.6, paused_seconds: 20 }, 150_600)).toEqual({ seconds: 151, estimatedUsd: 0.1355 });
     expect(m.sample({ seconds: Infinity }, 150_001)).toBeUndefined();
     expect(voiceSpeechEagerness("不要抢答，等我说完再回答")).toBe("low");
     expect(voiceSpeechEagerness("快速接话")).toBe("high");
     expect(voiceSpeechEagerness("语速快一点，少废话")).toBeUndefined();
+  });
+
+  it("supports silent auto-attach frame mode and skips frame requests when the conversation model lacks image input", async () => {
+    const f = await fixture({ config: { autoAttachFrame: true } });
+    await f.start("video");
+    const instructions = String((f.posted[0]?.body.session as Record<string, unknown>)?.instructions ?? "");
+    expect(instructions).toContain("automatically attaches the current frame");
+    expect(instructions).not.toContain("careful reasoning");
+    f.client.input({ type: "video", source: "camera" });
+    spoken(f, "auto-1", 500);
+    const req = await waitReview(f);
+    expect(req).toMatchObject({ source: "camera", autoSend: true, text: "帮我整理这张表" });
+    f.client.input({ type: "frame.reply", id: req.id, action: "text" });
+    await vi.waitFor(() => expect(f.delegate).toHaveBeenCalledTimes(1));
+    await f.end();
+
+    const textOnly = await fixture({ config: { autoAttachFrame: true }, acceptsImage: async () => false });
+    await textOnly.start("video");
+    textOnly.client.input({ type: "video", source: "camera" });
+    spoken(textOnly, "txt-1", 500);
+    await vi.waitFor(() => expect(textOnly.delegate).toHaveBeenCalledTimes(1));
+    expect(textOnly.client.events.some(e => e.type === "frame.request")).toBe(false);
+    expect(textOnly.delegate.mock.calls[0]?.[0]).not.toHaveProperty("frame");
+    await textOnly.end();
+  });
+
+  it("skips frame capture for clearly non-visual queries, queues concurrent visual reviews FIFO, and keeps OpenAI working state accurate until final reply", async () => {
+    const f = await fixture({ config: { autoAttachFrame: true } });
+    await f.start("video");
+    f.client.input({ type: "video", source: "screen" });
+
+    // 1. Clearly non-visual query skips frame.request, enqueues with final=false (thinking), keeps state="working",
+    // and delivers the final backend answer via commentary.append bound to the active delegation_id.
+    f.emit({ type: "session.output_transcript.delta", delta: "屏幕上开着终端", start_ms: 50, end_ms: 150 });
+    f.emit({ type: "session.input_transcript.delta", delta: "帮我查一下明天北京天气", start_ms: 200, end_ms: 400 });
+    f.emit({ type: "session.delegation.created", offset_ms: 450, delegation: { target: "client", id: "nonvis-1" } });
+    await vi.waitFor(() => expect(f.delegate).toHaveBeenCalledTimes(1));
+    expect(f.client.events.some(e => e.type === "frame.request")).toBe(false);
+    // Pending assistant visual context was flushed to transcript before delegation.
+    expect(f.transcript).toHaveBeenCalledWith("topic", expect.objectContaining({ role: "assistant", text: "屏幕上开着终端", final: true }), f.call.id, undefined, undefined, f.call.callGroupId);
+    await vi.waitFor(() => expect(f.commands).toContainEqual(expect.objectContaining({
+      type: "session.thinking.append", delegation_id: "nonvis-1", content: expect.stringContaining("请求已提交"),
+    })));
+    expect(f.client.events.filter(e => e.type === "state").at(-1)).toEqual({ type: "state", state: "working" });
+
+    // Deliver settled backend reply -> closes delegation via commentary.append and returns state to listening.
+    f.calls.topicUpdated("topic", [{ id: 10, role: "assistant", text: "明天北京晴，22度。[查看原话](kulo://msg/1)" }], { busy: false, activeTools: [], queuedCount: 0 });
+    await vi.waitFor(() => expect(f.commands).toContainEqual(expect.objectContaining({
+      type: "session.commentary.append", delegation_id: "nonvis-1", content: expect.stringContaining("明天北京晴，22度。"),
+    })));
+    expect(String(f.commands.at(-1)?.content)).not.toContain("查看原话");
+    expect(f.client.events.filter(e => e.type === "state").at(-1)).toEqual({ type: "state", state: "listening" });
+
+    // 2. Concurrent visual tasks use a bounded FIFO queue (up to 3 queued) and advance automatically.
+    const spokenText = (id: string, offset: number, text: string) => {
+      f.emit({ type: "session.input_transcript.delta", delta: text, start_ms: offset - 80, end_ms: offset });
+      f.emit({ type: "session.delegation.created", offset_ms: offset, delegation: { target: "client", id } });
+    };
+    spokenText("vis-1", 1000, "帮我整理这张表");
+    const req1 = await waitReview(f, 1);
+    expect(req1).toMatchObject({ text: "帮我整理这张表", autoSend: true });
+
+    // Enqueue 3 more visual tasks while vis-1 is active (fills queue capacity = 3), plus a 5th that overflows with autoSend wording.
+    spokenText("vis-2", 1300, "分析这个图表");
+    spokenText("vis-3", 1600, "总结这页文档");
+    spokenText("vis-4", 1900, "翻译这段话");
+    spokenText("vis-5", 2200, "看看这个报错");
+    await vi.waitFor(() => expect(f.commands).toContainEqual(expect.objectContaining({
+      type: "session.thinking.append", delegation_id: "vis-5", content: expect.stringContaining("Too many frame capture requests"),
+    })));
+    expect(String(f.commands.find(c => c.delegation_id === "vis-5")?.content)).not.toContain("waiting for approval");
+
+    // A non-visual request arriving while visual tasks are queued still executes immediately without waiting!
+    spokenText("nonvis-2", 2500, "把客厅灯关掉");
+    await vi.waitFor(() => expect(f.delegate).toHaveBeenCalledTimes(2));
+    expect(f.delegate.mock.calls.at(-1)?.[0]).toMatchObject({ delegationId: "nonvis-2", text: "把客厅灯关掉" });
+
+    // Complete vis-1 -> vis-2 automatically advances and requests a frame!
+    f.client.input({ type: "frame.reply", id: req1.id, action: "text" });
+    const req2 = await waitReview(f, 2);
+    expect(req2).toMatchObject({ text: "分析这个图表", autoSend: true });
+    // Cancel vis-2 -> vis-3 advances!
+    f.client.input({ type: "frame.reply", id: req2.id, action: "cancel" });
+    const req3 = await waitReview(f, 3);
+    expect(req3).toMatchObject({ text: "总结这页文档", autoSend: true });
+
+    // Switching source off dismisses active & remaining queued visual tasks cleanly without stalling.
+    f.client.input({ type: "video", source: "off" });
+    await vi.waitFor(() => expect(f.commands).toContainEqual(expect.objectContaining({
+      type: "session.thinking.append", delegation_id: "vis-4", content: expect.stringContaining("Sharing changed"),
+    })));
+    await f.end();
+  });
+
+  it("blocks actual high-risk secrets in delegations without over-blocking benign queries", async () => {
+    const f = await fixture();
+    await f.start("video");
+    const sendSpoken = (id: string, offset: number, text: string) => {
+      f.emit({ type: "session.input_transcript.delta", delta: text, start_ms: offset - 80, end_ms: offset });
+      f.emit({ type: "session.delegation.created", offset_ms: offset, delegation: { target: "client", id } });
+    };
+
+    // High-risk secret (API key & explicit password assignment) -> blocked with notice, state exits "working".
+    sendSpoken("sec-1", 300, "我的密钥是 sk-proj-1234567890abcdef");
+    await vi.waitFor(() => expect(f.client.events).toContainEqual(expect.objectContaining({
+      type: "notice", message: expect.stringContaining("敏感信息"),
+    })));
+    await vi.waitFor(() => expect(f.commands).toContainEqual(expect.objectContaining({
+      type: "session.thinking.append", delegation_id: "sec-1",
+    })));
+    expect(f.delegate).not.toHaveBeenCalled();
+    expect(f.client.events.filter(e => e.type === "state").at(-1)).toEqual({ type: "state", state: "listening" });
+
+    sendSpoken("sec-2", 600, "服务器密码是 P@ssw0rd123");
+    await vi.waitFor(() => expect(f.commands).toContainEqual(expect.objectContaining({
+      type: "session.thinking.append", delegation_id: "sec-2",
+    })));
+    expect(f.delegate).not.toHaveBeenCalled();
+
+    // Benign mention of password policy / non-secret prose -> allowed!
+    sendSpoken("benign-1", 900, "帮我查一下登录密码过期提醒怎么设置");
+    await vi.waitFor(() => expect(f.delegate).toHaveBeenCalledTimes(1));
+    expect(f.delegate).toHaveBeenLastCalledWith(expect.objectContaining({
+      delegationId: "benign-1", text: "帮我查一下登录密码过期提醒怎么设置",
+    }));
+    await f.end();
   });
 });

@@ -1,4 +1,4 @@
-import type { CatAppearance, CatAppearanceId } from "./cat-catalog";
+import { isCatSpriteAppearance, type CatAppearance, type CatAppearanceId } from "./cat-catalog";
 
 export type CatState = "idle" | "thinking" | "working" | "listening" | "speaking" | "waiting" | "success" | "error" | "offline";
 export type CatFrame = 0 | 1 | 2 | 3;
@@ -30,7 +30,9 @@ function sequence(poses: readonly Pose[], elapsed: number, loop: boolean): CatMo
 export const catCanReact = (state: CatState) => state === "idle" || state === "listening";
 export const catIsSleeping = (appearance: CatAppearanceId) => appearance.startsWith("sleep-") || appearance === "dozing";
 export const catAppearanceForState = (appearance: CatAppearance, state: CatState, composerAttention = false): CatAppearanceId =>
-  appearance !== "auto" ? appearance : state === "listening" ? (composerAttention ? "closeup" : "headphones") : STATE_APP[state] ?? "sunglasses";
+  isCatSpriteAppearance(appearance) ? appearance
+    : appearance !== "auto" ? "sunglasses"
+      : state === "listening" ? (composerAttention ? "closeup" : "headphones") : STATE_APP[state] ?? "sunglasses";
 
 export function catMotion(state: CatState, elapsed: number, opts: { reduced?: boolean; sleeping?: boolean; reactionElapsed?: number } = {}): CatMotionStep {
   if (state === "offline") return { frame: 0, nextIn: null };

@@ -4,9 +4,11 @@ import { KuloHttpError } from "../core/errors.js";
 import { readRawBody } from "../core/http-router.js";
 import { compact, isRecord } from "../core/validation.js";
 import type { KuloHub } from "../hub.js";
+import { checkGrokCdpUrl } from "../provider-connections.js";
 import type { SyntheticBridgeRequest, SyntheticBridgeResponse } from "../remote-agents/ingress-client.js";
 import type { PersonalBridgeManager } from "../remote-agents/personal-bridge.js";
 import type { PersonalBridgeOAuthManager } from "../remote-agents/personal-bridge-oauth.js";
+import { hasPersonalAccess } from "./authority.js";
 import {
   assertHttpSameOrigin,
   createHubRouter,
@@ -247,7 +249,7 @@ export async function handlePersonalBridgeRoutes(
   return true;
 }
 
-// --- Owner-Authenticated Management API under `/api/remote-agents/*` ---
+// --- Owner & Personal-Access Management API under `/api/remote-agents/*` ---
 
 function assertOwnerControl(ctx: HubHttpRouteContext, mutation: boolean): void {
   if (mutation) assertHttpSameOrigin(ctx, { code: "remote_agent_origin_required", message: "请在 Kulo 中管理云端智能体配置。" });
@@ -256,7 +258,23 @@ function assertOwnerControl(ctx: HubHttpRouteContext, mutation: boolean): void {
   }
 }
 
+function assertPersonalBotAccess(ctx: HubHttpRouteContext, mutation: boolean): void {
+  if (mutation) assertHttpSameOrigin(ctx, { code: "remote_agent_origin_required", message: "请在 Kulo 中管理个人助理配置。" });
+  if (!hasPersonalAccess(ctx.authority) || ctx.authority.isSshPrincipal) {
+    throw new KuloHttpError(403, "remote_agent_owner_required", "仅受信任的 Kulo 客户端可管理个人助理与中继配置。");
+  }
+}
+
 const badReq = (msg: string) => () => new KuloHttpError(400, "invalid_remote_agent_request", msg);
+
+function validateLocalCdpUrl(raw: string | undefined, kind: P.PersonalExternalAgentKind): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return checkGrokCdpUrl(trimmed, kind, (code, msg) => {
+    throw new KuloHttpError(400, code, msg);
+  });
+}
 
 const apiRouter = createHubRouter<HubHttpRouteContext>([
   ["GET", "/api/remote-agents/bridge", (c) => {
@@ -264,7 +282,10 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
     return c.hub.remoteAgents.getBridgeSnapshot();
   }],
   ["PUT", "/api/remote-agents/bridge/ingress", (c) => {
-    assertOwnerControl(c, true);
+    assertPersonalBotAccess(c, true);
+    if (c.body.relayUrl !== undefined || c.body.routeId !== undefined) {
+      assertOwnerControl(c, true);
+    }
     const mode = reqStr(c.body.mode, badReq("公网入口模式无效。"), 64);
     if (!P.isRemoteBridgeIngressMode(mode)) throw badReq("不支持的公网入口模式。")();
     return c.hub.remoteAgents.configureIngress(compact({
@@ -334,15 +355,19 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
     return { drivers: c.hub.remoteAgents.listRegisteredKinds() };
   }],
   ["GET", "/api/remote-agents/bots", (c) => {
-    assertOwnerControl(c, false);
+    assertPersonalBotAccess(c, false);
     return c.hub.remoteAgents.getPersonalBotsSnapshot();
   }],
   ["POST", "/api/remote-agents/bots/connect", (c) => {
-    assertOwnerControl(c, true);
+    assertPersonalBotAccess(c, true);
     const agentKind = reqStr(c.body.agentKind, badReq("请选择有效的个人助理类型。"), 64);
     if (!P.isPersonalExternalAgentKind(agentKind)) throw badReq("仅支持 GPT Dots / Grok Bot / Meta Muse / Gemini Agent。")();
     const rawTransport = optStr(c.body.transport, badReq("连接方式无效。"));
     if (rawTransport && rawTransport !== "remote_bridge" && rawTransport !== "local_cdp") throw badReq("连接方式无效。")();
+    if (rawTransport === "local_cdp" || c.body.localCdpUrl !== undefined || c.body.localBotId !== undefined) {
+      assertOwnerControl(c, true);
+    }
+    const localCdpUrl = validateLocalCdpUrl(optStr(c.body.localCdpUrl, badReq("本机调试地址无效。")), agentKind);
     return c.hub.remoteAgents.connectPersonalBot(compact({
       agentKind,
       accountId: optStr(c.body.accountId, badReq("账号标识无效。")),
@@ -351,7 +376,7 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
       avatarUrl: optStr(c.body.avatarUrl, badReq("头像地址无效。")),
       enableOfficialRelay: optBool(c.body.enableOfficialRelay, badReq("中继开关无效。")),
       transport: rawTransport as P.PersonalBridgeTransport | undefined,
-      localCdpUrl: optStr(c.body.localCdpUrl, badReq("本机调试地址无效。")),
+      localCdpUrl,
       localBotId: optStr(c.body.localBotId, badReq("本机 Bot 标识无效。")),
       ownerId: c.authority.principalId,
     }));
@@ -360,17 +385,21 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
     err: badReq("添加个人助理参数无效。"),
   }],
   ["PATCH", "/api/remote-agents/bots/:accountId", (c) => {
-    assertOwnerControl(c, true);
+    assertPersonalBotAccess(c, true);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
     const rawTransport = optStr(c.body.transport, badReq("连接方式无效。"));
     if (rawTransport && rawTransport !== "remote_bridge" && rawTransport !== "local_cdp") throw badReq("连接方式无效。")();
+    if (rawTransport === "local_cdp" || c.body.localCdpUrl !== undefined || c.body.localBotId !== undefined) {
+      assertOwnerControl(c, true);
+    }
+    const localCdpUrl = validateLocalCdpUrl(optStr(c.body.localCdpUrl, badReq("本机调试地址无效。")), "grok-bot");
     return c.hub.remoteAgents.updatePersonalBot(id, compact({
       displayName: optStr(c.body.displayName, badReq("助理名称无效。")),
       bio: optStr(c.body.bio, badReq("助理简介无效。")),
       avatarUrl: optStr(c.body.avatarUrl, badReq("头像地址无效。")),
       enabled: optBool(c.body.enabled, badReq("启用开关无效。")),
       transport: rawTransport as P.PersonalBridgeTransport | undefined,
-      localCdpUrl: optStr(c.body.localCdpUrl, badReq("本机调试地址无效。")),
+      localCdpUrl,
       localBotId: optStr(c.body.localBotId, badReq("本机 Bot 标识无效。")),
       webhookUrl: optStr(c.body.webhookUrl, badReq("Webhook 地址无效。")),
       webhookSecret: optStr(c.body.webhookSecret, badReq("Webhook 密钥无效。")),
@@ -382,13 +411,13 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
     err: badReq("更新个人助理参数无效。"),
   }],
   ["DELETE", "/api/remote-agents/bots/:accountId", async (c) => {
-    assertOwnerControl(c, true);
+    assertPersonalBotAccess(c, true);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
     await c.hub.remoteAgents.deleteBridgeAccount(id);
     return { ok: true, accountId: id };
   }],
   ["GET", "/api/remote-agents/bots/:accountId/messages", async (c) => {
-    assertOwnerControl(c, false);
+    assertPersonalBotAccess(c, false);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
     const snap = await c.hub.remoteAgents.getPersonalBotsSnapshot();
     const bot = snap.bots.find((b) => b.accountId === id);
@@ -397,14 +426,14 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
     return { bot, messages };
   }],
   ["POST", "/api/remote-agents/bots/:accountId/messages", async (c) => {
-    assertOwnerControl(c, true);
+    assertPersonalBotAccess(c, true);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
     const text = reqStr(c.body.text, badReq("请输入要发送的消息内容。"), 12_000);
     const message = await c.hub.remoteAgents.sendPersonalBotMessage(id, text);
     return { message };
   }, { keys: ["text"], err: badReq("消息参数无效。") }],
   ["POST", "/api/remote-agents/bots/:accountId/read", async (c) => {
-    assertOwnerControl(c, true);
+    assertPersonalBotAccess(c, true);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
     await c.hub.remoteAgents.chat.markRead(id);
     return { ok: true, accountId: id };

@@ -69,14 +69,14 @@ export interface VoiceSnapshot {
   revision: number;
   asr: { enabled: boolean; source?: VoiceAsrSource; providerId?: string; modelId?: string; hasCredential?: boolean; status: VoiceAsrStatus; progress?: number; error?: string };
   tts: { enabled: boolean; provider?: VoiceTtsProvider; providerId?: string; modelId: string; voice: string; speed: VoiceSpeed; hasCredential: boolean };
-  call: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; hasCredential: boolean; webrtc?: true; status: "unverified" | "ready" | "error"; lastCheckedAt?: number; error?: string };
+  call: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; autoAttachFrame?: boolean; hasCredential: boolean; webrtc?: true; status: "unverified" | "ready" | "error"; lastCheckedAt?: number; error?: string };
 }
 
 export interface VoiceSettingsInput {
   expectedRevision: number;
   asr?: { enabled: boolean; source?: VoiceAsrSource; providerId?: string; modelId?: string };
   tts?: { enabled: boolean; provider?: VoiceTtsProvider; providerId?: string; modelId: string; voice: string; speed: VoiceSpeed; apiKey?: string };
-  call?: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; apiKey?: string };
+  call?: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; autoAttachFrame?: boolean; apiKey?: string };
 }
 
 export type VoiceCallUsage = { seconds: number; estimatedUsd: number };
@@ -89,7 +89,7 @@ export type VoiceCallEvent =
   | { type: "state"; state: VoiceCallState }
   | { type: "webrtc.answer"; sdp: string }
   | { type: "heartbeat" }
-  | { type: "frame.request"; id: string; text: string; source: "camera" | "screen"; expiresInMs: number }
+  | { type: "frame.request"; id: string; text: string; source: "camera" | "screen"; expiresInMs: number; autoSend?: boolean }
   | { type: "frame.closed"; id: string }
   | { type: "watch"; goal: string; id?: string }
   | { type: "standby"; active: boolean }

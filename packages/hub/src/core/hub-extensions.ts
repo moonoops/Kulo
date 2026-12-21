@@ -437,7 +437,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   }, orchMethods);
 
   const allSections = createOrchestratorSections({
-    getAgentName: () => ss.getAgentName(), getLanguage: () => ss.getLanguage(), getRoles: () => ss.getRoles(),
+    getAgentName: () => ss.getAgentName(), getUserName: () => ss.getUserName(), getLanguage: () => ss.getLanguage(), getRoles: () => ss.getRoles(),
     getExternalClients: () => ss.getExternalClients(), getEnvs: () => em.listEnvs(),
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), getIdentityDir: liveIdDir,
     getBuiltinMemoryState: () => ({ active: bm().isEffectiveActive(), sharedActive: bm().isSharedEffectiveActive() }),
