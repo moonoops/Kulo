@@ -49,7 +49,7 @@ export function ClusterStatusBanner({ controller: c }: { controller: ClusterFail
     <>
       {banner && (
         <div className="shrink-0 px-4 pt-3">
-          <StatusAlert status={banner.status} title={banner.title} className="flex items-center gap-3 rounded-2xl p-3" action={<div className="flex shrink-0 flex-wrap items-center gap-2">{banner.actions}</div>} />
+          <StatusAlert status={banner.status} title={banner.title} action={banner.actions} />
         </div>
       )}
       <ConfirmDialog

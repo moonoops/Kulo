@@ -90,7 +90,7 @@ export function OAuthSubscriptionModal({
           {session.status === "pending" && !(session.prompt?.type === "select" && !session.progressMessage) && (
             <div className={`flex items-center gap-2.5 ${BOX} text-sm text-foreground`}><Spinner size="sm" /><span>{normalizeClientOAuthProgress(session.progressMessage)}</span></div>
           )}
-          {session.status === "completed" && <StatusAlert status="success">{t("授权登录成功", "Signed in successfully")}</StatusAlert>}
+          {session.status === "completed" && <StatusAlert status="success" title={t("授权登录成功", "Signed in successfully")} />}
           {isTerminalFailure && (
             <StatusAlert status="danger">
               {session.error || (session.status === "cancelled" ? t("已取消登录", "Sign-in canceled") : t("授权登录失败", "Sign-in failed"))}

@@ -650,7 +650,7 @@ export function SettingsAssistantPanel(p: {
       </div>
       <div className="kulo-settings-assistant-footer flex shrink-0 flex-col gap-3" data-separated={hasScrollContent || undefined}>
         {(safeError || failure || !connected) && (
-          <Alert status={connected ? "danger" : "warning"} className="flex flex-col gap-2 rounded-2xl p-3">
+          <Alert status={connected ? "danger" : "warning"} className="flex flex-col gap-2">
             <Alert.Content className="flex flex-col gap-1 break-words text-xs">
               {safeError || !connected
                 ? (safeError || t("与中枢连接已断开，草稿已保留。", "Disconnected from the hub. Your draft is preserved."))

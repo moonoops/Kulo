@@ -1,10 +1,11 @@
 import { previewText } from "@kulo/protocol";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Button, Chip, Dropdown, Label, Spinner } from "@heroui/react";
 import type {
   ComputerPreviewSessionView, EnvNodeDescriptor, FriendlyErrorDescriptor, KuloLanguage,
-  LiveContextState, TicketCardView, TopicSummary,
+  LiveContextState, PersonalBridgeAccountView, TicketCardView, TopicSummary,
 } from "@kulo/protocol";
+import { PersonalBotIdentityPopover } from "../personal-bots/personal-bot-identity-editor";
 import { TaskStatus } from "../tasks/task-rail";
 import { StatusAlert } from "../../components/ui-primitives";
 import { KuloIcon } from "../../kulo-icon";
@@ -30,9 +31,9 @@ export function ArchivedTopicBar({ topicTitle, connected, onRestore }: { topicTi
   );
 }
 
-const DangerBanner = ({ title, align = "items-center", action, children }: { title?: string; align?: string; action?: ReactNode; children: ReactNode }) => (
+const DangerBanner = ({ title, action, children }: { title?: string; action?: ReactNode; children: ReactNode }) => (
   <div className="shrink-0 px-4 pt-3">
-    <StatusAlert status="danger" className={`flex ${align} gap-3 rounded-2xl p-3`} title={title} action={action}>{children}</StatusAlert>
+    <StatusAlert status="danger" title={title} action={action}>{children}</StatusAlert>
   </div>
 );
 
@@ -47,11 +48,11 @@ export function ConversationBanners(p: {
   return (
     <>
       {p.topBannerError && (
-        <DangerBanner align="items-start" title={p.topBannerError.desc.title} action={(
-          <div className="flex shrink-0 items-center gap-1.5">
+        <DangerBanner title={p.topBannerError.desc.title} action={(
+          <>
             {p.topBannerError.desc.suggestModelSettings && <Button size="sm" variant="tertiary" onPress={p.onOpenModelSettings}>{t("模型设置", "Models")}</Button>}
             <Button size="sm" variant="ghost" onPress={p.onClearTopError}>{t("关闭", "Close")}</Button>
-          </div>
+          </>
         )}>{p.topBannerError.desc.hint}</DangerBanner>
       )}
       {p.orphanedSubmission && !p.projectedTicketId && (
@@ -62,10 +63,10 @@ export function ConversationBanners(p: {
       )}
       {!p.topBannerError && p.failedTaskSubmission && (
         <DangerBanner action={(
-          <div className="flex shrink-0 items-center gap-1.5">
+          <>
             <Button size="sm" variant="ghost" onPress={p.onRecoverTask}>{t("编辑", "Edit")}</Button>
             {p.outboxReady && <Button size="sm" variant="primary" onPress={p.onRetryTask}>{t("重试发送", "Retry sending")}</Button>}
-          </div>
+          </>
         )}>{p.failedTaskSubmission.error || t("任务消息发送失败", "Could not send the task message")}</DangerBanner>
       )}
       {!p.projectedTicketId && p.viewingHistory && (
@@ -94,11 +95,14 @@ export interface WorkbenchTitlebarProps {
   previewSessions: ComputerPreviewSessionView[]; selectedPreviewId?: string;
   onOpenPreviewModal: (sessionId: string) => void;
   personalBotTitle?: string;
+  activePersonalBot?: PersonalBridgeAccountView | null;
+  onUpdatePersonalBot?: (accountId: string, patch: { displayName?: string; avatarUrl?: string }) => Promise<unknown>;
   onOpenPersonalBotSettings?: () => void;
 }
 
 export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
-  const { settingsMode, projectedTicketId, projectedCard, activeTopic, activeTopicTaskCount, previewSessions, personalBotTitle } = p;
+  const { settingsMode, projectedTicketId, projectedCard, activeTopic, activeTopicTaskCount, previewSessions, personalBotTitle, activePersonalBot } = p;
+  const [botEditOpen, setBotEditOpen] = useState(false);
   const inPersonalBot = !settingsMode && !projectedTicketId && Boolean(personalBotTitle);
   const inConv = !settingsMode && !projectedTicketId && !inPersonalBot;
   const pending = p.rightExpanded ? 0 : p.pendingResultCount ?? 0;
@@ -121,8 +125,29 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
         </h1>
         {projectedTicketId && projectedCard && !settingsMode && <TaskStatus {...projectedCard} />}
       </div>
+      {inPersonalBot && activePersonalBot && p.onUpdatePersonalBot && (
+        <PersonalBotIdentityPopover
+          bot={activePersonalBot}
+          connected={p.connected}
+          open={botEditOpen}
+          onOpenChange={setBotEditOpen}
+          placement="bottom end"
+          onSave={(patch) => p.onUpdatePersonalBot!(activePersonalBot.accountId, patch)}
+          trigger={(
+            <Button
+              size="sm"
+              isIconOnly
+              variant="ghost"
+              className="kulo-window-control"
+              aria-label={t(`设置 ${personalBotTitle} 的图标和名称`, `Customize ${personalBotTitle} icon and name`)}
+            >
+              <KuloIcon name="edit" size={18} />
+            </Button>
+          )}
+        />
+      )}
       {inPersonalBot && p.onOpenPersonalBotSettings && (
-        <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={t("管理个人助理", "Manage Personal Bots")} onPress={p.onOpenPersonalBotSettings}>
+        <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={t("管理第三方 Personal Agent", "Manage Personal Agents")} onPress={p.onOpenPersonalBotSettings}>
           <KuloIcon name="settings" size={18} />
         </Button>
       )}

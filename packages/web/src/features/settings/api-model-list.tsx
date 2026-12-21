@@ -216,7 +216,7 @@ export function AvailableModelsPane(props: BasePaneProps & {
   const { models, total, selectedKeys, loading, error, hasFetched, disabled, onDiscover, onSelectionChange, officialCatalog = false } = props;
   const { t } = useI18n();
   const loadLbl = t("正在获取模型列表", "Loading models");
-  const errAlert = error && <StatusAlert status="danger" className="rounded-xl p-3">{error}</StatusAlert>;
+  const errAlert = error && <StatusAlert status="danger">{error}</StatusAlert>;
   const retain = hasFetched && total > 0;
   const [title, searchLabel, listLabel, refreshLabel, zeroText] = officialCatalog
     ? [t("官方模型目录", "Official model catalog"), t("搜索官方模型目录", "Search official model catalog"), t("官方模型目录列表", "Official model catalog"), t("刷新目录", "Refresh catalog"), t("官方目录未返回模型", "The official catalog returned no models")]

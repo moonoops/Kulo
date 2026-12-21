@@ -83,7 +83,7 @@ export function SideQuestionDrawer({ open, sideQuestion: sq, loading, submitting
                 ))}
                 {stream && <article className="flex flex-col gap-2 text-sm text-foreground"><KuloMarkdown text={stream} /></article>}
                 {!stream && waiting && <div className="flex items-center gap-2 text-xs text-muted"><Spinner size="sm" /><span>{t("正在回答…", "Answering…")}</span></div>}
-                {visibleError && <StatusAlert status="danger"><span className="text-xs">{visibleError}</span></StatusAlert>}
+                {visibleError && <StatusAlert status="danger">{visibleError}</StatusAlert>}
               </div>
               <div className="flex shrink-0 flex-col gap-2 border-t border-border px-4 py-3">
                 <div className="flex items-end gap-2">

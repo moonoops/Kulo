@@ -17,14 +17,14 @@ export function VoiceCallErrorAlert({ call, retryDisabled = false, onRetry, onDi
   return (
     <div className="shrink-0 px-4 pt-3">
       <StatusAlert
-        status="danger" role="alert" className="flex flex-wrap items-start gap-3 rounded-2xl p-3"
+        status="danger" role="alert"
         title={call.startedAt !== undefined ? tr("通话已中断", "Call interrupted") : tr("无法开始通话", "Could not start call")}
         action={(
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <>
             {call.permissionRequired && <Button size="sm" variant="secondary" onPress={() => requestSystemPermissionHelp({ kind: "microphone" })}>{tr("检查权限", "Check permissions")}</Button>}
             <Button size="sm" variant="primary" isDisabled={retryDisabled} onPress={onRetry}>{tr("重新通话", "Call again")}</Button>
             <Button ref={closeButtonRef} size="sm" variant="ghost" onPress={onDismiss}>{tr("关闭", "Close")}</Button>
-          </div>
+          </>
         )}
       >
         <span className="scrollbar block max-h-24 w-full overflow-y-auto break-words text-xs">{call.error}</span>

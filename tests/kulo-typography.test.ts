@@ -103,6 +103,15 @@ describe("shared UI typography guard", () => {
     expect(fieldSelectors?.split(/,\s*/)).toEqual(expect.arrayContaining([".textfield", ".select"]));
   });
 
+  it("aligns Alert and Toast indicators with shared Kulo text line heights", () => {
+    const source = fs.readFileSync(path.join(web, "src/kulo-typography.css"), "utf8");
+    expect(source).toMatch(/\.kulo-ui \.alert__indicator\s*\{[^}]*height:\s*var\(--kulo-leading-body\);[^}]*padding:\s*0;/);
+    expect(source).toMatch(/\.kulo-ui \.alert:not\(:has\(\.alert__title\)\) \.alert__indicator\s*\{[^}]*height:\s*var\(--kulo-leading-caption\);/);
+    expect(source).toMatch(/\.kulo-ui \.alert__content\s*\{[^}]*min-width:\s*0;/);
+    expect(source).toMatch(/\.kulo-ui \.toast__indicator\s*\{[^}]*height:\s*var\(--kulo-leading-body\);[^}]*padding:\s*0;/);
+    expect(source).toMatch(/\.kulo-ui :is\(\.checkbox, \.radio\) > :is\(\.description, \.field-error\)\s*\{[^}]*padding-inline-start:\s*calc\(var\(--kulo-control-icon-size\) \+ var\(--kulo-control-gap\)\);/);
+  });
+
   it("gives the isolated search-suggestion document the same 14/20 body type", () => {
     const document = searchSuggestionsDocument("<p>Search result</p>");
     const style = /<style>([\s\S]*?)<\/style>/.exec(document)?.[1];

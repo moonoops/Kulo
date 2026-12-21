@@ -35,6 +35,25 @@ export const PERSONAL_BOT_CATALOG: readonly PersonalBotCatalogItem[] = [
     ],
   },
   {
+    kind: "muse",
+    name: "Meta Muse",
+    vendor: "Meta",
+    zhSummary: "连接 Meta Muse Personal Agent，一句话即可完成配置",
+    enSummary: "Connect Meta Muse with one pasted setup message",
+    platformUrl: "https://muse.ai",
+    zhPrimaryCta: "复制配置语并打开 Muse",
+    enPrimaryCta: "Copy setup message & open Muse",
+    zhSteps: [
+      "将复制的一句话直接粘贴到 Muse 对话框发送",
+      "在弹出的授权页点「允许连接」，自动同步名称",
+    ],
+    enSteps: [
+      "Paste the copied message into your Muse chat",
+      "Click Allow on the consent page to sync automatically",
+    ],
+    usesPromptSetup: true,
+  },
+  {
     kind: "grok-bot",
     name: "Grok Bot",
     vendor: "xAI",
@@ -51,25 +70,6 @@ export const PERSONAL_BOT_CATALOG: readonly PersonalBotCatalogItem[] = [
       "Paste the link in Grok Bot MCP settings",
       "Approve the connection — status updates automatically",
     ],
-  },
-  {
-    kind: "muse",
-    name: "Meta Muse",
-    vendor: "Meta",
-    zhSummary: "连接 Meta Muse 个人助理，一句话即可完成配置",
-    enSummary: "Connect Meta Muse with one pasted setup message",
-    platformUrl: "https://muse.ai",
-    zhPrimaryCta: "复制配置语并打开 Muse",
-    enPrimaryCta: "Copy setup message & open Muse",
-    zhSteps: [
-      "将复制的一句话直接粘贴到 Muse 对话框发送",
-      "在弹出的授权页点「允许连接」，自动同步名称",
-    ],
-    enSteps: [
-      "Paste the copied message into your Muse chat",
-      "Click Allow on the consent page to sync automatically",
-    ],
-    usesPromptSetup: true,
   },
   {
     kind: "gemini-agent",
@@ -95,8 +95,22 @@ export function personalBotCatalogItem(kind: P.PersonalExternalAgentKind): Perso
   return PERSONAL_BOT_CATALOG.find((item) => item.kind === kind) ?? PERSONAL_BOT_CATALOG[0]!;
 }
 
+const DEFAULT_SERVER_BIOS = new Set([
+  "OpenAI 常驻个人助理，支持通过 MCP 同步定时汇报与异步任务。",
+  "xAI 个人智能体，支持云端 MCP 桥接或本机桌面端直连协作。",
+  "Meta 个人云端助理，支持通过远程 MCP 同步进展与异步任务。",
+  "Google Gemini / Spark 个人助理，支持定时任务汇报与跨应用异步协作。",
+]);
+
 export function personalBotDisplayName(bot: Pick<P.PersonalBridgeAccountView, "displayName" | "label" | "agentKind">): string {
   return bot.displayName?.trim() || bot.label?.trim() || personalBotCatalogItem(bot.agentKind).name;
+}
+
+export function personalBotSubtitle(bot: Pick<P.PersonalBridgeAccountView, "agentKind" | "bio">): string {
+  const cat = personalBotCatalogItem(bot.agentKind);
+  const customBio = bot.bio?.trim();
+  if (customBio && !DEFAULT_SERVER_BIOS.has(customBio)) return `${cat.name} · ${customBio}`;
+  return `${cat.name} · ${cat.vendor}`;
 }
 
 export function personalBotStatusText(bot: Pick<P.PersonalBridgeAccountView, "enabled" | "connected" | "lastSeenAt">): {

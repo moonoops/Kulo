@@ -348,13 +348,15 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
       accountId: optStr(c.body.accountId, badReq("账号标识无效。")),
       displayName: optStr(c.body.displayName, badReq("助理名称无效。")),
       bio: optStr(c.body.bio, badReq("助理简介无效。")),
+      avatarUrl: optStr(c.body.avatarUrl, badReq("头像地址无效。")),
       enableOfficialRelay: optBool(c.body.enableOfficialRelay, badReq("中继开关无效。")),
       transport: rawTransport as P.PersonalBridgeTransport | undefined,
       localCdpUrl: optStr(c.body.localCdpUrl, badReq("本机调试地址无效。")),
       localBotId: optStr(c.body.localBotId, badReq("本机 Bot 标识无效。")),
+      ownerId: c.authority.principalId,
     }));
   }, {
-    keys: ["agentKind", "accountId", "displayName", "bio", "enableOfficialRelay", "transport", "localCdpUrl", "localBotId"],
+    keys: ["agentKind", "accountId", "displayName", "bio", "avatarUrl", "enableOfficialRelay", "transport", "localCdpUrl", "localBotId"],
     err: badReq("添加个人助理参数无效。"),
   }],
   ["PATCH", "/api/remote-agents/bots/:accountId", (c) => {
@@ -365,6 +367,7 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
     return c.hub.remoteAgents.updatePersonalBot(id, compact({
       displayName: optStr(c.body.displayName, badReq("助理名称无效。")),
       bio: optStr(c.body.bio, badReq("助理简介无效。")),
+      avatarUrl: optStr(c.body.avatarUrl, badReq("头像地址无效。")),
       enabled: optBool(c.body.enabled, badReq("启用开关无效。")),
       transport: rawTransport as P.PersonalBridgeTransport | undefined,
       localCdpUrl: optStr(c.body.localCdpUrl, badReq("本机调试地址无效。")),
@@ -372,9 +375,10 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
       webhookUrl: optStr(c.body.webhookUrl, badReq("Webhook 地址无效。")),
       webhookSecret: optStr(c.body.webhookSecret, badReq("Webhook 密钥无效。")),
       clearWebhook: optBool(c.body.clearWebhook, badReq("清除 Webhook 标志无效。")),
+      ownerId: c.authority.principalId,
     }));
   }, {
-    keys: ["displayName", "bio", "enabled", "transport", "localCdpUrl", "localBotId", "webhookUrl", "webhookSecret", "clearWebhook"],
+    keys: ["displayName", "bio", "avatarUrl", "enabled", "transport", "localCdpUrl", "localBotId", "webhookUrl", "webhookSecret", "clearWebhook"],
     err: badReq("更新个人助理参数无效。"),
   }],
   ["DELETE", "/api/remote-agents/bots/:accountId", async (c) => {

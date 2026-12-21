@@ -358,7 +358,7 @@ export function ModelsModule({
         }
       >
         {connError && (
-          <StatusAlert status="danger" className="rounded-2xl p-3" action={!(errorArea === "connections" && modelDraft.error) ? actionBtn(t("重试", "Retry"), () => void loadProviders()) : undefined}>
+          <StatusAlert status="danger" action={!(errorArea === "connections" && modelDraft.error) ? actionBtn(t("重试", "Retry"), () => void loadProviders()) : undefined}>
             {typeof connError === "string" ? connError : (connError instanceof Error ? connError.message : t("加载模型连接失败", "Failed to load model connections"))}
           </StatusAlert>
         )}
@@ -405,7 +405,7 @@ export function ModelsModule({
           />
         </SettingsList>
         {defaultError && (
-          <StatusAlert status="danger" className="rounded-2xl p-3">{defaultError}</StatusAlert>
+          <StatusAlert status="danger">{defaultError}</StatusAlert>
         )}
       </SettingsSection>
       <BackgroundModelSection
@@ -429,11 +429,11 @@ export function ModelsModule({
       <ConfirmDialog
         open={Boolean(deleteConfirm)}
         title={isOauthDel ? t(`移除订阅接入「${delLbl}」？`, `Remove subscription “${delLbl}”?`) : t(`删除 API 接入「${delLbl}」？`, `Delete API connection “${delLbl}”?`)}
-        description={deleteConfirm ? <>{`${isOauthDel
+        description={deleteConfirm ? <div className="flex flex-col gap-3"><p className="m-0">{`${isOauthDel
           ? t(`将清除本地保存的「${delLbl}」OAuth 登录凭据；若当前默认模型来自该订阅，将清空默认模型选择。`, `This will clear the locally saved OAuth credentials for “${delLbl}”. If the default model uses this subscription, the default model selection will be cleared.`)
-          : t(`将移除「${delLbl}」及其已保存的 API 密钥配置；此操作不可恢复。`, `This will remove “${delLbl}” and its saved API key. This cannot be undone.`)}${bgSuffix}`}
+          : t(`将移除「${delLbl}」及其已保存的 API 密钥配置；此操作不可恢复。`, `This will remove “${delLbl}” and its saved API key. This cannot be undone.`)}${bgSuffix}`}</p>
           {needsBgCheck && deletionCheck.error && <StatusAlert status="danger">{deletionCheck.error}</StatusAlert>}
-        </> : undefined}
+        </div> : undefined}
         isConfirmDisabled={!connected || (needsBgCheck && (deletionCheck.loading || !checked))}
         confirmLabel={t("确认删除", "Confirm removal")} status="danger" isPending={modelDraft.saving || authBusy}
         onCancel={() => setDeleteConfirm(null)} onConfirm={() => void confirmDelete()}

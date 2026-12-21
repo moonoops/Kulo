@@ -4,6 +4,9 @@ import { hubFetch, readBoundedResponseText } from "./core/http-client.js";
 import { asRecord } from "./core/validation.js";
 import { assertResolvedLocalModelEndpoint, isPrivateLocalModelEndpoint } from "./local-model-endpoint.js";
 import { parseStrictHttpUrl, providerAuthHeaders } from "./provider-connections.js";
+import { formatQwen3EmbedInput } from "./rawrag-local-presets.js";
+
+const QWEN3_EMBED_MODEL_RE = /qwen3[-_]?embed/i;
 
 const MAX_BATCH = 32;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -197,7 +200,10 @@ async function embedBatch(
   }
 
   const endpoint = base.endsWith("/embeddings") ? base : `${base}/embeddings`;
-  const json = asRecord(await postJson(endpoint, headers, { model: conn.modelId, input: texts }, opts, DEFAULT_EMBED_TIMEOUT_MS));
+  const formattedInput = QWEN3_EMBED_MODEL_RE.test(conn.modelId)
+    ? texts.map((t) => formatQwen3EmbedInput(t, inputType))
+    : texts;
+  const json = asRecord(await postJson(endpoint, headers, { model: conn.modelId, input: formattedInput }, opts, DEFAULT_EMBED_TIMEOUT_MS));
   const data = Array.isArray(json?.data) ? json.data : undefined;
   if (!data || data.length !== texts.length) fail("rawrag_invalid_response", 502, false, "Embedding 接口返回数量不匹配。");
   const indexed = data.map((raw, pos) => {

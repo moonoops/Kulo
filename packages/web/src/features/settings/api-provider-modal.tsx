@@ -355,7 +355,7 @@ export function ApiProviderModal({
           />
         ) : <div className="kulo-api-model-grid">{availPane}{addedPane}</div>}
       </div>
-      {visibleError && <StatusAlert status="danger" className="rounded-xl p-3">{visibleError}</StatusAlert>}
+      {visibleError && <StatusAlert status="danger">{visibleError}</StatusAlert>}
     </AppModal>
   );
 }

@@ -17,11 +17,22 @@ export interface RawRagConfig {
 
 export type RawRagEmbeddingState = "unconfigured" | "unprepared" | "preparing" | "ready" | "error";
 export type RawRagRerankState = "disabled" | "unprepared" | "preparing" | "ready" | "error";
+export type RawRagLocalPresetTier = "standard" | "high";
+export type RawRagLocalPresetState = "unprepared" | "preparing" | "ready" | "error";
 
 export interface RawRagModelRuntimeStatus<S extends string = string> {
   state: S;
   progress?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
   dim?: number;
+  error?: string;
+}
+
+export interface RawRagEngineStatus {
+  available: boolean;
+  backend: "metal" | "vulkan" | "cpu";
+  tag?: string;
   error?: string;
 }
 
@@ -37,6 +48,7 @@ export interface RawRagIndexingStatus {
 export interface RawRagRuntimeStatus {
   active: boolean;
   degradedReason?: string;
+  engine?: RawRagEngineStatus;
   embedding: RawRagModelRuntimeStatus<RawRagEmbeddingState>;
   rerank: RawRagModelRuntimeStatus<RawRagRerankState>;
   indexing: RawRagIndexingStatus;
@@ -45,13 +57,32 @@ export interface RawRagRuntimeStatus {
 export interface RawRagLocalEmbeddingPreset {
   id: string;
   label: string;
+  tier: RawRagLocalPresetTier;
   sizeMb: number;
+  bytes: number;
   dim: number;
+  state: RawRagLocalPresetState;
+  progress?: number;
+  downloadedBytes?: number;
+  error?: string;
 }
 
 export interface RawRagLocalRerankPreset {
   id: string;
   label: string;
+  tier: RawRagLocalPresetTier;
+  sizeMb: number;
+  bytes: number;
+  state: RawRagLocalPresetState;
+  progress?: number;
+  downloadedBytes?: number;
+  error?: string;
+}
+
+export interface RawRagLegacyLocalModel {
+  id: string;
+  label: string;
+  bytes: number;
   sizeMb: number;
 }
 
@@ -62,6 +93,7 @@ export interface RawRagStateView {
     embedding: RawRagLocalEmbeddingPreset[];
     rerank: RawRagLocalRerankPreset[];
   };
+  legacyModels: RawRagLegacyLocalModel[];
 }
 
 export interface RawRagUpdateRequest {
@@ -72,7 +104,17 @@ export interface RawRagUpdateRequest {
 }
 
 export interface RawRagPrepareRequest {
-  target: "embedding" | "rerank" | "all";
+  target?: "embedding" | "rerank" | "all";
+  presetId?: string;
+}
+
+export interface RawRagCancelRequest {
+  presetId?: string;
+}
+
+export interface RawRagDeleteRequest {
+  presetId?: string;
+  allLegacy?: boolean;
 }
 
 export interface RawRagTestResult {

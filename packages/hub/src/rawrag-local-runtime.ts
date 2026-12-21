@@ -1,160 +1,70 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
-import { fileURLToPath } from "node:url";
 import type * as P from "@kulo/protocol";
-import { l2Normalize } from "./memory-text-tokens.js";
-import { hubFetch } from "./core/http-client.js";
 import type { RawRagRerankHit } from "./rawrag-client.js";
+import {
+  detectDefaultBackend,
+  downloadPresetToDir,
+  failLocal,
+  LocalRawRagError,
+  resolveBundledLlamaServerPath,
+  SAFE_DIR_ID_RE,
+  scanLegacyModelDirs,
+  verifyPresetDir,
+} from "./rawrag-local-cache.js";
+import {
+  DEFAULT_LOCAL_EMBEDDING_PRESET,
+  DEFAULT_LOCAL_RERANK_PRESET,
+  LOCAL_EMBEDDING_PRESETS,
+  LOCAL_RERANK_PRESETS,
+  findLocalRawRagPreset,
+  findLocalRawRagPresetById,
+  formatQwen3EmbedInput,
+  isAllowedModelDownloadHost,
+  normalizeAndTruncateVector,
+  type LocalRawRagDownloadSource,
+  type LocalRawRagPresetSpec,
+  type LocalRawRagRole,
+} from "./rawrag-local-presets.js";
 
-export type LocalRawRagRole = "embedding" | "rerank";
+export {
+  DEFAULT_LOCAL_EMBEDDING_PRESET,
+  DEFAULT_LOCAL_RERANK_PRESET,
+  LOCAL_EMBEDDING_PRESETS,
+  LOCAL_RERANK_PRESETS,
+  LocalRawRagError,
+  findLocalRawRagPreset,
+  findLocalRawRagPresetById,
+  isAllowedModelDownloadHost,
+  resolveBundledLlamaServerPath,
+  type LocalRawRagDownloadSource,
+  type LocalRawRagPresetSpec,
+  type LocalRawRagRole,
+};
 
-export interface LocalRawRagPresetFile {
-  remotePath: string;
-  localName: string;
-  bytes: number;
-  sha256: string;
-}
-
-export interface LocalRawRagPresetSpec {
-  id: string;
-  role: LocalRawRagRole;
-  label: string;
-  sizeMb: number;
-  dim?: number;
-  mode: "e5" | "plain" | "xlmr-rerank";
-  repo: string;
-  rev: string;
-  files: readonly LocalRawRagPresetFile[];
-}
-
-export const LOCAL_EMBEDDING_PRESETS: readonly LocalRawRagPresetSpec[] = [
-  {
-    id: "local-e5-small",
-    role: "embedding",
-    label: "multilingual-e5-small (int8)",
-    sizeMb: 129,
-    dim: 384,
-    mode: "e5",
-    repo: "Xenova/multilingual-e5-small",
-    rev: "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
-    files: [
-      {
-        remotePath: "onnx/model_quantized.onnx",
-        localName: "model_quantized.onnx",
-        bytes: 118_308_185,
-        sha256: "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
-      },
-      {
-        remotePath: "tokenizer.json",
-        localName: "tokenizer.json",
-        bytes: 17_082_730,
-        sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
-      },
-    ],
-  },
-];
-
-export const LOCAL_RERANK_PRESETS: readonly LocalRawRagPresetSpec[] = [
-  {
-    id: "local-bge-reranker-base",
-    role: "rerank",
-    label: "bge-reranker-base (int8)",
-    sizeMb: 282,
-    mode: "xlmr-rerank",
-    repo: "Xenova/bge-reranker-base",
-    rev: "280bcc27a84e0b898c251e06fddb25171bd9b101",
-    files: [
-      {
-        remotePath: "onnx/model_quantized.onnx",
-        localName: "model_quantized.onnx",
-        bytes: 279_301_077,
-        sha256: "dd98f3e67837d23210a6b7550c08cced4f61845b940ac45be3565840a10f3244",
-      },
-      {
-        remotePath: "tokenizer.json",
-        localName: "tokenizer.json",
-        bytes: 17_098_079,
-        sha256: "48564c5c7d3fa64d85d95e65414a542385f88b0f128fd8d4163fd7a57f2be05c",
-      },
-    ],
-  },
-];
-
-export const DEFAULT_LOCAL_EMBEDDING_PRESET = LOCAL_EMBEDDING_PRESETS[0]!.id;
-export const DEFAULT_LOCAL_RERANK_PRESET = LOCAL_RERANK_PRESETS[0]!.id;
-
-const ALL_PRESETS = new Map<string, LocalRawRagPresetSpec>(
-  [...LOCAL_EMBEDDING_PRESETS, ...LOCAL_RERANK_PRESETS].map((p) => [p.id, p]),
-);
-const WORKER_FILE = fileURLToPath(new URL("../scripts/rawrag-model-worker.mjs", import.meta.url));
 const IDLE_TTL_MS = 5 * 60_000;
-const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 const HARD_RPC_WATCHDOG_MS = 30_000;
-const HARD_LOAD_WATCHDOG_MS = 60_000;
+const HARD_LOAD_WATCHDOG_MS = 90_000;
 const MAX_CONSECUTIVE_INTERACTIVE = 5;
-
-export function findLocalRawRagPreset(role: LocalRawRagRole, presetId?: string): LocalRawRagPresetSpec | undefined {
-  if (!presetId) return undefined;
-  const spec = ALL_PRESETS.get(presetId);
-  return spec && spec.role === role ? spec : undefined;
-}
-
-export function isAllowedHfDownloadHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  return h === "huggingface.co" || h.endsWith(".huggingface.co") || h.endsWith(".hf.co");
-}
-
-function childEnv(forceSingleThread = false): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { LANG: "C.UTF-8" };
-  for (const k of ["PATH", "HOME", "SystemRoot", "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "KULO_RAWRAG_WASM_THREADS"]) {
-    if (process.env[k]) env[k] = process.env[k];
-  }
-  if (forceSingleThread && !env.KULO_RAWRAG_WASM_THREADS) {
-    env.KULO_RAWRAG_WASM_THREADS = "1";
-  }
-  return env;
-}
-
-export class LocalRawRagError extends Error {
-  constructor(readonly code: string, message: string) {
-    super(message);
-    this.name = "LocalRawRagError";
-  }
-}
-
-function fail(code: string, msg: string): never {
-  throw new LocalRawRagError(code, msg);
-}
-
-async function verifyPresetDir(dir: string, spec: LocalRawRagPresetSpec, verifySha: boolean): Promise<boolean> {
-  for (const f of spec.files) {
-    const abs = path.join(dir, f.localName);
-    let st;
-    try {
-      st = await fs.lstat(abs);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw e;
-    }
-    if (!st.isFile() || st.isSymbolicLink() || st.size !== f.bytes) return false;
-    if (verifySha) {
-      const h = createHash("sha256");
-      for await (const c of createReadStream(abs)) h.update(c as Buffer);
-      if (h.digest("hex") !== f.sha256) return false;
-    }
-  }
-  return true;
-}
+const LOW_RAM_BYTES = 24 * 1024 * 1024 * 1024;
+const LARGE_MODEL_BYTES = 1_500_000_000;
 
 export interface LocalRawRagPresetStatus {
-  state: "unprepared" | "preparing" | "ready" | "error";
+  state: P.RawRagLocalPresetState;
   progress?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
   dim?: number;
   error?: string;
+}
+
+export interface LocalRawRagEngineInfo extends P.RawRagEngineStatus {
+  binaryPath?: string;
 }
 
 export interface LocalRawRagRuntimeOptions {
@@ -162,46 +72,95 @@ export interface LocalRawRagRuntimeOptions {
   fetch?: typeof globalThis.fetch;
   allowExternalDownloadInTest?: boolean;
   onStatus?: () => void;
-  workerScript?: string;
+  serverBinary?: string;
+  serverCommand?: readonly string[];
+  localFetch?: typeof globalThis.fetch;
+  idleTtlMs?: number;
 }
 
 type RpcPriority = "interactive" | "background";
 
-interface QueuedRpc {
-  payload: Record<string, unknown>;
+interface QueuedTask<T> {
   priority: RpcPriority;
   hardTimeoutMs: number;
   softTimer?: ReturnType<typeof setTimeout>;
   cancelled: boolean;
   settled: boolean;
-  resolve: (v: Record<string, unknown>) => void;
+  run: (signal: AbortSignal) => Promise<T>;
+  resolve: (v: T) => void;
   reject: (e: Error) => void;
-  onLateResolve?: (v: Record<string, unknown>) => void;
+  onLateResolve?: (v: T) => void;
 }
 
-interface PendingRpc {
-  entry: QueuedRpc;
-  hardTimer: ReturnType<typeof setTimeout>;
+interface RoleSlot {
+  role: LocalRawRagRole;
+  presetId: string;
+  spec: LocalRawRagPresetSpec;
+  port: number;
+  apiKey: string;
+  child: ChildProcess;
+  gpuOffload: boolean;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  stderrTail: string[];
+}
+
+interface RoleQueueState {
+  active: boolean;
+  activeController: AbortController | null;
+  interactive: QueuedTask<unknown>[];
+  background: QueuedTask<unknown>[];
+  interactiveStreak: number;
+  drainResolvers: Array<() => void>;
+}
+
+const createRoleQueue = (): RoleQueueState => ({
+  active: false,
+  activeController: null,
+  interactive: [],
+  background: [],
+  interactiveStreak: 0,
+  drainResolvers: [],
+});
+
+async function allocateLoopbackPort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+function serverEnv(binaryPath: string, apiKey: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { LANG: "C.UTF-8", LLAMA_API_KEY: apiKey };
+  for (const k of ["PATH", "HOME", "SystemRoot", "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "XDG_CACHE_HOME", "VK_ICD_FILENAMES", "LD_LIBRARY_PATH"]) {
+    if (process.env[k]) env[k] = process.env[k];
+  }
+  if (process.platform === "linux") {
+    const binDir = path.dirname(binaryPath);
+    env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${binDir}:${env.LD_LIBRARY_PATH}` : binDir;
+  }
+  return env;
 }
 
 export class LocalRawRagRuntime {
   readonly #opts: LocalRawRagRuntimeOptions;
   readonly #cacheRoot: string;
   readonly #life = new AbortController();
-  readonly #interactiveQueue: QueuedRpc[] = [];
-  readonly #backgroundQueue: QueuedRpc[] = [];
   readonly #statusMap = new Map<string, LocalRawRagPresetStatus>();
-  readonly #prepInflight = new Map<string, Promise<void>>();
-  readonly #loadInflight = new Map<LocalRawRagRole, { presetId: string; promise: Promise<{ dim?: number }> }>();
-  #child: ChildProcess | null = null;
-  #pending = new Map<number, PendingRpc>();
-  #drainResolvers: Array<() => void> = [];
-  #activeRpc = false;
-  #interactiveStreak = 0;
-  #forceSingleThread = false;
-  #nextId = 1;
-  #loadedRole = new Map<LocalRawRagRole, string>();
-  #idleTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly #prepInflight = new Map<string, { promise: Promise<void>; controller: AbortController }>();
+  readonly #activePrepDirs = new Set<string>();
+  readonly #slots: Record<LocalRawRagRole, RoleSlot | null> = { embedding: null, rerank: null };
+  readonly #startInflight = new Map<LocalRawRagRole, { presetId: string; promise: Promise<RoleSlot> }>();
+  readonly #queues: Record<LocalRawRagRole, RoleQueueState> = {
+    embedding: createRoleQueue(),
+    rerank: createRoleQueue(),
+  };
+  #forceCpu = false;
   #closed = false;
 
   constructor(opts: LocalRawRagRuntimeOptions) {
@@ -209,11 +168,21 @@ export class LocalRawRagRuntime {
     this.#cacheRoot = path.join(path.resolve(opts.stateDir), "cache", "rawrag-models");
   }
 
-  listPresets(): P.RawRagStateView["localPresets"] {
-    return {
-      embedding: LOCAL_EMBEDDING_PRESETS.map((p) => ({ id: p.id, label: p.label, sizeMb: p.sizeMb, dim: p.dim ?? 384 })),
-      rerank: LOCAL_RERANK_PRESETS.map((p) => ({ id: p.id, label: p.label, sizeMb: p.sizeMb })),
-    };
+  getEngineInfo(): LocalRawRagEngineInfo {
+    if (this.#opts.serverCommand?.length) {
+      return { available: true, backend: detectDefaultBackend(), binaryPath: this.#opts.serverCommand[0] };
+    }
+    const override = this.#opts.serverBinary ?? process.env.KULO_RAWRAG_LLAMA_SERVER;
+    if (override) {
+      return existsSync(override)
+        ? { available: true, backend: detectDefaultBackend(), binaryPath: override }
+        : { available: false, backend: detectDefaultBackend(), error: "指定的本地 GPU 推理引擎路径不存在。" };
+    }
+    const bundled = resolveBundledLlamaServerPath();
+    if (bundled.binaryPath) {
+      return { available: true, backend: bundled.backend, tag: bundled.tag, binaryPath: bundled.binaryPath };
+    }
+    return { available: false, backend: bundled.backend, error: "未找到内置 GPU 推理引擎（llama-server），请重新安装或升级 Kulo。" };
   }
 
   presetDir(presetId: string): string {
@@ -226,522 +195,527 @@ export class LocalRawRagRuntime {
     const cached = this.#statusMap.get(presetId);
     if (cached && (cached.state === "preparing" || cached.state === "error")) return { ...cached };
     const ok = await verifyPresetDir(this.presetDir(presetId), spec, false).catch(() => false);
-    if (ok) {
-      const ready: LocalRawRagPresetStatus = { state: "ready", ...(spec.dim ? { dim: spec.dim } : {}) };
-      this.#statusMap.set(presetId, ready);
-      return ready;
-    }
-    const unp: LocalRawRagPresetStatus = { state: "unprepared" };
-    this.#statusMap.set(presetId, unp);
-    return unp;
+    const next: LocalRawRagPresetStatus = ok
+      ? { state: "ready", downloadedBytes: spec.bytes, totalBytes: spec.bytes, ...(spec.dim ? { dim: spec.dim } : {}) }
+      : { state: "unprepared", totalBytes: spec.bytes };
+    this.#statusMap.set(presetId, next);
+    return next;
+  }
+
+  async listPresetsWithStatus(): Promise<P.RawRagStateView["localPresets"]> {
+    const mapPreset = async <T extends P.RawRagLocalEmbeddingPreset | P.RawRagLocalRerankPreset>(spec: LocalRawRagPresetSpec): Promise<T> => {
+      const st = await this.getStatus(spec.role, spec.id);
+      return {
+        id: spec.id,
+        label: spec.label,
+        tier: spec.tier,
+        sizeMb: spec.sizeMb,
+        bytes: spec.bytes,
+        ...(spec.role === "embedding" ? { dim: spec.dim ?? 1024 } : {}),
+        state: st.state,
+        ...(st.progress !== undefined ? { progress: st.progress } : {}),
+        ...(st.downloadedBytes !== undefined ? { downloadedBytes: st.downloadedBytes } : {}),
+        ...(st.error ? { error: st.error } : {}),
+      } as T;
+    };
+    const [embedding, rerank] = await Promise.all([
+      Promise.all(LOCAL_EMBEDDING_PRESETS.map((p) => mapPreset<P.RawRagLocalEmbeddingPreset>(p))),
+      Promise.all(LOCAL_RERANK_PRESETS.map((p) => mapPreset<P.RawRagLocalRerankPreset>(p))),
+    ]);
+    return { embedding, rerank };
+  }
+
+  listLegacyModels(): Promise<P.RawRagLegacyLocalModel[]> {
+    return scanLegacyModelDirs(this.#cacheRoot, this.#activePrepDirs);
   }
 
   #setStatus(presetId: string, next: LocalRawRagPresetStatus): void {
     const prev = this.#statusMap.get(presetId);
-    if (prev?.state === next.state && prev?.progress === next.progress && prev?.error === next.error && prev?.dim === next.dim) return;
+    if (
+      prev?.state === next.state
+      && prev?.progress === next.progress
+      && prev?.downloadedBytes === next.downloadedBytes
+      && prev?.error === next.error
+      && prev?.dim === next.dim
+    ) return;
     this.#statusMap.set(presetId, next);
     this.#opts.onStatus?.();
   }
 
-  prepare(role: LocalRawRagRole, presetId: string): Promise<void> {
+  startPrepare(role: LocalRawRagRole, presetId: string): Promise<void> {
     if (this.#closed) return Promise.reject(new LocalRawRagError("rawrag_closed", "本地 RawRAG 运行时已关闭。"));
     const spec = findLocalRawRagPreset(role, presetId);
     if (!spec) return Promise.reject(new LocalRawRagError("rawrag_unknown_preset", "未知的本机模型预设。"));
     const existing = this.#prepInflight.get(presetId);
-    if (existing) return existing;
-    const task = this.#prepareImpl(spec)
+    if (existing) return existing.promise;
+
+    const controller = new AbortController();
+    this.#setStatus(spec.id, { state: "preparing", progress: 0, downloadedBytes: 0, totalBytes: spec.bytes });
+    const promise = this.#prepareImpl(spec, controller.signal)
       .catch((err) => {
+        if (controller.signal.aborted && !this.#closed) {
+          this.#setStatus(presetId, { state: "unprepared", totalBytes: spec.bytes });
+          return;
+        }
         if (!this.#closed) {
-          const msg = err instanceof LocalRawRagError ? err.message : "本机离线模型准备失败，请重试。";
-          this.#setStatus(presetId, { state: "error", error: msg });
+          const msg = err instanceof LocalRawRagError ? err.message : "本机模型下载失败，请检查网络后重试。";
+          this.#setStatus(presetId, { state: "error", error: msg, totalBytes: spec.bytes });
         }
         throw err;
       })
       .finally(() => {
-        if (this.#prepInflight.get(presetId) === task) this.#prepInflight.delete(presetId);
+        if (this.#prepInflight.get(presetId)?.promise === promise) this.#prepInflight.delete(presetId);
       });
-    this.#prepInflight.set(presetId, task);
-    return task;
+    this.#prepInflight.set(presetId, { promise, controller });
+    return promise;
   }
 
-  async #prepareImpl(spec: LocalRawRagPresetSpec): Promise<void> {
-    this.#setStatus(spec.id, { state: "preparing", progress: 0 });
+  prepare(role: LocalRawRagRole, presetId: string): Promise<void> {
+    return this.startPrepare(role, presetId);
+  }
+
+  async cancelPrepare(presetId?: string): Promise<void> {
+    const targets = presetId
+      ? (this.#prepInflight.has(presetId) ? [[presetId, this.#prepInflight.get(presetId)!] as const] : [])
+      : [...this.#prepInflight.entries()];
+    for (const [id, entry] of targets) {
+      entry.controller.abort();
+      await entry.promise.catch(() => {});
+      const spec = findLocalRawRagPresetById(id);
+      if (spec) {
+        const ready = await verifyPresetDir(this.presetDir(id), spec, false).catch(() => false);
+        this.#setStatus(id, ready
+          ? { state: "ready", downloadedBytes: spec.bytes, totalBytes: spec.bytes, ...(spec.dim ? { dim: spec.dim } : {}) }
+          : { state: "unprepared", totalBytes: spec.bytes });
+      }
+    }
+  }
+
+  async deletePreset(presetId: string): Promise<{ deleted: boolean; isLegacy: boolean }> {
+    if (!SAFE_DIR_ID_RE.test(presetId) || presetId === "." || presetId === "..") {
+      failLocal("invalid_rawrag_delete", "无效的模型标识。");
+    }
+    const spec = findLocalRawRagPresetById(presetId);
+    if (spec) {
+      await this.cancelPrepare(presetId);
+      if (this.#slots[spec.role]?.presetId === presetId) await this.#stopSlot(spec.role, "deleted");
+      const targetDir = this.presetDir(presetId);
+      const existed = existsSync(targetDir);
+      await fs.rm(targetDir, { recursive: true, force: true });
+      this.#setStatus(presetId, { state: "unprepared", totalBytes: spec.bytes });
+      return { deleted: existed, isLegacy: false };
+    }
+    const targetDir = path.join(this.#cacheRoot, presetId);
+    if (path.dirname(targetDir) !== this.#cacheRoot || presetId.startsWith(".prepare-")) {
+      failLocal("invalid_rawrag_delete", "无效的旧版模型目录。");
+    }
+    let st;
+    try { st = await fs.lstat(targetDir); } catch { return { deleted: false, isLegacy: true }; }
+    if (!st.isDirectory() || st.isSymbolicLink()) failLocal("invalid_rawrag_delete", "无效的旧版模型目录。");
+    await fs.rm(targetDir, { recursive: true, force: true });
+    this.#opts.onStatus?.();
+    return { deleted: true, isLegacy: true };
+  }
+
+  async deleteAllLegacyModels(): Promise<number> {
+    let count = 0;
+    for (const item of await this.listLegacyModels()) {
+      if ((await this.deletePreset(item.id)).deleted) count += 1;
+    }
+    return count;
+  }
+
+  async #prepareImpl(spec: LocalRawRagPresetSpec, cancelSignal: AbortSignal): Promise<void> {
+    if (!this.#opts.fetch) {
+      const engine = this.getEngineInfo();
+      if (!engine.available) failLocal("rawrag_engine_missing", engine.error ?? "未找到内置 GPU 推理引擎（llama-server）。");
+    }
     await fs.mkdir(this.#cacheRoot, { recursive: true, mode: 0o700 });
     const targetDir = this.presetDir(spec.id);
     if (!await verifyPresetDir(targetDir, spec, true)) {
       if (process.env.VITEST && !this.#opts.fetch && !this.#opts.allowExternalDownloadInTest) {
-        fail("rawrag_download_disabled", "测试环境已禁用外网下载本机模型。");
+        failLocal("rawrag_download_disabled", "测试环境已禁用外网下载本机模型。");
       }
-      await this.#downloadPreset(spec, targetDir);
+      await downloadPresetToDir({
+        cacheRoot: this.#cacheRoot,
+        spec,
+        targetDir,
+        activePrepDirs: this.#activePrepDirs,
+        lifeSignal: this.#life.signal,
+        cancelSignal,
+        customFetch: this.#opts.fetch,
+        onProgress: (progress, downloadedBytes, totalBytes) => {
+          this.#setStatus(spec.id, { state: "preparing", progress, downloadedBytes, totalBytes });
+        },
+      });
     }
+    cancelSignal.throwIfAborted();
     this.#life.signal.throwIfAborted();
-    this.#setStatus(spec.id, { state: "preparing", progress: 96 });
-    const loaded = await this.#ensureLoaded(spec, 60_000);
-    this.#life.signal.throwIfAborted();
-    this.#setStatus(spec.id, { state: "ready", progress: 100, ...(loaded.dim ? { dim: loaded.dim } : spec.dim ? { dim: spec.dim } : {}) });
+    this.#setStatus(spec.id, {
+      state: "ready",
+      progress: 100,
+      downloadedBytes: spec.bytes,
+      totalBytes: spec.bytes,
+      ...(spec.dim ? { dim: spec.dim } : {}),
+    });
   }
 
-  async #downloadPreset(spec: LocalRawRagPresetSpec, targetDir: string): Promise<void> {
-    const tmpDir = await fs.mkdtemp(path.join(this.#cacheRoot, `.prepare-${spec.id}-`));
-    const totalBytes = spec.files.reduce((sum, f) => sum + f.bytes, 0);
-    let doneBytes = 0;
-    try {
-      for (const file of spec.files) {
-        const dest = path.join(tmpDir, file.localName);
-        await this.#downloadFile(
-          `https://huggingface.co/${spec.repo}/resolve/${spec.rev}/${file.remotePath}`,
-          dest,
-          file.bytes,
-          file.sha256,
-          (delta) => {
-            doneBytes += delta;
-            this.#setStatus(spec.id, { state: "preparing", progress: Math.min(94, Math.floor((doneBytes / totalBytes) * 94)) });
-          },
-        );
+  #bumpSlotIdle(slot: RoleSlot): void {
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    slot.idleTimer = setTimeout(() => { void this.#stopSlot(slot.role, "idle"); }, this.#opts.idleTtlMs ?? IDLE_TTL_MS);
+    slot.idleTimer.unref?.();
+  }
+
+  async #stopSlot(role: LocalRawRagRole, reason: string): Promise<void> {
+    const slot = this.#slots[role];
+    this.#slots[role] = null;
+    this.#startInflight.delete(role);
+    const q = this.#queues[role];
+    q.activeController?.abort();
+    q.activeController = null;
+    if (slot) {
+      if (slot.idleTimer) clearTimeout(slot.idleTimer);
+      slot.idleTimer = null;
+      const child = slot.child;
+      if (!child.killed && child.exitCode === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} resolve(); }, 2_000);
+          timer.unref?.();
+          child.once("exit", () => { clearTimeout(timer); resolve(); });
+          try { child.kill("SIGTERM"); } catch { clearTimeout(timer); resolve(); }
+        });
       }
-      if (!await verifyPresetDir(tmpDir, spec, true)) {
-        fail("rawrag_model_checksum", "本机模型校验失败，请重试。");
-      }
-      await fs.rm(targetDir, { recursive: true, force: true });
-      await fs.rename(tmpDir, targetDir);
-    } catch (err) {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-      throw err;
-    }
-  }
-
-  async #downloadFile(
-    rawUrl: string,
-    destPath: string,
-    expectedBytes: number,
-    expectedSha256: string,
-    onProgress: (deltaBytes: number) => void,
-  ): Promise<void> {
-    const sig = AbortSignal.any([this.#life.signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]);
-    let url = new URL(rawUrl);
-    let res: Response | undefined;
-    for (let hop = 0; hop <= 5; hop++) {
-      if (url.protocol !== "https:" || !isAllowedHfDownloadHost(url.hostname) || url.username || url.password) {
-        fail("rawrag_download_origin", "本机模型下载来源不在安全白名单内。");
-      }
-      res = this.#opts.fetch
-        ? await this.#opts.fetch(url, { signal: sig, redirect: "manual" })
-        : await hubFetch(url, { signal: sig, redirect: "manual", timeoutMs: 0 });
-      if (![301, 302, 303, 307, 308].includes(res.status)) break;
-      const loc = res.headers.get("location");
-      await res.body?.cancel().catch(() => {});
-      if (!loc || hop === 5) fail("rawrag_download_redirect", "本机模型下载跳转失败。");
-      url = new URL(loc, url);
-    }
-    if (!res?.ok || !res.body) {
-      await res?.body?.cancel().catch(() => {});
-      fail("rawrag_download_failed", "本机模型下载失败，请检查网络或代理设置后重试。");
-    }
-    const decl = res.headers.get("content-length");
-    if (decl && Number(decl) !== expectedBytes) {
-      await res.body.cancel().catch(() => {});
-      fail("rawrag_download_size", "本机模型文件大小与预期不符。");
-    }
-    const out = await fs.open(destPath, "wx", 0o600);
-    const reader = res.body.getReader();
-    const hash = createHash("sha256");
-    let written = 0;
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        sig.throwIfAborted();
-        if (!value?.byteLength) continue;
-        if ((written += value.byteLength) > expectedBytes) fail("rawrag_download_size", "本机模型超出预期大小上限。");
-        hash.update(value);
-        await out.writeFile(value);
-        onProgress(value.byteLength);
-      }
-      if (written !== expectedBytes || hash.digest("hex") !== expectedSha256) {
-        fail("rawrag_model_checksum", "本机模型 SHA-256 校验失败，请重试。");
-      }
-    } finally {
-      await reader.cancel().catch(() => {});
-      await out.close().catch(() => {});
-    }
-  }
-
-  #bumpIdle(): void {
-    if (this.#idleTimer) clearTimeout(this.#idleTimer);
-    this.#idleTimer = setTimeout(() => {
-      this.#killWorker("idle");
-    }, IDLE_TTL_MS);
-    this.#idleTimer.unref?.();
-  }
-
-  #notifyDrainedIfIdle(): void {
-    if (this.#activeRpc || this.#interactiveQueue.length > 0 || this.#backgroundQueue.length > 0) return;
-    const waiters = this.#drainResolvers;
-    this.#drainResolvers = [];
-    for (const resolve of waiters) resolve();
-  }
-
-  #drainRpcQueue(): Promise<void> {
-    if (!this.#activeRpc && this.#interactiveQueue.length === 0 && this.#backgroundQueue.length === 0) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => this.#drainResolvers.push(resolve));
-  }
-
-  #clearEntryTimers(entry: QueuedRpc): void {
-    if (entry.softTimer) {
-      clearTimeout(entry.softTimer);
-      entry.softTimer = undefined;
-    }
-  }
-
-  #killWorker(reason: string, opts: { preserveLoadInflight?: boolean } = {}): void {
-    if (this.#idleTimer) clearTimeout(this.#idleTimer);
-    this.#idleTimer = null;
-    const child = this.#child;
-    this.#child = null;
-    this.#loadedRole.clear();
-    if (!opts.preserveLoadInflight) this.#loadInflight.clear();
-    if (child && !child.killed) {
-      try { child.kill("SIGKILL"); } catch {}
     }
     const err = new LocalRawRagError("rawrag_worker_stopped", `本机推理进程已结束 (${reason})。`);
-    const inflight = [...this.#pending.values()];
-    this.#pending.clear();
-    this.#activeRpc = false;
-    for (const p of inflight) {
-      clearTimeout(p.hardTimer);
-      this.#clearEntryTimers(p.entry);
-      if (!p.entry.settled) {
-        p.entry.settled = true;
-        p.entry.reject(err);
+    for (const list of [q.interactive, q.background]) {
+      while (list.length) {
+        const entry = list.shift()!;
+        if (entry.softTimer) clearTimeout(entry.softTimer);
+        if (!entry.settled) { entry.settled = true; entry.reject(err); }
       }
     }
-    for (const q of [this.#interactiveQueue, this.#backgroundQueue]) {
-      for (let i = q.length - 1; i >= 0; i--) {
-        const entry = q[i]!;
-        if (!this.#closed && entry.payload.op === "load") continue;
-        q.splice(i, 1);
-        this.#clearEntryTimers(entry);
-        if (!entry.settled) {
-          entry.settled = true;
-          entry.reject(err);
-        }
-      }
-    }
-    if (this.#closed) {
-      this.#notifyDrainedIfIdle();
-      return;
-    }
-    this.#pumpQueue();
+    this.#notifyRoleDrained(role);
   }
 
-  #spawnWorker(): ChildProcess {
-    if (this.#child && !this.#child.killed && this.#child.exitCode === null) return this.#child;
-    const script = this.#opts.workerScript ?? WORKER_FILE;
-    const child = spawn(process.execPath, [script], {
-      env: childEnv(this.#forceSingleThread),
-      stdio: ["pipe", "pipe", "ignore"],
-      shell: false,
-      windowsHide: true,
-    });
-    const rl = readline.createInterface({ input: child.stdout!, crlfDelay: Infinity });
-    rl.on("line", (line) => {
-      let msg: Record<string, unknown>;
-      try { msg = JSON.parse(line) as Record<string, unknown>; } catch { return; }
-      const id = typeof msg.id === "number" ? msg.id : -1;
-      const pend = this.#pending.get(id);
-      if (!pend) return;
-      this.#pending.delete(id);
-      clearTimeout(pend.hardTimer);
-      this.#clearEntryTimers(pend.entry);
-      this.#activeRpc = false;
-      if (!pend.entry.settled) {
-        pend.entry.settled = true;
-        if (msg.ok === true) pend.entry.resolve(msg);
-        else pend.entry.reject(new LocalRawRagError("rawrag_worker_error", typeof msg.error === "string" ? msg.error : "本机推理执行失败。"));
-      } else if (pend.entry.cancelled && msg.ok === true) {
-        try { pend.entry.onLateResolve?.(msg); } catch {}
+  #notifyRoleDrained(role: LocalRawRagRole): void {
+    const q = this.#queues[role];
+    if (q.active || q.interactive.length > 0 || q.background.length > 0) return;
+    const waiters = q.drainResolvers;
+    q.drainResolvers = [];
+    for (const r of waiters) r();
+  }
+
+  #drainRole(role: LocalRawRagRole): Promise<void> {
+    const q = this.#queues[role];
+    if (!q.active && q.interactive.length === 0 && q.background.length === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => q.drainResolvers.push(resolve));
+  }
+
+  async #spawnRoleSlot(spec: LocalRawRagPresetSpec, gpuOffload: boolean, timeoutMs: number): Promise<RoleSlot> {
+    const modelPath = path.join(this.presetDir(spec.id), spec.localName);
+    const port = await allocateLoopbackPort();
+    const apiKey = randomBytes(24).toString("hex");
+    const baseArgs = [
+      "--model", modelPath,
+      "--host", "127.0.0.1",
+      "--port", String(port),
+      ...(spec.role === "embedding"
+        ? ["--embedding", "--pooling", spec.pooling, "--embd-normalize", "2"]
+        : ["--reranking", "--pooling", spec.pooling]),
+      "--ctx-size", String(spec.ctxSize),
+      "--batch-size", String(spec.ubatchSize),
+      "--ubatch-size", String(spec.ubatchSize),
+      "--parallel", "1",
+      "--n-gpu-layers", gpuOffload ? "99" : "0",
+      "--no-webui",
+      "--no-agent",
+    ];
+    let exe: string;
+    let args: string[];
+    if (this.#opts.serverCommand?.length) {
+      exe = this.#opts.serverCommand[0]!;
+      args = [...this.#opts.serverCommand.slice(1), ...baseArgs];
+    } else {
+      const eng = this.getEngineInfo();
+      if (!eng.available || !eng.binaryPath) failLocal("rawrag_engine_missing", eng.error ?? "未找到内置 GPU 推理引擎（llama-server）。");
+      exe = eng.binaryPath;
+      args = baseArgs;
+    }
+
+    const child = spawn(exe, args, { env: serverEnv(exe, apiKey), stdio: ["ignore", "ignore", "pipe"], shell: false, windowsHide: true });
+    const stderrTail: string[] = [];
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      for (const line of chunk.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) { stderrTail.push(trimmed); if (stderrTail.length > 20) stderrTail.shift(); }
       }
-      this.#pumpQueue();
     });
-    child.once("exit", () => {
-      if (this.#child === child) this.#killWorker("exit");
+    let exited: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+    child.once("exit", (code, signal) => {
+      exited = { code, signal };
+      if (this.#slots[spec.role]?.child === child) void this.#stopSlot(spec.role, `exit:${code ?? signal ?? "unknown"}`);
     });
     child.once("error", () => {
-      if (this.#child === child) this.#killWorker("error");
+      exited = { code: -1, signal: null };
+      if (this.#slots[spec.role]?.child === child) void this.#stopSlot(spec.role, "spawn_error");
     });
-    this.#child = child;
-    this.#bumpIdle();
-    return child;
-  }
 
-  #pruneDeadHead(q: QueuedRpc[]): boolean {
-    while (q.length && (q[0]!.cancelled || q[0]!.settled)) q.shift();
-    return q.length > 0;
-  }
-
-  #dequeueNext(): QueuedRpc | undefined {
-    const hasInteractive = this.#pruneDeadHead(this.#interactiveQueue);
-    const hasBackground = this.#pruneDeadHead(this.#backgroundQueue);
-    if (hasInteractive && hasBackground && this.#interactiveStreak >= MAX_CONSECUTIVE_INTERACTIVE) {
-      this.#interactiveStreak = 0;
-      return this.#backgroundQueue.shift();
-    }
-    if (hasInteractive) {
-      this.#interactiveStreak += 1;
-      return this.#interactiveQueue.shift();
-    }
-    this.#interactiveStreak = 0;
-    return hasBackground ? this.#backgroundQueue.shift() : undefined;
-  }
-
-  #pumpQueue(): void {
-    if (this.#activeRpc || this.#closed) {
-      this.#notifyDrainedIfIdle();
-      return;
-    }
-    const entry = this.#dequeueNext();
-    if (!entry) {
-      this.#notifyDrainedIfIdle();
-      return;
-    }
-    this.#activeRpc = true;
-    const child = this.#spawnWorker();
-    const id = this.#nextId++;
-    this.#bumpIdle();
-    const hardTimer = setTimeout(() => {
-      this.#pending.delete(id);
-      this.#clearEntryTimers(entry);
-      if (!entry.settled) {
-        entry.settled = true;
-        entry.reject(new LocalRawRagError("rawrag_worker_timeout", "本机模型推理超时。"));
+    const deadline = Date.now() + Math.max(5_000, timeoutMs);
+    const fetcher = this.#opts.localFetch ?? globalThis.fetch;
+    while (Date.now() < deadline) {
+      if (this.#closed) { try { child.kill("SIGKILL"); } catch {} failLocal("rawrag_closed", "本地 RawRAG 运行时已关闭。"); }
+      if (exited) {
+        const detail = stderrTail.slice(-3).join(" | ");
+        failLocal("rawrag_worker_stopped", detail ? `本机模型启动失败：${detail}` : "本机模型推理进程异常退出。");
       }
-      this.#killWorker("timeout");
+      try {
+        const r = await fetcher(`http://127.0.0.1:${port}/health`, {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(1_500),
+        });
+        if (r.ok) {
+          const slot: RoleSlot = { role: spec.role, presetId: spec.id, spec, port, apiKey, child, gpuOffload, idleTimer: null, stderrTail };
+          this.#slots[spec.role] = slot;
+          this.#bumpSlotIdle(slot);
+          return slot;
+        }
+        await r.body?.cancel().catch(() => {});
+      } catch { /* still starting */ }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    try { child.kill("SIGKILL"); } catch {}
+    failLocal("rawrag_worker_timeout", "本机 GPU 模型加载超时。");
+  }
+
+  async #ensureSlot(spec: LocalRawRagPresetSpec, timeoutMs = HARD_LOAD_WATCHDOG_MS): Promise<RoleSlot> {
+    if (!await verifyPresetDir(this.presetDir(spec.id), spec, false)) {
+      failLocal("rawrag_model_unprepared", "本机模型尚未下载，请先点击「下载模型」。");
+    }
+    const existing = this.#slots[spec.role];
+    if (existing && existing.presetId === spec.id && !existing.child.killed && existing.child.exitCode === null) {
+      this.#bumpSlotIdle(existing);
+      return existing;
+    }
+    let inflight = this.#startInflight.get(spec.role);
+    if (!inflight || inflight.presetId !== spec.id) {
+      const promise = (async (): Promise<RoleSlot> => {
+        if (this.#slots[spec.role]) await this.#stopSlot(spec.role, "switch_model");
+        const otherRole: LocalRawRagRole = spec.role === "embedding" ? "rerank" : "embedding";
+        const other = this.#slots[otherRole];
+        if (other && os.totalmem() < LOW_RAM_BYTES && spec.bytes >= LARGE_MODEL_BYTES && other.spec.bytes >= LARGE_MODEL_BYTES) {
+          await this.#stopSlot(otherRole, "memory_budget");
+        }
+        try {
+          return await this.#spawnRoleSlot(spec, !this.#forceCpu, timeoutMs);
+        } catch (err) {
+          if (this.#forceCpu || this.#closed || this.#opts.serverCommand) throw err;
+          this.#forceCpu = true;
+          return await this.#spawnRoleSlot(spec, false, timeoutMs);
+        }
+      })().finally(() => {
+        if (this.#startInflight.get(spec.role)?.promise === promise) this.#startInflight.delete(spec.role);
+      });
+      inflight = { presetId: spec.id, promise };
+      this.#startInflight.set(spec.role, inflight);
+    }
+    return inflight.promise;
+  }
+
+  #dequeueNext(role: LocalRawRagRole): QueuedTask<unknown> | undefined {
+    const q = this.#queues[role];
+    const prune = (list: QueuedTask<unknown>[]) => { while (list.length && (list[0]!.cancelled || list[0]!.settled)) list.shift(); return list.length > 0; };
+    const hasInteractive = prune(q.interactive);
+    const hasBackground = prune(q.background);
+    if (hasInteractive && hasBackground && q.interactiveStreak >= MAX_CONSECUTIVE_INTERACTIVE) {
+      q.interactiveStreak = 0;
+      return q.background.shift();
+    }
+    if (hasInteractive) { q.interactiveStreak += 1; return q.interactive.shift(); }
+    q.interactiveStreak = 0;
+    return hasBackground ? q.background.shift() : undefined;
+  }
+
+  #pumpRole(role: LocalRawRagRole): void {
+    const q = this.#queues[role];
+    if (q.active || this.#closed) { this.#notifyRoleDrained(role); return; }
+    const entry = this.#dequeueNext(role);
+    if (!entry) { this.#notifyRoleDrained(role); return; }
+    q.active = true;
+    const ctrl = new AbortController();
+    q.activeController = ctrl;
+    const hardTimer = setTimeout(() => {
+      ctrl.abort();
+      if (!entry.settled) { entry.settled = true; entry.reject(new LocalRawRagError("rawrag_worker_timeout", "本机模型推理超时。")); }
+      void this.#stopSlot(role, "timeout");
     }, entry.hardTimeoutMs);
     hardTimer.unref?.();
-    this.#pending.set(id, { entry, hardTimer });
-    child.stdin!.write(JSON.stringify({ id, ...entry.payload }) + "\n", (err) => {
-      if (!err || this.#pending.get(id)?.entry !== entry) return;
-      clearTimeout(hardTimer);
-      this.#pending.delete(id);
-      this.#clearEntryTimers(entry);
-      this.#activeRpc = false;
-      if (!entry.settled) {
-        entry.settled = true;
-        entry.reject(new LocalRawRagError("rawrag_worker_io", "本机推理进程通信失败。"));
-      }
-      this.#pumpQueue();
-    });
+
+    void entry.run(ctrl.signal).then(
+      (res) => {
+        clearTimeout(hardTimer);
+        if (entry.softTimer) clearTimeout(entry.softTimer);
+        if (q.activeController === ctrl) q.activeController = null;
+        q.active = false;
+        if (!entry.settled) { entry.settled = true; entry.resolve(res); }
+        else if (entry.cancelled) { try { entry.onLateResolve?.(res); } catch {} }
+        this.#pumpRole(role);
+      },
+      (err) => {
+        clearTimeout(hardTimer);
+        if (entry.softTimer) clearTimeout(entry.softTimer);
+        if (q.activeController === ctrl) q.activeController = null;
+        q.active = false;
+        if (!entry.settled) {
+          entry.settled = true;
+          entry.reject(err instanceof LocalRawRagError
+            ? err
+            : new LocalRawRagError("rawrag_worker_error", err instanceof Error ? err.message : "本机模型推理失败。"));
+        }
+        this.#pumpRole(role);
+      },
+    );
   }
 
-  #rpc(
-    payload: Record<string, unknown>,
-    opts: {
-      priority?: RpcPriority;
-      hardTimeoutMs?: number;
-      softTimeoutMs?: number;
-      onLateResolve?: (v: Record<string, unknown>) => void;
-    } = {},
-  ): Promise<Record<string, unknown>> {
+  #enqueue<T>(
+    role: LocalRawRagRole,
+    run: (signal: AbortSignal) => Promise<T>,
+    opts: { priority?: RpcPriority; hardTimeoutMs?: number; softTimeoutMs?: number; onLateResolve?: (v: T) => void } = {},
+  ): Promise<T> {
     if (this.#closed) return Promise.reject(new LocalRawRagError("rawrag_closed", "本地 RawRAG 运行时已关闭。"));
     const priority: RpcPriority = opts.priority ?? "interactive";
     const hardTimeoutMs = Math.max(1_000, opts.hardTimeoutMs ?? HARD_RPC_WATCHDOG_MS);
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const entry: QueuedRpc = {
-        payload,
-        priority,
-        hardTimeoutMs,
-        cancelled: false,
-        settled: false,
-        resolve,
-        reject,
-        onLateResolve: opts.onLateResolve,
+    const q = this.#queues[role];
+    return new Promise<T>((resolve, reject) => {
+      const entry: QueuedTask<T> = {
+        priority, hardTimeoutMs, cancelled: false, settled: false, run, resolve, reject, onLateResolve: opts.onLateResolve,
       };
-      const queue = priority === "interactive" ? this.#interactiveQueue : this.#backgroundQueue;
+      const list = priority === "interactive" ? q.interactive : q.background;
       if (opts.softTimeoutMs !== undefined && opts.softTimeoutMs > 0) {
         entry.softTimer = setTimeout(() => {
           entry.softTimer = undefined;
           if (entry.settled) return;
           entry.cancelled = true;
           entry.settled = true;
-          const idx = queue.indexOf(entry);
-          if (idx >= 0) queue.splice(idx, 1);
+          const idx = list.indexOf(entry as QueuedTask<unknown>);
+          if (idx >= 0) list.splice(idx, 1);
           reject(new LocalRawRagError("rawrag_caller_budget_exceeded", "本机模型推理超出调用预算。"));
-          this.#notifyDrainedIfIdle();
+          this.#notifyRoleDrained(role);
         }, Math.max(1, opts.softTimeoutMs));
         entry.softTimer.unref?.();
       }
-      queue.push(entry);
-      this.#pumpQueue();
+      list.push(entry as QueuedTask<unknown>);
+      this.#pumpRole(role);
     });
   }
 
-  async #ensureLoaded(
-    spec: LocalRawRagPresetSpec,
-    timeoutMs = HARD_LOAD_WATCHDOG_MS,
-    opts: { softTimeoutMs?: number; priority?: RpcPriority } = {},
-  ): Promise<{ dim?: number }> {
-    const dir = this.presetDir(spec.id);
-    if (!await verifyPresetDir(dir, spec, false)) {
-      fail("rawrag_model_unprepared", "本机离线模型尚未准备，请先点击「准备模型」。");
-    }
-    if (this.#loadedRole.get(spec.role) === spec.id && this.#child && this.#child.exitCode === null) {
-      return { dim: spec.dim };
-    }
-    let inflight = this.#loadInflight.get(spec.role);
-    if (!inflight || inflight.presetId !== spec.id) {
-      const hardTimeoutMs = Math.max(HARD_LOAD_WATCHDOG_MS, timeoutMs);
-      const runLoad = async (): Promise<{ dim?: number }> => {
-        const doLoad = () => this.#rpc(
-          { op: "load", role: spec.role, dir, mode: spec.mode },
-          { priority: "interactive", hardTimeoutMs },
-        );
-        let res: Record<string, unknown>;
-        try {
-          res = await doLoad();
-        } catch (err) {
-          // onnxruntime-web permanently caches a failed threaded WASM init promise in-process;
-          // respawn a clean single-thread worker once when not explicitly pinned via env.
-          const retryable = !this.#closed && !this.#forceSingleThread && !process.env.KULO_RAWRAG_WASM_THREADS
-            && err instanceof LocalRawRagError
-            && (err.code === "rawrag_worker_error" || err.code === "rawrag_worker_stopped");
-          if (!retryable) throw err;
-          this.#forceSingleThread = true;
-          this.#killWorker("wasm_single_thread_fallback", { preserveLoadInflight: true });
-          res = await doLoad();
-        }
-        this.#loadedRole.set(spec.role, spec.id);
-        return { dim: typeof res.dim === "number" && res.dim > 0 ? res.dim : spec.dim };
-      };
-      const loadPromise = runLoad().finally(() => {
-        if (this.#loadInflight.get(spec.role)?.promise === loadPromise) {
-          this.#loadInflight.delete(spec.role);
-        }
+  async #postLoopback(slot: RoleSlot, endpoint: string, body: unknown, signal: AbortSignal): Promise<Record<string, unknown>> {
+    this.#bumpSlotIdle(slot);
+    const fetcher = this.#opts.localFetch ?? globalThis.fetch;
+    let res: Response;
+    try {
+      res = await fetcher(`http://127.0.0.1:${slot.port}${endpoint}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${slot.apiKey}` },
+        body: JSON.stringify(body),
+        signal,
       });
-      // Prevent unhandled rejection when a soft caller budget aborts waiting while load continues warming.
-      loadPromise.catch(() => {});
-      inflight = { presetId: spec.id, promise: loadPromise };
-      this.#loadInflight.set(spec.role, inflight);
+    } catch (err) {
+      if (slot.child.killed || slot.child.exitCode !== null) failLocal("rawrag_worker_stopped", "本机推理进程已中断。");
+      throw new LocalRawRagError("rawrag_worker_io", err instanceof Error ? err.message : "本机推理服务连接失败。");
     }
-    if (opts.softTimeoutMs === undefined) return inflight.promise;
-    return new Promise<{ dim?: number }>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new LocalRawRagError("rawrag_caller_budget_exceeded", "本机模型加载超出调用预算。"));
-      }, Math.max(1, opts.softTimeoutMs!));
-      timer.unref?.();
-      inflight!.promise.then(
-        (val) => { clearTimeout(timer); resolve(val); },
-        (err) => { clearTimeout(timer); reject(err); },
-      );
-    });
-  }
-
-  #normalizeVectors(rawVecs: unknown, expectedCount: number): Float32Array[] {
-    if (!Array.isArray(rawVecs) || rawVecs.length !== expectedCount) {
-      fail("rawrag_invalid_vector", "本机 Embedding 返回结果数量不匹配。");
-    }
-    return rawVecs.map((v) => {
-      if (!Array.isArray(v) || !v.length) fail("rawrag_invalid_vector", "本机 Embedding 返回空向量。");
-      const norm = l2Normalize(Float32Array.from(v as number[]));
-      if (!norm) fail("rawrag_invalid_vector", "本机 Embedding 返回零向量。");
-      return norm;
-    });
+    const text = await res.text().catch(() => "");
+    if (!res.ok) failLocal("rawrag_worker_error", `本机推理服务返回异常 (HTTP ${res.status})${text ? `: ${text.slice(0, 160)}` : ""}`);
+    try { return JSON.parse(text) as Record<string, unknown>; }
+    catch { failLocal("rawrag_worker_error", "本机推理服务返回了无效 JSON。"); }
   }
 
   async embed(
     presetId: string,
     texts: readonly string[],
     inputType: "query" | "document",
-    opts: {
-      timeoutMs?: number;
-      softTimeoutMs?: number;
-      priority?: RpcPriority;
-      maxLen?: number;
-      onLateVectors?: (vecs: Float32Array[]) => void;
-    } = {},
+    opts: { timeoutMs?: number; softTimeoutMs?: number; priority?: RpcPriority; onLateVectors?: (vecs: Float32Array[]) => void } = {},
   ): Promise<Float32Array[]> {
-    if (!texts.length) return [];
     const spec = findLocalRawRagPreset("embedding", presetId);
-    if (!spec) fail("rawrag_unknown_preset", "未知的本机 Embedding 预设。");
+    if (!spec) failLocal("rawrag_unknown_preset", "未知的本机 Embedding 模型。");
+    if (!texts.length) return [];
     const priority: RpcPriority = opts.priority ?? (inputType === "query" ? "interactive" : "background");
-    const t0 = Date.now();
-    await this.#ensureLoaded(spec, HARD_LOAD_WATCHDOG_MS, {
-      priority,
-      softTimeoutMs: opts.softTimeoutMs,
-    });
-    const remainingSoft = opts.softTimeoutMs !== undefined
-      ? opts.softTimeoutMs - (Date.now() - t0)
-      : undefined;
-    if (remainingSoft !== undefined && remainingSoft <= 0) {
-      fail("rawrag_caller_budget_exceeded", "本机模型推理超出调用预算。");
-    }
-    const payload: Record<string, unknown> = { op: "embed", texts: [...texts], inputType };
-    if (opts.maxLen !== undefined) payload.maxLen = opts.maxLen;
-    const hardTimeoutMs = opts.softTimeoutMs !== undefined
-      ? Math.max(HARD_RPC_WATCHDOG_MS, opts.timeoutMs ?? HARD_RPC_WATCHDOG_MS)
-      : (opts.timeoutMs ?? HARD_RPC_WATCHDOG_MS);
-    const res = await this.#rpc(payload, {
-      priority,
-      hardTimeoutMs,
-      softTimeoutMs: remainingSoft,
-      onLateResolve: opts.onLateVectors
-        ? (msg) => {
-            try {
-              const vecs = this.#normalizeVectors(msg.vectors, texts.length);
-              opts.onLateVectors?.(vecs);
-            } catch {}
-          }
-        : undefined,
-    });
-    return this.#normalizeVectors(res.vectors, texts.length);
+    const hardTimeoutMs = Math.max(HARD_RPC_WATCHDOG_MS, opts.timeoutMs ?? (inputType === "query" ? 20_000 : 45_000));
+    const formatted = texts.map((t) => formatQwen3EmbedInput(String(t ?? "").slice(0, 4096), inputType));
+
+    return this.#enqueue<Float32Array[]>(
+      "embedding",
+      async (signal) => {
+        const slot = await this.#ensureSlot(spec);
+        const json = await this.#postLoopback(slot, "/v1/embeddings", { input: formatted }, signal);
+        const rows = Array.isArray(json.data) ? json.data as Array<{ index?: number; embedding?: number[] }> : null;
+        if (!rows || rows.length !== formatted.length) failLocal("rawrag_worker_error", "本机向量推理返回数量不匹配。");
+        const sorted = rows
+          .map((item, pos) => ({ idx: typeof item.index === "number" ? item.index : pos, raw: item.embedding }))
+          .sort((a, b) => a.idx - b.idx);
+        const out: Float32Array[] = [];
+        for (const item of sorted) {
+          if (!Array.isArray(item.raw)) failLocal("rawrag_worker_error", "本机向量推理返回无效向量。");
+          const vec = normalizeAndTruncateVector(item.raw, spec.dim);
+          if (!vec) failLocal("rawrag_worker_error", "本机向量推理返回零向量。");
+          out.push(vec);
+        }
+        return out;
+      },
+      {
+        priority,
+        hardTimeoutMs,
+        ...(opts.softTimeoutMs !== undefined ? { softTimeoutMs: opts.softTimeoutMs } : {}),
+        ...(opts.onLateVectors ? { onLateResolve: opts.onLateVectors } : {}),
+      },
+    );
   }
 
   async rerank(
     presetId: string,
     query: string,
     documents: readonly string[],
-    opts: { topN?: number; timeoutMs?: number; softTimeoutMs?: number; maxLen?: number } = {},
+    opts: { topN?: number; timeoutMs?: number; softTimeoutMs?: number; priority?: RpcPriority } = {},
   ): Promise<RawRagRerankHit[]> {
-    if (!documents.length) return [];
     const spec = findLocalRawRagPreset("rerank", presetId);
-    if (!spec) fail("rawrag_unknown_preset", "未知的本机 Rerank 预设。");
-    const t0 = Date.now();
-    await this.#ensureLoaded(spec, HARD_LOAD_WATCHDOG_MS, {
-      priority: "interactive",
-      softTimeoutMs: opts.softTimeoutMs,
-    });
-    const remainingSoft = opts.softTimeoutMs !== undefined
-      ? opts.softTimeoutMs - (Date.now() - t0)
-      : undefined;
-    if (remainingSoft !== undefined && remainingSoft <= 0) {
-      fail("rawrag_caller_budget_exceeded", "本机模型推理超出调用预算。");
-    }
-    const payload: Record<string, unknown> = { op: "rerank", query, documents: [...documents] };
-    if (opts.maxLen !== undefined) payload.maxLen = opts.maxLen;
-    const hardTimeoutMs = opts.softTimeoutMs !== undefined
-      ? Math.max(HARD_RPC_WATCHDOG_MS, opts.timeoutMs ?? HARD_RPC_WATCHDOG_MS)
-      : (opts.timeoutMs ?? HARD_RPC_WATCHDOG_MS);
-    const res = await this.#rpc(payload, {
-      priority: "interactive",
-      hardTimeoutMs,
-      softTimeoutMs: remainingSoft,
-    });
-    const scores = res.scores;
-    if (!Array.isArray(scores) || scores.length !== documents.length) {
-      fail("rawrag_invalid_rerank", "本机 Rerank 返回结果数量不匹配。");
-    }
-    const topN = Math.min(documents.length, Math.max(1, opts.topN ?? documents.length));
-    return scores
-      .map((s, index) => ({ index, score: typeof s === "number" && Number.isFinite(s) ? s : 0 }))
-      .sort((a, b) => b.score - a.score || a.index - b.index)
-      .slice(0, topN);
+    if (!spec) failLocal("rawrag_unknown_preset", "未知的本机 Rerank 模型。");
+    if (!documents.length) return [];
+    const hardTimeoutMs = Math.max(HARD_RPC_WATCHDOG_MS, opts.timeoutMs ?? 20_000);
+    const trimmedQuery = String(query ?? "").slice(0, 1024);
+    const trimmedDocs = documents.map((d) => String(d ?? "").slice(0, 3072));
+    const topN = Math.max(1, Math.min(trimmedDocs.length, opts.topN ?? trimmedDocs.length));
+
+    return this.#enqueue<RawRagRerankHit[]>(
+      "rerank",
+      async (signal) => {
+        const slot = await this.#ensureSlot(spec);
+        const json = await this.#postLoopback(slot, "/v1/rerank", { query: trimmedQuery, documents: trimmedDocs, top_n: topN }, signal);
+        const rows = Array.isArray(json.results) ? json.results : Array.isArray(json.data) ? json.data : null;
+        if (!rows) failLocal("rawrag_worker_error", "本机重排推理返回结果格式无效。");
+        const hits: RawRagRerankHit[] = [];
+        for (const item of rows as Array<{ index?: number; relevance_score?: number; score?: number }>) {
+          const index = typeof item.index === "number" ? item.index : -1;
+          const rawScore = typeof item.relevance_score === "number" ? item.relevance_score : item.score;
+          if (index >= 0 && index < trimmedDocs.length && typeof rawScore === "number" && Number.isFinite(rawScore)) {
+            hits.push({ index, score: rawScore });
+          }
+        }
+        return hits.sort((a, b) => b.score - a.score || a.index - b.index).slice(0, topN);
+      },
+      {
+        priority: opts.priority ?? "interactive",
+        hardTimeoutMs,
+        ...(opts.softTimeoutMs !== undefined ? { softTimeoutMs: opts.softTimeoutMs } : {}),
+      },
+    );
   }
 
   async close(): Promise<void> {
     this.#closed = true;
     this.#life.abort();
-    this.#killWorker("close");
-    await this.#drainRpcQueue().catch(() => {});
+    for (const entry of this.#prepInflight.values()) entry.controller.abort();
+    await Promise.all([this.#stopSlot("embedding", "close"), this.#stopSlot("rerank", "close")]);
+    await Promise.all([this.#drainRole("embedding"), this.#drainRole("rerank")]);
+    this.#prepInflight.clear();
   }
 }

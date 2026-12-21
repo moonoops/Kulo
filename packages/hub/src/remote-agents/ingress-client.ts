@@ -62,6 +62,9 @@ export function isAllowedBridgeTunnelSubpath(subpath: string): boolean {
   return ALLOWED_SUBPATH_RE.test(subpath);
 }
 
+const TUNNEL_HEARTBEAT_MS = 25_000;
+const TUNNEL_PONG_TIMEOUT_MS = 10_000;
+
 export class RemoteBridgeIngressClient {
   readonly #o: RemoteBridgeIngressClientOptions;
   #config: P.RemoteBridgeIngressConfig = { mode: "none" };
@@ -69,6 +72,8 @@ export class RemoteBridgeIngressClient {
   #lastConnectedAt?: number;
   #lastError?: string;
   #ws?: WebSocket;
+  #heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  #pongTimer: ReturnType<typeof setTimeout> | null = null;
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   #reconnectDelayMs = 1_000;
   #closed = false;
@@ -179,7 +184,45 @@ export class RemoteBridgeIngressClient {
     this.#teardownSocket();
   }
 
+  #clearHeartbeat(): void {
+    if (this.#heartbeatTimer) {
+      clearInterval(this.#heartbeatTimer);
+      this.#heartbeatTimer = null;
+    }
+    if (this.#pongTimer) {
+      clearTimeout(this.#pongTimer);
+      this.#pongTimer = null;
+    }
+  }
+
+  #startHeartbeat(ws: WebSocket): void {
+    this.#clearHeartbeat();
+    this.#heartbeatTimer = setInterval(() => {
+      if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        this.#clearHeartbeat();
+        return;
+      }
+      if (this.#pongTimer) return;
+      try {
+        ws.send("ping");
+      } catch {
+        ws.terminate();
+        return;
+      }
+      this.#pongTimer = setTimeout(() => {
+        this.#pongTimer = null;
+        if (this.#ws === ws) {
+          this.#lastError = "Relay tunnel heartbeat timed out";
+          ws.terminate();
+        }
+      }, TUNNEL_PONG_TIMEOUT_MS);
+      this.#pongTimer.unref?.();
+    }, TUNNEL_HEARTBEAT_MS);
+    this.#heartbeatTimer.unref?.();
+  }
+
   #teardownSocket(): void {
+    this.#clearHeartbeat();
     if (this.#reconnectTimer) {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = null;
@@ -299,6 +342,7 @@ export class RemoteBridgeIngressClient {
           this.#lastConnectedAt = this.#now();
           this.#lastError = undefined;
           this.#reconnectDelayMs = 1_000;
+          this.#startHeartbeat(ws);
           resolve();
         });
         ws.on("message", (data) => {
@@ -312,7 +356,10 @@ export class RemoteBridgeIngressClient {
           }
         });
         ws.once("close", () => {
-          if (this.#ws === ws) this.#ws = undefined;
+          if (this.#ws === ws) {
+            this.#clearHeartbeat();
+            this.#ws = undefined;
+          }
           this.#connected = false;
           if (!this.#closed && myEpoch === this.#epoch) {
             this.#scheduleReconnect(myEpoch);
@@ -340,10 +387,28 @@ export class RemoteBridgeIngressClient {
   }
 
   async #handleTunnelFrame(ws: WebSocket, raw: string): Promise<void> {
+    if (raw === "pong") {
+      if (this.#pongTimer) {
+        clearTimeout(this.#pongTimer);
+        this.#pongTimer = null;
+      }
+      return;
+    }
+    if (raw === "ping") {
+      if (ws.readyState === WebSocket.OPEN) ws.send("pong");
+      return;
+    }
     let frame: P.BridgeRelayWireFrame;
     try {
       frame = JSON.parse(raw) as P.BridgeRelayWireFrame;
     } catch {
+      return;
+    }
+    if (frame.type === "pong") {
+      if (this.#pongTimer) {
+        clearTimeout(this.#pongTimer);
+        this.#pongTimer = null;
+      }
       return;
     }
     if (frame.type === "ping") {

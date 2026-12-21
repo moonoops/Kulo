@@ -89,7 +89,7 @@ export function ComputerHandoffBar({ handoff: h, deviceName: dev, onSendInput: o
   };
   return (
     <div className="flex flex-col gap-2">
-      <StatusAlert status="warning" className="rounded-xl p-3">{h.interactive ? h.reason : t(`请在「${dev}」桌面完成：${h.reason}`, `Complete on ${dev}: ${h.reason}`)}</StatusAlert>
+      <StatusAlert status="warning">{h.interactive ? h.reason : t(`请在「${dev}」桌面完成：${h.reason}`, `Complete on ${dev}: ${h.reason}`)}</StatusAlert>
       {h.interactive && onSend && (
         <div className="flex items-center gap-2">
           <TextField variant="secondary" className="kulo-context-field flex-1 min-w-0" value={val} onChange={setVal} aria-label={t("发送验证码或密码到页面当前输入框", "Send verification code or password to focused field")}>

@@ -21,7 +21,7 @@ export function usePersonalBots(connected: boolean) {
       setError(null);
     } catch (e) {
       if (seq !== reqSeq.current) return;
-      setError(errMsg(e, "无法读取个人助理列表", "Could not load Personal Bots"));
+      setError(errMsg(e, "无法读取第三方 Personal Agent 列表", "Could not load Personal Agents"));
     } finally {
       if (seq === reqSeq.current) setLoading(false);
     }

@@ -98,7 +98,7 @@ function IdentityConfirmationModal({ review, busy, blocked, error, onClose, onCo
               ))}
             </div>
           )}
-          {error && <StatusAlert status="danger" className="rounded-xl p-3"><span id={errId} className="text-xs">{error}</span></StatusAlert>}
+          {error && <StatusAlert status="danger"><span id={errId}>{error}</span></StatusAlert>}
         </>
       )}
     </AppModal>
@@ -231,14 +231,14 @@ export function IdentityDocumentEditor({
   return (
     <section ref={sectionRef} className="kulo-identity-editor kulo-settings-form gap-4" style={{ minHeight: 0 }} aria-label={tr(`${label}编辑器`, `${label} editor`)} aria-busy={blocked}>
       {identityProposal && (
-        <StatusAlert status="accent" className="flex flex-wrap items-center gap-3 rounded-2xl p-3" action={(
+        <StatusAlert status="accent" title={tr("Kulo 提出了身份约定修改", "Kulo proposed changes to the identity agreement")} action={(
           <>
             <Button variant="secondary" size="sm" isDisabled={blocked || dirty || !st.read || st.conflict} onPress={() => {
               if (st.read && !blocked && !st.conflict) patch({ review: { open: true, file, before: st.read.content, after: identityProposal.content, expected: identityProposal.expected, summary: identityProposal.summary } });
             }}>{tr("审阅建议", "Review suggestion")}</Button>
             {onDismissProposal && <Button variant="tertiary" size="sm" isDisabled={st.busy} onPress={() => void runBusy(onDismissProposal, tr("忽略失败", "Unable to dismiss"))}>{tr("忽略", "Dismiss")}</Button>}
           </>
-        )}><span className="text-sm">{tr("Kulo 提出了身份约定修改", "Kulo proposed changes to the identity agreement")}</span></StatusAlert>
+        )} />
       )}
       <div className="flex min-h-0 flex-1 flex-col gap-4">
         {st.loading && !st.read && (
@@ -264,8 +264,8 @@ export function IdentityDocumentEditor({
           </div>
         )}
         {!st.review?.open && st.error && (
-          <StatusAlert status="danger" className="rounded-xl p-3" action={!st.read && !st.loading && <Button variant="secondary" size="sm" onPress={() => void load(false)}>{tr("重试", "Retry")}</Button>}>
-            <span className="text-sm">{st.error}</span>
+          <StatusAlert status="danger" action={!st.read && !st.loading && <Button variant="secondary" size="sm" onPress={() => void load(false)}>{tr("重试", "Retry")}</Button>}>
+            {st.error}
           </StatusAlert>
         )}
         {st.read && (

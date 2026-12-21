@@ -1,6 +1,47 @@
 import { useState } from "react";
 import type * as P from "@kulo/protocol";
+import { ensureMediaSession, resolveAssetUrl } from "../../kulo-api";
+import { KuloIcon } from "../../kulo-icon";
+import type { KuloIconName } from "../../kulo-icons";
+import { resolveImageThumbUrl } from "../chat/asset-preview";
 import { personalBotCatalogItem } from "./personal-bot-catalog";
+
+export interface PersonalBotIconPreset {
+  readonly id: PersonalBotIconPresetId;
+  readonly labelZh: string;
+  readonly labelEn: string;
+  readonly kuloIcon?: KuloIconName;
+}
+
+export const PERSONAL_BOT_ICON_PRESETS = [
+  { id: "spark", labelZh: "星芒", labelEn: "Spark" },
+  { id: "bot", labelZh: "智能体", labelEn: "Agent" },
+  { id: "message", labelZh: "对话", labelEn: "Chat", kuloIcon: "message" },
+  { id: "mail", labelZh: "邮件", labelEn: "Mail", kuloIcon: "mail" },
+  { id: "schedule", labelZh: "日程", labelEn: "Schedule", kuloIcon: "schedule" },
+  { id: "bulb", labelZh: "灵感", labelEn: "Ideas", kuloIcon: "bulb" },
+  { id: "code", labelZh: "代码", labelEn: "Code", kuloIcon: "code" },
+  { id: "terminal", labelZh: "终端", labelEn: "Terminal", kuloIcon: "terminal" },
+  { id: "document", labelZh: "文档", labelEn: "Docs", kuloIcon: "document" },
+  { id: "shield", labelZh: "安全", labelEn: "Shield", kuloIcon: "shield" },
+  { id: "heart", labelZh: "生活", labelEn: "Life", kuloIcon: "heart" },
+] as const;
+
+export type PersonalBotIconPresetId = (typeof PERSONAL_BOT_ICON_PRESETS)[number]["id"];
+
+const PRESET_BY_ID = new Map<string, (typeof PERSONAL_BOT_ICON_PRESETS)[number]>(
+  PERSONAL_BOT_ICON_PRESETS.map((preset) => [preset.id, preset]),
+);
+
+export function personalBotPresetIconUrl(id: PersonalBotIconPresetId): string {
+  return `icon:${id}`;
+}
+
+export function parsePersonalBotPresetIcon(avatarUrl?: string): PersonalBotIconPresetId | undefined {
+  if (!avatarUrl?.startsWith("icon:")) return undefined;
+  const id = avatarUrl.slice(5);
+  return PRESET_BY_ID.has(id) ? (id as PersonalBotIconPresetId) : undefined;
+}
 
 function BrandGlyph({ kind, size }: { kind: P.PersonalExternalAgentKind; size: number }) {
   const s = Math.round(size * 0.56);
@@ -35,6 +76,27 @@ function BrandGlyph({ kind, size }: { kind: P.PersonalExternalAgentKind; size: n
   );
 }
 
+function PresetGlyph({ id, size }: { id: PersonalBotIconPresetId; size: number }) {
+  const s = Math.max(12, Math.round(size * 0.58));
+  const preset = PRESET_BY_ID.get(id);
+  if (preset && "kuloIcon" in preset && preset.kuloIcon) {
+    return <KuloIcon name={preset.kuloIcon} size={s} />;
+  }
+  if (id === "spark") {
+    return (
+      <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 3.5 14.3 9.7 20.5 12l-6.2 2.3L12 20.5l-2.3-6.2L3.5 12l6.2-2.3L12 3.5Z" />
+      </svg>
+    );
+  }
+  return (
+    <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="4.5" y="7" width="15" height="12" rx="3.5" />
+      <path d="M12 3.5V7M9.25 13h.01M14.75 13h.01M9.5 16h5" />
+    </svg>
+  );
+}
+
 export function PersonalBotAvatar({
   kind,
   name,
@@ -46,23 +108,47 @@ export function PersonalBotAvatar({
   avatarUrl?: string;
   size?: number;
 }) {
-  const [imgFailed, setImgFailed] = useState(false);
+  const preset = parsePersonalBotPresetIcon(avatarUrl);
+  const resolvedSrc = !preset && avatarUrl ? resolveAssetUrl(avatarUrl) : "";
+  const thumbSrc = resolvedSrc ? resolveImageThumbUrl(resolvedSrc) : "";
+  const [imgState, setImgState] = useState<{ forUrl: string; useOriginal: boolean; failed: boolean }>({
+    forUrl: resolvedSrc,
+    useOriginal: false,
+    failed: false,
+  });
+  const cur = imgState.forUrl === resolvedSrc
+    ? imgState
+    : { forUrl: resolvedSrc, useOriginal: false, failed: false };
+  const displaySrc = resolvedSrc ? (cur.useOriginal ? resolvedSrc : thumbSrc) : "";
   const label = name || personalBotCatalogItem(kind).name;
-  const showImage = Boolean(avatarUrl && !imgFailed);
+  const showImage = Boolean(displaySrc && !cur.failed);
+
   return (
     <span
       className="kulo-personal-bot-avatar"
       data-kind={kind}
+      data-custom-image={showImage || undefined}
       style={{ width: size, height: size }}
       aria-hidden="true"
     >
       {showImage ? (
         <img
-          src={avatarUrl}
+          src={displaySrc}
           alt={label}
           className="h-full w-full object-cover"
-          onError={() => setImgFailed(true)}
+          onError={() => {
+            if (!cur.useOriginal && thumbSrc !== resolvedSrc) {
+              if (resolvedSrc.startsWith("/api/uploads/")) {
+                void ensureMediaSession(true).catch(() => undefined);
+              }
+              setImgState({ forUrl: resolvedSrc, useOriginal: true, failed: false });
+            } else {
+              setImgState({ forUrl: resolvedSrc, useOriginal: true, failed: true });
+            }
+          }}
         />
+      ) : preset ? (
+        <PresetGlyph id={preset} size={size} />
       ) : (
         <BrandGlyph kind={kind} size={size} />
       )}

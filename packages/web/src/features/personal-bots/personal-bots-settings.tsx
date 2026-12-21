@@ -1,13 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Spinner, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, FoldSection, FormField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { AppModal, FoldSection, FormField, SelectField, StatusAlert, SwitchRow, type SelectOption } from "../../components/ui-primitives";
 import { errMsg } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { SettingsList, SettingsSection } from "../settings/settings-layout";
 import { PersonalBotAvatar } from "./personal-bot-avatar";
+import { PersonalBotIconPicker } from "./personal-bot-identity-editor";
 import {
   buildMuseSetupPrompt,
   buildPersonalBotWakeupPrompt,
@@ -16,7 +17,7 @@ import {
   personalBotDeliveryModeLabel,
   personalBotDisplayName,
   personalBotStatusText,
-  type PersonalBotCatalogItem,
+  personalBotSubtitle,
 } from "./personal-bot-catalog";
 import type { PersonalBotsController } from "./use-personal-bots";
 import "./personal-bots.css";
@@ -42,8 +43,13 @@ export function PersonalBotsModule({
   const { t, language } = useI18n();
   const { bots, ingress, loading, error, refresh, connectBot, updateBot, deleteBot, configureIngress } = controller;
 
-  const [addingKind, setAddingKind] = useState<P.PersonalExternalAgentKind | null>(null);
+  const addBtnRef = useRef<HTMLButtonElement>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [addKind, setAddKind] = useState<P.PersonalExternalAgentKind>("dots");
   const [addName, setAddName] = useState("");
+  const [addNameTouched, setAddNameTouched] = useState(false);
+  const [addAvatar, setAddAvatar] = useState("");
+  const [addUploading, setAddUploading] = useState(false);
   const [addBio, setAddBio] = useState("");
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -55,6 +61,8 @@ export function PersonalBotsModule({
 
   const [editingBot, setEditingBot] = useState<P.PersonalBridgeAccountView | null>(null);
   const [editName, setEditName] = useState("");
+  const [editAvatar, setEditAvatar] = useState("");
+  const [editUploading, setEditUploading] = useState(false);
   const [editBio, setEditBio] = useState("");
   const [editWebhookUrl, setEditWebhookUrl] = useState("");
   const [editWebhookSecret, setEditWebhookSecret] = useState("");
@@ -75,39 +83,65 @@ export function PersonalBotsModule({
     }
   }, [ingress?.mode, ingress?.publicBaseUrl]);
 
+  const defaultNameForKind = (kind: P.PersonalExternalAgentKind) => {
+    const item = personalBotCatalogItem(kind);
+    const existingCount = bots.filter((b) => b.agentKind === kind).length;
+    return existingCount > 0 ? `${item.name} ${existingCount + 1}` : item.name;
+  };
+
+  const catalogOptions = useMemo<readonly SelectOption<P.PersonalExternalAgentKind>[]>(
+    () => PERSONAL_BOT_CATALOG.map((item) => ({
+      value: item.kind,
+      label: item.name,
+      description: `${item.vendor} · ${language === "en" ? item.enSummary : item.zhSummary}`,
+      textValue: `${item.name} ${item.vendor}`,
+    })),
+    [language],
+  );
+
   const liveGuideBot = activeGuide ? bots.find((b) => b.accountId === activeGuide.accountId) : undefined;
   const guideConnected = Boolean(liveGuideBot?.connected || liveGuideBot?.lastSeenAt);
+  const guideNeedsWakeup = Boolean(
+    guideConnected && !liveGuideBot?.hasEventSubscription && !liveGuideBot?.hasWebhook,
+  );
 
-  const startConnect = async (
-    kind: P.PersonalExternalAgentKind,
-    enableOfficialRelay: boolean,
-    displayName?: string,
-    bio?: string,
-  ) => {
+  const openAddModal = () => {
+    const initialKind = PERSONAL_BOT_CATALOG[0]!.kind;
+    setConnectError(null);
+    setAddKind(initialKind);
+    setAddName(defaultNameForKind(initialKind));
+    setAddNameTouched(false);
+    setAddAvatar("");
+    setAddBio("");
+    setAddOpen(true);
+  };
+
+  const handleSelectAddKind = (kind: P.PersonalExternalAgentKind) => {
+    setAddKind(kind);
+    if (!addNameTouched) {
+      setAddName(defaultNameForKind(kind));
+    }
+  };
+
+  const startConnect = async () => {
+    if (!connected || connectBusy || !addName.trim()) return;
     setConnectBusy(true);
     setConnectError(null);
     try {
       const res = await connectBot({
-        agentKind: kind,
-        enableOfficialRelay,
-        ...(displayName?.trim() ? { displayName: displayName.trim() } : {}),
-        ...(bio?.trim() ? { bio: bio.trim() } : {}),
+        agentKind: addKind,
+        enableOfficialRelay: !ingress || ingress.mode === "none",
+        displayName: addName.trim(),
+        ...(addAvatar.trim() ? { avatarUrl: addAvatar.trim() } : {}),
+        ...(addBio.trim() ? { bio: addBio.trim() } : {}),
       });
-      setAddingKind(null);
-      setActiveGuide({ accountId: res.bot.accountId, agentKind: kind, guide: res.guide });
+      setAddOpen(false);
+      setActiveGuide({ accountId: res.bot.accountId, agentKind: addKind, guide: res.guide });
     } catch (e) {
-      setConnectError(errMsg(e, "添加失败，请稍后重试", "Could not add this Personal Bot"));
+      setConnectError(errMsg(e, "添加失败，请稍后重试", "Could not add this Personal Agent"));
     } finally {
       setConnectBusy(false);
     }
-  };
-
-  const onChoosePreset = (item: PersonalBotCatalogItem) => {
-    const existingCount = bots.filter((b) => b.agentKind === item.kind).length;
-    setConnectError(null);
-    setAddName(existingCount > 0 ? `${item.name} ${existingCount + 1}` : item.name);
-    setAddBio("");
-    setAddingKind(item.kind);
   };
 
   const openGuideForBot = (bot: P.PersonalBridgeAccountView) => {
@@ -133,6 +167,7 @@ export function PersonalBotsModule({
   const openEdit = (bot: P.PersonalBridgeAccountView) => {
     setEditingBot(bot);
     setEditName(personalBotDisplayName(bot));
+    setEditAvatar(bot.avatarUrl ?? "");
     setEditBio(bot.bio ?? "");
     setEditWebhookUrl(bot.webhookUrl ?? "");
     setEditWebhookSecret("");
@@ -148,9 +183,12 @@ export function PersonalBotsModule({
       const nextUrl = editWebhookUrl.trim();
       const nextSecret = editWebhookSecret.trim();
       const webhookChanged = editClearWebhook || nextUrl !== (editingBot.webhookUrl ?? "") || Boolean(nextSecret);
+      const nextAvatar = editAvatar.trim();
+      const avatarChanged = nextAvatar !== (editingBot.avatarUrl ?? "");
       await updateBot(editingBot.accountId, {
         displayName: editName.trim(),
         bio: editBio.trim(),
+        ...(avatarChanged ? { avatarUrl: nextAvatar } : {}),
         ...(editClearWebhook
           ? { clearWebhook: true }
           : webhookChanged
@@ -158,7 +196,7 @@ export function PersonalBotsModule({
             : {}),
       });
       setEditingBot(null);
-      toast.success(t("已保存助理信息", "Saved bot details"));
+      toast.success(t("已保存配置", "Saved changes"));
     } catch (e) {
       setEditError(errMsg(e, "保存失败", "Could not save changes"));
     } finally {
@@ -172,9 +210,9 @@ export function PersonalBotsModule({
     try {
       await deleteBot(removingBot.accountId);
       setRemovingBot(null);
-      toast.success(t("已移除个人助理", "Removed Personal Bot"));
+      toast.success(t("已移除 Personal Agent", "Removed Personal Agent"));
     } catch (e) {
-      toast.danger(errMsg(e, "移除失败", "Could not remove Personal Bot"));
+      toast.danger(errMsg(e, "移除失败", "Could not remove Personal Agent"));
     } finally {
       setRemoveBusy(false);
     }
@@ -199,7 +237,6 @@ export function PersonalBotsModule({
     }
   };
 
-  const addingItem = addingKind ? personalBotCatalogItem(addingKind) : null;
   const guideItem = activeGuide ? personalBotCatalogItem(activeGuide.agentKind) : null;
   const copyPayload = activeGuide
     ? (activeGuide.guide.setupPrompt || activeGuide.guide.mcpUrl || "")
@@ -230,14 +267,29 @@ export function PersonalBotsModule({
         </StatusAlert>
       )}
 
-      {bots.length > 0 && (
-        <SettingsSection title={t("已添加的个人助理", "Connected Personal Bots")}>
-          <SettingsList label={t("已添加的个人助理", "Connected Personal Bots")}>
+      <SettingsSection
+        title={t("Personal Agent 列表", "Personal Agents")}
+        status={loading && !bots.length ? <Spinner size="sm" aria-label={t("加载中", "Loading")} /> : undefined}
+        action={(
+          <Button
+            ref={addBtnRef}
+            size="sm"
+            variant="secondary"
+            isDisabled={!connected || connectBusy}
+            onPress={openAddModal}
+          >
+            <KuloIcon name="add" size={16} />
+            {t("添加", "Add")}
+          </Button>
+        )}
+      >
+        {bots.length > 0 ? (
+          <SettingsList label={t("第三方 Personal Agent", "Personal Agents")}>
             {bots.map((bot) => {
               const name = personalBotDisplayName(bot);
               const status = personalBotStatusText(bot);
               const deliveryLabel = personalBotDeliveryModeLabel(bot);
-              const cat = personalBotCatalogItem(bot.agentKind);
+              const subtitle = personalBotSubtitle(bot);
               return (
                 <div key={bot.accountId} className="kulo-personal-bot-row">
                   <div className="kulo-personal-bot-identity">
@@ -252,7 +304,7 @@ export function PersonalBotsModule({
                           </span>
                         </span>
                       </div>
-                      <p className="kulo-item-description m-0 truncate">{bot.bio || (language === "en" ? cat.enSummary : cat.zhSummary)}</p>
+                      <p className="kulo-item-description m-0 truncate">{subtitle}</p>
                     </div>
                   </div>
                   <div className="kulo-personal-bot-actions">
@@ -261,11 +313,14 @@ export function PersonalBotsModule({
                         {t("对话", "Chat")}
                       </Button>
                     )}
-                    {!bot.connected && (
-                      <Button size="sm" variant="tertiary" onPress={() => openGuideForBot(bot)}>
-                        {t("去连接", "Link")}
-                      </Button>
-                    )}
+                    <Button
+                      size="sm"
+                      variant={bot.connected ? "ghost" : "tertiary"}
+                      aria-label={bot.connected ? t(`查看 ${name} 连接信息`, `Connection details for ${name}`) : t(`连接 ${name}`, `Link ${name}`)}
+                      onPress={() => openGuideForBot(bot)}
+                    >
+                      {bot.connected ? t("连接信息", "Connection") : t("去连接", "Link")}
+                    </Button>
                     <Button size="sm" variant="ghost" aria-label={t(`编辑 ${name}`, `Edit ${name}`)} onPress={() => openEdit(bot)}>
                       {t("编辑", "Edit")}
                     </Button>
@@ -277,113 +332,97 @@ export function PersonalBotsModule({
               );
             })}
           </SettingsList>
-        </SettingsSection>
-      )}
-
-      <SettingsSection
-        title={t("添加个人助理", "Add a Personal Bot")}
-        status={loading && !bots.length ? <Spinner size="sm" aria-label={t("加载中", "Loading")} /> : undefined}
-      >
-        <div className="kulo-personal-bot-grid-wrap">
-          <div className="kulo-personal-bot-grid">
-            {PERSONAL_BOT_CATALOG.map((item) => {
-              const count = bots.filter((b) => b.agentKind === item.kind).length;
-              return (
-                <div key={item.kind} className="kulo-personal-bot-card">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
-                      <PersonalBotAvatar kind={item.kind} name={item.name} size={36} />
-                      <div className="min-w-0 flex-1">
-                        <div className="kulo-item-title truncate">{item.name}</div>
-                        <div className="kulo-item-description truncate">{item.vendor}</div>
-                      </div>
-                    </div>
-                    <Button
-                      size="sm"
-                      className="shrink-0"
-                      variant={count > 0 ? "tertiary" : "secondary"}
-                      isDisabled={!connected || connectBusy}
-                      onPress={() => onChoosePreset(item)}
-                    >
-                      {count > 0 ? t("再添一个", "Add another") : t("添加", "Add")}
-                    </Button>
-                  </div>
-                  <p className="kulo-item-description m-0">{language === "en" ? item.enSummary : item.zhSummary}</p>
-                </div>
-              );
-            })}
+        ) : (
+          <div className="kulo-list-surface px-4 py-3 text-sm text-muted">
+            {loading
+              ? t("正在读取列表…", "Loading…")
+              : t("暂无已添加的第三方 Personal Agent。", "No third-party Personal Agents added yet.")}
           </div>
+        )}
+      </SettingsSection>
+
+      <FoldSection title={t("高级网络选项", "Advanced network options")}>
+        <p className="kulo-item-description m-0">
+          {ingress?.mode === "official_relay"
+            ? t("当前使用 Kulo 自动安全中继，免配置公网 IP。", "Using automatic Kulo secure relay with zero port setup.")
+            : ingress?.mode === "custom_https" || ingress?.mode === "cloudflare_tunnel"
+              ? t("当前使用自定义 HTTPS 公网地址。", "Using a custom HTTPS public address.")
+              : t("首次添加时会自动开启加密安全中继。", "The secure relay starts automatically when you add your first Personal Agent.")}
+        </p>
+        <FormField
+          label={t("自定义公网 HTTPS 地址（可选）", "Custom public HTTPS URL (optional)")}
+          value={customUrl}
+          onChange={setCustomUrl}
+          type="url"
+          code
+          placeholder="https://kulo.example.com"
+          description={t("留空保存可切回自动安全中继。", "Leave empty and save to use the automatic secure relay.")}
+          errorMessage={netError ?? undefined}
+          isDisabled={!connected || netBusy}
+        />
+        <div className="flex justify-end">
+          <Button size="sm" variant="secondary" isPending={netBusy} isDisabled={!connected} onPress={() => void saveCustomDomain()}>
+            {t("保存网络配置", "Save network")}
+          </Button>
         </div>
-      </SettingsSection>
-
-      <SettingsSection title={t("连接通道", "Connection channel")}>
-        <FoldSection title={t("高级网络选项", "Advanced network options")}>
-          <p className="kulo-item-description m-0">
-            {ingress?.mode === "official_relay"
-              ? t("当前使用 Kulo 自动安全中继，免配置公网 IP。", "Using automatic Kulo secure relay with zero port setup.")
-              : ingress?.mode === "custom_https" || ingress?.mode === "cloudflare_tunnel"
-                ? t("当前使用自定义 HTTPS 公网地址。", "Using a custom HTTPS public address.")
-                : t("首次添加云端个人助理时会自动开启安全中继。", "The secure relay starts automatically when you add your first cloud bot.")}
-          </p>
-          <FormField
-            label={t("自定义公网 HTTPS 地址（可选）", "Custom public HTTPS URL (optional)")}
-            value={customUrl}
-            onChange={setCustomUrl}
-            type="url"
-            code
-            placeholder="https://kulo.example.com"
-            description={t("留空保存可切回自动安全中继。", "Leave empty and save to use the automatic secure relay.")}
-            errorMessage={netError ?? undefined}
-            isDisabled={!connected || netBusy}
-          />
-          <div className="flex justify-end">
-            <Button size="sm" variant="secondary" isPending={netBusy} isDisabled={!connected} onPress={() => void saveCustomDomain()}>
-              {t("保存网络配置", "Save network")}
-            </Button>
-          </div>
-        </FoldSection>
-      </SettingsSection>
+      </FoldSection>
 
       <AppModal
-        open={Boolean(addingKind)}
-        onClose={() => { if (!connectBusy) setAddingKind(null); }}
-        title={addingItem ? t(`添加 ${addingItem.name}`, `Add ${addingItem.name}`) : ""}
-        busy={connectBusy}
+        open={addOpen}
+        onClose={() => { if (!connectBusy && !addUploading) setAddOpen(false); }}
+        returnFocusTo={addBtnRef}
+        title={t("添加第三方 Personal Agent", "Add Personal Agent")}
+        busy={connectBusy || addUploading}
         size="sm"
         footer={(
           <>
-            <Button variant="tertiary" isDisabled={connectBusy} onPress={() => setAddingKind(null)}>
+            <Button variant="tertiary" isDisabled={connectBusy || addUploading} onPress={() => setAddOpen(false)}>
               {t("取消", "Cancel")}
             </Button>
             <Button
               variant="primary"
               isPending={connectBusy}
-              isDisabled={!connected || !addName.trim()}
-              onPress={() => {
-                if (addingKind) {
-                  void startConnect(addingKind, !ingress || ingress.mode === "none", addName, addBio);
-                }
-              }}
+              isDisabled={!connected || addUploading || !addName.trim()}
+              onPress={() => void startConnect()}
             >
-              {!ingress || ingress.mode === "none" ? t("开启并继续", "Enable & continue") : t("创建并连接", "Create & link")}
+              {!ingress || ingress.mode === "none" ? t("开启并继续", "Enable & continue") : t("添加并连接", "Add & link")}
             </Button>
           </>
         )}
       >
         <div className="kulo-form-stack">
+          <SelectField
+            label={t("类型", "Type")}
+            value={addKind}
+            valueText={`${personalBotCatalogItem(addKind).name} (${personalBotCatalogItem(addKind).vendor})`}
+            options={catalogOptions}
+            onChange={handleSelectAddKind}
+            isRequired
+            isDisabled={connectBusy}
+          />
           <FormField
             label={t("显示名称", "Display name")}
             value={addName}
-            onChange={setAddName}
+            onChange={(value) => {
+              setAddName(value);
+              setAddNameTouched(true);
+            }}
             maxLength={80}
             isRequired
             isDisabled={connectBusy}
-            onEnter={() => {
-              if (addingKind && addName.trim() && connected && !connectBusy) {
-                void startConnect(addingKind, !ingress || ingress.mode === "none", addName, addBio);
-              }
-            }}
+            onEnter={() => void startConnect()}
           />
+          <div className="flex flex-col gap-2">
+            <span className="text-sm font-medium text-foreground">{t("图标", "Icon")}</span>
+            <PersonalBotIconPicker
+              kind={addKind}
+              name={addName.trim() || personalBotCatalogItem(addKind).name}
+              value={addAvatar}
+              onChange={setAddAvatar}
+              disabled={!connected || connectBusy}
+              onUploadingChange={setAddUploading}
+            />
+          </div>
           <FormField
             label={t("简介（可选）", "Bio (optional)")}
             value={addBio}
@@ -396,7 +435,7 @@ export function PersonalBotsModule({
             <p className="kulo-item-description m-0">
               {t(
                 "首次添加将自动建立加密中继通道（不落盘日志），免配置公网 IP 或端口。",
-                "First cloud bot enables Kulo's zero-log encrypted relay with no port setup.",
+                "First addition enables Kulo's zero-log encrypted relay with no port setup.",
               )}
             </p>
           )}
@@ -407,7 +446,7 @@ export function PersonalBotsModule({
       <AppModal
         open={Boolean(activeGuide)}
         onClose={() => setActiveGuide(null)}
-        title={guideItem ? t(`完成 ${guideItem.name} 连接`, `Finish linking ${guideItem.name}`) : ""}
+        title={guideItem ? t(`${guideItem.name} 连接配置`, `${guideItem.name} setup`) : ""}
         size="md"
         footer={(
           <>
@@ -434,7 +473,7 @@ export function PersonalBotsModule({
             <StatusAlert
               status={guideConnected ? "success" : "default"}
               title={guideConnected
-                ? t("已自动握手成功", "Connected automatically")
+                ? t("已完成连接握手", "Connected")
                 : t("等待对方完成授权…", "Waiting for authorization…")}
             >
               {guideConnected
@@ -477,7 +516,11 @@ export function PersonalBotsModule({
             )}
 
             {activeGuide.guide.wakeupPrompt && (
-              <FoldSection title={t("让对方自动查收 Kulo 消息", "Let this bot receive Kulo messages")}>
+              <FoldSection
+                key={`${activeGuide.accountId}:${guideNeedsWakeup ? "open" : "closed"}`}
+                defaultExpanded={guideNeedsWakeup}
+                title={t("让对方自动查收并回复 Kulo 消息", "Let this agent auto-receive & reply to Kulo messages")}
+              >
                 <div className="kulo-personal-bot-codebox">{activeGuide.guide.wakeupPrompt}</div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
@@ -485,12 +528,12 @@ export function PersonalBotsModule({
                     variant="secondary"
                     onPress={async () => {
                       if (await copyText(activeGuide.guide.wakeupPrompt!)) {
-                        toast.success(t("已复制唤醒指令，请发送给对方助理", "Copied wakeup instruction"));
+                        toast.success(t("已复制配置指令，请发送给对方 Agent", "Copied trigger instruction"));
                       }
                     }}
                   >
                     <KuloIcon name="copy" size={16} />
-                    {t("复制唤醒指令", "Copy wakeup prompt")}
+                    {t("复制配置指令", "Copy instruction")}
                   </Button>
                 </div>
               </FoldSection>
@@ -507,16 +550,16 @@ export function PersonalBotsModule({
 
       <AppModal
         open={Boolean(editingBot)}
-        onClose={() => { if (!editBusy) setEditingBot(null); }}
+        onClose={() => { if (!editBusy && !editUploading) setEditingBot(null); }}
         title={editingBot ? t(`编辑 ${personalBotDisplayName(editingBot)}`, `Edit ${personalBotDisplayName(editingBot)}`) : ""}
-        busy={editBusy}
+        busy={editBusy || editUploading}
         size="sm"
         footer={(
           <>
-            <Button variant="tertiary" isDisabled={editBusy} onPress={() => setEditingBot(null)}>
+            <Button variant="tertiary" isDisabled={editBusy || editUploading} onPress={() => setEditingBot(null)}>
               {t("取消", "Cancel")}
             </Button>
-            <Button variant="primary" isPending={editBusy} isDisabled={!editName.trim()} onPress={() => void saveEdit()}>
+            <Button variant="primary" isPending={editBusy} isDisabled={editUploading || !editName.trim()} onPress={() => void saveEdit()}>
               {t("保存", "Save")}
             </Button>
           </>
@@ -531,6 +574,17 @@ export function PersonalBotsModule({
               maxLength={80}
               isDisabled={editBusy}
             />
+            <div className="flex flex-col gap-2">
+              <span className="text-sm font-medium text-foreground">{t("图标", "Icon")}</span>
+              <PersonalBotIconPicker
+                kind={editingBot.agentKind}
+                name={editName.trim() || personalBotDisplayName(editingBot)}
+                value={editAvatar}
+                onChange={setEditAvatar}
+                disabled={!connected || editBusy}
+                onUploadingChange={setEditUploading}
+              />
+            </div>
             <FormField
               label={t("简介", "Bio")}
               value={editBio}
@@ -584,7 +638,7 @@ export function PersonalBotsModule({
             </FoldSection>
             <div className="flex justify-start">
               <Button size="sm" variant="tertiary" onPress={() => { const b = editingBot; setEditingBot(null); openGuideForBot(b); }}>
-                {t("查看连接地址", "View connection link")}
+                {t("查看连接信息", "View connection setup")}
               </Button>
             </div>
             {editError && <StatusAlert status="danger">{editError}</StatusAlert>}
@@ -594,9 +648,9 @@ export function PersonalBotsModule({
 
       <ConfirmDialog
         open={Boolean(removingBot)}
-        title={t("移除个人助理？", "Remove Personal Bot?")}
+        title={t("移除第三方 Personal Agent？", "Remove Personal Agent?")}
         description={removingBot
-          ? t(`将断开「${personalBotDisplayName(removingBot)}」的连接并清除此助理的对话记录。`,
+          ? t(`将断开「${personalBotDisplayName(removingBot)}」的连接并清除本地对话记录。`,
             `Disconnect “${personalBotDisplayName(removingBot)}” and remove its local conversation history.`)
           : undefined}
         confirmLabel={t("移除", "Remove")}

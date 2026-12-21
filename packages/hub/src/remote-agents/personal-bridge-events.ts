@@ -105,8 +105,45 @@ export const PERSONAL_BRIDGE_MCP_EVENTS_CATALOG = [
   },
 ] as const;
 
+export const PERSONAL_BRIDGE_MCP_SUPPORTED_VERSIONS = [
+  "2026-07-28",
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
+
+export function buildMcpCapabilities() {
+  return {
+    tools: {},
+    events: {},
+    extensions: { "io.modelcontextprotocol/events": {} },
+  };
+}
+
+export function buildMcpDiscoverResult(version: string) {
+  return {
+    resultType: "complete",
+    supportedVersions: [...PERSONAL_BRIDGE_MCP_SUPPORTED_VERSIONS],
+    serverInfo: { name: "kulo-personal-bridge", version },
+    capabilities: buildMcpCapabilities(),
+  };
+}
+
+export function buildMcpInitializeResult(requestedVersion: string, version: string) {
+  const protocolVersion = (PERSONAL_BRIDGE_MCP_SUPPORTED_VERSIONS as readonly string[]).includes(requestedVersion)
+    ? requestedVersion
+    : "2025-03-26";
+  return {
+    protocolVersion,
+    serverInfo: { name: "kulo-personal-bridge", version },
+    capabilities: buildMcpCapabilities(),
+  };
+}
+
 export interface ParsedEventSubscribeInput {
   protocol: "sep3415" | "legacy";
+  subscriptionId?: string;
   callbackUrl: string;
   signingSecret?: string;
   events: P.McpBridgeEventType[];
@@ -151,11 +188,21 @@ export function parseEventSubscribeInput(
     const ttlMs = Math.max(MIN_SUB_TTL_MS, Math.min(MAX_SUB_TTL_MS, rawTtl));
     const signingSecret = typeof delivery?.secret === "string" && delivery.secret.trim()
       ? delivery.secret.trim()
-      : typeof params.signing_secret === "string" && params.signing_secret.trim()
-        ? params.signing_secret.trim()
-        : undefined;
+      : typeof params.secret === "string" && params.secret.trim()
+        ? params.secret.trim()
+        : typeof params.signing_secret === "string" && params.signing_secret.trim()
+          ? params.signing_secret.trim()
+          : undefined;
+    const subscriptionId = typeof params.subscriptionId === "string" && params.subscriptionId.trim()
+      ? params.subscriptionId.trim()
+      : typeof params.subscription_id === "string" && params.subscription_id.trim()
+        ? params.subscription_id.trim()
+        : typeof params.id === "string" && params.id.trim()
+          ? params.id.trim()
+          : undefined;
     return {
       protocol: "sep3415",
+      ...(subscriptionId ? { subscriptionId } : {}),
       callbackUrl,
       signingSecret,
       events,

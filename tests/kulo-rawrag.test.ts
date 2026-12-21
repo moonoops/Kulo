@@ -1,15 +1,16 @@
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import * as P from "@kulo/protocol";
 import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
 import { embedWithProvider, rerankWithProvider, RawRagClientError } from "../packages/hub/src/rawrag-client.js";
-import { isAllowedHfDownloadHost, LocalRawRagRuntime } from "../packages/hub/src/rawrag-local-runtime.js";
+import {
+  DEFAULT_LOCAL_EMBEDDING_PRESET, DEFAULT_LOCAL_RERANK_PRESET,
+  isAllowedModelDownloadHost, LOCAL_EMBEDDING_PRESETS, LocalRawRagRuntime,
+} from "../packages/hub/src/rawrag-local-runtime.js";
 import { createHubFixture, sendAndWait, textTurn, waitForTopicSettled } from "./helpers/hub-harness.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -158,24 +159,86 @@ describe("RawRAG protocol, model discovery, and adapters", () => {
     }, ["x"])).rejects.toBeInstanceOf(RawRagClientError);
   });
 
-  it("verifies local ONNX worker self-test and HF download security gates", async () => {
-    const workerPath = fileURLToPath(new URL("../packages/hub/scripts/rawrag-model-worker.mjs", import.meta.url));
-    const stdout = execFileSync(process.execPath, [workerPath, "--self-test"], { encoding: "utf8", timeout: 15_000 });
-    expect(JSON.parse(stdout.trim())).toEqual({ ok: true, wasm: true });
+  it("verifies local GPU runtime download gates, async prepare/cancel, preset deletion, and legacy cache cleanup", async () => {
+    expect(DEFAULT_LOCAL_EMBEDDING_PRESET).toBe("local-qwen3-embedding-4b");
+    expect(DEFAULT_LOCAL_RERANK_PRESET).toBe("local-qwen3-reranker-0.6b");
 
-    expect(isAllowedHfDownloadHost("huggingface.co")).toBe(true);
-    expect(isAllowedHfDownloadHost("us.aws.cdn.hf.co")).toBe(true);
-    expect(isAllowedHfDownloadHost("evil.example.com")).toBe(false);
+    expect(isAllowedModelDownloadHost("huggingface.co")).toBe(true);
+    expect(isAllowedModelDownloadHost("us.aws.cdn.hf.co")).toBe(true);
+    expect(isAllowedModelDownloadHost("modelscope.cn")).toBe(true);
+    expect(isAllowedModelDownloadHost("cdn-lfs-cn-1.modelscope.cn")).toBe(true);
+    expect(isAllowedModelDownloadHost("evil.example.com")).toBe(false);
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-rawrag-local-"));
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // Seed legacy ONNX cached models from previous Kulo versions + an orphaned temp prepare dir
+    const cacheRoot = path.join(tmp, "cache", "rawrag-models");
+    fs.mkdirSync(path.join(cacheRoot, "local-e5-small"), { recursive: true });
+    fs.writeFileSync(path.join(cacheRoot, "local-e5-small", "model_quantized.onnx"), Buffer.alloc(4096));
+    fs.mkdirSync(path.join(cacheRoot, "local-bge-reranker-base"), { recursive: true });
+    fs.writeFileSync(path.join(cacheRoot, "local-bge-reranker-base", "model_quantized.onnx"), Buffer.alloc(8192));
+    fs.mkdirSync(path.join(cacheRoot, ".prepare-stale-123"), { recursive: true });
+
     const rt = new LocalRawRagRuntime({
       stateDir: tmp,
       fetch: async () => new Response("corrupt", { status: 200, headers: { "content-length": "7" } }),
     });
     cleanups.push(() => rt.close());
-    await expect(rt.prepare("embedding", "local-e5-small")).rejects.toMatchObject({ code: "rawrag_download_size" });
-    expect((await rt.getStatus("embedding", "local-e5-small")).state).toBe("error");
+
+    // Detects legacy models and cleans up orphaned .prepare-* directories
+    const legacy = await rt.listLegacyModels();
+    expect(legacy.map((m) => m.id)).toEqual(["local-bge-reranker-base", "local-e5-small"]);
+    expect(fs.existsSync(path.join(cacheRoot, ".prepare-stale-123"))).toBe(false);
+
+    // Rejects size mismatch on download
+    await expect(rt.prepare("embedding", "local-qwen3-embedding-0.6b")).rejects.toMatchObject({ code: "rawrag_download_size" });
+    expect((await rt.getStatus("embedding", "local-qwen3-embedding-0.6b")).state).toBe("error");
+
+    // Deletes a single legacy model and then clears remaining legacy models cleanly
+    expect(await rt.deletePreset("local-e5-small")).toEqual({ deleted: true, isLegacy: true });
+    expect((await rt.listLegacyModels()).map((m) => m.id)).toEqual(["local-bge-reranker-base"]);
+    expect(await rt.deleteAllLegacyModels()).toBe(1);
+    expect(await rt.listLegacyModels()).toEqual([]);
+
+    // Rejects path traversal attempts on deletePreset
+    await expect(rt.deletePreset("../escape")).rejects.toMatchObject({ code: "invalid_rawrag_delete" });
+
+    // Deleting a prepared current preset removes files and resets status to unprepared
+    const embSpec = LOCAL_EMBEDDING_PRESETS.find((p) => p.id === "local-qwen3-embedding-0.6b")!;
+    const presetDir = path.join(cacheRoot, embSpec.id);
+    fs.mkdirSync(presetDir, { recursive: true });
+    const fd = fs.openSync(path.join(presetDir, embSpec.localName), "w");
+    fs.ftruncateSync(fd, embSpec.bytes);
+    fs.closeSync(fd);
+    const rt2 = new LocalRawRagRuntime({ stateDir: tmp });
+    cleanups.push(() => rt2.close());
+    expect((await rt2.getStatus("embedding", embSpec.id)).state).toBe("ready");
+    expect(await rt2.deletePreset(embSpec.id)).toEqual({ deleted: true, isLegacy: false });
+    expect(fs.existsSync(presetDir)).toBe(false);
+    expect((await rt2.getStatus("embedding", embSpec.id)).state).toBe("unprepared");
+  });
+
+  it("applies Qwen3-Embedding query instruction prefix for external provider endpoints", async () => {
+    const srv = await startMockServer(({ path: p, body }) => {
+      const b = body as Record<string, unknown>;
+      if (p === "/v1/embeddings") {
+        const inputs = (b.input as string[]) ?? [];
+        return { json: { data: inputs.map((_, index) => ({ index, embedding: [3, 4, 0, 0] })) } };
+      }
+      return { status: 404, json: {} };
+    });
+    await embedWithProvider({
+      providerId: "local", modelId: "Qwen3-Embedding-4B", baseUrl: `${srv.origin}/v1`, api: "openai-completions", authMode: "none",
+    }, ["明天去机场"], { inputType: "query" });
+    await embedWithProvider({
+      providerId: "local", modelId: "Qwen3-Embedding-4B", baseUrl: `${srv.origin}/v1`, api: "openai-completions", authMode: "none",
+    }, ["明天坐地铁去机场"], { inputType: "document" });
+    const qBody = srv.calls[0]!.body as { input: string[] };
+    const dBody = srv.calls[1]!.body as { input: string[] };
+    expect(qBody.input[0]).toContain("Instruct:");
+    expect(qBody.input[0]).toContain("Query: 明天去机场");
+    expect(dBody.input[0]).toBe("明天坐地铁去机场");
   });
 });
 
@@ -235,12 +298,25 @@ describe("RawRAG end-to-end integration in KuloHub", () => {
     const api = fx.api!;
     const authHdr = { headers: { Origin: fx.server!.url } };
 
-    // HTTP GET /api/builtin-memory/rawrag works & starts disabled
+    // HTTP GET /api/builtin-memory/rawrag works & starts disabled with Qwen3 defaults (4B embed + 0.6B rerank)
     const httpInit = await api.get<P.RawRagStateView>("/api/builtin-memory/rawrag");
     expect(httpInit.status).toBe(200);
     expect(httpInit.data.config.enabled).toBe(false);
-    expect(httpInit.data.localPresets.embedding.length).toBeGreaterThanOrEqual(1);
-    expect(httpInit.data.localPresets.rerank.length).toBeGreaterThanOrEqual(1);
+    expect(httpInit.data.config.embedding).toEqual({ source: "local", presetId: "local-qwen3-embedding-4b" });
+    expect(httpInit.data.config.rerank).toEqual({ source: "local", presetId: "local-qwen3-reranker-0.6b" });
+    expect(httpInit.data.localPresets.embedding.map((p) => p.id)).toEqual(["local-qwen3-embedding-4b", "local-qwen3-embedding-0.6b"]);
+    expect(httpInit.data.localPresets.rerank.map((p) => p.id)).toEqual(["local-qwen3-reranker-0.6b", "local-qwen3-reranker-4b"]);
+
+    // Legacy models in cache/rawrag-models/ are exposed via HTTP GET and deletable via HTTP POST /delete
+    const legacyDir = bm.rawRag.local.presetDir("local-e5-small");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, "model_quantized.onnx"), Buffer.alloc(2048));
+    const withLegacy = await api.get<P.RawRagStateView>("/api/builtin-memory/rawrag");
+    expect(withLegacy.data.legacyModels.map((m) => m.id)).toEqual(["local-e5-small"]);
+    const afterDelLegacy = await api.post<P.RawRagStateView>("/api/builtin-memory/rawrag/delete", { presetId: "local-e5-small" }, authHdr);
+    expect(afterDelLegacy.status).toBe(200);
+    expect(afterDelLegacy.data.legacyModels).toEqual([]);
+    expect(fs.existsSync(legacyDir)).toBe(false);
 
     const initial = httpInit.data;
 

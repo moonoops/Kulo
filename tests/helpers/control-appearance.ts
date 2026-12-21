@@ -3,13 +3,13 @@ import ts from "typescript";
 type Opening = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
 
 const controlRoots = new Set([
-  "Button", "TextField", "Input", "TextArea", "Select", "ComboBox", "NumberField", "SearchField", "InputGroup", "Switch",
+  "Alert", "Button", "TextField", "Input", "TextArea", "Select", "ComboBox", "NumberField", "SearchField", "InputGroup", "Switch",
 ]);
 const visualMembers = new Set([
   "Root", "Trigger", "InputGroup", "Group", "Input", "TextArea", "Control", "Thumb", "IncrementButton", "DecrementButton", "ClearButton",
 ]);
 const visualSlots = new Set([
-  "button", "textfield", "input", "textarea", "select__trigger", "combo-box__input-group", "combo-box__trigger",
+  "alert", "button", "textfield", "input", "textarea", "select__trigger", "combo-box__input-group", "combo-box__trigger",
   "number-field__group", "number-field__input", "number-field__increment-button", "number-field__decrement-button",
   "search-field__group", "search-field__input", "input-group", "input-group__input", "switch__control", "switch__thumb",
 ]);
@@ -73,6 +73,13 @@ export function auditJsxControlAppearance(source: string, fileName: string): { v
     if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
     if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
       if (!binding.isTypeOnly) names.set(binding.name.text, binding.propertyName?.text ?? binding.name.text);
+    }
+  }
+  for (const statement of file.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !/(?:^|\/)ui-primitives(?:\.tsx?)?$/.test(statement.moduleSpecifier.text) || statement.importClause?.isTypeOnly) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
+      if (!binding.isTypeOnly && (binding.propertyName?.text ?? binding.name.text) === "StatusAlert") names.set(binding.name.text, "Alert");
     }
   }
   const violations: string[] = [];
@@ -167,7 +174,7 @@ export function auditCssControlAppearance(source: string, fileName: string, cont
     const body = rule[2] ?? "";
     const targets = selectorParts(selector).map((part) => [...targetCompound(part).matchAll(/\.([\w-]+)/g)].map((match) => match[1]!))
       .filter((classes) => classes.some((name) => known.has(name)
-        || /^(?:button|textfield|input|textarea|select|combo-box|number-field|search-field|input-group|switch)(?:--[\w-]+)?$/.test(name)));
+        || /^(?:alert|button|textfield|input|textarea|select|combo-box|number-field|search-field|input-group|switch)(?:--[\w-]+)?$/.test(name)));
     if (!targets.length) continue;
     const domainProperty = (property: string) => targets.every((classes) => classes.some((name) => {
       const domain = domainSurfaces[name];

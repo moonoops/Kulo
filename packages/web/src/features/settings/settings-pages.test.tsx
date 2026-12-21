@@ -15,7 +15,7 @@ describe("settings entry points", () => {
     expect(SETTINGS_GROUPS.map((g) => g.zh)).toEqual(["常规", "AI 与能力", "连接与系统"]);
     for (const label of [
       "常规", "AI 与能力", "连接与系统",
-      "通用", "助理身份", "记忆", "模型 &amp; 订阅", "个人助理", "角色与运行", "工具技能", "服务与凭据", "设备互联", "系统权限",
+      "通用", "助理身份", "记忆", "模型 &amp; 订阅", "第三方 Personal Agent", "角色与运行", "工具技能", "服务与凭据", "设备互联", "系统权限",
       "搜索设置",
     ]) expect(html).toContain(label);
     for (const label of ["定时任务", "已归档会话", "历史范围与清空", "项目范围", "已连接工具", "工具参数"]) {

@@ -77,10 +77,12 @@ export function canUseUploadSource(
 
 export async function uploadReadChecker(h: Harness, uploads: KuloUploadStore, principal: string, ctx: Context, personal = false) {
   const scope = await snapshotUploadScope(h, ctx);
+  const canReadConv = conversationUploadScope(scope);
   return (r: StoredUploadRecord) => {
     if (r.internalOnly || !principal) return false;
     return canUseUploadSource(scope, r, personal)
-      ?? (uploads.isUploadOwner(r, principal) || !!r.referenceScopes?.some(conversationUploadScope(scope)));
+      ?? (uploads.isUploadOwner(r, principal)
+        || !!r.referenceScopes?.some((sc) => sc.startsWith("personal-bot:") || canReadConv(sc)));
   };
 }
 

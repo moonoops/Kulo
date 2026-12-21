@@ -36,10 +36,30 @@ const rawRagRouter = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/builtin-memory/rawrag/prepare", (c) => {
     assertOwner(c, true);
     if (c.hub.isHandoverBarrierActive) throw rrErr("cluster_handover_in_progress", "主机正在切换，请稍候。", 503);
-    const target = typeof c.body.target === "string" ? c.body.target : "all";
-    if (!["embedding", "rerank", "all"].includes(target)) throw rrErr("invalid_rawrag_prepare", "准备目标无效。");
-    return rr(c).prepare({ target: target as P.RawRagPrepareRequest["target"] });
-  }, { keys: ["target"], maxBytes: 1024, err: () => rrErr("invalid_rawrag_prepare", "准备参数无效。") }],
+    const presetId = typeof c.body.presetId === "string" && c.body.presetId.trim() ? c.body.presetId.trim() : undefined;
+    const target = typeof c.body.target === "string" ? c.body.target : (presetId ? undefined : "all");
+    if (target !== undefined && !["embedding", "rerank", "all"].includes(target)) {
+      throw rrErr("invalid_rawrag_prepare", "准备目标无效。");
+    }
+    return rr(c).prepare({
+      ...(target ? { target: target as P.RawRagPrepareRequest["target"] } : {}),
+      ...(presetId ? { presetId } : {}),
+    });
+  }, { keys: ["target", "presetId"], maxBytes: 1024, err: () => rrErr("invalid_rawrag_prepare", "准备参数无效。") }],
+  ["POST", "/api/builtin-memory/rawrag/cancel", (c) => {
+    assertOwner(c, true);
+    if (c.hub.isHandoverBarrierActive) throw rrErr("cluster_handover_in_progress", "主机正在切换，请稍候。", 503);
+    const presetId = typeof c.body.presetId === "string" && c.body.presetId.trim() ? c.body.presetId.trim() : undefined;
+    return rr(c).cancelPrepare(presetId ? { presetId } : {});
+  }, { keys: ["presetId"], maxBytes: 1024, err: () => rrErr("invalid_rawrag_cancel", "取消参数无效。") }],
+  ["POST", "/api/builtin-memory/rawrag/delete", (c) => {
+    assertOwner(c, true);
+    if (c.hub.isHandoverBarrierActive) throw rrErr("cluster_handover_in_progress", "主机正在切换，请稍候。", 503);
+    const allLegacy = c.body.allLegacy === true;
+    const presetId = typeof c.body.presetId === "string" ? c.body.presetId.trim() : "";
+    if (!allLegacy && (!presetId || presetId.length > 120)) throw rrErr("invalid_rawrag_delete", "请选择要删除的本机模型。");
+    return rr(c).deleteLocalModel(allLegacy ? { allLegacy: true } : { presetId });
+  }, { keys: ["presetId", "allLegacy"], maxBytes: 1024, err: () => rrErr("invalid_rawrag_delete", "删除参数无效。") }],
   ["POST", "/api/builtin-memory/rawrag/test", (c) => {
     assertOwner(c, true);
     return rr(c).test();

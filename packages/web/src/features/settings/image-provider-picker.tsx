@@ -131,7 +131,7 @@ function OwnedPicker({ workspace: ws, clientId: cid, connected, disabled = false
                 isDisabled={blocked || c.alreadyAdded || needCfg} onChange={(on) => toggleSetItem(setSel, c.id, on)}
               >
                 <Checkbox.Content className="items-start">
-                  <Checkbox.Control className="mt-1"><Checkbox.Indicator /></Checkbox.Control>
+                  <Checkbox.Control className="mt-0.5"><Checkbox.Indicator /></Checkbox.Control>
                   <span className="flex min-w-0 flex-col gap-1">
                     <span className="kulo-item-title break-words">{c.name}</span>
                     <span className="kulo-item-description break-words">{[providers.get(c.providerId), c.modelId, tag].filter(Boolean).join(" · ")}</span>

@@ -196,7 +196,7 @@ export function ExternalClientsModule({ connected = true, settings, envs = [], o
           }
         >
           {!connected && <StatusAlert status="warning">{t("与中枢连接已断开", "Disconnected from the hub")}</StatusAlert>}
-          {error && <StatusAlert status="danger" className="mb-4 rounded-2xl p-3">{error}</StatusAlert>}
+          {error && <StatusAlert status="danger" className="mb-4">{error}</StatusAlert>}
           <ExternalClientsList
             clients={clients} roles={roles} envs={envs} busy={busy || !connected}
             refreshingClientId={activeOp?.kind === "refresh" ? activeOp.id : null}

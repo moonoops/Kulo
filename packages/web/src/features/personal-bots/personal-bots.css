@@ -1,40 +1,18 @@
-/* Layout & domain surfaces for Personal Bots settings, sidebar switcher, and direct chat. */
+/* Layout & domain surfaces for Third-party Personal Agents settings, sidebar switcher, and identity picker. */
 .kulo-personal-bot-avatar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  border-radius: 10px;
+  border-radius: 28%;
   overflow: hidden;
   border: 1px solid color-mix(in oklab, var(--border) 82%, transparent);
   background: color-mix(in oklab, var(--surface-secondary) 88%, var(--foreground) 5%);
   color: var(--foreground);
 }
 
-.kulo-personal-bot-grid-wrap {
-  container-type: inline-size;
-}
-
-.kulo-personal-bot-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-@container (max-width: 580px) {
-  .kulo-personal-bot-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.kulo-personal-bot-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border-radius: 14px;
-  border: 1px solid color-mix(in oklab, var(--border) 86%, transparent);
-  background: var(--surface);
+.kulo-personal-bot-avatar[data-custom-image="true"] {
+  background: var(--surface-secondary);
 }
 
 .kulo-personal-bot-row {
@@ -64,15 +42,6 @@
 
 .kulo-personal-bot-row + .kulo-personal-bot-row {
   border-top: 1px solid color-mix(in oklab, var(--border) 72%, transparent);
-}
-
-.kulo-personal-bot-chat-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-  padding: 8px 16px;
-  border-bottom: 1px solid color-mix(in oklab, var(--border) 72%, transparent);
 }
 
 .kulo-personal-bot-dot {
@@ -111,7 +80,127 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 0 2px;
+}
+
+.kulo-personal-bot-nav-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: max(var(--kulo-control-height), var(--kulo-navigation-row-height, 36px));
+  min-height: max(var(--kulo-control-height), var(--kulo-navigation-row-height, 36px));
+}
+
+.kulo-personal-bot-nav-row:not([data-selected="true"]):is(:focus-within, [data-menu-open="true"]) {
+  background: color-mix(in oklab, var(--foreground) 4%, transparent);
+  color: var(--foreground);
+}
+
+.kulo-personal-bot-select {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  min-height: 100%;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--kulo-control-gap);
+  padding: 0 10px;
+  text-align: left;
+  font-weight: 400;
+}
+
+.kulo-personal-bot-nav-row[data-selected="true"] .kulo-personal-bot-select {
+  font-weight: 600;
+}
+
+.kulo-personal-bot-nav-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.kulo-personal-bot-nav-actions {
+  position: absolute;
+  inset-inline-end: 4px;
+  top: 50%;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  transform: translateY(-50%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 90ms ease;
+}
+
+.kulo-personal-bot-nav-row[data-editable="true"]:is([data-selected="true"], :focus-within, [data-menu-open="true"]) .kulo-personal-bot-nav-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.kulo-personal-bot-nav-row[data-editable="true"]:is([data-selected="true"], :focus-within, [data-menu-open="true"]) .kulo-personal-bot-select {
+  padding-inline-end: 36px;
+}
+
+.kulo-personal-bot-nav-row[data-editable="true"]:is([data-selected="true"], :focus-within, [data-menu-open="true"]) .kulo-personal-bot-nav-status {
+  display: none;
+}
+
+@media (hover: hover) {
+  .kulo-personal-bot-nav-row:not([data-selected="true"]):hover {
+    background: color-mix(in oklab, var(--foreground) 4%, transparent);
+    color: var(--foreground);
+  }
+  .kulo-personal-bot-nav-row[data-editable="true"]:hover .kulo-personal-bot-nav-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .kulo-personal-bot-nav-row[data-editable="true"]:hover .kulo-personal-bot-select {
+    padding-inline-end: 36px;
+  }
+  .kulo-personal-bot-nav-row[data-editable="true"]:hover .kulo-personal-bot-nav-status {
+    display: none;
+  }
+}
+
+.kulo-personal-bot-identity-popover {
+  width: 300px;
+  max-width: calc(100vw - 2rem);
+}
+
+.kulo-personal-bot-identity-dialog {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  padding: var(--kulo-space-4);
+}
+
+.kulo-personal-bot-icon-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--kulo-space-3);
+  min-width: 0;
+}
+
+.kulo-personal-bot-icon-upload-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--kulo-control-gap);
+}
+
+.kulo-personal-bot-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: var(--kulo-space-1);
+}
+
+.kulo-personal-bot-icon-choice {
+  width: 100%;
+  min-width: 0;
+  height: var(--kulo-control-height);
+  min-height: var(--kulo-control-height);
+  padding: 0;
 }
 
 .kulo-personal-bot-codebox {
@@ -127,29 +216,38 @@
   user-select: all;
 }
 
-.kulo-personal-bot-chat-bubble {
-  max-width: min(720px, 92%);
-  padding: 10px 14px;
-  border-radius: 14px;
-  border: 1px solid color-mix(in oklab, var(--border) 82%, transparent);
-  background: var(--surface);
-}
-
-.kulo-personal-bot-chat-bubble[data-direction="user"] {
-  align-self: flex-end;
-  background: var(--surface-secondary);
-}
-
-.kulo-personal-bot-chat-bubble[data-direction="bot"] {
-  align-self: flex-start;
-}
-
-.kulo-personal-bot-composer {
+.kulo-personal-bot-artifacts {
   display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 18px;
-  border: 1px solid color-mix(in oklab, var(--border) 88%, transparent);
-  background: var(--surface);
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--kulo-control-gap);
+}
+
+@media (pointer: coarse) {
+  .kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-nav-actions {
+    opacity: 1;
+    pointer-events: auto;
+    inset-inline-end: 0;
+  }
+  .kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-nav-actions .kulo-topic-action {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+  .kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-select {
+    padding-inline-end: 46px;
+  }
+  .kulo-personal-bot-icon-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .kulo-personal-bot-icon-choice {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kulo-personal-bot-nav-actions {
+    transition: none;
+  }
 }

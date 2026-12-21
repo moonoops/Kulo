@@ -1,0 +1,49 @@
+{
+  "formatVersion": 1,
+  "tag": "b13563",
+  "description": "Pinned ggml-org/llama.cpp GPU runtime binaries (llama-server + minimal runtime shared libraries) for Kulo RawRAG.",
+  "targets": {
+    "darwin-arm64": {
+      "archive": "llama-b13563-bin-macos-arm64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13563/llama-b13563-bin-macos-arm64.tar.gz",
+      "sha256": "942f8a55f4b244e453917c7fc34b2ab184e079afbb46b441e0af0cec91f6f0ce",
+      "executable": "llama-server",
+      "gpu": "metal",
+      "files": [
+        "llama-server",
+        "libllama-server-impl.dylib",
+        "libllama-common.1.dylib",
+        "libllama.1.dylib",
+        "libmtmd.1.dylib",
+        "libggml.1.dylib",
+        "libggml-base.1.dylib",
+        "libggml-cpu.1.dylib",
+        "libggml-blas.1.dylib",
+        "libggml-metal.1.dylib",
+        "libggml-rpc.1.dylib",
+        "LICENSE"
+      ]
+    },
+    "linux-x64": {
+      "archive": "llama-b13563-bin-ubuntu-vulkan-x64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13563/llama-b13563-bin-ubuntu-vulkan-x64.tar.gz",
+      "sha256": "ea5081dfbbf2437e1d9a489dd0339f2c96435c05b34da3c2fa9e66197b778f97",
+      "executable": "llama-server",
+      "gpu": "vulkan"
+    },
+    "linux-arm64": {
+      "archive": "llama-b13563-bin-ubuntu-vulkan-arm64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13563/llama-b13563-bin-ubuntu-vulkan-arm64.tar.gz",
+      "sha256": "0bb139f00ec39daa268d526fc0581d454986c4905e0b54717a0bed155e5bc273",
+      "executable": "llama-server",
+      "gpu": "vulkan"
+    },
+    "win32-x64": {
+      "archive": "llama-b13563-bin-win-vulkan-x64.zip",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13563/llama-b13563-bin-win-vulkan-x64.zip",
+      "sha256": "00052f25efdb02aa43bdcf18d2523cf02720f02a54c2a289a93aa1d0801d6416",
+      "executable": "llama-server.exe",
+      "gpu": "vulkan"
+    }
+  }
+}

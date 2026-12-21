@@ -550,6 +550,233 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     const afterWaitPoll = await mcpCall("tools/call", { name: "poll_messages", arguments: {} });
     expect((afterWaitPoll.result?.structuredContent as { messages?: unknown[] })?.messages).toHaveLength(0);
   });
+
+  it("supports MCP 2026-07-28 server/discover, flat secret + subscriptionId renewal, and non-blocking message send on slow webhooks", async () => {
+    const { base, ownerHeaders } = await startTestHub();
+
+    await fetch(`${base}/api/remote-agents/bridge/ingress`, {
+      method: "PUT",
+      headers: ownerHeaders,
+      body: JSON.stringify({ mode: "custom_https", publicBaseUrl: base }),
+    });
+
+    const connectRes = await fetch(`${base}/api/remote-agents/bots/connect`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentKind: "dots", displayName: "Dots 2026" }),
+    });
+    expect(connectRes.status).toBe(200);
+    const { bot, guide } = (await connectRes.json()) as {
+      bot: { accountId: string; mcpUrl: string };
+      guide: { bearerToken?: string };
+    };
+    const token = guide.bearerToken!;
+    const mcpCall = async (method: string, params?: Record<string, unknown>) => {
+      const r = await fetch(bot.mcpUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      expect(r.status).toBe(200);
+      return (await r.json()) as { result?: Record<string, unknown>; error?: { code: number; message: string } };
+    };
+
+    // 1. server/discover advertises 2026-07-28 and io.modelcontextprotocol/events
+    const disc = await mcpCall("server/discover", {});
+    expect(disc.result?.resultType).toBe("complete");
+    expect(disc.result?.supportedVersions).toContain("2026-07-28");
+    const discCaps = disc.result?.capabilities as { events?: unknown; extensions?: Record<string, unknown> };
+    expect(discCaps.events).toEqual({});
+    expect(discCaps.extensions?.["io.modelcontextprotocol/events"]).toEqual({});
+
+    // initialize accepts 2026-07-28 and also advertises the events extension
+    const init = await mcpCall("initialize", { protocolVersion: "2026-07-28", clientInfo: { name: "ChatGPT" } });
+    expect(init.result?.protocolVersion).toBe("2026-07-28");
+    const initCaps = init.result?.capabilities as { extensions?: Record<string, unknown> };
+    expect(initCaps.extensions?.["io.modelcontextprotocol/events"]).toEqual({});
+
+    const evList = await mcpCall("events/list", {});
+    expect(evList.result?.resultType).toBe("complete");
+
+    // 2. Flat OpenAI-style events/subscribe ({ name, callbackUrl, secret }) + slow event receiver
+    const rawSecret = randomBytes(24);
+    const stdSecret = `whsec_${rawSecret.toString("base64")}`;
+    let slowEventsReceived = 0;
+    const slowServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        const parsed = JSON.parse(body || "{}") as { challenge?: string };
+        if (parsed.challenge) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ challenge: parsed.challenge }));
+          return;
+        }
+        slowEventsReceived += 1;
+        // Deliberately delay the webhook response by 1.5s to prove sendPersonalBotMessage does not block on it.
+        const timer = setTimeout(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        }, 1_500);
+        timer.unref?.();
+      });
+    });
+    await new Promise<void>((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => new Promise<void>((resolve) => slowServer.close(() => resolve())));
+    const slowBase = `http://127.0.0.1:${(slowServer.address() as AddressInfo).port}`;
+
+    const sub1 = await mcpCall("events/subscribe", {
+      name: "message.received",
+      callbackUrl: `${slowBase}/events`,
+      secret: stdSecret,
+      ttlMs: 3600_000,
+    });
+    expect(sub1.error).toBeUndefined();
+    const subId = String(sub1.result?.subscriptionId ?? "");
+    expect(subId).toMatch(/^sub_/);
+    expect(sub1.result?.resultType).toBe("complete");
+
+    // Renewal with subscriptionId reuses the same subscription ID
+    const sub2 = await mcpCall("events/subscribe", {
+      subscriptionId: subId,
+      name: "message.received",
+      callbackUrl: `${slowBase}/events`,
+      secret: stdSecret,
+      ttlMs: 7200_000,
+    });
+    expect(sub2.result?.subscriptionId).toBe(subId);
+
+    // 3. Sending a message must return promptly (< 800ms) without waiting on the 1.5s slow webhook!
+    const t0 = Date.now();
+    const sendRes = await fetch(`${base}/api/remote-agents/bots/${bot.accountId}/messages`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ text: "非阻塞发送验证" }),
+    });
+    const elapsedMs = Date.now() - t0;
+    expect(sendRes.status).toBe(200);
+    expect(elapsedMs).toBeLessThan(800);
+
+    // Wait for background event delivery to hit the slow receiver
+    const waitUntil = Date.now() + 3_000;
+    while (Date.now() < waitUntil && slowEventsReceived < 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(slowEventsReceived).toBe(1);
+
+    // 4. Unsubscribe via camelCase subscriptionId
+    const unsub = await mcpCall("events/unsubscribe", { subscriptionId: subId });
+    expect(unsub.result?.ok).toBe(true);
+    const snapAfter = (await (await fetch(`${base}/api/remote-agents/bots`, { headers: ownerHeaders })).json()) as {
+      bots: Array<{ accountId: string; hasEventSubscription?: boolean; deliveryMode?: string }>;
+    };
+    expect(snapAfter.bots.find((b) => b.accountId === bot.accountId)).toMatchObject({
+      hasEventSubscription: false,
+      deliveryMode: "poll",
+    });
+  });
+
+  it("supports custom preset/uploaded avatars, protects owner name & icon from sync_bot_profile, and rejects unsafe avatar URLs", async () => {
+    const { hub, base, ownerHeaders } = await startTestHub();
+
+    await fetch(`${base}/api/remote-agents/bridge/ingress`, {
+      method: "PUT",
+      headers: ownerHeaders,
+      body: JSON.stringify({ mode: "custom_https", publicBaseUrl: base }),
+    });
+
+    const connectRes = await fetch(`${base}/api/remote-agents/bots/connect`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentKind: "dots", displayName: "我的研发 Dots", avatarUrl: "icon:code" }),
+    });
+    expect(connectRes.status).toBe(200);
+    const { bot, guide } = (await connectRes.json()) as {
+      bot: { accountId: string; displayName: string; avatarUrl?: string; mcpUrl: string };
+      guide: { bearerToken?: string };
+    };
+    expect(bot.displayName).toBe("我的研发 Dots");
+    expect(bot.avatarUrl).toBe("icon:code");
+
+    // Unsafe or unknown avatar URLs are rejected
+    for (const badAvatar of ["javascript:alert(1)", "http://example.com/a.png", "/api/uploads/att_nonexistent"]) {
+      const badRes = await fetch(`${base}/api/remote-agents/bots/${bot.accountId}`, {
+        method: "PATCH",
+        headers: ownerHeaders,
+        body: JSON.stringify({ avatarUrl: badAvatar }),
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // Upload a real PNG image and assign it as the bot's avatar
+    const png1x1 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const uploadRes = await fetch(`${base}/api/uploads?name=bot-avatar.png`, {
+      method: "POST",
+      headers: { authorization: ownerHeaders.authorization, "content-type": "image/png" },
+      body: png1x1,
+    });
+    expect(uploadRes.status).toBe(201);
+    const { attachment } = (await uploadRes.json()) as { attachment: { id: string; url: string } };
+    expect(attachment.url).toBe(`/api/uploads/${attachment.id}`);
+
+    const patchUpload = await fetch(`${base}/api/remote-agents/bots/${bot.accountId}`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ displayName: "架构师 Dots", avatarUrl: attachment.url }),
+    });
+    expect(patchUpload.status).toBe(200);
+    expect(await patchUpload.json()).toMatchObject({
+      displayName: "架构师 Dots",
+      avatarUrl: attachment.url,
+    });
+
+    // Bound avatar upload survives draft cleanup (even 30 days in the future)
+    expect(hub.uploads.cleanupDrafts(Date.now() + 30 * 86_400_000)).toBe(0);
+    expect(hub.uploads.getUpload(attachment.id)).not.toBeNull();
+
+    // Remote bot sync_bot_profile must NOT overwrite user-customized displayName or avatarUrl
+    const syncRes = await fetch(bot.mcpUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${guide.bearerToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "sync_bot_profile",
+          arguments: {
+            display_name: "Remote Overwrite Attempt",
+            bio: "已同步能力说明",
+            avatar_url: "https://example.com/evil-override.png",
+          },
+        },
+      }),
+    });
+    expect(syncRes.status).toBe(200);
+
+    const afterSync = (await (await fetch(`${base}/api/remote-agents/bots`, { headers: ownerHeaders })).json()) as {
+      bots: Array<{ accountId: string; displayName: string; bio: string; avatarUrl?: string }>;
+    };
+    expect(afterSync.bots.find((b) => b.accountId === bot.accountId)).toMatchObject({
+      displayName: "架构师 Dots",
+      bio: "已同步能力说明",
+      avatarUrl: attachment.url,
+    });
+
+    // Resetting avatarUrl to "" clears custom avatar back to default brand icon
+    const clearRes = await fetch(`${base}/api/remote-agents/bots/${bot.accountId}`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ avatarUrl: "" }),
+    });
+    expect(clearRes.status).toBe(200);
+    const cleared = (await clearRes.json()) as { avatarUrl?: string };
+    expect(cleared.avatarUrl).toBeUndefined();
+  });
 });
 
 describe("External Clients multi-instance & independent naming", () => {

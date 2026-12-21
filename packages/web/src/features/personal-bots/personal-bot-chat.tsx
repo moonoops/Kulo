@@ -1,27 +1,184 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, Spinner, TextArea, TextField } from "@heroui/react";
+import { Button, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
 import { errMsg, kuloRest } from "../../kulo-api";
+import { KuloComposer, type DraftAttachment, type PreviewableImage } from "../../kulo-composer";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
-import { PersonalBotAvatar } from "./personal-bot-avatar";
-import {
-  personalBotCatalogItem,
-  personalBotDeliveryModeLabel,
-  personalBotDisplayName,
-  personalBotMessageStatusLabel,
-  personalBotStatusText,
-} from "./personal-bot-catalog";
+import { ConversationScene } from "../chat/conversation-scene";
+import { formatMessageTime } from "../chat/message-actions";
+import { useClipboardCopy } from "../chat/message-motion";
+import { personalBotDisplayName, personalBotMessageStatusLabel } from "./personal-bot-catalog";
+import "../chat/chat-content.css";
+import "../chat/chat-ui.css";
 import "./personal-bots.css";
 
-function formatMsgTime(ts: number): string {
-  try {
-    return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  } catch {
-    return "";
+type DisplayPersonalBotMessage = P.PersonalBotMessageRecord & { optimistic?: boolean };
+
+const EMPTY_ATTACHMENTS: readonly DraftAttachment[] = [];
+const noopFiles = () => {};
+const noopRemove = () => {};
+const noopRecommend = () => {};
+
+function mergeServerMessages(
+  prev: readonly P.PersonalBotMessageRecord[],
+  incoming: P.PersonalBotMessageRecord,
+): P.PersonalBotMessageRecord[] {
+  const idx = prev.findIndex((m) => m.id === incoming.id);
+  if (idx >= 0) {
+    const next = [...prev];
+    next[idx] = incoming;
+    return next;
   }
+  return [...prev, incoming];
+}
+
+function PersonalBotMessageRow({
+  msg,
+  botName,
+  onPreviewImage,
+  onHandOffToKulo,
+}: {
+  msg: DisplayPersonalBotMessage;
+  botName: string;
+  onPreviewImage?: (image: PreviewableImage) => void;
+  onHandOffToKulo: (prompt: string) => void;
+}) {
+  const { t } = useI18n();
+  const { copied, copy } = useClipboardCopy((message) => toast.danger(message));
+  const ts = formatMessageTime(msg.createdAt);
+
+  if (msg.direction === "system") {
+    return (
+      <div className="max-w-full self-center break-words rounded-2xl bg-surface-secondary px-3 py-1 text-center text-xs text-muted">
+        {msg.text}
+      </div>
+    );
+  }
+
+  if (msg.direction === "user") {
+    const statusNote = msg.optimistic ? t("发送中…", "Sending…") : personalBotMessageStatusLabel(msg.status);
+    return (
+      <div data-role="user" className="kulo-message-target flex flex-col items-end">
+        <div className="kulo-message-with-actions" data-role="user">
+          <div className="kulo-chat-content" data-role="user">
+            <div className="flex w-full max-w-full flex-col items-end gap-1">
+              <div className="mc-user-message kulo-chat-user-text">{msg.text}</div>
+              {statusNote && (
+                <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
+                  <span
+                    className={msg.status === "failed" ? "min-w-0 max-w-full break-words text-danger" : undefined}
+                    role={msg.status === "failed" ? "alert" : "status"}
+                  >
+                    {statusNote}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+          {(ts || msg.text) && (
+            <div className="kulo-message-footer">
+              {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
+              {msg.text && (
+                <div className="kulo-message-actions">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="kulo-message-action"
+                    aria-label={t("复制消息", "Copy message")}
+                    onPress={() => copy(msg.text)}
+                  >
+                    <KuloIcon name="copy" size={12} />
+                    {copied ? t("已复制", "Copied") : t("复制", "Copy")}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const copyPayload = msg.title ? `${msg.title}\n\n${msg.text}` : msg.text;
+
+  return (
+    <div data-role="assistant" className="kulo-message-target">
+      <article className="flex flex-col gap-2.5">
+        <div className="kulo-message-with-actions" data-role="assistant">
+          <div className="kulo-chat-content" data-role="assistant">
+            {msg.title && <h3 className="kulo-section-title m-0">{msg.title}</h3>}
+            <KuloMarkdown text={msg.text} onPreviewImage={onPreviewImage} />
+            {msg.artifacts && msg.artifacts.length > 0 && (
+              <div className="kulo-personal-bot-artifacts">
+                {msg.artifacts.map((art, idx) => (
+                  art.url ? (
+                    <a
+                      key={`${art.name}-${idx}`}
+                      href={art.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="kulo-chat-prose-link text-xs"
+                    >
+                      {art.name}
+                    </a>
+                  ) : (
+                    <span key={`${art.name}-${idx}`} className="text-xs text-muted">{art.name}</span>
+                  )
+                ))}
+              </div>
+            )}
+            {msg.actionUrl && (
+              <div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onPress={() => window.open(msg.actionUrl, "_blank", "noopener,noreferrer")}
+                >
+                  {t("去处理", "Open")}
+                </Button>
+              </div>
+            )}
+          </div>
+          {(ts || copyPayload) && (
+            <div className="kulo-message-footer">
+              {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
+              {copyPayload && (
+                <div className="kulo-message-actions">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="kulo-message-action"
+                    aria-label={t("复制消息", "Copy message")}
+                    onPress={() => copy(copyPayload)}
+                  >
+                    <KuloIcon name="copy" size={12} />
+                    {copied ? t("已复制", "Copied") : t("复制", "Copy")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="kulo-message-action"
+                    aria-label={t("转交 Kulo", "Send to Kulo")}
+                    onPress={() => onHandOffToKulo(
+                      t(
+                        `来自 ${botName}${msg.title ? `（${msg.title}）` : ""} 的内容，请帮我跟进处理：\n\n${msg.text}`,
+                        `From ${botName}${msg.title ? ` (${msg.title})` : ""} — please follow up:\n\n${msg.text}`,
+                      ),
+                    )}
+                  >
+                    {t("转交 Kulo", "Send to Kulo")}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </article>
+    </div>
+  );
 }
 
 export function PersonalBotChatView({
@@ -30,51 +187,75 @@ export function PersonalBotChatView({
   onMarkRead,
   onOpenSettings,
   onHandOffToKulo,
+  onPreviewImage,
+  initialMessages,
 }: {
   bot: P.PersonalBridgeAccountView;
   connected: boolean;
   onMarkRead: (accountId: string) => void;
   onOpenSettings: () => void;
   onHandOffToKulo: (prompt: string) => void;
+  onPreviewImage?: (image: PreviewableImage) => void;
+  initialMessages?: readonly P.PersonalBotMessageRecord[];
 }) {
-  const { t, language } = useI18n();
-  const [messages, setMessages] = useState<P.PersonalBotMessageRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { t } = useI18n();
+  const [messages, setMessages] = useState<P.PersonalBotMessageRecord[]>(() => (initialMessages ? [...initialMessages] : []));
+  const [pendingMessages, setPendingMessages] = useState<DisplayPersonalBotMessage[]>([]);
+  const [loading, setLoading] = useState(() => initialMessages === undefined);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [draftRevision, setDraftRevision] = useState(0);
+  const [showToBottom, setShowToBottom] = useState(false);
+
   const scrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const nearBottomRef = useRef(true);
   const lastMarkedBotMsgIdRef = useRef<string | null>(null);
+  const activeAccountRef = useRef(bot.accountId);
+  activeAccountRef.current = bot.accountId;
   const unreadCountRef = useRef(bot.unreadCount ?? 0);
   unreadCountRef.current = bot.unreadCount ?? 0;
 
   const name = personalBotDisplayName(bot);
-  const status = personalBotStatusText(bot);
-  const deliveryLabel = personalBotDeliveryModeLabel(bot);
-  const catalog = personalBotCatalogItem(bot.agentKind);
+  const conversationKey = `personal-bot:${bot.accountId}`;
+  const draft = drafts[bot.accountId] ?? "";
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  const setDraftFor = useCallback((accountId: string, next: string) => {
+    if (accountId === activeAccountRef.current) draftRef.current = next;
+    setDrafts((prev) => (prev[accountId] === next ? prev : { ...prev, [accountId]: next }));
+  }, []);
 
   const loadMessages = useCallback(async () => {
     if (!connected) return;
+    const targetAccountId = bot.accountId;
     try {
-      const res = await kuloRest.listPersonalBotMessages(bot.accountId);
+      const res = await kuloRest.listPersonalBotMessages(targetAccountId);
+      if (activeAccountRef.current !== targetAccountId) return;
       setMessages(res.messages);
       setError(null);
       const latestBot = [...res.messages].reverse().find((m) => m.direction === "bot");
       if (latestBot && unreadCountRef.current > 0 && lastMarkedBotMsgIdRef.current !== latestBot.id) {
         lastMarkedBotMsgIdRef.current = latestBot.id;
-        onMarkRead(bot.accountId);
+        onMarkRead(targetAccountId);
       }
     } catch (e) {
+      if (activeAccountRef.current !== targetAccountId) return;
       setError(errMsg(e, "无法加载对话记录", "Could not load conversation"));
     } finally {
-      setLoading(false);
+      if (activeAccountRef.current === targetAccountId) setLoading(false);
     }
   }, [bot.accountId, connected, onMarkRead]);
 
   useEffect(() => {
     lastMarkedBotMsgIdRef.current = null;
-    setLoading(true);
-    setMessages([]);
+    nearBottomRef.current = true;
+    setShowToBottom(false);
+    setLoading(initialMessages === undefined);
+    setMessages(initialMessages ? [...initialMessages] : []);
+    setPendingMessages([]);
+    setError(null);
   }, [bot.accountId]);
 
   useEffect(() => {
@@ -91,47 +272,70 @@ export function PersonalBotChatView({
     return () => window.removeEventListener("kulo:personal-bots-updated", onUpdated);
   }, [bot.accountId, loadMessages]);
 
+  const displayMessages: DisplayPersonalBotMessage[] = pendingMessages.length
+    ? [...messages, ...pendingMessages]
+    : messages;
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = dist <= 80;
+    nearBottomRef.current = near;
+    setShowToBottom(!near && el.scrollHeight > el.clientHeight + 80);
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    nearBottomRef.current = true;
+    setShowToBottom(false);
+    el.scrollTop = el.scrollHeight;
+  }, []);
+
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length]);
+    if (!el || !nearBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [displayMessages.length, loading]);
 
   const submit = async () => {
-    const text = draft.trim();
-    if (!text || sending || !connected) return;
-    setSending(true);
+    const text = draftRef.current.trim();
+    if (!text || !connected) return;
+    const targetAccountId = bot.accountId;
+    const now = Date.now();
+    const clientId = `optimistic_${now}_${Math.random().toString(36).slice(2, 8)}`;
+    const optimisticMsg: DisplayPersonalBotMessage = {
+      id: clientId,
+      accountId: targetAccountId,
+      direction: "user",
+      text,
+      status: "queued",
+      createdAt: now,
+      updatedAt: now,
+      optimistic: true,
+    };
+    nearBottomRef.current = true;
+    setShowToBottom(false);
+    setDraftFor(targetAccountId, "");
     setError(null);
+    setPendingMessages((prev) => [...prev, optimisticMsg]);
     try {
-      const res = await kuloRest.sendPersonalBotMessage(bot.accountId, text);
-      setMessages((prev) => [...prev, res.message]);
-      setDraft("");
+      const res = await kuloRest.sendPersonalBotMessage(targetAccountId, text);
+      if (activeAccountRef.current !== targetAccountId) return;
+      setPendingMessages((prev) => prev.filter((m) => m.id !== clientId));
+      setMessages((prev) => mergeServerMessages(prev, res.message));
     } catch (e) {
+      if (activeAccountRef.current !== targetAccountId) return;
+      setPendingMessages((prev) => prev.filter((m) => m.id !== clientId));
+      setDrafts((prev) => (prev[targetAccountId]?.trim() ? prev : { ...prev, [targetAccountId]: text }));
+      setDraftRevision((v) => v + 1);
       setError(errMsg(e, "发送失败", "Could not send message"));
-    } finally {
-      setSending(false);
     }
   };
 
-  const bioText = bot.bio?.trim() || (language === "en" ? catalog.enSummary : catalog.zhSummary);
-  const caps = (bot.capabilities ?? []).slice(0, 4);
-
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {messages.length > 0 && (
-        <div className="kulo-personal-bot-chat-meta shrink-0">
-          <span className="inline-flex shrink-0 items-center gap-1.5">
-            <span className="kulo-personal-bot-dot" data-tone={status.tone} />
-            <span className="kulo-item-description">
-              {deliveryLabel ? `${status.label} · ${deliveryLabel}` : status.label}
-            </span>
-          </span>
-          {bioText && <span className="kulo-item-description min-w-0 flex-1 truncate">{bioText}</span>}
-          {caps.length > 0 && (
-            <span className="kulo-item-description shrink-0">{caps.join(" · ")}</span>
-          )}
-        </div>
-      )}
-
       {error && (
         <div className="shrink-0 px-4 pt-3">
           <StatusAlert
@@ -151,132 +355,71 @@ export function PersonalBotChatView({
             action={<Button size="sm" variant="secondary" onPress={onOpenSettings}>{t("完成连接", "Finish linking")}</Button>}
           >
             {t("完成一次授权后，对方主动推送的汇报和你发送的任务都会自动同步到这里。",
-              "Once linked, updates from this bot and messages you send here sync automatically.")}
+              "Once linked, updates from this agent and messages you send here sync automatically.")}
           </StatusAlert>
         </div>
       )}
 
-      <div ref={scrollRef} className="mc-chat-scroll scrollbar flex-1 overflow-y-auto px-4 py-4">
-        <div className="kulo-conversation-stream flex flex-col gap-3">
-          {loading ? (
-            <div className="flex items-center justify-center py-12">
-              <Spinner size="md" aria-label={t("加载对话", "Loading conversation")} />
-            </div>
-          ) : messages.length === 0 ? (
-            <div className="mx-auto flex max-w-[460px] flex-col items-center gap-3 py-14 text-center">
-              <PersonalBotAvatar kind={bot.agentKind} name={name} avatarUrl={bot.avatarUrl} size={48} />
-              <div className="flex flex-col gap-1">
-                <h2 className="kulo-section-title m-0">{name}</h2>
-                <p className="kulo-item-description m-0">
-                  {bot.bio || (language === "en" ? catalog.enSummary : catalog.zhSummary)}
-                </p>
+      <ConversationScene
+        conversationKey={conversationKey}
+        empty={displayMessages.length === 0}
+        ready={!loading}
+        welcomeTitle={t(`想和 ${name} 聊点什么？`, `What would you like to ask ${name}?`)}
+        onChooseRecommendation={noopRecommend}
+        transcript={(
+          <div className="kulo-chat-stage">
+            <div
+              ref={scrollRef}
+              className="mc-chat-scroll flex-1 overflow-y-auto px-4 py-4"
+              onScroll={handleScroll}
+            >
+              <div key={bot.accountId} className="kulo-conversation-stream">
+                {displayMessages.map((msg) => (
+                  <PersonalBotMessageRow
+                    key={msg.id}
+                    msg={msg}
+                    botName={name}
+                    onPreviewImage={onPreviewImage}
+                    onHandOffToKulo={onHandOffToKulo}
+                  />
+                ))}
               </div>
-              <span className="kulo-item-description">
-                {[status.label, deliveryLabel].filter(Boolean).join(" · ")}
-              </span>
             </div>
-          ) : (
-            messages.map((msg) => {
-              const statusNote = personalBotMessageStatusLabel(msg.status);
-              return (
-                <article key={msg.id} className="kulo-personal-bot-chat-bubble" data-direction={msg.direction}>
-                  {msg.title && <h3 className="kulo-group-title mt-0 mb-1">{msg.title}</h3>}
-                  <div className="text-sm text-foreground">
-                    {msg.direction === "bot" ? <KuloMarkdown text={msg.text} /> : <p className="m-0 whitespace-pre-wrap">{msg.text}</p>}
-                  </div>
-                  {msg.artifacts && msg.artifacts.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-2">
-                      {msg.artifacts.map((art, idx) => (
-                        art.url ? (
-                          <a
-                            key={`${art.name}-${idx}`}
-                            href={art.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-xs underline text-muted"
-                          >
-                            {art.name}
-                          </a>
-                        ) : (
-                          <span key={`${art.name}-${idx}`} className="text-xs text-muted">{art.name}</span>
-                        )
-                      ))}
-                    </div>
-                  )}
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                    <span className="kulo-item-description">
-                      {formatMsgTime(msg.createdAt)}
-                      {statusNote ? ` · ${statusNote}` : ""}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {msg.actionUrl && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onPress={() => window.open(msg.actionUrl, "_blank", "noopener,noreferrer")}
-                        >
-                          {t("去处理", "Open")}
-                        </Button>
-                      )}
-                      {msg.direction === "bot" && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onPress={() => onHandOffToKulo(
-                            t(
-                              `来自 ${name}${msg.title ? `（${msg.title}）` : ""} 的内容，请帮我跟进处理：\n\n${msg.text}`,
-                              `From ${name}${msg.title ? ` (${msg.title})` : ""} — please follow up:\n\n${msg.text}`,
-                            ),
-                          )}
-                        >
-                          {t("转交 Kulo", "Send to Kulo")}
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                </article>
-              );
-            })
-          )}
-        </div>
-      </div>
-
-      <div className="mx-auto w-full max-w-[880px] shrink-0 px-4 pt-2 pb-4">
-        <div className="kulo-personal-bot-composer">
-          <TextField
-            className="kulo-context-field min-w-0 flex-1"
-            variant="secondary"
-            aria-label={t(`给 ${name} 发消息`, `Message ${name}`)}
-            value={draft}
-            onChange={setDraft}
-            isDisabled={!connected || sending}
-            fullWidth
-          >
-            <TextArea
-              rows={1}
-              className="scrollbar"
-              placeholder={t(`给 ${name} 留言或安排异步任务…`, `Send a message or async task to ${name}…`)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                  e.preventDefault();
-                  void submit();
-                }
-              }}
+          </div>
+        )}
+        composer={(
+          <>
+            {showToBottom && (
+              <Button
+                isIconOnly
+                variant="secondary"
+                size="sm"
+                className="kulo-jump-to-latest absolute -top-9 right-6"
+                aria-label={t("回到最新消息", "Jump to latest")}
+                onPress={jumpToLatest}
+              >
+                <KuloIcon name="chevron-down" size={18} />
+              </Button>
+            )}
+            <KuloComposer
+              draftText={draft}
+              draftRevision={draftRevision}
+              onDraftTextChange={(next) => setDraftFor(bot.accountId, next)}
+              attachments={EMPTY_ATTACHMENTS}
+              onEnqueueFiles={noopFiles}
+              onRemoveAttachment={noopRemove}
+              onSubmit={() => void submit()}
+              connected={connected}
+              canQueueMessages={connected}
+              allowAttachments={false}
+              allowVoice={false}
+              placeholder={t(`给 ${name} 发消息···`, `Message ${name}…`)}
+              textareaRef={textareaRef}
+              conversationKey={conversationKey}
             />
-          </TextField>
-          <Button
-            isIconOnly
-            size="sm"
-            variant="primary"
-            aria-label={t("发送", "Send")}
-            isPending={sending}
-            isDisabled={!connected || !draft.trim()}
-            onPress={() => void submit()}
-          >
-            <KuloIcon name="send" size={16} />
-          </Button>
-        </div>
-      </div>
+          </>
+        )}
+      />
     </div>
   );
 }

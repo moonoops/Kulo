@@ -63,12 +63,12 @@ export function KuloTurnErrorCard({ descriptor, modelId, retrying, onRetry, onOp
   useI18n();
   const { copied, copy } = useClipboardCopy((msg) => toast.danger(msg), 1600);
   return (
-    <Alert status="danger" className="flex flex-col gap-3 rounded-2xl p-4">
+    <Alert status="danger" className="flex flex-col gap-3">
       <div className="flex w-full items-start gap-3">
-        <Alert.Indicator className="mt-0.5 shrink-0" />
+        <Alert.Indicator />
         <Alert.Content className="flex min-w-0 flex-1 flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <Alert.Title className="text-sm font-semibold">{descriptor.title}</Alert.Title>
+            <Alert.Title className="font-semibold">{descriptor.title}</Alert.Title>
             {descriptor.statusCode !== undefined && <Chip size="sm" variant="soft" color="danger" className="font-mono">HTTP {descriptor.statusCode}</Chip>}
             {modelId && <Chip size="sm" variant="soft" className="font-mono">{modelId}</Chip>}
           </div>
@@ -309,8 +309,9 @@ export const shouldCenterConversation = ({ empty, ready, sameConversation, wasCe
   empty: boolean; ready: boolean; sameConversation: boolean; wasCentered: boolean;
 }): boolean => empty && (ready || (sameConversation && wasCentered));
 
-export function ConversationScene({ conversationKey, empty, ready, transcript, composer, recommendations = EMPTY_RECOMMENDED_TASKS, onChooseRecommendation }: {
+export function ConversationScene({ conversationKey, empty, ready, transcript, composer, welcomeTitle, recommendations = EMPTY_RECOMMENDED_TASKS, onChooseRecommendation }: {
   conversationKey: string; empty: boolean; ready: boolean; transcript: ReactNode; composer: ReactNode;
+  welcomeTitle?: string;
   recommendations?: readonly RecommendedTask[]; onChooseRecommendation: (task: RecommendedTask) => void;
 }) {
   useI18n();
@@ -376,7 +377,7 @@ export function ConversationScene({ conversationKey, empty, ready, transcript, c
       <div ref={composerRef} className="kulo-conversation-composer">
         {(centered || departing) && (
           <div ref={headingRef} className="kulo-conversation-welcome" data-kulo-navigation-key={conversationKey} data-exiting={!centered || undefined} aria-hidden={!centered || undefined}>
-            <h2 className="kulo-page-title">{t("今天想一起做点什么？", "What shall we work on today?")}</h2>
+            <h2 className="kulo-page-title">{welcomeTitle ?? t("今天想一起做点什么？", "What shall we work on today?")}</h2>
           </div>
         )}
         {composer}

@@ -348,11 +348,25 @@ export class RemoteAgentService {
   #botPorts(): PersonalBotsBridgePorts {
     return {
       getSnapshotView: (c) => this.bridge.getSnapshotView(c),
+      getStoredAccount: (id, c) => this.bridge.getStoredAccount(id, c),
       upsertAccount: (i, c) => this.bridge.upsertAccount(i, c),
       enqueueTask: (i, c) => this.bridge.enqueueTask(i, c),
       getIngressStatus: () => this.ingress.getStatus(),
       configureIngress: (cfg) => this.ingress.configure(cfg),
       isOfficialRelayActive: () => this.ingress.isOfficialRelayActive(),
+      isKnownSecret: this.#o.secrets.isKnownSecret,
+      bindAvatarUpload: (uploadId, accountId, ownerId) => {
+        const loaded = this.#o.uploads.getUpload(uploadId);
+        if (!loaded || loaded.record.internalOnly || loaded.record.kind !== "image" || loaded.record.sourceProjectId) {
+          throw new KuloHttpError(400, "invalid_bot_avatar", "头像必须是已上传的图片文件。");
+        }
+        this.#o.uploads.bindAttachments(
+          [uploadId],
+          `personal-bot:${accountId}`,
+          ownerId,
+          (sc) => sc.startsWith("personal-bot:"),
+        );
+      },
     };
   }
 

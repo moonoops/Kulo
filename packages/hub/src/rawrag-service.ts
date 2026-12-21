@@ -14,7 +14,7 @@ import {
 } from "./rawrag-client.js";
 import {
   DEFAULT_LOCAL_EMBEDDING_PRESET, DEFAULT_LOCAL_RERANK_PRESET,
-  findLocalRawRagPreset, LocalRawRagError, LocalRawRagRuntime,
+  findLocalRawRagPreset, findLocalRawRagPresetById, LocalRawRagError, LocalRawRagRuntime,
 } from "./rawrag-local-runtime.js";
 import {
   detectEmbeddingProfile, diversifyByGroup, formatDocForRerank, formatMemoryForRerank, fuseRerankAndRrf,
@@ -120,11 +120,19 @@ function normalizeRef(raw: unknown, role: "embedding" | "rerank", allowNull: boo
 
 function cloneConfig(raw?: P.RawRagConfig): P.RawRagConfig {
   if (!raw) return { ...DEFAULT_CFG, embedding: { ...DEFAULT_CFG.embedding! }, rerank: { ...DEFAULT_CFG.rerank! } };
+  let embedding = raw.embedding ? { ...raw.embedding } : undefined;
+  if (embedding?.source === "local" && !findLocalRawRagPreset("embedding", embedding.presetId)) {
+    embedding = { source: "local", presetId: DEFAULT_LOCAL_EMBEDDING_PRESET };
+  }
+  let rerank: P.RawRagModelRef | null | undefined = raw.rerank === null ? null : raw.rerank ? { ...raw.rerank } : undefined;
+  if (rerank && rerank.source === "local" && !findLocalRawRagPreset("rerank", rerank.presetId)) {
+    rerank = { source: "local", presetId: DEFAULT_LOCAL_RERANK_PRESET };
+  }
   return {
     enabled: Boolean(raw.enabled),
     revision: Number.isSafeInteger(raw.revision) && raw.revision >= 1 ? raw.revision : 1,
-    ...(raw.embedding ? { embedding: { ...raw.embedding } } : {}),
-    ...(raw.rerank === null ? { rerank: null } : raw.rerank ? { rerank: { ...raw.rerank } } : {}),
+    ...(embedding ? { embedding } : {}),
+    ...(rerank === null ? { rerank: null } : rerank ? { rerank } : {}),
   };
 }
 
@@ -277,6 +285,8 @@ export class RawRagService {
       return {
         state: st.state as S,
         ...(st.progress !== undefined ? { progress: st.progress } : {}),
+        ...(st.downloadedBytes !== undefined ? { downloadedBytes: st.downloadedBytes } : {}),
+        ...(st.totalBytes !== undefined ? { totalBytes: st.totalBytes } : {}),
         ...(st.dim !== undefined ? { dim: st.dim } : {}),
         ...(errMsg ? { error: errMsg } : {}),
       };
@@ -289,20 +299,36 @@ export class RawRagService {
   async getStateView(ctx: Context = BG): Promise<P.RawRagStateView> {
     const doc = await this.#d.getHarness().snapshot(BuiltinMemoryDoc, ctx).catch(() => undefined);
     this.#cfg = cloneConfig((doc as BuiltinMemoryDocState | undefined)?.rawRag);
-    const embedding = await this.#inspectModelState<P.RawRagEmbeddingState>("embedding", this.#cfg.embedding);
-    const rerank = await this.#inspectModelState<P.RawRagRerankState>("rerank", this.#cfg.rerank);
+    const [embedding, rerank, localPresets, legacyModels] = await Promise.all([
+      this.#inspectModelState<P.RawRagEmbeddingState>("embedding", this.#cfg.embedding),
+      this.#inspectModelState<P.RawRagRerankState>("rerank", this.#cfg.rerank),
+      this.local.listPresetsWithStatus(),
+      this.local.listLegacyModels(),
+    ]);
+    const engInfo = this.local.getEngineInfo();
+    const engine: P.RawRagEngineStatus = compact({
+      available: engInfo.available,
+      backend: engInfo.backend,
+      tag: engInfo.tag,
+      error: engInfo.error,
+    });
+    const usesLocalEmb = this.#cfg.embedding?.source === "local";
+    const usesLocalRerank = this.#cfg.rerank?.source === "local";
     const modelKey = this.#activeModelKey();
     const histStats = this.#d.historyIndex.vectorStats(modelKey);
     const memStats = await this.#d.store.getEmbeddingStats(modelKey).catch(() => ({ totalMemories: 0, indexedMemories: 0 }));
-    const embeddingReady = embedding.state === "ready" && !this.#isBreakerOpen("embedding");
+    const embeddingReady = embedding.state === "ready" && (!usesLocalEmb || engine.available) && !this.#isBreakerOpen("embedding");
     const active = this.isEnabled() && embeddingReady;
     const degradedReason = !this.#cfg.enabled ? undefined
       : !this.#d.isMemoryActive() ? "内置记忆未启用"
-      : embedding.state === "unprepared" ? "Embedding 本机模型尚未准备，当前使用全文检索"
-      : embedding.state === "preparing" ? "正在准备本机模型，当前使用全文检索"
-      : embedding.state === "error" || this.#isBreakerOpen("embedding") ? (embedding.error ?? this.#breakers.embedding.lastError ?? "Embedding 服务不可用，已回退全文检索")
-      : rerank.state === "unprepared" ? "Rerank 本机模型尚未准备，当前使用向量与全文混合检索"
-      : rerank.state === "error" || this.#isBreakerOpen("rerank") ? (rerank.error ?? this.#breakers.rerank.lastError ?? "Rerank 服务不可用，已回退混合检索")
+      : usesLocalEmb && !engine.available ? (engine.error ?? "内置 GPU 推理引擎不可用，当前使用全文检索")
+      : embedding.state === "unprepared" ? "下载本机 Embedding 模型后启用向量检索，当前使用全文检索"
+      : embedding.state === "preparing" ? "正在下载本机 Embedding 模型，当前使用全文检索"
+      : embedding.state === "error" || this.#isBreakerOpen("embedding") ? (embedding.error ?? this.#breakers.embedding.lastError ?? "Embedding 服务不可用，当前使用全文检索")
+      : usesLocalRerank && !engine.available ? (engine.error ?? "内置 GPU 推理引擎不可用，当前仅使用向量与全文混合检索")
+      : rerank.state === "unprepared" ? "下载本机 Rerank 模型后启用精排，当前使用向量与全文混合检索"
+      : rerank.state === "preparing" ? "正在下载本机 Rerank 模型，当前使用向量与全文混合检索"
+      : rerank.state === "error" || this.#isBreakerOpen("rerank") ? (rerank.error ?? this.#breakers.rerank.lastError ?? "Rerank 服务不可用，当前使用向量与全文混合检索")
       : undefined;
 
     return {
@@ -310,6 +336,7 @@ export class RawRagService {
       status: compact({
         active,
         degradedReason,
+        engine,
         embedding,
         rerank,
         indexing: compact({
@@ -321,7 +348,8 @@ export class RawRagService {
           modelKey,
         }),
       }),
-      localPresets: this.local.listPresets(),
+      localPresets,
+      legacyModels,
     };
   }
 
@@ -374,21 +402,60 @@ export class RawRagService {
   }
 
   async prepare(req: P.RawRagPrepareRequest, ctx: Context = BG): Promise<P.RawRagStateView> {
-    const target = req?.target ?? "all";
-    if (!["embedding", "rerank", "all"].includes(target)) fail(400, "invalid_rawrag_prepare", "准备目标无效。");
     const doc = await this.#d.getHarness().snapshot(BuiltinMemoryDoc, ctx).catch(() => undefined);
     this.#cfg = cloneConfig((doc as BuiltinMemoryDocState | undefined)?.rawRag);
-    const jobs: Promise<void>[] = [];
-    if ((target === "embedding" || target === "all") && this.#cfg.embedding?.source === "local" && this.#cfg.embedding.presetId) {
-      this.#resetBreaker("embedding");
-      jobs.push(this.local.prepare("embedding", this.#cfg.embedding.presetId));
+    const tasks: Array<{ role: "embedding" | "rerank"; presetId: string }> = [];
+    if (req?.presetId) {
+      const spec = findLocalRawRagPresetById(req.presetId);
+      if (!spec) return fail(400, "invalid_rawrag_preset", "未知的本机模型预设。");
+      tasks.push({ role: spec.role, presetId: spec.id });
+    } else {
+      const target = req?.target ?? "all";
+      if (!["embedding", "rerank", "all"].includes(target)) fail(400, "invalid_rawrag_prepare", "准备目标无效。");
+      if ((target === "embedding" || target === "all") && this.#cfg.embedding?.source === "local" && this.#cfg.embedding.presetId) {
+        tasks.push({ role: "embedding", presetId: this.#cfg.embedding.presetId });
+      }
+      if ((target === "rerank" || target === "all") && this.#cfg.rerank?.source === "local" && this.#cfg.rerank.presetId) {
+        tasks.push({ role: "rerank", presetId: this.#cfg.rerank.presetId });
+      }
     }
-    if ((target === "rerank" || target === "all") && this.#cfg.rerank?.source === "local" && this.#cfg.rerank.presetId) {
-      this.#resetBreaker("rerank");
-      jobs.push(this.local.prepare("rerank", this.#cfg.rerank.presetId));
+    if (tasks.length && !this.#d.fetch) {
+      const eng = this.local.getEngineInfo();
+      if (!eng.available) fail(503, "rawrag_engine_missing", eng.error ?? "未找到内置 GPU 推理引擎（llama-server）。");
     }
-    if (jobs.length) await Promise.all(jobs);
-    if (this.isEnabled()) this.scheduleIndexing();
+    for (const t of tasks) {
+      this.#resetBreaker(t.role);
+      const job = this.local.startPrepare(t.role, t.presetId);
+      void job.then(() => {
+        if (this.isEnabled()) this.scheduleIndexing();
+        this.#d.onStatusChanged?.();
+      }, () => {
+        this.#d.onStatusChanged?.();
+      });
+    }
+    return this.getStateView(ctx);
+  }
+
+  async cancelPrepare(req: P.RawRagCancelRequest = {}, ctx: Context = BG): Promise<P.RawRagStateView> {
+    await this.local.cancelPrepare(req?.presetId);
+    this.#d.onStatusChanged?.();
+    return this.getStateView(ctx);
+  }
+
+  async deleteLocalModel(req: P.RawRagDeleteRequest, ctx: Context = BG): Promise<P.RawRagStateView> {
+    if (req?.allLegacy) {
+      await this.local.deleteAllLegacyModels();
+    } else {
+      const presetId = typeof req?.presetId === "string" ? req.presetId.trim() : "";
+      if (!presetId) fail(400, "invalid_rawrag_delete", "请选择要删除的本机模型。");
+      await this.local.deletePreset(presetId);
+      const spec = findLocalRawRagPresetById(presetId);
+      if (spec) this.#resetBreaker(spec.role);
+      if (this.#cfg.embedding?.source === "local" && this.#cfg.embedding.presetId === presetId) {
+        this.#queryCache.clear();
+      }
+    }
+    this.#d.onStatusChanged?.();
     return this.getStateView(ctx);
   }
 
@@ -544,7 +611,8 @@ export class RawRagService {
     if (!hits.length || (!needsFilter && hits.length <= 1) || !this.#cfg.rerank || !this.isEnabled()) {
       return hits.slice(0, limit);
     }
-    const defaultCap = this.#cfg.rerank.source === "local" ? 24 : 48;
+    const isLargeLocalRerank = this.#cfg.rerank.source === "local" && this.#cfg.rerank.presetId === "local-qwen3-reranker-4b";
+    const defaultCap = this.#cfg.rerank.source === "local" ? (isLargeLocalRerank ? 16 : 24) : 48;
     const cap = opts.maxPool ? Math.min(defaultCap, Math.max(1, opts.maxPool)) : defaultCap;
     const pool = hits.slice(0, cap);
     const docs = pool.map((h) => formatMemoryForRerank(h));
@@ -565,8 +633,9 @@ export class RawRagService {
     if (!emb || input.expired?.()) return undefined;
 
     const hasRerank = this.hasRerank();
+    const isLargeLocalRerank = this.#cfg.rerank?.source === "local" && this.#cfg.rerank.presetId === "local-qwen3-reranker-4b";
     const candLimit = this.#cfg.rerank
-      ? (this.#cfg.rerank.source === "local" ? (isDeep ? 36 : 10) : (isDeep ? 128 : 16))
+      ? (this.#cfg.rerank.source === "local" ? (isDeep ? (isLargeLocalRerank ? 16 : 36) : (isLargeLocalRerank ? 8 : 10)) : (isDeep ? 128 : 16))
       : Math.max(input.limit * 2, 36);
     const vecFilter = this.getVectorFilter(hasRerank);
     const vecHits = this.#d.historyIndex.vectorSearch(input.sources, emb.queryVector, emb.embeddingModel, {

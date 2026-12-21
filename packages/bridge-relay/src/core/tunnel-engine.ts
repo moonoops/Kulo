@@ -113,6 +113,15 @@ export class BridgeTunnelEngine {
       ws.close(WS_CLOSE_MESSAGE_TOO_BIG, "message_too_big");
       return;
     }
+    if (data === "ping") {
+      try {
+        ws.send("pong");
+      } catch { /* closing */ }
+      return;
+    }
+    if (data === "pong") {
+      return;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);

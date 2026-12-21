@@ -7,7 +7,7 @@ import { auditControlContractSafety, auditCssControlAppearance, auditHeroUiContr
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const webSource = path.join(repoRoot, "packages/web/src");
-const imports = 'import { Button, Input, TextArea, TextField, Select, ComboBox, NumberField, SearchField, InputGroup, Switch } from "@heroui/react";';
+const imports = 'import { Alert, Button, Input, TextArea, TextField, Select, ComboBox, NumberField, SearchField, InputGroup, Switch } from "@heroui/react";';
 const audit = (jsx: string, file = "view.tsx") => auditJsxControlAppearance(`${imports}\n${jsx}`, file).violations;
 
 function sourceFiles(directory: string): string[] {
@@ -70,10 +70,15 @@ describe("shared control appearance ownership", () => {
       expect(audit(`<Button className="${token}"/>`)).toHaveLength(1);
     });
 
-  it.each(["Input", "TextArea", "TextField", "Select", "Select.Trigger", "ComboBox.InputGroup", "NumberField.Group", "SearchField.Group", "InputGroup", "Switch.Control", "Switch.Thumb"])
+  it.each(["Alert", "Input", "TextArea", "TextField", "Select", "Select.Trigger", "ComboBox.InputGroup", "NumberField.Group", "SearchField.Group", "InputGroup", "Switch.Control", "Switch.Thumb"])
     ("checks the %s owning or visual slot", (tag) => {
       expect(audit(`<${tag} className="bg-accent rounded-full"/>`)).toHaveLength(1);
     });
+
+  it("checks StatusAlert wrapper call sites for local appearance overrides", () => {
+    const wrapped = 'import { StatusAlert } from "./components/ui-primitives";\nconst view = <><StatusAlert className="mt-4"/><StatusAlert className="rounded-2xl border-border"/></>;';
+    expect(auditJsxControlAppearance(wrapped, "view.tsx").violations).toHaveLength(1);
+  });
 
   it("checks every conditional or constant class branch", () => {
     expect(audit('const classes = active ? "text-sm" : "hover:bg-blue-500"; const view = <Button className={classes}/>;')).toHaveLength(1);

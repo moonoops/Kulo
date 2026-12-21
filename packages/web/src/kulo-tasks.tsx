@@ -220,7 +220,7 @@ export function KuloTaskReview({ view, onClose, onRetry }: { view: TaskReviewVie
   return (
     <div ref={target} tabIndex={-1} className="mx-auto flex w-full max-w-[520px] flex-1 flex-col items-center justify-center gap-3 px-4">
       {view.state === "loading" ? <Spinner size="lg" aria-label={t("加载任务详情", "Loading task details")} />
-        : view.state === "error" ? <StatusAlert status="danger" className="rounded-2xl p-4" title={text}>{view.message}</StatusAlert>
+        : view.state === "error" ? <StatusAlert status="danger" title={text}>{view.message}</StatusAlert>
         : <p className="text-sm" role="status">{text}</p>}
       <div className="flex items-center gap-2">
         <Button variant="ghost" size="sm" onPress={onClose}>{t("返回对话", "Back to chat")}</Button>
@@ -527,8 +527,8 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
           trailing={(detailLoading || live.busy) && <Spinner size="sm" />}
         >
           {detailError ? (
-            <StatusAlert status="danger" className="rounded-xl p-3" action={p.onRetryInspect && <Button size="sm" variant="secondary" isDisabled={!connected} onPress={p.onRetryInspect}>{t("重试加载", "Retry loading")}</Button>}>
-              <span className="text-xs">{detailError}</span>
+            <StatusAlert status="danger" action={p.onRetryInspect && <Button size="sm" variant="secondary" isDisabled={!connected} onPress={p.onRetryInspect}>{t("重试加载", "Retry loading")}</Button>}>
+              {detailError}
             </StatusAlert>
           ) : detailLoading && !transcript.length ? (
             <div className="flex items-center gap-2 py-4 text-xs text-muted"><Spinner size="sm" /><span>{t("正在加载执行过程记录…", "Loading execution history…")}</span></div>

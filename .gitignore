@@ -31,5 +31,9 @@ __pycache__/
 # Companion mobile connector binary (built externally via Kulo-mobile)
 packages/hub/native/kulo-connector-*
 
+# Bundled llama.cpp GPU inference runtime (provisioned via ensure-llama-runtime.mjs)
+packages/hub/native/llama-*
+!packages/hub/native/llama-manifest.json
+
 # macOS metadata
 .DS_Store

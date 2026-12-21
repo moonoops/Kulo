@@ -16,20 +16,33 @@
 @layer components {
   .kulo-ui { font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); font-weight: 400; }
   .kulo-ui :is(.button, .input, .textarea, .select__trigger, .select__value, .combo-box__value, .number-field__input, .search-field__input, .input-group__input, .label, .tabs__tab, .pagination__link, .pagination__ellipsis, .menu-item, .list-box-item, .modal__body, .alert-dialog__body, .drawer__body, .popover__dialog, .table__cell, .toast__title, .alert__title) {
-    font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body);
+    --tw-leading: var(--kulo-leading-body); font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body);
   }
   .kulo-ui :is(.modal__heading, .alert-dialog__heading, .drawer__heading) { font-size: var(--kulo-text-heading); line-height: var(--kulo-leading-heading); font-weight: 600; }
   .kulo-ui :is(.popover__heading, .card__title, .accordion__heading, .disclosure__heading, .header, .fieldset__legend) {
-    font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); font-weight: 600; color: var(--foreground);
+    --tw-leading: var(--kulo-leading-body); font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); font-weight: 600; color: var(--foreground);
   }
   .kulo-ui :is(.table__column, .kulo-table-header) { font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); font-weight: 600; color: var(--foreground); }
   .kulo-ui :is(.description, .field-error, .error-message, .tooltip, .chip, .toast__description, .alert__description, .card__description, .pagination__summary) {
-    font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption);
+    --tw-leading: var(--kulo-leading-caption); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption);
   }
   .kulo-ui :is(.menu-item, .list-box-item) .label { font-weight: 400; }
   .kulo-ui :is(.textfield, .select, .combo-box, .number-field, .search-field) { gap: var(--kulo-field-gap); }
   .kulo-ui :is(.fieldset, .fieldset__field-group) { gap: var(--kulo-form-gap); }
   .kulo-ui :is(.checkbox__content, .radio__content, .switch__content) { gap: var(--kulo-control-gap); }
+  .kulo-ui :is(.checkbox, .radio) > :is(.description, .field-error) { padding-inline-start: calc(var(--kulo-control-icon-size) + var(--kulo-control-gap)); }
+  .kulo-ui .alert { align-items: flex-start; gap: var(--kulo-space-3); padding: var(--kulo-list-padding-block) var(--kulo-list-padding-inline); }
+  .kulo-ui .alert:has(> .alert__indicator):has(> .alert__content + *):not(:has(.alert__title):has(.alert__description)) { align-items: center; }
+  .kulo-ui .alert__indicator { flex-shrink: 0; height: var(--kulo-leading-body); padding: 0; }
+  .kulo-ui .alert:not(:has(.alert__title)) .alert__indicator { height: var(--kulo-leading-caption); }
+  .kulo-ui .alert__content { height: auto; min-width: 0; gap: var(--kulo-space-1); overflow-wrap: break-word; }
+  .kulo-ui :is(.alert__title, .alert__description) { max-width: 100%; min-width: 0; }
+  .kulo-ui .toast { column-gap: var(--kulo-space-3); padding: var(--kulo-list-padding-block) var(--kulo-list-padding-inline); }
+  .kulo-ui .toast__indicator { height: var(--kulo-leading-body); padding: 0; }
+  .kulo-ui .toast:not(:has(.toast__title)) .toast__indicator { height: var(--kulo-leading-caption); }
+  .kulo-ui .toast:not(:has(.toast__title):has(.toast__description)) .toast__indicator { align-self: center; }
+  .kulo-ui .toast__content { gap: var(--kulo-space-1); }
+  .kulo-ui .toast__action { align-self: center; }
   .kulo-ui .switch { --kulo-switch-thumb-size: 1rem; }
   .kulo-ui .switch--sm { --kulo-switch-thumb-size: 0.75rem; }
   .kulo-ui .switch--lg { --kulo-switch-thumb-size: 1.25rem; }
@@ -82,6 +95,13 @@
   }
   @media (max-width: 639px) {
     .kulo-ui :is(.modal__dialog, .alert-dialog__dialog, .drawer__dialog) { padding: var(--kulo-space-4); }
+    .kulo-ui .alert:has(> .alert__indicator):has(> .alert__content + *) {
+      display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start;
+      column-gap: var(--kulo-space-3); row-gap: var(--kulo-space-2);
+    }
+    .kulo-ui .alert:has(> .alert__indicator):has(> .alert__content + *) > .alert__indicator { grid-column: 1; grid-row: 1; }
+    .kulo-ui .alert:has(> .alert__indicator):has(> .alert__content + *) > .alert__content { grid-column: 2; grid-row: 1; }
+    .kulo-ui .alert:has(> .alert__indicator):has(> .alert__content + *) > .alert__content + * { grid-column: 2; grid-row: 2; justify-self: start; }
   }
   @media (pointer: coarse) {
     .kulo-ui { --kulo-control-height: 44px; --kulo-control-height-compact: 44px; }

@@ -650,12 +650,12 @@ describe("Round 4 (R4.3) Chronological Sort, Deeper Recall & Qwen3-Reranker Temp
     rawRag.embedQueryForRecall = async () => ({ queryVector: fakeVec, embeddingModel: "rr:test" });
     cleanups.push(() => { rawRag.embedQueryForRecall = origEmbed; });
 
-    // Local preset config -> candLimit = 36 in deep search mode
+    // Local preset config -> candLimit = 36 in deep search mode for 0.6B reranker
     await rawRag.updateConfig({
       expectedRevision: state1.config.revision,
       enabled: true,
-      embedding: { source: "local", presetId: "local-e5-small" },
-      rerank: { source: "local", presetId: "local-bge-reranker-base" },
+      embedding: { source: "local", presetId: "local-qwen3-embedding-4b" },
+      rerank: { source: "local", presetId: "local-qwen3-reranker-0.6b" },
     }, BG);
     const localRes = await rawRag.enhanceHistoryHits({
       sources: [{ cid: 1, version: "v1", topic: {} } as HistorySourceAccess],

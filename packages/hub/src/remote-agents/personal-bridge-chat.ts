@@ -5,6 +5,7 @@ import * as P from "@kulo/protocol";
 import { KuloHttpError } from "../core/errors.js";
 import { compact, isRecord } from "../core/validation.js";
 import { cloneDurable } from "../ticket-card-view.js";
+import { assertRemotePrivacyGuard } from "./types.js";
 
 const MAX_MESSAGES_PER_BOT = 300;
 
@@ -12,6 +13,8 @@ export interface StoredPersonalBotProfile {
   displayName?: string;
   bio?: string;
   avatarUrl?: string;
+  customDisplayName?: boolean;
+  customAvatarUrl?: boolean;
   capabilities?: string[];
   profileSyncedAt?: number;
   lastSeenAt?: number;
@@ -175,7 +178,10 @@ export interface PersonalBotChatOptions {
   now?: () => number;
 }
 
-function sanitizeAvatarUrl(raw: unknown): string | undefined {
+const ICON_AVATAR_RE = /^icon:[a-z0-9-]{1,32}$/;
+const UPLOAD_AVATAR_RE = /^\/api\/uploads\/(att_[a-z0-9_]{6,48})$/;
+
+function sanitizeRemoteAvatarUrl(raw: unknown): string | undefined {
   if (typeof raw !== "string" || !raw.trim() || raw.trim().length > 1024) return undefined;
   try {
     const u = new URL(raw.trim());
@@ -183,6 +189,28 @@ function sanitizeAvatarUrl(raw: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function sanitizeStoredAvatarUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) return undefined;
+  if (ICON_AVATAR_RE.test(trimmed) || UPLOAD_AVATAR_RE.test(trimmed)) return trimmed;
+  return sanitizeRemoteAvatarUrl(trimmed);
+}
+
+function normalizeOwnerAvatarUrl(raw: string): { avatarUrl?: string; uploadId?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { avatarUrl: undefined };
+  if (trimmed.length > 1024) {
+    throw new KuloHttpError(400, "invalid_bot_avatar", "头像地址过长。");
+  }
+  if (ICON_AVATAR_RE.test(trimmed)) return { avatarUrl: trimmed };
+  const uploadMatch = UPLOAD_AVATAR_RE.exec(trimmed);
+  if (uploadMatch) return { avatarUrl: trimmed, uploadId: uploadMatch[1] };
+  const httpsUrl = sanitizeRemoteAvatarUrl(trimmed);
+  if (httpsUrl) return { avatarUrl: httpsUrl };
+  throw new KuloHttpError(400, "invalid_bot_avatar", "头像地址无效，请上传图片、选择内置图标或填写 HTTPS 图片链接。");
 }
 
 export class PersonalBotChatStore {
@@ -249,7 +277,9 @@ export class PersonalBotChatStore {
         ...cur,
         ...(patch.displayName !== undefined ? { displayName: patch.displayName.trim().slice(0, 80) || undefined } : {}),
         ...(patch.bio !== undefined ? { bio: patch.bio.trim().slice(0, 400) || undefined } : {}),
-        ...(patch.avatarUrl !== undefined ? { avatarUrl: sanitizeAvatarUrl(patch.avatarUrl) } : {}),
+        ...(patch.avatarUrl !== undefined ? { avatarUrl: sanitizeStoredAvatarUrl(patch.avatarUrl) } : {}),
+        ...(patch.customDisplayName !== undefined ? { customDisplayName: patch.customDisplayName || undefined } : {}),
+        ...(patch.customAvatarUrl !== undefined ? { customAvatarUrl: patch.customAvatarUrl || undefined } : {}),
         ...(patch.capabilities !== undefined
           ? { capabilities: patch.capabilities.map((c) => c.trim().slice(0, 60)).filter(Boolean).slice(0, 12) }
           : {}),
@@ -305,10 +335,14 @@ export class PersonalBotChatStore {
     if (changed) this.#o.onChanged?.(accountId);
   }
 
+  notifyChanged(accountId: string): void {
+    this.#o.onChanged?.(accountId);
+  }
+
   async appendUserMessage(
     accountId: string,
     text: string,
-    opts?: { taskId?: string; status?: P.PersonalBotMessageStatus },
+    opts?: { taskId?: string; status?: P.PersonalBotMessageStatus; notifyChanged?: boolean },
     ctx: Context = BG,
   ): Promise<P.PersonalBotMessageRecord> {
     const now = this.#now();
@@ -328,7 +362,7 @@ export class PersonalBotChatStore {
       d.messages[accountId] = next;
       d.readAt[accountId] = now;
     }, ctx);
-    this.#o.onChanged?.(accountId);
+    if (opts?.notifyChanged !== false) this.#o.onChanged?.(accountId);
     return cloneDurable(msg);
   }
 
@@ -423,14 +457,26 @@ export class PersonalBotChatStore {
   ): Promise<Record<string, unknown> | undefined> {
     if (toolName === "sync_bot_profile") {
       const now = this.#now();
-      const displayName = typeof args.display_name === "string" ? args.display_name.trim() : undefined;
+      const doc = await this.#o.harness.snapshot(PersonalBotChatDoc, ctx);
+      const cur = doc?.profiles?.[account.accountId];
+      const displayName = !cur?.customDisplayName && typeof args.display_name === "string"
+        ? args.display_name.trim()
+        : undefined;
       const bio = typeof args.bio === "string" ? args.bio.trim() : undefined;
-      const avatarUrl = typeof args.avatar_url === "string" ? args.avatar_url.trim() : undefined;
+      const avatarUrl = !cur?.customAvatarUrl && typeof args.avatar_url === "string"
+        ? sanitizeRemoteAvatarUrl(args.avatar_url)
+        : undefined;
       const capabilities = Array.isArray(args.capabilities)
         ? args.capabilities.filter((v): v is string => typeof v === "string")
         : undefined;
       const saved = await this.updateProfile(account.accountId, {
-        displayName, bio, avatarUrl, capabilities, profileSyncedAt: now, lastSeenAt: now, connected: true,
+        ...(displayName !== undefined ? { displayName } : {}),
+        ...(bio !== undefined ? { bio } : {}),
+        ...(avatarUrl !== undefined ? { avatarUrl } : {}),
+        ...(capabilities !== undefined ? { capabilities } : {}),
+        profileSyncedAt: now,
+        lastSeenAt: now,
+        connected: true,
       }, ctx);
       return { ok: true, account_id: account.accountId, profile: saved };
     }
@@ -447,7 +493,7 @@ export class PersonalBotChatStore {
           artifacts.push(compact({
             name: item.name.trim().slice(0, 200),
             mimeType: typeof item.mimeType === "string" ? item.mimeType.trim() : undefined,
-            url: sanitizeAvatarUrl(item.url),
+            url: sanitizeRemoteAvatarUrl(item.url),
             text: typeof item.text === "string" ? this.#o.redact(item.text).slice(0, 12_000) : undefined,
           }));
         }
@@ -613,6 +659,12 @@ export function buildPersonalBotConnectGuide(input: {
 
 export interface PersonalBotsBridgePorts {
   getSnapshotView: (ctx?: Context) => Promise<P.RemoteBridgeSnapshotView>;
+  getStoredAccount?: (accountId: string, ctx?: Context) => Promise<{
+    accountId: string;
+    agentKind: P.PersonalExternalAgentKind;
+    enabled: boolean;
+    privacyTier: P.RemoteAgentPrivacyTier;
+  } | undefined>;
   upsertAccount: (input: {
     accountId: string; agentKind: P.PersonalExternalAgentKind; label?: string; enabled?: boolean;
     privacyTier?: P.RemoteAgentPrivacyTier; webhookUrl?: string; webhookSecret?: string; clearWebhook?: boolean;
@@ -625,18 +677,22 @@ export interface PersonalBotsBridgePorts {
   getIngressStatus: () => P.RemoteBridgeIngressStatus;
   configureIngress: (cfg: P.RemoteBridgeIngressConfig) => Promise<P.RemoteBridgeIngressStatus>;
   isOfficialRelayActive: () => boolean;
+  isKnownSecret?: (text: string) => boolean;
+  bindAvatarUpload?: (uploadId: string, accountId: string, ownerId?: string) => void;
 }
 
 export async function connectPersonalBotFlow(
   chat: PersonalBotChatStore,
   ports: PersonalBotsBridgePorts,
   input: {
-    agentKind: P.PersonalExternalAgentKind; accountId?: string; displayName?: string; bio?: string;
+    agentKind: P.PersonalExternalAgentKind; accountId?: string; displayName?: string; bio?: string; avatarUrl?: string;
     enableOfficialRelay?: boolean; transport?: P.PersonalBridgeTransport; localCdpUrl?: string; localBotId?: string;
+    ownerId?: string;
   },
   ctx: Context = BG,
 ): Promise<{ bot: P.PersonalBridgeAccountView; guide: P.PersonalBotConnectGuide; ingress: P.RemoteBridgeIngressStatus }> {
   const transport: P.PersonalBridgeTransport = input.agentKind === "grok-bot" && input.transport === "local_cdp" ? "local_cdp" : "remote_bridge";
+  const normalizedAvatar = input.avatarUrl !== undefined ? normalizeOwnerAvatarUrl(input.avatarUrl) : undefined;
   let ingress = ports.getIngressStatus();
   if (transport === "remote_bridge" && ingress.mode === "none" && input.enableOfficialRelay) {
     ingress = await ports.configureIngress({ mode: "official_relay", officialRelayOptIn: true });
@@ -644,14 +700,24 @@ export async function connectPersonalBotFlow(
   const existingSnap = await ports.getSnapshotView(ctx);
   const existingIds = new Set(existingSnap.accounts.map((a) => a.accountId));
   const accountId = input.accountId?.trim() || allocatePersonalBotAccountId(input.agentKind, existingIds);
+  if (normalizedAvatar?.uploadId) {
+    ports.bindAvatarUpload?.(normalizedAvatar.uploadId, accountId, input.ownerId);
+  }
   const defaults = PERSONAL_BOT_DEFAULTS[input.agentKind];
-  const displayName = input.displayName?.trim() || defaults.defaultName;
+  const rawName = input.displayName?.trim();
+  const displayName = rawName || defaults.defaultName;
+  const customDisplayName = Boolean(rawName && rawName !== defaults.defaultName);
   const { bearerToken } = await ports.upsertAccount({
     accountId, agentKind: input.agentKind, label: displayName, enabled: true, privacyTier: "public_safe",
   }, ctx);
   await chat.updateProfile(accountId, {
-    displayName, bio: input.bio ?? defaults.defaultBio, transport,
-    localCdpUrl: input.localCdpUrl, localBotId: input.localBotId,
+    displayName,
+    bio: input.bio ?? defaults.defaultBio,
+    ...(normalizedAvatar ? { avatarUrl: normalizedAvatar.avatarUrl ?? "", customAvatarUrl: Boolean(normalizedAvatar.avatarUrl) } : {}),
+    ...(customDisplayName ? { customDisplayName: true } : {}),
+    transport,
+    localCdpUrl: input.localCdpUrl,
+    localBotId: input.localBotId,
   }, ctx);
   const snap = await ports.getSnapshotView(ctx);
   const endpointBase = resolveBridgeEndpointBase(snap.ingress);
@@ -669,14 +735,19 @@ export async function updatePersonalBotFlow(
   ports: PersonalBotsBridgePorts,
   accountId: string,
   patch: {
-    displayName?: string; bio?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport;
+    displayName?: string; bio?: string; avatarUrl?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport;
     localCdpUrl?: string; localBotId?: string; webhookUrl?: string; webhookSecret?: string; clearWebhook?: boolean;
+    ownerId?: string;
   },
   ctx: Context = BG,
 ): Promise<P.PersonalBridgeAccountView> {
   const snap = await ports.getSnapshotView(ctx);
   const cur = snap.accounts.find((a) => a.accountId === accountId);
   if (!cur) throw new KuloHttpError(404, "bridge_account_not_found", "未找到该个人助理。");
+  const normalizedAvatar = patch.avatarUrl !== undefined ? normalizeOwnerAvatarUrl(patch.avatarUrl) : undefined;
+  if (normalizedAvatar?.uploadId) {
+    ports.bindAvatarUpload?.(normalizedAvatar.uploadId, accountId, patch.ownerId);
+  }
   if (
     patch.enabled !== undefined
     || patch.displayName !== undefined
@@ -694,7 +765,11 @@ export async function updatePersonalBotFlow(
       clearWebhook: patch.clearWebhook,
     }, ctx);
   }
-  await chat.updateProfile(accountId, patch, ctx);
+  await chat.updateProfile(accountId, {
+    ...patch,
+    ...(patch.displayName !== undefined ? { customDisplayName: Boolean(patch.displayName.trim()) } : {}),
+    ...(normalizedAvatar !== undefined ? { avatarUrl: normalizedAvatar.avatarUrl ?? "", customAvatarUrl: true } : {}),
+  }, ctx);
   const next = await ports.getSnapshotView(ctx);
   const bots = await chat.enrichAccounts(next.accounts, resolveBridgeEndpointBase(next.ingress), ctx);
   return bots.find((b) => b.accountId === accountId)!;
@@ -709,21 +784,30 @@ export async function sendPersonalBotMessageFlow(
 ): Promise<P.PersonalBotMessageRecord> {
   const clean = text.trim();
   if (!clean) throw new KuloHttpError(400, "invalid_message", "消息内容不能为空。");
-  const snap = await ports.getSnapshotView(ctx);
-  const bots = await chat.enrichAccounts(snap.accounts, resolveBridgeEndpointBase(snap.ingress), ctx);
-  const bot = bots.find((b) => b.accountId === accountId);
-  if (!bot || !bot.enabled) throw new KuloHttpError(404, "bridge_account_unavailable", "该个人助理不存在或已停用。");
+  const bot = ports.getStoredAccount
+    ? await ports.getStoredAccount(accountId, ctx)
+    : (await ports.getSnapshotView(ctx)).accounts.find((b) => b.accountId === accountId);
+  if (!bot || !bot.enabled) throw new KuloHttpError(404, "bridge_account_unavailable", "该第三方 Personal Agent 不存在或已停用。");
+  const viaOfficialRelay = ports.isOfficialRelayActive();
+  const privacyTier = viaOfficialRelay ? "public_safe" : bot.privacyTier;
+  assertRemotePrivacyGuard({
+    privacyTier,
+    viaOfficialRelay,
+    texts: [clean.slice(0, 72), clean, "personal-bot-direct-chat"],
+    isKnownSecret: ports.isKnownSecret,
+  });
   const taskId = `pbm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const msg = await chat.appendUserMessage(accountId, clean, { taskId, status: "queued" }, ctx);
+  const msg = await chat.appendUserMessage(accountId, clean, { taskId, status: "queued", notifyChanged: false }, ctx);
   await ports.enqueueTask({
     runId: taskId, taskId, runEpoch: 1, accountId, agentKind: bot.agentKind,
     title: clean.slice(0, 72), goal: clean, scope: "personal-bot-direct-chat",
-    privacyTier: ports.isOfficialRelayActive() ? "public_safe" : bot.privacyTier,
-    viaOfficialRelay: ports.isOfficialRelayActive(),
+    privacyTier,
+    viaOfficialRelay,
     eventType: "message.received",
     extraEventTypes: ["task.available"],
     messageId: msg.id,
   }, ctx);
+  chat.notifyChanged(accountId);
   return msg;
 }
 

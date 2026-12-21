@@ -379,21 +379,52 @@ describe("built-in memory settings and IdentityModule", () => {
     const enabledRawRag: P.RawRagStateView = {
       config: {
         enabled: true, revision: 2,
-        embedding: { source: "local", presetId: "local-e5-small" },
-        rerank: { source: "local", presetId: "local-bge-reranker-base" },
+        embedding: { source: "local", presetId: "local-qwen3-embedding-4b" },
+        rerank: { source: "local", presetId: "local-qwen3-reranker-0.6b" },
       },
       status: {
-        active: false, degradedReason: "Embedding 本机模型尚未准备，当前使用全文检索",
-        embedding: { state: "unprepared" }, rerank: { state: "unprepared" },
+        active: false, degradedReason: "下载本机 Embedding 模型后启用向量检索，当前使用全文检索",
+        engine: { available: true, backend: "metal", tag: "b13563" },
+        embedding: { state: "unprepared", totalBytes: 2_496_703_776 },
+        rerank: { state: "unprepared", totalBytes: 639_153_184 },
         indexing: { pending: false, indexedChunks: 0, totalChunks: 0, indexedMemories: 0, totalMemories: 0 },
       },
       localPresets: {
-        embedding: [{ id: "local-e5-small", label: "multilingual-e5-small (int8)", sizeMb: 129, dim: 384 }],
-        rerank: [{ id: "local-bge-reranker-base", label: "bge-reranker-base (int8)", sizeMb: 282 }],
+        embedding: [
+          { id: "local-qwen3-embedding-4b", label: "Qwen3-Embedding-4B", tier: "high", sizeMb: 2381, bytes: 2_496_703_776, dim: 1024, state: "unprepared" },
+          { id: "local-qwen3-embedding-0.6b", label: "Qwen3-Embedding-0.6B", tier: "standard", sizeMb: 610, bytes: 639_150_592, dim: 1024, state: "unprepared" },
+        ],
+        rerank: [
+          { id: "local-qwen3-reranker-0.6b", label: "Qwen3-Reranker-0.6B", tier: "standard", sizeMb: 610, bytes: 639_153_184, state: "unprepared" },
+          { id: "local-qwen3-reranker-4b", label: "Qwen3-Reranker-4B", tier: "high", sizeMb: 2381, bytes: 2_496_717_440, state: "unprepared" },
+        ],
       },
+      legacyModels: [{ id: "local-e5-small", label: "multilingual-e5-small (旧版)", bytes: 135_390_915, sizeMb: 129 }],
     };
     const withRawRag = ssr(<BuiltinMemorySection connected settings={makeSettings()} initialState={activeSt} initialRawRag={enabledRawRag} />);
-    has(withRawRag, ["RawRAG", "Embedding 模型", "Rerank 模型", "准备本地模型"], ["Hindsight"]);
+    has(withRawRag, ["RawRAG", "未就绪", "Embedding 模型", "Rerank 模型", "下载模型", "管理模型", "旧版缓存"], ["Hindsight", "回退全文"]);
+
+    // Embedding ready + Rerank unprepared shows "未启用重排" instead of false "回退全文"
+    const partialRawRag: P.RawRagStateView = {
+      ...enabledRawRag,
+      status: {
+        ...enabledRawRag.status,
+        active: true,
+        degradedReason: "下载本机 Rerank 模型后启用精排，当前使用向量与全文混合检索",
+        embedding: { state: "ready", dim: 1024 },
+      },
+    };
+    has(ssr(<BuiltinMemorySection connected settings={makeSettings()} initialState={activeSt} initialRawRag={partialRawRag} />),
+      ["未启用重排"], ["回退全文"]);
+
+    // Even when RawRAG is disabled, cached legacy models remain visible for cleanup
+    const offWithLegacy: P.RawRagStateView = {
+      ...enabledRawRag,
+      config: { ...enabledRawRag.config, enabled: false },
+      status: { ...enabledRawRag.status, degradedReason: undefined },
+    };
+    has(ssr(<BuiltinMemorySection connected settings={makeSettings()} initialState={activeSt} initialRawRag={offWithLegacy} />),
+      ["本机模型缓存", "管理模型", "旧版模型"], ["Embedding 模型"]);
     for (const state of [{ ...activeSt, enabled: false }, { ...activeSt, blocked: true }]) {
       has(ssr(<BuiltinMemorySection connected initialState={state} />), [], ["跨话题检索历史对话", "RawRAG", "选择旧对话", "历史摘要", "选择话题"]);
     }

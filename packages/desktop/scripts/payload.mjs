@@ -375,6 +375,59 @@ export async function preserveConnectorBroker(payloadRoot, opts) {
   }
 }
 
+export async function preserveLlamaRuntime(payloadRoot, opts) {
+  const { platform: plat = process.platform, arch = process.arch, basePayloadRoot, required } = opts;
+  const payload = await fs.realpath(payloadRoot), srcRoot = await fs.realpath(opts.workspaceRoot);
+  const dirName = `llama-${plat}-${arch}`;
+  const exeName = isWin(plat) ? "llama-server.exe" : "llama-server";
+  const hubNative = async (root) => {
+    const hub = await pkgRoot(createRequire(join(root, "package.json")), "@kulo/hub");
+    check(contained(root, hub), "内置 GPU 推理引擎所属依赖指向制品外部。");
+    return join(hub, "native");
+  };
+  const validDir = async (root, dir) => {
+    const ds = await lstatOptional(dir);
+    if (!ds) return undefined;
+    assertDirNoLink(ds, "内置 GPU 推理引擎目录必须是普通目录。");
+    const exe = join(dir, exeName), s = await lstatOptional(exe);
+    if (!s) return undefined;
+    check(s.isFile() && !s.isSymbolicLink() && (isWin(plat) || (s.mode & 0o111)), "内置 GPU 推理引擎可执行文件无效。");
+    const canon = await fs.realpath(dir);
+    check(contained(root, canon), "内置 GPU 推理引擎指向制品外部。");
+    return canon;
+  };
+  const nativeDir = await hubNative(payload);
+  // Strip any other platform llama-* directories so the packaged app only carries the target platform.
+  if (existsSync(nativeDir)) {
+    for (const entry of await fs.readdir(nativeDir)) {
+      if (entry.startsWith("llama-") && entry !== "llama-manifest.json" && entry !== dirName) {
+        await rmForce(join(nativeDir, entry), true);
+      }
+    }
+  }
+  const destDir = join(nativeDir, dirName);
+  if (await validDir(payload, destDir)) return destDir;
+  let srcDir = await validDir(srcRoot, join(srcRoot, "packages/hub/native", dirName));
+  if (!srcDir && basePayloadRoot) {
+    check(isAbsolute(basePayloadRoot), "基础制品必须使用绝对路径。");
+    const base = await fs.realpath(basePayloadRoot);
+    srcDir = await validDir(base, join(await hubNative(base), dirName));
+  }
+  if (!srcDir && opts.autoProvision !== false) {
+    const provisioner = join(srcRoot, "packages/hub/scripts/ensure-llama-runtime.mjs");
+    if (existsSync(provisioner)) {
+      const mod = await import(pathToFileURL(provisioner).href);
+      await mod.ensureLlamaRuntime({ platform: plat, arch });
+      srcDir = await validDir(srcRoot, join(srcRoot, "packages/hub/native", dirName));
+    }
+  }
+  if (!srcDir) { check(!required, `发布包缺少必需的内置 GPU 推理引擎：${dirName}`); return undefined; }
+  await fs.mkdir(nativeDir, { recursive: true, mode: 0o755 });
+  await cpRec(srcDir, destDir);
+  if (!isWin(plat)) await safeChmod(join(destDir, exeName), 0o755);
+  return await validDir(payload, destDir);
+}
+
 export async function assertBundledPiImagesWasm(root, hubPkgJson) {
   const realRoot = await fs.realpath(root);
   const piImagesNode = await fs.realpath(createRequire(hubPkgJson).resolve("@earendil-works/pi-durable/images/pi-images/node"));
@@ -421,18 +474,18 @@ export async function prepareRuntimePayload(stage, opts = {}) {
     workspaceRoot: srcRoot, basePayloadRoot: opts.basePayloadRoot, platform: plat, arch,
     required: Boolean(opts.requireConnector), verifyManifest: Boolean(opts.verifyConnectorManifest),
   });
+  await preserveLlamaRuntime(stage, {
+    workspaceRoot: srcRoot, basePayloadRoot: opts.basePayloadRoot, platform: plat, arch,
+    required: opts.requireLlama ?? (plat === "darwin" && arch === "arm64"),
+    autoProvision: opts.autoProvisionLlama,
+  });
   await prepareAgentClis(envPkg, { platform: plat, arch });
   for (const [d, extra] of [[stage, ["assets"]], [hub, ["native", "scripts"]], [envPkg, ["native", "bin"]], [cli], [protocol], [recovery]]) {
     await trimPackage(d, extra);
   }
   const hubScripts = hb("scripts");
-  const keepHubScripts = new Set(["voice-asr-worker.cjs", "rawrag-model-worker.mjs"]);
+  const keepHubScripts = new Set(["voice-asr-worker.cjs"]);
   if (existsSync(hubScripts)) for (const n of await fs.readdir(hubScripts)) if (!keepHubScripts.has(n)) await rmForce(join(hubScripts, n), true);
-  try {
-    const ortDist = dirname(createRequire(hb("package.json")).resolve("onnxruntime-web/ort-wasm-simd-threaded.wasm"));
-    const keepOrt = new Set(["ort.node.min.mjs", "ort.wasm.bundle.min.mjs", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]);
-    if (existsSync(ortDist)) for (const n of await fs.readdir(ortDist)) if (!keepOrt.has(n)) await rmForce(join(ortDist, n), true);
-  } catch { /* onnxruntime-web optional in non-hub layouts */ }
   await cpRec(join(srcRoot, "packages/web/dist"), st("web/dist"));
   for (const f of ["node_modules/.modules.yaml", "node_modules/.pnpm/lock.yaml", "node_modules/.pnpm-workspace-state-v1.json"]) await rmForce(st(f));
   if (isWin(plat)) await rmForce(st("node_modules/.pnpm"), true);
@@ -568,6 +621,9 @@ export async function runPackagedSmokeTest(nodePath, appDir, runtimeDir, opts = 
     "const piImages = await createNodePiImages({ worker: false, idleMs: 0 });",
     "const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==', 'base64');",
     "if (!(await piImages.prepare(tinyPng, 'image/png', { maxWidth: 64, maxHeight: 64, maxBytes: 1024 }))?.data) throw new Error('安装包缺少可用的 pi-images WASM 运行时。');",
+    "const { execFileSync } = await import('node:child_process'); const { existsSync } = await import('node:fs');",
+    `const llamaBin = join(hubEntry, '../../native/llama-${plat}-${process.arch}/${isWin(plat) ? "llama-server.exe" : "llama-server"}');`,
+    "if (existsSync(llamaBin) && !execFileSync(llamaBin, ['--version'], { encoding: 'utf8', timeout: 10000 }).includes('version:')) throw new Error('内置 GPU 推理引擎自检失败。');",
     "await import('@kulo/env'); await import('@kulo/cli');",
     "const r = await import('@kulo/recovery');",
     "await r.verifyRelease(process.cwd(), await r.readReleaseManifest(process.cwd()), { full: true });",

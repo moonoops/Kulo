@@ -387,11 +387,11 @@ export const kuloRest = {
   getPersonalBots: g<P.PersonalBotsWorkspaceSnapshot>("/api/remote-agents/bots"),
   configurePersonalBridgeIngress: pB<P.RemoteBridgeIngressConfig, P.RemoteBridgeIngressStatus>("/api/remote-agents/bridge/ingress", "put"),
   connectPersonalBot: pB<{
-    agentKind: P.PersonalExternalAgentKind; accountId?: string; displayName?: string; bio?: string;
+    agentKind: P.PersonalExternalAgentKind; accountId?: string; displayName?: string; bio?: string; avatarUrl?: string;
     enableOfficialRelay?: boolean; transport?: P.PersonalBridgeTransport; localCdpUrl?: string; localBotId?: string;
   }, { bot: P.PersonalBridgeAccountView; guide: P.PersonalBotConnectGuide; ingress: P.RemoteBridgeIngressStatus }>("/api/remote-agents/bots/connect"),
   updatePersonalBot: (accountId: string, patch: {
-    displayName?: string; bio?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport;
+    displayName?: string; bio?: string; avatarUrl?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport;
     localCdpUrl?: string; localBotId?: string; webhookUrl?: string; webhookSecret?: string; clearWebhook?: boolean;
   }) => rest.patch<P.PersonalBridgeAccountView>(`/api/remote-agents/bots/${enc(accountId)}`, patch),
   deletePersonalBot: (accountId: string) => rest.del<{ ok: boolean; accountId: string }>(`/api/remote-agents/bots/${enc(accountId)}`),

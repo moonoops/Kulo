@@ -33,6 +33,7 @@ export interface TopicsSidebarProps extends SidebarSharedProps {
   personalBots?: readonly P.PersonalBridgeAccountView[];
   activePersonalBotId?: string | null;
   onSelectPersonalBot?: (accountId: string) => void;
+  onUpdatePersonalBot?: (accountId: string, patch: { displayName?: string; avatarUrl?: string }) => Promise<unknown>;
 }
 
 export function TopicsSidebar(p: TopicsSidebarProps) {
@@ -217,7 +218,9 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
         <PersonalBotSidebarList
           bots={p.personalBots}
           selectedBotId={ptid ? null : (p.activePersonalBotId ?? null)}
+          connected={conn}
           onSelectBot={p.onSelectPersonalBot}
+          onUpdateBot={p.onUpdatePersonalBot}
         />
       )}
       {inSet ? settingsNav : mainNav}

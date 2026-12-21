@@ -176,7 +176,7 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
         "The standby could not verify recent permissions. Memory and chat search are paused. Clear built-in memory to start over and keep chat records.",
       )}</StatusAlert>}
       {!confirmOp && err && <StatusAlert status="danger">{err}</StatusAlert>}
-      {!err && cleared && <StatusAlert status="success" role="status">{t("内置记忆已清空", "Built-in memory cleared")}</StatusAlert>}
+      {!err && cleared && <StatusAlert status="success" role="status" title={t("内置记忆已清空", "Built-in memory cleared")} />}
       <ConfirmDialog
         open={confirmOp !== null} status="danger" isPending={clearing}
         title={t("清空内置记忆？", "Clear built-in memory?")} confirmLabel={clearLabel}

@@ -457,6 +457,12 @@ describe("@kulo/bridge-relay", () => {
       ws.once("error", reject);
     });
 
+    const pong = new Promise<string>((resolve) => {
+      ws.once("message", (raw) => resolve(raw.toString("utf8")));
+    });
+    ws.send("ping");
+    expect(await pong).toBe("pong");
+
     const seenHeaders: Record<string, string>[] = [];
     ws.on("message", (raw) => {
       const frame = JSON.parse(raw.toString("utf8")) as B.TunnelHttpRequestFrame;

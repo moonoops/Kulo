@@ -225,7 +225,7 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
             </form>
           )}
           {providerError && (
-            <StatusAlert status="warning" className="mb-4 rounded-2xl" action={actionBtn(t("重试", "Retry"), () => void refreshProviders(), { variant: "secondary" })}>{providerError}</StatusAlert>
+            <StatusAlert status="warning" className="mb-4" action={actionBtn(t("重试", "Retry"), () => void refreshProviders(), { variant: "secondary" })}>{providerError}</StatusAlert>
           )}
           {!roleEntries.length ? (
             <div className="kulo-list-surface px-4 py-3 text-sm text-muted">{t("暂无已配置的外部智能体。", "No configured external agents yet.")}</div>
@@ -277,12 +277,12 @@ export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyC
         </SettingsSection>
         <form className="kulo-form-stack" aria-label={t("智能体配置", "Agent settings")} onSubmit={onSubmitForm(saveAll)}>
           {conflict && (
-            <StatusAlert status="warning" className="rounded-2xl p-3" action={actionBtn(t("加载最新版本", "Load latest version"), () => { if (pageDirty) setConfirm({ kind: "reload" }); else void reloadLatest(); }, { variant: "secondary" })}>
+            <StatusAlert status="warning" action={actionBtn(t("加载最新版本", "Load latest version"), () => { if (pageDirty) setConfirm({ kind: "reload" }); else void reloadLatest(); }, { variant: "secondary" })}>
               {error ?? t("智能体配置已更新，当前草稿已保留。", "Agent settings have changed. Your draft has been kept.")}
             </StatusAlert>
           )}
           {error && !conflict && (
-            <StatusAlert status="danger" className="rounded-2xl p-3" action={failedToggle ? actionBtn(t("重试", "Retry"), () => void persistMutation({ kind: "enabled", ...failedToggle }), { variant: "secondary", isDisabled: busy }) : undefined}>
+            <StatusAlert status="danger" action={failedToggle ? actionBtn(t("重试", "Retry"), () => void persistMutation({ kind: "enabled", ...failedToggle }), { variant: "secondary", isDisabled: busy }) : undefined}>
               {error}
             </StatusAlert>
           )}

@@ -243,6 +243,7 @@ function AppShell() {
             connected={connected}
             onMarkRead={personalBots.markRead}
             onOpenSettings={() => ws.selectPage("personalBots")}
+            onPreviewImage={ov.setLightbox}
             onHandOffToKulo={(prompt) => {
               setActivePersonalBotId(null);
               conv.openTopic(s.topics.find((i) => i.master)?.id ?? "root");
@@ -340,6 +341,8 @@ function AppShell() {
               onToggleRightPanel={() => togglePanel("right")} previewSessions={ov.preview.state.sessions}
               selectedPreviewId={ov.preview.state.selectedId} onOpenPreviewModal={ov.openPreview}
               personalBotTitle={activePersonalBot ? personalBotDisplayName(activePersonalBot) : undefined}
+              activePersonalBot={activePersonalBot}
+              onUpdatePersonalBot={personalBots.updateBot}
               onOpenPersonalBotSettings={() => ws.selectPage("personalBots")}
             />
           )}
@@ -349,7 +352,8 @@ function AppShell() {
             <TopicsSidebar
               agentName={agentName} connected={connected} terminalEntries={hub.terminalEntries} agentLive={hub.live}
               onAgentClick={() => { setActivePersonalBotId(null); conv.openTopic(s.topics.find((i) => i.master)?.id ?? "root"); }}
-              personalBots={personalBots.enabledBots} activePersonalBotId={activePersonalBot?.accountId ?? null} onSelectPersonalBot={openPersonalBot}
+              personalBots={personalBots.enabledBots} activePersonalBotId={activePersonalBot?.accountId ?? null}
+              onSelectPersonalBot={openPersonalBot} onUpdatePersonalBot={personalBots.updateBot}
               settingsMode={settingsMode} settingsModule={ws.module} settingsPage={ws.page} onSelectSettingsPage={ws.selectPage} onSelectSettingsModule={ws.selectModule}
               onEnterSettings={ws.enter} onExitSettings={ws.exit} topics={s.topics} projects={projects}
               onProjectsChange={hub.setProjects} onTopicsChange={hub.setTopics} activeTopicId={s.activeTopicId}

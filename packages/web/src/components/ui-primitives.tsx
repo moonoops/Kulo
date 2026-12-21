@@ -307,7 +307,7 @@ export function StatusAlert({ status = "default", title, children, action, role,
     <Alert status={status} role={role ?? (status === "danger" || status === "warning" ? "alert" : undefined)} className={className}>
       <Alert.Indicator />
       <Alert.Content>{title && <Alert.Title>{title}</Alert.Title>}{children && <Alert.Description>{children}</Alert.Description>}</Alert.Content>
-      {action}
+      {action && <div className="flex shrink-0 flex-wrap items-center gap-2">{action}</div>}
     </Alert>
   );
 }

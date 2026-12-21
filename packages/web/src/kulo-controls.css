@@ -53,7 +53,7 @@
   }
   .kulo-ui .switch:not([data-selected="true"], [aria-checked="true"], [data-disabled="true"], [aria-disabled="true"]) .switch__thumb { background-color: var(--foreground); }
   .kulo-ui :is(.radio, .checkbox) { --accent: var(--foreground); --accent-hover: color-mix(in oklab, var(--foreground) 88%, var(--surface)); --accent-foreground: var(--surface); }
-  .kulo-ui :is(.kulo-list-surface, .kulo-settings-list, .table-root, .kulo-search-plan-list) {
+  .kulo-ui :is(.kulo-list-surface, .kulo-settings-list, .table-root, .kulo-search-plan-list, .alert) {
     border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); background: var(--kulo-list-background);
     box-shadow: var(--kulo-list-shadow);
   }
@@ -65,7 +65,7 @@
     margin: 0 var(--kulo-list-padding-inline) var(--kulo-list-padding-block); padding: var(--kulo-space-4);
     background: var(--surface-secondary); border-radius: var(--kulo-control-radius);
   }
-  .kulo-ui :is(.select__popover, .combo-box__popover, .dropdown__popover, .popover) { border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); }
+  .kulo-ui :is(.select__popover, .combo-box__popover, .dropdown__popover, .popover, .toast) { border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); }
   .kulo-ui :is(.menu-item, .list-box-item) { border-radius: var(--kulo-control-radius); }
   .kulo-ui .kulo-task-preview-zoom-button {
     --button-bg: color-mix(in oklab, var(--background) 80%, transparent);
@@ -74,8 +74,12 @@
     --tw-shadow: 0 1px 4px color-mix(in oklab, var(--foreground) 14%, transparent);
     box-shadow: var(--tw-inset-shadow, 0 0 transparent), var(--tw-inset-ring-shadow, 0 0 transparent), var(--tw-ring-offset-shadow, 0 0 transparent), var(--tw-ring-shadow, 0 0 transparent), var(--tw-shadow);
   }
-  .kulo-ui :is(.kulo-topic-select, .kulo-project-action, .kulo-agent-profile-overview, .kulo-cat-picker-trigger, .kulo-task-card-button) {
+  .kulo-ui :is(.kulo-topic-select, .kulo-personal-bot-select, .kulo-project-action, .kulo-agent-profile-overview, .kulo-cat-picker-trigger, .kulo-task-card-button) {
     --button-bg: transparent; --button-bg-hover: transparent; --button-bg-pressed: transparent; --button-fg: currentColor; color: inherit;
+  }
+  .kulo-ui .kulo-personal-bot-icon-choice[aria-pressed="true"] {
+    --button-bg: var(--default); --button-bg-hover: var(--default-hover); --button-bg-pressed: var(--default-hover);
+    border: 1px solid var(--kulo-control-edge-strong);
   }
   .kulo-ui .kulo-topic-action {
     border-radius: 6px; --button-bg: transparent; --button-bg-hover: var(--kulo-control-hover);

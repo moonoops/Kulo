@@ -40,14 +40,68 @@ function createPreparedPresetStub(stateDir: string, presetId: string): void {
   const preset = LOCAL_EMBEDDING_PRESETS.find((p) => p.id === presetId)!;
   const dir = path.join(stateDir, "cache", "rawrag-models", preset.id);
   fs.mkdirSync(dir, { recursive: true });
-  for (const f of preset.files) {
-    const fd = fs.openSync(path.join(dir, f.localName), "w");
-    fs.ftruncateSync(fd, f.bytes);
-    fs.closeSync(fd);
-  }
+  const fd = fs.openSync(path.join(dir, preset.localName), "w");
+  fs.ftruncateSync(fd, preset.bytes);
+  fs.closeSync(fd);
 }
 
-describe("Round 1 (R1.1) ONNX worker resilience, priority queue, soft timeout & budgets", () => {
+function writeMockLlamaServer(filePath: string, opts: { orderFile: string; failFirstGpu?: boolean; delayAllMs?: number; markerFile?: string }): void {
+  fs.writeFileSync(filePath, `
+import fs from "node:fs";
+import http from "node:http";
+const args = process.argv.slice(2);
+const arg = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
+const port = Number(arg("--port"));
+const ngl = Number(arg("--n-gpu-layers") ?? "0");
+const apiKey = process.env.LLAMA_API_KEY || "";
+const orderFile = ${JSON.stringify(opts.orderFile)};
+const markerFile = ${JSON.stringify(opts.markerFile ?? "")};
+if (${Boolean(opts.failFirstGpu)} && ngl > 0 && markerFile && !fs.existsSync(markerFile)) {
+  fs.writeFileSync(markerFile, "1");
+  process.stderr.write("simulated metal init failure\\n");
+  process.exit(1);
+}
+fs.appendFileSync(orderFile, JSON.stringify({ op: "start", pid: process.pid, ngl }) + "\\n");
+const srv = http.createServer((req, res) => {
+  if (req.headers.authorization !== "Bearer " + apiKey) {
+    res.writeHead(401); res.end("unauthorized"); return;
+  }
+  if (req.url === "/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "ok" }));
+    return;
+  }
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
+  req.on("end", async () => {
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    if (req.url === "/v1/embeddings") {
+      const inputs = Array.isArray(body.input) ? body.input : [String(body.input ?? "")];
+      const first = String(inputs[0] ?? "").replace(/^Instruct:[^\\n]*\\nQuery: /, "");
+      const m = first.match(/^delay:(\\d+):(.*)$/);
+      const delayMs = m ? Number(m[1]) : ${opts.delayAllMs ?? 0};
+      const label = m ? m[2] : first;
+      fs.appendFileSync(orderFile, JSON.stringify({ op: "embed", pid: process.pid, label }) + "\\n");
+      if (label === "crash-now") {
+        await new Promise((r) => setTimeout(r, 40));
+        process.exit(1);
+      }
+      if (label === "hold") await new Promise((r) => setTimeout(r, 200));
+      else if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: inputs.map((_, index) => ({ index, embedding: [0.6, 0.8, 0, 0] })) }));
+      return;
+    }
+    res.writeHead(404); res.end("{}");
+  });
+});
+srv.listen(port, "127.0.0.1");
+`, "utf8");
+}
+
+describe("Round 1 (R1.1) llama-server GPU runtime resilience, priority queue, soft timeout & budgets", () => {
+  const TEST_PRESET = "local-qwen3-embedding-4b";
+
   it("exports preserved AUTO_RECALL_MS=60 alongside RAW_RAG_AUTO_RECALL_MS=1500", () => {
     expect(AUTO_RECALL_MS).toBe(60);
     expect(RAW_RAG_AUTO_RECALL_MS).toBe(1_500);
@@ -57,46 +111,17 @@ describe("Round 1 (R1.1) ONNX worker resilience, priority queue, soft timeout & 
   it("prioritizes interactive RPCs over background batches and survives softTimeoutMs without SIGKILL", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-r1-worker-"));
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
-    createPreparedPresetStub(tmp, "local-e5-small");
+    createPreparedPresetStub(tmp, TEST_PRESET);
 
-    // Mock worker that logs execution order + PID and supports controlled delay via text prefix.
     const orderFile = path.join(tmp, "order.jsonl");
-    const mockWorker = path.join(tmp, "mock-worker.mjs");
-    fs.writeFileSync(mockWorker, `
-import fs from "node:fs";
-import readline from "node:readline";
-const orderFile = ${JSON.stringify(orderFile)};
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let chain = Promise.resolve();
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  chain = chain.then(async () => {
-    const req = JSON.parse(line);
-    if (req.op === "load") {
-      process.stdout.write(JSON.stringify({ id: req.id, ok: true, dim: 4, pid: process.pid }) + "\\n");
-      return;
-    }
-    if (req.op === "embed") {
-      const first = String(req.texts?.[0] ?? "");
-      const m = first.match(/^delay:(\\d+):(.*)$/);
-      const delayMs = m ? Number(m[1]) : 0;
-      const label = m ? m[2] : first;
-      fs.appendFileSync(orderFile, JSON.stringify({ pid: process.pid, inputType: req.inputType, label }) + "\\n");
-      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
-      const vecs = req.texts.map(() => [0.6, 0.8, 0, 0]);
-      process.stdout.write(JSON.stringify({ id: req.id, ok: true, dim: 4, vectors: vecs }) + "\\n");
-      return;
-    }
-    process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: "unknown" }) + "\\n");
-  });
-});
-`, "utf8");
+    const mockServer = path.join(tmp, "mock-llama-server.mjs");
+    writeMockLlamaServer(mockServer, { orderFile });
 
-    const rt = new LocalRawRagRuntime({ stateDir: tmp, workerScript: mockWorker });
+    const rt = new LocalRawRagRuntime({ stateDir: tmp, serverCommand: [process.execPath, mockServer] });
     cleanups.push(() => rt.close());
 
-    // 1. Warm load, start a slow background RPC, wait until the worker begins it, then queue bg2 before fg1.
-    await rt.embed("local-e5-small", ["warmup"], "query");
+    // 1. Warm load, start a slow background RPC, wait until the server begins it, then queue bg2 before fg1.
+    await rt.embed(TEST_PRESET, ["warmup"], "query");
     const waitLog = async (substr: string) => {
       const deadline = Date.now() + 5_000;
       while (Date.now() < deadline) {
@@ -105,31 +130,34 @@ rl.on("line", (line) => {
       }
       throw new Error(`Timed out waiting for ${substr}`);
     };
-    const bg1 = rt.embed("local-e5-small", ["delay:250:bg1"], "document");
+    const bg1 = rt.embed(TEST_PRESET, ["delay:250:bg1"], "document");
     await waitLog('"bg1"');
-    const bg2 = rt.embed("local-e5-small", ["bg2"], "document");
+    const bg2 = rt.embed(TEST_PRESET, ["bg2"], "document");
     await new Promise((r) => setTimeout(r, 25));
-    const fg1 = rt.embed("local-e5-small", ["fg1"], "query");
+    const fg1 = rt.embed(TEST_PRESET, ["fg1"], "query");
     await Promise.all([bg1, bg2, fg1]);
 
-    const entries = fs.readFileSync(orderFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { pid: number; label: string });
+    const entries = fs.readFileSync(orderFile, "utf8").trim().split("\n")
+      .map((l) => JSON.parse(l) as { op: string; pid: number; label?: string })
+      .filter((e) => e.op === "embed");
     const labels = entries.map((e) => e.label);
     expect(labels.indexOf("fg1")).toBeLessThan(labels.indexOf("bg2"));
 
-    // 2. Soft timeout rejects with rawrag_caller_budget_exceeded, keeps worker PID alive, and delivers late vectors.
+    // 2. Soft timeout rejects with rawrag_caller_budget_exceeded, keeps server PID alive, and delivers late vectors.
     let lateCaptured: Float32Array[] | undefined;
     await expect(
-      rt.embed("local-e5-small", ["delay:140:slow-soft"], "query", {
+      rt.embed(TEST_PRESET, ["delay:140:slow-soft"], "query", {
         softTimeoutMs: 40,
         onLateVectors: (vecs) => { lateCaptured = vecs; },
       }),
     ).rejects.toSatisfy((err: unknown) => err instanceof LocalRawRagError && err.code === "rawrag_caller_budget_exceeded");
 
-    // Subsequent call after the slow one finishes should run on the SAME worker PID (no SIGKILL).
-    const nextVecs = await rt.embed("local-e5-small", ["after-soft"], "query");
+    // Subsequent call after the slow one finishes should run on the SAME server PID (no SIGKILL).
+    const nextVecs = await rt.embed(TEST_PRESET, ["after-soft"], "query");
     expect(nextVecs).toHaveLength(1);
     expect(lateCaptured).toHaveLength(1);
-    const allEntries = fs.readFileSync(orderFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { pid: number; label: string });
+    const allEntries = fs.readFileSync(orderFile, "utf8").trim().split("\n")
+      .map((l) => JSON.parse(l) as { pid: number });
     const pids = new Set(allEntries.map((e) => e.pid));
     expect(pids.size).toBe(1);
   });
@@ -137,36 +165,14 @@ rl.on("line", (line) => {
   it("does not trip RawRagService circuit breaker on soft budget timeout and populates query cache on late completion", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-r1-svc-soft-"));
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
-    const mockWorker = path.join(tmp, "mock-worker.mjs");
+    const mockServer = path.join(tmp, "mock-llama-server.mjs");
     const callLog = path.join(tmp, "calls.jsonl");
-    fs.writeFileSync(mockWorker, `
-import fs from "node:fs";
-import readline from "node:readline";
-const callLog = ${JSON.stringify(callLog)};
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let chain = Promise.resolve();
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  chain = chain.then(async () => {
-    const req = JSON.parse(line);
-    if (req.op === "load") {
-      process.stdout.write(JSON.stringify({ id: req.id, ok: true, dim: 4 }) + "\\n");
-      return;
-    }
-    if (req.op === "embed") {
-      fs.appendFileSync(callLog, JSON.stringify({ texts: req.texts }) + "\\n");
-      await new Promise((r) => setTimeout(r, 120));
-      process.stdout.write(JSON.stringify({ id: req.id, ok: true, dim: 4, vectors: req.texts.map(() => [0.6, 0.8, 0, 0]) }) + "\\n");
-    }
-  });
-});
-`, "utf8");
+    writeMockLlamaServer(mockServer, { orderFile: callLog, delayAllMs: 120 });
 
-    const localRuntime = new LocalRawRagRuntime({ stateDir: tmp, workerScript: mockWorker });
-    createPreparedPresetStub(tmp, "local-e5-small");
+    const localRuntime = new LocalRawRagRuntime({ stateDir: tmp, serverCommand: [process.execPath, mockServer] });
+    createPreparedPresetStub(tmp, TEST_PRESET);
     const fx = await createHubFixture({ prefix: "kulo-r1-svc-" });
     const bm = fx.hub.memoryRuntime.builtinMemory;
-    // Wire a RawRagService using the mock local runtime directly on the hub fixture's stores.
     const { RawRagService } = await import("../packages/hub/src/rawrag-service.js");
     const rag = new RawRagService({
       stateDir: tmp,
@@ -183,76 +189,40 @@ rl.on("line", (line) => {
     await rag.updateConfig({
       expectedRevision: init.config.revision,
       enabled: true,
-      embedding: { source: "local", presetId: "local-e5-small" },
+      embedding: { source: "local", presetId: TEST_PRESET },
       rerank: null,
     });
 
-    // Warm load first, then trigger soft deadline timeout on query embed.
     await rag.embedQueryForRecall("warm query", { timeoutMs: 2_000 });
     const missed = await rag.embedQueryForRecall("late cached query", { timeoutMs: 30, softDeadline: true });
     expect(missed).toBeUndefined();
 
-    // Circuit breaker must stay closed (no degradedReason).
     const stateAfterSoft = await rag.getStateView();
     expect(stateAfterSoft.status.active).toBe(true);
     expect(stateAfterSoft.status.degradedReason).toBeUndefined();
 
-    // Wait for late worker completion -> next call hits query cache without invoking worker again!
-    await new Promise((r) => setTimeout(r, 180));
-    const beforeCalls = fs.readFileSync(callLog, "utf8").trim().split("\n").length;
+    await new Promise((r) => setTimeout(r, 200));
+    const countEmbeds = () => fs.readFileSync(callLog, "utf8").trim().split("\n").filter((l) => l.includes('"embed"')).length;
+    const beforeCalls = countEmbeds();
     const cached = await rag.embedQueryForRecall("late cached query", { timeoutMs: 5, softDeadline: true });
-    const afterCalls = fs.readFileSync(callLog, "utf8").trim().split("\n").length;
+    const afterCalls = countEmbeds();
     expect(cached?.queryVector).toBeDefined();
     expect(afterCalls).toBe(beforeCalls);
   });
 
-  it("bounds interactive priority starvation, rejects queued embed on worker crash, and falls back to single-thread worker on load failure", async () => {
+  it("bounds interactive priority starvation and rejects queued embeds on unexpected server crash", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-r1-fair-"));
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
-    createPreparedPresetStub(tmp, "local-e5-small");
+    createPreparedPresetStub(tmp, TEST_PRESET);
 
-    // 1. Fairness bound: background RPC runs after bounded consecutive interactive streak (not starved).
     const orderFile = path.join(tmp, "fair-order.jsonl");
-    const fairWorker = path.join(tmp, "fair-worker.mjs");
-    fs.writeFileSync(fairWorker, `
-import fs from "node:fs";
-import readline from "node:readline";
-const orderFile = ${JSON.stringify(orderFile)};
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let chain = Promise.resolve();
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  chain = chain.then(async () => {
-    const req = JSON.parse(line);
-    if (req.op === "load") {
-      if (process.env.KULO_RAWRAG_WASM_THREADS !== "1" && !fs.existsSync(${JSON.stringify(path.join(tmp, "loaded-once"))})) {
-        fs.writeFileSync(${JSON.stringify(path.join(tmp, "loaded-once"))}, "1");
-        process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: "simulated threaded wasm init error" }) + "\\n");
-        return;
-      }
-      fs.appendFileSync(orderFile, JSON.stringify({ op: "load", threads: process.env.KULO_RAWRAG_WASM_THREADS ?? "auto" }) + "\\n");
-      process.stdout.write(JSON.stringify({ id: req.id, ok: true, dim: 4 }) + "\\n");
-      return;
-    }
-    if (req.op === "embed") {
-      const label = String(req.texts?.[0] ?? "");
-      fs.appendFileSync(orderFile, JSON.stringify({ op: "embed", label }) + "\\n");
-      if (label === "crash-now") {
-        await new Promise((r) => setTimeout(r, 40));
-        process.exit(1);
-      }
-      if (label === "hold") await new Promise((r) => setTimeout(r, 200));
-      process.stdout.write(JSON.stringify({ id: req.id, ok: true, dim: 4, vectors: req.texts.map(() => [0.6, 0.8, 0, 0]) }) + "\\n");
-    }
-  });
-});
-`, "utf8");
+    const fairServer = path.join(tmp, "fair-server.mjs");
+    writeMockLlamaServer(fairServer, { orderFile });
 
-    const rt = new LocalRawRagRuntime({ stateDir: tmp, workerScript: fairWorker });
+    const rt = new LocalRawRagRuntime({ stateDir: tmp, serverCommand: [process.execPath, fairServer] });
     cleanups.push(() => rt.close());
 
-    // First load simulates threaded WASM init failure -> runtime respawns fresh worker with KULO_RAWRAG_WASM_THREADS=1!
-    await rt.embed("local-e5-small", ["warmup"], "query");
+    await rt.embed(TEST_PRESET, ["warmup"], "query");
     const waitLog = async (substr: string) => {
       const deadline = Date.now() + 5_000;
       while (Date.now() < deadline) {
@@ -261,22 +231,19 @@ rl.on("line", (line) => {
       }
       throw new Error(`Timed out waiting for ${substr}`);
     };
-    // Hold worker busy, enqueue 8 interactive + 1 background: fairness bound guarantees background runs before fg-7.
-    const holdP = rt.embed("local-e5-small", ["hold"], "query");
+    const holdP = rt.embed(TEST_PRESET, ["hold"], "query");
     await waitLog('"hold"');
-    const bgP = rt.embed("local-e5-small", ["bg-fair"], "document");
-    const fgPs = Array.from({ length: 8 }, (_, i) => rt.embed("local-e5-small", [`fg-${i}`], "query"));
+    const bgP = rt.embed(TEST_PRESET, ["bg-fair"], "document");
+    const fgPs = Array.from({ length: 8 }, (_, i) => rt.embed(TEST_PRESET, [`fg-${i}`], "query"));
     await Promise.all([holdP, bgP, ...fgPs]);
 
-    const log = fs.readFileSync(orderFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { op: string; label?: string; threads?: string });
-    expect(log.find((e) => e.op === "load")?.threads).toBe("1");
+    const log = fs.readFileSync(orderFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { op: string; label?: string });
     const embedLabels = log.filter((e) => e.op === "embed").map((e) => e.label);
     expect(embedLabels.indexOf("bg-fair")).toBeLessThan(embedLabels.indexOf("fg-7"));
 
-    // Unexpected worker crash must reject queued non-load RPCs with rawrag_worker_stopped (not dispatch to unloaded slot).
-    const crashP = rt.embed("local-e5-small", ["crash-now"], "query");
+    const crashP = rt.embed(TEST_PRESET, ["crash-now"], "query");
     await waitLog('"crash-now"');
-    const queuedP = rt.embed("local-e5-small", ["queued-after-crash"], "query");
+    const queuedP = rt.embed(TEST_PRESET, ["queued-after-crash"], "query");
     await expect(crashP).rejects.toMatchObject({ code: "rawrag_worker_stopped" });
     await expect(queuedP).rejects.toMatchObject({ code: "rawrag_worker_stopped" });
   });
