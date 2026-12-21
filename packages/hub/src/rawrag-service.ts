@@ -594,18 +594,41 @@ export class RawRagService {
       });
     });
     vecHits.forEach((v, i) => {
-      vecRank.set(v.eid, i + 1);
-      const prev = byEid.get(v.eid);
-      if (prev) {
-        prev.text = v.text;
+      const rank = i + 1;
+      // Unify FTS + Vector RRF across multi-turn windows: if any turn in v.windowEids
+      // already has an FTS hit in the same conversation, merge onto the best-ranked FTS eid.
+      const windowSet = v.windowEids?.length ? v.windowEids : [v.eid];
+      let targetEid: number | undefined;
+      let bestFtsRank = Infinity;
+      for (const weid of windowSet) {
+        const existing = byEid.get(weid);
+        const fr = ftsRank.get(weid);
+        if (existing && existing.cid === v.cid && fr !== undefined && fr < bestFtsRank) {
+          bestFtsRank = fr;
+          targetEid = weid;
+        }
+      }
+      if (targetEid === undefined && byEid.get(v.eid)?.cid === v.cid) {
+        targetEid = v.eid;
+      }
+      if (targetEid !== undefined) {
+        const prev = byEid.get(targetEid)!;
+        const prevVecRank = vecRank.get(targetEid);
+        if (prevVecRank === undefined || rank < prevVecRank) {
+          vecRank.set(targetEid, rank);
+          prev.text = v.text;
+        }
         prev.semantic = true;
         prev.role ??= v.role;
         prev.created ??= v.created;
-        prev.windowEids ??= v.windowEids;
+        prev.windowEids = prev.windowEids
+          ? [...new Set([...prev.windowEids, ...windowSet])]
+          : [...windowSet];
       } else {
+        vecRank.set(v.eid, rank);
         byEid.set(v.eid, {
           cid: v.cid, eid: v.eid, first_id: v.first_id, last_id: v.last_id, digest: v.digest, version: v.version,
-          position: v.position, text: v.text, semantic: true, role: v.role, created: v.created, windowEids: v.windowEids,
+          position: v.position, text: v.text, semantic: true, role: v.role, created: v.created, windowEids: [...windowSet],
         });
       }
     });

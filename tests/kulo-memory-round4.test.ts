@@ -110,6 +110,15 @@ describe("Round 4 (R4.1) Multi-Turn Sliding-Window Chunking, v5 Migration & Priv
     expect(inc).toHaveLength(1);
     expect(inc[0]!.anchorEid).toBe(2);
     expect(inc[0]!.windowEids).toEqual([1, 2]);
+
+    // UTC calendar-day split: even 10m apart across midnight MUST split into separate windows
+    const dayBoundary = chunkDialogueTurnsForRawRag([
+      { eid: 20, role: "user", createdAt: Date.UTC(2025, 4, 1, 23, 55, 0), text: "Late night note on May 1." },
+      { eid: 21, role: "user", createdAt: Date.UTC(2025, 4, 2, 0, 5, 0), text: "Early morning note on May 2." },
+    ]);
+    expect(dayBoundary).toHaveLength(2);
+    expect(dayBoundary[0]!.windowEids).toEqual([20]);
+    expect(dayBoundary[1]!.windowEids).toEqual([21]);
   });
 
   it("migrates a legacy v4 DB (without window_eids column) to v5 preserving links and remains idempotent", () => {
@@ -210,11 +219,56 @@ describe("Round 4 (R4.1) Multi-Turn Sliding-Window Chunking, v5 Migration & Priv
       }],
     });
 
-    // 1. All 3 turns authorized -> search() returns anchor e1 + live-verified nextContext containing e2 & e3!
-    const fullSearch = await history.search(caller.conversationId, { query: "Kyoto ryokan Higashiyama", scope: "personal" });
+    // 1. All 3 turns authorized -> query matching anchor e1 returns e1 + nextContext e2/e3
+    const fullSearch = await history.search(caller.conversationId, { query: "Kyoto ryokan", scope: "personal" });
     expect(fullSearch.matches).toHaveLength(1);
     expect(fullSearch.matches[0]!.excerpt).toContain("SECRET_ANCHOR_TURN_ALPHA");
     expect(fullSearch.matches[0]!.nextContext?.text).toContain("Higashiyama");
+
+    // 1b. Query matching non-anchor turn e3 selects e3 directly as excerpt + ref (NOT anchor e1!) in BOTH search() & evidence()
+    const nonAnchorSearch = await history.search(caller.conversationId, { query: "Higashiyama Kiyomizu-dera", scope: "personal" });
+    expect(nonAnchorSearch.matches).toHaveLength(1);
+    expect(nonAnchorSearch.matches[0]!.excerpt).toContain("Higashiyama near Kiyomizu-dera");
+    const nonAnchorPage = await history.read(caller.conversationId, { ref: nonAnchorSearch.matches[0]!.ref });
+    expect(nonAnchorPage.text).toContain("Higashiyama near Kiyomizu-dera");
+    expect(nonAnchorSearch.matches[0]!.prevContext?.role).toBe("assistant");
+    expect(nonAnchorSearch.matches[0]!.prevContext?.text).toContain("[user]");
+
+    const qNonAnchorText = "How many nights did I say we booked near Kiyomizu-dera in Higashiyama?";
+    const qNonAnchorEid = await hub.harness.commit(async (tx) => {
+      const e = await tx.appendEntry(KuloUserEntry, caller.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: qNonAnchorText, attachments: [], createdAt: t0 + 82_000, projectScope: null },
+        model: [{ role: "user", content: qNonAnchorText, timestamp: t0 + 82_000 }],
+      });
+      return Number(e.id);
+    }, BG);
+    const evNonAnchor = await history.evidence(caller.conversationId, qNonAnchorEid, qNonAnchorText, () => false, BG);
+    expect(evNonAnchor).toBeTruthy();
+    expect(evNonAnchor!.length).toBeLessThanOrEqual(800);
+    expect(evNonAnchor).toContain("Higashiyama near Kiyomizu-dera");
+
+    // 1c. Reply query targeting middle assistant turn e2 selects assistant turn e2 in evidence()
+    const qAsstText = "What did you say about which neighborhood the ryokan is in?";
+    const qAsstEid = await hub.harness.commit(async (tx) => {
+      const e = await tx.appendEntry(KuloUserEntry, caller.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: qAsstText, attachments: [], createdAt: t0 + 85_000, projectScope: null },
+        model: [{ role: "user", content: qAsstText, timestamp: t0 + 85_000 }],
+      });
+      return Number(e.id);
+    }, BG);
+    const evAsst = await history.evidence(caller.conversationId, qAsstEid, qAsstText, () => false, BG);
+    expect(evAsst).toBeTruthy();
+    expect(evAsst).toContain("assistant sent");
+    expect(evAsst).toContain("Which neighborhood is the ryokan in?");
+
+    // 1d. Date bounds (before) strictly exclude non-anchor turns outside [after, before) even when promoted from window
+    const boundedSearch = await history.search(caller.conversationId, {
+      query: "Higashiyama Kiyomizu-dera",
+      scope: "personal",
+      before: t0 + 15_000, // includes e1 (t0) and e2 (t0+10s), EXCLUDES e3 (t0+20s)!
+    });
+    expect(boundedSearch.matches.every((m) => m.createdAt < t0 + 15_000)).toBe(true);
+    expect(boundedSearch.matches.some((m) => m.excerpt.includes("Higashiyama"))).toBe(false);
 
     // 2. Now simulate anchor turn e1 failing live verification (digest tampered / stale after revocation or privacy edit)
     // while e2 & e3 remain valid in the durable transcript!
@@ -272,12 +326,56 @@ describe("Round 4 (R4.1) Multi-Turn Sliding-Window Chunking, v5 Migration & Priv
       p.forgottenTerms = [{ term: "SECRET_ANCHOR_TURN_ALPHA", normalized: "secret_anchor_turn_alpha", addedAt: Date.now() }];
     }, BG);
     await history.drain();
-    const afterForget = await history.search(caller.conversationId, { query: "Higashiyama", scope: "personal" });
+    const afterForget = await history.search(caller.conversationId, { query: "Higashiyama near Kiyomizu-dera", scope: "personal", mode: "phrase" });
     expect(afterForget.matches).toHaveLength(1);
     expect(afterForget.matches[0]!.excerpt).toContain("Higashiyama near Kiyomizu-dera");
     expect(JSON.stringify(afterForget)).not.toContain("SECRET_ANCHOR_TURN_ALPHA");
     const forgetAnchorSearch = await history.search(caller.conversationId, { query: "SECRET_ANCHOR_TURN_ALPHA", scope: "personal" });
     expect(forgetAnchorSearch.matches).toHaveLength(0);
+
+    // 5. Strict speaker-role attribution + proximity-safe packing in prevContext when prevTurns = [long assistant, short user]
+    const attrTopic = await hub.createTopic("RoleAttribution");
+    const attrT0 = Date.UTC(2025, 8, 12, 10, 0, 0);
+    const longAssistant = `Detailed flight itinerary breakdown: ${"Connection gate notes and terminal transfer instructions. ".repeat(6)}End of assistant itinerary.`;
+    const attrEids = await hub.harness.commit(async (tx) => {
+      const a0 = await tx.appendEntry(KuloUserEntry, attrTopic.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: "Check my flight transfer details.", attachments: [], createdAt: attrT0, projectScope: null },
+        model: [{ role: "user", content: "Check my flight transfer details.", timestamp: attrT0 }],
+      });
+      const a1 = await tx.appendEntry(assistant, attrTopic.conversationId as ConversationId, {
+        data: {}, model: [{ ...textTurn(longAssistant), timestamp: attrT0 + 5_000 }],
+      });
+      const a2 = await tx.appendEntry(KuloUserEntry, attrTopic.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: "Got it, Gate B14 is closest to lounge.", attachments: [], createdAt: attrT0 + 10_000, projectScope: null },
+        model: [{ role: "user", content: "Got it, Gate B14 is closest to lounge.", timestamp: attrT0 + 10_000 }],
+      });
+      const a3 = await tx.appendEntry(KuloUserEntry, attrTopic.conversationId as ConversationId, {
+        data: { kuloContentVersion: 1, text: "TARGET_BOARDING_PASS_Z9 boarding group 2 at 08:40.", attachments: [], createdAt: attrT0 + 15_000, projectScope: null },
+        model: [{ role: "user", content: "TARGET_BOARDING_PASS_Z9 boarding group 2 at 08:40.", timestamp: attrT0 + 15_000 }],
+      });
+      return [Number(a0.id), Number(a1.id), Number(a2.id), Number(a3.id)] as const;
+    }, BG);
+    await history.drain();
+    const attrMap = history.index.candidatesByEids(attrTopic.conversationId, [attrEids[1], attrEids[2], attrEids[3]]);
+    history.setRawRag({
+      isEnabled: () => true,
+      scheduleIndexing: () => {},
+      enhanceHistoryHits: async () => [{
+        ...attrMap.get(attrEids[3])!,
+        position: 0,
+        semantic: true,
+        windowEids: [attrEids[1], attrEids[2], attrEids[3]],
+      }],
+    });
+    const attrSearch = await history.search(caller.conversationId, { query: "TARGET_BOARDING_PASS_Z9", scope: "personal" });
+    expect(attrSearch.matches).toHaveLength(1);
+    const prevCtx = attrSearch.matches[0]!.prevContext!;
+    expect(prevCtx.role).toBe("user");
+    expect(prevCtx.text.length).toBeLessThanOrEqual(360);
+    // Earlier assistant turn MUST carry explicit [assistant] tag (never misattributed as user!)
+    expect(prevCtx.text.startsWith("[assistant] ")).toBe(true);
+    // Closer primary user turn MUST remain intact despite long earlier assistant turn!
+    expect(prevCtx.text).toContain("Gate B14 is closest to lounge.");
   });
 
   it("widens search() excerpt window to 1200c with sentence snapping and raises default search limit to 12", async () => {
@@ -514,8 +612,11 @@ describe("Round 4 (R4.3) Chronological Sort, Deeper Recall & Qwen3-Reranker Temp
     };
     await rerankWithProvider(qwenDash, "hiking trip", ["Banff trail"], { fetch: mockFetch });
     const dashInput = capturedBodies[1]!.input as { query: string; documents: string[] };
-    expect(dashInput.query).toContain("<Instruct>:");
-    expect(dashInput.documents).toEqual(["<Document>: Banff trail"]);
+    const dashParams = capturedBodies[1]!.parameters as { instruct?: string; top_n: number; return_documents: boolean };
+    // Native DashScope receives raw query/documents + parameters.instruct (no server-side double-wrapping!)
+    expect(dashInput.query).toBe("hiking trip");
+    expect(dashInput.documents).toEqual(["Banff trail"]);
+    expect(dashParams.instruct).toContain("Given a query about past conversations");
 
     const nonQwen: ResolvedRawRagProviderModel = {
       providerId: "p3", modelId: "bge-reranker-v2-m3", baseUrl: "https://api.example.com/v1",
@@ -526,26 +627,24 @@ describe("Round 4 (R4.3) Chronological Sort, Deeper Recall & Qwen3-Reranker Temp
     expect(capturedBodies[2]!.documents).toEqual(["Banff trail"]);
   });
 
-  it("propagates windowEids through RawRagService.enhanceHistoryHits and uses wider 36/128 search candidate pools", async () => {
+  it("propagates windowEids, unifies FTS+Vector RRF across windowEids, and uses wider 36/128 search candidate pools", async () => {
     const { hub } = await createHubFixture();
     const bm = hub.memoryRuntime.builtinMemory;
     const rawRag = bm.rawRag;
 
     const observedLimits: number[] = [];
     const origVectorSearch = bm.history.index.vectorSearch.bind(bm.history.index);
-    bm.history.index.vectorSearch = ((sources, qv, mk, opts) => {
+    bm.history.index.vectorSearch = ((_sources, _qv, _mk, opts) => {
       observedLimits.push(opts.limit);
       return [{
         cid: 1, eid: 10, first_id: 10, last_id: 10, digest: "d10", version: "v1",
-        position: 0, text: "[2025-05-01 | user] Turn 10\n[2025-05-01 | assistant] Turn 11",
-        score: 0.92, role: "user", created: Date.UTC(2025, 4, 1), windowEids: [10, 11],
+        position: 0, text: "[2025-05-01 | user] Turn 10\n[2025-05-01 | assistant] Turn 11\n[2025-05-01 | user] Turn 12",
+        score: 0.92, role: "user", created: Date.UTC(2025, 4, 1), windowEids: [10, 11, 12],
       }];
     }) as typeof bm.history.index.vectorSearch;
     cleanups.push(() => { bm.history.index.vectorSearch = origVectorSearch; });
 
-    // Configure provider RawRAG with mock fetch so enhanceHistoryHits runs full vector + rerank path
     const state1 = await rawRag.getStateView(BG);
-    // Stub embedQueryForRecall + #tryRerank via real provider update + custom service test using local/provider config
     const fakeVec = new Float32Array([1, 0, 0, 0]);
     const origEmbed = rawRag.embedQueryForRecall.bind(rawRag);
     rawRag.embedQueryForRecall = async () => ({ queryVector: fakeVec, embeddingModel: "rr:test" });
@@ -568,7 +667,25 @@ describe("Round 4 (R4.3) Chronological Sort, Deeper Recall & Qwen3-Reranker Temp
     });
     expect(observedLimits[0]).toBe(36);
     expect(localRes).toHaveLength(1);
-    expect(localRes![0]!.windowEids).toEqual([10, 11]);
+    expect(localRes![0]!.windowEids).toEqual([10, 11, 12]);
+
+    // When FTS hits non-anchor Turn 12 and Vector hits window [10,11,12] anchored at 10,
+    // RRF merges them into ONE unified hit at eid=12 with semantic=true & full windowEids!
+    const unifiedRes = await rawRag.enhanceHistoryHits({
+      sources: [{ cid: 1, version: "v1", topic: {} } as HistorySourceAccess],
+      query: "Turn 12",
+      ftsHits: [{
+        cid: 1, eid: 12, first_id: 12, last_id: 12, digest: "d12", version: "v1",
+        position: 0, role: "user", created: Date.UTC(2025, 4, 1, 0, 2),
+      }],
+      mode: "search",
+      limit: 12,
+      role: "all",
+    });
+    expect(unifiedRes).toHaveLength(1);
+    expect(unifiedRes![0]!.eid).toBe(12);
+    expect(unifiedRes![0]!.semantic).toBe(true);
+    expect(unifiedRes![0]!.windowEids).toEqual([10, 11, 12]);
 
     // Check evidence mode stays compact (10)
     await rawRag.enhanceHistoryHits({
@@ -579,6 +696,6 @@ describe("Round 4 (R4.3) Chronological Sort, Deeper Recall & Qwen3-Reranker Temp
       limit: 8,
       role: "user",
     });
-    expect(observedLimits[1]).toBe(10);
+    expect(observedLimits[2]).toBe(10);
   });
 });

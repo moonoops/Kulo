@@ -13,6 +13,7 @@ import { MemoryContextEntry, transcriptPrivacyTurns } from "./builtin-memory-ent
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import { asksAboutHistory, historyQuery, isOnlyQuestion, naturalHistorySearch } from "./history-relevance.js";
+import { MEMORY_FTS_STOPWORDS, stripStructuredQueryPrefixes, tokenizeForMemoryFts } from "./memory-text-tokens.js";
 import {
   LEADING_SPEAKER_PREFIX_RE, RAWRAG_NEIGHBOR_SNIPPET_MAX_CHARS, RAWRAG_SEARCH_NEIGHBOR_MAX_CHARS,
   isTrivialAck, safeSliceEnd, safeSliceStart, truncateNeighborSnippet,
@@ -48,6 +49,67 @@ const policy = (caller: HistorySourceAccess, source: HistorySourceAccess, scope:
 const citation = (ref: string) => "[查看原话](#kulo-source-" + ref + ")";
 const date = (at: number) => at > 0 && at < 8.64e15 ? new Date(at).toISOString().slice(0, 10) : "";
 const changed = () => { throw new Error("History changed during indexing"); };
+
+function queryTokensForWindow(rawQuery: string, extraTerms: readonly string[] = []): string[] {
+  const norm = normalizeHistory(stripStructuredQueryPrefixes(rawQuery));
+  const rawToks = tokenizeForMemoryFts(norm, 64);
+  const meaningful = rawToks.filter((t) => !MEMORY_FTS_STOPWORDS.has(t));
+  const base = meaningful.length ? meaningful : rawToks;
+  const extras = extraTerms.filter((t) => t.length >= 2 && !MEMORY_FTS_STOPWORDS.has(t));
+  return [...new Set([...base, ...extras])];
+}
+
+function scoreTurnForQuery(text: string, queryTokens: readonly string[]): number {
+  if (!queryTokens.length) return 0;
+  const norm = normalizeHistory(text);
+  const turnToks = new Set(tokenizeForMemoryFts(norm, 512));
+  let score = 0;
+  for (const tok of queryTokens) {
+    if (turnToks.has(tok) || (tok.length >= 2 && norm.includes(tok))) {
+      score += tok.length >= 4 ? 1.5 : 1;
+    }
+  }
+  return score;
+}
+
+function firstMatchOffset(text: string, queryTokens: readonly string[]): number {
+  if (!queryTokens.length) return 0;
+  const norm = normalizeHistory(text);
+  let best = Infinity;
+  for (const tok of queryTokens) {
+    if (tok.length < 2) continue;
+    const idx = norm.indexOf(tok);
+    if (idx >= 0 && idx < best) best = idx;
+  }
+  return Number.isFinite(best) ? best : 0;
+}
+
+function pickBestWindowTurn(
+  candidates: ReadonlyArray<{ cand: HistoryCandidate; item: AuthorizedText }>,
+  hit: HistoryCandidate & { semantic?: boolean },
+  queryTokens: readonly string[],
+  preferAssistant = false,
+): { cand: HistoryCandidate; item: AuthorizedText } | undefined {
+  if (!candidates.length) return undefined;
+  if (candidates.length === 1 || !hit.semantic) {
+    return candidates.find((v) => v.cand.eid === hit.eid) ?? candidates[0];
+  }
+  const scored = candidates.map((v) => ({
+    v,
+    score: scoreTurnForQuery(v.item.text, queryTokens),
+    nonQuestion: !isOnlyQuestion(v.item.text),
+    isAnchor: v.cand.eid === hit.eid,
+  }));
+  scored.sort((a, b) =>
+    (Math.abs(b.score - a.score) > 1e-6 ? b.score - a.score : 0)
+    || (preferAssistant ? Number(b.v.item.role === "assistant") - Number(a.v.item.role === "assistant") : 0)
+    || Number(b.nonQuestion) - Number(a.nonQuestion)
+    || Number(b.isAnchor) - Number(a.isAnchor)
+    || Number(b.v.item.role === "user") - Number(a.v.item.role === "user")
+    || b.v.cand.eid - a.v.cand.eid,
+  );
+  return scored[0]!.v;
+}
 
 function sliceSpeakerSafeExcerpt(
   fullText: string,
@@ -326,6 +388,7 @@ export class AuthorizedHistory {
       const collected: Array<{ item: AuthorizedText; hit: HistoryCandidate & { position: number }; offset: number; excerpt: string; truncatedEnd: boolean }> = [];
       const excerpts = new Set<string>();
       const seenEids = new Set<number>();
+      const qTokens = queryTokensForWindow(raw);
       for (const hit of hits) {
         if (expired()) return;
         if (!allowedSet.has(hit.cid)) continue;
@@ -337,10 +400,10 @@ export class AuthorizedHistory {
           && (!userOnly || v.item.role === "user")
           && (query?.reply || !isOnlyQuestion(v.item.text)),
         );
-        const chosen = eligible.find((v) => v.cand.eid === hit.eid) ?? eligible[0];
+        const chosen = pickBestWindowTurn(eligible, hit, qTokens, Boolean(query?.reply));
         if (!chosen) continue;
         const { cand, item } = chosen;
-        const pos = cand.eid === hit.eid ? hit.position : 0;
+        const pos = cand.eid === hit.eid && hit.position > 0 ? hit.position : firstMatchOffset(item.text, qTokens);
         const rawOffset = Math.max(0, Math.min(item.text.length - EVIDENCE_EXCERPT_WIN, pos - 60));
         const { offset, excerpt, truncatedEnd } = sliceSpeakerSafeExcerpt(item.text, rawOffset, EVIDENCE_EXCERPT_WIN, true);
         if (!excerpt || excerpts.has(excerpt)) continue;
@@ -468,15 +531,17 @@ export class AuthorizedHistory {
       const allowedSet = new Set(sources.map((s) => s.cid));
       const matches: P.MemoryHistoryMatch[] = [];
       const seenEids = new Set<number>();
+      const qTokens = queryTokensForWindow(input.query, terms);
+      const inDateBounds = (t: AuthorizedText) =>
+        (input.after == null || t.createdAt >= input.after)
+        && (input.before == null || t.createdAt < input.before);
       for (const hit of hits.slice(0, limit)) {
         if (!allowedSet.has(hit.cid)) continue;
         const source = access.allowed.get(hit.cid);
         if (!source) continue;
         const verified = await this.#verifyWindowTurns(tx, access, source, hit);
-        const unvisited = verified.filter((v) => !seenEids.has(v.cand.eid));
-        const active = unvisited.find((v) => v.cand.eid === hit.eid)
-          ?? unvisited.find((v) => v.item.role === "user")
-          ?? unvisited[0];
+        const unvisited = verified.filter((v) => !seenEids.has(v.cand.eid) && inDateBounds(v.item));
+        const active = pickBestWindowTurn(unvisited, hit, qTokens, false);
         if (!active) continue;
         const { cand, item } = active;
         const text = normalizeHistory(item.text);
@@ -485,7 +550,7 @@ export class AuthorizedHistory {
         const termIdx = terms.map(t => text.indexOf(t)).filter(i => i >= 0);
         const hitPos = cand.eid === hit.eid ? hit.position : undefined;
         const anchor = typeof hitPos === "number" && hitPos > 0
-          ? hitPos : termIdx.length ? Math.min(...termIdx) : (hitPos ?? 0);
+          ? hitPos : termIdx.length ? Math.min(...termIdx) : firstMatchOffset(item.text, qTokens);
         const rawOffset = Math.max(0, Math.min(Math.max(0, item.text.length - SEARCH_EXCERPT_WIN), Math.max(0, anchor - 120)));
         const { offset, excerpt } = sliceSpeakerSafeExcerpt(item.text, rawOffset, SEARCH_EXCERPT_WIN, false, true, anchor + 120);
         const ref = this.#index.link(cand, caller, scope, policy(here, source, scope), offset);
@@ -545,16 +610,51 @@ export class AuthorizedHistory {
       && (!item.createdAt || !other.createdAt || Math.abs(other.createdAt - item.createdAt) <= 6 * 3_600_000);
     const prevTurns = verifiedWindow.map((v) => v.item).filter((t) => t.id < item.id && withinWindow(t)).sort((a, b) => a.id - b.id);
     const nextTurns = verifiedWindow.map((v) => v.item).filter((t) => t.id > item.id && withinWindow(t)).sort((a, b) => a.id - b.id);
-    const packTurns = (turns: AuthorizedText[], primary: AuthorizedText): P.MemoryHistoryNeighborSnippet | undefined => {
+    const packTurns = (
+      turns: AuthorizedText[], primary: AuthorizedText, side: "prev" | "next",
+    ): P.MemoryHistoryNeighborSnippet | undefined => {
       if (!turns.length) return undefined;
-      const joined = turns.length === 1
-        ? turns[0]!.text
-        : turns.map((t, i) => (i === 0 || t.role === primary.role ? t.text : `[${t.role}] ${t.text}`)).join(" | ");
-      const snippet = truncateNeighborSnippet(joined, maxChars);
+      const formatOne = (t: AuthorizedText): string => {
+        const clean = t.text.replace(/\s+/g, " ").trim();
+        return t.role === primary.role ? clean : `[${t.role}] ${clean}`;
+      };
+      let snippet: string;
+      if (turns.length === 1) {
+        snippet = truncateNeighborSnippet(turns[0]!.text, maxChars);
+      } else {
+        const parts = turns.map(formatOne);
+        const joined = parts.join(" | ");
+        if (joined.length <= maxChars) {
+          snippet = joined;
+        } else if (side === "prev") {
+          // Keep the closest immediately-preceding primary turn intact before budgeting earlier turns.
+          const primaryRaw = parts.at(-1)!;
+          const primaryCap = primaryRaw.length <= Math.floor(maxChars * 0.65)
+            ? primaryRaw.length
+            : Math.min(primaryRaw.length, maxChars);
+          const primaryPart = truncateNeighborSnippet(primaryRaw, primaryCap);
+          const rem = maxChars - primaryPart.length - 3;
+          snippet = rem >= 24
+            ? `${truncateNeighborSnippet(parts.slice(0, -1).join(" | "), rem)} | ${primaryPart}`
+            : truncateNeighborSnippet(primaryRaw, maxChars);
+        } else {
+          // Keep the closest immediately-following primary turn first, reserving room for a sibling when possible.
+          const primaryRaw = parts[0]!;
+          const restRaw = parts.slice(1).join(" | ");
+          const primaryBudget = restRaw.length >= 24
+            ? Math.min(primaryRaw.length, Math.max(Math.floor(maxChars * 0.65), maxChars - restRaw.length - 3))
+            : maxChars;
+          const primaryPart = truncateNeighborSnippet(primaryRaw, primaryBudget);
+          const rem = maxChars - primaryPart.length - 3;
+          snippet = rem >= 24
+            ? `${primaryPart} | ${truncateNeighborSnippet(restRaw, rem)}`
+            : truncateNeighborSnippet(primaryRaw, maxChars);
+        }
+      }
       return snippet ? { role: primary.role, date: date(primary.createdAt), text: snippet } : undefined;
     };
-    let prevContext = prevTurns.length ? packTurns(prevTurns, prevTurns.at(-1)!) : undefined;
-    let nextContext = nextTurns.length ? packTurns(nextTurns, nextTurns[0]!) : undefined;
+    let prevContext = prevTurns.length ? packTurns(prevTurns, prevTurns.at(-1)!, "prev") : undefined;
+    let nextContext = nextTurns.length ? packTurns(nextTurns, nextTurns[0]!, "next") : undefined;
     if (!prevContext || !nextContext) {
       const fallback = await this.#neighborSnippets(tx, access, source, item, maxChars);
       prevContext ??= fallback.prevContext;

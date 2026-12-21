@@ -152,11 +152,15 @@ export function chunkForRawRag(raw: string, meta?: RawRagChunkMeta): RawRagChunk
   return out;
 }
 
-const withinWindowGap = (prevCreated: number, curCreated: number): boolean =>
-  !prevCreated || !curCreated || Math.abs(curCreated - prevCreated) <= RAWRAG_WINDOW_MAX_GAP_MS;
+/** Returns true when two timestamps are within 30m AND on the same UTC calendar day (so windows never straddle dates). */
+export function withinRawRagWindowGap(prevCreated: number, curCreated: number): boolean {
+  if (!prevCreated || !curCreated) return true;
+  if (Math.abs(curCreated - prevCreated) > RAWRAG_WINDOW_MAX_GAP_MS) return false;
+  return formatChunkDate(prevCreated) === formatChunkDate(curCreated);
+}
 
 /**
- * Packs consecutive authorized same-conversation turns (<= 30 min gap, 2–4 turns, <= 750 chars, 1-turn overlap)
+ * Packs consecutive authorized same-conversation turns (<= 30 min gap, same UTC day, 2–3 turns, <= 750 chars, 1-turn overlap)
  * into multi-turn dialogue windows (`[YYYY-MM-DD | role] <text>` per turn), while falling back cleanly
  * to UTF-16-safe single-turn overlapping chunks for oversized turns (> 750 chars).
  */
@@ -223,7 +227,7 @@ export function chunkDialogueTurnsForRawRag(
       continue;
     }
     const prev = run.at(-1);
-    if (prev && !withinWindowGap(prev.createdAt, t.createdAt)) {
+    if (prev && !withinRawRagWindowGap(prev.createdAt, t.createdAt)) {
       flushRun(run);
       run = [t];
     } else {

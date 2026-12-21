@@ -226,14 +226,24 @@ export async function embedWithProvider(
 const QWEN3_RERANK_MODEL_RE = /qwen3[-_]?rerank/i;
 const QWEN3_RERANK_INSTRUCT = "Given a query about past conversations, retrieve relevant passages that answer the query";
 
-/** Formats query and documents for instruction-aware provider rerankers (Qwen3-Reranker); pass-through for others. */
+/**
+ * Formats query and documents for instruction-aware provider rerankers (Qwen3-Reranker):
+ * - `standard-rerank`: wraps query with `<Instruct>/<Query>` and docs with `<Document>`.
+ * - `dashscope-rerank`: keeps raw `input.query`/`documents` (avoiding server-side double-wrapping)
+ *   and supplies native `parameters.instruct`.
+ * - Non-Qwen3 models: pass-through unchanged.
+ */
 export function formatProviderRerankInputs(
   modelId: string,
   query: string,
   documents: readonly string[],
-): { query: string; documents: string[] } {
+  adapter: "standard-rerank" | "dashscope-rerank" = "standard-rerank",
+): { query: string; documents: string[]; instruct?: string } {
   if (!QWEN3_RERANK_MODEL_RE.test(modelId)) {
     return { query, documents: [...documents] };
+  }
+  if (adapter === "dashscope-rerank") {
+    return { query, documents: [...documents], instruct: QWEN3_RERANK_INSTRUCT };
   }
   const formattedQuery = query.startsWith("<Instruct>:")
     ? query
@@ -253,7 +263,7 @@ export async function rerankWithProvider(
   const adapter = resolveRerankAdapter(conn);
   const headers = providerAuthHeaders(conn.api, apiKey);
   const topN = Math.min(documents.length, Math.max(1, opts.topN ?? documents.length));
-  const formatted = formatProviderRerankInputs(conn.modelId, query, documents);
+  const formatted = formatProviderRerankInputs(conn.modelId, query, documents, adapter);
 
   let rawList: unknown[] | undefined;
   if (adapter === "dashscope-rerank") {
@@ -263,7 +273,11 @@ export async function rerankWithProvider(
     const body = {
       model: conn.modelId,
       input: { query: formatted.query, documents: formatted.documents },
-      parameters: { return_documents: false, top_n: topN },
+      parameters: {
+        return_documents: false,
+        top_n: topN,
+        ...(formatted.instruct ? { instruct: formatted.instruct } : {}),
+      },
     };
     const json = asRecord(await postJson(endpoint, headers, body, opts, DEFAULT_RERANK_TIMEOUT_MS));
     const output = asRecord(json?.output);

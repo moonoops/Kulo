@@ -6,7 +6,7 @@ import { blobToFloat32, dotProduct, float32ToBlob, l2Normalize, tokenizeForMemor
 import type { HistoryQuery } from "./history-relevance.js";
 import { rankHistory, type HistoryFragment } from "./history-ranking.js";
 import {
-  RAWRAG_WINDOW_MAX_CHARS, RAWRAG_WINDOW_MAX_GAP_MS, chunkDialogueTurnsForRawRag,
+  RAWRAG_WINDOW_MAX_CHARS, chunkDialogueTurnsForRawRag, withinRawRagWindowGap,
   type RawRagDialogueTurn,
 } from "./rawrag-chunker.js";
 import { diversifyByGroup, filterAdaptiveVectorHits } from "./rawrag-ranking.js";
@@ -160,7 +160,7 @@ export class AuthorizedHistoryIndex {
         const usedAnchors = new Set<number>();
         const emitOnly = new Set(list.map((t) => t.eid));
         const prior = prevFrag.get(cid, list[0]!.eid) as { eid: number; role: string; created: number; normalized: string } | undefined;
-        if (prior && (!prior.created || !list[0]!.created || Math.abs(list[0]!.created - prior.created) <= RAWRAG_WINDOW_MAX_GAP_MS)) {
+        if (prior && withinRawRagWindowGap(prior.created, list[0]!.created)) {
           const priorText = reconstruct(cid, prior.eid, prior.normalized);
           if (priorText.length <= RAWRAG_WINDOW_MAX_CHARS) {
             turns.push({ eid: prior.eid, role: prior.role === "assistant" ? "assistant" : "user", createdAt: prior.created, text: priorText });
@@ -232,7 +232,7 @@ export class AuthorizedHistoryIndex {
         const emitOnly = new Set(items.map((i) => i.id));
         const prior = db.prepare("SELECT eid,role,created,normalized FROM fragments WHERE cid=? AND eid<? AND offset=0 ORDER BY eid DESC LIMIT 1")
           .get(cid, items[0]!.id) as { eid: number; role: string; created: number; normalized: string } | undefined;
-        if (prior && (!prior.created || !items[0]!.createdAt || Math.abs(items[0]!.createdAt - prior.created) <= RAWRAG_WINDOW_MAX_GAP_MS)) {
+        if (prior && withinRawRagWindowGap(prior.created, items[0]!.createdAt)) {
           if (prior.normalized.length <= RAWRAG_WINDOW_MAX_CHARS) {
             turns.push({ eid: prior.eid, role: prior.role === "assistant" ? "assistant" : "user", createdAt: prior.created, text: prior.normalized });
             if (db.prepare("SELECT 1 FROM semantic_chunks WHERE cid=? AND eid=? LIMIT 1").get(cid, prior.eid)) {
