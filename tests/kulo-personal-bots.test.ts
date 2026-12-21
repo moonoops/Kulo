@@ -378,8 +378,20 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     expect((init.result?.capabilities as { events?: Record<string, unknown> })?.events).toEqual({});
 
     const eventsList = await mcpCall("events/list");
-    const eventNames = ((eventsList.result?.events ?? []) as Array<{ name: string }>).map((e) => e.name);
+    expect(eventsList.result?.resultType).toBeUndefined();
+    const catalogEvents = (eventsList.result?.events ?? []) as Array<{
+      name: string;
+      delivery?: string[];
+      deliveryModes?: string[];
+      payloadSchema?: { additionalProperties?: boolean };
+    }>;
+    const eventNames = catalogEvents.map((e) => e.name);
     expect(eventNames).toEqual(expect.arrayContaining(["message.received", "task.available", "task.follow_up", "task.cancelled"]));
+    for (const ev of catalogEvents) {
+      expect(ev.delivery).toEqual(["webhook"]);
+      expect(ev.deliveryModes).toBeUndefined();
+      expect(ev.payloadSchema?.additionalProperties).toBe(false);
+    }
 
     // Start local Standard Webhooks + Outbound Webhook receiver
     const rawSecret = randomBytes(24);
@@ -413,6 +425,13 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     onTestFinished(() => new Promise<void>((resolve) => rxServer.close(() => resolve())));
     const rxBase = `http://127.0.0.1:${(rxServer.address() as AddressInfo).port}`;
 
+    // Invalid whsec_ secret (too short or missing prefix) fails with -32602
+    const badSecretSub = await mcpCall("events/subscribe", {
+      name: "message.received",
+      delivery: { mode: "webhook", url: `${rxBase}/sep-ok`, secret: "whsec_c2hvcnQ=" },
+    });
+    expect(badSecretSub.error?.code).toBe(-32602);
+
     // Bad challenge fails with -32015 CallbackEndpointError
     const badSub = await mcpCall("events/subscribe", {
       name: "message.received",
@@ -424,16 +443,34 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     // Valid SEP-3415 subscription succeeds after verifying Standard Webhooks challenge
     const goodSub = await mcpCall("events/subscribe", {
       name: "message.received",
+      arguments: {},
       delivery: { mode: "webhook", url: `${rxBase}/sep-ok`, secret: stdSecret },
+      cursor: null,
       ttlMs: 3600_000,
     });
     expect(goodSub.error).toBeUndefined();
     const subId = String(goodSub.result?.id ?? "");
     expect(subId).toMatch(/^sub_/);
     expect(typeof goodSub.result?.refreshBefore).toBe("string");
+    expect(goodSub.result?.cursor).toBeNull();
+    expect(goodSub.result?.truncated).toBe(false);
+
+    // Idempotent re-subscribe without subscriptionId returns the exact same deterministic id & uses verification cache
+    const verifyCountBefore = receivedEvents.filter((e) => e.path === "/sep-ok").length;
+    const refreshSub = await mcpCall("events/subscribe", {
+      name: "message.received",
+      arguments: {},
+      delivery: { mode: "webhook", url: `${rxBase}/sep-ok`, secret: stdSecret },
+      cursor: null,
+      ttlMs: null,
+    });
+    expect(refreshSub.error).toBeUndefined();
+    expect(refreshSub.result).toEqual({ id: subId, refreshBefore: null, cursor: null, truncated: false });
+    expect(receivedEvents.filter((e) => e.path === "/sep-ok").length).toBe(verifyCountBefore);
 
     // Verify challenge request carried valid Standard Webhooks signature
     const challengeHit = receivedEvents.find((e) => e.path === "/sep-ok")!;
+    expect(String(challengeHit.headers["webhook-id"] ?? "")).toMatch(/^msg_verification_/);
     const expectedChallengeSig = `v1,${createHmac("sha256", rawSecret).update(`${challengeHit.headers["webhook-id"]}.${challengeHit.headers["webhook-timestamp"]}.${challengeHit.body}`, "utf8").digest("base64")}`;
     expect(challengeHit.headers["webhook-signature"]).toBe(expectedChallengeSig);
 
@@ -464,14 +501,33 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     }
     const eventHit = receivedEvents.filter((e) => e.path === "/sep-ok")[1]!;
     expect(eventHit.headers["x-mcp-subscription-id"]).toBe(subId);
-    const expectedEventSig = `v1,${createHmac("sha256", rawSecret).update(`${eventHit.headers["webhook-id"]}.${eventHit.headers["webhook-timestamp"]}.${eventHit.body}`, "utf8").digest("base64")}`;
+    const eventPayload = JSON.parse(eventHit.body) as {
+      eventId: string;
+      name: string;
+      cursor: null;
+      data: { account_id: string; text: string; message_id: string };
+    };
+    expect(eventHit.headers["webhook-id"]).toBe(eventPayload.eventId);
+    expect(eventPayload.cursor).toBeNull();
+    const expectedEventSig = `v1,${createHmac("sha256", rawSecret).update(`${eventPayload.eventId}.${eventHit.headers["webhook-timestamp"]}.${eventHit.body}`, "utf8").digest("base64")}`;
     expect(eventHit.headers["webhook-signature"]).toBe(expectedEventSig);
-    const eventPayload = JSON.parse(eventHit.body) as { name: string; data: { account_id: string; text: string; message_id: string } };
     expect(eventPayload.name).toBe("message.received");
     expect(eventPayload.data).toMatchObject({ account_id: "dots", text: "请总结今天的日程变化", message_id: msg1.id });
 
-    // Unsubscribe reverts deliveryMode to "poll"
-    await mcpCall("events/unsubscribe", { id: subId });
+    // OpenAI-style unsubscribe by { name, arguments, delivery: { mode, url } } returns {} and reverts deliveryMode to "poll"
+    const sepUnsub = await mcpCall("events/unsubscribe", {
+      name: "message.received",
+      arguments: {},
+      delivery: { mode: "webhook", url: `${rxBase}/sep-ok` },
+    });
+    expect(sepUnsub.result).toEqual({});
+    const botsAfterUnsub = (await (await fetch(`${base}/api/remote-agents/bots`, { headers: ownerHeaders })).json()) as {
+      bots: Array<{ accountId: string; deliveryMode?: string; hasEventSubscription?: boolean }>;
+    };
+    expect(botsAfterUnsub.bots.find((b) => b.accountId === "dots")).toMatchObject({
+      deliveryMode: "poll",
+      hasEventSubscription: false,
+    });
 
     // 3. Outbound Webhook via PATCH /api/remote-agents/bots/:accountId (secret never leaked)
     const hookSecret = "super-secret-outbound-hook-key";
@@ -596,12 +652,16 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     expect(initCaps.extensions?.["io.modelcontextprotocol/events"]).toEqual({});
 
     const evList = await mcpCall("events/list", {});
-    expect(evList.result?.resultType).toBe("complete");
+    expect(evList.result?.resultType).toBeUndefined();
+    expect(((evList.result?.events ?? []) as Array<{ delivery?: string[] }>)[0]?.delivery).toEqual(["webhook"]);
 
-    // 2. Flat OpenAI-style events/subscribe ({ name, callbackUrl, secret }) + slow event receiver
+    // 2. OpenAI-style events/subscribe + secret rotation + non-blocking slow event receiver
     const rawSecret = randomBytes(24);
     const stdSecret = `whsec_${rawSecret.toString("base64")}`;
+    const rawSecret2 = randomBytes(32);
+    const stdSecret2 = `whsec_${rawSecret2.toString("base64")}`;
     let slowEventsReceived = 0;
+    const slowSignatures: string[] = [];
     const slowServer = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
@@ -614,6 +674,7 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
           return;
         }
         slowEventsReceived += 1;
+        slowSignatures.push(String(req.headers["webhook-signature"] ?? ""));
         // Deliberately delay the webhook response by 1.5s to prove sendPersonalBotMessage does not block on it.
         const timer = setTimeout(() => {
           res.writeHead(200, { "content-type": "application/json" });
@@ -628,24 +689,23 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
 
     const sub1 = await mcpCall("events/subscribe", {
       name: "message.received",
-      callbackUrl: `${slowBase}/events`,
-      secret: stdSecret,
+      delivery: { mode: "webhook", url: `${slowBase}/events`, secret: stdSecret },
       ttlMs: 3600_000,
     });
     expect(sub1.error).toBeUndefined();
-    const subId = String(sub1.result?.subscriptionId ?? "");
+    const subId = String(sub1.result?.id ?? "");
     expect(subId).toMatch(/^sub_/);
-    expect(sub1.result?.resultType).toBe("complete");
+    expect(sub1.result?.cursor).toBeNull();
+    expect(sub1.result?.truncated).toBe(false);
 
-    // Renewal with subscriptionId reuses the same subscription ID
+    // Renewal with rotated secret reuses the same deterministic subscription ID and dual-signs during rotation window
     const sub2 = await mcpCall("events/subscribe", {
-      subscriptionId: subId,
       name: "message.received",
-      callbackUrl: `${slowBase}/events`,
-      secret: stdSecret,
+      delivery: { mode: "webhook", url: `${slowBase}/events`, secret: stdSecret2 },
       ttlMs: 7200_000,
     });
-    expect(sub2.result?.subscriptionId).toBe(subId);
+    expect(sub2.error).toBeUndefined();
+    expect(sub2.result?.id).toBe(subId);
 
     // 3. Sending a message must return promptly (< 800ms) without waiting on the 1.5s slow webhook!
     const t0 = Date.now();
@@ -658,14 +718,15 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     expect(sendRes.status).toBe(200);
     expect(elapsedMs).toBeLessThan(800);
 
-    // Wait for background event delivery to hit the slow receiver
+    // Wait for background event delivery to hit the slow receiver with space-separated rotated signatures
     const waitUntil = Date.now() + 3_000;
     while (Date.now() < waitUntil && slowEventsReceived < 1) {
       await new Promise((r) => setTimeout(r, 25));
     }
     expect(slowEventsReceived).toBe(1);
+    expect(slowSignatures[0]?.split(" ").filter((s) => s.startsWith("v1,"))).toHaveLength(2);
 
-    // 4. Unsubscribe via camelCase subscriptionId
+    // 4. Unsubscribe via camelCase subscriptionId still works for explicit ID callers
     const unsub = await mcpCall("events/unsubscribe", { subscriptionId: subId });
     expect(unsub.result?.ok).toBe(true);
     const snapAfter = (await (await fetch(`${base}/api/remote-agents/bots`, { headers: ownerHeaders })).json()) as {

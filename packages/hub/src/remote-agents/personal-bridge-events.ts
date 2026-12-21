@@ -27,7 +27,7 @@ export const PERSONAL_BRIDGE_MCP_EVENTS_CATALOG = [
   {
     name: "message.received",
     description: "Fires immediately when the user sends a message or instruction from Kulo to this Personal Bot.",
-    deliveryModes: ["webhook"],
+    delivery: ["webhook"],
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     payloadSchema: {
       type: "object",
@@ -43,12 +43,13 @@ export const PERSONAL_BRIDGE_MCP_EVENTS_CATALOG = [
         sent_at: { type: "number" },
       },
       required: ["task_id", "account_id", "text", "sent_at"],
+      additionalProperties: false,
     },
   },
   {
     name: "task.available",
     description: "Fires when a new asynchronous Kulo task is assigned to this Personal Bot.",
-    deliveryModes: ["webhook"],
+    delivery: ["webhook"],
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     payloadSchema: {
       type: "object",
@@ -63,12 +64,13 @@ export const PERSONAL_BRIDGE_MCP_EVENTS_CATALOG = [
         sent_at: { type: "number" },
       },
       required: ["task_id", "run_id", "account_id", "title", "sent_at"],
+      additionalProperties: false,
     },
   },
   {
     name: "task.follow_up",
     description: "Fires when the user sends follow-up instructions for an active Kulo task.",
-    deliveryModes: ["webhook"],
+    delivery: ["webhook"],
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     payloadSchema: {
       type: "object",
@@ -83,12 +85,13 @@ export const PERSONAL_BRIDGE_MCP_EVENTS_CATALOG = [
         sent_at: { type: "number" },
       },
       required: ["task_id", "run_id", "account_id", "sent_at"],
+      additionalProperties: false,
     },
   },
   {
     name: "task.cancelled",
     description: "Fires when a Kulo task assigned to this Personal Bot is cancelled.",
-    deliveryModes: ["webhook"],
+    delivery: ["webhook"],
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     payloadSchema: {
       type: "object",
@@ -101,6 +104,7 @@ export const PERSONAL_BRIDGE_MCP_EVENTS_CATALOG = [
         sent_at: { type: "number" },
       },
       required: ["task_id", "run_id", "account_id", "sent_at"],
+      additionalProperties: false,
     },
   },
 ] as const;
@@ -141,17 +145,74 @@ export function buildMcpInitializeResult(requestedVersion: string, version: stri
   };
 }
 
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const MAX_SEP3415_EVENT_BODY_BYTES = 256 * 1024;
+
+export function canonicalizeJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalizeJson(item)).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeJson(v)}`).join(",")}}`;
+}
+
+export function deriveDeterministicSubscriptionId(
+  accountId: string,
+  callbackUrl: string,
+  eventName: string,
+  args?: Record<string, unknown>,
+): string {
+  const key = `${accountId}\0${callbackUrl}\0${eventName}\0${canonicalizeJson(args ?? {})}`;
+  return `sub_${sha256Hex(key).slice(0, 24)}`;
+}
+
+export function validateSep3415WebhookSecret(raw: string): string {
+  const secret = raw.trim();
+  if (!secret.startsWith("whsec_")) {
+    throw new McpJsonRpcError(-32602, "delivery.secret must start with 'whsec_'.");
+  }
+  const b64 = secret.slice("whsec_".length);
+  if (!b64 || b64.length % 4 !== 0 || !BASE64_RE.test(b64)) {
+    throw new McpJsonRpcError(-32602, "delivery.secret must contain valid base64 after 'whsec_'.");
+  }
+  const decoded = Buffer.from(b64, "base64");
+  if (decoded.byteLength < 24 || decoded.byteLength > 64) {
+    throw new McpJsonRpcError(-32602, "delivery.secret must decode to 24-64 bytes.");
+  }
+  return secret;
+}
+
 export interface ParsedEventSubscribeInput {
   protocol: "sep3415" | "legacy";
   subscriptionId?: string;
+  eventName: string;
+  arguments: Record<string, unknown>;
   callbackUrl: string;
   signingSecret?: string;
   events: P.McpBridgeEventType[];
   expiresAt?: number;
+  noExpiry?: boolean;
+}
+
+export interface ParsedEventUnsubscribeInput {
+  protocol: "sep3415" | "id";
+  subscriptionId?: string;
+  callbackUrl?: string;
+  eventName?: string;
+  arguments: Record<string, unknown>;
 }
 
 const isBridgeEventType = (value: unknown): value is P.McpBridgeEventType =>
   typeof value === "string" && (P.MCP_BRIDGE_EVENT_TYPES as readonly string[]).includes(value);
+
+function parseEmptyFilterArguments(raw: unknown): Record<string, unknown> {
+  if (raw === undefined || raw === null) return {};
+  if (!isRecord(raw) || Object.keys(raw).length > 0) {
+    throw new McpJsonRpcError(-32602, "Invalid subscription arguments: this event accepts no filter properties.");
+  }
+  return {};
+}
 
 export function parseEventSubscribeInput(
   params: Record<string, unknown>,
@@ -164,13 +225,20 @@ export function parseEventSubscribeInput(
   if (isSep3415) {
     const mode = typeof delivery?.mode === "string" ? delivery.mode.trim().toLowerCase() : "webhook";
     if (mode !== "webhook") {
-      throw new KuloHttpError(400, "invalid_subscription", "仅支持 webhook 投递模式。");
+      throw new McpJsonRpcError(-32026, "Unsupported delivery mode; only 'webhook' is supported.", {
+        feature: "deliveryMode",
+        value: mode,
+      });
     }
     const callbackUrl = typeof delivery?.url === "string" ? delivery.url.trim()
       : typeof params.callback_url === "string" ? params.callback_url.trim()
       : typeof params.callbackUrl === "string" ? params.callbackUrl.trim() : "";
-    if (!callbackUrl) throw new KuloHttpError(400, "invalid_subscription", "缺少 delivery.url。");
-    validateTargetUrl(callbackUrl, remoteUrlPolicy(allowPrivateNetwork));
+    if (!callbackUrl) throw new McpJsonRpcError(-32602, "Missing required delivery.url.");
+    try {
+      validateTargetUrl(callbackUrl, remoteUrlPolicy(allowPrivateNetwork));
+    } catch (err) {
+      throw new McpJsonRpcError(-32602, err instanceof Error ? err.message : "Invalid callback URL.");
+    }
 
     const rawName = typeof params.name === "string" ? params.name.trim() : "";
     let events: P.McpBridgeEventType[];
@@ -179,20 +247,35 @@ export function parseEventSubscribeInput(
     } else if (isBridgeEventType(rawName)) {
       events = [rawName];
     } else {
-      throw new KuloHttpError(400, "invalid_subscription", `不支持的事件类型：${rawName}`);
+      throw new McpJsonRpcError(-32023, `Unknown event type: ${rawName}`, { kind: "event" });
+    }
+    const normalizedArgs = parseEmptyFilterArguments(params.arguments);
+
+    let expiresAt: number | undefined;
+    let noExpiry = false;
+    if (params.ttlMs === null) {
+      noExpiry = true;
+    } else if (params.ttlMs === undefined) {
+      expiresAt = now + DEFAULT_SUB_TTL_MS;
+    } else if (typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs) && params.ttlMs > 0) {
+      const ttlMs = Math.max(MIN_SUB_TTL_MS, Math.min(MAX_SUB_TTL_MS, Math.floor(params.ttlMs)));
+      expiresAt = now + ttlMs;
+    } else {
+      throw new McpJsonRpcError(-32602, "Invalid ttlMs: expected positive number or null.");
     }
 
-    const rawTtl = typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs)
-      ? Math.floor(params.ttlMs)
-      : DEFAULT_SUB_TTL_MS;
-    const ttlMs = Math.max(MIN_SUB_TTL_MS, Math.min(MAX_SUB_TTL_MS, rawTtl));
-    const signingSecret = typeof delivery?.secret === "string" && delivery.secret.trim()
+    const rawSecret = typeof delivery?.secret === "string" && delivery.secret.trim()
       ? delivery.secret.trim()
       : typeof params.secret === "string" && params.secret.trim()
         ? params.secret.trim()
         : typeof params.signing_secret === "string" && params.signing_secret.trim()
           ? params.signing_secret.trim()
-          : undefined;
+          : "";
+    if (!rawSecret) {
+      throw new McpJsonRpcError(-32602, "Missing required delivery.secret (whsec_...).");
+    }
+    const signingSecret = validateSep3415WebhookSecret(rawSecret);
+
     const subscriptionId = typeof params.subscriptionId === "string" && params.subscriptionId.trim()
       ? params.subscriptionId.trim()
       : typeof params.subscription_id === "string" && params.subscription_id.trim()
@@ -203,10 +286,13 @@ export function parseEventSubscribeInput(
     return {
       protocol: "sep3415",
       ...(subscriptionId ? { subscriptionId } : {}),
+      eventName: rawName || "*",
+      arguments: normalizedArgs,
       callbackUrl,
       signingSecret,
       events,
-      expiresAt: now + ttlMs,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      ...(noExpiry ? { noExpiry } : {}),
     };
   }
 
@@ -220,7 +306,38 @@ export function parseEventSubscribeInput(
   const signingSecret = typeof params.signing_secret === "string" && params.signing_secret.trim()
     ? params.signing_secret.trim()
     : undefined;
-  return { protocol: "legacy", callbackUrl, signingSecret, events };
+  return { protocol: "legacy", eventName: events.join(","), arguments: {}, callbackUrl, signingSecret, events };
+}
+
+export function parseEventUnsubscribeInput(params: Record<string, unknown>): ParsedEventUnsubscribeInput {
+  const delivery = isRecord(params.delivery) ? params.delivery : undefined;
+  const callbackUrl = typeof delivery?.url === "string" ? delivery.url.trim()
+    : typeof params.callbackUrl === "string" ? params.callbackUrl.trim()
+    : typeof params.callback_url === "string" ? params.callback_url.trim() : "";
+  const eventName = typeof params.name === "string" ? params.name.trim() : "";
+  const subscriptionId = typeof params.subscriptionId === "string" && params.subscriptionId.trim()
+    ? params.subscriptionId.trim()
+    : typeof params.subscription_id === "string" && params.subscription_id.trim()
+      ? params.subscription_id.trim()
+      : typeof params.id === "string" && params.id.trim()
+        ? params.id.trim()
+        : undefined;
+
+  if (delivery || callbackUrl || eventName) {
+    const normalizedArgs = isRecord(params.arguments) ? params.arguments : {};
+    return {
+      protocol: "sep3415",
+      ...(subscriptionId ? { subscriptionId } : {}),
+      ...(callbackUrl ? { callbackUrl } : {}),
+      ...(eventName ? { eventName } : {}),
+      arguments: normalizedArgs,
+    };
+  }
+  return {
+    protocol: "id",
+    ...(subscriptionId ? { subscriptionId } : {}),
+    arguments: {},
+  };
 }
 
 export async function verifySep3415CallbackEndpoint(opts: {
@@ -235,7 +352,7 @@ export async function verifySep3415CallbackEndpoint(opts: {
   const challenge = randomBytes(24).toString("base64url");
   const body = JSON.stringify({ type: "verification", challenge });
   const tsSec = Math.floor(opts.now / 1000);
-  const webhookId = `msg_${randomUUID().replace(/-/g, "")}`;
+  const webhookId = `msg_verification_${randomUUID().replace(/-/g, "")}`;
   const headers: Record<string, string> = {
     "content-type": "application/json",
     "webhook-id": webhookId,
@@ -260,13 +377,15 @@ export async function verifySep3415CallbackEndpoint(opts: {
     });
   } catch (err) {
     const msg = opts.redact(err instanceof Error ? err.message : String(err));
-    const reason = /timeout|abort/i.test(msg) ? "timeout" : "network_error";
+    const reason = /timeout|abort/i.test(msg) ? "timeout"
+      : /tls|cert|ssl/i.test(msg) ? "tls_error" : "connection_refused";
     throw new McpJsonRpcError(-32015, `Callback verification failed: ${msg}`, { reason });
   }
 
   if (!res.ok) {
+    const reason = res.status >= 400 && res.status < 500 ? "http_4xx" : "http_5xx";
     throw new McpJsonRpcError(-32015, `Callback verification returned HTTP ${res.status}.`, {
-      reason: "http_error",
+      reason,
       status: res.status,
     });
   }
@@ -285,6 +404,7 @@ export async function verifySep3415CallbackEndpoint(opts: {
 }
 
 export interface BridgeEventDeliveryPayloadInput {
+  eventId?: string;
   eventType: P.McpBridgeEventType;
   taskId: string;
   runId: string;
@@ -297,63 +417,219 @@ export interface BridgeEventDeliveryPayloadInput {
   now: number;
 }
 
+function buildSep3415EventData(input: BridgeEventDeliveryPayloadInput, textOverride?: string): Record<string, unknown> {
+  const text = textOverride ?? input.text;
+  if (input.eventType === "task.cancelled") {
+    return {
+      task_id: input.taskId,
+      run_id: input.runId,
+      account_id: input.accountId,
+      agent_kind: input.agentKind,
+      title: input.title,
+      sent_at: input.now,
+    };
+  }
+  if (input.eventType === "message.received") {
+    return {
+      ...(input.messageId ? { message_id: input.messageId } : {}),
+      task_id: input.taskId,
+      run_id: input.runId,
+      account_id: input.accountId,
+      agent_kind: input.agentKind,
+      title: input.title,
+      text: text ?? "",
+      ...(input.mcpUrl ? { mcp_url: input.mcpUrl } : {}),
+      sent_at: input.now,
+    };
+  }
+  return {
+    task_id: input.taskId,
+    run_id: input.runId,
+    account_id: input.accountId,
+    agent_kind: input.agentKind,
+    title: input.title,
+    ...(text !== undefined ? { text } : {}),
+    ...(input.mcpUrl ? { mcp_url: input.mcpUrl } : {}),
+    sent_at: input.now,
+  };
+}
+
 export function buildEventDeliveryRequest(
   sub: Readonly<P.McpEventSubscriptionRecord>,
   input: BridgeEventDeliveryPayloadInput,
   secret?: string,
-): { headers: Record<string, string>; body: string } {
+  previousSecret?: string,
+): { eventId: string; headers: Record<string, string>; body: string } {
   const tsSec = Math.floor(input.now / 1000);
-  const webhookId = `msg_${randomUUID().replace(/-/g, "")}`;
-  const eventId = `evt_${randomUUID().replace(/-/g, "")}`;
+  const eventId = input.eventId ?? `evt_${randomUUID().replace(/-/g, "")}`;
   const isSep3415 = sub.protocol === "sep3415";
 
-  const body = isSep3415
-    ? JSON.stringify({
-        eventId,
-        name: input.eventType,
-        timestamp: new Date(input.now).toISOString(),
-        data: {
-          ...(input.messageId ? { message_id: input.messageId } : {}),
-          task_id: input.taskId,
-          run_id: input.runId,
-          account_id: input.accountId,
-          agent_kind: input.agentKind,
-          title: input.title,
-          ...(input.text ? { text: input.text } : {}),
-          ...(input.mcpUrl ? { mcp_url: input.mcpUrl } : {}),
-          sent_at: input.now,
-        },
-      })
-    : JSON.stringify({
-        event: input.eventType,
-        eventId,
-        ...(input.messageId ? { message_id: input.messageId } : {}),
-        task_id: input.taskId,
-        run_id: input.runId,
-        account_id: input.accountId,
-        agent_kind: input.agentKind,
-        title: input.title,
-        ...(input.text ? { text: input.text } : {}),
-        ...(input.mcpUrl ? { mcp_url: input.mcpUrl } : {}),
-        timestamp: input.now,
-      });
+  let body: string;
+  if (isSep3415) {
+    const serialize = (textOverride?: string) => JSON.stringify({
+      eventId,
+      name: input.eventType,
+      timestamp: new Date(input.now).toISOString(),
+      data: buildSep3415EventData(input, textOverride),
+      cursor: null,
+    });
+    body = serialize();
+    if (Buffer.byteLength(body, "utf8") > MAX_SEP3415_EVENT_BODY_BYTES && typeof input.text === "string") {
+      // Bound payload strictly under OpenAI's 256 KiB ceiling while preserving schema conformance.
+      let maxChars = Math.min(input.text.length, 64_000);
+      while (maxChars > 0) {
+        body = serialize(`${input.text.slice(0, maxChars)}…`);
+        if (Buffer.byteLength(body, "utf8") <= MAX_SEP3415_EVENT_BODY_BYTES) break;
+        maxChars = Math.floor(maxChars / 2);
+      }
+      if (Buffer.byteLength(body, "utf8") > MAX_SEP3415_EVENT_BODY_BYTES) body = serialize("");
+    }
+  } else {
+    body = JSON.stringify({
+      event: input.eventType,
+      eventId,
+      ...(input.messageId ? { message_id: input.messageId } : {}),
+      task_id: input.taskId,
+      run_id: input.runId,
+      account_id: input.accountId,
+      agent_kind: input.agentKind,
+      title: input.title,
+      ...(input.text ? { text: input.text } : {}),
+      ...(input.mcpUrl ? { mcp_url: input.mcpUrl } : {}),
+      timestamp: input.now,
+    });
+  }
 
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-    "webhook-id": webhookId,
-    "webhook-timestamp": String(tsSec),
-    "x-mcp-subscription-id": sub.id,
-    "x-kulo-bridge-event": input.eventType,
-    "x-kulo-bridge-timestamp": String(tsSec),
-  };
+  const webhookId = isSep3415 ? eventId : `msg_${randomUUID().replace(/-/g, "")}`;
+  const headers: Record<string, string> = isSep3415
+    ? {
+        "content-type": "application/json",
+        "webhook-id": webhookId,
+        "webhook-timestamp": String(tsSec),
+        "x-mcp-subscription-id": sub.id,
+      }
+    : {
+        "content-type": "application/json",
+        "webhook-id": webhookId,
+        "webhook-timestamp": String(tsSec),
+        "x-mcp-subscription-id": sub.id,
+        "x-kulo-bridge-event": input.eventType,
+        "x-kulo-bridge-timestamp": String(tsSec),
+      };
   if (secret) {
-    headers["webhook-signature"] = signStandardWebhook(secret, webhookId, tsSec, body);
+    const primarySig = signStandardWebhook(secret, webhookId, tsSec, body);
+    const rotatedSig = isSep3415 && previousSecret && previousSecret !== secret
+      ? signStandardWebhook(previousSecret, webhookId, tsSec, body)
+      : undefined;
+    headers["webhook-signature"] = rotatedSig ? `${primarySig} ${rotatedSig}` : primarySig;
     if (!isSep3415) {
       const legacySig = createHmac("sha256", secret).update(`${tsSec}.${body}`).digest("hex");
       headers["x-kulo-bridge-signature"] = `sha256=${legacySig}`;
     }
   }
-  return { headers, body };
+  return { eventId, headers, body };
+}
+
+const VERIFY_CACHE_TTL_MS = 15 * 60_000;
+const SECRET_ROTATION_WINDOW_MS = 5 * 60_000;
+const DELIVERY_RETRY_DELAYS_MS = [250, 1_000] as const;
+
+export class PersonalBridgeEventStateCache {
+  readonly #verifiedCallbacks = new Map<string, number>();
+  readonly #rotatedSecrets = new Map<string, { secret: string; expiresAt: number }>();
+
+  isCallbackVerified(accountId: string, callbackUrl: string, signingSecret: string | undefined, now: number): boolean {
+    const key = `${accountId}\0${callbackUrl}\0${sha256Hex(signingSecret ?? "")}`;
+    return (this.#verifiedCallbacks.get(key) ?? 0) > now;
+  }
+
+  markCallbackVerified(accountId: string, callbackUrl: string, signingSecret: string | undefined, now: number): void {
+    const key = `${accountId}\0${callbackUrl}\0${sha256Hex(signingSecret ?? "")}`;
+    if (this.#verifiedCallbacks.size >= 256) this.#verifiedCallbacks.clear();
+    this.#verifiedCallbacks.set(key, now + VERIFY_CACHE_TTL_MS);
+  }
+
+  recordRotatedSecret(subId: string, previousSecret: string, now: number): void {
+    this.#rotatedSecrets.set(subId, { secret: previousSecret, expiresAt: now + SECRET_ROTATION_WINDOW_MS });
+  }
+
+  getRotatedSecret(subId: string, now: number): string | undefined {
+    const entry = this.#rotatedSecrets.get(subId);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= now) {
+      this.#rotatedSecrets.delete(subId);
+      return undefined;
+    }
+    return entry.secret;
+  }
+
+  deleteSubscription(subId: string): void {
+    this.#rotatedSecrets.delete(subId);
+  }
+}
+
+export function findMatchingSubscriptionIdsForUnsubscribe(
+  subscriptions: Readonly<Record<string, P.McpEventSubscriptionRecord>>,
+  accountId: string,
+  parsed: ParsedEventUnsubscribeInput,
+): string[] {
+  const ids = new Set<string>();
+  if (parsed.subscriptionId) ids.add(parsed.subscriptionId);
+  if (parsed.protocol === "sep3415" && parsed.callbackUrl) {
+    if (parsed.eventName) {
+      ids.add(deriveDeterministicSubscriptionId(accountId, parsed.callbackUrl, parsed.eventName, parsed.arguments));
+    }
+    for (const sub of Object.values(subscriptions)) {
+      if (sub.accountId !== accountId || sub.callbackUrl !== parsed.callbackUrl) continue;
+      if (!parsed.eventName || parsed.eventName === "*" || sub.events.includes(parsed.eventName as P.McpBridgeEventType)) {
+        ids.add(sub.id);
+      }
+    }
+  }
+  return [...ids];
+}
+
+export async function deliverWebhookWithRetry(opts: {
+  sub: Readonly<P.McpEventSubscriptionRecord>;
+  input: BridgeEventDeliveryPayloadInput;
+  secret?: string;
+  previousSecret?: string;
+  now: () => number;
+  baseFetch?: typeof fetch;
+  allowPrivateNetwork?: boolean;
+  redact: (text: string) => string;
+}): Promise<{ ok: true } | { ok: false; gone: true } | { ok: false; gone: false; error: string }> {
+  const eventId = opts.input.eventId ?? `evt_${randomUUID().replace(/-/g, "")}`;
+  let lastMessage = "";
+  for (let attempt = 0; attempt <= DELIVERY_RETRY_DELAYS_MS.length; attempt += 1) {
+    const { headers, body } = buildEventDeliveryRequest(
+      opts.sub,
+      { ...opts.input, eventId, now: attempt === 0 ? opts.input.now : opts.now() },
+      opts.secret,
+      opts.previousSecret,
+    );
+    try {
+      const res = await hubFetch(opts.sub.callbackUrl, {
+        method: "POST",
+        headers,
+        body,
+        redirect: "error",
+        timeoutMs: 10_000,
+        baseFetch: opts.baseFetch,
+        policy: remoteUrlPolicy(opts.allowPrivateNetwork),
+        redact: opts.redact,
+      });
+      if (res.ok) return { ok: true };
+      lastMessage = `Webhook delivery returned HTTP ${res.status}`;
+      if (res.status === 410) return { ok: false, gone: true };
+      if (res.status === 413 || (res.status >= 400 && res.status < 500 && res.status !== 429)) break;
+    } catch (err) {
+      lastMessage = opts.redact(err instanceof Error ? err.message : String(err)).slice(0, 300);
+    }
+    const delayMs = DELIVERY_RETRY_DELAYS_MS[attempt];
+    if (delayMs !== undefined) await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return { ok: false, gone: false, error: lastMessage.slice(0, 300) };
 }
 
 export class PersonalBridgeInboxWaiter {

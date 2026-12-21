@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { KuloHttpError } from "../core/errors.js";
 
 export const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 
@@ -7,6 +8,44 @@ export const safeEqualHex = (a: string, b: string): boolean => {
   const bb = Buffer.from(b, "utf8");
   return ab.length === bb.length && timingSafeEqual(ab, bb);
 };
+
+export interface SignedArtifactTokenPayload {
+  v: 1;
+  a: string;
+  t: string;
+  r: string;
+  acc: string;
+  e: number;
+  o: 0 | 1;
+}
+
+export function encodeSignedArtifactToken(key: Buffer, payload: SignedArtifactTokenPayload): string {
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = createHmac("sha256", key).update(payloadB64).digest("base64url");
+  return `${payloadB64}.${sig}`;
+}
+
+export function decodeSignedArtifactToken(key: Buffer, token: string, now: number): SignedArtifactTokenPayload {
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new KuloHttpError(401, "bridge_artifact_invalid", "附件签名令牌无效。");
+  }
+  const [payloadB64, sigB64] = parts as [string, string];
+  const expected = createHmac("sha256", key).update(payloadB64).digest("base64url");
+  if (!safeEqualHex(sigB64, expected)) {
+    throw new KuloHttpError(401, "bridge_artifact_invalid", "附件签名校验失败。");
+  }
+  let parsed: Partial<SignedArtifactTokenPayload>;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+  } catch {
+    throw new KuloHttpError(401, "bridge_artifact_invalid", "附件签名载荷无效。");
+  }
+  if (parsed.v !== 1 || !parsed.a || !parsed.r || !parsed.acc || !parsed.e || parsed.e <= now) {
+    throw new KuloHttpError(410, "bridge_artifact_expired", "附件短时链接已过期。");
+  }
+  return parsed as SignedArtifactTokenPayload;
+}
 
 export function signStandardWebhook(secret: string, webhookId: string, timestampSec: number, body: string): string {
   const rawKey = secret.startsWith("whsec_")

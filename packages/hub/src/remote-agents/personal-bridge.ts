@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-durable";
@@ -12,17 +12,24 @@ import { cloneDurable } from "../ticket-card-view.js";
 import type { KuloUploadStore } from "../uploads.js";
 import {
   buildAccountWebhookRequest,
-  buildEventDeliveryRequest,
   buildMcpDiscoverResult,
   buildMcpInitializeResult,
+  deliverWebhookWithRetry,
+  deriveDeterministicSubscriptionId,
+  findMatchingSubscriptionIdsForUnsubscribe,
   McpJsonRpcError,
   parseAndVerifyProviderWebhook,
   parseEventSubscribeInput,
+  parseEventUnsubscribeInput,
   PERSONAL_BRIDGE_MCP_EVENTS_CATALOG,
+  PersonalBridgeEventStateCache,
   PersonalBridgeInboxWaiter,
   verifySep3415CallbackEndpoint,
+  type BridgeEventDeliveryPayloadInput,
 } from "./personal-bridge-events.js";
 import {
+  decodeSignedArtifactToken,
+  encodeSignedArtifactToken,
   PERSONAL_BRIDGE_CORE_MCP_TOOLS as MCP_TOOLS,
   safeEqualHex,
   sha256Hex,
@@ -133,12 +140,11 @@ export interface PersonalBridgeOptions {
   chatHooks?: PersonalBridgeMcpChatHooks;
 }
 
-
-
 export class PersonalBridgeManager {
   readonly #o: PersonalBridgeOptions;
   #ephemeralArtifactKey?: Buffer;
   #callbacks: PersonalBridgeCallbacks;
+  readonly #eventState = new PersonalBridgeEventStateCache();
   readonly inboxWaiter = new PersonalBridgeInboxWaiter();
 
   constructor(options: PersonalBridgeOptions) {
@@ -353,36 +359,16 @@ export class PersonalBridgeManager {
   }): Promise<{ url: string; expiresAt: number }> {
     const key = await this.#artifactSigningKey();
     const expiresAt = this.#now() + Math.max(60_000, Math.min(input.ttlMs ?? DEFAULT_ARTIFACT_TTL_MS, 60 * 60_000));
-    const payload = Buffer.from(JSON.stringify({
+    const token = encodeSignedArtifactToken(key, {
       v: 1, a: input.assetId, t: input.taskId, r: input.runId, acc: input.accountId,
       e: expiresAt, o: input.viaOfficialRelay ? 1 : 0,
-    }), "utf8").toString("base64url");
-    const sig = createHmac("sha256", key).update(payload).digest("base64url");
-    const status = this.#o.getIngressStatus?.();
-    const base = status?.publicArtifactsBaseUrl?.replace(/\/+$/, "") || `${P.PERSONAL_BRIDGE_BASE_PATH}/artifacts`;
-    return { url: `${base}/${payload}.${sig}`, expiresAt };
+    });
+    const base = this.#o.getIngressStatus?.()?.publicArtifactsBaseUrl?.replace(/\/+$/, "") || `${P.PERSONAL_BRIDGE_BASE_PATH}/artifacts`;
+    return { url: `${base}/${token}`, expiresAt };
   }
 
   async resolveSignedArtifact(token: string, ctx: Context = BG): Promise<{ bytes: Buffer; mimeType: string; name: string }> {
-    const parts = token.split(".");
-    if (parts.length !== 2 || !parts[0] || !parts[1]) {
-      throw new KuloHttpError(401, "bridge_artifact_invalid", "附件签名令牌无效。");
-    }
-    const [payloadB64, sigB64] = parts as [string, string];
-    const key = await this.#artifactSigningKey();
-    const expected = createHmac("sha256", key).update(payloadB64).digest("base64url");
-    if (!safeEqualHex(sigB64, expected)) {
-      throw new KuloHttpError(401, "bridge_artifact_invalid", "附件签名校验失败。");
-    }
-    let parsed: { v?: number; a?: string; t?: string; r?: string; acc?: string; e?: number; o?: number };
-    try {
-      parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
-    } catch {
-      throw new KuloHttpError(401, "bridge_artifact_invalid", "附件签名载荷无效。");
-    }
-    if (parsed.v !== 1 || !parsed.a || !parsed.r || !parsed.e || parsed.e <= this.#now()) {
-      throw new KuloHttpError(410, "bridge_artifact_expired", "附件短时链接已过期。");
-    }
+    const parsed = decodeSignedArtifactToken(await this.#artifactSigningKey(), token, this.#now());
     const doc = await this.#o.harness.snapshot(PersonalBridgeDoc, ctx);
     const task = doc?.tasks?.[parsed.r];
     if (!task || task.accountId !== parsed.acc || task.status === "cancelled") {
@@ -573,33 +559,34 @@ export class PersonalBridgeManager {
 
   async #deliverMcpEvent(
     sub: P.McpEventSubscriptionRecord,
-    input: Parameters<typeof buildEventDeliveryRequest>[1],
+    input: BridgeEventDeliveryPayloadInput,
     ctx: Context,
   ): Promise<void> {
     const secret = sub.signingSecretRef && this.#o.vault
       ? (await this.#o.vault.get(sub.signingSecretRef))?.secret
       : undefined;
-    const { headers, body } = buildEventDeliveryRequest(sub, input, secret);
-    try {
-      const res = await hubFetch(sub.callbackUrl, {
-        method: "POST",
-        headers,
-        body,
-        timeoutMs: 10_000,
-        baseFetch: this.#o.baseFetch,
-        policy: remoteUrlPolicy(this.#o.allowPrivateNetwork),
-        redact: this.#o.redact,
-      });
-      if (!res.ok) throw new Error(`Webhook delivery returned HTTP ${res.status}`);
+    const previousSecret = this.#eventState.getRotatedSecret(sub.id, this.#now());
+    const outcome = await deliverWebhookWithRetry({
+      sub,
+      input,
+      secret,
+      previousSecret,
+      now: () => this.#now(),
+      baseFetch: this.#o.baseFetch,
+      allowPrivateNetwork: this.#o.allowPrivateNetwork,
+      redact: this.#o.redact,
+    });
+    if (outcome.ok) {
       await this.#o.harness.commit(async (tx) => {
         const s = (await tx.doc(PersonalBridgeDoc)).subscriptions[sub.id];
         if (s) { s.lastDeliveredAt = this.#now(); delete s.lastError; }
       }, ctx);
-    } catch (err) {
-      const message = this.#o.redact(err instanceof Error ? err.message : String(err)).slice(0, 300);
+    } else if (outcome.gone) {
+      await this.#removeSubscriptions(sub.accountId, [sub.id], ctx);
+    } else {
       await this.#o.harness.commit(async (tx) => {
         const s = (await tx.doc(PersonalBridgeDoc)).subscriptions[sub.id];
-        if (s) s.lastError = message;
+        if (s) s.lastError = outcome.error;
       }, ctx);
     }
   }
@@ -639,7 +626,7 @@ export class PersonalBridgeManager {
       if (body.method === "events/subscribe") return ok(await this.#mcpSubscribe(account, params, ctx));
       if (body.method === "events/unsubscribe") return ok(await this.#mcpUnsubscribe(account, params, ctx));
       if (body.method === "events/list") {
-        return ok({ resultType: "complete", events: PERSONAL_BRIDGE_MCP_EVENTS_CATALOG });
+        return ok({ events: PERSONAL_BRIDGE_MCP_EVENTS_CATALOG });
       }
       if (body.method === "tools/call") {
         const toolName = typeof params.name === "string" ? params.name : "";
@@ -665,10 +652,15 @@ export class PersonalBridgeManager {
     const now = this.#now();
     const parsed = parseEventSubscribeInput(params, now, this.#o.allowPrivateNetwork);
     const snap = await this.#o.harness.snapshot(PersonalBridgeDoc, ctx);
-    const existingSub = parsed.subscriptionId ? snap?.subscriptions?.[parsed.subscriptionId] : undefined;
+    const deterministicId = parsed.protocol === "sep3415"
+      ? deriveDeterministicSubscriptionId(account.accountId, parsed.callbackUrl, parsed.eventName, parsed.arguments)
+      : undefined;
+    const lookupId = parsed.subscriptionId ?? deterministicId;
+    const existingSub = lookupId ? snap?.subscriptions?.[lookupId] : undefined;
     const renewing = existingSub && existingSub.accountId === account.accountId ? existingSub : undefined;
-    const subId = renewing?.id ?? `sub_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    if (parsed.protocol === "sep3415") {
+    const subId = renewing?.id ?? deterministicId ?? `sub_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+
+    if (parsed.protocol === "sep3415" && !this.#eventState.isCallbackVerified(account.accountId, parsed.callbackUrl, parsed.signingSecret, now)) {
       await verifySep3415CallbackEndpoint({
         callbackUrl: parsed.callbackUrl,
         subscriptionId: subId,
@@ -678,9 +670,15 @@ export class PersonalBridgeManager {
         allowPrivateNetwork: this.#o.allowPrivateNetwork,
         redact: this.#o.redact,
       });
+      this.#eventState.markCallbackVerified(account.accountId, parsed.callbackUrl, parsed.signingSecret, now);
     }
+
     let signingSecretRef: string | undefined = renewing?.signingSecretRef;
     if (parsed.signingSecret && this.#o.vault) {
+      if (signingSecretRef) {
+        const prev = (await this.#o.vault.get(signingSecretRef).catch(() => undefined))?.secret;
+        if (prev && prev !== parsed.signingSecret) this.#eventState.recordRotatedSecret(subId, prev, now);
+      }
       signingSecretRef = `${REMOTE_BRIDGE_VAULT_PREFIX}sub:${subId}`;
       this.#o.rememberSecrets?.([parsed.signingSecret]);
       await this.#o.vault.set(signingSecretRef, { secret: parsed.signingSecret });
@@ -702,31 +700,48 @@ export class PersonalBridgeManager {
       doc.subscriptions[subId] = cloneDurable(record);
     }, ctx);
     this.#o.chatHooks?.onSubscriptionsChanged?.(account.accountId);
-    return compact({
-      resultType: "complete",
+    if (parsed.protocol === "sep3415") {
+      return {
+        id: subId,
+        refreshBefore: parsed.expiresAt !== undefined ? new Date(parsed.expiresAt).toISOString() : null,
+        cursor: null,
+        truncated: false,
+      };
+    }
+    return {
       id: subId,
-      subscriptionId: subId,
       subscription_id: subId,
-      ...(parsed.expiresAt ? { refreshBefore: new Date(parsed.expiresAt).toISOString() } : {}),
       events: record.events,
       active: true,
-    });
+    };
+  }
+
+  async #removeSubscriptions(accountId: string, subIds: readonly string[], ctx: Context): Promise<void> {
+    if (!subIds.length) return;
+    const removedSecretRefs: string[] = [];
+    await this.#o.harness.commit(async (tx) => {
+      const doc = await tx.doc(PersonalBridgeDoc);
+      for (const id of subIds) {
+        const cur = doc.subscriptions[id];
+        if (!cur || cur.accountId !== accountId) continue;
+        if (cur.signingSecretRef) removedSecretRefs.push(cur.signingSecretRef);
+        delete doc.subscriptions[id];
+        this.#eventState.deleteSubscription(id);
+      }
+    }, ctx);
+    if (this.#o.vault) {
+      for (const ref of removedSecretRefs) await this.#o.vault.delete(ref).catch(() => undefined);
+    }
+    this.#o.chatHooks?.onSubscriptionsChanged?.(accountId);
   }
 
   async #mcpUnsubscribe(account: StoredBridgeAccount, params: Record<string, unknown>, ctx: Context) {
-    const subId = typeof params.subscriptionId === "string" ? params.subscriptionId.trim()
-      : typeof params.subscription_id === "string" ? params.subscription_id.trim()
-        : typeof params.id === "string" ? params.id.trim() : "";
-    let removedSecretRef: string | undefined;
-    await this.#o.harness.commit(async (tx) => {
-      const doc = await tx.doc(PersonalBridgeDoc);
-      const cur = doc.subscriptions[subId];
-      if (!cur || cur.accountId !== account.accountId) return;
-      removedSecretRef = cur.signingSecretRef;
-      delete doc.subscriptions[subId];
-    }, ctx);
-    if (removedSecretRef && this.#o.vault) await this.#o.vault.delete(removedSecretRef).catch(() => undefined);
-    this.#o.chatHooks?.onSubscriptionsChanged?.(account.accountId);
+    const parsed = parseEventUnsubscribeInput(params);
+    const snap = await this.#o.harness.snapshot(PersonalBridgeDoc, ctx);
+    const idsToRemove = findMatchingSubscriptionIdsForUnsubscribe(snap?.subscriptions ?? {}, account.accountId, parsed);
+    await this.#removeSubscriptions(account.accountId, idsToRemove, ctx);
+    if (parsed.protocol === "sep3415") return {};
+    const subId = parsed.subscriptionId ?? "";
     return { ok: true, id: subId, subscriptionId: subId, subscription_id: subId };
   }
 
