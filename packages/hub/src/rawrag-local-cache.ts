@@ -148,28 +148,58 @@ async function downloadSource(
     cancelSignal: AbortSignal;
     customFetch?: typeof globalThis.fetch;
     onProgress: (doneBytes: number) => void;
+    headerTimeoutMs?: number;
+    stallTimeoutMs?: number;
   },
 ): Promise<void> {
-  const overallSig = AbortSignal.any([opts.lifeSignal, opts.cancelSignal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]);
+  const totalTimeoutSig = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+  const overallSig = AbortSignal.any([opts.lifeSignal, opts.cancelSignal, totalTimeoutSig]);
+  const headerTimeoutMs = Math.max(10, opts.headerTimeoutMs ?? HEADER_TIMEOUT_MS);
+  const stallTimeoutMs = Math.max(10, opts.stallTimeoutMs ?? STALL_TIMEOUT_MS);
   let url = new URL(source.url);
   let res: Response | undefined;
+  let activeAttemptCtrl: AbortController | undefined;
   for (let hop = 0; hop <= 6; hop++) {
     if (url.protocol !== "https:" || !isAllowedModelDownloadHost(url.hostname) || url.username || url.password) {
       failLocal("rawrag_download_origin", "本机模型下载来源不在安全白名单内。");
     }
-    const headerSig = AbortSignal.any([overallSig, AbortSignal.timeout(HEADER_TIMEOUT_MS)]);
-    res = opts.customFetch
-      ? await opts.customFetch(url, { signal: headerSig, redirect: "manual" })
-      : await hubFetch(url, { signal: headerSig, redirect: "manual", timeoutMs: 0 });
-    if (![301, 302, 303, 307, 308].includes(res.status)) break;
+    const attemptCtrl = new AbortController();
+    const reqSig = AbortSignal.any([overallSig, attemptCtrl.signal]);
+    const headerTimer = setTimeout(() => {
+      attemptCtrl.abort(new LocalRawRagError("rawrag_download_header_timeout", "模型下载响应超时，正在切换镜像。"));
+    }, headerTimeoutMs);
+    headerTimer.unref?.();
+    try {
+      res = opts.customFetch
+        ? await opts.customFetch(url, { signal: reqSig, redirect: "manual" })
+        : await hubFetch(url, { signal: reqSig, redirect: "manual", timeoutMs: 0 });
+    } catch (err) {
+      if (attemptCtrl.signal.aborted && attemptCtrl.signal.reason instanceof LocalRawRagError) {
+        throw attemptCtrl.signal.reason;
+      }
+      if (totalTimeoutSig.aborted && !opts.cancelSignal.aborted && !opts.lifeSignal.aborted) {
+        failLocal("rawrag_download_timeout", "本机模型下载总耗时超出限制，请重试。");
+      }
+      throw err;
+    } finally {
+      clearTimeout(headerTimer);
+    }
+    if (![301, 302, 303, 307, 308].includes(res.status)) {
+      activeAttemptCtrl = attemptCtrl;
+      break;
+    }
     const loc = res.headers.get("location");
     await res.body?.cancel().catch(() => {});
     if (!loc || hop === 6) failLocal("rawrag_download_redirect", "本机模型下载跳转失败。");
     url = new URL(loc, url);
   }
   if (!res?.ok || !res.body) {
+    const status = res?.status;
     await res?.body?.cancel().catch(() => {});
-    failLocal("rawrag_download_failed", "本机模型下载失败，请检查网络或代理设置后重试。");
+    failLocal(
+      "rawrag_download_failed",
+      status ? `本机模型下载失败（HTTP ${status}），请检查网络或代理设置后重试。` : "本机模型下载失败，请检查网络或代理设置后重试。",
+    );
   }
   const decl = res.headers.get("content-length");
   if (decl && Number(decl) !== source.bytes) {
@@ -186,10 +216,11 @@ async function downloadSource(
       const readRes = await Promise.race([
         reader.read(),
         new Promise<never>((_, reject) => {
-          stallTimer = setTimeout(
-            () => reject(new LocalRawRagError("rawrag_download_stalled", "模型下载连接超时，正在切换镜像。")),
-            STALL_TIMEOUT_MS,
-          );
+          stallTimer = setTimeout(() => {
+            const stallErr = new LocalRawRagError("rawrag_download_stalled", "模型下载连接超时，正在切换镜像。");
+            activeAttemptCtrl?.abort(stallErr);
+            reject(stallErr);
+          }, stallTimeoutMs);
           stallTimer.unref?.();
         }),
       ]).finally(() => { if (stallTimer) clearTimeout(stallTimer); });
@@ -207,6 +238,14 @@ async function downloadSource(
     if (written !== source.bytes || hash.digest("hex") !== source.sha256) {
       failLocal("rawrag_model_checksum", "本机模型 SHA-256 校验失败，请重试。");
     }
+  } catch (err) {
+    if (activeAttemptCtrl?.signal.aborted && activeAttemptCtrl.signal.reason instanceof LocalRawRagError) {
+      throw activeAttemptCtrl.signal.reason;
+    }
+    if (totalTimeoutSig.aborted && !opts.cancelSignal.aborted && !opts.lifeSignal.aborted) {
+      failLocal("rawrag_download_timeout", "本机模型下载总耗时超出限制，请重试。");
+    }
+    throw err;
   } finally {
     await reader.cancel().catch(() => {});
     await out.close().catch(() => {});
@@ -221,9 +260,11 @@ export async function downloadPresetToDir(opts: {
   lifeSignal: AbortSignal;
   cancelSignal: AbortSignal;
   customFetch?: typeof globalThis.fetch;
+  headerTimeoutMs?: number;
+  stallTimeoutMs?: number;
   onProgress: (progress: number, downloadedBytes: number, totalBytes: number) => void;
 }): Promise<void> {
-  const { cacheRoot, spec, targetDir, activePrepDirs, lifeSignal, cancelSignal, customFetch, onProgress } = opts;
+  const { cacheRoot, spec, targetDir, activePrepDirs, lifeSignal, cancelSignal, customFetch, headerTimeoutMs, stallTimeoutMs, onProgress } = opts;
   const tmpDir = await fs.mkdtemp(path.join(cacheRoot, `.prepare-${spec.id}-`));
   activePrepDirs.add(tmpDir);
   try {
@@ -234,13 +275,18 @@ export async function downloadPresetToDir(opts: {
       lifeSignal.throwIfAborted();
       const dest = path.join(tmpDir, spec.localName);
       await fs.rm(dest, { force: true }).catch(() => {});
+      let lastWritten = 0;
+      const startedAt = Date.now();
       try {
         let lastEmit = 0;
         await downloadSource(source, dest, {
           lifeSignal,
           cancelSignal,
           customFetch,
+          headerTimeoutMs,
+          stallTimeoutMs,
           onProgress: (doneBytes) => {
+            lastWritten = doneBytes;
             const now = Date.now();
             const pct = Math.min(99, Math.floor((doneBytes / source.bytes) * 99));
             if (now - lastEmit >= 180 || doneBytes === source.bytes) {
@@ -249,11 +295,19 @@ export async function downloadPresetToDir(opts: {
             }
           },
         });
+        if (!customFetch) {
+          console.log(`[KuloRawRAG] Downloaded preset=${spec.id} mirror=${source.mirror} bytes=${source.bytes} elapsedMs=${Date.now() - startedAt}`);
+        }
         downloaded = true;
         break;
       } catch (err) {
         if (cancelSignal.aborted || lifeSignal.aborted) throw err;
         lastErr = err;
+        if (!customFetch) {
+          const code = err instanceof LocalRawRagError ? err.code : (err instanceof Error ? err.name : "error");
+          const detail = err instanceof Error ? err.message : String(err);
+          console.error(`[KuloRawRAG] Download failed (preset=${spec.id}, mirror=${source.mirror}, bytes=${lastWritten}/${source.bytes}, elapsedMs=${Date.now() - startedAt}, code=${code}): ${detail}`);
+        }
         if (
           customFetch
           && err instanceof LocalRawRagError
@@ -264,6 +318,12 @@ export async function downloadPresetToDir(opts: {
       }
     }
     if (!downloaded) {
+      if (
+        lastErr instanceof LocalRawRagError
+        && (lastErr.code === "rawrag_download_stalled" || lastErr.code === "rawrag_download_header_timeout")
+      ) {
+        failLocal(lastErr.code, "本机模型下载超时，请检查网络或代理设置后重试。");
+      }
       throw lastErr instanceof Error
         ? lastErr
         : new LocalRawRagError("rawrag_download_failed", "本机模型下载失败，请检查网络或代理设置后重试。");

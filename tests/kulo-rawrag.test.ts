@@ -7,9 +7,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import * as P from "@kulo/protocol";
 import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
 import { embedWithProvider, rerankWithProvider, RawRagClientError } from "../packages/hub/src/rawrag-client.js";
+import { downloadPresetToDir } from "../packages/hub/src/rawrag-local-cache.js";
 import {
   DEFAULT_LOCAL_EMBEDDING_PRESET, DEFAULT_LOCAL_RERANK_PRESET,
   isAllowedModelDownloadHost, LOCAL_EMBEDDING_PRESETS, LocalRawRagRuntime,
+  type LocalRawRagPresetSpec,
 } from "../packages/hub/src/rawrag-local-runtime.js";
 import { createHubFixture, sendAndWait, textTurn, waitForTopicSettled } from "./helpers/hub-harness.js";
 
@@ -217,6 +219,126 @@ describe("RawRAG protocol, model discovery, and adapters", () => {
     expect(await rt2.deletePreset(embSpec.id)).toEqual({ deleted: true, isLegacy: false });
     expect(fs.existsSync(presetDir)).toBe(false);
     expect((await rt2.getStatus("embedding", embSpec.id)).state).toBe("unprepared");
+  });
+
+  it("does not abort large streaming model downloads after header timeout elapses, while still failing over on stalled headers", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-rawrag-dl-"));
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const payload = Buffer.from("qwen3-gguf-stream-body-0123456789abcdef");
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const spec: LocalRawRagPresetSpec = {
+      id: "local-test-stream",
+      role: "embedding",
+      tier: "high",
+      label: "Test Stream",
+      sizeMb: 1,
+      bytes: payload.byteLength,
+      dim: 1024,
+      ctxSize: 2048,
+      ubatchSize: 2048,
+      pooling: "last",
+      mode: "qwen3-embed",
+      localName: "test.gguf",
+      sources: [
+        {
+          mirror: "modelscope",
+          url: "https://modelscope.cn/models/Qwen/test/resolve/master/test.gguf",
+          bytes: payload.byteLength,
+          sha256,
+        },
+        {
+          mirror: "huggingface",
+          url: "https://huggingface.co/Qwen/test/resolve/main/test.gguf",
+          bytes: payload.byteLength,
+          sha256,
+        },
+      ],
+    };
+
+    const makeSlowStreamResponse = (signal?: AbortSignal | null) => {
+      const chunks = [payload.subarray(0, 12), payload.subarray(12, 24), payload.subarray(24)];
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const onAbort = () => controller.error(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+          signal?.addEventListener("abort", onAbort, { once: true });
+          try {
+            for (const chunk of chunks) {
+              await new Promise((r) => setTimeout(r, 45));
+              if (signal?.aborted) return;
+              controller.enqueue(chunk);
+            }
+            controller.close();
+          } finally {
+            signal?.removeEventListener("abort", onAbort);
+          }
+        },
+      });
+      return new Response(body, { status: 200, headers: { "content-length": String(payload.byteLength) } });
+    };
+
+    // 1) Body takes ~135ms (> headerTimeoutMs=40ms): must complete cleanly without aborting the stream
+    const targetSlow = path.join(tmp, "slow-ok");
+    const progressEvents: number[] = [];
+    await downloadPresetToDir({
+      cacheRoot: tmp,
+      spec,
+      targetDir: targetSlow,
+      activePrepDirs: new Set(),
+      lifeSignal: new AbortController().signal,
+      cancelSignal: new AbortController().signal,
+      headerTimeoutMs: 40,
+      stallTimeoutMs: 500,
+      customFetch: async (_url, init) => makeSlowStreamResponse(init?.signal),
+      onProgress: (_pct, done) => progressEvents.push(done),
+    });
+    expect(fs.readFileSync(path.join(targetSlow, "test.gguf"))).toEqual(payload);
+    expect(progressEvents.at(-1)).toBe(payload.byteLength);
+
+    // 2) First mirror stalls on headers (> headerTimeoutMs=40ms): must abort and fail over to second mirror
+    const targetFailover = path.join(tmp, "failover-ok");
+    const visited: string[] = [];
+    await downloadPresetToDir({
+      cacheRoot: tmp,
+      spec,
+      targetDir: targetFailover,
+      activePrepDirs: new Set(),
+      lifeSignal: new AbortController().signal,
+      cancelSignal: new AbortController().signal,
+      headerTimeoutMs: 40,
+      stallTimeoutMs: 500,
+      customFetch: async (input, init) => {
+        const href = String(input);
+        visited.push(new URL(href).hostname);
+        if (visited.length === 1) {
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+          });
+        }
+        return makeSlowStreamResponse(init?.signal);
+      },
+      onProgress: () => {},
+    });
+    expect(visited).toEqual(["modelscope.cn", "huggingface.co"]);
+    expect(fs.readFileSync(path.join(targetFailover, "test.gguf"))).toEqual(payload);
+
+    // 3) All mirrors stall on headers: rejects with clean terminal timeout error (not "正在切换镜像")
+    await expect(downloadPresetToDir({
+      cacheRoot: tmp,
+      spec,
+      targetDir: path.join(tmp, "all-timeout"),
+      activePrepDirs: new Set(),
+      lifeSignal: new AbortController().signal,
+      cancelSignal: new AbortController().signal,
+      headerTimeoutMs: 30,
+      stallTimeoutMs: 500,
+      customFetch: async (_input, init) => await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+      }),
+      onProgress: () => {},
+    })).rejects.toMatchObject({
+      code: "rawrag_download_header_timeout",
+      message: expect.not.stringContaining("正在切换镜像"),
+    });
   });
 
   it("applies Qwen3-Embedding query instruction prefix for external provider endpoints", async () => {

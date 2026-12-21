@@ -76,6 +76,8 @@ export interface LocalRawRagRuntimeOptions {
   serverCommand?: readonly string[];
   localFetch?: typeof globalThis.fetch;
   idleTtlMs?: number;
+  downloadHeaderTimeoutMs?: number;
+  downloadStallTimeoutMs?: number;
 }
 
 type RpcPriority = "interactive" | "background";
@@ -344,6 +346,8 @@ export class LocalRawRagRuntime {
         lifeSignal: this.#life.signal,
         cancelSignal,
         customFetch: this.#opts.fetch,
+        headerTimeoutMs: this.#opts.downloadHeaderTimeoutMs,
+        stallTimeoutMs: this.#opts.downloadStallTimeoutMs,
         onProgress: (progress, downloadedBytes, totalBytes) => {
           this.#setStatus(spec.id, { state: "preparing", progress, downloadedBytes, totalBytes });
         },
