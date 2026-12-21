@@ -63,7 +63,9 @@ function tcErr(msg: string): never {
 function srcErr(msg: string): never {
   err("customization_source_invalid", msg);
 }
-const genNative = (rel: string) => /^packages\/hub\/native\/kulo-connector-[^/]+(?:\/|$)/.test(rel);
+const genNative = (rel: string) =>
+  /^packages\/hub\/native\/kulo-connector-[^/]+(?:\/|$)/.test(rel)
+  || (/^packages\/hub\/native\/llama-[^/]+(?:\/|$)/.test(rel) && rel !== "packages/hub/native/llama-manifest.json");
 const isExcluded = (name: string, rel: string, prefix: string, extraExt: boolean, isDir = false) =>
   EXCLUDED.has(name) || (name.startsWith(".") && (isDir || !isBenignProjectDotfile(name)))
   || (extraExt ? /\.(?:pem|key|p12|pfx|log|dmg|tsbuildinfo|sqlite(?:-shm|-wal)?)$/i : /\.(?:pem|key|p12|pfx)$/i).test(name)

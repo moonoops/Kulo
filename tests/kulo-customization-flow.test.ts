@@ -458,10 +458,14 @@ describe("bounded source archives & trusted feed transport", () => {
     const f = await flowFx();
     const natDir = j(f.source.directory, "packages/hub/native");
     writeFile(j(natDir, "kulo-vault-keychain.c"), "/* retained */");
+    writeFile(j(natDir, "llama-manifest.json"), '{"formatVersion":1}\n');
     const before = await srcId(f.source.directory);
     const binPath = j(natDir, "kulo-connector-darwin-arm64");
     writeFile(binPath, "");
     fs.truncateSync(binPath, 17 * 1024 * 1024);
+    const llamaBinPath = j(natDir, "llama-darwin-arm64/llama-server");
+    writeFile(llamaBinPath, "");
+    fs.truncateSync(llamaBinPath, 17 * 1024 * 1024);
     writeTree(f.source.directory, { "integrations/example/.venv/private": "x", "integrations/example/.env": "x",
       "docs/internal-plan.md": "# Internal\n", "AGENTS.md": "# Local\n" });
     eq(await srcId(f.source.directory), before);
@@ -470,19 +474,21 @@ describe("bounded source archives & trusted feed transport", () => {
     const meta = await makeArchive(f.source.directory, arch, { version: "0.1.0" });
     const raw = P(gunzipSync(fs.readFileSync(arch)).toString("utf8"));
     const paths: string[] = raw.files.map((e: { path: string }) => e.path);
-    no(paths.some((p) => p.includes("kulo-connector-") || p === "AGENTS.md" || p.startsWith("docs/")));
+    no(paths.some((p) => p.includes("kulo-connector-") || p.includes("llama-darwin-arm64") || p === "AGENTS.md" || p.startsWith("docs/")));
     ok(paths.some((p) => p.endsWith("kulo-vault-keychain.c")));
+    ok(paths.some((p) => p.endsWith("packages/hub/native/llama-manifest.json")));
 
     const [work, unp] = [j(f.root, "work"), j(f.root, "work/unpacked")];
     fs.mkdirSync(work);
     eq((await prepSrc({ version: meta.version, archivePath: arch, archiveHash: meta.archiveHash, treeHash: meta.treeHash,
       commit: meta.commit }, unp, work)).sourceTreeHash, meta.treeHash);
-    for (const rel of ["packages/hub/native/kulo-connector-darwin-arm64", "integrations/example/.venv",
-      "integrations/example/.env", ".git"]) no(ex(j(unp, rel)));
+    for (const rel of ["packages/hub/native/kulo-connector-darwin-arm64", "packages/hub/native/llama-darwin-arm64",
+      "integrations/example/.venv", "integrations/example/.env", ".git"]) no(ex(j(unp, rel)));
     await prepSrc(f.source, j(work, "co"), work, undefined, commitAll(f.source.directory, "bin"));
     no(ex(j(work, "co/packages/hub/native/kulo-connector-darwin-arm64")));
+    no(ex(j(work, "co/packages/hub/native/llama-darwin-arm64")));
 
-    for (const bad of ["packages/hub/native/kulo-connector-darwin-arm64", "../outside"]) {
+    for (const bad of ["packages/hub/native/kulo-connector-darwin-arm64", "packages/hub/native/llama-darwin-arm64/llama-server", "../outside"]) {
       raw.files[0].path = bad;
       const forged = gzipSync(S(raw));
       fs.writeFileSync(arch, forged);
