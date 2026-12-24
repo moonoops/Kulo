@@ -3,101 +3,161 @@
  * for work verification and delivery settlement (`#110` / `#115` / `#119` Rows 5 & 7).
  */
 
-const PURE_NEGATED_FAILURE_RE =
-  /\b(?:no|without)\s+(?:any\s+)?(?:(?:test|build|check|known|blocking)\s+)?(?:failures?|failed\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\b|\b(?<!non[- ]?|not[ \t]+)(?:failure|fail|error)[ \t]+(?:rates?|ratios?)[ \t]*[:=]?[ \t]*(?<![0-9.])0(?:\.0+)?[ \t]*%|\bexit[ \t]+(?:code|status)[ \t]*[:=]?[ \t]*(?<![0-9.])0(?![0-9.])|(?:无|零|没有|没|未发现|未见|不存在|不含)[ \t]*(?:任何)?[ \t]*(?:测试|单测|用例|断言|检查|构建|遗留|明显|其他)?[ \t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)|(?<!非|不是|并非)(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)[ \t]*[:：=]?[ \t]*(?<![0-9.])0(?:\.0+)?[ \t]*%|退出(?:码|代码|状态|状态码|值)[ \t]*[:：=]?[ \t]*(?<![0-9.])0(?![0-9.])/giu;
+const ZERO_LITERAL_SRC = "(?<![0-9.A-Za-z_-])(?:0(?:\\.0+)?|0x0+)(?![0-9.A-Za-z_%])";
+
+const PURE_NEGATED_FAILURE_RE = new RegExp(
+  [
+    "\\b(?:no|without)\\s+(?:any\\s+)?(?:(?:test|build|check|known|blocking)\\s+)?(?:failures?|failed\\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\\b",
+    `\\bexit[ \\t]+(?:code|status)[ \\t]*[:=]?[ \\t]*${ZERO_LITERAL_SRC}`,
+    "(?:无|零|没有|没|未发现|未见|不存在|不含)[ \\t]*(?:任何)?[ \\t]*(?:测试|单测|用例|断言|检查|构建|遗留|明显|其他)?[ \\t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)",
+    `退出(?:码|代码|状态|状态码|值)[ \\t]*[:：=]?[ \\t]*${ZERO_LITERAL_SRC}`,
+  ].join("|"),
+  "giu",
+);
+
+const NONZERO_EXIT_CODE_RE =
+  /(?:\bexit[ \t]+(?:code|status)|退出(?:码|代码|状态|状态码|值))[ \t]*[:：=]?[ \t]*(?:0x[0-9a-f]*[1-9a-f][0-9a-f]*|0b[01]*1[01]*|0o[0-7]*[1-7][0-7]*|-[1-9]\d*|[1-9]\d*)(?![0-9.A-Za-z_%])/iu;
 
 const RATE_LABEL_SRC =
   "(?<!非|不是|并非|不含)(?:(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)|\\b(?<!non[- ]?|not[ \\t]+)(?:failure|fail|error)[ \\t]+(?:rates?|ratios?)\\b)";
 const RATE_LABEL_RE = new RegExp(RATE_LABEL_SRC, "iu");
 const PASS_RATE_LABEL_RE =
-  /(?<!未|不|非|没|零|不是|并非|不含)(?:通过|成功)(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)(?:pass(?:ing)?|success)[ \t]+(?:rates?|ratios?)\b/iu;
+  /(?<!未|不|非|没|零|不是|并非|不含)(?:通过(?:率|比|占比|比例)|(?:测试|单测|用例|构建|编译|验证|验收)[ \t]*成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)pass(?:ing)?[ \t]+(?:rates?|ratios?)\b|\b(?:test|build|check)[ \t]+success[ \t]+(?:rates?|ratios?)\b)/iu;
+const CONTEXT_SUCCESS_RATE_RE =
+  /(?<!未|不|非|没|零|不是|并非|不含)成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)success[ \t]+(?:rates?|ratios?)\b/iu;
 const TARGET_RATE_QUALIFIER_RE =
   /(?:目标|预期|期望|计划|要求|标准|阈值|上限|下限|最低|不低于|至少|\b(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)\b)/iu;
-const PRE_MARKER_SRC =
-  "(?:(?:修复|修改|优化|变更|调整|重构|升级|整改|改)前|旧版|原先|原本|\\bbefore(?:\\s+(?:the\\s+)?(?:fix|change|patch|update))?\\b)";
-const POST_MARKER_SRC =
-  "(?:(?:修复|修改|优化|变更|调整|重构|升级|整改|改)后|现(?:在|已|为)|当前|\\bafter(?:\\s+(?:the\\s+)?(?:fix|change|patch|update))?\\b|\\bnow\\b)";
-const PRE_MARKER_RE = new RegExp(PRE_MARKER_SRC, "iu");
-const PRE_POST_FAILURE_RATE_PAIR_RE = new RegExp(
-  `(?:${PRE_MARKER_SRC}[^，,。；;\\n]{0,24}?${RATE_LABEL_SRC}|${RATE_LABEL_SRC}[ \\t]*${PRE_MARKER_SRC})[^，,。；;\\n]{0,16}?%(?:[，,；;\\r\\n\\s]|->|→|=>|~|至|变为|降至)+(?<postPart>${POST_MARKER_SRC}[^0-9，,。；;\\n]{0,20})(?:(?<postNum>\\d+(?:\\.\\d+)?)[ \\t]*%|(?<postZero>归零|降为零|为零|为[ \\t]*0(?![0-9.])))`,
-  "giu",
-);
-const PRE_POST_PASS_RATE_PAIR_RE = new RegExp(
-  `(?:${PRE_MARKER_SRC}[^，,。；;\\n]{0,20}?(?:(?<!未|不|非|没|零)(?:通过|成功)(?:率|比|占比|比例)|\\bpass(?:ing)?[ \\t]+(?:rates?|ratios?)\\b))[^，,。；;\\n]{0,16}?%(?:[，,；;\\r\\n\\s]|->|→|=>|~|至|变为|升至|提升至)+(?<postPart>${POST_MARKER_SRC}[^0-9，,。；;\\n]{0,20})(?<postNum>\\d+(?:\\.\\d+)?)[ \\t]*%`,
-  "giu",
-);
-const STANDALONE_TEST_PASS_RATE_RE =
-  /(?:(?<!未|不|非|没|零|不是|并非|不含)通过(?:率|比|占比|比例)|(?:测试|单测|用例|构建|编译|验证|验收)[ \t]*成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)pass(?:ing)?[ \t]+(?:rates?|ratios?)\b|\b(?:test|build|check)[ \t]+success[ \t]+(?:rates?|ratios?)\b)[ \t]*(?<op>>=|≥|>|不低于|至少|[:：=])?[ \t]*(?<pct>\d+(?:\.\d+)?)[ \t]*%/giu;
+const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|\bactual(?:ly)?\b|\bmeasured\b)/iu;
+const PRE_MARKER_RE =
+  /(?:(?:修复|修改|优化|变更|调整|重构|升级|整改|改)前|旧版|原先|原本|\bbefore(?:\s+(?:the\s+)?(?:fix|change|patch|update))?\b)/iu;
+const POST_MARKER_RE =
+  /(?:(?:修复|修改|优化|变更|调整|重构|升级|整改|改)后|现(?:在|已|为)|当前|\bafter(?:\s+(?:the\s+)?(?:fix|change|patch|update))?\b|\bnow\b)/iu;
+const RATE_VALUE_TOKEN_RE =
+  /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零|为[ \t]*0(?![0-9.A-Za-z]))/giu;
+const CLAUSE_SPLIT_BEFORE_RE = /(?:[，,\r\n]|->|→|=>)/gu;
 
-const NONZERO_PCT_SRC = "(?<![0-9.])(?!0(?:\\.0+)?[ \\t]*%)(?:[1-9]\\d*(?:\\.\\d+)?|0\\.\\d*[1-9]\\d*)[ \\t]*%";
-const POSITIVE_FAILURE_RATE_RE = new RegExp(
-  `${RATE_LABEL_SRC}[ \\t]*[:：=]?[ \\t]*${NONZERO_PCT_SRC}|(?<![A-Za-z0-9_.-])${NONZERO_PCT_SRC}[ \\t]*${RATE_LABEL_SRC}`,
-  "iu",
-);
-
+/**
+ * Single-pass sentence-level linear rate classifier (`#158` Row 7a).
+ * Classifies every rate mention into `{ role: "historical" | "target" | "actual", polarity: "fail" | "pass" }`
+ * so mixed pre/post polarity switches (`修复前通过率：75%，修复后失败率：0%/100%`) and 3-part
+ * historical/target/actual sentences (`修复前失败率：25%，修复后（目标通过率）：100%，实际通过率：100%/0%`)
+ * are evaluated deterministically without pairwise regex blind spots.
+ */
 function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFailureRate: boolean } {
   let hasPositiveFailureRate = false;
-  const scrubbed = text
-    .replace(PRE_POST_FAILURE_RATE_PAIR_RE, (full, ...rest: unknown[]) => {
-      const groups = (rest[rest.length - 1] && typeof rest[rest.length - 1] === "object"
-        ? rest[rest.length - 1]
-        : {}) as { postPart?: string; postNum?: string; postZero?: string };
-      const postPart = groups.postPart ?? "";
-      const outerLabel = postPart.replace(/[（(\[【][^()（）\[\]【】]*[)）\]】]/gu, " ");
-      const hasOuterLabel = (RATE_LABEL_RE.test(outerLabel) || PASS_RATE_LABEL_RE.test(outerLabel)) && !TARGET_RATE_QUALIFIER_RE.test(outerLabel);
-      const labelSource = hasOuterLabel ? outerLabel : postPart;
-      if (TARGET_RATE_QUALIFIER_RE.test(labelSource)) return full;
-      const isExplicitFailureLabel = RATE_LABEL_RE.test(labelSource);
-      const isExplicitPassLabel = !isExplicitFailureLabel && PASS_RATE_LABEL_RE.test(labelSource);
-      if (groups.postZero) {
-        if (isExplicitPassLabel) { hasPositiveFailureRate = true; return full; }
-        return " zero_err_ok ";
-      }
-      const postVal = groups.postNum !== undefined ? Number(groups.postNum) : NaN;
-      if (!Number.isFinite(postVal)) return full;
-      if (isExplicitPassLabel) {
-        if (compareExactDecimals(groups.postNum!, "100") >= 0) return " zero_err_ok ";
-        hasPositiveFailureRate = true;
-        return full;
-      }
-      if (compareExactDecimals(groups.postNum!, "0") === 0) return " zero_err_ok ";
-      hasPositiveFailureRate = true;
-      return full;
-    })
-    .replace(PRE_POST_PASS_RATE_PAIR_RE, (full, ...rest: unknown[]) => {
-      const groups = (rest[rest.length - 1] && typeof rest[rest.length - 1] === "object"
-        ? rest[rest.length - 1]
-        : {}) as { postPart?: string; postNum?: string };
-      const postPart = groups.postPart ?? "";
-      if (TARGET_RATE_QUALIFIER_RE.test(postPart) || !groups.postNum) return full;
-      if (compareExactDecimals(groups.postNum, "100") >= 0) return " zero_err_ok ";
-      hasPositiveFailureRate = true;
-      return full;
-    });
-  const afterZeroRates = scrubbed.replace(PURE_NEGATED_FAILURE_RE, " zero_err_ok ");
-  if (POSITIVE_FAILURE_RATE_RE.test(afterZeroRates)) hasPositiveFailureRate = true;
-  if (!hasPositiveFailureRate) {
-    STANDALONE_TEST_PASS_RATE_RE.lastIndex = 0;
+  const parts = text.split(/([。！？!?；;]+)/u);
+  const outParts: string[] = [];
+
+  for (let pi = 0; pi < parts.length; pi++) {
+    const seg = parts[pi] ?? "";
+    if (pi % 2 === 1 || !seg) {
+      outParts.push(seg);
+      continue;
+    }
+    let lastPolarity: "fail" | "pass" | undefined;
+    let sawHistoricalBad = false;
+    let sawActualClean = false;
+    let prevTokenEnd = 0;
+    const scrubRanges: Array<[number, number]> = [];
+
+    RATE_VALUE_TOKEN_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = STANDALONE_TEST_PASS_RATE_RE.exec(afterZeroRates)) !== null) {
-      const op = m.groups?.op ?? "";
-      const pct = m.groups?.pct;
-      if (!pct || /^(?:>=|≥|>|不低于|至少)$/u.test(op)) continue;
-      const before = afterZeroRates.slice(0, m.index);
-      const segStart = Math.max(
-        before.lastIndexOf("，"), before.lastIndexOf(","), before.lastIndexOf("。"),
-        before.lastIndexOf("；"), before.lastIndexOf(";"), before.lastIndexOf("\n"),
-        before.lastIndexOf("（"), before.lastIndexOf("("),
-      );
-      const clausePrefix = before.slice(segStart + 1);
-      if (TARGET_RATE_QUALIFIER_RE.test(clausePrefix) || PRE_MARKER_RE.test(clausePrefix)) continue;
-      if (compareExactDecimals(pct, "100") < 0) {
-        hasPositiveFailureRate = true;
-        break;
+    while ((m = RATE_VALUE_TOKEN_RE.exec(seg)) !== null) {
+      const valStart = m.index;
+      const valEnd = valStart + m[0].length;
+      const pctStr = m.groups?.pct;
+      const isZeroWord = Boolean(m.groups?.zeroWord);
+      const between = seg.slice(prevTokenEnd, valStart);
+      let clauseOffsetInBetween = 0;
+      CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
+      let sepMatch: RegExpExecArray | null;
+      while ((sepMatch = CLAUSE_SPLIT_BEFORE_RE.exec(between)) !== null) {
+        clauseOffsetInBetween = sepMatch.index + sepMatch[0].length;
+      }
+      const clauseStart = prevTokenEnd + clauseOffsetInBetween;
+      const localPrefix = seg.slice(clauseStart, valStart);
+      const tailSlice = seg.slice(valEnd, valEnd + 24);
+      const tailStop = tailSlice.search(/[，,\r\n。！？!?；;()（）]/u);
+      const localSuffix = tailStop >= 0 ? tailSlice.slice(0, tailStop) : tailSlice;
+      prevTokenEnd = valEnd;
+
+      const outerPrefix = localPrefix.replace(/[（(\[【][^()（）\[\]【】]*[)）\]】]/gu, " ");
+      const detectLabel = (s: string, allowGenericSuccess: boolean): "fail" | "pass" | undefined => {
+        if (RATE_LABEL_RE.test(s)) return "fail";
+        if (PASS_RATE_LABEL_RE.test(s)) return "pass";
+        if (allowGenericSuccess && CONTEXT_SUCCESS_RATE_RE.test(s)) return "pass";
+        return undefined;
+      };
+      const allowGenSuccess = lastPolarity !== undefined || PRE_MARKER_RE.test(localPrefix) || POST_MARKER_RE.test(localPrefix);
+      const outerPol = detectLabel(outerPrefix, allowGenSuccess);
+      const hasNonTargetOuterLabel = outerPol !== undefined && !TARGET_RATE_QUALIFIER_RE.test(outerPrefix);
+      const prefixPol = hasNonTargetOuterLabel ? outerPol : (outerPol ?? detectLabel(localPrefix, allowGenSuccess));
+      const suffixPol = prefixPol === undefined && !isZeroWord ? detectLabel(localSuffix, false) : undefined;
+      const explicitPolarity = prefixPol ?? suffixPol;
+
+      const hasContextMarker =
+        PRE_MARKER_RE.test(localPrefix) || POST_MARKER_RE.test(localPrefix)
+        || ACTUAL_RATE_MARKER_RE.test(localPrefix) || TARGET_RATE_QUALIFIER_RE.test(localPrefix);
+      const polarity = explicitPolarity ?? (hasContextMarker ? lastPolarity : undefined);
+      if (!polarity) continue;
+      if (explicitPolarity) lastPolarity = explicitPolarity;
+
+      const roleText = hasNonTargetOuterLabel ? outerPrefix : localPrefix;
+      const cmpOp = /(>=|≥|>|不低于|至少)[ \t]*$/u.exec(localPrefix)?.[1];
+      let role: "historical" | "target" | "actual";
+      if (ACTUAL_RATE_MARKER_RE.test(roleText) && !TARGET_RATE_QUALIFIER_RE.test(roleText) && !cmpOp) {
+        role = "actual";
+      } else if (TARGET_RATE_QUALIFIER_RE.test(roleText) || Boolean(cmpOp)) {
+        role = "target";
+      } else if (PRE_MARKER_RE.test(roleText) && !POST_MARKER_RE.test(roleText)) {
+        role = "historical";
+      } else {
+        role = "actual";
+      }
+
+      const isBad = isZeroWord
+        ? polarity === "pass"
+        : polarity === "fail"
+          ? compareExactDecimals(pctStr!, "0") > 0
+          : compareExactDecimals(pctStr!, "100") < 0;
+
+      if (role === "actual") {
+        if (isBad) hasPositiveFailureRate = true;
+        else sawActualClean = true;
+      } else if (role === "historical" && isBad) {
+        sawHistoricalBad = true;
+      }
+
+      // Scrub fail-polarity spans from downstream text so resolved historical or 0% failure rates
+      // never trip failure-word regexes, while keeping pass-polarity test phrases intact for evidence checks.
+      if (polarity === "fail") {
+        const labelInPrefix = RATE_LABEL_RE.exec(localPrefix);
+        const labelInSuffix = suffixPol === "fail" ? RATE_LABEL_RE.exec(localSuffix) : null;
+        const scrubFrom = labelInPrefix ? clauseStart + labelInPrefix.index : valStart;
+        const scrubTo = labelInSuffix ? valEnd + labelInSuffix.index + labelInSuffix[0].length : valEnd;
+        scrubRanges.push([scrubFrom, scrubTo]);
       }
     }
+
+    if (sawHistoricalBad && !sawActualClean) hasPositiveFailureRate = true;
+
+    if (!scrubRanges.length) {
+      outParts.push(seg);
+    } else {
+      let rebuilt = "";
+      let cur = 0;
+      for (const [s, e] of scrubRanges) {
+        if (s < cur) continue;
+        rebuilt += seg.slice(cur, s) + " zero_err_ok ";
+        cur = e;
+      }
+      rebuilt += seg.slice(cur);
+      outParts.push(rebuilt);
+    }
   }
-  return { scrubbed: afterZeroRates, hasPositiveFailureRate };
+
+  const afterZero = outParts.join("").replace(PURE_NEGATED_FAILURE_RE, " zero_err_ok ");
+  return { scrubbed: afterZero, hasPositiveFailureRate };
 }
 
 const EN_FAIL_WORD_RE = /^(?:failed|failures?|errors?|errored)$/i;
@@ -110,8 +170,10 @@ const ZH_PASS_WORD_RE = /^(?:通过|成功)$/u;
 const ZH_TEST_SUBJECT_RE = /(?:测试|单测|用例|断言|检查)/u;
 const ZH_OBJ_ACTION_ERR_RE =
   /(?<!意外|非预期|未预期|未按预期|超预期|误|错误(?:地)?)(?:(?:校验|验证|检查|覆盖|测试|模拟)(?:了)?(?:预期)?|(?:捕获|拦截)(?:了)?(?:预期|期望)(?:的)?|(?:按预期|符合预期|如期|正常|成功|正确)[ \t]*(?:捕获|拦截|抛出|触发|返回|校验|验证)(?:了)?)[ \t]*(?:报错|错误|异常)/u;
-const ZH_RUNTIME_CONSEQUENCE_RE =
-  /^[ \t，,、]*(?:并|且|进而|从而|随后|最终|结果|后)?[ \t]*(?:导致|引起|造成|致使|(?:中断|崩溃|挂起)(?![ \t]*[:：=]?[ \t]*0(?![0-9.]))|退出(?!(?:[ \t]*[:：=]?[ \t]*0(?![0-9.])|(?:码|代码|状态|状态码|值)[ \t]*[:：=]?[ \t]*0(?![0-9.])))|(?:失败|未通过|不通过)(?![ \t]*[:：=]?[ \t]*0(?![0-9.]))(?!率|比|占比|比例))/u;
+const ZH_RUNTIME_CONSEQUENCE_RE = new RegExp(
+  `^[ \\t，,、]*(?:并|且|进而|从而|随后|最终|结果|后)?[ \\t]*(?:导致|引起|造成|致使|(?:中断|崩溃|挂起)(?![ \\t]*[:：=]?[ \\t]*${ZERO_LITERAL_SRC})|退出(?!(?:[ \\t]*[:：=]?[ \\t]*${ZERO_LITERAL_SRC}|(?:码|代码|状态|状态码|值)[ \\t]*[:：=]?[ \\t]*${ZERO_LITERAL_SRC}))|(?:失败|未通过|不通过)(?![ \\t]*[:：=]?[ \\t]*${ZERO_LITERAL_SRC})(?!率|比|占比|比例))`,
+  "u",
+);
 const ZH_ERR_COMPOUND_SUFFIX_SRC =
   "率|比|占比|比例|概率|码|代码|信息|消息|提示|文案|日志|栈|堆栈|类型|种类|分支|路径|处理|恢复|兜底|边界|场景|重试|回退|注入|捕获|拦截|对象|类|枚举|字段|参数|响应|状态码|页|弹窗";
 
@@ -122,7 +184,7 @@ const METRIC_HEADER_KEY_RE =
 const ID_OR_INDEX_PREFIX_RE =
   /(?:(?:^|[\s,，；;])(?:(?:test|case|spec|run|job|task|step|worker|shard)[ \t]+)?(?:id|idx|index|no\.?|num|number|code|line|step|stage|shard|worker|pid|编号|序号|索引|行号|步骤|分片|工单号|单号)(?:[ \t]*[:：=#][ \t]*|[ \t]+)|#[ \t]*)$/iu;
 const ASSERTION_MISMATCH_TAIL_RE =
-  /^[ \t]*[:：][ \t]*(?:(?<a>[+-]?\d+(?:\.\d+)?)[ \t]*(?<op>!==?|≠|<=|>=|<|>)[ \t]*(?<b>[+-]?\d+(?:\.\d+)?)|expected(?:[ \t]+(?:to[ \t]+be|is|was)(?=[ \t]+(?![,;]|$)|[ \t]*[:=]))?[ \t]*[:=]?[ \t]*(?<exp>[^,\s;]+)[ \t]*,?[ \t]*(?:but[ \t]+)?(?:actual|got|received)(?:[ \t]+(?:is|was)(?=[ \t]+(?![,;]|$)|[ \t]*[:=]))?[ \t]*[:=]?[ \t]*(?<act>[^,\s;]+)|(?:预期|期望)(?:值|结果)?(?:[ \t]*[:：=][ \t]*|(?:为|是)[ \t]*[:：=][ \t]*|(?:为|是)(?![，,;\s。；]|$)[ \t]*|[ \t]+)(?<zhExp>[^，,;\s。；]+)[ \t]*[，,;]?[ \t]*(?:但|而|却)?[ \t]*(?:实际|实测|得到|返回)(?:值|结果)?(?:[ \t]*[:：=][ \t]*|(?:为|是)[ \t]*[:：=][ \t]*|(?:为|是)(?![，,;\s。；]|$)[ \t]*|[ \t]+)(?<zhAct>[^，,;\s。；]+)|(?<hardErr>assertionerror\b|mismatch\b))/iu;
+  /^[ \t]*[:：][ \t]*(?:(?<a>[+-]?\d+(?:\.\d+)?)[ \t]*(?<op>!==?|≠|<=|>=|<|>)[ \t]*(?<b>[+-]?\d+(?:\.\d+)?)|expected(?:[ \t]+(?:to[ \t]+be|is|was)(?=[ \t]+(?![,;]|$)|[ \t]*[:=]))?[ \t]*[:=]?[ \t]*(?<exp>[^,\s;]+)[ \t]*,?[ \t]*(?:but[ \t]+)?(?:actual|got|received)(?:[ \t]+(?:is|was)(?=[ \t]+(?![,;]|$)|[ \t]*[:=]))?[ \t]*[:=]?[ \t]*(?<act>[^,\s;]+)|(?:预期|期望)(?:值|结果)?(?:[ \t]*[:：=][ \t]*|(?:为|是)[ \t]*[:：=][ \t]*|(?:为|是)(?![ \t]*(?:[，,;。；]|$))[ \t]*|[ \t]+)(?<zhExp>[^，,;\s。；]+)[ \t]*[，,;]?[ \t]*(?:但|而|却)?[ \t]*(?:实际|实测|得到|返回)(?:值|结果)?(?:[ \t]*[:：=][ \t]*|(?:为|是)[ \t]*[:：=][ \t]*|(?:为|是)(?![ \t]*(?:[，,;。；]|$))[ \t]*|[ \t]+)(?<zhAct>[^，,;\s。；]+)|(?<hardErr>assertionerror\b|mismatch\b))/iu;
 const PLAIN_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/;
 
 function compareExactDecimals(a: string, b: string): -1 | 0 | 1 {
@@ -230,7 +292,7 @@ export interface MetricScanSummary {
 export function scanAndSanitizeMetrics(raw: string): MetricScanSummary {
   const rateEval = evaluateFailureRates(normalizeWrappedMetricNewlines(raw));
   const pre = rateEval.scrubbed;
-  let hasPositiveFailure = rateEval.hasPositiveFailureRate;
+  let hasPositiveFailure = rateEval.hasPositiveFailureRate || NONZERO_EXIT_CODE_RE.test(pre);
   let positivePassCount = 0;
   const out: string[] = [];
   let cursor = 0;
@@ -437,5 +499,5 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
   const m = re.exec(text);
   if (!m) return false;
   const after = text.slice(m.index + m[0].length);
-  return !/^(?:系统|平台|中心|服务|模块|接口)[ \t]*(?:的)?[ \t]*(?:联调|对接)/u.test(after);
+  return !/^[ \t]*(?:系统|平台|中心|网关|引擎|渠道|服务|模块|活动|流程|页面|功能|接口(?![ \t]*(?:测试|单测|验收|复核|回归)))/u.test(after);
 }
