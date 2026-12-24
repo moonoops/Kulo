@@ -10,31 +10,33 @@ import {
   type HomeAssistantAnnounceConfig, type HomeAssistantSentinelConfig,
 } from "@kulo/protocol";
 import {
-  applyOutgoingAnchorSettlement, buildAssistantMatterIdentity, buildCoordinatorPromptPayload, buildOutgoingSqlFilter, buildSorterSystemPrompt,
+  applyOutgoingAnchorSettlement, applyOutgoingIntentToSituationAnchors, buildAssistantMatterIdentity,
+  buildCoordinatorPromptPayload, buildOutgoingSqlFilter, buildSorterSystemPrompt,
   canCoordinatorOperateOnItem, classifyOutgoingReplyIntent, collectIncomingMessageIds,
   computePendingActionPayloadHash, computeWatchRuleVersion, COORDINATOR_SYSTEM_PROMPT,
   deriveMatterSituationKey, doesOutgoingMatchMatter, doesWatchRuleStructurallyMatchEvents,
-  evaluateOutgoingResolution, fallbackCoordinatorDecision, isCompatibleAssistantAccount,
+  evaluateOutgoingResolution, fallbackCoordinatorDecision, hasOpenSituationPromise, isCompatibleAssistantAccount,
   isHealthAppId, isLarkAppId, isPassiveDevToolApp, isSameAssistantAppFamily, isSparkAppId,
   LARK_BUNDLES, matchesRuleToken, matchesWatchRuleApp, normalizeSorterDisposition,
   parseCoordinatorDecision, parseSorterOutput, resolvePendingActionFullBody, settleOutgoingAnchorsForSituation,
-  situationIdFromKey, SORTER_BASELINE, SORTER_SYSTEM_PROMPT,
-  type CoordinatorDecision, type OutgoingMatchTarget, type OutgoingResolutionEval, type SorterParsedResult,
+  situationIdFromKey, SORTER_BASELINE, SORTER_SYSTEM_PROMPT, syncSituationPromiseRollup,
+  type AssistantAnchorPromiseRecord, type CoordinatorDecision, type OutgoingMatchTarget, type OutgoingResolutionEval, type SorterParsedResult,
 } from "./assistant-matter.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 
 export {
-  applyOutgoingAnchorSettlement, buildAssistantMatterIdentity, buildCoordinatorPromptPayload, buildOutgoingSqlFilter, buildSorterSystemPrompt,
+  applyOutgoingAnchorSettlement, applyOutgoingIntentToSituationAnchors, buildAssistantMatterIdentity,
+  buildCoordinatorPromptPayload, buildOutgoingSqlFilter, buildSorterSystemPrompt,
   canCoordinatorOperateOnItem, classifyOutgoingReplyIntent, collectIncomingMessageIds,
   computePendingActionPayloadHash, computeWatchRuleVersion, COORDINATOR_SYSTEM_PROMPT,
   deriveMatterSituationKey, doesOutgoingMatchMatter, doesWatchRuleStructurallyMatchEvents,
-  evaluateOutgoingResolution, fallbackCoordinatorDecision, isCompatibleAssistantAccount,
+  evaluateOutgoingResolution, fallbackCoordinatorDecision, hasOpenSituationPromise, isCompatibleAssistantAccount,
   isHealthAppId, isLarkAppId, isPassiveDevToolApp, isSameAssistantAppFamily, isSparkAppId,
   LARK_BUNDLES, matchesRuleToken, matchesWatchRuleApp, normalizeSorterDisposition,
   parseCoordinatorDecision, parseSorterOutput, resolvePendingActionFullBody, settleOutgoingAnchorsForSituation,
-  situationIdFromKey, SORTER_BASELINE, SORTER_SYSTEM_PROMPT,
-  type CoordinatorDecision, type OutgoingMatchTarget, type OutgoingResolutionEval, type SorterParsedResult,
+  situationIdFromKey, SORTER_BASELINE, SORTER_SYSTEM_PROMPT, syncSituationPromiseRollup,
+  type AssistantAnchorPromiseRecord, type CoordinatorDecision, type OutgoingMatchTarget, type OutgoingResolutionEval, type SorterParsedResult,
 };
 
 export type AssistantSituationRecord = {
@@ -42,6 +44,7 @@ export type AssistantSituationRecord = {
   status: "open" | "resolved" | "dismissed";
   matterIdentity?: AssistantMatterIdentity;
   incomingMessageIds?: string[];
+  anchorPromises?: Record<string, AssistantAnchorPromiseRecord>;
   eventIds?: string[]; linkedTopicId?: string; snapshotRef?: string; lastEscalatedAt?: number; lastWokenAt?: number; updatedAt: number;
   readAt?: number; repliedAt?: number; promisedAt?: number; completedAt?: number; promiseEventId?: string;
   cardEvictedAt?: number; lastItemRevision?: number;
@@ -112,7 +115,7 @@ export function ensureAssistantState(doc: AssistantDurableState) {
 }
 
 export const hasUnfinishedSituationObligation = (s: Readonly<AssistantSituationRecord>): boolean =>
-  s.status === "open" || (s.promisedAt !== undefined && (s.completedAt ?? 0) < s.promisedAt);
+  s.status === "open" || hasOpenSituationPromise(s);
 
 export const selectActiveAssistantItems = (items: readonly AssistantItemView[] | undefined, now = Date.now()): AssistantItemView[] =>
   Array.isArray(items) && items.length ? plainJson(items.filter((i) => !isAssistantItemExpired(i, now)).sort(compareAssistantItems)) : [];
@@ -243,6 +246,7 @@ export function upsertAssistantCardInDoc(
   doc.situations[i.situationId] = compact({
     readAt: curSit?.readAt, repliedAt: curSit?.repliedAt, promisedAt: curSit?.promisedAt,
     completedAt: curSit?.completedAt, promiseEventId: curSit?.promiseEventId,
+    anchorPromises: curSit?.anchorPromises ? plainJson(curSit.anchorPromises) : undefined,
     lastItemRevision: curSit?.lastItemRevision,
     id: i.situationId, key: i.situationKey, title: i.title.slice(0, 120),
     sourceApp: i.sourceApp, sourceLabel: i.sourceLabel, status: "open" as const,
@@ -327,7 +331,7 @@ export function upsertAssistantCardInDoc(
   while (doc.items.length > MAX_ITEMS) {
     let eIdx = doc.items.findLastIndex((c) => {
       const sit = doc.situations[c.situationId];
-      return !isAssistantDecisionItem(c) && c.id !== card.id && !(sit?.promisedAt && (sit.completedAt ?? 0) < sit.promisedAt);
+      return !isAssistantDecisionItem(c) && c.id !== card.id && !hasOpenSituationPromise(sit);
     });
     if (eIdx < 0) eIdx = doc.items.findLastIndex((c) => !isAssistantDecisionItem(c) && c.id !== card.id);
     if (eIdx < 0) eIdx = doc.items.findLastIndex((c) => !isAssistantDecisionItem(c));
@@ -432,28 +436,31 @@ export function settleOutgoingBatchInDoc(
     let changed = false;
     for (const ev of opts.out) {
       const replyAnchor = ev.messageMeta?.replyToMessageId?.trim();
-      const hasPendingAnchor = Boolean(replyAnchor && sit.incomingMessageIds?.includes(replyAnchor));
+      const hasOpenAnchorPromise = Boolean(
+        replyAnchor && sit.anchorPromises?.[replyAnchor]
+        && (sit.anchorPromises[replyAnchor]!.completedAt ?? 0) < sit.anchorPromises[replyAnchor]!.promisedAt,
+      );
+      const hasPendingAnchor = Boolean(replyAnchor && (sit.incomingMessageIds?.includes(replyAnchor) || hasOpenAnchorPromise));
+      const isDupPromise = Boolean(
+        ev.id && (ev.id === sit.promiseEventId || Object.values(sit.anchorPromises ?? {}).some((p) => p.promiseEventId === ev.id)),
+      );
       if (!opts.matches({ ...live, updatedAt: baseUpdatedAt }, sit, ev)
-          || (!hasPendingAnchor && !sit.incomingMessageIds?.length && ev.occurredAt < (sit.repliedAt ?? 0))
-          || ev.id === sit.promiseEventId) continue;
+          || (!hasPendingAnchor && !sit.incomingMessageIds?.length && !hasOpenSituationPromise(sit) && ev.occurredAt < (sit.repliedAt ?? 0))
+          || isDupPromise) continue;
       const anchorOutcome = settleOutgoingAnchorsForSituation(sit, ev);
       if (!anchorOutcome.settledAll && !anchorOutcome.matchedAnchor) continue;
       sit.repliedAt = Math.max(sit.repliedAt ?? 0, ev.occurredAt);
       changed = true;
       const intent = classifyOutgoingReplyIntent(ev.body);
+      applyOutgoingIntentToSituationAnchors(sit, ev, anchorOutcome, intent, live);
       if (intent === "promise") {
-        sit.promisedAt = ev.occurredAt;
-        sit.promiseEventId = ev.id;
         live.kind = "alert";
         live.summary = opts.redactSummary(ev.body);
-      } else {
-        if (intent === "complete") sit.completedAt = Math.max(sit.completedAt ?? 0, ev.occurredAt);
-        applyOutgoingAnchorSettlement(sit, anchorOutcome, live);
       }
     }
     if (!changed) continue;
     const hasOpenAnchors = Boolean(sit.incomingMessageIds && sit.incomingMessageIds.length > 0);
-    const hasOpenPromise = Boolean(sit.promisedAt !== undefined && (sit.completedAt ?? 0) < sit.promisedAt);
+    const hasOpenPromise = hasOpenSituationPromise(sit);
     if (!hasOpenAnchors && !hasOpenPromise) {
       resolveAssistantItemInDoc(doc, (i) => i.id === id, opts.ts);
     } else {
@@ -471,26 +478,26 @@ export function settleOutgoingBatchInDoc(
     for (const ev of opts.out) {
       const syn = { kind: "alert" as const, sourceApp: sit.sourceApp, title: sit.title, updatedAt: baseUpdatedAt, matterIdentity: sit.matterIdentity };
       const replyAnchor = ev.messageMeta?.replyToMessageId?.trim();
-      const hasPendingAnchor = Boolean(replyAnchor && sit.incomingMessageIds?.includes(replyAnchor));
+      const hasOpenAnchorPromise = Boolean(
+        replyAnchor && sit.anchorPromises?.[replyAnchor]
+        && (sit.anchorPromises[replyAnchor]!.completedAt ?? 0) < sit.anchorPromises[replyAnchor]!.promisedAt,
+      );
+      const hasPendingAnchor = Boolean(replyAnchor && (sit.incomingMessageIds?.includes(replyAnchor) || hasOpenAnchorPromise));
+      const isDupPromise = Boolean(
+        ev.id && (ev.id === sit.promiseEventId || Object.values(sit.anchorPromises ?? {}).some((p) => p.promiseEventId === ev.id)),
+      );
       if (!opts.matches(syn, sit, ev)
-          || (!hasPendingAnchor && !sit.incomingMessageIds?.length && ev.occurredAt < (sit.repliedAt ?? 0))
-          || ev.id === sit.promiseEventId) continue;
+          || (!hasPendingAnchor && !sit.incomingMessageIds?.length && !hasOpenSituationPromise(sit) && ev.occurredAt < (sit.repliedAt ?? 0))
+          || isDupPromise) continue;
       const anchorOutcome = settleOutgoingAnchorsForSituation(sit, ev);
       if (!anchorOutcome.settledAll && !anchorOutcome.matchedAnchor) continue;
       sit.repliedAt = Math.max(sit.repliedAt ?? 0, ev.occurredAt);
       changed = true;
       const intent = classifyOutgoingReplyIntent(ev.body);
-      if (intent === "promise") {
-        sit.promisedAt = ev.occurredAt;
-        sit.promiseEventId = ev.id;
-      } else {
-        if (intent === "complete") sit.completedAt = Math.max(sit.completedAt ?? 0, ev.occurredAt);
-        applyOutgoingAnchorSettlement(sit, anchorOutcome);
-      }
+      applyOutgoingIntentToSituationAnchors(sit, ev, anchorOutcome, intent);
     }
     if (!changed) continue;
-    if ((!sit.incomingMessageIds || sit.incomingMessageIds.length === 0)
-        && (!sit.promisedAt || (sit.completedAt ?? 0) >= sit.promisedAt)) {
+    if ((!sit.incomingMessageIds || sit.incomingMessageIds.length === 0) && !hasOpenSituationPromise(sit)) {
       sit.status = "resolved";
       sit.updatedAt = opts.ts;
     }
@@ -526,6 +533,16 @@ export function settleSituationAnchorsInDoc(
   if (sitThread !== inThread) return null;
   const settledSet = new Set((opts.settledMessageIds ?? []).filter(Boolean));
   let changed = false;
+  if (sit?.anchorPromises && settledSet.size > 0) {
+    for (const id of settledSet) {
+      const p = sit.anchorPromises[id];
+      if (p && (p.completedAt ?? 0) < p.promisedAt) {
+        sit.anchorPromises[id] = { ...p, completedAt: Math.max(opts.now, p.promisedAt) };
+        changed = true;
+      }
+    }
+    if (changed) syncSituationPromiseRollup(sit);
+  }
   if (sit?.incomingMessageIds?.length && settledSet.size > 0) {
     const remaining = sit.incomingMessageIds.filter((id) => !settledSet.has(id));
     if (remaining.length !== sit.incomingMessageIds.length) {
@@ -535,7 +552,7 @@ export function settleSituationAnchorsInDoc(
     }
   }
   const hasRemainingAnchors = Boolean(sit?.incomingMessageIds && sit.incomingMessageIds.length > 0);
-  const hasOpenPromise = Boolean(sit?.promisedAt !== undefined && (sit.completedAt ?? 0) < sit.promisedAt);
+  const hasOpenPromise = hasOpenSituationPromise(sit);
   if (hasRemainingAnchors || hasOpenPromise) {
     if (!changed) return null;
     if (sit) sit.updatedAt = opts.now;

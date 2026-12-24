@@ -203,7 +203,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     ids: readonly string[],
     versions?: Readonly<Record<string, string>>,
     ctx?: { situationKey?: string; ruleIds?: readonly string[]; sourceEpochs?: Readonly<Record<string, string>> },
-  ) => Promise<boolean>) | undefined;
+  ) => Promise<"alive" | "deleted" | "unavailable">) | undefined;
   const assistantProactiveWake = new AssistantProactiveWakeService({
     ...asstShared,
     recordSelfNotification: (body) => assistantEchoSuppressor.recordSelfNotification(body),
@@ -211,7 +211,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     verifySourceEvents: (ids, versions, ctx) => {
       if (ctx?.sourceApp === "apple-health" || ctx?.sourceApp === "com.apple.Health"
           || (ids.length > 0 && ids.every((id) => id.startsWith("health:")))) {
-        return verifyHealthSourceEvents ? verifyHealthSourceEvents(ids, versions, ctx) : Promise.resolve(false);
+        return verifyHealthSourceEvents ? verifyHealthSourceEvents(ids, versions, ctx) : Promise.resolve("unavailable" as const);
       }
       return assistantLedger.verifySourceEvents(ids, versions);
     },

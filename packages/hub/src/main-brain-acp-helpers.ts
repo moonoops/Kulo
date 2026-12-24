@@ -125,9 +125,11 @@ export async function scanMainBrainDeltaEntries(input: {
   const MAX_FG_PAGES = 20;
   const sameScope = (s?: { projectScope?: string; memoryScope?: string }) =>
     Boolean(s && s.projectScope === projectScope && (s.memoryScope === undefined || memoryScope === undefined || s.memoryScope === memoryScope));
+  const activeScopeSource = watermarks ?? prev;
   const effSource = sameClient
-    ? (sameScope(prev) ? prev : undefined)
-    : (sameScope(watermarks) ? watermarks : (sameScope(prev) ? prev : undefined));
+    ? (sameScope(prev) ? prev : (sameScope(watermarks) ? watermarks : undefined))
+    : (sameScope(watermarks) ? watermarks : (!watermarks && sameScope(prev) ? prev : undefined));
+  const sameProj = Boolean(effSource) || !activeScopeSource || activeScopeSource.projectScope === projectScope;
   const effPrevSynced = effSource?.syncedThroughEntryId;
   const effPrevPubThrough = effSource?.consumedPublicationThroughEntryId;
   let scannedThroughEntryId: number | undefined;
@@ -139,7 +141,6 @@ export async function scanMainBrainDeltaEntries(input: {
   if (tail) {
     const page = await conv.entries({ order: "descending" }, 16, undefined, ctx);
     const tailAsc = [...page.items].reverse();
-    const sameProj = !prev || prev.projectScope === projectScope;
     const unreadMap = new Map<number, D.EntryRecord>();
     let pubsAdded = 0;
 
@@ -177,6 +178,7 @@ export async function scanMainBrainDeltaEntries(input: {
 
       // 2. Contiguously scan unread entries `[effPrevSynced + 1 ..]` across up to 20*64=1,280 entries.
       let uCur: D.Cursor | undefined;
+      let hasMoreContiguous = false;
       let lastContiguousId = effPrevSynced;
       let sawUnreadFg = false;
       for (let pIdx = 0; pIdx < MAX_FG_PAGES; pIdx++) {
@@ -195,7 +197,13 @@ export async function scanMainBrainDeltaEntries(input: {
         }
         if (!up.next) break;
         uCur = up.next;
-        if (pIdx === MAX_FG_PAGES - 1 && up.items.length) unscannedForegroundMinId = lastContiguousId + 1;
+        if (pIdx === MAX_FG_PAGES - 1 && up.items.length) hasMoreContiguous = true;
+      }
+      if (hasMoreContiguous) {
+        unscannedForegroundMinId = lastContiguousId + 1;
+        unscannedPublicationMinId = unscannedPublicationMinId !== undefined
+          ? Math.min(unscannedPublicationMinId, lastContiguousId + 1)
+          : lastContiguousId + 1;
       }
       scannedThroughEntryId = lastContiguousId;
       if (!sawUnreadFg && lastContiguousId > effPrevSynced) verifiedNoForegroundThroughId = lastContiguousId;
@@ -227,7 +235,7 @@ export async function scanMainBrainDeltaEntries(input: {
   const collectedById = new Map<number, D.EntryRecord>();
   let collectedPubs = 0;
   let pubGapEnd = effPrevPubThrough ?? 0;
-  if (pubMinId < fgMinId && (!prev || prev.projectScope === projectScope)) {
+  if (pubMinId < fgMinId && sameProj) {
     const pubMax = (fgMinId - 1) as D.EntryId;
     let pCur: D.Cursor | undefined;
     for (let pIdx = 0; pIdx < 8; pIdx++) {
@@ -280,13 +288,18 @@ export async function scanMainBrainDeltaEntries(input: {
     if (pIdx === MAX_FG_PAGES - 1) hasMoreFg = true;
   }
   scannedThroughEntryId = lastFgId;
-  if (hasMoreFg) unscannedForegroundMinId = lastFgId + 1;
+  if (hasMoreFg) {
+    unscannedForegroundMinId = lastFgId + 1;
+    unscannedPublicationMinId = unscannedPublicationMinId !== undefined
+      ? Math.min(unscannedPublicationMinId, lastFgId + 1)
+      : lastFgId + 1;
+  }
   if (!sawUnreadFg && lastFgId > baseSynced) verifiedNoForegroundThroughId = lastFgId;
   contiguousPubScannedThroughId = unscannedPublicationMinId !== undefined
     ? Math.min(lastFgId, unscannedPublicationMinId - 1)
     : (pubGapEnd >= fgMinId - 1 ? lastFgId : pubGapEnd);
   const combined = [...collectedById.entries()].sort((x, y) => x[0] - y[0]).map(([, e]) => e);
-  const pageEntries = prev && prev.projectScope !== projectScope
+  const pageEntries = !sameProj
     ? combined.filter((e) => inputEntryIds.includes(Number(e.id)))
     : combined;
   return { pageEntries, scannedThroughEntryId, contiguousPubScannedThroughId, verifiedNoForegroundThroughId, unscannedForegroundMinId, unscannedPublicationMinId };
@@ -342,7 +355,6 @@ export function computeNextConsumedPublications(input: {
   const wakeRefs = input.isWake
     ? input.inputEntryIds.filter((id) => id > 0).map((id) => input.wakeRefFn(input.conversationId, id))
     : [];
-  const merged = [...new Set([...base, ...(input.replayedRefs ?? []), ...wakeRefs])].slice(-MAX_CONSUMED_PUB_REFS);
   let nextThrough = inheritPrev ? input.prevThroughEntryId : undefined;
   if (!input.isWake) {
     const cap = input.firstSkippedPublicationId !== undefined
@@ -352,13 +364,23 @@ export function computeNextConsumedPublications(input: {
       const contiguousScan = Math.min(input.scannedThroughEntryId, cap);
       if (contiguousScan > 0) nextThrough = Math.max(nextThrough ?? 0, contiguousScan);
     }
-    const pubPrefix = `pub:${input.conversationId}:`;
-    for (const ref of input.replayedRefs ?? []) {
-      if (!ref.startsWith(pubPrefix)) continue;
-      const n = Number(ref.slice(pubPrefix.length));
-      if (Number.isSafeInteger(n) && n > 0 && n <= cap) nextThrough = Math.max(nextThrough ?? 0, n);
-    }
   }
+  const pubPrefix = `pub:${input.conversationId}:`;
+  const uniqueRefs = [...new Set([...base, ...(input.replayedRefs ?? []), ...wakeRefs])];
+  const aheadRefs: string[] = [];
+  const otherRefs: string[] = [];
+  for (const ref of uniqueRefs) {
+    if (nextThrough !== undefined && ref.startsWith(pubPrefix)) {
+      const n = Number(ref.slice(pubPrefix.length));
+      if (Number.isSafeInteger(n) && n > nextThrough) {
+        aheadRefs.push(ref);
+        continue;
+      }
+    }
+    otherRefs.push(ref);
+  }
+  const keepOthers = Math.max(0, MAX_CONSUMED_PUB_REFS - aheadRefs.length);
+  const merged = [...otherRefs.slice(-keepOthers), ...aheadRefs].slice(-MAX_CONSUMED_PUB_REFS);
   return {
     ...(merged.length ? { consumedPublicationRefs: merged } : {}),
     ...(nextThrough !== undefined ? { consumedPublicationThroughEntryId: nextThrough } : {}),

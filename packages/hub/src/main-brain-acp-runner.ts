@@ -453,14 +453,15 @@ export class MainBrainAcpRunner {
       const trust = `${settings.executor?.executionTrustMode ?? ""}:${settings.executionTrustModeRevision ?? 0}`;
       a.fingerprint = assistantFingerprint(client, mb, enabledMcpTools, safeSkillBundles, profile.binding ? trust + profile.binding : trust);
       const samePosture = (prev?.posture ?? P.mainBrainPostureForKind(client.kind)) === posture;
-      const sameClient = !item.forceNewSession && Boolean(
+      const convWatermarkMatches = !route.watermarks
+        || (route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope);
+      const sameClient = !item.forceNewSession && convWatermarkMatches && Boolean(
         prev && prev.sessionId && prev.clientId === client.id && prev.envId === client.envId
         && prev.fingerprint === a.fingerprint && (prev.toolSurfaceVersion ?? 1) === P.MAIN_BRAIN_TOOL_SURFACE_VERSION
         && prev.projectScope === projectScope && prev.memoryScope === a.memoryScope && samePosture,
       );
       const wmSource = !a.detached && route.watermarks
-        && route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope
-        ? route.watermarks
+        ? (route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope ? route.watermarks : undefined)
         : (prev && prev.projectScope === projectScope && prev.memoryScope === a.memoryScope ? prev : undefined);
       const sameScope = Boolean(wmSource);
       const effPrevSynced = sameClient ? prev?.syncedThroughEntryId : wmSource?.syncedThroughEntryId;

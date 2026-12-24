@@ -11,8 +11,9 @@ import { KuloProjectsDoc } from "./projects.js";
 import { sourceProof } from "./recurring-lark.js";
 import { selectedSteps, type ApprovedWork, type RecurringRun } from "./recurring-plan.js";
 import {
-  collectVisibleSettlementPubs, isWorkerRelayOriginCurrent, recordAssistantReview, recordTicketDeliveryInTx,
-  resolveExpectedTicketProjectScope, resolveTicketSettlementAnchor, workerRelayKey, type VisibleSettlementPub,
+  collectVisibleSettlementPubs, extractCombinedMemberReplySlice, isWorkerRelayOriginCurrent, recordAssistantReview,
+  recordTicketDeliveryInTx, resolveCombinedRelayGroup, resolveExpectedTicketProjectScope, resolveTicketSettlementAnchor,
+  workerRelayKey, type VisibleSettlementPub,
 } from "./scheduler-relay.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -162,6 +163,7 @@ export type SequentialAdvanceOutcome =
   | { kind: "blocked"; reason: string };
 
 const slugTitle = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 28) || "task";
+const txReservedTicketNumbers = new WeakMap<object, Set<number>>();
 
 export function sequentialStageCommandId(
   originConvId: number,
@@ -441,7 +443,20 @@ export async function prepareSequentialAssignmentAdvanceInTx(
       ? "sandboxed"
       : P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: targetDesc, isLocal: targetIsLocal });
 
-    const reservedNumber = st.nextTicketNumber;
+    let reservedNumber = st.nextTicketNumber;
+    if (!host.allowUnreviewed) {
+      let used = txReservedTicketNumbers.get(tx);
+      if (!used) {
+        used = new Set<number>();
+        txReservedTicketNumbers.set(tx, used);
+      }
+      while (used.has(reservedNumber) || Boolean(st.tickets[`T-${String(reservedNumber).padStart(4, "0")}`])) {
+        reservedNumber++;
+      }
+      used.add(reservedNumber);
+    } else {
+      while (Boolean(st.tickets[`T-${String(reservedNumber).padStart(4, "0")}`])) reservedNumber++;
+    }
     const ticketId = `T-${String(reservedNumber).padStart(4, "0")}`;
     const pathApi = proj ? (proj.platform === "win32" || isWinPath(proj.workspaceDir) ? pathApiFor("C:\\") : pathApiFor("/")) : pathApiFor(targetDesc?.platform === "win32" ? "C:\\" : "/");
     const sep = proj ? pathApi.sep : targetDesc?.platform === "win32" ? "\\" : "/";
@@ -672,6 +687,8 @@ export async function settleConversationTicketDeliveries(
       if (expectedProjScope === undefined) continue;
       const scopeOk = (p: VisibleSettlementPub) => p.projectScope === undefined || p.projectScope === expectedProjScope;
       const { anchorId, boundReqIds } = resolveTicketSettlementAnchor(t, entriesAsc, isInline, ownReqId, effReqId);
+      const combGroup = resolveCombinedRelayGroup(st, t);
+      let blockedByAmbiguousCombinedRejection = false;
 
       // Already-published tickets must NEVER be re-evaluated or revoked by unrelated later replies!
       if (!isTicketDeliverablePublished(t)) {
@@ -680,15 +697,26 @@ export async function settleConversationTicketDeliveries(
           scopeOk(p) && (hasBoundRelayId(p) || (anchorId !== undefined && p.turnStartId < anchorId && anchorId < p.id)),
         );
         let fromDirectTurn = Boolean(matchingPub);
+        let directSlice = matchingPub?.kind === "assistant" && matchingPub.text
+          ? extractCombinedMemberReplySlice(matchingPub.text, t, combGroup, matchingPub.turnToolTexts)
+          : undefined;
+        if (directSlice?.globalAmbiguousRejection) blockedByAmbiguousCombinedRejection = true;
+        const directNeedsFollowUp = !matchingPub || (
+          matchingPub.kind === "assistant" && (
+            isDeferredReviewReply(matchingPub.text)
+            || (combGroup.length >= 2 && Boolean(directSlice && (!directSlice.covered || directSlice.deferred)))
+          )
+        );
 
-        if (!matchingPub || (matchingPub.kind === "assistant" && isDeferredReviewReply(matchingPub.text))) {
+        if (directNeedsFollowUp) {
           if (matchingPub?.kind === "assistant" && matchingPub.text && !isInline) {
             const prevRev = t.delegation?.review?.runEpoch, prevVerdict = t.verification?.verdict;
             await recordAssistantReview(tx, conversationId, effReqId, matchingPub.text);
             if (t.delegation?.review?.runEpoch !== prevRev || t.verification?.verdict !== prevVerdict) changed = true;
           }
+          const minFollowId = matchingPub?.id ?? anchorId;
           const followUp = [...visiblePubs].reverse().find((p) => {
-            if (!scopeOk(p) || anchorId === undefined || p.id <= anchorId || p.kind !== "assistant" || isDeferredReviewReply(p.text)) {
+            if (!scopeOk(p) || minFollowId === undefined || p.id <= minFollowId || p.kind !== "assistant" || isDeferredReviewReply(p.text)) {
               return false;
             }
             if (p.turnToolTexts.some((txt) => containsExactTicketId(txt, t.id)) || containsExactTicketId(p.text, t.id)) {
@@ -704,8 +732,8 @@ export async function settleConversationTicketDeliveries(
               && matchesCurrentDeliverableContent(p.text, other),
             );
           });
-          if (followUp) { matchingPub = followUp; fromDirectTurn = false; }
-          else if (matchingPub?.kind === "assistant" && isDeferredReviewReply(matchingPub.text)) matchingPub = undefined;
+          if (followUp) { matchingPub = followUp; fromDirectTurn = false; blockedByAmbiguousCombinedRejection = false; }
+          else matchingPub = undefined;
         }
 
         if (matchingPub) {
@@ -719,11 +747,11 @@ export async function settleConversationTicketDeliveries(
               changed = true;
             }
             if (!isDeferredReviewReply(matchingPub.text)) {
-              const rec = await recordTicketDeliveryInTx(tx, conversationId, t.id, `entry:${conversationId}:${matchingPub.id}`, matchingPub.text);
+              const rec = await recordTicketDeliveryInTx(tx, conversationId, t.id, `entry:${conversationId}:${matchingPub.id}`, matchingPub.text, matchingPub.turnToolTexts);
               if (rec) { deliveredIds.push(t.id); changed = true; }
             }
           } else {
-            const rec = await recordTicketDeliveryInTx(tx, conversationId, t.id, `entry:${conversationId}:${matchingPub.id}`);
+            const rec = await recordTicketDeliveryInTx(tx, conversationId, t.id, `entry:${conversationId}:${matchingPub.id}`, undefined, matchingPub.turnToolTexts);
             if (rec) { deliveredIds.push(t.id); changed = true; }
           }
         }
@@ -731,6 +759,7 @@ export async function settleConversationTicketDeliveries(
 
       if (
         reg?.workerTicketTask
+        && !blockedByAmbiguousCombinedRejection
         && t.delegation?.review?.runEpoch === t.runEpoch
         && !t.wakePending
         && !t.resumePrompt

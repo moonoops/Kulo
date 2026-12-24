@@ -66,6 +66,7 @@ export class AppleHealthService {
   readonly #configQueue = new SerialQueue();
   readonly #activationNonces = new Map<string, ActivationNonce>();
   readonly #commitListeners = new Set<CommitListener>();
+  readonly #readyListeners = new Set<() => unknown>();
   readonly #pendingPostCommit = new Set<Promise<void>>();
   readonly #operation = new AsyncLocalStorage<{ summary?: AppleHealthCommitSummary }>();
   readonly #watchAlignment = new AsyncLocalStorage<boolean>();
@@ -131,6 +132,9 @@ export class AppleHealthService {
         await this.#maintain();
       }
       this.#degradedReason = undefined;
+      for (const fn of this.#readyListeners) {
+        await Promise.resolve().then(fn).catch(() => {});
+      }
       await this.#xunji?.start();
       this.#timer = setInterval(() => {
         if (!this.#closed && !this.#erasure && !this.isDegraded() && this.#options.canWrite()) {
@@ -152,6 +156,10 @@ export class AppleHealthService {
     console.warn("[AppleHealth] Health subsystem degraded:", reason);
   }
   isDegraded() { return this.#degradedReason !== undefined; }
+  onReady(listener: () => unknown): () => void {
+    this.#readyListeners.add(listener);
+    return () => { this.#readyListeners.delete(listener); };
+  }
   assertHealthy() { if (this.isDegraded()) throw storeErr(503, "health_subsystem_degraded", this.#degradedReason ?? "Health subsystem is degraded."); }
   #healthy<T>(fn: () => T): T {
     this.assertHealthy();

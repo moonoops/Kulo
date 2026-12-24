@@ -16,7 +16,7 @@ import {
 } from "./assistant-ledger.js";
 import {
   collectIncomingMessageIds, computeWatchRuleVersion, doesWatchRuleStructurallyMatchEvents,
-  matchesRuleToken, matchesWatchRuleApp,
+  hasOpenSituationPromise, matchesRuleToken, matchesWatchRuleApp,
 } from "./assistant-matter.js";
 import {
   findActiveProactiveWakeInDescending, findReplyWakeAttribution,
@@ -552,7 +552,7 @@ export class AssistantProactiveWakeService {
           const generation = await allocateProactiveGenerationInTx(tx, wakeId, reqTopic);
           const denied = await validatePriv?.(tx, doc, ts, { admitWakeId: wakeId, generation });
           if (denied) return { kind: denied };
-          const preExistingOwed = Boolean(sit?.promisedAt && (sit.completedAt ?? 0) < sit.promisedAt) || undefined;
+          const preExistingOwed = hasOpenSituationPromise(sit) || undefined;
           const itemsChanged = updateWakeCard(doc, input, ts, ts, reqTopic);
           if (ruleIds.length) recordWatchRulesTriggeredInDoc(doc, ruleIds, ts, sitId);
           const recKey = proactiveDeliveryKey(wakeId, reqTopic, generation);

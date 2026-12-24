@@ -81,13 +81,19 @@ function matchesOutgoing(
   ev: StoredAssistantEvent,
 ): boolean {
   if (P.isAssistantDecisionItem(item)) return false;
+  const openPromiseIds = Object.entries(sit?.anchorPromises ?? {})
+    .filter(([k, p]) => k !== "__situation__" && (p.completedAt ?? 0) < p.promisedAt)
+    .map(([k]) => k);
+  const msgSet = sit?.incomingMessageIds?.length || openPromiseIds.length
+    ? new Set([...(sit?.incomingMessageIds ?? []), ...openPromiseIds])
+    : undefined;
   return S.doesOutgoingMatchMatter({
     sourceApp: item.sourceApp,
     situationKey: sit?.key,
     title: item.title || sit?.title,
     minOccurredAt: item.updatedAt - 60_000,
     matter: item.matterIdentity ?? sit?.matterIdentity,
-    incomingMessageIds: sit?.incomingMessageIds?.length ? new Set(sit.incomingMessageIds) : undefined,
+    incomingMessageIds: msgSet,
   }, ev);
 }
 
@@ -266,7 +272,7 @@ export class AssistantCoordinator {
       || input.events.some((e) => isCriticalSafetyAlert({ sourceApp: e.appId, title: e.title, summary: e.body }));
 
     // Stage 2 Pre-Delivery Live Outgoing Reply Recheck (exempt mandatory deterministic watch rules & critical safety alerts, `#56` B4)
-    const liveOutgoing = input.events.length
+    const liveOutgoing: S.OutgoingResolutionEval = input.events.length
       ? await h.ledger.inspectOutgoingResolution({ events: input.events, situationKey: cleanKey, matter: matterIdentity })
       : { replied: false, settled: false };
     if (liveOutgoing.replied && liveOutgoing.settled && !hasDet && !isPreCritical) {
@@ -340,9 +346,19 @@ export class AssistantCoordinator {
           sourceLabel: d.appLabel, title: pTitle, summary: pSummary, eventIds: d.eventIds, now: ts,
         }));
         const sit = doc.situations[sitId]!;
-        sit.repliedAt = partialPromiseEv.occurredAt;
-        sit.promisedAt = partialPromiseEv.occurredAt;
-        sit.promiseEventId = partialPromiseEv.id;
+        if (liveOutgoing.settledMessageIds?.length && sit.incomingMessageIds?.length) {
+          const settledSet = new Set(liveOutgoing.settledMessageIds);
+          const rem = sit.incomingMessageIds.filter((id) => !settledSet.has(id));
+          sit.incomingMessageIds = rem.length ? rem : undefined;
+        }
+        sit.repliedAt = Math.max(sit.repliedAt ?? 0, partialPromiseEv.occurredAt);
+        const pAnchor = partialPromiseEv.messageMeta?.replyToMessageId?.trim() || effIncomingMsgIds?.[0] || "__situation__";
+        sit.anchorPromises = {
+          ...(sit.anchorPromises ?? {}),
+          ...(liveOutgoing.anchorPromises ?? {}),
+          [pAnchor]: { promisedAt: partialPromiseEv.occurredAt, promiseEventId: partialPromiseEv.id },
+        };
+        S.syncSituationPromiseRollup(sit);
         sit.status = "open";
         if (keys && preIds.length) S.recordWatchRulesTriggeredInDoc(doc, preIds, ts, sitId);
         return card;
@@ -566,7 +582,9 @@ export class AssistantCoordinator {
     const removed = new Set(eventIds);
     await this.#commitItems(async (doc, ts, tx) => {
       const stale = new Set(Object.values(doc.situations ?? {}).filter((s) =>
-        s.eventIds?.some((id) => removed.has(id)) || (s.promiseEventId && removed.has(s.promiseEventId))).map((s) => s.id));
+        s.eventIds?.some((id) => removed.has(id))
+        || Boolean(s.promiseEventId && removed.has(s.promiseEventId))
+        || Object.values(s.anchorPromises ?? {}).some((p) => Boolean(p.promiseEventId && removed.has(p.promiseEventId)))).map((s) => s.id));
       const cancelledDeliveries = await cancelProactiveDeliveriesForDeletedEventsInTx(tx, {
         eventIds, situationIds: stale, now: ts,
       });

@@ -363,6 +363,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     retireLegacyCompactionTasks(hub.harness, ctx), rt.chat.recoverChatAttachments(ctx), hub.assistantCoordinator.start(ctx),
   ]);
   rt.recovering = false;
+  // `appleHealth.start` runs after `rt.recovering = false` (`canWrite()`) and its `onReady` hook reconciles pending health reminders once ready.
   await Promise.all([
     hub.appleHealth.start(asst?.appleHealth, asst?.appleHealthExt), hub.mainCheckins.reconcile(ctx),
     reconcileDispatchedConfirmations(hub, ctx), rt.failureRecovery.startLegacyRecovery(ctx),

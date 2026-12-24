@@ -233,7 +233,8 @@ export function createSqliteStoreHealthEventLogPort(appleHealth: AppleHealthServ
 }
 
 export function bindHubHealthWatchBridge(deps: {
-  appleHealth: AppleHealthService; harness: Harness; proactiveWake: Pick<AssistantProactiveWakeService, "executeWake">;
+  appleHealth: AppleHealthService; harness: Harness;
+  proactiveWake: Pick<AssistantProactiveWakeService, "executeWake"> & Partial<Pick<AssistantProactiveWakeService, "reconcilePendingDeliveries">>;
 }) {
   const { appleHealth } = deps, eventLog = createSqliteStoreHealthEventLogPort(appleHealth), workoutDeliveries = new KeyedSerialQueue();
   const bridge = new HealthWatchBridge({ harness: deps.harness, eventLog, executeWake: (input) => deps.proactiveWake.executeWake(input) });
@@ -253,20 +254,29 @@ export function bindHubHealthWatchBridge(deps: {
       .all(events.map((e) => deliver(e).catch(() => console.warn("[AppleHealth] Could not deliver a committed watch event."))))
       .then(() => eventLog.flush());
   });
+  const unsubReady = appleHealth.onReady(() =>
+    deps.proactiveWake.reconcilePendingDeliveries?.().catch(() => {}),
+  );
   return {
     bridge,
     verifySourceEvents: async (
       ids: readonly string[],
       versions?: Readonly<Record<string, string>>,
       context?: { situationKey?: string; ruleIds?: readonly string[]; sourceEpochs?: Readonly<Record<string, string>> },
-    ): Promise<boolean> => {
+    ): Promise<"alive" | "deleted" | "unavailable"> => {
       await eventLog.flush();
-      if (appleHealth.isDegraded()) return false;
-      const currentEpoch = appleHealth.getClearState().clearEpoch;
-      return Boolean(appleHealth.store.withReadDb((db, v) =>
-        db ? verifyHealthSourceEventsFromDb(db, v, currentEpoch, ids, versions, context) : false,
-      ));
+      if (appleHealth.isDegraded()) return "unavailable";
+      let currentEpoch: number;
+      try {
+        currentEpoch = appleHealth.getClearState().clearEpoch;
+      } catch {
+        return "unavailable";
+      }
+      return appleHealth.store.withReadDb((db, v) => {
+        if (!db) return "unavailable";
+        return verifyHealthSourceEventsFromDb(db, v, currentEpoch, ids, versions, context) ? "alive" : "deleted";
+      }) ?? "unavailable";
     },
-    async close() { await appleHealth.drainPostCommit(); unsubscribe(); await eventLog.flush(); },
+    async close() { unsubReady(); await appleHealth.drainPostCommit(); unsubscribe(); await eventLog.flush(); },
   };
 }

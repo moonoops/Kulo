@@ -166,11 +166,19 @@ function areRecordedRulesStillAuthorized(
   return true;
 }
 
+export type ProactiveSourceEventsVerification = boolean | "alive" | "deleted" | "unavailable";
+
 export type VerifyProactiveSourceEventsFn = (
   ids: readonly string[],
   versions?: Readonly<Record<string, string>>,
   context?: Readonly<Pick<ProactiveDeliveryRecord, "sourceApp" | "situationKey" | "ruleIds" | "target" | "sourceEpochs">>,
-) => Promise<boolean>;
+) => Promise<ProactiveSourceEventsVerification>;
+
+function normalizeSourceEventsStatus(v: ProactiveSourceEventsVerification): "alive" | "deleted" | "unavailable" {
+  if (v === true || v === "alive") return "alive";
+  if (v === false || v === "deleted") return "deleted";
+  return "unavailable";
+}
 
 export async function commitProactiveWakeFailureOrCompensation(
   harness: Harness,
@@ -203,8 +211,11 @@ export async function commitProactiveWakeFailureOrCompensation(
     return { shouldNotify: false };
   }
   if (p.verifySourceEvents && preRec?.sourceEventIds?.length) {
-    const eventsOk = await p.verifySourceEvents(preRec.sourceEventIds, preRec.sourceEventVersions, preRec).catch(() => false);
-    if (!eventsOk) {
+    const preStatus = normalizeSourceEventsStatus(
+      await p.verifySourceEvents(preRec.sourceEventIds, preRec.sourceEventVersions, preRec).catch(() => "unavailable" as const),
+    );
+    if (preStatus === "unavailable") return { shouldNotify: false };
+    if (preStatus === "deleted") {
       await harness.commit(async (tx) => {
         const ts = p.now();
         const cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
@@ -243,8 +254,11 @@ export async function commitProactiveWakeFailureOrCompensation(
       return { shouldNotify: false };
     }
     if (p.verifySourceEvents && curRec.sourceEventIds?.length) {
-      const stillOk = await p.verifySourceEvents(curRec.sourceEventIds, curRec.sourceEventVersions, curRec).catch(() => false);
-      if (!stillOk) {
+      const stillStatus = normalizeSourceEventsStatus(
+        await p.verifySourceEvents(curRec.sourceEventIds, curRec.sourceEventVersions, curRec).catch(() => "unavailable" as const),
+      );
+      if (stillStatus === "unavailable") return { shouldNotify: false };
+      if (stillStatus === "deleted") {
         curRec.title = "[已删除]";
         curRec.summary = "";
         await settleProactiveDeliveryInTx(tx, p.recKey, {

@@ -323,19 +323,23 @@ export async function inspectWakeTurnOutcome(
   rec: Pick<ProactiveDeliveryRecord, "conversationId" | "submissionId" | "wakeEntryId" | "requestId" | "contextOnly"> & { wakeId?: string },
   opts: { timedOut?: boolean; allowInFlight?: boolean; isContextOnlyInFlight?: () => boolean } = {}, ctx: Context = BG,
 ): Promise<WakeTurnInspection> {
-  const conv = await harness.conversation(rec.conversationId as ConversationId, ctx).catch(() => undefined);
+  let readFailed = false;
+  const tryRead = async <T>(fn: () => Promise<T>): Promise<T | undefined> => {
+    try { return await fn(); } catch { readFailed = true; return undefined; }
+  };
+  const conv = await tryRead(() => harness.conversation(rec.conversationId as ConversationId, ctx));
   let wakeEntryId = rec.wakeEntryId, subStatus: string | undefined, subType: string | undefined, subAnswerId: number | undefined, subReason: string | undefined;
   let acpAnswerEntryId: number | undefined;
   let st = rec.submissionId !== undefined
-    ? await (await harness.submission(rec.submissionId as SubmissionId, ctx).catch(() => undefined))?.status(ctx).catch(() => undefined)
+    ? await tryRead(async () => (await harness.submission(rec.submissionId as SubmissionId, ctx))?.status(ctx))
     : undefined;
   if (rec.requestId) {
-    const looked = await harness.commit(async (tx) => {
+    const looked = await tryRead(() => harness.commit(async (tx) => {
       const cid = rec.conversationId as ConversationId;
       const wakeSub = !st ? await tx.submissionByRequest(cid, rec.requestId) : undefined;
       const acpSub = await tx.submissionByRequest(cid, `acp:${rec.conversationId}:${rec.requestId}`);
       return { wakeSub, acpEntry: acpSub?.entry != null ? Number(acpSub.entry) : undefined };
-    }, ctx).catch(() => undefined);
+    }, ctx));
     if (!st && looked?.wakeSub) st = looked.wakeSub;
     acpAnswerEntryId = looked?.acpEntry;
   }
@@ -346,12 +350,19 @@ export async function inspectWakeTurnOutcome(
     if ("answer" in st && st.answer != null) subAnswerId = Number(st.answer);
     if ("reason" in st && typeof st.reason === "string") subReason = st.reason;
   }
+  let wakeLookupExhausted = true;
   if (wakeEntryId === undefined && conv) {
-    const tail = await conv.entries({ order: "descending" }, 48, undefined, ctx).catch(() => undefined);
-    const match = tail?.items.find((e) =>
-      CoordinatorEventEntry.is(e)
-      && ((rec.wakeId && e.data.wakeId === rec.wakeId) || asRecord(e.data)?.requestId === rec.requestId));
-    if (match) wakeEntryId = Number(match.id);
+    let tCur: import("@earendil-works/pi-durable").Cursor | undefined;
+    wakeLookupExhausted = false;
+    for (let i = 0; i < 8; i++) {
+      const tail = await tryRead(() => conv.entries({ order: "descending" }, 128, tCur, ctx));
+      if (!tail) break;
+      const match = tail.items.find((e) =>
+        CoordinatorEventEntry.is(e) && ((rec.wakeId && e.data.wakeId === rec.wakeId) || asRecord(e.data)?.requestId === rec.requestId));
+      if (match) { wakeEntryId = Number(match.id); wakeLookupExhausted = true; break; }
+      if (!tail.next) { wakeLookupExhausted = true; break; }
+      tCur = tail.next;
+    }
   }
   if (!rec.contextOnly && opts.allowInFlight && (subStatus === "queued" || subStatus === "placed")) {
     return compact({ kind: "in_flight" as const, reason: subStatus, wakeEntryId });
@@ -360,71 +371,110 @@ export async function inspectWakeTurnOutcome(
     return compact({ kind: "in_flight" as const, reason: "running", wakeEntryId });
   }
 
-  const findAttributedPubBetween = async (minId: number, maxId: number): Promise<string | undefined> => {
-    if (!conv || minId > maxId) return undefined;
+  const findAttributedPubBetween = async (minId: number | undefined, maxId: number): Promise<{ pubRef?: string; exhausted: boolean }> => {
+    if (!conv) return { exhausted: false };
+    if (minId !== undefined && minId > maxId) return { exhausted: true };
+    // Fast-path: check descending tail adjacent to `maxId` first so publications past 64 pages resolve in O(1).
+    try {
+      const near = await conv.entries(
+        minId !== undefined ? { minEntryId: minId as EntryId, maxEntryId: maxId as EntryId, order: "descending" } : { maxEntryId: maxId as EntryId, order: "descending" },
+        256, undefined, ctx,
+      );
+      const nearAsc = [...near.items].reverse();
+      const nearToolIds = new Set<string>();
+      for (const entry of nearAsc) {
+        if (Number(entry.id) === maxId) break;
+        const entryWakeReq = asRecord(entry.data)?.wakeRequestId;
+        if (AssistantEntry.is(entry) && (typeof entryWakeReq !== "string" || entryWakeReq === rec.requestId)) {
+          for (const tcId of collectAssistantToolCallIds(entry)) nearToolIds.add(tcId);
+        }
+        if (isPublicationAttributedToWake(entry, rec, nearToolIds)
+            && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
+          return { pubRef: publicationRef(rec.conversationId, Number(entry.id)), exhausted: true };
+        }
+      }
+      if (!near.next && minId !== undefined) return { exhausted: true };
+    } catch {
+      return { exhausted: false };
+    }
+    if (minId === undefined) return { exhausted: false };
     const toolCallIds = new Set<string>();
     let pCur: import("@earendil-works/pi-durable").Cursor | undefined;
     for (let i = 0; i < 64; i++) {
-      const span = await conv.entries({ minEntryId: minId as EntryId, maxEntryId: maxId as EntryId, order: "ascending" }, 256, pCur, ctx).catch(() => undefined);
-      if (!span?.items.length) break;
+      let span: Awaited<ReturnType<typeof conv.entries>>;
+      try {
+        span = await conv.entries({ minEntryId: minId as EntryId, maxEntryId: maxId as EntryId, order: "ascending" }, 256, pCur, ctx);
+      } catch {
+        return { exhausted: false };
+      }
+      if (!span.items.length) return { exhausted: true };
       for (const entry of span.items) {
-        if (Number(entry.id) === maxId) break;
+        if (Number(entry.id) === maxId) return { exhausted: true };
         for (const tcId of collectAssistantToolCallIds(entry)) toolCallIds.add(tcId);
         if (isPublicationAttributedToWake(entry, rec, toolCallIds)
             && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
-          return publicationRef(rec.conversationId, Number(entry.id));
+          return { pubRef: publicationRef(rec.conversationId, Number(entry.id)), exhausted: true };
         }
       }
-      if (!span.next) break;
+      if (!span.next) return { exhausted: true };
       pCur = span.next;
     }
-    return undefined;
+    return { exhausted: false };
   };
 
   // O(1) direct submission lookup for external ACP wake replies (`acp:<cid>:<wakeRequestId>`, MF-09).
   if (conv && acpAnswerEntryId !== undefined) {
-    const direct = await conv.entries({ minEntryId: acpAnswerEntryId as EntryId, maxEntryId: acpAnswerEntryId as EntryId }, 1, undefined, ctx).catch(() => undefined);
+    const direct = await tryRead(() => conv.entries({ minEntryId: acpAnswerEntryId as EntryId, maxEntryId: acpAnswerEntryId as EntryId }, 1, undefined, ctx));
     const acpEntry = direct?.items[0];
     if (acpEntry && AssistantEntry.is(acpEntry)) {
       const quick = classifyWakeAssistantEntry(acpEntry, rec.conversationId, wakeEntryId);
-      if (quick.reason !== "empty_output" || wakeEntryId === undefined) return quick;
-      const pubRef = await findAttributedPubBetween(wakeEntryId + 1, acpAnswerEntryId);
-      return classifyWakeAssistantEntry(acpEntry, rec.conversationId, wakeEntryId, pubRef);
+      if (quick.reason !== "empty_output") return quick;
+      const pubScan = await findAttributedPubBetween(wakeEntryId !== undefined ? wakeEntryId + 1 : undefined, acpAnswerEntryId);
+      if (pubScan.pubRef) return classifyWakeAssistantEntry(acpEntry, rec.conversationId, wakeEntryId, pubScan.pubRef);
+      return !pubScan.exhausted || !wakeLookupExhausted
+        ? compact({ kind: "in_flight" as const, reason: "scan_unexhausted", wakeEntryId })
+        : quick;
     }
   }
 
   // O(1) exact durable attribution for built-in `pi-durable` input submissions via `SubmissionRecord.answer`.
   if (!rec.contextOnly && subType === "input" && conv) {
     if (subStatus === "done" && subAnswerId !== undefined) {
-      const direct = await conv.entries({ minEntryId: subAnswerId as EntryId, maxEntryId: subAnswerId as EntryId }, 1, undefined, ctx).catch(() => undefined);
+      const direct = await tryRead(() => conv.entries({ minEntryId: subAnswerId as EntryId, maxEntryId: subAnswerId as EntryId }, 1, undefined, ctx));
       const answerEntry = direct?.items[0];
       if (answerEntry && AssistantEntry.is(answerEntry)) {
         const quick = classifyWakeAssistantEntry(answerEntry, rec.conversationId, wakeEntryId);
-        if (quick.reason !== "empty_output" || wakeEntryId === undefined) return quick;
-        const attributedPubRef = await findAttributedPubBetween(wakeEntryId + 1, subAnswerId);
-        return classifyWakeAssistantEntry(answerEntry, rec.conversationId, wakeEntryId, attributedPubRef);
+        if (quick.reason !== "empty_output") return quick;
+        const pubScan = await findAttributedPubBetween(wakeEntryId !== undefined ? wakeEntryId + 1 : undefined, subAnswerId);
+        if (pubScan.pubRef) return classifyWakeAssistantEntry(answerEntry, rec.conversationId, wakeEntryId, pubScan.pubRef);
+        return !pubScan.exhausted || !wakeLookupExhausted
+          ? compact({ kind: "in_flight" as const, reason: "scan_unexhausted", wakeEntryId })
+          : quick;
       }
     }
-    if (subStatus === "unanswered") {
-      return compact({ kind: "failed" as const, reason: subReason || "unanswered", wakeEntryId });
-    }
+    if (subStatus === "unanswered") return compact({ kind: "failed" as const, reason: subReason || "unanswered", wakeEntryId });
   }
 
-  let scanExhausted = true;
+  let scanExhausted = false;
   if (conv && (rec.contextOnly || wakeEntryId !== undefined)) {
     const startId = wakeEntryId !== undefined ? ((wakeEntryId + 1) as EntryId) : undefined;
-    // Paginated requestId scan (MF-09): intervening user messages never hide a bound wake answer,
-    // and an unexhausted scan without failure evidence must NEVER misjudge failure or re-push.
+    // Paginated requestId scan (MF-09): read exceptions or unexhausted pages NEVER misjudge failure or re-push.
     const boundToolCallIds = new Set<string>();
     let boundPubRef: string | undefined;
     let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
     const maxPages = 128;
     for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
-      const page = await conv.entries(
-        startId !== undefined ? { minEntryId: startId, order: "ascending" } : { order: "ascending" },
-        256, cursor, ctx,
-      ).catch(() => undefined);
-      if (!page?.items.length) break;
+      let page: Awaited<ReturnType<typeof conv.entries>>;
+      try {
+        page = await conv.entries(
+          startId !== undefined ? { minEntryId: startId, order: "ascending" } : { order: "ascending" },
+          256, cursor, ctx,
+        );
+      } catch {
+        readFailed = true;
+        scanExhausted = false;
+        break;
+      }
       for (const entry of page.items) {
         const d = asRecord(entry.data);
         const entryWakeReq = typeof d?.wakeRequestId === "string" ? d.wakeRequestId : undefined;
@@ -445,48 +495,54 @@ export async function inspectWakeTurnOutcome(
           return classifyWakeAssistantEntry(entry, rec.conversationId, wakeEntryId, boundPubRef);
         }
       }
-      if (!page.next) break;
+      if (!page.next) { scanExhausted = true; break; }
       cursor = page.next;
-      if (pageIdx === maxPages - 1) scanExhausted = false;
     }
     if (boundPubRef) {
       return { kind: "published", reason: "content_published", publicationRef: boundPubRef, wakeEntryId };
     }
 
     // Legacy / built-in fallback when submission record had no answer pointer and entry lacked wakeRequestId.
-    if (!rec.contextOnly && startId !== undefined) {
-      const page = await conv.entries({ minEntryId: startId, order: "ascending" }, 32, undefined, ctx).catch(() => undefined);
-      const turnToolCallIds = new Set<string>();
-      for (const entry of page?.items ?? []) {
-        if (KuloUserEntry.is(entry) || entry.kind === "pi.user" || CoordinatorEventEntry.is(entry) || entry.kind === "kulo.worker_relay") {
-          break;
-        }
-        if (AssistantEntry.is(entry) && !isNonToolCallAssistantEntry(entry)) {
-          const entryWakeReq = asRecord(entry.data)?.wakeRequestId;
-          if (typeof entryWakeReq === "string" && entryWakeReq !== rec.requestId) continue;
-          for (const tcId of collectAssistantToolCallIds(entry)) turnToolCallIds.add(tcId);
-          continue;
-        }
-        if (ContentPublicationEntry.is(entry)) {
-          if (isPublicationAttributedToWake(entry, rec, turnToolCallIds)
-              && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
-            return { kind: "published", reason: "content_published", publicationRef: publicationRef(rec.conversationId, Number(entry.id)), wakeEntryId };
+    if (!readFailed && !rec.contextOnly && startId !== undefined) {
+      try {
+        const page = await conv.entries({ minEntryId: startId, order: "ascending" }, 32, undefined, ctx);
+        const turnToolCallIds = new Set<string>();
+        for (const entry of page.items) {
+          if (KuloUserEntry.is(entry) || entry.kind === "pi.user" || CoordinatorEventEntry.is(entry) || entry.kind === "kulo.worker_relay") {
+            break;
           }
-          continue;
+          if (AssistantEntry.is(entry) && !isNonToolCallAssistantEntry(entry)) {
+            const entryWakeReq = asRecord(entry.data)?.wakeRequestId;
+            if (typeof entryWakeReq === "string" && entryWakeReq !== rec.requestId) continue;
+            for (const tcId of collectAssistantToolCallIds(entry)) turnToolCallIds.add(tcId);
+            continue;
+          }
+          if (ContentPublicationEntry.is(entry)) {
+            if (isPublicationAttributedToWake(entry, rec, turnToolCallIds)
+                && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
+              return { kind: "published", reason: "content_published", publicationRef: publicationRef(rec.conversationId, Number(entry.id)), wakeEntryId };
+            }
+            continue;
+          }
+          if (AssistantEntry.is(entry) && isNonToolCallAssistantEntry(entry)) {
+            const entryWakeReq = asRecord(entry.data)?.wakeRequestId;
+            if (typeof entryWakeReq === "string" && entryWakeReq !== rec.requestId) continue;
+            return classifyWakeAssistantEntry(entry, rec.conversationId, wakeEntryId);
+          }
         }
-        if (AssistantEntry.is(entry) && isNonToolCallAssistantEntry(entry)) {
-          const entryWakeReq = asRecord(entry.data)?.wakeRequestId;
-          if (typeof entryWakeReq === "string" && entryWakeReq !== rec.requestId) continue;
-          return classifyWakeAssistantEntry(entry, rec.conversationId, wakeEntryId);
-        }
+      } catch {
+        readFailed = true;
+        scanExhausted = false;
       }
     }
+  } else if (!readFailed && (!conv || (wakeLookupExhausted && wakeEntryId === undefined))) {
+    scanExhausted = true;
   }
-  if (!scanExhausted && subStatus !== "unanswered") {
-    return compact({ kind: "in_flight" as const, reason: "scan_unexhausted", wakeEntryId });
+  if (subStatus === "unanswered") return compact({ kind: "failed" as const, reason: subReason || "unanswered", wakeEntryId });
+  if (readFailed || !scanExhausted || !wakeLookupExhausted) {
+    return compact({ kind: "in_flight" as const, reason: readFailed ? "read_error" : "scan_unexhausted", wakeEntryId });
   }
   if (opts.timedOut) return compact({ kind: "uncertain" as const, reason: "timeout", wakeEntryId });
-  if (subStatus === "unanswered") return compact({ kind: "failed" as const, reason: subReason || "unanswered", wakeEntryId });
   return compact({ kind: (rec.contextOnly ? "uncertain" : "failed") as "uncertain" | "failed", reason: rec.contextOnly ? "missing_external_reply" : "empty_output", wakeEntryId });
 }
 

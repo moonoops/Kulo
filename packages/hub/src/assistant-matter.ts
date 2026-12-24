@@ -106,6 +106,31 @@ export function deriveMatterSituationKey(sample: StoredAssistantEvent, events: r
 }
 
 /** Transaction-safe guard preventing Coordinator model output from merging or resolving across accounts, chats, topics, or open promises. */
+export interface AssistantAnchorPromiseRecord { promisedAt: number; completedAt?: number; promiseEventId?: string }
+export function hasOpenSituationPromise(sit?: { promisedAt?: number; completedAt?: number; anchorPromises?: Readonly<Record<string, AssistantAnchorPromiseRecord>> }): boolean {
+  if (!sit) return false;
+  const map = sit.anchorPromises;
+  return map && Object.keys(map).length > 0
+    ? Object.values(map).some((p) => (p.completedAt ?? 0) < p.promisedAt)
+    : sit.promisedAt !== undefined && (sit.completedAt ?? 0) < sit.promisedAt;
+}
+export function syncSituationPromiseRollup(sit: { promisedAt?: number; completedAt?: number; promiseEventId?: string; anchorPromises?: Record<string, AssistantAnchorPromiseRecord> }): void {
+  const entries = sit.anchorPromises ? Object.values(sit.anchorPromises) : [];
+  if (!entries.length) return;
+  const openList = entries.filter((p) => (p.completedAt ?? 0) < p.promisedAt);
+  if (openList.length > 0) {
+    const top = openList.reduce((a, b) => (b.promisedAt >= a.promisedAt ? b : a));
+    sit.promisedAt = top.promisedAt;
+    if (top.promiseEventId) sit.promiseEventId = top.promiseEventId; else delete sit.promiseEventId;
+    delete sit.completedAt;
+    return;
+  }
+  const latest = entries.reduce((a, b) => (b.promisedAt >= a.promisedAt ? b : a));
+  sit.promisedAt = latest.promisedAt;
+  if (latest.promiseEventId) sit.promiseEventId = latest.promiseEventId;
+  sit.completedAt = Math.max(...entries.map((p) => p.completedAt ?? p.promisedAt));
+}
+
 export function canCoordinatorOperateOnItem(opts: {
   mode: "resolve" | "merge";
   item: Pick<AssistantItemView, "kind" | "pendingAction" | "sourceApp" | "linkedTopicId" | "matterIdentity">;
@@ -115,6 +140,7 @@ export function canCoordinatorOperateOnItem(opts: {
     incomingMessageIds?: readonly string[];
     promisedAt?: number;
     completedAt?: number;
+    anchorPromises?: Readonly<Record<string, AssistantAnchorPromiseRecord>>;
   };
   incomingApp: string;
   incomingMatter?: AssistantMatterIdentity;
@@ -128,7 +154,7 @@ export function canCoordinatorOperateOnItem(opts: {
   const itemTopic = item.linkedTopicId ?? itemSituation?.linkedTopicId ?? "root";
   const reqTopic = opts.targetTopicId ?? "root";
   if (itemTopic !== reqTopic) return false;
-  if (mode === "resolve" && itemSituation?.promisedAt !== undefined && (itemSituation.completedAt ?? 0) < itemSituation.promisedAt) {
+  if (mode === "resolve" && hasOpenSituationPromise(itemSituation)) {
     return false;
   }
   const itemChat = itemMatter?.chatId?.trim().toLowerCase();
@@ -175,36 +201,44 @@ export function settleOutgoingAnchorsForSituation(
   sit: {
     matterIdentity?: AssistantMatterIdentity;
     incomingMessageIds?: readonly string[];
+    anchorPromises?: Readonly<Record<string, AssistantAnchorPromiseRecord>>;
   },
   outEvent: StoredAssistantEvent,
-): { remainingAnchors: string[] | undefined; settledAll: boolean; matchedAnchor?: string } {
+): { remainingAnchors: string[] | undefined; settledAll: boolean; matchedAnchor?: string; coveredAnchors?: string[] } {
   const anchors = (sit.incomingMessageIds ?? []).filter(Boolean);
+  const openPromiseAnchors = Object.entries(sit.anchorPromises ?? {})
+    .filter(([k, p]) => k !== "__situation__" && (p.completedAt ?? 0) < p.promisedAt)
+    .map(([k]) => k);
+  const knownAnchors = [...new Set([...anchors, ...openPromiseAnchors])];
   const sharedThread = sit.matterIdentity?.threadId?.trim();
   const replyTo = outEvent.messageMeta?.replyToMessageId?.trim();
   const outThread = outEvent.messageMeta?.threadId?.trim();
   if (sharedThread) {
-    if ((outThread && outThread !== sharedThread) || (!outThread && !(replyTo && (replyTo === sharedThread || anchors.includes(replyTo))))) {
-      return { remainingAnchors: [...anchors], settledAll: false };
+    if ((outThread && outThread !== sharedThread) || (!outThread && !(replyTo && (replyTo === sharedThread || knownAnchors.includes(replyTo))))) {
+      return { remainingAnchors: [...anchors], settledAll: false, coveredAnchors: [] };
     }
-  } else if (outThread && !anchors.includes(outThread) && !(replyTo && anchors.includes(replyTo))) {
-    return { remainingAnchors: [...anchors], settledAll: false };
+  } else if (outThread && !knownAnchors.includes(outThread) && !(replyTo && knownAnchors.includes(replyTo))) {
+    return { remainingAnchors: [...anchors], settledAll: false, coveredAnchors: [] };
   }
   if (replyTo) {
-    if (anchors.length > 0) {
-      if (!anchors.includes(replyTo)) return { remainingAnchors: [...anchors], settledAll: false };
+    if (knownAnchors.length > 0) {
+      if (!knownAnchors.includes(replyTo)) return { remainingAnchors: [...anchors], settledAll: false, coveredAnchors: [] };
       const remaining = anchors.filter((id) => id !== replyTo);
-      return { remainingAnchors: remaining, settledAll: remaining.length === 0, matchedAnchor: replyTo };
+      return { remainingAnchors: remaining, settledAll: remaining.length === 0, matchedAnchor: replyTo, coveredAnchors: [replyTo] };
     }
-    return { remainingAnchors: [], settledAll: true };
+    const cov = sit.anchorPromises?.["__situation__"] ? [replyTo, "__situation__"] : [replyTo];
+    return { remainingAnchors: [], settledAll: true, matchedAnchor: replyTo, coveredAnchors: cov };
   }
   if (sharedThread && outThread === sharedThread) {
-    return { remainingAnchors: [], settledAll: true, matchedAnchor: anchors[0] };
+    const cov = knownAnchors.length ? knownAnchors : ["__situation__"];
+    return { remainingAnchors: [], settledAll: true, matchedAnchor: knownAnchors[0], coveredAnchors: cov };
   }
-  if (outEvent.messageMeta?.chatType === "p2p" || anchors.length === 0) {
-    return { remainingAnchors: [], settledAll: true, matchedAnchor: anchors.at(-1) };
+  if (outEvent.messageMeta?.chatType === "p2p" || knownAnchors.length === 0) {
+    const cov = knownAnchors.length ? knownAnchors : ["__situation__"];
+    return { remainingAnchors: [], settledAll: true, matchedAnchor: knownAnchors.at(-1), coveredAnchors: cov };
   }
   // Without an explicit anchor covering aggregated group matters, keep remaining anchors open.
-  return { remainingAnchors: [...anchors], settledAll: false };
+  return { remainingAnchors: [...anchors], settledAll: false, coveredAnchors: [] };
 }
 
 export function applyOutgoingAnchorSettlement(
@@ -218,6 +252,39 @@ export function applyOutgoingAnchorSettlement(
   if (!nextAnchor || !outcome.matchedAnchor) return;
   if (sit.matterIdentity?.messageId === outcome.matchedAnchor) sit.matterIdentity = { ...sit.matterIdentity, messageId: nextAnchor };
   if (item?.matterIdentity?.messageId === outcome.matchedAnchor) item.matterIdentity = { ...item.matterIdentity, messageId: nextAnchor };
+}
+
+export function applyOutgoingIntentToSituationAnchors(
+  sit: { matterIdentity?: AssistantMatterIdentity; incomingMessageIds?: string[]; promisedAt?: number; completedAt?: number; promiseEventId?: string; anchorPromises?: Record<string, AssistantAnchorPromiseRecord> },
+  ev: StoredAssistantEvent,
+  outcome: { remainingAnchors: string[] | undefined; matchedAnchor?: string; coveredAnchors?: readonly string[] },
+  intent: "reply" | "promise" | "complete",
+  item?: { matterIdentity?: AssistantMatterIdentity },
+): void {
+  const curAnchors = (sit.incomingMessageIds ?? []).filter(Boolean);
+  const covered = outcome.coveredAnchors?.length ? [...outcome.coveredAnchors]
+    : outcome.matchedAnchor ? [outcome.matchedAnchor] : (curAnchors.length ? curAnchors : ["__situation__"]);
+  const map: Record<string, AssistantAnchorPromiseRecord> = { ...(sit.anchorPromises ?? {}) };
+  if (sit.promisedAt !== undefined && Object.keys(map).length === 0) {
+    map[curAnchors.length === 1 ? curAnchors[0]! : "__situation__"] = compact({ promisedAt: sit.promisedAt, completedAt: sit.completedAt, promiseEventId: sit.promiseEventId });
+  }
+  for (const ak of covered) {
+    const prev = map[ak];
+    if (intent === "promise") {
+      const nextPromisedAt = Math.max(prev?.promisedAt ?? 0, ev.occurredAt);
+      map[ak] = compact({ promisedAt: nextPromisedAt, promiseEventId: ev.id, completedAt: prev?.completedAt !== undefined && prev.completedAt >= nextPromisedAt ? prev.completedAt : undefined });
+    } else if (intent === "complete" && prev) {
+      map[ak] = { ...prev, completedAt: Math.max(prev.completedAt ?? 0, ev.occurredAt) };
+    }
+  }
+  if (Object.keys(map).length > 0) { sit.anchorPromises = map; syncSituationPromiseRollup(sit); }
+  const hasOpenFor = (ak: string) => Boolean(map[ak] && (map[ak]!.completedAt ?? 0) < map[ak]!.promisedAt);
+  const coveredSet = new Set(covered);
+  const nextRemaining = curAnchors.filter((id) => !coveredSet.has(id) || intent === "promise" || hasOpenFor(id));
+  for (const ak of covered) {
+    if (ak !== "__situation__" && (intent === "promise" || hasOpenFor(ak)) && !nextRemaining.includes(ak) && curAnchors.includes(ak)) nextRemaining.push(ak);
+  }
+  applyOutgoingAnchorSettlement(sit, { remainingAnchors: nextRemaining, matchedAnchor: curAnchors.find((id) => !nextRemaining.includes(id)) }, item);
 }
 
 const UNFINISHED_OUTGOING_RE =
@@ -339,14 +406,9 @@ export function buildOutgoingSqlFilter(opts: {
 }
 
 export interface OutgoingResolutionEval {
-  replied: boolean;
-  settled: boolean;
-  latestReply?: StoredAssistantEvent;
-  promiseEvent?: StoredAssistantEvent;
-  completedAt?: number;
-  settledEventIds?: string[];
-  settledMessageIds?: string[];
-  unsettledEvents?: StoredAssistantEvent[];
+  replied: boolean; settled: boolean; latestReply?: StoredAssistantEvent; promiseEvent?: StoredAssistantEvent;
+  completedAt?: number; settledEventIds?: string[]; settledMessageIds?: string[];
+  unsettledEvents?: StoredAssistantEvent[]; anchorPromises?: Record<string, AssistantAnchorPromiseRecord>;
 }
 
 export function evaluateOutgoingResolution(opts: {
@@ -394,6 +456,9 @@ export function evaluateOutgoingResolution(opts: {
   const settledEventIds: string[] = [];
   const settledMessageIds: string[] = [];
   const unsettledEvents: StoredAssistantEvent[] = [];
+  const anchorPromises: Record<string, AssistantAnchorPromiseRecord> = {};
+  let latestUnfinishedPromise: StoredAssistantEvent | undefined;
+  let maxCompletedAt: number | undefined;
   let allCovered = true;
 
   for (const inc of inOnly) {
@@ -469,13 +534,25 @@ export function evaluateOutgoingResolution(opts: {
         incCompletedAt = ev.occurredAt;
       }
     }
+    const incAnchorKey = readNonEmptyString(inc.messageMeta?.messageId, 128) ?? inc.id;
+    if (incPromise) {
+      anchorPromises[incAnchorKey] = compact({
+        promisedAt: incPromise.occurredAt,
+        completedAt: incCompletedAt,
+        promiseEventId: incPromise.id,
+      });
+    }
     const incHasUnfinishedPromise = Boolean(incPromise && (incCompletedAt === undefined || incCompletedAt < incPromise.occurredAt));
     if (!incHasUnfinishedPromise) {
       settledEventIds.push(inc.id);
+      if (incCompletedAt !== undefined) maxCompletedAt = Math.max(maxCompletedAt ?? 0, incCompletedAt);
       const mid = readNonEmptyString(inc.messageMeta?.messageId, 128);
       if (mid && !settledMessageIds.includes(mid)) settledMessageIds.push(mid);
     } else {
       unsettledEvents.push(inc);
+      if (!latestUnfinishedPromise || incPromise!.occurredAt >= latestUnfinishedPromise.occurredAt) {
+        latestUnfinishedPromise = incPromise;
+      }
     }
   }
 
@@ -483,33 +560,22 @@ export function evaluateOutgoingResolution(opts: {
     settledEventIds: settledEventIds.length ? settledEventIds : undefined,
     settledMessageIds: settledMessageIds.length ? settledMessageIds : undefined,
     unsettledEvents: unsettledEvents.length ? unsettledEvents : undefined,
+    anchorPromises: Object.keys(anchorPromises).length ? anchorPromises : undefined,
   });
 
   if (!allCovered) {
-    return { replied: false, settled: false, ...partialMeta };
+    return compact({ replied: false, settled: false, promiseEvent: latestUnfinishedPromise, ...partialMeta });
   }
 
-  let latestReply: StoredAssistantEvent | undefined;
-  let promiseEvent: StoredAssistantEvent | undefined;
-  let completedAt: number | undefined;
-  for (const ev of matchedOutList) {
-    latestReply = ev;
-    const intent = classifyOutgoingReplyIntent(ev.body);
-    if (intent === "promise") {
-      promiseEvent = ev;
-      completedAt = undefined;
-    } else if (intent === "complete") {
-      completedAt = ev.occurredAt;
-    }
-  }
+  const latestReply = matchedOutList.at(-1);
   if (!latestReply) return { replied: false, settled: false, ...partialMeta };
-  const hasUnfinishedPromise = Boolean(promiseEvent && (completedAt === undefined || completedAt < promiseEvent.occurredAt));
+  const hasUnfinishedPromise = unsettledEvents.length > 0 || Boolean(latestUnfinishedPromise);
   return compact({
     replied: true,
     settled: !hasUnfinishedPromise,
     latestReply,
-    promiseEvent: hasUnfinishedPromise ? promiseEvent : undefined,
-    completedAt,
+    promiseEvent: hasUnfinishedPromise ? latestUnfinishedPromise : undefined,
+    completedAt: !hasUnfinishedPromise ? maxCompletedAt : undefined,
     ...partialMeta,
   });
 }
@@ -518,35 +584,20 @@ function canonicalizeForPayloadHash(value: unknown): unknown {
   if (value === undefined) return null;
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map((item) => canonicalizeForPayloadHash(item));
-  const rec = value as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(rec).sort()) {
-    if (rec[key] !== undefined) out[key] = canonicalizeForPayloadHash(rec[key]);
-  }
+  const rec = value as Record<string, unknown>, out: Record<string, unknown> = {};
+  for (const key of Object.keys(rec).sort()) if (rec[key] !== undefined) out[key] = canonicalizeForPayloadHash(rec[key]);
   return out;
 }
-
 export const resolvePendingActionFullBody = (pa: Readonly<AssistantPendingAction>): string =>
-  (typeof pa.fullBody === "string" && pa.fullBody)
-  || (typeof pa.params?.body === "string" && pa.params.body)
-  || (typeof pa.params?.text === "string" && pa.params.text)
-  || pa.previewText;
+  (typeof pa.fullBody === "string" && pa.fullBody) || (typeof pa.params?.body === "string" && pa.params.body)
+  || (typeof pa.params?.text === "string" && pa.params.text) || pa.previewText;
 
-export function computePendingActionPayloadHash(
-  action: Pick<AssistantPendingAction, "kind" | "driverId" | "operation" | "envId" | "fullBody" | "binding" | "params">,
-): string {
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalizeForPayloadHash({
-      kind: action.kind,
-      driverId: action.driverId,
-      operation: action.operation,
-      envId: action.binding?.envId ?? action.envId ?? null,
-      fullBody: action.fullBody ?? null,
-      binding: action.binding ?? null,
-      params: action.params ?? {},
-    })))
-    .digest("hex");
-}
+export const computePendingActionPayloadHash = (
+  a: Pick<AssistantPendingAction, "kind" | "driverId" | "operation" | "envId" | "fullBody" | "binding" | "params">,
+): string => createHash("sha256").update(JSON.stringify(canonicalizeForPayloadHash({
+  kind: a.kind, driverId: a.driverId, operation: a.operation, envId: a.binding?.envId ?? a.envId ?? null,
+  fullBody: a.fullBody ?? null, binding: a.binding ?? null, params: a.params ?? {},
+}))).digest("hex");
 
 // --- Watch Rule Matching & Version Helpers (Leaf) ---
 

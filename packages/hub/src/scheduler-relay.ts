@@ -16,8 +16,8 @@ import { currentDelegationOwner } from "./ticket-delegation.js";
 import { isTicketClosed } from "./ticket-card-view.js";
 import { isWorkerProjectGrantCurrent } from "./worker-project-scope.js";
 import {
-  applyReviewObservationToVerification, computeDeliverableRevision, containsExactTicketId, isDeferredReviewReply,
-  isVerificationAcceptedForCurrentTicket, writeTicketDeliveryReceipt,
+  applyReviewObservationToVerification, computeDeliverableRevision, containsExactTicketId, detectReviewRejectionGap,
+  isDeferredReviewReply, isVerificationAcceptedForCurrentTicket, matchesCurrentDeliverableContent, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
@@ -245,6 +245,166 @@ export async function relayAssistantForRequest(tx: ReadTx, cid: number, requestI
   if (await isWorkerRelayOriginCurrent(tx, t)) return t.relayAssistant;
 }
 
+const COMBINED_DEFERRED_SLICE_RE =
+  /(?:稍后再看|晚点再看|待会(?:儿)?再看|回头再看|先放着|暂不处理|稍后处理|\b(?:check|review|look\s+at(?:\s+it)?)\s+later\b)/iu;
+const COMBINED_ALL_AFFIRM_RE =
+  /(?:两\s*(?:单|项|个|边|部分)|三\s*(?:单|项|个)|双(?:方|单|项)|全部(?:任务|工单|子任务|结果|成果)?|所有(?:任务|工单|子任务|结果|成果)?|均已|都已|均通过|都通过|\bboth\b|\ball\s+(?:tasks|tickets|items|results)\b)/iu;
+const COMBINED_CONTRAST_SPLIT_RE =
+  /\s*(?=(?:但(?:是)?|不过|然而|而(?=\s*(?:T-(?:[A-Z0-9]+-)*\d+|第\s*[123一二三]\s*[单项个部分阶段条]|另一[单项个部分边]))|\b(?:but|however|while|whereas)\b))/iu;
+
+export function resolveCombinedRelayGroup(st: Readonly<{ tickets: Record<string, TicketRecord> }>, t: TicketRecord): TicketRecord[] {
+  const rec = t.finalRelay?.runEpoch === t.runEpoch ? t.finalRelay : undefined;
+  if (!rec) return [t];
+  if (rec.combined?.length) {
+    const peers = rec.combined
+      .map((ref) => st.tickets[ref.ticketId])
+      .filter((p): p is TicketRecord => Boolean(p && p.originConversationId === t.originConversationId));
+    return peers.length ? [t, ...peers] : [t];
+  }
+  const pRef = rec.combinedPrimary;
+  let primary = pRef ? st.tickets[pRef.ticketId] : undefined;
+  if (!primary || !primary.finalRelay?.combined?.some((c) => c.ticketId === t.id)) {
+    primary = Object.values(st.tickets).find((p) =>
+      p.id !== t.id && p.originConversationId === t.originConversationId
+      && p.finalRelay?.runEpoch === p.runEpoch && p.finalRelay.combined?.some((c) => c.ticketId === t.id),
+    );
+  }
+  if (!primary) return [t];
+  const peers = (primary.finalRelay?.combined ?? [])
+    .map((ref) => st.tickets[ref.ticketId])
+    .filter((p): p is TicketRecord => Boolean(p && p.originConversationId === primary!.originConversationId));
+  return peers.length ? [primary, ...peers] : [t];
+}
+
+function combinedOrdinalMatcher(idx: number, groupLen: number): RegExp | undefined {
+  if (idx === 0) return /第\s*(?:1|一)\s*(?:单|项|个|部分|阶段|条)|首(?:单|项|个)|\b(?:first|1st)\s+(?:task|ticket|item|stage|part|one)\b/iu;
+  if (idx === 1) {
+    return groupLen === 2
+      ? /第\s*(?:2|二)\s*(?:单|项|个|部分|阶段|条)|另一(?:单|项|个|部分|边)|\b(?:second|2nd|the\s+other)\s+(?:task|ticket|item|stage|part|one)\b/iu
+      : /第\s*(?:2|二)\s*(?:单|项|个|部分|阶段|条)|\b(?:second|2nd)\s+(?:task|ticket|item|stage|part|one)\b/iu;
+  }
+  if (idx === 2) return /第\s*(?:3|三)\s*(?:单|项|个|部分|阶段|条)|\b(?:third|3rd)\s+(?:task|ticket|item|stage|part|one)\b/iu;
+  return undefined;
+}
+
+function extractDistinctMemberMarkers(m: TicketRecord, group: readonly TicketRecord[]): string[] {
+  const others = group.filter((o) => o.id !== m.id);
+  const rawNames = [m.memberExecution?.name, m.agentAssignment?.requestedName, m.role]
+    .map((s) => s?.trim())
+    .filter((s): s is string => Boolean(s && s.length >= 2));
+  const cleanTitle = (t: string) => t.replace(/^[^:：]{1,20}[:：]\s*/, "").replace(/^子任务\s*T-\S+\s*/i, "").trim();
+  const ownTitle = cleanTitle(m.title);
+  const coreTitle = ownTitle.replace(/^(?:修复|优化|重构|实现|新增|更新|检查|核查|排查|处理|完善|调整|补充|编写|开发|支持|解决)\s*/u, "").trim();
+  const domainStem = /^([\p{Script=Han}A-Za-z0-9]{2,6}?)(?:模块|功能|页面|服务|接口|组件|流程|系统|部分|逻辑|账单|令牌|预热|索引)/u.exec(coreTitle)?.[1];
+  const subjectPrefix = /^([\p{L}\p{N}_-]{2,12}?(?:模块|功能|页面|服务|接口|组件|流程|账单|认证|计费|权限))/u.exec(coreTitle)?.[1]
+    ?? /^([\p{L}\p{N}_-]{2,12}?(?:模块|功能|页面|服务|接口|组件|流程|账单|认证|计费|权限))/u.exec(m.latestReport?.summary ?? "")?.[1];
+  const cands = [
+    ...rawNames,
+    ...(ownTitle.length >= 2 ? [ownTitle] : []),
+    ...(coreTitle.length >= 2 ? [coreTitle] : []),
+    ...(subjectPrefix ? [subjectPrefix] : []),
+    ...(domainStem && domainStem.length >= 2 ? [domainStem] : []),
+  ];
+  return [...new Set(cands)].filter((token) => {
+    const low = token.toLowerCase();
+    return !others.some((o) =>
+      [o.memberExecution?.name, o.agentAssignment?.requestedName, o.role, cleanTitle(o.title), o.goal, o.latestReport?.summary]
+        .some((f) => f?.toLowerCase().includes(low)),
+    );
+  });
+}
+
+export function extractCombinedMemberReplySlice(
+  replyText: string,
+  member: TicketRecord,
+  group: readonly TicketRecord[],
+  turnToolTexts: readonly string[] = [],
+): { covered: boolean; scopedText?: string; deferred?: boolean; globalAmbiguousRejection?: boolean } {
+  const trimmed = replyText.trim();
+  if (!trimmed) return { covered: false };
+  if (group.length <= 1) {
+    if (/\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(trimmed) && !containsExactTicketId(trimmed, member.id)) return { covered: false };
+    const deferred = isDeferredReviewReply(trimmed);
+    return { covered: !deferred, scopedText: trimmed, deferred };
+  }
+  const markersByMember = new Map<string, { idx: number; tokens: string[]; ordRe?: RegExp }>();
+  group.forEach((m, idx) => {
+    markersByMember.set(m.id, { idx, tokens: extractDistinctMemberMarkers(m, group), ordRe: combinedOrdinalMatcher(idx, group.length) });
+  });
+  const mentionedIn = (clause: string): Set<string> => {
+    const hits = new Set<string>();
+    const low = clause.toLowerCase();
+    for (const m of group) {
+      const info = markersByMember.get(m.id)!;
+      if (
+        containsExactTicketId(clause, m.id)
+        || info.tokens.some((tok) => low.includes(tok.toLowerCase()))
+        || Boolean(info.ordRe?.test(clause))
+        || matchesCurrentDeliverableContent(clause, m)
+      ) {
+        hits.add(m.id);
+      }
+    }
+    return hits;
+  };
+  const subClauses: string[] = [];
+  for (const sent of trimmed.split(/[\n\r；;。！!？?]+/u)) {
+    for (const commaPart of sent.split(/[，,]+/u)) {
+      const p = commaPart.trim();
+      if (!p) continue;
+      const contrastParts = p.split(COMBINED_CONTRAST_SPLIT_RE).map((x) => x.trim()).filter(Boolean);
+      if (contrastParts.length > 1 && contrastParts.slice(1).some((cp) => mentionedIn(cp).size > 0)) {
+        subClauses.push(...contrastParts);
+      } else {
+        subClauses.push(p);
+      }
+    }
+  }
+  const perMember = new Map<string, string[]>();
+  let anyExplicit = false;
+  let activeTargets: Set<string> | undefined;
+  for (const sc of subClauses) {
+    const hits = mentionedIn(sc);
+    if (hits.size > 0) {
+      anyExplicit = true;
+      activeTargets = hits;
+      for (const mid of hits) {
+        const list = perMember.get(mid) ?? [];
+        list.push(sc);
+        perMember.set(mid, list);
+      }
+    } else if (activeTargets?.size) {
+      for (const mid of activeTargets) {
+        const list = perMember.get(mid) ?? [];
+        list.push(sc);
+        perMember.set(mid, list);
+      }
+    }
+  }
+  const toolReferenced = new Set<string>();
+  for (const m of group) {
+    if (turnToolTexts.some((txt) => containsExactTicketId(txt, m.id))) {
+      toolReferenced.add(m.id);
+      anyExplicit = true;
+    }
+  }
+  if (anyExplicit) {
+    const scopedText = (perMember.get(member.id) ?? []).join("；").trim() || undefined;
+    const deferred = Boolean(scopedText && (isDeferredReviewReply(scopedText) || COMBINED_DEFERRED_SLICE_RE.test(scopedText)));
+    const covered = !deferred && Boolean(scopedText || toolReferenced.has(member.id));
+    return { covered, scopedText, deferred };
+  }
+  const hasGap = Boolean(detectReviewRejectionGap(trimmed));
+  if (COMBINED_ALL_AFFIRM_RE.test(trimmed)) {
+    const deferred = isDeferredReviewReply(trimmed);
+    return { covered: !hasGap && !deferred, scopedText: trimmed, deferred };
+  }
+  if (hasGap) {
+    return { covered: false, globalAmbiguousRejection: true };
+  }
+  return { covered: false };
+}
+
 /** Records only that the originating assistant viewed the relay (never equates non-empty text with verified delivery). */
 export async function recordAssistantReview(tx: ReadTx, cid: number, requestId: string | undefined, text: string) {
   const id = /^kulo:relay:([^:]+):\d+$/.exec(requestId ?? "")?.[1];
@@ -256,8 +416,16 @@ export async function recordAssistantReview(tx: ReadTx, cid: number, requestId: 
   if (t.finalRelay?.runEpoch === t.runEpoch && t.finalRelay.state === "pending" && !t.finalRelayPending) {
     t.finalRelay.state = "submitted";
   }
+  const validPeers: TicketRecord[] = [];
+  for (const ref of t.finalRelay?.runEpoch === t.runEpoch ? (t.finalRelay.combined ?? []) : []) {
+    const peer = st.tickets[ref.ticketId];
+    if (!peer || peer.originConversationId !== cid || (ref.runEpoch !== undefined && peer.runEpoch !== ref.runEpoch)) continue;
+    if (peer.finalRelay?.runEpoch !== peer.runEpoch || peer.finalRelay.key !== ref.key) continue;
+    if (!await isWorkerRelayOriginCurrent(tx, peer)) continue;
+    validPeers.push(peer);
+  }
+  const group = [t, ...validPeers];
   const now = Date.now();
-  const hasAnyExplicitTicketId = /\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(trimmed);
   const applyToMember = (member: TicketRecord) => {
     if (!member.delegation) return;
     if (member.finalRelay?.runEpoch === member.runEpoch && member.finalRelay.state === "pending" && !member.finalRelayPending) {
@@ -266,19 +434,13 @@ export async function recordAssistantReview(tx: ReadTx, cid: number, requestId: 
     if (member.delegation.review?.runEpoch !== member.runEpoch) {
       member.delegation.review = { runEpoch: member.runEpoch, at: now };
     }
-    if (!hasAnyExplicitTicketId || containsExactTicketId(trimmed, member.id)) {
-      applyReviewObservationToVerification(member, trimmed, now);
+    const slice = extractCombinedMemberReplySlice(trimmed, member, group);
+    if (slice.scopedText) {
+      applyReviewObservationToVerification(member, slice.scopedText, now);
     }
     member.updatedAt = Math.max(member.updatedAt, now);
   };
-  applyToMember(t);
-  for (const ref of t.finalRelay?.runEpoch === t.runEpoch ? (t.finalRelay.combined ?? []) : []) {
-    const peer = st.tickets[ref.ticketId];
-    if (!peer || peer.originConversationId !== cid || (ref.runEpoch !== undefined && peer.runEpoch !== ref.runEpoch)) continue;
-    if (peer.finalRelay?.runEpoch !== peer.runEpoch || peer.finalRelay.key !== ref.key) continue;
-    if (!await isWorkerRelayOriginCurrent(tx, peer)) continue;
-    applyToMember(peer);
-  }
+  for (const member of group) applyToMember(member);
 }
 
 export async function recordTicketDeliveryInTx(
@@ -287,18 +449,19 @@ export async function recordTicketDeliveryInTx(
   ticketId: string,
   publicationRef: string,
   replyText?: string,
+  turnToolTexts?: readonly string[],
 ) {
   const ref = publicationRef.trim();
   if (!ref || (replyText !== undefined && (!replyText.trim() || replyText.trim() === "[COORDINATOR_OK]" || isDeferredReviewReply(replyText)))) {
     return undefined;
   }
-  const t = (await tx.doc(KuloStateDoc)).tickets[ticketId];
+  const st = await tx.doc(KuloStateDoc);
+  const t = st.tickets[ticketId];
   if (!t || !t.delegation || t.originConversationId !== cid || t.status !== "ready") return undefined;
   const receipt = t.finalRelay?.runEpoch === t.runEpoch ? t.finalRelay : undefined;
   if (!receipt) return undefined;
   if (receipt.state === "pending" && !t.finalRelayPending) {
     const reqId = receipt.combinedPrimary?.requestId ?? `kulo:relay:${t.id}:${t.runEpoch}`;
-    const st = await tx.doc(KuloStateDoc);
     const inPaused = Boolean(st.pausedChats?.[String(cid)]?.some((d) => d.requestId === reqId));
     if (!inPaused && Boolean(await tx.submissionByRequest?.(cid as ConversationId, reqId))) {
       receipt.state = "submitted";
@@ -313,11 +476,16 @@ export async function recordTicketDeliveryInTx(
   if (t.delegation.review?.runEpoch !== t.runEpoch) {
     t.delegation.review = { runEpoch: t.runEpoch, at: now };
   }
+  const group = resolveCombinedRelayGroup(st, t);
   if (replyText) {
-    const hasExplicitIds = /\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(replyText);
-    if (!hasExplicitIds || containsExactTicketId(replyText, t.id)) {
-      applyReviewObservationToVerification(t, replyText, now);
+    const slice = extractCombinedMemberReplySlice(replyText, t, group, turnToolTexts);
+    if (slice.scopedText) {
+      applyReviewObservationToVerification(t, slice.scopedText, now);
     }
+    if (!slice.covered || slice.deferred) return undefined;
+  } else if (group.length >= 2 && turnToolTexts?.length) {
+    const anyToolId = group.some((m) => turnToolTexts.some((txt) => containsExactTicketId(txt, m.id)));
+    if (anyToolId && !turnToolTexts.some((txt) => containsExactTicketId(txt, t.id))) return undefined;
   }
   if (!isVerificationAcceptedForCurrentTicket(t)) return undefined;
   return writeTicketDeliveryReceipt(t, ref, now);
