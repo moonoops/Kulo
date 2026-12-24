@@ -586,16 +586,31 @@ export const buildMainBrainAssistantMessage = (
 
 export function buildMainBrainDeltaContext(opts: {
   orderedEntries: readonly EntryRecord[]; excludeEntryIds: ReadonlySet<number>; queuedInputEntryIds: ReadonlySet<number>;
+  alreadyConsumedEntryIds?: ReadonlySet<number>; unscannedForegroundMinId?: number;
   resetSession: boolean; envs: readonly EnvNodeDescriptor[]; uploads?: MainBrainUploadReader; redact: (t: string) => string;
   onReplay?: (entry: EntryRecord) => void; handover?: boolean; projectScope?: string | null;
   conversationId?: number; consumedPublicationRefs?: ReadonlySet<string>;
-}): { deltaPrefix: string; fallbackInputEntryId?: number; highestReplayedEntryId?: number; replayedPublicationRefs: string[]; hasPrivateHealth: boolean } {
+}): {
+  deltaPrefix: string;
+  fallbackInputEntryId?: number;
+  highestReplayedEntryId?: number;
+  firstSkippedUserId?: number;
+  firstSkippedPublicationId?: number;
+  replayedPublicationRefs: string[];
+  hasPrivateHealth: boolean;
+} {
   const { orderedEntries, excludeEntryIds: excl, queuedInputEntryIds: queued, resetSession, envs, uploads, redact } = opts;
   const minQ = queued.size ? Math.min(...queued) : undefined, maxEx = excl.size ? Math.max(...excl) : undefined;
-  let fallbackInputEntryId: number | undefined, hasPrivateHealth = false, firstSkippedUserId: number | undefined;
-  const cands: Array<{ entry: EntryRecord; id: number; line: string; priv: boolean; pubRef?: string }> = [];
+  let fallbackInputEntryId: number | undefined, hasPrivateHealth = false;
+  let firstSkippedUserId: number | undefined = opts.unscannedForegroundMinId;
+  let firstSkippedPublicationId: number | undefined;
+  const cands: Array<{
+    entry: EntryRecord; id: number; line: string; priv: boolean;
+    pubRef?: string; isUser: boolean; isPublication: boolean; isBackground: boolean;
+  }> = [];
   const privateIds = privateEntryIds(orderedEntries);
   const markSkippedUser = (id: number) => { firstSkippedUserId = firstSkippedUserId === undefined ? id : Math.min(firstSkippedUserId, id); };
+  const markSkippedPub = (id: number) => { firstSkippedPublicationId = firstSkippedPublicationId === undefined ? id : Math.min(firstSkippedPublicationId, id); };
 
   let speaker: string | undefined;
   for (const entry of orderedEntries) {
@@ -606,17 +621,21 @@ export function buildMainBrainDeltaContext(opts: {
     const isVoiceDelegation = entry.kind === "kulo.voice.delegation";
     const isVoiceTranscript = VoiceTranscriptEntry.is(entry);
     const isPublication = ContentPublicationEntry.is(entry);
+    const isWakeEvent = CoordinatorEventEntry.is(entry);
     const isUser = KuloUserEntry.is(entry) || UserEntry.is(entry) || isVoiceDelegation;
     if (queued.has(id) || (minQ !== undefined && id >= minQ)) {
       if (isUser) markSkippedUser(id);
+      if (isPublication) markSkippedPub(id);
       continue;
     }
-    if (excl.has(id)) { if (marksPrivateHealthTurn(entry)) hasPrivateHealth = true; continue; }
+    if (excl.has(id) || opts.alreadyConsumedEntryIds?.has(id)) {
+      if (marksPrivateHealthTurn(entry)) hasPrivateHealth = true;
+      continue;
+    }
     if (isUser && maxEx !== undefined && id > maxEx) {
       markSkippedUser(id);
       continue;
     }
-    if (isUser) fallbackInputEntryId = id;
     if (isVoiceTranscript) {
       if (entry.data.incomplete === true || privateIds.has(id) || marksPrivateHealthTurn(entry)) continue;
       if (opts.projectScope !== undefined) {
@@ -625,8 +644,13 @@ export function buildMainBrainDeltaContext(opts: {
         if (opts.projectScope ? txScope !== opts.projectScope : txScope !== undefined && txScope !== null) continue;
       }
     }
-    if (isPublication && (privateIds.has(id) || marksPrivateHealthTurn(entry))) continue;
-    const wakeRef = !resetSession && opts.conversationId !== undefined && CoordinatorEventEntry.is(entry)
+    if (isPublication) {
+      if (privateIds.has(id) || marksPrivateHealthTurn(entry)) continue;
+      if (opts.projectScope !== undefined && isRecord(entry.data) && entry.data.projectScope !== undefined) {
+        if (entry.data.projectScope !== (opts.projectScope ?? null)) continue;
+      }
+    }
+    const wakeRef = !resetSession && opts.conversationId !== undefined && isWakeEvent
       ? wakeConsumptionRef(opts.conversationId, id) : undefined;
     if (wakeRef && opts.consumedPublicationRefs?.has(wakeRef)) continue;
     const assistantProvider = AssistantEntry.is(entry) ? (entry.model?.[0] as { provider?: unknown } | undefined)?.provider : undefined;
@@ -652,52 +676,90 @@ export function buildMainBrainDeltaContext(opts: {
     cands.push({
       entry, id, priv: marksPrivateHealthTurn(entry),
       pubRef: ext.publicationRef ?? wakeRef,
+      isUser, isPublication, isBackground: isPublication || isWakeEvent,
       line: head ? `[${ext.role}] ${head} ${redact(ext.text)}` : `[${ext.role}] ${redact(ext.text)}`,
     });
   }
 
   const maxChars = resetSession ? RESET_DELTA_MAX_CHARS : DELTA_MAX_CHARS;
-  const maxEntries = resetSession ? RESET_DELTA_MAX_ENTRIES : Number.POSITIVE_INFINITY;
-  const keptRev: typeof cands = [];
-  for (let i = cands.length - 1, chars = 0; i >= 0; i--) {
-    if (keptRev.length >= maxEntries) break;
-    const item = cands[i]!;
-    if (!keptRev.length && item.line.length > maxChars) { keptRev.push({ ...item, line: item.line.slice(-maxChars) }); break; }
-    if (chars + item.line.length > maxChars) break;
-    keptRev.push(item); chars += item.line.length;
+  let kept: typeof cands;
+  if (resetSession) {
+    const keptRev: typeof cands = [];
+    for (let i = cands.length - 1, chars = 0; i >= 0; i--) {
+      if (keptRev.length >= RESET_DELTA_MAX_ENTRIES) break;
+      const item = cands[i]!;
+      if (!keptRev.length && item.line.length > maxChars) { keptRev.push({ ...item, line: item.line.slice(-maxChars) }); break; }
+      if (chars + item.line.length > maxChars) break;
+      keptRev.push(item); chars += item.line.length;
+    }
+    kept = keptRev.reverse();
+  } else {
+    // Incremental delta sync (MF-11):
+    // 1. Prioritize unconsumed foreground entries in contiguous ascending order so long publications can NEVER starve user input `#41`.
+    // 2. Fill remaining budget with background publications/wakes in contiguous ascending order so `consumedPublicationThroughEntryId` advances monotonically without holes.
+    const selectedById = new Map<number, (typeof cands)[number]>();
+    let usedChars = 0;
+    for (const item of cands) {
+      if (item.isBackground) continue;
+      if (!selectedById.size && item.line.length > maxChars) {
+        selectedById.set(item.id, { ...item, line: item.line.slice(-maxChars) });
+        usedChars = maxChars;
+        break;
+      }
+      if (usedChars + item.line.length > maxChars) break;
+      selectedById.set(item.id, item);
+      usedChars += item.line.length;
+    }
+    for (const item of cands) {
+      if (!item.isBackground) continue;
+      if (!selectedById.size && item.line.length > maxChars) {
+        selectedById.set(item.id, { ...item, line: item.line.slice(-maxChars) });
+        usedChars = maxChars;
+        break;
+      }
+      if (usedChars + item.line.length > maxChars) break;
+      selectedById.set(item.id, item);
+      usedChars += item.line.length;
+    }
+    kept = cands.filter((c) => selectedById.has(c.id)).map((c) => selectedById.get(c.id)!);
   }
 
-  const kept = keptRev.reverse();
   const keptIds = new Set(kept.map((item) => item.id));
   for (const cand of cands) {
-    if (!keptIds.has(cand.id) && (KuloUserEntry.is(cand.entry) || UserEntry.is(cand.entry) || cand.entry.kind === "kulo.voice.delegation")) {
-      markSkippedUser(cand.id);
-    }
+    if (keptIds.has(cand.id)) continue;
+    if (cand.isUser) markSkippedUser(cand.id);
+    if (cand.isPublication) markSkippedPub(cand.id);
   }
   let highestReplayedEntryId: number | undefined;
   const replayedPublicationRefs: string[] = [];
   for (const item of kept) {
     opts.onReplay?.(item.entry);
     if (item.priv) hasPrivateHealth = true;
+    if (item.isUser && (firstSkippedUserId === undefined || item.id < firstSkippedUserId)) {
+      fallbackInputEntryId = item.id;
+    }
     if (item.pubRef) replayedPublicationRefs.push(item.pubRef);
     // Background publications and background wakes never advance the foreground input cursor.
-    if (!ContentPublicationEntry.is(item.entry) && !CoordinatorEventEntry.is(item.entry)) {
+    if (!item.isBackground) {
       if (firstSkippedUserId === undefined || item.id < firstSkippedUserId) {
         highestReplayedEntryId = Math.max(highestReplayedEntryId ?? 0, item.id);
       }
     }
   }
-  const truncated = resetSession && kept.length < cands.length;
+  const truncated = kept.length < cands.length;
   const header = opts.handover
     ? "以下为较早的对话摘录。助手旧答不代表用户确认。当前称呼、偏好和约定以本轮要求及已提供的最新 USER.md、MEMORY.md 为准，只从旧对话补充未冲突的事实。"
-      + (truncated ? "较早内容已截断。" : "")
-    : truncated
+      + (resetSession && truncated ? "较早内容已截断。" : "")
+    : resetSession && truncated
       ? "以下为本次会话未同步的历史或后台事件（历史已截断，仅在已授权检索时按需查找原话），请自然衔接上下文（勿复述此标记）："
       : "以下为本次会话未同步的历史或后台事件，请自然衔接上下文（勿复述此标记）：";
   const deltaPrefix = kept.length
     ? `<kulo_conversation_sync>\n${header}\n${kept.map((i) => i.line).join("\n")}\n</kulo_conversation_sync>`
     : "";
-  return { deltaPrefix, fallbackInputEntryId, highestReplayedEntryId, replayedPublicationRefs, hasPrivateHealth };
+  return {
+    deltaPrefix, fallbackInputEntryId, highestReplayedEntryId,
+    firstSkippedUserId, firstSkippedPublicationId, replayedPublicationRefs, hasPrivateHealth,
+  };
 }
 
 export const MAIN_BRAIN_COMPACTION_FALLBACK_TURNS = 40;

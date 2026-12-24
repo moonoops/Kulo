@@ -15,6 +15,10 @@ import {
   type StoredAssistantDigest, type StoredAssistantEvent,
 } from "./assistant-ledger.js";
 import {
+  collectIncomingMessageIds, computeWatchRuleVersion, doesWatchRuleStructurallyMatchEvents,
+  matchesRuleToken, matchesWatchRuleApp,
+} from "./assistant-matter.js";
+import {
   findActiveProactiveWakeInDescending, findReplyWakeAttribution,
   isNonToolCallAssistantEntry, readOnlyToolsForWakeSource, setBounded,
 } from "./assistant-proactive-guard.js";
@@ -27,15 +31,16 @@ import {
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
 import {
   admitEventReceipts, admitRules, claimEvents, commitProactiveWakeDirectOutcome,
-  commitProactiveWakeFailureOrCompensation, reconcilePendingProactiveDeliveries, settleEventReceipts,
+  commitProactiveWakeFailureOrCompensation, confirmProactiveCompensationNotified,
+  reconcilePendingProactiveDeliveries, settleEventReceipts,
 } from "./assistant-delivery.js";
 import { submitAutomaticChatInput, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle } from "./chat-control.js";
 import { compact, readNonEmptyString } from "./core/validation.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import {
-  admitProactiveDeliveryInTx, classifyProactiveTrack, inspectWakeTurnOutcome,
-  proactiveDeliveryKey, type ProactiveDeliveryTrack,
+  admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, classifyProactiveTrack,
+  computeProactiveAuthEpoch, inspectWakeTurnOutcome, proactiveDeliveryKey, type ProactiveDeliveryTrack,
 } from "./proactive-delivery.js";
 import { ProjectError } from "./projects.js";
 import { resolveConversationAssistant } from "./topic-assistant.js";
@@ -44,7 +49,7 @@ import {
 } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 
-export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH };
+export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, doesWatchRuleStructurallyMatchEvents, matchesRuleToken, matchesWatchRuleApp };
 
 // --- Shared ACP Wake-Gate Submit ---
 
@@ -85,14 +90,6 @@ export async function submitWakeOrContextOnly(
 // --- Watch Rules & Quiet Hours ---
 
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
-const APP_ALIASES: ReadonlyArray<readonly [string, readonly string[], (readonly string[])?]> = [
-  ["lark:default", ["lark", "feishu", "飞书"]],
-  ["com.readdle.SparkDesktop", ["spark", "spark mail", "sparkmail", "邮件", "mail"], ["com.readdle.SparkDesktop", "com.readdle.SparkDesktop.appstore", "com.apple.mail"]],
-  ["com.tencent.xinWeChat", ["wechat", "weixin", "微信"]], ["com.tencent.qq", ["qq"]],
-  ["home-assistant", ["ha", "home-assistant", "homeassistant", "智能家居", "米家"]],
-  ["apple-health", ["apple-health", "apple health", "applehealth", "healthkit", "健康", "苹果健康"], ["apple-health", "com.apple.Health"]],
-  ["com.tinyspeck.slackmacgap", ["slack"]], ["com.alibaba.DingTalkMac", ["dingtalk", "钉钉"]], ["com.tencent.WeWorkMac", ["wecom", "wxwork", "企业微信"]],
-];
 
 export interface WatchRuleEvaluation { deterministicMatches: AssistantWatchRule[]; semanticCandidates: AssistantWatchRule[]; }
 export interface SanitizedWatchRuleDraft {
@@ -103,33 +100,7 @@ export interface SanitizedWatchRuleDraft {
 }
 
 const cleanLine = (v: string, max: number) => v.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
-const isWord = (c?: string) => Boolean(c && /[A-Za-z0-9_]/.test(c));
 const isAscii = (s: string) => !/[^\x00-\x7f]/.test(s);
-
-export function matchesRuleToken(haystack: string, raw: string): boolean {
-  const tok = raw.trim().toLowerCase();
-  if (!tok) return false;
-  const hay = haystack.toLowerCase();
-  if (!isAscii(tok) || tok.length >= 4) return hay.includes(tok);
-  if (tok.length < 2) return false;
-  for (let i = hay.indexOf(tok); i >= 0; i = hay.indexOf(tok, i + 1)) {
-    if (!isWord(hay[i - 1]) && !isWord(hay[i + tok.length])) return true;
-  }
-  return false;
-}
-
-export function matchesWatchRuleApp(ruleApp: string, appId: string, appLabel?: string): boolean {
-  const r = ruleApp.trim().toLowerCase(), id = appId.trim().toLowerCase(), lb = (appLabel ?? "").trim().toLowerCase();
-  if (!r || !id) return false;
-  if (r.startsWith("lark:")) return r === id;
-  if (r === id || isSameAssistantAppFamily(r, id)) return true;
-  for (const [canon, aliases, extra] of APP_ALIASES) {
-    const bs = extra ?? [canon], has = (v: string) => bs.some((b) => b.toLowerCase() === v);
-    if (!aliases.includes(r) && !has(r) && !isSameAssistantAppFamily(r, canon)) continue;
-    if (isSameAssistantAppFamily(canon, id) || has(id) || (lb && aliases.some((a) => lb.includes(a)))) return true;
-  }
-  return Boolean(lb && matchesRuleToken(lb, r));
-}
 
 export const isAppleHealthWatchApp = (apps?: readonly string[]) => Boolean(apps?.some((a) => matchesWatchRuleApp(a, "apple-health", "Apple Health")));
 export const findMutedAppsConflict = (ruleApps?: readonly string[], muted?: readonly string[]) =>
@@ -142,21 +113,9 @@ export function evaluateWatchRulesForEvents(
   const deterministicMatches: AssistantWatchRule[] = [], semanticCandidates: AssistantWatchRule[] = [];
   const eligible = rules?.length ? events.filter((e) => e.direction !== "outgoing" && !e.messageMeta?.deleted && !e.messageMeta?.backfill) : [];
   if (!eligible.length) return { deterministicMatches, semanticCandidates };
-  const matchEvent = (r: AssistantWatchRule, e: StoredAssistantEvent) => {
-    if (r.apps?.length && !r.apps.some((a) => matchesWatchRuleApp(a, e.appId, e.appLabel))) return false;
-    if (r.chatIds?.length) {
-      const chat = (e.messageMeta?.chatId || e.threadHint || "").trim().toLowerCase();
-      if (!chat || !r.chatIds.some((id) => id.trim().toLowerCase() === chat)) return false;
-    }
-    const sender = e.sender || [e.title, e.subtitle, e.threadHint].filter(Boolean).join(" ");
-    if (r.senders?.length && !r.senders.some((s) => matchesRuleToken(sender, s))) return false;
-    return !r.keywords?.length || r.keywords.some((kw) => matchesRuleToken([e.title, e.subtitle, e.body].filter(Boolean).join(" "), kw));
-  };
   for (const r of rules!) {
-    if (!isWatchRuleActiveAt(r, now)) continue;
-    const hasCond = Boolean(r.condition?.trim()), hasStruct = Boolean(r.apps?.length || r.chatIds?.length || r.senders?.length || r.keywords?.length);
-    if ((!hasCond && !hasStruct) || (hasStruct && !eligible.some((e) => matchEvent(r, e)))) continue;
-    (hasCond ? semanticCandidates : deterministicMatches).push(r);
+    if (!isWatchRuleActiveAt(r, now) || !doesWatchRuleStructurallyMatchEvents(r, eligible)) continue;
+    (r.condition?.trim() ? semanticCandidates : deterministicMatches).push(r);
   }
   return { deterministicMatches, semanticCandidates };
 }
@@ -302,6 +261,7 @@ export interface ProactiveWakeHost {
   onTopicsChanged(topics: TopicSummary[]): void; emitNotification(ev: MainSessionNotificationEvent): void;
   recordSelfNotification?(body: string | undefined): void;
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined | void> | void;
+  isRelayInFlight?: (convId: number, requestId: string) => boolean;
   now?: () => number; cooldownMs?: number; fallbackTimeoutMs?: number; postDoneGraceMs?: number;
 }
 export interface ExecuteProactiveWakeInput {
@@ -323,7 +283,10 @@ type PrivateCheck = (
   tx: Tx, doc: AssistantDurableState, now: number,
   mode?: "complete" | "after" | { admitWakeId: string; generation: number },
 ) => Promise<"skipped" | "health_rules_changed" | undefined>;
-type CardNotif = { situationId: string; topicId?: string; title: string; summary: string; isCritical?: boolean; privateContext?: boolean };
+type CardNotif = {
+  situationId: string; topicId?: string; title: string; summary: string;
+  isCritical?: boolean; privateContext?: boolean; notificationId?: string;
+};
 interface RecentWake { exact?: string; fuzzy?: ReturnType<typeof fuzzyFp>; at: number; }
 
 const healthWakeId = (k: string) => `wake-health-${createHash("sha256").update(k).digest("hex")}`;
@@ -376,7 +339,7 @@ function updateWakeCard(doc: AssistantDurableState, i: ExecuteProactiveWakeInput
   upsertAssistantCardInDoc(doc, {
     situationId: i.situationId, situationKey: i.situationKey, kind: "alert",
     sourceApp: i.digest.appId, sourceLabel: i.digest.appLabel, envName: i.envName,
-    matterIdentity: i.matterIdentity,
+    matterIdentity: i.matterIdentity, incomingMessageIds: collectIncomingMessageIds(i.events),
     title: i.title, summary: i.summary, snapshotRef: i.snapshotRef, rulesOnly: i.rulesOnly, eventIds: i.digest.eventIds,
     linkedTopicId: topicId === "root" ? undefined : topicId, lastWokenAt: wokenAt, now,
   });
@@ -396,8 +359,8 @@ export class AssistantProactiveWakeService {
   #now() { return this.#host.now?.() ?? Date.now(); }
   #gate() { return this.#closed ? "skipped" as const : !this.#host.canMutateState() ? "deferred_by_gate" as const : undefined; }
   #notifyCard(notif: CardNotif, topicId: string, wakeId?: string) {
-    if (wakeId) this.markWakeNotified(wakeId);
     this.emitCardAlertNotification({ ...notif, topicId });
+    if (wakeId) this.markWakeNotified(wakeId);
   }
 
   markWakeNotified(wakeId: string) {
@@ -445,11 +408,12 @@ export class AssistantProactiveWakeService {
       summary = (s.includes(t) ? s : `${t}：${s}`).slice(0, 120);
     }
     const ev: MainSessionNotificationEvent = compact({
-      id: `asst-alert-${randomUUID()}`, kind: "assistant_alert" as const,
+      id: i.notificationId ?? `asst-alert-${randomUUID()}`, kind: "assistant_alert" as const,
       topicId: i.topicId && i.topicId !== "root" ? i.topicId : "root", summary,
       privateContext: i.privateContext === true ? true : undefined,
       urgency: (i.isCritical ? "critical" : "high") as "critical" | "high", soundOverride: true,
-      breakthroughForeground: i.isCritical ? true : undefined, dedupeKey: `situation:${i.situationId}`, createdAt: this.#now(),
+      breakthroughForeground: i.isCritical ? true : undefined,
+      dedupeKey: i.notificationId ?? `situation:${i.situationId}`, createdAt: this.#now(),
     });
     this.#host.recordSelfNotification?.(ev.summary);
     this.#host.emitNotification(ev);
@@ -506,7 +470,7 @@ export class AssistantProactiveWakeService {
       const after = mode === "after";
       const live = (await tx.doc(KuloStateDoc)).topics?.[candTopic];
       if (!live || live.conversationId !== bound?.conversationId || this.#gate() || !isAssistantAppActive(doc, d.appId) ||
-          !await admitRules(tx, doc, input.matchedRules, candTopic, at, h.available, after)) return "skipped";
+          !await admitRules(tx, doc, input.matchedRules, candTopic, at, h.available, after, { events: input.events, sourceApp: d.appId })) return "skipped";
       if (await input.eventsAvailable?.() === false) return "skipped";
       if (after) return undefined;
       const ok = typeof mode === "object" && mode !== null
@@ -516,7 +480,9 @@ export class AssistantProactiveWakeService {
     } : undefined;
 
     const track = classifyProactiveTrack({ matchedRuleCount: ruleIds.length, isCritical: input.isCritical, requested: input.requested });
-    const generation = 1;
+    const ruleVersions = input.matchedRules.length
+      ? Object.fromEntries(input.matchedRules.map((r) => [r.id, computeWatchRuleVersion(r)]))
+      : undefined;
 
     const stableWakeId = isPriv && input.dedupeExactKey ? healthWakeId(input.dedupeExactKey) : undefined;
     const replay = (wakeId: string, deliveredRuleIds: readonly string[]) => {
@@ -582,23 +548,28 @@ export class AssistantProactiveWakeService {
             const [live, inbox] = await Promise.all([tx.doc(LiveDoc, convId as ConversationId), tx.doc(InboxDoc, convId as ConversationId)]);
             failedInbox = live.run === undefined && inbox.items.length > 0;
           }
+          const generation = await allocateProactiveGenerationInTx(tx, wakeId, reqTopic);
           const denied = await validatePriv?.(tx, doc, ts, { admitWakeId: wakeId, generation });
           if (denied) return { kind: denied };
           const preExistingOwed = Boolean(sit?.promisedAt && (sit.completedAt ?? 0) < sit.promisedAt) || undefined;
           const itemsChanged = updateWakeCard(doc, input, ts, ts, reqTopic);
           if (ruleIds.length) recordWatchRulesTriggeredInDoc(doc, ruleIds, ts, sitId);
           const recKey = proactiveDeliveryKey(wakeId, reqTopic, generation);
+          const authEpoch = computeProactiveAuthEpoch(doc, state, reqTopic, d.appId);
+          const notificationId = `asst-wake-comp:${wakeId}:${generation}`;
           if (paused || failedInbox) {
             await settleEventReceipts(tx, input.receiptKeys, ts, ruleIds, wakeId);
             await admitProactiveDeliveryInTx(tx, {
               wakeId, target: reqTopic, conversationId: convId, generation, track, situationId: sitId, situationKey: input.situationKey,
               sourceApp: d.appId, sourceLabel: d.appLabel, title: notif.title, summary: notif.summary,
               isCritical: input.isCritical || undefined, privateContext: isPriv || undefined, skipAssistantCard: input.skipAssistantCard || undefined,
-              preExistingOwed, ruleIds, receiptKeys: input.receiptKeys, requestId: `kulo:assistant-wake:${wakeId}`,
-              reviewOutcome: "blocked", disposition: "deliver", deliveryStatus: "published",
+              preExistingOwed, ruleIds, ruleVersions, authEpoch, receiptKeys: input.receiptKeys, requestId: `kulo:assistant-wake:${wakeId}`,
+              reviewOutcome: "blocked", disposition: "deliver",
+              deliveryStatus: track === "requested" ? "owed" : "published",
+              notificationPending: true, notificationId,
               outcomeReason: paused ? "chat_paused" : "failed_inbox_kept", compensatedAt: ts, createdAt: ts, updatedAt: ts,
             });
-            return { kind: "fallback" as const, reason: paused ? "chat_paused" : "failed_inbox_kept", itemsChanged, recKey };
+            return { kind: "fallback" as const, reason: paused ? "chat_paused" : "failed_inbox_kept", itemsChanged, recKey, notificationId };
           }
           const entryData = compact({
             eventKind: "assistant_proactive_wake" as const, wakeId, situationId: sitId,
@@ -620,11 +591,13 @@ export class AssistantProactiveWakeService {
             wakeId, target: reqTopic, conversationId: convId, generation, track, situationId: sitId, situationKey: input.situationKey,
             sourceApp: d.appId, sourceLabel: d.appLabel, title: notif.title, summary: notif.summary,
             isCritical: input.isCritical || undefined, privateContext: isPriv || undefined, skipAssistantCard: input.skipAssistantCard || undefined,
-            preExistingOwed, ruleIds, receiptKeys: input.receiptKeys,
+            preExistingOwed, ruleIds, ruleVersions, authEpoch, receiptKeys: input.receiptKeys,
             submissionId: submissionId !== undefined ? Number(submissionId) : undefined,
             requestId: `kulo:assistant-wake:${wakeId}`, contextOnly: contextOnly || undefined,
             ...(submissionId === undefined ? {
-              reviewOutcome: "blocked" as const, deliveryStatus: "published" as const,
+              reviewOutcome: "blocked" as const,
+              deliveryStatus: (track === "requested" ? "owed" : "published") as "owed" | "published",
+              notificationPending: true, notificationId,
               outcomeReason: "submit_deferred", compensatedAt: ts,
             } : {}),
             createdAt: ts, updatedAt: ts,
@@ -632,7 +605,7 @@ export class AssistantProactiveWakeService {
           return {
             kind: submissionId !== undefined ? ("woken" as const) : ("fallback" as const),
             reason: submissionId !== undefined ? (contextOnly ? "context_only" : "submitted") : "submit_deferred",
-            submissionId, contextOnly, acpRelay, itemsChanged, recKey,
+            submissionId, contextOnly, acpRelay, itemsChanged, recKey, notificationId,
           };
         }, BACKGROUND_CONTEXT);
         if (committed.kind === "replayed") return replay(wakeId, committed.deliveredRuleIds);
@@ -641,7 +614,8 @@ export class AssistantProactiveWakeService {
         if (committed.itemsChanged) h.onItemsChanged(committed.itemsChanged.revision, committed.itemsChanged.items);
         this.#recordRecent(input, this.#now());
         if (committed.kind === "fallback") {
-          this.#notifyCard(notif, reqTopic, wakeId);
+          this.#notifyCard({ ...notif, notificationId: committed.notificationId }, reqTopic, wakeId);
+          await confirmProactiveCompensationNotified(h.harness, committed.recKey, () => this.#now(), BACKGROUND_CONTEXT);
           return { status: "fallback_notified", topicId: reqTopic, reason: committed.reason } as const;
         }
         const allowCompensation = validatePriv
@@ -756,10 +730,11 @@ export class AssistantProactiveWakeService {
   }
 
   reconcilePendingDeliveries(ctx: Context = BACKGROUND_CONTEXT): Promise<number> {
-    const toNotif = (rec: { situationId: string; title: string; summary: string; isCritical?: boolean; privateContext?: boolean }): CardNotif =>
-      ({ situationId: rec.situationId, title: rec.title, summary: rec.summary, isCritical: rec.isCritical, privateContext: rec.privateContext });
+    const toNotif = (rec: { situationId: string; title: string; summary: string; isCritical?: boolean; privateContext?: boolean; notificationId?: string }): CardNotif =>
+      ({ situationId: rec.situationId, title: rec.title, summary: rec.summary, isCritical: rec.isCritical, privateContext: rec.privateContext, notificationId: rec.notificationId });
     return reconcilePendingProactiveDeliveries(this.#host.harness, {
       isClosed: () => this.#closed, now: () => this.#now(),
+      isContextOnlyInFlight: (rec) => Boolean(rec.contextOnly && this.#host.isRelayInFlight?.(rec.conversationId, rec.requestId)),
       onInFlight: (rec) => this.#watchWakeSettlement({
         recKey: rec.key, convId: rec.conversationId, submissionId: rec.submissionId as SubmissionId,
         wakeId: rec.wakeId, topicId: rec.target, track: rec.track, notif: toNotif(rec),
@@ -788,7 +763,10 @@ export class AssistantProactiveWakeService {
     }, ctx);
     if (!res.shouldNotify || this.#closed) return;
     if (res.itemsChanged) this.#host.onItemsChanged(res.itemsChanged.revision, res.itemsChanged.items);
-    if (!this.isWakeNotified(p.wakeId)) this.#notifyCard({ ...p.notif, isCritical: false }, p.topicId, p.wakeId);
+    if (!this.isWakeNotified(p.wakeId)) {
+      this.#notifyCard({ ...p.notif, isCritical: false, notificationId: res.notificationId }, p.topicId, p.wakeId);
+    }
+    await confirmProactiveCompensationNotified(this.#host.harness, p.recKey, () => this.#now(), ctx);
   }
 
   #watchWakeSettlement(p: {
@@ -797,25 +775,47 @@ export class AssistantProactiveWakeService {
     turnDone?: Promise<void>; skipAssistantCard?: boolean; allowCompensation?: () => Promise<boolean>;
   }) {
     const task = (async () => {
+      const requestId = `kulo:assistant-wake:${p.wakeId}`;
+      const waitMs = this.#host.fallbackTimeoutMs ?? FALLBACK_MS;
       let timedOut = false;
       if (p.turnDone) {
-        const done = await this.#raceAbort(this.#host.fallbackTimeoutMs ?? FALLBACK_MS, p.turnDone.then(() => "done" as const));
+        let turnSettled = false;
+        const trackedDone = p.turnDone.then(() => { turnSettled = true; return "done" as const; }, () => { turnSettled = true; return "done" as const; });
+        let done = await this.#raceAbort(waitMs, trackedDone);
         if (this.#closed || done === "aborted") return;
+        // Avoid premature fallback compensation while an external relay turn is still actively in flight (`#56` B5).
+        let extraPolls = 0;
+        while (!this.#closed && done === "timeout" && !turnSettled && this.#host.isRelayInFlight?.(p.convId, requestId) !== false && extraPolls < 10) {
+          extraPolls++;
+          done = await this.#raceAbort(waitMs, trackedDone);
+          if (done === "aborted") return;
+        }
+        if (this.#closed) return;
         timedOut = done === "timeout";
       } else {
         const sub = await this.#host.harness.submission(p.submissionId, BACKGROUND_CONTEXT).catch(() => undefined);
         if (!sub || this.#closed) return;
-        let res = await this.#raceAbort<{ status: string }>(this.#host.fallbackTimeoutMs ?? FALLBACK_MS, sub.wait(BACKGROUND_CONTEXT));
+        let res = await this.#raceAbort<{ status: string }>(waitMs, sub.wait(BACKGROUND_CONTEXT));
         if (this.#closed || res === "aborted") return;
-      if (!this.#closed && res === "timeout" && (await sub.status(BACKGROUND_CONTEXT).catch(() => undefined))?.status === "queued") {
-        res = await this.#raceAbort<{ status: string }>(QUEUED_GRACE, sub.wait(BACKGROUND_CONTEXT));
-      }
-        if (this.#closed || res === "aborted") return;
+        // Avoid premature fallback compensation while the submission is still queued or actively placed in a live run (`#56` B5).
+        let extraPolls = 0;
+        while (!this.#closed && res === "timeout" && extraPolls < 10) {
+          const st = await sub.status(BACKGROUND_CONTEXT).catch(() => undefined);
+          if (st?.status !== "queued" && st?.status !== "placed") break;
+          if (st.status === "placed") {
+            const live = await this.#host.harness.snapshot(LiveDoc, p.convId as ConversationId, BACKGROUND_CONTEXT).catch(() => undefined);
+            if (!live?.run) break;
+          }
+          extraPolls++;
+          res = await this.#raceAbort<{ status: string }>(st.status === "queued" ? QUEUED_GRACE : waitMs, sub.wait(BACKGROUND_CONTEXT));
+          if (res === "aborted") return;
+        }
+        if (this.#closed) return;
         timedOut = res === "timeout";
       }
       const outcome = await inspectWakeTurnOutcome(this.#host.harness, {
-        conversationId: p.convId, submissionId: Number(p.submissionId),
-        requestId: `kulo:assistant-wake:${p.wakeId}`, contextOnly: Boolean(p.turnDone),
+        wakeId: p.wakeId, conversationId: p.convId, submissionId: Number(p.submissionId),
+        requestId, contextOnly: Boolean(p.turnDone),
       }, { timedOut });
       if (this.#closed) return;
       if (outcome.kind === "silent_decided" || outcome.kind === "published") {

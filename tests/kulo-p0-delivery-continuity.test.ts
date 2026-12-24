@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { createModels, fauxProvider, type TranscriptContext } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
   createRegistry, Harness, MemoryStorage,
   type Conversation, type ConversationId, type EntryId, type JsonObject,
@@ -14,19 +14,26 @@ import { ProjectDirectoryRegistry } from "../packages/env/src/project-directorie
 import { admitEventReceipts } from "../packages/hub/src/assistant-delivery.js";
 import { AssistantCoordinator, AssistantSorter, situationIdFromKey } from "../packages/hub/src/assistant-engine.js";
 import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
+import { AssistantProactiveWakeService } from "../packages/hub/src/assistant-proactive.js";
 import {
-  AssistantDoc, buildAssistantMatterIdentity, computePendingActionPayloadHash,
-  ensureAssistantState, pruneExpiredAssistantItemsInDoc, upsertAssistantCardInDoc,
+  AssistantDoc, buildAssistantMatterIdentity, classifyOutgoingReplyIntent,
+  createWatchRuleInDoc, deleteWatchRuleInDoc, deriveMatterSituationKey,
+  ensureAssistantState, pruneExpiredAssistantItemsInDoc, setQuietHoursInDoc, upsertAssistantCardInDoc,
 } from "../packages/hub/src/assistant-state.js";
-import { DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
+import { clientDeliveryIntent, DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
+import { computeNextConsumedPublications, computeNextSyncedEntryId } from "../packages/hub/src/main-brain-acp-helpers.js";
 import { MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
 import { extractEntryTextAndRole } from "../packages/hub/src/memory-flush.js";
+import { publicationMemoryScopeInTx } from "../packages/hub/src/native-memory-scope.js";
 import {
-  ProactiveDeliveryDoc, admitProactiveDeliveryInTx, enqueuePrivateAttachNext,
-  proactiveDeliveryKey, publicationRef,
+  admitProactiveDeliveryInTx, enqueuePrivateAttachNext, findSafeTurnUserInsertionIndex,
+  inspectWakeTurnOutcome, listRecoverableProactiveDeliveries, ProactiveDeliveryDoc,
+  proactiveDeliveryKey, publicationRef, selectPendingAttachNext, settleProactiveDeliveryInTx,
+  wakeConsumptionRef,
 } from "../packages/hub/src/proactive-delivery.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
-import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
+import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc } from "../packages/hub/src/state.js";
+import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
 import { ContentPublicationEntry, KuloUserEntry, type ContentPublicationData } from "../packages/hub/src/ui-cards.js";
 import { createFakeAcpPipe, type FakeAcpTurnContext } from "./helpers/acp-harness.js";
 import { makeAssistantEvent, makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
@@ -442,7 +449,7 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     })).rejects.toMatchObject({ status: 404 });
     expect(executedTexts).toEqual([]);
 
-    // In-flight settlement race: V2 executes while concurrent state replaces card with V3 (actionRevision=3).
+    // 1) Real concurrent re-proposal race (MF-03): V2 is in flight (`dispatched`) while `proposeDecisionCard` proposes V3 on the SAME situationKey!
     pauseNextExec = true;
     const inflightConfirm = coord.performItemAction({
       itemId: card2.id, expectedRevision: card2.revision, action: "confirm_action",
@@ -450,30 +457,70 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     await execStarted.promise;
 
     const bodyV3 = "紧急撤回重拟 V3：暂缓发送，等待董事会终审";
-    let card3Id = "";
-    await harness.commit(async (tx) => {
-      const doc = await tx.doc(AssistantDoc);
-      doc.items = doc.items.filter((i) => i.id !== card2.id);
-      const nextAct: P.AssistantPendingAction = {
+    const card3 = await coord.proposeDecisionCard({
+      situationKey: "lark:default:oc_aba", sourceApp: "lark:default", sourceLabel: "飞书",
+      title: "长正文确认卡 V3", summary: "V3 最新版",
+      pendingAction: {
         actionId: "act-aba-v3", kind: "lark_send_reply", label: "确认发送", targetLabel: "法务群",
         previewText: bodyV3, fullBody: bodyV3, driverId: "lark-cli", operation: "im.messages.send",
         params: { profile: "default", chatId: "oc_aba", text: bodyV3 },
-      };
-      nextAct.payloadHash = computePendingActionPayloadHash(nextAct);
-      card3Id = upsertAssistantCardInDoc(doc, {
-        situationId: card2.situationId, situationKey: "lark:default:oc_aba", kind: "decision",
-        sourceApp: "lark:default", sourceLabel: "飞书", title: "长正文确认卡 V3", summary: "V3 最新版",
-        pendingAction: nextAct, now: Date.now(),
-      }).id;
-    }, BG);
+      },
+    });
+    expect(card3.id).not.toBe(card2.id);
+
+    // While V2 is still dispatched, V2's title, revision, and fullBody MUST remain untouched alongside independent card3!
+    const midSnap = (await harness.snapshot(AssistantDoc, BG))!;
+    const liveCard2 = midSnap.items.find((i) => i.id === card2.id);
+    const liveCard3 = midSnap.items.find((i) => i.id === card3.id);
+    expect(liveCard2).toMatchObject({
+      title: "长正文确认卡 V2",
+      pendingAction: { fullBody: bodyV2, executionState: "dispatched", actionRevision: 2 },
+    });
+    expect(liveCard3).toMatchObject({
+      title: "长正文确认卡 V3",
+      pendingAction: { fullBody: bodyV3, actionRevision: 3 },
+    });
 
     releaseExec.resolve();
     await inflightConfirm;
 
     const remaining = (await harness.snapshot(AssistantDoc, BG))!.items;
-    expect(remaining.map((i) => i.id)).toEqual([card3Id]);
+    expect(remaining.map((i) => i.id)).toEqual([card3.id]);
     expect([remaining[0]!.pendingAction?.fullBody, remaining[0]!.pendingAction?.actionRevision]).toEqual([bodyV3, 3]);
     expect((await harness.snapshot(AssistantDoc, BG))!.situations[card2.situationId]?.status).toBe("open");
+
+    // 2) Explicit settlement CAS conflict reconciliation branch (MF-03): tampering with an in-flight card forces `unknown` + 409 reconcile error.
+    const execStarted2 = createDeferred(), releaseExec2 = createDeferred();
+    let pauseSecond = true;
+    const coordConflict = reg(new AssistantCoordinator({
+      harness, ledger, ambientModel: { completeZeroToolJson: vi.fn() } as never,
+      agentName: () => "Kulo", envDisplayName: () => "MacBook", isForegroundBusy: () => false, canMutateState: () => true, redact: idFn,
+      executePendingAction: async () => {
+        if (pauseSecond) { pauseSecond = false; execStarted2.resolve(); await releaseExec2.promise; }
+        return { ok: true };
+      },
+      createDetachedOrchestratorConversation: async () => ({ id: 903 as ConversationId }),
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+    }));
+    const intent = clientDeliveryIntent({
+      type: "assistant.item_action", commandId: "cmd-cas-conflict-v3",
+      itemId: card3.id, expectedRevision: card3.revision, action: "confirm_action",
+    });
+    const conflictConfirm = coordConflict.performItemAction({
+      itemId: card3.id, expectedRevision: card3.revision, action: "confirm_action", intent,
+    });
+    await execStarted2.promise;
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      const target = doc.items.find((i) => i.id === card3.id)!;
+      target.revision += 5;
+    }, BG);
+    releaseExec2.resolve();
+    await expect(conflictConfirm).rejects.toMatchObject({ status: 409, code: "assistant_action_reconcile_required" });
+    const postConflictItem = (await harness.snapshot(AssistantDoc, BG))!.items.find((i) => i.id === card3.id);
+    expect(postConflictItem?.pendingAction?.executionState).toBe("unknown");
+    expect(postConflictItem?.pendingAction?.lastError).toContain("核对目标应用");
+    expect((await harness.snapshot(DeliveryReceiptDoc, intent!.key, BG))?.continuation).toMatchObject({ outcome: "reconcile_required", executed: true });
   });
 
   it("Counterexamples #4 & #9 (B4): maps [COORDINATOR_OK] to silent_decided with zero fallback noise, splits Requested vs Unrequested failures, and recovers pre-publish crashes idempotently", async () => {
@@ -724,5 +771,626 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     const handoverApiMessages = JSON.stringify(seenApiRequests.at(-1)!.messages);
     expect(handoverApiMessages).toContain("<kulo_conversation_sync>");
     expect(handoverApiMessages).toContain("2. 交接前第二条：核心数据库主从切换窗口定于周日凌晨2点");
+  });
+
+  it("Gate 1 MF-04, MF-05 & #56 B1/B4: filters 250 cross-chat outgoing messages in SQL, handles negation & A->reply->B per-message, prevents group fragmentation, rechecks wake_chat, and blocks Coordinator rule/account escalation", async () => {
+    const ledger = reg(new AssistantLedger({ stateDir: useTempDir("kulo-gate1-mf04-") }));
+    const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
+    registerCleanup(() => harness.close(BG));
+
+    let ruleGrpA!: P.AssistantWatchRule;
+    let detRule!: P.AssistantWatchRule;
+    await harness.commit(async (tx) => {
+      ensureDefaultRootTopic(await tx.doc(KuloStateDoc));
+      const doc = await tx.doc(AssistantDoc);
+      ensureAssistantState(doc);
+      doc.enabled = true;
+      doc.lark = { enabled: true, selectedProfiles: ["default", "enterprise"] };
+      ruleGrpA = createWatchRuleInDoc(doc, {
+        label: "A群专属一次性规则", mode: "once", apps: ["lark:default"],
+        chatIds: ["oc_grp_a"], condition: "涉及排期变更时提醒",
+      }, 1_000);
+      detRule = createWatchRuleInDoc(doc, {
+        label: "停机关键词必达", mode: "continuous", apps: ["lark:default"],
+        keywords: ["紧急停机演练"],
+      }, 1_000);
+      setQuietHoursInDoc(doc, { enabled: true, start: "00:00", end: "23:59", timezone: "UTC", allowWatchRules: true });
+    }, BG);
+
+    // 1) Negation & unfinished expressions MUST return `settled: false` ("报价没完成，附件明天补" / "材料未完成" / "尚未核实")
+    expect(classifyOutgoingReplyIntent("报价没完成，附件明天补")).toBe("promise");
+    expect(classifyOutgoingReplyIntent("报价还没完成")).toBe("promise");
+    expect(classifyOutgoingReplyIntent("数据尚未核实")).toBe("promise");
+    expect(classifyOutgoingReplyIntent("附件未完成")).toBe("promise");
+
+    const baseTs = Date.now();
+    // 2) 250 cross-chat outgoing messages MUST NOT drown out the target chat's outgoing reply!
+    const ask250 = await ingestLark(ledger, "b-250-in", [
+      imEvent("om_250_ask", "oc_target_250", "赵总", "合同终稿发了吗？", baseTs, {
+        sender: "赵总", messageMeta: { chatId: "oc_target_250", chatType: "p2p", messageId: "om_250_ask" },
+      }),
+    ], baseTs);
+    const noise250 = Array.from({ length: 250 }, (_, idx) =>
+      imEvent(`om_noise_${idx}`, `oc_other_${idx}`, `同事${idx}`, `其他群外发回复 ${idx}`, baseTs + 10 + idx, {
+        direction: "outgoing",
+        messageMeta: { chatId: `oc_other_${idx}`, chatType: "p2p", messageId: `om_noise_${idx}` },
+      }));
+    await ingestLark(ledger, "b-250-noise", noise250, baseTs + 500);
+    await ingestLark(ledger, "b-250-neg", [
+      imEvent("om_250_neg_out", "oc_target_250", "赵总", "报价没完成，附件明天补", baseTs + 600, {
+        direction: "outgoing",
+        messageMeta: { chatId: "oc_target_250", chatType: "p2p", messageId: "om_250_neg_out" },
+      }),
+    ], baseTs + 600);
+    const negRes = await ledger.inspectOutgoingResolution({ events: ask250.inserted });
+    expect([negRes.replied, negRes.settled]).toEqual([true, false]);
+
+    await ingestLark(ledger, "b-250-done", [
+      imEvent("om_250_done_out", "oc_target_250", "赵总", "已经发了", baseTs + 800, {
+        direction: "outgoing",
+        messageMeta: { chatId: "oc_target_250", chatType: "p2p", messageId: "om_250_done_out" },
+      }),
+    ], baseTs + 800);
+    const doneRes = await ledger.inspectOutgoingResolution({ events: ask250.inserted });
+    expect([doneRes.replied, doneRes.settled]).toEqual([true, true]);
+
+    // 3) Same coalesce window "来问 A -> 本人回 A -> 再来问 B" MUST NOT mark B as settled!
+    const arbBatch = await ingestLark(ledger, "b-arb", [
+      imEvent("om_ask_a", "oc_p2p_arb", "孙经理", "A问题：接口文档在哪？", baseTs + 1_000, {
+        sender: "孙经理", messageMeta: { chatId: "oc_p2p_arb", chatType: "p2p", messageId: "om_ask_a", messagePosition: "10" },
+      }),
+      imEvent("om_rep_a", "oc_p2p_arb", "孙经理", "已经发了", baseTs + 1_200, {
+        direction: "outgoing", messageMeta: { chatId: "oc_p2p_arb", chatType: "p2p", messageId: "om_rep_a", messagePosition: "11" },
+      }),
+      imEvent("om_ask_b", "oc_p2p_arb", "孙经理", "B问题：那压测报告今天能出吗？", baseTs + 1_400, {
+        sender: "孙经理", messageMeta: { chatId: "oc_p2p_arb", chatType: "p2p", messageId: "om_ask_b", messagePosition: "12" },
+      }),
+    ], baseTs + 1_500);
+    const arbCheck = await ledger.inspectOutgoingResolution({
+      events: arbBatch.inserted.filter((e) => e.direction !== "outgoing"),
+    });
+    expect([arbCheck.replied, arbCheck.settled]).toEqual([false, false]);
+
+    // 4) `#56` B1: Plain group messages without threadId/replyToMessageId keep a conversation-level situationKey (no fragmentation)
+    const plain1 = makeAssistantEvent({
+      appId: "lark:default", appLabel: "飞书", title: "研发大群", body: "第一条群消息",
+      messageMeta: { chatId: "oc_plain_grp", chatType: "group", messageId: "om_pg_1" },
+    });
+    const plain2 = makeAssistantEvent({
+      appId: "lark:default", appLabel: "飞书", title: "研发大群", body: "第二条群消息",
+      messageMeta: { chatId: "oc_plain_grp", chatType: "group", messageId: "om_pg_2" },
+    });
+    expect(deriveMatterSituationKey(plain1, [plain1])).toBe("lark:default:oc_plain_grp");
+    expect(deriveMatterSituationKey(plain2, [plain2])).toBe("lark:default:oc_plain_grp");
+    expect(buildAssistantMatterIdentity([plain1])?.messageId).toBe("om_pg_1");
+
+    // 5) MF-05 + wake_chat pre-wake outgoing recheck + `#56` B4 mandatory rule exemption
+    const wakeCalls: string[] = [];
+    const wakeMidGate = createDeferred(), wakeMidStarted = createDeferred();
+    let entCardId = "";
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      entCardId = upsertAssistantCardInDoc(doc, {
+        situationId: situationIdFromKey("lark:enterprise:oc_ent_1"),
+        situationKey: "lark:enterprise:oc_ent_1", kind: "alert",
+        sourceApp: "lark:enterprise", sourceLabel: "飞书企业号",
+        matterIdentity: { accountKey: "lark:enterprise", chatId: "oc_ent_1" },
+        title: "企业号独立提醒", summary: "跨账号受保护提醒", now: baseTs,
+      }).id;
+    }, BG);
+
+    let coordActionMode: "hijack_rule" | "cross_account_resolve" | "slow_wake" = "hijack_rule";
+    const ambientModel = {
+      completeZeroToolJson: vi.fn(async (req: { systemPrompt: string; userContent: string }) => {
+        if (!req.systemPrompt.includes("Kulo coordinator")) {
+          return JSON.stringify({
+            digest: "普通群消息", category: "work", disposition: "notify_brain",
+            urgency: "high", situationKey: "lark:default:oc_grp_b", title: "普通群消息", suggested: "verify",
+          });
+        }
+        if (coordActionMode === "hijack_rule") {
+          return JSON.stringify({
+            action: "wake_chat", kind: "alert", title: "越权唤醒尝试",
+            summary: "试图盗用A群规则穿透免打扰", matchedRuleIds: [ruleGrpA.id],
+          });
+        }
+        if (coordActionMode === "cross_account_resolve") {
+          return JSON.stringify({ action: "resolve_item", itemId: entCardId });
+        }
+        wakeMidStarted.resolve();
+        await wakeMidGate.promise;
+        return JSON.stringify({ action: "wake_chat", kind: "alert", title: "慢推理唤醒", summary: "慢推理唤醒" });
+      }),
+    };
+
+    const coord = reg(new AssistantCoordinator({
+      harness, ledger, ambientModel: ambientModel as never, agentName: () => "Kulo", envDisplayName: () => "MacBook",
+      isForegroundBusy: () => false, canMutateState: () => true, redact: idFn,
+      executeProactiveWake: async (i) => {
+        wakeCalls.push(i.title);
+        return { status: "woken", topicId: "root", wakeId: `w-${wakeCalls.length}` };
+      },
+      createDetachedOrchestratorConversation: async () => ({ id: 905 as ConversationId }),
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+    }));
+    const sorter = reg(new AssistantSorter({
+      ledger, ambientModel: ambientModel as never, redact: idFn, coalesceWindowMs: 5, maxCoalesceMs: 15,
+      getWatchConfig: async () => {
+        const s = await harness.snapshot(AssistantDoc, BG);
+        return { rules: s?.watchRules ?? [], quietHours: s?.quietHours };
+      },
+      onNotifyBrain: (esc) => coord.enqueueEscalation(esc),
+    }));
+
+    // Direct escalation on Group B where Coordinator tries to hijack Group A's once-rule `ruleGrpA`:
+    // Quiet hours are active (00:00-23:59) with `allowWatchRules: true`, so ONLY a real authorized watch rule could bypass quiet hours & wake!
+    const grpBEv = (await ingestLark(ledger, "b-grpb-hijack", [
+      imEvent("om_grpb_1", "oc_grp_b", "B群", "晚上一起吃饭", baseTs + 2_000, {
+        sender: "小张", messageMeta: { chatId: "oc_grp_b", chatType: "group", messageId: "om_grpb_1" },
+      }),
+    ], baseTs + 2_000)).inserted;
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-grpb", createdAt: baseTs + 2_000, appId: "lark:default", appLabel: "飞书",
+        category: "message", disposition: "notify_brain", urgency: "high",
+        digest: "晚上一起吃饭", eventIds: grpBEv.map((e) => e.id), situationKey: "lark:default:oc_grp_b",
+      },
+      events: grpBEv,
+    });
+    await coord.waitIdle();
+    expect(wakeCalls).toEqual([]);
+    const ruleAfterHijack = (await harness.snapshot(AssistantDoc, BG))!.watchRules!.find((r) => r.id === ruleGrpA.id)!;
+    expect([ruleAfterHijack.status, ruleAfterHijack.triggerCount ?? 0]).toEqual(["active", 0]);
+
+    // Cross-account resolve_item attempt (`lark:default` trying to resolve `lark:enterprise` card) MUST be blocked!
+    coordActionMode = "cross_account_resolve";
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-xacc-res", createdAt: baseTs + 2_500, appId: "lark:default", appLabel: "飞书",
+        category: "work", disposition: "notify_brain", urgency: "high",
+        digest: "跨账号核销尝试", eventIds: grpBEv.map((e) => e.id), situationKey: "lark:default:oc_grp_b",
+      },
+      events: grpBEv,
+    });
+    await coord.waitIdle();
+    expect((await harness.snapshot(AssistantDoc, BG))!.items.some((i) => i.id === entCardId)).toBe(true);
+
+    // `#56` B4: Deterministic mandatory watch rule (`紧急停机演练`) MUST NOT be swallowed by `suppressSettledReply`!
+    const detBatch = await ingestLark(ledger, "b-det-exempt", [
+      imEvent("om_det_in", "oc_det_p2p", "运维长", "今晚执行紧急停机演练", baseTs + 3_000, {
+        sender: "运维长", messageMeta: { chatId: "oc_det_p2p", chatType: "p2p", messageId: "om_det_in" },
+      }),
+      imEvent("om_det_out", "oc_det_p2p", "运维长", "收到", baseTs + 3_100, {
+        direction: "outgoing", messageMeta: { chatId: "oc_det_p2p", chatType: "p2p", messageId: "om_det_out" },
+      }),
+    ], baseTs + 3_200);
+    sorter.enqueue(detBatch.inserted);
+    await sleep(30);
+    await sorter.flushAll();
+    await coord.waitIdle();
+    expect((await harness.snapshot(AssistantDoc, BG))!.items.some((i) => i.situationId === situationIdFromKey("lark:default:oc_det_p2p"))).toBe(true);
+    expect(detRule.id).toBeTruthy();
+
+    // Disable quiet hours and verify `wake_chat` branch performs pre-wake live outgoing reply recheck after slow Coordinator inference!
+    await harness.commit(async (tx) => {
+      setQuietHoursInDoc(await tx.doc(AssistantDoc), { enabled: false });
+    }, BG);
+    coordActionMode = "slow_wake";
+    const slowWakeIn = (await ingestLark(ledger, "b-slow-wake-in", [
+      imEvent("om_sw_1", "oc_slow_wake", "刘总", "预算批复了吗？", baseTs + 4_000, {
+        sender: "刘总", messageMeta: { chatId: "oc_slow_wake", chatType: "p2p", messageId: "om_sw_1" },
+      }),
+    ], baseTs + 4_000)).inserted;
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-slow-wake", createdAt: baseTs + 4_000, appId: "lark:default", appLabel: "飞书",
+        category: "work", disposition: "notify_brain", urgency: "high",
+        digest: "预算批复了吗？", eventIds: slowWakeIn.map((e) => e.id), situationKey: "lark:default:oc_slow_wake",
+      },
+      events: slowWakeIn,
+    });
+    await wakeMidStarted.promise;
+    await ingestLark(ledger, "b-slow-wake-out", [
+      imEvent("om_sw_out", "oc_slow_wake", "刘总", "已经批复完毕了", baseTs + 4_200, {
+        direction: "outgoing", messageMeta: { chatId: "oc_slow_wake", chatType: "p2p", messageId: "om_sw_out" },
+      }),
+    ], baseTs + 4_200);
+    wakeMidGate.resolve();
+    await coord.waitIdle();
+    expect(wakeCalls).toEqual([]);
+  });
+
+  it("Gate 1 MF-09, MF-10 & #56 B2/B3/B5: enforces strict wake attribution, revokes deleted rules/rotated sessions on recovery, settles receipts, runs 2-phase notifications, and avoids in-flight duplicate alerts", async () => {
+    let delayNextMs = 0;
+    const modelQueue: Array<() => ReturnType<typeof txt>> = [];
+    const faux = fauxProvider({ provider: "openai", models: [{ id: "faux-g1-wake" }] });
+    faux.setResponses(Array.from({ length: 16 }, () => async () => {
+      if (delayNextMs > 0) {
+        const ms = delayNextMs;
+        delayNextMs = 0;
+        await sleep(ms);
+      }
+      return (modelQueue.shift() ?? (() => txt("[COORDINATOR_OK]")))();
+    }));
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const { hub } = await createHubFixture({
+      prefix: "kulo-gate1-mf09-", models, modelId: "faux-g1-wake",
+      config: { model: { defaultProvider: "openai", defaultModel: "faux-g1-wake", baseUrl: "http://127.0.0.1:9/v1" } },
+    });
+    await hub.configureAssistantNotifications({ enabled: true });
+    await configureFauxBackground(hub, "openai", "faux-g1-wake");
+
+    let liveRule!: P.AssistantWatchRule;
+    let delRule!: P.AssistantWatchRule;
+    await hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      ensureAssistantState(doc);
+      doc.lark = { enabled: true, selectedProfiles: ["default"] };
+      liveRule = createWatchRuleInDoc(doc, { label: "核心告警规则", mode: "continuous", apps: ["lark:default"], keywords: ["核心"] }, 1_000);
+      delRule = createWatchRuleInDoc(doc, { label: "待删除规则", mode: "continuous", apps: ["lark:default"], keywords: ["临时"] }, 1_000);
+    }, BG);
+
+    const rootConv = hub.rootConversation, rootCid = Number(rootConv.id), now = Date.now();
+
+    // 1) MF-09: Unattributed concurrent scheduled report (`ContentPublicationEntry` #42) MUST NOT be misclaimed as wake #41's outcome!
+    const fakeWakeReqId = "kulo:assistant-wake:wake-unanswered-41";
+    const wakeSub = await rootConv.submit({
+      type: "write", requestId: fakeWakeReqId,
+      entry: {
+        kind: CoordinatorEventEntry.kind,
+        data: { eventKind: "assistant_proactive_wake", wakeId: "wake-unanswered-41", situationId: "sit-41", createdAt: now },
+        model: [{ role: "user", content: "[KULO_ASSISTANT_WAKE] test", timestamp: now }],
+      } as never,
+    }, BG);
+    const wakeSettled = await wakeSub.wait(BG);
+    const wake41EntryId = Number(wakeSettled.entry!);
+    await appendPublication(rootConv, "【独立定时日报】并非本次 wake 产生的回复", "sched-unrelated-42", now + 10);
+
+    const outcome41 = await inspectWakeTurnOutcome(hub.harness, {
+      wakeId: "wake-unanswered-41", conversationId: rootCid, wakeEntryId: wake41EntryId,
+      requestId: fakeWakeReqId, contextOnly: false,
+    }, { timedOut: true });
+    expect(outcome41.kind).toBe("uncertain");
+    expect(outcome41.kind).not.toBe("published");
+
+    // 2) `#56` B2: `preExistingOwed` + `silent_decided` / `wake_owner` MUST NOT leak in `listRecoverableProactiveDeliveries`!
+    await hub.harness.commit(async (tx) => {
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-pre-owed-silent", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_pre_owed", situationKey: "lark:default:sit_pre_owed", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "带既有承诺的唤醒", summary: "审议后静默", preExistingOwed: true, ruleIds: [liveRule.id],
+        requestId: "kulo:assistant-wake:wake-pre-owed-silent", createdAt: now, updatedAt: now,
+      });
+      await settleProactiveDeliveryInTx(tx, proactiveDeliveryKey("wake-pre-owed-silent", "root", 1), {
+        reviewOutcome: "silent_decided", now: now + 50,
+      });
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-owner-handoff", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_wake_owner", situationKey: "lark:default:sit_wake_owner", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "转交负责人", summary: "转交后结清本轮审议", preExistingOwed: true, ruleIds: [liveRule.id],
+        requestId: "kulo:assistant-wake:wake-owner-handoff", createdAt: now, updatedAt: now,
+      });
+      await settleProactiveDeliveryInTx(tx, proactiveDeliveryKey("wake-owner-handoff", "root", 1), {
+        reviewOutcome: "prepared", disposition: "wake_owner", now: now + 60,
+      });
+    }, BG);
+    const pdSnapB2 = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(pdSnapB2.records[proactiveDeliveryKey("wake-pre-owed-silent", "root", 1)]).toMatchObject({
+      reviewOutcome: "silent_decided", deliveryStatus: "none", matterObligationPreserved: true,
+    });
+    expect(listRecoverableProactiveDeliveries(pdSnapB2)).toEqual([]);
+
+    // 3) MF-10 & `#56` B3: Deleted rule OR rotated conversationId revokes boot recovery AND settles `admitted` receipts!
+    const notifications: P.MainSessionNotificationEvent[] = [];
+    let failNextEmit = false;
+    const customWakeSvc = reg(new AssistantProactiveWakeService({
+      harness: hub.harness, redact: idFn, agentName: () => "Kulo",
+      canMutateState: () => true, isVoiceCallActive: () => false,
+      queueChat: (_t, fn) => fn(),
+      resolveWatchedTopic: async (topicId) => ({ topicId, conversation: rootConv }),
+      resumeIfNotRecovering: () => hub.harness.resume(),
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+      emitNotification: (ev) => {
+        if (failNextEmit) {
+          failNextEmit = false;
+          throw new Error("simulated_crash_before_notification_delivery");
+        }
+        notifications.push(ev);
+      },
+      fallbackTimeoutMs: 35,
+    }));
+
+    await hub.harness.commit(async (tx) => {
+      expect(await admitEventReceipts(tx, ["rcpt-del-rule"], now + 100, {
+        wakeId: "wake-del-rule", target: "root", generation: 1, ruleIds: [delRule.id],
+      })).toBe(true);
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-del-rule", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_del_rule", situationKey: "lark:default:sit_del_rule", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "已删规则提醒", summary: "重启前规则已删除", ruleIds: [delRule.id], receiptKeys: ["rcpt-del-rule"],
+        requestId: "kulo:assistant-wake:wake-del-rule", createdAt: now + 100, updatedAt: now + 100,
+      });
+      // Delete rule BEFORE crash recovery runs!
+      expect(deleteWatchRuleInDoc(await tx.doc(AssistantDoc), delRule.id)).toBe(true);
+
+      // Also admit a record bound to a stale conversationId (simulating root rotation 2 -> 7 before recovery)
+      expect(await admitEventReceipts(tx, ["rcpt-rot-conv"], now + 110, {
+        wakeId: "wake-rot-conv", target: "root", generation: 1, ruleIds: [liveRule.id],
+      })).toBe(true);
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-rot-conv", target: "root", conversationId: rootCid + 999, generation: 1, track: "requested",
+        situationId: "sit_rot_conv", situationKey: "lark:default:sit_rot_conv", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "旧会话提醒", summary: "会话已轮换", ruleIds: [liveRule.id], receiptKeys: ["rcpt-rot-conv"],
+        requestId: "kulo:assistant-wake:wake-rot-conv", createdAt: now + 110, updatedAt: now + 110,
+      });
+    }, BG);
+
+    expect(await customWakeSvc.reconcilePendingDeliveries(BG)).toBe(2);
+    expect(notifications).toHaveLength(0);
+    const pdAfterRevoke = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(pdAfterRevoke.records[proactiveDeliveryKey("wake-del-rule", "root", 1)]).toMatchObject({
+      reviewOutcome: "cancelled", deliveryStatus: "none", outcomeReason: "compensation_revoked",
+    });
+    expect(pdAfterRevoke.records[proactiveDeliveryKey("wake-rot-conv", "root", 1)]).toMatchObject({
+      reviewOutcome: "cancelled", deliveryStatus: "none", outcomeReason: "target_or_source_inactive",
+    });
+    // Both receipts MUST be settled to `complete` (`#56` B3)!
+    expect((await hub.harness.snapshot(DeliveryReceiptDoc, "rcpt-del-rule", BG))?.phase).toBe("complete");
+    expect((await hub.harness.snapshot(DeliveryReceiptDoc, "rcpt-rot-conv", BG))?.phase).toBe("complete");
+    expect((await hub.harness.snapshot(AssistantDoc, BG))?.items.some((i) => i.situationId === "sit_del_rule" || i.situationId === "sit_rot_conv")).toBe(false);
+
+    // 4) MF-10 Two-phase idempotent notification (crash after Phase 1 commit before notification send, with `skipAssistantCard: true`)!
+    await hub.harness.commit(async (tx) => {
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-2phase-crash", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_2phase", situationKey: "lark:default:sit_2phase", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "两阶段幂等补发", summary: "提交后崩溃不丢通知", skipAssistantCard: true, ruleIds: [liveRule.id],
+        requestId: "kulo:assistant-wake:wake-2phase-crash", createdAt: now + 200, updatedAt: now + 200,
+      });
+    }, BG);
+    failNextEmit = true;
+    await expect(customWakeSvc.reconcilePendingDeliveries(BG)).rejects.toThrow("simulated_crash_before_notification_delivery");
+    const midCrashSnap = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(midCrashSnap.records[proactiveDeliveryKey("wake-2phase-crash", "root", 1)]).toMatchObject({
+      deliveryStatus: "owed", notificationPending: true,
+    });
+    expect(listRecoverableProactiveDeliveries(midCrashSnap).map((r) => r.wakeId)).toEqual(["wake-2phase-crash"]);
+
+    expect(await customWakeSvc.reconcilePendingDeliveries(BG)).toBe(1);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]?.id).toBe("asst-wake-comp:wake-2phase-crash:1");
+    const postRecoverSnap = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(postRecoverSnap.records[proactiveDeliveryKey("wake-2phase-crash", "root", 1)]).toMatchObject({
+      deliveryStatus: "published",
+    });
+    expect(listRecoverableProactiveDeliveries(postRecoverSnap)).toEqual([]);
+
+    // 5) `#56` B5: Slow `in_flight` Requested wake exceeding `fallbackTimeoutMs` (35ms) does NOT prematurely fire fallback compensation!
+    notifications.length = 0;
+    delayNextMs = 95;
+    modelQueue.push(() => txt("慢回合正常提醒：请尽快批复核心工单"));
+    const slowWake = await customWakeSvc.executeWake({
+      situationId: "sit_slow_inflight", situationKey: "lark:default:sit_slow_inflight",
+      title: "核心慢回合", summary: "核心慢回合摘要", matchedRules: [liveRule], requested: true,
+      isCritical: false, priorUpdatedAt: 0,
+      digest: {
+        id: "dig-slow-if", createdAt: now + 500, appId: "lark:default", appLabel: "飞书",
+        category: "work", disposition: "notify_brain", urgency: "high",
+        digest: "核心慢回合摘要", eventIds: ["ev-slow-if"], situationKey: "lark:default:sit_slow_inflight",
+      },
+      events: [makeAssistantEvent({ appId: "lark:default", appLabel: "飞书", sender: "总监", title: "总监", body: "核心告警", occurredAt: now + 500 })],
+    });
+    expect(slowWake.status).toBe("woken");
+    const slowWakeId = (slowWake as { wakeId: string }).wakeId;
+    await sleep(50);
+    // At 50ms (> fallbackTimeoutMs=35ms), turn is still `placed` in flight -> 0 premature compensation notifications!
+    expect(notifications).toHaveLength(0);
+    await waitFor(async () => {
+      const rec = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records?.[proactiveDeliveryKey(slowWakeId, "root", 1)];
+      return rec?.deliveryStatus === "published" && rec?.outcomeReason === "assistant_replied" ? rec : undefined;
+    }, 5_000);
+    expect(notifications).toHaveLength(0);
+  });
+
+  it("Gate 1 MF-11, MF-12, #56 N1 & Section 3.2: keeps toolCall/toolResult adjacent in multi-step tool loops, isolates post-clear memory-scoped publications, scopes attachNext, and prevents ACP/Pi cursor holes on 25 long pubs & concurrent steer", async () => {
+    // 1) Unit guard on `findSafeTurnUserInsertionIndex` (`#56` N1) + `computeNextSyncedEntryId` / `computeNextConsumedPublications` (MF-11)
+    expect(findSafeTurnUserInsertionIndex([
+      { role: "user", content: "step1" },
+      { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "kulo_status", arguments: {} }] },
+      { role: "toolResult" },
+    ])).toBe(0);
+    expect(findSafeTurnUserInsertionIndex([
+      { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "kulo_status", arguments: {} }] },
+      { role: "toolResult" },
+    ])).toBeNull();
+    expect(computeNextSyncedEntryId({
+      sameClient: true, prevSyncedThroughEntryId: 40, inputEntryIds: [67],
+      fallbackInputEntryId: 41, highestReplayedEntryId: undefined, firstSkippedUserId: 41,
+    })).toBe(40);
+    expect(computeNextConsumedPublications({
+      sameClient: true, conversationId: 1, inputEntryIds: [67],
+      prevThroughEntryId: 40, replayedRefs: ["pub:1:42", "pub:1:43"],
+      scannedThroughEntryId: 67, firstSkippedPublicationId: 44, wakeRefFn: wakeConsumptionRef,
+    }).consumedPublicationThroughEntryId).toBe(43);
+
+    // 2) Section 3.2 `selectPendingAttachNext`: unscoped note (`projectScope: undefined`) MUST NOT wildcard-inject into project-bound conversation!
+    const unscopedDoc = {
+      records: {},
+      attachNext: {
+        "1": [{ id: "att-unscoped", conversationId: 1, topicId: "root", summary: "全局无项目便签", createdAt: Date.now() }],
+      },
+    };
+    expect(selectPendingAttachNext(unscopedDoc, 1, "proj-bound:grant-1", idFn).ids).toEqual([]);
+    expect(selectPendingAttachNext(unscopedDoc, 1, null, idFn).ids).toEqual(["att-unscoped"]);
+
+    // 3) End-to-end dual-brain verification:
+    //    - Built-in multi-step parallel tool loop (`toolCall` + `toolResult` adjacency on Step 2, `#56` N1)
+    //    - Aborted turn retains `attachNext` (Section 3.2)
+    //    - Memory clear isolates pre-clear publications while allowing post-clear `publicationMemoryScopeInTx` publications (MF-12)
+    //    - ACP/Pi 25 long publications never skip `#41` and replay remaining trimmed publications on next turn (MF-11)
+    //    - ACP/Pi `#41` running while `#42` publication written + `#43` steer absorbed still replays `#42` on next turn (MF-11)
+    const steerTurnStarted = createDeferred();
+    let holdNextAcpTurn = false;
+    let toolLoopStep = 0;
+    let failNextApiForAbort = false;
+
+    const fx = await openDualBrainHub({
+      enableMainBrain: false,
+      onApiTurn: (req, idx) => {
+        if (failNextApiForAbort) {
+          failNextApiForAbort = false;
+          return txt("", { stopReason: "aborted", errorMessage: "simulated_mid_turn_abort" });
+        }
+        const lastMsg = req.messages.at(-1);
+        if (toolLoopStep === 0 && JSON.stringify(req.messages).includes("请调用工具检查状态并顺带汇报")) {
+          toolLoopStep = 1;
+          return fauxAssistantMessage([
+            fauxToolCall("kulo_status", {}, { id: "tc-par-1" }),
+            fauxToolCall("kulo_status", {}, { id: "tc-par-2" }),
+          ], { stopReason: "toolUse" });
+        }
+        if (toolLoopStep === 1 && lastMsg?.role === "toolResult") {
+          toolLoopStep = 2;
+          return txt("tool-loop-completed-cleanly");
+        }
+        const serialized = JSON.stringify(req.messages);
+        if (serialized.includes("清理后新简报：新备份窗口改到周六")) {
+          const leakedOld = serialized.includes("清理前旧简报：旧备份窗口定于周三");
+          return txt(`post-clear-scope-ok:new=true:old=${String(leakedOld)}`);
+        }
+        return txt(`api-generic-${idx}`);
+      },
+      onAcpTurn: async (turn) => {
+        if (holdNextAcpTurn && !turn.isSteer) {
+          holdNextAcpTurn = false;
+          steerTurnStarted.resolve();
+          // Keep activePromptId open until the incoming ACP steer preempts it (`isSteer === true`).
+          return;
+        }
+        if (turn.isSteer) {
+          turn.emitText("acp-steered-41-43-done");
+          turn.finish("end_turn");
+          return;
+        }
+        turn.emitText(`acp-ok:${turn.promptText.includes("未消费41号消息") ? "has41" : "no41"}:${turn.promptText.includes("并发发布42：网关限流800QPS") ? "has42" : "no42"}`);
+        turn.finish("end_turn");
+      },
+    });
+    const { hub, acp, seenApiRequests, setAcpEnabled, waitReply } = fx;
+    const rootConv = hub.rootConversation, rootCid = Number(rootConv.id);
+
+    // 3A) Aborted/failed built-in API turn MUST NOT consume `attachNext` before a clean final answer commits!
+    await enqueuePrivateAttachNext(hub.harness, {
+      id: "att-survive-abort", conversationId: rootCid, topicId: "root", projectScope: null,
+      summary: "中途取消不丢失的待办便签", createdAt: Date.now(),
+    }, BG);
+    await appendPublication(rootConv, "【工具循环前正式简报】集群健康度100%", "pub-before-tool-loop");
+
+    failNextApiForAbort = true;
+    await hub.sendUserMessage("先发一条中途失败中止的请求", { requestId: "req-abort-keep-attach" }, BG).catch(() => {});
+    await waitFor(async () => (!(await hub.getTopicView("root", BG)).live.busy ? true : undefined), 5_000);
+    const afterAbortAttach = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext?.[String(rootCid)] ?? [];
+    expect(afterAbortAttach.map((x) => x.id)).toContain("att-survive-abort");
+
+    // 3B) Multi-step parallel tool loop (`#56` N1): Step 2 request MUST keep `assistant(toolCall)` immediately adjacent to `toolResult`s!
+    await hub.sendUserMessage("请调用工具检查状态并顺带汇报", { requestId: "req-tool-loop-n1" }, BG);
+    await waitReply("tool-loop-completed-cleanly");
+    const step2Messages = seenApiRequests.at(-1)!.messages;
+    const tcAsstIdx = step2Messages.findIndex((m) =>
+      m.role === "assistant" && Array.isArray(m.content) && m.content.some((b) => b.type === "toolCall" && b.id === "tc-par-1"));
+    expect(tcAsstIdx).toBeGreaterThan(0);
+    expect(step2Messages[tcAsstIdx + 1]?.role).toBe("toolResult");
+    expect(step2Messages[tcAsstIdx + 2]?.role).toBe("toolResult");
+    expect(JSON.stringify(step2Messages.slice(0, tcAsstIdx))).toContain("<kulo_delivered_publications>");
+    expect(JSON.stringify(step2Messages.slice(0, tcAsstIdx))).toContain("中途取消不丢失的待办便签");
+    // Now that Step 2's final answer committed to disk, `attachNext` IS consumed!
+    expect((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext?.[String(rootCid)] ?? []).toEqual([]);
+
+    // 3C) MF-12: Clear memory (`clearTargetEpoch` bump) -> pre-clear publication isolated, post-clear `publicationMemoryScopeInTx` publication recalled!
+    await appendPublication(rootConv, "清理前旧简报：旧备份窗口定于周三", "pub-pre-clear");
+    await hub.harness.commit(async (tx) => {
+      const mem = await tx.doc(BuiltinMemoryDoc);
+      mem.clearTargetEpoch = (mem.clearTargetEpoch ?? 0) + 1;
+      mem.clearedAt = Date.now();
+    }, BG);
+    await hub.harness.commit(async (tx) => {
+      const memScope = await publicationMemoryScopeInTx(tx);
+      expect(typeof memScope).toBe("string");
+      await tx.appendEntry(ContentPublicationEntry, rootConv.id, {
+        data: {
+          parts: [{ type: "markdown", partId: "pub-post-clear", text: "清理后新简报：新备份窗口改到周六" }],
+          fallbackText: "清理后新简报：新备份窗口改到周六",
+          createdAt: Date.now(),
+          projectScope: null,
+          memoryScope: memScope,
+        } as unknown as ContentPublicationData & JsonObject,
+      });
+    }, BG);
+    await hub.sendUserMessage("汇报一下最新备份窗口安排", { requestId: "req-post-clear-pub" }, BG);
+    await waitReply("post-clear-scope-ok:new=true:old=false");
+
+    // 3D) MF-11 Scenario 1: Switch to ACP, establish baseline cursor, write unconsumed `#41` + 25 long publications (`>24,000` chars) + `#67`!
+    await setAcpEnabled(true);
+    const rootBeforeAcp = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics.root!;
+    await hub.patchTopic("root", {
+      assistant: {
+        mainBrain: { provider: "acp:antigravity", modelId: "gemini-4-neon", clientId: "antigravity:local", thinkingLevel: "medium" },
+        defaultModel: "", thinkingLevel: "medium",
+      },
+      expectedConversationId: rootCid, expectedAssistantRevision: rootBeforeAcp.assistantRevision ?? 0,
+    }, BG);
+    await hub.sendUserMessage("建立外置会话基线游标", { requestId: "req-acp-base-40" }, BG);
+    await waitReply("acp-ok:");
+
+    const baseCursor = (await hub.harness.snapshot(MainBrainStateDoc, BG))!.sessions![String(rootCid)]!.syncedThroughEntryId!;
+    const u41Id = await appendQueuedUserEntry(rootConv, "未消费41号消息：请务必保留这条关键用户指令", "req-u41-gap");
+    expect(u41Id).toBeGreaterThan(baseCursor);
+
+    const longPubIds: number[] = [];
+    for (let i = 1; i <= 25; i++) {
+      const longText = `【长简报#${String(i).padStart(2, "0")}】${"关键交付内容摘录与指标审计明细。".repeat(95)}`;
+      longPubIds.push(await appendPublication(rootConv, longText, `pub-long-${i}`));
+    }
+    const lastLongPubId = longPubIds.at(-1)!;
+
+    await hub.sendUserMessage("发送67号消息检查41号是否被挤掉", { requestId: "req-u67-after-25pubs" }, BG);
+    await waitReply("acp-ok:has41:");
+    const turn67Prompt = acp.seenPrompts.at(-1)!;
+    expect(turn67Prompt).toContain("未消费41号消息：请务必保留这条关键用户指令");
+    expect(turn67Prompt).toContain("【长简报#01】");
+    expect(turn67Prompt).not.toContain("【长简报#25】");
+
+    const bindAfter67 = (await hub.harness.snapshot(MainBrainStateDoc, BG))!.sessions![String(rootCid)]!;
+    expect(bindAfter67.consumedPublicationThroughEntryId!).toBeLessThan(lastLongPubId);
+
+    // Next foreground turn catches up the remaining trimmed publications (`..#25`) and advances publication cursor past `lastLongPubId`!
+    await hub.sendUserMessage("继续同步剩余长简报", { requestId: "req-u68-catchup-pubs" }, BG);
+    await waitFor(async () => (acp.seenPrompts.at(-1)?.includes("【长简报#25】") ? true : undefined), 6_000);
+    await waitFor(async () => (!(await hub.getTopicView("root", BG)).live.busy ? true : undefined), 6_000);
+    const bindAfter68 = (await hub.harness.snapshot(MainBrainStateDoc, BG))!.sessions![String(rootCid)]!;
+    expect(bindAfter68.consumedPublicationThroughEntryId!).toBeGreaterThanOrEqual(lastLongPubId);
+
+    // 3E) MF-11 Scenario 2: While `#41` is actively running, write publication `#42` and absorb steer `#43` (`syncedThroughEntryId` -> 43);
+    //     next turn `#44` MUST independently scan and replay `#42`!
+    holdNextAcpTurn = true;
+    const turn41Promise = hub.sendUserMessage("开始执行耗时回合41", { requestId: "req-concurrent-41" }, BG);
+    await steerTurnStarted.promise;
+
+    const concurrentPub42Id = await appendPublication(rootConv, "并发发布42：网关限流800QPS", "pub-concurrent-42");
+    const steer43Promise = hub.sendUserMessage("运行中补充steer消息43", { requestId: "req-steer-43", whenBusy: "steer" }, BG);
+    await Promise.all([turn41Promise, steer43Promise]);
+    await waitReply("acp-steered-41-43-done");
+
+    const bindAfterSteer = (await hub.harness.snapshot(MainBrainStateDoc, BG))!.sessions![String(rootCid)]!;
+    expect(bindAfterSteer.syncedThroughEntryId!).toBeGreaterThan(concurrentPub42Id);
+    expect(bindAfterSteer.consumedPublicationThroughEntryId!).toBeLessThan(concurrentPub42Id);
+
+    await hub.sendUserMessage("下一轮44询问并发交付结果", { requestId: "req-after-steer-44" }, BG);
+    await waitReply("acp-ok:no41:has42");
+    expect(acp.seenPrompts.at(-1)).toContain("并发发布42：网关限流800QPS");
+    const bindAfter44 = (await hub.harness.snapshot(MainBrainStateDoc, BG))!.sessions![String(rootCid)]!;
+    expect(bindAfter44.consumedPublicationThroughEntryId!).toBeGreaterThanOrEqual(concurrentPub42Id);
   });
 });

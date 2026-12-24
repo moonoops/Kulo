@@ -138,8 +138,7 @@ export class AssistantSorter {
       }
       const m = ev.messageMeta;
       const matterBucket = m?.threadId ? `thread:${m.threadId}`
-        : m?.replyToMessageId ? `msg:${m.replyToMessageId}`
-        : (m?.chatType === "group" || m?.chatType === "topic") && m.messageId ? `msg:${m.messageId}` : undefined;
+        : m?.replyToMessageId ? `msg:${m.replyToMessageId}` : undefined;
       const key = JSON.stringify([ev.driverId, ev.appId, m?.chatId || ev.threadHint || ev.sender || ev.title || "default",
         matterBucket, m?.backfill, ev.pendingRuleVersions]);
       let b = this.#buckets.get(key);
@@ -220,9 +219,15 @@ export class AssistantSorter {
       await this.opt.onAnalyzed?.(events);
     };
     if (revoked) return reject();
-    const suppressSettledReply = async (policyVersion = "mandatory-v1", modelVersion?: string) => {
+    const baseline = prepareSorter(events, rules, now);
+    const { deterministicMatches, semanticCandidates } = baseline;
+    const detIds = deterministicMatches.map((r) => r.id);
+    const all = [...deterministicMatches, ...semanticCandidates];
+    const versions = (rs: P.AssistantWatchRule[]) => Object.fromEntries(rs.map((r) => [r.id, ruleVersion(r)]));
+    const mandatory = detIds.length > 0 || baseline.requiredAlert;
+    const checkOrSuppressSettledReply = async (exemptSuppression: boolean, policyVersion = "mandatory-v1", modelVersion?: string) => {
       const outCheck = await this.opt.ledger.inspectOutgoingResolution({ events, situationKey, matter: matterIdentity });
-      if (!outCheck.replied || !outCheck.settled) return outCheck;
+      if (!outCheck.replied || !outCheck.settled || exemptSuppression) return outCheck;
       const tgt = sample.title || sample.sender || sample.appLabel;
       await this.#save(
         sample,
@@ -234,14 +239,8 @@ export class AssistantSorter {
       await this.opt.onAnalyzed?.(events);
       return null;
     };
-    let liveOutgoing = await suppressSettledReply();
+    let liveOutgoing = await checkOrSuppressSettledReply(mandatory);
     if (!liveOutgoing) return;
-    const baseline = prepareSorter(events, rules, now);
-    const { deterministicMatches, semanticCandidates } = baseline;
-    const detIds = deterministicMatches.map((r) => r.id);
-    const all = [...deterministicMatches, ...semanticCandidates];
-    const versions = (rs: P.AssistantWatchRule[]) => Object.fromEntries(rs.map((r) => [r.id, ruleVersion(r)]));
-    const mandatory = detIds.length > 0 || baseline.requiredAlert;
     const needsModel = !mandatory || semanticCandidates.length > 0;
     this.#calls = this.#calls.filter((t) => now - t < 60_000);
     let parsed: S.SorterParsedResult | undefined, modelVersion: string | undefined;
@@ -283,7 +282,7 @@ export class AssistantSorter {
       if (!await recheck()) return;
       const current = await this.opt.getWatchConfig?.();
       if (current?.isAppActive?.(sample.appId) === false) return reject(policyVersion, modelVersion);
-      liveOutgoing = await suppressSettledReply(policyVersion, modelVersion);
+      liveOutgoing = await checkOrSuppressSettledReply(mandatory || Boolean(parsed?.matchedRuleIds?.length), policyVersion, modelVersion);
       if (!liveOutgoing) return;
     }
     const pending = !parsed && (semanticCandidates.length || !mandatory) ? versions(semanticCandidates) : undefined;

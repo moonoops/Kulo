@@ -12,6 +12,7 @@ import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import { assertDeliveryIntent, DeliveryReceiptDoc, writeDeliveryReceipt, type DeliveryAck, type DeliveryIntent, type DeliveryReceipt } from "./delivery-receipts.js";
+import { publicationMemoryScopeInTx } from "./native-memory-scope.js";
 import { applyTopicPreview, ensureDefaultRootTopic, KuloStateDoc, listSortedTopics, summarizeTopicPreview, type KuloDurableState } from "./state.js";
 import { ContentPublicationEntry, type ContentPublicationData } from "./ui-cards.js";
 
@@ -85,6 +86,7 @@ function matchesOutgoing(
     title: item.title || sit?.title,
     minOccurredAt: item.updatedAt - 60_000,
     matter: item.matterIdentity ?? sit?.matterIdentity,
+    incomingMessageIds: sit?.incomingMessageIds?.length ? new Set(sit.incomingMessageIds) : undefined,
   }, ev);
 }
 
@@ -240,13 +242,35 @@ export class AssistantCoordinator {
     }
     const priorSit = snap!.situations?.[sitId] ?? (recipient ? undefined : S.findSituationByKey(snap!, cleanKey));
     const matterIdentity = input.matterIdentity ?? (input.events.length ? S.buildAssistantMatterIdentity(input.events) : priorSit?.matterIdentity);
-    // Stage 2 Pre-Delivery Live Outgoing Reply Recheck
+    const incomingMsgIds = S.collectIncomingMessageIds(input.events);
+    const activeItems = S.selectActiveAssistantItems(snap!.items, now);
+    const activeRules = (snap!.watchRules ?? []).filter((r) => Pr.isWatchRuleActiveAt(r, now)), ruleById = new Map(activeRules.map((r) => [r.id, r]));
+    const target = scoped ? recipient!.topicId : priorSit?.linkedTopicId ?? "root";
+    const eventRuleCtx = { events: input.events, sourceApp: d.appId };
+    const requested = recipient?.ruleIds ?? input.matchedRuleIds ?? [];
+    const preIds = requested.filter((id) => {
+      const r = ruleById.get(id);
+      if (!r || (r.targetTopicId ?? "root") !== target) return false;
+      if (recipient && !sameDispatchRule(r, input.decision)) return false;
+      return S.doesWatchRuleStructurallyMatchEvents(r, input.events, d.appId);
+    });
+    const evalStruct = input.events.length
+      ? Pr.evaluateWatchRulesForEvents(activeRules.filter((r) => (r.targetTopicId ?? "root") === target), input.events, now)
+      : { deterministicMatches: [] as P.AssistantWatchRule[], semanticCandidates: [] as P.AssistantWatchRule[] };
+    const directDetIds = !input.decision ? evalStruct.deterministicMatches.map((r) => r.id) : [];
+    const effectivePreIds = [...new Set([...preIds, ...directDetIds])];
+    const hasDet = directDetIds.length > 0 || preIds.some((id) => input.deterministicRuleIds?.includes(id));
+    const isRequested = effectivePreIds.length > 0;
+    const isPreCritical = isCriticalSafetyAlert({ sourceApp: d.appId, title: input.decision?.title ?? d.appLabel, summary: d.digest })
+      || input.events.some((e) => isCriticalSafetyAlert({ sourceApp: e.appId, title: e.title, summary: e.body }));
+
+    // Stage 2 Pre-Delivery Live Outgoing Reply Recheck (exempt mandatory deterministic watch rules & critical safety alerts, `#56` B4)
     const liveOutgoing = input.events.length
       ? await h.ledger.inspectOutgoingResolution({ events: input.events, situationKey: cleanKey, matter: matterIdentity })
       : { replied: false, settled: false };
-    if (liveOutgoing.replied && liveOutgoing.settled) {
+    if (liveOutgoing.replied && liveOutgoing.settled && !hasDet && !isPreCritical) {
       await this.#commitItems((doc, ts) => S.resolveAssistantItemInDoc(
-        doc, (i) => i.situationId === sitId && S.isSameAssistantAppFamily(i.sourceApp, d.appId), ts,
+        doc, (i) => i.situationId === sitId && S.isCompatibleAssistantAccount(i.sourceApp, d.appId, i.matterIdentity, matterIdentity), ts,
       ));
       if (recipient) {
         recipient.outcome = "suppressed";
@@ -255,16 +279,6 @@ export class AssistantCoordinator {
       return;
     }
     const partialPromiseEv = (liveOutgoing.replied && !liveOutgoing.settled ? liveOutgoing.promiseEvent : undefined) ?? input.outgoingPromiseEvent;
-    const activeItems = S.selectActiveAssistantItems(snap!.items, now);
-    const activeRules = (snap!.watchRules ?? []).filter((r) => Pr.isWatchRuleActiveAt(r, now)), ruleById = new Map(activeRules.map((r) => [r.id, r]));
-    const requested = recipient?.ruleIds ?? input.matchedRuleIds ?? [];
-    const preIds = requested.filter((id) => {
-      const r = ruleById.get(id);
-      return !!r && (!recipient || ((r.targetTopicId ?? "root") === recipient.topicId && sameDispatchRule(r, input.decision)));
-    });
-    const hasDet = preIds.some((id) => input.deterministicRuleIds?.includes(id));
-    const isRequested = preIds.length > 0;
-    const target = scoped ? recipient!.topicId : priorSit?.linkedTopicId ?? "root";
     const keys = recipient && eventReceiptKeys(input.events, target, input.decision?.candidateRules ? undefined : requested);
     if (recipient) {
       recipient.topicId = target;
@@ -300,7 +314,7 @@ export class AssistantCoordinator {
       const committedPromise = await this.#commitItems(async (doc, ts, tx) => {
         S.ensureAssistantState(doc);
         if (!S.isAssistantAppActive(doc, d.appId)) return null;
-        if (keys && (!await admitRules(tx, doc, preIds.map((id) => ruleById.get(id)!), target, ts, h.available) || !await available())) {
+        if (keys && (!await admitRules(tx, doc, preIds.map((id) => ruleById.get(id)!), target, ts, h.available, false, eventRuleCtx) || !await available())) {
           if (recipient) { recipient.outcome = "invalid"; recipient.reason = "admission_revoked"; }
           return null;
         }
@@ -310,7 +324,8 @@ export class AssistantCoordinator {
         }
         const card = S.upsertAssistantCardInDoc(doc, compact({
           situationId: sitId, situationKey: cleanKey, kind: "alert" as const, sourceApp: d.appId,
-          matterIdentity, linkedTopicId: keys && target !== "root" ? target : undefined,
+          matterIdentity, incomingMessageIds: incomingMsgIds,
+          linkedTopicId: keys && target !== "root" ? target : undefined,
           sourceLabel: d.appLabel, title: pTitle, summary: pSummary, eventIds: d.eventIds, now: ts,
         }));
         const sit = doc.situations[sitId]!;
@@ -324,6 +339,13 @@ export class AssistantCoordinator {
       if (recipient && committedPromise) recipient.reason = "partial_reply_obligation";
       return Boolean(committedPromise);
     }
+
+    // MF-05: Coordinator model may ONLY intersect/narrow pre-authorized candidate rules that structurally match this event & target.
+    const candidateRulesForCoord = input.decision
+      ? effectivePreIds.map((id) => ruleById.get(id)).filter((r): r is P.AssistantWatchRule => Boolean(r))
+      : [...new Map([...effectivePreIds.map((id) => ruleById.get(id)).filter((r): r is P.AssistantWatchRule => Boolean(r)), ...evalStruct.semanticCandidates].map((r) => [r.id, r])).values()];
+    const allowedCoordRuleIds = new Set(candidateRulesForCoord.map((r) => r.id));
+
     let dec: S.CoordinatorDecision;
     // Only bypass Coordinator context reasoning for rulesOnly (no model) or already-verified Requested watch rules.
     if (input.decision && (input.rulesOnly || isRequested)) {
@@ -334,11 +356,12 @@ export class AssistantCoordinator {
       const userContent = S.buildCoordinatorPromptPayload(compact({
         digest: d, events: input.events, recentDigests, truncated, activeItems,
         sorterTitle: input.decision?.title, sorterSuggested: input.decision?.suggested,
-        watchRulesPrompt: Pr.formatWatchRulesForPrompt(activeRules) || undefined, matchedRuleIds: preIds.length ? preIds : undefined,
+        watchRulesPrompt: Pr.formatWatchRulesForPrompt(candidateRulesForCoord) || undefined,
+        matchedRuleIds: effectivePreIds.length ? effectivePreIds : undefined,
       }));
       dec = await withAssistantTimeout(this.#ctrls, 25_000, (signal) => h.ambientModel.completeZeroToolJson({
         systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900, signal,
-      })).then((raw) => S.parseCoordinatorDecision(raw, new Set(ruleById.keys())))
+      })).then((raw) => S.parseCoordinatorDecision(raw, allowedCoordRuleIds))
         .catch(() => {
           if (input.decision && (d.urgency === "high" || d.appId === "home-assistant" || d.category === "security")) {
             return {
@@ -350,14 +373,17 @@ export class AssistantCoordinator {
         });
     }
     if (this.#closed) return;
-    const matchedRules = [...new Set([...preIds, ...(dec.matchedRuleIds ?? [])])].map((id) => ruleById.get(id)).filter((r): r is P.AssistantWatchRule => Boolean(r));
+    const modelAuthorizedIds = (dec.matchedRuleIds ?? []).filter((id) => allowedCoordRuleIds.has(id));
+    const matchedRules = [...new Set([...effectivePreIds, ...modelAuthorizedIds])]
+      .map((id) => ruleById.get(id))
+      .filter((r): r is P.AssistantWatchRule => r !== undefined && S.doesWatchRuleStructurallyMatchEvents(r, input.events, d.appId));
     if (!input.decision && hasDet && dec.action !== "resolve_item") dec = { ...dec, action: "wake_chat", kind: "alert" };
     if (dec.action === "ignore") return;
     if (this.#gated()) return "deferred";
     const snapRef = [...input.events].reverse().find((e) => e.snapshotRef)?.snapshotRef;
     const envName = input.events.at(-1) ? h.envDisplayName(input.events.at(-1)!.envId) : undefined;
     const title = this.#rd(dec.title || input.decision?.title || d.appLabel, 80), summary = this.#rd(dec.summary || d.digest, 300);
-    const isCritical = isCriticalSafetyAlert({ sourceApp: d.appId, title, summary });
+    const isCritical = isPreCritical || isCriticalSafetyAlert({ sourceApp: d.appId, title, summary });
     // Unrequested right-rail noise guard: drop low-urgency or crowded unmerged passive FYI items.
     if (!isRequested && !matchedRules.length && !isCritical && dec.action === "upsert_card") {
       const candKind = dec.kind ?? (d.urgency === "high" ? "alert" : "fyi");
@@ -369,12 +395,29 @@ export class AssistantCoordinator {
     }
     if (dec.action === "resolve_item") {
       await this.#commitItems((doc, ts) => S.resolveAssistantItemInDoc(
-        doc, (i) => (i.id === (dec.itemId ?? `asst-${sitId}`) || i.situationId === sitId) && S.isSameAssistantAppFamily(i.sourceApp, d.appId), ts,
+        doc,
+        (i) => (i.id === (dec.itemId ?? `asst-${sitId}`) || i.situationId === sitId)
+          && S.canCoordinatorOperateOnItem({
+            mode: "resolve", item: i, itemSituation: doc.situations[i.situationId],
+            incomingApp: d.appId, incomingMatter: matterIdentity, targetTopicId: target,
+          }),
+        ts,
       ));
       return;
     }
     const quietSuppressed = Pr.isWithinQuietHours(snap!.quietHours, now) && !isCritical && !(matchedRules.length > 0 && snap!.quietHours?.allowWatchRules === true);
     if (dec.action === "wake_chat" && !quietSuppressed && h.executeProactiveWake) {
+      // Pre-wake live outgoing reply recheck after Coordinator inference (MF-04)
+      if (input.events.length && !hasDet && !isCritical) {
+        const preWakeOut = await h.ledger.inspectOutgoingResolution({ events: input.events, situationKey: cleanKey, matter: matterIdentity });
+        if (preWakeOut.replied && preWakeOut.settled) {
+          await this.#commitItems((doc, ts) => S.resolveAssistantItemInDoc(
+            doc, (i) => i.situationId === sitId && S.isCompatibleAssistantAccount(i.sourceApp, d.appId, i.matterIdentity, matterIdentity), ts,
+          ));
+          if (recipient) { recipient.outcome = "suppressed"; recipient.reason = "already_replied"; }
+          return;
+        }
+      }
       const out = await h.executeProactiveWake(compact({
         situationId: sitId, situationKey: cleanKey, digest: d, events: input.events, title, summary, envName,
         matterIdentity, requested: isRequested || matchedRules.length > 0 || undefined,
@@ -395,12 +438,14 @@ export class AssistantCoordinator {
     }
     const kind: P.AssistantItemKind = dec.action === "wake_chat" ? "alert" : (dec.kind ?? (d.urgency === "high" ? "alert" : "fyi"));
     const prior = dec.itemId ? activeItems.find((i) => i.id === dec.itemId) : undefined;
-    const allowMerge = Boolean(prior && !P.isAssistantDecisionItem(prior) && d.appId !== "home-assistant"
-      && prior.sourceApp !== "home-assistant" && S.isSameAssistantAppFamily(prior.sourceApp, d.appId));
+    const allowMerge = Boolean(prior && S.canCoordinatorOperateOnItem({
+      mode: "merge", item: prior, itemSituation: snap!.situations?.[prior.situationId],
+      incomingApp: d.appId, incomingMatter: matterIdentity, targetTopicId: target,
+    }));
     const committed = await this.#commitItems(async (doc, ts, tx) => {
       S.ensureAssistantState(doc);
       if (!S.isAssistantAppActive(doc, d.appId)) return null;
-      if (input.events.length) {
+      if (input.events.length && !hasDet && !isCritical) {
         const recheckOut = await h.ledger.inspectOutgoingResolution({ events: input.events, situationKey: cleanKey, matter: matterIdentity });
         if (recheckOut.replied && recheckOut.settled) {
           if (recipient) { recipient.outcome = "suppressed"; recipient.reason = "already_replied"; }
@@ -409,7 +454,10 @@ export class AssistantCoordinator {
       }
       const live = allowMerge && prior ? doc.items.find((i) => i.id === prior.id) : undefined;
       if (allowMerge && prior && !live && doc.situations[prior.situationId]?.status === "dismissed") return null;
-      if (live && (P.isAssistantDecisionItem(live) || !S.isSameAssistantAppFamily(live.sourceApp, d.appId))) return null;
+      if (live && !S.canCoordinatorOperateOnItem({
+        mode: "merge", item: live, itemSituation: doc.situations[live.situationId],
+        incomingApp: d.appId, incomingMatter: matterIdentity, targetTopicId: target,
+      })) return null;
       const tSitId = live ? live.situationId : sitId, tKey = live ? this.#rd(doc.situations[tSitId]?.key ?? cleanKey, 160) : cleanKey;
       const tKind = live?.kind === "alert" ? "alert" : kind;
       if (!live) {
@@ -417,21 +465,23 @@ export class AssistantCoordinator {
         if ((cur?.status === "dismissed" && (priorSit?.status !== "dismissed" || cur.updatedAt > (priorSit?.updatedAt ?? 0)))
           || doc.items.some((i) => i.situationId === sitId && P.isAssistantDecisionItem(i))) return null;
       }
-      if (keys && (!await admitRules(tx, doc, matchedRules, target, ts, h.available) || !await available())) {
+      if (keys && (!await admitRules(tx, doc, matchedRules, target, ts, h.available, false, eventRuleCtx) || !await available())) {
         if (recipient) { recipient.outcome = "invalid"; recipient.reason = "admission_revoked"; }
         return null;
       }
-      if (keys && !await claimEvents(tx, keys, ts, preIds)) {
+      if (keys && !await claimEvents(tx, keys, ts, effectivePreIds)) {
         if (recipient) recipient.outcome = "deduplicated";
         return null;
       }
+      const prevSitMatter = doc.situations[tSitId]?.matterIdentity;
+      const effectiveMatter = live ? (prevSitMatter?.chatId ? prevSitMatter : (matterIdentity ?? prevSitMatter)) : matterIdentity;
       S.upsertAssistantCardInDoc(doc, compact({
         situationId: tSitId, situationKey: tKey, kind: tKind, sourceApp: d.appId,
-        matterIdentity: live ? (doc.situations[tSitId]?.matterIdentity ?? matterIdentity) : matterIdentity,
+        matterIdentity: effectiveMatter, incomingMessageIds: incomingMsgIds,
         linkedTopicId: keys && target !== "root" ? target : undefined,
         sourceLabel: d.appLabel, envName, title, summary, snapshotRef: snapRef, eventIds: d.eventIds, now: ts, rulesOnly: input.rulesOnly,
       }));
-      if (keys && !quietSuppressed && preIds.length) S.recordWatchRulesTriggeredInDoc(doc, preIds, ts, tSitId);
+      if (keys && !quietSuppressed && effectivePreIds.length) S.recordWatchRulesTriggeredInDoc(doc, effectivePreIds, ts, tSitId);
       return { sitId: tSitId, kind: tKind, topicId: doc.situations[tSitId]?.linkedTopicId };
     });
     if (recipient && committed) recipient.reason = quietSuppressed ? "quiet_card" : "card";
@@ -667,16 +717,32 @@ export class AssistantCoordinator {
       this.#emitItems(claimed.changed);
       const res = await h.executePendingAction(claimed.pa).catch((err) => ({ ok: false, preDispatch: false, error: err instanceof Error ? err.message : "执行异常" }));
       const pre = res.preDispatch === true, err = res.ok ? "" : this.#rd(res.error || "执行失败，请核对目标应用。", 300);
-      await this.#commitItems(async (doc, now, tx) => {
-        if (res.ok) S.finalizePendingActionInDoc(doc, claimed.token, now);
-        else S.updatePendingActionFailureInDoc(doc, claimed.token, pre ? "none" : "unknown", err, now);
+      const settled = await this.#commitItems(async (doc, now, tx) => {
+        const applied = res.ok
+          ? S.finalizePendingActionInDoc(doc, claimed.token, now)
+          : S.updatePendingActionFailureInDoc(doc, claimed.token, pre ? "none" : "unknown", err, now);
+        if (!applied) {
+          const conflictNote = res.ok
+            ? "动作已发出，但确认卡在执行期间发生并发冲突，请核对目标应用记录后收起。"
+            : `动作结算冲突（${err || "状态未决"}），请核对目标应用记录后收起。`;
+          const hadResidual = S.reconcilePendingActionConflictInDoc(doc, claimed.token, conflictNote, now);
+          await writeDeliveryReceipt(
+            tx, input.intent, !res.ok && pre ? {} : baseAck, !res.ok && pre ? "empty" : "complete",
+            { outcome: "reconcile_required", executed: res.ok, residualReconciled: hadResidual },
+          );
+          return { applied: false as const, conflictNote };
+        }
         await writeDeliveryReceipt(
           tx, input.intent, !res.ok && pre ? {} : baseAck, !res.ok && pre ? "empty" : "complete",
           !res.ok && !pre ? { outcome: "unknown" } : undefined,
         );
-        return true;
+        return { applied: true as const };
       }, ctx);
       if (!res.ok) failHttp(502, pre ? "assistant_action_failed" : "assistant_action_unknown", pre ? err : `操作已发出但未确认结果：${err}。请核对后收起。`);
+      if (!settled?.applied) {
+        console.warn("[KuloAssistant] 确认动作结算 CAS 冲突，已转入对账状态", claimed.token.itemId);
+        failHttp(409, "assistant_action_reconcile_required", settled?.conflictNote ?? "动作已发出，但确认卡状态在结算时发生冲突，请核对目标应用记录。");
+      }
       return { ack: baseAck };
     }
 
@@ -730,8 +796,9 @@ export class AssistantCoordinator {
           if (!scopes.includes(`conversation:${convId}`)) grants.byAsset[promotedSnap.id] = [...scopes, `conversation:${convId}`];
           parts.push({ partId: `promote-img:${item.id}:${now}`, type: "image", assetId: promotedSnap.id, asset: S.plainJson(promotedSnap) });
         }
+        const memScope = await publicationMemoryScopeInTx(tx);
         await tx.appendEntry(ContentPublicationEntry, convId as ConversationId, {
-          data: { parts, fallbackText: intro, createdAt: now } as unknown as ContentPublicationData & JsonObject,
+          data: compact({ parts, fallbackText: intro, createdAt: now, projectScope: null, memoryScope: memScope }) as unknown as ContentPublicationData & JsonObject,
         });
         applyTopicPreview(rec, summarizeTopicPreview([{ role: "assistant", text: intro, createdAt: now }]), now);
         topicsChanged = listSortedTopics(state);

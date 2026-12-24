@@ -9,9 +9,9 @@ import {
 import type { LarkSyncCursorRecord, LarkSyncCursorStore } from "./connectors/lark-connector.js";
 import { HaSnapshotArchive, isHaSnapshotRef, type HaImageMime } from "./connectors/ha-snapshot-archive.js";
 import {
-  buildAssistantMatterIdentity, classifyOutgoingReplyIntent, deriveMatterSituationKey,
-  doesOutgoingMatchMatter, LARK_BUNDLES, isLarkAppId, type OutgoingMatchTarget,
-} from "./assistant-state.js";
+  buildAssistantMatterIdentity, buildOutgoingSqlFilter, deriveMatterSituationKey,
+  evaluateOutgoingResolution, isLarkAppId, LARK_BUNDLES,
+} from "./assistant-matter.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
@@ -506,60 +506,36 @@ export class AssistantLedger {
       const matter = input.matter ?? (inOnly.length ? buildAssistantMatterIdentity(inOnly) : undefined);
       const situationKey = input.situationKey ?? (sample && inOnly.length ? deriveMatterSituationKey(sample, inOnly) : undefined);
       const minOccurredAt = input.minOccurredAt ?? (inOnly.length ? Math.min(...inOnly.map((e) => e.occurredAt)) : undefined);
-      let minMessagePosition: number | undefined;
-      if (inOnly.length && minOccurredAt !== undefined) {
-        const positions = inOnly
-          .filter((e) => e.occurredAt === minOccurredAt && e.messageMeta?.messagePosition && /^\d+$/.test(e.messageMeta.messagePosition))
-          .map((e) => Number(e.messageMeta!.messagePosition!));
-        if (positions.length) minMessagePosition = Math.max(...positions);
+      const sinceAt = minOccurredAt ?? (Date.now() - 24 * 3_600_000);
+      const sqlFilter = buildOutgoingSqlFilter({ sourceApp, matter, situationKey });
+      const outgoing: StoredAssistantEvent[] = [];
+      const pageSize = 250;
+      for (let offset = 0; offset < 5_000; offset += pageSize) {
+        const rows = this.#all(
+          `SELECT * FROM events WHERE direction='outgoing' AND deleted_at IS NULL
+            AND coalesce(json_extract(message_meta_json,'$.deleted'),0)!=1
+            AND coalesce(json_extract(message_meta_json,'$.backfill'),0)!=1
+            AND ${sqlFilter.clause}
+            AND occurred_at>=? ${input.minReceivedAt !== undefined ? "AND received_at>=?" : ""}
+            ORDER BY ${EVENT_ORDER_SQL} LIMIT ? OFFSET ?`,
+          ...sqlFilter.params,
+          sinceAt,
+          ...(input.minReceivedAt !== undefined ? [input.minReceivedAt] : []),
+          pageSize,
+          offset,
+        );
+        for (const r of rows) outgoing.push(mapEvent(r, (v) => v));
+        if (rows.length < pageSize) break;
       }
-      const incomingMessageIds = new Set<string>();
-      for (const e of inOnly) {
-        if (e.messageMeta?.messageId) incomingMessageIds.add(e.messageMeta.messageId);
-      }
-      const sinceAt = minOccurredAt !== undefined ? minOccurredAt - 60_000 : (Date.now() - 24 * 3_600_000);
-      const rows = this.#all(
-        `SELECT * FROM events WHERE direction='outgoing' AND deleted_at IS NULL
-          AND coalesce(json_extract(message_meta_json,'$.deleted'),0)!=1
-          AND coalesce(json_extract(message_meta_json,'$.backfill'),0)!=1
-          AND occurred_at>=? ${input.minReceivedAt !== undefined ? "AND received_at>=?" : ""}
-          ORDER BY ${EVENT_ORDER_SQL} LIMIT 200`,
-        sinceAt,
-        ...(input.minReceivedAt !== undefined ? [input.minReceivedAt] : []),
-      );
-      if (!rows.length) return { replied: false, settled: false };
-      const target: OutgoingMatchTarget = compact({
+      if (!outgoing.length) return { replied: false, settled: false };
+      return evaluateOutgoingResolution({
+        inOnly,
+        outgoing,
         sourceApp,
         situationKey,
         title: input.title ?? sample?.title,
-        minOccurredAt,
-        minMessagePosition,
         matter,
-        incomingMessageIds: incomingMessageIds.size ? incomingMessageIds : undefined,
-      });
-      let latestReply: StoredAssistantEvent | undefined;
-      let promiseEvent: StoredAssistantEvent | undefined;
-      let completedAt: number | undefined;
-      for (const row of rows) {
-        const ev = mapEvent(row, (v) => v);
-        if (!doesOutgoingMatchMatter(target, ev)) continue;
-        latestReply = ev;
-        const intent = classifyOutgoingReplyIntent(ev.body);
-        if (intent === "promise") {
-          promiseEvent = ev;
-          completedAt = undefined;
-        } else if (intent === "complete") {
-          completedAt = ev.occurredAt;
-        }
-      }
-      if (!latestReply) return { replied: false, settled: false };
-      const hasUnfinishedPromise = Boolean(promiseEvent && (completedAt === undefined || completedAt < promiseEvent.occurredAt));
-      return compact({
-        replied: true,
-        settled: !hasUnfinishedPromise,
-        latestReply,
-        promiseEvent: hasUnfinishedPromise ? promiseEvent : undefined,
-        completedAt,
+        minOccurredAt,
       });
     });
   }
