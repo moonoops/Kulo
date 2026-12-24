@@ -20,7 +20,7 @@ import {
   isDeferredReviewReply, isVerificationAcceptedForCurrentTicket, matchesCurrentDeliverableContent,
   sanitizeBenignZeroFailureTokens, stripHistoricalResolvedClauses, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
-import { isCoordinatedOrdinalWithId, matchesWholeCombinedGroup, normalizeWrappedMetricNewlines } from "./work-verification-metrics.js";
+import { isCoordinatedOrdinalWithId, matchesFallbackWholeGroupAffirm, normalizeWrappedMetricNewlines, resolveCombinedGroupQuantifierTargets } from "./work-verification-metrics.js";
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
 type Ticket = Readonly<TicketRecord>;
@@ -255,8 +255,6 @@ const MEMBER_DELIVERY_AFFIRM_RE =
   /(?<!(?:未|不|没|没有|尚未|暂未|未能|并未|无法|不能|不可|不予|拒绝|撤回|取消|暂不|先不)[ \t]*(?:予|能|可)?[ \t]*(?:正式)?)(?:(?:已|已经|正式|确认|核对|核验|验证|复核)[ \t]*(?:正式)?(?:交付|发布|上线|完成|通过|合入|采纳|就绪|合规|生效|定稿|结清)|(?:交付|发布|上线|完成|通过|合入|采纳|就绪|合规|正常|生效|定稿|结清|已修复|已解决|已实现|已输出|已生成))|(?<!有|存在)无误|(?<!\b(?:not|never|no|cannot|can't|don't|do\s+not|didn't|did\s+not|hasn't|haven't|isn't|aren't|wasn't|weren't)\s+(?:yet\s+)?)\b(?:deliver(?:ed)?|publish(?:ed)?|shipped|deployed|completed?|pass(?:ed)?|approved|accepted|verified|resolved|fixed|implemented|ready|done|lgtm)\b/iu;
 const BARE_RELAY_ACK_ONLY_RE =
   /^(?:已)?收到[^，,。；;\n]{0,28}?(?:回传|汇报|报告|通知|消息)[!！。.,，\s]*$/iu;
-const COMBINED_ALL_AFFIRM_RE =
-  /(?:(?<!第)(?:两|双|三)\s*单|(?<!第)(?:两|双|三)\s*(?:个|项|部分|边)\s*(?:任务|工单|子任务|委派|事项|结果|成果)|(?<!第)(?:两|双|三)\s*(?:个|项|边|部分|方|者)?\s*(?:均|都)(?:已|通过|交付|完成)|(?:二者|两者|双方|以上(?:全部|所有)?|上述(?:全部|所有)?)\s*(?:均|都)?(?:已|通过|交付|完成)|(?:全部|所有)\s*(?:任务|工单|子任务|委派|事项|结果|成果|阶段)|(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth\s+(?:(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|items?|subtasks?|assignments?|results?)|(?:are|have\s+been|were)\s+(?:delivered|completed?|done|ready|approved|passed|shipped))\b|\ball\s+(?:tasks?|tickets?|items?|subtasks?|assignments?|results?|stages?)\b)/iu;
 const COMBINED_CONTRAST_SPLIT_RE =
   /\s*(?=(?:但(?:是)?|不过|然而|而|却|至于|另外|\b(?:but|however|while|whereas)\b))/iu;
 const QUERY_ONLY_TOOL_NAME_RE =
@@ -458,17 +456,16 @@ export function extractCombinedMemberReplySlice(
       subClauses.push({ text: p, sepBefore });
     }
   }
-  const perMember = new Map<string, Array<{ idx: number; text: string; sepBefore: string }>>();
-  let anyExplicit = false;
-  let activeTargets: Set<string> | undefined;
+  const perMember = new Map<string, Array<{ idx: number; text: string; sepBefore: string }>>(), mentionedHistory: string[] = [];
+  const groupIds = effGroup.map((m) => m.id);
+  let anyExplicit = false, activeTargets: Set<string> | undefined;
   subClauses.forEach((sc, idx) => {
     const rawHits = mentionedIn(sc.text);
-    const hits = rawHits.size > 0
-      ? rawHits
-      : (matchesWholeCombinedGroup(sc.text, effGroup.length) ? new Set(effGroup.map((m) => m.id)) : rawHits);
-    if (hits.size > 0) {
+    const hits = rawHits.size ? rawHits : (resolveCombinedGroupQuantifierTargets(sc.text, groupIds, mentionedHistory, idx ? subClauses[idx - 1]!.text : "") ?? rawHits);
+    if (hits.size) {
       anyExplicit = true;
       activeTargets = hits;
+      for (const mid of rawHits) { const pi = mentionedHistory.indexOf(mid); if (pi >= 0) mentionedHistory.splice(pi, 1); mentionedHistory.push(mid); }
       for (const mid of hits) {
         const list = perMember.get(mid) ?? [];
         list.push({ idx, text: sc.text, sepBefore: sc.sepBefore });
@@ -502,7 +499,7 @@ export function extractCombinedMemberReplySlice(
   const scrubbedAll = sanitizeBenignZeroFailureTokens(stripHistoricalResolvedClauses(trimmed));
   const hasGap = Boolean(detectReviewRejectionGap(trimmed)) || MEMBER_REJECTED_OR_FAILED_RE.test(scrubbedAll);
   const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scrubbedAll);
-  if (COMBINED_ALL_AFFIRM_RE.test(trimmed)) {
+  if (matchesFallbackWholeGroupAffirm(trimmed, effGroup.length)) {
     const hasPositive = !BARE_RELAY_ACK_ONLY_RE.test(trimmed) && MEMBER_DELIVERY_AFFIRM_RE.test(scrubbedAll);
     return { covered: !hasGap && !deferred && hasPositive, scopedText: trimmed, deferred, rejected: hasGap };
   }

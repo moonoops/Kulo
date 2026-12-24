@@ -24,9 +24,12 @@ const PASS_RATE_LABEL_RE =
   /(?<!未|不|非|没|零|不是|并非|不含)(?:通过(?:率|比|占比|比例)|(?:测试|单测|用例|构建|编译|验证|验收)[ \t]*成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)pass(?:ing)?[ \t]+(?:rates?|ratios?)\b|\b(?:test|build|check)[ \t]+success[ \t]+(?:rates?|ratios?)\b)/iu;
 const CONTEXT_SUCCESS_RATE_RE =
   /(?<!未|不|非|没|零|不是|并非|不含)成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)success[ \t]+(?:rates?|ratios?)\b/iu;
-const TARGET_RATE_QUALIFIER_RE =
-  /(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \t]*)(?:目标|预期|期望|要求|标准)(?![ \t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|(?:失败|未通过|不通过)(?!(?:率|比|占比|比例))))|计划|阈值|上限|下限|最低|不低于|至少|\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \t]+short[ \t]+of|not[ \t]+meet(?:ing)?|failed[ \t]+to[ \t]+meet|as)[ \t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \t]+(?:not[ \t]+met|missed|failed|mismatch))\b)/iu;
-const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|\bactual(?:ly)?\b|\bmeasured\b)/iu;
+const COUNT_FIELD_TAIL_SRC = "(?:数|数量|总数|条数|项数|用例数)[ \\t]*[:：=][ \\t]*\\d+(?![ \\t]*%|\\/\\d)";
+const TARGET_RATE_QUALIFIER_RE = new RegExp(
+  `(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \\t]*)(?:目标|预期|期望|要求|标准)(?![ \\t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|${COUNT_FIELD_TAIL_SRC}|(?:失败|未通过|不通过|成功|通过)(?!(?:率|比|占比|比例))))|计划(?!${COUNT_FIELD_TAIL_SRC})|阈值|上限|下限|最低|不低于|至少|\\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \\t]+short[ \\t]+of|not[ \\t]+meet(?:ing)?|failed[ \\t]+to[ \\t]+meet|as)[ \\t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \\t]+(?:not[ \\t]+met|missed|failed|mismatch|to[ \\t]+(?:pass|succeed)|count[ \\t]*[:=][ \\t]*\\d))\\b)`,
+  "iu",
+);
+const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|最终|最后|末次|\bactual(?:ly)?\b|\bmeasured\b|\bfinal(?:ly)?\b)/iu;
 const OTHER_METRIC_RATE_NOUN_RE =
   /(?:率|比|占比|比例)|\b(?:rates?|ratios?|coverage|utilization|percentile)\b/iu;
 const NON_RATE_ZERO_FIELD_RE =
@@ -40,7 +43,7 @@ const POST_MARKER_RE =
 const RATE_VALUE_TOKEN_RE =
   /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零(?![ \t]*%)|为[ \t]*0(?![0-9.A-Za-z_]|[ \t]*%))/giu;
 const CLAUSE_SPLIT_BEFORE_RE =
-  /(?:[，,\r\n|]|(?<!\d[ \t]*)\/|\/(?![ \t]*\d)|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
+  /(?:[，,\r\n|]|[ \t]+\/[ \t]+|(?<!\d)\/|\/(?!\d)|\/(?=\d+[ \t]*(?:个|条|项|处|次)?[ \t]*(?:通过|失败|跳过|测试|单测|用例|断言|\b(?:passed|failed|skipped|tests?|cases?)\b))|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
 const CLOSED_PAREN_RE = /[（(\[【]([^()（）\[\]【】]*)[)）\]】]/gu;
 const PURE_PAREN_QUALIFIER_RE =
   /^[ \t]*(?:目标|预期|期望|计划|要求|标准|实际|实测|target|goal|expected|planned|required|actual|measured)[ \t]*$/iu;
@@ -120,6 +123,7 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
     let activeParenOpen = -1;
     let innerLastPos = 0;
     let innerClauseStart = 0;
+    let parenSawInnerRole = false;
     const scrubRanges: Array<[number, number]> = [];
     EXIT_CODE_TOKEN_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -147,6 +151,7 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
           activeParenOpen = enclosing[0];
           innerLastPos = enclosing[0] + 1;
           innerClauseStart = enclosing[0] + 1;
+          parenSawInnerRole = false;
         }
         const innerBetween = seg.slice(innerLastPos, start);
         CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
@@ -160,7 +165,8 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
         const inHasRole =
           ACTUAL_RATE_MARKER_RE.test(insidePrefix) || TARGET_RATE_QUALIFIER_RE.test(insidePrefix)
           || PRE_MARKER_RE.test(insidePrefix) || POST_MARKER_RE.test(insidePrefix);
-        roleText = inHasRole ? insidePrefix : outerBefore;
+        if (inHasRole) parenSawInnerRole = true;
+        roleText = inHasRole || parenSawInnerRole ? insidePrefix : outerBefore;
         scopeText = `${outerBefore} ${insidePrefix}`;
       } else {
         roleText = outerBefore;
@@ -238,6 +244,8 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
     let innerLastPos = 0;
     let innerClauseStart = 0;
     let innerLastPolarity: "fail" | "pass" | undefined;
+    let parenHasOwnMetricLabel = false;
+    let parenSawInnerRole = false;
     const scrubRanges: Array<[number, number]> = [];
 
     RATE_VALUE_TOKEN_RE.lastIndex = 0;
@@ -267,6 +275,8 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
           innerLastPos = enclosing[0] + 1;
           innerClauseStart = enclosing[0] + 1;
           innerLastPolarity = undefined;
+          parenHasOwnMetricLabel = false;
+          parenSawInnerRole = false;
         }
         const innerBetween = seg.slice(innerLastPos, valStart);
         if (ASSERTION_CONTEXT_BREAK_RE.test(innerBetween)) innerLastPolarity = undefined;
@@ -308,9 +318,10 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       const outerPol = detectLabel(outerBefore, allowGenSuccess);
       const insidePol = enclosing ? detectLabel(localPrefix, allowGenSuccess) : undefined;
       const insideIsOtherMetric = enclosing && insidePol === undefined && OTHER_METRIC_RATE_NOUN_RE.test(localPrefix);
+      if (enclosing && (insidePol !== undefined || insideIsOtherMetric)) parenHasOwnMetricLabel = true;
       const fallbackRawPol = !enclosing && outerPol === undefined ? detectLabel(rawOuterToVal, allowGenSuccess) : undefined;
       const prefixPol = enclosing
-        ? (insideIsOtherMetric ? undefined : (insidePol ?? (innerLastPolarity === undefined ? outerPol : undefined)))
+        ? (insideIsOtherMetric ? undefined : (insidePol ?? (!parenHasOwnMetricLabel ? outerPol : undefined)))
         : (outerPol ?? fallbackRawPol);
       const suffixPol = prefixPol === undefined && !isZeroWord ? detectLabel(localSuffix, false) : undefined;
       const explicitPolarity = prefixPol ?? suffixPol;
@@ -339,7 +350,8 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         const inHasRole =
           ACTUAL_RATE_MARKER_RE.test(localPrefix) || TARGET_RATE_QUALIFIER_RE.test(localPrefix)
           || PRE_MARKER_RE.test(localPrefix) || POST_MARKER_RE.test(localPrefix);
-        roleText = inHasRole ? localPrefix : outerBefore;
+        if (inHasRole) parenSawInnerRole = true;
+        roleText = inHasRole || parenSawInnerRole ? localPrefix : outerBefore;
       } else {
         roleText = outerPol === undefined && fallbackRawPol !== undefined ? rawOuterToVal : outerBefore;
       }
@@ -776,21 +788,48 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
   return false;
 }
 
+const PARTIAL_QUANTIFIER_PREFIX_RE = /(?:其中|部分|仅(?:有)?|只(?:有)?|当中|里面|\b(?:some|part|only)\s+of\b)/iu;
 const WHOLE_GROUP_ANY_LEN_RE =
-  /(?:(?:全部|所有|以上(?:全部|所有)|上述(?:全部|所有))\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+  /(?:(?:全部|所有|以上(?:全部|所有)|上述(?:全部|所有))\s*(?:任务|工单|子任务|委派|事项|结果|成果|阶段)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?|results?|stages?)\b)/iu;
 const WHOLE_GROUP_TWO_RE =
-  /(?:(?<!第)(?:两|双)\s*单|(?<!第)(?:两|双)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+  /(?:(?<!第)(?:两|双)\s*单|(?<!第)(?:两|双)\s*(?:个|项|部分|边)\s*(?:任务|工单|子任务|委派|事项|结果|成果)|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|items?|subtasks?|assignments?|results?)\b)/iu;
 const WHOLE_GROUP_THREE_RE =
-  /(?:(?<!第)三\s*单|(?<!第)三\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:3|three)\s+(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+  /(?:(?<!第)三\s*单|(?<!第)三\s*(?:个|项|部分)\s*(?:任务|工单|子任务|委派|事项|结果|成果)|\ball\s+(?:3|three)\s+(?:tasks?|tickets?|subtasks?|assignments?|results?)\b)/iu;
+const BARE_PLURAL_TWO_RE = /(?:两者|二者|双方|\bboth\b)/iu;
+const BARE_PLURAL_THREE_RE = /三者/u;
+const NON_TICKET_PLURAL_NP_RE = /(?:两|二|双|三)\s*(?:个|项|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))/u;
+const UNBOUNDED_ALL_AFFIRM_RE =
+  /(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth\s+(?:are|have\s+been|were)\s+(?:delivered|completed?|done|ready|approved|passed|shipped)\b/iu;
 
 /**
- * Matches an explicit ticket-group universal quantifier whose cardinality matches `groupLen` (`#182` Row 6b).
- * Bare pronouns (`两者`/`二者`/`双方`) never expand beyond active targets, and `两单` never expands a 3-ticket group.
+ * Resolves clause-level group quantifiers & plural anaphora (`两单` / `三单` / `两者`) against `groupIds`
+ * and ordered `mentionedHistory`, enforcing exact cardinality and blocking non-ticket plural nouns (`两个接口`).
  */
-export function matchesWholeCombinedGroup(clause: string, groupLen: number): boolean {
-  if (groupLen < 2) return false;
-  if (WHOLE_GROUP_ANY_LEN_RE.test(clause)) return true;
-  if (groupLen === 2 && WHOLE_GROUP_TWO_RE.test(clause)) return true;
-  if (groupLen === 3 && WHOLE_GROUP_THREE_RE.test(clause)) return true;
-  return false;
+export function resolveCombinedGroupQuantifierTargets(
+  clause: string,
+  groupIds: readonly string[],
+  mentionedHistory: readonly string[],
+  prevClauseText: string,
+): Set<string> | undefined {
+  if (groupIds.length < 2 || PARTIAL_QUANTIFIER_PREFIX_RE.test(clause)) return undefined;
+  if (WHOLE_GROUP_ANY_LEN_RE.test(clause)) return new Set(groupIds);
+  const ticketK = WHOLE_GROUP_TWO_RE.test(clause) ? 2 : WHOLE_GROUP_THREE_RE.test(clause) ? 3 : 0;
+  if (ticketK > 0) {
+    if (groupIds.length === ticketK) return new Set(groupIds);
+    if (groupIds.length > ticketK && mentionedHistory.length >= ticketK) return new Set(mentionedHistory.slice(-ticketK));
+    return undefined;
+  }
+  const bareK = BARE_PLURAL_TWO_RE.test(clause) ? 2 : BARE_PLURAL_THREE_RE.test(clause) ? 3 : 0;
+  if (bareK > 0 && mentionedHistory.length >= bareK && !NON_TICKET_PLURAL_NP_RE.test(prevClauseText)) {
+    return new Set(mentionedHistory.slice(-bareK));
+  }
+  return undefined;
+}
+
+/** Cardinality-aware fallback whole-group affirmation (`!anyExplicit` branch), blocking partial phrases like `其中两单`. */
+export function matchesFallbackWholeGroupAffirm(text: string, groupLen: number): boolean {
+  if (groupLen < 2 || PARTIAL_QUANTIFIER_PREFIX_RE.test(text)) return false;
+  if (WHOLE_GROUP_TWO_RE.test(text) || BARE_PLURAL_TWO_RE.test(text)) return groupLen === 2;
+  if (WHOLE_GROUP_THREE_RE.test(text) || BARE_PLURAL_THREE_RE.test(text)) return groupLen === 3;
+  return WHOLE_GROUP_ANY_LEN_RE.test(text) || UNBOUNDED_ALL_AFFIRM_RE.test(text);
 }
