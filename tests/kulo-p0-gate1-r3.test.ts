@@ -3624,4 +3624,109 @@ describe("Astra Gate 1 R6 (#101) — Structural Root-Cause Regression Matrix", (
       expect(st.tickets[rejected]!.verification?.verdict, rejected).toBe("rework");
     }
   });
+
+  it("R25 (#178) Rows 5/6b/7a/7b: '（预期成功）最终退出码：1', '首单验收数据均被驳回' vs '「首单」系统的两个接口均已完成对接', outer-cursor paren recovery & '25% 通过率 / 100% 代码覆盖率'", async () => {
+    const mk = (report: string): P.TicketRecord => {
+      const t = {
+        id: "T-R25-ROW5", commandId: "cmd-r25-r5", title: "单测核验", goal: "修复逻辑", scope: "src/",
+        acceptance: "测试通过", role: "coder", status: "ready" as const, envId: "local", workspaceDir: ".",
+        workerConversationId: 61, runEpoch: 1, createdAt: 1, updatedAt: 2,
+        latestReport: { state: "ready" as const, summary: report, deliverable: report, at: 2 },
+      } as P.TicketRecord;
+      freezeTicketAcceptance(t);
+      return t;
+    };
+
+    // Accepted cases
+    for (const accepted of [
+      "12 个单元测试通过，集成测试（预期成功）最终退出码：0",
+      "12 个单元测试通过，集成测试实际通过率（目标 95%）：100%",
+      "12 个单元测试通过，集成测试 100% 通过率 / 80% 代码覆盖率",
+    ]) {
+      expect(evaluateWorkVerification({ ticket: mk(accepted), authorizationCurrent: true, now: 10 }).verdict, accepted).toBe("accepted");
+    }
+
+    // Rework cases
+    for (const rework of [
+      "12 个单元测试通过，集成测试（预期成功）最终退出码：1",
+      "12 个单元测试通过，集成测试实际通过率（目标 95%）：25%",
+      "12 个单元测试通过，集成测试实际通过率（未达成目标）：25%",
+      "12 个单元测试通过，集成测试 25% 通过率 / 100% 代码覆盖率",
+      "12 个单元测试通过，集成测试 25% 通过率 100% 代码覆盖率",
+    ]) {
+      expect(evaluateWorkVerification({ ticket: mk(rework), authorizationCurrent: true, now: 11 }).verdict, rework).toBe("rework");
+    }
+
+    // End-to-end combined settlement for Row 5, 6b, 7a, 7b
+    const now = Date.now();
+    const fx = await createHubFixture({ enableLocalEnv: true, respond: () => txt("ok") });
+    const cid = Number(fx.hub.rootConversation.id);
+    const proj = await fx.hub.projects.create({
+      commandId: "cmd-r25-proj", name: "Gate1R25Proj", deviceId: "local",
+      workspaceDir: `${fx.localEnvRoot}/gate1-r25-proj`, createDirectory: true,
+    });
+
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc), pRec = (await tx.doc(KuloProjectsDoc)).projects[proj.id]!;
+      const hash = projectScopeKey(pRec), ownerKey = await workerRelayOwnerKey(tx, cid);
+      st.topics!.root!.projectId = proj.id;
+
+      const mkTk = async (id: string, title: string, memberName: string, deliverable: string) => {
+        const tk = {
+          id, commandId: `cmd-${id}`, title, goal: "专项核验", scope: "src/", role: memberName,
+          agentAssignment: { agentId: `ag-${id}`, source: "explicit" as const, requestedName: memberName },
+          status: "ready" as const, envId: "local", workspaceDir: pRec.workspaceDir,
+          projectId: proj.id, projectRevision: pRec.revision, directoryId: pRec.directoryId, grantRevision: pRec.grantRevision,
+          originTopicId: "root", originConversationId: cid, originProjectId: proj.id,
+          workerConversationId: cid + 21_100 + Object.keys(st.tickets).length, runEpoch: 1, createdAt: now, updatedAt: now,
+          relayOwnerKey: ownerKey, deliveryClaim: "escalated" as const,
+          latestReport: { state: "ready" as const, summary: deliverable, deliverable, at: now },
+        } as P.TicketRecord;
+        freezeTicketAcceptance(tk);
+        await captureDelegation(tx, tk, `fp-${id}`);
+        tk.verification = evaluateWorkVerification({ ticket: tk, authorizationCurrent: true, now });
+        tk.finalRelay = { runEpoch: 1, taskId: 1, key: workerRelayKey(tk), state: "submitted" };
+        st.tickets[id] = tk;
+        return tk;
+      };
+
+      const mkPair = async (id1: string, d1: string, id2: string, d2: string, reply: string, offset: number) => {
+        const a = await mkTk(id1, `工单A-${id1}`, `M1-${id1}`, d1);
+        const b = await mkTk(id2, `工单B-${id2}`, `M2-${id2}`, d2);
+        const reqId = `kulo:relay:${a.id}:1`;
+        st.tickets[a.id]!.finalRelay!.combined = [{ ticketId: b.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(b), key: b.finalRelay!.key }];
+        st.tickets[b.id]!.finalRelay!.combinedPrimary = { ticketId: a.id, runEpoch: 1, requestId: reqId };
+        await tx.appendEntry(fx.hub.rootConversation.id, {
+          kind: WorkerRelayEntry.kind,
+          data: {
+            ticketId: a.id, runEpoch: 1, requestId: reqId, relayKey: a.finalRelay!.key, deliverableRevision: computeDeliverableRevision(a),
+            combinedMembers: [a, b].map((t) => ({ ticketId: t.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(t), relayKey: t.finalRelay!.key })),
+            at: now + offset,
+          },
+        } as never);
+        await tx.appendEntry(fx.hub.rootConversation.id, {
+          kind: AssistantEntry.kind, data: { projectScope: hash, relayRequestIds: [reqId] },
+          model: [asstMsg(reply)],
+        } as never);
+      };
+
+      // Row 6b: `首单已完成整改，但 T-R25-0002 与首单验收数据均被驳回，两单均未通过验收。` -> BOTH rejected!
+      //         `T-R25-0004 与「首单」系统的两个接口均已完成对接。` -> ONLY T-R25-0004 delivered!
+      await mkPair("T-R25-0001", "认证服务整改完成。", "T-R25-0002", "支付服务整改完成。", "首单已完成整改，但 T-R25-0002 与首单验收数据均被驳回，两单均未通过验收。", 10);
+      await mkPair("T-R25-0003", "缓存服务优化完成。", "T-R25-0004", "接口对接完成。", "T-R25-0004 与「首单」系统的两个接口均已完成对接。", 15);
+      // Row 5 + Row 7a: `（预期成功）最终退出码：1` & `实际通过率（目标 95%）：25%` -> BOTH rejected!
+      await mkPair("T-R25-R1", "告警模块完成。", "T-R25-R2", "网关限流完成。", "T-R25-R1 12 个单元测试通过，集成测试（预期成功）最终退出码：1；T-R25-R2 12 个单元测试通过，集成测试实际通过率（目标 95%）：25%", 20);
+      // Row 7a + Row 7b: `实际通过率（未达成目标）：25%` & `25% 通过率 / 100% 代码覆盖率` -> BOTH rejected!
+      await mkPair("T-R25-K1", "定时任务完成。", "T-R25-K2", "消息推送完成。", "T-R25-K1 12 个单元测试通过，集成测试实际通过率（未达成目标）：25%；T-R25-K2 12 个单元测试通过，集成测试 25% 通过率 / 100% 代码覆盖率", 30);
+    }, BG);
+
+    const out = await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    expect(out.deliveredTicketIds).toEqual(["T-R25-0004"]);
+    const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+    expect(readTicketDeliveryReceipt(st.tickets["T-R25-0003"]!)).toBeUndefined();
+    for (const rejected of ["T-R25-0001", "T-R25-0002", "T-R25-R1", "T-R25-R2", "T-R25-K1", "T-R25-K2"]) {
+      expect(readTicketDeliveryReceipt(st.tickets[rejected]!), rejected).toBeUndefined();
+      expect(st.tickets[rejected]!.verification?.verdict, rejected).toBe("rework");
+    }
+  });
 });

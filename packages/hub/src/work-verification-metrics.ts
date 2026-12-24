@@ -40,14 +40,30 @@ const POST_MARKER_RE =
 const RATE_VALUE_TOKEN_RE =
   /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零(?![ \t]*%)|为[ \t]*0(?![0-9.A-Za-z_]|[ \t]*%))/giu;
 const CLAUSE_SPLIT_BEFORE_RE =
-  /(?:[，,\r\n]|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
+  /(?:[，,\r\n/|]|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
 const CLOSED_PAREN_RE = /[（(\[【]([^()（）\[\]【】]*)[)）\]】]/gu;
-const INDEPENDENT_PAREN_INNER_RE = /(?:[:：=><≥≤]|\d|%|归零|为零|非|不是|并非|不含)/u;
+const PURE_PAREN_QUALIFIER_RE =
+  /^[ \t]*(?:目标|预期|期望|计划|要求|标准|实际|实测|target|goal|expected|planned|required|actual|measured)[ \t]*$/iu;
 
 function stripIndependentClosedParens(text: string): string {
   return text.replace(CLOSED_PAREN_RE, (full, inner: string) =>
-    INDEPENDENT_PAREN_INNER_RE.test(inner) ? " " : full,
+    PURE_PAREN_QUALIFIER_RE.test(inner) ? full : " ",
   );
+}
+
+function findClosedParenSpans(text: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  CLOSED_PAREN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CLOSED_PAREN_RE.exec(text)) !== null) spans.push([m.index, m.index + m[0].length]);
+  return spans;
+}
+
+function findEnclosingSpan(spans: ReadonlyArray<[number, number]>, pos: number): [number, number] | undefined {
+  for (const span of spans) {
+    if (pos > span[0] && pos < span[1]) return span;
+  }
+  return undefined;
 }
 
 const RATE_SCOPE_PATTERNS: ReadonlyArray<[string, RegExp]> = [
@@ -98,7 +114,9 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
     }
     const pendingHistoricalScopes = new Set<string>();
     let lastHistoricalScope: string | undefined;
-    let prevExitEnd = 0;
+    const closedParenSpans = findClosedParenSpans(seg);
+    let outerClauseStart = 0;
+    let lastOuterScanPos = 0;
     const scrubRanges: Array<[number, number]> = [];
     EXIT_CODE_TOKEN_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -106,20 +124,39 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
       const start = m.index;
       const end = start + m[0].length;
       const isZero = ZERO_EXIT_VAL_RE.test(m.groups?.val ?? "");
-      const between = seg.slice(prevExitEnd, start);
-      let clauseOffset = 0;
-      CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
-      let sep: RegExpExecArray | null;
-      while ((sep = CLAUSE_SPLIT_BEFORE_RE.exec(between)) !== null) clauseOffset = sep.index + sep[0].length;
-      const clauseStart = prevExitEnd + clauseOffset;
-      const localPrefix = seg.slice(clauseStart, start);
-      prevExitEnd = end;
-      const roleText = stripIndependentClosedParens(localPrefix);
+      const enclosing = findEnclosingSpan(closedParenSpans, start);
+      const scanEnd = enclosing ? enclosing[0] : start;
+      if (scanEnd > lastOuterScanPos) {
+        const between = seg.slice(lastOuterScanPos, scanEnd);
+        CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
+        let sep: RegExpExecArray | null;
+        while ((sep = CLAUSE_SPLIT_BEFORE_RE.exec(between)) !== null) {
+          const absPos = lastOuterScanPos + sep.index;
+          if (!findEnclosingSpan(closedParenSpans, absPos)) outerClauseStart = absPos + sep[0].length;
+        }
+        lastOuterScanPos = scanEnd;
+      }
+      const outerBefore = stripIndependentClosedParens(seg.slice(outerClauseStart, scanEnd));
+      let roleText: string;
+      let scopeText: string;
+      if (enclosing) {
+        const insidePrefix = seg.slice(enclosing[0] + 1, start);
+        const inHasRole =
+          ACTUAL_RATE_MARKER_RE.test(insidePrefix) || TARGET_RATE_QUALIFIER_RE.test(insidePrefix)
+          || PRE_MARKER_RE.test(insidePrefix) || POST_MARKER_RE.test(insidePrefix);
+        roleText = inHasRole ? insidePrefix : outerBefore;
+        scopeText = `${outerBefore} ${insidePrefix}`;
+      } else {
+        roleText = outerBefore;
+        scopeText = outerBefore;
+        outerClauseStart = end;
+        lastOuterScanPos = end;
+      }
       const actualPos = lastRegexEnd(ACTUAL_RATE_MARKER_RE, roleText);
       const targetPos = lastRegexEnd(TARGET_RATE_QUALIFIER_RE, roleText);
       const isTarget = targetPos >= 0 && actualPos <= targetPos;
       const isHistorical = !isTarget && actualPos < 0 && PRE_MARKER_RE.test(roleText) && !POST_MARKER_RE.test(roleText);
-      const scope = extractRateScope(localPrefix);
+      const scope = extractRateScope(scopeText);
       if (isTarget) {
         scrubRanges.push([start, end]);
       } else if (isHistorical) {
@@ -178,7 +215,9 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
     let lastPolarity: "fail" | "pass" | undefined;
     const pendingHistoricalScopes = new Set<string>();
     let lastHistoricalScope: string | undefined;
-    let prevTokenEnd = 0;
+    const closedParenSpans = findClosedParenSpans(seg);
+    let outerClauseStart = 0;
+    let lastOuterScanPos = 0;
     const scrubRanges: Array<[number, number]> = [];
 
     RATE_VALUE_TOKEN_RE.lastIndex = 0;
@@ -188,58 +227,75 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       const valEnd = valStart + m[0].length;
       const pctStr = m.groups?.pct;
       const isZeroWord = Boolean(m.groups?.zeroWord);
-      const between = seg.slice(prevTokenEnd, valStart);
-      let clauseOffsetInBetween = 0;
-      CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
-      let sepMatch: RegExpExecArray | null;
-      while ((sepMatch = CLAUSE_SPLIT_BEFORE_RE.exec(between)) !== null) {
-        clauseOffsetInBetween = sepMatch.index + sepMatch[0].length;
+      const enclosing = findEnclosingSpan(closedParenSpans, valStart);
+      const scanEnd = enclosing ? enclosing[0] : valStart;
+      if (scanEnd > lastOuterScanPos) {
+        const between = seg.slice(lastOuterScanPos, scanEnd);
+        if (ASSERTION_CONTEXT_BREAK_RE.test(between)) lastPolarity = undefined;
+        CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
+        let sepMatch: RegExpExecArray | null;
+        while ((sepMatch = CLAUSE_SPLIT_BEFORE_RE.exec(between)) !== null) {
+          const absPos = lastOuterScanPos + sepMatch.index;
+          if (!findEnclosingSpan(closedParenSpans, absPos)) outerClauseStart = absPos + sepMatch[0].length;
+        }
+        lastOuterScanPos = scanEnd;
       }
-      const clauseStart = prevTokenEnd + clauseOffsetInBetween;
-      if (ASSERTION_CONTEXT_BREAK_RE.test(between)) lastPolarity = undefined;
-      const localPrefix = seg.slice(clauseStart, valStart);
-      const tailSlice = seg.slice(valEnd, valEnd + 24);
-      const tailStop = tailSlice.search(/[，,\r\n。！？!?；;()（）]|(?:^|[ \t]+)(?:且|并|并且|同时|以及|但(?:是)?|\band\b|\bwhile\b|\bbut\b)/iu);
-      const rawLocalSuffix = tailStop >= 0 ? tailSlice.slice(0, tailStop) : tailSlice;
-      const localSuffix = /(?:[ \t]*(?:[:：=]|为|是)[ \t]*\d|[ \t]+\d)/u.test(rawLocalSuffix) ? "" : rawLocalSuffix;
-      prevTokenEnd = valEnd;
 
-      const outerPrefix = stripIndependentClosedParens(localPrefix);
-      const noClosedParens = localPrefix.replace(CLOSED_PAREN_RE, " ");
+      const clauseStart = enclosing ? enclosing[0] + 1 : outerClauseStart;
+      const rawOuterToVal = seg.slice(outerClauseStart, scanEnd);
+      const outerBefore = stripIndependentClosedParens(rawOuterToVal);
+      const localPrefix = enclosing ? seg.slice(enclosing[0] + 1, valStart) : rawOuterToVal;
+      const tailSlice = seg.slice(valEnd, enclosing ? Math.min(enclosing[1] - 1, valEnd + 24) : valEnd + 24);
+      const tailStop = tailSlice.search(/[，,\r\n。！？!?；;()（）/|]|(?:^|[ \t]+)(?:且|并|并且|同时|以及|但(?:是)?|\band\b|\bwhile\b|\bbut\b)/iu);
+      const rawLocalSuffix = tailStop >= 0 ? tailSlice.slice(0, tailStop) : tailSlice;
+      const nextNumIdx = rawLocalSuffix.search(/\d/);
+      const beforeNextNum = nextNumIdx >= 0 ? rawLocalSuffix.slice(0, nextNumIdx) : rawLocalSuffix;
+      const localSuffix = nextNumIdx >= 0 && /(?:[:：=]|为|是)[ \t]*$/u.test(beforeNextNum) ? "" : beforeNextNum;
+      if (!enclosing) {
+        outerClauseStart = valEnd;
+        lastOuterScanPos = valEnd;
+      }
+
       const detectLabel = (s: string, allowGenericSuccess: boolean): "fail" | "pass" | undefined => {
         if (RATE_LABEL_RE.test(s)) return "fail";
         if (PASS_RATE_LABEL_RE.test(s)) return "pass";
         if (allowGenericSuccess && CONTEXT_SUCCESS_RATE_RE.test(s)) return "pass";
         return undefined;
       };
-      const allowGenSuccess = lastPolarity !== undefined || PRE_MARKER_RE.test(localPrefix) || POST_MARKER_RE.test(localPrefix);
-      const parenSplit = unclosedParenTail(outerPrefix);
-      const labelOuter = parenSplit ? parenSplit.before : outerPrefix;
-      const outerPol = detectLabel(labelOuter, allowGenSuccess);
-      const insidePol = parenSplit ? detectLabel(parenSplit.inside, allowGenSuccess) : undefined;
-      const prefixPol = parenSplit !== undefined
-        ? (insidePol ?? outerPol ?? detectLabel(localPrefix, allowGenSuccess))
-        : (outerPol ?? detectLabel(localPrefix, allowGenSuccess));
+      const allowGenSuccess =
+        lastPolarity !== undefined || PRE_MARKER_RE.test(localPrefix) || POST_MARKER_RE.test(localPrefix)
+        || PRE_MARKER_RE.test(outerBefore) || POST_MARKER_RE.test(outerBefore);
+      const outerPol = detectLabel(outerBefore, allowGenSuccess);
+      const insidePol = enclosing ? detectLabel(localPrefix, allowGenSuccess) : undefined;
+      const fallbackRawPol = !enclosing && outerPol === undefined ? detectLabel(rawOuterToVal, allowGenSuccess) : undefined;
+      const prefixPol = enclosing ? (insidePol ?? outerPol) : (outerPol ?? fallbackRawPol);
       const suffixPol = prefixPol === undefined && !isZeroWord ? detectLabel(localSuffix, false) : undefined;
       const explicitPolarity = prefixPol ?? suffixPol;
 
       let polarity: "fail" | "pass" | undefined = explicitPolarity;
       if (!polarity) {
-        if (OTHER_METRIC_RATE_NOUN_RE.test(localPrefix) || OTHER_METRIC_RATE_NOUN_RE.test(localSuffix)) {
-          lastPolarity = undefined;
+        const prefixForOther = enclosing ? localPrefix : outerBefore;
+        if (OTHER_METRIC_RATE_NOUN_RE.test(prefixForOther) || OTHER_METRIC_RATE_NOUN_RE.test(localSuffix)) {
+          if (!enclosing) lastPolarity = undefined;
           continue;
         }
         const canInherit = !isZeroWord
-          ? (POST_MARKER_RE.test(localPrefix) || ACTUAL_RATE_MARKER_RE.test(localPrefix) || TARGET_RATE_QUALIFIER_RE.test(localPrefix))
-          : (POST_MARKER_RE.test(localPrefix) && !NON_RATE_ZERO_FIELD_RE.test(localPrefix));
+          ? (POST_MARKER_RE.test(prefixForOther) || ACTUAL_RATE_MARKER_RE.test(prefixForOther) || TARGET_RATE_QUALIFIER_RE.test(prefixForOther))
+          : (POST_MARKER_RE.test(prefixForOther) && !NON_RATE_ZERO_FIELD_RE.test(prefixForOther));
         if (canInherit) polarity = lastPolarity;
       }
       if (!polarity) continue;
-      if (explicitPolarity) lastPolarity = explicitPolarity;
+      if (explicitPolarity && !enclosing) lastPolarity = explicitPolarity;
 
-      const hasOuterActualWithoutTarget =
-        parenSplit === undefined && ACTUAL_RATE_MARKER_RE.test(noClosedParens) && !TARGET_RATE_QUALIFIER_RE.test(noClosedParens);
-      const roleText = hasOuterActualWithoutTarget ? noClosedParens : outerPrefix;
+      let roleText: string;
+      if (enclosing) {
+        const inHasRole =
+          ACTUAL_RATE_MARKER_RE.test(localPrefix) || TARGET_RATE_QUALIFIER_RE.test(localPrefix)
+          || PRE_MARKER_RE.test(localPrefix) || POST_MARKER_RE.test(localPrefix);
+        roleText = inHasRole ? localPrefix : outerBefore;
+      } else {
+        roleText = outerPol === undefined && fallbackRawPol !== undefined ? rawOuterToVal : outerBefore;
+      }
       const cmpOp = /(>=|≥|>|不低于|至少)[ \t]*$/u.exec(localPrefix)?.[1];
       const actualPos = lastRegexEnd(ACTUAL_RATE_MARKER_RE, roleText);
       const targetPos = lastRegexEnd(TARGET_RATE_QUALIFIER_RE, roleText);
@@ -260,7 +316,7 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
           ? compareExactDecimals(pctStr!, "0") > 0
           : compareExactDecimals(pctStr!, "100") < 0;
 
-      const scope = extractRateScope(localPrefix);
+      const scope = extractRateScope(enclosing ? `${outerBefore} ${localPrefix}` : outerBefore);
       if (role === "actual") {
         if (isBad) {
           hasPositiveFailureRate = true;
@@ -629,25 +685,24 @@ const ORD_BARE_LEFT_GUARD = "(?<![`*_「『\"'(（\\[【])";
 const ORD_BARE_RIGHT_GUARD = "(?![`*_」』\"')）\\]】])";
 const TEST_INFRA_NOUN_SRC =
   "(?:环境|集群|服|服务器|机|库|数据库|账号|用户|数据|包|域名|地址|链接|入口|页面|模块|服务|接口|系统|平台|中心|工具|框架|脚本|桩|网关|渠道)";
-const FIRST_ORDER_BUSINESS_MODIFIER_HEAD_RE = new RegExp(
-  `^[ \\t]*(?:(?:系统|平台|中心|网关|引擎|渠道|服务|模块|活动|流程|页面|功能|接口)(?![ \\t]*(?:测试|单测|验收|复核|回归)(?![ \\t]*${TEST_INFRA_NOUN_SRC}))|(?:测试|单测|验收|复核|回归)[ \\t]*${TEST_INFRA_NOUN_SRC})`,
+const FIRST_ORDER_SYSTEM_HEAD_RE = new RegExp(
+  `^[ \\t]*(?:系统|平台|中心|网关|引擎|渠道|服务|模块|活动|流程|页面|功能|接口)(?![ \\t]*(?:测试|单测|验收|复核|回归)(?![ \\t]*${TEST_INFRA_NOUN_SRC}))`,
   "u",
 );
+const FIRST_ORDER_TEST_ARTIFACT_HEAD_RE = new RegExp(
+  `^[ \\t]*(?:测试|单测|验收|复核|回归)[ \\t]*${TEST_INFRA_NOUN_SRC}`,
+  "u",
+);
+const FIRST_ORDER_ACCEPTANCE_ARTIFACT_RE =
+  /^[ \t]*(?:测试|单测|验收|复核|回归)[ \t]*(?:数据|结果|报告|记录|指标|结论|材料|证据)/u;
 const FIRST_ORDER_ONLY_RE = /^[`*_「『"'(（\[【]*首单[`*_」』"')）\]】]*$/u;
 const ANY_ORD_CORE_SRC =
   "(?:第\\s*[1-3一二三]\\s*单|首单|另一单|(?:第\\s*[1-3一二三]|首|另一)\\s*(?:个|项)\\s*(?:任务|工单|子任务|委派|事项)|\\b(?:first|1st|second|2nd|third|3rd|the\\s+other)\\s+(?:task|ticket|subtask|assignment)\\b)";
 const ANY_ORD_ITEM_SRC =
   `(?:${wrapExact(ANY_ORD_CORE_SRC, ORD_BARE_LEFT_GUARD, ORD_BARE_RIGHT_GUARD)}|${TICKET_REF_SRC})`;
 
-/**
- * When a clause already carries an explicit ticket ID (`T-xxx`), an ordinal phrase (`第一单` / `首单`)
- * may attribute another ticket only when it is directly coordinated with a ticket ID as a complete paired-wrapped
- * or boundary-clean compound subject (e.g. `第一单和工单 T-0002`, ``**第一单**与 `T-0002` ``).
- * Business-modifier noun filtering applies strictly to the ambiguous term `首单`, never blocking explicit task
- * ordinals like `第一项任务验收数据均有误`.
- */
 const DISTRIBUTIVE_PLURAL_PRED_RE =
-  /^[^，,。；;\n]{0,10}?(?:(?<!平|人|日|月|年)均(?!匀|值|摊|分|衡|价|线)[ \t]*(?:已|未|不|没|有|无|为|是|存在|出现|通过|失败|报错|完成|交付)|(?<!手|成|首|全|大)都(?!市|会)[ \t]*(?:已|未|不|没|有|无|为|是|存在|出现|通过|失败|报错|完成|交付))/u;
+  /^[^，,。；;\n]{0,10}?(?:(?<!平|人|日|月|年)均(?!匀|值|摊|分|衡|价|线)[ \t]*(?:已|未|不|没|有|无|为|是|被|遭|受|需|须|应|待|存在|出现|通过|失败|报错|完成|交付|驳回|打回|退回|拒绝)|(?<!手|成|首|全|大)都(?!市|会)[ \t]*(?:已|未|不|没|有|无|为|是|被|遭|受|需|须|应|待|存在|出现|通过|失败|报错|完成|交付|驳回|打回|退回|拒绝))/u;
 
 export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean {
   const ord = wrapExact(`(?:${ordRe.source})`, ORD_BARE_LEFT_GUARD, ORD_BARE_RIGHT_GUARD);
@@ -661,7 +716,11 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
     const ordR = m.groups?.ordR?.trim();
     if (ordR && FIRST_ORDER_ONLY_RE.test(ordR)) {
       const after = text.slice(m.index + m[0].length);
-      if (FIRST_ORDER_BUSINESS_MODIFIER_HEAD_RE.test(after) && !DISTRIBUTIVE_PLURAL_PRED_RE.test(after)) {
+      if (FIRST_ORDER_SYSTEM_HEAD_RE.test(after)) continue;
+      if (
+        FIRST_ORDER_TEST_ARTIFACT_HEAD_RE.test(after)
+        && !(FIRST_ORDER_ACCEPTANCE_ARTIFACT_RE.test(after) && DISTRIBUTIVE_PLURAL_PRED_RE.test(after))
+      ) {
         continue;
       }
     }
