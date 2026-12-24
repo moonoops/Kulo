@@ -6,9 +6,20 @@
 const PURE_NEGATED_FAILURE_RE =
   /\b(?:no|without)\s+(?:any\s+)?(?:(?:test|build|check|known|blocking)\s+)?(?:failures?|failed\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\b|\b(?:failure|fail|error)[ \t]+(?:rates?|ratios?)[ \t]*[:=]?[ \t]*0(?:\.0+)?[ \t]*%|(?:无|零|没有|没|未发现|未见|不存在|不含)[ \t]*(?:任何)?[ \t]*(?:测试|单测|用例|断言|检查|构建|遗留|明显|其他)?[ \t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)|(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)[ \t]*[:：=]?[ \t]*0(?:\.0+)?[ \t]*%/giu;
 
+const RATE_LABEL_SRC =
+  "(?:(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)|\\b(?:failure|fail|error)[ \\t]+(?:rates?|ratios?)\\b)";
+const PRE_MARKER_SRC =
+  "(?:(?:修复|修改|优化|变更|调整|重构|升级|整改|改)前|旧版|原先|原本|\\bbefore(?:\\s+(?:the\\s+)?(?:fix|change|patch|update))?\\b)";
+const POST_MARKER_SRC =
+  "(?:(?:修复|修改|优化|变更|调整|重构|升级|整改|改)后|现(?:在|已|为)|当前|\\bafter(?:\\s+(?:the\\s+)?(?:fix|change|patch|update))?\\b|\\bnow\\b)";
+const HISTORICAL_BASELINE_FAILURE_RATE_RE = new RegExp(
+  `(?:${PRE_MARKER_SRC}[^，,。；;\\n]{0,28}?${RATE_LABEL_SRC}|${RATE_LABEL_SRC}[ \\t]*${PRE_MARKER_SRC})[^，,。；;\\n]{0,16}?%(?=(?:[，,；;\\r\\n\\s]|->|→|=>|~|至|变为|降至)+${POST_MARKER_SRC}[^。；;\\n]{0,28}?(?:${RATE_LABEL_SRC}|(?:[:：=]?[ \\t]*0(?:\\.0+)?[ \\t]*%|归零|为\\s*0)))`,
+  "giu",
+);
+
 const NONZERO_PCT_SRC = "(?!0(?:\\.0+)?[ \\t]*%)(?:[1-9]\\d*(?:\\.\\d+)?|0\\.\\d*[1-9]\\d*)[ \\t]*%";
 const POSITIVE_FAILURE_RATE_RE = new RegExp(
-  `(?:(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)|\\b(?:failure|fail|error)[ \\t]+(?:rates?|ratios?)\\b)[ \\t]*[:：=]?[ \\t]*${NONZERO_PCT_SRC}|(?<![A-Za-z0-9_.-])${NONZERO_PCT_SRC}[ \\t]*(?:(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)|(?:failure|fail|error)[ \\t]+(?:rates?|ratios?)\\b)`,
+  `${RATE_LABEL_SRC}[ \\t]*[:：=]?[ \\t]*${NONZERO_PCT_SRC}|(?<![A-Za-z0-9_.-])${NONZERO_PCT_SRC}[ \\t]*${RATE_LABEL_SRC}`,
   "iu",
 );
 
@@ -20,16 +31,17 @@ const ZH_ZERO_ONLY_FAIL_WORD_RE = /^(?:报错|错误|异常|问题|缺陷|跳过
 const ZH_PASS_WORD_RE = /^(?:通过|成功)$/u;
 
 const ZH_TEST_SUBJECT_RE = /(?:测试|单测|用例|断言|检查)/u;
-const ZH_OBJ_ACTION_ERR_RE =
-  /(?:校验|验证|检查|覆盖|测试|模拟|构造|新增|添加|补充|捕获|拦截|处理|抛出|触发|返回|解析|打印|记录|格式化)[ \t]*(?:报错|错误|异常)/u;
+const ZH_OBJ_ACTION_ERR_RE = /(?:校验|验证|检查|覆盖|测试|模拟)(?:了)?[ \t]*(?:报错|错误|异常)/u;
+const ZH_RUNTIME_CONSEQUENCE_RE = /^[ \t]*(?:导致|引起|造成|中断|崩溃|挂起|退出|失败|未通过|不通过)/u;
 const ZH_ERR_COMPOUND_SUFFIX_SRC =
   "率|比|占比|比例|概率|码|代码|信息|消息|提示|文案|日志|栈|堆栈|类型|种类|分支|路径|处理|恢复|兜底|边界|场景|重试|回退|注入|捕获|拦截|对象|类|枚举|字段|参数|响应|状态码|页|弹窗";
 
 const HEADER_KEY_PREFIX_RE =
   /(?:^|[\s,，；;])(?<key>T-(?:[A-Z0-9]+-)*\d+|[A-Za-z_][\w-]*|[\p{Script=Han}]{1,8})[ \t]*[:：=][ \t]*$/u;
 const METRIC_HEADER_KEY_RE =
-  /^(?:T-(?:[A-Z0-9]+-)*\d+|tests?|specs?|cases?|assertions?|suites?|files?|results?|summary|status|report|output|total|vitest|jest|pytest|mocha|unit|integration|regression|e2e|测试|单测|单元测试|集成测试|回归测试|验收测试|测试用例|用例|断言|测试结果|测试摘要|结果|摘要|验收|验证|核验|统计|总计|共计)$/iu;
+  /^(?:T-(?:[A-Z0-9]+-)*\d+|tests?|specs?|cases?|assertions?|suites?|files?|results?|summary|status|report|output|total|vitest|jest|pytest|mocha|junit|unit|integration|regression|e2e|测试|单测|单元测试|集成测试|回归测试|验收测试|测试用例|用例|断言|测试结果|测试摘要|结果|摘要|验收|验证|核验|统计|总计|共计)$/iu;
 const TRAILING_KV_VALUE_RE = /^[ \t]*[:：=][ \t]*(?<val>\d+)(?![ \t]*(?:%|!==?|===?|<=|>=|<|>))/;
+const TRAILING_BARE_NUM_RE = /^[ \t]+\d+(?!\d)(?![ \t]*(?:%|!==?|===?|<=|>=|<|>))/;
 const EN_TEST_NOUN_RE = /\b(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)\b/i;
 
 const WRAPPED_METRIC_NEWLINE_RE =
@@ -94,7 +106,9 @@ export interface MetricScanSummary {
 }
 
 export function scanAndSanitizeMetrics(raw: string): MetricScanSummary {
-  const pre = normalizeWrappedMetricNewlines(raw).replace(PURE_NEGATED_FAILURE_RE, " zero_err_ok ");
+  const pre = normalizeWrappedMetricNewlines(raw)
+    .replace(HISTORICAL_BASELINE_FAILURE_RATE_RE, " ")
+    .replace(PURE_NEGATED_FAILURE_RE, " zero_err_ok ");
   let hasPositiveFailure = POSITIVE_FAILURE_RATE_RE.test(pre);
   let positivePassCount = 0;
   const out: string[] = [];
@@ -133,11 +147,17 @@ export function scanAndSanitizeMetrics(raw: string): MetricScanSummary {
     if (!isLabelFirst && countStr !== undefined && Number.isFinite(count)) {
       const hasExplicitTestNoun = g.enC1 !== undefined ? EN_TEST_NOUN_RE.test(full) : ZH_TEST_SUBJECT_RE.test(full);
       if (!hasExplicitTestNoun) {
+        const isZh = g.zhC1 !== undefined;
         const prevKey = HEADER_KEY_PREFIX_RE.exec(pre.slice(0, start))?.groups?.key;
         const precededByNonHeaderKey = Boolean(prevKey && !METRIC_HEADER_KEY_RE.test(prevKey));
-        const trailingKv = TRAILING_KV_VALUE_RE.exec(pre.slice(end));
+        const tailAfter = pre.slice(end);
+        const trailingKv = TRAILING_KV_VALUE_RE.exec(tailAfter);
         const trailingVal = trailingKv?.groups?.val !== undefined ? Number(trailingKv.groups.val) : NaN;
-        if (precededByNonHeaderKey || (trailingKv !== null && (count === 0 || trailingVal > 0))) {
+        const trailingBare = !trailingKv && precededByNonHeaderKey ? TRAILING_BARE_NUM_RE.exec(tailAfter) : null;
+        const hasRightConflict =
+          (trailingKv !== null && (precededByNonHeaderKey || count === 0 || trailingVal > 0))
+          || (trailingBare !== null && isLabelFirstTailBalanced(tailAfter.slice(trailingBare[0].length), isZh));
+        if (hasRightConflict) {
           const nextPos = start + countStr.length;
           out.push(pre.slice(cursor, nextPos));
           cursor = nextPos;
@@ -162,7 +182,12 @@ export function scanAndSanitizeMetrics(raw: string): MetricScanSummary {
       } else {
         // Positive error/exception counts paired with test/case/assertion subjects (e.g. "1 个断言报错") are hard failures,
         // while verb-object assertions testing error handling (e.g. "新增 1 个断言校验错误码") stay benign (`#130` Row 5).
-        if (g.zhC1 !== undefined && /^(?:报错|错误|异常)$/u.test(status) && ZH_TEST_SUBJECT_RE.test(full) && !ZH_OBJ_ACTION_ERR_RE.test(full)) {
+        if (
+          g.zhC1 !== undefined
+          && /^(?:报错|错误|异常)$/u.test(status)
+          && ZH_TEST_SUBJECT_RE.test(full)
+          && (!ZH_OBJ_ACTION_ERR_RE.test(full) || ZH_RUNTIME_CONSEQUENCE_RE.test(pre.slice(end)))
+        ) {
           hasPositiveFailure = true;
         }
         out.push(full);
@@ -246,20 +271,23 @@ export function stripFileAndSuiteSummarySegments(text: string): string {
 }
 
 const COORD_CONJ_SRC = "(?:和|与|及|以及|连同|还有|、|\\band\\b)";
-const TICKET_ID_PAT_SRC = "\\bT-(?:[A-Z0-9]+-)*\\d+\\b";
+const WRAP_OPEN_SRC = "[`*_「『\"'(（\\[【]*";
+const WRAP_CLOSE_SRC = "[`*_」』\"')）\\]】]*";
+const TICKET_PREFIX_SRC = "(?:(?:工单|任务|子任务|单号|事项|委派|tickets?|tasks?|subtasks?)[ \\t#：:]*)?";
+const TICKET_REF_SRC = `${WRAP_OPEN_SRC}${TICKET_PREFIX_SRC}${WRAP_OPEN_SRC}\\bT-(?:[A-Z0-9]+-)*\\d+\\b${WRAP_CLOSE_SRC}`;
 const ANY_ORD_ITEM_SRC =
-  `(?:第\\s*[1-3一二三]\\s*单|首单|另一单|(?:第\\s*[1-3一二三]|首|另一)\\s*(?:个|项)\\s*(?:任务|工单|子任务|委派|事项)|\\b(?:first|1st|second|2nd|third|3rd|the\\s+other)\\s+(?:task|ticket|subtask|assignment)\\b|${TICKET_ID_PAT_SRC})`;
+  `(?:${WRAP_OPEN_SRC}(?:第\\s*[1-3一二三]\\s*单|首单|另一单|(?:第\\s*[1-3一二三]|首|另一)\\s*(?:个|项)\\s*(?:任务|工单|子任务|委派|事项)|\\b(?:first|1st|second|2nd|third|3rd|the\\s+other)\\s+(?:task|ticket|subtask|assignment)\\b)${WRAP_CLOSE_SRC}|${TICKET_REF_SRC})`;
 
 /**
  * When a clause already carries an explicit ticket ID (`T-xxx`), an ordinal phrase (`第一单` / `首单`)
  * may attribute another ticket only when it is directly coordinated with a ticket ID as a compound subject
- * (e.g. `第一单与 T-0002`), never when it appears inside a task description (`T-0002 已修复首单支付超时并正式交付`).
+ * (e.g. `第一单与 T-0002`, `第一单和工单 T-0002`, ``第一单与 `T-0002` ``), never when it appears inside a task description.
  */
 export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean {
-  const ord = `(?:${ordRe.source})`;
+  const ord = `${WRAP_OPEN_SRC}(?:${ordRe.source})${WRAP_CLOSE_SRC}`;
   const chain = `(?:[ \\t]*${COORD_CONJ_SRC}[ \\t]*${ANY_ORD_ITEM_SRC}){0,3}`;
   return new RegExp(
-    `(?:${ord}${chain}[ \\t]*${COORD_CONJ_SRC}[ \\t]*${TICKET_ID_PAT_SRC}|${TICKET_ID_PAT_SRC}${chain}[ \\t]*${COORD_CONJ_SRC}[ \\t]*${ord})`,
+    `(?:${ord}${chain}[ \\t]*${COORD_CONJ_SRC}[ \\t]*${TICKET_REF_SRC}|${TICKET_REF_SRC}${chain}[ \\t]*${COORD_CONJ_SRC}[ \\t]*${ord})`,
     "iu",
   ).test(text);
 }
