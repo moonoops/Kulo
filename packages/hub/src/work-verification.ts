@@ -31,7 +31,7 @@ const INJECTED_DELEGATION_RE =
 const ACK_ONLY_DELIVERABLE_RE =
   /^(?:好(?:的|啊|嘞)?|行|可以|收到(?:了)?|明白(?:了)?|知道了|没问题|了解|稍等|稍后再看|晚点再看|先放着|ok(?:ay)?|roger|got it|ack(?:nowledged)?|will do|noted)[!！。.,，\s]*$/iu;
 const SKIPPED_TEST_RE =
-  /(?:测试|单测|单元测试|集成测试|回归测试|验证|验收测试|断言|类型检查)\s*(?:尚未|暂未|未|没有|跳过|未曾)\s*(?:运行|执行|跑|验证|检查|完成)|(?:未运行|未执行|尚未运行|暂未运行|未跑|尚未跑|跳过(?:了)?)\s*(?:测试|单测|单元测试|集成测试|回归测试|断言|类型检查)|零执行|(?:运行|执行)(?:了)?\s*0\s*(?:个|条|项)?(?:测试|单测|用例|断言)|\b(?:tests?|assertions?|typecheck)\s+(?:were\s+|was\s+|have\s+|has\s+)?(?:not\s+(?:been\s+)?(?:run|executed)|skipped)\b|\b(?:no|0)\s+(?:tests?|assertions?)\s+(?:were\s+)?(?:run|executed)\b|\b(?:ran|executed)\s+0\s+(?:tests?|specs?|assertions?)\b/iu;
+  /(?:测试|单测|单元测试|集成测试|回归测试|验证|验收测试|断言|类型检查)\s*(?:尚未|暂未|未|没有|跳过|未曾)\s*(?:运行|执行|跑|验证|检查|完成)|(?:未运行|未执行|尚未运行|暂未运行|未跑|尚未跑|跳过(?:了)?)\s*(?:测试|单测|单元测试|集成测试|回归测试|断言|类型检查)|零执行|(?:运行|执行)(?:了)?\s*0\s*(?:个|条|项)?(?:测试|单测|用例|断言)|\b(?:tests?|assertions?|typecheck)\s+(?:were\s+|was\s+|have\s+|has\s+)?not\s+(?:been\s+)?(?:run|executed)\b|(?<!\b(?:0|zero)\s+)\b(?:tests?|assertions?|typecheck)\s+(?:were\s+|was\s+|have\s+|has\s+)?skipped\b|\b(?:no|0)\s+(?:tests?|assertions?)\s+(?:were\s+)?(?:run|executed)\b|\b(?:ran|executed)\s+0\s+(?:tests?|specs?|assertions?)\b/iu;
 const SKIPPED_OR_INCOMPLETE_BUILD_RE =
   /(?:构建|编译|打包)(?:过程|结果|执行|运行)?\s*[:：]?\s*(?:未完成|尚未完成|暂未完成|没有完成|未能完成|未成功|尚未成功|未运行|未执行|尚未运行|暂未运行|跳过)|(?:尚未|暂未|未|没有|跳过)(?:进行|执行|运行|完成)?(?:构建|编译|打包)|\b(?:build|compile|compilation|bundle)\s+(?:(?:was|is|has\s+been)\s+)?(?:not\s+(?:yet\s+)?(?:completed?|finished|run|executed)|incomplete|unfinished|skipped)\b/iu;
 const HISTORICAL_RESOLVED_RE =
@@ -39,7 +39,7 @@ const HISTORICAL_RESOLVED_RE =
 const UNVERIFIED_CLAIM_RE =
   /(?:无法确认|未能确认|尚未核实|无法核实|不能确认|无法核验)(?:本次|当前|该|这项)?(?:(?:工作|任务|工单|委托|执行|结果|修改|改动|修复|重构|构建|测试|产物|交付)(?:是否)?(?:已经|已)?(?:完成|通过|成功|生效|结束|交付|就绪)|(?:是否)?(?:已经|已)(?:完成|通过|修复|生效|交付)(?:本次|当前|该)?(?:工作|任务|修改|改动)?)|\b(?:cannot|can't|could not|unable to)\s+(?:confirm|verify)\s+(?:that\s+|whether\s+)?(?:the\s+|this\s+)?(?:work|task|execution|result|completion|deliverable|fix|changes?)\b/iu;
 const FAILED_TEST_EVIDENCE_RE =
-  /\b[1-9]\d*\s*(?:(?:tests?|specs?|suites?|assertions?|cases?|checks?|errors?)\s+)?failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|\bfailed\s*[:=]\s*[1-9]\d*\b|\bfailed[ \t]+[1-9]\d*\b(?![ \t]+(?:[\w-]+[ \t]+)?(?:pass(?:ed|ing)?|succeeded|ran|run|executed|total)\b)|\b[1-9]\d*\s+errors?\b(?![ \t]*(?:rates?|ratios?)\b)|\b[A-Za-z][A-Za-z0-9_./-]*-[A-Za-z0-9_.-]+[ \t]+(?:failed|errored)\b(?![ \t]*[:=][ \t]*0\b)|(?:测试结果|测试执行|验收结果|验证结果|单元测试|集成测试|回归测试|验收测试|测试套件|测试用例|测试|单测|断言|类型检查|typecheck)(?:执行|运行|结果)?[ \t]*[:：]?[ \t]*(?:失败|未通过|不通过|未能通过|没有通过|尚未通过|报错)(?!率|比|占比|比例|概率|(?:的)?(?:问题|原因|缺陷|根因|bug))|(?:未通过|不通过|未能通过|没有通过)[ \t]*(?:本次|当前|该项|最终)?(?:验收|验证|测试|单测|断言|复核|检查|审核)|(?<![A-Za-z0-9_.-])[1-9]\d*(?!%)[ \t]*(?:个|条|项|处|次)?[ \t]*(?:(?!(?:无|零|没|非|未|不|通过|成功|跳过))[\p{Script=Han}A-Za-z]){0,10}(?:失败|未通过|不通过)(?!率|比|占比|比例|概率)|(?<![A-Za-z0-9_.-])[1-9]\d*(?!%)[ \t]*(?:个|条|项|处|次)?[ \t]*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言|检查)[ \t]*(?:执行|运行)?(?:失败|未通过|不通过|报错|错误|异常)(?!率|比|占比|比例|概率)|(?:失败|未通过|不通过)(?!率|比|占比|比例|概率)(?:[ \t]*[:：=][ \t]*|[ \t]*)(?<!\d)[1-9]\d*(?!%)[ \t]*(?:个|条|项|处|次)?(?![ \t]*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言|套件)?[ \t]*(?:全部|均|都)?(?:通过|成功|完成|执行|运行))|\b(?:tests?|specs?|suites?|assertions?|typecheck)\s+(?:did\s+not|didn't|do\s+not|don't|could\s+not|couldn't|failed\s+to)\s+pass\b|\b(?:tests?|assertions?|typecheck)\s+failed\b/iu;
+  /\b[1-9]\d*\s*(?:(?:tests?|specs?|suites?|assertions?|cases?|checks?|errors?)\s+)?failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|\bfailed\s*[:=]\s*[1-9]\d*\b|\bfailed[ \t]+[1-9]\d*\b(?![ \t]+(?:[\w-]+[ \t]+)?(?:pass(?:ed|ing)?|succeeded|ran|run|executed|total)\b)|\b[1-9]\d*\s+errors?\b(?![ \t]*(?:rates?|ratios?)\b)|\b[A-Za-z][A-Za-z0-9_./-]*-[A-Za-z0-9_.-]+[ \t]+(?:failed|errored)\b(?![ \t]*[:=][ \t]*0\b)|(?:测试结果|测试执行|验收结果|验证结果|单元测试|集成测试|回归测试|验收测试|测试套件|测试用例|测试|单测|断言|类型检查|typecheck)(?:执行|运行|结果)?[ \t]*[:：]?[ \t]*(?:失败|未通过|不通过|未能通过|没有通过|尚未通过|报错)(?!率|比|占比|比例|概率|码|代码|信息|消息|提示|文案|日志|栈|堆栈|类型|种类|分支|路径|处理|恢复|兜底|边界|场景|重试|回退|注入|捕获|拦截|对象|类|枚举|字段|参数|响应|状态码|页|弹窗|(?:的)?(?:问题|原因|缺陷|根因|bug))|(?:未通过|不通过|未能通过|没有通过)[ \t]*(?:本次|当前|该项|最终)?(?:验收|验证|测试|单测|断言|复核|检查|审核)|(?<![A-Za-z0-9_.-])[1-9]\d*(?!%)[ \t]*(?:个|条|项|处|次)?[ \t]*(?:(?!(?:无|零|没|非|未|不|通过|成功|跳过))[\p{Script=Han}A-Za-z]){0,10}(?:失败|未通过|不通过)(?!率|比|占比|比例|概率)|(?<![A-Za-z0-9_.-])[1-9]\d*(?!%)[ \t]*(?:个|条|项|处|次)?[ \t]*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言|检查)[ \t]*(?:执行|运行)?(?:失败|未通过|不通过|报错|错误|异常)(?!率|比|占比|比例|概率|码|代码|信息|消息|提示|文案|日志|栈|堆栈|类型|种类|分支|路径|处理|恢复|兜底|边界|场景|重试|回退|注入|捕获|拦截|对象|类|枚举|字段|参数|响应|状态码|页|弹窗)|(?:失败|未通过|不通过)(?!率|比|占比|比例|概率)(?:[ \t]*[:：=][ \t]*|[ \t]*)(?<!\d)[1-9]\d*(?!%)[ \t]*(?:个|条|项|处|次)?(?![ \t]*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言|套件)?[ \t]*(?:全部|均|都)?(?:通过|成功|完成|执行|运行))|\b(?:tests?|specs?|suites?|assertions?|typecheck)\s+(?:did\s+not|didn't|do\s+not|don't|could\s+not|couldn't|failed\s+to)\s+pass\b|\b(?:tests?|assertions?|typecheck)\s+failed\b/iu;
 const FAILED_BUILD_EVIDENCE_RE =
   /(?:构建|编译|打包)(?:过程|结果|执行|运行)?\s*[:：]?\s*(?:失败|未通过|不通过|未能通过|没有通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|\b(?:build|compile|compilation|bundle)\s+(?:failed|errored|error|did\s+not\s+(?:pass|succeed|complete)|didn't\s+(?:pass|succeed|complete))\b|\berror\s+TS\d{3,5}\b/iu;
 const REVIEW_REJECTION_GAP_RE =
@@ -122,7 +122,7 @@ function extractValidEvidenceClauses(scrubbed: string, frozenAcceptanceRaw?: str
 }
 
 function hasVerifiedTestEvidence(scrubbed: string, acceptanceRaw?: string): boolean {
-  if (!scrubbed || hasFailedTestEvidence(scrubbed) || SKIPPED_TEST_RE.test(scrubbed)) return false;
+  if (!scrubbed || hasFailedTestEvidence(scrubbed) || SKIPPED_TEST_RE.test(sanitizeBenignZeroFailureTokens(scrubbed))) return false;
   const withoutFileHeaders = stripFileAndSuiteSummarySegments(scrubbed);
   const caseCountText = withoutFileHeaders.replace(/\bPASS[ \t]+\S+\.(?:test|spec)\.[A-Za-z0-9]+/giu, " ");
   if ((ZERO_TEST_EXECUTION_RE.test(caseCountText) || /\bTests?[ \t]*[:=]/i.test(caseCountText)) && !POSITIVE_TEST_CASE_COUNT_RE.test(caseCountText)) {
@@ -261,7 +261,8 @@ export function detectReportVerificationGap(
   if (ACK_ONLY_DELIVERABLE_RE.test(clean)) {
     return { status: "unverifiable", reason: "仅返回简短确认语，缺少可验证的成果证据。" };
   }
-  if (SKIPPED_TEST_RE.test(scrubbed) || SKIPPED_OR_INCOMPLETE_BUILD_RE.test(scrubbed)) {
+  const sanitized = sanitizeBenignZeroFailureTokens(scrubbed);
+  if (SKIPPED_TEST_RE.test(sanitized) || SKIPPED_OR_INCOMPLETE_BUILD_RE.test(sanitized)) {
     return { status: "unverifiable", reason: "输出表明测试、构建或验证尚未运行或未完成，结果未经核实。" };
   }
   if (UNVERIFIED_CLAIM_RE.test(scrubbed)) {
