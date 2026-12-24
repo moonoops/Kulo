@@ -2260,4 +2260,102 @@ describe("Astra Gate 1 R6 (#101) — Structural Root-Cause Regression Matrix", (
     expect(st.tickets["T-R11-F2"]!.verification?.verdict).toBe("rework");
     expect(st.tickets["T-R11-K2"]!.verification?.verdict).toBe("rework");
   });
+
+  it("R12 (#126) Rows 5/6b/7a/7b: assertion errors & zero-count rejection, coordinated subjects with ID, failure-rate exemption & '1 test failed: 0 != 1'", async () => {
+    const mk = (report: string): P.TicketRecord => {
+      const t = {
+        id: "T-R12-ROW5", commandId: "cmd-r12-r5", title: "单测核验", goal: "修复逻辑", scope: "src/",
+        acceptance: "测试通过", role: "coder", status: "ready" as const, envId: "local", workspaceDir: ".",
+        workerConversationId: 48, runEpoch: 1, createdAt: 1, updatedAt: 2,
+        latestReport: { state: "ready" as const, summary: report, deliverable: report, at: 2 },
+      } as P.TicketRecord;
+      freezeTicketAcceptance(t);
+      return t;
+    };
+
+    // Row 5: assertion error -> rework; zero assertions all passed -> unverifiable
+    expect(evaluateWorkVerification({
+      ticket: mk("单元测试（1 个测试文件，12 个断言通过，1 个断言报错）"), authorizationCurrent: true, now: 10,
+    }).verdict).toBe("rework");
+    expect(evaluateWorkVerification({
+      ticket: mk("0 个断言全部通过"), authorizationCurrent: true, now: 11,
+    }).verdict).toBe("unverifiable");
+
+    // Row 7a: ratio metric `失败率：0%` across newline stays accepted!
+    expect(evaluateWorkVerification({
+      ticket: mk("单元测试全部通过，12 个用例\n失败率：0%"), authorizationCurrent: true, now: 12,
+    }).verdict).toBe("accepted");
+
+    // Row 7b: `12 tests passed, 1 test failed: 0 != 1` MUST stay rework!
+    expect(evaluateWorkVerification({
+      ticket: mk("12 tests passed, 1 test failed: 0 != 1"), authorizationCurrent: true, now: 13,
+    }).verdict).toBe("rework");
+
+    // End-to-end combined settlement for Row 6b (coordinated subject `第一单与 T-0002`) & Row 7b (`1 test failed: 0 != 1`)
+    const now = Date.now();
+    const fx = await createHubFixture({ enableLocalEnv: true, respond: () => txt("ok") });
+    const cid = Number(fx.hub.rootConversation.id);
+    const proj = await fx.hub.projects.create({
+      commandId: "cmd-r12-proj", name: "Gate1R12Proj", deviceId: "local",
+      workspaceDir: `${fx.localEnvRoot}/gate1-r12-proj`, createDirectory: true,
+    });
+
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc), pRec = (await tx.doc(KuloProjectsDoc)).projects[proj.id]!;
+      const hash = projectScopeKey(pRec), ownerKey = await workerRelayOwnerKey(tx, cid);
+      st.topics!.root!.projectId = proj.id;
+
+      const mkTk = async (id: string, title: string, memberName: string, deliverable: string) => {
+        const tk = {
+          id, commandId: `cmd-${id}`, title, goal: "专项核验", scope: "src/", role: memberName,
+          agentAssignment: { agentId: `ag-${id}`, source: "explicit" as const, requestedName: memberName },
+          status: "ready" as const, envId: "local", workspaceDir: pRec.workspaceDir,
+          projectId: proj.id, projectRevision: pRec.revision, directoryId: pRec.directoryId, grantRevision: pRec.grantRevision,
+          originTopicId: "root", originConversationId: cid, originProjectId: proj.id,
+          workerConversationId: cid + 8_100 + Object.keys(st.tickets).length, runEpoch: 1, createdAt: now, updatedAt: now,
+          relayOwnerKey: ownerKey, deliveryClaim: "escalated" as const,
+          latestReport: { state: "ready" as const, summary: deliverable, deliverable, at: now },
+        } as P.TicketRecord;
+        freezeTicketAcceptance(tk);
+        await captureDelegation(tx, tk, `fp-${id}`);
+        tk.verification = evaluateWorkVerification({ ticket: tk, authorizationCurrent: true, now });
+        tk.finalRelay = { runEpoch: 1, taskId: 1, key: workerRelayKey(tk), state: "submitted" };
+        st.tickets[id] = tk;
+        return tk;
+      };
+
+      const mkPair = async (id1: string, d1: string, id2: string, d2: string, reply: string, offset: number) => {
+        const a = await mkTk(id1, `工单A-${id1}`, `M1-${id1}`, d1);
+        const b = await mkTk(id2, `工单B-${id2}`, `M2-${id2}`, d2);
+        const reqId = `kulo:relay:${a.id}:1`;
+        st.tickets[a.id]!.finalRelay!.combined = [{ ticketId: b.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(b), key: b.finalRelay!.key }];
+        st.tickets[b.id]!.finalRelay!.combinedPrimary = { ticketId: a.id, runEpoch: 1, requestId: reqId };
+        await tx.appendEntry(fx.hub.rootConversation.id, {
+          kind: WorkerRelayEntry.kind,
+          data: {
+            ticketId: a.id, runEpoch: 1, requestId: reqId, relayKey: a.finalRelay!.key, deliverableRevision: computeDeliverableRevision(a),
+            combinedMembers: [a, b].map((t) => ({ ticketId: t.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(t), relayKey: t.finalRelay!.key })),
+            at: now + offset,
+          },
+        } as never);
+        await tx.appendEntry(fx.hub.rootConversation.id, {
+          kind: AssistantEntry.kind, data: { projectScope: hash, relayRequestIds: [reqId] },
+          model: [asstMsg(reply)],
+        } as never);
+      };
+
+      // Row 6b: "第一单已完成整改，但第一单与 T-R12-0002 均未通过验收。" -> BOTH stay unsettled (rework)!
+      await mkPair("T-R12-0001", "认证模块已完成整改。", "T-R12-0002", "账单模块已完成整改。", "第一单已完成整改，但第一单与 T-R12-0002 均未通过验收。", 10);
+      // Row 7b: "12 tests passed, 1 test failed: 0 != 1" MUST NOT deliver T-R12-A2!
+      await mkPair("T-R12-A1", "缓存预热完成。", "T-R12-A2", "消息路由完成。", "T-R12-A1 已正式交付，单元测试全部通过，12 个用例\n失败率：0%；T-R12-A2 12 tests passed, 1 test failed: 0 != 1", 20);
+    }, BG);
+
+    const out = await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    expect(out.deliveredTicketIds).toEqual(["T-R12-A1"]);
+    const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+    for (const unsettled of ["T-R12-0001", "T-R12-0002", "T-R12-A2"]) {
+      expect(readTicketDeliveryReceipt(st.tickets[unsettled]!), unsettled).toBeUndefined();
+      expect(st.tickets[unsettled]!.verification?.verdict, unsettled).toBe("rework");
+    }
+  });
 });

@@ -4,7 +4,7 @@
  */
 
 const PURE_NEGATED_FAILURE_RE =
-  /\b(?:no|without)\s+(?:any\s+)?(?:(?:test|build|check|known|blocking)\s+)?(?:failures?|failed\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\b|(?:无|零|没有|没|未发现|未见|不存在|不含)[ \t]*(?:任何)?[ \t]*(?:测试|单测|用例|检查|构建|遗留|明显|其他)?[ \t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)/giu;
+  /\b(?:no|without)\s+(?:any\s+)?(?:(?:test|build|check|known|blocking)\s+)?(?:failures?|failed\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\b|\b(?:failure|error)[ \t]+rates?[ \t]*[:=]?[ \t]*0(?:\.0+)?%|(?:无|零|没有|没|未发现|未见|不存在|不含)[ \t]*(?:任何)?[ \t]*(?:测试|单测|用例|断言|检查|构建|遗留|明显|其他)?[ \t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)|(?:失败|错误|报错|异常)(?:率|比|占比|比例)[ \t]*[:：=]?[ \t]*0(?:\.0+)?%/giu;
 
 const EN_FAIL_WORD_RE = /^(?:failed|failures?|errors?|errored)$/i;
 const EN_ZERO_BENIGN_WORD_RE = /^(?:skipped|warnings?)$/i;
@@ -13,8 +13,10 @@ const ZH_FAIL_WORD_RE = /^(?:失败|未通过|不通过)$/u;
 const ZH_ZERO_ONLY_FAIL_WORD_RE = /^(?:报错|错误|异常|问题|缺陷|跳过|告警)$/u;
 const ZH_PASS_WORD_RE = /^(?:通过|成功)$/u;
 
+const ZH_TEST_SUBJECT_RE = /(?:测试|单测|用例|断言|检查)/u;
+
 const WRAPPED_METRIC_NEWLINE_RE =
-  /((?<![A-Za-z0-9_.-])\d+(?:[ \t]+(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)){0,3})[ \t]*\r?\n[ \t]*(?=(?:(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)[ \t]+){0,3}(?:failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \t]*out|timeouts?)\b)|((?<![A-Za-z0-9_.-])\d+[ \t]*(?:个|条|项|处|次)?[ \t]*(?:[\p{Script=Han}A-Za-z]){0,8})[ \t]*\r?\n[ \t]*(?=(?:执行|运行|验证|检查|断言)?(?:失败|未通过|不通过|报错|通过|成功|跳过|超时))/giu;
+  /((?<![A-Za-z0-9_.-])\d+(?:[ \t]+(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)){0,3})[ \t]*\r?\n[ \t]*(?=(?:(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)[ \t]+){0,3}(?:failed|failures?(?![ \t]*(?:rates?|ratios?)\b)|errors?(?![ \t]*(?:rates?|ratios?)\b)|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \t]*out|timeouts?)\b)|((?<![A-Za-z0-9_.-])\d+[ \t]*(?:个|条|项|处|次)?[ \t]*(?:[\p{Script=Han}A-Za-z]){0,8})[ \t]*\r?\n[ \t]*(?=(?:执行|运行|验证|检查|断言)?(?:失败|未通过|不通过|报错|通过|成功|跳过|超时)(?!率|比|占比|比例|概率))/giu;
 
 /** Joins single-newline-wrapped metric expressions (e.g. `1 test\nfailed`, `1\nfailed`, `1 个用例\n执行失败`) into single-space form. */
 export function normalizeWrappedMetricNewlines(text: string): string {
@@ -22,20 +24,20 @@ export function normalizeWrappedMetricNewlines(text: string): string {
 }
 
 // Consumes each metric in one left-to-right pass so tokens bound to one metric can NEVER be re-bound
-// across adjacent metrics (e.g. "1 test\nfailed 0 skipped 13 total", "case-1 failed 0 skipped 13 total",
-// "1 个用例\n执行失败 0 个超时", "通过 12 失败 0 跳过 0", "passed=0 failed=1", "12 tests passed, 1failed").
+// across adjacent metrics (e.g. "1 test\nfailed 0 skipped 13 total", "1 test failed: 0 != 1",
+// "case-1 failed 0 skipped 13 total", "1 个用例\n执行失败 0 个超时", "passed=0 failed=1", "12 tests passed, 1failed").
 const SINGLE_PASS_METRIC_RE = new RegExp(
   [
     // 0. Named identifier subject failure predicate (e.g. "case-1 failed 0 skipped 13 total")
-    "\\b(?<enSubj>[A-Za-z][A-Za-z0-9_./-]*-[A-Za-z0-9_.-]+)[ \\t]+(?<enSubjFail>failed|errored)\\b(?![ \\t]*[:=][ \\t]*0\\b)",
-    // 1. Count-first English (e.g. "12 passed", "1 test failed", "1failed", "0 skipped") — never steals a label that owns `=N`/`:N`
-    "(?<![A-Za-z0-9_.-])(?<enC1>\\d+)(?!%)(?:(?:[ \\t]+(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)){1,3}[ \\t]+|[ \\t]*)(?<enS1>failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \\t]*out|timeouts?)\\b(?![ \\t]*[:=][ \\t]*\\d)",
-    // 2. Count-first Chinese (e.g. "12 个单元测试通过", "1 个用例 执行失败", "0 个超时", "0 个失败")
-    "(?<![A-Za-z0-9_.-])(?<zhC1>\\d+)(?!%)[ \\t]*(?:个|条|项|处|次)?[ \\t]*(?:(?!(?:无|零|没|非|未|不|通过|成功|跳过|失败|报错|超时|告警|执行|运行))[\\p{Script=Han}A-Za-z]){0,8}[ \\t]*(?:(?:执行|运行|验证|检查|断言)[ \\t]*)?(?<zhS1>失败|未通过|不通过|报错|错误|异常|问题|缺陷|通过|成功|跳过|超时|告警|执行|运行)(?![ \\t]*[:：=][ \\t]*\\d)",
-    // 3. Label-first English (e.g. "failed=0", "failed: 0", "passed 12 failed 0 skipped 0")
-    "\\b(?<enS2>failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timeouts?)(?<enSep>[ \\t]*[:=]?[ \\t]*)(?<enC2>\\d+)\\b(?!%)",
-    // 4. Label-first Chinese (e.g. "通过 12 失败 0 跳过 0", "失败 1 个", "测试失败：0")
-    "(?<zhS2>失败|未通过|不通过|报错|错误|异常|问题|缺陷|通过|成功|跳过|超时|告警|执行|运行)(?<zhSep>[ \\t]*[:：=]?[ \\t]*)(?<zhC2>\\d+)(?!\\d|%)[ \\t]*(?:个|条|项|处|次)?",
+    "\\b(?<enSubj>[A-Za-z][A-Za-z0-9_./-]*-[A-Za-z0-9_.-]+)[ \\t]+(?<enSubjFail>failed|errored)\\b(?![ \\t]*[:=][ \\t]*0\\b(?![ \\t]*(?:!==?|===?|<=|>=|<|>)))",
+    // 1. Count-first English — avoids stealing `=N` key-values or rate nouns, while keeping `1 test failed: 0 != 1` bound as count-first failure!
+    "(?<![A-Za-z0-9_.-])(?<enC1>\\d+)(?!%)(?:(?:[ \\t]+(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)){1,3}[ \\t]+|[ \\t]*)(?<enS1>failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \\t]*out|timeouts?)\\b(?![ \\t]*(?:=[ \\t]*\\d|(?:rates?|ratios?)\\b))",
+    // 2. Count-first Chinese (excludes ratio suffixes like 失败率/通过率 and explicit `=N` keys)
+    "(?<![A-Za-z0-9_.-])(?<zhC1>\\d+)(?!%)[ \\t]*(?:个|条|项|处|次)?[ \\t]*(?:(?!(?:无|零|没|非|未|不|通过|成功|跳过|失败|报错|超时|告警|执行|运行))[\\p{Script=Han}A-Za-z]){0,8}[ \\t]*(?:(?:执行|运行|验证|检查|断言)[ \\t]*)?(?<zhS1>失败|未通过|不通过|报错|错误|异常|问题|缺陷|通过|成功|跳过|超时|告警|执行|运行)(?!率|比|占比|比例|概率|[ \\t]*=[ \\t]*\\d)",
+    // 3. Label-first English (e.g. "failed=0", "failed: 0", "passed 12 failed 0 skipped 0") — excludes comparison expressions like `0 != 1`
+    "\\b(?<enS2>failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timeouts?)(?<enSep>[ \\t]*[:=]?[ \\t]*)(?<enC2>\\d+)\\b(?![ \\t]*(?:%|!==?|===?|<=|>=|<|>))",
+    // 4. Label-first Chinese (e.g. "通过 12 失败 0 跳过 0", "失败 1 个", "测试失败：0") — excludes ratio suffixes & comparisons
+    "(?<zhS2>失败|未通过|不通过|报错|错误|异常|问题|缺陷|通过|成功|跳过|超时|告警|执行|运行)(?!率|比|占比|比例|概率)(?<zhSep>[ \\t]*[:：=]?[ \\t]*)(?<zhC2>\\d+)(?!\\d)(?![ \\t]*(?:%|!==?|===?|<=|>=|<|>))[ \\t]*(?:个|条|项|处|次)?",
   ].join("|"),
   "giu",
 );
@@ -95,11 +97,12 @@ export function scanAndSanitizeMetrics(raw: string): MetricScanSummary {
     }
     const isLabelFirst = g.enC2 !== undefined || g.zhC2 !== undefined;
     if (isLabelFirst) {
+      const sep = g.enSep ?? g.zhSep ?? "";
       const isZh = g.zhC2 !== undefined;
       const tail = pre.slice(end);
-      if (!isLabelFirstTailBalanced(tail, isZh)) {
+      if (!sep.includes("=") && !isLabelFirstTailBalanced(tail, isZh)) {
         // Leave `<N>` for the following count-first metric (e.g. `0 skipped` or `0 个通过`).
-        const labelLen = (g.enS2 ?? g.zhS2 ?? "").length + (g.enSep ?? g.zhSep ?? "").length;
+        const labelLen = (g.enS2 ?? g.zhS2 ?? "").length + sep.length;
         const nextPos = Math.max(start + 1, start + labelLen);
         out.push(pre.slice(cursor, nextPos));
         cursor = nextPos;
@@ -121,7 +124,15 @@ export function scanAndSanitizeMetrics(raw: string): MetricScanSummary {
         out.push(" zero_err_ok ");
       }
     } else if (ZH_ZERO_ONLY_FAIL_WORD_RE.test(status) || EN_ZERO_BENIGN_WORD_RE.test(status)) {
-      out.push(count === 0 ? " zero_err_ok " : full);
+      if (count === 0) {
+        out.push(" zero_err_ok ");
+      } else {
+        // Positive error/exception counts paired with test/case/assertion subjects (e.g. "1 个断言报错") are hard failures (`#126` Row 5).
+        if (g.zhC1 !== undefined && /^(?:报错|错误|异常)$/u.test(status) && ZH_TEST_SUBJECT_RE.test(full)) {
+          hasPositiveFailure = true;
+        }
+        out.push(full);
+      }
     } else {
       if ((EN_PASS_WORD_RE.test(status) || ZH_PASS_WORD_RE.test(status)) && count > 0) positivePassCount += count;
       out.push(full);

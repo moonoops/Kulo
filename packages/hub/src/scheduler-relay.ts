@@ -250,7 +250,7 @@ export async function relayAssistantForRequest(tx: ReadTx, cid: number, requestI
 export const WITHHELD_OR_DEFERRED_DELIVERY_RE =
   /(?:稍后再看|晚点再看|待会(?:儿)?再看|回头再看|先放着|先收下|暂不(?:交付|处理|发布|通过|合入|采纳|上线|提交|确认|结清|发|看)?|先不(?:交付|处理|发布|通过|合入|采纳|发|看)|暂缓(?:交付|处理|发布|上线|提交)?|暂未(?:交付|处理|发布|复核|核实|核对|确认|通过|完成)|尚未(?:交付|处理|发布|复核|核实|核对|确认|通过|完成|就绪|看)|还(?:没|未)(?:交付|处理|复核|核实|确认|通过|完成|看)|(?<!无|零|没有)(?:未|不|不能|不可|不予|拒绝|撤回|取消)(?:予|能|可)?(?:正式)?(?:交付|发布|采纳|结清|验收通过)|(?<!无|零|没有)待(?:处理|确认|核实|复核|验收|补充|完善|修复|验证|定|观察|跟进|后续|看)|留待|搁置|挂起|\b(?:check|review|look(?:\s+at(?:\s+it)?)?)\s+later\b|\b(?:do\s+not|don't|cannot|can't|not(?:\s+yet)?(?:\s+ready\s+to)?)\s+(?:deliver(?:ed)?|publish(?:ed)?|approve(?:d)?|accept(?:ed)?|release(?:d)?)\b|\b(?:withheld|deferred?|on\s+hold|hold\s+off|pending(?:\s+(?:review|confirmation|verification|delivery))?|skip(?:ped)?\s+for\s+now)\b)/iu;
 export const MEMBER_REJECTED_OR_FAILED_RE =
-  /(?<!无|零|没有|暂|尚|还)(?:未通过|不通过|未能通过|没有通过|未完成|未就绪|未上线|未合入|未生效|未达标|不合格|有误|有问题|存在问题|存在缺陷|测试失败|构建失败|验证失败|验收失败|复核失败|失败|报错|驳回|退回|打回|需返工|需要返工|待返工|返工)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?<!\b(?:0|no|zero|without)\s+)\b(?:not\s+(?:pass(?:ed|ing)?|ready|done|completed?|approved|accepted|verified)|did\s+not\s+pass|didn't\s+pass|fail(?:ed|ing|ure)?|reject(?:ed)?|needs?\s+rework|rework\s+required)\b/iu;
+  /(?<!无|零|没有|暂|尚|还)(?:未通过|不通过|未能通过|没有通过|未完成|未就绪|未上线|未合入|未生效|未达标|不合格|有误|有问题|存在问题|存在缺陷|测试失败|构建失败|验证失败|验收失败|复核失败|失败|报错|驳回|退回|打回|需返工|需要返工|待返工|返工)(?!率|比|占比|比例|概率|(?:的)?(?:问题|原因|缺陷|根因|bug))|(?<!\b(?:0|no|zero|without)\s+)\b(?:not\s+(?:pass(?:ed|ing)?|ready|done|completed?|approved|accepted|verified)|did\s+not\s+pass|didn't\s+pass|fail(?:ed|ing|ure)?(?![ \t]*(?:rates?|ratios?)\b)|reject(?:ed)?|needs?\s+rework|rework\s+required)\b/iu;
 const MEMBER_DELIVERY_AFFIRM_RE =
   /(?<!(?:未|不|没|没有|尚未|暂未|未能|并未|无法|不能|不可|不予|拒绝|撤回|取消|暂不|先不)[ \t]*(?:予|能|可)?[ \t]*(?:正式)?)(?:(?:已|已经|正式|确认|核对|核验|验证|复核)[ \t]*(?:正式)?(?:交付|发布|上线|完成|通过|合入|采纳|就绪|合规|生效|定稿|结清)|(?:交付|发布|上线|完成|通过|合入|采纳|就绪|合规|正常|生效|定稿|结清|已修复|已解决|已实现|已输出|已生成))|(?<!有|存在)无误|(?<!\b(?:not|never|no|cannot|can't|don't|do\s+not|didn't|did\s+not|hasn't|haven't|isn't|aren't|wasn't|weren't)\s+(?:yet\s+)?)\b(?:deliver(?:ed)?|publish(?:ed)?|shipped|deployed|completed?|pass(?:ed)?|approved|accepted|verified|resolved|fixed|implemented|ready|done|lgtm)\b/iu;
 const BARE_RELAY_ACK_ONLY_RE =
@@ -417,14 +417,24 @@ export function extractCombinedMemberReplySlice(
         if (frags.some((f) => { const nf = f.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ""); return nf.length >= 6 && normC === nf; })) nonSharedText = "";
       }
     }
-    const explicitIdHits = new Set<string>(), explicitHits = new Set<string>();
-    const low = clause.toLowerCase();
-    for (const m of effGroup) if (containsExactTicketId(clause, m.id)) explicitIdHits.add(m.id);
+    // When `nonSharedText` has a colon `:` / `：` and LHS already identifies a ticket subject,
+    // keep ordinal matching scoped to LHS so RHS result bodies never pull in another ticket,
+    // while preserving coordinated subjects like "第一单与 T-0002 均未通过验收" (`#126` Row 6b).
+    let ordTargetText = nonSharedText;
+    const colonIdx = nonSharedText.search(/[:：]/);
+    if (colonIdx > 0) {
+      const lhs = nonSharedText.slice(0, colonIdx), rhs = nonSharedText.slice(colonIdx + 1).trim();
+      const lhsLow = lhs.toLowerCase();
+      const lhsHasExplicit = effGroup.some((m) => {
+        const info = markersByMember.get(m.id)!;
+        return containsExactTicketId(lhs, m.id) || info.tokens.some((tok) => lhsLow.includes(tok.toLowerCase())) || Boolean(info.ordRe?.test(lhs));
+      });
+      if (lhsHasExplicit && !/^(?:和|与|及|以及|还有|并|\band\b)/iu.test(rhs)) ordTargetText = lhs;
+    }
+    const explicitHits = new Set<string>(), low = clause.toLowerCase();
     for (const m of effGroup) {
       const info = markersByMember.get(m.id)!;
-      // Explicit ticket IDs in a clause take priority over fuzzy ordinal inference (`#122` Row 6b).
-      if (explicitIdHits.has(m.id) || info.tokens.some((tok) => low.includes(tok.toLowerCase()))
-          || (explicitIdHits.size === 0 && Boolean(info.ordRe?.test(nonSharedText)))) {
+      if (containsExactTicketId(clause, m.id) || info.tokens.some((tok) => low.includes(tok.toLowerCase())) || Boolean(info.ordRe?.test(ordTargetText))) {
         explicitHits.add(m.id);
       }
     }
@@ -750,10 +760,8 @@ export function resolveExpectedTicketProjectScope(t: Ticket, projectsDoc: Readon
 }
 
 function readDispatchedOwnTicketIdFromObj(raw: unknown): string | undefined {
-  const o = asRecord(raw);
-  if (!o) return undefined;
-  const direct = o.ticket_id ?? o.ticketId ?? asRecord(o.ticket)?.id
-    ?? asRecord(o.details)?.ticket_id ?? asRecord(o.details)?.ticketId ?? asRecord(asRecord(o.details)?.ticket)?.id;
+  const o = asRecord(raw), d = asRecord(o?.details);
+  const direct = o?.ticket_id ?? o?.ticketId ?? asRecord(o?.ticket)?.id ?? d?.ticket_id ?? d?.ticketId ?? asRecord(d?.ticket)?.id;
   return typeof direct === "string" && direct.trim() ? direct.trim() : undefined;
 }
 
@@ -761,24 +769,15 @@ function extractDispatchedOwnTicketId(e: EntryRecord): string | undefined {
   const fromData = readDispatchedOwnTicketIdFromObj(e.data);
   if (fromData) return fromData;
   for (const m of e.model ?? []) {
-    const mr = asRecord(m);
-    const fromMsg = readDispatchedOwnTicketIdFromObj(mr) ?? readDispatchedOwnTicketIdFromObj(mr?.details);
+    const mr = asRecord(m), fromMsg = readDispatchedOwnTicketIdFromObj(mr) ?? readDispatchedOwnTicketIdFromObj(mr?.details);
     if (fromMsg) return fromMsg;
-    const content = mr?.content;
-    const text = typeof content === "string"
-      ? content.trim()
-      : Array.isArray(content)
-        ? content.map((p) => (asRecord(p)?.type === "text" && typeof asRecord(p)?.text === "string" ? String(asRecord(p)!.text) : "")).join("\n").trim()
-        : "";
+    const c = mr?.content;
+    const text = typeof c === "string" ? c.trim()
+      : Array.isArray(c) ? c.map((p) => (asRecord(p)?.type === "text" && typeof asRecord(p)?.text === "string" ? String(asRecord(p)!.text) : "")).join("\n").trim() : "";
     if (!text) continue;
     if (text.startsWith("{")) {
-      try {
-        const parsed = readDispatchedOwnTicketIdFromObj(JSON.parse(text));
-        if (parsed) return parsed;
-      } catch { /* ignore non-JSON text */ }
-    } else if (/^T-(?:[A-Z0-9]+-)*\d+$/i.test(text)) {
-      return text;
-    }
+      try { const parsed = readDispatchedOwnTicketIdFromObj(JSON.parse(text)); if (parsed) return parsed; } catch { /* ignore */ }
+    } else if (/^T-(?:[A-Z0-9]+-)*\d+$/i.test(text)) return text;
   }
   return undefined;
 }
