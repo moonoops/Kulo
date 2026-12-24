@@ -298,7 +298,8 @@ export function assertWorkspaceDispatchOrder(
     throw new KuloHttpError(409, "assignment_conflict", "无法确认原分工或目标成员，请核对原消息。");
   }
   const tickets = Object.values(st.tickets).filter(t => t.originConversationId === originConvId &&
-    t.memberExecution?.sourceEntryId === sourceEntryId && t.memberExecution.authorId === "kulo");
+    t.memberExecution?.sourceEntryId === sourceEntryId && t.memberExecution.authorId === "kulo" &&
+    !(t.status === "closed" && t.closure?.kind === "obsolete"));
   if (tickets.some(t => t.memberExecution!.memberId === memberId)) {
     throw new KuloHttpError(409, "assignment_already_dispatched", "已为这位成员安排过本次工作，请查看或继续原委托。");
   }

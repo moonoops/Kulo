@@ -1,6 +1,9 @@
 import { HUB_REMOTE_ENV_ID, isHubRemoteAgentBinding, isSupportedExternalAgentKind, type TicketRecord, type TicketHandoffView } from "@kulo/protocol";
 import { compact } from "./core/validation.js";
-import { isVerificationAcceptedForCurrentTicket, isVerificationBoundToCurrentTicket } from "./work-verification.js";
+import {
+  isTicketDeliverablePublished, isVerificationAcceptedForCurrentTicket,
+  isVerificationBoundToCurrentTicket, stripInternalVerificationMeta,
+} from "./work-verification.js";
 
 export function hasNonResumableWorker(t: Readonly<TicketRecord>) {
   const b = t.externalExecution?.binding;
@@ -38,8 +41,10 @@ export function ticketHandoff(t: Readonly<TicketRecord>): TicketHandoffView | un
   if (!d) return;
   const ext = t.externalExecution;
   const relayViewed = d.review?.runEpoch === t.runEpoch;
-  const relaySubmitted = t.finalRelay?.runEpoch === t.runEpoch && t.finalRelay.state === "submitted";
+  const relayDelivered = t.finalRelay?.runEpoch === t.runEpoch
+    && (t.finalRelay.state === "submitted" || (t.finalRelay.state === "inline" && t.deliveryClaim === "claimed_inline"));
   const verifiedAccepted = isVerificationAcceptedForCurrentTicket(t);
+  const deliverablePublished = isTicketDeliverablePublished(t);
   const verificationVerdict = isVerificationBoundToCurrentTicket(t) ? t.verification!.verdict : undefined;
   const permission = Boolean(ext?.pendingPermissions?.length);
   const clarification = Boolean(ext?.pendingClarifications?.length);
@@ -62,7 +67,7 @@ export function ticketHandoff(t: Readonly<TicketRecord>): TicketHandoffView | un
   const stage: TicketHandoffView["stage"] = stopped ? (t.cleanupPending ? "stopping" : "stopped")
     : permission ? "needs_permission" : clarification ? "needs_input"
     : t.status === "failed" ? "failed" : t.status === "ready"
-      ? pending ? "staged" : applied ? "applied" : (verifiedAccepted && relaySubmitted && relayViewed) ? "delivered" : "reviewing"
+      ? pending ? "staged" : applied ? "applied" : (verifiedAccepted && relayDelivered && relayViewed && deliverablePublished) ? "delivered" : "reviewing"
       : uncertain ? "verifying" : t.status === "running" ? "running"
         : t.status === "queued" || t.waiting?.reason === "time" ? "queued" : "needs_input";
   const actions: TicketHandoffView["actions"] = ["inspect"];
@@ -102,6 +107,7 @@ export function projectHandoff(t: TicketRecord) {
   delete t.delegation;
   delete t.relayAssistant;
   delete t.stagedReview;
+  stripInternalVerificationMeta(t);
   if (t.externalExecution?.modelRequirement) {
     t.externalExecution.requestedModelId = t.externalExecution.modelRequirement.modelId;
     delete t.externalExecution.modelRequirement;

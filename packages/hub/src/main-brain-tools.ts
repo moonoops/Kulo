@@ -16,12 +16,15 @@ import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import type { MainCheckinScheduler } from "./main-checkin-scheduler.js";
 import {
+  canControlQuietHours, canControlScheduleTarget, canInspectScheduleTarget,
+  ROOT_SCHEDULE_PLAN_GATE, scheduleAuthorityDenied, type ScheduleCaller,
+} from "./schedule-authority.js";
+import {
   buildBoundPendingAction, normalizeLarkReplyText, normalizeSparkDraftBodyText, normalizeSparkSingleLine,
   resolveLarkProfileAccountId, type AssistantWatchRuleHost,
 } from "./tools-assistant.js";
 
-/** Unforgeable in-process capability branding narrow root `kulo_schedule(plan_*)` calls. */
-export const ROOT_SCHEDULE_PLAN_GATE = Symbol("kulo.root.schedule.plan");
+export { ROOT_SCHEDULE_PLAN_GATE };
 
 export interface MainBrainToolArgHelpers {
   argsObj(v: unknown, allowed: readonly string[]): Record<string, unknown>;
@@ -43,7 +46,8 @@ export interface MainBrainMessagesDeps {
 }
 
 export interface MainBrainScheduleDeps {
-  mainCheckins: Pick<MainCheckinScheduler, "list" | "create" | "update" | "pause" | "resume" | "delete" | "redact" | "adjustNext">;
+  mainCheckins: Pick<MainCheckinScheduler, "list" | "create" | "update" | "pause" | "resume" | "delete" | "redact" | "adjustNext">
+    & Partial<Pick<MainCheckinScheduler, "resolveScheduleTurn">>;
   watchRules: AssistantWatchRuleHost;
   workspaceSnapshot: () => Promise<AssistantWorkspaceSnapshot>;
   assistantDocSnapshot: (ctx?: Context) => Promise<Readonly<AssistantDurableState> | undefined>;
@@ -144,7 +148,7 @@ export async function dispatchMainBrainCapability(
 }
 
 const MESSAGES_FIELDS = [
-  "action", "query", "app", "hours", "limit", "event_ids", "profile", "chat_id", "text", "title",
+  "action", "query", "app", "hours", "limit", "event_ids", "profile", "chat_id", "reply_to_message_id", "text", "title",
   "env_id", "thread_id", "folder", "unread", "from", "to", "subject", "body",
 ] as const;
 
@@ -208,13 +212,20 @@ export async function dispatchMainBrainMessages(
     if (!fullBody) h.badArg("回复内容不能为空。");
     const profile = h.optText(a.profile, "profile", 120) ?? "default";
     const threadId = h.optText(a.thread_id, "thread_id", 200);
+    const replyToMessageId = h.optText(a.reply_to_message_id, "reply_to_message_id", 200);
+    if (threadId && !replyToMessageId) {
+      throw Object.assign(
+        new KuloHttpError(400, "lark_thread_reply_anchor_required", "飞书话题回复必须提供被回复消息 ID（reply_to_message_id），已拒绝退化为全群发送。"),
+        { preDispatch: true },
+      );
+    }
     const title = h.optText(a.title, "title", 120) ?? "飞书回复待确认";
     const [suppressAlertNotification, larkSnap] = await Promise.all([
       Promise.resolve(deps.isConversationInProactiveWake?.(turn.conversationId)).then(Boolean),
       deps.larkConnector.status(),
     ]);
     const accountId = resolveLarkProfileAccountId(larkSnap, profile);
-    const situationKey = `lark:${profile}:${chatId}${threadId ? `:${threadId}` : ""}`;
+    const situationKey = `lark:${profile}:${chatId}${threadId ? `:${threadId}` : ""}${replyToMessageId ? `:${replyToMessageId}` : ""}`;
     return {
       proposed: true,
       card: await deps.proposeDecisionCard(compact({
@@ -224,19 +235,21 @@ export async function dispatchMainBrainMessages(
         pendingAction: buildBoundPendingAction({
           pfx: "lark-reply", kind: "lark_send_reply",
           label: "确认发送", targetLabel: chatId, fullBody,
-          driverId: "lark-cli", operation: "im.messages.send",
-          params: compact({ profile, chatId, threadId, text: fullBody }),
+          driverId: "lark-cli", operation: replyToMessageId ? "im.messages.reply" : "im.messages.send",
+          params: compact({ profile, chatId, threadId, replyToMessageId, text: fullBody }),
           binding: compact({
             driverId: "lark-cli" as const,
             profile,
             accountId,
             chatId,
             threadId,
+            replyToMessageId,
             recipient: chatId,
             matter: compact({
               accountKey: accountId ?? `lark:${profile}`,
               chatId,
               threadId,
+              replyToMessageId,
               matterKey: situationKey,
             }),
           }),
@@ -252,6 +265,13 @@ export async function dispatchMainBrainMessages(
     if (!fullBody) h.badArg("草稿正文不能为空。");
     const envId = normalizeSparkSingleLine(h.optText(a.env_id, "env_id", 120), 120) || undefined;
     const st = (await deps.sparkMail.status(compact({ force: true, envId }))) as SparkStatusSnapshot;
+    if ((st.accountCount ?? 0) > 1 || (st.accountIds?.length ?? 0) > 1
+        || (st.available === true && !st.accountId && (st.accountCount !== undefined || st.accountIds !== undefined))) {
+      throw Object.assign(
+        new KuloHttpError(409, "spark_multi_account_ambiguous", "目标设备存在多个或无法唯一核验的 Spark 账号，Spark CLI 无法指定发件人，已拒绝生成草稿确认卡。"),
+        { preDispatch: true },
+      );
+    }
     const to = normalizeSparkSingleLine(h.optText(a.to, "to", 200), 320) || undefined;
     const subj = normalizeSparkSingleLine(h.optText(a.subject, "subject", 240), 240) || undefined;
     const threadId = normalizeSparkSingleLine(h.optText(a.thread_id, "thread_id", 200), 200) || undefined;
@@ -373,6 +393,25 @@ export async function dispatchMainBrainSchedule(
   if (a.id !== undefined || a.plan_json !== undefined) {
     h.badArg("id 与 plan_json 仅适用于 plan_* 持续计划动作。");
   }
+  const resolvedTurn = deps.mainCheckins.resolveScheduleTurn
+    ? await deps.mainCheckins.resolveScheduleTurn(turn, BACKGROUND_CONTEXT)
+    : {
+        state: undefined,
+        caller: {
+          conversationId: turn.conversationId,
+          topicId: turn.topicId,
+          callerId: turn.topicId === "root" && !turn.scopedTools ? "kulo" : "member",
+          isWorker: false,
+          isManagement: false,
+          isAutomaticTurn: Boolean(turn.relayRequestId),
+        } satisfies ScheduleCaller,
+      };
+  const { caller, state: liveState } = resolvedTurn;
+  if (action !== "checkin_list" && action !== "watch_list" && caller.isAutomaticTurn) {
+    throw scheduleAuthorityDenied("自动唤醒或验收回调回合禁止创建、修改或暂停任何排程计划与免打扰设置。");
+  }
+  await turn.assertScope?.();
+
   const domain = h.optText(a.domain, "domain", 20) as "general" | "health" | undefined;
   if (domain && domain !== "general" && domain !== "health") h.badArg("domain 仅支持 general 或 health。");
   const delivery = h.optText(a.delivery, "delivery", 20) as "always" | "lark_changes" | undefined;
@@ -381,12 +420,15 @@ export async function dispatchMainBrainSchedule(
   if (delivery && delivery !== "always" && delivery !== "lark_changes") h.badArg("delivery 仅支持 always 或 lark_changes。");
 
   if (action === "checkin_list") {
-    const curOnly = h.optBool(a.current_topic_only, "current_topic_only");
+    const curOnly = h.optBool(a.current_topic_only, "current_topic_only") || caller.isAutomaticTurn;
     return {
-      checkins: await deps.mainCheckins.list(compact({ domain, topicId: curOnly ? turn.topicId : undefined }), BACKGROUND_CONTEXT),
+      checkins: await deps.mainCheckins.list(compact({ domain, topicId: curOnly ? turn.topicId : undefined }), BACKGROUND_CONTEXT, caller),
     };
   }
   if (action === "checkin_create") {
+    if (liveState && !canControlScheduleTarget(liveState, caller, { topicId: turn.topicId })) {
+      throw scheduleAuthorityDenied();
+    }
     const title = h.reqText(a.title, "title", 120);
     const instruction = h.reqText(a.instruction, "instruction", 1000);
     const schedule = parseScheduleSpec(a, h);
@@ -396,7 +438,7 @@ export async function dispatchMainBrainSchedule(
         topicId: turn.topicId, boundConversationId: turn.conversationId, domain: domain ?? "general",
         title: deps.mainCheckins.redact(title), instruction: deps.mainCheckins.redact(instruction),
         schedule, enabled: h.optBool(a.enabled, "enabled") ?? true, ...compact({ delivery, sources, preferenceIds }),
-      }, BACKGROUND_CONTEXT),
+      }, BACKGROUND_CONTEXT, caller),
     };
   }
   if (action === "checkin_skip" || action === "checkin_move") {
@@ -407,12 +449,12 @@ export async function dispatchMainBrainSchedule(
     if (!version || !nextRunAt || (action === "checkin_move") !== (at !== undefined)) {
       return h.badArg("请先查看计划，提交 plan_version、expected_at。只改下次执行时间时需提供 next_at（毫秒）。");
     }
-    return { checkin: await deps.mainCheckins.adjustNext(id, { conversationId: turn.conversationId, version, nextRunAt }, at) };
+    return { checkin: await deps.mainCheckins.adjustNext(id, { conversationId: turn.conversationId, version, nextRunAt }, at, BACKGROUND_CONTEXT, caller) };
   }
   if (action === "checkin_update" || action === "checkin_pause" || action === "checkin_resume" || action === "checkin_delete") {
     const id = h.reqText(a.checkin_id, "checkin_id", 120);
     if (action === "checkin_delete") {
-      if (!(await deps.mainCheckins.delete(id, BACKGROUND_CONTEXT))) throw new Error(`未找到定时计划 '${id}'。`);
+      if (!(await deps.mainCheckins.delete(id, BACKGROUND_CONTEXT, caller))) throw new Error(`未找到定时计划 '${id}'。`);
       return { deleted: true, checkinId: id };
     }
     let checkin;
@@ -426,11 +468,11 @@ export async function dispatchMainBrainSchedule(
         schedule: parseScheduleSpec(a, h), delivery, sources, preferenceIds,
       });
       if (!Object.keys(patch).length) h.badArg("至少需提供一个更新字段。");
-      checkin = await deps.mainCheckins.update(id, patch, BACKGROUND_CONTEXT);
+      checkin = await deps.mainCheckins.update(id, patch, BACKGROUND_CONTEXT, caller);
     } else {
       checkin = action === "checkin_pause"
-        ? await deps.mainCheckins.pause(id, "owner_paused", BACKGROUND_CONTEXT)
-        : await deps.mainCheckins.resume(id, BACKGROUND_CONTEXT);
+        ? await deps.mainCheckins.pause(id, "owner_paused", BACKGROUND_CONTEXT, caller)
+        : await deps.mainCheckins.resume(id, BACKGROUND_CONTEXT, caller);
     }
     if (!checkin) throw new Error(`未找到定时计划 '${id}'。`);
     return { checkin };
@@ -469,9 +511,15 @@ export async function dispatchMainBrainSchedule(
 
   if (action === "watch_list") {
     const [st, src] = await Promise.all([deps.watchRules.list(), summarizeSources()]);
-    return { rules: st.rules, quietHours: st.quietHours ?? null, ...src };
+    const rules = liveState
+      ? st.rules.filter((r) => canInspectScheduleTarget(liveState, caller, { topicId: r.targetTopicId || "root" }))
+      : st.rules;
+    return { rules, quietHours: st.quietHours ?? null, ...src };
   }
   if (action === "set_quiet_hours") {
+    if (!canControlQuietHours(caller)) {
+      throw scheduleAuthorityDenied("仅主会话或排程管理会话在当前本人指令下可修改全局免打扰时段。");
+    }
     const qh = sanitizeQuietHoursInput({
       enabled: h.optBool(a.quiet_enabled, "quiet_enabled") !== false,
       start: h.optText(a.quiet_start, "quiet_start", 16),
@@ -483,6 +531,9 @@ export async function dispatchMainBrainSchedule(
   }
   if (action === "watch_create") {
     const bindTopic = h.optBool(a.bind_current_topic, "bind_current_topic") !== false && turn.topicId !== "root" ? turn.topicId : undefined;
+    if (liveState && !canControlScheduleTarget(liveState, caller, { topicId: bindTopic || "root" })) {
+      throw scheduleAuthorityDenied();
+    }
     const [src, rule] = await Promise.all([summarizeSources(), deps.watchRules.create(toWatchDraft(undefined, bindTopic))]);
     const conflicts = findMutedAppsConflict(rule.apps, src.mutedApps);
     const sm = src.activeSources;
@@ -496,6 +547,11 @@ export async function dispatchMainBrainSchedule(
   }
   if (action === "watch_update" || action === "watch_pause" || action === "watch_resume" || action === "watch_delete") {
     const id = h.reqText(a.rule_id, "rule_id", 120);
+    const cur = (await deps.watchRules.list()).rules.find((r) => r.id === id);
+    if (!cur) throw new Error(`未找到关注规则 '${id}'。`);
+    if (liveState && !canControlScheduleTarget(liveState, caller, { topicId: cur.targetTopicId || "root" })) {
+      throw scheduleAuthorityDenied();
+    }
     if (action === "watch_delete") {
       if (!(await deps.watchRules.remove(id))) throw new Error(`未找到关注规则 '${id}'。`);
       return { deleted: true, ruleId: id };
@@ -505,8 +561,6 @@ export async function dispatchMainBrainSchedule(
       if (!rule) throw new Error(`未找到关注规则 '${id}'。`);
       return { rule };
     }
-    const cur = (await deps.watchRules.list()).rules.find((r) => r.id === id);
-    if (!cur) throw new Error(`未找到关注规则 '${id}'。`);
     return { rule: await deps.watchRules.update(id, toWatchDraft(cur)) };
   }
   h.badArg(`不支持的 kulo_schedule 操作 '${action}'。`);

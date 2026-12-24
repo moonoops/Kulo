@@ -27,6 +27,10 @@ import {
   approvedCheckinId, parseApprovedRecurringPlan, requireApproval,
   type ApprovedBindings, type ApprovedRecurringPlan, type RecurringHost,
 } from "./recurring-plan.js";
+import {
+  canControlScheduleTarget, canInspectScheduleTarget, detectAutomaticTurnFromDescendingEntries,
+  isAutomaticScheduleTurnEntry, resolveScheduleCallerFromState, scheduleAuthorityDenied, type ScheduleCaller,
+} from "./schedule-authority.js";
 import { controlApproved, executeApproved } from "./recurring-run.js";
 
 export { computeNextMainCheckinRunAt, KuloMainCheckinsDoc, type StoredCheckin };
@@ -135,10 +139,54 @@ export class MainCheckinScheduler {
     return res.value;
   }
 
-  async create(input: MainCheckinCreateInput, ctx: Context = BACKGROUND_CONTEXT): Promise<MainCheckin> {
+  async resolveScheduleTurn(
+    turn: { conversationId: number; topicId?: string; inputEntryIds?: readonly number[]; relayRequestId?: string },
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<{ caller: ScheduleCaller; state: Readonly<KuloDurableState> | undefined }> {
+    return this.#host.harness.commit(async (tx) => {
+      const state = await tx.doc(KuloStateDoc);
+      let isAuto = Boolean(turn.relayRequestId);
+      if (!isAuto) {
+        const cid = turn.conversationId as ConversationId;
+        const conv = await tx.conversation(cid);
+        if (!conv) {
+          isAuto = true;
+        } else if (turn.inputEntryIds?.length) {
+          const minEntryId = Math.min(...turn.inputEntryIds) as never;
+          const maxEntryId = Math.max(...turn.inputEntryIds) as never;
+          const page = await tx.scanEntries({ conversationId: cid, minEntryId, maxEntryId }, 64);
+          const wanted = new Set(turn.inputEntryIds);
+          const matched = page.items.filter((e) => wanted.has(Number(e.id)));
+          isAuto = matched.length === 0 || matched.some(isAutomaticScheduleTurnEntry);
+        } else {
+          const page = await tx.scanEntries({ conversationId: cid, order: "descending" }, 80);
+          isAuto = detectAutomaticTurnFromDescendingEntries(page.items);
+        }
+      }
+      return {
+        state,
+        caller: resolveScheduleCallerFromState(state, {
+          conversationId: turn.conversationId,
+          topicId: turn.topicId,
+          isAutomaticTurn: isAuto,
+        }),
+      };
+    }, ctx);
+  }
+
+  async runWhenActive(fn: (harness: Harness, ctx: Context) => Promise<void>, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+    if (!this.#canRun()) return;
+    await fn(this.#host.harness, ctx);
+  }
+
+  async create(input: MainCheckinCreateInput, ctx: Context = BACKGROUND_CONTEXT, caller?: Readonly<ScheduleCaller>): Promise<MainCheckin> {
     const parsed = MainCheckinCreateInputSchema.parse(input);
     if (parsed.domain !== "general" && parsed.delivery === "lark_changes") throw new Error("仅通用计划可使用飞书增量检查。");
     return (await this.#commitPlan(async (tx, doc) => {
+      if (caller) {
+        const st = await tx.doc(KuloStateDoc);
+        if (!canControlScheduleTarget(st, caller, { topicId: parsed.topicId })) throw scheduleAuthorityDenied();
+      }
       await requireBinding(tx, parsed);
       let id: string;
       do { id = `checkin-${randomUUID().replaceAll("-", "").slice(0, 10)}`; } while (Object.hasOwn(doc.checkins, id));
@@ -197,13 +245,22 @@ export class MainCheckinScheduler {
     }, ctx);
     return id;
   }
-  update(id: string, patch: MainCheckinUpdateInput, ctx: Context = BACKGROUND_CONTEXT) { return this.#update(id, MainCheckinUpdateInputSchema.parse(patch), "owner_paused", ctx); }
-  pause(id: string, reason: MainCheckinPausedReason = "owner_paused", ctx: Context = BACKGROUND_CONTEXT) { return this.#update(id, { enabled: false }, reason, ctx); }
-  resume(id: string, ctx: Context = BACKGROUND_CONTEXT) { return this.update(id, { enabled: true }, ctx); }
-  #update(id: string, patch: MainCheckinUpdateInput, reason: MainCheckinPausedReason, ctx: Context) {
+  update(id: string, patch: MainCheckinUpdateInput, ctx: Context = BACKGROUND_CONTEXT, caller?: Readonly<ScheduleCaller>) {
+    return this.#update(id, MainCheckinUpdateInputSchema.parse(patch), "owner_paused", ctx, caller);
+  }
+  pause(id: string, reason: MainCheckinPausedReason = "owner_paused", ctx: Context = BACKGROUND_CONTEXT, caller?: Readonly<ScheduleCaller>) {
+    return this.#update(id, { enabled: false }, reason, ctx, caller);
+  }
+  resume(id: string, ctx: Context = BACKGROUND_CONTEXT, caller?: Readonly<ScheduleCaller>) {
+    return this.update(id, { enabled: true }, ctx, caller);
+  }
+  #update(id: string, patch: MainCheckinUpdateInput, reason: MainCheckinPausedReason, ctx: Context, caller?: Readonly<ScheduleCaller>) {
     return this.#commitPlan(async (tx, doc) => {
       const r = findRec(doc, id);
       if (!r || r.work || r.plan?.cancelledAt) return null;
+      if (caller && !canControlScheduleTarget(await tx.doc(KuloStateDoc), caller, { topicId: r.topicId })) {
+        throw scheduleAuthorityDenied();
+      }
       if (r.plan?.pausedUntil) revisePlan(r);
       if (r.plan && patch.schedule) delete r.plan.pausedSlot;
       if (r.domain !== "general" && patch.delivery === "lark_changes") throw new Error("仅通用计划可使用飞书增量检查。");
@@ -242,9 +299,12 @@ export class MainCheckinScheduler {
   }
 
   adjustNext(id: string, expected: { conversationId: number; version: number; nextRunAt: number }, at?: number,
-    ctx: Context = BACKGROUND_CONTEXT) {
+    ctx: Context = BACKGROUND_CONTEXT, caller?: Readonly<ScheduleCaller>) {
     return this.#commitPlan(async (tx, doc) => {
       const r = findRec(doc, id);
+      if (r && caller && !canControlScheduleTarget(await tx.doc(KuloStateDoc), caller, { topicId: r.topicId })) {
+        throw scheduleAuthorityDenied();
+      }
       if (!r?.enabled || r.work || r.plan?.cancelledAt || r.boundConversationId !== expected.conversationId ||
           r.version !== expected.version || r.nextRunAt !== expected.nextRunAt) {
         throw planError("请在原话题重新查看计划，再确认要修改的那一次。");
@@ -308,20 +368,37 @@ export class MainCheckinScheduler {
     await this.#spawn(tx, r, r.nextRunAt);
     return old;
   }
-  async delete(id: string, ctx: Context = BACKGROUND_CONTEXT): Promise<boolean> {
+  async delete(id: string, ctx: Context = BACKGROUND_CONTEXT, caller?: Readonly<ScheduleCaller>): Promise<boolean> {
     return Boolean(await this.#commitPlan(async (tx, doc) => {
       const r = findRec(doc, id);
       if (!r || r.work) return null;
+      if (caller && !canControlScheduleTarget(await tx.doc(KuloStateDoc), caller, { topicId: r.topicId })) {
+        throw scheduleAuthorityDenied();
+      }
       const abortId = await ownedTaskId(tx, r);
       delete doc.checkins[id];
       return { value: true, abortId };
     }, ctx));
   }
-  async list(filter?: { domain?: MainCheckinDomain; topicId?: string }, ctx: Context = BACKGROUND_CONTEXT): Promise<MainCheckin[]> {
-    const doc = await this.#host.harness.snapshot(KuloMainCheckinsDoc, ctx);
+  async list(
+    filter?: { domain?: MainCheckinDomain; topicId?: string },
+    ctx: Context = BACKGROUND_CONTEXT,
+    caller?: Readonly<ScheduleCaller>,
+  ): Promise<MainCheckin[]> {
+    const [doc, state] = await Promise.all([
+      this.#host.harness.snapshot(KuloMainCheckinsDoc, ctx),
+      caller ? this.#host.harness.snapshot(KuloStateDoc, ctx) : Promise.resolve(undefined),
+    ]);
     return Object.values(doc?.checkins ?? {})
-      .filter((c) => !c.work && !c.plan?.cancelledAt && (!filter?.domain || c.domain === filter.domain) && (!filter?.topicId || c.topicId === filter.topicId))
-      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id)).map(publicView);
+      .filter((c) => !c.work && !c.plan?.cancelledAt
+        && (!filter?.domain || c.domain === filter.domain)
+        && (!filter?.topicId || c.topicId === filter.topicId)
+        && (!caller || canInspectScheduleTarget(state, caller, { topicId: c.topicId })))
+      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+      .map((c) => {
+        const view = publicView(c);
+        return caller && !caller.isManagement && c.topicId !== caller.topicId ? { ...view, instruction: "" } : view;
+      });
   }
   async get(id: string, ctx: Context = BACKGROUND_CONTEXT): Promise<MainCheckin | null> {
     const r = findRec(await this.#host.harness.snapshot(KuloMainCheckinsDoc, ctx), id);

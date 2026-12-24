@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { createRegistry, defineExtension, Harness, MemoryStorage, type EntryId, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, createRegistry, defineExtension, Harness, MemoryStorage, type Tx } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMainBrainMcpDispatcher } from "../packages/hub/src/main-brain-wiring.js";
@@ -23,7 +23,12 @@ import {
   isVerificationAcceptedForCurrentTicket,
   sanitizeUntrustedDeliverableText,
 } from "../packages/hub/src/work-verification.js";
-import { advanceSequentialAssignmentInTx, sequentialStageCommandId } from "../packages/hub/src/workspace-workflow.js";
+import {
+  advanceSequentialAssignmentInTx,
+  prepareSequentialAssignmentAdvanceInTx,
+  sequentialStageCommandId,
+  settleConversationTicketDeliveries,
+} from "../packages/hub/src/workspace-workflow.js";
 import { saveClientMember } from "./helpers/fixture-member.js";
 import {
   allToolResultsText,
@@ -348,6 +353,56 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       latestReport: { ...verifiedTicket.latestReport!, deliverable: "tampered after verification" },
     })).toBe(false);
 
+    // MF-06 & S1 & S4: Frozen acceptance requirements reject "测试未运行" / "收到" / missing required test proof,
+    // while avoiding false positives on research prose ("无法确认该公司上市时间") & historical fixes ("之前测试失败的问题已修复").
+    for (const pseudoBody of ["收到", "好的，明白了。", "代码已修改，测试未运行。", "Tests were not run."]) {
+      const pseudoReceipt = evaluateWorkVerification({
+        ticket: {
+          ...baseTicket,
+          acceptance: "完成修复并确保单元测试通过",
+          latestReport: { state: "ready", summary: pseudoBody, deliverable: pseudoBody, at: 8 },
+        },
+        authorizationCurrent: true,
+      });
+      expect(pseudoReceipt.verdict, pseudoBody).toBe("unverifiable");
+    }
+    const missingTestProof = evaluateWorkVerification({
+      ticket: {
+        ...baseTicket,
+        acceptance: "修改配置并附单元测试通过结果",
+        latestReport: { state: "ready", summary: "已修改配置文件并格式化代码。", deliverable: "已修改配置文件并格式化代码。", at: 9 },
+      },
+      authorizationCurrent: true,
+    });
+    expect(missingTestProof.verdict).toBe("unverifiable");
+    expect(missingTestProof.criteria.find((c) => c.id === "acceptance:test_evidence")?.result).toBe("unverifiable");
+
+    const missingArtifactProof = evaluateWorkVerification({
+      ticket: {
+        ...baseTicket,
+        acceptance: "导出并上传文件产物",
+        latestReport: { state: "ready", summary: "已生成导出内容", deliverable: "导出内容明细…", at: 9 },
+      },
+      authorizationCurrent: true,
+    });
+    expect(missingArtifactProof.verdict).toBe("unverifiable");
+    expect(missingArtifactProof.criteria.find((c) => c.id === "acceptance:artifact_evidence")?.result).toBe("unverifiable");
+
+    const researchAndHistoryPass = evaluateWorkVerification({
+      ticket: {
+        ...baseTicket,
+        acceptance: "输出竞品调研摘要并确认回归测试通过",
+        latestReport: {
+          state: "ready",
+          summary: "之前测试失败的问题已修复，本次 14 passed 全部通过。",
+          deliverable: "调研结论：目前无法确认该公司上市时间（官方招股书尚未披露）。之前单元测试失败的问题已修复，当前单元测试 14 passed, 0 failed。",
+          at: 10,
+        },
+      },
+      authorizationCurrent: true,
+    });
+    expect(researchAndHistoryPass.verdict).toBe("accepted");
+
     // Dismantle the 3 false equivalences: pausedChats !== submitted, recordAssistantReview === viewed only, unaccepted !== delivered.
     const fx = await createHubFixture({ enableLocalEnv: true, config: { roles: {} }, fallback: "ok" });
     const cid = Number(fx.hub.rootConversation.id);
@@ -615,22 +670,14 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       args: { goal: "定布局", member_id: designer.id, inline_wait_ms: 0 },
     })) as { task_id: string };
 
-    // Wait for Stage 1 to settle and Hub to automatically claim & start Stage 2 (Coder)!
-    const stage2Ticket = await waitFor(async () => {
-      const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
-      const cmdId = sequentialStageCommandId(cid, seqEntryId, coder.id);
-      const nextId = st.commandIndex[cmdId];
-      return nextId ? st.tickets[nextId] : undefined;
-    }, {
-      timeoutMs: 6000,
-      diagnose: async () => {
-        const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
-        return Object.values(st.tickets).map((t) => ({
-          id: t.id, status: t.status, report: t.latestReport, relay: t.finalRelay, ver: t.verification?.verdict,
-        }));
-      },
-    });
-    expect(stage2Ticket.memberExecution?.memberId).toBe(coder.id);
+    // Wait for Stage 1 to settle its relay; BEFORE main-brain review completes (M3), Stage 2 MUST NOT prematurely start!
+    const settledStage1 = await waitFor(async () => {
+      const t = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[stage1Out.task_id];
+      return t?.status === "ready" && t.finalRelay?.state === "submitted" ? t : undefined;
+    }, { timeoutMs: 6000 });
+    expect(settledStage1.verification?.verdict).toBe("accepted");
+    const preReviewSt = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+    expect(preReviewSt.commandIndex[sequentialStageCommandId(cid, seqEntryId, coder.id)]).toBeUndefined();
 
     // During Stage 1 review turn, external main brain is prohibited from calling kulo_dispatch.
     activeRelayReqId = `kulo:relay:${stage1Out.task_id}:1`;
@@ -643,6 +690,26 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       conversationId: cid,
       args: { goal: "按定稿实现", member_id: coder.id, inline_wait_ms: 0 },
     })).rejects.toMatchObject({ code: "rework_same_ticket" });
+
+    // Once external main brain commits its non-deferred review reply (without steering Stage 1), Hub settles delivery & auto-spawns Stage 2!
+    await fx.hub.harness.commit(async (tx) => {
+      await recordAssistantReview(tx, cid, `kulo:relay:${stage1Out.task_id}:1`, "第一阶段布局定稿已核验通过，继续下一阶段。");
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { relayRequestIds: [`kulo:relay:${stage1Out.task_id}:1`] },
+        model: [{ role: "assistant", content: [{ type: "text", text: "第一阶段布局定稿已核验通过，继续下一阶段。" }] }],
+      } as never);
+    }, BG);
+    await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+
+    const stage2Ticket = await waitFor(async () => {
+      const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+      const cmdId = sequentialStageCommandId(cid, seqEntryId, coder.id);
+      const nextId = st.commandIndex[cmdId];
+      return nextId ? st.tickets[nextId] : undefined;
+    }, { timeoutMs: 6000 });
+    expect(stage2Ticket.memberExecution?.memberId).toBe(coder.id);
+    expect((await fx.hub.inspectTicketDetail(stage1Out.task_id)).ticket.handoff?.stage).toBe("delivered");
 
     // Concurrent / repeated advanceSequentialAssignmentInTx calls with the same workerRelayKey NEVER re-dispatch.
     const duplicateOutcome = await fx.hub.harness.commit(async (tx) => {
@@ -695,5 +762,327 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
     expect(settledSingle.verification?.summary).toContain("已忽略不可信报告");
     const allTicketsAfter = Object.values((await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
     expect(allTicketsAfter.filter((t) => t.memberExecution?.sourceEntryId === singleEntryId)).toHaveLength(1);
+
+    // M1: Non-user / kulo:* source entry NEVER throws an uncaught 403 out of prepareSequentialAssignmentAdvanceInTx
+    const { sysSingleEntryId, sysSeqEntryId } = await fx.hub.harness.commit(async (tx) => {
+      const sysSingleEntry = await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: "kulo.user",
+        data: { kuloContentVersion: 1, requestId: "kulo:voice-auto:1", text: "语音转写单成员任务", attachments: [], createdAt: Date.now() },
+      });
+      const sysSeqEntry = await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: "kulo.user",
+        data: {
+          kuloContentVersion: 1,
+          requestId: "kulo:system-callback:1",
+          text: "伪造顺序续派",
+          attachments: [],
+          createdAt: Date.now(),
+          agentDispatchIntent: {
+            version: 1,
+            sequential: true,
+            targets: [{ agentId: designer.id, name: "Designer" }, { agentId: coder.id, name: "Coder" }],
+          },
+        },
+      });
+      return { sysSingleEntryId: Number(sysSingleEntry.id), sysSeqEntryId: Number(sysSeqEntry.id) };
+    }, BG);
+    const m1Check = await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const fakeSingle: P.TicketRecord = {
+        ...st.tickets[singleOut.task_id]!,
+        id: "T-M1-SINGLE",
+        memberExecution: { ...st.tickets[singleOut.task_id]!.memberExecution!, sourceEntryId: sysSingleEntryId },
+      };
+      const outNone = await prepareSequentialAssignmentAdvanceInTx(tx, st, fakeSingle, workerRelayKey(fakeSingle), {
+        envManager: fx.hub.envManager,
+        spawnNextWorkerTaskInTx: async () => 1,
+      });
+      const fakeSeq: P.TicketRecord = {
+        ...fakeSingle,
+        id: "T-M1-SEQ",
+        memberExecution: { ...fakeSingle.memberExecution!, sourceEntryId: sysSeqEntryId },
+      };
+      const outBlocked = await prepareSequentialAssignmentAdvanceInTx(tx, st, fakeSeq, workerRelayKey(fakeSeq), {
+        envManager: fx.hub.envManager,
+        spawnNextWorkerTaskInTx: async () => 1,
+      });
+      return { outNone, outBlocked };
+    }, BG);
+    expect(m1Check.outNone).toEqual({ kind: "none" });
+    expect(m1Check.outBlocked.kind).toBe("blocked");
+  });
+
+  it("handles Stage-1 rework epochs (M3), wakePending hold, staged apply/discard re-verification (M2), pausedChats recovery (S3), and targetDevice/attachment admission (MF-08)", async () => {
+    const models = [{ id: "test-model" }, { id: "designer-m" }, { id: "coder-m" }];
+    let designerEpoch1Out = "design-v1-draft";
+    let designerEpoch2Out = "design-v2-final";
+    let designerCallCount = 0;
+    const fx = await createHubFixture({
+      enableLocalEnv: true,
+      config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } },
+      scripted: { models },
+      orchestrator: () => "ok",
+      worker: async (_c, call) => {
+        if (call.model.id === "designer-m") {
+          designerCallCount++;
+          const out = designerCallCount === 1 ? designerEpoch1Out : designerEpoch2Out;
+          return reportTurn(`设计阶段轮次 ${designerCallCount}`, { deliverable: out });
+        }
+        return reportTurn("编码阶段完成", { deliverable: `impl-from:${allUserText(_c).includes("design-v2-final") ? "v2" : "v1"}` });
+      },
+    });
+    const designer = await fx.hub.collaboration.saveAgent({
+      name: "Designer", memory: "", instructions: "Design.",
+      assistant: { defaultProvider: "openai", defaultModel: "designer-m", thinkingLevel: "off" },
+    });
+    const coder = await fx.hub.collaboration.saveAgent({
+      name: "Coder", memory: "", instructions: "Code.",
+      assistant: { defaultProvider: "openai", defaultModel: "coder-m", thinkingLevel: "off" },
+    });
+    const cid = Number(fx.hub.rootConversation.id);
+
+    // Insert sequential user intent [Designer -> Coder] for M3 rework test (normal non-paused relay -> steer -> runEpoch 2 -> review -> Stage 2)!
+    const seqEntryId = await fx.hub.harness.commit(async (tx) => {
+      const e = await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: "kulo.user",
+        data: {
+          kuloContentVersion: 1,
+          text: "请先让 Designer 出设计方案，再由 Coder 实现。",
+          attachments: [],
+          createdAt: Date.now(),
+          agentDispatchIntent: {
+            version: 1,
+            sequential: true,
+            targets: [{ agentId: designer.id, name: "Designer" }, { agentId: coder.id, name: "Coder" }],
+          },
+        },
+      });
+      return Number(e.id);
+    }, BG);
+
+    const t1Card = await fx.hub.dispatchTicket({
+      commandId: "m3-s3-stage1",
+      title: "出设计方案",
+      goal: "出设计方案",
+      scope: "ui/",
+      memberId: designer.id,
+      originConversationId: cid,
+      originTurn: { conversationId: cid, inputEntryIds: [seqEntryId] },
+    });
+
+    // Wait for Stage 1 runEpoch 1 to settle; steer Stage 1 into runEpoch 2 before approving -> Stage 2 MUST NOT spawn for runEpoch 1!
+    // Hold chat in pausedChats first so built-in orchestrator doesn't auto-approve runEpoch 1 before our explicit steer!
+    await fx.hub.harness.commit(async (tx) => {
+      (await tx.doc(KuloStateDoc)).pausedChats = { [String(cid)]: [] };
+    }, BG);
+    await waitFor(async () => {
+      const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+      const t = st.tickets[t1Card.id];
+      return t?.status === "ready" && t.finalRelay?.state === "pending" && Boolean(st.pausedChats?.[String(cid)]?.length);
+    });
+    // S3 check: while pausedChats holds the relay, Stage 2 is NOT spawned!
+    expect(Object.keys((await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toEqual([t1Card.id]);
+
+    // Release pausedChats into submitted relay state so we can steer Stage 1 during review into runEpoch 2 (M3)!
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const drafts = st.pausedChats?.[String(cid)] ?? [];
+      delete st.pausedChats;
+      for (const d of drafts) {
+        await fx.hub.rootConversation.admit(tx, { type: "write", requestId: d.requestId, entry: d.entry! });
+      }
+      st.tickets[t1Card.id]!.finalRelay!.state = "submitted";
+    }, BG);
+    await fx.hub.steerTicket({
+      commandId: "m3-rework-1",
+      ticketId: t1Card.id,
+      text: "补充响应式断点要求",
+      originConversationId: cid,
+      reviewRequestId: `kulo:relay:${t1Card.id}:1`,
+    });
+    // Stage 2 MUST NOT have spawned for runEpoch 1!
+    expect(Object.keys((await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toEqual([t1Card.id]);
+
+    // Wait for Stage 1 runEpoch 2 to finish -> wakePending check blocks premature advance -> built-in review or explicit settlement spawns Stage 2 with :e2!
+    await waitFor(async () => {
+      const t = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[t1Card.id];
+      return t?.runEpoch === 2 && t.status === "ready" && t.finalRelay?.state === "submitted";
+    });
+    const blockedByWakePending = await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const cur = st.tickets[t1Card.id]!;
+      return prepareSequentialAssignmentAdvanceInTx(
+        tx,
+        st,
+        { ...cur, wakePending: true, delegation: { ...cur.delegation!, review: { runEpoch: 2, at: Date.now() } } },
+        cur.finalRelay!.key,
+        { envManager: fx.hub.envManager, spawnNextWorkerTaskInTx: async () => 1 },
+      );
+    }, BG);
+    expect(blockedByWakePending.kind).toBe("blocked");
+
+    // MF-08.1: Internal overflow attachment & fixed topic targetDeviceId conflict block sequential advance!
+    const internalUpload = fx.hub.uploads.saveUpload({
+      name: "overflow.txt", mimeType: "text/plain", bytes: Buffer.from("internal"), ownerId: `agent:${cid}`, internalOnly: true,
+    });
+    const { blockedByInternalAtt, blockedByDeviceConflict } = await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const cur = st.tickets[t1Card.id]!;
+      const savedTicket = JSON.parse(JSON.stringify(cur)) as P.TicketRecord;
+      cur.runEpoch = 99;
+      cur.latestReport = { ...savedTicket.latestReport!, attachments: [internalUpload] };
+      cur.verification = evaluateWorkVerification({ ticket: cur, authorizationCurrent: true });
+      cur.finalRelay = { ...savedTicket.finalRelay!, runEpoch: 99, key: workerRelayKey(cur) };
+      cur.delegation = { ...savedTicket.delegation!, review: { runEpoch: 99, at: Date.now() } };
+      const outAtt = await prepareSequentialAssignmentAdvanceInTx(
+        tx, st, cur, cur.finalRelay.key,
+        { envManager: fx.hub.envManager, uploads: fx.hub.uploads, spawnNextWorkerTaskInTx: async () => 1 },
+      );
+
+      cur.latestReport = { ...savedTicket.latestReport! };
+      st.topics!.root!.targetDeviceId = "phone-1";
+      await captureDelegation(tx, cur, "fp-dev-conflict");
+      cur.verification = evaluateWorkVerification({ ticket: cur, authorizationCurrent: true });
+      cur.finalRelay = { ...savedTicket.finalRelay!, runEpoch: 99, key: workerRelayKey(cur) };
+      cur.delegation = { ...cur.delegation!, review: { runEpoch: 99, at: Date.now() } };
+      const outDev = await prepareSequentialAssignmentAdvanceInTx(
+        tx, st, cur, cur.finalRelay.key,
+        {
+          envManager: {
+            ...fx.hub.envManager,
+            getEnvDescriptor: (id: string) =>
+              id === "phone-1"
+                ? { id: "phone-1", name: "Pixel 9", kind: "reverse-ws", executionKind: "native-device", platform: "linux", online: true, capabilities: ["android-native-v1"] } as never
+                : fx.hub.envManager.getEnvDescriptor(id),
+          },
+          uploads: fx.hub.uploads,
+          spawnNextWorkerTaskInTx: async () => 1,
+        },
+      );
+      delete st.topics!.root!.targetDeviceId;
+      st.tickets[t1Card.id] = savedTicket;
+      return { blockedByInternalAtt: outAtt, blockedByDeviceConflict: outDev };
+    }, BG);
+    expect(blockedByInternalAtt).toMatchObject({ kind: "blocked", reason: expect.stringContaining("溢出资产") });
+    expect(blockedByDeviceConflict).toMatchObject({ kind: "blocked", reason: expect.stringContaining("手机") });
+
+    // Commit main-brain review reply for Stage 1 runEpoch 2 (if built-in afterRun hasn't already settled it) -> Stage 2 spawns with :e2 and receives design-v2-final!
+    await fx.hub.harness.commit(async (tx) => {
+      await recordAssistantReview(tx, cid, `kulo:relay:${t1Card.id}:2`, "第二轮设计定稿通过。");
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { relayRequestIds: [`kulo:relay:${t1Card.id}:2`] },
+        model: [{ role: "assistant", content: [{ type: "text", text: "第二轮设计定稿通过。" }] }],
+      } as never);
+    }, BG);
+    await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+
+    const e2CmdId = sequentialStageCommandId(cid, seqEntryId, coder.id, 2);
+    const t2 = await waitFor(async () => {
+      const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+      const id = st.commandIndex[e2CmdId];
+      const tk = id ? st.tickets[id] : undefined;
+      return tk?.status === "ready" ? tk : undefined;
+    }, { timeoutMs: 8000 });
+    expect(t2.memberExecution?.prerequisites).toEqual([
+      expect.objectContaining({ ticketId: t1Card.id, runEpoch: 2 }),
+    ]);
+    expect(t2.latestReport?.deliverable).toBe("impl-from:v2");
+
+    // S3 end-to-end: sequential workflow paused in pausedChats drains pending -> submitted and auto-spawns Stage 2 on settlement!
+    const s3EntryId = await fx.hub.harness.commit(async (tx) => {
+      const e = await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: "kulo.user",
+        data: {
+          kuloContentVersion: 1,
+          text: "再来一轮：Designer 先出稿，Coder 接着写。",
+          attachments: [],
+          createdAt: Date.now(),
+          agentDispatchIntent: {
+            version: 1,
+            sequential: true,
+            targets: [{ agentId: designer.id, name: "Designer" }, { agentId: coder.id, name: "Coder" }],
+          },
+        },
+      });
+      (await tx.doc(KuloStateDoc)).pausedChats = { [String(cid)]: [] };
+      return Number(e.id);
+    }, BG);
+    const s3Stage1 = await fx.hub.dispatchTicket({
+      commandId: "s3-paused-stage1",
+      title: "S3 暂停态第一阶段",
+      goal: "出稿",
+      scope: "ui/",
+      memberId: designer.id,
+      originConversationId: cid,
+      originTurn: { conversationId: cid, inputEntryIds: [s3EntryId] },
+    });
+    await waitFor(async () => {
+      const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+      return st.tickets[s3Stage1.id]?.finalRelay?.state === "pending" && Boolean(st.pausedChats?.[String(cid)]?.length);
+    });
+    expect((await fx.hub.harness.snapshot(KuloStateDoc, BG))!.commandIndex[sequentialStageCommandId(cid, s3EntryId, coder.id)]).toBeUndefined();
+    // Drain pausedChats WITHOUT manually mutating finalRelay.state -> built-in review / settleConversationTicketDeliveries promotes pending->submitted and spawns Stage 2!
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const drafts = st.pausedChats?.[String(cid)] ?? [];
+      delete st.pausedChats;
+      for (const d of drafts) {
+        await fx.hub.rootConversation.admit(tx, { type: "write", requestId: d.requestId, entry: d.entry! });
+      }
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { relayRequestIds: [`kulo:relay:${s3Stage1.id}:1`] },
+        model: [{ role: "assistant", content: [{ type: "text", text: "暂停恢复后已核验第一阶段。" }] }],
+      } as never);
+    }, BG);
+    await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    const s3Stage2 = await waitFor(async () => {
+      const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+      const id = st.commandIndex[sequentialStageCommandId(cid, s3EntryId, coder.id)];
+      return id ? st.tickets[id] : undefined;
+    }, { timeoutMs: 6000 });
+    expect(s3Stage2.memberExecution?.memberId).toBe(coder.id);
+
+    // M2: Discarding staged workspace metadata recalculates VerificationReceipt from "partial" -> "accepted"!
+    const proj = await fx.hub.projects.create({
+      commandId: "proj-m2-discard",
+      name: "M2Proj",
+      deviceId: "local",
+      workspaceDir: `${fx.localEnvRoot}/m2-proj`,
+      createDirectory: true,
+    });
+    await fx.hub.harness.commit(async (tx) => {
+      (await tx.doc(KuloStateDoc)).topics!.root!.projectId = proj.id;
+    }, BG);
+    const m2Card = await fx.hub.dispatchTicket({
+      commandId: "m2-staged-ticket",
+      title: "暂存验证工单",
+      goal: "检查并暂存改动",
+      scope: "src/",
+      projectId: proj.id,
+      workspaceMode: "staged",
+      memberId: coder.id,
+    });
+    await waitFor(async () => {
+      const tk = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[m2Card.id];
+      return tk?.status === "ready" && tk.finalRelay?.state === "submitted";
+    });
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const t = st.tickets[m2Card.id]!;
+      t.workspaceStaging = {
+        mode: "staged",
+        stagedCwd: `${proj.scratchRoot}/staged/${t.id}`,
+        stagedDiff: { hasChanges: true, digest: "a".repeat(64), added: ["tmp.txt"], modified: [], deleted: [], conflictFiles: [], unifiedPreview: "+tmp", truncated: false },
+      };
+      t.finalRelay = { ...t.finalRelay!, key: workerRelayKey(t) };
+      t.verification = evaluateWorkVerification({ ticket: t, authorizationCurrent: true, hasPendingWorkspaceApply: true });
+      expect(t.verification.verdict).toBe("partial");
+    }, BG);
+    await fx.hub._rt.stagedApply.discardStagedChanges({ ticketId: m2Card.id, commandId: "cmd-m2-discard-1", originConversationId: cid }, BG);
+    const afterDiscard = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[m2Card.id]!;
+    expect(afterDiscard.verification?.verdict).toBe("accepted");
+    expect(afterDiscard.verification?.pendingEffects).toEqual([]);
   });
 });

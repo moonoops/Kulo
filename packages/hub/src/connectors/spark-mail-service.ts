@@ -7,7 +7,8 @@ import { asRecord, compact } from "../core/validation.js";
 const SPARK_PRE_DISPATCH_CODES = new Set([
   "spark_unavailable", "spark_disabled", "invalid_request", "env_unavailable", "env_offline", "connectors_unsupported",
   "send_failed", "spark_cli_not_installed", "invalid_params", "unsupported_driver", "ENOENT", "EACCES",
-  "binding_missing", "binding_mismatch", "account_binding_unverified",
+  "binding_missing", "binding_mismatch", "account_binding_unverified", "spark_multi_account_ambiguous",
+  "thread_not_found", "thread_binding_mismatch", "thread_account_unverified",
 ]);
 
 export type SparkStatusSnapshot = SparkConnectorSnapshot & {
@@ -102,12 +103,17 @@ export class SparkMailService {
       const data = res.ok ? asRecord(res.data) : undefined;
       if (data) {
         const accountIds = extractSparkAccountIdsFromData(data);
-        const accountId = accountIds[0];
+        const rawCount = Math.max(
+          typeof data.accountCount === "number" && Number.isFinite(data.accountCount) ? data.accountCount : 0,
+          Array.isArray(data.accounts) ? data.accounts.length : 0,
+          accountIds.length,
+        );
+        const accountId = rawCount === 1 && accountIds.length === 1 ? accountIds[0] : undefined;
         const accountFingerprint = computeSparkAccountsFingerprint(accountIds);
         return this.#cache(cacheKey, compact({
           enabled, available: true, envId: env.id, envName: env.name,
           accessTier: (data.accessTier as SparkConnectorSnapshot["accessTier"] | undefined) ?? "read",
-          accountCount: typeof data.accountCount === "number" ? data.accountCount : accountIds.length,
+          accountCount: rawCount,
           accountId, accountIds: accountIds.length ? accountIds : undefined, accountFingerprint,
         }));
       }
@@ -161,6 +167,11 @@ export class SparkMailService {
     if (binding?.envId && boundEnvId && binding.envId.trim() !== boundEnvId.trim()) {
       return { ok: false, code: "binding_mismatch", envId: targetEnvId, preDispatch: true, error: "邮件草稿目标设备绑定不一致，已拒绝执行。" };
     }
+    const replyThread = params.replyToThreadId?.trim() || undefined;
+    const boundThread = binding?.threadId?.trim() || undefined;
+    if (binding && replyThread !== boundThread) {
+      return { ok: false, code: "binding_mismatch", envId: targetEnvId, preDispatch: true, error: "邮件草稿回复线索与确认卡绑定不一致，已拒绝执行。" };
+    }
     const exactEnv = this.#candidateDesktopEnvs(targetEnvId)[0];
     if (!exactEnv) {
       return {
@@ -172,7 +183,7 @@ export class SparkMailService {
     if (!expectedAccountId) {
       return {
         ok: false, code: "account_binding_unverified", envId: targetEnvId, preDispatch: true,
-        error: "确认卡缺少已核验的 Spark 账号绑定信息，已拒绝执行。",
+        error: "确认卡缺少已核验的唯一 Spark 账号绑定信息，已拒绝执行。",
       };
     }
     const snap = await this.status({ force: true, envId: targetEnvId });
@@ -182,10 +193,16 @@ export class SparkMailService {
         error: snap.error || "Spark CLI 当前不可用，未能创建草稿。",
       };
     }
-    if (!snap.accountId) {
+    if ((snap.accountCount ?? 0) > 1 || (snap.accountIds?.length ?? 0) > 1) {
+      return {
+        ok: false, code: "spark_multi_account_ambiguous", envId: targetEnvId, preDispatch: true,
+        error: "目标设备登录了多个 Spark 账号，Spark CLI 无法指定唯一发件人，已拒绝创建草稿。",
+      };
+    }
+    if ((snap.accountCount ?? 0) !== 1 || snap.accountIds?.length !== 1 || !snap.accountId) {
       return {
         ok: false, code: "account_binding_unverified", envId: targetEnvId, preDispatch: true,
-        error: "无法核验目标设备当前的 Spark 登录账号身份，已拒绝创建草稿。",
+        error: "无法核验目标设备当前唯一的 Spark 登录账号身份，已拒绝创建草稿。",
       };
     }
     if (snap.accountId !== expectedAccountId || (binding?.sourceVersion && snap.accountFingerprint && binding.sourceVersion !== snap.accountFingerprint)) {

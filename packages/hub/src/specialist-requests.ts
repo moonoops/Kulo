@@ -1,15 +1,21 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { AssistantEntry, type ConversationId, type EntryId, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
+import { AssistantDoc } from "./assistant-state.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { KuloHttpError } from "./core/errors.js";
 import type { HubRuntime } from "./core/hub-runtime.js";
 import { safeJsonParse } from "./core/tool-helpers.js";
 import { compact, isRecord } from "./core/validation.js";
-import { ROOT_SCHEDULE_PLAN_GATE } from "./main-brain-tools.js";
 import { planError } from "./ongoing-plan.js";
+import { KuloMainCheckinsDoc, type CheckinsState } from "./recurring-calendar.js";
 import { parseApprovedRecurringPlan, requireApproval } from "./recurring-plan.js";
+import {
+  attachScheduleDecisionAuthEpoch, canControlScheduleTarget, canInspectScheduleTarget,
+  computeScheduleTargetAuthEpoch, detectAutomaticTurnFromDescendingEntries,
+  ROOT_SCHEDULE_PLAN_GATE, type ScheduleCaller,
+} from "./schedule-authority.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { reviewExpansion, ServiceFeedbackDoc } from "./specialist-execution.js";
 import { agentSelection } from "./specialist-models.js";
@@ -66,41 +72,63 @@ async function origin(tx: Tx, source: ServiceSource, viaRootSchedule = false): P
       typeof e.data.text !== "string" || e.data.text.startsWith('{"type":"kulo.ui.action"')) throw denied();
   if (!worker) {
     const last = await tx.scanEntries({ conversationId: cid as ConversationId, order: "descending" }, 80);
+    if (detectAutomaticTurnFromDescendingEntries(last.items)) throw denied();
     const latestUser = last.items.find(x => KuloUserEntry.is(x) && !(typeof x.data.text === "string" && x.data.text.startsWith('{"type":"kulo.ui.action"')));
     if (latestUser?.id !== e.id) throw denied();
     if (viaRootSchedule && last.items.some(x => x.id > e.id && AssistantEntry.is(x))) throw denied();
   }
   return {
     cid, topicId: tid, caller, entryId, worker: !!worker,
-    management: !worker && (caller === "orchestrator" || (caller === "kulo" && !viaRootSchedule)),
+    management: !worker && caller === "orchestrator",
     viaRootSchedule, source,
   };
 }
 
-function canInspectPlan(st: Readonly<KuloDurableState> | undefined, o: Origin, task: P.OngoingTask): boolean {
-  if (o.management) return true;
-  if (!o.viaRootSchedule) return !o.worker && task.topicId === o.topicId;
-  if (!task.topicId || task.topicId === "root") return true;
-  const tp = st?.topics?.[task.topicId];
-  if (!tp || !tp.collaboration) return true;
-  if (tp.collaboration.kind === "direct") {
-    const m = tp.collaboration.members[0];
-    return m === "kulo" || m === "orchestrator";
-  }
-  return tp.collaboration.members.includes("kulo") || tp.collaboration.adminId === "kulo";
+const toScheduleCaller = (o: Readonly<Origin>): ScheduleCaller => ({
+  conversationId: o.cid,
+  topicId: o.topicId,
+  callerId: o.caller,
+  isWorker: o.worker,
+  isManagement: o.management,
+  isAutomaticTurn: false,
+});
+
+function resolveTaskExplicitOwner(task: Pick<P.OngoingTask, "source" | "sourceId">, checkins?: Readonly<CheckinsState>): string | undefined {
+  if (task.source !== "checkin") return undefined;
+  const rec = checkins?.checkins?.[task.sourceId];
+  const customOwner = (rec as { ownerId?: unknown } | undefined)?.ownerId;
+  return typeof customOwner === "string" && customOwner.trim() ? customOwner.trim() : undefined;
 }
 
-function canControlPlan(st: Readonly<KuloDurableState> | undefined, o: Origin, task: P.OngoingTask): boolean {
-  if (o.management) return true;
-  if (!o.viaRootSchedule) return !o.worker && task.topicId === o.topicId;
-  if (!task.topicId || task.topicId === "root") return true;
-  const tp = st?.topics?.[task.topicId];
-  if (!tp || !tp.collaboration) return true;
-  if (tp.collaboration.kind === "direct") {
-    const m = tp.collaboration.members[0];
-    return m === "kulo" || m === "orchestrator";
+function canInspectPlan(
+  st: Readonly<KuloDurableState> | undefined,
+  o: Origin,
+  task: P.OngoingTask,
+  checkins?: Readonly<CheckinsState>,
+): boolean {
+  if (!o.management && !o.viaRootSchedule && o.caller !== "kulo") {
+    return !o.worker && task.topicId === o.topicId;
   }
-  return tp.collaboration.adminId === "kulo";
+  return canInspectScheduleTarget(st, toScheduleCaller(o), {
+    topicId: task.topicId,
+    explicitOwnerId: resolveTaskExplicitOwner(task, checkins),
+  });
+}
+
+function canControlPlan(
+  st: Readonly<KuloDurableState> | undefined,
+  o: Origin,
+  task: P.OngoingTask,
+  checkins?: Readonly<CheckinsState>,
+): boolean {
+  const target = {
+    topicId: task.topicId,
+    explicitOwnerId: resolveTaskExplicitOwner(task, checkins),
+  };
+  if (!o.management && !o.viaRootSchedule && o.caller !== "kulo") {
+    return !o.worker && task.topicId === o.topicId && canControlScheduleTarget(st, toScheduleCaller(o), target);
+  }
+  return canControlScheduleTarget(st, toScheduleCaller(o), target);
 }
 
 export type ServiceHandler = (from: Readonly<Origin>, params: Readonly<Params>) => Promise<unknown>;
@@ -149,8 +177,9 @@ export class SpecialistRequests {
       create: (o, a) => this.#create(o, a),
       change: (o, a) => this.#change(o, a),
       pause_until: (o, a) => this.#pauseUntil(o, a),
-    }, (o, action) => o.caller !== "evolver" && (action === "pause_until" ? (o.management || o.viaRootSchedule) :
-      !o.worker || action === "create"));
+    }, (o, action) => o.caller !== "evolver" && (action === "pause_until"
+      ? (o.management || o.viaRootSchedule || (!o.worker && o.caller === "kulo" && o.topicId === "root"))
+      : !o.worker || action === "create"));
     this.registry.register("evolver", {
       submit: async (o, a) => {
         if (!a.text || isSystemSpecialist(o.caller)) throw malformed();
@@ -194,24 +223,28 @@ export class SpecialistRequests {
   }
 
   async #tasksWithState(o: Origin) {
-    const [{ tasks }, st] = await Promise.all([this.hub.ongoingTasks.list(), this.hub.harness.snapshot(KuloStateDoc, BG)]);
-    const visible = tasks.filter(t => canInspectPlan(st, o, t)).map(t => {
+    const [{ tasks }, st, checkins] = await Promise.all([
+      this.hub.ongoingTasks.list(),
+      this.hub.harness.snapshot(KuloStateDoc, BG),
+      this.hub.harness.snapshot(KuloMainCheckinsDoc, BG),
+    ]);
+    const visible = tasks.filter(t => canInspectPlan(st, o, t, checkins)).map(t => {
       if (t.topicId === o.topicId) return t;
       // Global management / root query may inspect execution metadata, never another private thread's content.
       const { lastResult, ...safe } = t;
       return safe;
     });
-    return { tasks: visible, st };
+    return { tasks: visible, st, checkins };
   }
   async #tasks(o: Origin) {
     return (await this.#tasksWithState(o)).tasks;
   }
   async #row(o: Origin, id: string | undefined, requireControl: boolean) {
-    const { tasks, st } = await this.#tasksWithState(o);
+    const { tasks, st, checkins } = await this.#tasksWithState(o);
     const row = tasks.find(t => t.id === id);
-    if (!row || (requireControl && !canControlPlan(st, o, row))) throw denied();
-    const canReadHistory = o.management || row.topicId === o.topicId || canControlPlan(st, o, row);
-    return { row, canReadHistory };
+    if (!row || (requireControl && !canControlPlan(st, o, row, checkins))) throw denied();
+    const canReadHistory = o.management || row.topicId === o.topicId || canControlPlan(st, o, row, checkins);
+    return { row, canReadHistory, st, checkins };
   }
   #data(a: Params) {
     if (!a.plan_json || this.redact(P.redactSensitiveText(a.plan_json)) !== a.plan_json) throw malformed();
@@ -230,33 +263,41 @@ export class SpecialistRequests {
     const parsed = P.OngoingTaskActionInputSchema.safeParse(this.#data(a));
     if (!parsed.success) throw malformed();
     const change = parsed.data;
-    const { row: t } = await this.#row(o, change.id, true);
+    const { row: t, st } = await this.#row(o, change.id, true);
     if (t.version !== change.version || !t.actions.includes(change.action)) throw planError("计划版本或授权已变化，请重新查询。");
+    const asst = await this.hub.harness.snapshot(AssistantDoc, BG);
+    const authEpoch = computeScheduleTargetAuthEpoch(st, asst, { topicId: o.topicId, callerId: o.caller }, [t.topicId]);
     const when = change.at ? new Date(change.at).toLocaleString("zh-CN") : change.time ?? "";
     const validate = this.#validator(o);
     return this.#offer(o, () => this.hub._rt.specialists.cards.show(o.cid,
-      { kind: "change", change, origin: o.topicId, caller: o.caller }, verbs[change.action] + "计划？",
+      attachScheduleDecisionAuthEpoch({ kind: "change" as const, change, origin: o.topicId, caller: o.caller }, authEpoch),
+      verbs[change.action] + "计划？",
       [t.title, t.trigger, when].filter(Boolean).join("\n"), ["approve", "reject"], validate));
   }
   async #pauseUntil(o: Origin, a: Params) {
-    if (!o.management && !o.viaRootSchedule) throw denied();
+    if (!o.management && !o.viaRootSchedule && !(!o.worker && o.caller === "kulo" && o.topicId === "root")) throw denied();
     const parsed = P.OngoingPauseUntilSchema.safeParse(this.#data(a));
     if (!parsed.success || parsed.data.until <= Date.now()) throw malformed();
     const { changes, until } = parsed.data;
-    const { tasks: rows, st } = await this.#tasksWithState(o);
+    const { tasks: rows, st, checkins } = await this.#tasksWithState(o);
     const selected = changes.map(change => {
       const row = rows.find(t => t.id === change.id);
-      if (!row || !canControlPlan(st, o, row)) throw denied();
+      if (!row || !canControlPlan(st, o, row, checkins)) throw denied();
       if (row.version !== change.version || row.status !== "active" || !row.actions.includes("pause")) {
         throw planError("部分计划已变化，需重新核对。");
       }
       return row;
     });
+    const asst = await this.hub.harness.snapshot(AssistantDoc, BG);
+    const authEpoch = computeScheduleTargetAuthEpoch(st, asst, { topicId: o.topicId, callerId: o.caller }, selected.map((r) => r.topicId));
     const summary = [`暂停至 ${new Date(until).toLocaleString("zh-CN")}，仅恢复期间未变更且授权仍有效的计划。`,
       ...selected.map(t => t.title + " · " + t.trigger)].join("\n");
     const validate = this.#validator(o);
     return this.#offer(o, () => this.hub._rt.specialists.cards.show(o.cid,
-      { kind: "pause", changes: selected.map(({ id, version }) => ({ id, version })), until, origin: o.topicId, caller: o.caller },
+      attachScheduleDecisionAuthEpoch(
+        { kind: "pause" as const, changes: selected.map(({ id, version }) => ({ id, version })), until, origin: o.topicId, caller: o.caller },
+        authEpoch,
+      ),
       `暂时停用 ${selected.length} 项计划？`, summary, ["approve", "reject"], validate));
   }
   async #create(o: Origin, a: Params) {
@@ -268,9 +309,9 @@ export class SpecialistRequests {
     const hub = this.hub;
     const account = plan.source || plan.target ? await hub.larkConnector.recurringAccount(plan.profile) : undefined;
     if (account) plan.profile = account.profile;
-    const { grants, details, external } = await hub.harness.commit(async tx => {
+    const { grants, details, external, authEpoch } = await hub.harness.commit(async tx => {
       const grants = await requireApproval(tx, { ...hub._rt.specialists.recurring, lark: hub.larkConnector }, plan, Date.now());
-      const st = await tx.doc(KuloStateDoc), cfg = await tx.doc(KuloSettingsDoc);
+      const [st, cfg, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc), tx.doc(AssistantDoc)]);
       let external = false;
       const details = plan.steps.map((s, i) => {
         const model = agentSelection(st, cfg, s.memberId);
@@ -280,7 +321,12 @@ export class SpecialistRequests {
         return [`${i + 1}. ${st.workspaceAgents?.[s.memberId]?.name}（${target}）`, s.once ? "仅首轮" : "", s.optional ? "可选" : "",
           i ? "仅收前序稿件" : plan.source ? "读取所选群增量" : "", s.instruction].filter(Boolean).join(" · ");
       });
-      return { grants, details, external };
+      return {
+        grants,
+        details,
+        external,
+        authEpoch: computeScheduleTargetAuthEpoch(st, asst, { topicId: o.topicId, callerId: o.caller }, [plan.topicId]),
+      };
     }, BG);
     const expansion = !o.management && plan.steps.some(s => s.memberId !== o.caller);
     const cards = hub._rt.specialists.cards;
@@ -295,7 +341,8 @@ export class SpecialistRequests {
       plan.notify === "failure" ? "仅失败提醒" : "每次提醒", plan.expiresAt && "截止 " + new Date(plan.expiresAt).toLocaleString("zh-CN"),
       external && "外部客户端可能自带工具和账号。Kulo 只能限制通过自身执行的操作。"].filter(Boolean).join("\n");
     return this.#offer(o, () => hub._rt.specialists.cards.show(o.cid,
-      compact({ kind: "create" as const, plan, grants, account: account?.fingerprint }), "确认计划 · " + plan.title, summary,
+      attachScheduleDecisionAuthEpoch(compact({ kind: "create" as const, plan, grants, account: account?.fingerprint }), authEpoch),
+      "确认计划 · " + plan.title, summary,
       ["approve", "reject"], validate));
   }
 }

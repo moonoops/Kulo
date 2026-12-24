@@ -49,6 +49,7 @@ import type { StopTicketOrigin, TicketControlService } from "./ticket-control-se
 import type { DispatchTicketInput, ModelOriginTurn, TicketDispatchService } from "./ticket-dispatch-service.js";
 import { workspaceDispatchOptions, type DispatchTicketModelOutcome, type SteerTicketParams } from "./tools-router.js";
 import { sanitizeDiskFilename, type KuloUploadStore } from "./uploads.js";
+import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
 
 export type {
   MainBrainAuthorizedTurn, MainBrainCapabilitiesDeps, MainBrainCapabilityHandler,
@@ -174,7 +175,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         return clean(await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS, () => fail("main_brain_memory_secret", "禁止写入凭据明文。")));
       }
       case "kulo_dispatch": {
-        if (review || /^kulo:(?:external-permission|host-action-request|connection-request|wait-user|task-manual):/.test(turn.relayRequestId ?? "")) {
+        if (review || /^kulo:(?:external-permission|host-action-request|connection-request|wait-user|task-manual|watchdog):/.test(turn.relayRequestId ?? "")) {
           fail("rework_same_ticket", "验收或回调回合禁止模型自行新建派单；请用 steer 在原任务内返工一次，预授权后续阶段由 Hub 自动推进。");
         }
         const a = argsObj(inv.args, [
@@ -629,10 +630,27 @@ export function createMainBrainWiring(d: {
   const recall = createMainBrainAutoRecall({
     harness: d.harness, builtinMemory: d.memory.builtinMemory, redact: d.redact,
   });
+  const inflightSettlements = new Map<number, Promise<void>>();
+  const queuePostTurnSettle = (cid: number) => {
+    const p = (inflightSettlements.get(cid) ?? Promise.resolve())
+      .then(() => settleConversationTicketDeliveries(d.harness, cid, BACKGROUND_CONTEXT))
+      .then(() => {}, () => {})
+      .finally(() => {
+        if (inflightSettlements.get(cid) === p) inflightSettlements.delete(cid);
+      });
+    inflightSettlements.set(cid, p);
+    return p;
+  };
   const runner = new MainBrainAcpRunner({
     ...d,
+    onConversationIdle: (tid, cid) => {
+      void queuePostTurnSettle(cid).finally(() => d.onConversationIdle?.(tid, cid));
+    },
     getLivingSummary: d.getLivingSummary,
-    updateLivingSummary: d.updateLivingSummary,
+    updateLivingSummary: async (inp) => {
+      if (inp.conversationId) await queuePostTurnSettle(inp.conversationId);
+      await d.updateLivingSummary?.(inp);
+    },
     getSkillBundlePaths: d.getSkillBundlePaths,
     resolveEnabledMcpTools: d.resolveEnabledMcpTools,
     listProjects: () => d.projects.list(BACKGROUND_CONTEXT),

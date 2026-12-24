@@ -74,6 +74,110 @@ export function extractSparkAccountIds(parsed: unknown): string[] {
   return [...new Set(ids)];
 }
 
+function countSparkRawAccounts(parsed: unknown, fallbackCount: number): number {
+  if (Array.isArray(parsed)) return Math.max(parsed.length, fallbackCount);
+  const obj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : undefined;
+  const listLen = Array.isArray(obj?.accounts) ? obj.accounts.length : 0;
+  const explicitCount = typeof obj?.accountCount === "number" && Number.isFinite(obj.accountCount) ? obj.accountCount : 0;
+  return Math.max(listLen, explicitCount, fallbackCount);
+}
+
+function collectAddressTokens(value: unknown, out: string[]): void {
+  if (typeof value === "string" && value.trim()) {
+    out.push(value.trim().toLowerCase());
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectAddressTokens(item, out);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  const rec = value as Record<string, unknown>;
+  for (const k of ["email", "address", "accountId", "account_id", "id", "username"] as const) {
+    if (typeof rec[k] === "string" && rec[k].trim()) out.push(rec[k].trim().toLowerCase());
+  }
+}
+
+function matchesExpectedAccountToken(token: string, expectedAccount: string): boolean {
+  if (token === expectedAccount || token.includes(`<${expectedAccount}>`)) return true;
+  const parts = token.split(/[\s,;<>()"']+/).filter(Boolean);
+  return parts.includes(expectedAccount);
+}
+
+export function verifySparkThreadOwnership(
+  parsed: unknown,
+  expectedThreadId: string,
+  expectedAccount: string,
+): { ok: true } | { ok: false; code: string; error: string } {
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, code: "thread_not_found", error: "无法解析目标邮件线索，已拒绝创建草稿。" };
+  }
+  const obj = !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  const msgs = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(obj?.messages)
+      ? obj.messages
+      : Array.isArray(obj?.emails)
+        ? obj.emails
+        : [];
+  if (Array.isArray(parsed) && parsed.length === 0) {
+    return { ok: false, code: "thread_not_found", error: "目标设备未找到待回复的邮件线索，已拒绝创建草稿。" };
+  }
+  if (obj && !Object.keys(obj).length) {
+    return { ok: false, code: "thread_not_found", error: "目标设备返回的邮件线索为空，已拒绝创建草稿。" };
+  }
+  if (obj && (Array.isArray(obj.messages) || Array.isArray(obj.emails)) && msgs.length === 0) {
+    return { ok: false, code: "thread_not_found", error: "待回复的邮件线索不包含任何有效邮件，已拒绝创建草稿。" };
+  }
+  for (const key of ["threadId", "thread_id", "id"] as const) {
+    const val = obj?.[key];
+    if (typeof val === "string" && val.trim() && val.trim() !== expectedThreadId) {
+      return { ok: false, code: "thread_binding_mismatch", error: "待回复的邮件线索 ID 与确认卡绑定不一致，已拒绝创建草稿。" };
+    }
+  }
+  for (const item of msgs) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    for (const key of ["threadId", "thread_id"] as const) {
+      const val = rec[key];
+      if (typeof val === "string" && val.trim() && val.trim() !== expectedThreadId) {
+        return { ok: false, code: "thread_binding_mismatch", error: "邮件线索中的消息归属与确认卡不一致，已拒绝创建草稿。" };
+      }
+    }
+  }
+  if (!expectedAccount) return { ok: true };
+
+  const records = [
+    ...(obj ? [obj] : []),
+    ...msgs.filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object" && !Array.isArray(m))),
+  ];
+  const explicitAccounts: string[] = [];
+  for (const rec of records) {
+    for (const key of ["account", "accountId", "account_id", "accountEmail", "account_email", "mailboxAccount"] as const) {
+      collectAddressTokens(rec[key], explicitAccounts);
+    }
+  }
+  if (explicitAccounts.length > 0) {
+    const allMatch = explicitAccounts.every((tok) => matchesExpectedAccountToken(tok, expectedAccount));
+    return allMatch
+      ? { ok: true }
+      : { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索不属于已确认的 Spark 账号（${expectedAccount}），已拒绝创建草稿。` };
+  }
+  const participants: string[] = [];
+  for (const rec of records) {
+    for (const key of ["from", "to", "cc", "bcc", "deliveredTo", "delivered_to", "recipients", "participants"] as const) {
+      collectAddressTokens(rec[key], participants);
+    }
+  }
+  if (!participants.length) {
+    return { ok: false, code: "thread_account_unverified", error: "无法核验待回复邮件线索的归属账号，已拒绝创建草稿。" };
+  }
+  if (!participants.some((tok) => matchesExpectedAccountToken(tok, expectedAccount))) {
+    return { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索未关联已确认账号（${expectedAccount}），已拒绝创建草稿。` };
+  }
+  return { ok: true };
+}
+
 export function buildSparkCliArgs(request: ConnectorCallRequest): string[] {
   const p = request.params ?? {};
   switch (request.action) {
@@ -145,13 +249,34 @@ export class SparkMailConnector {
         const rawAcct = acctRes.stdout.trim();
         const acctData = rawAcct.startsWith("{") || rawAcct.startsWith("[") ? tryJson(rawAcct) : undefined;
         const liveAccounts = extractSparkAccountIds(acctData);
-        if (!liveAccounts.length || !expectedAccount) {
-          return { ok: false, code: "account_binding_unverified", error: "无法证明当前设备的 Spark 登录账号绑定，已拒绝创建草稿。" };
+        const rawAcctCount = countSparkRawAccounts(acctData, liveAccounts.length);
+        if (rawAcctCount > 1 || liveAccounts.length > 1) {
+          return { ok: false, code: "spark_multi_account_ambiguous", error: "当前设备登录了多个 Spark 账号，Spark CLI 无法锁定唯一发件人，已拒绝创建草稿。" };
+        }
+        if (rawAcctCount !== 1 || liveAccounts.length !== 1 || !expectedAccount) {
+          return { ok: false, code: "account_binding_unverified", error: "无法证明当前设备唯一活跃的 Spark 登录账号绑定，已拒绝创建草稿。" };
         }
         const liveFp = createHash("sha256").update(JSON.stringify(liveAccounts)).digest("hex");
         if (liveAccounts[0] !== expectedAccount || (expectedFp && liveFp !== expectedFp)) {
           return { ok: false, code: "binding_mismatch", error: `当前设备的 Spark 账号已变更（当前 ${liveAccounts[0]} ≠ 已确认 ${expectedAccount}），已拒绝创建草稿。` };
         }
+      }
+      const replyTo = normalizeSparkHeaderLine(p.replyToThreadId, 200);
+      if (replyTo) {
+        let safeReplyTo: string;
+        try {
+          safeReplyTo = checkSafeId(replyTo, "replyToThreadId 格式无效");
+        } catch (err) {
+          return { ok: false, code: "invalid_params", error: err instanceof Error ? err.message : "replyToThreadId 格式无效" };
+        }
+        const threadRes = await runner(exe, ["thread", "--json", safeReplyTo], this.#timeoutMs);
+        if (!threadRes.ok) {
+          return { ok: false, code: "thread_not_found", error: "无法在目标设备核验待回复的邮件线索，已拒绝创建草稿。" };
+        }
+        const rawThread = threadRes.stdout.trim();
+        const threadData = rawThread.startsWith("{") || rawThread.startsWith("[") ? tryJson(rawThread) : undefined;
+        const threadCheck = verifySparkThreadOwnership(threadData, safeReplyTo, expectedAccount);
+        if (!threadCheck.ok) return threadCheck;
       }
     }
     let args: string[];
@@ -170,14 +295,16 @@ export class SparkMailConnector {
       const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
       const accounts = Array.isArray(obj.accounts) ? obj.accounts : Array.isArray(data) ? data : [];
       const accountIds = extractSparkAccountIds(data);
+      const accountCount = countSparkRawAccounts(data, accountIds.length);
       return {
         ok: true,
         data: {
           available: true,
           accessTier: inferSparkAccessTier(data),
-          accountCount: accounts.length,
+          accountCount,
           accounts,
-          ...(accountIds.length ? { accountIds, primaryAccountId: accountIds[0] } : {}),
+          ...(accountIds.length ? { accountIds } : {}),
+          ...(accountCount === 1 && accountIds.length === 1 ? { primaryAccountId: accountIds[0] } : {}),
         },
       };
     }

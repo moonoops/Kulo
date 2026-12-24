@@ -14,13 +14,14 @@ import { MainBrainStateDoc, bindingKey } from "../packages/hub/src/main-brain-st
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
-  claimAutomaticRework, isWorkerRelayWakeCurrent, recordAssistantReview, relayAssistantForRequest, workerRelayKey,
+  claimAutomaticRework, isWorkerRelayWakeCurrent, recordAssistantReview,
+  recordTicketDeliveryInTx, relayAssistantForRequest, workerRelayKey,
 } from "../packages/hub/src/scheduler-relay.js";
 import { captureDelegation } from "../packages/hub/src/ticket-delegation.js";
 import { ticketHandoff, projectHandoff } from "../packages/hub/src/ticket-handoff.js";
 import { buildExternalAgentRunRequest } from "../packages/hub/src/prompts/external-agent.js";
 import { formatWorkerRelayMessage } from "../packages/hub/src/prompts/events-and-jobs.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
+import { createHubFixture, reportTurn, toolTurn } from "./helpers/hub-harness.js";
 import { defaultMockExternalClient, defaultMockExternalRole, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { useTempDir, waitFor } from "./helpers/temp-env.js";
 
@@ -406,8 +407,18 @@ it("keeps the original verified owner after an assistant change, rejects rotatio
     expect(await relayAssistantForRequest(tx, f.cid + 1, rid)).toBeUndefined();
     expect(ticketHandoff(t)?.evidence).toBe("reported");
     await recordAssistantReview(tx, f.cid, rid, "reviewed results");
+    // Viewing alone advances evidence to "reviewed" while keeping stage at "reviewing" until a bound user-visible delivery receipt commits.
+    expect(ticketHandoff(t)).toMatchObject({ stage: "reviewing", evidence: "reviewed" });
+    // Deferral reply ("稍后再看") MUST NOT produce a delivery receipt or advance stage to "delivered".
+    expect(await recordTicketDeliveryInTx(tx, f.cid, id, "entry:1:98", "稍后再看")).toBeUndefined();
+    expect(ticketHandoff(t)).toMatchObject({ stage: "reviewing", evidence: "reviewed" });
+    // Committing a real user-visible reply bound to { ticketId, runEpoch, deliverableRevision } advances stage to "delivered".
+    const deliv = await recordTicketDeliveryInTx(tx, f.cid, id, "entry:1:99", "已核对检查结果，README 摘要如下。");
+    expect(deliv).toMatchObject({ ticketId: id, runEpoch: t.runEpoch, publicationRef: "entry:1:99" });
     expect(ticketHandoff(t)).toMatchObject({ stage: "delivered", evidence: "reviewed" });
     const projected = projectHandoff(JSON.parse(JSON.stringify(t)));
+    expect(projected).not.toHaveProperty("deliveryReceipt");
+    expect(projected).not.toHaveProperty("frozenAcceptance");
     expect(JSON.stringify(projected)).not.toContain(f.owner.accountRef!);
     const request = buildExternalAgentRunRequest({
       ticket: { ...t, externalExecution: { ...t.externalExecution!, allowSubagents: true } },
@@ -466,4 +477,79 @@ it("rejects staged fallback and binds approval to all changed bytes, including b
   fs.writeFileSync(path.join(sourceDir, "a"), "old");
   expect(applyStagedChanges({ ...opts, expectedDigest: current.digest }).cleanedUp).toBe(true);
   expect(fs.readFileSync(path.join(sourceDir, "z"), "utf8")).toBe("draft 2");
+});
+
+it("advances built-in main brain and claimed_inline tickets to stage=delivered only after a real user-visible non-deferred reply", async () => {
+  const models = [{ id: "test-model" }, { id: "worker-api" }];
+  let replyText = "稍后再看";
+  let inlineMode = false;
+  let workerMemberId = "";
+  const fx = await createHubFixture({
+    enableLocalEnv: true,
+    inlineDispatchWaitMs: 4_000,
+    config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } },
+    scripted: { models },
+    orchestrator: (turnCtx) => {
+      const last = turnCtx.messages.at(-1);
+      const justRanTool = last?.role === "toolResult";
+      const lastText = JSON.stringify(last ?? "");
+      if (lastText.includes("[KULO_WORKER_RELAY]")) return replyText;
+      if (justRanTool) return inlineMode ? "内联结果已整理交付给您。" : "已派发后台检查任务。";
+      if (!inlineMode && JSON.stringify(turnCtx.messages).includes("把刚才的结果发给我吧")) return replyText;
+      return toolTurn("kulo_dispatch", {
+        command_id: inlineMode ? "cmd-inline-deliv" : "cmd-relay-deliv",
+        title: "检查配置",
+        goal: "检查配置文件",
+        scope: "config/",
+        ...(inlineMode ? { inline_wait_ms: 4_000 } : { member_id: workerMemberId, inline_wait_ms: 0 }),
+      });
+    },
+    worker: async () => reportTurn("配置检查完成", { deliverable: "配置文件 3 项字段全部合规，测试通过。" }),
+  });
+  const member = await fx.hub.collaboration.saveAgent({
+    name: "Inspector",
+    memory: "",
+    instructions: "Inspect configs.",
+    assistant: { defaultProvider: "openai", defaultModel: "worker-api", thinkingLevel: "off" },
+  });
+  workerMemberId = member.id;
+
+  // 1. Relay review replies "稍后再看" -> viewed (evidence: "reviewed") ONLY, stage MUST remain "reviewing"
+  await fx.hub.sendUserMessage("让 Inspector 帮我检查配置", { topicId: "root", requestId: "req-defer-1" }, ctx);
+  await waitFor(async () =>
+    (await fx.hub.getTopicView("root", ctx)).messages.some((m) => m.text.includes("稍后再看")),
+  );
+  const st1 = (await fx.hub.harness.snapshot(KuloStateDoc, ctx))!;
+  const relayTicket = Object.values(st1.tickets).find((t) => t.commandId === "cmd-relay-deliv")!;
+  expect((await fx.hub.inspectTicketDetail(relayTicket.id)).ticket.handoff).toMatchObject({
+    stage: "reviewing",
+    evidence: "reviewed",
+    verificationVerdict: "accepted",
+  });
+
+  // 2. Real substantive user-visible reply -> settles durable deliveryReceipt and advances stage to "delivered"
+  replyText = "配置检查结果已核实：3 项字段全部合规。";
+  await fx.hub.sendUserMessage("好的，现在把刚才的结果发给我吧", { topicId: "root", requestId: "req-deliver-1" }, ctx);
+  await waitFor(async () =>
+    (await fx.hub.inspectTicketDetail(relayTicket.id)).ticket.handoff?.stage === "delivered",
+  );
+  expect((await fx.hub.inspectTicketDetail(relayTicket.id)).ticket.handoff).toMatchObject({
+    stage: "delivered",
+    evidence: "reviewed",
+    verificationVerdict: "accepted",
+  });
+
+  // 3. Self-executed claimed_inline ticket also reaches stage="delivered" after user-visible assistant reply commits
+  inlineMode = true;
+  await fx.hub.sendUserMessage("顺便快速内联核对一下默认配置", { topicId: "root", requestId: "req-inline-1" }, ctx);
+  const inlineTicket = await waitFor(async () => {
+    const st = (await fx.hub.harness.snapshot(KuloStateDoc, ctx))!;
+    const found = Object.values(st.tickets).find((t) => t.commandId === "cmd-inline-deliv");
+    return found && (await fx.hub.inspectTicketDetail(found.id)).ticket.handoff?.stage === "delivered" ? found : undefined;
+  });
+  expect(inlineTicket.deliveryClaim).toBe("claimed_inline");
+  expect((await fx.hub.inspectTicketDetail(inlineTicket.id)).ticket.handoff).toMatchObject({
+    stage: "delivered",
+    evidence: "reviewed",
+  });
 });
