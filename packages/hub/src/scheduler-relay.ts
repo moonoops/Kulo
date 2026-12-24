@@ -255,7 +255,9 @@ const MEMBER_DELIVERY_AFFIRM_RE =
 const BARE_RELAY_ACK_ONLY_RE =
   /^(?:已)?收到[^，,。；;\n]{0,28}?(?:回传|汇报|报告|通知|消息)[!！。.,，\s]*$/iu;
 const COMBINED_ALL_AFFIRM_RE =
-  /(?:两\s*(?:单|项|个|边|部分)|三\s*(?:单|项|个)|双(?:方|单|项)|全部(?:任务|工单|子任务|结果|成果)?|所有(?:任务|工单|子任务|结果|成果)?|均已|都已|均通过|都通过|\bboth\b|\ball\s+(?:tasks|tickets|items|results)\b)/iu;
+  /(?:(?:两|二|双|三)\s*(?:单|项|个|边|部分|方|者)(?:\s*(?:任务|工单|子任务|结果|成果))?|全部\s*(?:任务|工单|子任务|委派|事项|结果|成果|阶段)|所有\s*(?:任务|工单|子任务|委派|事项|结果|成果|阶段)|(?:两单|双单|二者|两者|以上(?:全部|所有)?|上述(?:全部|所有)?)(?:\s*(?:均|都))?(?:已|通过|交付|完成)|(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth(?:\s+(?:tasks?|tickets?|items?|subtasks?|results?))?\b|\ball\s+(?:tasks?|tickets?|items?|subtasks?|results?|stages?)\b)/iu;
+const WRAPPED_METRIC_NEWLINE_RE =
+  /(\d)[ \t]*\r?\n[ \t]*(?=(?:(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)[ \t]+){0,3}(?:failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \t]*out|timeouts?)\b)/giu;
 const COMBINED_CONTRAST_SPLIT_RE =
   /\s*(?=(?:但(?:是)?|不过|然而|而|却|至于|另外|\b(?:but|however|while|whereas)\b))/iu;
 const QUERY_ONLY_TOOL_NAME_RE =
@@ -391,6 +393,18 @@ export function extractCombinedMemberReplySlice(
       if (matchesCurrentDeliverableContent(clause, m)) contentHits.add(m.id);
     }
     const sharedDeliverableClause = contentHits.size > 1;
+    // Strip matched shared deliverable text before testing ordinals so an explicit ticket subject
+    // outside the shared summary (e.g. "第二单已正式交付：已修复全部...") stays active while ordinals inside it cannot expand targets (`#114` Row 6b).
+    let nonSharedText = clause;
+    if (sharedDeliverableClause) {
+      for (const mid of contentHits) {
+        const m = effGroup.find((x) => x.id === mid);
+        for (const raw of [m?.latestReport?.deliverable, m?.latestReport?.summary]) {
+          const t = raw?.trim();
+          if (t && t.length >= 6) nonSharedText = nonSharedText.split(t).join(" ");
+        }
+      }
+    }
     const explicitHits = new Set<string>();
     const low = clause.toLowerCase();
     for (const m of effGroup) {
@@ -398,7 +412,7 @@ export function extractCombinedMemberReplySlice(
       if (
         containsExactTicketId(clause, m.id)
         || info.tokens.some((tok) => low.includes(tok.toLowerCase()))
-        || (!sharedDeliverableClause && Boolean(info.ordRe?.test(clause)))
+        || Boolean(info.ordRe?.test(nonSharedText))
       ) {
         explicitHits.add(m.id);
       }
@@ -407,42 +421,48 @@ export function extractCombinedMemberReplySlice(
     // Shared/ambiguous deliverable matching >1 ticket NEVER claims or expands the target set (`#105` / `#109` Row 6b).
     return contentHits.size === 1 ? contentHits : new Set<string>();
   };
-  const subClauses: string[] = [];
-  for (const sent of trimmed.split(/[\n\r；;。！!？?]+/u)) {
-    for (const commaPart of sent.split(/[，,]+/u)) {
-      const p = commaPart.trim();
-      if (!p) continue;
-      const contrastParts = p.split(COMBINED_CONTRAST_SPLIT_RE).map((x) => x.trim()).filter(Boolean);
-      if (contrastParts.length > 1 && contrastParts.slice(1).some((cp) => mentionedIn(cp).size > 0)) {
-        subClauses.push(...contrastParts);
-      } else {
-        subClauses.push(p);
-      }
+  // Preserve single-newline-wrapped metric counts (e.g. "1\nfailed 0 skipped 13 total") before clause splitting (`#114` Row 7a).
+  const metricNormalized = trimmed.replace(WRAPPED_METRIC_NEWLINE_RE, "$1 ");
+  const subClauses: Array<{ text: string; sepBefore: string }> = [];
+  const rawParts = metricNormalized.split(/([\n\r；;。！!？?，,]+)/u);
+  for (let i = 0; i < rawParts.length; i += 2) {
+    const p = rawParts[i]?.trim() ?? "";
+    const sepBefore = i > 0 ? (rawParts[i - 1] ?? "；") : "";
+    if (!p) continue;
+    const contrastParts = p.split(COMBINED_CONTRAST_SPLIT_RE).map((x) => x.trim()).filter(Boolean);
+    if (contrastParts.length > 1 && contrastParts.slice(1).some((cp) => mentionedIn(cp).size > 0)) {
+      contrastParts.forEach((cp, ci) => subClauses.push({ text: cp, sepBefore: ci === 0 ? sepBefore : "，" }));
+    } else {
+      subClauses.push({ text: p, sepBefore });
     }
   }
-  const perMember = new Map<string, string[]>();
+  const perMember = new Map<string, Array<{ idx: number; text: string; sepBefore: string }>>();
   let anyExplicit = false;
   let activeTargets: Set<string> | undefined;
-  for (const sc of subClauses) {
-    const hits = mentionedIn(sc);
+  subClauses.forEach((sc, idx) => {
+    const hits = mentionedIn(sc.text);
     if (hits.size > 0) {
       anyExplicit = true;
       activeTargets = hits;
       for (const mid of hits) {
         const list = perMember.get(mid) ?? [];
-        list.push(sc);
+        list.push({ idx, text: sc.text, sepBefore: sc.sepBefore });
         perMember.set(mid, list);
       }
     } else if (activeTargets?.size) {
       for (const mid of activeTargets) {
         const list = perMember.get(mid) ?? [];
-        list.push(sc);
+        list.push({ idx, text: sc.text, sepBefore: sc.sepBefore });
         perMember.set(mid, list);
       }
     }
-  }
+  });
   if (anyExplicit) {
-    const scopedText = (perMember.get(member.id) ?? []).join("；").trim() || undefined;
+    const parts = perMember.get(member.id) ?? [];
+    const scopedText = parts
+      .map((part, pi) => (pi === 0 ? part.text : `${part.idx === parts[pi - 1]!.idx + 1 ? part.sepBefore : "；"}${part.text}`))
+      .join("")
+      .trim() || undefined;
     const scrubbedScoped = scopedText ? sanitizeBenignZeroFailureTokens(stripHistoricalResolvedClauses(scopedText)) : "";
     const deferred = Boolean(scopedText && (isDeferredReviewReply(scopedText) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scrubbedScoped)));
     const rejected = Boolean(scopedText && (detectReviewRejectionGap(scopedText) || MEMBER_REJECTED_OR_FAILED_RE.test(scrubbedScoped)));
