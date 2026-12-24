@@ -89,18 +89,26 @@ describe("TopicsSidebar navigation", () => {
     }
   });
 
-  it("hides disabled direct chats, including after rename, while keeping ordinary namesakes", () => {
+  it("collapses system Orchestrator and disabled direct chats even after rename, while keeping ordinary namesakes and enabled Evolver", () => {
     const agents = [
       { id: "orchestrator", systemRole: "orchestrator" as const, name: "Planner", topicId: "plan" },
       { id: "evolver", systemRole: "evolver" as const, name: "Reviewer", topicId: "review", enabled: false },
+      { id: "user-orch", name: "Orchestrator", topicId: "ordinary-orch" },
       { id: "user", name: "Evolver", topicId: "ordinary" },
     ].map(agent => ({ ...agent, instructions: "", memory: "", revision: 1 }));
     const html = renderSidebar(agents.map(a => topic(a.topicId, {
       title: a.name, collaboration: { kind: "direct", members: [a.id], revision: 1 },
     })), {}, { agents });
+    expect(html).not.toContain('aria-label="Planner"');
     expect(html).not.toContain("Reviewer");
-    expect(html.indexOf('aria-label="Planner"')).toBeGreaterThan(0);
-    expect(html.indexOf('aria-label="Evolver"')).toBeGreaterThan(html.indexOf('aria-label="Planner"'));
+    expect(html.indexOf('aria-label="Orchestrator"')).toBeGreaterThan(0);
+    expect(html.indexOf('aria-label="Evolver"')).toBeGreaterThan(html.indexOf('aria-label="Orchestrator"'));
+
+    const withEnabledEvolver = renderSidebar([], {}, {
+      agents: agents.map(a => a.id === "evolver" ? { ...a, enabled: true } : a),
+    });
+    expect(withEnabledEvolver).not.toContain('aria-label="Planner"');
+    expect(withEnabledEvolver).toContain('aria-label="Reviewer"');
   });
 
   it("lists an agent once and keeps manual item completion and quick actions under the parent", () => {

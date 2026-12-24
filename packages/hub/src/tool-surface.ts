@@ -70,7 +70,7 @@ const S_LR = kset("list_chats read_chat search_messages");
 const S_SR = kset("status emails search thread events");
 const S_HR = kset("status entities migration_guide list_automations get_automation get_traces get_history");
 const S_HC = kset("propose_action propose_automation propose_delete_automation");
-const S_CF = kset("awaiting_user_confirmation awaiting_orchestrator_decision awaiting_user_handoff awaiting_confirm pending_confirmation");
+const S_CF = kset("awaiting_user_confirmation awaiting_user_decision awaiting_orchestrator_decision awaiting_user_handoff awaiting_confirm pending_confirmation");
 
 function clip(raw: string | undefined, redact: (t: string) => string, max: number) {
   if (!raw) return undefined;
@@ -165,9 +165,11 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
   },
   kulo_schedule: {
     classify: ({ action }) =>
-      action === "checkin_list" || action === "watch_list"
+      action === "checkin_list" || action === "watch_list" || action === "plan_list" || action === "plan_history"
         ? ar("read", "assistant_watch_read")
-        : ar("write", "assistant_watch_write"),
+        : action === "plan_create" || action === "plan_change" || action === "plan_pause_until"
+          ? ar("confirm", "assistant_watch_write")
+          : ar("write", "assistant_watch_write"),
   },
   kulo_life: {
     classify: ({ action }) =>

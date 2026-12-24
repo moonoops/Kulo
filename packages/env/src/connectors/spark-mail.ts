@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import type { ConnectorCallRequest, ConnectorCallResult } from "@kulo/protocol";
 import { augmentedNativePath } from "../external-agent-drivers.js";
@@ -34,6 +35,12 @@ function defaultExecRunner(exe: string, args: string[], timeoutMs: number): Prom
   });
 }
 
+export const normalizeSparkDraftBody = (v: unknown): string =>
+  typeof v === "string" ? v.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "").trim().slice(0, 8_000) : "";
+
+export const normalizeSparkHeaderLine = (v: unknown, max: number): string =>
+  typeof v === "string" ? v.replace(/[\r\n\t]+/g, " ").replace(/[\x00-\x1f\x7f]/gu, "").trim().slice(0, max) : "";
+
 const safeLine = (v: unknown, max: number) => typeof v === "string" ? v.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "").trim().slice(0, max) : "";
 const noFlag = (v: string, label: string) => {
   if (v.startsWith("-")) throw new Error(`${label} 不能以 '-' 开头`);
@@ -44,6 +51,28 @@ const checkSafeId = (v: string, msg: string) => {
   if (!SAFE_ID_RE.test(v) || v.startsWith("-")) throw new Error(msg);
   return v;
 };
+
+export function extractSparkAccountIds(parsed: unknown): string[] {
+  const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  const list = Array.isArray(obj?.accounts) ? obj.accounts : Array.isArray(parsed) ? parsed : [];
+  const ids: string[] = [];
+  for (const item of list) {
+    if (typeof item === "string" && item.trim()) {
+      ids.push(item.trim().toLowerCase());
+      continue;
+    }
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    for (const key of ["email", "address", "accountId", "account_id", "id", "username"] as const) {
+      const val = rec[key];
+      if (typeof val === "string" && val.trim()) {
+        ids.push(val.trim().toLowerCase());
+        break;
+      }
+    }
+  }
+  return [...new Set(ids)];
+}
 
 export function buildSparkCliArgs(request: ConnectorCallRequest): string[] {
   const p = request.params ?? {};
@@ -66,11 +95,11 @@ export function buildSparkCliArgs(request: ConnectorCallRequest): string[] {
       return ["events", "--json", ...(from && SAFE_ISO_RE.test(from) ? ["--from", from] : []), ...(to && SAFE_ISO_RE.test(to) ? ["--to", to] : [])];
     }
     case "create_draft": {
-      const body = safeLine(p.body, 8_000);
+      const body = normalizeSparkDraftBody(p.body);
       if (!body) throw new Error("create_draft 需要提供正文 body");
-      const replyTo = safeLine(p.replyToThreadId, 200);
-      const to = safeLine(p.to, 320);
-      const subject = safeLine(p.subject, 240);
+      const replyTo = normalizeSparkHeaderLine(p.replyToThreadId, 200);
+      const to = normalizeSparkHeaderLine(p.to, 320);
+      const subject = normalizeSparkHeaderLine(p.subject, 240);
       return [
         "draft", "create", "--json",
         ...(replyTo ? ["--reply-to", checkSafeId(replyTo, "replyToThreadId 格式无效")] : []),
@@ -100,13 +129,38 @@ export class SparkMailConnector {
     if (request.driverId !== "spark-mail") return { ok: false, code: "unsupported_driver", error: "Unsupported connector driver" };
     const exe = this.#options.runner ? (this.#options.executablePath ?? "spark") : findSparkExecutable(this.#options.executablePath);
     if (!exe) return { ok: false, code: "spark_cli_not_installed", error: "未检测到 Spark CLI，请在 Spark Desktop「设置 → AI Agents → Setup CLI」中启用。" };
+    const runner = this.#options.runner ?? defaultExecRunner;
+    if (request.action === "create_draft") {
+      const p = request.params ?? {};
+      if (typeof p.expectedBody === "string" && normalizeSparkDraftBody(p.body) !== normalizeSparkDraftBody(p.expectedBody)) {
+        return { ok: false, code: "binding_mismatch", error: "邮件草稿正文与已确认全文不一致，已拒绝执行。" };
+      }
+      const expectedAccount = typeof p.expectedAccountId === "string" ? p.expectedAccountId.trim().toLowerCase() : "";
+      const expectedFp = typeof p.expectedAccountFingerprint === "string" ? p.expectedAccountFingerprint.trim() : "";
+      if (expectedAccount || p.requireAccountBinding === true) {
+        const acctRes = await runner(exe, ["accounts", "--json"], this.#timeoutMs);
+        if (!acctRes.ok) {
+          return { ok: false, code: "account_binding_unverified", error: "无法核验当前设备的 Spark 账号状态，已拒绝创建草稿。" };
+        }
+        const rawAcct = acctRes.stdout.trim();
+        const acctData = rawAcct.startsWith("{") || rawAcct.startsWith("[") ? tryJson(rawAcct) : undefined;
+        const liveAccounts = extractSparkAccountIds(acctData);
+        if (!liveAccounts.length || !expectedAccount) {
+          return { ok: false, code: "account_binding_unverified", error: "无法证明当前设备的 Spark 登录账号绑定，已拒绝创建草稿。" };
+        }
+        const liveFp = createHash("sha256").update(JSON.stringify(liveAccounts)).digest("hex");
+        if (liveAccounts[0] !== expectedAccount || (expectedFp && liveFp !== expectedFp)) {
+          return { ok: false, code: "binding_mismatch", error: `当前设备的 Spark 账号已变更（当前 ${liveAccounts[0]} ≠ 已确认 ${expectedAccount}），已拒绝创建草稿。` };
+        }
+      }
+    }
     let args: string[];
     try {
       args = buildSparkCliArgs(request);
     } catch (err) {
       return { ok: false, code: "invalid_params", error: err instanceof Error ? err.message : "Spark 请求参数无效" };
     }
-    const res = await (this.#options.runner ?? defaultExecRunner)(exe, args, this.#timeoutMs);
+    const res = await runner(exe, args, this.#timeoutMs);
     if (!res.ok) {
       return { ok: false, code: res.code ?? "spark_cli_error", error: (res.stderr || res.stdout || "Spark CLI 调用失败，请确认 Spark Desktop 正在运行且已授权访问。").trim().slice(0, 500) };
     }
@@ -115,7 +169,17 @@ export class SparkMailConnector {
     if (request.action === "status") {
       const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
       const accounts = Array.isArray(obj.accounts) ? obj.accounts : Array.isArray(data) ? data : [];
-      return { ok: true, data: { available: true, accessTier: inferSparkAccessTier(data), accountCount: accounts.length, accounts } };
+      const accountIds = extractSparkAccountIds(data);
+      return {
+        ok: true,
+        data: {
+          available: true,
+          accessTier: inferSparkAccessTier(data),
+          accountCount: accounts.length,
+          accounts,
+          ...(accountIds.length ? { accountIds, primaryAccountId: accountIds[0] } : {}),
+        },
+      };
     }
     return { ok: true, data };
   }

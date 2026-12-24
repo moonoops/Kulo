@@ -42,7 +42,7 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
   const { t } = useI18n();
   const voice = useVoiceWorkspace();
   const { agents, editTopic, available, error, reload } = useCollaboration();
-  const people = agents.filter((agent) => agent.id !== "kulo" && agent.enabled !== false);
+  const people = agents.filter((agent) => agent.id !== "kulo" && agent.systemRole !== "orchestrator" && agent.enabled !== false);
   const main = agents.find((agent) => agent.id === "kulo");
   const videoCall = voice?.call.call?.video;
   const navClass = `flex flex-1 flex-col gap-2 ${voice?.call.call?.live ? "min-h-32 pointer-coarse:min-h-40" : videoCall ? "min-h-40" : "min-h-0"}`;

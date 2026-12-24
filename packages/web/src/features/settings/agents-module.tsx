@@ -34,7 +34,7 @@ export function AgentsModule({
   const [dirty, setRuntimeDirty] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   useDirtyEffect(dirty, onDirtyChange);
-  const { agents, editAgent, loading, error, reload } = useCollaboration();
+  const { agents, editAgent, openTopic, loading, error, reload } = useCollaboration();
   const { providers, loading: loadingModels } = useProviderCatalog(settings);
   const toggle = useKeyedAction(t("未能更改启用状态，请重试。", "Could not change the Agent status. Try again."));
   const [conflict, setConflict] = useState(false);
@@ -53,6 +53,7 @@ export function AgentsModule({
   }
   const base = settings.blocks.model.value;
   const groups = buildProviderModelGroups(base, providers);
+  const orchestrator = agents.find((a) => specialistRole(a) === "orchestrator");
 
   return (
     <>
@@ -108,8 +109,14 @@ export function AgentsModule({
       {personalBots && <PersonalBotsModule connected={connected} controller={personalBots} settings={settings} onOpenPersonalBot={onOpenPersonalBot} />}
       <FoldSection title={t("运行设置", "Runtime")}
         isExpanded={advanced || dirty} onExpandedChange={setAdvanced}>
-        {onShowIdentity && <Button variant="secondary" size="sm" className="self-start"
-          onPress={onShowIdentity}>{t("助理身份", "Assistant identity")}<KuloIcon name="chevron-right" size={16} /></Button>}
+        {(onShowIdentity || orchestrator?.topicId) && (
+          <div className="flex flex-wrap items-center gap-2">
+            {onShowIdentity && <Button variant="secondary" size="sm"
+              onPress={onShowIdentity}>{t("助理身份", "Assistant identity")}<KuloIcon name="chevron-right" size={16} /></Button>}
+            {orchestrator?.topicId && <Button variant="secondary" size="sm" isDisabled={!connected}
+              onPress={() => openTopic(orchestrator.topicId)}><KuloIcon name="forum" size={16} />{t(`打开 ${orchestrator.name} 原话题`, `Open ${orchestrator.name} conversation`)}</Button>}
+          </div>
+        )}
         <ConcurrencyModule settings={settings} slots={slots} onSettingsUpdated={onSettingsUpdated} onDirtyChange={setRuntimeDirty} />
       </FoldSection>
     </>

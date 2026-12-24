@@ -25,6 +25,11 @@ const MAX_QUERY_BYTES = 18_000;
 const INITIAL_LOOKBACK_MS = 2 * 3_600_000;
 const OVERLAP_MS = 5 * 60_000;
 const MAX_LOOKBACK_MS = 24 * 3_600_000;
+const SAFE_MESSAGE_ID_RE = /^om_[A-Za-z0-9._-]{1,140}$/;
+const SAFE_THREAD_ID_RE = /^om(?:t)?_[A-Za-z0-9._-]{1,140}$/;
+
+export const normalizeLarkReplyText = (raw: unknown): string =>
+  typeof raw === "string" ? raw.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "").trim().slice(0, 4_000) : "";
 
 export type LarkExecRunner = (exe: string, args: string[], timeoutMs: number) => Promise<LarkExecResult>;
 export interface LarkPersistedConfig { enabled: boolean; selectedProfiles: string[] }
@@ -728,16 +733,65 @@ export class LarkConnectorService {
 
   /** Strictly executed ONLY after explicit L2 user confirmation (`confirm_action`). */
   async executeConfirmedReply(
-    params: { profile?: string; chatId: string; text: string },
+    params: {
+      profile?: string; chatId: string; text: string; replyToMessageId?: string; threadId?: string;
+      expectedBinding?: {
+        profile?: string; accountId?: string; chatId?: string;
+        replyToMessageId?: string; threadId?: string; expectedText?: string;
+      };
+    },
   ): Promise<{ ok: boolean; preDispatch?: boolean; messageId?: string; error?: string }> {
+    if (this.#closed) return { ok: false, preDispatch: true, error: "飞书连接已关闭" };
     const profile = params.profile?.trim() || "default";
     const chatId = params.chatId.trim();
-    const text = params.text.trim().slice(0, 4_000);
+    const text = normalizeLarkReplyText(params.text);
+    const replyTo = params.replyToMessageId?.trim() || undefined;
+    const threadId = params.threadId?.trim() || undefined;
     if (!SAFE_PROFILE_RE.test(profile)) return { ok: false, preDispatch: true, error: "飞书 profile 名称无效" };
     if (!SAFE_CHAT_ID_RE.test(chatId)) return { ok: false, preDispatch: true, error: "飞书会话 ID 格式无效" };
     if (!text) return { ok: false, preDispatch: true, error: "回复内容不能为空" };
+    if (replyTo && !SAFE_MESSAGE_ID_RE.test(replyTo)) return { ok: false, preDispatch: true, error: "飞书被回复消息 ID 格式无效" };
+    if (threadId && !SAFE_THREAD_ID_RE.test(threadId)) return { ok: false, preDispatch: true, error: "飞书话题 ID 格式无效" };
 
-    const res = await this.#exec(larkImArgs(profile, "+messages-send", ["--chat-id", chatId, "--text", text], false), 15_000);
+    const eb = params.expectedBinding;
+    if (eb) {
+      if ((eb.profile?.trim() || "default") !== profile || eb.chatId?.trim() !== chatId
+          || (eb.replyToMessageId?.trim() || undefined) !== replyTo || (eb.threadId?.trim() || undefined) !== threadId) {
+        return { ok: false, preDispatch: true, error: "飞书发送目标与确认卡绑定不一致，已拒绝发送" };
+      }
+      if (eb.expectedText !== undefined && normalizeLarkReplyText(eb.expectedText) !== text) {
+        return { ok: false, preDispatch: true, error: "飞书回复正文与已确认全文不一致，已拒绝发送" };
+      }
+      if (!eb.accountId?.trim()) {
+        return { ok: false, preDispatch: true, error: "确认卡缺少已核验的飞书个人账号绑定，已拒绝发送" };
+      }
+    }
+    const cfg = await this.#host.persistedConfig();
+    if (!cfg.enabled) return { ok: false, preDispatch: true, error: "飞书连接未启用，已拒绝发送" };
+    if (!this.#resolveExe()) return { ok: false, preDispatch: true, error: "未检测到 lark-cli，已拒绝发送" };
+    if (cfg.selectedProfiles.length && !cfg.selectedProfiles.includes(profile)) {
+      return { ok: false, preDispatch: true, error: `飞书账号 '${profile}' 未启用或不在已授权范围内` };
+    }
+    const auth = await this.#inspectProfileAuth(profile);
+    if (!auth.view.ready || !auth.openId?.trim()) {
+      return { ok: false, preDispatch: true, error: auth.view.error || `无法核验飞书账号 '${profile}' 的个人登录身份，已拒绝发送` };
+    }
+    const liveAccountId = accountOf(profile, auth);
+    if (eb?.accountId && eb.accountId.trim() !== liveAccountId) {
+      return { ok: false, preDispatch: true, error: `飞书登录账号已变更（当前 ${liveAccountId} ≠ 已确认 ${eb.accountId}），已拒绝发送` };
+    }
+    if (replyTo) {
+      const mget = await this.#runCli(larkImArgs(profile, "+messages-mget", ["--message-ids", replyTo]), 12_000);
+      const targetMsg = mget.ok ? extractImMessagesFromData(mget.data, { sourceOrder: "desc" }).messages.find((m) => m.messageId === replyTo) : undefined;
+      if (!targetMsg || targetMsg.chatId !== chatId || (threadId && targetMsg.threadId && targetMsg.threadId !== threadId)) {
+        return { ok: false, preDispatch: true, error: "无法核验飞书被回复消息归属目标会话，已拒绝发送" };
+      }
+    }
+
+    const sendArgs = replyTo
+      ? larkImArgs(profile, "+messages-reply", ["--message-id", replyTo, "--text", text, ...(threadId ? ["--reply-in-thread"] : [])], false)
+      : larkImArgs(profile, "+messages-send", ["--chat-id", chatId, "--text", text], false);
+    const res = await this.#exec(sendArgs, 15_000);
     if (!res.ok) {
       const env = parseLarkCliEnvelope(res, this.#host.redact);
       return {

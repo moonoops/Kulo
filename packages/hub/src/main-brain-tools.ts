@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   CheckinSourcesSchema, MainCheckinScheduleSpecSchema, MAX_ASSISTANT_HISTORY_HOURS,
-  type AssistantItemView, type AssistantPendingAction, type AssistantWatchRule,
+  type AssistantItemView, type AssistantWatchRule,
   type AssistantWorkspaceSnapshot, type MainBrainMcpToolName, type MainCheckinScheduleSpec, type TopicAssistant,
 } from "@kulo/protocol";
 import type { AssistantCoordinator } from "./assistant-engine.js";
@@ -11,10 +11,17 @@ import type { AssistantLedger } from "./assistant-ledger.js";
 import { findMutedAppsConflict, sanitizeQuietHoursInput, sanitizeWatchRuleInput } from "./assistant-proactive.js";
 import type { AssistantDurableState } from "./assistant-state.js";
 import type { LarkConnectorService } from "./connectors/lark-connector.js";
-import type { SparkMailService } from "./connectors/spark-mail-service.js";
+import type { SparkMailService, SparkStatusSnapshot } from "./connectors/spark-mail-service.js";
+import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import type { MainCheckinScheduler } from "./main-checkin-scheduler.js";
-import type { AssistantWatchRuleHost } from "./tools-assistant.js";
+import {
+  buildBoundPendingAction, normalizeLarkReplyText, normalizeSparkDraftBodyText, normalizeSparkSingleLine,
+  resolveLarkProfileAccountId, type AssistantWatchRuleHost,
+} from "./tools-assistant.js";
+
+/** Unforgeable in-process capability branding narrow root `kulo_schedule(plan_*)` calls. */
+export const ROOT_SCHEDULE_PLAN_GATE = Symbol("kulo.root.schedule.plan");
 
 export interface MainBrainToolArgHelpers {
   argsObj(v: unknown, allowed: readonly string[]): Record<string, unknown>;
@@ -142,12 +149,20 @@ const MESSAGES_FIELDS = [
 ] as const;
 
 const SCHEDULE_FIELDS = [
-  "action", "checkin_id", "plan_version", "expected_at", "next_at", "domain", "current_topic_only", "title", "instruction", "enabled", "delivery", "sources", "preference_ids",
+  "action", "id", "plan_json", "checkin_id", "plan_version", "expected_at", "next_at", "domain", "current_topic_only", "title", "instruction", "enabled", "delivery", "sources", "preference_ids",
   "schedule_kind", "hour", "minute", "timezone", "days_of_week", "every_seconds", "cron_expr",
   "rule_id", "label", "mode", "apps", "senders", "keywords", "chat_ids", "condition",
   "bind_current_topic", "expires_in_hours", "quiet_enabled", "quiet_start", "quiet_end",
   "quiet_timezone", "allow_watch_rules",
 ] as const;
+
+const ROOT_PLAN_ACTION_MAP = {
+  plan_list: "list",
+  plan_history: "history",
+  plan_create: "create",
+  plan_change: "change",
+  plan_pause_until: "pause_until",
+} as const;
 
 export async function dispatchMainBrainMessages(
   deps: MainBrainMessagesDeps,
@@ -189,22 +204,43 @@ export async function dispatchMainBrainMessages(
   }
   if (action === "lark_propose_reply") {
     const chatId = h.reqText(a.chat_id, "chat_id", 160);
-    const text = h.reqText(a.text, "text", 4000);
+    const fullBody = normalizeLarkReplyText(deps.redact(h.reqText(a.text, "text", 4000)));
+    if (!fullBody) h.badArg("回复内容不能为空。");
     const profile = h.optText(a.profile, "profile", 120) ?? "default";
+    const threadId = h.optText(a.thread_id, "thread_id", 200);
     const title = h.optText(a.title, "title", 120) ?? "飞书回复待确认";
-    const suppressAlertNotification = Boolean(await deps.isConversationInProactiveWake?.(turn.conversationId));
+    const [suppressAlertNotification, larkSnap] = await Promise.all([
+      Promise.resolve(deps.isConversationInProactiveWake?.(turn.conversationId)).then(Boolean),
+      deps.larkConnector.status(),
+    ]);
+    const accountId = resolveLarkProfileAccountId(larkSnap, profile);
+    const situationKey = `lark:${profile}:${chatId}${threadId ? `:${threadId}` : ""}`;
     return {
       proposed: true,
       card: await deps.proposeDecisionCard(compact({
-        situationKey: `lark:${profile}:${chatId}`, sourceApp: `lark:${profile}`,
+        situationKey, sourceApp: `lark:${profile}`,
         sourceLabel: profile === "default" ? "飞书" : `飞书 (${profile})`,
-        title: title.slice(0, 80), summary: text.slice(0, 140), suppressAlertNotification,
-        pendingAction: {
-          actionId: `lark-reply-${randomUUID().slice(0, 8)}`, kind: "lark_send_reply" as const,
-          label: "确认发送", targetLabel: chatId.slice(0, 120), previewText: text.slice(0, 400),
-          driverId: "lark-cli" as const, operation: "im.messages.send",
-          params: { profile, chatId, text: text.slice(0, 4_000) },
-        } as AssistantPendingAction,
+        title: title.slice(0, 80), summary: fullBody.slice(0, 140), suppressAlertNotification,
+        pendingAction: buildBoundPendingAction({
+          pfx: "lark-reply", kind: "lark_send_reply",
+          label: "确认发送", targetLabel: chatId, fullBody,
+          driverId: "lark-cli", operation: "im.messages.send",
+          params: compact({ profile, chatId, threadId, text: fullBody }),
+          binding: compact({
+            driverId: "lark-cli" as const,
+            profile,
+            accountId,
+            chatId,
+            threadId,
+            recipient: chatId,
+            matter: compact({
+              accountKey: accountId ?? `lark:${profile}`,
+              chatId,
+              threadId,
+              matterKey: situationKey,
+            }),
+          }),
+        }),
       })),
     };
   }
@@ -212,27 +248,46 @@ export async function dispatchMainBrainMessages(
     return deps.sparkMail.status(compact({ force: true, envId: h.optText(a.env_id, "env_id", 120) }));
   }
   if (action === "spark_propose_draft") {
-    const body = h.reqText(a.body, "body", 8000);
-    const envId = h.optText(a.env_id, "env_id", 120);
-    const st = await deps.sparkMail.status(compact({ envId }));
-    const to = h.optText(a.to, "to", 200), subj = h.optText(a.subject, "subject", 240);
-    const threadId = h.optText(a.thread_id, "thread_id", 200);
+    const fullBody = normalizeSparkDraftBodyText(deps.redact(h.reqText(a.body, "body", 8000)));
+    if (!fullBody) h.badArg("草稿正文不能为空。");
+    const envId = normalizeSparkSingleLine(h.optText(a.env_id, "env_id", 120), 120) || undefined;
+    const st = (await deps.sparkMail.status(compact({ force: true, envId }))) as SparkStatusSnapshot;
+    const to = normalizeSparkSingleLine(h.optText(a.to, "to", 200), 320) || undefined;
+    const subj = normalizeSparkSingleLine(h.optText(a.subject, "subject", 240), 240) || undefined;
+    const threadId = normalizeSparkSingleLine(h.optText(a.thread_id, "thread_id", 200), 200) || undefined;
+    const boundEnvId = st.envId ?? envId;
     const rcpt = to ? (subj ? `${to} · ${subj}` : to) : (subj || "Spark 草稿箱");
     const suppressAlertNotification = Boolean(await deps.isConversationInProactiveWake?.(turn.conversationId));
+    const situationKey = `spark-mail:${threadId || to || subj || randomUUID()}`;
     return {
       proposed: true,
       card: await deps.proposeDecisionCard(compact({
-        situationKey: `spark-mail:${threadId || to || subj || randomUUID()}`,
+        situationKey,
         sourceApp: "com.readdle.SparkDesktop", sourceLabel: "Spark Mail", envName: st.envName,
         title: (h.optText(a.title, "title", 120) || subj || "邮件回复草稿待确认").slice(0, 80),
         summary: `已预拟草稿（${rcpt.slice(0, 80)}），确认后存至 Spark 草稿箱。`,
         suppressAlertNotification,
-        pendingAction: compact({
-          actionId: `spark-draft-${randomUUID().slice(0, 8)}`, kind: "spark_create_draft" as const,
-          label: "确认存为草稿", targetLabel: rcpt.slice(0, 120), previewText: body.slice(0, 400),
-          driverId: "spark-mail" as const, envId: st.envId, operation: "create_draft",
-          params: compact({ replyToThreadId: threadId, to, subject: subj, body: body.slice(0, 8_000) }),
-        }) as AssistantPendingAction,
+        pendingAction: buildBoundPendingAction({
+          pfx: "spark-draft", kind: "spark_create_draft",
+          label: "确认存为草稿", targetLabel: rcpt, fullBody,
+          driverId: "spark-mail", envId: boundEnvId, operation: "create_draft",
+          params: compact({ replyToThreadId: threadId, to, subject: subj, body: fullBody }),
+          binding: compact({
+            driverId: "spark-mail" as const,
+            envId: boundEnvId,
+            accountId: st.accountId,
+            threadId,
+            recipient: to,
+            subject: subj,
+            sourceVersion: st.accountFingerprint,
+            matter: compact({
+              accountKey: st.accountId ? `spark-mail:${boundEnvId ?? ""}:${st.accountId}` : boundEnvId ? `spark-mail:${boundEnvId}` : "spark-mail",
+              threadId,
+              matterKey: situationKey,
+              sourceVersion: st.accountFingerprint,
+            }),
+          }),
+        }),
       })),
     };
   }
@@ -287,6 +342,37 @@ export async function dispatchMainBrainSchedule(
 ): Promise<unknown> {
   const a = h.argsObj(rawArgs, SCHEDULE_FIELDS);
   const action = h.reqText(a.action, "action", 40);
+  if (Object.hasOwn(ROOT_PLAN_ACTION_MAP, action)) {
+    if (a.plan_version !== undefined) {
+      h.badArg("持续计划动作请使用字符串修订版本（在 plan_json 的 version 字段传入），勿传数字 plan_version。");
+    }
+    const subAction = ROOT_PLAN_ACTION_MAP[action as keyof typeof ROOT_PLAN_ACTION_MAP];
+    const id = subAction === "history" ? h.reqText(a.id, "id", 256) : h.optText(a.id, "id", 256);
+    const planJson = subAction === "create" || subAction === "change" || subAction === "pause_until"
+      ? h.reqText(a.plan_json, "plan_json", 30_000)
+      : h.optText(a.plan_json, "plan_json", 30_000);
+    if ((subAction === "list" && (id !== undefined || planJson !== undefined))
+        || (subAction === "history" && planJson !== undefined)
+        || ((subAction === "create" || subAction === "change" || subAction === "pause_until") && id !== undefined)) {
+      h.badArg(`kulo_schedule(${action}) 包含多余或不匹配的参数。`);
+    }
+    const sourceEntryId = turn.inputEntryIds?.at(-1);
+    if (turn.topicId !== "root" || turn.scopedTools || turn.relayRequestId
+        || !sourceEntryId || !Number.isSafeInteger(sourceEntryId) || sourceEntryId <= 0) {
+      throw new KuloHttpError(403, "workspace_scope_denied", "持续计划操作仅允许在 Kulo 主会话的当前用户请求中执行。");
+    }
+    if (!deps.service) throw new KuloHttpError(503, "main_brain_tool_unavailable", "持续计划服务暂不可用。");
+    await turn.assertScope?.();
+    const res = await deps.service(turn.conversationId, sourceEntryId, {
+      ...compact({ service: "orchestrator", action: subAction, id, plan_json: planJson }),
+      [ROOT_SCHEDULE_PLAN_GATE]: true,
+    });
+    await turn.assertScope?.();
+    return res;
+  }
+  if (a.id !== undefined || a.plan_json !== undefined) {
+    h.badArg("id 与 plan_json 仅适用于 plan_* 持续计划动作。");
+  }
   const domain = h.optText(a.domain, "domain", 20) as "general" | "health" | undefined;
   if (domain && domain !== "general" && domain !== "health") h.badArg("domain 仅支持 general 或 health。");
   const delivery = h.optText(a.delivery, "delivery", 20) as "always" | "lark_changes" | undefined;
