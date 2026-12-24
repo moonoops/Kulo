@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { TicketRecord } from "@kulo/protocol";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { evaluateWorkVerification } from "../packages/hub/src/work-verification.js";
 import { assertWorkspaceDispatchOrder, workspaceAssignmentRules, workspaceDispatchPolicy } from "../packages/hub/src/workspace-assignment.js";
 import { chooseWorkspaceMembers } from "../packages/hub/src/workspace-routing.js";
 import { allToolResultsText, createHubFixture, lastUserText, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
@@ -233,7 +234,7 @@ describe("workspace addressees and stable member assignments", () => {
     expect(() => check("other")).toThrow(/原分工/);
     check(c.id, together);
     check(d.id);
-    st.tickets.first = { status: "running", originConversationId: root(fx),
+    st.tickets.first = { id: "first", runEpoch: 1, status: "running", originConversationId: root(fx),
       memberExecution: { memberId: d.id, authorId: "kulo", sourceEntryId: ordered.id } } as TicketRecord;
     expect(() => check(d.id)).toThrow(/原委托/);
     expect(() => check(c.id)).toThrow(/尚未交付/);
@@ -241,6 +242,8 @@ describe("workspace addressees and stable member assignments", () => {
     st.tickets.first.latestReport = { state: "ready", summary: "完成", at: 1 };
     expect(() => check(c.id)).toThrow(/尚未交付/);
     st.tickets.first.latestReport.deliverable = "定稿：保留两项";
+    expect(() => check(c.id)).toThrow(/尚未交付/);
+    st.tickets.first.verification = evaluateWorkVerification({ ticket: st.tickets.first, authorizationCurrent: true });
     check(c.id);
     check(d.id, together);
   });

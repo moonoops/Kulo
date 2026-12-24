@@ -27,6 +27,7 @@ import { currentReviewSource } from "./ticket-review-source.js";
 import { classifyQuotaPauseFromExternalFailure } from "./ticket-quota-pause.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import type { KuloUploadStore } from "./uploads.js";
+import { adaptExternalCandidateReport } from "./work-verification.js";
 
 export interface ExternalTicketTelemetry {
   ticketId: string; envId: string; runEpoch: number; sessionId?: string;
@@ -53,10 +54,6 @@ const stripExp = (exp: NonNullable<NonNullable<P.TicketRecord["externalExecution
   const { runEpoch: _re, version: _ver, ...rest } = exp;
   return rest;
 };
-const naturalReadyReport = (run: Readonly<P.ExternalAgentRun>, redact: (v: string) => string, now: number): P.WorkerReportRecord => compact({
-  state: "ready" as const, summary: redact(run.text.slice(0, 1200) || "客户端已结束执行，等待主 Agent 验收。"),
-  deliverable: run.text ? redact(run.text) : undefined, at: now,
-});
 function blockedWorker(cur: P.TicketRecord, now: number, summary = "执行设备或项目访问权限已变更，请确认授权后重新派单。") {
   cur.latestReport = { state: "blocked", summary, question: summary, at: now };
   cur.waiting = { reason: "user", since: now, detail: summary };
@@ -230,8 +227,9 @@ function prepareCompletedReports(
   const spill = (version: number, report: P.WorkerReportRecord) => spillOversizedReport({
     uploads, ticketId: t.id, runEpoch, version, ownerConversationId: t.workerConversationId, originConversationId: t.originConversationId, report,
   });
+  const adapted = !exp ? adaptExternalCandidateReport(run, redact, now) : undefined;
   return {
-    fallbackNaturalReport: !exp ? spill(0, naturalReadyReport(run, redact, now)) : undefined,
+    adaptedCandidate: adapted ? { ...adapted, report: spill(0, adapted.report) } : undefined,
     backfilledExplicitReady: exp && !exp.deliverable && !exp.overflowAsset && run.text.trim().length > 0
       ? spill(exp.version, compact({ state: exp.state, summary: exp.summary, deliverable: redact(run.text), attachments: exp.attachments, at: exp.at }))
       : undefined,
@@ -306,7 +304,8 @@ function updateProgressReport(live: P.TicketRecord, run: Readonly<P.ExternalAgen
 
 function settleTerminalRun(
   live: P.TicketRecord, run: Readonly<P.ExternalAgentRun>, runEpoch: number,
-  fallbackNatural: P.WorkerReportRecord | undefined, backfilledReady: P.WorkerReportRecord | undefined,
+  adaptedCandidate: ReturnType<typeof prepareCompletedReports>["adaptedCandidate"],
+  backfilledReady: P.WorkerReportRecord | undefined,
   redact: (v: string) => string, now: number, isRemote = false,
 ): boolean {
   if (isRemote && run.state === "waiting" && run.error) {
@@ -339,7 +338,11 @@ function settleTerminalRun(
           ? compact({ ...preserved, deliverable: backfilledReady.deliverable, overflowAsset: backfilledReady.overflowAsset }) : preserved,
       );
     } else {
-      live.latestReport = withVio(fallbackNatural ?? naturalReadyReport(run, redact, now));
+      const cand = adaptedCandidate ?? adaptExternalCandidateReport(run, redact, now);
+      live.latestReport = withVio(cand.report);
+      if (cand.kind === "unverified_blocked") {
+        live.waiting = { reason: "user", since: now, detail: cand.waitingDetail };
+      }
     }
   } else if (run.state === "uncertain" && run.sessionId && hasNonResumableWorker(live)) {
     const detail = "客户端不支持恢复原会话。请先核查已有结果，再决定是否另行派单。";
@@ -670,7 +673,7 @@ export async function pollExternalWorkerRun(
     const origin = (run.permissions.length || run.clarifications?.length) && activeT.originConversationId
       ? await rt.conversation(activeT.originConversationId as never, ctx) : undefined;
     if (run.state === "completed") activeT = await readActiveRun(rt, ctx, deps, t);
-    const { fallbackNaturalReport, backfilledExplicitReady } = prepareCompletedReports(activeT, input.runEpoch, run, deps.uploads, redact, rt.now());
+    const { adaptedCandidate, backfilledExplicitReady } = prepareCompletedReports(activeT, input.runEpoch, run, deps.uploads, redact, rt.now());
     const acpPermRelays: Array<{ ticketId: string; runEpoch: number; permissionId: string; conversationId: number; relay?: AcpMainBrainRelayDispatch }> = [];
     let escalatedInlineForPerm = false;
     await commitLive(rt, ctx, t, async (live, tx) => {
@@ -713,7 +716,7 @@ export async function pollExternalWorkerRun(
         }
       }
       updateProgressReport(live, run, input.runEpoch, redact, rt.now());
-      return settleTerminalRun(live, run, input.runEpoch, fallbackNaturalReport, backfilledExplicitReady, redact, rt.now(), remote)
+      return settleTerminalRun(live, run, input.runEpoch, adaptedCandidate, backfilledExplicitReady, redact, rt.now(), remote)
         ? runPhase({ phase: "deliver_report" }) : sleepPhase(rt.now() + 750, { phase: "external_wait" });
     });
     if (run.clarifications?.length || ext.pendingClarifications?.length) {

@@ -22,6 +22,7 @@ import { applyQuotaPauseInTx, cloneDurable, discardStagedMetadataInTx, isTicketC
 import * as TD from "./ticket-dispatch.js";
 import { classifyQuotaPauseFromUnanswered, isQuotaPauseCheckpoint } from "./ticket-quota-pause.js";
 import type { KuloUploadStore } from "./uploads.js";
+import { buildUnverifiedExitReport, evaluateWorkVerification } from "./work-verification.js";
 import { checkScheduledMemberInTx, ScheduledMemberChanged } from "./workspace-schedule.js";
 
 export type WorkerTicketTaskInput = { ticketId: string; runEpoch: number; promptOverride: string | null; attachmentIds?: string[] };
@@ -178,7 +179,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
     }
   };
 
-  return defineTask<WorkerTicketTaskInput, WorkerTicketTaskState, null>({
+  const workerTask = defineTask<WorkerTicketTaskInput, WorkerTicketTaskState, null>({
     name: "kulo.worker_ticket", version: 1, initial: () => ({ phase: "acquire_slot" }),
     phases: {
       acquire_slot: async (task, rt, ctx) => {
@@ -330,7 +331,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         let settledRun = false, finishingRelay = false;
         let waitingReason: P.TicketWait["reason"] | undefined;
         let relay: WorkerReportDelivery | undefined;
-        const willReady = !pending.waiting && !cp.unansweredReason && (!pending.latestReport || pending.latestReport.state === "ready" || pending.latestReport.state === "progress");
+        const willReady = !pending.waiting && !cp.unansweredReason && pending.latestReport?.state === "ready";
         const stg = stagedInfoOf(pending);
         if (
           stg.kind === "builtin" && stg.active && !isTicketClosed(pending) && deps.inspectBuiltInStagedDiff
@@ -430,6 +431,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             return COMPLETED;
           }
 
+          let unverifiedWaitingDetail: string | undefined;
           let finalReport: P.WorkerReportRecord;
           if (hasSettled) finalReport = latest!;
           else if (cp.unansweredReason) {
@@ -438,15 +440,18 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
               ? (deps.redact?.(desc.rawDetail ?? cp.unansweredReason) ?? "").replace(/\s+/g, " ").trim().slice(0, 300) : "";
             finalReport = { state: "failed", summary: desc.isUserAbort ? "任务已手动停止。" : `${desc.title}：${opaque || desc.hint}`, at: now };
           } else {
-            finalReport = { state: "ready", summary: cp.fallbackSummary?.slice(0, 1200) || "后台任务已执行完毕。", at: now };
+            const unverified = buildUnverifiedExitReport(latest, cp.fallbackSummary, now);
+            finalReport = unverified.report;
+            unverifiedWaitingDetail = unverified.waitingDetail;
           }
           const pendArts = [...new Map([...(st.workerArtifacts?.[t.id] ?? []), ...(finalReport.attachments ?? [])].map((a) => [a.id, a])).values()];
           if (pendArts.length) finalReport = { ...finalReport, attachments: pendArts };
           const delivFail = st.fileDeliveryFailures?.[t.id];
-          if (finalReport.state === "ready" && delivFail?.runEpoch === t.runEpoch && Object.keys(delivFail.errors).length) {
+          const hasFileDeliveryFail = Boolean(delivFail?.runEpoch === t.runEpoch && Object.keys(delivFail.errors).length);
+          if (finalReport.state === "ready" && hasFileDeliveryFail) {
             finalReport = {
               ...finalReport, state: "failed", summary: "产物未能全部提交给主 Agent 审核。",
-              deliverable: [finalReport.deliverable, ...Object.values(delivFail.errors)].filter(Boolean).join("\n"),
+              deliverable: [finalReport.deliverable, ...Object.values(delivFail!.errors)].filter(Boolean).join("\n"),
             };
           }
           if (diffError && finalReport.state === "ready") {
@@ -461,18 +466,33 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           if (extZeroDiscarded && finalReport.state === "ready" && t.externalExecution?.workspaceMode === "staged" && !t.externalExecution.stagedAppliedAt) {
             delete t.externalExecution.stagedCwd;
           }
-          S.transitionTicketStatus(t, finalReport.state === "blocked" ? "waiting" : finalReport.state === "progress" ? "ready" : finalReport.state, now);
+          S.transitionTicketStatus(t, finalReport.state === "blocked" ? "waiting" : finalReport.state === "failed" ? "failed" : "ready", now);
           if (finalReport.state !== "blocked") settlePendingSubagentsInTx(st, t.id, now);
           if (finalReport.state === "blocked") {
-            t.waiting = t.waiting?.reason === "user"
-              ? { ...t.waiting, detail: t.waiting.detail ?? finalReport.question ?? finalReport.summary }
-              : { reason: "coordinator", since: now, detail: finalReport.question ?? finalReport.summary };
+            t.waiting = unverifiedWaitingDetail
+              ? { reason: "user", since: now, detail: unverifiedWaitingDetail }
+              : t.waiting?.reason === "user"
+                ? { ...t.waiting, detail: t.waiting.detail ?? finalReport.question ?? finalReport.summary }
+                : { reason: "coordinator", since: now, detail: finalReport.question ?? finalReport.summary };
             waitingReason = t.waiting.reason;
           } else {
             t.waiting = undefined;
           }
           S.releaseSlot(st, t.id, { releaseWrite: !S.hasPendingWorkspaceApply(t) });
           const ownerKey = await resolveWorkerRelayOrigin(tx, pending);
+          const isEvidenceReadable = typeof deps.uploads?.getUpload === "function"
+            ? (assetId: string) => Boolean(deps.uploads.getUpload(assetId))
+            : undefined;
+          t.verification = evaluateWorkVerification({
+            ticket: t,
+            report: finalReport,
+            authorizationCurrent: Boolean(ownerKey && t.originConversationId),
+            hasPendingWorkspaceApply: S.hasPendingWorkspaceApply(t),
+            fileDeliveryFailed: hasFileDeliveryFail,
+            diffError,
+            isEvidenceReadable,
+            now,
+          });
           if (ownerKey && t.originConversationId) {
             const mapped = st.conversationToTopic?.[String(t.originConversationId)];
             if (!t.originTopicId && mapped) t.originTopicId = mapped;
@@ -539,7 +559,14 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           return;
         }
         if (!relay && settledRun) deps.onInlineCandidateSettled?.(ticketId);
-        if (relay && await deliverWorkerRelay(rt, ctx, deps, taskId, pending, relay, searchEvidence, waitingReason) === "busy") {
+        const spawnNextInTx = (
+          tx: Parameters<TxFn>[0],
+          next: { ticketId: string; originConversationId: number; runEpoch: number; attachmentIds?: string[] },
+        ) => TD.spawnWorkerTaskInTx(
+          tx, workerTask, { id: next.ticketId, originConversationId: next.originConversationId },
+          { runEpoch: next.runEpoch, promptOverride: null, attachmentIds: next.attachmentIds },
+        );
+        if (relay && await deliverWorkerRelay(rt, ctx, deps, taskId, pending, relay, searchEvidence, waitingReason, spawnNextInTx) === "busy") {
           await commitVal(rt, ctx, sleepPhase(rt.now() + 500, cp));
           return;
         }
@@ -609,4 +636,5 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
 
     abort: (task, rt, ctx) => releaseAndAbort(rt, ctx, task.input.ticketId, task.input.runEpoch, task.id as number),
   });
+  return workerTask;
 }

@@ -174,7 +174,9 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         return clean(await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS, () => fail("main_brain_memory_secret", "禁止写入凭据明文。")));
       }
       case "kulo_dispatch": {
-        if (review) fail("rework_same_ticket", "请用 steer 在原任务内返工一次，仍有问题请交由用户决定。");
+        if (review || /^kulo:(?:external-permission|host-action-request|connection-request|wait-user|task-manual):/.test(turn.relayRequestId ?? "")) {
+          fail("rework_same_ticket", "验收或回调回合禁止模型自行新建派单；请用 steer 在原任务内返工一次，预授权后续阶段由 Hub 自动推进。");
+        }
         const a = argsObj(inv.args, [
           "goal", "target_device", "target_scope", "project_id", "member_id", "assignment_versions", "task_kind", "read_only",
           "workspace_mode", "inline_wait_ms",

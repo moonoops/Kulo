@@ -14,10 +14,17 @@ import * as S from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { workspaceAuthor, workspaceMember } from "./workspace-context.js";
 import { KuloSettingsDoc } from "./settings.js";
-import { collectAssignmentResults } from "./workspace-workflow.js";
+import {
+  collectAssignmentResults,
+  prepareSequentialAssignmentAdvanceInTx,
+  type PreparedSequentialAdvanceOutcome,
+  type SequentialAdvanceHost,
+} from "./workspace-workflow.js";
 import { publishMemberUpdate } from "./workspace-delivery.js";
 import { workerFollowUpBlock } from "./ticket-handoff.js";
+import { bindDispatchedAttachments } from "./ticket-dispatch.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
+import { isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
 
 export interface WorkerReportDelivery {
   key: string; title: string; role: string; boardId?: string; reviewTicketId?: string; originConvId: number;
@@ -29,6 +36,7 @@ export async function deliverWorkerRelay(
   rt: TaskRuntime<WorkerTicketTaskInput, WorkerTicketTaskState, null, object>, ctx: Context, deps: WorkerTicketTaskDependencies,
   taskId: number, pending: Readonly<P.TicketRecord>, relay: WorkerReportDelivery,
   { evidence, availableSources }: ReturnType<typeof ES.collectSearchEvidence>, waitingReason?: P.TicketWait["reason"],
+  spawnNextWorkerTaskInTx?: SequentialAdvanceHost["spawnNextWorkerTaskInTx"],
 ) {
   const { id: ticketId, runEpoch } = pending;
   const { key, title, role, boardId, reviewTicketId, originConvId, report, stagedDiff, uncertainReason, hasNativeSession } = relay;
@@ -40,6 +48,7 @@ export async function deliverWorkerRelay(
   let busy = false;
   let notifyInline = false, submittedToChat = false;
   let committed: P.TicketRecord | undefined;
+  let advancedTicket: P.TicketRecord | undefined;
   let acpRelay: AcpMainBrainRelayDispatch | undefined;
   await rt.commit(async (tx) => {
     const st = await tx.doc(S.KuloStateDoc), cur = st.tickets[ticketId];
@@ -62,8 +71,10 @@ export async function deliverWorkerRelay(
       return;
     }
     const paused = st.pausedChats?.[String(originConvId)];
-    if (paused?.some((draft) => draft.requestId === requestId) || await tx.submissionByRequest(targetConv.id, requestId)) {
-      receipt.state = "submitted";
+    const alreadySubmitted = Boolean(await tx.submissionByRequest(targetConv.id, requestId));
+    if (alreadySubmitted || paused?.some((draft) => draft.requestId === requestId)) {
+      receipt.state = alreadySubmitted ? "submitted" : "pending";
+      delete cur.finalRelayPending;
       if (cur.deliveryClaim === "inline_waiting") { cur.deliveryClaim = "escalated"; notifyInline = true; }
       return undefined;
     }
@@ -85,7 +96,13 @@ export async function deliverWorkerRelay(
     if (batch.busy) { busy = true; return; }
     const handover = cur.memberExecution ? await deps.prepareMemberRelay?.(tx, cur) : undefined;
     if (handover === "busy") { busy = true; return; }
-    if (handover === "withheld") { receipt.state = "withheld"; return; }
+    if (handover === "withheld") { receipt.state = "withheld"; delete cur.finalRelayPending; return; }
+    let preparedAdvance: PreparedSequentialAdvanceOutcome = { kind: "none" };
+    if (!paused && report.state === "ready" && spawnNextWorkerTaskInTx) {
+      preparedAdvance = await prepareSequentialAssignmentAdvanceInTx(tx, st, cur, key, {
+        envManager: deps.envManager, redact: deps.redact, spawnNextWorkerTaskInTx,
+      }, rt.now());
+    }
     const eventTools = [...new Set([
       ...ES.resolveRelayEventTools(stagedDiff, boardId, report),
       ...batch.others.flatMap(t => ES.resolveRelayEventTools(t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff, t.boardId, t.latestReport!)),
@@ -122,10 +139,11 @@ export async function deliverWorkerRelay(
       }));
     });
     const pendingAssets = [...new Set([cur, ...batch.others].flatMap(t => t.latestReport?.attachments?.map(a => a.id) ?? []))];
-    const next = batch.outstanding?.length && report.state === "ready"
-      ? "Continue the same user request. Remaining member IDs in order: " + JSON.stringify(batch.outstanding) +
-        ". Check the preceding result and dispatch the next requested step if supported. Give one final answer after the work, or explain the blocker."
-      : peers.length ? "Review these results together. Reply once, distinguishing completed, pending approval and blocked work." : "";
+    const next = preparedAdvance.kind === "ready"
+      ? `Hub verified this stage and automatically queued the next authorized stage (${preparedAdvance.ticketId}: ${preparedAdvance.memberName}). Do NOT call kulo_dispatch; await the next [KULO_WORKER_RELAY] before giving the final answer.`
+      : preparedAdvance.kind === "blocked"
+        ? `Next authorized stage could not be automatically started by Hub (${preparedAdvance.reason}). Do NOT call kulo_dispatch; explain the blocker clearly to the user.`
+        : peers.length ? "Review these results together. Reply once, distinguishing completed, pending approval and blocked work." : "";
     const reporter = cur.memberExecution && workspaceMember(st, cur.memberExecution.authorId, (await tx.doc(KuloSettingsDoc)).presentation.agentName);
     const submitted = await submitAutomaticChatInputWithMeta(tx, targetConv, {
       type: "input", content: [relayText, ...peers, reviewInstruction, next].filter(Boolean).join("\n"), whenBusy: "followUp", requestId,
@@ -142,18 +160,29 @@ export async function deliverWorkerRelay(
     }, rt.now());
     if (submitted.submissionId !== undefined) await handover?.();
     acpRelay = submitted.acpRelay;
-    submittedToChat = submitted.submissionId !== undefined || Boolean(paused?.some((draft) => draft.requestId === requestId));
-    receipt.state = submittedToChat ? "submitted" : "withheld";
+    submittedToChat = submitted.submissionId !== undefined;
+    const queuedInPaused = !submittedToChat && Boolean(st.pausedChats?.[String(originConvId)]?.some((draft) => draft.requestId === requestId));
+    receipt.state = submittedToChat ? "submitted" : queuedInPaused ? "pending" : "withheld";
+    delete cur.finalRelayPending;
     if (submittedToChat) {
       if (batch.others.length) {
         receipt.combined = batch.others.map(t => ({ ticketId: t.id, key: t.finalRelay!.key }));
-        for (const t of batch.others) t.finalRelay!.state = "submitted";
+        for (const t of batch.others) {
+          t.finalRelay!.state = "submitted";
+          delete t.finalRelayPending;
+        }
+      }
+      if (preparedAdvance.kind === "ready") {
+        advancedTicket = await preparedAdvance.commitInTx();
       }
       committed = cloneDurable(cur);
     }
     return undefined;
   }, ctx);
   if (busy) return "busy" as const;
+  if (advancedTicket && typeof deps.uploads?.bindAttachments === "function") {
+    try { bindDispatchedAttachments(deps.uploads, advancedTicket); } catch { /* validated upstream */ }
+  }
   // Publish the claim and its receipt together. The push consumer must never see an unclaimed result.
   deps.onTicketsChanged?.();
   if (notifyInline) deps.onInlineCandidateSettled?.(ticketId);
@@ -174,7 +203,7 @@ export async function deliverWorkerRelay(
       await Promise.resolve(deps.onAcpMainBrainRelay(acpRelay, ctx)).catch(warn("wake"));
     }
     if (deps.onTicketRelayCommitted && await current()) await deps.onTicketRelayCommitted(ticketId, key, ctx);
-    if (committed.externalExecution && !committed.memberExecution) {
+    if (committed.externalExecution && !committed.memberExecution && isVerificationAcceptedForCurrentTicket(committed)) {
       if (report.state === "ready" && report.proposedFacts?.length && deps.commitProposedFacts && await current()) {
         await deps.commitProposedFacts(committed, report.proposedFacts, ctx).catch(warn("facts"));
       }
