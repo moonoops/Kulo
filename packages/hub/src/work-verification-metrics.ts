@@ -25,7 +25,7 @@ const PASS_RATE_LABEL_RE =
 const CONTEXT_SUCCESS_RATE_RE =
   /(?<!未|不|非|没|零|不是|并非|不含)成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)success[ \t]+(?:rates?|ratios?)\b/iu;
 const TARGET_RATE_QUALIFIER_RE =
-  /(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \t]*)(?:目标|预期|期望|要求|标准)(?![ \t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|失败|未达|未通过|不通过|未满足))|计划|阈值|上限|下限|最低|不低于|至少|\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \t]+short[ \t]+of|not[ \t]+meet(?:ing)?|failed[ \t]+to[ \t]+meet|as)[ \t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \t]+(?:not[ \t]+met|missed|failed|mismatch))\b)/iu;
+  /(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \t]*)(?:目标|预期|期望|要求|标准)(?![ \t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|(?:失败|未通过|不通过)(?!(?:率|比|占比|比例))))|计划|阈值|上限|下限|最低|不低于|至少|\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \t]+short[ \t]+of|not[ \t]+meet(?:ing)?|failed[ \t]+to[ \t]+meet|as)[ \t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \t]+(?:not[ \t]+met|missed|failed|mismatch))\b)/iu;
 const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|\bactual(?:ly)?\b|\bmeasured\b)/iu;
 const OTHER_METRIC_RATE_NOUN_RE =
   /(?:率|比|占比|比例)|\b(?:rates?|ratios?|coverage|utilization|percentile)\b/iu;
@@ -38,8 +38,17 @@ const PRE_MARKER_RE =
 const POST_MARKER_RE =
   /(?:(?:修复|修改|优化|变更|调整|重构|升级|整改|改)后|现(?:在|已|为)|当前|\bafter(?:\s+(?:the\s+)?(?:fix|change|patch|update))?\b|\bnow\b)/iu;
 const RATE_VALUE_TOKEN_RE =
-  /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零(?![ \t]*%)|为[ \t]*0(?![0-9.A-Za-z_%]))/giu;
-const CLAUSE_SPLIT_BEFORE_RE = /(?:[，,\r\n]|->|→|=>|但(?:是)?|不过|然而|却|\b(?:but|however|yet)\b)/giu;
+  /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零(?![ \t]*%)|为[ \t]*0(?![0-9.A-Za-z_]|[ \t]*%))/giu;
+const CLAUSE_SPLIT_BEFORE_RE =
+  /(?:[，,\r\n]|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
+const CLOSED_PAREN_RE = /[（(\[【]([^()（）\[\]【】]*)[)）\]】]/gu;
+const INDEPENDENT_PAREN_INNER_RE = /(?:[:：=><≥≤]|\d|%|归零|为零|非|不是|并非|不含)/u;
+
+function stripIndependentClosedParens(text: string): string {
+  return text.replace(CLOSED_PAREN_RE, (full, inner: string) =>
+    INDEPENDENT_PAREN_INNER_RE.test(inner) ? " " : full,
+  );
+}
 
 const RATE_SCOPE_PATTERNS: ReadonlyArray<[string, RegExp]> = [
   ["unit", /(?:单元测试|单测|\bunit[ \t]+tests?\b)/iu],
@@ -105,7 +114,7 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
       const clauseStart = prevExitEnd + clauseOffset;
       const localPrefix = seg.slice(clauseStart, start);
       prevExitEnd = end;
-      const roleText = localPrefix.replace(/[（(\[【][^()（）\[\]【】]*[)）\]】]/gu, " ");
+      const roleText = stripIndependentClosedParens(localPrefix);
       const actualPos = lastRegexEnd(ACTUAL_RATE_MARKER_RE, roleText);
       const targetPos = lastRegexEnd(TARGET_RATE_QUALIFIER_RE, roleText);
       const isTarget = targetPos >= 0 && actualPos <= targetPos;
@@ -190,11 +199,13 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       if (ASSERTION_CONTEXT_BREAK_RE.test(between)) lastPolarity = undefined;
       const localPrefix = seg.slice(clauseStart, valStart);
       const tailSlice = seg.slice(valEnd, valEnd + 24);
-      const tailStop = tailSlice.search(/[，,\r\n。！？!?；;()（）]/u);
-      const localSuffix = tailStop >= 0 ? tailSlice.slice(0, tailStop) : tailSlice;
+      const tailStop = tailSlice.search(/[，,\r\n。！？!?；;()（）]|(?:^|[ \t]+)(?:且|并|并且|同时|以及|但(?:是)?|\band\b|\bwhile\b|\bbut\b)/iu);
+      const rawLocalSuffix = tailStop >= 0 ? tailSlice.slice(0, tailStop) : tailSlice;
+      const localSuffix = /(?:[ \t]*(?:[:：=]|为|是)[ \t]*\d|[ \t]+\d)/u.test(rawLocalSuffix) ? "" : rawLocalSuffix;
       prevTokenEnd = valEnd;
 
-      const outerPrefix = localPrefix.replace(/[（(\[【][^()（）\[\]【】]*[)）\]】]/gu, " ");
+      const outerPrefix = stripIndependentClosedParens(localPrefix);
+      const noClosedParens = localPrefix.replace(CLOSED_PAREN_RE, " ");
       const detectLabel = (s: string, allowGenericSuccess: boolean): "fail" | "pass" | undefined => {
         if (RATE_LABEL_RE.test(s)) return "fail";
         if (PASS_RATE_LABEL_RE.test(s)) return "pass";
@@ -206,10 +217,9 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       const labelOuter = parenSplit ? parenSplit.before : outerPrefix;
       const outerPol = detectLabel(labelOuter, allowGenSuccess);
       const insidePol = parenSplit ? detectLabel(parenSplit.inside, allowGenSuccess) : undefined;
-      const hasNonTargetOuterLabel = outerPol !== undefined && !TARGET_RATE_QUALIFIER_RE.test(labelOuter);
-      const prefixPol = hasNonTargetOuterLabel
-        ? outerPol
-        : (insidePol ?? outerPol ?? detectLabel(localPrefix, allowGenSuccess));
+      const prefixPol = parenSplit !== undefined
+        ? (insidePol ?? outerPol ?? detectLabel(localPrefix, allowGenSuccess))
+        : (outerPol ?? detectLabel(localPrefix, allowGenSuccess));
       const suffixPol = prefixPol === undefined && !isZeroWord ? detectLabel(localSuffix, false) : undefined;
       const explicitPolarity = prefixPol ?? suffixPol;
 
@@ -227,7 +237,9 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       if (!polarity) continue;
       if (explicitPolarity) lastPolarity = explicitPolarity;
 
-      const roleText = outerPol !== undefined ? labelOuter : insidePol !== undefined ? outerPrefix : localPrefix;
+      const hasOuterActualWithoutTarget =
+        parenSplit === undefined && ACTUAL_RATE_MARKER_RE.test(noClosedParens) && !TARGET_RATE_QUALIFIER_RE.test(noClosedParens);
+      const roleText = hasOuterActualWithoutTarget ? noClosedParens : outerPrefix;
       const cmpOp = /(>=|≥|>|不低于|至少)[ \t]*$/u.exec(localPrefix)?.[1];
       const actualPos = lastRegexEnd(ACTUAL_RATE_MARKER_RE, roleText);
       const targetPos = lastRegexEnd(TARGET_RATE_QUALIFIER_RE, roleText);
@@ -634,6 +646,9 @@ const ANY_ORD_ITEM_SRC =
  * Business-modifier noun filtering applies strictly to the ambiguous term `首单`, never blocking explicit task
  * ordinals like `第一项任务验收数据均有误`.
  */
+const DISTRIBUTIVE_PLURAL_PRED_RE =
+  /^[^，,。；;\n]{0,10}?(?:(?<!平|人|日|月|年)均(?!匀|值|摊|分|衡|价|线)[ \t]*(?:已|未|不|没|有|无|为|是|存在|出现|通过|失败|报错|完成|交付)|(?<!手|成|首|全|大)都(?!市|会)[ \t]*(?:已|未|不|没|有|无|为|是|存在|出现|通过|失败|报错|完成|交付))/u;
+
 export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean {
   const ord = wrapExact(`(?:${ordRe.source})`, ORD_BARE_LEFT_GUARD, ORD_BARE_RIGHT_GUARD);
   const chain = `(?:[ \\t]*${COORD_CONJ_SRC}[ \\t]*${ANY_ORD_ITEM_SRC}){0,3}`;
@@ -646,7 +661,7 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
     const ordR = m.groups?.ordR?.trim();
     if (ordR && FIRST_ORDER_ONLY_RE.test(ordR)) {
       const after = text.slice(m.index + m[0].length);
-      if (FIRST_ORDER_BUSINESS_MODIFIER_HEAD_RE.test(after) && !/^[^，,。；;\n]{0,10}?(?:均|都)/u.test(after)) {
+      if (FIRST_ORDER_BUSINESS_MODIFIER_HEAD_RE.test(after) && !DISTRIBUTIVE_PLURAL_PRED_RE.test(after)) {
         continue;
       }
     }
