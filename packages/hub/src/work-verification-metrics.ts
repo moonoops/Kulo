@@ -4,10 +4,10 @@
  */
 
 const PURE_NEGATED_FAILURE_RE =
-  /\b(?:no|without)\s+(?:any\s+)?(?:(?:test|build|check|known|blocking)\s+)?(?:failures?|failed\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\b|\b(?:failure|fail|error)[ \t]+(?:rates?|ratios?)[ \t]*[:=]?[ \t]*(?<![0-9.])0(?:\.0+)?[ \t]*%|(?:无|零|没有|没|未发现|未见|不存在|不含)[ \t]*(?:任何)?[ \t]*(?:测试|单测|用例|断言|检查|构建|遗留|明显|其他)?[ \t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)|(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)[ \t]*[:：=]?[ \t]*(?<![0-9.])0(?:\.0+)?[ \t]*%/giu;
+  /\b(?:no|without)\s+(?:any\s+)?(?:(?:test|build|check|known|blocking)\s+)?(?:failures?|failed\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\b|\b(?<!non[- ]?|not[ \t]+)(?:failure|fail|error)[ \t]+(?:rates?|ratios?)[ \t]*[:=]?[ \t]*(?<![0-9.])0(?:\.0+)?[ \t]*%|(?:无|零|没有|没|未发现|未见|不存在|不含)[ \t]*(?:任何)?[ \t]*(?:测试|单测|用例|断言|检查|构建|遗留|明显|其他)?[ \t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)|(?<!非|不是|并非)(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)[ \t]*[:：=]?[ \t]*(?<![0-9.])0(?:\.0+)?[ \t]*%/giu;
 
 const RATE_LABEL_SRC =
-  "(?:(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)|\\b(?:failure|fail|error)[ \\t]+(?:rates?|ratios?)\\b)";
+  "(?<!非|不是|并非)(?:(?:失败|未通过|不通过|错误|报错|异常)(?:率|比|占比|比例)|\\b(?<!non[- ]?|not[ \\t]+)(?:failure|fail|error)[ \\t]+(?:rates?|ratios?)\\b)";
 const RATE_LABEL_RE = new RegExp(RATE_LABEL_SRC, "iu");
 const PASS_RATE_LABEL_RE =
   /(?<!未|不|非|没|零)(?:通过|成功)(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)(?:pass(?:ing)?|success)[ \t]+(?:rates?|ratios?)\b/iu;
@@ -33,8 +33,9 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       ? rest[rest.length - 1]
       : {}) as { postPart?: string; postNum?: string; postZero?: string };
     const postPart = groups.postPart ?? "";
-    const isExplicitFailureLabel = RATE_LABEL_RE.test(postPart);
-    const isExplicitPassLabel = !isExplicitFailureLabel && PASS_RATE_LABEL_RE.test(postPart);
+    const mainPostLabel = postPart.replace(/[（(\[【][^()（）\[\]【】]*[)）\]】]/gu, " ");
+    const isExplicitFailureLabel = RATE_LABEL_RE.test(mainPostLabel);
+    const isExplicitPassLabel = !isExplicitFailureLabel && PASS_RATE_LABEL_RE.test(mainPostLabel);
     if (groups.postZero) {
       if (isExplicitPassLabel) { hasPositiveFailureRate = true; return full; }
       return " zero_err_ok ";
@@ -66,7 +67,7 @@ const ZH_TEST_SUBJECT_RE = /(?:测试|单测|用例|断言|检查)/u;
 const ZH_OBJ_ACTION_ERR_RE =
   /(?<!意外|非预期|未预期|未按预期|超预期|误|错误(?:地)?)(?:(?:校验|验证|检查|覆盖|测试|模拟)(?:了)?(?:预期)?|(?:捕获|拦截)(?:了)?(?:预期|期望)(?:的)?|(?:按预期|符合预期|如期|正常|成功|正确)[ \t]*(?:捕获|拦截|抛出|触发|返回|校验|验证)(?:了)?)[ \t]*(?:报错|错误|异常)/u;
 const ZH_RUNTIME_CONSEQUENCE_RE =
-  /^[ \t，,、]*(?:并|且|进而|从而|随后|最终|结果|后)?[ \t]*(?:导致|引起|造成|致使|中断|崩溃|挂起|退出|失败|未通过|不通过)/u;
+  /^(?:[ \t]*(?:后[ \t]*)?(?:导致|引起|造成|致使|中断|崩溃|挂起|退出)|[ \t]*[，,、][ \t]*(?:并|且|进而|从而|随后|最终|结果)?[ \t]*(?:导致|引起|造成|致使))/u;
 const ZH_ERR_COMPOUND_SUFFIX_SRC =
   "率|比|占比|比例|概率|码|代码|信息|消息|提示|文案|日志|栈|堆栈|类型|种类|分支|路径|处理|恢复|兜底|边界|场景|重试|回退|注入|捕获|拦截|对象|类|枚举|字段|参数|响应|状态码|页|弹窗";
 
@@ -77,15 +78,16 @@ const METRIC_HEADER_KEY_RE =
 const ID_OR_INDEX_PREFIX_RE =
   /(?:(?:^|[\s,，；;])(?:(?:test|case|spec|run|job|task|step|worker|shard)[ \t]+)?(?:id|idx|index|no\.?|num|number|code|line|step|stage|shard|worker|pid|编号|序号|索引|行号|步骤|分片|工单号|单号)(?:[ \t]*[:：=#][ \t]*|[ \t]+)|#[ \t]*)$/iu;
 const ASSERTION_MISMATCH_TAIL_RE =
-  /^[ \t]*[:：][ \t]*(?:(?<a>\d+(?:\.\d+)?)[ \t]*(?<op>!==?|<=|>=|<|>)[ \t]*(?<b>\d+(?:\.\d+)?)|expected[ \t]*[:=]?[ \t]*(?<exp>[^,\s;]+)[ \t]*,?[ \t]*(?:but[ \t]+)?(?:actual|got|received)[ \t]*[:=]?[ \t]*(?<act>[^,\s;]+)|(?<hardErr>assertionerror\b|mismatch\b))/iu;
+  /^[ \t]*[:：][ \t]*(?:(?<a>\d+(?:\.\d+)?)[ \t]*(?<op>!==?|≠|<=|>=|<|>)[ \t]*(?<b>\d+(?:\.\d+)?)|expected[ \t]*[:=]?[ \t]*(?<exp>[^,\s;]+)[ \t]*,?[ \t]*(?:but[ \t]+)?(?:actual|got|received)[ \t]*[:=]?[ \t]*(?<act>[^,\s;]+)|(?:预期|期望)(?:值|结果)?[ \t]*[:：=]?[ \t]*(?<zhExp>[^，,;\s。；]+)[ \t]*[，,;]?[ \t]*(?:但|而|却)?[ \t]*(?:实际|实测|得到|返回)(?:值|结果|为)?[ \t]*[:：=]?[ \t]*(?<zhAct>[^，,;\s。；]+)|(?<hardErr>assertionerror\b|mismatch\b))/iu;
+const PLAIN_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/;
 
 function hasAssertionMismatchTail(tail: string): boolean {
   const m = ASSERTION_MISMATCH_TAIL_RE.exec(tail);
   if (!m?.groups) return false;
-  const { a, op, b, exp, act, hardErr } = m.groups;
+  const { a, op, b, exp, act, zhExp, zhAct, hardErr } = m.groups;
   if (hardErr) return true;
   if (op) {
-    if (op.startsWith("!")) return true;
+    if (op.startsWith("!") || op === "≠") return true;
     const na = Number(a), nb = Number(b);
     if (Number.isFinite(na) && Number.isFinite(nb)) {
       if (op === "<") return na < nb;
@@ -95,7 +97,11 @@ function hasAssertionMismatchTail(tail: string): boolean {
     }
     return true;
   }
-  return exp !== undefined && act !== undefined && exp.toLowerCase() !== act.toLowerCase();
+  const lhs = (exp ?? zhExp)?.replace(/[。；;，,.!?！？]+$/u, "");
+  const rhs = (act ?? zhAct)?.replace(/[。；;，,.!?！？]+$/u, "");
+  if (lhs === undefined || rhs === undefined) return false;
+  if (PLAIN_NUMBER_RE.test(lhs) && PLAIN_NUMBER_RE.test(rhs)) return Number(lhs) !== Number(rhs);
+  return lhs !== rhs;
 }
 const TRAILING_KV_VALUE_RE = /^[ \t]*[:：=][ \t]*(?<val>\d+)(?![ \t]*(?:%|!==?|===?|<=|>=|<|>))/;
 const TRAILING_BARE_NUM_RE = /^[ \t]+\d+(?!\d)(?![ \t]*(?:%|!==?|===?|<=|>=|<|>))/;
@@ -365,8 +371,12 @@ const ANY_ORD_ITEM_SRC =
 export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean {
   const ord = wrapExact(`(?:${ordRe.source})`, ORD_BARE_LEFT_GUARD, ORD_BARE_RIGHT_GUARD);
   const chain = `(?:[ \\t]*${COORD_CONJ_SRC}[ \\t]*${ANY_ORD_ITEM_SRC}){0,3}`;
-  return new RegExp(
+  const re = new RegExp(
     `(?:${ord}${chain}[ \\t]*${COORD_CONJ_SRC}[ \\t]*${TICKET_REF_SRC}|${TICKET_REF_SRC}${chain}[ \\t]*${COORD_CONJ_SRC}[ \\t]*${ord})`,
     "iu",
-  ).test(text);
+  );
+  const m = re.exec(text);
+  if (!m) return false;
+  const after = text.slice(m.index + m[0].length);
+  return !/^[^，,。；;\n]{0,12}?(?:系统|接口|服务|模块)[^，,。；;\n]{0,8}?(?:联调|对接)/u.test(after);
 }
