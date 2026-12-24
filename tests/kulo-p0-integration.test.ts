@@ -13,6 +13,9 @@ import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc, proactiveDeliveryKey 
 import { workerRelayKey, workerRelayOwnerKey } from "../packages/hub/src/scheduler-relay.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { ensureDefaultRootTopic, KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
+import { captureDelegation } from "../packages/hub/src/ticket-delegation.js";
+import { ticketHandoff } from "../packages/hub/src/ticket-handoff.js";
+import { evaluateWorkVerification, readTicketDeliveryReceipt } from "../packages/hub/src/work-verification.js";
 import {
   buildBoundPendingAction, computePendingActionPayloadHash as toolsComputePayloadHash,
 } from "../packages/hub/src/tools-assistant.js";
@@ -240,37 +243,144 @@ describe("P0 cross-slice integration seams (P0-A ↔ P0-B ↔ P0-C)", () => {
     await waitFor(() => !hub._rt.mainBrain.runner.isBusy(rootCid), 5_000);
   }, 20_000);
 
-  it("3. triggers reconcilePendingDeliveries automatically through hub.assistantCoordinator.start() boot hook and stays idempotent", async () => {
+  it("3. reconciles active rule deliveries idempotently on hub.assistantCoordinator.start() and revokes deleted rules without leaking notifications or stuck receipts", async () => {
     const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => textTurn("ok") });
     const notifications: MainSessionNotificationEvent[] = [];
     hub.subscribe({ onNotification: (ev) => notifications.push(ev) });
 
-    const now = Date.now(), wakeId = "wake-boot-reconcile-1", rootCid = Number(hub.rootConversation.id);
+    const now = Date.now();
+    const wakeActive = "wake-boot-reconcile-1";
+    const wakeRevoked = "wake-boot-revoked-1";
+    const rootCid = Number(hub.rootConversation.id);
     await hub.harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
       asst.lark = { enabled: true, selectedProfiles: ["work"] };
+      asst.watchRules = [{
+        id: "rule-boot-1",
+        label: "合同提醒",
+        mode: "persistent",
+        status: "active",
+        apps: ["lark:work"],
+        targetTopicId: "root",
+        createdAt: now - 10_000,
+        updatedAt: now - 10_000,
+      }];
       ensureDefaultRootTopic(await tx.doc(KuloStateDoc));
       expect(await admitEventReceipts(tx, ["rcpt-boot-1"], now, {
-        wakeId, target: "root", generation: 1, ruleIds: ["rule-boot-1"],
+        wakeId: wakeActive, target: "root", generation: 1, ruleIds: ["rule-boot-1"],
       })).toBe(true);
       await admitProactiveDeliveryInTx(tx, {
-        wakeId, target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        wakeId: wakeActive, target: "root", conversationId: rootCid, generation: 1, track: "requested",
         situationId: "sit_boot_rec", situationKey: "lark:work:sit_boot_rec", sourceApp: "lark:work", sourceLabel: "飞书",
         title: "启动恢复验证", summary: "Hub 重启后自动补发崩溃前未完成的必达提醒", ruleIds: ["rule-boot-1"],
-        receiptKeys: ["rcpt-boot-1"], requestId: `kulo:assistant-wake:${wakeId}`, createdAt: now, updatedAt: now,
+        receiptKeys: ["rcpt-boot-1"], requestId: `kulo:assistant-wake:${wakeActive}`, createdAt: now, updatedAt: now,
+      });
+
+      // Second pending delivery whose rule was deleted before restart -> MUST revoke cleanly, never notify!
+      expect(await admitEventReceipts(tx, ["rcpt-boot-revoked"], now, {
+        wakeId: wakeRevoked, target: "root", generation: 1, ruleIds: ["rule-boot-deleted"],
+      })).toBe(true);
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: wakeRevoked, target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_boot_revoked", situationKey: "lark:work:sit_boot_revoked", sourceApp: "lark:work", sourceLabel: "飞书",
+        title: "已删规则越权补发拦截", summary: "规则已删除，启动恢复绝不应补发", ruleIds: ["rule-boot-deleted"],
+        receiptKeys: ["rcpt-boot-revoked"], requestId: `kulo:assistant-wake:${wakeRevoked}`, createdAt: now, updatedAt: now,
       });
     }, BG);
 
     await hub.assistantCoordinator.start(BG);
 
-    const rec = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records?.[proactiveDeliveryKey(wakeId, "root", 1)];
-    expect(rec).toMatchObject({ deliveryStatus: "published" });
+    const deliverySnap = await hub.harness.snapshot(ProactiveDeliveryDoc, BG);
+    const activeRec = deliverySnap?.records?.[proactiveDeliveryKey(wakeActive, "root", 1)];
+    expect(activeRec).toMatchObject({ deliveryStatus: "published" });
+    expect(Boolean(activeRec?.notificationPending)).toBe(false);
+    expect(activeRec?.notifiedAt).toBeTypeOf("number");
     expect((await hub.harness.snapshot(DeliveryReceiptDoc, "rcpt-boot-1", BG))?.phase).toBe("complete");
+
+    const revokedRec = deliverySnap?.records?.[proactiveDeliveryKey(wakeRevoked, "root", 1)];
+    expect(revokedRec).toMatchObject({
+      reviewOutcome: "cancelled",
+      deliveryStatus: "none",
+      outcomeReason: "compensation_revoked",
+    });
+    expect(Boolean(revokedRec?.notificationPending)).toBe(false);
+    expect((await hub.harness.snapshot(DeliveryReceiptDoc, "rcpt-boot-revoked", BG))?.phase).toBe("complete");
+
     expect(notifications).toHaveLength(1);
     expect(notifications[0]?.summary).toContain("启动恢复验证");
+    const cards = (await hub.getAssistantItemsSnapshot()).items;
+    expect(cards.some((c) => c.situationId === "sit_boot_revoked")).toBe(false);
 
     // Re-running startup hook MUST NOT duplicate notification
     await hub.assistantCoordinator.start(BG);
     expect(notifications).toHaveLength(1);
   });
+
+  it("4. settles real ACP Main Brain deliveryReceipt deterministically on non-deferred visible reply while keeping deferred review in reviewing", async () => {
+    const { hub } = await createHubFixture({ enableLocalEnv: true, respond: () => textTurn("ok") });
+    const client = mockChatClient("antigravity");
+    await hub.harness.commit(async (tx) => {
+      const cfg = await tx.doc(KuloSettingsDoc);
+      cfg.externalClients = { [client.id]: client };
+      cfg.model.mainBrain = { provider: "acp:antigravity", modelId: client.models[0]!.id, clientId: client.id, thinkingLevel: "medium" };
+    }, BG);
+    await hub.refreshLiveSettings();
+
+    const runs: MockExternalRunHelpers[] = [];
+    installMockExternalWorker(hub, { kind: "antigravity", onRun: (r) => { runs.push(r); } });
+
+    const rootCid = Number(hub.rootConversation.id);
+    const ticketId = "T-ACP-DELIVER-1";
+    const relayReqId = `kulo:relay:${ticketId}:1`;
+    const now = Date.now();
+    const acpRelay = await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      ensureDefaultRootTopic(st);
+      const ownerKey = await workerRelayOwnerKey(tx, rootCid);
+      const ticket = {
+        id: ticketId, commandId: "cmd-acp-del-1", title: "ACP 交付验收测试", goal: "核查代码并输出结论", scope: "只读",
+        role: "coder", status: "ready" as const, envId: "local", workspaceDir: ".", workerConversationId: rootCid + 101,
+        runEpoch: 1, createdAt: now, updatedAt: now,
+        originTopicId: "root", originConversationId: rootCid,
+        relayOwnerKey: ownerKey,
+        latestReport: { state: "ready" as const, summary: "已完整核查并生成最终报告", deliverable: "最终结论：所有模块检查通过。", at: now },
+      } as import("@kulo/protocol").TicketRecord;
+      await captureDelegation(tx, ticket, "fp-acp-1");
+      const verification = evaluateWorkVerification({ ticket, report: ticket.latestReport, authorizationCurrent: true, now });
+      expect(verification.verdict).toBe("accepted");
+      ticket.verification = verification;
+      ticket.finalRelay = { runEpoch: 1, taskId: 1, key: workerRelayKey(ticket), state: "submitted" };
+      st.tickets[ticketId] = ticket;
+      const meta = await submitAutomaticChatInputWithMeta(tx, hub.rootConversation, {
+        requestId: relayReqId,
+        content: `[KULO_WORKER_RELAY] ticket=${ticketId} 请验收结果`,
+        entry: { kind: WorkerRelayEntry.kind, data: { ticketId, runEpoch: 1, requestId: relayReqId, at: now } },
+      });
+      return meta.acpRelay;
+    }, BG);
+    expect(acpRelay).toBeDefined();
+
+    // Step 1: ACP relay turn replies with deferred text ("稍后再看") -> viewed only, MUST stay reviewing (NOT delivered)
+    await hub._rt.mainBrain.runner.enqueueRelay(acpRelay!, BG);
+    const run1 = await waitFor(() => runs[0], 5_000);
+    run1.emitText("稍后再看");
+    run1.finish("completed");
+    await waitFor(() => !hub._rt.mainBrain.runner.isBusy(rootCid), 5_000);
+
+    const afterDefer = (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[ticketId]!;
+    expect(afterDefer.delegation?.review?.runEpoch).toBe(1);
+    expect(readTicketDeliveryReceipt(afterDefer)).toBeUndefined();
+    expect(ticketHandoff(afterDefer)).toMatchObject({ stage: "reviewing", evidence: "reviewed", verificationVerdict: "accepted" });
+
+    // Step 2: Follow-up real user-visible ACP reply -> deterministically commits deliveryReceipt and promotes stage to delivered!
+    await hub.sendUserMessage("请把刚才的核查结论发给我", {}, BG);
+    const run2 = await waitFor(() => runs[1], 5_000);
+    run2.emitText("核查已完成，最终结论：所有模块检查通过。");
+    run2.finish("completed");
+    await waitFor(() => !hub._rt.mainBrain.runner.isBusy(rootCid), 5_000);
+
+    const afterDeliver = (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[ticketId]!;
+    expect(readTicketDeliveryReceipt(afterDeliver)?.publicationRef).toMatch(new RegExp(`^entry:${rootCid}:\\d+$`));
+    expect(ticketHandoff(afterDeliver)).toMatchObject({ stage: "delivered", evidence: "reviewed", verificationVerdict: "accepted" });
+  }, 20_000);
 });

@@ -143,7 +143,7 @@ export class MainCheckinScheduler {
     turn: { conversationId: number; topicId?: string; inputEntryIds?: readonly number[]; relayRequestId?: string },
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<{ caller: ScheduleCaller; state: Readonly<KuloDurableState> | undefined }> {
-    return this.#host.harness.commit(async (tx) => {
+    const caller = await this.#host.harness.commit(async (tx) => {
       const state = await tx.doc(KuloStateDoc);
       let isAuto = Boolean(turn.relayRequestId);
       if (!isAuto) {
@@ -163,15 +163,14 @@ export class MainCheckinScheduler {
           isAuto = detectAutomaticTurnFromDescendingEntries(page.items);
         }
       }
-      return {
-        state,
-        caller: resolveScheduleCallerFromState(state, {
-          conversationId: turn.conversationId,
-          topicId: turn.topicId,
-          isAutomaticTurn: isAuto,
-        }),
-      };
+      return resolveScheduleCallerFromState(state, {
+        conversationId: turn.conversationId,
+        topicId: turn.topicId,
+        isAutomaticTurn: isAuto,
+      });
     }, ctx);
+    const state = await this.#host.harness.snapshot(KuloStateDoc, ctx);
+    return { state, caller };
   }
 
   async runWhenActive(fn: (harness: Harness, ctx: Context) => Promise<void>, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {

@@ -383,6 +383,8 @@ export function createMainCheckinTool(get: () => CheckinToolHost) {
   });
 }
 
+const pendingTicketSettlementByTask = new Set<number>();
+
 export const createMainCheckinToolsExtension = (get: () => CheckinToolHost) =>
   defineExtension({
     name: "kulo-main-checkin-tools",
@@ -390,7 +392,26 @@ export const createMainCheckinToolsExtension = (get: () => CheckinToolHost) =>
     hooks: [
       createBuiltInScheduleCallerHook(),
       hook(GenerationTask, {
+        beforeRequest: async (_messages, api, ctx) => {
+          const cid = Number(api.conversationId);
+          const st = await api.snapshot(KuloStateDoc, ctx);
+          const hasCandidates = Object.values(st?.tickets ?? {}).some((t) =>
+            t.originConversationId === cid && t.status === "ready" && Boolean(t.delegation && t.finalRelay),
+          );
+          if (hasCandidates) {
+            pendingTicketSettlementByTask.add(api.taskId);
+            if (pendingTicketSettlementByTask.size > 128) {
+              const oldest = pendingTicketSettlementByTask.values().next().value;
+              if (oldest !== undefined) pendingTicketSettlementByTask.delete(oldest);
+            }
+          } else {
+            pendingTicketSettlementByTask.delete(api.taskId);
+          }
+          return undefined;
+        },
         afterRun: async (_res, api, ctx) => {
+          const hasCandidates = pendingTicketSettlementByTask.delete(api.taskId);
+          if (!hasCandidates || ctx.abortSignal?.aborted) return undefined;
           await get().runWhenActive?.(async (harness, c) => {
             await settleConversationTicketDeliveries(harness, Number(api.conversationId), c);
           }, ctx);

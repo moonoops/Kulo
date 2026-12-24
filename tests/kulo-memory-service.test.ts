@@ -799,9 +799,9 @@ describe("Shared Memory Isolation & Lightweight External Dispatch", () => {
           () => scopeErrors.push("allowed"), err => scopeErrors.push(err.code ?? "unknown"),
         );
         if (run.req.taskTools !== false) {
-          await run.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "ok" });
+          await run.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "Inspection complete: verified." });
         } else {
-          run.emitText("ok");
+          run.emitText("Inspection complete: repository files verified.");
         }
         run.finish("completed");
       },

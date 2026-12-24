@@ -564,6 +564,11 @@ export async function settleConversationTicketDeliveries(
   conversationId: number,
   ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<{ deliveredTicketIds: string[]; advancedTicketIds: string[] }> {
+  const preSnap = await harness.snapshot(KuloStateDoc, ctx);
+  const hasCandidates = Object.values(preSnap?.tickets ?? {}).some((t) =>
+    t.originConversationId === conversationId && t.status === "ready" && Boolean(t.delegation && t.finalRelay),
+  );
+  if (!hasCandidates) return { deliveredTicketIds: [], advancedTicketIds: [] };
   const reg = settlementHosts.get(harness);
   const committed = await harness.commit(async (tx) => {
     const st = await tx.doc(KuloStateDoc);
@@ -583,7 +588,10 @@ export async function settleConversationTicketDeliveries(
         const relayIds = new Set<string>(Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string") : []);
         visiblePubs.push({ id: Number(e.id), kind: "assistant", text, relayIds });
       } else if (e.kind === "kulo.content_publication") {
-        visiblePubs.push({ id: Number(e.id), kind: "publication", relayIds: new Set() });
+        const src = asRecord(asRecord(e.data)?.source);
+        if (Number(src?.conversationId) === conversationId && typeof src?.callId === "string" && src.callId.trim()) {
+          visiblePubs.push({ id: Number(e.id), kind: "publication", relayIds: new Set() });
+        }
       }
     }
     if (!visiblePubs.length) {

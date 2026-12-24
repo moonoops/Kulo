@@ -26,6 +26,7 @@ export type { MainBrainAuthorizedTurn, MainBrainEnqueueInput, MainBrainSettingsS
 import { externalChatTools } from "./workspace-context.js";
 import { assistantFingerprint } from "./topic-assistant.js";
 import { recordAssistantReview } from "./scheduler-relay.js";
+import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
 import { MainBrainStateDoc, saveMainBrainBinding, forgetMainBrainSession, writeDetachedAnswer } from "./main-brain-state.js";
 import { memoryScopedHistory, nativeMemoryScope, nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { assertQueuedProject, assertRelayAccess, entryProjectScope, ExpiredRelayError, isTicketWake, relayIsCurrent, ticketDependencies, unverifiedLegacyRelay, visibleTurnEntries } from "./main-brain-relay.js";
@@ -342,6 +343,9 @@ export class MainBrainAcpRunner {
         if (consumeAttachIds?.length) await consumePrivateAttachNextInTx(tx, cid, consumeAttachIds);
       }
     }, BG);
+    if (!a.detached && trimmed !== "[COORDINATOR_OK]") {
+      await settleConversationTicketDeliveries(this.#d.harness, cid, BG).catch(() => {});
+    }
   }
   #commitCarried(item: QueuedTurn, a: ActiveTurn) {
     return item.carriedText && item.carriedUsage ? this.#commitAssistant(a, item.carriedText, `${item.turnId}:carried`, item.carriedUsage).catch(() => {}) : undefined;
