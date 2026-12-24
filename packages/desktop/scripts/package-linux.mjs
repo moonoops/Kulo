@@ -2,8 +2,8 @@ import fs from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  assertClosedLinks, check, copyTree, desktopRoot, finalizeArchive, preparePackagedStage,
-  readJson, resolveDesktopChannel, resolveTarget, run, runPackagedSmokeTest, slug,
+  APP_ID, APP_NAME, assertClosedLinks, check, copyTree, desktopRoot, finalizeArchive, preparePackagedStage,
+  readJson, resolveTarget, run, runPackagedSmokeTest, slug,
   stageElectronApp, stampAndFinalize, validateOutputDir, verifyPackagedBundle, withTempDir, writeExec,
 } from "./payload.mjs";
 
@@ -40,7 +40,7 @@ export const verifyLinuxApp = (bundleDir, opts = {}) =>
 
 export async function packageLinuxRuntime(opts = {}) {
   check(process.platform === "linux", "当前 Linux 无头运行时打包仅支持在 Linux 上运行。");
-  const { channel, appName, appId } = resolveDesktopChannel({ channel: opts.channel });
+  const appName = APP_NAME, appId = APP_ID;
   const output = validateOutputDir(opts.outputDir, "运行时产物目录无效。");
   await fs.mkdir(output, { recursive: true });
   return withTempDir("kulo-linux-runtime-", async (tmp) => {
@@ -49,9 +49,9 @@ export async function packageLinuxRuntime(opts = {}) {
     const appDir = join(root, "app"), rtDir = join(root, "runtime"), binDir = join(root, "bin");
     await fs.mkdir(binDir, { recursive: true });
     const { nodePath, releaseOptions } = await preparePackagedStage(appDir, rtDir, {
-      ...opts, platform: "linux", channel, appId, archiveSource: false, extraBundle: { kind: "headless-runtime" },
+      ...opts, platform: "linux", appId, archiveSource: false, extraBundle: { kind: "headless-runtime" },
     });
-    await stampAndFinalize(appDir, rtDir, { appName, channel, releaseOptions });
+    await stampAndFinalize(appDir, rtDir, { appName, releaseOptions });
     await writeExec(join(binDir, "kulo-host"), renderLinuxRuntimeHostWrapper());
     await fs.symlink("../runtime/kulo-rescue", join(binDir, "kulo-rescue"));
     await assertClosedLinks(root);
@@ -61,8 +61,8 @@ export async function packageLinuxRuntime(opts = {}) {
   });
 }
 
-async function buildDeb(bundleDir, { channel, appName, version, output }) {
-  const pkg = channel === "release" ? "kulo" : "kulo-dev", dir = channel === "release" ? "/opt/Kulo" : "/opt/Kulo-Dev";
+async function buildDeb(bundleDir, { appName, version, output }) {
+  const pkg = "kulo", dir = "/opt/Kulo";
   const arch = process.arch === "x64" ? "amd64" : process.arch === "arm64" ? "arm64" : undefined;
   check(arch, `不支持的 Linux Debian 架构：${process.arch}`);
   return withTempDir("kulo-deb-stage-", async (stg) => {
@@ -114,11 +114,11 @@ export async function packageLinuxApp(opts = {}) {
   return stageElectronApp({
     platform: "linux", options: opts, tempPrefix: "kulo-desktop-linux-", resourcesRel: "resources",
     packagerOptions: () => ({ icon: ICON }),
-    afterFinalize: async ({ bundle, output, manifest, appName, channel }) => {
-      await verifyLinuxApp(bundle, { channel });
-      console.log(`已构建 Linux 桌面应用：${bundle}（通道：${channel}）`);
+    afterFinalize: async ({ bundle, output, manifest, appName }) => {
+      await verifyLinuxApp(bundle);
+      console.log(`已构建 Linux 桌面应用：${bundle}`);
       let deb;
-      if (await hasTool("dpkg-deb")) deb = await buildDeb(bundle, { channel, appName, version: manifest.version, output });
+      if (await hasTool("dpkg-deb")) deb = await buildDeb(bundle, { appName, version: manifest.version, output });
       else check(!opts.requireDeb, "未检测到 dpkg-deb，无法构建 Linux .deb 安装包。");
       await buildAppImage(bundle, { appName, version: manifest.version, output });
       if (opts.includeRuntime !== false) await packageLinuxRuntime({ ...opts, outputDir: output });

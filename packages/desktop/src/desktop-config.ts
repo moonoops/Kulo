@@ -2,23 +2,14 @@ import fs from "node:fs";
 import { isAbsolute, join, parse, resolve } from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import type { BrowserWindowConstructorOptions } from "electron";
 import { ensurePrivateDirSync, hasDesktopForbiddenPosixPermissions } from "./desktop-fs.js";
 
-export const DESKTOP_APP_NAME = "Kulo Dev", DESKTOP_BUNDLE_ID = "io.kulo.desktop.dev";
-export const DESKTOP_RELEASE_APP_NAME = "Kulo", DESKTOP_RELEASE_BUNDLE_ID = "io.kulo.desktop";
+export const DESKTOP_APP_NAME = "Kulo", DESKTOP_BUNDLE_ID = "io.kulo.desktop";
 export interface DevelopmentMode { root: string; controlDir: string }
 
-export function resolveDesktopAppIdentity(pkgPath?: string) {
-  try {
-    const file = pkgPath ?? fileURLToPath(new URL("../package.json", import.meta.url));
-    const m = JSON.parse(fs.readFileSync(file, "utf8")) as { productName?: unknown; kuloChannel?: unknown };
-    if (m.kuloChannel === "release" || m.productName === DESKTOP_RELEASE_APP_NAME) {
-      return { channel: "release" as const, appName: DESKTOP_RELEASE_APP_NAME, bundleId: DESKTOP_RELEASE_BUNDLE_ID, sessionPartition: "persist:kulo" };
-    }
-  } catch { /* dev default */ }
-  return { channel: "dev" as const, appName: DESKTOP_APP_NAME, bundleId: DESKTOP_BUNDLE_ID, sessionPartition: "persist:kulo-dev" };
+export function resolveDesktopAppIdentity(_pkgPath?: string) {
+  return { appName: DESKTOP_APP_NAME, bundleId: DESKTOP_BUNDLE_ID, sessionPartition: "persist:kulo" };
 }
 
 export function resolveDesktopDataDirectory(args: readonly string[], defaultDir: string) {

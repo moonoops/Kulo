@@ -33,10 +33,10 @@ export async function packageWindowsApp(opts = {}) {
       icon,
       win32metadata: { CompanyName: "Kulo", FileDescription: appName, OriginalFilename: `${appName}.exe`, ProductName: appName, InternalName: appId },
     }),
-    afterFinalize: async ({ bundle, output, manifest, appName, appId, channel }) => {
+    afterFinalize: async ({ bundle, output, manifest, appName, appId }) => {
       await signWin(join(bundle, `${appName}.exe`), opts);
-      await verifyWindowsApp(bundle, { channel });
-      console.log(`已构建 Windows 应用：${bundle}（通道：${channel}）`);
+      await verifyWindowsApp(bundle);
+      console.log(`已构建 Windows 应用：${bundle}`);
       const nsis = await resolveMakensis();
       if (!nsis) { check(!opts.requireInstaller, "未检测到 makensis.exe，无法构建 Windows NSIS 安装包。"); return bundle; }
       const out = join(output, `${slug(appName)}-Setup-${manifest.version}-win32-${process.arch}.exe`);

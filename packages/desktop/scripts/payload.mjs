@@ -7,12 +7,15 @@ import { promisify } from "node:util";
 import { createRequire } from "node:module";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  pruneAgentDesktopBinaries, pruneBundledPlatformPackages,
+  pruneNodeModulesBuildArtifacts, stripForeignConnectorBinaries,
+} from "./payload-prune.mjs";
 
 export const run = promisify(execFile);
 export const desktopRoot = fileURLToPath(new URL("../", import.meta.url));
 export const workspaceRoot = fileURLToPath(new URL("../../../", import.meta.url));
-export const APP_NAME = "Kulo Dev", APP_ID = "io.kulo.desktop.dev";
-export const RELEASE_APP_NAME = "Kulo", RELEASE_APP_ID = "io.kulo.desktop";
+export const APP_NAME = "Kulo", APP_ID = "io.kulo.desktop";
 
 const LINUX_LIBS = /^(?:linux-vdso\.so|ld-linux|lib(?:c|m|dl|pthread|rt|stdc\+\+|gcc_s)\.so\.)/i;
 const COMMON_FILES = ["dist/main.js", "dist/shell.js", "dist/runtime.js", "web/dist/index.html", "assets/kulo-icon.png"];
@@ -89,14 +92,7 @@ async function walkDir(dir, fn) {
   }
 }
 
-export function resolveDesktopChannel(opts = {}) {
-  const raw = opts.channel ?? process.env.KULO_DESKTOP_CHANNEL ?? "dev";
-  const ch = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (!ch || ch === "dev") return { channel: "dev", appName: APP_NAME, appId: APP_ID };
-  if (ch === "release") return { channel: "release", appName: RELEASE_APP_NAME, appId: RELEASE_APP_ID };
-  throw new Error(`无效的桌面发布通道：${String(raw)}（仅支持 dev 或 release）。`);
-}
-export const resolveTarget = (opts = {}) => (opts.appName && opts.appId ? opts : resolveDesktopChannel({ channel: opts.channel }));
+export const resolveTarget = (opts = {}) => ({ appName: opts.appName ?? APP_NAME, appId: opts.appId ?? APP_ID });
 export function contained(root, cand) {
   const rel = relative(root, cand);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
@@ -308,12 +304,14 @@ export async function prepareAgentClis(envPkg, opts = {}) {
   const plat = platOf(opts), arch = opts.arch ?? process.arch, req = createRequire(join(envPkg, "package.json"));
   for (const name of ["agent-browser", "agent-desktop"]) {
     const mp = req.resolve(`${name}/package.json`), dir = dirname(mp);
-    const m = await readJson(mp), binName = `${name}-${plat}-${arch}${isWin(plat) ? ".exe" : ""}`, binPath = join(dir, "bin", binName);
+    const m = await readJson(mp);
+    let binName = `${name}-${plat}-${arch}${isWin(plat) ? ".exe" : ""}`, binPath = join(dir, "bin", binName);
     if (name === "agent-browser") {
       const loc = await import(pathToFileURL(join(dir, "scripts/native.js")).href);
-      const src = loc.findNativeBinary(dir, loc.nativeTarget(plat, arch));
+      const target = loc.nativeTarget(plat, arch), src = loc.findNativeBinary(dir, target);
       check(src, `安装包缺少 agent-browser 的 ${plat}-${arch} 原生运行文件。`);
-      if (resolve(src) !== binPath) await fs.copyFile(src, binPath);
+      if (typeof target === "object" && target?.binaryName) { binName = target.binaryName; binPath = join(dir, "bin", binName); }
+      if (resolve(src) !== binPath) { await fs.mkdir(dirname(binPath), { recursive: true }); await fs.copyFile(src, binPath); }
     } else if (plat === "darwin") {
       const h = join(dir, "bin/agent-desktop-macos-helper");
       await fs.copyFile(`${h}-darwin-${arch}`, h); await safeChmod(h, 0o755);
@@ -324,7 +322,7 @@ export async function prepareAgentClis(envPkg, opts = {}) {
     }
     await assertRegularFile(binPath); await safeChmod(binPath, 0o755);
     m.bin = { ...m.bin, [name]: `./bin/${binName}` };
-    await writeJson(mp, m);
+    await writeAtomic(mp, `${JSON.stringify(m, null, 2)}\n`);
   }
 }
 export const prepareMacAgentClis = prepareAgentClis;
@@ -350,6 +348,7 @@ export async function preserveConnectorBroker(payloadRoot, opts) {
     return { file: canon, mode: s.mode & 0o777 };
   };
   const nativeDir = await hubNative(payload);
+  await stripForeignConnectorBinaries(nativeDir, name, payload);
   let out = (await find(payload, nativeDir))?.file;
   if (!out) {
     let sel = await find(srcRoot, join(srcRoot, "packages/hub/native"));
@@ -488,6 +487,9 @@ export async function prepareRuntimePayload(stage, opts = {}) {
     autoProvision: opts.autoProvisionLlama,
   });
   await prepareAgentClis(envPkg, { platform: plat, arch });
+  const envReq = createRequire(ev("package.json"));
+  await pruneAgentDesktopBinaries(dirname(envReq.resolve("agent-desktop/package.json")), { platform: plat, arch, stageRoot: stage });
+  await pruneBundledPlatformPackages(stage);
   for (const [d, extra] of [[stage, ["assets"]], [hub, ["native", "scripts"]], [envPkg, ["native", "bin"]], [cli], [protocol], [recovery]]) {
     await trimPackage(d, extra);
   }
@@ -497,6 +499,7 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   await cpRec(join(srcRoot, "packages/web/dist"), st("web/dist"));
   for (const f of ["node_modules/.modules.yaml", "node_modules/.pnpm/lock.yaml", "node_modules/.pnpm-workspace-state-v1.json"]) await rmForce(st(f));
   if (isWin(plat)) await rmForce(st("node_modules/.pnpm"), true);
+  await pruneNodeModulesBuildArtifacts(stage);
 
   const reqFiles = [
     ...["dist/main.js", "dist/runtime.js", "web/dist/index.html", "assets/kulo-icon.png", "assets/kulo.ico",
@@ -522,11 +525,11 @@ export async function prepareRuntimePayload(stage, opts = {}) {
 }
 
 export async function preparePackagedStage(appDir, runtimeDir, opts) {
-  const { platform, channel, appId, updateTrustFile, requireConnector, verifyConnectorManifest, archiveSource = true, extraBundle = {} } = opts;
+  const { platform, appId = APP_ID, updateTrustFile, requireConnector, verifyConnectorManifest, archiveSource = true, extraBundle = {} } = opts;
   await prepareRuntimePayload(appDir, {
     platform, arch: process.arch,
     requireConnector: Boolean(requireConnector ?? (process.env.KULO_REQUIRE_CONNECTOR === "1")),
-    verifyConnectorManifest: Boolean(verifyConnectorManifest ?? (channel === "release")),
+    verifyConnectorManifest: Boolean(verifyConnectorManifest ?? true),
   });
   if (updateTrustFile) {
     await writeLine(join(appDir, "kulo-update-trust.json"), await readUpdateTrustFile(updateTrustFile), isWin(platform) ? undefined : { mode: 0o644 });
@@ -542,7 +545,7 @@ export async function preparePackagedStage(appDir, runtimeDir, opts) {
   } else src = await helpers.customizationSourceIdentity(workspaceRoot);
   const id = await buildId(workspaceRoot, src);
   await writeJson(join(runtimeDir, "bundle.json"), {
-    appId, channel, ...extraBundle, appVersion: manifest.version,
+    appId, ...extraBundle, appVersion: manifest.version,
     nodeVersion: process.versions.node, platform, arch: process.arch, ...id, builtAt: new Date().toISOString(),
   });
   return {
@@ -554,9 +557,9 @@ export async function preparePackagedStage(appDir, runtimeDir, opts) {
   };
 }
 
-export async function stampAndFinalize(appDir, runtimeDir, { appName, channel, releaseOptions, beforeFinalize }) {
+export async function stampAndFinalize(appDir, runtimeDir, { appName, releaseOptions, beforeFinalize }) {
   const pkg = join(appDir, "package.json");
-  await writeJson(pkg, { ...(await readJson(pkg)), productName: appName, kuloChannel: channel });
+  await writeJson(pkg, { ...(await readJson(pkg)), productName: appName });
   const hook = await beforeFinalize?.();
   await finalizePackagedRelease(appDir, runtimeDir, releaseOptions);
   return hook;
@@ -565,7 +568,7 @@ export async function stampAndFinalize(appDir, runtimeDir, { appName, channel, r
 export async function stageElectronApp({
   platform, options, tempPrefix, resourcesRel, resolveBundlePath, packagerOptions, beforeFinalize, afterFinalize,
 }) {
-  const { channel, appName, appId } = resolveDesktopChannel({ channel: options.channel });
+  const appName = APP_NAME, appId = APP_ID;
   await (await import("./ensure-electron.mjs")).ensureElectron();
   const output = validateOutputDir(options.outputDir);
   if (platform === "linux") await fs.mkdir(output, { recursive: true });
@@ -574,7 +577,7 @@ export async function stageElectronApp({
     const ePkg = createRequire(import.meta.url).resolve("electron/package.json");
     const electronVersion = (await readJson(ePkg)).version, checksums = await readJson(join(dirname(ePkg), "checksums.json"));
     const { manifest, releaseOptions } = await preparePackagedStage(appDir, runtimeDir, {
-      ...options, platform, channel, appId, extraBundle: { electronVersion },
+      ...options, platform, appId, extraBundle: { electronVersion },
     });
     const copyOpts = isWin(platform) ? { derefSymlinks: true } : {
       derefSymlinks: false, ignore: /^\/node_modules(?:\/|$)/,
@@ -592,10 +595,10 @@ export async function stageElectronApp({
     const bundle = resolveBundlePath ? resolveBundlePath(bundles[0], appName) : bundles[0];
     const res = join(bundle, resourcesRel), app = join(res, "app");
     const hookResult = await stampAndFinalize(app, join(res, "runtime"), {
-      appName, channel, releaseOptions,
-      beforeFinalize: beforeFinalize ? () => beforeFinalize({ bundle, appName, appId, channel }) : undefined,
+      appName, releaseOptions,
+      beforeFinalize: beforeFinalize ? () => beforeFinalize({ bundle, appName, appId }) : undefined,
     });
-    return afterFinalize({ bundle, output, manifest, appName, appId, channel, hookResult });
+    return afterFinalize({ bundle, output, manifest, appName, appId, hookResult });
   });
 }
 
@@ -635,6 +638,22 @@ export async function runPackagedSmokeTest(nodePath, appDir, runtimeDir, opts = 
     `const llamaBin = join(hubEntry, '../../native/llama-${plat}-${process.arch}/${isWin(plat) ? "llama-server.exe" : "llama-server"}');`,
     "if (existsSync(llamaBin)) { const env = process.platform === 'linux' ? { ...process.env, LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH ? `${dirname(llamaBin)}:${process.env.LD_LIBRARY_PATH}` : dirname(llamaBin) } : process.env; const r = spawnSync(llamaBin, ['--version'], { encoding: 'utf8', timeout: 10000, env }); if (r.status !== 0 || !`${r.stdout ?? ''}\\n${r.stderr ?? ''}`.includes('version:')) throw new Error('内置 GPU 推理引擎自检失败。'); }",
     "await import('@kulo/env'); await import('@kulo/cli');",
+    "const { readFileSync } = await import('node:fs');",
+    "if (existsSync(join(process.cwd(), 'kulo-release.json'))) {",
+    "  const envReq = createRequire(createRequire(join(process.cwd(), 'package.json')).resolve('@kulo/env'));",
+    "  const claudeSdk = await import(pathToFileURL(envReq.resolve('@anthropic-ai/claude-agent-sdk')).href);",
+    "  if (typeof claudeSdk.query !== 'function') throw new Error('Claude SDK 导入自检失败。');",
+    "  for (const cli of ['agent-browser', 'agent-desktop']) {",
+    "    const mp = envReq.resolve(cli + '/package.json'), bin = JSON.parse(readFileSync(mp, 'utf8')).bin?.[cli];",
+    "    const exe = join(dirname(mp), bin); if (!existsSync(exe)) throw new Error('缺少 ' + cli + ' 原生可执行文件。');",
+    "    if (spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10000 }).status !== 0) throw new Error(cli + ' 自检失败。');",
+    "  }",
+    "  const hubReq = createRequire(hubEntry); let pm;",
+    "  try { pm = hubReq.resolve('pnpm/package.json'); } catch { pm = hubReq.resolve('pnpm'); }",
+    "  const pPkg = JSON.parse(readFileSync(pm, 'utf8')), pBin = typeof pPkg.bin === 'string' ? pPkg.bin : pPkg.bin?.pnpm;",
+    "  const pnpmEntry = join(dirname(pm), pBin);",
+    "  if (spawnSync(process.execPath, [pnpmEntry, '--version'], { encoding: 'utf8', timeout: 10000 }).status !== 0) throw new Error('内置 pnpm 自检失败。');",
+    "}",
     "const r = await import('@kulo/recovery');",
     "await r.verifyRelease(process.cwd(), await r.readReleaseManifest(process.cwd()), { full: true });",
   ].join(" ");

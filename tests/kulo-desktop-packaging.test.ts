@@ -73,9 +73,9 @@ import {
   type WindowStateEventName,
 } from "../packages/desktop/src/window-state.js";
 import {
-  assertBundledPiImagesWasm, assertClosedLinks, finalizePackagedRelease, materializeWindowsNodeModules,
+  APP_ID, APP_NAME, assertBundledPiImagesWasm, assertClosedLinks, finalizePackagedRelease, materializeWindowsNodeModules,
   parseCodeSigningIdentities, prepareAgentClis, prepareMacAgentClis, prepareRecoveryRuntime, preserveConnectorBroker,
-  renderLinuxCliWrapper, renderLinuxRuntimeHostWrapper, repairDeployedSelfLink, resolveDesktopChannel,
+  renderLinuxCliWrapper, renderLinuxRuntimeHostWrapper, repairDeployedSelfLink, resolveTarget,
   resolveMacSignIdentity, runPackagedSmokeTest, signMacAppBundle, verifyRecoveryCleanupRuntime,
   withPreservedWorkspaceState,
 } from "../packages/desktop/scripts/package.mjs";
@@ -94,7 +94,7 @@ import {
 const execFileAsync = promisify(execFile);
 const j = path.join;
 const [ex, ln, ch, rm] = [fs.existsSync, fs.symlinkSync, fs.chmodSync, fs.rmSync];
-const [DEV_ID, REL_ID, KDEV] = ["io.kulo.desktop.dev", "io.kulo.desktop", "Kulo Dev"];
+const [DEV_ID, REL_ID, KDEV] = ["io.kulo.desktop.alt", "io.kulo.desktop", "Kulo Custom"];
 const urlPath = (rel: string) => fileURLToPath(new URL(rel, import.meta.url));
 const desktopRoot = urlPath("../packages/desktop/").replace(/\/$/, "");
 const assetsDir = urlPath("../packages/desktop/assets");
@@ -614,17 +614,8 @@ describe("macOS signing, channels, Mach-O UUIDs, and packaging scripts", () => {
     const r2 = mkRun();
     await sign({ signIdentity: "adhoc", appId: REL_ID, run: r2.run }, "/tmp/Kulo.app");
     eq(r2.log[0], [...baseArgs, "-", "--preserve-metadata=entitlements", "--identifier", REL_ID, "/tmp/Kulo.app"]);
-    eq([resolveDesktopChannel({}), resolveDesktopChannel({ channel: "release" })],
-      [{ channel: "dev", appName: KDEV, appId: DEV_ID }, { channel: "release", appName: "Kulo", appId: REL_ID }]);
-    thr(() => resolveDesktopChannel({ channel: "beta" }), "无效的桌面发布通道");
-    const dir = td();
-    for (const [kuloChannel, productName, bundleId, sessionPartition] of [
-      ["dev", KDEV, DEV_ID, "persist:kulo-dev"], ["release", "Kulo", REL_ID, "persist:kulo"],
-    ] as const) {
-      const p = j(dir, `${kuloChannel}.json`);
-      writeJson(p, { productName, kuloChannel });
-      eq(resolveDesktopAppIdentity(p), { channel: kuloChannel, appName: productName, bundleId, sessionPartition });
-    }
+    eq([APP_NAME, APP_ID, resolveTarget({})], ["Kulo", REL_ID, { appName: "Kulo", appId: REL_ID }]);
+    eq(resolveDesktopAppIdentity(), { appName: "Kulo", bundleId: REL_ID, sessionPartition: "persist:kulo" });
   });
 
   it("rewrites Thin/Fat32/Fat64 Mach-O UUIDs and audits scripts/NSIS/release.yml", async () => {
@@ -775,10 +766,10 @@ describe("cross-platform host, Linux keystore, Windows sandbox, and desktop help
       resolveSystemTarExecutable("win32", { SystemRoot: "C:\\NoWin" }), resolveSystemTarExecutable("linux", {}),
     ], [{ command: [bat.command, ...bat.args], windowsVerbatimArguments: true }, true, "tar.exe", "tar"]);
     for (const [inp, exp] of [
-      [{ platform: "darwin", homeDir: "/Users/alice", channel: "release" }, "/Users/alice/Library/Application Support/Kulo"],
-      [{ platform: "win32", homeDir: "C:\\Users\\alice", env: { APPDATA: "C:\\AppData" }, channel: "release" }, path.win32.join("C:\\AppData", "Kulo")],
-      [{ platform: "linux", homeDir: "/home/alice", env: { XDG_CONFIG_HOME: "/srv/xdg" }, channel: "release" }, "/srv/xdg/Kulo"],
-      [{ platform: "linux", homeDir: "/home/alice", env: {}, channel: "dev" }, `/home/alice/.config/${KDEV}`],
+      [{ platform: "darwin", homeDir: "/Users/alice" }, "/Users/alice/Library/Application Support/Kulo"],
+      [{ platform: "win32", homeDir: "C:\\Users\\alice", env: { APPDATA: "C:\\AppData" } }, path.win32.join("C:\\AppData", "Kulo")],
+      [{ platform: "linux", homeDir: "/home/alice", env: { XDG_CONFIG_HOME: "/srv/xdg" } }, "/srv/xdg/Kulo"],
+      [{ platform: "linux", homeDir: "/home/alice", env: {} }, "/home/alice/.config/Kulo"],
     ] as Array<[Parameters<typeof resolveDefaultHostDataDir>[0], string]>) is(resolveDefaultHostDataDir(inp), exp);
     const layout = resolveKuloHostLayout(td());
     is(readExistingHostRuntimeToken(layout.tokenPath), undefined);

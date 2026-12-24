@@ -483,7 +483,7 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
   writeStatus(statusFile, { pid: process.pid, mode: "starting" });
   app.on("second-instance", (_e, args) => {
     if (args.includes("--kulo-quit")) return app.quit();
-    if (identity.channel === "release") {
+    if (app.isPackaged) {
       if (cfg.hasDevelopmentModeArgs(args)) log("已忽略正式版客户端上的开发模式参数。");
       else focusWindow();
       return;
@@ -528,7 +528,7 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
     });
     powerMonitor.on("resume", () => { if (!st.quitting && !st.attached && st.runtime?.child.connected) st.runtime.child.send({ type: "system-resume" }, () => {}); });
     app.setAboutPanelOptions({ applicationName: appName, applicationVersion: app.getVersion(), copyright: "Kulo" });
-    const startMode = identity.channel === "release"
+    const startMode = app.isPackaged
       ? (cfg.hasDevelopmentModeArgs(process.argv) && log("已忽略正式版客户端上的开发模式参数。"), undefined)
       : cfg.parseDevelopmentMode(process.argv, { allow: true });
     updateMenu(); requestStart(startMode);

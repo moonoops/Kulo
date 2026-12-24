@@ -16,7 +16,7 @@ async function stopInstalledApp(bundle, dataDir) {
   if (!await isRunning(bundle)) return;
   await run(binOf(bundle), ["--kulo-quit", `--kulo-data-dir=${dataDir}`], { timeout: 20_000 });
   for (const end = Date.now() + 20_000; await isRunning(bundle); await new Promise((r) => setTimeout(r, 250))) {
-    check(Date.now() < end, "Kulo Dev 仍在保存任务，请退出应用后重新安装。");
+    check(Date.now() < end, "Kulo 仍在保存任务，请退出应用后重新安装。");
   }
 }
 export async function installMacApp(opts = {}) {
@@ -29,7 +29,7 @@ export async function installMacApp(opts = {}) {
   let oldId;
   const prev = await lstatOptional(dest);
   if (prev) {
-    check(prev.isDirectory() && !prev.isSymbolicLink(), `${dest} 不是可替换的开发版应用。`);
+    check(prev.isDirectory() && !prev.isSymbolicLink(), `${dest} 不是可替换的 Kulo 应用。`);
     check(await readMacBundleId(dest) === APP_ID, `${dest} 已存在其他应用，未执行覆盖。`);
     await stopInstalledApp(dest, dataDir);
     const oldRoot = appOf(dest);
@@ -67,6 +67,6 @@ export async function installMacApp(opts = {}) {
 }
 if (isDirectRun(import.meta.url)) {
   installMacApp({ launch: process.argv.includes("--launch") }).catch((e) => {
-    console.error(e instanceof Error ? e.message : "Kulo Dev 安装失败。"); process.exitCode = 1;
+    console.error(e instanceof Error ? e.message : "Kulo 安装失败。"); process.exitCode = 1;
   });
 }

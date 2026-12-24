@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { KULO_VERSION, type DevicePeerConfig } from "@kulo/protocol";
-import type { DevicePeerRuntime, DeviceRoleTransitions, HostAppChannel, LocalInstanceOwner } from "@kulo/env";
+import type { DevicePeerRuntime, DeviceRoleTransitions, LocalInstanceOwner } from "@kulo/env";
 import type { ClusterPaths, KuloHub, KuloHubServer } from "@kulo/hub";
 import { createCliDataUnlock } from "./data-unlock.js";
 
@@ -33,7 +33,7 @@ export function resolveWebDistDir(relPaths: readonly string[] = ["../../web/dist
 }
 
 export interface RunHeadlessHostOptions {
-  dataDir?: string; channel?: HostAppChannel; host?: string; port?: number;
+  dataDir?: string; host?: string; port?: number;
   keyFile?: string;
   keyStore?: { getOrCreateKey(namespace: string, create?: boolean): Promise<Buffer> };
   webDistDir?: string; noLocalEnv?: boolean; onLog?: (message: string) => void;
@@ -183,7 +183,7 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
   loadDotEnv();
   const [envMod, clusterMod] = await Promise.all([import("@kulo/env"), import("@kulo/hub/cluster-lifecycle")]);
   const log = options.onLog ?? ((msg: string) => console.log(msg));
-  const dataDir = options.dataDir ? path.resolve(options.dataDir) : envMod.resolveDefaultHostDataDir({ channel: options.channel ?? "release" });
+  const dataDir = options.dataDir ? path.resolve(options.dataDir) : envMod.resolveDefaultHostDataDir();
   const paths = envMod.resolveKuloHostLayout(dataDir);
   if (process.platform !== "win32") process.umask(0o077);
   const ctrl = createHostController({
@@ -206,10 +206,10 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
 }
 
 export async function runHeadlessHostCli(args: readonly string[], fallbackWebDistDir?: string): Promise<HeadlessHostHandle> {
-  const f = parseCliArgs(args, ["data-dir", "port", "host", "channel", "web-dir", "key-file"], ["no-local-env"]);
+  const f = parseCliArgs(args, ["data-dir", "port", "host", "web-dir", "key-file"], ["no-local-env"]);
   const port = f.str("port") !== undefined ? Number.parseInt(f.str("port")!, 10) : undefined;
   const handle = await startHeadlessHost({
-    dataDir: f.str("data-dir"), channel: f.str("channel") === "dev" ? "dev" : "release", host: f.str("host"), keyFile: f.str("key-file"),
+    dataDir: f.str("data-dir"), host: f.str("host"), keyFile: f.str("key-file"),
     ...(port !== undefined && Number.isInteger(port) ? { port } : {}),
     webDistDir: f.str("web-dir") ?? fallbackWebDistDir, noLocalEnv: f.has("no-local-env"),
   });

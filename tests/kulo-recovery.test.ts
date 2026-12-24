@@ -630,7 +630,7 @@ describe("desktop recovery profiles, trust, backups, startup readiness, and mana
 
   it.runIf(process.platform === "darwin")("prunes old owned installer backups while keeping protected/unknown/modified ones", async () => {
     const root = td("kulo-bk-");
-    const [appId, appName] = ["io.kulo.desktop.dev", "Kulo Dev"];
+    const [appId, appName] = ["io.kulo.desktop", "Kulo"];
     const plist = `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${appId}</string><key>CFBundleExecutable</key><string>${appName}</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`;
     const mkBackup = async (i: number, owned = true) => {
       const b = j(root, `.${appName}.backup-${i}.app`);

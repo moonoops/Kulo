@@ -4,7 +4,6 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { ensurePrivateDir, isOwnerMismatch, safeFchmodSync } from "./platform-fs.js";
 
-export type HostAppChannel = "release" | "dev";
 export interface KuloHostLayout {
   dataDir: string; stateDir: string; identityDir: string; workspaceDir: string;
   peerConfigPath: string; tokenPath: string; portPath: string;
@@ -13,13 +12,14 @@ export interface KuloHostLayout {
 const TOKEN_RE = /^[a-f0-9]{64}$/, PORT_RE = /^[1-9][0-9]{0,4}\n?$/;
 const NOFOLLOW = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
 
-export const resolveDefaultHostAppName = (ch: HostAppChannel = "release") => (ch === "dev" ? "Kulo Dev" : "Kulo");
+export const DEFAULT_HOST_APP_NAME = "Kulo";
+export const resolveDefaultHostAppName = () => DEFAULT_HOST_APP_NAME;
 
 export function resolveDefaultHostDataDir(
-  o: { channel?: HostAppChannel; appName?: string; platform?: NodeJS.Platform; homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+  o: { appName?: string; platform?: NodeJS.Platform; homeDir?: string; env?: NodeJS.ProcessEnv } = {},
 ): string {
   const plat = o.platform ?? process.platform, env = o.env ?? process.env, home = o.homeDir ?? os.homedir();
-  const app = o.appName ?? resolveDefaultHostAppName(o.channel ?? "release");
+  const app = o.appName ?? DEFAULT_HOST_APP_NAME;
   const exp = env.KULO_DESKTOP_DATA_DIR?.trim() || env.KULO_DATA_DIR?.trim();
   if (exp && path.isAbsolute(exp)) return path.resolve(exp);
   if (plat === "darwin") return path.join(home, "Library", "Application Support", app);

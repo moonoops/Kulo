@@ -1,6 +1,6 @@
 {
   "name": "@kulo/desktop",
-  "productName": "Kulo Dev",
+  "productName": "Kulo",
   "version": "0.2.0",
   "license": "AGPL-3.0-only",
   "private": true,

@@ -9,7 +9,7 @@ import { ensureElectron } from "./ensure-electron.mjs";
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 if (process.platform !== "darwin") throw new Error("Kulo 桌面开发目前先支持 macOS。");
 const electron = await ensureElectron(), desktopDir = join(root, "packages/desktop"), mainEntry = join(desktopDir, "dist/main.js");
-const statusFile = join(os.homedir(), "Library/Application Support/Kulo Dev/desktop-status.json");
+const statusFile = join(os.homedir(), "Library/Application Support/Kulo/desktop-status.json");
 const controlDir = fs.mkdtempSync(join(os.tmpdir(), "kulo-desktop-dev-"));
 fs.chmodSync(controlDir, 0o700);
 const ctrl = (n) => join(controlDir, n), alive = (p) => Boolean(p && p.exitCode === null && p.signalCode === null);
@@ -34,7 +34,7 @@ const spawnWait = (cmd, args, opts, onChild) => new Promise((res, rej) => {
   onChild?.(p); p.once("error", rej); p.once("exit", (c) => res(c === 0));
 });
 async function waitExit(pid) {
-  for (const end = Date.now() + 25_000; running(pid); await delay(100)) if (Date.now() >= end) throw new Error("已有 Kulo Dev 尚未安全退出，请查看开发版日志。");
+  for (const end = Date.now() + 25_000; running(pid); await delay(100)) if (Date.now() >= end) throw new Error("已有 Kulo 尚未安全退出，请查看日志。");
 }
 async function launch() {
   for (const n of ["ready.json", "request.json"]) fs.rmSync(ctrl(n), { force: true });
@@ -79,11 +79,11 @@ for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => { void stop(); 
 try {
   const prev = readStatus(statusFile);
   if (prev && running(prev.pid)) {
-    if (!await spawnWait(electron, [mainEntry, "--kulo-quit"], { cwd: desktopDir, env })) throw new Error("无法退出已有 Kulo Dev。");
+    if (!await spawnWait(electron, [mainEntry, "--kulo-quit"], { cwd: desktopDir, env })) throw new Error("无法退出已有 Kulo。");
     await waitExit(prev.pid);
   }
   await launch();
-  console.log("Kulo Dev 已进入开发模式。前端热更新，后台与桌面代码自动构建重启。Ctrl+C 退出。");
+  console.log("Kulo 已进入开发模式。前端热更新，后台与桌面代码自动构建重启。Ctrl+C 退出。");
   for (const name of ["protocol", "env", "hub", "desktop"]) {
     watchers.push(fs.watch(join(root, "packages", name, "src"), { recursive: true }, (_ev, file) => {
       if (!file || !/\.(?:ts|tsx|json)$/.test(file) || /\.(?:test|spec)\.[^.]+$/.test(file)) return;

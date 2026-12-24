@@ -55,9 +55,9 @@ export {
   validateHostMaintenanceCommands,
 } from "./host-actions.js";
 export {
-  ensureHostRuntimeToken, type HostAppChannel,
+  DEFAULT_HOST_APP_NAME, ensureHostRuntimeToken,
   readExistingHostRuntimeToken, readHostRuntimePort,
-  resolveDefaultHostDataDir, resolveKuloHostLayout,
+  resolveDefaultHostAppName, resolveDefaultHostDataDir, resolveKuloHostLayout,
   saveHostRuntimePort,
 } from "./host-layout.js";
 export {
