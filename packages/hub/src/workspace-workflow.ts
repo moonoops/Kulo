@@ -11,9 +11,9 @@ import { KuloProjectsDoc } from "./projects.js";
 import { sourceProof } from "./recurring-lark.js";
 import { selectedSteps, type ApprovedWork, type RecurringRun } from "./recurring-plan.js";
 import {
-  collectVisibleSettlementPubs, extractCombinedMemberReplySlice, isWorkerRelayOriginCurrent, recordAssistantReview,
-  recordTicketDeliveryInTx, resolveCombinedRelayGroup, resolveExpectedTicketProjectScope, resolveReplyAttributionGroup,
-  resolveTicketSettlementAnchor, workerRelayKey, type VisibleSettlementPub,
+  collectVisibleSettlementPubs, extractCombinedMemberReplySlice, extractDistinctMemberMarkers, isWorkerRelayOriginCurrent,
+  recordAssistantReview, recordTicketDeliveryInTx, resolveCombinedRelayGroup, resolveExpectedTicketProjectScope,
+  resolveReplyAttributionGroup, resolveTicketSettlementAnchor, workerRelayKey, type VisibleSettlementPub,
 } from "./scheduler-relay.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -711,13 +711,17 @@ export async function settleConversationTicketDeliveries(
               const attributed = doesReplyReferenceTicket(targetText, t)
                 || (combGroup.length >= 2 && Boolean(slice.scopedText) && t.title.trim().length >= 4 && slice.scopedText!.includes(t.title.trim()));
               if (!attributed) return { status: "unmentioned" };
-              const stolenByOther = !containsExactTicketId(targetText, t.id) && allConvTickets.some((other) =>
-                other.id !== t.id
-                && resolveExpectedTicketProjectScope(other, projectsDoc) === expectedProjScope
-                && matchesCurrentDeliverableContent(targetText, other)
-                && !matchesCurrentDeliverableContent(targetText, t),
-              );
-              if (stolenByOther) return { status: "unmentioned" };
+              const stolenOrSharedByOther = !containsExactTicketId(targetText, t.id) && allConvTickets.some((other) => {
+                if (other.id === t.id || other.status === "closed" || resolveExpectedTicketProjectScope(other, projectsDoc) !== expectedProjScope) return false;
+                if (!matchesCurrentDeliverableContent(targetText, other)) return false;
+                if (!matchesCurrentDeliverableContent(targetText, t)) return true;
+                if (combGroup.some((c) => c.id === other.id)) return false;
+                const low = targetText.toLowerCase();
+                const ownUnique = extractDistinctMemberMarkers(t, [t, other]).some((tok) => low.includes(tok.toLowerCase()));
+                const otherUnique = extractDistinctMemberMarkers(other, [t, other]).some((tok) => low.includes(tok.toLowerCase()));
+                return otherUnique || !ownUnique;
+              });
+              if (stolenOrSharedByOther) return { status: "unmentioned" };
             }
             return { status: "covered" };
           }

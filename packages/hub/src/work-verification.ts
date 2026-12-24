@@ -33,7 +33,7 @@ const HISTORICAL_RESOLVED_RE =
 const UNVERIFIED_CLAIM_RE =
   /(?:无法确认|未能确认|尚未核实|无法核实|不能确认|无法核验)(?:本次|当前|该|这项)?(?:(?:工作|任务|工单|委托|执行|结果|修改|改动|修复|重构|构建|测试|产物|交付)(?:是否)?(?:已经|已)?(?:完成|通过|成功|生效|结束|交付|就绪)|(?:是否)?(?:已经|已)(?:完成|通过|修复|生效|交付)(?:本次|当前|该)?(?:工作|任务|修改|改动)?)|\b(?:cannot|can't|could not|unable to)\s+(?:confirm|verify)\s+(?:that\s+|whether\s+)?(?:the\s+|this\s+)?(?:work|task|execution|result|completion|deliverable|fix|changes?)\b/iu;
 const FAILED_TEST_EVIDENCE_RE =
-  /\b[1-9]\d*\s+(?:(?:tests?|specs?|suites?|assertions?|cases?|checks?|errors?)\s+)?failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|\bfailed\s*[:=]\s*[1-9]\d*\b|(?<!\b(?:0|no|zero|without)\s+)\bfailed[ \t]+[1-9]\d*\b(?![ \t]+(?:[\w-]+[ \t]+)?(?:pass(?:ed|ing)?|succeeded|ran|run|executed|total)\b)|\b[1-9]\d*\s+errors?\b|(?:测试结果|测试执行|验收结果|验证结果|单元测试|集成测试|回归测试|验收测试|测试套件|测试用例|测试|单测|类型检查|typecheck)(?:执行|运行|结果)?[ \t]*[:：]?[ \t]*(?:失败|未通过|不通过|未能通过|没有通过|尚未通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?<!\d)[1-9]\d*[ \t]*(?:个|条|项)?[ \t]*(?:[\p{Script=Han}]{0,4})?(?:用例|测试|单测|检查)?[ \t]*(?:失败|未通过|不通过)|(?<!(?:0[ \t]*(?:个|条|项)?|无|零|没有)[ \t]*)(?:失败|未通过|不通过)(?:[ \t]*[:：=][ \t]*|[ \t]*)(?<!\d)[1-9]\d*[ \t]*(?:个|条|项)?(?![ \t]*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|套件)?[ \t]*(?:全部|均|都)?(?:通过|成功|完成|执行|运行))|\b(?:tests?|specs?|suites?|typecheck)\s+(?:did\s+not|didn't|do\s+not|don't|could\s+not|couldn't|failed\s+to)\s+pass\b|\b(?:tests?|typecheck)\s+failed\b/iu;
+  /\b[1-9]\d*\s+(?:(?:tests?|specs?|suites?|assertions?|cases?|checks?|errors?)\s+)?failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|\bfailed\s*[:=]\s*[1-9]\d*\b|\bfailed[ \t]+[1-9]\d*\b(?![ \t]+(?:[\w-]+[ \t]+)?(?:pass(?:ed|ing)?|succeeded|ran|run|executed|total)\b)|\b[1-9]\d*\s+errors?\b|(?:测试结果|测试执行|验收结果|验证结果|单元测试|集成测试|回归测试|验收测试|测试套件|测试用例|测试|单测|类型检查|typecheck)(?:执行|运行|结果)?[ \t]*[:：]?[ \t]*(?:失败|未通过|不通过|未能通过|没有通过|尚未通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?<!\d)[1-9]\d*[ \t]*(?:个|条|项)?[ \t]*(?:单元|集成|回归|验收|核心|关键|新增|相关)?(?:用例|测试|单测|检查|测试项|套件)?[ \t]*(?:失败|未通过|不通过)|(?:失败|未通过|不通过)(?:[ \t]*[:：=][ \t]*|[ \t]*)(?<!\d)[1-9]\d*[ \t]*(?:个|条|项)?(?![ \t]*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|套件)?[ \t]*(?:全部|均|都)?(?:通过|成功|完成|执行|运行))|\b(?:tests?|specs?|suites?|typecheck)\s+(?:did\s+not|didn't|do\s+not|don't|could\s+not|couldn't|failed\s+to)\s+pass\b|\b(?:tests?|typecheck)\s+failed\b/iu;
 const FAILED_BUILD_EVIDENCE_RE =
   /(?:构建|编译|打包)(?:过程|结果|执行|运行)?\s*[:：]?\s*(?:失败|未通过|不通过|未能通过|没有通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|\b(?:build|compile|compilation|bundle)\s+(?:failed|errored|error|did\s+not\s+(?:pass|succeed|complete)|didn't\s+(?:pass|succeed|complete))\b|\berror\s+TS\d{3,5}\b/iu;
 const REVIEW_REJECTION_GAP_RE =
@@ -65,13 +65,19 @@ const NEGATED_COMPARISON_EVIDENCE_RE =
 const POSITIVE_COMPARISON_EVIDENCE_RE =
   /(?:(?:变更前|修改前|优化前|改前|旧版|原先|修复前)\s*[:：=]?\s*\S[\s\S]{0,240}?(?:变更后|修改后|优化后|改后|新版|现在|修复后)\s*[:：=]?\s*\S|(?:对比(?:结果|结论|分析|数据|表格|摘要)|前后(?:对比|差异)|差异(?:对比|分析|摘要|结论))\s*[:：]\s*(?!(?:未|尚|暂|无|没|缺|待|none\b|n\/a\b|missing\b))\S[\s\S]{3,}|\bbefore\b\s*[:：=-]\s*\S[\s\S]{1,240}?\bafter\b\s*[:：=-]\s*\S|\b\S+\s+(?:vs\.?|versus)\s+\S+|@@\s*-\d+(?:,\d+)?\s+\+\d+)/iu;
 
-function sanitizeBenignZeroFailureTokens(clause: string): string {
+export function sanitizeBenignZeroFailureTokens(clause: string): string {
   return clause
-    .replace(/\b0\s*(?:failed|failures?|errors?|warnings?)\b/giu, " zero_err_ok ")
-    .replace(/(?:^|[^\d])0\s*(?:个|条|项)?\s*(?:失败|错误|报错|异常)/gu, " zero_err_ok ")
-    .replace(/(?:无|零|没有)\s*(?:失败|报错|错误|异常|告警)/gu, " zero_err_ok ")
-    .replace(/\b(?:no|without)\s+(?:failures?|errors?|failed\s+tests?)\b/giu, " zero_err_ok ");
+    .replace(/\b(?:0|zero)\s*(?:(?:unit|integration|regression|e2e|test|build|check|case)\s+)?(?:failed|failures?|errors?|warnings?|issues?|problems?|defects?|bugs?)\b/giu, " zero_err_ok ")
+    .replace(/\b(?:failed|failures?|errors?|issues?|problems?)\s*[:=]\s*0\b/giu, " zero_err_ok ")
+    .replace(/\b(?:failed|failures?|errors?)[ \t]+0\b/giu, " zero_err_ok ")
+    .replace(/\b(?:no|without)\s+(?:any\s+)?(?:(?:test|build|check|known|blocking)\s+)?(?:failures?|failed\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\b/giu, " zero_err_ok ")
+    .replace(/(?:^|[^\d])0[ \t]*(?:个|条|项|处|次)?[ \t]*(?:测试|单测|用例|检查|构建|遗留)?[ \t]*(?:失败|未通过|不通过|错误|报错|异常|问题|缺陷)/gu, " zero_err_ok ")
+    .replace(/(?:失败|未通过|不通过|错误|报错|异常|问题|缺陷)[ \t]*[:：=]?[ \t]*0(?:[ \t]*(?:个|条|项|处|次))?(?!\d)/gu, " zero_err_ok ")
+    .replace(/(?:无|零|没有|没|未发现|未见|不存在|不含)[ \t]*(?:任何)?[ \t]*(?:测试|单测|用例|检查|构建|遗留|明显|其他)?[ \t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)/gu, " zero_err_ok ");
 }
+
+const hasFailedTestEvidence = (scrubbed: string): boolean => FAILED_TEST_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(scrubbed));
+const hasFailedBuildEvidence = (scrubbed: string): boolean => FAILED_BUILD_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(scrubbed));
 
 function isDisqualifiedEvidenceClause(rawClause: string): boolean {
   const c = sanitizeBenignZeroFailureTokens(rawClause.trim());
@@ -92,7 +98,7 @@ function isDisqualifiedEvidenceClause(rawClause: string): boolean {
 }
 
 const FILE_OR_SUITE_HEADER_STRIP_RE =
-  /\b(?:test[ \t]+)?(?:files?|suites?)[ \t]*[:=]?[ \t]*\d+[ \t]+(?:pass(?:ed|ing)?|ran|run|executed|total|skipped)\b(?:[ \t]*\(\d+\))?(?:[ \t]*[,|][ \t]*\d+[ \t]+(?:total|skipped)\b(?:[ \t]*\(\d+\))?)*|\b\d+[ \t]+(?:test[ \t]+)?(?:files?|suites?)[ \t]+(?:pass(?:ed|ing)?|ran|run|executed|total)\b|(?:测试文件|测试套件)[ \t]*[:：=]?[ \t]*\d+[ \t]*(?:个|条|项)?[ \t]*(?:通过|执行|运行|完成)?|\d+[ \t]*(?:个|条|项)?[ \t]*(?:测试文件|测试套件)[ \t]*(?:全部|均)?(?:通过|执行|运行|完成)/giu;
+  /(?:^|(?<=[\s:：;；。,，(\[]))(?:[-*•✓✔×✗❯][ \t]*)?(?:(?:test[ \t]+)?(?:files?|suites?)|测试文件|测试套件)(?=[ \t]*[:：=\d])[^\r\n；;。]*?(?=(?:[\r\n；;。]|\bTests?[ \t]*(?:[:=]|\d)|测试用例[ \t]*(?:[:：]|\d)|$))|(?:^|(?<=[\s:：;；。,，(\[]))\d+[ \t]*(?:(?:个|条|项)?[ \t]*(?:测试文件|测试套件)|(?:test[ \t]+)?(?:files?|suites?))\b[^\r\n；;。，,]*/giu;
 const ZERO_TEST_EXECUTION_RE =
   /\b0\s+(?:(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed|total)\b|\b(?:pass(?:ed)?|ran|run|executed|total(?:\s+tests?)?)\s*[:=]\s*0\b|\b0\s*\/\s*0\b|(?:^|[^\d])0\s*(?:个|条|项)?\s*(?:测试|单测|用例)?\s*(?:通过|执行|运行)|(?:共(?:计)?|总计|执行|运行)(?:了)?\s*[:：=]?\s*0\s*(?:个|条|项)?\s*(?:测试|单测|用例)?/iu;
 const POSITIVE_TEST_CASE_COUNT_RE =
@@ -118,7 +124,7 @@ function extractValidEvidenceClauses(scrubbed: string, frozenAcceptanceRaw?: str
 }
 
 function hasVerifiedTestEvidence(scrubbed: string, acceptanceRaw?: string): boolean {
-  if (!scrubbed || FAILED_TEST_EVIDENCE_RE.test(scrubbed) || SKIPPED_TEST_RE.test(scrubbed)) return false;
+  if (!scrubbed || hasFailedTestEvidence(scrubbed) || SKIPPED_TEST_RE.test(scrubbed)) return false;
   const withoutFileHeaders = scrubbed.replace(FILE_OR_SUITE_HEADER_STRIP_RE, " ");
   const caseCountText = withoutFileHeaders.replace(/\bPASS[ \t]+\S+\.(?:test|spec)\.[A-Za-z0-9]+/giu, " ");
   if ((ZERO_TEST_EXECUTION_RE.test(caseCountText) || /\bTests?[ \t]*[:=]/i.test(caseCountText)) && !POSITIVE_TEST_CASE_COUNT_RE.test(caseCountText)) {
@@ -129,7 +135,7 @@ function hasVerifiedTestEvidence(scrubbed: string, acceptanceRaw?: string): bool
 }
 
 function hasVerifiedBuildEvidence(scrubbed: string, acceptanceRaw?: string): boolean {
-  if (!scrubbed || FAILED_BUILD_EVIDENCE_RE.test(scrubbed) || SKIPPED_OR_INCOMPLETE_BUILD_RE.test(scrubbed)) return false;
+  if (!scrubbed || hasFailedBuildEvidence(scrubbed) || SKIPPED_OR_INCOMPLETE_BUILD_RE.test(scrubbed)) return false;
   const clauses = extractValidEvidenceClauses(scrubbed, acceptanceRaw);
   return clauses.some((c) => POSITIVE_BUILD_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
 }
@@ -281,7 +287,7 @@ export function detectReportVerificationGap(
   const clean = text?.trim();
   if (!clean) return undefined;
   const scrubbed = stripHistoricalResolvedClauses(clean);
-  if (FAILED_TEST_EVIDENCE_RE.test(scrubbed) || FAILED_BUILD_EVIDENCE_RE.test(scrubbed)) {
+  if (hasFailedTestEvidence(scrubbed) || hasFailedBuildEvidence(scrubbed)) {
     return { status: "failed", reason: "证据显示测试、构建或验证未通过。" };
   }
   if (ACK_ONLY_DELIVERABLE_RE.test(clean)) {
@@ -302,14 +308,15 @@ export function detectReviewRejectionGap(
   const clean = reviewText?.trim();
   if (!clean || clean === "[COORDINATOR_OK]" || isDeferredReviewReply(clean)) return undefined;
   const scrubbed = stripHistoricalResolvedClauses(clean);
-  if (SKIPPED_TEST_RE.test(scrubbed) || SKIPPED_OR_INCOMPLETE_BUILD_RE.test(scrubbed) || UNVERIFIED_CLAIM_RE.test(scrubbed)) {
+  const sanitized = sanitizeBenignZeroFailureTokens(scrubbed);
+  if (SKIPPED_TEST_RE.test(sanitized) || SKIPPED_OR_INCOMPLETE_BUILD_RE.test(sanitized) || UNVERIFIED_CLAIM_RE.test(sanitized)) {
     return { status: "unverifiable", reason: "主脑复核认定结果无法确认或测试/构建尚未完成。" };
   }
-  if (FAILED_TEST_EVIDENCE_RE.test(scrubbed) || FAILED_BUILD_EVIDENCE_RE.test(scrubbed)) {
+  if (FAILED_TEST_EVIDENCE_RE.test(sanitized) || FAILED_BUILD_EVIDENCE_RE.test(sanitized)) {
     return { status: "failed", reason: "主脑复核认定测试、构建或验证未通过。" };
   }
-  if (!REVIEW_REJECTION_GAP_RE.test(scrubbed)) return undefined;
-  const isFailed = /(?:失败|未通过|不通过)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|\bfailed\b/iu.test(scrubbed);
+  if (!REVIEW_REJECTION_GAP_RE.test(sanitized)) return undefined;
+  const isFailed = /(?:失败|未通过|不通过)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|\bfailed\b/iu.test(sanitized);
   return {
     status: isFailed ? "failed" : "unverifiable",
     reason: isFailed ? "主脑复核认定测试或验证未通过。" : "主脑复核认定缺少必需的验收证据。",
@@ -490,10 +497,10 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
     const rawTxt = input.readEvidenceText?.(att.id)?.trim();
     if (rawTxt) attEvidenceTexts.push({ id: att.id, scrubbed: stripHistoricalResolvedClauses(rawTxt) });
   }
-  const hasAnyTestFail = FAILED_TEST_EVIDENCE_RE.test(scrubbedCombined)
-    || attEvidenceTexts.some((a) => FAILED_TEST_EVIDENCE_RE.test(a.scrubbed));
-  const hasAnyBuildFail = FAILED_BUILD_EVIDENCE_RE.test(scrubbedCombined)
-    || attEvidenceTexts.some((a) => FAILED_BUILD_EVIDENCE_RE.test(a.scrubbed));
+  const hasAnyTestFail = hasFailedTestEvidence(scrubbedCombined)
+    || attEvidenceTexts.some((a) => hasFailedTestEvidence(a.scrubbed));
+  const hasAnyBuildFail = hasFailedBuildEvidence(scrubbedCombined)
+    || attEvidenceTexts.some((a) => hasFailedBuildEvidence(a.scrubbed));
 
   const deliverableCriterion = criteria[criteria.length - 1]!;
   const explicitIds = new Set((input.requiredCriteria ?? []).map((c) => c.id.trim()));

@@ -53,16 +53,28 @@ export function mergeOutgoingResolutionIntoSituationInDoc(
   let maxRepliedAt = sit.repliedAt ?? 0;
   for (const ev of evals) {
     if (!ev) continue;
-    for (const id of ev.settledMessageIds ?? []) if (id) settledSet.add(id);
     if (ev.latestReply) maxRepliedAt = Math.max(maxRepliedAt, ev.latestReply.occurredAt);
     if (ev.promiseEvent) maxRepliedAt = Math.max(maxRepliedAt, ev.promiseEvent.occurredAt);
+    const evOpenPromises = new Set<string>();
     for (const [ak, nextP] of Object.entries(ev.anchorPromises ?? {})) {
       const prev = map[ak];
       const promisedAt = Math.max(prev?.promisedAt ?? 0, nextP.promisedAt);
       const promiseEventId = nextP.promisedAt >= (prev?.promisedAt ?? 0) ? (nextP.promiseEventId ?? prev?.promiseEventId) : prev?.promiseEventId;
       const maxComp = Math.max(prev?.completedAt ?? 0, nextP.completedAt ?? 0);
-      map[ak] = compact({ promisedAt, promiseEventId, completedAt: maxComp >= promisedAt ? maxComp : undefined });
+      const merged = compact({ promisedAt, promiseEventId, completedAt: maxComp >= promisedAt ? maxComp : undefined });
+      map[ak] = merged;
       maxRepliedAt = Math.max(maxRepliedAt, promisedAt, maxComp);
+      if ((merged.completedAt ?? 0) < merged.promisedAt) {
+        // Newer promise overrides any earlier settled mark on the same anchor (`#101` Row 4).
+        settledSet.delete(ak);
+        evOpenPromises.add(ak);
+      }
+    }
+    for (const id of ev.settledMessageIds ?? []) {
+      if (!id || evOpenPromises.has(id)) continue;
+      settledSet.add(id);
+      const p = map[id];
+      if (p && (p.completedAt ?? 0) < p.promisedAt) map[id] = { ...p, completedAt: Math.max(maxRepliedAt, p.promisedAt) };
     }
   }
   if (fallbackPromise && !Object.values(map).some((p) => p.promiseEventId === fallbackPromise.id)) {
@@ -74,10 +86,6 @@ export function mergeOutgoingResolutionIntoSituationInDoc(
       map[pAnchor] = compact({ promisedAt, promiseEventId: fallbackPromise.id, completedAt: maxComp >= promisedAt ? maxComp : undefined });
       maxRepliedAt = Math.max(maxRepliedAt, promisedAt);
     }
-  }
-  for (const id of settledSet) {
-    const p = map[id];
-    if (p && (p.completedAt ?? 0) < p.promisedAt) map[id] = { ...p, completedAt: Math.max(maxRepliedAt, p.promisedAt) };
   }
   if (maxRepliedAt > 0) sit.repliedAt = maxRepliedAt;
   if (Object.keys(map).length > 0) {

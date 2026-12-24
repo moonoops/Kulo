@@ -271,13 +271,15 @@ export class AssistantCoordinator {
     const isPreCritical = isCriticalSafetyAlert({ sourceApp: d.appId, title: input.decision?.title ?? d.appLabel, summary: d.digest })
       || input.events.some((e) => isCriticalSafetyAlert({ sourceApp: e.appId, title: e.title, summary: e.body }));
 
+    const origEvents = input.events;
+    const origMatter = matterIdentity;
     // Stage 2 Pre-Delivery Live Outgoing Reply Recheck (exempt mandatory deterministic watch rules & critical safety alerts, `#56` B4)
-    const liveOutgoing: S.OutgoingResolutionEval = input.events.length
-      ? await h.ledger.inspectOutgoingResolution({ events: input.events, situationKey: cleanKey, matter: matterIdentity })
+    const liveOutgoing: S.OutgoingResolutionEval = origEvents.length
+      ? await h.ledger.inspectOutgoingResolution({ events: origEvents, situationKey: cleanKey, matter: origMatter })
       : { replied: false, settled: false };
     if (liveOutgoing.replied && liveOutgoing.settled && !hasDet && !isPreCritical) {
       await this.#commitItems((doc, ts) => S.settleSituationAnchorsInDoc(doc, {
-        situationId: sitId, sourceApp: d.appId, matter: matterIdentity,
+        situationId: sitId, sourceApp: d.appId, matter: origMatter,
         settledMessageIds: liveOutgoing.settledMessageIds ?? incomingMsgIds, now: ts,
       }));
       if (recipient) {
@@ -288,19 +290,15 @@ export class AssistantCoordinator {
     }
     let activeBatchEvents = !hasDet && !isPreCritical && liveOutgoing.settledEventIds?.length && liveOutgoing.unsettledEvents?.length
       ? liveOutgoing.unsettledEvents
-      : input.events;
-    let effMatter = activeBatchEvents !== input.events
-      ? (S.buildAssistantMatterIdentity(activeBatchEvents) ?? matterIdentity)
-      : matterIdentity;
-    let effIncomingMsgIds = activeBatchEvents !== input.events
+      : origEvents;
+    let effMatter = activeBatchEvents !== origEvents
+      ? (S.buildAssistantMatterIdentity(activeBatchEvents) ?? origMatter)
+      : origMatter;
+    let effIncomingMsgIds = activeBatchEvents !== origEvents
       ? S.collectIncomingMessageIds(activeBatchEvents)
       : incomingMsgIds;
     const partialPromiseEv = (liveOutgoing.replied && !liveOutgoing.settled ? liveOutgoing.promiseEvent : undefined)
-      ?? (!input.events.length ? input.outgoingPromiseEvent : undefined);
-    const anyOpenPromiseEv = (!liveOutgoing.settled ? liveOutgoing.promiseEvent : undefined) ?? input.outgoingPromiseEvent;
-    const hasPreCardOpenPromise = Boolean(
-      anyOpenPromiseEv || Object.values(liveOutgoing.anchorPromises ?? {}).some((p) => (p.completedAt ?? 0) < p.promisedAt),
-    );
+      ?? (!origEvents.length ? input.outgoingPromiseEvent : undefined);
     const keys = recipient && eventReceiptKeys(input.events, target, input.decision?.candidateRules ? undefined : requested);
     if (recipient) {
       recipient.topicId = target;
@@ -344,24 +342,29 @@ export class AssistantCoordinator {
           if (recipient) recipient.outcome = "deduplicated";
           return null;
         }
-        const recheckOut = activeBatchEvents.length
-          ? await h.ledger.inspectOutgoingResolution({ events: activeBatchEvents, situationKey: cleanKey, matter: effMatter })
+        const recheckOut = origEvents.length
+          ? await h.ledger.inspectOutgoingResolution({ events: origEvents, situationKey: cleanKey, matter: origMatter })
           : undefined;
         if (recheckOut?.replied && recheckOut.settled && !hasDet && !isPreCritical) {
           S.settleSituationAnchorsInDoc(doc, {
-            situationId: sitId, sourceApp: d.appId, matter: effMatter,
-            settledMessageIds: mergeIds(liveOutgoing.settledMessageIds, recheckOut.settledMessageIds) ?? effIncomingMsgIds, now: ts,
+            situationId: sitId, sourceApp: d.appId, matter: origMatter,
+            settledMessageIds: recheckOut.settledMessageIds ?? incomingMsgIds, now: ts,
           });
           if (recipient) { recipient.outcome = "suppressed"; recipient.reason = "already_replied"; }
           return null;
         }
+        const pCardEvents = !hasDet && !isPreCritical && recheckOut?.settledEventIds?.length && recheckOut.unsettledEvents?.length
+          ? recheckOut.unsettledEvents
+          : (recheckOut ? origEvents : activeBatchEvents);
+        const pCardMatter = pCardEvents !== origEvents ? (S.buildAssistantMatterIdentity(pCardEvents) ?? origMatter) : origMatter;
+        const pCardIncomingIds = pCardEvents !== origEvents ? S.collectIncomingMessageIds(pCardEvents) : incomingMsgIds;
         const card = S.upsertAssistantCardInDoc(doc, compact({
           situationId: sitId, situationKey: cleanKey, kind: "alert" as const, sourceApp: d.appId,
-          matterIdentity: effMatter, incomingMessageIds: effIncomingMsgIds,
+          matterIdentity: pCardMatter, incomingMessageIds: pCardIncomingIds,
           linkedTopicId: keys && target !== "root" ? target : undefined,
           sourceLabel: d.appLabel, title: pTitle, summary: pSummary, eventIds: d.eventIds, now: ts,
         }));
-        S.mergeOutgoingResolutionIntoSituationInDoc(doc, sitId, [liveOutgoing, recheckOut], partialPromiseEv);
+        S.mergeOutgoingResolutionIntoSituationInDoc(doc, sitId, recheckOut ? [recheckOut] : [liveOutgoing], recheckOut ? (!recheckOut.settled ? recheckOut.promiseEvent : undefined) : partialPromiseEv);
         doc.situations[sitId]!.status = "open";
         if (keys && preIds.length) S.recordWatchRulesTriggeredInDoc(doc, preIds, ts, sitId);
         return card;
@@ -411,26 +414,30 @@ export class AssistantCoordinator {
     const rawTitle = dec.title || input.decision?.title || d.appLabel, rawSummary = dec.summary || d.digest;
     const title = this.#rd(rawTitle, 80), summary = this.#rd(rawSummary, 300);
     const isCritical = isPreCritical || isCriticalSafetyAlert({ sourceApp: d.appId, title, summary });
-    // Post-inference live outgoing recheck BEFORE any ignore / FYI cap drop / resolve_item exit (`#95` Row 4).
-    const postCoordOut = activeBatchEvents.length
-      ? await h.ledger.inspectOutgoingResolution({ events: activeBatchEvents, situationKey: cleanKey, matter: effMatter })
+    // Post-inference live outgoing recheck on the FULL original batch BEFORE any ignore/FYI/resolve exit (`#101` Row 4).
+    const postCoordOut = origEvents.length
+      ? await h.ledger.inspectOutgoingResolution({ events: origEvents, situationKey: cleanKey, matter: origMatter })
       : undefined;
     if (postCoordOut?.replied && postCoordOut.settled && !hasDet && !isCritical) {
       await this.#commitItems((doc, ts) => S.settleSituationAnchorsInDoc(doc, {
-        situationId: sitId, sourceApp: d.appId, matter: effMatter,
-        settledMessageIds: mergeIds(liveOutgoing.settledMessageIds, postCoordOut.settledMessageIds) ?? effIncomingMsgIds, now: ts,
+        situationId: sitId, sourceApp: d.appId, matter: origMatter,
+        settledMessageIds: postCoordOut.settledMessageIds ?? incomingMsgIds, now: ts,
       }));
       if (recipient) { recipient.outcome = "suppressed"; recipient.reason = "already_replied"; }
       return;
     }
-    if (postCoordOut && !hasDet && !isCritical && postCoordOut.settledEventIds?.length && postCoordOut.unsettledEvents?.length) {
-      activeBatchEvents = postCoordOut.unsettledEvents;
-      effMatter = S.buildAssistantMatterIdentity(activeBatchEvents) ?? effMatter;
-      effIncomingMsgIds = S.collectIncomingMessageIds(activeBatchEvents);
+    if (postCoordOut && !hasDet && !isCritical) {
+      activeBatchEvents = postCoordOut.settledEventIds?.length && postCoordOut.unsettledEvents?.length
+        ? postCoordOut.unsettledEvents
+        : origEvents;
+      effMatter = activeBatchEvents !== origEvents ? (S.buildAssistantMatterIdentity(activeBatchEvents) ?? origMatter) : origMatter;
+      effIncomingMsgIds = activeBatchEvents !== origEvents ? S.collectIncomingMessageIds(activeBatchEvents) : incomingMsgIds;
     }
-    const openPromiseEv = (!postCoordOut?.settled ? postCoordOut?.promiseEvent : undefined) ?? anyOpenPromiseEv;
-    const hasOpenPromise = hasPreCardOpenPromise || Boolean(
-      openPromiseEv || Object.values(postCoordOut?.anchorPromises ?? {}).some((p) => (p.completedAt ?? 0) < p.promisedAt),
+    const latestPreCommitOut = postCoordOut ?? liveOutgoing;
+    const openPromiseEv = (!latestPreCommitOut.settled ? latestPreCommitOut.promiseEvent : undefined)
+      ?? (!origEvents.length ? input.outgoingPromiseEvent : undefined);
+    const hasOpenPromise = Boolean(
+      openPromiseEv || Object.values(latestPreCommitOut.anchorPromises ?? {}).some((p) => (p.completedAt ?? 0) < p.promisedAt),
     );
     if ((dec.action === "ignore" || dec.action === "resolve_item") && hasOpenPromise) {
       dec = { ...dec, action: "upsert_card", kind: "alert", title: rawTitle, summary: rawSummary };
@@ -491,28 +498,31 @@ export class AssistantCoordinator {
       S.ensureAssistantState(doc);
       if (!S.isAssistantAppActive(doc, d.appId)) return null;
       let cardIncomingIds = effIncomingMsgIds, cardMatter = effMatter;
-      let settledIds = mergeIds(liveOutgoing.settledMessageIds, postCoordOut?.settledMessageIds);
-      const recheckOut = activeBatchEvents.length
-        ? await h.ledger.inspectOutgoingResolution({ events: activeBatchEvents, situationKey: cleanKey, matter: cardMatter })
+      // Final commit-tx recheck MUST inspect the full original batch (`origEvents`) and overwrite stale per-anchor state (`#101` Row 4).
+      const recheckOut = origEvents.length
+        ? await h.ledger.inspectOutgoingResolution({ events: origEvents, situationKey: cleanKey, matter: origMatter })
         : undefined;
+      const latestOut = recheckOut ?? latestPreCommitOut;
+      let settledIds = latestOut.settledMessageIds;
       if (recheckOut && !hasDet && !isCritical) {
         if (recheckOut.replied && recheckOut.settled) {
           S.settleSituationAnchorsInDoc(doc, {
-            situationId: sitId, sourceApp: d.appId, matter: cardMatter,
-            settledMessageIds: mergeIds(settledIds, recheckOut.settledMessageIds) ?? cardIncomingIds, now: ts,
+            situationId: sitId, sourceApp: d.appId, matter: origMatter,
+            settledMessageIds: recheckOut.settledMessageIds ?? incomingMsgIds, now: ts,
           });
           if (recipient) { recipient.outcome = "suppressed"; recipient.reason = "already_replied"; }
           return null;
         }
-        if (recheckOut.settledEventIds?.length && recheckOut.unsettledEvents?.length) {
-          cardIncomingIds = S.collectIncomingMessageIds(recheckOut.unsettledEvents);
-          cardMatter = S.buildAssistantMatterIdentity(recheckOut.unsettledEvents) ?? cardMatter;
-          settledIds = mergeIds(settledIds, recheckOut.settledMessageIds);
-        }
+        const finalEvents = recheckOut.settledEventIds?.length && recheckOut.unsettledEvents?.length
+          ? recheckOut.unsettledEvents
+          : origEvents;
+        cardIncomingIds = finalEvents !== origEvents ? S.collectIncomingMessageIds(finalEvents) : incomingMsgIds;
+        cardMatter = finalEvents !== origEvents ? (S.buildAssistantMatterIdentity(finalEvents) ?? origMatter) : origMatter;
       }
-      const finalPromiseEv = (!recheckOut?.settled ? recheckOut?.promiseEvent : undefined) ?? openPromiseEv;
-      const finalOpenPromise = hasOpenPromise || Boolean(
-        finalPromiseEv || Object.values(recheckOut?.anchorPromises ?? {}).some((p) => (p.completedAt ?? 0) < p.promisedAt),
+      const finalPromiseEv = (!latestOut.settled ? latestOut.promiseEvent : undefined)
+        ?? (!origEvents.length ? openPromiseEv : undefined);
+      const finalOpenPromise = Boolean(
+        finalPromiseEv || Object.values(latestOut.anchorPromises ?? {}).some((p) => (p.completedAt ?? 0) < p.promisedAt),
       );
       const live = allowMerge && prior ? doc.items.find((i) => i.id === prior.id) : undefined;
       if (allowMerge && prior && !live && doc.situations[prior.situationId]?.status === "dismissed") return null;
@@ -547,7 +557,7 @@ export class AssistantCoordinator {
         linkedTopicId: keys && target !== "root" ? target : undefined,
         sourceLabel: d.appLabel, envName, title, summary, snapshotRef: snapRef, eventIds: d.eventIds, now: ts, rulesOnly: input.rulesOnly,
       }));
-      S.mergeOutgoingResolutionIntoSituationInDoc(doc, tSitId, [liveOutgoing, postCoordOut, recheckOut], finalPromiseEv);
+      S.mergeOutgoingResolutionIntoSituationInDoc(doc, tSitId, [latestOut], finalPromiseEv);
       if (keys && !quietSuppressed && effectivePreIds.length) S.recordWatchRulesTriggeredInDoc(doc, effectivePreIds, ts, tSitId);
       return { sitId: tSitId, kind: card.kind, topicId: doc.situations[tSitId]?.linkedTopicId };
     });

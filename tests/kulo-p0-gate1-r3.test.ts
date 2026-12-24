@@ -10,7 +10,7 @@ import { doesOutgoingMatchMatter, evaluateOutgoingResolution } from "../packages
 import { AssistantProactiveWakeService } from "../packages/hub/src/assistant-proactive.js";
 import {
   AssistantDoc, createWatchRuleInDoc, ensureAssistantState,
-  settleOutgoingBatchInDoc, upsertAssistantCardInDoc, type AssistantDurableState,
+  mergeOutgoingResolutionIntoSituationInDoc, settleOutgoingBatchInDoc, upsertAssistantCardInDoc, type AssistantDurableState,
 } from "../packages/hub/src/assistant-state.js";
 import { AppleHealthService } from "../packages/hub/src/connectors/apple-health-service.js";
 import { createSqliteHealthEventLogPort } from "../packages/hub/src/connectors/health-watch-bridge.js";
@@ -24,7 +24,7 @@ import {
   ProactiveDeliveryDoc, proactiveDeliveryKey, publicationRef, wakeConsumptionRef,
 } from "../packages/hub/src/proactive-delivery.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
-import { workerRelayKey, workerRelayOwnerKey } from "../packages/hub/src/scheduler-relay.js";
+import { extractCombinedMemberReplySlice, workerRelayKey, workerRelayOwnerKey } from "../packages/hub/src/scheduler-relay.js";
 import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { captureDelegation } from "../packages/hub/src/ticket-delegation.js";
 import { ContentPublicationEntry, KuloUserEntry, type ContentPublicationData } from "../packages/hub/src/ui-cards.js";
@@ -1369,5 +1369,274 @@ describe("Astra Gate 1 R5 (#95) — All 4 Residual Counterexamples", () => {
     expect(readTicketDeliveryReceipt(stR7.tickets["T-R5-04"]!)).toBeUndefined();
     expect(readTicketDeliveryReceipt(stR7.tickets["T-R5-05"]!)?.publicationRef).toBe(`entry:${cid}:${pub5Id}`);
     expect(readTicketDeliveryReceipt(stR7.tickets["T-R5-06"]!)?.publicationRef).toBe(`entry:${cid}:${pub6Id}`);
+  });
+});
+
+describe("Astra Gate 1 R6 (#101) — Structural Root-Cause Regression Matrix", () => {
+  it("R6 Row 4 (MF-04/05): rechecks FULL original batch inside commit tx and lets newer promise on A override earlier '收到' settlement so completing B keeps the card open", async () => {
+    const baseTs = 1_700_005_000_000, chatId = "oc_r6_row4_recheck";
+    const sitKey = `lark:work:${chatId}`, sitId = situationIdFromKey(sitKey);
+    const fx = await createHubFixture({ enableLocalEnv: false, respond: () => txt("ok") });
+    await fx.hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      ensureAssistantState(doc);
+      doc.enabled = true;
+      doc.lark = { enabled: true, selectedProfiles: ["work"] };
+    }, BG);
+
+    const ingest = async (suffix: string, events: P.RawConnectorEvent[]) =>
+      (await fx.hub.assistantLedger.ingestBatch(
+        "local",
+        { batchId: `r6-${suffix}`, driverId: "lark-cli", streamId: "r6:lark:work", sourceEpoch: "v1", cursorAfter: suffix, events },
+        idFn,
+      )).inserted;
+
+    const inEvs = await ingest("r6-in", [
+      { nativeEventId: "r6-a", eventVersion: "v1", appId: "lark:work", appLabel: "飞书", threadHint: chatId, sender: "甲", title: "交付群", body: "方案终稿发一下", occurredAt: baseTs + 10, direction: "incoming", fidelity: "structured", messageMeta: { chatId, chatType: "group", messageId: "om_r6_a", messagePosition: "1" } },
+      { nativeEventId: "r6-b", eventVersion: "v1", appId: "lark:work", appLabel: "飞书", threadHint: chatId, sender: "乙", title: "交付群", body: "部署清单确认下", occurredAt: baseTs + 20, direction: "incoming", fidelity: "structured", messageMeta: { chatId, chatType: "group", messageId: "om_r6_b", messagePosition: "2" } },
+    ]);
+
+    // Step 1: During Coordinator inference, A gets "收到" (settled), while B remains unanswered.
+    // Step 2: While card commit is queued (right before final `recheckOut`), A sends follow-up promise "我明天补充"!
+    let inspectCalls = 0;
+    const origInspect = fx.hub.assistantLedger.inspectOutgoingResolution.bind(fx.hub.assistantLedger);
+    vi.spyOn(fx.hub.assistantLedger, "inspectOutgoingResolution").mockImplementation(async (args) => {
+      inspectCalls++;
+      if (inspectCalls === 3) {
+        await ingest("r6-promise-queued", [
+          { nativeEventId: "r6-out-a-promise", eventVersion: "v1", appId: "lark:work", appLabel: "飞书", threadHint: chatId, sender: "我", title: "交付群", body: "我明天补充", occurredAt: baseTs + 80, direction: "outgoing", fidelity: "structured", messageMeta: { chatId, chatType: "group", messageId: "om_r6_out_a2", replyToMessageId: "om_r6_a", messagePosition: "4" } },
+        ]);
+      }
+      return origInspect(args);
+    });
+    vi.spyOn(fx.hub.ambientModel, "completeZeroToolJson").mockImplementation(async () => {
+      await ingest("r6-ack-mid", [
+        { nativeEventId: "r6-out-a-ack", eventVersion: "v1", appId: "lark:work", appLabel: "飞书", threadHint: chatId, sender: "我", title: "交付群", body: "收到", occurredAt: baseTs + 50, direction: "outgoing", fidelity: "structured", messageMeta: { chatId, chatType: "group", messageId: "om_r6_out_a1", replyToMessageId: "om_r6_a", messagePosition: "3" } },
+      ]);
+      return JSON.stringify({ action: "upsert_card", kind: "fyi", title: "交付群待办", summary: "群内两条消息" });
+    });
+
+    const dig = await fx.hub.assistantLedger.recordDigest({
+      createdAt: baseTs + 30, appId: "lark:work", appLabel: "飞书", threadHint: chatId, category: "work",
+      disposition: "notify_brain", urgency: "normal", digest: "两条群消息",
+      eventIds: inEvs.map((e) => e.id), situationKey: sitKey,
+    }, idFn);
+    fx.hub.assistantCoordinator.enqueueEscalation({ digest: dig, events: inEvs });
+    await fx.hub.assistantCoordinator.waitIdle();
+
+    const snap1 = (await fx.hub.harness.snapshot(AssistantDoc, BG))!;
+    expect(inspectCalls).toBeGreaterThanOrEqual(3);
+    expect(snap1.items.some((i) => i.situationId === sitId)).toBe(true);
+    expect(snap1.situations[sitId]?.anchorPromises?.om_r6_a?.promisedAt).toBe(baseTs + 80);
+    expect(snap1.situations[sitId]?.anchorPromises?.om_r6_a?.completedAt).toBeUndefined();
+    expect(snap1.situations[sitId]?.incomingMessageIds).toEqual(expect.arrayContaining(["om_r6_a", "om_r6_b"]));
+
+    // Completing B MUST NOT archive the card because A still has an open promise!
+    const outB = await ingest("r6-b-done", [
+      { nativeEventId: "r6-out-b-done", eventVersion: "v1", appId: "lark:work", appLabel: "飞书", threadHint: chatId, sender: "我", title: "交付群", body: "已完成", occurredAt: baseTs + 120, direction: "outgoing", fidelity: "structured", messageMeta: { chatId, chatType: "group", messageId: "om_r6_out_b1", replyToMessageId: "om_r6_b", messagePosition: "5" } },
+    ]);
+    await fx.hub.assistantCoordinator.resolvePassiveCardsForOutgoingReply(outB, BG);
+    const snap2 = (await fx.hub.harness.snapshot(AssistantDoc, BG))!;
+    expect(snap2.items.some((i) => i.situationId === sitId)).toBe(true);
+    expect(snap2.situations[sitId]?.status).toBe("open");
+
+    // Direct helper check: chronological evals where later eval adds an open promise on A MUST override earlier settled A.
+    const doc = { revision: 1, enabled: true, mutedApps: [], backgroundModel: { mode: "off", revision: 1 }, assistantRevision: 1, situations: {}, items: [] } as unknown as AssistantDurableState;
+    ensureAssistantState(doc);
+    upsertAssistantCardInDoc(doc, {
+      situationId: "sit_override", situationKey: "lark:work:oc_ov", kind: "fyi", sourceApp: "lark:work", sourceLabel: "飞书",
+      title: "交付群", summary: "A/B", incomingMessageIds: ["om_a", "om_b"], now: baseTs,
+    });
+    mergeOutgoingResolutionIntoSituationInDoc(doc, "sit_override", [
+      { settledMessageIds: ["om_a"] },
+      { anchorPromises: { om_a: { promisedAt: baseTs + 80, promiseEventId: "ev-p1" } } },
+    ]);
+    expect(doc.situations.sit_override?.anchorPromises?.om_a?.completedAt).toBeUndefined();
+    expect(doc.situations.sit_override?.incomingMessageIds).toEqual(["om_a", "om_b"]);
+  });
+
+  it("R6 Row 5 (MF-06): strips full piped file/suite summary segments and normalizes benign zero-failure phrases before failure regexes", () => {
+    const mk = (report: string): P.TicketRecord => {
+      const t = {
+        id: "T-R6-ROW5", commandId: "cmd-r6-r5", title: "单测核验", goal: "修复逻辑", scope: "src/",
+        acceptance: "测试通过", role: "coder", status: "ready" as const, envId: "local", workspaceDir: ".",
+        workerConversationId: 42, runEpoch: 1, createdAt: 1, updatedAt: 2,
+        latestReport: { state: "ready" as const, summary: report, deliverable: report, at: 2 },
+      } as P.TicketRecord;
+      freezeTicketAcceptance(t);
+      return t;
+    };
+
+    for (const unverified of [
+      "Test Files 1 skipped | 1 passed (2)\nTests: 0 failed, 0 executed",
+      "Test Files 1 skipped | 1 passed (2), Tests: 0 failed, 0 executed",
+      "Vitest: Test Files 1 skipped | 1 passed (2)\nTests: 0 failed, 0 executed",
+      "Test Files 1 skipped | 1 passed (2)",
+      "Test Suites: 1 skipped | 1 passed (2); Tests: 0 passed, 0 executed",
+      "测试文件 1 个跳过 | 1 个通过 (2)；测试用例：0 个失败，0 个执行",
+    ]) {
+      const res = evaluateWorkVerification({ ticket: mk(unverified), authorizationCurrent: true, now: 10 });
+      expect(res.verdict, unverified).toBe("unverifiable");
+    }
+
+    for (const accepted of [
+      "单元测试全部通过，12 个用例无失败",
+      "12 个用例无失败，单元测试全部通过",
+      "单元测试全部通过，12 个用例没有失败，无报错",
+      "Test Files 1 skipped | 1 passed (2)\nTests 12 passed (12)",
+      "0 个失败 12 个单元测试通过",
+    ]) {
+      const res = evaluateWorkVerification({ ticket: mk(accepted), authorizationCurrent: true, now: 11 });
+      expect(res.verdict, accepted).toBe("accepted");
+    }
+
+    for (const rework of [
+      "单元测试 12 通过，失败 1 个",
+      "10 个用例失败",
+      "Test Files 1 failed | 1 passed (2)\nTests: 1 failed, 5 passed",
+      "125 passed, 2 failed",
+    ]) {
+      const res = evaluateWorkVerification({ ticket: mk(rework), authorizationCurrent: true, now: 12 });
+      expect(res.verdict, rework).toBe("rework");
+    }
+  });
+
+  it("R6 Row 6 & Row 7 (MF-07): binds claimed_inline strictly to original kulo_dispatch, enforces shared-deliverable exclusivity, and strips zero-failure/no-issue phrases per ticket", async () => {
+    const now = Date.now();
+    const fx = await createHubFixture({ enableLocalEnv: true, respond: () => txt("ok") });
+    const cid = Number(fx.hub.rootConversation.id);
+    const proj = await fx.hub.projects.create({
+      commandId: "cmd-r6-r67-proj", name: "Gate1R6Proj", deviceId: "local",
+      workspaceDir: `${fx.localEnvRoot}/gate1-r6-proj`, createDirectory: true,
+    });
+
+    const sharedDeliv = "核心接口压力测试已通过，P99 延迟稳定在 18ms 内。";
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc), pRec = (await tx.doc(KuloProjectsDoc)).projects[proj.id]!;
+      const hash = projectScopeKey(pRec), ownerKey = await workerRelayOwnerKey(tx, cid);
+      st.topics!.root!.projectId = proj.id;
+
+      const mkTk = async (id: string, title: string, memberName: string, deliverable: string, inline = false) => {
+        const tk = {
+          id, commandId: `cmd-${id}`, title, goal: "专项核验", scope: "src/", role: memberName,
+          agentAssignment: { agentId: `ag-${id}`, source: "explicit" as const, requestedName: memberName },
+          status: "ready" as const, envId: "local", workspaceDir: pRec.workspaceDir,
+          projectId: proj.id, projectRevision: pRec.revision, directoryId: pRec.directoryId, grantRevision: pRec.grantRevision,
+          originTopicId: "root", originConversationId: cid, originProjectId: proj.id,
+          workerConversationId: cid + 2_100 + Object.keys(st.tickets).length, runEpoch: 1, createdAt: now, updatedAt: now,
+          relayOwnerKey: ownerKey, deliveryClaim: inline ? ("claimed_inline" as const) : ("escalated" as const),
+          latestReport: { state: "ready" as const, summary: deliverable, deliverable, at: now },
+        } as P.TicketRecord;
+        freezeTicketAcceptance(tk);
+        await captureDelegation(tx, tk, `fp-${id}`);
+        tk.verification = evaluateWorkVerification({ ticket: tk, authorizationCurrent: true, now });
+        tk.finalRelay = { runEpoch: 1, taskId: 1, key: workerRelayKey(tk), state: inline ? "inline" : "submitted" };
+        st.tickets[id] = tk;
+        return tk;
+      };
+
+      // R6 Row 6a: Deferred claimed_inline Auth ticket -> later Billing turn calls kulo_inspect(Auth) & delivers ONLY Billing -> Auth MUST stay unsettled!
+      const inlineAuth = await mkTk("T-R6-IAUTH", "认证令牌核验", "Alice", "认证令牌签名与过期时间校验通过。", true);
+      const relayBill = await mkTk("T-R6-RBILL", "计费对账核验", "Bob", "计费流水对账一致，无差异项。", false);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind, data: { projectScope: hash },
+        model: [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-r6-disp-auth", name: "kulo_dispatch", arguments: { goal: "认证" } }] }],
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: ToolResultEntry.kind,
+        data: { toolCallId: "tc-r6-disp-auth", toolName: "kulo_dispatch", ticketId: inlineAuth.id, status: "ready" },
+        model: [{ role: "toolResult", toolCallId: "tc-r6-disp-auth", toolName: "kulo_dispatch", content: [{ type: "text", text: JSON.stringify({ ticketId: inlineAuth.id }) }] }],
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind, data: { projectScope: hash }, model: [asstMsg("稍后再看")],
+      } as never);
+      // Next turn: Billing relay + kulo_inspect on deferred inlineAuth + visible reply delivering ONLY Billing
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: WorkerRelayEntry.kind, data: { ticketId: relayBill.id, runEpoch: 1, requestId: `kulo:relay:${relayBill.id}:1`, relayKey: relayBill.finalRelay!.key, at: now + 5 },
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind, data: { projectScope: hash },
+        model: [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-r6-insp-auth", name: "kulo_inspect", arguments: { ticketId: inlineAuth.id } }] }],
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: ToolResultEntry.kind,
+        data: { toolCallId: "tc-r6-insp-auth", toolName: "kulo_inspect", ticketId: inlineAuth.id, status: "ready" },
+        model: [{ role: "toolResult", toolCallId: "tc-r6-insp-auth", toolName: "kulo_inspect", content: [{ type: "text", text: JSON.stringify({ ticketId: inlineAuth.id, summary: inlineAuth.latestReport!.summary }) }] }],
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind, data: { projectScope: hash, relayRequestIds: [`kulo:relay:${relayBill.id}:1`] },
+        model: [asstMsg("计费流水对账一致，无差异项。")],
+      } as never);
+
+      // R6 Row 6b: Two tickets with IDENTICAL deliverable text -> delivering ONLY Billing (inline OR named follow-up) MUST NOT settle deferred Auth!
+      const dupAuth = await mkTk("T-R6-DAUTH", "认证压测", "Carol", sharedDeliv, true);
+      const dupBill = await mkTk("T-R6-DBILL", "计费压测", "Dave", sharedDeliv, true);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind, data: { projectScope: hash },
+        model: [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-r6-disp-da", name: "kulo_dispatch", arguments: {} }] }],
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: ToolResultEntry.kind,
+        data: { toolCallId: "tc-r6-disp-da", toolName: "kulo_dispatch", ticketId: dupAuth.id },
+        model: [{ role: "toolResult", toolCallId: "tc-r6-disp-da", toolName: "kulo_dispatch", content: [{ type: "text", text: dupAuth.id }] }],
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind, data: { projectScope: hash }, model: [asstMsg("稍后再看")],
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind, data: { projectScope: hash },
+        model: [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-r6-disp-db", name: "kulo_dispatch", arguments: {} }] }],
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: ToolResultEntry.kind,
+        data: { toolCallId: "tc-r6-disp-db", toolName: "kulo_dispatch", ticketId: dupBill.id },
+        model: [{ role: "toolResult", toolCallId: "tc-r6-disp-db", toolName: "kulo_dispatch", content: [{ type: "text", text: dupBill.id }] }],
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind, data: { projectScope: hash },
+        model: [asstMsg(`计费压测已完成：${sharedDeliv}`)],
+      } as never);
+
+      // R6 Row 7: Combined relay with "0 个失败" / "没有问题" / "没问题" / "0 errors, no issues" MUST settle first ticket while withholding second!
+      const mkCombPair = async (id1: string, id2: string, reply: string) => {
+        const a = await mkTk(id1, `子项A-${id1}`, `M1-${id1}`, `${id1} 完成。`);
+        const b = await mkTk(id2, `子项B-${id2}`, `M2-${id2}`, `${id2} 完成。`);
+        const reqId = `kulo:relay:${a.id}:1`;
+        st.tickets[a.id]!.finalRelay!.combined = [{ ticketId: b.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(b), key: b.finalRelay!.key }];
+        st.tickets[b.id]!.finalRelay!.combinedPrimary = { ticketId: a.id, runEpoch: 1, requestId: reqId };
+        await tx.appendEntry(fx.hub.rootConversation.id, {
+          kind: WorkerRelayEntry.kind,
+          data: {
+            ticketId: a.id, runEpoch: 1, requestId: reqId, relayKey: a.finalRelay!.key, deliverableRevision: computeDeliverableRevision(a),
+            combinedMembers: [a, b].map((t) => ({ ticketId: t.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(t), relayKey: t.finalRelay!.key })),
+            at: now + 10,
+          },
+        } as never);
+        await tx.appendEntry(fx.hub.rootConversation.id, {
+          kind: AssistantEntry.kind, data: { projectScope: hash, relayRequestIds: [reqId] },
+          model: [asstMsg(reply)],
+        } as never);
+      };
+      await mkCombPair("T-R6-01", "T-R6-02", "T-R6-01 已正式交付，0 个失败；T-R6-02 暂不交付");
+      await mkCombPair("T-R6-03", "T-R6-04", "T-R6-03 已正式交付，0 个失败，没有问题；T-R6-04 暂不交付");
+      await mkCombPair("T-R6-05", "T-R6-06", "T-R6-05 没问题，无异常，未发现问题，0 errors, no issues，已上线；T-R6-06 测试失败 1 个");
+    }, BG);
+
+    const out = await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    expect(out.deliveredTicketIds.sort()).toEqual(["T-R6-01", "T-R6-03", "T-R6-05", "T-R6-DBILL", "T-R6-RBILL"]);
+    const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+    expect(readTicketDeliveryReceipt(st.tickets["T-R6-IAUTH"]!)).toBeUndefined();
+    expect(readTicketDeliveryReceipt(st.tickets["T-R6-DAUTH"]!)).toBeUndefined();
+    expect(readTicketDeliveryReceipt(st.tickets["T-R6-02"]!)).toBeUndefined();
+    expect(readTicketDeliveryReceipt(st.tickets["T-R6-04"]!)).toBeUndefined();
+    expect(readTicketDeliveryReceipt(st.tickets["T-R6-06"]!)).toBeUndefined();
+
+    // Direct slice check for benign zero-failure & no-issue phrases
+    const s1 = extractCombinedMemberReplySlice(
+      "T-R6-01 已正式交付，0 个失败，没有问题；T-R6-02 暂不交付",
+      st.tickets["T-R6-01"]!,
+      [st.tickets["T-R6-01"]!, st.tickets["T-R6-02"]!],
+    );
+    expect(s1).toMatchObject({ covered: true, deferred: false, rejected: false });
   });
 });

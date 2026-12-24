@@ -18,7 +18,7 @@ import { isWorkerProjectGrantCurrent } from "./worker-project-scope.js";
 import {
   applyReviewObservationToVerification, computeDeliverableRevision, containsExactTicketId, detectReviewRejectionGap,
   isDeferredReviewReply, isVerificationAcceptedForCurrentTicket, matchesCurrentDeliverableContent,
-  stripHistoricalResolvedClauses, writeTicketDeliveryReceipt,
+  sanitizeBenignZeroFailureTokens, stripHistoricalResolvedClauses, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
@@ -259,7 +259,7 @@ const COMBINED_ALL_AFFIRM_RE =
 const COMBINED_CONTRAST_SPLIT_RE =
   /\s*(?=(?:但(?:是)?|不过|然而|而|却|至于|另外|\b(?:but|however|while|whereas)\b))/iu;
 const QUERY_ONLY_TOOL_NAME_RE =
-  /^(?:kulo_(?:status|tasks|list_tickets|ticket_status|history_search|memory_recall)|list_tickets|get_status)$/i;
+  /^(?:kulo_(?:status|tasks|inspect|inspect_asset|inspect_staged_diff|list_tickets|ticket_status|history_search|memory_recall)|list_tickets|get_status)$/i;
 
 export function resolveCombinedRelayGroup(st: Readonly<{ tickets: Record<string, TicketRecord> }>, t: TicketRecord): TicketRecord[] {
   const rec = t.finalRelay?.runEpoch === t.runEpoch ? t.finalRelay : undefined;
@@ -296,7 +296,7 @@ function combinedOrdinalMatcher(idx: number, groupLen: number): RegExp | undefin
   return undefined;
 }
 
-function extractDistinctMemberMarkers(m: TicketRecord, group: readonly TicketRecord[]): string[] {
+export function extractDistinctMemberMarkers(m: TicketRecord, group: readonly TicketRecord[]): string[] {
   const others = group.filter((o) => o.id !== m.id);
   const rawNames = [m.memberExecution?.name, m.agentAssignment?.requestedName, m.role]
     .map((s) => s?.trim())
@@ -363,8 +363,8 @@ export function extractCombinedMemberReplySlice(
           .map((id) => ({ ...member, id, title: "", goal: "", role: "", memberExecution: undefined, agentAssignment: undefined, latestReport: undefined })),
       ];
     } else {
-      const scrubbed = stripHistoricalResolvedClauses(trimmed);
-      const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(trimmed);
+      const scrubbed = sanitizeBenignZeroFailureTokens(stripHistoricalResolvedClauses(trimmed));
+      const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scrubbed);
       const rejected = Boolean(detectReviewRejectionGap(trimmed)) || MEMBER_REJECTED_OR_FAILED_RE.test(scrubbed);
       const hasPositive = !BARE_RELAY_ACK_ONLY_RE.test(trimmed)
         && (!containsExactTicketId(trimmed, member.id) || matchesCurrentDeliverableContent(trimmed, member) || MEMBER_DELIVERY_AFFIRM_RE.test(scrubbed));
@@ -380,8 +380,10 @@ export function extractCombinedMemberReplySlice(
       ordRe: useOrdinals ? combinedOrdinalMatcher(idx, effGroup.length) : undefined,
     });
   });
+  const combinedIds = new Set(group.map((g) => g.id));
   const mentionedIn = (clause: string): Set<string> => {
-    const hits = new Set<string>();
+    const explicitHits = new Set<string>();
+    const contentHits = new Set<string>();
     const low = clause.toLowerCase();
     for (const m of effGroup) {
       const info = markersByMember.get(m.id)!;
@@ -389,12 +391,18 @@ export function extractCombinedMemberReplySlice(
         containsExactTicketId(clause, m.id)
         || info.tokens.some((tok) => low.includes(tok.toLowerCase()))
         || Boolean(info.ordRe?.test(clause))
-        || matchesCurrentDeliverableContent(clause, m)
       ) {
-        hits.add(m.id);
+        explicitHits.add(m.id);
+      } else if (matchesCurrentDeliverableContent(clause, m)) {
+        contentHits.add(m.id);
       }
     }
-    return hits;
+    if (explicitHits.size > 0) return explicitHits;
+    if (contentHits.size === 1) return contentHits;
+    if (contentHits.size > 1 && group.length >= 2 && [...contentHits].every((id) => combinedIds.has(id))) {
+      return contentHits;
+    }
+    return new Set<string>();
   };
   const subClauses: string[] = [];
   for (const sent of trimmed.split(/[\n\r；;。！!？?]+/u)) {
@@ -432,8 +440,8 @@ export function extractCombinedMemberReplySlice(
   }
   if (anyExplicit) {
     const scopedText = (perMember.get(member.id) ?? []).join("；").trim() || undefined;
-    const scrubbedScoped = scopedText ? stripHistoricalResolvedClauses(scopedText) : "";
-    const deferred = Boolean(scopedText && (isDeferredReviewReply(scopedText) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scopedText)));
+    const scrubbedScoped = scopedText ? sanitizeBenignZeroFailureTokens(stripHistoricalResolvedClauses(scopedText)) : "";
+    const deferred = Boolean(scopedText && (isDeferredReviewReply(scopedText) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scrubbedScoped)));
     const rejected = Boolean(scopedText && (detectReviewRejectionGap(scopedText) || MEMBER_REJECTED_OR_FAILED_RE.test(scrubbedScoped)));
     const hasPositive = Boolean(
       scopedText
@@ -443,9 +451,9 @@ export function extractCombinedMemberReplySlice(
     const covered = Boolean(scopedText) && !deferred && !rejected && hasPositive;
     return { covered, scopedText, deferred, rejected };
   }
-  const scrubbedAll = stripHistoricalResolvedClauses(trimmed);
+  const scrubbedAll = sanitizeBenignZeroFailureTokens(stripHistoricalResolvedClauses(trimmed));
   const hasGap = Boolean(detectReviewRejectionGap(trimmed)) || MEMBER_REJECTED_OR_FAILED_RE.test(scrubbedAll);
-  const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(trimmed);
+  const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scrubbedAll);
   if (COMBINED_ALL_AFFIRM_RE.test(trimmed)) {
     const hasPositive = !BARE_RELAY_ACK_ONLY_RE.test(trimmed) && MEMBER_DELIVERY_AFFIRM_RE.test(scrubbedAll);
     return { covered: !hasGap && !deferred && hasPositive, scopedText: trimmed, deferred, rejected: hasGap };
@@ -714,9 +722,42 @@ export function resolveTicketSettlementAnchor(
   const boundReqIds = new Set<string>([ownReqId, effReqId]);
   let anchorId: number | undefined;
   if (isInline) {
+    // Strictly bind `claimed_inline` anchor to the ORIGINAL `kulo_dispatch` tool result, never a later `kulo_inspect` / query tool (`#101` Row 6).
+    const toolNameByCallId = new Map<string, string>();
     for (const e of entriesAsc) {
-      if (ToolResultEntry.is(e) && containsExactTicketId(JSON.stringify(e.data ?? "") + " " + JSON.stringify(e.model ?? ""), t.id)) {
+      if (AssistantEntry.is(e)) {
+        for (const m of e.model ?? []) {
+          if (m.role === "assistant" && Array.isArray(m.content)) {
+            for (const p of m.content) {
+              if (p.type === "toolCall" && typeof p.id === "string" && typeof p.name === "string" && p.name.trim()) {
+                toolNameByCallId.set(p.id.trim(), p.name.trim());
+              }
+            }
+          }
+        }
+        continue;
+      }
+      if (!ToolResultEntry.is(e)) continue;
+      const d = asRecord(e.data);
+      const rawCid = typeof (d?.toolCallId ?? d?.callId) === "string" ? String(d?.toolCallId ?? d?.callId).trim() : "";
+      let tName = typeof (d?.toolName ?? d?.name) === "string" ? String(d?.toolName ?? d?.name).trim() : "";
+      if (!tName) {
+        for (const m of e.model ?? []) {
+          const mr = asRecord(m);
+          if (typeof mr?.toolName === "string" && mr.toolName.trim()) { tName = mr.toolName.trim(); break; }
+          if (!rawCid && typeof mr?.toolCallId === "string" && toolNameByCallId.has(mr.toolCallId.trim())) {
+            tName = toolNameByCallId.get(mr.toolCallId.trim())!;
+            break;
+          }
+        }
+      }
+      if (!tName && rawCid) tName = toolNameByCallId.get(rawCid) ?? "";
+      if (tName ? tName !== "kulo_dispatch" : Boolean(Array.isArray(d?.tickets) || d?.action === "inspect" || d?.action === "status")) {
+        continue;
+      }
+      if (containsExactTicketId(JSON.stringify(e.data ?? "") + " " + JSON.stringify(e.model ?? ""), t.id)) {
         anchorId = Number(e.id);
+        break;
       }
     }
     if (anchorId === undefined) anchorId = t.agentAssignment?.sourceEntryId ?? t.memberExecution?.sourceEntryId;
