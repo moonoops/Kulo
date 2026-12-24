@@ -686,7 +686,8 @@ export async function settleConversationTicketDeliveries(
       const expectedProjScope = resolveExpectedTicketProjectScope(t, projectsDoc);
       if (expectedProjScope === undefined) continue;
       const scopeOk = (p: VisibleSettlementPub) => p.projectScope === undefined || p.projectScope === expectedProjScope;
-      const { anchorId, boundReqIds } = resolveTicketSettlementAnchor(t, entriesAsc, isInline, ownReqId, effReqId);
+      const { anchorId, followUpMinId, boundReqIds } = resolveTicketSettlementAnchor(t, entriesAsc, isInline, ownReqId, effReqId);
+      const firstWindowId = entriesAsc.length ? Number(entriesAsc[0]!.id) : 0;
       const combGroup = resolveCombinedRelayGroup(st, t);
       let blockedByAmbiguousCombinedRejection = false;
 
@@ -734,7 +735,10 @@ export async function settleConversationTicketDeliveries(
         };
 
         const directTurnPubs = visiblePubs.filter((p) =>
-          scopeOk(p) && (hasBoundRelayId(p) || (anchorId !== undefined && p.turnStartId < anchorId && anchorId < p.id)),
+          scopeOk(p) && (
+            hasBoundRelayId(p)
+            || (anchorId !== undefined && anchorId >= firstWindowId && p.turnStartId < anchorId && anchorId < p.id)
+          ),
         );
         let matchingPub: VisibleSettlementPub | undefined;
         let fromDirectTurn = false;
@@ -760,7 +764,7 @@ export async function settleConversationTicketDeliveries(
         }
 
         if (directNeedsFollowUp) {
-          const minFollowId = directTurnPubs.at(-1)?.id ?? anchorId;
+          const minFollowId = directTurnPubs.at(-1)?.id ?? anchorId ?? followUpMinId;
           let followUp: VisibleSettlementPub | undefined;
           for (const p of [...visiblePubs].reverse()) {
             if (!scopeOk(p) || minFollowId === undefined || p.id <= minFollowId) continue;

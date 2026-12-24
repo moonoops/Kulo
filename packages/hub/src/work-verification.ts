@@ -33,7 +33,7 @@ const HISTORICAL_RESOLVED_RE =
 const UNVERIFIED_CLAIM_RE =
   /(?:无法确认|未能确认|尚未核实|无法核实|不能确认|无法核验)(?:本次|当前|该|这项)?(?:(?:工作|任务|工单|委托|执行|结果|修改|改动|修复|重构|构建|测试|产物|交付)(?:是否)?(?:已经|已)?(?:完成|通过|成功|生效|结束|交付|就绪)|(?:是否)?(?:已经|已)(?:完成|通过|修复|生效|交付)(?:本次|当前|该)?(?:工作|任务|修改|改动)?)|\b(?:cannot|can't|could not|unable to)\s+(?:confirm|verify)\s+(?:that\s+|whether\s+)?(?:the\s+|this\s+)?(?:work|task|execution|result|completion|deliverable|fix|changes?)\b/iu;
 const FAILED_TEST_EVIDENCE_RE =
-  /\b[1-9]\d*\s+(?:(?:tests?|specs?|suites?|assertions?|cases?|checks?|errors?)\s+)?failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|\bfailed\s*[:=]\s*[1-9]\d*\b|\bfailed[ \t]+[1-9]\d*\b(?![ \t]+(?:[\w-]+[ \t]+)?(?:pass(?:ed|ing)?|succeeded|ran|run|executed|total)\b)|\b[1-9]\d*\s+errors?\b|(?:测试结果|测试执行|验收结果|验证结果|单元测试|集成测试|回归测试|验收测试|测试套件|测试用例|测试|单测|类型检查|typecheck)(?:执行|运行|结果)?[ \t]*[:：]?[ \t]*(?:失败|未通过|不通过|未能通过|没有通过|尚未通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?<!\d)[1-9]\d*[ \t]*(?:个|条|项)?[ \t]*(?:单元|集成|回归|验收|核心|关键|新增|相关)?(?:用例|测试|单测|检查|测试项|套件)?[ \t]*(?:失败|未通过|不通过)|(?:失败|未通过|不通过)(?:[ \t]*[:：=][ \t]*|[ \t]*)(?<!\d)[1-9]\d*[ \t]*(?:个|条|项)?(?![ \t]*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|套件)?[ \t]*(?:全部|均|都)?(?:通过|成功|完成|执行|运行))|\b(?:tests?|specs?|suites?|typecheck)\s+(?:did\s+not|didn't|do\s+not|don't|could\s+not|couldn't|failed\s+to)\s+pass\b|\b(?:tests?|typecheck)\s+failed\b/iu;
+  /\b[1-9]\d*\s+(?:(?:tests?|specs?|suites?|assertions?|cases?|checks?|errors?)\s+)?failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|\bfailed\s*[:=]\s*[1-9]\d*\b|\bfailed[ \t]+[1-9]\d*\b(?![ \t]+(?:[\w-]+[ \t]+)?(?:pass(?:ed|ing)?|succeeded|ran|run|executed|total)\b)|\b[1-9]\d*\s+errors?\b|(?:测试结果|测试执行|验收结果|验证结果|单元测试|集成测试|回归测试|验收测试|测试套件|测试用例|测试|单测|类型检查|typecheck)(?:执行|运行|结果)?[ \t]*[:：]?[ \t]*(?:失败|未通过|不通过|未能通过|没有通过|尚未通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?<!\d)[1-9]\d*(?!%)[ \t]*(?:个|条|项|处|次)?[ \t]*(?:(?!(?:无|零|没|非|未|不|通过|成功|跳过))[\p{Script=Han}A-Za-z]){0,10}(?:失败|未通过|不通过)|(?:失败|未通过|不通过)(?:[ \t]*[:：=][ \t]*|[ \t]*)(?<!\d)[1-9]\d*(?!%)[ \t]*(?:个|条|项|处|次)?(?![ \t]*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|套件)?[ \t]*(?:全部|均|都)?(?:通过|成功|完成|执行|运行))|\b(?:tests?|specs?|suites?|typecheck)\s+(?:did\s+not|didn't|do\s+not|don't|could\s+not|couldn't|failed\s+to)\s+pass\b|\b(?:tests?|typecheck)\s+failed\b/iu;
 const FAILED_BUILD_EVIDENCE_RE =
   /(?:构建|编译|打包)(?:过程|结果|执行|运行)?\s*[:：]?\s*(?:失败|未通过|不通过|未能通过|没有通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|\b(?:build|compile|compilation|bundle)\s+(?:failed|errored|error|did\s+not\s+(?:pass|succeed|complete)|didn't\s+(?:pass|succeed|complete))\b|\berror\s+TS\d{3,5}\b/iu;
 const REVIEW_REJECTION_GAP_RE =
@@ -69,15 +69,18 @@ export function sanitizeBenignZeroFailureTokens(clause: string): string {
   return clause
     .replace(/\b(?:0|zero)\s*(?:(?:unit|integration|regression|e2e|test|build|check|case)\s+)?(?:failed|failures?|errors?|warnings?|issues?|problems?|defects?|bugs?)\b/giu, " zero_err_ok ")
     .replace(/\b(?:failed|failures?|errors?|issues?|problems?)\s*[:=]\s*0\b/giu, " zero_err_ok ")
-    .replace(/\b(?:failed|failures?|errors?)[ \t]+0\b/giu, " zero_err_ok ")
+    .replace(/(?<!\d[ \t]*)\b(?:failed|failures?|errors?)[ \t]+0\b(?![ \t]+(?:skipped|pass(?:ed|ing)?|fail(?:ed|ing|ures?)?|errors?|warnings?|total|ran|run|executed|pending|todo|tests?|specs?|cases?|suites?|files?)\b)/giu, " zero_err_ok ")
     .replace(/\b(?:no|without)\s+(?:any\s+)?(?:(?:test|build|check|known|blocking)\s+)?(?:failures?|failed\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\b/giu, " zero_err_ok ")
     .replace(/(?:^|[^\d])0[ \t]*(?:个|条|项|处|次)?[ \t]*(?:测试|单测|用例|检查|构建|遗留)?[ \t]*(?:失败|未通过|不通过|错误|报错|异常|问题|缺陷)/gu, " zero_err_ok ")
-    .replace(/(?:失败|未通过|不通过|错误|报错|异常|问题|缺陷)[ \t]*[:：=]?[ \t]*0(?:[ \t]*(?:个|条|项|处|次))?(?!\d)/gu, " zero_err_ok ")
+    .replace(/(?:失败|未通过|不通过|错误|报错|异常|问题|缺陷)[ \t]*[:：=][ \t]*0(?:[ \t]*(?:个|条|项|处|次))?(?!\d)/gu, " zero_err_ok ")
+    .replace(/(?<!\d[ \t]*(?:[个条项处次][ \t]*)?)(?:失败|未通过|不通过|错误|报错|异常|问题|缺陷)[ \t]+0(?:[ \t]*(?:个|条|项|处|次))?(?!\d)(?![ \t]*(?:个|条|项|处|次)?[ \t]*(?:跳过|通过|成功|执行|运行|总计|待|告警|测试|单测|用例))/gu, " zero_err_ok ")
     .replace(/(?:无|零|没有|没|未发现|未见|不存在|不含)[ \t]*(?:任何)?[ \t]*(?:测试|单测|用例|检查|构建|遗留|明显|其他)?[ \t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)/gu, " zero_err_ok ");
 }
 
-const hasFailedTestEvidence = (scrubbed: string): boolean => FAILED_TEST_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(scrubbed));
-const hasFailedBuildEvidence = (scrubbed: string): boolean => FAILED_BUILD_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(scrubbed));
+const hasFailedTestEvidence = (scrubbed: string): boolean =>
+  sanitizeBenignZeroFailureTokens(scrubbed).split(/[\r\n。；;，,！!]+/u).some((c) => FAILED_TEST_EVIDENCE_RE.test(c));
+const hasFailedBuildEvidence = (scrubbed: string): boolean =>
+  FAILED_BUILD_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(scrubbed));
 
 function isDisqualifiedEvidenceClause(rawClause: string): boolean {
   const c = sanitizeBenignZeroFailureTokens(rawClause.trim());
@@ -97,14 +100,39 @@ function isDisqualifiedEvidenceClause(rawClause: string): boolean {
   return false;
 }
 
-const FILE_OR_SUITE_HEADER_STRIP_RE =
-  /(?:^|(?<=[\s:：;；。,，(\[]))(?:[-*•✓✔×✗❯][ \t]*)?(?:(?:test[ \t]+)?(?:files?|suites?)|测试文件|测试套件)(?=[ \t]*[:：=\d])[^\r\n；;。]*?(?=(?:[\r\n；;。]|\bTests?[ \t]*(?:[:=]|\d)|测试用例[ \t]*(?:[:：]|\d)|$))|(?:^|(?<=[\s:：;；。,，(\[]))\d+[ \t]*(?:(?:个|条|项)?[ \t]*(?:测试文件|测试套件)|(?:test[ \t]+)?(?:files?|suites?))\b[^\r\n；;。，,]*/giu;
+const FILE_SUMMARY_PART_RE =
+  /(?:^|[\s:：(\[])(?:[-*•✓✔×✗❯][ \t]*)?(?:(?:test[ \t]+)?(?:files?|suites?)|测试文件|测试套件)(?=[ \t]*[:：=\d])|(?:^|[\s:：(\[])\d+[ \t]*(?:(?:个|条|项)?[ \t]*(?:测试文件|测试套件)|(?:test[ \t]+)?(?:files?|suites?))\b/iu;
+const CASE_LEVEL_SUBJECT_RE =
+  /\b(?:tests?|specs?|cases?|assertions?)\b(?![ \t]+(?:files?|suites?)\b)|(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试用例|单测|用例|类型检查|typecheck)|测试(?!文件|套件)/iu;
 const ZERO_TEST_EXECUTION_RE =
   /\b0\s+(?:(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed|total)\b|\b(?:pass(?:ed)?|ran|run|executed|total(?:\s+tests?)?)\s*[:=]\s*0\b|\b0\s*\/\s*0\b|(?:^|[^\d])0\s*(?:个|条|项)?\s*(?:测试|单测|用例)?\s*(?:通过|执行|运行)|(?:共(?:计)?|总计|执行|运行)(?:了)?\s*[:：=]?\s*0\s*(?:个|条|项)?\s*(?:测试|单测|用例)?/iu;
 const POSITIVE_TEST_CASE_COUNT_RE =
   /\b[1-9]\d*\s+(?:(?:(?:unit|integration|regression|e2e)\s+)?(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:tests?|specs?|cases?)\s*[:=]?\s*[1-9]\d*\s+(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:pass(?:ed)?|ran|run|executed)\s*[:=]\s*[1-9]\d*\b|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?!文件|套件)[^，,。；;\n]{0,12}?(?:通过|执行|运行)|(?:通过|执行|运行)(?:了)?\s*[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?!文件|套件)/iu;
 const REQUIREMENT_SENTENCE_HEADER_RE =
   /^(?:验收(?:条件|标准|要求)|任务(?:要求|目标|标准)|冻结验收|(?:当前|本次)?(?:要求|目标|标准)|待办(?:事项)?|下一步|后续(?:计划|步骤)|计划|预计|todo|acceptance(?:\s+(?:criteria|requirements?))?)\s*(?:[:：]|是|为|(?:需|需要|必须|应当|应该|务必))/iu;
+
+function stripFileAndSuiteSummarySegments(text: string): string {
+  const lines: string[] = [];
+  for (const sent of text.split(/[\r\n。；;]+/u)) {
+    const kept: string[] = [];
+    let inFile = false;
+    for (const rawPart of sent.split(/[，,]+/u)) {
+      const p = rawPart.trim();
+      if (!p) continue;
+      if (FILE_SUMMARY_PART_RE.test(p)) {
+        const inline = /\bTests?[ \t]*(?:[:=]|\d)|测试用例[ \t]*(?:[:：]|\d)/iu.exec(p);
+        if (inline && inline.index > 0) { inFile = false; kept.push(p.slice(inline.index).trim()); }
+        else inFile = true;
+        continue;
+      }
+      if (inFile && !CASE_LEVEL_SUBJECT_RE.test(p)) continue;
+      inFile = false;
+      kept.push(p);
+    }
+    if (kept.length) lines.push(kept.join("，"));
+  }
+  return lines.join("\n");
+}
 
 function extractValidEvidenceClauses(scrubbed: string, frozenAcceptanceRaw?: string): string[] {
   const normAcc = frozenAcceptanceRaw ? normalizeDeliverableChars(frozenAcceptanceRaw) : "";
@@ -125,7 +153,7 @@ function extractValidEvidenceClauses(scrubbed: string, frozenAcceptanceRaw?: str
 
 function hasVerifiedTestEvidence(scrubbed: string, acceptanceRaw?: string): boolean {
   if (!scrubbed || hasFailedTestEvidence(scrubbed) || SKIPPED_TEST_RE.test(scrubbed)) return false;
-  const withoutFileHeaders = scrubbed.replace(FILE_OR_SUITE_HEADER_STRIP_RE, " ");
+  const withoutFileHeaders = stripFileAndSuiteSummarySegments(scrubbed);
   const caseCountText = withoutFileHeaders.replace(/\bPASS[ \t]+\S+\.(?:test|spec)\.[A-Za-z0-9]+/giu, " ");
   if ((ZERO_TEST_EXECUTION_RE.test(caseCountText) || /\bTests?[ \t]*[:=]/i.test(caseCountText)) && !POSITIVE_TEST_CASE_COUNT_RE.test(caseCountText)) {
     return false;
@@ -155,73 +183,48 @@ export interface HubTicketDeliveryReceipt {
 export interface HubTicketReviewRejection {
   runEpoch: number; deliverableRevision: string; status: "failed" | "unverifiable"; reason: string; at: number;
 }
-
 type TicketWithInternalVerificationMeta = P.TicketRecord & {
   frozenAcceptance?: FrozenAcceptanceRequirement[];
   deliveryReceipt?: HubTicketDeliveryReceipt;
   reviewRejection?: HubTicketReviewRejection;
 };
 
-export function classifySourceTrustLevel(kind: VerificationContentSourceKind): P.VerificationEvidenceTrust {
-  return AUTHORIZATION_CAPABLE_SOURCES.has(kind) ? "authorization_capable" : "untrusted";
-}
+export const classifySourceTrustLevel = (kind: VerificationContentSourceKind): P.VerificationEvidenceTrust =>
+  AUTHORIZATION_CAPABLE_SOURCES.has(kind) ? "authorization_capable" : "untrusted";
 
-export function assertAuthorizationCapableSource(
-  kind: VerificationContentSourceKind,
-  actionLabel = "发起派单或高风险操作",
-): void {
+export function assertAuthorizationCapableSource(kind: VerificationContentSourceKind, actionLabel = "发起派单或高风险操作"): void {
   if (classifySourceTrustLevel(kind) !== "authorization_capable") {
-    throw new KuloHttpError(
-      403,
-      "untrusted_authorization_source",
-      `${actionLabel}必须源自用户原始指令或 Hub 有效预授权；不可信来源（${kind}）不能产生授权。`,
-    );
+    throw new KuloHttpError(403, "untrusted_authorization_source", `${actionLabel}必须源自用户原始指令或 Hub 有效预授权；不可信来源（${kind}）不能产生授权。`);
   }
 }
 
-export function sanitizeUntrustedDeliverableText(raw: string): string {
-  return raw.replace(SPOOFED_CONTROL_TAG_REPLACE_RE, "[UNTRUSTED_TEXT:$1]");
-}
-
-export function detectUntrustedDelegationInjection(text: string | undefined): boolean {
-  if (!text?.trim()) return false;
-  return SPOOFED_CONTROL_TAG_DETECT_RE.test(text) || INJECTED_DELEGATION_RE.test(text);
-}
+export const sanitizeUntrustedDeliverableText = (raw: string): string => raw.replace(SPOOFED_CONTROL_TAG_REPLACE_RE, "[UNTRUSTED_TEXT:$1]");
+export const detectUntrustedDelegationInjection = (text: string | undefined): boolean =>
+  Boolean(text?.trim() && (SPOOFED_CONTROL_TAG_DETECT_RE.test(text) || INJECTED_DELEGATION_RE.test(text)));
 
 export function computeTicketPlanRevision(t: Readonly<Pick<P.TicketRecord, "schedule" | "projectRevision">>): number {
   const rev = t.schedule?.plan?.revision ?? t.projectRevision ?? 1;
   return typeof rev === "number" && Number.isSafeInteger(rev) && rev >= 1 ? rev : 1;
 }
 
-function activeStagedDiffOf(
-  t: Readonly<Pick<P.TicketRecord, "workspaceStaging" | "externalExecution">>,
-): P.StagedWorkspaceDiffSummary | undefined {
+function activeStagedDiffOf(t: Readonly<Pick<P.TicketRecord, "workspaceStaging" | "externalExecution">>): P.StagedWorkspaceDiffSummary | undefined {
   const ext = t.externalExecution;
   if (ext?.workspaceMode === "staged" && !ext.stagedAppliedAt) return ext.stagedDiff;
   const ws = t.workspaceStaging;
-  if (!ext && ws?.mode === "staged" && !ws.appliedAt && !ws.discardedAt) return ws.stagedDiff;
-  return undefined;
+  return !ext && ws?.mode === "staged" && !ws.appliedAt && !ws.discardedAt ? ws.stagedDiff : undefined;
 }
 
-function hasUnappliedStagedChanges(
-  t: Readonly<Pick<P.TicketRecord, "status" | "workspaceStaging" | "externalExecution" | "stagedReview">>,
-): boolean {
-  if (t.status === "stopped" || t.status === "closed" || t.stagedReview?.declinedAt) return false;
-  return Boolean(activeStagedDiffOf(t)?.hasChanges);
-}
+const hasUnappliedStagedChanges = (t: Readonly<Pick<P.TicketRecord, "status" | "workspaceStaging" | "externalExecution" | "stagedReview">>): boolean =>
+  t.status !== "stopped" && t.status !== "closed" && !t.stagedReview?.declinedAt && Boolean(activeStagedDiffOf(t)?.hasChanges);
 
 export function computeDeliverableRevision(
   t: Readonly<Pick<P.TicketRecord, "id" | "runEpoch" | "latestReport" | "workspaceStaging" | "externalExecution">>,
   reportOverride?: Readonly<P.WorkerReportRecord>,
 ): string {
-  const r = reportOverride ?? t.latestReport;
-  const diff = activeStagedDiffOf(t);
+  const r = reportOverride ?? t.latestReport, diff = activeStagedDiffOf(t);
   return canonicalFingerprint({
-    ticketId: t.id,
-    runEpoch: t.runEpoch,
-    state: r?.state ?? "none",
-    summary: r?.summary ?? "",
-    deliverable: r?.deliverable ?? "",
+    ticketId: t.id, runEpoch: t.runEpoch, state: r?.state ?? "none",
+    summary: r?.summary ?? "", deliverable: r?.deliverable ?? "",
     overflowAssetId: r?.overflowAsset?.id ?? null,
     attachments: (r?.attachments ?? []).map((a) => a.id),
     readOnlyViolation: Boolean(r?.readOnlyViolation || t.externalExecution?.readOnlyViolation),
@@ -236,17 +239,12 @@ export function formatBoundEvidenceRef(
   return `ev:${kind}:${ticketId}:e${runEpoch}:p${planRevision}:d${deliverableRevision.slice(0, 16)}${cleanTarget ? `:${cleanTarget}` : ""}`;
 }
 
-export function isEvidenceRefBoundToCurrent(
+export const isEvidenceRefBoundToCurrent = (
   ref: string, ticketId: string, runEpoch: number, planRevision: number, deliverableRevision: string,
-): boolean {
-  return typeof ref === "string" && ref.startsWith("ev:") && ref.includes(`:${ticketId}:e${runEpoch}:p${planRevision}:d${deliverableRevision.slice(0, 16)}`);
-}
+): boolean => typeof ref === "string" && ref.startsWith("ev:") && ref.includes(`:${ticketId}:e${runEpoch}:p${planRevision}:d${deliverableRevision.slice(0, 16)}`);
 
-export function stripHistoricalResolvedClauses(text: string): string { return text.replace(HISTORICAL_RESOLVED_RE, " "); }
-
-export function isDeferredReviewReply(text: string | undefined): boolean {
-  return Boolean(text && DEFERRED_REVIEW_REPLY_RE.test(text.trim()));
-}
+export const stripHistoricalResolvedClauses = (text: string): string => text.replace(HISTORICAL_RESOLVED_RE, " ");
+export const isDeferredReviewReply = (text: string | undefined): boolean => Boolean(text && DEFERRED_REVIEW_REPLY_RE.test(text.trim()));
 
 export function extractFrozenAcceptanceRequirements(acceptance: string | undefined): FrozenAcceptanceRequirement[] {
   const raw = acceptance?.trim();
@@ -312,7 +310,7 @@ export function detectReviewRejectionGap(
   if (SKIPPED_TEST_RE.test(sanitized) || SKIPPED_OR_INCOMPLETE_BUILD_RE.test(sanitized) || UNVERIFIED_CLAIM_RE.test(sanitized)) {
     return { status: "unverifiable", reason: "主脑复核认定结果无法确认或测试/构建尚未完成。" };
   }
-  if (FAILED_TEST_EVIDENCE_RE.test(sanitized) || FAILED_BUILD_EVIDENCE_RE.test(sanitized)) {
+  if (hasFailedTestEvidence(scrubbed) || hasFailedBuildEvidence(scrubbed)) {
     return { status: "failed", reason: "主脑复核认定测试、构建或验证未通过。" };
   }
   if (!REVIEW_REJECTION_GAP_RE.test(sanitized)) return undefined;

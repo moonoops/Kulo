@@ -380,7 +380,6 @@ export function extractCombinedMemberReplySlice(
       ordRe: useOrdinals ? combinedOrdinalMatcher(idx, effGroup.length) : undefined,
     });
   });
-  const combinedIds = new Set(group.map((g) => g.id));
   const mentionedIn = (clause: string): Set<string> => {
     const explicitHits = new Set<string>();
     const contentHits = new Set<string>();
@@ -398,11 +397,8 @@ export function extractCombinedMemberReplySlice(
       }
     }
     if (explicitHits.size > 0) return explicitHits;
-    if (contentHits.size === 1) return contentHits;
-    if (contentHits.size > 1 && group.length >= 2 && [...contentHits].every((id) => combinedIds.has(id))) {
-      return contentHits;
-    }
-    return new Set<string>();
+    // Shared/ambiguous deliverable matching >1 ticket NEVER claims or expands the target set (`#105` Row 6b).
+    return contentHits.size === 1 ? contentHits : new Set<string>();
   };
   const subClauses: string[] = [];
   for (const sent of trimmed.split(/[\n\r；;。！!？?]+/u)) {
@@ -718,11 +714,12 @@ export function resolveExpectedTicketProjectScope(t: Ticket, projectsDoc: Readon
 
 export function resolveTicketSettlementAnchor(
   t: Ticket, entriesAsc: readonly EntryRecord[], isInline: boolean, ownReqId: string, effReqId: string,
-): { anchorId?: number; boundReqIds: Set<string> } {
+): { anchorId?: number; followUpMinId?: number; boundReqIds: Set<string> } {
   const boundReqIds = new Set<string>([ownReqId, effReqId]);
   let anchorId: number | undefined;
   if (isInline) {
-    // Strictly bind `claimed_inline` anchor to the ORIGINAL `kulo_dispatch` tool result, never a later `kulo_inspect` / query tool (`#101` Row 6).
+    // Strictly bind `claimed_inline` anchor to the ORIGINAL `kulo_dispatch` tool result inside the scanned window;
+    // when it has slid out of the window, NEVER fall back to `sourceEntryId` for positional direct-turn inference (`#105` Row 6a).
     const toolNameByCallId = new Map<string, string>();
     for (const e of entriesAsc) {
       if (AssistantEntry.is(e)) {
@@ -760,8 +757,8 @@ export function resolveTicketSettlementAnchor(
         break;
       }
     }
-    if (anchorId === undefined) anchorId = t.agentAssignment?.sourceEntryId ?? t.memberExecution?.sourceEntryId;
-    return { anchorId, boundReqIds };
+    const followUpMinId = anchorId ?? t.agentAssignment?.sourceEntryId ?? t.memberExecution?.sourceEntryId ?? 0;
+    return { anchorId, followUpMinId, boundReqIds };
   }
   const receipt = t.finalRelay!;
   const curDelivRev = computeDeliverableRevision(t);
@@ -782,5 +779,5 @@ export function resolveTicketSettlementAnchor(
       if (typeof d?.requestId === "string" && d.requestId) boundReqIds.add(d.requestId);
     }
   }
-  return { anchorId, boundReqIds };
+  return { anchorId, followUpMinId: anchorId ?? t.agentAssignment?.sourceEntryId ?? t.memberExecution?.sourceEntryId, boundReqIds };
 }
