@@ -2,6 +2,12 @@ import * as P from "@kulo/protocol";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
+import {
+  sanitizeBenignZeroFailureTokens,
+  scanAndSanitizeMetrics,
+  stripFileAndSuiteSummarySegments,
+} from "./work-verification-metrics.js";
+export { sanitizeBenignZeroFailureTokens };
 
 export type VerificationContentSourceKind =
   | "user_entry"
@@ -65,20 +71,11 @@ const NEGATED_COMPARISON_EVIDENCE_RE =
 const POSITIVE_COMPARISON_EVIDENCE_RE =
   /(?:(?:变更前|修改前|优化前|改前|旧版|原先|修复前)\s*[:：=]?\s*\S[\s\S]{0,240}?(?:变更后|修改后|优化后|改后|新版|现在|修复后)\s*[:：=]?\s*\S|(?:对比(?:结果|结论|分析|数据|表格|摘要)|前后(?:对比|差异)|差异(?:对比|分析|摘要|结论))\s*[:：]\s*(?!(?:未|尚|暂|无|没|缺|待|none\b|n\/a\b|missing\b))\S[\s\S]{3,}|\bbefore\b\s*[:：=-]\s*\S[\s\S]{1,240}?\bafter\b\s*[:：=-]\s*\S|\b\S+\s+(?:vs\.?|versus)\s+\S+|@@\s*-\d+(?:,\d+)?\s+\+\d+)/iu;
 
-export function sanitizeBenignZeroFailureTokens(clause: string): string {
-  return clause
-    .replace(/\b(?:0|zero)\s*(?:(?:unit|integration|regression|e2e|test|build|check|case)\s+)?(?:failed|failures?|errors?|warnings?|issues?|problems?|defects?|bugs?)\b/giu, " zero_err_ok ")
-    .replace(/\b(?:failed|failures?|errors?|issues?|problems?)\s*[:=]\s*0\b/giu, " zero_err_ok ")
-    .replace(/(?<!\d[ \t]*)\b(?:failed|failures?|errors?)[ \t]+0\b(?![ \t]+(?:skipped|pass(?:ed|ing)?|fail(?:ed|ing|ures?)?|errors?|warnings?|total|ran|run|executed|pending|todo|tests?|specs?|cases?|suites?|files?)\b)/giu, " zero_err_ok ")
-    .replace(/\b(?:no|without)\s+(?:any\s+)?(?:(?:test|build|check|known|blocking)\s+)?(?:failures?|failed\s+(?:tests?|cases?|checks?|builds?)|errors?|issues?|problems?|defects?|bugs?)\b/giu, " zero_err_ok ")
-    .replace(/(?:^|[^\d])0[ \t]*(?:个|条|项|处|次)?[ \t]*(?:测试|单测|用例|检查|构建|遗留)?[ \t]*(?:失败|未通过|不通过|错误|报错|异常|问题|缺陷)/gu, " zero_err_ok ")
-    .replace(/(?:失败|未通过|不通过|错误|报错|异常|问题|缺陷)[ \t]*[:：=][ \t]*0(?:[ \t]*(?:个|条|项|处|次))?(?!\d)/gu, " zero_err_ok ")
-    .replace(/(?<!\d[ \t]*(?:[个条项处次][ \t]*)?)(?:失败|未通过|不通过|错误|报错|异常|问题|缺陷)[ \t]+0(?:[ \t]*(?:个|条|项|处|次))?(?!\d)(?![ \t]*(?:个|条|项|处|次)?[ \t]*(?:跳过|通过|成功|执行|运行|总计|待|告警|测试|单测|用例))/gu, " zero_err_ok ")
-    .replace(/(?:无|零|没有|没|未发现|未见|不存在|不含)[ \t]*(?:任何)?[ \t]*(?:测试|单测|用例|检查|构建|遗留|明显|其他)?[ \t]*(?:失败|未通过|不通过|报错|错误|异常|告警|问题|缺陷)/gu, " zero_err_ok ");
-}
-
-const hasFailedTestEvidence = (scrubbed: string): boolean =>
-  sanitizeBenignZeroFailureTokens(scrubbed).split(/[\r\n。；;，,！!]+/u).some((c) => FAILED_TEST_EVIDENCE_RE.test(c));
+const hasFailedTestEvidence = (scrubbed: string): boolean => {
+  const scan = scanAndSanitizeMetrics(scrubbed);
+  return scan.hasPositiveFailure
+    || scan.sanitized.split(/[\r\n。；;，,！!]+/u).some((c) => FAILED_TEST_EVIDENCE_RE.test(c));
+};
 const hasFailedBuildEvidence = (scrubbed: string): boolean =>
   FAILED_BUILD_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(scrubbed));
 
@@ -100,39 +97,12 @@ function isDisqualifiedEvidenceClause(rawClause: string): boolean {
   return false;
 }
 
-const FILE_SUMMARY_PART_RE =
-  /(?:^|[\s:：(\[])(?:[-*•✓✔×✗❯][ \t]*)?(?:(?:test[ \t]+)?(?:files?|suites?)|测试文件|测试套件)(?=[ \t]*[:：=\d])|(?:^|[\s:：(\[])\d+[ \t]*(?:(?:个|条|项)?[ \t]*(?:测试文件|测试套件)|(?:test[ \t]+)?(?:files?|suites?))\b/iu;
-const CASE_LEVEL_SUBJECT_RE =
-  /\b(?:tests?|specs?|cases?|assertions?)\b(?![ \t]+(?:files?|suites?)\b)|(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试用例|单测|用例|类型检查|typecheck)|测试(?!文件|套件)/iu;
 const ZERO_TEST_EXECUTION_RE =
-  /\b0\s+(?:(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed|total)\b|\b(?:pass(?:ed)?|ran|run|executed|total(?:\s+tests?)?)\s*[:=]\s*0\b|\b0\s*\/\s*0\b|(?:^|[^\d])0\s*(?:个|条|项)?\s*(?:测试|单测|用例)?\s*(?:通过|执行|运行)|(?:共(?:计)?|总计|执行|运行)(?:了)?\s*[:：=]?\s*0\s*(?:个|条|项)?\s*(?:测试|单测|用例)?/iu;
+  /\b0\s+(?:(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed|total)\b|\b(?:pass(?:ed)?|ran|run|executed|total(?:\s+tests?)?)\s*[:=]\s*0\b|\b0\s*\/\s*0\b|(?:^|[^\d])0\s*(?:个|条|项)?\s*(?:测试|单测|用例)?\s*(?:通过|执行|运行)|(?:共(?:计)?|总计|通过|执行|运行)(?:了)?\s*[:：=]?\s*0(?!\d)\s*(?:个|条|项)?\s*(?:测试|单测|用例)?/iu;
 const POSITIVE_TEST_CASE_COUNT_RE =
-  /\b[1-9]\d*\s+(?:(?:(?:unit|integration|regression|e2e)\s+)?(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:tests?|specs?|cases?)\s*[:=]?\s*[1-9]\d*\s+(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:pass(?:ed)?|ran|run|executed)\s*[:=]\s*[1-9]\d*\b|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?!文件|套件)[^，,。；;\n]{0,12}?(?:通过|执行|运行)|(?:通过|执行|运行)(?:了)?\s*[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?!文件|套件)/iu;
+  /\b[1-9]\d*\s+(?:(?:(?:unit|integration|regression|e2e)\s+)?(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:tests?|specs?|cases?)\s*[:=]?\s*[1-9]\d*\s+(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:pass(?:ed)?|ran|run|executed)[ \t]*[:=]?[ \t]*[1-9]\d*\b|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?!文件|套件)[^，,。；;\n]{0,12}?(?:通过|执行|运行)|(?:通过|执行|运行)(?:了)?\s*[:：=]?\s*[1-9]\d*(?!\d)(?:\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?!文件|套件))?/iu;
 const REQUIREMENT_SENTENCE_HEADER_RE =
   /^(?:验收(?:条件|标准|要求)|任务(?:要求|目标|标准)|冻结验收|(?:当前|本次)?(?:要求|目标|标准)|待办(?:事项)?|下一步|后续(?:计划|步骤)|计划|预计|todo|acceptance(?:\s+(?:criteria|requirements?))?)\s*(?:[:：]|是|为|(?:需|需要|必须|应当|应该|务必))/iu;
-
-function stripFileAndSuiteSummarySegments(text: string): string {
-  const lines: string[] = [];
-  for (const sent of text.split(/[\r\n。；;]+/u)) {
-    const kept: string[] = [];
-    let inFile = false;
-    for (const rawPart of sent.split(/[，,]+/u)) {
-      const p = rawPart.trim();
-      if (!p) continue;
-      if (FILE_SUMMARY_PART_RE.test(p)) {
-        const inline = /\bTests?[ \t]*(?:[:=]|\d)|测试用例[ \t]*(?:[:：]|\d)/iu.exec(p);
-        if (inline && inline.index > 0) { inFile = false; kept.push(p.slice(inline.index).trim()); }
-        else inFile = true;
-        continue;
-      }
-      if (inFile && !CASE_LEVEL_SUBJECT_RE.test(p)) continue;
-      inFile = false;
-      kept.push(p);
-    }
-    if (kept.length) lines.push(kept.join("，"));
-  }
-  return lines.join("\n");
-}
 
 function extractValidEvidenceClauses(scrubbed: string, frozenAcceptanceRaw?: string): string[] {
   const normAcc = frozenAcceptanceRaw ? normalizeDeliverableChars(frozenAcceptanceRaw) : "";

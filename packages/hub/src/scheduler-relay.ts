@@ -286,13 +286,18 @@ export function resolveCombinedRelayGroup(st: Readonly<{ tickets: Record<string,
 }
 
 function combinedOrdinalMatcher(idx: number, groupLen: number): RegExp | undefined {
-  if (idx === 0) return /第\s*(?:1|一)\s*(?:单|项|个|部分|阶段|条)|首(?:单|项|个)|\b(?:first|1st)\s+(?:task|ticket|item|stage|part|one)\b/iu;
+  // Strictly require ticket-referential context so ordinary technical phrases like "首个请求超时" never match (`#109` Row 6b).
+  if (idx === 0) {
+    return /第\s*(?:1|一)\s*单|首单|(?:第\s*(?:1|一)|首)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\b(?:first|1st)\s+(?:task|ticket|subtask|assignment)\b/iu;
+  }
   if (idx === 1) {
     return groupLen === 2
-      ? /第\s*(?:2|二)\s*(?:单|项|个|部分|阶段|条)|另一(?:单|项|个|部分|边)|\b(?:second|2nd|the\s+other)\s+(?:task|ticket|item|stage|part|one)\b/iu
-      : /第\s*(?:2|二)\s*(?:单|项|个|部分|阶段|条)|\b(?:second|2nd)\s+(?:task|ticket|item|stage|part|one)\b/iu;
+      ? /第\s*(?:2|二)\s*单|另一单|(?:第\s*(?:2|二)|另一)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\b(?:second|2nd|the\s+other)\s+(?:task|ticket|subtask|assignment)\b/iu
+      : /第\s*(?:2|二)\s*单|第\s*(?:2|二)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\b(?:second|2nd)\s+(?:task|ticket|subtask|assignment)\b/iu;
   }
-  if (idx === 2) return /第\s*(?:3|三)\s*(?:单|项|个|部分|阶段|条)|\b(?:third|3rd)\s+(?:task|ticket|item|stage|part|one)\b/iu;
+  if (idx === 2) {
+    return /第\s*(?:3|三)\s*单|第\s*(?:3|三)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\b(?:third|3rd)\s+(?:task|ticket|subtask|assignment)\b/iu;
+  }
   return undefined;
 }
 
@@ -381,23 +386,25 @@ export function extractCombinedMemberReplySlice(
     });
   });
   const mentionedIn = (clause: string): Set<string> => {
-    const explicitHits = new Set<string>();
     const contentHits = new Set<string>();
+    for (const m of effGroup) {
+      if (matchesCurrentDeliverableContent(clause, m)) contentHits.add(m.id);
+    }
+    const sharedDeliverableClause = contentHits.size > 1;
+    const explicitHits = new Set<string>();
     const low = clause.toLowerCase();
     for (const m of effGroup) {
       const info = markersByMember.get(m.id)!;
       if (
         containsExactTicketId(clause, m.id)
         || info.tokens.some((tok) => low.includes(tok.toLowerCase()))
-        || Boolean(info.ordRe?.test(clause))
+        || (!sharedDeliverableClause && Boolean(info.ordRe?.test(clause)))
       ) {
         explicitHits.add(m.id);
-      } else if (matchesCurrentDeliverableContent(clause, m)) {
-        contentHits.add(m.id);
       }
     }
     if (explicitHits.size > 0) return explicitHits;
-    // Shared/ambiguous deliverable matching >1 ticket NEVER claims or expands the target set (`#105` Row 6b).
+    // Shared/ambiguous deliverable matching >1 ticket NEVER claims or expands the target set (`#105` / `#109` Row 6b).
     return contentHits.size === 1 ? contentHits : new Set<string>();
   };
   const subClauses: string[] = [];
@@ -712,14 +719,48 @@ export function resolveExpectedTicketProjectScope(t: Ticket, projectsDoc: Readon
   return projectScopeKey(bound);
 }
 
+function readDispatchedOwnTicketIdFromObj(raw: unknown): string | undefined {
+  const o = asRecord(raw);
+  if (!o) return undefined;
+  const direct = o.ticket_id ?? o.ticketId ?? asRecord(o.ticket)?.id
+    ?? asRecord(o.details)?.ticket_id ?? asRecord(o.details)?.ticketId ?? asRecord(asRecord(o.details)?.ticket)?.id;
+  return typeof direct === "string" && direct.trim() ? direct.trim() : undefined;
+}
+
+function extractDispatchedOwnTicketId(e: EntryRecord): string | undefined {
+  const fromData = readDispatchedOwnTicketIdFromObj(e.data);
+  if (fromData) return fromData;
+  for (const m of e.model ?? []) {
+    const mr = asRecord(m);
+    const fromMsg = readDispatchedOwnTicketIdFromObj(mr) ?? readDispatchedOwnTicketIdFromObj(mr?.details);
+    if (fromMsg) return fromMsg;
+    const content = mr?.content;
+    const text = typeof content === "string"
+      ? content.trim()
+      : Array.isArray(content)
+        ? content.map((p) => (asRecord(p)?.type === "text" && typeof asRecord(p)?.text === "string" ? String(asRecord(p)!.text) : "")).join("\n").trim()
+        : "";
+    if (!text) continue;
+    if (text.startsWith("{")) {
+      try {
+        const parsed = readDispatchedOwnTicketIdFromObj(JSON.parse(text));
+        if (parsed) return parsed;
+      } catch { /* ignore non-JSON text */ }
+    } else if (/^T-(?:[A-Z0-9]+-)*\d+$/i.test(text)) {
+      return text;
+    }
+  }
+  return undefined;
+}
+
 export function resolveTicketSettlementAnchor(
   t: Ticket, entriesAsc: readonly EntryRecord[], isInline: boolean, ownReqId: string, effReqId: string,
 ): { anchorId?: number; followUpMinId?: number; boundReqIds: Set<string> } {
   const boundReqIds = new Set<string>([ownReqId, effReqId]);
   let anchorId: number | undefined;
   if (isInline) {
-    // Strictly bind `claimed_inline` anchor to the ORIGINAL `kulo_dispatch` tool result inside the scanned window;
-    // when it has slid out of the window, NEVER fall back to `sourceEntryId` for positional direct-turn inference (`#105` Row 6a).
+    // Strictly bind `claimed_inline` anchor to the ORIGINAL `kulo_dispatch` result whose OWN created `ticket_id`/`ticket.id`
+    // equals `t.id` (never matching `reviewTicketId` / `parentTicketId` references or falling back to `sourceEntryId`, `#109` Row 6a).
     const toolNameByCallId = new Map<string, string>();
     for (const e of entriesAsc) {
       if (AssistantEntry.is(e)) {
@@ -752,7 +793,8 @@ export function resolveTicketSettlementAnchor(
       if (tName ? tName !== "kulo_dispatch" : Boolean(Array.isArray(d?.tickets) || d?.action === "inspect" || d?.action === "status")) {
         continue;
       }
-      if (containsExactTicketId(JSON.stringify(e.data ?? "") + " " + JSON.stringify(e.model ?? ""), t.id)) {
+      const ownId = extractDispatchedOwnTicketId(e);
+      if (ownId && ownId.toUpperCase() === t.id.toUpperCase()) {
         anchorId = Number(e.id);
         break;
       }
