@@ -39,6 +39,61 @@ export {
   type AssistantAnchorPromiseRecord, type CoordinatorDecision, type OutgoingMatchTarget, type OutgoingResolutionEval, type SorterParsedResult,
 };
 
+export function mergeOutgoingResolutionIntoSituationInDoc(
+  doc: AssistantDurableState,
+  sitId: string,
+  evals: ReadonlyArray<Pick<OutgoingResolutionEval, "settledMessageIds" | "anchorPromises" | "promiseEvent" | "latestReply"> | undefined>,
+  fallbackPromise?: import("./assistant-ledger.js").StoredAssistantEvent,
+): void {
+  const sit = doc.situations[sitId];
+  if (!sit) return;
+  const item = doc.items.find((i) => i.situationId === sitId && !isAssistantDecisionItem(i));
+  const settledSet = new Set<string>();
+  const map: Record<string, AssistantAnchorPromiseRecord> = { ...(sit.anchorPromises ?? {}) };
+  let maxRepliedAt = sit.repliedAt ?? 0;
+  for (const ev of evals) {
+    if (!ev) continue;
+    for (const id of ev.settledMessageIds ?? []) if (id) settledSet.add(id);
+    if (ev.latestReply) maxRepliedAt = Math.max(maxRepliedAt, ev.latestReply.occurredAt);
+    if (ev.promiseEvent) maxRepliedAt = Math.max(maxRepliedAt, ev.promiseEvent.occurredAt);
+    for (const [ak, nextP] of Object.entries(ev.anchorPromises ?? {})) {
+      const prev = map[ak];
+      const promisedAt = Math.max(prev?.promisedAt ?? 0, nextP.promisedAt);
+      const promiseEventId = nextP.promisedAt >= (prev?.promisedAt ?? 0) ? (nextP.promiseEventId ?? prev?.promiseEventId) : prev?.promiseEventId;
+      const maxComp = Math.max(prev?.completedAt ?? 0, nextP.completedAt ?? 0);
+      map[ak] = compact({ promisedAt, promiseEventId, completedAt: maxComp >= promisedAt ? maxComp : undefined });
+      maxRepliedAt = Math.max(maxRepliedAt, promisedAt, maxComp);
+    }
+  }
+  if (fallbackPromise && !Object.values(map).some((p) => p.promiseEventId === fallbackPromise.id)) {
+    const pAnchor = fallbackPromise.messageMeta?.replyToMessageId?.trim() || sit.incomingMessageIds?.[0] || "__situation__";
+    if (!settledSet.has(pAnchor)) {
+      const prev = map[pAnchor];
+      const promisedAt = Math.max(prev?.promisedAt ?? 0, fallbackPromise.occurredAt);
+      const maxComp = prev?.completedAt ?? 0;
+      map[pAnchor] = compact({ promisedAt, promiseEventId: fallbackPromise.id, completedAt: maxComp >= promisedAt ? maxComp : undefined });
+      maxRepliedAt = Math.max(maxRepliedAt, promisedAt);
+    }
+  }
+  for (const id of settledSet) {
+    const p = map[id];
+    if (p && (p.completedAt ?? 0) < p.promisedAt) map[id] = { ...p, completedAt: Math.max(maxRepliedAt, p.promisedAt) };
+  }
+  if (maxRepliedAt > 0) sit.repliedAt = maxRepliedAt;
+  if (Object.keys(map).length > 0) {
+    sit.anchorPromises = map;
+    syncSituationPromiseRollup(sit);
+  }
+  if (sit.incomingMessageIds?.length && settledSet.size > 0) {
+    const openFor = (id: string) => Boolean(map[id] && (map[id]!.completedAt ?? 0) < map[id]!.promisedAt);
+    const remaining = sit.incomingMessageIds.filter((id) => !settledSet.has(id) || openFor(id));
+    if (remaining.length !== sit.incomingMessageIds.length) {
+      applyOutgoingAnchorSettlement(sit, { remainingAnchors: remaining, matchedAnchor: sit.incomingMessageIds.find((id) => !remaining.includes(id)) }, item);
+    }
+  }
+  if (item && hasOpenSituationPromise(sit)) item.kind = "alert";
+}
+
 export type AssistantSituationRecord = {
   id: string; key: string; title: string; sourceApp: string; sourceLabel: string;
   status: "open" | "resolved" | "dismissed";

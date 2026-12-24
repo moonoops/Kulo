@@ -301,10 +301,14 @@ export class AssistantSorter {
     }
     const pending = !parsed && (semanticCandidates.length || !mandatory) ? versions(semanticCandidates) : undefined;
     const result = parsed ?? baseline.mandatory();
-    const hasPartialPromise = Boolean(liveOutgoing.replied && !liveOutgoing.settled && liveOutgoing.promiseEvent);
+    const hasOpenPrePromise = Boolean(
+      !liveOutgoing.settled
+      && (liveOutgoing.promiseEvent || Object.values(liveOutgoing.anchorPromises ?? {}).some((p) => (p.completedAt ?? 0) < p.promisedAt)),
+    );
+    const hasPartialPromise = Boolean(liveOutgoing.replied && hasOpenPrePromise);
     const effectiveDisposition = !parsed && !mandatory
       ? "unresolved"
-      : hasPartialPromise ? "notify_brain" : result.disposition;
+      : (hasPartialPromise || (hasOpenPrePromise && result.disposition === "archive")) ? "notify_brain" : result.disposition;
     const matched = result.matchedRuleIds ?? [];
     const decision: AssistantDispatch = compact({
       startedAt: now, suggested: hasPartialPromise ? "remind" as const : parsed?.suggested ?? (parsed && matched.length ? "verify" as const : "remind" as const),
@@ -317,13 +321,13 @@ export class AssistantSorter {
     const saved = await this.#save(sample, {
       createdAt: digestTs(sample, Date.now()), category: result.category,
       disposition: effectiveDisposition,
-      urgency: !parsed && !mandatory ? "low" : (hasPartialPromise ? "high" : result.urgency),
+      urgency: !parsed && !mandatory ? "low" : (hasOpenPrePromise ? "high" : result.urgency),
       digest: !parsed && !mandatory ? "尚未完成分拣" : result.digest, eventIds, situationKey,
     }, decision);
     if (saved.disposition === "notify_brain" && !this.#closed) {
       this.opt.onNotifyBrain(compact({
         digest: saved, events, matterIdentity,
-        outgoingPromiseEvent: hasPartialPromise ? liveOutgoing.promiseEvent : undefined,
+        outgoingPromiseEvent: hasOpenPrePromise ? liveOutgoing.promiseEvent : undefined,
         ...decision, decision, dispatchIds: [saved.id],
       }));
     }

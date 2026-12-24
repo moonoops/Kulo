@@ -33,7 +33,7 @@ const HISTORICAL_RESOLVED_RE =
 const UNVERIFIED_CLAIM_RE =
   /(?:无法确认|未能确认|尚未核实|无法核实|不能确认|无法核验)(?:本次|当前|该|这项)?(?:(?:工作|任务|工单|委托|执行|结果|修改|改动|修复|重构|构建|测试|产物|交付)(?:是否)?(?:已经|已)?(?:完成|通过|成功|生效|结束|交付|就绪)|(?:是否)?(?:已经|已)(?:完成|通过|修复|生效|交付)(?:本次|当前|该)?(?:工作|任务|修改|改动)?)|\b(?:cannot|can't|could not|unable to)\s+(?:confirm|verify)\s+(?:that\s+|whether\s+)?(?:the\s+|this\s+)?(?:work|task|execution|result|completion|deliverable|fix|changes?)\b/iu;
 const FAILED_TEST_EVIDENCE_RE =
-  /\b[1-9]\d*\s+(?:(?:tests?|specs?|suites?|assertions?|cases?|checks?|errors?)\s+)?failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|\bfailed\s*[:=]\s*[1-9]\d*\b|\b[1-9]\d*\s+errors?\b|(?:测试结果|测试执行|验收结果|验证结果|单元测试|集成测试|回归测试|验收测试|测试套件|测试用例|测试|单测|类型检查|typecheck)(?:执行|运行|结果)?\s*[:：]?\s*(?:失败|未通过|不通过|未能通过|没有通过|尚未通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|[1-9]\d*\s*(?:个|条|项)?(?:用例|测试|单测|检查)?\s*(?:失败|未通过|不通过)|(?:失败|未通过)\s*[:：]?\s*[1-9]\d*\s*(?:个|条|项)?|\b(?:tests?|specs?|suites?|typecheck)\s+(?:did\s+not|didn't|do\s+not|don't|could\s+not|couldn't|failed\s+to)\s+pass\b|\b(?:tests?|typecheck)\s+failed\b/iu;
+  /\b[1-9]\d*\s+(?:(?:tests?|specs?|suites?|assertions?|cases?|checks?|errors?)\s+)?failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|\bfailed\s*[:=]\s*[1-9]\d*\b|\b[1-9]\d*\s+errors?\b|(?:测试结果|测试执行|验收结果|验证结果|单元测试|集成测试|回归测试|验收测试|测试套件|测试用例|测试|单测|类型检查|typecheck)(?:执行|运行|结果)?[ \t]*[:：]?[ \t]*(?:失败|未通过|不通过|未能通过|没有通过|尚未通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?<!\d)[1-9]\d*[ \t]*(?:个|条|项)?(?:用例|测试|单测|检查)?[ \t]*(?:失败|未通过|不通过)|(?<!0[ \t]*(?:个|条|项)?[ \t]*)(?:失败|未通过)[ \t]*[:：][ \t]*[1-9]\d*[ \t]*(?:个|条|项)?|\b(?:tests?|specs?|suites?|typecheck)\s+(?:did\s+not|didn't|do\s+not|don't|could\s+not|couldn't|failed\s+to)\s+pass\b|\b(?:tests?|typecheck)\s+failed\b/iu;
 const FAILED_BUILD_EVIDENCE_RE =
   /(?:构建|编译|打包)(?:过程|结果|执行|运行)?\s*[:：]?\s*(?:失败|未通过|不通过|未能通过|没有通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|\b(?:build|compile|compilation|bundle)\s+(?:failed|errored|error|did\s+not\s+(?:pass|succeed|complete)|didn't\s+(?:pass|succeed|complete))\b|\berror\s+TS\d{3,5}\b/iu;
 const REVIEW_REJECTION_GAP_RE =
@@ -46,14 +46,14 @@ const ACCEPTANCE_REQUIRES_TEST_RE =
 const ACCEPTANCE_NEGATED_TEST_RE =
   /(?:无需|不用|不必|不需要|免除|不跑)(?:运行|执行)?(?:测试|单测|单元测试|类型检查)|\b(?:no|without|skip)\s+(?:unit\s+)?tests?\b/iu;
 const POSITIVE_TEST_EVIDENCE_RE =
-  /(?:单元测试|集成测试|回归测试|端到端测试|测试套件|测试用例|测试|单测|类型检查)[^，。；\n未不没无非尚暂缺少待零]{0,28}?(?:通过|全绿|zero_err_ok)|(?:通过|跑通)(?:了)?[^，。；\n未不没无非尚暂缺少待零]{0,16}?(?:全部|所有|相关)?(?:单元测试|集成测试|回归测试|测试|单测|类型检查)|[1-9]\d*\s*(?:个|条|项)\s*(?:测试|单测|用例)(?:全部|均)?通过|\b(?:vitest|jest|pytest|mocha|typecheck|test\s+files?|test\s+suites?|tests?|specs?)\b[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|zero_err_ok|all\s+green|succeeded)\b|\b[1-9]\d*\s+(?:(?:tests?|specs?)\s+)?passed\b|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+/iu;
+  /(?:单元测试|集成测试|回归测试|端到端测试|测试套件|测试用例|测试|单测|类型检查)[^，。；\n未不没无非尚暂缺少待零]{0,28}?(?:通过|全绿)|(?:通过|跑通)(?:了)?[^，。；\n未不没无非尚暂缺少待零]{0,16}?(?:全部|所有|相关)?(?:单元测试|集成测试|回归测试|测试|单测|类型检查)|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?:全部|均)?通过|\b(?:vitest|jest|pytest|mocha|typecheck|test\s+files?|test\s+suites?|tests?|specs?)\b[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|all\s+green|succeeded)\b|\b[1-9]\d*\s+(?:(?:tests?|specs?)\s+)?passed\b|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+/iu;
 
 const ACCEPTANCE_REQUIRES_BUILD_RE =
   /(?:(?:必须|需|需要|应当|应|确保)?(?:通过|跑通|完成|执行|运行)[^，。；\n]{0,10}?(?:全部|全量|项目|生产)?(?:构建|编译|打包)|(?:构建|编译|打包)[^，。；\n]{0,12}?(?:必须|需|需要|应当|应|全部|均)?(?:通过|成功|无报错|正常|完成|证据|结果|日志)|\b(?:pass|run|complete)\s+(?:the\s+)?build\b|\bbuild\s+(?:must\s+|should\s+)?(?:pass(?:ing|ed)?|succeed(?:s|ed)?|complete|clean)\b|\b(?:pnpm|npm|yarn|cargo)\s+(?:run\s+)?build\b)/iu;
 const ACCEPTANCE_NEGATED_BUILD_RE =
   /(?:无需|不用|不必|不需要)(?:构建|编译|打包)|\b(?:no|without|skip)\s+build\b/iu;
 const POSITIVE_BUILD_EVIDENCE_RE =
-  /(?:构建|编译|打包)[^，。；\n未不没无非尚暂缺少待]{0,24}?(?:通过|成功|完成|zero_err_ok|正常)|(?:已)?(?:通过|完成)(?:了)?[^，。；\n未不没无非尚暂缺少待]{0,12}?(?:全部|全量|项目|生产)?(?:构建|编译|打包)|\b(?:build|compile|compilation|bundle)\b[^.;\n]{0,44}?\b(?:pass(?:ed|ing)?|succeed(?:ed)?|completed?|clean|ok\b|built\s+in)\b|\bbuilt\s+in\s+\d+(?:\.\d+)?\s*(?:ms|s)\b/iu;
+  /(?:构建|编译|打包)[^，。；\n未不没无非尚暂缺少待]{0,24}?(?:通过|成功|完成|正常)|(?:已)?(?:通过|完成)(?:了)?[^，。；\n未不没无非尚暂缺少待]{0,12}?(?:全部|全量|项目|生产)?(?:构建|编译|打包)|\b(?:build|compile|compilation|bundle)\b[^.;\n]{0,44}?\b(?:pass(?:ed|ing)?|succeed(?:ed)?|completed?|clean|ok\b|built\s+in)\b|\bbuilt\s+in\s+\d+(?:\.\d+)?\s*(?:ms|s)\b/iu;
 
 const ACCEPTANCE_REQUIRES_ARTIFACT_RE =
   /(?:上传(?:文件|附件|产物|报告)|提交(?:文件|附件|产物)|附带(?:文件|附件|产物)|文件产物|\b(?:attach|upload)\s+(?:the\s+)?(?:file|artifact|report|bundle)\b)/iu;
@@ -91,21 +91,33 @@ function isDisqualifiedEvidenceClause(rawClause: string): boolean {
   return false;
 }
 
+const ZERO_TEST_EXECUTION_RE =
+  /\b0\s+(?:(?:tests?|specs?|suites?|files?|cases?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed|total)\b|\b(?:pass(?:ed)?|ran|run|executed|total(?:\s+tests?)?)\s*[:=]\s*0\b|\b0\s*\/\s*0\b|(?:^|[^\d])0\s*(?:个|条|项)?\s*(?:测试|单测|用例|套件)?\s*(?:通过|执行|运行)|(?:共(?:计)?|总计|执行|运行)(?:了)?\s*[:：=]?\s*0\s*(?:个|条|项)?\s*(?:测试|单测|用例|套件)?/iu;
+const POSITIVE_TEST_COUNT_RE =
+  /\b[1-9]\d*\s+(?:(?:tests?|specs?|suites?|files?|cases?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:pass(?:ed)?|ran|run|executed)\s*[:=]\s*[1-9]\d*\b|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|套件)[^，,。；;\n]{0,12}?(?:通过|执行|运行)|(?:通过|执行|运行)(?:了)?\s*[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|套件)|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+/iu;
+const REQUIREMENT_SENTENCE_HEADER_RE =
+  /^(?:验收(?:条件|标准|要求)|任务(?:要求|目标|标准)|冻结验收|(?:当前|本次)?(?:要求|目标|标准)|待办(?:事项)?|下一步|后续(?:计划|步骤)|计划|预计|todo|acceptance(?:\s+(?:criteria|requirements?))?)\s*(?:[:：]|是|为|(?:需|需要|必须|应当|应该|务必))/iu;
+
 function extractValidEvidenceClauses(scrubbed: string, frozenAcceptanceRaw?: string): string[] {
-  let base = scrubbed;
-  const acc = frozenAcceptanceRaw?.trim();
-  if (acc && acc.length >= 4) base = base.split(acc).join(" ");
-  return base
-    .split(/[，,。；;！!？?\n\r]+/u)
-    .map((s) => s.trim())
-    .filter((s) => Boolean(s) && !isDisqualifiedEvidenceClause(s));
+  const normAcc = frozenAcceptanceRaw ? normalizeDeliverableChars(frozenAcceptanceRaw) : "";
+  const out: string[] = [];
+  for (const rawSent of scrubbed.split(/[。；;！!？?\n\r]+/u)) {
+    const sent = rawSent.trim();
+    if (!sent || REQUIREMENT_SENTENCE_HEADER_RE.test(sent)) continue;
+    if (normAcc && !/\d/.test(sent) && normalizeDeliverableChars(sent) === normAcc) continue;
+    for (const part of sent.split(/[，,]+/u)) {
+      const s = part.trim();
+      if (s && (!normAcc || /\d/.test(s) || normalizeDeliverableChars(s) !== normAcc) && !isDisqualifiedEvidenceClause(s)) {
+        out.push(s);
+      }
+    }
+  }
+  return out;
 }
 
 function hasVerifiedTestEvidence(scrubbed: string, acceptanceRaw?: string): boolean {
   if (!scrubbed || FAILED_TEST_EVIDENCE_RE.test(scrubbed) || SKIPPED_TEST_RE.test(scrubbed)) return false;
-  if (/\b0\s+(?:(?:tests?|specs?)\s+)?passed\b/iu.test(scrubbed) && !/\b[1-9]\d*\s+(?:(?:tests?|specs?)\s+)?passed\b/iu.test(scrubbed)) {
-    return false;
-  }
+  if (ZERO_TEST_EXECUTION_RE.test(scrubbed) && !POSITIVE_TEST_COUNT_RE.test(scrubbed)) return false;
   const clauses = extractValidEvidenceClauses(scrubbed, acceptanceRaw);
   return clauses.some((c) => POSITIVE_TEST_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
 }
@@ -738,35 +750,47 @@ export function containsExactTicketId(text: string | undefined, ticketId: string
 
 const CJK_CHAR_RE = /\p{Script=Han}/u;
 const GENERIC_DELIVERABLE_BOILERPLATE_RE =
-  /(?:模块|功能|任务|工单|子任务|代码|文件|项目|系统|检查项|指标|结果|报告|结论|最终|全部|所有|已经|均已|都已|已完成|已通过|核查|检查|验证|测试|单测|构建|编译|修改|修复|处理|执行|完成|通过|就绪|无误|正常|成功|交付)/gu;
+  /(?:模块|功能|任务|工单|子任务|阶段|代码|文件|项目|系统|检查项|指标|结果|报告|结论|最终|全部|所有|已经|均已|都已|已完成|已通过|核查|检查|验证|测试|单测|构建|编译|修改|修复|优化|处理|分析|执行|完成|通过|就绪|无误|正常|成功|交付)/gu;
+const GENERIC_VERIFICATION_STATS_STRIP_RE =
+  /\b(?:\d+(?:\.\d+)?%?|ms|s|sec|seconds?|mins?|vitest|jest|pytest|mocha|cargo|pnpm|npm|yarn|tsc|typecheck|eslint|biome|lint|tests?|specs?|suites?|files?|cases?|checks?|assertions?|pass(?:ed|ing)?|fail(?:ed|ing|ures?)?|errors?|warnings?|skip(?:ped)?|ran|run|executed|total|all|green|clean|ok|succeeded|completed?|build|built|compile[ds]?|compilation|bundle[ds]?|coverage|in|with|and|of|zero|no)\b|(?:单元测试|集成测试|回归测试|端到端测试|验收测试|类型检查|代码检查|测试套件|测试用例|测试文件|测试|单测|用例|套件|构建|编译|打包|核查|检查|验证|验收|运行|执行|耗时|通过率|覆盖率|全部|所有|全量|总计|共计|共|均已|都已|均|都|已经|已|通过|失败|报错|错误|异常|告警|跳过|完成|成功|全绿|无误|正常|就绪|零|无|个|条|项|处|次)/giu;
 
 function normalizeDeliverableChars(raw: string | undefined): string {
   return (raw ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function isGenericVerificationStatsText(raw: string): boolean {
+  const rem = normalizeDeliverableChars(raw.replace(GENERIC_VERIFICATION_STATS_STRIP_RE, " "));
+  return rem.length < (CJK_CHAR_RE.test(rem) ? 3 : 6);
 }
 
 function distinctiveDeliverableChars(rawSrc: string, title?: string, goal?: string): string {
   let cleaned = rawSrc;
   if (title?.trim()) cleaned = cleaned.split(title.trim()).join(" ");
   if (goal?.trim()) cleaned = cleaned.split(goal.trim()).join(" ");
-  cleaned = cleaned.replace(GENERIC_DELIVERABLE_BOILERPLATE_RE, " ");
+  cleaned = cleaned.replace(GENERIC_DELIVERABLE_BOILERPLATE_RE, " ").replace(GENERIC_VERIFICATION_STATS_STRIP_RE, " ");
   return normalizeDeliverableChars(cleaned);
 }
 
-function hasSubjectAnchorInReply(normReply: string, t: Readonly<P.TicketRecord>): boolean {
-  for (const raw of [t.title, t.goal, t.latestReport?.summary]) {
-    const clean = (raw ?? "").replace(/^(?:检查|核查|修复|优化|处理|分析|验证)\s*/u, "").trim();
-    const norm = normalizeDeliverableChars(clean);
-    if (norm.length >= 2 && normReply.includes(norm)) return true;
+function extractTicketSubjectAnchors(t: Readonly<P.TicketRecord>): string[] {
+  const out = new Set<string>();
+  const addIfDistinct = (raw: string | undefined) => {
+    const stripped = normalizeDeliverableChars((raw ?? "").replace(GENERIC_DELIVERABLE_BOILERPLATE_RE, " "));
+    if (stripped.length >= (CJK_CHAR_RE.test(stripped) ? 2 : 4)) out.add(stripped);
+  };
+  for (const src of [t.title, t.goal]) {
+    const clean = (src ?? "").replace(/^[^:：]{1,16}[:：]\s*/, "").replace(/^子任务\s*T-\S+\s*/i, "").trim();
+    addIfDistinct(clean);
+    const stem = /^([\p{Script=Han}A-Za-z0-9]{2,6}?)(?:安全|模块|功能|页面|服务|接口|组件|流程|系统|部分|逻辑|账单|令牌|预热|索引|限流|审计|核查|检查)/u.exec(clean)?.[1];
+    addIfDistinct(stem);
+    if (/^[\p{Script=Han}]{4,8}$/u.test(clean)) addIfDistinct(clean.slice(2));
   }
-  const normTitle = normalizeDeliverableChars(t.title);
-  return normTitle.length >= 2 && normReply.includes(normTitle);
+  for (const name of [t.memberExecution?.name, t.agentAssignment?.requestedName]) {
+    const n = normalizeDeliverableChars(name);
+    if (n.length >= 2 && n !== "coder" && n !== "worker" && n !== "reviewer") out.add(n);
+  }
+  return [...out];
 }
 
-/**
- * Verifies whether a follow-up assistant reply reproduces the complete current version-bound
- * deliverable (or a complete substantive deliverable clause anchored to the ticket subject).
- * Never uses an arbitrary 8-char sliding window substring.
- */
 export function matchesCurrentDeliverableContent(replyText: string | undefined, t: Readonly<P.TicketRecord>): boolean {
   const cleanReply = replyText?.trim();
   if (!cleanReply || !t.latestReport || !isVerificationBoundToCurrentTicket(t)) return false;
@@ -775,11 +799,13 @@ export function matchesCurrentDeliverableContent(replyText: string | undefined, 
   if (normReply.length < 10) return false;
   const normGoal = normalizeDeliverableChars(t.goal);
   const normTitle = normalizeDeliverableChars(t.title);
+  const subjectAnchors = extractTicketSubjectAnchors(t);
+  const subjectAnchored = subjectAnchors.length === 0 || subjectAnchors.some((a) => normReply.includes(a));
 
-  // 1. Complete verbatim deliverable (or summary when distinct from title/goal) reproduced in full.
+  // 1. Complete verbatim deliverable (or summary when distinct from title/goal and non-generic) reproduced in full.
   for (const rawSrc of [t.latestReport.deliverable, t.latestReport.summary]) {
     const trimmed = rawSrc?.trim();
-    if (!trimmed) continue;
+    if (!trimmed || isGenericVerificationStatsText(trimmed)) continue;
     const normSrc = normalizeDeliverableChars(trimmed);
     const minFullLen = CJK_CHAR_RE.test(normSrc) ? 10 : 20;
     if (normSrc.length < minFullLen || normReply.length < normSrc.length) continue;
@@ -788,23 +814,21 @@ export function matchesCurrentDeliverableContent(replyText: string | undefined, 
     return true;
   }
 
-  // 2. Complete standalone substantive clause from `deliverable` (never mid-clause sliding windows),
-  //    requiring distinctive non-generic content AND subject anchor when stripping goal/title prefix.
+  // 2. Complete standalone substantive clause from `deliverable` (never mid-clause sliding windows or generic test stats),
+  //    simultaneously requiring ticket subject attribution AND distinctive non-generic domain content.
+  if (!subjectAnchored) return false;
   const rawDeliv = t.latestReport.deliverable?.trim();
   if (!rawDeliv) return false;
-  const subjectAnchored = hasSubjectAnchorInReply(normReply, t);
   for (const rawClause of rawDeliv.split(/[，,。；;！!\n\r]+/u)) {
     const clause = rawClause.trim();
-    if (!clause) continue;
+    if (!clause || isGenericVerificationStatsText(clause)) continue;
     const candidates = [clause];
-    if (subjectAnchored) {
-      for (const prefix of [t.goal?.trim(), t.title?.trim()]) {
-        if (!prefix) continue;
-        const noun = prefix.replace(/^(?:检查|核查|修复|优化|处理|分析|验证)\s*/u, "").trim();
-        if (noun.length >= 2 && clause.startsWith(noun)) {
-          const stripped = clause.slice(noun.length).trim();
-          if (stripped) candidates.push(stripped);
-        }
+    for (const prefix of [t.goal?.trim(), t.title?.trim()]) {
+      if (!prefix) continue;
+      const noun = prefix.replace(/^(?:检查|核查|修复|优化|处理|分析|验证)\s*/u, "").trim();
+      if (noun.length >= 2 && clause.startsWith(noun)) {
+        const stripped = clause.slice(noun.length).trim();
+        if (stripped && !isGenericVerificationStatsText(stripped)) candidates.push(stripped);
       }
     }
     for (const cand of candidates) {

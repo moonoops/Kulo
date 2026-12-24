@@ -13,7 +13,7 @@ import { selectedSteps, type ApprovedWork, type RecurringRun } from "./recurring
 import {
   collectVisibleSettlementPubs, extractCombinedMemberReplySlice, isWorkerRelayOriginCurrent, recordAssistantReview,
   recordTicketDeliveryInTx, resolveCombinedRelayGroup, resolveExpectedTicketProjectScope, resolveTicketSettlementAnchor,
-  workerRelayKey, type VisibleSettlementPub,
+  WITHHELD_OR_DEFERRED_DELIVERY_RE, workerRelayKey, type VisibleSettlementPub,
 } from "./scheduler-relay.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -697,37 +697,39 @@ export async function settleConversationTicketDeliveries(
           scopeOk(p) && (hasBoundRelayId(p) || (anchorId !== undefined && p.turnStartId < anchorId && anchorId < p.id)),
         );
         let fromDirectTurn = Boolean(matchingPub);
-        let directSlice = matchingPub?.kind === "assistant" && matchingPub.text
+        const directSlice = matchingPub?.text
           ? extractCombinedMemberReplySlice(matchingPub.text, t, combGroup, matchingPub.turnToolTexts)
           : undefined;
         if (directSlice?.globalAmbiguousRejection) blockedByAmbiguousCombinedRejection = true;
-        const directNeedsFollowUp = !matchingPub || (
-          matchingPub.kind === "assistant" && (
+        const directNeedsFollowUp = !matchingPub
+          || (matchingPub.text !== undefined && (
             isDeferredReviewReply(matchingPub.text)
-            || (combGroup.length >= 2 && Boolean(directSlice && (!directSlice.covered || directSlice.deferred)))
-          )
-        );
+            || Boolean(directSlice && (!directSlice.covered || directSlice.deferred))
+          ))
+          || (matchingPub.kind === "publication" && !matchingPub.text && combGroup.length >= 2
+            && !matchingPub.turnToolTexts.some((txt) => containsExactTicketId(txt, t.id)));
 
         if (directNeedsFollowUp) {
-          if (matchingPub?.kind === "assistant" && matchingPub.text && !isInline) {
+          if (matchingPub?.text && !isInline) {
             const prevRev = t.delegation?.review?.runEpoch, prevVerdict = t.verification?.verdict;
             await recordAssistantReview(tx, conversationId, effReqId, matchingPub.text);
             if (t.delegation?.review?.runEpoch !== prevRev || t.verification?.verdict !== prevVerdict) changed = true;
           }
           const minFollowId = matchingPub?.id ?? anchorId;
+          const allConvTickets = Object.values(st.tickets).filter((o) => o.originConversationId === conversationId);
           const followUp = [...visiblePubs].reverse().find((p) => {
-            if (!scopeOk(p) || minFollowId === undefined || p.id <= minFollowId || p.kind !== "assistant" || isDeferredReviewReply(p.text)) {
+            if (!scopeOk(p) || minFollowId === undefined || p.id <= minFollowId || !p.text
+                || isDeferredReviewReply(p.text) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(p.text)) {
               return false;
             }
             if (p.turnToolTexts.some((txt) => containsExactTicketId(txt, t.id)) || containsExactTicketId(p.text, t.id)) {
-              return p.relayIds.size === 0 || hasBoundRelayId(p);
+              return (p.relayIds.size === 0 || hasBoundRelayId(p));
             }
-            if (p.relayIds.size > 0) return false;
+            if (p.relayIds.size > 0 || (p.relayTurnTicketIds.size > 0 && !p.relayTurnTicketIds.has(t.id))) return false;
             if (p.turnToolTexts.some((txt) => /\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(txt))) return false;
             if (!doesReplyReferenceTicket(p.text, t)) return false;
-            return !candidates.some((other) =>
+            return !allConvTickets.some((other) =>
               other.id !== t.id
-              && !isTicketDeliverablePublished(other)
               && resolveExpectedTicketProjectScope(other, projectsDoc) === expectedProjScope
               && matchesCurrentDeliverableContent(p.text, other),
             );
@@ -737,7 +739,7 @@ export async function settleConversationTicketDeliveries(
         }
 
         if (matchingPub) {
-          if (matchingPub.kind === "assistant" && matchingPub.text) {
+          if (matchingPub.text) {
             if (!isInline && fromDirectTurn) {
               const prevRev = t.delegation?.review?.runEpoch, prevVerdict = t.verification?.verdict;
               await recordAssistantReview(tx, conversationId, effReqId, matchingPub.text);

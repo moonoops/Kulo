@@ -10,7 +10,7 @@ import type { LarkSyncCursorRecord, LarkSyncCursorStore } from "./connectors/lar
 import { HaSnapshotArchive, isHaSnapshotRef, type HaImageMime } from "./connectors/ha-snapshot-archive.js";
 import {
   buildAssistantMatterIdentity, buildOutgoingSqlFilter, deriveMatterSituationKey,
-  evaluateOutgoingResolution, isLarkAppId, LARK_BUNDLES,
+  evaluateOutgoingResolution, isLarkAppId, LARK_BUNDLES, type AssistantAnchorPromiseRecord,
 } from "./assistant-matter.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
@@ -66,6 +66,7 @@ export interface OutgoingResolutionCheck {
   settledEventIds?: string[];
   settledMessageIds?: string[];
   unsettledEvents?: StoredAssistantEvent[];
+  anchorPromises?: Record<string, AssistantAnchorPromiseRecord>;
 }
 
 type Foldable = Pick<StoredAssistantDigest, "createdAt" | "appId" | "appLabel" | "threadHint" | "driverId" | "digest" | "situationKey">;

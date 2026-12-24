@@ -24,9 +24,9 @@ import {
 } from "./assistant-proactive-guard.js";
 import {
   AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, ensureAssistantState,
-  isAssistantAppActive, isSameAssistantAppFamily, recordSituationWokenInDoc,
-  recordWatchRulesTriggeredInDoc, selectActiveAssistantItems, upsertAssistantCardInDoc,
-  type AssistantDurableState,
+  isAssistantAppActive, isSameAssistantAppFamily, mergeOutgoingResolutionIntoSituationInDoc,
+  recordSituationWokenInDoc, recordWatchRulesTriggeredInDoc, selectActiveAssistantItems,
+  upsertAssistantCardInDoc, type AssistantDurableState, type OutgoingResolutionEval,
 } from "./assistant-state.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
 import {
@@ -258,7 +258,8 @@ export interface ProactiveWakeHost {
   queueChat<T>(topicId: string, fn: () => Promise<T>): Promise<T>;
   resolveWatchedTopic(topicId: string, ctx: Context): Promise<{ topicId: string; conversation: Conversation }>;
   resumeIfNotRecovering(): void; onItemsChanged(rev: number, items: AssistantItemView[]): void;
-  onTopicsChanged(topics: TopicSummary[]): void; emitNotification(ev: MainSessionNotificationEvent): void;
+  onTopicsChanged(topics: TopicSummary[]): void; emitNotification(ev: MainSessionNotificationEvent): boolean | void;
+  canEmitNotification?: () => boolean;
   recordSelfNotification?(body: string | undefined): void;
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined | void> | void;
   isRelayInFlight?: (convId: number, requestId: string) => boolean;
@@ -269,6 +270,7 @@ export interface ExecuteProactiveWakeInput {
   situationId: string; situationKey: string; digest: StoredAssistantDigest; events: StoredAssistantEvent[];
   title: string; summary: string; envName?: string; snapshotRef?: string;
   matterIdentity?: AssistantMatterIdentity; requested?: boolean;
+  outgoingResolutions?: ReadonlyArray<OutgoingResolutionEval | undefined>; fallbackPromiseEvent?: StoredAssistantEvent;
   matchedRules: readonly AssistantWatchRule[]; isCritical: boolean;
   priorStatus?: "open" | "resolved" | "dismissed"; priorUpdatedAt: number;
   wakeEnvelopeOverride?: string; dedupeExactKey?: string; skipAssistantCard?: boolean;
@@ -335,6 +337,7 @@ function updateWakeCard(doc: AssistantDurableState, i: ExecuteProactiveWakeInput
   const cur = doc.items.find((x) => x.situationId === i.situationId);
   if (i.skipAssistantCard || (cur && isAssistantDecisionItem(cur))) {
     if (wokenAt !== undefined) recordSituationWokenInDoc(doc, i.situationId, wokenAt, topicId);
+    mergeOutgoingResolutionIntoSituationInDoc(doc, i.situationId, i.outgoingResolutions ?? [], i.fallbackPromiseEvent);
     return undefined;
   }
   upsertAssistantCardInDoc(doc, {
@@ -344,6 +347,7 @@ function updateWakeCard(doc: AssistantDurableState, i: ExecuteProactiveWakeInput
     title: i.title, summary: i.summary, snapshotRef: i.snapshotRef, rulesOnly: i.rulesOnly, eventIds: i.digest.eventIds,
     linkedTopicId: topicId === "root" ? undefined : topicId, lastWokenAt: wokenAt, now,
   });
+  mergeOutgoingResolutionIntoSituationInDoc(doc, i.situationId, i.outgoingResolutions ?? [], i.fallbackPromiseEvent);
   return { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, now) };
 }
 
@@ -359,9 +363,10 @@ export class AssistantProactiveWakeService {
   constructor(host: ProactiveWakeHost) { this.#host = host; }
   #now() { return this.#host.now?.() ?? Date.now(); }
   #gate() { return this.#closed ? "skipped" as const : !this.#host.canMutateState() ? "deferred_by_gate" as const : undefined; }
-  #notifyCard(notif: CardNotif, topicId: string, wakeId?: string) {
-    this.emitCardAlertNotification({ ...notif, topicId });
-    if (wakeId) this.markWakeNotified(wakeId);
+  #notifyCard(notif: CardNotif, topicId: string, wakeId?: string): boolean {
+    const ok = this.emitCardAlertNotification({ ...notif, topicId });
+    if (ok && wakeId) this.markWakeNotified(wakeId);
+    return ok;
   }
 
   markWakeNotified(wakeId: string) {
@@ -402,7 +407,8 @@ export class AssistantProactiveWakeService {
     return out;
   }
 
-  emitCardAlertNotification(i: CardNotif) {
+  emitCardAlertNotification(i: CardNotif): boolean {
+    if (this.#host.canEmitNotification && !this.#host.canEmitNotification()) return false;
     let summary = NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH;
     if (i.privateContext !== true) {
       const t = this.#host.redact(i.title).trim(), s = this.#host.redact(i.summary).trim();
@@ -416,8 +422,9 @@ export class AssistantProactiveWakeService {
       breakthroughForeground: i.isCritical ? true : undefined,
       dedupeKey: i.notificationId ?? `situation:${i.situationId}`, createdAt: this.#now(),
     });
+    if (this.#host.emitNotification(ev) === false) return false;
     this.#host.recordSelfNotification?.(ev.summary);
-    this.#host.emitNotification(ev);
+    return true;
   }
 
   async isConversationInProactiveWake(convId: number, ctx: Context = BACKGROUND_CONTEXT): Promise<boolean> {
@@ -625,8 +632,9 @@ export class AssistantProactiveWakeService {
         if (committed.itemsChanged) h.onItemsChanged(committed.itemsChanged.revision, committed.itemsChanged.items);
         this.#recordRecent(input, this.#now());
         if (committed.kind === "fallback") {
-          this.#notifyCard({ ...notif, notificationId: committed.notificationId }, reqTopic, wakeId);
-          await confirmProactiveCompensationNotified(h.harness, committed.recKey, () => this.#now(), BACKGROUND_CONTEXT);
+          if (this.#notifyCard({ ...notif, notificationId: committed.notificationId }, reqTopic, wakeId)) {
+            await confirmProactiveCompensationNotified(h.harness, committed.recKey, () => this.#now(), BACKGROUND_CONTEXT);
+          }
           return { status: "fallback_notified", topicId: reqTopic, reason: committed.reason } as const;
         }
         const allowCompensation = validatePriv
@@ -743,7 +751,7 @@ export class AssistantProactiveWakeService {
   reconcilePendingDeliveries(ctx: Context = BACKGROUND_CONTEXT): Promise<number> {
     const toNotif = (rec: { situationId: string; title: string; summary: string; isCritical?: boolean; privateContext?: boolean; notificationId?: string }): CardNotif =>
       ({ situationId: rec.situationId, title: rec.title, summary: rec.summary, isCritical: rec.isCritical, privateContext: rec.privateContext, notificationId: rec.notificationId });
-    return reconcilePendingProactiveDeliveries(this.#host.harness, {
+    return this.#exactQueue.enqueue("__reconcile_pending__", () => reconcilePendingProactiveDeliveries(this.#host.harness, {
       isClosed: () => this.#closed, now: () => this.#now(),
       isContextOnlyInFlight: (rec) => Boolean(rec.contextOnly && this.#host.isRelayInFlight?.(rec.conversationId, rec.requestId)),
       onInFlight: (rec) => this.#watchWakeSettlement({
@@ -756,7 +764,7 @@ export class AssistantProactiveWakeService {
         receiptKeys: rec.receiptKeys, ruleIds: rec.ruleIds, reviewOutcome, reason, wakeEntryId,
         skipAssistantCard: rec.skipAssistantCard, ensureCardOnRecovery: rec,
       }, c),
-    }, ctx);
+    }, ctx));
   }
 
   async #finalizeFailedOrCompensated(
@@ -775,10 +783,9 @@ export class AssistantProactiveWakeService {
     }, ctx);
     if (!res.shouldNotify || this.#closed) return;
     if (res.itemsChanged) this.#host.onItemsChanged(res.itemsChanged.revision, res.itemsChanged.items);
-    if (!this.isWakeNotified(p.wakeId)) {
-      this.#notifyCard({ ...p.notif, isCritical: false, notificationId: res.notificationId }, p.topicId, p.wakeId);
-    }
-    await confirmProactiveCompensationNotified(this.#host.harness, p.recKey, () => this.#now(), ctx);
+    const delivered = this.isWakeNotified(p.wakeId)
+      || this.#notifyCard({ ...p.notif, isCritical: false, notificationId: res.notificationId }, p.topicId, p.wakeId);
+    if (delivered) await confirmProactiveCompensationNotified(this.#host.harness, p.recKey, () => this.#now(), ctx);
   }
 
   #watchWakeSettlement(p: {

@@ -138,7 +138,18 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const settingsView = () => rt.getSettingsView(), providers = () => rt.listProviders(), envs = () => em.listEnvs();
   const logErr = (tag: string) => (e: unknown) => console.error(tag, redact(e instanceof Error ? e.message : String(e)));
 
-  const listeners = new Set<HubEventListener>();
+  let onNotifSubscriberAdded: (() => void) | undefined;
+  const listeners = new (class extends Set<HubEventListener> {
+    override add(l: HubEventListener): this {
+      super.add(l);
+      if (typeof l?.onNotification === "function") onNotifSubscriberAdded?.();
+      return this;
+    }
+  })();
+  const hasNotificationListeners = () => {
+    for (const l of listeners) if (typeof l.onNotification === "function") return true;
+    return false;
+  };
   const emit = (fn: (l: HubEventListener) => void) => listeners.forEach(fn);
   const inlineWaiters = new InlineDispatchWaiters();
   const ticketBoard = new TicketBoardProjection();
@@ -209,7 +220,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
     assistantWatchRules, closeHealthBridge,
   } = createHubAssistantAssembly({
-    rt, init: p, state: _rt, delivery, runtimeGates, assistantEchoSuppressor, acpRelay, emit,
+    rt, init: p, state: _rt, delivery, runtimeGates, assistantEchoSuppressor, acpRelay, emit, hasNotificationListeners,
     lazy: {
       topics: () => topics,
       voice: () => voice,
@@ -217,6 +228,17 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       ongoingTasks: () => ongoingTasks,
     },
   });
+  let pendingNotifReconcile: ReturnType<typeof setImmediate> | null = null;
+  onNotifSubscriberAdded = () => {
+    if (_rt.closed || pendingNotifReconcile) return;
+    pendingNotifReconcile = setImmediate(() => {
+      pendingNotifReconcile = null;
+      if (!_rt.closed && !_rt.recovering) {
+        void assistantProactiveWake.reconcilePendingDeliveries(BG).catch(() => {});
+      }
+    });
+    pendingNotifReconcile.unref?.();
+  };
 
   const projects = new KuloProjects({
     harness, envManager: em, stopTicket: (id, r) => rt.stopTicket(id, r),

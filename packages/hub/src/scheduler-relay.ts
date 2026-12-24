@@ -245,12 +245,16 @@ export async function relayAssistantForRequest(tx: ReadTx, cid: number, requestI
   if (await isWorkerRelayOriginCurrent(tx, t)) return t.relayAssistant;
 }
 
-const COMBINED_DEFERRED_SLICE_RE =
-  /(?:稍后再看|晚点再看|待会(?:儿)?再看|回头再看|先放着|暂不处理|稍后处理|\b(?:check|review|look\s+at(?:\s+it)?)\s+later\b)/iu;
+export const WITHHELD_OR_DEFERRED_DELIVERY_RE =
+  /(?:稍后再看|晚点再看|待会(?:儿)?再看|回头再看|先放着|先收下|暂不(?:交付|处理|发布|通过|合入|采纳|上线|提交|确认|结清|发|看)?|先不(?:交付|处理|发布|通过|合入|采纳|发|看)|暂缓(?:交付|处理|发布|上线|提交)?|暂未(?:交付|处理|发布|复核|核实|核对|确认|通过|完成)|尚未(?:交付|处理|发布|复核|核实|核对|确认|通过|完成|就绪|看)|还(?:没|未)(?:交付|处理|复核|核实|确认|通过|完成|看)|(?<!无|零|没有)(?:未|不|不能|不可|不予|拒绝|撤回|取消)(?:予|能|可)?(?:正式)?(?:交付|发布|采纳|结清|验收通过)|(?<!无|零|没有)待(?:处理|确认|核实|复核|验收|补充|完善|修复|验证|定|观察|跟进|后续|看)|留待|搁置|挂起|\b(?:check|review|look(?:\s+at(?:\s+it)?)?)\s+later\b|\b(?:do\s+not|don't|cannot|can't|not(?:\s+yet)?(?:\s+ready\s+to)?)\s+(?:deliver(?:ed)?|publish(?:ed)?|approve(?:d)?|accept(?:ed)?|release(?:d)?)\b|\b(?:withheld|deferred?|on\s+hold|hold\s+off|pending(?:\s+(?:review|confirmation|verification|delivery))?|skip(?:ped)?\s+for\s+now)\b)/iu;
+const MEMBER_DELIVERY_AFFIRM_RE =
+  /(?:正式)?(?:交付|发布|上线|完成|通过|合入|采纳|就绪|无误|合规|正常|生效|定稿|结清|已修复|已解决|已实现|已输出|已生成|核对无误|核验通过|验证通过|复核通过)|\b(?:deliver(?:ed)?|publish(?:ed)?|shipped|deployed|completed?|pass(?:ed)?|approved|accepted|verified|resolved|fixed|implemented|ready|done|lgtm)\b/iu;
+const BARE_RELAY_ACK_ONLY_RE =
+  /^(?:已)?收到[^，,。；;\n]{0,28}?(?:回传|汇报|报告|通知|消息)[!！。.,，\s]*$/iu;
 const COMBINED_ALL_AFFIRM_RE =
   /(?:两\s*(?:单|项|个|边|部分)|三\s*(?:单|项|个)|双(?:方|单|项)|全部(?:任务|工单|子任务|结果|成果)?|所有(?:任务|工单|子任务|结果|成果)?|均已|都已|均通过|都通过|\bboth\b|\ball\s+(?:tasks|tickets|items|results)\b)/iu;
 const COMBINED_CONTRAST_SPLIT_RE =
-  /\s*(?=(?:但(?:是)?|不过|然而|而(?=\s*(?:T-(?:[A-Z0-9]+-)*\d+|第\s*[123一二三]\s*[单项个部分阶段条]|另一[单项个部分边]))|\b(?:but|however|while|whereas)\b))/iu;
+  /\s*(?=(?:但(?:是)?|不过|然而|而|却|至于|另外|\b(?:but|however|while|whereas)\b))/iu;
 
 export function resolveCombinedRelayGroup(st: Readonly<{ tickets: Record<string, TicketRecord> }>, t: TicketRecord): TicketRecord[] {
   const rec = t.finalRelay?.runEpoch === t.runEpoch ? t.finalRelay : undefined;
@@ -324,8 +328,9 @@ export function extractCombinedMemberReplySlice(
   if (!trimmed) return { covered: false };
   if (group.length <= 1) {
     if (/\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(trimmed) && !containsExactTicketId(trimmed, member.id)) return { covered: false };
-    const deferred = isDeferredReviewReply(trimmed);
-    return { covered: !deferred, scopedText: trimmed, deferred };
+    const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(trimmed);
+    const rejected = Boolean(detectReviewRejectionGap(trimmed));
+    return { covered: !deferred && !rejected, scopedText: trimmed, deferred };
   }
   const markersByMember = new Map<string, { idx: number; tokens: string[]; ordRe?: RegExp }>();
   group.forEach((m, idx) => {
@@ -381,23 +386,26 @@ export function extractCombinedMemberReplySlice(
       }
     }
   }
-  const toolReferenced = new Set<string>();
-  for (const m of group) {
-    if (turnToolTexts.some((txt) => containsExactTicketId(txt, m.id))) {
-      toolReferenced.add(m.id);
-      anyExplicit = true;
-    }
-  }
   if (anyExplicit) {
     const scopedText = (perMember.get(member.id) ?? []).join("；").trim() || undefined;
-    const deferred = Boolean(scopedText && (isDeferredReviewReply(scopedText) || COMBINED_DEFERRED_SLICE_RE.test(scopedText)));
-    const covered = !deferred && Boolean(scopedText || toolReferenced.has(member.id));
+    const deferred = Boolean(scopedText && (isDeferredReviewReply(scopedText) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scopedText)));
+    const rejected = Boolean(scopedText && detectReviewRejectionGap(scopedText));
+    const hasPositive = Boolean(
+      scopedText
+      && !BARE_RELAY_ACK_ONLY_RE.test(scopedText)
+      && (matchesCurrentDeliverableContent(scopedText, member) || MEMBER_DELIVERY_AFFIRM_RE.test(scopedText)),
+    );
+    const covered = Boolean(scopedText) && !deferred && !rejected && hasPositive;
     return { covered, scopedText, deferred };
   }
   const hasGap = Boolean(detectReviewRejectionGap(trimmed));
+  const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(trimmed);
   if (COMBINED_ALL_AFFIRM_RE.test(trimmed)) {
-    const deferred = isDeferredReviewReply(trimmed);
-    return { covered: !hasGap && !deferred, scopedText: trimmed, deferred };
+    const hasPositive = !BARE_RELAY_ACK_ONLY_RE.test(trimmed) && MEMBER_DELIVERY_AFFIRM_RE.test(trimmed);
+    return { covered: !hasGap && !deferred && hasPositive, scopedText: trimmed, deferred };
+  }
+  if (deferred) {
+    return { covered: false, scopedText: trimmed, deferred: true };
   }
   if (hasGap) {
     return { covered: false, globalAmbiguousRejection: true };
@@ -477,15 +485,15 @@ export async function recordTicketDeliveryInTx(
     t.delegation.review = { runEpoch: t.runEpoch, at: now };
   }
   const group = resolveCombinedRelayGroup(st, t);
-  if (replyText) {
+  if (replyText !== undefined) {
     const slice = extractCombinedMemberReplySlice(replyText, t, group, turnToolTexts);
     if (slice.scopedText) {
       applyReviewObservationToVerification(t, slice.scopedText, now);
     }
     if (!slice.covered || slice.deferred) return undefined;
-  } else if (group.length >= 2 && turnToolTexts?.length) {
-    const anyToolId = group.some((m) => turnToolTexts.some((txt) => containsExactTicketId(txt, m.id)));
-    if (anyToolId && !turnToolTexts.some((txt) => containsExactTicketId(txt, t.id))) return undefined;
+  } else if (group.length >= 2) {
+    const matchedInPubCall = Boolean(turnToolTexts?.some((txt) => containsExactTicketId(txt, t.id)));
+    if (!matchedInPubCall) return undefined;
   }
   if (!isVerificationAcceptedForCurrentTicket(t)) return undefined;
   return writeTicketDeliveryReceipt(t, ref, now);
@@ -516,8 +524,24 @@ export async function claimAutomaticRework(tx: ReadTx, t: TicketRecord, requestI
 
 export interface VisibleSettlementPub {
   id: number; kind: "assistant" | "publication"; text?: string;
-  relayIds: ReadonlySet<string>; projectScope?: string | null;
-  turnStartId: number; turnToolTexts: string[];
+  relayIds: ReadonlySet<string>; relayTurnTicketIds: ReadonlySet<string>;
+  projectScope?: string | null; turnStartId: number; turnToolTexts: string[];
+}
+
+function extractPublicationVisibleText(data: Record<string, unknown> | undefined): string | undefined {
+  const texts: string[] = [];
+  if (Array.isArray(data?.parts)) {
+    for (const raw of data.parts) {
+      const p = asRecord(raw);
+      if (typeof p?.text === "string" && p.text.trim()) texts.push(p.text.trim());
+      else if (typeof p?.title === "string" && p.title.trim()) texts.push(p.title.trim());
+    }
+  }
+  if (!texts.length && typeof data?.fallbackText === "string" && data.fallbackText.trim()) {
+    texts.push(data.fallbackText.trim());
+  }
+  const joined = texts.join("\n").trim();
+  return joined && joined !== "[COORDINATOR_OK]" ? joined : undefined;
 }
 
 function extractVisibleAssistantText(e: EntryRecord): string | undefined {
@@ -539,10 +563,45 @@ export function collectVisibleSettlementPubs(entriesAsc: readonly EntryRecord[],
   const visiblePubs: VisibleSettlementPub[] = [];
   let lastFinalAsstId = 0;
   let curTurnToolTexts: string[] = [];
+  let curTurnRelayTicketIds = new Set<string>();
+  let callTextsByCallId = new Map<string, string[]>();
+  const recordCallText = (cid: unknown, payload: string) => {
+    if (typeof cid !== "string" || !cid.trim()) return;
+    const key = cid.trim(), list = callTextsByCallId.get(key) ?? [];
+    list.push(payload);
+    callTextsByCallId.set(key, list);
+  };
   for (const e of entriesAsc) {
-    if (ToolResultEntry.is(e)) {
-      curTurnToolTexts.push(JSON.stringify(e.data ?? "") + " " + JSON.stringify(e.model ?? ""));
+    if (WorkerRelayEntry.is(e)) {
+      const d = asRecord(e.data);
+      if (typeof d?.ticketId === "string" && d.ticketId) curTurnRelayTicketIds.add(d.ticketId);
+      if (Array.isArray(d?.combinedMembers)) {
+        for (const m of d.combinedMembers) {
+          const mr = asRecord(m);
+          if (typeof mr?.ticketId === "string" && mr.ticketId) curTurnRelayTicketIds.add(mr.ticketId);
+        }
+      }
       continue;
+    }
+    if (ToolResultEntry.is(e)) {
+      const serialized = JSON.stringify(e.data ?? "") + " " + JSON.stringify(e.model ?? "");
+      curTurnToolTexts.push(serialized);
+      const d = asRecord(e.data);
+      recordCallText(d?.toolCallId ?? d?.callId, serialized);
+      for (const m of e.model ?? []) {
+        const mr = asRecord(m);
+        recordCallText(mr?.toolCallId, serialized);
+      }
+      continue;
+    }
+    if (AssistantEntry.is(e)) {
+      for (const m of e.model ?? []) {
+        if (m.role === "assistant" && Array.isArray(m.content)) {
+          for (const p of m.content) {
+            if (p.type === "toolCall" && typeof p.id === "string") recordCallText(p.id, JSON.stringify(p.arguments ?? ""));
+          }
+        }
+      }
     }
     const text = extractVisibleAssistantText(e);
     if (text !== undefined) {
@@ -551,15 +610,27 @@ export function collectVisibleSettlementPubs(entriesAsc: readonly EntryRecord[],
       const relayIds = new Set<string>(Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string") : []);
       const rawProj = data?.projectScope;
       const pScope = rawProj === null ? null : typeof rawProj === "string" ? rawProj : undefined;
-      visiblePubs.push({ id: Number(e.id), kind: "assistant", text, relayIds, projectScope: pScope, turnStartId: lastFinalAsstId, turnToolTexts: curTurnToolTexts });
+      visiblePubs.push({
+        id: Number(e.id), kind: "assistant", text, relayIds, relayTurnTicketIds: new Set(curTurnRelayTicketIds),
+        projectScope: pScope, turnStartId: lastFinalAsstId, turnToolTexts: curTurnToolTexts,
+      });
       lastFinalAsstId = Number(e.id);
       curTurnToolTexts = [];
+      curTurnRelayTicketIds = new Set();
+      callTextsByCallId = new Map();
     } else if (e.kind === "kulo.content_publication") {
       const data = asRecord(e.data), src = asRecord(data?.source);
       if (Number(src?.conversationId) === conversationId && typeof src?.callId === "string" && src.callId.trim()) {
         const rawProj = data?.projectScope;
         const pScope = rawProj === null ? null : typeof rawProj === "string" ? rawProj : undefined;
-        visiblePubs.push({ id: Number(e.id), kind: "publication", relayIds: new Set(), projectScope: pScope, turnStartId: lastFinalAsstId, turnToolTexts: [...curTurnToolTexts] });
+        const rawIds = data?.relayRequestIds;
+        const relayIds = new Set<string>(Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string") : []);
+        const pubText = extractPublicationVisibleText(data);
+        const ownCallTexts = callTextsByCallId.get(src.callId.trim()) ?? [];
+        visiblePubs.push({
+          id: Number(e.id), kind: "publication", text: pubText, relayIds, relayTurnTicketIds: new Set(curTurnRelayTicketIds),
+          projectScope: pScope, turnStartId: lastFinalAsstId, turnToolTexts: ownCallTexts,
+        });
       }
     }
   }

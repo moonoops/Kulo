@@ -295,7 +295,12 @@ export class AssistantCoordinator {
     const effIncomingMsgIds = activeBatchEvents !== input.events
       ? S.collectIncomingMessageIds(activeBatchEvents)
       : incomingMsgIds;
-    const partialPromiseEv = (liveOutgoing.replied && !liveOutgoing.settled ? liveOutgoing.promiseEvent : undefined) ?? input.outgoingPromiseEvent;
+    const partialPromiseEv = (liveOutgoing.replied && !liveOutgoing.settled ? liveOutgoing.promiseEvent : undefined)
+      ?? (!input.events.length ? input.outgoingPromiseEvent : undefined);
+    const anyOpenPromiseEv = (!liveOutgoing.settled ? liveOutgoing.promiseEvent : undefined) ?? input.outgoingPromiseEvent;
+    const hasPreCardOpenPromise = Boolean(
+      anyOpenPromiseEv || Object.values(liveOutgoing.anchorPromises ?? {}).some((p) => (p.completedAt ?? 0) < p.promisedAt),
+    );
     const keys = recipient && eventReceiptKeys(input.events, target, input.decision?.candidateRules ? undefined : requested);
     if (recipient) {
       recipient.topicId = target;
@@ -339,27 +344,25 @@ export class AssistantCoordinator {
           if (recipient) recipient.outcome = "deduplicated";
           return null;
         }
+        const recheckOut = activeBatchEvents.length
+          ? await h.ledger.inspectOutgoingResolution({ events: activeBatchEvents, situationKey: cleanKey, matter: effMatter })
+          : undefined;
+        if (recheckOut?.replied && recheckOut.settled && !hasDet && !isPreCritical) {
+          S.settleSituationAnchorsInDoc(doc, {
+            situationId: sitId, sourceApp: d.appId, matter: effMatter,
+            settledMessageIds: mergeIds(liveOutgoing.settledMessageIds, recheckOut.settledMessageIds) ?? effIncomingMsgIds, now: ts,
+          });
+          if (recipient) { recipient.outcome = "suppressed"; recipient.reason = "already_replied"; }
+          return null;
+        }
         const card = S.upsertAssistantCardInDoc(doc, compact({
           situationId: sitId, situationKey: cleanKey, kind: "alert" as const, sourceApp: d.appId,
           matterIdentity: effMatter, incomingMessageIds: effIncomingMsgIds,
           linkedTopicId: keys && target !== "root" ? target : undefined,
           sourceLabel: d.appLabel, title: pTitle, summary: pSummary, eventIds: d.eventIds, now: ts,
         }));
-        const sit = doc.situations[sitId]!;
-        if (liveOutgoing.settledMessageIds?.length && sit.incomingMessageIds?.length) {
-          const settledSet = new Set(liveOutgoing.settledMessageIds);
-          const rem = sit.incomingMessageIds.filter((id) => !settledSet.has(id));
-          sit.incomingMessageIds = rem.length ? rem : undefined;
-        }
-        sit.repliedAt = Math.max(sit.repliedAt ?? 0, partialPromiseEv.occurredAt);
-        const pAnchor = partialPromiseEv.messageMeta?.replyToMessageId?.trim() || effIncomingMsgIds?.[0] || "__situation__";
-        sit.anchorPromises = {
-          ...(sit.anchorPromises ?? {}),
-          ...(liveOutgoing.anchorPromises ?? {}),
-          [pAnchor]: { promisedAt: partialPromiseEv.occurredAt, promiseEventId: partialPromiseEv.id },
-        };
-        S.syncSituationPromiseRollup(sit);
-        sit.status = "open";
+        S.mergeOutgoingResolutionIntoSituationInDoc(doc, sitId, [liveOutgoing, recheckOut], partialPromiseEv);
+        doc.situations[sitId]!.status = "open";
         if (keys && preIds.length) S.recordWatchRulesTriggeredInDoc(doc, preIds, ts, sitId);
         return card;
       });
@@ -405,6 +408,9 @@ export class AssistantCoordinator {
       .map((id) => ruleById.get(id))
       .filter((r): r is P.AssistantWatchRule => r !== undefined && S.doesWatchRuleStructurallyMatchEvents(r, input.events, d.appId));
     if (!input.decision && hasDet && dec.action !== "resolve_item") dec = { ...dec, action: "wake_chat", kind: "alert" };
+    if ((dec.action === "ignore" || dec.action === "resolve_item") && hasPreCardOpenPromise) {
+      dec = { action: "upsert_card", kind: "alert", title: dec.title || input.decision?.title || d.appLabel, summary: dec.summary || d.digest };
+    }
     if (dec.action === "ignore") return;
     if (this.#gated()) return "deferred";
     const snapRef = [...input.events].reverse().find((e) => e.snapshotRef)?.snapshotRef;
@@ -412,7 +418,7 @@ export class AssistantCoordinator {
     const title = this.#rd(dec.title || input.decision?.title || d.appLabel, 80), summary = this.#rd(dec.summary || d.digest, 300);
     const isCritical = isPreCritical || isCriticalSafetyAlert({ sourceApp: d.appId, title, summary });
     // Unrequested right-rail noise guard: drop low-urgency or crowded unmerged passive FYI items.
-    if (!isRequested && !matchedRules.length && !isCritical && dec.action === "upsert_card") {
+    if (!isRequested && !matchedRules.length && !isCritical && !hasPreCardOpenPromise && dec.action === "upsert_card") {
       const candKind = dec.kind ?? (d.urgency === "high" ? "alert" : "fyi");
       if (candKind === "fyi") {
         if (d.urgency === "low") return;
@@ -435,18 +441,18 @@ export class AssistantCoordinator {
     const quietSuppressed = Pr.isWithinQuietHours(snap!.quietHours, now) && !isCritical && !(matchedRules.length > 0 && snap!.quietHours?.allowWatchRules === true);
     if (dec.action === "wake_chat" && !quietSuppressed && h.executeProactiveWake) {
       // Pre-wake live outgoing reply recheck after Coordinator inference (MF-04)
-      let wakeEvents = activeBatchEvents, wakeMatter = effMatter;
-      if (wakeEvents.length && !hasDet && !isCritical) {
-        const preWakeOut = await h.ledger.inspectOutgoingResolution({ events: wakeEvents, situationKey: cleanKey, matter: wakeMatter });
-        if (preWakeOut.replied && preWakeOut.settled) {
+      let wakeEvents = activeBatchEvents, wakeMatter = effMatter, preWakeOut: S.OutgoingResolutionEval | undefined;
+      if (wakeEvents.length) {
+        preWakeOut = await h.ledger.inspectOutgoingResolution({ events: wakeEvents, situationKey: cleanKey, matter: wakeMatter });
+        if (!hasDet && !isCritical && preWakeOut.replied && preWakeOut.settled) {
           await this.#commitItems((doc, ts) => S.settleSituationAnchorsInDoc(doc, {
             situationId: sitId, sourceApp: d.appId, matter: wakeMatter,
-            settledMessageIds: preWakeOut.settledMessageIds ?? effIncomingMsgIds, now: ts,
+            settledMessageIds: mergeIds(liveOutgoing.settledMessageIds, preWakeOut!.settledMessageIds) ?? effIncomingMsgIds, now: ts,
           }));
           if (recipient) { recipient.outcome = "suppressed"; recipient.reason = "already_replied"; }
           return;
         }
-        if (preWakeOut.settledEventIds?.length && preWakeOut.unsettledEvents?.length) {
+        if (!hasDet && !isCritical && preWakeOut.settledEventIds?.length && preWakeOut.unsettledEvents?.length) {
           wakeEvents = preWakeOut.unsettledEvents;
           wakeMatter = S.buildAssistantMatterIdentity(wakeEvents) ?? wakeMatter;
         }
@@ -454,6 +460,7 @@ export class AssistantCoordinator {
       const out = await h.executeProactiveWake(compact({
         situationId: sitId, situationKey: cleanKey, digest: d, events: wakeEvents, title, summary, envName,
         matterIdentity: wakeMatter, requested: isRequested || matchedRules.length > 0 || undefined,
+        outgoingResolutions: [liveOutgoing, preWakeOut], fallbackPromiseEvent: anyOpenPromiseEv,
         snapshotRef: snapRef, matchedRules, isCritical, priorStatus: priorSit?.status, priorUpdatedAt: priorSit?.updatedAt ?? 0, rulesOnly: input.rulesOnly,
         receiptKeys: keys, targetTopicId: recipient ? target : undefined, eventsAvailable: recipient ? available : undefined,
       }));
@@ -480,12 +487,14 @@ export class AssistantCoordinator {
       if (!S.isAssistantAppActive(doc, d.appId)) return null;
       let cardIncomingIds = effIncomingMsgIds, cardMatter = effMatter;
       let settledIds = liveOutgoing.settledMessageIds;
-      if (activeBatchEvents.length && !hasDet && !isCritical) {
-        const recheckOut = await h.ledger.inspectOutgoingResolution({ events: activeBatchEvents, situationKey: cleanKey, matter: cardMatter });
+      const recheckOut = activeBatchEvents.length
+        ? await h.ledger.inspectOutgoingResolution({ events: activeBatchEvents, situationKey: cleanKey, matter: cardMatter })
+        : undefined;
+      if (recheckOut && !hasDet && !isCritical) {
         if (recheckOut.replied && recheckOut.settled) {
           S.settleSituationAnchorsInDoc(doc, {
             situationId: sitId, sourceApp: d.appId, matter: cardMatter,
-            settledMessageIds: recheckOut.settledMessageIds ?? cardIncomingIds, now: ts,
+            settledMessageIds: mergeIds(settledIds, recheckOut.settledMessageIds) ?? cardIncomingIds, now: ts,
           });
           if (recipient) { recipient.outcome = "suppressed"; recipient.reason = "already_replied"; }
           return null;
@@ -523,14 +532,15 @@ export class AssistantCoordinator {
       }
       const prevSitMatter = doc.situations[tSitId]?.matterIdentity;
       const effectiveMatter = live ? (prevSitMatter?.chatId ? prevSitMatter : (cardMatter ?? prevSitMatter)) : cardMatter;
-      S.upsertAssistantCardInDoc(doc, compact({
+      const card = S.upsertAssistantCardInDoc(doc, compact({
         situationId: tSitId, situationKey: tKey, kind: tKind, sourceApp: d.appId,
         matterIdentity: effectiveMatter, incomingMessageIds: cardIncomingIds,
         linkedTopicId: keys && target !== "root" ? target : undefined,
         sourceLabel: d.appLabel, envName, title, summary, snapshotRef: snapRef, eventIds: d.eventIds, now: ts, rulesOnly: input.rulesOnly,
       }));
+      S.mergeOutgoingResolutionIntoSituationInDoc(doc, tSitId, [liveOutgoing, recheckOut], anyOpenPromiseEv);
       if (keys && !quietSuppressed && effectivePreIds.length) S.recordWatchRulesTriggeredInDoc(doc, effectivePreIds, ts, tSitId);
-      return { sitId: tSitId, kind: tKind, topicId: doc.situations[tSitId]?.linkedTopicId };
+      return { sitId: tSitId, kind: card.kind, topicId: doc.situations[tSitId]?.linkedTopicId };
     });
     if (recipient && committed) recipient.reason = quietSuppressed ? "quiet_card" : "card";
     if (!committed || quietSuppressed) return Boolean(committed);

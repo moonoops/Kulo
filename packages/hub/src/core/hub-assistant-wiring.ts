@@ -59,6 +59,7 @@ export interface HubAssistantWiringDeps {
   assistantEchoSuppressor: AssistantEchoSuppressor;
   acpRelay: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined>;
   emit: (fn: (l: HubEventListener) => void) => void;
+  hasNotificationListeners: () => boolean;
   lazy: {
     topics: () => HubTopicManager;
     voice: () => KuloVoiceService;
@@ -197,7 +198,17 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     resumeIfNotRecovering: () => runtimeGates.resumeIfNotRecovering(),
     onItemsChanged: (rev: number, items: P.AssistantItemView[]) => rt._emitAssistantItems(rev, items),
     onTopicsChanged: (ts: P.TopicSummary[]) => lazy.topics().emitTopics(ts),
-    emitNotification: (ev: P.MainSessionNotificationEvent) => emit((l) => l.onNotification?.(ev)),
+    canEmitNotification: () => deps.hasNotificationListeners(),
+    emitNotification: (ev: P.MainSessionNotificationEvent): boolean => {
+      let delivered = false;
+      emit((l) => {
+        if (typeof l.onNotification === "function") {
+          l.onNotification(ev);
+          delivered = true;
+        }
+      });
+      return delivered;
+    },
   };
   let verifyHealthSourceEvents: ((
     ids: readonly string[],
